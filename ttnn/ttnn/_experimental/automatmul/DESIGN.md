@@ -6238,7 +6238,7 @@ measured bank stream fell with the request size (576 B 19 GB/s, 1-2 KB 37, 2.3 K
     with per-request stamps in the 2D strips read. Landing rule: il_head on the Galaxy <= tt, and no il release cell
     slower than il0 beyond noise on either platform.
 - **Round 19 (DBK, 2026-12-12): the barrier tail priced in closed form (default; debug hook `1D_ILTAIL=0`: without it).
-  Offline only; device check planned, not run.**
+  Device-checked (274008 / 274009): landed.**
   - **Term.** At each of the nb - 1 block boundaries the il price adds max(0, tail - ovl) cycles to ILCF2's read end:
     - tail = a x Rb / nb: a is the laggards' share of a block, Rb / nb the block's read time (ILCF2's bound per block).
     - a = 1 - the median, over the busiest door's NoC0 readers, of (the reader's last position + 1) / the door's NoC0
@@ -6278,7 +6278,7 @@ measured bank stream fell with the request size (576 B 19 GB/s, 1-2 KB 37, 2.3 K
     | (c) 332 offline cases (the P8 suite, both platforms, every weight variant) | 1 pick changes (Galaxy il_head, above); no other pick and no other price moves. QB2 dies d1-d3 (83 in-place cases each, their own columns): 0 changes |
     | (d) planning time, cold, one Apple M4 core | il median 11.1 ms, max 55.3 ms (Galaxy il_head; 26.6 before); non-il unchanged (max 81.6, a prepared q27 case, as before) |
 
-  - **What it does not settle (open, DBK-1).** In the 1:1 fluid with the run-ahead of order 0, the fast readers' next
+  - **What it does not settle (open, DBK-1, unresolved).** In the 1:1 fluid with the run-ahead of order 0, the fast readers' next
     block feeds the door during the laggards' tail, so the fluid alone predicts no loss.
     - The term asserts the exposure the device shows: the laggard half's remaining work past the median reader, less
       the chain. Neither the exposure nor the size of the chain as its overlap is derived; they are the round's
@@ -6297,6 +6297,68 @@ measured bank stream fell with the request size (576 B 19 GB/s, 1-2 KB 37, 2.3 K
   - **Landing rule.** Device check: Galaxy il_head, tt vs the new pick, in place, on the 0x3ffb chip; QB2 il release
     cells on one die, unchanged picks. It lands if the new pick is at or below tt and no il cell is slower than il0
     beyond noise.
+  - **Device check (2026-12-12; landed: the landing rule holds on both platforms).**
+    - **Build.** 7776ef68e10 built in full in the device pipeline's tt-metal tree (build_Release, -Werror; cost1d.cpp
+      recompiled, ttnn linked). It is staged as /data/tcheda/dbkx/7776ef68e10/tree.tar.
+    - **Jobs.** ibw15.sbatch with `fp_model/ibw/scripts/dbk4.sh`; analysis `dbk4_an.py`.
+      - QB2: job 274008, qb2-120-p03t06 die 0.
+      - Galaxy: job 274009, bh-glx-110-a09u14, chip 0 (mask 0x3ffb).
+      - Arms: AMM_CKC=1, in place, ABBA, every arm its own process with an AICLK stamp. tt, new (the default) and il0
+        (= `1D_ILTAIL=0`, which gives 82382fe08e4's picks).
+      - Both jobs: host reset rc=0 before any device work, the end reset served, host reset on exit rc=0, container
+        removed.
+    - **"pad" is internal.** It is the last core's padded subblock, driven by the writer's skip arguments in
+      mode1d_program.cpp. Every arm records io = [] (no conversion) and DRAM-interleaved input and output, as the
+      caller asked.
+    - **Galaxy il_head.** The new pick, pcn 27 ibw 1 1x3 pad, is 725.45 us at 1.302 GHz against tt 876.63 (0.828, PASS)
+      and il0's 18/16 968.07 (1.104 of tt). PCC 0.999967.
+    - **Priced vs measured (us; price at the planner's solved clock, measurement at the stamped clock):**
+
+      | config | priced | solved clock | measured | stamped clock | priced / measured |
+      |---|---|---|---|---|---|
+      | 18 / 4 | 886.42 | 1.341 | 812.87 | 1.3465 | 1.090 |
+      | 18 / 8 | 922.14 | 1.348 | 904.53 | 1.3472 | 1.019 |
+      | 18 / 16 | 925.84 | 1.348 | 968.29 | 1.3461 | 0.956 |
+      | 27 / 1 (new pick) | 702.04 | 1.273 | 725.45 | 1.302 | 0.968 |
+
+      - In cycles the term is +8.6 % on 18 / 4, +2.0 % on 18 / 8 and -4.3 % on 18 / 16, so the order is right but the
+        slope is too flat. The new pick's tail is 0 (its 2.40 k share sits under its 2.47 k chain).
+      - The new pick measures 944.5 k cycles against a price of about 893.7 k: about 320 cycles per block over 160
+        blocks, 5.9 % of its 5.46 k-cycle block. That is far below the deep blocks' 4.9-40.6 k, so its excess is small,
+        as the term predicts. Its solve clock is 2.2 % low (C7).
+    - **QB2 die 0.** Every il release cell picks the same config with and without the tail. new / il0 is
+      1.000-1.001 except il_q27 m1024 (2D 13 / 16, the same program on both sides): its first new arm ran at 0.889
+      GHz (266.9 us), while the other three arms ran at 0.949 GHz and 250.17-250.26 us. That is the arm's clock, not
+      the price.
+
+      | cell | tt | new | new / tt | pick |
+      |---|---|---|---|---|
+      | il_head_m32 | 928.45 | 741.70 | 0.799 | 1D 18 / 1 |
+      | il_q27 m32 | 63.08 | 51.05 | 0.809 | 1D 3 / 5 |
+      | il_q27 m128 | 70.87 | 60.57 | 0.855 | 1D 2 / 16 |
+      | il_q27 m1024 | 296.77 | 250.2 (b) / 258.5 (mean) | 0.843-0.871 | 2D 13 / 16 |
+      | tra_m32 | 15.49 | 13.70 | 0.884 | 1D 1 / 16 |
+      | notra_m128_k4096 | 27.99 | 22.50 | 0.804 | 2D 3 / 16 |
+      | q27_inproj_p128 | 62.92 | 53.05 | 0.843 | 1D 4 / 8 |
+      | t5120_m128 | 85.27 | 74.65 | 0.875 | 1D 2 / 10 |
+
+    - **Galaxy (same chip) il release set.** Every pick is unchanged; new / il0 is 0.999-1.001.
+
+      | cell | new / tt |
+      |---|---|
+      | il_q27 m32 | 0.847 |
+      | il_q27 m128 | 0.860 |
+      | il_q27 m1024 | 0.808 |
+      | tra_m32 | 0.947 |
+      | notra_m128_k4096 (BANDS) | 0.780 |
+      | q27_inproj_p128 | 0.804 |
+      | t5120_m128 | 0.913 |
+
+      PCC is unchanged on every cell of both platforms.
+    - **DBK-1 is unresolved.** The overlap was chosen to fit the five points; it is not derived. The release rests on the
+      new pick's measured time against tt, not on the price. The lead for deriving it is the q16 zones' burst /
+      starvation pattern: the last readers land in bursts of 4-8 after gaps of about 3 k cycles, and the per-block
+      straggler is 1-2 blocks late.
 
 - **Proposed (not landed, see the measured picks below).** A 1D program's TDP activity counts its compute cycles at the power per cycle of its FPU duty, as 2D's
   `kernel_busy` does: busy = n x per_core x duty_k(d), per_core = Mt pcn Kt x pair cycles + nb x (c_blk + C_NOCW) +
