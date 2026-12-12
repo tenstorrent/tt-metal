@@ -134,11 +134,14 @@ const std::vector<ResolvedPerDeviceRuntimeArgsField>& resolve_per_device_runtime
 // A copy of the fields and their current values (trace nodes and command lists keep the values of their capture).
 std::shared_ptr<const PerDeviceRuntimeArgs> snapshot_per_device_runtime_args(
     const PerDeviceRuntimeArgs& per_device_args);
-// The patches for the device at `coord_index`: each field's value on that device, or the sequence's own words.
+// The patches for the device at `coord_index`: each field's value on that device, or the sequence's own words. With
+// `committed`, the values of the last commit (MeshWorkloadImpl::per_device_runtime_args), which setting the same values
+// again leaves untouched.
 void per_device_runtime_args_patches(
     const std::vector<ResolvedPerDeviceRuntimeArgsField>& resolved,
     uint32_t coord_index,
-    std::vector<RtaPatch>& patches);
+    std::vector<RtaPatch>& patches,
+    bool committed = false);
 
 class MeshCommandQueue;
 class FDMeshCommandQueue;
