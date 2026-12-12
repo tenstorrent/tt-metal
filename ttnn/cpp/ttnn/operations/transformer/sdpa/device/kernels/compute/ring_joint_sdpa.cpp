@@ -682,7 +682,8 @@ void kernel_main() {
                 rotated_q_split_enabled,
                 dense_causal_skip,
                 kv_region_Nt_ct,
-                (GROUPED_KV_SOURCE_COUNT > 1)>(
+                (GROUPED_KV_SOURCE_COUNT > 1),
+                ring_joint::ksplit_packs_q_rows(ksplit_count, sliding_window_size)>(
                 // Rotated: iterate [0, my_count) as POSITIONS, each mapped to its flat chunk id via
                 // the fixed base range or moving remainder ID. Static: [start, end) is already flat.
                 rotated_q_split_enabled ? 0u : global_q_start,

@@ -652,6 +652,7 @@ void kernel_main() {
     constexpr bool ksplit_enabled = ksplit_count > 1;
     static_assert(!ksplit_enabled || (!rotated_q_split_enabled && use_streaming_compute));
     static_assert(ksplit_count <= ring_joint::kKSplitMaxCount);
+    constexpr bool q_rows_packed = ring_joint::ksplit_packs_q_rows(ksplit_count, sliding_window_size);
     const bool ksplit_active = ksplit_enabled && global_q_end - global_q_start == 1;
     // Segmented accumulation (see the compute kernel): the output is normalized after the ring loop.
     constexpr bool seg_accum_enabled = get_named_compile_time_arg_val("seg_accum") == 1;
@@ -796,12 +797,15 @@ void kernel_main() {
     const auto joint_out_writer = TensorAccessor(joint_out_args, joint_out_addr);
     const auto stats_writer = TensorAccessor(stats_args, stats_addr);
 
-    constexpr bool output_has_no_padding =
-        !dynamic_local_n && !has_joint_q && (q_local_padded_Nt_ct % Sq_chunk_t == 0);
-    using StaticOutputTileShape = StaticTensorTileShape<B, NH, q_local_padded_Nt_ct, vDHt>;
+    // Packed K split: all heads as one sequence.
+    constexpr uint32_t out_heads = q_rows_packed ? 1 : NH;
+    constexpr uint32_t out_rows_ct = q_rows_packed ? NH * q_local_padded_Nt_ct : q_local_padded_Nt_ct;
+    constexpr bool output_has_no_padding = !dynamic_local_n && !has_joint_q && (out_rows_ct % Sq_chunk_t == 0);
+    using StaticOutputTileShape = StaticTensorTileShape<B, out_heads, out_rows_ct, vDHt>;
     using OutputTileShape = std::conditional_t<output_has_no_padding, StaticOutputTileShape, TensorTileShape>;
 
-    const auto output_tile_logical = OutputTileShape(B, NH, q_local_padded_Nt, vDHt);
+    const auto output_tile_logical =
+        OutputTileShape(B, out_heads, q_rows_packed ? NH * q_local_padded_Nt : q_local_padded_Nt, vDHt);
     const auto joint_tile_logical = TensorTileShape(B, NH, Lt, vDHt);
     // stats tensor is 2× the sequence length: first half stores max (used by both eager and
     // deferred-norm paths), second half stores sum (deferred-norm only).
@@ -1390,9 +1394,15 @@ void kernel_main() {
             vDHt,
             Lt,
             q_local_padded_Nt);
-        const uint32_t end_seq_tile = get_end_seq_tile<has_joint_q>(qi, ring_size - 1, Lt, q_local_padded_Nt);
+        Slice out_slice = qi.out_slice;
+        uint32_t end_seq_tile = get_end_seq_tile<has_joint_q>(qi, ring_size - 1, Lt, q_local_padded_Nt);
+        if constexpr (q_rows_packed) {
+            const uint32_t out_row = global_q_start * Sq_chunk_t;
+            out_slice = Slice(decoded_q.nb, 0, out_row, out_row + Sq_chunk_t, 0, vDHt);
+            end_seq_tile = NH * q_local_padded_Nt;
+        }
         write_block_row_grouped_trid<output_has_no_padding>(
-            noc, out_generator, qi.out_slice, end_seq_tile, cb_out, tile_bytes, out_subblock_h, /*flush_trid=*/0);
+            noc, out_generator, out_slice, end_seq_tile, cb_out, tile_bytes, out_subblock_h, /*flush_trid=*/0);
         noc.async_write_barrier();
     };
     if constexpr (ksplit_enabled) {

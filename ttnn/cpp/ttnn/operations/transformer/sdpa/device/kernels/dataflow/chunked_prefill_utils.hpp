@@ -24,6 +24,9 @@ struct KVPadRotationContext {
     uint32_t k_local_start_tile = 0;
     uint32_t ring_id = 0;
     uint32_t logical_tile_count = 0;
+    // Packed K-split rows from q_wrap_row: next head.
+    uint32_t q_wrap_row = 0xFFFFFFFFu;
+    uint32_t q_head_tiles = 0;
 };
 
 /**
@@ -300,8 +303,9 @@ constexpr uint32_t KV_PAD_ROTATION_INVALID_TILE = 0xFFFFFFFFu;
 template <bool kv_pad_rotation_enabled>
 inline uint32_t q_global_tile_for_mask_row(
     uint32_t q_tile, uint32_t q_start_tile, const KVPadRotationContext& kv_pad_rotation = {}) {
+    const uint32_t kv_pad_q_tile =
+        q_start_tile + q_tile - (q_tile >= kv_pad_rotation.q_wrap_row ? kv_pad_rotation.q_head_tiles : 0);
     if constexpr (kv_pad_rotation_enabled) {
-        const uint32_t kv_pad_q_tile = q_start_tile + q_tile;
         if (kv_pad_q_tile < kv_pad_rotation.q_pre_wrap_tile_count) {
             return kv_pad_rotation.q_pre_wrap_start_tile + kv_pad_q_tile;
         }
@@ -310,7 +314,7 @@ inline uint32_t q_global_tile_for_mask_row(
         }
         return KV_PAD_ROTATION_INVALID_TILE;
     } else {
-        return q_start_tile + q_tile;
+        return kv_pad_q_tile;
     }
 }
 

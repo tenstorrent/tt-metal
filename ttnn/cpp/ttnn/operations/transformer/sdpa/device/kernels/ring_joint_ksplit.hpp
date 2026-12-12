@@ -2,9 +2,13 @@
 //
 // SPDX-License-Identifier: Apache-2.0
 
-// K split for the chunked ring path: several cores share one (head, Q chunk) unit, each attends to a disjoint slice of
-// every ring iteration's K chunks (sliding: a band of the unit's work plan), and the last split (the reducer) merges
-// their raw (max, sum, out) states and normalizes. The logical length is derived on device (trace replay), so a slice
+// K split for the chunked ring path: several cores share one Q unit, each attends to a disjoint slice of every ring
+// iteration's K chunks (sliding: a band of the unit's work plan), and the last split (the reducer) merges their raw
+// (max, sum, out) states and normalizes. A dense unit is Sq_chunk_t Q tile rows of the heads laid end to end (unit u
+// holds rows [u * Sq_chunk_t, (u + 1) * Sq_chunk_t) of the [B, 1, NH * Nt, D] view of Q and of the output), so a Q
+// chunk that does not divide a head's rows runs into the next head instead of padding every head's last chunk; all
+// heads share the one grouped K/V head. A sliding unit stays one (head, Q chunk): its work plan follows the Q rows'
+// positions. The logical length is derived on device (trace replay), so a slice
 // is a pure function of values reader, compute and writer all hold: ring id, logical tile count and split index.
 //
 // Dense slices deal each shard's K chunks round-robin: split i of n owns local chunk k iff k % n == n - 1 - i. A
@@ -37,6 +41,11 @@ struct KSplitRange {
 };
 
 constexpr KSplitRange kKSplitAll{0, 0xFFFFFFFFu};
+
+// Dense K-split units pack heads' Q rows.
+constexpr bool ksplit_packs_q_rows(uint32_t ksplit_count, uint32_t sliding_window_size) {
+    return ksplit_count > 1 && sliding_window_size == 0;
+}
 
 // Local K chunks of ring_id's shard that the K loop processes (chunked_kv_chunk_is_live; causal_end_nt is logical_nt
 // without the causal skip). The local-to-global tile map is increasing, so they form a prefix.
