@@ -143,6 +143,12 @@ struct SfpuSrcsOp<AddFloatMath<false>, LAYOUT, SfpuImpl::Tti>
     // the SFPSTORE issues, before the earlier stores of the slice have left the SFPU pipe, and the packer would read
     // stale rows. An earlier load done would free in1 slots still to be read.
     static constexpr bool split_release = true;
+    // Two pairs on 16-bit, unlike the macro add: with three pairs this add is slower. Quasar emulator, LLK asserts off,
+    // perf_sfpu_add_parallel_matmul_quasar (add [32, 256], 8 tiles, loop factor 32), Float16, Float16_b and
+    // MxFp8P -> Float16_b, code shifts 0, 4 and 20: 158.7 to 159.0 cycles per tile in L1_TO_L1 with two pairs against
+    // 171.7 to 171.8 with three (+8.0 to +8.2 %); SFPU_ISOLATE 158.4 to 158.8 against 171.5 to 171.6 (+8.0 to +8.3 %).
+    // A repeat of the two-pair build gave the same cycles. Three pairs are functionally safe here (the
+    // tti_three_pairs ids pass), so this is a cost, not a race.
     static constexpr bool unpack_pair_ahead = Layout::is_32bit;
 
     // Phase 1: in0[k] -> LREG k, in1[k] -> LREG 4+k; done=1 on the last SFPLOAD.
