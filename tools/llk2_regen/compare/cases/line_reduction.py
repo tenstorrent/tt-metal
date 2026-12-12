@@ -18,6 +18,7 @@ Variants (kernels.json; the factory keys a variant by its CT args and compute co
   v2_9436ab6d   fp32 (fp32 Dest by default for fp32 input), no persistent buffers, [1,1,1,30720] -> [1,1,1,15360]
                 (traced; G = 4, slice_Wt = 480)
   v3_dce9aabe   bf16, persistent buffers, [1,1,512,4096] -> [1,1,512,2048] (traced; G = 8, slice_Wt = 64)
+  v1_full       v1 at the traced rows (16384)
   v1_ragged     v1 with rows 32: 80 pages per output slice over the workers leaves a last step of n < 8 tiles
   neg_perturb   v3, but B's input has one element changed (LR_NEG_PERTURB=1 in B's env): must fail
 """
@@ -105,6 +106,10 @@ def v1_f264b95c(mesh, seed, rows=512):
     return _rs_case(
         mesh, seed, [1, 1, rows, 5120], ttnn.bfloat16, True, "reduce_scatter_minimal_async_line_reduction_f264b95c"
     )
+
+
+def v1_full(mesh, seed):
+    return v1_f264b95c(mesh, seed, rows=16384)
 
 
 def v1_ragged(mesh, seed):
