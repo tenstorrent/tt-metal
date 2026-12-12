@@ -25,7 +25,7 @@ from ....models.vae.minimax_h3.vae_minimax_h3 import (
 )
 from ....pipelines.minimax_h3 import packing as p
 from ....pipelines.minimax_h3 import packing_ref2va as rp
-from ....pipelines.minimax_h3 import policy
+from ....pipelines.minimax_h3 import policy, references
 from ....pipelines.minimax_h3.pipeline_minimax_h3 import (
     MINIMAX_H3_BUCKET_LADDER,
     MINIMAX_H3_REF2VA_BUCKET_LADDER,
@@ -396,6 +396,100 @@ def test_prepare_reference_frames_resize_gives_the_one_thread_loop_array(source_
     assert prepared.dtype == one_thread.dtype == np.uint8
     assert prepared.shape == one_thread.shape == (num_frames, height, width, 3)
     assert np.array_equal(prepared, one_thread)
+
+
+class _ReferenceEncoders:
+    """Stand-in encoders that list their calls. What they return follows the values of what they are given."""
+
+    def __init__(self):
+        self.calls = []
+
+    @staticmethod
+    def _moments(pixels):
+        base = torch.nn.functional.avg_pool2d(pixels[0, :, 0].float(), 8).mean(0) / 255
+        return torch.stack([base * (channel + 1) for channel in range(8)])[None, :, None]
+
+    def clip(self, pixels):
+        self.calls.append("clip")
+        return self._moments(pixels)
+
+    def clips(self, pixels):
+        self.calls.append(f"clips:{len(pixels)}")
+        return [self._moments(p) for p in pixels]
+
+    def audio(self, waveform):
+        self.calls.append("audio")
+        return waveform.reshape(2, -1, references.MINIMAX_H3_AUDIO_HOP).mean(-1)[:, None].repeat(1, 32, 1)
+
+    def encode(self, prepared, **kwargs):
+        rows = references.encode_references(
+            prepared,
+            encode_clip=self.clip,
+            encode_video=None,
+            encode_audio=self.audio,
+            latents_mean=[0.1] * 4,
+            latents_std=[2.0] * 4,
+            audio_latents_mean=[0.1] * 32,
+            audio_latents_std=[2.0] * 32,
+            raw_pixels=True,
+            **kwargs,
+        )
+        geometry = [(r.num_latent_frames, r.latent_height, r.latent_width, r.num_audio_latents) for r in prepared]
+        return rows, geometry
+
+
+def _stand_in_references(seed, changed=False):
+    """A soundtrack and three pictures, the last a repeat of the first. `changed` moves one sample and one pixel."""
+    rng = np.random.default_rng(seed)
+    waveform = torch.from_numpy(rng.standard_normal((2, 4000), dtype=np.float32))
+    pictures = rng.integers(0, 256, (2, 32, 48, 3), dtype=np.uint8)
+    if changed:
+        waveform[1, -1] += 1
+        pictures[1, 0, 0, 0] ^= 1
+    return [
+        rp.MiniMaxH3PreparedReference(kind="audio", has_audio=True, waveform=waveform),
+        *(rp.MiniMaxH3PreparedReference(kind="image", image=Image.fromarray(pictures[i])) for i in (0, 1, 0)),
+    ]
+
+
+def _same_rows(got, want):
+    return got[1] == want[1] and all(torch.equal(g, w) for g, w in zip(got[0], want[0], strict=True))
+
+
+def test_encode_references_kept_rows_are_the_rows_of_a_fresh_encode():
+    """A reference that is kept is not encoded again and gives the rows and geometry of its own encode, and a
+    changed one is encoded. The pictures to encode go to `encode_clips` together, a repeated one once."""
+    encoders, kept = _ReferenceEncoders(), {}
+    encoders.encode(_stand_in_references(0), encode_clips=encoders.clips, kept=kept)
+    assert encoders.calls == ["clips:2", "audio"]
+
+    encoders.calls.clear()
+    again = encoders.encode(_stand_in_references(0), encode_clips=encoders.clips, kept=kept)
+    assert encoders.calls == []
+    # Against the encode with nothing kept, one `encode_clip` a picture.
+    assert _same_rows(again, _ReferenceEncoders().encode(_stand_in_references(0)))
+    assert not any(rows.data_ptr() == value[0].data_ptr() for rows in again[0] for value in kept.values())
+
+    changed = encoders.encode(_stand_in_references(0, changed=True), encode_clips=encoders.clips, kept=kept)
+    assert encoders.calls == ["clips:1", "audio"]
+    assert _same_rows(changed, _ReferenceEncoders().encode(_stand_in_references(0, changed=True)))
+    assert not _same_rows(changed, again)
+
+
+def test_encode_references_keeps_the_most_recent_rows_up_to_its_bound():
+    """`kept` never holds more than `MINIMAX_H3_REFERENCE_ROWS_KEPT` entries: the ones used longest ago go."""
+    encoders, kept = _ReferenceEncoders(), {}
+    for seed in range(1, references.MINIMAX_H3_REFERENCE_ROWS_KEPT):
+        encoders.encode(_stand_in_references(0), kept=kept)
+        encoders.encode(_stand_in_references(seed), kept=kept)
+        assert len(kept) <= references.MINIMAX_H3_REFERENCE_ROWS_KEPT
+    # Used in every round, so still kept; the first other request is long gone.
+    assert encoders.calls.count("audio") == references.MINIMAX_H3_REFERENCE_ROWS_KEPT
+    encoders.calls.clear()
+    encoders.encode(_stand_in_references(0), kept=kept)
+    assert encoders.calls == []
+    encoders.encode(_stand_in_references(1), kept=kept)
+    assert encoders.calls == ["clip", "clip", "audio"]
 
 
 @pytest.mark.parametrize("text,expected", [("16:9", (16, 9)), ("9:16", (9, 16)), ("1:1", (1, 1))])

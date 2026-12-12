@@ -1051,6 +1051,7 @@ class MiniMaxH3Pipeline(PipelineAPIMixin):
         self._force_vision_pad: int | None = None
         self._warm_encoder_layers: int | None = None
         self._prompt_reuse: dict[tuple[str, ...], tuple[torch.Tensor, torch.Tensor] | None] = {}
+        self._reference_rows: dict = {}  # `encode_references`' kept rows, of this pipeline's encoders
         self._tt_video = StateTensor()
         self._tt_audio = StateTensor()
         self._tt_cond_video = StateTensor()
@@ -3054,8 +3055,8 @@ class MiniMaxH3Pipeline(PipelineAPIMixin):
         has_video = any(reference.kind == "video" for reference in prepared)
         has_audio = any(reference.has_audio for reference in prepared)
         vae = self._vae if has_visual else None
-        audio_encoder = self._prepare_audio_encoder() if has_audio else None
 
+        encode_start = time.perf_counter()
         with (
             self._track_cache_misses(on_event, "vae_encode"),
             self.vae_ccl_manager.transient_ping_pong_buffers(),
@@ -3063,9 +3064,10 @@ class MiniMaxH3Pipeline(PipelineAPIMixin):
         ):
             condition_rows, audio_condition_rows = encode_references(
                 prepared,
-                encode_clip=(lambda pixels: vae.encode_clip(pixels)) if has_visual else None,
+                encode_clip=None,
                 encode_video=(lambda pixels: vae.encode(pixels)) if has_video else None,
-                encode_audio=(lambda waveform: audio_encoder(waveform)[0]) if has_audio else None,
+                # Loaded only for a soundtrack whose rows are not kept.
+                encode_audio=(lambda waveform: self._prepare_audio_encoder()(waveform)[0]) if has_audio else None,
                 latents_mean=self.vae_config.latents_mean,
                 latents_std=self.vae_config.latents_std,
                 audio_latents_mean=self.audio_config["latents_mean"],
@@ -3073,7 +3075,10 @@ class MiniMaxH3Pipeline(PipelineAPIMixin):
                 patch_size=self.patch_size,
                 audio_latent_channels=self.audio_config["latent_channels"],
                 raw_pixels=True,
+                encode_clips=vae.encode_clips if has_visual else None,
+                kept=self._reference_rows,
             )
+        self._log(f"ref2va: reference encode {time.perf_counter() - encode_start:.2f} s")
 
         # 4. All the noise for the request, off one generator, in the reference's draw order:
         # conditioning first (one draw per VISUAL reference, at its own resolved shape), then video,
