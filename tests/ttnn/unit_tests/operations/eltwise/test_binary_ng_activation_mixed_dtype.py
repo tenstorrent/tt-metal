@@ -151,11 +151,11 @@ def test_activation_intermediate_changes_format(device, dtype, both, a_shape, b_
 # MUL_UNARY_SFPU as a fused activation on INT32 and UINT32 data (#67959). On integer data the activation runs
 # mul_unary_tile_int32 / mul_unary_tile_uint32, so the product wraps mod 2^32 like the tensor-tensor multiply. Each
 # case runs at several scalars on one device: only the first may compile a program, and every result must be exact.
-# UnaryWithParam stores its scalar as a float, so the scalars are integers float32 holds exactly.
+# UnaryWithParam keeps a Python int exact, so the last scalar of each list is one float32 can't hold (#68863).
 _MASK32 = 2**32 - 1
 _INT_MUL_SCALARS = {
-    ttnn.int32: [-7, 65537, -(2**31)],
-    ttnn.uint32: [3, 2**31, 2**32 - 256],
+    ttnn.int32: [-7, 65537, -(2**31), 123456789],
+    ttnn.uint32: [3, 2**31, 2**32 - 256, 2**32 - 5],
 }
 _INT_TORCH_DTYPE = {ttnn.int32: torch.int32, ttnn.uint32: torch.uint32}
 _INT_EDGES = {
@@ -248,7 +248,7 @@ def test_fused_mul_int(device, dtype, op_name, side, b_shape):
     kwarg = {"lhs": "input_tensor_a_activations", "rhs": "input_tensor_b_activations", "post": "activations"}[side]
 
     def run(m):
-        activations = [ttnn.UnaryWithParam(ttnn.UnaryOpType.MUL_UNARY_SFPU, float(m))]
+        activations = [ttnn.UnaryWithParam(ttnn.UnaryOpType.MUL_UNARY_SFPU, m)]
         return _int_words(ttnn_op(a_tt, b_tt, **{kwarg: activations}), dtype)
 
     def golden(m):
@@ -276,7 +276,7 @@ def test_fused_mul_int_every_side(device, dtype):
     post_scalars = lhs_scalars[2:] + lhs_scalars[:2]
 
     def P(op_type, value):
-        return ttnn.UnaryWithParam(op_type, float(value))
+        return ttnn.UnaryWithParam(op_type, value)
 
     def run(scalars):
         lhs_m, rhs_m, post_m = scalars

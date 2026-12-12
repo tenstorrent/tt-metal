@@ -694,13 +694,14 @@ std::pair<std::string, std::string> get_op_init_and_func_parameterized(
         }
         case UnaryOpType::XIELU: {
             TT_ASSERT(params.size() == 2, "Expected xielu to take 2 parameters (alpha_p, alpha_n)");
+            float param1 = static_cast<float>(params[1]);
             return {
                 "xielu_tile_init();",
                 fmt::format(
                     "xielu_tile({}, {}, {});",
                     idst,
                     scalar(std::bit_cast<uint32_t>(param0)),
-                    scalar(std::bit_cast<uint32_t>(params[1])))};
+                    scalar(std::bit_cast<uint32_t>(param1)))};
         }
         case UnaryOpType::PRELU_SFPU: {
             return {
@@ -1472,13 +1473,13 @@ EltwiseUnaryWithParam without_runtime_scalars(const EltwiseUnaryWithParam& op) {
     if (!takes_runtime_scalars(op.type())) {
         return op;
     }
+    // Float-backed whatever backs op, so an int32 scalar (3) and a uint32 one (2^31) share a program.
     return std::visit(
         [&](auto params) -> EltwiseUnaryWithParam {
-            using T = std::remove_const_t<typename decltype(params)::element_type>;
-            std::vector<T> kept(params.size(), T{0});
+            std::vector<float> kept(params.size(), 0.0f);
             // RDIV's rounding mode is a template argument of rdiv_tile.
             if (op.type() == UnaryOpType::RDIV && params.size() > 1) {
-                kept[1] = params[1];
+                kept[1] = static_cast<float>(params[1]);
             }
             return EltwiseUnaryWithParam(op.type(), kept);
         },
@@ -1590,18 +1591,18 @@ std::optional<std::string> get_pack_relu_config(
     switch (op.type()) {
         case UnaryOpType::RELU: return "ReluConfig::zero()";
         case UnaryOpType::RELU_MIN:
-            if (op.get_param_if<float>(0) == 0.0f) {
+            if (op.get_param_as<float>(0) == 0.0f) {
                 return "ReluConfig::zero()";
             }
             return std::nullopt;
         case UnaryOpType::THRESHOLD:
-            if (op.get_param_if<float>(0) == 0.0f && op.get_param_if<float>(1) == 0.0f) {
+            if (op.get_param_as<float>(0) == 0.0f && op.get_param_as<float>(1) == 0.0f) {
                 return "ReluConfig::zero()";
             }
             return std::nullopt;
         case UnaryOpType::RELU6: return "ReluConfig::max_threshold(0x40c0)";
         case UnaryOpType::RELU_MAX:
-            if (op.get_param_if<float>(0) == 6.0f) {
+            if (op.get_param_as<float>(0) == 6.0f) {
                 return "ReluConfig::max_threshold(0x40c0)";
             }
             return std::nullopt;
@@ -1632,11 +1633,10 @@ bool is_non_finite_at_zero(const EltwiseUnaryWithParam& op) {
         case UnaryOpType::DIGAMMA:
         case UnaryOpType::POLYGAMMA:
         case UnaryOpType::RDIV: return true;
-        case UnaryOpType::POWER:
-            return op.get_param_if<float>(0).value_or(0.0f) < 0.0f || op.get_param_if<std::int32_t>(0).value_or(0) < 0;
+        case UnaryOpType::POWER: return op.get_param_as<float>(0).value_or(0.0f) < 0.0f;
         case UnaryOpType::LOGIT: {
             // eps < 0 (None) skips the clamp, and a clamp range reaching 0 keeps it: log(0 / (1 - 0)) is -inf.
-            const float eps = op.get_param_if<float>(0).value_or(-1.0f);
+            const float eps = op.get_param_as<float>(0).value_or(-1.0f);
             return std::min(eps, 1.0f - eps) <= 0.0f;
         }
         default: return false;
