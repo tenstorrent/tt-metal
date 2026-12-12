@@ -644,6 +644,18 @@ int MetalEnvImpl::ensure_context_registered(MetalEnv& env) {
     return *registered_context_id_;
 }
 
+void MetalEnvImpl::adopt_registered_context(int context_id) {
+    if (!registered_context_id_.has_value()) {
+        registered_context_id_ = context_id;
+    } else {
+        TT_FATAL(
+            *registered_context_id_ == context_id,
+            "MetalEnvImpl already owns registered context {} (cannot adopt context {}).",
+            *registered_context_id_,
+            context_id);
+    }
+}
+
 void MetalEnvImpl::teardown_registered_context() {
     if (registered_context_id_.has_value()) {
         MetalContext::destroy_instance(/*check_device_count=*/false, ContextId{*registered_context_id_});

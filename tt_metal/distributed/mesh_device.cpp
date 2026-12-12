@@ -572,6 +572,46 @@ void MeshDeviceImpl::enqueue_to_thread_pool(ttsl::move_only_function<void()>&& f
 
 void MeshDeviceImpl::wait_for_thread_pool() { dispatch_thread_pool_->wait(); }
 
+bool MeshDeviceImpl::has_active_tensor_prefetcher() const {
+    return tensor_prefetcher_ != nullptr && tensor_prefetcher_->is_active();
+}
+
+std::vector<MemoryPin> MeshDeviceImpl::stop_command_queue_readers_for_quiesce() {
+    // Request every CQ's reader to exit before joining any of them: CQ readers serialize on the
+    // shared FDMeshCommandQueue::reader_thread_pool_mutex_, so joining CQ0 while CQ1 still holds
+    // the mutex waiting for completion data would deadlock before CQ1 sees exit_condition_.
+    for (auto& cq : mesh_command_queues_) {
+        if (cq) {
+            cq->request_stop_completion_queue_reader_for_quiesce();
+        }
+    }
+    std::vector<MemoryPin> deferred_pins;
+    for (auto& cq : mesh_command_queues_) {
+        if (cq) {
+            auto cq_pins = cq->finish_stop_completion_queue_reader_for_quiesce();
+            deferred_pins.insert(
+                deferred_pins.end(), std::make_move_iterator(cq_pins.begin()), std::make_move_iterator(cq_pins.end()));
+        }
+    }
+    return deferred_pins;
+}
+
+void MeshDeviceImpl::shutdown_profilers_for_quiesce() {
+    if (realtime_profiler_) {
+        realtime_profiler_->shutdown();
+        realtime_profiler_.reset();
+    }
+    streaming_profiler_.reset();
+}
+
+void MeshDeviceImpl::abandon_profilers_for_quiesce(bool keep_dma_pinned) {
+    if (realtime_profiler_) {
+        realtime_profiler_->abandon_for_quiesce(keep_dma_pinned);
+        realtime_profiler_.reset();
+    }
+    streaming_profiler_.reset();
+}
+
 std::map<int, std::shared_ptr<MeshDevice>> MeshDevice::create_unit_meshes(
     const std::vector<int>& device_ids,
     size_t l1_small_size,
@@ -1194,8 +1234,16 @@ bool MeshDeviceImpl::close_impl(MeshDevice* pimpl_wrapper) {
 
     // Shut down the CQ first so dispatch_s sends TERMINATE to the profiler core with the
     // final buffer; the push kernel, receiver thread, and callbacks must still be alive.
+    // A normal first close of a mesh-owned context calls MetalContext::destroy_instance(), so
+    // ~MeshDevice()'s repeated close_impl() must only query quiesce state while the context lives.
+    const auto quiesce_state = MetalContext::instance_exists(context_id_)
+                                   ? MetalContext::instance(context_id_).quiesce_context_state()
+                                   : MetalContext::QuiesceContextState::None;
+    const bool skip_quiesce_hw = (quiesce_state != MetalContext::QuiesceContextState::None);
+    const bool keep_dma_pinned_on_timeout = (quiesce_state == MetalContext::QuiesceContextState::QuiesceTimedOut);
+
     if (is_initialized()) {
-        if (metal_env().get_cluster().get_target_device_type() != tt::TargetDevice::Mock) {
+        if (metal_env().get_cluster().get_target_device_type() != tt::TargetDevice::Mock && !skip_quiesce_hw) {
             ReadMeshDeviceProfilerResults(*pimpl_wrapper, ProfilerReadState::LAST_FD_READ);
         }
 
@@ -1240,9 +1288,11 @@ bool MeshDeviceImpl::close_impl(MeshDevice* pimpl_wrapper) {
             }
         }
 
-        for (auto* device : local_devices_) {
-            // Ensure slow dispatch is disabled regardless of current state
-            device->set_smc_dispatch_telemetry_slow_dispatch_enabled(false);
+        if (!skip_quiesce_hw) {
+            for (auto* device : local_devices_) {
+                // Ensure slow dispatch is disabled regardless of current state
+                device->set_smc_dispatch_telemetry_slow_dispatch_enabled(false);
+            }
         }
 
         mesh_command_queues_.clear();
@@ -1255,14 +1305,31 @@ bool MeshDeviceImpl::close_impl(MeshDevice* pimpl_wrapper) {
     // mesh never hold two different regions. It dies with its last holder -- this mesh or a
     // RingAlias -- and clear_aliases() on a released region is safe. release() is idempotent,
     // so the second close_impl() from ~MeshDevice is harmless.
+    // On quiesce timeout, quarantine the HostRegion owner until process exit so dropping the
+    // MeshDevice after close() does not destroy host_region_->pinned_ and unmap DMA pages while
+    // an unquiesced kernel could still access them.
     if (host_region_) {
-        host_region_->release();
+        if (keep_dma_pinned_on_timeout) {
+            static std::mutex quarantine_mutex;
+            static auto* quarantined_host_regions = new std::vector<std::shared_ptr<experimental::HostRegion>>();
+            std::lock_guard<std::mutex> lock(quarantine_mutex);
+            if (std::find(quarantined_host_regions->begin(), quarantined_host_regions->end(), host_region_) ==
+                quarantined_host_regions->end()) {
+                quarantined_host_regions->push_back(host_region_);
+            }
+        } else {
+            host_region_->release();
+        }
     }
 
     // Tear down RT profiler after the CQ has shut down (so dispatch_s has already issued
     // the final TERMINATE) but before the rest of the device teardown.
     if (realtime_profiler_) {
-        realtime_profiler_->shutdown();
+        if (skip_quiesce_hw) {
+            realtime_profiler_->abandon_for_quiesce(keep_dma_pinned_on_timeout);
+        } else {
+            realtime_profiler_->shutdown();
+        }
         realtime_profiler_.reset();
     }
     streaming_profiler_.reset();
@@ -1272,7 +1339,7 @@ bool MeshDeviceImpl::close_impl(MeshDevice* pimpl_wrapper) {
     // we still wait for the kernel's natural num_layers exit so the pipes / receivers it
     // touches remain valid until it returns.
     if (tensor_prefetcher_) {
-        if (tensor_prefetcher_->is_active()) {
+        if (tensor_prefetcher_->is_active() && !skip_quiesce_hw) {
             log_warning(
                 tt::LogMetal,
                 "Tensor prefetcher was active at MeshDevice close; auto-stopping. Call "
@@ -1303,7 +1370,9 @@ bool MeshDeviceImpl::close_impl(MeshDevice* pimpl_wrapper) {
         // (needs the cluster to map chip -> MMIO IDs). Must run before
         // destroy_instance below, and only on the first close_impl call.
         // Skip for mock devices — they never create pinned DMA regions.
-        if (metal_env().get_cluster().get_target_device_type() != tt::TargetDevice::Mock) {
+        // Also skip on quiesce timeout so pinned DMA regions remain mapped until process exit.
+        if (metal_env().get_cluster().get_target_device_type() != tt::TargetDevice::Mock &&
+            !keep_dma_pinned_on_timeout) {
             experimental::PinnedMemoryCache::instance().release_for_device(*pimpl_wrapper);
         }
         // Last: dropping it can destroy the parent, whose MetalContext owns this mesh's devices.
@@ -1314,11 +1383,22 @@ bool MeshDeviceImpl::close_impl(MeshDevice* pimpl_wrapper) {
     // To support multiple MeshDevice from the same system mesh this cleanup needs to be
     // uplifted to the MetalEnv level.
     // https://github.com/tenstorrent/tt-metal/issues/21500
+    // After quiesce_for_soft_reset(), keep MetalContext alive instead of destroying it inline so
+    // Cluster::~Cluster() does not run during close_impl() (preserving QuiesceTimedOut state and
+    // avoiding premature UMD close_device() calls before/during soft-reset).
     if (destroy_metal_context_instance_on_close_) {
-        // The devices must be closed while their context still exists. An uninitialized mesh (the parent built by
-        // create_unit_meshes) skips the reset above.
-        scoped_devices_.reset();
-        MetalContext::destroy_instance(false, context_id_);
+        if (!skip_quiesce_hw) {
+            // The devices must be closed while their context still exists. An uninitialized mesh (the parent built by
+            // create_unit_meshes) skips the reset above.
+            scoped_devices_.reset();
+            MetalContext::destroy_instance(false, context_id_);
+        } else {
+            // Retain MetalContext across close() (preserving QuiescedForSoftReset / QuiesceTimedOut
+            // state and avoiding premature UMD close_device()), and transfer ownership to MetalEnvImpl
+            // so subsequent open_mesh_device/open_unit_mesh calls on the same env reuse this context
+            // and ~MetalEnv() tears it down before env_ becomes dangling.
+            metal_env().adopt_registered_context(context_id_.get());
+        }
         destroy_metal_context_instance_on_close_ = false;
     }
 

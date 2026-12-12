@@ -28,6 +28,7 @@
 #include <tt-metalium/mesh/legacy/device.hpp>
 #include <tt-metalium/mesh/dispatch_core_config.hpp>
 #include <tt-metalium/vocabulary/hal_types.hpp>
+#include <tt-metalium/memory/utils/memory_pin.hpp>
 #include <tt-metalium/mesh/mesh_config.hpp>
 #include <tt-metalium/vocabulary/mesh_coord.hpp>
 #include <tt-metalium/mesh/mesh_device_view.hpp>
@@ -584,6 +585,13 @@ public:
     // Currently expose users to the dispatch thread pool through the MeshDevice
     void enqueue_to_thread_pool(ttsl::move_only_function<void()>&& f);
     void wait_for_thread_pool();
+
+    // Internal hooks used by experimental::quiesce_for_soft_reset().
+    std::unique_lock<std::mutex> acquire_api_unique_lock() { return std::unique_lock<std::mutex>(api_mutex_); }
+    bool has_active_tensor_prefetcher() const;
+    std::vector<MemoryPin> stop_command_queue_readers_for_quiesce();
+    void shutdown_profilers_for_quiesce();
+    void abandon_profilers_for_quiesce(bool keep_dma_pinned);
     static std::shared_ptr<MeshDevice> create(
         const MeshDeviceConfig& config,
         size_t l1_small_size = DEFAULT_L1_SMALL_SIZE,

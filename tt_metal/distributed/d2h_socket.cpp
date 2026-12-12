@@ -555,7 +555,8 @@ D2HSocket::~D2HSocket() noexcept {
     // object is alive but its command queues are gone, its service cores are already released and
     // the host FIFO window is unmapped. Each device-side step then costs a full barrier timeout and
     // a failed L1 release, per socket, so gate them on the mesh actually being open.
-    const bool device_live = mesh_device_ != nullptr && mesh_device_->is_initialized();
+    const bool device_live = mesh_device_ != nullptr && mesh_device_->is_initialized() &&
+                             !mesh_device_->impl().metal_context().skip_hw_teardown_after_quiesce();
     try {
         if (!exported_ && device_live) {
             barrier(1000);

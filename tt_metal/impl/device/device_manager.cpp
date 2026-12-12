@@ -702,8 +702,10 @@ bool DeviceManager::close_devices(const std::vector<Device*>& devices, bool /*sk
 
     // The command queues are drained by now, and the fabric still runs, so the last snapshot of a run sees neither
     // undelivered traffic nor the teardown of the routers.
-    for (const auto& dev_id : devices_to_close) {
-        host_capture::end_run(ctx_, *this->get_active_device(dev_id));
+    if (!ctx_.skip_hw_teardown_after_quiesce()) {
+        for (const auto& dev_id : devices_to_close) {
+            host_capture::end_run(ctx_, *this->get_active_device(dev_id));
+        }
     }
 
     // Teardown in reverse initialization order.  Dispatch/Fabric/Profiler are

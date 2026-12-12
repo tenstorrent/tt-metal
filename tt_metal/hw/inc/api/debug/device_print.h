@@ -21,6 +21,10 @@
 
 #if !defined(ENV_LLK_INFRA)
 #include "risc_common.h"
+#include "internal/quiesce_common.h"
+FORCE_INLINE bool device_print_quiesce_requested() { return quiesce_debug_escape_requested(); }
+#else
+constexpr FORCE_INLINE bool device_print_quiesce_requested() { return false; }
 #endif
 
 #if defined(KERNEL_BUILD)
@@ -1627,6 +1631,11 @@ DEVICE_PRINT_ALWAYS_INLINE uint32_t wait_for_space(
     }
 #endif
 
+    if (device_print_quiesce_requested()) {
+        device_print_buffer->aux.wpos = DEBUG_PRINT_SERVER_DISABLED_MAGIC;
+        return 0;
+    }
+
     uint32_t write_position;
     while (true) {
         write_position = device_print_buffer->aux.wpos;
@@ -1692,8 +1701,11 @@ DEVICE_PRINT_ALWAYS_INLINE uint32_t wait_for_space(
 #if DEVICE_PRINT_DISPATCH_ENABLED
             ::device_print_dispatcher_execute_hook();
 #endif
-            // If we've closed the device, we've now disabled printing on it, don't hang.
-            if ((device_print_buffer->aux.wpos & disabled_magic_bit) != 0) {
+            // If we've closed or quiesced the device, don't hang waiting on the host reader.
+            if ((device_print_buffer->aux.wpos & disabled_magic_bit) != 0 || device_print_quiesce_requested()) {
+                if (device_print_quiesce_requested()) {
+                    device_print_buffer->aux.wpos = DEBUG_PRINT_SERVER_DISABLED_MAGIC;
+                }
                 return 0;
             }
             // Read new read position for next check

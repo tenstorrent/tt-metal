@@ -167,6 +167,10 @@ private:
     std::atomic<uint32_t> num_outstanding_reads_ = 0;
     // Exit signal for the completion queue reader
     std::atomic<bool> exit_condition_ = false;
+    // Pending read MemoryPins stashed while stopping the completion queue reader for quiesce so
+    // they are not dropped (triggering PinnedMemoryCache::release / EventSynchronize) before
+    // hardware quiesce finishes.
+    std::vector<MemoryPin> quiesce_deferred_memory_pins_;
     // Completion Queue Reader thread
     std::thread completion_queue_reader_thread_;
     // Global Mutex (used by both CQs) to safely use the reader_thread_pool_
@@ -353,6 +357,8 @@ public:
     void finish_and_reset_in_use() override;
     void throw_if_reader_failed() override;
     bool in_use() override { return in_use_.load(); }
+    void request_stop_completion_queue_reader_for_quiesce() override;
+    std::vector<MemoryPin> finish_stop_completion_queue_reader_for_quiesce() override;
 };
 
 }  // namespace tt::tt_metal::distributed

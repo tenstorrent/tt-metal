@@ -105,6 +105,15 @@ void DispatchKernelInitializer::teardown(std::unordered_set<InitializerKey>& ini
         return;
     }
 
+    // After quiesce_for_soft_reset(), dispatch cores are already parked (or timed out) and teardown
+    // must not issue any further FD commands or L1 termination writes.
+    if (descriptor_->metal_context().skip_hw_teardown_after_quiesce()) {
+        devices_.clear();
+        initialized_ = false;
+        init_done.erase(key);
+        return;
+    }
+
     // After a device error the dispatcher is stuck on the failed worker and never runs terminate; the RISC reset
     // in RiscFirmwareInitializer::teardown stops the dispatch cores instead.
     const bool dispatch_live = !descriptor_->metal_context().device_error_detected();

@@ -513,6 +513,7 @@ void PrefetchKernel::CreateKernel() {
         {"TO_MESH_ID", std::to_string(dependent_config_.to_mesh_id.value_or(0))},
         {"IS_D_VARIANT", std::to_string(static_config_.is_d_variant.value())},
         {"IS_H_VARIANT", std::to_string(static_config_.is_h_variant.value())},
+        {"DISPATCH_S_ENABLED", std::to_string(get_dispatch_query_manager_ref().dispatch_s_enabled())},
     };
 
     const auto& my_dispatch_constants = get_dispatch_mem_map();
