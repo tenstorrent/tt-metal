@@ -57,26 +57,15 @@ class TtKimiK3Runtime(TtPrefillRuntime):
         """
         return 1 + self.config.first_layer_idx // KimiK3Config.ATTN_RES_BLOCK_SIZE
 
-    def _pack_activation(self, hidden, partial):
-        """The drafter partial rides the handoff as one more plane after the AttnRes ones: the payload is
-        already [1, planes, rows, H], and widening it to 2H would double every sealed plane too."""
-        packed = ttnn.concat([hidden, partial], dim=1)
-        ttnn.deallocate(hidden)
-        ttnn.deallocate(partial)
-        return packed
-
-    def _unpack_activation(self, packed):
-        """Inverse of `_pack_activation`: every plane but the last is the AttnRes payload, the last is the partial."""
-        hidden_planes = packed.shape[1] - 1
-        hidden = ttnn.slice(packed, [0, 0, 0, 0], [1, hidden_planes, packed.shape[2], packed.shape[3]])
-        partial = ttnn.slice(packed, [0, hidden_planes, 0, 0], list(packed.shape))
-        return hidden, partial
+    @property
+    def dflash_partial_separate_segment(self) -> bool:
+        """Send the drafter partial as its own D2D segment instead of concatenating onto the AttnRes planes,
+        eliminating the per-hop concat/slice/copy of up to 8 hidden planes."""
+        return self.config.dflash_enabled
 
     def make_placeholder_activation(self, dflash_packed=True):
-        """Under DSpark the packed form is built the way it is sent: the AttnRes planes plus the partial's."""
-        if not (self.config.dflash_enabled and dflash_packed):
-            return super().make_placeholder_activation(dflash_packed)
-        return self._pack_activation(super().make_placeholder_activation(False), self._make_partial_placeholder())
+        """Hidden AttnRes planes only; under DFlash the partial travels in its own D2D segment."""
+        return super().make_placeholder_activation(dflash_packed=False)
 
     def _make_partial_placeholder(self):
         """One plane at the hidden's width: the partial alone, without the AttnRes planes beside it."""
@@ -86,7 +75,9 @@ class TtKimiK3Runtime(TtPrefillRuntime):
         return partial
 
     def _dflash_tap_layer(self, target_layer_idx: int) -> int:
-        """DSpark taps target t at layer t+1's attention input, so tap 23 belongs to the rank starting at 24."""
+        """DSpark and DFlash2 (MLA, K3.1 taps 7/23/51/67/83/91) tap target t at layer t+1's attention input
+        (``aggregate_stream``, verified against blaze ``generate_k31_mla_trace.py`` and SGLang's K3 attn_res
+        read before attn_norm)."""
         return target_layer_idx + 1
 
     @property
@@ -221,9 +212,9 @@ class TtKimiK3Runtime(TtPrefillRuntime):
 
     def kv_migration_stages(self, kv_caches, first_layer_idx=None, num_my_layers=None):
         """One stage per table config, always, in config order: kvpe, the DSA index cache when the model has
-        an indexer (Kimi-K3.1), KDA recurrent, KDA convolution. Under DSpark the drafter's K and V follow, as
-        in the shared runtime. The index cache shares the kvpe cache's slabs, so its stage is numbered the
-        same way.
+        an indexer (Kimi-K3.1), KDA recurrent, KDA convolution. Under DFlash the drafter's stages follow, as
+        in the shared runtime: K and V for DSpark (GQA), one latent stage for DFlash2 (MLA). The index cache
+        shares the kvpe cache's slabs, so its stage is numbered the same way.
 
         Kimi-K3 writes a KV slab on 24 of its 93 layers, so a 12-layer rank owns 3. The shared
         implementation reports the rank's LAYER span, which disagrees with the cache it describes
@@ -298,8 +289,8 @@ class TtKimiK3Runtime(TtPrefillRuntime):
             raise RuntimeError(f"KDA slabs hold {slabs.num_slots} slots but the runtime serves {self.config.num_users}")
 
     def _dflash_stages(self, end_layer: int):
-        """The drafter's K and V after the model's stages. Their rows continue the model's layer axis (93..97 on
-        the tail), where the drafter's layer completions are numbered too."""
+        """The drafter's stages after the model's stages (K and V, or the MLA latent). Their rows continue the
+        model's layer axis (93..97 on the tail), where the drafter's layer completions are numbered too."""
         return self._dflash_migration_stages(end_layer) if self.config.dflash_enabled else []
 
     def kv_table_layer_rows(self, stage_layouts):

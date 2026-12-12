@@ -15,7 +15,8 @@ scaled-FP8 kvpe and bf8 indexer key cache.
 
 What this class overrides is identity and artifacts: K3.1's weights are all retrained, so nothing
 recorded against the K3 checkpoint (TTNN cache, golden traces, DFlash drafter, MLA reference) is valid
-for it. Every DSA layer owns its indexer, so no top-k selection crosses a pipeline split and
+for it. Its own drafter is DFlash2 (MLA), attached with ``PREFILL_DFLASH=1 DFLASH_HF_MODEL=<checkpoint>``.
+Every DSA layer owns its indexer, so no top-k selection crosses a pipeline split and
 ``passes_indexer_indices`` keeps the base default (False).
 
 Select it with ``PREFILL_MODEL=kimi_k3_1``.
@@ -50,8 +51,16 @@ class KimiK31Adapter(KimiK3Adapter):
     kda_golden_default = None
     mla_trace_defaults = ()
 
-    # Kimi-K3-DSpark was trained against K3, not K3.1.
-    supports_dflash = False
+    # RadixArk/Kimi-K3.1-Dflash2-Preview (DFlash2, MLA): five draft layers reading six taps, 7/23/51/67/83/91, of
+    # K3.1's attn_res stream -- the read `TtKimiK3Block` hands `attn_input_tap` (tap t at layer t+1's attention
+    # input, `TtKimiK3Runtime._dflash_tap_layer`). The runtime picks the MLA drafter from the checkpoint's
+    # config.json and publishes its one 576-wide latent cache as table config "dflash_latent", after the four
+    # model configs, on layers 93..97.
+    #
+    # Opt-in twice over: PREFILL_DFLASH=1 AND a checkpoint in DFLASH_HF_MODEL. No default checkpoint, on purpose:
+    # K3's (Kimi-K3-DSpark) was trained against K3 and would build against K3.1 without complaint (93 x 7168
+    # both), and the preview drafter sits in a personal scratch directory.
+    supports_dflash = True
     # Packed forwards (K3's supports_packed_forward, inherited). Each DSA layer runs its own indexer per chunk
     # (index-key write and top-k against that chunk's slot and prefix) inside TtKimiK3Block.forward_packed. No
     # top-k crosses a layer or a pipeline boundary (passes_indexer_indices is False), so PP4 needs no
@@ -76,7 +85,11 @@ class KimiK31Adapter(KimiK3Adapter):
         return None
 
     dflash_model_default = ""
-    dflash_golden_default = ""
+    # Latent golden [5, 8192, 576] fp32 built from the CI trace's real attn_res taps (vllm-d06690a4-10240tok,
+    # paired with kimi_k31_pro_10k_v2_conv2) via mla_latent.context_latents against Kimi-K3.1-Dflash2-Preview.
+    dflash_golden_default = (
+        "/mnt/weka/model-cache/scratch/moonshotai/Kimi-K3.1-Cache/golden/kimi_k31_dflash2_preview_10k_v2"
+    )
 
     # --- test metadata ---
     hf_repo_id = "moonshotai/Kimi-K3.1-Pro"

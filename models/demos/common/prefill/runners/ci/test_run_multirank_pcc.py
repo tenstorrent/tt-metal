@@ -49,7 +49,7 @@ def record(kind):
     prefix = f"{time.monotonic_ns():020d}-"
     with tempfile.NamedTemporaryFile(mode="w", prefix=prefix, suffix=".json", dir=root / "records", delete=False) as f:
         selected_env = {key: value for key, value in os.environ.items()
-                        if key.startswith(("PREFILL_", "TEST_", "TT_MESH_", "TT_METAL_OPERATION_", "OMPI_COMM_WORLD_RANK"))}
+                        if key.startswith(("PREFILL_", "DFLASH_", "TEST_", "TT_MESH_", "TT_METAL_OPERATION_", "OMPI_COMM_WORLD_RANK"))}
         json.dump({"kind": kind, "args": args, "env": selected_env}, f)
 
 def shell_command():
@@ -247,6 +247,8 @@ elif args[:1] == ["-m"] and args[1].endswith("prefill_producer"):
                 verdict["per_cache"]["kvpe"] = float("nan")
         filename_rank = num_ranks if rank == last and mode == "wrong_rank" else rank
         (verdict_dir / ("rank%d.json" % filename_rank)).write_text(json.dumps(verdict))
+    if os.environ.get("PREFILL_DFLASH_PCC"):
+        print("[producer] kv_cache_pcc_complete min_dflash_pcc=0.98", flush=True)
     (root / "producer_done").touch()
 elif args and args[0].endswith("summarize_ci_run.py") and ("--ready-ranks" in args or "--output-check" in args):
     # The launcher's readiness check and the perf-only output gate run the real lookup.
@@ -261,6 +263,8 @@ elif args and args[0].endswith("summarize_ci_run.py"):
             "chunk_index": {"@5k": 0, "@55k": 10},
             "throughput_tok_s": {"@5k": 37234.8, "@55k": float(os.environ["TEST_TPS"])},
         }))
+elif args and args[0].endswith("check_table_configs.py"):
+    record("dflash_table_check")
 elif args and args[0].endswith("plot_pipeline_trace.py"):
     pass
 elif args == ["-c", "import matplotlib"]:
@@ -322,6 +326,7 @@ class MultirankPccHarnessTests(unittest.TestCase):
             "kimi_k3_packed.json",
             "kimi_k3_1.json",
             "kimi_k3_1_packed.json",
+            "kimi_k3_1_dflash.json",
             "glm53.json",
             "glm53_4x4.json",
             "glm53_4x4_packed.json",
@@ -868,6 +873,31 @@ class MultirankPccHarnessTests(unittest.TestCase):
                 self.assertEqual(result.returncode, 2, result.stdout + result.stderr)
                 self.assertIn("--variant packed runs the 4x4 configs", result.stderr)
                 self.assertFalse([r for r in records if r["kind"] in ("runner", "producer")])
+
+    def test_kimi_k3_1_dflash_sc4_rr_and_refusals(self):
+        """kimi_k3_1 --variant dflash runs on 4x4 SC4 configs (sc4, sc4_rr) with kimi_k3_1_dflash.json (58 users)
+        and refuses sc1 / 8x4 configs before launch."""
+        result, records = self.run_harness(
+            "kimi_k3_1", config="sc4_rr", hosts=self.SC4_HOSTS, args=["--variant", "dflash"]
+        )
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        runner = self.one_record(records, "runner")["env"]
+        self.assertTrue(runner["PREFILL_MANIFEST"].endswith("manifests/kimi_k3_1_dflash.json"))
+        self.assertEqual(runner["PREFILL_STAGE_HOSTS"], "1,2,1,2,1,2,1,2")
+        self.assertIn("DFLASH_HF_MODEL", runner)
+        producer = self.one_record(records, "producer")["env"]
+        self.assertIn("DFLASH_HF_MODEL", producer)
+        self.assertEqual(producer["PREFILL_DFLASH_PCC"], "0.85")
+        self.assertEqual(len([r for r in records if r["kind"] == "dflash_table_check"]), 1)
+        self.assertIn("PCC GATE PASS", result.stdout)
+        for config in ("sc1", "sc1_8x4", "sc4_8x4"):
+            with self.subTest(config=config):
+                bad, bad_records = self.run_harness(
+                    "kimi_k3_1", config=config, hosts=self.SC4_HOSTS, args=["--variant", "dflash"]
+                )
+                self.assertEqual(bad.returncode, 2, bad.stdout + bad.stderr)
+                self.assertIn("--variant dflash runs the 4x4 SC4 configs", bad.stderr)
+                self.assertFalse([r for r in bad_records if r["kind"] in ("runner", "producer")])
 
     def test_a_capacity_probe_sends_its_own_request_at_its_own_slot_count(self):
         """PREFILL_REQUEST_LEN replaces the config's request (K3.1 sc1: 1049600) and PREFILL_NUM_USERS the slots."""

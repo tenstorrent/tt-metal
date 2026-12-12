@@ -25,6 +25,7 @@ SHARDING (sequence-parallel):
 from __future__ import annotations
 
 import math
+from pathlib import Path
 from typing import Callable, Optional, Tuple, Union
 
 import torch
@@ -33,7 +34,8 @@ import ttnn
 from models.demos.deepseek_v3_d_p.tt.dflash_prefill.dflash_drafter_config import DFlashDrafterConfig
 from models.demos.deepseek_v3_d_p.tt.dflash_prefill.utils import build_drafter_rope_hf_config
 from models.demos.deepseek_v3_d_p.tt.mla.rope import RotarySetup, interleaved_to_halfsplit_perm
-from models.demos.deepseek_v3_d_p.tt.tt_distributed_rms_norm import TtDistributedRmsNorm
+from models.demos.deepseek_v3_d_p.tt.tt_distributed_rms_norm import TtDistributedRmsNorm, _supports_high_bw_all_gather
+from models.demos.deepseek_v3_d_p.utils.weight_cache_dump import weight_cache_dump_mode
 
 WEIGHT_DTYPE = ttnn.bfloat8_b  # fc / k_proj / v_proj projection weights
 NORM_WEIGHT_DTYPE = ttnn.bfloat16  # k_norm RMSNorm weight
@@ -49,7 +51,7 @@ class TtDFlashDrafter:
         self,
         mesh_device: ttnn.MeshDevice,
         config: DFlashDrafterConfig,
-        state_dict: dict,
+        state_dict: Optional[dict] = None,
         *,
         sp_axis: int = 0,
         tp_axis: int = 1,
@@ -59,6 +61,7 @@ class TtDFlashDrafter:
         topology: Union[ttnn.Topology, Tuple[ttnn.Topology, ttnn.Topology]] = ttnn.Topology.Linear,
         owned_target_layer_ids: Optional[tuple] = None,
         build_kv_tail: bool = True,
+        weight_cache_path: Optional[Path] = None,
     ):
         self.mesh_device = mesh_device
         self.config = config
@@ -67,6 +70,7 @@ class TtDFlashDrafter:
         self.tp_factor = mesh_device.shape[tp_axis]
         self.sp_factor = mesh_device.shape[sp_axis]
         self.num_links = num_links
+        self.weight_cache_path = Path(weight_cache_path) if weight_cache_path is not None else None
         # `topology` may arrive per-axis (2-tuple) from the runner; all of this drafter's ccl ops run along
         # tp_axis, so collapse to that axis's scalar. Tests pass a scalar directly (isinstance guard).
         self.topology = topology[tp_axis] if isinstance(topology, tuple) else topology
@@ -90,10 +94,7 @@ class TtDFlashDrafter:
             self.cache_seq % self.sp_factor == 0
         ), f"seq-parallel needs cache_seq {self.cache_seq} divisible by sp {self.sp_factor}"
 
-        assert (
-            config.num_key_value_heads % self.tp_factor == 0
-        ), f"num_kv_heads {config.num_key_value_heads} must be divisible by tp {self.tp_factor}"
-        self.kv_heads_local = config.num_key_value_heads // self.tp_factor
+        self._validate_tail_geometry()
 
         self.default_compute_kernel_config = ttnn.init_device_compute_kernel_config(
             mesh_device.arch(),
@@ -111,7 +112,7 @@ class TtDFlashDrafter:
             raise NotImplementedError(
                 f"rope_convention={config.rope_convention!r} is not supported for DFlash: use 'interleaved'"
             )
-        self._load_weights(state_dict)
+        self._load_weights(state_dict or {})
         self._rope: Optional[dict] = None
         if self.build_kv_tail:
             assert self.chunk_size is not None, "chunk_size is required to build the drafter rope table (KV-tail rank)"
@@ -138,8 +139,21 @@ class TtDFlashDrafter:
         self._running_sharded: Optional[ttnn.Tensor] = None
         # False when _running_sharded is the caller's persistent buffer (import_partial(owned=False)).
         self._running_owned = True
+        # Persistent DRAM scratch for high_bw_all_gather of target_hidden [1,1,seq,H]; allocated once during
+        # pre-capture warmup and reused across forwards so traced replays stay allocation-free.
+        self._target_hidden_gathered: Optional[ttnn.Tensor] = None
+        self._target_hidden_from_scratch = False
 
     # ------------------------------------------------------------------ setup
+    def _validate_tail_geometry(self) -> None:
+        """Attention-mode-specific shape checks, run before any weight is loaded. GQA splits its kv-heads
+        across TP (column-parallel k/v_proj)."""
+        assert self.config.is_mla is False, "TtDFlashDrafter is the GQA drafter; use TtDFlashMlaDrafter for MLA"
+        assert (
+            self.config.num_key_value_heads % self.tp_factor == 0
+        ), f"num_kv_heads {self.config.num_key_value_heads} must be divisible by tp {self.tp_factor}"
+        self.kv_heads_local = self.config.num_key_value_heads // self.tp_factor
+
     def _mesh_mappers(self):
         """Row-parallel (shard tensor dim 0 on TP) and column-parallel (shard tensor dim 1 on TP)
         2D-weight mappers, replicating on the SP axis.
@@ -153,86 +167,166 @@ class TtDFlashDrafter:
         mapper_col = ttnn.ShardTensor2dMesh(self.mesh_device, mesh_shape=tuple(self.mesh_device.shape), dims=col)
         return mapper_row, mapper_col
 
+    def _cache_name(self, name: str) -> Optional[str]:
+        return str(self.weight_cache_path / f"dflash.{name}") if self.weight_cache_path is not None else None
+
+    @staticmethod
+    def _cache_file(cache_path: Path, name: str, dtype: ttnn.DataType, layout: ttnn.Layout) -> Path:
+        return cache_path / f"dflash.{name}_dtype_{dtype.name}_layout_{layout.name}.tensorbin"
+
+    @classmethod
+    def _fc_cache_key(cls, target_layer_idx: int, tp_factor: int, tp_axis: int) -> str:
+        return f"fc_slice.target_{target_layer_idx}.tp{tp_factor}.tpaxis{tp_axis}"
+
+    @classmethod
+    def _tail_cache_files(cls, cache_path: Path, config: DFlashDrafterConfig) -> list[Path]:
+        files: list[Path] = []
+        for i in range(config.num_hidden_layers):
+            files.append(cls._cache_file(cache_path, f"layer_{i}.k_proj", WEIGHT_DTYPE, ttnn.TILE_LAYOUT))
+            files.append(cls._cache_file(cache_path, f"layer_{i}.v_proj", WEIGHT_DTYPE, ttnn.TILE_LAYOUT))
+            files.append(cls._cache_file(cache_path, f"layer_{i}.k_norm", NORM_WEIGHT_DTYPE, ttnn.ROW_MAJOR_LAYOUT))
+        return files
+
+    @classmethod
+    def check_cache_complete(
+        cls,
+        cache_path: Path,
+        config: DFlashDrafterConfig,
+        *,
+        owned_target_layer_ids: tuple,
+        build_kv_tail: bool,
+        tp_factor: int,
+        tp_axis: int,
+    ) -> bool:
+        """Whether every drafter weight this rank loads is already present in ``cache_path``."""
+        cache_path = Path(cache_path)
+        if not cache_path.is_dir():
+            return False
+        for target_id in owned_target_layer_ids:
+            if not cls._cache_file(
+                cache_path, cls._fc_cache_key(target_id, tp_factor, tp_axis), WEIGHT_DTYPE, ttnn.TILE_LAYOUT
+            ).exists():
+                return False
+        if not build_kv_tail:
+            return True
+        if not any(cache_path.glob("dflash.hidden_norm_weight*.tensorbin")):
+            return False
+        return all(p.exists() for p in cls._tail_cache_files(cache_path, config))
+
+    def _linear_w(self, torch_w: torch.Tensor, mapper, cache_name: Optional[str] = None) -> ttnn.Tensor:
+        """HF Linear weight [out, in] -> device [in, out] (what ttnn.linear wants), bf8, DRAM."""
+        t = torch_w.transpose(-2, -1).contiguous()
+        return ttnn.as_tensor(
+            t,
+            device=self.mesh_device,
+            dtype=WEIGHT_DTYPE,
+            layout=ttnn.TILE_LAYOUT,
+            memory_config=ttnn.DRAM_MEMORY_CONFIG,
+            mesh_mapper=mapper,
+            cache_file_name=cache_name,
+            cache_dump_mode=weight_cache_dump_mode(),
+        )
+
+    def _norm_w(self, torch_w: torch.Tensor, cache_name: Optional[str] = None) -> ttnn.Tensor:
+        """RMSNorm weight [dim] -> [1, 1, dim/32, 32] ROW_MAJOR bf16, replicated (matches ttMLA)."""
+        t = torch_w.reshape(1, 1, -1, ttnn.TILE_SIZE)
+        return ttnn.as_tensor(
+            t,
+            device=self.mesh_device,
+            dtype=NORM_WEIGHT_DTYPE,
+            layout=ttnn.ROW_MAJOR_LAYOUT,
+            memory_config=ttnn.DRAM_MEMORY_CONFIG,
+            mesh_mapper=ttnn.ReplicateTensorToMesh(self.mesh_device),
+            cache_file_name=cache_name,
+            cache_dump_mode=weight_cache_dump_mode(),
+        )
+
     def _load_weights(self, state_dict: dict):
         cfg = self.config
-        H, kv_dim, D = cfg.hidden_size, cfg.kv_dim, cfg.head_dim
-        mapper_row, mapper_col = self._mesh_mappers()
-        replicate = ttnn.ReplicateTensorToMesh(self.mesh_device)
-
-        def _linear_w(torch_w, mapper):
-            # torch_w is the HF Linear weight [out, in]; ttnn.linear wants [in, out].
-            t = torch_w.transpose(-2, -1).contiguous()
-            return ttnn.as_tensor(
-                t,
-                device=self.mesh_device,
-                dtype=WEIGHT_DTYPE,
-                layout=ttnn.TILE_LAYOUT,
-                memory_config=ttnn.DRAM_MEMORY_CONFIG,
-                mesh_mapper=mapper,
-            )
-
-        def _norm_w(torch_w):
-            # RMSNorm weight [dim] -> [1, 1, dim/32, 32] ROW_MAJOR bf16, replicated (matches ttMLA).
-            t = torch_w.reshape(1, 1, -1, ttnn.TILE_SIZE)
-            return ttnn.as_tensor(
-                t,
-                device=self.mesh_device,
-                dtype=NORM_WEIGHT_DTYPE,
-                layout=ttnn.ROW_MAJOR_LAYOUT,
-                memory_config=ttnn.DRAM_MEMORY_CONFIG,
-                mesh_mapper=replicate,
-            )
+        H = cfg.hidden_size
+        mapper_row, _ = self._mesh_mappers()
+        _linear_w = self._linear_w
 
         # FC context projection, one row-parallel block per target layer: fc(concat[h_1..h_n]) == Σ_i fc_slice_i
         # @ h_i, so it accumulates at tap time. Build only this rank's owned blocks (columns keyed by target id).
         all_targets = list(cfg.target_layer_ids)
-        fc_full = state_dict["fc.weight"]  # [H, n*H]
+        fc_full = state_dict.get("fc.weight")  # [H, n*H] (absent when loading from a complete TTNN cache)
+        if fc_full is None and self.weight_cache_path is None and self.owned_target_layer_ids:
+            raise KeyError("fc.weight missing from drafter state_dict (and weight_cache_path is None)")
         self.fc_slices = {}  # global_layer_idx -> device tensor [H(in), H(out)]
         for global_idx in self.owned_target_layer_ids:
-            pos = all_targets.index(global_idx)  # this layer's column block within the full fc
-            sl = fc_full[:, pos * H : (pos + 1) * H]  # [H(out), H(in)]
-            self.fc_slices[global_idx] = _linear_w(sl, mapper_row)
+            if fc_full is not None:
+                pos = all_targets.index(global_idx)  # this layer's column block within the full fc
+                sl = fc_full[:, pos * H : (pos + 1) * H]  # [H(out), H(in)]
+            else:
+                sl = torch.empty(H, H)
+            cache_name = self._cache_name(self._fc_cache_key(global_idx, self.tp_factor, self.tp_axis))
+            self.fc_slices[global_idx] = _linear_w(sl, mapper_row, cache_name=cache_name)
 
         # The tail (hidden_norm + per-draft-layer k/v/norm/rope) runs ONLY on the build_kv_tail rank; non-tail
         # ranks accumulate + forward the FC partial and skip materializing these tensors.
         if not self.build_kv_tail:
             self.hidden_norm = None
-            self.k_proj, self.v_proj, self.k_norm = [], [], []
+            self._clear_tail_weights()
             return
 
         # hidden_norm spans the full H=7168 → it MUST be the DISTRIBUTED (TP-sharded) norm, exactly
         # like the model's attn_norm/ffn_norm. A plain ttnn.rms_norm over the replicated 7168 forces
         # one core to hold 7168-wide (224-tile) CBs and overflows L1. cluster_axis=tp_axis matches the
         # H/tp shard it consumes (see tap(): fused reduce-scatter; forward(): norm -> all_gather).
+        hidden_norm_w = state_dict.get("hidden_norm.weight")
+        if hidden_norm_w is None and self.weight_cache_path is None:
+            raise KeyError("hidden_norm.weight missing from drafter state_dict (and weight_cache_path is None)")
         self.hidden_norm = TtDistributedRmsNorm(
             mesh_device=self.mesh_device,
             emb_dim=cfg.hidden_size,
             epsilon=cfg.rms_norm_eps,
-            torch_weight=state_dict["hidden_norm.weight"],
+            torch_weight=hidden_norm_w,
             cluster_axis=self.tp_axis,
             num_links=self.num_links,
             topology=self.topology,
+            weight_cache_path=self.weight_cache_path,
+            cache_name_prefix="dflash.hidden_norm" if self.weight_cache_path is not None else None,
         )
+        self._load_tail_weights(state_dict)
 
+    def _clear_tail_weights(self) -> None:
+        """Non-tail ranks hold no per-draft-layer tensors."""
+        self.k_proj, self.v_proj, self.k_norm = [], [], []
+
+    def _load_tail_weights(self, state_dict: dict) -> None:
+        """Per-draft-layer GQA tail: k/v proj column-parallel (KV heads split across TP), k_norm replicated."""
+        cfg = self.config
+        H, kv_dim, D = cfg.hidden_size, cfg.kv_dim, cfg.head_dim
+        _, mapper_col = self._mesh_mappers()
+        _linear_w, _norm_w = self._linear_w, self._norm_w
         src = torch.argsort(interleaved_to_halfsplit_perm(D))  # [0, 64, 1, 65, ...] for head_dim=128
 
         # Per draft layer: k/v proj column-parallel (KV heads split across TP), per-head k_norm replicated.
         self.k_proj, self.v_proj, self.k_norm = [], [], []
         for i in range(cfg.num_hidden_layers):
-            kw = state_dict[self._K_PROJ.format(i=i)]  # [kv_dim, H]; output rows are per-head head_dim blocks
-            vw = state_dict[self._V_PROJ.format(i=i)]
-            kn = state_dict[self._K_NORM.format(i=i)]  # [head_dim], shared across heads, applied before rope
-            # kw'[h*D + j, :] = kw[h*D + src[j], :] for every head h; kn'[j] = kn[src[j]].
-            kw = kw.view(cfg.num_key_value_heads, D, H)[:, src, :].reshape(kv_dim, H).contiguous()
-            kn = kn[src].contiguous()
-            if cfg.is_dspark:
-                # DSpark's yarn scales cos/sin by this but mla/rope.py's tables don't; RoPE is linear, so it folds
-                # exactly into the gain.
-                dspark_attention_factor = 0.1 * math.log(cfg.rope_factor) + 1.0
-                kn = kn * dspark_attention_factor
-            self.k_proj.append(_linear_w(kw, mapper_col))
-            self.v_proj.append(_linear_w(vw, mapper_col))
-            self.k_norm.append(_norm_w(kn))
+            k_key, v_key, n_key = self._K_PROJ.format(i=i), self._V_PROJ.format(i=i), self._K_NORM.format(i=i)
+            if k_key in state_dict:
+                kw = state_dict[k_key]  # [kv_dim, H]; output rows are per-head head_dim blocks
+                vw = state_dict[v_key]
+                kn = state_dict[n_key]  # [head_dim], shared across heads, applied before rope
+                # kw'[h*D + j, :] = kw[h*D + src[j], :] for every head h; kn'[j] = kn[src[j]].
+                kw = kw.view(cfg.num_key_value_heads, D, H)[:, src, :].reshape(kv_dim, H).contiguous()
+                kn = kn[src].contiguous()
+                if cfg.is_dspark:
+                    # DSpark's yarn scales cos/sin by this but mla/rope.py's tables don't; RoPE is linear, so it folds
+                    # exactly into the gain.
+                    dspark_attention_factor = 0.1 * math.log(cfg.rope_factor) + 1.0
+                    kn = kn * dspark_attention_factor
+            elif self.weight_cache_path is not None:
+                kw = torch.empty(kv_dim, H)
+                vw = torch.empty(kv_dim, H)
+                kn = torch.empty(D)
+            else:
+                raise KeyError(f"{k_key} missing from drafter state_dict (and weight_cache_path is None)")
+            self.k_proj.append(_linear_w(kw, mapper_col, cache_name=self._cache_name(f"layer_{i}.k_proj")))
+            self.v_proj.append(_linear_w(vw, mapper_col, cache_name=self._cache_name(f"layer_{i}.v_proj")))
+            self.k_norm.append(_norm_w(kn, cache_name=self._cache_name(f"layer_{i}.k_norm")))
         assert kv_dim == cfg.num_key_value_heads * D
 
     def reset(self):
@@ -310,35 +404,50 @@ class TtDFlashDrafter:
         self._running_sharded = sharded
         self._running_owned = owned
 
-    def _finalize_sharded_partial(self) -> ttnn.Tensor:
+    def _finalize_sharded_partial(self, *, in_place: bool = False) -> Tuple[ttnn.Tensor, bool]:
         """Add any partial forwarded from upstream ranks to this rank's accumulated, already TP-reduced FC
         shard [1,1,seq,H/tp]. Correct by linearity: Σ_r reduce_scatter(A_r) == reduce_scatter(Σ_r A_r).
-        Consumes _running_sharded; returns the summed sharded partial (full H when tp==1) as a new tensor."""
+        Returns ``(tensor, caller_owns)``.
+
+        When ``in_place=True``, writes the sum into ``self._reduced_accum`` (or passes through a persistent
+        ``_running_sharded`` on 0-tap ranks) with zero allocation and zero clone; the caller must NOT
+        deallocate the returned tensor when ``caller_owns`` is False."""
         if self._reduced_accum is None:
             # This rank owns no target layer this chunk — pass the upstream partial straight through.
             assert self._running_sharded is not None, "_finalize: this rank neither tapped nor imported a partial"
-            out = self._running_sharded if self._running_owned else ttnn.clone(self._running_sharded)
+            if in_place:
+                out, owned = self._running_sharded, self._running_owned
+            else:
+                out = self._running_sharded if self._running_owned else ttnn.clone(self._running_sharded)
+                owned = True
             self._running_sharded = None
-            return out
+            return out, owned
         # PERSISTENT: _reduced_accum is allocated once and rewritten in place by tap(), so it is neither
         # nulled nor deallocated here. The next chunk's first owned tap overwrites it, which is what
         # replaces the old per-chunk reset -- and what lets the verifier forward be trace-captured.
-        # tap() already summed it across TP, so the caller gets its OWN buffer: the sum with the upstream
-        # partial, or a copy -- returning the accumulator would let a downstream deallocate free the buffer
-        # tap() reuses.
         if self._running_sharded is None:
-            return ttnn.clone(self._reduced_accum)
+            if in_place:
+                return self._reduced_accum, False
+            return ttnn.clone(self._reduced_accum), True
+        if in_place:
+            ttnn.add(self._reduced_accum, self._running_sharded, output_tensor=self._reduced_accum)
+            if self._running_owned:
+                ttnn.deallocate(self._running_sharded)
+            self._running_sharded = None
+            return self._reduced_accum, False
         reduced = ttnn.add(self._reduced_accum, self._running_sharded)  # += upstream ranks' partial (same layout)
         if self._running_owned:
             ttnn.deallocate(self._running_sharded)
         self._running_sharded = None
-        return reduced
+        return reduced, True
 
-    def export_partial(self) -> ttnn.Tensor:
+    def export_partial(self, *, in_place: bool = False) -> ttnn.Tensor:
         """Non-tail ranks: return this rank's finalized sharded partial [1,1,seq,H/tp] to forward to the
-        next pipeline rank (packed alongside the hidden over the D2D handoff). Consumes the FC accumulator
-        + imported partial; the CALLER owns the returned tensor."""
-        return self._finalize_sharded_partial()
+        next pipeline rank. With ``in_place=True`` (traced separate-segment D2D send), reuses the persistent
+        accumulator or imported buffer directly with zero allocation and zero clone; otherwise returns a
+        caller-owned tensor."""
+        out, _ = self._finalize_sharded_partial(in_place=in_place)
+        return out
 
     def _split_heads(self, proj: ttnn.Tensor) -> ttnn.Tensor:
         """[1, 1, seq, kv_heads_local*head_dim] -> [1, kv_heads_local, seq, head_dim].
@@ -407,11 +516,7 @@ class TtDFlashDrafter:
         block-cyclic-gathered, so each chip's tap slice is exactly the rows its cache shard will hold, and
         the interleaved indexed rope op derives each chip's shard offset on-device from the whole-cache table
         built once in ``__init__``."""
-        assert self.build_kv_tail, (
-            "forward() on a non-tail drafter (build_kv_tail=False); non-tail ranks forward the partial "
-            "via export_partial instead"
-        )
-        assert d2h_service is None or metadata_msg is not None, "metadata_msg required when d2h_service is set"
+        self._check_forward_args(d2h_service, metadata_msg)
         cfg = self.config
         # Sanity-check the un-sharded cache dims (layer/head_dim are not seq/SP-sharded, so .shape is
         # unambiguous here); the seq (dim 2) capacity is checked in GLOBAL tokens below.
@@ -429,8 +534,69 @@ class TtDFlashDrafter:
         assert (
             k_cache.shape[-1] == cfg.head_dim and v_cache.shape[-1] == cfg.head_dim
         ), f"kv cache head_dim {k_cache.shape[-1]}/{v_cache.shape[-1]} != {cfg.head_dim}"
-        # Combine this rank's accumulated FC partials across TP and add any upstream partial (import_partial).
-        reduced = self._finalize_sharded_partial()  # [1,1,seq,H/tp] (or full H when tp==1)
+        target_hidden = self._context_feature(kv_actual_global, actual_end=actual_end, metadata=metadata)
+
+        for i in range(cfg.num_hidden_layers):
+            k = ttnn.linear(
+                target_hidden,
+                self.k_proj[i],
+                compute_kernel_config=self.default_compute_kernel_config,
+                memory_config=ttnn.DRAM_MEMORY_CONFIG,
+            )
+            v = ttnn.linear(
+                target_hidden,
+                self.v_proj[i],
+                compute_kernel_config=self.default_compute_kernel_config,
+                memory_config=ttnn.DRAM_MEMORY_CONFIG,
+            )
+            k = self._split_heads(k)  # [1, kvh_local, seq, head_dim]
+            v = self._split_heads(v)
+            k = ttnn.rms_norm(
+                k,
+                weight=self.k_norm[i],
+                epsilon=cfg.rms_norm_eps,
+                memory_config=ttnn.DRAM_MEMORY_CONFIG,
+                compute_kernel_config=self.default_compute_kernel_config,
+            )
+            k = self._rope_indexed(k, kv_actual_global, metadata)
+            # The cache is bf8 (align w/ the decode KV cache) while k/v leave the projections in bf16;
+            # update_padded_kv_cache FATALs unless cache and input dtypes match exactly, so typecast down
+            # first — TILE both sides, so no relayout (mirrors MLA _to_cache_format). Keyed off *_cache.dtype
+            # so a bf16-cache caller (override) still works.
+            if k.dtype != k_cache.dtype:
+                k_cast = ttnn.typecast(k, k_cache.dtype)
+                ttnn.deallocate(k)
+                k = k_cast
+            if v.dtype != v_cache.dtype:
+                v_cast = ttnn.typecast(v, v_cache.dtype)
+                ttnn.deallocate(v)
+                v = v_cast
+            # Write this chunk into slot `slot_idx`, draft layer `i` (see _write_cache).
+            for cache, tensor in ((k_cache, k), (v_cache, v)):
+                self._write_cache(cache, tensor, i, slot_idx, kv_actual_global, actual_end, metadata)
+            ttnn.deallocate(k)
+            ttnn.deallocate(v)
+            # Ack AFTER both caches are written, so one ack means draft layer i is complete for K and V.
+            self._ack_layer(i, d2h_service, metadata_msg, on_layer_complete, layer_ack_base, trace_controller)
+        self._release_context_feature(target_hidden)
+
+    # ------------------------------------------------------------------ shared finalize helpers
+    def _check_forward_args(self, d2h_service, metadata_msg) -> None:
+        assert self.build_kv_tail, (
+            "forward() on a non-tail drafter (build_kv_tail=False); non-tail ranks forward the partial "
+            "via export_partial instead"
+        )
+        assert d2h_service is None or metadata_msg is not None, "metadata_msg required when d2h_service is set"
+
+    def _context_feature(
+        self, kv_actual_global: int, *, actual_end: Optional[int], metadata: Optional[tuple]
+    ) -> ttnn.Tensor:
+        """The drafter's context feature ``hidden_norm(fc(concat taps))`` for this chunk, replicated on TP
+        ``[1, 1, seq_local, H]``. Consumes the FC accumulator (and any imported upstream partial) and checks
+        the chunk's offset/extent against the cache depth and the rope table. Shared by every attention mode:
+        the context feature is what both the GQA k/v_proj and MLA's kv_a_proj_with_mqa read."""
+        # Combine this rank's accumulated FC partials across TP and add any upstream partial in place.
+        reduced, reduced_owned = self._finalize_sharded_partial(in_place=True)  # [1,1,seq,H/tp] (or full H when tp==1)
         seq = reduced.shape[2]  # PER-CHIP seq (dim2, unchanged by the hidden scatter) == chunk_local
         chunk_global = seq * self.sp_factor
         # Mirror the MLA chunked-prefill write's guards (cf. mla.py). NOTE the units: kv_actual_global and
@@ -466,113 +632,136 @@ class TtDFlashDrafter:
         )
 
         # Distributed hidden_norm on the [1,1,seq,H/tp] shard (stats all-gathered internally → correct
-        # full-H norm), then all-gather back to replicated so the column-parallel k/v_proj sees full H.
+        # full-H norm), then gather back to replicated so the column-parallel k/v_proj (or MLA kv_a_proj)
+        # sees full H. Use high_bw_all_gather into a persistent DRAM buffer when the tensor topology covers
+        # tp_axis (allocation-free under trace), falling back to ttnn.all_gather for 1D-distributed partials.
         target_hidden = self.hidden_norm(reduced)  # [1,1,seq,H/tp] (or full H when tp==1)
-        ttnn.deallocate(reduced)
+        if reduced_owned:
+            ttnn.deallocate(reduced)
+        self._target_hidden_from_scratch = False
         if self.tp_factor > 1:
-            gathered = ttnn.all_gather(
-                target_hidden, dim=3, cluster_axis=self.tp_axis, num_links=self.num_links, topology=self.topology
-            )
+            if _supports_high_bw_all_gather(target_hidden, self.tp_axis):
+                gathered_shape = list(target_hidden.shape)
+                gathered_shape[3] *= self.tp_factor
+                if (
+                    self._target_hidden_gathered is None
+                    or list(self._target_hidden_gathered.shape) != gathered_shape
+                    or self._target_hidden_gathered.dtype != target_hidden.dtype
+                    or self._target_hidden_gathered.layout != target_hidden.layout
+                ):
+                    if self._target_hidden_gathered is not None:
+                        ttnn.deallocate(self._target_hidden_gathered)
+                    self._target_hidden_gathered = ttnn.empty(
+                        gathered_shape,
+                        dtype=target_hidden.dtype,
+                        layout=target_hidden.layout,
+                        device=self.mesh_device,
+                        memory_config=ttnn.DRAM_MEMORY_CONFIG,
+                    )
+                gathered = ttnn.experimental.high_bw_all_gather(
+                    target_hidden,
+                    dim=3,
+                    output_tensor=self._target_hidden_gathered,
+                    cluster_axis=self.tp_axis,
+                    num_links=self.num_links,
+                )
+                self._target_hidden_from_scratch = True
+            else:
+                gathered = ttnn.all_gather(
+                    target_hidden, dim=3, cluster_axis=self.tp_axis, num_links=self.num_links, topology=self.topology
+                )
             ttnn.deallocate(target_hidden)
             target_hidden = gathered  # [1,1,seq,H] replicated on TP
 
         assert (
             chunk_global == self.chunk_size
         ), f"chunk_global ({chunk_global}) != chunk_size the rope table was built for ({self.chunk_size})"
+        return target_hidden
 
-        for i in range(cfg.num_hidden_layers):
-            k = ttnn.linear(
-                target_hidden,
-                self.k_proj[i],
-                compute_kernel_config=self.default_compute_kernel_config,
-                memory_config=ttnn.DRAM_MEMORY_CONFIG,
+    def _release_context_feature(self, target_hidden: ttnn.Tensor) -> None:
+        """Release the tensor returned by ``_context_feature`` unless it aliases persistent scratch."""
+        # high_bw_all_gather returns a fresh Python wrapper around self._target_hidden_gathered, so wrapper
+        # identity cannot tell them apart; freeing it would drop the persistent buffer before the next chunk.
+        if not self._target_hidden_from_scratch:
+            ttnn.deallocate(target_hidden)
+
+    def _rope_indexed(self, t: ttnn.Tensor, kv_actual_global: int, metadata: Optional[tuple]) -> ttnn.Tensor:
+        """Indexed (block-cyclic, whole-cache table) RoPE for this chunk; the op derives each chip's offset
+        on-device from kv_actual_global (host scalar, or metadata[1] on the traced path)."""
+        if metadata is not None:
+            return ttnn.experimental.deepseek_prefill.rotary_embedding_indexed(
+                t,
+                self._rope["cos_matrix"],
+                self._rope["sin_matrix"],
+                self._rope["trans_matrix"],
+                metadata[1],  # actual_start = kv_actual_global
+                cluster_axis=self.sp_axis,
             )
-            v = ttnn.linear(
-                target_hidden,
-                self.v_proj[i],
-                compute_kernel_config=self.default_compute_kernel_config,
-                memory_config=ttnn.DRAM_MEMORY_CONFIG,
+        return ttnn.experimental.deepseek_prefill.rotary_embedding_indexed(
+            t,
+            self._rope["cos_matrix"],
+            self._rope["sin_matrix"],
+            self._rope["trans_matrix"],
+            kv_actual_global=kv_actual_global,
+            cluster_axis=self.sp_axis,
+        )
+
+    def _write_cache(
+        self,
+        cache: ttnn.Tensor,
+        tensor: ttnn.Tensor,
+        layer_idx: int,
+        slot_idx: int,
+        kv_actual_global: int,
+        actual_end: Optional[int],
+        metadata: Optional[tuple],
+        tp_axis: Optional[int] = None,
+    ) -> None:
+        """Write this chunk into slot ``slot_idx``, draft layer ``layer_idx``. update_padded_kv_cache derives
+        each chip's local write offset on-device from kv_actual_global (the same call the MLA chunked-prefill
+        path makes) and is mesh-aware, unlike fill_cache_for_user_, whose program factory names out
+        mesh_dispatch_coordinate and so cannot express the per-chip staircase at all. ``tp_axis`` (MLA latent
+        only): KV dedup, each chip keeps its 1/tp window of the TP-replicated input, as the verifier's KVPE.
+        ALWAYS keyword args: the two nanobind overloads order the scalars differently."""
+        num_layers = self.config.num_hidden_layers
+        if metadata is not None:
+            ttnn.experimental.deepseek_prefill.update_padded_kv_cache(
+                cache,
+                tensor,
+                metadata[0],  # slot_idx
+                metadata[1],  # kv_actual_global
+                layer_idx=layer_idx,
+                num_layers=num_layers,
+                cluster_axis=self.sp_axis,
+                valid_global=metadata[2],  # actual_end
+                tp_axis=tp_axis,
             )
-            k = self._split_heads(k)  # [1, kvh_local, seq, head_dim]
-            v = self._split_heads(v)
-            k = ttnn.rms_norm(
-                k,
-                weight=self.k_norm[i],
-                epsilon=cfg.rms_norm_eps,
-                memory_config=ttnn.DRAM_MEMORY_CONFIG,
-                compute_kernel_config=self.default_compute_kernel_config,
+        else:
+            ttnn.experimental.deepseek_prefill.update_padded_kv_cache(
+                cache,
+                tensor,
+                slot_idx=slot_idx,
+                layer_idx=layer_idx,
+                num_layers=num_layers,
+                kv_actual_global=kv_actual_global,
+                cluster_axis=self.sp_axis,
+                valid_global=actual_end,
+                tp_axis=tp_axis,
             )
-            if metadata is not None:
-                k = ttnn.experimental.deepseek_prefill.rotary_embedding_indexed(
-                    k,
-                    self._rope["cos_matrix"],
-                    self._rope["sin_matrix"],
-                    self._rope["trans_matrix"],
-                    metadata[1],  # actual_start = kv_actual_global
-                    cluster_axis=self.sp_axis,
-                )
+
+    def _ack_layer(
+        self, layer_idx: int, d2h_service, metadata_msg, on_layer_complete, layer_ack_base: int, trace_controller
+    ) -> None:
+        """Per-draft-layer migration ack, fired after that layer's cache writes. Ordering carries the meaning on
+        the device path: the record is enqueued on the same CQ behind this layer's writes, and LayerAckService
+        numbers records positionally, so these land as global layers layer_ack_base..layer_ack_base +
+        num_hidden_layers - 1 behind the verifier's own acks."""
+        if d2h_service is not None:
+            ttnn.experimental.deepseek_prefill.outbound_socket_service_sync(d2h_service, metadata=metadata_msg)
+        elif on_layer_complete is not None:
+            # The controller splits the capture at the ack, like kv_ack.zero_pad_and_ack.
+            if trace_controller is not None and trace_controller.has_layer_ack():
+                trace_controller.layer_ack(layer_ack_base + layer_idx)
             else:
-                k = ttnn.experimental.deepseek_prefill.rotary_embedding_indexed(
-                    k,
-                    self._rope["cos_matrix"],
-                    self._rope["sin_matrix"],
-                    self._rope["trans_matrix"],
-                    kv_actual_global=kv_actual_global,
-                    cluster_axis=self.sp_axis,
-                )
-            # The cache is bf8 (align w/ the decode KV cache) while k/v leave the projections in bf16;
-            # update_padded_kv_cache FATALs unless cache and input dtypes match exactly, so typecast down
-            # first — TILE both sides, so no relayout (mirrors MLA _to_cache_format). Keyed off *_cache.dtype
-            # so a bf16-cache caller (override) still works.
-            if k.dtype != k_cache.dtype:
-                k_cast = ttnn.typecast(k, k_cache.dtype)
-                ttnn.deallocate(k)
-                k = k_cast
-            if v.dtype != v_cache.dtype:
-                v_cast = ttnn.typecast(v, v_cache.dtype)
-                ttnn.deallocate(v)
-                v = v_cast
-            # Write this chunk into slot `slot_idx`, draft layer `i`. update_padded_kv_cache derives each
-            # chip's local write offset on-device from kv_actual_global (the same call the MLA chunked-prefill
-            # path makes) and is mesh-aware, unlike fill_cache_for_user_, whose program factory names out
-            # mesh_dispatch_coordinate and so cannot express the per-chip staircase at all.
-            # ALWAYS keyword args: the two nanobind overloads order the scalars differently.
-            for cache, tensor in ((k_cache, k), (v_cache, v)):
-                if metadata is not None:
-                    ttnn.experimental.deepseek_prefill.update_padded_kv_cache(
-                        cache,
-                        tensor,
-                        metadata[0],  # slot_idx
-                        metadata[1],  # kv_actual_global
-                        layer_idx=i,
-                        num_layers=cfg.num_hidden_layers,
-                        cluster_axis=self.sp_axis,
-                        valid_global=metadata[2],  # actual_end
-                    )
-                else:
-                    ttnn.experimental.deepseek_prefill.update_padded_kv_cache(
-                        cache,
-                        tensor,
-                        slot_idx=slot_idx,
-                        layer_idx=i,
-                        num_layers=cfg.num_hidden_layers,
-                        kv_actual_global=kv_actual_global,
-                        cluster_axis=self.sp_axis,
-                        valid_global=actual_end,
-                    )
-            ttnn.deallocate(k)
-            ttnn.deallocate(v)
-            # Ack AFTER both caches are written, so one ack means draft layer i is complete for K and V.
-            # Ordering carries the meaning on the device path: the record is enqueued on the same CQ behind
-            # this layer's writes, and LayerAckService numbers records positionally, so these land as global
-            # layers layer_ack_base..layer_ack_base+num_hidden_layers-1 behind the verifier's own acks.
-            if d2h_service is not None:
-                ttnn.experimental.deepseek_prefill.outbound_socket_service_sync(d2h_service, metadata=metadata_msg)
-            elif on_layer_complete is not None:
-                # The controller splits the capture at the ack, like kv_ack.zero_pad_and_ack.
-                if trace_controller is not None and trace_controller.has_layer_ack():
-                    trace_controller.layer_ack(layer_ack_base + i)
-                else:
-                    ttnn.synchronize_device(self.mesh_device)
-                    on_layer_complete(layer_ack_base + i)
-        ttnn.deallocate(target_hidden)
+                ttnn.synchronize_device(self.mesh_device)
+                on_layer_complete(layer_ack_base + layer_idx)

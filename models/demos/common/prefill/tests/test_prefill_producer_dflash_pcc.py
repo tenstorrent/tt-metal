@@ -75,3 +75,106 @@ def test_producer_draft_pcc_uses_model_rope_layout_and_rejects_corruption(
 
     actual_k[-1, -1].neg_()
     assert not prefill_producer._verify_resident_slots(table, stats, 0.99, {1: str(tmp_path)})
+
+
+def test_dflash_caches_are_local_handles_dflash_latent():
+    """``_dflash_caches_are_local`` must recognize MLA's single ``dflash_latent`` config on the tail host
+    and return False on non-tail hosts whose local device_map lacks the tail's chips."""
+    cfg = ttnn.experimental.disaggregation.KvChunkAddressTableConfig()
+    cfg.num_layers = 98
+    cfg.num_slots = 2
+    cfg.max_sequence_length = 32
+    cfg.chunk_n_tokens = 32
+    cfg.chunk_size_bytes = 19584
+    table = ttnn.experimental.disaggregation.KvChunkAddressTable({"dflash_latent": cfg})
+    other_loc = ttnn.experimental.disaggregation.KvCacheLocation()
+    other_loc.device_group_index = table.add_device_group([ttnn.FabricNodeId(ttnn.MeshId(0), 0)])
+    other_loc.noc_addr = 0x1000
+    other_loc.size_bytes = 19584
+    tail_loc = ttnn.experimental.disaggregation.KvCacheLocation()
+    tail_loc.device_group_index = table.add_device_group([ttnn.FabricNodeId(ttnn.MeshId(7), 3)])
+    tail_loc.noc_addr = 0x2000
+    tail_loc.size_bytes = 19584
+    for layer in range(93, 98):
+        table.set(layer, 0, 1, tail_loc, 0)
+
+    assert prefill_producer._dflash_caches_are_local(table, {(7, 3): 3}, slot_id=1) is True
+    assert prefill_producer._dflash_caches_are_local(table, {(0, 0): 0}, slot_id=1) is False
+
+
+def test_dflash_latent_seam_host_probing_and_masked_pcc(tmp_path):
+    """Two-host seam stage (sc4_rr): _dflash_caches_are_local probes past pos=0, and
+    dflash_latent_table_pcc_check scores only the rows residing on this host's chips."""
+    from models.demos.deepseek_v3_d_p.tt.dflash_prefill.dflash_kv_validation import dflash_latent_table_pcc_check
+
+    cfg = ttnn.experimental.disaggregation.KvChunkAddressTableConfig()
+    cfg.num_layers = 98
+    cfg.num_slots = 1
+    cfg.max_sequence_length = 64
+    cfg.chunk_n_tokens = 32
+    cfg.chunk_size_bytes = 19584
+    table = ttnn.experimental.disaggregation.KvChunkAddressTable({"dflash_latent": cfg})
+    host_a = ttnn.experimental.disaggregation.KvCacheLocation()
+    host_a.device_group_index = table.add_device_group([ttnn.FabricNodeId(ttnn.MeshId(7), 0)])
+    host_a.noc_addr = 0x1000
+    host_a.size_bytes = 19584
+    host_b = ttnn.experimental.disaggregation.KvCacheLocation()
+    host_b.device_group_index = table.add_device_group([ttnn.FabricNodeId(ttnn.MeshId(7), 8)])
+    host_b.noc_addr = 0x2000
+    host_b.size_bytes = 19584
+    for layer in range(93, 98):
+        table.set(layer, 0, 0, host_a, 0)
+        table.set(layer, 32, 0, host_b, 0)
+
+    # Host B owns only pos >= 32; probing must find it past pos=0.
+    assert prefill_producer._dflash_caches_are_local(table, {(7, 8): 8}, slot_id=0) is True
+    assert prefill_producer._dflash_caches_are_local(table, {(0, 0): 0}, slot_id=0) is False
+
+    gen = torch.Generator().manual_seed(23)
+    golden = torch.randn(5, 64, 576, generator=gen)
+    save_file({"latent_cache": golden}, tmp_path / "latent_cache.safetensors")
+
+    def read_masked(config_id, layer, slot, read_len, latent_dim):
+        rows = torch.zeros(read_len, latent_dim)
+        avail = torch.zeros(read_len, dtype=torch.bool)
+        rows[32:64] = golden[layer - 93, 32:64]
+        avail[32:64] = True
+        return rows, avail
+
+    pcc = dflash_latent_table_pcc_check(
+        table,
+        slot_id=0,
+        real_len=64,
+        read_config_slice=lambda *a, **kw: pytest.fail("masked reader should be used"),
+        read_config_slice_masked=read_masked,
+        threshold=0.99,
+        golden_dir=str(tmp_path),
+    )
+    assert pcc is not None and pcc >= 0.9999
+
+
+def test_dflash_latent_table_pcc_skips_gqa_golden_dir(tmp_path):
+    """When golden_dir points to a GQA golden (k_cache/v_cache, no latent_cache.safetensors), MLA table PCC
+    must return None (unchecked) rather than raising FileNotFoundError."""
+    from models.demos.deepseek_v3_d_p.tt.dflash_prefill.dflash_kv_validation import dflash_latent_table_pcc_check
+
+    cfg = ttnn.experimental.disaggregation.KvChunkAddressTableConfig()
+    cfg.num_layers = 98
+    cfg.num_slots = 1
+    cfg.max_sequence_length = 32
+    cfg.chunk_n_tokens = 32
+    cfg.chunk_size_bytes = 19584
+    table = ttnn.experimental.disaggregation.KvChunkAddressTable({"dflash_latent": cfg})
+    (tmp_path / "k_cache.safetensors").write_bytes(b"gqa")
+
+    assert (
+        dflash_latent_table_pcc_check(
+            table,
+            slot_id=0,
+            real_len=32,
+            read_config_slice=lambda *a, **kw: pytest.fail("should not read cache without latent golden"),
+            threshold=0.9,
+            golden_dir=str(tmp_path),
+        )
+        is None
+    )

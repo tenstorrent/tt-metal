@@ -361,12 +361,28 @@ case "${MODEL}" in
         *) echo "${MODEL} --variant packed runs the 4x4 configs (sc1, sc4, sc4_rr) only" >&2; exit 2 ;;
       esac
       MANIFEST="${MANIFEST_DIR}/kimi_k3_1_packed.json"
+    elif [ "${VARIANT}" = _dflash ]; then
+      # DFlash 2 MLA drafter (5 draft layers, 6 taps, dflash_latent published on table layers 93..97). Full 93-layer
+      # 4x4 SC4 pipeline only: the drafter tail lives on stage 7 (last stage), and 58 slots fit R7's 1M latent cache.
+      case "${CONFIG}" in
+        sc4|sc4_rr) ;;
+        *) echo "${MODEL} --variant dflash runs the 4x4 SC4 configs (sc4, sc4_rr) only" >&2; exit 2 ;;
+      esac
+      DFLASH=1
+      MANIFEST="${MANIFEST_DIR}/kimi_k3_1_dflash.json"
+      DFLASH_PCC_THRESHOLD="${PREFILL_DFLASH_PCC:-0.85}"
+      PRODUCER_ENV="export PREFILL_DFLASH_PCC=${DFLASH_PCC_THRESHOLD};"
     fi
     SC1_NUM_LAYERS=24
     # The checkpoint keys the weight cache, so the runner gets the one the pre-launch check keys (tt-run does not
     # forward a caller's PREFILL_HF_MODEL to remote ranks).
     K31_CHECKPOINT="${PREFILL_HF_MODEL:-/mnt/weka/model-weights/llm/moonshotai/Kimi-K3.1-Pro-dequantized}"
     RUNNER_ENV="export PREFILL_HF_MODEL=$(printf %q "${K31_CHECKPOINT}"); export LOGURU_LEVEL=ERROR;"
+    if [ "${DFLASH}" = 1 ]; then
+      K31_DFLASH_CHECKPOINT="${DFLASH_HF_MODEL:-/mnt/weka/model-cache/scratch/aling/moonshotai/Kimi-K3.1-Dflash2-Preview}"
+      RUNNER_ENV+=" export DFLASH_HF_MODEL=$(printf %q "${K31_DFLASH_CHECKPOINT}");"
+      PRODUCER_ENV+=" export DFLASH_HF_MODEL=$(printf %q "${K31_DFLASH_CHECKPOINT}");"
+    fi
     # The cache root is the adapter's ttnn_cache_default and the checkpoint its hf_model_default; 76 slots measured
     # for the 8x4 stage.
     kimi_layout "${PREFILL_TTNN_CACHE:-/mnt/weka/model-cache/scratch/moonshotai/Kimi-K3.1-Cache/Kimi-K3.1-Cache-prefill}" \
@@ -900,7 +916,7 @@ if not dflash:
 PY
   "${MPIRUN}" -np 1 --host "${HOSTS%%,*}" --bind-to none --tag-output --allow-run-as-root \
     -x PATH -x LD_LIBRARY_PATH \
-    bash -lc "cd '${TT_METAL_HOME}'; export PYTHONPATH='${TT_METAL_HOME}'; exec python3 '${CHECK_PY}' '${TABLE_PATH}'"
+    bash -lc "cd '${TT_METAL_HOME}'; export PYTHONPATH=${CHILD_PYTHONPATH}; exec python3 '${CHECK_PY}' '${TABLE_PATH}'"
 fi
 
 if [ -f "${CRASH_FLAG}" ]; then
@@ -1000,7 +1016,7 @@ if [ "${PROD_RC}" -ne 0 ] && [ -f "${CRASH_FLAG}" ]; then
   exit 1
 fi
 
-if [ "${DFLASH}" = 1 ] && [ "${PROD_RC}" -eq 0 ] && ! grep -q "min_dflash_pcc=" "${PRODUCER_LOG}"; then
+if [ "${DFLASH}" = 1 ] && [ -n "${DFLASH_PCC_THRESHOLD}" ] && [ "${PROD_RC}" -eq 0 ] && ! grep -q "min_dflash_pcc=" "${PRODUCER_LOG}"; then
   echo "no rank reported a drafter KV PCC: the dflash caches were never checked" >&2
   exit 1
 fi

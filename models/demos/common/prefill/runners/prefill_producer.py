@@ -1712,23 +1712,30 @@ def _dflash_caches_are_local(kv_table, device_map: dict, *, slot_id: int) -> boo
     its configs because the table is shared. ``read_dram_umd`` is local-PCIe only, so a rank elsewhere
     would resolve a chip it cannot read and abort inside umd_dram_reader
     (``TT_FATAL: it != uid_to_chip.end()``) rather than skip. Probing one config is enough: all of them
-    describe the same two caches on the same host.
+    describe the drafter's caches (K and V, or the one MLA latent) on the same host.
 
     The KVPE reader has the equivalent behaviour inline (``except KeyError: continue`` per layer); the
     drafter needs it hoisted because its reader checks every (layer, head) as one unit.
     """
-    from models.demos.deepseek_v3_d_p.tt.runners.kv_chunk_table import dflash_config_name
-
-    try:
-        config_id = kv_table.config_id_of(dflash_config_name("k", 0))
-        # Last row, not layer 0: the drafter's configs span the merged table's global layer axis and only
-        # its tail is populated. An unpopulated row reads back zeroed, and device_group_index 0 is a real
-        # group, so probing layer 0 would resolve some other cache's host and answer True anywhere.
-        loc = kv_table.lookup(kv_table.config(config_id).num_layers - 1, 0, slot_id, config_id)
-        _resolve_unique_id(kv_table.get_device_group(loc.device_group_index).fabric_node_ids, device_map)
-    except KeyError:
+    # Any drafter config will do: GQA's dflash_k_h00 or MLA's single dflash_latent.
+    names = sorted(name for name in _config_names(kv_table) if name.startswith("dflash_"))
+    if not names:
         return False
-    return True
+    config_id = kv_table.config_id_of(names[0])
+    cfg = kv_table.config(config_id)
+    last_layer = cfg.num_layers - 1
+    # Probe across the first chunk's positions: on a two-host seam stage (sc4_rr), each host holds a
+    # subset of the stage's chips (and thus a subset of positions within each chunk).
+    step = max(int(cfg.chunk_n_tokens), 1)
+    probe_end = min(int(cfg.max_sequence_length), max(CHUNK_SIZE, step))
+    for pos in range(0, probe_end, step):
+        try:
+            loc = kv_table.lookup(last_layer, pos, slot_id, config_id)
+            _resolve_unique_id(kv_table.get_device_group(loc.device_group_index).fabric_node_ids, device_map)
+            return True
+        except KeyError:
+            continue
+    return False
 
 
 def _verify_resident_slots(
@@ -1763,6 +1770,11 @@ def _verify_resident_slots(
                 kv_table, device_map, config_id, layer, slot_id, read_len, head_dim, _decode_bfp8_chunk
             )
 
+        def read_dflash_slice_masked(config_id, layer, slot_id, read_len, head_dim):
+            return _read_kv_slice_masked(
+                kv_table, device_map, config_id, layer, slot_id, read_len, head_dim, _decode_bfp8_chunk
+            )
+
     min_pcc_overall = 1.0
     per_cache = {}
     min_dflash_overall = None
@@ -1794,6 +1806,7 @@ def _verify_resident_slots(
                 slot_id,
                 real_len,
                 read_config_slice=read_dflash_slice,
+                read_config_slice_masked=read_dflash_slice_masked,
                 golden_dir=os.environ.get("PREFILL_DFLASH_GOLDEN_KV_DIR") or ADAPTER.dflash_golden_default,
                 threshold=dflash_threshold,
                 rope_convention=ADAPTER.dflash_rope_convention,

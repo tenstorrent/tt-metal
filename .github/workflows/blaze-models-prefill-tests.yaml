@@ -74,6 +74,10 @@ on:
         type: boolean
         default: false
         description: "Cross-model: moe_gate"
+      dflash:
+        type: boolean
+        default: false
+        description: "Tag: DFlash / DFlash2 drafter accuracy (SC1) + K3.1 DFlash2 runner (SC4)"
       platform:
         required: false
         type: choice
@@ -264,6 +268,10 @@ jobs:
             ref: sc4_rr
           - model: kimi_k3_1_packed
             title: "(Kimi-K3.1) packed disaggregated prefill SC4 [RING,RING] perf"
+            sc4_only: true
+            ref: sc4_rr
+          - model: kimi_k3_1_dflash
+            title: "(Kimi-K3.1) DFlash2 disaggregated prefill SC4 [RING,RING] perf"
             sc4_only: true
             ref: sc4_rr
           # sc4 alone: GLM-5.4 runs only its four-stage production placement.
