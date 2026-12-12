@@ -2937,3 +2937,22 @@ def test_assign_docstring_dtype_conversions(input_dtype, output_dtype, device):
     assert output.layout == ttnn.TILE_LAYOUT
     assert output.memory_config() == memory_config
     assert_exact(ttnn.to_torch(input_tensor), ttnn.to_torch(output), signed_zeros=False)
+
+
+@pytest.mark.parametrize("layout", [ttnn.ROW_MAJOR_LAYOUT, ttnn.TILE_LAYOUT])
+def test_copy_empty_tensor(device, layout):
+    shape = [4, 0]
+    src = torch.zeros(shape)
+    dst = torch.zeros(shape)
+    src_tt = ttnn.from_torch(src, layout=layout, device=device)
+    dst_tt = ttnn.from_torch(dst, layout=layout, device=device)
+    ttnn.copy(src_tt, dst_tt)
+    assert list(dst_tt.shape) == shape
+
+
+def test_assign_empty_tile_tensor(device):
+    shape = (4, 0)
+    src = ttnn.from_torch(torch.zeros(shape), layout=ttnn.TILE_LAYOUT, device=device)
+    dst = ttnn.assign(src, memory_config=ttnn.L1_MEMORY_CONFIG)
+    assert tuple(dst.shape) == shape
+    assert dst.memory_config() == ttnn.L1_MEMORY_CONFIG
