@@ -9,9 +9,12 @@ This directory contains **all integration and fault‑tolerance tests** for the 
 | Sub‑folder                   | Purpose                                                                                                                                                                                                                  | Typical launcher                                       |
 | ---------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ | ------------------------------------------------------ |
 | **common/**                  | Utility code shared by all tests.  Includes:<br>• **sync\_helpers.hpp** – rank‑synchronised GoogleTest wrappers<br>• tooling helpers and mock objects                                                                    | *Header‑only* (no launcher)                            |
-| **fault\_tolerance\_tests/** | Tests that *deliberately* kill ranks/hosts and validate recovery logic (ULFM, communicator shrink, respawn, device hot‑plug).<br><br>Each test is compiled into its own binary so it can be invoked in a fresh ` mpirun-ulfm --with-ft ulfm `. | ` mpirun-ulfm --with-ft ulfm  -np <N> ./ft_case_X`                           |
-| **multi\_hosts\_tests/**     | End‑to‑end tests that require **one process per host** and access to hardware devices (mesh, fabric, RDMA). They verify cross‑host barriers, collective latency, and multi‑device kernels.                               | ` mpirun-ulfm --with-ft ulfm  --hostfile hosts.txt -ppn 1 ./multihost_suite` |
+| **fault\_tolerance\_tests/** | Tests that *deliberately* kill ranks/hosts and validate recovery logic (ULFM, communicator shrink, respawn, device hot‑plug).<br><br>All cases build into one `fault_tolerance_tests` binary; run each case with `--gtest_filter` in a fresh ` mpirun-ulfm --with-ft ulfm `. | ` mpirun-ulfm --with-ft ulfm  -np 8 ./fault_tolerance_tests --gtest_filter=FaultTolerance.<case>`                           |
+| **multi\_host\_tests/**      | End‑to‑end tests that require **one process per host** and access to hardware devices (mesh, fabric, RDMA). They verify cross‑host barriers, collective latency, and multi‑device kernels.                               | ` mpirun-ulfm --with-ft ulfm  --hostfile hosts.txt -ppn 1 ./multi_host_tests` |
 | **single\_host\_mp\_tests/** | Fast checks that need **multiple ranks** but run on a single box (no devices). Used to validate the distributed context, serializers, span wrappers, etc.                                                                | ` mpirun-ulfm --with-ft ulfm  -np 8 ./single_host_mp_tests`                     |
+| **sockets/**                 | Multi-process socket handshaking tests (`multi_host_socket_tests`).                                                                                                                                                      | `run_multiprocess_socket_tests.sh`                     |
+| **fabric\_tests/**           | Multi-host fabric routing and mesh socket tests (`multi_host_fabric_tests`, `test_mesh_socket_main`).                                                                                                                    | `tt-run --rank-binding <yaml> ./multi_host_fabric_tests` |
+| **ttswitch\_tests/**         | Mesh device ttswitch tests (`multi_host_ttswitch_tests`).                                                                                                                                                               | `tt-run --rank-binding <yaml> ./multi_host_ttswitch_tests` |
 
 
 ---
@@ -26,9 +29,14 @@ Make sure you don't use a system mpirun.
 
 Targets created:
 
-* `multi_hosts_tests`
-* `single_host_tests`
-* `fault_tolerance_tests` - need to run the one by one
+* `multi_host_tests`
+* `single_host_mp_tests`
+* `fault_tolerance_tests` - run each case separately
+* `multi_host_socket_tests`
+* `multi_host_fabric_tests`, `test_mesh_socket_main`
+* `multi_host_ttswitch_tests`
+
+Executables are written to `build/test/tt_metal/`.
 
 ---
 
@@ -37,28 +45,27 @@ Targets created:
 ### 1 · Single‑host, multi‑process
 
 ```bash
- mpirun-ulfm --with-ft ulfm  -np 8 ./single_host_suite --gtest_output=xml:results_single.xml
+ mpirun-ulfm --with-ft ulfm  -np 8 ./single_host_mp_tests --gtest_output=xml:results_single.xml
 ```
 
 ### 2 · Multi‑host functional
 
 ```bash
- mpirun-ulfm --with-ft ulfm  --hostfile hosts.txt -ppn 1 ./multi_hosts_suite \
-       --gtest_filter=DeviceMesh.*
+ mpirun-ulfm --with-ft ulfm  --hostfile hosts.txt -ppn 1 ./multi_host_tests
 ```
 
 *Tip:* pass `--bind-to none` if you oversubscribe CPUs in CI.
 
 ### 3 · Fault‑tolerance scenarios
 
-Each binary is launched **independently** so that a forced abort doesn’t kill the rest of the suite:
+Each case is launched **independently** so that a forced abort doesn’t kill the rest of the suite:
 
 ```bash
- mpirun-ulfm --with-ft ulfm  -np 4 ./ft_suite --gtest_filter=FaultTolerance.comm_recover
- mpirun-ulfm --with-ft ulfm  -np 8 ./ft_suite --gtest_filter=FaultTolerance.rank_restart
+ mpirun-ulfm --with-ft ulfm  -np 8 ./fault_tolerance_tests --gtest_filter=FaultTolerance.ShrinkAfterRankFailure
+ mpirun-ulfm --with-ft ulfm  -np 8 ./fault_tolerance_tests --gtest_filter=FaultTolerance.DisableBrokenBlock
 ```
 
-Scripts in `fault_tolerance_tests/run_all.sh` automate the sequence and consolidate XML reports.
+The scripts `run_fault_tolerance_tests.sh`, `run_single_host_multi_process_tests.sh` and `run_multiprocess_socket_tests.sh` in this directory run these suites via `mpirun_wrapper.sh`.
 
 
 ---
