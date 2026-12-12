@@ -16,7 +16,7 @@ other lanes are unspecified — so the test validates the reduced scalar alone.
 Kernel B is held at 1.0 (matching the on-silicon gtest and the
 ``fuser_config/fpu_reduce_scalar.yaml`` recipe), so the multiply reduces to
 ``sum(A)``. Coverage: bf16 (num_tiles up to 8, the DEST half-sync capacity)
-plus native fp32 DEST (up to 4 tiles), for HiFi2/HiFi4, across the full 32x32
+plus native fp32 DEST (up to 4 tiles), for LoFi/HiFi2/HiFi4, across the full 32x32
 tile (num_faces=4) and the 16x32 (num_faces=2) / 16x16 (num_faces=1) "tiny
 tiles" (mirroring the on-silicon MulReduceScalarTinyTile gtest suite), plus
 1x32 to 8x32 tiles with short faces, which the gtest does not cover.
@@ -62,6 +62,10 @@ FORMATS = [
 # The reduce collapses every element to [0] regardless of tile geometry.
 TILE_DIMENSIONS = [[32, 32], [16, 32], [16, 16], [1, 32], [2, 32], [4, 32], [8, 32]]
 
+# LoFi is the fidelity DeepSeek's RMSNorm runs this op at; HiFi2/HiFi4 cover the
+# higher-precision builds.
+MATH_FIDELITIES = [MathFidelity.LoFi, MathFidelity.HiFi2, MathFidelity.HiFi4]
+
 # Stale-row poison for SrcA and SrcB (see mul_reduce_scalar_test.cpp).
 POISON_TILES = 2
 SRCA_POISON_VALUE = 100.0
@@ -90,7 +94,7 @@ def _num_tiles_for_format(formats):
 @blackhole_only
 @parametrize(
     formats=FORMATS,
-    math_fidelity=[MathFidelity.HiFi2, MathFidelity.HiFi4],
+    math_fidelity=MATH_FIDELITIES,
     num_tiles=_num_tiles_for_format,
     tile_dimensions=TILE_DIMENSIONS,
     mathop=list(GOLDEN_OPS),
