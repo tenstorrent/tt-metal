@@ -13,6 +13,12 @@
 #include "ttnn/operations/eltwise/binary_ng/device/binary_ng_utils.hpp"
 #include <tt-metalium/data_formats/bfloat16.hpp>
 
+#include <algorithm>
+#include <map>
+#include <string>
+#include <string_view>
+#include <vector>
+
 using namespace tt::tt_metal;
 using namespace tt::tt_metal::experimental;
 namespace {
@@ -235,6 +241,42 @@ bool is_llk_bcast(
         }
     }
     return false;
+}
+
+// LLK 2.0 (regen run wan22_t2v_qb2-20261211-2106): the traced variant of ternary_addc_ops_fpu_rowbcast.cpp (the DiT's
+// row-broadcast addcmul) has a 2.0 twin, tt_metal/tt-llk/llk2/kernels/ternary_addc_ops_fpu_rowbcast.cpp, driven by the
+// same DFBs, defines, named and runtime args. Metal 2.0 lowering adds compile-time args, so the factory cannot
+// recompute the kernels.json id: it recognises the variant by what makes it and passes its id as a literal. Anything
+// else keeps the 1.0 kernel (the detection hook then prints LLK2_SWITCH_MISS for it).
+constexpr const char* kLlk2AddcRowBcastKernel = "tt_metal/tt-llk/llk2/kernels/ternary_addc_ops_fpu_rowbcast.cpp";
+constexpr const char* kLlk2AddcRowBcastId = "ternary_ternary_addc_ops_fpu_rowbcast_b6937275";
+
+bool is_llk2_addc_rowbcast_variant(
+    tt::ARCH arch,
+    const std::string& compute_kernel_path,
+    const std::map<std::string, std::string>& defines,
+    uint32_t num_tiles_per_cycle,
+    uint32_t scalar_is_true,
+    bool fp32_dest_acc_en,
+    const std::vector<tt::DataFormat>& formats) {
+    static const std::map<std::string, std::string> traced_defines{
+        {"BCAST_A", "0"},
+        {"BCAST_A_FLUSH_ZEROS", "0"},
+        {"BCAST_B", "0"},
+        {"BCAST_C", "1"},
+        {"FILL_LLK", "fill_tile"},
+        {"FILL_WITH_VALUE_FLOAT", "1"},
+        {"TERNARY_SFPU_OP_FUNC", "addcmul_tile<DataFormat::Float16_b>"},
+        {"TERNARY_SFPU_OP_INIT", "addcmul_tile_init"},
+    };
+    const std::string_view source = "ternary/device/kernels/compute/ternary_addc_ops_fpu_rowbcast.cpp";
+    if (arch != tt::ARCH::BLACKHOLE || fp32_dest_acc_en || num_tiles_per_cycle != 1 || scalar_is_true != 0 ||
+        compute_kernel_path.size() < source.size() ||
+        compute_kernel_path.compare(compute_kernel_path.size() - source.size(), source.size(), source) != 0 ||
+        defines != traced_defines) {
+        return false;
+    }
+    return std::all_of(formats.begin(), formats.end(), [](tt::DataFormat f) { return f == tt::DataFormat::Float16_b; });
 }
 
 void overwrite_compute_kernel_name_and_defines(
@@ -1628,6 +1670,24 @@ ttnn::device_operation::ProgramArtifacts TernaryDeviceOperation::TernaryProgramF
     }
     std::string compute_kernel_path = use_addcmul_int_kernel ? override_addcmul_compute_kernel(compute_kernel)
                                                              : get_kernel_file_path(compute_kernel, is_fpu);
+
+    // LLK 2.0: with the switch on, the traced row-broadcast addcmul variant compiles the 2.0 twin instead (same DFBs,
+    // args and data movement; the 2.0 kernel also reads its Dest mode and fidelity from two defines). The fidelity is
+    // HiFi4 on Blackhole (the Wormhole HiFi3 case below never reaches here).
+    if (operation_attributes.llk2.on && !use_addcmul_int_kernel && is_fpu &&
+        CMAKE_UNIQUE_NAMESPACE::is_llk2_addc_rowbcast_variant(
+            predicate_tensor.device()->arch(),
+            compute_kernel_path,
+            kernel_defines,
+            num_tiles_per_cycle,
+            scalar_is_true_value,
+            fp32_dest_acc_en,
+            {predicate_data_format, value_true_data_format, value_false_data_format, output_data_format}) &&
+        operation_attributes.llk2.use_llk2(CMAKE_UNIQUE_NAMESPACE::kLlk2AddcRowBcastId)) {
+        compute_kernel_path = CMAKE_UNIQUE_NAMESPACE::kLlk2AddcRowBcastKernel;
+        kernel_defines["LLK2_DEST_FP32"] = "0";
+        kernel_defines["LLK2_MATH_FIDELITY"] = std::to_string(static_cast<int>(MathFidelity::HiFi4));
+    }
 
     // The compute kernel consumes the operand DFBs and produces out.  With a natively sharded output
     // nothing drains out: the packer writes straight into the output's shard.  The compute kernel is

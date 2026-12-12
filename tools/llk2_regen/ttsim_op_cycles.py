@@ -5,6 +5,8 @@
 """1.0 (A) vs 2.0 (B) device kernel cycles of one compare spec under the ttsim-perf timing model (ESTIMATED cycles).
 
 Usage: ttsim_op_cycles.py --spec SPEC.json --out OUT.json [--define K=V ...] [--repeats 5] [--shape N,C,H,W]
+       ttsim_op_cycles.py --case FILE.py:FUNC --out OUT.json [--repeats 5]   (kernel level: timing.py kernel, a real
+       ttnn op with the 2.0 switch flipped; the case must launch exactly one program per call)
 Run under the perf model with the worktree as TT_METAL_HOME:
   tools/llk2_regen/ttsim_env.sh bh_perf -- python tools/llk2_regen/ttsim_op_cycles.py --spec ... --out ...
 
@@ -32,14 +34,17 @@ HERE = Path(__file__).resolve().parent
 
 def main() -> int:
     ap = argparse.ArgumentParser(usage=__doc__)
-    ap.add_argument("--spec", required=True)
+    ap.add_argument("--spec")
+    ap.add_argument("--case")
     ap.add_argument("--out", required=True)
     ap.add_argument("--define", action="append", default=[])
     ap.add_argument("--repeats", type=int, default=5)
     ap.add_argument("--shape")
     a = ap.parse_args()
 
-    spec = json.loads(Path(a.spec).read_text())
+    if bool(a.spec) == bool(a.case):
+        ap.error("give one of --spec and --case")
+    spec = json.loads(Path(a.spec).read_text()) if a.spec else {"name": a.case, "a": {}, "b": {}, "inputs": []}
     for d in a.define:
         k, _, v = d.partition("=")
         for side in ("a", "b"):
@@ -56,15 +61,9 @@ def main() -> int:
     with tempfile.TemporaryDirectory(dir=out.parent) as tmp:
         sp = Path(tmp) / "spec.json"
         sp.write_text(json.dumps(spec))
-        cmd = [
-            sys.executable,
-            str(HERE / "timing" / "timing.py"),
-            "op",
-            "--spec",
-            str(sp),
-            "--out",
-            str(Path(tmp) / "t.json"),
-        ]
+        cmd = [sys.executable, str(HERE / "timing" / "timing.py")]
+        cmd += ["kernel", "--case", a.case] if a.case else ["op", "--spec", str(sp)]
+        cmd += ["--out", str(Path(tmp) / "t.json")]
         cmd += ["--no-reset", "--iters", "1", "--warmup", "1", "--repeats", str(a.repeats)]
         with open(out.with_suffix(".log"), "w") as log:
             rc = subprocess.call(cmd, stdout=log, stderr=subprocess.STDOUT, cwd=home)
@@ -84,6 +83,7 @@ def main() -> int:
     ma, mb = statistics.median(ca), statistics.median(cb)
     res = {
         "spec": a.spec,
+        "case": a.case,
         "defines": a.define,
         "shape": a.shape,
         "estimated": "ttsim-perf timing model (bh_perf), not silicon",
