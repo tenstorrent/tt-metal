@@ -1,0 +1,8 @@
+﻿ttnn.copy\_host\_to\_device\_tensor\_regions
+============================================
+
+.. currentmodule:: ttnn
+
+.. _ttnn.copy_host_to_device_tensor_regions:
+
+.. autooperation:: ttnn.copy_host_to_device_tensor_regions
