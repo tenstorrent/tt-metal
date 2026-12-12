@@ -525,12 +525,29 @@ const RunTimeOptions::TraceAllocationOptions& RunTimeOptions::get_trace_allocati
     // RunTimeOptions instance. Keep their parsing owned by RunTimeOptions, but cache all related values in one
     // process-wide snapshot so TTNN and Metal cannot observe different settings.
     static const TraceAllocationOptions options = [] {
-        const bool tracking_enabled = is_env_enabled(std::getenv("TT_METAL_TRACE_ALLOC_TRACKING"));
+        // TT_METAL_TRACE_ALLOC_TRACKING is a mode: unset or 0 is off, 1 or "all" counts every buffer allocated after
+        // a capture, "overlap" counts only buffers that overlap memory the capture used.
+        bool tracking_enabled = false;
+        bool overlap_only = false;
+        if (const char* tracking = std::getenv("TT_METAL_TRACE_ALLOC_TRACKING")) {
+            const std::string mode = to_lower_copy(trim_copy(tracking));
+            if (mode == "overlap") {
+                tracking_enabled = overlap_only = true;
+            } else if (mode == "all" || is_env_enabled(tracking)) {
+                tracking_enabled = true;
+            } else {
+                TT_FATAL(
+                    mode.empty() || mode == "0",
+                    "TT_METAL_TRACE_ALLOC_TRACKING={} is not a tracking mode; use 1 (or all), overlap, or 0",
+                    tracking);
+            }
+        }
         return TraceAllocationOptions{
             .tracking_enabled = tracking_enabled,
             .diagnostics_enabled = tracking_enabled && is_env_enabled(std::getenv("TT_METAL_TRACE_ALLOC_TRACEBACKS")),
             .skip_program_cache =
                 tracking_enabled && is_env_enabled(std::getenv("TT_METAL_TRACE_ALLOC_SKIP_PROGRAM_CACHE")),
+            .overlap_only = overlap_only,
         };
     }();
     return options;
@@ -545,6 +562,8 @@ bool RunTimeOptions::get_trace_allocation_diagnostics_enabled() {
 bool RunTimeOptions::get_trace_allocation_skip_program_cache_enabled() {
     return get_trace_allocation_options().skip_program_cache;
 }
+
+bool RunTimeOptions::get_trace_allocation_overlap_only() { return get_trace_allocation_options().overlap_only; }
 
 void RunTimeOptions::set_root_dir(const std::string& root_dir) {
     std::call_once(g_root_once, [&] { g_root_dir = root_dir; });

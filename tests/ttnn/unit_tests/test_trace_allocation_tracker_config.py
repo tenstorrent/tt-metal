@@ -20,6 +20,7 @@ READ_CONFIG_SCRIPT = """
 import json
 from ttnn.tools.trace_allocation_tracker import (
     TRACE_ALLOC_DIAGNOSTICS,
+    TRACE_ALLOC_OVERLAP,
     TRACE_ALLOC_REFERRER_DEPTH,
     TRACE_ALLOC_TRACKING,
 )
@@ -27,36 +28,40 @@ print(json.dumps({
     'tracking': TRACE_ALLOC_TRACKING,
     'diagnostics': TRACE_ALLOC_DIAGNOSTICS,
     'depth': TRACE_ALLOC_REFERRER_DEPTH,
+    'overlap': TRACE_ALLOC_OVERLAP,
 }))
 """
 
 
-def read_config(env_overrides):
+def run_config_script(env_overrides, check=True):
     env = os.environ.copy()
     for name in ENV_NAMES:
         env.pop(name, None)
     env.update(env_overrides)
-    result = subprocess.run(
-        [sys.executable, "-c", READ_CONFIG_SCRIPT], env=env, text=True, capture_output=True, check=True
+    return subprocess.run(
+        [sys.executable, "-c", READ_CONFIG_SCRIPT], env=env, text=True, capture_output=True, check=check
     )
-    return json.loads(result.stdout.splitlines()[-1])
+
+
+def read_config(env_overrides):
+    return json.loads(run_config_script(env_overrides).stdout.splitlines()[-1])
 
 
 @pytest.mark.parametrize(
     "env, expected",
     [
-        ({}, {"tracking": False, "diagnostics": False, "depth": 10}),
+        ({}, {"tracking": False, "diagnostics": False, "depth": 10, "overlap": False}),
         (
             {"TT_METAL_TRACE_ALLOC_TRACEBACKS": "1"},
-            {"tracking": False, "diagnostics": False, "depth": 10},
+            {"tracking": False, "diagnostics": False, "depth": 10, "overlap": False},
         ),
         (
             {"TT_METAL_TRACE_ALLOC_TRACKING": "1"},
-            {"tracking": True, "diagnostics": False, "depth": 10},
+            {"tracking": True, "diagnostics": False, "depth": 10, "overlap": False},
         ),
         (
             {"TT_METAL_TRACE_ALLOC_TRACKING": "1", "TT_METAL_TRACE_ALLOC_TRACEBACKS": "1"},
-            {"tracking": True, "diagnostics": True, "depth": 10},
+            {"tracking": True, "diagnostics": True, "depth": 10, "overlap": False},
         ),
         (
             {
@@ -64,12 +69,34 @@ def read_config(env_overrides):
                 "TT_METAL_TRACE_ALLOC_TRACEBACKS": "1",
                 "TT_METAL_TRACE_ALLOC_REFERRER_DEPTH": "4",
             },
-            {"tracking": True, "diagnostics": True, "depth": 4},
+            {"tracking": True, "diagnostics": True, "depth": 4, "overlap": False},
+        ),
+        (
+            {"TT_METAL_TRACE_ALLOC_TRACKING": "0"},
+            {"tracking": False, "diagnostics": False, "depth": 10, "overlap": False},
+        ),
+        (
+            {"TT_METAL_TRACE_ALLOC_TRACKING": "all"},
+            {"tracking": True, "diagnostics": False, "depth": 10, "overlap": False},
+        ),
+        (
+            {"TT_METAL_TRACE_ALLOC_TRACKING": "overlap"},
+            {"tracking": True, "diagnostics": False, "depth": 10, "overlap": True},
+        ),
+        (
+            {"TT_METAL_TRACE_ALLOC_TRACKING": "Overlap", "TT_METAL_TRACE_ALLOC_TRACEBACKS": "1"},
+            {"tracking": True, "diagnostics": True, "depth": 10, "overlap": True},
         ),
     ],
 )
 def test_trace_allocation_tracker_config_is_captured_at_startup(env, expected):
     assert read_config(env) == expected
+
+
+def test_unknown_tracking_mode_is_rejected():
+    result = run_config_script({"TT_METAL_TRACE_ALLOC_TRACKING": "overlapping"}, check=False)
+    assert result.returncode != 0
+    assert "TT_METAL_TRACE_ALLOC_TRACKING=overlapping is not a tracking mode" in result.stderr
 
 
 def test_invalid_referrer_depth_uses_default():
