@@ -36,28 +36,25 @@ template <typename StreamState>
 inline __attribute__((always_inline)) void read_input_stick_into_l1(
     Noc& noc,
     const StreamState& s,
-    uint32_t& i_page,
+    const uint32_t stick_id,
     CoreLocalMem<uint32_t> dst,
-    const uint32_t num_input_pages_in_row,
+    const bool input_row_spans_pages,
     const uint32_t stick_size_bytes) {
-    if (num_input_pages_in_row == 1) {
+    if (!input_row_spans_pages) {
         // Width fits in a single page: index the accessor with the flat page id directly.
         // `noc_async_read_sharded` derives pages-per-row from the (rank-squeezed) dspec shape,
         // which is wrong when an outer dim is sharded and the width is a single page (the
         // width-page dim gets squeezed away and an inner dim is mistaken for the row width).
-        noc.async_read(s, dst, stick_size_bytes, {.page_id = i_page, .offset_bytes = 0}, {});
+        noc.async_read(s, dst, stick_size_bytes, {.page_id = stick_id, .offset_bytes = 0}, {});
     } else {
-        const uint32_t stick_id = i_page / num_input_pages_in_row;
         tt::data_movement::common::noc_async_read_sharded(
             noc, dst, s, stick_id, /*offset=*/0, /*size=*/stick_size_bytes);
     }
-    i_page += num_input_pages_in_row;
 }
 
 void kernel_main() {
     auto num_sticks_per_core = get_arg(args::num_sticks_per_core);
     auto num_sticks_per_barrier = get_arg(args::num_sticks_per_barrier);
-    auto start_page_id = get_arg(args::start_page_id);
     auto front_pad_n = get_arg(args::front_pad_n);
     auto front_pad_c = get_arg(args::front_pad_c);
     auto front_pad_h = get_arg(args::front_pad_h);
@@ -77,7 +74,9 @@ void kernel_main() {
     constexpr uint32_t front_padding = stick_size_padded_front;
     constexpr bool unaligned = get_arg(args::unaligned) == 1;
 
-    constexpr auto num_input_pages_in_row = get_arg(args::num_input_pages_in_row);
+    constexpr auto input_channel_stride = get_arg(args::input_channel_stride);
+    constexpr auto input_batch_stride = get_arg(args::input_batch_stride);
+    constexpr bool input_row_spans_pages = get_arg(args::input_row_spans_pages) != 0;
 
     uint32_t packed_pad_value = 0;
     if constexpr (not_pad_by_zero) {
@@ -119,7 +118,6 @@ void kernel_main() {
     (void)ckernel::load_blocking(pad_last_word_ptr);
 #endif
 
-    uint32_t i_page = start_page_id;
     uint32_t curr_c = get_arg(args::start_dim_offset_c), curr_h = get_arg(args::start_dim_offset_h),
              curr_n = get_arg(args::start_dim_offset_n);
     for (uint32_t iter = 0; iter < num_sticks_per_core;) {
@@ -136,10 +134,13 @@ void kernel_main() {
                 noc.async_read_barrier();
             }
             if (read_stick) {
+                const uint32_t stick_id =
+                    (curr_n - front_pad_n) * input_batch_stride + (curr_c - front_pad_c) * input_channel_stride +
+                    (curr_h - front_pad_h);
 #ifdef PAD_ALIGN_DFB
                 if constexpr (front_padding) {
                     read_input_stick_into_l1(
-                        noc, s, i_page, pad_align.local_mem(), num_input_pages_in_row, stick_size_bytes);
+                        noc, s, stick_id, pad_align.local_mem(), input_row_spans_pages, stick_size_bytes);
                     noc.async_read_barrier();
                     // Relocate the staged stick with the shared CPU copy (common.hpp): on Quasar DM it reads
                     // the source through the uncached L1 alias (the NoC just wrote it; a stale D$ line could
@@ -154,7 +155,7 @@ void kernel_main() {
                         stick_size_bytes);
                 } else if constexpr (unaligned) {
                     read_input_stick_into_l1(
-                        noc, s, i_page, pad_align.local_mem(), num_input_pages_in_row, stick_size_bytes);
+                        noc, s, stick_id, pad_align.local_mem(), input_row_spans_pages, stick_size_bytes);
                     noc.async_read_barrier();
                     CoreLocalMem<uint32_t> dst(l1_write_addr);
                     // Loop-back read of this core's realignment staging scratchpad.
@@ -165,9 +166,9 @@ void kernel_main() {
                     read_input_stick_into_l1(
                         noc,
                         s,
-                        i_page,
+                        stick_id,
                         CoreLocalMem<uint32_t>(l1_write_addr),
-                        num_input_pages_in_row,
+                        input_row_spans_pages,
                         stick_size_bytes);
                 }
             }

@@ -63,12 +63,16 @@ ttnn::device_operation::ProgramArtifacts PadRmReaderWriterMultiCoreDefaultProgra
     uint32_t stick_size_padded_aligned = tt::align(stick_size_padded, props.node_local_mem_alignment());
     uint32_t stick_size_padded_DRAM_aligned = tt::align(stick_size_padded, props.dram_alignment());
 
-    // Input page-based addressing
-    uint32_t num_input_pages_in_row = 1;
+    // Input stick IDs use the padded shape's strides.
+    const auto& input_padded_shape = a.padded_shape();
+    const uint32_t input_channel_stride = input_padded_shape[2];
+    const uint32_t input_batch_stride = input_padded_shape[1] * input_channel_stride;
+    // Row-major shards contribute one page per row, independent of the byte alignment of a page.
+    bool input_row_spans_pages = false;
     if (a.is_sharded()) {
-        uint32_t shard_width =
+        const uint32_t input_shard_width =
             a.shard_spec().has_value() ? a.shard_spec().value().shape[1] : a.nd_shard_spec().value().shard_shape[-1];
-        num_input_pages_in_row = tt::div_up(a.logical_shape()[-1], shard_width);
+        input_row_spans_pages = input_padded_shape[-1] > input_shard_width;
     }
 
     // Output page-based addressing
@@ -176,14 +180,15 @@ ttnn::device_operation::ProgramArtifacts PadRmReaderWriterMultiCoreDefaultProgra
                 {"packed_pad_value", packed_pad_value},
                 {"stick_size_padded_aligned", stick_size_padded_aligned},
                 {"unaligned", static_cast<uint32_t>(unaligned)},
-                {"num_input_pages_in_row", num_input_pages_in_row},
+                {"input_channel_stride", input_channel_stride},
+                {"input_batch_stride", input_batch_stride},
+                {"input_row_spans_pages", static_cast<uint32_t>(input_row_spans_pages)},
             },
         .runtime_arg_schema =
             {
                 .runtime_arg_names =
                     {"num_sticks_per_core",
                      "num_sticks_per_barrier",
-                     "start_page_id",
                      "front_pad_n",
                      "front_pad_c",
                      "front_pad_h",
@@ -227,20 +232,11 @@ ttnn::device_operation::ProgramArtifacts PadRmReaderWriterMultiCoreDefaultProgra
         .hw_config = ttnn::create_writer_datamovement_config(),
     };
 
-    // Build per-core runtime args inline (legacy path called get_runtime_args_rm()
-    // which produced the same data).
-    // The legacy helper used input_tensor.padded_shape() for the H/C/N bounds —
-    // mirror that here.  H_padded/C_padded already use the output padded shape.
-    auto input_padded_shape = a.padded_shape();
-    uint32_t H_in = input_padded_shape[2], C_in = input_padded_shape[1], N_in = input_padded_shape[0];
-
     uint32_t num_sticks_per_barrier = get_num_stick_per_barrier(stick_size_padded_aligned);
 
     KernelRunArgs reader_run_args{.kernel = RM_DEF_READER};
     KernelRunArgs writer_run_args{.kernel = RM_DEF_WRITER};
 
-    uint32_t curr_c = 0, curr_h = 0, curr_n = 0;
-    uint32_t curr_sticks_read = 0;
     uint32_t curr_sticks_write = 0;
     for (const auto& core : cores_in_order) {
         uint32_t num_sticks_per_core;
@@ -253,20 +249,18 @@ ttnn::device_operation::ProgramArtifacts PadRmReaderWriterMultiCoreDefaultProgra
             num_sticks_per_core = 0;
         }
 
-        // curr_h / curr_c / curr_n are this core's starting position in the padded output; they
-        // are advanced by the loop below only after these args are recorded.
+        const uint32_t output_channel_id = curr_sticks_write / H_padded;
         AddRuntimeArgsForNode(
             reader_run_args.runtime_arg_values,
             core,
             {{"num_sticks_per_core", num_sticks_per_core},
              {"num_sticks_per_barrier", num_sticks_per_barrier},
-             {"start_page_id", curr_sticks_read * num_input_pages_in_row},
              {"front_pad_n", static_cast<uint32_t>(front_pad[-4])},
              {"front_pad_c", static_cast<uint32_t>(front_pad[-3])},
              {"front_pad_h", static_cast<uint32_t>(front_pad[-2])},
-             {"start_dim_offset_h", curr_h},
-             {"start_dim_offset_c", curr_c},
-             {"start_dim_offset_n", curr_n}});
+             {"start_dim_offset_h", curr_sticks_write % H_padded},
+             {"start_dim_offset_c", output_channel_id % C_padded},
+             {"start_dim_offset_n", output_channel_id / C_padded}});
 
         AddRuntimeArgsForNode(
             writer_run_args.runtime_arg_values,
@@ -276,24 +270,6 @@ ttnn::device_operation::ProgramArtifacts PadRmReaderWriterMultiCoreDefaultProgra
              {"start_page_id", curr_sticks_write * num_output_pages_in_row}});
 
         curr_sticks_write += num_sticks_per_core;
-
-        for (uint32_t k = 0; k < num_sticks_per_core; ++k) {
-            if ((curr_h >= front_pad[-2] and curr_h < (H_in + front_pad[-2])) and
-                (curr_c >= front_pad[-3] and curr_c < (C_in + front_pad[-3])) and
-                (curr_n >= front_pad[-4] and curr_n < (N_in + front_pad[-4]))) {
-                curr_sticks_read++;
-            }
-
-            curr_h++;
-            if (curr_h == H_padded) {
-                curr_c++;
-                curr_h = 0;
-                if (curr_c == C_padded) {
-                    curr_n++;
-                    curr_c = 0;
-                }
-            }
-        }
     }
 
     uint32_t dfb_npages = get_num_stick_per_barrier(stick_size_padded_aligned);

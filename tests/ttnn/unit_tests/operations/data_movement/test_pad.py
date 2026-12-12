@@ -2494,6 +2494,35 @@ def _width_shards(buffer_type, shard_shape):
     return ttnn.MemoryConfig(ttnn.TensorMemoryLayout.WIDTH_SHARDED, buffer_type, spec)
 
 
+@pytest.mark.parametrize("logical_width", [24, 16], ids=["logical_row_spans_shards", "only_padded_row_spans_shards"])
+def test_pad_rm_width_sharded_input_with_padded_width(device, logical_width):
+    logical_shape = (1, 1, 3, logical_width)
+    padded_shape = (1, 1, 3, 32)
+    x = _ramp_bf16(logical_shape)
+    memory_config = _width_shards(ttnn.BufferType.L1, [3, 16])
+    if logical_width == 16:
+        # ND sharding preserves the explicit padded width when the logical row fits in one shard.
+        nd_shard_spec = ttnn.NdShardSpec(
+            ttnn.Shape([3, 16]), memory_config.shard_spec.grid, ttnn.ShardOrientation.ROW_MAJOR
+        )
+        memory_config = ttnn.MemoryConfig(ttnn.BufferType.L1, nd_shard_spec)
+        host = ttnn.from_torch(torch.nn.functional.pad(x, (0, 16)), layout=ttnn.ROW_MAJOR_LAYOUT)
+        host = ttnn.reshape(host, ttnn.Shape(logical_shape), ttnn.Shape(padded_shape))
+        t = ttnn.to_device(host, device, memory_config=memory_config)
+    else:
+        t = ttnn.from_torch(x, layout=ttnn.ROW_MAJOR_LAYOUT, device=device, memory_config=memory_config)
+    assert tuple(t.shape) == logical_shape
+    assert tuple(t.padded_shape) == padded_shape
+
+    output = ttnn.pad(
+        t,
+        padding=((0, 0), (0, 0), (0, 1), (0, 0)),
+        value=0,
+        memory_config=ttnn.DRAM_MEMORY_CONFIG,
+    )
+    assert_tensors_equal(torch.nn.functional.pad(x, (0, 0, 0, 1)), ttnn.to_torch(output))
+
+
 def test_pad_rm_into_dram_width_shards_with_subaligned_rows(device):
     # DRAM shard rows that are 16-byte multiples but not multiples of the DRAM alignment.
     e = 8 if device.arch() == ttnn.device.Arch.WORMHOLE_B0 else 16
