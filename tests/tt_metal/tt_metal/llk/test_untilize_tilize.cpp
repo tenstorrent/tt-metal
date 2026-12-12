@@ -1073,7 +1073,8 @@ static void run_quasar_tilize_untilize_test(
     bool use_fast_tilize = false) {
     bool is_tilize = (mode == QuasarTestMode::TILIZE);
     // timed: tilize_timed.cpp, which stamps the Neo wall clock around the tilize loop into a small L1 buffer taken
-    // from the allocator (start stamp at its address, end stamp at kEndStampOffset); the stamps are logged after the run.
+    // from the allocator (start stamp at its address, end stamp at kEndStampOffset); the stamps are logged after the
+    // run.
     constexpr std::uint32_t kStampMarker = 0x71AE57A9;
     constexpr std::uint32_t kEndStampOffset = 16;
     constexpr std::uint32_t kStampBytes = 2 * kEndStampOffset;
@@ -2128,8 +2129,8 @@ TEST_F(LLKQuasarMeshDeviceSingleCardFixture, QuasarComputeFastTilize) {
 }
 
 // Compute API tilize loop timed on the Neo wall clock (tilize_timed.cpp), output checked against the golden. Each case
-// logs a TILIZE_TIMING line, at 4 tile rows and at 1. Blocks of one chunk and of more than one chunk (8 / 4 tiles per chunk in a 16 / 32-bit DEST).
-// {name, block width, fp32 dest, unpack to dest, fast tilize, tiny 1x32}
+// logs a TILIZE_TIMING line, at 4 tile rows and at 1. Blocks of one chunk and of more than one chunk (8 / 4 tiles per
+// chunk in a 16 / 32-bit DEST). {name, block width, fp32 dest, unpack to dest, fast tilize, tiny 1x32}
 TEST_F(LLKQuasarMeshDeviceSingleCardFixture, QuasarTilizeTiming) {
     struct Case {
         const char* name;
@@ -2150,7 +2151,8 @@ TEST_F(LLKQuasarMeshDeviceSingleCardFixture, QuasarTilizeTiming) {
         {"tiny1x32_w8", 8, false, false, false, true},
         {"tiny1x32_w17", 17, false, false, false, true},
     };
-    // 4 tile rows (back-to-back calls) and a single row (one call, no later call to hide the drain of the last section).
+    // 4 tile rows (back-to-back calls) and a single row (one call, no later call to hide the drain of the last
+    // section).
     for (const std::uint32_t rows : {4u, 1u}) {
         for (const auto& c : cases) {
             fmt::print("TILIZE_TIMING_CASE {} rows={}\n", c.name, rows);
@@ -2165,7 +2167,8 @@ TEST_F(LLKQuasarMeshDeviceSingleCardFixture, QuasarTilizeTiming) {
                 c.fp32_dest,
                 in_fmt,
                 out_fmt,
-                /*tile_shape_in_faces=*/c.tiny ? std::array<std::uint32_t, 2>{1, 2} : std::array<std::uint32_t, 2>{2, 2},
+                /*tile_shape_in_faces=*/c.tiny ? std::array<std::uint32_t, 2>{1, 2}
+                                               : std::array<std::uint32_t, 2>{2, 2},
                 /*face_r_dim=*/c.tiny ? 1u : tt::constants::FACE_HEIGHT,
                 /*tilize_cross_tile_rows=*/true,
                 c.to_dest,

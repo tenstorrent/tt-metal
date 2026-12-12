@@ -17,19 +17,15 @@
 #include "api/compute/eltwise_unary/eltwise_unary.h"
 #include "api/dataflow/dataflow_buffer.h"
 #include "experimental/kernel_args.h"
-#include "tensix_neo_reg.h"
 
 namespace {
-constexpr uint32_t kWallClockLow = LOCAL_REGS_BASE + NEO_REGS_0__LOCAL_REGS_DEBUG_REGS_WALL_CLOCK_0_REG_OFFSET;
-// Reading the low word latches this one.
-constexpr uint32_t kWallClockHighAt = LOCAL_REGS_BASE + NEO_REGS_0__LOCAL_REGS_DEBUG_REGS_WALL_CLOCK_1_AT_REG_OFFSET;
-
 inline void stamp(uint32_t l1_addr, uint32_t marker) {
     volatile uint32_t* out = reinterpret_cast<volatile uint32_t*>(l1_addr);
-    const uint32_t low = *reinterpret_cast<volatile uint32_t*>(kWallClockLow);
-    const uint32_t high = *reinterpret_cast<volatile uint32_t*>(kWallClockHighAt);
-    out[0] = low;
-    out[1] = high;
+    // get_timestamp() on a TRISC reads the Neo wall clock: the low word, which latches the high word, then the high
+    // word.
+    const uint64_t now = get_timestamp();
+    out[0] = static_cast<uint32_t>(now);
+    out[1] = static_cast<uint32_t>(now >> 32);
     out[2] = marker;
 }
 }  // namespace
