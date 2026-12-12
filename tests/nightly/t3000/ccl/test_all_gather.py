@@ -1816,3 +1816,44 @@ def test_all_gather_async_broadcast(
         allowed_pcc=pcc_threshold,
         use_broadcast=True,
     )
+
+
+@pytest.mark.parametrize("device_params", [{"fabric_config": ttnn.FabricConfig.FABRIC_1D}], indirect=True)
+@pytest.mark.parametrize("mesh_device", [(1, 2)], indirect=True)
+def test_all_gather_async_rejects_undersized_persistent_output_buffer(mesh_device, expect_error):
+    if mesh_device.get_num_devices() < 2:
+        pytest.skip("Requires at least 2 devices")
+
+    compute_grid_size = mesh_device.compute_with_storage_grid_size()
+    ccl_sub_device_crs = ttnn.CoreRangeSet(
+        {ttnn.CoreRange(ttnn.CoreCoord(0, 0), ttnn.CoreCoord(compute_grid_size.x - 1, compute_grid_size.y - 1))}
+    )
+    ccl_semaphores = create_global_semaphores(mesh_device, mesh_device.get_num_devices(), ccl_sub_device_crs, 0)
+
+    tt_input = ttnn.from_torch(
+        torch.zeros((1, 1, 32, 64), dtype=torch.bfloat16),
+        dtype=ttnn.bfloat16,
+        layout=ttnn.TILE_LAYOUT,
+        device=mesh_device,
+        memory_config=ttnn.DRAM_MEMORY_CONFIG,
+        mesh_mapper=ttnn.ShardTensorToMesh(mesh_device, dim=3),
+    )
+    undersized_output_buffer = ttnn.from_torch(
+        torch.zeros((1, 1, 32, 32), dtype=torch.bfloat16),
+        dtype=ttnn.bfloat16,
+        layout=ttnn.TILE_LAYOUT,
+        device=mesh_device,
+        memory_config=ttnn.DRAM_MEMORY_CONFIG,
+        mesh_mapper=ttnn.ReplicateTensorToMesh(mesh_device),
+    )
+
+    with expect_error(RuntimeError, "Output tensor shape at dimension"):
+        ttnn.experimental.all_gather_async(
+            tt_input,
+            persistent_output_buffer=undersized_output_buffer,
+            dim=3,
+            multi_device_global_semaphore=ccl_semaphores,
+            num_links=1,
+            memory_config=ttnn.DRAM_MEMORY_CONFIG,
+            topology=ttnn.Topology.Linear,
+        )
