@@ -209,7 +209,7 @@ void kernel_main() {
     receiver::init_channel_streams();
     sender::init_channel_streams();
     init_context_switch_state();
-    finish_phase<Phase::STREAMS_SET>();
+    finish_phase<EriscSyncPhase::STREAMS_SET>();
 
     // Phase: local setup.
     RuntimeArgs args;
@@ -227,14 +227,14 @@ void kernel_main() {
         relay::init(relay_target, args.inter_domain_relay);
         sender::split_target = &relay_target;
     }
-    finish_phase<Phase::SETUP_DONE>();
+    finish_phase<EriscSyncPhase::SETUP_DONE>();
 
     // Phase: handshakes.
     if constexpr (is_inter_domain_router && is_teardown_master) {
         set_inter_domain_state(InterDomainState::LOCAL_HANDSHAKE);
     }
     run_handshakes();
-    finish_phase<Phase::HANDSHAKE_DONE>();
+    finish_phase<EriscSyncPhase::HANDSHAKE_DONE>();
 
     // Phase: downstream connections, then the forwards' command buffers.
     if constexpr (is_receiver_role) {
@@ -243,11 +243,11 @@ void kernel_main() {
     if constexpr (has_inter_domain_relay_target && is_sender_role) {
         relay::open(args.inter_domain_relay);
     }
-    finish_phase<Phase::DOWNSTREAMS_OPEN>();
+    finish_phase<EriscSyncPhase::DOWNSTREAMS_OPEN>();
     if constexpr (is_receiver_role) {
         receiver::preset_forward_commands(args);
     }
-    finish_phase<Phase::CMD_BUFS_SET>();
+    finish_phase<EriscSyncPhase::CMD_BUFS_SET>();
 
     // Phase: upstream connections.
     WAYPOINT("FSCW");
@@ -255,7 +255,7 @@ void kernel_main() {
         sender::wait_for_upstream_routers();
     }
     WAYPOINT("FSCD");
-    finish_phase<Phase::CONNECTED>();
+    finish_phase<EriscSyncPhase::CONNECTED>();
     if constexpr (is_teardown_master) {
         // Again: the router state reads INITIALIZING until the first round starts running.
         router_state()->state = RouterState::INITIALIZING;

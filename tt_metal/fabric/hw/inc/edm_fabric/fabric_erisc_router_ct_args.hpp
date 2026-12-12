@@ -63,8 +63,7 @@ constexpr size_t MAX_NUM_SENDER_CHANNELS_VC2 = ACTUAL_VC2_SENDER_CHANNELS;
 constexpr size_t VC1_LOCAL_CHANNEL_START = ACTUAL_VC0_SENDER_CHANNELS;
 constexpr size_t VC2_LOCAL_CHANNEL_START = ACTUAL_VC0_SENDER_CHANNELS + ACTUAL_VC1_SENDER_CHANNELS;
 // The sender channels this router has: the compact indices [0, OWN_SENDER_CHANNELS) are valid, and
-// fabric_position_for_compact_sender is only meaningful for them. NUM_SENDER_CHANNELS can be larger: it is the fabric's
-// configured width for this router family, which a narrower router does not fill.
+// fabric_position_for_compact_sender is only meaningful for them.
 constexpr size_t OWN_SENDER_CHANNELS =
     ACTUAL_VC0_SENDER_CHANNELS + ACTUAL_VC1_SENDER_CHANNELS + ACTUAL_VC2_SENDER_CHANNELS;
 
@@ -560,18 +559,14 @@ constexpr std::array<uint8_t, NUM_RECEIVER_CHANNELS> receiver_channel_local_writ
 constexpr bool ENABLE_FABRIC_TELEMETRY = static_cast<bool>(NAMED_CT_ARG("ENABLE_FABRIC_TELEMETRY"));
 
 constexpr uint8_t FABRIC_TELEMETRY_STATS_MASK = static_cast<uint8_t>(NAMED_CT_ARG("FABRIC_TELEMETRY_STATS_MASK"));
-constexpr bool FABRIC_TELEMETRY_ROUTER_STATE =
-    ENABLE_FABRIC_TELEMETRY &&
-    ((FABRIC_TELEMETRY_STATS_MASK & static_cast<uint8_t>(DynamicStatistics::ROUTER_STATE)) != 0);
-constexpr bool FABRIC_TELEMETRY_BANDWIDTH =
-    ENABLE_FABRIC_TELEMETRY &&
-    ((FABRIC_TELEMETRY_STATS_MASK & static_cast<uint8_t>(DynamicStatistics::BANDWIDTH)) != 0);
-constexpr bool FABRIC_TELEMETRY_HEARTBEAT_TX =
-    ENABLE_FABRIC_TELEMETRY &&
-    ((FABRIC_TELEMETRY_STATS_MASK & static_cast<uint8_t>(DynamicStatistics::HEARTBEAT_TX)) != 0);
-constexpr bool FABRIC_TELEMETRY_HEARTBEAT_RX =
-    ENABLE_FABRIC_TELEMETRY &&
-    ((FABRIC_TELEMETRY_STATS_MASK & static_cast<uint8_t>(DynamicStatistics::HEARTBEAT_RX)) != 0);
+constexpr bool FABRIC_TELEMETRY_ROUTER_STATE = tt::tt_fabric::is_telemetry_statistic_written(
+    ENABLE_FABRIC_TELEMETRY, FABRIC_TELEMETRY_STATS_MASK, DynamicStatistics::ROUTER_STATE);
+constexpr bool FABRIC_TELEMETRY_BANDWIDTH = tt::tt_fabric::is_telemetry_statistic_written(
+    ENABLE_FABRIC_TELEMETRY, FABRIC_TELEMETRY_STATS_MASK, DynamicStatistics::BANDWIDTH);
+constexpr bool FABRIC_TELEMETRY_HEARTBEAT_TX = tt::tt_fabric::is_telemetry_statistic_written(
+    ENABLE_FABRIC_TELEMETRY, FABRIC_TELEMETRY_STATS_MASK, DynamicStatistics::HEARTBEAT_TX);
+constexpr bool FABRIC_TELEMETRY_HEARTBEAT_RX = tt::tt_fabric::is_telemetry_statistic_written(
+    ENABLE_FABRIC_TELEMETRY, FABRIC_TELEMETRY_STATS_MASK, DynamicStatistics::HEARTBEAT_RX);
 constexpr bool FABRIC_TELEMETRY_ANY_DYNAMIC_STAT = FABRIC_TELEMETRY_ROUTER_STATE || FABRIC_TELEMETRY_BANDWIDTH ||
                                                    FABRIC_TELEMETRY_HEARTBEAT_TX || FABRIC_TELEMETRY_HEARTBEAT_RX;
 

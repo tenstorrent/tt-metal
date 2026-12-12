@@ -44,8 +44,8 @@ private:
     void compile_and_configure_fabric();
 
     // Mock only: compile the fabric program on every device, without programming or syncing routers.
-    // Builds but does not compile when debug tooling disables erisc IRAM.
-    void compile_fabric_only();
+    // Builds without compiling (and returns false) when debug tooling disables erisc IRAM.
+    bool compile_fabric_only();
 
     // Every fabric launch builds through here: start the launch's build session, then build each device's fabric
     // program into fabric_programs_. on_compiled(i) runs on the calling thread, in device order, once device i is done.

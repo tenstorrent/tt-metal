@@ -17,7 +17,9 @@
 #include "tt_metal/fabric/builder/fabric_edge_capability.hpp"
 #include "tt_metal/fabric/builder/injection_policy.hpp"
 #include "tt_metal/fabric/builder/router_wiring_rules.hpp"
+#include "tt_metal/fabric/debug/visualizer/manifest/fabric_manifest_describe_router.hpp"
 #include "impl/kernels/kernel.hpp"
+#include "impl/program/program_impl.hpp"
 #include "llrt/rtoptions.hpp"
 #include "llrt/tt_cluster.hpp"
 #include "tt_metal/fabric/control_plane.hpp"
@@ -865,7 +867,9 @@ void ComputeMeshRouterBuilder::establish_connections_to_router(ComputeMeshRouter
                     .dest_direction = downstream_router.location_.direction,
                     .dest_eth_chan = downstream_router.location_.eth_chan,
                     .dest_vc = vc,
-                    .dest_sender_channel = absolute_channel_id};
+                    .dest_sender_channel = absolute_channel_id,
+                    .dest_vc_sender_channel = vc_relative_channel_id,
+                    .dest_is_tensix = downstream_builder != downstream_router.erisc_builder_.get()};
                 connection_registry_->record_connection(record);
             }
 
@@ -1028,6 +1032,7 @@ void ComputeMeshRouterBuilder::create_kernel(tt::tt_metal::Program& program, con
         }
 
         auto opt_level = erisc_builder_->get_kernel_opt_level();
+        const auto noc = erisc_builder_->config.risc_configs[risc_id].get_configured_noc();
 
         // Create the kernel
         auto kernel = tt::tt_metal::CreateKernel(
@@ -1035,14 +1040,27 @@ void ComputeMeshRouterBuilder::create_kernel(tt::tt_metal::Program& program, con
             "tt_metal/fabric/impl/kernels/edm_fabric/fabric_erisc_router.cpp",
             eth_logical_core,
             tt::tt_metal::EthernetConfig{
-                .noc = erisc_builder_->config.risc_configs[risc_id].get_configured_noc(),
+                .noc = noc,
                 .processor = proc,
                 .compile_args = {},
                 .defines = defines,
                 .named_compile_args = named_ct_args,
                 .opt_level = opt_level});
 
-        tt::tt_metal::SetRuntimeArgs(program, kernel, eth_logical_core, erisc_builder_->get_runtime_args(risc_id));
+        const std::vector<uint32_t> rt_args = erisc_builder_->get_runtime_args(risc_id);
+        tt::tt_metal::SetRuntimeArgs(program, kernel, eth_logical_core, rt_args);
+
+        if (fabric_context_.get_rtoptions().get_generate_fabric_manifest()) {
+            kernel_inputs_by_erisc_.push_back({
+                .processor = proc,
+                .noc = noc,
+                .opt_level = opt_level,
+                .compile_args = {},
+                .named_compile_args = named_ct_args,
+                .defines = program.impl().get_kernel(kernel)->defines(),
+                .runtime_args = rt_args,
+            });
+        }
     }
 
     log_debug(
@@ -1051,6 +1069,11 @@ void ComputeMeshRouterBuilder::create_kernel(tt::tt_metal::Program& program, con
         eth_chan,
         get_eth_direction(),
         eth_chan == ctx.master_router_chan);
+}
+
+manifest::Router ComputeMeshRouterBuilder::describe_for_manifest(
+    const ChipRoutingFacts& chip_facts, const manifest::FabricManifestContext& manifest_context) const {
+    return tt::tt_fabric::describe_router(*this, chip_facts, manifest_context);
 }
 
 FabricDatamoverBuilderBase* ComputeMeshRouterBuilder::get_builder_for_vc_channel(
