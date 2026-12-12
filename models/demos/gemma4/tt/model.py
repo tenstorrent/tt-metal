@@ -280,20 +280,26 @@ class _Gemma4HostSeedManager(SeedManager):
     words before, 0 / 0 with this manager; decode tok/s within noise. Explicit request seeds already get a host seed
     every step.
 
-    A drawing step's seed tensor changes every step, so it reports ``has_active_request_seed`` and samples eagerly
-    (``SamplingGenerator.sample``), as explicit seeds do; a force-argmax (all-greedy) step reads no seed and keeps the
-    stock path, its trace and no per-step copy. The subclass adds no state (``_Gemma4SamplingGenerator`` re-classes
-    the stock manager).
+    A drawing step's seed tensor changes every step, so it sets ``host_seeded_draw`` and ``_Gemma4SamplingGenerator``
+    samples it eagerly, as explicit seeds do. It does not report ``has_active_request_seed``: that stays "an explicit
+    request seed is active" (``SeedManager._active_request_seed``), which callers such as the model-behavior adapter
+    read. A force-argmax (all-greedy) step reads no seed and keeps the stock path, its trace and no per-step copy.
+    ``_Gemma4SamplingGenerator`` re-classes the stock manager, so the one added field has a class default.
     """
+
+    # Class default: the re-classed stock instance has no such attribute until get_new_values sets it.
+    host_seeded_draw = False
 
     def get_new_values(self, empty_slots=None, replicate_seeds=False):
         if self._seed_active or self.tt_sampling.force_argmax_sampling:
+            self.host_seeded_draw = False
             return super().get_new_values(empty_slots, replicate_seeds=replicate_seeds)
         new_seeds = [self._next_device_seed_from_rng(self.rngs[slot]) for slot in range(self.max_batch_size)]
         self.write_device_seed_values(new_seeds)
         self._reseted = False
         self._needs_skip = False
-        self._active_request_seed = True
+        self._active_request_seed = False
+        self.host_seeded_draw = True
         return tuple(new_seeds)
 
 
@@ -305,6 +311,12 @@ class _Gemma4SamplingGenerator(SamplingGenerator):
         # re-class, not rebuild: every field and constructor argument of the stock manager carries over
         assert type(self.seed_manager) is SeedManager, type(self.seed_manager)
         self.seed_manager.__class__ = _Gemma4HostSeedManager
+
+    def sample(self, logits, *, enable_trace=True, **kwargs):
+        # A host-seeded draw rewrites the seed tensor every step: sample eagerly, as explicit request seeds do.
+        if self.seed_manager.host_seeded_draw:
+            enable_trace = False
+        return super().sample(logits, enable_trace=enable_trace, **kwargs)
 
 
 class _LaneSamplingGenerator(_Gemma4SamplingGenerator):
