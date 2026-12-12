@@ -32,6 +32,7 @@ enum class VecFunction : std::uint16_t
     Exp,       // e^(input_scale x) (vec_modifiers: form, clamp_input, input_scale)
     Rsqrt,     // 1 / sqrt(x)
     GeluTanh,  // 0.5 x (1 + tanh(sqrt(2/pi) (x + 0.044715 x^3))) (1.0's gelu_tanh_tile)
+    Reciprocal, // 1 / x
     // vec_welford's two steps (compute_api/vec_welford.h): their own OpApi and walk, the driver's configure.
     Welford,         // fold each row of tiles into a running mean / M2 per column
     WelfordFinalize, // mean and M2 / n into row 0

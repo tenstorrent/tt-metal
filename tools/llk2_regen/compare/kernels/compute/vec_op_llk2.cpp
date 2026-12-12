@@ -6,8 +6,10 @@
 // tensor -> a vec_ call -> pack. Twin of vec_op.cpp (1.0).
 // Named args: num_blocks, block (harness), in0_format, out_format (tt-metal DataFormat values), s0, s1 (FP32 bits).
 // Defines: LLK2_DEST_FP32 (must match fp32_dest_acc_en); the function, one of VEC_SQUARE, VEC_FILL (and
-// VEC_FILL_BITCAST, the same 2.0 call), VEC_CLAMP, VEC_ADD, VEC_MUL, VEC_GELU_TANH;
+// VEC_FILL_BITCAST, the same 2.0 call), VEC_CLAMP, VEC_ADD, VEC_MUL, VEC_GELU_TANH, VEC_RECIP;
 //   VEC_LEFT_FACES  .region = LeftFaces
+//   VEC_EVEN_COLUMNS .region = LeftFacesEvenColumns
+//   VEC_RECIP_FAST  .form = Fast
 //   VEC_PACK        .thread = Pack (the SFPU on the pack thread)
 //   VEC_PER_TILE    one call per tile view (tile(y, i)), as 1.0 kernels call per Dest index
 //   VEC_RUNTIME     one call on cols_up_to(y, 0, n), n the block size as a run-time value
@@ -44,6 +46,12 @@ constexpr llk::vec_modifiers vec_mods() {
     llk::vec_modifiers m{};
 #ifdef VEC_LEFT_FACES
     m.region = llk::VecRegion::LeftFaces;
+#endif
+#ifdef VEC_EVEN_COLUMNS
+    m.region = llk::VecRegion::LeftFacesEvenColumns;
+#endif
+#ifdef VEC_RECIP_FAST
+    m.form = llk::VecForm::Fast;
 #endif
 #ifdef VEC_PACK
     m.thread = llk::Thread::Pack;
@@ -84,6 +92,10 @@ inline auto apply(const T& y, const std::uint32_t s0, const std::uint32_t s1) {
     (void)s0;
     (void)s1;
     return llk::vec_gelu_tanh<vmods>(y);
+#elif defined(VEC_RECIP)
+    (void)s0;
+    (void)s1;
+    return llk::vec_recip<vmods>(y);
 #endif
 }
 
