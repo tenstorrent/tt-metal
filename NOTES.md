@@ -30,3 +30,20 @@
    55a1ea4a7edc, `ttp push --detach`; `ttp note "landed: ..."`; note to sulphur; o671 receipt.
 4. result.json: message < 3000 chars, self_check, no_push if landed by own push, followups (video VAE encoder
    residency; the rest of the audio-ref overhead: transformer switch, conditioning, per-step rows; the hook).
+
+## State at 14:00 PST (run 6679, after the 4th compaction)
+
+- Review 1 (opus ponytail) failed 55a1ea4a7edc: a kept encoder loaded after a denoise trace capture can be overwritten
+  by a replay. Fix committed as d4a605ec8245 (`_prepare_audio_encoder` releases the denoise traces before a kept
+  encoder's first load; test case added; docstring fixed). Host tests: 16 passed, 2 deselected.
+- The vocoder trace holds its capture frees (decoder_minimax_h3_audio.py:149), so only the denoise traces are released.
+- A ref2va build loads the encoder at warm-up and it now stays (346 MB a device) with no soundtrack job: say so.
+- Land branch `ttp/t1709-audio-ref-cut-1-keep-the-h3-audio-encode-land` off origin/ltx-rt d9649bb06011: ONE squashed
+  commit of 55a1ea4a7edc + d4a605ec8245 with a corrected message. Review 2, `ttp checks --target origin/ltx-rt` and
+  the push run on that head.
+- `ttp checks` passed on the old head 1cd355b68b35 (4 checks).
+- Device job: reuse task 1707's driver (`/home/smarton/fasth3/private/audio-ref/t1707/job1707.sh`, on-box
+  `<lane>/t1707/`), arms = tree `t1700/tree-d9649bb06011` vs a copy with the changed pipeline file; own folder
+  `<lane>/t1709`; drivers and later notes in `tt-project/t1709/` (project root, tp-commit); results in
+  `/home/smarton/fasth3/data/t1709`.
+- Next: review 2 + checks on the land head; device job on yyz2-c21u08 or yyz2-d30u08 (whichever is free); push; notes.
