@@ -482,7 +482,7 @@ class Flux2Transformer(Module):
         num_single_blocks = len(self.single_transformer_blocks)
 
         spatial_prompt_concat = ttnn.concat(
-            [prompt, spatial] if self.prompt_first else [spatial, prompt], dim=1, runtime_shapes=True
+            [prompt, spatial] if self.prompt_first else [spatial, prompt], dim=1, runtime_rows=True
         )
         prompt_size = prompt.shape[1]
         spatial_prompt_sequence_length = spatial_sequence_length + prompt_sequence_length
