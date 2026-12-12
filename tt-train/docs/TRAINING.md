@@ -60,6 +60,9 @@ training_config:
       save_last: true
       resume_state: false           # also save the dcp state a run resumes from (a tt checkpoint is that state)
       keep_last: null               # keep the newest N
+      keep_best: null               # and the N best by best_metric, measured at their own step
+      best_metric: val_loss         # or a metric a callback sets in trainer.metrics
+      best_mode: min                # max when higher is better
 transformer_config:
   model_type: null                  # the registered implementation that builds it; null: the checkpoint's own
   runner_type: default              # memory_efficient: gradient checkpointing (recompute each block in backward)
@@ -256,8 +259,8 @@ given the run's `sft_config.lora.target_modules` and `alpha` and the base model'
 |---|---|
 | `adapter_config.json`, `adapter_model.safetensors` | `peft`: the adapter. |
 | `model.safetensors` (or shards + index), `config.json`, tokenizer files | `hf`: the model, with the config and tokenizer files of the checkpoint it started from. |
-| `state/` | `tt`, or `peft`/`hf` with `resume_state`: the dcp state a run resumes from. |
-| `trainer_state.json` | The step, its epoch, its train loss, its validation loss (null when the step wasn't validated), the format, the base model, the tt-metal build. |
+| `state/` | `tt`, or `peft`/`hf` with `resume_state`: the dcp state a run resumes from; its header holds the same `metrics`. |
+| `trainer_state.json` | The step, its epoch, its train loss, its validation loss (null when the step wasn't validated), the trainer's `metrics`, the format, the base model, the tt-metal build. |
 | `dataset_metadata.json` | `{"dataset_loader": "SST2" \| "Alpaca"}`: the prompt template the data was rendered with, which a server applies at inference. |
 
 A run whose `checkpoint_dir` holds a checkpoint with `state/` resumes from the newest one, if the run that saved it
@@ -271,8 +274,12 @@ opens, naming every field that differs:
   `seed`, and `transformer_config.max_sequence_length`.
 
 Everything else may change on resume: the run's length, the validation and checkpoint cadence, the LR schedule, the
-optimizer's hyperparameters, the loss, accumulation, clipping, the runner, the mesh. A state at or past the run's last step is
-reported: the run has nothing left to train. `keep_last` deletes all but the newest checkpoints after each save.
+optimizer's hyperparameters, the loss, accumulation, clipping, the runner, the mesh. A state at or past the run's last
+step is reported: the run has nothing left to train. `keep_last` and `keep_best` rotate the checkpoints after each save;
+the newest is always kept, so a run can resume. A checkpoint ranks only by a metric measured at its own step, so
+`keep_best` by `val_loss` is refused before a device opens when no step the run saves is one it validates, and a
+`best_metric` the trainer doesn't record (`train_loss`, `val_loss`, or one a callback has set) is logged as a warning at
+the first save: without either, `keep_best` would keep only the newest and delete the rest.
 
 ## Callbacks
 
