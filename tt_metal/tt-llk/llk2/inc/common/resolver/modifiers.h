@@ -76,6 +76,10 @@ struct copy_modifiers
     // Plain copy of a 32-bit format with a 32-bit Dest: straight to Dest (the spec's rule, 1.0's UnpackToDestFp32),
     // or with false through SrcA as Tf32 (1.0's Default unpack mode). Transpose and bcast always go through Src.
     bool straight = true;
+    // Col with a 16-bit Dest: move with MOVB2D (4 rows per op), which keeps a -0.0 or NaN column value, instead of
+    // ELWADD's 0 + x (1.0's unary_bcast_init<COL, .., exact_col_bcast = true>). Refused with any other bcast and
+    // with a 32-bit Dest (1.0 uses ELWADD there whatever the flag, so the exact form does not exist).
+    bool exact_col = false;
 };
 
 enum class ReduceKind : std::uint8_t

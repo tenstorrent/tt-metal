@@ -135,6 +135,7 @@ struct MathPlan
     bool straight_to_dest       = false;         // the unpacker wrote Dest; math only hands off
     Layout dest_layout          = Layout::Tiled; // how the result's rows lie in Dest (tilize: DestRowPairs / DestStrided)
     bool round_nearest_even     = false;         // vec_binary: round an SFPU result to bf16 nearest-even before a 16-bit Dest store
+    bool exact_col_bcast        = false;         // copy Col: MOVB2D instead of ELWADD (16-bit Dest)
 };
 
 struct PackPlan
