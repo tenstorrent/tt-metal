@@ -1808,8 +1808,8 @@ def test_to_layout_dtype_uint8_tile_to_rm(device, tensor_shape):
     ],
 )
 @pytest.mark.parametrize("dtype", [ttnn.bfloat16, ttnn.float32])
-def test_to_layout_runtime_shapes_one_program(device, shapes, start, dtype):
-    # With runtime_shapes an interleaved tensor takes the padding ops'
+def test_to_layout_runtime_rows_one_program(device, shapes, start, dtype):
+    # With runtime_rows an interleaved tensor takes the padding ops'
     # shape-free programs, so after the first shape no other shape of the family
     # builds a program.
     target = ttnn.ROW_MAJOR_LAYOUT if start == ttnn.TILE_LAYOUT else ttnn.TILE_LAYOUT
@@ -1820,7 +1820,7 @@ def test_to_layout_runtime_shapes_one_program(device, shapes, start, dtype):
         # The entries are counted around to_layout alone, so the programs of the
         # upload and the readback stay out.
         before = device.num_program_cache_entries()
-        y = ttnn.to_layout(x, target, runtime_shapes=True)
+        y = ttnn.to_layout(x, target, runtime_rows=True)
         new_entries.append(device.num_program_cache_entries() - before)
         assert y.layout == target
         assert tuple(y.shape) == shape
@@ -1829,7 +1829,7 @@ def test_to_layout_runtime_shapes_one_program(device, shapes, start, dtype):
 
 
 @pytest.mark.parametrize("start", [ttnn.TILE_LAYOUT, ttnn.ROW_MAJOR_LAYOUT])
-def test_to_layout_runtime_shapes_ignored_outside_its_conditions(device, start):
+def test_to_layout_runtime_rows_ignored_outside_its_conditions(device, start):
     # An L1 or sharded output or a bfloat8_b tensor takes the usual programs,
     # which convert it as without the flag and build one per shape.
     target = ttnn.ROW_MAJOR_LAYOUT if start == ttnn.TILE_LAYOUT else ttnn.TILE_LAYOUT
@@ -1847,7 +1847,7 @@ def test_to_layout_runtime_shapes_ignored_outside_its_conditions(device, start):
         return new_entries
 
     l1 = new_entries_per_shape(
-        lambda x: ttnn.to_layout(x, target, memory_config=ttnn.L1_MEMORY_CONFIG, runtime_shapes=True),
+        lambda x: ttnn.to_layout(x, target, memory_config=ttnn.L1_MEMORY_CONFIG, runtime_rows=True),
         [(1, 1, 50, 64), (1, 1, 100, 64)],
     )
     assert all(n > 0 for n in l1), l1
@@ -1859,13 +1859,13 @@ def test_to_layout_runtime_shapes_ignored_outside_its_conditions(device, start):
             ttnn.ShardStrategy.HEIGHT,
             use_height_and_width_as_shard_shape=False,
         )
-        return ttnn.to_layout(x, target, memory_config=sharded, runtime_shapes=True)
+        return ttnn.to_layout(x, target, memory_config=sharded, runtime_rows=True)
 
     sharded = new_entries_per_shape(to_sharded, [(1, 1, 50, 64), (1, 1, 100, 64)])
     assert all(n > 0 for n in sharded), sharded
     if start == ttnn.TILE_LAYOUT:
         bfp8 = new_entries_per_shape(
-            lambda x: ttnn.to_layout(x, ttnn.ROW_MAJOR_LAYOUT, dtype=ttnn.bfloat16, runtime_shapes=True),
+            lambda x: ttnn.to_layout(x, ttnn.ROW_MAJOR_LAYOUT, dtype=ttnn.bfloat16, runtime_rows=True),
             [(1, 1, 64, 64), (1, 1, 128, 64)],
             dtype=ttnn.bfloat8_b,
             check=lambda a, b: assert_with_pcc(a, b, 0.99) or True,
