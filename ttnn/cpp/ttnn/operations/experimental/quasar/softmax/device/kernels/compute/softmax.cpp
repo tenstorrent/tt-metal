@@ -38,6 +38,8 @@
 // Defines: NUMERIC_STABLE, MASK_PADDED_DATA, FP32_SFPU_PRE_EXP, FP32_SFPU_POST_EXP
 //
 // The pack destination is baked at pack_init; every pack-target switch re-inits.
+//
+// SFPU: exp runs on the SFPU TRISC (TRISC3), on Dest lent by the MATH TRISC.
 
 #include <cstdint>
 
@@ -49,6 +51,7 @@
 #include "api/compute/eltwise_binary_sfpu.h"
 #include "api/compute/eltwise_unary/exp.h"
 #include "api/compute/eltwise_unary/recip.h"
+#include "api/compute/experimental/sfpu.h"
 #include "api/compute/pack.h"
 #include "api/compute/reconfig_data_format.h"
 #include "api/compute/reduce.h"
@@ -89,6 +92,17 @@ void kernel_main() {
 #ifdef MASK_PADDED_DATA
     constexpr auto dfb_mask = dfb::mask;
     constexpr auto dfb_inm = dfb::inm;
+#endif
+
+#ifndef FP32_SFPU_PRE_EXP
+    // exp on the Dest tiles of a block: in - rowmax, or a copy of in.
+    constexpr uint32_t in_id = dfb::in;
+#ifdef NUMERIC_STABLE
+    constexpr uint32_t rowmax_id = dfb::rowmax;
+    using ExpOp = SfpuOp<op::Exp<false>, SfpuReg::Dest, Dest<in_id, rowmax_id>>;
+#else
+    using ExpOp = SfpuOp<op::Exp<false>, SfpuReg::Dest, Dest<in_id>>;
+#endif
 #endif
 
     // One object per buffer for the whole kernel (the drains run in ~DataflowBuffer, so no locals).
@@ -310,10 +324,12 @@ void kernel_main() {
                 in.pop_front(1);
             }
         }
-        exp_tile_init();
+        tile_regs_borrow<DstClient::MATH, DstClient::SFPU>();
+        ExpOp::init();  // inside the loan: recip_tile_init on the MATH TRISC sets the same SFPU config
         for (uint32_t i = 0; i < nb; ++i) {
-            exp_tile(i);
+            ExpOp::tile(i);
         }
+        tile_regs_return<DstClient::MATH, DstClient::SFPU>();
 #endif
         tile_regs_commit();
         pack_batch(dfb_exps, exps, nb);

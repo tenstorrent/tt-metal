@@ -15,10 +15,11 @@
 
 #ifdef TRISC_MATH
 #include "llk_math_common_api.h"
-#ifdef ARCH_QUASAR
-#include "llk_sfpu_common_api.h"
-#endif
 #include "llk_math_eltwise_unary_sfpu_init.h"
+#endif
+
+#if defined(ARCH_QUASAR) && (defined(TRISC_MATH) || defined(TRISC_ISOLATE_SFPU))
+#include "llk_sfpu_common_api.h"
 #endif
 
 #ifdef TRISC_PACK
@@ -87,7 +88,10 @@ ALWI void compute_kernel_hw_startup(uint32_t icb0, uint32_t icb1, uint32_t ocb) 
 
     MATH((llk_math_pack_sync_init()));
     MATH((llk_math_hw_configure<DST_ACCUM_MODE>(src_a_cb, src_b_cb)));
+    // Implied-format SFPU loads and stores read this. The *_tile ops still issue them on the MATH thread.
+    // TODO: drop the MATH call once every SFPU op runs on the SFPU thread (TRISC3).
     MATH((llk_sfpu_hw_configure<DST_ACCUM_MODE>()));
+    SFPU((llk_sfpu_hw_configure<DST_ACCUM_MODE>()));
 
     PACK((llk_pack_hw_configure<DST_ACCUM_MODE>(ocb)));
     PACK((llk_pack_init(ocb)));

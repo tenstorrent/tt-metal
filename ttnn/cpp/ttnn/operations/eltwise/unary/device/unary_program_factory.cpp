@@ -562,9 +562,15 @@ ttnn::device_operation::ProgramArtifacts UnaryDeviceOperation::ProgramFactory::c
     const bool dram_flow = plan.flow != DramReadFlow::None;
     const bool work_queue = plan.flow == DramReadFlow::WorkQueue;
 
+    const auto arch = input.device()->arch();
+
     const bool math_approx_mode = false;
     std::vector<uint32_t> chain_scalars;
-    std::map<std::string, std::string> unary_defines = get_unary_chain_defines(ops_chain, input.dtype(), chain_scalars);
+    // On Quasar the generic chain kernel runs the ops that have an SFPU op tag as SfpuOps.
+    const bool quasar_sfpu_op_types =
+        arch == tt::ARCH::QUASAR && !uses_dedicated_compute_kernel(ops_chain[0].type(), input.dtype());
+    std::map<std::string, std::string> unary_defines =
+        get_unary_chain_defines(ops_chain, input.dtype(), chain_scalars, quasar_sfpu_op_types);
     if (bf16_kernel_defines) {
         unary_defines = *bf16_kernel_defines;
     }
@@ -577,6 +583,21 @@ ttnn::device_operation::ProgramArtifacts UnaryDeviceOperation::ProgramFactory::c
             src_sharded && dst_sharded)) {
         // The packer applies the op as it writes each tile out, which leaves the SFPU no work.
         unary_defines = {{"PACK_RELU_CONFIG", *relu_config}};
+        add_input_dtype_defines(input.dtype(), unary_defines);
+    }
+    // Quasar: a lone op with an SFPU op tag, not sharded, goes from L1 to L1 on SrcS when the formats and width allow.
+    // Not with the DRAM read work queue: the SrcS loop takes a fixed tile count, so such a program runs on Dest.
+    const bool sfpu_route_srcs =
+        quasar_sfpu_op_types && ops_chain.size() == 1 && !work_queue &&
+        get_quasar_sfpu_op_tag(ops_chain[0], input.dtype()).has_value() && !has_sharding &&
+        (dfb_data_format == DataFormat::Float32
+             ? (dfb_data_format_output == DataFormat::Float32 || dfb_data_format_output == DataFormat::Float16_b) &&
+                   operation_attributes.fp32_dest_acc_en && operation_attributes.preserve_fp32_precision
+             : dfb_data_format == DataFormat::Float16_b && dfb_data_format_output == DataFormat::Float16_b &&
+                   !operation_attributes.fp32_dest_acc_en);
+    if (sfpu_route_srcs) {
+        unary_defines = {
+            {"SFPU_ROUTE_SRCS", "1"}, {"SFPU_OP_TAG_0", *get_quasar_sfpu_op_tag(ops_chain[0], input.dtype())}};
         add_input_dtype_defines(input.dtype(), unary_defines);
     }
     const bool logit_clamp_enabled = pack_first_op_scalars(ops_chain[0], input.dtype(), packed_scalar1, packed_scalar2);
@@ -666,8 +687,6 @@ ttnn::device_operation::ProgramArtifacts UnaryDeviceOperation::ProgramFactory::c
     for (const auto& [name, value] : dram_read_args(plan, input, all_device_cores)) {  // values are set per dispatch
         dm_common_runtime_arg_names.push_back(name);
     }
-
-    const auto arch = input.device()->arch();
 
     KernelSpec reader{
         .unique_id = READER,
@@ -802,7 +821,10 @@ ttnn::device_operation::ProgramArtifacts UnaryDeviceOperation::ProgramFactory::c
             unpack_modes.emplace(dfb, UnpackMode::UnpackToSrc);
         }
     };
-    set_unpack_mode(IN_DFB, dfb_data_format_for_input);
+    // On the SrcS route the SFPU pipeline reads the input DFB.
+    if (!sfpu_route_srcs) {
+        set_unpack_mode(IN_DFB, dfb_data_format_for_input);
+    }
     if (needs_tmp0) {
         set_unpack_mode(TMP0_DFB, dfb_data_format);
     }
@@ -823,6 +845,12 @@ ttnn::device_operation::ProgramArtifacts UnaryDeviceOperation::ProgramFactory::c
         compute_hw_config.config_1xx = ComputeHardwareConfig::Compute1XXConfig{
             .bfp_pack_precision_mode =
                 operation_attributes.bfp8_pack_precise ? Precision::Precise : Precision::Approximate,
+        };
+    }
+    if (sfpu_route_srcs) {
+        compute_hw_config.config_2xx = ComputeHardwareConfig::Compute2XXConfig{
+            .sfpu_pipeline_consumed_dfbs = {IN_DFB},
+            .sfpu_pipeline_produced_dfbs = {OUT_DFB},
         };
     }
 
