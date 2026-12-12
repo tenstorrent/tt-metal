@@ -1879,3 +1879,95 @@ def test_quasar_reshape_interleaved(device, layout, input_shape, output_shape):
     tt_input = ttnn.from_torch(torch_input, layout=layout, device=device, memory_config=ttnn.DRAM_MEMORY_CONFIG)
     tt_output = ttnn.experimental.quasar.reshape(tt_input, output_shape)
     assert torch.equal(ttnn.to_torch(tt_output), torch_input.reshape(output_shape))
+
+
+# ND-sharded DRAM input runs on the optimal worker cores of the DRAM banks. The per-core block count must come from
+# the shards each core processes, not from looking the worker up among the bank coordinates, or every count is 0 and
+# the writer waits forever (the same fix as the mainline factory, #64777).
+@pytest.mark.parametrize("tensor_shape", [[1, 1, 64, 64], [2, 1, 96, 128]])
+@pytest.mark.parametrize("output_kind", ["interleaved_dram", "nd_dram", "interleaved_l1"])
+@pytest.mark.parametrize(
+    "distribution_strategy",
+    [ttnn.ShardDistributionStrategy.ROUND_ROBIN_1D, ttnn.ShardDistributionStrategy.CONTIGUOUS_1D],
+    ids=["round_robin_1d", "contiguous_1d"],
+)
+def test_quasar_untilize_nd_shard_dram_input(device, tensor_shape, output_kind, distribution_strategy):
+    torch.manual_seed(0)
+    num_banks = min(4, device.dram_grid_size().x)
+    grid = ttnn.CoreRangeSet({ttnn.CoreRange(ttnn.CoreCoord(0, 0), ttnn.CoreCoord(num_banks - 1, 0))})
+    nd_shard_spec = ttnn.NdShardSpec(
+        ttnn.Shape([1, 1, 32, 32]), grid, ttnn.ShardOrientation.ROW_MAJOR, distribution_strategy
+    )
+    nd_dram_config = ttnn.MemoryConfig(ttnn.BufferType.DRAM, nd_shard_spec)
+
+    torch_input = torch.randn(tensor_shape, dtype=torch.bfloat16)
+    input_tensor = ttnn.from_torch(
+        torch_input, dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=device, memory_config=nd_dram_config
+    )
+    output_memory_config = {
+        "interleaved_dram": ttnn.DRAM_MEMORY_CONFIG,
+        "nd_dram": nd_dram_config,
+        "interleaved_l1": ttnn.L1_MEMORY_CONFIG,
+    }[output_kind]
+
+    output_tensor = ttnn.experimental.quasar.untilize(input_tensor, memory_config=output_memory_config)
+    assert_equal(torch_input, ttnn.to_torch(output_tensor))
+
+
+@pytest.mark.parametrize("height", [127, 129])
+@pytest.mark.parametrize(
+    "output_kind, output_shard_height",
+    [
+        ("interleaved", None),
+        ("height", "padded"),
+        ("height", 160),
+        ("width", None),
+        ("block", None),
+    ],
+)
+def test_quasar_untilize_nd_l1_unaligned_height(device, height, output_kind, output_shard_height):
+    torch.manual_seed(0)
+    tensor_shape = [4, height, 128]
+    column = ttnn.CoreRangeSet({ttnn.CoreRange(ttnn.CoreCoord(0, 0), ttnn.CoreCoord(0, 3))})
+    square = ttnn.CoreRangeSet({ttnn.CoreRange(ttnn.CoreCoord(0, 0), ttnn.CoreCoord(1, 1))})
+    nd_shard_spec = ttnn.NdShardSpec(
+        shard_shape=ttnn.Shape([3, 96, 96]), grid=column, orientation=ttnn.ShardOrientation.ROW_MAJOR
+    )
+    tensor_spec = ttnn.TensorSpec(
+        shape=tensor_shape,
+        dtype=ttnn.bfloat16,
+        layout=ttnn.TILE_LAYOUT,
+        nd_shard_spec=nd_shard_spec,
+        buffer_type=ttnn.BufferType.L1,
+    )
+    # distinct, bfloat16-exact values that differ between neighbouring rows
+    b, r, c = torch.meshgrid(torch.arange(4), torch.arange(height), torch.arange(128), indexing="ij")
+    torch_input = ((b * 137 + r * 7 + c) % 251 + 1).to(torch.bfloat16)
+    input_tensor = ttnn.from_torch(torch_input, spec=tensor_spec, device=device)
+
+    # Untilize retains tile padding in the output.
+    padded_height = input_tensor.padded_shape[-2]
+    if output_kind == "interleaved":
+        output_memory_config = ttnn.L1_MEMORY_CONFIG
+    elif output_kind == "height":
+        shard_height = padded_height if output_shard_height == "padded" else output_shard_height
+        output_memory_config = ttnn.MemoryConfig(
+            ttnn.TensorMemoryLayout.HEIGHT_SHARDED,
+            ttnn.BufferType.L1,
+            ttnn.ShardSpec(column, (shard_height, 128), ttnn.ShardOrientation.ROW_MAJOR),
+        )
+    elif output_kind == "width":
+        output_memory_config = ttnn.MemoryConfig(
+            ttnn.TensorMemoryLayout.WIDTH_SHARDED,
+            ttnn.BufferType.L1,
+            ttnn.ShardSpec(column, (4 * padded_height, 32), ttnn.ShardOrientation.ROW_MAJOR),
+        )
+    else:
+        output_memory_config = ttnn.MemoryConfig(
+            ttnn.TensorMemoryLayout.BLOCK_SHARDED,
+            ttnn.BufferType.L1,
+            ttnn.ShardSpec(square, (2 * padded_height, 64), ttnn.ShardOrientation.ROW_MAJOR),
+        )
+
+    output_tensor = ttnn.experimental.quasar.untilize(input_tensor, memory_config=output_memory_config)
+    assert_equal(torch_input, ttnn.to_torch(output_tensor))
