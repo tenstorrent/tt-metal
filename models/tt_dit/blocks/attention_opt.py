@@ -15,7 +15,7 @@ from models.common.utility_functions import is_blackhole
 from ..layers.linear import ColParallelLinear
 from ..layers.module import Module, Parameter, UnregisteredModule
 from ..layers.normalization import DistributedRMSNorm
-from ..utils.matmul import get_matmul_config, get_matmul_core_grid
+from ..utils.matmul import get_agmm_matmul_config, get_matmul_config, get_matmul_core_grid
 from ..utils.mochi import get_rot_transformation_mat
 from ..utils.padding import PaddingConfig, pad_weight_tensor
 from ..utils.substate import pop_substate
@@ -433,7 +433,7 @@ class Attention(Module):
             core_grid = self.get_core_grid(M, full_grid)
             # core_grid = _FLUX2_MATMUL_CORE_GRIDS.get((M, K, N)) or ttnn.CoreCoord(full_grid.x, full_grid.y - 1)
             # print(f"Using core grid {core_grid} for matmul config (M, K, N) = ({M}, {K}, {N})", flush=True)
-            matmul_config = get_matmul_config(
+            matmul_config = get_agmm_matmul_config(
                 M, K, N, core_grid, use_heuristic=True, num_k_shards=self.parallel_config.tensor_parallel.factor
             )
 
@@ -452,7 +452,7 @@ class Attention(Module):
                 persistent_output_buffer=ag_persistent_buffer,
                 multi_device_global_semaphore=ag_global_semaphores,
                 num_links=self.ccl_manager.num_links,
-                topology=self.ccl_manager.topology,
+                topology=self.ccl_manager.axis_topology(parallel_config.tensor_parallel.mesh_axis),
                 cluster_axis=parallel_config.tensor_parallel.mesh_axis,
                 barrier_semaphore=None,
                 force_transpose=True,
@@ -519,12 +519,15 @@ class Attention(Module):
         addcmul_spatial_gate: ttnn.Tensor | None = None,
         addcmul_prompt_residual: ttnn.Tensor | None = None,
         addcmul_prompt_gate: ttnn.Tensor | None = None,
+        precomputed_qkv_flat: tuple[ttnn.Tensor, ttnn.Tensor, ttnn.Tensor] | None = None,
     ) -> tuple[ttnn.Tensor, ttnn.Tensor | None]:
         """Forward with optional fused to_out + addcmul.
 
         Ring callers pass spatial/prompt fractured on TP (fused AG+matmul inside);
         Linear callers must all-gather first. addcmul_*_residual+gate fuse the
-        out projection's residual+gate when both are provided.
+        out projection's residual+gate when both are provided. ``precomputed_qkv_flat`` set: sequence_1's
+        (q, k, v) from a caller that fused the projection into another op, and to_qkv is skipped; None (default):
+        to_qkv projects sequence_1.
         """
 
         assert len(sequence_1.shape) == 3
@@ -547,13 +550,16 @@ class Attention(Module):
             return out
 
         # Sequence 1 processing Typically spatial or spatial+prompt.
-        q_flat_c, k_flat_c, v_flat_c = self.to_qkv(
-            sequence_1,
-            compute_kernel_config=self.mm_compute_kernel_config,
-            parallel_config=self.parallel_config,
-            core_grid=self.get_core_grid(sequence_1.shape[-2], self.mesh_device.compute_with_storage_grid_size()),
-            use_heuristic_mmcfg=True,
-        )
+        if precomputed_qkv_flat is not None:
+            q_flat_c, k_flat_c, v_flat_c = precomputed_qkv_flat
+        else:
+            q_flat_c, k_flat_c, v_flat_c = self.to_qkv(
+                sequence_1,
+                compute_kernel_config=self.mm_compute_kernel_config,
+                parallel_config=self.parallel_config,
+                core_grid=self.get_core_grid(sequence_1.shape[-2], self.mesh_device.compute_with_storage_grid_size()),
+                use_heuristic_mmcfg=True,
+            )
 
         # Combined RoPE: concat spatial and prompt tensors along the seq dim (dim=2).
         sequence_1_cos, sequence_1_sin = sequence_1_rope

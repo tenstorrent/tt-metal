@@ -11,6 +11,17 @@ import ttnn
 from ..utils.tensor import local_device_to_torch
 
 
+def _deallocate_entry(entry):
+    # A flat [ping, pong] pair, or [[intermediate, output], ...] pairs; a None entry or half is skipped.
+    if entry is None:
+        return
+    if isinstance(entry, (list, tuple)):
+        for item in entry:
+            _deallocate_entry(item)
+    else:
+        ttnn.deallocate(entry)
+
+
 class CCLManager:
     """
     Manages parallelization of DiT model.
@@ -31,10 +42,12 @@ class CCLManager:
         self.num_links = num_links
         self.topology = topology
         self.reduce_scatter_topology = reduce_scatter_topology or topology
+        self.ring_axes = self._ring_axes()
 
         # Cache for ping pong buffers: key = (shape_tuple, dim, mesh_axis), value = [buffer1, buffer2]
         self._ping_pong_buffer_cache = {}
         self._ping_pong_buffer_indices = {}
+        self._used_ping_pong_keys = set()
 
         # Ping-pong pool of persistent stats buffers for the fused distributed-norm op,
         # keyed by the caller's shape/config key. See get_fused_norm_stats_buffer.
@@ -182,7 +195,7 @@ class CCLManager:
             # an intermediate that is neither the tiled spec nor the contiguous staging buffer.
             # TODO: Switch over to using reduce_scatter_minimal_async_create_intermediate_buffer.
             intermediate_buffer_shape = list(shape)
-            if self.reduce_scatter_topology == ttnn.Topology.Linear:
+            if self.axis_topology(mesh_axis, self.reduce_scatter_topology) == ttnn.Topology.Linear:
                 intermediate_buffer_shape[0] *= 2
             for _ in range(2):
                 # Device-native, uninitialized allocation: these scratch ping-pong
@@ -221,7 +234,7 @@ class CCLManager:
         current_idx = self._ping_pong_buffer_indices[cache_key]
         self._ping_pong_buffer_indices[cache_key] = 1 - current_idx
 
-        return self._ping_pong_buffer_cache[cache_key][current_idx]
+        return self._ping_pong_entry(cache_key)[current_idx]
 
     def get_ag_ping_pong_buffer(
         self, shape, dim, mesh_axis, dtype=ttnn.bfloat16, device_synchronize=True, capacity=None, rows=None
@@ -289,7 +302,7 @@ class CCLManager:
         current_idx = self._ping_pong_buffer_indices[cache_key]
         self._ping_pong_buffer_indices[cache_key] = 1 - current_idx
 
-        return self._ping_pong_buffer_cache[cache_key][current_idx]
+        return self._ping_pong_entry(cache_key)[current_idx]
 
     @contextmanager
     def transient_ping_pong_buffers(self):
@@ -303,24 +316,31 @@ class CCLManager:
         a buffer a live capture references corrupts its replays.
         """
 
-        # The cache is shared by several getters whose entries differ in nesting: a flat
-        # [ping, pong] pair, or [[intermediate, output], ...] pairs where either half may be None.
-        def deallocate_entry(entry):
-            if entry is None:
-                return
-            if isinstance(entry, (list, tuple)):
-                for item in entry:
-                    deallocate_entry(item)
-            else:
-                ttnn.deallocate(entry)
-
         before = set(self._ping_pong_buffer_cache)
         try:
             yield
         finally:
-            for key in [k for k in self._ping_pong_buffer_cache if k not in before]:
-                deallocate_entry(self._ping_pong_buffer_cache.pop(key))
-                self._ping_pong_buffer_indices.pop(key, None)
+            self.free_ping_pong_buffers([k for k in self._ping_pong_buffer_cache if k not in before])
+
+    def _ping_pong_entry(self, key):
+        self._used_ping_pong_keys.add(key)
+        return self._ping_pong_buffer_cache[key]
+
+    def ping_pong_keys(self) -> set:
+        return set(self._ping_pong_buffer_cache)
+
+    def take_used_ping_pong_keys(self) -> set:
+        """The keys of the ping-pong pairs the getters returned since the last call."""
+        used, self._used_ping_pong_keys = self._used_ping_pong_keys, set()
+        return used
+
+    def free_ping_pong_buffers(self, keys):
+        """Free the ping-pong pairs of `keys` (one already freed is skipped); the next getter call for one allocates it
+        again. Untraced only."""
+        for key in keys:
+            _deallocate_entry(self._ping_pong_buffer_cache.pop(key, None))
+            self._ping_pong_buffer_indices.pop(key, None)
+            self._used_ping_pong_keys.discard(key)
 
     def get_rs_ping_pong_semaphore(self, mesh_axis):
         """
@@ -593,7 +613,7 @@ class CCLManager:
 
         cur = self._ping_pong_buffer_indices[cache_key]
         self._ping_pong_buffer_indices[cache_key] = 1 - cur
-        return self._ping_pong_buffer_cache[cache_key][cur]
+        return self._ping_pong_entry(cache_key)[cur]
 
     def neighbor_pad_halo_only(
         self,
@@ -779,7 +799,7 @@ class CCLManager:
         current_idx = self._ping_pong_buffer_indices[cache_key]
         self._ping_pong_buffer_indices[cache_key] = 1 - current_idx
 
-        return self._ping_pong_buffer_cache[cache_key][current_idx]
+        return self._ping_pong_entry(cache_key)[current_idx]
 
     def neighbor_pad_persistent_buffer(
         self,
@@ -890,6 +910,48 @@ class CCLManager:
             use_persistent_buffer=True,
         )
 
+    def _ring_axes(self) -> tuple[bool, ...]:
+        """Per mesh axis, True if its wrap-around link is wired (the CCL ops run Ring there), False if not (they
+        resolve Ring to Linear): the rule the CCL ops resolve Ring by. Asked only of a Ring manager on a single-host
+        2-D mesh with fabric; otherwise every axis longer than 2 chips counts as a ring (True).
+        Runs once at construction, outside any trace capture."""
+        shape = tuple(self.mesh_device.shape)
+        if (
+            ttnn.Topology.Ring not in (self.topology, self.reduce_scatter_topology)
+            or len(shape) != 2
+            or max(shape) <= 2
+            or (ttnn.using_distributed_env() and int(ttnn.distributed_context_get_size()) > 1)
+            or ttnn.get_fabric_config(self.mesh_device) == ttnn.FabricConfig.DISABLED
+        ):
+            return tuple(n > 2 for n in shape)
+        probe = ttnn.from_torch(
+            torch.zeros(32, 32), dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=self.mesh_device
+        )
+        try:
+            return tuple(
+                n > 2 and ttnn.get_usable_topology(probe, ttnn.Topology.Ring, axis) == ttnn.Topology.Ring
+                for axis, n in enumerate(shape)
+            )
+        finally:
+            ttnn.deallocate(probe)
+
+    def axis_topology(self, mesh_axis: int | None, topology: ttnn.Topology | None = None):
+        """The topology of a CCL along `mesh_axis` (`topology`; None (default) means the manager's). Ring on an axis
+        with no wired wrap-around link (a 2-chip axis, or a slice of a longer ring) becomes Linear, as the ops resolve
+        it; every other axis, a `mesh_axis` of None, and every Linear topology are returned unchanged.
+
+        It matters where Python acts on the answer before any op runs: the reduce-scatter ping-pong buffers and the
+        Ring-only fused matmul + reduce-scatter. The CCL ops re-resolve the topology they are given themselves."""
+        topology = topology or self.topology
+        if (
+            topology == ttnn.Topology.Ring
+            and mesh_axis is not None
+            and self.mesh_device.shape[mesh_axis] > 1
+            and not self.ring_axes[mesh_axis]
+        ):
+            return ttnn.Topology.Linear
+        return topology
+
     def all_gather(
         self,
         tensor: ttnn.Tensor,
@@ -933,7 +995,7 @@ class CCLManager:
             dim=dim,
             multi_device_global_semaphore=self.get_ag_ping_pong_semaphore(mesh_axis),
             num_links=self.num_links,
-            topology=self.topology,
+            topology=self.axis_topology(mesh_axis),
             cluster_axis=mesh_axis,
             **params,
         )
@@ -980,7 +1042,7 @@ class CCLManager:
             multi_device_global_semaphore=self.get_rs_ping_pong_semaphore(mesh_axis),
             num_links=self.num_links,
             memory_config=ttnn.MemoryConfig(buffer_type=ttnn.BufferType.DRAM),
-            topology=self.reduce_scatter_topology,
+            topology=self.axis_topology(mesh_axis, self.reduce_scatter_topology),
             cluster_axis=mesh_axis,
             **self.get_rs_hyperparams(tensor.shape),
         )
