@@ -181,6 +181,8 @@ def _golden_function_prod_bw(grad_tensor, input_tensor, dim=None, *_, **__):
         forward_output = torch.prod(input_tensor)
     else:
         forward_output = torch.prod(input_tensor, dim=dim, keepdim=True)
+        if grad_tensor.ndim == input_tensor.ndim - 1:
+            grad_tensor = grad_tensor.unsqueeze(dim)
     return golden_compute_gradients(forward_output, (input_tensor,), grad_tensor)
 
 
