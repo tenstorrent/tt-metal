@@ -4,48 +4,28 @@
 
 import pytest
 from helpers.golden_generators import ELEMENTS_PER_TILE
-from helpers.llk_params import DestAccumulation, ReducePool
 from helpers.param_config import parametrize
 from helpers.perf.core import ALL_PERF_RUN_TYPES
 from test_sfpu_reduce import (
-    SFPU_REDUCE_PERF_DIMENSIONS,
+    SFPU_REDUCE_PERF_LOOP_FACTOR,
+    SFPU_REDUCE_PERF_POOLS,
     SFPU_REDUCE_PERF_SWEEP,
     SfpuReduceDispatch,
     _run_sfpu_reduce,
     _sfpu_reduce_config_kwargs,
-    is_valid_reduce_dimension,
+    sfpu_reduce_perf_input_dimensions,
     use_int32_twos_complement,
 )
 
-SINGLE_TILE, *MULTI_TILE_DIMENSIONS = SFPU_REDUCE_PERF_DIMENSIONS
 
-# Every stage is timed, so one loop factor: 50, the value the multi-tile shapes already published.
-LOOP_FACTOR = 50
-
-
-def perf_input_dimensions(mathop, formats):
-    return [SINGLE_TILE] + [
-        dim
-        for dim in MULTI_TILE_DIMENSIONS
-        if is_valid_reduce_dimension(mathop, DestAccumulation.Yes, formats, dim)
-    ]
-
-
+# Direct dispatch, every stage. perf_sfpu_reduce_dispatch times the compute-API dispatch paths.
 @pytest.mark.perf
 @parametrize(
-    **{
-        **SFPU_REDUCE_PERF_SWEEP,
-        "pool_type": [
-            ReducePool.Max,
-            ReducePool.Sum,
-            ReducePool.Average,
-            ReducePool.Min,
-        ],
-    },
-    input_dimensions=perf_input_dimensions,
-    sfpu_reduce_dispatch=list(SfpuReduceDispatch),
+    **{**SFPU_REDUCE_PERF_SWEEP, "pool_type": SFPU_REDUCE_PERF_POOLS},
+    input_dimensions=sfpu_reduce_perf_input_dimensions,
+    sfpu_reduce_dispatch=[SfpuReduceDispatch.Direct],
     run_types=[ALL_PERF_RUN_TYPES],
-    loop_factor=[LOOP_FACTOR],
+    loop_factor=[SFPU_REDUCE_PERF_LOOP_FACTOR],
     is_perf=[True],
 )
 def test_perf_sfpu_reduce(

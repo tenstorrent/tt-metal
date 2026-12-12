@@ -165,10 +165,11 @@ def get_reduce_perf_formats(pool_type: ReducePool) -> list[InputOutputFormat]:
 class SfpuReduceDispatch(Enum):
     """How the math thread calls the reduce.
 
-    Direct calls calculate_reduce inside one open SFPU section per Dest block. Api calls it through
-    SFPU_UNARY_CALL, as the compute API's sfpu_reduce does, which opens and drains the SFPU on every
-    call. ApiReinit also runs sfpu_reduce_init before every call, as a kernel that interleaves the
-    reduce with another SFPU op must.
+    Direct starts the SFPU at each call's Dest index and calls calculate_reduce, leaving the section
+    open for the block loop to close once per Dest block. Api calls it through SFPU_UNARY_CALL, as the
+    compute API's sfpu_reduce does, which also closes the section after every call. ApiReinit also runs
+    sfpu_reduce_init before every call, as a kernel that interleaves the reduce with another SFPU op
+    must. test_sfpu_reduce runs Direct; test_sfpu_reduce_dispatch checks Api and ApiReinit.
     """
 
     Direct = "Direct"
@@ -193,25 +194,8 @@ class SFPU_REDUCE_DISPATCH(TemplateParameter):
 # same blocks), where the functional validity check accepts them.
 SFPU_REDUCE_PERF_DIMENSIONS = [[32, 32], [128, 32], [32, 128], [64, 64]]
 
-
-def get_reduce_dispatch_modes(
-    formats: InputOutputFormat,
-    dest_acc: DestAccumulation,
-    input_bounds: tuple[int, int],
-    input_dimensions: list[int],
-    reduced_extent: int,
-) -> list[SfpuReduceDispatch]:
-    """The API dispatch paths change only how the reduce is called, not its arithmetic, so they are
-    checked on the perf sweep's shapes and dest_acc, with one stimulus range and full tiles.
-    """
-    if (
-        dest_acc == DestAccumulation.Yes
-        and input_dimensions in SFPU_REDUCE_PERF_DIMENSIONS
-        and reduced_extent == TILE_DIM
-        and input_bounds == get_format_input_bounds(formats)[0]
-    ):
-        return list(SfpuReduceDispatch)
-    return [SfpuReduceDispatch.Direct]
+# Every stage is timed, so one loop factor: 50, the value the multi-tile shapes already published.
+SFPU_REDUCE_PERF_LOOP_FACTOR = 50
 
 
 SFPU_REDUCE_PERF_SWEEP = dict(
@@ -220,6 +204,14 @@ SFPU_REDUCE_PERF_SWEEP = dict(
     pool_type=[ReducePool.Max, ReducePool.Sum, ReducePool.Average],
     mathop=get_supported_reduce_axioms,
 )
+
+# The pools the perf modules time.
+SFPU_REDUCE_PERF_POOLS = [
+    ReducePool.Max,
+    ReducePool.Sum,
+    ReducePool.Average,
+    ReducePool.Min,
+]
 
 
 def use_int32_twos_complement(
@@ -504,6 +496,16 @@ def is_valid_reduce_dimension(mathop, dest_acc, formats, dim):
         return False
 
 
+def sfpu_reduce_perf_input_dimensions(mathop, formats):
+    """The single tile plus the Dest-full perf blocks the reduce accepts with dest_acc=Yes."""
+    single_tile, *multi_tile = SFPU_REDUCE_PERF_DIMENSIONS
+    return [single_tile] + [
+        dim
+        for dim in multi_tile
+        if is_valid_reduce_dimension(mathop, DestAccumulation.Yes, formats, dim)
+    ]
+
+
 @parametrize(
     formats=get_reduce_formats,
     mathop=get_supported_reduce_axioms,
@@ -516,7 +518,6 @@ def is_valid_reduce_dimension(mathop, dest_acc, formats, dim):
         if is_valid_reduce_dimension(mathop, dest_acc, formats, dim)
     ],
     reduced_extent=get_reduce_extents,
-    sfpu_reduce_dispatch=get_reduce_dispatch_modes,
 )
 def test_sfpu_reduce(
     formats,
@@ -526,9 +527,30 @@ def test_sfpu_reduce(
     input_bounds,
     input_dimensions,
     reduced_extent,
+):
+    check_sfpu_reduce(
+        formats,
+        dest_acc,
+        mathop,
+        pool_type,
+        input_bounds,
+        input_dimensions,
+        reduced_extent,
+        SfpuReduceDispatch.Direct,
+    )
+
+
+def check_sfpu_reduce(
+    formats,
+    dest_acc,
+    mathop,
+    pool_type,
+    input_bounds,
+    input_dimensions,
+    reduced_extent,
     sfpu_reduce_dispatch,
 ):
-
+    """Run one functional reduce with the given dispatch and check it against the golden."""
     skip_if_32bit_input_without_dest_acc(formats, dest_acc)
 
     if (
