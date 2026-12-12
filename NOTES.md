@@ -74,3 +74,37 @@ No code change, no device job, no FIRST table yet.
   held by Quad 15765; om-f3-gbh01 held by task 1714; yyz2-d30u08 off; blx04 closed for new jobs.
 - Next: CPU table tt-project/t1717/tilerow1717.py (rung, mixed tiles, RoPE host s by reference length), rows file
   /home/smarton/fasth3/data/t1717/, obligation progress o671, box-log WAIT lines, sulphur question, hand-off.
+
+## 15:12 PST (after compaction 8): hand-off state
+
+Head 84b81f7c36e0 (notes and the CPU table script only; no code change). Rows file:
+`/home/smarton/fasth3/data/t1717/ROWS-1717.md` (CPU table, the device lines of tasks 1663 and 1709, cause read,
+what is MISSING).
+
+Done this run:
+- CPU table `tt-project/t1717/tilerow1717.py` / `.txt`: the 10 s 1344x768 first+last+audio cell packs 76399 rows
+  with no audio ref and +80 rows a second of reference; with a 997-row prompt it crosses the 4x8 rung 76800 -> 90368
+  at 5.03 s of reference. The adaLN tile map stays on at every length (no trace-key flip).
+- Ruled out by code as a cost of a new length on a warm rung: condition-stream shapes (padded to arena caps),
+  table refresh (in place), tile map flip, balanced pins (constant), Sol route constants (in place, preamble).
+- Hypothesis (not measured): both leads are a rung crossing. A rung not yet visited = untraced first request plus
+  program builds, then a trace capture on the next (+1.4 s on 12-09, task 1663); the steady step is the upper
+  rung's (1.18x rows).
+- Device evidence on record: task 1663 12-09 (ref2va, no audio, rung 90368): cold first step 9.7 s, first traced
+  4.2 s, warm 2.8 s = steady 2.79 s. Task 1709 job 583 (cold, 5.0 s ref): 78095 -> 90368, 2730 ms/step.
+
+Next run, in order:
+1. Box: f201's ref2va lane if task 1707 has staged it (`/home/smarton/fasth3/data/t1707/f201/` markers ROWS-READY,
+   CHAIN-END; its `job1707f.sh`, `chain1707f.sh`, the ref2v adapter and a tree are then on f201), in turns with
+   tasks 1707 and 1716 and behind the serving worker's gate. Else set a ref2va lane up on om-f3-gbh02 (needs
+   transformer_ref, the ref2v adapter 1.38 GB, a ref job mode; only through `tt-project/t1599/send1599.sh`).
+2. Driver: copy `/home/smarton/fasth3/private/audio-ref/t1707/drive1707.py` to `tt-project/t1717/drive1717.py`, add
+   an arm `a65` (6.5 s wav cut from `in/ref-a8.wav`), plan `wa5-s42,a5-s42,a8-s42,a5-s42,a65-s42`; once with task
+   1707's prompt (all on rung 90368) and once with a prompt under 998 text rows (5.0 -> 8.0 s crosses 76800 ->
+   90368). Warm-up job first (cold kernel compiles ate task 1709's 600 s). Count program-cache misses and trace
+   captures in each first forward. Before arm: ltx-rt 2e1ce1686eb7 or the tip then.
+3. `ttp note "FIRST: ..."`, then the cut: warm at load the rung(s) an audio reference can reach from the fl2v
+   cell's rung (`_run_forced`), or pin the audio-ref request to one rung; for the steady jump an intermediate
+   rung or the tuned tables on the upper rung. Stay out of `_register_residency` (task 1709).
+4. Open question sent to sulphur 15:15 PST: shape of the 421/714 ms requests and their "packed sequence N ->
+   bucket R" lines.
