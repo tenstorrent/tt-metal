@@ -21,6 +21,9 @@ std::uint32_t math_sync_tile_dst_index = 0;
 // L1_TO_L1 repeats the functional run LOOP_FACTOR times; the inits run once, in INIT, so TILE_LOOP
 // measures only the per-tile calls. An isolate run type keeps the measured thread's loop as is and
 // stubs out the other threads.
+//
+// A dest section holds BLOCK_RT_DIM tile rows of ct_dim tiles (num_tiles_in_block = BLOCK_RT_DIM *
+// ct_dim), as SDPA's sub block does: row r reads srcB tile r and writes dest slots from r * ct_dim.
 
 #ifdef LLK_TRISC_UNPACK
 
@@ -49,6 +52,7 @@ void run_kernel(RUNTIME_PARAMETERS params)
     constexpr std::uint32_t test_num_faces     = num_faces;
 #endif
     const ckernel::TensorShape tensor_shape = ckernel::tensor_shape_from_num_faces(test_face_r_dim, test_num_faces);
+    const std::uint32_t ct_dim              = num_tiles_in_block / BLOCK_RT_DIM;
 
     {
         START_PERF_MEASURE("INIT")
@@ -77,10 +81,13 @@ void run_kernel(RUNTIME_PARAMETERS params)
             {
                 for (std::uint32_t block = 0; block < num_blocks; ++block)
                 {
-                    _perf_unpack_set_valid(ckernel::p_srcs::SrcB);
-                    for (std::uint32_t tile = 0; tile < num_tiles_in_block; ++tile)
+                    for (std::uint32_t row = 0; row < BLOCK_RT_DIM; ++row)
                     {
-                        _perf_unpack_set_valid(ckernel::p_srcs::SrcA);
+                        _perf_unpack_set_valid(ckernel::p_srcs::SrcB);
+                        for (std::uint32_t tile = 0; tile < ct_dim; ++tile)
+                        {
+                            _perf_unpack_set_valid(ckernel::p_srcs::SrcA);
+                        }
                     }
                 }
             }
@@ -91,7 +98,11 @@ void run_kernel(RUNTIME_PARAMETERS params)
             {
                 for (std::uint32_t block = 0; block < num_blocks; ++block)
                 {
-                    _llk_unpack_AB_sub_bcast_col_custom_(L1_ADDRESS(buffer_A[block * num_tiles_in_block]), L1_ADDRESS(buffer_B[0]), num_tiles_in_block);
+                    for (std::uint32_t row = 0; row < BLOCK_RT_DIM; ++row)
+                    {
+                        _llk_unpack_AB_sub_bcast_col_custom_(
+                            L1_ADDRESS(buffer_A[block * num_tiles_in_block + row * ct_dim]), L1_ADDRESS(buffer_B[row]), ct_dim);
+                    }
                 }
             }
         }
@@ -126,6 +137,7 @@ void run_kernel(RUNTIME_PARAMETERS params)
     constexpr std::uint32_t test_num_faces     = num_faces;
 #endif
     const ckernel::TensorShape tensor_shape = ckernel::tensor_shape_from_num_faces(test_face_r_dim, test_num_faces);
+    const std::uint32_t ct_dim              = num_tiles_in_block / BLOCK_RT_DIM;
 
     {
         START_PERF_MEASURE("INIT")
@@ -153,10 +165,13 @@ void run_kernel(RUNTIME_PARAMETERS params)
             {
                 for (std::uint32_t block = 0; block < num_blocks; ++block)
                 {
-                    _perf_math_clear_valid(ckernel::p_srcs::SrcB);
-                    for (std::uint32_t tile = 0; tile < num_tiles_in_block; ++tile)
+                    for (std::uint32_t row = 0; row < BLOCK_RT_DIM; ++row)
                     {
-                        _perf_math_clear_valid(ckernel::p_srcs::SrcA);
+                        _perf_math_clear_valid(ckernel::p_srcs::SrcB);
+                        for (std::uint32_t tile = 0; tile < ct_dim; ++tile)
+                        {
+                            _perf_math_clear_valid(ckernel::p_srcs::SrcA);
+                        }
                     }
                 }
             }
@@ -172,7 +187,10 @@ void run_kernel(RUNTIME_PARAMETERS params)
                     {
                         _llk_math_wait_for_dest_available_<DstSync::SyncHalf>();
                     }
-                    _llk_math_bcast_cols_reuse_custom_wrapper_<ELTWISE_BINARY_OP, MATH_FIDELITY>(num_tiles_in_block, tensor_shape);
+                    for (std::uint32_t row = 0; row < BLOCK_RT_DIM; ++row)
+                    {
+                        _llk_math_bcast_cols_reuse_custom_wrapper_<ELTWISE_BINARY_OP, MATH_FIDELITY>(ct_dim, tensor_shape, row * ct_dim);
+                    }
                     if constexpr (PERF_RUN_TYPE == PerfRunType::L1_TO_L1)
                     {
                         _llk_math_dest_section_done_<DstSync::SyncHalf, is_fp32_dest_acc_en>();

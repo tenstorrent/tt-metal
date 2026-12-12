@@ -91,43 +91,72 @@ class PRESERVE_SRC_ZERO_FLAG(TemplateParameter):
 # Tile shape of the srcA operand: 32x32 is a full tile (num_faces=4), 16x32 a "tiny tile" (one
 # face-row, num_faces=2). Shared with the perf module so the two sweeps stay aligned.
 BCAST_COL_CUSTOM_TILE_DIMENSIONS = [[32, 32], [16, 32]]
-# (ct_dim, num_blocks): ct_dim column tiles per dest section, num_blocks sections. The multi-block
-# shapes fill a half-sync section (8 tiles at dest_acc=No, 4 at Yes) and span four, so each section
-# is reused and dest bank switching and the section clear are exercised at both Dest widths.
-BCAST_COL_CUSTOM_BLOCK_SHAPES = [(ct_dim, 1) for ct_dim in range(1, 9)] + [
-    (4, 4),
-    (8, 4),
-]
-# Each column tile is tile_rows x 32; srcA is one row of ct_dim * num_blocks tiles.
-_BCST_COL_RT_DIM = 1
+# (ct_dim, num_blocks, rows_per_section): rows_per_section tile rows of ct_dim column tiles per
+# dest section, num_blocks sections. The multi-block shapes fill a half-sync section (8 tiles at
+# dest_acc=No, 4 at Yes) and span four, so each section is reused and dest bank switching and the
+# section clear are exercised at both Dest widths. The two-row shapes are SDPA's softmax sub block
+# (sbh=2 rows of sbw tiles in one section): row r subtracts srcB tile r into dest slots from
+# r * ct_dim. Production issues them only for SUB, so MUL keeps one row per section.
+BCAST_COL_CUSTOM_BLOCK_SHAPES = (
+    [(ct_dim, 1, 1) for ct_dim in range(1, 9)]
+    + [(4, 4, 1), (8, 4, 1)]
+    + [(2, 1, 2), (4, 1, 2)]
+)
 
 
-def get_bcast_col_custom_block_shapes(dest_acc):
+def get_bcast_col_custom_block_shapes(dest_acc, mathop):
     """The shapes whose blocks fill at most one dest section, and a multi-block shape only when
-    it fills the section (the split the harness derives). dest_acc=No keeps (8, 4); dest_acc=Yes
-    halves the section to 4 tiles, which drops ct_dim above 4 and keeps (4, 4)."""
+    it fills the section (the split the harness derives). dest_acc=No keeps (8, 4, 1) and both
+    two-row shapes; dest_acc=Yes halves the section to 4 tiles, which drops sections above 4
+    tiles and keeps (4, 4, 1) and (2, 1, 2)."""
     capacity = max_dest_tiles(dest_acc, DestSync.Half)
     return [
-        (ct_dim, num_blocks)
-        for ct_dim, num_blocks in BCAST_COL_CUSTOM_BLOCK_SHAPES
-        if ct_dim <= capacity and (num_blocks == 1 or ct_dim == capacity)
+        (ct_dim, num_blocks, rows)
+        for ct_dim, num_blocks, rows in BCAST_COL_CUSTOM_BLOCK_SHAPES
+        if ct_dim * rows <= capacity
+        and (num_blocks == 1 or ct_dim * rows == capacity)
+        and (rows == 1 or mathop == MathOperation.Elwsub)
     ]
 
 
-def get_bcast_col_custom_ct_dims(dest_acc):
+def get_bcast_col_custom_ct_dims(mathop, dest_acc):
     return list(
         dict.fromkeys(
-            ct_dim for ct_dim, _ in get_bcast_col_custom_block_shapes(dest_acc)
+            ct_dim
+            for ct_dim, _, _ in get_bcast_col_custom_block_shapes(dest_acc, mathop)
         )
     )
 
 
-def get_bcast_col_custom_num_blocks(dest_acc, ct_dim):
+def get_bcast_col_custom_num_blocks(mathop, dest_acc, ct_dim):
+    return list(
+        dict.fromkeys(
+            num_blocks
+            for ct, num_blocks, _ in get_bcast_col_custom_block_shapes(dest_acc, mathop)
+            if ct == ct_dim
+        )
+    )
+
+
+def get_bcast_col_custom_rows_per_section(mathop, dest_acc, ct_dim, num_blocks):
     return [
-        num_blocks
-        for ct, num_blocks in get_bcast_col_custom_block_shapes(dest_acc)
-        if ct == ct_dim
+        rows
+        for ct, nb, rows in get_bcast_col_custom_block_shapes(dest_acc, mathop)
+        if (ct, nb) == (ct_dim, num_blocks)
     ]
+
+
+def get_bcast_col_custom_dest_accs(formats):
+    """Float32 operands need a 32-bit Dest; Float16_b runs at both widths."""
+    if formats.input_format == DataFormat.Float32:
+        return [DestAccumulation.Yes]
+    return [DestAccumulation.No, DestAccumulation.Yes]
+
+
+# Float16_b at both Dest widths, plus Float32 in and out at dest_acc=Yes (32-bit SrcA/SrcB unpack).
+BCAST_COL_CUSTOM_FORMATS = input_output_formats([DataFormat.Float16_b]) + (
+    input_output_formats([DataFormat.Float32], same=True)
+)
 
 
 _CPP_SOURCE = "sources/eltwise_bcast_col_custom_test.cpp"
@@ -151,6 +180,7 @@ def create_eltwise_bcast_col_custom_config(
     face_r_dim=None,
     num_blocks=None,
     num_tiles_in_block=None,
+    rows_per_section=1,
 ):
     """Build the shared functional/performance bcast-column configuration."""
     if run_types is None:
@@ -168,11 +198,12 @@ def create_eltwise_bcast_col_custom_config(
         MATH_OP(mathop=mathop),
         BROADCAST_TYPE(broadcast_type),
         CT_DIM(ct_dim),
+        # BLOCK_RT_DIM is the kernel's tile rows per dest section.
         INPUT_DIMENSIONS(
-            full_rt_dim=_BCST_COL_RT_DIM,
+            full_rt_dim=rows_per_section,
             full_ct_dim=ct_dim,
             block_ct_dim=ct_dim,
-            block_rt_dim=_BCST_COL_RT_DIM,
+            block_rt_dim=rows_per_section,
         ),
         PRESERVE_SRC_ZERO_FLAG(preserve_src_zero_flag),
     ]
@@ -278,6 +309,7 @@ def _run_eltwise_bcast_col_custom(
     tile_dimensions,
     ct_dim,
     num_blocks,
+    rows_per_section,
     *,
     is_perf=False,
     perf_report=None,
@@ -296,8 +328,9 @@ def _run_eltwise_bcast_col_custom(
 
     tile_dims = list(tile_dimensions)
     tile_rows = tile_dims[0]
-    input_dimensions_A = [tile_rows, ct_dim * num_blocks * 32]
-    input_dimensions_B = [tile_rows, 32]
+    # rows_per_section tile rows; srcB holds one column tile per row.
+    input_dimensions_A = [rows_per_section * tile_rows, ct_dim * num_blocks * 32]
+    input_dimensions_B = [rows_per_section * tile_rows, 32]
 
     # 32x32 tile => num_faces=4, 16x32 tiny tile => num_faces=2.
     face_r_dim, num_faces_r_dim, num_faces_c_dim = get_tile_params(tile_dims)
@@ -370,11 +403,11 @@ def _run_eltwise_bcast_col_custom(
     expected_split = get_num_blocks_and_num_tiles_in_block(
         DestSync.Half, dest_acc, formats, input_dimensions_A, tile_dimensions=tile_dims
     )
-    assert tuple(expected_split) == (num_blocks, ct_dim), (
-        f"(ct_dim={ct_dim}, num_blocks={num_blocks}) does not match the derived "
-        f"(num_blocks, num_tiles_in_block)={expected_split}"
+    num_tiles_in_block = ct_dim * rows_per_section
+    assert tuple(expected_split) == (num_blocks, num_tiles_in_block), (
+        f"(ct_dim={ct_dim}, num_blocks={num_blocks}, rows_per_section={rows_per_section}) "
+        f"does not match the derived (num_blocks, num_tiles_in_block)={expected_split}"
     )
-    num_tiles_in_block = ct_dim
 
     if is_perf and perf_report is None:
         raise ValueError("perf_report must be provided when is_perf=True")
@@ -409,6 +442,7 @@ def _run_eltwise_bcast_col_custom(
         face_r_dim=face_r_dim,
         num_blocks=num_blocks,
         num_tiles_in_block=num_tiles_in_block,
+        rows_per_section=rows_per_section,
     )
     if is_perf:
         configuration.run(perf_report)
@@ -416,6 +450,9 @@ def _run_eltwise_bcast_col_custom(
 
     canonical = None
     if mathop == MathOperation.Elwmul:
+        assert (
+            rows_per_section == 1
+        ), "the canonical MUL reference repeats one srcB tile"
         canonical = _canonical_bcast_col_config(
             formats,
             mathop,
@@ -482,18 +519,15 @@ def _run_eltwise_bcast_col_custom(
 
 
 @parametrize(
-    formats=input_output_formats(
-        [
-            DataFormat.Float16_b,
-        ]
-    ),
+    formats=BCAST_COL_CUSTOM_FORMATS,
     mathop=[MathOperation.Elwsub, MathOperation.Elwmul],
-    dest_acc=[DestAccumulation.No, DestAccumulation.Yes],
+    dest_acc=get_bcast_col_custom_dest_accs,
     math_fidelity=ALL_MATH_FIDELITIES,
     broadcast_type=[BroadcastType.Column],
     tile_dimensions=BCAST_COL_CUSTOM_TILE_DIMENSIONS,
     ct_dim=get_bcast_col_custom_ct_dims,
     num_blocks=get_bcast_col_custom_num_blocks,
+    rows_per_section=get_bcast_col_custom_rows_per_section,
 )
 def test_eltwise_bcast_col_custom(
     formats,
@@ -504,6 +538,7 @@ def test_eltwise_bcast_col_custom(
     tile_dimensions,
     ct_dim,
     num_blocks,
+    rows_per_section,
 ):
     _run_eltwise_bcast_col_custom(
         formats,
@@ -514,6 +549,7 @@ def test_eltwise_bcast_col_custom(
         tile_dimensions,
         ct_dim,
         num_blocks,
+        rows_per_section,
     )
 
 
