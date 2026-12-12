@@ -94,9 +94,11 @@ def transpose_dest_input_dimensions(formats, dest_acc):
 def transpose_dest_num_tiles_in_block(formats, dest_acc, dest_sync):
     """Tiles transposed per transpose_dest init.
 
-    A full Dest section is the bulk case. Sort, topk and the MoE gate re-run
-    transpose_init before every one or two transpose_tile calls; 1 and 2 time that
-    per-init cost. The init does not depend on the sync mode, so only Half adds them.
+    A full Dest section is the bulk case. Direct transpose_dest_init users re-run
+    the init for very few tiles: the GDN decode step and the width cumsum
+    (accumulation_tile_axis_compute) once per tile, topk_large_indices once per
+    short index run. 1 and 2 time that per-init cost. The init does not depend on
+    the sync mode, so only Half adds them.
     """
     _, dest_capacity = get_num_blocks_and_num_tiles_in_block(
         dest_sync,
