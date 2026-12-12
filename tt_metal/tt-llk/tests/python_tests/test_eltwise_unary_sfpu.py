@@ -26,7 +26,9 @@ from helpers.data_format_inference import (
 )
 from helpers.format_config import DataFormat, InputOutputFormat
 from helpers.golden_generators import (
+    TilizeGolden,
     UnarySFPUGolden,
+    UntilizeGolden,
     get_golden_generator,
 )
 from helpers.llk_params import (
@@ -47,6 +49,7 @@ from helpers.param_config import (
 )
 from helpers.perf.core import ALL_PERF_RUN_TYPES, create_test_or_perf_config
 from helpers.sfpu_accuracy_budget import accuracy_contract
+from helpers.sfpu_dispatch_constants import RAND_FROM, RAND_SCALE
 from helpers.sfpu_domains import (
     _UNARY_OPS_NOT_SWEPT,
     SHIFT_EDGE_AMOUNTS,
@@ -1118,6 +1121,116 @@ def test_eltwise_unary_sfpu_quick_gelu(formats, dest_acc, mathop):
         [64, 64],
         spec_A=StimuliSpec(distribution=DistributionKind.UNIFORM, low=-16.0, high=16.0),
     )
+
+
+# Cumsum and Rand have no sfpu_domains entry, so the registry-driven sweeps leave them out; these
+# sweeps are their functional runs, and perf_eltwise_unary_sfpu.py measures the same ones.
+# 128x64 is 8 tiles, two Dest blocks on a 32-bit Dest; 64x64 is 4 tiles, one block.
+_CUMSUM_RAND_FORMATS = input_output_formats(
+    [DataFormat.Float16_b, DataFormat.Float32], same=True
+)
+_CUMSUM_RAND_DIMENSIONS = [[128, 64], [64, 64]]
+
+CUMSUM_SWEEP = dict(
+    formats=_CUMSUM_RAND_FORMATS,
+    mathop=[MathOperation.Cumsum],
+    dest_acc=lambda formats: distinct_dest_accumulation_modes(
+        formats, [DestAccumulation.No, DestAccumulation.Yes]
+    ),
+    input_dimensions=_CUMSUM_RAND_DIMENSIONS,
+)
+
+# rand stores fp32 draws, so it runs on a 32-bit Dest only, as the rand op configures it; on a
+# 16-bit Dest most of the tile is left unwritten.
+RAND_SWEEP = dict(
+    CUMSUM_SWEEP, mathop=[MathOperation.Rand], dest_acc=[DestAccumulation.Yes]
+)
+
+
+@skip_for_quasar
+@parametrize(**CUMSUM_SWEEP)
+def test_eltwise_unary_sfpu_cumsum(formats, dest_acc, mathop, input_dimensions):
+    # The scan runs down each tile's columns, so unlike the element-wise ops L1 has to hold
+    # real tilized tiles: tilize the row-major stimuli the golden reads, and untilize the
+    # result before comparing. Both signs, so a column chain sees cancellation as well as
+    # growth; |x| <= 1 keeps every partial sum of the 32-row chain within +-32.
+    src_A, _, _, _ = generate_stimuli(
+        stimuli_format_A=formats.input_format,
+        input_dimensions_A=input_dimensions,
+        stimuli_format_B=formats.input_format,
+        input_dimensions_B=input_dimensions,
+        spec_A=StimuliSpec.uniform(-1.0, 1.0),
+    )
+    golden_tensor = get_golden_generator(UnarySFPUGolden)(
+        mathop,
+        src_A,
+        formats.output_format,
+        dest_acc,
+        formats.input_format,
+        input_dimensions,
+    )
+    res_from_L1 = eltwise_unary_sfpu(
+        "sources/eltwise_unary_sfpu_test.cpp",
+        formats,
+        dest_acc,
+        ApproximationMode.No,
+        mathop,
+        FastMode.No,
+        input_dimensions,
+        src_A=get_golden_generator(TilizeGolden)(
+            src_A, input_dimensions, formats.input_format
+        ),
+        check_golden=False,
+    )
+    res_tensor = get_golden_generator(UntilizeGolden)(
+        result_tensor(res_from_L1, formats.output_format, golden_tensor),
+        formats.output_format,
+        input_dimensions,
+    )
+    contract = accuracy_contract(
+        mathop,
+        output_format=formats.output_format,
+        input_format=formats.input_format,
+        approx_mode=ApproximationMode.No,
+        dest_acc=dest_acc,
+        arch=TestConfig.CHIP_ARCH,
+    )
+    assert passed_test(
+        golden_tensor,
+        res_tensor,
+        formats.output_format,
+        **contract.tolerance_kwargs(),
+    ), "Assert against golden failed"
+
+
+@skip_for_quasar
+@parametrize(**RAND_SWEEP)
+def test_eltwise_unary_sfpu_rand(formats, dest_acc, mathop, input_dimensions):
+    # No element-wise golden: check that every element is a draw from [from, from + scale]. The
+    # input lies outside that interval, so an element rand did not overwrite fails the check.
+    res = torch.tensor(
+        eltwise_unary_sfpu(
+            "sources/eltwise_unary_sfpu_test.cpp",
+            formats,
+            dest_acc,
+            ApproximationMode.No,
+            mathop,
+            FastMode.No,
+            input_dimensions,
+            spec_A=StimuliSpec.uniform(-8.0, -4.0),
+            check_golden=False,
+        ),
+        dtype=torch.float32,
+    )
+
+    outside = ((res < RAND_FROM) | (res > RAND_FROM + RAND_SCALE)).sum().item()
+    assert outside == 0, (
+        f"{outside} of {res.numel()} elements are outside [{RAND_FROM}, "
+        f"{RAND_FROM + RAND_SCALE}]: rand left them unwritten or drew out of range"
+    )
+    # A bf16 draw from [1, 3] has 256 representable values; a stuck PRNG gives far fewer.
+    distinct = res.unique().numel()
+    assert distinct >= 64, f"only {distinct} distinct draws in {res.numel()} elements"
 
 
 @parametrize(
