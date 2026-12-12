@@ -24,3 +24,8 @@ See the llk2 README.md for the API.
 - `dit_layernorm_fused.cpp`: twin of dit_layernorm_fused_compute.cpp (Welford LayerNorm with the reciprocal table,
   streamed block-major POST, ring-2 (mean, var) all-gather merged by the equal-count Welford combine, or TP 1;
   broadcast weight and bias). Uses dit_norm.h's transpose, inv_rms, scale_rows and apply_gamma as they are.
+- `minimal_matmul.cpp`: twin of ttnn experimental minimal_matmul compute_metal2.cpp (the Wan DiT linear layers):
+  blocked matmul with L1 accumulation across K blocks (one llk::matmul per subblock per K block), ragged last M / N
+  blocks by compile-time dispatch to the clamped subblock shape, epilogue copy / row-broadcast bias [+ gelu_tanh] or
+  the addcmul ternary (bias, gate * scalar, + residual, rewritten in place in the intermediate DFB); split outputs.
+  Not ported (the factory keeps 1.0): SwiGLU, a Float32 ternary gate, the matmul throttle, other activations.
