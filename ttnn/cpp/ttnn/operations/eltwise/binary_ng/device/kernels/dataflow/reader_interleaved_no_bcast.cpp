@@ -5,28 +5,28 @@
 #include <stdint.h>
 
 #include "api/dataflow/dataflow_api.h"
+#include "experimental/kernel_args.h"
 #include "api/dataflow/noc.h"
 #include "api/dataflow/dataflow_buffer.h"
 #include "api/tensor/noc_traits.h"
 
 void kernel_main() {
-    const uint32_t src_addr = get_arg_val<uint32_t>(0);
-    const uint32_t start_tile_id = get_arg_val<uint32_t>(1);
-    const uint32_t src_num_tiles = get_arg_val<uint32_t>(2);
-    const uint32_t dst_num_tiles = get_arg_val<uint32_t>(3);
-    const uint32_t dst_shard_width = get_arg_val<uint32_t>(4);
-    const uint32_t nD_stride = get_arg_val<uint32_t>(5);
-    const uint32_t d_stride = get_arg_val<uint32_t>(6);
-    const uint32_t n_stride = get_arg_val<uint32_t>(7);
-    const uint32_t c_stride = get_arg_val<uint32_t>(8);
-    const uint32_t D = get_arg_val<uint32_t>(9);
-    const uint32_t N = get_arg_val<uint32_t>(10);
-    const uint32_t C = get_arg_val<uint32_t>(11);
-    const uint32_t Ht = get_arg_val<uint32_t>(12);
-    const uint32_t Wt = get_arg_val<uint32_t>(13);
-    const uint32_t cND = get_arg_val<uint32_t>(14);  // collapsed dims > 5
+    const uint32_t start_tile_id = get_arg(args::start_tile_id);
+    const uint32_t src_num_tiles = get_arg(args::src_num_tiles);
+    const uint32_t dst_num_tiles = get_arg(args::dst_num_tiles);
+    const uint32_t dst_shard_width = get_arg(args::dst_shard_width);
+    const uint32_t nD_stride = get_arg(args::nD_stride);
+    const uint32_t d_stride = get_arg(args::d_stride);
+    const uint32_t n_stride = get_arg(args::n_stride);
+    const uint32_t c_stride = get_arg(args::c_stride);
+    const uint32_t D = get_arg(args::D);
+    const uint32_t N = get_arg(args::N);
+    const uint32_t C = get_arg(args::C);
+    const uint32_t Ht = get_arg(args::Ht);
+    const uint32_t Wt = get_arg(args::Wt);
+    const uint32_t cND = get_arg(args::cND);  // collapsed dims > 5
 
-    constexpr auto cb_id_src = tt::CBIndex::c_0;
+    constexpr auto cb_id_src = dfb::in_a;
 
     Noc noc;
     DataflowBuffer dfb_src(cb_id_src);
@@ -36,10 +36,9 @@ void kernel_main() {
     dfb_src.push_back(src_num_tiles);
 #else
     constexpr uint32_t onetile = 1;
-    constexpr auto src_args = TensorAccessorArgs<0, 0>();
-    constexpr bool has_sharding = get_compile_time_arg_val(src_args.next_compile_time_args_offset()) == 1;
+    constexpr bool has_sharding = get_arg(args::has_sharding) == 1;
     const uint32_t src_tile_bytes = dfb_src.get_entry_size();
-    const auto src = TensorAccessor(src_args, src_addr);
+    const auto src = TensorAccessor(tensor::src_a);
     const uint32_t HtWt = Ht * Wt;
 
     const uint32_t tiles_per_n = C * HtWt;

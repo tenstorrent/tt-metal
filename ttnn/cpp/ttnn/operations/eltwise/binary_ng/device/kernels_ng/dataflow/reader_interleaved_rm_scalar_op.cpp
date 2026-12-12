@@ -5,46 +5,40 @@
 
 #include "api/alignment.h"
 #include "api/dataflow/dataflow_api.h"
+#include "experimental/kernel_args.h"
 #include "api/dataflow/noc.h"
-#include "api/dataflow/circular_buffer.h"
+#include "api/dataflow/dataflow_buffer.h"
 #include "api/tensor/noc_traits.h"
 #include "api/core_local_mem.h"
 #include "ttnn/operations/eltwise/binary_ng/device/kernels/dataflow/fill_tile_utils.hpp"
 
 void kernel_main() {
-    uint32_t index = 0;
-    const uint32_t src_addr = get_arg_val<uint32_t>(index++);
-    const uint32_t dst_num_tiles = get_arg_val<uint32_t>(index++);
+    const uint32_t dst_num_tiles = get_arg(args::dst_num_tiles);
 
-    const uint32_t aD = get_arg_val<uint32_t>(index++);
-    const uint32_t aN = get_arg_val<uint32_t>(index++);
-    const uint32_t aC = get_arg_val<uint32_t>(index++);
-    const uint32_t aHt = get_arg_val<uint32_t>(index++);
-    const uint32_t aND = get_arg_val<uint32_t>(index++);
+    const uint32_t aD = get_arg(args::aD);
+    const uint32_t aN = get_arg(args::aN);
+    const uint32_t aC = get_arg(args::aC);
+    const uint32_t aHt = get_arg(args::aHt);
+    const uint32_t aND = get_arg(args::aND);
 
-    index += 6;  // Scalar-op reader shares the RM reader ABI but does not consume tensor-B shape/address args.
+    // The scalar-op reader shares the RM reader args but reads none of tensor B's.
+    const uint32_t cHt = get_arg(args::cHt);
+    const uint32_t cC = get_arg(args::cC);
+    const uint32_t cND = get_arg(args::cND);
+    const uint32_t current_block_start = get_arg(args::current_block_start);
+    const uint32_t rows_per_tile = get_arg(args::rows_per_tile);
+    const uint32_t row_width_elements = get_arg(args::row_width_elements);
+    const uint32_t alignment_a = get_arg(args::alignment_a);
+    const uint32_t tiles_per_row = get_arg(args::tiles_per_row);
+    const uint32_t stride_size_bytes = get_arg(args::stride_size_bytes);
+    const uint32_t packed_scalar = get_arg(args::packed_scalar);
 
-    const uint32_t cHt = get_arg_val<uint32_t>(index++);
-    const uint32_t cC = get_arg_val<uint32_t>(index++);
-    const uint32_t cND = get_arg_val<uint32_t>(index++);
-    const uint32_t current_block_start = get_arg_val<uint32_t>(index++);
-    const uint32_t rows_per_tile = get_arg_val<uint32_t>(index++);
-    const uint32_t row_width_elements = get_arg_val<uint32_t>(index++);
-    const uint32_t page_size_a_arg = get_arg_val<uint32_t>(index++);
-    index++;  // Skip tensor-B page size.
-    const uint32_t alignment_a = get_arg_val<uint32_t>(index++);
-    index++;  // Skip tensor-B alignment.
-    const uint32_t tiles_per_row = get_arg_val<uint32_t>(index++);
-    const uint32_t stride_size_bytes = get_arg_val<uint32_t>(index++);
-    const uint32_t packed_scalar = get_arg_val<uint32_t>(index++);
-
-    constexpr auto cb_id_src = tt::CBIndex::c_0;
-    constexpr auto cb_id_src_b = tt::CBIndex::c_1;
-    constexpr auto src_args = TensorAccessorArgs<0>();
+    constexpr auto cb_id_src = dfb::in_a;
+    constexpr auto cb_id_src_b = dfb::in_b;
 
     Noc noc;
-    CircularBuffer cb_src(cb_id_src);
-    CircularBuffer cb_src_b(cb_id_src_b);
+    DataflowBuffer cb_src(cb_id_src);
+    DataflowBuffer cb_src_b(cb_id_src_b);
 
     constexpr uint32_t src_tile_bytes = get_tile_size(cb_id_src);
     constexpr uint32_t tile_hw = get_tile_hw(cb_id_src);
@@ -57,10 +51,8 @@ void kernel_main() {
     const uint32_t outD = aD;
     const uint32_t outND = cND;
 
-    const uint32_t page_size_a = align(page_size_a_arg, alignment_a);
-    // Third argument page_size from runtime args overrides TensorAccessorArgs::AlignedPageSize, which may be stale on
-    // program cache hits.
-    const auto src = TensorAccessor(src_args, src_addr, page_size_a);
+    // The tensor bindings carry each row-major operand's aligned page size, refreshed on every dispatch.
+    const auto src = TensorAccessor(tensor::src_a);
 
     cb_src_b.reserve_back(1);
 #ifdef FILL_WITH_VALUE_FLOAT_B

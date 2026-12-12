@@ -5,22 +5,22 @@
 #include "binary_ng_utils.hpp"
 #include <tt-metalium/utils/work_split.hpp>
 #include "ttnn/operations/cb_utils.hpp"
-#include <tt-metalium/workload/legacy/tensor_accessor_args.hpp>
+#include "ttnn/operations/core/data_movement_kernel/datamovement_kernel_config.hpp"
 #include "ttnn/operations/eltwise/binary/common/binary_op_utils.hpp"
 #include "ttnn/operations/eltwise/unary/common/unary_op_utils.hpp"
-#include <tt-metalium/workload/legacy/program_descriptors.hpp>
-#include <tt-metalium/experimental/program_descriptor_patching.hpp>
-#include <tt-metalium/workload/legacy/host_api.hpp>
-#include <tt-metalium/workload/program.hpp>
-#include <tt-metalium/workload/legacy/circular_buffer.hpp>
+#include <tt-metalium/workload/specification/program_spec.hpp>
+#include <tt-metalium/workload/run_args/program_run_args.hpp>
 #include <tt-metalium/utils/math.hpp>
 #include <tt-metalium/data_formats/bfloat16.hpp>
 
 #include <algorithm>
+#include <array>
 #include <numeric>
-#include <variant>
+#include <string>
+#include <string_view>
 #include <vector>
 using namespace tt::tt_metal;
+using namespace tt::tt_metal::experimental;
 using ttnn::Tensor;
 
 namespace {
@@ -416,9 +416,10 @@ std::optional<AllShardVolumes> get_shard_volumes(
 
 namespace {
 
-// One core's runtime-arg list for one kernel: Buffer* entries are buffer base addresses (bindings),
-// uint32_t entries are plain values.
-using RuntimeArgList = std::vector<std::variant<uint32_t, Buffer*>>;
+// One core's runtime-arg list for one kernel, in the legacy slot order. A slot that held a buffer base address
+// keeps a 0 placeholder: the tensor bindings carry those addresses now, and the slot has no name (see the
+// k*ArgNames tables below).
+using RuntimeArgList = std::vector<uint32_t>;
 
 // Dtype of operand b in the compute kernel. When b is a scalar, it is packed as bfloat16 for block-float input
 // types (BFLOAT8_B, BFLOAT4_B), so the CB format must be BFLOAT16 to match — not the block-float a_dtype. An 8-bit
@@ -453,10 +454,12 @@ size_t base_compute_args_len(BinaryOpType op_type) {
     return (op_type == BinaryOpType::ISCLOSE || op_type == BinaryOpType::REQUANT) ? 5 : 4;
 }
 
-unary::utils::RuntimeScalars make_activation_runtime_scalars(BinaryOpType op_type) {
-    return {
-        .arg_format = "get_arg_val<uint32_t>({})",
-        .first_index = static_cast<uint32_t>(base_compute_args_len(op_type))};
+// The compute kernel reads activation runtime scalar n as the named runtime arg act_scalar<n>, which sits in
+// compute slot base_compute_args_len(op_type) + n.
+constexpr std::string_view kActivationScalarArgPrefix = "act_scalar";
+
+unary::utils::RuntimeScalars make_activation_runtime_scalars() {
+    return {.arg_format = "get_arg(args::act_scalar{})", .first_index = 0};
 }
 
 // The unary ops the compute kernel applies to each physical operand and to the result: the caller's activations
@@ -629,7 +632,7 @@ std::vector<uint32_t> get_activation_scalar_values(
         return unary::utils::takes_runtime_scalars(op.type());
     };
     // Runs on every dispatch. Of the activations get_compute_activations adds, only the 8-bit sub/mul wrap takes
-    // runtime scalars; create_descriptor checks this against the defines it generates.
+    // runtime scalars; create_program_artifacts checks this against the defines it generates.
     if (!binary::utils::is_8bit_wrapping_op(op_type, a_dtype) &&
         std::ranges::none_of(operation_attributes.lhs_activations, takes_runtime_scalars) &&
         std::ranges::none_of(operation_attributes.rhs_activations, takes_runtime_scalars) &&
@@ -648,7 +651,7 @@ std::vector<uint32_t> get_activation_scalar_values(
         return {};
     }
     // Generating the defines also validates the scalars, which a cache hit with new values needs.
-    auto runtime_scalars = make_activation_runtime_scalars(op_type);
+    auto runtime_scalars = make_activation_runtime_scalars();
     std::map<std::string, std::string> defines;
     add_activation_defines(defines, activations.lhs, "LHS", a_dtype, &runtime_scalars);
     add_activation_defines(defines, activations.rhs, "RHS", b_dtype, &runtime_scalars);
@@ -656,19 +659,18 @@ std::vector<uint32_t> get_activation_scalar_values(
     return std::move(runtime_scalars.values);
 }
 
-// SINGLE SOURCE OF TRUTH for binary_ng per-core runtime args.  Run by BOTH create_descriptor()
-// (cache miss) and BinaryNgDeviceOperation::override_runtime_arguments() (cache hit).
+// SINGLE SOURCE OF TRUTH for binary_ng per-core runtime args.  Run by build_program_run_args() for BOTH
+// create_program_artifacts() (cache miss) and override_runtime_arguments() (cache hit).
 //
 // binary_ng's compute_program_hash intentionally EXCLUDES the tensor volume, so one cached program
-// is shared across differently-shaped calls.  On a cache hit the descriptor is NOT rebuilt, so every
+// is shared across differently-shaped calls.  On a cache hit the program is NOT rebuilt, so every
 // shape/work-split-dependent per-core arg (c_start_id, per-core tile counts, strides, D/N/C/Ht/Wt,
 // compute_tiles, freq/counter, packed scalar, ...) would otherwise stay frozen at the first-miss
 // shape and corrupt results.  override_runtime_arguments() re-runs THIS builder for the current
 // tensors and re-applies each arg every dispatch.  Because the work-core set itself changes with
 // volume (a core can flip between work and noop across hits), the builder emits args for ALL
-// num_cores_total cores -- noop cores get zero-filled lists sized to match the work-core layout -- and
-// override_runtime_arguments re-applies every slot (buffer slots via their current address), so nothing
-// is left frozen regardless of how the partition shifts.
+// num_cores_total cores -- noop cores get zero-filled lists sized to match the work-core layout -- so
+// nothing is left frozen regardless of how the partition shifts.
 //
 // Caches the last interleaved work split; grid and tile count rarely change between calls.
 struct InterleavedSplit {
@@ -700,17 +702,16 @@ const InterleavedSplit& interleaved_split(const tt::tt_metal::CoreRangeSet& grid
     return split;
 }
 
-// Calls fn(core, reader_args, writer_args, compute_args, has_work) once per core, in the order create_descriptor()
-// populates them.  The three lists are scratch buffers reused across cores (no per-core allocation on
-// the cache-hit path), so they are only valid for the duration of each call.
+// Calls fn(core, reader_args, writer_args, compute_args, has_work) once per core of the worker grid.  The three lists
+// are scratch buffers reused across cores (no per-core allocation on the cache-hit path), so they are only valid for
+// the duration of each call.
 template <typename Fn>
 void for_each_core_runtime_args(
     const BinaryNgDeviceOperation::operation_attributes_t& operation_attributes,
     const Tensor& a,
     const std::optional<Tensor>& b,
     const Tensor& c,
-    const Fn& fn,
-    bool fill_noop_args = true) {
+    const Fn& fn) {
     using namespace tt;
     using namespace tt::tt_metal;
 
@@ -965,7 +966,7 @@ void for_each_core_runtime_args(
             "compute_args.size() ({}) should be at most base_compute_len ({}) but isn't",
             compute_args.size(),
             base_compute_len);
-        compute_args.resize(base_compute_len, uint32_t{0});
+        compute_args.resize(base_compute_len, 0u);
         compute_args.insert(compute_args.end(), activation_scalars.begin(), activation_scalars.end());
     };
 
@@ -989,11 +990,9 @@ void for_each_core_runtime_args(
         } else if (core_group_2.contains(core)) {
             c_num_tiles_core = num_tiles_per_core_group_2;
         } else {
-            if (fill_noop_args) {
-                reader_runtime_args.assign(noop_reader_len, std::variant<uint32_t, Buffer*>{uint32_t{0}});
-                writer_runtime_args.assign(noop_writer_len, std::variant<uint32_t, Buffer*>{uint32_t{0}});
-                compute_runtime_args.assign(noop_compute_len, std::variant<uint32_t, Buffer*>{uint32_t{0}});
-            }
+            reader_runtime_args.assign(noop_reader_len, 0u);
+            writer_runtime_args.assign(noop_writer_len, 0u);
+            compute_runtime_args.assign(noop_compute_len, 0u);
             fn(core, reader_runtime_args, writer_runtime_args, compute_runtime_args, /*has_work=*/false);
             continue;
         }
@@ -1031,7 +1030,7 @@ void for_each_core_runtime_args(
             }
             if (row_major_inputs) {
                 writer_runtime_args = {
-                    c.buffer(),
+                    0u,  // output address: tensor::dst
                     common_row_width_elements,
                     c_num_tiles_core,
                     cD,
@@ -1047,7 +1046,7 @@ void for_each_core_runtime_args(
                     writer_stride_size_bytes};
             } else {
                 writer_runtime_args = {
-                    c.buffer(),
+                    0u,  // output address: tensor::dst
                     c_start_id,
                     c_num_tiles_core,
                     c_current_shard_width,
@@ -1080,7 +1079,7 @@ void for_each_core_runtime_args(
         } else {
             if (row_major_inputs) {
                 writer_runtime_args = {
-                    c.buffer(),
+                    0u,  // output address: tensor::dst
                     common_row_width_elements,
                     c_num_tiles_core,
                     cD,
@@ -1097,7 +1096,7 @@ void for_each_core_runtime_args(
             } else {
                 writer_runtime_args = {
                     packed_scalar,
-                    c.buffer(),
+                    0u,  // output address: tensor::dst
                     c_start_id,
                     c_num_tiles_core,
                     c_current_shard_width,
@@ -1114,8 +1113,6 @@ void for_each_core_runtime_args(
         }
 
         if (row_major_inputs) {
-            const std::variant<uint32_t, Buffer*> b_addr =
-                b.has_value() ? std::variant<uint32_t, Buffer*>{b->buffer()} : std::variant<uint32_t, Buffer*>{0u};
             const uint32_t b_page_size = b.has_value() ? static_cast<uint32_t>(b->mesh_buffer().aligned_page_size())
                                                        : static_cast<uint32_t>(a.mesh_buffer().aligned_page_size());
             const uint32_t bD_arg = b.has_value() ? bD : 1u;
@@ -1123,14 +1120,14 @@ void for_each_core_runtime_args(
             const uint32_t bC_arg = b.has_value() ? bC : 1u;
             const uint32_t bHt_r_arg = b.has_value() ? bHt_r : 1u;
             reader_runtime_args = {
-                a.buffer(),
+                0u,  // a address: tensor::src_a
                 c_num_tiles_core,
                 aD,
                 aN,
                 aC,
                 aHt_r,
                 aND,
-                b_addr,
+                0u,  // b address: tensor::src_b
                 bD_arg,
                 bN_arg,
                 bC_arg,
@@ -1151,7 +1148,7 @@ void for_each_core_runtime_args(
                 packed_scalar};
         } else {
             reader_runtime_args = {
-                a.buffer(),
+                0u,  // a address: tensor::src_a
                 c_start_id,
                 a_num_tiles,
                 c_num_tiles_core,
@@ -1166,7 +1163,7 @@ void for_each_core_runtime_args(
                 cHt,
                 cWt,
                 cND,
-                b.has_value() ? std::variant<uint32_t, Buffer*>{b->buffer()} : std::variant<uint32_t, Buffer*>{0u},
+                0u,  // b address: tensor::src_b
                 bHt * bWt * bC * bN * bD * (bND > 1),
                 bHt * bWt * bC * bN * (bD > 1),
                 bHt * bWt * bC * (bN > 1),
@@ -1193,15 +1190,357 @@ void for_each_core_runtime_args(
     }
 }
 
+// Names of the program's kernels, dataflow buffers (DFBs), scratchpad and tensor parameters. A DFB's accessor
+// name, the dfb::<name> its kernels use, is its spec name, and so is the scratchpad's. Each DFB stands for the
+// legacy circular buffer named next to it.
+const KernelSpecName READER_KERNEL{"reader"};
+const KernelSpecName WRITER_KERNEL{"writer"};
+const KernelSpecName COMPUTE_KERNEL{"compute"};
+
+const DFBSpecName IN_A_DFB{"in_a"};                    // c_0: operand a
+const DFBSpecName IN_B_DFB{"in_b"};                    // c_1: operand b, or the tile holding the scalar
+const DFBSpecName OUT_DFB{"out"};                      // c_2: the result
+const DFBSpecName LHS_DFB{"lhs"};                      // c_3: a after its activations
+const DFBSpecName RHS_DFB{"rhs"};                      // c_4: b after its activations
+const DFBSpecName BCAST_A_DFB{"bcast_a"};              // c_5: a broadcast by the LLK (FPU broadcast kernels)
+const DFBSpecName BCAST_B_DFB{"bcast_b"};              // c_6: b broadcast by the LLK (FPU broadcast kernels)
+const ScratchpadSpecName HELD_B_SCRATCHPAD{"held_b"};  // c_7: the interleaved row broadcast's cached B tiles
+
+const TensorParamName INPUT_A_TENSOR{"input_a"};
+const TensorParamName INPUT_B_TENSOR{"input_b"};
+const TensorParamName OUTPUT_TENSOR{"output"};
+
+// Runtime-arg names, indexed by the slot for_each_core_runtime_args fills. A slot with no name is not passed to the
+// kernel: the tensor bindings carry the buffer addresses those slots held, and each row-major accessor takes its
+// operand's aligned page size from the tensor argument. Every reader source of a layout shares one table, the way
+// every reader used to receive the same row; each source reads only the names it needs.
+constexpr std::array<const char*, 24> kReaderArgNames = {
+    nullptr,            // 0: a address -> tensor::src_a
+    "start_tile_id",    // 1
+    "src_num_tiles",    // 2
+    "dst_num_tiles",    // 3
+    "dst_shard_width",  // 4
+    "nD_stride",        // 5
+    "d_stride",         // 6
+    "n_stride",         // 7
+    "c_stride",         // 8
+    "D",                // 9
+    "N",                // 10
+    "C",                // 11
+    "Ht",               // 12
+    "Wt",               // 13
+    "cND",              // 14
+    nullptr,            // 15: b address -> tensor::src_b
+    "nD_stride_b",      // 16
+    "d_stride_b",       // 17
+    "n_stride_b",       // 18
+    "c_stride_b",       // 19
+    "src_num_tiles_b",  // 20
+    "a_row_wt",         // 21
+    "b_row_wt",         // 22
+    "col_group",        // 23
+};
+constexpr std::array<const char*, 26> kReaderRmArgNames = {
+    nullptr,                // 0: a address -> tensor::src_a
+    "dst_num_tiles",        // 1
+    "aD",                   // 2
+    "aN",                   // 3
+    "aC",                   // 4
+    "aHt",                  // 5
+    "aND",                  // 6
+    nullptr,                // 7: b address -> tensor::src_b
+    "bD",                   // 8
+    "bN",                   // 9
+    "bC",                   // 10
+    "bHt",                  // 11
+    "bND",                  // 12
+    "cHt",                  // 13
+    "cC",                   // 14
+    "cND",                  // 15
+    "current_block_start",  // 16
+    "rows_per_tile",        // 17
+    "row_width_elements",   // 18
+    nullptr,                // 19: a's aligned page size -> tensor::src_a
+    nullptr,                // 20: b's aligned page size -> tensor::src_b
+    "alignment_a",          // 21
+    "alignment_b",          // 22
+    "tiles_per_row",        // 23
+    "stride_size_bytes",    // 24
+    "packed_scalar",        // 25
+};
+constexpr std::array<const char*, 11> kWriterArgNames = {
+    nullptr,            // 0: output address -> tensor::dst
+    "start_tile_id",    // 1
+    "dst_num_tiles",    // 2
+    "dst_shard_width",  // 3
+    "D",                // 4
+    "N",                // 5
+    "C",                // 6
+    "Ht",               // 7
+    "Wt",               // 8
+    "cND",              // 9
+    "col_group",        // 10
+};
+constexpr std::array<const char*, 12> kWriterScalarArgNames = {
+    "packed_scalar",    // 0
+    nullptr,            // 1: output address -> tensor::dst
+    "start_tile_id",    // 2
+    "dst_num_tiles",    // 3
+    "dst_shard_width",  // 4
+    "D",                // 5
+    "N",                // 6
+    "C",                // 7
+    "Ht",               // 8
+    "Wt",               // 9
+    "cND",              // 10
+    nullptr,            // 11: padding no kernel reads
+};
+constexpr std::array<const char*, 14> kWriterRmArgNames = {
+    nullptr,                // 0: output address -> tensor::dst
+    "row_width_elements",   // 1
+    "dst_num_tiles",        // 2
+    "D",                    // 3
+    "N",                    // 4
+    "C",                    // 5
+    "Ht",                   // 6
+    "cND",                  // 7
+    "current_block_start",  // 8
+    "rows_per_tile",        // 9
+    nullptr,                // 10: output's aligned page size -> tensor::dst
+    "alignment",            // 11
+    "tiles_per_row",        // 12
+    "stride_size_bytes",    // 13
+};
+
+// The three kernels' runtime-arg names, slot by slot; an empty name marks a slot that is not passed.
+struct KernelArgNames {
+    std::vector<std::string> reader;
+    std::vector<std::string> writer;
+    std::vector<std::string> compute;
+    bool sharded = false;  // some operand is natively sharded: the shard sizes are per-core args
+};
+
+template <size_t N>
+std::vector<std::string> to_names(const std::array<const char*, N>& names) {
+    std::vector<std::string> result;
+    result.reserve(N);
+    for (const char* name : names) {
+        result.emplace_back(name == nullptr ? "" : name);
+    }
+    return result;
+}
+
+// Picks the tables of the kernel variants create_program_artifacts builds for these operands, and names the compute
+// slots: num_tiles, tile_freq and tile_start, then the op's scalars (ISCLOSE's tolerances, the quantization ops' zero
+// points, where's fill value), then the activations' runtime scalars.
+KernelArgNames kernel_arg_names(
+    const BinaryNgDeviceOperation::operation_attributes_t& operation_attributes,
+    const Tensor& a,
+    const std::optional<Tensor>& b,
+    const Tensor& c) {
+    const bool has_sharding = get_shard_volumes(
+                                  a.tensor_spec(),
+                                  b.has_value() ? b->tensor_spec() : std::optional<tt::tt_metal::TensorSpec>{},
+                                  c.tensor_spec())
+                                  .has_value();
+    const bool row_major = CMAKE_UNIQUE_NAMESPACE::should_use_row_major_path(operation_attributes, b, has_sharding);
+
+    KernelArgNames names{.sharded = has_sharding};
+    names.reader = row_major ? to_names(kReaderRmArgNames) : to_names(kReaderArgNames);
+    names.writer = row_major       ? to_names(kWriterRmArgNames)
+                   : b.has_value() ? to_names(kWriterArgNames)
+                                   : to_names(kWriterScalarArgNames);
+
+    const auto op_type = operation_attributes.binary_op_type;
+    names.compute = {"num_tiles", "tile_freq", "tile_start", ""};
+    if (op_type == BinaryOpType::ISCLOSE) {
+        names.compute[3] = "rtol";
+        names.compute.emplace_back("atol");
+    } else if (operation_attributes.is_quant_op) {
+        names.compute[3] = "zero_point";
+        if (op_type == BinaryOpType::REQUANT) {
+            names.compute.emplace_back("out_zero_point");
+        }
+    } else if (operation_attributes.is_where_op) {
+        names.compute[3] = "scalar";
+    }
+    names.compute.resize(base_compute_args_len(op_type));
+    const size_t num_activation_scalars = get_activation_scalar_values(operation_attributes, a, b, c).size();
+    for (size_t i = 0; i < num_activation_scalars; ++i) {
+        names.compute.push_back(fmt::format("{}{}", kActivationScalarArgPrefix, i));
+    }
+    return names;
+}
+
+// The args whose value differs from core to core: the core's place in the work split and its share of it. Every other
+// named arg holds the same value on every work core, so it goes once as a common runtime arg. A noop core then sees
+// the real dims and scalars beside a zero tile count instead of all zeros; every kernel bounds its work by its tile
+// count, so it still does nothing. Fewer per-core args keep a cache hit cheap on the host: each one is a table entry
+// per core to build and to apply.
+// (Compute's tile_freq, the broadcast period, is common: every compute kernel returns before reading it when num_tiles
+// is 0.)
+constexpr std::array<std::string_view, 5> kPerCoreArgNames = {
+    "start_tile_id",        // reader, writer: the core's first output tile
+    "dst_num_tiles",        // reader, writer: the core's output tiles (row blocks on the row-major path)
+    "current_block_start",  // row-major reader, writer: the core's first row block
+    "num_tiles",            // compute: the core's tiles
+    "tile_start",           // compute: the core's offset into the broadcast period
+};
+// The core's shard sizes, 0 on every core unless an operand is sharded.
+constexpr std::array<std::string_view, 3> kShardPerCoreArgNames = {
+    "src_num_tiles",    // reader: the core's a shard, in tiles
+    "src_num_tiles_b",  // reader: the core's b shard, in tiles
+    "dst_shard_width",  // reader, writer: the core's output shard width, in tiles
+};
+
+bool is_per_core_arg(std::string_view name, bool sharded) {
+    return std::ranges::find(kPerCoreArgNames, name) != kPerCoreArgNames.end() ||
+           (sharded && std::ranges::find(kShardPerCoreArgNames, name) != kShardPerCoreArgNames.end());
+}
+
+// A kernel's runtime-arg schema: its named slots, in slot order, split into per-core and common args.
+KernelSpec::RuntimeArgSchema runtime_arg_schema(const std::vector<std::string>& names, bool sharded) {
+    KernelSpec::RuntimeArgSchema schema;
+    for (const auto& name : names) {
+        if (!name.empty()) {
+            (is_per_core_arg(name, sharded) ? schema.runtime_arg_names : schema.common_runtime_arg_names)
+                .emplace_back(name);
+        }
+    }
+    return schema;
+}
+
+// Builds the complete ProgramRunArgs: every per-core runtime arg of the three kernels on every core of the worker grid
+// (noop cores get zeros), every common runtime arg, and a TensorArgument for every TensorParameter.
+// create_program_artifacts() (cache miss) and override_runtime_arguments() (cache hit) both return it, which keeps the
+// two paths identical.
+ProgramRunArgs build_program_run_args(
+    const BinaryNgDeviceOperation::operation_attributes_t& operation_attributes,
+    const Tensor& a,
+    const std::optional<Tensor>& b,
+    const Tensor& c,
+    const KernelArgNames& names) {
+    ProgramRunArgs run_args;
+
+    // These arguments replace the buffer addresses the legacy rows carried and the re-pointing of the tensor-backed
+    // circular buffers: a DFB borrowed from a tensor takes its address from that tensor's argument.
+    run_args.tensor_args.emplace(INPUT_A_TENSOR, a.mesh_tensor());
+    if (b.has_value()) {
+        run_args.tensor_args.emplace(INPUT_B_TENSOR, b->mesh_tensor());
+    }
+    run_args.tensor_args.emplace(OUTPUT_TENSOR, c.mesh_tensor());
+
+    // A per-core slot's values are kept by core, in the order the builder visits the cores, and become a table of
+    // their own at the end: a copy of one core -> visit-order table, so the cores are hashed once per call rather
+    // than once per arg. A common slot takes its value from the first work core and must hold it on every other work
+    // core (noop cores get zeros for every slot and are not compared); with no work core at all it stays 0, which
+    // every core used to get.
+    struct KernelTables {
+        const char* kernel = nullptr;
+        KernelRunArgs run_args;
+        std::vector<const std::string*> per_core;    // per slot; the name of a per-core arg, else null
+        std::vector<const std::string*> common;      // per slot; the name of a common arg, else null
+        std::vector<std::vector<uint32_t>> by_core;  // per slot; a per-core arg's values, in visit order
+        std::vector<uint32_t> common_values;         // per slot
+        bool have_common_values = false;
+    };
+    const auto make_tables =
+        [&](const KernelSpecName& kernel, const std::vector<std::string>& slot_names, const char* kernel_label) {
+            KernelTables tables{.kernel = kernel_label, .run_args = KernelRunArgs{.kernel = kernel}};
+            for (const auto& name : slot_names) {
+                const bool per_core = !name.empty() && is_per_core_arg(name, names.sharded);
+                tables.per_core.push_back(per_core ? &name : nullptr);
+                tables.common.push_back(!name.empty() && !per_core ? &name : nullptr);
+            }
+            tables.by_core.resize(slot_names.size());
+            tables.common_values.assign(slot_names.size(), 0u);
+            return tables;
+        };
+    auto reader = make_tables(READER_KERNEL, names.reader, "reader");
+    auto writer = make_tables(WRITER_KERNEL, names.writer, "writer");
+    auto compute = make_tables(COMPUTE_KERNEL, names.compute, "compute");
+
+    const auto add = [](KernelTables& tables, const CoreCoord& core, const RuntimeArgList& row, bool has_work) {
+        TT_FATAL(
+            row.size() == tables.per_core.size(),
+            "binary_ng: the {} runtime-arg builder filled {} slots, but the {} kernel's schema has {}",
+            tables.kernel,
+            row.size(),
+            tables.kernel,
+            tables.per_core.size());
+        for (size_t slot = 0; slot < row.size(); ++slot) {
+            if (tables.per_core[slot] != nullptr) {
+                tables.by_core[slot].push_back(row[slot]);
+            }
+        }
+        if (!has_work) {
+            return;
+        }
+        if (!tables.have_common_values) {
+            tables.common_values.assign(row.begin(), row.end());
+            tables.have_common_values = true;
+            return;
+        }
+        for (size_t slot = 0; slot < row.size(); ++slot) {
+            TT_FATAL(
+                tables.common[slot] == nullptr || row[slot] == tables.common_values[slot],
+                "binary_ng: the {} kernel's common runtime arg {} is {} on core {} but {} on an earlier work core",
+                tables.kernel,
+                *tables.common[slot],
+                row[slot],
+                core.str(),
+                tables.common_values[slot]);
+        }
+    };
+
+    // Each core, mapped to its place in the visit order.
+    Table<NodeCoord, ArgValue> core_order;
+    for_each_core_runtime_args(
+        operation_attributes,
+        a,
+        b,
+        c,
+        [&](const CoreCoord& core,
+            const RuntimeArgList& reader_args,
+            const RuntimeArgList& writer_args,
+            const RuntimeArgList& compute_args,
+            bool has_work) {
+            const bool first_visit = core_order.emplace(core, static_cast<uint32_t>(core_order.size())).second;
+            TT_FATAL(first_visit, "binary_ng: the runtime-arg builder visited core {} twice", core.str());
+            add(reader, core, reader_args, has_work);
+            add(writer, core, writer_args, has_work);
+            add(compute, core, compute_args, has_work);
+        });
+
+    const auto finish = [&core_order](KernelTables& tables) {
+        for (size_t slot = 0; slot < tables.per_core.size(); ++slot) {
+            if (tables.per_core[slot] != nullptr) {
+                Table<NodeCoord, ArgValue> values = core_order;
+                for (auto& [core, value] : values) {
+                    value = tables.by_core[slot][value.to_uint32()];
+                }
+                tables.run_args.runtime_arg_values.emplace(*tables.per_core[slot], std::move(values));
+            } else if (tables.common[slot] != nullptr) {
+                tables.run_args.common_runtime_arg_values.emplace(*tables.common[slot], tables.common_values[slot]);
+            }
+        }
+        return std::move(tables.run_args);
+    };
+    run_args.kernel_run_args.push_back(finish(reader));
+    run_args.kernel_run_args.push_back(finish(writer));
+    run_args.kernel_run_args.push_back(finish(compute));
+    return run_args;
+}
+
 }  // namespace
 
 // Implements c = a op b
-tt::tt_metal::ProgramDescriptor BinaryNgDeviceOperation::ProgramFactory::create_descriptor(
+ttnn::device_operation::ProgramArtifacts BinaryNgDeviceOperation::ProgramFactory::create_program_artifacts(
     const operation_attributes_t& operation_attributes, const tensor_args_t& tensor_args, tensor_return_value_t& c) {
     using namespace tt;
     using namespace tt::tt_metal;
 
-    ProgramDescriptor desc;
+    ProgramSpec spec{.name = "binary_ng"};
 
     const auto& a = tensor_args.input_tensor_a;
     const auto& b = tensor_args.input_tensor_b;
@@ -1240,10 +1579,6 @@ tt::tt_metal::ProgramDescriptor BinaryNgDeviceOperation::ProgramFactory::create_
     // we parallelize the computation across the output tiles
     const auto& all_device_cores = operation_attributes.worker_grid;
 
-    Buffer* a_buffer = a.buffer();
-    Buffer* b_buffer = b.has_value() ? b->buffer() : nullptr;
-    Buffer* c_buffer = c.buffer();
-
     auto op_type = operation_attributes.binary_op_type;
 
     // TODO: when handling mixed types, we must identify the appropriate dtype and pass it here to define the respective
@@ -1258,11 +1593,9 @@ tt::tt_metal::ProgramDescriptor BinaryNgDeviceOperation::ProgramFactory::create_
     // Quant/requant round to nearest even for every output dtype. The init picks the clamp range:
     // [0, 255] for uint8 and [-128, 127] otherwise. The packer narrows the int32 SFPU result to uint8.
     // For int8 output, the SFPU crafts an offset-128 byte and stores through the UInt8 packer path.
-    const char* quant_zp_arg = "(get_arg_val<uint32_t>(QUANT_ZERO_POINT_RT_ARGS_IDX));";
+    const char* quant_zp_arg = "(get_arg(args::zero_point));";
     // Requant also takes the output zero point, added after rounding.
-    const char* requant_zp_args =
-        "(get_arg_val<uint32_t>(QUANT_ZERO_POINT_RT_ARGS_IDX), "
-        "get_arg_val<uint32_t>(QUANT_OUT_ZERO_POINT_RT_ARGS_IDX));";
+    const char* requant_zp_args = "(get_arg(args::zero_point), get_arg(args::out_zero_point));";
     const bool int8_in = is_quant_op && a_dtype == DataType::INT8;
     const auto set_sfpu_op = [&](const std::string& init_fn, const std::string& op_fn, const char* zp_args) {
         compute_kernel_defines["BINARY_SFPU_INIT"] = init_fn + zp_args;
@@ -1296,12 +1629,10 @@ tt::tt_metal::ProgramDescriptor BinaryNgDeviceOperation::ProgramFactory::create_
         }
     }
 
-    // Indices 3 and 4 in the compute runtime args vector are reserved for rtol and atol bits.
+    // The compute kernel reads rtol and atol bits as the runtime args rtol and atol.
     if (operation_attributes.binary_op_type == BinaryOpType::ISCLOSE) {
         compute_kernel_defines["ISCLOSE_OP"] = "1";
         compute_kernel_defines["ISCLOSE_EQUAL_NAN"] = operation_attributes.equal_nan ? "1" : "0";
-        compute_kernel_defines["ISCLOSE_RTOL_RT_ARG_IDX"] = "3";
-        compute_kernel_defines["ISCLOSE_ATOL_RT_ARG_IDX"] = "4";
     }
 
     {
@@ -1310,7 +1641,7 @@ tt::tt_metal::ProgramDescriptor BinaryNgDeviceOperation::ProgramFactory::create_
         const auto& rhs_activations = activations.rhs;
         const auto& post_activations = activations.post;
         // Scalars of the activations are read from compute runtime args, which get_activation_scalar_values fills.
-        auto runtime_scalars = make_activation_runtime_scalars(op_type);
+        auto runtime_scalars = make_activation_runtime_scalars();
 
         add_activation_defines(compute_kernel_defines, lhs_activations, "LHS", a_dtype, &runtime_scalars);
         add_activation_defines(compute_kernel_defines, rhs_activations, "RHS", b_dtype, &runtime_scalars);
@@ -1330,10 +1661,7 @@ tt::tt_metal::ProgramDescriptor BinaryNgDeviceOperation::ProgramFactory::create_
                 compute_kernel_defines["PACK_RELU"] = "1";
                 unary::utils::update_macro_defines(unary::UnaryOpType::RELU, compute_kernel_defines);
             } else if (post_activations[0].type() == unary::UnaryOpType::ZERO_POINT) {
-                // Zero-point is passed as the 4th run-time kernel argument
-                compute_kernel_defines["QUANT_ZERO_POINT_RT_ARGS_IDX"] = "3";
-                // Requant also passes its output zero point as the 5th run-time kernel argument
-                compute_kernel_defines["QUANT_OUT_ZERO_POINT_RT_ARGS_IDX"] = "4";
+                // The zero point (and requant's output zero point) are the runtime args zero_point and out_zero_point.
                 unary::utils::update_macro_defines(unary::UnaryOpType::ZERO_POINT, compute_kernel_defines);
             } else {
                 add_activation_defines(
@@ -1471,111 +1799,111 @@ tt::tt_metal::ProgramDescriptor BinaryNgDeviceOperation::ProgramFactory::create_
     // SFPU and where LLK-broadcast kernels unpack the broadcast operand straight into DEST, without c_5/c_6.
     const bool needs_bcast_staging_cb = !(use_llk_bcast && (is_sfpu_op || is_where_op));
 
-    // CB: a (c_0)
-    {
-        uint32_t a_num_pages = a_num_tiles_per_shard.value_or(2);
-        desc.cbs.push_back(CBDescriptor{
-            .total_size = a_single_tile_size * a_num_pages,
-            .core_ranges = all_device_cores,
-            .format_descriptors = {{CBFormatDescriptor{
-                .buffer_index = static_cast<uint8_t>(tt::CBIndex::c_0),
-                .data_format = a_data_format,
-                .page_size = a_single_tile_size,
-            }}},
-            .buffer = a_sharded ? a_buffer : nullptr,
+    // ---- Tensor parameters ----
+    // compute_program_hash leaves out the logical shape of every interleaved operand (tensor_args_t::to_hash), so
+    // one cached program serves operands that differ in their shape and rank, e.g. [4,1,32,32] and [1,4,32,32], or
+    // [1,32,64] and [1,1,32,64]. The kernels tolerate it: every shape-dependent kernel arg is a runtime arg that
+    // build_program_run_args re-derives on every dispatch, a tiled operand is read page by page through its
+    // accessor, and a row-major operand's accessor takes its aligned page size from the tensor argument
+    // (dynamic_tensor_shape makes it an implicit common runtime arg). A sharded operand's shape in pages is in the
+    // key, and the alignment of every operand, the preallocated output's included, is in the key: dynamic_tensor_shape
+    // relaxes neither.
+    const TensorSpecRelaxations relaxations{.dynamic_tensor_shape = true, .relax_logical_rank = true};
+    spec.tensor_parameters.push_back(TensorParameter{
+        .unique_id = INPUT_A_TENSOR,
+        .spec = a.tensor_spec(),
+        .relaxations = relaxations,
+    });
+    if (b.has_value()) {
+        spec.tensor_parameters.push_back(TensorParameter{
+            .unique_id = INPUT_B_TENSOR,
+            .spec = b->tensor_spec(),
+            .relaxations = relaxations,
         });
     }
+    spec.tensor_parameters.push_back(TensorParameter{
+        .unique_id = OUTPUT_TENSOR,
+        .spec = c.tensor_spec(),
+        .relaxations = relaxations,
+    });
 
-    if (not compute_kernel_defines["PROCESS_LHS_ACTIVATIONS(i)"].empty()) {
+    // ---- Dataflow buffers ----
+    // One DFB per legacy circular buffer, under the same condition. A DFB on a natively sharded operand is
+    // borrowed from that operand: it uses the operand's L1 shard as its storage and follows the operand's
+    // address on every dispatch.
+    spec.dataflow_buffers.push_back(DataflowBufferSpec{
+        .unique_id = IN_A_DFB,
+        .entry_size = a_single_tile_size,
+        .num_entries = a_num_tiles_per_shard.value_or(2),
+        .data_format_metadata = a_data_format,
+        .borrowed_from = a_sharded ? std::optional{INPUT_A_TENSOR} : std::nullopt,
+    });
+
+    const bool has_lhs_dfb = not compute_kernel_defines["PROCESS_LHS_ACTIVATIONS(i)"].empty();
+    if (has_lhs_dfb) {
         auto a_intermediate_format = is_sfpu_op   ? a_data_format
                                      : op_has_exp ? tt::DataFormat::Float16_b
                                                   : a_data_format;
-        uint32_t a_intermediate_single_tile_size = tt::tile_size(a_intermediate_format);
-        desc.cbs.push_back(CBDescriptor{
-            .total_size = a_intermediate_single_tile_size * num_tiles_per_cycle,
-            .core_ranges = all_device_cores,
-            .format_descriptors = {{CBFormatDescriptor{
-                .buffer_index = static_cast<uint8_t>(tt::CBIndex::c_3),
-                .data_format = a_intermediate_format,
-                .page_size = a_intermediate_single_tile_size,
-            }}},
+        spec.dataflow_buffers.push_back(DataflowBufferSpec{
+            .unique_id = LHS_DFB,
+            .entry_size = tt::tile_size(a_intermediate_format),
+            .num_entries = num_tiles_per_cycle,
+            .data_format_metadata = a_intermediate_format,
         });
     }
 
-    // CB: b (c_1)
-    {
-        uint32_t b_num_pages = b_buffer == nullptr ? 1 : b_num_tiles_per_shard.value_or(2);
-        desc.cbs.push_back(CBDescriptor{
-            .total_size = b_single_tile_size * b_num_pages,
-            .core_ranges = all_device_cores,
-            .format_descriptors = {{CBFormatDescriptor{
-                .buffer_index = static_cast<uint8_t>(tt::CBIndex::c_1),
-                .data_format = b_data_format,
-                .page_size = b_single_tile_size,
-            }}},
-            .buffer = b_sharded ? b_buffer : nullptr,
-        });
-    }
+    spec.dataflow_buffers.push_back(DataflowBufferSpec{
+        .unique_id = IN_B_DFB,
+        .entry_size = b_single_tile_size,
+        .num_entries = b.has_value() ? b_num_tiles_per_shard.value_or(2) : 1,
+        .data_format_metadata = b_data_format,
+        .borrowed_from = b_sharded ? std::optional{INPUT_B_TENSOR} : std::nullopt,
+    });
 
-    if (not compute_kernel_defines["PROCESS_RHS_ACTIVATIONS(i)"].empty()) {
+    const bool has_rhs_dfb = not compute_kernel_defines["PROCESS_RHS_ACTIVATIONS(i)"].empty();
+    if (has_rhs_dfb) {
         auto b_intermediate_format = is_sfpu_op   ? b_data_format
                                      : op_has_exp ? tt::DataFormat::Float16_b
                                                   : b_data_format;
-        uint32_t b_intermediate_single_tile_size = tt::tile_size(b_intermediate_format);
-        desc.cbs.push_back(CBDescriptor{
-            .total_size = b_intermediate_single_tile_size * num_tiles_per_cycle,
-            .core_ranges = all_device_cores,
-            .format_descriptors = {{CBFormatDescriptor{
-                .buffer_index = static_cast<uint8_t>(tt::CBIndex::c_4),
-                .data_format = b_intermediate_format,
-                .page_size = b_intermediate_single_tile_size,
-            }}},
+        spec.dataflow_buffers.push_back(DataflowBufferSpec{
+            .unique_id = RHS_DFB,
+            .entry_size = tt::tile_size(b_intermediate_format),
+            .num_entries = num_tiles_per_cycle,
+            .data_format_metadata = b_intermediate_format,
         });
     }
 
-    if (needs_bcast_staging_cb && (operation_attributes.subtile_broadcast_type == SubtileBroadcastType::ROW_A ||
-                                   operation_attributes.subtile_broadcast_type == SubtileBroadcastType::ROW_A_COL_B ||
-                                   operation_attributes.subtile_broadcast_type == SubtileBroadcastType::COL_A ||
-                                   operation_attributes.subtile_broadcast_type == SubtileBroadcastType::SCALAR_A)) {
-        desc.cbs.push_back(CBDescriptor{
-            .total_size = a_single_tile_size * 2,
-            .core_ranges = all_device_cores,
-            .format_descriptors = {{CBFormatDescriptor{
-                .buffer_index = static_cast<uint8_t>(tt::CBIndex::c_5),
-                .data_format = a_data_format,
-                .page_size = a_single_tile_size,
-            }}},
+    const auto sbt = operation_attributes.subtile_broadcast_type;
+    const bool has_bcast_a_dfb =
+        needs_bcast_staging_cb && (sbt == SubtileBroadcastType::ROW_A || sbt == SubtileBroadcastType::ROW_A_COL_B ||
+                                   sbt == SubtileBroadcastType::COL_A || sbt == SubtileBroadcastType::SCALAR_A);
+    if (has_bcast_a_dfb) {
+        spec.dataflow_buffers.push_back(DataflowBufferSpec{
+            .unique_id = BCAST_A_DFB,
+            .entry_size = a_single_tile_size,
+            .num_entries = 2,
+            .data_format_metadata = a_data_format,
         });
     }
-    if (needs_bcast_staging_cb && (operation_attributes.subtile_broadcast_type == SubtileBroadcastType::ROW_B ||
-                                   operation_attributes.subtile_broadcast_type == SubtileBroadcastType::ROW_B_COL_A ||
-                                   operation_attributes.subtile_broadcast_type == SubtileBroadcastType::COL_B ||
-                                   operation_attributes.subtile_broadcast_type == SubtileBroadcastType::SCALAR_B)) {
-        desc.cbs.push_back(CBDescriptor{
-            .total_size = b_single_tile_size * 2,
-            .core_ranges = all_device_cores,
-            .format_descriptors = {{CBFormatDescriptor{
-                .buffer_index = static_cast<uint8_t>(tt::CBIndex::c_6),
-                .data_format = b_data_format,
-                .page_size = b_single_tile_size,
-            }}},
+    const bool has_bcast_b_dfb =
+        needs_bcast_staging_cb && (sbt == SubtileBroadcastType::ROW_B || sbt == SubtileBroadcastType::ROW_B_COL_A ||
+                                   sbt == SubtileBroadcastType::COL_B || sbt == SubtileBroadcastType::SCALAR_B);
+    if (has_bcast_b_dfb) {
+        spec.dataflow_buffers.push_back(DataflowBufferSpec{
+            .unique_id = BCAST_B_DFB,
+            .entry_size = b_single_tile_size,
+            .num_entries = 2,
+            .data_format_metadata = b_data_format,
         });
     }
 
-    // CB: c (c_2)
-    {
-        uint32_t c_num_pages = c_num_tiles_per_shard.value_or(2);
-        desc.cbs.push_back(CBDescriptor{
-            .total_size = c_single_tile_size * c_num_pages,
-            .core_ranges = all_device_cores,
-            .format_descriptors = {{CBFormatDescriptor{
-                .buffer_index = static_cast<uint8_t>(tt::CBIndex::c_2),
-                .data_format = c_pack_data_format,
-                .page_size = c_single_tile_size,
-            }}},
-            .buffer = c_sharded ? c_buffer : nullptr,
-        });
-    }
+    spec.dataflow_buffers.push_back(DataflowBufferSpec{
+        .unique_id = OUT_DFB,
+        .entry_size = c_single_tile_size,
+        .num_entries = c_num_tiles_per_shard.value_or(2),
+        .data_format_metadata = c_pack_data_format,
+        .borrowed_from = c_sharded ? std::optional{OUTPUT_TENSOR} : std::nullopt,
+    });
 
     const bool outputs_row_major = inputs_row_major && operation_attributes.output_layout == Layout::ROW_MAJOR;
     if (inputs_row_major) {
@@ -1609,10 +1937,11 @@ tt::tt_metal::ProgramDescriptor BinaryNgDeviceOperation::ProgramFactory::create_
         writer_kernel = KernelName::WriterNoBcastNg;
     }
 
-    // Interleaved row broadcast: walk C in column groups and hold one B tile per column in L1 (c_7), so each B tile
-    // is read once per core. Flat 32x32 tiles hold only row 0 (two face rows); block-float tiles are held whole.
-    if (!inputs_row_major && !has_sharding && b.has_value() &&
-        operation_attributes.subtile_broadcast_type == SubtileBroadcastType::ROW_B) {
+    // Interleaved row broadcast: walk C in column groups and hold one B tile per column in the reader's held_b
+    // scratchpad, so each B tile is read once per core. Flat 32x32 tiles hold only row 0 (two face rows); block-float
+    // tiles are held whole.
+    const bool has_held_b = !inputs_row_major && !has_sharding && b.has_value() && sbt == SubtileBroadcastType::ROW_B;
+    if (has_held_b) {
         const auto& b_tile = b->tensor_spec().tile();
         const bool b_flat = b_tile.get_height() == tt::constants::TILE_HEIGHT &&
                             b_tile.get_width() == tt::constants::TILE_WIDTH &&
@@ -1625,72 +1954,67 @@ tt::tt_metal::ProgramDescriptor BinaryNgDeviceOperation::ProgramFactory::create_
         }
         reader_defines["COL_GROUP_B"] = std::to_string(CMAKE_UNIQUE_NAMESPACE::kMaxColGroup);
         writer_defines["COL_GROUP_B"] = std::to_string(CMAKE_UNIQUE_NAMESPACE::kMaxColGroup);
-        desc.cbs.push_back(CBDescriptor{
-            .total_size = slot_bytes * CMAKE_UNIQUE_NAMESPACE::kMaxColGroup,
-            .core_ranges = all_device_cores,
-            .format_descriptors = {{CBFormatDescriptor{
-                .buffer_index = static_cast<uint8_t>(tt::CBIndex::c_7),
-                .data_format = b_data_format,
-                .page_size = slot_bytes,
-            }}},
+        spec.scratchpads.push_back(ScratchpadSpec{
+            .unique_id = HELD_B_SCRATCHPAD,
+            .size_per_node = slot_bytes * CMAKE_UNIQUE_NAMESPACE::kMaxColGroup,
         });
     }
 
-    // WRITER KERNEL DESCRIPTOR
-    std::vector<uint32_t> writer_compile_time_args;
-    std::vector<uint32_t> writer_common_runtime_args;
-    tt::tt_metal::TensorAccessorArgs(*c_buffer, tensor_accessor::ArgConfig::RuntimeTensorShape)
-        .append_to(writer_compile_time_args, writer_common_runtime_args);
-    writer_compile_time_args.push_back(static_cast<uint32_t>(has_sharding));
+    // The runtime-arg tables of the kernel variants picked above. kernel_arg_names re-derives the same choice from the
+    // operands, so the cache-hit path, which does not see this function's decisions, names the same slots.
+    const auto arg_names = kernel_arg_names(operation_attributes, a, b, c);
 
-    KernelDescriptor writer_desc;
-    writer_desc.kernel_source = get_kernel_file_path(writer_kernel, is_sfpu_op, is_where_op);
-    writer_desc.source_type = KernelDescriptor::SourceType::FILE_PATH;
-    writer_desc.core_ranges = all_device_cores;
-    writer_desc.compile_time_args = writer_compile_time_args;
-    writer_desc.defines = {writer_defines.begin(), writer_defines.end()};
-    writer_desc.config = WriterConfigDescriptor{};
-    writer_desc.common_runtime_args = writer_common_runtime_args;
+    // ---- Writer kernel ----
+    // The writer drains out into the output through dst. A natively sharded output is packed straight into its
+    // shard; the writer still consumes out so that Quasar can pop what the compute kernel pushed (DST_SHARDED).
+    // The tile path's scalar writer fills the scalar tile into in_b.
+    Group<DFBBinding> writer_dfb_bindings = {DFBBinding{
+        .dfb_spec_name = OUT_DFB,
+        .accessor_name = OUT_DFB.get(),
+        .endpoint_type = DFBEndpointType::CONSUMER,
+    }};
+    if (writer_kernel == KernelName::WriterScalar) {
+        writer_dfb_bindings.push_back(DFBBinding{
+            .dfb_spec_name = IN_B_DFB,
+            .accessor_name = IN_B_DFB.get(),
+            .endpoint_type = DFBEndpointType::PRODUCER,
+        });
+    }
+    KernelSpec writer_spec{
+        .unique_id = WRITER_KERNEL,
+        .source = get_kernel_file_path(writer_kernel, is_sfpu_op, is_where_op),
+        .compiler_options = {.defines = KernelSpec::CompilerOptions::Defines(writer_defines)},
+        .dfb_bindings = std::move(writer_dfb_bindings),
+        .tensor_bindings = {TensorBinding{.tensor_parameter_name = OUTPUT_TENSOR, .accessor_name = "dst"}},
+        .compile_time_args = {{"has_sharding", static_cast<uint32_t>(has_sharding)}},
+        .runtime_arg_schema = runtime_arg_schema(arg_names.writer, arg_names.sharded),
+        .hw_config = ttnn::create_writer_datamovement_config(),
+    };
 
-    // COMPUTE KERNEL
+    // ---- Compute kernel ----
     // (fp32_dest_acc_en is computed above, next to the batch-size selection it also bounds.)
 
-    uint32_t src0_cb_index = tt::CBIndex::c_0;
-    uint32_t src1_cb_index = tt::CBIndex::c_1;
-    uint32_t src0interim_cb_index = tt::CBIndex::c_3;
-    uint32_t src1interim_cb_index = tt::CBIndex::c_4;
-
-    std::vector<tt::tt_metal::UnpackToDestMode> unpack_to_dest_mode(
-        NUM_CIRCULAR_BUFFERS, tt::tt_metal::UnpackToDestMode::Default);
-
-    if (is_sfpu_op) {
-        if (op_type != BinaryOpType::POWER) {
-            unpack_to_dest_mode[src0_cb_index] = tt::tt_metal::UnpackToDestMode::UnpackToDestFp32;
-            unpack_to_dest_mode[src1_cb_index] = tt::tt_metal::UnpackToDestMode::UnpackToDestFp32;
-            unpack_to_dest_mode[src0interim_cb_index] = tt::tt_metal::UnpackToDestMode::UnpackToDestFp32;
-            unpack_to_dest_mode[src1interim_cb_index] = tt::tt_metal::UnpackToDestMode::UnpackToDestFp32;
-            unpack_to_dest_mode[tt::CBIndex::c_5] = tt::tt_metal::UnpackToDestMode::UnpackToDestFp32;
-            unpack_to_dest_mode[tt::CBIndex::c_6] = tt::tt_metal::UnpackToDestMode::UnpackToDestFp32;
-        } else {
-            unpack_to_dest_mode[src0_cb_index] = (a_dtype == DataType::FLOAT32)
-                                                     ? tt::tt_metal::UnpackToDestMode::UnpackToDestFp32
-                                                     : tt::tt_metal::UnpackToDestMode::Default;
-            unpack_to_dest_mode[src1_cb_index] = (b_dtype == DataType::FLOAT32)
-                                                     ? tt::tt_metal::UnpackToDestMode::UnpackToDestFp32
-                                                     : tt::tt_metal::UnpackToDestMode::Default;
-            unpack_to_dest_mode[src0interim_cb_index] = (a_dtype == DataType::FLOAT32)
-                                                            ? tt::tt_metal::UnpackToDestMode::UnpackToDestFp32
-                                                            : tt::tt_metal::UnpackToDestMode::Default;
-            unpack_to_dest_mode[src1interim_cb_index] = (b_dtype == DataType::FLOAT32)
-                                                            ? tt::tt_metal::UnpackToDestMode::UnpackToDestFp32
-                                                            : tt::tt_metal::UnpackToDestMode::Default;
-            unpack_to_dest_mode[tt::CBIndex::c_5] = (a_dtype == DataType::FLOAT32)
-                                                        ? tt::tt_metal::UnpackToDestMode::UnpackToDestFp32
-                                                        : tt::tt_metal::UnpackToDestMode::Default;
-            unpack_to_dest_mode[tt::CBIndex::c_6] = (b_dtype == DataType::FLOAT32)
-                                                        ? tt::tt_metal::UnpackToDestMode::UnpackToDestFp32
-                                                        : tt::tt_metal::UnpackToDestMode::Default;
-        }
+    // Unpack modes. The legacy factory set UnpackToDestFp32 on every SFPU kernel's operand CBs (POWER: only its
+    // fp32 operands') and left every other CB at the default. On Wormhole and Blackhole that mode changes only how a
+    // Float32 CB is unpacked, and a Float32 operand always enables the 32-bit Dest. So with a 32-bit Dest every
+    // DFB the compute kernel reads gets the legacy choice explicitly (Metal 2.0 requires one for an FP32 DFB), and
+    // with a 16-bit Dest none gets an entry: there the legacy mode changed nothing, and Metal 2.0 rejects
+    // UnpackToDest into a 16-bit Dest on Gen1.
+    ComputeHardwareConfig::ComputeUnpackModes unpack_modes;
+    if (fp32_dest_acc_en) {
+        const bool a_to_dest = is_sfpu_op && (op_type != BinaryOpType::POWER || a_dtype == DataType::FLOAT32);
+        const bool b_to_dest = is_sfpu_op && (op_type != BinaryOpType::POWER || b_dtype == DataType::FLOAT32);
+        const auto set_mode = [&](const DFBSpecName& name, bool exists, bool to_dest) {
+            if (exists) {
+                unpack_modes.emplace(name, to_dest ? UnpackMode::UnpackToDest : UnpackMode::UnpackToSrc);
+            }
+        };
+        set_mode(IN_A_DFB, true, a_to_dest);
+        set_mode(IN_B_DFB, true, b_to_dest);
+        set_mode(LHS_DFB, has_lhs_dfb, a_to_dest);
+        set_mode(RHS_DFB, has_rhs_dfb, b_to_dest);
+        set_mode(BCAST_A_DFB, has_bcast_a_dfb, a_to_dest);
+        set_mode(BCAST_B_DFB, has_bcast_b_dfb, b_to_dest);
     }
 
     compute_kernel_defines["BCAST_INPUT"] = kernel_config.bcast_input_str();
@@ -1735,164 +2059,136 @@ tt::tt_metal::ProgramDescriptor BinaryNgDeviceOperation::ProgramFactory::create_
     compute_kernel_defines["WHERE_TST"] = (op_type == BinaryOpType::WHERE_TST) ? "1" : "0";
     compute_kernel_defines["SCALAR_IS_LHS"] = operation_attributes.scalar_is_lhs ? "1" : "0";
 
-    KernelDescriptor compute_desc;
-    compute_desc.kernel_source = get_kernel_file_path(compute_kernel, is_sfpu_op, is_where_op);
-    compute_desc.source_type = KernelDescriptor::SourceType::FILE_PATH;
-    compute_desc.core_ranges = all_device_cores;
-    compute_desc.defines = {compute_kernel_defines.begin(), compute_kernel_defines.end()};
-    compute_desc.compile_time_args = {num_tiles_per_cycle, static_cast<uint32_t>(fill_with_value_int)};
-    compute_desc.config = ComputeConfigDescriptor{
-        .fp32_dest_acc_en = fp32_dest_acc_en,
-        .unpack_to_dest_mode = {unpack_to_dest_mode.begin(), unpack_to_dest_mode.end()},
+    // The compute kernel consumes in_a / in_b and produces out. It binds the activation (lhs, rhs) and LLK-broadcast
+    // staging (bcast_a, bcast_b) DFBs as both producer and consumer, since it fills and reads each of them.
+    Group<DFBBinding> compute_dfb_bindings = {
+        DFBBinding{
+            .dfb_spec_name = IN_A_DFB, .accessor_name = IN_A_DFB.get(), .endpoint_type = DFBEndpointType::CONSUMER},
+        DFBBinding{
+            .dfb_spec_name = IN_B_DFB, .accessor_name = IN_B_DFB.get(), .endpoint_type = DFBEndpointType::CONSUMER},
+        DFBBinding{
+            .dfb_spec_name = OUT_DFB, .accessor_name = OUT_DFB.get(), .endpoint_type = DFBEndpointType::PRODUCER},
+    };
+    const auto bind_both_ends = [&](const DFBSpecName& name) {
+        for (const auto endpoint : {DFBEndpointType::PRODUCER, DFBEndpointType::CONSUMER}) {
+            compute_dfb_bindings.push_back(
+                DFBBinding{.dfb_spec_name = name, .accessor_name = name.get(), .endpoint_type = endpoint});
+        }
+    };
+    if (has_lhs_dfb) {
+        bind_both_ends(LHS_DFB);
+    }
+    if (has_rhs_dfb) {
+        bind_both_ends(RHS_DFB);
+    }
+    if (has_bcast_a_dfb) {
+        bind_both_ends(BCAST_A_DFB);
+    }
+    if (has_bcast_b_dfb) {
+        bind_both_ends(BCAST_B_DFB);
+    }
+
+    KernelSpec compute_spec{
+        .unique_id = COMPUTE_KERNEL,
+        .source = get_kernel_file_path(compute_kernel, is_sfpu_op, is_where_op),
+        // A compute kernel built from a ComputeConfigDescriptor defaulted to O3; a KernelSpec defaults to O2.
+        .compiler_options =
+            {
+                .defines = KernelSpec::CompilerOptions::Defines(compute_kernel_defines),
+                .opt_level = KernelBuildOptLevel::O3,
+            },
+        .dfb_bindings = std::move(compute_dfb_bindings),
+        .compile_time_args =
+            {
+                {"num_tiles_per_cycle", num_tiles_per_cycle},
+                {"fill_with_value_int", static_cast<uint32_t>(fill_with_value_int)},
+            },
+        .runtime_arg_schema = runtime_arg_schema(arg_names.compute, arg_names.sharded),
+        // The legacy config set only fp32_dest_acc_en and unpack_to_dest_mode. Every other field's default equals
+        // the legacy default (HiFi4, precise SFPU, double-buffered Dest, approximate BFP8 packing).
+        .hw_config =
+            ComputeHardwareConfig{
+                .enable_32_bit_dest = fp32_dest_acc_en,
+                .unpack_modes = std::move(unpack_modes),
+            },
     };
 
-    // READER KERNEL DESCRIPTOR
-    std::vector<uint32_t> reader_compile_time_args;
-    std::vector<uint32_t> reader_common_runtime_args;
-    tt::tt_metal::TensorAccessorArgs(*a_buffer, tensor_accessor::ArgConfig::RuntimeTensorShape)
-        .append_to(reader_compile_time_args, reader_common_runtime_args);
-    tt::tt_metal::TensorAccessorArgs(
-        b_buffer != nullptr ? *b_buffer : *a_buffer, tensor_accessor::ArgConfig::RuntimeTensorShape)
-        .append_to(reader_compile_time_args, reader_common_runtime_args);
-    reader_compile_time_args.push_back(static_cast<uint32_t>(has_sharding));
+    // ---- Reader kernel ----
+    // The reader produces in_a, reading a through src_a, and in_b when b is a tensor (through src_b) or when the
+    // row-major scalar-op reader fills the scalar tile. A reader reads a natively sharded operand without its
+    // accessor (SRC_SHARDED / SRC_SHARDED_B), but every tensor is bound anyway, as every accessor's args used to
+    // be passed.
+    Group<DFBBinding> reader_dfb_bindings = {
+        DFBBinding{
+            .dfb_spec_name = IN_A_DFB, .accessor_name = IN_A_DFB.get(), .endpoint_type = DFBEndpointType::PRODUCER},
+    };
+    if (b.has_value() || kernel_config.reader_kernel == KernelName::ReaderRmScalarOpNg) {
+        reader_dfb_bindings.push_back(DFBBinding{
+            .dfb_spec_name = IN_B_DFB, .accessor_name = IN_B_DFB.get(), .endpoint_type = DFBEndpointType::PRODUCER});
+    }
+    Group<TensorBinding> reader_tensor_bindings = {
+        TensorBinding{.tensor_parameter_name = INPUT_A_TENSOR, .accessor_name = "src_a"},
+    };
+    if (b.has_value()) {
+        reader_tensor_bindings.push_back(
+            TensorBinding{.tensor_parameter_name = INPUT_B_TENSOR, .accessor_name = "src_b"});
+    }
+    Group<ScratchpadBinding> reader_scratchpad_bindings;
+    if (has_held_b) {
+        reader_scratchpad_bindings.push_back(
+            ScratchpadBinding{.scratchpad_spec_name = HELD_B_SCRATCHPAD, .accessor_name = HELD_B_SCRATCHPAD.get()});
+    }
 
-    KernelDescriptor reader_desc;
-    reader_desc.kernel_source = get_kernel_file_path(kernel_config.reader_kernel, is_sfpu_op, is_where_op);
-    reader_desc.source_type = KernelDescriptor::SourceType::FILE_PATH;
-    reader_desc.core_ranges = all_device_cores;
-    reader_desc.compile_time_args = reader_compile_time_args;
-    reader_desc.defines = {reader_defines.begin(), reader_defines.end()};
-    reader_desc.config = ReaderConfigDescriptor{};
-    reader_desc.common_runtime_args = reader_common_runtime_args;
+    KernelSpec reader_spec{
+        .unique_id = READER_KERNEL,
+        .source = get_kernel_file_path(kernel_config.reader_kernel, is_sfpu_op, is_where_op),
+        .compiler_options = {.defines = KernelSpec::CompilerOptions::Defines(reader_defines)},
+        .dfb_bindings = std::move(reader_dfb_bindings),
+        .scratchpad_bindings = std::move(reader_scratchpad_bindings),
+        .tensor_bindings = std::move(reader_tensor_bindings),
+        .compile_time_args = {{"has_sharding", static_cast<uint32_t>(has_sharding)}},
+        .runtime_arg_schema = runtime_arg_schema(arg_names.reader, arg_names.sharded),
+        .hw_config = ttnn::create_reader_datamovement_config(),
+    };
 
-    // === Per-core runtime arguments ===
-    // Built via the shared single-source-of-truth builder so create_descriptor() (cache miss, here)
-    // and BinaryNgDeviceOperation::override_runtime_arguments() (cache hit) stay byte-identical.
-    for_each_core_runtime_args(
-        operation_attributes,
-        a,
-        b,
-        c,
-        [&](const CoreCoord& core,
-            const RuntimeArgList& reader_args,
-            const RuntimeArgList& writer_args,
-            const RuntimeArgList& compute_args,
-            bool /*has_work*/) {
-            reader_desc.emplace_runtime_args(core, reader_args);
-            writer_desc.emplace_runtime_args(core, writer_args);
-            compute_desc.emplace_runtime_args(core, compute_args);
-        });
+    spec.kernels.push_back(std::move(reader_spec));
+    spec.kernels.push_back(std::move(writer_spec));
+    spec.kernels.push_back(std::move(compute_spec));
 
-    // Push kernel descriptors: reader (index 0), writer (index 1), compute (index 2)
-    desc.kernels.push_back(std::move(reader_desc));
-    desc.kernels.push_back(std::move(writer_desc));
-    desc.kernels.push_back(std::move(compute_desc));
-    return desc;
+    spec.work_units.push_back(WorkUnitSpec{
+        .name = "binary_ng",
+        .kernels = {READER_KERNEL, WRITER_KERNEL, COMPUTE_KERNEL},
+        .target_nodes = all_device_cores,
+    });
+
+    // ---- Per-core runtime args and tensor arguments ----
+    // Built by the same builder override_runtime_arguments() (cache hit) uses, so the two paths stay identical.
+    auto run_args = build_program_run_args(operation_attributes, a, b, c, arg_names);
+
+    return ttnn::device_operation::ProgramArtifacts{
+        .spec = std::move(spec),
+        .run_params = std::move(run_args),
+    };
 }
 
-void BinaryNgDeviceOperation::ProgramFactory::override_runtime_arguments(
-    tt::tt_metal::Program& program,
+ProgramRunArgs BinaryNgDeviceOperation::ProgramFactory::override_runtime_arguments(
     const operation_attributes_t& operation_attributes,
     const tensor_args_t& tensor_args,
     tensor_return_value_t& c,
     const std::optional<ttnn::MeshCoordinate>& /*mesh_dispatch_coordinate*/) {
-    // Re-apply ALL per-dispatch state to the cached program on a program-cache hit (the descriptor-era
-    // override_runtime_arguments()).  compute_program_hash EXCLUDES the tensor volume, so one cached
-    // program is reused across differently-shaped and differently-allocated (incl. in-place, out=x)
-    // calls; every shape-/work-split-dependent per-core arg AND every tensor-backed CB base address
-    // would otherwise stay frozen at the first miss.  We re-derive them for the CURRENT tensors from
-    // the SAME shared builder create_descriptor() uses, so the two stay byte-identical by construction.
+    // Re-apply ALL per-dispatch state to the cached program on a program-cache hit. compute_program_hash leaves out
+    // the interleaved operands' shapes, so one cached program is reused across differently-shaped and
+    // differently-allocated (in-place, out=x, included) calls. Every shape- and work-split-dependent per-core arg is
+    // re-derived for the current tensors by the same builder create_program_artifacts() uses.
     //
-    // This is correct where address inference (resolve_bindings' std::find) was not: nothing is guessed
-    // from Buffer* identity, so an in-place alias (input_a == output) or a mixed in-place/out-of-place
-    // reuse of one cache entry writes each slot from the tensor it actually belongs to.
-    //
-    // Kernel push order in create_descriptor(): reader(0), writer(1), compute(2).  The work-core
-    // partition shifts with the volume (a core can flip between work and noop), so the builder emits
-    // args for ALL cores; we re-apply every one, buffer-address slots included (via the current Buffer
-    // address), so a core promoted to a work core on this hit is never left with a stale base address.
+    // On this factory concept the framework applies exactly the ProgramRunArgs returned here: every per-core runtime
+    // arg on every core of the worker grid (a core can switch between work and noop across hits, so noop cores get
+    // zeros), every common runtime arg, and a TensorArgument for every TensorParameter. The tensor arguments carry the
+    // accessors' addresses and shapes, and a DFB borrowed from a tensor follows its own TensorParameter's argument to
+    // the tensor's current shard, so an output that aliases an input still lands in the output's DFB.
     const auto& a = tensor_args.input_tensor_a;
     const auto& b = tensor_args.input_tensor_b;
-
-    constexpr uint32_t kReaderKernelIdx = 0;
-    constexpr uint32_t kWriterKernelIdx = 1;
-    constexpr uint32_t kComputeKernelIdx = 2;
-
-    // One table per kernel, addressed by logical core. The table is sized to the kernel core box;
-    // a slot inside that box can still be empty when the core is outside the kernel's core set.
-    auto& reader_args_by_core = tt::tt_metal::GetRuntimeArgs(program, kReaderKernelIdx);
-    auto& writer_args_by_core = tt::tt_metal::GetRuntimeArgs(program, kWriterKernelIdx);
-    auto& compute_args_by_core = tt::tt_metal::GetRuntimeArgs(program, kComputeKernelIdx);
-
-    auto core_args = [](std::vector<std::vector<tt::tt_metal::RuntimeArgsData>>& table,
-                        const CoreCoord& core) -> tt::tt_metal::RuntimeArgsData& {
-        TT_FATAL(
-            core.x < table.size() && core.y < table[core.x].size(),
-            "binary_ng runtime-arg table has no entry for core ({}, {})",
-            core.x,
-            core.y);
-        return table[core.x][core.y];
-    };
-
-    // One size check, then raw writes: runs for every core on every call.
-    auto apply = [](tt::tt_metal::RuntimeArgsData& data, const RuntimeArgList& args) {
-        TT_FATAL(
-            args.size() <= data.size(),
-            "binary_ng runtime-arg override writes {} args into a slot of {}",
-            args.size(),
-            data.size());
-        uint32_t* dst = data.data();
-        for (const auto& slot : args) {
-            *dst++ = std::holds_alternative<tt::tt_metal::Buffer*>(slot)
-                         ? static_cast<uint32_t>(std::get<tt::tt_metal::Buffer*>(slot)->address())
-                         : std::get<uint32_t>(slot);
-        }
-    };
-    for_each_core_runtime_args(
-        operation_attributes,
-        a,
-        b,
-        c,
-        [&](const CoreCoord& core,
-            const RuntimeArgList& reader_args,
-            const RuntimeArgList& writer_args,
-            const RuntimeArgList& compute_args,
-            bool has_work) {
-            // Idle cores only need zeroed args.
-            const auto write = [&](auto& table, const RuntimeArgList& args) {
-                auto& data = core_args(table, core);
-                if (has_work) {
-                    apply(data, args);
-                } else {
-                    std::fill_n(data.data(), data.size(), 0u);
-                }
-            };
-            write(reader_args_by_core, reader_args);
-            write(writer_args_by_core, writer_args);
-            write(compute_args_by_core, compute_args);
-        },
-        /*fill_noop_args=*/false);
-
-    // Re-point tensor-backed (globally-allocated) circular buffers at the CURRENT buffers, by CBIndex.
-    // binary_ng convention: c_0 = input_a, c_1 = input_b, c_2 = output.  Addressing by CBIndex (not by
-    // enumeration order) is what makes the in-place alias correct: the output CB always tracks the
-    // output buffer even when it shares a Buffer* with an input.
-    tt::tt_metal::Buffer* a_buffer = a.buffer();
-    tt::tt_metal::Buffer* b_buffer = b.has_value() ? b->buffer() : nullptr;
-    tt::tt_metal::Buffer* c_buffer = c.buffer();
-    for (const auto& cb : program.circular_buffers()) {
-        if (!cb->globally_allocated()) {
-            continue;
-        }
-        const auto& indices = cb->buffer_indices();
-        if (indices.contains(static_cast<uint8_t>(tt::CBIndex::c_0)) && a_buffer != nullptr) {
-            tt::tt_metal::UpdateDynamicCircularBufferAddress(program, cb->id(), *a_buffer);
-        } else if (indices.contains(static_cast<uint8_t>(tt::CBIndex::c_1)) && b_buffer != nullptr) {
-            tt::tt_metal::UpdateDynamicCircularBufferAddress(program, cb->id(), *b_buffer);
-        } else if (indices.contains(static_cast<uint8_t>(tt::CBIndex::c_2)) && c_buffer != nullptr) {
-            tt::tt_metal::UpdateDynamicCircularBufferAddress(program, cb->id(), *c_buffer);
-        }
-    }
+    return build_program_run_args(operation_attributes, a, b, c, kernel_arg_names(operation_attributes, a, b, c));
 }
 
 }  // namespace ttnn::operations::binary_ng
