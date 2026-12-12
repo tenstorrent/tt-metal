@@ -1722,6 +1722,7 @@ PERF_TEST_SCHEMAS = {
     },
     "perf_reduce_block_max": {
         "version": 2,
+        "column_defaults": {"dest_sync": "DestSync.Half", "reduce_rows_per_dest": 1},
         "columns": [
             "clobber_op",
             "dest_acc",

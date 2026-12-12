@@ -74,6 +74,12 @@ std::uint32_t math_sync_tile_dst_index = 0;
 
 // RESPECT_TRIGGER / OVERLAP_FIRST_HALF are supplied by the Python driver (params.h).
 
+// Math and pack use the reduce index as the DEST tile index, and neither the reduce LLKs
+// nor _llk_pack_ bounds-check it. Keep all reduces inside one dest section.
+static_assert(
+    REDUCE_ROWS_PER_DEST >= 1 && REDUCE_ROWS_PER_DEST <= get_dest_max_tiles<dest_sync, is_fp32_dest_acc_en, DstTileShape::Tile32x32>(),
+    "REDUCE_ROWS_PER_DEST must fit in one dest section");
+
 #ifdef LLK_TRISC_UNPACK
 
 #include "experimental/llk_unpack_AB_reduce_custom.h"
