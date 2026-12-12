@@ -1658,6 +1658,303 @@
   # tt-smi -r before a perf, pipeline or final step that follows a new failure). The job fails if any unit, perf,
   # VBench, pipeline (CLIP) or final-measurement step failed.
   cmd: |
+    # CI-ONLY copy guard (LLK 2.0 regen): runner qb2-120-p03t03 fails every job in Set up, so the run carries
+    # 3 copies of this entry. The first copy to start on a healthy runner runs the job; a copy that finds an
+    # earlier sibling holding a runner (in progress, or finished after more than 10 min) exits as a decoy. If the
+    # jobs API cannot be read, the copy runs (duplicate work, never a lost run).
+    REGEN_COPY=1 NCOPIES=3 python3 -c "
+    import json, os, sys, time, urllib.request
+    k, n = int(os.environ['REGEN_COPY']), int(os.environ['NCOPIES'])
+    time.sleep(45)
+    try:
+        url = 'https://api.github.com/repos/' + os.environ['GITHUB_REPOSITORY'] + '/actions/runs/' + os.environ['GITHUB_RUN_ID'] + '/jobs?per_page=100'
+        jobs = json.load(urllib.request.urlopen(url, timeout=30))['jobs']
+    except Exception as e:
+        print('REGEN_COPY', k, 'guard: jobs API unreadable (%s); running' % e); sys.exit(0)
+    def idx(j):
+        nm = j['name']
+        if 'TT-DiT Wan2.2-T2V-A14B e2e tests' not in nm: return None
+        for c in range(2, n + 1):
+            if '(copy %d)' % c in nm: return c
+        return 1
+    def secs(t): return time.mktime(time.strptime(t, '%Y-%m-%dT%H:%M:%SZ'))
+    mine = [j for j in jobs if idx(j) == k and j['status'] == 'in_progress']
+    t0 = secs(mine[0]['started_at']) if mine else time.time()
+    for j in jobs:
+        c = idx(j)
+        if c is None or c == k or not j.get('started_at'): continue
+        held = j['status'] == 'in_progress' or (j['status'] == 'completed' and j.get('completed_at') and secs(j['completed_at']) - secs(j['started_at']) > 600)
+        early = secs(j['started_at']) < t0 or (secs(j['started_at']) == t0 and c < k)
+        if held and early and 'p03t03' not in (j.get('runner_name') or ''):
+            print('REGEN_COPY', k, 'decoy: copy', c, 'holds', j.get('runner_name')); sys.exit(3)
+    print('REGEN_COPY', k, 'runs the job')
+    " || { rc=$?; if [ $rc = 3 ]; then echo "REGEN_DONE decoy"; exit 0; fi; }
+    unset HF_HUB_OFFLINE TT_LLK2 TT_LLK2_KEEP_1_0 TT_LLK2_TRACE_DIR
+    export NO_PROMPT=1 TT_DIT_CACHE_DIR=/tmp/TT_DIT_CACHE VBENCH_CACHE_DIR=/mnt/MLPerf/vbench TORCH_HOME=/mnt/MLPerf/vbench/torch_hub
+    C=stock
+    if grep -q 0b10-ivan-rebuild tt_metal/sfpi-version; then C=ivan; fi
+    for g in runtime/sfpi/compiler/bin/riscv-tt-elf-g++ /opt/tenstorrent/sfpi/compiler/bin/riscv-tt-elf-g++; do
+      if [ -x "$g" ]; then echo "REGEN_COMPILER $C $g: $("$g" --version | head -n 1)"; fi
+    done
+    T=models/tt_dit/tests/models/wan2_2
+    fails=""
+    # run NAME CMD...: run CMD, print its status, remember a failure; never stops the script.
+    run() { local n=$1 rc=0; shift; "$@" || rc=$?; echo "REGEN_STEP $n rc=$rc"; if [ $rc != 0 ]; then fails="$fails $n"; fi; }
+    # Nothing resets the devices between commands (tt-metal#57706): before a device step that follows a failure not
+    # yet reset for, reset them (as ensure-bh-links-online does) so no step starts on devices a failure left behind.
+    reset_fails=""
+    reset_if_failed() {
+      if [ "$fails" != "$reset_fails" ] && command -v tt-smi >/dev/null; then
+        reset_fails=$fails
+        timeout 300 tt-smi -r >/dev/null 2>&1 && echo "REGEN_RESET before $1 rc=0" || echo "REGEN_RESET before $1 rc=$?"
+      fi
+    }
+    # 1. unit tests, 2.0 on
+    UNIT_END=$((SECONDS + 3600))
+    unit() { local n=$1 left=$((UNIT_END - SECONDS)); shift; if [ $left -lt 60 ]; then left=60; fi
+      run "unit_$n" timeout -k 60 "$left" env TT_LLK2=1 TT_METAL_WATCHER=30 pytest "$@"; }
+    unit rope --timeout 1000 $T/test_rope.py
+    unit attention --timeout 1000 $T/test_attention_wan.py
+    unit vae --maxfail 10 --timeout 10000 $T/test_vae_wan2_1.py -k "not f32 and not 720p and not f81"
+    unit transformer --maxfail 10 --timeout 10000 $T/test_transformer_wan.py -k "not 720p"
+    unit umt5 --timeout 1000 models/tt_dit/tests/encoders/umt5/test_umt5.py -k "wh_glx"
+    unit embeddings --timeout 1000 models/tt_dit/tests/unit/test_embeddings.py::test_wan_time_text_image_embedding -k "wh_glx"
+    # 2. e2e perf test with its VBench gate, then the pipeline test with its CLIP gate: 1.0, then 2.0
+    for L in 1 2; do
+      lab=llk$L-$C
+      B=/tmp/wan_vbench_t2v_llk$L
+      SW=TT_LLK2=0
+      if [ $L = 2 ]; then SW=TT_LLK2=1; fi
+      # The leg marker is quoted apart so only the echoed line, not this script in the step header, matches it.
+      echo "REGEN_LEG" "$lab"
+      reset_if_failed "perf_$lab"
+      run "perf_$lab" env $SW RUN_VBENCH=1 VBENCH_EXPORT_DIR="$B" WAN_SAVE_LATENT=/tmp/wan_latent_$lab.pt \
+        pytest --timeout 5400 $T/test_performance_wan.py -k "resolution_480p and t2v"
+      if [ -f "$B/manifest.json" ]; then
+        run "vbench_$lab" python3 -m models.tt_dit.utils.vbench_bundle evaluate --bundle "$B" \
+          --scorer models.tt_dit.vbench_tt.scorer:score_clip --scorer-kwargs '{"backend": "tt"}'
+      else
+        echo "REGEN_STEP vbench_$lab rc=no_bundle"
+        fails="$fails vbench_$lab"
+      fi
+      reset_if_failed "pipeline_$lab"
+      run "pipeline_$lab" env $SW RUN_VBENCH=0 pytest --timeout 3500 $T/test_pipeline_wan.py \
+        -k "t2v and ((4x8sp1tp0nl4_ring_is_fsdp1 and resolution_720p) or (2x2sp0tp1nl2_linear_is_fsdp1 and resolution_480p))"
+      # final measurement: 2 processes, each 1 warm-up + 3 timed videos, no VBench, no latent capture
+      for P in 1 2; do
+        reset_if_failed "final_${lab}_p$P"
+        run "final_${lab}_p$P" env $SW RUN_VBENCH=0 WAN_PERF_WARMUP_RUNS=1 WAN_PERF_RUNS=3 WAN_FINAL_LABEL="$lab" \
+          WAN_FINAL_PROC=$P pytest --timeout 5400 $T/test_performance_wan.py -k "resolution_480p and t2v"
+      done
+    done
+    # 3. final latent of 2.0 against 1.0 (same seed): reported, never gated
+    python3 tools/llk2_regen/latent_compare.py /tmp/wan_latent_llk1-$C.pt /tmp/wan_latent_llk2-$C.pt "llk2-$C-vs-llk1-$C" || true
+    rm -rf generated/benchmark_data
+    echo "REGEN_DONE compiler=$C failed=[${fails# }]"
+    if [ -n "$fails" ]; then exit 1; fi
+  model: wan-2.2-t2v
+  model_family: Wan
+  skus:
+    bh_quietbox_2:
+      # CI-ONLY: estimate from the checkpoint-ab stock job (48990956073, 159 min: units 46, leg 1 70 incl. the weight
+      # cache build, leg 2 42) plus 2 final processes per leg (~28 min each: load ~2 + 4 videos x ~6.5) = ~270 min;
+      # +20% = 325, rounded to 330. The job itself is capped at GitHub's 360-min default.
+      timeout: 330
+      tier: 1
+      release_ready: true
+  owner_id: ""
+  team: models
+  budget_type: e2e
+
+# ── WAN 2.2 (Black Hole quad galaxy, bh_sc4 / exabox-multihost-ci-sc4) ──
+- name: TT-DiT Wan2.2-T2V-A14B e2e tests (copy 2)
+  # CI-ONLY (LLK 2.0 regen checkpoint c branch, not for merge): one QB2 job checks the whole model with LLK 2.0 and
+  # takes the final measurement (run branch 131bbd6d82, stage 6 ended).
+  # 1. The model's unit tests (the commands of "TT-DiT Wan2.2-T2V-A14B unit tests", watcher on) with TT_LLK2=1, under
+  #    one shared 60-minute deadline (the unit entry's QB2 timeout) so a hang cannot eat the e2e legs. No unit test
+  #    that skips on QB2 (attention, UMT5, embeddings) has an id of 4 or fewer devices, so none is added.
+  # 2. The 480p T2V perf test with its VBench gate (seeds 42-45, scored on the device by the 1.0 scorer) for 1.0, then
+  #    for 2.0 (TT_LLK2=1), each in its own process after a REGEN_LEG llk1-<compiler> / llk2-<compiler> line. The
+  #    compiler is the build's: ivan when tt_metal/sfpi-version names 0b10-ivan-rebuild, else stock.
+  #    After each leg's perf + VBench step, the pipeline test (2x2 linear fsdp1 480p; its CLIP mean >= 30 gate prints
+  #    "CLIP scores: ... mean=" into the leg; its one-clip VBench gate off with RUN_VBENCH=0, as main does on Blackhole)
+  #    with the leg's TT_LLK2.
+  #    Then the leg's final measurement (LLK Study protocol): 2 separate processes of the same perf test at the same
+  #    config (480p, 81 frames, 40 steps, 2x2 sp0tp1), each with one untimed full-length warm-up video and 3 timed
+  #    videos (WAN_PERF_WARMUP_RUNS=1, WAN_PERF_RUNS=3; test-side knobs), no VBench. With WAN_FINAL_LABEL=<leg> and
+  #    WAN_FINAL_PROC=<n> the test prints one "REGEN_FINAL <leg> proc=<n> run=<i> encoder= denoising= vae= total="
+  #    line per timed video (seconds) instead of its results table, so these runs never overwrite the leg's rows.
+  # 3. The final latent and frames of 2.0 against 1.0 (timed run, seed 42; WAN_SAVE_LATENT): reported, never gated.
+  # Dropped: the 4x8 perf test (another SKU); wh_galaxy_perf is dropped so only QB2 runs. The perf test's benchmark JSON is removed: these experiment-build numbers are not model numbers for the
+  # dashboards. Every step runs whatever happened before it, so a failed unit test cannot hide the e2e numbers (the
+  # lint-pipeline-cmds rule asks for `|| exit $?`; this CI-only entry keeps going instead and resets the devices with
+  # tt-smi -r before a perf, pipeline or final step that follows a new failure). The job fails if any unit, perf,
+  # VBench, pipeline (CLIP) or final-measurement step failed.
+  cmd: |
+    # CI-ONLY copy guard (LLK 2.0 regen): runner qb2-120-p03t03 fails every job in Set up, so the run carries
+    # 3 copies of this entry. The first copy to start on a healthy runner runs the job; a copy that finds an
+    # earlier sibling holding a runner (in progress, or finished after more than 10 min) exits as a decoy. If the
+    # jobs API cannot be read, the copy runs (duplicate work, never a lost run).
+    REGEN_COPY=2 NCOPIES=3 python3 -c "
+    import json, os, sys, time, urllib.request
+    k, n = int(os.environ['REGEN_COPY']), int(os.environ['NCOPIES'])
+    time.sleep(45)
+    try:
+        url = 'https://api.github.com/repos/' + os.environ['GITHUB_REPOSITORY'] + '/actions/runs/' + os.environ['GITHUB_RUN_ID'] + '/jobs?per_page=100'
+        jobs = json.load(urllib.request.urlopen(url, timeout=30))['jobs']
+    except Exception as e:
+        print('REGEN_COPY', k, 'guard: jobs API unreadable (%s); running' % e); sys.exit(0)
+    def idx(j):
+        nm = j['name']
+        if 'TT-DiT Wan2.2-T2V-A14B e2e tests' not in nm: return None
+        for c in range(2, n + 1):
+            if '(copy %d)' % c in nm: return c
+        return 1
+    def secs(t): return time.mktime(time.strptime(t, '%Y-%m-%dT%H:%M:%SZ'))
+    mine = [j for j in jobs if idx(j) == k and j['status'] == 'in_progress']
+    t0 = secs(mine[0]['started_at']) if mine else time.time()
+    for j in jobs:
+        c = idx(j)
+        if c is None or c == k or not j.get('started_at'): continue
+        held = j['status'] == 'in_progress' or (j['status'] == 'completed' and j.get('completed_at') and secs(j['completed_at']) - secs(j['started_at']) > 600)
+        early = secs(j['started_at']) < t0 or (secs(j['started_at']) == t0 and c < k)
+        if held and early and 'p03t03' not in (j.get('runner_name') or ''):
+            print('REGEN_COPY', k, 'decoy: copy', c, 'holds', j.get('runner_name')); sys.exit(3)
+    print('REGEN_COPY', k, 'runs the job')
+    " || { rc=$?; if [ $rc = 3 ]; then echo "REGEN_DONE decoy"; exit 0; fi; }
+    unset HF_HUB_OFFLINE TT_LLK2 TT_LLK2_KEEP_1_0 TT_LLK2_TRACE_DIR
+    export NO_PROMPT=1 TT_DIT_CACHE_DIR=/tmp/TT_DIT_CACHE VBENCH_CACHE_DIR=/mnt/MLPerf/vbench TORCH_HOME=/mnt/MLPerf/vbench/torch_hub
+    C=stock
+    if grep -q 0b10-ivan-rebuild tt_metal/sfpi-version; then C=ivan; fi
+    for g in runtime/sfpi/compiler/bin/riscv-tt-elf-g++ /opt/tenstorrent/sfpi/compiler/bin/riscv-tt-elf-g++; do
+      if [ -x "$g" ]; then echo "REGEN_COMPILER $C $g: $("$g" --version | head -n 1)"; fi
+    done
+    T=models/tt_dit/tests/models/wan2_2
+    fails=""
+    # run NAME CMD...: run CMD, print its status, remember a failure; never stops the script.
+    run() { local n=$1 rc=0; shift; "$@" || rc=$?; echo "REGEN_STEP $n rc=$rc"; if [ $rc != 0 ]; then fails="$fails $n"; fi; }
+    # Nothing resets the devices between commands (tt-metal#57706): before a device step that follows a failure not
+    # yet reset for, reset them (as ensure-bh-links-online does) so no step starts on devices a failure left behind.
+    reset_fails=""
+    reset_if_failed() {
+      if [ "$fails" != "$reset_fails" ] && command -v tt-smi >/dev/null; then
+        reset_fails=$fails
+        timeout 300 tt-smi -r >/dev/null 2>&1 && echo "REGEN_RESET before $1 rc=0" || echo "REGEN_RESET before $1 rc=$?"
+      fi
+    }
+    # 1. unit tests, 2.0 on
+    UNIT_END=$((SECONDS + 3600))
+    unit() { local n=$1 left=$((UNIT_END - SECONDS)); shift; if [ $left -lt 60 ]; then left=60; fi
+      run "unit_$n" timeout -k 60 "$left" env TT_LLK2=1 TT_METAL_WATCHER=30 pytest "$@"; }
+    unit rope --timeout 1000 $T/test_rope.py
+    unit attention --timeout 1000 $T/test_attention_wan.py
+    unit vae --maxfail 10 --timeout 10000 $T/test_vae_wan2_1.py -k "not f32 and not 720p and not f81"
+    unit transformer --maxfail 10 --timeout 10000 $T/test_transformer_wan.py -k "not 720p"
+    unit umt5 --timeout 1000 models/tt_dit/tests/encoders/umt5/test_umt5.py -k "wh_glx"
+    unit embeddings --timeout 1000 models/tt_dit/tests/unit/test_embeddings.py::test_wan_time_text_image_embedding -k "wh_glx"
+    # 2. e2e perf test with its VBench gate, then the pipeline test with its CLIP gate: 1.0, then 2.0
+    for L in 1 2; do
+      lab=llk$L-$C
+      B=/tmp/wan_vbench_t2v_llk$L
+      SW=TT_LLK2=0
+      if [ $L = 2 ]; then SW=TT_LLK2=1; fi
+      # The leg marker is quoted apart so only the echoed line, not this script in the step header, matches it.
+      echo "REGEN_LEG" "$lab"
+      reset_if_failed "perf_$lab"
+      run "perf_$lab" env $SW RUN_VBENCH=1 VBENCH_EXPORT_DIR="$B" WAN_SAVE_LATENT=/tmp/wan_latent_$lab.pt \
+        pytest --timeout 5400 $T/test_performance_wan.py -k "resolution_480p and t2v"
+      if [ -f "$B/manifest.json" ]; then
+        run "vbench_$lab" python3 -m models.tt_dit.utils.vbench_bundle evaluate --bundle "$B" \
+          --scorer models.tt_dit.vbench_tt.scorer:score_clip --scorer-kwargs '{"backend": "tt"}'
+      else
+        echo "REGEN_STEP vbench_$lab rc=no_bundle"
+        fails="$fails vbench_$lab"
+      fi
+      reset_if_failed "pipeline_$lab"
+      run "pipeline_$lab" env $SW RUN_VBENCH=0 pytest --timeout 3500 $T/test_pipeline_wan.py \
+        -k "t2v and ((4x8sp1tp0nl4_ring_is_fsdp1 and resolution_720p) or (2x2sp0tp1nl2_linear_is_fsdp1 and resolution_480p))"
+      # final measurement: 2 processes, each 1 warm-up + 3 timed videos, no VBench, no latent capture
+      for P in 1 2; do
+        reset_if_failed "final_${lab}_p$P"
+        run "final_${lab}_p$P" env $SW RUN_VBENCH=0 WAN_PERF_WARMUP_RUNS=1 WAN_PERF_RUNS=3 WAN_FINAL_LABEL="$lab" \
+          WAN_FINAL_PROC=$P pytest --timeout 5400 $T/test_performance_wan.py -k "resolution_480p and t2v"
+      done
+    done
+    # 3. final latent of 2.0 against 1.0 (same seed): reported, never gated
+    python3 tools/llk2_regen/latent_compare.py /tmp/wan_latent_llk1-$C.pt /tmp/wan_latent_llk2-$C.pt "llk2-$C-vs-llk1-$C" || true
+    rm -rf generated/benchmark_data
+    echo "REGEN_DONE compiler=$C failed=[${fails# }]"
+    if [ -n "$fails" ]; then exit 1; fi
+  model: wan-2.2-t2v
+  model_family: Wan
+  skus:
+    bh_quietbox_2:
+      # CI-ONLY: estimate from the checkpoint-ab stock job (48990956073, 159 min: units 46, leg 1 70 incl. the weight
+      # cache build, leg 2 42) plus 2 final processes per leg (~28 min each: load ~2 + 4 videos x ~6.5) = ~270 min;
+      # +20% = 325, rounded to 330. The job itself is capped at GitHub's 360-min default.
+      timeout: 330
+      tier: 1
+      release_ready: true
+  owner_id: ""
+  team: models
+  budget_type: e2e
+
+# ── WAN 2.2 (Black Hole quad galaxy, bh_sc4 / exabox-multihost-ci-sc4) ──
+- name: TT-DiT Wan2.2-T2V-A14B e2e tests (copy 3)
+  # CI-ONLY (LLK 2.0 regen checkpoint c branch, not for merge): one QB2 job checks the whole model with LLK 2.0 and
+  # takes the final measurement (run branch 131bbd6d82, stage 6 ended).
+  # 1. The model's unit tests (the commands of "TT-DiT Wan2.2-T2V-A14B unit tests", watcher on) with TT_LLK2=1, under
+  #    one shared 60-minute deadline (the unit entry's QB2 timeout) so a hang cannot eat the e2e legs. No unit test
+  #    that skips on QB2 (attention, UMT5, embeddings) has an id of 4 or fewer devices, so none is added.
+  # 2. The 480p T2V perf test with its VBench gate (seeds 42-45, scored on the device by the 1.0 scorer) for 1.0, then
+  #    for 2.0 (TT_LLK2=1), each in its own process after a REGEN_LEG llk1-<compiler> / llk2-<compiler> line. The
+  #    compiler is the build's: ivan when tt_metal/sfpi-version names 0b10-ivan-rebuild, else stock.
+  #    After each leg's perf + VBench step, the pipeline test (2x2 linear fsdp1 480p; its CLIP mean >= 30 gate prints
+  #    "CLIP scores: ... mean=" into the leg; its one-clip VBench gate off with RUN_VBENCH=0, as main does on Blackhole)
+  #    with the leg's TT_LLK2.
+  #    Then the leg's final measurement (LLK Study protocol): 2 separate processes of the same perf test at the same
+  #    config (480p, 81 frames, 40 steps, 2x2 sp0tp1), each with one untimed full-length warm-up video and 3 timed
+  #    videos (WAN_PERF_WARMUP_RUNS=1, WAN_PERF_RUNS=3; test-side knobs), no VBench. With WAN_FINAL_LABEL=<leg> and
+  #    WAN_FINAL_PROC=<n> the test prints one "REGEN_FINAL <leg> proc=<n> run=<i> encoder= denoising= vae= total="
+  #    line per timed video (seconds) instead of its results table, so these runs never overwrite the leg's rows.
+  # 3. The final latent and frames of 2.0 against 1.0 (timed run, seed 42; WAN_SAVE_LATENT): reported, never gated.
+  # Dropped: the 4x8 perf test (another SKU); wh_galaxy_perf is dropped so only QB2 runs. The perf test's benchmark JSON is removed: these experiment-build numbers are not model numbers for the
+  # dashboards. Every step runs whatever happened before it, so a failed unit test cannot hide the e2e numbers (the
+  # lint-pipeline-cmds rule asks for `|| exit $?`; this CI-only entry keeps going instead and resets the devices with
+  # tt-smi -r before a perf, pipeline or final step that follows a new failure). The job fails if any unit, perf,
+  # VBench, pipeline (CLIP) or final-measurement step failed.
+  cmd: |
+    # CI-ONLY copy guard (LLK 2.0 regen): runner qb2-120-p03t03 fails every job in Set up, so the run carries
+    # 3 copies of this entry. The first copy to start on a healthy runner runs the job; a copy that finds an
+    # earlier sibling holding a runner (in progress, or finished after more than 10 min) exits as a decoy. If the
+    # jobs API cannot be read, the copy runs (duplicate work, never a lost run).
+    REGEN_COPY=3 NCOPIES=3 python3 -c "
+    import json, os, sys, time, urllib.request
+    k, n = int(os.environ['REGEN_COPY']), int(os.environ['NCOPIES'])
+    time.sleep(45)
+    try:
+        url = 'https://api.github.com/repos/' + os.environ['GITHUB_REPOSITORY'] + '/actions/runs/' + os.environ['GITHUB_RUN_ID'] + '/jobs?per_page=100'
+        jobs = json.load(urllib.request.urlopen(url, timeout=30))['jobs']
+    except Exception as e:
+        print('REGEN_COPY', k, 'guard: jobs API unreadable (%s); running' % e); sys.exit(0)
+    def idx(j):
+        nm = j['name']
+        if 'TT-DiT Wan2.2-T2V-A14B e2e tests' not in nm: return None
+        for c in range(2, n + 1):
+            if '(copy %d)' % c in nm: return c
+        return 1
+    def secs(t): return time.mktime(time.strptime(t, '%Y-%m-%dT%H:%M:%SZ'))
+    mine = [j for j in jobs if idx(j) == k and j['status'] == 'in_progress']
+    t0 = secs(mine[0]['started_at']) if mine else time.time()
+    for j in jobs:
+        c = idx(j)
+        if c is None or c == k or not j.get('started_at'): continue
+        held = j['status'] == 'in_progress' or (j['status'] == 'completed' and j.get('completed_at') and secs(j['completed_at']) - secs(j['started_at']) > 600)
+        early = secs(j['started_at']) < t0 or (secs(j['started_at']) == t0 and c < k)
+        if held and early and 'p03t03' not in (j.get('runner_name') or ''):
+            print('REGEN_COPY', k, 'decoy: copy', c, 'holds', j.get('runner_name')); sys.exit(3)
+    print('REGEN_COPY', k, 'runs the job')
+    " || { rc=$?; if [ $rc = 3 ]; then echo "REGEN_DONE decoy"; exit 0; fi; }
     unset HF_HUB_OFFLINE TT_LLK2 TT_LLK2_KEEP_1_0 TT_LLK2_TRACE_DIR
     export NO_PROMPT=1 TT_DIT_CACHE_DIR=/tmp/TT_DIT_CACHE VBENCH_CACHE_DIR=/mnt/MLPerf/vbench TORCH_HOME=/mnt/MLPerf/vbench/torch_hub
     C=stock
