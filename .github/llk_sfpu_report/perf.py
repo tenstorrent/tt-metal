@@ -214,8 +214,10 @@ def _points(csvs):
     import pandas as pd
 
     out = {}
-    for path in csvs:
-        df = pd.read_csv(path)
+    # Through the comparer's reader, so a baseline row gets the schema's column defaults
+    # and names exactly as the comparer's records key it.
+    comparer = _load_comparer()
+    for df in comparer._read_frames(csvs):
         for _, r in df[df["marker"] == "TILE_LOOP"].iterrows():
             size = r.get("TEXT_SIZE(MATH_ISOLATE)")
             pairs = [

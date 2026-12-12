@@ -3235,7 +3235,15 @@ BCAST_SWEEP = dict(
 # statistics broadcast from column 0 (or element [0, 0] for Scalar), in place on the data tile:
 # sfpu_normalize_bcast_col, _col_two_tiles (two data tiles), sfpu_residual_normalize_bcast_col
 # ((x + residual - mean) * inv_std) and sfpu_normalize_bcast_scalar. "None" is the plain bcast.
-_BCAST_NORMALIZE_VARIANTS = ("None", "Col", "ColTwoTiles", "ResidualCol", "Scalar")
+# Each value is the kernel's constant of that form (NORMALIZE_NONE .. NORMALIZE_SCALAR in
+# sources/sfpu_binary_bcast_test.cpp): change both sides together.
+_BCAST_NORMALIZE_VALUES = {
+    "None": 0,  # NORMALIZE_NONE
+    "Col": 1,  # NORMALIZE_COL
+    "ColTwoTiles": 2,  # NORMALIZE_COL_TWO_TILES
+    "ResidualCol": 3,  # RESIDUAL_NORMALIZE_COL
+    "Scalar": 4,  # NORMALIZE_SCALAR
+}
 
 
 @dataclass
@@ -3245,8 +3253,8 @@ class SFPU_BCAST_NORMALIZE(TemplateParameter):
     sfpu_bcast_normalize: str = "None"
 
     def convert_to_cpp(self) -> str:
-        index = _BCAST_NORMALIZE_VARIANTS.index(self.sfpu_bcast_normalize)
-        return f"constexpr std::uint32_t BCAST_NORMALIZE = {index};"
+        value = _BCAST_NORMALIZE_VALUES[self.sfpu_bcast_normalize]
+        return f"constexpr std::uint32_t BCAST_NORMALIZE = {value};"
 
 
 # The compute API requires a 32-bit Dest. Float16_b inputs reach it through SrcA, Float32
@@ -3254,6 +3262,9 @@ class SFPU_BCAST_NORMALIZE(TemplateParameter):
 NORMALIZE_BCAST_SWEEP = dict(
     formats=input_output_formats([DataFormat.Float32, DataFormat.Float16_b], same=True),
     sfpu_bcast_normalize=["Col", "ColTwoTiles", "ResidualCol", "Scalar"],
+    # The kernel reads no mathop. A subtract-then-scale: SfpuElwsub labels the report row and
+    # lets the SFPU report's mathop selection pick these ids.
+    mathop=[MathOperation.SfpuElwsub],
     dest_acc=[DestAccumulation.Yes],
 )
 
@@ -3473,7 +3484,7 @@ def test_eltwise_binary_sfpu_bcast(
 
 @parametrize(**NORMALIZE_BCAST_SWEEP)
 def test_eltwise_binary_sfpu_normalize_bcast(
-    formats, sfpu_bcast_normalize, dest_acc, **run_kwargs
+    formats, sfpu_bcast_normalize, mathop, dest_acc, **run_kwargs
 ):
     # The kernel reads neither the mathop nor (beyond its init) the bcast dim; they label the
     # report row: a subtract-then-scale, broadcast from a column or a scalar.
@@ -3484,7 +3495,7 @@ def test_eltwise_binary_sfpu_normalize_bcast(
             if sfpu_bcast_normalize == "Scalar"
             else LlkBroadcastType.Column
         ),
-        MathOperation.SfpuElwsub,
+        mathop,
         dest_acc,
         normalize=sfpu_bcast_normalize,
         **run_kwargs,

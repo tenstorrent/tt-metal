@@ -702,6 +702,7 @@ def test_perf_eltwise_binary_sfpu_normalize_bcast(
     perf_report,
     formats,
     sfpu_bcast_normalize,
+    mathop,
     dest_acc,
     run_types,
     loop_factor,
@@ -712,6 +713,7 @@ def test_perf_eltwise_binary_sfpu_normalize_bcast(
     _func.test_eltwise_binary_sfpu_normalize_bcast(
         formats,
         sfpu_bcast_normalize,
+        mathop,
         dest_acc,
         **_perf_kwargs(
             perf_report, run_types, loop_factor, iterations, approx_mode, is_perf

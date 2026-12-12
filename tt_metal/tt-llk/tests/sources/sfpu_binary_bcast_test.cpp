@@ -23,6 +23,7 @@ static constexpr ckernel::DstSync DST_SYNC = ckernel::DstSync::SyncHalf;
 
 // BCAST_NORMALIZE (SFPU_BCAST_NORMALIZE): 0 runs SFPU_BINARY_OPERATION with BCAST_DIM; the others run
 // the layernorm / groupnorm Welford forms (x - mean) * inv_std of sfpu_binary_bcast.h.
+// The values are the Python side's _BCAST_NORMALIZE_VALUES (test_eltwise_binary_sfpu.py): change both together.
 static constexpr std::uint32_t NORMALIZE_NONE          = 0;
 static constexpr std::uint32_t NORMALIZE_COL           = 1; // sfpu_normalize_bcast_col
 static constexpr std::uint32_t NORMALIZE_COL_TWO_TILES = 2; // sfpu_normalize_bcast_col_two_tiles
