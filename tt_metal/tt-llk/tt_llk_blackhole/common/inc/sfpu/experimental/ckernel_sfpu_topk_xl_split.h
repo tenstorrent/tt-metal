@@ -86,6 +86,19 @@ constexpr std::uint32_t survivor_tile(const std::uint32_t chunk, const std::uint
     return (K == 512 && num_chunks == 2) ? 0 : chunk_tile<K>(chunk, num_chunks);
 }
 
+// Tile index targeted by a MATH or PACK step.
+template <std::uint32_t K>
+constexpr std::uint32_t step_tile(const std::uint32_t chunk, const std::uint32_t stage, const std::uint32_t num_chunks)
+{
+    return stage >= STAGES_FIRST_CHUNK ? survivor_tile<K>(chunk, num_chunks) : chunk_tile<K>(chunk, num_chunks);
+}
+
+// 32-bit Dst half containing `tile` (0 = Half A, tiles 0..3; 1 = Half B, tiles 4..7).
+constexpr std::uint32_t dst_half_32b(const std::uint32_t tile)
+{
+    return (tile << 6) / BIT32_DEST_REGISTER_HALF_SIZE;
+}
+
 // Rows from a fused chunk's tiles to the survivor of the chunk before it, modulo the 1024-row Dst address; slot_parity
 // is the chunk's from_last & 3.
 template <std::uint32_t K>
@@ -176,7 +189,7 @@ inline void math_row(const std::uint32_t num_chunks, CopyChunk&& copy_chunk, con
     static_assert(supported_split<K>, "the split takes fused K = 512, 1024 and 2048 rows");
     // A zero-chunk row posts no token, so the take at the end would hang both threads.
     LLK_ASSERT(num_chunks >= 1, "math_row needs at least one chunk");
-    std::uint32_t posted = 0, taken = 0, half_release_step = 0;
+    std::uint32_t posted = 0, taken = 0, half_release_step = 0, prev_half = 0;
     bool prev_step_busy = false, cfg_open = false, half_release_due = false;
 
     const bool paired = paired_head<K>(num_chunks);
@@ -217,11 +230,19 @@ inline void math_row(const std::uint32_t num_chunks, CopyChunk&& copy_chunk, con
                 }
             }
             const std::uint32_t step = head ? r : c1 * STEPS_PER_CHUNK + r + slot_step0;
-            // Every SFPU part two or more steps back must be done before this copy touches its tiles.
-            // Equivalent to posted - (prev_step_busy ? 1 : 0); it cannot wrap, because prev_step_busy is only
-            // set right after posted++
-            // below. The two cannot co-occur today, but a wrap here is a hang, not a wrong answer.
-            const std::uint32_t need = ((paired && step == 1) || !prev_step_busy) ? posted : posted - 1;
+            const std::uint32_t tile = step_tile<K>(chunk, stage, num_chunks);
+            const std::uint32_t half = dst_half_32b(tile);
+            // Every SFPU part two or more steps back must be done before this step touches its tiles.
+            // Normally one SFPU step stays in flight (need = posted - 1; it cannot wrap because prev_step_busy
+            // is only set right after posted++ below) while slot_tile keeps concurrent MATH and PACK steps in
+            // opposite 32-bit Dst halves. Drain PACK's immediately preceding step (need = posted) when:
+            //   - !prev_step_busy: the previous schedule slot was empty, so no step is in flight;
+            //   - paired && step == 1: copy 0's SrcA/SrcB release follows and must not overtake step 0;
+            //   - same_half: this MATH step targets the same 32-bit Dst half as PACK's in-flight SFPU step,
+            //     so MATH waits for PACK's WAIT_SFPU token before issuing same-half FPU/MOV writes (avoiding
+            //     Blackhole SFPLOADMACRO scheduled-store collisions).
+            const bool same_half     = prev_step_busy && (half == prev_half);
+            const std::uint32_t need = (same_half || (paired && step == 1) || !prev_step_busy) ? posted : posted - 1;
             for (; taken < need; taken++)
             {
                 take_pack_token();
@@ -231,6 +252,7 @@ inline void math_row(const std::uint32_t num_chunks, CopyChunk&& copy_chunk, con
             {
                 posted++;
                 prev_step_busy = true;
+                prev_half      = half;
                 continue;
             }
             if (stage == 0)
@@ -251,7 +273,7 @@ inline void math_row(const std::uint32_t num_chunks, CopyChunk&& copy_chunk, con
                     half_release_due  = true;
                     half_release_step = step + 5;
                 }
-                copy_chunk(chunk, chunk_tile<K>(chunk, num_chunks));
+                copy_chunk(chunk, tile);
             }
             else
             {
@@ -270,7 +292,6 @@ inline void math_row(const std::uint32_t num_chunks, CopyChunk&& copy_chunk, con
                     ckernel::sfpu::enter_transpose_cfg_block();
                     cfg_open = true;
                 }
-                const std::uint32_t tile = stage >= STAGES_FIRST_CHUNK ? survivor_tile<K>(chunk, num_chunks) : chunk_tile<K>(chunk, num_chunks);
                 ckernel::sfpu::_topk_xl_split_transpose_<K>(tile << 6);
             }
 
@@ -285,6 +306,7 @@ inline void math_row(const std::uint32_t num_chunks, CopyChunk&& copy_chunk, con
             }
             posted++;
             prev_step_busy = true;
+            prev_half      = half;
         }
     }
 
@@ -296,11 +318,15 @@ inline void math_row(const std::uint32_t num_chunks, CopyChunk&& copy_chunk, con
     if (prefetch_next)
     {
         // Stage 6 of the last chunk has read the other chunk's tiles; stages 7 and 8 stay in the survivor's bank.
+        const std::uint32_t prefetch_tile = chunk_tile<K>(0, num_chunks);
+        LLK_ASSERT(
+            dst_half_32b(prefetch_tile) != dst_half_32b(survivor_tile<K>(num_chunks - 1, num_chunks)),
+            "prefetch_next must target the opposite 32-bit Dst half from the final survivor");
         for (; taken + 2 < posted; taken++)
         {
             take_pack_token();
         }
-        copy_chunk(0, chunk_tile<K>(0, num_chunks));
+        copy_chunk(0, prefetch_tile);
         ckernel::t6_semaphore_post<ckernel::p_stall::MATH>(F2S);
     }
     for (; taken < posted; taken++)

@@ -222,10 +222,11 @@ inline void topk_xl_split_perf_math_mock_pack(std::uint32_t loop_factor)
     {
         for (std::uint32_t r = 0; r < TOPK_XL_NUM_ROWS; ++r)
         {
-            std::uint32_t posted  = 0;
-            std::uint32_t taken   = 0;
-            bool prev_step_busy   = false;
-            constexpr bool paired = topk_xl_split::paired_head<TOPK_XL_K>(TOPK_XL_NUM_CHUNKS);
+            std::uint32_t posted    = 0;
+            std::uint32_t taken     = 0;
+            std::uint32_t prev_half = 0;
+            bool prev_step_busy     = false;
+            constexpr bool paired   = topk_xl_split::paired_head<TOPK_XL_K>(TOPK_XL_NUM_CHUNKS);
             for (std::uint32_t c1 = 0; c1 <= TOPK_XL_NUM_CHUNKS; ++c1)
             {
                 if (paired && c1 == 1)
@@ -238,7 +239,12 @@ inline void topk_xl_split_perf_math_mock_pack(std::uint32_t loop_factor)
                 {
                     std::uint32_t chunk = 0;
                     std::uint32_t stage = 0;
-                    if (!head && !topk_xl_split::decode_step(c1, step, TOPK_XL_NUM_CHUNKS, chunk, stage))
+                    if (head)
+                    {
+                        chunk = step & 1;
+                        stage = step >> 1;
+                    }
+                    else if (!topk_xl_split::decode_step(c1, step, TOPK_XL_NUM_CHUNKS, chunk, stage))
                     {
                         prev_step_busy = false;
                         continue;
@@ -252,7 +258,9 @@ inline void topk_xl_split_perf_math_mock_pack(std::uint32_t loop_factor)
                             continue;
                         }
                     }
-                    const std::uint32_t need = ((paired && c1 == 0 && step == 1) || !prev_step_busy) ? posted : posted - 1;
+                    const std::uint32_t half = topk_xl_split::dst_half_32b(topk_xl_split::step_tile<TOPK_XL_K>(chunk, stage, TOPK_XL_NUM_CHUNKS));
+                    const bool same_half     = prev_step_busy && (half == prev_half);
+                    const std::uint32_t need = (same_half || (paired && c1 == 0 && step == 1) || !prev_step_busy) ? posted : posted - 1;
                     for (; taken < need; ++taken)
                     {
                         topk_xl_split::take_pack_token();
@@ -267,6 +275,7 @@ inline void topk_xl_split_perf_math_mock_pack(std::uint32_t loop_factor)
                     }
                     ++posted;
                     prev_step_busy = true;
+                    prev_half      = half;
                 }
             }
             for (; taken < posted; ++taken)
