@@ -137,6 +137,40 @@ inline void _typecast_store_(TYPE value) {
     }
 }
 
+// Int8 as two's complement bytes (the ttnn INT8 layout, carried in a UInt8 circular buffer so that the
+// unpacker hands the raw byte over zero-extended). The native Int8 load above would read that byte as
+// sign-magnitude. Load it as U8 (0..255) and sign-extend, then convert to the sign-magnitude int32 that
+// the typecast sequences work on. -128 is exact on this path.
+template <typename VTYPE>
+inline VTYPE _typecast_load_int8_twos_complement_() {
+    sfpi::vInt value = sfpi::as<sfpi::vInt>(sfpi::vUInt(sfpi::dst_reg[0].mode<sfpi::DataLayout::U8>()));
+    v_if(value > 127) { value = value - 256; }
+    v_endif;
+    return sfpi::as<VTYPE>(sfpi::convert<sfpi::vSMag>(value));
+}
+
+// _typecast_load_, except that an Int8 source is read as two's complement bytes when INT8_TWOS_COMPLEMENT.
+template <typename VTYPE, DataFormat FMT, bool EN_32BIT_DEST, bool INT8_TWOS_COMPLEMENT>
+inline VTYPE _typecast_load_src_() {
+    if constexpr (INT8_TWOS_COMPLEMENT && FMT == DataFormat::Int8) {
+        return _typecast_load_int8_twos_complement_<VTYPE>();
+    } else {
+        return _typecast_load_<VTYPE, FMT, EN_32BIT_DEST>();
+    }
+}
+
+// Store a sign-magnitude int32 as a two's complement Int8 byte for a UInt8 circular buffer: the value
+// saturates to [-128, 127], and the byte is stored like a UInt8 result (a whole 0..255 word in a 32-bit Dest).
+template <bool EN_32BIT_DEST>
+inline void _typecast_store_int8_twos_complement_(sfpi::vSMag value) {
+    sfpi::vInt twos = sfpi::convert<sfpi::vInt>(value);
+    v_if(twos > 127) { twos = 127; }
+    v_endif;
+    v_if(twos < -128) { twos = -128; }
+    v_endif;
+    _typecast_store_<DataFormat::UInt8, EN_32BIT_DEST>(twos & 0xFF);
+}
+
 // fp32 -> fp16 narrow, picking the fp16a/fp16b variant from the destination format. Round-nearest-
 // even matches the validated TTI encoding (the immediate-descale path is int-only and unused here).
 template <DataFormat DST_FMT>
@@ -165,10 +199,11 @@ inline auto _typecast_narrow_to_int8_(sfpi::vInt value) {
 //                  Float16_b already has only those 8 bits, so it stays on SFPCAST.
 //   int->float   : convert<vFloat> int32 -> fp32, then narrow via convert<fp16> for an fp16 dst.
 //   int->int     : unsigned destinations clamp negatives to 0, then narrow to 8-bit if needed.
-template <DataFormat SRC_FMT, DataFormat DST_FMT, bool EN_32BIT_DEST>
+template <DataFormat SRC_FMT, DataFormat DST_FMT, bool EN_32BIT_DEST, bool INT8_TWOS_COMPLEMENT>
 inline void _calculate_typecast_arith_sfp_rows_() {
     constexpr bool src_float = _typecast_is_float_<SRC_FMT>();
     constexpr bool dst_float = _typecast_is_float_<DST_FMT>();
+    constexpr bool dst_int8_twos = INT8_TWOS_COMPLEMENT && DST_FMT == DataFormat::Int8;
 
     if constexpr (src_float && dst_float) {
         sfpi::vFloat value = _typecast_load_<sfpi::vFloat, SRC_FMT, EN_32BIT_DEST>();
@@ -184,7 +219,11 @@ inline void _calculate_typecast_arith_sfp_rows_() {
             value = sfpi::rectified_linear_unit(value);
         }
 
-        if constexpr (DST_FMT == DataFormat::Int8) {
+        if constexpr (dst_int8_twos) {
+            // Round the whole float into the int16 range, then saturate to the Int8 range in two's complement.
+            _typecast_store_int8_twos_complement_<EN_32BIT_DEST>(
+                sfpi::as<sfpi::vSMag>(sfpi::convert<sfpi::vSMag16>(value, sfpi::RoundMode::NearestEven)));
+        } else if constexpr (DST_FMT == DataFormat::Int8) {
             _typecast_store_<DST_FMT, EN_32BIT_DEST>(sfpi::convert<sfpi::vSMag8>(value, sfpi::RoundMode::NearestEven));
         } else if constexpr (DST_FMT == DataFormat::UInt8) {
             _typecast_store_<DST_FMT, EN_32BIT_DEST>(sfpi::convert<sfpi::vUInt8>(value, sfpi::RoundMode::NearestEven));
@@ -215,7 +254,7 @@ inline void _calculate_typecast_arith_sfp_rows_() {
             _typecast_store_<DST_FMT, EN_32BIT_DEST>(int_value);
         }
     } else if constexpr (!src_float && dst_float) {
-        sfpi::vSMag int_value = _typecast_load_<sfpi::vSMag, SRC_FMT, EN_32BIT_DEST>();
+        sfpi::vSMag int_value = _typecast_load_src_<sfpi::vSMag, SRC_FMT, EN_32BIT_DEST, INT8_TWOS_COMPLEMENT>();
         sfpi::vFloat float_value = sfpi::convert<sfpi::vFloat>(int_value, sfpi::RoundMode::NearestEven);
         if constexpr (_typecast_is_fp16_<DST_FMT>()) {
             float_value = _typecast_narrow_to_fp16_<DST_FMT>(float_value);
@@ -224,12 +263,14 @@ inline void _calculate_typecast_arith_sfp_rows_() {
     } else {
         // 8-bit dst rounds-and-narrows; a 16-bit dst is narrowed by the store sfpmem mode.
         // int32_to_uint8 and the unsigned store drop the sign. Clamp first, as the float path ReLUs.
-        sfpi::vInt value = _typecast_load_<sfpi::vInt, SRC_FMT, EN_32BIT_DEST>();
+        sfpi::vInt value = _typecast_load_src_<sfpi::vInt, SRC_FMT, EN_32BIT_DEST, INT8_TWOS_COMPLEMENT>();
         if constexpr (_typecast_is_unsigned_int_<DST_FMT>() && !_typecast_is_unsigned_int_<SRC_FMT>()) {
             v_if(value < 0) { value = 0; }
             v_endif;
         }
-        if constexpr (_typecast_is_int8_<DST_FMT>()) {
+        if constexpr (dst_int8_twos) {
+            _typecast_store_int8_twos_complement_<EN_32BIT_DEST>(sfpi::as<sfpi::vSMag>(value));
+        } else if constexpr (_typecast_is_int8_<DST_FMT>()) {
             _typecast_store_<DST_FMT, EN_32BIT_DEST>(_typecast_narrow_to_int8_<DST_FMT>(value));
         } else {
             _typecast_store_<DST_FMT, EN_32BIT_DEST>(value);
@@ -250,10 +291,18 @@ inline void _calculate_typecast_arith_sfp_rows_() {
  * @tparam EN_32BIT_DEST: Set when Dest is in 32-bit mode. A bf16 source is then loaded as fp32, and a bf16
  *         result is stored as fp32 and an 8-bit result as a whole 32-bit word.
  * @tparam ITERATIONS: Number of SFPU passes (each covers SFP_ROWS rows) needed to span the tile.
+ * @tparam INT8_TWOS_COMPLEMENT: Read and write an Int8 endpoint as two's complement bytes held in a UInt8
+ *         circular buffer (the ttnn INT8 layout) instead of as sign-magnitude Int8 in an Int8 buffer. The
+ *         result saturates to [-128, 127]. Has no effect when neither endpoint is Int8.
  * @note Call @ref init_typecast first to program the ADDR_MOD_6 every path stores through,
  *       including the dedicated UInt16 → Float32 kernel.
  */
-template <DataFormat SRC_FMT, DataFormat DST_FMT, bool EN_32BIT_DEST, int ITERATIONS = SFPU_ITERATIONS>
+template <
+    DataFormat SRC_FMT,
+    DataFormat DST_FMT,
+    bool EN_32BIT_DEST,
+    int ITERATIONS = SFPU_ITERATIONS,
+    bool INT8_TWOS_COMPLEMENT = false>
 inline void calculate_typecast() {
     if constexpr (SRC_FMT == DataFormat::UInt16 && DST_FMT == DataFormat::Float32) {
         // UInt16 in a 32-bit Dest word: load the low 16 bits zero-extended and store fp32.
@@ -262,7 +311,7 @@ inline void calculate_typecast() {
     }
 #pragma GCC unroll 8
     for (int d = 0; d < ITERATIONS; d++) {
-        _calculate_typecast_arith_sfp_rows_<SRC_FMT, DST_FMT, EN_32BIT_DEST>();
+        _calculate_typecast_arith_sfp_rows_<SRC_FMT, DST_FMT, EN_32BIT_DEST, INT8_TWOS_COMPLEMENT>();
     }
 }
 

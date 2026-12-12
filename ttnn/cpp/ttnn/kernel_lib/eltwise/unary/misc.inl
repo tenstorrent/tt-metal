@@ -83,10 +83,12 @@ struct CopyDest : DestOnlyTag {
 #endif
 
 // Typecast — compile-time in/out dtype encoded as numeric IDs (uint32_t form expected by LLK).
-template <uint32_t InDF, uint32_t OutDF, Dst Slot>
-struct Typecast : UnaryOp<Typecast<InDF, OutDF, Slot>, Slot> {
+template <uint32_t InDF, uint32_t OutDF, Dst Slot, bool Int8TwosComplement>
+struct Typecast : UnaryOp<Typecast<InDF, OutDF, Slot, Int8TwosComplement>, Slot> {
     static ALWI void init() { typecast_tile_init<InDF, OutDF>(); }
-    static ALWI void exec_impl(uint32_t slot_offset) { typecast_tile<InDF, OutDF>(to_u32(Slot) + slot_offset); }
+    static ALWI void exec_impl(uint32_t slot_offset) {
+        typecast_tile<InDF, OutDF, DST_ACCUM_MODE, Int8TwosComplement>(to_u32(Slot) + slot_offset);
+    }
 };
 
 // Mask — bakes the fixed `mask_tile` LLK contract (mask lives at DataSlot+1) into

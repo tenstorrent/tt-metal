@@ -3017,6 +3017,40 @@ inline bool typecast_compare(tt::DataFormat out_fmt, const std::vector<float>& g
     return true;
 }
 
+// Int8 as the ttnn INT8 tensor layout: raw two's complement bytes, four per 32-bit word, in a buffer the
+// circular buffer declares as UInt8 (so the unpacker passes the byte through). -128 is representable.
+inline std::vector<uint32_t> pack_int8_twos_complement(const std::vector<float>& vals) {
+    std::vector<uint32_t> out((vals.size() + 3) / 4, 0);
+    for (size_t i = 0; i < vals.size(); ++i) {
+        const int32_t s = static_cast<int32_t>(std::lround(vals[i]));
+        TT_FATAL(s >= -128 && s <= 127, "Int8 stimulus {} is outside [-128, 127]", s);
+        out[i / 4] |= static_cast<uint32_t>(s & 0xff) << (8 * (i % 4));
+    }
+    return out;
+}
+
+inline std::vector<float> decode_int8_twos_complement(const std::vector<uint32_t>& bytes) {
+    std::vector<float> out(bytes.size() * 4);
+    for (size_t i = 0; i < out.size(); ++i) {
+        out[i] = static_cast<float>(static_cast<int8_t>((bytes[i / 4] >> (8 * (i % 4))) & 0xffu));
+    }
+    return out;
+}
+
+// Every value must equal its golden. The Int8 typecast goldens are whole numbers in [-128, 127] that Float16_b and
+// Float32 hold exactly, so no tolerance is needed for any output format.
+inline bool typecast_compare_exact(const std::vector<float>& got, const std::vector<float>& want) {
+    if (got.size() != want.size()) {
+        return false;
+    }
+    for (size_t i = 0; i < got.size(); ++i) {
+        if (got[i] != want[i]) {
+            return false;
+        }
+    }
+    return true;
+}
+
 }  // namespace unit_tests::sfpu_util
 
 namespace unit_tests::compute::sfpu {
@@ -4398,6 +4432,92 @@ bool run_sfpu_typecast(
     const auto dest = run_sfpu_pipeline(mesh_device, cfg, defines, packed_in);
     const auto got = sfpu_util::typecast_decode(out_fmt, dest);
     return sfpu_util::typecast_compare(out_fmt, got, golden);
+}
+
+/// Typecast between Int8 and `other_fmt` with Int8 in the ttnn INT8 layout: raw two's complement bytes in a UInt8
+/// circular buffer, typecast_tile<..., INT8_TWOS_COMPLEMENT = true>. Dest is 32-bit, as the ttnn typecast op sets it
+/// for every 8-bit integer endpoint. `int8_is_input` picks the direction.
+///
+/// The Int8 input covers all of [-128, 127]. The Int8 output covers values past the range on both sides, and
+/// the Float32 source covers halves, so the golden pins saturation to [-128, 127] and round-to-nearest-even.
+bool run_sfpu_typecast_int8_twos_complement(
+    distributed::MeshDevice& mesh_device, tt::DataFormat other_fmt, bool int8_is_input, size_t num_tiles) {
+    const size_t numel = num_tiles * tt::constants::TILE_HW;
+    const tt::DataFormat int8_fmt = tt::DataFormat::Int8;
+    const tt::DataFormat in_fmt = int8_is_input ? int8_fmt : other_fmt;
+    const tt::DataFormat out_fmt = int8_is_input ? other_fmt : int8_fmt;
+
+    // Stimulus: the edges first, then a deterministic sweep of the range the source can hold.
+    std::vector<float> edges;
+    float lo = -128.0f, hi = 127.0f;
+    if (int8_is_input) {
+        edges = {
+            -128.0f, -127.0f, -126.0f, -65.0f, -64.0f, -2.0f, -1.0f, 0.0f, 1.0f, 2.0f, 63.0f, 64.0f, 126.0f, 127.0f};
+    } else if (other_fmt == tt::DataFormat::UInt8) {
+        lo = 0.0f;
+        hi = 255.0f;
+        edges = {0.0f, 1.0f, 126.0f, 127.0f, 128.0f, 129.0f, 200.0f, 255.0f};
+    } else {
+        lo = -200.0f;
+        hi = 200.0f;
+        edges = {
+            -200.0f, -129.0f, -128.0f, -127.0f, -126.0f, -1.0f, 0.0f, 1.0f, 126.0f, 127.0f, 128.0f, 129.0f, 200.0f};
+        if (other_fmt == tt::DataFormat::Float32) {
+            // Exact halves: nearest-even ties inside the range and across both saturation edges.
+            for (const float v :
+                 {-129.5f, -128.5f, -127.5f, -2.5f, -1.5f, -0.5f, 0.5f, 1.5f, 2.5f, 126.5f, 127.5f, 128.5f}) {
+                edges.push_back(v);
+            }
+        }
+    }
+    std::vector<float> vals(numel);
+    const int span = static_cast<int>(hi - lo) + 1;
+    for (size_t i = 0; i < numel; ++i) {
+        vals[i] = i < edges.size() ? edges[i]
+                                   : lo + static_cast<float>((i * 37u + static_cast<size_t>(sfpu_test_seed)) % span);
+    }
+
+    const auto packed_in =
+        int8_is_input ? sfpu_util::pack_int8_twos_complement(vals) : sfpu_util::typecast_pack(in_fmt, vals);
+
+    std::vector<float> golden(numel);
+    for (size_t i = 0; i < numel; ++i) {
+        float v = std::nearbyint(vals[i]);  // round to nearest even
+        if (!int8_is_input) {
+            v = std::clamp(v, -128.0f, 127.0f);
+        } else if (other_fmt == tt::DataFormat::UInt8) {
+            v = std::max(v, 0.0f);
+        }
+        golden[i] = v;
+    }
+
+    const bool unpack_to_dest = in_fmt != tt::DataFormat::Float16_b;
+    std::map<std::string, std::string> defines;
+    defines["SFPU_UNARY_OP"] = "1";
+    defines["SFPU_OP_TYPECAST_INCLUDE"] = "1";
+    const std::string tmpl = "<static_cast<uint32_t>(DataFormat::" + sfpu_util::typecast_device_format_name(in_fmt) +
+                             "), static_cast<uint32_t>(DataFormat::" + sfpu_util::typecast_device_format_name(out_fmt) +
+                             ")";
+    defines["SFPU_OP_CHAIN_0"] = "typecast_tile_init" + tmpl + ">(); typecast_tile" + tmpl +
+                                 ", DST_ACCUM_MODE, /*INT8_TWOS_COMPLEMENT=*/true>(0);";
+
+    // The Int8 side is a UInt8 circular buffer.
+    const CoreRange core_range({0, 0}, {0, 0});
+    SfpuConfig cfg{
+        .num_tiles = num_tiles,
+        .l1_input_data_format = int8_is_input ? tt::DataFormat::UInt8 : in_fmt,
+        .l1_output_data_format = int8_is_input ? out_fmt : tt::DataFormat::UInt8,
+        .cores = CoreRangeSet({core_range}),
+        .approx_mode = false,
+        .unpack_to_dest = unpack_to_dest,
+        .en_32bit_dest = true,
+    };
+
+    const auto dest = run_sfpu_pipeline(mesh_device, cfg, defines, packed_in);
+    const auto got =
+        int8_is_input ? sfpu_util::typecast_decode(out_fmt, dest) : sfpu_util::decode_int8_twos_complement(dest);
+    // Every output is a whole number in [-128, 127], exactly representable in each format, so all compare exactly.
+    return sfpu_util::typecast_compare_exact(got, golden);
 }
 
 }  // namespace unit_tests::compute::sfpu
@@ -5968,6 +6088,38 @@ INSTANTIATE_TEST_SUITE_P(
     [](const testing::TestParamInfo<std::tuple<tt::DataFormat, tt::DataFormat>>& info) {
         return unit_tests::sfpu_util::typecast_device_format_name(std::get<0>(info.param)) + "_to_" +
                unit_tests::sfpu_util::typecast_device_format_name(std::get<1>(info.param));
+    });
+
+// Int8 in the ttnn INT8 layout (two's complement bytes in a UInt8 buffer) to and from one other format.
+// The bool is the direction: true casts Int8 -> other, false casts other -> Int8.
+class SingleCoreSingleMeshDeviceSfpuTypecastInt8TwosComplementFixture
+    : public LLKMeshDeviceFixture,
+      public testing::WithParamInterface<std::tuple<tt::DataFormat, bool>> {};
+
+TEST_P(SingleCoreSingleMeshDeviceSfpuTypecastInt8TwosComplementFixture, TensixSfpuTypecastInt8TwosComplement) {
+    const auto other_fmt = std::get<0>(GetParam());
+    const bool int8_is_input = std::get<1>(GetParam());
+
+    if (MetalContext::instance().get_cluster().arch() != ARCH::QUASAR) {
+        GTEST_SKIP() << "INT8_TWOS_COMPLEMENT is a Quasar typecast flag";
+    }
+
+    for (auto& device : this->devices_) {
+        EXPECT_TRUE(
+            unit_tests::compute::sfpu::run_sfpu_typecast_int8_twos_complement(*device, other_fmt, int8_is_input, 4));
+    }
+}
+
+INSTANTIATE_TEST_SUITE_P(
+    SingleCoreSfpuTypecastInt8TwosComplement,
+    SingleCoreSingleMeshDeviceSfpuTypecastInt8TwosComplementFixture,
+    ::testing::Combine(
+        ::testing::Values(
+            tt::DataFormat::Float16_b, tt::DataFormat::Float32, tt::DataFormat::Int32, tt::DataFormat::UInt8),
+        ::testing::Bool()),
+    [](const testing::TestParamInfo<std::tuple<tt::DataFormat, bool>>& info) {
+        const std::string other = unit_tests::sfpu_util::typecast_device_format_name(std::get<0>(info.param));
+        return std::get<1>(info.param) ? "Int8_to_" + other : other + "_to_Int8";
     });
 
 }  // namespace tt::tt_metal

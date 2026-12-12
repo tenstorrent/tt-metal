@@ -1031,6 +1031,13 @@ unit_tests_llk:
     env:
       TT_METAL_SLOW_DISPATCH_MODE: 1
 
+  # Typecast to and from Int8 as the ttnn INT8 layout (two's complement bytes in a UInt8 buffer).
+  - filter: "*TensixSfpuTypecastInt8TwosComplement*"
+    config: 1x3
+    back2back: true
+    env:
+      TT_METAL_SLOW_DISPATCH_MODE: 1
+
   # Tilize / untilize on LLKMeshDeviceFixture. Exact ids so the Quasar skips
   # (UnpackTilizeA_B, PackUntilizeDstTinyTile) and the Blackhole format
   # sweeps stay out. Quasar-only untilize cases are on LLKQuasarMeshDeviceSingleCardFixture.
