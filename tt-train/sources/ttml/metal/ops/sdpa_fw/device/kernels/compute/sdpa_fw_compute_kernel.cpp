@@ -52,7 +52,7 @@ constexpr uint32_t cb_value = tt::CBIndex::c_2;
 constexpr uint32_t cb_attn_mask = tt::CBIndex::c_3;
 constexpr uint32_t cb_intermediates = tt::CBIndex::c_4;
 constexpr uint32_t cb_reduction_scaler = tt::CBIndex::c_5;
-constexpr uint32_t cb_matmul_reduce = tt::CBIndex::c_6;  // isn't used right now, for debugging only
+constexpr uint32_t cb_matmul_reduce = tt::CBIndex::c_6;  // column of ones for the exp sum's row reduce
 constexpr uint32_t cb_attention_weights = tt::CBIndex::c_7;
 
 constexpr uint32_t cb_prev_max = tt::CBIndex::c_8;       // used to store previous max value
@@ -65,6 +65,8 @@ constexpr uint32_t cb_cur_mm_out = tt::CBIndex::c_14;    // used for holding cur
 
 constexpr uint32_t cb_output = tt::CBIndex::c_15;
 constexpr uint32_t cb_gate = tt::CBIndex::c_16;
+constexpr uint32_t cb_sum_reduce = tt::CBIndex::c_18;  // default-mode copy of the row's exp sum for its row reduce
+constexpr uint32_t cb_exact_scores = tt::CBIndex::c_17;  // SDPA_HIGH_PRECISION: FP32 copy of the masked scores
 
 /**
  * Process a single row of the SDPA computation.
@@ -165,6 +167,15 @@ FORCE_INLINE void process_single_row(uint32_t global_row_idx) {
         for (uint32_t n = 0; n < Sk_chunk_t; ++n) {
             pack_tile(n, cb_attention_weights);
         }
+#ifdef SDPA_HIGH_PRECISION
+        cb_reserve_back(cb_exact_scores, Sk_chunk_t);
+        pack_reconfig_data_format(cb_attention_weights, cb_exact_scores);
+        for (uint32_t n = 0; n < Sk_chunk_t; ++n) {
+            pack_tile(n, cb_exact_scores);
+        }
+        pack_reconfig_data_format(cb_exact_scores, cb_attention_weights);
+        cb_push_back(cb_exact_scores, Sk_chunk_t);
+#endif
         cb_push_back(cb_attention_weights, Sk_chunk_t);
         tile_regs_release();
 
@@ -173,6 +184,11 @@ FORCE_INLINE void process_single_row(uint32_t global_row_idx) {
             cb_wait_front(cb_attention_weights, Sk_chunk_t);
             cb_pop_front(cb_attention_weights, Sk_chunk_t);
             cb_reserve_back(cb_attention_weights, Sk_chunk_t);
+#ifdef SDPA_HIGH_PRECISION
+            cb_wait_front(cb_exact_scores, Sk_chunk_t);
+            cb_pop_front(cb_exact_scores, Sk_chunk_t);
+            cb_reserve_back(cb_exact_scores, Sk_chunk_t);
+#endif
 
             // Unpacker → mask CB (BF16); packer stays on cb_attention_weights (FP32).
             copy_init(cb_attn_mask);
@@ -188,11 +204,17 @@ FORCE_INLINE void process_single_row(uint32_t global_row_idx) {
                 // pack_tile<true> packs DST[0] to cb_attention_weights[n]; with l1_acc=1 the
                 // packer reads the existing FP32 score, adds the FP32 mask in DST, writes FP32.
                 pack_tile</* out_of_order */ true>(/* dst */ 0, cb_attention_weights, /* offset */ n);
+#ifdef SDPA_HIGH_PRECISION
+                pack_tile</* out_of_order */ true>(/* dst */ 0, cb_exact_scores, /* offset */ n);
+#endif
                 tile_regs_release();
             }
             pack_reconfig_l1_acc(0);
 
             cb_push_back(cb_attention_weights, Sk_chunk_t);
+#ifdef SDPA_HIGH_PRECISION
+            cb_push_back(cb_exact_scores, Sk_chunk_t);
+#endif
         }
 #else
         // USE_ATTN_MASK (provided mask) and no-mask — a per-`n` matmul_tiles path.
@@ -219,6 +241,11 @@ FORCE_INLINE void process_single_row(uint32_t global_row_idx) {
             tile_regs_wait();
             cb_reserve_back(cb_attention_weights, onetile);
             pack_tile(matmul_accum_reg, cb_attention_weights);
+#ifdef SDPA_HIGH_PRECISION
+            cb_reserve_back(cb_exact_scores, onetile);
+            pack_tile(matmul_accum_reg, cb_exact_scores);
+            cb_push_back(cb_exact_scores, onetile);
+#endif
             tile_regs_release();
             cb_push_back(cb_attention_weights, onetile);
         }
@@ -243,7 +270,7 @@ FORCE_INLINE void process_single_row(uint32_t global_row_idx) {
             /* do_eltwise_max */ k_chunk > 0);
 
         apply_exp_inplace_and_find_exp_sum<scaler_bits, scaler_bf16_bits, Sk_chunk_t>(
-            cb_attention_weights, alias_cb_cur_max, alias_cb_cur_sum_exp);
+            cb_attention_weights, cb_exact_scores, alias_cb_cur_max, alias_cb_cur_sum_exp);
 
         matmul_qk_by_v<Sk_chunk_t>(vWt, pv_block_size, cb_attention_weights, cb_value, alias_cb_cur_mm_out);
 
@@ -272,13 +299,13 @@ FORCE_INLINE void process_single_row(uint32_t global_row_idx) {
     // Finalize output
     cb_wait_front(alias_cb_prev_mm_out, vWt);
 
-    row_reduce_tile_inplace<cb_reduction_scaler, cb_matmul_reduce>(alias_cb_prev_sum_exp);
+    row_reduce_exp_sum_inplace<cb_matmul_reduce, cb_sum_reduce>(alias_cb_prev_sum_exp);
     cb_wait_front(alias_cb_prev_sum_exp, onetile);
 
 #ifdef RETURN_INTERMEDIATES
     // Compute lse = scale*max + log(sum_exp) in FP32 DST, pack to FP32 intermediates CB.
     // Max is unscaled; scale is applied here to produce correct LSE for backward pass.
-    compute_and_pack_lse(alias_cb_prev_sum_exp, alias_cb_prev_max, cb_intermediates, cb_matmul_reduce, scaler_bits);
+    compute_and_pack_lse(alias_cb_prev_sum_exp, alias_cb_prev_max, cb_intermediates, scaler_bits);
 #endif
 
     // recip(sum_exp) still needed for output normalization: O = mm_out * (1/sum_exp)
@@ -300,8 +327,10 @@ FORCE_INLINE void process_single_row(uint32_t global_row_idx) {
             copy_tile(alias_cb_prev_mm_out, tile_idx + block_idx, block_idx);
         }
 
-        // Load 1/sum_exp with column broadcast to DST[block_size]
-        init_unary_bcast_col(alias_cb_prev_sum_exp);
+        // Load 1/sum_exp with column broadcast to DST[block_size]. The sum CBs are UnpackToDestFp32, so unary_bcast
+        // reads them exactly (through DST, not SrcB); its own init matches that path.
+        reconfig_data_format(alias_cb_prev_sum_exp, alias_cb_prev_sum_exp);
+        unary_bcast_init<BroadcastType::COL>(alias_cb_prev_sum_exp);
         unary_bcast<BroadcastType::COL>(alias_cb_prev_sum_exp, 0, block_size);
 
         // SFPU multiply: DST[i] = mm_out[i] * (1/sum_exp)

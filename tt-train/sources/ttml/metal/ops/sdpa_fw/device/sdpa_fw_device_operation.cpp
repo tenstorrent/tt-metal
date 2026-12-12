@@ -11,6 +11,16 @@
 
 namespace ttml::metal::ops::sdpa_fw::device {
 
+namespace {
+
+// High-precision mode writes the output in FP32 for the backward's u = rowsum(dO * O), except with a gate: the gated
+// backward reuses the output's buffer for grad_gate, so it stays in the query's dtype.
+bool fp32_output(const operation_attributes_t& args) {
+    return args.high_precision && !args.has_gate;
+}
+
+}  // namespace
+
 void SDPAForwardDeviceOperation::validate_on_program_cache_miss(
     const operation_attributes_t& args, const tensor_args_t& tensor_args) {
     const auto& query = tensor_args.query;
@@ -157,7 +167,7 @@ void SDPAForwardDeviceOperation::validate_on_program_cache_miss(
             preallocated_output.value(),
             "Preallocated Output",
             tt::tt_metal::Layout::TILE,
-            tt::tt_metal::DataType::BFLOAT16);
+            fp32_output(args) ? tt::tt_metal::DataType::FLOAT32 : tt::tt_metal::DataType::BFLOAT16);
 
         const auto output_shape = preallocated_output->padded_shape();
         // Output shape (B, H, S, vE) - heads NOT fused, inner dim matches V
@@ -221,7 +231,9 @@ spec_return_value_t SDPAForwardDeviceOperation::compute_output_specs(
         output_specs.emplace_back(
             shape,
             tt::tt_metal::TensorLayout(
-                tensor_args.query.dtype(), tt::tt_metal::Layout::TILE, tensor_args.query.memory_config()));
+                fp32_output(args) ? tt::tt_metal::DataType::FLOAT32 : tensor_args.query.dtype(),
+                tt::tt_metal::Layout::TILE,
+                tensor_args.query.memory_config()));
     }
 
     if (args.return_intermediates) {
@@ -279,14 +291,16 @@ ttml::metal::ops::sdpa_fw::device::SDPAForwardDeviceOperation::tensor_return_val
     const bool return_intermediates,
     const std::optional<ttnn::Tensor>& preallocated_intermediate,
     const std::optional<ttnn::Tensor>& preallocated_output,
-    const std::optional<ttnn::Tensor>& gate) {
+    const std::optional<ttnn::Tensor>& gate,
+    const bool high_precision) {
     using OperationType = ttml::metal::ops::sdpa_fw::device::SDPAForwardDeviceOperation;
 
     auto operation_attributes = OperationType::operation_attributes_t{
         .return_intermediates = return_intermediates,
         .mask_type = mask_type,
         .dropout_probability = dropout_probability,
-        .has_gate = gate.has_value()};
+        .has_gate = gate.has_value(),
+        .high_precision = high_precision};
     auto tensor_args = OperationType::tensor_args_t{
         .query = query_tensor,
         .key = key_tensor,

@@ -55,9 +55,14 @@ void kernel_main() {
     constexpr uint32_t Ht = get_compile_time_arg_val(1);   // sequence length in tiles
     constexpr uint32_t vWt = get_compile_time_arg_val(2);  // V/dO width in tiles (grad_gate / gated dO rows)
 
-    // Generate helper tiles once at the start. The row-reduce tile is only consumed by the u reduction.
+    // Generate helper tiles once at the start. The row-reduce tile is only consumed by the u reduction (and, with
+    // SDPA_HIGH_PRECISION, by the dS row-sum correction, which only runs alongside it).
 #ifdef COMPUTE_U
+#ifdef SDPA_HIGH_PRECISION
+    generate_matmul_row_sum_all_columns_tile(cb_mat_mul_reduce);  // row sums in every column (exact read back)
+#else
     generate_matmul_row_reduce_tile(cb_mat_mul_reduce);  // tile for matmul row reduce
+#endif
 #endif
 
 #ifdef CAUSAL_MASK

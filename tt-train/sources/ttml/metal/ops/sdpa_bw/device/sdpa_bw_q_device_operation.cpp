@@ -55,7 +55,17 @@ void SDPABackwardQDeviceOperation::validate_on_program_cache_miss(
     // intermediates are.
     const DeviceTensorRequirements any_memory_layout{.memory_layout = std::nullopt};
     check_device_tensor(grad_output, "SDPABackwardQ", "grad_output", any_memory_layout);
-    check_device_tensor(tensor_args.attn_output, "SDPABackwardQ", "attn_output", any_memory_layout);
+    // In high-precision mode O may also be FP32 (the forward writes it so without a gate): its CB takes its dtype and
+    // the compute kernel then forms u from it on the SFPU.
+    check_device_tensor(
+        tensor_args.attn_output,
+        "SDPABackwardQ",
+        "attn_output",
+        {.dtypes = {tt::tt_metal::DataType::BFLOAT16, tt::tt_metal::DataType::FLOAT32}, .memory_layout = std::nullopt});
+    TT_FATAL(
+        tensor_args.attn_output.dtype() == tt::tt_metal::DataType::BFLOAT16 ||
+            (operation_attributes.high_precision && !tensor_args.gate.has_value()),
+        "SDPABackwardQ: an FP32 attn_output is supported only in high-precision mode without a gate");
     check_device_tensor(query, "SDPABackwardQ", "query", any_memory_layout);
     check_device_tensor(key, "SDPABackwardQ", "key", any_memory_layout);
     check_device_tensor(value, "SDPABackwardQ", "value", any_memory_layout);
@@ -225,6 +235,12 @@ void SDPABackwardQDeviceOperation::validate_on_program_cache_miss(
         operation_attributes.has_gate ||
             (!operation_attributes.outputs.grad_gate && !operation_attributes.outputs.gated_grad_output),
         "SDPABackwardQ: outputs.grad_gate and outputs.gated_grad_output require a gate tensor");
+    // In high-precision mode u is corrected at the end of the grad_Q K/V loop (dS row-sum correction), so the loop
+    // must run whenever u goes out.
+    TT_FATAL(
+        !operation_attributes.high_precision || !operation_attributes.outputs.u_scaler ||
+            operation_attributes.outputs.grad_query,
+        "SDPABackwardQ: in high-precision mode outputs.u_scaler requires outputs.grad_query");
     TT_FATAL(
         operation_attributes.outputs.grad_query || !tensor_args.preallocated_grad_query.has_value(),
         "SDPABackwardQ: preallocated_grad_query given but outputs.grad_query is false");
@@ -337,7 +353,8 @@ ttml::metal::ops::sdpa_bw::device::SDPABackwardQDeviceOperation::tensor_return_v
     const std::optional<ttnn::Tensor>& preallocated_grad_query,
     const std::optional<ttnn::Tensor>& preallocated_u_scaler,
     const std::optional<ttnn::Tensor>& gate,
-    const std::optional<ttnn::Tensor>& preallocated_grad_gate) {
+    const std::optional<ttnn::Tensor>& preallocated_grad_gate,
+    const bool high_precision) {
     using OperationType = ttml::metal::ops::sdpa_bw::device::SDPABackwardQDeviceOperation;
     using Outputs = ttml::metal::ops::sdpa_bw::device::q::SDPABackwardQOutputs;
 
@@ -352,7 +369,8 @@ ttml::metal::ops::sdpa_bw::device::SDPABackwardQDeviceOperation::tensor_return_v
             .grad_query = true,
             .u_scaler = true,
             .grad_gate = gate.has_value(),
-            .gated_grad_output = gate.has_value()})};
+            .gated_grad_output = gate.has_value()}),
+        .high_precision = high_precision};
 
     auto tensor_args = OperationType::tensor_args_t{
         .grad_output = grad_output,

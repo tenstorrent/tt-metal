@@ -6,11 +6,14 @@
 #include <sys/types.h>
 
 #include <algorithm>
+#include <array>
 #include <cassert>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <cstdio>
 #include <stdexcept>
+#include <utility>
 #include <tt-metalium/data_formats/bfloat16.hpp>
 #include <tt-metalium/workload/legacy/host_api.hpp>
 #include <ttnn/operations/reduction/generic/generic_reductions.hpp>
@@ -216,8 +219,9 @@ std::pair<xt::xarray<float>, xt::xarray<float>> sdpa_grouped_naive_with_intermed
     xt::xarray<float> Out = xt::xarray<float>::from_shape({B, std::size_t(1), S, qD});
     std::fill(Out.begin(), Out.end(), 0.0F);
 
-    // Intermediates: (B, q_heads, S, 1) - logsumexp per head per sequence position
-    xt::xarray<float> Intermediates = xt::xarray<float>::from_shape({B, q_heads, S, std::size_t(1)});
+    // Intermediates: (B, q_heads, S, 32) - logsumexp replicated across all 32 columns
+    constexpr std::size_t kIntermediateWidth = 32U;
+    xt::xarray<float> Intermediates = xt::xarray<float>::from_shape({B, q_heads, S, kIntermediateWidth});
     std::fill(Intermediates.begin(), Intermediates.end(), 0.0F);
 
     auto group_of_head = [&](std::size_t h) -> std::size_t {
@@ -253,8 +257,11 @@ std::pair<xt::xarray<float>, xt::xarray<float>> sdpa_grouped_naive_with_intermed
                 for (std::size_t j = 0; j < S; ++j) denom += std::exp(scores_row[j] - rmax);
                 denom = std::max(denom, 1e-20F);
 
-                // Store intermediate: logsumexp = max + log(sum_exp)
-                Intermediates(b, h, i, 0) = rmax + std::log(denom);
+                // Store intermediate: logsumexp = max + log(sum_exp) replicated across all 32 columns
+                const float lse_val = rmax + std::log(denom);
+                for (std::size_t col = 0; col < 32U; ++col) {
+                    Intermediates(b, h, i, col) = lse_val;
+                }
 
                 // out_i[h] = sum_j softmax_ij * V[j]
                 for (std::size_t t = 0; t < Dh; ++t) {
@@ -289,7 +296,7 @@ std::pair<xt::xarray<float>, xt::xarray<float>> sdpa_split_heads_naive_with_inte
     xt::xarray<float> Out = xt::xarray<float>::from_shape({B, q_heads, S, Dh_v});
     std::fill(Out.begin(), Out.end(), 0.0F);
 
-    // Intermediates: (B, q_heads, S, 32) - logsumexp at col 0, rest zero-padded
+    // Intermediates: (B, q_heads, S, 32) - logsumexp replicated across all 32 columns
     constexpr std::size_t kIntermediateWidth = 32U;
     xt::xarray<float> Intermediates = xt::xarray<float>::from_shape({B, q_heads, S, kIntermediateWidth});
     std::fill(Intermediates.begin(), Intermediates.end(), 0.0F);
@@ -325,8 +332,11 @@ std::pair<xt::xarray<float>, xt::xarray<float>> sdpa_split_heads_naive_with_inte
                 for (std::size_t j = 0; j < S; ++j) denom += std::exp(scores_row[j] - rmax);
                 denom = std::max(denom, 1e-20F);
 
-                // Store intermediate: logsumexp = max + log(sum_exp)
-                Intermediates(b, h, i, 0) = rmax + std::log(denom);
+                // Store intermediate: logsumexp = max + log(sum_exp) replicated across all 32 columns
+                const float lse_val = rmax + std::log(denom);
+                for (std::size_t col = 0; col < 32U; ++col) {
+                    Intermediates(b, h, i, col) = lse_val;
+                }
 
                 // out_i[h] = sum_j softmax_ij * V[j] - store in SPLIT format (B, H, S, Dh_v)
                 for (std::size_t t = 0; t < Dh_v; ++t) {
@@ -463,11 +473,9 @@ std::vector<ttnn::Tensor> composite_sdpa_fw(
     auto sum_exp = ttnn::sum(exp_qk_scaled, /* dim */ 3, /* keepdim */ true);
 
     // Build intermediates tensor with shape (B, H, S, 32)
-    // Format: logsumexp = max + log(sum_exp) at col 0, rest zero-padded
-    auto* device = query.device();
+    // Format: logsumexp = max + log(sum_exp) replicated across all 32 columns
     auto lse = ttnn::add(max_value, ttnn::log(sum_exp));  // (B, H, S, 1)
-    auto padded_zeros = core::zeros(ttnn::Shape{batch_num, heads, seq_len, 31U}, device, lse.dtype());
-    auto intermediates = ttnn::concat(std::vector<ttnn::Tensor>{lse, padded_zeros}, 3);
+    auto intermediates = ttnn::repeat(lse, ttnn::Shape{1U, 1U, 1U, 32U});
 
     auto attention_weights = ttml::metal::softmax(qk_scaled, /* axis */ 3);
 
@@ -1511,4 +1519,102 @@ TEST_F(SDPAForwardTest, ProgramCacheHit_ArbitraryMask) {
         64U,
         ttml::metal::AttentionMaskType::Arbitrary,
         "arbitrary mask");
+}
+
+// =============================================================================
+// Long rows: the online softmax state against an fp64 reference.
+// =============================================================================
+
+namespace {
+
+// Unmasked single-head attention in double, row by row: out (S, D) as float, lse (S) as double.
+std::pair<xt::xarray<float>, std::vector<double>> sdpa_single_head_fp64(
+    const xt::xarray<float>& q, const xt::xarray<float>& k, const xt::xarray<float>& v) {
+    const std::size_t S = q.shape()[2], D = q.shape()[3], Dv = v.shape()[3];
+    const std::vector<double> qd(q.begin(), q.end()), kd(k.begin(), k.end()), vd(v.begin(), v.end());
+    const double scale = 1.0 / std::sqrt(static_cast<double>(D));
+    xt::xarray<float> out = xt::zeros<float>({1UL, 1UL, S, Dv});
+    std::vector<double> lse(S);
+    std::vector<double> scores(S), acc(Dv);
+    for (std::size_t i = 0; i < S; ++i) {
+        double row_max = -INFINITY;
+        for (std::size_t j = 0; j < S; ++j) {
+            double dot = 0.0;
+            for (std::size_t t = 0; t < D; ++t) {
+                dot += qd[i * D + t] * kd[j * D + t];
+            }
+            scores[j] = dot * scale;
+            row_max = std::max(row_max, scores[j]);
+        }
+        double sum = 0.0;
+        std::fill(acc.begin(), acc.end(), 0.0);
+        for (std::size_t j = 0; j < S; ++j) {
+            const double p = std::exp(scores[j] - row_max);
+            sum += p;
+            for (std::size_t t = 0; t < Dv; ++t) {
+                acc[t] += p * vd[j * Dv + t];
+            }
+        }
+        lse[i] = row_max + std::log(sum);
+        for (std::size_t t = 0; t < Dv; ++t) {
+            out(0, 0, i, t) = static_cast<float>(acc[t] / sum);
+        }
+    }
+    return {out, lse};
+}
+
+}  // namespace
+
+TEST_F(SDPAForwardTest, NIGHTLY_SDPAForwardTest_LongRows_Fp64Reference) {
+    // O and the LSE against an fp64 reference on unmasked rows of 16 and 64 K/V steps (4 key tiles per step at
+    // D=128). The rescale factor alpha = exp(scale * (prev_max - cur_max)) multiplies the running sum and the output
+    // accumulator once per step and is exactly exp(0) whenever the row max does not move: with the fast exp it came out
+    // about 1.0017 there, so O and the LSE drifted upward linearly in the step count
+    // (https://github.com/tenstorrent/tt-metal/issues/64302). Also checks the LSE fills every column of its tile.
+    SKIP_FOR_LLK_ASSERTS("Skip due to too large code size when assert is enabled.");
+    using namespace ttml;
+    constexpr std::size_t D = 128U;
+    // On Blackhole the kernel measures |mean O / O_ref - 1| <= 5e-5 and |LSE - LSE_ref| <= 1.6e-3 at both lengths. A
+    // fast-exp rescale factor gives 5.8e-3 / 9.1e-3 at S=2048 and 2.4e-2 / 4.2e-2 at S=8192, which these bounds reject.
+    constexpr double kMeanRatioTol = 1e-3;
+    constexpr double kLseAbsTol = 5e-3;
+    for (const std::size_t S : {2048U, 8192U}) {
+        const std::array<std::size_t, 4> shape{1U, 1U, S, D};
+        const xt::xarray<float> q = round_to_bf16(test_utils::make_uniform_xarray<float>(shape, -1.0F, 1.0F, 11U));
+        const xt::xarray<float> k = round_to_bf16(test_utils::make_uniform_xarray<float>(shape, -1.0F, 1.0F, 12U));
+        const xt::xarray<float> v = round_to_bf16(test_utils::make_uniform_xarray<float>(shape, 0.0F, 1.0F, 13U));
+        const auto [out_ref, lse_ref] = sdpa_single_head_fp64(q, k, v);
+        auto* device = &autograd::ctx().get_device();
+        auto result = metal::sdpa_fw(
+            core::from_xtensor(q, device),
+            core::from_xtensor(k, device),
+            core::from_xtensor(v, device),
+            metal::AttentionMaskType::None,
+            std::nullopt,
+            0.0F,
+            /*return_intermediates=*/true);
+        const xt::xarray<float> out = core::to_xtensor(result[0].value());
+        const xt::xarray<float> interm = core::to_xtensor(result[1].value());
+        // std::max below keeps its first argument against a NaN, so finiteness is checked on its own.
+        ASSERT_TRUE(xt::all(xt::isfinite(interm))) << "non-finite LSE at S=" << S;
+        // The sum error is a scale error on every element of a row, so the mean ratio to the reference shows it where
+        // an elementwise or L2 check would mix it with the bf16 rounding of the output.
+        double ratio_sum = 0.0, lse_diff_max = 0.0;
+        std::size_t lse_column_mismatches = 0U;
+        for (std::size_t i = 0; i < S; ++i) {
+            lse_diff_max = std::max(lse_diff_max, std::abs(static_cast<double>(interm(0, 0, i, 0)) - lse_ref[i]));
+            for (std::size_t c = 1; c < interm.shape()[3]; ++c) {
+                lse_column_mismatches += interm(0, 0, i, c) != interm(0, 0, i, 0) ? 1U : 0U;
+            }
+            for (std::size_t t = 0; t < D; ++t) {
+                ratio_sum += static_cast<double>(out(0, 0, i, t)) / out_ref(0, 0, i, t);
+            }
+        }
+        const double mean_ratio = ratio_sum / static_cast<double>(S * D);
+        std::printf("LongRows S=%zu: mean O/O_ref - 1 = %.6g, max |LSE - LSE_ref| = %.6g\n", S, mean_ratio - 1.0,
+                    lse_diff_max);
+        EXPECT_NEAR(mean_ratio, 1.0, kMeanRatioTol) << "mean O / O_ref at S=" << S;
+        EXPECT_LT(lse_diff_max, kLseAbsTol) << "max |LSE - LSE_ref| at S=" << S;
+        EXPECT_EQ(lse_column_mismatches, 0U) << "LSE columns 1..31 differ from column 0 at S=" << S;
+    }
 }

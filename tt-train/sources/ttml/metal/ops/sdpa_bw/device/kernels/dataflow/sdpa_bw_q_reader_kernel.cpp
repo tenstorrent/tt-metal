@@ -81,7 +81,9 @@ void kernel_main() {
 
     // Create TensorAccessor generators for inputs
     const auto grad_output_addr_generator = TensorAccessor(grad_output_args, grad_output_addr, tile_bytes);
-    const auto attn_output_addr_generator = TensorAccessor(attn_output_args, attn_output_addr, tile_bytes);
+    // FP32 O with high_precision. cb_attn_output only exists when Y is read.
+    const uint32_t attn_output_tile_bytes = read_attn_output ? get_tile_size(cb_attn_output) : tile_bytes;
+    const auto attn_output_addr_generator = TensorAccessor(attn_output_args, attn_output_addr, attn_output_tile_bytes);
     const auto query_addr_generator = TensorAccessor(query_args, query_addr, tile_bytes);
     const auto key_addr_generator = TensorAccessor(key_args, key_addr, tile_bytes);
     const auto value_addr_generator = TensorAccessor(value_args, value_addr, tile_bytes);
@@ -105,7 +107,7 @@ void kernel_main() {
 
     auto read_row = [&](const uint32_t global_row_idx) {
         const uint32_t vo_start_idx = global_row_idx * vWt;
-        read_tiles_by_row(cb_attn_output, attn_output_addr_generator, vo_start_idx, vWt, tile_bytes, vWt);
+        read_tiles_by_row(cb_attn_output, attn_output_addr_generator, vo_start_idx, vWt, attn_output_tile_bytes, vWt);
         read_tiles_by_row(cb_grad_output, grad_output_addr_generator, vo_start_idx, vWt, tile_bytes, vWt);
 
         const uint32_t q_start_idx = global_row_idx * qWt;
@@ -162,7 +164,8 @@ void kernel_main() {
         // Read attn_output and grad_output rows (V-dim width)
         const uint32_t vo_start_idx = global_row_idx * vWt;
         if constexpr (read_attn_output) {
-            read_tiles_by_row(cb_attn_output, attn_output_addr_generator, vo_start_idx, vWt, tile_bytes, vWt);
+            read_tiles_by_row(
+                cb_attn_output, attn_output_addr_generator, vo_start_idx, vWt, attn_output_tile_bytes, vWt);
         }
         read_tiles_by_row(cb_grad_output, grad_output_addr_generator, vo_start_idx, vWt, tile_bytes, vWt);
 

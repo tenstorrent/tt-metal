@@ -71,6 +71,7 @@ const std::string kCausalMaskDefKey = "CAUSAL_MASK";
 const std::string kBalancedParallelismDefKey = "BALANCED_PARALLELISM";
 const std::string kComputeGradKeyDefKey = "COMPUTE_GRAD_KEY";
 const std::string kComputeGradValueDefKey = "COMPUTE_GRAD_VALUE";
+const std::string kHighPrecisionDefKey = "SDPA_HIGH_PRECISION";
 
 /**
  * Calculate work-balanced pair distribution for causal SDPA backward KV.
@@ -369,6 +370,9 @@ tt::tt_metal::ProgramDescriptor SDPABackwardKVProgramFactory::create_descriptor(
     std::map<std::string, std::string> compute_defines;
 
     // Common defines for all kernels
+    if (args.high_precision) {
+        compute_defines[kHighPrecisionDefKey] = "1";
+    }
     compute_defines["REDUCE_OP"] = "PoolType::SUM";
     compute_defines["REDUCE_DIM"] = "ReduceDim::REDUCE_ROW";
 
@@ -446,7 +450,7 @@ tt::tt_metal::ProgramDescriptor SDPABackwardKVProgramFactory::create_descriptor(
     // 4) Create compute kernels
     // -------------------------------------------------------------------------
 
-    auto create_unpack_to_dest_mode = []() {
+    auto create_unpack_to_dest_mode = [high_precision = args.high_precision]() {
         std::vector<tt::tt_metal::UnpackToDestMode> mode(NUM_CIRCULAR_BUFFERS, tt::tt_metal::UnpackToDestMode::Default);
         mode[tt::CBIndex::c_8] = tt::tt_metal::UnpackToDestMode::UnpackToDestFp32;  // kGradValueAccumCbIndex
         mode[tt::CBIndex::c_9] = tt::tt_metal::UnpackToDestMode::UnpackToDestFp32;  // kGradKeyAccumCbIndex
@@ -456,6 +460,14 @@ tt::tt_metal::ProgramDescriptor SDPABackwardKVProgramFactory::create_descriptor(
         // by in-DST transpose_dest and packed directly to c_13/c_12, which stay Default —
         // they feed matmul Src registers, where Float32 unpack is not supported.
         mode[tt::CBIndex::c_10] = tt::tt_metal::UnpackToDestMode::UnpackToDestFp32;  // kAttentionWeightsCbIndex
+        if (!high_precision) {
+            return mode;
+        }
+        // The forward lse (in every column): apply_softmax_statistics_on_dst copies it at full FP32.
+        mode[kIntermediatesCbIndex] = tt::tt_metal::UnpackToDestMode::UnpackToDestFp32;
+        // dP and u (u in every column), read only by compute_grad_scores_and_transposes (load_dp_minus_u_fp32).
+        mode[tt::CBIndex::c_11] = tt::tt_metal::UnpackToDestMode::UnpackToDestFp32;  // grad attention weights (dP)
+        mode[tt::CBIndex::c_14] = tt::tt_metal::UnpackToDestMode::UnpackToDestFp32;  // u_scalar_row
         return mode;
     };
 
