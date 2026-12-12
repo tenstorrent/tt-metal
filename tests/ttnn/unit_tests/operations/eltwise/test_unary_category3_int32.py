@@ -312,6 +312,12 @@ SCALAR_CHAINS = {
     "mul_int_min": ([U(T.MUL_UNARY_SFPU, float(INT32_MIN))], lambda x: x * INT32_MIN),
     "add_mul": ([U(T.ADD_UNARY_SFPU, -5.0), U(T.MUL_UNARY_SFPU, -7.0)], lambda x: (x - 5) * -7),
     "mul_sub": ([U(T.MUL_UNARY_SFPU, 65537.0), U(T.SUB_UNARY_SFPU, 2.0**30)], lambda x: x * 65537 - 2**30),
+    # Scalars float32 can't hold: EltwiseUnaryWithParam and the (op, int) tuple keep them exact (#68863).
+    "mul_exact": ([ttnn.EltwiseUnaryWithParam(T.MUL_UNARY_SFPU, 123456789)], lambda x: x * 123456789),
+    "add_mul_exact_tuple": (
+        [(T.ADD_UNARY_SFPU, 2**30 + 1), (T.MUL_UNARY_SFPU, -16777217)],
+        lambda x: (x + 2**30 + 1) * -16777217,
+    ),
 }
 
 

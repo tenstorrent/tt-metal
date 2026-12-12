@@ -89,17 +89,32 @@ void py_module(nb::module_& mod) {
         .def(
             "__init__",
             [](EltwiseUnaryWithParam* t, std::pair<UnaryOpType, int32_t> arg) {
-                new (t) EltwiseUnaryWithParam{arg.first, static_cast<float>(arg.second)};
+                new (t) EltwiseUnaryWithParam{arg.first, arg.second};
             })
         .def(
             "__init__",
             [](EltwiseUnaryWithParam* t, std::pair<UnaryOpType, uint32_t> arg) {
-                new (t) EltwiseUnaryWithParam{arg.first, static_cast<float>(arg.second)};
+                new (t) EltwiseUnaryWithParam{arg.first, arg.second};
             })
-        //.def(nb::init<>([](std::pair<UnaryOpType, float> arg) { return EltwiseUnaryWithParam{arg.first, arg.second};
-        //})) .def(nb::init<>([](std::pair<UnaryOpType, int> arg) { return EltwiseUnaryWithParam{arg.first, arg.second};
-        //}))
-        .def_prop_ro("op_type", &EltwiseUnaryWithParam::type);
+        .def_prop_ro("op_type", &EltwiseUnaryWithParam::type)
+        .def_prop_ro(
+            "params",
+            [](const EltwiseUnaryWithParam& param) {
+                return std::visit(
+                    [](auto params) { return nb::cast(std::vector(params.begin(), params.end())); },
+                    param.get_params());
+            })
+        .def("__repr__", [](const EltwiseUnaryWithParam& param) {
+            return std::visit(
+                [&](auto params) {
+                    if (params.empty()) {
+                        return fmt::format("EltwiseUnaryWithParam(op_type={})", param.type());
+                    }
+                    return fmt::format(
+                        "EltwiseUnaryWithParam(op_type={}, params=[{}])", param.type(), fmt::join(params, ", "));
+                },
+                param.get_params());
+        });
 
     // Allow implicit construction of EltwiseUnaryWithParam object without user explicitly creating it
     // Can take in just the op type, or sequence container of op type and param value
