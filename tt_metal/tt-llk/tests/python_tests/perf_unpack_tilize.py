@@ -13,6 +13,7 @@ from test_unpack_tilize import (
     unpack_tilize,
     unpack_tilize_float_dest_acc,
     unpack_tilize_input_dimensions,
+    unpack_tilize_one_row_tiny_tile_dimensions,
 )
 
 _PERF_RUN_TYPES = [
@@ -35,7 +36,8 @@ PERF_LOOP_FACTOR = 256
     ),
     dest_acc=unpack_tilize_float_dest_acc,
     input_dimensions=unpack_tilize_input_dimensions(8, 8),
-    tile_dimensions=UNPACK_TILIZE_TILE_DIMENSIONS,
+    # Documented subset: the 8x32 tiny tile only at one tile row.
+    tile_dimensions=unpack_tilize_one_row_tiny_tile_dimensions,
     run_types=[_PERF_RUN_TYPES],
     loop_factor=[PERF_LOOP_FACTOR],
     is_perf=[True],
