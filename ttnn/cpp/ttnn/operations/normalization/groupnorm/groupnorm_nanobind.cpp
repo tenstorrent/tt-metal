@@ -50,6 +50,10 @@ std::variant<ttnn::Tensor, std::vector<ttnn::Tensor>> group_norm_nanobind_wrappe
     std::optional<ttnn::Tensor> mean,
     std::optional<ttnn::Tensor> rstd,
     bool return_mean_rstd) {
+    if (!inplace.has_value()) {
+        inplace = input_tensor.layout() != Layout::TILE &&
+                  output_layout.value_or(input_tensor.layout()) == input_tensor.layout();
+    }
     if (return_mean_rstd) {
         // Checked here because the op's own checks run after these allocations.
         TT_FATAL(input_tensor.logical_shape().rank() == 4, "group_norm: input tensor must have rank 4");
@@ -134,7 +138,7 @@ void bind_normalization_group_norm_operation(nb::module_& mod) {
                 memory_config (ttnn.MemoryConfig, optional): Memory configuration for the operation. Defaults to `None`.
                 dtype (ttnn.DataType, optional): Output data type. When provided, it must equal the :attr:`input_tensor` dtype; a mismatch is rejected. Defaults to `None` (output dtype matches the input).
                 core_grid (CoreGrid, optional): Defaults to `None`.
-                inplace (bool, optional): Defaults to `True`.
+                inplace (bool, optional): Defaults to `True` for a ROW_MAJOR :attr:`input_tensor` whose output layout is unchanged, and `False` otherwise.
                 output_layout (ttnn.Layout, optional): Defaults to `None`.
                 num_out_blocks (int, optional): For non-sharded (interleaved) inputs, splits the per-core output height (``block_h``, in tiles) into ``num_out_blocks`` chunks so each iteration uses less SRAM, at the cost of performance. Ignored for sharded inputs. Should only be set if needed to relieve SRAM pressure. Accepted explicit values are ``-1`` (use the built-in auto-heuristic) or a chunk count in range ``[1, block_h]``. Defaults to `None`, whose meaning depends on :attr:`core_grid` (non-sharded inputs only): when :attr:`core_grid` is also `None` (auto-selected), ``num_out_blocks`` is determined automatically using the same auto-heuristic as ``-1``, and passing an explicit ``num_out_blocks`` in that case is rejected. When :attr:`core_grid` is provided and ``num_out_blocks`` is `None` (default), ``num_out_blocks`` defaults to ``1`` (no chunking).
                 compute_kernel_config (ttnn.DeviceComputeKernelConfig, optional): Compute kernel configuration for the op. Defaults to `None`.
@@ -218,7 +222,7 @@ void bind_normalization_group_norm_operation(nb::module_& mod) {
         nb::arg("memory_config") = nb::none(),
         nb::arg("dtype") = nb::none(),
         nb::arg("core_grid") = nb::none(),
-        nb::arg("inplace") = true,
+        nb::arg("inplace") = nb::none(),
         nb::arg("output_layout") = nb::none(),
         nb::arg("num_out_blocks") = nb::none(),
         nb::arg("compute_kernel_config") = nb::none(),
