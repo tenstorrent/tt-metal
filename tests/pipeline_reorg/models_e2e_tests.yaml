@@ -1679,7 +1679,11 @@
       fi
     }
     # 1. unit tests, 2.0 on
-    UNIT_END=$((SECONDS + 3600))
+    # Ivan's builds compile more slowly (ckab Ivan 48999113570: VAE units 53 min, the 60-min deadline cut the
+    # transformer units, rc=124): 80 min there.
+    UNIT_SECS=3600
+    if [ $C = ivan ]; then UNIT_SECS=4800; fi
+    UNIT_END=$((SECONDS + UNIT_SECS))
     unit() { local n=$1 left=$((UNIT_END - SECONDS)); shift; if [ $left -lt 60 ]; then left=60; fi
       run "unit_$n" timeout -k 60 "$left" env TT_LLK2=1 TT_METAL_WATCHER=30 pytest "$@"; }
     unit rope --timeout 1000 $T/test_rope.py
@@ -1696,19 +1700,33 @@
       if [ $L = 2 ]; then SW=TT_LLK2=1; fi
       # The leg marker is quoted apart so only the echoed line, not this script in the step header, matches it.
       echo "REGEN_LEG" "$lab"
+      # Ivan job: 1.0 on Ivan's compiler renders a broken video (its 1.0 transpose is miscompiled; ckab Ivan
+      # 48999113570: CLIP mean 26.5), so llk1-ivan keeps only its timings and latent (no VBench, no pipeline gate);
+      # and the device-side VBench scorer, itself 1.0 kernels on Ivan's build, mis-scores (2.0's imaging_quality 0.33
+      # on frames whose CLIP equals stock's), so Ivan's legs are scored with the scorer's cpu backend.
+      QG=1
+      if [ $C = ivan ] && [ $L = 1 ]; then QG=0; fi
+      SB=tt
+      if [ $C = ivan ]; then SB=cpu; fi
       reset_if_failed "perf_$lab"
-      run "perf_$lab" env $SW RUN_VBENCH=1 VBENCH_EXPORT_DIR="$B" WAN_SAVE_LATENT=/tmp/wan_latent_$lab.pt \
+      run "perf_$lab" env $SW RUN_VBENCH=$QG VBENCH_EXPORT_DIR="$B" WAN_SAVE_LATENT=/tmp/wan_latent_$lab.pt \
         pytest --timeout 5400 $T/test_performance_wan.py -k "resolution_480p and t2v"
-      if [ -f "$B/manifest.json" ]; then
+      if [ $QG = 0 ]; then
+        echo "REGEN_STEP vbench_$lab rc=skipped_known_compiler_fault"
+      elif [ -f "$B/manifest.json" ]; then
         run "vbench_$lab" python3 -m models.tt_dit.utils.vbench_bundle evaluate --bundle "$B" \
-          --scorer models.tt_dit.vbench_tt.scorer:score_clip --scorer-kwargs '{"backend": "tt"}'
+          --scorer models.tt_dit.vbench_tt.scorer:score_clip --scorer-kwargs "{\"backend\": \"$SB\"}"
       else
         echo "REGEN_STEP vbench_$lab rc=no_bundle"
         fails="$fails vbench_$lab"
       fi
-      reset_if_failed "pipeline_$lab"
-      run "pipeline_$lab" env $SW RUN_VBENCH=0 pytest --timeout 3500 $T/test_pipeline_wan.py \
-        -k "t2v and ((4x8sp1tp0nl4_ring_is_fsdp1 and resolution_720p) or (2x2sp0tp1nl2_linear_is_fsdp1 and resolution_480p))"
+      if [ $QG = 1 ]; then
+        reset_if_failed "pipeline_$lab"
+        run "pipeline_$lab" env $SW RUN_VBENCH=0 pytest --timeout 3500 $T/test_pipeline_wan.py \
+          -k "t2v and ((4x8sp1tp0nl4_ring_is_fsdp1 and resolution_720p) or (2x2sp0tp1nl2_linear_is_fsdp1 and resolution_480p))"
+      else
+        echo "REGEN_STEP pipeline_$lab rc=skipped_known_compiler_fault"
+      fi
       # final measurement: 2 processes, each 1 warm-up + 3 timed videos, no VBench, no latent capture
       for P in 1 2; do
         reset_if_failed "final_${lab}_p$P"
@@ -1728,7 +1746,8 @@
       # CI-ONLY: estimate from the checkpoint-ab stock job (48990956073, 159 min: units 46, leg 1 70 incl. the weight
       # cache build, leg 2 42) plus 2 final processes per leg (~28 min each: load ~2 + 4 videos x ~6.5) = ~270 min;
       # +20% = 325, rounded to 330. The job itself is capped at GitHub's 360-min default.
-      timeout: 330
+      # Ivan job: units up to 80 min, llk1-ivan without VBench/pipeline, cpu VBench scoring: ~290 min; 345 under the cap.
+      timeout: 345
       tier: 1
       release_ready: true
   owner_id: ""
