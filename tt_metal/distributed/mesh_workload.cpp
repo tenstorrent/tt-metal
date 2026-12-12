@@ -6,6 +6,7 @@
 #include <tt-metalium/experimental/allocation_context.hpp>
 #include <tt-metalium/experimental/mesh_workload_runtime_args.hpp>
 #include <tt-metalium/experimental/program_preparation.hpp>
+#include <fmt/ranges.h>
 #include <tt_stl/fmt.hpp>
 #include <tt-metalium/execution/mesh_command_queue.hpp>
 #include <tt-metalium/workload/mesh_workload.hpp>
@@ -23,6 +24,7 @@
 #include <iterator>
 #include <memory>
 #include <optional>
+#include <string>
 #include <unordered_map>
 #include <unordered_set>
 #include <utility>
@@ -123,6 +125,8 @@ void MeshWorkloadImpl::set_finalized(uint32_t max_program_kernels_sizeB, int mes
         }
     }
     finalized_metadata_ = std::move(metadata);
+    // Drop sub-device lookups made before the programs were final.
+    sub_device_ids_by_mesh_and_manager_.clear();
 }
 
 void MeshWorkloadImpl::add_program(const MeshCoordinateRange& device_range, Program&& program) {
@@ -880,6 +884,8 @@ std::shared_ptr<MeshBuffer> MeshWorkloadImpl::prepare_for_command_list(MeshComma
 
     compile(mesh_device);
     check_circular_buffers_bound();
+    // Before any binaries are written, as when enqueued.
+    check_single_sub_device(mesh_device);
 
     const ProgramBinaryStatus binary_status = get_program_binary_status(mesh_device->id());
     TT_FATAL(
@@ -983,15 +989,43 @@ const std::vector<uint64_t>& MeshWorkloadImpl::get_cross_node_program_ids() {
 
 const std::unordered_set<SubDeviceId>& MeshWorkloadImpl::determine_sub_device_ids(MeshDevice* mesh_device) {
     auto& sub_device_ids_by_manager = sub_device_ids_by_mesh_and_manager_[mesh_device->id()];
-    auto [entry, inserted] = sub_device_ids_by_manager.try_emplace(*mesh_device->get_active_sub_device_manager_id());
-    auto& sub_device_ids = entry->second;
-    if (inserted) {
-        for (auto& [device_range, program] : programs_) {
-            auto sub_devices_for_program = program.impl().determine_sub_device_ids(mesh_device);
-            sub_device_ids.insert(sub_devices_for_program.begin(), sub_devices_for_program.end());
+    const auto manager_id = *mesh_device->get_active_sub_device_manager_id();
+    // Programs and kernels can still be added until the workload is finalized, so only then is the cache used.
+    if (is_finalized()) {
+        if (const auto found = sub_device_ids_by_manager.find(manager_id); found != sub_device_ids_by_manager.end()) {
+            return found->second;
         }
     }
-    return sub_device_ids;
+    // Derive all programs before caching, so a refusal leaves no entry.
+    std::unordered_set<SubDeviceId> sub_device_ids;
+    for (auto& [device_range, program] : programs_) {
+        const auto& sub_devices_for_program = program.impl().determine_sub_device_ids(mesh_device);
+        sub_device_ids.insert(sub_devices_for_program.begin(), sub_devices_for_program.end());
+    }
+    return sub_device_ids_by_manager.insert_or_assign(manager_id, std::move(sub_device_ids)).first->second;
+}
+
+void MeshWorkloadImpl::check_single_sub_device(MeshDevice* mesh_device) {
+    TT_FATAL(
+        determine_sub_device_ids(mesh_device).size() == 1,
+        "Programs must be executed on a single sub-device, but this workload is on {}",
+        [&] {  // evaluated only on failure
+            std::vector<std::string> sub_devices;
+            for (size_t i = 0; i < mesh_device->num_sub_devices(); ++i) {
+                std::vector<std::string> programs;
+                for (auto& [device_range, program] : programs_) {
+                    const std::string placed =
+                        program.impl().describe_on_sub_device(mesh_device, SubDeviceId{static_cast<unsigned char>(i)});
+                    if (!placed.empty()) {
+                        programs.push_back(fmt::format("program {}: {}", program.impl().get_id(), placed));
+                    }
+                }
+                if (!programs.empty()) {
+                    sub_devices.push_back(fmt::format("sub-device {} ({})", i, fmt::join(programs, "; ")));
+                }
+            }
+            return sub_devices.empty() ? std::string("none") : fmt::format("{}", fmt::join(sub_devices, " and "));
+        }());
 }
 
 ProgramCommandSequence& MeshWorkloadImpl::get_dispatch_cmds_for_program(Program& program, uint64_t command_hash) {

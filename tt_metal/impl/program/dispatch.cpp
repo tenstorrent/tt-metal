@@ -2493,6 +2493,8 @@ void assemble_device_commands(
     // Assemble config buffer
     DeviceCommandCalculator program_config_buffer_calculator(metal_ctx);
 
+    // These configs go to the objects' cores, which count towards the program's sub-devices
+    // (for_each_dispatched_object in program.cpp). Any new write beyond kernel cores belongs in that list too.
     SemphoreCommandGenerator semaphore_command_generator;
     semaphore_command_generator.size_commands(metal_ctx, program, mesh_device, constants, batched_transfers);
 

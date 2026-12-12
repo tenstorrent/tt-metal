@@ -136,6 +136,9 @@ void EnqueueMeshWorkload(MeshCommandQueue& mesh_cq, MeshWorkload& mesh_workload,
     mesh_workload.impl().check_circular_buffers_bound();
     if (env.get_rtoptions().get_fast_dispatch() && !emulated) {
         mesh_workload.impl().compile(mesh_cq.device());
+        // Refuse before writing binaries: written ones stay in flight until dispatch, so a workload refused after
+        // writing them could never be enqueued again.
+        mesh_workload.impl().check_single_sub_device(mesh_cq.device());
         mesh_workload.impl().load_binaries(mesh_cq);
         mesh_workload.impl().generate_dispatch_commands(mesh_cq);
     } else if (env.get_cluster().get_target_device_type() == tt::TargetDevice::Mock) {
