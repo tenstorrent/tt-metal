@@ -461,48 +461,23 @@ This abstraction ensures kernel code remains functional and efficient across har
 sin_tile(0); // Different implementation for sin is called when compiled for
              // different generations of Tenstorrent processors.
 ```
-When a compute kernel calls `sin_tile`, Metalium automatically selects the correct hardware-specific implementation for the target processor. For Grayskull processors, the implementation performs a phase shift transformation from the [0, 2π] range to [-π, π] and employs a MacLaurin series expansion to compute the sine function. This selection and dispatch are handled by Metalium, ensuring that the appropriate version of the sine operation is invoked for each hardware generation.
+When a compute kernel calls `sin_tile`, Metalium automatically selects the correct hardware-specific implementation for the target processor. Each architecture has its own SFPU implementation; for sine it lives in `tt_metal/hw/ckernels/{wormhole_b0,blackhole}/metal/llk_api/llk_sfpu/ckernel_sfpu_trigonometry.h`. This selection and dispatch are handled by Metalium, ensuring that the appropriate version of the sine operation is invoked for each hardware generation.
+
+On Wormhole and Blackhole, `calculate_sine` reduces the argument to [-π/2, π/2] with a four-stage Cody-Waite reduction, tracks the sign of the result from the quadrant, and evaluates a polynomial whose coefficients depend on whether FP32 destination accumulation is enabled:
 
 ```c++
-// tt_metal/hw/ckernels/grayskull/metal/llk_api/llk_sfpu/ckernel_sfpu_trigonometry.h
-template <bool APPROXIMATION_MODE, int ITERATIONS>
+// tt_metal/hw/ckernels/blackhole/metal/llk_api/llk_sfpu/ckernel_sfpu_trigonometry.h (abridged)
+template <bool APPROXIMATION_MODE, bool is_fp32_dest_acc_en, int ITERATIONS>
 inline void calculate_sine() {
-    // SFPU microcode
+    // 1. Reduce argument using a four-stage Cody-Waite reduction to the interval [-PI/2, PI/2].
+    // 2. Use odd symmetry (sin(-x) = -sin(x)) via quadrant/sign tracking.
+    // 3. Evaluate sin(a) = a + a^3 (C0 + a^2 (C1 + a^2 (C2 + a^2 C3))) on [0, PI/2].
+    ...
     for (int d = 0; d < ITERATIONS; d++) {
-        vFloat v = dst_reg[0];
-
-        // Assume v is bound [0:2pi]
-        // phase shift [0:2pi] to [-pi:pi] and multiply result by -1
-        v = v - 3.14159264f;
-        v = sfpu_sine_maclaurin_series<APPROXIMATION_MODE>(v);
-
-        // Use symmetrical properties of trig
-        v *= -1;
-
-        // Write Output
-        dst_reg[0] = v;
-        dst_reg++;
-    }
-}
-```
-
-For Blackhole (and Wormhole) processors, the availability of `float_to_int16` instruction enables reliable value shifting to the [-π, π] range. The implementation then applies a MacLaurin series calculation for sine computation (utilizing the same mathematical approach but with processor-specific function naming). Additionally, the ITERATIONS parameter differs between processor generations (not shown in code here, it is set by an outside source): Grayskull requires 4 iterations, while Wormhole and Blackhole require 8 iterations to accommodate their reduced vector width of 32 elements compared to Grayskull's 64-element vectors.
-
-```c++
-// tt_metal/hw/ckernels/blackhole/metal/llk_api/llk_sfpu/ckernel_sfpu_trigonometry.h
-template <bool APPROXIMATION_MODE, int ITERATIONS>
-inline void calculate_sine() {
-    // SFPU microcode
-    for (int d = 0; d < ITERATIONS; d++) {
-        vFloat v = dst_reg[0] * FRAC_1_PI;
-        vSMag16 whole_v = convert<vSMag16>(v, RoundMode::Nearest);
-        v -= convert<vFloat>(whole_v, RoundMode::Nearest);
-        v = sfpu_sinpi<APPROXIMATION_MODE>(v);
-
-        v_if(whole_v & 1) { v = -v; }
-        v_endif;
-        dst_reg[0] = v;
-        dst_reg++;
+        sfpi::vFloat v = sfpi::dst_reg[0];
+        ... // range reduction and polynomial evaluation
+        sfpi::dst_reg[0] = r;
+        sfpi::dst_reg++;
     }
 }
 ```
