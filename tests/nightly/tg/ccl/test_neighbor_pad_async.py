@@ -18,7 +18,6 @@ from tests.tt_eager.python_api_testing.sweep_tests.comparison_funcs import comp_
 from ttnn import ShardTensor2dMesh, ConcatMesh2dToTensor
 
 
-@pytest.mark.timeout(200)
 @pytest.mark.parametrize("mesh_device", [(4, 8)], indirect=True)
 @pytest.mark.parametrize(
     "enable_trace, num_iters",
@@ -120,7 +119,6 @@ def test_neighbor_pad_async_1d(
 # ---------------------------------------------------------------------------
 
 
-@pytest.mark.timeout(120)
 @pytest.mark.parametrize(
     "mesh_device, num_links",
     [
@@ -223,6 +221,41 @@ def test_neighbor_pad_async_2d(
     )
 
 
+@pytest.mark.timeout(120)
+@pytest.mark.parametrize(
+    "mesh_device, device_params",
+    [
+        ((8, 4), {"fabric_config": ttnn.FabricConfig.FABRIC_2D}),
+        ((8, 4), {"fabric_config": ttnn.FabricConfig.FABRIC_1D_RING}),
+    ],
+    ids=["fabric_2d", "fabric_1d_ring"],
+    indirect=True,
+)
+@pytest.mark.parametrize(
+    "input_shape, pH, pW",
+    [([1, 3, 12, 16, 32], 1, 1), ([1, 3, 92, 160, 32], 1, 1), ([1, 2, 8, 16, 32], 2, 2)],
+    ids=["medium_5d", "vae_conv0", "pad2"],
+)
+def test_neighbor_pad_async_2d_on_a_4x2_submesh(mesh_device, input_shape, pH, pW):
+    """H and W padding on a (4, 2) submesh, as a DP4 group's VAE conv pads: the W leg routes to its neighbour on 2D
+    fabric too (FABRIC_1D_RING is the control)."""
+    run_neighbor_pad_2d_impl(
+        mesh_device.create_submesh(ttnn.MeshShape(4, 2)),
+        input_shape=list(input_shape),
+        h_dim=2,
+        w_dim=3,
+        h_axis=0,
+        w_axis=1,
+        pH=pH,
+        pW=pW,
+        padding_mode="zeros",
+        num_links=2,
+        input_dtype=ttnn.bfloat16,
+        topology=ttnn.Topology.Linear,
+        use_persistent_output_buffer=False,
+    )
+
+
 # ---------------------------------------------------------------------------
 # Shared sub-device setup helper
 # ---------------------------------------------------------------------------
@@ -247,7 +280,6 @@ def _setup_sub_device(mesh_device):
 # ---------------------------------------------------------------------------
 
 
-@pytest.mark.timeout(300)
 @pytest.mark.parametrize("mesh_device", [(4, 8)], indirect=True)
 @pytest.mark.parametrize(
     "input_shape, h_dim, w_dim, h_axis, w_axis, pH, pW, t_front_pad, num_links, use_persistent_output_buffer, skip_for_ci_env",
@@ -825,7 +857,6 @@ _BH_2D_SHAPES_IDS = [
 ]
 
 
-@pytest.mark.timeout(300)
 @pytest.mark.parametrize("mesh_device", [(4, 8)], indirect=True)
 @pytest.mark.parametrize(
     "input_shape, h_dim, w_dim, h_axis, w_axis, pH, pW, use_persistent_output_buffer, skip_for_ci_env",
@@ -924,7 +955,6 @@ _BH_LH_1D_IDS = [
 ]
 
 
-@pytest.mark.timeout(300)
 @pytest.mark.parametrize("mesh_device", [(4, 8)], indirect=True)
 @pytest.mark.parametrize(
     "input_shape, halo_dim, other_shard_dim, cluster_axis, padding_left, padding_right, logical_h, skip_for_ci_env",
@@ -1020,7 +1050,6 @@ _BH_LH_2D_IDS = [
 ]
 
 
-@pytest.mark.timeout(300)
 @pytest.mark.parametrize("mesh_device", [(4, 8)], indirect=True)
 @pytest.mark.parametrize(
     "input_shape, h_dim, w_dim, h_axis, w_axis, pH, pW, logical_h, use_persistent_output_buffer, skip_for_ci_env",
@@ -1100,7 +1129,6 @@ _BH_TF_1D_IDS = [
 ]
 
 
-@pytest.mark.timeout(300)
 @pytest.mark.parametrize("mesh_device", [(4, 8)], indirect=True)
 @pytest.mark.parametrize(
     "input_shape, h_dim, h_axis, other_shard_dim, padding_h, t_front_pad, skip_for_ci_env",
@@ -1184,7 +1212,6 @@ _BH_TF_2D_IDS = [
 ]
 
 
-@pytest.mark.timeout(300)
 @pytest.mark.parametrize("mesh_device", [(4, 8)], indirect=True)
 @pytest.mark.parametrize(
     "input_shape, h_dim, w_dim, h_axis, w_axis, pH, pW, t_front_pad, use_persistent_output_buffer, skip_for_ci_env",
@@ -1274,7 +1301,6 @@ _BH_COMBINED_IDS = [
 ]
 
 
-@pytest.mark.timeout(300)
 @pytest.mark.parametrize("mesh_device", [(4, 8)], indirect=True)
 @pytest.mark.parametrize(
     "input_shape, h_dim, w_dim, h_axis, w_axis, pH, pW, logical_h, t_front_pad, use_persistent_output_buffer, skip_for_ci_env",

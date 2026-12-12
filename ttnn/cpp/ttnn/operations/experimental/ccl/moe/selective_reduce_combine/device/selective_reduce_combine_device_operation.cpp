@@ -11,6 +11,7 @@
 #include "ttnn/device_operation.hpp"
 #include "cpp/ttnn/operations/data_movement/common/common.hpp"
 #include <tt-metalium/experimental/mesh_device_properties.hpp>
+#include <tt-metalium/memory/buffer/mesh_buffer.hpp>
 #include <tt-metalium/utils/math.hpp>
 #include <tt-metalium/utils/work_split.hpp>
 
@@ -98,9 +99,7 @@ void SelectiveReduceCombineDeviceOperation::validate_on_program_cache_miss(
 
     const auto device_properties = tt::tt_metal::experimental::get_device_properties(*input_tensor.device());
     const uint32_t l1_alignment = device_properties.node_local_mem_alignment();
-    const auto alignment = (token_activations_tensor.memory_config().buffer_type() == BufferType::L1)
-                               ? l1_alignment
-                               : device_properties.dram_alignment();
+    const auto alignment = token_activations_tensor.mesh_buffer().alignment();
     const uint32_t expected_activations_stride_elm =
         tt::align((2 * experts_per_device + 1) * datum_size, alignment) / datum_size;
 

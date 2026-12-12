@@ -56,7 +56,11 @@ ttnn::Tensor permute_impl(
             }
             auto output_padded_shape = ttnn::Shape(std::move(out_padded_vec));
             auto spec = ttnn::operations::data_movement::transpose::generate_transpose_shard_spec(
-                a, output_padded_shape, output_mem_config->memory_layout(), input_orientation_hint);
+                a,
+                output_padded_shape,
+                output_mem_config->memory_layout(),
+                output_mem_config->buffer_type(),
+                input_orientation_hint);
             resolved_mc =
                 MemoryConfig(output_mem_config->memory_layout(), output_mem_config->buffer_type(), std::move(spec));
         }

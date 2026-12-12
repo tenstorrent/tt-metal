@@ -14,6 +14,7 @@ import numpy as np
 import ttnn
 import ttml
 from gradient_sync_helpers import upload
+from tensor_helpers import relative_l2
 from ttml.common.utils import build_causal_mask
 from ttml.models.llama import Llama, LlamaConfig
 from ttml.modules import AbstractModuleBase, LinearLayer, LoraConfig, LoraModel
@@ -212,16 +213,12 @@ def _reduce(before: np.ndarray, plan: dict) -> np.ndarray:
     return after
 
 
-def _relative_error(actual: np.ndarray, expected: np.ndarray) -> float:
-    return float(np.linalg.norm(actual - expected) / np.linalg.norm(expected))
-
-
 def _closest_reduction(before: np.ndarray, after: np.ndarray, mesh) -> str:
     axes = [axis for axis, size in enumerate(mesh.shape) if size > 1]
     errors = []
     for ops in itertools.product((None, "mean", "sum"), repeat=len(axes)):
         plan = {axis: op for axis, op in zip(axes, ops) if op}
-        errors.append((_relative_error(after, _reduce(before, plan)), plan))
+        errors.append((relative_l2(after, _reduce(before, plan)), plan))
     error, plan = min(errors, key=lambda e: e[0])
     named = {mesh.axis_names[axis]: op for axis, op in plan.items()}
     return f"{named} (relative error {error:.3g})"
@@ -260,6 +257,6 @@ def assert_sync_reduces_exactly(params, expected: dict) -> None:
         for name in names:
             after = _per_device(params[name].get_grad(), mesh.shape)
             plan = {mesh.axis_index(axis): op for axis, op in expected[name].items()}
-            if _relative_error(after, _reduce(before[name], plan)) > SYNC_TOLERANCE:
+            if relative_l2(after, _reduce(before[name], plan)) > SYNC_TOLERANCE:
                 wrong.append(f"{name}: expected {expected[name]}, got {_closest_reduction(before[name], after, mesh)}")
         assert not wrong, f"gradients labelled {label}:\n  " + "\n  ".join(wrong)

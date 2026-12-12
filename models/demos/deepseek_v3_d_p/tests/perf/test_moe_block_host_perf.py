@@ -7,12 +7,12 @@ run it.
 One MoE layer through the model adapter (TtMoEBlockFfn, the model's seeded random weights from block_cases.MODELS):
 
 * kimi_k3-8x4-5120: K3 on one 8x4 Galaxy, 5,120-token chunk.
-* kimi_k3_1-xy4-sp1-2560 and kimi_k3-xy4-sp1-{5120,10240}-packed-*: the 4x4 stage on the single-Galaxy [RING, RING]
-  carve (SP=4 on mesh axis 1): K3.1 (its L1_SMALL_SIZE) one 2,560-token chunk, K3 forwards of two and four. Run them
+* kimi_k3_1-xy4-2560 and kimi_k3-xy4-{5120,10240}-packed-*: the 4x4 stage on the single-Galaxy [RING, RING]
+  carve: K3.1 (its L1_SMALL_SIZE) one 2,560-token chunk, K3 forwards of two and four. Run them
   through tests/run_subtorus_4x4_tests.sh; on the full Galaxy they skip.
 * glm53-8x4-5120: GLM-5.3 on one 8x4 Galaxy ([RING, RING]), 5,120-token chunk.
-* glm53-xy4-sp1-2560 and glm53-xy4-sp1-{5120,10240}-packed-*: GLM-5.3's 4x4 stage on the single-Galaxy [RING, RING]
-  carve (SP=4 on mesh axis 1), forwards of one, two and four full 2,560-token chunks, the packed ones with their
+* glm53-xy4-2560 and glm53-xy4-{5120,10240}-packed-*: GLM-5.3's 4x4 stage on the single-Galaxy [RING, RING]
+  carve, forwards of one, two and four full 2,560-token chunks, the packed ones with their
   forward metadata words on device as the runtime passes them. Run them through tests/run_subtorus_4x4_tests.sh; on
   the full Galaxy they skip.
 
@@ -28,9 +28,7 @@ same calls is test_moe_block_models.py::test_moe_block_perf (BLOCK_US).
 (Several cases in one process share one seeded weight build: block_cases.BlockModel.state_dict.)
 """
 
-import sys
 from dataclasses import dataclass
-from pathlib import Path
 
 import pytest
 import torch
@@ -39,12 +37,10 @@ import ttnn
 from models.common.utility_functions import is_blackhole, skip_with_llk_assert, skip_with_watcher
 from models.demos.deepseek_v3_d_p.tests.measure.gate import MARGIN, band_failure, gate
 from models.demos.deepseek_v3_d_p.tests.measure.trace import measure_host
+from models.demos.deepseek_v3_d_p.tests.moe_block.block_cases import MESHES, MODELS
 from models.demos.deepseek_v3_d_p.utils.prefill_summary_utils import emit_perf_metrics
 from models.demos.deepseek_v3_d_p.utils.smbus_telemetry import require_high_power
 from tt_py_test_utils_common.perf.cpu_clock import hold_full_cpu_clock
-
-sys.path.insert(0, str(Path(__file__).resolve().parents[5] / "tests/ttnn/unit_tests/operations/experimental/moe_block"))
-from block_cases import MESH_SP_AXIS, MESHES, MODELS  # noqa: E402
 
 MODES = ("untraced", "traced")
 
@@ -67,34 +63,38 @@ class MoEPerfCase:
         packed = "-packed-" + "-".join(f"{e - s}@{s}" for _, s, e in self.chunks) if self.chunks else ""
         return f"{self.model}-{self.mesh}-{self.chunk}{packed}"
 
-    @property
-    def sp_axis(self) -> int:
-        return MESH_SP_AXIS.get(self.mesh, 0)
-
 
 CASES = [
     MoEPerfCase("kimi_k3", "8x4", 5120),
-    MoEPerfCase("kimi_k3_1", "xy4-sp1", 2560),
-    *(MoEPerfCase("kimi_k3", "xy4-sp1", 2560 * f, forward_chunks=f) for f in (2, 4)),
+    MoEPerfCase("kimi_k3_1", "xy4", 2560),
+    *(MoEPerfCase("kimi_k3", "xy4", 2560 * f, forward_chunks=f) for f in (2, 4)),
     MoEPerfCase("glm53", "8x4", 5120),
-    *(MoEPerfCase("glm53", "xy4-sp1", 2560 * f, forward_chunks=f) for f in (1, 2, 4)),
+    MoEPerfCase("mistral_large_4", "8x4", 5120),
+    MoEPerfCase("minimax_m4", "8x4", 5120),
+    *(MoEPerfCase("glm53", "xy4", 2560 * f, forward_chunks=f) for f in (1, 2, 4)),
 ]
 # Host ms of one MoE layer forward (untraced, traced) by case id, on a 14 kW CI Galaxy (bh_sc1_high_power): untraced the
 # fastest run, traced the mean of the runs. A case without targets only reports. Re-centred on the moe_block
-# CI legs where a case moved 1% or more: the mean of two runs (GLM-5.3 carve: one).
+# CI legs where a case moved 1% or more: the mean of two runs.
 # Where main and the core placement (down banks, port spread, credit batch) both moved a case: main's target plus
 # the placement's own change (the same for the flat expert kernels' re-centre).
 TARGETS_MS = {
+    # (carve: less the local moe_head A/B of port groups by packet headers where it saved 5 us or more)
+    # (carve: less the local moe_head A/B of deferred relay finishes where it saved 5 us or more)
+    # (carve: less the local moe_head A/B of half-sync DEST where it saved 5 us or more)
     "kimi_k3-8x4-5120": (2.11, 2.03),
-    # K3 / K3.1 carve: the CI means of #67713; K3 5k, 10k less this branch's local moe_head A/B (logits ahead of the x
-    # gather, port polls once a packet group, mixed gate / up passes: -167 / -396 us)
-    "kimi_k3_1-xy4-sp1-2560": (3.08, 3.02),
-    "kimi_k3-xy4-sp1-5120-packed-2560@0-2560@2560": (3.74, 3.64),
-    "kimi_k3-xy4-sp1-10240-packed-2560@0-2560@2560-2560@5120-2560@7680": (5.38, 5.20),
+    # K3 / K3.1 carve: the CI means of #67713; K3 5k less this branch's local moe_head A/B (logits ahead of the x
+    # gather, port polls once a packet group, mixed gate / up passes: -167 us)
+    "kimi_k3_1-xy4-2560": (3.06, 3.00),
+    "kimi_k3-xy4-5120-packed-2560@0-2560@2560": (3.69, 3.59),
+    # (K3 packed 10k: the midpoint of three CI hosts ~5% apart, less the moe_head A/Bs at the top)
+    "kimi_k3-xy4-10240-packed-2560@0-2560@2560-2560@5120-2560@7680": (5.40, 5.18),
     "glm53-8x4-5120": (1.26, 1.20),
-    "glm53-xy4-sp1-2560": (1.36, 1.28),
-    "glm53-xy4-sp1-5120-packed-2560@0-2560@2560": (1.77, 1.67),
-    "glm53-xy4-sp1-10240-packed-2560@0-2560@2560-2560@5120-2560@7680": (2.78, 2.63),
+    "glm53-xy4-2560": (1.37, 1.30),
+    "glm53-xy4-5120-packed-2560@0-2560@2560": (1.78, 1.68),
+    "glm53-xy4-10240-packed-2560@0-2560@2560-2560@5120-2560@7680": (2.87, 2.77),
+    "mistral_large_4-8x4-5120": (1.44, 1.35),
+    "minimax_m4-8x4-5120": (2.45, 2.38),
 }
 
 
@@ -118,18 +118,16 @@ def _setup(case: MoEPerfCase, mesh_device):
     """One MoE layer on the block (weights made on its first call), its input on the device, and the forward's call
     kwargs (a packed forward: its metadata words, written before any trace)."""
     from models.demos.deepseek_v3_d_p.tt.moe_block.moe_block import forward_words
-    from models.demos.deepseek_v3_d_p.tt.moe_block.moe_block_ffn import MoEBlockFfnOptions, TtMoEBlockFfn
+    from models.demos.deepseek_v3_d_p.tt.moe_block.moe_block_ffn import TtMoEBlockFfn
 
     m = MODELS[case.model]
     R, C = tuple(mesh_device.shape)
     H = m.cfg.EMB_SIZE
-    sp_axis = case.sp_axis
     ffn = TtMoEBlockFfn(
         mesh_device,
         m.cfg,
         layer_idx=m.layer,
         state_dict=m.state_dict(R * C),
-        options=MoEBlockFfnOptions(sp_axis=sp_axis),
     )
     x = (torch.randn(case.chunk, H, generator=torch.Generator().manual_seed(7)) * m.x_scale).to(torch.bfloat16)
     x_tt = ttnn.from_torch(
@@ -139,7 +137,7 @@ def _setup(case: MoEPerfCase, mesh_device):
         device=mesh_device,
         memory_config=ttnn.DRAM_MEMORY_CONFIG,
         # tokens (dim 2) over the SP axis, hidden (dim 3) over TP
-        mesh_mapper=ttnn.ShardTensor2dMesh(mesh_device, mesh_shape=(R, C), dims=(2, 3) if sp_axis == 0 else (3, 2)),
+        mesh_mapper=ttnn.ShardTensor2dMesh(mesh_device, mesh_shape=(R, C), dims=(2, 3)),
     )
     kwargs = {}
     if case.chunks:
@@ -177,7 +175,7 @@ def test_moe_block_host_perf(request, case, mesh_device, device_params):
             {
                 "model": case.model,
                 "mesh": f"{shape[0]}x{shape[1]}",
-                "sp_axis": case.sp_axis,
+                "sp_axis": 0,
                 "chunk_tokens": case.chunk,
                 "forward_chunks": case.forward_chunks,
                 "fabric": device_params["fabric_config"].name,
