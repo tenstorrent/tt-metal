@@ -227,6 +227,9 @@ inline void _llk_pack_untilize_init_(
     LLK_ASSERT(!dense || (num_faces == 2), "num_faces must be 2 when dense");
     LLK_ASSERT(num_faces < 4 || face_r_dim == FACE_R_DIM, "four faces need full face rows");
 
+    // The per-call address write (program_packer_destination<false>) leaves byte 3 as it is, so bit 31 stays set from here.
+    TTI_RMWCIB3(0xff, 0x80, THCON_SEC0_REG1_L1_Dest_addr_ADDR32);
+
     if constexpr (narrow_row)
     {
         // Changed to check against TILE_C_DIM instead of FACE_C_DIM until tt-metal#24095 is investigated.
@@ -331,7 +334,7 @@ inline void _llk_pack_untilize_(const std::uint32_t address, const std::uint32_t
     For input widths greater than 8 tiles, input is split into blocks of equal sizes,
     each block the size of block_ct_dim. This function is called for each block.
     */
-    program_packer_destination(address);
+    program_packer_destination<false>(address);
     const std::uint32_t num_faces_per_rdim_tile = (num_faces > 2) ? 2 : 1;
 
     const std::uint32_t tile_dst_offset = tile_dst_ct_offset + tile_dst_rt_offset;
