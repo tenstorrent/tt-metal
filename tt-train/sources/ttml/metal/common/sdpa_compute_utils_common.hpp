@@ -56,34 +56,13 @@ inline void sdpa_calculate_exponential_face_init() {
     TTI_SFPCONFIG(0, p_sfpu::LREG13, 0);
 }
 
-// First-column exp on column 0 only. SFPU does 4 half-face iterations
-// (stride-2 access skips column 1), 4× fewer iterations than full-tile.
-// The fused scale is carried by LREG12 (= scale*(1/log(2))), preloaded by
-// sdpa_exp_tile_init<SCALE_EN=true, scaler_fp32>.
-inline void sdpa_calculate_exponential_first_column() {
-    constexpr int ITERATIONS_HALF_FACE = 4;
-
-    addr_mod_t{
-        .srca = {.incr = 0},
-        .srcb = {.incr = 0},
-        .dest = {.incr = 4},
-    }
-        .set(ADDR_MOD_6);
-
-    ckernel::sfpu::_sfpu_exp_21f_bf16_tti_<
-        /*SCALE_EN*/ false,
-        DST_ACCUM_MODE,
-        /*CLAMP_NEGATIVE*/ false,
-        ITERATIONS_HALF_FACE>(/*unused scale*/ 0);
-}
-
 #endif  // ARCH_BLACKHOLE
 
 #ifdef ARCH_WORMHOLE
 // Wormhole scaled exp workaround: pre-multiply by the scaler in sfpi inline,
 // then call the sfpi accurate exp path directly, avoiding the TTI variant.
 namespace _sdpa_detail {
-template <int ITERATIONS, bool is_fp32_dest_acc_en, uint32_t DST_STRIDE = 1>
+template <int ITERATIONS, bool is_fp32_dest_acc_en>
 inline void sfpi_exp() {
     for (int d = 0; d < ITERATIONS; d++) {
         sfpi::vFloat val = sfpi::dst_reg[0];
@@ -92,15 +71,11 @@ inline void sfpi_exp() {
             result = sfpi::convert<sfpi::vFloat16b>(result, sfpi::RoundMode::Nearest);
         }
         sfpi::dst_reg[0] = result;
-        if constexpr (DST_STRIDE == 1) {
-            sfpi::dst_reg++;
-        } else {
-            sfpi::dst_reg += DST_STRIDE;
-        }
+        sfpi::dst_reg++;
     }
 }
 
-template <int ITERATIONS, bool is_fp32_dest_acc_en, uint16_t scale_bf16, int DST_STRIDE = 1>
+template <int ITERATIONS, bool is_fp32_dest_acc_en, uint16_t scale_bf16>
 inline void mul_then_sfpi_exp() {
     for (int d = 0; d < ITERATIONS; d++) {
         sfpi::vFloat val = sfpi::dst_reg[0];
@@ -110,7 +85,7 @@ inline void mul_then_sfpi_exp() {
             result = sfpi::convert<sfpi::vFloat16b>(result, sfpi::RoundMode::Nearest);
         }
         sfpi::dst_reg[0] = result;
-        sfpi::dst_reg += DST_STRIDE;
+        sfpi::dst_reg++;
     }
 }
 
@@ -134,19 +109,6 @@ inline void sdpa_exp_tile(uint32_t idst) {
             DST_ACCUM_MODE>,
         idst,
         VectorMode::RC);
-#endif
-#endif  // TRISC_MATH
-}
-
-// First-column exp (4 half-face SFPU iterations, VectorMode::C).
-// Column vectors only have meaningful data in column 0, so 4× fewer iterations.
-inline void sdpa_exp_tile_first_column(uint32_t idst) {
-#ifdef TRISC_MATH
-#ifdef ARCH_WORMHOLE
-    _llk_math_eltwise_unary_sfpu_params_(
-        _sdpa_detail::sfpi_exp</*ITERATIONS*/ 4, DST_ACCUM_MODE, /*DST_STRIDE*/ 2>, idst, VectorMode::C);
-#elif defined(ARCH_BLACKHOLE)
-    _llk_math_eltwise_unary_sfpu_params_(sdpa_calculate_exponential_first_column, idst, VectorMode::C);
 #endif
 #endif  // TRISC_MATH
 }
@@ -181,24 +143,5 @@ inline void sdpa_exp_tile_scaled(uint32_t idst) {
 #elif defined(ARCH_BLACKHOLE)
     sdpa_exp_tile_init</*approx*/ false, /*SCALE_EN*/ true, scaler_fp32>();
     sdpa_exp_tile(idst);
-#endif
-}
-
-// Arch-dispatched scaled first-column exp: exp(scale * x) over column 0 only (4 iterations).
-template <uint32_t scaler_fp32, uint32_t scaler_bf16>
-inline void sdpa_exp_tile_first_column_scaled(uint32_t idst) {
-#ifdef ARCH_WORMHOLE
-#ifdef TRISC_MATH
-    constexpr int ITERATIONS_HALF_FACE = 4;
-    constexpr int DST_STRIDE = 2;
-    _llk_math_eltwise_unary_sfpu_params_(
-        _sdpa_detail::
-            mul_then_sfpi_exp<ITERATIONS_HALF_FACE, DST_ACCUM_MODE, static_cast<uint16_t>(scaler_bf16), DST_STRIDE>,
-        idst,
-        VectorMode::C);
-#endif
-#elif defined(ARCH_BLACKHOLE)
-    sdpa_exp_tile_init</*approx*/ false, /*SCALE_EN*/ true, scaler_fp32>();
-    MATH((sdpa_exp_tile_first_column(idst)));
 #endif
 }

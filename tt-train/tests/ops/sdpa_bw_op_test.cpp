@@ -224,7 +224,10 @@ std::vector<xt::xarray<float>> float_sdpa_backward(
                     attention_weights(b, h, i, j) = exp_val;
                     sum_exp += exp_val;
                 }
-                intermediates(b, h, i, 0) = max_val + std::log(sum_exp);
+                const float lse_val = max_val + std::log(sum_exp);
+                for (size_t col = 0; col < intermediates.shape()[3]; ++col) {
+                    intermediates(b, h, i, col) = lse_val;
+                }
 
                 // Normalize
                 for (size_t j = 0; j < S; ++j) {
