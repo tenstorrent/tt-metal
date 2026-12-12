@@ -238,7 +238,9 @@ inline std::string unsupported(const Port& p, const Form& f) {
             if (!f.mid || *f.mid != in || in != out || f.dest_fp32 || f.in_unpack_to_dest) {
                 return "format / Dest mode not ported";
             }
-            if (is_float16_b(in) || in == tt::DataFormat::UInt16) {
+            // UInt16 only: the traced and tested form (the factory carries bf16 as UInt16 on Blackhole). A Float16_b
+            // pack-untilize from Dest is untested, so it keeps 1.0.
+            if (in == tt::DataFormat::UInt16) {
                 return {};
             }
             return "format not ported";
@@ -354,8 +356,8 @@ inline void select_compute_kernels(
             }
             return nullptr;
         };
+        const auto slots = detail::dfb_device_slots(spec);
         auto slot_of = [&](const DFBSpecName& name) -> std::optional<uint32_t> {
-            const auto slots = detail::dfb_device_slots(spec);
             const auto it = slots.find(name.get());
             return it == slots.end() ? std::nullopt : std::optional<uint32_t>(it->second);
         };

@@ -43,4 +43,5 @@ See the llk2 README.md for the API.
   NHtWt; nlp_create_qkv_heads) and data_movement/transpose/.../transpose_wh_metal2.cpp (runtime NHtWt; tiled permute):
   bf16 / UInt16, 16-bit Dest.
 - `transpose_xw_rm_single_tile_size.cpp`: twin of the row-major permute's transpose_xw kernel (x = w = 32): tilize one
-  tile, transpose it through Dest, pack it untilized back to rows.
+  tile, transpose it through Dest, pack it untilized back to rows. Selected for UInt16 only (bf16 tensors reach it
+  as UInt16 on Blackhole; the only traced and tested form).

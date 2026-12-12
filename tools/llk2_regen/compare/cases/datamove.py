@@ -18,6 +18,8 @@ Cases
   sim_<group>     reduced shapes of the same forms, for ttsim (one launch per code path of the 2.0 kernel)
   time_<source>   one launch, the largest-share variant of that source (for timing.py)
   neg_typecast    B (DM_NEG=1) launches on an input with one element changed: must fail
+  sim_specials    special bit patterns through the transposes and the bf16 -> uint8 typecast
+  sim_keep10      a form no twin takes (row-major permute of Float32): B must print LLK2_SWITCH_MISS and match A
 Groups: tilize_wh, tilize_bf16, tilize_fp32, embed, untilize_bf16, untilize_fp32, untilize_codegen, typecast,
         transpose_heads, permute_tiled, permute_rm.
 """
@@ -38,18 +40,27 @@ DT = {"bf16": ttnn.bfloat16, "fp32": ttnn.float32, "u32": ttnn.uint32, "u8": ttn
 TORCH_DT = {"bf16": torch.bfloat16, "fp32": torch.float32}
 
 
+SPECIAL_VALUES = [float("nan"), float("inf"), float("-inf"), 0.0, -0.0, 1e-40, 3.0e38, -3.0e38]
+
+
+def _specials(t, seed, salt):
+    """0.5% of the elements (fp32 view) each of nan, +-inf, +-0, a denormal, +-max; then cast by the caller."""
+    g = torch.Generator().manual_seed(seed * 1000003 + salt + 17)
+    flat = t.view(-1)
+    n = flat.numel()
+    k = max(1, n // 200)
+    idx = torch.randint(0, n, (k * len(SPECIAL_VALUES),), generator=g)
+    for j, v in enumerate(SPECIAL_VALUES):
+        flat[idx[j * k : (j + 1) * k]] = v
+    return t
+
+
 def _gen(shape, dtype, seed, salt, special=False):
     g = torch.Generator().manual_seed(seed * 1000003 + salt)
     t = torch.randn(*shape, generator=g, dtype=torch.float32)
     t = t * torch.exp(torch.randn(*shape, generator=g) * 2.0)  # wide exponent range
     if special:
-        flat = t.view(-1)
-        n = flat.numel()
-        k = max(1, n // 200)
-        idx = torch.randint(0, n, (k * 8,), generator=g)
-        vals = [float("nan"), float("inf"), float("-inf"), 0.0, -0.0, 1e-40, 3.0e38, -3.0e38]
-        for j, v in enumerate(vals):
-            flat[idx[j * k : (j + 1) * k]] = v
+        _specials(t, seed, salt)
     return t.to(TORCH_DT[dtype])
 
 
@@ -86,7 +97,10 @@ def typecast(shape, src, dst, layout="tile", special=False, value_range=None):
         if value_range is not None:  # the VAE's uint8 output: pixel values plus a margin on both sides
             lo, hi = value_range
             g = torch.Generator().manual_seed(seed + salt)
-            t = (torch.rand(*shape, generator=g) * (hi - lo) + lo).to(TORCH_DT[src])
+            t = torch.rand(*shape, generator=g) * (hi - lo) + lo
+            if special:
+                _specials(t, seed, salt)
+            t = t.to(TORCH_DT[src])
         lay = ttnn.TILE_LAYOUT if layout == "tile" else ttnn.ROW_MAJOR_LAYOUT
         x = _dev(t, src, lay, device)
         tn = t.clone()
@@ -98,20 +112,22 @@ def typecast(shape, src, dst, layout="tile", special=False, value_range=None):
     return build
 
 
-def permute(shape, dims, layout):
+def permute(shape, dims, layout, special=False, dtype="bf16"):
     def build(device, seed, salt):
         lay = ttnn.TILE_LAYOUT if layout == "tile" else ttnn.ROW_MAJOR_LAYOUT
-        x = _dev(_gen(shape, "bf16", seed, salt), "bf16", lay, device)
+        x = _dev(_gen(shape, dtype, seed, salt, special), dtype, lay, device)
         return (lambda: ttnn.permute(x, dims)), x
 
     return build
 
 
-def heads(seq, num_heads=32, head_dim=64):
+def heads(seq, num_heads=32, head_dim=64, special=False):
     """The text encoder's fused-QKV split: [1, 1, seq, 3 * heads * dim] -> Q, K^T, V (transpose_wh on K)."""
 
     def build(device, seed, salt):
-        x = _dev(_gen([1, 1, seq, 3 * num_heads * head_dim], "bf16", seed, salt), "bf16", ttnn.TILE_LAYOUT, device)
+        x = _dev(
+            _gen([1, 1, seq, 3 * num_heads * head_dim], "bf16", seed, salt, special), "bf16", ttnn.TILE_LAYOUT, device
+        )
 
         def launch():
             return ttnn.experimental.nlp_create_qkv_heads(
@@ -422,6 +438,24 @@ SIM = {
         ("perm_1x1x32x416x3", permute([1, 1, 32, 416, 3], (0, 4, 1, 2, 3), "rm")),
         ("perm_96x96x3x3x3", permute([96, 96, 3, 3, 3], (2, 3, 4, 1, 0), "rm")),
         ("perm_3x96x3x3x3", permute([3, 96, 3, 3, 3], (2, 3, 4, 1, 0), "rm")),
+    ],
+    # special bit patterns (nan, +-inf, +-0, denormal, +-max) through the transposes and the bf16 -> uint8 typecast
+    "specials": [
+        ("heads_64_sp", heads(64, special=True)),
+        ("perm_tiled_1x64x64x32_sp", permute([1, 64, 64, 32], (0, 3, 1, 2), "tile", special=True)),
+        ("perm_rm_1x1x32x416x3_sp", permute([1, 1, 32, 416, 3], (0, 4, 1, 2, 3), "rm", special=True)),
+        ("perm_rm_96x96x3x3x3_sp", permute([96, 96, 3, 3, 3], (2, 3, 4, 1, 0), "rm", special=True)),
+        ("b2u8_1x3x1x64x416_sp", typecast([1, 3, 1, 64, 416], "bf16", "u8", "rm", special=True)),
+        (
+            "b2u8_range_1x3x1x64x416_sp",
+            typecast([1, 3, 1, 64, 416], "bf16", "u8", "rm", special=True, value_range=(-20.0, 280.0)),
+        ),
+    ],
+    # forms the 2.0 twins do not take: B must keep 1.0 (LLK2_SWITCH_MISS) and match A. The row-major permute of a
+    # Float32 tensor reaches transpose_xw with Float32 buffers and a 32-bit Dest. (bf16 tensors reach it as UInt16 on
+    # Blackhole: the factory's bit_exact_compute_format, so a Float16_b transpose_xw is not reachable from ttnn here.)
+    "keep10": [
+        ("perm_rm_fp32_1x1x32x416x3", permute([1, 1, 32, 416, 3], (0, 4, 1, 2, 3), "rm", dtype="fp32")),
     ],
 }
 

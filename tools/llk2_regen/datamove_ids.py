@@ -64,7 +64,7 @@ def main():
                     sel2.add(m.group(2))
                 else:
                     sel1[m.group(2)] = m.group(5).strip()
-        ok = a_ids == sel2 | set(sel1) and not sel1
+        ok = a_ids == sel2 | set(sel1) and (not sel1 or "keep10" in case)  # keep10: forms meant to stay 1.0
         bad += not ok
         for i in a_ids:
             seen.setdefault(i, []).append(case)

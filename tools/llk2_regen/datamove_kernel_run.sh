@@ -7,7 +7,8 @@
 #   Both sides log to the trace hook under <out>/trace_<case>, and with TT_LLK2_DATAMOVE_DEBUG=1 the factory prints
 #   one "LLK2_DATAMOVE op= id= src= -> 2.0|1.0 (why)" line per selection (in <out>/<case>.log).
 #   --save keeps both sides' outputs under <out>/save (the cross check for the transposes on Ivan uses them).
-#   neg_typecast gets DM_NEG=1 on B and must fail. Default cases: sim_* on ttsim, board_* on board.
+#   neg_typecast gets DM_NEG=1 on B and must fail; *keep10* cases must print LLK2_SWITCH_MISS (and match), all
+#   others must not. Default cases: sim_* on ttsim, board_* on board.
 #   ivan uses the fold-dump cache and runs fold_check.sh at the end.
 set -u
 comp=$1; mode=$2; out=$3; shift 3
@@ -16,7 +17,7 @@ WT=$W/wt-k-datamove
 G="tilize_wh tilize_bf16 tilize_fp32 embed untilize_bf16 untilize_fp32 untilize_codegen typecast transpose_heads permute_tiled permute_rm"
 if [ $# -gt 0 ]; then CASES="$*"
 elif [ "$mode" = board ]; then CASES="$(for g in $G; do printf 'board_%s ' $g; done) neg_typecast"
-else CASES="$(for g in $G; do printf 'sim_%s ' $g; done) neg_typecast"; fi
+else CASES="$(for g in $G specials keep10; do printf 'sim_%s ' $g; done) neg_typecast"; fi
 source /localdev/pmilenkovic/llk2-regen-data/wan22_t2v_qb2-20261211-2106/evidence/infra-base/env.sh
 source $W/base/python_env/bin/activate
 export REGEN_RUN_ID=wan22_t2v_qb2-20261211-2106
@@ -45,6 +46,9 @@ for c in $CASES; do
   r=$?
   want=0; [ "$c" = neg_typecast ] && want=1
   [ $r -eq $want ] && s=OK || { s=BAD; rc=1; }
+  # keep10 cases: B must have kept 1.0 (the hook's MISS line); every other case must not print one
+  if [[ $c == *keep10* ]]; then grep -q LLK2_SWITCH_MISS $out/$c.log || { s=BAD; rc=1; }
+  else grep -q LLK2_SWITCH_MISS $out/$c.log && { s=BAD; rc=1; }; fi
   echo "$s $c rc=$r want=$want $(( $(date +%s) - t0 ))s $(grep -E 'LLK2_SWITCH|note:|verdict' $out/$c.log | sed 's/ src=.*//' | sort | uniq -c | tr '\n' ' ' | cut -c1-400)" | tee -a $out/summary.txt
 done
 grep -h "^LLK2_DATAMOVE" $out/*.log 2>/dev/null | sort -u > $out/selection.txt
