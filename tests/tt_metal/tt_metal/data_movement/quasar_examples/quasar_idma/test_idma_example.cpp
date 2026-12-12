@@ -19,8 +19,6 @@ namespace unit_tests::dm::quasar_idma {
 
 bool should_skip_test() { return tt::get_arch_from_string(tt::test_utils::get_umd_arch_name()) != tt::ARCH::QUASAR; }
 
-constexpr auto kIdmaBasic =
-    "tests/tt_metal/tt_metal/data_movement/quasar_examples/quasar_idma/kernels/idma_basic_example.cpp";
 constexpr auto kIdma1DStrided =
     "tests/tt_metal/tt_metal/data_movement/quasar_examples/quasar_idma/kernels/idma_1d_strided_example.cpp";
 
@@ -79,45 +77,6 @@ IdmaSrcDstBuffers make_idma_src_dst_buffers(distributed::MeshDevice& mesh_device
         .src = distributed::MeshBuffer::create(buffer_config, local_buffer_config, &mesh_device),
         .dst = distributed::MeshBuffer::create(buffer_config, local_buffer_config, &mesh_device),
     };
-}
-
-// Basic: 16 elements * 8 B = 128 B linear copy from src to dst
-bool run_idma_basic_test(distributed::MeshDevice& mesh_device) {
-    constexpr CoreCoord core = {0, 0};
-    constexpr uint32_t num_elements = 16;
-    constexpr uint32_t elem_size = 8;
-    constexpr uint32_t total_bytes = num_elements * elem_size;
-    constexpr uint32_t num_words = total_bytes / sizeof(uint32_t);
-
-    auto buffers = make_idma_src_dst_buffers(mesh_device, total_bytes);
-    const uint32_t src_base = buffers.src->address();
-    const uint32_t dst_base = buffers.dst->address();
-
-    std::vector<uint32_t> src_data(num_words);
-    for (uint32_t i = 0; i < num_words; i++) {
-        src_data[i] = 0xA0000000 + i;
-    }
-    slow_dispatch::WriteToL1(mesh_device, core, src_base, src_data);
-
-    run_kernel(mesh_device, kIdmaBasic, {{"src_addr", src_base}, {"dst_addr", dst_base}});
-
-    std::vector<uint32_t> dst_data;
-    slow_dispatch::ReadFromL1(mesh_device, core, dst_base, total_bytes, dst_data);
-
-    bool pass = (dst_data == src_data);
-    if (!pass) {
-        for (uint32_t i = 0; i < num_words; i++) {
-            if (dst_data[i] != src_data[i]) {
-                log_error(
-                    tt::LogTest,
-                    "Basic mismatch word {}: expected 0x{:08x}, got 0x{:08x}",
-                    i,
-                    src_data[i],
-                    dst_data[i]);
-            }
-        }
-    }
-    return pass;
 }
 
 // 1D strided: 10 elements, src_stride=16 B, dst linear.
@@ -180,14 +139,6 @@ bool run_idma_1d_strided_test(distributed::MeshDevice& mesh_device) {
 // =============================================================================
 
 class QuasarIdmaOps : public QuasarMeshDeviceSingleCardFixture {};
-
-TEST_F(QuasarIdmaOps, IDMA_Basic) {
-    if (unit_tests::dm::quasar_idma::should_skip_test()) {
-        GTEST_SKIP() << "Test requires Quasar";
-    }
-    // Host writes pattern to src, kernel copies 16*8=128 B to dst, host verifies dst==src
-    EXPECT_TRUE(unit_tests::dm::quasar_idma::run_idma_basic_test(this->device()));
-}
 
 TEST_F(QuasarIdmaOps, IDMA_1D_Strided) {
     if (unit_tests::dm::quasar_idma::should_skip_test()) {

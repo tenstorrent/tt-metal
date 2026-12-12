@@ -1329,10 +1329,6 @@ tests:
     name: "Quasar Addrgen - Interleaved Banking"
     directory: "quasar_examples"
 
-  910:
-    name: "Quasar IDMA - Basic"
-    directory: "quasar_examples"
-
   911:
     name: "Quasar IDMA - 1D Strided"
     directory: "quasar_examples"

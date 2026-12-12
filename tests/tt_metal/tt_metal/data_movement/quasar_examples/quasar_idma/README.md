@@ -1,24 +1,8 @@
 # Quasar IDMA Examples
 
-Two example kernels demonstrating the Quasar IDMA engine for local L1-to-L1 copies.
+An example kernel demonstrating the Quasar IDMA engine for a local L1-to-L1 copy.
 
 ## Kernels
-
-### `idma_basic_example.cpp` (test ID 910)
-
-Linear copy of `num_elements × elem_size` bytes from `src` to `dst` in a single IDMA transaction using direct address registers (no addrgen).
-
-**Parameters:** `src_base`, `dst_base` (compile-time args)
-
-**Sequence:**
-1. Configure `cmdbuf_0` for IDMA copy (`idma_setup_as_copy_cmdbuf_0`)
-2. Set src/dst addresses via `set_src_cmdbuf_0` / `set_dest_cmdbuf_0`
-3. Set transfer length and issue one transaction
-4. Wait for IDMA ack
-
-**Host verification:** host writes a known pattern to `src`, reads back `dst` after kernel completes, and checks `dst == src`.
-
----
 
 ### `idma_1d_strided_example.cpp` (test ID 911)
 
@@ -56,7 +40,6 @@ Strided read of `num_elements` elements from `src` (every `src_stride` bytes) in
 
 | Test | Kernel | Description |
 |------|--------|-------------|
-| `IDMA_Basic` (ID 910) | `idma_basic_example.cpp` | 16×8 B linear copy, single transaction |
 | `IDMA_1D_Strided` (ID 911) | `idma_1d_strided_example.cpp` | 10 elements, src_stride=16 B, dst linear |
 
 ## Running
