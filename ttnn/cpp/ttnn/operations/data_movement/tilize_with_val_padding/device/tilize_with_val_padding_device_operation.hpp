@@ -58,5 +58,5 @@ Tensor tilize_with_val_padding(
     bool use_multicore,
     bool enough_space_height,
     const std::optional<CoreRangeSet>& sub_core_grids,
-    bool runtime_shapes = false);
+    bool runtime_rows = false);
 }  // namespace ttnn::prim
