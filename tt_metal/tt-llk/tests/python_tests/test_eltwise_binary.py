@@ -74,6 +74,38 @@ BFP4_PERF_MATH_OPS = [MathOperation.Elwsub]
 INT8_MATH_OPS = [MathOperation.Elwadd, MathOperation.Elwsub]
 # BH/WH covers Int8 -> Int8; Quasar separately exercises its Int8 -> Int32 path.
 INT8_FORMAT = InputOutputFormat(DataFormat.Int8, DataFormat.Int8)
+# Operands in different L1 formats, as binary_ng and legacy eltwise feed them: the two
+# unpackers read differently sized tiles and the FPU pairs differing SrcA/SrcB formats.
+# input_format_B is its own axis because the formats id shows only A and the output.
+MIXED_INPUT_FORMATS = [
+    InputOutputFormat(
+        DataFormat.Float16_b, DataFormat.Float16_b, input_format_B=DataFormat.Bfp8_b
+    ),
+    InputOutputFormat(
+        DataFormat.Bfp8_b, DataFormat.Bfp8_b, input_format_B=DataFormat.Float16_b
+    ),
+    InputOutputFormat(
+        DataFormat.Float16_b, DataFormat.Float16_b, input_format_B=DataFormat.Float32
+    ),
+]
+MIXED_INPUT_FORMATS_B = list(
+    dict.fromkeys(formats.input_format_B for formats in MIXED_INPUT_FORMATS)
+)
+
+
+def get_mixed_input_formats(dest_acc, input_format_B):
+    """Mixed A/B pairs with this SrcB format; a Float32 operand needs a 32-bit Dest."""
+    return [
+        formats
+        for formats in MIXED_INPUT_FORMATS
+        if formats.input_format_B == input_format_B
+        and (
+            dest_acc == DestAccumulation.Yes
+            or not (
+                formats.input_format.is_32_bit() or formats.input_format_B.is_32_bit()
+            )
+        )
+    ]
 
 
 def get_eltwise_binary_math_ops(formats, *, is_perf=False):
@@ -359,7 +391,7 @@ def _run_eltwise_binary_test(
     src_B_tilized = tilize_block(
         src_B,
         dimensions=input_dimensions,
-        stimuli_format=formats.input_format,
+        stimuli_format=formats.input_format_B,
         num_faces=num_faces,
         tile_dimensions=tile_dimensions,
         face_r_dim=face_r_dim,
@@ -413,7 +445,7 @@ def _run_eltwise_binary_test(
         golden_src_B = broadcast_golden(
             broadcast_type,
             golden_src_B,
-            formats.input_format,
+            formats.input_format_B,
             num_faces=num_faces,
             tile_cnt=tile_cnt_A,
             face_r_dim=face_r_dim,
@@ -425,7 +457,7 @@ def _run_eltwise_binary_test(
         None if transpose_srca == Transpose.Yes else formats.input_format
     )
     golden_input_format_B = (
-        None if broadcast_type != BroadcastType.None_ else formats.input_format
+        None if broadcast_type != BroadcastType.None_ else formats.input_format_B
     )
     golden_tensor = binary_golden(
         mathop,
@@ -548,6 +580,55 @@ def test_eltwise_binary(
     dest_acc,
     dest_sync,
     unpack_to_dest,
+    formats,
+    mathop,
+    math_fidelity,
+    transpose_srca,
+    input_dimensions,
+    tile_dimensions,
+    acc_to_dest,
+):
+    _run_eltwise_binary_test(
+        dest_acc,
+        dest_sync,
+        unpack_to_dest,
+        formats,
+        BroadcastType.None_,
+        mathop,
+        math_fidelity,
+        transpose_srca,
+        input_dimensions,
+        tile_dimensions,
+        acc_to_dest,
+    )
+
+
+@parametrize(
+    dest_acc=[DestAccumulation.No, DestAccumulation.Yes],
+    dest_sync=[DestSync.Half],
+    unpack_to_dest=[False],
+    input_format_B=MIXED_INPUT_FORMATS_B,
+    formats=get_mixed_input_formats,
+    mathop=lambda formats: get_eltwise_binary_math_ops(formats),
+    math_fidelity=lambda formats, mathop: get_valid_math_fidelities(formats, mathop),
+    transpose_srca=get_eltwise_binary_transpose,
+    tile_dimensions=lambda transpose_srca: get_eltwise_binary_tile_dimensions(
+        transpose_srca, BroadcastType.None_
+    ),
+    input_dimensions=lambda dest_acc, dest_sync, formats, tile_dimensions: get_eltwise_binary_input_dimensions(
+        dest_acc,
+        dest_sync,
+        formats,
+        tile_dimensions,
+        existing_dimensions=[[256, 32]],
+    ),
+    acc_to_dest=get_eltwise_binary_acc_to_dest,
+)
+def test_eltwise_binary_mixed_formats(
+    dest_acc,
+    dest_sync,
+    unpack_to_dest,
+    input_format_B,
     formats,
     mathop,
     math_fidelity,
