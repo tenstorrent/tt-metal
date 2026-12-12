@@ -16,6 +16,7 @@ from helpers.llk_params import (
 )
 from helpers.param_config import (
     QuasarSfpuVariant,
+    _resolve_quasar_fpu_sfpu_variant,
     generate_quasar_sfpu_format_variants,
     input_output_formats,
     parametrize,
@@ -37,9 +38,12 @@ from helpers.test_variant_parameters import (
     UNPACKER_ENGINE_SEL,
     VECTOR_MODE,
 )
+from helpers.tile_constants import MAX_TILE_ELEMENTS
 from helpers.utils import passed_test
 
 FACE_SIZE = 16 * 16
+# Each result tile stages three operand tiles (condition, true_val, false_val) into one Dest section.
+OPERAND_TILES_PER_RESULT = 3
 
 # Map each VectorMode to the set of face indices the LLK dispatch processes.
 # Faces outside the set keep whatever the producer left in Dest (the cond tile
@@ -60,6 +64,27 @@ def _processed_face_mask(vector_mode: VectorMode, num_faces: int) -> torch.Tenso
     return mask
 
 
+def _with_fpu_route_for_16bit_dest(variants):
+    """Add the FPU A2D datacopy route beside each 16-bit Dest Unpack-to-Dest variant.
+
+    The shared resolver returns the direct Unpack-to-Dest route first, so a 16-bit Dest
+    variant never stages through SrcA and the kernel's A2D datacopy branch goes untested.
+    Production `where` on a bf16 operand (copy_tile) takes that FPU route, as the
+    Wormhole/Blackhole test does. 32-bit Dest keeps only Unpack-to-Dest, the route
+    production uses there.
+    """
+    swept = []
+    for variant in variants:
+        swept.append(variant)
+        if variant.unpack_to_dest and not variant.unpack_dst.is_32_bit():
+            fpu_variant = _resolve_quasar_fpu_sfpu_variant(
+                variant.formats, variant.dest_acc, variant.unpack_dst
+            )
+            if fpu_variant is not None:
+                swept.append(fpu_variant)
+    return swept
+
+
 def get_valid_formats_dest_acc():
     formats = input_output_formats(
         [
@@ -67,7 +92,9 @@ def get_valid_formats_dest_acc():
             DataFormat.Float32,
         ]
     )
-    return generate_quasar_sfpu_format_variants(MathOperation.SfpuWhere, formats)
+    return _with_fpu_route_for_16bit_dest(
+        generate_quasar_sfpu_format_variants(MathOperation.SfpuWhere, formats)
+    )
 
 
 # Perf keeps VectorMode.RC (full-tile throughput) and None_ (1-face SFPU path).
@@ -75,6 +102,9 @@ def get_valid_formats_dest_acc():
 # Lists (not tuples): helpers.param_config.parametrize treats a tuple as one value.
 PERF_SFPU_WHERE_VECTOR_MODES = [VectorMode.RC, VectorMode.None_]
 PERF_SFPU_WHERE_TEST_CASES = ["mixed"]
+# Shared by the functional and perf sweeps; the Wormhole/Blackhole perf shapes. 4 and 8
+# result tiles, one Dest section each, so both walk the Dest banks.
+SFPU_WHERE_INPUT_DIMENSIONS = [[64, 64], [128, 64]]
 
 
 def _build_condition_for_test_case(
@@ -105,9 +135,10 @@ def _run_where_quasar(
     perf_report=None,
 ):
     """
-    Shared body of the Quasar ternary `where` tests: stage the three 32x32 operand tiles (condition, true_val,
-    false_val; same torch dtype as the variant's input format) in `buffer_A`, run the SFPU `where` kernel over the
-    faces selected by `vector_mode`, and compare the processed faces with `WhereGolden`.
+    Shared body of the Quasar ternary `where` tests: for each 32x32 result tile, stage its three operand tiles
+    (condition, true_val, false_val; same torch dtype as the variant's input format) back to back in `buffer_A`,
+    run the SFPU `where` kernel over the faces selected by `vector_mode`, and compare the processed faces of every
+    result tile with `WhereGolden`.
 
     `twos_complement` stages Int32 words as raw two's complement (what Dest holds in production) instead of the
     default sign-magnitude. `bit_exact` compares with `torch.equal` instead of the format tolerance check.
@@ -115,9 +146,15 @@ def _run_where_quasar(
     formats = format_variant.formats
     dest_acc = format_variant.dest_acc
 
-    tile_cnt_single = 1
-    src_A = torch.cat([condition, true_val, false_val])
-    tile_cnt_A = tile_cnt_single * 3
+    tile_cnt_res = condition.numel() // MAX_TILE_ELEMENTS
+    src_A = torch.cat(
+        [
+            operand[tile * MAX_TILE_ELEMENTS : (tile + 1) * MAX_TILE_ELEMENTS]
+            for tile in range(tile_cnt_res)
+            for operand in (condition, true_val, false_val)
+        ]
+    )
+    tile_cnt_A = tile_cnt_res * OPERAND_TILES_PER_RESULT
     num_faces = 4
 
     torch_format_out = format_dict[formats.output_format]
@@ -147,7 +184,8 @@ def _run_where_quasar(
             VECTOR_MODE(vector_mode),
         ],
         "runtimes": [
-            TILE_COUNT(tile_cnt_A),
+            # Result tiles: perf normalizes per result tile, as on Wormhole/Blackhole.
+            TILE_COUNT(tile_cnt_res),
             NUM_FACES(num_faces),
             TEST_FACE_DIMS(),
             DEST_INDEX(0),
@@ -160,8 +198,8 @@ def _run_where_quasar(
             formats.input_format,
             formats.output_format,
             tile_count_A=tile_cnt_A,
-            tile_count_B=tile_cnt_single,
-            tile_count_res=1,
+            tile_count_B=tile_cnt_res,
+            tile_count_res=tile_cnt_res,
             num_faces=num_faces,
             twos_complement=twos_complement,
         ),
@@ -194,7 +232,7 @@ def _run_where_quasar(
     ), "Result tensor and golden tensor are not of the same length"
 
     res_tensor = torch.tensor(res_from_L1, dtype=torch_format_out)
-    mask = _processed_face_mask(vector_mode, num_faces)
+    mask = _processed_face_mask(vector_mode, num_faces).repeat(tile_cnt_res)
     if bit_exact:
         assert torch.equal(
             golden_tensor[mask], res_tensor[mask]
@@ -210,11 +248,13 @@ def _run_where_quasar(
     format_variant=get_valid_formats_dest_acc(),
     test_case=runtime(["mixed", "all_ones", "all_zeros"]),
     vector_mode=[VectorMode.None_, VectorMode.R, VectorMode.C, VectorMode.RC],
+    input_dimensions=runtime(SFPU_WHERE_INPUT_DIMENSIONS),
 )
 def test_sfpu_ternary_quasar(
     format_variant,
     test_case,
     vector_mode,
+    input_dimensions,
     *,
     run_types=(PerfRunType.L1_TO_L1,),
     loop_factor=1,
@@ -224,10 +264,12 @@ def test_sfpu_ternary_quasar(
     """
     Test ternary `where(condition, true_val, false_val) -> output` on Quasar.
 
-    The C++ test source packs 3 input tiles (condition, true_val, false_val)
-    into `buffer_A`, datacopies them into DEST at tile indices 0, 1, 2, then
-    runs the SFPU `where` kernel over the faces selected by `vector_mode`,
-    writing output to DEST tile 0. PACK writes DEST tile 0 out to `buffer_Res`.
+    For each result tile of `input_dimensions`, the C++ test source stages its
+    3 operand tiles (condition, true_val, false_val) from `buffer_A` into DEST
+    tiles 0, 1, 2 of one Dest section, runs the SFPU `where` kernel over the
+    faces selected by `vector_mode`, writing output to DEST tile 0, and PACK
+    writes that tile to `buffer_Res`. Each result tile takes its own section,
+    so the sweep walks both Dest banks.
 
     Variants cover `mixed` / `all_ones` / `all_zeros` condition regimes — the
     last two pin the selector to a single branch so format issues on either
@@ -237,12 +279,10 @@ def test_sfpu_ternary_quasar(
     """
     assert isinstance(format_variant, QuasarSfpuVariant)
     formats = format_variant.formats
-    dest_acc = format_variant.dest_acc
-    input_dimensions = [32, 32]
     torch_format_in = format_dict[formats.input_format]
 
     torch.manual_seed(42)
-    src_cond_raw, tile_cnt_single, _, _ = generate_stimuli(
+    src_cond_raw, _, _, _ = generate_stimuli(
         stimuli_format_A=formats.input_format,
         input_dimensions_A=input_dimensions,
         stimuli_format_B=formats.input_format,
