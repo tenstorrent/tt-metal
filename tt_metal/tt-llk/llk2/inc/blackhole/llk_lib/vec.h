@@ -61,8 +61,13 @@
 #include "llk_lib/vec/gelu_tanh.h"
 #include "llk_lib/vec/hardtanh.h"
 #include "llk_lib/vec/mul_scalar.h"
+#include "llk_lib/vec/recip.h"
+#include "llk_lib/vec/reduce.h"
 #include "llk_lib/vec/rsqrt.h"
+#include "llk_lib/vec/silu.h"
 #include "llk_lib/vec/square.h"
+#include "llk_lib/vec/trig.h"
+#include "llk_lib/vec/typecast.h"
 
 namespace llk::llk_lib
 {

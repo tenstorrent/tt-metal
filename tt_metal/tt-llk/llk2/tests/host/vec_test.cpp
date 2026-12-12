@@ -130,6 +130,49 @@ static_assert(resolved<vec_op, one_tile, one_tile, rsqrt_fast>.plan.math.vec_for
 static_assert(!accepted_parts<vec_op, acc, acc, rsqrt_poly>.modifiers);
 static_assert(!accepted_parts<vec_op, acc, acc, rsqrt_even>.modifiers);
 static_assert(!accepted_parts<vec_op, other, other, rsqrt>.dest_mode);
+// vec_recip (llk2::vec_recip): Exact and Fast, on All, LeftFaces and LeftFacesEvenColumns, Math or Pack.
+constexpr vec_call recip {VecFunction::Reciprocal, {}};
+constexpr vec_call recip_left {VecFunction::Reciprocal, {VecForm::Exact, VecRegion::LeftFaces, Thread::Math}};
+constexpr vec_call recip_even {VecFunction::Reciprocal, {VecForm::Exact, VecRegion::LeftFacesEvenColumns, Thread::Math}};
+constexpr vec_call recip_fast {VecFunction::Reciprocal, {VecForm::Fast, VecRegion::All, Thread::Pack}};
+constexpr vec_call recip_poly {VecFunction::Reciprocal, {VecForm::Polynomial, VecRegion::All, Thread::Math}};
+static_assert(accepted<vec_op, acc, acc, recip>);
+static_assert(accepted<vec_op, acc2x2, acc2x2, recip_left>);
+static_assert(accepted<vec_op, one_tile, one_tile, recip_even>);
+static_assert(accepted<vec_op, acc, acc, recip_fast>);
+static_assert(!accepted_parts<vec_op, acc, acc, recip_poly>.modifiers); // no Polynomial form
+static_assert(!accepted_parts<vec_op, other, other, recip>.dest_mode);
+static_assert(resolved<vec_op, acc, acc, recip>.plan.math.vec == VecFunction::Reciprocal);
+static_assert(resolved<vec_op, one_tile, one_tile, recip_even>.plan.math.vec_region == VecRegion::LeftFacesEvenColumns);
+static_assert(resolved<vec_op, acc, acc, recip_fast>.plan.math.vec_form == VecForm::Fast);
+
+// vec_silu (llk2::vec_silu): Exact on All and LeftFaces, Math or Pack; no Fast (1.0's APPROX does not change silu),
+// no first-column region.
+constexpr vec_call silu {VecFunction::Silu, {}};
+constexpr vec_call silu_left_pack {VecFunction::Silu, {VecForm::Exact, VecRegion::LeftFaces, Thread::Pack}};
+constexpr vec_call silu_fast {VecFunction::Silu, {VecForm::Fast, VecRegion::All, Thread::Math}};
+constexpr vec_call silu_even {VecFunction::Silu, {VecForm::Exact, VecRegion::LeftFacesEvenColumns, Thread::Math}};
+static_assert(accepted<vec_op, acc, acc, silu>);
+static_assert(accepted<vec_op, acc2x2, acc2x2, silu_left_pack>);
+static_assert(!accepted_parts<vec_op, acc, acc, silu_fast>.modifiers);
+static_assert(!accepted_parts<vec_op, acc, acc, silu_even>.modifiers);
+static_assert(!accepted_parts<vec_op, other, other, silu>.dest_mode);
+static_assert(resolved<vec_op, acc, acc, silu>.plan.math.vec == VecFunction::Silu);
+
+// sin, cos: Exact on All and LeftFaces, either thread; no other form, no even columns, no scale.
+constexpr vec_call sin_all {VecFunction::Sin, {}};
+constexpr vec_call cos_left_pack {VecFunction::Cos, {VecForm::Exact, VecRegion::LeftFaces, Thread::Pack}};
+constexpr vec_call sin_fast {VecFunction::Sin, {VecForm::Fast, VecRegion::All, Thread::Math}};
+constexpr vec_call cos_even {VecFunction::Cos, {VecForm::Exact, VecRegion::LeftFacesEvenColumns, Thread::Math}};
+constexpr vec_call cos_scaled {VecFunction::Cos, {VecForm::Exact, VecRegion::All, Thread::Math, true, sdpa_scale}};
+static_assert(accepted<vec_op, acc, acc, sin_all>);
+static_assert(accepted<vec_op, acc2x2, acc2x2, cos_left_pack>);
+static_assert(resolved<vec_op, acc, acc, sin_all>.plan.math.vec == VecFunction::Sin);
+static_assert(resolved<vec_op, acc2x2, acc2x2, cos_left_pack>.plan.math.vec == VecFunction::Cos);
+static_assert(resolved<vec_op, acc2x2, acc2x2, cos_left_pack>.plan.math.vec_region == VecRegion::LeftFaces);
+static_assert(!accepted_parts<vec_op, acc, acc, sin_fast>.modifiers);   // one form: 1.0's APPROX changes nothing
+static_assert(!accepted_parts<vec_op, acc, acc, cos_even>.modifiers);   // not on the even columns
+static_assert(!accepted_parts<vec_op, acc, acc, cos_scaled>.modifiers); // a scale only for exp
 
 } // namespace
 

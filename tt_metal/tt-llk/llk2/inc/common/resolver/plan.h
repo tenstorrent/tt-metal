@@ -132,7 +132,7 @@ struct MathPlan
     bool by_product             = false;
     bool accumulate             = false;
     Broadcast broadcast         = Broadcast::None;
-    bool straight_to_dest       = false; // the unpacker wrote Dest; math only hands off
+    bool straight_to_dest       = false;         // the unpacker wrote Dest; math only hands off
     Layout dest_layout          = Layout::Tiled; // how the result's rows lie in Dest (tilize: DestRowPairs / DestStrided)
     bool round_nearest_even     = false;         // vec_binary: round an SFPU result to bf16 nearest-even before a 16-bit Dest store
 };
@@ -150,10 +150,10 @@ struct PackPlan
     DataFormat in_format         = DataFormat::Invalid; // what the packer reads Dest as
     bool dest_fp32               = false;
     bool sum_tiles               = false;
-    std::uint32_t dst_row_step   = 0;  // tiles from one dst tile row to the next (a window keeps its parent's)
-    std::uint32_t src_tile_rows  = 64; // Dest rows from one source tile to the next
-    std::uint32_t dst_row_bytes  = 0;  // untilize: L1 bytes from one row-major dst row to the next
-    std::uint32_t untilize_chunk = 0;  // untilize: 0 one pack per tile row (plain), else fast chunks of up to this many tiles
+    std::uint32_t dst_row_step   = 0;             // tiles from one dst tile row to the next (a window keeps its parent's)
+    std::uint32_t src_tile_rows  = 64;            // Dest rows from one source tile to the next
+    std::uint32_t dst_row_bytes  = 0;             // untilize: L1 bytes from one row-major dst row to the next
+    std::uint32_t untilize_chunk = 0;             // untilize: 0 one pack per tile row (plain), else fast chunks of up to this many tiles
     Layout src_layout            = Layout::Tiled; // how the Dest tiles lie (tilize's DestRowPairs / DestStrided)
 };
 

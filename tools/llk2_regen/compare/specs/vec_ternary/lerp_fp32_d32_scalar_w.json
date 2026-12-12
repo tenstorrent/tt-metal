@@ -1,0 +1,106 @@
+{
+ "name": "vec_ternary_lerp_fp32_d32_scalar_w",
+ "pattern": "eltwise",
+ "seed": 37,
+ "cores": 2,
+ "inputs": [
+  {
+   "shape": [
+    1,
+    2,
+    64,
+    256
+   ],
+   "dtype": "float32",
+   "dist": "activation",
+   "special": {
+    "fraction": 0.004,
+    "values": [
+     "zero",
+     "-zero",
+     "inf",
+     "-inf",
+     "max",
+     "-max",
+     "denorm"
+    ]
+   }
+  },
+  {
+   "shape": [
+    1,
+    2,
+    64,
+    256
+   ],
+   "dtype": "float32",
+   "dist": "activation",
+   "special": {
+    "fraction": 0.004,
+    "values": [
+     "zero",
+     "-zero",
+     "inf",
+     "-inf",
+     "max",
+     "-max",
+     "denorm"
+    ]
+   }
+  },
+  {
+   "shape": [
+    1,
+    1,
+    32,
+    32
+   ],
+   "dtype": "float32",
+   "dist": "constant",
+   "params": {
+    "value": 0.3
+   },
+   "role": "tile"
+  }
+ ],
+ "output": {
+  "dtype": "float32"
+ },
+ "common": {
+  "math_fidelity": "HiFi4",
+  "fp32_dest_acc_en": true
+ },
+ "a": {
+  "kernel": "tools/llk2_regen/compare/kernels/compute/vec_ternary_op.cpp",
+  "unpack_to_dest_mode": {
+   "0": "UnpackToDestFp32",
+   "1": "UnpackToDestFp32",
+   "2": "UnpackToDestFp32"
+  },
+  "named_compile_args": {
+   "chunk": 1,
+   "value": 0
+  },
+  "defines": {
+   "VT_LERP": "1",
+   "VT_DF": "Float32",
+   "VT_W_TILE": "1"
+  }
+ },
+ "b": {
+  "kernel": "tools/llk2_regen/compare/kernels/compute/vec_ternary_op_llk2.cpp",
+  "named_compile_args": {
+   "chunk": 1,
+   "value": 0,
+   "in0_format": 0,
+   "out_format": 0
+  },
+  "defines": {
+   "VT_LERP": "1",
+   "VT_W_TILE": "1",
+   "LLK2_DEST_FP32": "1"
+  }
+ },
+ "golden": "x0 + x2[0, 0, 0, 0] * (x1 - x0)",
+ "tolerance_class": "sfpu"
+}

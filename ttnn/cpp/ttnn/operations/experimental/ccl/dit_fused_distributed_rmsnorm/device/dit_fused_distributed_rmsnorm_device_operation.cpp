@@ -511,6 +511,8 @@ ttsl::hash::hash_t DitFusedDistributedRmsnormDeviceOperation::compute_program_ha
         args.compute_kernel_config,
         static_cast<uint8_t>(args.norm_type),
         args.sub_device_id,
+        args.llk2.on,
+        args.llk2.keep_1_0,
         sizing.capacity_tile_rows,
         sizing.num_workers,
         sizing.num_forwarders,
@@ -591,6 +593,7 @@ Tensor dit_fused_distributed_rmsnorm(
         kernel_config_val,
         norm_type,
         row_capacity);
+    operation_attributes.llk2 = tt::tt_metal::experimental::llk2::Switch::at_launch();
 
     auto tensor_args = OperationType::tensor_args_t{
         .input = input_tensor,

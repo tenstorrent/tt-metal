@@ -13,6 +13,7 @@
 
 #include <tt-metalium/vocabulary/core_coord.hpp>
 #include <tt-metalium/workload/legacy/host_api.hpp>
+#include <tt-metalium/experimental/llk2_switch.hpp>
 #include "ttnn/tensor/tensor.hpp"
 #include "ttnn/operations/ccl/ccl_host_datastructures.hpp"
 #include "ttnn/operations/ccl/ccl_common.hpp"
@@ -51,6 +52,10 @@ struct ReduceScatterMinimalAsyncParams {
     std::optional<ttnn::MeshShape> mesh_shape;
     std::vector<tt::tt_fabric::FabricNodeId> fabric_nodes;
 
+    // LLK 2.0 switch, read at launch (Switch::at_launch in ttnn::prim::reduce_scatter_minimal_async), so it is in the
+    // program-cache key. With it on, the line factory selects the 2.0 reduction kernel for the variants it supports.
+    tt::tt_metal::experimental::llk2::Switch llk2{};
+
     // Compile-time attributes drive the default program-cache reflection hash and the canonical key. The semaphore
     // and barrier addresses are deliberately left out (only the barrier's presence is keyed): callers cycle them, so
     // Ring/LineReduceScatterProgramFactory::override_runtime_arguments re-applies them on every cache hit.
@@ -70,7 +75,9 @@ struct ReduceScatterMinimalAsyncParams {
         "num_buffers_per_channel",
         "compute_kernel_config",
         "mesh_shape",
-        "fabric_nodes");
+        "fabric_nodes",
+        "llk2_on",
+        "llk2_keep_1_0");
     auto attribute_values() const {
         // Reference stored attributes; the computed presence flag must remain an owned value.
         return std::tuple_cat(
@@ -85,7 +92,9 @@ struct ReduceScatterMinimalAsyncParams {
                 num_buffers_per_channel,
                 compute_kernel_config,
                 mesh_shape,
-                fabric_nodes));
+                fabric_nodes,
+                llk2.on,
+                llk2.keep_1_0));
     }
 };
 

@@ -1,0 +1,59 @@
+{
+ "name": "vec_reduce_sum_bf16_d32",
+ "pattern": "eltwise",
+ "seed": 37,
+ "cores": 2,
+ "inputs": [
+  {
+   "shape": [
+    1,
+    2,
+    64,
+    256
+   ],
+   "dtype": "bfloat16",
+   "dist": "uniform",
+   "params": {
+    "lo": -10000.0,
+    "hi": 10000.0
+   },
+   "special": {
+    "fraction": 0.004,
+    "values": [
+     "zero",
+     "-zero",
+     "inf",
+     "-inf",
+     "max",
+     "-max",
+     "denorm"
+    ]
+   }
+  }
+ ],
+ "output": {
+  "dtype": "bfloat16"
+ },
+ "common": {
+  "math_fidelity": "HiFi4",
+  "fp32_dest_acc_en": true
+ },
+ "a": {
+  "kernel": "tools/llk2_regen/compare/kernels/compute/vec_reduce.cpp",
+  "defines": {
+   "REDUCE_SUM": "1"
+  }
+ },
+ "b": {
+  "kernel": "tools/llk2_regen/compare/kernels/compute/vec_reduce_llk2.cpp",
+  "named_compile_args": {
+   "in0_format": 5,
+   "out_format": 5
+  },
+  "defines": {
+   "LLK2_DEST_FP32": "1",
+   "REDUCE_SUM": "1"
+  }
+ },
+ "tolerance_class": "sfpu"
+}

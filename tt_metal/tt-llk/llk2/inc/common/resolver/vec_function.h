@@ -24,17 +24,29 @@ namespace llk
 enum class VecFunction : std::uint16_t
 {
     None,
-    Square,    // x * x
-    Fill,      // every datum set to a scalar
-    Hardtanh,  // min(max(x, lo), hi) (1.0's clamp_tile)
-    AddScalar, // x + s
-    MulScalar, // x * s
-    Exp,       // e^(input_scale x) (vec_modifiers: form, clamp_input, input_scale)
-    Rsqrt,     // 1 / sqrt(x)
-    GeluTanh,  // 0.5 x (1 + tanh(sqrt(2/pi) (x + 0.044715 x^3))) (1.0's gelu_tanh_tile)
+    Square,     // x * x
+    Fill,       // every datum set to a scalar
+    Hardtanh,   // min(max(x, lo), hi) (1.0's clamp_tile)
+    AddScalar,  // x + s
+    MulScalar,  // x * s
+    Exp,        // e^(input_scale x) (vec_modifiers: form, clamp_input, input_scale)
+    Rsqrt,      // 1 / sqrt(x)
+    GeluTanh,   // 0.5 x (1 + tanh(sqrt(2/pi) (x + 0.044715 x^3))) (1.0's gelu_tanh_tile)
+    Reciprocal, // 1 / x
+    Silu,       // x / (1 + e^-x) (x * sigmoid(x))
+    Sin,        // sin(x)
+    Cos,        // cos(x)
+    ReduceMax,  // each row's max into its column 0 (vec_reduce<{.kind = Max}>)
+    ReduceSum,  // each row's sum into its column 0 (vec_reduce<{.kind = Sum}>)
     // vec_welford's two steps (compute_api/vec_welford.h): their own OpApi and walk, the driver's configure.
     Welford,         // fold each row of tiles into a running mean / M2 per column
     WelfordFinalize, // mean and M2 / n into row 0
+    // vec_typecast's conversions (resolver/vec_typecast.h picks one from the format pair; no vec_ call names them):
+    TypecastFp16b, // a float in a 32-bit Dest rounded to bf16, nearest even, the low half cleared
+    TypecastUInt8, // a float in a 32-bit Dest to its integer part, wrapped to 8 bits, as a 32-bit integer
+    // vec_ternary's functions of three Dest tensors (compute_api/vec_ternary.h): their own OpApi, the driver's configure.
+    Addcmul, // a + v * b * c
+    Lerp,    // a + w * (b - a)
 };
 
 // Which of a function's algorithms runs. Every function has Exact; the Resolver says which others it has.
