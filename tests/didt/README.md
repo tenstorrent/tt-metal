@@ -9,15 +9,18 @@ This directory contains DIDT tests for validating the behavior, performance, and
 - **`test_duty_cycle.py`**: Duty cycle testing with alternating matmul/non-matmul workloads
 - **`test_ff1_matmul.py`**: Feed-forward layer matmul with/without GELU activation
 - **`test_lm_head_matmul.py`**: Language model head matmul operations
+- **`test_matmul_run_to_run_determinism.py`**: Run-to-run determinism gate for the 2D-mcast MLA matmul on a Blackhole galaxy
 - **`test_minimal_matmul.py`**: Basic matmul operations for baseline testing
 - **`test_mla_sdpa.py`**: Multi-Layer Attention SDPA with submesh support
 - **`test_mm_after_non_mm.py`**: Matmul operations following non-matmul workloads
+- **`test_mm_mcast_write_ack_failure.py`**: Per-chip screen for a multicast write-acknowledgement hang on a Blackhole galaxy
 - **`test_resnet_conv.py`**: ResNet convolution operations
 - **`test_sdpa_op.py`**: Scaled Dot Product Attention operations
 - **`test_sdxl_conv.py`**: Stable Diffusion XL convolution tests (UNet and VAE)
 - **`test_sdxl_conv_1280x1280_upsample.py`**: SDXL upsample convolution tests
 - **`test_sdxl_matmul.py`**: SDXL-specific matmul operations
 - **`test_sharded_ff1.py`**: Legacy sharded FF1 tests
+- **`scratch_core_sweep.py`**: Scratch per-core determinism sweep (`TT_SWEEP_MODE=fullgrid` or `percore`)
 
 ## didt_runner
 
@@ -395,12 +398,6 @@ Available method overrides: `run_device_operation()`, `generate_torch_activation
 ## Legacy Commands
 
 ```bash
-# Legacy FF1 without GELU
-pytest models/experimental/falcon_7b/tests/test_reproduce_hang_matmul.py -k "test_reproduce_matmul_2d_hang and ff1-hang and 8chips"
-
 # Legacy FF1 with GELU
 pytest tests/didt/test_sharded_ff1.py -k "test_reproduce_matmul_2d_hang and 8chips"
-
-# Legacy LM head
-pytest models/demos/falcon7b/tests/test_falcon_hang.py -k "test_reproduce_lm_head_nd_32 and 8chips"
 ```
