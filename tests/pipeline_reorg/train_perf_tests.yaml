@@ -41,9 +41,9 @@
   cmd: python tt-train/scripts/run_models.py --model_config tt-train/scripts/run_models_configs/single_cards.yaml --filter-filenames "nano_deepseek_char_shakespeare"
   skus:
     bh_p100:
-      timeout: 45
-    bh_p150b_civ2:
       timeout: 35
+    bh_p150b_civ2:
+      timeout: 30
   category: pretraining
   owner_id: U07K00A281X # Kevin Wu
   team: train
@@ -85,42 +85,7 @@
   cmd: python tt-train/scripts/run_models.py --model_config tt-train/scripts/run_models_configs/single_cards.yaml --filter-filenames "tiny_deepseek_char_shakespeare"
   skus:
     bh_p150b_civ2:
-      timeout: 90
-  category: pretraining
-  owner_id: U07K00A281X # Kevin Wu
-  team: train
-  budget_type: perf
-
-# C++ models
-- name: "NanoGPT Shakespeare (C++)"
-  cmd: python tt-train/scripts/run_models.py --model_config tt-train/scripts/run_models_configs/single_cards.yaml --filter-filenames "nanogpt_shakespeare_cpp"
-  skus:
-    bh_p100:
-      timeout: 15
-    bh_p150b_civ2:
-      timeout: 15
-  category: pretraining
-  owner_id: U07K00A281X # Kevin Wu
-  team: train
-  budget_type: perf
-
-- name: "NanoLlama3 Shakespeare (C++)"
-  cmd: python tt-train/scripts/run_models.py --model_config tt-train/scripts/run_models_configs/single_cards.yaml --filter-filenames "nanollama_shakespeare_cpp"
-  skus:
-    bh_p100:
-      timeout: 15
-    bh_p150b_civ2:
-      timeout: 15
-  category: pretraining
-  owner_id: U07K00A281X # Kevin Wu
-  team: train
-  budget_type: perf
-
-- name: "TinyLlama Shakespeare (C++)"
-  cmd: python tt-train/scripts/run_models.py --model_config tt-train/scripts/run_models_configs/single_cards.yaml --filter-filenames "tinyllama_shakespeare_cpp"
-  skus:
-    bh_p150b_civ2:
-      timeout: 40
+      timeout: 45
   category: pretraining
   owner_id: U07K00A281X # Kevin Wu
   team: train

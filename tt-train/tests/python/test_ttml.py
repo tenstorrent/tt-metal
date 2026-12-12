@@ -9,6 +9,12 @@ into the ttml Python package, with Python implementations taking precedence.
 """
 
 import inspect
+import os
+import shutil
+import subprocess
+import sys
+import textwrap
+
 import pytest
 import numpy as np
 
@@ -884,3 +890,131 @@ class TestModuleDict:
 
         modules.update({"second": SimpleModule(), "third": SimpleModule()})
         assert len(modules) == 3
+
+
+# A stand-in for _ttml that is found on sys.path but fails to load, the way a .so with an undefined symbol does.
+_BROKEN_TTML = {
+    "load_error": 'raise ImportError("_ttml.so: undefined symbol: marker_symbol")',
+    "missing_dependency": "import marker_missing_dependency",
+}
+
+_IMPORT_TTML_SCRIPT = textwrap.dedent(
+    """
+    import os, sys, traceback
+    if os.environ.get("TTML_TEST_BLOCK_TOP_LEVEL_TTML") == "1":
+        class _BlockTopLevel:
+            def find_spec(self, fullname, path, target=None):
+                if fullname == "_ttml":
+                    raise ModuleNotFoundError("No module named '_ttml'", name="_ttml")
+                return None
+
+        sys.meta_path.insert(0, _BlockTopLevel())
+    sys.path[:0] = [p for p in os.environ["TTML_TEST_SYS_PATH"].split(os.pathsep) if p]
+    try:
+        try:
+            import ttml
+        except ImportError as e:
+            print("IMPORT_ERROR:", e, flush=True)
+        else:
+            print("IMPORTED:", ttml._ttml.__file__, ttml.ops.reshape.reshape.__name__, flush=True)
+    except BaseException:
+        traceback.print_exc()
+    finally:
+        # Skip ttml's exit hooks even on an unexpected error: they open the cluster, which waits on the device this
+        # test process holds.
+        sys.stdout.flush()
+        sys.stderr.flush()
+        os._exit(0)
+    """
+)
+
+
+def _run_ttml_import_probe(sys_path_entries, *, block_top_level=False):
+    """Runs _IMPORT_TTML_SCRIPT in a fresh interpreter (this process has already imported the real _ttml)."""
+    env = os.environ.copy()
+    env["TTML_TEST_SYS_PATH"] = os.pathsep.join(str(p) for p in sys_path_entries)
+    if block_top_level:
+        env["TTML_TEST_BLOCK_TOP_LEVEL_TTML"] = "1"
+    else:
+        env.pop("TTML_TEST_BLOCK_TOP_LEVEL_TTML", None)
+    return subprocess.run(
+        [sys.executable, "-c", _IMPORT_TTML_SCRIPT],
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=120,
+    )
+
+
+def _import_ttml_with_broken_build_dir_ttml(tmp_path, failure, packaged):
+    """Imports a copy of the ttml package in a fresh interpreter, with a broken _ttml first on sys.path.
+
+    With `packaged`, the copy ships the real _ttml extension inside the package, as a pip install does.
+    """
+    broken = tmp_path / "build_dir"
+    broken.mkdir()
+    (broken / "_ttml.py").write_text(_BROKEN_TTML[failure] + "\n")
+    package = tmp_path / "site" / "ttml"
+    shutil.copytree(os.path.dirname(ttml.__file__), package, ignore=shutil.ignore_patterns("__pycache__", "_ttml*"))
+    if packaged:
+        extension = ttml._ttml.__file__
+        (package / os.path.basename(extension)).symlink_to(extension)
+    return _run_ttml_import_probe([broken, tmp_path / "site"])
+
+
+@pytest.mark.parametrize("failure", list(_BROKEN_TTML))
+def test_import_reraises_real_ttml_load_error(tmp_path, failure):
+    """With no _ttml in the package, a build-dir _ttml that fails to load surfaces its own error, not the fallback's."""
+    out = _import_ttml_with_broken_build_dir_ttml(tmp_path, failure, packaged=False)
+    assert "IMPORT_ERROR:" in out.stdout, out.stdout + out.stderr
+    assert "marker_" in out.stdout, out.stdout
+
+
+@pytest.mark.parametrize("failure", list(_BROKEN_TTML))
+def test_import_falls_back_to_packaged_ttml(tmp_path, failure):
+    """A build-dir _ttml that fails to load (a stale .pth next to a pip install) falls back to the packaged _ttml."""
+    out = _import_ttml_with_broken_build_dir_ttml(tmp_path, failure, packaged=True)
+    assert "IMPORTED:" in out.stdout, out.stdout + out.stderr
+    assert str(tmp_path / "site" / "ttml") in out.stdout, out.stdout
+
+
+def _import_ttml_with_broken_packaged_ttml(tmp_path, failure):
+    """Imports a copy of the ttml package in a fresh interpreter, with no build-dir _ttml on sys.path and a packaged
+    _ttml that is found but fails to load, the way a normal (non-dev) install's extension would.
+    """
+    package = tmp_path / "site" / "ttml"
+    shutil.copytree(os.path.dirname(ttml.__file__), package, ignore=shutil.ignore_patterns("__pycache__", "_ttml*"))
+    (package / "_ttml.py").write_text(_BROKEN_TTML[failure] + "\n")
+    return _run_ttml_import_probe([tmp_path / "site"], block_top_level=True)
+
+
+@pytest.mark.parametrize("failure", list(_BROKEN_TTML))
+def test_import_reports_packaged_error_when_both_ttml_fail(tmp_path, failure):
+    """A broken build-dir _ttml (a leftover .pth) next to a broken packaged _ttml surfaces the packaged one's error."""
+    broken = tmp_path / "build_dir"
+    broken.mkdir()
+    (broken / "_ttml.py").write_text('raise ImportError("build-dir _ttml.so: undefined symbol: build_dir_symbol")\n')
+    package = tmp_path / "site" / "ttml"
+    shutil.copytree(os.path.dirname(ttml.__file__), package, ignore=shutil.ignore_patterns("__pycache__", "_ttml*"))
+    (package / "_ttml.py").write_text(_BROKEN_TTML[failure] + "\n")
+    out = _run_ttml_import_probe([broken, tmp_path / "site"])
+    assert "IMPORT_ERROR:" in out.stdout, out.stdout + out.stderr
+    assert "marker_" in out.stdout, out.stdout
+
+
+def test_import_without_any_ttml_says_not_found(tmp_path):
+    """With neither a build-dir nor a packaged _ttml (a venv made before tt-train is built), the error says _ttml is
+    missing rather than blaming a circular import."""
+    package = tmp_path / "site" / "ttml"
+    shutil.copytree(os.path.dirname(ttml.__file__), package, ignore=shutil.ignore_patterns("__pycache__", "_ttml*"))
+    out = _run_ttml_import_probe([tmp_path / "site"], block_top_level=True)
+    assert "IMPORT_ERROR: No module named '_ttml'" in out.stdout, out.stdout + out.stderr
+
+
+@pytest.mark.parametrize("failure", list(_BROKEN_TTML))
+def test_import_reraises_real_packaged_ttml_load_error(tmp_path, failure):
+    """With no build-dir _ttml at all, a packaged _ttml that fails to load surfaces its own error, not the
+    top-level import's misleading "No module named '_ttml'"."""
+    out = _import_ttml_with_broken_packaged_ttml(tmp_path, failure)
+    assert "IMPORT_ERROR:" in out.stdout, out.stdout + out.stderr
+    assert "marker_" in out.stdout, out.stdout

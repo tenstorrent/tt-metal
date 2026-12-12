@@ -320,6 +320,15 @@ def _run_reduce_test(
             res_tensor,
             formats.output_format,
             tile_shape=tile_shape,
+            custom_rtol=(
+                0.005
+                if reduce_dim == ReduceDimension.Row
+                and pool_type != ReducePool.Max
+                and math_fidelity == MathFidelity.HiFi4
+                and DataFormat.Bfp8_b
+                not in (formats.input_format, formats.output_format)
+                else None
+            ),
         ), "Assert against golden failed"
 
 

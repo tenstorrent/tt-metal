@@ -26,8 +26,9 @@ Recovered invocations
   slice assignment writing 16-wide rows into a 32-wide fp32 DRAM tensor [M rows / H widths].
 * reshard: 16-wide bf16 rows (32-byte units) DRAM -> L1 shards over 20 cores [H width / L rows].
 
-Quasar status: of these, only reshard / slice_write have Quasar ports in
-``ttnn/cpp/ttnn/operations/experimental/quasar``; the others need ports before they pass there.
+Quasar status: reshard / slice_write have Quasar ports in
+``ttnn/cpp/ttnn/operations/experimental/quasar``, and the mainline ``ttnn.nonzero`` supports Quasar
+directly (it has no separate Quasar copy); the others need ports before they pass there.
 """
 
 import pytest
@@ -97,7 +98,6 @@ def test_multi_scale_deformable_attn(ttnn_mesh_device, reset_seeds, batch, num_q
 @pytest.mark.parametrize("num_hits", [3680, 3072, 1376, 992], ids=lambda h: f"hits{h}")
 def test_nonzero(ttnn_mesh_device, reset_seeds, num_hits):
     """Per-camera BEV hit indices: nonzero over the (1, 1, 1, 10000) hit-count row."""
-    U.xfail_on_quasar("ttnn.nonzero has no Quasar port yet (see module docstring)")
     mesh = ttnn_mesh_device
     row = torch.zeros(1, 1, 1, Q, dtype=torch.bfloat16)
     hit_idx = torch.randperm(Q)[:num_hits]
@@ -159,6 +159,7 @@ def test_moreh_getitem_query_gather(ttnn_mesh_device, reset_seeds, num_idx):
 def test_scatter_add_slots(ttnn_mesh_device, reset_seeds, max_len):
     """Stock form of the SCA scatter: scatter_add rows of the per-camera attention
     output into slots (10000 + 1 sentinel row, 256), padded indices routed to the sentinel."""
+    U.xfail_uint32_on_quasar()
     mesh = ttnn_mesh_device
     slots = U.torch_rand((Q + 1, E))
     idx_rows = []
@@ -169,7 +170,7 @@ def test_scatter_add_slots(ttnn_mesh_device, reset_seeds, max_len):
     src = U.torch_rand((U.NUM_CAMS * max_len, E))
 
     tt_slots = U.to_tt(slots, mesh)
-    tt_idx = U.to_tt(idx.to(torch.int32), mesh, dtype=ttnn.uint32, layout=ttnn.ROW_MAJOR_LAYOUT)
+    tt_idx = U.to_tt(idx.to(torch.int32), mesh, dtype=U.uint32_dtype(), layout=ttnn.ROW_MAJOR_LAYOUT)
     tt_src = U.to_tt(src, mesh)
 
     out = ttnn.scatter_add(tt_slots, 0, tt_idx, tt_src)

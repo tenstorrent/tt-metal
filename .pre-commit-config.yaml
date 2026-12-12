@@ -112,6 +112,24 @@ repos:
       files: ^models/.*\.py$
 - repo: local
   hooks:
+    - id: check-unit-tests-do-not-import-models
+      name: Forbid ttnn unit tests from importing demo and transformer model packages
+      entry: python3 scripts/check_unit_tests_do_not_import_models.py
+      language: system
+      pass_filenames: false
+      # Editing the script rescans every unit test.
+      files: ^(tests/ttnn/unit_tests/.*\.py|scripts/check_unit_tests_do_not_import_models\.py)$
+- repo: local
+  hooks:
+    - id: check-ttnn-tests-do-not-import-shared-helpers
+      name: Forbid tests/ttnn from importing shared helpers through models
+      entry: python3 scripts/check_ttnn_tests_do_not_import_shared_helpers.py
+      language: system
+      pass_filenames: false
+      # Editing the script rescans every tests/ttnn file.
+      files: ^(tests/ttnn/.*\.py|scripts/check_ttnn_tests_do_not_import_shared_helpers\.py)$
+- repo: local
+  hooks:
     - id: check-kernel-cb-ptrs
       name: Forbid get_read_ptr on cb_reserve_back'd CBs (issue #39432)
       entry: python3 scripts/check_kernel_cb_ptrs.py
@@ -188,6 +206,7 @@ repos:
           scripts/validate_no_global_torch_imports\.py|
           scripts/(test_)?check_bool_from_arithmetic\.py|
           scripts/(test_)?check_redefined_helpers\.py|
+          scripts/(test_)?check_ttnn_tests_do_not_import_shared_helpers\.py|
           tt_metal/tt-llk/infra/check_dest_to_src_wait\.py|
           tt_metal/tt-llk/infra/check_mutex_balance\.py|
           tt_metal/tt-llk/infra/tests/test_check_dest_to_src_wait\.py
