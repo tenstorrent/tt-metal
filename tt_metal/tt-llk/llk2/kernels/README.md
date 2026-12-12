@@ -37,6 +37,18 @@ See the llk2 README.md for the API.
 - `ternary_sfpu_col_scalar_bcast_ttt.cpp`: twin for the Float32 lerp with a broadcast weight (BCAST_C).
 - `eltwise_sfpu.cpp`: twin of eltwise_sfpu_metal2.cpp for one-op chains (fill, clamp, silu, sin, cos; the factory
   picks the op with LLK2_UNARY_OP).
+- `sdpa_streaming.h` (namespace `sdpa2`): the streaming SDPA K step shared by the SDPA kernels (one Q chunk against
+  one K chunk of the online softmax on 1.0's CBs: S = QK^T with the partial-key mask stamp, seeded row max, P = exp
+  on the packer, L as per-tile L1 sums, alpha, U = PV, SALAD corrections, per-row normalization). Rounds in 1.0's
+  order (first P V row group split over QK-subblock-wide K blocks in L1, corrections added in L1): the kernel
+  tolerance needs it. The key range is run-time (one instantiation; the ring kernel's text must fit beside its
+  reader and writer). Use it for any streaming SDPA twin.
+- `ring_joint_sdpa.cpp`: twin of ring_joint_sdpa.cpp's streaming path (sdpa_ring_v2): ring iterations, skipped and
+  narrowed K chunks, m/L/U staging through the writer for more than one Q chunk per core.
+- `sdpa.cpp`: twin of sdpa.cpp. 16-bit Dest: its streaming path (sdpa_standard_v2), padded last K chunk included.
+  fp32 Dest (LLK2_DEST_FP32 = 1): its standard path with SDPA_EXACT_FP32_ROW_MAX (the VAE's attention): the SFPU
+  row max over Tf32 copies (copy .straight = false, vec_max, vec_reduce Max), mul_scalar + Exact exp, the writer's
+  padded mask added in place, first-column alpha and reciprocal, every in-place update of 1.0 as pop/reserve/push.
 - `datamove.h` (namespace `llk2_datamove`): the shared steps of the small data-movement twins, each with 1.0's buffer
   protocol: `tilize_row` / `tilize_blocks` (1.0 kernel_lib tilize: fast plan for bf16 rows >= 2 tiles in 1.0's
   fast_tilize chunks of 4, 5 = 2 + 3; exact plan in Dest-section chunks for fp32 / width 1), `untilize_blocks`
