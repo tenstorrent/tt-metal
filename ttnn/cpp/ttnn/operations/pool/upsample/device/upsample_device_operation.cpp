@@ -47,7 +47,7 @@ ttsl::hash::hash_t UpsampleOperation::compute_program_hash(const operation_attri
     // is the same either way.
     const auto full_hash = [&] {
         auto without_flag = args;
-        without_flag.runtime_shapes = false;
+        without_flag.runtime_shape = false;
         return ttsl::hash::hash_objects_with_default_seed(
             ttsl::hash::type_hash<UpsampleOperation>, without_flag, input);
     };
@@ -197,7 +197,7 @@ ttnn::Tensor upsample(
     const MemoryConfig& output_mem_config,
     const DeviceComputeKernelConfig& compute_kernel_config,
     const std::optional<ttnn::operations::sliding_window::SlidingWindowConfig>& sliding_window_config,
-    bool runtime_shapes) {
+    bool runtime_shape) {
     return ttnn::device_operation::launch<UpsampleOperation>(
         UpsampleParams{
             .scale_factor_h = scale_factor_h,
@@ -206,7 +206,7 @@ ttnn::Tensor upsample(
             .output_mem_config = output_mem_config,
             .compute_kernel_config = compute_kernel_config,
             .sliding_window_config = sliding_window_config,
-            .runtime_shapes = runtime_shapes},
+            .runtime_shape = runtime_shape},
         input_tensor);
 }
 
