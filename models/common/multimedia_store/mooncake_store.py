@@ -6,10 +6,10 @@
 ``MooncakeEmbeddingReader`` is an ``EmbeddingReader`` (reader.py):
 
 - ``fetch_batch(requests)`` reads one byte range from each of several values in one go: one batched lookup at the
-  master for the whole batch, plus, for whatever lives on other hosts, a second batched lookup and one batched
-  transfer. A batch with values on both this host and others then looks up this host's values once more, to renew
-  their leases after the transfer. ``fetch(media_key)`` is a batch of one whole value; ``size(media_key)`` returns a
-  value's length.
+  master for the whole batch, plus, for whatever lives on other hosts, a second batched lookup and a batched transfer
+  of one value per host, then one of the rest. A batch with values on both this host and others then looks up this
+  host's values once more, to renew their leases after the transfers. ``fetch(media_key)`` is a batch of one whole
+  value; ``size(media_key)`` returns a value's length.
 - A value in this host's segment comes back in place, read-only. A value in another host's segment is read into this
   reader's registered read buffer, which grows on demand, and comes back as a read-only view into it.
 - Push or pull: with a segment (PREFILL_MEDIA_STORE_BYTES > 0) writers put values on this host; with none (0) this
@@ -21,6 +21,13 @@
   Mooncake's binding raises. ``fetch`` and ``size`` raise a request's error instead of returning it.
 - ``stats`` counts hits, misses, errors, an unreachable master, read buffers that fail to register or unregister,
   bytes read, fetch latency and the read buffer's size.
+- Waits: ``open`` sets Mooncake's timeouts for calls to the master to 2 s (MC_RPC_TIMEOUT_MS,
+  MC_RPC_CONNECT_TIMEOUT_MS) and for a stalled TCP transfer to 5 s (TRANSFER_TIMEOUT_S), unless the deployment sets
+  them. Fetches fail without calling the master: in push mode while the client's last ping to it failed (one ping
+  over 2 s fails them until the next good one, a second later), in pull mode (no pings) for MASTER_RETRY_S once a
+  lookup finds it gone. Once a transfer from another host fails (TRANSFER_FAIL), the batch reads nothing more from it,
+  and reads from it fail without a transfer for HOST_RETRY_S, by when the master has dropped a host that stopped
+  pinging it and its values are Missing.
 
 Media keys are bytes, stored under their lowercase hex, or with MEDIA_STORE_KEY_TRANSFORM=none, as they are.
 ``MooncakeEmbeddingReader.open(config)`` starts the store from a
@@ -30,6 +37,7 @@ Media keys are bytes, stored under their lowercase hex, or with MEDIA_STORE_KEY_
 import atexit
 import contextlib
 import ctypes
+import os
 import threading
 import time
 from dataclasses import dataclass
@@ -42,8 +50,39 @@ from mooncake.store import MooncakeDistributedStore
 from models.common.multimedia_store.config import MediaEmbeddingStoreConfig
 from models.common.multimedia_store.reader import FetchRequest, Missing, StoreUnavailable
 
-# Mooncake ErrorCode the reader tells apart from other failures (mooncake-store/include/types.h).
+# Mooncake ErrorCodes the reader tells apart from other failures (mooncake-store/include/types.h).
 OBJECT_NOT_FOUND = -704
+# A transfer failed, e.g. the host holding the value didn't answer in time; can be every key's code when the whole batch
+# fails.
+TRANSFER_FAIL = -800
+RPC_ERRORS = range(-999, -899)  # the call to the master failed
+
+# Mooncake's bound on each call to the master (and to other stores), which setup() reads from these variables; unset,
+# it is 30 s.
+MASTER_RPC_TIMEOUT_MS = {"MC_RPC_TIMEOUT_MS": "2000", "MC_RPC_CONNECT_TIMEOUT_MS": "2000"}
+# In pull mode, how long fetches fail without calling the master after a lookup found it gone, rather than each waiting
+# out its timeouts.
+MASTER_RETRY_S = 10.0
+# Mooncake's bounds on a TCP transfer that stopped making progress, read on every transfer from these variables; unset,
+# they are 30 s. open() leaves them set, so other Mooncake clients in the process get them too.
+TRANSFER_TIMEOUT_S = {"MC_TCP_STATUS_TIMEOUT_SEC": "5", "MC_TCP_PROGRESS_TIMEOUT_SEC": "5"}
+# How long reads from a host fail without a transfer after one failed (TRANSFER_FAIL), rather than each waiting out the
+# transfer timeouts. At least the time the master takes to drop a host that stopped pinging it, with its default
+# --client_active_ttl_sec + --client_suspicion_ttl_sec (10 + 20 s), so a dead host's values are Missing by the end,
+# without connecting to it again: Mooncake doesn't bound a TCP connect.
+HOST_RETRY_S = 30.0
+
+
+@contextlib.contextmanager
+def _master_rpc_timeouts():
+    """Sets the MASTER_RPC_TIMEOUT_MS variables the deployment left unset, for the client's setup only."""
+    unset = {name: ms for name, ms in MASTER_RPC_TIMEOUT_MS.items() if name not in os.environ}
+    os.environ.update(unset)
+    try:
+        yield
+    finally:
+        for name in unset:
+            del os.environ[name]
 
 
 def _store_key(media_key: bytes, transform: str) -> str:
@@ -118,6 +157,8 @@ class _Value:
     size: int
     local_address: Optional[int]
     """The value's address in this process when it is in this host's segment, else None."""
+    segment: str
+    """The segment holding the value."""
 
 
 def _view_at(address: int, nbytes: int) -> memoryview:
@@ -144,14 +185,19 @@ class MooncakeEmbeddingReader:
     progress. Still use a reader from one thread at a time: a view into the read buffer is overwritten by the next
     fetch, whichever thread makes it."""
 
-    def __init__(self, client, segment: str, key_transform: str = "hex"):
+    def __init__(self, client, segment: str, key_transform: str = "hex", pull: bool = False):
         self._client = client
+        self._pull = pull  # no segment, so Mooncake doesn't ping the master
         self.segment = segment
         """This host's segment name, the preferred_segment writers use."""
         self.key_transform = key_transform
         """How media keys become store keys (MediaEmbeddingStoreConfig.key_transform)."""
         self.stats = MediaEmbeddingReaderStats()
         self._read_buffer = np.empty(0, dtype=np.uint8)  # registered on the first read from another host
+        # Old read buffers Mooncake refused to unregister: it may still use them.
+        self._unreleased: list[np.ndarray] = []
+        self._master_retry_at = 0.0  # time.monotonic() before which fetches fail without calling the master
+        self._host_retry_at: dict[str, float] = {}  # host -> time.monotonic() before which reads from it fail
         self._closed = False
         self._lock = threading.Lock()  # held by each read and by close()
 
@@ -161,15 +207,24 @@ class MooncakeEmbeddingReader:
         Raises StoreUnavailable if it can't, having closed the client: setup can fail partway, after starting threads
         or binding the segment's port."""
         t0 = time.perf_counter()
+        for name, seconds in TRANSFER_TIMEOUT_S.items():
+            os.environ.setdefault(name, seconds)
         try:
             client = MooncakeDistributedStore()
         except Exception as e:
             raise StoreUnavailable(f"creating a Mooncake client raised {e!r}") from e
         try:
             # local_buffer_size 0: reads from other hosts land in this reader's own registered read buffer.
-            rc = client.setup(
-                config.segment, config.metadata, config.segment_bytes, 0, config.protocol, config.device, config.master
-            )
+            with _master_rpc_timeouts():
+                rc = client.setup(
+                    config.segment,
+                    config.metadata,
+                    config.segment_bytes,
+                    0,
+                    config.protocol,
+                    config.device,
+                    config.master,
+                )
             if rc != 0:
                 raise StoreUnavailable(
                     f"Mooncake setup failed ({rc}): segment {config.segment}, master {config.master}, "
@@ -186,7 +241,7 @@ class MooncakeEmbeddingReader:
             raise StoreUnavailable(
                 f"starting the Mooncake client (segment {config.segment}, master {config.master}) raised {e!r}"
             ) from e
-        reader = cls(client, segment, config.key_transform)
+        reader = cls(client, segment, config.key_transform, pull=not config.segment_bytes)
         atexit.register(reader.close)  # close() unregisters it, so a closed reader isn't kept alive until exit
         mode = "push" if config.segment_bytes else "pull"
         logger.info(
@@ -213,8 +268,8 @@ class MooncakeEmbeddingReader:
             atexit.unregister(self.close)
             logger.info(f"[media_embedding_reader] closing segment {self.segment}: {self.stats.snapshot()}")
             self._client.close()
-            self._read_buffer = np.empty(0, dtype=np.uint8)  # views a caller still holds keep the old one alive
-            self.stats.read_buffer_bytes = 0
+            self._use_read_buffer(None)  # views a caller still holds keep the old one alive
+            self._unreleased.clear()
         finally:
             self._lock.release()
 
@@ -278,6 +333,7 @@ class MooncakeEmbeddingReader:
         local, remote = [], []  # (request index, store key, offset, length)
         try:
             located = self._locate(list(dict.fromkeys(k for k in keys if k is not None)))
+            now = time.monotonic()
             for i, (r, key) in enumerate(zip(requests, keys)):
                 if key is None:  # _store_key rejected it
                     continue
@@ -289,9 +345,16 @@ class MooncakeEmbeddingReader:
                 if r.offset < 0 or length < 0 or r.offset + length > value.size:
                     results[i] = ValueError(f"range ({r.offset}, {r.length}) outside the {value.size} B value {key!r}")
                     continue
-                (local if value.local_address is not None else remote).append((i, key, r.offset, length))
+                if value.local_address is not None:
+                    local.append((i, key, r.offset, length))
+                elif length and now < self._host_retry_at.get(value.segment, 0.0):
+                    results[i] = StoreUnavailable(
+                        f"{key}: a transfer from {value.segment} failed less than {HOST_RETRY_S} s ago"
+                    )
+                else:
+                    remote.append((i, key, r.offset, length))
             if remote:
-                self._read_remote(remote, results)
+                self._read_remote(remote, results, located)
                 if local:
                     # The remote read can outlast the lookup's lease on the local values, after which the master may
                     # remove them. Looking them up again renews the lease right before their views go to the caller,
@@ -330,13 +393,23 @@ class MooncakeEmbeddingReader:
         # Mooncake reports most failures in its results: an unreachable master leaves keys out of the lookup and gives
         # transfers a negative code. _store_errors covers the binding raising instead.
         with self._store_errors("lookup"):
+            if time.monotonic() < self._master_retry_at:
+                self._unreachable()
+            # health_check reads the client's pings to the master without calling it. Mooncake pings only from a
+            # client with a segment.
+            if self._client.health_check() != 0:
+                self._unreachable()
             found = self._client.batch_get_replica_desc(keys)
             # The lookup leaves out a key with no value, but also one it failed to look up, even with the master's
             # heartbeat healthy. Only a key Mooncake says doesn't exist is Missing; that check is one more round trip,
             # for the misses only.
             left_out = [key for key in keys if not found.get(key)]
             exists = dict(zip(left_out, self._client.batch_is_exist(left_out), strict=True)) if left_out else {}
-            if any(exists.values()) and self._client.health_check() != 0:
+            # A lookup that found any key means the master is up. One that found none, with the check failing too, means
+            # it is gone, or too slow to answer within its timeouts.
+            if len(left_out) == len(keys) and all(code in RPC_ERRORS for code in exists.values()):
+                if self._pull:
+                    self._master_retry_at = time.monotonic() + MASTER_RETRY_S
                 self._unreachable()
             out = {}
             for key in keys:
@@ -356,45 +429,73 @@ class MooncakeEmbeddingReader:
                     out[key] = Missing(f"{key}: not a complete memory replica ({replicas[0].status.name})")
                 else:
                     d = replicas[0].get_memory_descriptor().buffer_descriptor
-                    out[key] = _Value(d.size, d.buffer_address if d.transport_endpoint == self.segment else None)
+                    local_address = d.buffer_address if d.transport_endpoint == self.segment else None
+                    out[key] = _Value(d.size, local_address, d.transport_endpoint)
             return out
 
     def _unreachable(self) -> NoReturn:
         self.stats.event("unreachable")
         raise StoreUnavailable(f"Mooncake master is unreachable (segment {self.segment})")
 
+    def _use_read_buffer(self, buffer: Optional[np.ndarray]) -> None:
+        self._read_buffer = np.empty(0, dtype=np.uint8) if buffer is None else buffer
+        self.stats.read_buffer_bytes = self._read_buffer.nbytes
+
+    def _new_registered_buffer(self, sizes) -> tuple[Optional[np.ndarray], bool]:
+        """A new buffer of the first of sizes that can be allocated and registered, or None, and whether Mooncake
+        refused one."""
+        refused = False
+        for size in sizes:
+            try:
+                buffer = np.empty(size, dtype=np.uint8)
+            except MemoryError:
+                continue
+            if self._client.register_buffer(buffer.ctypes.data, size) == 0:
+                return buffer, refused
+            refused = True
+            del buffer  # before allocating the next size
+        return None, refused
+
     def _grow_read_buffer(self, nbytes: int) -> None:
-        """Make the read buffer at least nbytes, doubling it, or exactly nbytes when the doubled size cannot be
-        registered. When neither size registers, no read buffer is left; a failed unregistration keeps the old one.
-        Either failure raises StoreUnavailable."""
+        """Make the read buffer at least nbytes, doubling it, or exactly nbytes when the doubled size can't be allocated
+        or registered. The old buffer stays registered until a new one is; only when Mooncake refuses the new one beside
+        it (RDMA pins both, within `ulimit -l`) is it unregistered first, and registered again if no new one fits.
+        Raises StoreUnavailable when the buffer can't grow."""
         if nbytes <= self._read_buffer.nbytes:
             return
-        doubled = max(nbytes, 2 * self._read_buffer.nbytes)
-        if self._read_buffer.nbytes:  # views a caller still holds keep the old buffer alive; it is only unregistered
-            rc = self._client.unregister_buffer(self._read_buffer.ctypes.data)
-            if rc != 0:  # Mooncake may still hold the registration, so keep the buffer it points at
-                raise StoreUnavailable(f"unregistering the {self._read_buffer.nbytes} B read buffer failed: {rc}")
-            self._read_buffer = np.empty(0, dtype=np.uint8)
-            self.stats.read_buffer_bytes = 0
-        for size in dict.fromkeys((doubled, nbytes)):
-            buffer = np.empty(size, dtype=np.uint8)
-            rc = self._client.register_buffer(buffer.ctypes.data, size)
-            if rc == 0:
-                break
-        else:
-            raise StoreUnavailable(f"registering a {size} B read buffer failed: {rc}")
-        self._read_buffer = buffer
-        self.stats.read_buffer_bytes = size
-        logger.info(f"[media_embedding_reader] read buffer is now {size} B")
+        old = self._read_buffer
+        sizes = dict.fromkeys((max(nbytes, 2 * old.nbytes), nbytes))
+        new, refused = self._new_registered_buffer(sizes)
+        if old.nbytes and (new is not None or refused):
+            try:
+                rc = self._client.unregister_buffer(old.ctypes.data)
+            except Exception as e:
+                rc = repr(e)
+            if rc != 0:  # Mooncake may still use the old buffer, so it is never freed
+                if new is None:
+                    raise StoreUnavailable(f"unregistering the {old.nbytes} B read buffer failed: {rc}")
+                self.stats.event("read_buffer_failures")
+                logger.warning(f"[media_embedding_reader] unregistering the {old.nbytes} B read buffer failed: {rc}")
+                self._unreleased.append(old)
+            elif new is None:
+                self._use_read_buffer(None)
+                new, _ = self._new_registered_buffer(sizes)
+                if new is None and self._client.register_buffer(old.ctypes.data, old.nbytes) == 0:
+                    self._use_read_buffer(old)
+        if new is None:
+            raise StoreUnavailable(f"allocating or registering a {nbytes} B read buffer failed")
+        self._use_read_buffer(new)
+        logger.info(f"[media_embedding_reader] read buffer is now {new.nbytes} B")
 
-    def _read_remote(self, remote: list[tuple[int, str, int, int]], results: list) -> None:
-        """Reads the remote requests' ranges in one batched transfer into the read buffer and stores a view of each,
-        or the error Mooncake gave its range, in results; the same StoreUnavailable for each when no read buffer
-        registers. Mooncake rejects empty ranges, so those are not read and come back empty. Raises StoreUnavailable
-        when a range fails with the master down.
+    def _read_remote(self, remote: list[tuple[int, str, int, int]], results: list, located: dict[str, _Value]) -> None:
+        """Reads the remote requests' ranges into the read buffer and stores a view of each, or the error Mooncake
+        gave its range, in results; the same StoreUnavailable for each when no read buffer registers. Mooncake rejects
+        empty ranges, so those are not read and come back empty. Raises StoreUnavailable when a range fails with the
+        master down. A host a transfer failed from (TRANSFER_FAIL) is not read from for HOST_RETRY_S.
 
-        The transfer reads from a snapshot of the keys' locations, one batched lookup at the master; a plain
-        get_into_ranges would look each key up again on top of that."""
+        The transfers read from a snapshot of the keys' locations, one batched lookup at the master, which Mooncake
+        repeats before the second transfer if the first outlasted half the keys' lease; a plain get_into_ranges would
+        look each key up again on top of that."""
         by_key: dict[str, list[tuple[int, int, int, int]]] = {}  # key -> [(request index, dst, offset, length)]
         dst = 0
         for i, key, offset, length in remote:
@@ -410,30 +511,64 @@ class MooncakeEmbeddingReader:
                 self._grow_read_buffer(dst)
             except StoreUnavailable as e:
                 self.stats.event("read_buffer_failures")
+                logger.warning(f"[media_embedding_reader] {e}; the read buffer is {self._read_buffer.nbytes} B")
                 e = e.with_traceback(None)  # kept past this call: drop the frames, and the buffer that failed
                 for reads in by_key.values():
                     for i, _, _, _ in reads:
                         results[i] = e
                 return
-            keys = list(by_key)
-            snapshot = self._client.prepare_get_into_ranges_snapshot(keys)
-            got = self._client.get_into_ranges_from_snapshot(
-                snapshot,
-                [self._read_buffer.ctypes.data],
-                [keys],
-                [[[d for _, d, _, _ in by_key[k]] for k in keys]],
-                [[[o for _, _, o, _ in by_key[k]] for k in keys]],
-                [[[n for _, _, _, n in by_key[k]] for k in keys]],
-            )[0]
-            # One code per range, as requested: a key Mooncake can't read gets its error in every range.
-            for key, rcs in zip(keys, got, strict=True):
-                for rc, (i, d, offset, length) in zip(rcs, by_key[key], strict=True):
-                    if rc == OBJECT_NOT_FOUND:
-                        results[i] = Missing(key)
-                    elif rc != length:
-                        results[i] = StoreUnavailable(f"{key}: read {rc} of {length} B at {offset}")
-                    else:
-                        results[i] = memoryview(self._read_buffer[d : d + length]).toreadonly()
+            snapshot = self._client.prepare_get_into_ranges_snapshot(list(by_key))
+            # A host that stopped answering costs each of its keys the transfer timeouts in turn, so the first transfer
+            # reads one key per host, and the second the rest from the hosts that answered.
+            first: dict[str, str] = {}  # host -> its first key
+            for key in by_key:
+                first.setdefault(located[key].segment, key)
+            failed_hosts = {
+                located[key].segment for key in self._transfer(snapshot, list(first.values()), by_key, results)
+            }
+            rest = []
+            for key in by_key:
+                host = located[key].segment
+                if first[host] == key:
+                    continue
+                if host in failed_hosts:
+                    for i, _, _, _ in by_key[key]:
+                        results[i] = StoreUnavailable(f"{key}: a transfer from {host} failed")
+                else:
+                    rest.append(key)
+            failed_hosts |= {located[key].segment for key in self._transfer(snapshot, rest, by_key, results)}
             failed = any(isinstance(results[i], StoreUnavailable) for reads in by_key.values() for i, _, _, _ in reads)
             if failed and self._client.health_check() != 0:
                 self._unreachable()
+            for host in failed_hosts:
+                self._host_retry_at[host] = time.monotonic() + HOST_RETRY_S
+                logger.warning(
+                    f"[media_embedding_reader] a transfer from {host} failed; not reading from it for {HOST_RETRY_S} s"
+                )
+
+    def _transfer(self, snapshot, keys: list[str], by_key: dict, results: list) -> set[str]:
+        """Reads the keys' ranges in one batched transfer, storing in results a view of each or the error Mooncake gave
+        it. Returns the keys whose transfer failed (TRANSFER_FAIL)."""
+        if not keys:
+            return set()
+        got = self._client.get_into_ranges_from_snapshot(
+            snapshot,
+            [self._read_buffer.ctypes.data],
+            [keys],
+            [[[d for _, d, _, _ in by_key[k]] for k in keys]],
+            [[[o for _, _, o, _ in by_key[k]] for k in keys]],
+            [[[n for _, _, _, n in by_key[k]] for k in keys]],
+        )[0]
+        failed = set()
+        # One code per range, as requested: a key Mooncake can't read gets its error in every range.
+        for key, rcs in zip(keys, got, strict=True):
+            if TRANSFER_FAIL in rcs:
+                failed.add(key)
+            for rc, (i, d, offset, length) in zip(rcs, by_key[key], strict=True):
+                if rc == OBJECT_NOT_FOUND:
+                    results[i] = Missing(key)
+                elif rc != length:
+                    results[i] = StoreUnavailable(f"{key}: read {rc} of {length} B at {offset}")
+                else:
+                    results[i] = memoryview(self._read_buffer[d : d + length]).toreadonly()
+        return failed
