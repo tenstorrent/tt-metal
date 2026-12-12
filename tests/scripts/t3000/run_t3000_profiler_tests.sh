@@ -93,7 +93,7 @@ run_multi_host_tracy_smoke() {
 
 run_device_profiler_test() {
     remove_default_log_locations
-    TT_METAL_DEVICE_PROFILER=1 pytest $PROFILER_TEST_SCRIPTS_ROOT/test_device_profiler.py --noconftest --timeout 360
+    TT_METAL_DEVICE_PROFILER=1 pytest $PROFILER_TEST_SCRIPTS_ROOT/test_device_profiler.py $PROFILER_TEST_SCRIPTS_ROOT/test_noc_trace_transfer_size.py --noconftest --timeout 360
 }
 
 run_perf_op_report_test() {
