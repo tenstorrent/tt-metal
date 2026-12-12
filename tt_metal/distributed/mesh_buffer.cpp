@@ -405,7 +405,7 @@ bool MeshBuffer::is_allocated() const {
 MeshBuffer::~MeshBuffer() { deallocate(); }
 
 MeshBuffer::MeshBuffer(MeshBuffer&& other) noexcept :
-    config_((Inspector::mesh_buffer_deallocated(&other), other.config_)),
+    config_(other.config_),
     device_local_config_(std::move(other.device_local_config_)),
     mesh_device_(std::move(other.mesh_device_)),
     devices_lifetime_(std::move(other.devices_lifetime_)),
@@ -416,16 +416,15 @@ MeshBuffer::MeshBuffer(MeshBuffer&& other) noexcept :
     state_(std::move(other.state_)),
     built_device_buffers_(std::move(other.built_device_buffers_)),
     cached_close_count_(other.cached_close_count_.load(std::memory_order_relaxed)) {
+    Inspector::mesh_buffer_moved(&other, this);
     other.state_ = DeallocatedState{};
     other.address_ = 0;
     other.device_local_size_ = 0;
-    Inspector::mesh_buffer_allocated(this);
 }
 
 MeshBuffer& MeshBuffer::operator=(MeshBuffer&& other) noexcept {
     if (this != &other) {
         deallocate();
-        Inspector::mesh_buffer_deallocated(&other);
         config_ = other.config_;
         device_local_config_ = std::move(other.device_local_config_);
         mesh_device_ = std::move(other.mesh_device_);
@@ -438,10 +437,10 @@ MeshBuffer& MeshBuffer::operator=(MeshBuffer&& other) noexcept {
         built_device_buffers_ = std::move(other.built_device_buffers_);
         cached_close_count_.store(other.cached_close_count_.load(std::memory_order_relaxed), std::memory_order_relaxed);
 
+        Inspector::mesh_buffer_moved(&other, this);
         other.state_ = DeallocatedState{};
         other.address_ = 0;
         other.device_local_size_ = 0;
-        Inspector::mesh_buffer_allocated(this);
     }
     return *this;
 }

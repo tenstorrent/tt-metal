@@ -12,19 +12,27 @@
 #include <atomic>
 #include <cstddef>
 #include <optional>
+#include <unordered_map>
 #include <unordered_set>
 #include <vector>
 
+namespace tt::tt_metal {
+class MetalContext;
+class MetalEnvImpl;
+}  // namespace tt::tt_metal
+
 namespace tt::tt_metal::inspector {
 
+// An inspector session: the inspector state of one MetalContext (and the MetalEnv it uses), owned by that context.
 class Data {
 public:
     ~Data();
 
 private:
-    Data(
-        std::optional<int> rank,
-        ContextId context_id);  // NOLINT - False alarm, tt::tt_metal::Inspector is calling this constructor.
+    // `context` must outlive this object.
+    Data(MetalContext& context, std::optional<int> rank, uint64_t fw_hash);
+
+    const llrt::RunTimeOptions& rtoptions() const;
 
     void serialize_rpc();
     RpcServer& get_rpc_server();
@@ -58,7 +66,12 @@ private:
         const std::unordered_map<tt_cxy_pair, CoreInfo>& core_info,
         const std::unordered_map<ChipId, std::vector<uint32_t>>& cq_to_event_by_device);
 
-    ContextId context_id;  // Owning MetalContext's id
+    // The owning MetalContext, for runtime state (device manager, build envs).
+    MetalContext& context_;
+    // The MetalEnv used by the owning context, for low level queries (HAL, cluster, rtoptions, control plane,
+    // system mesh). Do not cache the control plane or system mesh: the env rebuilds them when fabric is
+    // reconfigured. Inspector settings are read through the env's rtoptions on demand.
+    MetalEnvImpl& env_;
 
     inspector::Logger logger;
     RpcServerController rpc_server_controller;
@@ -98,9 +111,12 @@ private:
     std::mutex kernel_path_mutex;
     std::unordered_map<int, std::vector<std::string>> kernel_id_to_processor_elf_paths;
 
-    // fw_compile_hash needs to be atomic because it is set in MetalContext::initialize()
-    std::atomic<uint64_t> fw_compile_hash;
+    const uint64_t fw_compile_hash;
     friend class tt::tt_metal::Inspector;
 };
+
+// Track active inspector sessions and prune per-buffer routing entries when a session ends.
+void on_session_created();
+void on_session_destroyed(ContextId context_id);
 
 }  // namespace tt::tt_metal::inspector
