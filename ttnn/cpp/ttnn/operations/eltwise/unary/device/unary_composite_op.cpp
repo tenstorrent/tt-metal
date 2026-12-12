@@ -108,26 +108,40 @@ Tensor _reciprocal_from_bits(const Tensor& scale_bits, const std::optional<Memor
         ttnn::subtract(reciprocal_bits, scale_bits, std::nullopt, output_mem_config), _float_dtype_of_bits(scale_bits));
 }
 
-// mean((d / scale)^2) over H x W, from |d|: every |d| / scale is below 2, or below 4 where the
-// scale is capped at 2^126. The square rides on the multiply by 1 / scale, which overwrites |d| in
-// place, as in _mean_squared_deviation_hw.
-Tensor _mean_of_squares(
-    const Tensor& y,
-    const Tensor& abs_deviation,
-    const Tensor& reciprocal_of_scale,
-    const std::optional<MemoryConfig>& output_mem_config) {
+// (d / scale)^2 from |d|: every |d| / scale is below 2, or below 4 where the scale is capped at
+// 2^126. The square rides on the multiply by 1 / scale, which overwrites |d| in place.
+Tensor _scaled_square(const Tensor& abs_deviation, const Tensor& reciprocal_of_scale) {
     const std::array square_of_scaled = {
         operations::unary::EltwiseUnaryWithParam{operations::unary::UnaryOpType::SQUARE}};
-    Tensor sqr_x = ttnn::multiply_(abs_deviation, reciprocal_of_scale, square_of_scaled);
+    return ttnn::multiply_(abs_deviation, reciprocal_of_scale, square_of_scaled);
+}
+
+// The reduction that _mean_of_squares ends with. Both divide by the logical H * W and leave out the
+// tile padding, so both give the mean. They are not the same reduce program for every dtype and
+// shape, so each op keeps the one it had.
+enum class HwReduction {
+    // ttnn::mean over the last two dimensions: var_hw and std_hw.
+    MEAN,
+    // ttnn::sum over dimensions 2 and 3 of a rank 4 tensor, with 1 / (H * W) as its scaler: normalize_hw.
+    SCALED_SUM,
+};
+
+// mean((d / scale)^2) over H x W, from the squares that _scaled_square leaves. normalize_hw, var_hw
+// and std_hw all reduce here, so a change to the padding or to the divisor reaches the three of them.
+Tensor _mean_of_squares(const Tensor& scaled_square, HwReduction reduction) {
+    if (reduction == HwReduction::MEAN) {
+        ttsl::SmallVector<int> dims = {-2, -1};
+        return ttnn::mean(scaled_square, dims, true);
+    }
     ttsl::SmallVector<int> dims = {2, 3};
     constexpr float correction = 0.0f;
-    const auto& logical_shape = y.logical_shape();
+    const auto& logical_shape = scaled_square.logical_shape();
     const auto rank = logical_shape.rank();
     TT_FATAL(rank == 4, "normalize_hw requires rank 4 tensor, got rank {}", rank);
     const uint64_t logical_elements = static_cast<uint64_t>(logical_shape[2]) * logical_shape[3];
     const float divisor = static_cast<float>(logical_elements) - correction;
     const float scale = (divisor > 0.0f) ? (1.0f / divisor) : 0.0f;
-    return ttnn::sum(sqr_x, dims, true, output_mem_config, std::nullopt, scale);
+    return ttnn::sum(scaled_square, dims, true, std::nullopt, std::nullopt, scale);
 }
 
 }  // namespace
@@ -236,11 +250,8 @@ ScaledMeanSquaredDeviation _mean_squared_deviation_hw(const Tensor& y) {
     Tensor abs_deviation = ttnn::subtract(
         y, mean_y, std::nullopt, std::nullopt, std::nullopt, abs_of_difference, {}, {}, fast_and_approximate_mode);
     const Tensor scale_bits = _deviation_scale_bits(abs_deviation, std::nullopt);
-    const std::array square_of_scaled = {
-        operations::unary::EltwiseUnaryWithParam{operations::unary::UnaryOpType::SQUARE}};
-    Tensor scaled_square =
-        ttnn::multiply_(abs_deviation, _reciprocal_from_bits(scale_bits, std::nullopt), square_of_scaled);
-    return {ttnn::mean(scaled_square, dims, true), _scale_from_bits(scale_bits)};
+    Tensor scaled_square = _scaled_square(abs_deviation, _reciprocal_from_bits(scale_bits, std::nullopt));
+    return {_mean_of_squares(scaled_square, HwReduction::MEAN), _scale_from_bits(scale_bits)};
 }
 
 std::vector<Tensor> split_tensor_for_glu(
@@ -339,7 +350,8 @@ Tensor normalize_hw(const Tensor& y, const std::optional<MemoryConfig>& output_m
     Tensor abs_deviation = ttnn::abs(y_minus_mean_y);
     const Tensor scale_bits = detail::_deviation_scale_bits(abs_deviation, std::nullopt);
     const Tensor reciprocal_of_scale = detail::_reciprocal_from_bits(scale_bits, std::nullopt);
-    Tensor scaled_var = detail::_mean_of_squares(y, abs_deviation, reciprocal_of_scale, std::nullopt);
+    Tensor scaled_var = detail::_mean_of_squares(
+        detail::_scaled_square(abs_deviation, reciprocal_of_scale), detail::HwReduction::SCALED_SUM);
     abs_deviation.deallocate();
     // The rsqrt writes its result in scaled_var's format before the multiply reads it, and makes inf of the zero tile
     // padding. In bfloat8_b that inf would flush the real value beside it to 0, so the rsqrt reads a bfloat16 copy.
