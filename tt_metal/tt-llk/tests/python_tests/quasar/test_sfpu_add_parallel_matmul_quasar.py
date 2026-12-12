@@ -65,6 +65,7 @@ from helpers.test_variant_parameters import (
     OVERLAPPED_WORKLOAD,
     SFPU_IMPL,
     SRCS_FORCED_AHEAD_NOPS,
+    SRCS_TTI_THREE_PAIRS,
     TILE_COUNT,
     UNPACK_TRANS_FACES,
 )
@@ -193,7 +194,7 @@ def _repeated_run_combinations(format_filter):
 
 # Back-to-back run() calls with no idle wait between them: the split read-bank release and the
 # prologue (up to three slices) carry SrcS bank and L1 index state across calls. Float16_b and Float32 SrcS
-# input cover the 16-bit and 32-bit slice layouts.
+# input cover the 16-bit and 32-bit slice layouts of the default add; the raw TTI add runs in the tti_three_pairs ids.
 CONSECUTIVE_RUNS_COMBINATIONS = _repeated_run_combinations(
     lambda fmt: fmt.input_format in (DataFormat.Float16_b, DataFormat.Float32)
     and fmt.output_format == fmt.input_format
@@ -209,6 +210,20 @@ FORCED_AHEAD_COMBINATIONS = _repeated_run_combinations(
     or (
         fmt.input_format == DataFormat.MxFp8P
         and fmt.output_format == DataFormat.Float16_b
+    )
+)
+
+
+# 16-bit SrcS inputs, for the raw TTI add run with the three-pair unpack order.
+TTI_THREE_PAIRS_COMBINATIONS = _repeated_run_combinations(
+    lambda fmt: fmt.input_format
+    in (DataFormat.Float16, DataFormat.Float16_b, DataFormat.MxFp8P)
+    and (
+        fmt.output_format == fmt.input_format
+        or (
+            fmt.input_format == DataFormat.MxFp8P
+            and fmt.output_format == DataFormat.Float16_b
+        )
     )
 )
 
@@ -473,4 +488,35 @@ def test_sfpu_add_parallel_matmul_quasar_forced_ahead(
         input_B_dimensions,
         loop_factor=3,
         extra_templates=[SRCS_FORCED_AHEAD_NOPS(forced_ahead_nops)],
+    )
+
+
+# The raw TTI add keeps two unpack pairs in flight on a 16-bit layout (the SFPLOADMACRO add runs three). Result-checked
+# run of the raw TTI add with three pairs, unforced (0 SFPNOPs) and with the SFPU thread held before each load phase.
+@pytest.mark.quasar
+@parametrize(
+    **flat_axes(PARALLEL_MATMUL_ADD_FLAT_NAMES, TTI_THREE_PAIRS_COMBINATIONS),
+    forced_ahead_nops=[0, 32, 256],
+)
+def test_sfpu_add_parallel_matmul_quasar_tti_three_pairs(
+    formats,
+    dest_acc,
+    dest_sync,
+    add_input_dimensions,
+    input_A_dimensions,
+    input_B_dimensions,
+    forced_ahead_nops,
+):
+    test_sfpu_add_parallel_matmul_quasar(
+        formats,
+        dest_acc,
+        dest_sync,
+        add_input_dimensions,
+        input_A_dimensions,
+        input_B_dimensions,
+        loop_factor=3,
+        extra_templates=[
+            SRCS_FORCED_AHEAD_NOPS(forced_ahead_nops),
+            SRCS_TTI_THREE_PAIRS(),
+        ],
     )

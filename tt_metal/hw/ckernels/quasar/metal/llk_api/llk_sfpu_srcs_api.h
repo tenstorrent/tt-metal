@@ -147,11 +147,17 @@ inline void SfpuSrcsOpBase<Op, 2>::run(const std::uint32_t num_tiles) {
     }
 
     // The unpack of slice g + ahead is issued while slice g is processed. A split_release op (load() / op_store())
-    // frees the SrcS read bank in load(), so its unpack runs further ahead. A 16-bit layout runs two slices ahead
-    // (two banks): the in0 unpack goes before load() (its SrcS write waits for the bank to be released) and the in1
-    // unpack right after it. A 32-bit layout issues the whole pair of slice g+3 right after load(), so the L1 read
-    // overlaps the SFPU work. Other ops run one ahead. g runs over num_tiles * slices.
-    constexpr bool early_pair = Op::split_release && Op::Layout::is_32bit;
+    // frees the SrcS read bank in load(), so its unpack runs further ahead, as its Op::unpack_pair_ahead says. Without
+    // it the unpack runs two slices ahead (two banks): the in0 unpack of slice g+2 goes before load() (its SrcS write
+    // waits for the bank to be released) and the in1 unpack right after it. With it the whole pair of slice g+3 follows
+    // load(), so the L1 read overlaps the SFPU work. Other ops run one ahead. g runs over num_tiles * slices.
+    constexpr bool early_pair = [] {
+        if constexpr (Op::split_release) {
+            return Op::unpack_pair_ahead;
+        } else {
+            return false;
+        }
+    }();
     // Bound on `ahead`, measured on the Quasar emulator (Float32, 16 slices per tile, the SFPU thread held for 256
     // SFPNOPs before each load phase): the early pair 3, 4, 6, 8, 12 and 16 slices ahead completes with correct
     // results. At 16 every slice of the tile is unpacked before the first load(). No stall was found up to

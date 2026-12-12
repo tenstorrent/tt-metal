@@ -71,8 +71,9 @@ struct SrcsLayout {
  *        op and packs the result to L1. Op supplies Layout and either calculate() or, with split_release = true,
  *        load() and op_store(); it may supply init_op() and hw_clears_valids.
  *
- * A split op (see SfpuSrcsOpCommon) must set hw_clears_valids; run() calls load(), then issues the unpack of slice g+2,
- * then calls op_store(). The bank-release rule it relies on is stated once, at split_release in ckernel_sfpu_add.h.
+ * A split op (see SfpuSrcsOpCommon) must set hw_clears_valids and declare unpack_pair_ahead; run() calls load() and
+ * op_store() per slice with the next unpacks issued around load(). The bank-release rule it relies on is stated once, at
+ * split_release in ckernel_sfpu_add.h.
  *
  * @tparam Op: The op type deriving from this base.
  * @tparam L1_INPUTS: Number of inputs unpacked from L1, values = <1/2>
@@ -90,11 +91,15 @@ struct SfpuSrcsOpCommon {
     // True when the op's own instructions release the SrcS banks (SFPLOADMACRO, or the SFPLOAD done bit and the
     // srcs_wr_done SFPNOP).
     static constexpr bool hw_clears_valids = false;
-    // True when the op has load() / op_store() phases instead of calculate() and releases the SrcS read bank on its
-    // last load (done=1). run() then issues the unpack pairs ahead of the loads: the in0 unpack of slice g+2 before
-    // load() of slice g (its SrcS write stalls until the bank is released) and the in1 unpack between load() and
-    // op_store(), or on a 32-bit layout the whole pair of slice g+3 after load(). The bank-release rule is in
-    // ckernel_sfpu_add.h (split_release).
+    // True when the op has load() / op_store() phases instead of calculate() and releases the SrcS read bank on its last
+    // load (done=1). run() then issues the unpack ahead of the loads. The bank-release rule is in ckernel_sfpu_add.h
+    // (split_release).
+    //
+    // A split_release op must also declare `static constexpr bool unpack_pair_ahead` (no default, so a missing member
+    // is a compile error in run()), which picks how far ahead the unpack runs:
+    //  - false: two slices ahead. The in0 unpack of slice g+2 goes before load() of slice g (its SrcS write stalls
+    //    until the bank is released), the in1 unpack between load() and op_store().
+    //  - true: three slices ahead. The whole pair of slice g+3 follows load(), so the L1 read overlaps the SFPU work.
     static constexpr bool split_release = false;
 
     static void init_op() {}

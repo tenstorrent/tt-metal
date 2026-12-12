@@ -177,16 +177,30 @@ using namespace ckernel::sfpu;
 
 #ifdef SRCS_FORCED_AHEAD_NOPS
 // The add op with SRCS_FORCED_AHEAD_NOPS SFPNOPs before each load phase, so the production SfpuSrcsOpBase<Op, 2>::run is
-// the code under test: it issues the unpacks as the layout's schedule says (16-bit: the in0 unpack of slice g+2 first,
-// so its SrcS write meets the bank slice g still holds; 32-bit: the pair of slice g+3 after load()) while the SFPU
-// thread waits in the NOPs. A wrong result means the SrcS write did not hold. Layouts without a split release
-// (calculate()) run unchanged.
-template <typename AddOp>
-struct ForcedAheadAddOp : SfpuSrcsOpBase<ForcedAheadAddOp<AddOp>, 2>
+// the code under test: it issues the unpacks as the op's unpack_pair_ahead says (false: the in0 unpack of slice g+2
+// first, so its SrcS write meets the bank slice g still holds, and the in1 unpack after load(); true: the whole pair of
+// slice g+3 after load()) while the SFPU thread waits in the NOPs. A wrong result means the SrcS write did not hold.
+// Layouts without a split release (calculate()) run unchanged. With THREE_PAIRS the op runs the three-pair order
+// whatever its own trait says. The CRTP base is this exact specialization (THREE_PAIRS included), so run() reads the
+// unpack_pair_ahead below.
+template <typename AddOp, bool THREE_PAIRS = false>
+struct ForcedAheadAddOp : SfpuSrcsOpBase<ForcedAheadAddOp<AddOp, THREE_PAIRS>, 2>
 {
     using Layout                           = typename AddOp::Layout;
     static constexpr bool hw_clears_valids = AddOp::hw_clears_valids;
     static constexpr bool split_release    = AddOp::split_release;
+    // Only a split_release op declares the trait; run() reads it for those only.
+    static constexpr bool unpack_pair_ahead = []
+    {
+        if constexpr (AddOp::split_release)
+        {
+            return THREE_PAIRS || AddOp::unpack_pair_ahead;
+        }
+        else
+        {
+            return false;
+        }
+    }();
 
     static void init_op()
     {
@@ -212,6 +226,27 @@ struct ForcedAheadAddOp : SfpuSrcsOpBase<ForcedAheadAddOp<AddOp>, 2>
         AddOp::calculate();
     }
 };
+
+#ifdef SRCS_TTI_THREE_PAIRS
+// The raw TTI add of the layout an SfpuSrcsOp of the float add is on, whatever impl the dispatcher picked.
+template <typename Op>
+struct TtiAddOf
+{
+    using type = Op;
+};
+
+template <sfpi::DataLayout LAYOUT, SfpuImpl IMPL>
+struct TtiAddOf<SfpuSrcsOp<AddFloatMath<false>, LAYOUT, IMPL>>
+{
+    using type = SfpuSrcsOp<AddFloatMath<false>, LAYOUT, SfpuImpl::Tti>;
+};
+
+template <typename Op>
+using ForcedAheadRunOp = ForcedAheadAddOp<typename TtiAddOf<Op>::type, true>;
+#else
+template <typename Op>
+using ForcedAheadRunOp = ForcedAheadAddOp<Op>;
+#endif
 #endif
 
 void run_kernel(RUNTIME_PARAMETERS params)
@@ -263,7 +298,7 @@ void run_kernel(RUNTIME_PARAMETERS params)
                     for (std::uint32_t loop = 0; loop < LOOP_FACTOR; ++loop)
                     {
 #ifdef SRCS_FORCED_AHEAD_NOPS
-                        ForcedAheadAddOp<decltype(op)>::run(num_tiles);
+                        ForcedAheadRunOp<decltype(op)>::run(num_tiles);
 #else
                         decltype(op)::run(num_tiles);
 #endif

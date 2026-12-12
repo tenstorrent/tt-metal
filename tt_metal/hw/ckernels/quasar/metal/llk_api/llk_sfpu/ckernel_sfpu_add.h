@@ -136,13 +136,20 @@ struct SfpuSrcsOp<AddFloatMath<false>, LAYOUT, SfpuImpl::Tti>
     // back, so no clear-valids SFPNOP.
     static constexpr bool hw_clears_valids = true;
 
-    // SFPLOAD done on the last load hands the SrcS read bank back to the unpack that run() has issued ahead: on a
-    // 16-bit layout the SrcS write of the in0 unpack of slice g+2, issued before the loads, waits for it; on a 32-bit
-    // layout the whole pair of slice g+3 is issued after the loads. The write bank goes to the packer with the
+    // SFPLOAD done on the last load hands the SrcS read bank back to the unpack that run() has issued ahead: with
+    // unpack_pair_ahead (below) the whole pair of slice g+3 is issued after the loads; without it the SrcS write of the
+    // in0 unpack of slice g+2, issued before the loads, waits for it. The write bank goes to the packer with the
     // srcs_wr_done SFPNOP after the stores, not with a done bit on the last SFPSTORE: that bit toggles the bank when
     // the SFPSTORE issues, before the earlier stores of the slice have left the SFPU pipe, and the packer would read
     // stale rows. An earlier load done would free in1 slots still to be read.
     static constexpr bool split_release = true;
+    // Two pairs on 16-bit, unlike the macro add: with three pairs this add is slower. Quasar emulator, LLK asserts off,
+    // perf_sfpu_add_parallel_matmul_quasar (add [32, 256], 8 tiles, loop factor 32), Float16, Float16_b and
+    // MxFp8P -> Float16_b, code shifts 0, 4 and 20: 158.7 to 159.0 cycles per tile in L1_TO_L1 with two pairs against
+    // 171.7 to 171.8 with three (+8.0 to +8.2 %); SFPU_ISOLATE 158.4 to 158.8 against 171.5 to 171.6 (+8.0 to +8.3 %).
+    // A repeat of the two-pair build gave the same cycles. Three pairs are functionally safe here (the
+    // tti_three_pairs ids pass), so this is a cost, not a race.
+    static constexpr bool unpack_pair_ahead = Layout::is_32bit;
 
     // Phase 1: in0[k] -> LREG k, in1[k] -> LREG 4+k; done=1 on the last SFPLOAD.
     sfpi_inline static void load() {
@@ -208,6 +215,7 @@ struct SfpuSrcsOp<AddFloatMath<false>, LAYOUT, SfpuImpl::LoadMacro>
 
     static constexpr bool hw_clears_valids = true;
     static constexpr bool split_release = true;
+    static constexpr bool unpack_pair_ahead = true;
 
     static constexpr std::uint32_t MAD_TEMPLATE_BASE = 4;  // instr regs 4/5: the SFPADD of sequence 0/1
     static constexpr std::uint32_t STORE_TEMPLATE = 6;     // instr reg 6: the SFPSTORE

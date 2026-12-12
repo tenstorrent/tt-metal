@@ -757,6 +757,17 @@ class SRCS_FORCED_AHEAD_NOPS(TemplateParameter):
 
 
 @dataclass
+class SRCS_TTI_THREE_PAIRS(TemplateParameter):
+    """Emit a #define: the forced-ahead SrcS add runs the raw TTI add with the three-pair unpack order, whatever
+    impl the add takes by default."""
+
+    tti_three_pairs: bool = True
+
+    def convert_to_cpp(self) -> str:
+        return "#define SRCS_TTI_THREE_PAIRS" if self.tti_three_pairs else ""
+
+
+@dataclass
 class SFPU_TYPED_BF16_STORE(TemplateParameter):
     typed_bf16_store: bool = False
 
