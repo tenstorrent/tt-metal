@@ -836,8 +836,16 @@ trap '_signal_cleanup INT'  SIGINT
 # the right process tree.
 "${PYTEST_CMD[@]}" > >(tee "$PYTEST_STDOUT_LOG") 2>&1 &
 CHILD_PID=$!
+# On hardware a dispatch timeout ends the session once its triage is written (tt_device_end_on_hang): the device is
+# dead, and the rest of a --run-all selection would only fail slowly against it.
+HANG_WATCH_PID=
+if [[ "$SIM_MODE" == false ]] && declare -F tt_device_end_on_hang >/dev/null; then
+    tt_device_end_on_hang "$CHILD_PID" "$TRIAGE_LOG" &
+    HANG_WATCH_PID=$!
+fi
 wait "$CHILD_PID"
 EXIT_CODE=$?
+[[ -n "$HANG_WATCH_PID" ]] && { kill "$HANG_WATCH_PID" 2>/dev/null; wait "$HANG_WATCH_PID" 2>/dev/null; }
 wait 2>/dev/null  # let tee flush before we grep
 CHILD_PID=
 

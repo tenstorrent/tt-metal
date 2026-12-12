@@ -394,6 +394,31 @@ tt_device_recover_lost_region() {
     tt_device_machine_reset "region ${TT_DEVICE_REGION_NAME:-?} (chips $(IFS=,; echo "${TT_DEVICE_CHIPS[*]}")) lost: ${1:-its run left it dirty}"
 }
 
+# --- A hang ends the session ---
+
+# tt_device_end_on_hang <pid> <triage log> [stable seconds] [poll seconds]
+# Run in the background next to a test session (pid). A dispatch timeout writes the triage log from inside the
+# session (TT_METAL_DISPATCH_TIMEOUT_COMMAND_TO_EXECUTE), then the session goes on: with --run-all every later test
+# fails slowly opening the dead device (2026-12-11: a golden shard held a hung Galaxy row for over 4 hours, and the
+# hang was recorded, and the machine reset requested, only when it ended). Once the log is non-empty and has not
+# grown for <stable> seconds (the triage is done), kill the session; the caller then classifies the run as a hang.
+tt_device_end_on_hang() {
+    local pid=$1 log=$2 stable=${3:-60} poll=${4:-15} prev=-1 since=$SECONDS size
+    while kill -0 "$pid" 2>/dev/null; do
+        sleep "$poll"
+        size=$(stat -c %s "$log" 2>/dev/null || echo 0)
+        if (( size != prev )); then
+            prev=$size since=$SECONDS
+        elif (( size > 0 && SECONDS - since >= stable )); then
+            echo "SAFE_PYTEST: dispatch timeout (triage written): ending the session, the device needs a reset" >&2
+            pkill -KILL -P "$pid" 2>/dev/null || true
+            kill -KILL "$pid" 2>/dev/null || true
+            return 0
+        fi
+    done
+    return 1
+}
+
 # --- Repeat-hang guard (see the header) ---
 
 # Any reset=none region in the pool, or a leased one.

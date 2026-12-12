@@ -238,3 +238,42 @@ tt_device_hang_guard "$k" A && echo boards-ok
         machine_reset=None,
     )
     assert "boards-ok" in r["stdout"], r["stderr"]
+
+
+def _end_on_hang(triage: str, *, write_after: float | None, grows_until: float = 0.0, timeout: float = 30) -> tuple:
+    """A stand-in session (sleep 600) and tt_device_end_on_hang watching it with 2 s stability, 0.2 s polls; the
+    triage log is written `write_after` seconds in (None: never) and keeps growing until `grows_until`."""
+    script = f"""
+. "{LOCK}"
+log=$(mktemp); rm -f "$log"
+sleep 600 & pid=$!
+tt_device_end_on_hang "$pid" "$log" 2 0.2 & watch=$!
+if [[ "{write_after}" != None ]]; then
+    sleep {write_after or 0}
+    end=$(( $(date +%s%N) + {int(grows_until * 1e9)} ))
+    echo "{triage}" >> "$log"
+    while (( $(date +%s%N) < end )); do echo more >> "$log"; sleep 0.3; done
+    kill -0 "$pid" 2>/dev/null && echo alive_after_growth=1
+fi
+start=$(date +%s%N)
+for _ in $(seq 1 $(( {int(timeout)} * 10 ))); do kill -0 "$pid" 2>/dev/null || break; sleep 0.1; done
+if kill -0 "$pid" 2>/dev/null; then echo alive; kill -9 "$pid"; else echo killed; fi
+wait "$watch"; echo "watch=$?"
+echo "after_ms=$(( ($(date +%s%N) - start) / 1000000 ))"
+rm -f "$log"
+"""
+    r = subprocess.run(["bash", "-c", script], capture_output=True, text=True, timeout=timeout + 60)
+    out = dict(line.split("=", 1) for line in r.stdout.split() if "=" in line)
+    state = [w for w in r.stdout.split() if w in ("alive", "killed")]
+    return state[0], out, r.stderr
+
+
+def test_a_dispatch_timeout_ends_the_session_once_its_triage_is_written():
+    state, out, err = _end_on_hang("triage", write_after=0.5, grows_until=2.0)
+    assert out.get("alive_after_growth") == "1"  # not while the triage was still being written
+    assert state == "killed" and out["watch"] == "0" and "ending the session" in err
+
+
+def test_without_a_triage_the_session_is_left_alone():
+    state, out, _ = _end_on_hang("", write_after=None, timeout=4)
+    assert state == "alive"

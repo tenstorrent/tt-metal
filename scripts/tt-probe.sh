@@ -302,8 +302,15 @@ trap '_signal_cleanup INT'  SIGINT
 # leaves $! pointing at python3 itself (not tee).
 python3 "$PROBE_FILE" > >(tee "$PROBE_STDOUT_LOG") 2>&1 &
 CHILD_PID=$!
+# A dispatch timeout ends the probe once its triage is written (tt_device_end_on_hang), as in run_safe_pytest.sh.
+HANG_WATCH_PID=
+if [[ "${SIM_MODE:-false}" == false ]] && declare -F tt_device_end_on_hang >/dev/null; then
+    tt_device_end_on_hang "$CHILD_PID" "$TRIAGE_LOG" &
+    HANG_WATCH_PID=$!
+fi
 wait "$CHILD_PID"
 EXIT_CODE=$?
+[[ -n "$HANG_WATCH_PID" ]] && { kill "$HANG_WATCH_PID" 2>/dev/null; wait "$HANG_WATCH_PID" 2>/dev/null; }
 wait 2>/dev/null  # let tee flush before we grep
 CHILD_PID=
 
