@@ -760,7 +760,12 @@ sfpi_inline void _two_pass_store_split_mean_var_to_dst_row_(std::uint32_t recipr
     TTI_SFPSTORE(ckernel::p_sfpu::LREG7, sfpi::SFPSTORE_MOD0_FMT_SRCB, WELFORD_SFPU_DST_ADDR_MOD, WELFORD_SFPU_M2_TILE_OFFSET + offset3);
 }
 
-/** Finish a shard's mean offset without rounding it back onto the common anchor. */
+/**
+ * @brief Finish a shard's mean offset without rounding it back onto the common anchor.
+ *
+ * Uses LREG0 as scratch for the anchor. Leaves the mean offset in LREG4 and the anchor in LREG7.
+ * @param reciprocal_bits FP32 bit pattern for the reciprocal of the shard's sample count.
+ */
 sfpi_inline void _two_pass_finish_mean_offset_(std::uint32_t reciprocal_bits)
 {
     TTI_SFPMOV(0, ckernel::p_sfpu::LREG4, ckernel::p_sfpu::LREG0, 0);

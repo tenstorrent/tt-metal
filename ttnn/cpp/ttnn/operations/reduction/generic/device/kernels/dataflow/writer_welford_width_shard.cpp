@@ -37,12 +37,12 @@ void kernel_main() {
     noc.async_write_barrier();
     partial.pop_front(1);
     if (shard != 0) {
-        ready.up(noc, x, y, 1);
+        ready.up(noc, x, y, 1 /*value*/);
         noc.async_atomic_barrier();
         return;
     }
     ready.wait(shards - 1);
-    ready.set(0);
+    ready.set(0 /*value*/);
     gathered.push_back(shards);
     out.wait_front(1);
     noc.async_write(out, TensorAccessor(tensor::dst), out.get_tile_size(), {}, {.page_id = get_arg(args::output_page)});

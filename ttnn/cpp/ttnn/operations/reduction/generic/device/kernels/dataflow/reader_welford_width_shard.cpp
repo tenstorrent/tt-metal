@@ -13,6 +13,7 @@
 
 void kernel_main() {
     constexpr auto tiles = get_arg(args::tiles);
+    constexpr uint32_t read_block_tiles = 8;
     const auto src = TensorAccessor(tensor::src);
     const Noc noc;
     DataflowBuffer in(dfb::in);
@@ -23,7 +24,7 @@ void kernel_main() {
     noc.async_read_barrier();
     in.push_back(1);
     for (uint32_t i = 0; i < tiles;) {
-        const auto n = std::min<uint32_t>(8, tiles - i);
+        const auto n = std::min<uint32_t>(read_block_tiles, tiles - i);
         in.reserve_back(n);
         for (uint32_t j = 0; j < n; ++j) {
             noc.async_read(
