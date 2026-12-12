@@ -41,6 +41,7 @@ struct NeighborPadAsyncParams {
     uint32_t t_front_pad = 0;  // 0 = no T-front padding; >0 prepends zero T-frames to output (B=1 only)
     // One program for every size of the padded dims (neighbor_pad_async_is_shape_free).
     // Not an attribute, since where it has no effect the program is the same.
+    bool runtime_shape = false;
 
     // Constructor required because GlobalSemaphore is not default constructible
     NeighborPadAsyncParams(
@@ -64,7 +65,7 @@ struct NeighborPadAsyncParams {
         bool using_persistent_buffers = false,
         uint32_t logical_h = 0,
         uint32_t t_front_pad = 0,
-        bool runtime_shapes = false) :
+        bool runtime_shape = false) :
         dim(dim),
         padding_left(padding_left),
         padding_right(padding_right),
@@ -85,7 +86,7 @@ struct NeighborPadAsyncParams {
         using_persistent_buffers(using_persistent_buffers),
         logical_h(logical_h),
         t_front_pad(t_front_pad),
-        runtime_shapes(runtime_shapes) {}
+        runtime_shape(runtime_shape) {}
 
     // Program-cache hash / canonical-key fields
     static constexpr auto attribute_names = std::make_tuple(
