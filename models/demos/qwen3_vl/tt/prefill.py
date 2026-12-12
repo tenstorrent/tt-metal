@@ -252,24 +252,28 @@ class Qwen3VLPrefill:
         return self.vision.forward_to_host(pixel_values, image_grid_thw)
 
     # --- prefill ---
-    def prefill(self, prompt_ids, pixel_values=None, image_grid_thw=None, image_embeds=None):
-        """Prefill positions [0, len(prompt_ids) - 1) of one user into the KV cache.
+    def prefill(self, prompt_ids, pixel_values=None, image_grid_thw=None, image_embeds=None, n_prefill=None):
+        """Prefill positions [0, n_prefill) of one user into the KV cache (default: all but the last prompt token).
 
         prompt_ids: the full prompt (list or 1D tensor), as the HF processor gives it (images expanded to
         image-pad tokens). pixel_values / image_grid_thw: the processor's image inputs, if the prompt has images.
-        image_embeds: optional (embeds, deepstack) computed elsewhere, used instead of the vision tower."""
+        image_embeds: optional (embeds, deepstack) computed elsewhere, used instead of the vision tower.
+        n_prefill: positions to prefill, at most len(prompt_ids) (a disaggregated engine stops at a block
+        boundary and the decoder feeds the rest); the M-RoPE delta is still the full prompt's."""
         t_req = time.time()
         timings = {}
         full = torch.as_tensor(prompt_ids, dtype=torch.long).reshape(-1)
-        ids = full[:-1]
-        n = len(ids)
+        n = len(full) - 1 if n_prefill is None else int(n_prefill)
+        assert 0 < n <= len(full), f"n_prefill {n} outside (0, {len(full)}]"
+        ids = full[:n]
         P = prefill_length(n, self.max_seq_len)
         assert (
             0 < n <= P <= self.max_seq_len
         ), f"prompt of {len(full)} tokens does not fit max_seq_len {self.max_seq_len}"
         cfg = self.hf_config
         image_rows = ids == cfg.image_token_id
-        assert int(full[-1]) != cfg.image_token_id, "the last prompt token must be text (the decoder computes it)"
+        if n < len(full):
+            assert int(full[n]) != cfg.image_token_id, "the first decoded prompt token must be text"
         n_image_tokens = int(image_rows.sum())
 
         # 1. images
