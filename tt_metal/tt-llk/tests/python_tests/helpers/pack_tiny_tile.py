@@ -5,6 +5,7 @@ from helpers.format_config import DataFormat, InputOutputFormat
 from helpers.llk_params import (
     DestAccumulation,
     L1Accumulation,
+    PackBlockMethod,
     format_dict,
     format_tile_sizes,
 )
@@ -19,6 +20,7 @@ from helpers.test_variant_parameters import (
     NUM_BLOCKS,
     NUM_FACES,
     NUM_TILES_IN_BLOCK,
+    PACK_BLOCK_METHOD,
     TEST_FACE_DIMS,
     TILE_COUNT,
 )
@@ -48,8 +50,13 @@ def run_pack_tiny_tile(
     perf_report=None,
     run_types=None,
     loop_factor=1,
+    pack_block_method=PackBlockMethod.BlockContiguous,
 ):
-    """Execute a pack tiny-tile kernel for one tile shape and tile count."""
+    """Execute a pack tiny-tile kernel for one tile shape and tile count.
+
+    The reconfig kernel always packs with _llk_pack_block_contiguous_ and ignores
+    ``pack_block_method``; the block kernel also has the per-tile baseline.
+    """
     tile_r, tile_c = tile_dims
     face_r_dim, num_faces_r_dim, num_faces_c_dim = get_tile_params(tile_dims)
     num_faces = num_faces_r_dim * num_faces_c_dim
@@ -87,7 +94,7 @@ def run_pack_tiny_tile(
         test_config_kwargs=dict(
             test_name=test_name,
             formats=formats,
-            templates=[],
+            templates=[PACK_BLOCK_METHOD(pack_block_method)],
             runtimes=[
                 DEST_INDEX(0),
                 TILE_COUNT(tile_cnt_A),

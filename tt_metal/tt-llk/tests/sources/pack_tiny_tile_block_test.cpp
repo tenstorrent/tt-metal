@@ -8,6 +8,8 @@
 // Math uses standard datacopy (Tile32x32 DEST addressing — sparse).
 // Pack uses the new block-contiguous MOP that reads from sparse DEST
 // slots via W counter and writes dense L1 via auto-increment.
+// PackBlockMethod::PerTile packs the same block with one _llk_pack_ per tile
+// (the WH path), as the baseline the block-contiguous MOP replaces.
 
 #include <cstdint>
 
@@ -199,14 +201,17 @@ void run_kernel(RUNTIME_PARAMETERS params)
 inline void pack_block(const Operand& buffer_Res, std::uint32_t block, std::uint32_t num_tiles_in_block)
 {
 #ifdef ARCH_BLACKHOLE
-    _llk_pack_block_contiguous_<DstSync::SyncHalf, is_fp32_dest_acc_en>(0, L1_ADDRESS(buffer_Res[block * num_tiles_in_block]), num_tiles_in_block);
-#else
+    if constexpr (PACK_BLOCK_METHOD == PackBlockMethod::BlockContiguous)
+    {
+        _llk_pack_block_contiguous_<DstSync::SyncHalf, is_fp32_dest_acc_en>(0, L1_ADDRESS(buffer_Res[block * num_tiles_in_block]), num_tiles_in_block);
+        return;
+    }
+#endif
     for (std::uint32_t tile = 0; tile < num_tiles_in_block; ++tile)
     {
         const std::uint32_t res_idx = block * num_tiles_in_block + tile;
         _llk_pack_<DstSync::SyncHalf, is_fp32_dest_acc_en, ckernel::PackMode::Default>(tile, L1_ADDRESS(buffer_Res[res_idx]));
     }
-#endif
 }
 
 void run_kernel(RUNTIME_PARAMETERS params)
@@ -244,8 +249,11 @@ void run_kernel(RUNTIME_PARAMETERS params)
 #ifdef ARCH_BLACKHOLE
         reconfigure_packer_l1_acc(l1_acc);
 
-        // The execute call supplies the tile count at runtime.
-        _llk_pack_block_contiguous_mop_config_<>(face_r_dim, num_faces);
+        if constexpr (PACK_BLOCK_METHOD == PackBlockMethod::BlockContiguous)
+        {
+            // Replaces the per-tile MOP; the execute call supplies the tile count at runtime.
+            _llk_pack_block_contiguous_mop_config_<>(face_r_dim, num_faces);
+        }
 #endif
         PROFILER_SYNC();
     }
