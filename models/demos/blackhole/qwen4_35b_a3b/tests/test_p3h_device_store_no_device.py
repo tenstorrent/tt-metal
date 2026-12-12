@@ -173,3 +173,21 @@ def test_restoring_a_record_of_another_view_count_is_refused(expect_error):
     env.rec.slots[0] = env.rec.slots[0][:-1]
     with expect_error(ValueError, "views restored into"):
         env.rec.restore(None, 0)
+
+
+def test_a_restore_into_a_pooled_backend_refills_the_pooled_ple_carry_in_place_and_never_frees_it():
+    """D-628 (tau run w2v4_tau1m_1212_2249Z): the restore replaced the PLE carry by a clone and freed the old one = the POOLED tensor, and the next request's reset_state copied into freed memory (TT_FATAL Input Tensor is not allocated)."""
+    calls = Calls()
+    pooled, rec_ple = torch.zeros(1, 4, 9, 8), torch.arange(288.0).reshape(1, 4, 9, 8)
+    st = SimpleNamespace(carries=[], ple_carry=pooled)
+    be = SimpleNamespace(states=[st], pool=[object()])
+    store = DeviceRecordStore(be, 1, copy=calls.copy, clone=calls.clone, free=calls.free)
+    store.slots = [[([], rec_ple)]]
+    store.restore(None, 0)
+    assert st.ple_carry is pooled and torch.equal(pooled, rec_ple)
+    assert not calls.frees and not calls.clones
+    be.pool = None  # the unpooled path is unchanged: a private clone replaces the zero window, which is freed
+    st.ple_carry = torch.zeros(1, 4, 9, 8)
+    old = st.ple_carry
+    store.restore(None, 0)
+    assert st.ple_carry is not old and calls.frees == [id(old)] and torch.equal(st.ple_carry, rec_ple)

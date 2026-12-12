@@ -103,6 +103,11 @@ class DeviceRecordStore:
                 for t, r in zip(_flat(c), src):
                     self.copy(r, t)  # in place: the layers hold the carry tensors they were given
             if ple is not None:
+                if st.ple_carry is not None and getattr(self.backend, "pool", None) is not None:
+                    self.copy(
+                        ple, st.ple_carry
+                    )  # D-628: the PLE carry is the POOLED tensor (allocated once, before the captures; the next request's reset copies zeros into it): refilled in place, never replaced or freed
+                    continue
                 old, st.ple_carry = st.ple_carry, self.clone(ple)
                 self.copy(ple, st.ple_carry)
                 if old is not None:
