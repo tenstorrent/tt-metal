@@ -235,14 +235,8 @@ std::vector<SegmentMapData> reshape_map_output_page(
     return flat_map_data;
 }
 
-// Width of a mapping page in segments, with the padding that keeps the map data aligned.
-uint32_t aligned_segments(const uint32_t segments, const uint32_t l1_alignment) {
-    return segments + segments % l1_alignment;
-}
-
-// The largest segment count of any output page, before the alignment padding. It depends only on the shapes, and
-// finding it walks every output element, so it is remembered per shape pair: the program hash asks for it on
-// every call.
+// The largest segment count of any output page. It depends only on the shapes, and finding it walks every output
+// element, so it is remembered per shape pair: the program hash asks for it on every call.
 uint32_t max_segments_per_output_page(
     const Shape& input_shape,
     const Shape& output_shape,
@@ -285,7 +279,7 @@ Tensor compute_reshape_mapping_host_tensor(
     const Shape& output_shape,
     const std::array<uint32_t, 2>& tile_shape,
     const std::array<uint32_t, 2>& face_shape,
-    const uint32_t l1_alignment) {
+    const uint32_t /*l1_alignment*/) {
     Dims tile_dims_input(input_shape, tile_shape), tile_dims_output(output_shape, tile_shape);
 
     std::vector<std::vector<SegmentMapData>> mapping_vector;
@@ -301,9 +295,6 @@ Tensor compute_reshape_mapping_host_tensor(
         std::max_element(mapping_vector.begin(), mapping_vector.end(), [](const auto& a, const auto& b) {
             return a.size() < b.size();
         })->size();
-
-    // Ensure that map data is always aligned
-    max_input_segments = aligned_segments(max_input_segments, l1_alignment);
 
     // initialize to 0 because that will be checked by the kernel as a stopping condition
     std::vector<uint32_t> flat_mapping_vector(SegmentMapData::size * num_output_pages * max_input_segments, 0);
@@ -382,9 +373,9 @@ uint32_t ReshapeViewTiledProgramFactory::num_pairs(const ReshapeViewParams& oper
         return 1;
     }
     // A pair holds one mapping page, one input tile and one scratch tile.
-    const uint32_t l1_alignment = tt::tt_metal::experimental::get_device_properties(*device).node_local_mem_alignment();
-    const uint64_t mapping_page_bytes = uint64_t{detail::aligned_segments(max_segments, l1_alignment)} *
-                                        detail::SegmentMapData::size * sizeof(detail::SegmentMapData::value_type);
+    // A segment is four uint32 values, 16 B, so a mapping page is L1-aligned without padding.
+    const uint64_t mapping_page_bytes =
+        uint64_t{max_segments} * detail::SegmentMapData::size * sizeof(detail::SegmentMapData::value_type);
     const uint64_t tile_bytes = tt::tile_size(tt::tt_metal::datatype_to_dataformat_converter(input.dtype()));
     const uint64_t pair_bytes = mapping_page_bytes + 2 * tile_bytes;
     return std::clamp<uint64_t>(
