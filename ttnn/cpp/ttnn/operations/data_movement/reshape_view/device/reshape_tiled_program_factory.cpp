@@ -748,7 +748,7 @@ ttnn::device_operation::ProgramArtifacts ReshapeViewTiledRowsProgramFactory::cre
 }
 
 bool reshape_view_tiled_rows_is_shape_free(const ReshapeViewParams& operation_attributes, const Tensor& input) {
-    return operation_attributes.runtime_shapes && !operation_attributes.sub_core_grid.has_value() &&
+    return operation_attributes.runtime_rows && !operation_attributes.sub_core_grid.has_value() &&
            !input.memory_config().is_sharded() && !operation_attributes.output_mem_config.is_sharded() &&
            reshape_view_tiled_keeps_last_dim(operation_attributes, input);
 }
