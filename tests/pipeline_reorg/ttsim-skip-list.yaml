@@ -134,6 +134,12 @@ quasar:
   - tt_metal/tt-llk/tests/python_tests/quasar/test_fused_quasar.py::test_fuser[quasar/sfpu_rand_dest32__op1_math2_Rand__op1_math3_Neg__op1_math4_Add1__op1_math5_Add1__op1_math6_Abs__op1_math7_Neg__op1_math8_Add1__op1_math9_GreaterThanEqualZero__operand1_format_Float16_b]
   - tt_metal/tt-llk/tests/python_tests/quasar/test_fused_quasar.py::test_fuser[quasar/sfpu_rand_dest32__op1_math2_Rand__op1_math3_Neg__op1_math4_Add1__op1_math5_Add1__op1_math6_Abs__op1_math7_Neg__op1_math8_Add1__op1_math9_GreaterThanEqualZero__operand1_format_Float16]
   - tt_metal/tt-llk/tests/python_tests/quasar/test_fused_quasar.py::test_fuser[quasar/sfpu_rand_dest32__op1_math2_Rand__op1_math3_Neg__op1_math4_Add1__op1_math5_Add1__op1_math6_Abs__op1_math7_Neg__op1_math8_Add1__op1_math9_GreaterThanEqualZero__operand1_format_Float32]
+  # ttsim: check_fidelity_phase reports UnsupportedFunctionality for a fidelity phase past the one that covers a Float16_b source
+  # (src_a_fmt=5). These ids test that on purpose: the math init saw another source format than the data (Float32 or Float16 against
+  # Float16_b data), no re-init follows, and the execute has to run the phases init scheduled, so it issues phases the Float16_b data
+  # format does not cover. They pass on the Quasar emulator, and they caught the stale-Dest bug of the earlier execute there.
+  - "tt_metal/tt-llk/tests/python_tests/quasar/test_eltwise_binary_quasar.py::test_eltwise_binary_init_format_change_quasar[formats:Float16_b->Float16_b-math_init_format:Float32-"
+  - "tt_metal/tt-llk/tests/python_tests/quasar/test_eltwise_binary_reuse_dest_quasar.py::test_eltwise_binary_reuse_dest_init_format_change_quasar["
   # ttsim: tensix_cfg_wr32 reg=82 (PRNG_SEED_OVERRIDE_CTRL, dropout's seeding) is unimplemented.
   - tt_metal/tt-llk/tests/python_tests/quasar/test_eltwise_unary_sfpu_quasar.py::test_dropout_reseed_quasar
   - "tt_metal/tt-llk/tests/python_tests/quasar/test_eltwise_unary_sfpu_quasar.py::test_eltwise_unary_sfpu_quasar[mathop_formats_dest_acc_sync_input_dims:(<MathOperation.Dropout:"
