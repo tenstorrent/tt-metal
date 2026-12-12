@@ -3,6 +3,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 #include <tt_stl/reflection.hpp>
+#include <algorithm>
 #include <chrono>
 #include <fmt/base.h>
 #include <gtest/gtest.h>
@@ -142,6 +143,8 @@ struct BroadcastConfig {
     TileShape tile_shape = TileShape::FULL_TILE;
     MathFidelity math_fidelity = MathFidelity::HiFi4;
     std::uint32_t bcast_row_idx = 0;
+    // Tiles processed under one init; the compute kernel reads tile i of both inputs at index i.
+    std::uint32_t num_tiles = 1;
 };
 
 void mask_src_b_for_broadcast(
@@ -247,8 +250,6 @@ std::vector<bfloat16> gold_broadcast(
     return golden;
 }
 
-constexpr std::uint32_t k_num_tiles_broadcast_test = 1;
-
 auto CreateDramBufferForPageSize(
     distributed::MeshDevice& mesh_device, std::uint32_t page_size_bytes, std::uint32_t num_pages) {
     distributed::DeviceLocalBufferConfig dram_config{
@@ -273,14 +274,17 @@ void run_single_core_broadcast(distributed::MeshDevice& mesh_device, const Broad
     }
 
     std::uint32_t single_tile_size = tile_width * tile_height * sizeof(bfloat16);
+    const std::uint32_t num_tiles = test_config.num_tiles;
+    const std::uint32_t buffer_size = single_tile_size * num_tiles;
 
-    auto src_a_dram_buffer = CreateDramBufferForPageSize(mesh_device, single_tile_size, k_num_tiles_broadcast_test);
+    // One page per buffer: the reader and writer walk bank 0 linearly (see run_sub_bcast_col_custom).
+    auto src_a_dram_buffer = CreateDramBufferForPageSize(mesh_device, buffer_size, 1);
     std::uint32_t dram_buffer_src_a_addr = src_a_dram_buffer->address();
 
-    auto src_b_dram_buffer = CreateDramBufferForPageSize(mesh_device, single_tile_size, k_num_tiles_broadcast_test);
+    auto src_b_dram_buffer = CreateDramBufferForPageSize(mesh_device, buffer_size, 1);
     std::uint32_t dram_buffer_src_b_addr = src_b_dram_buffer->address();
 
-    auto dst_dram_buffer = CreateDramBufferForPageSize(mesh_device, single_tile_size, k_num_tiles_broadcast_test);
+    auto dst_dram_buffer = CreateDramBufferForPageSize(mesh_device, buffer_size, 1);
     std::uint32_t dram_buffer_dst_addr = dst_dram_buffer->address();
 
     const bool is_quasar = mesh_device.arch() == ARCH::QUASAR;
@@ -289,7 +293,8 @@ void run_single_core_broadcast(distributed::MeshDevice& mesh_device, const Broad
         {"BCAST_LLKOP", eltwise_op_to_type.at(test_config.eltwise_op)},
         {"BCAST_DIM", broadcast_dim_to_type.at(test_config.broadcast_dim)},
         {"BCAST_OP", eltwise_op_to_api_prefix.at(test_config.eltwise_op) + "_tiles_bcast"},
-        {"BCAST_ROW_IDX", std::to_string(test_config.bcast_row_idx)}};
+        {"BCAST_ROW_IDX", std::to_string(test_config.bcast_row_idx)},
+        {"BCAST_NUM_TILES", std::to_string(num_tiles)}};
 
     // Add a helper define to indicate if this is a row broadcast
     if (test_config.broadcast_dim == BroadcastDim::ROW) {
@@ -337,7 +342,7 @@ void run_single_core_broadcast(distributed::MeshDevice& mesh_device, const Broad
         return DataflowBufferSpec{
             .unique_id = name,
             .entry_size = single_tile_size,
-            .num_entries = k_num_tiles_broadcast_test,
+            .num_entries = num_tiles,
             .data_format_metadata = tt::DataFormat::Float16_b,
             .tile_format_metadata = tile_dims,
         };
@@ -442,7 +447,7 @@ void run_single_core_broadcast(distributed::MeshDevice& mesh_device, const Broad
                  {"src0_bank_id", 0u},
                  {"src1_addr", static_cast<std::uint32_t>(dram_buffer_src_b_addr)},
                  {"src1_bank_id", 0u},
-                 {"num_tiles", static_cast<std::uint32_t>(k_num_tiles_broadcast_test)}}),
+                 {"num_tiles", num_tiles}}),
         },
         ProgramRunArgs::KernelRunArgs{
             .kernel = WRITER,
@@ -450,34 +455,44 @@ void run_single_core_broadcast(distributed::MeshDevice& mesh_device, const Broad
                 node,
                 {{"dst_addr", static_cast<std::uint32_t>(dram_buffer_dst_addr)},
                  {"bank_id", 0u},
-                 {"num_tiles", static_cast<std::uint32_t>(k_num_tiles_broadcast_test)}}),
+                 {"num_tiles", num_tiles}}),
         },
         ProgramRunArgs::KernelRunArgs{.kernel = COMPUTE},
     };
     program_run.set_program_run_args(params);
 
+    // The tiles form a column, so tile t is the contiguous row-major slice [t * tile_elems, (t + 1) * tile_elems).
+    const std::uint32_t tile_elems = tile_height * tile_width;
     std::vector<bfloat16> input0 = generate_uniform_random_vector<bfloat16>(
-        -1.0f, 1.0f, single_tile_size / sizeof(bfloat16), std::chrono::system_clock::now().time_since_epoch().count());
+        -1.0f, 1.0f, tile_elems * num_tiles, std::chrono::system_clock::now().time_since_epoch().count());
 
     std::vector<bfloat16> input1 = generate_uniform_random_vector<bfloat16>(
-        -1.0f, 1.0f, single_tile_size / sizeof(bfloat16), std::chrono::system_clock::now().time_since_epoch().count());
+        -1.0f, 1.0f, tile_elems * num_tiles, std::chrono::system_clock::now().time_since_epoch().count());
 
-    mask_src_b_for_broadcast(input1, {tile_height, tile_width}, test_config.broadcast_dim, test_config.bcast_row_idx);
-
-    std::vector<bfloat16> golden = gold_broadcast(
-        input0,
-        input1,
-        {tile_height, tile_width},
-        test_config.eltwise_op,
-        test_config.broadcast_dim,
-        test_config.bcast_row_idx,
-        test_config.math_fidelity);
+    std::vector<bfloat16> golden;
+    golden.reserve(tile_elems * num_tiles);
+    for (std::uint32_t t = 0; t < num_tiles; t++) {
+        std::vector<bfloat16> tile0(input0.begin() + (t * tile_elems), input0.begin() + ((t + 1) * tile_elems));
+        std::vector<bfloat16> tile1(input1.begin() + (t * tile_elems), input1.begin() + ((t + 1) * tile_elems));
+        mask_src_b_for_broadcast(
+            tile1, {tile_height, tile_width}, test_config.broadcast_dim, test_config.bcast_row_idx);
+        std::copy(tile1.begin(), tile1.end(), input1.begin() + (t * tile_elems));
+        std::vector<bfloat16> tile_golden = gold_broadcast(
+            tile0,
+            tile1,
+            {tile_height, tile_width},
+            test_config.eltwise_op,
+            test_config.broadcast_dim,
+            test_config.bcast_row_idx,
+            test_config.math_fidelity);
+        golden.insert(golden.end(), tile_golden.begin(), tile_golden.end());
+    }
 
     auto packed_input0 = pack_vector<std::uint32_t, bfloat16>(input0);
     auto packed_input1 = pack_vector<std::uint32_t, bfloat16>(input1);
     auto packed_golden = pack_vector<std::uint32_t, bfloat16>(golden);
     ::unit_tests::compute::GoldenConfig config = {
-        .num_tiles_r_dim = 1,
+        .num_tiles_r_dim = static_cast<int>(num_tiles),
         .num_tiles_c_dim = 1,
         .num_faces = tile_width / 16 * tile_height / 16,
         .tiny_tile = test_config.tile_shape != TileShape::FULL_TILE};
@@ -905,6 +920,29 @@ TEST_F(LLKQuasarMeshDeviceSingleCardFixture, TensixComputeBinaryBroadcastQuasarD
                     math_fid);
                 unit_tests::compute::broadcast::run_single_core_broadcast(this->device(), cfg);
             }
+        }
+    }
+}
+
+// 16x32 tiles unpack one face per L1 hardware tile, so llk_unpack_AB must use the operand's tile shape in both
+// init and the per-tile call. Two tiles under one init give both operands a nonzero tile index on the second
+// tile, which a whole-tile L1 stride would map to the wrong face.
+TEST_F(LLKQuasarMeshDeviceSingleCardFixture, TensixComputeBinaryBroadcastQuasarDfbTinyTile) {
+    for (std::uint8_t op = std::uint8_t(EltwiseOp::ADD); op <= std::uint8_t(EltwiseOp::MUL); op++) {
+        for (std::uint8_t dim = std::uint8_t(BroadcastDim::ROW); dim <= std::uint8_t(BroadcastDim::SCALAR); dim++) {
+            // Fidelity phases are MUL-only on Quasar.
+            const MathFidelity math_fidelity =
+                EltwiseOp(op) == EltwiseOp::MUL ? MathFidelity::HiFi4 : MathFidelity::LoFi;
+            unit_tests::compute::broadcast::BroadcastConfig cfg = {
+                .api_convention = ApiConvention::DEFAULT,
+                .eltwise_op = EltwiseOp(op),
+                .broadcast_dim = BroadcastDim(dim),
+                .tile_shape = TileShape::TINY_TILE_16x32,
+                .math_fidelity = math_fidelity,
+                .num_tiles = 2,
+            };
+            SCOPED_TRACE(eltwise_op_to_type.at(EltwiseOp(op)) + " " + broadcast_dim_to_type.at(BroadcastDim(dim)));
+            unit_tests::compute::broadcast::run_single_core_broadcast(this->device(), cfg);
         }
     }
 }
