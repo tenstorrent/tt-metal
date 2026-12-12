@@ -24,7 +24,7 @@ struct TypecastRowMajorChunkedProgramFactory {
 };
 
 // Returns true when a row-major program can serve another shape with the same
-// row width and rank. That needs runtime_shapes, a non-empty, unpadded
+// row width and rank. That needs runtime_rows, a non-empty, unpadded
 // row-major interleaved input, no sub_core_grids, an interleaved output and no
 // preallocated output. Its kernels take the row counts at run time, so only the
 // row width (the page size) and, below one row per core, the row count shape
