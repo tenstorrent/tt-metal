@@ -125,7 +125,7 @@ ttsl::hash::hash_t UntilizeWithUnpaddingDeviceOperation::compute_program_hash(
     // is the same either way.
     const auto full_hash = [&] {
         auto without_flag = operation_attributes;
-        without_flag.runtime_shapes = false;
+        without_flag.runtime_rows = false;
         return ttsl::hash::hash_objects_with_default_seed(
             ttsl::hash::type_hash<UntilizeWithUnpaddingDeviceOperation>, without_flag, input);
     };
@@ -150,7 +150,7 @@ ttsl::hash::hash_t UntilizeWithUnpaddingDeviceOperation::compute_program_hash(
         operation_attributes.fp32_dest_acc_en,
         operation_attributes.enough_space_height,
         operation_attributes.sub_core_grids,
-        operation_attributes.runtime_shapes,
+        operation_attributes.runtime_rows,
         ttnn::operations::common::hash_spec_row_width(input));
 }
 
@@ -652,7 +652,7 @@ Tensor untilize_with_unpadding(
     bool fp32_dest_acc_en,
     bool enough_space_height,
     const std::optional<CoreRangeSet>& sub_core_grids,
-    bool runtime_shapes) {
+    bool runtime_rows) {
     return ttnn::device_operation::launch<UntilizeWithUnpaddingDeviceOperation>(
         UntilizeWithUnpaddingParams{
             .output_tensor_end = output_tensor_end,
@@ -661,7 +661,7 @@ Tensor untilize_with_unpadding(
             .fp32_dest_acc_en = fp32_dest_acc_en,
             .enough_space_height = enough_space_height,
             .sub_core_grids = sub_core_grids,
-            .runtime_shapes = runtime_shapes},
+            .runtime_rows = runtime_rows},
         input_tensor);
 }
 
