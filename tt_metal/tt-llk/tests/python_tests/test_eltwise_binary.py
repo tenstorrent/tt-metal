@@ -71,9 +71,13 @@ BASE_PERF_MATH_OPS = [MathOperation.Elwadd, MathOperation.Elwmul]
 BFP4_MATH_OPS = [MathOperation.Elwadd, MathOperation.Elwsub]
 # Elwadd is already in the base BFP4 perf sweep, so this list stays Elwsub-only.
 BFP4_PERF_MATH_OPS = [MathOperation.Elwsub]
+# Elwmul is left out: an Int8 product at LoFi keeps only the high multiplier bits.
 INT8_MATH_OPS = [MathOperation.Elwadd, MathOperation.Elwsub]
-# BH/WH covers Int8 -> Int8; Quasar separately exercises its Int8 -> Int32 path.
-INT8_FORMAT = InputOutputFormat(DataFormat.Int8, DataFormat.Int8)
+# Int8 -> Int32 is the pair Quasar sweeps too; the packer copies the Int32 Dest unchanged.
+INT8_FORMATS = [
+    InputOutputFormat(DataFormat.Int8, DataFormat.Int8),
+    InputOutputFormat(DataFormat.Int8, DataFormat.Int32),
+]
 # Operands in different L1 formats, as binary_ng and legacy eltwise feed them: the two
 # unpackers read differently sized tiles and the FPU pairs differing SrcA/SrcB formats.
 # input_format_B is its own axis because the formats id shows only A and the output.
@@ -297,7 +301,7 @@ def _get_valid_formats(dest_acc):
         pair = InputOutputFormat(DataFormat.Float16_b, DataFormat.Float16_b)
         if pair not in selected:
             selected.append(pair)
-        selected.append(INT8_FORMAT)
+        selected.extend(INT8_FORMATS)
     return selected
 
 
