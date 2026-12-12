@@ -18,7 +18,7 @@ struct UntilizeWithUnpaddingParams {
     // Opt-in. With it, the multi-core interleaved program reads every count at
     // run time and runs on the whole grid, so one program serves every shape
     // with the same last dim, at more host time per call.
-    bool runtime_shapes = false;
+    bool runtime_rows = false;
 };
 
 }  // namespace ttnn::prim
