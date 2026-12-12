@@ -53,7 +53,8 @@ std::optional<E> parse_lower_enum_name(std::string_view name) {
     std::underlying_type_t<E> number{};
     const auto [end, error] = std::from_chars(name.data(), name.data() + name.size(), number);
     if (name.empty() || error != std::errc{} || end != name.data() + name.size() ||
-        !enchantum::to_string(static_cast<E>(number)).empty()) {
+        !enchantum::to_string(static_cast<E>(number)).empty() ||
+        lower_enum_name(static_cast<E>(number)) != name) {
         return std::nullopt;
     }
     return static_cast<E>(number);

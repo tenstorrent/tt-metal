@@ -67,6 +67,7 @@ TEST(VisualizerNames, Spellings) {
 TEST(VisualizerNames, EnumSpellingsParseBack) {
     EXPECT_EQ(parse_lower_enum_name<Mode>("fabric_2d"), Mode::FABRIC_2D);
     EXPECT_EQ(parse_lower_enum_name<Mode>("200"), static_cast<Mode>(200));
+    EXPECT_EQ(parse_lower_enum_name<Mode>("0200"), std::nullopt);
     EXPECT_EQ(parse_lower_enum_name<Mode>("FABRIC_2D"), std::nullopt);
     EXPECT_EQ(parse_lower_enum_name<Mode>("0"), std::nullopt);
     EXPECT_EQ(parse_lower_enum_name<Mode>(""), std::nullopt);

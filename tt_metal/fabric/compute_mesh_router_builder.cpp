@@ -1050,15 +1050,17 @@ void ComputeMeshRouterBuilder::create_kernel(tt::tt_metal::Program& program, con
         const std::vector<uint32_t> rt_args = erisc_builder_->get_runtime_args(risc_id);
         tt::tt_metal::SetRuntimeArgs(program, kernel, eth_logical_core, rt_args);
 
-        kernel_inputs_by_erisc_.push_back({
-            .processor = proc,
-            .noc = noc,
-            .opt_level = opt_level,
-            .compile_args = {},
-            .named_compile_args = named_ct_args,
-            .defines = program.impl().get_kernel(kernel)->defines(),
-            .runtime_args = rt_args,
-        });
+        if (fabric_context_.get_rtoptions().get_generate_fabric_manifest()) {
+            kernel_inputs_by_erisc_.push_back({
+                .processor = proc,
+                .noc = noc,
+                .opt_level = opt_level,
+                .compile_args = {},
+                .named_compile_args = named_ct_args,
+                .defines = program.impl().get_kernel(kernel)->defines(),
+                .runtime_args = rt_args,
+            });
+        }
     }
 
     log_debug(

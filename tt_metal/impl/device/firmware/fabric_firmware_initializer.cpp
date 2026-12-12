@@ -321,12 +321,19 @@ void FabricFirmwareInitializer::init(
         const bool init_fabric = has_flag(fabric_manager, tt_fabric::FabricManagerMode::INIT_FABRIC);
         const bool terminate_fabric = has_flag(fabric_manager, tt_fabric::FabricManagerMode::TERMINATE_FABRIC);
         if (init_fabric || terminate_fabric) {
-            compile_fabric_only();
+            const bool compiled = compile_fabric_only();
+            if (init_fabric && rtoptions_.get_generate_fabric_manifest()) {
+                if (compiled) {
+                    tt_fabric::write_fabric_manifest(control_plane_, rtoptions_);
+                } else {
+                    log_warning(
+                        tt::LogFabric,
+                        "Skipping fabric manifest on mock devices: router compilation was skipped because debug "
+                        "tooling disabled erisc IRAM");
+                }
+            }
         } else {
             build_fabric_programs(/*parallel=*/false, {}, /*compile=*/false);
-        }
-        if (init_fabric && rtoptions_.get_generate_fabric_manifest()) {
-            tt_fabric::write_fabric_manifest(control_plane_, rtoptions_);
         }
         return;
     }
@@ -623,7 +630,7 @@ void FabricFirmwareInitializer::compile_and_configure_fabric() {
     }
 }
 
-void FabricFirmwareInitializer::compile_fabric_only() {
+bool FabricFirmwareInitializer::compile_fabric_only() {
     // ERISC debug builds run from L1 and may exceed the fabric router's L1 budget.
     // Skipping only leaves the cache cold. The routers are still built, so this rank reaches the layout exchange.
     const bool compile = rtoptions_.get_erisc_iram_enabled();
@@ -636,6 +643,7 @@ void FabricFirmwareInitializer::compile_fabric_only() {
     // Serial on purpose: the shared tensix mux config mutates state from a const getter, which
     // races when devices compile in parallel.
     build_fabric_programs(/*parallel=*/false, {}, compile);
+    return compile;
 }
 
 void FabricFirmwareInitializer::wait_for_fabric_router_sync(uint32_t timeout_ms) const {
