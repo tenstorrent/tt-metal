@@ -53,7 +53,7 @@ def _to_torch(out, ring):
     return ttnn.to_torch(out)
 
 
-def _ln_case(dev, seed, n, ring, form):
+def _ln_case(dev, seed, n, ring, form, nonfinite=False):
     mesh_shape = tuple(dev.shape) if ring else (1, 1)
     cols = mesh_shape[1] if ring else 1
     h_total = H_PER_DEVICE * cols
@@ -62,6 +62,12 @@ def _ln_case(dev, seed, n, ring, form):
     aff_shape = [1, 1, 1, h_total] if fp32_affine else [1, h_total]
     aff_dtype = ttnn.float32 if fp32_affine else ttnn.bfloat16
     x_t = generate({"shape": [1, 1, n, h_total], "dist": "activation"}, seed, 0)
+    if nonfinite:
+        # inf / -inf / nan in three rows (one element each, on either half of the gathered row): those rows' Welford
+        # stats go nonfinite on every device of the ring; every other row must stay finite.
+        x_t[0, 0, 5, 7] = float("inf")
+        x_t[0, 0, 40, h_total - 3] = float("-inf")
+        x_t[0, 0, 100, h_total // 2 + 11] = float("nan")
     w_t = 1.0 + generate({"shape": aff_shape, "dist": "normal", "params": {"mean": 0.0, "std": 0.1}}, seed, 1)
     b_t = generate({"shape": aff_shape, "dist": "normal", "params": {"mean": 0.0, "std": 0.1}}, seed, 2)
     recip_t = torch.tensor([1.0 / (i + 1) for i in range(H_PER_DEVICE)], dtype=torch.float32).reshape(
@@ -127,6 +133,7 @@ def _ln_case(dev, seed, n, ring, form):
         "ring": 2 if ring else 1,
         "mesh": list(mesh_shape),
         "eps": EPS,
+        "nonfinite_inputs": nonfinite,
     }
     return {"run": run, "launch": launch, "meta": meta, "tolerance_class": "composite"}
 
@@ -146,6 +153,10 @@ def ring_f32out_1088(dev, seed):
 
 def ring_f32aff_2176(dev, seed):  # 68 tile rows over 34 workers: two rows per worker (the row loop)
     return _ln_case(dev, seed, 2176, ring=True, form="f32aff")
+
+
+def ring_nonfinite_f32aff_1088(dev, seed):  # inf / -inf / nan inputs through the Welford stats and the ring combine
+    return _ln_case(dev, seed, 1088, ring=True, form="f32aff", nonfinite=True)
 
 
 # ---- TP 1 (one chip), the local-stat branch: the board proxy at the traced per-device shape ----
