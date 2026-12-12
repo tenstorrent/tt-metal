@@ -2976,7 +2976,7 @@ PERF_TEST_SCHEMAS_QSR = {
         "test_name_aliases": {"perf_matmul_quasar": "perf_matmul_quasar"},
     },
     "perf_pack_l1_acc_quasar": {
-        "version": 5,
+        "version": 6,
         "columns": [
             "block_ct_dim",
             "block_rt_dim",
@@ -2995,6 +2995,7 @@ PERF_TEST_SCHEMAS_QSR = {
             "full_rt_dim",
             "input_num_blocks",
             "input_num_tiles_in_block",
+            "l1_acc",
             "loop_factor",
             "marker",
             "num_blocks",
@@ -3010,6 +3011,8 @@ PERF_TEST_SCHEMAS_QSR = {
         ],
         "aliases": {"formats.sfpu_math": "formats.sfpu_src"},
         "test_name_aliases": {"perf_pack_l1_acc_quasar": "perf_pack_l1_acc_quasar"},
+        # A baseline without the column ran every block after the first with L1 accumulation on.
+        "column_defaults": {"l1_acc": "L1Accumulation.Yes"},
     },
     "perf_pack_quasar": {
         "version": 7,

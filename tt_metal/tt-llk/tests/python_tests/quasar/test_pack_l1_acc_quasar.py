@@ -14,6 +14,7 @@ from helpers.golden_generators import (
 )
 from helpers.llk_params import (
     DestAccumulation,
+    L1Accumulation,
     PerfRunType,
     ReluConfig,
 )
@@ -33,6 +34,7 @@ from helpers.stimuli_generator import generate_stimuli
 from helpers.test_config import BootMode
 from helpers.test_variant_parameters import (
     DEST_SYNC,
+    L1_ACC,
     LOOP_FACTOR,
     NUM_BLOCKS,
     NUM_FACES,
@@ -114,12 +116,16 @@ PACK_L1_ACC_FLAT_NAMES = (
 ALL_PACK_L1_ACC_COMBINATIONS = generate_qsr_pack_l1_acc_combinations(
     PACK_L1_ACC_FORMATS
 )
+# Yes: the first block overwrites the output and later blocks accumulate onto it. No: every
+# block overwrites, so the output holds the last block. Shared with the perf module.
+L1_ACC_MODES = [L1Accumulation.No, L1Accumulation.Yes]
 
 
 @pytest.mark.quasar
 @parametrize(
     **flat_axes(PACK_L1_ACC_FLAT_NAMES, ALL_PACK_L1_ACC_COMBINATIONS),
     dest_sync=lambda: quasar_dest_sync_modes(is_perf=False),
+    l1_acc=L1_ACC_MODES,
     input_dimensions=runtime(INPUT_DIMENSIONS),
     run_types=[[PerfRunType.L1_TO_L1]],
     loop_factor=[1],
@@ -128,6 +134,7 @@ def test_pack_l1_acc_quasar(
     formats,
     dest_acc,
     dest_sync,
+    l1_acc,
     input_dimensions,
     run_types,
     loop_factor,
@@ -189,6 +196,8 @@ def test_pack_l1_acc_quasar(
             full_golden[block * elements_per_block : (block + 1) * elements_per_block]
             for block in range(output_num_blocks)
         ]
+        if l1_acc == L1Accumulation.No:
+            partials = partials[-1:]
         golden_tensor = generate_golden.accumulate_l1(
             partials, data_format=formats.output_format
         )
@@ -220,6 +229,7 @@ def test_pack_l1_acc_quasar(
             ),
             TEST_FACE_DIMS(face_r_dim=face_r_dim, face_c_dim=FACE_C_DIM),
             RELU_CONFIG(ReluConfig.NoRelu.value),
+            L1_ACC(l1_acc),
             LOOP_FACTOR(loop_factor),
         ],
         "variant_stimuli": StimuliConfig(
