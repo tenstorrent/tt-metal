@@ -33,6 +33,10 @@ SliceWriteDeviceOperation::program_factory_t SliceWriteDeviceOperation::select_p
         TT_THROW("Unsupported input memory layout for slice_write operation");
 
     } else {
+        if (input.layout() == Layout::TILE && tensor_args.output.layout() == Layout::TILE) {
+            TT_FATAL(!has_step, "Step is not supported for tiled interleaved slice_write operation");
+            return SliceWriteTiledInterleavedProgramFactory{};
+        }
         return SliceWriteRMInterleavedProgramFactory{};
     }
 }
@@ -93,17 +97,64 @@ void SliceWriteDeviceOperation::validate_on_program_cache_miss(
         "dim, got padded {} vs logical {}",
         output_padded_shape[-1],
         output_tensor.logical_shape()[-1]);
+
+    if (!input_tensor.is_sharded() && input_tensor.layout() == Layout::TILE && output_tensor.layout() == Layout::TILE) {
+        const auto& tile = output_tensor.tensor_spec().tile();
+        const uint32_t tile_h = tile.get_height();
+        const uint32_t tile_w = tile.get_width();
+        TT_FATAL(
+            input_tensor.dtype() == output_tensor.dtype(),
+            "Tiled interleaved slice_write requires matching dtypes, got {} and {}",
+            input_tensor.dtype(),
+            output_tensor.dtype());
+        const auto& input_tile = input_tensor.tensor_spec().tile();
+        TT_FATAL(
+            input_tile == tile && input_tile.get_transpose_within_face() == tile.get_transpose_within_face() &&
+                input_tile.get_transpose_of_faces() == tile.get_transpose_of_faces(),
+            "Tiled interleaved slice_write requires matching tile shapes and transpose flags");
+        TT_FATAL(
+            output_padded_shape.rank() >= 2,
+            "Tiled interleaved slice_write requires rank >= 2, got {}",
+            output_padded_shape.rank());
+        TT_FATAL(
+            args.slice_start[-2] % tile_h == 0 && args.slice_start[-1] % tile_w == 0,
+            "Tiled interleaved slice_write requires tile-aligned start on last two dims, got ({}, {}) for tile ({}, {})",
+            args.slice_start[-2],
+            args.slice_start[-1],
+            tile_h,
+            tile_w);
+        TT_FATAL(
+            args.slice_end[-2] % tile_h == 0 && args.slice_end[-1] % tile_w == 0,
+            "Tiled interleaved slice_write requires tile-aligned padded end on last two dims, got ({}, {}) for tile ({}, {})",
+            args.slice_end[-2],
+            args.slice_end[-1],
+            tile_h,
+            tile_w);
+        const auto& input_padded_shape = input_tensor.padded_shape();
+        for (uint32_t dim = 0; dim < output_padded_shape.rank(); ++dim) {
+            const uint32_t expected_padded_extent = args.slice_end[dim] - args.slice_start[dim];
+            TT_FATAL(
+                input_padded_shape[dim] == expected_padded_extent,
+                "Tiled interleaved slice_write requires input padded dim {} ({}) to equal slice extent ({})",
+                dim,
+                input_padded_shape[dim],
+                expected_padded_extent);
+        }
+    }
 }
 
 ttsl::hash::hash_t SliceWriteDeviceOperation::compute_program_hash(
     const operation_attributes_t& args, const tensor_args_t& tensor_args) {
     const auto factory = select_program_factory(args, tensor_args);
-    // The interleaved factory derives every outer-dim start offset in its runtime args, which
-    // override_runtime_arguments recomputes on a hit; only the last-dim start is compiled in.
-    // The sharded factories bake the whole start into shared state, so they keep the full key.
+    // The interleaved factories derive start offsets in runtime args, which override_runtime_arguments
+    // recomputes on a cache hit. RM interleaved still compiles the last-dim start and step; tiled
+    // interleaved has no compile-time dependence on slice_start/slice_end (and always has unit step).
     if (std::holds_alternative<SliceWriteRMInterleavedProgramFactory>(factory)) {
         return ttsl::hash::hash_objects_with_default_seed(
             factory.index(), args.slice_start[-1], args.step, tensor_args);
+    }
+    if (std::holds_alternative<SliceWriteTiledInterleavedProgramFactory>(factory)) {
+        return ttsl::hash::hash_objects_with_default_seed(factory.index(), tensor_args);
     }
     return ttsl::hash::hash_objects_with_default_seed(factory.index(), args, tensor_args);
 }
