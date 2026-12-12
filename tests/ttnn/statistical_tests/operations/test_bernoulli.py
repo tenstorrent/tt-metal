@@ -65,7 +65,7 @@ def run_bernoulli(shape, in_dtype, out_dtype, device, is_out_alloc=False, comput
 
         # Aggregate results
         num_trials_in_run = tt_output.numel()
-        num_successes_in_run = torch.sum(tt_output).item()
+        num_successes_in_run = torch.sum(tt_output, dtype=torch.float64).item()
 
         # Basic sanity check that only 0s and 1s are present
         assert num_successes_in_run <= num_trials_in_run
