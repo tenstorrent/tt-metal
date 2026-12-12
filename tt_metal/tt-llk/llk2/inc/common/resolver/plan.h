@@ -147,6 +147,8 @@ struct PackPlan
     bool sum_tiles               = false;
     std::uint32_t dst_row_step   = 0;  // tiles from one dst tile row to the next (a window keeps its parent's)
     std::uint32_t src_tile_rows  = 64; // Dest rows from one source tile to the next
+    std::uint32_t dst_row_bytes  = 0;  // untilize: L1 bytes from one row-major dst row to the next
+    std::uint32_t untilize_chunk = 0;  // untilize: 0 one pack per tile row (plain), else fast chunks of up to this many tiles
 };
 
 struct Plan

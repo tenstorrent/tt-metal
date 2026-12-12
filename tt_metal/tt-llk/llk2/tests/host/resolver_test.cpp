@@ -60,7 +60,7 @@ static_assert(!accepted_parts<datacopy_op, int32_in, acc32, straight>.formats);
 static_assert(!accepted_parts<pack_op, bf16_in, bf16_in, pack_modifiers {}>.storage);
 static_assert(!accepted_parts<pack_op, acc16, l1_spec<64, 128, DataFormat::Float16_b>, pack_modifiers {}>.shapes);
 static_assert(!accepted_parts<pack_op, acc16, bfp8_in, pack_modifiers {.l1_acc = Toggle::On}>.formats); // L1 acc: float outputs only
-static_assert(!accepted_parts<pack_op, acc16, bf16_in, pack_modifiers {.untilize = true}>.modifiers);
+static_assert(!accepted_parts<pack_op, acc16, bf16_in, pack_modifiers {.untilize = true}>.layout);      // .untilize writes a row-major dst
 
 // Work and plan of a pack: 1 x 4 tiles, relu and L1 accumulation carried through.
 constexpr pack_modifiers relu_acc {.relu = Relu::Zero, .l1_acc = Toggle::Runtime};

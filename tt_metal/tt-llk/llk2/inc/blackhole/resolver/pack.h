@@ -11,7 +11,8 @@
 //   options  in0: Dest at pack_in_format; in1: written, not read; no fidelity phases; result: dst under Pack·Packer
 //   work     the Dest tensor's tile rows and columns; a run-time size of in0 is the count
 //   plan     PackPlan: formats, relu, l1_acc, sum_tiles, the dst tile-row step
-// Not ported: untilize; a row-major dst.
+// .untilize (1.0's pack_untilize_dest): dst is a row-major L1 tensor (l1_rows_spec, or a column window of a wider
+// one) with src's tile grid; src at most 8 tiles wide; no L1 accumulation, no sum_tiles, no block-float output.
 
 #include "kernel_settings.h"
 #include "resolver/formats.h"
@@ -33,10 +34,12 @@ constexpr Accepts pack_accepts(const Spec& in0, const Spec& in1, const pack_modi
     a.storage = is_dest(in0) && is_l1(in1);
     a.tiles   = has_default_tiles(in0.shape) && has_default_tiles(in1.shape);
     a.shapes  = m.sum_tiles ? tile_count(in1.shape) == 1 : in0.shape.sizes[TileY] == in1.shape.sizes[TileY] && in0.shape.sizes[TileX] == in1.shape.sizes[TileX];
-    a.layout  = is_contiguous(in0) && in1.layout == Layout::Tiled && has_dense_tile_rows(in1);
+    a.shapes  = a.shapes && (!m.untilize || in0.shape.sizes[TileX] <= 8);
+    a.layout  = is_contiguous(in0) && (m.untilize ? in1.layout == Layout::RowMajor : in1.layout == Layout::Tiled && has_dense_tile_rows(in1));
     a.formats =
         packer_converts(in0.format, in1.format) && (m.l1_acc == Toggle::Off || l1_acc_format(in1.format)) && (!m.sum_tiles || l1_acc_format(in1.format));
-    a.modifiers = !m.untilize;
+    a.formats   = a.formats && !(m.untilize && is_bfp(in1.format));
+    a.modifiers = !m.untilize || (m.l1_acc == Toggle::Off && !m.sum_tiles);
     a.dest_mode = fits_dest_mode(in0.format, k.dest_fp32);
     a.runtime   = !has_runtime_size(in1) || (same_runtime_size(in0, in1) && !m.sum_tiles);
     return a;
@@ -80,7 +83,8 @@ constexpr Plan pack_plan(const Spec& in0, const Spec& in1, const pack_modifiers&
     p.pack.in_format      = c.in0.format;
     p.pack.dest_fp32      = kernel_settings.dest_fp32;
     p.pack.sum_tiles      = m.sum_tiles;
-    p.pack.dst_row_step   = m.sum_tiles ? 0 : tile_row_step(in1);
+    p.pack.dst_row_step   = m.sum_tiles || m.untilize ? 0 : tile_row_step(in1);
+    p.pack.dst_row_bytes  = m.untilize ? in1.shape.strides[DatumY] * datum_bits(in1.format) / 8 : 0;
     p.pack.src_tile_rows  = in0.shape.strides[TileX] / dest_row_datums;
     p.math.dest_fp32      = kernel_settings.dest_fp32;
     p.math.format         = in0.format;
