@@ -192,10 +192,15 @@ class Flux2SingleTransformerBlock(Module):
         # slice out spatial only. Prompt not needed. The variable names are left to prevent code bloat. But this is just spatial after the slice.
         # runtime_rows keeps one slice program for every token count.
         if not compute_prompt_output:
-            rows = slice(prompt_size, None) if prompt_first else slice(None, x_c.shape[1] - prompt_size)
-            x_c = x_c[:, rows, :]
-            x_c_attn = x_c_attn[:, rows, :]
-            spatial_prompt_concat = spatial_prompt_concat[:, rows, :]
+            n = x_c.shape[1]
+            start, end = (prompt_size, n) if prompt_first else (0, n - prompt_size)
+
+            def spatial_rows(t: ttnn.Tensor) -> ttnn.Tensor:
+                return ttnn.slice(t, [0, start, 0], [t.shape[0], end, t.shape[2]], runtime_rows=True)
+
+            x_c = spatial_rows(x_c)
+            x_c_attn = spatial_rows(x_c_attn)
+            spatial_prompt_concat = spatial_rows(spatial_prompt_concat)
 
         x_c_mlp = self.proj_mlp(
             x_c,
