@@ -351,7 +351,8 @@ ttnn::Tensor composite_all_gather(
     const std::optional<ttnn::MemoryConfig>& memory_config,
     std::optional<tt::tt_metal::SubDeviceId> subdevice_id,
     std::optional<uint32_t> cluster_axis,
-    bool use_l1_small_for_semaphores) {
+    bool use_l1_small_for_semaphores,
+    bool runtime_rows) {
     auto tile_shape = input_tensor.tensor_spec().tile().get_tile_shape();
     uint32_t tile_height = tile_shape[0];
     uint32_t tile_width = tile_shape[1];
@@ -407,13 +408,10 @@ ttnn::Tensor composite_all_gather(
         topology,
         use_l1_small_for_semaphores);
 
-    // Do the gather itself. The experimental gather sends only gathers whose
-    // dim is not tile-aligned (or row-major inputs) here; ttnn::all_gather also
-    // sends whole-tile tiled gathers whose output's padded shape is not the
-    // gathered one. A tiled gather on dim -2 whose rows are not whole tiles
-    // gets the row-shift concat instead of untilize, a row-major concat and
-    // retilize. Whole-tile rows keep the tiled concat, which is faster there.
-    const bool rows_not_whole_tiles = gather_dim == rank - 2 && input_shape[-2] % tile_height != 0;
+    // Do the gather itself. With runtime_rows, a tiled gather on dim -2 takes
+    // concat's row-shift program, which serves every row count, instead of
+    // untilize, a row-major concat and retilize for rows that are not whole
+    // tiles.
     ttnn::Tensor all_gather_output_tensor = ttnn::concat(
         broadcasted_tensors,
         gather_dim,
@@ -421,7 +419,7 @@ ttnn::Tensor composite_all_gather(
         /*optional_output_tensor=*/std::nullopt,
         /*groups=*/1,
         /*sub_core_grids=*/std::nullopt,
-        /*runtime_rows=*/rows_not_whole_tiles);
+        runtime_rows);
 
     if (convert_to_bfloat16_for_composite) {
         all_gather_output_tensor = ttnn::typecast(all_gather_output_tensor, input_dtype);
