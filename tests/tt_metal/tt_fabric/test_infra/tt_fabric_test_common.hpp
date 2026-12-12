@@ -2241,6 +2241,22 @@ private:
         }
 
         mesh_device_ = MeshDevice::create(MeshDeviceConfig(mesh_shape_));
+        // MEASUREMENT ONLY (fabric_domains_perf exp 14 G1, must never ship): TT_FDP_LOG_MAP=1 prints which physical
+        // chip (cluster-descriptor id, the id TT_VISIBLE_DEVICES takes) holds each mesh coordinate, so a job can split
+        // a Galaxy into domains by mesh row with the fabric's own mapping.
+        if (std::getenv("TT_FDP_LOG_MAP") != nullptr) {
+            const auto& cp = tt::tt_metal::MetalContext::instance().get_control_plane();
+            for (const auto& coord : MeshCoordinateRange(mesh_device_->shape())) {
+                const auto node = mesh_device_->get_fabric_node_id(coord);
+                log_info(
+                    tt::LogTest,
+                    "FDP map: coord {} {} node {} chip {}",
+                    coord[0],
+                    coord[1],
+                    node,
+                    cp.get_physical_chip_id_from_fabric_node_id(node));
+            }
+        }
         // Now fabric context should be initialized, safe to query wrap_around_mesh
         wrap_around_mesh_ =
             tt::tt_metal::MetalContext::instance().get_control_plane().get_fabric_context().is_wrap_around_mesh(

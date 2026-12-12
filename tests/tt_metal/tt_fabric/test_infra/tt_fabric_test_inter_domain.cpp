@@ -56,15 +56,30 @@ std::vector<std::vector<T>> all_gather_records(const DistributedContext& world, 
     return out;
 }
 
-std::set<std::pair<uint32_t, uint32_t>> parse_selection(const std::string& s) {
-    std::set<std::pair<uint32_t, uint32_t>> out;
+// Cable selection items: "<d0 chip>:<plane>" (the domain-0 end's mesh chip id) or "u<asic id>:<plane>" (its unique ASIC
+// id, stable across processes and the domains' own coordinate mappings; exp 14 G1 names Galaxy cables this way).
+struct CableSelection {
+    std::set<std::pair<uint64_t, uint32_t>> by_chip;
+    std::set<std::pair<uint64_t, uint32_t>> by_asic;
+    size_t size() const { return by_chip.size() + by_asic.size(); }
+};
+
+CableSelection parse_selection(const std::string& s) {
+    CableSelection out;
     std::stringstream in(s);
     std::string item;
     while (std::getline(in, item, ',')) {
         const auto colon = item.find(':');
         TT_FATAL(
-            colon != std::string::npos, "inter-domain cable selection item '{}' is not <d0 chip>:<d0 plane>", item);
-        out.emplace(std::stoul(item.substr(0, colon)), std::stoul(item.substr(colon + 1)));
+            colon != std::string::npos,
+            "inter-domain cable selection item '{}' is not <d0 chip>:<plane> or u<asic>:<plane>",
+            item);
+        const uint32_t plane = std::stoul(item.substr(colon + 1));
+        if (item[0] == 'u') {
+            out.by_asic.emplace(std::stoull(item.substr(1, colon - 1)), plane);
+        } else {
+            out.by_chip.emplace(std::stoull(item.substr(0, colon)), plane);
+        }
     }
     return out;
 }
@@ -208,7 +223,7 @@ void InterDomainSession::connect(tt::tt_metal::distributed::MeshDevice& mesh, co
     } else {
         const auto want = parse_selection(selection);
         for (const auto& c : cables) {
-            if (want.contains({c.d0_chip, c.d0_plane})) {
+            if (want.by_chip.contains({c.d0_chip, c.d0_plane}) || want.by_asic.contains({c.d0_asic, c.d0_plane})) {
                 chosen.push_back(c);
             }
         }
