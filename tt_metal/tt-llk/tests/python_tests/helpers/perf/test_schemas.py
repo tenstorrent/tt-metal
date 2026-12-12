@@ -193,9 +193,11 @@ PERF_TEST_SCHEMAS = {
         "test_name_aliases": {"perf_eltwise_add_scalar": "perf_eltwise_add_scalar"},
     },
     "perf_eltwise_bcast_col_custom": {
-        "version": 4,
+        "version": 5,
         "columns": [
+            "bcast_compensated",
             "bcast_preserve",
+            "bcast_reinit_per_block",
             "block_ct_dim",
             "block_rt_dim",
             "broadcast_type",
@@ -231,6 +233,11 @@ PERF_TEST_SCHEMAS = {
         "aliases": {"formats.sfpu_math": "formats.sfpu_src"},
         "test_name_aliases": {
             "perf_eltwise_bcast_col_custom": "perf_eltwise_bcast_col_custom"
+        },
+        # A baseline without these columns ran the reuse op with the inits in INIT only.
+        "column_defaults": {
+            "bcast_compensated": False,
+            "bcast_reinit_per_block": False,
         },
     },
     "perf_eltwise_binary": {

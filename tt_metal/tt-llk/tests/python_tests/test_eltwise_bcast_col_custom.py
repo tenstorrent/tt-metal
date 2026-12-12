@@ -88,6 +88,26 @@ class PRESERVE_SRC_ZERO_FLAG(TemplateParameter):
         return f"constexpr bool PRESERVE_SRC_ZERO_FLAG = {str(self.bcast_preserve).lower()};"
 
 
+@dataclass
+class BCAST_COL_COMPENSATED(TemplateParameter):
+    """Math runs LayerNorm Welford's compensated subtraction instead of the reuse op."""
+
+    bcast_compensated: bool = False
+
+    def convert_to_cpp(self) -> str:
+        return f"constexpr bool COMPENSATED = {str(self.bcast_compensated).lower()};"
+
+
+@dataclass
+class BCAST_COL_REINIT_PER_BLOCK(TemplateParameter):
+    """Unpack and math re-run their inits once per dest section inside TILE_LOOP."""
+
+    bcast_reinit_per_block: bool = False
+
+    def convert_to_cpp(self) -> str:
+        return f"constexpr bool REINIT_PER_BLOCK = {str(self.bcast_reinit_per_block).lower()};"
+
+
 # Tile shape of the srcA operand: 32x32 is a full tile (num_faces=4), 16x32 a "tiny tile" (one
 # face-row, num_faces=2). Shared with the perf module so the two sweeps stay aligned.
 BCAST_COL_CUSTOM_TILE_DIMENSIONS = [[32, 32], [16, 32]]
@@ -146,11 +166,35 @@ def get_bcast_col_custom_rows_per_section(mathop, dest_acc, ct_dim, num_blocks):
     ]
 
 
-def get_bcast_col_custom_dest_accs(formats):
-    """Float32 operands need a 32-bit Dest; Float16_b runs at both widths."""
-    if formats.input_format == DataFormat.Float32:
+def get_bcast_col_custom_compensated(mathop):
+    """The compensated op is a subtraction (LayerNorm Welford's x - mean)."""
+    return [False, True] if mathop == MathOperation.Elwsub else [False]
+
+
+def get_bcast_col_custom_dest_accs(formats, compensated):
+    """Float32 operands and the compensated op need a 32-bit Dest (its MOVB2D seed writes
+    32-bit rows; production requires fp32 dest); Float16_b otherwise runs at both widths.
+    """
+    if compensated or formats.input_format == DataFormat.Float32:
         return [DestAccumulation.Yes]
     return [DestAccumulation.No, DestAccumulation.Yes]
+
+
+def get_bcast_col_custom_tile_dimensions(compensated):
+    """The compensated op reads its split statistic from faces 1 and 3, so it needs 32x32 tiles."""
+    return [[32, 32]] if compensated else BCAST_COL_CUSTOM_TILE_DIMENSIONS
+
+
+def get_bcast_col_custom_reinit_per_block(
+    mathop, compensated, num_blocks, rows_per_section
+):
+    """Re-init per dest section where production does: SDPA's SUB block (several rows or
+    sections) and LayerNorm's compensated block. Elsewhere the inits stay in INIT."""
+    if mathop == MathOperation.Elwsub and (
+        compensated or num_blocks > 1 or rows_per_section > 1
+    ):
+        return [False, True]
+    return [False]
 
 
 # Float16_b at both Dest widths, plus Float32 in and out at dest_acc=Yes (32-bit SrcA/SrcB unpack).
@@ -181,6 +225,8 @@ def create_eltwise_bcast_col_custom_config(
     num_blocks=None,
     num_tiles_in_block=None,
     rows_per_section=1,
+    compensated=False,
+    reinit_per_block=False,
 ):
     """Build the shared functional/performance bcast-column configuration."""
     if run_types is None:
@@ -206,6 +252,8 @@ def create_eltwise_bcast_col_custom_config(
             block_rt_dim=rows_per_section,
         ),
         PRESERVE_SRC_ZERO_FLAG(preserve_src_zero_flag),
+        BCAST_COL_COMPENSATED(compensated),
+        BCAST_COL_REINIT_PER_BLOCK(reinit_per_block),
     ]
     runtimes = [
         TILE_COUNT(tile_count),
@@ -311,6 +359,8 @@ def _run_eltwise_bcast_col_custom(
     num_blocks,
     rows_per_section,
     *,
+    compensated=False,
+    reinit_per_block=False,
     is_perf=False,
     perf_report=None,
     run_types=None,
@@ -398,6 +448,15 @@ def _run_eltwise_bcast_col_custom(
     golden_tensor = generate_golden(
         mathop, src_A, src_B_golden_expanded, formats.output_format, math_fidelity
     )
+    if compensated:
+        # srcB is the split statistic: per row, the anchor in column 0 (faces 0/2) and
+        # anchor - mean in column 16 (faces 1/3). The op computes (A - anchor) + (anchor - mean).
+        stat = src_B.view(input_dimensions_B).double()
+        golden_tensor = (
+            (src_A.view(input_dimensions_A).double() - stat[:, :1] + stat[:, 16:17])
+            .flatten()
+            .to(format_dict[formats.output_format])
+        )
 
     # The swept (ct_dim, num_blocks) must be the split the harness derives for this width.
     expected_split = get_num_blocks_and_num_tiles_in_block(
@@ -443,6 +502,8 @@ def _run_eltwise_bcast_col_custom(
         num_blocks=num_blocks,
         num_tiles_in_block=num_tiles_in_block,
         rows_per_section=rows_per_section,
+        compensated=compensated,
+        reinit_per_block=reinit_per_block,
     )
     if is_perf:
         configuration.run(perf_report)
@@ -521,17 +582,20 @@ def _run_eltwise_bcast_col_custom(
 @parametrize(
     formats=BCAST_COL_CUSTOM_FORMATS,
     mathop=[MathOperation.Elwsub, MathOperation.Elwmul],
+    compensated=get_bcast_col_custom_compensated,
     dest_acc=get_bcast_col_custom_dest_accs,
     math_fidelity=ALL_MATH_FIDELITIES,
     broadcast_type=[BroadcastType.Column],
-    tile_dimensions=BCAST_COL_CUSTOM_TILE_DIMENSIONS,
+    tile_dimensions=get_bcast_col_custom_tile_dimensions,
     ct_dim=get_bcast_col_custom_ct_dims,
     num_blocks=get_bcast_col_custom_num_blocks,
     rows_per_section=get_bcast_col_custom_rows_per_section,
+    reinit_per_block=get_bcast_col_custom_reinit_per_block,
 )
 def test_eltwise_bcast_col_custom(
     formats,
     mathop,
+    compensated,
     dest_acc,
     math_fidelity,
     broadcast_type,
@@ -539,6 +603,7 @@ def test_eltwise_bcast_col_custom(
     ct_dim,
     num_blocks,
     rows_per_section,
+    reinit_per_block,
 ):
     _run_eltwise_bcast_col_custom(
         formats,
@@ -550,6 +615,8 @@ def test_eltwise_bcast_col_custom(
         ct_dim,
         num_blocks,
         rows_per_section,
+        compensated=compensated,
+        reinit_per_block=reinit_per_block,
     )
 
 
