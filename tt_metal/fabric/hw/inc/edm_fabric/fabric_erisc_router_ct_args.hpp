@@ -11,6 +11,7 @@
 
 #include "tt_metal/fabric/hw/inc/named_compile_time_args.hpp"
 #include "tt_metal/fabric/hw/inc/edm_fabric/fabric_trimming.hpp"
+#include "tt_metal/fabric/hw/inc/edm_fabric/fabric_channel_progress_log_types.hpp"
 #include "tt_metal/fabric/hw/inc/edm_fabric/telemetry/fabric_bandwidth_telemetry.hpp"
 #include "tt_metal/fabric/hw/inc/edm_fabric/telemetry/fabric_code_profiling.hpp"
 #include "tt_metal/fabric/hw/inc/edm_fabric/fabric_static_channels_ct_args.hpp"
@@ -805,6 +806,21 @@ using ChannelTrimmingUsagePtr = tt::tt_fabric::FabricDatapathUsageL1Ptr<
     MAX_NUM_VCS,
     MAX_NUM_SENDER_CHANNELS>;
 constexpr ChannelTrimmingUsagePtr channel_trimming_usage_recorder{};
+
+//-------------------------------- Channel Progress Log --------------------------------//
+
+// The channel progress log: with it on, the router copies each channel's progress into a block of its L1 every time it
+// changes (TT_METAL_FABRIC_ENABLE_CHANNEL_PROGRESS_LOG). The host feeds the address only with the log on.
+constexpr bool ENABLE_CHANNEL_PROGRESS_LOG = get_named_compile_time_arg_val("ENABLE_CHANNEL_PROGRESS_LOG") != 0;
+constexpr size_t CHANNEL_PROGRESS_LOG_L1_ADDRESS =
+    ENABLE_CHANNEL_PROGRESS_LOG ? get_named_compile_time_arg_val("CHANNEL_PROGRESS_LOG_L1_ADDRESS") : 0;
+// The block's layout: one for every router on every fabric, whatever this router's maximums, which must fit it.
+using RouterChannelProgressLog = tt::tt_fabric::RouterChannelProgressLog;
+static_assert(
+    MAX_NUM_SENDER_CHANNELS <= tt::tt_fabric::k_channel_progress_log_sender_channels &&
+        MAX_NUM_RECEIVER_CHANNELS <= tt::tt_fabric::k_channel_progress_log_receiver_channels &&
+        MAX_NUM_VCS <= tt::tt_fabric::k_channel_progress_log_vcs,
+    "the channel progress log has a record for each of the router's channels and VCs");
 
 //-------------------------------- Credit Amortization --------------------------------//
 constexpr uint32_t SENDER_CREDIT_AMORTIZATION_FREQUENCY =

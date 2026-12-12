@@ -101,6 +101,7 @@ set(FABRIC_DECODE_UNIT_TESTS_SRC
     fabric_visualizer/decode/unit/test_decode_interpret.cpp
     fabric_visualizer/decode/unit/test_decode_mesh_geometry.cpp
     fabric_visualizer/decode/unit/test_decode_read.cpp
+    fabric_visualizer/decode/unit/test_decode_slot_states.cpp
     fabric_visualizer/decode/unit/test_decode_stream_registers.cpp
 )
 

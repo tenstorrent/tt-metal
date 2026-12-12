@@ -58,6 +58,7 @@ public:
         word += n;
     }
     FORCE_INLINE bool operator!=(const PeerReceiverChannelProgress& other) const { return word != other.word; }
+    FORCE_INLINE uint32_t raw_word() const { return word; }
 
 private:
     struct Peer {

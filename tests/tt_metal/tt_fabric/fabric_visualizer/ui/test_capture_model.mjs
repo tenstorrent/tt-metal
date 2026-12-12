@@ -250,6 +250,8 @@ function makeRouterManifest({
             code_profiling: makeL1Def(0x7100, 2, 16, "CodeProfilingTimerResult"),
             channel_trimming_capture_enabled: false,
             channel_trimming_capture: null,
+            channel_progress_log_enabled: withChannels,
+            channel_progress_log: withChannels ? makeL1Def(0x7200, 1, 324, "ChannelProgressLog<14, 3, 3>") : null,
             local_handshake_master: true,
             handshake_enabled: true,
             context_switch_enabled: false,
@@ -594,6 +596,19 @@ function makeDecodedFile({
                     sender_channel_analyses: localChipId === 0
                         ? [[
                             {
+                                slots: {
+                                    record: { next_slot_addr: 0x4000, sent: 10, completed: 8, first_level_acked: 9 },
+                                    credit_mode: "first_level_ack",
+                                    free_slots: 1,
+                                    state: {
+                                        kind: "slot_ring",
+                                        next_slot: 0,
+                                        pending: 1,
+                                        held: 1,
+                                        overlap: 0,
+                                        states: [["written_not_sent"], ["sent_awaiting_credit"]],
+                                    },
+                                },
                                 uncredited_at_peer: {
                                     value: 1,
                                     producer_edge: "M0/C0/N0/intra_chip_downstream_edges/vc0/edge0",
@@ -602,7 +617,19 @@ function makeDecodedFile({
                                     read_apart_ns: 450,
                                 },
                             },
-                            { uncredited_at_peer: null },
+                            { slots: null, uncredited_at_peer: null },
+                        ]]
+                        : [],
+                    receiver_channel_analyses: localChipId === 0
+                        ? [[
+                            {
+                                slots: {
+                                    record: { next_index: 1, uncredited: 0, packets_ready: 0 },
+                                    credit_mode: "completion",
+                                    pkts_sent: null,
+                                    state: "register_unread",
+                                },
+                            },
                         ]]
                         : [],
                     handshakes: localChipId === 0 ? [{ erisc: 0, analysis: { complete: true } }] : [],
@@ -768,6 +795,8 @@ test("buildCaptureModel joins multi-rank DecodedFiles, channels, edges, credits,
     assert.ok(routerW0);
     assert.equal(routerE0.verdict, "stuck");
     assert.equal(routerE0.captureStatus, "complete");
+    assert.equal(routerE0.progressLogEnabled, true);
+    assert.equal(routerW0.progressLogEnabled, false);
     const handshakeField = routerE0.fields.erisc0.handshake;
     assert.ok(handshakeField && handshakeField.kind === "l1");
     assert.deepEqual(handshakeField.region.analysis, { complete: true });
@@ -802,6 +831,10 @@ test("buildCaptureModel joins multi-rank DecodedFiles, channels, edges, credits,
         unsent: 2,
         read_apart_ns: 450,
     });
+    assert.equal(sender.slots?.credit_mode, "first_level_ack");
+    assert.ok(sender.slots && typeof sender.slots.state !== "string" && sender.slots.state.kind === "slot_ring");
+    assert.deepEqual(sender.slots.state.states, [["written_not_sent"], ["sent_awaiting_credit"]]);
+    assert.equal(routerE0.senders[1].slots, null);
     assert.deepEqual(sender.credits, [
         { name: "completed", array: "to_sender_completion", index: 0 },
         { name: "acked", array: "to_sender_ack", index: 0 },
@@ -821,6 +854,8 @@ test("buildCaptureModel joins multi-rank DecodedFiles, channels, edges, credits,
     assert.equal(receiver.packetsSent?.count, 7);
     assert.ok(receiver.packetsSent && typeof receiver.packetsSent.detail !== "string" && receiver.packetsSent.detail.kind === "receiver_pkts_sent_detail");
     assert.equal(receiver.packetsSent.detail.credit_mode, "completion");
+    assert.equal(receiver.slots?.state, "register_unread");
+    assert.equal(receiver.slots?.record?.next_index, 1);
 
     // Edge preserves throughTensixMux and freeSlots StreamCount.
     assert.equal(routerE0.edges.length, 1);
