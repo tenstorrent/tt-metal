@@ -100,6 +100,14 @@ class GdnPrefill:
         )  # fmt: skip
         return Carry(state, self.upload_history(torch.zeros(HALO, D.QKV_WIDTH, dtype=torch.bfloat16)))
 
+    def reset_carry(self, carry: Carry) -> None:
+        """D-628: zero ``carry`` IN PLACE (the addresses stay); the zero template is made at the first call (pooled carries: before the first decode capture)."""
+        z = getattr(self, "_zero_carry", None)
+        if z is None:
+            z = self._zero_carry = self.new_carry()
+        ttnn.copy(z.state, carry.state)
+        ttnn.copy(z.history, carry.history)
+
     def upload_history(self, rows: torch.Tensor):
         return ttnn.from_torch(
             rows.reshape(1, HALO, D.QKV_WIDTH).bfloat16(), dtype=ttnn.bfloat16, layout=ttnn.ROW_MAJOR_LAYOUT,

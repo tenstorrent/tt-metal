@@ -333,6 +333,9 @@ class Sp4Backend:
         self.views, self.devices = list(views), devices
         self.resolve_lockstep, self.resolve_mesh = resolve_lockstep, resolve_mesh
         self.states: list[ChunkState] = []
+        self.pool: list[
+            ChunkState
+        ] | None = None  # D-628: QWEN4_CHUNKED_PREFILL=1 and every view can pool (``pool_state``): the carries of every request are these
         self.timings: dict = {}
         self._layers_seen = 0
 
@@ -348,6 +351,8 @@ class Sp4Backend:
         PLE ring, QSA rows [0, n) + index blocks + ring); rows >= n are never read.  A failed request leaves a lane nobody reads.
         """
         self._mark("begin: start (everything since the previous finish_request mark is before this)")
+        if self._pooled():
+            return self._begin_pooled(binding, tail)
         self.states = []
         self._mark("begin: previous request's carries dropped")
         for v in self.views:
@@ -357,6 +362,24 @@ class Sp4Backend:
             self._mark("begin: PLE zero state allocated")
             self.states.append(st)
             if hasattr(v, "begin_request"):  # model-level per-request host state (the n-gram tail)
+                v.begin_request(binding) if tail is None else v.begin_request(binding, tail=tail)
+        self._n = 0
+
+    def _pooled(self) -> bool:
+        return os.environ.get("QWEN4_CHUNKED_PREFILL") == "1" and all(hasattr(v, "pool_state") for v in self.views)
+
+    def _begin_pooled(self, binding: Binding, tail=None) -> None:
+        """D-628: the same as ``begin`` with the carries of ``self.pool`` (made by the first request: the warmup prefills run before any decode capture) zeroed in place: nothing is allocated, so a decode replay between two chunks of a request cannot overwrite a carry."""
+        if self.pool is None:
+            self.pool = [v.pool_state() for v in self.views]
+            from models.demos.blackhole.qwen4_35b_a3b.ttnn.prefill import persist_guard
+
+            persist_guard.POOLED[0] = True
+        self.states = []
+        for v, pool in zip(self.views, self.pool):
+            v.reset_state(pool)
+            self.states.append(ChunkState(list(pool.carries), pool.ple_carry))
+            if hasattr(v, "begin_request"):
                 v.begin_request(binding) if tail is None else v.begin_request(binding, tail=tail)
         self._n = 0
 
@@ -373,6 +396,9 @@ class Sp4Backend:
                 v, "end_chunk"
             ):  # P0: per-chunk tensors of the view that are dead once every layer has run the chunk (views without the hook: nothing)
                 v.end_chunk(inputs)
+        if self.pool is not None and not inputs.chunk.last:
+            for v, st, pool in zip(self.views, self.states, self.pool):
+                v.park(st, pool)  # D-628: the chunk's new PLE carry goes back into the pooled tensor
         self._n = inputs.chunk.end
         t_enq = time.perf_counter() - t0
         if os.environ.get("QWEN4_PF_HOST_PROBE") == "1" and hasattr(self.views[0], "io"):

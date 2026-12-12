@@ -52,6 +52,11 @@ def declare_multimodal_class(base, api=None):
     bases = (base,) + ((api.SupportsMultiModal,) if api is not None else ())
 
     class Qwen4MTPForConditionalGeneration(*bases):
+        model_capabilities = {
+            **base.model_capabilities,
+            "supports_chunked_prefill": False,
+            "prefill_next_token_ids": False,
+        }  # D-628: an image prompt is prefilled whole (no multimodal resume)
         VISION = True  # the adapter's `_build` loads the tower (`QWEN4_VISION_ROOT`; device by default, `QWEN4_VISION_TOWER=host` = the host tower) and hands it to the instance
         supports_multimodal = True
         supports_multimodal_raw_input_only = False

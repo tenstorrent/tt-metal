@@ -37,6 +37,9 @@ LATE: list = []  # (what, key) of every late allocation seen by this process
 FIRST_USE: list = (
     []
 )  # ((lane, n), bytes per bank) of every growth at the first use of a (lane, n): the cost of a new prompt length, not a violation
+POOLED = [
+    False
+]  # D-628: the carries of an SP4 request are allocated once, before the first capture (``Sp4Backend`` pool): a replay between the chunks of a request is safe
 ACTIVE = [0]  # 1 between an SP4 request's begin and its finish / abort (one prefill at a time): its carries are alive
 
 
@@ -62,7 +65,7 @@ def request_end() -> None:
 
 def replay() -> None:
     """Called by ``TraceDriver.replay``: a decode replay while an SP4 request's carries are alive is a late-allocation hazard."""
-    if ACTIVE[0]:
+    if ACTIVE[0] and not POOLED[0]:
         late(
             "decode trace replay while an SP4 request is in flight (its carries are persistent, allocated after the captures)",
             ACTIVE[0],

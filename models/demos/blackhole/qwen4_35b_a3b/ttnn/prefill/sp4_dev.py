@@ -325,6 +325,11 @@ class LayerPF:
     def new_carry(self):
         return self.gp.new_carry() if self.gp is not None else None
 
+    def reset_carry(self, carry):
+        """D-628: zero a pooled carry in place (QSA layers carry None)."""
+        if self.gp is not None and carry is not None:
+            self.gp.reset_carry(carry)
+
     def hc_read(self, which, R):
         return self.hcp[which].read(R)
 
@@ -517,6 +522,31 @@ class Sp4Ops:
         self.steady = persist_guard.Steady(
             lambda: (persist_guard.dram_bytes(io.mesh), captures()) if captures() else None
         )
+
+    # ---- D-628 pooled carries: allocated ONCE (before the first decode capture), zeroed / parked in place, so a decode replay may run between the chunks of a request
+    def pool_state(self):
+        """-> the ``ChunkState`` whose tensors never move: the GDN carries (updated in place by every chunk) and the PLE carry (replaced by a new tensor per chunk: ``park`` copies it back)."""
+        self._ple_zero = self.ple.zero_state() if self.ple is not None else None
+        carries = [L.new_carry() for L in self.layers]
+        return sp4.ChunkState(carries, self.ple.zero_state() if self.ple is not None else None)
+
+    def reset_state(self, pool) -> None:
+        for L, c in zip(self.layers, pool.carries):
+            L.reset_carry(c)
+        if pool.ple_carry is not None:
+            ttnn.copy(self._ple_zero, pool.ple_carry)
+
+    def park(self, st, pool) -> None:
+        """End of a non-last chunk: the chunk left a NEW PLE carry tensor (allocated after the captures): copy it into the pooled one and free it."""
+        if st.ple_carry is not None and st.ple_carry is not pool.ple_carry:
+            src, dst = st.ple_carry, pool.ple_carry
+            if (tuple(src.shape), src.dtype, src.layout) != (tuple(dst.shape), dst.dtype, dst.layout):
+                raise RuntimeError(
+                    f"pooled PLE carry {tuple(dst.shape)} {dst.dtype} {dst.layout} != the chunk's {tuple(src.shape)} {src.dtype} {src.layout}"
+                )
+            ttnn.copy(src, dst)
+            _free(src)
+            st.ple_carry = dst
 
     def warm_consts(self) -> int:
         """Create every persistent constant row the mixers will ask for (``LayerPF.warm_consts``), BEFORE any trace is captured (``EAGER_ENV`` = 0: skip, the old lazy order).  -> the number of ``_const`` rows held."""

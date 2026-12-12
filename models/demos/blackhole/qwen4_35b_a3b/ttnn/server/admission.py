@@ -72,6 +72,7 @@ class Hold:
     pages: int  # fresh pages promised (the pinned hit chain is not among them)
     pin: object  # ``prefix_cache.Pin`` of the resident chain (None: nothing resident)
     t_hold: float
+    ids: object = None  # D-628: the request's full prompt (``admit``'s ``tokens``, a reference): a chunked prefill is given one chunk of it per call
     taken: bool = False  # ``take``: the bind is under way (counted until ``release``, never expired)
 
 
@@ -164,7 +165,7 @@ class AdmissionGate:
                 return self._wait(rid, cands, "lanes" if all(free_lanes[p] <= 0 for p in cands) else "pages")
             pin = self.cache.pin(pair, tokens) if resume[pair] else None
             fresh = need - (0 if pin is None else len(pin.pages))
-            self.holds[rid] = Hold(rid, pair, tok, fresh, pin, now)
+            self.holds[rid] = Hold(rid, pair, tok, fresh, pin, now, ids=tokens)
             self.S["admitted"] += 1
             log.info(
                 "[qwen4] admit rid=%s pair=%d hit=%d fresh_pages=%d wait_s=%.2f",

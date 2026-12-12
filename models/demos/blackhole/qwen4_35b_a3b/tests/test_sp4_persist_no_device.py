@@ -411,3 +411,78 @@ def test_trace_line_carries_the_l1_small_bytes_and_their_delta(monkeypatch, caps
     monkeypatch.setenv(persist_guard.TRACE_ENV, "0")
     persist_guard.trace("x", io)
     assert capsys.readouterr().out == ""
+
+
+# ---------------------------------------------------------------------------------------------------------------- D-628 pooled carries
+def _pool_view(log):
+    layer = SimpleNamespace(new_carry=lambda: log.append("alloc") or object())
+    return SimpleNamespace(
+        layers=[layer, layer],
+        layer_ids=[0, 1],
+        ple=SimpleNamespace(zero_state=lambda: log.append("zero") or object()),
+        begin_request=lambda b, tail=None: log.append(("begin_request", tail)),
+        pool_state=lambda: log.append("pool_state") or sp4.ChunkState([object(), object()], object()),
+        reset_state=lambda pool: log.append("reset"),
+        park=lambda st, pool: log.append("park"),
+    )
+
+
+def test_pooled_begin_allocates_the_carries_once_and_resets_them_in_place(monkeypatch):
+    monkeypatch.setenv("QWEN4_CHUNKED_PREFILL", "1")
+    monkeypatch.setattr(persist_guard, "POOLED", [False])
+    log = []
+    be = sp4.Sp4Backend([_pool_view(log)], devices=4, resolve_mesh=object())
+    be.begin("b1")
+    be.begin("b2", tail=[5, 6])
+    assert log.count("pool_state") == 1 and log.count("reset") == 2 and "alloc" not in log  # no per-request allocation
+    assert persist_guard.POOLED[0] is True
+    st1, st2 = be.states[0], be.states[0]
+    assert (
+        st2.carries == be.pool[0].carries
+        and st2.ple_carry is be.pool[0].ple_carry
+        and st1.row is None
+        and st1.cand is None
+    )
+    assert ("begin_request", [5, 6]) in log
+
+
+def test_pooled_chunks_park_the_ple_carry_after_every_non_last_chunk_only(monkeypatch):
+    monkeypatch.setenv("QWEN4_CHUNKED_PREFILL", "1")
+    monkeypatch.setattr(persist_guard, "POOLED", [False])
+    log = []
+    be = sp4.Sp4Backend([_pool_view(log)], devices=4, resolve_mesh=object())
+    be.begin("b")
+    monkeypatch.setattr(sp4, "chunk_body", lambda *a, **k: iter(()))
+    monkeypatch.setattr(sp4, "drive_mesh", lambda gen, resolve: None)
+    from models.demos.blackhole.qwen4_35b_a3b.ttnn.prefill.driver import plan_chunks
+
+    plan = plan_chunks(9000, 4096)
+    for c in plan:
+        be.run_chunk(SimpleNamespace(user=0), SimpleNamespace(chunk=c))
+    assert log.count("park") == len(plan) - 1  # the last chunk's window goes straight to the hand-off
+
+
+def test_the_unpooled_backend_is_the_old_begin(monkeypatch):
+    monkeypatch.delenv("QWEN4_CHUNKED_PREFILL", raising=False)
+    monkeypatch.setattr(persist_guard, "POOLED", [False])
+    log = []
+    be = sp4.Sp4Backend([_pool_view(log)], devices=4, resolve_mesh=object())
+    be.begin("b")
+    assert be.pool is None and log.count("alloc") == 2 and "pool_state" not in log and persist_guard.POOLED[0] is False
+
+
+def test_a_pooled_replay_between_chunks_is_not_a_late_allocation(monkeypatch):
+    monkeypatch.setattr(persist_guard, "LATE", [])
+    persist_guard.request_begin()
+    try:
+        monkeypatch.setattr(persist_guard, "POOLED", [False])
+        persist_guard.replay()
+        assert persist_guard.LATE and persist_guard.LATE[0][0].startswith(
+            "decode trace replay"
+        )  # unpooled carries: the old tripwire
+        persist_guard.LATE.clear()
+        monkeypatch.setattr(persist_guard, "POOLED", [True])
+        persist_guard.replay()
+        assert persist_guard.LATE == []
+    finally:
+        persist_guard.request_end()

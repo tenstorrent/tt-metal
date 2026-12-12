@@ -206,6 +206,20 @@ def _spec():
     return spec_decode
 
 
+def chunked_enabled() -> bool:
+    """D-628: ``QWEN4_CHUNKED_PREFILL=1`` AND the prefix cache AND ADM-2 (the hold carries the request's full prompt and the plugin passes ``request_ids``): the plugin may then split a long prompt into chunks and run decode steps between them."""
+    return os.environ.get("QWEN4_CHUNKED_PREFILL", "0") == "1" and prefix_enabled() and adm.enabled()
+
+
+class _Chunked:
+    """A prefill under way between two ``prefill_forward`` calls: the lane it holds, its prefix handle, the resumable driver job and the full prompt (from the admission hold).  (A plain class: the host tests load this module without registering it in ``sys.modules``, which ``@dataclass`` needs under ``from __future__ import annotations``.)"""
+
+    __slots__ = ("lane", "tag", "h", "job", "ids")
+
+    def __init__(self, lane, tag, h, job, ids):
+        self.lane, self.tag, self.h, self.job, self.ids = lane, tag, h, job, ids
+
+
 class Qwen4MTPForCausalLM:
     _dz = None  # A12: ``draft_zero.DraftZero`` iff QWEN4_DRAFT_ZERO=1 (class default: flag off never sets or reads anything else)
 
@@ -231,7 +245,10 @@ class Qwen4MTPForCausalLM:
         "supports_device_grammar": False,
         # P3h: off = SP4 starts at position 0 only (D-330 6); QWEN4_PREFIX_CACHE=1 = the paged prefix cache resumes at a record (``confirm_prefix_cache_hit`` tells the scheduler what it will really skip)
         "supports_prefix_caching": prefix_enabled(),
-        "supports_chunked_prefill": False,
+        "supports_chunked_prefill": chunked_enabled(),  # D-628: off = every prompt is one call (the call as before)
+        **(
+            {"prefill_next_token_ids": True} if chunked_enabled() else {}
+        ),  # the plugin tells an intermediate chunk from the last (next token id vs -1)
         "supports_multimodal_prefill_resume": False,
         "fabric_config": _FABRIC,
         **({"confirms_prefix_cache_hits": True} if prefix_enabled() else {}),
@@ -504,6 +521,9 @@ class Qwen4MTPForCausalLM:
         )  # rope shift S = -rope_delta of the image request in each PHYSICAL lane (0 = text): lane-resident like the rest of the state, so slot_remap never moves it
         self.lanes = LaneTable(self.B)
         self._tags: dict[int, str] = {}  # physical lane -> request tag bound in the SP4 driver
+        self._chunk: dict[
+            str, _Chunked
+        ] = {}  # D-628: request id -> its prefill under way (a lane in here is bound but not decoding)
         self._pending = None  # the round awaiting its commit (propose_draft_tokens)
         self._seq = 0
         self._calls = (
@@ -650,6 +670,8 @@ class Qwen4MTPForCausalLM:
         slots = list(range(N)) if empty_slots is None else [int(s) for s in empty_slots]
         if len(ends) != N or len(slots) != N:
             raise ValueError(f"prefill_forward: {N} rows, prompt_lens {len(ends)}, empty_slots {len(slots)}")
+        if self._chunk_rows(request_ids, kwargs, N):
+            return self._prefill_chunked(tokens, N, ends, starts, slots, request_ids, kwargs)
         for i in range(N):  # all checks before the first lane is touched
             if starts[i] != 0 and self.prefix is None:
                 raise Qwen4RequestError(
@@ -948,8 +970,8 @@ class Qwen4MTPForCausalLM:
         except Exception as e:  # diagnostic only
             logger.warning("[qwen4] L1 note failed: %s", e)
 
-    def _bind_and_prefill(self, lane, ids, vision=None, tag=None, h=None, reserve=None):
-        """``h`` = the open ``PrefixCache`` handle of a row ``_begin_rows`` already reserved the lane for (``tag`` = the one it was opened under); it is committed when the prefill succeeds, aborted when it fails.  ``reserve`` =
+    def _bind_prepare(self, lane, ids, vision=None, tag=None, h=None, reserve=None):
+        """The front half of the bind (pages, slab, the driver keywords) -> (tag, kw).  ``h`` = the open ``PrefixCache`` handle of a row ``_begin_rows`` already reserved the lane for (``tag`` = the one it was opened under); it is committed when the prefill succeeds, aborted when it fails.  ``reserve`` =
         rows of an admission hold (ADM-2); None: the adapter does not know max_tokens at prefill, a lane gets the static slab's capacity (the whole context).
         """
         tag = tag or self._new_tag()
@@ -968,30 +990,45 @@ class Qwen4MTPForCausalLM:
                 start=h.start,
                 restore=lambda b: self.prefix.restore(h, b),
                 on_chunk=lambda b, end: self.prefix.on_chunk(h, end, b),
-                splits=self._offgrid(h),
             )
+            if self._offgrid(h):
+                kw["splits"] = self._offgrid(
+                    h
+                )  # D-633: only a tip plan has extra chunk ends (a driver without ``splits`` is the one-argument call as before)
         if self._a12 is not None:
             kw["on_reserve"] = self._a12  # A12: after every page of the lane is mapped, before any chunk
         if reserve is not None:
             kw[
                 "reserve_rows"
             ] = reserve  # B-1: the driver grows the lane to the hold's rows, not to the whole slot (the gate's books are for the hold)
-        try:
-            res = self.driver.prefill_forward(ids, tag, user=lane, **kw)
-        except Exception:
-            if h is not None:
-                self.prefix.abort(h)
-            if self.paged is not None:
-                self.paged.release(lane)
-            self._tags.pop(lane, None)
-            logger.error(
-                "[qwen4] prefill FAILED: lane %d n=%d tag=%s round=%d", lane, len(ids), tag, self.stats.rounds
-            )  # D-339: a raising persist_guard / device error names its lane and width
-            from models.demos.blackhole.qwen4_35b_a3b.ttnn import qsa_prefill as _qp
+        return tag, kw
 
-            logger.error("[qwen4] last pre-indexer L1 probe: %s", _qp.L1_LAST[0])
-            self._l1_note("at the prefill failure", dump=True)
+    def _bind_begin(self, lane, ids, vision=None, tag=None, h=None, reserve=None):
+        """D-628: the first half of a chunked bind (``_bind_prepare`` + ``driver.begin_job``) -> (tag, job); the lane is registered so no other request is routed onto it."""
+        tag, kw = self._bind_prepare(lane, ids, vision, tag, h, reserve)
+        try:
+            job = self.driver.begin_job(ids, tag, user=lane, **kw)
+        except Exception:
+            self._bind_failed(lane, ids, tag, h)
             raise
+        self._tags[lane] = tag
+        return tag, job
+
+    def _bind_failed(self, lane, ids, tag, h):
+        if h is not None:
+            self.prefix.abort(h)
+        if self.paged is not None:
+            self.paged.release(lane)
+        self._tags.pop(lane, None)
+        logger.error(
+            "[qwen4] prefill FAILED: lane %d n=%d tag=%s round=%d", lane, len(ids), tag, self.stats.rounds
+        )  # D-339: a raising persist_guard / device error names its lane and width
+        from models.demos.blackhole.qwen4_35b_a3b.ttnn import qsa_prefill as _qp
+
+        logger.error("[qwen4] last pre-indexer L1 probe: %s", _qp.L1_LAST[0])
+        self._l1_note("at the prefill failure", dump=True)
+
+    def _bind_done(self, lane, tag, h, res):
         self._tags[lane] = tag
         if h is not None:
             try:
@@ -1003,8 +1040,138 @@ class Qwen4MTPForCausalLM:
         self.stats.prefills += 1
         return int(res.first_token)
 
+    def _bind_and_prefill(self, lane, ids, vision=None, tag=None, h=None, reserve=None):
+        """The whole prefill in one call (``_bind_prepare`` + ``driver.prefill_forward``)."""
+        tag, kw = self._bind_prepare(lane, ids, vision, tag, h, reserve)
+        try:
+            res = self.driver.prefill_forward(ids, tag, user=lane, **kw)
+        except Exception:
+            self._bind_failed(lane, ids, tag, h)
+            raise
+        return self._bind_done(lane, tag, h, res)
+
+    # ------------------------------------------------------------------------------------------------------------------ D-628 chunked prefill
+    def _chunk_rows(self, request_ids, kwargs, N):
+        """True when this call belongs to the chunked path: chunked prefill is on and a row continues a prefill under way or is an intermediate chunk (the plugin's ``next_token_ids``: the next chunk's first token, -1 on the last)."""
+        if not chunked_enabled() or request_ids is None:
+            return False
+        nxt = kwargs.get("next_token_ids")
+        return any(str(r) in self._chunk for r in request_ids) or (
+            nxt is not None and any(int(x) >= 0 for x in np.asarray(nxt).reshape(-1))
+        )
+
+    def _chunk_drop(self, rid):
+        """Give a prefill under way back (stale restart, failure, abort): its job releases the driver lane and pages, the handle is aborted, the lane is free."""
+        ent = self._chunk.pop(rid, None)
+        if ent is None:
+            return
+        try:
+            ent.job.abort()
+        finally:
+            if ent.h is not None:
+                self.prefix.abort(ent.h)
+            if self.paged is not None:
+                self.paged.release(ent.lane)
+            self._tags.pop(ent.lane, None)
+
+    def _prefill_chunked(self, tokens, N, ends, starts, slots, request_ids, kwargs):
+        if self._media(kwargs, N):
+            raise Qwen4RequestError("an image request is prefilled whole: chunked prefill serves text rows only")
+        nxt = kwargs.get("next_token_ids")
+        nxt = None if nxt is None else np.asarray(nxt).reshape(-1)
+        self._calls += 1
+        holds = self._take_holds(request_ids, N)
+        first = [0] * N
+        try:
+            for i in range(N):
+                rid, start, end = str(request_ids[i]), starts[i], ends[i]
+                final = nxt is None or int(nxt[i]) < 0
+                ent = self._chunk.get(rid)
+                if ent is not None and start != ent.job.pos:
+                    logger.warning(
+                        "[qwen4] chunked prefill rid=%s: call resumes at %d, the job is at %d: restarted, the old job is dropped", rid, start, ent.job.pos
+                    )  # fmt: skip
+                    self._chunk_drop(rid)
+                    ent = None
+                if ent is None:
+                    ent = self._chunk_begin(i, rid, tokens, start, end, slots[i], holds.get(i), final)
+                elif [int(t) for t in tokens[i, start:end]] != list(ent.ids[start:end]):
+                    self._chunk_drop(rid)
+                    raise ValueError(
+                        f"chunked prefill rid={rid}: the tokens of [{start}, {end}) differ from the admitted prompt"
+                    )
+                t1 = time.perf_counter()
+                first[i] = self._chunk_step(ent, rid, end, final)
+                logger.info(
+                    "[qwen4] chunk call=%d row=%d/%d rid=%s lane=%d [%d, %d) of %d %s %.2f s",
+                    self._calls, i + 1, N, rid, ent.lane, start, end, len(ent.ids), "final" if final else "more", time.perf_counter() - t1,
+                )  # fmt: skip
+        finally:
+            for x in holds.values():
+                self.gate.release(x.rid)
+        self._sync()
+        ids = torch.tensor(first, dtype=torch.int32).reshape(N, 1)
+        deltas = torch.zeros(N, dtype=torch.int64)
+        return (ids, deltas) if self.mrope else ids
+
+    def _chunk_begin(self, i, rid, tokens, start, end, slot, hold, final):
+        """The first call of a request: the full prompt comes from the admission hold (the plugin gives one chunk of it), the lane is routed and its pages / prefix handle opened exactly as for a whole prompt, then the resumable job begins (nothing has run yet)."""
+        ids = list(hold.ids) if hold is not None and hold.ids is not None else None
+        if ids is None:
+            if not final:
+                raise Qwen4RequestError("chunked prefill needs the admission hold (the request's full prompt)")
+            ids = [int(t) for t in tokens[i, :end]]
+        n = len(ids)
+        if [int(t) for t in tokens[i, start:end]] != ids[start:end]:
+            raise ValueError(
+                f"chunked prefill rid={rid}: the tokens of [{start}, {end}) differ from the admitted prompt"
+            )
+        if not 1 <= n <= self.context - 1:
+            raise Qwen4RequestError(f"prompt of {n} tokens: need 1..{self.context - 1} (max_model_len {self.context})")
+        if not 0 <= start < end <= n:
+            raise Qwen4RequestError(f"prefill chunk [{start}, {end}) of a prompt of {n} tokens")
+        if not 0 <= slot < self.B:
+            raise ValueError(f"empty slot {slot} outside 0..{self.B - 1}")
+        why = prefill_admissible(n, self.context)
+        if why:
+            raise Qwen4RequestError(f"prompt of {n} tokens cannot be prefilled: {why}")
+        holds = {0: hold} if hold is not None else None
+        self._route([slot], [ids], [start], {}, holds)
+        lane = self.lanes.lane[slot]
+        pending = self._begin_rows([(lane, ids)], [start], {}, holds)
+        tag, h = pending[0]
+        if hold is not None:
+            self.gate.release(
+                hold.rid
+            )  # the lane's own pages are mapped: the hold is over (the finally of the call releases the rest)
+        tag, job = self._bind_begin(lane, ids, None, tag, h, hold.tokens if hold is not None else None)
+        self._S_lane[lane] = 0
+        ent = self._chunk[rid] = _Chunked(lane, tag, h, job, ids)
+        logger.info(
+            "[qwen4] chunked prefill begin rid=%s slot=%d lane=%d pair=%d n=%d start=%d plan=%s",
+            rid, slot, lane, lane // max(1, self.B // 2), n, job.pos, job.boundaries()[:6],
+        )  # fmt: skip
+        return ent
+
+    def _chunk_step(self, ent, rid, end, final):
+        try:
+            ent.job.step(end)
+            res = ent.job.finish() if final else None
+        except BaseException:
+            self._chunk.pop(rid, None)
+            if not ent.job.closed:
+                ent.job.abort()
+            self._bind_failed(ent.lane, ent.ids, ent.tag, ent.h)
+            raise
+        if not final:
+            return 0  # an intermediate chunk samples nothing (the runner drops this placeholder)
+        self._chunk.pop(rid, None)
+        return self._bind_done(ent.lane, ent.tag, ent.h, res)
+
     def _release_lane(self, lane):
         self._S_lane[lane] = 0
+        for rid in [r for r, e in self._chunk.items() if e.lane == lane]:
+            self._chunk_drop(rid)  # a prefill under way on this lane: aborted, the lane is free
         if self.paged is not None:
             self.paged.release(
                 lane
