@@ -9,7 +9,7 @@
 //   accepts  in0 in Dest, contiguous, 32x32 tiles, in the kernel's Dest format (Float16_b, or Float32 with a 32-bit
 //            Dest); a known function, in a form and on a region it has (vec_traits, vec_combination_ok: exp's clamp
 //            and scale), driven from Math or Pack; a run-time size as tile rows, or as the tile columns of one
-//            tile row
+//            tile row; vec_reduce: one tile column (vec_shape_ok)
 //   options  in0 stays in Dest in its format; Sfpu; no fidelity phases; the result is in0 itself
 //   work     in0's tile rows and columns; a run-time size of in0 is the count
 //   plan     no unpack (the walk is empty); MathPlan: the function, form, region, exp's input scale, the Dest mode
@@ -79,9 +79,19 @@ constexpr VecTraits vec_traits(const VecFunction f)
                 static_cast<std::uint8_t>(all_and_left_faces | vec_bit(VecRegion::LeftFacesEvenColumns))};
         case VecFunction::Silu: // Exact only: 1.0's silu has one algorithm per Dest mode (APPROX does not change it)
             return VecTraits {true, vec_bit(VecForm::Exact), all_and_left_faces};
+        case VecFunction::ReduceMax: // vec_reduce: a whole tile (its rows into column 0)
+        case VecFunction::ReduceSum:
+            return VecTraits {true, vec_bit(VecForm::Exact), vec_bit(VecRegion::All)};
         default:
             return VecTraits {};
     }
+}
+
+// vec_reduce takes one tile column ([R, 1]): each tile's rows reduce into its column 0. Not ported: 1.0's cross-tile
+// combine of a row of tiles (sfpu_reduce's ct_dim > 1).
+constexpr bool vec_shape_ok(const Spec& in0, const VecFunction f)
+{
+    return (f != VecFunction::ReduceMax && f != VecFunction::ReduceSum) || in0.shape.sizes[TileX] == 1;
 }
 
 constexpr bool vec_thread_ok(const Thread t)
@@ -120,6 +130,7 @@ constexpr Accepts vec_accepts(const Spec& in0, const Spec&, const vec_call& c, c
     Accepts a;
     a.storage   = is_dest(in0);
     a.tiles     = has_default_tiles(in0.shape);
+    a.shapes    = vec_shape_ok(in0, c.function);
     a.layout    = is_contiguous(in0) && in0.layout == Layout::Tiled;
     a.formats   = in0.format == DataFormat::Float16_b || in0.format == DataFormat::Float32;
     a.modifiers = t.known && (t.forms & vec_bit(c.mods.form)) != 0 && (t.regions & vec_bit(c.mods.region)) != 0 && vec_thread_ok(c.mods.thread) &&

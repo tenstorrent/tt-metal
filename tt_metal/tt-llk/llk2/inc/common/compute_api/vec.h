@@ -25,10 +25,11 @@
 //                                   (LeftFacesEvenColumns); .form = Fast is 1.0's approximate form (llk_lib/vec/recip.h)
 //   vec_silu(acc)                   1.0 silu_tile: x * sigmoid(x) (llk_lib/vec/silu.h)
 //   vec_sin(acc), vec_cos(acc)      1.0 sin_tile, cos_tile (inits sin_tile_init, cos_tile_init)
+//   vec_reduce<{.kind}>(acc)        1.0 sfpu_reduce<MAX | SUM, format, REDUCE_ROW>(i) (one tile), below
 // Their inits (square_tile_init, fill_tile_init, clamp_tile_init, binop_with_scalar_tile_init, exp_tile_init,
-// exp_packthread_tile_init, rsqrt_tile_init, gelu_tanh_tile_init, recip_tile_init, silu_tile_init, and the
-// first-column reciprocal's llk_math_eltwise_unary_sfpu_init + sfpu_reciprocal_init) have no 2.0 call: every vec_
-// call configures the SFPU itself.
+// exp_packthread_tile_init, rsqrt_tile_init, gelu_tanh_tile_init, recip_tile_init, silu_tile_init, sfpu_reduce_init,
+// and the first-column reciprocal's llk_math_eltwise_unary_sfpu_init + sfpu_reciprocal_init) have no 2.0 call: every
+// vec_ call configures the SFPU itself.
 //
 // Modifiers (vec_modifiers, resolver/vec_function.h), one struct for every call; what a function does not have is
 // refused at compile time (resolver/vec.h, vec_traits):
@@ -53,6 +54,11 @@
 // [-88, 0.72], negative below: pack with ReLU); Polynomial: LeftFacesEvenColumns. Exact and Polynomial multiply by
 // bf16(s) (s's high half); Fast folds the FP32 s into its constants.
 //
+// vec_reduce<reduce_modifiers {.kind = Max | Sum}>(acc): each row of each tile of acc reduced into its column 0, on the
+// math thread's SFPU at the Dest's full width (Float32 Dest: no Src rounding, unlike reduce). acc is [R, 1] tiles;
+// only column 0 holds the result (the even columns of faces 0 and 2 hold other rows' results, the rest keeps its
+// input), as 1.0's sfpu_reduce<MAX | SUM, Float32, REDUCE_ROW> (SDPA_EXACT_FP32_ROW_MAX, softmax's fp32 path).
+//
 // acc: a Dest tensor (a ring tensor, a tile of one, or a run-time number of its tile rows, or of the tile columns of
 // one tile row), contiguous, in the kernel's Dest format (Float16_b, or Float32 with LLK2_DEST_FP32).
 
@@ -62,6 +68,7 @@
 #include "kernel_settings.h"
 #include "llk_lib/sync.h"
 #include "llk_lib/vec.h"
+#include "resolver/modifiers.h"
 #include "resolver/vec.h"
 #include "resolver/work_counts.h"
 #include "tensor/tensor.h"
@@ -79,6 +86,7 @@ inline __attribute__((always_inline)) auto vec(const Tensor<D, RD>& acc, const S
     constexpr Accepts ok = accepted_parts<vec_op, D, D, Call>;
     static_assert(ok.storage, "the vec_ calls take a Dest tensor and rewrite it in place");
     static_assert(ok.tiles, "the vec_ calls take 32x32 tiles. Not ported: other tile sizes");
+    static_assert(ok.shapes, "vec_reduce takes one tile column ([R, 1]). Not ported: 1.0's cross-tile row reduce (ct_dim > 1)");
     static_assert(ok.layout, "the vec_ calls take a contiguous Dest tensor. Not ported: a window of a wider Dest grid");
     static_assert(ok.formats, "the vec_ calls take Float16_b or Float32 in Dest. Not ported: FP16 and integer Dest tensors");
     static_assert(
@@ -179,6 +187,14 @@ template <vec_modifiers M = vec_modifiers {}, const auto& D, class RD>
 inline auto vec_cos(const Tensor<D, RD>& acc)
 {
     return detail::vec<vec_call {VecFunction::Cos, M}>(acc);
+}
+
+// Each row's max or sum into its column 0 (above). Math thread only, as 1.0's sfpu_reduce.
+template <reduce_modifiers M = reduce_modifiers {}, const auto& D, class RD>
+inline auto vec_reduce(const Tensor<D, RD>& acc)
+{
+    constexpr VecFunction f = M.kind == ReduceKind::Max ? VecFunction::ReduceMax : VecFunction::ReduceSum;
+    return detail::vec<vec_call {f, vec_modifiers {}}>(acc);
 }
 
 } // namespace llk
