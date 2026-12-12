@@ -707,8 +707,8 @@ std::shared_ptr<Kernel> detail::ProgramImpl::get_kernel(KernelHandle kernel_id) 
     // this->id);
     //  find coretype based on kernel_id
     for (const auto& kernels : this->kernels_) {
-        if (kernels.contains(kernel_id)) {
-            return kernels.at(kernel_id);
+        if (const auto it = kernels.find(kernel_id); it != kernels.end()) {
+            return it->second;
         }
     }
 
@@ -2301,10 +2301,13 @@ void detail::ProgramImpl::update_dynamic_cross_node_dfb_address(uint8_t remote_d
 }
 
 std::shared_ptr<CircularBufferImpl> detail::ProgramImpl::get_circular_buffer(CBHandle cb_id) const {
-    if (!this->circular_buffer_by_id_.contains(cb_id)) {
-        TT_THROW("No circular buffer with id {} exists in Program {}", cb_id, this->id);
-    }
-    return this->circular_buffer_by_id_.at(cb_id);
+    const auto it = this->circular_buffer_by_id_.find(cb_id);
+    TT_FATAL(
+        it != this->circular_buffer_by_id_.end(),
+        "No circular buffer with id {} exists in Program {}",
+        cb_id,
+        this->id);
+    return it->second;
 }
 
 std::vector<std::shared_ptr<CircularBufferImpl>> detail::ProgramImpl::circular_buffers_on_core(

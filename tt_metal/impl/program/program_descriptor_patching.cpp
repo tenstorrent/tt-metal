@@ -31,6 +31,7 @@
 
 #include <algorithm>
 #include <cstdint>
+#include <optional>
 #include <span>
 #include <string_view>
 #include <unordered_set>
@@ -266,9 +267,15 @@ void apply_resolved_bindings(
         }
         (*current_data)[b.arg_idx] = current_buffers[b.tensor_buffer_idx]->address();
     }
+    // Circular buffers often share a buffer, such as an L1 arena, so read it once for consecutive bindings to it.
+    std::optional<BufferPlacement> placement;
+    uint32_t placement_idx = 0;
     for (const auto& cb : bindings.cbs) {
-        UpdateDynamicCircularBufferAddress(
-            program, cb.cb_id, *current_buffers[cb.tensor_buffer_idx], cb.address_offset);
+        if (!placement.has_value() || cb.tensor_buffer_idx != placement_idx) {
+            placement.emplace(*current_buffers[cb.tensor_buffer_idx]);
+            placement_idx = cb.tensor_buffer_idx;
+        }
+        program.impl().get_circular_buffer(cb.cb_id)->rebind_global_buffer_on_cache_hit(*placement, cb.address_offset);
     }
 }
 
