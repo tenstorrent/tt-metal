@@ -54,7 +54,7 @@ struct ReshapeViewTiledRowsProgramFactory {
 };
 
 // Returns true when a row-factory program serves every shape with the same last
-// dim. That needs runtime_shapes, a tiled reshape that keeps the last dim, an
+// dim. That needs runtime_rows, a tiled reshape that keeps the last dim, an
 // interleaved input and output and no sub core grid. The program then runs on
 // the whole grid, and the cores past the work get no tiles.
 bool reshape_view_tiled_rows_is_shape_free(const ReshapeViewParams& operation_attributes, const Tensor& input);

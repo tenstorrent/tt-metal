@@ -92,7 +92,7 @@ ttnn::Tensor reshape_view(
     const tt::tt_metal::MemoryConfig& output_mem_config,
     bool recreate_mapping_tensor,
     const std::optional<CoreRangeSet>& sub_core_grid,
-    bool runtime_shapes) {
+    bool runtime_rows) {
     return ttnn::device_operation::launch<ReshapeViewDeviceOperation>(
         ReshapeViewParams{
             logical_output_shape,
@@ -100,7 +100,7 @@ ttnn::Tensor reshape_view(
             output_mem_config,
             recreate_mapping_tensor,
             sub_core_grid,
-            runtime_shapes},
+            runtime_rows},
         ReshapeViewInputs{input});
 }
 

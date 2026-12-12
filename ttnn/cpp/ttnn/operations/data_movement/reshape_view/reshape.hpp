@@ -16,7 +16,7 @@ enum class TileReshapeMapMode {
     // (the row factory, see reshape_view_tiled_keeps_last_dim) uses one program
     // for every shape with the same last dim. Recomputing the per-core args
     // costs more host time per call.
-    RUNTIME_SHAPES,
+    RUNTIME_ROWS,
 };
 
 namespace operations::data_movement {
