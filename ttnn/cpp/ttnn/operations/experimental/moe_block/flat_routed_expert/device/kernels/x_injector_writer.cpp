@@ -94,7 +94,7 @@ void kernel_main() {
                 hdr[4] = get_semaphore(grant_sem_id);
                 hdr[5] = get_semaphore(data_sem_id);
                 hdr[6] = (per_e & 0xFFFFu) | ((ring_blks & 0xFFu) << 16) | ((n_ld & 0xFFu) << 24);
-                hdr[7] = (dma_cap & 0xFFu) | ((flags & 0xFFu) << 8);
+                hdr[7] = (dma_cap & 0xFFu) | ((flags & 0xFFFFFFu) << 8);
                 volatile tt_l1_ptr uint16_t* ploads = reinterpret_cast<volatile tt_l1_ptr uint16_t*>(hdr + 8);
                 if (use_entries) {
                     for (uint32_t l = 0; l < n_ld; ++l) {

@@ -352,7 +352,17 @@ FlatProgramHandles add_flat_routed_expert_program(
         return (cfg.y_l1 || gu_blk_bytes > 16384u) ? 2u : 3u;
     }();
     // Dynamic VC on by default; hardware default MPFE (0,0,0) avoids starving down weights or overlapped combine.
-    const uint32_t drisc_stream_flags = (gu_stream_ring ? 1u : 0u) | (1u << 1);
+    // Research knobs: MOE_DRISC_MPFE=1 sets MPFE weights MOE_DRISC_MPFE_OWN (DRISC seat ports) and
+    // MOE_DRISC_MPFE_ORD (ordinary NOC0 endpoint port) for the job; bytes 1/2 of the flags word carry them.
+    const auto env_u = [](const char* n, uint32_t d) {
+        const char* v = std::getenv(n);
+        return (v && *v) ? uint32_t(std::atoi(v)) : d;
+    };
+    const bool drisc_mpfe = env_u("MOE_DRISC_MPFE", 0) != 0;
+    const uint32_t drisc_stream_flags = (gu_stream_ring ? 1u : 0u) | (1u << 1) |
+                                        (drisc_mpfe ? ((1u << 2) | ((env_u("MOE_DRISC_MPFE_OWN", 7) & 7u) << 8) |
+                                                       ((env_u("MOE_DRISC_MPFE_ORD", 3) & 7u) << 16))
+                                                    : 0u);
     options["schedule_scratch_bytes"] = dyn_half;
     options["sched_leader_is_me"] = 0;
     options["sched_leader_xy"] = pk(p.relay_cores[0]);

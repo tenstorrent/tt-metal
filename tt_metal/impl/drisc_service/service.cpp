@@ -7,10 +7,12 @@
 #include <algorithm>
 #include <atomic>
 #include <cerrno>
+#include <cstdlib>
 #include <cstring>
 #include <memory>
 #include <mutex>
 #include <span>
+#include <string>
 #include <sys/mman.h>
 #include <thread>
 #include <tuple>
@@ -213,12 +215,29 @@ Seat place_seat(const metal_SocDescriptor& soc, Seat bank_fields, uint32_t noc, 
     const CoreCoord endpoint = soc.get_preferred_worker_core_for_dram_view(static_cast<int>(seat.bank), noc);
     seat.bank_endpoint = abi::noc_xy(endpoint.x, endpoint.y);
     const tt::umd::CoreCoord own_sub = soc.translate_coord_to(core, tt::CoordSystem::LOGICAL);
-    seat.own_mpfe_port = static_cast<uint8_t>(own_sub.y + 1);
+    const char* map_env = std::getenv("MOE_DRISC_MPFE_MAP");
+    const bool old_map = map_env && std::string(map_env) == "old";
+    const size_t phys_ch = soc.get_physical_channel_for_dram_view(static_cast<int>(seat.bank));
+    const auto mpfe_port = [&](size_t sub) {
+        return static_cast<uint8_t>((old_map || phys_ch < 4) ? sub + 1 : 3 - sub);
+    };
+    seat.own_mpfe_port = mpfe_port(own_sub.y);
     const CoreCoord ord_ep = soc.get_preferred_worker_core_for_dram_view(static_cast<int>(seat.bank), 0);
     const tt::umd::CoreCoord ord_sub = soc.translate_coord_to(
         tt::umd::CoreCoord(ord_ep.x, ord_ep.y, tt::CoreType::DRAM, tt::CoordSystem::TRANSLATED),
         tt::CoordSystem::LOGICAL);
-    seat.ordinary_mpfe_port = static_cast<uint8_t>(ord_sub.y + 1);
+    seat.ordinary_mpfe_port = mpfe_port(ord_sub.y);
+    log_info(
+        tt::LogMetal,
+        "drisc_service MPFE map={} bank {} phys_ch {} noc {} own sub {} -> P{}, ordinary sub {} -> P{}",
+        old_map ? "old" : "mirrored",
+        seat.bank,
+        phys_ch,
+        noc,
+        own_sub.y,
+        seat.own_mpfe_port,
+        ord_sub.y,
+        seat.ordinary_mpfe_port);
     return seat;
 }
 

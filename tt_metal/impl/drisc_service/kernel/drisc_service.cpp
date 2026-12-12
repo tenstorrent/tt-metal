@@ -612,6 +612,18 @@ void run_stream_job(bool dual_stream) {
     if (dyn_vc) {
         noc_set_write_vc_mode(true);
     }
+    // MPFE weights (research knob MOE_DRISC_MPFE): own seat port, and the ordinary NOC0 endpoint port from the NOC0
+    // seat.
+    const volatile abi::StreamCallCommon* mpfe_c =
+        reinterpret_cast<const volatile abi::StreamCallCommon*>(l1::STREAM_CALL_ADDR);
+    const bool set_mpfe = (flags0 & abi::STREAM_FLAG_SET_MPFE) != 0 && own_mpfe_port_id >= 1 && own_mpfe_port_id <= 3;
+    const bool set_ord = set_mpfe && noc_index == 0 && ordinary_mpfe_port_id >= 1 && ordinary_mpfe_port_id <= 3;
+    if (set_mpfe) {
+        gddr_mc_write_mpfe_weight(own_mpfe_port_id, mpfe_c->mpfe_own & 0x7u);
+    }
+    if (set_ord) {
+        gddr_mc_write_mpfe_weight(ordinary_mpfe_port_id, mpfe_c->mpfe_ord & 0x7u);
+    }
 
     uint32_t slot_l1[8];
     uint8_t slot_pipe[8];
@@ -789,6 +801,12 @@ void run_stream_job(bool dual_stream) {
     }
     if (dyn_vc) {
         noc_set_write_vc_mode(false);
+    }
+    if (set_mpfe) {
+        gddr_mc_write_mpfe_weight(own_mpfe_port_id, 0u);
+    }
+    if (set_ord) {
+        gddr_mc_write_mpfe_weight(ordinary_mpfe_port_id, 0u);
     }
     experimental::dma_restore_default_transfer_attrs();
     scratch_watermark = noc_nonposted_writes_checkpoint(noc_index);
