@@ -487,6 +487,10 @@ template <PoolType POOL_TYPE, ReduceDim REDUCE_DIMENSION>
 inline void _llk_math_reduce_(const std::uint32_t tile_idx, [[maybe_unused]] const TensorShape& tensor_shape)
 {
     LLK_LAYOUT_PAD(1);
+    TTI_NOP;  // trial: real Tensix work
+    TTI_NOP;
+    TTI_NOP;
+    TTI_NOP;
     _set_dst_write_addr_by_rows_(tile_idx);
 
     ckernel::ckernel_template::run_bank0_sw_cntl(instrn_buffer);
