@@ -30,8 +30,12 @@ enum class VecFunction : std::uint16_t
     AddScalar, // x + s
     MulScalar, // x * s
     Exp,       // e^(input_scale x) (vec_modifiers: form, clamp_input, input_scale)
+    Rsqrt,     // 1 / sqrt(x)
     Sin,       // sin(x)
     Cos,       // cos(x)
+    // vec_welford's two steps (compute_api/vec_welford.h): their own OpApi and walk, the driver's configure.
+    Welford,         // fold each row of tiles into a running mean / M2 per column
+    WelfordFinalize, // mean and M2 / n into row 0
 };
 
 // Which of a function's algorithms runs. Every function has Exact; the Resolver says which others it has.

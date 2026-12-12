@@ -42,9 +42,20 @@ struct pack_modifiers
     Relu relu                    = Relu::None;
     std::uint32_t relu_threshold = 0; // the threshold's bits in the Dest format (16 bits), for the threshold forms
     Toggle l1_acc                = Toggle::Off;
-    bool untilize                = false; // not ported
+    bool untilize                = false; // Dest tiles -> row-major L1 rows (dst a row-major tensor), as pack_untilize_dest
     bool sum_tiles               = false; // add every Dest tile into the one L1 tile of dst
 };
+
+// add, sub and mul: one family, one modifier struct (compute_api/eltwise_binary.h).
+struct eltwise_binary_modifiers
+{
+    Broadcast bcast = Broadcast::None; // how in1 spreads over in0: Row (its row 0), Col (its column 0), Scalar ([0, 0])
+    bool accumulate = false;           // mul only: acc += in0 * in1 (acc keeps what an earlier op wrote there)
+};
+
+using add_modifiers = eltwise_binary_modifiers;
+using sub_modifiers = eltwise_binary_modifiers;
+using mul_modifiers = eltwise_binary_modifiers;
 
 // matmul: y = acc + in0 * in1, every K step.
 struct matmul_modifiers
@@ -79,6 +90,14 @@ struct reduce_modifiers
     ReduceKind kind = ReduceKind::Sum;
 };
 
+// tilize(src_rows, acc): row-major L1 rows -> Dest tiles. The plan follows the formats as 1.0's kernel_lib picks
+// it (Float16_b, 2..4 tiles: the fast plan; otherwise the exact one); .exact keeps the exact plan for a kernel that
+// calls 1.0's tilize_block itself (the VAE layernorm, permute).
+struct tilize_modifiers
+{
+    bool exact = false;
+};
+
 // The base's name for the plain copy (compute_api/datacopy.h): datacopy<M> is copy<{.straight = M.straight}>.
 struct datacopy_modifiers
 {
@@ -91,6 +110,16 @@ struct datacopy_modifiers
 // transpose_of_faces = false, is not ported).
 struct transpose_modifiers
 {
+};
+
+// untilize(src, dst): L1 tiles -> row-major L1 rows, through Dest.
+struct untilize_modifiers
+{
+    // Allow the fast plan (2/3/4-tile chunks laid out in Dest for four-interface packs; 1.0's fast_untilize) where
+    // it applies: Float16_b in and out, at least 2 tiles wide. false: always the plain plan (1.0's pack_untilize).
+    bool fast = true;
+    // As copy's: a 32-bit format with a 32-bit Dest goes straight to Dest (1.0's UnpackToDestFp32), or through SrcA.
+    bool straight = true;
 };
 
 } // namespace llk

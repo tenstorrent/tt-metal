@@ -11,7 +11,8 @@ Compute kernel contract (what a 1.0 or 2.0 op kernel under test sees):
 - per-core runtime args and the same values as named compile-time args (every core gets the same amount of work,
   so the named args are uniform), per pattern:
     eltwise:    rt [num_blocks, block]          named {num_blocks, block, num_tiles}
-                inputs stream `block` tiles per step; an input with "role": "tile" (one 32x32 tile, e.g. a scaler)
+                inputs stream `block` tiles per step (8, 4, 2 or 1; or the first streamed input's "block", e.g. a
+                tilize test's tile-row width); an input with "role": "tile" (one 32x32 tile, e.g. a scaler)
                 is preloaded once on every core and never popped by the reader.
     matmul:     rt [Mt, Kt, Nt]                 named {Mt, Kt, Nt}
                 in0 = A [.., M, K] streams one row of Kt tiles per step (Mt steps); in1 = B [.., K, N] is preloaded
@@ -25,6 +26,16 @@ Compute kernel contract (what a 1.0 or 2.0 op kernel under test sees):
                 row-major; the out CB holds the whole Mb x Nb block (pushed once, row-major).
     reduce_col: rt [Wt, Ht]                     named {Wt, Ht}   in0 streams one column of Ht tiles per step;
                 out [.., 32, W] (row 0 valid); in1 = scaler tile (role "tile").
+    untilize:   rt [num_blocks, block]          named {num_blocks, block, num_tiles}
+                in0 [.., H, W] streams one tile row (block = W/32 tiles) per step, num_blocks tile rows per core;
+                the kernel writes each tile row as 32 row-major rows (block pages) to c_16; the host reads the
+                output pages back as rows (rows_from_pages), so the result compares with in0 directly.
+    row_stats:  rt [Ht, Wt]                     named {Ht, Wt, out_tiles}
+                (pattern_args {out_tiles} default 2, {valid_rows} default 32)
+                in0 [.., H, W] streams one row of Wt tiles per step; out [.., H, 32 * out_tiles], out_tiles tiles per
+                tile row (e.g. Welford's mean and variance tiles), rows 0 .. valid_rows - 1 of each tile valid (the
+                rest is whatever Dest held); every other input is preloaded whole (all its tiles, the same on every
+                core, never popped): tables, initial states.
 - the caller adds its own compile_args, named_compile_args and defines; the compute config comes from the side.
 """
 from __future__ import annotations
@@ -139,6 +150,11 @@ def plan_eltwise(in_specs: list[dict], max_cores: int, dest_tiles: int) -> Plan:
     n = _split(total, max_cores)
     per = total // n
     blk = _block(per, dest_tiles)
+    forced = in_specs[streamed[0]].get("block")  # a block of whole tile rows (tilize: one row-major tile row)
+    if forced:
+        if per % forced:
+            raise ValueError(f"eltwise: block {forced} does not divide {per} tiles per core")
+        blk = int(forced)
     wins, outs = [], []
     for c in range(n):
         row = []
@@ -323,6 +339,70 @@ def plan_reduce(in_specs: list[dict], max_cores: int, dim: str) -> Plan:
     )
 
 
+def plan_untilize(in_specs: list[dict], max_cores: int) -> Plan:
+    if len(in_specs) != 1:
+        raise ValueError("untilize: one input")
+    shape = list(in_specs[0]["shape"])
+    b, ht, wt = _tiles(shape)
+    n = _split(b * ht, max_cores)
+    per = (b * ht) // n
+    wins = [[Window(c * per * wt, per, wt, wt, per_step=wt)] for c in range(n)]
+    outs = [Window(c * per * wt, per, wt, wt) for c in range(n)]
+    return Plan(
+        "untilize",
+        shape,
+        (Ellipsis,),
+        n,
+        per,
+        wins,
+        outs,
+        [per, wt],
+        {"num_blocks": per, "block": wt, "num_tiles": per * wt},
+        [2 * wt],
+        2 * wt,
+        {"rows_per_core": per, "block": wt},
+    )
+
+
+def rows_from_pages(t: torch.Tensor) -> torch.Tensor:
+    """An untilize output read back as a TILE tensor: each tile row's pages hold 32 row-major rows. Undo the tile
+    view (faces of 16x16, row-major inside) to get those rows."""
+    *lead, h, w = t.shape
+    ht, wt = h // 32, w // 32
+    x = t.reshape(-1, ht, 2, 16, wt, 2, 16).permute(0, 1, 4, 2, 5, 3, 6)  # [., tile row, tile, fy, fx, r, c]
+    return x.reshape(*lead, h, w)
+
+
+def plan_row_stats(in_specs: list[dict], max_cores: int, args: dict) -> Plan:
+    shape = list(in_specs[0]["shape"])
+    b, ht, wt = _tiles(shape)
+    k = int(args.get("out_tiles", 2))
+    vr = int(args.get("valid_rows", 32))
+    extra = [_tiles(list(s["shape"])) for s in in_specs[1:]]
+    units = b * ht
+    n = _split(units, max_cores)
+    per = units // n
+    wins, outs = [], []
+    for c in range(n):
+        pre = [Window(0, 1, eb * eh * ew, eb * eh * ew) for eb, eh, ew in extra]
+        wins.append([Window(c * per * wt, per, wt, wt, per_step=wt)] + pre)
+        outs.append(Window(c * per * k, 1, per * k, per * k))
+    return Plan(
+        "row_stats",
+        shape[:-1] + [32 * k],
+        (Ellipsis,) if vr == 32 else (Ellipsis, [h for h in range(shape[-2]) if h % 32 < vr], slice(None)),
+        n,
+        per,
+        wins,
+        outs,
+        [per, wt],
+        {"Ht": per, "Wt": wt, "out_tiles": k},
+        [2 * wt] + [eb * eh * ew for eb, eh, ew in extra],
+        2 * k,
+        {"rows_per_core": per},
+    )
+
+
 def make_plan(
     pattern: str, in_specs: list[dict], out_dtype: str, max_cores: int, fp32_dest: bool, args: dict | None = None
 ) -> Plan:
@@ -338,8 +418,14 @@ def make_plan(
         plan = plan_matmul_block(in_specs, max_cores, args or {})
     elif pattern in ("reduce_row", "reduce_col"):
         plan = plan_reduce(in_specs, max_cores, pattern.split("_")[1])
+    elif pattern == "untilize":
+        plan = plan_untilize(in_specs, max_cores)
+    elif pattern == "row_stats":
+        plan = plan_row_stats(in_specs, max_cores, args or {})
     else:
-        raise ValueError(f"unknown pattern {pattern!r}: eltwise, matmul, matmul_block, reduce_row, reduce_col")
+        raise ValueError(
+            f"unknown pattern {pattern!r}: eltwise, matmul, matmul_block, reduce_row, reduce_col, untilize, row_stats"
+        )
     l1 = sum(t * b for t, b in zip(plan.in_cb_tiles, in_bytes)) + plan.out_cb_tiles * TILE_BYTES[canon_dtype(out_dtype)]
     if l1 > L1_BUDGET:
         raise ValueError(f"{pattern}: CBs need {l1} B per core > {L1_BUDGET}; use a smaller shape or more cores")
@@ -485,4 +571,5 @@ def launch(plan: Plan, ins: list, side: dict, out_dtype: str, device, tt_root: s
 
 def run_side(plan: Plan, ins: list, side: dict, out_dtype: str, device, tt_root: str | None) -> torch.Tensor:
     res = launch(plan, ins, side, out_dtype, device, tt_root)
-    return ttnn.to_torch(res)
+    out = ttnn.to_torch(res)
+    return rows_from_pages(out) if plan.pattern == "untilize" else out
