@@ -39,6 +39,7 @@ set(TTNN_OP_EXPERIMENTAL_QUASAR_API_HEADERS
     common/thread_plan.hpp
     softmax/softmax.hpp
     batch_norm/batch_norm.hpp
+    layernorm/layernorm.hpp
     # transformer
     transformer/sdpa_decode/sdpa_decode.hpp
     transformer/sdpa/sdpa.hpp
@@ -279,6 +280,10 @@ set(TTNN_OP_EXPERIMENTAL_QUASAR_SRCS
     batch_norm/batch_norm.cpp
     batch_norm/device/batch_norm_device_operation.cpp
     batch_norm/device/batch_norm_program_factory.cpp
+    # layernorm (Quasar-native, standard Welford path only)
+    layernorm/layernorm.cpp
+    layernorm/device/layernorm_device_operation.cpp
+    layernorm/device/layernorm_welford_program_factory.cpp
     # transformer (Metal 2.0 fork of operations/transformer/sdpa_decode; isolated in ttnn::prim::qsr)
     transformer/sdpa_decode/sdpa_decode.cpp
     transformer/sdpa_decode/device/sdpa_decode_device_operation.cpp
@@ -506,6 +511,7 @@ set(TTNN_OP_EXPERIMENTAL_QUASAR_NANOBIND_SRCS
     interleaved_to_sharded/interleaved_to_sharded_nanobind.cpp
     softmax/softmax_nanobind.cpp
     batch_norm/batch_norm_nanobind.cpp
+    layernorm/layernorm_nanobind.cpp
     # transformer (nested ttnn.experimental.quasar.transformer submodule)
     transformer/transformer_nanobind.cpp
     transformer/sdpa_decode/sdpa_decode_nanobind.cpp
