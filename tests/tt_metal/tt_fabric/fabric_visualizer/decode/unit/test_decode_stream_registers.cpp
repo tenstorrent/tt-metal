@@ -48,7 +48,7 @@ constexpr uint32_t k_e0_sender_free_slots_address = 0xffb58000;
 constexpr uint32_t k_depth = 8;
 
 // The captured L1, which the stream registers are outside.
-constexpr manifest::EthCoreL1 k_l1{.address = 0x1000, .size_bytes = 0x100};
+constexpr manifest::L1Range k_l1{.address = 0x1000, .size_bytes = 0x100};
 
 TEST(DecodeStreamRegisterFacts, SenderChannelRegisterHasItsChannelsDepth) {
     const manifest::ManifestFacts facts = manifest::make_facts_with_every_part();
@@ -105,9 +105,9 @@ protected:
                       ::testing::UnitTest::GetInstance()->current_test_info()->name());
         std::filesystem::remove_all(directory_);
         std::filesystem::create_directories(directory_);
-        manifest::get_router(facts_, k_z0).intra_chip_downstream_edges.at(0).at(0).fields.at(0).free_slots =
-            manifest::StreamReg<uint32_t>{manifest::stream_reg_at(
-                22, k_z0_edge_free_slots_address, StreamRole::DOWNSTREAM_FREE_SLOTS)};
+        manifest::get_router(facts_, k_z0).vcs.at(0).intra_chip_downstream_edges.at(0).fields.at(0).free_slots =
+            manifest::StreamReg<uint32_t>{
+                manifest::stream_reg_at(22, k_z0_edge_free_slots_address, StreamRole::DOWNSTREAM_FREE_SLOTS)};
     }
     void TearDown() override { std::filesystem::remove_all(directory_); }
 
@@ -193,7 +193,8 @@ TEST_F(DecodeUncreditedAtPeerTest, IsTheProducersUncreditedLessTheChannelsUnsent
     EXPECT_EQ(uncredited->read_apart_ns, 30u);
     EXPECT_EQ(
         uncredited->producer_edge,
-        "M0/C0/Z0/" + format_fields_member_region_path(format_edge_region_path({.vc = 0, .number = 1}), 0, "free_slots"));
+        "M0/C0/Z0/" +
+            format_fields_member_region_path(format_edge_region_path({.vc = 0, .number = 1}), 0, "free_slots"));
 }
 
 TEST_F(DecodeUncreditedAtPeerTest, CountAboveTheDepthHasNone) {

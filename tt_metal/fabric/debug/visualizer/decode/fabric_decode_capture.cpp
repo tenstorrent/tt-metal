@@ -35,7 +35,7 @@ std::optional<Unread> find_not_read_reason(const PairedRouter& router) {
                 .code = UnreadCode::CHIP_MISSING,
                 .message = fmt::format(
                     "the reader found no chip with asic_id {}",
-                    manifest::make_asic_id_text(router.chip_record->asic_id.value))};
+                    manifest::make_asic_id_text(*router.chip_record->asic_id))};
         case capture::ChipLocation::ARCH_MISMATCH:
             return Unread{
                 .code = UnreadCode::CHIP_ARCH_MISMATCH, .message = "the chip isn't the manifest's architecture"};
@@ -65,7 +65,7 @@ std::optional<Unread> find_not_read_reason(const PairedRouter& router) {
 
 // Whether `read` is the full read's L1 read: the manifest's whole Ethernet core L1. Every other read of the full read
 // is a register's word.
-bool is_l1_read(const capture::ReadRecord& read, const manifest::EthCoreL1& l1) {
+bool is_l1_read(const capture::ReadRecord& read, const manifest::L1Range& l1) {
     return read.address == l1.address && read.size_bytes == l1.size_bytes;
 }
 
@@ -95,10 +95,7 @@ std::unordered_map<std::string, RouterRecordEntry> collect_record_entries_by_pat
     std::unordered_map<std::string, RouterRecordEntry> routers;
     for (const capture::ChipRecord& chip : record.chips) {
         const std::string chip_path = manifest::chip_path(chip.path);
-        TT_FATAL(
-            seen_chips.insert(chip_path).second,
-            "Fabric decode: the capture record has chip {} twice",
-            chip_path);
+        TT_FATAL(seen_chips.insert(chip_path).second, "Fabric decode: the capture record has chip {} twice", chip_path);
         for (const capture::RouterRecord& router : chip.routers) {
             const std::string path = manifest::router_path(router.target.router.path);
             TT_FATAL(
@@ -112,8 +109,7 @@ std::unordered_map<std::string, RouterRecordEntry> collect_record_entries_by_pat
 
 }  // namespace
 
-RouterCapture::RouterCapture(
-    PairedRouter paired, const capture::LoadedCapture& capture, const manifest::EthCoreL1& l1) :
+RouterCapture::RouterCapture(PairedRouter paired, const capture::LoadedCapture& capture, const manifest::L1Range& l1) :
     paired_(std::move(paired)) {
     unread_reason_ = find_not_read_reason(paired_);
     if (unread_reason_.has_value()) {

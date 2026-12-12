@@ -9,6 +9,7 @@
 #include <iterator>
 #include <span>
 #include <utility>
+#include <variant>
 
 #include <fmt/format.h>
 #include <fmt/ranges.h>
@@ -118,7 +119,7 @@ void add_chip_findings(
                 routing.copies.size(),
                 describe_copies(routing))));
     }
-    const bool is_2d = facts.fabric.is_2d_routing;
+    const bool is_2d = std::holds_alternative<manifest::Routing2D>(facts.fabric.routing);
     const manifest::Chip* chip = manifest::find_chip(facts, routing.chip);
     const manifest::Mesh* mesh = manifest::find_mesh(facts, routing.chip.mesh_id);
     for (const RoutingTableCopy& copy : routing.copies) {
@@ -204,7 +205,7 @@ RoutingAnalysis analyze_routing_tables(
     for (const ChipRouting& chip : analysis.chips) {
         add_chip_findings(chip, facts, findings);
     }
-    add_mesh_member_findings(analysis, facts.fabric.is_2d_routing, findings);
+    add_mesh_member_findings(analysis, std::holds_alternative<manifest::Routing2D>(facts.fabric.routing), findings);
     return analysis;
 }
 

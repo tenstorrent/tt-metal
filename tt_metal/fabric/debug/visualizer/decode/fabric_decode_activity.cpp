@@ -102,8 +102,8 @@ std::vector<TelemetryHeartbeat> read_telemetry_heartbeats(
 // The verdict, from the loop heartbeat and the telemetry heartbeats the router writes.
 void decide_verdict(RouterActivityVerdict& activity) {
     const LoopHeartbeat& loop = activity.loop_heartbeat;
-    const auto num_router_reads = std::ranges::count_if(
-        loop.reads, [](const LoopHeartbeatRead& read) { return read.written_by_router; });
+    const auto num_router_reads =
+        std::ranges::count_if(loop.reads, [](const LoopHeartbeatRead& read) { return read.written_by_router; });
     if (num_router_reads == 0 && loop.reads.size() >= 2) {
         // Read often enough, but never the router's: base firmware's, or nothing's.
         activity.verdict = RouterActivity::NOT_LOOPING;
@@ -154,8 +154,8 @@ RouterActivityVerdict judge_router_activity(const RouterCapture& capture, const 
     RouterActivityVerdict activity;
     activity.loop_heartbeat =
         read_loop_heartbeat(read_region(capture, arch.l1_areas.heartbeat), arch.heartbeat_protocol);
-    activity.telemetry_heartbeats = read_telemetry_heartbeats(
-        read_region(capture, arch.l1_areas.fabric_telemetry), capture.get_router(), arch);
+    activity.telemetry_heartbeats =
+        read_telemetry_heartbeats(read_region(capture, arch.l1_areas.fabric_telemetry), capture.get_router(), arch);
     decide_verdict(activity);
     return activity;
 }

@@ -128,6 +128,7 @@ std::vector<Finding> find_direction_findings(
     // The directions by name, such as "east, north".
     const auto name_directions = [](const std::vector<eth_chan_directions>& listed) {
         std::vector<std::string> names;
+        names.reserve(listed.size());
         for (const eth_chan_directions direction : listed) {
             names.push_back(visualizer::lower_enum_name(direction));
         }

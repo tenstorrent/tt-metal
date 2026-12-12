@@ -140,8 +140,8 @@ DecodedRouter decode_router(const RouterCapture& capture, const RankContext& ran
         decoded.data.analysis.activity = judge_router_activity(capture, facts.arch);
     }
     decoded.data.analysis.directions = find_router_directions(router);
-    for (const auto& channels : router.channels.senders) {
-        decoded.data.sender_channel_analyses.emplace_back(channels.size());
+    for (const manifest::RouterVc& vc : router.vcs) {
+        decoded.data.sender_channel_analyses.emplace_back(vc.senders.size());
     }
     decoded.data.handshakes = analyze_handshakes(capture);
     decoded.data.code_profiling_timers = find_enabled_code_profiling_timers(router);

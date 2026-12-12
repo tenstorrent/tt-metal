@@ -281,13 +281,15 @@ const RegionRead<T>* find_full_read(const RegionValues<T>& values) {
     if (reads == nullptr) {
         return nullptr;
     }
-    const auto full_read = std::ranges::find_if(*reads, [](const RegionRead<T>& read) { return !read.round.has_value(); });
+    const auto full_read =
+        std::ranges::find_if(*reads, [](const RegionRead<T>& read) { return !read.round.has_value(); });
     return full_read == reads->end() ? nullptr : &*full_read;
 }
 
 template <typename OnHeader>
 void visit_run_packet_header_type(const manifest::FabricInfo& fabric, OnHeader&& on_header) {
-    const bool found = manifest::detail::visit_type_named(fabric.packet_header, on_header, manifest::PacketHeaderTypes{});
+    const bool found =
+        manifest::detail::visit_type_named(fabric.packet_header, on_header, manifest::PacketHeaderTypes{});
     TT_FATAL(found, "Fabric decode: the manifest's packet header {} isn't a packet header type", fabric.packet_header);
 }
 

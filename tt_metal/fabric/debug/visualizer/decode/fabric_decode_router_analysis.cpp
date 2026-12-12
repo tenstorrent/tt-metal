@@ -46,23 +46,20 @@ std::vector<eth_chan_directions> list_directions(uint8_t bits) {
 }  // namespace
 
 std::optional<std::vector<VcDirections>> find_router_directions(const manifest::Router& router) {
-    if (!router.live_downstreams.has_value()) {
-        return std::nullopt;
-    }
     const eth_chan_directions facing = find_router_facing(router);
     std::vector<VcDirections> directions;
-    for (uint32_t vc = 0; vc < manifest::k_num_vcs_with_downstream_array; ++vc) {
+    for (uint32_t vc = 0; vc < router.vcs.size(); ++vc) {
+        if (!router.vcs[vc].live_downstreams.has_value()) {
+            continue;
+        }
         // One bit per eth_chan_directions, as Routing2DCodec's action bits are.
         uint8_t live = 0;
-        for (const eth_chan_directions direction :
-             router.live_downstreams->get(static_cast<manifest::DownstreamArrayVc>(vc))) {
+        for (const eth_chan_directions direction : *router.vcs[vc].live_downstreams) {
             live |= static_cast<uint8_t>(1u << direction);
         }
         uint8_t connected = 0;
-        if (vc < router.intra_chip_downstream_edges.size()) {
-            for (const manifest::DownstreamEdge& edge : router.intra_chip_downstream_edges[vc]) {
-                connected |= static_cast<uint8_t>(1u << find_edge_direction(facing, edge));
-            }
+        for (const manifest::DownstreamEdge& edge : router.vcs[vc].intra_chip_downstream_edges) {
+            connected |= static_cast<uint8_t>(1u << find_edge_direction(facing, edge));
         }
         directions.push_back(VcDirections{
             .vc = vc,
@@ -70,6 +67,9 @@ std::optional<std::vector<VcDirections>> find_router_directions(const manifest::
             .live = list_directions(live),
             .connected_not_live = list_directions(static_cast<uint8_t>(connected & ~live)),
             .live_not_connected = list_directions(static_cast<uint8_t>(live & ~connected))});
+    }
+    if (directions.empty()) {
+        return std::nullopt;
     }
     return directions;
 }

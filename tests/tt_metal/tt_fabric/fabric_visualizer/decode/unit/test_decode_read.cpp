@@ -7,11 +7,12 @@
 
 #include <gtest/gtest.h>
 
+#include <algorithm>
 #include <cstddef>
 #include <cstdint>
-#include <cstring>
 #include <filesystem>
 #include <optional>
+#include <span>
 #include <stdexcept>
 #include <string>
 #include <type_traits>
@@ -36,7 +37,7 @@ using manifest::L1At;
 using manifest::StreamReg;
 
 // The captured L1: 0x400 bytes from 0x1000, each byte the low byte of its offset into the L1.
-constexpr manifest::EthCoreL1 k_l1{.address = 0x1000, .size_bytes = 0x400};
+constexpr manifest::L1Range k_l1{.address = 0x1000, .size_bytes = 0x400};
 constexpr uint64_t k_register_address = 0xffb40028;
 constexpr uint64_t k_l1_read_t_ns = 20;
 constexpr uint64_t k_register_read_t_ns = 30;
@@ -69,7 +70,8 @@ capture::CapturedRead make_l1_read() {
 }
 
 capture::CapturedRead make_register_read(uint32_t word) {
-    return {.address = k_register_address, .size_bytes = 4, .t_ns = k_register_read_t_ns, .bytes = make_word_bytes(word)};
+    return {
+        .address = k_register_address, .size_bytes = 4, .t_ns = k_register_read_t_ns, .bytes = make_word_bytes(word)};
 }
 
 // The full read of a router whose register at k_register_address holds `word`: the L1, then the register.
@@ -127,7 +129,7 @@ protected:
                 .path = "M0/C0/E0",
                 .router = &router_,
                 .chip_record = &chip_record,
-                .record = in_record ? &chip_record.routers[0] : nullptr},
+                .record = in_record ? chip_record.routers.data() : nullptr},
             *loaded_,
             k_l1);
         return *capture_;
@@ -179,8 +181,12 @@ TEST_F(DecodeReadTest, L1RegionReadsEachElementAtItsStride) {
 TEST_F(DecodeReadTest, MultiSampledRegionReadsEachRoundThenTheFullRead) {
     const uint64_t address = k_l1.address + 0x40;
     const std::vector<capture::CapturedRound> rounds = {
-        {.round = 0, .t_ns = 1, .reads = {{.address = address, .size_bytes = 4, .t_ns = 2, .bytes = make_word_bytes(7)}}},
-        {.round = 1, .t_ns = 3, .reads = {{.address = address, .size_bytes = 4, .t_ns = 4, .bytes = make_word_bytes(9)}}},
+        {.round = 0,
+         .t_ns = 1,
+         .reads = {{.address = address, .size_bytes = 4, .t_ns = 2, .bytes = make_word_bytes(7)}}},
+        {.round = 1,
+         .t_ns = 3,
+         .reads = {{.address = address, .size_bytes = 4, .t_ns = 4, .bytes = make_word_bytes(9)}}},
     };
     const RouterCapture& capture = capture_router(rounds, make_full_read(0));
     L1At<uint32_t> heartbeat = make_words(address, 1);
@@ -200,7 +206,8 @@ TEST_F(DecodeReadTest, MultiSampledRegionReadsEachRoundThenTheFullRead) {
 // An inactive region keeps its bytes as they are, unread as values.
 TEST_F(DecodeReadTest, InactiveRegionKeepsItsBytes) {
     const RouterCapture& capture = capture_router({}, make_full_read(0));
-    L1At<std::byte> leftover = manifest::register_l1_region<std::byte>(static_cast<uint32_t>(k_l1.address + 0x100), 8, 1);
+    L1At<std::byte> leftover =
+        manifest::register_l1_region<std::byte>(static_cast<uint32_t>(k_l1.address + 0x100), 8, 1);
     leftover.active = false;
 
     const RegionValues<std::byte> values = read_region(capture, leftover);
@@ -264,11 +271,12 @@ TEST_F(DecodeReadTest, RouterNotInRecordLeavesEveryRegionUnread) {
 TEST_F(DecodeReadTest, FailedL1ReadLeavesRegionsUnreadButKeepsRounds) {
     const uint64_t address = k_l1.address + 0x40;
     const std::vector<capture::CapturedRound> rounds = {
-        {.round = 0, .t_ns = 1, .reads = {{.address = address, .size_bytes = 4, .t_ns = 2, .bytes = make_word_bytes(5)}}},
+        {.round = 0,
+         .t_ns = 1,
+         .reads = {{.address = address, .size_bytes = 4, .t_ns = 2, .bytes = make_word_bytes(5)}}},
     };
     const RouterCapture& capture = capture_router(
-        rounds,
-        {.reads = {{.address = k_l1.address, .size_bytes = k_l1.size_bytes, .t_ns = 3, .error = "timed out"}}});
+        rounds, {.reads = {{.address = k_l1.address, .size_bytes = k_l1.size_bytes, .t_ns = 3, .error = "timed out"}}});
     EXPECT_EQ(capture.get_read_status(), RouterReadStatus::PARTIAL);
     EXPECT_EQ(get_unread(read_region(capture, make_words(address, 1))).code, UnreadCode::L1_READ_FAILED);
 
@@ -299,7 +307,9 @@ TEST_F(DecodeReadTest, RingBufferReadsEachSlotAsTheRunsHeader) {
         ASSERT_EQ(reads.size(), 1u);
         ASSERT_EQ(reads[0].elements.size(), 2u);
         const std::vector<std::byte> l1 = make_l1_bytes();
-        EXPECT_EQ(std::memcmp(&reads[0].elements[1], l1.data() + 0x100 + slot_size, sizeof(Header)), 0);
+        EXPECT_TRUE(std::ranges::equal(
+            std::as_bytes(std::span(&reads[0].elements[1], 1)),
+            std::span(l1).subspan(0x100 + slot_size, sizeof(Header))));
     });
     EXPECT_TRUE(visited);
 

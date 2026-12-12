@@ -38,8 +38,8 @@ struct MeshGrid {
     uint32_t num_columns = 0;
     // Which axes wrap: a step past the edge of a wrapping axis comes in at the other edge.
     manifest::MeshTorus torus;
-    // The axis the express links run along. Null when express routing is off.
-    std::optional<Fabric2DAxis> express_axis;
+    // The axis the express links run along. NONE when express routing is off.
+    ExpressAxis express_axis = ExpressAxis::NONE;
     // Whether the corner chip, at (0, 0), has exactly two neighbors. In 1D the fabric then wires the two routers of
     // every chip with exactly two neighbors together, so a forward turns the corner
     // (FabricContext::is_wrap_around_mesh, FabricBuilder::get_router_connection_pairs).

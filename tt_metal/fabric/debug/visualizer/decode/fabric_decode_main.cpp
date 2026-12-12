@@ -74,6 +74,11 @@ std::filesystem::path find_capture_record(const cxxopts::ParseResult& options) {
     const std::string record_file_name = visualizer::make_capture_record_file_name(rank.mpi_rank, rank.world_size);
     if (options.contains("capture-id")) {
         const std::string capture_id = options["capture-id"].as<std::string>();
+        TT_FATAL(
+            visualizer::is_single_path_component(capture_id),
+            "Fabric decode: capture id \"{}\" must be a single directory name (non-empty, no path separators, not "
+            "\".\" or \"..\")",
+            capture_id);
         const std::optional<std::filesystem::path> record_path =
             visualizer::find_capture_record(logs_dir, rank, capture_id);
         TT_FATAL(

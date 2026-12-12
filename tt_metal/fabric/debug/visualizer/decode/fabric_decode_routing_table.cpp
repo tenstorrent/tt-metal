@@ -11,8 +11,10 @@
 #include <numeric>
 #include <optional>
 #include <string>
+#include <variant>
 
 #include <tt_stl/assert.hpp>
+#include <tt_stl/overloaded.hpp>
 
 #include "tt_metal/fabric/routing_2d_table_builder.hpp"
 
@@ -178,12 +180,8 @@ std::vector<RoutingFieldsConstants::LowLatency::HopAction> decode_1d_path_entry_
 
 // The 1D path table: each nonzero entry's index (its position in the table, which is the distance to its destination),
 // hop count (how many actions it holds, at most what the entry's words fit) and actions, and how many entries are zero.
-// Null when the manifest has no 1D stride.
-std::optional<PathTable1d> decode_1d_path_table(const routing_l1_info_t& table, const ValueContext& context) {
-    if (!context.rank.facts.fabric.routing_1d_extension_words.has_value()) {
-        return std::nullopt;
-    }
-    const uint32_t num_words = 1 + *context.rank.facts.fabric.routing_1d_extension_words;
+PathTable1d decode_1d_path_table(const routing_l1_info_t& table, uint32_t extension_words) {
+    const uint32_t num_words = 1 + extension_words;
     const uint32_t stride_bytes = num_words * sizeof(uint32_t);
     const uint32_t num_entries = std::min<uint32_t>(
         MAX_CHIPS_LOWLAT_1D, sizeof(table.routing_path_table_1d.paths) / std::max<uint32_t>(stride_bytes, 1));
@@ -205,13 +203,20 @@ std::optional<PathTable1d> decode_1d_path_table(const routing_l1_info_t& table, 
 }  // namespace
 
 ChipRoutingTable decode_chip_routing_table(const routing_l1_info_t& table, const ValueContext& context) {
-    RoutingTableMode mode = context.rank.facts.fabric.is_2d_routing
-                                ? RoutingTableMode(RoutingTable2d{
-                                      .exit_nodes = decode_2d_exit_node_table(table),
-                                      .action_vectors = decode_2d_action_vectors(table),
-                                      .multicast_trees = decode_2d_mcast_trees(table),
-                                  })
-                                : RoutingTableMode(RoutingTable1d{.path_table = decode_1d_path_table(table, context)});
+    RoutingTableMode mode = std::visit(
+        ttsl::overloaded{
+            [&](const manifest::Routing1D& routing) -> RoutingTableMode {
+                return RoutingTable1d{.path_table = decode_1d_path_table(table, routing.extension_words)};
+            },
+            [&](const manifest::Routing2D&) -> RoutingTableMode {
+                return RoutingTable2d{
+                    .exit_nodes = decode_2d_exit_node_table(table),
+                    .action_vectors = decode_2d_action_vectors(table),
+                    .multicast_trees = decode_2d_mcast_trees(table),
+                };
+            },
+        },
+        context.rank.facts.fabric.routing);
     return ChipRoutingTable{
         .identity = decode_chip_identity(table),
         .intra_mesh_directions = decode_intra_mesh_direction_table(table, context.mesh),
