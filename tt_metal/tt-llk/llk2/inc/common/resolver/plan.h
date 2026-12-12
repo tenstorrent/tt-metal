@@ -100,6 +100,7 @@ struct UnpackPlan
     std::uint32_t per_tile   = 0;
     std::uint32_t per_run    = 0;
     std::uint32_t per_step   = 0;
+    std::uint32_t row_datums = 0; // RowMajor: datums from one L1 row to the next (the row-major tensor's width)
 };
 
 // The loop nest over the streams: steps { runs { [held once] tiles_per_run { every streamed operand } } }.
@@ -131,6 +132,7 @@ struct MathPlan
     bool accumulate             = false;
     Broadcast broadcast         = Broadcast::None;
     bool straight_to_dest       = false; // the unpacker wrote Dest; math only hands off
+    Layout dest_layout          = Layout::Tiled; // how the result's rows lie in Dest (tilize: DestRowPairs / DestStrided)
 };
 
 struct PackPlan
@@ -150,6 +152,7 @@ struct PackPlan
     std::uint32_t src_tile_rows  = 64; // Dest rows from one source tile to the next
     std::uint32_t dst_row_bytes  = 0;  // untilize: L1 bytes from one row-major dst row to the next
     std::uint32_t untilize_chunk = 0;  // untilize: 0 one pack per tile row (plain), else fast chunks of up to this many tiles
+    Layout src_layout            = Layout::Tiled; // how the Dest tiles lie (tilize's DestRowPairs / DestStrided)
 };
 
 struct Plan
