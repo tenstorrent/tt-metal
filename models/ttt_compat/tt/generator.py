@@ -1750,9 +1750,16 @@ class Generator(ModelCapabilitiesMixin, WarmupForwardMixin):
                         replicate_seeds=False,
                     )
 
-                    user_hidden = self.model[model_id].extract_last_tokens_batched_prefill(
+                    model = self.model[model_id]
+                    extraction_padding = getattr(model, "batched_prefill_extraction_padding_idx", 0)
+                    active_rows = set(batch_user_ids)
+                    extraction_indices = [
+                        last_idx if row in active_rows else extraction_padding
+                        for row, last_idx in enumerate(last_token_idx)
+                    ]
+                    user_hidden = model.extract_last_tokens_batched_prefill(
                         logits,
-                        last_token_idx,
+                        extraction_indices,
                         padded_batch,
                         prefill_seq_len,
                         target_batch=sampling_batch,
