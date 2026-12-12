@@ -452,7 +452,8 @@ ttnn::Tensor invoke_tile(
 
     ttnn::Tensor output_tensor = input_tensor;
     if (!is_mx_input) {
-        output_tensor = ttnn::fill_implicit_tile_padding(input_tensor, value, memory_config_arg);
+        // The pad routes below apply the requested output config. Keep the fill in place.
+        output_tensor = ttnn::fill_implicit_tile_padding(input_tensor, value, std::nullopt);
     } else if (memory_config_arg.has_value() && memory_config_arg.value() != input_tensor.memory_config()) {
         output_tensor = ttnn::operations::experimental::quasar::to_memory_config(
             input_tensor, memory_config_arg.value(), std::nullopt);
