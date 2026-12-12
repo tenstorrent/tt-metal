@@ -111,14 +111,18 @@ inline void eltwise_binary_configure()
     // 0: the next 8 rows (SrcB stays on its row with Row and Scalar). 1: no step. 2: end of a phase: back to the
     // face's first Src rows and Dest carriage return, next phase. 3: end of the face: next 8 Dest rows becoming
     // the carriage return, Src rows and phase from 0.
-    constexpr std::uint8_t srcb_step = (P.bcast == Broadcast::None || P.bcast == Broadcast::Col) ? fpu_rows : 0;
-    platform::set_math_addr_mod(ckernel::ADDR_MOD_0, platform::math_addr_mod {.srca_incr = fpu_rows, .srcb_incr = srcb_step, .dest_incr = fpu_rows});
-    platform::set_math_addr_mod(ckernel::ADDR_MOD_1, platform::math_addr_mod {});
-    platform::set_math_addr_mod(
-        ckernel::ADDR_MOD_2,
-        platform::math_addr_mod {.srca_clr = 1, .srcb_clr = 1, .dest_cr = 1, .fidelity_incr = static_cast<std::uint8_t>(high_fidelity(P) ? 1 : 0)});
-    platform::set_math_addr_mod(
-        ckernel::ADDR_MOD_3, platform::math_addr_mod {.srca_clr = 1, .srcb_clr = 1, .dest_incr = fpu_rows, .dest_c_to_cr = 1, .fidelity_clr = 1});
+    using platform::counter_step;
+    using platform::dest_step;
+    using platform::math_addr_mod;
+    constexpr std::uint8_t srcb_step  = (P.bcast == Broadcast::None || P.bcast == Broadcast::Col) ? fpu_rows : 0;
+    constexpr std::uint8_t phase_incr = high_fidelity(P) ? 1 : 0;
+    constexpr auto next_rows          = math_addr_mod {counter_step {fpu_rows, 0, 0}, counter_step {srcb_step, 0, 0}, dest_step {fpu_rows, 0, 0, 0}};
+    constexpr auto end_of_phase       = math_addr_mod {counter_step {0, 1, 0}, counter_step {0, 1, 0}, dest_step {0, 0, 1, 0}, phase_incr, 0};
+    constexpr auto end_of_face        = math_addr_mod {counter_step {0, 1, 0}, counter_step {0, 1, 0}, dest_step {fpu_rows, 0, 0, 1}, 0, 1};
+    platform::set_math_addr_mod<ckernel::ADDR_MOD_0, next_rows>();
+    platform::set_math_addr_mod<ckernel::ADDR_MOD_1, math_addr_mod {}>();
+    platform::set_math_addr_mod<ckernel::ADDR_MOD_2, end_of_phase>();
+    platform::set_math_addr_mod<ckernel::ADDR_MOD_3, end_of_face>();
 
     constexpr std::uint32_t row_ops = face_rows / fpu_rows;
     if constexpr (high_fidelity(P))

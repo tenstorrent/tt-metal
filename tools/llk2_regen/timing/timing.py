@@ -329,7 +329,7 @@ def run_measurements(a, kind: str) -> int:
                         s["_in_dtypes"], s["_out_dtype"] = in_dtypes, out_dtype
                     ncores = min(int(spec.get("cores") or 10**9), P.max_cores(dev))
                     fp32 = bool(side_a.get("fp32_dest_acc_en")) or bool(side_b.get("fp32_dest_acc_en"))
-                    plan = P.make_plan(spec["pattern"], in_specs, out_dtype, ncores, fp32)
+                    plan = P.make_plan(spec["pattern"], in_specs, out_dtype, ncores, fp32, spec.get("pattern_args"))
                     ins = [
                         P.to_device(generate(s, a.seed, i), d, dev) for i, (s, d) in enumerate(zip(in_specs, in_dtypes))
                     ]
