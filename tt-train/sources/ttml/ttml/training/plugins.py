@@ -11,7 +11,8 @@ A plug-in is a module that registers components when it is imported, or a functi
   ``transformer_config.model_type``);
 - a dataset: ``ttml.training.register_dataset_provider`` (``training_config.sft_config.data.provider``);
 - an SFT loss: ``ttml.training.sft.register_loss`` (``training_config.sft_config.loss.type``);
-- an optimizer: ``ttml.optimizers.register_optimizer`` (``training_config.optimizer.type``).
+- an optimizer: ``ttml.optimizers.register_optimizer`` (``training_config.optimizer.type``);
+- a preset: ``ttml.training.register_preset`` (``python -m ttml.training --preset``, a service's deployment).
 
 ``load_plugins`` loads them from three places, each plug-in once per process:
 
@@ -108,6 +109,7 @@ def registered_components() -> dict[str, list[str]]:
     from . import sft
     from .data import dataset_provider_names
     from .model import model_provider_names
+    from .presets import presets
 
     return {
         "training_config.sft_config.model.provider": model_provider_names(),
@@ -115,4 +117,5 @@ def registered_components() -> dict[str, list[str]]:
         "training_config.sft_config.data.provider": dataset_provider_names(),
         "training_config.sft_config.loss.type": sft.loss_names(),
         "training_config.optimizer.type": list(ttml.optimizers.registered_optimizer_types()),
+        "presets": [preset.name for preset in presets()],
     }
