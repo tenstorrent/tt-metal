@@ -1,0 +1,52 @@
+{
+ "name": "base_identity_ab_bfp8_d32",
+ "pattern": "eltwise",
+ "seed": 11,
+ "cores": 2,
+ "inputs": [
+  {
+   "shape": [
+    1,
+    2,
+    64,
+    256
+   ],
+   "dtype": "bfloat8_b",
+   "dist": "activation"
+  },
+  {
+   "shape": [
+    1,
+    2,
+    64,
+    256
+   ],
+   "dtype": "bfloat8_b",
+   "dist": "activation"
+  }
+ ],
+ "output": {
+  "dtype": "bfloat8_b"
+ },
+ "common": {
+  "math_fidelity": "HiFi4",
+  "fp32_dest_acc_en": true,
+  "defines": {}
+ },
+ "a": {
+  "kernel": "tools/llk2_regen/compare/kernels/compute/eltwise_binary.cpp"
+ },
+ "b": {
+  "kernel": "tools/llk2_regen/compare/kernels/compute/identity_copy_llk2.cpp",
+  "named_compile_args": {
+   "in0_format": 6,
+   "out_format": 6
+  },
+  "defines": {
+   "LLK2_DEST_FP32": "1",
+   "UNPACK_AB": "1"
+  }
+ },
+ "golden": "x0 + x1",
+ "tolerance_class": "data_movement"
+}

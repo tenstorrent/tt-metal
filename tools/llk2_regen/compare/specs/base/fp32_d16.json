@@ -1,0 +1,50 @@
+{
+ "name": "base_identity_fp32_d16",
+ "pattern": "eltwise",
+ "seed": 11,
+ "cores": 2,
+ "inputs": [
+  {
+   "shape": [
+    1,
+    2,
+    64,
+    256
+   ],
+   "dtype": "float32",
+   "dist": "activation",
+   "special": {
+    "fraction": 0.002,
+    "values": [
+     "zero",
+     "-zero",
+     "max",
+     "-max"
+    ]
+   }
+  }
+ ],
+ "output": {
+  "dtype": "float32"
+ },
+ "common": {
+  "math_fidelity": "HiFi4",
+  "fp32_dest_acc_en": false,
+  "defines": {}
+ },
+ "a": {
+  "kernel": "tools/llk2_regen/compare/kernels/compute/identity_copy.cpp"
+ },
+ "b": {
+  "kernel": "tools/llk2_regen/compare/kernels/compute/identity_copy_llk2.cpp",
+  "named_compile_args": {
+   "in0_format": 0,
+   "out_format": 0
+  },
+  "defines": {
+   "LLK2_DEST_FP32": "0"
+  }
+ },
+ "golden": "x0",
+ "tolerance_class": "data_movement"
+}
