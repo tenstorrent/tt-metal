@@ -1,11 +1,11 @@
 #!/bin/bash
 # usage: binary_ng_run.sh <stock|ivan> <ttsim|board> <out dir> [case ...]
-#   binary_ng kernels (k:binary_ng_*, 10 variants, 5 sources) at kernel level: compare.py kernel on the real ttnn
+#   binary_ng kernels (k:binary_ng_*, 12 variants, 7 sources) at kernel level: compare.py kernel on the real ttnn
 #   add / subtract / multiply (compare/cases/binary_ng.py), A = TT_LLK2 unset (1.0), B = TT_LLK2=1 (2.0), judged
 #   bit-exact, with this worktree's own build (PYTHONPATH=<wt>/ttnn:<wt>; TT_METAL_HOME = TT_METAL_RUNTIME_ROOT = <wt>).
 #   ttsim: single-chip bh (slow dispatch); board: run it inside `regen board run`. ivan uses the fold-dump cache.
 #   Default cases: ttsim = all but the large traced shapes; board = all. neg_* get BNG_NEG=1 on B and must fail.
-#   Each case's trace (<out>/trace_<case>) is checked by binary_ng_trace_check.py (variant id on A, 2.0 twin on B).
+#   Each case's trace (<out>/trace_<case>) is checked by binary_ng_trace_check.py (variant id on A; on B only 2.0 twins, one of them the twin of A's source).
 set -u
 comp=$1; mode=$2; out=$3; shift 3
 W=/localdev/pmilenkovic/llk2-regen-work/wan22_t2v_qb2-20261211-2106
@@ -35,7 +35,7 @@ for c in $CASES; do
   t0=$(date +%s)
   timeout 3000 "${pre[@]}" python $T/compare/compare.py kernel \
     --case $T/compare/cases/binary_ng.py:$c --tol '{"bit_exact": true, "nonfinite": 0}' \
-    --a-env TT_LLK2_TRACE_DIR=$out/trace_${c} --b-env TT_LLK2_TRACE_DIR=$out/trace_${c} "${extra[@]}" \
+    --a-env TT_LLK2_TRACE_DIR=$out/trace_${c}/a --b-env TT_LLK2_TRACE_DIR=$out/trace_${c}/b "${extra[@]}" \
     --out $out/$c.json > $out/$c.log 2>&1
   r=$?
   want=0; case $c in neg_*) want=1;; esac

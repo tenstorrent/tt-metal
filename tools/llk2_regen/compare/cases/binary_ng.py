@@ -336,6 +336,35 @@ CASES = [
     # binary_ng_eltwise_binary_sfpu_3c569955: fp32 a [1, 1, 1, 1] * b [1, 1, 1, 128] (a reused, BCAST_INPUT 0)
     ("sfpu_bcast_mul_f32_t1x128", "sfpu_bcast_mul_f32", "mul", "fp32", [1, 1, 1, 1], [1, 1, 1, 128], None, {}, "both"),
     ("sfpu_bcast_mul_f32_wide", "sfpu_bcast_mul_f32", "mul", "fp32", [1, 1, 1, 1], [1, 1, 1, 4096], None, {}, "both"),
+    # eltwise_binary_sfpu.cpp's multi-group path (review): a held operand per batch, tile_freq = tiles per batch, so a
+    # core's range crosses group boundaries (wait / pop the held tile per group, remainder, tile_start != 0).
+    ("sfpu_bcast_mul_f32_g4", "sfpu_bcast_mul_f32", "mul", "fp32", [4, 1, 1, 1], [4, 1, 32, 4096], None, {}, "both"),
+    ("sfpu_bcast_mul_bf16_g4", None, "mul", "bf16", [4, 1, 1, 1], [4, 1, 32, 4096], None, {}, "both"),
+    # tile_freq 2, ~9 tiles per core: several complete groups per core plus partial first / last groups
+    (
+        "sfpu_bcast_mul_f32_g512",
+        "sfpu_bcast_mul_f32",
+        "mul",
+        "fp32",
+        [512, 1, 1, 1],
+        [512, 1, 32, 64],
+        None,
+        {},
+        "both",
+    ),
+    (
+        "sfpu_bcast_mul_bf16_g512",
+        None,
+        "mul",
+        "bf16",
+        [512, 1, 1, 1],
+        [512, 1, 32, 64],
+        None,
+        {"special": SPECIALS},
+        "both",
+    ),
+    # b held (BCAST_INPUT 1), multi-group
+    ("sfpu_bcast_add_f32_b_g512", None, "add", "fp32", [512, 1, 32, 64], [512, 1, 1, 1], None, {}, "both"),
     # binary_ng_eltwise_binary_sfpu_scalar_202955e5: bf16 x * scalar on the SFPU, 16-bit Dest
     ("sfpu_scalar_mul_bf16_t512", "sfpu_scalar_mul_bf16", "mul", "bf16", [1, 512], None, -1.3, {}, "both"),
     (

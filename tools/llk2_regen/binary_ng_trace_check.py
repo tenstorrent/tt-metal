@@ -21,19 +21,36 @@ def main():
 
     _, key, *_ = cases._BY_NAME[name]
     want = cases.ID.get(key) if key else None
-    ev = []
-    for f in glob.glob(f"{tdir}/kernels-*.jsonl"):
-        for line in open(f):
-            e = json.loads(line)
-            if e.get("ev") == "kernel" and e.get("op") == "BinaryNgDeviceOperation":
-                ev.append(e)
-    v1 = sorted({e["id"] for e in ev if not e["llk2"]})
-    v2 = sorted({e["source"].rsplit("/", 1)[-1] for e in ev if e["llk2"]})
+
+    def events(d):
+        out = []
+        for f in glob.glob(f"{d}/kernels-*.jsonl"):
+            for line in open(f):
+                e = json.loads(line)
+                if e.get("ev") == "kernel" and e.get("op") == "BinaryNgDeviceOperation":
+                    out.append(e)
+        return out
+
+    # binary_ng_run.sh gives A and B their own trace dirs (<trace>/a, <trace>/b); an older merged dir is read as both.
+    split = Path(f"{tdir}/a").is_dir()
+    ev_a = events(f"{tdir}/a") if split else events(tdir)
+    ev_b = events(f"{tdir}/b") if split else events(tdir)
+    v1 = sorted({e["id"] for e in ev_a if not e["llk2"]})
+    v2 = sorted({e["source"].rsplit("/", 1)[-1] for e in ev_b if e["llk2"]})
     bad = []
     if want and want not in v1:
         bad.append(f"A did not compile {want}")
-    if not v2 or not all("tt_metal/tt-llk/llk2/kernels/binary_ng/" in e["source"] for e in ev if e["llk2"]):
+    if not v2 or not all("tt_metal/tt-llk/llk2/kernels/binary_ng/" in e["source"] for e in ev_b if e["llk2"]):
         bad.append("B compiled no binary_ng 2.0 twin")
+    if split:
+        if any(e["llk2"] for e in ev_a):
+            bad.append("A compiled a 2.0 kernel")
+        b_v1 = sorted({e["source"].rsplit("/", 1)[-1] for e in ev_b if not e["llk2"]})
+        if b_v1:
+            bad.append(f"B compiled 1.0 binary_ng kernels {b_v1}")
+        a_src = {e["source"].rsplit("/", 1)[-1] for e in ev_a if not e["llk2"] and (not want or e["id"] == want)}
+        if a_src and not a_src & set(v2):
+            bad.append(f"B's twins {v2} are not the twin of A's {sorted(a_src)}")
     print(f"{'OK' if not bad else 'BAD'} trace {name}: 1.0 ids {v1} 2.0 twins {v2} {'; '.join(bad)}")
     return 1 if bad else 0
 

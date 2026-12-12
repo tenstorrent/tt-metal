@@ -72,7 +72,7 @@ constexpr Accepts copy_accepts(const Spec& in0, const Spec&, const copy_modifier
     a.layout    = is_contiguous(in0) && in0.layout == Layout::Tiled;
     a.formats   = copy_detail::float_ok(in0, m, k) || copy_detail::uint16_ok(in0, m);
     a.modifiers = !(m.transpose && m.bcast != Broadcast::None) && (!m.exact_col || m.bcast == Broadcast::Col);
-    a.dest_mode = in0.format != DataFormat::UInt16 || !k.dest_fp32;
+    a.dest_mode = (in0.format != DataFormat::UInt16 || !k.dest_fp32) && (!m.exact_col || !k.dest_fp32); // exact_col: 16-bit Dest
     a.runtime   = !has_runtime_size(in0);
     return a;
 }
@@ -128,7 +128,7 @@ constexpr Plan copy_plan(const Spec& in0, const Spec&, const copy_modifiers& m, 
     p.math.format           = c.result.format;
     p.math.broadcast        = m.bcast;
     p.math.straight_to_dest = c.in0.where == Where::Dest;
-    p.math.exact_col_bcast  = m.exact_col && m.bcast == Broadcast::Col && !kernel_settings.dest_fp32;
+    p.math.exact_col_bcast  = m.exact_col; // accepted only with Col and a 16-bit Dest
     return p;
 }
 
