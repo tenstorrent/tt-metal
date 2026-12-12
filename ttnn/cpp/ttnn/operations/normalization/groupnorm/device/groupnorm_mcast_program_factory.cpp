@@ -166,9 +166,11 @@ GroupNormDeviceOperation::GroupNormMcastProgramFactory::create_program_artifacts
     // -1 sentinel from GroupNormMultiCoreProgramConfig means "auto select".
     // Any other value is taken as an explicit user choice and validated below.
     const bool auto_num_out_blocks = num_out_blocks == static_cast<uint32_t>(-1);
+    const auto interleaved_plan = GroupNormDeviceOperation::select_interleaved_plan(operation_attributes, tensor_args);
     if (auto_num_out_blocks) {
-        num_out_blocks =
-            groupnorm_heuristic_num_out_blocks(shape[1] * shape[2] * shape[3], num_virtual_cols * num_virtual_rows);
+        // The Welford plan may raise the heuristic count so that the input fits in L1.
+        num_out_blocks = interleaved_plan.num_out_blocks.value_or(
+            groupnorm_heuristic_num_out_blocks(shape[1] * shape[2] * shape[3], num_virtual_cols * num_virtual_rows));
     }
 
     TT_FATAL(
@@ -340,8 +342,7 @@ GroupNormDeviceOperation::GroupNormMcastProgramFactory::create_program_artifacts
     // instead of three. Keep a 5% margin for non-DFB L1 users.
     const std::uint32_t replay_input_tiles_group_1 = block_ht_group_1 * per_core_Nt;
     const std::uint32_t replay_input_size_group_1 = replay_input_tiles_group_1 * in_single_tile_size;
-    const bool sfpu_two_pass_l1_replay =
-        GroupNormDeviceOperation::select_interleaved_plan(operation_attributes, tensor_args).replay_group_1;
+    const bool sfpu_two_pass_l1_replay = interleaved_plan.replay_group_1;
     if (sfpu_two_pass_l1_replay) {
         in0_DFB_size_group_1 = replay_input_size_group_1;
     }
@@ -470,6 +471,7 @@ GroupNormDeviceOperation::GroupNormMcastProgramFactory::create_program_artifacts
     const DFBSpecName DFB_EX2PE{"ex2pe"};
     const DFBSpecName DFB_EX2PE_FP32{"ex2pe_fp32"};
     const DFBSpecName DFB_ROW_STATS{"row_stats"};
+    const DFBSpecName DFB_ROW_AFFINE{"row_affine"};
 
     // The receiver reader and compute kernels exist only when a mcast group has receivers.
     const bool has_receiver_kernel = !mcast_receiver_cores_group_1.ranges().empty();
@@ -805,6 +807,11 @@ GroupNormDeviceOperation::GroupNormMcastProgramFactory::create_program_artifacts
     if (row_stats_normalize) {
         eltwise_binary_defines["ROW_STATS_NORMALIZE"] = "1";
     }
+    const bool row_affine =
+        groupnorm_uses_row_affine_cb(device->arch(), row_stats_normalize, untilize_out, fp32_dest_acc_en, per_core_Nt);
+    if (row_affine) {
+        eltwise_binary_defines["ROW_AFFINE_FP32"] = "1";
+    }
 
     auto make_compute_compile_time_args = [&](bool is_mcast_sender) {
         KernelSpec::CompileTimeArgs args = {
@@ -1123,6 +1130,13 @@ GroupNormDeviceOperation::GroupNormMcastProgramFactory::create_program_artifacts
     if (row_stats_normalize) {
         add_dfb(DFB_ROW_STATS, 2 * per_core_Nt * single_tile_size, single_tile_size, dfb_data_format);
         self_loop_computes(DFB_ROW_STATS);
+    }
+    // row_affine: FP32 per-channel scale and beta tiles for each of the core's tile columns.
+    if (row_affine) {
+        const uint32_t fp32_tile_size = tt::tile_size(tt::DataFormat::Float32);
+        const uint32_t row_affine_tiles = (beta.has_value() ? 2 : 1) * per_core_Nt;
+        add_dfb(DFB_ROW_AFFINE, row_affine_tiles * fp32_tile_size, fp32_tile_size, tt::DataFormat::Float32);
+        self_loop_computes(DFB_ROW_AFFINE);
     }
 
     // UnpackToDest only helps for DFBs whose only consumer is an op that supports the

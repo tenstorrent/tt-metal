@@ -242,6 +242,97 @@ def test_group_norm_DRAM_sender_only_rectangle(device, statistics_mode, n, c, h,
     run_group_norm_DRAM(device, n, c, h, w, groups, 1, grid_y, grid_x, statistics_mode, use_input_mask=True)
 
 
+# The heuristic num_out_blocks leaves no L1 for a core's whole input here; the auto count is raised until it fits.
+@pytest.mark.requires_grid_size((2, 2))
+@pytest.mark.parametrize("device_params", DEVICE_PARAMS_L1_SMALL_SIZE, indirect=True)
+@pytest.mark.parametrize(
+    "n,c,h,w",
+    [
+        pytest.param(1, 128, 128, 128, id="mcast"),
+        pytest.param(2, 64, 128, 128, id="no_mcast"),
+        pytest.param(3, 64, 128, 128, id="no_mcast_uneven_batches"),
+    ],
+)
+def test_group_norm_DRAM_auto_num_out_blocks_fits_l1(device, n, c, h, w):
+    run_group_norm_DRAM(device, n, c, h, w, 32, -1, 2, 2, "two_pass", use_input_mask=True)
+
+
+# Tiles holding several groups fold gamma and beta into one pack per tile when a core has two or more tile
+# columns: every affine combination, plus a one-column core that keeps the separate affine stages.
+@pytest.mark.requires_grid_size((8, 8))
+@pytest.mark.parametrize("device_params", DEVICE_PARAMS_L1_SMALL_SIZE, indirect=True)
+@pytest.mark.parametrize(
+    "has_weight, has_bias",
+    [(True, True), (True, False), (False, True), (False, False)],
+    ids=["weight_and_bias", "weight_only", "bias_only", "no_affine"],
+)
+@pytest.mark.parametrize(
+    "n, c, h, w, num_out_blocks, cores_y, cores_x, use_input_mask",
+    [
+        pytest.param(1, 512, 64, 64, -1, 8, 8, True, id="16_ch_per_group_2_columns_mcast_replay"),
+        pytest.param(2, 256, 64, 64, 2, 1, 4, False, id="8_ch_per_group_2_columns_two_batches_synthesized_mask"),
+        pytest.param(1, 128, 256, 256, 16, 2, 2, True, id="4_ch_per_group_2_columns_streaming"),
+        pytest.param(1, 768, 32, 32, -1, 8, 8, True, id="24_ch_per_group_3_columns_groups_straddle_tiles"),
+        pytest.param(1, 256, 64, 64, -1, 8, 8, True, id="8_ch_per_group_1_column"),
+    ],
+)
+def test_group_norm_DRAM_affine_combinations(
+    device, has_weight, has_bias, n, c, h, w, num_out_blocks, cores_y, cores_x, use_input_mask
+):
+    torch.manual_seed(0)
+    num_groups = 32
+    grid = ttnn.CoreGrid(y=cores_y, x=cores_x)
+    torch_input = torch.rand((n, c, h, w), dtype=torch.bfloat16)
+    torch_weight = torch.rand((c,), dtype=torch.bfloat16) if has_weight else None
+    torch_bias = torch.rand((c,), dtype=torch.bfloat16) if has_bias else None
+    torch_output = torch.nn.functional.group_norm(
+        torch_input, num_groups, weight=torch_weight, bias=torch_bias, eps=1e-12
+    ).permute(0, 2, 3, 1)
+
+    gamma_t = beta_t = input_mask = None
+    if has_weight:
+        gamma_t = ttnn.dram_group_norm_params_from_torch(
+            torch_weight, c, num_groups, device, core_grid=grid, return_mask=False
+        )
+    if has_bias:
+        beta_t = ttnn.dram_group_norm_params_from_torch(
+            torch_bias, c, num_groups, device, core_grid=grid, return_mask=False
+        )
+    if use_input_mask:
+        num_virtual_cols = ttnn.operations.normalization.dram_group_norm_virtual_columns(grid, c, num_groups)
+        input_mask = ttnn.to_device(
+            ttnn.create_group_norm_input_mask(c, num_groups, num_virtual_cols, ttnn.bfloat16), device
+        )
+
+    tt_input = ttnn.from_torch(
+        torch_input.permute(0, 2, 3, 1).reshape(n, 1, h * w, c),
+        dtype=ttnn.bfloat16,
+        layout=ttnn.TILE_LAYOUT,
+        device=device,
+        memory_config=ttnn.DRAM_MEMORY_CONFIG,
+    )
+    tt_output = ttnn.group_norm(
+        tt_input,
+        num_groups=num_groups,
+        input_mask=input_mask,
+        weight=gamma_t,
+        bias=beta_t,
+        memory_config=ttnn.DRAM_MEMORY_CONFIG,
+        core_grid=grid,
+        inplace=False,
+        num_out_blocks=num_out_blocks,
+        use_welford=True,
+    )
+    assert_numeric_metrics(
+        torch_output.reshape(n, 1, h * w, c),
+        ttnn.to_torch(tt_output),
+        pcc_threshold=0.999,
+        rtol=0.060,
+        atol=0.043,
+        frobenius_threshold=0.01,
+    )
+
+
 # Post-commit smoke coverage for the ROW_MAJOR path; the full sweep over GROUP_NORM_ROW_MAJOR_SHAPES
 # lives in nightly. Tests across all three layout combinations that involve ROW_MAJOR.
 @skip_for_blackhole("interleaved ROW_MAJOR group_norm is Wormhole-only, see #52279")
