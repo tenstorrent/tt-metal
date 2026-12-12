@@ -437,7 +437,7 @@ MetalContext& MetalContext::instance(ContextId context_id) {
             }
         }
         create_default_instance_implicit_locked();
-        register_handlers_locked();
+        register_device_exit_handlers_locked();
         instance = g_instances[DEFAULT_CONTEXT_ID.get()].load(std::memory_order_acquire);
     }
     return *instance;
@@ -464,7 +464,7 @@ ContextId MetalContext::create_default_instance_implicit_locked() {
 
 ContextId MetalContext::create_instance(MetalEnv& env_to_use) {
     std::lock_guard lock(g_instance_mutex);
-    register_handlers_locked();
+    register_device_exit_handlers_locked();
 
     // Allow only one instance connected to a silicon cluster
     if (!MetalEnvAccessor(env_to_use).impl().get_rtoptions().get_mock_enabled()) {
@@ -540,7 +540,8 @@ static void destroy_contexts_at_exit() {
     MetalContext::destroy_all_instances(/*check_device_count=*/false);
 }
 
-void MetalContext::register_handlers_locked() {
+// Device and simulator cleanup starts with the first context. MPI-only ranks register their hooks during MPI startup.
+void MetalContext::register_device_exit_handlers_locked() {
     static bool registered = false;
     if (registered) {
         return;

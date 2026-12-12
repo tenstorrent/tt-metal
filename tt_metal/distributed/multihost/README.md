@@ -1,9 +1,22 @@
-# Rank-side teardown: what a rank does when it fails or its job stops
+# Rank shutdown and peer notification
 
-This directory's `DistributedContext` owns how a **rank** leaves a job: leave the MPI call it is in and exit with a
-truthful code, through one place (`teardown`). A rank never signals its peers and never talks to the launcher. Ending the job is
-`tt-run-rank`'s, the wrapper every rank runs in under tt-run or a plain `mpirun ... tt-run-rank -- <cmd>` line
-(tt-metal #65121, `tools/scaleout/README_tt_run_rank.md`).
+A wrapped workload reports failures to its local `tt-run-rank`. The wrappers coordinate across ranks.
+Within each workload process, rank control receives signals, the MPI context interrupts waits or finalizes MPI,
+and MetalContext cleans up local devices.
+
+## Where to follow shutdown
+
+Start with the three registration functions in [metal_context.cpp](../../impl/context/metal_context.cpp).
+Each runs when the resource it protects becomes available.
+
+| Registration | When it runs | Where to follow the callback |
+|---|---|---|
+| `register_rank_signal_handlers` | SIGTERM before `MPI_Init_thread` for a known multi-rank launch. SIGUSR1 once the multi-rank world and wrapper event pipe are available. Python can reattach the receiver after installing its hooks. | The STOP worker and peer-event reader live in [mpi_rank_control.cpp](../../../tools/scaleout/tt_run/mpi_rank_control.cpp). Python’s main-thread hook lives in [distributed.py](../../../ttnn/ttnn/distributed/distributed.py). |
+| `register_mpi_exit_handlers` | After TT-Metal successfully initializes MPI. If the application initialized MPI, it owns finalization. | `handle_mpi_process_exit` handles process exit and `handle_mpi_terminate` handles uncaught C++ exceptions in [mpi_distributed_context.cpp](mpi_distributed_context.cpp). |
+| `register_device_exit_handlers_locked` | Once, on first MetalContext creation. An MPI-only rank can run without creating one. | `destroy_contexts_at_exit` closes remaining local meshes on a stopping rank and destroys its contexts. The simulator exit guard runs before this cleanup and simulator termination runs after it. See [metal_context.cpp](../../impl/context/metal_context.cpp). |
+
+Receiving SIGTERM and running process-exit callbacks are separate events. A cooperative owner can unwind and
+close its mesh. If native code must exit immediately, `rank_process::teardown` uses `_exit`, which skips exit callbacks.
 
 Target stack: Open MPI 5.0.7 (ULFM build), PRRTE 3.0.8, PMIx 5.0.5.
 
@@ -16,33 +29,30 @@ exits. With `mpirun -np 1`, the launcher manages cleanup.
 
 ## Who ends the job
 
-Every stop is SIGTERM to every rank on every host through PRRTE job control (PMIx `PMIX_JOB_CTRL_SIGNAL`): each host's
-daemon signals its own ranks, the job is not aborted and no SIGKILL clock starts. It is sent by:
+A job-wide STOP uses PRRTE job control to send SIGTERM across hosts.
 
-| Who | When |
+| Who requests STOP | When |
 |---|---|
-| tt-run | Ctrl-C or SIGTERM at tt-run, `--job-timeout`, or `--launch-timeout` (a rank never starts its program or gets stuck inside TT-Metal's `MPI_Init_thread`) |
-| `tt-run-rank`, the rank's wrapper | its rank failed (wrote `failed <code> <reason>` on the pipe, or exited non-zero without a stop having reached it) or died (SIGKILL, segfault) |
+| `tt-run` | Ctrl-C or SIGTERM at the launcher, a job timeout, or a launch timeout. |
+| `tt-run-rank` | A workload explicitly requests STOP, or a peer failure notification cannot be delivered or handled. A peer failure that survivors handle can leave the job running. |
 
 The wrappers of the failed and the stopped ranks hold their exits until every rank has exited, so the launcher never
 kills a rank that is still closing. A rank still running `--stop-grace` seconds (120) after the stop is killed by its
-wrapper. Under tt-run a second Ctrl-C forces the job at once.
+wrapper. Under tt-run a second Ctrl-C forces the job at once. The wrapper also reaps orphaned workers after its workload exits. [Wrapper lifecycle](../../../tools/scaleout/README_tt_run_rank.md)
 
 ## Rank teardown and peer notification
 
 In-tree Metal workloads include [`"tt_run/mpi_rank_control.hpp"`](../../../tools/scaleout/tt_run/mpi_rank_control.hpp)
 for failure reports and STOP and NOTIFY delivery. Application code can catch `PeerExitError` through the public
 `<tt-metalium/mesh/multihost/distributed_context.hpp>` header.
-[Rank control](../../../tools/scaleout/tt_run/mpi_rank_control.cpp) implements both ends of the event pipe
-and records the first local failure.
-The [MPI context](mpi_distributed_context.cpp) chooses between normal finalization and local teardown.
-The [workload exit path](../../../tools/scaleout/tt_run/mpi_rank_control.cpp) also handles uncaught Python rank failures.
-With a wrapper, [tt-run-rank](../../../tools/scaleout/README_tt_run_rank.md) reaps orphaned workers after the workload exits.
+Each surviving rank’s [wrapper](../../../tools/scaleout/src/tt_run_rank.cpp) writes the peer’s exit record to
+its local workload’s event pipe before signaling it. The [rank receiver](../../../tools/scaleout/tt_run/mpi_rank_control.cpp)
+reads that record and keeps the first local failure for the exit status. The MPI wait checks whether the failed rank belongs to its communicator.
 
 | Trigger | Workload action | Coordination |
 |---|---|---|
 | SIGTERM from the launcher or directly to a rank | Python's default rank hook raises `SystemExit(143)` on its main thread. A native main-thread barrier or cancellable point-to-point wait can unwind into its caller. A rank without a cooperative owner uses the native exit fallback. | Wrappers distribute the stop and hold their exits while peers finish, subject to the stop grace. An interrupted rank can exit independently of a missing peer. |
-| Wrapped rank fails | Its wrapper reports the original rank and status. Each survivor receives the event record and SIGUSR1. An affected barrier or safely cancelled receive raises `PeerExitError`. | The survivors can collectively revoke and shrink. A missing handler, undeliverable event or unhandled peer exit requests job-wide STOP. |
+| Wrapped rank fails | Its wrapper reports the original rank and status. Each survivor with a working event pipe and SIGUSR1 handler receives the notification. An affected barrier or safely cancelled receive raises `PeerExitError`. | The survivors can collectively revoke and shrink. A missing handler, undeliverable event or unhandled peer exit requests job-wide STOP. |
 | Explicit context abort | The initiating rank records its exit code and asks its wrapper for job-wide STOP. | With bare MPI it uses `MPI_Abort` for a multi-rank communicator. |
 
 The workload owns graceful close. In C++, catch the interrupted wait at the boundary that owns the

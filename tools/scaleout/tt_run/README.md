@@ -78,6 +78,8 @@ first installed callback once. Reinstalling the handlers preserves that callback
 
 ## Where changes belong
 
+For registration timing and the callbacks that run inside TT-Metal, see the [rank shutdown guide](../../../tt_metal/distributed/multihost/README.md#where-to-follow-shutdown).
+
 | Responsibility | Location |
 |---|---|
 | Workload operations, checkpoint types, peer-exit cursor, and catchable exception | [Workload interface](mpi_rank_control.hpp) |

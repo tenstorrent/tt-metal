@@ -257,8 +257,8 @@ private:
     // Caller holds the g_instance mutex.
     static ContextId create_default_instance_implicit_locked();
 
-    // Register handlers -- caller already holds the instance lock
-    static void register_handlers_locked();
+    // Caller holds g_instance_mutex.
+    static void register_device_exit_handlers_locked();
 
     // Reinitialize dispatch managers when transitioning dispatch modes (SD<->FD)
     // This updates cached dispatch/compute core allocations to match current dispatch mode
