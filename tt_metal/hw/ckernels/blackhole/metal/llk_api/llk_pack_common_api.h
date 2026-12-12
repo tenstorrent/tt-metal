@@ -13,6 +13,8 @@
 #include "llk_outputs.h"
 #include "llk_pack.h"
 #include "llk_pack_common.h"
+#include "llk_kernel_flags.h"
+#include "llk_pack_block_tile.h"
 #include "llk_copy_kernel.h"
 
 namespace ckernel::packer {
@@ -22,6 +24,12 @@ struct llk_pack_copy_api<1> {
 };
 }  // namespace ckernel::packer
 
+namespace ckernel::packer {
+template <>
+inline constexpr bool pack_size_mode<DST_SYNC_MODE> = LLK_SIZE_MODE;
+template <>
+inline constexpr bool pack_reconfig_nc<0> = !LLK_SIZE_MODE && llk_pack_all_out32(pack_dst_format);
+}  // namespace ckernel::packer
 
 /*************************************************************************
  * LLK PACK COMMON
@@ -69,7 +77,7 @@ inline void llk_pack_hw_configure(std::uint32_t pack_output) {
         StateVal<Operand<Exu::Pack>::NumFaces>(num_faces),
         StateVal<Operand<Exu::Pack>::PartialFace>(partial_face),
         StateDiscard<std::uint32_t>(tile_size)));
-    _llk_pack_hw_configure_<is_fp32_dest_acc_en, PackMode::Default>(
+    _llk_pack_hw_configure_<is_fp32_dest_acc_en, PackMode::Default, LLK_SIZE_MODE>(
         pack_src_format[output_id],
         pack_dst_format[output_id],
         tile_size,
@@ -163,17 +171,10 @@ inline void llk_pack_dest_init([[maybe_unused]] const std::uint32_t pack_output)
     _llk_pack_dest_init_<DST_SYNC_MODE, is_fp32_dest_acc_en>();
 }
 
-/**
- * Reconfigure the packer for a new output operand's data format.
- *
- * Face geometry (face_r_dim, num_faces), tile column dimension and tile size are derived from
- * the new output's CB metadata.
- *
- * @tparam is_fp32_dest_acc_en Enable FP32 accumulation in the destination register.
- * @param  new_output          New output circular buffer / operand index to configure for.
- */
-template <bool is_fp32_dest_acc_en>
-inline void llk_pack_reconfig_data_format(const std::uint32_t new_output) {
+// gate: forwarded to the bodies unread here; the run time dispatch that passes false and reads it comes with the u2d
+// reconfigure wait.
+template <bool is_fp32_dest_acc_en, bool gate, bool inl = false>
+__attribute__((always_inline)) inline void llk_pack_reconfig_data_format_body_inl(const std::uint32_t new_output) {
     const std::uint32_t output_id = get_output_id(new_output);
     const std::uint32_t tile_c_dim = get_output_tile_c_dim(output_id);
     const std::uint32_t num_faces = get_output_num_faces(output_id);
@@ -187,13 +188,53 @@ inline void llk_pack_reconfig_data_format(const std::uint32_t new_output) {
         StateVal<Operand<Exu::Pack>::PartialFace>(false),
         StateDiscard<std::uint32_t>(get_local_cb_interface(output_id).fifo_page_size)));
     LLK_ASSERT_FP32_DEST_ACC_EN_MATCHES(is_fp32_dest_acc_en);
-    _llk_pack_reconfig_data_format_<is_fp32_dest_acc_en>(
-        pack_src_format[output_id],
-        pack_dst_format[output_id],
-        get_local_cb_interface(output_id).fifo_page_size,
-        tile_c_dim,
-        num_faces,
-        false /* partial_face */);
+    _llk_pack_reconfig_data_format_<is_fp32_dest_acc_en, 0, inl, LLK_SIZE_MODE>(
+            pack_src_format[output_id],
+            pack_dst_format[output_id],
+            get_local_cb_interface(output_id).fifo_page_size,
+            tile_c_dim,
+            num_faces,
+            false /* partial_face */);
+}
+
+// A kernel bound by the kernel config buffer (LLK_SIZE_MODE) keeps the body as one out-of-line unit.
+template <bool is_fp32_dest_acc_en, bool gate, bool inl = false>
+inline void llk_pack_reconfig_data_format_body_sized(const std::uint32_t new_output) {
+    llk_pack_reconfig_data_format_body_inl<is_fp32_dest_acc_en, gate, inl>(new_output);
+}
+
+template <bool is_fp32_dest_acc_en, bool gate, bool inl = false>
+__attribute__((always_inline)) inline void llk_pack_reconfig_data_format_body(const std::uint32_t new_output) {
+    if constexpr (LLK_SIZE_MODE) {
+        llk_pack_reconfig_data_format_body_sized<is_fp32_dest_acc_en, gate, inl>(new_output);
+    } else {
+        llk_pack_reconfig_data_format_body_inl<is_fp32_dest_acc_en, gate, inl>(new_output);
+    }
+}
+
+template <bool is_fp32_dest_acc_en>
+inline void llk_pack_reconfig_data_format_sized(const std::uint32_t new_output) {
+    llk_pack_reconfig_data_format_body<is_fp32_dest_acc_en, true>(new_output);
+}
+
+/**
+ * Reconfigure the packer for a new output operand's data format.
+ *
+ * Face geometry (face_r_dim, num_faces), tile column dimension and tile size are derived from
+ * the new output's CB metadata.
+ *
+ * Dispatches to the reconfigure body (the sized one under LLK_SIZE_MODE).
+ *
+ * @tparam is_fp32_dest_acc_en Enable FP32 accumulation in the destination register.
+ * @param  new_output          New output circular buffer / operand index to configure for.
+ */
+template <bool is_fp32_dest_acc_en>
+__attribute__((always_inline)) inline void llk_pack_reconfig_data_format(const std::uint32_t new_output) {
+    if constexpr (LLK_SIZE_MODE) {
+        llk_pack_reconfig_data_format_sized<is_fp32_dest_acc_en>(new_output);
+    } else {
+        llk_pack_reconfig_data_format_body<is_fp32_dest_acc_en, true>(new_output);
+    }
 }
 
 /**
@@ -232,4 +273,9 @@ TT_ALWAYS_INLINE void llk_pack_relu_config(const ckernel::ReluConfig& relu_confi
  *
  * @param enable Non-zero to enable L1 accumulation, zero to disable.
  */
-inline void llk_pack_reconfig_l1_acc(const std::uint32_t enable) { _llk_pack_reconfig_l1_acc_(enable); }
+inline void llk_pack_reconfig_l1_acc(const std::uint32_t enable) {
+    // Not hybrid_routed_expert: its pack thread (Os) is smaller with the flag stores.
+    constexpr bool size =
+        LLK_SIZE_MODE && ::ckernel::llk_configured_cbs(unpack_src_format) < ::ckernel::llk_size_mode_min_cbs;
+    _llk_pack_reconfig_l1_acc_<size>(enable);
+}
