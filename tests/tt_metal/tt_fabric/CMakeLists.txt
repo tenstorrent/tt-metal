@@ -48,6 +48,77 @@ set_target_properties(
             ${PROJECT_BINARY_DIR}/test/tt_metal/tt_fabric
 )
 
+# The fabric visualizer's common code's tests. The code they test is its own libraries, so they link no tt_metal and
+# skip the shared test PCH.
+add_executable(fabric_visualizer_common_unit_tests ${FABRIC_VISUALIZER_COMMON_UNIT_TESTS_SRC})
+
+target_link_libraries(
+    fabric_visualizer_common_unit_tests
+    PRIVATE
+        fabric_visualizer_common
+        gmock_main
+)
+
+set_target_properties(
+    fabric_visualizer_common_unit_tests
+    PROPERTIES
+        RUNTIME_OUTPUT_DIRECTORY
+            ${PROJECT_BINARY_DIR}/test/tt_metal/tt_fabric
+)
+
+add_executable(fabric_manifest_unit_tests ${FABRIC_MANIFEST_UNIT_TESTS_SRC})
+
+target_link_libraries(
+    fabric_manifest_unit_tests
+    PRIVATE
+        fabric_visualizer_common
+        tt_metal
+        test_common_libs
+)
+
+target_include_directories(
+    fabric_manifest_unit_tests
+    PRIVATE
+        ${UMD_HOME}
+        ${PROJECT_SOURCE_DIR}/tests
+        ${PROJECT_SOURCE_DIR}/tt_metal
+)
+
+set_target_properties(
+    fabric_manifest_unit_tests
+    PROPERTIES
+        RUNTIME_OUTPUT_DIRECTORY
+            ${PROJECT_BINARY_DIR}/test/tt_metal/tt_fabric
+)
+
+# The fabric visualizer's device fixtures, in their own binary. They run on whatever cluster the process finds: the
+# visualizer's run script points them at mock clusters, and no hardware CI job runs this binary.
+add_executable(fabric_visualizer_device_tests ${FABRIC_VISUALIZER_DEVICE_TESTS_SRC})
+
+target_link_libraries(
+    fabric_visualizer_device_tests
+    PRIVATE
+        fabric_visualizer_common
+        tt_metal
+        test_common_libs
+)
+
+target_include_directories(
+    fabric_visualizer_device_tests
+    PRIVATE
+        ${UMD_HOME}
+        ${PROJECT_SOURCE_DIR}/tests
+        ${PROJECT_SOURCE_DIR}/tt_metal
+        ${CMAKE_CURRENT_SOURCE_DIR}/common
+)
+
+set_target_properties(
+    fabric_visualizer_device_tests
+    PROPERTIES
+        RUNTIME_OUTPUT_DIRECTORY
+            ${PROJECT_BINARY_DIR}/test/tt_metal/tt_fabric
+)
+
 add_executable(test_physical_discovery ${UNIT_TESTS_PHYSICAL_DISCOVERY_SRC})
 
 target_link_libraries(
@@ -316,6 +387,8 @@ foreach(
     IN
     ITEMS
         fabric_unit_tests
+        fabric_manifest_unit_tests
+        fabric_visualizer_device_tests
         test_physical_discovery
         test_system_health_smoke
         test_fabric_smoke

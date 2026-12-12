@@ -207,3 +207,15 @@
   budget_type: unit
   arch: wormhole_b0
   owner_id: U08RRAU5E15 # Ridvan Song
+
+# The fabric visualizer's device-free unit tests, its fixtures on mock clusters, and the after-run checks.
+- id: fabric-cpu-visualizer
+  name: fabric cpu visualizer tests
+  cmd: ./tests/scripts/run_fabric_visualizer_tests.sh
+  skus:
+    cpu_medium:
+      timeout: 15
+  team: scaleout
+  budget_type: unit
+  arch: wormhole_b0
+  owner_id: U0BRTUH9VE0 # Amogh Rajagopal
