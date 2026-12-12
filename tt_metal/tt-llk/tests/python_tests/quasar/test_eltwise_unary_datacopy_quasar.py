@@ -1,6 +1,8 @@
 # SPDX-FileCopyrightText: © 2025 Tenstorrent AI ULC
 # SPDX-License-Identifier: Apache-2.0
 
+from dataclasses import dataclass
+from pathlib import Path
 from typing import List
 
 import pytest
@@ -48,11 +50,23 @@ from helpers.test_variant_parameters import (
     TEST_FACE_DIMS,
     TILE_COUNT,
     UNPACKER_ENGINE_SEL,
+    TemplateParameter,
     generate_input_dim,
 )
 from helpers.tile_constants import SUPPORTED_TILE_SIZES, is_mx_unsupported_tile_dims
 from helpers.tile_shape import construct_tile_shape
 from helpers.utils import passed_test, result_tensor
+
+
+@dataclass
+class COPY_BLOCK(TemplateParameter):
+    """Math calls the block-shaped datacopy once per block (the production copy_block call shape) instead of once per tile."""
+
+    copy_block: bool = False
+
+    def convert_to_cpp(self) -> str:
+        return f"constexpr bool COPY_BLOCK = {str(self.copy_block).lower()};"
+
 
 # The shared sizes run on the tiles the WH/BH sweep uses (the 1-row tiles would make them 1000+ tiles),
 # once per format and Dest mode: srcA and Half sync are what that sweep exercises.
@@ -218,6 +232,33 @@ DATACOPY_DEST_DEPTH_COMBINATIONS = generate_eltwise_unary_datacopy_combinations(
 )
 
 
+def generate_block_input_dimensions(dest_acc, dest_sync, tile_shape):
+    """Reduced sizes plus the multi-section Dest-depth sizes, so one block and several blocks both run."""
+    reduced = generate_reduced_input_dimensions(dest_acc, dest_sync, tile_shape)
+    return reduced + [
+        dims
+        for dims in generate_dest_depth_input_dimensions(
+            dest_acc, dest_sync, tile_shape
+        )
+        if dims not in reduced
+    ]
+
+
+# Production copy_block is A2D only, so the block node has no B2D ids.
+DATACOPY_BLOCK_COMBINATIONS = [
+    combination
+    for combination in generate_eltwise_unary_datacopy_combinations(
+        [
+            InputOutputFormat(DataFormat.Float16_b, DataFormat.Float16_b),
+            InputOutputFormat(DataFormat.Float16_b, DataFormat.Float32),
+        ],
+        tile_sizes=[(32, 32)],
+        dimensions_fn=generate_block_input_dimensions,
+    )
+    if combination[DATACOPY_FLAT_NAMES.index("data_copy_type")] == DataCopyType.A2D
+]
+
+
 @pytest.mark.quasar
 @parametrize(
     **flat_axes(DATACOPY_FLAT_NAMES, ALL_DATACOPY_COMBINATIONS),
@@ -237,6 +278,7 @@ def test_eltwise_unary_datacopy_quasar(
     *,
     is_perf=False,
     perf_report=None,
+    copy_block=False,
 ):
     tile_shape = construct_tile_shape(tile_dimensions)
 
@@ -285,6 +327,7 @@ def test_eltwise_unary_datacopy_quasar(
                 else UnpackerEngine.UnpA
             ),
             DEST_SYNC(dest_sync),
+            COPY_BLOCK(copy_block),
         ],
         "runtimes": [
             TILE_COUNT(tile_cnt_A),
@@ -317,6 +360,14 @@ def test_eltwise_unary_datacopy_quasar(
         "unpack_to_dest": False,
         "dest_acc": dest_acc,
     }
+
+    # llk_math_unary_datacopy_api.h, which the test source includes, needs llk_io.h and the hw/inc circular buffer
+    # interface (extern, as in production; the tt-llk copy defines a 896 byte array). Only this test gets the roots.
+    hw_root = Path(__file__).resolve().parents[4] / "hw"
+    test_config_kwargs["include_dirs"] = [
+        hw_root / "ckernels" / "quasar" / "metal" / "llk_io",
+        hw_root / "inc",
+    ]
 
     configuration = create_test_or_perf_config(
         is_perf=is_perf,
@@ -413,4 +464,31 @@ def test_eltwise_unary_datacopy_dest_depth_quasar(
         tile_dimensions,
         [PerfRunType.L1_TO_L1],
         1,
+    )
+
+
+@pytest.mark.quasar
+@parametrize(
+    **flat_axes(DATACOPY_FLAT_NAMES, DATACOPY_BLOCK_COMBINATIONS),
+)
+def test_eltwise_unary_datacopy_block_quasar(
+    formats,
+    dest_acc,
+    data_copy_type,
+    input_dimensions,
+    dest_sync,
+    dest_index,
+    tile_dimensions,
+):
+    test_eltwise_unary_datacopy_quasar(
+        formats,
+        dest_acc,
+        data_copy_type,
+        input_dimensions,
+        dest_sync,
+        dest_index,
+        tile_dimensions,
+        [PerfRunType.L1_TO_L1],
+        1,
+        copy_block=True,
     )

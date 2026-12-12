@@ -2774,10 +2774,11 @@ PERF_TEST_SCHEMAS_QSR = {
         },
     },
     "perf_eltwise_unary_datacopy_quasar": {
-        "version": 6,
+        "version": 7,
         "columns": [
             "block_ct_dim",
             "block_rt_dim",
+            "copy_block",
             "data_copy_type",
             "dest_acc",
             "dest_sync",

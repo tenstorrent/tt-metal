@@ -72,6 +72,7 @@ DB_SCHEMA = [
     Column("block_rt_dim", "int64", True, "configuration"),
     Column("broadcast_type", "string", True, "configuration"),
     Column("c_dimm", "int64", True, "configuration"),
+    Column("copy_block", "bool", True, "configuration"),
     Column("data_copy_type", "string", True, "configuration"),
     Column("dest_sync", "string", True, "configuration"),
     Column("dst_index", "int64", True, "configuration"),

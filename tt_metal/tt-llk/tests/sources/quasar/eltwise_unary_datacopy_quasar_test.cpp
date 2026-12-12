@@ -155,6 +155,7 @@ void run_kernel(RUNTIME_PARAMETERS params)
     }
     {
         START_PERF_MEASURE("TILE_LOOP")
+        void datacopy_tiles(RUNTIME_PARAMETERS params, std::uint32_t dst_index, std::uint32_t ntiles); // defined after the pack kernel
         if constexpr (PERF_RUN_TYPE == PerfRunType::PACK_ISOLATE)
         {
         }
@@ -180,9 +181,9 @@ void run_kernel(RUNTIME_PARAMETERS params)
             {
                 for (std::uint32_t block = 0; block < num_blocks; block++)
                 {
-                    for (std::uint32_t i = 0; i < tiles_in_block; ++i)
+                    for (std::uint32_t i = 0; i < (COPY_BLOCK ? 1U : tiles_in_block); ++i)
                     {
-                        _llk_math_eltwise_unary_datacopy_(DST_INDEX + i);
+                        datacopy_tiles(params, DST_INDEX + i, tiles_in_block);
                     }
                 }
             }
@@ -193,9 +194,9 @@ void run_kernel(RUNTIME_PARAMETERS params)
             {
                 for (std::uint32_t block = 0; block < num_blocks; block++)
                 {
-                    for (std::uint32_t i = 0; i < tiles_in_block; ++i)
+                    for (std::uint32_t i = 0; i < (COPY_BLOCK ? 1U : tiles_in_block); ++i)
                     {
-                        _llk_math_eltwise_unary_datacopy_(DST_INDEX + i);
+                        datacopy_tiles(params, DST_INDEX + i, tiles_in_block);
                     }
                     _llk_math_set_dvalid_<p_cleardvalid::FPU, dest_sync>();
                 }
@@ -204,7 +205,6 @@ void run_kernel(RUNTIME_PARAMETERS params)
         PROFILER_SYNC();
     }
 }
-
 #endif
 
 #ifdef LLK_TRISC_PACK
@@ -280,6 +280,53 @@ void run_kernel(RUNTIME_PARAMETERS params)
             }
         }
         PROFILER_SYNC();
+    }
+}
+#endif
+
+#ifdef LLK_TRISC_MATH
+// Operand 0 tables and modes that the metal JIT generates for llk_operands.h, filled from the runtime params.
+constexpr auto DST_SYNC_MODE  = dest_sync;
+constexpr bool DST_ACCUM_MODE = is_fp32_dest_acc_en;
+static std::uint32_t unpack_src_format[1];
+static std::uint32_t unpack_dst_format[1];
+static std::uint8_t unpack_tile_num_faces[1];
+static std::uint8_t unpack_tile_face_r_dim[1];
+static std::uint8_t unpack_narrow_tile[1];
+static std::uint8_t unpack_num_faces_r_dim[1];
+static std::uint8_t unpack_num_faces_c_dim[1];
+
+#pragma GCC diagnostic push
+#pragma GCC diagnostic ignored "-Wunused-variable"
+#include "llk_math_unary_datacopy_api.h"
+#pragma GCC diagnostic pop
+
+// Per-tile route, or with COPY_BLOCK the production llk_math_eltwise_unary_datacopy_block_route.
+__attribute__((always_inline)) inline void datacopy_tiles(RUNTIME_PARAMETERS params, const std::uint32_t dst_index, const std::uint32_t ntiles)
+{
+#if defined(RUNTIME_FORMATS) && !defined(SPEED_OF_LIGHT)
+    const FormatConfig& formats = params.formats;
+#endif
+#ifndef SPEED_OF_LIGHT
+    const std::uint32_t num_faces         = params.num_faces;
+    const std::uint32_t TEST_FACE_R_DIM   = params.TEST_FACE_R_DIM;
+    const std::uint32_t num_faces_r_dim_A = params.num_faces_r_dim_A;
+    const std::uint32_t num_faces_c_dim_A = params.num_faces_c_dim_A;
+#endif
+    if constexpr (COPY_BLOCK)
+    {
+        unpack_src_format[0]      = formats.math;
+        unpack_dst_format[0]      = formats.math;
+        unpack_tile_num_faces[0]  = num_faces;
+        unpack_tile_face_r_dim[0] = TEST_FACE_R_DIM;
+        unpack_narrow_tile[0]     = 0;
+        unpack_num_faces_r_dim[0] = num_faces_r_dim_A;
+        unpack_num_faces_c_dim[0] = num_faces_c_dim_A;
+        llk_math_eltwise_unary_datacopy_block_route<DATA_COPY_TYPE, is_fp32_dest_acc_en>(dst_index, ntiles, 0);
+    }
+    else
+    {
+        _llk_math_eltwise_unary_datacopy_(dst_index);
     }
 }
 #endif
