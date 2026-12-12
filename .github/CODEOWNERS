@@ -33,8 +33,8 @@ setup.py @tenstorrent/metalium-developers-infra @FConstantinos @aliaksei-sala
 .github/llk_sfpu_report/ @nstamatovicTT @fvranicTT
 .github/scripts/utils/cluster_recover.py @sott0n @changh95
 .github/scripts/utils/run-reset-isolation-test.sh @sott0n @changh95
-.github/time_budget.yaml @roseli-TT @tdowdallTT @dpopovTT
-.github/time_budgets/ @roseli-TT @tdowdallTT @dpopovTT
+.github/time_budget.yaml @tenstorrent/metalium-developers-infra
+.github/time_budgets/ @tenstorrent/metalium-developers-infra
 # Agentic research CI: @uaydonat is the backup owner.
 .github/workflows/agentic-research-model-tests.yaml @tenstorrent/metalium-models-maintainers @tchedaTT @tenstorrent/metalium-developers-infra
 .github/workflows/eltwise-accuracy-report-command.yaml @ijankowskiTT @tenstorrent/metalium-developers-eltwise @tenstorrent/metalium-developers-infra
