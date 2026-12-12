@@ -1,0 +1,62 @@
+{
+ "name": "vec_op_fill_bitcast_bf16_d16",
+ "pattern": "eltwise",
+ "seed": 29,
+ "cores": 2,
+ "inputs": [
+  {
+   "shape": [
+    1,
+    2,
+    64,
+    256
+   ],
+   "dtype": "bfloat16",
+   "dist": "activation",
+   "special": {
+    "fraction": 0.004,
+    "values": [
+     "zero",
+     "-zero",
+     "inf",
+     "-inf",
+     "max",
+     "-max",
+     "denorm"
+    ]
+   }
+  }
+ ],
+ "output": {
+  "dtype": "bfloat16"
+ },
+ "common": {
+  "math_fidelity": "HiFi4",
+  "fp32_dest_acc_en": false
+ },
+ "a": {
+  "kernel": "tools/llk2_regen/compare/kernels/compute/vec_op.cpp",
+  "named_compile_args": {
+   "s0": 1069547521,
+   "s1": 0
+  },
+  "defines": {
+   "VEC_FILL_BITCAST": "1"
+  }
+ },
+ "b": {
+  "kernel": "tools/llk2_regen/compare/kernels/compute/vec_op_llk2.cpp",
+  "named_compile_args": {
+   "in0_format": 5,
+   "out_format": 5,
+   "s0": 1069547521,
+   "s1": 0
+  },
+  "defines": {
+   "VEC_FILL_BITCAST": "1",
+   "LLK2_DEST_FP32": "0"
+  }
+ },
+ "golden": "torch.full_like(x0, 1.5000001192092896)",
+ "tolerance_class": "sfpu"
+}

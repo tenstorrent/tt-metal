@@ -1,0 +1,112 @@
+// SPDX-FileCopyrightText: © 2026 Tenstorrent AI ULC
+//
+// SPDX-License-Identifier: Apache-2.0
+
+#pragma once
+
+// The SFPU functions: vec_<function>(acc, scalars...) runs the function on every tile of the Dest tensor acc, in
+// place, and returns acc owned by Sfpu on the thread that drove it. No L1 address is read.
+//
+//   y = vec_square(acc);                                              // x * x
+//   y = vec_mul_scalar(acc, s);                                       // x * s
+//   y = vec_hardtanh<vec_modifiers {.thread = Thread::Pack}>(acc, lo, hi);   // on the pack thread's SFPU
+//   y = vec_add_scalar<vec_modifiers {.region = VecRegion::LeftFaces}>(acc, s);  // tile columns 0..15 only
+//
+// The calls and their scalars (each an FP32 bit pattern, as 1.0's *_tile calls take them):
+//   vec_square(acc)                 1.0 square_tile
+//   vec_fill(acc, v)                1.0 fill_tile (the float's bits), fill_tile_bitcast
+//   vec_hardtanh(acc, lo, hi)       1.0 clamp_tile: min(max(x, lo), hi)
+//   vec_add_scalar(acc, s)          1.0 add_unary_tile
+//   vec_mul_scalar(acc, s)          1.0 mul_unary_tile
+// Their inits (square_tile_init, fill_tile_init, clamp_tile_init, binop_with_scalar_tile_init) have no 2.0 call:
+// every vec_ call configures the SFPU itself.
+//
+// Modifiers (vec_modifiers, resolver/vec_function.h), one struct for every call; what a function does not have is
+// refused at compile time (resolver/vec.h, vec_traits):
+//   .form    Exact (default); Fast / Polynomial for the functions that have them (none of these five)
+//   .region  All (default); LeftFaces: faces 0 and 2, tile columns 0..15 (1.0's VectorMode::C), where a reduce leaves
+//            column 0; LeftFacesEvenColumns: their even columns (for exp's first-column form)
+//   .thread  Thread::Math (default) or Thread::Pack: the thread whose SFPU runs it. The call acquires acc for the
+//            SFPU on that thread (math: STALLWAIT for the FPU; pack: math posts, pack waits), so moving a function
+//            to pack needs no other change. Calls that may overlap in time should name the same thread.
+//
+// acc: a Dest tensor (a ring tensor, a tile of one, or a run-time number of its tile rows, or of the tile columns of
+// one tile row), contiguous, in the kernel's Dest format (Float16_b, or Float32 with LLK2_DEST_FP32).
+
+#include <cstdint>
+
+#include "compute_api/checks.h"
+#include "kernel_settings.h"
+#include "llk_lib/sync.h"
+#include "llk_lib/vec.h"
+#include "resolver/vec.h"
+#include "resolver/work_counts.h"
+#include "tensor/tensor.h"
+
+namespace llk
+{
+
+namespace detail
+{
+
+// The body every vec_ call shares: the function Call names, on the region of every tile of acc, in place.
+template <vec_call Call, const auto& D, class RD, class... Scalars>
+inline __attribute__((always_inline)) auto vec(const Tensor<D, RD>& acc, const Scalars... scalars)
+{
+    constexpr Accepts ok = accepted_parts<vec_op, D, D, Call>;
+    static_assert(ok.storage, "the vec_ calls take a Dest tensor and rewrite it in place");
+    static_assert(ok.tiles, "the vec_ calls take 32x32 tiles. Not ported: other tile sizes");
+    static_assert(ok.layout, "the vec_ calls take a contiguous Dest tensor. Not ported: a window of a wider Dest grid");
+    static_assert(ok.formats, "the vec_ calls take Float16_b or Float32 in Dest. Not ported: FP16 and integer Dest tensors");
+    static_assert(
+        ok.modifiers,
+        "the vec_ calls take a function in a form and on a region it has (resolver/vec.h vec_traits), driven from the "
+        "math or the pack thread");
+    static_assert(ok.dest_mode, "the vec_ calls take the kernel's Dest format: Float32 with LLK2_DEST_FP32, else Float16_b");
+    static_assert(ok.runtime, "the vec_ calls take a run-time size as tile rows, or as the tile columns of one tile row");
+    constexpr const Resolved& r = resolved<vec_op, D, D, Call>;
+
+    llk_lib::acquire<Call.mods.thread, Exu::Sfpu, D>();
+    const auto counts = work_counts<r.work>(acc, acc);
+    llk_lib::vec<Call.mods.thread, r.plan>(counts, acc.address, scalars...);
+    return as_owned<Call.mods.thread, Exu::Sfpu>(acc);
+}
+
+} // namespace detail
+
+// x * x.
+template <vec_modifiers M = vec_modifiers {}, const auto& D, class RD>
+inline auto vec_square(const Tensor<D, RD>& acc)
+{
+    return detail::vec<vec_call {VecFunction::Square, M}>(acc);
+}
+
+// Every datum set to value (FP32 bits).
+template <vec_modifiers M = vec_modifiers {}, const auto& D, class RD>
+inline auto vec_fill(const Tensor<D, RD>& acc, const std::uint32_t value)
+{
+    return detail::vec<vec_call {VecFunction::Fill, M}>(acc, value);
+}
+
+// min(max(x, lo), hi) (FP32 bits).
+template <vec_modifiers M = vec_modifiers {}, const auto& D, class RD>
+inline auto vec_hardtanh(const Tensor<D, RD>& acc, const std::uint32_t lo, const std::uint32_t hi)
+{
+    return detail::vec<vec_call {VecFunction::Hardtanh, M}>(acc, lo, hi);
+}
+
+// x + s (FP32 bits).
+template <vec_modifiers M = vec_modifiers {}, const auto& D, class RD>
+inline auto vec_add_scalar(const Tensor<D, RD>& acc, const std::uint32_t s)
+{
+    return detail::vec<vec_call {VecFunction::AddScalar, M}>(acc, s);
+}
+
+// x * s (FP32 bits).
+template <vec_modifiers M = vec_modifiers {}, const auto& D, class RD>
+inline auto vec_mul_scalar(const Tensor<D, RD>& acc, const std::uint32_t s)
+{
+    return detail::vec<vec_call {VecFunction::MulScalar, M}>(acc, s);
+}
+
+} // namespace llk

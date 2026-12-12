@@ -1,0 +1,84 @@
+// SPDX-FileCopyrightText: © 2026 Tenstorrent AI ULC
+//
+// SPDX-License-Identifier: Apache-2.0
+
+// LLK 1.0 vec-op kernel for the llk2::vec tests (pattern "eltwise", 1 input): each tile of in0 copied into Dest, an
+// SFPU function on it, then packed. Its 2.0 twin is vec_op_llk2.cpp.
+// Defines (one of): VEC_SQUARE (square_tile), VEC_FILL (fill_tile, the float of s0's bits), VEC_FILL_BITCAST
+// (fill_tile_bitcast), VEC_CLAMP (clamp_tile, s0 and s1), VEC_ADD (add_unary_tile), VEC_MUL (mul_unary_tile); each
+// after its *_init. VEC_LEFT_FACES: VectorMode::C (VEC_ADD and VEC_MUL only).
+// Named args: s0, s1 (FP32 bit patterns). Runtime args: [num_blocks, block]; CBs: in0 = c_0, out = c_16.
+
+#include <cstdint>
+
+#include "api/compile_time_args.h"
+#include "api/compute/common.h"
+#include "api/compute/compute_kernel_api.h"
+#include "api/compute/compute_kernel_hw_startup.h"
+#include "api/compute/eltwise_unary/binop_with_scalar.h"
+#include "api/compute/eltwise_unary/clamp.h"
+#include "api/compute/eltwise_unary/fill.h"
+#include "api/compute/pack.h"
+#include "api/compute/reg_api.h"
+#include "api/compute/tile_move_copy.h"
+#include "api/dataflow/dataflow_buffer.h"
+
+#ifdef VEC_LEFT_FACES
+#define VEC_MODE VectorMode::C
+#else
+#define VEC_MODE VectorMode::RC
+#endif
+
+void kernel_main() {
+    const uint32_t num_blocks = get_arg_val<uint32_t>(0);
+    const uint32_t block = get_arg_val<uint32_t>(1);
+    constexpr uint32_t s0 = get_named_compile_time_arg_val("s0");
+    constexpr uint32_t s1 = get_named_compile_time_arg_val("s1");
+
+    constexpr uint32_t cb_in = 0;
+    constexpr uint32_t cb_out = 16;
+    DataflowBuffer in0(cb_in);
+    DataflowBuffer out(cb_out);
+
+    compute_kernel_hw_startup(cb_in, cb_out);
+    copy_init(cb_in);
+#if defined(VEC_SQUARE)
+    square_tile_init();
+#elif defined(VEC_FILL) || defined(VEC_FILL_BITCAST)
+    fill_tile_init();
+#elif defined(VEC_CLAMP)
+    clamp_tile_init();
+#else
+    binop_with_scalar_tile_init();
+#endif
+
+    for (uint32_t blk = 0; blk < num_blocks; ++blk) {
+        in0.wait_front(block);
+        out.reserve_back(block);
+        tile_regs_acquire();
+        for (uint32_t i = 0; i < block; ++i) {
+            copy_tile(cb_in, i, i);
+#if defined(VEC_SQUARE)
+            square_tile(i);
+#elif defined(VEC_FILL)
+            fill_tile(i, __builtin_bit_cast(float, s0));
+#elif defined(VEC_FILL_BITCAST)
+            fill_tile_bitcast(i, s0);
+#elif defined(VEC_CLAMP)
+            clamp_tile(i, s0, s1);
+#elif defined(VEC_ADD)
+            add_unary_tile(i, s0, VEC_MODE);
+#elif defined(VEC_MUL)
+            mul_unary_tile(i, s0, VEC_MODE);
+#endif
+        }
+        tile_regs_commit();
+        tile_regs_wait();
+        for (uint32_t i = 0; i < block; ++i) {
+            pack_tile<true>(i, cb_out, i);
+        }
+        tile_regs_release();
+        out.push_back(block);
+        in0.pop_front(block);
+    }
+}
