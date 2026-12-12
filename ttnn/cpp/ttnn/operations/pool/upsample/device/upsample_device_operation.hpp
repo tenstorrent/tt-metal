@@ -41,7 +41,7 @@ struct UpsampleMultiCoreInterleavedProgramFactory {
 };
 
 // Returns true when an interleaved program can serve another shape with the
-// same channel count. That needs runtime_shapes, a non-empty, unpadded
+// same channel count. That needs runtime_shape, a non-empty, unpadded
 // row-major interleaved input and an interleaved output. Its kernels take the
 // row counts and the output height and width at run time, so only the row width
 // (the page size) and, up to one row per core, the row count shape the program.
@@ -85,6 +85,6 @@ ttnn::Tensor upsample(
     const MemoryConfig& output_mem_config,
     const DeviceComputeKernelConfig& compute_kernel_config,
     const std::optional<ttnn::operations::sliding_window::SlidingWindowConfig>& sliding_window_config = std::nullopt,
-    bool runtime_shapes = false);
+    bool runtime_shape = false);
 
 }  // namespace ttnn::prim
