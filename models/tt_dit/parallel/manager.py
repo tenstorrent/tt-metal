@@ -37,7 +37,7 @@ class CCLManager:
         self._topologies = self._usable(topology)
         self._op_topologies = {}
 
-        # Cache for ping pong buffers: key = (shape_tuple, dim, mesh_axis), value = [buffer1, buffer2]
+        # Cache for ping pong buffers: key = (shape_tuple, dim, mesh_axis, rs topology), value = [buffer1, buffer2]
         self._ping_pong_buffer_cache = {}
         self._ping_pong_buffer_indices = {}
 
@@ -170,7 +170,7 @@ class CCLManager:
         """
         # Create cache key from the parameters
         dim = self.get_dim(dim, shape)
-        cache_key = (tuple(shape), dim, mesh_axis)
+        cache_key = (tuple(shape), dim, mesh_axis, self.get_topology(mesh_axis, CCLOp.REDUCE_SCATTER))
 
         # Create buffers if not cached
         if cache_key not in self._ping_pong_buffer_cache:
@@ -898,6 +898,9 @@ class CCLManager:
     def _usable(self, topology):
         # Per mesh axis, `topology` (None: the fabric's own) if it can run there, else its fallback
         # (Ring -> Linear, Torus -> Mesh): what the ops pick.
+        if topology is None and ttnn.get_fabric_config(self.mesh_device) == ttnn.FabricConfig.DISABLED:
+            # No fabric topology to read: get_fabric_topology throws (control_plane.cpp:3185).
+            return [ttnn.Topology.Linear] * self.mesh_device.shape.dims()
         # TODO: drop the probe once ttnn.get_usable_topology takes a mesh device (follow-up).
         probe = ttnn.allocate_tensor_on_device(ttnn.Shape((32, 32)), ttnn.bfloat16, ttnn.TILE_LAYOUT, self.mesh_device)
         usable = [ttnn.get_usable_topology(probe, topology, axis) for axis in range(self.mesh_device.shape.dims())]

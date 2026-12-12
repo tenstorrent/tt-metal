@@ -2,12 +2,15 @@
 
 # SPDX-License-Identifier: Apache-2.0
 
+from types import SimpleNamespace
+
 import pytest
 import torch
 
 import ttnn
 
 from ...layers.linear import RowParallelLinear
+from ...models.transformers.ltx.transformer_ltx import LTXTransformerBlock
 from ...parallel.manager import CCLManager, CCLOp
 from ...utils import tensor
 from ...utils.check import assert_quality
@@ -51,6 +54,28 @@ def test_fused_addcmul_raises_on_a_linear_axis(expect_error, mesh_axis, reduce_s
         linear.forward_fused_addcmul(["prefix", "suffix"], "a", "b", 0.5)
 
 
+class _FeedForward:
+    def __call__(self, x, **kwargs):
+        return "unfused"
+
+    def forward_fused_addcmul(self, *args, **kwargs):
+        return "fused"
+
+
+@pytest.mark.parametrize(("reduce_scatter", "path"), [(None, "fused"), (Linear, "unfused")], ids=["ring", "linear"])
+def test_block_takes_the_unfused_path_on_a_linear_reduce_scatter(monkeypatch, reduce_scatter, path) -> None:
+    """A block picks fusion from its tensor-parallel axis's reduce-scatter topology, not the global Ring."""
+    block = LTXTransformerBlock.__new__(LTXTransformerBlock)  # no device: the ops are stubs
+    block.ccl_manager = _manager([Ring, Linear])
+    block.ccl_manager.topology = Ring
+    if reduce_scatter is not None:
+        block.ccl_manager.set_topology(CCLOp.REDUCE_SCATTER, reduce_scatter, 0)
+    block.parallel_config = SimpleNamespace(tensor_parallel=SimpleNamespace(mesh_axis=0, factor=1))
+    block.ff_compute_kernel_config = None
+    monkeypatch.setattr(ttnn, "addcmul", lambda a, b, c: b)
+    assert block._modulated_ffn(_FeedForward(), lambda x: x, "x", "shift", "scale", "gate") == path
+
+
 # A Galaxy and its submeshes, each axis longer than one chip. (4, 4) and (2, 4) axis 1 are 4 of the 8 Galaxy columns:
 # no wrap link, so both answer Linear; a 2-chip axis never rings (ccl_common.cpp is_genuine_torus_dim).
 _SUBMESHES = [(4, 8), (4, 4), (4, 2), (2, 8), (2, 4), (2, 2), (1, 8)]
@@ -84,13 +109,20 @@ def test_get_topology_matches_the_ops(mesh_device: ttnn.MeshDevice, submesh_shap
     expected = n * x.bfloat16().float()
     for i, chip in enumerate(ttnn.get_device_tensors(out)):  # row-major over the submesh: slice k on coordinate k
         k = divmod(i, submesh_shape[1])[axis]
-        assert_quality(expected[..., 32 * k : 32 * (k + 1)], ttnn.to_torch(chip).float(), pcc=0.999)
+        assert_quality(expected[..., 32 * k : 32 * (k + 1)], ttnn.to_torch(chip).float(), pcc=0.999, ccc=0.999)
 
 
 @pytest.mark.parametrize("mesh_device", [(4, 8)], indirect=True)
 @pytest.mark.parametrize("device_params", [{"fabric_config": ttnn.FabricConfig.FABRIC_1D}], indirect=True)
 def test_default_topology_is_the_fabric_one(mesh_device: ttnn.MeshDevice) -> None:
     """With no topology the manager takes the fabric's: FABRIC_1D runs Linear, even on the ring-wired 8-chip axis."""
+    manager = CCLManager(mesh_device)
+    assert [manager.get_topology(axis) for axis in (0, 1)] == [Linear, Linear]
+
+
+@pytest.mark.parametrize("mesh_device", [(1, 1), (1, 8)], indirect=True)
+def test_default_topology_without_fabric(mesh_device: ttnn.MeshDevice) -> None:
+    """With fabric off there is no fabric topology to take: every axis runs Linear."""
     manager = CCLManager(mesh_device)
     assert [manager.get_topology(axis) for axis in (0, 1)] == [Linear, Linear]
 
