@@ -219,20 +219,23 @@ inline __attribute__((always_inline)) void face_bf16()
 
 // 1.0's pipeline: each replay of slots 0-4 starts vector i (y = arecip(x) stored to Dest, e = 1 - x*y) and finishes
 // vector i - 1 (t2 from Dest, t2 = t2*e + e, min(t2, 1), z = t2*z + z, store), stepping Dest by one vector.
+// The replays go through hal::replay::run (TTI_REPLAY: Ivan's compiler sees a replay), not platform::issue: issued
+// as an opaque word, Ivan's replay pass recorded them inside a replay of its own (a REPLAY may not be recorded) and
+// the kernel hung on the board (LeftFaces, fp32 Dest).
 template <std::uint32_t Iterations>
 inline __attribute__((always_inline)) void face_fp32()
 {
-    op<TT_OP_REPLAY(0, 4, 0, 0)>();
+    hal::replay::run<hal::replay::BufferRange {0, 4}>();
     op<TT_OP_SFPLOAD(7, 0, ADDR_MOD_6, 0)>();
 #pragma GCC unroll 7
     for (std::uint32_t d = 0; d < Iterations - 1; d++)
     {
-        op<TT_OP_REPLAY(0, 5, 0, 0)>();
+        hal::replay::run<hal::replay::BufferRange {0, 5}>();
     }
     nop();
-    op<TT_OP_REPLAY(1, 1, 0, 0)>();
+    hal::replay::run<hal::replay::BufferRange {1, 1}>();
     nop();
-    op<TT_OP_REPLAY(3, 2, 0, 0)>();
+    hal::replay::run<hal::replay::BufferRange {3, 2}>();
     nop();
     nop();
     nop();
