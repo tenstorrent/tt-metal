@@ -2367,6 +2367,7 @@ PERF_TEST_SCHEMAS = {
         ],
         "aliases": {},
         "test_name_aliases": {"perf_compressed_custom_mm": "perf_compressed_custom_mm"},
+        "column_defaults": {"dest_layout": "CustomMmDestLayout.Dense"},
     },
     "perf_matmul_custom_compressed": {
         "version": 1,

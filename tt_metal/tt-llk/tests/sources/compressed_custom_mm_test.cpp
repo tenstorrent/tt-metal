@@ -186,6 +186,10 @@ void run_kernel(RUNTIME_PARAMETERS params)
 
         // compressed_custom_mm is LoFi-only; init takes no MathFidelity template.
         _llk_math_compressed_custom_mm_init_<false /* transpose */, dest_layout, CUSTOM_MM_CLEAR_SRC>();
+
+        LLK_ASSERT(
+            (custom_mm_fits_dest<DstSync::SyncHalf, dest_layout>(0 /* dst_index */, CT_DIM)),
+            "compressed_custom_mm: CT_DIM output tiles overrun the DEST sync region");
         PROFILER_SYNC();
     }
     {
@@ -250,9 +254,10 @@ void run_kernel(RUNTIME_PARAMETERS params)
         START_PERF_MEASURE("INIT")
         // Partial-tile pack, copied from the silicon-validated matmul_custom_compressed_test.cpp:85-91. The output tile
         // is [in0_face_r_dim, 32]: two faces of in0_face_r_dim x 16, each face still occupying a full 16-row DEST slot.
-        // _llk_pack_custom_mm_init_ sets the DEST tile-to-tile stride to match dest_layout (32 rows Dense, 64 Default).
-        // Without the partial-face config the packer emits full 32x32 tiles, so only the top in0_face_r_dim rows of each
-        // face carry the result and the rest is whatever DEST held.
+        // hw_configure programs the 64-row DEST tile-to-tile stride (Default); _llk_pack_custom_mm_init_ narrows it to
+        // 32 rows for Dense, so it must run after hw_configure. Without the partial-face config the packer emits full
+        // 32x32 tiles, so only the top in0_face_r_dim rows of each face carry the result and the rest is whatever DEST
+        // held.
         _llk_pack_hw_configure_wrapper_<is_fp32_dest_acc_en, PackMode::Default>(
             formats.pack_src, formats.pack_dst, TILE_SIZE_PACK, in0_face_r_dim, TILE_C_DIM, num_faces, true /* partial_face */);
         _llk_pack_init_wrapper_<PackMode::Default, false /* zero_output */>(formats.pack_dst, in0_face_r_dim, TILE_C_DIM, num_faces);
