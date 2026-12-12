@@ -7,11 +7,13 @@ Usage: imported by compare.py / timing.py / case files; `python cmp_inputs.py` r
 
 An input spec is a dict:
   {"shape": [1, 1, 256, 256], "dtype": "bfloat16",
-   "dist": "normal" | "uniform" | "lognormal" | "constant" | "arange" | <preset>,
+   "dist": "normal" | "uniform" | "lognormal" | "constant" | "arange" | "reduce_scaler" | <preset>,
    "params": {...},                      # mean/std, lo/hi, value, ... (defaults below)
    "special": {"fraction": 0.01, "values": ["nan", "inf", "-inf", "zero", "-zero", "denorm", "max", "-max"]}}
 Presets (realistic ranges): activation = normal(0, 1); weight = normal(0, 0.02); positive = uniform(0.1, 4);
 logits = normal(0, 3); small = normal(0, 1e-3); unit = uniform(-1, 1).
+reduce_scaler: tt-metal's reduce scaler tile (prepare_reduce_scaler): row 0 of every 16x16 face = params.value, the
+rest 0 (shape [.., 32k, 32m]).
 dtype names: bfloat16 (= float16_b, bf16), bfloat8_b (= bfp8_b), bfloat4_b (= bfp4_b), float32 (= fp32), plus
 uint32/int32/uint16/uint8 (dist must give integers: randint).
 
@@ -105,11 +107,14 @@ def generate(spec: dict, seed: int, index: int) -> torch.Tensor:
         x = torch.arange(int(torch.tensor(shape).prod())).reshape(shape).float() * float(
             params.get("step", 1.0)
         ) + float(params.get("start", 0.0))
+    elif dist == "reduce_scaler":
+        x = torch.zeros(shape)
+        x[..., ::16, :] = float(params.get("value", 1.0))
     elif dist == "randint":
         x = torch.randint(int(params.get("lo", 0)), int(params.get("hi", 100)), shape, generator=g, dtype=torch.int32)
     else:
         raise ValueError(
-            f"unknown dist {dist!r}; use normal/uniform/lognormal/constant/arange/randint or a preset "
+            f"unknown dist {dist!r}; use normal/uniform/lognormal/constant/arange/reduce_scaler/randint or a preset "
             f"{sorted(PRESETS)}"
         )
     if dtype in ("uint32", "int32", "uint16", "uint8") and x.dtype != torch.int32:
