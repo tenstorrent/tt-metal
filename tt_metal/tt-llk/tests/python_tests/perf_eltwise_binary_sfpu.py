@@ -225,6 +225,7 @@ def test_perf_eltwise_binary_sfpu_float_extended(
     formats,
     dest_acc,
     mathop,
+    vector_mode,
     run_types,
     loop_factor,
     iterations,
@@ -235,6 +236,7 @@ def test_perf_eltwise_binary_sfpu_float_extended(
         formats,
         dest_acc,
         mathop,
+        vector_mode,
         **_perf_kwargs(
             perf_report, run_types, loop_factor, iterations, approx_mode, is_perf
         ),
@@ -454,6 +456,62 @@ def test_perf_eltwise_binary_sfpu_silu_glu(
 
 
 @pytest.mark.perf
+@skip_for_quasar
+@skip_for_wormhole
+@parametrize(
+    **_func.FUSED_GLU_SWEEP,
+    **_PERF_AXES,
+)
+def test_perf_eltwise_binary_sfpu_fused_glu(
+    perf_report,
+    formats,
+    dest_acc,
+    mathop,
+    run_types,
+    loop_factor,
+    iterations,
+    approx_mode,
+    is_perf,
+):
+    _func.test_eltwise_binary_sfpu_fused_glu(
+        formats,
+        dest_acc,
+        mathop,
+        **_perf_kwargs(
+            perf_report, run_types, loop_factor, iterations, approx_mode, is_perf
+        ),
+    )
+
+
+@pytest.mark.perf
+@skip_for_quasar
+@skip_for_wormhole
+@parametrize(
+    **_func.MOE_GATE_SWEEP,
+    **_PERF_AXES,
+)
+def test_perf_eltwise_binary_sfpu_moe_gate(
+    perf_report,
+    formats,
+    dest_acc,
+    mathop,
+    run_types,
+    loop_factor,
+    iterations,
+    approx_mode,
+    is_perf,
+):
+    _func.test_eltwise_binary_sfpu_moe_gate(
+        formats,
+        dest_acc,
+        mathop,
+        **_perf_kwargs(
+            perf_report, run_types, loop_factor, iterations, approx_mode, is_perf
+        ),
+    )
+
+
+@pytest.mark.perf
 @parametrize(
     **_func.INT_SWEEP,
     **_PERF_AXES,
@@ -628,6 +686,32 @@ def test_perf_eltwise_binary_sfpu_bcast(
         formats,
         sfpu_bcast_dim,
         mathop,
+        dest_acc,
+        **_perf_kwargs(
+            perf_report, run_types, loop_factor, iterations, approx_mode, is_perf
+        ),
+    )
+
+
+@pytest.mark.perf
+@parametrize(
+    **_func.NORMALIZE_BCAST_SWEEP,
+    **_PERF_AXES,
+)
+def test_perf_eltwise_binary_sfpu_normalize_bcast(
+    perf_report,
+    formats,
+    sfpu_bcast_normalize,
+    dest_acc,
+    run_types,
+    loop_factor,
+    iterations,
+    approx_mode,
+    is_perf,
+):
+    _func.test_eltwise_binary_sfpu_normalize_bcast(
+        formats,
+        sfpu_bcast_normalize,
         dest_acc,
         **_perf_kwargs(
             perf_report, run_types, loop_factor, iterations, approx_mode, is_perf

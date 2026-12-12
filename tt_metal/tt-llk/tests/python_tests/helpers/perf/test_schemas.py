@@ -385,7 +385,7 @@ PERF_TEST_SCHEMAS = {
         },
     },
     "perf_eltwise_binary_sfpu": {
-        "version": 8,
+        "version": 9,
         "columns": [
             "approx_mode",
             "block_ct_dim",
@@ -417,13 +417,21 @@ PERF_TEST_SCHEMAS = {
             "output_num_blocks",
             "output_num_tiles_in_block",
             "sfpu_bcast_dim",
+            "sfpu_bcast_normalize",
             "sign_magnitude",
             "tile_cnt",
             "unpack_to_dest",
+            "vector_mode",
             "zero_point_bits",
         ],
         "aliases": {"formats.sfpu_math": "formats.sfpu_src"},
         "test_name_aliases": {"perf_eltwise_binary_sfpu": "perf_eltwise_binary_sfpu"},
+        # A baseline without these columns ran VectorMode.RC and the plain bcast, so the perf
+        # gate matches it there.
+        "column_defaults": {
+            "sfpu_bcast_normalize": "None",
+            "vector_mode": "VectorMode.RC",
+        },
     },
     "perf_eltwise_mul_scalar_block": {
         "version": 1,
