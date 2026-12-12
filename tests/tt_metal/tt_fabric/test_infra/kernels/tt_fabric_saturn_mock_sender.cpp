@@ -7,12 +7,16 @@
 //
 // Sender of a saturn_mock sender core: sends the core's traffic configs (tt_fabric_saturn_mock_common.hpp)
 // round-robin, one packet per config per turn, to the module's Saturn router. Payloads come from the producer's DFB
-// entries, in the same order. The config's route (kCfgRouteKind) picks the API surface (all of them publish through
-// SaturnWorkerSender::publish(), the one Saturn publish path): AllToAll configs go through the header-less a2a API
-// (tt_metal/fabric/hw/inc/a2a/api.h), each packet one fabric_multicast_noc_* call to the config's peers; 1D configs
-// through the linear API (hops along a direction, from a SaturnWorkerSender whose direction is the route's); 2D
-// configs through the mesh API (a chip id, or one multicast per branch). A payload call returns once the router has
-// read the entry, which is then popped.
+// entries, in the same order. Compile arg use_a2a picks which API surface the kernel calls (all of them publish
+// through SaturnWorkerSender::publish(), the one Saturn publish path; they differ only in who owns the transaction id):
+//   1  the config's route (kCfgRouteKind): AllToAll configs through the header-less a2a API
+//      (tt_metal/fabric/hw/inc/a2a/api.h), each packet one fabric_multicast_noc_* call to the config's peers; 1D
+//      configs through the linear API (hops along a direction, from a SaturnWorkerSender whose direction is the
+//      route's); 2D configs through the mesh API (a chip id, or one multicast per branch). A payload call returns
+//      once the router has read the entry, which is then popped.
+//   0  the Fabric worker API (fabric_pull.hpp, AllToAll peer masks) on FabricDataflowBuffer entries: each request
+//      carries its entry's transaction id, and the kernel waits for the router's credits for every source read
+//      (FabricDataflowBuffer::finish).
 // Then it sets its local done word; the host polls the done words and only then raises the router teardown (workers
 // never tear the router down).
 //
@@ -27,9 +31,10 @@
 #include <cstdint>
 
 #include "api/dataflow/dataflow_api.h"
-#include "api/dataflow/dataflow_buffer.h"
+#include "api/dataflow/fabric_dataflow_buffer.h"
 #include "experimental/kernel_args.h"
 #include "tt_metal/fabric/hw/inc/a2a/api.h"
+#include "tt_metal/fabric/hw/inc/fabric_pull.hpp"
 #include "tt_metal/fabric/hw/inc/linear/api.h"
 #include "tt_metal/fabric/hw/inc/mesh/api.h"
 #include "tt_metal/fabric/hw/inc/saturn/saturn_worker_sender.hpp"
@@ -39,6 +44,8 @@ using namespace tt::tt_fabric::fabric_tests;
 using namespace tt::tt_fabric::fabric_tests::saturn_mock;
 
 constexpr uint32_t kMaxConfigs = get_arg(args::max_configs);
+constexpr bool kUseA2a = get_arg(args::use_a2a) != 0;
+constexpr auto kTopology = tt::tt_fabric::Topology::AllToAll;
 
 namespace {
 volatile uint32_t* uncached(uint32_t l1_addr) {
@@ -112,8 +119,8 @@ tt::tt_fabric::NocUnicastScatterCommandHeader scatter_command(volatile uint32_t*
     return tt::tt_fabric::NocUnicastScatterCommandHeader(dst, sizes, static_cast<uint8_t>(chunks));
 }
 
-// One packet through the a2a API to the config's peers (never this core's own node: the configs' peer masks exclude
-// it).
+// One packet through the a2a API to the config's peers (never this core's own node: the configs' peer masks exclude it,
+// as they do for the Fabric API).
 template <typename PayloadDfb>
 void send_a2a(PayloadDfb& payload, volatile uint32_t* cfg, uint32_t seed, uint64_t slot, uint64_t sem, uint32_t bytes) {
     namespace a2a = tt::tt_fabric::a2a::experimental;
@@ -279,21 +286,70 @@ void kernel_main() {
     const uint32_t num_configs = table[kHdrNumConfigs];
     volatile uint32_t* cfgs = table + kHdrWords;
 
-    DataflowBuffer payload(dfb::payload);
-    PacketHeaderPool::reset();
-    volatile PACKET_HEADER_TYPE* header = PacketHeaderPool::allocate_header();
-    send_round_robin(
-        cfgs,
-        num_configs,
-        abort,
-        aborted,
-        [&](volatile uint32_t* cfg, uint32_t seed, uint64_t slot, uint64_t sem, uint32_t bytes) {
-            if (cfg[kCfgRouteKind] == kRouteA2a) {
-                send_a2a(payload, cfg, seed, slot, sem, bytes);
-            } else {
-                send_routed(payload, header, cfg, seed, slot, sem, bytes);
-            }
-        });
+    if constexpr (kUseA2a) {
+        DataflowBuffer payload(dfb::payload);
+        PacketHeaderPool::reset();
+        volatile PACKET_HEADER_TYPE* header = PacketHeaderPool::allocate_header();
+        send_round_robin(
+            cfgs,
+            num_configs,
+            abort,
+            aborted,
+            [&](volatile uint32_t* cfg, uint32_t seed, uint64_t slot, uint64_t sem, uint32_t bytes) {
+                if (cfg[kCfgRouteKind] == kRouteA2a) {
+                    send_a2a(payload, cfg, seed, slot, sem, bytes);
+                } else {
+                    send_routed(payload, header, cfg, seed, slot, sem, bytes);
+                }
+            });
+    } else {
+        using RequestSet = tt::tt_fabric::
+            FabricPullRequestSet<FabricPacketHeader<kTopology>, tt::tt_fabric::fabric_max_routes<kTopology>>;
+        Scratchpad<volatile RequestSet> requests(scratch::fabric_requests);
+        auto* request = &*requests.local_mem();
+        FabricDataflowBuffer payload(dfb::payload);
+        Fabric fabric;
+        send_round_robin(
+            cfgs,
+            num_configs,
+            abort,
+            aborted,
+            [&](volatile uint32_t* cfg, uint32_t seed, uint64_t slot, uint64_t sem, uint32_t bytes) {
+                FabricMcastRouteArgs<kTopology> route{};
+                route.routes[0].peer_mask = cfg[kCfgPeerMask];
+                route.routes[0].self_node = static_cast<uint8_t>(cfg[kCfgSelfNode]);
+                route.num_routes = 1;
+                route.include_self = false;
+                switch (cfg[kCfgOp]) {
+                    case kOpWrite:
+                        fabric.set_async_write_multicast_state<kTopology>(request, route);
+                        fabric.async_write_multicast_with_state(request, payload, slot, bytes);
+                        break;
+                    case kOpInline:
+                        fabric.set_inline_write_multicast_state<kTopology>(request, route);
+                        fabric.inline_write_multicast_with_state(request, slot, seed);
+                        break;
+                    case kOpAtomic:
+                        fabric.set_atomic_inc_multicast_state<kTopology>(request, route);
+                        fabric.atomic_inc_multicast_with_state(request, sem, cfg[kCfgAtomicInc], /*flush=*/true);
+                        break;
+                    case kOpFused:
+                        fabric.set_fused_write_atomic_multicast_state<kTopology>(request, route);
+                        fabric.fused_write_atomic_multicast_with_state(
+                            request, payload, slot, bytes, sem, cfg[kCfgAtomicInc]);
+                        break;
+                    case kOpScatter: {
+                        const auto scatter = scatter_command(cfg, slot);
+                        fabric.set_scatter_write_multicast_state<kTopology>(request, route);
+                        fabric.scatter_write_multicast_with_state(
+                            request, payload, scatter.noc_address, scatter.chunk_size, scatter.chunk_count, bytes);
+                        break;
+                    }
+                    default: ASSERT(false);
+                }
+            });
+        payload.finish();  // returns once the router has credited every peer's source read
+    }
 
     // Flow control: every receiver has returned a credit for every packet (the infra sender's close condition).
     for (uint32_t c = 0; c < num_configs; c++) {

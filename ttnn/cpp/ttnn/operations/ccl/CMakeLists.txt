@@ -118,6 +118,9 @@ target_sources(
 )
 
 target_include_directories(ttnn_op_ccl PRIVATE ${FixmeOpIncDirs})
+# pull_all_gather builds its AllToAll program with the Saturn router builder (tt_metal/fabric/saturn/), a host-only
+# mock-module builder that has no public tt-metalium API yet.
+target_include_directories(ttnn_op_ccl PRIVATE ${PROJECT_SOURCE_DIR})
 target_link_libraries(ttnn_op_ccl PUBLIC TTNN::Core PRIVATE TT::Metalium)
 
 install(
