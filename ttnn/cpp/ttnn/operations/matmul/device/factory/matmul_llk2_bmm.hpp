@@ -188,10 +188,13 @@ inline const char* variant_id(
             v.args != args) {
             continue;
         }
+        // A mismatch on any field moves on to the next row (rows may share every other field).
+        bool formats_match = true;
         for (const auto f : formats) {
-            if (f != v.format) {
-                return nullptr;
-            }
+            formats_match = formats_match && f == v.format;
+        }
+        if (!formats_match) {
+            continue;
         }
         return v.id;
     }

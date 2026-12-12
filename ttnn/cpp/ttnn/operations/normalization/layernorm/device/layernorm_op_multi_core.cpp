@@ -293,10 +293,13 @@ const char* llk2_layernorm_variant_id(
             formats.emplace_back(IN_RM, bf16);
             formats.emplace_back(OUT_RM, bf16);
         }
+        // A mismatch on any field moves on to the next row (rows may share every other field).
+        bool formats_match = true;
         for (const auto& [dfb, f] : formats) {
-            if (dfb_data_format(spec, dfb) != f) {
-                return nullptr;
-            }
+            formats_match = formats_match && dfb_data_format(spec, dfb) == f;
+        }
+        if (!formats_match) {
+            continue;
         }
         return v.id;
     }

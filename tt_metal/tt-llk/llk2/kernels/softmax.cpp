@@ -93,6 +93,19 @@ inline void fold(const Src& src, const std::uint32_t start, const D& d, const Ac
     const auto w = llk::copy(llk::cols<N>(src, start), llk::cols<N>(d, 1));
     if constexpr (Sum)
     {
+#ifdef LLK2_TEST_FOLD_ORDER
+        // Test-only negative control (compare cases negk_*): the group's tiles summed in reverse order, a rounding-level
+        // change that only a bit-exact verdict catches. Never defined in a real build.
+        if constexpr (N > 2)
+        {
+            llk::vec_add(acc, llk::tile(w, 2));
+        }
+        if constexpr (N > 1)
+        {
+            llk::vec_add(acc, llk::tile(w, 1));
+        }
+        llk::vec_add(acc, llk::tile(w, 0));
+#else
         llk::vec_add(acc, llk::tile(w, 0));
         if constexpr (N > 1)
         {
@@ -102,6 +115,7 @@ inline void fold(const Src& src, const std::uint32_t start, const D& d, const Ac
         {
             llk::vec_add(acc, llk::tile(w, 2));
         }
+#endif
     }
     else
     {

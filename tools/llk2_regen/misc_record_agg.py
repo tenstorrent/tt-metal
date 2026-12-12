@@ -14,7 +14,7 @@ agg = {}
 for f in sorted(glob.glob(os.path.join(out, "*.json"))):
     r = json.load(open(f))
     name = r.get("name") or ""
-    if name.startswith("neg_"):
+    if name.startswith(("neg_", "negk_")):
         continue
     items = [(r.get("meta") or {}).get("kernel")]
     for k in glob.glob(os.path.join(out, "trace_" + name, "kernels-*.jsonl")):

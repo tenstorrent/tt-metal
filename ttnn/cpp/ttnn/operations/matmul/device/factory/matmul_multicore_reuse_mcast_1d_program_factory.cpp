@@ -86,7 +86,8 @@ static void reserve_multicast_tail(
     const CoreRangeSet& idle_cores,
     const DFBSpecName& dfb,
     const DataMovementHardwareConfig& dm_config,
-    const tt::tt_metal::experimental::llk2::Switch& llk2) {
+    const tt::tt_metal::experimental::llk2::Switch& llk2,
+    tt::ARCH arch) {
     if (idle_cores.num_cores() == 0) {
         return;
     }
@@ -101,7 +102,7 @@ static void reserve_multicast_tail(
     });
     kernels.push_back(KernelSpec{
         .unique_id = consumer,
-        .source = llk2.use_llk2(kLlk2McastTailId)
+        .source = arch == tt::ARCH::BLACKHOLE && llk2.use_llk2(kLlk2McastTailId)
                       ? kLlk2McastTailKernel
                       : "ttnn/cpp/ttnn/operations/matmul/device/kernels/compute/mcast_tail_reservation.cpp",
         .dfb_bindings = {DFBBinding{
@@ -4439,7 +4440,13 @@ static ttnn::device_operation::ProgramArtifacts create_program_mcast_in0_artifac
     }
 
     reserve_multicast_tail(
-        kernels, work_units, mcast_storage_cores.subtract(all_cores), IN0_DFB, in0_sender_hw_config, llk2);
+        kernels,
+        work_units,
+        mcast_storage_cores.subtract(all_cores),
+        IN0_DFB,
+        in0_sender_hw_config,
+        llk2,
+        device.arch());
 
     ////////////////////////////////////////////////////////////////////////////
     //                      Tensor parameters
@@ -6303,7 +6310,13 @@ static ttnn::device_operation::ProgramArtifacts create_program_mcast_in1_artifac
     }
 
     reserve_multicast_tail(
-        kernels, work_units, mcast_storage_cores.subtract(all_cores), IN1_DFB, in1_writer_hw_config, llk2);
+        kernels,
+        work_units,
+        mcast_storage_cores.subtract(all_cores),
+        IN1_DFB,
+        in1_writer_hw_config,
+        llk2,
+        device.arch());
 
     ////////////////////////////////////////////////////////////////////////////
     //                      Tensor parameters

@@ -11,7 +11,7 @@ commit, out, only = args[0], args[1], set(args[2:])
 for f in sorted(glob.glob(os.path.join(out, "*.json"))):
     r = json.load(open(f))
     name = r.get("name") or ""
-    if name.startswith("neg_") or (only and name not in only):
+    if name.startswith(("neg_", "negk_")) or (only and name not in only):
         continue
     item = (r.get("meta") or {}).get("kernel")
     if not item:

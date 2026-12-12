@@ -287,7 +287,12 @@ void kernel_main()
         // ex2pe = 1 / sqrt(ex2 + eps).
         {
             auto e = llk::wait_front<ex2_tile>(ex2);
+#ifdef LLK2_TEST_DROP_EPS
+            // Test-only negative control (compare cases negk_*): eps not added. Never defined in a real build.
+            auto s = llk::copy(e, llk::reserve_back<TileRing>());
+#else
             auto s = llk::add<plain>(e, eps, llk::reserve_back<TileRing>());
+#endif
             llk::release(e);
             auto r = llk::vec_rsqrt<rsqrt_mods>(s);
             auto o = llk::reserve_back<ex2pe_tile>(ex2pe);

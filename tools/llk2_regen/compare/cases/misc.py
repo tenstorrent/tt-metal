@@ -105,10 +105,16 @@ LN = {
 }
 
 
-def _ln(device, seed, id8, shape, neg=False):
+SPECIALS = ["nan", "inf", "-inf", "-zero", "denorm"]
+
+
+def _ln(device, seed, id8, shape, neg=False, std=1.5, mean=0.3, special=None):
     row_major, cfg, silu, _, _ = LN[id8]
     c = shape[-1]
-    x = generate({"shape": shape, "dist": "normal", "params": {"mean": 0.3, "std": 1.5}}, seed, 0)
+    xs = {"shape": shape, "dist": "normal", "params": {"mean": mean, "std": std}}
+    if special:
+        xs["special"] = special
+    x = generate(xs, seed, 0)
     w = generate({"shape": [1, c], "dist": "normal", "params": {"mean": 1.0, "std": 0.2}}, seed, 1)
     layout = ttnn.ROW_MAJOR_LAYOUT if row_major else ttnn.TILE_LAYOUT
     xd = _to_dev(x, device, ttnn.bfloat16, layout)
@@ -133,6 +139,8 @@ def _ln(device, seed, id8, shape, neg=False):
             "layout": "ROW_MAJOR" if row_major else "TILE",
             "config": cfg,
             "silu": silu,
+            "x_mean_std": [mean, std],
+            "special": special,
             "neg_env": NEG_ENV if neg else None,
         },
     )
@@ -143,9 +151,12 @@ def _ln(device, seed, id8, shape, neg=False):
 LN_LARGE = {"148d2b7e": ([[1, 512, 4096]], [1, 32, 4096])}
 
 
-def _ln_large(device, seed, id8, shape, neg=False):
+def _ln_large(device, seed, id8, shape, neg=False, std=2.0, special=None):
     c = shape[-1]
-    x = generate({"shape": shape, "dist": "normal", "params": {"mean": 0.0, "std": 2.0}}, seed, 0)
+    xs = {"shape": shape, "dist": "normal", "params": {"mean": 0.0, "std": std}}
+    if special:
+        xs["special"] = special
+    x = generate(xs, seed, 0)
     w = generate({"shape": [1, c], "dist": "normal", "params": {"mean": 1.0, "std": 0.2}}, seed, 1)
     xd = _to_dev(x, device, ttnn.float32, ttnn.TILE_LAYOUT)
     wd = _to_dev(w, device, ttnn.bfloat16, ttnn.TILE_LAYOUT)
@@ -164,6 +175,8 @@ def _ln_large(device, seed, id8, shape, neg=False):
             "op": "LayerNormDeviceOperation",
             "kernel": f"k:layer_norm_layernorm_large_tensor_{id8}",
             "shapes": [shape, [1, c]],
+            "x_std": std,
+            "special": special,
             "neg_env": NEG_ENV if neg else None,
         },
     )
@@ -203,17 +216,20 @@ UN = {
 }
 
 
-def _un(device, seed, id8, shape, neg=False):
+def _un(device, seed, id8, shape, neg=False, special=None, fill=0.0):
     op, _, _ = UN[id8]
     if op == "fill":
         x = generate({"shape": shape, "dist": "activation"}, seed, 0)
         xd = _to_dev(x, device, ttnn.bfloat16, ttnn.ROW_MAJOR_LAYOUT)
 
         def launch():
-            return ttnn.fill(xd, 0.75 if (neg and _neg()) else 0.0)
+            return ttnn.fill(xd, 0.75 if (neg and _neg()) else fill)
 
     elif op == "clamp":
-        x = generate({"shape": shape, "dist": "normal", "params": {"std": 1.2}}, seed, 0)
+        xs = {"shape": shape, "dist": "normal", "params": {"std": 1.2}}
+        if special:
+            xs["special"] = special
+        x = generate(xs, seed, 0)
         xd = _to_dev(x, device, ttnn.bfloat16, ttnn.TILE_LAYOUT)
 
         def launch():
@@ -227,6 +243,8 @@ def _un(device, seed, id8, shape, neg=False):
         }
         spec = dict(dist.get(op, dist["sin"]))
         spec["shape"] = shape
+        if special:
+            spec["special"] = special
         x = generate(spec, seed, 0)
         xd = _to_dev(x, device, ttnn.float32, ttnn.TILE_LAYOUT)
         xd_neg = _to_dev(x * 1.01, device, ttnn.float32, ttnn.TILE_LAYOUT) if neg else None
@@ -242,6 +260,8 @@ def _un(device, seed, id8, shape, neg=False):
             "kernel": f"k:unary_eltwise_sfpu_metal2_{id8}",
             "unary": op,
             "shapes": [shape],
+            "special": special,
+            "fill": fill if op == "fill" else None,
             "neg_env": NEG_ENV if neg else None,
         },
     )
@@ -287,9 +307,12 @@ def _lerp(device, seed, id8, shape, neg=False, w=5.0, special=None):
 SM = {"e91694fd": ([[1, 32, 512, 512]], [1, 1, 64, 512])}
 
 
-def _sm(device, seed, id8, shape, neg=False):
+def _sm(device, seed, id8, shape, neg=False, special=None):
     # Attention scores plus the relative position bias, typecast to Float32 (model_t5.py).
-    x = generate({"shape": shape, "dist": "normal", "params": {"mean": 0.0, "std": 4.0}}, seed, 0)
+    xs = {"shape": shape, "dist": "normal", "params": {"mean": 0.0, "std": 4.0}}
+    if special:
+        xs["special"] = special
+    x = generate(xs, seed, 0)
     xd = _to_dev(x, device, ttnn.float32, ttnn.TILE_LAYOUT)
     xd_neg = _to_dev(x * 1.01, device, ttnn.float32, ttnn.TILE_LAYOUT) if neg else None
     ckc = _ckc(fidelity="HiFi4", fp32=True, l1_acc=False, approx=False)
@@ -303,6 +326,7 @@ def _sm(device, seed, id8, shape, neg=False):
             "op": "SoftmaxDeviceOperation",
             "kernel": f"k:softmax_softmax_{id8}",
             "shapes": [shape],
+            "special": special,
             "neg_env": NEG_ENV if neg else None,
         },
     )
@@ -574,6 +598,87 @@ _register(
     lambda d, seed: _mm_te(d, seed, "5c494407", *MM_TE["5c494407"][2], neg=True),
     _MMK + "5c494407",
     MM_TE["5c494407"][2][0],
+    False,
+)
+
+
+# ---------------------------------------------------------------------------------------------------------------------
+# Review follow-up cases (reduced shapes, ttsim): eps made observable, special values, a nonzero fill, and kernel-side
+# negative controls. "negk_*" cases build B's 2.0 kernel with a test-only define (misc_kernel_run.sh appends it to
+# SFPI_EXTRA_FLAGS on B, in a fresh JIT cache) that changes its arithmetic; they must not be bit-exact.
+# ---------------------------------------------------------------------------------------------------------------------
+
+_SPECIAL = {"fraction": 0.002, "values": SPECIALS}
+# Low-variance rows: |x| ~ 1e-6 makes mean(x^2) ~ 1e-12 ~ eps (layernorm.cpp cases use eps 1e-12); for the
+# large-tensor kernel |x| ~ 1e-3 against eps 1e-6. A skipped or misread eps add changes the result by ~30%.
+for _id in ("9ccc0c3e", "823e49aa", "f576afb0", "c23a3819"):
+    _register(
+        f"ln_{_id}_loweps",
+        (lambda i: lambda d, seed: _ln(d, seed, i, LN[i][4], std=1e-6, mean=0.0))(_id),
+        f"layer_norm_layernorm_{_id}",
+        LN[_id][4],
+        False,
+    )
+    _register(
+        f"ln_{_id}_specials",
+        (lambda i: lambda d, seed: _ln(d, seed, i, LN[i][4], special=_SPECIAL))(_id),
+        f"layer_norm_layernorm_{_id}",
+        LN[_id][4],
+        False,
+    )
+_register(
+    "ln_148d2b7e_loweps",
+    lambda d, seed: _ln_large(d, seed, "148d2b7e", LN_LARGE["148d2b7e"][1], std=1e-3),
+    "layer_norm_layernorm_large_tensor_148d2b7e",
+    LN_LARGE["148d2b7e"][1],
+    False,
+)
+_register(
+    "ln_148d2b7e_specials",
+    lambda d, seed: _ln_large(d, seed, "148d2b7e", LN_LARGE["148d2b7e"][1], special=_SPECIAL),
+    "layer_norm_layernorm_large_tensor_148d2b7e",
+    LN_LARGE["148d2b7e"][1],
+    False,
+)
+for _id in ("c41854d2", "bafbef7c", "b5d241b3", "8f512b2b"):
+    _register(
+        f"un_{_id}_specials",
+        (lambda i: lambda d, seed: _un(d, seed, i, UN[i][2], special={"fraction": 0.05, "values": SPECIALS}))(_id),
+        f"unary_eltwise_sfpu_metal2_{_id}",
+        UN[_id][2],
+        False,
+    )
+_register(
+    "un_2b28b85e_fillneg",
+    lambda d, seed: _un(d, seed, "2b28b85e", UN["2b28b85e"][2], fill=-0.75),
+    "unary_eltwise_sfpu_metal2_2b28b85e",
+    UN["2b28b85e"][2],
+    False,
+)
+# Rows with -inf and +inf (and NaN, -0, denormals) among the scores.
+_register(
+    "sm_e91694fd_specials",
+    lambda d, seed: _sm(d, seed, "e91694fd", SM["e91694fd"][1], special=_SPECIAL),
+    "softmax_softmax_e91694fd",
+    SM["e91694fd"][1],
+    False,
+)
+# Kernel-side negative controls: B = 2.0 built with LLK2_TEST_DROP_EPS (layernorm.cpp: eps not added; seen only by the
+# low-variance case) and LLK2_TEST_FOLD_ORDER (softmax.cpp: the row sum's tile groups folded in reverse; a rounding-
+# level change inside every tolerance, caught by the bit-exact verdict).
+NEGK_DEFINES = {"negk_ln_eps": "LLK2_TEST_DROP_EPS", "negk_sm_fold": "LLK2_TEST_FOLD_ORDER"}
+_register(
+    "negk_ln_eps",
+    lambda d, seed: _ln(d, seed, "823e49aa", LN["823e49aa"][4], std=1e-6, mean=0.0),
+    "layer_norm_layernorm_823e49aa",
+    LN["823e49aa"][4],
+    False,
+)
+_register(
+    "negk_sm_fold",
+    lambda d, seed: _sm(d, seed, "e91694fd", SM["e91694fd"][1]),
+    "softmax_softmax_e91694fd",
+    SM["e91694fd"][1],
     False,
 )
 

@@ -178,7 +178,7 @@ const Llk2UnaryVariant* llk2_unary_variant(
         }
         const tt::DataFormat f = v.fp32 ? tt::DataFormat::Float32 : tt::DataFormat::Float16_b;
         if (fp32_dest_acc_en != v.fp32 || input_unpack_to_dest != v.fp32 || in_format != f || out_format != f) {
-            return nullptr;
+            continue;  // a mismatch on any field moves on to the next row
         }
         return &v;
     }
