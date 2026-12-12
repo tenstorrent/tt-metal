@@ -121,7 +121,7 @@ ttsl::hash::hash_t TilizeWithValPaddingDeviceOperation::compute_program_hash(
         // The flag stays out of the full hash: where it has no effect, the
         // program is the same either way.
         auto without_flag = operation_attributes;
-        without_flag.runtime_shapes = false;
+        without_flag.runtime_rows = false;
         return ttsl::hash::hash_objects_with_default_seed(without_flag, input_tensor, block_fit);
     };
     // The flag is checked first, so that a call without it does not pay for
@@ -145,7 +145,7 @@ ttsl::hash::hash_t TilizeWithValPaddingDeviceOperation::compute_program_hash(
         operation_attributes.use_multicore,
         operation_attributes.enough_space_height,
         operation_attributes.sub_core_grids,
-        operation_attributes.runtime_shapes,
+        operation_attributes.runtime_rows,
         ttnn::operations::common::hash_spec_row_width(input_tensor));
 }
 
@@ -302,7 +302,7 @@ Tensor tilize_with_val_padding(
     bool use_multicore,
     bool enough_space_height,
     const std::optional<CoreRangeSet>& sub_core_grids,
-    bool runtime_shapes) {
+    bool runtime_rows) {
     return ttnn::device_operation::launch<TilizeWithValPaddingDeviceOperation>(
         TilizeWithValPaddingParams{
             .output_padded_shape = output_padded_shape,
@@ -316,7 +316,7 @@ Tensor tilize_with_val_padding(
             .use_multicore = use_multicore,
             .enough_space_height = enough_space_height,
             .sub_core_grids = sub_core_grids,
-            .runtime_shapes = runtime_shapes,
+            .runtime_rows = runtime_rows,
         },
         input_tensor);
 }
