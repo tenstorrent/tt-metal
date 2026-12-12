@@ -21,10 +21,17 @@
 
 #include <tt-metalium/vocabulary/device_types.hpp>
 
+// Matches whichever name the UMD in use defines, without including it here. Becomes a plain forward declaration
+// of SystemMemoryBuffer once tt-metal moves to that name (tenstorrent/tt-umd#3904).
 namespace tt::umd {
 class Cluster;
 struct CoreCoord;
+#if __has_include(<tt-umd/system_memory/system_memory_buffer.hpp>)
+class SystemMemoryBuffer;
+using SysmemBuffer = SystemMemoryBuffer;
+#else
 class SysmemBuffer;
+#endif
 }  // namespace tt::umd
 
 namespace tt::tt_metal::internal::drisc_service {
