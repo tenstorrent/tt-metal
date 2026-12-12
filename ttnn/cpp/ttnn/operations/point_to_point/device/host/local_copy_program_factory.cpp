@@ -3,10 +3,11 @@
 // SPDX-License-Identifier: Apache-2.0
 ///
 #include "ttnn/operations/data_movement/common/common.hpp"
+#include "ttnn/operations/core/data_movement_kernel/datamovement_kernel_config.hpp"
 
 #include <tt-metalium/experimental/mesh_device_properties.hpp>
-#include <tt-metalium/workload/legacy/program_descriptors.hpp>
-#include <tt-metalium/workload/legacy/tensor_accessor_args.hpp>
+#include <tt-metalium/workload/run_args/program_run_args.hpp>
+#include <tt-metalium/workload/specification/program_spec.hpp>
 #include <tt-metalium/utils/work_split.hpp>
 #include "point_to_point_device_op.hpp"
 
@@ -15,17 +16,29 @@ namespace ttnn::operations::point_to_point {
 
 // Build a single-device local copy program: input_tensor -> output_tensor on one
 // device, with no fabric. Reuses the op's generic unary reader/writer kernels through
-// one circular buffer. Used only for the same-device (send_coord == receive_coord) case.
-tt::tt_metal::ProgramDescriptor local_copy_program_factory(
+// one dataflow buffer. Used only for the same-device (send_coord == receive_coord) case.
+ttnn::device_operation::ProgramArtifacts local_copy_program_factory(
     const PointToPointOp::tensor_args_t& tensor_args, PointToPointOp::tensor_return_value_t& output_tensors) {
+    const KernelSpecName READER{"copy_reader"};
+    const KernelSpecName WRITER{"copy_writer"};
+    const DFBSpecName PAGES{"copy_pages"};
+    const TensorParamName INPUT{"input"};
+    const TensorParamName OUTPUT{"output"};
+
     const Tensor& input_tensor = tensor_args.input_tensor;
     const Tensor& output_tensor = output_tensors.at(1);  // final output; intermediate is unused here
+    const MeshTensor& input_mesh_tensor = input_tensor.mesh_tensor();
+    const MeshTensor& output_mesh_tensor = output_tensor.mesh_tensor();
 
     const uint32_t num_pages = data_movement::get_num_pages(input_tensor);
     const uint32_t page_size_bytes = input_tensor.tensor_spec().compute_page_size_bytes();
     const uint32_t l1_alignment =
         tt::tt_metal::experimental::get_device_properties(*input_tensor.device()).node_local_mem_alignment();
-    const uint32_t aligned_page_size_bytes = tt::round_up(page_size_bytes, l1_alignment);
+    // DRAM transfers need the L1 side aligned like the DRAM side, so a DFB slot is padded to the larger alignment.
+    const uint32_t dram_alignment =
+        tt::tt_metal::experimental::get_device_properties(*input_tensor.device()).dram_alignment();
+    const uint32_t dfb_slot_alignment = std::max(l1_alignment, dram_alignment);
+    const uint32_t aligned_page_size_bytes = tt::round_up(page_size_bytes, dfb_slot_alignment);
     const tt::DataFormat data_format = datatype_to_dataformat_converter(input_tensor.dtype());
 
     // Spread the pages across the device's worker grid so the copy is bounded by DRAM
@@ -37,52 +50,83 @@ tt::tt_metal::ProgramDescriptor local_copy_program_factory(
         [num_cores, all_cores, core_group_1, core_group_2, num_pages_per_core_group_1, num_pages_per_core_group_2] =
             tt::tt_metal::split_work_to_cores(compute_grid, num_pages);
 
-    tt::tt_metal::ProgramDescriptor desc;
+    ProgramSpec spec{.name = "point_to_point_local_copy"};
+    ProgramRunArgs run_args;
 
-    // One CB shared reader -> writer. The reader kernel hardcodes CB index 0; the writer
-    // kernel takes its CB index from compile-time arg 0.
-    constexpr auto cb_id = tt::CBIndex::c_0;
-    constexpr uint32_t cb_num_pages = 2;
-    desc.cbs.push_back(tt::tt_metal::CBDescriptor{
-        .total_size = cb_num_pages * aligned_page_size_bytes,
-        .core_ranges = all_cores,
-        .format_descriptors = {{tt::tt_metal::CBFormatDescriptor{
-            .buffer_index = static_cast<uint8_t>(cb_id),
-            .data_format = data_format,
-            .page_size = aligned_page_size_bytes,
-        }}},
+    // One DFB shared reader -> writer.
+    constexpr uint32_t dfb_num_pages = 2;
+    spec.dataflow_buffers.push_back(DataflowBufferSpec{
+        .unique_id = PAGES,
+        .entry_size = aligned_page_size_bytes,
+        .num_entries = dfb_num_pages,
+        .data_format_metadata = data_format,
     });
 
-    // Reader: input_tensor -> CB.
-    std::vector<uint32_t> reader_ct_args;
-    tt::tt_metal::TensorAccessorArgs(input_tensor.buffer()).append_to(reader_ct_args);
-    tt::tt_metal::KernelDescriptor reader_kernel_desc;
-    reader_kernel_desc.kernel_source =
-        "ttnn/cpp/ttnn/operations/point_to_point/device/kernels/dataflow/reader_unary_interleaved_start_id_gen.cpp";
-    reader_kernel_desc.source_type = tt::tt_metal::KernelDescriptor::SourceType::FILE_PATH;
-    reader_kernel_desc.core_ranges = all_cores;
-    reader_kernel_desc.compile_time_args = std::move(reader_ct_args);
-    reader_kernel_desc.config = tt::tt_metal::ReaderConfigDescriptor{};
+    spec.tensor_parameters.push_back(TensorParameter{
+        .unique_id = INPUT,
+        .spec = input_mesh_tensor.tensor_spec(),
+    });
+    spec.tensor_parameters.push_back(TensorParameter{
+        .unique_id = OUTPUT,
+        .spec = output_mesh_tensor.tensor_spec(),
+    });
+    run_args.tensor_args.emplace(INPUT, input_mesh_tensor);
+    run_args.tensor_args.emplace(OUTPUT, output_mesh_tensor);
 
-    // Writer: CB -> output_tensor.
-    std::vector<uint32_t> writer_ct_args = {static_cast<uint32_t>(cb_id)};
-    tt::tt_metal::TensorAccessorArgs(output_tensor.buffer()).append_to(writer_ct_args);
-    tt::tt_metal::KernelDescriptor writer_kernel_desc;
-    writer_kernel_desc.kernel_source =
-        "ttnn/cpp/ttnn/operations/point_to_point/device/kernels/dataflow/writer_unary_interleaved_start_id_gen.cpp";
-    writer_kernel_desc.source_type = tt::tt_metal::KernelDescriptor::SourceType::FILE_PATH;
-    writer_kernel_desc.core_ranges = all_cores;
-    writer_kernel_desc.compile_time_args = std::move(writer_ct_args);
-    writer_kernel_desc.config = tt::tt_metal::WriterConfigDescriptor{};
+    // Reader: input_tensor -> DFB.
+    KernelSpec reader{
+        .unique_id = READER,
+        .source =
+            "ttnn/cpp/ttnn/operations/point_to_point/device/kernels/dataflow/"
+            "reader_unary_interleaved_start_id_gen_metal2.cpp",
+        .dfb_bindings =
+            {
+                DFBBinding{
+                    .dfb_spec_name = PAGES,
+                    .accessor_name = "in0",
+                    .endpoint_type = DFBEndpointType::PRODUCER,
+                },
+            },
+        .tensor_bindings =
+            {
+                TensorBinding{
+                    .tensor_parameter_name = INPUT,
+                    .accessor_name = "src",
+                },
+            },
+        .runtime_arg_schema = {.runtime_arg_names = {"num_tiles", "start_id"}},
+        .hw_config = ttnn::create_reader_datamovement_config(),
+    };
 
-    desc.kernels.push_back(std::move(reader_kernel_desc));
-    desc.kernels.push_back(std::move(writer_kernel_desc));
-    const tt::tt_metal::KernelHandle reader_kernel_id = 0;
-    const tt::tt_metal::KernelHandle writer_kernel_id = 1;
+    // Writer: DFB -> output_tensor.
+    KernelSpec writer{
+        .unique_id = WRITER,
+        .source =
+            "ttnn/cpp/ttnn/operations/point_to_point/device/kernels/dataflow/"
+            "writer_unary_interleaved_start_id_gen_metal2.cpp",
+        .dfb_bindings =
+            {
+                DFBBinding{
+                    .dfb_spec_name = PAGES,
+                    .accessor_name = "out",
+                    .endpoint_type = DFBEndpointType::CONSUMER,
+                },
+            },
+        .tensor_bindings =
+            {
+                TensorBinding{
+                    .tensor_parameter_name = OUTPUT,
+                    .accessor_name = "dst",
+                },
+            },
+        .runtime_arg_schema = {.runtime_arg_names = {"num_tiles", "start_id"}},
+        .hw_config = ttnn::create_writer_datamovement_config(),
+    };
 
-    // Per core: a disjoint contiguous slice of pages. Buffer addresses go in as Buffer*
-    // so the cache-hit fast path re-patches them (declarative op; see #45422). Arg layout
-    // matches the unary kernels: {buffer_address, num_pages, start_id, page_size_bytes}.
+    // Per core: a disjoint contiguous slice of pages. Arg layout matches the unary kernels:
+    // {num_tiles, start_id}.
+    KernelRunArgs reader_run_args{.kernel = READER};
+    KernelRunArgs writer_run_args{.kernel = WRITER};
     uint32_t start_id = 0;
     for (const CoreCoord& c : corerange_to_cores(all_cores, std::nullopt)) {
         uint32_t core_pages = 0;
@@ -94,24 +138,40 @@ tt::tt_metal::ProgramDescriptor local_copy_program_factory(
             continue;
         }
 
-        tt::tt_metal::KernelDescriptor::RTArgList reader_rt_args;
-        reader_rt_args.push_back(input_tensor.buffer());
-        reader_rt_args.push_back(core_pages);
-        reader_rt_args.push_back(start_id);
-        reader_rt_args.push_back(page_size_bytes);
-        desc.kernels[reader_kernel_id].emplace_runtime_args(c, reader_rt_args);
+        AddRuntimeArgsForNode(
+            reader_run_args.runtime_arg_values,
+            c,
+            {
+                {"num_tiles", core_pages},
+                {"start_id", start_id},
+            });
 
-        tt::tt_metal::KernelDescriptor::RTArgList writer_rt_args;
-        writer_rt_args.push_back(output_tensor.buffer());
-        writer_rt_args.push_back(core_pages);
-        writer_rt_args.push_back(start_id);
-        writer_rt_args.push_back(page_size_bytes);
-        desc.kernels[writer_kernel_id].emplace_runtime_args(c, writer_rt_args);
+        AddRuntimeArgsForNode(
+            writer_run_args.runtime_arg_values,
+            c,
+            {
+                {"num_tiles", core_pages},
+                {"start_id", start_id},
+            });
 
         start_id += core_pages;
     }
 
-    return desc;
+    spec.kernels.push_back(std::move(reader));
+    spec.kernels.push_back(std::move(writer));
+    spec.work_units.push_back(WorkUnitSpec{
+        .name = "local_copy",
+        .kernels = {READER, WRITER},
+        .target_nodes = all_cores,
+    });
+
+    run_args.kernel_run_args.push_back(std::move(reader_run_args));
+    run_args.kernel_run_args.push_back(std::move(writer_run_args));
+
+    return ttnn::device_operation::ProgramArtifacts{
+        .spec = std::move(spec),
+        .run_params = std::move(run_args),
+    };
 }
 
 }  // namespace ttnn::operations::point_to_point

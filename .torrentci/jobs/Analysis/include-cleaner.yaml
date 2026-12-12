@@ -27,21 +27,13 @@ jobs:
             memory: 24Gi
             ephemeral-storage: 50Gi
     env:
-      - name: CMAKE_BUILD_PARALLEL_LEVEL
-        value: '8'
-      - name: CCACHE_COMPILERCHECK
-        value: content
-      - name: CCACHE_BASEDIR
-        value: /workspace
-      - name: CPM_SOURCE_CACHE
-        value: /workspace/.cpmcache
-      - name: GIT_CEILING_DIRECTORIES
-        value: /workspace/.cpmcache
-    # asan-build's CPM source cache: the same dependencies.
-    cache:
-      key: 'cpm-v1-${ref_name}-${commit_sha}'
-      restore-keys: ['cpm-v1-${ref_name}-', cpm-v1-]
-      save-paths: [.cpmcache]
+      CMAKE_BUILD_PARALLEL_LEVEL: '8'
+      CCACHE_COMPILERCHECK: content
+      CCACHE_BASEDIR: /workspace
+      CPM_SOURCE_CACHE: /workspace/.cpmcache
+      GIT_CEILING_DIRECTORIES: /workspace/.cpmcache
+    # No keyed CPM cache (interim until the source mirror retires it, tenstorrent/torrentci#2990):
+    # a restore only ever found a stale main entry, and a save was never read back (#5428).
     steps:
       - id: unit-tests
         kind: shell
@@ -59,10 +51,3 @@ jobs:
         shell:
           run:
             - .github/scripts/utils/run_api_header_include_cleaner.py .build/iwyu --all --fail-on-findings -j 8
-      - id: cpm-cache-restore-only
-        kind: shell
-        shell:
-          run:
-            # Restore only: a cache must name a save path, so emptying it skips
-            # publication. asan-build and clang-tidy publish the normalised tree.
-            - rm -rf .cpmcache

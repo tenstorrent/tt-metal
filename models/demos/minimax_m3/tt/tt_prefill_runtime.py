@@ -30,6 +30,7 @@ tests/galaxy_prefill_kv_pcc.py (cache readback + RoPE swizzle convention).
 """
 
 import time
+from collections import Counter
 from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Optional
@@ -39,12 +40,13 @@ import torch
 from loguru import logger
 
 import ttnn
-from models.common.multimedia_store.reader import FetchRequest
+from models.common.multimedia_store.reader import FetchRequest, StoreUnavailable
 from models.common.utils import block_cyclic_reorder
 from models.demos.common.prefill.chunk_layout import pack_forward_tokens
-from models.demos.common.prefill.media.plan import plan_media_splice, warm_media_refs
+from models.demos.common.prefill.media.plan import plan_media_splice
 from models.demos.common.prefill.media.splice import MediaSpliceBuffers
-from models.demos.common.prefill.prefill_chunk import PrefillChunk, validate_chunks
+from models.demos.common.prefill.media.stub_keys import stub_media_key
+from models.demos.common.prefill.prefill_chunk import MediaRef, PrefillChunk, validate_chunks
 from models.demos.minimax_m3.multimodal import format as media_format
 from models.demos.minimax_m3.tt.residual import activation_mapper
 from models.demos.minimax_m3.utils.general_utils import sparse_attention_freq
@@ -105,23 +107,25 @@ class TtPrefillRuntimeConfig:
         return self.mesh_shape[self.tp_axis]
 
 
-def _media_rows(reader, hidden: int, media_refs: list) -> dict:
-    """{media key: rows} for the forward's refs, from one fetch_batch, each value checked against every ref naming it.
-
-    A value on another host is a view into the reader's buffer that the next fetch overwrites, so every
-    value is fetched together and its rows are copied out before the next fetch."""
-    keys = list(dict.fromkeys(ref.media_key for ref in media_refs))
-    bufs = reader.fetch_batch([FetchRequest(k) for k in keys])
-    values = {}
-    for key, buf in zip(keys, bufs, strict=True):
+def _image_rows(key: bytes, buf, hidden: int) -> np.ndarray | ValueError:
+    try:
         kind = media_format.Header.read(buf).kind
         if kind != "image":
             raise ValueError(f"media key {key.hex()} holds {kind!r}, not image rows")
-        values[key] = media_format.embeddings(buf, hidden)
-    for ref in media_refs:
-        if len(values[ref.media_key]) != ref.num_tokens:
-            raise ValueError(f"{ref}: stored value has {len(values[ref.media_key])} tokens")
-    return values
+        return media_format.embeddings(buf, hidden)
+    except ValueError as e:
+        return e.with_traceback(None)  # kept past this call: drop the frames
+
+
+def _fetch_media(reader, hidden: int, keys: list[bytes], failures: Counter) -> dict[bytes, np.ndarray | Exception]:
+    """Each key's image rows, or the error that keeps it from being spliced, from one fetch_batch. An error that fails
+    the whole fetch is every key's, and counts once in failures["batch_failed"]."""
+    try:
+        got = reader.fetch_batch([FetchRequest(k) for k in keys])
+    except StoreUnavailable as e:
+        failures["batch_failed"] += 1
+        return dict.fromkeys(keys, StoreUnavailable(str(e)))  # kept past this call: a copy without frames
+    return {k: v if isinstance(v, Exception) else _image_rows(k, v, hidden) for k, v in zip(keys, got, strict=True)}
 
 
 class TtPrefillRuntime:
@@ -160,6 +164,12 @@ class TtPrefillRuntime:
         self._on_layer_complete = None
         # Per-layer completion sink for pipelined prefill, registered via set_layer_completion_sink().
         self._layer_completion_sink = None
+        # Where a chunk whose media cannot be served is reported (chunk_failed); None raises instead.
+        self._chunk_failure_sink = None
+        # Chunks failed for their media, by the error's class: Missing, ValueError (a key or range the store rejects,
+        # or a value that is not image rows of the ref's size) and StoreUnavailable. Also batch_failed: fetches that
+        # failed as a whole, once each.
+        self.media_failures = Counter()
 
         # The Model builds `hf_config.num_hidden_layers` decoder layers, but the KV cache (and gather /
         # PCC) is sized to `config.num_layers`. Pin them equal so a partial-model run (PREFILL_NUM_LAYERS
@@ -371,40 +381,59 @@ class TtPrefillRuntime:
         return x
 
     def _warm_media(self, chunk: int, n_chunks: int) -> None:
-        """Compile the splice for every table height a forward can reach.
-
-        The media hook is a lookup into the table and a where, so a height needs one embedding call
-        rather than a prefill forward. warm_media_refs climbs table_height's ladder up to the tallest table
-        images filling all n_chunks chunks can need, so nothing compiles while serving whatever the image
-        count. Each height's tables are released once it is warmed: the program cache keys on shapes, not
-        buffers, so serving allocates only the heights it reaches. Shapes are all it needs, so the rows are zeros
-        and the store need not be reachable at compile time."""
+        """Compile the splice. The media hook is a lookup into the table and a where, and the buffers' shapes depend
+        only on the forward's size, so one embedding call with one image row covers every forward. The row is zeros,
+        so the store need not be reachable at compile time."""
         chunks = [PrefillChunk(k, 0, chunk) for k in range(n_chunks)]
-        zeros = np.zeros((chunk, self.hf_config.hidden_size), np.uint16)
-        warmed = []
-        by_position = not self.model.embedding.shard_vocab_on_sp
+        ref = MediaRef(0, 0, 1, stub_media_key(1, 0))
+        zeros = np.zeros((1, self.hf_config.hidden_size), np.uint16)
         inp = self.make_forward_input([[0] * chunk] * n_chunks, [0] * n_chunks)
         try:
-            for height, refs in warm_media_refs(self.config.sp_factor, chunk, n_chunks, by_position):
-                x = self._embed_tokens(
-                    inp,
-                    media_fn=lambda: self._media_splice(chunks, refs, rows_of=lambda ref: zeros[: ref.num_tokens]),
-                )
-                ttnn.deallocate(x)
-                self._media_splice_buffers.release_tables()
-                warmed.append(height)
+            x = self._embed_tokens(inp, media_fn=lambda: self._media_splice(chunks, [ref], rows_of=lambda r: zeros))
+            ttnn.deallocate(x)
         finally:
             ttnn.deallocate(inp)
-        logger.info(f"TtPrefillRuntime.compile() — media table heights warmed: {warmed}")
 
     def _media_splice(self, chunks: list, media_refs: list, rows_of=None):
-        """The forward's image rows per SP row, refilled into buffers kept per table height. rows_of(ref) gives a ref's
-        rows; by default they are read from media_embedding_reader."""
+        """The forward's image rows per SP row, refilled into buffers allocated on the first call. rows_of(ref) gives
+        a ref's rows; by default they are read from media_embedding_reader.
+
+        A chunk with an image that cannot be served fails its request alone: it is reported through
+        _chunk_failure_sink, its image positions keep their token embeddings, and the other chunks splice as usual.
+        This runs in the embedding, before the forward's first layer, which is when the consumer needs the report. It
+        is sent once refill has copied the other chunks' rows: a full ring can hold it past the store's lease on the
+        fetched values."""
         if not media_refs:
             return None
+        sink = self._chunk_failure_sink
+        failed = {}  # chunk index -> the first error among its refs
         if rows_of is None:
-            values = _media_rows(self.media_embedding_reader, self.hf_config.hidden_size, media_refs)
-            rows_of = lambda ref: values[ref.media_key]
+            keys = list(dict.fromkeys(ref.media_key for ref in media_refs))
+            got = _fetch_media(self.media_embedding_reader, self.hf_config.hidden_size, keys, self.media_failures)
+            for ref in media_refs:
+                rows = got[ref.media_key]
+                if isinstance(rows, Exception):
+                    failed.setdefault(ref.chunk_index, rows)
+                elif len(rows) != ref.num_tokens:
+                    failed.setdefault(ref.chunk_index, ValueError(f"{ref}: stored value has {len(rows)} tokens"))
+            if failed and sink is None:
+                raise next(iter(failed.values()))
+            rows_of = lambda ref: got[ref.media_key]
+
+        def report_failed():
+            for k, e in failed.items():
+                c = chunks[k]
+                self.media_failures[type(e).__name__] += 1
+                logger.error(
+                    f"prefill: failing slot {c.slot_id} chunk [{c.actual_start}, {c.actual_end}): {e!r}; "
+                    f"media failures so far: {dict(self.media_failures)}"
+                )
+                sink.chunk_failed(c.slot_id, c.actual_start, c.actual_end)
+
+        media_refs = [ref for ref in media_refs if ref.chunk_index not in failed]
+        if not media_refs:
+            report_failed()
+            return None
         cfg = self.config
         by_position = not self.model.embedding.shard_vocab_on_sp
         plan = plan_media_splice(
@@ -428,6 +457,7 @@ class TtPrefillRuntime:
                 by_position=by_position,
             )
         buffers.refill(plan)
+        report_failed()
         return buffers
 
     def compile(self, kv_cache) -> None:
@@ -639,7 +669,11 @@ class TtPrefillRuntime:
         """Register the completion sink for pipelined prefill, fired per layer for each non-empty chunk of the
         prefill_forward() call."""
         assert self.compiled, "Call compile() before set_layer_completion_sink()"
-        self._layer_completion_sink = sink
+        self._layer_completion_sink = self._chunk_failure_sink = sink
+
+    def set_chunk_failure_sink(self, sink) -> None:
+        """Register where chunk_failed goes when layer acks travel as D2H records rather than through a sink."""
+        self._chunk_failure_sink = sink
 
     def set_d2h_ack_service(self, service) -> None:
         """The runner calls this only for traced runtimes; this one takes the service per forward in prefill_forward."""

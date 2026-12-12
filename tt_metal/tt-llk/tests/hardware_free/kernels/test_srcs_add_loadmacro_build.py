@@ -21,7 +21,11 @@ from helpers.test_config import TestConfig
 
 _TESTS_ROOT = Path(__file__).resolve().parents[2]
 _OBJDUMP = _TESTS_ROOT / "sfpi/compiler/bin/riscv-tt-elf-objdump"
-_DIMS = "add_input_dimensions:[32, 32]-input_A_dimensions:[32, 32]-input_B_dimensions:[32, 32]"
+# The parallel matmul test also takes the face transpose axis; No keeps this build on the plain matmul unpack.
+_DIMS = (
+    "add_input_dimensions:[32, 32]-input_A_dimensions:[32, 32]-input_B_dimensions:[32, 32]"
+    "-unpack_transpose_faces:No"
+)
 
 # One 16-bit and one Float32 variant of each SrcS add test, so both layouts of the macro add are built.
 NODE_IDS = [

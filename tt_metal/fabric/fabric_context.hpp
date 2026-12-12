@@ -127,6 +127,8 @@ public:
         TT_FATAL(inter_domain_mesh_.has_value(), "no inter-domain mesh: inter-domain is off");
         return *inter_domain_mesh_;
     }
+    // Once the control plane's routing plane count is set: VC2-only links beyond it carry nothing
+    void keep_vc2_links_on_planes();
 
     // ============ Builder Context Access ============
     // For build-time operations (config selection, per-device state, router addresses)

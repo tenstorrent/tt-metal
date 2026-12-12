@@ -14,12 +14,11 @@ namespace {
 // previous row block's last row (row 31). Read the tile back and copy row 31 over row 0 before handing it on.
 // A 32x32 tile is four 16x16 faces in order (0 1 / 2 3): row 31 is row 15 of faces 2 and 3, row 0 is row 0 of
 // faces 0 and 1.
-template <typename addr_gen_type>
-FORCE_INLINE void load_last_row_as_row_0(uint32_t cb, const addr_gen_type& addr_gtor, uint32_t read_tile_id) {
-    const WriteCBGuard write_guard{cb, ONE_TILE};
+template <typename DFB, typename addr_gen_type>
+FORCE_INLINE void load_last_row_as_row_0(DFB& cb_obj, const addr_gen_type& addr_gtor, uint32_t read_tile_id) {
+    const WriteCBGuard write_guard{cb_obj, ONE_TILE};
 
     const Noc noc;
-    const DataflowBuffer cb_obj(static_cast<uint16_t>(cb));
     noc.async_read(
         addr_gtor,
         cb_obj,
@@ -42,10 +41,10 @@ FORCE_INLINE void load_last_row_as_row_0(uint32_t cb, const addr_gen_type& addr_
 }
 #endif
 
-template <typename output_addr_gen_t>
+template <typename output_addr_gen_t, typename DFB>
 FORCE_INLINE void receive_upper_block(
     const output_addr_gen_t& output_addr_gen,
-    uint32_t cb_axis_3_buffer_write,
+    DFB& cb_axis_3_buffer_write,
     uint32_t channels_slice_i,
     uint32_t column_block_i,
     uint32_t row_block_i,
@@ -70,10 +69,10 @@ FORCE_INLINE void receive_upper_block(
     }
 }
 
-template <typename output_addr_gen_t>
+template <typename output_addr_gen_t, typename DFB>
 FORCE_INLINE void output_block(
     const output_addr_gen_t& output_addr_gen,
-    uint32_t cb_output,
+    DFB& cb_output,
     uint32_t channels_slice_i,
     uint32_t column_block_i,
     uint32_t row_block_i,
@@ -107,6 +106,9 @@ void kernel_main() {
     const auto core_y = get_absolute_logical_y();
     const uint32_t my_core = (core_y * ctas.cores_x) + core_x;
 
+    DataflowBuffer axis_3_buffer_cb(dfb::axis_3_buffer);
+    DataflowBuffer output_cb(dfb::output);
+
     const uint32_t num_cores = ctas.cores_x * ctas.cores_y;
     for (uint32_t my_channel = my_core; my_channel < num_slices_along_channels; my_channel += num_cores) {
         for (uint32_t batch_i = 0; batch_i < ctas.num_batches;
@@ -120,7 +122,7 @@ void kernel_main() {
                         const uint32_t previous_row_chunk_i = row_chunk_i - 1;
                         receive_upper_block(
                             output_addr_gtor,
-                            dfb::axis_3_buffer,
+                            axis_3_buffer_cb,
                             my_channel,
                             column_block_i,
                             previous_row_chunk_i,
@@ -131,7 +133,7 @@ void kernel_main() {
                     }
                     output_block(
                         output_addr_gtor,
-                        dfb::output,
+                        output_cb,
                         my_channel,
                         column_block_i,
                         row_chunk_i,

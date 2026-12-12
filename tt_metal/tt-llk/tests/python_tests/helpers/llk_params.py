@@ -499,6 +499,15 @@ class StochasticRounding(Enum):
     All = "StochRndType::All"
 
 
+class PackReconfig(Enum):
+    """Packer state rewritten before every block of a pack loop; L1Acc also runs functionally (test_pack_l1_acc_reconfig)."""
+
+    No = "No"
+    DataFormat = "DataFormat"
+    L1Acc = "L1Acc"
+    Relu = "Relu"
+
+
 class PackerReluType(Enum):
     """
     Relu activation function types for packer operations.

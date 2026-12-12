@@ -29,7 +29,7 @@ from collections import defaultdict
 from dataclasses import dataclass
 from pathlib import Path
 from enum import Enum
-from typing import Dict, List, Literal, Optional, Tuple, Union
+from typing import Dict, List, Literal, Mapping, Optional, Sequence, Tuple, Union
 
 import click
 import yaml
@@ -169,6 +169,11 @@ _KILLED_OTHERS = (
 )
 
 RANKFILE_LINE_PATTERN = re.compile(r"^\s*rank\s+\d+\s*=\s*([^\s]+)\s+slot\s*=.*$", re.IGNORECASE)
+# A Phase 1 rankfile slot that lists a rank's own cores ("0-7", "0,1"), not just its index on its host ("3").
+RANKFILE_CORE_LIST_SLOT = re.compile(r"\bslot\s*=\s*\S*[-,]", re.IGNORECASE)
+CPU_LIST_PATTERN = re.compile(r"^\d+(-\d+)?(,\d+(-\d+)?)*$")
+# With this tt-metal option on, DeviceManager binds threads across every host CPU, ignoring the rank's CPU mask.
+NUMA_AFFINITY_ENV = "TT_METAL_NUMA_BASED_AFFINITY"
 MPI_HOST_FLAGS = ("--host", "-host", "--hostfile", "-hostfile", "--default-hostfile")
 # mpirun --version / stderr (OpenMPI 4.x and 5.x)
 _OPENMPI_VERSION_RE = re.compile(
@@ -1430,6 +1435,131 @@ def mpi_args_specify_bind_to(mpi_args: Optional[List[str]]) -> bool:
     return False
 
 
+def mpi_args_without_bind_to(mpi_args: List[str]) -> List[str]:
+    """``mpi_args`` with any ``--bind-to`` / ``-bind-to`` and its policy removed."""
+    kept: List[str] = []
+    skip_value = False
+    for arg in mpi_args:
+        if skip_value:
+            skip_value = False
+        elif arg in ("--bind-to", "-bind-to"):
+            skip_value = True
+        elif not arg.startswith(("--bind-to=", "-bind-to=")):
+            kept.append(arg)
+    return kept
+
+
+def parse_rank_cpu_exclude(value: Optional[str]) -> Optional[str]:
+    """Validate a ``--rank-cpu-exclude`` CPU list (``"1,2"``, ``"0-3"``) and return it unchanged."""
+    if not value:
+        return None
+    ranges = [part.split("-") for part in value.split(",")]
+    if not CPU_LIST_PATTERN.match(value) or any(int(r[0]) > int(r[-1]) for r in ranges):
+        raise click.BadParameter(f"invalid CPU list {value!r}: expected numbers and ranges such as 1,2 or 0-3")
+    return value
+
+
+def rankfile_binds_ranks(rankfile_path: Optional[Path]) -> bool:
+    """True when every line of a Phase 1 rankfile gives its rank its own cores, so Open MPI binds each rank to them."""
+    if rankfile_path is None or not rankfile_path.is_file():
+        return False
+    lines = [line for line in rankfile_path.read_text().splitlines() if RANKFILE_LINE_PATTERN.match(line)]
+    return bool(lines) and all(RANKFILE_CORE_LIST_SLOT.search(line) for line in lines)
+
+
+# auto: each rank is bound to its own cores when it can be, else the ranks run unbound with a warning. cores: the same,
+# but a run that cannot be bound is an error. none: ranks run unbound.
+RankCpuBinding = Literal["auto", "cores", "none"]
+RUN_UNBOUND_HINT = "or pass --rank-cpu-binding none to run the ranks unbound"
+# mpirun options that replace the rankfile's placement or binding, or turn the binding off (--oversubscribe).
+BINDING_OVERRIDE_OPTIONS = ("bind-to", "oversubscribe", "rankfile", "map-by", "cpu-set", "cpu-list")
+MCA_OPTIONS = ("--mca", "-mca", "--prtemca", "-prtemca", "--omca", "-omca")
+# MCA parameters with the same effect, in Open MPI 4 (hwloc_base_*, rmaps_base_*) and PRRTE (hwloc_default_*, ...).
+BINDING_MCA_PARAM = re.compile(r"(binding_policy|mapping_policy|oversubscribe|cpu_set)$")
+MCA_ENV_PREFIXES = ("OMPI_MCA_", "PRTE_MCA_")
+
+
+def binding_override(mpi_args: List[str], environ: Mapping[str, str]) -> Optional[str]:
+    """The first MPI setting in ``mpi_args`` or ``environ`` that would undo a rankfile's binding, or None."""
+    for i, arg in enumerate(mpi_args):
+        option = arg.lstrip("-").split("=", 1)[0]
+        if arg.startswith("-") and (option in BINDING_OVERRIDE_OPTIONS or arg == "-rf"):
+            return f"{arg.split('=', 1)[0]} in --mpi-args"
+        nxt = mpi_args[i + 1] if i + 1 < len(mpi_args) else ""
+        if arg in MCA_OPTIONS and BINDING_MCA_PARAM.search(nxt):
+            return f"{arg} {nxt} in --mpi-args"
+        name = nxt.split("=", 1)[0]
+        if arg in ("-x", "--x") and name.startswith(MCA_ENV_PREFIXES) and BINDING_MCA_PARAM.search(name):
+            return f"-x {name} in --mpi-args"
+    for name in environ:
+        if name.startswith(MCA_ENV_PREFIXES) and BINDING_MCA_PARAM.search(name):
+            return f"{name} in the environment"
+    return None
+
+
+def resolve_rank_cpu_binding(
+    rank_cpu_binding: Optional[RankCpuBinding],
+    rank_cpu_exclude: Optional[str],
+    mpi_args: Optional[List[str]],
+    new_mode: bool,
+) -> Optional[RankCpuBinding]:
+    """The binding mode for this run, checked before Phase 1 so a run that cannot be bound is caught early.
+
+    New mode binds by default (``auto``). A setting that would undo the binding is an error with ``cores``; with
+    ``auto`` it is a warning and the run goes on as ``none``. ``--rank-binding`` runs have no Phase 1 to write each
+    rank's cores, so only ``none`` applies there.
+    """
+    if not new_mode:
+        if rank_cpu_binding == "cores" or rank_cpu_exclude:
+            option = "--rank-cpu-binding cores" if rank_cpu_binding == "cores" else "--rank-cpu-exclude"
+            raise click.UsageError(f"{option} needs --mesh-graph-descriptor: Phase 1 writes each rank's cores")
+        return "none" if rank_cpu_binding == "none" else None
+    binding = rank_cpu_binding or "auto"
+    if binding == "none":
+        if rank_cpu_exclude:
+            raise click.UsageError("--rank-cpu-exclude has no effect with --rank-cpu-binding none")
+        return binding
+    override = binding_override(mpi_args or [], os.environ)
+    if override:
+        reason = f"{override} would override each rank's own cores"
+    elif os.environ.get(NUMA_AFFINITY_ENV, "").startswith("1"):
+        reason = f"{NUMA_AFFINITY_ENV}=1 binds device worker threads across every host CPU, ignoring each rank's cores"
+    else:
+        return binding
+    if binding == "cores":
+        raise click.UsageError(f"{reason}; drop it, {RUN_UNBOUND_HINT}")
+    warn_unbound(reason)
+    return "none"
+
+
+def warn_unbound(reason: str) -> None:
+    logger.warning(
+        f"{TT_RUN_PREFIX} Running the ranks unbound: {reason}. Pass --rank-cpu-binding cores to make this an error."
+    )
+
+
+def phase2_cpu_binding_args(
+    rankfile: Optional[Path], mpi_args: List[str], rank_cpu_binding: Optional[RankCpuBinding]
+) -> List[str]:
+    """MPI args that decide how Phase 2 binds its ranks.
+
+    With ``auto`` and ``cores``, Open MPI binds each rank to the cores its Phase 1 rankfile slot names. When the
+    rankfile cannot give every rank its own, ``cores`` fails and ``auto`` warns and runs the ranks unbound. With
+    ``none``, ranks run unbound unless ``--mpi-args`` has its own ``--bind-to``.
+    """
+    if rank_cpu_binding == "none":
+        return [] if mpi_args_specify_bind_to(mpi_args) else ["--bind-to", "none"]
+    if rank_cpu_binding is None or rankfile_binds_ranks(rankfile):
+        return []
+    reason = "Phase 1 could not give every rank at least 2 cores of its own; its log names the host that is short"
+    if rank_cpu_binding == "cores":
+        raise click.ClickException(
+            f"{reason}. Use fewer ranks per host or a smaller --rank-cpu-exclude, {RUN_UNBOUND_HINT}"
+        )
+    warn_unbound(reason)
+    return ["--bind-to", "none"]
+
+
 def mpi_args_contain_rankfile_options(mpi_args: Optional[List[str]]) -> bool:
     """True if ``mpi_args`` already specifies rankfile placement (token-aware, not substring-joined).
 
@@ -1639,6 +1769,7 @@ def compute_phase1_cache_fingerprint_full(
     mgd_is_mapping_yaml: Optional[bool] = None,
     factory_system_descriptor: Optional[Path] = None,
     offline: bool = False,
+    rank_cpu_args: Sequence[str] = (),
 ) -> str:
     """Full SHA-256 hex (64 chars) of MGD (or MGD mapping + all referenced MGDs) + hosts or mock descriptor contents.
 
@@ -1700,6 +1831,10 @@ def compute_phase1_cache_fingerprint_full(
     if factory_system_descriptor is not None:
         h.update(b"\0fsd\0")
         h.update(factory_system_descriptor.read_bytes())
+    # The rankfile lists each rank's cores, as rank_cpu_args shape them. A change in the CPUs a host allows, such as
+    # its cgroup, needs --force-rediscovery.
+    h.update(b"\0rankfile cores\0")
+    h.update("\0".join(rank_cpu_args).encode())
     return h.hexdigest()
 
 
@@ -1822,8 +1957,11 @@ def rankfile_needs_oversubscribe(rankfile_path: Path) -> bool:
         rankfile_path: Path to rankfile
 
     Returns:
-        True if any host has more than one rank assigned (requires oversubscription)
+        True if any host has more than one rank assigned (requires oversubscription). False when every rank has its
+        own cores: those never overlap, and ``--oversubscribe`` would stop Open MPI from binding the ranks to them.
     """
+    if rankfile_binds_ranks(rankfile_path):
+        return False
     rank_to_host = parse_rankfile(rankfile_path)
     if not rank_to_host:
         return False
@@ -2092,6 +2230,7 @@ def build_generate_rank_bindings_mpi_cmd(
     *,
     mgd_is_mapping_yaml: Optional[bool] = None,
     factory_system_descriptor: Optional[Path] = None,
+    rank_cpu_args: Sequence[str] = (),
 ) -> List[str]:
     """Build MPI command for running generate_rank_bindings.
 
@@ -2147,27 +2286,26 @@ def build_generate_rank_bindings_mpi_cmd(
             )
         )
 
-    # Add user-provided MPI args (e.g., --allow-run-as-root for Docker containers)
+    # Add user-provided MPI args (e.g., --allow-run-as-root for Docker containers). A --bind-to there is for Phase 2's
+    # ranks; Phase 1 always runs unbound, below.
     if mpi_args:
-        cmd.extend(mpi_args)
+        cmd.extend(mpi_args_without_bind_to(mpi_args))
 
-    # Mirror tt-run's default binding policy (see the ``--bind-to none`` block in the main launch path).
     # Without an explicit binding directive, OpenMPI binds each rank to a single core. Phase 1 is
     # compute-heavy: the placement solve runs on one rank while the other ranks busy-spin in MPI waiting
     # for it. With per-core binding those spinning ranks get pinned onto the same cores as the solver rank
     # on core-limited runners (e.g. CI's cpu_medium), serializing them and slowing the solve ~5-6x. This
     # is why the SC36 sweep's Phase-1 producer took ~17 min on CI but tt-run (which already adds
-    # --bind-to none) did not. Let the OS load-balance ranks across all cores instead. Skip only when the
-    # caller already chose a binding policy.
-    if not mpi_args_specify_bind_to(mpi_args):
-        cmd.extend(["--bind-to", "none"])
+    # --bind-to none) did not. Let the OS load-balance ranks across all cores instead. Unbound, each Phase 1
+    # process also sees every core of its host, which the rankfile splits among the ranks and the Phase 1 cache keeps.
+    cmd.extend(["--bind-to", "none"])
 
     use_mapping = mesh_graph_path_is_mgd_mapping_yaml(mgd_path) if mgd_is_mapping_yaml is None else mgd_is_mapping_yaml
     mgd_arg = (
         ["--mesh-graph-descriptor-mapping", str(mgd_path.resolve())]
         if use_mapping
         else ["--mesh-graph-descriptor", str(mgd_path.resolve())]
-    )
+    ) + list(rank_cpu_args)
 
     if mock_rank_to_desc:
         # Mock cluster: all processes on localhost
@@ -2246,6 +2384,7 @@ def build_generate_rank_bindings_offline_cmd(
     output_dir: Path,
     *,
     mgd_is_mapping_yaml: Optional[bool] = None,
+    rank_cpu_args: Sequence[str] = (),
 ) -> List[str]:
     """Command for ``generate_rank_bindings --offline``: Phase 1 on the FSD alone, as one process without mpirun, in
     tt-run-rank like any rank (it names the process and stops it the same way).
@@ -2263,6 +2402,7 @@ def build_generate_rank_bindings_offline_cmd(
         str(mgd_path.resolve()),
         "--output-dir",
         str(output_dir.resolve()),
+        *rank_cpu_args,
     ]
 
 
@@ -2286,6 +2426,7 @@ def run_phase1_generate_rank_bindings(
     factory_system_descriptor: Optional[Path] = None,
     offline: bool = False,
     job_timeout: Optional[float] = None,
+    rank_cpu_args: Sequence[str] = (),
 ) -> tuple[Path, Path]:
     """Run Phase 1: generate_rank_bindings for rank_bindings (or overlay mapping), rankfile, and mocks.
 
@@ -2322,7 +2463,12 @@ def run_phase1_generate_rank_bindings(
         if factory_system_descriptor is None:
             raise ValueError("offline requires factory_system_descriptor")
         cmd = build_generate_rank_bindings_offline_cmd(
-            executable, mgd_path, factory_system_descriptor, output_dir, mgd_is_mapping_yaml=mgd_is_mapping_yaml
+            executable,
+            mgd_path,
+            factory_system_descriptor,
+            output_dir,
+            mgd_is_mapping_yaml=mgd_is_mapping_yaml,
+            rank_cpu_args=rank_cpu_args,
         )
         # One process, no mpirun to carry its environment: the same rank environment mpirun gets with -x.
         config = TTRunConfig(
@@ -2341,6 +2487,7 @@ def run_phase1_generate_rank_bindings(
             mpi_args,
             mgd_is_mapping_yaml=mgd_is_mapping_yaml,
             factory_system_descriptor=factory_system_descriptor,
+            rank_cpu_args=rank_cpu_args,
         )
 
     logger.info(f"{TT_RUN_PREFIX} Phase 1: Running generate_rank_bindings...")
@@ -3095,31 +3242,6 @@ def _replace_rankfile_file_in_map_by_policy(policy: str, new_path: str) -> str:
     return policy[:idx] + f"rankfile:file={new_path}" + policy[start + end :]
 
 
-def extract_rankfile_hosts(rankfile_path: str) -> List[str]:
-    """Extract unique hosts from an OpenMPI rankfile, preserving first-seen order."""
-    hosts = []
-    seen_hosts = set()
-    try:
-        with open(rankfile_path, "r") as rankfile:
-            for raw_line in rankfile:
-                line = raw_line.split("#", 1)[0].strip()
-                if not line:
-                    continue
-
-                match = RANKFILE_LINE_PATTERN.match(line)
-                if not match:
-                    continue
-
-                host = match.group(1)
-                if host not in seen_hosts:
-                    seen_hosts.add(host)
-                    hosts.append(host)
-    except OSError as exc:
-        logger.warning(f"{TT_RUN_PREFIX} Failed to read rankfile '{rankfile_path}' for host inference: {exc}")
-
-    return hosts
-
-
 def has_host_selection_args(mpi_args: List[str]) -> bool:
     """Return True if host selection arguments are already present."""
     for arg in mpi_args:
@@ -3264,9 +3386,12 @@ def normalize_rankfile_mpi_args(
         )
 
     if detected_rankfile_path and not has_host_selection_args(normalized_args):
-        rankfile_hosts = extract_rankfile_hosts(detected_rankfile_path)
-        if rankfile_hosts:
-            host_csv = ",".join(rankfile_hosts)
+        # With a slot per rank, so ranks bound to their own cores need no --oversubscribe.
+        try:
+            host_csv, _ = build_host_slots_from_rankfile(Path(detected_rankfile_path))
+        except OSError as e:
+            raise click.ClickException(f"cannot read rankfile '{detected_rankfile_path}': {e}") from e
+        if host_csv:
             normalized_args.extend(["--host", host_csv])
             logger.debug(f"{TT_RUN_PREFIX} Inferred --host {host_csv} from MPI rankfile " f"'{detected_rankfile_path}'")
         else:
@@ -3318,8 +3443,8 @@ def build_mpi_command(
     bind_to_already_specified = mpi_args_specify_bind_to(effective_mpi_args)
     rankfile_placement = mpi_args_contain_rankfile_options(effective_mpi_args)
 
-    # Open MPI 5 + PRRTE: ``--map-by rankfile:file=...`` (or auto-rewrite from ``--rankfile``) conflicts with
-    # ``--bind-to none`` ("PE mapping ... cannot be combined with binding directive other than core/hwt").
+    # With rankfile placement, skip the default --bind-to none so each rank binds to its slot's cores. When the ranks
+    # should run unbound, phase2_cpu_binding_args adds --bind-to none, which works with a rankfile on Open MPI 5.
     if not bind_to_already_specified and not rankfile_placement:
         cmd.extend(["--bind-to", "none"])
     elif not bind_to_already_specified and rankfile_placement:
@@ -3512,6 +3637,7 @@ def legacy_flow(
     rankfile_syntax: Optional[RankfileSyntax] = None,
     phase2_failure_hint: Phase2FailureHint = "legacy",
     tracy_args: Optional[str] = None,
+    rank_cpu_binding: Optional[RankCpuBinding] = None,
     factory_system_descriptor: Optional[Path] = None,
     job_timeout: Optional[float] = None,
 ) -> None:
@@ -3854,6 +3980,8 @@ def legacy_flow(
     effective_mpi_args = ensure_oversubscribe_for_multi_proc_per_host(effective_mpi_args, rankfile_hint=rankfile_hint)
     if verbose and not had_oversubscribe and effective_mpi_args and effective_mpi_args[0:1] == ["--oversubscribe"]:
         logger.info(f"{TT_RUN_PREFIX} Added --oversubscribe (multiple processes per host from rankfile or --host)")
+    binding_args = phase2_cpu_binding_args(rankfile_hint, effective_mpi_args, rank_cpu_binding)
+    effective_mpi_args = effective_mpi_args + binding_args
 
     # Build MPI command
     tracy_config = None
@@ -3915,8 +4043,9 @@ def _log_new_mode_phase2_rerun_command(
     rankfile_syntax: Optional[RankfileSyntax],
     *,
     bindings_input_is_rank_bindings_mapping_yaml: bool = False,
+    rank_cpu_binding: Optional[RankCpuBinding] = None,
 ) -> None:
-    """Log the Phase-2-equivalent tt-run line (rank binding + rankfile + --mpi-args + program args)."""
+    """Log the Phase-2-equivalent tt-run line (rank binding + rankfile + CPU binding + --mpi-args + program args)."""
 
     def _path_for_display(p: Path) -> str:
         try:
@@ -3930,6 +4059,9 @@ def _log_new_mode_phase2_rerun_command(
         phase2_parts = ["tt-run", "--rank-binding", _path_for_display(rank_bindings_path)]
     if phase2_mock_binding_path:
         phase2_parts.extend(["--mock-cluster-rank-binding", _path_for_display(phase2_mock_binding_path)])
+    # The rankfile's core lists bind the ranks on their own, so only an unbound run needs saying.
+    if rank_cpu_binding == "none" or not rankfile_binds_ranks(rankfile_path.resolve()):
+        phase2_parts.extend(["--rank-cpu-binding", "none"])
     if rankfile_syntax is not None:
         syntax_name = (
             "rankfile"
@@ -3978,6 +4110,8 @@ def new_mode_flow(
     rankfile_syntax: Optional[RankfileSyntax] = None,
     force_rediscovery: bool = False,
     tracy_args: Optional[str] = None,
+    rank_cpu_binding: RankCpuBinding = "auto",
+    rank_cpu_exclude: Optional[str] = None,
     factory_system_descriptor: Optional[Path] = None,
     offline: bool = False,
     job_timeout: Optional[float] = None,
@@ -4050,6 +4184,11 @@ def new_mode_flow(
             logger.info(f"{TT_RUN_PREFIX} Mock cluster: {len(mock_rank_to_desc)} ranks")
 
     hosts_for_phase1: Optional[List[str]] = sorted(hosts) if hosts else None
+    # Unbound ranks need no cores, so Phase 1 then leaves them out of the rankfile and cannot fail over them.
+    if rank_cpu_binding == "none":
+        phase1_cpu_args = ["--no-cpu-binding"]
+    else:
+        phase1_cpu_args = ["--cpu-exclude", rank_cpu_exclude] if rank_cpu_exclude else []
     try:
         fingerprint_full = compute_phase1_cache_fingerprint_full(
             resolved_mgd,
@@ -4058,6 +4197,7 @@ def new_mode_flow(
             mgd_is_mapping_yaml=mgd_mapping_yaml,
             factory_system_descriptor=resolved_fsd,
             offline=offline,
+            rank_cpu_args=phase1_cpu_args,
         )
     except FileNotFoundError as e:
         raise click.ClickException(
@@ -4138,7 +4278,12 @@ def new_mode_flow(
                 if offline:
                     print_command(
                         build_generate_rank_bindings_offline_cmd(
-                            executable, resolved_mgd, resolved_fsd, run_dir, mgd_is_mapping_yaml=mgd_mapping_yaml
+                            executable,
+                            resolved_mgd,
+                            resolved_fsd,
+                            run_dir,
+                            mgd_is_mapping_yaml=mgd_mapping_yaml,
+                            rank_cpu_args=phase1_cpu_args,
                         ),
                         prefix=f"{TT_RUN_PREFIX} Phase 1 (generate_rank_bindings --offline) — dry-run, not executed",
                     )
@@ -4152,6 +4297,7 @@ def new_mode_flow(
                         phase1_mpi_args,
                         mgd_is_mapping_yaml=mgd_mapping_yaml,
                         factory_system_descriptor=resolved_fsd,
+                        rank_cpu_args=phase1_cpu_args,
                     )
                     print_command(
                         phase1_cmd,
@@ -4168,6 +4314,7 @@ def new_mode_flow(
                 mpi_args,
                 rankfile_syntax,
                 bindings_input_is_rank_bindings_mapping_yaml=mgd_mapping_yaml,
+                rank_cpu_binding=rank_cpu_binding,
             )
             logger.info(
                 f"{TT_RUN_PREFIX} Dry-run: Phase 2 mpirun command not printed (requires Phase 1 rank binding "
@@ -4191,6 +4338,7 @@ def new_mode_flow(
                 factory_system_descriptor=resolved_fsd,
                 offline=offline,
                 job_timeout=job_timeout,
+                rank_cpu_args=phase1_cpu_args,
             )
         except Phase1Failed as e:
             # tt-run has said how Phase 1 ended (its job end line); return the same code as Phase 2 would: 128 + a
@@ -4226,6 +4374,7 @@ def new_mode_flow(
         mpi_args,
         rankfile_syntax,
         bindings_input_is_rank_bindings_mapping_yaml=mgd_mapping_yaml,
+        rank_cpu_binding=rank_cpu_binding,
     )
 
     # Stale-cache hint only if Phase 1 was skipped via cache; fresh Phase 1 or --force-rediscovery → no hint.
@@ -4248,6 +4397,7 @@ def new_mode_flow(
         rankfile_syntax=rankfile_syntax,
         phase2_failure_hint=phase2_failure_hint,
         tracy_args=tracy_args,
+        rank_cpu_binding=rank_cpu_binding,
         factory_system_descriptor=resolved_fsd,  # Propagate FSD to Phase 2 workload
         # what is left of the --job-timeout after Phase 1 (at least 1 s: Phase 1 stops itself at the budget)
         job_timeout=None if job_timeout is None else max(1.0, job_timeout - (time.monotonic() - flow_t0)),
@@ -4408,6 +4558,25 @@ def new_mode_flow(
         'Examples: --tracy "-r -v --no-device" or --tracy "" for defaults.'
     ),
 )
+@click.option(
+    "--rank-cpu-binding",
+    type=click.Choice(["auto", "cores", "none"]),
+    default="auto",
+    show_default=True,
+    help="With --mesh-graph-descriptor, Phase 1's rankfile gives each rank an equal, contiguous share of its host's "
+    "cores, at least 2, and Open MPI binds the rank to them, so ranks sharing a host do not pin their device worker "
+    "threads onto the same CPUs. It cannot when a host has too few cores per rank, --mpi-args overrides the binding "
+    "(--bind-to, --oversubscribe, --map-by, ...), or TT_METAL_NUMA_BASED_AFFINITY=1. auto: bind when it can, else "
+    "warn and leave ranks unbound (--rank-binding runs: unbound as before). cores: bind, else fail. none: leave "
+    "ranks unbound.",
+)
+@click.option(
+    "--rank-cpu-exclude",
+    callback=lambda ctx, param, value: parse_rank_cpu_exclude(value),
+    default=None,
+    help="With --mesh-graph-descriptor: CPUs to keep every rank off, with the rest of their cores, e.g. '1,2' or "
+    "'0-3', on every host.",
+)
 @click.pass_context
 def main(
     ctx: click.Context,
@@ -4432,6 +4601,8 @@ def main(
     tracy_args: Optional[str],
     job_timeout: Optional[float],
     on_peer_exit: str,
+    rank_cpu_binding: Optional[RankCpuBinding],
+    rank_cpu_exclude: Optional[str],
 ) -> None:
     """tt-run - MPI process launcher for TT-Metal and TTNN distributed applications
 
@@ -4511,6 +4682,9 @@ def main(
                 "--offline generates the cluster from --factory-system-descriptor; do not combine it with --hosts "
                 "or --mock-cluster-rank-binding."
             )
+    rank_cpu_binding = resolve_rank_cpu_binding(
+        rank_cpu_binding, rank_cpu_exclude, mpi_args, new_mode=uses_mesh_graph_inputs
+    )
 
     # Legacy mode: use --rank-binding or --rank-bindings-mapping
     if rank_binding is not None or rank_bindings_mapping is not None:
@@ -4536,6 +4710,7 @@ def main(
             tcp_interface=tcp_interface,
             rankfile_syntax=_parse_rankfile_syntax_option(rankfile_syntax),
             tracy_args=tracy_args,
+            rank_cpu_binding=rank_cpu_binding,
             factory_system_descriptor=factory_system_descriptor,
             job_timeout=job_timeout,
         )
@@ -4572,6 +4747,8 @@ def main(
             rankfile_syntax=_parse_rankfile_syntax_option(rankfile_syntax),
             force_rediscovery=force_rediscovery,
             tracy_args=tracy_args,
+            rank_cpu_binding=rank_cpu_binding,
+            rank_cpu_exclude=rank_cpu_exclude,
             factory_system_descriptor=factory_system_descriptor,
             offline=offline,
             job_timeout=job_timeout,
