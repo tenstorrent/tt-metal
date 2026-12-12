@@ -2,6 +2,7 @@
 # SPDX-License-Identifier: Apache-2.0
 
 from dataclasses import dataclass
+from enum import Enum
 
 import pytest
 import torch
@@ -41,6 +42,7 @@ from helpers.test_variant_parameters import (
     NUM_FACES,
     NUM_TILES_IN_BLOCK,
     TILE_COUNT,
+    TemplateParameter,
     generate_input_dim,
 )
 from helpers.tilize_untilize import tilize_block, untilize_block
@@ -160,6 +162,58 @@ def get_reduce_perf_formats(pool_type: ReducePool) -> list[InputOutputFormat]:
     return reduce_format_pairs(pool_type, REDUCE_PERF_FORMATS)
 
 
+class SfpuReduceDispatch(Enum):
+    """How the math thread calls the reduce.
+
+    Direct calls calculate_reduce inside one open SFPU section per Dest block. Api calls it through
+    SFPU_UNARY_CALL, as the compute API's sfpu_reduce does, which opens and drains the SFPU on every
+    call. ApiReinit also runs sfpu_reduce_init before every call, as a kernel that interleaves the
+    reduce with another SFPU op must.
+    """
+
+    Direct = "Direct"
+    Api = "Api"
+    ApiReinit = "ApiReinit"
+
+
+@dataclass
+class SFPU_REDUCE_DISPATCH(TemplateParameter):
+    sfpu_reduce_dispatch: SfpuReduceDispatch = SfpuReduceDispatch.Direct
+
+    def convert_to_cpp(self) -> str:
+        api = self.sfpu_reduce_dispatch != SfpuReduceDispatch.Direct
+        reinit = self.sfpu_reduce_dispatch == SfpuReduceDispatch.ApiReinit
+        return (
+            f"constexpr bool SFPU_REDUCE_API_DISPATCH = {str(api).lower()};\n"
+            f"constexpr bool SFPU_REDUCE_REINIT_PER_CALL = {str(reinit).lower()};"
+        )
+
+
+# The single tile and the Dest-full blocks that the perf sweep times (the Quasar perf sweep times the
+# same blocks), where the functional validity check accepts them.
+SFPU_REDUCE_PERF_DIMENSIONS = [[32, 32], [128, 32], [32, 128], [64, 64]]
+
+
+def get_reduce_dispatch_modes(
+    formats: InputOutputFormat,
+    dest_acc: DestAccumulation,
+    input_bounds: tuple[int, int],
+    input_dimensions: list[int],
+    reduced_extent: int,
+) -> list[SfpuReduceDispatch]:
+    """The API dispatch paths change only how the reduce is called, not its arithmetic, so they are
+    checked on the perf sweep's shapes and dest_acc, with one stimulus range and full tiles.
+    """
+    if (
+        dest_acc == DestAccumulation.Yes
+        and input_dimensions in SFPU_REDUCE_PERF_DIMENSIONS
+        and reduced_extent == TILE_DIM
+        and input_bounds == get_format_input_bounds(formats)[0]
+    ):
+        return list(SfpuReduceDispatch)
+    return [SfpuReduceDispatch.Direct]
+
+
 SFPU_REDUCE_PERF_SWEEP = dict(
     formats=get_reduce_perf_formats,
     dest_acc=[DestAccumulation.Yes],
@@ -214,8 +268,22 @@ def _sfpu_reduce_config_kwargs(
     is_perf,
     loop_factor,
     twos_complement=False,
+    num_blocks=None,
+    num_tiles_in_block=None,
+    sfpu_reduce_dispatch=SfpuReduceDispatch.Direct,
 ):
+    if num_blocks is None or num_tiles_in_block is None:
+        num_blocks, num_tiles_in_block = get_num_blocks_and_num_tiles_in_block(
+            DestSync.Half,
+            dest_acc,
+            formats,
+            input_dimensions,
+            TILE_DIMENSIONS,
+            BlocksCalculationAlgorithm.Standard,
+        )
     runtimes = [
+        NUM_BLOCKS(num_blocks),
+        NUM_TILES_IN_BLOCK(num_tiles_in_block),
         TILE_COUNT(tile_cnt),
         LOOP_FACTOR(loop_factor),
         # The kernel is written for full 32x32 tiles (four faces).
@@ -230,6 +298,7 @@ def _sfpu_reduce_config_kwargs(
             # The kernel only syncs Dest in halves.
             DEST_SYNC(DestSync.Half),
             MATH_OP(mathop=mathop, pool_type=pool_type),
+            SFPU_REDUCE_DISPATCH(sfpu_reduce_dispatch),
         ],
         "runtimes": runtimes,
         "variant_stimuli": StimuliConfig(
@@ -288,6 +357,7 @@ def _run_functional_sfpu_reduce(
     num_blocks,
     num_tiles_in_block,
     twos_complement=False,
+    sfpu_reduce_dispatch=SfpuReduceDispatch.Direct,
 ):
     test_config_kwargs = _sfpu_reduce_config_kwargs(
         formats,
@@ -301,12 +371,10 @@ def _run_functional_sfpu_reduce(
         is_perf=False,
         loop_factor=1,
         twos_complement=twos_complement,
+        num_blocks=num_blocks,
+        num_tiles_in_block=num_tiles_in_block,
+        sfpu_reduce_dispatch=sfpu_reduce_dispatch,
     )
-    test_config_kwargs["runtimes"] = [
-        NUM_BLOCKS(num_blocks),
-        NUM_TILES_IN_BLOCK(num_tiles_in_block),
-        *test_config_kwargs["runtimes"],
-    ]
     return _run_sfpu_reduce(test_config_kwargs)
 
 
@@ -448,6 +516,7 @@ def is_valid_reduce_dimension(mathop, dest_acc, formats, dim):
         if is_valid_reduce_dimension(mathop, dest_acc, formats, dim)
     ],
     reduced_extent=get_reduce_extents,
+    sfpu_reduce_dispatch=get_reduce_dispatch_modes,
 )
 def test_sfpu_reduce(
     formats,
@@ -457,6 +526,7 @@ def test_sfpu_reduce(
     input_bounds,
     input_dimensions,
     reduced_extent,
+    sfpu_reduce_dispatch,
 ):
 
     skip_if_32bit_input_without_dest_acc(formats, dest_acc)
@@ -557,6 +627,7 @@ def test_sfpu_reduce(
         num_blocks=num_blocks,
         num_tiles_in_block=num_tiles_in_block,
         twos_complement=use_int32_twos_complement(formats, pool_type, mathop),
+        sfpu_reduce_dispatch=sfpu_reduce_dispatch,
     )
 
     res_tensor = result_tensor(res_from_L1, formats.output_format)

@@ -194,6 +194,7 @@ DB_SCHEMA = [
     Column("sdpa_row_stride", "int64", True, "configuration"),
     Column("sfpu_bcast_dim", "string", True, "configuration"),
     Column("sign_magnitude", "bool", True, "configuration"),
+    Column("sfpu_reduce_dispatch", "string", True, "configuration"),
     Column("signal_granularity", "int64", True, "configuration"),
     Column("softmax_k", "int64", True, "configuration"),
     Column("softmax_num_rows", "int64", True, "configuration"),
