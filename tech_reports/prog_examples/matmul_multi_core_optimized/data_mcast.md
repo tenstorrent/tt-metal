@@ -131,37 +131,37 @@ Below, let's set some core ID\'s associated with a specific sender-receiver kern
 
 auto mm_reader_kernel_in0_sender_in1_sender_id = tt_metal::CreateKernel(
     program,
-    "tt_metal/programming_examples/matmul_common/kernels/dataflow/reader_bmm_tile_layout_in0_sender_in1_sender.cpp",
+    "tt_metal/programming_examples/matmul/matmul_common/kernels/dataflow/reader_bmm_tile_layout_in0_sender_in1_sender.cpp",
     in0_sender_in1_sender,
     tt_metal::DataMovementConfig{.processor = tt_metal::DataMovementProcessor::RISCV_1, .noc = tt_metal::NOC::RISCV_0_default, .compile_args = reader_compile_time_args});
 
 auto mm_reader_kernel_in0_sender_in1_receiver_id = tt_metal::CreateKernel(
     program,
-    "tt_metal/programming_examples/matmul_common/kernels/dataflow/reader_bmm_tile_layout_in0_sender_in1_receiver.cpp",
+    "tt_metal/programming_examples/matmul/matmul_common/kernels/dataflow/reader_bmm_tile_layout_in0_sender_in1_receiver.cpp",
     in0_sender_in1_receiver,
     tt_metal::DataMovementConfig{.processor = tt_metal::DataMovementProcessor::RISCV_1, .noc = tt_metal::NOC::RISCV_0_default, .compile_args = reader_compile_time_args});
 
 auto mm_reader_kernel_in0_receiver_in1_sender_id = tt_metal::CreateKernel(
     program,
-    "tt_metal/programming_examples/matmul_common/kernels/dataflow/reader_bmm_tile_layout_in0_receiver_in1_sender.cpp",
+    "tt_metal/programming_examples/matmul/matmul_common/kernels/dataflow/reader_bmm_tile_layout_in0_receiver_in1_sender.cpp",
     in0_receiver_in1_sender,
     tt_metal::DataMovementConfig{.processor = tt_metal::DataMovementProcessor::RISCV_1, .noc = tt_metal::NOC::RISCV_1_default, .compile_args = reader_compile_time_args});
 
 auto mm_reader_kernel_in0_receiver_in1_receiver_id = tt_metal::CreateKernel(
     program,
-    "tt_metal/programming_examples/matmul_common/kernels/dataflow/reader_bmm_tile_layout_in0_receiver_in1_receiver.cpp",
+    "tt_metal/programming_examples/matmul/matmul_common/kernels/dataflow/reader_bmm_tile_layout_in0_receiver_in1_receiver.cpp",
     in0_receiver_in1_receiver,
     tt_metal::DataMovementConfig{.processor = tt_metal::DataMovementProcessor::RISCV_1, .noc = tt_metal::NOC::RISCV_1_default, .compile_args = reader_compile_time_args});
 
 auto unary_writer_kernel_noc0_id = tt_metal::CreateKernel(
     program,
-    "tt_metal/programming_examples/matmul_common/kernels/dataflow/writer_bmm_tile_layout.cpp",
+    "tt_metal/programming_examples/matmul/matmul_common/kernels/dataflow/writer_bmm_tile_layout.cpp",
     all_except_left_column,
     tt_metal::DataMovementConfig{.processor = tt_metal::DataMovementProcessor::RISCV_0, .noc = tt_metal::NOC::RISCV_0_default, .compile_args = writer_compile_time_args});
 
 auto unary_writer_kernel_noc1_id = tt_metal::CreateKernel(
     program,
-    "tt_metal/programming_examples/matmul_common/kernels/dataflow/writer_bmm_tile_layout.cpp",
+    "tt_metal/programming_examples/matmul/matmul_common/kernels/dataflow/writer_bmm_tile_layout.cpp",
     left_column,
     tt_metal::DataMovementConfig{.processor = tt_metal::DataMovementProcessor::RISCV_0, .noc = tt_metal::NOC::RISCV_1_default, .compile_args = writer_compile_time_args});
 ```
@@ -175,55 +175,18 @@ You can see there are many arguments with which to experiment with, such as mcas
     in0_mcast_dest_noc_end_x
     in0_mcast_dest_noc_end_y
 
-## New Compute Kernel: Fused Bias Addition and Activation Functions
+## Compute Kernel
 
-Like all the examples preceding, we call our compute kernel as usual, except here we introduce a new one called `bmm_large_block_zm_fused_bias_activation`.
+The multicast example uses `bmm_large_block_zm` to multiply tiles and accumulate partial results across input blocks.
 
-``` cpp
+```cpp
 auto mm_kernel_id = tt_metal::CreateKernel(
     program,
-    "tt_metal/programming_examples/matmul_common/kernels/compute/bmm_large_block_zm_fused_bias_activation.cpp",
+    "tt_metal/programming_examples/matmul/matmul_common/kernels/compute/bmm_large_block_zm.cpp",
     all_cores,
     tt_metal::ComputeConfig{.math_fidelity = math_fidelity, .compile_args = compute_kernel_args}
 );
 ```
-
-a.  **Flow Control through Conditionals**
-
-When bias fusion is enabled ([FUSE_BIAS]{ title-ref}), intermediate results are directly packed and may not require reloading for subsequent operations within the same batch, indicated by [enable_reload = false]. We can employ this as a means of minimizing mem-to-mem operations.
-
-For kernels without bias fusion or when the [PACKER_L1_ACC] is not defined, we determine whether intermediate results need to be reloaded based on the computation phase (ie. our [spill] condition and the current [block]{.title-ref}). This ensures that for operations that accumulate results over multiple blocks, intermediate data is correctly managed across iterations.
-
-b.  **Bias Broadcasting Mechanism**
-
-    ``` cpp
-    add_bcast_rows_init(mm_partials_cb_id, bias_cb_id);
-    for (uint32_t i = 0, j = 0; j < out_subblock_h; j++) {
-        uint32_t bcast_tile_idx = in1_index_subblock_offset;
-        for (uint32_t k = 0; k < out_subblock_w; k++, i++) {
-            add_tiles_bcast_rows(mm_partials_cb_id, bias_cb_id, i, bcast_tile_idx, i);
-            bcast_tile_idx++;
-        }
-    }
-    ```
-
-c.  **In-place Activation Function**
-
-    ``` cpp
-    #ifdef SFPU_OP_INIT_ACTIVATION
-    for (uint32_t i = 0; i < out_subblock_num_tiles; i++) {
-        SFPU_OP_FUNC_ACTIVATION
-    }
-    #endif
-    ```
-
-d.  **Handling Partial Results**
-
-    ``` cpp
-    if (enable_reload) {
-        reload_from_cb_to_dst(in0_cb_id, in1_cb_id, mm_partials_cb_id, out_subblock_num_tiles, out_subblock_w, out_subblock_h, in0_block_w);
-    }
-    ```
 
 ## Semaphores
 
