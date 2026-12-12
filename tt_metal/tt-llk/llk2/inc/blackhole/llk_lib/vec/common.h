@@ -15,9 +15,13 @@
 //                                                          (llk_lib/vec.h) owns the tile and face walk; Loop holds
 //                                                          the iteration count and the row step of the region.
 // A function that schedules its face by hand ignores Loop's body form and reads Loop::iterations / Loop::step.
+// Optional: template <vec_params P> static constexpr bool whole_tile(); true makes the driver call face once per
+// tile on All, with Loop = vec_loop<32, 1> (its own Dest steps cross the four faces in order: 1.0's
+// VectorMode::None with 32 iterations). Without it, or false, the driver walks the faces.
 // Only the SFPU threads (math, pack) compile SFPI: LLK2_SFPU_THREAD.
 
 #include <cstdint>
+#include <type_traits>
 
 #include "resolver/plan.h"
 #include "resolver/vec_function.h"
@@ -39,11 +43,24 @@ struct vec_params
     VecRegion region        = VecRegion::All;
     bool dest_fp32          = false;
     std::uint32_t num_faces = 4;
+    std::uint32_t scale     = 0; // exp's input scale, FP32 bits (MathPlan.scale)
 };
 
 // The function's code; specialized in llk_lib/vec/<function>.h.
 template <VecFunction F>
 struct vec_function;
+
+// Whether vec_function<F> walks a whole tile in one face call for P (its optional whole_tile<P>()).
+template <VecFunction F, vec_params P, class = void>
+struct vec_walks_whole_tile : std::false_type
+{
+};
+
+template <VecFunction F, vec_params P>
+struct vec_walks_whole_tile<F, P, std::void_t<decltype(vec_function<F>::template whole_tile<P>())>>
+    : std::bool_constant<vec_function<F>::template whole_tile<P>()>
+{
+};
 
 // Iterations of one face; each is the body on dst_reg[0], then Dest moves Step vectors (2 * Step rows).
 template <std::uint32_t Iterations, std::uint32_t Step>
