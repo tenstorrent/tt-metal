@@ -8,6 +8,7 @@
 
 #include <tt-metalium/vocabulary/core_coord.hpp>
 #include <tt_stl/reflection.hpp>
+#include <tt-metalium/experimental/llk2_switch.hpp>
 
 #include "ttnn/distributed/types.hpp"
 #include "ttnn/global_semaphore.hpp"
@@ -56,6 +57,10 @@ struct DitFusedDistributedRmsnormParams {
     // pins the worker set and the stats scratch. Absent: one program per row count.
     std::optional<uint32_t> row_capacity;
 
+    // LLK 2.0 switch, read at launch (Switch::at_launch in the prim launch), so it is in the program-cache key
+    // (compute_program_hash). With it on, the factory selects the 2.0 compute kernel for the variants it supports.
+    tt::tt_metal::experimental::llk2::Switch llk2{};
+
     DitFusedDistributedRmsnormParams(
         float epsilon,
         uint32_t num_heads_per_device,
@@ -89,7 +94,7 @@ struct DitFusedDistributedRmsnormParams {
     auto attributes() const {
         using ttsl::reflection::Attribute;
         std::vector<std::tuple<std::string, Attribute>> attrs;
-        attrs.reserve(12);
+        attrs.reserve(14);
         attrs.emplace_back("epsilon", epsilon);
         attrs.emplace_back("num_heads_per_device", num_heads_per_device);
         attrs.emplace_back("per_head_norm", per_head_norm);
@@ -102,6 +107,8 @@ struct DitFusedDistributedRmsnormParams {
         attrs.emplace_back("topology", topology);
         attrs.emplace_back("compute_kernel_config", compute_kernel_config);
         attrs.emplace_back("row_capacity", row_capacity);
+        attrs.emplace_back("llk2_on", llk2.on);
+        attrs.emplace_back("llk2_keep_1_0", llk2.keep_1_0);
         return attrs;
     }
 };
