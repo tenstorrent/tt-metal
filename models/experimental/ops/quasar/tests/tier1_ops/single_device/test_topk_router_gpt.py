@@ -80,7 +80,7 @@ CASES = [
         ),
         "quasar_status": (
             "Metal 2.0 host, but needs >= 8 DRAM-bank-aligned worker cores (topk_router_gpt_p"
-            "rogram_factory.cpp:99-106); Quasar (tt-sim soc quasar_32_arch_ttsim.yaml) has 2 "
+            "rogram_factory.cpp:99-106); Quasar (tt-sim soc quasar_32_arch.yaml) has 2 "
             "DRAM channels -> TT_FATAL"
         ),
         "id": "00_32x2880_bf16_i-dram_9a1b6e",

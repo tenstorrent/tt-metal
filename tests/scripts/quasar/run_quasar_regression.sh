@@ -87,7 +87,7 @@ Required environment variables:
 
 With --ttsim, the only required variable is TT_METAL_SIMULATOR: the path to the
 Quasar ttsim library (libttsim_qsr.so, possibly renamed libttsim.so), with
-soc_descriptor.yaml (a copy of tt_metal/soc_descriptors/quasar_32_arch_ttsim.yaml)
+soc_descriptor.yaml (a copy of tt_metal/soc_descriptors/quasar_32_arch.yaml)
 in the same directory. The NNG variables are not used. ttsim has one grid, so
 every config entry runs on the same library; --config still filters entries.
 TT_METAL_SLOW_DISPATCH_MODE=1 is exported because ttsim has no fast dispatch.
@@ -209,7 +209,7 @@ if [[ "$SIM_KIND" == ttsim ]]; then
     # ttsim derives the SoC descriptor path from the library path.
     if [[ ! -f "$(dirname "$TT_METAL_SIMULATOR")/soc_descriptor.yaml" ]]; then
         echo "ERROR: soc_descriptor.yaml is missing next to $TT_METAL_SIMULATOR"
-        echo "       Copy tt_metal/soc_descriptors/quasar_32_arch_ttsim.yaml there as soc_descriptor.yaml."
+        echo "       Copy tt_metal/soc_descriptors/quasar_32_arch.yaml there as soc_descriptor.yaml."
         exit 1
     fi
     TT_METAL_SIMULATOR="$(cd "$(dirname "$TT_METAL_SIMULATOR")" && pwd)/$(basename "$TT_METAL_SIMULATOR")"
