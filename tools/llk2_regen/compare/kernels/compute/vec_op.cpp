@@ -8,8 +8,9 @@
 // (fill_tile_bitcast), VEC_CLAMP (clamp_tile, s0 and s1), VEC_ADD (add_unary_tile), VEC_MUL (mul_unary_tile),
 // VEC_RECIP (recip_tile; with VEC_RECIP_FAST its Approximate mode), VEC_RECIP_FIRST_COLUMN (SDPA's
 // recip_tile_first_column: llk_math_eltwise_unary_sfpu_init + sfpu_reciprocal_init<APPROX>, then
-// calculate_recip_first_column over VectorMode::C, as compute_common.hpp recip_block_inplace); each after its *_init.
-// VEC_LEFT_FACES: VectorMode::C (VEC_ADD, VEC_MUL and VEC_RECIP only).
+// calculate_recip_first_column over VectorMode::C, as compute_common.hpp recip_block_inplace); VEC_SILU (silu_tile);
+// each after its *_init.
+// VEC_LEFT_FACES: VectorMode::C (VEC_ADD, VEC_MUL, VEC_RECIP and VEC_SILU only; silu through silu_tile's own call).
 // Named args: s0, s1 (FP32 bit patterns). Runtime args: [num_blocks, block]; CBs: in0 = c_0, out = c_16.
 
 #include <cstdint>
@@ -66,6 +67,8 @@ void kernel_main() {
     recip_tile_init<VEC_RECIP_ACC, VEC_RECIP_MODE>();
 #elif defined(VEC_RECIP_FIRST_COLUMN)
     MATH(SFPU_UNARY_INIT_FN(reciprocal, sfpu::sfpu_reciprocal_init, (APPROX)));
+#elif defined(VEC_SILU)
+    silu_tile_init();
 #else
     binop_with_scalar_tile_init();
 #endif
@@ -93,6 +96,10 @@ void kernel_main() {
 #elif defined(VEC_RECIP_FIRST_COLUMN)
             MATH(SFPU_UNARY_CALL(
                 DST_SYNC_MODE, DST_ACCUM_MODE, calculate_recip_first_column, (DST_ACCUM_MODE), i, VectorMode::C));
+#elif defined(VEC_SILU) && defined(VEC_LEFT_FACES)
+            MATH(SFPU_UNARY_CALL(DST_SYNC_MODE, DST_ACCUM_MODE, calculate_silu, (DST_ACCUM_MODE, 8), i, VectorMode::C));
+#elif defined(VEC_SILU)
+            silu_tile(i);
 #endif
         }
         tile_regs_commit();

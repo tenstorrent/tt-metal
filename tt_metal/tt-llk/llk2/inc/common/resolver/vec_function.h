@@ -35,6 +35,7 @@ enum class VecFunction : std::uint16_t
     Welford,         // fold each row of tiles into a running mean / M2 per column
     WelfordFinalize, // mean and M2 / n into row 0
     Reciprocal, // 1 / x
+    Silu,       // x / (1 + e^-x) (x * sigmoid(x))
 };
 
 // Which of a function's algorithms runs. Every function has Exact; the Resolver says which others it has.

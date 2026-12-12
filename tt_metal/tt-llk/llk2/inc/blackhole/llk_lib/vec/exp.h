@@ -254,6 +254,85 @@ inline constexpr float poly4_c2 = 0.49998365704615426417337683145647067790385638
 inline constexpr float poly4_c3 = 0.16792157982882225102649214918047336097544632172075f;
 inline constexpr float poly4_c4 = 4.1959439860014343843000081999668024587178974865521e-2;
 
+// ---- SFPI value forms (e^a of a value in an LReg, for functions built on exp: vec_silu) ------------------------
+// 1.0's SFPI exps, the same operations in the same order: exp_fp32_value is _sfpu_exp_fp32_accurate_ (the guarded
+// base-e form: +inf -> +inf, -inf -> +0, NaN -> NaN), the same Juffa algorithm and constants as the Exact 32-bit
+// form above; exp_21f_value is _sfpu_exp_21f_bf16_<true> (xlog2 clamped to [0, 255], no rounding to bf16). The
+// constants a caller keeps in LRegs across its row loop come in as arguments, each a float, an sfpi::vFloat or a
+// vConstFloatPrgmN, as 1.0 passes them (the values are the same either way, only where they are loaded differs).
+
+inline constexpr float sfpi_log2e      = 1.4426950216293334961f; // 0x3FB8AA3B: fp32_log2e, bf16_one_ln2
+inline constexpr float sfpi_neg_ln2_hi = -6.93145752e-1f;
+inline constexpr float sfpi_fp32_p0    = 1.37805939e-3f;
+inline constexpr float sfpi_fp32_p1    = 8.37312452e-3f;
+inline constexpr float sfpi_21f_c0     = 1.0017248f;
+inline constexpr float sfpi_21f_c1     = 7.839635491371155e-08f;
+inline constexpr float sfpi_21f_c2     = 4.791750143340323e-15f;
+static_assert(bits(sfpi_log2e) == fp32_log2e && bits(sfpi_neg_ln2_hi) == fp32_neg_ln2_hi && bits(sfpi_fp32_p1) == fp32_p1);
+static_assert(bits(sfpi_21f_c2) == bf16_c2);
+
+#if LLK2_SFPU_THREAD
+template <class K, class H, class P0, class P1>
+sfpi_inline sfpi::vFloat exp_fp32_value(sfpi::vFloat a, K log2e, H neg_ln2_hi, P0 p0, P1 p1)
+{
+    sfpi::vInt i, e;
+    sfpi::vFloat f, r, j, y;
+    sfpi::vSMag16 sm;
+
+    // j = round(a / ln2), interleaved with the polynomial's first coefficient; f = a - j ln2 (two-part Cody-Waite).
+    j  = log2e * a;
+    r  = p0;
+    sm = sfpi::convert<sfpi::vSMag16>(j, sfpi::RoundMode::Nearest);
+    j  = sfpi::convert<sfpi::vFloat>(sm, sfpi::RoundMode::Nearest);
+    f  = j * neg_ln2_hi + a;
+    f  = j * -1.42860677e-6f + f;
+
+    // r = exp(f) on [-ln2/2, ln2/2], interleaved with i = j as two's complement.
+    r = r * f + p1;
+    r = r * f + 4.16695364e-2f;
+    r = r * f + 1.66664720e-1f;
+    r = r * f + 4.99999851e-1f;
+    i = sfpi::abs(sfpi::as<sfpi::vInt>(sm));
+    y = r * f + 1.0f;
+    i = sfpi::as<sfpi::vInt>(sfpi::copysgn(sfpi::as<sfpi::vFloat>(i), j));
+    r = y * f + 1.0f;
+
+    // y = 2^i r; infinity (or NaN) where the exponent overflows, 0 where it underflows.
+    y *= __builtin_inff();
+    e = sfpi::exexp(r, sfpi::ExponentMode::Biased) + i;
+    v_if (sfpi::nearby(e < 255))
+    {
+        y = sfpi::setexp(r, e);
+        v_if (sfpi::nearby(e < 1))
+        {
+            y = 0.0f;
+        }
+        v_endif;
+    }
+    v_endif;
+    return y;
+}
+
+template <class K, class C0, class C1, class C2>
+sfpi_inline sfpi::vFloat exp_21f_value(sfpi::vFloat val, K one_ln2, C0 c0, C1 c1, C2 c2)
+{
+    // xlog2 = val / ln2 + 127 clamped to [0, 255]; its integer part shifted into place as an integer (z).
+    sfpi::vFloat xlog2            = val * one_ln2 + 127.f;
+    xlog2                         = sfpi::clamp(xlog2, 0.0f, 255.0f);
+    const sfpi::vInt exp_of_xlog2 = sfpi::exexp(xlog2);
+    sfpi::vInt man                = sfpi::exman(xlog2, sfpi::MantissaMode::ImplicitOne);
+    man                           = sfpi::shft(man, exp_of_xlog2, sfpi::ShiftMode::Logical);
+    const sfpi::vFloat z          = sfpi::as<sfpi::vFloat>(man);
+
+    // 2^integer as the exponent, 2^fraction as c0 + f (c1 + f c2) in the raw fraction bits.
+    const sfpi::vInt exponential_part = sfpi::exexp(z, sfpi::ExponentMode::Biased);
+    const sfpi::vMag fractional_part  = sfpi::exman(z);
+    sfpi::vFloat frac                 = sfpi::convert<sfpi::vFloat>(fractional_part, sfpi::RoundMode::Nearest);
+    frac                              = c0 + frac * (c1 + frac * c2);
+    return sfpi::setexp(frac, exponential_part);
+}
+#endif
+
 } // namespace vec_exp_detail
 
 template <>

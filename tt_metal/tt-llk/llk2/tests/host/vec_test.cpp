@@ -133,6 +133,19 @@ static_assert(resolved<vec_op, acc, acc, recip>.plan.math.vec == VecFunction::Re
 static_assert(resolved<vec_op, one_tile, one_tile, recip_even>.plan.math.vec_region == VecRegion::LeftFacesEvenColumns);
 static_assert(resolved<vec_op, acc, acc, recip_fast>.plan.math.vec_form == VecForm::Fast);
 
+// vec_silu (llk2::vec_silu): Exact on All and LeftFaces, Math or Pack; no Fast (1.0's APPROX does not change silu),
+// no first-column region.
+constexpr vec_call silu {VecFunction::Silu, {}};
+constexpr vec_call silu_left_pack {VecFunction::Silu, {VecForm::Exact, VecRegion::LeftFaces, Thread::Pack}};
+constexpr vec_call silu_fast {VecFunction::Silu, {VecForm::Fast, VecRegion::All, Thread::Math}};
+constexpr vec_call silu_even {VecFunction::Silu, {VecForm::Exact, VecRegion::LeftFacesEvenColumns, Thread::Math}};
+static_assert(accepted<vec_op, acc, acc, silu>);
+static_assert(accepted<vec_op, acc2x2, acc2x2, silu_left_pack>);
+static_assert(!accepted_parts<vec_op, acc, acc, silu_fast>.modifiers);
+static_assert(!accepted_parts<vec_op, acc, acc, silu_even>.modifiers);
+static_assert(!accepted_parts<vec_op, other, other, silu>.dest_mode);
+static_assert(resolved<vec_op, acc, acc, silu>.plan.math.vec == VecFunction::Silu);
+
 } // namespace
 
 int main()
