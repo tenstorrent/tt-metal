@@ -1230,7 +1230,7 @@ void py_module(nb::module_& mod) {
         "becomes ``exit_code``. False when the job has no peers or the rank already failed.");
     mod.def("request_job_stop", &rank_control::request_job_stop, nb::arg("reason"));
     mod.def("has_local_rank_failure", &job_stop::has_local_failure);
-    mod.def("teardown", [] { rank_process::teardown(); }, "Exit with the recorded failure code or 128 + SIGTERM.");
+    mod.def("teardown", &rank_process::exit_rank_immediately, "Exit with the recorded failure code or 128 + SIGTERM.");
     mod.def(
         "revoke_and_shrink",
         []() {

@@ -16,7 +16,7 @@ Each runs when the resource it protects becomes available.
 | `register_device_exit_handlers_locked` | Once, on first MetalContext creation. An MPI-only rank can run without creating one. | `destroy_contexts_at_exit` closes remaining local meshes on a stopping rank and destroys its contexts. The simulator exit guard runs before this cleanup and simulator termination runs after it. See [metal_context.cpp](../../impl/context/metal_context.cpp). |
 
 Receiving SIGTERM and running process-exit callbacks are separate events. A cooperative owner can unwind and
-close its mesh. If native code must exit immediately, `rank_process::teardown` uses `_exit`, which skips exit callbacks.
+close its mesh. If native code must exit immediately, `rank_process::exit_rank_immediately` uses `_exit`, which skips exit callbacks.
 
 Target stack: Open MPI 5.0.7 (ULFM build), PRRTE 3.0.8, PMIx 5.0.5.
 

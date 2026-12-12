@@ -352,9 +352,9 @@ std::atomic<bool> owner_handles_stop{false};
 
 void set_world_rank(Rank rank) { world_rank_for_teardown.store(*rank); }
 
-void teardown(ExitMode mode) {
+void log_teardown_once(const job_stop::RankFailure& outcome) {
     static std::once_flag teardown_once;
-    const auto [code, reason] = job_stop::teardown_outcome();
+    const auto& [code, reason] = outcome;
     std::call_once(teardown_once, [&] {
         const int rank = world_rank_for_teardown.load();
         const auto rank_label = rank < 0 ? std::string("initializing") : std::to_string(rank);
@@ -363,9 +363,12 @@ void teardown(ExitMode mode) {
         // MPI and stdio can be busy on another thread.
         (void)!::write(STDERR_FILENO, line.data(), line.size());
     });
-    if (mode == ExitMode::ExitImmediately) {
-        ::_exit(code);
-    }
+}
+
+[[noreturn]] void exit_rank_immediately() {
+    const auto outcome = job_stop::teardown_outcome();
+    log_teardown_once(outcome);
+    ::_exit(outcome.code);
 }
 
 static void on_stop() {
@@ -373,7 +376,7 @@ static void on_stop() {
         std::this_thread::sleep_for(std::chrono::milliseconds(1));
     }
     if (!owner_handles_stop.load()) {
-        teardown();
+        exit_rank_immediately();
     }
 }
 
@@ -417,7 +420,7 @@ void report_uncaught_exception(bool launched_multi_rank) {
             // std::terminate does not unwind the mesh owner. Run the ordinary process exit handlers.
             std::exit(job_stop::teardown_outcome().code);
         }
-        teardown();
+        exit_rank_immediately();
     }
 }
 }  // namespace rank_process

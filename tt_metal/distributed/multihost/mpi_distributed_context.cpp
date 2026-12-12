@@ -349,7 +349,7 @@ void MpiWait::release_buffers(MPI_Request& request, Interruption cause) {
     } else {
         return;  // A barrier has no caller-owned buffer.
     }
-    rank_process::teardown();
+    rank_process::exit_rank_immediately();
 }
 
 MpiWait::Interruption MpiWait::interruption() {
@@ -376,7 +376,7 @@ MpiWait::Interruption MpiWait::interruption() {
 [[noreturn]] void MpiWait::leave_stopping_wait(bool can_unwind, const std::string& reason) const {
     if (job_stop::stop_signal_seen()) {
         if (!can_unwind) {
-            rank_process::teardown();
+            rank_process::exit_rank_immediately();
         }
         if (::gettid() == ::getpid()) {
             rank_process::owner_handles_stop = true;
@@ -546,18 +546,20 @@ static void handle_mpi_process_exit(int status, void*) {
         if (status != 0 && !job_stop::is_terminating()) {
             const std::string reason = "exited with code " + std::to_string(status);
             rank_control::fail(status, reason);
-            rank_process::teardown();
+            rank_process::exit_rank_immediately();
         }
         if (job_stop::is_terminating()) {
-            const auto mode = status == job_stop::teardown_outcome().code ? rank_process::ExitMode::FinishExitHandlers
-                                                                          : rank_process::ExitMode::ExitImmediately;
-            rank_process::teardown(mode);
-            return;  // Let the remaining exit handlers run without fencing on a missing peer.
+            const auto outcome = job_stop::teardown_outcome();
+            if (status == outcome.code) {
+                rank_process::log_teardown_once(outcome);
+                return;  // Let the remaining process-exit hooks close local resources.
+            }
+            rank_process::exit_rank_immediately();
         }
     }
     MPI_Finalize();
     if (job_stop::stop_signal_seen()) {
-        rank_process::teardown();
+        rank_process::exit_rank_immediately();
     }
 }
 
@@ -1177,7 +1179,7 @@ void MPIContext::abort(int error_code) const {
         rank_control::fail(error_code, reason);
         if (job_stop::in_rank_wrapper()) {
             rank_control::request_job_stop(reason);
-            rank_process::teardown();
+            rank_process::exit_rank_immediately();
         }
     }
     MPI_Abort(comm_, error_code);

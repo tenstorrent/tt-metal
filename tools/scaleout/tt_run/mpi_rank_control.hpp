@@ -93,9 +93,8 @@ enum class Signals { StopOnly, StopAndNotify };
 void install_signal_handlers(Signals signals, bool owner_will_handle_stop);
 void report_uncaught_exception(bool launched_multi_rank);
 void set_world_rank(Rank rank);  // Cache MPI_COMM_WORLD rank for diagnostics during shutdown.
-enum class ExitMode { ExitImmediately, FinishExitHandlers };
-// FinishExitHandlers is for the process exit hook when the rank is already exiting with its interrupt status.
-void teardown(ExitMode mode = ExitMode::ExitImmediately);
+void log_teardown_once(const job_stop::RankFailure& outcome);
+[[noreturn]] void exit_rank_immediately();
 }  // namespace rank_process
 
 }  // namespace tt::tt_metal::distributed::multihost
