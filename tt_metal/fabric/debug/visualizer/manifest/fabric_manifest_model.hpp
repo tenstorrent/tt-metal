@@ -481,12 +481,12 @@ struct DownstreamEdgeFields {
     std::optional<StreamReg<uint32_t>> free_slots;
     std::optional<L1At<uint32_t>> teardown_sem;
     // Where the landing channel is, as this router is told. Plain numbers, not regions: the addresses are in the
-    // landing router's L1.
-    uint32_t landing_ring_buffer_base = 0;
-    uint32_t landing_noc_x = 0;
-    uint32_t landing_noc_y = 0;
-    uint32_t landing_connection = 0;
-    uint32_t landing_conn_info = 0;
+    // landing router's L1. Null on an ERISC without the receiver role.
+    std::optional<uint32_t> landing_ring_buffer_base;
+    std::optional<uint32_t> landing_noc_x;
+    std::optional<uint32_t> landing_noc_y;
+    std::optional<uint32_t> landing_connection;
+    std::optional<uint32_t> landing_conn_info;
 };
 
 // A persistent connection on one VC from this router to a sender channel of a router on the same chip and routing

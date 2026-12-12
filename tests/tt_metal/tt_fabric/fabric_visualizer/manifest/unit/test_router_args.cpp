@@ -16,6 +16,8 @@
 #include <utility>
 #include <vector>
 
+#include <fmt/format.h>
+
 #include "tt_metal/fabric/debug/visualizer/manifest/fabric_manifest_fields.hpp"
 #include "tt_metal/fabric/debug/visualizer/manifest/fabric_manifest_kernel_inputs.hpp"
 #include "tt_metal/fabric/debug/visualizer/manifest/fabric_manifest_runtime_args.hpp"
@@ -184,16 +186,26 @@ struct RuntimeArgShape {
     bool has_vc1 = false;
     bool vc2_forwards = false;
     bool udm_mode = false;
+    RouterRoles roles{};
 };
 
 KernelInputs make_runtime_args_inputs(RuntimeArgShape shape, std::vector<uint32_t> runtime_args) {
+    constexpr uint32_t k_max_receiver_channels = 2;
     std::unordered_map<std::string, uint32_t> named_args = {
         {"MAX_NUM_SENDER_CHANNELS", shape.max_sender_channels},
+        {"MAX_NUM_RECEIVER_CHANNELS", k_max_receiver_channels},
         {"NUM_DOWNSTREAM_SENDERS_VC0", shape.downstreams_vc0},
         {"NUM_DOWNSTREAM_SENDERS_VC1", 1},
         {"ACTUAL_VC1_SENDER_CHANNELS", shape.has_vc1 ? 1 : 0},
         {"UDM_MODE", shape.udm_mode ? 1 : 0},
     };
+    for (uint32_t i = 0; i < shape.max_sender_channels; ++i) {
+        named_args.emplace(fmt::format("IS_SENDER_CHANNEL_{}_SERVICED", i), (i == 0 && shape.roles.sender) ? 1u : 0u);
+    }
+    for (uint32_t i = 0; i < k_max_receiver_channels; ++i) {
+        named_args.emplace(
+            fmt::format("IS_RECEIVER_CHANNEL_{}_SERVICED", i), (i == 0 && shape.roles.receiver) ? 1u : 0u);
+    }
     if (shape.vc2_forwards) {
         named_args.emplace("NUM_DOWNSTREAM_SENDERS_VC2", 1);
         named_args.emplace("VC2_DOWNSTREAM_EDM_SIZE", 3);
@@ -421,6 +433,56 @@ TEST(ManifestRuntimeArgs, UnreadWordsFail) {
         args.read_runtime_arg(0, label);
     }
     EXPECT_NO_THROW(args.fail_on_unclaimed());
+}
+
+// Each ERISC only receives the runtime-arg blocks its roles read (sender, receiver, both, or neither).
+TEST(ManifestRuntimeArgs, LabelsOnlyEachRolesBlocks) {
+    // Sender-only ERISC: sender semaphores only, no downstream blocks or teardown semaphores.
+    {
+        const std::vector<KernelInputs> inputs = {make_runtime_args_inputs(
+            {.roles = {.sender = true, .receiver = false}}, concatenate({{10, 11}, {20, 21}}))};
+        RouterArgs args(inputs);
+        const LabelledRuntimeArgs labelled = parse_runtime_args(args, 0);
+        EXPECT_TRUE(labelled.roles.sender);
+        EXPECT_FALSE(labelled.roles.receiver);
+        EXPECT_TRUE(labelled.padding.empty());
+        args.label_runtime_args(0, labelled.words, labelled.padding);
+        EXPECT_EQ(args.read_runtime_arg(0, "SENDER_CH_0_CONNECTION_SEMAPHORE_ID"), 10);
+        EXPECT_EQ(args.read_runtime_arg(0, "SENDER_CH_1_BUFFER_INDEX_SEMAPHORE_ID"), 21);
+        EXPECT_THROW(args.read_runtime_arg(0, "VC0_DOWNSTREAM_EDGE_1_BUFFER_BASE"), std::exception);
+    }
+
+    // Receiver-only ERISC: downstream blocks and teardown semaphores only, no sender semaphores.
+    {
+        const std::vector<KernelInputs> inputs = {make_runtime_args_inputs(
+            {.roles = {.sender = false, .receiver = true}},
+            concatenate({make_downstream_block(1, 100), {30, 31}}))};
+        RouterArgs args(inputs);
+        const LabelledRuntimeArgs labelled = parse_runtime_args(args, 0);
+        EXPECT_FALSE(labelled.roles.sender);
+        EXPECT_TRUE(labelled.roles.receiver);
+        args.label_runtime_args(0, labelled.words, labelled.padding);
+        EXPECT_EQ(args.read_runtime_arg(0, "VC0_DOWNSTREAM_EDGE_1_BUFFER_BASE"), 101);
+        EXPECT_EQ(args.read_runtime_arg(0, "VC0_DOWNSTREAM_EDGE_1_TEARDOWN_SEMAPHORE_ID"), 30);
+        EXPECT_THROW(args.read_runtime_arg(0, "SENDER_CH_0_CONNECTION_SEMAPHORE_ID"), std::exception);
+    }
+
+    // Idle trimmed ERISC (neither role): zero runtime args; any extra word fails.
+    {
+        const std::vector<KernelInputs> idle = {
+            make_runtime_args_inputs({.roles = {.sender = false, .receiver = false}}, {})};
+        RouterArgs args(idle);
+        const LabelledRuntimeArgs labelled = parse_runtime_args(args, 0);
+        EXPECT_FALSE(labelled.roles.sender);
+        EXPECT_FALSE(labelled.roles.receiver);
+        EXPECT_TRUE(labelled.words.empty());
+        EXPECT_TRUE(labelled.padding.empty());
+
+        const std::vector<KernelInputs> idle_with_extra = {
+            make_runtime_args_inputs({.roles = {.sender = false, .receiver = false}}, {42})};
+        RouterArgs extra_args(idle_with_extra);
+        EXPECT_THROW(parse_runtime_args(extra_args, 0), std::exception);
+    }
 }
 
 }  // namespace
