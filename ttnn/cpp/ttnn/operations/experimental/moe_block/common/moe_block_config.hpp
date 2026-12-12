@@ -94,6 +94,10 @@ struct MoEBlockConfig {
     // The mesh axis SP (the token shards) runs on; TP on the other. 1: the 4x4 tray-half stage (SP on the axis-1 ring,
     // TP on the axis-0 line) - the ops then work on the transposed mesh (mesh_routing.hpp MeshTopology.transposed).
     uint32_t sp_axis = 0;
+    // Every routed row stays in its token's TP column, so the block has no TP-axis port cores. Route words must name
+    // chips of the row's own column only (a row bound elsewhere would find no port). The MoE head, the MoE tail and
+    // the combine refuse it.
+    bool sp_traffic_only = false;
     uint32_t chunk_tokens = 0;  // the global chunk, all chips together (must be set: > 0)
     // The block's splits (MoEBlock's choice, MoEBlockResources::set_chunk_splits): the whole block (head, dispatch,
     // experts + combine, tail) runs a chunk as chunk_splits pieces of chunk_tokens / chunk_splits tokens - each piece
