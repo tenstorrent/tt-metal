@@ -58,6 +58,38 @@ jobs:
       build-artifact-name: ${{ inputs.build-artifact-name }}
       wheel-artifact-name: ${{ inputs.wheel-artifact-name }}
 
+  mpi-docker-teardown:
+    name: MPI Docker teardown (single-host CPU)
+    if: ${{ inputs.run-fabric-cpu-only-unit-tests }}
+    # mpi-docker starts sibling rank containers. Give this job its own disposable Docker host.
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: read
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          persist-credentials: false
+          sparse-checkout: |
+            tests/scripts/multihost
+            tools/scaleout/exabox
+            ttnn/ttnn/distributed
+            tests/tt_metal/distributed/multiprocess/teardown_sanity
+            tt_metal/fabric/mesh_graph_descriptors
+      - name: Make room for the build archive and MPI image
+        run: sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL
+      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        with:
+          name: ${{ inputs.build-artifact-name }}
+          path: ${{ runner.temp }}
+          digest-mismatch: error
+      - name: Run MPI container smoke tests
+        env:
+          DEV_IMAGE: ${{ inputs.docker-image }}
+          HARBOR_PREFIX: ${{ vars.HARBOR_PREFIX }}
+        run: tests/scripts/multihost/run_mpi_docker_ci.sh "${DEV_IMAGE#"$HARBOR_PREFIX"}" "$RUNNER_TEMP/ttm_any.tar.zst"
+
   load-test-matrix:
     if: ${{ inputs.run-fabric-hw-tests }}
     runs-on: ubuntu-slim

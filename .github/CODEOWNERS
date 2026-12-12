@@ -105,6 +105,9 @@ tests/scripts/single_card/run_single_card_profiler_tests.sh @mo-tenstorrent @ake
 tests/scripts/single_card/test_run_bh_tensor_prefetcher_mpfe_tune.py @tt-asaigal @tt-aho @tenstorrent/metalium-runtime-performance @tenstorrent/metalium-developers-infra
 tests/scripts/t3000/run_t3000_profiler_tests.sh @mo-tenstorrent @akerteszTT @yusufbashiTT @tenstorrent/metalium-developers-infra
 tests/scripts/multihost/run_fabric_cpu_only_unit_tests.sh @Riddy21 @p1-0tr @aliuTT @cfjchu @tt-asaigal
+tests/scripts/multihost/run_teardown_multihost_tests.sh @tenstorrent/metalium-developers-infra @Riddy21 @p1-0tr
+tests/pipeline_reorg/fabric_cpu_only_unit_tests.yaml @tenstorrent/metalium-developers-infra @Riddy21 @p1-0tr
+tests/pipeline_reorg/fabric_multihost_exabox_tests.yaml @tenstorrent/metalium-developers-infra @Riddy21 @p1-0tr
 tests/tt_metal/distributed/multiprocess/run_visible_devices_mp_tests.sh @cfjchu @tenstorrent/metalium-developers-infra
 
 # Emule software emulation tests
@@ -317,6 +320,7 @@ tt_metal/tt-llk/tt_llk_wormhole_b0/llk_lib/experimental/ @amahmudTT @fvranicTT @
 # metal tests
 tests/perf/ @anirudhsathiyaTT @tenstorrent/metalium-runtime-performance
 tests/tt_metal/distributed/ @tenstorrent/metalium-developers-metal-distributed @tenstorrent/metalium-runtime-performance
+tests/tt_metal/distributed/multiprocess/teardown_sanity/ @tenstorrent/metalium-developers-metal-distributed @tenstorrent/metalium-runtime-performance @Riddy21 @p1-0tr
 tests/tt_metal/distributed/**/CMakeLists.txt @cfjchu @tt-asaigal @tenstorrent/metalium-runtime-performance @tenstorrent/metalium-developers-infra
 tests/tt_metal/distributed/benchmark_mesh_fan_out.cpp @tenstorrent/metalium-developers-metal-distributed @tenstorrent/metalium-runtime-performance @ezaiakinTT
 tests/tt_metal/distributed/*thread_pool* @tenstorrent/metalium-developers-metal-distributed @tenstorrent/metalium-runtime-performance @ezaiakinTT
@@ -662,7 +666,10 @@ tests/ttnn/docs_examples/test_reduction_examples.py @tenstorrent/metalium-develo
 
 # TTNN Distributed
 tests/ttnn/distributed/ @tenstorrent/metalium-developers-ttnn-core
+tests/ttnn/distributed/test_ttrun.py @tenstorrent/metalium-developers-ttnn-core @Riddy21 @p1-0tr
+tests/ttnn/distributed/teardown_sanity/ @tenstorrent/metalium-developers-ttnn-core @Riddy21 @p1-0tr
 ttnn/ttnn/distributed/ @tenstorrent/metalium-developers-ttnn-core
+ttnn/ttnn/distributed/tt_run/ @tenstorrent/metalium-developers-ttnn-core @p1-0tr @Riddy21
 
 # ttnn-core keeps the TTNN framework and steps back from tests and bindings of code other teams build.
 # Code other teams build under ttnn/ that matters stays with ttnn-core until its developers take it over.

@@ -12,7 +12,7 @@ A row that passes today is a **gate**: the behavior already holds and the row gu
 ## How tt-run stops a job
 
 What tt-run does for every way a job ends. A stop is SIGTERM to every rank on every host through PRRTE job control
-(PMIx), sent by tt-run itself (`tt-run-rank --uri … --signal N`) or, for a rank that died or failed, by that rank's wrapper
+(PMIx), sent by tt-run itself (`tt-run-guard --uri … --signal N`) or, for a rank that died or failed, by that rank's wrapper
 (`tt-run-rank`, which tt-run starts every rank in); never the launcher's own kill path (SIGTERM, SIGKILL 250 ms later).
 This suite checks that the stop reaches the ranks and that each rank detects the SIGTERM (`caught signal 15` from every
 rank); how a tt-metal rank then closes its devices is the rank side, in [#64546](https://github.com/tenstorrent/tt-metal/pull/64546).
@@ -20,14 +20,17 @@ rank); how a tt-metal rank then closes its devices is the rank side, in [#64546]
 | ending | what tt-run does | tt-run returns | rows |
 |---|---|---|---|
 | Ctrl-C / SIGTERM at tt-run | SIGTERM to every rank through job control; every rank detects it | 130 / 143 | `test_ttrun_stop[ctrl_c, sigterm]` |
-| no `tt-run-rank` (not in the build tree, not on PATH) | a warning at the start; the job runs unwrapped and unguarded, a stop is forced through the launcher with the device warning, and SIGUSR1/2, SIGALRM, SIGTSTP and SIGCONT still reach the ranks through prterun (SIGQUIT and SIGWINCH cannot). (Built, `tt-run-rank` takes PMIx from the ULFM install, else the Open MPI tt-metal finds, else the distribution's libpmix; with none it still wraps and guards, and stops are forced the same way.) | 130 | `test_ttrun_stop[ctrl_c_no_helper]`, `test_ttrun.py::test_run_launcher_passes_signals_through_the_launcher_without_a_signal_tool` |
+| neither `tt-run-rank` nor `tt-run-guard` (not in the build tree, not on PATH) | a warning at the start; the job runs unwrapped and unguarded, a stop is forced through the launcher with the device warning, and SIGUSR1/2, SIGALRM, SIGTSTP and SIGCONT still reach the ranks through prterun (SIGQUIT and SIGWINCH cannot). (Built, `tt-run-rank` takes PMIx from the ULFM install, else the Open MPI tt-metal finds, else the distribution's libpmix; with none it still wraps and guards, and stops are forced the same way.) | 130 | `test_ttrun_stop[ctrl_c_no_helper]`, `test_ttrun.py::test_run_launcher_passes_signals_through_the_launcher_without_a_signal_tool` |
 | a rank killed, aborting or exiting non-zero | its wrapper stops the job; tt-run names the rank and returns its code | 128 + signal / the code | `test_ttrun_dead_rank`, `test_ttrun_abort_ends` |
+| a peer exits nonzero or dies from a signal | the survivors receive the peer record and finish when they handle SIGUSR1. With no handler they receive job-wide SIGTERM and close. Covered under both tt-run and mpirun. | original rank status (3 or 137) | `test_peer_exit` |
+| a rank exits cleanly or is killed with a detached worker still running | its wrapper terminates and reaps the orphan on the rank's host | original rank status (0 or 137) | `test_ttrun.py::TestJobOwnership::test_wrapper_reaps_orphaned_worker` |
+| a peer fails while the survivor handles SIGUSR1 and both workloads have workers | the failed rank's wrapper reaps its orphan and the survivor can still use its own worker | 3 from the failed rank | `test_teardown_sanity_mpi.py::test_notify_preserves_surviving_ranks_worker` |
 | the daemon on a host dies (a killed `prted`, a lost node) | each rank's wrapper there sees its daemon gone and stops its rank (SIGTERM, SIGKILL 10 s later); prterun ends the job but exits 0, so tt-run fails it, naming the host | 1 | `multihost_remote_daemon_death` (SC4), `test_ttrun.py::test_rank_wrapper_stops_its_rank_when_its_daemon_dies` |
 | the job reaches tt-run's `--job-timeout N` (off by default) | SIGTERM to every rank at N s, as for Ctrl-C | 241 | `test_ttrun_hang_timeout` |
 | `--mpi-args "--timeout N"` | PRRTE's own clock, passed to it unchanged: tt-run warns at the start; at N s PRRTE kills every rank at once, tt-run says the job was forced | 241 | `test_ttrun_mpi_args_timeout_is_prrtes_own` |
 | Ctrl-C (or SIGTERM) a second time | forces at once: SIGINT to the launcher (prterun runs with SIGTERM blocked), which kills every rank still running (SIGTERM, then SIGKILL 250 ms later), with a warning to run `tt-smi -r` | 128 + the first signal | `test_ttrun.py::test_run_launcher_stops_the_ranks_with_sigterm[second_signal]` |
 | ranks still running when the stop grace runs out | forced the same way, with the same warning | 128 + the signal | `test_ttrun.py::test_run_launcher_stops_the_ranks_with_sigterm[grace_expired]` |
-| tt-run itself killed (SIGKILL, an abort, a crash) | tt-run cannot act; its guard (`tt-run-rank --guard`, started next to the launcher in a session of its own) sees tt-run gone and stops the job as tt-run would: SIGTERM to every rank, the grace, then the force; with tt-metal ranks, their mesh close is #64546 | (tt-run is gone) | `test_ttrun_killed_stops_the_ranks`, `test_ttrun.py::test_rank_wrapper_guard_stops_the_job_when_tt_run_dies`, `test_teardown_sanity.py::test_ttrun_killed_ranks_close_their_mesh` (strict xfail until #64546) |
+| tt-run itself killed (SIGKILL, an abort, a crash) | tt-run cannot act; its guard (`tt-run-guard`, started next to the launcher in a session of its own) sees tt-run gone and stops the job as tt-run would: SIGTERM to every rank, the grace, then the force; with tt-metal ranks, their mesh close is #64546 | (tt-run is gone) | `test_ttrun_killed_stops_the_ranks`, `test_ttrun.py::test_rank_wrapper_guard_stops_the_job_when_tt_run_dies`, `test_teardown_sanity.py::test_ttrun_killed_ranks_close_their_mesh` (strict xfail until #64546) |
 | SIGQUIT, SIGUSR1, SIGUSR2, SIGALRM, SIGWINCH, SIGCONT at tt-run | passed on to every rank unchanged (job control, then each rank's wrapper); the job goes on. A rank with no handler for it dies of it, and its wrapper stops the job as for any killed rank: SIGUSR1, SIGUSR2 and SIGALRM end a Python rank by default, so Slurm's `--signal=USR1@60` warning ends a job whose ranks do not handle SIGUSR1. A burst (a window being resized) goes once, and a stop that arrives meanwhile is acted on first | the job's own | `test_ttrun_passes_signals_on[SIGUSR1, SIGQUIT]`, `test_ttrun.py::test_run_launcher_passes_other_signals_on_to_the_ranks` (every signal) |
 | Ctrl-Z (SIGTSTP) at tt-run | passed on to every rank, which pauses; then tt-run pauses itself. `fg` / `bg` resumes tt-run, which passes the SIGCONT on and the ranks resume | the job's own | `test_ttrun_ctrl_z_pauses_and_resumes_the_ranks`, `test_teardown_sanity.py::test_ctrl_z_pauses_and_resumes_the_job` |
 | SIGHUP at tt-run (its terminal closed, an ssh session dropped) | ignored for tt-run's whole run (before Phase 1, between the phases, at the end too): the job keeps running under tt-run, which logs `SIGHUP received … stop it with kill -INT <pid>`; tmux or screen keep the output too | the job's own | `test_ttrun_hangup_keeps_the_job`, `test_ttrun.py::test_run_launcher_keeps_the_job_on_a_hangup` |
@@ -36,7 +39,7 @@ rank); how a tt-metal rank then closes its devices is the rank side, in [#64546]
 | a process still exiting after the launcher returned | waited for up to the grace after a clean finish (not at all after a stop: it already had the grace), then SIGTERM, then SIGKILL 10 s later; a zombie counts as ended. Only a stop (Ctrl-C, SIGTERM) ends the wait early: any other signal at tt-run meanwhile is passed on to it (Ctrl-Z pauses it with SIGSTOP, its process group being orphaned) and the wait goes on | 0 if it exits in time | `test_ttrun.py` (`TestJobOwnership`) |
 | clean | normal finalize | 0 | `test_ttrun_clean` |
 
-One grace covers every graceful shutdown: `TT_RUN_STOP_GRACE_S`, 120 s by default (tt-run and its guard use it).
+tt-run resolves `--stop-grace` (environment fallback `TT_RUN_STOP_GRACE_S`, default 120 s) and passes the guard and rank wrappers their shutdown intervals via `--stop-grace`.
 A stop logs a warning with the grace; ranks still running when it runs out are forced through the launcher, with a
 warning to run `tt-smi -r`. Every other bound is fixed: a process tt-run signals to end it (the launcher on a force, with
 SIGINT; a leftover or a launcher still up after a rank's `MPI_Abort`, with SIGTERM) is SIGKILLed 10 s later. The constants are at the top of
@@ -71,7 +74,7 @@ launch the raw C++ probe (`sanity_mpi_probe.cpp`) **through tt-run** (no heavy P
 tt-run ends the job correctly: the right exit code, every rank gone, nothing left in `/dev/shm`. The multi-host
 group (D) runs the same probe across hosts on the production `mpirun` line. The install group (E) queries the
 OpenMPI / PRRTE build directly. The rank-wrapper rows run tt-run-rank under tt-run and under a plain mpirun (every
-ending, the exit order, the stop grace, the peer-exit modes). Files: `test_teardown_sanity_mpi.py`, `sanity_mpi_probe.cpp`,
+ending, the exit order, the stop grace, peer notification and fallback when the workload has no handler). Files: `test_teardown_sanity_mpi.py`, `sanity_mpi_probe.cpp`,
 `sanity_mpi_binding.yaml`, `sanity_common.py`, `run_teardown_multihost_tests.sh`.
 
 ### Group A — fault classes
@@ -83,7 +86,7 @@ How tt-run ends the job for each class of single-rank failure, each launched thr
 | `test_ttrun_abort_ends` | a rank that aborts (SIGABRT) → the job ends fast, with no stall for a core dump, and every survivor is torn down |
 | `test_ttrun_hang_timeout` | a rank that spins forever → tt-run's opt-in `--job-timeout` stops the job gracefully with exit 241, nothing left (PRRTE's own `--mpi-args "--timeout"` is `test_ttrun_mpi_args_timeout_is_prrtes_own`) |
 | `test_ttrun_stop[ctrl_c, sigterm]` | Ctrl-C / SIGTERM at tt-run: every rank gets SIGTERM through PRRTE job control and exits; 128 + the signal |
-| `test_ttrun_stop[ctrl_c_no_helper]` | with no `tt-run-rank` (a source tree without `build/`, none on PATH) tt-run warns, forces through the launcher and says the devices may need a reset |
+| `test_ttrun_stop[ctrl_c_no_helper]` | with neither launcher binary (a source tree without `build/`, none on PATH) tt-run warns, forces through the launcher and says the devices may need a reset |
 | `test_phase1_stop`, `test_phase1_dead_rank`, `test_phase1_job_timeout` | the same while Phase 1 (new mode, `generate_rank_bindings`) runs: its ranks run in `tt-run-rank` like Phase 2's, `--job-timeout` covers both phases, and tt-run returns Phase 1's code (130, the rank's 137, 241) |
 
 ### Group B — the mpirun transport/config line
@@ -141,3 +144,14 @@ Slurm allocation. Deadlines: `TT_SANITY_DEADLINE` (a row that must end) and
 `TT_SANITY_DEADLINE_HANG` (a row that hangs today); the tt-metal rows count theirs from when both ranks have imported
 their Python modules, within `TT_SANITY_STARTUP_S` (600 s by default). `TT_SANITY_MPI_PREFIX=/opt/openmpi-<version>` reruns the MPI
 rows, install group E included, against another install.
+
+### TM Fabric Docker smoke tests
+
+`tests/scripts/multihost/run_mpi_docker_ci.sh IMAGE [BUILD_ARCHIVE]` runs the checks that need container isolation. CI supplies the development image and this run’s build archive. For a local run, supply a prepared image with the launcher tools and probes under `/opt/tt/build`. Both invocations require a Linux host with Docker Engine.
+
+| Case | Container placement | Required outcome |
+|---|---|---|
+| Handled peer exit | Each rank has a separate PID namespace from the host PMIx daemon. | Rank 0 receives rank 1’s exit record and finishes its work. The launcher preserves code 3 without a job-wide STOP, and both containers exit. |
+| Remote daemon death | One rank per SSH host on a private Docker bridge. | The fault injector kills the remote rank’s own PRRTE daemon. The job ends nonzero before the outer deadline, and neither host has a surviving rank. |
+
+The physical SC4 suite runs all six launcher scenarios with `run_teardown_multihost_tests.sh --hosts host1,host2`. The regular CPU suite covers healthy launch, timeouts, signals and missing notification handlers.

@@ -6,72 +6,57 @@
 
 from __future__ import annotations
 
-import contextlib
 import hashlib
 import importlib.util
 import json
 import math
 import os
 import re
-import select
-import glob
 import shlex
 import shutil
 import signal
-import socket
-import stat
 import subprocess
 import sys
-import tempfile
-import threading
 import time
 from collections import defaultdict
 from dataclasses import dataclass
 from pathlib import Path
 from enum import Enum
-from typing import Dict, List, Literal, Mapping, Optional, Sequence, Tuple, Union
+from typing import Callable, Dict, List, Literal, Mapping, Optional, Sequence, Tuple, Union
 
 import click
 import yaml
 from loguru import logger
 from pydantic import BaseModel, Field, ValidationError, ValidationInfo, field_validator
 
+# tt-run also runs directly from a source checkout without importing TTNN's native extension.
+if __package__:
+    from .tt_run import TT_RUN_PREFIX, launcher, prrte
+    from .tt_run.guard import Category, CheckpointState, RankReport, ReportCode
+else:
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
+    try:
+        from tt_run import TT_RUN_PREFIX, launcher, prrte
+        from tt_run.guard import Category, CheckpointState, RankReport, ReportCode
+    finally:
+        sys.path.pop(0)
+
 # Constants. Timeouts are in seconds; "default" means it can be overridden (and says how), "fixed" means it cannot.
 
-# --- timeouts --------------------------------------------------------------------------------------------------------
-# default 120, override TT_RUN_STOP_GRACE_S: how long the ranks get to exit after a stop before tt-run forces the job
-# (SIGINT to prterun: SIGTERM, then SIGKILL 250 ms later). There is no job clock unless tt-run --job-timeout is given.
-STOP_GRACE_S = 120.0
-# fixed: SIGKILL this long after tt-run signals a process to end it (a forced launcher with SIGINT; a leftover or a
-# lingering prterun with SIGTERM).
-KILL_GRACE_S = 10.0
-# fixed: one call of the signal tool (tt-run-rank --uri), which asks prterun to signal every rank.
-SIGNAL_HELPER_TIMEOUT_S = 5.0
-# fixed: an unmapped /dev/shm segment younger than this may be a starting job's, so the sweep leaves it.
-SHM_MIN_STALE_AGE_S = 30.0
-# fixed: how long tt-run waits for the launcher's stderr to drain after it exits.
-LAUNCHER_STDERR_DRAIN_S = 2.0
-# fixed: `mpirun --version`, run to tell Open MPI's major version.
-MPI_VERSION_PROBE_TIMEOUT_S = 10.0
+# Keep the existing ttrun imports available for callers.
+LaunchedJob = launcher.LaunchedJob
+run_launcher = launcher.run_launcher
+PRTE_TIMEOUT_EXIT_CODE = launcher.PRTE_TIMEOUT_EXIT_CODE
+LAUNCH_TIMEOUT_EXIT_CODE = launcher.LAUNCH_TIMEOUT_EXIT_CODE
+STOP_GRACE_S = launcher.STOP_GRACE_S
+MPI_INIT_PRESET_ENV = launcher.MPI_INIT_PRESET_ENV
+find_tt_run_rank_executable = launcher.find_tt_run_rank_executable
+find_tt_run_guard_executable = launcher.find_tt_run_guard_executable
+find_signal_helper = launcher.find_signal_helper
+has_mca_param = prrte.has_mca_param
+ORIGINAL_CWD = launcher.ORIGINAL_CWD
 
-# --- exit codes ------------------------------------------------------------------------------------------------------
-PRTE_TIMEOUT_EXIT_CODE = 241  # a job stopped at tt-run's --job-timeout, or by PRRTE's own --timeout (its code)
-
-# --- signals ---------------------------------------------------------------------------------------------------------
-# Signals at tt-run passed on to every rank unchanged (the job goes on); SIGTSTP also pauses tt-run. A stop (SIGINT,
-# SIGTERM) reaches the ranks as SIGTERM; SIGHUP is logged and the job keeps running.
-PASSED_SIGNALS = (
-    signal.SIGQUIT,
-    signal.SIGUSR1,
-    signal.SIGUSR2,
-    signal.SIGALRM,
-    signal.SIGTSTP,
-    signal.SIGCONT,
-    signal.SIGWINCH,
-)
-
-# The ones prterun forwards to every rank itself (PRRTE 3.0.8): sent to prterun when job control is not available.
-LAUNCHER_FORWARDED_SIGNALS = (signal.SIGUSR1, signal.SIGUSR2, signal.SIGALRM, signal.SIGTSTP, signal.SIGCONT)
+LAUNCH_TIMEOUT_S = 120.0
 
 # --- the ranks' environment ------------------------------------------------------------------------------------------
 # default, override LD_LIBRARY_PATH ({home} is the launch directory).
@@ -79,12 +64,6 @@ DEFAULT_LD_LIBRARY_PATH = "{home}/build/lib"
 
 # default, override --tracy "-t <port>": rank r's Tracy server listens on this + r.
 DEFAULT_TRACY_BASE_PORT = 8087
-
-# Set before MPI_Init so it adds nothing to the environment: adding races Tracy's getenv threads (tt-metal #64717).
-MPI_INIT_PRESET_ENV = {"PMIX_MCA_psec": "native", "IPATH_NO_BACKTRACE": "1", "HFI_NO_BACKTRACE": "1"}
-
-# Open MPI aborts a job that sees both a TCP include and exclude list (exit 14); the launch line's wins over the env's.
-_TCP_IF_PAIR = (("btl_tcp_if_include", "btl_tcp_if_exclude"), ("btl_tcp_if_exclude", "btl_tcp_if_include"))
 
 # Environment variable that carries the Factory System Descriptor (FSD) path. tt-run sets this per-rank from
 # --factory-system-descriptor (managed the same way as TT_METAL_MOCK_CLUSTER_DESC_PATH: set explicitly in
@@ -125,6 +104,7 @@ ENV_BLOCKLIST = frozenset(
         "TT_MESH_ID",  # Mesh identifier from rank binding
         "TT_MESH_HOST_RANK",  # Host rank within mesh from rank binding
         "TT_MESH_GRAPH_DESC_PATH",  # Path to mesh graph descriptor from config
+        "TT_RUN_STOP_GRACE_S",  # Consumed at the entry point and forwarded as --stop-grace
         "TT_RUN_ORIGINAL_CWD",  # Always set to ORIGINAL_CWD by tt-run
         "TT_RUN_RANK",  # Global MPI world rank from rank binding
         "TT_RUN_SUBCONTEXT_ID",  # Set when using merged rank-bindings mapping
@@ -138,35 +118,8 @@ ENV_BLOCKLIST = frozenset(
     }
 )
 
-# Store the original working directory at module load time to preserve it
-# across mpirun process launches (critical for SLURM/sbatch environments)
-ORIGINAL_CWD = Path.cwd().resolve()
-
-# --- MPI ---------------------------------------------------------------------------------------------------------------
-# fixed: ULFM's heartbeat detector under --on-peer-exit notify: a wait on a dead peer fails within about a second.
-ULFM_DETECTOR_MCA_ARGS = ("--mca", "mpi_ft_detector", "true", "--mca", "mpi_ft_detector_period", "0.2")
-ULFM_DETECTOR_MCA_ARGS += ("--mca", "mpi_ft_detector_timeout", "1")
-
 # --- what tt-run prints and reads ------------------------------------------------------------------------------------
-TT_RUN_PREFIX = "[tt-run]"
 PRETTY_PRINT_THRESHOLD = 10  # Minimum args to trigger multi-line formatting
-
-# The line a rank's tt-run-rank prints when the rank fails: tt-run names the rank and returns its code. "the job goes on"
-# under --on-peer-exit notify.
-_STOP_LINE = re.compile(
-    r"\[rank (?P<rank>\S+)\] (?P<reason>.*?) \(on (?P<host>\S+), pid (?P<pid>\d+)\); "
-    r"(?P<then>stopping the job|the job goes on) \(exit (?P<code>\d+)\)"
-)
-
-# prterun's banner after a rank's MPI_Abort; a prterun still up KILL_GRACE_S later is killed (openpmix/prrte#2815).
-_MPI_ABORT_BANNER = "MPI_ABORT was invoked"
-
-# prterun's banner when a host's daemon died: prterun still exits 0, so tt-run fails the job itself.
-_DAEMON_LOST_BANNER = "PRTE has lost communication with a remote daemon"
-
-_KILLED_OTHERS = (
-    "the launcher then killed the other ranks (SIGTERM, then SIGKILL 250 ms later), so devices may be left unhealthy"
-)
 
 RANKFILE_LINE_PATTERN = re.compile(r"^\s*rank\s+\d+\s*=\s*([^\s]+)\s+slot\s*=.*$", re.IGNORECASE)
 # A Phase 1 rankfile slot that lists a rank's own cores ("0-7", "0,1"), not just its index on its host ("3").
@@ -208,31 +161,7 @@ PHASE1_CACHE_KEY_FILENAME = ".phase1_cache_key"
 PHASE1_CACHE_ID_HEX_LEN = 16
 
 
-# The tools/scaleout executables tt-run runs, and where a build puts them (an install puts them in its bin, on PATH).
-TT_RUN_RANK_EXECUTABLE = "tt-run-rank"
 GENERATE_RANK_BINDINGS_EXECUTABLE = "generate_rank_bindings"
-SCALEOUT_BUILD_DIR = Path("build") / "tools" / "scaleout"
-
-
-def find_scaleout_executable(name: str) -> Optional[Path]:
-    """A tools/scaleout executable from the build tree (TT_METAL_HOME, the launch directory, ./build), else the installed
-    one on PATH (an install has no build tree); None when there is neither."""
-    roots = [Path(os.environ["TT_METAL_HOME"])] if os.environ.get("TT_METAL_HOME") else []
-    for root in roots + [ORIGINAL_CWD, Path(".")]:
-        candidate = root / SCALEOUT_BUILD_DIR / name
-        if os.access(candidate, os.X_OK):
-            return candidate.resolve()
-    installed = shutil.which(name)
-    return Path(installed) if installed else None
-
-
-def find_tt_run_rank_executable() -> Optional[str]:
-    """tt-run-rank: the wrapper every rank runs in, the guard and the signal tool; None when there is none."""
-    path = find_scaleout_executable(TT_RUN_RANK_EXECUTABLE)
-    return str(path) if path else None
-
-
-ON_PEER_EXIT = "stop"  # tt-run --on-peer-exit, passed to every rank's tt-run-rank
 
 
 def rank_wrapper_prefix(wrapper: Optional[str]) -> List[str]:
@@ -241,8 +170,7 @@ def rank_wrapper_prefix(wrapper: Optional[str]) -> List[str]:
     if wrapper is None:
         return []
     grace = stop_grace_s()
-    notify = ["--on-peer-exit", "notify"] if ON_PEER_EXIT == "notify" else []
-    return [wrapper, "--stop-grace", f"{max(grace - 2.0, grace / 2):g}", *notify, "--"]
+    return [wrapper, "--stop-grace", f"{max(grace - 2.0, grace / 2):g}", "--"]
 
 
 def _hangup_outside_a_job(signum, frame) -> None:
@@ -253,26 +181,11 @@ def _hangup_outside_a_job(signum, frame) -> None:
 
 
 def stop_grace_s() -> float:
-    """STOP_GRACE_S, or TT_RUN_STOP_GRACE_S when it is a finite number of seconds above 0 (else a warning)."""
-    raw = os.environ.get("TT_RUN_STOP_GRACE_S")
-    if raw is None:
-        return STOP_GRACE_S
-    try:
-        value = float(raw)
-    except ValueError:
-        value = math.nan
-    if math.isfinite(value) and value > 0:
-        return value
-    logger.warning(
-        f"{TT_RUN_PREFIX} TT_RUN_STOP_GRACE_S={raw!r} is not a number of seconds above 0; using {STOP_GRACE_S:g}"
-    )
-    return STOP_GRACE_S
-
-
-def find_signal_helper() -> Tuple[Optional[str], str]:
-    """(tt-run-rank, "") to signal the job with, or (None, why not)."""
-    path = find_tt_run_rank_executable()
-    return (path, "") if path else (None, f"no {TT_RUN_RANK_EXECUTABLE} in {SCALEOUT_BUILD_DIR} or on PATH")
+    # Click resolves the environment default once per invocation, before either launch phase.
+    ctx = click.get_current_context(silent=True)
+    if ctx is not None and ctx.command is main and "stop_grace" in ctx.params:
+        return ctx.params["stop_grace"]
+    return launcher.default_stop_grace_s()
 
 
 def mpi_args_timeout(mpi_args: Optional[List[str]]) -> Optional[str]:
@@ -284,891 +197,6 @@ def mpi_args_timeout(mpi_args: Optional[List[str]]) -> Optional[str]:
         if a.startswith("--timeout="):
             return a.split("=", 1)[1]
     return None
-
-
-class LaunchedJob:
-    """Owns one MPI launcher for the life of a job: starts it in its own session, turns signals at tt-run into a
-    graceful stop or passes them on, and on exit ends what the launcher left and sweeps its leftovers."""
-
-    @staticmethod
-    def _owned(path: str) -> bool:
-        """Whether ``path`` is this user's own entry, not a symlink: the only kind tt-run reads or removes in a shared
-        directory (/tmp, /dev/shm)."""
-        try:
-            st = os.lstat(path)
-        except OSError:
-            return False
-        return st.st_uid == os.getuid() and not stat.S_ISLNK(st.st_mode)
-
-    @staticmethod
-    def _host_names() -> List[str]:
-        """This host's names as PRRTE writes them in its session directory: without the domain (its default), and full."""
-        full = socket.gethostname()
-        return sorted({full.split(".")[0], full})
-
-    @staticmethod
-    def prterun_tool_uri(prterun_pid: int) -> Optional[str]:
-        """prterun's PMIx URI for tools (the first line of its rendezvous file), or None. Only this user's own
-        directory and file count, so another user cannot redirect the stop."""
-        uid = os.getuid()
-        found = []
-        for host in LaunchedJob._host_names():  # this host's: TMPDIR may be shared storage
-            found += glob.glob(f"{tempfile.gettempdir()}/prterun.{host}.{prterun_pid}.{uid}/pmix.*.tool.{prterun_pid}")
-        for f in found:
-            if not (LaunchedJob._owned(os.path.dirname(f)) and LaunchedJob._owned(f)):
-                continue
-            try:
-                with open(f) as fh:
-                    uri = fh.readline().strip()
-            except OSError:
-                continue
-            if uri:
-                return uri
-        return None
-
-    @staticmethod
-    def with_mpi_init_preset_env(cmd: List[str]) -> List[str]:
-        """The launch line with MPI_INIT_PRESET_ENV forwarded to every rank (-x, before the first app context, so every
-        context and every host gets it), unless the line already sets it."""
-        extra = []
-        for key, value in MPI_INIT_PRESET_ENV.items():
-            if not any(a == key or a.startswith(f"{key}=") for a in cmd):
-                extra += ["-x", f"{key}={value}"]
-        return cmd[:1] + extra + cmd[1:] if extra else cmd
-
-    @staticmethod
-    def launch_env(cmd: List[str], base: Optional[Dict[str, str]] = None) -> Dict[str, str]:
-        """The environment for the launcher: os.environ with MPI_INIT_PRESET_ENV preset, minus an OMPI_MCA_ TCP-interface
-        variable that contradicts the one the launch line sets (the command line wins). Says so when it drops one."""
-        env = dict(os.environ if base is None else base)
-        for key, value in MPI_INIT_PRESET_ENV.items():  # with -x on the line: both are needed (tt-metal #64717)
-            env.setdefault(key, value)
-        for on_line, opposite in _TCP_IF_PAIR:
-            var = f"OMPI_MCA_{opposite}"
-            if has_mca_param(cmd, on_line) and var in env:
-                logger.warning(
-                    f"{TT_RUN_PREFIX} the launch line sets {on_line} and the environment sets {var}={env[var]}; Open MPI "
-                    f"refuses both, so {var} is dropped for this job"
-                )
-                env.pop(var)
-        return env
-
-    @staticmethod
-    def _is_peer_failure(m: re.Match) -> bool:
-        """A stop line whose reason is MPI reporting a failed peer: the consequence of another rank's death."""
-        return "MPI_ERR_PROC_FAILED" in m["reason"]
-
-    @staticmethod
-    def describe_rank_failure(launcher_stderr: str, rc: int) -> Tuple[str, str]:
-        """(message, origin) for a job a rank failed, read from prterun's own banner (its line wrapping undone):
-        which rank, on which host when prterun says, how it ended, and what happened to the other ranks."""
-        t = re.sub(r"\s+", " ", launcher_stderr)
-        tail = f"{_KILLED_OTHERS} — run tt-smi -r on every host of the job. tt-run returns {rc}."
-        if _DAEMON_LOST_BANNER in t:
-            h = re.search(r"Remote daemon: \S+ on node (\S+)", t)
-            where = h.group(1) if h else "a remote host"
-            return (
-                f"the launcher lost its daemon on {where} and ended the job (the ranks there were stopped by their "
-                f"wrappers); {tail}",
-                f"daemon on {where}",
-            )
-        m = re.search(r"MPI_ABORT was invoked on rank (\d+) .*?Errorcode: (-?\d+)", t)
-        if m:
-            h = re.search(rf"process rank {m.group(1)} with PID \d+ on node (\S+) calling", t)
-            where = f" on {h.group(1)}" if h else ""
-            return (
-                f"rank {m.group(1)}{where} called MPI_Abort (error code {m.group(2)}); {tail}",
-                f"rank {m.group(1)}{where}",
-            )
-        m = re.search(r"process rank (\d+) with PID (\d+) on node (\S+) exited on signal (\d+)", t)
-        if m:
-            r, pid, host, n = m.groups()
-            try:
-                name = signal.Signals(int(n)).name
-            except ValueError:
-                name = "unknown signal"
-            return f"rank {r} on {host} (pid {pid}) was killed by signal {n} ({name}); {tail}", f"rank {r} on {host}"
-        m = re.search(r"process rank (\d+) with PID (\d+) on node (\S+) exiting improperly", t)
-        if m:
-            r, pid, host = m.groups()
-            return f"rank {r} on {host} (pid {pid}) exited without calling MPI_Finalize; {tail}", f"rank {r} on {host}"
-        m = re.search(r"The first process to do so was: Process name: \[[^\]]*,(\d+)\] Exit code: (-?\d+)", t)
-        if m:
-            return f"rank {m.group(1)} exited with code {m.group(2)}; {tail}", f"rank {m.group(1)}"
-        return (
-            f"a rank failed (launcher exit {rc}) but its banner was not recognised; see the launcher output above. "
-            f"tt-run returns {rc}.",
-            "",
-        )
-
-    @staticmethod
-    def remove_stale_launcher_leftovers() -> int:
-        """Remove this user's leftovers of a killed job: unmapped /dev/shm segments older than
-        SHM_MIN_STALE_AGE_S and PRRTE session directories whose launcher is gone."""
-        host, uid, removed, now = socket.gethostname(), os.getuid(), 0, time.time()
-        # Open MPI /dev/shm segments that no live process maps.
-        mine = glob.glob(f"/dev/shm/sm_segment.{host}.{uid}.*")
-        if mine:
-            mapped = set()
-            for d in os.listdir("/proc"):
-                if not d.isdigit():
-                    continue
-                try:
-                    with open(f"/proc/{d}/maps") as fh:
-                        for line in fh:
-                            if "sm_segment." in line:
-                                mapped.add(line.rsplit(" ", 1)[1].strip())
-                except OSError:
-                    continue
-            for seg in mine:
-                if seg in mapped or not LaunchedJob._owned(seg):
-                    continue
-                try:
-                    # Uncertain ownership: a just-created segment may be a concurrent same-user job's that has not
-                    # mapped it yet (shm_open and mmap are not atomic). Sweep only one that has sat unmapped past
-                    # SHM_MIN_STALE_AGE_S, i.e. long enough that it cannot be mid-startup — a genuine leak, not a race.
-                    if now - os.path.getmtime(seg) < SHM_MIN_STALE_AGE_S:
-                        continue
-                    os.unlink(seg)
-                    removed += 1
-                except OSError:
-                    pass
-        # PRRTE session directories whose launcher pid is dead (prterun.<host>.<pid>.<uid>).
-        dirs = [d for h in LaunchedJob._host_names() for d in glob.glob(f"{tempfile.gettempdir()}/prterun.{h}.*.{uid}")]
-        for d in dirs:  # this host's only: TMPDIR may be shared storage, where another host's job is alive
-            if not LaunchedJob._owned(d) or not os.path.isdir(d):
-                continue
-            try:
-                pid = int(d.rsplit(".", 2)[-2])
-            except (ValueError, IndexError):
-                continue
-            if os.path.exists(f"/proc/{pid}"):
-                continue  # the launcher is still alive: a live job owns this directory
-            shutil.rmtree(d, ignore_errors=True)
-            if not os.path.exists(d):
-                removed += 1
-        if removed:
-            logger.info(
-                f"{TT_RUN_PREFIX} removed {removed} stale launcher leftover(s) of this user (shm segments / PRRTE session dirs)"
-            )
-        return removed
-
-    @staticmethod
-    def _wait_gone(pidfds: List[int], timeout_s: float, wake_fd: Optional[int] = None) -> None:
-        """Block until every process has exited (its pidfd is readable; a zombie counts), timeout_s has passed, or
-        wake_fd is readable (a signal at tt-run). No polling."""
-        fds = list(pidfds)
-        end = time.monotonic() + timeout_s
-        while fds and time.monotonic() < end:
-            left = max(0.0, end - time.monotonic())  # read once: a second read can be past the end
-            ready, _, _ = select.select(fds + ([wake_fd] if wake_fd is not None else []), [], [], left)
-            if wake_fd is not None and wake_fd in ready:
-                return
-            fds = [fd for fd in fds if fd not in ready]
-
-    @staticmethod
-    def _alive(pidfd: int) -> bool:
-        """Whether the process behind a pidfd is still running (its pidfd turns readable when it exits)."""
-        return not select.select([pidfd], [], [], 0)[0]
-
-    def _watch(self, pids: List[int]) -> Dict[int, int]:
-        """The pidfd of each of these processes (opened once, kept for the job), so every wait and signal reaches that
-        process and never another one that reuses its pid. A pid that cannot be opened (gone, or not a process this
-        tt-run can address: a thread, another pid namespace) is left alone: never waited for, never signalled."""
-        out = {}
-        for pid in pids:
-            if pid not in self._pidfds and pid not in self._unwatchable:
-                try:
-                    self._pidfds[pid] = os.pidfd_open(pid)
-                except ProcessLookupError:
-                    # Already exited and reaped: the kernel opens no pidfd (ESRCH), so it is skipped quietly. No
-                    # liveness check is made first, since the open is that check, atomically; a zombie never gets here
-                    # because _survivors leaves zombies out.
-                    continue
-                except OSError as e:
-                    self._unwatchable.add(pid)
-                    logger.warning(
-                        f"{TT_RUN_PREFIX} cannot watch pid {pid} ({e.strerror}): it is left alone, never signalled"
-                    )
-                    continue
-            if pid in self._pidfds:
-                out[pid] = self._pidfds[pid]
-        return out
-
-    def _close_pidfds(self) -> None:
-        for fd in self._pidfds.values():
-            os.close(fd)
-        self._pidfds.clear()
-
-    @staticmethod
-    def _still_running(pid: int) -> bool:
-        """Whether a process (not tt-run's child) is still running; a zombie counts as ended."""
-        try:
-            with open(f"/proc/{pid}/stat") as fh:
-                return fh.read().rsplit(")", 1)[1].split()[0] != "Z"
-        except (OSError, IndexError):
-            return False
-
-    def __init__(
-        self,
-        cmd: List[str],
-        cwd: Path,
-        job_timeout: Optional[float] = None,
-        env: Optional[Dict[str, str]] = None,
-        direct: bool = False,
-    ):
-        self.cmd = cmd
-        self.cwd = cwd
-        self.env = env  # the launcher's environment (default tt-run's own)
-        # One process run without MPI (the offline Phase 1): tt-run signals it itself, not through PRRTE job control.
-        self.direct = direct
-        self.proc = None
-        self.sid = -1
-        self.pgid = -1
-        self.forwarded: List[int] = []  # stop signals tt-run received (SIGINT/SIGTERM), first one decides the code
-        self._stops_handled = 0  # of those, the ones wait() has acted on
-        self.passed: List[int] = []  # other signals tt-run received, not yet passed on to the ranks (PASSED_SIGNALS)
-        self.hangups = 0  # SIGHUPs received (a closed terminal): the job goes on
-        self._hangups_said = 0
-        self._guard: Optional[subprocess.Popen] = None  # tt-run-rank --guard: stops the job if tt-run is killed
-        self._guard_fd: Optional[int] = None  # the write end of the guard's stdin
-        self.ended: List[int] = []  # ranks the teardown had to end itself (the launcher should have)
-        self._pidfds: Dict[int, int] = {}  # leftovers' pidfds: every wait and signal goes through them (no pid reuse)
-        self._unwatchable: set = set()  # leftovers whose pidfd could not be opened: left alone
-        self._previous_handlers: dict = {}
-        self._teardown = contextlib.ExitStack()
-        self._abort_seen = False  # prterun announced a rank's MPI_Abort (the prrte#2815 guard arms on this)
-        self._stderr_tail: List[str] = []  # the launcher's last stderr lines: prterun's failure banners
-        self._pump: Optional[threading.Thread] = None
-        self.grace = stop_grace_s()
-        self._helper: Optional[str] = None
-        self._helper_why = ""
-        self.t0 = time.monotonic()
-        self.stop_t0: Optional[float] = None  # when the first stop signal arrived
-        self.stop_sent = False  # the ranks were sent SIGTERM through PRRTE job control
-        self.forced_why = ""  # set once tt-run forced the job down (SIGINT to the launcher, its kill path)
-        self._kill_at: Optional[float] = None  # SIGKILL the launcher then if it is still up (a force, an MPI_Abort)
-        self._handed_over = False  # tt-run failed with the job running; the guard stops it
-        self._wake_lock = threading.Lock()
-        self._wake_fd: Optional[int] = None  # the write end of wait()'s wakeup pipe, while wait() runs
-        self.rank_stop: Optional[re.Match] = None  # the rank that failed (its wrapper's stop line)
-        # Why the job is stopping, once it is: "signal" (at tt-run), "rank" (a rank stopped it; its code is the job's)
-        # or "timeout" (tt-run's --job-timeout).
-        self.stop_reason: Optional[str] = None
-        self.job_timeout = job_timeout  # tt-run's --job-timeout: a graceful stop at this many seconds
-        if os.path.basename(self.cmd[0]).startswith(("mpirun", "prterun", "mpiexec")):
-            self.cmd = self.with_mpi_init_preset_env(self.cmd)
-
-    def __enter__(self) -> "LaunchedJob":
-        self.remove_stale_launcher_leftovers()  # before launch: clear a prior killed job's /dev/shm + session-dir leak
-        self._helper, self._helper_why = find_signal_helper()
-        # A prterun launcher starts with SIGTERM blocked (it keeps it so; its ranks start with it unblocked): a SIGTERM
-        # sent to every process at once must not start its kill path. tt-run forces it with SIGINT instead.
-        shield = os.path.basename(self.cmd[0]).startswith(("mpirun", "prterun", "mpiexec"))
-        if shield and self._helper is None:
-            logger.warning(
-                f"{TT_RUN_PREFIX} {self._helper_why}: the job runs without it (no rank wrapper, no guard), so a stop is "
-                "forced instead of graceful and a dead rank is not named. Build tools/scaleout to get it back."
-            )
-        previous_mask = signal.pthread_sigmask(signal.SIG_BLOCK, {signal.SIGTERM}) if shield else None
-        try:
-            # Own only the launcher's stderr (stdout, the bulk of rank output, stays inherited) so a pump thread can
-            # watch for prterun's MPI_ABORT banner; the thread re-emits every line, so owning the pipe swallows nothing.
-            self.proc = subprocess.Popen(
-                self.cmd,
-                cwd=self.cwd,
-                env=self.launch_env(self.cmd, self.env),
-                start_new_session=True,
-                stderr=subprocess.PIPE,
-                text=True,
-                errors="replace",  # a byte that is not UTF-8 must not end the pump (and with it the drain)
-                bufsize=1,
-            )
-        finally:
-            if previous_mask is not None:
-                signal.pthread_sigmask(signal.SIG_SETMASK, previous_mask)
-        self._pump = threading.Thread(target=self._pump_stderr, daemon=True)
-        self._pump.start()
-        # Register the teardown NOW, right after Popen, so even if the setup below raises (a Ctrl-C before the handlers
-        # exist, os.getsid, signal.signal) the job is still ended: on failure the launcher is handed to the guard (or
-        # forced) and the stack closed before re-raising; __exit__ does the same on the normal path. ExitStack runs
-        # callbacks LIFO, so the teardown reads: end the survivors (with tt-run's handlers still installed), restore
-        # the handlers, sweep this job's leftovers (its launcher is gone by now, so its session dir too), release the
-        # guard.
-        try:
-            self._teardown.callback(self._release_guard)  # last: the job is over, whatever the teardown had to do
-            self._start_guard()
-            self._teardown.callback(self.remove_stale_launcher_leftovers)
-            self._teardown.callback(self._restore_handlers)  # before the sweep, after the survivors are ended
-            self._teardown.callback(self._end_survivors)
-            # Capture the session and process group WHILE the launcher is alive, so the sweep can find its ranks
-            # even if it re-sessioned or was reaped before we look.
-            try:
-                self.sid, self.pgid = os.getsid(self.proc.pid), os.getpgid(self.proc.pid)
-            except (ProcessLookupError, OSError):
-                self.sid = self.pgid = self.proc.pid
-            self._previous_handlers = {s: signal.signal(s, self._relay) for s in (signal.SIGINT, signal.SIGTERM)}
-            self._previous_handlers.update({s: signal.signal(s, self._pass) for s in PASSED_SIGNALS})
-            self._previous_handlers[signal.SIGHUP] = signal.signal(signal.SIGHUP, self._hangup)
-        except BaseException as e:
-            # The launcher is already running: do not leave it (and its ranks) behind if __enter__ fails.
-            if self.proc.poll() is None:
-                self._launcher_left_running(type(e))
-            self._teardown.close()
-            raise
-        return self
-
-    def __exit__(self, exc_type, exc, tb) -> None:
-        if exc_type is not None and self.proc is not None and self.proc.poll() is None:
-            self._launcher_left_running(exc_type)
-        self._teardown.close()
-
-    def _launcher_left_running(self, exc_type) -> None:
-        """tt-run failed with the job running: hand it to the guard (a graceful stop), else force the
-        launcher (SIGINT, then SIGKILL KILL_GRACE_S later)."""
-        if self._guard_fd is not None:
-            logger.error(
-                f"{TT_RUN_PREFIX} tt-run failed ({exc_type.__name__}) with the job still running; its guard stops the "
-                f"job: SIGTERM to every rank, then the force after {self.grace:g} s"
-            )
-            os.close(self._guard_fd)
-            self._guard_fd = None
-            self._handed_over = True
-            return
-        logger.warning(f"{TT_RUN_PREFIX} the launcher (pid {self.proc.pid}) is still running at teardown; forcing it")
-        self.forced_why = f"tt-run failed ({exc_type.__name__})"
-        for sig in (signal.SIGINT, signal.SIGKILL):
-            try:
-                self.proc.send_signal(sig)
-                self.proc.wait(timeout=KILL_GRACE_S)
-                return
-            except ProcessLookupError:
-                return
-            except subprocess.TimeoutExpired:
-                continue
-
-    def _wake(self) -> None:
-        """Wake wait() (from the stderr pump: a rank's stop line, a rank's MPI_Abort)."""
-        with self._wake_lock:
-            if self._wake_fd is not None:
-                try:
-                    os.write(self._wake_fd, b"\0")
-                except OSError:
-                    pass  # the pipe is full: wait() is waking anyway
-
-    def _pump_stderr(self) -> None:
-        """Re-emit the launcher's stderr, keep its last lines, and note an MPI_Abort banner or a rank's stop line."""
-        try:
-            for line in self.proc.stderr:
-                try:
-                    sys.stderr.write(line)
-                except (OSError, ValueError):
-                    pass  # tt-run's own stderr is gone (a closed terminal): keep draining the launcher's
-                self._stderr_tail.append(line)
-                del self._stderr_tail[:-400]
-                if _MPI_ABORT_BANNER in line:
-                    self._abort_seen = True
-                    self._wake()
-                if "[rank " in line:
-                    m = _STOP_LINE.search(line)
-                    if m:
-                        self._rank_stopped(m)
-                        self._wake()
-        except OSError:
-            pass
-
-    def launcher_stderr(self) -> str:
-        """The launcher's last stderr lines, once its pipe is drained."""
-        if self._pump is not None:
-            self._pump.join(timeout=LAUNCHER_STDERR_DRAIN_S)
-        return "".join(self._stderr_tail)
-
-    def _rank_stopped(self, m: re.Match) -> None:
-        """A rank stopped the job: the stop grace now applies. A stop for a failed peer is only a symptom, so the
-        dead rank's own line replaces it."""
-        if self.rank_stop is not None and not (self._is_peer_failure(self.rank_stop) and not self._is_peer_failure(m)):
-            return
-        replaced = self.rank_stop is not None
-        self.rank_stop = m
-        if replaced or m["then"] != "stopping the job":
-            return  # notify: the rank failed, the job goes on
-        if self.stop_t0 is None:
-            self.stop_reason = "rank"
-            self.stop_t0 = time.monotonic()
-            self.stop_sent = True
-            if self.proc is not None and self.proc.poll() is not None:
-                return  # read after the launcher exited (the drain): the job is already over
-            logger.warning(
-                f"{TT_RUN_PREFIX} rank {m['rank']} on {m['host']} stopped the job ({m['reason']}): its wrapper sends "
-                f"SIGTERM to every rank; waiting up to {self.grace:g} s for them to exit (Ctrl-C to force)"
-            )
-
-    def _start_guard(self) -> None:
-        """Start tt-run-rank --guard next to a prterun launcher, in its own session: it stops the job if tt-run dies."""
-        if not (self.direct or os.path.basename(self.cmd[0]).startswith(("mpirun", "prterun", "mpiexec"))):
-            return
-        wrapper = find_tt_run_rank_executable()
-        if wrapper is None:
-            logger.debug(f"{TT_RUN_PREFIX} no tt-run-rank: the job is not guarded against tt-run being killed")
-            return
-        read_fd, write_fd = os.pipe()
-        # The guard also holds the launcher's stderr (its read end), and drains it once tt-run is gone: with no reader
-        # left prterun aborts the job on SIGPIPE, which would turn the guard's graceful stop into a SIGKILL of every rank.
-        drain = self.proc.stderr.fileno()
-        try:
-            self._guard = subprocess.Popen(
-                [wrapper, "--guard", str(self.proc.pid)]
-                + ([self._helper] if self._helper and not self.direct else [])
-                + ["--stop-grace", f"{self.grace:g}"],
-                stdin=read_fd,
-                start_new_session=True,
-                pass_fds=(drain,),
-                env={**os.environ, "TT_RUN_GUARD_DRAIN_FD": str(drain)},
-            )
-        except OSError as e:
-            os.close(write_fd)
-            logger.warning(f"{TT_RUN_PREFIX} could not start the tt-run-rank guard: {e}")
-            return
-        finally:
-            os.close(read_fd)
-        self._guard_fd = write_fd
-
-    def _release_guard(self) -> None:
-        """Teardown step, the last: tell the guard the job is over, so it exits without acting."""
-        if self._guard_fd is not None:
-            try:
-                os.write(self._guard_fd, b"done\n")
-            except OSError:
-                pass
-            os.close(self._guard_fd)
-            self._guard_fd = None
-            if self._guard is not None:
-                try:
-                    self._guard.wait(timeout=KILL_GRACE_S)  # it exits as soon as it reads "done"
-                except subprocess.TimeoutExpired:
-                    self._guard.kill()
-                    self._guard.wait()
-
-    def _relay(self, signum, frame) -> None:
-        # Only record it: the first stop signal makes wait() send SIGTERM to every rank, a second one makes it force.
-        # The original signal is kept for the exit-code contract (128 + it).
-        self.forwarded.append(signum)
-
-    def _hangup(self, signum, frame) -> None:
-        # Only record it: the job goes on; wait() says so once.
-        self.hangups += 1
-
-    def _pass(self, signum, frame) -> None:
-        # Only record it: wait() passes it on to every rank (PASSED_SIGNALS).
-        self.passed.append(signum)
-
-    def _pass_on(self) -> None:
-        """Pass the signals tt-run received since the last poll on to every rank, in order (a burst of one signal, a
-        window being resized, goes once). After SIGTSTP tt-run pauses itself too, as Ctrl-Z expects."""
-        pending = []
-        while self.passed:  # one by one: a signal handled meanwhile is appended, never lost
-            signum = self.passed.pop(0)
-            if signum in pending and signum not in (signal.SIGTSTP, signal.SIGCONT):
-                continue  # a burst (a window being resized) goes once; a pause and a resume keep their order
-            pending.append(signum)
-        for i, signum in enumerate(pending):
-            if len(self.forwarded) > self._stops_handled:
-                self.passed[:0] = pending[i:]  # a stop arrived: it goes first, these after it
-                return
-            if i > 0 and pending[i - 1] == signum:
-                continue
-            name = signal.Signals(signum).name
-            why = self._signal_ranks(signum)
-            if why and signum in LAUNCHER_FORWARDED_SIGNALS:
-                try:
-                    self.proc.send_signal(signum)  # prterun forwards this one to every rank itself
-                    logger.info(f"{TT_RUN_PREFIX} {name} received: passed it on to all ranks through the launcher")
-                except ProcessLookupError:
-                    pass
-            elif why:
-                logger.warning(f"{TT_RUN_PREFIX} {name} received, could not pass it on to the ranks: {why}")
-                continue
-            else:
-                logger.info(f"{TT_RUN_PREFIX} {name} received: passed it on to all ranks")
-            if signum == signal.SIGTSTP:
-                logger.warning(f"{TT_RUN_PREFIX} the job is paused; fg or bg resumes it (the ranks get SIGCONT)")
-                self._pause_self()
-
-    def _pass_to(self, leftovers: Dict[int, int]) -> float:
-        """Pass the signals tt-run received on to these processes directly (through their pidfds): the job's leftovers
-        once the launcher has returned, when there is no job control left to reach them through. Returns the seconds
-        tt-run was paused."""
-        pending, self.passed[:] = list(self.passed), []
-        paused = 0.0
-        pids = [
-            pid for pid in leftovers if self._parent(pid) not in leftovers
-        ]  # as the ranks got it, not their children
-        for i, signum in enumerate(pending):
-            if i > 0 and pending[i - 1] == signum:
-                continue
-            # The launcher is gone, so their process group is orphaned and the kernel drops a SIGTSTP: pause with SIGSTOP.
-            send = signal.SIGSTOP if signum == signal.SIGTSTP else signum
-            for pid in pids:
-                try:
-                    signal.pidfd_send_signal(leftovers[pid], send)
-                except ProcessLookupError:
-                    pass
-            if pids:
-                name = signal.Signals(signum).name
-                logger.info(
-                    f"{TT_RUN_PREFIX} {name} received: passed it on to the {len(pids)} process(es) still exiting"
-                )
-            if signum == signal.SIGTSTP:
-                t = time.monotonic()
-                self._pause_self()
-                paused += time.monotonic() - t
-        return paused
-
-    @staticmethod
-    def _parent(pid: int) -> int:
-        """The parent pid of a process, or 0 when it is gone."""
-        try:
-            with open(f"/proc/{pid}/stat") as f:
-                return int(f.read().rsplit(")", 1)[1].split()[1])
-        except (OSError, IndexError, ValueError):
-            return 0
-
-    @staticmethod
-    def _pause_self() -> None:
-        """Pause tt-run as Ctrl-Z would have without the handler; the shell's fg / bg sends SIGCONT."""
-        os.kill(os.getpid(), signal.SIGSTOP)
-
-    def _begin_stop(self, reason: str, said: str, then: str) -> None:
-        """Stop the job: SIGTERM to every rank on every host through PRRTE job control (prterun does not abort, no
-        SIGKILL follows), then the stop grace. If it cannot be sent, force at once."""
-        self.stop_reason, self.stop_t0 = reason, time.monotonic()
-        why = self._signal_ranks(signal.SIGTERM)
-        if why:
-            self._force(f"{said}, could not reach prterun: {why}", 0)
-            return
-        self.stop_sent = True
-        logger.warning(
-            f"{TT_RUN_PREFIX} {said}: sent SIGTERM to all ranks; waiting up to {self.grace:g} s for them to exit{then}"
-        )
-
-    def _signal_ranks(self, signum: int) -> str:
-        """``signum`` to every rank on every host through PRRTE job control. Returns "" when sent, else why not."""
-        if self.direct:  # one process, no launcher between: signal it (its tt-run-rank passes it on)
-            try:
-                self.proc.send_signal(signum)
-            except ProcessLookupError:
-                pass
-            return ""
-        if self._helper is None:
-            return self._helper_why
-        uri = self.prterun_tool_uri(self.proc.pid)
-        if uri is None:
-            return f"no rendezvous file for prterun pid {self.proc.pid}"
-        try:
-            r = subprocess.run(
-                [self._helper, "--uri", uri, "--signal", str(int(signum))],
-                capture_output=True,
-                text=True,
-                timeout=SIGNAL_HELPER_TIMEOUT_S,
-            )
-        except subprocess.TimeoutExpired:
-            return f"the signal tool timed out after {SIGNAL_HELPER_TIMEOUT_S:.0f} s"
-        except OSError as e:
-            return f"the signal tool could not run: {e}"
-        if r.returncode != 0:
-            return f"the signal tool exited {r.returncode}: {(r.stderr or r.stdout).strip()[-200:]}"
-        return ""
-
-    def _force(self, why: str, elapsed: float) -> None:
-        """PRRTE's kill path: SIGINT to the launcher (every rank on every host gets SIGTERM, then SIGKILL 250 ms
-        later). Said once, with what it means for the devices."""
-        self.forced_why = why
-        self._kill_at = time.monotonic() + KILL_GRACE_S
-        logger.error(
-            f"{TT_RUN_PREFIX} job forced down after {elapsed:.0f} s ({why}): the launcher killed every rank (SIGTERM, "
-            f"then SIGKILL 250 ms later) without a graceful shutdown, so devices may be left unhealthy. Run tt-smi -r "
-            f"on every host of the job before the next run."
-        )
-        try:
-            self.proc.send_signal(signal.SIGINT)
-        except ProcessLookupError:
-            pass
-
-    def _restore_handlers(self) -> None:
-        for s, h in self._previous_handlers.items():
-            signal.signal(s, h)
-
-    def wait(self) -> int:
-        """Wait for the launcher and return its code (a signal death as 128 + it), acting only on events: a signal at
-        tt-run, a rank's stop line or MPI_Abort, the --job-timeout, the grace running out."""
-        wake_r, wake_w = os.pipe()
-        os.set_blocking(wake_r, False)
-        os.set_blocking(wake_w, False)
-        with self._wake_lock:
-            self._wake_fd = wake_w
-        previous_wakeup = signal.set_wakeup_fd(wake_w, warn_on_full_buffer=False)  # every handled signal wakes it
-        previous_chld = signal.signal(signal.SIGCHLD, lambda *_: None)  # so does the launcher's exit
-        try:
-            return self._wait(wake_r)
-        finally:
-            signal.signal(signal.SIGCHLD, previous_chld)
-            signal.set_wakeup_fd(previous_wakeup)
-            with self._wake_lock:
-                self._wake_fd = None
-            os.close(wake_r)
-            os.close(wake_w)
-
-    def _wait(self, wake_r: int) -> int:
-        while True:
-            rc = self.proc.poll()
-            if rc is not None:
-                return 128 - rc if rc < 0 else rc
-            now = time.monotonic()
-            # A stop first, each one counted (two Ctrl-Cs in one wake force), then the signals passed on.
-            while len(self.forwarded) > self._stops_handled:
-                self._stops_handled += 1
-                name = signal.Signals(self.forwarded[self._stops_handled - 1]).name
-                if self.stop_t0 is None:
-                    self._begin_stop("signal", f"{name} received", " (Ctrl-C again to force)")
-                elif not self.forced_why:
-                    first = self._stops_handled == 1  # the job was already stopping because a rank stopped it
-                    why = f"{name} received while the job was stopping" if first else f"second {name}"
-                    self._force(why, now - self.stop_t0)
-            if self.passed:
-                self._pass_on()
-            if self.hangups > self._hangups_said:
-                self._hangups_said = self.hangups
-                logger.warning(
-                    f"{TT_RUN_PREFIX} SIGHUP received (the terminal closed?): the job keeps running under tt-run "
-                    f"(pid {os.getpid()}); stop it with kill -INT {os.getpid()}"
-                )
-            if self.job_timeout is not None and self.stop_t0 is None and now - self.t0 >= self.job_timeout:
-                self._begin_stop(
-                    "timeout", f"the job reached its --job-timeout of {self.job_timeout:g} s", ", then forcing"
-                )
-            if self.stop_sent and not self.forced_why and now - self.stop_t0 >= self.grace:
-                self._force(f"ranks did not exit within {self.grace:g} s", now - self.stop_t0)
-            if self._abort_seen and self._kill_at is None:
-                self._kill_at = now + KILL_GRACE_S
-            if self._kill_at is not None and now >= self._kill_at:
-                if self.forced_why:
-                    logger.error(
-                        f"{TT_RUN_PREFIX} the launcher (pid {self.proc.pid}) did not exit {KILL_GRACE_S:.0f} s after "
-                        "the force; killing it (SIGKILL)"
-                    )
-                else:
-                    logger.error(
-                        f"{TT_RUN_PREFIX} the launcher (pid {self.proc.pid}) is still up {KILL_GRACE_S:.0f} s after a "
-                        "rank's MPI_Abort (openpmix/prrte#2815); killing it (SIGKILL)"
-                    )
-                try:
-                    self.proc.kill()
-                except ProcessLookupError:
-                    pass
-                rc = self.proc.wait()
-                if not self.forced_why:  # a rank aborted and the launcher had to be ended: the abort's code, else 1
-                    m = re.search(r"Errorcode: (-?\d+)", "".join(self._stderr_tail))
-                    return int(m.group(1)) % 256 or 1 if m else 1
-                return 128 - rc if rc < 0 else rc
-            # Sleep until the next deadline, or until something happens.
-            deadlines = [self._kill_at]
-            if self.job_timeout is not None and self.stop_t0 is None:
-                deadlines.append(self.t0 + self.job_timeout)
-            if self.stop_sent and not self.forced_why:
-                deadlines.append(self.stop_t0 + self.grace)
-            deadlines = [d for d in deadlines if d is not None]
-            select.select([wake_r], [], [], max(0.0, min(deadlines) - now) if deadlines else None)
-            try:
-                while os.read(wake_r, 512):
-                    pass
-            except BlockingIOError:
-                pass
-
-    def _survivors(self) -> List[int]:
-        """Live pids of this job on this host — session id catches the ranks, process group catches a re-sessioned
-        launcher — excluding this harness and the launcher itself. Best effort: /proc is racy."""
-        out = []
-        for d in os.listdir("/proc"):
-            if not d.isdigit():
-                continue
-            try:
-                with open(f"/proc/{d}/stat") as fh:
-                    fields = fh.read().rsplit(")", 1)[1].split()
-                pgrp, session = int(fields[2]), int(fields[3])  # after comm: state ppid pgrp session ...
-                pid = int(d)
-                if fields[0] == "Z":
-                    continue  # already exited, only waiting for its parent to reap it: not a survivor
-                if (session == self.sid or pgrp == self.pgid) and pid != os.getpid() and pid != self.proc.pid:
-                    out.append(pid)
-            except (OSError, IndexError, ValueError):
-                continue
-        return out
-
-    def _end_survivors(self) -> None:
-        """End what the launcher left on this host: wait the grace after a clean finish (none after a stop), then
-        SIGTERM, then SIGKILL KILL_GRACE_S later.
-
-        TODO(https://github.com/tenstorrent/tt-metal/issues/66310): this sweeps the launch host only. On other hosts a
-        rank whose daemon died is stopped by its tt-run-rank wrapper; a cross-host reaper for the rest is that issue
-        (not part of the rank side, https://github.com/tenstorrent/tt-metal/pull/64546)."""
-        if self._handed_over:
-            return  # the guard is stopping the job; its ranks are not leftovers
-        failed = self.proc is not None and self.proc.returncode not in (None, 0)
-        stopping = self.forwarded or self.forced_why or self.stop_sent or self._abort_seen or failed
-        settle_s = 0.0 if stopping else self.grace
-        if not self._survivors():
-            return  # nothing of the job is left: no pidfd is opened at all
-        try:
-            self._end_watched(stopping, settle_s)
-        finally:
-            self._close_pidfds()
-
-    def _end_watched(self, stopping, settle_s: float) -> None:
-        """_end_survivors' body, on the leftovers' pidfds (see _watch)."""
-        survivors = self._watch(self._survivors())
-        if survivors and settle_s:
-            logger.warning(
-                f"{TT_RUN_PREFIX} {len(survivors)} process(es) of the job still running on {socket.gethostname()} "
-                f"after the launcher returned; waiting up to {settle_s:g} s (TT_RUN_STOP_GRACE_S) for them to exit "
-                "(Ctrl-C to end them now)"
-            )
-            wake_r, wake_w = os.pipe()
-            os.set_blocking(wake_r, False)
-            os.set_blocking(wake_w, False)
-            previous_wakeup = signal.set_wakeup_fd(wake_w, warn_on_full_buffer=False)  # every handled signal wakes it
-            settle_t0 = time.monotonic()
-            deadline = settle_t0 + settle_s
-            try:
-                # Let a rank still in its exit path leave on its own. Only a stop (Ctrl-C, SIGTERM) ends the wait
-                # early; any other signal goes on to these processes, as it would have to the ranks, and the wait goes
-                # on (a Ctrl-Z pauses its clock too).
-                while survivors and not self.forwarded and time.monotonic() < deadline:
-                    self._wait_gone(list(survivors.values()), deadline - time.monotonic(), wake_r)
-                    try:
-                        while os.read(wake_r, 512):
-                            pass
-                    except BlockingIOError:
-                        pass
-                    survivors = {p: fd for p, fd in self._watch(self._survivors()).items() if self._alive(fd)}
-                    deadline += self._pass_to(survivors)
-            finally:
-                signal.set_wakeup_fd(previous_wakeup)
-                os.close(wake_r)
-                os.close(wake_w)
-            settle_s = time.monotonic() - settle_t0  # what it waited, for the message below
-            stopping = stopping or self.forwarded
-            survivors = {p: fd for p, fd in self._watch(self._survivors()).items() if self._alive(fd)}
-        if not survivors:
-            return
-        detail = "\n".join(self._describe(pid) for pid in survivors)
-        if stopping:
-            # The job was already being stopped or had failed. Ranks the launcher had not finished reaping are
-            # expected cleanup, not a leak — end them, but do not cry "leak".
-            logger.warning(
-                f"{TT_RUN_PREFIX} ending {len(survivors)} straggler(s) the launcher left on "
-                f"{socket.gethostname()} after a signalled teardown:\n{detail}"
-            )
-        else:
-            # A clean launcher exit that still left ranks alive is the genuine anomaly.
-            logger.critical(
-                f"{TT_RUN_PREFIX} the launcher exited cleanly while {len(survivors)} process(es) of its job were "
-                f"still alive on {socket.gethostname()} after {settle_s:.0f}s — a leak (the launcher should have "
-                f"torn the job down itself). Ending them:\n{detail}"
-            )
-        self.ended = list(survivors)
-        for sig in (signal.SIGTERM, signal.SIGKILL):
-            for fd in survivors.values():
-                try:
-                    signal.pidfd_send_signal(fd, sig)  # this process, never another that reuses its pid
-                except ProcessLookupError:
-                    pass
-            self._wait_gone(list(survivors.values()), KILL_GRACE_S)
-            survivors = {p: fd for p, fd in survivors.items() if self._alive(fd)}
-            if not survivors:
-                return
-
-    @staticmethod
-    def _describe(pid: int) -> str:
-        """One diagnostic line for a leaked pid — what it is and where it is stuck — best effort over racy /proc."""
-
-        def read(path: str) -> str:
-            try:
-                with open(path) as fh:
-                    return fh.read()
-            except OSError:
-                return "?"
-
-        cmd = read(f"/proc/{pid}/cmdline").replace("\0", " ").strip() or "?"
-        wchan = read(f"/proc/{pid}/wchan").strip()  # the kernel function it is blocked in ("0" if runnable)
-        try:
-            state = read(f"/proc/{pid}/stat").rsplit(")", 1)[1].split()[0]  # R/S/D/Z, after the comm field
-        except (IndexError, ValueError):
-            state = "?"
-        return f"  pid {pid} state={state} wchan={wchan} cmd={cmd}"
-
-
-def run_launcher(
-    cmd: List[str],
-    cwd: Path,
-    job_timeout: Optional[float] = None,
-    prrte_timeout: bool = False,
-    env: Optional[Dict[str, str]] = None,
-    direct: bool = False,
-) -> int:
-    """Run the launcher until the job is gone and return its code: the failing rank's, 128 + a signal at tt-run,
-    241 at a timeout, never 0 with a rank left alive. Logs one `job end:` line. prrte_timeout: --mpi-args set PRRTE's
-    own --timeout (its 241 is then that timeout, not a rank's code). env: the launcher's environment (default tt-run's
-    own). direct: cmd is one process, not an MPI launcher (the offline Phase 1); it is stopped and signalled directly.
-    """
-    with LaunchedJob(cmd, cwd, job_timeout, env, direct) as job:
-        rc = job.wait()
-    # __exit__ has torn the job down (handlers restored, leftover ranks ended, shm swept). Classify the result,
-    # say it once, and end with one summary line every run has.
-    elapsed, origin = time.monotonic() - job.t0, ""
-    launcher_stderr = job.launcher_stderr()  # drained first: a rank's stop line may be the last thing it wrote
-    if job.stop_reason == "timeout":  # tt-run stopped the job at its --job-timeout
-        rc, cause = PRTE_TIMEOUT_EXIT_CODE, "--timeout"
-        outcome = "forced" if job.forced_why else "stopped"
-        if not job.forced_why:
-            logger.warning(
-                f"{TT_RUN_PREFIX} job stopped at its --job-timeout of {job.job_timeout:g} s: every rank was sent SIGTERM "
-                f"and exited. tt-run returns {rc}."
-            )
-    elif job.rank_stop is not None and not job.forwarded:  # a rank failed: its code, and it is named
-        m = job.rank_stop
-        r, host, pid, reason, code = m["rank"], m["host"], m["pid"], m["reason"], m["code"]
-        rc, origin, cause = int(code), f"rank {r} on {host}", "rank failure"
-        if job.forced_why:
-            outcome, others = "forced", "the other ranks did not all exit in time and were killed"
-        elif m["then"] == "the job goes on":
-            outcome, others = "failed", "the other ranks went on (--on-peer-exit notify)"
-        else:
-            outcome, others = "failed", "the other ranks were sent SIGTERM and exited"
-        logger.error(f"{TT_RUN_PREFIX} rank {r} on {host} (pid {pid}): {reason}; {others}. tt-run returns {rc}.")
-    elif job.forwarded:  # stopped at tt-run: the code is the stop's, whatever the ranks died of
-        rc = 128 + job.forwarded[0]
-        cause = signal.Signals(job.forwarded[0]).name
-        outcome = "forced" if job.forced_why else "stopped"
-    elif rc == PRTE_TIMEOUT_EXIT_CODE and prrte_timeout:  # PRRTE's own --timeout (from --mpi-args) killed every rank
-        logger.error(
-            f"{TT_RUN_PREFIX} job forced down after {elapsed:.0f} s (PRRTE --timeout from --mpi-args): the launcher killed "
-            "every rank (SIGTERM, then SIGKILL 250 ms later) without a graceful shutdown, so devices may be left "
-            f"unhealthy. Run tt-smi -r on every host of the job before the next run. tt-run returns {rc}."
-        )
-        outcome, cause = "forced", "--timeout"
-    elif rc != 0 or _DAEMON_LOST_BANNER in launcher_stderr:  # prterun exits 0 after losing a daemon
-        rc = rc or 1
-        message, origin = LaunchedJob.describe_rank_failure(launcher_stderr, rc)
-        logger.error(f"{TT_RUN_PREFIX} {message}")
-        outcome, cause = "failed", "rank failure"
-    elif job.ended:  # the launcher reported success but left ranks alive -> a failure (logged as a leak)
-        rc, outcome, cause = 1, "failed", "leak"
-    else:
-        outcome, cause = "clean", "none"
-    line = f"{TT_RUN_PREFIX} job end: outcome={outcome} exit={rc} cause={cause} elapsed={elapsed:.1f}s"
-    line += f" origin={origin}" if origin else ""
-    {"clean": logger.info, "stopped": logger.warning}.get(outcome, logger.error)(line)
-    return rc
 
 
 # How to extend Phase 2 failure messages (see legacy_flow phase2_failure_hint).
@@ -1392,7 +420,7 @@ def _get_openmpi_runtime_version(mpi_launcher: str, _subprocess_run=subprocess.r
             [exe, "--version"],
             capture_output=True,
             text=True,
-            timeout=MPI_VERSION_PROBE_TIMEOUT_S,
+            timeout=launcher.MPI_VERSION_PROBE_TIMEOUT_S,
         )
     except (FileNotFoundError, OSError, subprocess.TimeoutExpired):
         return None
@@ -1638,12 +666,12 @@ def inject_rankfile_mpi_args(
 
 
 def find_generate_rank_bindings_executable() -> Path:
-    """generate_rank_bindings (Phase 1), found like tt-run-rank (find_scaleout_executable). Raises FileNotFoundError."""
-    path = find_scaleout_executable(GENERATE_RANK_BINDINGS_EXECUTABLE)
+    """generate_rank_bindings (Phase 1), found like tt-run-rank (launcher.find_scaleout_executable). Raises FileNotFoundError."""
+    path = launcher.find_scaleout_executable(GENERATE_RANK_BINDINGS_EXECUTABLE)
     if path is None:
         raise FileNotFoundError(
-            f"{GENERATE_RANK_BINDINGS_EXECUTABLE} executable not found. Searched: TT_METAL_HOME/{SCALEOUT_BUILD_DIR}, "
-            f"{ORIGINAL_CWD / SCALEOUT_BUILD_DIR}, {SCALEOUT_BUILD_DIR}, PATH"
+            f"{GENERATE_RANK_BINDINGS_EXECUTABLE} executable not found. Searched: TT_METAL_HOME/{launcher.SCALEOUT_BUILD_DIR}, "
+            f"{ORIGINAL_CWD / launcher.SCALEOUT_BUILD_DIR}, {launcher.SCALEOUT_BUILD_DIR}, PATH"
         )
     return path
 
@@ -2260,7 +1288,7 @@ def build_generate_rank_bindings_mpi_cmd(
     # Always enable tagged output for easier debugging (prefixes output with rank info)
     cmd.extend(["--tag-output"])
     # Each rank runs in tt-run-rank, as Phase 2's do: a rank that dies stops the job and is named.
-    rank_wrapper = find_tt_run_rank_executable()
+    rank_wrapper = launcher.find_tt_run_rank_executable()
     rank_program = rank_wrapper_prefix(rank_wrapper) + [str(executable.resolve())]
     cmd.extend(peer_failure_mca_args(mpi_args, rank_wrapper))
 
@@ -2356,6 +1384,8 @@ def run_generate_rank_bindings(
     prrte_timeout: bool = False,
     env: Optional[Dict[str, str]] = None,
     direct: bool = False,
+    launch_timeout: Optional[float] = None,
+    expected_ranks: Optional[int] = None,
 ) -> int:
     """Run the Phase 1 generate_rank_bindings command.
 
@@ -2372,7 +1402,17 @@ def run_generate_rank_bindings(
         Exit code from the subprocess
     """
     if subprocess_run is None:
-        return run_launcher(cmd, cwd=cwd, job_timeout=job_timeout, prrte_timeout=prrte_timeout, env=env, direct=direct)
+        return run_launcher(
+            cmd,
+            cwd=cwd,
+            job_timeout=job_timeout,
+            prrte_timeout=prrte_timeout,
+            env=env,
+            direct=direct,
+            launch_timeout=launch_timeout,
+            expected_ranks=expected_ranks,
+            stop_grace=stop_grace_s(),
+        )
     result = subprocess_run(cmd, cwd=cwd, env=env)
     return result.returncode if hasattr(result, "returncode") else result
 
@@ -2393,7 +1433,7 @@ def build_generate_rank_bindings_offline_cmd(
     Phase 1 outputs, with ``phase2_mock_mapping.yaml`` pointing at those descriptors.
     """
     use_mapping = mesh_graph_path_is_mgd_mapping_yaml(mgd_path) if mgd_is_mapping_yaml is None else mgd_is_mapping_yaml
-    return rank_wrapper_prefix(find_tt_run_rank_executable()) + [
+    return rank_wrapper_prefix(launcher.find_tt_run_rank_executable()) + [
         str(executable.resolve()),
         "--offline",
         "--factory-system-descriptor",
@@ -2427,6 +1467,7 @@ def run_phase1_generate_rank_bindings(
     offline: bool = False,
     job_timeout: Optional[float] = None,
     rank_cpu_args: Sequence[str] = (),
+    launch_timeout: Optional[float] = None,
 ) -> tuple[Path, Path]:
     """Run Phase 1: generate_rank_bindings for rank_bindings (or overlay mapping), rankfile, and mocks.
 
@@ -2502,6 +1543,8 @@ def run_phase1_generate_rank_bindings(
         prrte_timeout=mpi_args_timeout(mpi_args) is not None,
         env=env,
         direct=offline,
+        launch_timeout=None if offline else launch_timeout,
+        expected_ranks=None if offline else len(mock_rank_to_desc or hosts or []),
     )
 
     if exit_code != 0:
@@ -3168,7 +2211,7 @@ def get_rank_environment(
 def rank_process_env(binding: RankBinding, config: TTRunConfig) -> Dict[str, str]:
     """The environment of a rank tt-run starts without mpirun (the offline Phase 1): tt-run's own plus the same rank
     environment mpirun gets with -x (get_rank_environment), so every phase sets its variables one way."""
-    return {**os.environ, **get_rank_environment(binding, config)}
+    return {**launcher._child_environment(), **get_rank_environment(binding, config)}
 
 
 def build_rank_environment_args(
@@ -3248,32 +2291,6 @@ def has_host_selection_args(mpi_args: List[str]) -> bool:
         for host_flag in MPI_HOST_FLAGS:
             if arg == host_flag or arg.startswith(f"{host_flag}="):
                 return True
-    return False
-
-
-def has_mca_param(mpi_args: List[str], param_name: str) -> bool:
-    """Return True if --mca/-mca specifies a given MCA parameter."""
-    i = 0
-    while i < len(mpi_args):
-        arg = mpi_args[i]
-
-        if arg in ("--mca", "-mca"):
-            if i + 1 < len(mpi_args):
-                mca_key = mpi_args[i + 1]
-                if mca_key == param_name or mca_key.startswith(f"{param_name}="):
-                    return True
-                i += 3
-                continue
-            i += 1
-            continue
-
-        if arg.startswith("--mca=") or arg.startswith("-mca="):
-            mca_key = arg.split("=", 1)[1]
-            if mca_key == param_name or mca_key.startswith(f"{param_name}="):
-                return True
-
-        i += 1
-
     return False
 
 
@@ -3404,25 +2421,17 @@ def normalize_rankfile_mpi_args(
 
 
 def peer_failure_mca_args(mpi_args: Optional[List[str]], rank_wrapper: Optional[str]) -> List[str]:
-    """--mca mpi_ft_enable 1 when ranks run in the wrapper (unless set): a peer's lost socket is then an
-    error the survivor sees, not an abort before the stop reaches it."""
+    """Enable ULFM for wrapped ob1 ranks so a survivor can use MPI after a peer dies."""
     args = mpi_args or []
     if rank_wrapper is None or any(
         a in ("--mca", "-mca") and i + 2 < len(args) and args[i + 1] == "pml" and args[i + 2] != "ob1"
         for i, a in enumerate(args)
     ):
-        if ON_PEER_EXIT == "notify":
-            _log_once(
-                logger.warning,
-                f"{TT_RUN_PREFIX} --on-peer-exit notify needs tt-run-rank and the ob1 pml: without them a failed rank "
-                "ends the whole job",
-            )
         return []
-    out = [] if has_mca_param(args, "mpi_ft_enable") else ["--mca", "mpi_ft_enable", "1"]
-    if ON_PEER_EXIT == "notify" and not has_mca_param(args, "mpi_ft_detector"):
-        # A failed rank's exit is held by its wrapper, so MPI learns of the death only from ULFM's heartbeat.
-        out += [*ULFM_DETECTOR_MCA_ARGS]
-    return out
+
+    # A short heartbeat can mistake a paused or busy rank for a dead one. Leave
+    # detector settings to Open MPI and the workload's explicit MPI arguments.
+    return [] if has_mca_param(args, "mpi_ft_enable") else ["--mca", "mpi_ft_enable", "1"]
 
 
 def build_mpi_command(
@@ -3462,7 +2471,7 @@ def build_mpi_command(
     if "--oversubscribe" in (effective_mpi_args or []):
         cmd.extend(yield_when_idle_mca_args(effective_mpi_args))
 
-    rank_wrapper = find_tt_run_rank_executable()
+    rank_wrapper = launcher.find_tt_run_rank_executable()
     cmd.extend(
         peer_failure_mca_args(effective_mpi_args, None if debug_gdbserver else rank_wrapper)
     )  # wrapped ranks only
@@ -3640,6 +2649,7 @@ def legacy_flow(
     rank_cpu_binding: Optional[RankCpuBinding] = None,
     factory_system_descriptor: Optional[Path] = None,
     job_timeout: Optional[float] = None,
+    launch_timeout: Optional[float] = LAUNCH_TIMEOUT_S,
 ) -> None:
     """tt-run - MPI process launcher for TT-Metal and TTNN distributed applications
 
@@ -4024,7 +3034,13 @@ def legacy_flow(
 
     try:
         rc = run_launcher(  # clears stale /dev/shm first
-            mpi_cmd, cwd=ORIGINAL_CWD, job_timeout=job_timeout, prrte_timeout=prrte_timeout is not None
+            mpi_cmd,
+            cwd=ORIGINAL_CWD,
+            job_timeout=job_timeout,
+            prrte_timeout=prrte_timeout is not None,
+            launch_timeout=None if debug_gdbserver else launch_timeout,
+            expected_ranks=len(config.rank_bindings),
+            stop_grace=stop_grace_s(),
         )
         if rc != 0:
             log_phase2_exit_reason(rc, effective_mpi_args, phase2_failure_hint, launcher_reported=True)
@@ -4115,6 +3131,7 @@ def new_mode_flow(
     factory_system_descriptor: Optional[Path] = None,
     offline: bool = False,
     job_timeout: Optional[float] = None,
+    launch_timeout: Optional[float] = LAUNCH_TIMEOUT_S,
 ) -> None:
     """New mode flow for ttrun using mesh graph descriptor(s).
 
@@ -4339,6 +3356,7 @@ def new_mode_flow(
                 offline=offline,
                 job_timeout=job_timeout,
                 rank_cpu_args=phase1_cpu_args,
+                launch_timeout=launch_timeout,
             )
         except Phase1Failed as e:
             # tt-run has said how Phase 1 ended (its job end line); return the same code as Phase 2 would: 128 + a
@@ -4401,6 +3419,7 @@ def new_mode_flow(
         factory_system_descriptor=resolved_fsd,  # Propagate FSD to Phase 2 workload
         # what is left of the --job-timeout after Phase 1 (at least 1 s: Phase 1 stops itself at the budget)
         job_timeout=None if job_timeout is None else max(1.0, job_timeout - (time.monotonic() - flow_t0)),
+        launch_timeout=launch_timeout,
     )
 
 
@@ -4528,19 +3547,28 @@ def new_mode_flow(
     "this MGD/host fingerprint, even if a cache hit would otherwise skip it (e.g. after a host link failure).",
 )
 @click.option(
+    "--stop-grace",
+    type=click.FloatRange(min=0.0, min_open=True),
+    default=launcher.default_stop_grace_s,
+    show_default="120",
+    help="Seconds allowed for graceful shutdown. Defaults to TT_RUN_STOP_GRACE_S when set.",
+)
+@click.option(
     "--job-timeout",
     "job_timeout",
     type=click.FloatRange(min=0, min_open=True),
     default=None,
-    help="Stop the job gracefully after this many seconds: SIGTERM to every rank, then TT_RUN_STOP_GRACE_S, then the "
+    help="Stop the job gracefully after this many seconds: SIGTERM to every rank, then --stop-grace, then the "
     "force (exit 241). No clock by default. A --timeout in --mpi-args is PRRTE's own and kills every rank at once.",
 )
 @click.option(
-    "--on-peer-exit",
-    type=click.Choice(["stop", "notify"]),
-    default="stop",
-    help="What the other ranks get when a rank fails. stop (default): SIGTERM, the job stops. notify: SIGUSR1 and a "
-    "line on TT_RUN_RANK_EVENTS_FD naming the rank; the job goes on (and MPI's heartbeat detector is turned on).",
+    "--launch-timeout",
+    "launch_timeout",
+    type=click.FloatRange(min=0),
+    default=LAUNCH_TIMEOUT_S,
+    show_default=True,
+    help="Seconds from launch for all ranks to start their programs. On expiry tt-run stops the job and exits 242. "
+    "0 disables the startup deadline.",
 )
 # TODO(https://github.com/tenstorrent/tt-metal/pull/64546): a per-collective timeout in the rank side, so a barrier a
 # peer never joins fails on its own instead of hanging until --job-timeout or a person.
@@ -4599,8 +3627,9 @@ def main(
     rankfile_syntax: str,
     force_rediscovery: bool,
     tracy_args: Optional[str],
+    stop_grace: float,
     job_timeout: Optional[float],
-    on_peer_exit: str,
+    launch_timeout: float,
     rank_cpu_binding: Optional[RankCpuBinding],
     rank_cpu_exclude: Optional[str],
 ) -> None:
@@ -4636,8 +3665,10 @@ def main(
     # only while a launcher runs, so a new-mode run is not ended between Phase 1 and Phase 2. A handler, not SIG_IGN,
     # so the processes tt-run starts do not inherit an ignored SIGHUP.
     signal.signal(signal.SIGHUP, _hangup_outside_a_job)
-    global ON_PEER_EXIT
-    ON_PEER_EXIT = on_peer_exit
+    if not math.isfinite(launch_timeout):
+        raise click.BadParameter("must be a finite number of seconds", param_hint="--launch-timeout")
+    if not math.isfinite(stop_grace):
+        raise click.BadParameter("must be a finite number of seconds", param_hint="--stop-grace")
     if job_timeout is not None and not math.isfinite(job_timeout):
         raise click.BadParameter("must be a finite number of seconds", param_hint="--job-timeout")
 
@@ -4713,6 +3744,7 @@ def main(
             rank_cpu_binding=rank_cpu_binding,
             factory_system_descriptor=factory_system_descriptor,
             job_timeout=job_timeout,
+            launch_timeout=launch_timeout or None,
         )
         return
 
@@ -4752,6 +3784,7 @@ def main(
             factory_system_descriptor=factory_system_descriptor,
             offline=offline,
             job_timeout=job_timeout,
+            launch_timeout=launch_timeout or None,
         )
         return
 
