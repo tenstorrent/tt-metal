@@ -142,3 +142,21 @@ Next run, in order:
 - Next: FIRST + ROWS notes and ROWS-1717.md by 16:30 PST; `ttp obligation progress o671`; then the cut, CPU tests
   beside `models/tt_dit/tests/unit/test_minimax_h3_shape_cache.py`, after tree, job 2 (`run1717.sh 570 <plan>
   before:2e1ce1686eb7 after:<sha12>` via `chain1717.sh <spec> j2`).
+
+## 15:56 PST (run 6707, after compaction 4): job 593 read, FIRST and ROWS notes sent
+
+- Job 593 (blx04, before arm, tree 2e1ce1686eb7) done 15:49 PST. Table and reading:
+  `/home/smarton/fasth3/data/t1717/ROWS-1717.md` (top section), raw `rows-j1.md`, `out/last/before/`.
+- Findings: (a) first step at a new reference length on a warm rung 3.01-3.03 s against 2.95-3.04 s seen and
+  2.75 s later steps: no extra seconds, 0 misses; (b) no step jump, every length sits on rung 90368;
+  (c) new wav costs 2.8 s a clip = 2.15 s audio encoder reload (task 1709) + 0.68 s encode;
+  (d) the 5.9 s first step = first use of a rung in a worker (cold clip 8.04 s, 93 programs);
+  (e) after the first shape change under a live decode trace every request rebuilds its tables (0.09 s host,
+  about 0.16 s a request with the first-step delta), because on 4x8 (`traced` False) `StateTensor.update` rebinds
+  and `_bound_before_traces` turns False (utils/tracing.py), so `_BucketState.holds` is False from then on.
+- `ttp note FIRST`, `ttp note ROWS` and `ttp obligation progress o671` sent 15:56 PST.
+- Next: (1) cut for (e): keep the rung tensors in place (copy into the trusted buffer when shape matches) also when
+  not traced; CPU test in models/tt_dit/tests/unit/test_minimax_h3_shape_cache.py, run on base too (must fail);
+  (2) look at what warm-up covers for the ref2va rung (P:3496-3600) and tell sulphur the call; (3) after tree
+  `tree-<sha12>` + job 2 `run1717.sh 570 wa5-s42,a5-s42,a8-s42,a8-s42,a5-s42 before:2e1ce1686eb7 after:<sha12>`
+  via a new spec and `chain1717.sh <spec> j2`; (4) checks, ponytail, land, notes, serve line.
