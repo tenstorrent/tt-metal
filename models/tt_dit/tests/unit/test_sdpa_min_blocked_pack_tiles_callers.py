@@ -13,6 +13,8 @@ from pathlib import Path
 
 MODELS = Path(__file__).resolve().parents[3]
 TT_DIT = MODELS / "tt_dit"
+# Generated per-op tests that replay model calls (including tt_dit's) on small shapes; not model code.
+OP_TESTS = MODELS / "experimental" / "ops"
 
 # DiT attention: every SDPAProgramConfig built under these paths sets the field.
 DIT_ATTENTION = [
@@ -51,6 +53,8 @@ def test_only_tt_dit_sets_min_blocked_pack_tiles():
     outside = [
         f"models/{path.relative_to(MODELS)}"
         for path in MODELS.rglob("*.py")
-        if TT_DIT not in path.parents and "min_blocked_pack_tiles" in path.read_text(errors="ignore")
+        if TT_DIT not in path.parents
+        and OP_TESTS not in path.parents
+        and "min_blocked_pack_tiles" in path.read_text(errors="ignore")
     ]
     assert not outside, f"min_blocked_pack_tiles is set outside models/tt_dit: {outside}"
