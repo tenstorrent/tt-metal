@@ -254,8 +254,13 @@ class TtPi07:
         self.pmlp_x_dtype = ttnn.bfloat16 if self.sp_rows <= 160 else ttnn.bfloat8_b
         # ... and the first PI07_PMLP_PF K chunks (of 10) of each core's first weight pair read into its ring CB by the
         # prefix attention kernel before it, while attention leaves DRAM idle (0 = off)
-        # (at 256 rows the prefetch's x-sized dummy CB + landing CB does not fit next to the attention's CBs: off)
-        self.pmlp_pf = int(os.environ.get("PI07_PMLP_PF", "10")) if self.fused_pmlp and self.sp_rows <= 160 else 0
+        # (the attention's own CBs sit inside the x-sized dummy region before the landing CB; at 256 rows, bf8 x,
+        # PI07_PMLP_PF256 chunks: 6 of 10 is the best, row 0 39.9 -> 38.5 ms; 10 chunks outlast the attention)
+        self.pmlp_pf = (
+            int(os.environ.get("PI07_PMLP_PF", "10") if self.sp_rows <= 160 else os.environ.get("PI07_PMLP_PF256", "6"))
+            if self.fused_pmlp
+            else 0
+        )
         self._pmlp_landed = None  # (chunks, dummy CB bytes) prefetched for the next fused_gate_up_geglu
         # sequence-parallel prefix: residual stream width-sharded ([160, 32] per core on 10 x 8) and each post norm +
         # residual add + next pre norm one fused_res_norm (2 x 26 us of norms / layout conversions / adds per layer)
@@ -1018,7 +1023,9 @@ class TtPi07:
                 pf = None
                 if self.pmlp_pf and "gate_up_sh" in L:
                     m_, k_ = q.shape[2], cfg.width
-                    pf = prefetch_spec(L["gate_up_sh"], self.device, m_, k_, L["gate_up_n"], chunks=self.pmlp_pf)
+                    pf = prefetch_spec(
+                        L["gate_up_sh"], self.device, m_, k_, L["gate_up_n"], self.pmlp_x_dtype, chunks=self.pmlp_pf
+                    )
                 a = fused_ex_attn(
                     q,
                     kg,

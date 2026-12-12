@@ -89,7 +89,7 @@ Full variant on 16 chips (`test_pcc_pi07_pipeline16.py`, traced):
 | 4 cameras × 6 MEM history frames | `PI07_HISTORY=6` | 1,088 | 88.8 ms | 71.5 | 17.3 | 73.4 | 0.99949 (0.99958) |
 | × 6 history frames + 3 subgoals | `PI07_HISTORY=6 PI07_SUBGOALS=3` | 1,856 | 101.7 ms | 82.0 | 19.7 | 83.9 | 0.99952 (0.99960) |
 | + 6 history state tokens + RTC (d = 5) | `full_variant/test_pcc_pi07_full16.py`, `PI07_CFG=0` | 1,856 | 101.9 ms | 82.0 | 19.9 | 83.9 | 0.99956 (0.99961) |
-| **+ CFG on the metadata (β = 1.7): the paper's full policy** | `full_variant/test_pcc_pi07_full16.py` | 1,856 | **63.5 ms** | 39.9 | 23.5 | 42.3 | **0.99931 (0.99933)** |
+| **+ CFG on the metadata (β = 1.7): the paper's full policy** | `full_variant/test_pcc_pi07_full16.py` | 1,856 | **62.0 ms** | 38.5 | 23.5 | 42.0 | **0.99931 (0.99933)** |
 
 The first and last rows are from 2026-12-11 (after the row-0 work in post_mortem.md: 256-row MLP kernels, batched
 socket reads, SDPA chunks, ring CCLs, sigmoid-form fused GELU, then the MEM frames over 4 chips per camera; the full
@@ -128,7 +128,7 @@ tensor parallel; details in `post_mortem.md`).
 |---|---|---|
 | Row 0: vision + prefix + K/V send | 32.0 ms | as above on the 1×8 row, with the residual stream width-sharded and each post norm + add + pre norm one kernel (`tt/fused_res_norm.py`), plus the MLP's gate \| up + GELU as one kernel streaming both weights (`tt/fused_pmlp.py`), its first weight pair prefetched by the attention kernel, and the down matmul split over K on the whole grid (`tt/fused_sp_down.py`); per-layer bf8 K/V socket sends over 2 fabric links (4 tiles per packet) |
 | Row 1: 5 denoise steps | ≈17.3 ms (end to end minus row 0) | 34 expert layers split (2,3,5,5,5,5,5,4; stage 0 light so step 0 starts after fewer K/V receives) over 8 chips, hidden state hops chip to chip, velocity wraps back to chip 0 (≈ 4.0 ms/step); up\|gate matmul + geglu is one kernel on per-core L1 weight shards, which also prefetches the down weights for a split-K down kernel and part of the next layer's qkv weights (the norm after it reads the rest); qkv + q/k norm + RoPE is one kernel; each stage's first norm (and the sharded copy of the received hidden state) is one kernel; K/V in bf8 |
-| End to end | 49.3 ms | |
+| End to end | 48.5 ms (2026-12-12, PCC 0.99956) | |
 | Throughput mode (`Pi07Pipeline16.stream`) | 32.4 ms per inference (30.9/s) | row 0 runs inference N+1 while row 1 denoises N; printed by the 16-chip test |
 
 **Reading it:** the denoise step is a 34-layer chain whatever the chip count, and its ops are kernel-bound at 64 rows, so

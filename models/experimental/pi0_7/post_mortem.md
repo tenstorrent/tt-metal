@@ -2198,3 +2198,25 @@ Measured, not kept:
   chunks_per_sync and buffers per channel change nothing. Already the defaults.
 - **2-frame SDPA chunks / LoFi on C / D:** 128/256 at HiFi2 is the best (125 us); LoFi 116 us at PCC 0.9988.
 - Exchange cost now: row 0 40.2 ms with no MEM transfers before the drop layer vs 41.1 with them.
+
+### 2026-12-12: the gate | up weight prefetch at 256 rows too (full policy 63.5 -> 62.0 ms, row 0 39.9 -> 38.5)
+
+The prefix attention kernel prefetches each core's first gate | up weight chunks into a landing CB at the address of
+`fused_pmlp`'s weight ring, below a dummy CB the size of fused_pmlp's x CB. At 256 rows (subgoals) it was off: dummy +
+landing + the attention's own CBs clashed with the L1 buffers (by 14 KB with only 4 of 10 chunks). The dummy only
+reserves space, so the attention's own CBs now go first, inside it, and a filler takes the rest
+(`fused_ex_attn`): the landing CB keeps its address and the program needs ~0.7 MB less L1. At 256 rows (bf8 x,
+`PI07_PMLP_PF256`, default 6 of 10 chunks):
+
+| Chunks prefetched (quick harness) | 0 | 3 | 4 | 5 | **6** | 10 |
+|---|---|---|---|---|---|---|
+| row 0 | 39.9 ms | 39.1 | 38.8 | 38.7 | **38.5** | 39.2 |
+
+As at 160 rows, the whole pair outlasts the attention. Outputs are bit-identical.
+
+| Full policy, 16 chips | e2e | row 0 | denoise | throughput | Actions PCC (new noise) | d = 0, β = 0 |
+|---|---|---|---|---|---|---|
+| bf8 plain attention on A / B | 63.5 ms | 39.9 | 23.5 | 42.3 | 0.99931 (0.99933) | 0.99959 |
+| **+ gate \| up prefetch at 256 rows** | **62.0** (min 61.9) | **38.5** | 23.5 | **42.0** | 0.99931 (0.99933) | 0.99959 |
+
+4-camera pipeline (160 rows, `test_pcc_pi07_pipeline16.py`): 49.3 -> 48.5 ms, actions 0.99956.

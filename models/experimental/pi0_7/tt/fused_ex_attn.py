@@ -118,7 +118,8 @@ def fused_ex_attn(
     fidelity / exp_approx: matmul fidelity and fast approximate exp (a bool, or (partials, combine)). The mask may be bf4 (0 / -1e9 survive
     block floats).
     prefetch: (w, dummy bytes, landing bytes, {logical (x, y): (bank, offset)}) from fused_pmlp.prefetch_spec: every
-    core of the grid also reads its DRAM block into a landing CB listed right after a dummy CB, both first, so the next
+    core of the grid also reads its DRAM block into a landing CB listed right after a dummy region (this program's own
+    CBs, then a filler), so the next
     program finds it at the same L1 address (the attention cores after their own reads, pf_split of it on the writer /
     NOC0 and the rest on the reader; the other cores in a prefetch-only kernel).
     """
@@ -223,6 +224,35 @@ def fused_ex_attn(
     for (x, y), a_ in wrl.items():
         wr[x][y] = a_
     sc = _f32_bits(scale)
+    attn_cbs = [
+        _cb(0, rq * ht, cset),
+        _cb(1, kc * ht, cset, k.dtype),
+        _cb(2, kc * ht, cset, v.dtype),
+        _cb(3, rq * kc, cset, mask.dtype),
+        _cb(4, 1, cset),
+        _cb(5, 1, cset),
+        _cb(6, C, cset),
+        _cb(7, C, cset),
+        _cb(8, C * nj, cset, o_dtype),
+        _cb(16, 4, cset, o_dtype),
+        _cb(17, 2, cset),
+        _cb(18, 2, cset),
+        _cb(19, 2, cset, out_dtype),
+        _cb(24, kc, cset),
+        _cb(25, 1, cset),
+        _cb(26, kc, cset),
+        _cb(27, 1, cset),
+        _cb(28, nj, cset),
+        _cb(29, 1, cset),
+    ]
+    if pf_cbs:  # the attention's own CBs sit inside the dummy region: the filler is the rest of it
+        used = sum(int(c.total_size) for c in attn_cbs)
+        assert used <= dummy, (used, dummy)
+        pf_cbs[0] = ttnn.CBDescriptor(
+            total_size=dummy - used,
+            core_ranges=pf_cbs[0].core_ranges,
+            format_descriptors=[ttnn.CBFormatDescriptor(buffer_index=30, data_format=ttnn.bfloat16, page_size=16)],
+        )
     p = ttnn.ProgramDescriptor(
         kernels=[
             _desc(
@@ -246,28 +276,7 @@ def fused_ex_attn(
             ),
             *pf_kernels,
         ],
-        cbs=pf_cbs
-        + [
-            _cb(0, rq * ht, cset),
-            _cb(1, kc * ht, cset, k.dtype),
-            _cb(2, kc * ht, cset, v.dtype),
-            _cb(3, rq * kc, cset, mask.dtype),
-            _cb(4, 1, cset),
-            _cb(5, 1, cset),
-            _cb(6, C, cset),
-            _cb(7, C, cset),
-            _cb(8, C * nj, cset, o_dtype),
-            _cb(16, 4, cset, o_dtype),
-            _cb(17, 2, cset),
-            _cb(18, 2, cset),
-            _cb(19, 2, cset, out_dtype),
-            _cb(24, kc, cset),
-            _cb(25, 1, cset),
-            _cb(26, kc, cset),
-            _cb(27, 1, cset),
-            _cb(28, nj, cset),
-            _cb(29, 1, cset),
-        ],
+        cbs=attn_cbs + pf_cbs,
         semaphores=[
             ttnn.SemaphoreDescriptor(id=0, core_ranges=cset, initial_value=0),
             ttnn.SemaphoreDescriptor(id=1, core_ranges=cset, initial_value=0),
