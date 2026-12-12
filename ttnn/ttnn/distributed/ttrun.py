@@ -161,6 +161,16 @@ PHASE1_CACHE_ID_HEX_LEN = 16
 GENERATE_RANK_BINDINGS_EXECUTABLE = "generate_rank_bindings"
 
 
+def mpi_rank_wrapper(debug_gdbserver: bool = False) -> Optional[str]:
+    """A RoCE launch must run host checks before any rank executes its program."""
+    wrapper = None if debug_gdbserver else launcher.find_tt_run_rank_executable()
+    if isinstance(transports.active, RoceTransport):
+        problem = RoceTransport.preflight_problem(wrapper, debug_gdbserver)
+        if problem:
+            raise RoceTransport.Unusable(problem)
+    return wrapper
+
+
 def rank_wrapper_prefix(wrapper: Optional[str]) -> List[str]:
     """``tt-run-rank <options> --`` for a rank's command, or [] without the wrapper. Its stop grace is below tt-run's, so a
     rank that never closes is forced by its wrapper (and named) before tt-run forces the whole job."""
@@ -1103,13 +1113,13 @@ def build_generate_rank_bindings_mpi_cmd(
     Raises:
         ValueError: If neither hosts nor mock_rank_to_desc is provided
     """
+    rank_wrapper = mpi_rank_wrapper()
     mpi_launcher = get_mpi_launcher()
     cmd = [mpi_launcher]
 
     # Always enable tagged output for easier debugging (prefixes output with rank info)
     cmd.extend(["--tag-output"])
     # Each rank runs in tt-run-rank, as Phase 2's do: a rank that dies stops the job and is named.
-    rank_wrapper = launcher.find_tt_run_rank_executable()
     rank_program = rank_wrapper_prefix(rank_wrapper) + [str(executable.resolve())]
     cmd.extend(peer_failure_mca_args(mpi_args, rank_wrapper))
 
@@ -2233,6 +2243,7 @@ def build_mpi_command(
     tracy_config: Optional[TracyConfig] = None,
 ) -> List[str]:
     """Build OpenMPI command with per-rank environment variables."""
+    rank_wrapper = mpi_rank_wrapper(debug_gdbserver)
     mpi_launcher = get_mpi_launcher()
     syntax = rankfile_syntax if rankfile_syntax is not None else detect_rankfile_syntax(mpi_launcher)
     effective_mpi_args = normalize_rankfile_mpi_args(mpi_args, syntax)
@@ -2261,10 +2272,7 @@ def build_mpi_command(
     if "--oversubscribe" in (effective_mpi_args or []):
         cmd.extend(yield_when_idle_mca_args(effective_mpi_args))
 
-    rank_wrapper = launcher.find_tt_run_rank_executable()
-    cmd.extend(
-        peer_failure_mca_args(effective_mpi_args, None if debug_gdbserver else rank_wrapper)
-    )  # wrapped ranks only
+    cmd.extend(peer_failure_mca_args(effective_mpi_args, rank_wrapper))
 
     if effective_mpi_args:
         cmd.extend(effective_mpi_args)
@@ -2281,7 +2289,7 @@ def build_mpi_command(
         rank_program = program
         if tracy_config:
             rank_program, tracy_env = wrap_program_with_tracy(program, binding, tracy_config)
-        if rank_wrapper and not debug_gdbserver:
+        if rank_wrapper:
             rank_program = rank_wrapper_prefix(rank_wrapper) + list(rank_program)
         cmd.extend(
             build_rank_environment_args(binding, config, parent_env_prefix=parent_env_prefix, extra_env=tracy_env)
@@ -3448,7 +3456,16 @@ def main(
     if job_timeout is not None and not math.isfinite(job_timeout):
         raise click.BadParameter("must be a finite number of seconds", param_hint="--job-timeout")
 
-    chosen = TcpTransport() if bare else Transport.resolve(transport, roce_home, mpi_args)
+    chosen = (
+        TcpTransport()
+        if bare
+        else Transport.resolve(
+            transport,
+            roce_home,
+            mpi_args,
+            preflight_problem=RoceTransport.preflight_problem(launcher.find_tt_run_rank_executable(), debug_gdbserver),
+        )
+    )
 
     if rank_binding is not None and rank_bindings_mapping is not None:
         raise click.ClickException("Specify at most one of --rank-binding and --rank-bindings-mapping (not both).")

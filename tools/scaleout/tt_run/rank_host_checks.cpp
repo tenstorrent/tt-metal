@@ -1,4 +1,4 @@
-// SPDX-FileCopyrightText: © 2026 Tenstorrent AI ULC
+// SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
 // SPDX-License-Identifier: Apache-2.0
 
 #include "rank_host_checks.hpp"
@@ -7,6 +7,7 @@
 
 #include <algorithm>
 #include <chrono>
+#include <thread>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -191,7 +192,7 @@ bool RankHostChecks::on_peer(const std::string& message) {
 // The cross-check: send this rank's checks to every rank and wait for all of theirs, waking as each comes in. Re-sent
 // every 200 ms, so a rank that connects late still gets them; "have-all" goes out as soon as this rank has every
 // rank's, and the wait ends once every rank has said it. False on a timeout.
-bool RankHostChecks::exchange(Broadcast broadcast) {
+bool RankHostChecks::exchange(Broadcast broadcast, Interrupted interrupted) {
     using Clock = std::chrono::steady_clock;
     const size_t n = checks_.size();
     const std::string me = std::to_string(rank_);
@@ -220,7 +221,7 @@ bool RankHostChecks::exchange(Broadcast broadcast) {
         if (done) {
             return true;
         }
-        if (Clock::now() >= deadline) {
+        if (interrupted() || Clock::now() >= deadline) {
             return false;
         }
         if (resend_now) {
@@ -237,7 +238,11 @@ bool RankHostChecks::exchange(Broadcast broadcast) {
 
 // A failed rank reports its own check. The lowest healthy rank lists every failed or silent peer.
 // Multi-rank jobs require PMIx so that every wrapper can agree before starting its program.
-bool RankHostChecks::passed(const char* rank_name, bool connected, Broadcast broadcast, ReportFailure report_failure) {
+bool RankHostChecks::passed(
+    const char* rank_name, bool connected, Broadcast broadcast, ReportFailure report_failure, Interrupted interrupted) {
+    if (interrupted()) {
+        return false;
+    }
     std::vector<RankReport> all{local_};
     std::vector<char> heard{1};
     size_t me = 0;
@@ -249,12 +254,21 @@ bool RankHostChecks::passed(const char* rank_name, bool connected, Broadcast bro
         return false;
     }
     if (connected && rank_ >= 0 && static_cast<size_t>(rank_) < checks_.size()) {
-        const bool complete = exchange(broadcast);
+        const bool complete = exchange(broadcast, interrupted);
+        const bool stopped = !complete && interrupted();
         std::lock_guard<std::mutex> lock(mutex_);
         all = checks_;
         heard = heard_;
         me = static_cast<size_t>(rank_);
-        if (!complete && std::find(heard.begin(), heard.end(), 0) == heard.end()) {
+        const bool heard_all = std::find(heard.begin(), heard.end(), 0) == heard.end();
+        if (stopped) {
+            // A peer may send STOP immediately after seeing the complete set of failed checks.
+            // Preserve that established verdict; cancellation while checks are missing simply ends the wait.
+            const auto failed = [](const RankReport& check) { return check.code != RankReportCode::NONE; };
+            if (!heard_all || std::none_of(all.begin(), all.end(), failed)) {
+                return false;
+            }
+        } else if (!complete && heard_all) {
             // Every rank's checks came in but not every rank confirmed it had them all: a rank that times out stops
             // the job, so none may start. The ranks that never confirmed count as silent.
             for (size_t r = 0; r < heard.size(); ++r) {
@@ -289,7 +303,7 @@ bool RankHostChecks::passed(const char* rank_name, bool connected, Broadcast bro
             report_failure(describe(never), never);
         }
     }
-    ::usleep(500000);  // the failed ranks' reports reach the guard before this rank's exit ends the job
+    std::this_thread::sleep_for(std::chrono::milliseconds(500));  // allow all failed checks to reach the guard
     return false;
 }
 

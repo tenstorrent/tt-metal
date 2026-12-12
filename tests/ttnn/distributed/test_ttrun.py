@@ -3389,6 +3389,43 @@ class TestRoceTransport:
         assert t.rank_env("/lib") == {"UCX_TLS": "rc,sm,self"}
         assert m.peer_failure_mca_args([], "tt-run-rank") == [], "ULFM crashes the UCX PML"
 
+    @pytest.mark.parametrize("choice,debug", [("auto", False), ("roce", False), ("auto", True), ("roce", True)])
+    def test_both_phases_use_tcp_without_rank_preflight(
+        self, choice, debug, runner, monkeypatch, sample_rank_binding_yaml, sample_mesh_graph_descriptor
+    ):
+        # With the debugger, an installed wrapper still covers discovery but cannot cover the workload.
+        wrapper = "/test/tt-run-rank" if debug else None
+        monkeypatch.setattr(launcher_module, "find_tt_run_rank_executable", lambda: wrapper)
+        monkeypatch.setattr(ttrun_module, "find_generate_rank_bindings_executable", lambda: Path("/test/discovery"))
+        nic, ucx = self._rdma(ttrun_module)
+        with nic, ucx:
+            for mode in (
+                ["-m", str(sample_mesh_graph_descriptor), "--hosts", "node-a,node-b", "--force-rediscovery"],
+                ["--rank-binding", str(sample_rank_binding_yaml)],
+            ):
+                args = ["--dry-run", "--transport", choice, *(["--debug-gdbserver"] if debug else []), *mode, "echo"]
+                result = runner.invoke(main, args)
+                assert result.exit_code == 0, result.output
+                assert "--mca pml ob1" in result.output and "--mca btl self,tcp" in result.output, result.output
+                assert "--mca pml ucx" not in result.output and "UCX_TLS=" not in result.output
+                assert ("WHOLE job runs over TCP" in result.output) == (choice == "roce")
+                assert ("--debug-gdbserver bypasses" if debug else "tt-run-rank was not found") in result.output
+                assert ("exec gdbserver" in result.output) == (debug and mode[0] == "--rank-binding")
+
+    def test_builders_refuse_a_roce_rank_without_its_wrapper(
+        self, monkeypatch, sample_rank_binding_yaml, temp_dir, expect_error
+    ):
+        # A wrapper that disappears between selection and launch must still trigger whole-job fallback.
+        monkeypatch.setattr(transports, "active", ttrun_module.RoceTransport())
+        config = parse_binding_config(sample_rank_binding_yaml)
+        with expect_error(ttrun_module.RoceTransport.Unusable, "tt-run-rank"):
+            ttrun_module.build_generate_rank_bindings_mpi_cmd(Path("discovery"), Path("mesh"), ["node-a"], temp_dir)
+        for debug in (False, True):
+            wrapper = "/test/tt-run-rank" if debug else None
+            monkeypatch.setattr(launcher_module, "find_tt_run_rank_executable", lambda wrapper=wrapper: wrapper)
+            with expect_error(ttrun_module.RoceTransport.Unusable, "tt-run-rank"):
+                build_mpi_command(config, ["echo"], debug_gdbserver=debug)
+
     def test_roce_home_supplies_the_launcher_and_the_rank_libraries(self, tmp_path, monkeypatch):
         from ttnn.distributed import ttrun as m
 
@@ -3523,3 +3560,61 @@ class TestRoceTransport:
 
         assert m.TcpTransport().cli_args() == ["--transport", "tcp"]
         assert m.RoceTransport(tmp_path).cli_args() == ["--transport", "roce", "--roce-home", str(tmp_path)]
+
+
+@pytest.mark.parametrize("target", ["wrapper", "child"])
+def test_interrupted_preflight_never_starts_workload(wrapper, tmp_path, target):
+    """An interrupted wrapper reaps its gated child promptly, even with a missing peer."""
+    import signal
+    import subprocess
+    import time
+
+    mpirun = shutil.which("mpirun-ulfm") or shutil.which("mpirun")
+    if not mpirun or "libpmix" not in subprocess.check_output(["ldd", wrapper], text=True):
+        pytest.skip("requires an Open MPI launcher and a PMIx-enabled tt-run-rank")
+    pid_file, started = tmp_path / "wrapper.pid", tmp_path / "started"
+    # Only rank 0 joins preflight. Its advertised world also contains a missing rank 1.
+    argv = [
+        mpirun,
+        "--allow-run-as-root",
+        "--oversubscribe",
+        "-np",
+        "1",
+        "env",
+        "OMPI_COMM_WORLD_SIZE=2",
+        "OMPI_MCA_pml=ucx",
+        "UCX_TLS=rc,self",
+        "sh",
+        "-c",
+        'echo $$ > "$1"; shift; exec "$@"',
+        "sh",
+        str(pid_file),
+        wrapper,
+        "--",
+        "touch",
+        str(started),
+    ]
+    proc = subprocess.Popen(argv, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, start_new_session=True)
+    try:
+        deadline = time.monotonic() + 15
+        while True:
+            assert proc.poll() is None and time.monotonic() < deadline, "wrapper never reached host checks"
+            if pid_file.exists() and (pid := pid_file.read_text().strip()):
+                tasks = Path("/proc") / pid / "task"
+                children = tasks / pid / "children"
+                if children.exists() and (child := children.read_text().strip()) and len(list(tasks.iterdir())) > 1:
+                    break  # The child exists and the parent has started the PMIx progress threads.
+            time.sleep(0.02)
+        assert not started.exists()
+        signum = signal.SIGTERM if target == "wrapper" else signal.SIGKILL
+        os.kill(int(pid if target == "wrapper" else child), signum)
+        log, _ = proc.communicate(timeout=8)
+        assert proc.returncode == 128 + signum, log
+        assert not (Path("/proc") / child).exists() and not started.exists()
+        if target == "child":
+            assert log.count("[rank 0] workload process exited while waiting for host checks") == 1, log
+        assert f'"code":{int(ttrun_module.ReportCode.PROGRAM_STARTED)},' not in log, log
+    finally:
+        if proc.poll() is None:
+            os.killpg(proc.pid, signal.SIGKILL)
+            proc.wait()

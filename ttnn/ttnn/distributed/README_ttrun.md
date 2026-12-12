@@ -250,7 +250,9 @@ line, so an `OMPI_MCA_pml` or `OMPI_MCA_btl` in the environment cannot change it
 
 `auto` takes RoCE when this host has an ACTIVE RDMA port with its verbs device (`/dev/infiniband`) and the launcher's
 Open MPI has the UCX PML; `roce` leaves both to every rank, which checks the Open MPI it loads (on SC4 the launcher's
-differs). The wrapper can notify workloads about peer exits over PMIx on either transport. Each rank's tt-run-rank
+differs). Both modes use TCP for the whole job if `tt-run-rank` is unavailable or `--debug-gdbserver` bypasses it.
+Explicit `--transport roce` warns about this fallback before launching discovery or the workload.
+The wrapper can notify workloads about peer exits over PMIx on either transport. Each rank's tt-run-rank
 checks its own host before its program runs and compares every rank's result
 (`README_tt_run_rank.md`); a host without RDMA or UCX reports code 1xx (RoCE), no program starts, and tt-run, reading the
 reports from its guard, warns naming the host and runs the whole job again over TCP, since RoCE and TCP ranks cannot

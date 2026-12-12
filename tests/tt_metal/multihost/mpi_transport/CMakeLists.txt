@@ -1,3 +1,6 @@
+# SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
+# SPDX-License-Identifier: Apache-2.0
+
 # MPI transport tests (README.md): layer 1 is MPI alone, layer 2 is tt-metal's DistributedContext under tt-run.
 if(ENABLE_DISTRIBUTED)
     add_executable(mpi_transport_raw_tests test_mpi_transport_raw.cpp)

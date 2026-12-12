@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# SPDX-FileCopyrightText: © 2026 Tenstorrent AI ULC
+# SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
 # SPDX-License-Identifier: Apache-2.0
 # With a build archive, layer this commit's binaries onto the matching development image.
 # Locally, supply an already prepared image with /opt/tt/build and the checkout links.

@@ -50,6 +50,8 @@ class Transport:
         choice: str,
         roce_home: Optional[Path] = None,
         mpi_args: Optional[List[str]] = None,
+        *,
+        preflight_problem: Optional[str] = None,
     ) -> "Transport":
         """--transport auto|roce|tcp: RoCE when it can run, else TCP, never an error. auto checks this host's RDMA port
         and says at INFO when it takes TCP; an explicit roce leaves the hosts to their ranks' checks (run_flow) and
@@ -64,7 +66,7 @@ class Transport:
             )
             return TcpTransport()
         roce = RoceTransport(roce_home)
-        problems = roce.problems(mpi_args, this_host=choice == "auto")
+        problems = [preflight_problem] if preflight_problem else roce.problems(mpi_args, this_host=choice == "auto")
         if problems and choice == "roce":
             RoceTransport.warn_fallback("; ".join(problems))
             return TcpTransport()
@@ -147,6 +149,14 @@ class RoceTransport(Transport):
     ulfm = False
     UCX_TLS = "rc,sm,self"  # RC verbs between hosts, shared memory within one
 
+    @staticmethod
+    def preflight_problem(wrapper: Optional[str], debug_gdbserver: bool) -> Optional[str]:
+        if debug_gdbserver:
+            return "--debug-gdbserver bypasses the tt-run-rank RoCE host checks"
+        if wrapper is None:
+            return "tt-run-rank was not found, so ranks cannot run the RoCE host checks"
+        return None
+
     class Unusable(Exception):
         """A host of the job cannot carry RoCE ("<host>: <why>"): run_launcher raises it from that rank's stop line."""
 
@@ -154,7 +164,7 @@ class RoceTransport(Transport):
     def warn_fallback(why: str) -> None:
         logger.warning(
             f"{TT_RUN_PREFIX} WARNING: RoCE is not usable for this job, so the WHOLE job runs over TCP instead. {why}. "
-            "Fix RDMA/UCX there, or pass --transport tcp to choose TCP explicitly."
+            "Resolve the reported problem, or pass --transport tcp to choose TCP explicitly."
         )
 
     def cli_args(self) -> List[str]:

@@ -106,12 +106,12 @@ a stop or a mixed MPI install), so the failing rank, its host and the cause show
 - **Every rank checks its host, and every rank's result, before any program starts**: the wrapper runs the [host checks](tt_run/rank_host_checks.cpp)
   that apply to the job (today RoCE: with the UCX PML and an RDMA transport in `UCX_TLS`, as tt-run
   `--transport roce` sets them, an ACTIVE RDMA port with its own verbs device in `/dev/infiniband`, UCX, and the UCX PML
-  in the Open MPI the rank loads, which may differ from the launcher's). It sends
-  its result to every rank over PMIx and waits for theirs (up to 60 s); if any rank failed, no rank starts its program
+  in the Open MPI the rank loads, which may differ from the launcher's). The wrapper forks before connecting to PMIx.
+  While the child waits on a pipe, the parent sends its result to every rank over PMIx and waits for theirs (up to 60 s); if any rank failed, no rank starts its program
   and the job exits 1. The failed rank prints `[rank R] E101 ROCE_NO_RDMA_PORT: <message> [<detail>] (on HOST, pid P);
   stopping the job (exit 1)`, and the lowest healthy rank one line naming every failed rank. A rank never heard is
   reported as E601, and so is a rank without a PMIx connection in a job of several ranks: it cannot take part, so it
-  does not start.
+  does not start. Only a successful preflight releases the child to execute the workload.
 - **Report codes**: [the private report definitions](tt_run/mpi_rank_report.hpp) define the
   shared C++ report structure and codes. The hundreds digit identifies the category (1 RoCE, 2 TCP, 3 system,
   4 dependency, 5 program, 6 launch, 7 checkpoint). The guard writes reports as JSON lines for tt-run.

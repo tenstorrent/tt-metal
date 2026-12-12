@@ -1,4 +1,7 @@
 #!/usr/bin/env bash
+# SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
+# SPDX-License-Identifier: Apache-2.0
+
 # MPI transport: does data arrive between ranks over each transport? On this host alone, or one rank per host with
 # --hosts. The cases, one command each below:
 #   raw_mpi_tcp     mpirun (pml ob1, btl self,tcp) runs mpi_transport_raw_tests
@@ -33,7 +36,7 @@ while [ $# -gt 0 ]; do
     --case) CASE="${2:?expected tt_metal_tcp or raw_mpi_roce}"; shift 2;;
     --dry-run) DRY_RUN=1; shift;;
     --roce-optional) ROCE_OPTIONAL=1; shift;;
-    -h|--help) sed -n '2,20p' "$0" | sed 's/^# \{0,1\}//'; exit 0;;
+    -h|--help) sed -n '/^# MPI transport:/,/^# separate UCX-capable/p' "$0" | sed 's/^# \{0,1\}//'; exit 0;;
     *) echo "unknown argument: $1 (try --help)"; exit 2;;
   esac
 done

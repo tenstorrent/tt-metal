@@ -254,7 +254,6 @@ struct Job {
     bool origin = false;                      // this rank failed first-hand (not a report of a failed peer)
     int reported = 0;                         // the code its stop line gave
     pid_t daemon = -1;                        // the launcher's daemon that started this rank
-    std::string pmix_rank;                    // Restored for the child after a pre-fork host check.
     std::optional<RankHostChecks> host_checks;
     std::mutex mu;
     std::vector<char> ended;  // the ranks whose program has ended
@@ -357,7 +356,6 @@ void connect_tool(pid_t daemon) {
     const auto uri = read_tool_uri(file);
     g_job.nspace = ns;
     const std::string rank_env = std::getenv("PMIX_RANK") != nullptr ? std::getenv("PMIX_RANK") : "";
-    g_job.pmix_rank = rank_env;
     ::unsetenv("PMIX_NAMESPACE");  // a tool, not a second client for the rank
     ::unsetenv("PMIX_RANK");
     char tool_ns[PMIX_MAX_NSLEN + 1];  // unique across hosts (pids repeat across containers)
@@ -637,6 +635,80 @@ void check_program_start(int& fd, const char* program, pid_t child) {
     }
 }
 
+// These descriptors go to the workload across exec. Set up its environment before fork;
+// the parent closes its copies before it starts the PMIx tool.
+bool export_workload_fd(const char* name, int fd) {
+    if (fd < 0) {
+        return ::unsetenv(name) == 0;
+    }
+    return ::fcntl(fd, F_SETFD, 0) == 0 && ::setenv(name, std::to_string(fd).c_str(), 1) == 0;
+}
+
+bool startup_interrupted() {
+    if (::getppid() != g_job.daemon && g_stop_signal == 0) {
+        forward(SIGTERM);
+    }
+    if (g_stop_signal != 0 || g_reported != 0) {
+        return true;
+    }
+    siginfo_t info{};
+    if (::waitid(P_PID, static_cast<pid_t>(g_child), &info, WEXITED | WNOHANG | WNOWAIT) == 0 && info.si_pid != 0) {
+        const int sig = info.si_code == CLD_EXITED ? 0 : info.si_status;
+        report(
+            "workload process exited while waiting for host checks",
+            sig != 0 ? 128 + sig : 1,
+            sig,
+            info.si_pid,
+            FailureStage::Launch);
+        return true;
+    }
+    return false;
+}
+
+// Only a successful exchange opens the gate. On rejection, reap the child without
+// treating its closed exec-status pipe as a successful exec.
+int admit_workload(int gate, pid_t child) {
+    const bool passed = g_job.host_checks->passed(
+        rank_name(),
+        g_job.tool,
+        [](const std::string& message) { tell(message); },
+        [](const std::string& reason, const RankReport& failure) {
+            if (g_reported == 0) {
+                report(reason, 1, 0, ::getpid(), FailureStage::Launch, failure);
+            }
+        },
+        startup_interrupted);
+    bool released = false;
+    if (passed && !startup_interrupted()) {
+        ssize_t n;
+        do {
+            n = ::write(gate, "1", 1);
+        } while (n < 0 && errno == EINTR && !startup_interrupted());
+        released = n == 1;
+        if (!released && !startup_interrupted()) {
+            report("cannot release workload after host checks", 127, 0, child, FailureStage::Launch);
+        }
+    }
+    ::close(gate);
+    if (released) {
+        return 0;
+    }
+    // A job-control signal may have suspended the child inside the gate. Reap it even then.
+    ::kill(child, SIGKILL);
+    g_child = -1;
+    while (::waitpid(child, nullptr, 0) < 0 && errno == EINTR) {
+    }
+    send_requested_stop();
+    if (g_job.reported != 0) {
+        return g_job.reported;
+    }
+    const int peer = g_job.first_peer_code.load();
+    if (peer != 0) {
+        return peer;
+    }
+    return g_stop_signal != 0 ? 128 + g_stop_signal : 1;
+}
+
 void disconnect() {
 #ifdef TT_RUN_RANK_HAS_PMIX
     if (g_job.tool) {
@@ -715,24 +787,15 @@ int main(int argc, char** argv) {
         const auto size = static_cast<size_t>(std::atoi(n));
         g_job.ended.assign(size, 0);
     }
-    if (RankHostChecks::required()) {
-        auto& checks = g_job.host_checks.emplace(g_job.me, g_job.ended.size());
-        connect_tool(daemon);
-        const bool passed = checks.passed(
-            rank_name(),
-            g_job.tool,
-            [](const std::string& message) { tell(message); },
-            [](const std::string& reason, const RankReport& failure) {
-                report(reason, 1, 0, ::getpid(), FailureStage::Launch, failure);
-            });
-        if (!passed) {
-            disconnect();
-            return 1;
-        }
-        if (g_job.tool) {
-            ::setenv("PMIX_NAMESPACE", g_job.nspace.c_str(), 1);
-            ::setenv("PMIX_RANK", g_job.pmix_rank.c_str(), 1);
-        }
+    if (!export_workload_fd("TT_RUN_RANK_FD", status_pipe[1]) ||
+        !export_workload_fd("TT_RUN_RANK_EVENTS_FD", events_pipe[0])) {
+        std::perror("tt-run-rank: workload descriptors");
+        return 127;
+    }
+    int start_pipe[2] = {-1, -1};
+    if (RankHostChecks::required() && ::pipe2(start_pipe, O_CLOEXEC) != 0) {
+        std::perror("tt-run-rank: host-check gate");
+        return 127;
     }
     if (::prctl(PR_SET_CHILD_SUBREAPER, 1L) < 0) {
         std::perror("tt-run-rank: setting child subreaper");
@@ -756,18 +819,19 @@ int main(int argc, char** argv) {
         if (::getppid() != wrapper) {
             ::_exit(128 + SIGKILL);  // the wrapper is already gone
         }
-        raise_ucx_memlock_limit();
-        // Without O_CLOEXEC, so the program inherits them; never a variable inherited from outside, pointing at
-        // nothing.
-        for (const auto& [var, end] :
-             {std::pair{"TT_RUN_RANK_FD", status_pipe[1]}, {"TT_RUN_RANK_EVENTS_FD", events_pipe[0]}}) {
-            const int fd = end >= 0 ? ::dup(end) : -1;
-            if (fd >= 0) {
-                ::setenv(var, std::to_string(fd).c_str(), 1);
-            } else {
-                ::unsetenv(var);
+        if (start_pipe[0] >= 0) {
+            ::close(start_pipe[1]);
+            char permit = 0;
+            ssize_t n;
+            do {
+                n = ::read(start_pipe[0], &permit, 1);
+            } while (n < 0 && errno == EINTR);
+            ::close(start_pipe[0]);
+            if (n != 1 || permit != '1') {
+                ::_exit(1);  // The parent failed its preflight or closed the gate.
             }
         }
+        raise_ucx_memlock_limit();
         ::execvp(argv[first], argv + first);
         const int err = errno;
         if (exec_pipe[1] >= 0) {
@@ -776,6 +840,8 @@ int main(int argc, char** argv) {
         ::_exit(127);
     }
     g_child = child;
+    ::unsetenv("TT_RUN_RANK_FD");
+    ::unsetenv("TT_RUN_RANK_EVENTS_FD");
     ::sigprocmask(SIG_SETMASK, &previous_mask, nullptr);  // a signal held since startup is forwarded now
     ::close(exec_pipe[1]);
     for (const int fd : {status_pipe[1], events_pipe[0]}) {
@@ -790,8 +856,18 @@ int main(int argc, char** argv) {
         ::fcntl(events_pipe[1], F_SETFL, O_NONBLOCK);  // a program that never reads them never blocks this wrapper
     }
     g_job.events_fd = events_pipe[1];
-    if (!g_job.host_checks) {
-        connect_tool(daemon);
+    // PMIx starts progress threads and changes the rank environment. Only the supervising
+    // parent connects, after forking the still-single-threaded workload with its original environment.
+    if (start_pipe[0] >= 0) {
+        ::close(start_pipe[0]);
+        g_job.host_checks.emplace(g_job.me, g_job.ended.size());
+    }
+    connect_tool(daemon);
+    if (g_job.host_checks) {
+        if (const int code = admit_workload(start_pipe[1], child); code != 0) {
+            disconnect();
+            return code;
+        }
     }
     // Wait for the program, reading what it writes on TT_RUN_RANK_FD as it writes it. A crash still writing its core
     // dump is ended after 10 s, at once when the job is stopping. A program still running the stop grace after a stop

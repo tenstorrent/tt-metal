@@ -1,4 +1,4 @@
-// SPDX-FileCopyrightText: © 2026 Tenstorrent AI ULC
+// SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
 // SPDX-License-Identifier: Apache-2.0
 
 #pragma once
@@ -15,6 +15,7 @@ namespace tt::scaleout {
 
 class RankHostChecks {
     using RankReport = tt::tt_metal::distributed::multihost::RankReport;
+    using Interrupted = bool (*)();
     using Broadcast = void (*)(const std::string&);
     using ReportFailure = void (*)(const std::string&, const RankReport&);
 
@@ -24,10 +25,15 @@ public:
 
     // Consumes check and have-all messages from the wrapper's PMIx event handler.
     bool on_peer(const std::string& message);
-    bool passed(const char* rank_name, bool connected, Broadcast broadcast, ReportFailure report_failure);
+    bool passed(
+        const char* rank_name,
+        bool connected,
+        Broadcast broadcast,
+        ReportFailure report_failure,
+        Interrupted interrupted);
 
 private:
-    bool exchange(Broadcast broadcast);
+    bool exchange(Broadcast broadcast, Interrupted interrupted);
 
     int rank_;
     RankReport local_;
