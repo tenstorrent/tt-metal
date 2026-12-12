@@ -10,7 +10,7 @@
 # Run from the repository root with a built tree: tests/scripts/run_fabric_visualizer_tests.sh
 #   BUILD_DIR   the tree (default ./build)
 #   COMPONENT   run only one component's tests: its unit binary, its fixture checks and its after-run checks. One of
-#               common, manifest; unset runs every component.
+#               common, manifest, capture; unset runs every component.
 # Each fixture run writes under generated/fabric_visualizer_tests/<config>.
 set -euo pipefail
 
@@ -53,8 +53,9 @@ T3K_TRIMMING_PROFILE=$PWD/tests/tt_metal/tt_fabric/fabric_visualizer/fixture/t3k
 fixture_check_prefix() {
     case $1 in
         manifest) echo Manifest ;;
+        capture) echo Capture ;;
         common) echo "" ;;
-        *) echo "Unknown COMPONENT '$1': expected common or manifest" >&2; exit 1 ;;
+        *) echo "Unknown COMPONENT '$1': expected common, manifest or capture" >&2; exit 1 ;;
     esac
 }
 
@@ -123,6 +124,9 @@ if runs_component common; then
 fi
 if runs_component manifest; then
     "$BIN_DIR/fabric_manifest_unit_tests"
+fi
+if runs_component capture; then
+    "$BIN_DIR/fabric_capture_unit_tests"
 fi
 
 # ---------------------------------------------------------------------------
