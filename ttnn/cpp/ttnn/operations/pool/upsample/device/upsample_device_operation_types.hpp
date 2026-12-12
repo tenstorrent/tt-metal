@@ -20,7 +20,7 @@ struct UpsampleParams {
     // A row-major interleaved program serves every image size of the same
     // channel count, at more host time per call (see
     // upsample_interleaved_is_shape_free).
-    bool runtime_shapes = false;
+    bool runtime_shape = false;
 };
 
 }  // namespace ttnn::prim
