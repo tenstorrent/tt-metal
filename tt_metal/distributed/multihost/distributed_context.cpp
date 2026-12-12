@@ -17,6 +17,7 @@
 #include <fmt/format.h>
 #include <fmt/ranges.h>
 #include <tt-logger/tt-logger.hpp>
+#include <tt-metalium/experimental/distributed_context.hpp>
 #include <tt_stl/assert.hpp>
 
 #include "single_host_context.hpp"
@@ -158,14 +159,46 @@ void check_sub_context_ranks(ttsl::Span<int> ranks, Size size, Rank self) {
     }
 }
 
+ContextPtr DistributedContext::create_tagged_sub_context(
+    ttsl::Span<int> ranks [[maybe_unused]], std::string_view string_tag [[maybe_unused]]) const {
+    TT_THROW("create_sub_context: this distributed context makes no tagged sub-context of several ranks");
+}
+
+}  // namespace tt::tt_metal::distributed::multihost
+
+namespace tt::tt_metal::experimental::DistributedContext {
+
+namespace {
+
+// MPI reads a string tag up to its first NUL, so two tags that differ only past one would be the same tag.
 void check_sub_context_tag(std::string_view string_tag) {
-    if (string_tag.empty() || string_tag.size() > DistributedContext::kMaxSubContextTagLength ||
+    if (string_tag.empty() || string_tag.size() > kMaxSubContextTagLength ||
         string_tag.find('\0') != std::string_view::npos) {
         throw std::invalid_argument(fmt::format(
             "create_sub_context: the string tag must be 1 to {} characters without a NUL, got {} characters",
-            DistributedContext::kMaxSubContextTagLength,
+            kMaxSubContextTagLength,
             string_tag.size()));
     }
 }
 
-}  // namespace tt::tt_metal::distributed::multihost
+}  // namespace
+
+tt::tt_metal::distributed::multihost::ContextPtr create_sub_context(
+    const tt::tt_metal::distributed::multihost::DistributedContext& context,
+    ttsl::Span<int> ranks,
+    std::string_view string_tag) {
+    check_sub_context_tag(string_tag);
+    tt::tt_metal::distributed::multihost::check_sub_context_ranks(ranks, context.size(), context.rank());
+    if (ranks.size() == 1) {
+        // This rank alone agrees with no other, so no message can collide with the creation, and the untagged one
+        // needs no launcher, where under MPI a process started without one cannot make even this context with a tag.
+        return context.create_sub_context(ranks);
+    }
+    return context.create_tagged_sub_context(ranks, string_tag);
+}
+
+bool supports_tagged_sub_context(const tt::tt_metal::distributed::multihost::DistributedContext& context) {
+    return context.supports_tagged_sub_context();
+}
+
+}  // namespace tt::tt_metal::experimental::DistributedContext

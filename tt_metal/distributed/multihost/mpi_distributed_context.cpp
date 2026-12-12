@@ -20,6 +20,7 @@
 #include <string_view>
 #include <vector>
 #include <fmt/format.h>
+#include <tt-metalium/experimental/distributed_context.hpp>
 #include <tt_stl/assert.hpp>
 
 // Use MPIX_ERR_PROC_FAILED as a proxy to detect whether OpenMPI was built with
@@ -655,7 +656,7 @@ ContextPtr MPIContext::make_sub_context(ttsl::Span<int> ranks, std::optional<std
         rc = MPI_Comm_create_group(comm_, sub_grp, 0 /*tag*/, &sub_comm);
     } else {
 #if TT_HAS_MPI_COMM_CREATE_FROM_GROUP
-        // Through the runtime, not comm_ (see create_sub_context(ranks, string_tag) in distributed_context.hpp).
+        // Through the runtime, not comm_ (see create_sub_context in tt-metalium/experimental/distributed_context.hpp).
         call = "MPI_Comm_create_from_group";
         const std::string mpi_tag = group_string_tag(*string_tag, sub_grp);
         rc = MPI_Comm_create_from_group(sub_grp, mpi_tag.c_str(), MPI_INFO_NULL, MPI_ERRORS_RETURN, &sub_comm);
@@ -677,14 +678,7 @@ ContextPtr MPIContext::create_sub_context(ttsl::Span<int> ranks) const {
     return make_sub_context(ranks, std::nullopt);
 }
 
-ContextPtr MPIContext::create_sub_context(ttsl::Span<int> ranks, std::string_view string_tag) const {
-    check_sub_context_tag(string_tag);
-    check_sub_context_ranks(ranks, size(), rank());
-    if (ranks.size() == 1) {
-        // This rank alone: no message to collide with, and MPI_Comm_create_group needs no launcher, where a process
-        // started without one cannot make even this context with a tag.
-        return make_sub_context(ranks, std::nullopt);
-    }
+ContextPtr MPIContext::create_tagged_sub_context(ttsl::Span<int> ranks, std::string_view string_tag) const {
     // The same on every rank of the job, so every listed rank refuses alike, before any message.
     TT_FATAL(
         supports_tagged_sub_context(),
@@ -692,7 +686,8 @@ ContextPtr MPIContext::create_sub_context(ttsl::Span<int> ranks, std::string_vie
         "mpirun, prterun or tt-run; use create_sub_context(ranks)");
 #if TT_HAS_MPI_COMM_CREATE_FROM_GROUP
     // The caller's tag, '#' and 16 hex digits, and the NUL.
-    static_assert(kMaxSubContextTagLength + 18 <= MPI_MAX_STRINGTAG_LEN);
+    static_assert(
+        tt::tt_metal::experimental::DistributedContext::kMaxSubContextTagLength + 18 <= MPI_MAX_STRINGTAG_LEN);
 #endif
     return make_sub_context(ranks, string_tag);
 }

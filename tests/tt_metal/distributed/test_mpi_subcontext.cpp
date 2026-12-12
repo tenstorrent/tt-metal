@@ -22,6 +22,7 @@
 #include <gtest/gtest.h>
 #include <mpi.h>
 #include <tt-metalium/mesh/multihost/distributed_context.hpp>
+#include <tt-metalium/experimental/distributed_context.hpp>
 #include <tt-metalium/discovery/system_mesh.hpp>
 #include <tt-metalium/experimental/mesh_device_ownership.hpp>
 #include <tt-metalium/mesh/mesh_config.hpp>
@@ -31,7 +32,6 @@
 #include <tt-metalium/execution/slow_dispatch.hpp>
 #include <llrt/tt_cluster.hpp>
 #include "impl/context/metal_context.hpp"
-#include "tt_metal/distributed/multihost/mpi_distributed_context.hpp"
 #include <tt-logger/tt-logger.hpp>
 #include <array>
 #include <cstdlib>
@@ -415,19 +415,12 @@ TEST(MpiSubContext, OwnerRankRejectsSplitJob) {
     mesh->close();
 }
 
-// A literal 0, which would convert to a null std::string_view, is not a string tag on MPIContext either, whose own
-// overloads would otherwise hide the base's deleted one. (A template, so that the call is checked as a requirement.)
-template <typename Context>
-concept TakesLiteralZeroTag =
-    requires(const Context& context, ttsl::Span<int> ranks) { context.create_sub_context(ranks, 0); };
-static_assert(!TakesLiteralZeroTag<multihost::MPIContext>);
-
-// create_sub_context(ranks, string_tag): the members agree on the new context under a string tag instead of with
-// point-to-point messages under tag 0, so a tag-0 message outstanding between them reaches its receiver as sent. These
-// tests need no devices; those that need more ranks, or tagged sub-contexts, skip without them.
+// The experimental create_sub_context(context, ranks, string_tag): the members agree on the new context under a string
+// tag instead of with point-to-point messages under tag 0, so a tag-0 message outstanding between them reaches its
+// receiver as sent. These tests need no devices; those that need more ranks, or tagged sub-contexts, skip without them.
 TEST(MpiSubContext, CreateSubContextWithTagLeavesPendingMessagesAlone) {
     const auto& world = multihost::DistributedContext::get_current_world();
-    if (*world->size() < 2 || !world->supports_tagged_sub_context()) {
+    if (*world->size() < 2 || !experimental::DistributedContext::supports_tagged_sub_context(*world)) {
         GTEST_SKIP() << "needs two ranks or more, and tagged sub-contexts";
     }
     // Rank 1 sends rank 0 a tag-0 message that rank 0 receives only after both make the sub-context. Made with
@@ -442,7 +435,8 @@ TEST(MpiSubContext, CreateSubContextWithTagLeavesPendingMessagesAlone) {
             ttsl::as_writable_bytes(ttsl::Span<int>(sent.data(), sent.size())), multihost::Rank{0}, multihost::Tag{0});
     }
     if (me < 2) {
-        auto sub = world->create_sub_context({members.data(), members.size()}, "tt-metal.test.sub-context-tag");
+        auto sub = experimental::DistributedContext::create_sub_context(
+            *world, {members.data(), members.size()}, "tt-metal.test.sub-context-tag");
         EXPECT_EQ(*sub->size(), 2);
         EXPECT_EQ(*sub->rank(), me);
         int one = 1;
@@ -466,13 +460,14 @@ TEST(MpiSubContext, CreateSubContextWithTagLeavesPendingMessagesAlone) {
 TEST(MpiSubContext, CreateSubContextWithTagOfSomeRanksOnly) {
     // Only the listed ranks call it: in the job world, ranks 1 and 2 make a context while the others take no part.
     auto job_world = multihost::DistributedContext::get_world_context();
-    if (*job_world->size() < 3 || !job_world->supports_tagged_sub_context()) {
+    if (*job_world->size() < 3 || !experimental::DistributedContext::supports_tagged_sub_context(*job_world)) {
         GTEST_SKIP() << "needs three ranks or more, and tagged sub-contexts";
     }
     const int me = *job_world->rank();
     std::array<int, 2> members = {1, 2};
     if (me == 1 || me == 2) {
-        auto sub = job_world->create_sub_context({members.data(), members.size()}, "tt-metal.test.sub-context-some");
+        auto sub = experimental::DistributedContext::create_sub_context(
+            *job_world, {members.data(), members.size()}, "tt-metal.test.sub-context-some");
         EXPECT_EQ(*sub->size(), 2);
         EXPECT_EQ(*sub->rank(), me - 1);
         sub->barrier();
@@ -485,15 +480,15 @@ TEST(MpiSubContext, CreateSubContextWithOneTagForGroupsThatShareTheirFirstRank) 
     // names a group after its tag, first member and size alone, so without the members in the tag these two would meet
     // under one name and hang.
     auto job_world = multihost::DistributedContext::get_world_context();
-    if (*job_world->size() < 3 || !job_world->supports_tagged_sub_context()) {
+    if (*job_world->size() < 3 || !experimental::DistributedContext::supports_tagged_sub_context(*job_world)) {
         GTEST_SKIP() << "needs three ranks or more, and tagged sub-contexts";
     }
     const int me = *job_world->rank();
     for (const int other : {1, 2}) {
         if (me == 0 || me == other) {
             std::array<int, 2> members = {0, other};
-            auto sub =
-                job_world->create_sub_context({members.data(), members.size()}, "tt-metal.test.sub-context-share");
+            auto sub = experimental::DistributedContext::create_sub_context(
+                *job_world, {members.data(), members.size()}, "tt-metal.test.sub-context-share");
             EXPECT_EQ(*sub->size(), 2);
             EXPECT_EQ(*sub->rank(), me == 0 ? 0 : 1);
             sub->barrier();
@@ -506,7 +501,8 @@ TEST(MpiSubContext, CreateSubContextWithTagOfThisRankAlone) {
     // Each rank makes a context of itself alone, which needs no agreement with any other rank.
     const auto& world = multihost::DistributedContext::get_current_world();
     std::array<int, 1> self = {*world->rank()};
-    auto sub = world->create_sub_context({self.data(), self.size()}, "tt-metal.test.sub-context-alone");
+    auto sub = experimental::DistributedContext::create_sub_context(
+        *world, {self.data(), self.size()}, "tt-metal.test.sub-context-alone");
     EXPECT_EQ(*sub->size(), 1);
     EXPECT_EQ(*sub->rank(), 0);
     world->barrier();
@@ -515,14 +511,15 @@ TEST(MpiSubContext, CreateSubContextWithTagOfThisRankAlone) {
 TEST(MpiSubContext, CreateSubContextWithTagNumbersRanksInListOrder) {
     const auto& world = multihost::DistributedContext::get_current_world();
     const int size = *world->size();
-    if (size > 1 && !world->supports_tagged_sub_context()) {
+    if (size > 1 && !experimental::DistributedContext::supports_tagged_sub_context(*world)) {
         GTEST_SKIP() << "needs tagged sub-contexts";
     }
     std::vector<int> reversed(size);
     for (int i = 0; i < size; ++i) {
         reversed[i] = size - 1 - i;
     }
-    auto sub = world->create_sub_context({reversed.data(), reversed.size()}, "tt-metal.test.sub-context-order");
+    auto sub = experimental::DistributedContext::create_sub_context(
+        *world, {reversed.data(), reversed.size()}, "tt-metal.test.sub-context-order");
     EXPECT_EQ(*sub->size(), size);
     EXPECT_EQ(*sub->rank(), size - 1 - *world->rank());
     world->barrier();
@@ -538,9 +535,9 @@ TEST(MpiSubContext, CreateSubContextWithTagIsSupportedUnderMpirun) {
         GTEST_SKIP() << "not launched by mpirun";
     }
 #if MPI_VERSION >= 4 || (defined(OMPI_MAJOR_VERSION) && OMPI_MAJOR_VERSION >= 5)
-    EXPECT_TRUE(world->supports_tagged_sub_context());
+    EXPECT_TRUE(experimental::DistributedContext::supports_tagged_sub_context(*world));
 #else
-    EXPECT_FALSE(world->supports_tagged_sub_context());
+    EXPECT_FALSE(experimental::DistributedContext::supports_tagged_sub_context(*world));
 #endif
 }
 
@@ -558,7 +555,8 @@ TEST(MpiSubContext, CreateSubContextRefusesBadListsBeforeAnyMessage) {
         auto refused = [&](ttsl::Span<int> ranks, const std::string& problem) {
             EXPECT_THAT(
                 [&] {
-                    (void)(tagged ? world->create_sub_context(ranks, "tt-metal.test.sub-context-refused")
+                    (void)(tagged ? experimental::DistributedContext::create_sub_context(
+                                        *world, ranks, "tt-metal.test.sub-context-refused")
                                   : world->create_sub_context(ranks));
                 },
                 ThrowsMessage<std::invalid_argument>(HasSubstr(problem)))
@@ -582,9 +580,11 @@ TEST(MpiSubContext, CreateSubContextRefusesBadTagsBeforeAnyMessage) {
     // past the limit are refused on every context alike, each rank on its own.
     const auto& world = multihost::DistributedContext::get_current_world();
     std::array<int, 1> self = {*world->rank()};
-    const std::string too_long(multihost::DistributedContext::kMaxSubContextTagLength + 1, 'x');
+    const std::string too_long(experimental::DistributedContext::kMaxSubContextTagLength + 1, 'x');
     for (const std::string_view tag : {std::string_view{}, std::string_view("a\0b", 3), std::string_view(too_long)}) {
-        EXPECT_THROW((void)world->create_sub_context({self.data(), self.size()}, tag), std::invalid_argument);
+        EXPECT_THROW(
+            (void)experimental::DistributedContext::create_sub_context(*world, {self.data(), self.size()}, tag),
+            std::invalid_argument);
     }
     world->barrier();
 }

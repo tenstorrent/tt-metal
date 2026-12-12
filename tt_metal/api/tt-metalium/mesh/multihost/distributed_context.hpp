@@ -149,6 +149,20 @@ public:
 
 class DistributedContext;
 
+}  // namespace tt::tt_metal::distributed::multihost
+
+// The experimental tagged sub-context (tt-metalium/experimental/distributed_context.hpp), declared here so that
+// DistributedContext can befriend it.
+namespace tt::tt_metal::experimental::DistributedContext {
+[[nodiscard]] std::shared_ptr<tt::tt_metal::distributed::multihost::DistributedContext> create_sub_context(
+    const tt::tt_metal::distributed::multihost::DistributedContext& context,
+    ttsl::Span<int> ranks,
+    std::string_view string_tag);
+[[nodiscard]] bool supports_tagged_sub_context(const tt::tt_metal::distributed::multihost::DistributedContext& context);
+}  // namespace tt::tt_metal::experimental::DistributedContext
+
+namespace tt::tt_metal::distributed::multihost {
+
 using RequestPtr = std::shared_ptr<Request>;
 using ContextPtr = std::shared_ptr<DistributedContext>;
 class DistributedContext {
@@ -256,24 +270,10 @@ public:
     // A context of `ranks`, distinct ranks of this context that include this one, numbered in list order. Only the
     // listed ranks call it, each with the same list; a bad list throws std::invalid_argument before any message. Under
     // MPI the members agree on the new context with point-to-point messages under tag 0 on this context, so a tag-0
-    // message pending between them can be taken by the creation, which then fails, hangs or swallows it: use the
-    // tagged overload where one can be pending. Concurrent calls from several threads of one process must be on
-    // different contexts.
+    // message pending between them can be taken by the creation, which then fails, hangs or swallows it: where one can
+    // be pending, use the experimental tagged sub-context (tt-metalium/experimental/distributed_context.hpp).
+    // Concurrent calls from several threads of one process must be on different contexts.
     [[nodiscard]] virtual ContextPtr create_sub_context(ttsl::Span<int> ranks) const = 0;
-    // Like create_sub_context(ranks), but under MPI the members agree through the launcher's runtime, under
-    // `string_tag`, so no message pending between them can be taken. Every listed rank passes the same tag (1 to
-    // kMaxSubContextTagLength characters, no NUL; std::invalid_argument otherwise), which can be reused for any group;
-    // concurrent calls from several threads of one process need distinct tags. A blocking send from one member to
-    // another must not be pending through the creation, as through any collective. It costs milliseconds (a list of
-    // this rank alone costs nothing), and a list of several ranks throws where supports_tagged_sub_context() is false.
-    [[nodiscard]] virtual ContextPtr create_sub_context(ttsl::Span<int> ranks, std::string_view string_tag) const = 0;
-    // A literal 0 would otherwise convert to a null string tag.
-    ContextPtr create_sub_context(ttsl::Span<int> ranks, int) const = delete;
-    // The longest string tag create_sub_context takes, on every context.
-    static constexpr std::size_t kMaxSubContextTagLength = 255;
-    // Whether create_sub_context(ranks, string_tag) can make a context of several ranks here: under MPI, it needs
-    // MPI_Comm_create_from_group and a job launched by mpirun, prterun or tt-run.
-    [[nodiscard]] virtual bool supports_tagged_sub_context() const = 0;
     virtual void translate_ranks_to_other_ctx(
         ttsl::Span<int> ranks, const ContextPtr& other_ctx, ttsl::Span<int> translated_ranks) const = 0;
     //--- Error handling -----------------------------------------------------
@@ -301,6 +301,18 @@ protected:
     virtual ContextPtr job_world() const { return current_world_; }
     // Whether the runtime behind this context is up; MPI overrides this with MPI_Initialized().
     virtual bool is_runtime_initialized() const { return true; }
+
+private:
+    // The experimental tagged sub-context reaches the two hooks below through these. A context that doesn't override
+    // them makes no tagged sub-context of several ranks.
+    friend ContextPtr tt::tt_metal::experimental::DistributedContext::create_sub_context(
+        const DistributedContext& context, ttsl::Span<int> ranks, std::string_view string_tag);
+    friend bool tt::tt_metal::experimental::DistributedContext::supports_tagged_sub_context(
+        const DistributedContext& context);
+    // A context of `ranks` (several, already checked, as is the tag) that the members agree on under `string_tag`.
+    [[nodiscard]] virtual ContextPtr create_tagged_sub_context(
+        ttsl::Span<int> ranks, std::string_view string_tag) const;
+    [[nodiscard]] virtual bool supports_tagged_sub_context() const { return false; }
 };
 
 }  // namespace tt::tt_metal::distributed::multihost
