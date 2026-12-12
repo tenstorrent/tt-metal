@@ -8,7 +8,7 @@
 
 namespace ttnn::experimental {
 
-// With runtime_shapes, a tiled sharded input's slice of the same extent uses
+// With runtime_shape, a tiled sharded input's slice of the same extent uses
 // one program at every start and output size, which take their effect through
 // runtime args, and its H and W ends may lie past the output (the W end past
 // its whole tiles), where the slice is clipped. It costs host time on every
@@ -20,6 +20,6 @@ ttnn::Tensor slice_write(
     const ttsl::SmallVector<uint32_t>& begins,
     const ttsl::SmallVector<uint32_t>& ends,
     const ttsl::SmallVector<uint32_t>& step,
-    bool runtime_shapes = false);
+    bool runtime_shape = false);
 
 }  // namespace ttnn::experimental
