@@ -3912,6 +3912,7 @@ MatmulDeviceOperation::tensor_return_value_t matmul(
     operations::matmul::normalize_program_config(
         normalized_attributes.program_config.value(), input_tensor_a.device()->compute_with_storage_grid_size());
     record_gather_in0_sub_device_manager(normalized_attributes, input_tensor_a);
+    normalized_attributes.llk2 = tt::tt_metal::experimental::llk2::Switch::at_launch();
     return ttnn::device_operation::launch<MatmulDeviceOperation>(
         normalized_attributes, {{input_tensor_a, input_tensor_b}, {bias}, {optional_output_tensor}});
 }
@@ -3935,6 +3936,7 @@ MatmulDeviceOperation::tensor_return_value_t matmul(
     operations::matmul::normalize_program_config(
         normalized_attributes.program_config.value(), input_tensors.at(0).device()->compute_with_storage_grid_size());
     record_gather_in0_sub_device_manager(normalized_attributes, input_tensors.at(0));
+    normalized_attributes.llk2 = tt::tt_metal::experimental::llk2::Switch::at_launch();
     // validate requires optional_input_tensors.size() == 1; this path has no bias.
     return ttnn::device_operation::launch<MatmulDeviceOperation>(
         normalized_attributes, {input_tensors, {std::nullopt}, {optional_output_tensor}});

@@ -297,6 +297,7 @@ Tensor tilize_with_val_padding(
             .use_multicore = use_multicore,
             .enough_space_height = enough_space_height,
             .sub_core_grids = sub_core_grids,
+            .llk2 = tt::tt_metal::experimental::llk2::Switch::at_launch(),
         },
         input_tensor);
 }

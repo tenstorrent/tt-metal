@@ -11,6 +11,7 @@
 #include "tt-metalium/memory/cross_program/global_circular_buffer.hpp"
 #include "ttnn/operations/core/compute_kernel/compute_kernel_config.hpp"
 #include "ttnn/operation.hpp"  // for DEFAULT_OUTPUT_MEMORY_CONFIG
+#include <tt-metalium/experimental/llk2_switch.hpp>
 
 namespace ttnn::operations::matmul {
 // Matmul writes DEST (float) via the packer; an integer output_dtype reinterprets the float bits as
@@ -59,6 +60,10 @@ struct MatmulParams {
     // manager that lays those out is part of the program-cache key, and a program built under one manager
     // is not reused under another that may split its boxes. Manager ids are never reused.
     std::optional<tt::tt_metal::SubDeviceManagerId> gather_in0_sub_device_manager_id = std::nullopt;
+    // LLK 2.0 switch, read at launch (Switch::at_launch in ttnn::prim::matmul), so it is in the program-cache key
+    // (the default hash covers every attribute). With it on, the factories select the 2.0 compute kernels for the
+    // traced variants they support.
+    tt::tt_metal::experimental::llk2::Switch llk2{};
 };
 
 struct MatmulInputs {

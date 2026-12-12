@@ -9,6 +9,7 @@
 #include "ttnn/operations/core/compute_kernel/compute_kernel_config.hpp"
 #include "ttnn/operations/transformer/sdpa/device/kernels/windowed_mode.hpp"
 #include <optional>
+#include <tt-metalium/experimental/llk2_switch.hpp>
 
 namespace ttnn::prim {
 
@@ -34,6 +35,8 @@ struct SDPAParams {
     // ttnn::operations::transformer::PagedCacheGeometryOverride.
     ttnn::operations::transformer::PagedCacheGeometryOverride paged_cache_geometry;
     bool output_concat_heads = false;
+    // LLK 2.0 switch (TT_LLK2, TT_LLK2_KEEP_1_0) as read at launch; part of the program hash.
+    tt::tt_metal::experimental::llk2::Switch llk2;
 };
 
 struct SDPAInputs {

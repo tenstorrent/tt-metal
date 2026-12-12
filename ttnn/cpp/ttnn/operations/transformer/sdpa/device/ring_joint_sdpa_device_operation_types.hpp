@@ -15,6 +15,7 @@
 #include "ttnn/operations/experimental/ccl/ring_attention_all_gather_async/device/ring_attention_all_gather_async_device_operation_types.hpp"
 #include "ttnn/operations/transformer/sdpa_config.hpp"
 #include "ttnn/operations/transformer/sdpa/device/ring_fusion.hpp"
+#include <tt-metalium/experimental/llk2_switch.hpp>
 
 namespace ttnn::prim {
 
@@ -50,6 +51,8 @@ struct RingJointSDPAParams {
     // The per-chip padded length N_local is a runtime quantity: the hash ignores it and the kernels take it
     // from one common runtime word. Supported feature set: validate_dynamic_local_n.
     bool dynamic_local_n = false;
+    // LLK 2.0 switch (TT_LLK2, TT_LLK2_KEEP_1_0) as read at launch; part of the program hash.
+    tt::tt_metal::experimental::llk2::Switch llk2;
 
     // We need a constructor, because all_gather_struct is not default initializable.
     RingJointSDPAParams(
