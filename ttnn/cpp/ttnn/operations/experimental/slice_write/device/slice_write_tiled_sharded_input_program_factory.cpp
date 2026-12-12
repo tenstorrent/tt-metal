@@ -239,7 +239,7 @@ ProgramDescriptor slice_write_tiled_sharded_input_descriptor(
     log_debug(tt::LogOp, "Slice Write Input Shape : {} ,Actual Input Shape: {}", input_shape, input_shape);
     TT_FATAL(input.dtype() == output.dtype(), "Input & output should have the same dtype");
     // The start checks are in validate_on_program_cache_miss, which also runs
-    // on a hit, as the runtime-shapes factory's key leaves out the start.
+    // on a hit, as the runtime-shape factory's key leaves out the start.
 
     TT_FATAL(
         input_padded_shape[-2] % TILE_HEIGHT == 0,
@@ -335,7 +335,7 @@ ProgramDescriptor slice_write_tiled_sharded_input_descriptor(
         i++;
     }
 
-    // The runtime-shapes factory's override addresses the kernels by these
+    // The runtime-shape factory's override addresses the kernels by these
     // indices.
     desc.kernels.push_back(std::move(reader_kernel));
     desc.kernels.push_back(std::move(writer_kernel));
