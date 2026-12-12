@@ -221,24 +221,3 @@ jobs:
             echo
             echo 'MSG_EOF'
           } >> "$GITHUB_OUTPUT"
-
-      - name: Send Slack digest
-        uses: slackapi/slack-github-action@45a88b9581bfab2566dc881e2cd66d334e621e2c # v3.0.3
-        with:
-          method: chat.postMessage
-          token: ${{ secrets.LLK_SLACK_REPORTING_BOT_TOKEN }}
-          # Channel id comes from repo secret `LLK_CI_STATUS_CHANNEL_ID`
-          # (same secret that .github/actions/report-failure uses, so the
-          # digest lands in the same Slack channel as the nightly report).
-          # No `attachments` — Slack renders the attachment body below the
-          # top-level `text`, which duplicated the title, and the `color`
-          # attribute is the only thing producing the colored vertical
-          # sidebar. The neutral tone is carried by the 📊 emoji and the
-          # "Informational run" disclaimer in the body instead.
-          # `toJSON` JSON-escapes newlines, quotes, and the backticks/
-          # stars in the Slack mrkdwn body.
-          payload: |
-            {
-              "channel": "${{ secrets.LLK_CI_STATUS_CHANNEL_ID }}",
-              "text": ${{ toJSON(steps.message.outputs.text) }}
-            }
