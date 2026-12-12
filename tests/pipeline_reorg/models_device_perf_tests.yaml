@@ -13,6 +13,62 @@
 
 # For max allowed timeout refer to .github/time_budget.yaml
 
+- name: CI-ONLY Wan2.2-T2V-A14B 480p op profile with LLK 2.0 on (checkpoint ab)
+  # CI EXPERIMENT BRANCH ONLY (LLK 2.0 regen checkpoint ab branch, not for merge): device time per op of the 480p T2V
+  # perf test on the 2x2 mesh with LLK 2.0 on (TT_LLK2=1), so the 2.0 ring SDPA, dit_rmsnorm and line_reduction
+  # kernels get their first device times on the real 4-chip ring. The trace hook stays on, so trace_to_kernels.py /
+  # trace_phase_share.py join this run's device data with its own kernel ids. Run on the Ivan-compiler branch; the
+  # compiler label comes from tt_metal/sfpi-version as in the e2e entry. Same set-up as the stage-1 device-perf run
+  # (48916918816), which is the 1.0 stock baseline: WAN_PERF_STEPS=3 instead of 40 (3 steps still run both experts and
+  # every UniPC order; per-launch device time times the 40-step launch counts gives the 40-step share; the perf
+  # test's timing band fails at 3 steps by design), WAN_PERF_READ_PROFILER=1 drains the device profiler after each
+  # model load, the text encoding, each denoising step and each VAE chunk (test-side, no model change), and
+  # tools/llk2_regen/profile_run.sh replaces tracy -r (mid-run dumps; the raw per-program device report and the op
+  # messages are copied to $OUT/raw before the report step).
+  # No single quotes anywhere in this entry: the device-perf impl single-quotes the matrix JSON in shell.
+  cmd: |
+    unset HF_HUB_OFFLINE TT_LLK2_KEEP_1_0
+    export NO_PROMPT=1 TT_DIT_CACHE_DIR=/tmp/TT_DIT_CACHE TRACY_NO_SYS_TRACE=1 WAN_PERF_STEPS=3 WAN_PERF_READ_PROFILER=1
+    export TT_LLK2=1
+    export TT_LLK2_TRACE_DIR=$PWD/generated/llk2_trace_devperf
+    export TT_LLK2_TRACE_PARTS="text_encoder=models/tt_dit/encoders/**,models/tt_dit/pipelines/wan/text_encoder.py;dit=models/tt_dit/models/transformers/wan2_2/**;vae=models/tt_dit/models/vae/**"
+    export PYTHONPATH=$PWD/tools/llk2_regen:$PYTHONPATH
+    C=stock
+    if grep -q 0b10-ivan-rebuild tt_metal/sfpi-version; then C=ivan; fi
+    for g in runtime/sfpi/compiler/bin/riscv-tt-elf-g++ /opt/tenstorrent/sfpi/compiler/bin/riscv-tt-elf-g++; do
+      if [ -x "$g" ]; then echo "REGEN_COMPILER $C $g: $("$g" --version | head -n 1)"; fi
+    done
+    P=generated/profiler/wan-llk2-$C
+    OUT=generated/test_reports/llk2_devperf
+    T=models/tt_dit/tests/models/wan2_2/test_performance_wan.py
+    K="resolution_480p and t2v"
+    mkdir -p "$TT_LLK2_TRACE_DIR" "$OUT"
+    # The leg marker is quoted apart so only the echoed line, not this script in the step header, matches it.
+    # Its label is not an e2e leg label, so these 3-step timings never merge into the e2e rows.
+    echo "REGEN_LEG" "llk2-$C-devperf3"
+    # tracy joins its arguments and runs them through a shell: pytest goes in one -m string with -k quoted inside.
+    # Time caps (minutes, inside the 240-minute step): capture 140, op messages and op times export 15 each, ops
+    # report 40; the trace and summary steps below run whatever happened (the step runs under bash -eo pipefail, hence
+    # the && / || forms), and the step exits with the capture status.
+    bash tools/llk2_regen/profile_run.sh "$P" "$OUT/raw" 40000 140 40 -- \
+      -m "pytest -p llk2_trace_parts --timeout 5400 $T -k \"$K\"" && rc=0 || rc=$?
+    # The profiled 3-step timings are not model numbers: keep them out of the benchmark upload.
+    rm -rf generated/benchmark_data
+    tar -czf "$OUT/llk2_trace_devperf.tar.gz" -C "$TT_LLK2_TRACE_DIR" . || rc=1
+    python3 tools/llk2_regen/trace_pack.py pack "$TT_LLK2_TRACE_DIR" || rc=1
+    python3 models/tt_dit/tests/models/wan2_2/ci_op_profile_summary.py "$P" "llk2-$C" --copy-to "$OUT" || rc=1
+    ls -lR "$OUT"
+    exit $rc
+  model: wan-2.2-t2v
+  skus:
+    bh_quietbox_2:
+      # CI-ONLY: .github/time_budget.yaml declares no ttnn/device_perf/bh_quietbox_2 budget (only the PR gate's
+      # verify_time_budget.py checks it; workflow_dispatch matrices are not capped), so this takes 240.
+      timeout: 240
+  owner_id: "" # CI experiment: no owner, and this branch's impl workflow has no Slack report
+  team: ttnn
+  budget_type: device_perf
+
 - name: Llama 3.1-8B device perf tests
   cmd: |
     export TT_METAL_PROFILER_PROGRAM_SUPPORT_COUNT=10000
