@@ -141,9 +141,10 @@ SliceTileRunArgs slice_tile_run_args(const SliceParams& args, const SliceInputs&
 bool slice_tile_program_is_row_free(const SliceParams& args, const SliceInputs& tensor_args) {
     const auto& input = tensor_args.input;
     const uint32_t rank = input.padded_shape().rank();
-    if (input.layout() != Layout::TILE || input.is_sharded() || rank < 2 || args.output_mem_config.is_sharded() ||
-        args.sub_core_grids.has_value() || args.use_tensor_args || tensor_args.start_tensor.has_value() ||
-        tensor_args.end_tensor.has_value() || tensor_args.preallocated_output.has_value()) {
+    if (!args.runtime_rows || input.layout() != Layout::TILE || input.is_sharded() || rank < 2 ||
+        args.output_mem_config.is_sharded() || args.sub_core_grids.has_value() || args.use_tensor_args ||
+        tensor_args.start_tensor.has_value() || tensor_args.end_tensor.has_value() ||
+        tensor_args.preallocated_output.has_value()) {
         return false;
     }
     for (uint32_t i = 0; i < rank; ++i) {
