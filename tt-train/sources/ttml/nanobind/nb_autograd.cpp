@@ -325,7 +325,8 @@ void py_module(nb::module_& m) {
                 return self.get_distributed_context().get();
             },
             nb::rv_policy::reference,
-            "Get distributed context");
+            "The current distributed context (the world), whether initialize_distributed_context() or "
+            "ttnn.init_distributed_context() initialized it. Raises when it is not initialized.");
         py_auto_context.def("get_profiler", &AutoContext::get_profiler, nb::rv_policy::reference, "Get profiler");
         py_auto_context.def("close_profiler", &AutoContext::close_profiler, "Close profiler");
         py_auto_context.def("get_ccl_resources", &AutoContext::get_ccl_resources, "Get CCL resources");

@@ -13,6 +13,7 @@
 #include <nanobind/stl/variant.h>
 #include <nanobind/stl/vector.h>
 
+#include <cstdint>
 #include <iomanip>
 #include <sstream>
 #include <ttnn/distributed/distributed_tensor.hpp>
@@ -67,8 +68,16 @@ void py_module_types(nb::module_& m) {
     nb::class_<ttml::core::distributed::SocketManager>(py_distributed, "SocketManager");
     // Expose SocketType enum (not exposed by ttnn)
     ttml::nanobind::util::export_enum<ttnn::distributed::SocketType>(py_distributed);
-    // Expose multihost DistributedContext under core.distributed as a non-owning type (not exposed by ttnn)
-    nb::class_<tt::tt_metal::distributed::multihost::DistributedContext>(py_distributed, "DistributedContext");
+    // Expose multihost DistributedContext under core.distributed (ttnn binds free functions only, not the class)
+    nb::class_<tt::tt_metal::distributed::multihost::DistributedContext>(
+        py_distributed,
+        "DistributedContext",
+        "A communicator: the ranks of an MPI job or of a sub-context of it (one rank outside MPI). barrier, "
+        "all_gather_int, create_sub_context, duplicate, send and recv block until the ranks they involve join, and "
+        "release the GIL while they wait, so other Python threads of this process keep running. A context is still "
+        "not safe to share between threads: two threads must not run collectives on one context at the same time (a "
+        "second thread needs a duplicate() of its own, made beforehand), nor make sub-contexts or duplicates at the "
+        "same time anywhere in the process, since every new context takes its id from one unsynchronized counter.");
 
     // TTProfiler binding
     nb::class_<ttml::core::TTProfiler>(m, "TTProfiler");
@@ -383,15 +392,90 @@ void py_module(nb::module_& m) {
         using DistRank = tt::tt_metal::distributed::multihost::Rank;
         using DistTag = tt::tt_metal::distributed::multihost::Tag;
         auto py_dist_ctx = static_cast<nb::class_<DistributedContext>>(py_distributed.attr("DistributedContext"));
+        py_dist_ctx.def_static(
+            "get_current_world",
+            []() -> std::shared_ptr<DistributedContext> {
+                // get_current_world() would create the distributed context itself (starting MPI under an MPI
+                // launcher); a process that never asked for it is refused.
+                if (!DistributedContext::is_initialized()) {
+                    throw std::runtime_error(
+                        "the distributed context is not initialized: call ttnn.init_distributed_context() or "
+                        "AutoContext.get_instance().initialize_distributed_context() first");
+                }
+                return DistributedContext::get_current_world();
+            },
+            "This process's current world: the whole MPI job, or its own sub-context when tt-run split the job. "
+            "Raises when the distributed context is not initialized.");
         py_dist_ctx.def("size", [](DistributedContext& self) { return *self.size(); });
         py_dist_ctx.def("rank", [](DistributedContext& self) { return *self.rank(); });
-        py_dist_ctx.def("barrier", [](DistributedContext& self) { self.barrier(); });
+        // The collectives below release the GIL while they wait, like send and recv; the class docstring states what
+        // that does and does not allow.
+        // TODO(awliu-TT): #69343 - drop the process-wide rule from the class docstring once that PR lands: it makes
+        // DistributedContext::generate_unique_id's counter atomic.
+        py_dist_ctx.def("barrier", [](DistributedContext& self) {
+            nb::gil_scoped_release release;
+            self.barrier();
+        });
+        py_dist_ctx.def(
+            "all_gather_int",
+            [](DistributedContext& self, std::int64_t value) -> std::vector<std::int64_t> {
+                std::vector<std::int64_t> values(static_cast<std::size_t>(*self.size()));
+                {
+                    nb::gil_scoped_release release;
+                    self.all_gather(
+                        ttsl::Span<std::int64_t>(&value, 1), ttsl::Span<std::int64_t>(values.data(), values.size()));
+                }
+                return values;
+            },
+            nb::arg("value"),
+            "Collective: every rank's `value`, a signed 64-bit integer, in rank order. A value outside that range "
+            "raises TypeError on its own rank only, before the gather, and leaves the other ranks waiting in it.");
         py_dist_ctx.def(
             "create_sub_context",
             [](DistributedContext& self, const std::vector<int>& ranks) {
+                // Checked here, before any message: MPI calls a list that repeats a rank erroneous, and Open MPI makes
+                // the group anyway, so the repeated rank would wait for its own second copy forever.
+                // TODO(awliu-TT): #69343 - drop this check once that PR lands: it moves the check into
+                // MPIContext::create_sub_context, with the same messages, for its C++ callers too.
+                const int size = *self.size();
+                const int me = *self.rank();
+                std::vector<bool> seen(static_cast<std::size_t>(size), false);
+                std::string problem;
+                for (int rank : ranks) {
+                    if (rank < 0 || rank >= size) {
+                        problem = "holds rank " + std::to_string(rank) + ", outside this context of " +
+                                  std::to_string(size) + " ranks";
+                        break;
+                    }
+                    if (seen[static_cast<std::size_t>(rank)]) {
+                        problem = "repeats rank " + std::to_string(rank);
+                        break;
+                    }
+                    seen[static_cast<std::size_t>(rank)] = true;
+                }
+                if (problem.empty() && (me < 0 || me >= size || !seen[static_cast<std::size_t>(me)])) {
+                    problem = "leaves out this rank (" + std::to_string(me) + "), which would not be a member";
+                }
+                if (!problem.empty()) {
+                    std::ostringstream listed;
+                    listed << "[";
+                    for (std::size_t i = 0; i < ranks.size(); ++i) {
+                        listed << (i ? ", " : "") << ranks[i];
+                    }
+                    listed << "]";
+                    throw nb::value_error(("create_sub_context: the list " + listed.str() + " " + problem).c_str());
+                }
+                nb::gil_scoped_release release;
                 return self.create_sub_context(ttsl::Span<int>(const_cast<int*>(ranks.data()), ranks.size()));
             },
-            nb::arg("ranks"));
+            nb::arg("ranks"),
+            "Collective over the listed ranks only (MPI_Comm_create_group): a new context of `ranks`, distinct ranks "
+            "of this context that include this one, numbered in list order. Every listed rank passes the same list; "
+            "the other ranks do not call it. A list that repeats a rank, holds one outside this context or leaves "
+            "this rank out raises ValueError before any message. The group is made under tag 0 on this context, "
+            "which Open MPI matches against point-to-point traffic: no tag-0 message (the default tag of send and "
+            "recv) may be outstanding between the listed ranks when they call it, or the creation can fail, hang, or "
+            "exchange its own message with that one.");
         // Byte-level point-to-point primitives — pure host-MPI, no device or
         // mesh-socket dependency. These are the operations the C++ training
         // stack uses underneath SocketManager (e.g. for the multi-host socket
