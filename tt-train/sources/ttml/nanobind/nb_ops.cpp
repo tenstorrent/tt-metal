@@ -22,8 +22,10 @@
 #include "metal/ops/moe_ungroup/moe_ungroup.hpp"
 #include "metal/ops/rmsnorm_bw/rmsnorm_bw.hpp"
 #include "metal/ops/rmsnorm_fw/rmsnorm_fw.hpp"
+#include "metal/ops/swiglu_elemwise_bw/swiglu_elemwise_bw.hpp"
 #include "metal/ops/swiglu_packed_bw/swiglu_packed_bw.hpp"
 #include "metal/ops/swiglu_packed_fw/swiglu_packed_fw.hpp"
+#include "metal/ops/swigluoai_elemwise_fw/swigluoai_elemwise_fw.hpp"
 #include "nb_export_enum.hpp"
 #include "nb_fwd.hpp"
 #include "ops/binary_ops.hpp"
@@ -840,6 +842,41 @@ void py_module(nb::module_& m) {
             nb::arg("preallocated_dL_dpacked") = nb::none(),
             "Backward of swiglu_packed_fw: (packed [gate|up], dL_dh [.., R, I]) -> "
             "dL/dpacked [.., R, 2*I] = [dgate|dup].");
+        py_metal.def(
+            "swigluoai_elemwise_fw",
+            &ttml::metal::swigluoai_elemwise_fw,
+            nb::arg("gate"),
+            nb::arg("up"),
+            nb::arg("alpha"),
+            nb::arg("limit"),
+            nb::arg("preallocated_output") = nb::none(),
+            "swigluoai activation of two tensors of one shape: h = (clamp(up, -limit, limit) + 1) * g * "
+            "sigmoid(alpha * g), g = min(gate, limit).");
+        py_metal.def(
+            "swiglu_elemwise_bw",
+            [](const ttnn::Tensor& gate,
+               const ttnn::Tensor& up,
+               const ttnn::Tensor& dL_dh,
+               const std::string& activation,
+               const float alpha,
+               const float limit) {
+                const auto result = ttml::metal::swiglu_elemwise_bw(
+                    gate,
+                    up,
+                    dL_dh,
+                    std::nullopt,
+                    std::nullopt,
+                    ttml::metal::glu_activation_from_name(activation, alpha, limit));
+                return std::vector<ttnn::Tensor>{result.dL_dlinear1, result.dL_dgate};
+            },
+            nb::arg("gate"),
+            nb::arg("up"),
+            nb::arg("dL_dh"),
+            nb::arg("activation") = "silu",
+            nb::arg("alpha") = 1.702F,
+            nb::arg("limit") = 7.0F,
+            "Gradients of h = act(gate, up) for the upstream gradient dL_dh -> [dL/dgate, dL/dup], for act \"silu\" "
+            "or \"swigluoai\".");
         py_metal.def(
             "rmsnorm_fw",
             &ttml::metal::rmsnorm_fw,

@@ -4,11 +4,18 @@
 
 #pragma once
 
+#include "metal/common/glu_activation.hpp"
 #include "metal/ttnn_all_includes.hpp"
 
 namespace ttml::metal::ops::swiglu_elemwise_bw::device {
 
-struct SwigluElemwiseBwParams {};
+// The activation whose gradients the op computes. alpha and limit are swigluoai's constants and compile-time
+// constants of the compute kernel, so each pair gets its own program; for SiLU they keep their defaults.
+struct SwigluElemwiseBwParams {
+    GluActivationKind activation{GluActivationKind::Silu};
+    float alpha{1.702F};
+    float limit{7.0F};
+};
 
 struct SwigluElemwiseBwInputs {
     ttnn::Tensor linear1;

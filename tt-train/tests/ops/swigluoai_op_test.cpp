@@ -1,0 +1,581 @@
+// SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
+//
+// SPDX-License-Identifier: Apache-2.0
+
+// The two swigluoai activation ops, metal::swigluoai_elemwise_fw and metal::swiglu_elemwise_bw with the swigluoai
+// activation, mirroring tests/python/test_swigluoai_elemwise.py so that the merge gate, which runs only ttml_tests,
+// covers them, and adding what Python cannot send to the device: NaN inputs. With
+//     g = min(gate, limit),   u = clamp(up, -limit, limit),   a(x) = x * s(alpha * x),   s = sigmoid
+// the ops compute
+//     h        = (u + 1) * a(g)
+//     dL/dgate = dL/dh * (u + 1) * a'(g)   where gate <= limit, else 0;   a'(x) = s(alpha x) * (1 + alpha x s(-alpha
+//     x)) dL/dup   = dL/dh * a(g)              where -limit <= up <= limit, else 0
+// The program-cache tests launch an op again with the same specs and fresh tensors while every earlier tensor stays
+// alive, so the cache hit must read and write the new buffers.
+
+#include <gmock/gmock.h>
+#include <gtest/gtest.h>
+
+#include <algorithm>
+#include <bit>
+#include <cmath>
+#include <cstdint>
+#include <limits>
+#include <optional>
+#include <sstream>
+#include <string>
+#include <vector>
+
+#include "autograd/auto_context.hpp"
+#include "core/tt_tensor_utils.hpp"
+#include "metal/common/glu_activation.hpp"
+#include "metal/ops/swiglu_elemwise_bw/swiglu_elemwise_bw.hpp"
+#include "metal/ops/swigluoai_elemwise_fw/swigluoai_elemwise_fw.hpp"
+#include "test_utils/bf16_ulp.hpp"
+#include "test_utils/program_cache.hpp"
+#include "test_utils/random_data.hpp"
+#include "tt-metalium/data_formats/bfloat16.hpp"
+
+class SwigluOaiOpTest : public ttml::test_utils::DeviceSuiteTest {};
+
+namespace {
+
+using ::testing::HasSubstr;
+using ::testing::ThrowsMessage;
+using ttml::test_utils::device_with_empty_program_cache;
+using ttml::test_utils::expect_each_within_bf16_ulp;
+using ttml::test_utils::expect_new_buffers;
+using ttml::test_utils::expect_unchanged;
+using ttml::test_utils::two_core_group_rows_shape;
+using ttml::test_utils::zeros_on_device;
+
+// Each result is rounded to bf16 once from fp32, so every element is within 1 ULP (measured 0.51).
+constexpr double kMaxUlp = 1.0;
+constexpr float kBf16Max = 3.3895313892515355e+38F;
+constexpr float kSmallestNormal = 1.1754943508222875e-38F;
+constexpr double kNaN = std::numeric_limits<double>::quiet_NaN();
+constexpr double kInf = std::numeric_limits<double>::infinity();
+
+// The activation's two numbers. The defaults are the model's.
+struct Constants {
+    float alpha = 1.702F;
+    float limit = 7.0F;
+};
+
+ttml::metal::GluActivation swigluoai(const Constants& c = {}) {
+    return {.kind = ttml::metal::GluActivationKind::SwigluOai, .alpha = c.alpha, .limit = c.limit};
+}
+
+double sigmoid(double x) {
+    return 1.0 / (1.0 + std::exp(-x));
+}
+
+// float64 h. A NaN gate or up and gate = -inf (as -inf * 0) give NaN; the other infinities are clamped.
+double forward_reference(double gate, double up, const Constants& c = {}) {
+    if (std::isnan(gate) || std::isnan(up) || gate == -kInf) {
+        return kNaN;
+    }
+    const double limit = c.limit;
+    const double g = std::min(gate, limit);
+    return (std::clamp(up, -limit, limit) + 1.0) * g * sigmoid(c.alpha * g);
+}
+
+struct Grads {
+    double dgate;
+    double dup;
+};
+
+// float64 gradients, with the routine's conventions: no gradient through a clamped value, a value at the limit
+// included in the unclamped ones; both zero for a finite gate with alpha * gate below -131.75, where the sigmoid is
+// too small to hold; a NaN dL/d(gate) for a NaN gate, gate = -inf or a NaN up; a NaN dL/d(up) for a NaN gate or
+// gate = -inf where up is not clamped; no gradient for a NaN up.
+Grads backward_reference(double gate, double up, double dh, const Constants& c = {}) {
+    const double alpha = c.alpha;
+    const double limit = c.limit;
+    const bool gate_gives_nan = std::isnan(gate) || gate == -kInf;
+    const bool vanished = std::isfinite(gate) && alpha * gate < -131.75;
+    const double g = std::min(gate, limit);
+    Grads out{0.0, 0.0};
+    if (gate_gives_nan || std::isnan(up)) {
+        out.dgate = kNaN;
+    } else if (gate <= limit && !vanished) {
+        const double s = sigmoid(alpha * g);
+        out.dgate = dh * (std::clamp(up, -limit, limit) + 1.0) * (s * (1.0 + alpha * g * sigmoid(-alpha * g)));
+    }
+    if (!std::isnan(up) && up >= -limit && up <= limit) {
+        if (gate_gives_nan) {
+            out.dup = kNaN;
+        } else if (!vanished) {
+            out.dup = dh * g * sigmoid(alpha * g);
+        }
+    }
+    return out;
+}
+
+// Whether `got` is `expected` as a bf16 DEST stores it, within kMaxUlp: a NaN as NaN or +inf, the infinity of an
+// overflow (either reading at the edge of the range), zero for a result below the smallest normal.
+bool matches(float got, double expected) {
+    if (std::isnan(expected)) {
+        return std::isnan(got) || got == std::numeric_limits<float>::infinity();
+    }
+    if (std::isnan(got)) {
+        return false;
+    }
+    const double magnitude = std::abs(expected);
+    const double edge = kBf16Max;
+    const bool same_sign_infinity = std::isinf(got) && std::signbit(got) == std::signbit(expected);
+    if (magnitude >= edge * (1.0 + std::ldexp(1.0, -9))) {
+        return same_sign_infinity;
+    }
+    if (std::isinf(got)) {
+        return same_sign_infinity && magnitude >= edge * (1.0 - std::ldexp(1.0, -9));
+    }
+    if (got == 0.0F && magnitude < static_cast<double>(kSmallestNormal)) {
+        return true;
+    }
+    return std::abs(static_cast<double>(got) - expected) / ttml::test_utils::bf16_spacing(expected) <= kMaxUlp;
+}
+
+// ----------------------------------------------------------------------------
+// Random inputs
+// ----------------------------------------------------------------------------
+
+struct Inputs {
+    ttnn::Tensor gate;
+    ttnn::Tensor up;
+    ttnn::Tensor dh;
+    xt::xarray<float> gate_stored;  // what the kernels read: the values rounded to bf16
+    xt::xarray<float> up_stored;
+    xt::xarray<float> dh_stored;
+};
+
+// gate and up in [-12, 12] reach both sides of every clamp of the default limit; dL/dh in [-1, 1].
+Inputs make_inputs(const std::vector<uint32_t>& shape, uint32_t seed) {
+    using namespace ttml;
+    auto* device = &autograd::ctx().get_device();
+    Inputs in;
+    in.gate = core::from_xtensor(test_utils::make_uniform_xarray<float>(shape, -12.0F, 12.0F, seed), device);
+    in.up = core::from_xtensor(test_utils::make_uniform_xarray<float>(shape, -12.0F, 12.0F, seed + 1U), device);
+    in.dh = core::from_xtensor(test_utils::make_uniform_xarray<float>(shape, -1.0F, 1.0F, seed + 2U), device);
+    in.gate_stored = core::to_xtensor(in.gate);
+    in.up_stored = core::to_xtensor(in.up);
+    in.dh_stored = core::to_xtensor(in.dh);
+    return in;
+}
+
+void expect_forward(const ttnn::Tensor& h, const Inputs& in, const std::string& label, const Constants& c = {}) {
+    xt::xarray<double> expected = xt::zeros<double>(in.gate_stored.shape());
+    for (size_t i = 0; i < expected.size(); ++i) {
+        expected.data()[i] = forward_reference(in.gate_stored.data()[i], in.up_stored.data()[i], c);
+    }
+    expect_each_within_bf16_ulp(ttml::core::to_xtensor(h), expected, label, kMaxUlp);
+}
+
+void expect_backward(
+    const ttml::metal::SwigluElemwiseBwResult& grads,
+    const Inputs& in,
+    const std::string& label,
+    const Constants& c = {}) {
+    xt::xarray<double> expected_dgate = xt::zeros<double>(in.gate_stored.shape());
+    xt::xarray<double> expected_dup = xt::zeros<double>(in.gate_stored.shape());
+    for (size_t i = 0; i < expected_dgate.size(); ++i) {
+        const auto expected =
+            backward_reference(in.gate_stored.data()[i], in.up_stored.data()[i], in.dh_stored.data()[i], c);
+        expected_dgate.data()[i] = expected.dgate;
+        expected_dup.data()[i] = expected.dup;
+    }
+    expect_each_within_bf16_ulp(ttml::core::to_xtensor(grads.dL_dlinear1), expected_dgate, label + " dgate", kMaxUlp);
+    expect_each_within_bf16_ulp(ttml::core::to_xtensor(grads.dL_dgate), expected_dup, label + " dup", kMaxUlp);
+}
+
+// The same op with its default activation: h = silu(gate) * up.
+void expect_silu_backward(
+    const ttml::metal::SwigluElemwiseBwResult& grads, const Inputs& in, const std::string& label) {
+    xt::xarray<double> expected_dgate = xt::zeros<double>(in.gate_stored.shape());
+    xt::xarray<double> expected_dup = xt::zeros<double>(in.gate_stored.shape());
+    for (size_t i = 0; i < expected_dgate.size(); ++i) {
+        const double gate = in.gate_stored.data()[i];
+        const double s = sigmoid(gate);
+        expected_dgate.data()[i] =
+            in.dh_stored.data()[i] * in.up_stored.data()[i] * (s * (1.0 + gate * sigmoid(-gate)));
+        expected_dup.data()[i] = in.dh_stored.data()[i] * gate * s;
+    }
+    expect_each_within_bf16_ulp(ttml::core::to_xtensor(grads.dL_dlinear1), expected_dgate, label + " dgate", kMaxUlp);
+    expect_each_within_bf16_ulp(ttml::core::to_xtensor(grads.dL_dgate), expected_dup, label + " dup", kMaxUlp);
+}
+
+void check_forward(uint32_t batch, uint32_t seq, uint32_t inner) {
+    const auto in = make_inputs({batch, 1U, seq, inner}, 100U + inner);
+    const Constants c;
+    const auto h = ttml::metal::swigluoai_elemwise_fw(in.gate, in.up, c.alpha, c.limit);
+    ASSERT_EQ(h.logical_shape(), ttnn::Shape({batch, 1U, seq, inner}));
+    expect_forward(h, in, "forward");
+}
+
+void check_backward(uint32_t batch, uint32_t seq, uint32_t inner) {
+    const auto in = make_inputs({batch, 1U, seq, inner}, 200U + inner);
+    const auto grads = ttml::metal::swiglu_elemwise_bw(in.gate, in.up, in.dh, std::nullopt, std::nullopt, swigluoai());
+    ASSERT_EQ(grads.dL_dlinear1.logical_shape(), ttnn::Shape({batch, 1U, seq, inner}));
+    ASSERT_EQ(grads.dL_dgate.logical_shape(), ttnn::Shape({batch, 1U, seq, inner}));
+    expect_backward(grads, in, "backward");
+}
+
+// ----------------------------------------------------------------------------
+// Every BF16 gate
+// ----------------------------------------------------------------------------
+
+constexpr uint32_t kGates = 65536U;
+constexpr uint32_t kWidth = 256U;
+
+// `value` as bf16 bits; a NaN as the quiet NaN, which a float upload would store as +inf.
+bfloat16 bf16_of(float value) {
+    return std::isnan(value) ? std::bit_cast<bfloat16>(uint16_t{0x7FC0U}) : bfloat16(value);
+}
+
+// A bf16 TILE tensor [1, 1, values / kWidth, kWidth] of raw bit patterns. It is tilized on the host, which keeps
+// every pattern.
+ttnn::Tensor from_bf16_bits(const std::vector<bfloat16>& values) {
+    return ttnn::Tensor::from_vector(
+        values,
+        tt::tt_metal::TensorSpec(
+            ttnn::Shape({1U, 1U, static_cast<uint32_t>(values.size() / kWidth), kWidth}),
+            tt::tt_metal::TensorLayout(ttnn::DataType::BFLOAT16, ttnn::Layout::TILE, ttnn::DRAM_MEMORY_CONFIG)),
+        &ttml::autograd::ctx().get_device());
+}
+
+// Every one of the 65536 bf16 bit patterns, `sets` times over.
+ttnn::Tensor every_gate(size_t sets) {
+    std::vector<bfloat16> gates(sets * kGates);
+    for (size_t i = 0; i < gates.size(); ++i) {
+        gates[i] = std::bit_cast<bfloat16>(static_cast<uint16_t>(i % kGates));
+    }
+    return from_bf16_bits(gates);
+}
+
+// values[s] next to every gate of set s.
+ttnn::Tensor per_set(const std::vector<float>& values) {
+    std::vector<bfloat16> out(values.size() * kGates);
+    for (size_t i = 0; i < out.size(); ++i) {
+        out[i] = bf16_of(values[i / kGates]);
+    }
+    return from_bf16_bits(out);
+}
+
+size_t count_nan(const std::vector<float>& values) {
+    return static_cast<size_t>(std::count_if(values.begin(), values.end(), [](float v) { return std::isnan(v); }));
+}
+
+constexpr float kFloatInf = std::numeric_limits<float>::infinity();
+constexpr float kFloatNaN = std::numeric_limits<float>::quiet_NaN();
+// 127 mantissas of either sign with an all-ones exponent.
+constexpr size_t kNaNGatesPerSet = 2U * 127U;
+
+}  // namespace
+
+// ============================================================================
+// Section 1: accuracy against a float64 oracle
+// ============================================================================
+// I/32 of 1, 3 and 16 makes block sizes 1, 3 and 4; the last shape has batch > 1.
+
+TEST_F(SwigluOaiOpTest, Forward_MatchesReference_1x256x32) {
+    check_forward(1U, 256U, 32U);
+}
+
+TEST_F(SwigluOaiOpTest, Forward_MatchesReference_1x128x96) {
+    check_forward(1U, 128U, 96U);
+}
+
+TEST_F(SwigluOaiOpTest, Forward_MatchesReference_2x64x512) {
+    check_forward(2U, 64U, 512U);
+}
+
+TEST_F(SwigluOaiOpTest, Backward_MatchesReference_1x256x32) {
+    check_backward(1U, 256U, 32U);
+}
+
+TEST_F(SwigluOaiOpTest, Backward_MatchesReference_1x128x96) {
+    check_backward(1U, 128U, 96U);
+}
+
+TEST_F(SwigluOaiOpTest, Backward_MatchesReference_2x64x512) {
+    check_backward(2U, 64U, 512U);
+}
+
+// Every one of the 65536 bf16 bit patterns as the gate, next to each up value: ordinary ones, the limit on either
+// side, up + 1 = 0, the extremes of bf16, both infinities and a NaN. This reaches what random values do not: the
+// underflow of exp, the 2^64-scaled product for very negative gates, and infinite and NaN inputs. A subnormal gate
+// may be read as zero.
+TEST_F(SwigluOaiOpTest, Forward_EveryBf16Gate) {
+    using namespace ttml;
+    const Constants c;
+    const std::vector<float> ups = {
+        1.0F,
+        -0.5F,
+        3.0F,
+        c.limit,
+        -c.limit,
+        300.0F,
+        -1.0F,
+        kBf16Max,
+        -kBf16Max,
+        kSmallestNormal,
+        kFloatInf,
+        -kFloatInf,
+        kFloatNaN};
+    const auto gate = every_gate(ups.size());
+    const auto up = per_set(ups);
+    const auto got = core::to_vector(metal::swigluoai_elemwise_fw(gate, up, c.alpha, c.limit));
+    const auto gate_stored = core::to_vector(gate);
+    const auto up_stored = core::to_vector(up);
+    ASSERT_EQ(got.size(), gate_stored.size());
+    ASSERT_EQ(count_nan(gate_stored), kNaNGatesPerSet * ups.size()) << "every NaN gate must reach the device as a NaN";
+    ASSERT_EQ(count_nan(up_stored), size_t{kGates}) << "the NaN up must reach the device as a NaN";
+
+    size_t mismatches = 0;
+    std::ostringstream first_mismatches;
+    for (size_t i = 0; i < got.size(); ++i) {
+        const double g = gate_stored[i];
+        const double u = up_stored[i];
+        const double expected = forward_reference(g, u);
+        bool ok = matches(got[i], expected);
+        if (g != 0.0 && std::abs(g) < static_cast<double>(kSmallestNormal)) {
+            ok = ok || matches(got[i], forward_reference(0.0, u));
+        }
+        if (!ok && mismatches++ < 8U) {
+            first_mismatches << "\n  gate " << g << ", up " << u << ": h " << got[i] << " (expected " << expected
+                             << ")";
+        }
+    }
+    EXPECT_EQ(mismatches, 0U) << "results beyond " << kMaxUlp << " bf16 ULP or of the wrong class"
+                              << first_mismatches.str();
+}
+
+// The same gates next to pairs of dL/dh and up: ordinary values, up at and past the limit on either side, up + 1 = 0,
+// the largest dL/dh against the smallest up + 1, the extremes of bf16 on either operand, and an infinite or NaN up.
+TEST_F(SwigluOaiOpTest, Backward_EveryBf16Gate) {
+    using namespace ttml;
+    const Constants c;
+    const std::vector<float> dhs = {
+        1.0F, -0.5F, 1.0F, 1.0F, 1.0F, 1.0F, 1.0F, kBf16Max, kBf16Max, kSmallestNormal, 4.0F, 1.0F, 1.0F, 1.0F};
+    const std::vector<float> ups = {
+        1.0F,
+        3.0F,
+        c.limit,
+        -c.limit,
+        7.03125F,
+        -7.03125F,
+        -1.0F,
+        -0.99609375F,
+        1.0F,
+        1.0F,
+        kSmallestNormal,
+        kFloatInf,
+        -kFloatInf,
+        kFloatNaN};
+    ASSERT_EQ(dhs.size(), ups.size());
+    const auto gate = every_gate(ups.size());
+    const auto up = per_set(ups);
+    const auto dh = per_set(dhs);
+    const auto grads = metal::swiglu_elemwise_bw(gate, up, dh, std::nullopt, std::nullopt, swigluoai());
+    const auto got_dgate = core::to_vector(grads.dL_dlinear1);
+    const auto got_dup = core::to_vector(grads.dL_dgate);
+    const auto gate_stored = core::to_vector(gate);
+    const auto up_stored = core::to_vector(up);
+    const auto dh_stored = core::to_vector(dh);
+    ASSERT_EQ(got_dgate.size(), gate_stored.size());
+    ASSERT_EQ(got_dup.size(), gate_stored.size());
+    ASSERT_EQ(count_nan(gate_stored), kNaNGatesPerSet * ups.size()) << "every NaN gate must reach the device as a NaN";
+    ASSERT_EQ(count_nan(up_stored), size_t{kGates}) << "the NaN up must reach the device as a NaN";
+
+    size_t mismatches = 0;
+    std::ostringstream first_mismatches;
+    for (size_t i = 0; i < gate_stored.size(); ++i) {
+        const double g = gate_stored[i];
+        const double u = up_stored[i];
+        const double d = dh_stored[i];
+        const auto expected = backward_reference(g, u, d);
+        bool dgate_ok = matches(got_dgate[i], expected.dgate);
+        bool dup_ok = matches(got_dup[i], expected.dup);
+        if (g != 0.0 && std::abs(g) < static_cast<double>(kSmallestNormal)) {
+            const auto flushed = backward_reference(0.0, u, d);
+            dgate_ok = dgate_ok || matches(got_dgate[i], flushed.dgate);
+            dup_ok = dup_ok || matches(got_dup[i], flushed.dup);
+        }
+        if (!(dgate_ok && dup_ok) && mismatches++ < 8U) {
+            first_mismatches << "\n  gate " << g << ", dL/dh " << d << ", up " << u << ": dgate " << got_dgate[i]
+                             << " (expected " << expected.dgate << "), dup " << got_dup[i] << " (expected "
+                             << expected.dup << ")";
+        }
+    }
+    EXPECT_EQ(mismatches, 0U) << "gradients beyond " << kMaxUlp << " bf16 ULP or of the wrong class"
+                              << first_mismatches.str();
+}
+
+// ============================================================================
+// Section 2: program-cache hits, and what must not share a program
+// ============================================================================
+// Each test clears the cache so that its first launch is the miss. Launch seeds are 10 apart because make_inputs
+// draws gate, up and dL/dh from seed, seed + 1 and seed + 2.
+
+TEST_F(SwigluOaiOpTest, Forward_CacheHitReadsFreshBuffers_TwoCoreGroups) {
+    using namespace ttml;
+    auto& device = device_with_empty_program_cache();
+    const auto shape = two_core_group_rows_shape(64U);
+    const Constants c;
+
+    const auto a = make_inputs(shape, 1U);
+    const auto entries_before_miss = device.num_program_cache_entries();
+    const auto a_h = metal::swigluoai_elemwise_fw(a.gate, a.up, c.alpha, c.limit);
+    ASSERT_GT(device.num_program_cache_entries(), entries_before_miss) << "the first launch must compile a program";
+    expect_forward(a_h, a, "launch A");
+    const auto a_h_result = core::to_xtensor(a_h);
+
+    // Same specs, new values, launch A's tensors still alive.
+    const auto b = make_inputs(shape, 11U);
+    const auto entries_before_hit = device.num_program_cache_entries();
+    const auto b_h = metal::swigluoai_elemwise_fw(b.gate, b.up, c.alpha, c.limit);
+    EXPECT_EQ(device.num_program_cache_entries(), entries_before_hit) << "launch B must reuse launch A's program";
+    expect_new_buffers({a.gate, a.up, a_h}, {b.gate, b.up, b_h}, "launch B");
+    expect_forward(b_h, b, "launch B (cache hit)");
+
+    expect_unchanged(a.gate, a.gate_stored, "launch A gate");
+    expect_unchanged(a_h, a_h_result, "launch A h");
+}
+
+// alpha and limit are compiled into the kernel, so other values need a program of their own.
+TEST_F(SwigluOaiOpTest, Forward_OtherConstantsCompileTheirOwnProgram) {
+    using namespace ttml;
+    auto& device = device_with_empty_program_cache();
+    const std::vector<uint32_t> shape = {1U, 1U, 64U, 64U};
+    const Constants model;
+    const Constants other{.alpha = 1.0F, .limit = 10.0F};
+
+    const auto a = make_inputs(shape, 21U);
+    const auto a_h = metal::swigluoai_elemwise_fw(a.gate, a.up, model.alpha, model.limit);
+    expect_forward(a_h, a, "the model's constants");
+
+    const auto b = make_inputs(shape, 31U);
+    const auto entries = device.num_program_cache_entries();
+    const auto b_h = metal::swigluoai_elemwise_fw(b.gate, b.up, other.alpha, other.limit);
+    EXPECT_GT(device.num_program_cache_entries(), entries) << "other constants must not reuse the program";
+    expect_forward(b_h, b, "alpha 1, limit 10", other);
+}
+
+// SiLU and swigluoai are two kernels of one op: neither may run on the other's cached program.
+TEST_F(SwigluOaiOpTest, Backward_SiluAndSwigluOaiKeepSeparatePrograms_TwoCoreGroups) {
+    using namespace ttml;
+    auto& device = device_with_empty_program_cache();
+    const auto shape = two_core_group_rows_shape(64U);
+
+    const auto a = make_inputs(shape, 41U);
+    auto entries = device.num_program_cache_entries();
+    const auto a_grads = metal::swiglu_elemwise_bw(a.gate, a.up, a.dh);
+    ASSERT_GT(device.num_program_cache_entries(), entries) << "the first launch must compile a program";
+    expect_silu_backward(a_grads, a, "SiLU");
+
+    const auto b = make_inputs(shape, 51U);
+    entries = device.num_program_cache_entries();
+    const auto b_grads = metal::swiglu_elemwise_bw(b.gate, b.up, b.dh, std::nullopt, std::nullopt, swigluoai());
+    EXPECT_GT(device.num_program_cache_entries(), entries) << "swigluoai must not reuse SiLU's program";
+    expect_backward(b_grads, b, "swigluoai");
+
+    // Same specs as launch B, new values, every earlier tensor still alive.
+    const auto c = make_inputs(shape, 61U);
+    entries = device.num_program_cache_entries();
+    const auto c_grads = metal::swiglu_elemwise_bw(c.gate, c.up, c.dh, std::nullopt, std::nullopt, swigluoai());
+    EXPECT_EQ(device.num_program_cache_entries(), entries) << "launch C must reuse launch B's program";
+    expect_new_buffers(
+        {b.gate, b.up, b.dh, b_grads.dL_dlinear1, b_grads.dL_dgate},
+        {c.gate, c.up, c.dh, c_grads.dL_dlinear1, c_grads.dL_dgate},
+        "launch C");
+    expect_backward(c_grads, c, "swigluoai (cache hit)");
+
+    const auto d = make_inputs(shape, 71U);
+    entries = device.num_program_cache_entries();
+    const auto d_grads = metal::swiglu_elemwise_bw(d.gate, d.up, d.dh);
+    EXPECT_EQ(device.num_program_cache_entries(), entries) << "launch D must reuse launch A's program";
+    expect_silu_backward(d_grads, d, "SiLU (cache hit)");
+}
+
+TEST_F(SwigluOaiOpTest, Backward_OtherConstantsCompileTheirOwnProgram) {
+    using namespace ttml;
+    auto& device = device_with_empty_program_cache();
+    const std::vector<uint32_t> shape = {1U, 1U, 64U, 64U};
+    const Constants other{.alpha = 0.5F, .limit = 3.0F};
+
+    const auto a = make_inputs(shape, 81U);
+    const auto a_grads = metal::swiglu_elemwise_bw(a.gate, a.up, a.dh, std::nullopt, std::nullopt, swigluoai());
+    expect_backward(a_grads, a, "the model's constants");
+
+    const auto b = make_inputs(shape, 91U);
+    const auto entries = device.num_program_cache_entries();
+    const auto b_grads = metal::swiglu_elemwise_bw(b.gate, b.up, b.dh, std::nullopt, std::nullopt, swigluoai(other));
+    EXPECT_GT(device.num_program_cache_entries(), entries) << "other constants must not reuse the program";
+    expect_backward(b_grads, b, "alpha 0.5, limit 3", other);
+}
+
+// ============================================================================
+// Section 3: where the results are written
+// ============================================================================
+
+TEST_F(SwigluOaiOpTest, Forward_WritesIntoAPreallocatedOutputAndOverGate) {
+    using namespace ttml;
+    const std::vector<uint32_t> shape = {1U, 1U, 64U, 96U};
+    const Constants c;
+    const auto in = make_inputs(shape, 101U);
+
+    const auto preallocated = zeros_on_device(shape);
+    const auto h = metal::swigluoai_elemwise_fw(in.gate, in.up, c.alpha, c.limit, preallocated);
+    EXPECT_EQ(h.buffer()->address(), preallocated.buffer()->address());
+    expect_forward(preallocated, in, "preallocated output");
+
+    const auto h_over_gate = metal::swigluoai_elemwise_fw(in.gate, in.up, c.alpha, c.limit, in.gate);
+    EXPECT_EQ(h_over_gate.buffer()->address(), in.gate.buffer()->address());
+    expect_forward(in.gate, in, "over gate");
+    expect_unchanged(in.up, in.up_stored, "up");
+}
+
+// How the expert op calls it: the gate gradient replaces gate.
+TEST_F(SwigluOaiOpTest, Backward_WritesTheGateGradientOverGate) {
+    using namespace ttml;
+    const auto in = make_inputs({1U, 1U, 64U, 96U}, 111U);
+    const auto grads = metal::swiglu_elemwise_bw(in.gate, in.up, in.dh, in.gate, std::nullopt, swigluoai());
+    EXPECT_EQ(grads.dL_dlinear1.buffer()->address(), in.gate.buffer()->address());
+    expect_backward(grads, in, "over gate");
+    expect_unchanged(in.up, in.up_stored, "up");
+    expect_unchanged(in.dh, in.dh_stored, "dL/dh");
+}
+
+// ============================================================================
+// Section 4: validation
+// ============================================================================
+
+TEST_F(SwigluOaiOpTest, ForwardRejectsAnUpOfAnotherShape) {
+    const auto gate = zeros_on_device({1U, 1U, 32U, 64U});
+    const auto up = zeros_on_device({1U, 1U, 32U, 32U});
+    EXPECT_THAT(
+        [&] { (void)ttml::metal::swigluoai_elemwise_fw(gate, up, 1.702F, 7.0F); },
+        ThrowsMessage<std::runtime_error>(HasSubstr("up shape")));
+}
+
+TEST_F(SwigluOaiOpTest, RejectsConstantsThatAreNotPositive) {
+    const auto tensor = zeros_on_device({1U, 1U, 32U, 32U});
+    EXPECT_THAT(
+        [&] { (void)ttml::metal::swigluoai_elemwise_fw(tensor, tensor, 0.0F, 7.0F); },
+        ThrowsMessage<std::runtime_error>(HasSubstr("alpha must be positive")));
+    EXPECT_THAT(
+        [&] { (void)ttml::metal::swigluoai_elemwise_fw(tensor, tensor, 1.702F, -1.0F); },
+        ThrowsMessage<std::runtime_error>(HasSubstr("limit must be positive")));
+    EXPECT_THAT(
+        [&] {
+            (void)ttml::metal::swiglu_elemwise_bw(
+                tensor, tensor, tensor, std::nullopt, std::nullopt, swigluoai({.alpha = 0.0F}));
+        },
+        ThrowsMessage<std::runtime_error>(HasSubstr("alpha must be positive")));
+    EXPECT_THAT(
+        [&] {
+            (void)ttml::metal::swiglu_elemwise_bw(
+                tensor, tensor, tensor, std::nullopt, std::nullopt, swigluoai({.limit = kFloatInf}));
+        },
+        ThrowsMessage<std::runtime_error>(HasSubstr("limit must be positive")));
+}

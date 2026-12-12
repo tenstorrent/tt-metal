@@ -4,6 +4,8 @@
 
 #include "swiglu_elemwise_bw_device_operation.hpp"
 
+#include <cmath>
+
 #include "metal/common/tensor_validation.hpp"
 #include "swiglu_elemwise_bw_program_factory.hpp"
 #include "ttnn/device_operation.hpp"
@@ -12,6 +14,17 @@ namespace ttml::metal::ops::swiglu_elemwise_bw::device {
 
 void SwigluElemwiseBwDeviceOperation::validate_on_program_cache_miss(
     const operation_attributes_t& args, const tensor_args_t& tensor_args) {
+    if (args.activation == GluActivationKind::SwigluOai) {
+        TT_FATAL(
+            std::isfinite(args.alpha) && args.alpha > 0.0F,
+            "SwigluElemwiseBw: alpha must be positive. Got: {}",
+            args.alpha);
+        TT_FATAL(
+            std::isfinite(args.limit) && args.limit > 0.0F,
+            "SwigluElemwiseBw: limit must be positive. Got: {}",
+            args.limit);
+    }
+
     check_device_tensor(tensor_args.linear1, "SwigluElemwiseBw", "linear1");
     check_device_tensor(tensor_args.gate, "SwigluElemwiseBw", "gate");
     check_device_tensor(tensor_args.dL_dprod, "SwigluElemwiseBw", "dL_dprod");
@@ -127,7 +140,8 @@ ttml_swiglu_elemwise_bw(
     const ttnn::Tensor& gate,
     const ttnn::Tensor& dL_dprod,
     const std::optional<ttnn::Tensor>& preallocated_dL_dlinear1,
-    const std::optional<ttnn::Tensor>& preallocated_dL_dgate) {
+    const std::optional<ttnn::Tensor>& preallocated_dL_dgate,
+    const ttml::metal::GluActivation& activation) {
     using Op = ttml::metal::ops::swiglu_elemwise_bw::device::SwigluElemwiseBwDeviceOperation;
 
     const auto tensor_args = Op::tensor_args_t{
@@ -138,7 +152,12 @@ ttml_swiglu_elemwise_bw(
         .preallocated_dL_dgate = preallocated_dL_dgate,
     };
 
-    return ttnn::device_operation::launch<Op>(Op::operation_attributes_t{}, tensor_args);
+    // SiLU reads neither constant: its attributes stay at the defaults, so it keeps one program.
+    const auto attributes =
+        activation.kind == ttml::metal::GluActivationKind::SwigluOai
+            ? Op::operation_attributes_t{.activation = activation.kind, .alpha = activation.alpha, .limit = activation.limit}
+            : Op::operation_attributes_t{};
+    return ttnn::device_operation::launch<Op>(attributes, tensor_args);
 }
 
 }  // namespace ttnn::prim
