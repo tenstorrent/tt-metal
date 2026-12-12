@@ -1,0 +1,92 @@
+{
+ "name": "line_reduction_v1_f264b95c_bf16_d16_g8_full",
+ "pattern": "eltwise",
+ "seed": 31,
+ "cores": 8,
+ "inputs": [
+  {
+   "shape": [
+    1,
+    1,
+    16384,
+    2560
+   ],
+   "dtype": "bfloat16",
+   "dist": "activation",
+   "special": {
+    "fraction": 0.004,
+    "values": [
+     "zero",
+     "-zero",
+     "denorm"
+    ]
+   },
+   "block": 8
+  },
+  {
+   "shape": [
+    1,
+    1,
+    16384,
+    2560
+   ],
+   "dtype": "bfloat16",
+   "dist": "activation",
+   "special": {
+    "fraction": 0.004,
+    "values": [
+     "zero",
+     "-zero",
+     "denorm"
+    ]
+   }
+  }
+ ],
+ "output": {
+  "dtype": "bfloat16"
+ },
+ "common": {
+  "math_fidelity": "HiFi4",
+  "fp32_dest_acc_en": false,
+  "compile_args": [
+   0,
+   1,
+   16,
+   8,
+   1,
+   1,
+   80,
+   0
+  ]
+ },
+ "a": {
+  "kernel": "ttnn/cpp/ttnn/operations/experimental/ccl/reduce_scatter_minimal_async/device/kernels/line_reduction.cpp",
+  "compute_rt": [
+   1,
+   0,
+   "num_tiles",
+   0,
+   1
+  ]
+ },
+ "b": {
+  "kernel": "tt_metal/tt-llk/llk2/kernels/line_reduction.cpp",
+  "compute_rt": [
+   1,
+   0,
+   "num_tiles",
+   0,
+   1
+  ],
+  "named_compile_args": {
+   "in_format": 5,
+   "out_format": 5
+  },
+  "defines": {
+   "LLK2_DEST_FP32": "0",
+   "LLK2_MATH_FIDELITY": "4"
+  }
+ },
+ "golden": "x0 + x1",
+ "tolerance_class": "eltwise_fpu"
+}
