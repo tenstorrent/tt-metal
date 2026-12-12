@@ -13,6 +13,9 @@
 #include <tt-metalium/workload/legacy/host_api.hpp>
 #include <tt-metalium/observability/profiler/device_profiler.hpp>
 #include <tt-metalium/workload/legacy/tensor_accessor_args.hpp>
+#include <tt-metalium/memory/tensor/mesh_tensor.hpp>
+#include <tt-metalium/workload/run_args/program_run_args.hpp>
+#include <tt-metalium/workload/specification/program_spec.hpp>
 #include <algorithm>
 
 namespace tt::tt_metal {
@@ -104,7 +107,10 @@ static bool is_write_pattern(NocPattern p) {
 
 static const std::string KERNELS_DIR = "tests/tt_metal/tt_metal/data_movement/noc_estimator_tests/kernels/";
 
-static vector<uint32_t> make_writer_compile_args(
+// Named compile-time args, in the legacy kernels' positional order.
+using KernelArgs = vector<pair<string, uint32_t>>;
+
+static KernelArgs make_writer_compile_args(
     const NocEstimatorConfig& cfg,
     uint32_t src_addr,
     uint32_t dst_addr,
@@ -117,50 +123,95 @@ static vector<uint32_t> make_writer_compile_args(
     uint32_t mcast_ex = 0,
     uint32_t mcast_ey = 0) {
     return {
-        src_addr,                   // 0
-        dst_addr,                   // 1
-        cfg.num_of_transactions,    // 2
-        bytes_per_txn,              // 3
-        cfg.test_id,                // 4
-        writer_mode,                // 5
-        num_subs,                   // 6
-        (uint32_t)cfg.stateful,     // 7
-        cfg.num_virtual_channels,   // 8
-        (uint32_t)cfg.loopback,     // 9
-        mcast_sx,                   // 10
-        mcast_sy,                   // 11
-        mcast_ex,                   // 12
-        mcast_ey,                   // 13
-        packed_dest,                // 14
-        (uint32_t)cfg.memory_type,  // 15
-        (uint32_t)cfg.mechanism,    // 16
-        (uint32_t)cfg.pattern,      // 17
-        (uint32_t)cfg.same_axis,    // 18
-        (uint32_t)cfg.loopback,     // 19
+        {"src_addr", src_addr},                              // 0
+        {"dst_addr", dst_addr},                              // 1
+        {"num_of_transactions", cfg.num_of_transactions},    // 2
+        {"bytes_per_transaction", bytes_per_txn},            // 3
+        {"test_id", cfg.test_id},                            // 4
+        {"mode", writer_mode},                               // 5
+        {"num_subordinates", num_subs},                      // 6
+        {"stateful", (uint32_t)cfg.stateful},                // 7
+        {"num_virtual_channels", cfg.num_virtual_channels},  // 8
+        {"loopback", (uint32_t)cfg.loopback},                // 9
+        {"mcast_start_x", mcast_sx},                         // 10
+        {"mcast_start_y", mcast_sy},                         // 11
+        {"mcast_end_x", mcast_ex},                           // 12
+        {"mcast_end_y", mcast_ey},                           // 13
+        {"packed_dest_coord", packed_dest},                  // 14
+        {"memory_type", (uint32_t)cfg.memory_type},          // 15
+        {"mechanism", (uint32_t)cfg.mechanism},              // 16
+        {"pattern", (uint32_t)cfg.pattern},                  // 17
+        {"same_axis", (uint32_t)cfg.same_axis},              // 18
+        {"loopback_meta", (uint32_t)cfg.loopback},           // 19
     };
 }
 
-static vector<uint32_t> make_reader_compile_args(
+static KernelArgs make_reader_compile_args(
     const NocEstimatorConfig& cfg,
     uint32_t local_addr,
     uint32_t bytes_per_txn,
     uint32_t reader_mode,
     uint32_t num_subs) {
     return {
-        local_addr,                 // 0
-        cfg.num_of_transactions,    // 1
-        bytes_per_txn,              // 2
-        cfg.test_id,                // 3
-        reader_mode,                // 4
-        num_subs,                   // 5
-        (uint32_t)cfg.stateful,     // 6
-        cfg.num_virtual_channels,   // 7
-        (uint32_t)cfg.memory_type,  // 8
-        (uint32_t)cfg.mechanism,    // 9
-        (uint32_t)cfg.pattern,      // 10
-        (uint32_t)cfg.same_axis,    // 11
-        (uint32_t)cfg.loopback,     // 12
+        {"local_addr", local_addr},                          // 0
+        {"num_of_transactions", cfg.num_of_transactions},    // 1
+        {"bytes_per_transaction", bytes_per_txn},            // 2
+        {"test_id", cfg.test_id},                            // 3
+        {"mode", reader_mode},                               // 4
+        {"num_subordinates", num_subs},                      // 5
+        {"stateful", (uint32_t)cfg.stateful},                // 6
+        {"num_virtual_channels", cfg.num_virtual_channels},  // 7
+        {"memory_type", (uint32_t)cfg.memory_type},          // 8
+        {"mechanism", (uint32_t)cfg.mechanism},              // 9
+        {"pattern", (uint32_t)cfg.pattern},                  // 10
+        {"same_axis", (uint32_t)cfg.same_axis},              // 11
+        {"loopback_meta", (uint32_t)cfg.loopback},           // 12
     };
+}
+
+// A program that runs `kernel` ("writer" or "reader") on `cores`, with the same runtime args on every core. Quasar has
+// no legacy kernels: there it runs the kernel's Metal 2.0 version, <kernel>_2_0.cpp, with the compile-time args named
+// and the runtime args as the common runtime array sub_coords.
+static Program create_l1_program(
+    distributed::MeshDevice& mesh_device,
+    const string& kernel,
+    const CoreRangeSet& cores,
+    DataMovementConfig config,
+    const KernelArgs& compile_args,
+    const vector<uint32_t>& runtime_args = {}) {
+    if (mesh_device.arch() == ARCH::QUASAR) {
+        // An array can't be empty; the kernels read sub_coords only in the modes that have runtime args.
+        const vector<uint32_t> sub_coords = runtime_args.empty() ? vector<uint32_t>{0} : runtime_args;
+        KernelSpec spec{
+            .unique_id = KernelSpecName{kernel},
+            .source = KERNELS_DIR + kernel + "_2_0.cpp",
+            .runtime_arg_schema = {.common_runtime_array_args = {{"sub_coords", (uint32_t)sub_coords.size()}}},
+            .hw_config = DataMovementHardwareConfig{},
+        };
+        for (const auto& [name, value] : compile_args) {
+            spec.compile_time_args.insert({name, value});
+        }
+        Program program(
+            mesh_device,
+            ProgramSpec{
+                .name = "noc_estimator",
+                .kernels = {spec},
+                .work_units = {{.name = kernel, .kernels = {spec.unique_id}, .target_nodes = cores}}});
+        program.set_program_run_args(
+            {.kernel_run_args = {
+                 {.kernel = spec.unique_id, .common_runtime_array_arg_values = {{"sub_coords", sub_coords}}}}});
+        return program;
+    }
+
+    Program program = CreateProgram(mesh_device);
+    for (const auto& [name, value] : compile_args) {
+        config.compile_args.push_back(value);
+    }
+    auto kernel_id = CreateKernel(program, KERNELS_DIR + kernel + ".cpp", cores, config);
+    if (!runtime_args.empty()) {
+        SetRuntimeArgs(program, kernel_id, cores, runtime_args);
+    }
+    return program;
 }
 
 static void execute_program(distributed::MeshDevice& mesh_device, Program program) {
@@ -184,7 +235,7 @@ static vector<uint32_t> make_test_data(size_t bytes) {
 
 // Handles ONE_TO_ONE (write) and ONE_FROM_ONE (read)
 static bool run_single_core(distributed::MeshDevice& mesh_device, const NocEstimatorConfig& cfg) {
-    Program program = CreateProgram(mesh_device);
+    Program program;
 
     const size_t bytes_per_txn = cfg.pages_per_transaction * cfg.bytes_per_page;
 
@@ -210,27 +261,25 @@ static bool run_single_core(distributed::MeshDevice& mesh_device, const NocEstim
 
     bool is_write = is_write_pattern(cfg.pattern);
 
+    CoreRangeSet master_set({CoreRange(master_coord)});
     if (is_write) {
         auto compile_args = make_writer_compile_args(
             cfg, l1_base, l1_base, (uint32_t)bytes_per_txn, WRITER_MODE_UNICAST_SINGLE, 0, packed_sub);
-        CreateKernel(
-            program,
-            KERNELS_DIR + "writer.cpp",
-            master_coord,
-            DataMovementConfig{
-                .processor = DataMovementProcessor::RISCV_0, .noc = cfg.noc_id, .compile_args = compile_args});
+        program = create_l1_program(
+            mesh_device,
+            "writer",
+            master_set,
+            DataMovementConfig{.processor = DataMovementProcessor::RISCV_0, .noc = cfg.noc_id},
+            compile_args);
     } else {
         auto compile_args = make_reader_compile_args(cfg, l1_base, (uint32_t)bytes_per_txn, READER_MODE_SINGLE, 0);
-        CoreRangeSet master_set({CoreRange(master_coord)});
-        auto kernel = CreateKernel(
-            program,
-            KERNELS_DIR + "reader.cpp",
+        program = create_l1_program(
+            mesh_device,
+            "reader",
             master_set,
-            DataMovementConfig{
-                .processor = DataMovementProcessor::RISCV_1,
-                .noc = NOC::RISCV_1_default,
-                .compile_args = compile_args});
-        SetRuntimeArgs(program, kernel, master_set, {phys_sub.x, phys_sub.y});
+            DataMovementConfig{.processor = DataMovementProcessor::RISCV_1, .noc = NOC::RISCV_1_default},
+            compile_args,
+            {phys_sub.x, phys_sub.y});
     }
 
     log_info(LogTest, "Running Test ID: {}, Run ID: {}", cfg.test_id, unit_tests::dm::runtime_host_id);
@@ -264,7 +313,7 @@ static bool run_single_core(distributed::MeshDevice& mesh_device, const NocEstim
 
 // Handles ONE_TO_ALL (write, unicast/multicast) and ONE_FROM_ALL (read)
 static bool run_one_to_many(distributed::MeshDevice& mesh_device, const NocEstimatorConfig& cfg) {
-    Program program = CreateProgram(mesh_device);
+    Program program;
 
     const size_t bytes_per_txn = cfg.pages_per_transaction * cfg.bytes_per_page;
     bool is_write = is_write_pattern(cfg.pattern);
@@ -330,52 +379,48 @@ static bool run_one_to_many(distributed::MeshDevice& mesh_device, const NocEstim
                 sub_phys_end.x,
                 sub_phys_end.y);
 
-            CreateKernel(
-                program,
-                KERNELS_DIR + "writer.cpp",
+            program = create_l1_program(
+                mesh_device,
+                "writer",
                 mst_set,
-                DataMovementConfig{
-                    .processor = DataMovementProcessor::RISCV_0, .noc = cfg.noc_id, .compile_args = compile_args});
+                DataMovementConfig{.processor = DataMovementProcessor::RISCV_0, .noc = cfg.noc_id},
+                compile_args);
         } else {
             // Unicast multi: pack subordinate physical coordinates as runtime args
             writer_mode = WRITER_MODE_UNICAST_MULTI;
             auto compile_args =
                 make_writer_compile_args(cfg, mst_l1_addr, sub_l1_addr, (uint32_t)bytes_per_txn, writer_mode, num_subs);
 
-            auto kernel = CreateKernel(
-                program,
-                KERNELS_DIR + "writer.cpp",
-                mst_set,
-                DataMovementConfig{
-                    .processor = DataMovementProcessor::RISCV_0, .noc = cfg.noc_id, .compile_args = compile_args});
-
             vector<uint32_t> rt_args;
             for (auto& core : sub_core_list) {
                 CoreCoord phys = mesh_device.worker_core_from_logical_core(core);
                 rt_args.push_back((phys.x << 16) | (phys.y & 0xFFFF));
             }
-            SetRuntimeArgs(program, kernel, mst_set, rt_args);
+            program = create_l1_program(
+                mesh_device,
+                "writer",
+                mst_set,
+                DataMovementConfig{.processor = DataMovementProcessor::RISCV_0, .noc = cfg.noc_id},
+                compile_args,
+                rt_args);
         }
     } else {
         // ONE_FROM_ALL: read from all subordinates
         auto compile_args =
             make_reader_compile_args(cfg, mst_l1.base_address, (uint32_t)bytes_per_txn, READER_MODE_MULTI, num_subs);
-        auto kernel = CreateKernel(
-            program,
-            KERNELS_DIR + "reader.cpp",
-            mst_set,
-            DataMovementConfig{
-                .processor = DataMovementProcessor::RISCV_1,
-                .noc = NOC::RISCV_1_default,
-                .compile_args = compile_args});
-
         vector<uint32_t> rt_args;
         for (auto& core : sub_core_list) {
             CoreCoord phys = mesh_device.worker_core_from_logical_core(core);
             rt_args.push_back(phys.x);
             rt_args.push_back(phys.y);
         }
-        SetRuntimeArgs(program, kernel, mst_set, rt_args);
+        program = create_l1_program(
+            mesh_device,
+            "reader",
+            mst_set,
+            DataMovementConfig{.processor = DataMovementProcessor::RISCV_1, .noc = NOC::RISCV_1_default},
+            compile_args,
+            rt_args);
     }
 
     log_info(LogTest, "Running Test ID: {}, Run ID: {}", cfg.test_id, unit_tests::dm::runtime_host_id);
@@ -417,7 +462,7 @@ static bool run_one_to_many(distributed::MeshDevice& mesh_device, const NocEstim
 
 // Handles ALL_TO_ALL (write) and ALL_FROM_ALL (read)
 static bool run_all_pattern(distributed::MeshDevice& mesh_device, const NocEstimatorConfig& cfg) {
-    Program program = CreateProgram(mesh_device);
+    Program program;
 
     const size_t bytes_per_txn = cfg.pages_per_transaction * cfg.bytes_per_page;
     bool is_write = is_write_pattern(cfg.pattern);
@@ -459,25 +504,23 @@ static bool run_all_pattern(distributed::MeshDevice& mesh_device, const NocEstim
     if (is_write) {
         auto compile_args = make_writer_compile_args(
             cfg, mst_l1_addr, sub_l1_addr, (uint32_t)bytes_per_txn, WRITER_MODE_UNICAST_MULTI, num_subs);
-        auto kernel = CreateKernel(
-            program,
-            KERNELS_DIR + "writer.cpp",
+        program = create_l1_program(
+            mesh_device,
+            "writer",
             mst_set,
-            DataMovementConfig{
-                .processor = DataMovementProcessor::RISCV_0, .noc = cfg.noc_id, .compile_args = compile_args});
-        SetRuntimeArgs(program, kernel, mst_set, sub_worker_coords);
+            DataMovementConfig{.processor = DataMovementProcessor::RISCV_0, .noc = cfg.noc_id},
+            compile_args,
+            sub_worker_coords);
     } else {
         auto compile_args =
             make_reader_compile_args(cfg, mst_l1_addr, (uint32_t)bytes_per_txn, READER_MODE_MULTI, num_subs);
-        auto kernel = CreateKernel(
-            program,
-            KERNELS_DIR + "reader.cpp",
+        program = create_l1_program(
+            mesh_device,
+            "reader",
             mst_set,
-            DataMovementConfig{
-                .processor = DataMovementProcessor::RISCV_1,
-                .noc = NOC::RISCV_1_default,
-                .compile_args = compile_args});
-        SetRuntimeArgs(program, kernel, mst_set, sub_worker_coords);
+            DataMovementConfig{.processor = DataMovementProcessor::RISCV_1, .noc = NOC::RISCV_1_default},
+            compile_args,
+            sub_worker_coords);
     }
 
     log_info(LogTest, "Running Test ID: {}, Run ID: {}", cfg.test_id, unit_tests::dm::runtime_host_id);
@@ -529,8 +572,6 @@ static bool run_all_pattern(distributed::MeshDevice& mesh_device, const NocEstim
 // All masters in the row/column multicast to the same rectangle (the row/column).
 // Masters and subordinates overlap; loopback should be true (INCLUDE_SRC).
 static bool run_many_to_many_multicast(distributed::MeshDevice& mesh_device, const NocEstimatorConfig& cfg) {
-    Program program = CreateProgram(mesh_device);
-
     const size_t bytes_per_txn = cfg.pages_per_transaction * cfg.bytes_per_page;
 
     // Master grid
@@ -575,12 +616,12 @@ static bool run_many_to_many_multicast(distributed::MeshDevice& mesh_device, con
         sub_phys_end.x,
         sub_phys_end.y);
 
-    CreateKernel(
-        program,
-        KERNELS_DIR + "writer.cpp",
+    Program program = create_l1_program(
+        mesh_device,
+        "writer",
         mst_set,
-        DataMovementConfig{
-            .processor = DataMovementProcessor::RISCV_0, .noc = cfg.noc_id, .compile_args = compile_args});
+        DataMovementConfig{.processor = DataMovementProcessor::RISCV_0, .noc = cfg.noc_id},
+        compile_args);
 
     log_info(LogTest, "Running Test ID: {}, Run ID: {}", cfg.test_id, unit_tests::dm::runtime_host_id);
     program.set_runtime_id(unit_tests::dm::runtime_host_id++);
@@ -620,8 +661,6 @@ static bool run_dram_accessor(
     const vector<CoreCoord>& cores,
     const vector<uint32_t>& bank_assignments,
     DramDirection direction) {
-    Program program = CreateProgram(mesh_device);
-
     const size_t bytes_per_txn = cfg.pages_per_transaction * cfg.bytes_per_page;
     uint32_t num_dram_banks = (uint32_t)mesh_device.num_dram_channels();
     uint32_t num_cores = (uint32_t)cores.size();
@@ -629,10 +668,26 @@ static bool run_dram_accessor(
     uint32_t num_pages = num_dram_banks;
 
     auto& cq = mesh_device.mesh_command_queue(0);
-    auto dram_buffer = distributed::MeshBuffer::create(
-        distributed::ReplicatedBufferConfig{.size = (size_t)num_pages * bytes_per_txn},
-        {.page_size = (uint32_t)bytes_per_txn, .buffer_type = BufferType::DRAM},
-        &mesh_device);
+    const distributed::ReplicatedBufferConfig buffer_config{.size = (size_t)num_pages * bytes_per_txn};
+    const distributed::DeviceLocalBufferConfig local_config{
+        .page_size = (uint32_t)bytes_per_txn, .buffer_type = BufferType::DRAM};
+    // A Metal 2.0 kernel reaches the buffer through a tensor binding, so on Quasar the buffer is allocated as a
+    // MeshTensor (one page per row) and dram_buffer is a view of it.
+    const bool quasar = mesh_device.arch() == ARCH::QUASAR;
+    std::optional<MeshTensor> dram_tensor;
+    if (quasar) {
+        dram_tensor = MeshTensor::allocate_on_device(
+            mesh_device,
+            TensorSpec(
+                Shape{num_pages, (uint32_t)bytes_per_txn / (uint32_t)sizeof(uint32_t)},
+                TensorLayout(
+                    DataType::UINT32,
+                    PageConfig(Layout::ROW_MAJOR),
+                    MemoryConfig{TensorMemoryLayout::INTERLEAVED, BufferType::DRAM})));
+    }
+    auto dram_buffer = quasar ? distributed::MeshBuffer::create(
+                                    buffer_config, local_config, &mesh_device, dram_tensor->mesh_buffer().address())
+                              : distributed::MeshBuffer::create(buffer_config, local_config, &mesh_device);
 
     std::set<CoreRange> core_ranges;
     for (const auto& c : cores) {
@@ -643,48 +698,115 @@ static bool run_dram_accessor(
     L1AddressInfo l1_info = unit_tests::dm::get_l1_address_and_size(mesh_device, cores[0]);
     uint32_t l1_addr = l1_info.base_address;
 
-    uint32_t barrier_sem_id = CreateSemaphore(program, core_set, 0);
-
     CoreCoord coordinator_phys = mesh_device.worker_core_from_logical_core(cores[0]);
-    uint32_t local_scratch_addr = l1_addr + (uint32_t)bytes_per_txn;
 
     uint32_t mem_type = (uint32_t)cfg.memory_type;
     uint32_t mech = (uint32_t)NocMechanism::UNICAST;
 
     bool is_read = (direction == DramDirection::READ);
-    string kernel_file = is_read ? "dram_reader.cpp" : "dram_writer.cpp";
-    auto processor = is_read ? DataMovementProcessor::RISCV_1 : DataMovementProcessor::RISCV_0;
 
-    vector<uint32_t> compile_args = {
-        cfg.num_of_transactions,  // 0
-        (uint32_t)bytes_per_txn,  // 1
-        cfg.test_id,              // 2
-        0,                        // 3 (sem_id unused)
-        mem_type,                 // 4
-        mech,                     // 5
-        (uint32_t)cfg.pattern,    // 6
-        num_pages,                // 7
-    };
-    TensorAccessorArgs(dram_buffer).append_to(compile_args);
+    Program program;
+    if (quasar) {
+        // Quasar has no legacy kernels: the kernel's Metal 2.0 version, with named args, the buffer as the tensor
+        // binding `dram`, and the barrier on bound semaphores. The cores fill their bounding box, which the barrier's
+        // done signal is multicast to.
+        const CoreRange grid = core_set.bounding_box();
+        const CoreCoord grid_start = mesh_device.worker_core_from_logical_core(grid.start_coord);
+        const CoreCoord grid_end = mesh_device.worker_core_from_logical_core(grid.end_coord);
+        const TensorParamName dram_param{"dram"};
+        KernelSpec kernel_spec{
+            .unique_id = KernelSpecName{is_read ? "dram_reader" : "dram_writer"},
+            .source = KERNELS_DIR + (is_read ? "dram_reader_2_0.cpp" : "dram_writer_2_0.cpp"),
+            .tensor_bindings = {{.tensor_parameter_name = dram_param, .accessor_name = "dram"}},
+            .compile_time_args =
+                {{"num_of_transactions", cfg.num_of_transactions},
+                 {"page_size_bytes", (uint32_t)bytes_per_txn},
+                 {"test_id", cfg.test_id},
+                 {"memory_type", mem_type},
+                 {"mechanism", mech},
+                 {"pattern", (uint32_t)cfg.pattern},
+                 {"num_pages", num_pages}},
+            .runtime_arg_schema =
+                {.runtime_arg_names = {"start_page"},
+                 .common_runtime_arg_names =
+                     {"l1_addr",
+                      "barrier_coord_x",
+                      "barrier_coord_y",
+                      "num_cores",
+                      "grid_start_x",
+                      "grid_start_y",
+                      "grid_end_x",
+                      "grid_end_y"}},
+            .hw_config = DataMovementHardwareConfig{},
+        };
+        ProgramSpec spec{
+            .name = "noc_estimator_dram",
+            .tensor_parameters = {{.unique_id = dram_param, .spec = dram_tensor->tensor_spec()}}};
+        for (const std::string semaphore : {"barrier", "barrier_done"}) {
+            const SemaphoreSpecName name{semaphore};
+            spec.semaphores.push_back({.unique_id = name, .target_nodes = core_set});
+            kernel_spec.semaphore_bindings.push_back({.semaphore_spec_name = name, .accessor_name = semaphore});
+        }
+        spec.work_units = {{.name = "cores", .kernels = {kernel_spec.unique_id}, .target_nodes = core_set}};
+        spec.kernels = {kernel_spec};
 
-    auto kernel = CreateKernel(
-        program,
-        KERNELS_DIR + kernel_file,
-        core_set,
-        DataMovementConfig{.processor = processor, .noc = cfg.noc_id, .compile_args = compile_args});
+        ProgramRunArgs::KernelRunArgs kernel_run_args{
+            .kernel = kernel_spec.unique_id,
+            .common_runtime_arg_values = {
+                {"l1_addr", l1_addr},
+                {"barrier_coord_x", (uint32_t)coordinator_phys.x},
+                {"barrier_coord_y", (uint32_t)coordinator_phys.y},
+                {"num_cores", num_cores},
+                {"grid_start_x", (uint32_t)grid_start.x},
+                {"grid_start_y", (uint32_t)grid_start.y},
+                {"grid_end_x", (uint32_t)grid_end.x},
+                {"grid_end_y", (uint32_t)grid_end.y}}};
+        for (size_t i = 0; i < cores.size(); i++) {
+            AddRuntimeArgsForNode(kernel_run_args.runtime_arg_values, cores[i], {{"start_page", bank_assignments[i]}});
+        }
+        program = Program(mesh_device, spec);
+        ProgramRunArgs run_args{.kernel_run_args = {kernel_run_args}};
+        run_args.tensor_args.insert({dram_param, ProgramRunArgs::TensorArgument{*dram_tensor}});
+        program.set_program_run_args(run_args);
+    } else {
+        program = CreateProgram(mesh_device);
+        uint32_t barrier_sem_id = CreateSemaphore(program, core_set, 0);
+        uint32_t local_scratch_addr = l1_addr + (uint32_t)bytes_per_txn;
 
-    for (size_t i = 0; i < cores.size(); i++) {
-        uint32_t start_page = bank_assignments[i];
-        vector<uint32_t> rt_args = {
-            dram_buffer->address(),
-            l1_addr,
-            start_page,
-            barrier_sem_id,
-            coordinator_phys.x,
-            coordinator_phys.y,
-            num_cores,
-            local_scratch_addr};
-        SetRuntimeArgs(program, kernel, cores[i], rt_args);
+        string kernel_file = is_read ? "dram_reader.cpp" : "dram_writer.cpp";
+        auto processor = is_read ? DataMovementProcessor::RISCV_1 : DataMovementProcessor::RISCV_0;
+
+        vector<uint32_t> compile_args = {
+            cfg.num_of_transactions,  // 0
+            (uint32_t)bytes_per_txn,  // 1
+            cfg.test_id,              // 2
+            0,                        // 3 (sem_id unused)
+            mem_type,                 // 4
+            mech,                     // 5
+            (uint32_t)cfg.pattern,    // 6
+            num_pages,                // 7
+        };
+        TensorAccessorArgs(dram_buffer).append_to(compile_args);
+
+        auto kernel = CreateKernel(
+            program,
+            KERNELS_DIR + kernel_file,
+            core_set,
+            DataMovementConfig{.processor = processor, .noc = cfg.noc_id, .compile_args = compile_args});
+
+        for (size_t i = 0; i < cores.size(); i++) {
+            uint32_t start_page = bank_assignments[i];
+            vector<uint32_t> rt_args = {
+                dram_buffer->address(),
+                l1_addr,
+                start_page,
+                barrier_sem_id,
+                coordinator_phys.x,
+                coordinator_phys.y,
+                num_cores,
+                local_scratch_addr};
+            SetRuntimeArgs(program, kernel, cores[i], rt_args);
+        }
     }
 
     log_info(LogTest, "Running Test ID: {}, Run ID: {}", cfg.test_id, unit_tests::dm::runtime_host_id);
@@ -980,7 +1102,7 @@ static void sweep_all_from_all(distributed::MeshDevice& mesh_device, uint32_t te
 // ============ DRAM ACCESSOR SWEEP FUNCTIONS ============
 
 // Helper: run a DRAM accessor sweep with the given cores, bank assignments, and direction.
-// Sweeps both NOC_0 and NOC_1 for each configuration.
+// Sweeps each of the device's NOCs (NOC_0 and NOC_1; Quasar has one) for each configuration.
 static void dram_accessor_sweep(
     distributed::MeshDevice& mesh_device,
     uint32_t test_id,
@@ -994,7 +1116,8 @@ static void dram_accessor_sweep(
     uint32_t max_transactions = 256;
     uint32_t max_pages_per_txn = 256;
 
-    for (NOC noc : {NOC::NOC_0, NOC::NOC_1}) {
+    const uint32_t num_nocs = MetalContext::instance().hal().get_num_nocs();
+    for (uint32_t noc = 0; noc < num_nocs; noc++) {
         for (uint32_t num_txn = 1; num_txn <= max_transactions; num_txn *= 4) {
             for (uint32_t pages = 1; pages <= max_pages_per_txn; pages *= 2) {
                 if (pages * bytes_per_page >= max_bytes) {
@@ -1009,7 +1132,7 @@ static void dram_accessor_sweep(
                     .num_of_transactions = num_txn,
                     .pages_per_transaction = pages,
                     .bytes_per_page = bytes_per_page,
-                    .noc_id = noc,
+                    .noc_id = static_cast<NOC>(noc),
                 };
                 EXPECT_TRUE(run_dram_accessor(mesh_device, cfg, cores, bank_assignments, direction));
             }
