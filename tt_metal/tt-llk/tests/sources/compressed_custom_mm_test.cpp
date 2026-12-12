@@ -11,8 +11,10 @@
 #include "ckernel.h"
 #include "compressed_mm_perf_helpers.h"
 #include "counters.h"
+#include "experimental/llk_custom_mm_common.h"
 #include "llk_defs.h"
 #include "llk_memory_checks.h"
+#include "params.h"
 #include "perf.h"
 #include "profiler.h"
 
@@ -65,6 +67,11 @@ inline void initialize_perf_compressed_meta(const std::uint32_t meta_base, const
     (void)ct_dim;
 #endif
 }
+
+// CUSTOM_MM_LAYOUT picks where the output tiles sit in DEST (Default: 64 rows apart, Dense: 32), the same on the math
+// and pack threads. Compressed custom_mm has no SplitAcc layouts.
+static_assert(CUSTOM_MM_LAYOUT <= static_cast<std::uint8_t>(ckernel::CustomMmDestLayout::Compact), "CUSTOM_MM_LAYOUT is not a CustomMmDestLayout");
+constexpr auto dest_layout = static_cast<ckernel::CustomMmDestLayout>(CUSTOM_MM_LAYOUT);
 
 #ifdef LLK_TRISC_UNPACK
 
@@ -178,9 +185,7 @@ void run_kernel(RUNTIME_PARAMETERS params)
         _llk_math_hw_configure_<is_fp32_dest_acc_en>(formats.math, formats.math);
 
         // compressed_custom_mm is LoFi-only; init takes no MathFidelity template.
-        // The Dense layout brings the DEST tile-to-tile stride down from 64 rows to 32, matching the partial-tile packer
-        // below and the silicon-validated matmul_custom_compressed_test.cpp.
-        _llk_math_compressed_custom_mm_init_<false /* transpose */, CustomMmDestLayout::Dense, CUSTOM_MM_CLEAR_SRC>();
+        _llk_math_compressed_custom_mm_init_<false /* transpose */, dest_layout, CUSTOM_MM_CLEAR_SRC>();
         PROFILER_SYNC();
     }
     {
@@ -202,7 +207,7 @@ void run_kernel(RUNTIME_PARAMETERS params)
                 }
 
                 // The math primitive reads the same metadata buffer as the unpacker.
-                _llk_math_compressed_custom_mm_<CustomMmDestLayout::Dense>(
+                _llk_math_compressed_custom_mm_<dest_layout>(
                     buffer_C[0], // base_address_meta -- raw byte address, see the unpack-side note above
                     0 /* dst_index */,
                     KT_DIM,
@@ -244,15 +249,15 @@ void run_kernel(RUNTIME_PARAMETERS params)
     {
         START_PERF_MEASURE("INIT")
         // Partial-tile pack, copied from the silicon-validated matmul_custom_compressed_test.cpp:85-91. The output tile
-        // is [in0_face_r_dim, 32]: two faces of in0_face_r_dim x 16, each face still occupying a full 16-row DEST slot,
-        // and in the Dense layout the DEST tile-to-tile stride is 32 rows instead of 64 -- hence Wstride / 2. Without this
-        // the packer emits full 32x32 tiles, so only the top in0_face_r_dim rows of each face carry the result and the
-        // rest is whatever DEST held.
+        // is [in0_face_r_dim, 32]: two faces of in0_face_r_dim x 16, each face still occupying a full 16-row DEST slot.
+        // _llk_pack_custom_mm_init_ sets the DEST tile-to-tile stride to match dest_layout (32 rows Dense, 64 Default).
+        // Without the partial-face config the packer emits full 32x32 tiles, so only the top in0_face_r_dim rows of each
+        // face carry the result and the rest is whatever DEST held.
         _llk_pack_hw_configure_wrapper_<is_fp32_dest_acc_en, PackMode::Default>(
             formats.pack_src, formats.pack_dst, TILE_SIZE_PACK, in0_face_r_dim, TILE_C_DIM, num_faces, true /* partial_face */);
         _llk_pack_init_wrapper_<PackMode::Default, false /* zero_output */>(formats.pack_dst, in0_face_r_dim, TILE_C_DIM, num_faces);
         _llk_pack_dest_init_<DstSync::SyncHalf, is_fp32_dest_acc_en>();
-        _llk_pack_custom_mm_init_<CustomMmDestLayout::Dense>(formats.pack_src);
+        _llk_pack_custom_mm_init_<dest_layout>(formats.pack_src);
         PROFILER_SYNC();
     }
     {
@@ -281,7 +286,7 @@ void run_kernel(RUNTIME_PARAMETERS params)
         PROFILER_SYNC();
     }
 
-    _llk_pack_custom_mm_uninit_<CustomMmDestLayout::Dense>(formats.pack_src);
+    _llk_pack_custom_mm_uninit_<dest_layout>(formats.pack_src);
 }
 
 #endif
