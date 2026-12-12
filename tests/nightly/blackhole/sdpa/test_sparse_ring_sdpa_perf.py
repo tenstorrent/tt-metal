@@ -386,3 +386,111 @@ def test_balance_perf(bench, results_file, rows, structure, pooled):
         return balance_mask(case.geo, case.S, case.H, kind=structure, density=0.2, seed=rows, heavy_rows=n_heavy)
 
     time_mask(bench, results_file, rows, make, FAMILY_K_CHUNK, pooled, structure=f"balance_{structure}")
+
+
+# Each query block keeps the key blocks within WINDOW_TOKENS of it; with the global queries, the sequence's last
+# GLOBAL_TOKENS queries keep every key.
+LOCAL_ROWS = 16384
+LOCAL_HEADS, LOCAL_KV_HEADS = 8, 2
+WINDOW_TOKENS = 1024
+GLOBAL_TOKENS = 256
+# id: (block_size, GQA, kv_chains, k_chunk, with the global queries)
+LOCAL_VARIANTS = {
+    "mha_b64_chains_k256": (64, False, True, 256, True),
+    "mha_b64_k256": (64, False, False, 256, True),
+    "mha_b128_k256": (128, False, False, 256, True),
+    "gqa_b128_k256": (128, True, False, 256, True),
+    "gqa_b128_k128": (128, True, False, 128, True),
+    "window_mha_b64_chains_k256": (64, False, True, 256, False),
+    "window_mha_b64_k256": (64, False, False, 256, False),
+    "window_gqa_b64_k256": (64, True, False, 256, False),
+    "window_gqa_b128_k256": (128, True, False, 256, False),
+}
+
+
+class LocalBench:
+    def __init__(self, rt):
+        self.rt = rt
+        self.geo = {b: Geometry(LOCAL_ROWS, LOCAL_ROWS * MESH_CONFIG.sp_size, 256, block=b) for b in (64, 128)}
+        self.case = Case(rt, self.geo[128], heads_per_device=LOCAL_HEADS, kv_heads_per_device=LOCAL_KV_HEADS)
+        self.mha_case = Case(rt, self.geo[128], heads_per_device=LOCAL_HEADS)
+        self.ckc = ttnn.init_device_compute_kernel_config(
+            rt.mesh_device.arch(), math_fidelity=ttnn.MathFidelity.HiFi2, math_approx_mode=False, fp32_dest_acc_en=False
+        )
+        case, H, n = self.case, self.case.H, MESH_CONFIG.sp_size * LOCAL_ROWS
+        g = torch.Generator().manual_seed(0)
+        q = torch.randn(1, H, n, D, generator=g, dtype=torch.bfloat16)
+        k, v = (torch.randn(1, case.HKV, n, D, generator=g, dtype=torch.bfloat16) for _ in range(2))
+        self.q = case._upload(q, case.seq_dims)
+        self.kv_gqa = tuple(case._upload(x, case.seq_dims) for x in (k, v))
+        self.kv_mha = tuple(case._upload(x.repeat_interleave(case.group, dim=1), case.seq_dims) for x in (k, v))
+
+    def mask(self, block, glob):
+        """[S, H, nb_pad, S * nb_pad] window mask."""
+        geo, S, H = self.geo[block], MESH_CONFIG.sp_size, self.case.H
+        nb, nb_pad = geo.nb(), geo.nb_pad()
+        w = WINDOW_TOKENS // block
+        q_index = torch.arange(S)[:, None] * nb + torch.arange(nb)[None, :]  # [S, nb] global Q block
+        k_index = torch.arange(S * nb_pad)
+        k_index = (k_index // nb_pad) * nb + k_index % nb_pad
+        live_k = (torch.arange(S * nb_pad) % nb_pad) < nb  # padding blocks past each shard's nb
+        mask = torch.zeros(S, nb_pad, S * nb_pad, dtype=torch.int32)
+        mask[:, :nb] = ((q_index[:, :, None] - k_index[None, None, :]).abs() <= w).to(torch.int32) * live_k
+        if glob:
+            mask[S - 1, nb - GLOBAL_TOKENS // block : nb] = live_k.to(torch.int32)
+        return mask[:, None].expand(S, H, nb_pad, S * nb_pad).contiguous()
+
+    def call(self, variant):
+        rt, case = self.rt, self.case
+        block, gqa, kv_chains, k_chunk, glob = LOCAL_VARIANTS[variant]
+        k, v = self.kv_gqa if gqa else self.kv_mha
+        bufs = case if gqa else self.mha_case
+        t_mask = case._upload(self.mask(block, glob), case.dims(0, 1), dtype=ttnn.uint32, layout=ttnn.ROW_MAJOR_LAYOUT)
+        config = ttnn.SDPAProgramConfig(
+            compute_with_storage_grid_size=rt.sdpa_compute_grid,
+            q_chunk_size=block,
+            k_chunk_size=k_chunk,
+            exp_approx_mode=False,
+        )
+        fn = lambda: ttnn.transformer.sparse_ring_sdpa(  # noqa: E731
+            self.q,
+            k,
+            v,
+            t_mask,
+            persistent_output_buffer_k=bufs.buf_k,
+            persistent_output_buffer_v=bufs.buf_v,
+            logical_n=self.geo[block].logical_n,
+            program_config=config,
+            compute_kernel_config=self.ckc,
+            dim=2,
+            multi_device_global_semaphore=rt.ccl_semaphore_handles,
+            num_links=rt.num_links,
+            cluster_axis=rt.sp_axis,
+            mesh_device=rt.mesh_device,
+            topology=rt.topology,
+            subdevice_id=rt.worker_sub_device_id,
+            ccl_core_grid_offset=(rt.ccl_column, 0),
+            use_column_major_ccl=True,
+            block_size=block,
+            kv_chains=kv_chains,
+        )
+        return fn, [t_mask]
+
+
+@pytest.fixture(scope="module")
+def local_bench(runtime):
+    return LocalBench(runtime)
+
+
+@pytest.mark.parametrize("variant", list(LOCAL_VARIANTS))
+def test_local_window_perf(local_bench, results_file, variant):
+    fn, tensors = local_bench.call(variant)
+    try:
+        times = traced_ms(local_bench.rt.mesh_device, fn)
+    finally:
+        for t in tensors:
+            ttnn.deallocate(t)
+    op_ms = statistics.median(times)
+    logger.info(f"[local window {variant}] {op_ms:.3f} ms (all {' '.join(f'{t:.3f}' for t in times)})")
+    with open(results_file, "a") as f:
+        f.write(json.dumps({"shape": "local_window", "mode": variant, "op_ms": op_ms, "all_ms": times}) + "\n")

@@ -37,11 +37,12 @@ SLOW = pytest.mark.skipif(os.environ.get("CI") == "true", reason="production-siz
 TRACE_REGION_SIZE = 8 * 1024 * 1024
 # On CI (a shared job with a tight time budget) only these cases run, about 2 minutes on a Galaxy: one per feature
 # (dense equivalence, one local head, a short last shard, ragged shards, partial blocks, LoFi block float, block
-# counts, several passes, no block 0, frame masks, per-head masks, load balancing, argument checks). The rest run
-# locally.
+# counts, several passes, no block 0, frame masks, per-head masks, load balancing, many pieces, GQA with 128-token
+# blocks and no K/V chains, argument checks). The rest run locally.
 CI_SUBSET = {
     "test_keep_all_matches_dense[r1024k256]",
     "test_keep_all_matches_dense[r1024k256-one_head]",
+    "test_keep_all_matches_dense[r1024k256-one_head_no_chains]",
     "test_random_density[r1024k128short-0.2]",
     "test_ragged_shards[r1184k256-0.2]",
     "test_kept_partial_blocks[r1184ln_off-kept_only]",
@@ -53,6 +54,8 @@ CI_SUBSET = {
     "test_heads_differ",
     "test_balance[r1024k256-prefix-kept_only]",
     "test_balance_masks_per_call",
+    "test_many_pieces[r8192k64-no_chains]",
+    "test_gqa[r1184ln_off-4-128]",
 }
 
 
@@ -73,9 +76,10 @@ class Geometry:
     logical_n: int  # real tokens in the whole sequence
     k_chunk: int  # the sparse op's K / V piece size
     dense_chunks: tuple = (256, 512)  # the dense op's (q_chunk, k_chunk)
+    block: int = BLOCK  # block_size (and q chunk)
 
     def nb(self):
-        return -(-self.rows // BLOCK)
+        return -(-self.rows // self.block)
 
     def nb_pad(self):
         return _pad32(self.nb())
@@ -95,8 +99,8 @@ def _block_lengths(geo, S, counts=None):
     lens = torch.zeros(S, geo.nb_pad(), dtype=torch.int64)
     for s in range(S):
         for b in range(geo.nb()):
-            start = s * geo.rows + b * BLOCK
-            end = min(start + BLOCK, (s + 1) * geo.rows, geo.logical_n)
+            start = s * geo.rows + b * geo.block
+            end = min(start + geo.block, (s + 1) * geo.rows, geo.logical_n)
             lens[s, b] = max(0, end - start)
     if counts is not None:
         lens = torch.minimum(lens, counts.reshape(S, geo.nb_pad()).to(torch.int64))
@@ -108,8 +112,8 @@ def random_counts(geo, S, seed=0):
     (20 %), exactly 32 (5 %: trimmed to one tile, no key bias) or empty (5 %)."""
     g = torch.Generator().manual_seed(seed)
     u = torch.rand(S, geo.nb_pad(), generator=g)
-    ragged = torch.randint(1, BLOCK, (S, geo.nb_pad()), generator=g)
-    c = torch.where(u < 0.7, BLOCK, torch.where(u < 0.9, ragged, torch.where(u < 0.95, 32, 0)))
+    ragged = torch.randint(1, geo.block, (S, geo.nb_pad()), generator=g)
+    c = torch.where(u < 0.7, geo.block, torch.where(u < 0.9, ragged, torch.where(u < 0.95, 32, 0)))
     return torch.minimum(c, _block_lengths(geo, S)).reshape(-1)
 
 
@@ -144,7 +148,7 @@ def make_mask(geo, S, H, *, density, band=1, seed=0, keep_block0=True, counts=No
     g = torch.Generator().manual_seed(seed)
     nb, nb_pad = geo.nb(), geo.nb_pad()
     lens = _block_lengths(geo, S, counts)  # [S, nb_pad]
-    full = ((lens == BLOCK) if counts is None else (lens > 0)).reshape(-1)  # [S * nb_pad]
+    full = ((lens == geo.block) if counts is None else (lens > 0)).reshape(-1)  # [S * nb_pad]
     mask = (torch.rand(S, H, nb_pad, S * nb_pad, generator=g) < density).to(torch.int64)
     k_global = torch.arange(S * nb_pad)
     k_index = (k_global // nb_pad) * nb + (k_global % nb_pad)  # global block number in sequence order
@@ -174,7 +178,7 @@ def make_structured_mask(geo, S, H, *, structure, density, seed=0, keep_block0=T
     """
     g = torch.Generator().manual_seed(seed)
     nb, nb_pad = geo.nb(), geo.nb_pad()
-    full = (_block_lengths(geo, S) == BLOCK).reshape(-1)  # [S * nb_pad]
+    full = (_block_lengths(geo, S) == geo.block).reshape(-1)  # [S * nb_pad]
     k_global = torch.arange(S * nb_pad)
     k_index = (k_global // nb_pad) * nb + (k_global % nb_pad)  # [S * nb_pad] global block number in sequence order
     q_index = torch.arange(S)[:, None] * nb + torch.arange(nb_pad)[None, :]  # [S, nb_pad]
@@ -260,7 +264,7 @@ def pool(x, geo, S, counts=None):
         for b in range(geo.nb()):
             n = int(lens[s, b])
             if n:
-                start = s * geo.rows + b * BLOCK
+                start = s * geo.rows + b * geo.block
                 out[0, :, s * geo.nb_pad() + b] = x[0, :, start : start + n].float().mean(1)
     return out
 
@@ -283,8 +287,8 @@ def sparse_reference(
     log_len = torch.where(valid, lens.clamp(min=1).double().log(), torch.zeros_like(lens, dtype=torch.float64))
     # token -> padded global block id, and which tokens are real (the first lens of each block)
     tok = torch.arange(S * geo.rows)
-    tok_block = (tok // geo.rows) * nb_pad + (tok % geo.rows) // BLOCK
-    tok_valid = (tok % geo.rows) % BLOCK < lens[tok_block]
+    tok_block = (tok // geo.rows) * nb_pad + (tok % geo.rows) // geo.block
+    tok_valid = (tok % geo.rows) % geo.block < lens[tok_block]
     out = torch.full((1, H, S * geo.rows, q.shape[3]), float("nan"))
     for h in range(H) if heads is None else heads:
         kh, vh = k[0, h].double(), v[0, h].double()
@@ -293,7 +297,7 @@ def sparse_reference(
             r1 = min(r0 + 512, geo.rows)
             rows = slice(s * geo.rows + r0, s * geo.rows + r1)
             qh = q[0, h, rows].double()  # [rows, D]
-            keep = mask[s, h, (torch.arange(r0, r1) // BLOCK)].bool()  # [rows, S * nb_pad]
+            keep = mask[s, h, (torch.arange(r0, r1) // geo.block)].bool()  # [rows, S * nb_pad]
             exact = keep[:, tok_block] & tok_valid[None, :]  # [rows, S * rows]
             le = (qh @ kh.T) * scale
             le = le.masked_fill(~exact, float("-inf"))
@@ -335,14 +339,19 @@ def round_significand(x, bits):
 class Case:
     """Inputs, device buffers and both ops for one geometry on the module's mesh. dtype: of K, V and the pooled K / V
     (bf16, or block float), and of Q unless lofi. lofi: LoFi matmuls, on Q rounded to 7 significant bits (bf16) and
-    K / V to 5."""
+    K / V to 5. kv_heads_per_device: K / V heads per device (GQA when fewer than heads_per_device; query head h uses K / V
+    head h // group)."""
 
-    def __init__(self, rt, geo, dtype=ttnn.bfloat16, lofi=False, heads_per_device=HEADS_PER_DEVICE):
+    def __init__(
+        self, rt, geo, dtype=ttnn.bfloat16, lofi=False, heads_per_device=HEADS_PER_DEVICE, kv_heads_per_device=None
+    ):
         self.rt, self.geo, self.dtype, self.lofi = rt, geo, dtype, lofi
         self.heads_per_device = heads_per_device
         self.q_dtype = ttnn.bfloat16 if lofi else dtype
         self.S, self.TP = MESH_CONFIG.sp_size, MESH_CONFIG.tp_size
         self.H = heads_per_device * self.TP  # heads in total
+        self.group = heads_per_device // (kv_heads_per_device or heads_per_device)  # query heads per K / V head
+        self.HKV = self.H // self.group
         self.scale = 1.0 / math.sqrt(D)
         dev = rt.mesh_device
         shape = tuple(dev.shape)
@@ -360,7 +369,7 @@ class Case:
         n = self.S * geo.rows
         self.buf_k, self.buf_v = (
             ttnn.from_torch(
-                torch.zeros(1, self.H, n, D),
+                torch.zeros(1, self.HKV, n, D),
                 dtype=dtype,
                 layout=ttnn.TILE_LAYOUT,
                 device=dev,
@@ -371,7 +380,7 @@ class Case:
         grid = rt.sdpa_compute_grid
         self.sparse_config = ttnn.SDPAProgramConfig(
             compute_with_storage_grid_size=grid,
-            q_chunk_size=BLOCK,
+            q_chunk_size=geo.block,
             k_chunk_size=geo.k_chunk,
             exp_approx_mode=False,
             matmul_math_fidelity=ttnn.MathFidelity.LoFi if lofi else None,
@@ -415,8 +424,8 @@ class Case:
 
     def raw_inputs(self, seed):
         g = torch.Generator().manual_seed(seed)
-        shape = (1, self.H, self.S * self.geo.rows, D)
-        return tuple(torch.randn(shape, generator=g) for _ in range(3))
+        n = self.S * self.geo.rows
+        return tuple(torch.randn((1, h, n, D), generator=g) for h in (self.H, self.HKV, self.HKV))
 
     def inputs(self, seed):
         return self.prepare(*self.raw_inputs(seed))
@@ -456,7 +465,7 @@ class Case:
             subdevice_id=rt.worker_sub_device_id,
             ccl_core_grid_offset=(rt.ccl_column, 0),
             use_column_major_ccl=True,
-            block_size=BLOCK,
+            block_size=self.geo.block,
         )
         return ttnn.transformer.sparse_ring_sdpa(q, k, v, mask, pooled_k, pooled_v, **{**kwargs, **overrides})
 
@@ -475,6 +484,7 @@ class Case:
         counts=None,
         logical_n_tensor=None,
         host_logical_n=None,
+        **op_kwargs,
     ):
         """pooled=False omits pooled K / V (kept blocks only). dense_floor=True (with want_ref="slice") also computes
         the exact dense reference on the slice. counts: the block_counts input ([S * nb_pad]), also used by the
@@ -508,8 +518,11 @@ class Case:
             block_counts=t_counts,
             logical_n=geo.logical_n if host_logical_n is None else host_logical_n,
             logical_n_tensor=logical_n_tensor,
+            **op_kwargs,
         )
         sparse = ttnn.to_torch(out, mesh_composer=self.composer).float()
+        # The references see one K / V head per query head.
+        k, v, pooled_k, pooled_v = (x.repeat_interleave(self.group, dim=1) for x in (k, v, pooled_k, pooled_v))
         dense = None
         if want_dense:
             tt_dense = call_sdpa(
@@ -562,7 +575,7 @@ class Case:
 def _density(mask, geo, S, counts=None):
     """Kept fraction of the keepable blocks (full ones; with counts, every block with a real token)."""
     lens = _block_lengths(geo, S, counts).reshape(-1)
-    keepable = (lens == BLOCK) if counts is None else (lens > 0)
+    keepable = (lens == geo.block) if counts is None else (lens > 0)
     return float(mask[:, :, : geo.nb()][..., keepable].float().mean())
 
 
@@ -652,17 +665,17 @@ RAGGED = {
 GEOMETRIES = {**ALIGNED, **RAGGED}
 
 
-# one_head: a single local head, so every core shares one K head (the reader's shared-K chain).
+# one_head: a single local head, so every core shares one K head (the reader's shared-K chain, unless no_chains).
 @pytest.mark.parametrize(
-    "geom, heads_per_device",
-    [*((g, HEADS_PER_DEVICE) for g in ALIGNED), ("r1024k256", 1)],
-    ids=[*ALIGNED, "r1024k256-one_head"],
+    "geom, heads_per_device, kv_chains",
+    [*((g, HEADS_PER_DEVICE, True) for g in ALIGNED), ("r1024k256", 1, True), ("r1024k256", 1, False)],
+    ids=[*ALIGNED, "r1024k256-one_head", "r1024k256-one_head_no_chains"],
 )
-def test_keep_all_matches_dense(runtime, geom, heads_per_device):
+def test_keep_all_matches_dense(runtime, geom, heads_per_device, kv_chains):
     """Every full block kept and no partial blocks: the sparse op is dense attention."""
     case = Case(runtime, ALIGNED[geom], heads_per_device=heads_per_device)
     mask = make_mask(case.geo, case.S, case.H, density=KEEP_ALL)
-    r = case.run(*case.inputs(0), mask, want_ref="full" if geom == "r512k512" else True)
+    r = case.run(*case.inputs(0), mask, want_ref="full" if geom == "r512k512" else True, kv_chains=kv_chains)
     _check(f"keepall {geom}", r, _density(mask, case.geo, case.S), dense_min=0.9995, ref_min=0.9995)
 
 
@@ -716,6 +729,90 @@ def test_kept_partial_blocks(runtime, geom, pooled):
         host_logical_n=case.S * geo.rows,
     )
     _check(f"kept partial {_mode(pooled)} {geom}", r, _density(mask, geo, case.S, live), dense_min=None, ref_min=0.999)
+
+
+# More than 64 K pieces per shard: more than two words of piece bits.
+MANY_PIECES = {
+    "r8192k64": Geometry(8192, 8192 * MESH_CONFIG.sp_size, 64),  # 128 pieces
+    "r16384k64": Geometry(16384, 16384 * MESH_CONFIG.sp_size - 1000, 64),  # 256 pieces, a short last shard
+}
+
+
+@pytest.mark.parametrize("kv_chains", [True, False], ids=["chains", "no_chains"])
+@pytest.mark.parametrize("pooled", [False, True], ids=["kept_only", "pooled"])
+@pytest.mark.parametrize("geom", ["r1024k256", "r1184k256"])
+def test_kv_chains(runtime, geom, pooled, kv_chains):
+    geo = GEOMETRIES[geom]
+    case = Case(runtime, geo)
+    mask = make_mask(geo, case.S, case.H, density=0.2, seed=30)
+    x = case.inputs(30)
+    r = case.run(*x, mask, want_dense=False, pooled=pooled, kv_chains=kv_chains)
+    _check(f"chains {kv_chains} {_mode(pooled)} {geom}", r, _density(mask, geo, case.S), dense_min=None, ref_min=0.999)
+
+
+# Chains need a head group's cores in few grid rows (multicast rectangles): 8 heads per device with them.
+@pytest.mark.parametrize(
+    "geom, kv_chains, heads",
+    [("r8192k64", True, 8), ("r8192k64", False, 2), ("r16384k64", False, 2)],
+    ids=["r8192k64-chains", "r8192k64-no_chains", "r16384k64-no_chains"],
+)
+def test_many_pieces(runtime, geom, kv_chains, heads):
+    geo = MANY_PIECES[geom]
+    case = Case(runtime, geo, heads_per_device=heads)
+    mask = make_mask(geo, case.S, case.H, density=0.02, band=4, seed=32)
+    r = case.run(*case.inputs(32), mask, want_dense=False, want_ref="slice", pooled=False, kv_chains=kv_chains)
+    _check(f"pieces {geom} chains {kv_chains}", r, _density(mask, geo, case.S), dense_min=None, ref_min=0.999)
+
+
+# r1184ln_off: shards end in a partial block, with a logical_n tail.
+BLOCK128 = {
+    "r1024k256": Geometry(1024, 1024 * MESH_CONFIG.sp_size, 256, block=128),
+    "r1024k512": Geometry(1024, 1024 * MESH_CONFIG.sp_size, 512, block=128),
+    "r1184ln_off": Geometry(1184, 1184 * MESH_CONFIG.sp_size - 472, 256, block=128),
+}
+
+
+@pytest.mark.parametrize("pooled", [False, True], ids=["kept_only", "pooled"])
+@pytest.mark.parametrize("geom", list(BLOCK128))
+def test_block_size_128(runtime, geom, pooled):
+    geo = BLOCK128[geom]
+    case = Case(runtime, geo)
+    mask = make_mask(geo, case.S, case.H, density=0.2, seed=33)
+    r = case.run(*case.inputs(33), mask, want_dense=False, pooled=pooled)
+    _check(f"block 128 {_mode(pooled)} {geom}", r, _density(mask, geo, case.S), dense_min=None, ref_min=0.999)
+
+
+def test_block_size_128_keep_all(runtime):
+    case = Case(runtime, BLOCK128["r1024k256"])
+    mask = make_mask(case.geo, case.S, case.H, density=KEEP_ALL)
+    r = case.run(*case.inputs(34), mask)
+    _check("block 128 keepall", r, _density(mask, case.geo, case.S), dense_min=0.9995, ref_min=0.9995)
+
+
+@pytest.mark.parametrize("block", [64, 128])
+@pytest.mark.parametrize("group", [2, 4])
+@pytest.mark.parametrize("geom", ["r1024k256", "r1184ln_off"])
+def test_gqa(runtime, geom, group, block):
+    geo = replace(GEOMETRIES[geom], block=block)
+    case = Case(runtime, geo, heads_per_device=8, kv_heads_per_device=8 // group)
+    mask = make_mask(geo, case.S, case.H, density=0.2, seed=35)
+    r = case.run(*case.inputs(35), mask, want_dense=False, want_ref="full", pooled=False, kv_chains=False)
+    _check(f"gqa g{group} b{block} {geom}", r, _density(mask, geo, case.S), dense_min=None, ref_min=0.999)
+
+
+def test_gqa_passes(runtime):
+    geo = Geometry(2048, 2048 * MESH_CONFIG.sp_size, 256)  # at least two Q blocks on every core
+    case = Case(runtime, geo, heads_per_device=8, kv_heads_per_device=2)
+    mask = make_mask(case.geo, case.S, case.H, density=0.2, seed=36)
+    r = case.run(
+        *case.inputs(36),
+        mask,
+        want_dense=False,
+        pooled=False,
+        kv_chains=False,
+        q_blocks_per_pass=case.q_blocks_per_pass_for(2),
+    )
+    _check("gqa passes", r, _density(mask, case.geo, case.S), dense_min=None, ref_min=0.999)
 
 
 # Padding inside the sequence (block_counts): a small VSA layout, or ragged / empty blocks at random.
@@ -1232,7 +1329,8 @@ INVALID = {  # id: (the one invalid argument, the TT_FATAL text it must raise)
     "mask_bf16": (dict(mask_dtype=(ttnn.bfloat16, torch.bfloat16)), "block_mask must be uint32 row-major"),
     "mask_width": (dict(mask_extra=16), "block_mask width"),
     "counts_shape": (dict(counts_rows=2), "block_counts must be"),
-    "gqa": (dict(kv_heads=HEADS_PER_DEVICE * MESH_CONFIG.tp_size // 2), "supports MHA only"),
+    "gqa_chains": (dict(kv_heads=HEADS_PER_DEVICE * MESH_CONFIG.tp_size // 2), "GQA needs kv_chains=False"),
+    "gqa_one_kv_head": (dict(kv_heads=MESH_CONFIG.tp_size, kv_chains=False), "GQA needs kv_chains=False"),
     "scale_0": (dict(scale=0.0), "scale must be finite and positive"),
     "scale_neg": (dict(scale=-1.0), "scale must be finite and positive"),
     "q_blocks_per_pass_0": (dict(q_blocks_per_pass=0), "q_blocks_per_pass must be in"),

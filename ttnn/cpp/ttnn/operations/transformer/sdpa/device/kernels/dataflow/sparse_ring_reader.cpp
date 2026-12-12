@@ -64,13 +64,11 @@ SPARSE_RING_HOT void row_bits(
     }
 }
 
-// Piece k (blocks [k * kBlocksPerPiece, (k + 1) * kBlocksPerPiece)) is kept when any of its blocks is: bit k of
-// (lo, hi).
-template <uint32_t kWords, uint32_t kPieces, uint32_t kBlocksPerPiece>
-SPARSE_RING_HOT void piece_bits(const uint32_t (&words)[kWords], uint32_t nb, uint32_t& lo, uint32_t& hi) {
-    static_assert(kPieces <= 64, "piece bits are two words");
-    uint32_t l = 0;
-    uint32_t h = 0;
+// Piece k (blocks [k * kBlocksPerPiece, (k + 1) * kBlocksPerPiece)) is kept when any of its blocks is: bit k of the
+// kPieceWords words (word k / 32, bit k % 32), OR-ed into `bits`.
+template <uint32_t kWords, uint32_t kPieces, uint32_t kBlocksPerPiece, uint32_t kPieceWords>
+SPARSE_RING_HOT void piece_bits_or(const uint32_t (&words)[kWords], uint32_t nb, uint32_t* bits) {
+    static_assert(kPieces <= 32 * kPieceWords, "piece words cover the pieces");
     for (uint32_t k = 0; k < kPieces; ++k) {
         bool kept = false;
         for (uint32_t j = 0; j < kBlocksPerPiece && !kept; ++j) {
@@ -78,15 +76,9 @@ SPARSE_RING_HOT void piece_bits(const uint32_t (&words)[kWords], uint32_t nb, ui
             kept = b < nb && ((words[b >> 5] >> (b & 31)) & 1u) != 0;
         }
         if (kept) {
-            if (k < 32) {
-                l |= 1u << k;
-            } else {
-                h |= 1u << (k - 32);
-            }
+            bits[k >> 5] |= 1u << (k & 31);
         }
     }
-    lo = l;
-    hi = h;
 }
 
 // A unit's load-balancing cost before kUnitCost: its kept blocks holding a real token, over its whole mask row.
@@ -154,12 +146,12 @@ void kernel_main() {
     // Slots 24, 25, 27-29 are KV-cache, KV-pad rotation, latent V, attention sink and sliding window (all off).
     constexpr uint32_t NHV = get_compile_time_arg_val(26);
     constexpr bool v_shares_k_buffer = false;
-    constexpr bool enable_kv_chains = true;
+    constexpr bool enable_kv_chains = get_named_compile_time_arg_val("kv_chains") == 1;
     constexpr uint32_t gathered_padded_Nt = get_compile_time_arg_val(30);
     // Slots 31-35 are the trace metadata and joint-token fields (unused).
-    // MHA only (validated on the host): no GQA grouped chains.
+    // No GQA grouped chains (GQA runs without chains, validated on the host).
     constexpr bool gqa_grouped_kv = false;
-    constexpr bool k_uses_batch_chain = ring_joint::uses_shared_k_batch_chain(gqa_grouped_kv, NHK);
+    constexpr bool k_uses_batch_chain = enable_kv_chains && ring_joint::uses_shared_k_batch_chain(gqa_grouped_kv, NHK);
     constexpr bool use_head_chain = ring_joint::uses_v_head_chain(enable_kv_chains, gqa_grouped_kv, v_shares_k_buffer);
     constexpr uint32_t q_heads_per_v = NH / NHV;
     // Slots 36-39: transport-to-tensor rank mapping. Slots 40-42 (circular KV, logical-length tensors) are unused.
@@ -212,7 +204,7 @@ void kernel_main() {
 
     // Batch chain runtime args (only present with one local K head: shared K).
     ChainConfig batch_cfg;  // default zero-initialized
-    if constexpr (enable_kv_chains && k_uses_batch_chain) {
+    if constexpr (k_uses_batch_chain) {
         batch_cfg = ChainConfig::read_from_args(argidx);
         argidx++;  // max_q_per_core (dense loop only)
     }
@@ -229,8 +221,7 @@ void kernel_main() {
     // Compile-time semaphore ids and multicast flags of the head and shared-K chains, appended after all
     // TensorAccessorArgs() (ring_joint_chain_layout.hpp); a chain the op does not use has no args.
     using HeadChainArgs = ChainCompileArgs<use_head_chain, chains_base_offset>;
-    using BatchChainArgs =
-        ChainCompileArgs<enable_kv_chains && k_uses_batch_chain, chains_base_offset + HeadChainArgs::arg_count>;
+    using BatchChainArgs = ChainCompileArgs<k_uses_batch_chain, chains_base_offset + HeadChainArgs::arg_count>;
     [[maybe_unused]] constexpr uint32_t head_sender_semaphore_id = HeadChainArgs::sender_semaphore_id;
     [[maybe_unused]] constexpr uint32_t head_receiver_semaphore_id = HeadChainArgs::receiver_semaphore_id;
     [[maybe_unused]] constexpr uint32_t head_valid_semaphore_id = HeadChainArgs::valid_semaphore_id;
@@ -267,6 +258,8 @@ void kernel_main() {
     // Words of per-shard kept-block bits in every plan record (block-form mask).
     constexpr uint32_t plan_block_words = get_named_compile_time_arg_val("plan_block_words");
     static_assert(plan_block_words * 32 >= mask_nb, "block words cover the shard");
+    constexpr uint32_t plan_piece_words = get_named_compile_time_arg_val("plan_piece_words");
+    static_assert(plan_piece_words * 32 >= num_local_k_chunks, "piece words cover the shard's pieces");
     constexpr uint32_t plan_header_bytes = get_named_compile_time_arg_val("plan_header_words") * sizeof(uint32_t);
     // Head group delivery: one producer per head group reads each piece from DRAM and multicasts it to every other
     // member (no forwarding). The head chain's membership and semaphores are reused: sender = the producer's credit
@@ -356,6 +349,10 @@ void kernel_main() {
     }();
 
     constexpr uint32_t q_heads_per_k = NH / NHK;
+    // GQA unit order is (K/V head, Q block, query head); 1 for MHA.
+    constexpr uint32_t gqa_group = get_named_compile_time_arg_val("gqa_group");
+    static_assert(gqa_group == q_heads_per_k, "GQA groups are the K/V heads' query heads");
+    static_assert(gqa_group == 1 || (!enable_kv_chains && !balance && !use_zigzag_balancing), "GQA runs unchained");
 
     // Throttle Q DRAM reads so many readers don't saturate the NoC outstanding-read budget.
     constexpr uint32_t q_barrier_threshold = get_barrier_read_threshold<q_tile_bytes, num_q_readers>();
@@ -558,8 +555,9 @@ void kernel_main() {
             const uint32_t n_res = pass_q_end - pass_q_start;
             ASSERT(n_res <= resident_slots);
 #if defined(ARCH_WORMHOLE)
-            // Wormhole: NCRISC's stack is ~2.2 KB, so the seven per-chunk tables (896 B) live in this core's 2 KB slice
-            // of the L1 stack-scratch CB (slice 3; slices 0-2 are the compute threads'), not on the stack.
+            // Wormhole: NCRISC's stack is ~2.2 KB, so the per-chunk tables (res_nb / res_nq / res_qc and the segment
+            // unions, <= 1.4 KB) live in this core's 2 KB slice of the L1 stack-scratch CB (slice 3; slices 0-2 are
+            // the compute threads'), not on the stack.
             constexpr uint32_t cb_stack_scratch = get_named_compile_time_arg_val("cb_stack_scratch");
             uint32_t* const reader_tables = reinterpret_cast<uint32_t*>(get_write_ptr(cb_stack_scratch) + 3 * 2048);
             uint32_t* const res_nb = reader_tables + 0 * kResMax;
@@ -574,7 +572,9 @@ void kernel_main() {
             uint32_t res_imported = 0;
             for (uint32_t i = 0; i < n_res; ++i) {
                 const auto d =
-                    decompose_global_q_index(unit_at(pass_q_start + i), num_q_chunks, NH, use_zigzag_balancing);
+                    gqa_group > 1
+                        ? decompose_global_q_index_gqa(unit_at(pass_q_start + i), num_q_chunks, NH, gqa_group)
+                        : decompose_global_q_index(unit_at(pass_q_start + i), num_q_chunks, NH, use_zigzag_balancing);
                 res_nb[i] = d.nb;
                 res_nq[i] = d.nq;
                 res_qc[i] = d.q_chunk;
@@ -653,68 +653,79 @@ void kernel_main() {
                 sparse_ring_bits::row_bits<kBlockWords>(words, scratch, mask_nb, live_bits);
             };
             // Piece k is kept when any of its blocks is: the streaming / chain-union granularity.
-            const auto piece_bits = [&](const uint32_t(&words)[kBlockWords], uint32_t& lo, uint32_t& hi) {
-                sparse_ring_bits::piece_bits<kBlockWords, num_local_k_chunks, kBlocksPerPiece>(words, mask_nb, lo, hi);
+            constexpr uint32_t kPW = plan_piece_words;
+            const auto piece_bits_or = [&](const uint32_t(&words)[kBlockWords], uint32_t* bits) {
+                sparse_ring_bits::piece_bits_or<kBlockWords, num_local_k_chunks, kBlocksPerPiece, kPW>(
+                    words, mask_nb, bits);
             };
-#if defined(ARCH_WORMHOLE)
-            uint32_t* const res_lo = reader_tables + 3 * kResMax;
-            uint32_t* const res_hi = reader_tables + 4 * kResMax;
-            uint32_t* const seg_ulo = reader_tables + 5 * kResMax;
-            uint32_t* const seg_uhi = reader_tables + 6 * kResMax;
-#else
-            uint32_t res_lo[kResMax];
-            uint32_t res_hi[kResMax];
-            uint32_t seg_ulo[kResMax];
-            uint32_t seg_uhi[kResMax];
-#endif
-            // One-page plan (plan_rec_base != 0): every chunk's record [kept-block words][union lo, hi][do_pooled]
-            // from word plan_rec_base (past the shard slice in the scratch), pushed once per iteration.
-            constexpr uint32_t kPlanRec = kBlockWords + 3;
+            // One-page plan (plan_rec_base != 0): every chunk's record [kept-block words][union piece words]
+            // [do_pooled] from word plan_rec_base (past the shard slice in the scratch), pushed once per iteration;
+            // the streaming below reads the unions back from the page (compute pops it only after the last piece).
+            constexpr uint32_t kPlanRec = kBlockWords + kPW + 1;
+            const uint32_t plan_page_addr = cb_plan.get_write_ptr();
             [[maybe_unused]] const auto plan_rec = [&](uint32_t i) {
                 return CoreLocalMem<volatile uint32_t>(
-                    cb_plan.get_write_ptr() + (plan_rec_base + i * kPlanRec) * sizeof(uint32_t));
+                    plan_page_addr + (plan_rec_base + i * kPlanRec) * sizeof(uint32_t));
             };
-            for (uint32_t i = 0; i < n_res; ++i) {
-                read_shard_slice(i);
-                uint32_t words[kBlockWords];
-                row_block_bits(words);
+            // A page per chunk (plan_rec_base == 0): the unions on the stack (Wormhole: in the reader's L1 slice, after
+            // res_nb / res_nq / res_qc).
+#if defined(ARCH_WORMHOLE)
+            static_assert((3 + kPW) * kResMax * sizeof(uint32_t) <= 2048, "the reader's tables fit its L1 slice");
+            [[maybe_unused]] uint32_t* const seg_stack = reader_tables + 3 * kResMax;
+#else
+            [[maybe_unused]] uint32_t seg_stack[plan_rec_base == 0 ? kResMax * kPW : 1];
+#endif
+            const auto seg_union = [&](uint32_t i) -> volatile uint32_t* {
                 if constexpr (plan_rec_base != 0) {
-                    auto rec = plan_rec(i);
-                    for (uint32_t w = 0; w < kBlockWords; ++w) {
-                        rec[w] = words[w];
-                    }
+                    return reinterpret_cast<volatile uint32_t*>(
+                        plan_page_addr + (plan_rec_base + i * kPlanRec + kBlockWords) * sizeof(uint32_t));
+                } else {
+                    return reinterpret_cast<volatile uint32_t*>(&seg_stack[i * kPW]);
                 }
-                piece_bits(words, res_lo[i], res_hi[i]);
-            }
-            // Head segments and their chain-wide unions. The chain members cover the head this core participates
-            // in; a segment of another head is a non-participant there (it reads its own K/V), so union = own.
+            };
+            // Head segments (a query head's chunks, or with GQA a K/V head's) and their chain-wide unions. The chain
+            // members cover the head this core participates in; a segment of another head is a non-participant there
+            // (it reads its own K/V), so union = own.
             for (uint32_t i0 = 0; i0 < n_res;) {
                 uint32_t i1 = i0;
-                uint32_t ulo = 0;
-                uint32_t uhi = 0;
-                while (i1 < n_res && res_nq[i1] == res_nq[i0]) {
-                    ulo |= res_lo[i1];
-                    uhi |= res_hi[i1];
+                uint32_t u[kPW];
+                for (uint32_t w = 0; w < kPW; ++w) {
+                    u[w] = 0;
+                }
+                // Chain / group members stream every piece holding a live block of this shard: a superset of the
+                // members' union that needs no mask reads and is the same on every member. Compute skips a piece it
+                // keeps no block of.
+                const bool member = head_cfg.participates && res_nq[i0] == head_cfg.head;
+                while (i1 < n_res && res_nq[i1] / gqa_group == res_nq[i0] / gqa_group) {
+                    read_shard_slice(i1);
+                    uint32_t words[kBlockWords];
+                    row_block_bits(words);
+                    if constexpr (plan_rec_base != 0) {
+                        auto rec = plan_rec(i1);
+                        for (uint32_t w = 0; w < kBlockWords; ++w) {
+                            rec[w] = words[w];
+                        }
+                    }
+                    if (!member) {
+                        piece_bits_or(words, u);
+                    }
                     ++i1;
                 }
-                if (head_cfg.participates && res_nq[i0] == head_cfg.head) {
-                    // Chain / group members stream every piece holding a live block of this shard: a superset of the
-                    // members' union that needs no mask reads and is the same on every member. Compute skips a piece
-                    // it keeps no block of.
-                    piece_bits(live_bits, ulo, uhi);
+                if (member) {
+                    piece_bits_or(live_bits, u);
                 }
                 for (uint32_t i = i0; i < i1; ++i) {
-                    seg_ulo[i] = ulo;
-                    seg_uhi[i] = uhi;
+                    volatile uint32_t* s = seg_union(i);
+                    for (uint32_t w = 0; w < kPW; ++w) {
+                        s[w] = u[w];
+                    }
                 }
                 i0 = i1;
             }
             if constexpr (plan_rec_base != 0) {
                 for (uint32_t i = 0; i < n_res; ++i) {
                     auto rec = plan_rec(i);
-                    rec[kBlockWords] = seg_ulo[i];
-                    rec[kBlockWords + 1] = seg_uhi[i];
-                    rec[kBlockWords + 2] = do_pooled;
+                    rec[kBlockWords + kPW] = do_pooled;
                 }
                 cb_plan.push_back(1);
             } else {
@@ -731,9 +742,10 @@ void kernel_main() {
                     for (uint32_t w = 0; w < kBlockWords; ++w) {
                         plan_words[w] = words[w];
                     }
-                    plan_words[kBlockWords] = seg_ulo[i];
-                    plan_words[kBlockWords + 1] = seg_uhi[i];
-                    plan_words[kBlockWords + 2] = do_pooled;
+                    for (uint32_t w = 0; w < kPW; ++w) {
+                        plan_words[kBlockWords + w] = seg_union(i)[w];
+                    }
+                    plan_words[kBlockWords + kPW] = do_pooled;
                     cb_plan.push_back(1);
                 }
             }
@@ -993,11 +1005,10 @@ void kernel_main() {
                         }
                         for (uint32_t i0 = 0; i0 < n_res;) {
                             uint32_t i1 = i0;
-                            while (i1 < n_res && res_nq[i1] == res_nq[i0]) {
+                            while (i1 < n_res && res_nq[i1] / gqa_group == res_nq[i0] / gqa_group) {
                                 ++i1;
                             }
-                            const bool union_kept =
-                                k < 32 ? ((seg_ulo[i0] >> k) & 1u) != 0 : ((seg_uhi[i0] >> (k - 32)) & 1u) != 0;
+                            const bool union_kept = ((seg_union(i0)[k >> 5] >> (k & 31)) & 1u) != 0;
                             if (union_kept) {
                                 if (pass == 0) {
                                     ++n_pieces;
