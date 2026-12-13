@@ -286,3 +286,27 @@ branch's defaults.
   about 05:15 PST). The final result cites its rows (`ttp task FastH3 list` to find it; queued 03:57 PST).
 - Next step unchanged: the section "Exact next step (the wake after the render)" above, with the mirror folder
   `tt-project/state/runs/6918` for `ttp detach --check`.
+
+## 05:10 PST 12-13 (run 6951): render alive after the route drop, wait re-armed on the box
+
+- Update of 05:05 PST taken. One read on yyz2-c31u02 at 05:09:55 PST: state `running`; python pid 2499120 (job pid
+  2415511) at about 1990% CPU, nice 19; `forward00.pt` saved 04:00:26 PST (34.7 min), `forward01.pt` saved
+  04:37:36 PST (37.2 min); forward 3 of 4 running (so no new saved state since 04:44 PST yet: it is mid-forward).
+  Expected: forward 3 about 05:15 PST, forward 4 about 05:55 PST, decode and save, end about 06:10 to 06:30 PST.
+  No RATE change sent (alive, the chat has about 06:19 PST).
+- Guard rule of 05:05 PST: the name of the shell stays out of every command text; scripts are called by their path
+  (`lx107.sh` and `c31/go1740.sh` are executable now). Never Quad's gen4-off.sh, no sudo, no link setting.
+- `tt-project/t1740/post1740.sh`: local detached driver (`lxpost`, pid 1082771, log and rc in
+  `tt-project/state/runs/6951/lxpost.{log,rc}`). Reads the box's state every 2 min under the CPU lock; when the
+  render is done it runs `lx107.sh` (fetch, sha256, one encode, B1, A, B2). Log
+  `/home/smarton/fasth3/data/t1740/lx107/POST.txt`, end marker `POST.rc` (0 done, 3 render not done after 75 reads,
+  4 render failed, else lx107.sh's code). It never writes on the box and never restarts the render.
+- `tt-project/t1740/wait1740.sh <local job path>`: the wait probe. Reads the box first
+  (`ttp detach --check --host yyz2-c31u02 --mirror tt-project/state/runs/6918 /mnt/raid/smarton/fasth3-t1740/detach/lx1740`),
+  then `POST.rc`. Exit 0 = wake (render failed or gone; render done and the driver ended; render done 25 min ago and
+  no end marker), 1 = not yet, 255 = ssh fails.
+- Next wake: read `lx107/POST.txt`, `b1.txt`, `first.txt` beside `lx107/dark96-twins.txt`. `POST.rc` missing or not
+  0: run `tt-project/t1740/lx107.sh` by its path (again on exit 75). Render failed: relaunch
+  `tt-project/t1740/c31/go1740.sh` by its path and send `RATE: lx reference <HH:MM PST>`. Then the verdict per model,
+  the Console table, the note to sulphur (new number only), the bisect follow-up, removal of the box folder and
+  `ttp machines change close 9900` (before 08:00 PST 12-14). Sibling rows to cite: task 1757 (v1.2 against v1.3).
