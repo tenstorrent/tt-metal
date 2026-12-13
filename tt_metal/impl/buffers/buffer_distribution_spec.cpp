@@ -9,7 +9,10 @@
 #include <tt-metalium/math.hpp>
 
 #include <algorithm>
+#include <mutex>
+#include <unordered_map>
 #include <utility>
+#include <vector>
 
 namespace tt::tt_metal {
 
@@ -99,6 +102,33 @@ tt::tt_metal::Shape convert_shape_to_pages(tt::tt_metal::Shape shape, const tt::
 }  // namespace CMAKE_UNIQUE_NAMESPACE
 }  // namespace
 
+namespace {
+// from_shard_spec's results, memoized: every sharded tensor's creation (TensorLayout::compute_buffer_sharding_args, for
+// its size and for its buffer) builds one, and its constructor spends most of its time building CoreRangeSets of the
+// cores with data (one CoreRange per core, merged): ~10-40 us per call on a grid of ~100 cores, several sharded
+// tensors per ttnn.conv2d call (its input's reshard, the halo's output, the conv's output, the move). The spec is a
+// pure function of these inputs; a hit returns a copy of the one built for them.
+struct SpecKey {
+    std::vector<uint32_t> v;
+    bool operator==(const SpecKey& o) const { return v == o.v; }
+};
+struct SpecKeyHash {
+    size_t operator()(const SpecKey& k) const {
+        size_t h = 1469598103934665603ull;
+        for (uint32_t x : k.v) {
+            h = (h ^ x) * 1099511628211ull;
+        }
+        return h;
+    }
+};
+constexpr size_t kSpecCacheMax = 4096;  // entries (cleared when full)
+std::mutex g_spec_mutex;
+std::unordered_map<SpecKey, BufferDistributionSpec, SpecKeyHash>& spec_cache() {
+    static auto* m = new std::unordered_map<SpecKey, BufferDistributionSpec, SpecKeyHash>();  // (never destroyed)
+    return *m;
+}
+}  // namespace
+
 BufferDistributionSpec BufferDistributionSpec::from_shard_spec(
     tt::tt_metal::Shape tensor_shape,
     tt::tt_metal::Shape shard_shape,
@@ -108,8 +138,40 @@ BufferDistributionSpec BufferDistributionSpec::from_shard_spec(
     ShardDistributionStrategy shard_distribution_strategy) {
     auto tensor_shape_in_pages = CMAKE_UNIQUE_NAMESPACE::convert_shape_to_pages(std::move(tensor_shape), page_shape);
     auto shard_shape_in_pages = CMAKE_UNIQUE_NAMESPACE::convert_shape_to_pages(std::move(shard_shape), page_shape);
-    return BufferDistributionSpec(
+    SpecKey key;
+    key.v.reserve(8 + tensor_shape_in_pages.rank() + shard_shape_in_pages.rank() + 4 * core_range_set.ranges().size());
+    key.v.push_back(static_cast<uint32_t>(tensor_shape_in_pages.rank()));
+    for (size_t i = 0; i < tensor_shape_in_pages.rank(); ++i) {
+        key.v.push_back(tensor_shape_in_pages[i]);
+    }
+    key.v.push_back(static_cast<uint32_t>(shard_shape_in_pages.rank()));
+    for (size_t i = 0; i < shard_shape_in_pages.rank(); ++i) {
+        key.v.push_back(shard_shape_in_pages[i]);
+    }
+    key.v.push_back(static_cast<uint32_t>(shard_orientation));
+    key.v.push_back(static_cast<uint32_t>(shard_distribution_strategy));
+    key.v.push_back(static_cast<uint32_t>(core_range_set.ranges().size()));
+    for (const auto& r : core_range_set.ranges()) {
+        key.v.push_back(static_cast<uint32_t>(r.start_coord.x));
+        key.v.push_back(static_cast<uint32_t>(r.start_coord.y));
+        key.v.push_back(static_cast<uint32_t>(r.end_coord.x));
+        key.v.push_back(static_cast<uint32_t>(r.end_coord.y));
+    }
+    {
+        std::lock_guard<std::mutex> lock(g_spec_mutex);
+        auto it = spec_cache().find(key);
+        if (it != spec_cache().end()) {
+            return it->second;
+        }
+    }
+    BufferDistributionSpec spec(
         tensor_shape_in_pages, shard_shape_in_pages, core_range_set, shard_orientation, shard_distribution_strategy);
+    std::lock_guard<std::mutex> lock(g_spec_mutex);
+    if (spec_cache().size() >= kSpecCacheMax) {
+        spec_cache().clear();
+    }
+    spec_cache().emplace(std::move(key), spec);
+    return spec;
 }
 
 BufferDistributionSpec::BufferDistributionSpec(

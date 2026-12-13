@@ -244,6 +244,27 @@ void validate_buffer_parameters(
             } else if (shard_spec.has_value()) {
                 shard_cores = corerange_to_cores(shard_spec->grid());
             }
+            // Core lists that passed the check below on this thread, by allocator and bank type: every core had a
+            // bank (no claimed service core involved; the allocator's bank maps are fixed after its init). A sharded
+            // buffer's creation repeats the lookup per core (~100 cores, several sharded buffers per ttnn.conv2d
+            // call); an equal list is checked already.
+            struct ValidatedCores {
+                const AllocatorImpl* allocator = nullptr;
+                BufferType bank_type = BufferType::DRAM;
+                std::vector<CoreCoord> cores;
+            };
+            static thread_local std::vector<ValidatedCores> validated;
+            bool known = false;
+            for (const auto& v : validated) {
+                if (v.allocator == &allocator && v.bank_type == bank_type && v.cores == shard_cores) {
+                    known = true;
+                    break;
+                }
+            }
+            if (known) {
+                shard_cores.clear();
+            }
+            bool all_banked = true;
 
             // Reached only for a core the allocator has no bank for, so the ServiceCoreManager
             // lookup stays off the buffer-construction path every valid shard grid takes.
@@ -272,8 +293,10 @@ void validate_buffer_parameters(
                         core.x,
                         core.y);
                 }
+                const bool banked = allocator.has_bank(bank_type, core);
+                all_banked = all_banked && banked;
                 TT_FATAL(
-                    allocator.has_bank(bank_type, core) || is_claimed_service_core(core),
+                    banked || is_claimed_service_core(core),
                     "Invalid shard grid: shard core ({}, {}) has no {} bank on this device, which has "
                     "{} of them. Derive the shard grid from the device (dram_grid_size() for DRAM, "
                     "compute_with_storage_grid_size() for L1) rather than assuming a fixed size -- a "
@@ -284,6 +307,12 @@ void validate_buffer_parameters(
                     core.y,
                     enchantum::to_string(bank_type),
                     allocator.get_num_banks(bank_type));
+            }
+            if (!known && all_banked && !shard_cores.empty()) {
+                if (validated.size() >= 64) {
+                    validated.erase(validated.begin());
+                }
+                validated.push_back(ValidatedCores{&allocator, bank_type, std::move(shard_cores)});
             }
         }
     } else {
