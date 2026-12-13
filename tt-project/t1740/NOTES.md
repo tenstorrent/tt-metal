@@ -408,3 +408,35 @@ Next steps, in order:
    decode half; the 243-frame statement with the cost of one authors'-code row if it holds).
 5. Final result.json (verdict per model, Console table, cells), clean both lane folders and close 9941, 9942; the
    yyz2-c31u02 folder by the removal rule, then close 9900 (before 03:18 PST 12-14).
+
+### Run 6974, 07:50 PST 12-13: the swap job ran; first rows
+
+- Device job `swap-1` on yyz2-c21u08 (lane lock, 336 s, rc 0, 07:28 PST): LightX2V as served (v1.3, 4 forwards, dense
+  attention: `H3_SOL_ATTN=0`, `sol_schedule` None, as the 243-frame served clip), 107 frames, 1344x768, seed 44, tip tree
+  3dba04a274bc. Outputs: /home/smarton/fasth3/data/t1740/swap/out/t1740lx-served/ (clip, rows.npy, authors-rows.mp4,
+  swap.json, frames/float-keep.npy); the two lossless planes stay on the lane in `<lane>/t1740/out/.../frames/*.yuv`.
+- Start noise: the device's video noise equals the reference's (corr 1.00000, max abs difference 0.0000; both
+  `torch.Generator().manual_seed(44)` through the same draw). Audio and condition noise not compared.
+- B1 as exported (read/dark96-exported.txt), bright end at frames 8 / 24 / 96 against frame 0 (dark end in brackets):
+  - device latent, device decode: +0.9 / +0.8 / +0.8 (-0.6 / -0.6 / -0.4): holds
+  - authors' latent, device decode: -0.0 / -0.2 / -0.6 (+0.1 / +0.1 / +1.4)
+  - authors' latent, authors' VAE (on record, one-encode line): -0.12 / -0.35 / -0.82 (+0.23 / +0.35 / +1.98)
+  So the decode and colour half carries nothing; branch (b) of the 07:15 PST update: the gain comes with the 243-frame
+  length under v1.3. Notes sent 07:42 PST (`ROWS swap first:`; sulphur 0940543539d7ebe8).
+- Latents from the same noise, device against authors (read/latcmp.txt): video rows PCC 0.890 (latent frame 0 0.9997,
+  frame 8 0.954, frame 31 0.783), std ratio 0.999: the content drifts apart with time, no global scale change.
+- Adapter fold read (subagent; /home/smarton/fasth3/data/t1740/foldread/): v1.2 and v1.3 have the same 624 keys, rank
+  128, alpha 8; our fold applies all at 8/128 x 1.0 like the authors' PEFT load; ours folds in fp32 and rounds to bf16
+  stochastically (seed 0), the authors run fp32 unmerged. v1.3 has large near rank-1 deltas v1.2 lacks (to_v / to_out.0
+  of blocks 15-26 6-12x larger; block 20 to_v top singular value 0.83 against 0.066).
+- Denoise-path read (subagent; /home/smarton/fasth3/data/t1740/branchread/): on ltx-rt 107 frames is length class
+  "short" (attention chunks Q320/K384), 243 frames "long" (Q256/K512) (`length_classes.py:22`,
+  `attention_minimax_h3.py:40-43`); the ring attention keeps its running softmax sums in bf16 (HiFi2, no fp32
+  accumulation). main (ef845e9e) against ltx-rt: main encodes the start frame with a bf16 VAE encoder (ltx-rt fp32,
+  commit 07d96d4d2f21), and takes the checkpoint's shift unless one is passed. Console's branch
+  `sadesoye/complete_h3_metal_policy` is not among the public refs of tenstorrent/tt-metal (ls-remote, 07:41 PST).
+- Running: `xdec4s1740` on yyz2-c31u02 (device 4 s rows through the authors' VAE; CPUs 16-39; check with
+  `ttp detach --check --host yyz2-c31u02 --mirror tt-project/state/runs/6974 /mnt/raid/smarton/fasth3-t1740/detach/xdec4s1740.rc`)
+  and `t1740-fetchenc` (encodes the two planes on the lane with the one-encode line, fetches, dark96 ->
+  swap/read/dark96-x264.txt). Next: `ROWS swap:` with the four rows, `ROWS swap next:`, xdec1740's 243-frame read
+  (xdec/read/POST.rc), result.json.
