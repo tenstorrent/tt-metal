@@ -11,7 +11,13 @@
   Markers in L=/home/smarton/fasth3/data/t1725/box: pair.ok, case.ok | case.fail, srv.ok, DONE, FAIL, QUADREPLY (sent
   23:44 PST, note 5a906def6f058b37), QUADNOTE (only after a hung job, fewer than 32 chips or a failed device open).
   Results: $L/pair/rows1725-head.md, $L/srv/rows1725-head.md, $L/case/head/rows.txt, send logs $L/jobs/<tag>.log.
-  At 23:44 PST the box lock was held by another project's job (run 26681): the chain waits under the lock, up to 3 h.
+  The pair job pair1-234408 got the lock at 23:44:09 PST. Its base arm ended 23:46:27 PST: 138 s, rc 0, 5 clips, 0
+  kernel-cache files written after the first clip; the head arm started then with 432 s left, host load 8.41.
+  A busy lock: the chain waits under it, up to 3 h (task 1738's Flash pair stands behind the pair).
+- The job's line "DRAM fallback or rung lines in the log: N" (32 in the base arm) counts the VAE's
+  `conv3d blocking [fallback]` warnings, not a DRAM fallback. rows1725.py (cadf0a52313c) prints its own line per arm:
+  out-of-memory lines in run.log, PASS at 0, and that warning count. Read that line, not the job's count. The table's
+  padded sequence length and the bytes against the base clip are the other two signs of the kept rung.
 - Twin rule in the chain: wa65-s42 against blx04 pair1 base (frames ababb55c7c48, audio 578dc7fa339e), a5-s42 against
   task 1709's row on this box (frames 8f51c38b2981, audio 65973b7642bb). Rows count when at least one is equal by both.
 - A started-again chain (`bash tt-project/t1725/chainbox1725.sh` under ttp detach) skips the steps whose marker exists
