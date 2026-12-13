@@ -1,4 +1,4 @@
-ROWS lx-adapter-records (task 1740, 04:08 PST 12-13; records only, no render, no device job)
+ROWS lx-adapter-records (task 1740, 04:04 PST 12-13; records only, no render, no device job)
 
 Question of message id 5233: which LightX2V adapter file each row of ROWS-lx-same-model.txt used, read from the
 jobs' own logs, set-up records, drivers or weight-cache names.
