@@ -40,3 +40,18 @@ own folder Q=/mnt/raid/smarton/fasth3-t1793, ledger entry #10040).
 1. pull done -> note `STAGED flash ref weights: ...`; ledger #10040 stays.
 2. RULE.txt (before any clip), drive1793.py, job1793.sh, send1793.sh, CPU self-test; stage to Q.
 3. Device jobs in the 17:00-18:30 PST window under the box lock, detached; reads; notes ROWS/PATHS; table fix; note to sulphur.
+
+## State at 15:22 PST (4th compaction)
+Done since 15:17:
+- Pull finished 15:15 PST: yyz2-d30u08:/mnt/raid/smarton/fasth3-t1793/flash/ref2va_bf16, 27.9 GB, 8 of 8 sha256 equal
+  to the source list and to blx04's own SHA256SUMS.ref2va_bf16. STAGED note posted; ledger entry 10040;
+  obligation o879 progress recorded. `MINIMAX_H3_FLASH_PATH=/mnt/raid/smarton/fasth3-t1793/flash` (fl2va_bf16 there is
+  a link to the lane's copy).
+- Templates read in full: tt-project/t1789/drive1789.py + job1789.sh (pictures cell with the novel sheet, same-noise
+  hook, no wav kept), tt-project/t1785/drive1785.py lines 680-803 (resumable leaf writer `_publish_resumable`,
+  load guard `_load_model`).
+- Box cache: `transformer_resident_adaln_flash_fl2va_bf16_914cbb9c38f9` exists; no Flash ref2va leaf: the first
+  ref2va load converts about 28 GB (time unknown): the driver gets the resumable writer, as a `build` send first.
+Open: RULE.txt (before any clip), drive1793.py, job1793.sh, chain; table fix in private/fl2v-ref; note to sulphur.
+Window on the box told to Quad: 17:00-18:30 PST. This run ends about 16:57 PST: launch the chain detached, hand off waiting.
+Exact next step: write RULE.txt and commit; then drive1793.py from drive1789.py (model fx, cells voice + pictures).
