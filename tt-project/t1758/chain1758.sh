@@ -1,6 +1,6 @@
 #!/bin/bash
 # task 1758, project-host side: after the staging, device run 1 (job A: four clips, one process, first use), device run 2
-# (job B: four clips, a new process, warm caches), then the CPU backend, a clip a command. Each send holds the box lock
+# (job B: four clips, a new process, warm caches), then the CPU backend, two clips a command. Each send holds the box lock
 # only while it runs (device: plain lock; CPU: its CPU share, which a device job of anyone excludes). A send that stops
 # on time (rc 7) is sent again and goes on with the clips left; state in chain/ so a restart adopts what is done.
 set -uo pipefail
@@ -52,9 +52,9 @@ run ttA "" "bash $M/drv/box1758.sh tt A 570 1"; ra=$?
 run ttB "" "bash $M/drv/box1758.sh tt B 570 2"; rb=$?
 [ $rb = 0 ] || say "device run 2 rc $rb: $(tail -n 3 $C/ttB-*.log | tr '\n' ' ' | cut -c1-500)"
 rc=0
-for t in a d b c; do
-  run cpu-$t "--cpu" "bash $M/drv/box1758.sh cpu $t" || { rc=1; say "cpu $t failed"; }
-done
+# two clips a send (about 15 min of the lock's CPU share each): two turns in the shared lock's queue instead of four
+run cpu-ad "--cpu" "bash $M/drv/box1758.sh cpu a,d" || { rc=1; say "cpu a,d failed"; }
+run cpu-bc "--cpu" "bash $M/drv/box1758.sh cpu b,c" || { rc=1; say "cpu b,c failed"; }
 pull
 [ $rb = 0 ] && [ $rc = 0 ] && { say "CHAIN_END all runs in"; exit 0; }
 say "CHAIN_END with a failure: device run 2 rc $rb, cpu rc $rc"; exit 1

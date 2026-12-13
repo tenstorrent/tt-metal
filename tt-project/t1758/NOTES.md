@@ -65,3 +65,30 @@ Measure only, no_push. Order: message 5239 (obligation o724, due 10:30 PST 12-13
   header, handback; no_push "measure only"; say nothing was changed for order o759).
 - If the run ends first (about 09:25 PST): hand off `waiting`, retry_when
   `/home/smarton/fasth3/tt-metal/tt-project/harness/bin/ttp detach --check /home/smarton/fasth3/tt-metal/tt-project/state/runs/6978/t1758-chain2.rc`, wake_tier standard.
+
+## State 08:16 PST 12-13 (run 6978, after compaction 8: hand-off `waiting`)
+- Staging (detached `t1758-stage`, rc file tt-project/state/runs/6978/t1758-stage.rc): site, models tree, drivers, clips on the
+  box; weights copy at 421 of 825 MB at 08:14 PST (about 0.65 MB/s on the shared copy lane); then delta.tar.xz, then the assembly
+  under `ttp lock --cpu` (log line `assembly rc 0` = cell `stage` done). Safe to run again: `bash tt-project/t1758/stage1758.sh`.
+- Chain: `t1758-chain2` stopped by me before any send; relaunched as **`t1758-chain3`** (rc file
+  tt-project/state/runs/6978/t1758-chain3.rc) with the CPU clips two a send: sends are `ttA`, `ttB`, `cpu-ad` (a,d), `cpu-bc`
+  (b,c). State in tt-project/t1758/chain/ (chain.log; `CHAIN_END all runs in` = all rows in). It waits at most 60 min for the
+  staging's rc file, counted from 08:14 PST.
+- CPU backend import test on the box passed (scoring venv python 3.10.12, torch 2.14.1+cpu; the device backend's host torch
+  is 2.11.0+cpu: the table prints torch per process). The CPU record will have two processes (a,d and b,c).
+- yyz2-c31u02 at 08:09 PST: load 38, task 1740's xdec1740.py still at about 20 cores: the spec's condition for CPU scoring
+  there is not met, so the CPU clips stay on yyz2-c21u08.
+- Notes sent: `RATE: scorer-wide 11:00 PST`; obligation o724 progress at 07:54 and 08:15 PST (due 10:30 PST: record progress
+  again at the wake; receipt once the table is checked).
+- Orders o759 (message 5301) and o772 (message 5314) are for other tasks: nothing changed here for them.
+- Wake (retry_when = detach check of t1758-chain3.rc):
+  1. `tail -n 5 tt-project/t1758/chain/chain.log`. If the chain ended because the staging's rc file was late or the staging
+     failed: read `tail -n 3 tt-project/state/runs/6978/t1758-stage.log`, fix, rerun stage1758.sh detached, relaunch the chain
+     (`ttp detach t1758-chain4 --idle-ok "waits on the yyz2-c21u08 lock" -- bash tt-project/t1758/chain1758.sh <stage rc file>`).
+     A failed job: first error line and last 20 lines of chain/<name>-<k>.log and the box's jobs/ log before naming a cause.
+  2. `python3 tt-project/t1758/table1758.py --write | head -n 30`; check line 1 (the header by the order's rule) and each row.
+  3. Commit table.txt and chain/ with tp-commit; `ROWS scorer-wide:` note with the table; `ttp obligation receipt o724`.
+  4. result.json `done` with cells clips, stage, cpu-runs, device-runs, table, header, handback; `message` = header line, the
+     per-clip result, seconds a clip per backend, the folder command
+     (`ttp lock yyz2-c21u08 -- ssh yyz2-c21u08 "bash /mnt/raid/smarton/fasth3-c21u08/t1758/drv/box1758.sh folder <run> <dir>"`),
+     what is staged (ledger entry #9949), `no_push` "measure only".
