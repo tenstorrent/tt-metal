@@ -1,0 +1,46 @@
+# Blackhole LoudBox (8x p150). Two copies of the four models, one process per chip through
+# TT_VISIBLE_DEVICES: chips 0-3 are replica 0 and chips 4-7 are replica 1. Two questions run at the same
+# time; more questions wait in a queue.
+max_seq_len: 8192  # KV cache length per model
+precision: accuracy  # accuracy | performance | rollout (the GRPO rollout preset)
+engines:  # one process each
+  - replica: 0
+    visible_devices: "0"
+    mesh_shape: [1, 1]
+    trace_region_size: 50000000  # bytes per chip; holds 1 decode trace
+    placement: {base: 0}  # model id -> device index in this engine's mesh
+  - replica: 0
+    visible_devices: "1"
+    mesh_shape: [1, 1]
+    trace_region_size: 50000000
+    placement: {sft40: 0}
+  - replica: 0
+    visible_devices: "2"
+    mesh_shape: [1, 1]
+    trace_region_size: 50000000
+    placement: {grpo300: 0}
+  - replica: 0
+    visible_devices: "3"
+    mesh_shape: [1, 1]
+    trace_region_size: 50000000
+    placement: {qwen3: 0}
+  - replica: 1
+    visible_devices: "4"
+    mesh_shape: [1, 1]
+    trace_region_size: 50000000
+    placement: {base: 0}
+  - replica: 1
+    visible_devices: "5"
+    mesh_shape: [1, 1]
+    trace_region_size: 50000000
+    placement: {sft40: 0}
+  - replica: 1
+    visible_devices: "6"
+    mesh_shape: [1, 1]
+    trace_region_size: 50000000
+    placement: {grpo300: 0}
+  - replica: 1
+    visible_devices: "7"
+    mesh_shape: [1, 1]
+    trace_region_size: 50000000
+    placement: {qwen3: 0}

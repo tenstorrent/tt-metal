@@ -9,6 +9,7 @@ Base, SFT 40, SFT 40 + GRPO 300 and Qwen3-1.7B, all served with tt-transformers 
     python server.py --config configs/p150.yaml       # one Blackhole p150
     python server.py --config configs/quietbox.yaml   # Blackhole QuietBox, one process per chip
     python server.py --config configs/2x_p150_unconnected.yaml   # two unconnected p150s, one process each
+    python server.py --config configs/loudbox.yaml    # Blackhole LoudBox, two copies: two questions at a time
 
 then open http://<host>:8000.
 """
@@ -44,7 +45,8 @@ def _problem_set(name):
 
 
 def load_config(args):
-    """Returns (models, engines). Each engine is one process: its devices, mesh, and the models it serves."""
+    """Returns (models, engines). Each engine is one process: its devices, mesh, and the models it serves.
+    Engines with the same `replica` (default 0) together serve every model once, and answer one question at a time."""
     cfg = yaml.safe_load(Path(args.config).read_text())
     models = yaml.safe_load(Path(args.models).read_text())["models"]
     by_id = {m["id"]: m for m in models}
@@ -52,9 +54,9 @@ def load_config(args):
     shared.update(
         {k: getattr(args, k) for k in ("weight_cache", "calc_max_tokens", "calc_max_turns", "chat_max_tokens")}
     )
-    engines, placed = [], []
+    engines, placed = [], {}
     for i, e in enumerate(cfg["engines"]):
-        e = {**shared, **e, "index": i}
+        e = {**shared, "replica": 0, **e, "index": i}
         num_devices = e["mesh_shape"][0] * e["mesh_shape"][1]
         for mid, dev in e["placement"].items():
             if mid not in by_id:
@@ -62,10 +64,13 @@ def load_config(args):
             if not 0 <= dev < num_devices:
                 raise ValueError(f"{args.config}: engine {i} places {mid!r} on device {dev}, outside {e['mesh_shape']}")
         e["models"] = [by_id[mid] for mid in e["placement"]]
-        placed += list(e["placement"])
+        placed.setdefault(e["replica"], []).extend(e["placement"])
         engines.append(e)
-    if sorted(placed) != sorted(by_id):
-        raise ValueError(f"{args.config}: every model must be placed exactly once, got {placed}")
+    if sorted(placed) != list(range(len(placed))):
+        raise ValueError(f"{args.config}: replicas must be 0..n-1, got {sorted(placed)}")
+    for r, ids in placed.items():
+        if sorted(ids) != sorted(by_id):
+            raise ValueError(f"{args.config}: replica {r} must place every model exactly once, got {ids}")
     return models, engines
 
 
@@ -90,23 +95,29 @@ def create_app(models, engines):
                 loop.call_soon_threadsafe(q.put_nowait, (mid, kind, data))
 
     ctx = mp.get_context("spawn")
-    cancel = ctx.Event()
+    chips = [e["mesh_shape"][0] * e["mesh_shape"][1] for e in engines]
+    num_chips = sum(chips)
+    replicas = [
+        {"cancel": ctx.Event(), "engines": [], "engine_of": {}, "device_of": {}}
+        for _ in range(max(e["replica"] for e in engines) + 1)
+    ]
     procs = []
     for e in engines:
+        r = replicas[e["replica"]]
         in_q, out_q = ctx.Queue(), ctx.Queue()  # a killed engine can break its own out_q, not the others'
-        proc = ctx.Process(target=engine_main, args=(e, in_q, out_q, cancel), daemon=True)
+        proc = ctx.Process(target=engine_main, args=(e, in_q, out_q, r["cancel"]), daemon=True)
         proc.start()
         procs.append((proc, in_q))
         threading.Thread(target=pump, args=(out_q,), daemon=True).start()
-    engine_of = {mid: e["index"] for e in engines for mid in e["placement"]}
+        r["engines"].append(e["index"])
+        for mid, dev in e["placement"].items():
+            r["engine_of"][mid] = e["index"]
+            r["device_of"][mid] = sum(chips[: e["index"]]) + dev  # chip number across all engines
     model_ids = [m["id"] for m in models]
-    chips = [e["mesh_shape"][0] * e["mesh_shape"][1] for e in engines]
-    num_chips = sum(chips)
-    # chip number across all engines, shown on each card
-    device_of = {mid: sum(chips[: e["index"]]) + dev for e in engines for mid, dev in e["placement"].items()}
 
     app = FastAPI()
-    lock = asyncio.Lock()  # one question at a time: every model runs at batch 1
+    free = list(range(len(replicas)))  # every model runs at batch 1: one question per replica
+    waiting = []  # job ids, first come first served
     background = set()
 
     @app.get("/api/problem")
@@ -139,10 +150,11 @@ def create_app(models, engines):
             {
                 "engine": engine_state,
                 "device": f"tt-transformers · {num_chips} Blackhole chip{'s' if num_chips > 1 else ''}"
-                f"{f' · {len(engines)} processes' if len(engines) > 1 else ''} · {engines[0]['precision']}",
+                f"{f' · {len(engines)} processes' if len(engines) > 1 else ''}"
+                f"{f' · {len(replicas)} copies' if len(replicas) > 1 else ''} · {engines[0]['precision']}",
                 "models": [
                     {k: m[k] for k in ("id", "label", "tag", "repo", "mode", "sampling", "pass1")}
-                    | {"device": device_of[m["id"]]}
+                    | {"device": replicas[0]["device_of"][m["id"]]}
                     for m in models
                 ],
             }
@@ -160,13 +172,21 @@ def create_app(models, engines):
 
         async def stream():
             q = asyncio.Queue()
-            if lock.locked():
-                yield f"data: {json.dumps({'kind': 'queued'})}\n\n"
-            await lock.acquire()
+            waiting.append(job["job_id"])
+            position = None
+            try:
+                while waiting[0] != job["job_id"] or not free:
+                    if waiting.index(job["job_id"]) + 1 != position:
+                        position = waiting.index(job["job_id"]) + 1
+                        yield f"data: {json.dumps({'kind': 'queued', 'data': {'position': position}})}\n\n"
+                    await asyncio.sleep(0.25)
+                replica = replicas[free.pop(0)]
+            finally:
+                waiting.remove(job["job_id"])
             listeners[job["job_id"]] = (asyncio.get_running_loop(), q)
-            cancel.clear()
-            for _, in_q in procs:
-                in_q.put(job)
+            replica["cancel"].clear()
+            for i in replica["engines"]:
+                procs[i][1].put(job)
             remaining, stopped = set(model_ids), set()
 
             async def next_event():
@@ -176,7 +196,7 @@ def create_app(models, engines):
                         return await asyncio.wait_for(q.get(), timeout=1)
                     except asyncio.TimeoutError:
                         for mid in remaining - stopped:
-                            if not procs[engine_of[mid]][0].is_alive():
+                            if not procs[replica["engine_of"][mid]][0].is_alive():
                                 stopped.add(mid)
                                 q.put_nowait((mid, "error", "the engine process stopped, see the server log"))
                                 q.put_nowait((mid, "done", {"stop": "error"}))
@@ -189,9 +209,10 @@ def create_app(models, engines):
                             remaining.discard(mid)
                 finally:
                     listeners.pop(job["job_id"], None)
-                    lock.release()
+                    free.append(replicas.index(replica))
 
             try:
+                yield f"data: {json.dumps({'kind': 'start', 'data': {'devices': replica['device_of']}})}\n\n"
                 while remaining:
                     mid, kind, data = await next_event()
                     if kind == "done":
@@ -199,7 +220,7 @@ def create_app(models, engines):
                     yield f"data: {json.dumps({'model': mid, 'kind': kind, 'data': data})}\n\n"
             finally:
                 if remaining:  # the client went away
-                    cancel.set()
+                    replica["cancel"].set()
                 task = asyncio.get_event_loop().create_task(drain())
                 background.add(task)
                 task.add_done_callback(background.discard)

@@ -181,7 +181,7 @@ function newExchange(question, gold) {
     const c = document.createElement("div");
     c.className = "card";
     c.innerHTML = `<div class="card-head"><div class="row"><span class="name">${esc(m.label)}</span><span class="ans"></span></div>
-      <div class="tag">${esc(m.tag)} · GSM8K pass@1 ${m.pass1[0]}%${multiChip ? ` · chip ${m.device}` : ""}</div></div>
+      <div class="tag">${esc(m.tag)} · GSM8K pass@1 ${m.pass1[0]}%<span class="chipno">${multiChip ? ` · chip ${m.device}` : ""}</span></div></div>
       <div class="body cursor"></div><div class="card-foot"><span class="stat">waiting…</span><span class="turns"></span></div>`;
     $(".grid", ex).appendChild(c);
     cards[m.id] = {el: c, turns: [""], tools: [], raw: "", done: false, t0: performance.now(), dirty: false, gold};
@@ -251,7 +251,18 @@ async function ask(question, gold) {
         const line = buf.slice(0, k); buf = buf.slice(k + 2);
         if (!line.startsWith("data: ")) continue;
         const ev = JSON.parse(line.slice(6));
-        if (ev.kind === "queued") { for (const c of Object.values(cards)) $(".stat", c.el).textContent = "queued behind another question…"; continue; }
+        if (ev.kind === "queued") {
+          for (const c of Object.values(cards)) $(".stat", c.el).textContent = `in the queue: position ${ev.data.position}`;
+          continue;
+        }
+        if (ev.kind === "start") {
+          for (const [id, c] of Object.entries(cards)) {
+            c.t0 = performance.now();
+            $(".stat", c.el).textContent = "waiting…";
+            if ($(".chipno", c.el).textContent) $(".chipno", c.el).textContent = ` · chip ${ev.data.devices[id]}`;
+          }
+          continue;
+        }
         const card = cards[ev.model], m = MODELS.find(x => x.id === ev.model);
         if (!card) continue;
         if (ev.kind === "delta") { card.turns[card.turns.length - 1] += ev.data; card.raw += ev.data; card.tokens = (card.tokens || 0) + 1; schedule(card); }

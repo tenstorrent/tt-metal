@@ -30,13 +30,18 @@ Inference uses tt-transformers (`models/ttt_compat`), batch 1 per model.
 | [`configs/p150.yaml`](configs/p150.yaml) | one Blackhole p150 | all four models on one chip; each decode step runs one token per model in turn |
 | [`configs/quietbox.yaml`](configs/quietbox.yaml) | Blackhole QuietBox (4x p150) | one process per chip through `TT_VISIBLE_DEVICES`; prefill, decode and host sampling of the four models run in parallel |
 | [`configs/quietbox_mesh.yaml`](configs/quietbox_mesh.yaml) | Blackhole QuietBox (4x p150) | one process opens a `[1, 4]` mesh, one model per `[1, 1]` submesh; the decodes run in parallel, the prefills take turns |
+| [`configs/loudbox.yaml`](configs/loudbox.yaml) | Blackhole LoudBox (8x p150) | two copies of the four models, one process per chip: chips 0–3 and chips 4–7 each answer one question at the same time |
 | [`configs/2x_p150_unconnected.yaml`](configs/2x_p150_unconnected.yaml) | two p150 cards with no ethernet link | one process per card, each seeing only its card through `TT_VISIBLE_DEVICES` (as in [`configurations/split_1_1`](../configurations/split_1_1/rank_bindings.yaml)); two models per card |
 
 A config is a list of `engines`. Each engine is one process with its own mesh: `visible_devices`
 (optional, sets `TT_VISIBLE_DEVICES`), `mesh_shape`, `trace_region_size`, and `placement`, which maps
-model ids to devices of that mesh. Every model is placed exactly once, so other splits only need a new
-yaml. Only `p150.yaml` was run; the QuietBox and two-card configs were not. `precision` picks the tt-transformers preset: `accuracy`, `performance`, or `rollout` (the
-`bf16_attn_bfp8_mlp` preset the GRPO rollouts use; needs `ttml`).
+model ids to devices of that mesh. The engines with the same `replica` (default 0) place every model
+exactly once and answer one question at a time; more replicas answer more questions at the same time,
+and the other questions wait in a queue. Other splits only need a new yaml.
+
+Only `p150.yaml` was run on hardware; the QuietBox, LoudBox and two-card configs were not. `precision`
+picks the tt-transformers preset: `accuracy`, `performance`, or `rollout` (the `bf16_attn_bfp8_mlp`
+preset the GRPO rollouts use; needs `ttml`).
 
 ## Run
 
@@ -57,8 +62,9 @@ card's eval), `--calc-max-turns` (16), `--chat-max-tokens` (6144, for Qwen3 thin
 
 ## How it works
 
-- `server.py`: FastAPI. It sends each question to every engine and merges their streams. One question
-  runs at a time; closing the page cancels it.
+- `server.py`: FastAPI. It sends each question to the engines of a free replica and merges their streams.
+  Each replica answers one question at a time; the other questions wait, first come first served.
+  Closing the page cancels its question.
 - `engine.py`: each engine process owns its mesh. Each model is a single-model `Generator` on its device.
   A model's answer is a Python generator that asks for a prefill or one decode step and gets logits
   back, so the tool loop is ordinary code. Each step, the engine issues a traced decode for every active
@@ -73,5 +79,6 @@ card's eval), `--calc-max-turns` (16), `--chat-max-tokens` (6144, for Qwen3 thin
 - `GET /api/problem?set=gsm8k|gsm-hard`: a random test problem, `{"set", "index", "question", "answer"}`.
 - `POST /api/solve` with `{"question": str, "greedy": bool, "thinking": bool}`: Server-Sent Events, one
   `{"model", "kind", "data"}` per line. `kind` is `delta` (new text), `tool` (`{"expression", "result"}`),
-  `turn`, `error` or `done` (`{"tokens", "seconds", "tok_per_s", "stop"}`). A `{"kind": "queued"}` line
-  comes first when another question runs.
+  `turn`, `error` or `done` (`{"tokens", "seconds", "tok_per_s", "stop"}`). While the question waits for a
+  free replica, `{"kind": "queued", "data": {"position"}}` comes each time its position changes. Then
+  `{"kind": "start", "data": {"devices"}}` gives the chip of each model.
