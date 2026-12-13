@@ -89,3 +89,36 @@ Open for the wake
    carry the difference video); VBench verdict against the measured spread.
 5. TABLE.md; notes `ROWS flash still:` and `REST flash:`; reconcile line; model card line; `ttp obligation receipt o749`.
 6. Console clips of the new text prompts: none exist (say so, or make them with a marked copy of t1739/console1739.py).
+
+## State at 08:52 PST (run 6992, after the 3rd compaction)
+
+Done:
+- Text device job (yyz2-c21u08): 6 pairs, same noise 6 of 6, padded 73728. Seconds in
+  /home/smarton/fasth3/private/flash-still/rows/text-seconds.txt: stock 13.75-14.16 (mean 14.03),
+  arm 9.99-10.29 (mean 10.20), saved 3.76-3.92; gap to 8.0 s 1.99-2.29 s. Arm split: text enc 0.16,
+  set-up 0.21, forward 1 2.03, forwards 2-6 1.263 each (stock 2.036), audio 0.06, video dec 1.39.
+- Text flicker at crf 23 (rows/flicker-text-*.json; rows/post-text.log): st1 s42 stock 0.0192 / arm 0.178
+  (x9.3), st1 s43 0.0111 / 0.165 (x14.9): line 3 MISSES on both read so far. st2, st3 pending in post1762.
+- Sheets looked at: text-st1-s42, text-st1-s43 (changed scene, no smear / pasted panel / blur / lost
+  identity at sheet scale), fl-s42, fl-s43, fl-s44.
+- First+last (record of task 1736, padded 77824): rows/fl-table.txt. Timing marks of s42 (clip JSONs under
+  /home/smarton/fasth3/data/flash-sol/out/fl1736-{stock,sol5d1}/): arm: text enc 0.02, picture enc 0.16,
+  denoise 9.70 = first forward with its set-up 2.22 (dense forward 2.13 + set-up 0.09) + 5 x 1.492,
+  audio 0.06, video dec 1.39, gaps 0.07, call 11.39. Stock: text enc 0.40, picture enc 0.16, denoise 12.83 =
+  2.20 + 5 x 2.124, audio 0.06, video dec 1.38, call 14.93. The earlier line "set-up 0.75 | 6 forwards 8.95"
+  counted the dense first forward as a sparse one: do not use it. Of seed 42's 3.54 s saved, 3.16 s is the
+  five forwards and 0.38 s is stock's text encode that the arm had cached.
+- scripts/tpic.py (private/flash-still) prints the text flicker, background and VBench rows.
+- tt-project/t1762/clean1762.sh removes this task's .yuv frames on yyz2-c21u08 (detached clean1762b,
+  log /home/smarton/fasth3/data/flash-still/clean.log). Folder and ledger entry #9954 stay.
+
+Running (rc files in tt-project/state/runs/6992/): post1762 (flicker, bg rows, sheets, pairs; log
+rows/post-text.log ends with "POST-TEXT DONE"), vb1762text (VBench of 14 clips, logs
+/home/smarton/fasth3/data/flash-still/vb/logs/), clean1762b.
+
+Next:
+1. post1762 done: `python3 -I scripts/tpic.py > rows/text-picture.txt`; look at sheets text-st2-*, text-st3-*;
+   ffprobe the 9 pairs.
+2. vb1762text done: VBench verdict per dimension against spread A and B.
+3. TABLE.md, notes `ROWS flash still:` and `REST flash:`, obligation o749 receipt, result.json (message =
+   the chat answer; cells record-read, text-still-s42, text-still-s43, fl-s42, fl-s43, fl-s44, stage-split).
