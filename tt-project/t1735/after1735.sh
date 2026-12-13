@@ -19,6 +19,7 @@ echo "$(TZ=America/Los_Angeles date '+%H:%M:%S PST') $L: copied $(ls $Q/out/$L/w
 J() { [ -s $Q/out/$2/results.jsonl ] || return 0; nice -n 19 python3 -I $Q/cpu/judge1735.py "$1" $Q/out/$2 "$3" $(case $2 in eros-*) echo yyz2-d35u02;; *) echo blx04;; esac) $Q/out/$2/judge.json > $Q/out/$2/judge.md.new 2>> $Q/after.log && mv $Q/out/$2/judge.md.new $Q/out/$2/judge.md; }
 J "LightX2V ref2v, 4 forwards" lx-ref $Q/out/lx-fl
 J "ErosMax with references (v1t), 6 forwards" eros-ref $Q/out/eros-fl
+J "ErosMax with references (v1t), 6 forwards, woman scene W (woman pictures, rule item 5 alone)" eros-w2 -
 J "LightX2V ref2v, 4 forwards, prompt with the guide's voice tag" lx-tag -
 J "ErosMax with references (v1t), 6 forwards, prompt with the guide's voice tag" eros-tag -
 N=$(cat $Q/out/$L/measures-$L.jsonl 2>/dev/null | wc -l); C=$(grep -c '"total_s"' $Q/out/$L/results.jsonl 2>/dev/null)

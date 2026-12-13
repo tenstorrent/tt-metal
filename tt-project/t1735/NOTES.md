@@ -230,3 +230,10 @@ Next step, exactly:
 - lx-tag (blx04 job 730) completed; its 9 tracks measured on c31u02 (nvb-s43 sB 0.08, nvb-s44 sB 0.17: the tag does not bring voice B to matching on woman... man scene, to be judged by the rule table).
 - after1735.sh now judges eros-w too. Detached after-w1 (run 6858: eros-w then lx-tag) copies tracks and starts the measures; second call of the same hook brings the measures back.
 - Next: after1735.sh eros-w (again, brings measures, writes judge.md), after1735.sh lx-tag; after eros-tag ends: after1735.sh eros-tag; folders voice-ref/lightx2v-woman, erosmax-woman; ROWS notes; RULE addendum if not yet; verdict note 02:30 PST with both folder paths; ttp obligation receipt o691.
+
+## 01:05 PST run 6864
+- Sync look sheets made on c31u02 (look1735.py; data/t1735/look/*.png): lx-ref va-s42, lx-w vb-s42, eros-ref va-s42, eros-w va-s42/vb-s42. Mouths open during the line's span in all; no visible lag at 6 frames per clip. This is the proxy plus a look (not SyncNet), coarse. Note both ErosMax "w" clips show the MAN.
+- BUG FOUND: eros-w (ErosMax woman scene) is invalid. The box's bin/job1735d.sh was a stale copy without T1735_PICS, so it rendered set/ (man) pictures with the woman prompt; va-s42 is byte-identical to eros-ref va-s42. Withdraw "ErosMax misses voice B even with a woman in the picture". Fixed script deployed to yyz2-d35u02 (md5 677b5078...). Rerun: chain1735h.sh (label eros-w2, state data/t1735/chainh.state, log chainh.log), detached as chain-h in run 6864. after1735.sh now judges eros-w2 too (copied to data/t1735/job/).
+- lx-w used the woman pictures (frames show her): LightX2V woman-scene rows stand.
+- eros-tag (gtag, man pictures, tag prompt) rc 0 08:41 UTC; after-tag detached to copy and measure.
+- Next: after1735.sh eros-w2 (twice: copy, then fetch); judge; then folders/README (erosmax-woman must use eros-w2, not eros-w); verdict note by 02:30 PST.
