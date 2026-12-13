@@ -6,8 +6,9 @@
 
 `TtPrefillRuntime` builds and drives `MODEL_CLS` with fixed keyword lists, and a knob the transformer
 does not name is swept into `**block_kwargs` and raises in `TtV4Block` only after mesh bring-up and the
-checkpoint load. These tests bind the call sites, read off the runtime's source, against the V4
-signatures, and check the runtime's and adapter's V4-specific rules.
+checkpoint load. These tests record the keywords that reach `MODEL_CLS` from the real build path,
+bind the other call sites, read off the runtime's source, against the V4 signatures, and check the
+runtime's and adapter's V4-specific rules.
 
 Hardware-free: no mesh, no weights, no checkpoint.
 """
@@ -37,12 +38,12 @@ _ADAPTERS = [
 ]
 
 
-def _call_sites(callee: str, expected: int = 1) -> list[ast.Call]:
-    """The calls to `callee` in `TtPrefillRuntime`, read off the source."""
+def _call_sites(callee: str, expected: int = 1, *, bindable: bool = True) -> list[ast.Call]:
+    """The calls to `callee` in `TtPrefillRuntime`, read off the source; `bindable=False` only counts them."""
     tree = ast.parse(_RUNTIME_SRC.read_text(encoding="utf-8"))
     calls = [node for node in ast.walk(tree) if isinstance(node, ast.Call) and ast.unparse(node.func) == callee]
     assert len(calls) == expected, f"expected {expected} {callee} call site(s), found {len(calls)}"
-    for call in calls:
+    for call in calls if bindable else ():
         assert not any(isinstance(arg, ast.Starred) for arg in call.args) and all(
             kw.arg or ast.unparse(kw.value).startswith("self._seed_kwargs(") for kw in call.keywords
         ), f"{callee} is called with */** expansion, which this test cannot bind"
@@ -53,8 +54,27 @@ def _bind(func, call: ast.Call, *leading) -> None:
     inspect.signature(func).bind(*leading, *[None] * len(call.args), **{kw.arg: None for kw in call.keywords if kw.arg})
 
 
+def _model_cls_kwargs() -> list[str]:
+    """The keywords V4's runtime passes to `MODEL_CLS`, recorded at the constructor.
+
+    `_new_model` forwards its keywords with `**`, so they cannot be read off one call site; the real
+    `_build_model_layers` runs on a bare runtime with a recording `MODEL_CLS` instead, through whatever
+    `_new_model` V4 resolves. The source checks keep that the only build path.
+    """
+    _call_sites("self.MODEL_CLS", bindable=False)
+    _call_sites("self._new_model")
+    runtime = object.__new__(TtV4Runtime)
+    runtime.config = Mock(mtp_levels=0)
+    runtime.mesh_device = runtime.hf_config = runtime.mtp_predictor = None
+    runtime.MODEL_CLS = Mock()
+    runtime._build_model_layers(None, {})
+    runtime.MODEL_CLS.assert_called_once()
+    assert not runtime.MODEL_CLS.call_args.args, "MODEL_CLS takes keywords only; the test needs updating"
+    return list(runtime.MODEL_CLS.call_args.kwargs)
+
+
 def test_every_runtime_kwarg_binds_to_the_transformer_or_the_block():
-    passed = [kw.arg for kw in _call_sites("self.MODEL_CLS")[0].keywords]
+    passed = _model_cls_kwargs()
     named = set(inspect.signature(TtV4Transformer.__init__).parameters)
     accepted = set(inspect.signature(TtV4Block.__init__).parameters)
     orphans = [k for k in passed if k not in named and k not in accepted]

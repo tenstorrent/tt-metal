@@ -13,6 +13,11 @@ from helpers.constraints import get_valid_math_fidelities
 from helpers.data_format_inference import data_formats
 from helpers.device import BootMode
 from helpers.format_config import DataFormat, InputOutputFormat
+from helpers.golden_generator.heavyweight.operations import (
+    QUASAR,
+    Op,
+    get_golden,
+)
 from helpers.golden_generators import (
     TILE_DIM,
     MatmulGolden,
@@ -41,6 +46,10 @@ from helpers.param_config import (
 from helpers.perf.core import create_test_or_perf_config
 from helpers.stimuli_config import StimuliConfig
 from helpers.stimuli_generator import StimuliSpec, generate_stimuli
+from helpers.test_config import (
+    should_compute_direct_golden,
+    skip_if_direct_golden_unsupported,
+)
 from helpers.test_variant_parameters import (
     CRK_TILE_DIMM,
     DEST_SYNC,
@@ -209,6 +218,25 @@ def matmul_transpose_modes(math_fidelity, register_format_hint):
     return [Transpose.No, Transpose.Yes]
 
 
+def transpose_matmul_b_golden(src_B, input_format_B, tile_cnt_B, input_B_dimensions):
+    """Golden B operand for UNPACK_TRANS_FACES: faces and the elements within each face transposed."""
+    t_matrix = get_golden_generator(TransposeGolden)
+    src_B = t_matrix.transpose_faces_multi_tile(
+        src_B,
+        input_format_B,
+        num_tiles=tile_cnt_B,
+        tilize=True,
+        input_dimensions=input_B_dimensions,
+    )
+    return t_matrix.transpose_within_faces_multi_tile(
+        src_B,
+        input_format_B,
+        num_tiles=tile_cnt_B,
+        untilize=True,
+        input_dimensions=input_B_dimensions,
+    )
+
+
 def matmul_tiny_transpose_modes(
     input_tile_dimensions, math_fidelity, register_format_hint
 ):
@@ -251,6 +279,36 @@ MATMUL_FORMAT = (
 )
 
 FULL_MATMUL_SHAPES = [((TILE_DIM, TILE_DIM), (TILE_DIM, TILE_DIM))]
+
+
+def heavyweight_golden_applies(
+    *,
+    formats,
+    transpose,
+    rt_dim,
+    ct_dim,
+    kt_dim,
+    input_A_tile_dimensions,
+    input_B_tile_dimensions,
+):
+    """Whether this parametrization is one the heavyweight golden covers.
+
+    One 32x32 tile each way, no transpose, no MX, no 2x register format. That
+    slice is the one compared against hardware by hand, and no CI job rechecks
+    it.
+    """
+    return (
+        rt_dim == ct_dim == kt_dim == 1
+        and transpose == Transpose.No
+        and formats.input_format == formats.input_format_B
+        and not formats.input_format.is_mx_format()
+        and not formats.output_format.is_mx_format()
+        and formats.register_format_hint is None
+        and tuple(input_A_tile_dimensions) == (TILE_DIM, TILE_DIM)
+        and tuple(input_B_tile_dimensions) == (TILE_DIM, TILE_DIM)
+    )
+
+
 TINY_MATMUL_SHAPE_CASES = [((16, 16), (16, 16))] + [
     ((height, 32), (32, width))
     for height in (1, 2, 4, 8, 16, 32)
@@ -364,6 +422,11 @@ def test_matmul(
         tile_dimensions=input_B_tile_dimensions,
     )
 
+    # What the StimuliConfig below writes to L1: the tensors, unless the golden
+    # has already packed them. Bound out here because a perf run skips the
+    # golden entirely and still has to write its stimuli.
+    stimuli_A, stimuli_B = tilized_A.flatten(), tilized_B.flatten()
+
     if not is_perf:
         torch_format = format_dict[formats.output_format]
         src_A_golden = src_A
@@ -387,21 +450,8 @@ def test_matmul(
             )
 
         if unpack_transpose_faces == Transpose.Yes:
-            t_matrix = get_golden_generator(TransposeGolden)
-
-            src_B_golden = t_matrix.transpose_faces_multi_tile(
-                src_B_golden,
-                formats.input_format_B,
-                num_tiles=tile_cnt_B,
-                tilize=True,
-                input_dimensions=input_B_dimensions,
-            )
-            src_B_golden = t_matrix.transpose_within_faces_multi_tile(
-                src_B_golden,
-                formats.input_format_B,
-                num_tiles=tile_cnt_B,
-                untilize=True,
-                input_dimensions=input_B_dimensions,
+            src_B_golden = transpose_matmul_b_golden(
+                src_B_golden, formats.input_format_B, tile_cnt_B, input_B_dimensions
             )
 
         formats_config = data_formats(
@@ -415,19 +465,14 @@ def test_matmul(
         )[0]
         pack_src_format = formats_config.pack_src
 
-        generate_golden = get_golden_generator(MatmulGolden)
-        golden_tensor = generate_golden(
-            src_A_golden,
-            src_B_golden,
-            formats.output_format,
-            math_fidelity,
-            input_A_dimensions=input_A_dimensions,
-            input_B_dimensions=input_B_dimensions,
-            tilize=False,
-            input_A_format=formats.input_format,
-            input_B_format=formats.input_format_B,
-            math_format=pack_src_format,  # For accumulation of results in matmul we require to calculate in pack_src_format.
-            dest_acc=dest_acc,
+        use_heavyweight = heavyweight_golden_applies(
+            formats=formats,
+            transpose=unpack_transpose_faces,
+            rt_dim=rt_dim,
+            ct_dim=ct_dim,
+            kt_dim=kt_dim,
+            input_A_tile_dimensions=input_A_tile_dimensions,
+            input_B_tile_dimensions=input_B_tile_dimensions,
         )
         golden_dimensions = (input_A_dimensions[0], input_B_dimensions[1])
         golden_format = (
@@ -435,7 +480,55 @@ def test_matmul(
             if formats.output_format.is_mx_format()
             else formats.output_format
         )
-        if output_tile_dimensions[0] < 16 and output_tile_dimensions[1] == 16:
+
+        # Bound either way, so a run mode that reaches the comparison without a
+        # golden fails on the assert instead of a NameError.
+        golden_tensor = None
+        if use_heavyweight:
+            # L1-layout in and out, so no tilize afterwards.
+            skip_if_direct_golden_unsupported("the heavyweight matmul golden")
+            if should_compute_direct_golden():
+                generate_golden = get_golden(Op.Matmul, QUASAR, math_fidelity)
+                # Packed once and shared, so the StimuliConfig writes the same
+                # bytes the golden read. One format list for both calls, so the
+                # pack and the decode cannot disagree about an operand.
+                operand_formats = [formats.input_format, formats.input_format_B]
+                stimuli_A, stimuli_B = generate_golden.pack_stimuli(
+                    [stimuli_A, stimuli_B], operand_formats
+                )
+                golden_tensor = generate_golden.run(
+                    [stimuli_A, stimuli_B],
+                    operand_formats,
+                    formats.output_format,
+                    dest_acc=dest_acc == DestAccumulation.Yes,
+                    # A Float32 input does not name its own register family, so
+                    # a 16-bit Dest needs the format the harness configured.
+                    dest_format=(
+                        None
+                        if dest_acc == DestAccumulation.Yes
+                        else formats_config.unpack_A_dst
+                    ),
+                )
+        else:
+            generate_golden = get_golden_generator(MatmulGolden)
+            golden_tensor = generate_golden(
+                src_A_golden,
+                src_B_golden,
+                formats.output_format,
+                math_fidelity,
+                input_A_dimensions=input_A_dimensions,
+                input_B_dimensions=input_B_dimensions,
+                tilize=False,
+                input_A_format=formats.input_format,
+                input_B_format=formats.input_format_B,
+                math_format=pack_src_format,  # For accumulation of results in matmul we require to calculate in pack_src_format.
+                dest_acc=dest_acc,
+            )
+
+        # The existing golden returns a logical matrix, so lay it out in tile order.
+        if not use_heavyweight and (
+            output_tile_dimensions[0] < 16 and output_tile_dimensions[1] == 16
+        ):
             tile_rows, tile_cols = output_tile_dimensions
             golden_tensor = (
                 golden_tensor.reshape(
@@ -448,7 +541,7 @@ def test_matmul(
                 .flatten()
                 .to(format_dict[golden_format])
             )
-        else:
+        elif not use_heavyweight:
             golden_tensor = tilize_block(
                 golden_tensor,
                 dimensions=golden_dimensions,
@@ -499,9 +592,9 @@ def test_matmul(
         LOOP_FACTOR(loop_factor),
     ]
     variant_stimuli = IndependentMatmulStimuliConfig(
-        tilized_A.flatten(),
+        stimuli_A,
         formats.input_format,
-        tilized_B.flatten(),
+        stimuli_B,
         formats.input_format_B,
         formats.output_format,
         input_A_tile_dimensions=input_A_shape.tile_dims,

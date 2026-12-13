@@ -983,7 +983,7 @@ inline void unpack_to_dest_tile_done(std::uint32_t &context_id, const std::uint3
     TTI_SETADCXX(p_setadc::UNP_A, FACE_C_DIM - 1, 0x0);
     // Context number 0, so the current context is used (CfgContextOffset already selects it)
     TTI_UNPACR(
-        SrcA,
+        p_srcs::SrcA,
         0 /*AddrMode*/,
         0 /*CfgContextCntInc*/,
         0 /*CfgContextId*/,

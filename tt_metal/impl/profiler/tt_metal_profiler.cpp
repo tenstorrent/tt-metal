@@ -1060,6 +1060,23 @@ std::vector<CoreCoord> getVirtualCoresForProfiling(
             const CoreCoord curr_core = device->virtual_core_from_logical_core(core, CoreType::ETH);
             virtual_cores.push_back(curr_core);
         }
+        // The idle ethernet firmware flushes its ERISC0 buffer like the active one, but its zones are only read
+        // when TT_METAL_DEVICE_PROFILER_IDLE_ETH or the RISC-V counter capture asks for them, on Blackhole only.
+        const bool read_idle_eth = env.get_rtoptions().get_profiler_do_idle_eth_cores() ||
+                                   env.get_rtoptions().get_profiler_riscv_pmc_enabled();
+        if (read_idle_eth && env.get_hal().get_arch() != tt::ARCH::BLACKHOLE) {
+            static bool warned = false;
+            if (!warned) {
+                warned = true;
+                log_warning(
+                    tt::LogMetal, "TT_METAL_DEVICE_PROFILER_IDLE_ETH reads idle ethernet cores on Blackhole only");
+            }
+        } else if (read_idle_eth) {
+            for (const CoreCoord& core : device->get_inactive_ethernet_cores()) {
+                const CoreCoord curr_core = device->virtual_core_from_logical_core(core, CoreType::ETH);
+                virtual_cores.push_back(curr_core);
+            }
+        }
     }
 
     if (env.get_rtoptions().get_profiler_do_dispatch_cores()) {
@@ -1072,7 +1089,14 @@ std::vector<CoreCoord> getVirtualCoresForProfiling(
         }
     }
 
-    return virtual_cores;
+    // A dispatch core type of ETH puts the idle ethernet cores in the dispatch pool too.
+    std::vector<CoreCoord> unique_cores;
+    for (const CoreCoord& core : virtual_cores) {
+        if (std::find(unique_cores.begin(), unique_cores.end(), core) == unique_cores.end()) {
+            unique_cores.push_back(core);
+        }
+    }
+    return unique_cores;
 }
 
 void ReadDeviceProfilerResults(

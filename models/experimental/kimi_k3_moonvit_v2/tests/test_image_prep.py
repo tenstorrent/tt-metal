@@ -45,6 +45,24 @@ def random_image(width: int, height: int, seed: int = 0) -> Image.Image:
     return Image.frombytes("RGB", (width, height), rng.bytes(3 * width * height))
 
 
+def mode_image(mode: str, width: int, height: int, transparency: bool = False, seed: int = 0) -> Image.Image:
+    """A random image of `mode`, optionally with the transparency information Pillow reads from a PNG tRNS chunk."""
+    rng = np.random.default_rng(seed)
+    if mode == "1":
+        image = Image.fromarray(rng.integers(0, 2, (height, width), dtype=np.uint8) * 255).convert("1")
+    elif mode == "I;16":
+        image = Image.frombytes(mode, (width, height), rng.bytes(2 * width * height))
+    else:
+        bands = len(Image.new(mode, (1, 1)).getbands())
+        image = Image.frombytes(mode, (width, height), rng.bytes(bands * width * height))
+    if mode in ("P", "PA"):
+        image.putpalette(rng.bytes(768))
+    if transparency:
+        # A palette alpha table, or a color key (one gray level for L, a three-channel tuple for RGB).
+        image.info["transparency"] = rng.bytes(256) if mode == "P" else image.getpixel((0, 0))
+    return image
+
+
 def hf_plan(width: int, height: int, cfg: dict) -> image_prep.ResizePlan:
     r = navit_resize_image(
         width,
@@ -128,17 +146,59 @@ def test_accepts_under_limit(config, size):
     assert pixel_values.shape == (h * w, 3, config.patch_size, config.patch_size)
 
 
-NON_RGB_MODES = ("RGBA", "LA", "PA", "L", "P", "1", "CMYK", "I;16")
+NON_RGB = (
+    ("RGBA", False),
+    ("LA", False),
+    ("PA", False),
+    ("P", True),
+    ("L", True),
+    ("RGB", True),
+    ("L", False),
+    ("P", False),
+    ("1", False),
+    ("CMYK", False),
+    ("I;16", False),
+)
+NON_RGB_IDS = [f"{mode}{'+tRNS' if transparency else ''}" for mode, transparency in NON_RGB]
+NON_RGB_SIZES = ((35, 35), (100, 57), (8000, 300), (300, 8000))
+NON_RGB_SIZE_IDS = ["35x35", "100x57", "8000x300_resized", "300x8000_resized"]
 
 
-@pytest.mark.parametrize("mode", NON_RGB_MODES)
-def test_rejects_non_rgb(config, expect_error, monkeypatch, mode):
-    def no_resize(*args, **kwargs):
-        raise AssertionError("the mode check must come before the resize")
+@pytest.mark.parametrize("size", NON_RGB_SIZES, ids=NON_RGB_SIZE_IDS)
+@pytest.mark.parametrize("mode, transparency", NON_RGB, ids=NON_RGB_IDS)
+def test_non_rgb_matches_hf(config, processor, mode, transparency, size):
+    image = mode_image(mode, *size, transparency=transparency)
+    pixel_values, grid_thws = image_prep.image_to_patches(image.copy(), config)
+    hf_pixel_values, hf_grid_thws = hf_preprocess(processor, image)
+    assert torch.equal(grid_thws, hf_grid_thws)
+    assert pixel_values.dtype == hf_pixel_values.dtype and torch.equal(pixel_values, hf_pixel_values)
 
-    monkeypatch.setattr(Image.Image, "resize", no_resize)
-    with expect_error(ValueError, f"image mode '{mode}' is not supported"):
-        image_prep.image_to_patches(Image.new(mode, (35, 35)), config)
+
+def test_chessboard():
+    board = image_prep.chessboard(20, 28)
+    assert board.dtype == np.uint8 and board.shape == (20, 28, 1)
+    white, gray = image_prep.CHESSBOARD_WHITE, image_prep.CHESSBOARD_GRAY
+    assert (board[:8, :8] == white).all() and (board[:8, 8:16] == gray).all() and (board[:8, 16:24] == white).all()
+    assert (board[8:16, :8] == gray).all() and (board[8:16, 8:16] == white).all()
+    assert (board[16:, :8] == white).all() and (board[:8, 24:] == gray).all()
+
+
+def test_transparent_pixels_show_the_chessboard(config):
+    """Opaque pixels keep their colour, clear ones show the board, and half-clear ones are the truncated mean."""
+    rgba = np.zeros((16, 16, 4), np.uint8)
+    rgba[:, :, :3] = (10, 100, 201)
+    rgba[:8, :, 3] = 255
+    rgba[8:, 8:, 3] = 128
+    out = image_prep.resize_image(Image.fromarray(rgba), config)
+    assert out.shape == (28, 28, 3)
+    assert (out[:8, :16] == (10, 100, 201)).all()
+    assert (out[8:16, :8] == image_prep.CHESSBOARD_GRAY).all()
+    half = np.float32(128) / np.float32(255)
+    expected = (half * np.float32([10, 100, 201]) + (1 - half) * np.float32(image_prep.CHESSBOARD_WHITE)).astype(
+        np.uint8
+    )
+    assert (out[8:16, 8:16] == expected).all()
+    assert not out[16:].any() and not out[:, 16:].any()
 
 
 @pytest.mark.parametrize(
@@ -168,6 +228,43 @@ def test_image_to_patches_matches_hf(config, processor, size):
     assert pixel_values.dtype == hf_pixel_values.dtype and torch.equal(pixel_values, hf_pixel_values)
 
 
+@pytest.mark.parametrize("size", SIZES, ids=[f"{w}x{h}" for w, h in SIZES])
+def test_resize_array_matches_resize_image(config, size):
+    image = random_image(*size)
+    expected = image_prep.resize_image(image, config)
+    actual = image_prep.resize_array(np.asarray(image), config)
+    assert actual.dtype == np.uint8 and np.array_equal(actual, expected)
+
+
+def test_resize_array_skips_pil_at_scale_one(config, monkeypatch):
+    """An image the plan does not shrink is only padded: at scale 1 Pillow's resize returns a copy."""
+
+    def no_resize(*args, **kwargs):
+        raise AssertionError("an image that needs no resize must not go through PIL")
+
+    pixels = np.asarray(random_image(100, 57))
+    monkeypatch.setattr(Image.Image, "resize", no_resize)
+    monkeypatch.setattr(Image, "fromarray", no_resize)
+    padded = image_prep.resize_array(pixels, config)
+    assert padded.shape == (84, 112, 3)
+    assert np.array_equal(padded[:57, :100], pixels) and not padded[57:].any() and not padded[:, 100:].any()
+
+
+@pytest.mark.parametrize(
+    "media",
+    [
+        np.zeros((28, 28, 3), np.float32),
+        np.zeros((28, 28), np.uint8),
+        np.zeros((28, 28, 4), np.uint8),
+        np.zeros((0, 28, 3), np.uint8),
+    ],
+    ids=["float32", "2d", "rgba", "empty"],
+)
+def test_resize_array_rejects(config, expect_error, media):
+    with expect_error(ValueError, "expected a non-empty uint8 RGB"):
+        image_prep.resize_array(media, config)
+
+
 def test_padding_is_black(config):
     """35x35 is padded to 56x56: patches 0 and 1 of each side are real, 2 is half pad, 3 is all pad."""
     image = random_image(35, 35)
@@ -195,6 +292,14 @@ def test_preprocessor_defaults(config, media_proc_cfg):
     assert config.merge_kernel_size == (m, m)
     assert media_proc_cfg["image_mean"] == [image_prep.IMAGE_MEAN] * 3
     assert media_proc_cfg["image_std"] == [image_prep.IMAGE_STD] * 3
+    assert media_proc_cfg["transparent_bg_fill_stage"] == "after_resize"
+    assert media_proc_cfg["transparent_bg_config"] == {
+        "pattern": "chessboard",
+        "chessboard_square_size": image_prep.CHESSBOARD_SQUARE,
+        "chessboard_square_on_top_left": True,
+        "chessboard_white_value": image_prep.CHESSBOARD_WHITE,
+        "chessboard_gray_value": image_prep.CHESSBOARD_GRAY,
+    }
 
 
 def test_prepare_host_inputs_from_image(config):

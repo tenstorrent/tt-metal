@@ -18,11 +18,52 @@ rather than duplicating per-op LLK status (that duplication is what previously d
 ## Framing (why the gate is the boundary)
 
 The op has two factories, the Quasar-native factory and the Metal 2.0 (DFB) factory, and
-`select_program_factory` throws for an op outside both slices, on every arch. So `matches_metal_v2_slice`
-(the DFB/v2 gate in `binary_ng_device_operation.cpp`), with the native gate, **is** the op's capability
-boundary: anything it rejects has no working path, on Quasar or on Wormhole/Blackhole. All Quasar DFB runs are
+`select_program_factory` throws for an op outside both slices, on every arch. On Wormhole/Blackhole,
+`matches_metal_v2_slice` (the DFB/v2 gate in `binary_ng_device_operation.cpp`) **is** the op's capability boundary.
+On Quasar the native gate is: `matches_metal_v2_slice` admits nothing there unless `TTNN_QSR_NATIVE=0` (the
+reference arm). Anything that the boundary rejects has no working path. All Quasar DFB runs are
 also **slow-dispatch-only** (`tt_metal/impl/program/dispatch.cpp`).
 (Line-number citations were dropped on purpose — they rot on rebase; grep the symbol.)
+
+## The Metal 2.0 factory on Quasar (fenced)
+
+With the native factory on, the Metal 2.0 factory runs nothing on Quasar. Before the fence, a census of 500 cases
+found the classes that only it ran. Each class that it ran correctly runs native now. The classes that it computed
+wrong or could not build on Quasar raise "not supported" now:
+
+| Class | On the Metal 2.0 factory on main `b8af3ccc3fc` (ttsim v1.17.0) |
+|---|---|
+| fmod, isclose and xlogy (bf16 and fp32); remainder beside a tensor b | the kernel does not build on Quasar |
+| hypot and bias_gelu in fp32 | wrong results |
+| logaddexp, logaddexp2 and bias_gelu with bf16 inputs and an fp32 output | wrong results |
+
+On Quasar the composites nextafter and floor_div raise in these cases. They call the compares, which run native,
+and their results are wrong:
+- nextafter, in every format: "nextafter is not supported on Quasar". It steps away from b, by a fixed
+  `sfpu_eps()` (2^-23) that is not one ULP of each value, so no element is right. In bf16 the step rounds away and
+  the result is a; the census scored that within 1 ULP, which a nextafter always is, so it counted bf16 nextafter as
+  passing on both factories.
+- floor_div with an fp32 operand: "floor_div: float32 is not supported on Quasar". Its results are wrong, and how many
+  depends on the kernels that ran before it: with the same operands and the same build, 13 to 3,206 of 4,096 elements
+  (ttsim v1.17.0). The census, which clears the program cache before each case, saw 9 to 17. Each step of the chain,
+  run on its own or in the same order by hand, is right: the divide, the floor, the compares with NaN and infinity,
+  logical_or and where. The cause is not isolated, so it can be in state that other op chains share. In one probe ttsim
+  rejected the fp32 where of three tensors (`UnsupportedFunctionality: sfpu_dest_mode`); in the chain it ran. No other
+  fp32 op chain was checked for this.
+
+floor_div in bf16, and floor_div with a scalar b in fp32, run.
+
+At the fence's base `5a3f5aece3a`, the compares (eq, ne, lt, le, gt, ge), atan2 and fp32 rsub did not build on Quasar
+either. Main then added them to the Quasar SFPU. A second census, on the branch rebased onto `b8af3ccc3fc`, found 72
+cases of them that the Metal 2.0 factory passes: the compares in bf16 and fp32, atan2, fp32 rsub, and nextafter and
+floor_div in bf16, which call the compares. They run native now, except nextafter, which raises (above). The native gate admits the compares,
+atan2 and fp32 rsub, and the native SFPU kernel includes `atan2.h`. In fp32 the native factory also runs them beside a
+ROW, COL or SCALAR b, which the Metal 2.0 factory refuses.
+
+`TTNN_QSR_NATIVE=0` still runs them on the Metal 2.0 factory, with the results above. The census also marks 13 cases
+of admitted classes WRONG (bf16 bias_gelu, logaddexp and logaddexp2, fp32 logaddexp and logaddexp2, pow with a dropped
+fp32 dtype): it compares with exact math, and the native factory gives the same max ULP, error count and PCC as the
+Metal 2.0 factory.
 
 ## Three ways a config can be a "gap" (read this first)
 
@@ -31,9 +72,9 @@ already do that the op has simply not exercised.**
 
 - **(A) LLK-incapable** — the primitive isn't on Quasar (matrix cell `kernel` / `bridge`). Needs an LLK
   port. *Not* fixable in this op.
-- **(B) LLK-capable, but the gate blocks it** — Quasar LLK could run it (matrix cell `✓`), but
-  `matches_metal_v2_slice` rejects the config. **Op-side work only** (relax the gate + factory/kernel
-  wiring); no LLK port needed. → §1 rows marked *capable*.
+- **(B) LLK-capable, but the gate blocks it** — Quasar LLK could run it (matrix cell `✓`), but the gate
+  rejects the config (`matches_quasar_native_slice` on Quasar, `matches_metal_v2_slice` on WH/BH). **Op-side
+  work only** (relax the gate + factory/kernel wiring); no LLK port needed. → §1 rows marked *capable*.
 - **(C) LLK-capable, gate admits, but no Quasar op test** — it should work today; it just isn't
   validated. **Just add a test.** → §5 (the coverage headroom).
 
@@ -63,14 +104,15 @@ LHS activation fusion (see §7).
 
 ## 1. Structural — gate rejects → no Quasar path via this op  [STRUCTURAL]
 
-Each is a `return false` in `matches_metal_v2_slice`; the op throws for it on every arch. The **LLK on
+Each is a `return false` in the gate (`matches_quasar_native_slice` on Quasar, `matches_metal_v2_slice` on WH/BH);
+the op throws for it on every arch. The **LLK on
 Quasar** column is the key per-request signal: *capable* = Quasar LLK could do it, so closing the gap is
 **op-side work only** (class B); otherwise it also needs an LLK port (A) or is an arch wall.
 
 | Config | LLK on Quasar | Class |
 |---|---|---|
 | Tensor-scalar, int32 (`add(t_int32, 5)`) | **capable** in isolation (int32 add/mul compile, matrix `✓`) but the DFB *compute* path returns wrong results for int32 — see §7 | **bug** — the `is_scalar` branch deliberately excludes every int32 op, not a plain LLK/gate gap |
-| where / select (ternary) | **capable** — `where` bridge is `✓` in the matrix | **B** — gate rejects ternary |
+| where with two tensors and one scalar (WHERE_TST, WHERE_TTS), outside its admitted slice | **capable** — `where` bridge is `✓` in the matrix | **B** — the native gate admits `ttnn.experimental.quasar.where(c, s, t)` and `where(c, t, s)` only for a bf16 condition, tensor value and output of one shape, each interleaved in L1 or DRAM, with no activation; it refuses fp32, block floats, mixed dtypes, broadcasts, shards and row-major. The forms of three tensors and of one tensor and two scalars run the mainline `ttnn.where` |
 | Row-major (non-TILE) in/out | needs op dataflow work | op (gate + RM kernels), not a pure LLK gap |
 | Non-32×32 tile | op work | op |
 | Mixed sharded/interleaved across a/b/out | op work | op (gate + factory) |
@@ -82,16 +124,18 @@ Quasar** column is the key per-request signal: *capable* = Quasar LLK could do i
 
 ## 2. Admitted by the gate but hard-errors on Quasar  [ARCH] / [PORT]
 
-These pass the gate → route to the DFB factory → fail deep on Quasar while WH runs them. The failure is
-**loud** (host throw or JIT compile error), not silent-wrong. Per-op LLK status is in the **matrix**
-(Table 1) — not re-listed here; this section is about op *behavior*.
+With `TTNN_QSR_NATIVE=0`, these pass `matches_metal_v2_slice` → route to the DFB factory → fail deep on Quasar
+while WH runs them. The failure is **loud** (host throw or JIT compile error), not silent-wrong. On the default
+Quasar path the native gate refuses them, so they raise "not supported" first (see "The Metal 2.0 factory on
+Quasar"). Per-op LLK status is in the **matrix** (Table 1) — not re-listed here; this section is about op
+*behavior*.
 
 | Class of config | Failure on Quasar | Matrix cell |
 |---|---|---|
 | bf8_b / bf4_b (block-float), uint32 / uint16 | host format validator throws — not in Quasar's format set (MX/microscaling) | `format` |
-| Integer / float SFPU ops that are unported (bitwise, shift, sub_int, int-div, remainder/fmod, gcd/lcm, xlogy, atan2, isclose, power, quant, float compares) | JIT compile fails — LLK header `#ifndef ARCH_QUASAR` | `kernel` |
+| Integer / float SFPU ops that are unported (bitwise, shift, sub_int, int-div, remainder beside a tensor b, fmod, gcd/lcm, xlogy, isclose, quant) | JIT compile fails — LLK header `#ifndef ARCH_QUASAR` | `kernel` |
 
-int32 add/mul, SFPU compare-to-zero, and max/min **do** compile (matrix `✓!`/`✓`). int32 add/mul are the
+int32 add/mul, SFPU compare-to-zero, the float compares, atan2, and max/min **do** compile (matrix `✓!`/`✓`/`✓*`). int32 add/mul are the
 dangerous ones: run on the DFB compute path they are **silent-wrong** (garbage / all-zero output; suspected
 locus: the factory's `set_unpack_mode`, which emits an SFPU unpack mode only for `Float32`, never `Int32` —
 a compute-path bug, not a gate gap; no no-bcast test exercised int32, so this shipped un-caught). **Both
@@ -122,8 +166,8 @@ the factory sets `fp32_dest_acc_en=true` + `unpack_to_dest_mode=UnpackToDestFp32
 
 ## 5. LLK-capable but op-untested — coverage headroom  [COVERAGE]
 
-The matrix says Quasar LLK supports these (`✓`); `matches_metal_v2_slice` admits them; **the op has no
-Quasar test.** These should pass today — the work is *a test case*, not a port (class C). This is the
+The matrix says Quasar LLK supports these (`✓`); the Metal 2.0 gate admits them (with `TTNN_QSR_NATIVE=0` on
+Quasar); **the op has no Quasar test.** These should pass today — the work is *a test case*, not a port (class C). This is the
 direct "what Quasar LLK can do that the op didn't exercise" list.
 
 **Fusable activations** — the op tests `tanh`/`square`/`sigmoid`/`gelu` fusion
@@ -140,7 +184,8 @@ other would leave a gate-admitted op silently unvalidated. Still uncovered:
 - `maximum` / `minimum` on the **no-broadcast** path (broadcast is covered) — note tensor-*scalar*
   max/min are a different matter: they never reach this factory at all (§7).
 - `add_int` / `mul_int` (int32) — blocked by the int32 DFB-compute bug, not by coverage (§2).
-- `where` is capable but gate-blocked → §1, class B.
+- `where` with two tensors and one scalar runs native for bf16 operands of one shape, interleaved; the rest is
+  gate-blocked → §1, class B.
 - Derived (FPU + supported activation): `squared_difference`, `hypot`, `logical_and`/`or`/`xor` — their
   activation pieces are `✓` (matrix Table 1).
 
@@ -198,7 +243,7 @@ Single-operand subtile broadcast (`SCALAR_A/B`, `ROW_A/B`, `COL_A/B`) **and** bo
     operands sharded, one a subtile broadcast" — structurally different for the `_A` vs `_B` families. A
     sharded broadcast operand already works today via the NoC-read path (see layouts, above).
   - Gate hygiene (§2) is unresolved for broadcast too: the gate admits bf16 SFPU ops that are unported on
-    Quasar (float compares, `xlogy`, `atan2`, `isclose`) regardless of broadcast type — they JIT-fail;
+    Quasar (`xlogy`, `isclose`) regardless of broadcast type — they JIT-fail;
     same open item as the no-bcast slice.
   - WH/BH execution of this broadcast path is unverified — validated on the QSR sim only; the v2 kernels
     are ports of the WH/BH `kernels_ng` reference.
@@ -254,9 +299,9 @@ tensor and a scalar never subtile-broadcasts (`SubtileBroadcastType::NONE` alway
     `invoke_binary_ng(BinaryOpType::MAXIMUM/MINIMUM)`, not to relax a gate — `is_binary_sfpu_op` already
     returns true for `MAXIMUM`/`MINIMUM` regardless of dtype, so bf16/fp32 tensor-scalar `maximum`/`minimum`
     would be admitted by the existing gate logic unchanged once rerouted; no new LLK work is implied.
-  - **row-major-scalar, where-with-scalar, quantization-scalar** — same disposition as their tensor-tensor
-    counterparts (§1): the `is_scalar` branch's own row-major / `is_where_op` / `is_quant_op` checks make
-    them throw.
+  - **row-major-scalar, quantization-scalar** — same disposition as their tensor-tensor counterparts (§1): the
+    `is_scalar` branch's own row-major / `is_quant_op` checks make them throw. where with a scalar is not a
+    tensor-scalar op here: its tensor value is b, and the scalar is a third operand (§1).
 
 ## 8. Scalar as the left operand (`add(5.0, t)`) — not ported  [PORT]
 

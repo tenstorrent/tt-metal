@@ -17,7 +17,10 @@ std::uint32_t unp_cfg_context          = 0;
 std::uint32_t pack_sync_tile_dst_ptr   = 0;
 std::uint32_t math_sync_tile_dst_index = 0;
 
-// Call k of an acquire pools DST slot (DST_INDEX + CALL_STRIDE * k) % DEST_NUM_TILES_FP16_HALF.
+// DST slots in one acquire: 8 BF16 tiles with SyncHalf, 16 with SyncFull.
+constexpr std::uint32_t DEST_SLOTS = get_dest_max_tiles<dest_sync, false, DstTileShape::Tile32x32>();
+
+// Call k of an acquire pools DST slot (DST_INDEX + CALL_STRIDE * k) % DEST_SLOTS.
 constexpr std::uint32_t CALL_STRIDE = 3;
 
 #ifdef LLK_TRISC_UNPACK
@@ -56,10 +59,10 @@ void run_kernel(RUNTIME_PARAMETERS params)
         {
             for (std::uint32_t loop = 0; loop < LOOP_FACTOR; ++loop)
             {
-                for (std::uint32_t base = 0; base < TILE_CNT; base += DEST_NUM_TILES_FP16_HALF)
+                for (std::uint32_t base = 0; base < TILE_CNT; base += DEST_SLOTS)
                 {
                     _perf_unpack_stream_set_valid<true /* set_a */, true /* set_b */, PERF_RUN_TYPE>(
-                        _perf_src_handshake_iters_(false /* tilize_en */, DEST_NUM_TILES_FP16_HALF, TILE_NUM_FACES));
+                        _perf_src_handshake_iters_(false /* tilize_en */, DEST_SLOTS, TILE_NUM_FACES));
                     _perf_unpack_stream_set_valid<true /* set_a */, true /* set_b */, PERF_RUN_TYPE>(FPU_CALLS);
                 }
             }
@@ -72,7 +75,7 @@ void run_kernel(RUNTIME_PARAMETERS params)
                 {
                     _llk_unpack_A_<BroadcastType::NONE, false /*acc_to_dest*/, EltwiseBinaryReuseDestType::NONE, false /*unpack_to_dest*/>(
                         L1_ADDRESS(buffer_A[tile]), formats.unpack_A_src, formats.unpack_A_dst);
-                    if (tile % DEST_NUM_TILES_FP16_HALF == DEST_NUM_TILES_FP16_HALF - 1)
+                    if (tile % DEST_SLOTS == DEST_SLOTS - 1)
                     {
                         for (std::uint32_t call = 0; call < FPU_CALLS; ++call)
                         {
@@ -147,9 +150,10 @@ inline void inject_denormals()
 }
 
 /**
- * @brief Populate eight DST slots, then run the FPU block max in place on FPU_CALLS slots per acquire.
+ * @brief Populate eight DST slots, then run the FPU block max on FPU_CALLS slots per acquire.
  *
  * Surrounding tiles remain occupied to detect writes outside the selected tiles.
+ * With OUT_OF_PLACE, each call pools its slot into the next slot.
  */
 void run_kernel(RUNTIME_PARAMETERS params)
 {
@@ -164,11 +168,14 @@ void run_kernel(RUNTIME_PARAMETERS params)
     const std::uint32_t VALID_SCORES         = params.VALID_SCORES;
     const std::uint32_t INJECT_NEGATIVE_ZERO = params.INJECT_NEGATIVE_ZERO;
     const std::uint32_t INJECT_DENORMAL      = params.INJECT_DENORMAL;
+    const std::uint32_t OUT_OF_PLACE         = params.OUT_OF_PLACE;
 #endif
+    // encode_exponent_zero probes the in-place output rows, so the inject patterns cover only the in-place path.
+    LLK_ASSERT(!(OUT_OF_PLACE && (INJECT_NEGATIVE_ZERO || INJECT_DENORMAL)), "Out-of-place FPU block max8 does not support the inject patterns");
     {
         START_PERF_MEASURE("INIT")
         _llk_math_hw_configure_<is_fp32_dest_acc_en>(formats.math, formats.math);
-        _llk_math_pack_sync_init_<DstSync::SyncHalf, is_fp32_dest_acc_en>();
+        _llk_math_pack_sync_init_<dest_sync, is_fp32_dest_acc_en>();
         _llk_math_eltwise_unary_datacopy_init_wrapper_<DataCopyType::A2D, is_fp32_dest_acc_en, BroadcastType::NONE, false /*is_int_fpu_en*/, PackMode::Default>(
             ckernel::DEFAULT_TENSOR_SHAPE, formats.math);
         _llk_math_block_max8_fpu_init_();
@@ -183,10 +190,10 @@ void run_kernel(RUNTIME_PARAMETERS params)
         {
             for (std::uint32_t loop = 0; loop < LOOP_FACTOR; ++loop)
             {
-                for (std::uint32_t base = 0; base < TILE_CNT; base += DEST_NUM_TILES_FP16_HALF)
+                for (std::uint32_t base = 0; base < TILE_CNT; base += DEST_SLOTS)
                 {
                     _perf_math_stream_clear_valid<true /* clear_a */, true /* clear_b */, PERF_RUN_TYPE>(
-                        _perf_src_handshake_iters_(false /* tilize_en */, DEST_NUM_TILES_FP16_HALF, TILE_NUM_FACES));
+                        _perf_src_handshake_iters_(false /* tilize_en */, DEST_SLOTS, TILE_NUM_FACES));
                     _perf_math_stream_clear_valid<true /* clear_a */, true /* clear_b */, PERF_RUN_TYPE>(FPU_CALLS);
                 }
             }
@@ -195,24 +202,20 @@ void run_kernel(RUNTIME_PARAMETERS params)
         {
             for (std::uint32_t loop = 0; loop < LOOP_FACTOR; ++loop)
             {
-                for (std::uint32_t base = 0; base < TILE_CNT; base += DEST_NUM_TILES_FP16_HALF)
+                for (std::uint32_t base = 0; base < TILE_CNT; base += DEST_SLOTS)
                 {
                     if constexpr (PERF_RUN_TYPE == PerfRunType::L1_TO_L1)
                     {
-                        _llk_math_wait_for_dest_available_<DstSync::SyncHalf>();
+                        _llk_math_wait_for_dest_available_<dest_sync>();
                     }
-                    for (std::uint32_t slot = 0; slot < DEST_NUM_TILES_FP16_HALF; ++slot)
+                    for (std::uint32_t slot = 0; slot < DEST_SLOTS; ++slot)
                     {
-                        _llk_math_eltwise_unary_datacopy_<
-                            DataCopyType::A2D,
-                            DstSync::SyncHalf,
-                            is_fp32_dest_acc_en,
-                            BroadcastType::NONE,
-                            false /*unpack_to_dest*/>(slot, formats.math, formats.math);
+                        _llk_math_eltwise_unary_datacopy_<DataCopyType::A2D, dest_sync, is_fp32_dest_acc_en, BroadcastType::NONE, false /*unpack_to_dest*/>(
+                            slot, formats.math, formats.math);
                     }
                     for (std::uint32_t call = 0; call < FPU_CALLS; ++call)
                     {
-                        const std::uint32_t dst_index = (DST_INDEX + CALL_STRIDE * call) % DEST_NUM_TILES_FP16_HALF;
+                        const std::uint32_t dst_index = (DST_INDEX + CALL_STRIDE * call) % DEST_SLOTS;
                         if (INJECT_NEGATIVE_ZERO)
                         {
                             _llk_math_eltwise_unary_sfpu_params_(sfpu::_calculate_fill_negative_zero_, dst_index, VectorMode::RC_custom);
@@ -222,7 +225,14 @@ void run_kernel(RUNTIME_PARAMETERS params)
                             _llk_math_eltwise_unary_sfpu_params_(inject_denormals, dst_index, VectorMode::RC_custom);
                         }
                         const std::uint32_t zero_flag = math::src_zero_flag_hw;
-                        _llk_math_block_max8_fpu_(dst_index, VALID_SCORES);
+                        if (OUT_OF_PLACE)
+                        {
+                            _llk_math_block_max8_fpu_out_of_place_<dest_sync>(dst_index);
+                        }
+                        else
+                        {
+                            _llk_math_block_max8_fpu_(dst_index, VALID_SCORES);
+                        }
                         LLK_ASSERT(math::src_zero_flag_hw == zero_flag, "FPU block max8 changed the Src zero flag");
                         if (INJECT_NEGATIVE_ZERO || INJECT_DENORMAL)
                         {
@@ -231,7 +241,7 @@ void run_kernel(RUNTIME_PARAMETERS params)
                     }
                     if constexpr (PERF_RUN_TYPE == PerfRunType::L1_TO_L1)
                     {
-                        _llk_math_dest_section_done_<DstSync::SyncHalf, is_fp32_dest_acc_en>();
+                        _llk_math_dest_section_done_<dest_sync, is_fp32_dest_acc_en>();
                     }
                 }
             }
@@ -264,7 +274,7 @@ void run_kernel(RUNTIME_PARAMETERS params)
     {
         START_PERF_MEASURE("INIT")
         _llk_pack_hw_configure_<is_fp32_dest_acc_en, PackMode::Default>(formats.pack_src, formats.pack_dst, TILE_R_DIM * TILE_C_DIM /*tile_size*/);
-        _llk_pack_dest_init_wrapper_<DstSync::SyncHalf, is_fp32_dest_acc_en, PackMode::Default>();
+        _llk_pack_dest_init_wrapper_<dest_sync, is_fp32_dest_acc_en, PackMode::Default>();
         _llk_pack_init_wrapper_<PackMode::Default, false /*zero_output*/>(formats.pack_dst, FACE_R_DIM, TILE_C_DIM, TILE_NUM_FACES);
         PROFILER_SYNC();
     }
@@ -277,19 +287,19 @@ void run_kernel(RUNTIME_PARAMETERS params)
         {
             for (std::uint32_t loop = 0; loop < LOOP_FACTOR; ++loop)
             {
-                for (std::uint32_t base = 0; base < TILE_CNT; base += DEST_NUM_TILES_FP16_HALF)
+                for (std::uint32_t base = 0; base < TILE_CNT; base += DEST_SLOTS)
                 {
                     if constexpr (PERF_RUN_TYPE == PerfRunType::L1_TO_L1)
                     {
                         _llk_packer_wait_for_math_done_();
                     }
-                    for (std::uint32_t slot = 0; slot < DEST_NUM_TILES_FP16_HALF; ++slot)
+                    for (std::uint32_t slot = 0; slot < DEST_SLOTS; ++slot)
                     {
-                        _llk_pack_<DstSync::SyncHalf, is_fp32_dest_acc_en, PackMode::Default>(slot, L1_ADDRESS(buffer_Res[base + slot]));
+                        _llk_pack_<dest_sync, is_fp32_dest_acc_en, PackMode::Default>(slot, L1_ADDRESS(buffer_Res[base + slot]));
                     }
                     if constexpr (PERF_RUN_TYPE == PerfRunType::L1_TO_L1 || PERF_PACK_SECTION_RELEASE)
                     {
-                        _llk_pack_dest_section_done_<DstSync::SyncHalf, is_fp32_dest_acc_en>();
+                        _llk_pack_dest_section_done_<dest_sync, is_fp32_dest_acc_en>();
                     }
                 }
             }

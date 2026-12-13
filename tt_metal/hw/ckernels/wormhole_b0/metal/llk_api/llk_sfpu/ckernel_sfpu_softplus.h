@@ -49,12 +49,7 @@ namespace ckernel::sfpu {
 //       cast -> MAD ... -> setexp) and stalls when run alone. That stall
 //       rationale and the figure below were measured on Blackhole. Wormhole
 //       keeps a degree-4 h (Blackhole is degree 3) and yh/round-to-nearest
-//       exponent extraction. Clamps are predicated moves: LReg[9] is read-only
-//       and SFPSWAP only writes LReg below 8, so the constant is not clobbered.
-//       The late second write is the Wormhole SFPSWAP itself. sfpi does not
-//       insert the SFPNOP (7.91 and 7.92), so sfpi::max followed by a vUInt16
-//       convert is still sfpswap then sfpstochrnd. That was the old y1 clamp,
-//       and the odd columns stored -inf.
+//       exponent extraction.
 //       Measured on Blackhole over all 65536 bf16 encodings, scoring the
 //       49,711 whose exact answer is a normal bf16: max 0.52 ULP end-to-end.
 // ======================================================================
@@ -160,30 +155,7 @@ sfpi_inline sfpi::vFloat softplus_exp2_bf16(sfpi::vFloat yh) {
     return sfpi::setexp(p, sfpi::as<sfpi::vInt>(k));
 }
 
-// sfpi::max(v, 0) lowers to SFPSWAP against LReg[9] (LCONST_0). That register is
-// read-only and SFPSWAP only writes LReg below 8, so the constant is not clobbered.
-// The late second write is the Wormhole SFPSWAP itself: it retires in the next
-// instruction, and an SFPSTOCHRND or SFPSHFT2 issued immediately after collides
-// with it. sfpi only leaves out the SFPNOP, on 7.91 and on 7.92 (the current pin):
-// sfpi::max(y, 0) followed by a vUInt16 convert still compiles to
-// sfpswap L9, L0, 1 directly followed by sfpstochrnd. The pre-fix y1 clamp was
-// that sequence, and the odd columns stored -inf. A predicated move only reads
-// the constant. Do not switch back to sfpi::max on a newer sfpi unless it
-// inserts the SFPNOP. Blackhole keeps sfpi::max.
-sfpi_inline sfpi::vFloat softplus_clamp_nonneg(sfpi::vFloat v) {
-    v_if(v < 0.0f) { v = 0.0f; }
-    v_endif;
-    return v;
-}
-
-sfpi_inline sfpi::vFloat softplus_clamp_nonpos(sfpi::vFloat v) {
-    v_if(v > 0.0f) { v = 0.0f; }
-    v_endif;
-    return v;
-}
-
-// BF16 softplus for one vector. The value is unpredicated; only the clamps
-// above are, so they are not an SFPSWAP immediately followed by SFPSTOCHRND.
+// BF16 softplus for one vector. The value is unpredicated.
 //   returns beta_reciprocal * softplus(t), rounded to bf16 unless dest is fp32.
 // f(a) = ln(1+u) = u * (1 + u*h(u)), u = exp(-a), a = |t|. No tail branch.
 template <bool is_fp32_dest_acc_en>
@@ -191,9 +163,9 @@ sfpi_inline sfpi::vFloat softplus_bf16_eval(sfpi::vFloat t, const float beta_rec
     sfpi::vFloat a = sfpi::setsgn(t, 0);
     // yh = y - 1/2 with y = 127 - a/ln2 (see softplus_exp2_bf16 for the rounding trick).
     sfpi::vFloat yh = a * sfpi::vConstFloatPrgm0 + (SOFTPLUS_BF16_EXP_BIAS - SOFTPLUS_BF16_HALF);
-    // Clamp t first, then yh. Both are predicated moves (see softplus_clamp_nonneg).
-    sfpi::vFloat sp = softplus_clamp_nonneg(t);
-    yh = softplus_clamp_nonneg(yh);
+    // Clamp t first, then yh.
+    sfpi::vFloat sp = sfpi::max(t, 0.0f);
+    yh = sfpi::max(yh, 0.0f);
     sfpi::vFloat u = softplus_exp2_bf16(yh);
     sfpi::vFloat h = PolynomialEvaluator::eval(
         u, SOFTPLUS_BF16_H0, sfpi::vConstFloatPrgm2, SOFTPLUS_BF16_H2, SOFTPLUS_BF16_H3, SOFTPLUS_BF16_H4);
@@ -342,9 +314,8 @@ sfpi_inline void softplus_body_bf16_x2(
                       cBiasMinusHalf;
     sfpi::vFloat y1 = sfpi::setsgn(softplus_scale_bf16<unit_beta>(beta, sfpi::dst_reg[1]), 0) * sfpi::vConstFloatPrgm0 +
                       cBiasMinusHalf;
-    // Both vectors. sfpi::max(y1, 0) does not clamp on Wormhole; see softplus_clamp_nonneg.
-    y0 = softplus_clamp_nonneg(y0);
-    y1 = softplus_clamp_nonneg(y1);
+    y0 = sfpi::max(y0, 0.0f);
+    y1 = sfpi::max(y1, 0.0f);
     sfpi::vUInt16 k0 = sfpi::convert<sfpi::vUInt16>(y0, sfpi::RoundMode::Nearest);
     sfpi::vUInt16 k1 = sfpi::convert<sfpi::vUInt16>(y1, sfpi::RoundMode::Nearest);
     sfpi::vFloat cHalf = SOFTPLUS_BF16_HALF;
@@ -394,11 +365,11 @@ sfpi_inline void softplus_body_bf16_x2(
     sfpi::vFloat m0;
     sfpi::vFloat m1;
     if constexpr (positive_beta) {
-        m0 = softplus_clamp_nonneg(sfpi::dst_reg[0]);
-        m1 = softplus_clamp_nonneg(sfpi::dst_reg[1]);
+        m0 = sfpi::max(sfpi::dst_reg[0], 0.0f);
+        m1 = sfpi::max(sfpi::dst_reg[1], 0.0f);
     } else {
-        m0 = softplus_clamp_nonpos(sfpi::dst_reg[0]);
-        m1 = softplus_clamp_nonpos(sfpi::dst_reg[1]);
+        m0 = sfpi::min(sfpi::dst_reg[0], 0.0f);
+        m1 = sfpi::min(sfpi::dst_reg[1], 0.0f);
     }
     sfpi::vFloat r0 = u0 * h0 + m0;
     sfpi::vFloat r1 = u1 * h1 + m1;

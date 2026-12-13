@@ -24,7 +24,8 @@
 namespace ttnn::operations::experimental::moe_block {
 
 enum class ExpertActivationKind : uint8_t { Silu, ClampedSilu, Situ, SwigluOai };
-enum class RouterScoreFunc : uint8_t { Sigmoid, SqrtSoftplus };
+// Softmax: scores exp(logits), so the top-k weights (score / their sum) are the softmax over the top-k
+enum class RouterScoreFunc : uint8_t { Sigmoid, SqrtSoftplus, Softmax };
 
 struct ExpertActivation {
     ExpertActivationKind kind = ExpertActivationKind::Silu;

@@ -8,6 +8,7 @@
 #include "ttnn/operations/pool/device/kernels/pool_kernels_common.hpp"
 #include "../grid_sample_reader_common.hpp"
 #include "experimental/kernel_args.h"
+#include "api/tensor/local_tensor_accessor.h"
 
 #define PRINT_AND_PROFILE 0
 #if PRINT_AND_PROFILE
@@ -89,15 +90,19 @@ void kernel_main() {
     // All grid points in one grid stick are in the same batch
     const uint32_t starting_batch = global_grid_stick_start / grid_hw;
 
-    // Zero out input DFB to handle invalid coordinates properly
+    // Zero out the input and scalar DFBs to handle invalid coordinates and unwritten weights properly
     Noc noc;
     DataflowBuffer input_dfb(dfb::in);
     DataflowBuffer scalar_dfb(dfb::scalar);
-    zero_out_tiles<dfb::in>(noc, input_dfb);
+    zero_out_input_and_scalar_dfbs(noc, input_dfb, scalar_dfb);
 
-    // Get local grid data base address (already in L1)
-    DataflowBuffer grid_dfb(dfb::grid);
-    const uint32_t l1_grid_base_addr = grid_dfb.get_read_ptr();
+    // This core's grid shard, read in place. It was written by the host or another core's NoC writes,
+    // which bypass the DM cache on Quasar, so hold a lock over the whole shard: acquiring it invalidates
+    // any lines a previous program left cached.
+    const LocalTensorAccessor<uint16_t> grid_shard(tensor::grid);
+    const auto grid_shard_lock =
+        grid_shard.scoped_lock(0, grid_nsticks_per_core * grid_stick_nbytes / sizeof(uint16_t));
+    const uint32_t l1_grid_base_addr = static_cast<uint32_t>(reinterpret_cast<uintptr_t>(&grid_shard[0]));
 
     // Clamp this core's stick count to exclude height-sharding padding.
     // Padding sticks contain garbage that would produce invalid NOC addresses.

@@ -16,11 +16,13 @@ from helpers.golden_generators import (
     get_golden_generator,
 )
 from helpers.llk_params import (
+    ALL_MATH_FIDELITIES,
     BlocksCalculationAlgorithm,
     BroadcastType,
     DestAccumulation,
     DestSync,
     EltwiseBinaryReuseDestType,
+    MathFidelity,
     MathOperation,
     PerfRunType,
     Transpose,
@@ -48,6 +50,7 @@ from helpers.test_variant_parameters import (
     NUM_FACES_C_DIM,
     NUM_FACES_R_DIM,
     NUM_TILES_IN_BLOCK,
+    PER_OPERAND_SRC_FORMATS,
     REUSE_DEST_TYPE,
     TEST_FACE_DIMS,
     TILE_COUNT,
@@ -71,9 +74,71 @@ BASE_PERF_MATH_OPS = [MathOperation.Elwadd, MathOperation.Elwmul]
 BFP4_MATH_OPS = [MathOperation.Elwadd, MathOperation.Elwsub]
 # Elwadd is already in the base BFP4 perf sweep, so this list stays Elwsub-only.
 BFP4_PERF_MATH_OPS = [MathOperation.Elwsub]
+# Elwmul is left out: an Int8 product at LoFi keeps only the high multiplier bits.
 INT8_MATH_OPS = [MathOperation.Elwadd, MathOperation.Elwsub]
-# BH/WH covers Int8 -> Int8; Quasar separately exercises its Int8 -> Int32 path.
-INT8_FORMAT = InputOutputFormat(DataFormat.Int8, DataFormat.Int8)
+# Int8 -> Int32 is the pair Quasar sweeps too; the packer copies the Int32 Dest unchanged.
+INT8_FORMATS = [
+    InputOutputFormat(DataFormat.Int8, DataFormat.Int8),
+    InputOutputFormat(DataFormat.Int8, DataFormat.Int32),
+]
+# Operands in different L1 formats, as binary_ng and legacy eltwise feed them: the two
+# unpackers read differently sized tiles and the FPU pairs differing SrcA/SrcB formats.
+# input_format_B is its own axis because the formats id shows only A and the output.
+MIXED_INPUT_FORMATS = [
+    InputOutputFormat(
+        DataFormat.Float16_b, DataFormat.Float16_b, input_format_B=DataFormat.Bfp8_b
+    ),
+    InputOutputFormat(
+        DataFormat.Bfp8_b, DataFormat.Bfp8_b, input_format_B=DataFormat.Float16_b
+    ),
+    InputOutputFormat(
+        DataFormat.Float16_b, DataFormat.Float16_b, input_format_B=DataFormat.Float32
+    ),
+    # A Float32 output keeps SrcB's TF32 bits, so it shows which SrcB format math was given.
+    InputOutputFormat(
+        DataFormat.Float16_b, DataFormat.Float32, input_format_B=DataFormat.Float32
+    ),
+]
+# Float16_b +/- Float32 into a Float32 output: the FPU rounds the sum to about TF32 precision,
+# within 2**-10 of the golden for these operand magnitudes, while SrcB read as Float16_b
+# instead of TF32 drops 3 mantissa bits, up to 7 * 2**-11 on a SrcB in [0.5, 1).
+MIXED_FP32_ADD_ATOL = 2**-9
+MIXED_INPUT_FORMATS_B = list(
+    dict.fromkeys(formats.input_format_B for formats in MIXED_INPUT_FORMATS)
+)
+
+
+def get_mixed_input_formats(dest_acc, input_format_B):
+    """Mixed A/B pairs with this SrcB format; a Float32 operand or output needs a 32-bit Dest."""
+    return [
+        formats
+        for formats in MIXED_INPUT_FORMATS
+        if formats.input_format_B == input_format_B
+        and (
+            dest_acc == DestAccumulation.Yes
+            or not (
+                formats.input_format.is_32_bit()
+                or formats.input_format_B.is_32_bit()
+                or formats.output_format.is_32_bit()
+            )
+        )
+    ]
+
+
+def get_mixed_math_fidelities(formats, mathop):
+    """Fidelities either operand's format needs.
+
+    HiFi3/HiFi4 stay out when only SrcB is Float32: the golden models both sources as
+    Float16_b once either is Float16_b, so those phases would be checked against a
+    bf16-rounded SrcB rather than its TF32 bits.
+    """
+    formats_B = InputOutputFormat(formats.input_format_B, formats.output_format)
+    wanted = set(get_valid_math_fidelities(formats, mathop)) | set(
+        get_valid_math_fidelities(formats_B, mathop)
+    )
+    if formats.input_format_B.is_32_bit() and not formats.input_format.is_32_bit():
+        wanted -= {MathFidelity.HiFi3, MathFidelity.HiFi4}
+    return [fidelity for fidelity in ALL_MATH_FIDELITIES if fidelity in wanted]
 
 
 def get_eltwise_binary_math_ops(formats, *, is_perf=False):
@@ -261,13 +326,12 @@ def _get_valid_formats(dest_acc):
         if formats.output_format != DataFormat.Float32:
             selected.append(formats)
     if dest_acc == DestAccumulation.Yes:
-        selected.append(INT8_FORMAT)
+        # 16-bit I/O with a 32-bit Dest; Quasar sweeps it too.
+        pair = InputOutputFormat(DataFormat.Float16_b, DataFormat.Float16_b)
+        if pair not in selected:
+            selected.append(pair)
+        selected.extend(INT8_FORMATS)
     return selected
-
-
-def get_base_perf_formats(dest_acc):
-    """Keep the base perf format axis identical to the functional base test."""
-    return _get_valid_formats(dest_acc)
 
 
 def get_bfp4_formats():
@@ -331,6 +395,10 @@ def _run_eltwise_binary_test(
         input_dimensions_B=input_dimensions,
         tile_dimensions=tile_dimensions,
     )
+    mixed_formats = formats.input_format_B != formats.input_format
+    if mixed_formats and formats.input_format_B == DataFormat.Float32:
+        # SrcB holds TF32: TF32-exact stimuli keep the golden's Float32 SrcB bit-exact.
+        src_B = (src_B.view(torch.int32) & ~0x1FFF).view(torch.float32)
     int8_inputs = formats.input_format == DataFormat.Int8
     if int8_inputs:
         # Keep values in range so Int8 add/sub can be compared exactly.
@@ -360,7 +428,7 @@ def _run_eltwise_binary_test(
     src_B_tilized = tilize_block(
         src_B,
         dimensions=input_dimensions,
-        stimuli_format=formats.input_format,
+        stimuli_format=formats.input_format_B,
         num_faces=num_faces,
         tile_dimensions=tile_dimensions,
         face_r_dim=face_r_dim,
@@ -414,7 +482,7 @@ def _run_eltwise_binary_test(
         golden_src_B = broadcast_golden(
             broadcast_type,
             golden_src_B,
-            formats.input_format,
+            formats.input_format_B,
             num_faces=num_faces,
             tile_cnt=tile_cnt_A,
             face_r_dim=face_r_dim,
@@ -426,7 +494,7 @@ def _run_eltwise_binary_test(
         None if transpose_srca == Transpose.Yes else formats.input_format
     )
     golden_input_format_B = (
-        None if broadcast_type != BroadcastType.None_ else formats.input_format
+        None if broadcast_type != BroadcastType.None_ else formats.input_format_B
     )
     golden_tensor = binary_golden(
         mathop,
@@ -460,7 +528,8 @@ def _run_eltwise_binary_test(
             # Direct indexing is a Quasar-only feature; recorded as off so the perf CSV carries
             # the same column as the Quasar side.
             ENABLE_DIRECT_INDEXING(False),
-        ],
+        ]
+        + ([PER_OPERAND_SRC_FORMATS()] if mixed_formats else []),
         "runtimes": [
             generate_input_dim(
                 input_dimensions,
@@ -517,11 +586,19 @@ def _run_eltwise_binary_test(
 
     res_tensor = result_tensor(res_from_L1, formats.output_format, golden_tensor)
 
+    check_kwargs = {"print_errors": False} if int8_inputs else {}
+    if (
+        mixed_formats
+        and formats.output_format == DataFormat.Float32
+        and mathop in (MathOperation.Elwadd, MathOperation.Elwsub)
+    ):
+        # Tight enough to tell which SrcB format math was configured with.
+        check_kwargs = {"custom_atol": MIXED_FP32_ADD_ATOL, "custom_rtol": 0}
     assert passed_test(
         golden_tensor,
         res_tensor,
         formats.output_format,
-        **({"print_errors": False} if int8_inputs else {}),
+        **check_kwargs,
     ), "Assert against golden failed"
 
 
@@ -561,6 +638,51 @@ def test_eltwise_binary(
         dest_acc,
         dest_sync,
         unpack_to_dest,
+        formats,
+        BroadcastType.None_,
+        mathop,
+        math_fidelity,
+        transpose_srca,
+        input_dimensions,
+        tile_dimensions,
+        acc_to_dest,
+    )
+
+
+@parametrize(
+    dest_acc=[DestAccumulation.No, DestAccumulation.Yes],
+    input_format_B=MIXED_INPUT_FORMATS_B,
+    formats=get_mixed_input_formats,
+    mathop=lambda formats: get_eltwise_binary_math_ops(formats),
+    math_fidelity=lambda formats, mathop: get_mixed_math_fidelities(formats, mathop),
+    transpose_srca=get_eltwise_binary_transpose,
+    tile_dimensions=lambda transpose_srca: get_eltwise_binary_tile_dimensions(
+        transpose_srca, BroadcastType.None_
+    ),
+    input_dimensions=lambda dest_acc, formats, tile_dimensions: get_eltwise_binary_input_dimensions(
+        dest_acc,
+        DestSync.Half,
+        formats,
+        tile_dimensions,
+        existing_dimensions=[[256, 32]],
+    ),
+    acc_to_dest=get_eltwise_binary_acc_to_dest,
+)
+def test_eltwise_binary_mixed_formats(
+    dest_acc,
+    input_format_B,
+    formats,
+    mathop,
+    math_fidelity,
+    transpose_srca,
+    input_dimensions,
+    tile_dimensions,
+    acc_to_dest,
+):
+    _run_eltwise_binary_test(
+        dest_acc,
+        DestSync.Half,
+        False,
         formats,
         BroadcastType.None_,
         mathop,

@@ -115,7 +115,7 @@ inline void expm1_cw_init_prgm_consts() {
  *        top Horner coefficients from the caller.
  *
  * h_top1 / h_top0 are an sfpi::vFloat built once before the caller's loop, or a float literal where its LRegs
- * are all spoken for (sfpi cannot spill: one hoisted constant too many is a compile error, "too few lregs",
+ * are all spoken for (one hoisted constant too many is a compile error, "there are too few lregs to hold live values",
  * never a slowdown).
  *
  * @tparam T1: Type of h_top1, values = <float/sfpi::vFloat>

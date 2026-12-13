@@ -8,6 +8,7 @@
 #include <ttnn/operations/pool/device/kernels/pool_kernels_common.hpp>
 #include <ttnn/operations/pool/device/kernels/fixed_point_arithmetic.hpp>
 #include "experimental/kernel_args.h"
+#include "rotate_fill_stick.hpp"
 
 void kernel_main() {
     uint32_t num_sticks = get_arg(args::num_sticks);
@@ -25,39 +26,16 @@ void kernel_main() {
     constexpr uint32_t input_channels = get_arg(args::input_channels);
     constexpr uint32_t num_dfb_pages = get_arg(args::num_dfb_pages);
     constexpr uint32_t input_stick_nbytes_unaligned = get_arg(args::input_stick_nbytes_unaligned);
-    constexpr bool fill_is_zero = get_arg(args::fill_is_zero) != 0;
     constexpr uint32_t burst_size = get_arg(args::burst_size);
     constexpr uint32_t element_size = input_stick_nbytes_unaligned / input_channels;
 
     const auto input_tensor_accessor = TensorAccessor(tensor::input);
 
     DataflowBuffer output_dfb(dfb::out);
-    DataflowBuffer fill_dfb(dfb::fill);
+    const Scratchpad<uint32_t> fill(scratch::fill);
     Noc noc;
-    UnicastEndpoint self_ep;
 
-    uint32_t fill_stick_addr = fill_dfb.get_write_ptr();
-    if constexpr (fill_is_zero) {
-        zero_out_page(noc, fill_dfb);
-    } else {
-        volatile tt_l1_ptr uint32_t* fill_ptr32 = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(fill_stick_addr);
-        if constexpr (element_size == 2) {
-            const uint32_t fill_value_packed = (fill_value_bits << 16) | fill_value_bits;
-            const uint32_t num_pairs = input_channels / 2;
-            for (uint32_t c = 0; c < num_pairs; c++) {
-                fill_ptr32[c] = fill_value_packed;
-            }
-            if (input_channels & 1) {
-                volatile tt_l1_ptr uint16_t* fill_ptr16 =
-                    reinterpret_cast<volatile tt_l1_ptr uint16_t*>(fill_stick_addr);
-                fill_ptr16[input_channels - 1] = static_cast<uint16_t>(fill_value_bits);
-            }
-        } else {
-            for (uint32_t c = 0; c < input_channels; c++) {
-                fill_ptr32[c] = fill_value_bits;
-            }
-        }
-    }
+    write_fill_stick<element_size>(fill, fill_value_bits, input_channels);
 
     for (uint32_t local_stick_idx = 0; local_stick_idx < num_sticks;) {
         uint32_t sticks_this_burst =
@@ -99,12 +77,7 @@ void kernel_main() {
                     {.page_id = input_stick_index},
                     {.offset_bytes = write_offset});
             } else {
-                noc.async_read(
-                    self_ep,
-                    output_dfb,
-                    input_stick_nbytes_unaligned,
-                    experimental::local_addr(fill_stick_addr, noc.get_noc_id()),
-                    {.offset_bytes = write_offset});
+                noc.async_read(fill, output_dfb, input_stick_nbytes_unaligned, {}, {.offset_bytes = write_offset});
             }
             write_offset += input_stick_nbytes;
         }
