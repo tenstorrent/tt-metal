@@ -83,7 +83,8 @@ inline __attribute__((always_inline)) auto pack(const Tensor<Dst, RD>& src, cons
         "pack takes a Dest format of the kernel's Dest mode (Float32 or Int32 with a 32-bit Dest, else Float16_b, Float16 or UInt16) and an L1 format the "
         "packer can convert it to");
     static_assert(
-        ok.modifiers, "pack adds into L1 (l1_acc On or Runtime, or sum_tiles) only in Float32, Float16_b or Float16, and not into 1x32 tiles. Not ported: untilize");
+        ok.modifiers, "pack adds into L1 (l1_acc On or Runtime, or sum_tiles) only in Float32, Float16_b or Float16, and not into 1x32 tiles; untilize takes one tile row "
+        "of 2, 3 or 4 Float16_b tiles with a 16-bit Dest and no other modifier");
     static_assert(
         ok.runtime,
         "pack takes a run-time size as tile rows, or as the tile columns of one tile row: src's, as the op that wrote it returned it, and then also dst's "

@@ -240,6 +240,7 @@ struct MathPlan
     bool src_a_from_dest  = false;                ///< eltwise binary: SrcA is moved in from the output tile in Dest (in0 is acc), not unpacked
     bool reduce_scalar    = false;                ///< reduce: over every datum into datum [0, 0] (ReduceDim::Scalar)
     VecAccuracy vec_accuracy = VecAccuracy::DestFormat; ///< the SFPU functions: Bf16 runs the 16-bit Dest's arithmetic on a 32-bit Dest
+    bool untilize         = false;                ///< copy: place the tiles in Dest as pack<.untilize> reads them (llk_lib/copy.h)
 };
 
 /// What the packer does.

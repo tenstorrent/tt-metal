@@ -83,6 +83,11 @@
 // has Last. The first tile's PACRs are issued one by one (as fast as a MOP expands them) and the MOP holds one run
 // over all the other tiles, so the switch of Pack_L1_Acc sits between the two and the MOP is programmed once.
 //
+// Untilize (llk2.ext.untilize): a fourth form, for a copy<.untilize> result: strided PACRs that read four Dest rows 16
+// apart, one L1 address for the whole row, two MOP runs (faces 0/1, then 2/3) of which only the second closes the
+// output; execute patches the MOP's last PACR before each. See "untilize" below. Ported from llk_pack_fast_untilize.h
+// (the contiguous path: the row is the whole chunk).
+//
 // Tiny tiles (llk2.ext.tiny_tiles): 1x32 L1 tiles from 32x32 Dest tiles, the tile's row 0 (resolver/pack.h). A
 // tile is then two PACRs with one read interface each (one Dest row): face 0's row, then face 1's 16 Dest rows
 // further on. Y's address modifier step is 4 bits (at most 15 rows), so the face step is Z's, as tt-llk's pack of a
@@ -260,7 +265,7 @@ constexpr bool pack_in_blocks(const pack_params& params)
 {
     // A sum pack (sum_tiles) sends every tile to the SAME L1 tile: each tile needs its own Last, so the per-tile form.
     // A tiny tile's two PACRs move Z, which only the per-tile form brings back with a Y set per tile.
-    return datum_bits(params.out_format) >= 16 && !params.sum_tiles && !pack_tiny(params);
+    return datum_bits(params.out_format) >= 16 && !params.sum_tiles && !pack_tiny(params) && !params.untilize;
 }
 
 /// PACRs that pack one tile: pack_rows_per_pacr rows each.
@@ -274,7 +279,7 @@ constexpr std::uint32_t pack_pacrs_per_tile(const pack_params& params)
 /// tiles (13 bits: 127 full tiles) and platform::mop_max_loop_count is higher still; Dest holds 16 tiles.
 constexpr std::uint32_t pack_run_tiles(const pack_params& params)
 {
-    return pack_in_blocks(params) ? params.tiles : params.sum_tiles ? params.tiles - 1 : 1;
+    return pack_in_blocks(params) || params.untilize ? params.tiles : params.sum_tiles ? params.tiles - 1 : 1;
 }
 
 // ---- configure ------------------------------------------------------------------------------------------------------
@@ -350,6 +355,66 @@ inline __attribute__((always_inline)) void pack_write_l1_acc_word()
         cfg::set<r1::Exp_threshold, cfg::Sec::S0, exp_threshold ? pack_bfp_a_exp_threshold : 0u>());
 }
 
+// ---- untilize (extension llk2.ext.untilize) --------------------------------------------------------------------------
+//
+// The Dest layout copy<.untilize> writes (llk_lib/copy.h), rows from the tensor's first row, one Dest row = one face
+// row of 16 datums: faces 0 and 1 of tile t at 128 + 32 t (face 0's 16 rows, then face 1's), faces 2 and 3 at 32 t.
+// With the Dest remap on (copy<.untilize> turns it on) a strided PACR (DestAccess::Strided) with all four read
+// interfaces reads four rows 16 apart, Dest rows R, R + 16, R + 32, R + 48: for a pair offset of 128 and R = 128 + y
+// that is row y of t0.F0, t0.F1, t1.F0, t1.F1, 64 datums of output row y, and with Z one block on (Zstride: 64 rows)
+// those of tiles 2 and 3. So a row of the output is one PACR (2 tiles) or two (3 or 4 tiles; with 3 the second reads
+// two interfaces, tile 2's 32 datums), and the packer writes them one after another into L1: 32 rows of 32 x tiles
+// datums, the bytes of LLK 1.0's fast_untilize (llk_pack_fast_untilize.h, its contiguous path).
+//
+//   address modifiers   pack_untilize_next_block (Z on by one: the next block of two tiles), pack_untilize_next_row
+//                       (Y on by one row, Z back to 0)
+//   MOP                 16 rows: per row the one or two PACRs; the last PACR of the run is the phase's own
+//   execute             L1_Dest_addr once; then two phases of 16 rows, faces 0/1 (Dest offset + 128) and faces 2/3
+//                       (+ 0). The first phase's last PACR leaves the output open (no Last) so the second goes on
+//                       where it stopped; the second's closes it. Before each phase execute patches that one MOP word.
+// The Dest offsets and the order are LLK 1.0's (llk_fast_untilize_common.h): whichever way the remap maps the rows,
+// math and pack name the same ones as 1.0.
+
+inline constexpr std::uint8_t pack_untilize_next_block = 0; ///< untilize: Z on by one (the next two tiles)
+inline constexpr std::uint8_t pack_untilize_next_row   = 1; ///< untilize: Y on by one row, Z to 0
+inline constexpr std::uint32_t pack_untilize_rows      = max_face_rows;      ///< rows of one phase: a face's
+inline constexpr std::uint32_t pack_untilize_first_pair_offset = 128;        ///< Dest offset of faces 0 and 1 (copy_untilize_first_pair_row)
+inline constexpr std::uint32_t pack_untilize_block_rows = 4 * max_face_rows; ///< Dest rows of one block: two tiles' face pairs
+inline constexpr std::uint8_t pack_two_read_interfaces  = 0b0011;            ///< PACR interface mask: interfaces 0 and 1
+
+/// A strided untilize PACR.
+constexpr std::uint32_t pack_untilize_pacr(std::uint8_t addr_mod, std::uint8_t interfaces, hal::pack::TileBoundary boundary)
+{
+    return hal::pack::DataTransfer {
+        .address_modifier = addr_mod, .interfaces = interfaces, .dest_access = hal::pack::DestAccess::Strided, .boundary = boundary}
+        .get_operation();
+}
+
+/// The read interfaces of a row's last PACR: the second block's two tiles (all four), or with 3 tiles its one (two).
+constexpr std::uint8_t pack_untilize_tail_interfaces(std::uint32_t tiles)
+{
+    return tiles == 3 ? pack_two_read_interfaces : pack_all_read_interfaces;
+}
+
+/// The run's last PACR: the second phase's closes the output (Last), the first's does not.
+constexpr std::uint32_t pack_untilize_last_pacr(std::uint32_t tiles, bool last)
+{
+    return pack_untilize_pacr(
+        pack_untilize_next_row, pack_untilize_tail_interfaces(tiles), last ? hal::pack::TileBoundary::Last : hal::pack::TileBoundary::NotLast);
+}
+
+/// The MOP of one phase of tiles (2..4) tiles, as the second phase runs it (configure leaves it so; execute patches
+/// the last PACR before each phase).
+constexpr auto pack_untilize_run_mop(std::uint32_t tiles)
+{
+    const auto row = tiles == 2 ? hal::mop::loop(1, pack_untilize_pacr(pack_untilize_next_row, pack_all_read_interfaces, hal::pack::TileBoundary::NotLast))
+                                : hal::mop::loop(
+                                      1,
+                                      pack_untilize_pacr(pack_untilize_next_block, pack_all_read_interfaces, hal::pack::TileBoundary::NotLast),
+                                      pack_untilize_pacr(pack_untilize_next_row, pack_untilize_tail_interfaces(tiles), hal::pack::TileBoundary::NotLast));
+    return hal::mop::loop(pack_untilize_rows, row).patch(hal::mop::last_outer, pack_untilize_last_pacr(tiles, true));
+}
+
 /// Whether the MOP's outer loop count is a run-time value: a run-time tile count in the block or the sum form (the
 /// per-tile form's run is one tile whatever the count). configure then leaves the MOP to execute, which programs it
 /// with the count: once per call, as configure does for a compile-time count.
@@ -363,6 +428,10 @@ constexpr bool pack_runtime_mop(const pack_params& params)
 /// the output (Last). In the sum form every tile's last PACR has Last: each tile goes to the same L1 tile.
 constexpr auto pack_run_mop(const pack_params& params, const std::uint32_t run_tiles)
 {
+    if (params.untilize)
+    {
+        return pack_untilize_run_mop(run_tiles);
+    }
     // A tiny tile: one PACR of one Dest row per face, the face step through Z (file comment).
     const bool tiny                  = pack_tiny(params);
     const std::uint8_t interfaces    = tiny ? pack_one_read_interface : pack_all_read_interfaces;
@@ -409,6 +478,13 @@ inline __attribute__((always_inline)) void pack_configure_dest_stride()
     cfg::write<cfg::Access::TensixCfgUnit>(
         cfg::set<cfg::Packer[0].AddrCtrl[PackerReg::Reg0].Xstride, cfg::Sec::S0, 0>(),
         cfg::set<cfg::Packer[0].AddrCtrl[PackerReg::Reg0].Ystride, cfg::Sec::S0, y_stride>());
+    // untilize moves Z by a block of two tiles' face pairs (pack_untilize_run_mop); W stays 0 (1.0 writes two blocks).
+    if constexpr (P.untilize)
+    {
+        cfg::write<cfg::Access::TensixCfgUnit>(
+            cfg::set<cfg::Packer[0].AddrCtrl[PackerReg::Reg0].Zstride, cfg::Sec::S0, pack_untilize_block_rows * y_stride>(),
+            cfg::set<cfg::Packer[0].AddrCtrl[PackerReg::Reg0].Wstride, cfg::Sec::S0, 2 * pack_untilize_block_rows * y_stride>());
+    }
     // A tiny tile's PACRs move Z, one 16-row face of Dest (file comment, "Tiny tiles"): its stride too.
     if constexpr (pack_tiny(P))
     {
@@ -514,6 +590,12 @@ inline __attribute__((always_inline)) void pack_configure_edge_mask()
 template <pack_params P>
 inline __attribute__((always_inline)) void pack_configure_addr_mods()
 {
+    if constexpr (P.untilize)
+    {
+        pack_set_addr_mod<pack_untilize_next_block, pack_counter_step {.incr = 0, .clr = 0}, pack_counter_step {.incr = 1, .clr = 0}>();
+        pack_set_addr_mod<pack_untilize_next_row, pack_counter_step {.incr = 1, .clr = 0}, pack_counter_step {.incr = 0, .clr = 1}>();
+        return;
+    }
     pack_set_addr_mod<pack_next_rows, pack_counter_step {.incr = pack_rows_per_pacr, .clr = 0}>();
     if constexpr (pack_tiny(P))
     {
@@ -553,7 +635,6 @@ inline __attribute__((always_inline)) void pack_configure()
         (P.num_faces == faces_per_full_tile && P.face_r_dim == max_face_rows) ||
             (P.num_faces == faces_per_face_row && P.face_r_dim == 1 && !P.sum_tiles && P.l1_acc == Toggle::Off),
         "32x32 tiles, or 1x32 L1 tiles without L1 accumulation, for now: the MOP and strides assume them");
-    static_assert(!P.untilize, "untilize is not ported yet");
 
     // Nothing below may change while an earlier pack still runs: hold config writes and address counter updates
     // until the packer is idle. This is the pack's one wait for the packer (execute relies on it). A plain STALLWAIT,
@@ -612,7 +693,6 @@ LLK2_OUTLINE void pack_configure_outlined(const std::uint32_t run_tiles)
         (Q.num_faces == faces_per_full_tile && Q.face_r_dim == max_face_rows) ||
             (Q.num_faces == faces_per_face_row && Q.face_r_dim == 1 && !Q.sum_tiles && Q.l1_acc == Toggle::Off),
         "32x32 tiles, or 1x32 L1 tiles without L1 accumulation, for now: the MOP and strides assume them");
-    static_assert(!Q.untilize, "untilize is not ported yet");
     if constexpr (Wait)
     {
         hal::sync::wait::stall<StallTarget::Config | StallTarget::Tdma, StallCondition::PackerIdle>(); // pack_configure's one wait
@@ -634,7 +714,7 @@ LLK2_OUTLINE void pack_configure_outlined(const std::uint32_t run_tiles)
 /// loop count. The sum form's patches depend on the count (pack_run_mop), so it reprograms the MOP.
 constexpr bool pack_mop_differs_in_outer_count_only(const pack_params& params)
 {
-    return !params.sum_tiles && !pack_runtime_mop(params);
+    return !params.sum_tiles && !params.untilize && !pack_runtime_mop(params); // untilize: the tile count changes the MOP's PACRs
 }
 
 /// The words of two MOPs of P, at tile counts a and b, but the outer loop count are equal (the check of
@@ -1052,6 +1132,33 @@ inline __attribute__((always_inline)) void pack_execute_per_tile(std::uint32_t d
 /// (pack_program_runtime_mop), where the count is known; configure then leaves it alone (pack_runtime_mop).
 /// l1_acc is read only when P.l1_acc is Toggle::Runtime.
 /// Call it directly behind pack_configure<P>: the packer is idle then, and execute does not wait for it again.
+/// untilize, one phase: the MOP's last PACR with or without Last, the Dest offset at the phase's face pair, the Dest-side
+/// counters to 0, one MOP run (file comment at pack_untilize_run_mop). The output address is not touched: the first
+/// phase's PACRs leave the output open, so the second goes on where it stopped.
+template <pack_params P, std::uint32_t PairOffset, bool Last>
+inline __attribute__((always_inline)) void pack_untilize_phase(std::uint32_t dest_row)
+{
+    using namespace hal::counters::adc;
+    hal::mop::update(hal::mop::last_outer(pack_untilize_last_pacr(P.tiles, Last)));
+    pack_set_dest_row(dest_row + PairOffset);
+    hal::counters::set<AddrCounter {.channel0 = {.x = 0, .y = 0, .z = 0}, .channel1 = {.z = 0}}.for_clients<Client::Packers>()>();
+    hal::mop::Runner<hal::mop::MopTemplate::Template1>::run();
+}
+
+/// untilize: src's tile row to dst as 32 row-major rows. The output address once, then faces 0/1 and faces 2/3.
+template <pack_params P>
+inline __attribute__((always_inline)) void pack_execute_untilize(std::uint32_t dest_row, std::uint32_t first_tile)
+{
+    static_assert(P.untilize && !P.runtime_tiles && P.tiles >= 2 && P.tiles <= 4, "untilize: 2..4 tiles, a compile-time count");
+    LLK_ASSERT(platform::l1::is_valid_word_address(first_tile + (P.tiles - 1) * P.tile_words), "the untilized row ends outside L1");
+    hal::scalar::set(hal::gpr<platform::gpr_map::pack::output_address>(), pack_l1_dest_addr(first_tile));
+    hal::sync::wait::stall<StallTarget::Config, StallCondition::ScalarIdle>();
+    cfg::write<cfg::Access::TensixCfgUnit, cfg::Thcon[cfg::Reg1].L1_Dest_addr, cfg::Sec::S0, cfg::GprTransferSize::Bits32, cfg::WrcfgCompletion::Wait>(
+        hal::gpr<platform::gpr_map::pack::output_address>());
+    pack_untilize_phase<P, pack_untilize_first_pair_offset, false>(dest_row); // faces 0 and 1: output rows 0..15, left open
+    pack_untilize_phase<P, 0, true>(dest_row);                                // faces 2 and 3: rows 16..31, closed
+}
+
 template <pack_params P, class Tiles, ctrt<Tiles, std::uint32_t> = 0>
 inline __attribute__((always_inline)) void pack_execute(std::uint32_t dest_row, std::uint32_t l1_address, const Tiles& tiles, bool l1_acc = false)
 {
@@ -1065,7 +1172,11 @@ inline __attribute__((always_inline)) void pack_execute(std::uint32_t dest_row, 
     LLK_ASSERT(dest_row < (1u << cfg::DestTargetRegCfgPack::Offset.width), "Dest row does not fit the packer's Dest offset");
     LLK_ASSERT(platform::l1::is_valid_word_address(first_tile), "pack address is outside L1");
     pack_set_runtime_l1_acc<P>(l1_acc);
-    if constexpr (pack_in_blocks(P))
+    if constexpr (P.untilize)
+    {
+        pack_execute_untilize<P>(dest_row, first_tile); // one address, two phases of 16 rows
+    }
+    else if constexpr (pack_in_blocks(P))
     {
         pack_execute_block<P>(dest_row, first_tile, tiles); // one address, one MOP run for every tile
     }

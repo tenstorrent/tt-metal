@@ -30,7 +30,12 @@
 // tile (faces 0 and 1, one row each), the other rows are not read. The same tile grid; dst in a format of 16 or 32
 // bits (no block float), no L1 accumulation and no sum_tiles.
 //
-// Not ported: untilize, other tile sizes, a window of a wider tile grid as dst (several tile rows of some of a
+// Untilize (pack_modifiers::untilize, extension llk2.ext.untilize): src is a copy<.untilize> result, one tile row of
+// 2, 3 or 4 tiles laid out in Dest for the strided read (llk_lib/copy.h), and dst gets the row as 32 row-major rows
+// of 64, 96 or 128 datums, one after another: dst's pages hold the same bytes LLK 1.0's fast_untilize writes. Float16_b
+// in and out, a 16-bit Dest, no other modifier (LLK 1.0's fast_untilize domain on Blackhole).
+//
+// Not ported: untilize of other formats and wider rows, other tile sizes, a window of a wider tile grid as dst (several tile rows of some of a
 // tensor's tile columns: PackPlan has no tile-row step).
 
 #pragma once
@@ -162,6 +167,16 @@ constexpr bool pack_tiny_dst(const Spec& src, const Spec& dst)
 }
 
 /// accepts: see the file comment.
+/// pack<.untilize>: src and dst one tile row of 2..4 Float16_b tiles (dst's tiles are its pages), a 16-bit Dest, no
+/// other modifier and no run-time size.
+constexpr bool pack_untilize_accepts(const Spec& src, const Spec& dst, const pack_modifiers& mods, const KernelSettings& settings)
+{
+    const std::uint32_t tiles = src.shape.sizes[TileX];
+    return src.format == DataFormat::Float16_b && dst.format == DataFormat::Float16_b && !settings.dest_fp32 && src.shape.sizes[TileY] == 1 &&
+           tiles >= 2 && tiles <= 4 && has_default_tiles(dst.shape) && !mods.relu && mods.l1_acc == Toggle::Off && !mods.sum_tiles &&
+           !has_runtime_size(src) && !has_runtime_size(dst);
+}
+
 constexpr Accepts pack_accepts(const Spec& src, const Spec& dst, const pack_modifiers& mods, const KernelSettings& settings)
 {
     const bool storage = src.storage == Storage::Dest && dst.storage == Storage::L1;
@@ -176,9 +191,10 @@ constexpr Accepts pack_accepts(const Spec& src, const Spec& dst, const pack_modi
     const DataFormat in = pack_in_format(src.format, dst.format, settings.dest_fp32);
     const bool formats  = fits_dest_mode(src.format, settings.dest_fp32) && datum_bits(dst.format) != 0 && pack_converts(in, dst.format);
     // sum_tiles adds every tile but the first into L1 whatever l1_acc says, so it needs a format L1 can add as well.
-    // untilize: not ported.
+    // untilize: one tile row of 2..4 Float16_b tiles and nothing else (pack_untilize_accepts).
     // A tiny dst: neither (not ported).
-    const bool modifiers = ((mods.l1_acc == Toggle::Off && !mods.sum_tiles) || (pack_l1_accumulates(dst.format) && !tiny)) && !mods.untilize;
+    const bool modifiers = ((mods.l1_acc == Toggle::Off && !mods.sum_tiles) || (pack_l1_accumulates(dst.format) && !tiny)) &&
+                           (!mods.untilize || pack_untilize_accepts(src, dst, mods, settings));
     // A run-time size (resolver/work_counts.h): tile rows, or the tile columns of one tile row (Dest tile i goes to L1
     // tile i). src, as the op that wrote it returned it, and dst mark the same size; a src that marks none is a whole
     // Dest section of which dst's count is packed. With sum_tiles the count is src's (dst is one tile).

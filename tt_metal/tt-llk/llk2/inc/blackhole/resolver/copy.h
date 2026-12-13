@@ -34,6 +34,10 @@
 // LLK 1.0's tilize_block (llk_unpack_tilize.h, the whole-tile Blackhole path) on the same data. Float16_b only
 // (pr_tilize, attn2), not transposed, not straight to Dest.
 //
+// Untilize (copy_modifiers::untilize, extension llk2.ext.untilize): a plain copy through SrcA whose math places the
+// faces in Dest where pack<.untilize> reads them (llk_lib/copy.h), not as tiles. One tile row of 2, 3 or 4 Float16_b
+// tiles, a 16-bit Dest: LLK 1.0's fast_untilize domain on Blackhole (untilize_helpers.inl, can_use_fast_untilize).
+//
 // Not ported: integer formats (through SrcA they need the integer datapath; to Dest only INT32 / UINT32 work),
 // broadcasts, tiles other than 32x32, a window of a wider tile grid as src.
 
@@ -80,6 +84,18 @@ constexpr bool copy_tilize_accepts(const Spec& src, const copy_modifiers& mods)
 /// (not tilize, not transposed) through SrcA into a 32-bit Dest, as 1.0's datacopy MOP with fp32 Dest
 /// (eltwise_unary_configure_mop: ELWADD unless UInt16; integers are not accepted here). Coordinator decision P2-DN1:
 /// the FPU add and the move differ on silicon for exponent-0 datums and the smallest normals (llk_lib/copy.h).
+/// copy<.untilize> (extension llk2.ext.untilize): one tile row of 2, 3 or 4 Float16_b tiles into a 16-bit Dest, plain
+/// otherwise. The Dest layout it writes spans the first 256 rows of acc's section (llk_lib/copy.h), which every
+/// 16-bit section holds.
+inline constexpr std::uint32_t copy_untilize_max_tiles = 4;
+
+constexpr bool copy_untilize_accepts(const Spec& src, const copy_modifiers& mods, const KernelSettings& settings)
+{
+    const std::uint32_t tiles = src.shape.sizes[TileX];
+    return src.format == DataFormat::Float16_b && !settings.dest_fp32 && src.shape.sizes[TileY] == 1 && tiles >= 2 &&
+           tiles <= copy_untilize_max_tiles && !mods.transpose && !mods.tilize && !src.unpack_to_dest;
+}
+
 constexpr bool copy_adds_zero(Where in0, const copy_modifiers& mods, bool dest_fp32)
 {
     return in0 == Where::SrcA && !mods.tilize && !mods.transpose && dest_fp32;
@@ -106,7 +122,8 @@ constexpr Accepts copy_accepts(const Spec& src, const Spec&, const copy_modifier
     const bool storage = src.storage == Storage::L1;
     const bool tiles   = has_default_tiles(src.shape);
     // steps come from sizes, not strides; tilize: see copy_tilize_accepts
-    const bool layout = is_contiguous(src.shape) && (!mods.tilize || copy_tilize_accepts(src, mods)) && (mods.tilize || mods.row_pitch_tiles == 0);
+    const bool layout = is_contiguous(src.shape) && (!mods.tilize || copy_tilize_accepts(src, mods)) && (mods.tilize || mods.row_pitch_tiles == 0) &&
+                        (!mods.untilize || copy_untilize_accepts(src, mods, settings));
     // Integers: not ported.
     const bool formats = !is_integer_format(src.format) &&
                          (copy_unpacks_to_dest(src, mods, settings) || src_register_format(src.format, settings.dest_fp32) != DataFormat::Invalid);
@@ -166,6 +183,7 @@ constexpr Plan copy_plan(const Spec& src, const Spec&, const copy_modifiers& mod
         .dest_fp32       = is_32bit_format(config.result.format),
         .format          = config.in0.format,
         .transpose_faces = mods.transpose,
+        .untilize        = mods.untilize,
     };
     return {
         .in0  = src_plan,

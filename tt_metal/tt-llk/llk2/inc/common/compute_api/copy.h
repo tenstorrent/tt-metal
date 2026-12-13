@@ -17,6 +17,12 @@
 // .row_pitch_tiles is an optional check: 0, or src's pitch. A row_major_cols window goes to copy<.tilize> only.
 // Float16_b only (resolver/copy.h).
 //
+// Untilize (extension llk2.ext.untilize; with pack<.untilize>, replaces 1.0's fast_untilize_block + its init / uninit
+// on Blackhole): src is one tile row of 2, 3 or 4 Float16_b tiles, and copy places its faces in acc where pack's strided
+// read takes them, so acc is no longer tiles and only pack<.untilize> reads it:
+//   const auto y = llk::copy<copy_modifiers{.untilize = true}>(src, acc);
+//   llk::pack<pack_modifiers{.untilize = true}>(y, dst);                    // dst: src's row as 32 row-major rows
+//
 // Tile i of src goes to tile i of acc. Replaces 1.0's copy_tile / copy_block (+ copy_init) and transpose_wh_tile
 // (+ transpose_wh_init).
 //
@@ -61,7 +67,10 @@ inline __attribute__((always_inline)) auto copy(const Tensor<SrcSpec, RA>& src, 
         "copy<.tilize> takes one tile row in Float16_b, not transposed, with row_pitch_tiles 0 or src's row pitch (a row_major_cols window's "
         "block width, else src's width)");
     static_assert(
-        ok.layout || Mods.tilize,
+        ok.layout || !Mods.untilize,
+        "copy<.untilize> takes one tile row of 2, 3 or 4 Float16_b tiles with a 16-bit Dest, not transposed or tilized");
+    static_assert(
+        ok.layout || Mods.tilize || Mods.untilize,
         "copy takes a contiguous tensor in tiles (a row_major_cols window only with .tilize; row_pitch_tiles only with tilize). Not ported: a window of "
         "a wider tensor");
     static_assert(ok.formats, "copy takes a float format the unpacker can write to Src or Dest. Not ported: integer formats");

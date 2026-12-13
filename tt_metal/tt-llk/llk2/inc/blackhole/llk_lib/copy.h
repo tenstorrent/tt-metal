@@ -42,6 +42,14 @@
 // and in a 32-bit one. LLK 1.0 moves the interleaved rows as they are (MOVA2D, or ELWADD with a 32-bit Dest) and has the packer
 // undo the interleave (PackMode::Tilize).
 //
+// Untilize (copy_modifiers::untilize, extension llk2.ext.untilize). Through SrcA as plain, but math places each face
+// where pack<.untilize>'s strided read takes it (pack.h, "untilize"), with the rows as MOVA2D immediates from acc's
+// first row and the counters held: faces 0 and 1 of tile t at rows 128 + 32 t, faces 2 and 3 at 32 t, the rows LLK
+// 1.0's fast_untilize math (llk_math_fast_untilize.h) gives the faces in the order they reach SrcA. configure also
+// turns Dest's address remap on, once per kernel launch (copy_enable_dest_remap): a departure from the shape, as
+// matmul's configure record is, because the mode must not change under a Dest access in flight (1.0 waits for every
+// unit and for pack to give back Dest each time; here only the first call of a launch, when nothing of it is in flight).
+//
 // Straight to Dest (unpack.h, "Unpack to Dest"). Math tells the unpacker where to write and waits until it has:
 //   1. wait until math's own earlier Dest writes are done (semaphore MATH_DONE, math_done_sync: posted from the math
 //      pipe once it is idle, then taken back by the RISC-V)
@@ -88,6 +96,7 @@
 #pragma once
 
 #include <cstdint>
+#include <utility>
 
 #include "hal/cfg.h"
 #include "hal/dst.h"
@@ -127,6 +136,7 @@ struct copy_params
     bool tilize;              ///< through SrcA, rows interleaved by the unpacker's tileize mode: move them into face order
     bool add_zero;            ///< through SrcA into a 32-bit Dest, plain: ELWADD SrcA + a cleared SrcB bank, not MOVA2D
                               ///< (resolver/copy.h copy_adds_zero; see copy_through_fpu)
+    bool untilize = false;    ///< through SrcA into a 16-bit Dest: place the faces as pack<.untilize> reads them (copy_untilize_tile)
 };
 
 /// The Plan of a copy as math parameters.
@@ -142,6 +152,7 @@ constexpr copy_params copy_params_from(const Plan& plan)
         .src_a_format = plan.math.format,
         .tilize       = plan.in0.layout == Layout::RowMajor,
         .add_zero     = plan.in0.to == Where::SrcA && plan.in0.layout != Layout::RowMajor && !plan.math.transpose_faces && plan.math.dest_fp32,
+        .untilize     = plan.math.untilize,
     };
 }
 
@@ -405,6 +416,70 @@ inline __attribute__((always_inline)) void copy_transpose_in_dest(std::uint32_t 
 /// Only plain copies take it: tilize and transpose keep the operand rule (1.0's tilize_init / transpose_wh_init do
 /// not run copy_init's flag write; the straight-to-Dest transpose sets the flag itself, copy_transpose_in_dest).
 /// ttsim flushes SrcA denormals whatever the flag says: only silicon shows the difference.
+// ---- untilize: the Dest layout pack<.untilize> reads ------------------------------------------------------------------
+
+/// Dest rows, from acc's first row, of the first face pair (faces 0 and 1) of every tile: rows 128 + 32 t ..
+inline constexpr std::uint32_t copy_untilize_first_pair_row = 128;
+/// Dest rows one tile's face pair takes: two faces of 16 rows.
+inline constexpr std::uint32_t copy_untilize_tile_rows = 2 * max_face_rows;
+
+/// The Dest row, from acc's first row, of face f of tile t: faces 0 and 1 at 128 + 32 t, faces 2 and 3 at 32 t (LLK
+/// 1.0's llk_math_fast_untilize.h, which writes the faces in the order they arrive in SrcA the same way).
+constexpr std::uint32_t copy_untilize_face_row(std::uint32_t tile, std::uint32_t face)
+{
+    return (face < faces_per_face_row ? copy_untilize_first_pair_row : 0) + tile * copy_untilize_tile_rows + (face % faces_per_face_row) * max_face_rows;
+}
+
+/// Math thread, this kernel launch: Dest's address remap (DEST_ACCESS_CFG remap_addrs and swizzle_32b) is on. In
+/// .bss: false at every launch.
+inline bool copy_dest_remap_on = false;
+
+/// Turns Dest's address remap on, once per kernel launch: the packer's strided read (pack<.untilize>) reads rows 16
+/// apart only with it (LLK 1.0's _llk_math_reconfig_remap_(true), in every untilize init). Nothing turns it off, as
+/// in LLK 1.0, whose kernels run with it on after any untilize.
+inline __attribute__((always_inline)) void copy_enable_dest_remap()
+{
+    if (!copy_dest_remap_on)
+    {
+        // No Dest access may be in flight while the mode changes (1.0: tensix_sync and no section held by pack).
+        hal::sync::wait::stall<StallTarget::Config, StallCondition::MathIdle | StallCondition::SfpuIdle | StallCondition::PackerIdle>();
+        cfg::write<cfg::Access::TensixCfgUnit>(cfg::set<cfg::DestAccessCfg::remap_addrs, cfg::Sec::S0, 1>(), cfg::set<cfg::DestAccessCfg::swizzle_32b, cfg::Sec::S0, 1>());
+        copy_dest_remap_on = true;
+    }
+}
+
+/// One face, SrcA rows 16 f .., to its Dest row: two eight-row MOVA2Ds with the rows as immediates (the counters stay 0).
+template <std::uint32_t Face, std::uint32_t DestRow>
+inline __attribute__((always_inline)) void copy_untilize_face()
+{
+    constexpr std::uint32_t src_row = Face * max_face_rows;
+    hal::move::run<hal::move::Transfer<hal::move::SrcA, hal::move::Dst> {
+        .source_row = src_row, .destination_row = DestRow, .address_mode = addr_mod_hold, .number_of_rows = hal::move::rows::Eight}>();
+    hal::move::run<hal::move::Transfer<hal::move::SrcA, hal::move::Dst> {
+        .source_row     = src_row + rows_per_fpu_op,
+        .destination_row = DestRow + rows_per_fpu_op,
+        .address_mode   = addr_mod_hold,
+        .number_of_rows = hal::move::rows::Eight}>();
+}
+
+/// Tile t from SrcA (one whole tile, faces 0..3 in rows 0..63) to the untilize layout, then SrcA back to the unpacker.
+template <std::uint32_t Tile>
+inline __attribute__((always_inline)) void copy_untilize_tile()
+{
+    using namespace hal::counters::rwc;
+    copy_untilize_face<0, copy_untilize_face_row(Tile, 0)>();
+    copy_untilize_face<1, copy_untilize_face_row(Tile, 1)>();
+    copy_untilize_face<2, copy_untilize_face_row(Tile, 2)>();
+    copy_untilize_face<3, copy_untilize_face_row(Tile, 3)>();
+    set<MathCounter {.src_a = Set(0), .dest = Set(0), .flip = Src::A}>();
+}
+
+template <std::uint32_t... Tiles>
+inline __attribute__((always_inline)) void copy_untilize_tiles(std::integer_sequence<std::uint32_t, Tiles...>)
+{
+    (copy_untilize_tile<Tiles>(), ...);
+}
+
 constexpr std::uint32_t copy_src_zero_flag(const copy_params& params)
 {
     if (params.tilize || params.transpose)
@@ -423,6 +498,8 @@ inline __attribute__((always_inline)) void copy_configure()
     static_assert(!(P.to_dest && P.transpose) || P.dest_fp32, "the in-Dest transpose is for 32-bit Dest tiles");
     static_assert(!P.tilize || (!P.to_dest && !P.transpose), "tilize goes through SrcA, not transposed");
     static_assert(!P.add_zero || (!P.to_dest && !P.transpose && !P.tilize && P.dest_fp32), "SrcA + 0: a plain copy through SrcA into a 32-bit Dest");
+    static_assert(!P.untilize || (!P.to_dest && !P.transpose && !P.tilize && !P.dest_fp32 && P.tiles >= 2 && P.tiles <= 4),
+                  "untilize: 2..4 tiles through SrcA into a 16-bit Dest, plain");
     // Dest mode, ALU format baseline, implied SrcA format, Src bank release (the math side of hw_configure) and the
     // Src zero flag, copy's own (copy_src_zero_flag: 1.0's copy_init). SrcB is unused, but as tilize's scratch
     // (copy_tilize_tile). Every later FPU op's configure writes its own flag, so nothing leaks past the copy.
@@ -507,6 +584,12 @@ inline __attribute__((always_inline)) void copy_through_src(std::uint32_t dest_r
 {
     using namespace hal::counters::rwc;
     constexpr auto release_src_a = MathCounter {.src_a = Set(0), .dest = Set(0), .flip = Src::A};
+    if constexpr (P.untilize)
+    {
+        set_math_dest_row(dest_row); // the layout's rows are immediates from acc's first row
+        copy_untilize_tiles(std::make_integer_sequence<std::uint32_t, P.tiles> {});
+        return;
+    }
     for (std::uint32_t tile = 0; tile < P.tiles; tile++)
     {
         set_math_dest_tile<P>(dest_row, tile);

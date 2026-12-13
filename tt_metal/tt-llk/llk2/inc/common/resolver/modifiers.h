@@ -9,7 +9,7 @@
 // Modifiers. One named modifier struct per op (one per family), passed as a template argument on every call. Every
 // field has a default, so a call names only what it changes: matmul<matmul_modifiers{.transpose_in1 = true}>(in0, in1,
 // acc). A modifier the hardware has but the stack does not do yet is still a field, rejected by the Resolver's accepts
-// as "not ported" (pack's untilize, reduce's dim, .accumulate for add and sub, a matmul that overwrites).
+// as "not ported" (reduce's dim, .accumulate for add and sub, a matmul that overwrites).
 //
 // One name for one thing across the ops. .accumulate: an FPU op folds its result into what acc holds in Dest instead
 // of overwriting it (mul adds, reduce takes the max or adds; matmul has only this; add and sub do not have it yet).
@@ -77,6 +77,10 @@ struct copy_modifiers
     /// src's: its block's width for a row_major_cols window (tensor/tensor.h), else its own width. 0: no check; any
     /// other value must equal it (resolver/copy.h refuses the call otherwise)
     std::uint32_t row_pitch_tiles = 0;
+    /// place the tiles in Dest in the order pack<.untilize> reads them (extension llk2.ext.untilize), not as tiles: the
+    /// Dest tensor is then only pack<.untilize>'s input. One tile row of 2, 3 or 4 tiles, Float16_b, a 16-bit Dest
+    /// (resolver/copy.h, llk_lib/copy.h). LLK 1.0's fast_untilize math (llk_math_fast_untilize.h)
+    bool untilize = false;
 };
 
 /// Modifiers of every SFPU function (vec_silu, vec_tanh, vec_exp, ...): one family, one struct. What a function does
@@ -109,7 +113,8 @@ struct pack_modifiers
 {
     bool relu      = false;       ///< ReLU on the way out: negatives become 0 (the packer's ZERO_RELU mode)
     Toggle l1_acc  = Toggle::Off; ///< add into what is already in L1 instead of overwriting it (the packer's L1 accumulation, Pack_L1_Acc)
-    bool untilize  = false;       ///< write rows instead of tiles; not ported yet, rejected at compile time
+    bool untilize  = false;       ///< write rows instead of tiles (extension llk2.ext.untilize): dst's pages get src's tile row
+                                  ///< as 32 row-major rows. src must be a copy<.untilize> result (resolver/pack.h)
     bool sum_tiles = false;       ///< dst is one tile: every tile of src is added up into it, in dst's format in L1 (the packer's
                                   ///< L1 accumulation from the second tile on). l1_acc then says what the first tile does:
                                   ///< Off overwrites dst (dst = the sum), On adds as well (dst += the sum)
