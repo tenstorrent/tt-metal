@@ -1646,6 +1646,217 @@
   # whatever happened before it, and devices are reset with tt-smi -r before a step that follows a new failure; the
   # job fails if any process failed.
   cmd: |
+    # CI-ONLY copy guard (LLK 2.0 regen): runner qb2-120-p03t03 fails every job in Set up, so the run carries
+    # 3 copies of this entry. The first copy to start on a healthy runner runs the job; a copy that finds an
+    # earlier sibling holding a runner (in progress, or finished after more than 10 min) exits as a decoy. If the
+    # jobs API cannot be read, the copy runs (duplicate work, never a lost run).
+    REGEN_COPY=1 NCOPIES=3 python3 -c "
+    import json, os, sys, time, urllib.request
+    k, n = int(os.environ['REGEN_COPY']), int(os.environ['NCOPIES'])
+    time.sleep(45)
+    try:
+        url = 'https://api.github.com/repos/' + os.environ['GITHUB_REPOSITORY'] + '/actions/runs/' + os.environ['GITHUB_RUN_ID'] + '/jobs?per_page=100'
+        jobs = json.load(urllib.request.urlopen(url, timeout=30))['jobs']
+    except Exception as e:
+        print('REGEN_COPY', k, 'guard: jobs API unreadable (%s); running' % e); sys.exit(0)
+    def idx(j):
+        nm = j['name']
+        if 'TT-DiT Wan2.2-T2V-A14B e2e tests' not in nm: return None
+        for c in range(2, n + 1):
+            if '(copy %d)' % c in nm: return c
+        return 1
+    def secs(t): return time.mktime(time.strptime(t, '%Y-%m-%dT%H:%M:%SZ'))
+    mine = [j for j in jobs if idx(j) == k and j['status'] == 'in_progress']
+    t0 = secs(mine[0]['started_at']) if mine else time.time()
+    for j in jobs:
+        c = idx(j)
+        if c is None or c == k or not j.get('started_at'): continue
+        held = j['status'] == 'in_progress' or (j['status'] == 'completed' and j.get('completed_at') and secs(j['completed_at']) - secs(j['started_at']) > 600)
+        early = secs(j['started_at']) < t0 or (secs(j['started_at']) == t0 and c < k)
+        if held and early and 'p03t03' not in (j.get('runner_name') or ''):
+            print('REGEN_COPY', k, 'decoy: copy', c, 'holds', j.get('runner_name')); sys.exit(3)
+    print('REGEN_COPY', k, 'runs the job')
+    " || { rc=$?; if [ $rc = 3 ]; then echo "REGEN_DONE decoy"; exit 0; fi; }
+    unset HF_HUB_OFFLINE TT_LLK2 TT_LLK2_KEEP_1_0 TT_LLK2_TRACE_DIR
+    export NO_PROMPT=1 TT_DIT_CACHE_DIR=/tmp/TT_DIT_CACHE
+    C=stock
+    if grep -q 0b10-ivan-rebuild tt_metal/sfpi-version; then C=ivan; fi
+    for g in runtime/sfpi/compiler/bin/riscv-tt-elf-g++ /opt/tenstorrent/sfpi/compiler/bin/riscv-tt-elf-g++; do
+      if [ -x "$g" ]; then echo "REGEN_COMPILER $C $g: $("$g" --version | head -n 1)"; fi
+    done
+    T=models/tt_dit/tests/models/wan2_2
+    fails=""
+    run() { local n=$1 rc=0; shift; "$@" || rc=$?; echo "REGEN_STEP $n rc=$rc"; if [ $rc != 0 ]; then fails="$fails $n"; fi; }
+    reset_fails=""
+    reset_if_failed() {
+      if [ "$fails" != "$reset_fails" ] && command -v tt-smi >/dev/null; then
+        reset_fails=$fails
+        timeout 300 tt-smi -r >/dev/null 2>&1 && echo "REGEN_RESET before $1 rc=0" || echo "REGEN_RESET before $1 rc=$?"
+      fi
+    }
+    # ABBA: leg number and process number per step
+    for LP in 1:1 2:1 2:2 1:2; do
+      L=${LP%:*}
+      P=${LP#*:}
+      lab=llk$L-$C
+      SW=TT_LLK2=0
+      if [ $L = 2 ]; then SW=TT_LLK2=1; fi
+      reset_if_failed "final_${lab}_p$P"
+      echo "REGEN_T" "$(date -u +%H:%M:%S)" "final_${lab}_p$P"
+      run "final_${lab}_p$P" env $SW RUN_VBENCH=0 WAN_PERF_WARMUP_RUNS=1 WAN_PERF_RUNS=3 WAN_FINAL_LABEL="$lab" \
+        WAN_FINAL_PROC=$P pytest --timeout 5400 $T/test_performance_wan.py -k "resolution_480p and t2v"
+    done
+    echo "REGEN_T" "$(date -u +%H:%M:%S)" end
+    rm -rf generated/benchmark_data
+    echo "REGEN_DONE compiler=$C failed=[${fails# }]"
+    if [ -n "$fails" ]; then exit 1; fi
+  model: wan-2.2-t2v
+  model_family: Wan
+  skus:
+    bh_quietbox_2:
+      # CI-ONLY: 4 final processes (~31 min each: load ~2 + 4 videos x ~7.3 on a slowed runner) plus the first
+      # process's weight-cache build (~25 min) = ~150 min; +30% = 195, rounded to 200.
+      timeout: 200
+      tier: 1
+      release_ready: true
+  owner_id: ""
+  team: models
+  budget_type: e2e
+
+# ── WAN 2.2 (Black Hole quad galaxy, bh_sc4 / exabox-multihost-ci-sc4) ──
+- name: TT-DiT Wan2.2-T2V-A14B e2e tests (copy 2)
+  # CI-ONLY (LLK 2.0 regen checkpoint c, Ivan final measurement rerun, not for merge): run branch 131bbd6d82 built
+  # with the SFPI prerelease 0b10-ivan-rebuild. Only the final measurement (LLK Study protocol: 2 processes per leg,
+  # each one untimed warm-up video and 3 timed videos; WAN_PERF_WARMUP_RUNS=1, WAN_PERF_RUNS=3, test-side knobs), with
+  # the processes in ABBA order (1.0 p1, 2.0 p1, 2.0 p2, 1.0 p2) so a runner that slows down under sustained load
+  # weighs both legs alike. The earlier Ivan job (49023744832) ran the legs one after the other and its 1.0 leg slowed
+  # from 407 to 444 s. Unit tests, VBench and the CLIP gate ran in that job and are not repeated. Each process prints
+  # "REGEN_FINAL <leg> proc=<n> run=<i> encoder= denoising= vae= total=" per timed video and REGEN_T with the UTC time
+  # before it starts. The perf test's benchmark JSON is removed (not model numbers for the dashboards). Every step runs
+  # whatever happened before it, and devices are reset with tt-smi -r before a step that follows a new failure; the
+  # job fails if any process failed.
+  cmd: |
+    # CI-ONLY copy guard (LLK 2.0 regen): runner qb2-120-p03t03 fails every job in Set up, so the run carries
+    # 3 copies of this entry. The first copy to start on a healthy runner runs the job; a copy that finds an
+    # earlier sibling holding a runner (in progress, or finished after more than 10 min) exits as a decoy. If the
+    # jobs API cannot be read, the copy runs (duplicate work, never a lost run).
+    REGEN_COPY=2 NCOPIES=3 python3 -c "
+    import json, os, sys, time, urllib.request
+    k, n = int(os.environ['REGEN_COPY']), int(os.environ['NCOPIES'])
+    time.sleep(45)
+    try:
+        url = 'https://api.github.com/repos/' + os.environ['GITHUB_REPOSITORY'] + '/actions/runs/' + os.environ['GITHUB_RUN_ID'] + '/jobs?per_page=100'
+        jobs = json.load(urllib.request.urlopen(url, timeout=30))['jobs']
+    except Exception as e:
+        print('REGEN_COPY', k, 'guard: jobs API unreadable (%s); running' % e); sys.exit(0)
+    def idx(j):
+        nm = j['name']
+        if 'TT-DiT Wan2.2-T2V-A14B e2e tests' not in nm: return None
+        for c in range(2, n + 1):
+            if '(copy %d)' % c in nm: return c
+        return 1
+    def secs(t): return time.mktime(time.strptime(t, '%Y-%m-%dT%H:%M:%SZ'))
+    mine = [j for j in jobs if idx(j) == k and j['status'] == 'in_progress']
+    t0 = secs(mine[0]['started_at']) if mine else time.time()
+    for j in jobs:
+        c = idx(j)
+        if c is None or c == k or not j.get('started_at'): continue
+        held = j['status'] == 'in_progress' or (j['status'] == 'completed' and j.get('completed_at') and secs(j['completed_at']) - secs(j['started_at']) > 600)
+        early = secs(j['started_at']) < t0 or (secs(j['started_at']) == t0 and c < k)
+        if held and early and 'p03t03' not in (j.get('runner_name') or ''):
+            print('REGEN_COPY', k, 'decoy: copy', c, 'holds', j.get('runner_name')); sys.exit(3)
+    print('REGEN_COPY', k, 'runs the job')
+    " || { rc=$?; if [ $rc = 3 ]; then echo "REGEN_DONE decoy"; exit 0; fi; }
+    unset HF_HUB_OFFLINE TT_LLK2 TT_LLK2_KEEP_1_0 TT_LLK2_TRACE_DIR
+    export NO_PROMPT=1 TT_DIT_CACHE_DIR=/tmp/TT_DIT_CACHE
+    C=stock
+    if grep -q 0b10-ivan-rebuild tt_metal/sfpi-version; then C=ivan; fi
+    for g in runtime/sfpi/compiler/bin/riscv-tt-elf-g++ /opt/tenstorrent/sfpi/compiler/bin/riscv-tt-elf-g++; do
+      if [ -x "$g" ]; then echo "REGEN_COMPILER $C $g: $("$g" --version | head -n 1)"; fi
+    done
+    T=models/tt_dit/tests/models/wan2_2
+    fails=""
+    run() { local n=$1 rc=0; shift; "$@" || rc=$?; echo "REGEN_STEP $n rc=$rc"; if [ $rc != 0 ]; then fails="$fails $n"; fi; }
+    reset_fails=""
+    reset_if_failed() {
+      if [ "$fails" != "$reset_fails" ] && command -v tt-smi >/dev/null; then
+        reset_fails=$fails
+        timeout 300 tt-smi -r >/dev/null 2>&1 && echo "REGEN_RESET before $1 rc=0" || echo "REGEN_RESET before $1 rc=$?"
+      fi
+    }
+    # ABBA: leg number and process number per step
+    for LP in 1:1 2:1 2:2 1:2; do
+      L=${LP%:*}
+      P=${LP#*:}
+      lab=llk$L-$C
+      SW=TT_LLK2=0
+      if [ $L = 2 ]; then SW=TT_LLK2=1; fi
+      reset_if_failed "final_${lab}_p$P"
+      echo "REGEN_T" "$(date -u +%H:%M:%S)" "final_${lab}_p$P"
+      run "final_${lab}_p$P" env $SW RUN_VBENCH=0 WAN_PERF_WARMUP_RUNS=1 WAN_PERF_RUNS=3 WAN_FINAL_LABEL="$lab" \
+        WAN_FINAL_PROC=$P pytest --timeout 5400 $T/test_performance_wan.py -k "resolution_480p and t2v"
+    done
+    echo "REGEN_T" "$(date -u +%H:%M:%S)" end
+    rm -rf generated/benchmark_data
+    echo "REGEN_DONE compiler=$C failed=[${fails# }]"
+    if [ -n "$fails" ]; then exit 1; fi
+  model: wan-2.2-t2v
+  model_family: Wan
+  skus:
+    bh_quietbox_2:
+      # CI-ONLY: 4 final processes (~31 min each: load ~2 + 4 videos x ~7.3 on a slowed runner) plus the first
+      # process's weight-cache build (~25 min) = ~150 min; +30% = 195, rounded to 200.
+      timeout: 200
+      tier: 1
+      release_ready: true
+  owner_id: ""
+  team: models
+  budget_type: e2e
+
+# ── WAN 2.2 (Black Hole quad galaxy, bh_sc4 / exabox-multihost-ci-sc4) ──
+- name: TT-DiT Wan2.2-T2V-A14B e2e tests (copy 3)
+  # CI-ONLY (LLK 2.0 regen checkpoint c, Ivan final measurement rerun, not for merge): run branch 131bbd6d82 built
+  # with the SFPI prerelease 0b10-ivan-rebuild. Only the final measurement (LLK Study protocol: 2 processes per leg,
+  # each one untimed warm-up video and 3 timed videos; WAN_PERF_WARMUP_RUNS=1, WAN_PERF_RUNS=3, test-side knobs), with
+  # the processes in ABBA order (1.0 p1, 2.0 p1, 2.0 p2, 1.0 p2) so a runner that slows down under sustained load
+  # weighs both legs alike. The earlier Ivan job (49023744832) ran the legs one after the other and its 1.0 leg slowed
+  # from 407 to 444 s. Unit tests, VBench and the CLIP gate ran in that job and are not repeated. Each process prints
+  # "REGEN_FINAL <leg> proc=<n> run=<i> encoder= denoising= vae= total=" per timed video and REGEN_T with the UTC time
+  # before it starts. The perf test's benchmark JSON is removed (not model numbers for the dashboards). Every step runs
+  # whatever happened before it, and devices are reset with tt-smi -r before a step that follows a new failure; the
+  # job fails if any process failed.
+  cmd: |
+    # CI-ONLY copy guard (LLK 2.0 regen): runner qb2-120-p03t03 fails every job in Set up, so the run carries
+    # 3 copies of this entry. The first copy to start on a healthy runner runs the job; a copy that finds an
+    # earlier sibling holding a runner (in progress, or finished after more than 10 min) exits as a decoy. If the
+    # jobs API cannot be read, the copy runs (duplicate work, never a lost run).
+    REGEN_COPY=3 NCOPIES=3 python3 -c "
+    import json, os, sys, time, urllib.request
+    k, n = int(os.environ['REGEN_COPY']), int(os.environ['NCOPIES'])
+    time.sleep(45)
+    try:
+        url = 'https://api.github.com/repos/' + os.environ['GITHUB_REPOSITORY'] + '/actions/runs/' + os.environ['GITHUB_RUN_ID'] + '/jobs?per_page=100'
+        jobs = json.load(urllib.request.urlopen(url, timeout=30))['jobs']
+    except Exception as e:
+        print('REGEN_COPY', k, 'guard: jobs API unreadable (%s); running' % e); sys.exit(0)
+    def idx(j):
+        nm = j['name']
+        if 'TT-DiT Wan2.2-T2V-A14B e2e tests' not in nm: return None
+        for c in range(2, n + 1):
+            if '(copy %d)' % c in nm: return c
+        return 1
+    def secs(t): return time.mktime(time.strptime(t, '%Y-%m-%dT%H:%M:%SZ'))
+    mine = [j for j in jobs if idx(j) == k and j['status'] == 'in_progress']
+    t0 = secs(mine[0]['started_at']) if mine else time.time()
+    for j in jobs:
+        c = idx(j)
+        if c is None or c == k or not j.get('started_at'): continue
+        held = j['status'] == 'in_progress' or (j['status'] == 'completed' and j.get('completed_at') and secs(j['completed_at']) - secs(j['started_at']) > 600)
+        early = secs(j['started_at']) < t0 or (secs(j['started_at']) == t0 and c < k)
+        if held and early and 'p03t03' not in (j.get('runner_name') or ''):
+            print('REGEN_COPY', k, 'decoy: copy', c, 'holds', j.get('runner_name')); sys.exit(3)
+    print('REGEN_COPY', k, 'runs the job')
+    " || { rc=$?; if [ $rc = 3 ]; then echo "REGEN_DONE decoy"; exit 0; fi; }
     unset HF_HUB_OFFLINE TT_LLK2 TT_LLK2_KEEP_1_0 TT_LLK2_TRACE_DIR
     export NO_PROMPT=1 TT_DIT_CACHE_DIR=/tmp/TT_DIT_CACHE
     C=stock
