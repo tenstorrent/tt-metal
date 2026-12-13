@@ -36,7 +36,7 @@
 - Still to do after the job: ttp slop, ponytail lane (opus subagent), ttp checks --target origin/ltx-rt,
   land branch + ttp push --detach, `landed:` note, reply note d6472bbdfa81e048, result.json.
 
-## State at 09:37 PST 2026-12-13 (run 6999, after the 5th compaction)
+## State at 09:31 PST 2026-12-13 (run 6999, after the 5th compaction)
 - `ttp checks --target origin/ltx-rt` passed on b2495fbb255c (4 checks; log state/runs/6999/checks.log).
 - Device job: sent detached as `t1772-send` (pid 3490550) under the yyz2-c21u08 lane lock (`ttp detach --lock`), queued
   behind the lane's waiters. yyz2-d35u02 is held by Quad task 15777's soak until about 14:55 PST, yyz2-d30u08 by Quad
@@ -52,3 +52,19 @@
   the middle clip's sound from frames/<name>.audio.npy), ROWS note, `ttp slop --diff cbe00d7cae34..HEAD`, ponytail lane
   (opus subagent), land branch at 4faae95565f6 + `ttp push --detach`, `landed:` note, reply to d6472bbdfa81e048,
   result.json.
+
+## State at 09:36 PST (hand-off `waiting` of run 6999)
+- The job still waits for the yyz2-c21u08 lock: 5 ahead in the queue at 09:34 PST (holder: task 1758's chain, shared).
+- Ponytail lane (opus subagent) on 4faae95565f6: verdict pass, no findings; `state/runs/6999/ponytail.json` written.
+- `ttp slop --diff cbe00d7cae34..4faae95565f6`: "the change adds none of what the scan counts".
+- Reader: `fasth3-cpu /home/smarton/fasth3/tt-metal/python_env/bin/python tt-project/t1772/read1772.py` prints the
+  three rows and clip 3 against clip 1 (tried on made-up records).
+- On wake: (1) `cat state/runs/6999/t1772-send.rc`; `tail -n 12 /home/smarton/fasth3/data/t1772/jobs/vshape-1.log`;
+  rc 75 or 7: send again with the same detach command (rc 7: fresh label or the 158, 107, 158 plan);
+  a failed job: its last 20 log lines and first error line from `ssh yyz2-c21u08 tail ...t1772/jobs/vshape-1/flash.log`
+  (under `ttp lock --cpu yyz2-c21u08 --`). (2) run the reader, write the `ROWS vocoder shape:` note.
+  (3) Only after the job has ended (its script lives in this worktree): `git fetch origin ltx-rt`,
+  `git checkout -b ttp/t1772-h3-audio-decoder-prepare-an-unwarmed-cli-land 4faae95565f6` (rebase onto the tip if it moved,
+  rerun the unit tests), `ttp push --detach`, then `git checkout ttp/t1772-h3-audio-decoder-prepare-an-unwarmed-cli`.
+  (4) `landed:` note, the reply `ttp note --reply d6472bbdfa81e048 "..."` (at most 1000 characters, AI tag), result.json
+  with `message` for the chat and `no_push`.
