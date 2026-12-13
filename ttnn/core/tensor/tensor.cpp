@@ -35,6 +35,7 @@
 #include <tt_stl/span.hpp>
 
 #include <tracy/Tracy.hpp>
+#include <tt-metalium/experimental/host_timing.hpp>
 
 #include <cstdint>
 #include <memory>
@@ -117,7 +118,23 @@ Tensor& Tensor::operator=(Tensor&& other) noexcept {
     return *this;
 }
 
-Tensor::~Tensor() { this->deallocate_impl(/*force=*/false); }
+Tensor::~Tensor() {
+    if (tensor_attributes != nullptr && tensor_attributes.use_count() == 1 &&
+        !tt::tt_metal::GraphTracker::instance().is_enabled()) {
+        // The last owner of the attributes: destroying them frees the device memory exactly when deallocate() would
+        // (this storage the sole owner of it), without the tombstone deallocate() leaves for other owners (a TensorSpec
+        // and TensorTopology copy). Graph tracking takes deallocate_impl, which records the free.
+        if (tt::tt_metal::experimental::host_timing::g_enabled &&
+            std::holds_alternative<DeviceStorage>(tensor_attributes->get_storage())) {
+            TT_HOST_TIMING_SCOPE(TensorDeallocate);
+            tensor_attributes.reset();
+            return;
+        }
+        tensor_attributes.reset();
+        return;
+    }
+    this->deallocate_impl(/*force=*/false);
+}
 
 void Tensor::deallocate(bool force) { deallocate_impl(force); }
 

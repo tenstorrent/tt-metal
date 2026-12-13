@@ -146,10 +146,13 @@ void update_output_tensor_topologies(
             ttnn::device_operation::detail::compute_output_placements_and_shape(input_tensors);
 
         for (auto& tensor : output_tensors) {
+            const auto& current = tensor.get().tensor_topology();
+            if (current.distribution_shape() == output_topology_result.second &&
+                current.placements() == output_topology_result.first) {
+                continue;  // already this topology (its mesh coords are kept either way)
+            }
             auto topology = tt::tt_metal::TensorTopology(
-                output_topology_result.second,
-                output_topology_result.first,
-                tensor.get().tensor_topology().mesh_coords());
+                output_topology_result.second, output_topology_result.first, current.mesh_coords());
             tensor.get().update_tensor_topology(topology);
         }
     }

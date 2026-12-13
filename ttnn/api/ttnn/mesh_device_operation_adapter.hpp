@@ -1160,8 +1160,17 @@ public:
         tt::tt_metal::distributed::MeshDevice* mesh_device,
         const operation_attributes_t& attrs,
         const tensor_args_t& tensor_args) {
+        return compute_mesh_workload_hash(
+            attrs, tensor_args, mesh_device_operation_utils::extract_tensor_coordinates(tensor_args, mesh_device));
+    }
+
+    // The same with the tensors' coordinates already extracted (the program cache lookup extracts them once for the
+    // hash and the canonical key).
+    static ttsl::hash::hash_t compute_mesh_workload_hash(
+        const operation_attributes_t& attrs,
+        const tensor_args_t& tensor_args,
+        const std::vector<ttnn::MeshCoordinate>& coords) {
         ttsl::hash::hash_t hash = compute_program_hash(attrs, tensor_args);
-        const auto coords = mesh_device_operation_utils::extract_tensor_coordinates(tensor_args, mesh_device);
         std::for_each(
             coords.begin(), coords.end(), [&](const auto& coord) { hash = ttsl::hash::hash_objects(hash, coord); });
         return hash;
@@ -1182,15 +1191,36 @@ public:
         std::string_view op_type_name,
         const operation_attributes_t& attrs,
         const tensor_args_t& tensor_args) {
-        std::string key{op_type_name};
+        std::string key;
         if constexpr (requires { DeviceOperation::compute_program_hash(attrs, tensor_args); }) {
-            return key;  // custom hash -> opt out beyond the op-identity prefix
+            append_mesh_workload_canonical_key(key, op_type_name, attrs, tensor_args, {});
         } else {
-            key += ttsl::hash::canonical_key(attrs, tensor_args);
-            const auto coords = mesh_device_operation_utils::extract_tensor_coordinates(tensor_args, mesh_device);
-            std::for_each(
-                coords.begin(), coords.end(), [&](const auto& coord) { key += ttsl::hash::canonical_key(coord); });
-            return key;
+            append_mesh_workload_canonical_key(
+                key,
+                op_type_name,
+                attrs,
+                tensor_args,
+                mesh_device_operation_utils::extract_tensor_coordinates(tensor_args, mesh_device));
+        }
+        return key;
+    }
+
+    // compute_mesh_workload_canonical_key appended to `key` (the lookup builds it in a reused buffer), with the
+    // tensors' coordinates already extracted (unused by an op with a custom hash).
+    static void append_mesh_workload_canonical_key(
+        std::string& key,
+        std::string_view op_type_name,
+        const operation_attributes_t& attrs,
+        const tensor_args_t& tensor_args,
+        [[maybe_unused]] const std::vector<ttnn::MeshCoordinate>& coords) {
+        key.append(op_type_name);
+        if constexpr (requires { DeviceOperation::compute_program_hash(attrs, tensor_args); }) {
+            return;  // custom hash -> opt out beyond the op-identity prefix
+        } else {
+            ttsl::hash::detail::append_canonical_all(key, attrs, tensor_args);
+            std::for_each(coords.begin(), coords.end(), [&](const auto& coord) {
+                ttsl::hash::detail::append_canonical_all(key, coord);
+            });
         }
     }
 

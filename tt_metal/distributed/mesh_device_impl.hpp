@@ -89,6 +89,8 @@ class DistributedContext;
 
 using DeviceIds = std::vector<int>;
 
+class MeshBufferCache;
+
 class MeshDeviceImpl : public IDevice {
 private:
     // Resource management class / RAII wrapper for *physical devices* of the mesh
@@ -202,6 +204,9 @@ private:
     // handler). Constructed by init_realtime_profiler_socket() and torn down in close_impl()
     // before the rest of the mesh shutdown so its receiver thread observes a live device.
     std::unique_ptr<RealtimeProfilerManager> realtime_profiler_;
+
+    // Freed tensor buffers kept for reuse (TT_METAL_MESH_BUFFER_CACHE_MB; mesh_buffer_cache.hpp); emptied on close.
+    std::shared_ptr<MeshBufferCache> buffer_cache_;
 
     // Constructed by init_streaming_profiler() when TT_METAL_STREAMING_PROFILER is set; torn down in
     // close_impl().
@@ -350,6 +355,8 @@ public:
     const std::unique_ptr<Allocator>& allocator() const override;
     const std::unique_ptr<Allocator>& allocator(SubDeviceId sub_device_id) const override;
     const std::unique_ptr<AllocatorImpl>& allocator_impl() const override;
+    // The cache of freed tensor buffers, nullptr when it is off.
+    MeshBufferCache* buffer_cache() const { return buffer_cache_.get(); }
     const std::unique_ptr<AllocatorImpl>& allocator_impl(SubDeviceId sub_device_id) const override;
     CoreCoord logical_core_from_dram_channel(uint32_t dram_channel) const override;
     uint32_t dram_channel_from_logical_core(const CoreCoord& logical_core) const override;

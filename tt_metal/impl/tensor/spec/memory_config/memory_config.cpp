@@ -15,16 +15,24 @@
 
 namespace tt::tt_metal {
 
-MemoryConfig::MemoryConfig() : impl_(std::make_unique<MemoryConfigImpl>()) {}
+namespace {
+// Interleaved DRAM, the default: one impl shared by every default-constructed MemoryConfig (copy-on-write).
+const std::shared_ptr<MemoryConfigImpl>& default_memory_config_impl() {
+    static const auto impl = std::make_shared<MemoryConfigImpl>();
+    return impl;
+}
+}  // namespace
+
+MemoryConfig::MemoryConfig() : impl_(default_memory_config_impl()) {}
 
 MemoryConfig::MemoryConfig(
     TensorMemoryLayout memory_layout, BufferType buffer_type, std::optional<ShardSpec> shard_spec) :
-    impl_(std::make_unique<MemoryConfigImpl>(
+    impl_(std::make_shared<MemoryConfigImpl>(
         memory_layout, buffer_type, std::move(shard_spec), std::nullopt, /*created_with_nd_shard_spec=*/false)) {}
 
 MemoryConfig::MemoryConfig(BufferType buffer_type, std::optional<NdShardSpec> nd_shard_spec) {
     const bool created_with_nd_shard_spec = nd_shard_spec.has_value();
-    impl_ = std::make_unique<MemoryConfigImpl>(
+    impl_ = std::make_shared<MemoryConfigImpl>(
         created_with_nd_shard_spec ? TensorMemoryLayout::ND_SHARDED : TensorMemoryLayout::INTERLEAVED,
         buffer_type,
         std::nullopt,
@@ -34,16 +42,9 @@ MemoryConfig::MemoryConfig(BufferType buffer_type, std::optional<NdShardSpec> nd
 
 MemoryConfig::~MemoryConfig() = default;
 
-MemoryConfig::MemoryConfig(const MemoryConfig& other) :
-    impl_(other.impl_ ? std::make_unique<MemoryConfigImpl>(*other.impl_) : nullptr) {}
+MemoryConfig::MemoryConfig(const MemoryConfig& other) = default;
 
-MemoryConfig& MemoryConfig::operator=(const MemoryConfig& other) {
-    if (this == &other) {
-        return *this;
-    }
-    impl_ = other.impl_ ? std::make_unique<MemoryConfigImpl>(*other.impl_) : nullptr;
-    return *this;
-}
+MemoryConfig& MemoryConfig::operator=(const MemoryConfig& other) = default;
 
 MemoryConfig::MemoryConfig(MemoryConfig&& other) noexcept = default;
 MemoryConfig& MemoryConfig::operator=(MemoryConfig&& other) noexcept = default;
@@ -54,11 +55,14 @@ MemoryConfig::MemoryConfig(
     std::optional<ShardSpec> shard_spec,
     std::optional<NdShardSpec> nd_shard_spec,
     bool created_with_nd_shard_spec) :
-    impl_(std::make_unique<MemoryConfigImpl>(
+    impl_(std::make_shared<MemoryConfigImpl>(
         memory_layout, buffer_type, std::move(shard_spec), std::move(nd_shard_spec), created_with_nd_shard_spec)) {}
 
 MemoryConfigImpl& MemoryConfig::impl() {
     TT_FATAL(impl_ != nullptr, "MemoryConfig is in a moved-from state.");
+    if (impl_.use_count() > 1) {
+        impl_ = std::make_shared<MemoryConfigImpl>(*impl_);  // copy on write
+    }
     return *impl_;
 }
 
@@ -113,6 +117,9 @@ bool MemoryConfig::is_l1() const {
 bool MemoryConfig::is_dram() const { return impl().buffer_type_ == BufferType::DRAM; }
 
 bool operator==(const MemoryConfig& config_a, const MemoryConfig& config_b) {
+    if (&config_a.impl() == &config_b.impl()) {
+        return true;  // one shared impl
+    }
     if (config_a.buffer_type() != config_b.buffer_type() || config_a.memory_layout() != config_b.memory_layout()) {
         return false;
     }

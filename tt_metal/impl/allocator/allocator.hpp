@@ -224,6 +224,12 @@ private:
     // compiled-in feature does not perturb their cache layout when tracking is disabled.
     bool allocations_unsafe_ = false;
     const bool tracking_enabled_;
+
+public:
+    // A trace exists (allocations made now may be overwritten when it replays).
+    bool allocations_unsafe() const { return allocations_unsafe_; }
+
+private:
     const bool traceback_capture_enabled_;
     const bool skip_program_cache_;
     std::unordered_map<SubDeviceManagerId, std::unordered_set<distributed::MeshTraceId>> active_traces_by_manager_;

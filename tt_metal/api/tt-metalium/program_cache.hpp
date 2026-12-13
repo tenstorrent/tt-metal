@@ -9,6 +9,7 @@
 #include <cstdint>
 #include <optional>
 #include <string>
+#include <string_view>
 #include <unordered_map>
 
 #include <tt-metalium/program.hpp>
@@ -133,16 +134,47 @@ struct ProgramCacheKey {
     }
 };
 
+// A ProgramCacheKey's contents without owning the canonical part: lookups build the canonical key in a reused buffer
+// and find with this view (heterogeneous lookup), so a hit allocates no key; only an insert copies it into a key.
+struct ProgramCacheKeyView {
+    uint64_t hash = 0;
+    std::string_view canonical;
+};
+
 // Custom hasher for ProgramCacheKey that uses the precomputed hash value.
 // Other member(s) ignored since std::unordered_map will use operator== to resolve collisions within buckets.
 struct ProgramCacheKeyHasher {
+    using is_transparent = void;
     std::size_t operator()(const ProgramCacheKey& key) const { return static_cast<std::size_t>(key.hash); }
+    std::size_t operator()(const ProgramCacheKeyView& key) const { return static_cast<std::size_t>(key.hash); }
+};
+
+struct ProgramCacheKeyEqual {
+    using is_transparent = void;
+    bool operator()(const ProgramCacheKey& a, const ProgramCacheKey& b) const { return a == b; }
+    bool operator()(const ProgramCacheKeyView& a, const ProgramCacheKey& b) const {
+        return a.hash == b.hash && a.canonical == b.canonical;
+    }
+    bool operator()(const ProgramCacheKey& a, const ProgramCacheKeyView& b) const {
+        return a.hash == b.hash && std::string_view(a.canonical) == b.canonical;
+    }
 };
 
 // Generic Program Cache: This data structure is tied to a device handle and can store generic program types from
 // TT-Metal and TT-Eager using ttsl::concepts::unique_any.
 struct ProgramCache {
     bool contains(const ProgramCacheKey& program_key) const { return this->cache_.contains(program_key); }
+
+    // The entry for program_key, or nullptr: one hash lookup where contains() + get() take two. The pointer stays
+    // valid until the entry is erased (clear()).
+    CachedProgramFactory* find(const ProgramCacheKey& program_key) {
+        auto it = this->cache_.find(program_key);
+        return it == this->cache_.end() ? nullptr : &it->second;
+    }
+    CachedProgramFactory* find(const ProgramCacheKeyView& program_key) {
+        auto it = this->cache_.find(program_key);
+        return it == this->cache_.end() ? nullptr : &it->second;
+    }
 
     CachedProgramFactory& get(const ProgramCacheKey& program_key) { return this->cache_.at(program_key); }
 
@@ -166,7 +198,7 @@ struct ProgramCache {
 private:
     bool is_enabled_ = true;
     bool allow_cache_misses_ = true;
-    std::unordered_map<ProgramCacheKey, CachedProgramFactory, ProgramCacheKeyHasher> cache_;
+    std::unordered_map<ProgramCacheKey, CachedProgramFactory, ProgramCacheKeyHasher, ProgramCacheKeyEqual> cache_;
 };
 
 }  // namespace tt::tt_metal::program_cache::detail
