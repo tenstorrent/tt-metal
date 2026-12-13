@@ -76,7 +76,9 @@ def test_moe_tail_engine_row_blocks_one_call(mesh, k, row_tokens):
     g = torch.Generator().manual_seed(2003)
     y = _to_owner(mesh, torch.randn(chunk, model.routed_width, generator=g).to(torch.bfloat16))
     se = _to_residual(mesh, (torch.randn(chunk, model.H, generator=g) * 0.5).to(torch.bfloat16))
-    f32 = lambda t: ttnn.from_torch(t, dtype=ttnn.float32)  # noqa: E731
+
+    def f32(t):
+        return ttnn.from_torch(t, dtype=ttnn.float32)
 
     def resources(tokens):
         cfg = moe_block_utils.MoEBlockConfig(chunk_tokens=tokens, num_links=2, persist_l1_small=True)

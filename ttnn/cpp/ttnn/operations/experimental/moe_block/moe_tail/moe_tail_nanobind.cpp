@@ -41,8 +41,8 @@ void bind_moe_tail(nb::module_& python_module) {
             math_fidelity: the up projection's fidelity (HiFi2; never LoFi). The squares' sums run at HiFi4.
             output: a preallocated output of the result's spec.
             actual_start, actual_end, metadata: a padded forward's span, as moe_head's (one chunk's scalars, or the
-                forward's metadata words). Without a latent the padding row tiles are skipped: their output rows are
-                zero. The latent engine computes every row.
+                forward's metadata words). All-to-all skips and zeros wholly padded tiles of 32 rows. Partly live
+                tiles are computed in full. The latent engine computes every row.
             split: the call's piece of the chunk (MoEBlockConfig.chunk_splits), as moe_head's; with a span only.
 
         Returns:

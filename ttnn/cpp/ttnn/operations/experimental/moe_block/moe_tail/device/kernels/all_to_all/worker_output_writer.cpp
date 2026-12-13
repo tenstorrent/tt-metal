@@ -12,11 +12,8 @@
 #include "ttnn/cpp/ttnn/operations/experimental/moe_block/moe_tail/device/kernels/all_to_all/padded_row_tiles.hpp"
 #include "ttnn/cpp/ttnn/operations/experimental/moe_block/moe_tail/device/kernels/tail_named_args.hpp"
 
-// (moe_tail_program_factory's all_to_all_cb: the compute's output, the z-ready words' CB - the same address on the
-// ports; the zero gate's semaphore id)
-constexpr uint32_t CB_SHARED_EXPERT = 2, CB_OUTPUT = 3, CB_Z_READY = 5, ZERO_GATE_SEM = 0;
-
 void kernel_main() {
+    using namespace moe_tail_all_to_all;
     constexpr bool has_shared = get_named_compile_time_arg_val(moe_tail_named_args::kHasSharedExpert) != 0;
     constexpr uint32_t slots = get_named_compile_time_arg_val(moe_tail_named_args::kOutputSlots);
     constexpr bool recycle = get_named_compile_time_arg_val(moe_tail_named_args::kRecycleSlots) != 0;
@@ -45,7 +42,7 @@ void kernel_main() {
         // read barrier below still precedes publication of the first row.
         moe_block_args::load_with_work<3>([&]() {
             noc_async_read_set_trid(1);
-            const uint32_t address = get_common_arg_val<uint32_t>(moe_block_args::kCommonIndex + 6 + 1);
+            const uint32_t address = moe_block_args::source_address(1);
             const uint32_t start_delay = get_arg_val<uint32_t>(1);
             if (start_delay != 0) {
                 riscv_wait(start_delay);
@@ -57,12 +54,13 @@ void kernel_main() {
     }
     size_t arg_index = 0;
     const uint32_t output_address = moe_block_args::arg(arg_index++), aux_address = moe_block_args::arg(arg_index++);
-    const uint32_t first_column = moe_block_args::arg(arg_index++), owned_row_tiles = moe_block_args::arg(arg_index++);
+    const uint32_t first_column = moe_block_args::arg(arg_index++), start_delay = moe_block_args::arg(arg_index++);
+    const uint32_t owned_row_tiles = moe_block_args::arg(arg_index++);
     const uint32_t hidden_tiles = moe_block_args::arg(arg_index++), block_tiles = moe_block_args::arg(arg_index++);
     const uint32_t my_position = moe_block_args::arg(arg_index++), z_ready_address = get_write_ptr(CB_Z_READY);
     const uint32_t padding_args = arg_index;  // (the padding args, at a fixed place)
     if constexpr (skip_padding) {
-        arg_index += 7;
+        arg_index += kPaddingArgs;
     }
     const uint32_t num_carrying_ports = moe_block_args::arg(arg_index++);
     const uint32_t carrying_ports = arg_index;  // (x | y << 16 each)
@@ -70,6 +68,9 @@ void kernel_main() {
         get_named_compile_time_arg_val(moe_tail_named_args::kSharedExpertBlockStrideBytes);
     const uint32_t my_block_owner = first_column / block_tiles;  // (the TP position my columns' block goes to)
     auto await_ports = [&]() {
+        if (num_carrying_ports == 0) {
+            return;  // Local columns are written directly to DRAM.
+        }
         volatile tt_l1_ptr uint32_t* gate =
             reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(ZERO_GATE_SEM));
         noc_semaphore_wait_min(gate, num_carrying_ports);
@@ -97,11 +98,8 @@ void kernel_main() {
         if constexpr (skip_padding) {
             first_row = first_owned_row(padding_args, block);
             live_mask = live_row_tile_mask(padded_rows, first_row, owned_row_tiles);
-            if (has_shared && block == 0 && live_mask != 0) {
-                const uint32_t delay = moe_block_args::arg(carrying_ports + num_carrying_ports);
-                if (delay != 0) {
-                    riscv_wait(delay);
-                }
+            if (has_shared && block == 0 && live_mask != 0 && start_delay != 0) {
+                riscv_wait(start_delay);
             }
         }
         for (uint32_t row_tile = 0; row_tile < owned_row_tiles; ++row_tile) {

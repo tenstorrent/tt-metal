@@ -27,10 +27,8 @@ inline void route_to(volatile tt_l1_ptr PACKET_HEADER_TYPE* header, uint16_t chi
 #endif
 }
 
-// the most destinations a port sends to (the host's kMaxPortDestinations: a port's destinations are TP group chips)
-constexpr uint32_t max_destinations = 8;
-
 void kernel_main() {
+    using namespace moe_tail_all_to_all;
     moe_block_args::load();  // (my args: this chip's block of the DRAM table, common/args_table.hpp)
     constexpr auto output_args = TensorAccessorArgs<0>();
     // row blocks: their count and, a block, the output's rows that much further in every bank (bytes)
@@ -43,27 +41,25 @@ void kernel_main() {
     const uint32_t block_tiles = moe_block_args::arg(arg_index++), link = moe_block_args::arg(arg_index++);
     const uint32_t arrival_address = moe_block_args::arg(arg_index++),
                    expected_arrivals = moe_block_args::arg(arg_index++);
-    const uint32_t ready_address = moe_block_args::arg(arg_index++),
-                   expected_readies = moe_block_args::arg(arg_index++);
+    const uint32_t ready_address = moe_block_args::arg(arg_index++), runs = moe_block_args::arg(arg_index++);
     const uint32_t padding_args = arg_index;  // (the padding args, at a fixed place)
     if constexpr (skip_padding) {
-        arg_index += 7;
+        arg_index += kPaddingArgs;
     }
     const uint32_t num_readies = moe_block_args::arg(arg_index++);  // (readies I send: x | y << 16, chip, mesh, hops)
     const uint32_t readies = arg_index;
     arg_index += 4 * num_readies;
-    // (destinations: position | part << 8, chip, mesh, hops, runs, its port's x | y << 16)
+    // (destinations: chip, mesh, hops, its port's x | y << 16)
     const uint32_t num_destinations = moe_block_args::arg(arg_index++);
     const uint32_t destinations = arg_index;
-    arg_index += 6 * num_destinations;
+    arg_index += 4 * num_destinations;
     const uint32_t total_arrivals = expected_arrivals * row_blocks;
     const bool sends = num_destinations > 0 || num_readies > 0;
     WorkerToFabricEdmSender connection;
-    constexpr uint32_t flush_runs = 8;
-    static_assert(packet_slots % flush_runs == 0);
-    static_assert(max_destinations <= packet_slots);
+    static_assert(packet_slots % kFlushRuns == 0);
+    static_assert(kMaxPortDestinations <= packet_slots);
     static_assert(2 * sizeof(PACKET_HEADER_TYPE) <= page_bytes);  // Route template and inline header.
-    const uint32_t base = get_read_ptr(staging_cb);
+    const uint32_t base = get_read_ptr(CB_PORT_STAGING);
     constexpr uint32_t packet_bytes = packet_pages * page_bytes;
     volatile tt_l1_ptr PACKET_HEADER_TYPE* control = nullptr;
     if (sends) {
@@ -86,7 +82,7 @@ void kernel_main() {
         if constexpr (skip_padding) {
             live_mask = live_row_tile_mask(rows, first_owned_row(padding_args, block), owned_row_tiles);
         }
-        // All output blocks are disjoint. A single handshake covers the call when staging never wraps.
+        // All output blocks are disjoint. A single handshake covers the call.
         if (sends && block == 0) {
             for (uint32_t i = 0; i < num_readies; ++i) {  // (my output may be written: say so to each of its senders)
                 const uint32_t ready_port_xy = moe_block_args::arg(readies + 4 * i);
@@ -106,14 +102,14 @@ void kernel_main() {
                 // Prepare one route per destination in the free space at the front of its
                 // first staging page. Every payload starts on the next page.
                 for (uint32_t d = 0; d < num_destinations; ++d) {
-                    const uint32_t args = destinations + 6 * d;
+                    const uint32_t args = destinations + 4 * d;
                     const uint32_t addr = base + d * packet_bytes;
                     auto* header = reinterpret_cast<volatile tt_l1_ptr PACKET_HEADER_TYPE*>(addr);
                     route_to(
                         header,
+                        moe_block_args::arg(args),
                         moe_block_args::arg(args + 1),
-                        moe_block_args::arg(args + 2),
-                        moe_block_args::arg(args + 3));
+                        moe_block_args::arg(args + 2));
                     if constexpr (packets_per_destination > 0) {
                         // A whole number of live rows fits in the ring. Padding consumes no packet slots.
                         noc_async_read_one_packet_set_state(get_noc_addr(addr), sizeof(PACKET_HEADER_TYPE));
@@ -129,33 +125,32 @@ void kernel_main() {
                 if constexpr (packets_per_destination > 0) {
                     noc_async_read_barrier();
                 }
-                noc_semaphore_wait_min(ready, expected_readies);
-                noc_semaphore_inc(get_noc_addr(ready_address), 0u - expected_readies);
+                noc_semaphore_wait_min(ready, num_destinations);
+                noc_semaphore_inc(get_noc_addr(ready_address), 0u - num_destinations);
                 noc_async_atomic_barrier();
             }
             connection.setup_stateful_send_cmd_bufs();
         }
         if (sends) {
-            uint32_t runs_sent[max_destinations] = {};
+            uint32_t runs_sent[kMaxPortDestinations] = {};
             for (uint32_t row_tile = 0; row_tile < owned_row_tiles; ++row_tile) {
                 for (uint32_t destination_index = 0; destination_index < num_destinations; ++destination_index) {
-                    const uint32_t destination_args = destinations + 6 * destination_index;
-                    const uint32_t part = (moe_block_args::arg(destination_args) >> 8) & 3;
-                    const uint16_t chip = moe_block_args::arg(destination_args + 1),
-                                   mesh = moe_block_args::arg(destination_args + 2);
-                    const uint32_t hops = moe_block_args::arg(destination_args + 3),
-                                   runs = moe_block_args::arg(destination_args + 4);
-                    const uint32_t port_xy = moe_block_args::arg(destination_args + 5);
+                    const uint32_t destination_args = destinations + 4 * destination_index;
+                    const uint32_t port_xy = moe_block_args::arg(destination_args + 3);
                     const uint64_t arrival = get_noc_addr(port_xy & 0xFFFF, port_xy >> 16, arrival_address);
                     // (my rows' row_tile in the destination's output)
                     const uint32_t row_tile_first_page = (my_position * owned_row_tiles + row_tile) * block_tiles;
                     // (a padding row tile: nothing sent, its runs counted - an increment due goes alone, so the
                     // destination's arrival count stays the plan's)
                     if (!row_tile_is_live<skip_padding>(live_mask, row_tile)) {
-                        for_each_run(block_tiles, link, part, destination_index, [&](uint32_t, uint32_t) {
-                            if (++runs_sent[destination_index] % arrival_increment_every == 0 ||
+                        for_each_run(block_tiles, link, destination_index, [&](uint32_t, uint32_t) {
+                            if (++runs_sent[destination_index] % kArrivalIncrementEvery == 0 ||
                                 runs_sent[destination_index] == runs) {
-                                route_to(control, chip, mesh, hops);
+                                route_to(
+                                    control,
+                                    moe_block_args::arg(destination_args),
+                                    moe_block_args::arg(destination_args + 1),
+                                    moe_block_args::arg(destination_args + 2));
                                 control->to_noc_unicast_atomic_inc(NocUnicastAtomicIncCommandHeader{arrival, 1, true});
                                 connection.wait_for_empty_write_slot();
                                 connection.send_current_slot_stateful_non_blocking_from_address(
@@ -165,47 +160,46 @@ void kernel_main() {
                         });
                         continue;
                     }
-                    for_each_run(
-                        block_tiles, link, part, destination_index, [&](uint32_t run_first_page, uint32_t pages) {
-                            cb_wait_front(staging_cb, packet_pages * (unflushed + 1));
-                            const uint32_t source =
-                                get_read_ptr(staging_cb) + (unflushed * packet_pages + header_pages) * page_bytes;
-                            // fabric router writes on NOC1: resolve the DRAM endpoint for its NoC (SYS-1419)
-                            // (pages run_first_page, + banks, ..: consecutive)
-                            const uint64_t destination = tt::tt_fabric::linear::addrgen_detail::get_noc_address(
-                                output, row_tile_first_page + run_first_page);
-                            auto* header = reinterpret_cast<volatile tt_l1_ptr PACKET_HEADER_TYPE*>(
-                                source - sizeof(PACKET_HEADER_TYPE));
-                            if constexpr (packets_per_destination == 0) {
-                                // Irregular packet counts can change the route when a slot wraps.
-                                noc_async_read_one_packet(
-                                    get_noc_addr(base + destination_index * packet_bytes),
-                                    reinterpret_cast<uint32_t>(header),
-                                    sizeof(PACKET_HEADER_TYPE));
-                                noc_async_read_barrier();
-                            }
-                            if (++runs_sent[destination_index] % arrival_increment_every == 0 ||
-                                runs_sent[destination_index] == runs) {
-                                header->to_noc_fused_unicast_write_atomic_inc(
-                                    NocUnicastAtomicIncFusedCommandHeader{destination, arrival, 1, true},
-                                    pages * page_bytes);
-                            } else {
-                                header->to_noc_unicast_write(NocUnicastCommandHeader{destination}, pages * page_bytes);
-                            }
-                            connection.wait_for_empty_write_slot();
-                            connection.send_current_slot_stateful_non_blocking_from_address(
-                                reinterpret_cast<uint32_t>(header), pages * page_bytes + sizeof(PACKET_HEADER_TYPE));
-                            if (++unflushed == flush_runs) {
-                                noc_async_writes_flushed();
-                                cb_pop_front(staging_cb, flush_runs * packet_pages);
-                                unflushed = 0;
-                            }
-                        });
+                    for_each_run(block_tiles, link, destination_index, [&](uint32_t run_first_page, uint32_t pages) {
+                        cb_wait_front(CB_PORT_STAGING, packet_pages * (unflushed + 1));
+                        const uint32_t source =
+                            get_read_ptr(CB_PORT_STAGING) + (unflushed * packet_pages + header_pages) * page_bytes;
+                        // fabric router writes on NOC1: resolve the DRAM endpoint for its NoC (SYS-1419)
+                        // (pages run_first_page, + banks, ..: consecutive)
+                        const uint64_t destination = tt::tt_fabric::linear::addrgen_detail::get_noc_address(
+                            output, row_tile_first_page + run_first_page);
+                        auto* header = reinterpret_cast<volatile tt_l1_ptr PACKET_HEADER_TYPE*>(
+                            source - sizeof(PACKET_HEADER_TYPE));
+                        if constexpr (packets_per_destination == 0) {
+                            // Irregular packet counts can change the route when a slot wraps.
+                            noc_async_read_one_packet(
+                                get_noc_addr(base + destination_index * packet_bytes),
+                                reinterpret_cast<uint32_t>(header),
+                                sizeof(PACKET_HEADER_TYPE));
+                            noc_async_read_barrier();
+                        }
+                        if (++runs_sent[destination_index] % kArrivalIncrementEvery == 0 ||
+                            runs_sent[destination_index] == runs) {
+                            header->to_noc_fused_unicast_write_atomic_inc(
+                                NocUnicastAtomicIncFusedCommandHeader{destination, arrival, 1, true},
+                                pages * page_bytes);
+                        } else {
+                            header->to_noc_unicast_write(NocUnicastCommandHeader{destination}, pages * page_bytes);
+                        }
+                        connection.wait_for_empty_write_slot();
+                        connection.send_current_slot_stateful_non_blocking_from_address(
+                            reinterpret_cast<uint32_t>(header), pages * page_bytes + sizeof(PACKET_HEADER_TYPE));
+                        if (++unflushed == kFlushRuns) {
+                            noc_async_writes_flushed();
+                            cb_pop_front(CB_PORT_STAGING, kFlushRuns * packet_pages);
+                            unflushed = 0;
+                        }
+                    });
                 }
             }
             if (unflushed && block + 1 == row_blocks) {
                 noc_async_writes_flushed();
-                cb_pop_front(staging_cb, unflushed * packet_pages);
+                cb_pop_front(CB_PORT_STAGING, unflushed * packet_pages);
             }
         }
         if (sends && block + 1 == row_blocks) {

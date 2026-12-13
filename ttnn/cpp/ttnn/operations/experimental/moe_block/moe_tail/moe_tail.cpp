@@ -40,11 +40,11 @@ uint32_t rows_of(const MoEBlockResources& resources, uint32_t row_blocks) {
     TT_FATAL(resources.config().chunk_tokens != 0, "moe_tail: MoEBlockConfig.chunk_tokens is not set");
     TT_FATAL(row_blocks >= 1, "moe_tail: row_blocks {} (at least 1)", row_blocks);
     const uint32_t rows = resources.config().split_tokens() / resources.topology().R;
-    TT_FATAL(rows % row_blocks == 0, "moe_tail: a mesh row's {} rows over {} row blocks", rows, row_blocks);
+    TT_FATAL(rows > 0 && rows % row_blocks == 0, "moe_tail: a mesh row's {} rows over {} row blocks", rows, row_blocks);
     return rows / row_blocks;
 }
 
-const EnginePlanPtr& engine_plan(MoEBlockResources& resources, uint32_t w_tile_bytes, uint32_t row_blocks) {
+EnginePlanPtr build_engine_plan(MoEBlockResources& resources, uint32_t w_tile_bytes, uint32_t row_blocks) {
     const auto& dims = resources.dims();
     const uint32_t tp_size = resources.topology().C;
     TT_FATAL(dims.latent_dim.has_value(), "moe_tail: the engine is a latent model's tail");
@@ -54,14 +54,18 @@ const EnginePlanPtr& engine_plan(MoEBlockResources& resources, uint32_t w_tile_b
         "moe_tail: H {} over TP {}: whole tiles",
         dims.emb_dim,
         tp_size);
+    return make_tail_engine_plan(
+        resources,
+        rows_of(resources, row_blocks),
+        *dims.latent_dim,
+        dims.emb_dim / tp_size,
+        w_tile_bytes,
+        free_cb_l1_bytes(resources.mesh_device(), kL1KeptLater, kMaxArenaBytes));
+}
+
+const EnginePlanPtr& engine_plan(MoEBlockResources& resources, uint32_t w_tile_bytes, uint32_t row_blocks) {
     const auto& plan = resources.plan<EnginePlanPtr>("moe_tail/engine_plan/b" + std::to_string(row_blocks), [&] {
-        return make_tail_engine_plan(
-            resources,
-            rows_of(resources, row_blocks),
-            *dims.latent_dim,
-            dims.emb_dim / tp_size,
-            w_tile_bytes,
-            free_cb_l1_bytes(resources.mesh_device(), kL1KeptLater, kMaxArenaBytes));
+        return build_engine_plan(resources, w_tile_bytes, row_blocks);
     });
     TT_FATAL(
         plan->geometry.w_tile_bytes == w_tile_bytes,
@@ -94,7 +98,6 @@ Tensor moe_tail(
         .plan_key = resources.plan_key(),
         .math_fidelity = math_fidelity,
         .row_blocks = row_blocks,
-        .output_memory_config = output.has_value() ? output->memory_config() : ttnn::DRAM_MEMORY_CONFIG,
     };
     MoETailInputs inputs{.y_own = y_own, .shared_expert = shared_expert, .w_up = w_up, .output = output};
     // (a padded forward - moe_head's span: the all-to-all skips its padding row tiles; the engine computes every row)
@@ -106,14 +109,14 @@ Tensor moe_tail(
     TT_FATAL(split < config.splits(), "moe_tail: split {} of {}", split, config.splits());
     if (!dims.latent_dim.has_value() && (actual_start.has_value() || metadata.has_value())) {
         TT_FATAL(
-            std::max<uint32_t>(1, config.forward_chunks) == 1 || metadata.has_value(),
+            config.forward_chunks == 1 || metadata.has_value(),
             "moe_tail: a forward of {} chunks takes metadata",
             config.forward_chunks);
         inputs.actual_start = actual_start;
         inputs.actual_end = actual_end;
         inputs.metadata = metadata;
         params.first_block = split * row_blocks;
-        params.forward_chunks = std::max<uint32_t>(1, config.forward_chunks);
+        params.forward_chunks = config.forward_chunks;
         params.row_tokens = config.chunk_tokens / resources.topology().R;
     }
     if (dims.latent_dim.has_value()) {
@@ -126,7 +129,8 @@ Tensor moe_tail(
         params.engine_plan = plan;
         // (the ports' ready: the fence's one persistent word - the engine's per-step words are a per-call CB, zeroed
         // each call behind the engine's zero gate, so no L1_SMALL grows with the rows)
-        inputs.ready = resources.persistent_words("moe_tail/engine_ready", plan->port_cores, 4);
+        inputs.ready =
+            resources.persistent_words("moe_tail/engine_ready/b" + std::to_string(row_blocks), plan->port_cores, 4);
     } else {
         TT_FATAL(!w_up.has_value(), "moe_tail: a model without a latent takes no w_up");
         const auto& plan = resources.plan<AllToAllPlanPtr>(
@@ -143,18 +147,31 @@ Tensor moe_tail(
 
 void plan_moe_tail(MoEBlockResources& resources, uint32_t row_blocks, DataType dtype) {
     const auto& dims = resources.dims();
-    const uint32_t rows = rows_of(resources, row_blocks);
     if (dims.latent_dim.has_value()) {
-        (void)make_tail_engine_plan(
-            resources,
-            rows,
-            *dims.latent_dim,
-            dims.emb_dim / resources.topology().C,
-            w_up_tile_bytes(dtype),
-            free_cb_l1_bytes(resources.mesh_device(), kL1KeptLater, kMaxArenaBytes));
+        (void)build_engine_plan(resources, w_up_tile_bytes(dtype), row_blocks);
     } else {
-        (void)make_tail_all_to_all_plan(resources, rows, dims.emb_dim);
+        (void)make_tail_all_to_all_plan(resources, rows_of(resources, row_blocks), dims.emb_dim);
     }
+}
+
+tt::tt_metal::TensorSpec tail_weight_spec(const TailEnginePlan& plan, DataType dtype) {
+    using tt::constants::TILE_HEIGHT;
+    using tt::constants::TILE_WIDTH;
+    const auto& geometry = plan.geometry;
+    const uint32_t banks = plan.num_dram_banks, region_tiles = geometry.region_tiles();
+    const uint32_t num_regions = 2 * geometry.engine_columns * geometry.num_pairs;
+    const uint32_t regions_per_bank = (num_regions + banks - 1) / banks;
+    const uint32_t host_rows = regions_per_bank * region_tiles * TILE_HEIGHT, host_columns = banks * TILE_WIDTH;
+    const tt::tt_metal::MemoryConfig memory_config{
+        TensorMemoryLayout::WIDTH_SHARDED,
+        BufferType::DRAM,
+        tt::tt_metal::ShardSpec(
+            CoreRangeSet(CoreRange({0, 0}, {banks - 1, 0})),
+            {host_rows, TILE_WIDTH},
+            tt::tt_metal::ShardOrientation::ROW_MAJOR)};
+    return tt::tt_metal::TensorSpec(
+        ttnn::Shape({1, host_rows, host_columns}),
+        tt::tt_metal::TensorLayout(dtype, tt::tt_metal::PageConfig(Layout::TILE), memory_config));
 }
 
 Tensor prepare_moe_tail_weights(
@@ -186,57 +203,49 @@ Tensor prepare_moe_tail_weights(
     // the column's output columns, padded to region_tiles; regions dealt over the banks (region i in bank i % banks,
     // slot i / banks): one burst each.
     const uint32_t banks = plan.num_dram_banks, region_tiles = geometry.region_tiles();
-    const uint32_t num_regions = 2 * geometry.engine_columns * geometry.num_pairs;
-    const uint32_t regions_per_bank = (num_regions + banks - 1) / banks;
-    const uint32_t host_rows = regions_per_bank * region_tiles * TILE_HEIGHT, host_columns = banks * TILE_WIDTH;
-    const tt::tt_metal::MemoryConfig memory_config{
-        TensorMemoryLayout::WIDTH_SHARDED,
-        BufferType::DRAM,
-        tt::tt_metal::ShardSpec(
-            CoreRangeSet(CoreRange({0, 0}, {banks - 1, 0})),
-            {host_rows, TILE_WIDTH},
-            tt::tt_metal::ShardOrientation::ROW_MAJOR)};
-    const tt::tt_metal::TensorSpec spec(
-        ttnn::Shape({1, host_rows, host_columns}),
-        tt::tt_metal::TensorLayout(dtype, tt::tt_metal::PageConfig(Layout::TILE), memory_config));
-    std::vector<Tensor> shards;
-    for (uint32_t mesh_row = 0; mesh_row < topology.R; ++mesh_row) {
-        for (uint32_t mesh_column = 0; mesh_column < topology.C; ++mesh_column) {
-            std::vector<float> host(static_cast<size_t>(host_rows) * host_columns, 0.0f);
-            uint32_t region = 0;
-            for (const auto& [half_first, half_end] : geometry.k_halves) {
-                for (uint32_t column = 0; column < geometry.engine_columns; ++column) {
-                    for (const auto& [k_first, k_end] : geometry.w_k_ranges) {
-                        const uint32_t bank = region % banks, slot = region / banks;
-                        uint32_t tile = 0;  // (tile in the region)
-                        for (uint32_t k_tile = k_first; k_tile < k_end; ++k_tile) {
-                            for (uint32_t column_tile = 0; column_tile < geometry.column_tiles[column];
-                                 ++column_tile, ++tile) {
-                                for (uint32_t tile_row = 0; tile_row < TILE_HEIGHT; ++tile_row) {
-                                    const uint32_t latent_row = (half_first + k_tile) * TILE_HEIGHT + tile_row;
-                                    const size_t row =
-                                        static_cast<size_t>(slot * region_tiles + tile) * TILE_HEIGHT + tile_row;
-                                    for (uint32_t tile_column = 0; tile_column < TILE_WIDTH; ++tile_column) {
-                                        const uint32_t output_column =
-                                            mesh_column * output_dim +
-                                            (geometry.column_first_tile[column] + column_tile) * TILE_WIDTH +
-                                            tile_column;
-                                        host[row * host_columns + bank * TILE_WIDTH + tile_column] =
-                                            latent_up_values
-                                                [static_cast<size_t>(output_column) * latent_dim + latent_row] *
-                                            norm_weight[latent_row];
-                                    }
+    const auto spec = tail_weight_spec(plan, dtype);
+    const uint32_t host_columns = spec.logical_shape()[-1];
+    // SP rows share the same TP weights. Pack each column once before replicating the host handles.
+    std::vector<Tensor> columns;
+    columns.reserve(topology.C);
+    for (uint32_t mesh_column = 0; mesh_column < topology.C; ++mesh_column) {
+        std::vector<float> host(spec.logical_shape().volume(), 0.0f);
+        uint32_t region = 0;
+        for (const auto& [half_first, half_end] : geometry.k_halves) {
+            for (uint32_t column = 0; column < geometry.engine_columns; ++column) {
+                for (const auto& [k_first, k_end] : geometry.w_k_ranges) {
+                    const uint32_t bank = region % banks, slot = region / banks;
+                    uint32_t tile = 0;  // (tile in the region)
+                    for (uint32_t k_tile = k_first; k_tile < k_end; ++k_tile) {
+                        for (uint32_t column_tile = 0; column_tile < geometry.column_tiles[column];
+                             ++column_tile, ++tile) {
+                            for (uint32_t tile_row = 0; tile_row < TILE_HEIGHT; ++tile_row) {
+                                const uint32_t latent_row = (half_first + k_tile) * TILE_HEIGHT + tile_row;
+                                const size_t row =
+                                    static_cast<size_t>(slot * region_tiles + tile) * TILE_HEIGHT + tile_row;
+                                for (uint32_t tile_column = 0; tile_column < TILE_WIDTH; ++tile_column) {
+                                    const uint32_t output_column =
+                                        mesh_column * output_dim +
+                                        (geometry.column_first_tile[column] + column_tile) * TILE_WIDTH + tile_column;
+                                    host[row * host_columns + bank * TILE_WIDTH + tile_column] =
+                                        latent_up_values[static_cast<size_t>(output_column) * latent_dim + latent_row] *
+                                        norm_weight[latent_row];
                                 }
                             }
                         }
-                        ++region;
                     }
+                    ++region;
                 }
             }
-            shards.push_back(Tensor::from_vector(std::move(host), spec));
         }
+        columns.push_back(Tensor::from_vector(std::move(host), spec));
+    }
+    std::vector<Tensor> shards;
+    shards.reserve(topology.R * topology.C);
+    for (uint32_t row = 0; row < topology.R; ++row) {
+        shards.insert(shards.end(), columns.begin(), columns.end());
     }
     return ttnn::distributed::from_host_shards(to_mesh_order(std::move(shards), topology), mesh.shape())
-        .to_device(&mesh, memory_config);
+        .to_device(&mesh, spec.memory_config());
 }
 }  // namespace ttnn::operations::experimental::moe_block::moe_tail

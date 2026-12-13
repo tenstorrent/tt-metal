@@ -16,6 +16,7 @@
 #include <map>
 #include <tracy/Tracy.hpp>
 #include "moe_tail_program_factory.hpp"
+#include "kernels/latent_engine/transport.hpp"
 
 #include <algorithm>
 #include <array>
@@ -84,21 +85,6 @@ enum : uint8_t {
     CB_ARGS = 17,        // the data-movement kernels' args blocks (one_program): the last CB, sized to them
 };
 }  // namespace engine_cb
-// The all-to-all's (the all_to_all kernels use the same names).
-namespace all_to_all_cb {
-enum : uint8_t {
-    CB_ROWS = 0,  // a worker's owned rows, row-major
-    CB_TILIZED = 1,
-    CB_SHARED_EXPERT = 2,
-    CB_OUTPUT = 3,
-    CB_PORT_STAGING = 4,     // port_staging_reader -> port_fabric_sender
-    CB_Z_READY = 5,          // the z-ready words, a row tile's 16 B apart
-    CB_PADDING_SCRATCH = 6,  // a padded forward: the span's words, the workers' zero tile (padded_row_tiles.hpp)
-    CB_LIVE_ROW_TILES = 7,   // a padded forward: the workers' reader -> compute hand-off of a block's live row tiles
-    CB_ARGS = 8,             // the data-movement kernels' args blocks (one_program): the last CB, sized to them
-};
-}  // namespace all_to_all_cb
-
 KernelDescriptor kernel(const std::string& file, const CoreRangeSet& cores, KernelDescriptor::ConfigDescriptor config) {
     KernelDescriptor descriptor;
     descriptor.kernel_source = std::string(kKernelDirectory) + file;
@@ -125,9 +111,9 @@ CBDescriptor cb(
 // (TailEngine's CB check: a block addressed from the CB's pointer must not straddle its end - every core pushes one
 // size there and the dataflow ends read page by page, so each size must divide the CB)
 void check_blocks(const char* name, uint32_t size, uint32_t page_bytes, const std::vector<uint32_t>& blocks) {
-    for (uint32_t block_pages : std::set<uint32_t>(blocks.begin(), blocks.end())) {
+    for (uint32_t block_pages : blocks) {
         TT_FATAL(
-            ring_pages(size / page_bytes, {block_pages}) == size / page_bytes,
+            block_pages != 0 && (size / page_bytes) % block_pages == 0,
             "moe_tail (engine): CB {} ({} pages) takes blocks of {}: one would straddle its end",
             name,
             size / page_bytes,
@@ -258,6 +244,7 @@ struct DataMovementPair {
     size_t reader, writer;
     CoreRangeSet cores;
     bool keep_worker_start = false;
+    bool fabric_sender = false;
 };
 
 // The chips' programs as one program for the mesh (common/args_table.hpp): each data-movement kernel's per-core args
@@ -293,7 +280,7 @@ std::pair<ChipWorkload, ProgramAddresses> one_program(
         return args_block_bytes(as_uint32(words), as_uint32(fixups));
     };
     std::vector<ArgsTableKernel> kernels;
-    for (const auto& [reader, writer, cores, keep_worker_start] : pairs) {
+    for (const auto& [reader, writer, cores, keep_worker_start, fabric_sender] : pairs) {
         ArgsTableKernel reader_kernel{.kernel = reader, .block_cb = cb_id};
         ArgsTableKernel writer_kernel{.kernel = writer, .block_cb = cb_id};
         fixups_from_buffer_bindings(chips, reader_kernel, sources);
@@ -304,13 +291,13 @@ std::pair<ChipWorkload, ProgramAddresses> one_program(
             for (size_t c = 0; c < chips.size(); ++c) {
                 for (const auto& [core, args] : chips[c].second.kernels[writer].runtime_args) {
                     reader_kernel.kept[c][{core.x, core.y}] = {1, 4};
-                    writer_kernel.kept[c][{core.x, core.y}] = {static_cast<uint32_t>(args.size()) - 2, 2};
+                    writer_kernel.kept[c][{core.x, core.y}] = {2, 2};
                 }
             }
         }
         // a fabric sender's connection args (its block's last three) stay runtime args too (kept: from index 0),
         // opened with build_from_args; their eth channel differs by chip - a per-device runtime arg of the one program
-        if (chips.front().second.kernels[writer].kernel_source.find("fabric_sender") != std::string::npos) {
+        if (fabric_sender) {
             for (size_t c = 0; c < chips.size(); ++c) {
                 for (const auto& [core, a] : chips[c].second.kernels[writer].runtime_args) {
                     if (a.size() >= kFabricConnectionArgs) {
@@ -401,9 +388,10 @@ TailEngineFactory::cached_mesh_workload_t TailEngineFactory::create_mesh_workloa
     // (row blocks: the engine's kernels block themselves - no merged per-block programs)
     const auto& plan = *attributes.engine_plan;
     // (kernels: 0 reader, 1 writer, 2 compute on the engine; 3 port reader, 4 port writer on the ports)
-    std::vector<DataMovementPair> pairs{{0, 1, plan.engine_cores}, {3, 4, plan.port_cores}};
-    const bool edge = plan.edge_finish && attributes.row_blocks <= 1;
-    if (plan.has_finish_workers() || edge) {
+    std::vector<DataMovementPair> pairs{
+        {0, 1, plan.engine_cores}, {.reader = 3, .writer = 4, .cores = plan.port_cores, .fabric_sender = true}};
+    const bool edge = plan.edge_finish;
+    if (plan.has_folded_workers() || edge) {
         pairs.push_back({5, 6, finish_cores(edge)});
     }
     auto [workload, addresses] = one_program(
@@ -436,12 +424,12 @@ TailAllToAllFactory::cached_mesh_workload_t TailAllToAllFactory::create_mesh_wor
     auto [workload, addresses] = one_program(
         all_to_all_workload(attributes, tensor_args, output, tensor_coordinates),
         *tensor_args.y_own.device(),
-        all_to_all_cb::CB_ARGS,
+        moe_tail_all_to_all::CB_ARGS,
         {{0,
           2,
           core_ranges_of(plan.workers),
           !tensor_args.metadata.has_value() && !tensor_args.actual_start.has_value()},
-         {3, 4, plan.port_union}},
+         {.reader = 3, .writer = 4, .cores = plan.port_union, .fabric_sender = true}},
         sources_of(tensor_args, output),
         "all-to-all");
     return to_cached(*tensor_args.y_own.device(), workload, std::move(addresses));
@@ -482,7 +470,7 @@ tt::tt_metal::WorkloadDescriptor moe_tail_factory_detail::engine_workload(
     Buffer* ready_buffer = args.ready.buffer();
     // row blocks: every kernel loop over them itself (block b's rows of y_own / the shared expert / the output b x
     // stride further)
-    const uint32_t row_blocks = std::max<uint32_t>(1, attributes.row_blocks);
+    const uint32_t row_blocks = attributes.row_blocks;
     const uint32_t rows_block_stride_bytes = block_stride(args.y_own, row_blocks, "y_own");
     const uint32_t shared_expert_block_stride_bytes = block_stride(*args.shared_expert, row_blocks, "shared_expert");
     const uint32_t output_block_stride_bytes = block_stride(output, row_blocks, "the output");
@@ -510,11 +498,10 @@ tt::tt_metal::WorkloadDescriptor moe_tail_factory_detail::engine_workload(
     // Trade one projection ring slot for independent landing windows and counters.
     // This covers one extra eight-step block or two extra four-step blocks.
     const uint32_t landing_bytes = geometry.max_steps * geometry.max_share_tiles * kBf16TileBytes;
-    const uint32_t step_words_bytes = 16 * (3 * geometry.max_steps + 1 + geometry.max_steps * engine_columns);
+    const uint32_t step_words_bytes = moe_tail_transport::step_words_bytes(geometry.max_steps, engine_columns);
     const uint32_t slot_bytes = geometry.k_half_tiles * kBf16TileBytes + engine_columns * kFp32TileBytes;
     // Ports share the landing allocation but have their own staging allocation.
-    const uint32_t port_bytes =
-        port_staging_pages * kBf16TileBytes + 4 * 16 + 16 + geometry.row_tiles_per_chunk * engine_columns * 16;
+    const uint32_t port_bytes = port_staging_pages * kBf16TileBytes + 4 * 16 + plan.poll_bytes();
     const uint32_t window_bytes = landing_bytes + step_words_bytes;
     const bool two_long = row_blocks == 2 && geometry.max_steps == 8 && geometry.row_tiles_per_chunk == 2 * num_pairs;
     const bool three_short = row_blocks == 3 && geometry.max_steps == 4 && geometry.row_tiles_per_chunk == num_pairs &&
@@ -531,15 +518,13 @@ tt::tt_metal::WorkloadDescriptor moe_tail_factory_detail::engine_workload(
                                        : engine_columns;
     // Move reduction off the six-tile column. Column seven sends no
     // activation shares on this layout and can delegate its output too.
-    const bool split_finish = plan.has_finish_workers();
-    const bool edge = plan.edge_finish && row_blocks == 1;
+    const bool split_finish = plan.has_folded_workers();
+    const bool edge = plan.edge_finish;
     const bool helpers_enabled = split_finish || edge;
     const uint32_t finish_layout = edge ? 2u : static_cast<uint32_t>(split_finish);
-    const bool two_columns = split_finish && plan.transport_mask == 0b11001111011;
     const uint32_t reduction_column =
-        two_columns ? 7
-                    : (split_finish ? 0 : (panel_columns < engine_columns ? panel_columns - 1 : engine_columns / 2));
-    const uint32_t second_finish_tile = two_columns ? geometry.column_first_tile[reduction_column] : 0;
+        split_finish ? 7 : (panel_columns < engine_columns ? panel_columns - 1 : engine_columns / 2);
+    const uint32_t second_finish_tile = split_finish ? geometry.column_first_tile[reduction_column] : 0;
     const uint32_t resident_blocks = pipeline ? row_blocks : 1;
     const uint32_t ring_slots = geometry.ring_slots - static_cast<uint32_t>(pipeline);
 
@@ -635,8 +620,7 @@ tt::tt_metal::WorkloadDescriptor moe_tail_factory_detail::engine_workload(
     // the ports' staging, their group packet counts (a 16 B page each) and their poll words (16 B a share)
     cbs.push_back(cb(CB_PORT_STAGING, ports, port_staging_pages * kBf16TileBytes, bfloat16_format, kBf16TileBytes));
     cbs.push_back(cb(CB_PORT_PACKET_COUNTS, ports, 4 * 16, tt::DataFormat::UInt32, 16));
-    cbs.push_back(
-        cb(CB_PORT_POLL, ports, 16 + geometry.row_tiles_per_chunk * engine_columns * 16, tt::DataFormat::UInt32, 16));
+    cbs.push_back(cb(CB_PORT_POLL, ports, plan.poll_bytes(), tt::DataFormat::UInt32, 16));
 
     const auto helpers = finish_cores(edge);
     if (helpers_enabled) {
@@ -772,7 +756,8 @@ tt::tt_metal::WorkloadDescriptor moe_tail_factory_detail::engine_workload(
         set_named_args(writer, engine_named_args);
         set_named_args(
             writer,
-            {{names::kReductionColumn, reduction_column},
+            {{names::kMaxShareTiles, geometry.max_share_tiles},
+             {names::kReductionColumn, reduction_column},
              {names::kDirectStart, static_cast<uint32_t>(direct_start)},
              {names::kTransportMask, plan.transport_mask}});
         ComputeConfigDescriptor compute_config{
@@ -866,14 +851,13 @@ tt::tt_metal::WorkloadDescriptor moe_tail_factory_detail::engine_workload(
                         reader_args.push_back(half);
                     }
                 } else if (split_finish) {
-                    reader_args.push_back(packed_xy(engine_xy(column, 0)));
                     reader_args.push_back(as_uint32(engine_xy(column, 1).x));
                     reader_args.push_back(packed_xy(engine_xy(9, 0)));
                     reader_args.push_back(packed_xy(engine_xy(10, 0)));
                     const auto helper = finish_core(pair, false);
                     reader_args.push_back(packed_xy(virtual_core(helper.x, helper.y)));
                     reader_args.push_back(half);
-                    reader_args.push_back(static_cast<uint32_t>(two_columns && column == reduction_column));
+                    reader_args.push_back(static_cast<uint32_t>(column == reduction_column));
                 }
                 reader.emplace_runtime_args(core, reader_args);
 
@@ -886,8 +870,6 @@ tt::tt_metal::WorkloadDescriptor moe_tail_factory_detail::engine_workload(
                       as_uint32(engine_xy(0, row).x),
                       as_uint32(engine_xy(engine_columns - 1, row).x),
                       column,
-                      geometry.max_share_tiles,
-                      noc_x,
                       noc_y,
                       packed_xy(engine_xy(column, (row + num_pairs) % engine_rows))}) {
                     writer_args.push_back(value);
@@ -1033,7 +1015,8 @@ tt::tt_metal::WorkloadDescriptor moe_tail_factory_detail::engine_workload(
             }
             r.push_back(packed_xy(lead));
             w.push_back(ready_buffer);
-            for (uint32_t i = 0; i < 9; i++) {
+            // No ready, peer coordinates, mesh, chip or payload units.
+            for (uint32_t i = 0; i < 6; ++i) {
                 w.push_back(0u);
             }
             port_reader.emplace_runtime_args(core, r);
@@ -1059,8 +1042,7 @@ tt::tt_metal::WorkloadDescriptor moe_tail_factory_detail::engine_workload(
             set_named_args(fcompute, engine_named_args);
             set_named_args(
                 fcompute,
-                {{names::kMaxShareTiles, geometry.max_share_tiles},
-                 {names::kInverseLatentDimBits, std::bit_cast<uint32_t>(static_cast<float>(1.0 / geometry.latent_dim))},
+                {{names::kInverseLatentDimBits, std::bit_cast<uint32_t>(static_cast<float>(1.0 / geometry.latent_dim))},
                  {names::kNormEpsBits, std::bit_cast<uint32_t>(plan.norm_eps)}});
             for (uint32_t pair = 0; pair < num_pairs; ++pair) {
                 const CoreCoord helper = finish_core(pair, edge);
@@ -1072,7 +1054,7 @@ tt::tt_metal::WorkloadDescriptor moe_tail_factory_detail::engine_workload(
                     list->append(order);
                 }
                 // Same ordering as the helper's arrival semaphores, column then K half.
-                for (uint32_t group = 0; group < (two_columns ? 2u : 1u); ++group) {
+                for (uint32_t group = 0; group < (split_finish ? 2u : 1u); ++group) {
                     for (uint32_t half = 0; half < 2; ++half) {
                         const auto producer =
                             packed_xy(engine_xy(group ? reduction_column : 0, pair + half * num_pairs));
@@ -1082,7 +1064,6 @@ tt::tt_metal::WorkloadDescriptor moe_tail_factory_detail::engine_workload(
                 }
                 freader.emplace_runtime_args(helper, ra);
                 fwriter.emplace_runtime_args(helper, wa);
-                fcompute.runtime_args.emplace_back(helper, std::vector<uint32_t>{pair});
             }
             // Two arrival counters per column and the receive address.
             for (uint32_t id = 0; id < 5; ++id) {
@@ -1114,7 +1095,7 @@ tt::tt_metal::WorkloadDescriptor moe_tail_factory_detail::all_to_all_workload(
     const MoETailInputs& args,
     Tensor& output,
     const ttnn::MeshCoordinateRangeSet& tensor_coordinates) {
-    using namespace all_to_all_cb;
+    using namespace moe_tail_all_to_all;
     const auto& plan = *attributes.all_to_all_plan;
     const auto& geometry = plan.geometry;
     const auto& schedule = plan.schedule;
@@ -1146,7 +1127,7 @@ tt::tt_metal::WorkloadDescriptor moe_tail_factory_detail::all_to_all_workload(
                    has_shared_expert = shared_expert_buffer != nullptr ? 1u : 0u;
     // row blocks: every kernel loop over them itself (block b's rows of y_own / the shared expert / the output: b x
     // stride further)
-    const uint32_t row_blocks = std::max<uint32_t>(1, attributes.row_blocks);
+    const uint32_t row_blocks = attributes.row_blocks;
     const uint32_t rows_block_stride_bytes = block_stride(args.y_own, row_blocks, "y_own");
     const uint32_t shared_expert_block_stride_bytes =
         shared_expert_buffer != nullptr ? block_stride(*args.shared_expert, row_blocks, "shared_expert") : 0u;
@@ -1160,7 +1141,8 @@ tt::tt_metal::WorkloadDescriptor moe_tail_factory_detail::all_to_all_workload(
     const bool skip_padding = span_first != nullptr;
     // Cap worker storage at 320 KiB. Larger forwards recycle these slots after all ports finish reading.
     const uint32_t total_rows = geometry.owned_row_tiles * row_blocks;
-    const uint32_t slots = std::min(20u, total_rows);
+    constexpr uint32_t max_worker_rows = 20;
+    const uint32_t slots = std::min(max_worker_rows, total_rows);
     const uint32_t ready_words = (geometry.tp_size + 3u) / 4u * 4u;
     const uint32_t ready_bytes = slots * ready_words * sizeof(uint32_t);
     // Each of the port slots fits a packet plus a page for its inline fabric header.
@@ -1211,14 +1193,13 @@ tt::tt_metal::WorkloadDescriptor moe_tail_factory_detail::all_to_all_workload(
     for (const auto& mesh_coordinate : coordinates_of(tensor_coordinates)) {
         const ChipCoord chip = chip_of(mesh_coordinate, plan.topology);
         const uint32_t mesh_row = chip.r, position = chip.c;
-        // (this chip's port cores; the port kernels and their CB go on every chip's - the union, the same program on
-        // every chip (one program for the mesh): a core that is no port of this chip runs them idle)
-        std::vector<std::pair<TailSchedule::Port, CoreCoord>> my_ports;
-        std::set<std::pair<size_t, size_t>> my_port_cores;
+        // Port cores are the mesh-wide union. Inactive ports use the same buffer
+        // argument offsets as active ports, with empty destination and ready lists.
+        std::map<CoreCoord, TailSchedule::Port> my_ports;
         for (const auto& [key, core] : plan.ports) {
-            if (std::get<0>(key) == chip) {
-                my_ports.push_back({{position, std::get<1>(key), std::get<2>(key)}, core});
-                my_port_cores.insert({core.x, core.y});
+            const auto& [owner, direction, link] = key;
+            if (owner == chip) {
+                my_ports.emplace(core, TailSchedule::Port{position, direction, link});
             }
         }
         const CoreRangeSet& port_cores = plan.port_union;
@@ -1243,23 +1224,11 @@ tt::tt_metal::WorkloadDescriptor moe_tail_factory_detail::all_to_all_workload(
                bfloat16_format,
                kBf16TileBytes));
         program_descriptor.cbs.push_back(
-            cb(CB_ROWS,
-               workers,
-               ring_pages(2 * worker_columns, {worker_columns}) * kBf16TileBytes,
-               bfloat16_format,
-               kBf16TileBytes));
+            cb(CB_ROWS, workers, 2 * worker_columns * kBf16TileBytes, bfloat16_format, kBf16TileBytes));
         program_descriptor.cbs.push_back(
-            cb(CB_TILIZED,
-               workers,
-               ring_pages(worker_columns, {worker_columns}) * kBf16TileBytes,
-               bfloat16_format,
-               kBf16TileBytes));
+            cb(CB_TILIZED, workers, worker_columns * kBf16TileBytes, bfloat16_format, kBf16TileBytes));
         program_descriptor.cbs.push_back(
-            cb(CB_SHARED_EXPERT,
-               workers,
-               ring_pages(2 * worker_columns, {worker_columns}) * kBf16TileBytes,
-               bfloat16_format,
-               kBf16TileBytes));
+            cb(CB_SHARED_EXPERT, workers, 2 * worker_columns * kBf16TileBytes, bfloat16_format, kBf16TileBytes));
         program_descriptor.cbs.push_back(
             cb(CB_PORT_STAGING, port_cores, staging_pages * kBf16TileBytes, bfloat16_format, kBf16TileBytes));
         if (skip_padding) {
@@ -1303,7 +1272,6 @@ tt::tt_metal::WorkloadDescriptor moe_tail_factory_detail::all_to_all_workload(
              {names::kOutputBlockStrideBytes, output_block_stride_bytes}});
         // (the port kernels' named compile-time args: port_common.hpp)
         const NamedArgs port_named_args = {
-            {names::kStagingCb, CB_PORT_STAGING},
             {names::kPacketsPerDestination, plan.packets_per_destination},
             {names::kPacketSlots, plan.packet_slots},
             {names::kTailLinks, plan.num_links},
@@ -1314,7 +1282,6 @@ tt::tt_metal::WorkloadDescriptor moe_tail_factory_detail::all_to_all_workload(
             {names::kPageBytes, kBf16TileBytes},
             {names::kPagesPerRun, geometry.pages_per_run},
             {names::kNumDramBanks, geometry.num_dram_banks},
-            {names::kArrivalIncrementEvery, kArrivalIncrementEvery},
             {names::kRowBlocks, row_blocks}};
         auto port_reader = kernel(
             "all_to_all/port_staging_reader.cpp",
@@ -1331,46 +1298,40 @@ tt::tt_metal::WorkloadDescriptor moe_tail_factory_detail::all_to_all_workload(
             padding_config(*kernel_descriptor, true);
         }
 
-        for (const auto& [port, core] : my_ports) {
-            const auto [port_position, direction, link] = port;
-            const auto destinations = schedule.destinations(position, direction);
-            TT_FATAL(
-                destinations.size() <= kMaxPortDestinations,
-                "moe_tail (all-to-all): a port's {} destinations",
-                destinations.size());
+        std::vector<std::vector<uint32_t>> ports_by_destination(geometry.tp_size);
+        for (const auto& core : cores_of_set(port_cores)) {
+            const auto it = my_ports.find(core);
+            const bool active = it != my_ports.end();
+            const auto direction = active ? std::get<1>(it->second) : TailDirection::Forward;
+            const uint32_t link = active ? std::get<2>(it->second) : 0;
+            const auto destinations = active ? schedule.destinations(position, direction) : std::vector<uint32_t>{};
+            const auto readies = active ? schedule.readies(it->second) : std::vector<TailSchedule::Port>{};
             KernelDescriptor::RTArgList reader_args;
-            reader_args.push_back(geometry.num_workers);
             for (uint32_t value :
-                 {geometry.owned_row_tiles,
-                  geometry.hidden_tiles,
-                  geometry.block_tiles,
-                  link,
-                  static_cast<uint32_t>(destinations.size())}) {
+                 {geometry.owned_row_tiles, geometry.block_tiles, link, static_cast<uint32_t>(destinations.size())}) {
                 reader_args.push_back(value);
             }
-            if (skip_padding) {  // (at a fixed place: the same args bind the same buffers on every chip)
+            if (skip_padding) {
                 padding_args(reader_args, mesh_row, position);
             }
-            for (const auto& destination : destinations) {
-                reader_args.push_back(destination.position | destination.part << 8);
+            if (!destinations.empty()) {
+                for (uint32_t destination : destinations) {
+                    ports_by_destination[destination].push_back(packed_xy(virtual_core(core)));
+                }
+                reader_args.append(destinations);
+                reader_args.append(worker_xys);
             }
-            reader_args.append(worker_xys);  // (the workers it releases once its z-ready words are zeroed)
             port_reader.emplace_runtime_args(core, reader_args);
 
-            const auto readies = schedule.readies(port);
-            std::set<uint32_t> destination_chips;
-            for (const auto& destination : destinations) {
-                destination_chips.insert(destination.position);
-            }
             KernelDescriptor::RTArgList sender_args;
             sender_args.push_back(output_buffer);
             for (uint32_t value : {position, geometry.owned_row_tiles, geometry.block_tiles, link}) {
                 sender_args.push_back(value);
             }
             sender_args.push_back(arrival_buffer);
-            sender_args.push_back(schedule.expected_arrivals(port));
+            sender_args.push_back(active ? schedule.expected_arrivals(it->second) : 0u);
             sender_args.push_back(ready_buffer);
-            sender_args.push_back(static_cast<uint32_t>(destination_chips.size()));
+            sender_args.push_back(schedule.runs_per_block(link));
             if (skip_padding) {
                 padding_args(sender_args, mesh_row, position);
             }
@@ -1384,15 +1345,13 @@ tt::tt_metal::WorkloadDescriptor moe_tail_factory_detail::all_to_all_workload(
                 sender_args.push_back(schedule.hops(position, ready_position, direction));
             }
             sender_args.push_back(static_cast<uint32_t>(destinations.size()));
-            for (const auto& destination : destinations) {
-                const auto destination_node = node(mesh_row, destination.position);
-                sender_args.push_back(destination.position | destination.part << 8);
+            for (const uint32_t destination : destinations) {
+                const auto destination_node = node(mesh_row, destination);
                 sender_args.push_back(static_cast<uint32_t>(destination_node.chip_id));
                 sender_args.push_back(*destination_node.mesh_id);
-                sender_args.push_back(schedule.hops(position, destination.position, direction));
-                sender_args.push_back(geometry.owned_row_tiles * schedule.runs(destination.part, link));
-                sender_args.push_back(packed_xy(virtual_core(
-                    plan.ports.at({ChipCoord{mesh_row, destination.position}, opposite(direction), link}))));
+                sender_args.push_back(schedule.hops(position, destination, direction));
+                sender_args.push_back(packed_xy(
+                    virtual_core(plan.ports.at({ChipCoord{mesh_row, destination}, opposite(direction), link}))));
             }
             if (!destinations.empty() || !readies.empty()) {
                 const auto peer = row_neighbor(position, geometry.tp_size, plan.ring, direction);
@@ -1416,45 +1375,6 @@ tt::tt_metal::WorkloadDescriptor moe_tail_factory_detail::all_to_all_workload(
             }
             port_sender.emplace_runtime_args(core, sender_args);
         }
-        // (the union's cores that are no port of this chip: idle - no destination, no ready, nothing expected)
-        for (const auto& core : cores_of_set(port_cores)) {
-            if (my_port_cores.contains({core.x, core.y})) {
-                continue;
-            }
-            KernelDescriptor::RTArgList reader_args;
-            reader_args.push_back(geometry.num_workers);
-            for (uint32_t value : {geometry.owned_row_tiles, geometry.hidden_tiles, geometry.block_tiles, 0u, 0u}) {
-                reader_args.push_back(value);
-            }
-            if (skip_padding) {
-                padding_args(reader_args, mesh_row, position);
-            }
-            port_reader.emplace_runtime_args(core, reader_args);
-            KernelDescriptor::RTArgList sender_args;
-            sender_args.push_back(output_buffer);
-            for (uint32_t value : {position, geometry.owned_row_tiles, geometry.block_tiles, 0u}) {
-                sender_args.push_back(value);
-            }
-            sender_args.push_back(arrival_buffer);
-            sender_args.push_back(0u);
-            sender_args.push_back(ready_buffer);
-            sender_args.push_back(0u);
-            if (skip_padding) {
-                padding_args(sender_args, mesh_row, position);
-            }
-            sender_args.push_back(0u);  // (no ready)
-            sender_args.push_back(0u);  // (no destination)
-            port_sender.emplace_runtime_args(core, sender_args);
-        }
-
-        // (the ports that carry something: the workers' z-ready words; a port with no destination neither waits nor
-        // re-arms)
-        std::vector<uint32_t> carrying_port_xys;
-        for (const auto& [port, core] : my_ports) {
-            if (!schedule.destinations(position, std::get<1>(port)).empty()) {
-                carrying_port_xys.push_back(packed_xy(virtual_core(core)));
-            }
-        }
         const auto groups = schedule.start_groups(position);
         constexpr uint32_t spacing_cycles = 2100;
         for (uint32_t worker_index = 0; worker_index < plan.workers.size(); ++worker_index) {
@@ -1469,7 +1389,8 @@ tt::tt_metal::WorkloadDescriptor moe_tail_factory_detail::all_to_all_workload(
                 padding_args(reader_args, mesh_row, position);
             }
             // Delays shape the initial DRAM burst. Only counters govern correctness.
-            const uint32_t start_delay = groups[first_column / geometry.block_tiles] * spacing_cycles;
+            const uint32_t destination = first_column / geometry.block_tiles;
+            const uint32_t start_delay = groups[destination] * spacing_cycles;
             reader_args.push_back(start_delay);
             worker_reader.emplace_runtime_args(core, reader_args);
             worker_compute.runtime_args.emplace_back(core, std::vector<uint32_t>{geometry.owned_row_tiles});
@@ -1477,18 +1398,21 @@ tt::tt_metal::WorkloadDescriptor moe_tail_factory_detail::all_to_all_workload(
             writer_args.push_back(output_buffer);
             writer_args.push_back(shared_expert_buffer ? shared_expert_buffer : output_buffer);
             for (uint32_t value :
-                 {first_column, geometry.owned_row_tiles, geometry.hidden_tiles, geometry.block_tiles, position}) {
+                 {first_column,
+                  start_delay,
+                  geometry.owned_row_tiles,
+                  geometry.hidden_tiles,
+                  geometry.block_tiles,
+                  position}) {
                 writer_args.push_back(value);
             }
             if (skip_padding) {
                 padding_args(writer_args, mesh_row, position);
             }
-            writer_args.push_back(static_cast<uint32_t>(carrying_port_xys.size()));
-            writer_args.append(carrying_port_xys);
-            if (!skip_padding) {
-                writer_args.push_back(first_column);
-            }
-            writer_args.push_back(start_delay);
+            // Each worker signals and waits for exactly the ports that read its tiles.
+            const auto& carrying_ports = ports_by_destination[destination];
+            writer_args.push_back(static_cast<uint32_t>(carrying_ports.size()));
+            writer_args.append(carrying_ports);
             worker_writer.emplace_runtime_args(core, writer_args);
         }
 
@@ -1499,7 +1423,7 @@ tt::tt_metal::WorkloadDescriptor moe_tail_factory_detail::all_to_all_workload(
         program_descriptor.kernels.push_back(std::move(port_sender));
         // (the workers' zero gate, ZERO_GATE_SEM)
         program_descriptor.semaphores.push_back(
-            tt::tt_metal::SemaphoreDescriptor{.id = 0, .core_ranges = workers, .initial_value = 0});
+            tt::tt_metal::SemaphoreDescriptor{.id = ZERO_GATE_SEM, .core_ranges = workers, .initial_value = 0});
         workload.programs.push_back(
             {ttnn::MeshCoordinateRange(mesh_coordinate, mesh_coordinate), std::move(program_descriptor)});
     }

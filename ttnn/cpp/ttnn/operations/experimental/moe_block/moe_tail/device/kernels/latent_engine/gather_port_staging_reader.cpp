@@ -74,7 +74,7 @@ void kernel_main() {
         const uint32_t window = block % resident_blocks;
         const uint32_t landing = landing_base + window * max_steps * max_share_tiles * tile_bytes;
         const uint32_t step_words =
-            words_base + window * STEP_WORD_BYTES * (3 * max_steps + 1 + max_steps * engine_columns);
+            words_base + window * moe_tail_transport::step_words_bytes(max_steps, engine_columns);
         const uint32_t expected = block / resident_blocks + 1;  // (block b's landed words: l + 1 once a share landed)
         if (!pipeline_blocks || block == 0) {
             wait_zero_gate(PORT_READER_GO_SEM);
@@ -125,9 +125,9 @@ void kernel_main() {
                     const bool start = paired            ? share % 14 == 0
                                        : pipeline_panels ? (share == 0 || share == 28)
                                                          : column == first_column;
-                    constexpr bool four_steps = transport_mask == 0b10111011110 && landed_group_columns == 1 &&
-                                                max_steps == 4 && row_tiles_per_chunk == 5 && num_pairs == 5 &&
-                                                engine_columns == 11;
+                    constexpr bool four_steps = transport_mask == moe_tail_transport::kRectangular &&
+                                                landed_group_columns == 1 && max_steps == 4 &&
+                                                row_tiles_per_chunk == 5 && num_pairs == 5 && engine_columns == 11;
                     constexpr bool eight_steps = alternate_staging && landed_group_columns == 1;
                     const bool relay = (four_steps || eight_steps) && part != 0;
                     if (offset == 0 && start && !relay && !paired) {

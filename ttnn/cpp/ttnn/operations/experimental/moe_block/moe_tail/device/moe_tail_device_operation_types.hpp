@@ -38,33 +38,16 @@ struct MoETailParams {
     uint32_t first_block = 0;
     uint32_t forward_chunks = 1;
     uint32_t row_tokens = 0;
-    MemoryConfig output_memory_config;
     // The plans (owned by the resources, built once). Hash-excluded: plan_key, ring_slots and the tensor specs
     // determine them.
     std::shared_ptr<const TailEnginePlan> engine_plan;
     std::shared_ptr<const TailAllToAllPlan> all_to_all_plan;
 
     static constexpr auto attribute_names = std::forward_as_tuple(
-        "kind",
-        "plan_key",
-        "math_fidelity",
-        "ring_slots",
-        "row_blocks",
-        "first_block",
-        "forward_chunks",
-        "row_tokens",
-        "output_memory_config");
+        "kind", "plan_key", "math_fidelity", "ring_slots", "row_blocks", "first_block", "forward_chunks", "row_tokens");
     auto attribute_values() const {
         return std::forward_as_tuple(
-            kind,
-            plan_key,
-            math_fidelity,
-            ring_slots,
-            row_blocks,
-            first_block,
-            forward_chunks,
-            row_tokens,
-            output_memory_config);
+            kind, plan_key, math_fidelity, ring_slots, row_blocks, first_block, forward_chunks, row_tokens);
     }
 };
 

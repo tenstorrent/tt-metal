@@ -124,6 +124,9 @@ FORCE_INLINE uint32_t block_l1_address() {
     }
 }
 
+// The six table descriptor words precede the per-launch source addresses.
+FORCE_INLINE uint32_t source_address(uint32_t index) { return get_common_arg_val<uint32_t>(kCommonIndex + 6 + index); }
+
 // Dataflow kernels may overlap independent reads with the argument page.
 // Use a separate, nonzero transaction ID for the page. The callback must
 // switch to its own ID before reading and fence its data before consuming it.
@@ -151,7 +154,7 @@ FORCE_INLINE void load_with_work(Work&& work) {
         const uint32_t n = g_block[kFixupsAt];
         for (uint32_t k = 0; k < n; ++k) {  // (this launch's buffer addresses onto their args' offsets)
             const uint32_t e = g_block[kFixupsAt + 1 + k];
-            g_block[e & 0xFFFF] += get_common_arg_val<uint32_t>(a + 6 + (e >> 16));
+            g_block[e & 0xFFFF] += source_address(e >> 16);
         }
         if constexpr (kPeerPageSender) {
             // (the compute kernel's args, from word kPeerAt of this block: one page of its CB, fixups applied)

@@ -1,34 +1,43 @@
 # moe_tail
 
-`ttnn.experimental.moe_block.moe_tail(y_own, shared_expert, *, resources, w_up=None, math_fidelity=HiFi2, output=None)`
+```python
+ttnn.experimental.moe_block.moe_tail(
+    y_own, shared_expert, *, resources, row_blocks, w_up=None, math_fidelity=HiFi2,
+    output=None, actual_start=None, actual_end=None, metadata=None, split=0,
+)
+```
 
-The last op of the MoE block: it brings the routed experts' combined rows back into the residual's layout
-`[1, 1, S/SP, H/TP]` and adds the shared expert's output. The TP group is the mesh row.
+The last op of the MoE block returns the routed experts' combined rows to the residual layout
+`[1, 1, S/SP, H/TP]` and adds the shared expert's output when present. Each mesh row is a TP group.
+Pass the head's `row_blocks` to both weight preparation and the tail. Use one block for a standalone call.
 
 ## What it does
 
-In practice it is one of two fused ops, picked by the model (`resources.dims().latent_dim`):
+The model's `resources.dims().latent_dim` selects the implementation.
 
 | case | models | equivalent ops |
 |---|---|---|
 | all-to-all (most models) | GLM-5.3, K2.7, GLM-Flash, DSv4.1-Flash | `tilize(y_own) + shared_expert`, then a TP all-to-all (each chip keeps its `H/TP` column block of every chip's rows) |
 | latent engine | Kimi-K3 and K3.1 | a TP all-gather of the latent rows, `rmsnorm(latent) @ W_up[:, this chip's H/TP columns] + shared_expert` |
 
-Inputs: `y_own` is the combine's output - this chip's owned rows, row-major (`[S/N, H]`, or `[S/N, latent_dim]` for
-the latent engine); `shared_expert` is moe_head's shared expert output (TILE). The latent engine also takes `w_up`,
-made once a layer by `prepare_moe_tail_weights(latent_up, latent_norm, *, resources, dtype=bfloat8_b)` (the norm
-weight folded in, laid out for the engine).
+The combine output `y_own` contains this chip's rows in row-major order. Its shape is
+`[1, 1, S/N, H]` for all-to-all or `[1, 1, S/N, latent_dim]` for the latent engine.
+The tiled `shared_expert` tensor comes from the head and is optional for all-to-all.
+The latent engine also requires `w_up`. Call
+`prepare_moe_tail_weights(latent_up, latent_norm, *, resources, row_blocks, dtype=bfloat8_b)`
+once per layer to fold the norm weights into the projection and pack the result.
 
 ## How
 
-One device operation (`ttnn::prim::moe_block_tail`), two program factories; one program for the whole mesh.
+`ttnn::prim::moe_block_tail` selects one of two program factories. Each builds one program for the whole mesh.
 
 **All-to-all** (`TailAllToAllFactory`, `device/kernels/all_to_all/`)
 
 All models using this factory send from worker L1. The input and final output live in DRAM.
 The workers read the combined rows on NoC 0 and the optional shared expert output on NoC 1.
 Compute tilizes each row and adds the shared contribution when present. A worker owns up to eight
-tile columns. It writes the local destination to the output and signals the ports for remote columns.
+tile columns. Local workers write directly to the output. Each remote worker signals only the
+ports that read its destination, and only those ports release the worker for the next window.
 
 Each port reads a destination's tiles as soon as its workers finish. The port alternates two NoC
 transaction IDs to overlap reads and sends each packet with an inline fabric header. The packet layout
@@ -36,7 +45,7 @@ follows the model's payload limit and the destination's DRAM bank layout. The se
 ready handshake and the arrival count across all row blocks.
 
 A worker holds up to 20 tile rows in L1 (at most 320 KiB). Larger calls reuse these slots.
-The writer holds a full window in the compute output buffer until each carrying port finishes
+Each remote writer holds its compute output until each carrying port finishes
 its last read, clears the counters and signals the workers. Only then can compute overwrite the window.
 
 For packed or padded calls the workers and ports read the live rows from device metadata on every
@@ -70,15 +79,17 @@ same L1 buffer when it reuses a slot. Padding consumes no packet slots.
 - The default layout uses a rectangular projection grid and four gather ports in the last column.
   The folded two-block schedule below uses first-row ports and five additional output workers.
 
-The plans (geometry, schedules, port cores: `device/moe_tail_plan.hpp`) are built once per `MoEBlockResources`. Each
+The host prepares each TP weight shard once and replicates it across SP rows.
+The planner builds and caches geometry, schedules and port assignments per resource and block count. Each
 data-movement kernel's per-core args live in a per-chip DRAM table (`common/args_table.hpp`), so all chips run one
 program; the tensor addresses are fixups the kernels add from their common args, which a cache hit rewrites every time
 (`write_program_addresses`). Counters only count up or are re-armed by their waiters, so traced replays need no reset.
 
-A padded forward (moe_head's `actual_start` / `actual_end` or `metadata`): the all-to-all skips the row tiles with no
-real row and writes zeros to the output's padding row tiles; the latent engine computes every row.
-
 ## Tests
+
+- `models/demos/deepseek_v3_d_p/tests/moe_block/test_moe_tail_all_to_all.py` checks the all-to-all
+  against PyTorch on a 4×4 torus and a TP line. It covers dense calls, preallocated output,
+  metadata changes on replay, empty tiles and worker window reuse.
 
 - `tests/ttnn/unit_tests/operations/experimental/moe_block/test_moe_tail_lb.py` (a LoudBox, SP 2 x TP 4; GLM-5.3 and
   Kimi-K3): accuracy vs torch, determinism and traced device time.
@@ -624,32 +635,27 @@ Each helper reads both halves of the shared expert before one
 read barrier. It publishes six pages, with padding for the five-tile
 group. The two consumers still process three pages at a time.
 
-### Timing the isolated tail
+## Timing the isolated tail
 
-From the repository root in the release environment, run the following command on the high-power Galaxy.
+From the repository root in the release environment, run the following on the high-power Galaxy.
 
 ```bash
 tests=models/demos/deepseek_v3_d_p/tests
-MOE_TAIL_RUNS=21 "$tests/run_subtorus_4x4_tests.sh" --expect 3 -s "$tests/perf/benchmark_moe_tail.py"
+MOE_TAIL_RUNS=151 "$tests/run_subtorus_4x4_tests.sh" --expect 8 -s "$tests/perf/benchmark_moe_tail.py"
 ```
 
-The benchmark uses seeded synthetic BF16 inputs, the model's packed weights and the physical block counts 1, 1, 2.
-It compares eager and traced results across all 16 chips and prints one `TAIL_RESULT` JSON record per size.
-Compare the SHA-256 values across builds to catch numerical changes. Each latency sample uses the slowest chip in
-one traced replay. The mesh barrier is excluded. The performance thresholds are reported separately from correctness.
+Use `-k kimi_k3_1` or `-k glm53` with `--expect 4` for a single model.
+Both use 2,560, 5,120, 7,680 and 10,240 tokens in 1, 1, 3 and 2 row blocks.
+The benchmark compares eager and traced results on all 16 chips using seeded inputs.
+Each `TAIL_RESULT` JSON record reports the slowest chip per replay, excluding the mesh barrier.
+Compare the SHA-256 values across builds to catch numerical changes. Latency thresholds are
+reported independently of correctness.
 
-To measure the GLM-5.3 all-to-all on the same carve, run
-
-```bash
-MOE_TAIL_MODEL=glm53 MOE_TAIL_RUNS=301 "$tests/run_subtorus_4x4_tests.sh" --expect 4 -s "$tests/perf/benchmark_moe_tail.py"
-```
-
-The GLM cases use 2,560, 5,120, 7,680 and 10,240 tokens in 1, 1, 3 and 2 row blocks.
-Each compares the dense eager and traced results with a call using all-live metadata.
-For T tokens, a chip owns B = (T / 16) × 6,144 × 2 bytes. One quarter stays local and the
-other three travel 1, 1 and 2 hops. With balanced routes and four outgoing 25 GB/s links,
-the ideal fabric time is B / 100,000 µs when B is expressed in bytes. This excludes protocol
-overhead. DRAM traffic drops from 4.5 B to 3 B by avoiding the write and read of the remote ¾ B.
+For dense GLM the benchmark also checks a call with all-live metadata. For T tokens, each chip
+owns B = (T / 16) × 6,144 × 2 bytes. One quarter stays local and the other three travel 1, 1
+and 2 hops. With balanced routes and four outgoing 25 GB/s links, the ideal fabric time is
+B / 100,000 µs, excluding protocol overhead. With the shared input, DRAM traffic is 3 B
+for the two reads and the final write.
 
 For a receiver-side measurement with the local rows and weights already in L1, run this in a new process.
 
@@ -659,12 +665,12 @@ profiler_dir=$(mktemp -d)
 mkdir -p "$profiler_dir/.logs"
 TT_METAL_DEVICE_PROFILER=1 TT_METAL_PROFILER_MID_RUN_DUMP=1 TT_METAL_PROFILER_PROGRAM_SUPPORT_COUNT=64 \
 TT_METAL_PROFILER_DIR="$profiler_dir" MOE_TAIL_GATHER=1 MOE_TAIL_RUNS=5 \
-    "$tests/run_subtorus_4x4_tests.sh" --expect 3 -s "$tests/perf/benchmark_moe_tail.py"
+    "$tests/run_subtorus_4x4_tests.sh" --expect 4 -s "$tests/perf/benchmark_moe_tail.py"
 ```
 
 A temporary copy of the kernels delays row multicast and measures `TL-GATHER` from port release until all local
 receivers have counted in. This includes the ready handshake, staging reads, fabric relays and receiver notifications.
-The two windows are serialized for this diagnostic. The benchmark sums their times on each chip before taking the
+The diagnostic serializes the row blocks. The benchmark sums their times on each chip before taking the
 maximum. These intervals overlap projection in the production schedule, so subtracting them from ordinary timings
 would give a misleading compute estimate.
 
@@ -676,4 +682,5 @@ p90 budget is 1.35×. Passing this isolated check alone does not establish full-
 |---:|---:|---:|---:|
 | 2,560 | 34.41 | 43.01 | 46.45 |
 | 5,120 | 68.81 | 86.02 | 92.90 |
+| 7,680 | 103.22 | 129.02 | 139.35 |
 | 10,240 | 137.63 | 172.03 | 185.79 |
