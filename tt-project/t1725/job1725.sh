@@ -67,7 +67,7 @@ AD=minimax_h3_ref2v_turbo_4step_v1.0_768p_bf16; TR=transformer_ref
 [[ $TREE =~ ^[0-9a-f]{12}$ ]] || { echo "tree: 12 hex digits of a staged t1725/tree-<commit>"; exit 2; }
 W=$Q/tree-$TREE
 [ $ACT = run ] || PLAN=wanc-s0   # the device case takes no plan
-WARM2=; case $LABEL in srvw2*) WARM2=1 ;; esac   # the second run: one more warmup(rungs=...) after the clips, the swap's call
+WARM2=; case $LABEL in srvw2*|srvw3*) WARM2=1 ;; esac   # the second run: one more warmup(rungs=...) after the clips, the swap's call
 WARMR=; case $LABEL in srvw*) WARMR=90368:anc ;; esac   # the served-order job that calls warmup(rungs=...) at load, as serving's worker does
 case $PLAN in ''|,*|*,|*,,*|*[!a-z0-9,-]*) echo "plan: tokens [w](anc|a5|a65|a8)-s<seed>, joined by commas"; exit 2 ;; esac
 A65=$Q/in/ref-a65.wav; A5=${T1707_A5:-$T/t1707/in/ref-a5.wav}; A8=${T1707_A8:-$T/t1707/in/ref-a8.wav}
