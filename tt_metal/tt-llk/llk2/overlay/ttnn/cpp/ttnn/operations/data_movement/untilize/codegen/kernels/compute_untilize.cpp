@@ -63,7 +63,6 @@ constexpr bool ported = compute_num_blocks_per_column(per_core_block_tile_cnt, m
                         DataFormat(LLK2_CB_ID_FORMAT(src_cb_id)) == DataFormat::Float16_b &&
                         DataFormat(LLK2_CB_ID_FORMAT(out_cb_id)) == DataFormat::Float16_b;
 
-static_assert(ported, "PROBE: this variant would fall back to LLK 1.0");
 constexpr std::uint32_t row_tiles = ported ? per_core_block_tile_cnt : 1; // a placeholder width when not ported
 
 inline constexpr const auto& src_spec = l1_spec<default_tile_dim, row_tiles * default_tile_dim, LLK2_CB_ID_FORMAT(src_cb_id)>;

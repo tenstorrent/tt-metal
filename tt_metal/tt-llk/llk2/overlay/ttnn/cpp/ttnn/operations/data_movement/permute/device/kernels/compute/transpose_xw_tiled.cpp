@@ -59,7 +59,6 @@ constexpr bool ported = !kernel_settings.dest_fp32 && DataFormat(LLK2_CB_ID_FORM
                         DataFormat(LLK2_CB_ID_FORMAT(dfb::cb_tilize)) == DataFormat::Float16_b &&
                         DataFormat(LLK2_CB_ID_FORMAT(dfb::cb_out)) == DataFormat::Float16_b;
 
-static_assert(ported, "PROBE: this variant would fall back to LLK 1.0");
 inline constexpr const auto& in_spec     = l1_spec<default_tile_dim, default_tile_dim, LLK2_CB_ID_FORMAT(dfb::cb_in)>; // row-major page
 inline constexpr const auto& tilize_spec = l1_spec<default_tile_dim, default_tile_dim, LLK2_CB_ID_FORMAT(dfb::cb_tilize)>;
 inline constexpr const auto& out_spec    = l1_spec<default_tile_dim, default_tile_dim, LLK2_CB_ID_FORMAT(dfb::cb_out)>;
