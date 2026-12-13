@@ -4,6 +4,7 @@
 #pragma once
 
 #include <optional>
+#include <string>
 
 #include <tt-metalium/program_descriptors.hpp>
 
@@ -31,6 +32,7 @@ Tensor aten_mm(
     bool transpose_b = false,
     const std::optional<Tensor>& bias = std::nullopt,
     const std::optional<tt::tt_metal::ComputeConfigDescriptor>& compute_kernel_config = std::nullopt,
-    const std::optional<Tensor>& output_tensor = std::nullopt);
+    const std::optional<Tensor>& output_tensor = std::nullopt,
+    const std::optional<std::string>& activation = std::nullopt);
 
 }  // namespace ttnn

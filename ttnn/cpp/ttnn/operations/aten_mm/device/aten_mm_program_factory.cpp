@@ -539,6 +539,7 @@ ProgramDescriptor AtenMmProgramFactory::create_descriptor(
         ct[compute_ct::BIAS_EXACT] = 0u;  // BIAS_DOWNCAST_EXACT = False
         ct[compute_ct::A_SLICE_UNIT_ROWS] = plan.a_slice_unit_rows;
         ct[compute_ct::A_STREAM_SLICE_ROWS] = plan.a_stream_slice_rows;
+        ct[compute_ct::ACTIVATION] = static_cast<uint32_t>(attrs.activation);
         compute.compile_time_args = std::move(ct);
     }
     {

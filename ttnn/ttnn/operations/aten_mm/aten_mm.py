@@ -85,6 +85,12 @@ SUPPORTED = {
 
 EXCLUSIONS = []
 
+# The output's activation, applied to the product (+ bias) before its single rounding (the epilogue; outside the registry
+# axes: the backend reaches it only through its fusions, the torch API is unchanged): "gelu" (torch's erf form),
+# "gelu_tanh" (torch's approximate='tanh'), "silu", "relu"; None / "none": no activation. bfloat16 A only. Golden tests:
+# eval/golden_tests/aten_mm/test_epilogue.py.
+ACTIVATIONS = (None, "none", "gelu", "gelu_tanh", "silu", "relu")
+
 # A block-float B against a bfloat16 A (outside the registry axes, which describe A): a weight held in bfloat8_b /
 # bfloat4_b, as tt-metal's models hold their weights, read as it is (the matrix unit unpacks its blocks). B as matmul
 # reads it (transpose_b=False) with K a multiple of 32; the output is A's dtype. Golden tests:
@@ -188,14 +194,18 @@ def _axes(a, b, transpose_a, transpose_b, bias=None):
     return axes
 
 
-def validate(a, b, *, transpose_a=False, transpose_b=False, bias=None, compute_kernel_config=None):
+def validate(a, b, *, transpose_a=False, transpose_b=False, bias=None, compute_kernel_config=None, activation=None):
     """Runtime gate: 1. contract (ValueError), 2. SUPPORTED (UnsupportedAxisValue), 3. EXCLUSIONS (ExcludedCell)."""
     _check_contract(a, b, transpose_a, transpose_b, _resolve_compute_kernel_config(compute_kernel_config), bias)
+    if activation not in ACTIVATIONS:
+        raise ValueError(f"aten_mm: activation must be one of {ACTIVATIONS[1:]} or None, got {activation!r}")
 
     axes = _axes(a, b, transpose_a, transpose_b, bias)
     for axis, allowed in SUPPORTED.items():
         if axes[axis] not in allowed:
             raise UnsupportedAxisValue(f"aten_mm: {axis}={axes[axis]!r} not in SUPPORTED {allowed}")
+    if activation not in (None, "none") and a.dtype != ttnn.bfloat16:
+        raise UnsupportedAxisValue(f"aten_mm: activation={activation!r} needs a bfloat16 A, got {a.dtype}")
     if b.dtype in BLOCK_FLOAT_B:
         if transpose_b:
             raise UnsupportedAxisValue(f"aten_mm: a {b.dtype} B stored transposed (transpose_b) is not supported")

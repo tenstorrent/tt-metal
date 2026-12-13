@@ -213,6 +213,7 @@ enum : uint32_t {
     BIAS_EXACT,
     A_SLICE_UNIT_ROWS,
     A_STREAM_SLICE_ROWS,
+    ACTIVATION,  // the output's activation (AtenMmActivation): 0 none, 1 gelu, 2 gelu (tanh form), 3 silu, 4 relu
     COUNT
 };
 }  // namespace compute_ct

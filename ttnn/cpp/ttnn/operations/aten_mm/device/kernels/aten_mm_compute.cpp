@@ -120,6 +120,7 @@
 #include "ttnn/cpp/ttnn/kernel_lib/matmul_block_helpers.hpp"
 #include "ttnn/cpp/ttnn/kernel_lib/eltwise/api/convenience.hpp"
 #include "ttnn/cpp/ttnn/kernel_lib/bias_add_helpers.hpp"
+#include "ttnn/cpp/ttnn/kernel_lib/sfpu_activation_helpers.hpp"
 #include "aten_mm_split_k.hpp"
 #include "aten_mm_args.hpp"
 #include "ttnn/cpp/ttnn/kernel_lib/perf_instrumentation.hpp"
@@ -140,6 +141,35 @@ struct LastKChunkInnerDim {
         return (k_block == num_k_chunks - 1) ? last_k_chunk_tiles : block_k;
     }
 };
+
+// The output's activation (compute_ct::ACTIVATION): the SFPU ones run on the packer thread right before each final
+// output pack (compute_kernel_lib::apply_activation_from_pack, in place of tile_regs_wait), so they overlap the math
+// thread's next sub-block; relu is the packer's own (no SFPU). Never on an fp32 partial.
+template <uint32_t activation>
+using OutActivation = std::conditional_t<
+    activation == 1,
+    ckl::ActivationOp<KernelActivation::GELU, 0>,
+    std::conditional_t<
+        activation == 2,
+        ckl::ActivationOp<KernelActivation::GELU_TANH, 0>,
+        std::conditional_t<activation == 3, ckl::SiluActivation, ckl::NoneActivation>>>;
+
+template <uint32_t activation>
+ALWI void out_activation_wait(uint32_t num_tiles) {
+    using Act = OutActivation<activation>;
+    if constexpr (Act::activation != KernelActivation::NONE) {
+        ckl::apply_activation_from_pack<Act::activation, Act::param0, Act::param1, Act::param2>(num_tiles);
+    } else {
+        tile_regs_wait();
+    }
+}
+
+template <uint32_t activation>
+ALWI void out_relu(bool on) {
+    if constexpr (activation == 4) {
+        PACK((llk_pack_relu_config(on ? ReluConfig::zero() : ReluConfig::none())));
+    }
+}
 
 // transpose_a_window (PreKBlockFn): stored A window in cb_a_stored -> logical A tiles in cb_a_chunk, in place. The
 // two ids alias the same bytes and advance by the same window, so the stored tile at cb_a_stored slot s and the
@@ -225,7 +255,8 @@ template <
     uint32_t cb_b,
     uint32_t cb_out,
     bool has_bias,
-    uint32_t cb_bias>
+    uint32_t cb_bias,
+    uint32_t activation>
 ALWI void dest_resident_block(uint32_t num_k_chunks, uint32_t last_k_chunk_tiles) {
     constexpr uint32_t a_window_tiles = bm * k_chunk_tiles;
     constexpr uint32_t b_window_tiles = k_chunk_tiles * bn;
@@ -262,11 +293,13 @@ ALWI void dest_resident_block(uint32_t num_k_chunks, uint32_t last_k_chunk_tiles
     }
     tile_regs_commit();
     cb_reserve_back(cb_out, block_tiles);
-    tile_regs_wait();
+    out_relu<activation>(true);
+    out_activation_wait<activation>(block_tiles);
     for (uint32_t t = 0; t < block_tiles; ++t) {
         pack_tile(t, cb_out);
     }
     tile_regs_release();
+    out_relu<activation>(false);
     cb_push_back(cb_out, block_tiles);
     if constexpr (has_bias) {
         cb_pop_front(cb_bias, bn);
@@ -332,7 +365,8 @@ template <
     uint32_t cb_a,
     uint32_t cb_b,
     uint32_t cb_bias,
-    uint32_t cb_out>
+    uint32_t cb_out,
+    uint32_t activation>
 ALWI void panel_rows_bias_chunk(uint32_t chunk_subblocks) {
     constexpr uint32_t h = out_subblock_h;
     constexpr uint32_t w_max = ckl::DEST_AUTO_LIMIT / h;
@@ -369,7 +403,7 @@ ALWI void panel_rows_bias_chunk(uint32_t chunk_subblocks) {
                 in1_index += bn;
             }
             tile_regs_commit();
-            tile_regs_wait();
+            out_activation_wait<activation>(h * w);
             ckl::pack_subblock_row_strided(0, cb_out, c0, bn, h, w);
             tile_regs_release();
         }
@@ -414,6 +448,10 @@ void kernel_main() {
     // Streamed rows (2D map, Refinement 7c): rows per A slice of the reader's ring (a multiple of out_subblock_h; the
     // last slice may hold fewer); 0: the resident panel's a_mcast_slices slices.
     constexpr uint32_t a_stream_slice_rows = get_compile_time_arg_val(21);
+    // The output's activation (0 none, 1 gelu, 2 gelu tanh form, 3 silu, 4 relu): on every final output pack.
+    constexpr uint32_t activation = get_compile_time_arg_val(22);
+    using Act = OutActivation<activation>;
+    static_assert(activation == 0 || !bias_exact, "aten_mm: the parked exact bias downcast takes no activation");
 
     constexpr uint32_t bm = in0_num_subblocks * out_subblock_h;
     constexpr uint32_t bn = in1_num_subblocks * out_subblock_w;
@@ -437,6 +475,8 @@ void kernel_main() {
 
     // Matmul maps in0 -> SrcB and in1 -> SrcA: boot once with SrcOrder::Reverse.
     compute_kernel_hw_startup<SrcOrder::Reverse>(cb_a_chunk, cb_b_chunk, cb_partial_acc);
+    // The SFPU activation's packer-thread state, once: nothing else in this kernel runs the SFPU.
+    ckl::ActivationInitHelper<Act::activation, Act::param0, Act::param1>::init();
 
     // ---- transpose_a_slice (A multicast injector, bfloat16 transpose_a): every panel slice transposed in place before
     // its multicast; the matmul below then reads logical tiles, like every receiver ----
@@ -501,6 +541,7 @@ void kernel_main() {
         static_assert(a_slice_unit_rows % out_subblock_h == 0, "aten_mm: an A row slice is whole sub-block rows");
         static_assert(a_stream_slice_rows % out_subblock_h == 0, "aten_mm: a streamed slice is whole sub-block rows");
         MaybeDeviceZoneScope("compute_panel_rows_block");  // occupancy: includes waiting for each A slice
+        out_relu<activation>(true);                        // every pack here is a final output
         [[maybe_unused]] CircularBuffer bias_buf(cb_bias);
         if constexpr (has_bias) {
             bias_buf.wait_front(bn);  // caller-owned bias lifecycle (helper contract), kept for every chunk
@@ -535,7 +576,8 @@ void kernel_main() {
                     cb_a_chunk,
                     cb_b_chunk,
                     cb_bias,
-                    cb_out_block>(chunk_subblocks);
+                    cb_out_block,
+                    activation>(chunk_subblocks);
             } else {
                 ckl::matmul_block<
                     transpose_b,
@@ -544,7 +586,16 @@ void kernel_main() {
                     ckl::OutputCBLayout::TileRowMajor,
                     ckl::matmul_config::InitMode::Short,
                     ckl::InputPolicy::WaitAndPopPerKBlock,
-                    ckl::InputPolicy::WaitAndRetainOnLastBlock>(
+                    ckl::InputPolicy::WaitAndRetainOnLastBlock,
+                    ckl::NoPostCompute,
+                    ckl::NoPreKBlock,
+                    ckl::NoPostKBlock,
+                    /*untilize_block_ct_dim=*/0,
+                    ckl::NoKBlockInnerDimFn,
+                    ckl::NoIn0Source,
+                    ckl::NoIn1BaseOffset,
+                    /*caller_owns_pack_target=*/false,
+                    Act>(
                     a_buf, b_buf, out_buf, out_buf, chunk_shape, {}, {}, /*in1_per_core_w=*/bn, /*out_row_width=*/bn);
             }
         }
@@ -552,6 +603,7 @@ void kernel_main() {
         if constexpr (has_bias) {
             bias_buf.pop_front(bn);
         }
+        out_relu<activation>(false);
         return;
     }
 
@@ -582,7 +634,8 @@ void kernel_main() {
                 cb_b_chunk,
                 cb_out_block,
                 has_bias,
-                cb_bias>(num_k_chunks, last_k_chunk_tiles);
+                cb_bias,
+                activation>(num_k_chunks, last_k_chunk_tiles);
             continue;
         }
         // ---- matmul_accumulate_block: whole K range, fp32 partial resident in cb_partial_acc ----
@@ -668,18 +721,53 @@ void kernel_main() {
             } else {
                 CircularBuffer bias_buf(cb_bias);
                 bias_buf.wait_front(bn);  // caller-owned bias lifecycle (helper contract)
-                ckl::add_bias_bcast_rows<ckl::BiasBroadcast::RowBroadcast, ckl::OutputCBLayout::TileRowMajor>(
+                out_relu<activation>(true);
+                ckl::add_bias_bcast_rows<
+                    ckl::BiasBroadcast::RowBroadcast,
+                    ckl::OutputCBLayout::TileRowMajor,
+                    ckl::bias_add_config::NoPostBias,
+                    Act>(
                     partial_buf,
                     bias_buf,
                     out_buf,
                     ckl::BiasAddShape::of(in0_num_subblocks, in1_num_subblocks, out_subblock_h, out_subblock_w, bn));
+                out_relu<activation>(false);
                 bias_buf.pop_front(bn);
             }
             continue;
         }
-        ckl::copy<
-            ckl::input(cb_partial_acc, ckl::WaitPolicy::Upfront, ckl::PopPolicy::AtEnd, ckl::InputTileMapping::Block),
-            ckl::output(cb_out_block, ckl::ReservePolicy::PerBlockSize, ckl::PushPolicy::PerBlockSize)>(
-            ckl::IterationShape::tiles(block_tiles).block_size(block_tiles), partial_dfb, out_dfb);
+        if constexpr (activation != 0) {
+            // activation_downcast_block: the fp32 partial reloaded losslessly (UnpackToDestFp32) in DEST batches, the
+            // activation applied by the packer thread (or its relu), packed once to the output dtype.
+            constexpr uint32_t batch = ckl::DEST_AUTO_LIMIT;
+            cb_wait_front(cb_partial_acc, block_tiles);  // compute -> compute: the block was pushed in one go
+            reconfig_data_format_srca(cb_partial_acc);
+            pack_reconfig_data_format(cb_out_block);
+            copy_init(cb_partial_acc);
+            out_relu<activation>(true);
+            for (uint32_t t0 = 0; t0 < block_tiles; t0 += batch) {
+                const uint32_t n = (block_tiles - t0) < batch ? (block_tiles - t0) : batch;
+                cb_reserve_back(cb_out_block, n);
+                tile_regs_acquire();
+                for (uint32_t i = 0; i < n; ++i) {
+                    copy_tile(cb_partial_acc, t0 + i, i);
+                }
+                tile_regs_commit();
+                out_activation_wait<activation>(n);
+                for (uint32_t i = 0; i < n; ++i) {
+                    pack_tile(i, cb_out_block);
+                }
+                tile_regs_release();
+                cb_push_back(cb_out_block, n);
+            }
+            out_relu<activation>(false);
+            cb_pop_front(cb_partial_acc, block_tiles);
+        } else {
+            ckl::copy<
+                ckl::input(
+                    cb_partial_acc, ckl::WaitPolicy::Upfront, ckl::PopPolicy::AtEnd, ckl::InputTileMapping::Block),
+                ckl::output(cb_out_block, ckl::ReservePolicy::PerBlockSize, ckl::PushPolicy::PerBlockSize)>(
+                ckl::IterationShape::tiles(block_tiles).block_size(block_tiles), partial_dfb, out_dfb);
+        }
     }
 }

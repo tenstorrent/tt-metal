@@ -195,6 +195,12 @@ void check_support(const AtenMmParams& attrs, const AtenMmInputs& t, bool fp32_d
     if (a.layout() != Layout::TILE) {
         throw UnsupportedAxisValue(fmt::format("aten_mm: layout={} not in SUPPORTED [TILE]", a.layout()));
     }
+    if (attrs.activation != AtenMmActivation::NONE && a.dtype() != DataType::BFLOAT16) {
+        throw UnsupportedAxisValue(fmt::format(
+            "aten_mm: activation={} needs a bfloat16 A (the float32 kernels have no epilogue), got {}",
+            static_cast<uint32_t>(attrs.activation),
+            a.dtype()));
+    }
     if (block_float_b && attrs.transpose_b) {
         throw UnsupportedAxisValue(
             fmt::format("aten_mm: a {} B stored transposed (transpose_b) is not supported", b.dtype()));
