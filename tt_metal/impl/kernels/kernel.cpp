@@ -137,6 +137,23 @@ KernelSource::KernelSource(std::string source, SourceType source_type, fs::path 
 
 KernelSource KernelSource::from_path(ContextId context_id, const fs::path& path) {
     auto resolved = resolve_path(path, context_id);
+    // LLK 2.0 overlay (TT_METAL_LLK2_OVERLAY=<dir>): <dir>/<path from the tt-metal root> replaces the kernel when it
+    // exists, so a model can run regenerated kernels without changing the op that creates them. The overlay file
+    // includes the original for the variants it does not cover. source_ becomes the overlay path, so the JIT build
+    // hash differs from the original's and the cache records which kernels ran from the overlay.
+    static const char* overlay = std::getenv("TT_METAL_LLK2_OVERLAY");
+    if (overlay != nullptr && overlay[0] != '\0') {
+        std::error_code ec;
+        const fs::path root = MetalContext::instance(context_id).rtoptions().get_root_dir();
+        const fs::path rel = fs::relative(resolved, root, ec);
+        if (!ec && !rel.empty() && *rel.begin() != "..") {
+            fs::path alt = fs::path(overlay) / rel;
+            if (fs::exists(alt, ec)) {
+                log_info(tt::LogBuildKernels, "LLK2 overlay: {} -> {}", rel.string(), alt.string());
+                return KernelSource(alt.string(), FILE_PATH, std::move(alt));
+            }
+        }
+    }
     // Keep source_ as the caller-supplied path (metadata/watcher/hash); path_ is the resolved file.
     return KernelSource(path.string(), FILE_PATH, std::move(resolved));
 }
