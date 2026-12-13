@@ -8,11 +8,16 @@ from helpers.llk_params import (
     PERF_RUN_TYPES_QUASAR,
     EltwiseBinaryReuseDestType,
 )
-from helpers.param_config import parametrize, quasar_dest_sync_modes, runtime
+from helpers.param_config import (
+    parametrize,
+    quasar_dest_sync_modes,
+    runtime,
+    select_perf_tile_sizes,
+)
 from quasar.test_eltwise_binary_reuse_dest_quasar import (
-    BASELINE_TILE_DIMENSIONS,
     REUSE_DEST_FORMATS,
     reuse_dest_input_dimensions,
+    reuse_dest_tile_dimensions,
 )
 from quasar.test_eltwise_binary_reuse_dest_quasar import (
     test_eltwise_binary_reuse_dest_quasar as run_eltwise_binary_reuse_dest,
@@ -33,8 +38,12 @@ from quasar.test_eltwise_binary_reuse_dest_quasar import (
         EltwiseBinaryReuseDestType.DEST_TO_SRCB,
     ],
     dest_sync=lambda: quasar_dest_sync_modes(is_perf=True),
-    # Perf compares against the 32x32 baseline only; the correctness module owns the shape sweep.
-    tile_dimensions=runtime(lambda: [BASELINE_TILE_DIMENSIONS]),
+    # One tile size per MOP class, out of the shapes the functional sweep runs for this config.
+    tile_dimensions=runtime(
+        lambda formats, math_fidelity, dest_sync: select_perf_tile_sizes(
+            reuse_dest_tile_dimensions(formats, math_fidelity, dest_sync)
+        )
+    ),
     input_dimensions=runtime(reuse_dest_input_dimensions),
     output_dimensions=runtime(valid_output_dimensions),
     run_types=PERF_RUN_TYPES_QUASAR,
