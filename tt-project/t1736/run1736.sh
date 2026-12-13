@@ -16,6 +16,8 @@ case $BUDGET in ''|*[!0-9]*) echo "budget in seconds"; exit 2 ;; esac
 [ "$BUDGET" -ge 150 ] && [ "$BUDGET" -le 570 ] || { echo "budget 150..570 s, never more"; exit 2; }
 [ -e $T/READY ] || [ -e $T/USABLE ] || { say "no READY or USABLE file in $T yet (task 1731); nothing opened"; exit 75; }
 [ ! -e $T/HOLD ] && [ ! -e $T/NOT-USABLE ] || { say "HOLD or NOT-USABLE in $T; nothing opened"; exit 75; }
+# the exit code as a file: the sender reads it, so a dropped connection loses nothing (job a lost its end that way)
+mkdir -p $T/jobs; trap 'echo $? > $T/jobs/run1736-$TAG.rc' EXIT
 CHILD=; STOP=
 trap 'STOP=1; [ -n "$CHILD" ] && kill -TERM $CHILD 2> /dev/null' TERM HUP INT
 out=0
