@@ -121,3 +121,12 @@ serving project; table, pairs and my recommendation.
   of run 6925 keeps running detached: its rc file is tt-project/state/runs/6925/t1756after.rc; the later wait is
   `probe1756.sh all <run 6925 dir>`. Orders: 5224 changed this task (load cost in the note to the serving project,
   the two due times); its points 1 and 2, and orders o720 and o724, are other tasks' and changed nothing here.
+- 04:24 PST: first read of the man's picture rows (table1756.py runs clean on real data; voice rows still open,
+  the speaker measure runs on yyz2-c31u02). PICTURE LINES MISS on the man's picture, with and without sound:
+  22 measured misses. P-B2 sharpness card/v1t lowest 0.82 (no sound), 0.86 (voice A), 0.88 (voice B), at frames 24
+  and 120, f8 once; P-B1 luma at frame 120 card darker than v1t by 2.4 to 5.1 grey levels on 5 of 9 clips; P-A
+  flicker over 1.03 x v1t's on seed 43 (still flicker no sound 2.10 against 1.52) while seeds 42/44 are mostly
+  lower than v1t's; P-C voice A ratio_own mean 1.185 (line 1.10; seed 44 1.47). Frame 0 r 0.999 on all 18 clips,
+  last frame r 1.00 both. Seconds: card 13.34 s against v1t 13.70 s (v1t ran first, with host load1 at 112: say
+  so); no sound 13.24 against 13.24. By the rule a missed line means NO note to sulphur: table, pairs and a
+  recommendation instead (the woman's picture and VBench may still change the weight of it, not the rule).
