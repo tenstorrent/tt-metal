@@ -36,6 +36,23 @@ cut-1 tree 941156b2a75e, env MINIMAX_H3_DYNAMIC_LENGTH=0 LTX_TRACED=1 MINIMAX_H3
 2. Stop condition: device forward alone > 0.5 s and not parallelizable: proposal only.
 3. Smallest change by the split. Test, checks, device before/after, land.
 
+## Coordinator updates 18:24 PST (win over the spec)
+
+- Job 613 (t1716, ltx-rt 2e1ce1686eb7): new 8 s soundtrack +2.85 s over twin before cut 1 (2.08 s encoder reload, 0.68 s forward). Rows: /home/smarton/fasth3/data/t1716/DEVICE-ROWS-1716.tsv.
+- Before any proposal: say what the 0.68 s is made of (host prep, transfers, device time); size both routes (beside prompt/picture encode; a shorter program).
+- Guest boxes down: device jobs on blx04 in its turn, about 300 s each, a row per clip as it ends.
+- Audio refs are served on full H3 and 10eros-max via -r2v twins; LightX2V + audio ref has no served run.
+- o674 (msg 5068): run open device work in parallel on idle boxes. Acked: none idle for us, so blx04.
+
+## State (18:30 PST, after compaction 4)
+
+- Done: step 1 table, FIRST note, data folder /home/smarton/fasth3/data/t1722/{job,out,tmp,cwd,stage} (ledger entry still to add).
+- Written: `tt-project/t1722/split1722.py` (encoder-only split: served, staged, dispatch, nologs, short332/320/212/200, tshard8, traced).
+- Next: `run1722.sh` (copy of /home/smarton/fasth3/data/t1709/job/run1709b.sh structure; W=/home/smarton/fasth3/data/t1709/stage/tree-2e1ce1686eb7,
+  B=/home/smarton/fasth3/data/builds/a29b7b89691c), `blx04-submit.sh` (template copy), spec (TIMEOUT=300), `chain1722.sh` (chain_job, CHAIN_BOX=blx04),
+  copy all to /home/smarton/fasth3/data/t1722/job/, collect-only check, `ttp detach chain1722 --idle-ok ...`.
+- Then by the split: stop condition (device forward > 0.5 s and not parallel: proposal) or the smallest change.
+
 ## Jobs
 
 (none yet)
