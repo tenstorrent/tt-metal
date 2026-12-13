@@ -5,6 +5,7 @@
 #pragma once
 
 #include <cstdint>
+#include <memory>
 #include <optional>
 #include <ostream>
 #include <tt-metalium/mesh_coord.hpp>
@@ -20,7 +21,7 @@ public:
     TensorTopology() :
         distribution_shape_(tt::tt_metal::distributed::MeshShape{1}),
         placements_({tt::tt_metal::distributed::MeshMapperConfig::Replicate{}}),
-        mesh_coords_({tt::tt_metal::distributed::MeshCoordinate{0, 0}}) {}
+        mesh_coords_(default_mesh_coords()) {}
 
     TensorTopology(
         tt::tt_metal::distributed::MeshShape distribution_shape,
@@ -28,7 +29,20 @@ public:
         std::vector<tt::tt_metal::distributed::MeshCoordinate> mesh_coords) :
         distribution_shape_(std::move(distribution_shape)),
         placements_(std::move(placements)),
-        mesh_coords_(std::move(mesh_coords)) {}
+        mesh_coords_(std::make_shared<const std::vector<tt::tt_metal::distributed::MeshCoordinate>>(
+            std::move(mesh_coords))) {}
+
+    // A topology with `other`'s mesh coordinates (shared, not copied) and the given distribution.
+    static TensorTopology with_mesh_coords_of(
+        tt::tt_metal::distributed::MeshShape distribution_shape,
+        ttsl::SmallVector<tt::tt_metal::distributed::MeshMapperConfig::Placement> placements,
+        const TensorTopology& other) {
+        TensorTopology t;
+        t.distribution_shape_ = std::move(distribution_shape);
+        t.placements_ = std::move(placements);
+        t.mesh_coords_ = other.mesh_coords_;
+        return t;
+    }
 
     // Creates a tensor topology for a fully replicated tensor with 1D distribution shape.
     static TensorTopology create_fully_replicated_tensor_topology(
@@ -44,7 +58,9 @@ public:
     const ttsl::SmallVector<tt::tt_metal::distributed::MeshMapperConfig::Placement>& placements() const {
         return placements_;
     }
-    const std::vector<tt::tt_metal::distributed::MeshCoordinate>& mesh_coords() const { return mesh_coords_; }
+    const std::vector<tt::tt_metal::distributed::MeshCoordinate>& mesh_coords() const {
+        return mesh_coords_ ? *mesh_coords_ : empty_mesh_coords();
+    }
 
     tt::tt_metal::distributed::MeshCoordinate get_neighbor(
         const tt::tt_metal::distributed::MeshCoordinate& tensor_coord, int32_t offset, int32_t dim) const;
@@ -64,12 +80,19 @@ public:
     std::optional<tt::tt_metal::distributed::MeshCoordinate> get_tensor_coord(
         const tt::tt_metal::distributed::MeshCoordinate& device_coord) const;
 
+    friend bool operator==(const TensorTopology& lhs, const TensorTopology& rhs);
+
 private:
+    static const std::shared_ptr<const std::vector<tt::tt_metal::distributed::MeshCoordinate>>& default_mesh_coords();
+    static const std::vector<tt::tt_metal::distributed::MeshCoordinate>& empty_mesh_coords();
+
     tt::tt_metal::distributed::MeshShape distribution_shape_;
     ttsl::SmallVector<tt::tt_metal::distributed::MeshMapperConfig::Placement> placements_;
 
     // Physical device coordinates
-    std::vector<tt::tt_metal::distributed::MeshCoordinate> mesh_coords_;
+    // Shared between copies: no member function changes the coordinates once constructed (a copy costs a reference,
+    // not a vector; every tensor carries a topology).
+    std::shared_ptr<const std::vector<tt::tt_metal::distributed::MeshCoordinate>> mesh_coords_;
 };
 
 bool operator==(const TensorTopology& lhs, const TensorTopology& rhs);

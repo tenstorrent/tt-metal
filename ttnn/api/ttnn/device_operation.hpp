@@ -208,16 +208,19 @@ void enqueue_mesh_workload(
     // Inspector: emit debug entry with tensor parameters
     if (tt::tt_metal::experimental::inspector::IsEnabled()) {
         TT_HOST_TIMING_SCOPE(EnqueueInspector);
-        auto operation_name = get_operation_name<mesh_device_operation_t>(operation_attributes);
-
-        std::vector<tt::tt_metal::TensorSpec> spec_copies;
-        if (tt::tt_metal::experimental::inspector::ShouldCaptureTensorSpecs()) {
-            size_t specs_count = ttsl::reflection::count_object_of_type<Tensor>(tensor_args);
-            spec_copies.reserve(specs_count);
-
-            ttsl::reflection::visit_object_of_type<Tensor>(
-                [&](const Tensor& t) { spec_copies.emplace_back(t.tensor_spec()); }, tensor_args);
+        std::optional<tt::tt_metal::experimental::host_timing::Scope> prep_scope;
+        if (tt::tt_metal::experimental::host_timing::g_enabled) {
+            prep_scope.emplace(tt::tt_metal::experimental::host_timing::Phase::InspectorPrep);
         }
+        const auto operation_name = get_operation_name<mesh_device_operation_t>(operation_attributes);
+
+        // The specs by pointer: the Inspector interns them (a spec it has seen is not copied again).
+        ttsl::SmallVector<const tt::tt_metal::TensorSpec*, 8> specs;
+        if (tt::tt_metal::experimental::inspector::ShouldCaptureTensorSpecs()) {
+            ttsl::reflection::visit_object_of_type<Tensor>(
+                [&](const Tensor& t) { specs.push_back(&t.tensor_spec()); }, tensor_args);
+        }
+        prep_scope.reset();
 
         std::optional<tt::tt_metal::distributed::MeshTraceId> trace_id;
         {
@@ -226,7 +229,11 @@ void enqueue_mesh_workload(
         }
         TT_HOST_TIMING_SCOPE(InspectorEmit);
         tt::tt_metal::experimental::inspector::EmitMeshWorkloadDebugEntry(
-            workload, runtime_id, operation_name, std::move(spec_copies), trace_id);
+            workload,
+            runtime_id,
+            operation_name,
+            ttsl::Span<const tt::tt_metal::TensorSpec* const>(specs.data(), specs.size()),
+            trace_id);
     }
 
     if (mesh_device_operation_utils::track_workload(workload, mesh_device)) {
@@ -430,7 +437,9 @@ ProgramCacheLookup look_up_program_cache(
     const typename mesh_device_operation_t::operation_attributes_t& operation_attributes,
     const typename mesh_device_operation_t::tensor_args_t& tensor_args,
     ttnn::MeshDevice* mesh_device) {
-    TT_HOST_TIMING_SCOPE(CacheLookup);
+    tt::tt_metal::experimental::host_timing::OpScope lookup_scope(
+        tt::tt_metal::experimental::host_timing::Phase::CacheLookup,
+        ttsl::get_type_name<typename mesh_device_operation_t::device_operation_t>());
     auto& program_cache = mesh_device->get_program_cache();
     ProgramCacheLookup lookup;
     if (!program_cache.is_enabled()) {
@@ -678,9 +687,10 @@ typename device_operation_t::tensor_return_value_t launch(
         detail::validate_input_tensors<device_operation_t>(operation_attributes, input_tensors);
     }
 
-    std::optional<tt::tt_metal::experimental::host_timing::Scope> outputs_scope;
+    std::optional<tt::tt_metal::experimental::host_timing::OpScope> outputs_scope;
     if (tt::tt_metal::experimental::host_timing::g_enabled) {
-        outputs_scope.emplace(tt::tt_metal::experimental::host_timing::Phase::CreateOutputs);
+        outputs_scope.emplace(
+            tt::tt_metal::experimental::host_timing::Phase::CreateOutputs, ttsl::get_type_name<device_operation_t>());
     }
     auto tensor_return_value = device_operation_t::create_output_tensors(operation_attributes, tensor_args);
     outputs_scope.reset();

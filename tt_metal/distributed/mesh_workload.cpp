@@ -284,10 +284,8 @@ std::shared_ptr<MeshBuffer> MeshWorkloadImpl::prepare_for_command_list(MeshComma
 }
 
 ProgramBinaryStatus MeshWorkloadImpl::get_program_binary_status(std::size_t mesh_id) const {
-    if (program_binary_status_.contains(mesh_id)) {
-        return program_binary_status_.at(mesh_id);
-    }
-    return ProgramBinaryStatus::NotSent;
+    const auto it = program_binary_status_.find(mesh_id);  // (one lookup: this runs on every enqueue)
+    return it != program_binary_status_.end() ? it->second : ProgramBinaryStatus::NotSent;
 }
 
 void MeshWorkloadImpl::set_program_binary_status(std::size_t mesh_id, ProgramBinaryStatus status) {

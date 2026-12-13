@@ -72,6 +72,11 @@ public:
 
     friend std::ostream& operator<<(std::ostream& os, const MemoryConfig& config);
 
+    // ttsl's hash of the attribute values (the same value), memoized in the shared impl.
+    std::size_t to_hash() const;
+    // ttsl's canonical encoding of the attribute values (the same bytes), memoized in the shared impl.
+    void append_canonical_attributes(std::string& out) const;
+
     // pre-condition: the MemoryConfig must not be in a moved-from state.
     MemoryConfigImpl& impl();
     const MemoryConfigImpl& impl() const;

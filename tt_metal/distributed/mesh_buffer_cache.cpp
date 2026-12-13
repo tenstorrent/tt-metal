@@ -16,31 +16,35 @@
 
 namespace tt::tt_metal::distributed {
 
-namespace {
-// Each slot keeps the buffer's original shared_ptr (its only owner) and hands out an aliasing one whose last
-// release gives the buffer back to the cache, or frees it when the cache is gone or full.
-struct Slot {
-    std::weak_ptr<MeshBufferCache> cache;
-    std::shared_ptr<MeshBuffer> buffer;
-    MeshBufferCache::Key key;
-};
-}  // namespace
 
 bool MeshBufferCache::usable() const {
-    return !closed_.load(std::memory_order_acquire) && !GraphTracker::instance().is_enabled() && GraphTracker::instance().get_hook() == nullptr &&
-           !trace_allocation_tracking_enabled() && !owner_.allocator_impl()->allocations_unsafe() &&
-           !owner_.mesh_command_queue().trace_id().has_value();
+    if (closed_.load(std::memory_order_acquire) || GraphTracker::instance().is_enabled() ||
+        GraphTracker::instance().get_hook() != nullptr || trace_allocation_tracking_enabled() ||
+        owner_.allocator_impl()->allocations_unsafe()) {
+        return false;
+    }
+    // No trace being captured on any command queue (queues by id: the calling thread's current queue costs a lookup
+    // through the context on every tensor).
+    for (uint8_t cq_id = 0; cq_id < owner_.num_hw_cqs(); ++cq_id) {
+        if (owner_.mesh_command_queue(cq_id).trace_id().has_value()) {
+            return false;
+        }
+    }
+    return true;
 }
 
 std::shared_ptr<MeshBuffer> MeshBufferCache::wrap(std::shared_ptr<MeshBuffer> buffer, const Key& key) {
-    auto* slot = new Slot{weak_from_this(), std::move(buffer), key};
-    MeshBuffer* raw = slot->buffer.get();
-    return std::shared_ptr<MeshBuffer>(raw, [slot](MeshBuffer*) {
-        if (auto cache = slot->cache.lock()) {
-            cache->give(slot->buffer, slot->key);
-        }
-        delete slot;  // frees the buffer unless give() took it
-    });
+    // The deleter, kept in the handed-out shared_ptr's control block (one allocation per hand-out), holds the buffer's
+    // original shared_ptr (its only owner): the last release of the handed-out one gives the buffer back to the
+    // cache, or frees it when the cache is gone or full.
+    MeshBuffer* raw = buffer.get();
+    return std::shared_ptr<MeshBuffer>(
+        raw, [cache = weak_from_this(), owner = std::move(buffer), key](MeshBuffer*) mutable {
+            if (auto c = cache.lock()) {
+                c->give(owner, key);
+            }
+            owner.reset();  // frees the buffer unless give() took it
+        });
 }
 
 std::shared_ptr<MeshBuffer> MeshBufferCache::take(const Key& key) {

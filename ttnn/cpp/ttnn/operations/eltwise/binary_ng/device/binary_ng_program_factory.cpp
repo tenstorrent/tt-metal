@@ -11,6 +11,7 @@
 #include "ttnn/operations/eltwise/unary/common/unary_op_utils.hpp"
 #include <tt-metalium/program_descriptors.hpp>
 #include <tt-metalium/experimental/program_descriptor_patching.hpp>
+#include <cstring>
 #include <tt-metalium/host_api.hpp>
 #include <tt-metalium/program.hpp>
 #include <tt-metalium/circular_buffer.hpp>
@@ -1577,11 +1578,12 @@ void BinaryNgDeviceOperation::ProgramFactory::override_runtime_arguments(
             "binary_ng runtime-arg override writes {} args into a slot of {}",
             args.size(),
             data.size());
+        uint32_t* out = data.data();  // in bounds (checked above): RuntimeArgsData's operator[] calls its check per arg
         for (uint32_t arg_idx = 0; arg_idx < static_cast<uint32_t>(args.size()); ++arg_idx) {
             const auto& slot = args[arg_idx];
-            data[arg_idx] = std::holds_alternative<tt::tt_metal::Buffer*>(slot)
-                                ? static_cast<uint32_t>(std::get<tt::tt_metal::Buffer*>(slot)->address())
-                                : std::get<uint32_t>(slot);
+            out[arg_idx] = std::holds_alternative<tt::tt_metal::Buffer*>(slot)
+                               ? static_cast<uint32_t>(std::get<tt::tt_metal::Buffer*>(slot)->address())
+                               : std::get<uint32_t>(slot);
         }
     };
 
@@ -1614,15 +1616,14 @@ void BinaryNgDeviceOperation::ProgramFactory::override_runtime_arguments(
                     "binary_ng runtime-arg override writes {} args into a slot of {}",
                     core_set.values.size(),
                     data.size());
-                for (uint32_t arg_idx = 0; arg_idx < static_cast<uint32_t>(core_set.values.size()); ++arg_idx) {
-                    data[arg_idx] = core_set.values[arg_idx];
-                }
+                std::memcpy(data.data(), core_set.values.data(), core_set.values.size() * sizeof(uint32_t));
             }
         }
         memo.current_id = entry.id;
         for (const auto& slot : entry.slots) {
-            core_args(*tables[slot.kernel], CoreCoord(slot.x, slot.y))[slot.index] =
-                static_cast<uint32_t>(role_buffers[slot.role]->address());
+            auto& data = core_args(*tables[slot.kernel], CoreCoord(slot.x, slot.y));
+            TT_FATAL(slot.index < data.size(), "binary_ng runtime-arg slot {} out of {}", slot.index, data.size());
+            data.data()[slot.index] = static_cast<uint32_t>(role_buffers[slot.role]->address());
         }
     } else {
         OverrideMemoEntry entry;

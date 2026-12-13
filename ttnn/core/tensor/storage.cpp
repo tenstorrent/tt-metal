@@ -39,6 +39,24 @@ std::vector<tt::tt_metal::distributed::MeshCoordinate> get_all_mesh_coordinates(
     return coordinates;
 }
 
+// Every coordinate of `device`'s mesh, shared: built once per mesh shape (per thread).
+std::shared_ptr<const std::vector<tt::tt_metal::distributed::MeshCoordinate>> shared_all_mesh_coordinates(
+    const tt::tt_metal::distributed::MeshDevice& device) {
+    thread_local std::optional<tt::tt_metal::distributed::MeshShape> cached_shape;
+    thread_local std::shared_ptr<const std::vector<tt::tt_metal::distributed::MeshCoordinate>> cached;
+    if (cached == nullptr || !cached_shape.has_value() || !(*cached_shape == device.shape())) {
+        cached = std::make_shared<const std::vector<tt::tt_metal::distributed::MeshCoordinate>>(
+            get_all_mesh_coordinates(device));
+        cached_shape = device.shape();
+    }
+    return cached;
+}
+
+std::shared_ptr<const std::vector<tt::tt_metal::distributed::MeshCoordinate>> share_coords(
+    std::vector<tt::tt_metal::distributed::MeshCoordinate> coords) {
+    return std::make_shared<const std::vector<tt::tt_metal::distributed::MeshCoordinate>>(std::move(coords));
+}
+
 void validate_mesh_coordinates(
     const std::vector<tt::tt_metal::distributed::MeshCoordinate>& coords,
     const tt::tt_metal::distributed::MeshDevice& device) {
@@ -135,14 +153,20 @@ DeviceStorage& DeviceStorage::operator=(DeviceStorage&& other) noexcept {
 
 DeviceStorage::DeviceStorage(MeshTensor mesh_tensor) :
     mesh_tensor_holder_(std::make_shared<MeshTensorHolder>(std::move(mesh_tensor))),
-    coords_(CMAKE_UNIQUE_NAMESPACE::get_all_mesh_coordinates(get_mesh_tensor().device())) {}
+    coords_(CMAKE_UNIQUE_NAMESPACE::shared_all_mesh_coordinates(get_mesh_tensor().device())) {}
 
 DeviceStorage::DeviceStorage(MeshTensor mesh_tensor_, std::vector<tt::tt_metal::distributed::MeshCoordinate> coords) :
-    DeviceStorage(std::make_shared<MeshTensorHolder>(std::move(mesh_tensor_)), std::move(coords), nullptr) {}
+    DeviceStorage(
+        std::make_shared<MeshTensorHolder>(std::move(mesh_tensor_)),
+        CMAKE_UNIQUE_NAMESPACE::share_coords(std::move(coords)),
+        nullptr) {}
 
 DeviceStorage::DeviceStorage(
     const DeviceStorage& other, std::vector<tt::tt_metal::distributed::MeshCoordinate> coords) :
-    DeviceStorage(other.mesh_tensor_holder_, std::move(coords), other.root_mesh_tensor_holder_) {}
+    DeviceStorage(
+        other.mesh_tensor_holder_,
+        CMAKE_UNIQUE_NAMESPACE::share_coords(std::move(coords)),
+        other.root_mesh_tensor_holder_) {}
 
 DeviceStorage::DeviceStorage(const DeviceStorage& owning_storage, MeshTensor reinterpreted_mesh_tensor) :
     DeviceStorage(
@@ -152,13 +176,13 @@ DeviceStorage::DeviceStorage(const DeviceStorage& owning_storage, MeshTensor rei
 
 DeviceStorage::DeviceStorage(
     std::shared_ptr<MeshTensorHolder> mesh_tensor_holder,
-    std::vector<tt::tt_metal::distributed::MeshCoordinate> coords,
+    std::shared_ptr<const Coords> coords,
     std::shared_ptr<MeshTensorHolder> root_mesh_tensor_holder) :
     mesh_tensor_holder_(std::move(mesh_tensor_holder)),
     coords_(std::move(coords)),
     root_mesh_tensor_holder_(std::move(root_mesh_tensor_holder)) {
-    if (is_allocated()) {
-        CMAKE_UNIQUE_NAMESPACE::validate_mesh_coordinates(coords_, get_mesh_tensor().device());
+    if (is_allocated() && coords_ != nullptr) {
+        CMAKE_UNIQUE_NAMESPACE::validate_mesh_coordinates(*coords_, get_mesh_tensor().device());
     }
 }
 
@@ -234,11 +258,16 @@ bool DeviceStorage::is_allocated() const { return mesh_tensor_holder_->is_alloca
 
 bool DeviceStorage::is_root_allocated() const { return get_root_mesh_tensor()->is_allocated(); }
 
-bool DeviceStorage::is_uniform_storage() const { return coords_.size() == get_mesh_tensor().device().num_devices(); }
+bool DeviceStorage::is_uniform_storage() const {
+    return get_coords().size() == get_mesh_tensor().device().num_devices();
+}
 
 std::span<const tt::tt_metal::distributed::MeshCoordinate> DeviceStorage::get_coords() const {
     TT_FATAL(is_allocated(), "DeviceStorage is not allocated");
-    return coords_;
+    if (coords_ == nullptr) {
+        return {};
+    }
+    return *coords_;
 }
 
 DeviceStorage DeviceStorage::combine_device_storages(

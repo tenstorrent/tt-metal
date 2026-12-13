@@ -9,6 +9,8 @@
 #include <tt-metalium/tensor/spec/memory_config/memory_config.hpp>
 #include <tt-metalium/tensor/tensor_types.hpp>
 
+#include "impl/tensor/spec/hash_memo.hpp"
+
 namespace tt::tt_metal {
 
 class MemoryConfigImpl {
@@ -46,6 +48,8 @@ public:
     bool per_core_allocation_ = false;
     // Experimental: access only via experimental::range_lockstep_allocation free functions.
     bool range_lockstep_allocation_ = false;
+    HashMemo hash_memo_;  // MemoryConfig::to_hash
+    CanonicalMemo canonical_memo_;  // MemoryConfig::append_canonical_attributes
 };
 
 }  // namespace tt::tt_metal

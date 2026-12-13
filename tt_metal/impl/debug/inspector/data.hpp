@@ -11,7 +11,9 @@
 #include <tt-umd/types/xy_pair.hpp>
 #include <atomic>
 #include <cstddef>
+#include <memory>
 #include <optional>
+#include <unordered_map>
 #include <unordered_set>
 #include <vector>
 
@@ -85,6 +87,10 @@ private:
     std::mutex trace_runtime_entries_mutex;
     std::unordered_map<tt::tt_metal::distributed::MeshTraceId, std::vector<inspector::MeshWorkloadRuntimeEntry>>
         trace_runtime_entries;
+    // The runtime entries' tensor specs, interned (inspector::InternedTensorSpec), keyed by the spec's hash. Taken
+    // after runtime_entries_mutex or trace_runtime_entries_mutex.
+    std::mutex interned_specs_mutex;
+    std::unordered_multimap<uint64_t, std::unique_ptr<inspector::InternedTensorSpec>> interned_specs;
     // store dispatch core info by virtual core
     std::unordered_map<tt_cxy_pair, inspector::CoreInfo> dispatch_core_info;
     // store dispatch_s core info by virtual core
