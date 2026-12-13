@@ -17,7 +17,7 @@
 // The handle (DeferredFront) is not a Tensor and has no RISC-side access to the data: no address, no views (row,
 // cols, tile, ...), no read_value. Those are refused at compile time: until an op or release() waited, the pages may
 // not be there. Only the ops that unpack their inputs from L1 take it, as any of their L1 inputs: add, sub, mul,
-// matmul, reduce (in and scaler; not the seeded form) and copy. The op waits for each deferred input on every thread
+// matmul, reduce (in and scaler; not the seeded form), copy and untilize. The op waits for each deferred input on every thread
 // (as wait_front does; the buffer acts on the threads that own its read side) after the unpack configure and before
 // the first unpack; a handle waited for once is not waited for again (an op on it later, or its release).
 //
@@ -33,7 +33,7 @@
 // a read of popped or stale pages (an op after the release), never a second pop (a second release).
 //
 // The handle's tensor is reachable only through a DeferredKey, which only the ops' deferred entries
-// (detail::EltwiseBinaryDeferred, MatmulDeferred, ReduceDeferred, CopyDeferred) can make: a kernel has no way to its
+// (detail::EltwiseBinaryDeferred, MatmulDeferred, ReduceDeferred, CopyDeferred, UntilizeDeferred) can make: a kernel has no way to its
 // address, detail:: included.
 //
 // The ops' part is compute_api/deferred_ops.h (device only); this file also compiles on the host (tests/host).
@@ -69,6 +69,7 @@ struct EltwiseBinaryDeferred;
 struct MatmulDeferred;
 struct ReduceDeferred;
 struct CopyDeferred;
+struct UntilizeDeferred;
 
 class DeferredKey;
 
@@ -105,6 +106,7 @@ private:
     friend struct MatmulDeferred;
     friend struct ReduceDeferred;
     friend struct CopyDeferred;
+    friend struct UntilizeDeferred;
     // makes the fresh key it hands to DeferredAccess::tensor (its own parameter cannot be passed on)
     template <const Spec& S, class Buffer>
     friend constexpr const Tensor<S>& operand_tensor(DeferredKey, const DeferredFront<S, Buffer>& h);
