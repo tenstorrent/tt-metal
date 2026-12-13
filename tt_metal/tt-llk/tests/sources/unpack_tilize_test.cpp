@@ -33,11 +33,10 @@ void run_kernel(RUNTIME_PARAMETERS params)
 #ifndef SPEED_OF_LIGHT
     const std::uint32_t BLOCK_CT_DIM = params.BLOCK_CT_DIM;
     const std::uint32_t BLOCK_RT_DIM = params.BLOCK_RT_DIM;
-    const std::uint32_t face_r_dim   = params.TEST_FACE_R_DIM;
     const Operand& buffer_A          = params.buffer_A;
-#else
-    constexpr std::uint32_t face_r_dim = TEST_FACE_R_DIM;
 #endif
+    // TEST_FACE_DIMS is a template parameter, so the inits fold face_r_dim at compile time.
+    constexpr std::uint32_t face_r_dim = TEST_FACE_R_DIM;
     LLK_ASSERT(BLOCK_RT_DIM * BLOCK_CT_DIM == TILE_CNT, "BLOCK_RT_DIM * BLOCK_CT_DIM must be equal to TILE_CNT");
 
     {
@@ -105,11 +104,7 @@ void run_kernel(RUNTIME_PARAMETERS params)
 #if defined(RUNTIME_FORMATS) && !defined(SPEED_OF_LIGHT)
     const FormatConfig& formats = params.formats;
 #endif
-#ifndef SPEED_OF_LIGHT
-    const std::uint32_t face_r_dim = params.TEST_FACE_R_DIM;
-#else
-    constexpr std::uint32_t face_r_dim = TEST_FACE_R_DIM;
-#endif
+    constexpr std::uint32_t face_r_dim      = TEST_FACE_R_DIM;
     const bool is_int_fpu_en                = false;
     const ckernel::TensorShape tensor_shape = ckernel::make_tensor_shape_from_legacy(face_r_dim, num_faces);
     LLK_ASSERT(
@@ -213,11 +208,10 @@ __attribute__((aligned(32))) void run_kernel(RUNTIME_PARAMETERS params)
 #ifndef SPEED_OF_LIGHT
     const Operand& buffer_Res                          = params.buffer_Res;
     [[maybe_unused]] const std::uint32_t perf_tile_cnt = params.BLOCK_RT_DIM * params.BLOCK_CT_DIM;
-    const std::uint32_t face_r_dim                     = params.TEST_FACE_R_DIM;
 #else
     [[maybe_unused]] static constexpr std::uint32_t perf_tile_cnt = TILE_CNT;
-    constexpr std::uint32_t face_r_dim                            = TEST_FACE_R_DIM;
 #endif
+    constexpr std::uint32_t face_r_dim = TEST_FACE_R_DIM;
     static constexpr bool UNTILIZE = false;
     LLK_ASSERT(
         NUM_BLOCKS > 0 && NUM_BLOCKS * NUM_TILES_IN_BLOCK >= TILE_CNT && (NUM_BLOCKS - 1) * NUM_TILES_IN_BLOCK < TILE_CNT,

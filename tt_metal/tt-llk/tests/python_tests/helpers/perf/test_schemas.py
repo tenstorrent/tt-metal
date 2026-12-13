@@ -2259,6 +2259,7 @@ PERF_TEST_SCHEMAS = {
             "tile_cnt",
             "unpack_to_dest",
         ],
+        "column_defaults": {"reinit_per_block": False},
         "aliases": {"formats.sfpu_math": "formats.sfpu_src"},
         "test_name_aliases": {"perf_unpack_tilize": "perf_unpack_tilize"},
     },

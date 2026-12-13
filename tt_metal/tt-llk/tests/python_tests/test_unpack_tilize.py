@@ -376,6 +376,8 @@ def unpack_tilize(
             NUM_BLOCKS(num_blocks),
             NUM_TILES_IN_BLOCK(num_tiles_in_block),
             UNPACK_TILIZE_REINIT_PER_BLOCK(reinit_per_block),
+            # A template, not a runtime: the kernel inits fold face_r_dim at compile time.
+            TEST_FACE_DIMS(face_r_dim=face_r_dim),
         ],
         "runtimes": [
             generate_input_dim(
@@ -383,7 +385,6 @@ def unpack_tilize(
                 input_dimensions,
                 tile_dimensions=tuple(layout_tile_dimensions),
             ),
-            TEST_FACE_DIMS(face_r_dim=face_r_dim),
             NUM_FACES_R_DIM(num_faces_r_dim, num_faces_r_dim),
             NUM_FACES_C_DIM(num_faces_c_dim, num_faces_c_dim),
         ],
