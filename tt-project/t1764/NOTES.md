@@ -89,3 +89,25 @@ on one prompt. 11-07 is only the v1.3 file's time on blx04. Brightness and flick
 - NEXT: read t1764look.log -> decide room (ask nothing; options: wait for room, free FastH3's own stale frames by the
   removal rule, or yyz2-d30u08 per the 08:00 update); write hiss1764.py and run it on the lane CPUs (detached, --cpu lock);
   RATE note due 08:42 PST.
+
+## 08:25 PST 12-13: state after compaction 7 (run 6980)
+- Orders since the last block: coordinator update 08:13 PST (owner's agent, message 5314, order o772): (1) fair detail
+  read (same contrast on both arms before the ratio; raw beside matched; frames 8, 24, 120; subject and still window;
+  on task 1757's 12 clips and on scene 2) -> note `ROWS adapter detail:`; (2) hiss read of v1.2 on today's tree from
+  the 12 clips and scene 2 -> `ROWS adapter hiss:`, band and method named; (3) no sparse-attention test of v1.3;
+  (4) both sent on thread 94062a9a6b1a3695 in the same turn; device jobs first; `RATE: adapter detail+hiss <time>`.
+- Rule: the fair-detail and hiss method line is appended to tt-project/t1757/RULE.txt (dated, before any read).
+- Hiss measure = ltx-server run 12852 audio_stats.py: power above 8 kHz / all power, whole-clip Hann FFT of the L+R mean.
+- Lane (look job 08:20 PST): 62 G free; 21.7 G of .yuv older than 3 h under t1712/out, t1700/out, t1693/out (tasks
+  1712, 1739, 1700, 1693 all done). send1764.sh now calls room1764.sh (lane side) when under 80 G, then reads df again.
+  After it runs: ledger entry for the removal (count and GB from the chain's cold log line ROOMFREED), undo "none".
+- Scripts: hiss1764.py, detail1764.py (lane venv: scipy, PIL, PyAV), reads-lane1764.sh hedgehog|owl (lane),
+  reads1764.sh (blx04 side, under ttp lock --cpu), room1764.sh, after1764.sh <chain rc file> (rd1764.sh all, copies
+  to /home/smarton/fasth3/data/adapter-v12-scene2 and /home/smarton/fasth3/private/adapter-v12/scene2, then reads owl).
+- Owl windows: subject 404,296,176,176 (face), still 600,8,384,112 (sign letters). first.py's windows on the owl
+  picture hold the car's rear windows (1150,300) and the shop's left edge (0,270): name them so in line A.
+- Detached jobs (run folder tt-project/state/runs/6980): t1764chain2 (device chain), t1764reads (hedgehog hiss and
+  detail), t1764after (reads of scene 2 behind the chain). 0 of 4 device jobs used at 08:25 PST.
+- Next: read t1764reads.log -> ROWS adapter hiss / detail notes + replies on the thread; ledger entry for the frames;
+  when t1764after ends: look at pairs and stills, FIRST and ROWS adapter scene2, line D through fasth3-score --list;
+  at the end remove the v1.2 fold (ledger 9953) and write result.json.

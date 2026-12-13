@@ -18,7 +18,8 @@ F=/home/smarton/fasth3/data/t1065/frames
 if [ $N = cold ]; then
   S=/home/smarton/fasth3/data/adapter-v12-scene2/stage/t1764; mkdir -p $S/frames || exit 3
   K=tt-project/t1764
-  cp $K/drive1764.py $S/drive1712.py && cp $K/job1764.sh $K/both1764.sh $K/cases1764.json $S/ \
+  cp $K/drive1764.py $S/drive1712.py && cp $K/job1764.sh $K/both1764.sh $K/cases1764.json $K/room1764.sh $K/rd1764.sh $K/hiss1764.py \
+    $K/detail1764.py $K/reads-lane1764.sh $S/ \
     && cp $F/c1-s42-first.png $S/frames/ow-first.png && cp $F/c1-s42-last.png $S/frames/ow-last.png || exit 3
   chmod 755 $S/*.sh
   nice -n 19 rsync -a -c --partial --timeout=120 --rsync-path="nice -n 19 ionice -c3 rsync" -e "ssh $SO" $S/ $BOX:$L/ \
@@ -28,6 +29,11 @@ if [ $N = cold ]; then
   if rsh test -e $FOLD/TP4_0_SP8_1_mesh4x8_bf16/cache_dict.json; then echo "FOLD-WHOLE: the v1.2 fold is there, no cold job sent"; exit 0; fi
   free=$(rsh "df -BG --output=avail $T | tail -1 | tr -dc 0-9")
   echo "send1764: free on the lane ${free:-?} G"
+  if [ "${free:-0}" -lt 80 ]; then  # room: old lossless frames of finished FastH3 tasks go (room1764.sh), then read again
+    rsh "$L/room1764.sh"
+    free=$(rsh "df -BG --output=avail $T | tail -1 | tr -dc 0-9")
+    echo "send1764: free on the lane after room1764.sh ${free:-?} G"
+  fi
   [ "${free:-0}" -ge 80 ] || { echo "ROOM: under 80 G free on the lane (${free:-?} G): the cold job is not started"; exit 3; }
   rsh "$L/job1764.sh flash t1764-cold 570 t1764v12cold-served $P1 $EB lightx2v"
 elif [ $N = ab ]; then

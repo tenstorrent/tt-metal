@@ -60,3 +60,18 @@ start picture only, seeds 42 and 43. Lengths: 10 s (243 frames; frames 2, 8, 24,
 per-arm words and the verdict words above hold per length, over the two seeds (an arm gains when both seeds gain).
 If the camera still moves in the clips, so that under 5 % of the pixels are still, the bright end is read on what
 is still, the share is given beside it, and the row is called weak.
+
+12-13 08:24 PST, task 1764, added before any detail read (order of message id 5314: detail read so a contrast gain cannot
+inflate it). Fair detail row, v1.2 against v1.3, at frames 8, 24 and 120, on a subject window and on a still
+background window: the detail measures of task 1321 (hair scale = mean square of Y - gauss 0.8; edge scale = mean
+square of gauss 0.8 - gauss 3.0; variance of the 4-neighbour Laplacian) are taken inside the window on the lossless
+frames and given as a ratio to the same window of the start picture, raw, and matched: the arm's window is first
+brought to the picture window's luma mean and standard deviation (a linear map of the luma; as the measures have no
+mean term, matched = raw / c^2, c = the window's standard deviation over the picture's, given beside it). v1.2 over
+v1.3 less 1 in percent is given raw and matched; what the matching removes was contrast. Windows (x, y, w, h at
+1344x768): hedgehog subject 256,464,176,176 (task 1321's fur window), still background 1150,300,192,192 (first.py's
+text window); owl scene subject 404,296,176,176 (the owl's face), still background 600,8,384,112 (the shop sign's
+letters). The whole frame less a 16 px border is given beside them as the link to task 1321's 19-32 %. Where the
+subject has moved out of its window at frame 120 the row says so. The hiss row: the sound's power above 8000 Hz over
+all power, one Hann-windowed FFT over the whole clip of the mean of the channels of the exported mp4's sound track at
+its own rate (the serving project's measure of 11-14, its run 12852 audio_stats.py, field hf_above8k_pct).
