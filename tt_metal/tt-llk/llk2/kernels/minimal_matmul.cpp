@@ -245,7 +245,7 @@ template <class T>
 inline __attribute__((always_inline)) auto activation_on_pack(const T& y)
 {
 #ifdef SFPU_OP_INIT_ACTIVATION
-    return llk::vec_gelu_tanh<llk::vec_modifiers {.form = llk::VecForm::Fast, .thread = llk::Thread::Pack}>(y);
+    return llk::vec_gelu_tanh<llk::vec_modifiers {.form = llk::VecForm::Polynomial, .thread = llk::Thread::Pack}>(y);
 #else
     return y;
 #endif
@@ -270,6 +270,10 @@ constexpr bool addcmul_one_pass = false;
 #endif
 
 constexpr std::uint32_t fp32_one = 0x3f800000u;
+// Which N blocks take the fused last K step (all by default; a run-time condition on the block's place).
+#ifndef LLK2_MM_FUSE_WHEN
+#define LLK2_MM_FUSE_WHEN(n_iter, n_blocks) true
+#endif
 
 } // namespace
 
@@ -318,7 +322,8 @@ void kernel_main()
 
             // Accumulation buffer: the whole block, pushed after the last K block.
             auto acc_block = llk::reserve_back<interm_spec>(dfb_intermediate);
-            constexpr std::uint32_t k_loop_blocks = fuse_last_k ? K_num_blocks - 1 : K_num_blocks;
+            const bool fuse_now               = fuse_last_k && LLK2_MM_FUSE_WHEN(n_block_iter, N_blocks_per_core);
+            const std::uint32_t k_loop_blocks = fuse_now ? K_num_blocks - 1 : K_num_blocks;
             for (std::uint32_t k_block = 0; k_block < k_loop_blocks; k_block++)
             {
                 auto a = llk::peek_front<in0_spec>(dfb_in0);
@@ -339,7 +344,7 @@ void kernel_main()
             llk::release(acc_block);
 
 #if !defined(FUSE_TERNARY)
-            if constexpr (fuse_last_k)
+            if (fuse_now)
             {
 #ifdef FUSE_BIAS
                 // The last K block with the epilogue, a tile row of chunk-wide sections at a time (the rows and the

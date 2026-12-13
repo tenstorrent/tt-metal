@@ -110,7 +110,7 @@ struct vec_function<VecFunction::GeluTanh>
     static void init()
     {
 #if LLK2_SFPU_THREAD
-        if constexpr (P.dest_fp32 && P.form != VecForm::Fast)
+        if constexpr (P.dest_fp32 && P.form == VecForm::Exact)
         {
             sfpi::vConstFloatPrgm0 = gelu_tanh_detail::two_log2e;
             sfpi::vConstFloatPrgm1 = gelu_tanh_detail::neg_ln2;
@@ -123,7 +123,34 @@ struct vec_function<VecFunction::GeluTanh>
     template <vec_params P, class Loop>
     __attribute__((always_inline)) static void face(const Loop loop)
     {
-        if constexpr (P.dest_fp32 && P.form == VecForm::Fast)
+        if constexpr (P.dest_fp32 && P.form == VecForm::Polynomial)
+        {
+            // Polynomial (spec experiment, B1 bound only): x tanh(u) is even in x and smooth in s = x^2, so for
+            // |x| <= 3.5 gelu = 0.5 x + s q(s) with q of degree 5 (least squares, halves folded in; max error
+            // 6.2e-4 vs the tanh form), and max(x, 0) beyond (error there < 6.2e-4 as well). No programmable
+            // constants; about half the SFPU instructions of the Fast form.
+            loop(
+                []() __attribute__((always_inline))
+                {
+                    const sfpi::vFloat x  = sfpi::dst_reg[0];
+                    const sfpi::vFloat x2 = x * x;
+                    const sfpi::vFloat s  = sfpi::min(x2, 12.25f);
+                    sfpi::vFloat q        = -8.354580245395482e-07f;
+                    q                     = q * s + 3.913359978469089e-05f;
+                    q                     = q * s + -0.0007774890400469303f;
+                    q                     = q * s + 0.008781657554209232f;
+                    q                     = q * s + -0.06487612426280975f;
+                    q                     = q * s + 0.398158460855484f;
+                    sfpi::vFloat out      = q * s + 0.5f * x;
+                    v_if (x2 > 12.25f)
+                    {
+                        out = sfpi::max(x, 0.0f);
+                    }
+                    v_endif;
+                    sfpi::dst_reg[0] = out;
+                });
+        }
+        else if constexpr (P.dest_fp32 && P.form == VecForm::Fast)
         {
             // Fast (spec experiment, B1 ops only): the 16-bit Dest kernel's function on FP32 Dest, x / (1 + e^-2u)
             // with e^-2u by the exponent ALU and a cubic, one Newton step on the reciprocal; no bf16 rounding here
