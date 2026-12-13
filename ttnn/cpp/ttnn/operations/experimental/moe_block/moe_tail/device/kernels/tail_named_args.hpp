@@ -15,8 +15,8 @@
 //     kInverseLatentDimBits, kNormEpsBits, kExchangeTiles, kRowBlocks, kMaxSteps
 //   latent engine, gather_port_staging_reader / gather_port_fabric_sender (gather_port_common.hpp): the gather port
 //     group, kRowBlocks and kDirectStart
-//   all-to-all, the workers: kWorkerColumns, kHasSharedExpert (not the writer), kRowBlocks and the block strides of
-//     the buffers the kernel addresses, kSkipPadding, kResidentOutput (reader and writer)
+//   all-to-all, the workers: kWorkerColumns, kHasSharedExpert (writer and compute), kRowBlocks and the block strides of
+//     the buffers the kernel addresses, kSkipPadding, kOutputSlots (worker writer and port reader)
 //   all-to-all, port_staging_reader / port_fabric_sender (port_common.hpp): the all-to-all port group, kRowBlocks (the
 //     sender also kOutputBlockStrideBytes), kSkipPadding
 //   the all-to-all's dataflow kernels also read the padded forward's names of moe_head_named_args
@@ -71,13 +71,15 @@ inline constexpr const char* kPollCb = "poll_cb";
 inline constexpr const char* kLandingCb = "landing_cb";
 
 // ---- the all-to-all (the workers; port_common.hpp, the ports) ----
-inline constexpr const char* kResidentOutput = "resident_output";
+inline constexpr const char* kOutputSlots = "output_slots";
+inline constexpr const char* kRecycleSlots = "recycle_slots";
+inline constexpr const char* kReadyWords = "ready_words";
+inline constexpr const char* kFixedRoutes = "fixed_routes";
 inline constexpr const char* kWorkerColumns = "worker_columns";
 inline constexpr const char* kHasSharedExpert = "has_shared_expert";  // 1: the workers add the shared expert
 inline constexpr const char* kPageBytes = "page_bytes";               // the ports' pages: bfloat16 tiles
 inline constexpr const char* kPagesPerRun = "pages_per_run";
 inline constexpr const char* kNumDramBanks = "num_dram_banks";
-inline constexpr const char* kRunsPerGroup = "runs_per_group";
 inline constexpr const char* kArrivalIncrementEvery = "arrival_increment_every";
 
 }  // namespace moe_tail_named_args

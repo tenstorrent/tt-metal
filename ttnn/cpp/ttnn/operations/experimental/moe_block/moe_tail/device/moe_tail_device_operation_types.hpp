@@ -76,7 +76,6 @@ struct MoETailInputs {
     Tensor ready{};  // NOLINT(readability-redundant-member-init): an explicit default constructor; the fence's ready
                      // word on every port core (the per-row-tile words are per-call CBs)
     std::optional<Tensor> arrival;  // all-to-all: the ports' arrival counters
-    std::optional<Tensor> staging;  // all-to-all: z [1, 1, S/N, H] TILE, DRAM (the blocks for other chips)
     std::optional<Tensor> output;   // preallocated output
     // A padded forward (moe_head's): one chunk's actual_start / actual_end, or the forward's metadata words
     std::optional<Tensor> actual_start;

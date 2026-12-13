@@ -23,41 +23,38 @@ weight folded in, laid out for the engine).
 
 One device operation (`ttnn::prim::moe_block_tail`), two program factories; one program for the whole mesh.
 
-**All-to-all** (`TailAllToAllFactory`, `device/kernels/all_to_all/`):
-- Worker cores handle up to eight tile columns of `H` each. `worker_input_reader` reads the combined rows.
-  The reader or writer fetches the shared expert when present. `worker_tilize_add_compute` tilizes and adds.
-  `worker_output_writer` writes the local block to the output and leaves remote blocks in L1 or DRAM staging.
-- port cores (one per direction and fabric link, next to the link's Ethernet core): `port_staging_reader` reads the
-  completed row from worker L1 or DRAM. `port_fabric_sender` sends it over the fabric (2D multi-hop) into
-  the destination chip's output, with an arrival count the destination waits for.
+**All-to-all** (`TailAllToAllFactory`, `device/kernels/all_to_all/`)
 
-For dense GLM-5.3 on a TP4 ring with two links per direction, the plan assigns six tile
-columns to each of 32 workers in row order, skipping the fabric ports. Each worker keeps
-up to 20 tile rows (240 KiB) in L1. If fewer than 32 cores are free, the plan uses 24 workers
-with eight columns each (up to 320 KiB). Dense and padded calls cache their layouts separately.
+All models using this factory send from worker L1. The input and final output live in DRAM.
+The workers read the combined rows on NoC 0 and the optional shared expert output on NoC 1.
+Compute tilizes each row and adds the shared contribution when present. A worker owns up to eight
+tile columns. It writes the local destination to the output and signals the ports for remote columns.
 
-The reader fetches the combined rows on NoC 0, keeping its 32 reads per tile row off the
-fabric sender's NoC. Workers issue the first row in one burst to start the fabric early.
-Later rows use two batches of 16 reads to reduce contention with incoming fabric writes.
-The reader gets the starting column, shape and delay directly from runtime arguments.
-The writer starts reading the shared-expert output on NoC 1 while loading its argument table.
+Each port reads a destination's tiles as soon as its workers finish. The port alternates two NoC
+transaction IDs to overlap reads and sends each packet with an inline fabric header. The packet layout
+follows the model's payload limit and the destination's DRAM bank layout. The sender tracks the
+ready handshake and the arrival count across all row blocks.
 
-With 32 workers, both inputs follow the same schedule for the first tile row. The first
-destination on each direction starts immediately. The direct neighbor sharing a link with
-the two-hop destination starts 2,100 cycles later, and local workers wait 4,200 cycles.
-These offsets reduce DRAM contention on the Blackhole Galaxy. The readiness counters
-enforce all dependencies regardless of timing.
+A worker holds up to 20 tile rows in L1 (at most 320 KiB). Larger calls reuse these slots.
+The writer holds a full window in the compute output buffer until each carrying port finishes
+its last read, clears the counters and signals the workers. Only then can compute overwrite the window.
 
-Each destination has its own counter in each row's 16-byte ready slot. A port can pull a
-destination's tiles from L1 when its workers finish. The two-hop destination goes first.
-Each link sends eight three-tile packets per destination per row, striped over four DRAM banks.
-The reader alternates two NoC transaction IDs. It publishes the first packet immediately
-and then reads the next packet while the previous one lands. The second destination starts
-one bank later in the link's bank order. During the ready handshake the sender expands
-one route per group of eight packets and copies that header into the other seven slots
-using local NoC reads. It releases slots after eight packets and overlaps
-connection teardown with the last arrivals. Calls with padding metadata, no shared expert,
-larger working sets or other packet layouts use the DRAM path.
+For packed or padded calls the workers and ports read the live rows from device metadata on every
+replay. They advance through the same compact sequence of live tile rows across block boundaries.
+A skipped tile consumes no L1 slot. The local workers zero the corresponding output and the sender
+still issues any required arrival increment. A partly live tile is processed in full.
+
+**GLM-5.3 on a TP4 ring**
+
+With two links per direction, each link sends eight three-tile packets per destination per row.
+The two-hop destination goes first. The second destination starts one bank later in the link's
+bank order. This pattern repeats every 16 packets, so the sender prepares two routes during the
+handshake and copies each header to its seven sibling slots. Other layouts set the route per packet.
+
+When 32 worker cores fit around the fabric ports the planner assigns six tile columns per worker.
+On dense forwards, workers start the first destination in each direction immediately. The direct
+neighbor sharing a link with the two-hop destination starts 2,100 cycles later. Local workers wait
+4,200 cycles. The counters enforce all dependencies independently of these timing offsets.
 
 **Latent engine** (`TailEngineFactory`, `device/kernels/latent_engine/`):
 - Pairs of workers each project one K half. The gather ports send latent rows into L1.
@@ -642,7 +639,7 @@ MOE_TAIL_MODEL=glm53 MOE_TAIL_RUNS=301 "$tests/run_subtorus_4x4_tests.sh" --expe
 ```
 
 The GLM cases use 2,560, 5,120, 7,680 and 10,240 tokens in 1, 1, 3 and 2 row blocks.
-Each compares the dense eager and traced results with the DRAM path using all-live metadata.
+Each compares the dense eager and traced results with a call using all-live metadata.
 For T tokens, a chip owns B = (T / 16) × 6,144 × 2 bytes. One quarter stays local and the
 other three travel 1, 1 and 2 hops. With balanced routes and four outgoing 25 GB/s links,
 the ideal fabric time is B / 100,000 µs when B is expressed in bytes. This excludes protocol
