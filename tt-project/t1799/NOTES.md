@@ -28,3 +28,18 @@ Next
 3. Step 4: one `ttp checks` run that spills to yyz2-d30u08 and passes; propose checks.test_run_max.
 4. Step 5: `ttp note --reply 33d8fb86dd9101e8 ...`.
 5. result.json in the run folder, with no_push.
+
+## State at 15:48 PST 12-13 (after the 4th compaction)
+- Step 1 done: the owner's words of 14:41 PST ("Make sure you're leveraging all available boxes effectively across all
+  tt-projects.") match the note in direction; "all five boxes for CPU work" and the tag are ttproject's reading.
+- Step 2 done: harness commit a28f2114 (pre-hook: tagged + on our CPU-only list -> no free row needed; refuses while a
+  FastH3 device job holds or waits on the box's lock, at load >= 0.75 x cores, on a lent row; yyz2-d30u08 on the list;
+  test in bin/tests/test_fasth3_checks_spill.py, 16 passed).
+- Step 3 plan checks (read-only, 15:44-15:47 PST): d30u08 lock free, no waiters; occupancy "free - may run"; ledger has
+  only Quad's entries; no /mnt/raid/smarton/fasth3-checks there yet; 20 T free. Stage on c31u02 is 3.8 GB.
+  c21u08: /mnt/raid 59 GB free at 15:47 PST (59 - 3.8 = 55.2 >= 50: the spec's condition allows a stage there).
+  d26u08: nothing (message id 5096's rule, strict reading; not on our list; the hook refuses it).
+- Next: tar pipe c31u02 -> blx04 -> d30u08 (nice 19, ionice idle, no cpu-only mark copied), detached with ttp detach;
+  then the mark, STAGE.txt, verify (IMPORT_OK), `fasth3-checks-spill-pre --record`, `fasth3-checks-seed-mirror`,
+  ledger entry (undo rm -rf the folder, expires 2026-12-20); then step 4 (a spilled `ttp checks`), step 5 (the reply
+  note to 33d8fb86dd9101e8), result.json in state/runs/7089.
