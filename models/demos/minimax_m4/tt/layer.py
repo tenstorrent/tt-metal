@@ -71,12 +71,14 @@ class M4PrefillLayer:
         ccl = CCLManager(mesh_device, num_links=num_links, topology=topology)
         if cfg.is_moe(layer):
             layer_cache = None if cache_path is None else f"{cache_path}/layer{layer}"
-            sd = moe_state_dict(weights, layer, cfg)
+            cache_only = False
             if os.environ.get("M4_WCACHE_CACHE_ONLY", "0") == "1" and layer_cache is not None:
                 from .expert_bank import wcache_layer_complete
 
-                if wcache_layer_complete(layer_cache):
-                    sd = {}  # M3 cache-only load: every tilized FFN weight from the wcache, no expert draws / bank
+                cache_only = wcache_layer_complete(layer_cache)
+            # Cache-only: M3's empty-state_dict load, every tilized FFN weight from the wcache (no router / shared /
+            # routed-expert draws, no bank). Otherwise the full state_dict (as_tensor still hits the cache if present).
+            sd = {} if cache_only else moe_state_dict(weights, layer, cfg)
             with _no_moe_hybrid():
                 self.ffn = MLP(
                     mesh_device,
