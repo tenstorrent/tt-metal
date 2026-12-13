@@ -151,36 +151,53 @@ Done:
   task 1712's job 706 on tree 2714361fe8e8).
 - Box hours: the chain added 4 rows for task 1741 (`/home/smarton/fasth3/data/box-hours/2026-12-13.tsv`): none to add.
 - Update of 03:40 PST (order 5224, audio-reference cuts): not for this task, acked, nothing changed for it.
-- Seconds a clip (whole call, 1-minute box load): Mystic one pass 8 Euler 16.26 / 16.36 / 16.35 (seeds 44, 42, 43; load
-  17, 14, 12); Mystic two passes 8+3 13.68 / 13.62 / 13.78 (load 9, 8, 7). ErosMax rows: each label's `results.jsonl`
-  (`call_s`, `load1`, stage marks). Pair b's job ran with the box's load at 113 at its end: say it beside its rows.
+- Seconds a clip (whole call; seeds 42 / 43 / 44): `python3 tt-project/t1741/secs1741.py` wrote
+  `/home/smarton/fasth3/data/t1741/measures/SECONDS.md` (per-step x steps + stages = whole call, residue 0.000 on
+  every row; `rest` 0.06 to 0.10 s).
+  - pair a (stream, first+last): one pass 4 as served 9.26 / 9.26 / 9.21, mean 9.24 (box load 11 to 13); 4 small + 2 full
+    9.13 / 9.14 / 9.12, mean 9.13 (load 8 to 9). Arm minus as served -0.11 s. Target 8.0 s: gap 1.13 s (arm), 1.24 s.
+  - pair b (start picture two passes 8+3): as served 14.72 / 14.73 / 14.82, mean 14.76 (load 71 / 108 / 15); with
+    REFINE_DENOISE=0.2 14.92 / 14.66 / 14.79, mean 14.79 (load 126 / 139 / 129). +0.03 s. Box load high: say it.
+  - pair c (Mystic start picture): one pass 8 Euler 16.36 / 16.35 / 16.26, mean 16.33 (load 12 to 17); two passes 8+3
+    13.62 / 13.78 / 13.68, mean 13.69 (load 7 to 9). -2.63 s.
 
 Decided:
 - The measures are made on the frames kind (RULE.txt lines 11-12: one x264 veryfast crf 17 encode of the job's lossless
-  frames; the tree's own mp4 is never measured). The frames (18 timed clips x 376,233,984 bytes) are on the box in
-  `/mnt/raid/smarton/fasth3-d30u08/t1741/out/<label>/frames/`.
-- `fin1741.sh` does the rest as one detached run: pack on the box under the exclusive lock (zstd, task 1712's way),
-  fetch under the shared lock in 240 s calls, unpack here (fasth3-cpu), `M1741_SRC=frames measure1741.sh` for the three
-  labels, `fasth3-score --list measures/vbench.all.list`, `measure1741.sh --foldD`.
-  Started 03:53 PST: `ttp detach fin1741`; log `/home/smarton/fasth3/data/t1741/fin/fin.log` (lines `[fin1741] ...`,
-  last line `FIN_END rc=<n>`), state `fin/<step>.done`, per-step output `fin/{pack,fetch,unpack,measure,score,fold}.out`.
-  rc file `tt-project/state/runs/6927/fin1741.rc`. A later run restarts it with the same `ttp detach` line (it skips
-  done steps); one step alone: `bash tt-project/t1741/fin1741.sh measure`.
+  frames; the tree's own mp4 is never measured). The frames (18 timed clips x 376,233,984 bytes, 243 frames) are on the
+  box in `/mnt/raid/smarton/fasth3-d30u08/t1741/out/<label>/frames/`; packed there (18 packs, 3246 MB, `fin/pack.done`).
+- The route from the box gave 294 to 409 KiB/s (shared with other tasks' copies): 3246 MB would take about 3 h. The box
+  has no ffmpeg, so no encode there. So (03:50 PST): the 9 as-served clips are not copied. They equal task 1712's by
+  bytes (frames_sha256 and latent_sha256 of the records, 9 of 9), task 1712's frames, encodes and VBench logs of them
+  are still in `/home/smarton/fasth3/data/t1712` (`outA/{em-b,em-a,mys}/frames`, `enc/`, `measures/vb-*.list`). The
+  finisher's new step `reuse` checks sha256 of each yuv on the box against task 1712's yuv here, then copies (reflink,
+  task 1712's files untouched) the frames, the encode (into `measures/<label>/frames/enc/`, so ruleA1712.sh does not
+  encode again) and the VBench log (into `measures/<label>/frames/vb/vb-as-s<seed>.log`). Only the 9 arm packs
+  (about 1.67 GB, about 80 min at that rate) are fetched, in 120 s calls under the shared lock.
+  The report must say: the as-served encodes and VBench rows are task 1712's files of the same frames (sha256 equal);
+  the arm encodes are made here from this task's lossless frames with the same ffmpeg line.
+- `fin1741.sh` steps: pack, reuse, fetch, unpack, measure (`M1741_SRC=frames measure1741.sh` for the three labels),
+  score (`fasth3-score --list measures/vbench.all.list`, then `measure1741.sh --foldD`).
+  First start 03:43:57 PST as `ttp detach fin1741` (stopped by me at 03:49 PST for the reuse plan); restarted 03:52:37
+  PST as `ttp detach fin1741b`: rc file `tt-project/state/runs/6927/fin1741b.rc`. Log
+  `/home/smarton/fasth3/data/t1741/fin/fin.log` (lines `[fin1741] ...`, last line `FIN_END rc=<n>`), state
+  `fin/<step>.done`, per-step output `fin/{pack,fetch,unpack,measure,score,fold}.out`, `fin/reuse.rows`.
+  A later run restarts it with a new detach name (`ttp detach fin1741c --idle-ok "..." -- bash
+  tt-project/t1741/fin1741.sh`; it skips done steps); one step alone: `bash tt-project/t1741/fin1741.sh measure`.
 - measure1741.sh's frames path has not run end to end before: if `fin/measure.out` shows a failure, fix measure1741.sh
   and rerun `fin1741.sh measure score`.
 
 Next step at the wake:
-1. `tail -n 5 /home/smarton/fasth3/data/t1741/fin/fin.log`. rc 75 at pack or fetch: the lane's lock was busy; restart the
-   detach. rc 75 at score: no scoring route; `retry_when` `tt-project/harness/bin/fasth3-score-bean up`, then
-   `fin1741.sh score`.
+1. `tail -n 5 /home/smarton/fasth3/data/t1741/fin/fin.log`. rc 75 at reuse or fetch: the lane's lock was busy; restart
+   the detach under a new name. rc 75 at score: no scoring route; `retry_when`
+   `tt-project/harness/bin/fasth3-score-bean up`, then `fin1741.sh score`.
 2. Read `/home/smarton/fasth3/data/t1741/measures/<label>/TABLE.md` for em-b1741, em-a1741, mys1741; judge each line per
    seed with `tt-project/t1712/RULE.txt` (line A from line 62 on: against Console's figure, `/home/smarton/fasth3/private/
    best-timings/TABLE.md` section 'Against TT Console LightX2V').
-3. Seconds table per pair from `results.jsonl` with the reconcile line; pairs are in
-   `/home/smarton/fasth3/private/eros-mystic-levers/pair-<label>-s<seed>.mp4`.
+3. Seconds: `measures/SECONDS.md` (done). Pairs: `/home/smarton/fasth3/private/eros-mystic-levers/pair-<label>-s<seed>.mp4`.
 4. One `ttp note` per pair starting 'ROWS eros-mystic levers:'; the hand-off with `message` (the chat answer), `cells`,
    `no_push`, the gap:, reconcile:, verdict:, background: lines; for pair b the two Console sentences (flicker level with
    or better than Console; REFINE_DENOISE=0.2 picked for flicker with no luma record, task 1360). No person watched.
-5. Check run 6919's outside-folder effects: `/home/smarton/fasth3/data/t1741` only; `ls -la '/home/smarton/.$f.new'` by
-   exact name; nothing of task 1712's under `/home/smarton/fasth3/data/t1712` changed.
-6. Ledger #9898: close it once the frames are here and the packs on the box are removed (or leave its 3 d expiry, say so).
+5. Run 6919's outside-folder effects: `/home/smarton/fasth3/data/t1741` only; `/home/smarton/.$f.new` does not exist
+   (checked by exact name in run 6927); under `/home/smarton/fasth3/data/t1712` this task only reads.
+6. Remove the packs on the box (`/mnt/raid/smarton/fasth3-d30u08/t1741/pack/`, under `ttp lock --cpu yyz2-d30u08`)
+   once the 9 arm frame files are here; ledger #9898: close it then (or leave its 3 d expiry, say so).

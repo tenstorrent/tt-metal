@@ -1,10 +1,14 @@
 #!/bin/bash
 # fin1741.sh [<step>...]    FastH3 task 1741: the mechanical rest after the device jobs, as one detached run.
 # Steps, in this order when none is named (a rerun skips what is done):
+#   reuse    the 9 as-served clips equal task 1712's by bytes (frames_sha256 of the records; checked again here with
+#            sha256 of the yuv on the lane against task 1712's yuv here): their frames, task 1712's one encode of them
+#            and its VBench log are copied from /home/smarton/fasth3/data/t1712 (reflink; nothing is changed there), so
+#            only the 9 arm packs cross the slow route. A clip that fails the check is fetched like an arm clip.
 #   pack     the 18 timed clips' lossless frames packed on the lane under its lock (zstd -3 -T4 at nice 19, no device:
 #            task 1712's way, tt-project/t1712/chain1712.sh). RULE.txt measures one encode of these frames, never the
 #            tree's own mp4.
-#   fetch    the packs copied here in calls of at most 240 s under the lane's shared lock (--partial: a later call goes on)
+#   fetch    the packs still needed copied here in calls of at most 120 s under the lane's shared lock (--partial: a later call goes on)
 #   unpack   into out/<label>/frames/<clip>.yuv (fasth3-cpu); a pack is deleted here once its frames have the full size
 #   measure  measure1741.sh for the three labels on the frames kind (lines A, B1, B2, B3, C, stills, pairs, TABLE.md)
 #   score    fasth3-score --list over the three labels' encodes (line D), then measure1741.sh --foldD
@@ -14,7 +18,9 @@ P=/home/smarton/fasth3/tt-metal/tt-project
 D=/home/smarton/fasth3/data/t1741
 BOX=yyz2-d30u08; T=/mnt/raid/smarton/fasth3-d30u08
 LABELS="em-b1741 em-a1741 mys1741"
-YUV_BYTES=376233984   # 241 frames of 1344x768 yuv420p
+AS="em-ex4fl-10-f4-eu em-ex4s-10-f8r3-2p mys-ex4s-10-f8-eu"; ARM="em-ex4fl-10-f4r2-2p em-ex4s-10-f8r3-2p-xrd02 mys-ex4s-10-f8r3-2p"
+SEEDS="42 43 44"; T12=/home/smarton/fasth3/data/t1712
+YUV_BYTES=376233984   # 243 frames of 1344x768 yuv420p
 SSH="ssh -o BatchMode=yes -o ConnectTimeout=15"; TTP=$P/harness/bin/ttp; CPU=$P/harness/bin/fasth3-cpu
 F=$D/fin; mkdir -p $F $D/pack
 say() { echo "[fin1741] $(TZ=America/Los_Angeles date '+%F %H:%M:%S PST') $*" | tee -a $F/fin.log; }
@@ -23,6 +29,37 @@ have_all_frames() {
   local l n=0 f
   for l in $LABELS; do for f in $D/out/$l/frames/*.yuv; do [ -e "$f" ] && [ "$(stat -c %s "$f")" = $YUV_BYTES ] && n=$((n + 1)); done; done
   [ $n = 18 ]
+}
+
+full() { [ -e "$1" ] && [ "$(stat -c %s "$1")" = $YUV_BYTES ]; }
+
+s_reuse() {
+  local c s n l y12 h12 hb rc k=0 e v w files=""
+  for c in $AS; do for s in $SEEDS; do files="$files $(label_of $c-s$s)/frames/$c-s$s.yuv"; done; done
+  $TTP lock --cpu --timeout 600 $BOX -- $SSH $BOX "cd $T/t1741/out && nice -n 19 ionice -c3 timeout 100 sha256sum $files" > $F/box.sha 2> $F/box.sha.err; rc=$?
+  [ $rc = 0 ] || { say "reuse: sha256 on the lane rc=$rc: $(tail -n 1 $F/box.sha.err | cut -c1-160)"; case $rc in 75|255) return 75 ;; esac; return 1; }
+  : > $F/reuse.rows
+  for c in $AS; do for s in $SEEDS; do
+    n=$c-s$s; l=$(label_of $n); y12=$(ls $T12/outA/*/frames/$n.yuv 2> /dev/null | head -n 1)
+    hb=$(awk -v f="$l/frames/$n.yuv" '$2 == f {print $1}' $F/box.sha)
+    [ -n "$y12" ] && [ -n "$hb" ] || { say "reuse: $n: no frames of task 1712 here or no sha256 from the lane: it is fetched"; continue; }
+    $CPU sha256sum $y12 > $F/h12.tmp 2>> $F/reuse.out; h12=$(grep -E '^[0-9a-f]{64} ' $F/h12.tmp | awk '{print $1}' | head -n 1)
+    [ "$h12" = "$hb" ] || { say "reuse: $n: frames differ from task 1712's (${h12:0:16} against ${hb:0:16}): it is fetched"; continue; }
+    w=$D/measures/$l/frames; mkdir -p $D/out/$l/frames $w/enc $w/vb
+    full $D/out/$l/frames/$n.yuv || { cp --reflink=auto $y12 $D/out/$l/frames/$n.yuv.tmp && mv $D/out/$l/frames/$n.yuv.tmp $D/out/$l/frames/$n.yuv; } || { say "reuse: copy of $n failed"; return 1; }
+    # task 1712's one encode of these frames (made after them), and its VBench log of that file (same three dimensions)
+    e=$T12/enc/$n.mp4; v=
+    if [ -s $e ] && [ $e -nt $y12 ]; then
+      [ -s $w/enc/$n.mp4 ] || { cp --reflink=auto $e $w/enc/$n.mp4.tmp && mv $w/enc/$n.mp4.tmp $w/enc/$n.mp4; }
+      if cmp -s $e $w/enc/$n.mp4; then
+        v=$(grep -h -F "$e " $T12/measures/vb-*.list 2> /dev/null | grep -F ' subject_consistency,background_consistency,imaging_quality ' | awk '{print $4}' | head -n 1)
+        if [ -n "$v" ] && grep -qs '^VB ' $v; then grep -qs '^VB ' $w/vb/vb-as-s$s.log || { { echo "# task 1712's VBench log of $e (the same file by bytes): $v"; cat $v; } > $w/vb/vb-as-s$s.log; }; else v=; fi
+      fi
+    fi
+    k=$((k + 1)); echo "$n yuv_sha256=$hb enc=$([ -s $w/enc/$n.mp4 ] && sha256sum $w/enc/$n.mp4 | cut -c1-16) vb=${v:-none}" >> $F/reuse.rows
+  done; done
+  say "reuse: $k of 9 as-served clips take task 1712's frames (sha256 of the yuv equal on the lane and here); $(grep -c 'vb=/' $F/reuse.rows) with its encode and VBench log"
+  return 0
 }
 
 s_pack() {
@@ -41,14 +78,19 @@ s_pack() {
 }
 
 s_fetch() {
-  local k rc=1 t0=$(date +%s) b
-  for k in $(seq 40); do
-    $TTP lock --cpu --timeout 600 $BOX -- nice -n 19 timeout 240 rsync -a --partial --timeout=120 \
-      --rsync-path="nice -n 19 ionice -c3 rsync" -e "$SSH" --include='*.yuv.zst' --exclude='*' $BOX:$T/t1741/pack/ $D/pack/ >> $F/fetch.out 2>&1; rc=$?
+  local k rc=1 t0=$(date +%s) b c s l
+  rm -f $D/pack/.*.yuv.zst.* 2> /dev/null
+  : > $F/need.list
+  for c in $AS $ARM; do for s in $SEEDS; do l=$(label_of $c-s$s); full $D/out/$l/frames/$c-s$s.yuv || echo $c-s$s.yuv.zst >> $F/need.list; done; done
+  say "fetch: $(wc -l < $F/need.list) pack(s) needed"
+  [ -s $F/need.list ] || return 0
+  for k in $(seq 150); do
+    $TTP lock --cpu --timeout 600 $BOX -- nice -n 19 timeout 120 rsync -a --partial --timeout=90 \
+      --rsync-path="nice -n 19 ionice -c3 rsync" -e "$SSH" --files-from=$F/need.list $BOX:$T/t1741/pack/ $D/pack/ >> $F/fetch.out 2>&1; rc=$?
     b=$(du -sm $D/pack | cut -f1)
     say "fetch call $k rc=$rc: $b MB here after $(( $(date +%s) - t0 )) s"
     [ $rc = 0 ] && return 0
-    [ $(( $(date +%s) - t0 )) -gt 6000 ] && break
+    [ $(( $(date +%s) - t0 )) -gt 10800 ] && break
   done
   case $rc in 75|255) return 75 ;; esac
   return 1
@@ -87,11 +129,11 @@ s_score() {
   return $rc
 }
 
-STEPS=${*:-pack fetch unpack measure score}
+STEPS=${*:-pack reuse fetch unpack measure score}
 for s in $STEPS; do
-  case $s in pack|fetch|unpack|measure|score) ;; *) echo "fin1741: step pack, fetch, unpack, measure or score"; exit 2 ;; esac
+  case $s in pack|reuse|fetch|unpack|measure|score) ;; *) echo "fin1741: step pack, reuse, fetch, unpack, measure or score"; exit 2 ;; esac
   [ -e $F/$s.done ] && { say "$s: done before"; continue; }
-  case $s in pack|fetch) have_all_frames && { say "$s: all 18 frame files are here already"; continue; } ;; esac
+  case $s in pack|reuse|fetch) have_all_frames && { say "$s: all 18 frame files are here already"; continue; } ;; esac
   say "$s: start"
   s_$s; rc=$?
   [ $rc = 0 ] || { say "FIN_END rc=$rc at step $s"; exit $rc; }
