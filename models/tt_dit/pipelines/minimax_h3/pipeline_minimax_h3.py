@@ -51,7 +51,7 @@ import time
 from collections.abc import Callable, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager, nullcontext
-from dataclasses import dataclass, field, fields
+from dataclasses import dataclass, field, fields, replace
 from fractions import Fraction
 from pathlib import Path
 from typing import NamedTuple
@@ -3116,6 +3116,22 @@ class MiniMaxH3Pipeline(PipelineAPIMixin):
 
         scheduler, audio_scheduler = self._build_schedulers(num_inference_steps)
 
+        # A low-res first stage the request's keys ask for runs when every reference is a soundtrack, which has no
+        # size, or an anchored picture, which the stage sees shrunk to its own size as a frame job's are.
+        lowres = (
+            LOWRES_STEPS_ENV in os.environ
+            and all(reference.kind == "audio" or reference.anchor for reference in prepared)
+            and self._lowres_stage(scheduler.num_inference_steps, num_latent_frames, latent_height, latent_width)
+        )
+        small = {}
+        if isinstance(lowres, tuple):
+            low_height, low_width = lowres[1] * ratio, lowres[2] * ratio
+            small = {
+                index: replace(reference, image=prepare_keyframe_image(reference.image, low_height, low_width, True))
+                for index, reference in enumerate(prepared)
+                if reference.anchor
+            }
+
         # 3. Reference VAE encode.
         has_visual = any(reference.kind != "audio" for reference in prepared)
         has_video = any(reference.kind == "video" for reference in prepared)
@@ -3128,8 +3144,9 @@ class MiniMaxH3Pipeline(PipelineAPIMixin):
             self.vae_ccl_manager.transient_ping_pong_buffers(),
             self._audio_ccl_transient(),
         ):
+            # One encode for the references and the low-res copies: the copies' rows come last.
             condition_rows, audio_condition_rows = encode_references(
-                prepared,
+                [*prepared, *small.values()],
                 encode_clip=None,
                 encode_video=(lambda pixels: vae.encode(pixels)) if has_video else None,
                 # Loaded only for a soundtrack whose rows are not kept.
@@ -3164,6 +3181,24 @@ class MiniMaxH3Pipeline(PipelineAPIMixin):
 
         # 5. Noise-augment the VISUAL condition rows to t = 0.999. The audio rows are left clean and
         # run at a literal t = 1.0 for every step -- see `references.py`.
+        lowres_condition_rows = None
+        if small:
+            canvas = sum(reference.num_video_rows for reference in prepared)
+            condition_rows, lowres_condition_rows = condition_rows[:canvas], condition_rows[canvas:]
+            # Under the low frequencies of the same conditioning noise: no further draw.
+            lowres_condition_rows = scheduler.scale_noise(
+                lowres_condition_rows,
+                MINIMAX_H3_KEYFRAME_NOISE_AUG,
+                lowres_noise_rows(
+                    condition_noise,
+                    len(small),
+                    latent_height,
+                    latent_width,
+                    self.vae_config.latent_channels,
+                    self.patch_size,
+                    *lowres[1:],
+                ),
+            )
         if condition_rows is not None:
             condition_rows = scheduler.scale_noise(condition_rows, MINIMAX_H3_KEYFRAME_NOISE_AUG, condition_noise)
 
@@ -3196,6 +3231,26 @@ class MiniMaxH3Pipeline(PipelineAPIMixin):
             (modality, block.shape[0])
             for block, modality in split_condition_blocks(prepared, condition_rows, audio_condition_rows)
         ]
+        reference_kinds = [reference.job_kind for reference in prepared]
+        lowres_job = None
+        if isinstance(lowres, tuple):
+            # The stage's own layout and block list: the soundtrack rows as they are, the pictures at its size.
+            lowres_references = [small.get(index, reference) for index, reference in enumerate(prepared)]
+            lowres_blocks = split_condition_blocks(lowres_references, lowres_condition_rows, audio_condition_rows)
+            lowres_job = (
+                build_ref2va_packed_sequence(
+                    text_token_tags,
+                    lowres_references,
+                    num_latent_frames,
+                    *lowres[1:],
+                    num_audio_latents,
+                    self.patch_size,
+                ),
+                {
+                    "condition_spec": [(modality, block.shape[0]) for block, modality in lowres_blocks],
+                    "reference_kinds": reference_kinds,
+                },
+            )
 
         return self._denoise_and_decode(
             layout=layout,
@@ -3211,9 +3266,11 @@ class MiniMaxH3Pipeline(PipelineAPIMixin):
             num_audio_latents=num_audio_latents,
             on_event=on_event,
             condition_spec=condition_spec,
-            reference_kinds=[reference.job_kind for reference in prepared],
+            reference_kinds=reference_kinds,
             on_video_frames=on_video_frames,
             on_audio=on_audio,
+            lowres_condition_rows=lowres_condition_rows,
+            lowres_job=lowres_job,
             sampler_noise=MiniMaxH3Scheduler.lcm_noise_generator(seed),
             seed=seed,
         )
@@ -3320,6 +3377,7 @@ class MiniMaxH3Pipeline(PipelineAPIMixin):
         step_cache_default: str = "",
         keyframe_anchors: Sequence[str] = (),
         lowres_condition_rows: torch.Tensor | None = None,
+        lowres_job: tuple[MiniMaxH3PackedSequence, dict] | None = None,
         sampler_noise: torch.Generator | None = None,
         seed: int = 0,
         start_picture: Image.Image | None = None,
@@ -3329,6 +3387,8 @@ class MiniMaxH3Pipeline(PipelineAPIMixin):
 
         Only `ref2va` passes `condition_spec` and `reference_kinds`, and only an image job its `keyframe_anchors`
         (and, for a low-res first stage it asked for, its `lowres_condition_rows`: the frames at that size).
+        A `ref2va` request whose references such a stage can carry passes its `lowres_job` too: the stage's layout
+        and the `condition_spec` and `reference_kinds` of its forwards.
         `sampler_noise` is the request's generator for the noise an LCM step draws (ComfyUI seeds its own with
         the seed plus one), apart from the one the starting latents came off. `seed` is the request's, for the
         noise of a refine pass (`MINIMAX_H3_REFINE_STEPS`). `start_picture` is an image job's first keyframe on the
@@ -3352,6 +3412,7 @@ class MiniMaxH3Pipeline(PipelineAPIMixin):
                 latent_height,
                 latent_width,
                 lowres_condition_rows,
+                lowres_job,
             )
             if refine is not None and (self._warming or isinstance(first_pass, str)):
                 # Warm-up runs no refine pass: its forwards are a job's dense ones. Nor does a request whose first
@@ -3380,6 +3441,7 @@ class MiniMaxH3Pipeline(PipelineAPIMixin):
                 sampler_noise,
                 keyframe_anchors,
                 lowres_condition_rows,
+                lowres_job,
                 stage=first_pass,
             )
             video_rows, audio_rows = self._denoise(
@@ -4536,11 +4598,15 @@ class MiniMaxH3Pipeline(PipelineAPIMixin):
         latent_height: int,
         latent_width: int,
         lowres_condition_rows: torch.Tensor | None,
+        lowres_job: tuple[MiniMaxH3PackedSequence, dict] | None = None,
     ) -> tuple[int, int, int] | str | None:
         """`_lowres_stage` for this request's rows: a stage does not run on condition rows that have no low-res form
-        (`ref2va`, a frame job that did not ask for the stage itself), and that is its reason then."""
+        (a `ref2va` request with no `lowres_job`, a frame job that did not ask for the stage itself), and that is
+        its reason then."""
         stage = self._lowres_stage(total, num_latent_frames, latent_height, latent_width)
-        no_form = layout.num_condition_audio_rows or (layout.num_condition_video_rows and lowres_condition_rows is None)
+        no_form = lowres_job is None and (
+            layout.num_condition_audio_rows or (layout.num_condition_video_rows and lowres_condition_rows is None)
+        )
         return "its reference rows have no low-res form" if isinstance(stage, tuple) and no_form else stage
 
     @staticmethod
@@ -4566,6 +4632,7 @@ class MiniMaxH3Pipeline(PipelineAPIMixin):
         sampler_noise: torch.Generator | None = None,
         keyframe_anchors: Sequence[str] = (),
         lowres_condition_rows: torch.Tensor | None = None,
+        lowres_job: tuple[MiniMaxH3PackedSequence, dict] | None = None,
         *,
         stage: tuple[int, int, int] | str | None,
     ) -> tuple[torch.Tensor, torch.Tensor, MiniMaxH3Scheduler, MiniMaxH3Scheduler]:
@@ -4575,9 +4642,11 @@ class MiniMaxH3Pipeline(PipelineAPIMixin):
         The video's last low-res step lands on its clean estimate, which is upscaled and re-noised to the sigma of
         the next step; the audio rows keep stepping through their own schedule, whatever the video's resolution.
         A start or last frame job runs the stage on its `lowres_condition_rows`, the frames encoded at the low
-        size, and gets its full-resolution condition rows back untouched. Any other request with condition rows
-        (`ref2va`, a frame job that did not ask for the stage itself) is returned as it came, with the log line
-        of a stage that does not run.
+        size, and gets its full-resolution condition rows back untouched. A `ref2va` request runs it on its
+        `lowres_job`, the stage's layout and the block list of its forwards: its soundtrack rows have no size and
+        ride through as they are. Any other request with condition rows (`ref2va` with a free picture or a video,
+        a frame job that did not ask for the stage itself) is returned as it came, with the log line of a stage
+        that does not run.
         """
         if isinstance(stage, str):
             self._log(self._no_lowres(num_latent_frames, latent_height, latent_width, stage))
@@ -4595,14 +4664,20 @@ class MiniMaxH3Pipeline(PipelineAPIMixin):
             patch_size,
             *lowres_size,
         )
-        lowres_layout = build_packed_sequence(
-            layout.token_tags[layout.text_indices],
-            num_latent_frames,
-            *lowres_size,
-            num_audio_latents,
-            patch_size,
-            keyframe_anchors,
-        )
+        if lowres_job is None:
+            lowres_layout, job = (
+                build_packed_sequence(
+                    layout.token_tags[layout.text_indices],
+                    num_latent_frames,
+                    *lowres_size,
+                    num_audio_latents,
+                    patch_size,
+                    keyframe_anchors,
+                ),
+                {},
+            )
+        else:
+            lowres_layout, job = lowres_job
         lowres_rows = lowres_noise_rows(video_rows[num_cond:], *video_shape)
         if num_cond:
             assert lowres_condition_rows.shape[0] == lowres_layout.num_condition_video_rows, (
@@ -4629,6 +4704,7 @@ class MiniMaxH3Pipeline(PipelineAPIMixin):
             num_latent_frames=num_latent_frames,
             keyframe_anchors=keyframe_anchors,
             sampler_noise=sampler_noise,
+            **job,
         )
         if pdd is not None:
             self._pdd_active = ({modality: nodes[steps:] for modality, nodes in indices.items()}, weights)
