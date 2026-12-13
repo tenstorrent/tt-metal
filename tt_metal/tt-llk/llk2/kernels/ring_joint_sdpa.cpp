@@ -33,6 +33,9 @@
 #include "cpp/ttnn/operations/transformer/sdpa/device/kernels/dataflow/fused_op_indexer.hpp"
 #include "cpp/ttnn/operations/transformer/sdpa/device/kernels/ring_joint_derived_slots.hpp"
 #include "tt_metal/tt-llk/llk2/kernels/kernel_args.h"
+#if defined(LLK2_SDPA_QZONES)
+#include "api/debug/kernel_profiler.hpp" // measurement only (the factory's LLK2_SDPA_DEFINES)
+#endif
 
 namespace sdpa_cfg
 {
@@ -231,6 +234,9 @@ void kernel_main()
             };
             if (live > 0)
             {
+#if defined(LLK2_SDPA_QZONES)
+                DeviceZoneScopedN("QC"); // measurement only: a zone per Q chunk and iteration
+#endif
                 sdpa3::q_chunk(bufs, live, chunk_at, scaler, col_identity);
             }
             kv_chunks_in_iter += live;
