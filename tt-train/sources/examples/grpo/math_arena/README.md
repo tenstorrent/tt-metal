@@ -16,6 +16,11 @@ evaluated on the host and returned as a tool message, until the model writes `<a
 Sampling defaults to the model card's eval settings (temperature 1.0, top-k 32; Qwen's recommended
 settings for Qwen3-1.7B). The page can switch all models to greedy and turn Qwen3 thinking off.
 
+The GSM8K and gsm-hard buttons insert a random problem from the card's test sets
+([`MU-NLPC/Calc-gsm8k`](https://huggingface.co/datasets/MU-NLPC/Calc-gsm8k) test and
+[`reasoning-machines/gsm-hard`](https://huggingface.co/datasets/reasoning-machines/gsm-hard)) and show its
+answer. Each answer badge is then green (correct) or red (wrong). For a typed or edited question the badge is grey.
+
 ## Hardware configs
 
 Inference uses tt-transformers (`models/ttt_compat`), batch 1 per model.
@@ -37,7 +42,7 @@ yaml. `precision` picks the tt-transformers preset: `accuracy`, `performance`, o
 From a tt-metal build with its Python env active:
 
 ```bash
-pip install fastapi uvicorn
+pip install fastapi uvicorn datasets
 cd tt-train/sources/examples/grpo/math_arena
 python server.py --config configs/p150.yaml   # or configs/quietbox.yaml, configs/2x_p150_unconnected.yaml
 ```
@@ -51,9 +56,8 @@ card's eval), `--calc-max-turns` (16), `--chat-max-tokens` (6144, for Qwen3 thin
 
 ## How it works
 
-- `server.py`: FastAPI. Serves `index.html` and `POST /api/solve`, which streams Server-Sent Events
-  (`delta`, `tool`, `turn`, `done` per model). It sends each question to every engine and merges their
-  streams. One question runs at a time; closing the page cancels it.
+- `server.py`: FastAPI. It sends each question to every engine and merges their streams. One question
+  runs at a time; closing the page cancels it.
 - `engine.py`: each engine process owns its mesh. Each model is a single-model `Generator` on its device.
   A model's answer is a Python generator that asks for a prefill or one decode step and gets logits
   back, so the tool loop is ordinary code. Each step, the engine issues a traced decode for every active
@@ -61,3 +65,12 @@ card's eval), `--calc-max-turns` (16), `--chat-max-tokens` (6144, for Qwen3 thin
   token at a time.
 - `TT_CACHE_PATH` has no model name in it, so the engine gives each model its own cache directory.
   Otherwise every model loads the first model's converted weights.
+
+## API
+
+- `GET /api/models`: the engine state (`ready` when all models are loaded), the devices, and the models.
+- `GET /api/problem?set=gsm8k|gsm-hard`: a random test problem, `{"set", "index", "question", "answer"}`.
+- `POST /api/solve` with `{"question": str, "greedy": bool, "thinking": bool}`: Server-Sent Events, one
+  `{"model", "kind", "data"}` per line. `kind` is `delta` (new text), `tool` (`{"expression", "result"}`),
+  `turn`, `error` or `done` (`{"tokens", "seconds", "tok_per_s", "stop"}`). A `{"kind": "queued"}` line
+  comes first when another question runs.

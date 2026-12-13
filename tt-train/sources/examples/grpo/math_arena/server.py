@@ -16,7 +16,9 @@ then open http://<host>:8000.
 import argparse
 import asyncio
 import json
+import functools
 import multiprocessing as mp
+import random
 import threading
 import uuid
 from pathlib import Path
@@ -24,6 +26,21 @@ from pathlib import Path
 import yaml
 
 HERE = Path(__file__).resolve().parent
+
+# (HF dataset, split, question column, answer column). gsm-hard has only a train split.
+PROBLEM_SETS = {
+    "gsm8k": ("MU-NLPC/Calc-gsm8k", "test", "question", "result"),
+    "gsm-hard": ("reasoning-machines/gsm-hard", "train", "input", "target"),
+}
+
+
+@functools.lru_cache(maxsize=None)
+def _problem_set(name):
+    from datasets import load_dataset
+
+    repo, split, question, answer = PROBLEM_SETS[name]
+    ds = load_dataset(repo, split=split)
+    return [(row[question], str(row[answer])) for row in ds]
 
 
 def load_config(args):
@@ -53,7 +70,7 @@ def load_config(args):
 
 
 def create_app(models, engines):
-    from fastapi import FastAPI, Request
+    from fastapi import FastAPI, Query, Request
     from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
 
     from engine import engine_main
@@ -90,6 +107,19 @@ def create_app(models, engines):
                 loop.call_soon_threadsafe(q.put_nowait, (mid, kind, data))
 
     threading.Thread(target=pump, daemon=True).start()
+
+    @app.get("/api/problem")
+    def api_problem(name: str = Query("gsm8k", alias="set")):
+        """A random problem from one of PROBLEM_SETS, with its answer."""
+        if name not in PROBLEM_SETS:
+            return JSONResponse({"error": f"unknown set {name!r}, one of {list(PROBLEM_SETS)}"}, status_code=400)
+        try:
+            problems = _problem_set(name)
+        except Exception as exc:
+            return JSONResponse({"error": f"could not load {name}: {exc}"}, status_code=500)
+        index = random.randrange(len(problems))
+        question, answer = problems[index]
+        return JSONResponse({"set": name, "index": index, "question": question, "answer": answer})
 
     @app.get("/")
     def index():

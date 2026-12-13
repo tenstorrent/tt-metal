@@ -8,13 +8,15 @@
 :root {
   --bg: #f6f6f3; --panel: #ffffff; --ink: #1d1d1b; --muted: #6b6b66; --line: #e3e2dc;
   --think: #8a8a83; --accent: #3b5bdb; --tool-bg: #eef2ff; --tool-ink: #2f44a8;
-  --ok-bg: #e6f4ea; --ok-ink: #1e6b34; --warn-bg: #fdf0e1; --warn-ink: #9a5a12; --user: #1d1d1b; --user-ink: #fff;
+  --ok-bg: #e6f4ea; --ok-ink: #1e6b34; --bad-bg: #fbe9e7; --bad-ink: #b3261e; --unknown-bg: #ecebe7; --unknown-ink: #55554f;
+  --user: #1d1d1b; --user-ink: #fff;
 }
 @media (prefers-color-scheme: dark) {
   :root:not([data-theme="light"]) {
     --bg: #161615; --panel: #1f1f1d; --ink: #ecebe6; --muted: #9d9c95; --line: #33332f;
     --think: #85847d; --accent: #8ea4ff; --tool-bg: #232a45; --tool-ink: #b4c2ff;
-    --ok-bg: #173523; --ok-ink: #8fd8a6; --warn-bg: #3a2a14; --warn-ink: #f0bf7a; --user: #ecebe6; --user-ink: #161615;
+    --ok-bg: #173523; --ok-ink: #8fd8a6; --bad-bg: #3d1916; --bad-ink: #f4a49c; --unknown-bg: #2c2c29; --unknown-ink: #b9b8b1;
+    --user: #ecebe6; --user-ink: #161615;
   }
 }
 * { box-sizing: border-box; }
@@ -37,8 +39,15 @@ header .sub { color: var(--muted); font-size: 13px; }
 .card-head .tag { color: var(--muted); font-size: 12px; }
 .card-head .row { display: flex; justify-content: space-between; align-items: center; gap: 8px; }
 .answer { font-variant-numeric: tabular-nums; font-weight: 700; padding: 2px 10px; border-radius: 999px; font-size: 14px; white-space: nowrap; }
-.answer.ok { background: var(--ok-bg); color: var(--ok-ink); }
-.answer.none { background: var(--warn-bg); color: var(--warn-ink); font-weight: 500; font-size: 12px; }
+.answer.right { background: var(--ok-bg); color: var(--ok-ink); }
+.answer.wrong { background: var(--bad-bg); color: var(--bad-ink); }
+.answer.unknown { background: var(--unknown-bg); color: var(--unknown-ink); }
+.answer.empty { font-weight: 500; font-size: 12px; }
+.gold { text-align: right; color: var(--muted); font-size: 12px; margin: -6px 0 12px; }
+.gold b { color: var(--ink); font-variant-numeric: tabular-nums; }
+#picked { color: var(--muted); font-size: 12.5px; margin-top: 6px; min-height: 1em; }
+#picked b { color: var(--ink); font-variant-numeric: tabular-nums; }
+.expected { color: var(--muted); font-size: 12px; margin-right: 6px; white-space: nowrap; }
 .body { padding: 10px 12px; overflow-y: auto; max-height: 460px; white-space: pre-wrap; word-wrap: break-word; font-size: 13px; flex: 1; }
 .think { color: var(--think); font-style: italic; }
 .think::before { content: "thinking · "; font-style: normal; font-size: 11px; text-transform: uppercase; letter-spacing: .04em; }
@@ -79,12 +88,13 @@ button:disabled { opacity: .5; cursor: default; }
       <textarea id="q" rows="1" placeholder="e.g. A baker makes 24 muffins per tray and bakes 7 trays. She sells 150. How many are left?"></textarea>
       <button id="send" type="submit">Ask</button>
     </form>
+    <div id="picked"></div>
     <div class="opts">
       <label><input type="checkbox" id="greedy"> Greedy decoding (default: each model's eval sampling)</label>
       <label><input type="checkbox" id="thinking" checked> Qwen3-1.7B thinking</label>
-      <span>Try:</span>
-      <button type="button" class="chip" data-q="Janet’s ducks lay 16 eggs per day. She eats three for breakfast every morning and bakes muffins for her friends every day with four. She sells the remainder at the farmers' market daily for $2 per fresh duck egg. How much in dollars does she make every day at the farmers' market?">GSM8K</button>
-      <button type="button" class="chip" data-q="John rents his car out 10 times a month for 3 hours each time. He gets paid $9631143 an hour. If his car payment is $500, how much profit does he make on his car?">gsm-hard</button>
+      <span>Random test problem:</span>
+      <button type="button" class="chip" data-set="gsm8k">GSM8K</button>
+      <button type="button" class="chip" data-set="gsm-hard">gsm-hard</button>
       <span id="status"></span>
     </div>
   </div>
@@ -143,11 +153,29 @@ function extractAnswer(m, raw) {
   return null;
 }
 
-function newExchange(question) {
+function toNumber(s) {
+  if (s === null || s === undefined) return null;
+  s = String(s).replace(/\\text\{[^}]*\}|\\!|\\,|[$,\s]/g, "").replace(/\\d?frac\{([^{}]+)\}\{([^{}]+)\}/g, "$1/$2");
+  const nums = [...s.matchAll(/(?<![\d.])(-?\d+(?:\.\d+)?(?:e[+-]?\d+)?)(?:\/(-?\d+(?:\.\d+)?))?/gi)];
+  if (!nums.length) return null;
+  const [, n, d] = nums[nums.length - 1];
+  return d === undefined ? parseFloat(n) : parseFloat(n) / parseFloat(d);
+}
+// gsm-hard golds are floats with rounding noise (14053029.666666666): match to the cent, or to 1e-9 relative
+function isCorrect(answer, gold) {
+  const a = toNumber(answer), g = toNumber(gold);
+  if (a === null || g === null) return false;
+  return Math.abs(a - g) <= Math.max(0.005, 1e-9 * Math.abs(g));
+}
+const SET_NAMES = {"gsm8k": "GSM8K test", "gsm-hard": "gsm-hard"};
+
+function newExchange(question, gold) {
   $("#empty")?.remove();
   const ex = document.createElement("div");
   ex.className = "exchange";
-  ex.innerHTML = `<div class="question">${esc(question)}</div><div class="grid"></div>`;
+  ex.innerHTML = `<div class="question">${esc(question)}</div>` + (gold
+    ? `<div class="gold">${SET_NAMES[gold.set]} #${gold.index} · correct answer <b>${esc(gold.answer)}</b></div>`
+    : "") + `<div class="grid"></div>`;
   const cards = {}, multiChip = new Set(MODELS.map(m => m.device)).size > 1;
   for (const m of MODELS) {
     const c = document.createElement("div");
@@ -156,7 +184,7 @@ function newExchange(question) {
       <div class="tag">${esc(m.tag)} · GSM8K pass@1 ${m.pass1[0]}%${multiChip ? ` · chip ${m.device}` : ""}</div></div>
       <div class="body cursor"></div><div class="card-foot"><span class="stat">waiting…</span><span class="turns"></span></div>`;
     $(".grid", ex).appendChild(c);
-    cards[m.id] = {el: c, turns: [""], tools: [], raw: "", done: false, t0: performance.now(), dirty: false};
+    cards[m.id] = {el: c, turns: [""], tools: [], raw: "", done: false, t0: performance.now(), dirty: false, gold};
   }
   log.appendChild(ex);
   log.scrollTop = log.scrollHeight;
@@ -192,16 +220,19 @@ function finish(card, m, d) {
   $(".body", card.el).classList.remove("cursor");
   const ans = extractAnswer(m, card.raw);
   const ansEl = $(".ans", card.el);
-  ansEl.innerHTML = ans !== null ? `<span class="answer ok">${esc(ans)}</span>`
-    : `<span class="answer none">${d.stop === "cancelled" ? "stopped" : "no answer"}</span>`;
+  const unjudged = !card.gold || d.stop === "cancelled" || d.stop === "error";
+  const verdict = unjudged ? "unknown" : ans !== null && isCorrect(ans, card.gold.answer) ? "right" : "wrong";
+  const expected = verdict === "wrong" ? `<span class="expected">correct: ${esc(card.gold.answer)}</span>` : "";
+  ansEl.innerHTML = expected + (ans !== null ? `<span class="answer ${verdict}">${esc(ans)}</span>`
+    : `<span class="answer empty ${verdict}">${d.stop === "cancelled" ? "stopped" : "no answer"}</span>`);
   const stop = {length: " · hit token limit", max_turns: " · hit turn limit", cancelled: " · stopped", error: " · error"}[d.stop] || "";
   $(".stat", card.el).textContent = d.tokens !== undefined
     ? `${d.tokens} tokens · ${d.seconds}s${d.tok_per_s ? ` · ${d.tok_per_s} tok/s` : ""}${stop}` : stop.slice(3);
 }
 
-async function ask(question) {
+async function ask(question, gold) {
   if (!MODELS.length) await loadModels();
-  const cards = newExchange(question);
+  const cards = newExchange(question, gold);
   controller = new AbortController();
   sendBtn.textContent = "Stop"; sendBtn.classList.add("stop");
   try {
@@ -244,13 +275,35 @@ form.addEventListener("submit", e => {
   if (controller) { controller.abort(); return; }
   const q = qEl.value.trim();
   if (!q) return;
-  qEl.value = ""; autosize();
-  ask(q);
+  const gold = picked && q === picked.question.trim() ? picked : null;
+  picked = null;
+  qEl.value = ""; autosize(); showPicked();
+  ask(q, gold);
 });
 qEl.addEventListener("keydown", e => { if (e.key === "Enter" && !e.shiftKey) { e.preventDefault(); form.requestSubmit(); } });
 const autosize = () => { qEl.style.height = "auto"; qEl.style.height = Math.min(qEl.scrollHeight, 200) + "px"; };
 qEl.addEventListener("input", autosize);
-document.querySelectorAll(".chip").forEach(b => b.addEventListener("click", () => { qEl.value = b.dataset.q; autosize(); qEl.focus(); }));
+let picked = null;
+const showPicked = () => {
+  const known = picked && qEl.value.trim() === picked.question.trim();
+  $("#picked").innerHTML = known ? `${SET_NAMES[picked.set]} #${picked.index} · correct answer <b>${esc(picked.answer)}</b>` : "";
+};
+qEl.addEventListener("input", showPicked);
+document.querySelectorAll(".chip").forEach(b => b.addEventListener("click", async () => {
+  b.disabled = true;
+  try {
+    const res = await fetch(`/api/problem?set=${b.dataset.set}`);
+    const p = await res.json().catch(() => ({error: `HTTP ${res.status}`}));
+    if (p.error) throw new Error(p.error);
+    picked = p;
+    qEl.value = p.question; autosize(); qEl.focus();
+    showPicked();
+  } catch (e) {
+    $("#picked").textContent = `could not load a problem: ${e.message}`;
+  } finally {
+    b.disabled = false;
+  }
+}));
 </script>
 </body>
 </html>
