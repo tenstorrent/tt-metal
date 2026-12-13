@@ -8,6 +8,7 @@
 #include <climits>
 #include <cmath>
 #include <cstdint>
+#include <cstdlib>
 #include <map>
 #include <optional>
 #include <string>
@@ -28,6 +29,19 @@ using namespace tt::constants;
 using namespace tt::tt_metal;
 
 namespace ttnn::prim {
+
+namespace {
+// With fp32 dest-accumulate the scores, the softmax statistics, the output accumulators and the reduction tree's
+// exchange buffers are fp32 (bf16 scores lose the logits of models whose logits reach the hundreds or thousands:
+// spacing 16 at 4000). TT_METAL_SDPA_DECODE_FP32=0 keeps them bf16 (A/B comparisons).
+bool sdpa_decode_fp32_intermediates_allowed() {
+    static const bool allowed = [] {
+        const char* e = std::getenv("TT_METAL_SDPA_DECODE_FP32");
+        return e == nullptr || e[0] != '0';
+    }();
+    return allowed;
+}
+}  // namespace
 
 ProgramDescriptor SdpaDecodeDeviceOperation::create_descriptor(
     const operation_attributes_t& operation_attributes,
@@ -504,8 +518,14 @@ ProgramDescriptor SdpaDecodeDeviceOperation::create_descriptor(
                                        : tt::DataFormat::Float16_b;
     const tt::DataFormat scalar_df =
         (input_tensor_q.dtype() == DataType::FLOAT32) ? tt::DataFormat::Float32 : tt::DataFormat::Float16_b;
-    const tt::DataFormat im_df = tt::DataFormat::Float16_b;
-    const tt::DataFormat stats_df = tt::DataFormat::Float16_b;
+    bool fp32_intermediates = fp32_dest_acc_en && sdpa_decode_fp32_intermediates_allowed();
+    const tt::DataFormat im_df = fp32_intermediates ? tt::DataFormat::Float32 : tt::DataFormat::Float16_b;
+    const tt::DataFormat stats_df = im_df;
+    // The reader copies the sink tensor's tiles as they are: with fp32 statistics the sink CB keeps the tensor's
+    // format and the compute kernel converts it (SDPA_DECODE_FP32_INTERMEDIATES).
+    const tt::DataFormat sink_df = (use_attention_sink && fp32_intermediates)
+                                       ? tt_metal::datatype_to_dataformat_converter(attention_sink.value().dtype())
+                                       : stats_df;
 
     // ========== Tile Configurations ==========
     const auto half_tile = tt::tt_metal::Tile({16, 32});
@@ -557,6 +577,7 @@ ProgramDescriptor SdpaDecodeDeviceOperation::create_descriptor(
     const uint32_t scalar_tile_size = scalar_tile.get_tile_size(scalar_df);
     const uint32_t im_tile_size = im_tile.get_tile_size(im_df);
     const uint32_t stats_tile_size = stats_tile.get_tile_size(stats_df);
+    const uint32_t sink_tile_size = stats_tile.get_tile_size(sink_df);
 
     // ========== Debug Logging ==========
     log_debug(tt::LogOp, "Dimensions: B={}, PNH={}, S={}, DH={}, vDH={}, Bkv={}", B, PNH, S, DH, vDH, Bkv);
@@ -640,7 +661,7 @@ ProgramDescriptor SdpaDecodeDeviceOperation::create_descriptor(
     add_cb(CBIndex::c_2, v_tiles * v_tile_size, v_df, v_tile_size);                        // V input
     add_cb(CBIndex::c_3, qk_tiles * mask_tile_size, mask_df, mask_tile_size, &mask_tile);  // attn_mask
     if (use_attention_sink) {
-        add_cb(CBIndex::c_4, statistics_tiles * stats_tile_size, stats_df, stats_tile_size, &stats_tile);
+        add_cb(CBIndex::c_4, statistics_tiles * sink_tile_size, sink_df, sink_tile_size, &stats_tile);
     }
     add_cb(CBIndex::c_5, scale_tiles * scalar_tile_size, scalar_df, scalar_tile_size, &scalar_tile);   // scale
     add_cb(CBIndex::c_6, statistics_tiles * stats_tile_size, stats_df, stats_tile_size, &stats_tile);  // m_in
@@ -718,6 +739,46 @@ ProgramDescriptor SdpaDecodeDeviceOperation::create_descriptor(
         out_tile_size,
         &out_tile,
         is_output_sharded ? out_buffer : nullptr);
+
+    if (fp32_intermediates) {
+        // fp32 doubles the intermediate CBs; where they no longer fit in L1 (large head dims over many cores per
+        // head: the tree's staging CB c_19 holds a block per child) keep them bf16.
+        uint64_t total_cb_bytes = 0;
+        for (const auto& cb : desc.cbs) {
+            total_cb_bytes += cb.total_size;
+        }
+        const uint64_t l1_budget =
+            device->l1_size_per_core() - device->allocator()->get_base_allocator_addr(HalMemType::L1);
+        if (total_cb_bytes > l1_budget) {
+            fp32_intermediates = false;
+            for (auto& cb : desc.cbs) {
+                auto& f = cb.format_descriptors.front();
+                const uint32_t idx = f.buffer_index;
+                const bool intermediate = idx == CBIndex::c_6 || idx == CBIndex::c_7 ||
+                                          (idx >= CBIndex::c_16 && idx <= CBIndex::c_19) ||
+                                          (idx >= CBIndex::c_21 && idx <= CBIndex::c_31);
+                if (intermediate && f.data_format == tt::DataFormat::Float32) {
+                    const uint32_t pages = cb.total_size / f.page_size;
+                    f.data_format = tt::DataFormat::Float16_b;
+                    f.page_size /= 2;  // a bf16 tile is half an fp32 one, tiny tiles included
+                    cb.total_size = pages * f.page_size;
+                }
+            }
+            if (use_attention_sink) {  // the sink CB follows the statistics again
+                for (auto& cb : desc.cbs) {
+                    auto& f = cb.format_descriptors.front();
+                    if (f.buffer_index == CBIndex::c_4 && f.data_format != tt::DataFormat::Float16_b) {
+                        const uint32_t pages = cb.total_size / f.page_size;
+                        f.data_format = tt::DataFormat::Float16_b;
+                        f.page_size = stats_tile.get_tile_size(tt::DataFormat::Float16_b);
+                        cb.total_size = pages * f.page_size;
+                    }
+                }
+            }
+            log_debug(tt::LogOp, "sdpa_decode: fp32 intermediates need {} B of L1 ({} B available): bf16", total_cb_bytes,
+                      l1_budget);
+        }
+    }
 
     if (spec_multi_pos) {
         // Every Q-shaped CB scales with PNHt == T here, so an otherwise legal (T,
@@ -894,6 +955,9 @@ ProgramDescriptor SdpaDecodeDeviceOperation::create_descriptor(
     // ========== Compute Defines ==========
     std::map<std::string, std::string> compute_defines;
     compute_defines["EXP_APPROX_MODE"] = std::to_string(exp_approx_mode);
+    if (fp32_intermediates) {
+        compute_defines["SDPA_DECODE_FP32_INTERMEDIATES"] = "1";
+    }
     compute_defines["DHT_GRANULARITY"] = std::to_string(dht_granularity);
 
     if (Sk_chunk_t > 0) {
