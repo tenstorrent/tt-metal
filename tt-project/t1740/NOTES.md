@@ -261,3 +261,10 @@ branch's defaults.
   main ef845e9eb28a       -1.66 -0.56 -0.62 -0.31 | +3.38 +3.49 +3.96  (missed)
   The reference's row goes beside these: bright end near 0 = the gain is tt-metal's port (main and ours);
   +2 or more = the model's.
+
+## 03:49 PST 12-13, run 6918: RATE watcher, hand-off waiting
+- `rate1740.sh` runs detached (pid 1707042, log and rc in tt-project/state/runs/6918/rate1740.*): one short read every
+  2 minutes under the CPU lock, posts the `RATE: lx-ref first forward ...` note once the first forward has its row in
+  out/progress.jsonl, writes it to /home/smarton/fasth3/data/t1740/lx107/RATE.txt and ends (at most 40 reads).
+- Next wake: read RATE.txt (post the RATE note by hand only if that file is missing), then `bash tt-project/t1740/lx107.sh`,
+  then the LightX2V verdict and the points of "Exact next step" above.
