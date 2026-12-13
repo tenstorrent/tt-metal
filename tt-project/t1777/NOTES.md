@@ -108,3 +108,32 @@ Data: /home/smarton/fasth3/data/stream-2p2/. Task 1771's: /home/smarton/fasth3/d
 - Next: head line into VERDICT.md and TABLE.md, ack; `ROWS stream 2+2: holds ...` note (text saved in the run dir as rows.txt);
   note to sulphur (at most 1000 characters) and `SENT stream 2+2: <id>`; o831 receipt; result.json (cells s42, s43, s44; no_push).
   If the score step is not in: hand off with VBench named as not yet read, or `waiting` on the rc file.
+
+## State at 11:38 PST (waiting hand-off of run 7031: only the CPU VBench rows of the 2 + 2 clips are out)
+
+Done since 11:26 PST:
+- `ROWS stream 2+2: holds ...` sent 11:32 PST (raw-clip head line on top, per-seed figures, device VBench rows, look,
+  calm-host line with reconcile, first-job seconds, open cuts, pair, sheet and table paths). Text as sent:
+  tt-project/state/runs/7031/rows.txt.
+- Keys to the serving project: note 341f48e3ad5c39ed (997 characters), then `SENT stream 2+2: 341f48e3ad5c39ed ...`.
+- Device VBench first read, all 9 rows in (measures/em-b1777/fin/score.out; TABLE.md line D). 2 + 2 minus as served,
+  seeds 44 / 42 / 43: subject -0.0001/-0.0006/-0.0002, background +0.0011/+0.0019/+0.0009, imaging +0.0005/+0.0019/+0.0030.
+  The subject line is within 0.002 of its bar, so the spec's CPU scoring of the three 2 + 2 clips was started at
+  11:26 PST: detached as `cpu1777` (run folder 7031: cpu1777.log, cpu1777.rc when it ends), list
+  /home/smarton/fasth3/data/stream-2p2/measures/vbench.cpu-arm.list, logs measures/em-b1777/frames/vb/cpu-arm-s{44,42,43}.log,
+  through fasth3-score on yyz2-c31u02. At 11:37 PST still running (logs empty).
+- Receipt filed on obligation o831 at about 11:34 PST.
+- `tt-project/t1777/final1777.py`: reads the CPU rows, writes /home/smarton/fasth3/data/stream-2p2/cpu/cpu-note.txt and
+  result-final.json (the whole final hand-off with the CPU sentence in), and with `--send` sends the
+  `ROWS stream 2+2 CPU:` note once (marker cpu-note.sent). Exit 1 while a CPU row is out.
+
+Exact next step (a light wake):
+1. `tt-project/harness/bin/ttp detach --check tt-project/state/runs/7031/cpu1777.rc` is 0: the rows are in.
+2. If /home/smarton/fasth3/data/stream-2p2/cpu/cpu-note.sent is missing: `python3 tt-project/t1777/final1777.py --send`.
+   Never send the ROWS note of 11:32 PST again.
+3. Copy /home/smarton/fasth3/data/stream-2p2/cpu/result-final.json to the new run's result.json (read its CPU sentence
+   first: a first-pass miss it names stays in, reported and not dropped; the verdict word by the rule stays `holds`).
+4. If the scoring failed (check exits 4): quote the last 20 lines of cpu1777.log and its first error line, start the
+   list once more detached (`ttp detach cpu1777b --idle-ok "waits on the scoring host" -- tt-project/harness/bin/fasth3-score --list <the list>`),
+   or hand off done with the CPU rows named as out: the verdict by the rule does not depend on them.
+Nothing of this task runs on yyz2-d30u08; the staged tree there is kept for task 1778 (ledger entry 9974 open).
