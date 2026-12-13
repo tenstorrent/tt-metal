@@ -74,10 +74,16 @@ def shard_sp_down(w, dev, dtype=ttnn.bfloat8_b):
     return ttnn.from_torch(out[None, None], dtype, layout=ttnn.TILE_LAYOUT, device=dev, memory_config=mc)
 
 
-def fused_sp_down(h, w, memory_config, *, kx=4, unit=8, sx=3, sy=9, ring=4, depth=2, fidelity=ttnn.MathFidelity.HiFi2):
+def fused_sp_down(
+    h, w, memory_config, *, kx=4, unit=8, sx=3, sy=9, ring=4, depth=2, fidelity=ttnn.MathFidelity.HiFi2, split=None
+):
     """h [1, 1, M, K] interleaved L1, w from shard_sp_down, memory_config: width-sharded [M, 32] per core on the
     10 x 8 grid (row major) -> [1, 1, M, N] bf16 there. kx: K tiles per h multicast chunk; unit: weight tiles per read;
-    ring: reads the weight ring holds; depth: reads in flight."""
+    ring: reads the weight ring holds; depth: reads in flight. split (default: above 160 rows): one h sender per
+    multicast rectangle (its bottom-right core), a group in one NoC rectangle split into top / bottom halves; else one
+    sender per group at (sx, sy) of the group multicasting to all its rectangles."""
+    if split is None:
+        split = 2 if int(h.shape[-2]) > 160 else 0
     dev = h.device()
     M, K = int(h.shape[-2]), int(h.shape[-1])
     Mt, Kt = M // 32, K // 32
@@ -105,12 +111,26 @@ def fused_sp_down(h, w, memory_config, *, kx=4, unit=8, sx=3, sy=9, ring=4, dept
                 a = lx
         return r
 
+    def senders(grp):
+        """{sender (x, y): its rectangles}"""
+        rs = rects(grp)
+        if not split:
+            return {(grp * GW + sx, sy): rs}
+        rs = list(rs)
+        for _ in range(split - len(rs)):  # halve the tallest rectangle by rows
+            x0, y0, x1, y1 = max(rs, key=lambda r: (r[3] - r[1]) * 100 + (r[2] - r[0]))
+            rs.remove((x0, y0, x1, y1))
+            m = (y0 + y1) // 2
+            rs += [(x0, y0, x1, m), (x0, m + 1, x1, y1)]
+        return {(r[2], r[3]): [r] for r in rs}
+
+    snd = {xy: rs for grp in range(NG) for xy, rs in senders(grp).items()}
     rd, wr, cp = ttnn.RuntimeArgs(), ttnn.RuntimeArgs(), ttnn.RuntimeArgs()
     for (x, y), (grp, i) in cm.items():
         k0, kg = kr[grp]
         b, s = bm[(x, y)]
         rd[x][y] = [w.buffer_address(), b, s * slot * tw, 2 * kg // unit]
-        sender = (x, y) == (grp * GW + sx, sy)
+        sender = (x, y) in snd
         fin = noc(i % GW, i // GW)  # the group-0 core with the same index
         owners = [noc(j % ox, j // ox) for j in (2 * i, 2 * i + 1)]
         args = [h.buffer_address(), out.buffer_address(), k0, kg // kx, int(grp == 0), fin.x, fin.y, max(grp - 1, 0)]
@@ -118,9 +138,10 @@ def fused_sp_down(h, w, memory_config, *, kx=4, unit=8, sx=3, sy=9, ring=4, dept
         args.append(int(sender))
         if sender:
             rs = []
-            for lx0, ly0, lx1, ly1 in rects(grp):
+            for lx0, ly0, lx1, ly1 in snd[(x, y)]:
                 a0, a1 = noc(lx0, ly0), noc(lx1, ly1)
-                rs.append([a0.x, a0.y, a1.x, a1.y, (lx1 - lx0 + 1) * (ly1 - ly0 + 1), int(lx0 <= x <= lx1)])
+                inside = lx0 <= x <= lx1 and ly0 <= y <= ly1
+                rs.append([a0.x, a0.y, a1.x, a1.y, (lx1 - lx0 + 1) * (ly1 - ly0 + 1), int(inside)])
             args += [len(rs), *[v for r in rs for v in r]]
         wr[x][y] = args
         cp[x][y] = [kg, int(grp == 0)]

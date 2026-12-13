@@ -5,6 +5,8 @@
 // [qr0, qr0 + RQ), key tiles [kt0, kt0 + KC); q arrives by multicast (ex_attn_writer.cpp).
 // Runtime args: k_addr, mask_addr, h, qr0, kt0, rot; with PF also pf_addr, pf_bank, pf_offset, b0, b1: after its own
 // reads, bytes [b0, b1) of a DRAM block go to the landing CB 31 for the next program (fused_ex_attn(prefetch=)).
+// KVOUT: then kout_addr, enable: if enabled, the K chunk's tiles below key tile SO are also written to kout
+// [1, n_kv, SO * 32, Dh] (DRAM interleaved; fused_ex_attn(kv_out=)).
 #include "api/dataflow/dataflow_api.h"
 #include "api/dataflow/circular_buffer.h"
 #include "api/dataflow/noc.h"
@@ -29,6 +31,10 @@ void kernel_main() {
     constexpr uint32_t MR = get_compile_time_arg_val(4);  // mask tile rows (stacked rows mod MR: shared by the heads)
     constexpr auto ta_k = TensorAccessorArgs<5>();
     constexpr auto ta_m = TensorAccessorArgs<ta_k.next_compile_time_args_offset()>();
+#ifdef KVOUT
+    constexpr uint32_t SO = get_compile_time_arg_val(ta_m.next_compile_time_args_offset());
+    constexpr auto ta_ko = TensorAccessorArgs<ta_m.next_compile_time_args_offset() + 1>();
+#endif
 
     const uint32_t k_addr = get_arg_val<uint32_t>(0);
     const uint32_t m_addr = get_arg_val<uint32_t>(1);
@@ -63,6 +69,7 @@ void kernel_main() {
     cb_push_back(cb_zero, 1);
     cb_reserve_back(cb_mask, RQ * KC);
     cb_reserve_back(cb_k, KC * Ht);
+    const uint32_t k_base = get_write_ptr(cb_k);
     // each query tile row's mask chunk is KC consecutive pages; the K chunk KC * Ht
     for (uint32_t r = 0; r < RQ; ++r) {
         read_rotated(acc_m, ((qr0 + r) % MR) * St + kt0, KC, get_write_ptr(cb_mask) + r * KC * tb, tb, rot);
@@ -80,6 +87,22 @@ void kernel_main() {
             get_write_ptr(31) + b0,
             b1 - b0);
         noc_async_read_barrier();
+    }
+#endif
+#ifdef KVOUT
+#ifdef PF
+    constexpr uint32_t KA = 11;
+#else
+    constexpr uint32_t KA = 6;
+#endif
+    if (get_arg_val<uint32_t>(KA + 1)) {
+        const auto acc_ko = TensorAccessor(ta_ko, get_arg_val<uint32_t>(KA), tbk);
+        for (uint32_t i = 0; i < KC && kt0 + i < SO; ++i) {
+            for (uint32_t d = 0; d < Ht; ++d) {
+                noc_async_write_page((h * SO + kt0 + i) * Ht + d, acc_ko, k_base + (i * Ht + d) * tbk);
+            }
+        }
+        noc_async_write_barrier();
     }
 #endif
 }

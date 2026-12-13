@@ -1010,16 +1010,29 @@ class TtPi07:
                 kv_dtype=self.prefix_kv_dtype,
                 kv_merged=self.kv_merged,
             )
+            kt = -(-self.prefix_len // (12 * 32)) * 12  # attended key tiles: 12 chunks over the real keys (36 of 40)
+            fused = self.fused_pattn and self.tp * self.sp_rows >= kt * 32 and q.shape[2] in (5 * 32, 8 * 32)
+            # the fused attention writes the trimmed K / V itself (kv_out): no slices (2 x 10 us per layer)
+            kvout = fused and self.kv_merged and not kv_only and os.environ.get("PI07_ATTN_KVOUT", "1") == "1"
             if self.kv_merged:  # k is v: one [1, 2 * n_kv, 160, Dh] tensor, gathered in one op
-                kv, kg = self._gather_kv_merged(k)
+                kv, kg = self._gather_kv_merged(k, trim=not kvout)
                 vg = kg
             else:
                 kv, (kg, vg) = self._gather_kv(k, v, untrimmed=True)
             if kv_only:
                 return None, kv
-            kt = -(-self.prefix_len // (12 * 32)) * 12  # attended key tiles: 12 chunks over the real keys (36 of 40)
+            if kvout:
+                spec = ttnn.TensorSpec(
+                    (1, cfg.num_kv_heads, self.prefix_len, cfg.head_dim),
+                    kg.dtype,
+                    ttnn.TILE_LAYOUT,
+                    ttnn.TensorMemoryLayout.INTERLEAVED,
+                    None,
+                    ttnn.BufferType.DRAM,
+                )
+                kv = tuple(ttnn.allocate_tensor_on_device(spec, self.device) for _ in (0, 1))
             # 2 row blocks per kv head; at 256 rows (subgoals) 8 output tiles per combiner keep the combiners within C
-            if self.fused_pattn and kg.shape[2] >= kt * 32 and q.shape[2] in (5 * 32, 8 * 32):
+            if fused:
                 pf = None
                 if self.pmlp_pf and "gate_up_sh" in L:
                     m_, k_ = q.shape[2], cfg.width
@@ -1042,6 +1055,7 @@ class TtPi07:
                     memory_config=mc,
                     prefetch=pf,
                     pf_split=0.4,
+                    kv_out=kv if kvout else None,
                 )
                 if pf is not None:
                     self._pmlp_landed = (self.pmlp_pf, pf[1])
@@ -1128,12 +1142,15 @@ class TtPi07:
         trimmed = tuple(ttnn.slice(t, (0, 0, 0, 0), end(t), memory_config=dram) for t in kv)
         return (trimmed, kv) if untrimmed else trimmed
 
-    def _gather_kv_merged(self, kv):
+    def _gather_kv_merged(self, kv, trim=True):
         """_gather_kv(untrimmed=True) for K and V in one [1, 2 * n_kv, rows, Dh] tensor: one all-gather instead of two
-        (113 vs 2 x 63 us on 1x8). Returns ((K, V) trimmed to the prefix in DRAM, the gathered [K | V] tensor)."""
+        (113 vs 2 x 63 us on 1x8). Returns ((K, V) trimmed to the prefix in DRAM, the gathered [K | V] tensor);
+        trim=False: (None, the gathered tensor)."""
         dram = ttnn.DRAM_MEMORY_CONFIG
         gm = ttnn.L1_MEMORY_CONFIG if os.environ.get("PI07_KV_GATHER_L1", "1") == "1" else dram
         g = ttnn.all_gather(kv, 2, memory_config=gm, **_ccl_kwargs("kv"))
+        if not trim:
+            return None, g
         n, d = self.cfg.num_kv_heads, self.cfg.head_dim
         trimmed = tuple(ttnn.slice(g, (0, h, 0, 0), (1, h + n, self.prefix_len, d), memory_config=dram) for h in (0, n))
         return trimmed, g

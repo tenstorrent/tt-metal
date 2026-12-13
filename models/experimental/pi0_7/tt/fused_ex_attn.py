@@ -109,6 +109,7 @@ def fused_ex_attn(
     memory_config=None,
     prefetch=None,
     pf_split=0.5,
+    kv_out=None,
 ):
     """q [1, n_q, M, Dh], k / v [1, n_kv, S, Dh] (bf16 or bf8), mask [1, 1, (n_q/n_kv)*M or M, S] additive (rows of the
     stacked query heads, or one copy shared by them). Returns softmax(scale * q k^T + mask) v as [1, 1, M, n_q*Dh]
@@ -122,6 +123,8 @@ def fused_ex_attn(
     CBs, then a filler), so the next
     program finds it at the same L1 address (the attention cores after their own reads, pf_split of it on the writer /
     NOC0 and the rest on the reader; the other cores in a prefetch-only kernel).
+    kv_out: (k_out, v_out) [1, n_kv, S', Dh] in k's dtype (S' <= kt * 32): the first block of each kv head also writes
+    its K / V chunk's key tiles below S' / 32 there (the sequence-parallel prefix's trimmed K / V, instead of slices).
     """
     dev = q.device()
     _, n_q, M, D = (int(x) for x in q.shape)
@@ -178,6 +181,11 @@ def fused_ex_attn(
                 *comb,
             ]
             cp[x][y] = [int(is_comb)]
+    kv_def, rd_ct, wr_ct = [], [], []
+    if kv_out is not None:
+        so = int(kv_out[0].shape[2]) // 32
+        assert so <= kt and all(tuple(t.shape) == (1, n_kv, so * 32, D) and t.dtype == k.dtype for t in kv_out)
+        kv_def, rd_ct, wr_ct = [("KVOUT", "1")], [so, *_ta(kv_out[0])], [so, *_ta(kv_out[1])]
     pf_kernels, pf_cbs, pf_def = [], [], []
     if prefetch is not None:
         pw, dummy, land, where = prefetch
@@ -218,6 +226,12 @@ def fused_ex_attn(
                     ttnn.ReaderConfigDescriptor(),
                 )
             ]
+    if kv_out is not None:  # one writer per (kv head, key chunk): the head's first block
+        for b, (x0, y0, w, hh) in enumerate(blocks):
+            for c in range(C):
+                xy = (x0 + c % w, y0 + c // w)
+                rdl[xy] += [kv_out[0].buffer_address(), int(b % split == 0)]
+                wrl[xy] += [kv_out[1].buffer_address(), int(b % split == 0)]
     rd, wr = ttnn.RuntimeArgs(), ttnn.RuntimeArgs()
     for (x, y), a_ in rdl.items():
         rd[x][y] = a_
@@ -258,18 +272,18 @@ def fused_ex_attn(
             _desc(
                 "ex_attn_reader.cpp",
                 cset,
-                [kc, ht, st, rq, mr, *_ta(k), *_ta(mask)],
+                [kc, ht, st, rq, mr, *_ta(k), *_ta(mask), *rd_ct],
                 rd,
                 ttnn.ReaderConfigDescriptor(),
-                pf_def,
+                pf_def + kv_def,
             ),
             _desc(
                 "ex_attn_writer.cpp",
                 cset,
-                [kc, ht, st, C, nj, rq, 0, 1, rows, *_ta(q), *_ta(v), *_ta(out), v_head0],
+                [kc, ht, st, C, nj, rq, 0, 1, rows, *_ta(q), *_ta(v), *_ta(out), v_head0, *wr_ct],
                 wr,
                 ttnn.WriterConfigDescriptor(),
-                pf_def,
+                pf_def + kv_def,
             ),
             _desc(
                 "ex_attn_compute.cpp", cset, [kc, ht, C, nj, sc, rq, _exa_bits(exp_approx)], cp, _compute_cfg(fidelity)
@@ -282,5 +296,5 @@ def fused_ex_attn(
             ttnn.SemaphoreDescriptor(id=1, core_ranges=cset, initial_value=0),
         ],
     )
-    ttnn.generic_op([q, k, v, mask, out], p)
+    ttnn.generic_op([q, k, v, mask, out, *(kv_out or ())], p)
     return out

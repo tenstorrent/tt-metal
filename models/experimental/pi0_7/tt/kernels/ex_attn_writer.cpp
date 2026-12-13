@@ -14,7 +14,8 @@
 // Runtime args: q_addr, v_addr, out_addr, h, qr0, c, kt0, rot, mc_x0, mc_y0, mc_x1, mc_y1, comb_k (or 0xff),
 //               out_tile0, then (x, y) NoC coordinates of the block's NCOMB combiners; with PF also pf_addr, pf_bank,
 //               pf_offset, b0, b1: once its V chunk is in, bytes [b0, b1) of a DRAM block go to the landing CB 31 for
-//               the next program (fused_ex_attn(prefetch=)); waited for at the end
+//               the next program (fused_ex_attn(prefetch=)); waited for at the end. KVOUT: then vout_addr, enable:
+//               if enabled, the V chunk's tiles below key tile SO also go to vout (see ex_attn_reader.cpp)
 #include "api/dataflow/dataflow_api.h"
 #include "api/tensor/tensor_accessor.h"
 
@@ -33,6 +34,10 @@ void kernel_main() {
     constexpr auto ta_o = TensorAccessorArgs<ta_v.next_compile_time_args_offset()>();
     // V's head index = kv head + VH0 (VH0 > 0: K and V in one [1, 2 * n_kv, S, Dh] tensor, V in the upper heads)
     constexpr uint32_t VH0 = get_compile_time_arg_val(ta_o.next_compile_time_args_offset());
+#ifdef KVOUT
+    constexpr uint32_t SO = get_compile_time_arg_val(ta_o.next_compile_time_args_offset() + 1);
+    constexpr auto ta_vo = TensorAccessorArgs<ta_o.next_compile_time_args_offset() + 2>();
+#endif
     constexpr uint32_t CPR = Ht / NJ, NCOMB = RQ * CPR;  // combiners per row, per block
 
     uint32_t a = 0;
@@ -85,6 +90,7 @@ void kernel_main() {
     }
     const auto acc_v = TensorAccessor(ta_v, v_addr, tbv);
     cb_reserve_back(cb_v, KC * Ht);
+    const uint32_t v_base = get_write_ptr(cb_v);
     {
         const uint32_t n = KC * Ht, base = ((h + VH0) * St + kt0) * Ht, pv = get_write_ptr(cb_v);
         uint32_t i = rot % n;
@@ -133,6 +139,23 @@ void kernel_main() {
     for (uint32_t k = 0; k < NCOMB; ++k) {
         noc_semaphore_inc(get_noc_addr(cx[k], cy[k], sem_p), 1);
     }
+#ifdef KVOUT
+    {
+#ifdef PF
+        const uint32_t ka = a + 5;
+#else
+        const uint32_t ka = a;
+#endif
+        if (get_arg_val<uint32_t>(ka + 1)) {  // the V chunk stays in its CB: nothing else writes there
+            const auto acc_vo = TensorAccessor(ta_vo, get_arg_val<uint32_t>(ka), tbv);
+            for (uint32_t i = 0; i < KC && kt0 + i < SO; ++i) {
+                for (uint32_t d = 0; d < Ht; ++d) {
+                    noc_async_write_page((h * SO + kt0 + i) * Ht + d, acc_vo, v_base + (i * Ht + d) * tbv);
+                }
+            }
+        }
+    }
+#endif
 
     // 3. combiner
     if (comb_k < NCOMB) {

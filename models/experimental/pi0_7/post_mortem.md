@@ -2220,3 +2220,36 @@ As at 160 rows, the whole pair outlasts the attention. Outputs are bit-identical
 | **+ gate \| up prefetch at 256 rows** | **62.0** (min 61.9) | **38.5** | 23.5 | **42.0** | 0.99931 (0.99933) | 0.99959 |
 
 4-camera pipeline (160 rows, `test_pcc_pi07_pipeline16.py`): 49.3 -> 48.5 ms, actions 0.99956.
+
+### 2026-12-13: the prefix attention writes the trimmed K / V; down's h sent by one sender per rectangle (62.0 -> 61.2 ms)
+
+A device profile of the 34 prefix layers at 256 rows (row 0, traced) after the 256-row prefetch, per layer: gate | up
+155 µs, down 105, attention (with the prefetch) 139, K / V all-gather 87-110, qkv 54, o 32, q/k norm + RoPE 20, two
+residual norms 17.5 each, and **two slices of 10 µs** that copy the gathered K / V (L1) into the trimmed DRAM tensors
+the denoise chips are sent.
+- **Trimmed K / V written by the attention kernel** (`fused_ex_attn(kv_out=)`, `KVOUT` define, `PI07_ATTN_KVOUT`):
+  every K / V tile below the prefix length already lands in some attention core's L1 (one block of 12 cores per kv
+  head and query half, one key chunk per core). The first block of each head now also writes its K chunk (reader) and
+  V chunk (writer, after its partials are sent) to the DRAM tensors. The slices are gone except on the last layer
+  (K / V only). Same values, so actions are bit-identical.
+- **Down (`fused_sp_down`) at 256 rows:** 110 µs alone; zones: weights alone 78 µs, + h multicast 98, + math 110. Each
+  K group's single h sender gathered 944 KB from interleaved L1 (~32 µs of reads) and multicast it to the group, to two
+  NoC rectangles where the group spans the worker column jump; h finished landing at 50-71 µs, and column 1's math
+  (21 µs) only starts after it. Now one sender per rectangle (its bottom-right core; a group in one rectangle is split
+  into top / bottom halves): h lands by 46-60 µs, 99 µs alone. Default above 160 rows (`split=`); no change at 160.
+
+Measured, not kept:
+- **Down h reads one chunk ahead of the multicast:** with transaction ids, the second launch hangs (BRISC, as before);
+  without them (reads issued right after the multicast), no change. 3 or 4 senders per group: same as 2. Bigger weight
+  rings (up to all 216 tiles per core): no change. LoFi: 102 µs.
+- **qkv / o through the gate | up kernel's weight stream** (pairs of output columns per core, no epilogue): 92 / 74 µs
+  vs stock 51 / 39 (one pair per core is compute-bound; there is no weight stream long enough to hide it). The stock
+  qkv / o are not compute-bound either (LoFi: 62 vs 63 µs at [256, 2560] x [2560, 4096]).
+
+| Full policy, 16 chips | e2e | row 0 | denoise | throughput | Actions PCC (new noise) | d = 0, β = 0 |
+|---|---|---|---|---|---|---|
+| before | 62.0 ms | 38.5 | 23.5 | 42.0 | 0.99931 (0.99933) | 0.99959 |
+| down senders only (quick harness, same-run baseline 61.9 / 38.5) | 61.7 | 38.2 | | | | |
+| **+ attention writes the trimmed K / V** | **61.2** | **37.7** | 23.5 | 42.2 | 0.99931 (0.99933) | 0.99959 |
+
+4-camera pipeline (160 rows): 48.5 -> 48.3 ms, actions 0.99956.
