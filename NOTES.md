@@ -1,4 +1,50 @@
-# t1725 state (run 6877, 01:25 PST 12-13) — newest, read this first: fourth chain's rows are in, fifth chain (second run) started
+# t1725 state (run 6877, 01:26 PST 12-13) — newest, read this first: fifth chain's rows, the ref2va condition, sixth chain on the exact head
+
+Code head **51525eaa9edc** (base f262f850d736; code commits beb80953599e, 8db131a2d6a2, 5e744a06f04c, bf1a1f9cfee7,
+51525eaa9edc; 156 added / 22 deleted lines in models/). Nothing is pushed: the push is re-review task 1726's.
+
+Fifth chain: job srv1-010906 on yyz2-d30u08, tip f262f850d736 against head bf1a1f9cfee7, both arms in one job, rc 0
+after 279 s, the served-order job a second time (warm kernel cache), one more `warmup(rungs=...)` after the clips.
+Rows file `/home/smarton/fasth3/data/t1725/box5/srv/rows1725-head.md`, raw `box5/srv/{base,head}/results.jsonl`, job
+log `box5/jobs/srv1-010906.log`.
+
+| clip | s tip | s head | encode s tip | encode s head | 1-min load tip/head |
+|---|---|---|---|---|---|
+| wanc-s42 (untimed first clip, no sound) | 13.091 | 13.155 | 0.005 | 0.005 | 5/6 |
+| a8-s42 (first new 8 s soundtrack) | 15.003 | 13.343 | 1.911 | 0.187 | 5/6 |
+| a5-s42 (second new, 5 s) | 13.934 | 13.344 | 0.741 | 0.191 | 6/8 |
+| a8-s42-r2 (the 8 s one again) | 13.204 | 13.147 | 0.006 | 0.006 | 8/7 |
+| anc-s42 (twin, no sound) | 13.131 | 13.118 | 0.005 | 0.005 | 7/7 |
+
+- First soundtrack minus twin: tip +1.872 s (MISS), head +0.225 s (PASS). Head first minus second: -0.001 s (PASS).
+- Bytes tip against head, 5 clips, picture and sound: ALL EQUAL. Rung 90368 on every clip, 0 out-of-memory lines.
+- Kernel-cache files written after the first clip: tip 1559 (the encoder's first use is in its first soundtrack job),
+  head 0. `BuildKernels | compiled` lines: 0 in both arms. So the 42 compiles of the fourth chain were a first-run
+  cost of that kernel cache (they are in the cache now), not something the warm-up repeats; which key had changed
+  was not found, and no file is written on the second run.
+- `warmup(rungs=...)` at load (`warm_rungs` row 1): tip 21.388 s, head 24.514 s: **+3.13 s**. The second call after
+  the clips, as a swap makes it (row 2): tip 0.000 s, head 0.114 s: **+0.11 s**. Serving's note a14562aa1a4046d5
+  takes about +3 s at load and about +0.2 s a swap.
+
+Review lane (ponytail, opus) on bf1a1f9cfee7: fail, two blocks. (1) The warm-up ran for every task, since
+`_audio_encoder_kept` is decided for every task: fixed in 51525eaa9edc (`and self.task == "ref2va"`, three test
+lines; without the condition the test fails `assert 3 == 2`). (2) Load and swap seconds from a warm cache were
+missing: the fifth chain above. Lane on 51525eaa9edc: pass, two notes left as follow-ups (the two
+`deallocate_weights` overrides that free an always-empty `_tail_mask_cache`; the comment 'The ladder walk goes first'
+now follows the warm-up). Record: `tt-project/state/runs/6877/ponytail.json`.
+
+Checks: `ttp checks --target origin/ltx-rt` passed on 3719493252e2 (4 checks; h3 host tests 841 passed, 3 skipped).
+CPU: `-k "warm or audio"` over the three test files: 26 passed, 9 skipped.
+
+origin/ltx-rt moved to b81e9c0ca24f (three Flash commits) while this ran. The branch stays on f262f850d736: a trial
+merge (`git merge-tree f262f850d736 bf1a1f9cfee7 origin/ltx-rt`) has no conflict; the rebase belongs to the push.
+
+Sixth chain (started 01:21 PST, `ttp detach chain6-1725`, rc file `tt-project/state/runs/6877/chain6-1725.rc`): the
+same served-order job on the exact head 51525eaa9edc against the tip (label srvw3def, job srv1-012128, results in
+`/home/smarton/fasth3/data/t1725/box6`). Next step: read `box6/srv/rows1725-head.md` and the two `warm_rungs` rows of
+each arm, add them here, write result.json (status done, `no_push`, rows for re-review task 1726).
+
+# t1725 state (run 6877, about 01:10 PST 12-13; the header first said 01:25, a clock slip): fourth chain's rows are in, fifth chain (second run) started
 
 Fourth chain: job srv1-005354 on yyz2-d30u08, build-a29b7b89691c, tip f262f850d736 against head bf1a1f9cfee7, both arms
 in one job, rc 0 after 281 s, served order with `warmup(rungs=(90368,))` at load. Rows file
@@ -25,7 +71,7 @@ in one job, rc 0 after 281 s, served order with `warmup(rungs=(90368,))` at load
   the cache (their hashes differ once the encoder runs before the audio decoder) is open: the fifth chain shows whether
   they come back.
 
-Fifth chain (started 01:22 PST, `ttp detach chain5-1725`, rc file `tt-project/state/runs/6877/chain5-1725.rc`): the
+Fifth chain (started about 01:09 PST; first written as 01:22, a clock slip; `ttp detach chain5-1725`, rc file `tt-project/state/runs/6877/chain5-1725.rc`): the
 same job a second time on the same two trees (label srvw2def, results in `/home/smarton/fasth3/data/t1725/box5`), with
 one more `warmup(rungs=...)` after the clips (`T1725_WARM2=1`; the second `warm_rungs` row is what a swap's call
 costs). Read from it: head `warm_rungs` minus tip (first row: the load with a warm kernel cache; second row: a swap),
