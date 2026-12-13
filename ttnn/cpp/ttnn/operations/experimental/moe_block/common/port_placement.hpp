@@ -44,4 +44,12 @@ PortCores place_ports(
     const std::optional<std::vector<tt::tt_metal::CoreCoord>>& allowed = std::nullopt,
     const FirstHops* first_hops = nullptr);
 
+// Four equally loaded senders on row zero. Minimize worst, total, then squared NoC distances.
+PortCores place_ports(
+    tt::tt_metal::distributed::MeshDevice& mesh_device,
+    const MeshPlan& plan,
+    const std::optional<std::vector<tt::tt_metal::CoreCoord>>& allowed,
+    const FirstHops* first_hops,
+    bool joint_row);
+
 }  // namespace ttnn::operations::experimental::moe_block
