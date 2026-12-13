@@ -167,7 +167,7 @@ Next (in this order):
 3. `ttp obligation progress o850`, ledger entry 10016 on yyz2-d30u08, `tp-commit --check`, result.json (status done,
    `no_push`, `message` for chat c3897f6) by 15:44 PST.
 
-## State at 15:08 PST 12-13 (run 7069, after the 7th compaction): all rows in, hand-off next
+## State at 15:03 PST 12-13 (run 7069, after the 7th compaction): all rows in, hand-off next
 
 - Job 4 (sv4, the man scene, 14:54-14:57 PST): D2 card 3 + 2: 8.84 / 8.78 / 8.80 s (seeds 44, 42, 43; mean 8.81),
   likeness 0.680 (0.6802) / 0.739 / 0.714 (seeds 42, 43, 44): 3 of 3. D3 card 4 + 2: 9.58 / 9.50 / 9.59 s (9.56),
@@ -183,3 +183,13 @@ Next (in this order):
 - Notes sent (texts in `scratch/note-*.txt`): ROWS, PATHS, WHY voice, ROWS card, FASTEST voice-holding, line 4 on
   CPU with the sized line and the box minutes.
 - Left: ledger entry #10016 on yyz2-d30u08, `tp-commit --check`, result.json.
+- 15:04 PST: `fin5-1783` (detached): picture lines of D2 (card 3 + 2, hedgehog scene, job sv2) against served plain
+  2 + 2 (B), label em-sve1783: `/home/smarton/fasth3/data/split-voice/measures/em-sve1783/TABLE.md`. On raw clips
+  D2 is a little better than B on every line (text flicker 0.34-0.36 against 0.36-0.39, leaves 0.22-0.24 against
+  0.24-0.26, luma offset -4.0 to -4.6 against -5.6 to -6.3, sharpness 1.08-1.19 against 0.99-1.13, last frame
+  29.5-29.6 dB against 28.3-28.6 dB), still camera. Pairs: `/home/smarton/fasth3/private/split-voice/pair-em-sve1783-s{42,43,44}.mp4`.
+- Ledger entry #10016 on yyz2-d30u08 stays open to its end date (2026-12-16 13:59 PST): follow-up jobs reuse the tree.
+- The hand-off builder: `scratch/result1783.py <result.json> <text file with the D2 picture sentence>`.
+- 15:07 PST: `fin5-1783` ended rc 0. VBench first read on the device, D2 against B (seeds 42 / 43 / 44): subject
+  0.9781 / 0.9772 / 0.9776 against 0.9785 / 0.9792 / 0.9791; background 0.9849 / 0.9836 / 0.9840 against
+  0.9873 / 0.9875 / 0.9870; imaging 0.7832 / 0.7820 / 0.7800 against 0.7834 / 0.7833 / 0.7812. No CPU read of D2.
