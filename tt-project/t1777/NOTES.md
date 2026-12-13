@@ -80,3 +80,31 @@ Data: /home/smarton/fasth3/data/stream-2p2/. Task 1771's: /home/smarton/fasth3/d
 - Next: when calm1777.rc and tail1777.rc exist: CALM_END rc=0, calm/SAME.txt (CALMSAME_END rc=0), SECONDS-calm.md;
   verdict1777.py > VERDICT.md; ROWS note (calm line of its own); sulphur note only if it holds; box cleanup
   (ledger 9979; tree 9974 only if no other tasks/*.env names it); obligation o831 receipt; result.json.
+
+## State at 11:26 PST (after the calm-host job; verdict in)
+
+- Verdict by RULE-1777.txt: **holds** (`/home/smarton/fasth3/data/stream-2p2/VERDICT.md`, `VERDICT_END holds`). Every rule figure
+  of 2 + 2 on seeds 42, 43, 44 is better than as served, except background swim on seed 42, within the as-served spread
+  (0.091 against 0.085, spread 0.024). Against 3 + 2: flicker and pulse level or better; 2 + 2 gives back a little luma
+  (largest offset 0.12-0.35 grey levels more, last-frame offset 0.16-0.45 more), PSNR 0.0/-0.3/-0.2 dB, sharpness f24 0.01-0.05 lower.
+- Calm-host timing job (coordinator's steer of 11:14 PST): t1777-em-c1777-1-191714, 11:17:18-11:20:18 PST, 183 s, rc 0, 9 latent
+  hashes equal the first job's (`calm/SAME.txt`). `SECONDS-calm.md`: 2 + 2 7.77 / 7.77 / 7.79 s (seeds 42/43/44), mean 7.77 s,
+  gap to 8.0 s -0.23 s; 3 + 2 mean 8.45 s; as served mean 9.25 s; load1 9.5-14.9 per row, 3.63 before the submit.
+  Reconcile 2 + 2 seed 42: 2 x 0.656 + 2 x 1.891 + upscale 0.31 + between 0.27 + encodes 0.48 + decodes 1.56 + rest 0.06 = 7.77, residue 0.000.
+- First job (host load 50-115): `SECONDS.md`: 2 + 2 8.07 / 7.73 / 8.38, mean 8.06 s; 3 + 2 mean 8.51 s; as served mean 9.26 s.
+- Pairs and sheets exist under /home/smarton/fasth3/private/eros-mystic-levers/: pair-em-b1777-s42/43/44.mp4 (as served | 2 + 2),
+  pair-32v22-1777-s42/43/44.mp4 (3 + 2 | 2 + 2), sheet-1777-s42/43/44.png.
+- Box cleanup done (about 11:22 PST): in/t1777, t1777, both job folders, bin/job1777.sh, tasks/t1777.env removed; ledger 9979 closed.
+  Tree `tree-3dba04a274bc` kept and ledger 9974 left open (ends 12-16 10:37 PST): task 1778's spec reads from it. Follow-up: remove
+  the tree and close 9974 once task 1778 is finished.
+- Box-hours: the calm job's row was added twice (chain's own and one by hand); corrected with a -183 row.
+- Obligation o831: progress recorded once (11:19 PST); receipt still owed.
+- Coordinator update 11:23 PST (message id 5401): head line 'luma lines are read on raw clips; the serving host corrects them for
+  users (its host step lifts ErosMax turbo clips that start from a picture: the serving project's note ef44cc1f011300cf, data)'
+  goes on the table and at the top of `ROWS stream 2+2:`; ack `ttp note "update: raw-clip head line added"`. Agent's word:
+  '2 small + 2 full: taken, the calm-host timing and the 12:30 PST rows decide.'
+- Still running at 11:25 PST: fin1777's score step (device VBench rows, started 11:18:14 PST; `fin/score.out` 0 bytes).
+  rc file: tt-project/state/runs/7031/fin1777.rc; log /home/smarton/fasth3/data/stream-2p2/fin/fin.log (`FIN_END rc=<n>`).
+- Next: head line into VERDICT.md and TABLE.md, ack; `ROWS stream 2+2: holds ...` note (text saved in the run dir as rows.txt);
+  note to sulphur (at most 1000 characters) and `SENT stream 2+2: <id>`; o831 receipt; result.json (cells s42, s43, s44; no_push).
+  If the score step is not in: hand off with VBench named as not yet read, or `waiting` on the rc file.
