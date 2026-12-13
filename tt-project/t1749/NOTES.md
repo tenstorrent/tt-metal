@@ -86,3 +86,20 @@ Done: read task 1735/1744 logs and scripts; rows1749.py prints the rows. Nothing
 - chain order: lx-tip, eros-tip, lx-off, eros-off, lx-cut4, eros-cut4, then the card job.
 - Card job: ErosMax settings, tip tree, two ref processes (v1t, then the card file as XFILE), man's picture,
   voiceA-ref.wav, plan va-s42,va-s43,va-s44. Measures on yyz2-c31u02 with t1735/judge1735.py.
+
+## State at 01:50 PST 12-13 (after the 5th compaction): decisions before the scripts
+- Note to sulphur sent: id ea2eac3fd2fbbc09 (which ltx-rt commit the fleet serves, is keep_audio_encoder passed).
+  Not a wait. `ttp note --status ea2eac3fd2fbbc09`.
+- Box yyz2-d30u08 at 01:40 PST: READY, no HOLD, lock free, load 2.3, 20T free, card file present (40222934056
+  bytes). cache/dit has NO LightX2V first+last (fl2v turbo) leaves: the fl process builds them in the job
+  (resumable, rc 7 = send again). So each job runs the REFERENCE process first, then the fl process.
+- Voices are NOT cut: seed 42 c = voiceA-ref.wav (6.375 s), seed 43 c = voiceB-ref.wav (6.755 s), seed 44 c =
+  voiceA-2nd.wav (6.075 s): each c is a new recording of a new length (the gap line's "new reference length").
+  Seed 42's c also carries the process's first encoder use: report per seed.
+- ref plan: wanc-s42,anc-s42,va-s42,va-s42,anc-s43,vb-s43,vb-s43,anc-s44,vw-s44,vw-s44 (b = anc-sN, c = first
+  v?-sN, d = its -r2), T1717_WARM=77824:anc,79872:anc. fl plan: wfl-s42,fl-s42,fl-s43,fl-s44 (a = fl-sN).
+- Tree arms: tip (tree-b81e9c0ca24f, keep default = kept), off (same tree, T1744_KEEP=off: labelled stand-in
+  for "as served today"), cut4 ($T/t1725/tree-51525eaa9edc, read only, last, left out with a line if it fails).
+- warm-cover tool: tt-project/harness/bin/fasth3-warm-cover (exits 0 for a box that is not a serving box).
+- Ledger entry for $T/t1749 on yyz2-d30u08 is still to make (before the hand-off).
+- Next: write job1749.sh / send1749.sh / chain1749.sh / stage1749.sh, commit, stage, gates, ttp detach the chain.
