@@ -844,3 +844,12 @@ NEXT (the wake after the wait; read the on-pass output tail first):
    followed, no process using it), close ledger 9900, `touch /home/smarton/fasth3/data/t1740/lx243/hb.stop` if hb1770b
    still runs, `ttp obligation receipt o772`. The result's `message` holds the 10 s reference row and what it means
    for v1.3 against v1.2.
+
+## Run 7071, 14:25 PST 12-13: the wait has no on-pass command (correction to the section above)
+
+- The daemon refused the hand-off of run 7070: an `on_pass_cmd` must end the task by itself (a done hand-off in
+  `$TTP_RESULT`), and the steps after this wait need a model run (the read against the 2.0 bar and what it means).
+  So the wait keeps only the probe `tt-project/t1740/wait1770.sh`; `ended1770.sh` is no longer run by the daemon.
+- The woken run starts with `bash tt-project/t1740/ended1770.sh` by hand (same script, same exit codes as above,
+  safe to run twice): it sends ttproject the render-ended note once and notes `SENT render-ended: <id>`. The rest of
+  NEXT above holds unchanged; "read the on-pass output" there means the output of that command.

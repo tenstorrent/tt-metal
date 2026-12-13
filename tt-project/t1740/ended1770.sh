@@ -1,10 +1,11 @@
 #!/bin/bash
-# ended1770.sh: on_pass_cmd of task 1770's wait (probe wait1770.sh). Model-free, safe to run twice.
+# ended1770.sh: the first command of task 1770's wake after its wait (probe wait1770.sh). Safe to run twice.
+# Not an on_pass_cmd (the steps after it need a model run, so the wait has none): the woken run starts it by hand.
 # When the render lxlong243b on yyz2-c31u02 ended with rc 0 it sends ttproject the one note the coordinator's update of
 # 14:15 PST 12-13 orders (ttproject holds its candidate-kernel jobs on that box until we say the render has ended; its
-# note d8d9ace1cb29aefc) and notes `SENT render-ended: <id>`. It never ends the task: it always exits non-zero, so the
-# wake that follows does the fetch and the read (lx243.sh). A failed or still running render gets no note from here:
-# the wake decides what ttproject is told (a relaunch would again have a forward a crash could cost).
+# note d8d9ace1cb29aefc) and notes `SENT render-ended: <id>`. Exit 3: note sent (or sent before), go on with lx243.sh.
+# Exit 4: render failed or gone, no note sent (the run decides on a relaunch and tells ttproject). Exit 5: the render
+# still runs. Exit 6: the render ended but the note did not go out (the run sends it itself).
 cd /home/smarton/fasth3/tt-metal || exit 1
 T=tt-project/harness/bin/ttp; D=/home/smarton/fasth3/data/t1740/lx243; mkdir -p $D
 $T detach --check --host yyz2-c31u02 --mirror /home/smarton/fasth3/tt-metal/tt-project/state/runs/7070 \
