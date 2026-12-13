@@ -20,3 +20,18 @@
 
 ## Next step
 Write the driver, job script and env files; stage; launch detached; step 3 picture lines by t1700/RULE.md.
+
+## State at 22:33 PST 12-12 (run 6806, after the 4th compaction)
+- Obligation o692 (owed to the user for message 5117): progress recorded 22:26 PST; a receipt is owed once the
+  answer exists (`ttp obligation receipt o692 "<evidence>"`), progress at least every 2 h until then.
+- Order o694 (user msg 5125, ErosMax files on the Beanfield dev boxes): does not touch this task; nothing changed.
+- Boxes: yyz2-d35u02 lock free, ssh answers; task 1731's notes (22:22 PST) decide it is usable (proof clip
+  repeat-equal and equal to the lanes' tip-era records, latent 4f8fb198efee2097; it differs from blx04 job 343
+  only because that tree is older than commit a3bcb6465a02). USABLE/READY and the lanes row were not written yet
+  at 22:32 PST. yyz2-c21u08: lock free, ssh hung 4 times. blx04: FastH3 job 704 running, 705 queued (a job waits).
+- Choice: yyz2-d35u02 (the spec's first box), job sent once READY/USABLE is on the box. Scripts: job1736.sh
+  (box side, three arm blocks in one lock hold: stock, sol6, lofi3456), drive_flash1736.py (= t1588 driver + the
+  every-block-sparse wrap under T1736_SOL_ALL=1), env files sol6.env / lofi3456.env.
+- Twin of the first clip: the box's proof clip ex4s-n243-f6-e-s44 (latent 4f8fb198efee2097, frames 1130b80f...,
+  sound e72f3fe5...) runs first in the stock arm.
+- Next step: write the scripts, the dated rule addendum, stage them, launch detached.
