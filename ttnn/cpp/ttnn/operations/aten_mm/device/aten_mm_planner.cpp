@@ -282,9 +282,11 @@ double block_compute_ns(i64 block_tiles, i64 tensor_k_tiles, tt::tt_metal::MathF
     return static_cast<double>(block_tiles * tensor_k_tiles) * BLOCKING_TILE_PRODUCT_NS * phases / 4.0;
 }
 
-double blocking_cost_ns(i64 busiest_tiles, i64 tensor_k_tiles, i64 dram_crossing_tiles, i64 tile_bytes) {
+// dram_crossing_bytes: every operand tile that crosses DRAM, at its own page size (A, B and the output tiles are all
+// the same size in bfloat16 and float32; a block-float B's are smaller).
+double blocking_cost_ns(i64 busiest_tiles, i64 tensor_k_tiles, i64 dram_crossing_bytes) {
     return (static_cast<double>(busiest_tiles * tensor_k_tiles) * BLOCKING_TILE_PRODUCT_NS) +
-           (static_cast<double>(dram_crossing_tiles * tile_bytes) / BLOCKING_DRAM_BYTES_PER_NS);
+           (static_cast<double>(dram_crossing_bytes) / BLOCKING_DRAM_BYTES_PER_NS);
 }
 
 double fp32_tile_us(const Geometry& g, i64 bm, i64 bn) {
@@ -701,6 +703,30 @@ struct Solver {
     i64 tile_a, tile_b, tile_out, tile_fp32, bias_bytes;
     i64 dest_tiles;
     bool transpose_a_in_l1;
+    i64 a_trim_tile;  // bytes a trimmed A tile read moves (decode); tile_a when A is read whole
+
+    // The 1D A ring would serve a 1D blocking with these block counts (solve() places it: one unit per core, a
+    // block-row of at least A_RING_1D_MIN_GROUP cores, the pipelined window stream's conditions), so its A crosses
+    // DRAM once, as a resident panel's would.
+    bool ring_1d_applies(i64 num_blocks, i64 num_blocks_n, i64 bm, i64 bn) const {
+        return !in.fp32 && num_blocks <= num_grid_cores && num_blocks_n >= A_RING_1D_MIN_GROUP && in.k_pad_valid == 0 &&
+               !in.has_bias && !in.transpose_a && ring_k_chunk_max(bm, bn) > 0;
+    }
+
+    // The 1D A ring's largest K window (0: none fits): its A_RING_1D_DEPTH A slots (whole tiles in L1, trimmed or not)
+    // and A_RING_1D_B_SLOTS B slots within A_RING_1D_L1_BYTES, at most A_RING_1D_WINDOW_READS reads of A (up to three
+    // per trimmed tile) and of B per window, at most K_CHUNK_TILES_MAX tiles.
+    i64 ring_k_chunk_max(i64 bm, i64 bn) const {
+        const i64 a_reads_per_tile = a_trim_tile == tile_a ? 1 : 3;
+        for (i64 kc = K_CHUNK_TILES_MAX; kc >= 1; --kc) {
+            const i64 bytes = (A_RING_1D_DEPTH * bm * kc * tile_a) + (A_RING_1D_B_SLOTS * kc * bn * tile_b);
+            if (bytes <= A_RING_1D_L1_BYTES && bm * kc * a_reads_per_tile <= A_RING_1D_WINDOW_READS &&
+                kc * bn <= A_RING_1D_WINDOW_READS) {
+                return kc;
+            }
+        }
+        return 0;
+    }
 
     bool mcast_2d_resident_fits(i64 bm, i64 bn) const {
         if (bm * bn > OUT_BLOCK_2D_TILES_MAX) {
@@ -807,10 +833,17 @@ struct Solver {
             const i64 busiest = waves * bm * bn;
             const bool a_shared =
                 both_shared != 0 ||
-                a_mcast_applies(num_blocks, num_grid_cores, num_blocks_n, a_panel_bytes(bm, kt, bn, tile_a, tile_b, 0));
+                a_mcast_applies(
+                    num_blocks, num_grid_cores, num_blocks_n, a_panel_bytes(bm, kt, bn, tile_a, tile_b, 0)) ||
+                (with_2d && ring_1d_applies(num_blocks, num_blocks_n, bm, bn));
             const i64 a_crossings = both_shared != 0 ? both_shared : (a_shared ? 1 : num_blocks_n);
             const i64 b_crossings = both_shared != 0 ? 1 : num_blocks_m;
             const i64 dram_tiles = groups * ((a_crossings * mt * kt) + (b_crossings * kt * nt));
+            // A read by every core of a block-row (no A multicast) may be trimmed to its valid rows (decode).
+            const i64 a_cross_tile = a_shared ? tile_a : a_trim_tile;
+            const i64 dram_bytes =
+                (groups * ((a_crossings * mt * kt * a_cross_tile) + (b_crossings * kt * nt * tile_b))) +
+                (output_tiles * tile_out);
             const Key key = fp32 ? Key{static_cast<double>(busiest) * fp32_tile_us(g, bm, bn),
                                        waves,
                                        dram_tiles,
@@ -821,7 +854,7 @@ struct Solver {
                 best = {key, {bm, bn}};
             }
             if (priced) {
-                const double c = blocking_cost_ns(busiest, kt, dram_tiles + output_tiles, tile_a);
+                const double c = blocking_cost_ns(busiest, kt, dram_bytes);
                 cost_ns[{bm, bn}] = c;
                 const std::pair<double, Key> cost_key{c, key};
                 if (!best_cost.has_value() || cost_key < best_cost->first) {
@@ -952,8 +985,17 @@ Plan Solver::solve() const {
     }
     const bool on_2d = mcast_2d != Orientation::None;
 
+    // 1D A ring: the bfloat16 engine's 1D map with one unit per core, no resident A panel (too large: a_mcast_applies)
+    // and a block-row of at least A_RING_1D_MIN_GROUP cores (ring_1d_applies, whose K window bounds the windows below).
+    const bool ring_1d =
+        !fp32 && !on_2d && !stream_k && num_row_slabs == 1 && num_k_slices == 1 &&
+        ring_1d_applies(num_units, num_blocks_n, bm, bn) &&
+        !a_mcast_applies(
+            num_units, num_grid_cores, num_blocks_n, a_panel_bytes(bm, k_slice_tiles, bn, tile_a, tile_b, 0));
+
     // ---- K windows ----
-    const i64 k_chunk_max = fp32 ? fp32_k_chunk_max(bn, num_k_slices > 1 && !stream_k) : 0;
+    const i64 k_chunk_max =
+        fp32 ? fp32_k_chunk_max(bn, num_k_slices > 1 && !stream_k) : (ring_1d ? ring_k_chunk_max(bm, bn) : 0);
     i64 k_chunk_tiles = 0;
     i64 num_k_chunks = 0;
     i64 last_k_chunk_tiles = 0;
@@ -1035,6 +1077,27 @@ Plan Solver::solve() const {
     if (!a_mcast_present) {
         num_a_slices = 0;
         p.a_mcast = McastPlan{};
+    }
+    // 1D A ring (ring_1d above): the block-row's A crosses DRAM once (and the injectors' reads, not every core's, load
+    // the DRAM banks holding it). Its injectors: one (the block-row's first core) for every slot while the block-row's
+    // A panel is at most A_RING_1D_MULTI_INJECTOR_BYTES, else one per slot (members s * cores / slots), so one core's
+    // reads do not bound the stream (bfloat4_b, M = 128: 17408x5120 326 -> 274 us, 6144x5120 119 -> 102; decode, small
+    // panels: one is faster, 5120x17408 130 against 134 us; rotating senders would need rectangular groups). The
+    // reader's pipelined window stream carries it: K tile-aligned, no bias, A not stored transposed.
+    if (ring_1d && !a_mcast_present) {
+        p.a_ring_1d = true;
+        p.a_stream_mcast = McastPlan{
+            .count = A_RING_1D_DEPTH,
+            .noc1 = false,
+            .handshake = true,
+            .group_size = static_cast<uint32_t>(num_blocks_n),
+            .row_major = true,
+            .staggered = false,
+            .first_sender = 0,
+            .sender_stride = bm * kt * tile_a > A_RING_1D_MULTI_INJECTOR_BYTES
+                                 ? static_cast<uint32_t>(std::max<i64>(1, num_blocks_n / A_RING_1D_DEPTH))
+                                 : 0u,
+        };
     }
     const i64 num_a_read_slices = on_2d ? num_a_slices : 0;   // A_READ_ON_READER, one injector per group
     const i64 a_read_split = num_a_read_slices == 0 ? 0 : 1;  // A_READ_SPLIT_NOCS off
@@ -1171,8 +1234,22 @@ const Plan& solve_plan(const PlanInputs& in) {
         .bias_bytes = in.bias_page_bytes,
         .dest_tiles = full_sync ? DEST_TILES_FP32_FULL_SYNC : DEST_TILES_FP32_HALF_SYNC,
         .transpose_a_in_l1 = in.transpose_a && !in.fp32,
+        .a_trim_tile = a_trim_rows(in) != 0 ? a_trim_tile_bytes(in.tile_a, a_trim_rows(in)) : in.tile_a,
     };
     return memo.emplace(in, solver.solve()).first->second;
+}
+
+uint32_t a_trim_rows(const PlanInputs& in) {
+    if (in.fp32 || in.transpose_a || in.m_tiles_per_image != 1 || in.m_rows_last >= TILE) {
+        return 0;
+    }
+    return in.m_rows_last;
+}
+
+uint32_t a_trim_tile_bytes(uint32_t tile_a, uint32_t rows) {
+    const uint32_t face_bytes = tile_a / 4;
+    const uint32_t row_bytes = face_bytes / 16;
+    return rows <= 16 ? 2 * rows * row_bytes : 2 * face_bytes + 2 * (rows - 16) * row_bytes;
 }
 
 std::pair<uint32_t, uint32_t> k_windows(uint32_t core_k_tiles, uint32_t k_chunk_tiles) {

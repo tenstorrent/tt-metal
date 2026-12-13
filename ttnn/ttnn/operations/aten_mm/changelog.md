@@ -1220,3 +1220,41 @@ Not bypasses (helper used), recorded as helper feedback:
     HiFi3 and HiFi4 with the plan asserted.
   - `test_aten_mm_r7c_perf.py` + `perf_summary.py`: the perf driver (the backend's cases and stock comparator,
     `ATEN_MM_PERF_KNOBS` / `_SHAPES` / `_NO_BIAS`).
+
+## Refinement 8 — block-float B (bfloat8_b / bfloat4_b weights); decode and short-prefill streaming
+- Date: 2026-12-13 (torch-tt on ttnn: Qwen3.8-27B's 497 bfloat4_b Linear weights per step went to stock ttnn.linear)
+- What was done:
+  - Contract: B may be bfloat8_b / bfloat4_b against a bfloat16 A (`BLOCK_FLOAT_B`; output A's dtype). Only B as
+    matmul reads it (`transpose_b=False`: a transposed block-float tile would need its shared exponents regrouped) and
+    K % 32 == 0 (no K padding inside B's blocks); otherwise `UnsupportedAxisValue`. A float32 A with a block-float B
+    is a `ValueError` (the dtype rule). The kernels needed no format code: the CB formats and page sizes come from the
+    tensors, the unpacker expands the blocks.
+  - Trimmed A (decode, every image's M <= 32: `planner::a_trim_rows`): this reader's own 1D A reads fetch only rows
+    [0, M % 32) of each tile (two face-row runs at M <= 16, three above), 1/32 of the bytes at M = 1; cb_a_in is zeroed
+    once, so the other rows stay zero and the output's padding rows come out zero. 109 cores each reading the whole A
+    row loaded the banks holding it with ~35k requests (gate/up decode: 64 us of a 199 us call).
+  - Pipelined 1D window stream (the reader's `stream_windows_pipelined`, bf16 engine, own A, K tile-aligned, no bias):
+    up to 3 windows on the wire ahead of compute, each tagged with its transaction id on NoC0 / NoC1, in rings of 4
+    window slots, instead of one window per read barrier.
+  - 1D A ring (`stream_a_ring_1d`; plan `a_ring_1d`, one unit per core, no resident A panel): the block-row's A crosses
+    DRAM once, multicast in K windows through a 4-slot ring with a readiness handshake; every core streams its own B
+    columns pipelined. One injector for panels up to 1.25 MB, one per slot above (`A_RING_1D_MULTI_INJECTOR_BYTES`:
+    17408x5120 at M = 128 326 -> 274 us; small panels: one is faster). Rotating senders need rectangular groups (the
+    helper's rule), so the slots' injectors are fixed. The planner sizes the ring's windows for L1
+    (`ring_k_chunk_max`: 4 A + 4 B slots within 640 KB, <= 200 reads per transaction id) and prices a ring-served 1D
+    blocking with A crossing once, which moves 128-512-row products off the 2D K-streamed map onto all cores.
+  - B NoC balance for a block-float B: its 576 / 1088-byte pages are bound by the request rate per NoC, so its reads
+    split evenly (`B_NOC1_PERIOD_BLOCK_FLOAT = 2`; bfloat4_b B-only 340 -> 398 GB/s; bf16 keeps period 3).
+  - Blocking price: DRAM crossings at each operand's page size (identical for bf16 / float32: one page size).
+- Perf (device kernel time, bh-lb-18 p150b, Qwen3.8-27B projections, bfloat4_b LoFi, the step's 497 count-weighted):
+  1 row 40.7 ms (stock ttnn.linear 75.3), 64 rows 47.4 (84.0), 128 rows 61.1 (94.9), 256 rows 89.6 (118.9), 512 rows
+  138.4 (185.2), 1024 rows 189.8 (310.1), 2048 rows 670.8 (972.5). Decode bfloat4_b weight bandwidth: 5120x17408
+  130 us = 386 GB/s (stock 178 us, 282 GB/s), 17408x5120 164 us (347), 5120x1024 15 us (75); bfloat8_b 5120x17408
+  208 us = 455 GB/s (stock 250, 379). bf16 aten_mm gains too: decode 5120x17408 440 -> 379 us, M = 128 step 210 -> 128
+  ms (stock 140), M = 256 212 -> 164 (stock 162).
+- What binds now: bfloat4_b B pages one tile per request (B-only 125-132 us for 50 MB at decode, ~400 GB/s); the ring
+  on long K (17408x5120 decode 160 against 132 B-only); 5120x17408 at 512 rows (the 2D K-streamed map, 444 against
+  stock 418 us); 5120x17408 at 2048 rows (no 2D map fits nt = 544: 1D with 5 waves, 3.9 ms against stock 4.1).
+- Tests: `eval/golden_tests/aten_mm/test_block_float.py` (24 cases in six clusters: decode, split-K, prefill, bias,
+  odd sizes, fidelities; plus the refusals; lower-fidelity PCC 0.99 and bf16's relative RMS 0.04 against float64 with
+  B's block-float values); the whole aten_mm golden suite 80 / 80.

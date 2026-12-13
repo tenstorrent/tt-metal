@@ -16,7 +16,8 @@ namespace ttnn {
 //
 //   a                      logical (..., M, K), stored (..., K, M) with transpose_a; bfloat16 or float32, TILE,
 //                          DRAM interleaved
-//   b                      logical (K, N) or (..., K, N) (stored transposed with transpose_b); a's dtype and layout
+//   b                      logical (K, N) or (..., K, N) (stored transposed with transpose_b); a's dtype and layout,
+//                          or block float (bfloat8_b / bfloat4_b) against a bfloat16 a: not transposed, K % 32 == 0
 //   bias                   optional (N,) / (1, N) row bias of a's dtype and layout, DRAM interleaved
 //   compute_kernel_config  default HiFi4, exact math, fp32 DEST accumulation (required), half-sync DEST
 //   output_tensor          preallocated output; must match the spec the op allocates; in place is refused

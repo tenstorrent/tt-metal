@@ -501,6 +501,21 @@ void kernel_main() {
         return;
     }
 
+#ifdef ATEN_MM_ABLATE_COMPUTE  // perf-only ablation: the K windows consumed, no math, the output pushed unfilled
+    if constexpr (num_k_slices == 1) {
+        for (uint32_t block = 0; block < num_blocks_this_core; ++block) {
+            for (uint32_t w = 0; w < num_k_chunks; ++w) {
+                cb_wait_front(cb_a_chunk, bm * k_chunk_tiles);
+                cb_wait_front(cb_b_chunk, k_chunk_tiles * bn);
+                cb_pop_front(cb_a_chunk, bm * k_chunk_tiles);
+                cb_pop_front(cb_b_chunk, k_chunk_tiles * bn);
+            }
+            cb_reserve_back(cb_out_block, block_tiles);
+            cb_push_back(cb_out_block, block_tiles);
+        }
+        return;
+    }
+#endif
     for (uint32_t block = 0; block < num_blocks_this_core; ++block) {
         if constexpr (dest_resident) {
             MaybeDeviceZoneScope("compute_matmul_block");  // occupancy: includes the per-window A / B waits

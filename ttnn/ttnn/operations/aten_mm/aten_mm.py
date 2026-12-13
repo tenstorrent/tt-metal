@@ -5,7 +5,7 @@
 
 C = op(A) @ op(B): A logical (..., M, K) (stored (..., K, M) with transpose_a), B logical (K, N) or
 (..., K, N) (stored (N, K) / (..., N, K) with transpose_b). Output (..., M, N), a.dtype, TILE, DRAM
-interleaved.
+interleaved. B may be block float (bfloat8_b / bfloat4_b) against a bfloat16 A: BLOCK_FLOAT_B.
 
 The operation is the native C++ ttnn.aten_mm (ttnn/cpp/ttnn/operations/aten_mm), which checks this support
 contract and refuses inputs outside it with the same exceptions. This file keeps the contract tables
@@ -85,6 +85,12 @@ SUPPORTED = {
 
 EXCLUSIONS = []
 
+# A block-float B against a bfloat16 A (outside the registry axes, which describe A): a weight held in bfloat8_b /
+# bfloat4_b, as tt-metal's models hold their weights, read as it is (the matrix unit unpacks its blocks). B as matmul
+# reads it (transpose_b=False) with K a multiple of 32; the output is A's dtype. Golden tests:
+# eval/golden_tests/aten_mm/test_block_float.py.
+BLOCK_FLOAT_B = (ttnn.bfloat8_b, ttnn.bfloat4_b)
+
 
 # ---------------------------------------------------------------------------------------------------------------
 # Compute kernel config
@@ -142,7 +148,7 @@ def _check_contract(a, b, transpose_a, transpose_b, compute_kernel_config, bias=
         raise ValueError("aten_mm: a and b must be ttnn.Tensor")
     if len(a.shape) < 2 or len(b.shape) < 2:
         raise ValueError(f"aten_mm: a and b must have rank >= 2, got {list(a.shape)} and {list(b.shape)}")
-    if a.dtype != b.dtype:
+    if a.dtype != b.dtype and not (b.dtype in BLOCK_FLOAT_B and a.dtype == ttnn.bfloat16):
         raise ValueError(f"aten_mm: a and b must have the same dtype, got {a.dtype} and {b.dtype}")
     if a.layout != b.layout:
         raise ValueError(f"aten_mm: a and b must have the same layout, got {a.layout} and {b.layout}")
@@ -190,6 +196,12 @@ def validate(a, b, *, transpose_a=False, transpose_b=False, bias=None, compute_k
     for axis, allowed in SUPPORTED.items():
         if axes[axis] not in allowed:
             raise UnsupportedAxisValue(f"aten_mm: {axis}={axes[axis]!r} not in SUPPORTED {allowed}")
+    if b.dtype in BLOCK_FLOAT_B:
+        if transpose_b:
+            raise UnsupportedAxisValue(f"aten_mm: a {b.dtype} B stored transposed (transpose_b) is not supported")
+        k = logical_shapes(a.shape, b.shape, transpose_a, transpose_b)[0][-1]
+        if k % TILE:
+            raise UnsupportedAxisValue(f"aten_mm: a {b.dtype} B needs K a multiple of {TILE}, got K = {k}")
     for exc in EXCLUSIONS:
         if all(axes.get(key) == value for key, value in exc.items()):
             raise ExcludedCell(f"aten_mm: unsupported combination (refinement candidate): {exc}")

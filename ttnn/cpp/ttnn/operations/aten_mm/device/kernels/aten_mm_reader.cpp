@@ -292,6 +292,23 @@ void kernel_main() {
     // stream_k_windows (K-streamed 2D map, Refinement 7c): B ring slots (0: none). The `b_mcast` channels are then the
     // ring's (one per slot, with a readiness handshake) instead of a resident panel's slices.
     constexpr uint32_t b_stream_depth = get_compile_time_arg_val(bias_args.next_compile_time_args_offset() + 10);
+    // Trimmed A (decode, every image's M <= 32: each A tile holds rows [0, a_trim_rows) only; 0: off): this reader's
+    // own A reads (no A multicast) fetch only those rows of each tile (read_tile_top_rows), 1 / 32 of the bytes at M =
+    // 1; cb_a_in (a_trim_zero_tiles pages) is zeroed once first, so the tiles' other rows stay zero and the output's
+    // padding rows come out zero.
+    // (The device profiler keys zones by a 16-bit hash of name, file and line: moving zones can make two collide.)
+    constexpr uint32_t a_trim_rows = get_compile_time_arg_val(bias_args.next_compile_time_args_offset() + 11);
+    constexpr uint32_t a_trim_zero_tiles = get_compile_time_arg_val(bias_args.next_compile_time_args_offset() + 12);
+    static_assert(
+        a_trim_rows == 0 || (!a_from_writer && !transpose_a && b_mcast_slices == 0 && b_stream_depth == 0),
+        "aten_mm: trimmed A rows only on this reader's own 1D A reads");
+    // Pipelined 1D window stream (stream_windows_pipelined; 0: the one-window-at-a-time loop): up to pipe_depth
+    // windows on the wire ahead of the one compute waits for, in rings of pipe_depth + 1 window slots.
+    constexpr uint32_t pipe_depth = get_compile_time_arg_val(bias_args.next_compile_time_args_offset() + 13);
+    static_assert(
+        pipe_depth == 0 || (!a_from_writer && k_pad_valid == 0 && !has_bias && !transpose_a && b_mcast_slices == 0 &&
+                            b_stream_depth == 0 && num_blocks_m * num_blocks_n > 0),
+        "aten_mm: the pipelined window stream runs this reader's own 1D A and B reads, K tile-aligned, no bias");
     static_assert(
         b_mcast.active == (b_mcast_slices > 0 || b_stream_depth > 0), "aten_mm: one B channel per panel slice / slot");
     static_assert(b_mcast_slices == 0 || b_stream_depth == 0, "aten_mm: a resident B panel or a B ring, not both");
@@ -321,6 +338,12 @@ void kernel_main() {
         dataflow_kernel_lib::McastArgs<a_stream_ct_offset, a_stream_rt_offset>().active == (a_stream_depth > 0),
         "aten_mm: one A ring channel per slot");
     using AStream [[maybe_unused]] = PanelSliceChannels<a_stream_ct_offset, a_stream_rt_offset, a_stream_depth>;
+    // 1D A ring (stream_a_ring_1d): the block-row's A travels in K windows through a ring of a_stream_depth slots from
+    // its injector (one read of A per block-row instead of one per core), B is this core's own pipelined stream.
+    constexpr bool a_ring_1d = a_stream_depth > 0 && b_stream_depth == 0 && b_mcast_slices == 0;
+    static_assert(
+        !a_ring_1d || (pipe_depth > 0 && a_stream_slice_rows == 0 && pipe_depth + a_stream_depth <= 15),
+        "aten_mm: the 1D A ring runs on the pipelined window stream (transaction ids 1..15)");
 
     constexpr uint32_t a_window_tiles = bm * k_chunk_tiles;
     constexpr uint32_t b_window_tiles = k_chunk_tiles * bn;
@@ -398,6 +421,12 @@ void kernel_main() {
     };
     if (b_noc1_share && !a_from_writer) {
         open_noc1();
+    }
+    if constexpr (a_trim_rows != 0) {
+        // Trimmed A: zero cb_a_in once (nothing reserved yet: its write pointer is its base); the window loads then
+        // write only rows [0, a_trim_rows) of each tile, so the other rows stay zero.
+        noc.async_write_zeros(a_cb, a_trim_zero_tiles * a_tile_bytes, {.offset_bytes = 0});
+        noc_async_read_barrier();
     }
 
     // ---- deliver_b_panel (B multicast along block-columns, Refinement 7b): one block per core ----
@@ -866,7 +895,250 @@ void kernel_main() {
         noc_async_atomic_barrier();  // a receiver's readiness acks are NoC atomics
     }
 
-    for (uint32_t i = 0; i < (b_mcast_slices > 0 || b_stream_depth > 0 ? 0 : num_blocks_this_core); ++i) {
+    // ---- stream_windows_pipelined (pipe_depth > 0: the bfloat16 engine's 1D map, this reader's own A, K tile-aligned,
+    // no bias): the core's windows over its blocks in order (block g / W, window g % W; every block of a core covers
+    // the same K range on this engine). Window g goes into ring slot g % (pipe_depth + 1) of cb_a_in and cb_b_chunk
+    // (each ring exactly pipe_depth + 1 windows, so the write pointer steps through the slots in order), its reads
+    // tagged with transaction id 1 + g % pipe_depth on NoC0 (and on NoC1 for this core's B NoC1 share, open from the
+    // start: BRISC never reads here). Up to pipe_depth windows are on the wire ahead of the one compute waits for,
+    // each into slots compute has freed (cumulative reserves, blocking only for the next window), so a window's DRAM
+    // latency hides behind the others' transfers instead of following the previous window's barrier. ----
+    if constexpr (pipe_depth > 0) {
+        constexpr uint32_t pd =
+            pipe_depth != 0 ? pipe_depth : 1;  // guarded divisor: the branch compiles in every build
+        constexpr uint32_t slots = pd + 1;
+        const uint32_t a_ring = get_write_ptr(cb_a_in);  // nothing reserved yet: the rings' first slots
+        const uint32_t b_ring = get_write_ptr(cb_b_chunk);
+        const uint32_t a_window_bytes = a_window_tiles * a_tile_bytes;
+        const uint32_t b_window_bytes = b_window_tiles * b_tile_bytes;
+        const uint32_t windows_per_block = num_k_chunks;
+        const uint32_t num_windows = num_blocks_this_core * windows_per_block;
+        auto issue = [&](uint32_t g) {
+            const uint32_t i = g / windows_per_block;
+            const uint32_t c = g - i * windows_per_block;
+            const uint32_t block_id = block_start + i;
+            const uint32_t m0 = ((block_id / num_blocks_n) % num_blocks_m) * bm;
+            const uint32_t n0 = (block_id % num_blocks_n) * bn;
+            const uint32_t batch_group = block_id / blocks_per_group;
+            const uint32_t valid_rows = (group_m_tiles - m0) < bm ? (group_m_tiles - m0) : bm;
+            const uint32_t valid_cols = (tensor_n_tiles - n0) < bn ? (tensor_n_tiles - n0) : bn;
+            const uint32_t k0 = k_tile_begin + c * k_chunk_tiles;
+            const uint32_t k_width = c == windows_per_block - 1 ? last_k_chunk_tiles : k_chunk_tiles;
+            const uint32_t trid = 1 + g % pd;
+            noc_async_read_set_trid(trid, 0);
+            if (b_noc1_share) {
+                noc_async_read_set_trid(trid, 1);
+            }
+            if constexpr (!ablate_a_read) {
+                load_a_window<tensor_k_tiles, k_chunk_tiles, transpose_a, m_tiles_per_image>(
+                    a_acc,
+                    a_ring + (g % slots) * a_window_bytes,
+                    a_tile_bytes,
+                    batch_group * a_batch_stride_tiles,
+                    m0,
+                    valid_rows,
+                    k0,
+                    k_width,
+                    false,
+                    a_k_pad_plan,
+                    noc,
+                    a_cb,
+                    0,
+                    a_trim_rows);
+            }
+            auto issue_b = [&](auto pass) {
+                load_b_window<
+                    tensor_k_tiles,
+                    tensor_n_tiles,
+                    bn,
+                    transpose_b,
+                    b_column_major_issue,
+                    b_noc1_period,
+                    decltype(pass)::value>(
+                    b_acc,
+                    b_ring + (g % slots) * b_window_bytes,
+                    b_tile_bytes,
+                    batch_group * b_batch_stride_tiles,
+                    n0,
+                    valid_cols,
+                    k0,
+                    k_width,
+                    false,
+                    b_k_pad_plan,
+                    noc,
+                    b_cb,
+                    0,
+                    b_noc1_phase);
+            };
+            if (b_noc1_share) {
+                issue_b(std::integral_constant<BPass, BPass::Balanced>{});
+            } else {
+                issue_b(std::integral_constant<BPass, BPass::AllNoc0>{});
+            }
+        };
+        if constexpr (!a_ring_1d) {
+            MaybeDeviceZoneScope("reader_pipelined");  // occupancy: reserves, issue and per-window waits together
+            uint32_t issued = 0;
+            for (uint32_t g = 0; g < num_windows; ++g) {
+                for (; issued < num_windows && issued < g + pd; ++issued) {
+                    const uint32_t ahead = issued - g;  // windows reserved past the pushed ones
+                    if (ahead > 0 && !(cb_pages_reservable_at_back(cb_a_in, (ahead + 1) * a_window_tiles) &&
+                                       cb_pages_reservable_at_back(cb_b_chunk, (ahead + 1) * b_window_tiles))) {
+                        break;  // compute still holds the slot: issue it on a later window
+                    }
+                    cb_reserve_back(cb_a_in, (ahead + 1) * a_window_tiles);
+                    cb_reserve_back(cb_b_chunk, (ahead + 1) * b_window_tiles);
+                    issue(issued);
+                }
+                const uint32_t trid = 1 + g % pd;
+                noc_async_read_barrier_with_trid(trid, 0);
+                if (b_noc1_share) {
+                    noc_async_read_barrier_with_trid(trid, 1);
+                }
+                cb_push_back(cb_a_in, a_window_tiles);
+                cb_push_back(cb_b_chunk, b_window_tiles);
+            }
+        } else {
+            // ---- stream_a_ring_1d: A window g in ring slot g % a_depth of cb_a_in (the ring exactly a_depth windows)
+            // on ring channel g % a_depth (Flag data-ready + readiness handshake): the block-row's injector reads it
+            // (transaction id pd + 1 + g % a_depth, up to a_depth windows ahead into slots its own compute has freed)
+            // and multicasts it once every receiver acked a free slot (the send returns once its source was read out:
+            // the slot is rewritten a_depth windows later); a receiver reserves its slot (its compute freed it), acks
+            // and waits for the data. B window g: this core's own reads, pd windows ahead (as above). Every core
+            // takes A before waiting for B, in window order (no core waits on a step another core reaches later). ----
+            constexpr uint32_t a_depth = a_stream_depth != 0 ? a_stream_depth : 1;
+            using ARing = RingChannels<a_stream_ct_offset, a_stream_rt_offset, a_stream_depth>;
+            // The sender of window g: slot g % a_depth's injector (one member of the block-row per slot, so the A
+            // reads and multicasts are shared by a_depth cores).
+            auto sends = [&](uint32_t g) { return ARing::should_send(g % a_depth, g / a_depth); };
+            uint32_t a_issued = 0, b_issued = 0;
+            auto issue_a = [&](uint32_t g) {
+                const uint32_t i = g / windows_per_block;
+                const uint32_t c = g - i * windows_per_block;
+                const uint32_t block_id = block_start + i;
+                const uint32_t m0 = ((block_id / num_blocks_n) % num_blocks_m) * bm;
+                const uint32_t batch_group = block_id / blocks_per_group;
+                noc_async_read_set_trid(pd + 1 + g % a_depth, 0);
+#ifndef ATEN_MM_ABLATE_A_READ
+                load_a_window<tensor_k_tiles, k_chunk_tiles, transpose_a, m_tiles_per_image>(
+                    a_acc,
+                    a_ring + (g % a_depth) * a_window_bytes,
+                    a_tile_bytes,
+                    batch_group * a_batch_stride_tiles,
+                    m0,
+                    (group_m_tiles - m0) < bm ? (group_m_tiles - m0) : bm,
+                    k_tile_begin + c * k_chunk_tiles,
+                    c == windows_per_block - 1 ? last_k_chunk_tiles : k_chunk_tiles,
+                    false,
+                    a_k_pad_plan,
+                    noc,
+                    a_cb,
+                    0,
+                    a_trim_rows);
+#else
+                (void)m0;
+                (void)batch_group;
+#endif
+            };
+            auto issue_b = [&](uint32_t g) {
+                const uint32_t i = g / windows_per_block;
+                const uint32_t c = g - i * windows_per_block;
+                const uint32_t block_id = block_start + i;
+                const uint32_t n0 = (block_id % num_blocks_n) * bn;
+                const uint32_t batch_group = block_id / blocks_per_group;
+                const uint32_t valid_cols = (tensor_n_tiles - n0) < bn ? (tensor_n_tiles - n0) : bn;
+                const uint32_t k0 = k_tile_begin + c * k_chunk_tiles;
+                const uint32_t k_width = c == windows_per_block - 1 ? last_k_chunk_tiles : k_chunk_tiles;
+                const uint32_t trid = 1 + g % pd;
+                noc_async_read_set_trid(trid, 0);
+                if (b_noc1_share) {
+                    noc_async_read_set_trid(trid, 1);
+                }
+                auto pass_b = [&](auto pass) {
+                    load_b_window<
+                        tensor_k_tiles,
+                        tensor_n_tiles,
+                        bn,
+                        transpose_b,
+                        b_column_major_issue,
+                        b_noc1_period,
+                        decltype(pass)::value>(
+                        b_acc,
+                        b_ring + (g % slots) * b_window_bytes,
+                        b_tile_bytes,
+                        batch_group * b_batch_stride_tiles,
+                        n0,
+                        valid_cols,
+                        k0,
+                        k_width,
+                        false,
+                        b_k_pad_plan,
+                        noc,
+                        b_cb,
+                        0,
+                        b_noc1_phase);
+                };
+                if (b_noc1_share) {
+                    pass_b(std::integral_constant<BPass, BPass::Balanced>{});
+                } else {
+                    pass_b(std::integral_constant<BPass, BPass::AllNoc0>{});
+                }
+            };
+            MaybeDeviceZoneScope("reader_a_ring_1d");  // injector: A reads + acks + sends; all: B issue + waits
+            for (uint32_t g = 0; g < num_windows; ++g) {
+                // B read-ahead: windows [b_issued, g + pd) whose slots compute has freed (blocking for window g only).
+                for (; b_issued < num_windows && b_issued < g + pd; ++b_issued) {
+                    const uint32_t ahead = b_issued - g;
+                    if (ahead > 0 && !cb_pages_reservable_at_back(cb_b_chunk, (ahead + 1) * b_window_tiles)) {
+                        break;
+                    }
+                    cb_reserve_back(cb_b_chunk, (ahead + 1) * b_window_tiles);
+                    issue_b(b_issued);
+                }
+                if (sends(g)) {
+                    // A read-ahead: the windows this core sends, into its own free slots (blocking for window g only).
+                    if (a_issued < g) {
+                        a_issued = g;
+                    }
+                    for (; a_issued < num_windows && a_issued < g + a_depth; ++a_issued) {
+                        if (!sends(a_issued)) {
+                            continue;  // another member's window: received in turn
+                        }
+                        const uint32_t ahead = a_issued - g;
+                        if (ahead > 0 && !cb_pages_reservable_at_back(cb_a_in, (ahead + 1) * a_window_tiles)) {
+                            break;
+                        }
+                        cb_reserve_back(cb_a_in, (ahead + 1) * a_window_tiles);
+                        issue_a(a_issued);
+                    }
+                    noc_async_read_barrier_with_trid(pd + 1 + g % a_depth, 0);
+#ifndef ATEN_MM_ABLATE_A_MCAST
+                    ARing::send(g % a_depth, noc, a_ring + (g % a_depth) * a_window_bytes, a_window_bytes);
+#endif
+                } else {
+                    cb_reserve_back(cb_a_in, a_window_tiles);
+#ifndef ATEN_MM_ABLATE_A_MCAST
+                    ARing::receive(g % a_depth, g / a_depth, noc);
+#endif
+                }
+                const uint32_t trid = 1 + g % pd;
+                noc_async_read_barrier_with_trid(trid, 0);
+                if (b_noc1_share) {
+                    noc_async_read_barrier_with_trid(trid, 1);
+                }
+                cb_push_back(cb_a_in, a_window_tiles);
+                cb_push_back(cb_b_chunk, b_window_tiles);
+            }
+            noc_async_atomic_barrier();  // a receiver's readiness acks are NoC atomics
+        }
+        noc_async_read_set_trid(0, 0);
+        if (b_noc1_share) {
+            noc_async_read_set_trid(0, 1);
+        }
+    }
+
+    for (uint32_t i = 0; i < (b_mcast_slices > 0 || b_stream_depth > 0 || pipe_depth > 0 ? 0 : num_blocks_this_core);
+         ++i) {
         const uint32_t block_id = block_start + i;
         const uint32_t n_block = block_id % num_blocks_n;
         const uint32_t m_block = (block_id / num_blocks_n) % num_blocks_m;
@@ -941,7 +1213,9 @@ void kernel_main() {
                     has_k_pad,
                     a_k_pad_plan,
                     noc,
-                    a_cb);
+                    a_cb,
+                    0,
+                    a_trim_rows);
             }
             // One B issue pass (BPass) over the window.
             auto issue_b = [&](auto pass) {

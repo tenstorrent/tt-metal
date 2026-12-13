@@ -11,6 +11,8 @@
 #include <fmt/format.h>
 #include <string>
 
+#include <tt-metalium/constants.hpp>
+
 #include "ttnn/tensor/tensor_utils.hpp"
 
 namespace ttnn::operations::aten_mm {
@@ -136,7 +138,11 @@ void check_support(const AtenMmParams& attrs, const AtenMmInputs& t, bool fp32_d
     if (a.logical_shape().rank() < 2 || b.logical_shape().rank() < 2) {
         refuse("aten_mm: a and b must have rank >= 2, got {} and {}", a.logical_shape(), b.logical_shape());
     }
-    if (a.dtype() != b.dtype()) {
+    // A block-float B (a weight held in bfloat8_b / bfloat4_b, as tt-metal's models hold them) against a bfloat16 A:
+    // the matrix unit unpacks B's blocks as it reads them. Only B as matmul reads it (not transposed; a transposed
+    // block-float tile would need its shared exponents regrouped) and a tile-aligned K (no K padding in B's blocks).
+    const bool block_float_b = is_block_float(b.dtype());
+    if (a.dtype() != b.dtype() && !(block_float_b && a.dtype() == DataType::BFLOAT16)) {
         refuse("aten_mm: a and b must have the same dtype, got {} and {}", a.dtype(), b.dtype());
     }
     if (a.layout() != b.layout()) {
@@ -188,6 +194,14 @@ void check_support(const AtenMmParams& attrs, const AtenMmInputs& t, bool fp32_d
     }
     if (a.layout() != Layout::TILE) {
         throw UnsupportedAxisValue(fmt::format("aten_mm: layout={} not in SUPPORTED [TILE]", a.layout()));
+    }
+    if (block_float_b && attrs.transpose_b) {
+        throw UnsupportedAxisValue(
+            fmt::format("aten_mm: a {} B stored transposed (transpose_b) is not supported", b.dtype()));
+    }
+    if (block_float_b && k_a % tt::constants::TILE_WIDTH != 0) {
+        throw UnsupportedAxisValue(fmt::format(
+            "aten_mm: a {} B needs K a multiple of {}, got K = {}", b.dtype(), tt::constants::TILE_WIDTH, k_a));
     }
 }
 

@@ -110,8 +110,8 @@ std::vector<mc::Mcast> pf_make_channels(
         return channels;  // an absent channel set (group_size 0): no channel, no sender
     }
     channels.reserve(p.count);
-    const uint32_t sender = p.first_sender % p.group_size;
     for (uint32_t s = 0; s < p.count; ++s) {
+        const uint32_t sender = (p.first_sender + (s * p.sender_stride)) % p.group_size;
         channels.emplace_back(
             device,
             mc::McastConfig{
@@ -225,6 +225,23 @@ ProgramDescriptor AtenMmProgramFactory::create_descriptor(
                 a_channels.clear();
             }
         }
+    } else if (plan.a_ring_1d) {
+        // The 1D A ring's groups are block-rows too: the same (y, x) order check, the same fallback (per-core A reads).
+        std::vector<AssignedCore> ranked = assignment;
+        std::sort(ranked.begin(), ranked.end(), [](const AssignedCore& l, const AssignedCore& r) {
+            return std::pair{l.core.y, l.core.x} < std::pair{r.core.y, r.core.x};
+        });
+        bool ordered = true;
+        for (uint32_t rank = 0; rank < ranked.size(); ++rank) {
+            ordered = ordered && ranked[rank].unit_start == rank && ranked[rank].num_units == 1;
+        }
+        if (ordered) {
+            try {
+                a_stream_channels = pf_make_channels(mesh, plan.a_stream_mcast, all_cores);
+            } catch (const std::exception&) {
+                a_stream_channels.clear();
+            }
+        }
     }
     const bool a_mcast = !a_channels.empty();
     const bool b_mcast = is_2d;
@@ -247,6 +264,49 @@ ProgramDescriptor AtenMmProgramFactory::create_descriptor(
                                                   : planner::A_CHUNK_DEPTH;
         a_chunk_tiles = depth * a_window_tiles;
     }
+    // Trimmed A (decode): only on this reader's own 1D A reads or the 1D A ring's (no resident A multicast, no 2D map).
+    const bool a_trim = !fp32_regime && !a_mcast && !is_2d && planner::a_trim_rows(in) != 0;
+    // Pipelined 1D window stream (the reader's stream_windows_pipelined): this reader's own A and B, K tile-aligned, no
+    // bias; up to pipe_depth windows on the wire ahead of compute, in rings of pipe_depth + 1 windows (A and B) that
+    // take no more L1 than the one-window-in-flight loop's 2 A + 3 B windows, or 512 KB. A window's reads share one
+    // transaction id, whose counter holds at most NOC_MAX_TRANSACTION_ID_COUNT (255) reads.
+    uint32_t pipe_depth = 0;
+    uint32_t b_chunk_tiles = plan.b_chunk_tiles;
+    if (!fp32_regime && !is_2d && plan.a_stream_depth == 0 && plan.b_stream_depth == 0 && !a_mcast &&
+        in.k_pad_valid == 0 && !has_bias && !attrs.transpose_a && num_k_slices >= 1) {
+        const uint32_t trim = a_trim ? planner::a_trim_rows(in) : 0u;
+        const uint32_t a_reads_per_tile = trim == 0 ? 1u : (trim <= 16 ? 2u : 3u);
+        const uint32_t a_reads = a_window_tiles * a_reads_per_tile;
+        const uint32_t b_reads = k_chunk_tiles * bn;
+        if (!a_stream_channels.empty()) {
+            // The 1D A ring: the planner sized its windows (A_RING_1D_DEPTH A slots, A_RING_1D_B_SLOTS B slots, the
+            // reads per window; the injector's A reads are tagged with their own ids).
+            pipe_depth = planner::A_RING_1D_B_SLOTS - 1;
+            a_chunk_tiles = planner::A_RING_1D_DEPTH * a_window_tiles;
+            b_chunk_tiles = planner::A_RING_1D_B_SLOTS * k_chunk_tiles * bn;
+        } else if (a_reads + b_reads <= 200) {  // A and B share the window's id
+            const uint64_t a_win = static_cast<uint64_t>(a_window_tiles) * in.tile_a;
+            const uint64_t b_win = static_cast<uint64_t>(k_chunk_tiles) * bn * in.tile_b;
+            const uint64_t budget = std::max<uint64_t>(512 * 1024, (2 * a_win) + (3 * b_win));
+            for (uint32_t d = 3; d >= 1; --d) {
+                if ((d + 1) * (a_win + b_win) <= budget) {
+                    pipe_depth = d;
+                    break;
+                }
+            }
+            if (pipe_depth != 0) {
+                a_chunk_tiles = (pipe_depth + 1) * a_window_tiles;
+                b_chunk_tiles = (pipe_depth + 1) * k_chunk_tiles * bn;
+            }
+        }
+    }
+    if (!is_2d && pipe_depth == 0) {
+        a_stream_channels.clear();  // the 1D A ring runs on the pipelined window stream only
+    }
+    const bool a_ring_1d = !is_2d && !a_stream_channels.empty();
+    // B NoC balance period: block-float B's small pages split evenly over the NoCs (planner.hpp).
+    const uint32_t b_noc1_period =
+        is_block_float(t.b.dtype()) ? planner::B_NOC1_PERIOD_BLOCK_FLOAT : planner::B_NOC1_PERIOD;
     ProgramDescriptor desc;
     // Split-K: the roots' gather semaphore on every core, pushed first (its id is a reader / writer compile-time arg);
     // the multicast channels take the ids after it.
@@ -268,7 +328,7 @@ ProgramDescriptor AtenMmProgramFactory::create_descriptor(
         }
         desc.cbs.push_back(std::move(a_cb));
     }
-    desc.cbs.push_back(pf_cb(cb::B_CHUNK, t.b.dtype(), in.tile_b, plan.b_chunk_tiles, all_cores));
+    desc.cbs.push_back(pf_cb(cb::B_CHUNK, t.b.dtype(), in.tile_b, b_chunk_tiles, all_cores));
     desc.cbs.push_back(
         pf_cb(cb::OUT_BLOCK, output.dtype(), in.tile_out, planner::OUT_BLOCK_DEPTH * plan.out_block_tiles, all_cores));
     if (!fp32_regime) {
@@ -322,7 +382,7 @@ ProgramDescriptor AtenMmProgramFactory::create_descriptor(
         ct[reader_ct::CB_PARTIAL_GATHER] = cb::PARTIAL_GATHER;
         ct[reader_ct::SEM_PARTIAL_GATHER] = sem_partial_gather;
         ct[reader_ct::B_COLUMN_MAJOR_ISSUE] = attrs.transpose_b ? 1u : 0u;  // B_STORED_PAGE_ORDER
-        ct[reader_ct::B_NOC1_PERIOD] = planner::B_NOC1_PERIOD;
+        ct[reader_ct::B_NOC1_PERIOD] = b_noc1_period;
         TensorAccessorArgs(*t.a.buffer()).append_to(ct);
         TensorAccessorArgs(*t.b.buffer()).append_to(ct);
         std::vector<uint32_t> bias_ct(reader_bias_ct::COUNT);
@@ -339,10 +399,13 @@ ProgramDescriptor AtenMmProgramFactory::create_descriptor(
         tail[reader_tail_ct::A_READ_AHEAD] = planner::A_READ_AHEAD_SLICES_2D;
         tail[reader_tail_ct::A_READ_SPLIT] = a_read_split;
         tail[reader_tail_ct::A_READ_AFTER_B] = plan.a_read_after_b ? 1u : 0u;
-        tail[reader_tail_ct::A_STREAM_DEPTH] = plan.a_stream_depth;
+        tail[reader_tail_ct::A_STREAM_DEPTH] = a_ring_1d ? planner::A_RING_1D_DEPTH : plan.a_stream_depth;
         tail[reader_tail_ct::A_STREAM_SLICE_ROWS] = plan.a_stream_slice_rows;
         tail[reader_tail_ct::A_STREAM_AHEAD] = 0u;  // A_STREAM_READ_AHEAD = K_STREAM_READ_AHEAD = 0
         tail[reader_tail_ct::B_STREAM_DEPTH] = plan.b_stream_depth;
+        tail[reader_tail_ct::A_TRIM_ROWS] = a_trim ? planner::a_trim_rows(in) : 0u;
+        tail[reader_tail_ct::A_TRIM_ZERO_TILES] = a_trim ? a_chunk_tiles : 0u;
+        tail[reader_tail_ct::PIPE_DEPTH] = pipe_depth;
         ct.insert(ct.end(), tail.begin(), tail.end());
         reader.compile_time_args = std::move(ct);
     }
@@ -383,7 +446,7 @@ ProgramDescriptor AtenMmProgramFactory::create_descriptor(
         TensorAccessorArgs(*t.a.buffer()).append_to(ct);
         std::vector<uint32_t> tail(writer_tail_ct::COUNT);
         tail[writer_tail_ct::A_MULTI_INJECTOR] = 0u;  // A_MCAST_MULTI_INJECTOR = A_MCAST_2D_MULTI_INJECTOR = False
-        tail[writer_tail_ct::A_ISSUE_STAGGER] = 0u;  // A_ISSUE_STAGGER = False
+        tail[writer_tail_ct::A_ISSUE_STAGGER] = 0u;   // A_ISSUE_STAGGER = False
         tail[writer_tail_ct::A_READ_SPLIT] = a_read_split;
         tail[writer_tail_ct::CB_A_LANDED] = cb::A_LANDED;
         tail[writer_tail_ct::A_SLICE_UNIT_ROWS] = plan.a_slice_unit_rows;
@@ -616,7 +679,7 @@ ProgramDescriptor AtenMmProgramFactory::create_descriptor(
         r[reader_rt::B_ISSUE_ROTATION] = 0u;  // B_BANK_STAGGER = False
         r[reader_rt::NUM_CHILDREN] = num_children;
         r[reader_rt::B_NOC1_SHARE] = b_noc1_share ? 1u : 0u;
-        r[reader_rt::B_NOC1_PHASE] = rank % planner::B_NOC1_PERIOD;
+        r[reader_rt::B_NOC1_PHASE] = rank % b_noc1_period;
         r[reader_rt::K_ROTATION] = k_rotation;
         r[reader_rt::ROW_BEGIN] = row_begin;
         r[reader_rt::ROW_END] = row_end;
