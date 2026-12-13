@@ -133,6 +133,7 @@ constexpr std::uint32_t kernel_sub_h = kernel_sub_h_for(M_block_tiles, kernel_su
 
 constexpr auto acc_pack     = llk::pack_modifiers {.l1_acc = llk::Toggle::Runtime};
 constexpr auto row_bcast    = llk::eltwise_binary_modifiers {.bcast = llk::Broadcast::Row};
+constexpr auto row_bcast_acc = llk::eltwise_binary_modifiers {.bcast = llk::Broadcast::Row, .accumulate = true};
 constexpr auto through_srca = llk::copy_modifiers {.straight = false}; // 1.0's Default unpack mode
 
 // v in [1, Max]: f(std::integral_constant<v>).
@@ -237,6 +238,38 @@ inline __attribute__((always_inline)) auto activation(const T& y)
 #endif
 }
 
+// The activation of the fused last K block, on the pack thread's SFPU: math moves on to the next section's add and
+// matmul while pack runs it.
+template <class T>
+inline __attribute__((always_inline)) auto activation_on_pack(const T& y)
+{
+#ifdef SFPU_OP_INIT_ACTIVATION
+    return llk::vec_gelu_tanh<llk::vec_modifiers {.thread = llk::Thread::Pack}>(y);
+#else
+    return y;
+#endif
+}
+
+// Spec experiment B1 (op-level accuracy bound, not 1.0's rounding):
+// - fuse_last_k: with a bias and no ternary, the last K block starts each Dest section at partials + bias (one
+//   add<Row> of K blocks 0..K-2 and the bias row), the matmul adds the last K block onto it, the activation runs on
+//   the pack thread and the section is packed straight to out. No last L1-accumulate pack and no epilogue pass.
+// - addcmul_one_pass: with a broadcast gate, out = (a + s b bias) + (s b) partials in one Dest pass per section
+//   (add<Row>, then mul<Row, accumulate>), s b bias made once per block in the bias slot (s b in the gate slot when
+//   s != 1), instead of 1.0's three passes and two L1 round trips of the intermediate.
+#if defined(FUSE_BIAS) && !defined(FUSE_TERNARY) && !defined(LLK2_MM_NO_FUSE_LAST_K)
+constexpr bool fuse_last_k = K_num_blocks > 1;
+#else
+constexpr bool fuse_last_k = false;
+#endif
+#if defined(FUSE_TERNARY) && !defined(LLK2_MM_NO_ADDCMUL_ONE_PASS)
+constexpr bool addcmul_one_pass = true;
+#else
+constexpr bool addcmul_one_pass = false;
+#endif
+
+constexpr std::uint32_t fp32_one = 0x3f800000u;
+
 } // namespace
 
 void kernel_main()
@@ -284,7 +317,8 @@ void kernel_main()
 
             // Accumulation buffer: the whole block, pushed after the last K block.
             auto acc_block = llk::reserve_back<interm_spec>(dfb_intermediate);
-            for (std::uint32_t k_block = 0; k_block < K_num_blocks; k_block++)
+            constexpr std::uint32_t k_loop_blocks = fuse_last_k ? K_num_blocks - 1 : K_num_blocks;
+            for (std::uint32_t k_block = 0; k_block < k_loop_blocks; k_block++)
             {
                 auto a = llk::peek_front<in0_spec>(dfb_in0);
                 auto b = llk::wait_front<in1_spec>(dfb_in1);
@@ -304,6 +338,42 @@ void kernel_main()
             llk::release(acc_block);
 
 #if !defined(FUSE_TERNARY)
+            if constexpr (fuse_last_k)
+            {
+#ifdef FUSE_BIAS
+                // The last K block with the epilogue, a tile row of chunk-wide sections at a time (the rows and the
+                // chunks that hold this core's part of the block; out rows past it are pushed unwritten, the writer
+                // drops them as it drops 1.0's garbage there).
+                auto a        = llk::peek_front<in0_spec>(dfb_in0);
+                auto b        = llk::wait_front<in1_spec>(dfb_in1);
+                auto partials = llk::wait_front<interm_spec>(dfb_intermediate);
+                auto bias     = llk::wait_front<bias_spec>(dfb_in2);
+                for (std::uint32_t m = 0; m < M_block_tiles; m++)
+                {
+                    auto out_row = llk::reserve_back<out_row_spec>(dfb_out);
+                    if (m < current_M)
+                    {
+                        for (std::uint32_t n0 = 0; n0 < current_N; n0 += chunk)
+                        {
+                            auto acc = llk::add<row_bcast>(row_chunk(partials, m, n0), llk::cols<chunk>(bias, n0), llk::reserve_back<ChunkRing>());
+                            auto y   = llk::matmul(llk::rows<1>(a, m), llk::cols<chunk>(b, n0), acc);
+                            auto z   = activation_on_pack(y);
+                            llk::pack(z, llk::cols<chunk>(out_row, n0));
+                            llk::release(z);
+                        }
+                    }
+                    llk::release(out_row);
+                }
+                llk::release(bias);
+                llk::release(partials);
+                llk::release(b);
+                if (n_block_iter + 1 == N_blocks_per_core) // else in0 stays for the next N block, as in the K loop
+                {
+                    llk::pop_front<in0_spec>(dfb_in0);
+                }
+#endif
+                continue;
+            }
             auto partials = llk::wait_front<interm_spec>(dfb_intermediate);
 #ifdef FUSE_BIAS
             auto bias = llk::wait_front<bias_spec>(dfb_in2);
@@ -331,8 +401,69 @@ void kernel_main()
             llk::release(partials);
 
 #else // FUSE_TERNARY
-      // The intermediate is rewritten in place: its DFB holds exactly one block, so the pack side's write
-      // pointer is the block the unpack side reads (1.0 packs there with pack_tile, no index).
+#ifdef FUSE_BIAS
+            if (addcmul_one_pass && broadcast_ternary_b)
+            {
+                // s b bias, once per block, over the bias row in its own slot (and s b over the gate's when s != 1):
+                // row 0 of each tile is what the Row broadcasts read. The slots are this kernel's until it pops them
+                // (the reader writes them only after the pop).
+                auto bias = llk::wait_front<bias_spec>(dfb_in2);
+                auto gate = llk::wait_front<ternary_b_row_spec>(dfb_ternary_b);
+                // Each thread names the slot by a pointer it has set up: the pack thread initialises only the
+                // write side of a DFB and the unpack thread only the read side. Both are the slot's base here (one
+                // row per DFB, never pushed by this kernel).
+                constexpr bool on_pack = llk::current_thread == llk::Thread::Pack;
+                const llk::Tensor<bias_spec> scaled_bias(on_pack ? llk::write_address(dfb_in2) : bias.address);
+                const llk::Tensor<ternary_b_row_spec> scaled_gate(on_pack ? llk::write_address(dfb_ternary_b) : gate.address);
+                const bool scaled = fused_ternary_scalar != fp32_one;
+                for (std::uint32_t n0 = 0; n0 < N_block_tiles; n0 += chunk)
+                {
+                    auto y = llk::mul(llk::cols<chunk>(gate, n0), llk::cols<chunk>(bias, n0), llk::reserve_back<ChunkRing>());
+                    auto z = llk::vec_mul_scalar(y, fused_ternary_scalar);
+                    llk::pack(z, llk::cols<chunk>(scaled_bias, n0));
+                    llk::release(z);
+                }
+                if (scaled)
+                {
+                    for (std::uint32_t n0 = 0; n0 < N_block_tiles; n0 += chunk)
+                    {
+                        auto y = llk::copy(llk::cols<chunk>(gate, n0), llk::reserve_back<ChunkRing>());
+                        auto z = llk::vec_mul_scalar(y, fused_ternary_scalar);
+                        llk::pack(z, llk::cols<chunk>(scaled_gate, n0));
+                        llk::release(z);
+                    }
+                }
+                // Pack -> unpack hand-off for the two rows: the partials' DFB holds exactly one block, so popping it
+                // and pushing it back (pack side, after the packs above) leaves the block where it is and lets the
+                // unpack side's next wait_front pass only once those packs are in L1.
+                llk::release(llk::wait_front<interm_spec>(dfb_intermediate));
+                llk::release(llk::reserve_back<interm_spec>(dfb_intermediate));
+                auto partials = llk::wait_front<interm_spec>(dfb_intermediate);
+                for (std::uint32_t m = 0; m < M_block_tiles; m++)
+                {
+                    auto residual = llk::wait_front<ternary_a_row_spec>(dfb_ternary_a);
+                    auto out_row  = llk::reserve_back<out_row_spec>(dfb_out);
+                    if (m < current_M)
+                    {
+                        for (std::uint32_t n0 = 0; n0 < current_N; n0 += chunk)
+                        {
+                            auto ab = llk::add<row_bcast>(llk::cols<chunk>(residual, n0), llk::cols<chunk>(scaled_bias, n0), llk::reserve_back<ChunkRing>());
+                            auto y  = llk::mul<row_bcast_acc>(row_chunk(partials, m, n0), llk::cols<chunk>(scaled_gate, n0), ab);
+                            llk::pack(y, llk::cols<chunk>(out_row, n0));
+                            llk::release(y);
+                        }
+                    }
+                    llk::release(out_row);
+                    llk::release(residual);
+                }
+                llk::release(partials);
+                llk::release(gate);
+                llk::release(bias);
+                continue;
+            }
+#endif
+            // The intermediate is rewritten in place: its DFB holds exactly one block, so the pack side's write
+            // pointer is the block the unpack side reads (1.0 packs there with pack_tile, no index).
             const llk::Tensor<interm_spec> in_place(llk::write_address(dfb_intermediate));
 #ifdef FUSE_BIAS
             {
