@@ -274,14 +274,14 @@ ProgramDescriptor AtenMmProgramFactory::create_descriptor(
     }
     // Trimmed A (decode): only on this reader's own 1D A reads or the 1D A ring's (no resident A multicast, no 2D map).
     const bool a_trim = !fp32_regime && !a_mcast && !is_2d && planner::a_trim_rows(in) != 0;
-    // Pipelined 1D window stream (the reader's stream_windows_pipelined): this reader's own A and B, K tile-aligned, no
-    // bias; up to pipe_depth windows on the wire ahead of compute, in rings of pipe_depth + 1 windows (A and B) that
+    // Pipelined 1D window stream (the reader's stream_windows_pipelined): this reader's own A and B, K tile-aligned (a
+    // row bias read per block); up to pipe_depth windows on the wire ahead of compute, in rings of pipe_depth + 1 windows (A and B) that
     // take no more L1 than the one-window-in-flight loop's 2 A + 3 B windows, or 512 KB. A window's reads share one
     // transaction id, whose counter holds at most NOC_MAX_TRANSACTION_ID_COUNT (255) reads.
     uint32_t pipe_depth = 0;
     uint32_t b_chunk_tiles = plan.b_chunk_tiles;
     if (!fp32_regime && !is_2d && plan.a_stream_depth == 0 && plan.b_stream_depth == 0 && !a_mcast &&
-        in.k_pad_valid == 0 && !has_bias && !attrs.transpose_a && num_k_slices >= 1) {
+        in.k_pad_valid == 0 && !attrs.transpose_a && num_k_slices >= 1) {
         const uint32_t trim = a_trim ? planner::a_trim_rows(in) : 0u;
         const uint32_t a_reads_per_tile = trim == 0 ? 1u : (trim <= 16 ? 2u : 3u);
         const uint32_t a_reads = a_window_tiles * a_reads_per_tile;

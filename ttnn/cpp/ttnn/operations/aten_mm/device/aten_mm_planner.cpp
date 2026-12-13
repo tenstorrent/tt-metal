@@ -739,7 +739,7 @@ struct Solver {
     // DRAM once, as a resident panel's would.
     bool ring_1d_applies(i64 num_blocks, i64 num_blocks_n, i64 bm, i64 bn) const {
         return !in.fp32 && num_blocks <= num_grid_cores && num_blocks_n >= A_RING_1D_MIN_GROUP && in.k_pad_valid == 0 &&
-               !in.has_bias && !in.transpose_a && ring_k_chunk_max(bm, bn) >= A_RING_1D_MIN_K_CHUNK_TILES;
+               !in.transpose_a && ring_k_chunk_max(bm, bn) >= A_RING_1D_MIN_K_CHUNK_TILES;
     }
 
     // Bank-strided B columns (Plan::b_stride_banks) for a 1D blocking (bm, bn) served by the 1D A ring: its n-blocks
@@ -1251,7 +1251,7 @@ Plan Solver::solve() const {
     // A panel is at most A_RING_1D_MULTI_INJECTOR_BYTES, else one per slot (members s * cores / slots), so one core's
     // reads do not bound the stream (bfloat4_b, M = 128: 17408x5120 326 -> 274 us, 6144x5120 119 -> 102; decode, small
     // panels: one is faster, 5120x17408 130 against 134 us; rotating senders would need rectangular groups). The
-    // reader's pipelined window stream carries it: K tile-aligned, no bias, A not stored transposed.
+    // reader's pipelined window stream carries it: K tile-aligned, A not stored transposed (a row bias read per block).
     TT_FATAL(strided_nbn == 0 || (ring_1d && !a_mcast_present), "aten_mm: bank-strided B columns ride the 1D A ring");
     if (ring_1d && !a_mcast_present) {
         p.a_ring_1d = true;

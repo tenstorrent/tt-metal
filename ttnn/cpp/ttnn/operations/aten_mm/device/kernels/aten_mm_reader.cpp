@@ -257,13 +257,19 @@ FORCE_INLINE void load_b_window_strided(
 // long that DRAM hot spot lasts.
 template <typename Accessor>
 FORCE_INLINE void load_bias_row0(
-    const Accessor& bias_acc, uint32_t bias_l1, uint32_t bias_tile_bytes, uint32_t n0, uint32_t valid_cols) {
+    const Accessor& bias_acc,
+    uint32_t bias_l1,
+    uint32_t bias_tile_bytes,
+    uint32_t n0,
+    uint32_t valid_cols,
+    uint32_t col_step = 1) {
     const uint32_t face_bytes = bias_tile_bytes / 4;
     const uint32_t row_bytes = face_bytes / 16;
     for (uint32_t c = 0; c < valid_cols; ++c) {
         const uint32_t l1 = bias_l1 + c * bias_tile_bytes;
-        noc_async_read(bias_acc.get_noc_addr(n0 + c, 0), l1, row_bytes);
-        noc_async_read(bias_acc.get_noc_addr(n0 + c, face_bytes), l1 + face_bytes, row_bytes);
+        const uint32_t page = n0 + c * col_step;
+        noc_async_read(bias_acc.get_noc_addr(page, 0), l1, row_bytes);
+        noc_async_read(bias_acc.get_noc_addr(page, face_bytes), l1 + face_bytes, row_bytes);
     }
 }
 
@@ -343,9 +349,9 @@ void kernel_main() {
     static_assert(b_stride_banks == 0 || (pipe_depth > 0 && !transpose_b && tensor_n_tiles % b_stride_banks == 0),
                   "aten_mm: bank-strided B columns on the pipelined stream, B not transposed");
     static_assert(
-        pipe_depth == 0 || (!a_from_writer && k_pad_valid == 0 && !has_bias && !transpose_a && b_mcast_slices == 0 &&
+        pipe_depth == 0 || (!a_from_writer && k_pad_valid == 0 && !transpose_a && b_mcast_slices == 0 &&
                             b_stream_depth == 0 && num_blocks_m * num_blocks_n > 0),
-        "aten_mm: the pipelined window stream runs this reader's own 1D A and B reads, K tile-aligned, no bias");
+        "aten_mm: the pipelined window stream runs this reader's own 1D A and B reads, K tile-aligned");
     static_assert(
         b_mcast.active == (b_mcast_slices > 0 || b_stream_depth > 0), "aten_mm: one B channel per panel slice / slot");
     static_assert(b_mcast_slices == 0 || b_stream_depth == 0, "aten_mm: a resident B panel or a B ring, not both");
@@ -379,8 +385,8 @@ void kernel_main() {
     // its injector (one read of A per block-row instead of one per core), B is this core's own pipelined stream.
     constexpr bool a_ring_1d = a_stream_depth > 0 && b_stream_depth == 0 && b_mcast_slices == 0;
     static_assert(
-        !a_ring_1d || (pipe_depth > 0 && a_stream_slice_rows == 0 && pipe_depth + a_stream_depth <= 15),
-        "aten_mm: the 1D A ring runs on the pipelined window stream (transaction ids 1..15)");
+        !a_ring_1d || (pipe_depth > 0 && a_stream_slice_rows == 0 && pipe_depth + a_stream_depth + 1 <= 15),
+        "aten_mm: the 1D A ring runs on the pipelined window stream (transaction ids 1..15, the last the bias's)");
 
     constexpr uint32_t a_window_tiles = bm * k_chunk_tiles;
     constexpr uint32_t b_window_tiles = k_chunk_tiles * bn;
@@ -944,8 +950,8 @@ void kernel_main() {
         noc_async_atomic_barrier();  // a receiver's readiness acks are NoC atomics
     }
 
-    // ---- stream_windows_pipelined (pipe_depth > 0: the bfloat16 engine's 1D map, this reader's own A, K tile-aligned,
-    // no bias): the core's windows over its blocks in order (block g / W, window g % W; every block of a core covers
+    // ---- stream_windows_pipelined (pipe_depth > 0: the bfloat16 engine's 1D map, this reader's own A, K tile-aligned;
+    // a row bias read per block): the core's windows over its blocks in order (block g / W, window g % W; every block of a core covers
     // the same K range on this engine). Window g goes into ring slot g % (pipe_depth + 1) of cb_a_in and cb_b_chunk
     // (each ring exactly pipe_depth + 1 windows, so the write pointer steps through the slots in order), its reads
     // tagged with transaction id 1 + g % pipe_depth on NoC0 (and on NoC1 for this core's B NoC1 share, open from the
@@ -962,6 +968,59 @@ void kernel_main() {
         const uint32_t b_window_bytes = b_window_tiles * b_tile_bytes;
         const uint32_t windows_per_block = num_k_chunks;
         const uint32_t num_windows = num_blocks_this_core * windows_per_block;
+        // Row bias: block i's bias row tiles are read (transaction id bias_trid) ahead of it (block 0's before the first
+        // window, block i + 1's once block i's last window is pushed) and pushed with its first window (compute's
+        // DEST-resident block preloads them before its first K window); the bias CB holds two blocks' rows.
+        constexpr uint32_t bias_trid = pd + (a_ring_1d ? a_stream_depth : 0) + 1;
+        auto bias_issue = [&](uint32_t i) {
+            if constexpr (has_bias) {
+                const uint32_t block_id = block_start + i;
+                const uint32_t j = block_id % num_blocks_n;
+                uint32_t n_first = j * bn, valid_cols, col_step = 1;
+                if constexpr (b_stride_banks != 0) {
+                    constexpr uint32_t sb = b_stride_banks != 0 ? b_stride_banks : 1;
+                    constexpr uint32_t residue_cols = tensor_n_tiles / sb;
+                    const uint32_t q0 = (j / sb) * bn;
+                    n_first = j % sb + sb * q0;
+                    valid_cols = (residue_cols - q0) < bn ? (residue_cols - q0) : bn;
+                    col_step = sb;
+                } else {
+                    valid_cols = (tensor_n_tiles - n_first) < bn ? (tensor_n_tiles - n_first) : bn;
+                }
+                cb_reserve_back(cb_bias, bn);
+                noc_async_read_set_trid(bias_trid, 0);
+#ifndef ATEN_MM_ABLATE_BIAS_READ
+                load_bias_row0(bias_acc, get_write_ptr(cb_bias), bias_tile_bytes, n_first, valid_cols, col_step);
+#else
+                (void)n_first;
+                (void)valid_cols;
+                (void)col_step;
+#endif
+                noc_async_read_set_trid(0, 0);
+            }
+        };
+        // At window g, before its push: the block's bias rows (its first window).
+        auto bias_first = [&](uint32_t g) {
+            if constexpr (has_bias) {
+                if (g % windows_per_block == 0) {
+                    noc_async_read_barrier_with_trid(bias_trid, 0);
+                    cb_push_back(cb_bias, bn);
+                }
+            }
+        };
+        // After window g's push: the next block's bias reads (its last window).
+        auto bias_last = [&](uint32_t g) {
+            if constexpr (has_bias) {
+                if (g % windows_per_block == windows_per_block - 1 && g / windows_per_block + 1 < num_blocks_this_core) {
+                    bias_issue(g / windows_per_block + 1);
+                }
+            }
+        };
+        if constexpr (has_bias) {
+            if (num_windows > 0) {
+                bias_issue(0);
+            }
+        }
         auto issue = [&](uint32_t g) {
             const uint32_t i = g / windows_per_block;
             const uint32_t c = g - i * windows_per_block;
@@ -1039,6 +1098,7 @@ void kernel_main() {
                     cb_reserve_back(cb_b_chunk, (ahead + 1) * b_window_tiles);
                     issue(issued);
                 }
+                bias_first(g);
                 const uint32_t trid = 1 + g % pd;
                 noc_async_read_barrier_with_trid(trid, 0);
                 if (b_noc1_share) {
@@ -1046,6 +1106,7 @@ void kernel_main() {
                 }
                 cb_push_back(cb_a_in, a_window_tiles);
                 cb_push_back(cb_b_chunk, b_window_tiles);
+                bias_last(g);
             }
         } else {
             // ---- stream_a_ring_1d: A window g in ring slot g % a_depth of cb_a_in (the ring exactly a_depth windows)
@@ -1188,6 +1249,7 @@ void kernel_main() {
                     ARing::receive(g % a_depth, g / a_depth, noc);
 #endif
                 }
+                bias_first(g);
                 const uint32_t trid = 1 + g % pd;
                 noc_async_read_barrier_with_trid(trid, 0);
                 if (b_noc1_share) {
@@ -1195,6 +1257,7 @@ void kernel_main() {
                 }
                 cb_push_back(cb_a_in, a_window_tiles);
                 cb_push_back(cb_b_chunk, b_window_tiles);
+                bias_last(g);
             }
             noc_async_atomic_barrier();  // a receiver's readiness acks are NoC atomics
         }
