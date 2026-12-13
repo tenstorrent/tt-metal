@@ -107,6 +107,25 @@ def test_bw_mixed_zero_pole_follows_each_lane(device, op):
     _assert_pole_sign(op, x, g, tx, tg)
 
 
+# A subnormal gradient is nonzero, so the pole keeps its sign instead of becoming NaN.
+@run_for_wormhole_b0_or_blackhole("the fused BF16 kernel exists for Blackhole and Wormhole only")
+@pytest.mark.parametrize("op", POLE_OPS)
+@pytest.mark.parametrize("zero", [0.0, -0.0], ids=["pos_zero", "neg_zero"])
+@pytest.mark.parametrize("grad", [2.0**-133, -(2.0**-133)], ids=["pos", "neg"])
+def test_bw_pole_keeps_the_sign_of_a_subnormal_gradient(device, op, zero, grad):
+    x, g, tx, tg = _pole_pair([zero] * NUMEL, [grad] * NUMEL, device)
+    _assert_pole_sign(op, x, g, tx, tg)
+
+
+# A NaN gradient gives NaN away from the poles too.
+@run_for_wormhole_b0_or_blackhole("the fused BF16 kernel exists for Blackhole and Wormhole only")
+@pytest.mark.parametrize("op", POLE_OPS)
+@pytest.mark.parametrize("value", [2.0, 1e-30], ids=["two", "small"])
+def test_bw_nan_gradient_gives_nan(device, op, value):
+    x, g, tx, tg = _pole_pair([value] * NUMEL, [float("nan")] * NUMEL, device)
+    _assert_pole_sign(op, x, g, tx, tg)
+
+
 def _bits_pair(bits_values, grad_values, device):
     """A pole pair whose inputs are raw BF16 bit patterns, stored through int16 like the nightly
     suites store theirs."""

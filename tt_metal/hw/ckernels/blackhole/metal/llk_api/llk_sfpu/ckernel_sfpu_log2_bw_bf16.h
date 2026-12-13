@@ -31,10 +31,6 @@ inline void calculate_log2_bw_bf16() {
         }
         vFloat factor = r * constant;
         vFloat grad = dst_reg[32 + d];
-        // A NaN gradient of either sign gives torch's NaN: the pole's copysgn and Wormhole's multiply
-        // would keep a negative one's sign, which the pack stores as -inf.
-        v_if(sfpi::is_nan(grad)) { grad = std::numeric_limits<float>::quiet_NaN(); }
-        v_endif;
         vFloat product = grad * factor;
         vFloat result = convert<vFloat16b>(product, RoundMode::Nearest);
         v_if(setsgn(product, 0) == 0.0f) {
@@ -46,27 +42,25 @@ inline void calculate_log2_bw_bf16() {
             v_endif;
         }
         v_endif;
-        v_if(setsgn(factor, 0) < 1.1754943508222875e-38f) { result = 0.0f; }
-        v_endif;
         // DEST holds x as BF16 bits: exponent 7:0, mantissa 14:8, sign 15 (not the encoding's 0x7f80, 0x007f).
         vUInt raw = dst_reg[d].mode<::sfpi::DataLayout::U16>();
-        {
-            vFloat x = dst_reg[d];
-            vFloat q = x + 0.0f;
-            v_if(setsgn(q, 0) == 0.0f) {
-                vFloat infinity = sFloat16b(std::numeric_limits<float>::infinity());
-                // Only the exact -0.0 pattern (sign 15 set, exponent 7:0 and mantissa 14:8 zero)
-                // flips the pole. Negative subnormals flush to zero like +0 and keep its pole.
-                result = copysgn(infinity, grad);
-                v_if((raw & 0x8000) != 0 && (raw & 0x7fff) == 0) { result = -result; }
-                v_endif;
-                v_if(setsgn(grad, 0) == 0.0f || as<vInt>(setsgn(grad, 0)) > 0x7f800000) {
-                    result = std::numeric_limits<float>::quiet_NaN();
-                }
-                v_endif;
-            }
+        // A zero or subnormal x (zero exponent, flushed by the SFPU) takes the pole. Only the exact -0.0
+        // pattern flips its sign, so a negative subnormal keeps the +0 pole.
+        v_if((raw & 0x00ff) == 0) {
+            vFloat infinity = sFloat16b(std::numeric_limits<float>::infinity());
+            result = copysgn(infinity, grad);
+            v_if(raw == 0x8000) { result = -result; }
+            v_endif;
+            v_if(setsgn(grad, 0) == 0.0f) { result = std::numeric_limits<float>::quiet_NaN(); }
             v_endif;
         }
+        v_endif;
+        // A NaN gradient of either sign gives torch's NaN. The multiply and the copysgn above can keep a
+        // negative one's sign, which the pack stores as -inf.
+        v_if(sfpi::is_nan(grad)) { result = std::numeric_limits<float>::quiet_NaN(); }
+        v_endif;
+        v_if(setsgn(factor, 0) < 1.1754943508222875e-38f) { result = 0.0f; }
+        v_endif;
         // An infinite x takes the derivative's limit and a NaN gives NaN.
         v_if((raw & 0x00ff) == 0x00ff) {
             result = 0.0f;
