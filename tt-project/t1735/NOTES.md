@@ -46,3 +46,31 @@ Next step:
   (2) `after1735.sh` to copy rows, wav and rt files there after each job; (3) the ErosMax body (a patched copy of
   `/home/smarton/fasth3/data/t1707/eros/drive1707e.py` on the tip tree, 6 forwards) as a second chain `chain-eros` after
   `chain-lx.done`; (4) ROWS notes, sheet, result.json. Hand off `waiting` on the chain's rc file if jobs outlast 23:40 PST.
+
+## 22:43 PST 12-12: state after compaction 5
+
+Done since the launch:
+- CPU measure script `measure1735.py` (here; runs on yyz2-c31u02 as /mnt/raid/smarton/fasth3-t1735/scripts/measure1735.py):
+  `anchors` (recordings only, plus the round trip of each voice when an rt dir is given) and `clips` (per wav: whisper
+  medium.en text, WER against the line and against each reference's transcript, ECAPA cosine to A and B on the whole
+  track and on the speech span). One row per clip, appended; a rerun skips names it has.
+- Anchors on the recordings (c31u02 work/anchors.json): S_same(A) 0.8323 (ten more utterances 0.63 / 0.79 / 0.86),
+  S_same(B) 0.4712 (ten more 0.60 / 0.67 / 0.74), S_other 0.3116 (highest of 144 pairs; the two references 0.0019).
+- Rule addendum of 22:39 PST in /home/smarton/fasth3/data/voice-match/RULE-voice.txt, written before any clip:
+  a clip is "matches" only if it also passes every "partly" line (B's own bar would lie under the partly bar).
+- `after1735.sh <label>`: after each broker job the chain copies wav/, rt/ and results.jsonl to c31u02, starts the
+  measures there and copies measures-<label>.jsonl and anchors-<label>.json back to out/<label>/. Not yet run end to end.
+- The route to the Beanfield hosts (loopback forward) was refused at about 22:38 PST and came back; no tunnel of ours.
+
+Open:
+- The LightX2V chain (detached, chain1735.rc in run 6805) has been refused by blx04's gate 7 times by 22:42 PST
+  (another FastH3 job, then another owner's job waiting). chain_job retries every 60 s, 150 tries.
+- ErosMax: drive1735.py has no ErosMax support. Port from /home/smarton/fasth3/data/t1707/eros/drive1707e.py:
+  XFILE / FORWARDS from env, _NEED, CLS = pm.MiniMaxH3Pipeline if XFILE, refs order (the caller's references first),
+  create_pipeline without the adapter arguments, the model_load row. Body run1735e.sh = run1735.sh with the exports of
+  /home/smarton/fasth3/data/t1707/eros/run1707e.sh (TT_DIT_CACHE_DIR=/home/smarton/fasth3/data/t1707/eros/dit_cache,
+  T1707_FORWARDS=6) on the tip tree and build 7521c0d87053. Then chain `chain-eros` once chain-lx.done exists.
+- judge script (rule + addendum per clip and per recipe), sync proxy, sheet, ROWS notes, overhead rows, hand-off.
+
+Next step: check /home/smarton/fasth3/data/t1735/chain-steps.log; when lx-ref has run, read out/lx-ref/results.jsonl
+and measures-lx-ref.jsonl, send the first ROWS note and `ttp obligation progress o691`.
