@@ -262,6 +262,8 @@ struct GeluErfBody : ckl::UnaryOp<GeluErfBody<Rne, Mode, Slot>, Slot> {
         MATH((_llk_math_eltwise_sfpu_done_()));
     }
 };
+// gelu-bf16: the bfloat16 path's own body (aten_unary_sfpu.hpp, aten_unary_gelu_bf16): no DEST table.
+ATEN_UNARY_BODY_ELEMENT(GeluBf16Body, ::SfpuType::gelu, aten_unary_gelu_bf16_init, aten_unary_gelu_bf16)
 #elif defined(ATEN_UNARY_OP_GELU_TANH)
 ATEN_UNARY_BODY_ELEMENT(GeluTanhBody, ::SfpuType::gelu_tanh, aten_unary_gelu_tanh_init, aten_unary_gelu_tanh)
 #elif defined(ATEN_UNARY_OP_ERF)
@@ -321,7 +323,7 @@ using FloatOp = TanhScoped<M>;
 using Bf16Op = InLoopRne<FloatOp, M>;
 #elif defined(ATEN_UNARY_OP_GELU)
 using FloatOp = GeluErfBody<false, M>;
-using Bf16Op = GeluErfBody<true, M>;
+using Bf16Op = GeluBf16Body<true, M>;  // gelu-bf16: within 1 bf16 ULP over x > -4.4, half the instructions
 #elif defined(ATEN_UNARY_OP_GELU_TANH)
 using FloatOp = GeluTanhBody<false, M>;
 using Bf16Op = GeluTanhBody<true, M>;
