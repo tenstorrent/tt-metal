@@ -138,6 +138,7 @@ struct copy_params
     bool dest_fp32;           ///< 32-bit Dest mode
     DataFormat src_a_format;  ///< the format in SrcA, which MOVA2D reads
     bool tilize;              ///< through SrcA, rows interleaved by the unpacker's tileize mode: move them into face order
+    bool row_major;           ///< a tilize (reordered or not): the Src zero flag follows the operand rule (copy_src_zero_flag)
     bool add_zero;            ///< through SrcA into a 32-bit Dest, plain: ELWADD SrcA + a cleared SrcB bank, not MOVA2D
                               ///< (resolver/copy.h copy_adds_zero; see copy_through_fpu)
     bool untilize = false;    ///< through SrcA into a 16-bit Dest: place the faces as pack<.untilize> reads them (copy_untilize_tile)
@@ -155,7 +156,9 @@ constexpr copy_params copy_params_from(const Plan& plan)
         .transpose    = plan.math.transpose_faces,
         .dest_fp32    = plan.math.dest_fp32,
         .src_a_format = plan.math.format,
-        .tilize       = plan.in0.layout == Layout::RowMajor,
+        // Straight to Dest, or with the rows left interleaved: no reorder (resolver/copy.h); a plain MOVA2D transfer.
+        .tilize       = plan.in0.layout == Layout::RowMajor && plan.in0.to != Where::Dest && !plan.math.interleaved_rows,
+        .row_major    = plan.in0.layout == Layout::RowMajor,
         .add_zero     = plan.in0.to == Where::SrcA && plan.in0.layout != Layout::RowMajor && !plan.math.transpose_faces && plan.math.dest_fp32,
         .untilize     = plan.math.untilize,
         .dest_remap   = plan.math.dest_remap,
@@ -488,7 +491,7 @@ inline __attribute__((always_inline)) void copy_untilize_tiles(std::integer_sequ
 
 constexpr std::uint32_t copy_src_zero_flag(const copy_params& params)
 {
-    if (params.tilize || params.transpose)
+    if (params.row_major || params.transpose)
     {
         return src_zero_flag_disabled(params.src_a_format, params.src_a_format) ? 1u : 0u;
     }

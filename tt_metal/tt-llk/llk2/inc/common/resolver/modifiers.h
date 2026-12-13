@@ -92,6 +92,11 @@ struct copy_modifiers
     /// same way for every unit, so it changes nothing else; it must not change under Dest data that is still live,
     /// so ask for it on the launch's first math op (and on any later one, where it is a no-op). .untilize implies it
     bool dest_remap = false;
+    /// tilize only: leave each tile's rows as the unpacker's tileize mode interleaves them (face 0's row r at Dest row 2r,
+    /// face 1's at 2r + 1, faces 2 and 3 the same from row 32), for pack<.interleaved_rows> to write in face order
+    /// (LLK 1.0's tilize_block with PackMode::Tilize; extension llk2.ext.tilize32). Through SrcA it saves math the row
+    /// reorder; straight to Dest (Float32) it is required, as nothing there can reorder the rows
+    bool interleaved_rows = false;
 };
 
 /// Modifiers of every SFPU function (vec_silu, vec_tanh, vec_exp, ...): one family, one struct. What a function does
@@ -131,6 +136,10 @@ struct pack_modifiers
     bool sum_tiles = false;       ///< dst is one tile: every tile of src is added up into it, in dst's format in L1 (the packer's
                                   ///< L1 accumulation from the second tile on). l1_acc then says what the first tile does:
                                   ///< Off overwrites dst (dst = the sum), On adds as well (dst += the sum)
+    /// src's rows are as copy<.tilize> straight to Dest leaves them (llk2.ext.tilize32): in each Dest tile, face 0's row
+    /// r at row 2r, face 1's at 2r + 1, faces 2 and 3 the same from row 32. The packer writes the faces in order
+    /// (LLK 1.0's PackMode::Tilize). 32x32 tiles; no l1_acc, no sum_tiles
+    bool interleaved_rows = false;
 };
 
 } // namespace llk

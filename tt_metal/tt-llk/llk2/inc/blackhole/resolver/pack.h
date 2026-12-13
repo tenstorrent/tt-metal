@@ -39,6 +39,9 @@
 // one tile row of 1..8 tiles written behind copy<.dest_remap>, dst the window of the whole row (row pitch = its width),
 // the bytes of LLK 1.0's pack_untilize_block / pack_untilize_dest with block_ct_dim = full_ct_dim. Float16_b, 16-bit Dest.
 //
+// interleaved_rows (llk2.ext.tilize32): src's rows are as copy<.tilize> straight to Dest leaves them, and the packer
+// writes the faces in order (llk_lib/pack.h, "Interleaved rows"). 32x32 tiles, no l1_acc, no sum_tiles.
+//
 // Not ported: untilize of other formats and wider rows, a block narrower than the output row (full_ct_dim > block_ct_dim), other tile sizes, a window of a wider tile grid as dst (several tile rows of some of a
 // tensor's tile columns: PackPlan has no tile-row step).
 
@@ -206,8 +209,10 @@ constexpr Accepts pack_accepts(const Spec& src, const Spec& dst, const pack_modi
     // sum_tiles adds every tile but the first into L1 whatever l1_acc says, so it needs a format L1 can add as well.
     // untilize: one tile row of 2..4 Float16_b tiles and nothing else (pack_untilize_accepts).
     // A tiny dst: neither (not ported).
+    // interleaved_rows: 32x32 L1 tiles, neither l1_acc nor sum_tiles (not ported).
     const bool modifiers = ((mods.l1_acc == Toggle::Off && !mods.sum_tiles) || (pack_l1_accumulates(dst.format) && !tiny)) &&
-                           (!mods.untilize || pack_untilize_accepts(src, dst, mods, settings));
+                           (!mods.untilize || pack_untilize_accepts(src, dst, mods, settings)) &&
+                           (!mods.interleaved_rows || (!tiny && mods.l1_acc == Toggle::Off && !mods.sum_tiles));
     // A run-time size (resolver/work_counts.h): tile rows, or the tile columns of one tile row (Dest tile i goes to L1
     // tile i). src, as the op that wrote it returned it, and dst mark the same size; a src that marks none is a whole
     // Dest section of which dst's count is packed. With sum_tiles the count is src's (dst is one tile).
@@ -258,6 +263,7 @@ constexpr Plan pack_plan(const Spec& src, const Spec& dst, const pack_modifiers&
         .dest_fp32  = is_32bit_format(src.format),
         .sum_tiles  = mods.sum_tiles,
         .untilize_tiles = mods.untilize && is_row_major(dst),
+        .interleaved_rows = mods.interleaved_rows,
     };
     return {.in0 = {}, .in1 = {}, .walk = {}, .math = {}, .pack = pack, .work = work};
 }

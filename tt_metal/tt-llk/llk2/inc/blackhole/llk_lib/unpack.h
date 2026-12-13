@@ -44,7 +44,9 @@
 // writes the whole tile; the next tile is one tile width of a row further on (the stream's tile_words), stepped by the
 // base-address rewrite. In SrcA the rows come out interleaved: SrcA row 2k holds the left half (face 0 or 2) of tile
 // row k of the top or bottom face row, row 2k + 1 its right half; math puts them in face order (llk_lib/copy.h). 1.0
-// leaves them so and has the packer undo it (PackMode::Tilize).
+// leaves them so and has the packer undo it (PackMode::Tilize). A row-major stream to Dest (llk2.ext.tilize32, Float32)
+// is the same UNPACR to Dest (unpack_tile_to_dest): the interleaved rows land in Dest and stay so, and pack undoes them
+// (pack<.interleaved_rows>), as in 1.0.
 //
 // Unpack to Dest. A stream whose Plan says Where::Dest goes through unpacker 0 to Dest instead of SrcA (32-bit
 // formats with a 32-bit Dest; see unpack_tile_to_dest and unpack_dest_write_begin below). Its tiles land one after another
@@ -717,8 +719,8 @@ inline __attribute__((always_inline)) void unpack_write_descriptor_and_config()
     constexpr cfg::Sec S = Un.section;
     constexpr bool row_major = St.layout == Layout::RowMajor;
     static_assert(
-        !row_major || (Un.index == 0 && !St.to_dest && !St.transpose && St.broadcast == Broadcast::None && !St.first_row_only),
-        "a row-major (tilize) stream is unpacker 0 to SrcA, whole tiles, not transposed");
+        !row_major || (Un.index == 0 && !St.transpose && St.broadcast == Broadcast::None && !St.first_row_only),
+        "a row-major (tilize) stream is unpacker 0 to SrcA or Dest, whole tiles, not transposed");
     static_assert(!row_major || (St.row_pitch_words > 0 && St.row_pitch_words <= 0xffff), "the tileize shift amount is 16 bits of L1 words");
     // Row-major: the whole tile is one X run (Z dim 1); the shift amount, 16 bits across the four context fields.
     constexpr std::uint32_t x_dim = row_major ? St.num_faces * St.face_r_dim * face_cols : XDim;

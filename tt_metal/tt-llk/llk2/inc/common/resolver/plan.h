@@ -242,6 +242,7 @@ struct MathPlan
     VecAccuracy vec_accuracy = VecAccuracy::DestFormat; ///< the SFPU functions: Bf16 runs the 16-bit Dest's arithmetic on a 32-bit Dest
     bool untilize         = false;                ///< copy: place the tiles in Dest as pack<.untilize> reads them (llk_lib/copy.h)
     bool dest_remap       = false;                ///< copy: Dest's address remap on before writing (once per launch; llk_lib/copy.h)
+    bool interleaved_rows    = false; ///< copy's tilize: leave the rows as the unpacker interleaves them (copy_modifiers::interleaved_rows)
 };
 
 /// What the packer does.
@@ -259,6 +260,7 @@ struct PackPlan
     bool sum_tiles = false;   ///< every Dest tile goes to the same L1 tile: the first as l1_acc says, the rest added into it
     bool untilize_tiles = false; ///< untilize of ordinary Dest tiles to a row-major window (1.0's pack_untilize), not of a
                                  ///< copy<.untilize> layout
+    bool interleaved_rows = false; ///< Dest rows as copy<.tilize> straight to Dest leaves them (pack_modifiers::interleaved_rows)
 };
 
 /// What every unit does for one Compute API call.
