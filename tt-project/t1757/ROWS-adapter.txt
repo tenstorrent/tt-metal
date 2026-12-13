@@ -83,7 +83,7 @@ Earlier rows: the main row (ef845e9eb28a) and the "as served" row both loaded v1
    v1.2  seed 42 first +0.65 last -0.25   seed 43 +0.52 / -0.07   seed 44 +0.54 / -0.03   last-frame PSNR 33.0-33.2 dB
    v1.3  seed 42 first -0.31 last -0.72   seed 43 -0.35 / -0.86   seed 44 -0.23 / -0.71   last-frame PSNR 32.6-33.0 dB
 
-   D (VBench subject_consistency, background_consistency, imaging_quality): see section 6.
+   D (VBench): v1.2 level with Console; against v1.3 subject_consistency 0.007-0.009 lower, the rest level (section 6).
 
 4. Seconds per clip (device call, warm clips; host load 9.6 during v1.3, 8.4 during v1.2): no difference.
                         seed 44   seed 42   seed 43   mean    forwards   decode on device
@@ -105,7 +105,22 @@ Earlier rows: the main row (ef845e9eb28a) and the "as served" row both loaded v1
    Frame-minus-previous panels, mean x8 difference over frames 24..242 (tt-project/t1757/frame1757.py):
    start picture seed 44 v1.3 5.38 / v1.2 6.09; seed 43 5.71 / 7.72; first+last seed 44 6.62 / 7.08.
 
-6. Line D (VBench by fasth3-score on yyz2-c31u02, the crf 17 encodes): filled in below when the scoring ends.
+6. Line D (VBench by fasth3-score on yyz2-c31u02, the crf 17 encodes; scored 07:04-07:13 PST, 12 of 12 rc 0).
+   subject_consistency / background_consistency / imaging_quality
+                        seed 44               seed 42               seed 43               mean
+   v1.3 start picture   0.9792 0.9819 0.7862  0.9691 0.9770 0.7892  0.9777 0.9828 0.7863  0.9753 0.9805 0.7872
+   v1.2 start picture   0.9695 0.9843 0.7884  0.9642 0.9779 0.7860  0.9655 0.9810 0.7878  0.9664 0.9810 0.7874
+   v1.3 first+last      0.9745 0.9822 0.7843  0.9729 0.9810 0.7821  0.9723 0.9846 0.7806  0.9732 0.9826 0.7823
+   v1.2 first+last      0.9651 0.9770 0.7859  0.9691 0.9840 0.7853  0.9656 0.9825 0.7828  0.9666 0.9812 0.7847
+   Console first+last   0.965  0.984  0.785   0.969  0.982  0.786   0.967  0.982  0.783   0.967  0.983  0.785
+   (Console's row: tt-project/t1745/flash1745.block.md lines 20-22; no Console start-picture row on record.)
+   v1.2 minus v1.3, means: start picture -0.0089 / +0.0005 / +0.0001; first+last -0.0066 / -0.0014 / +0.0023.
+   Read with the bands of tt-project/t1745/RULE-add-console-1213.txt (subject and background 0.005, imaging 0.005):
+   v1.2 is level with Console on all three (first+last; subject equal to the third digit, seed by seed).
+   Against v1.3, v1.2 is lower on subject_consistency by 0.007 to 0.009 (more than the band) and level on
+   background and imaging. SECOND LOSS WITH v1.2: subject_consistency drops to Console's level.
+   Our v1.2 clips read like Console's own on lines A and D: the adapter file accounts for the difference
+   between our LightX2V clips and Console's on these measures.
 
 Pairs (v1.3 left, v1.2 right): /home/smarton/fasth3/private/adapter-v12/pairs/pair-lex4s-n243-f4-<a|e>-s<seed>.mp4
 (top colour, bottom frame-minus-previous x8); stills at f24 and f120 under stills/; difference stills under
