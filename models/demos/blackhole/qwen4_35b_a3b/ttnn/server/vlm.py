@@ -67,6 +67,10 @@ def declare_multimodal_class(base, api=None):
         def __init__(self, *args, vllm_config=None, prefix="", **kwargs):
             # vLLM >= 0.30 admits the generate runner only for a class whose __init__ accepts ``vllm_config`` (interfaces_base.is_vllm_model); the plugin builds the adapter through
             # ``initialize_vllm_model`` -> ``cls(model, driver, io, B, context, ...)``, never with these two.  The text class needs the same keyword (finding F1, PLUGIN_INTERFACE.md section 8).
+            if not isinstance(
+                prefix, str
+            ):  # vLLM's ``prefix`` is a str (the module name); the adapter's ``prefix=`` is its PrefixCache: swallowing it built a server with no prefix cache and no admission gate (D-656)
+                kwargs["prefix"] = prefix
             super().__init__(*args, **kwargs)
 
         @classmethod
