@@ -1,5 +1,5 @@
 #!/bin/bash
-# eq1736.sh [--after <rc file>] <arm> ...: flicker and pulse on equal encodes (message id 5185). First+last case.
+# eq1736.sh [--after <sw1736 rc file>] <arm> ...: flicker and pulse on equal encodes (message id 5185). First+last case.
 # Each raw export (crf 17, the delivered clip) of arm and stock is re-encoded with the same x264 line at crf 23 (about
 # what Console delivers), then method.py (static_text, static_leaves) and pulse1432.py (still amp) read the crf 23 clip.
 # Out: post/eq23/{clips,method,pulse}/ and the table post/eq23/EQ-<arm>.txt (as delivered beside crf 23). Resumes.
@@ -9,10 +9,8 @@ PY=/home/smarton/fasth3/tt-metal/python_env/bin/python; CPU=$T/harness/bin/fasth
 CHAT=/home/smarton/chat-run; PIC=$CHAT/chili/ex4-first.jpg; PULSE=$T/t1438/pulse1432.py; C=ex4s-n243-fx-e
 X264="-c:v libx264 -preset veryfast -crf 23 -pix_fmt yuv420p -x264-params colorprim=bt709:transfer=bt709:colormatrix=smpte170m:range=tv:bframes=0:mbtree=0 -r 24"
 say() { echo "$(TZ=America/Los_Angeles date '+%H:%M:%S PST') eq1736: $*"; }
-if [ "${1:-}" = --after ]; then
-    n=0; until [ -e "$2" ] || [ $n -ge 240 ]; do sleep 30; n=$((n + 1)); done
-    say "EQ1736_AFTER $2 $([ -e "$2" ] && cat "$2" || echo not-there)"; shift 2
-fi
+AFTER=""; SWLOG=""
+if [ "${1:-}" = --after ]; then AFTER=$2; SWLOG=${2%.rc}.log; shift 2; fi   # per arm: wait for its SW1736_TABLE line, or the chain's end
 mkdir -p $E/clips $E/method $E/pulse $E/tmp
 one() {   # <arm dir label> <clip label>: crf 23 clip, then the two reads
     local src=$D/fl1736-$1-vs-fl1736-stock/clips/fl1736-$2-$3-raw.mp4 n=fl1736-$2-$3 c
@@ -26,6 +24,10 @@ one() {   # <arm dir label> <clip label>: crf 23 clip, then the two reads
 bad=0
 for a in "$@"; do
     f=0
+    if [ -n "$AFTER" ]; then
+        n=0; until grep -q "SW1736_TABLE $a " "$SWLOG" 2> /dev/null || [ -e "$AFTER" ] || [ $n -ge 240 ]; do sleep 30; n=$((n + 1)); done
+        say "EQ1736_GO $a after $((n / 2)) min"
+    fi
     for s in 42 43 44; do one "$a" stock "$C-s$s" || f=1; one "$a" "$a" "$C-s$s" || f=1; done
     "$PY" -I - "$a" > "$E/EQ-$a.txt" 2> "$E/tmp/EQ-$a.err" <<'PYEOF' || f=1
 import json, sys
