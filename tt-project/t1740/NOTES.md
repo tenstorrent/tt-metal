@@ -759,6 +759,7 @@ NEXT (in this order):
 2. Lane yyz2-d30u08: tasks 1771, 1773 and 1762 go first; when the lock is free:
    `tt-project/harness/bin/ttp lock yyz2-d30u08 -- bash /home/smarton/fasth3/tt-metal/tt-project/t1740/swap/cleanlane1770.sh yyz2-d30u08 9962`.
 3. lxlong243b (retry_when: `ttp detach --check --host yyz2-c31u02 --mirror <run dir> /mnt/raid/smarton/fasth3-t1740/detach/lxlong243b.rc`),
-   on pass `bash tt-project/t1740/lx243.sh`, read /home/smarton/fasth3/data/t1740/lx243/rows.txt (B1 at 8/24/96/194 against 2.0),
+   then the wake itself runs `bash tt-project/t1740/lx243.sh` (not as on_pass_cmd: the daemon refused that hand-off,
+   an on_pass_cmd must write the hand-off itself), read /home/smarton/fasth3/data/t1740/lx243/rows.txt (B1 at 8/24/96/194 against 2.0),
    note `ROWS swap next:`, reply to sulphur (`ttp note --reply 2d7faed7a749c5f4`), remove /mnt/raid/smarton/fasth3-t1740 on
    yyz2-c31u02, close ledger 9900, `ttp obligation receipt o772`.
