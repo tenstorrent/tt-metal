@@ -569,7 +569,11 @@ __attribute__((noinline)) void br_prefetch(Ctx& x) {
     for (t = lo; t < hi && n < room; ++t, ++n) {
         const uint32_t u = p.user_of_tr(t);
         const UserPlan& up = p.u[u];
-        if ((up.n - 1) % 4 == 3 && t == up.tr0 + up.ntr - 1 && p.last_tr(u)) {
+        // stop before a tile row a completing group is being written into (nc_pro1, before barrier 1). Chain mode:
+        // also one completed by an earlier row of the chain (positions pos - ci .. pos; with K <= 3 its group is in
+        // this row's last tile row too)
+        const uint32_t r4 = (up.n - 1) % 4, ci = u % QSA_CHAIN;
+        if ((r4 == 3 || ci > r4) && t == up.tr0 + up.ntr - 1 && p.last_tr(u)) {
             break;
         }
     }
@@ -1398,11 +1402,16 @@ QSA_HOT void nc_pro1(Ctx& x, uint32_t u) {
     rope_rows(x, rope_pos(x, u, pos), ro, ro + T32, 0, 5);
     if (comp) {
         rope_rows(x, rope_pos(x, u, pos - 3), ro + 2 * T32, ro + 3 * T32, 0, 1);
+        const uint32_t ci = u % QSA_CHAIN;  // chain mode: row ci of its chain (positions pos - ci .. pos this step)
         for (uint32_t d = 0; d < 4; ++d) {
             rd(x.cst.get_noc_addr(C_WKC + d), get_write_ptr(CB_WKC) + d * T32, T32);
             for (uint32_t s = 0; s < 3; ++s) {  // tail slots 0-2: cols 32 d .. 32 d + 31 = 128 B
+                if (QSA_CHAIN > 1 && 3 - s <= ci) {  // position pos - 3 + s is this step's row u - (3 - s)
+                    xrow(x, X_IK + d, u - (3 - s), xcm + d * T32, s);
+                    continue;
+                }
                 for (uint32_t h = 0; h < 2; ++h) {
-                    rd(x.tail.get_noc_addr(u, s * 512 + d * 128 + 64 * h),
+                    rd(x.tail.get_noc_addr(u / QSA_CHAIN, ((pos - 3 + s) % QSA_TAIL_SLOTS) * 512 + d * 128 + 64 * h),
                        xcm + d * T32 + row_off32(s, h),
                        64);  // fmt: skip
                 }
@@ -1429,8 +1438,10 @@ QSA_HOT void nc_pro1(Ctx& x, uint32_t u) {
     if (!x.pl->hlp) {
         x.R_own = x.bt_entry(u, pos / BLOCK_TOK, SCR_BTW_NC);
     }
-    // tail slot write (raw fp32 key)
-    wr(x.scr + SCR_TSLOT, x.tail.get_noc_addr(u, (pos % 4) * 512), 512);
+    // tail slot write (raw fp32 key); chain mode: after barrier 1 (NC main loop), into the user's row u / QSA_CHAIN
+    if constexpr (QSA_CHAIN == 1) {
+        wr(x.scr + SCR_TSLOT, x.tail.get_noc_addr(u, (pos % QSA_TAIL_SLOTS) * 512), 512);
+    }
     if (comp) {
         // compressed key of group g = pos / 4 -> row g % 32 of tile row R (read-modify-write of 64-B blocks)
         const uint32_t R = x.bt_entry(u, pos / BLOCK_TOK, SCR_BTW_NC);
@@ -1483,6 +1494,11 @@ __attribute__((noinline)) void nc_pro2(Ctx& x, uint32_t u, uint32_t mask) {
 #if QSA_KV_BFP8
         {  // read-modify-write of this half's spans of the group page: exponents [64 part, + 64), mantissas
            // [128 + 1024 part, + 1024) (4 tokens interleaved; the other half's bytes are not touched)
+            if constexpr (QSA_CHAIN > 1) {  // the previous row of the chain may share the group page: after it
+                if (u % QSA_CHAIN != 0) {
+                    sem_wait_ge(SEM_CH, x.pl->hlp == 2 ? 1 : part + 1);
+                }
+            }
             invalidate_l1_cache();
             const uint32_t g = x.R_own * PAGES_PER_BLOCK + (pos % BLOCK_TOK) / 4, r = pos % 4, st = x.scr + SCR_OROW;
             const uint32_t pg = g >> 1, go = (g & 1) * KV_GP;
@@ -1508,6 +1524,13 @@ __attribute__((noinline)) void nc_pro2(Ctx& x, uint32_t u, uint32_t mask) {
             wr(st, x.kv.get_noc_addr(pg, go + 64 * part), 64);
             wr(st + 64, x.kv.get_noc_addr(pg, go + 128 + 1024 * part), 1024);
             noc_async_write_barrier();  // st is reused by the next half
+            if constexpr (QSA_CHAIN > 1) {  // hand the page on to the next row of the chain (if it runs this step)
+                const Plan& p = *x.pl;
+                if ((u + 1) % QSA_CHAIN != 0 && u + 1 < p.B && p.u[u + 1].active()) {
+                    sem_inc(x.core(part == 0 ? p.qcore(u + 1) : p.gcore(u + 1), get_semaphore(SEM_CH)), 1);
+                    noc_async_atomic_barrier();
+                }
+            }
         }
 #else
 #if QSA_KV_FQ
@@ -1520,6 +1543,13 @@ __attribute__((noinline)) void nc_pro2(Ctx& x, uint32_t u, uint32_t mask) {
 #endif
         ocb_wait_front(part ? CB_G : CB_Q32, 8);
     }
+#if QSA_KV_BFP8
+    if constexpr (QSA_CHAIN > 1) {
+        if (u % QSA_CHAIN != 0) {
+            noc_semaphore_set(sem(SEM_CH), 0);  // every hand-off of this step has arrived (waited for above)
+        }
+    }
+#endif
     noc_async_write_barrier();
     noc_async_read_barrier();  // the stack initialization (issued after part 1)
     ts_mark(11);
@@ -2140,6 +2170,12 @@ FORCE_INLINE void qsa_ncrisc(const DmArgs& args) {
         sem_inc_local(SEM_NC);
         sem_wait_ge(SEM_BR, ++nbr);
         ts_mark(3);
+        if constexpr (QSA_CHAIN > 1) {  // barrier 1 passed: every completing row has read the tails
+            if (own) {
+                const uint32_t me = x.a.me, pos = p.u[me].n - 1;
+                wr(x.scr + SCR_TSLOT, x.tail.get_noc_addr(me / QSA_CHAIN, (pos % QSA_TAIL_SLOTS) * 512), 512);
+            }
+        }
         if (p.any_sparse) {
             nc_score(x);
 #if QSA_DUAL

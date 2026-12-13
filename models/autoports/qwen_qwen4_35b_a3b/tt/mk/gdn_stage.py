@@ -38,8 +38,9 @@ KDIR = os.path.join("models", "autoports", "qwen_qwen4_35b_a3b", "kernels", "sta
 FP32, BF16 = ttnn.float32, ttnn.bfloat16
 NH, D = 8, 128
 # standalone CB indices / pages: (index, dtype, page bytes, pages)
-CB = dict(VEC=0, CONV=1, HC=2, S=3, VEC2=4, DELTA=5, ST=6, ON=7, SCR=8, RECW=10, PSUM=11, PIN=12)
-XSEM = 0
+CB = dict(VEC=0, CONV=1, HC=2, S=3, VEC2=4, DELTA=5, ST=6, ON=7, SCR=8, RECW=10, PSUM=11, PIN=12, CHR=13)
+XSEM, CHSEM = 0, 1
+CHR_BYTES = 36 * 128 + 256  # slot selector: the composed conv record + the reader's and the writer's sel page
 
 
 def f32_bits(x: float) -> int:
@@ -123,20 +124,20 @@ class GdnStage:
             return split
         return default_split(B, self._cap(max_cores))
 
-    def n_cores(self, B: int, max_cores: int | None = None, split: int | None = None) -> int:
+    def n_cores(self, B: int, max_cores: int | None = None, split: int | None = None, chain: int = 1) -> int:
         lanes = NH * self.split(B, max_cores, split)
-        return min(lanes * B, (self._cap(max_cores) // lanes) * lanes)
+        return min(lanes * (B // chain), (self._cap(max_cores) // lanes) * lanes)
 
-    def assignment(self, B: int, n: int, split: int):
+    def assignment(self, B: int, n: int, split: int, chain: int = 1):
         """[(core, head, blk, b0, bstep, nb, peers)] for n cores (multiple of 8 split); peers: the other cores of the
-        item group in block order."""
+        item group in block order. chain > 1 (gdn.hpp chain mode): b0 / bstep in chains of `chain` rows, nb items."""
         lanes = NH * split
         cph = n // lanes
         out = []
         for c in range(n):
             j, L = c // lanes, c % lanes
             h, blk = L // split, L % split
-            nb = len(range(j, B, cph))
+            nb = len(range(j, B // chain, cph)) * chain
             peers = [self.all_cores[j * lanes + h * split + p] for p in range(split) if p != blk]
             out.append((self.all_cores[c], h, blk, j, cph, nb, peers))
         return out
@@ -174,13 +175,14 @@ class GdnStage:
         cc.unpack_to_dest_mode = ttnn._ttnn.program_descriptor.VectorUnpackToDestMode(modes)
         return cc
 
-    def program(
-        self, x, rec_t, s_t, out, *, B: int, reps: int = 1, max_cores: int | None = None, abl: int = 0, ts=None,
-        split: int | None = None,
-    ):  # fmt: skip
+    def program(self, x, rec_t, s_t, out, *, B: int, reps: int = 1, max_cores: int | None = None, abl: int = 0, ts=None, split: int | None = None, chain: int = 1, sel=None,):  # fmt: skip
+        """sel: int32 [1, 32] row-major (DRAM or L1), per row read slot | write slot << 16 (gdn.hpp slot selector);
+        chain > 1: gdn.hpp chain mode (rows in chains of `chain`, needs sel)"""
+        if chain > 1 and sel is None:
+            raise ValueError("GdnStage: chain mode needs a sel tensor")
         sp = self.split(B, max_cores, split)
-        n = self.n_cores(B, max_cores, sp)
-        asg = self.assignment(B, n, sp)
+        n = self.n_cores(B, max_cores, sp, chain)
+        asg = self.assignment(B, n, sp, chain)
         ranges = ttnn.CoreRangeSet([ttnn.CoreRange(c, c) for c, *_ in asg])
         in_tr, out_tr = x.padded_shape[-2], out.padded_shape[-2]
         in_dram = x.memory_config().buffer_type == ttnn.BufferType.DRAM
@@ -188,7 +190,8 @@ class GdnStage:
         ct = [CB[k] for k in ("VEC", "CONV", "HC", "S", "VEC2", "DELTA", "ST", "ON", "SCR")]
         ct += [int(self.in_fp32), int(in_dram), int(out_dram), f32_bits(self.scale), f32_bits(self.eps),
                f32_bits(1.0 / D), int(reps), sp, min(in_tr, 32), min(out_tr, 32), CB["RECW"], CB["PSUM"], CB["PIN"],
-               XSEM, int(self.in_perm)]  # fmt: skip
+               XSEM, int(self.in_perm), int(chain), CB["CHR"], CHSEM,
+               int(sel is not None and sel.memory_config().buffer_type == ttnn.BufferType.DRAM), int(sel is not None)]  # fmt: skip
         addrs = [x.buffer_address(), rec_t.buffer_address(), self.hc.buffer_address(), s_t.buffer_address(),
                  out.buffer_address()]  # fmt: skip
         rt = ttnn.RuntimeArgs()
@@ -198,7 +201,7 @@ class GdnStage:
                 v = self.device.worker_core_from_logical_core(pc)
                 pn += [v.x, v.y]
             rt[core.x][core.y] = ([h, blk, b0, bstep, nb] + addrs + ([ts.buffer_address(), i] if ts is not None else [0, 0])
-                                  + pn)  # fmt: skip
+                                  + [sel.buffer_address() if sel is not None else 0] + pn)  # fmt: skip
         defines = ([("GDN_ABL", str(abl))] if abl else []) + ([("GDN_TS", "1")] if ts is not None else [])
 
         def k(name, cfg):
@@ -219,14 +222,19 @@ class GdnStage:
         if ts is not None:
             cbs.append(ttnn.CBDescriptor(total_size=4096, core_ranges=ranges, format_descriptors=[
                 ttnn.CBFormatDescriptor(buffer_index=9, data_format=FP32, page_size=4096)]))  # fmt: skip
+        if sel is not None:
+            cbs.append(ttnn.CBDescriptor(total_size=CHR_BYTES, core_ranges=ranges, format_descriptors=[
+                ttnn.CBFormatDescriptor(buffer_index=CB["CHR"], data_format=FP32, page_size=CHR_BYTES)]))  # fmt: skip
         sems = [ttnn.SemaphoreDescriptor(id=XSEM, core_ranges=ranges, initial_value=0)] if sp > 1 else []
+        if chain > 1:
+            sems.append(ttnn.SemaphoreDescriptor(id=CHSEM, core_ranges=ranges, initial_value=0))
         return ttnn.ProgramDescriptor(kernels=kernels, semaphores=sems, cbs=cbs)
 
-    def __call__(self, x, rec_t, s_t, out, *, B: int, reps: int = 1, max_cores: int | None = None, abl: int = 0,
-                 split: int | None = None):  # fmt: skip
+    def __call__(self, x, rec_t, s_t, out, *, B: int, reps: int = 1, max_cores: int | None = None, abl: int = 0,split: int | None = None, chain: int = 1, sel=None):  # fmt: skip
         """Standalone step: out <- gated o rows; rec_t / s_t updated in place (abl: timing ablation, gdn.hpp)."""
-        pd = self.program(x, rec_t, s_t, out, B=B, reps=reps, max_cores=max_cores, abl=abl, split=split)
-        ttnn.generic_op([x, rec_t, self.hc, s_t, out], pd)
+        pd = self.program(x, rec_t, s_t, out, B=B, reps=reps, max_cores=max_cores, abl=abl, split=split, chain=chain,
+                          sel=sel)  # fmt: skip
+        ttnn.generic_op([x, rec_t, self.hc, s_t, out] + ([sel] if sel is not None else []), pd)
         return out
 
     def timeline(self, x, rec_t, s_t, out, *, B: int, max_cores=None, split=None):
@@ -245,7 +253,20 @@ class GdnStage:
         return self.assignment(B, n, sp), rel
 
     def time_us(
-        self, x, rec_t, s_t, out, *, B: int, reps: int = 50, runs: int = 5, max_cores=None, abl: int = 0, split=None
+        self,
+        x,
+        rec_t,
+        s_t,
+        out,
+        *,
+        B: int,
+        reps: int = 50,
+        runs: int = 5,
+        max_cores=None,
+        abl: int = 0,
+        split=None,
+        chain: int = 1,
+        sel=None,
     ) -> float:
         """Per-step µs: (t(reps) - t(1)) / (reps - 1), the stage looped inside one program (host wall clock, best of
         runs). The looped steps race on the state (timing only)."""
@@ -255,7 +276,7 @@ class GdnStage:
             for _ in range(runs + 1):
                 ttnn.synchronize_device(self.device)
                 t0 = time.perf_counter()
-                self(x, rec_t, s_t, out, B=B, reps=r, max_cores=max_cores, abl=abl, split=split)
+                self(x, rec_t, s_t, out, B=B, reps=r, max_cores=max_cores, abl=abl, split=split, chain=chain, sel=sel)
                 ttnn.synchronize_device(self.device)
                 best = min(best, time.perf_counter() - t0)
             return best
@@ -308,9 +329,7 @@ class GdnMk(Stage):
     name = "gdn"
     headers = ("stages/gdn.hpp", "stages/gdn_mk.hpp")
 
-    def __init__(self, gdn: GdnStage, cores, *, rec_t, s_t, in_buf, in_core, in_key, in_target: int, out_buf, out_core,
-                 out_key, split: int | None = None, role: str = "gdn", in_perm: bool = False,
-                 pos_t=None):  # fmt: skip
+    def __init__(self, gdn: GdnStage, cores, *, rec_t, s_t, in_buf, in_core, in_key, in_target: int, out_buf, out_core, out_key, split: int | None = None, role: str = "gdn", in_perm: bool = False,pos_t=None, chain: int = 1, sel_t=None):  # fmt: skip
         self.gdn, self.rec_t, self.s_t = gdn, rec_t, s_t
         self.cores_avail = [tuple(int(v) for v in c) for c in cores]
         # in_core: one holder core, or a list of holders (gdn_input: tiles split in IN_P-tile chunks over them)
@@ -327,6 +346,13 @@ class GdnMk(Stage):
         self.in_perm = in_perm
         # pos_t: int32 [1, 32] row-major positions (QSA's DeviceState 'pos'): rows at -1 keep their state / conv record
         self.pos_t = pos_t
+        # sel_t: int32 [1, 32] row-major, per row read slot | write slot << 16 (gdn.hpp slot selector); chain > 1:
+        # speculative verify rows (gdn.hpp chain mode, needs sel_t)
+        self.chain, self.sel_t = int(chain), sel_t
+        if sel_t is not None and int(sel_t.shape[-1]) != 32:
+            raise ValueError("GdnMk: sel_t must be int32 [1, 32]")
+        if self.chain > 1 and sel_t is None:
+            raise ValueError("GdnMk: chain mode needs sel_t")
         if pos_t is not None and (pos_t.dtype not in (ttnn.int32, ttnn.uint32) or int(pos_t.shape[-1]) != 32):
             raise ValueError(f"GdnMk: pos_t must be int32 [1, 32] row-major, got {pos_t.dtype} {list(pos_t.shape)}")
         # the input format follows in_buf (bf16 or fp32 tiles); in_perm needs fp32
@@ -341,7 +367,11 @@ class GdnMk(Stage):
         cap = len(self.cores_avail)
         sp = self.split_req or default_split(B, cap)
         lanes = NH * sp
-        n = min(lanes * B, (cap // lanes) * lanes)
+        ch = self.chain
+        if B < ch:
+            raise ValueError(f"GDN: batch {B} < the chain length {ch}")
+        # (rows past the last whole chain are not run: they must be inactive)
+        n = min(lanes * (B // ch), (cap // lanes) * lanes)
         if n == 0:
             raise ValueError(f"GDN: {cap} cores < {lanes} lanes")
         self.sp, self.n = sp, n
@@ -352,7 +382,7 @@ class GdnMk(Stage):
             j, L = c // lanes, c % lanes
             h, blk = L // sp, L % sp
             peers = [cores[j * lanes + h * sp + p] for p in range(sp) if p != blk]
-            self.asg.append((cores[c], h, blk, j, cph, len(range(j, B, cph)), peers))
+            self.asg.append((cores[c], h, blk, j, cph, len(range(j, B // ch, cph)) * ch, peers))
         self.cores = b.role(self.role_name, cores)
         b.state.setdefault("dst_full_sync", set()).add(self.role_name)
         f = "fp32"
@@ -377,6 +407,8 @@ class GdnMk(Stage):
         else:
             self.cb["PSUM"] = self.cb["PIN"] = self.cb["SCR"]  # unused
             self.xsem = 0
+        self.cb["CHR"] = b.cb(k("CHR"), cores, f, 1, page_bytes=CHR_BYTES) if self.sel_t is not None else 0
+        self.chsem = b.sem(k("ch"), cores) if ch > 1 else 0
         self.wait_sem = b.sem(self.in_key, self.in_holders)
         self.sig_sem = b.sem(self.out_key, [self.out_core])
         self.out_target = b.sem_add(self.out_key, self.out_core, n)
@@ -392,7 +424,10 @@ class GdnMk(Stage):
                       EPS_BITS=f32_bits(g.eps), INV_V_BITS=f32_bits(1.0 / D), WAIT_SEM=self.wait_sem,
                       SIGNAL_SEM=self.sig_sem, CB_TS=0, POLL=int(os.environ.get("QMK_GDN_POLL", "32")), ABL=abl_mask("GDN"), POS=int(self.pos_t is not None), CB_POS=cb["POS"],
                       POS_DRAM=int(self.pos_t is not None
-                                   and self.pos_t.memory_config().buffer_type == ttnn.BufferType.DRAM))  # fmt: skip
+                                   and self.pos_t.memory_config().buffer_type == ttnn.BufferType.DRAM),
+                      CH=self.chain, CB_CHR=self.cb["CHR"], CHSEM=self.chsem, SEL=int(self.sel_t is not None),
+                      SEL_DRAM=int(self.sel_t is not None
+                                   and self.sel_t.memory_config().buffer_type == ttnn.BufferType.DRAM))  # fmt: skip
         ix, iy = b.noc_xy(self.in_core)
         ox, oy = b.noc_xy(self.out_core)
         addrs = [self.in_buf.buffer_address(), self.rec_t.buffer_address(), g.hc.buffer_address(),
@@ -403,6 +438,7 @@ class GdnMk(Stage):
             _, h, blk, b0, bstep, nb, peers = by[tuple(core)]
             pn = [v for p in peers for v in b.noc_xy(p)]
             pos = [self.pos_t.buffer_address()] if self.pos_t is not None else []
+            pos += [self.sel_t.buffer_address()] if self.sel_t is not None else []
             hold = [v for c in self.in_holders for v in b.noc_xy(c)] if len(self.in_holders) > 1 else []
             return [h, blk, b0, bstep, nb] + addrs + [ix, iy, ox, oy, self.in_target, 1] + pn + [ox, oy] + pos + hold
 
@@ -414,6 +450,8 @@ class GdnMk(Stage):
         ]
 
     def tensors(self):
-        return [self.rec_t, self.s_t, self.gdn.hc, self.in_buf, self.out_buf] + (
-            [self.pos_t] if self.pos_t is not None else []
+        return (
+            [self.rec_t, self.s_t, self.gdn.hc, self.in_buf, self.out_buf]
+            + ([self.pos_t] if self.pos_t is not None else [])
+            + ([self.sel_t] if self.sel_t is not None else [])
         )

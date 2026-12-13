@@ -106,7 +106,7 @@ SERVER_ARGS=(
   --model "$MODEL" --served-model-name "$SERVED" $TRUST
   --hf-overrides "$ARCH_OVERRIDE"
   --port "$PORT" --max-model-len "$MAXLEN" --max-num-seqs "$MAXSEQS" --block-size "$BLOCK"
-  --async-scheduling $PREFIX_FLAG
+  ${ASYNC_FLAG:---async-scheduling} $PREFIX_FLAG   # ASYNC_FLAG=--no-async-scheduling: speculative decoding (workstream S)
   --override-generation-config '{"top_k": 20}'      # <=32: keeps default-sampling requests on the device sampler
   --enable-prompt-tokens-details
   --enable-log-requests --enable-log-outputs

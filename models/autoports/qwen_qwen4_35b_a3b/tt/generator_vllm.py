@@ -135,11 +135,27 @@ def _is_mamba_entry(entry):
     return isinstance(entry[0][0], (tuple, list))
 
 
-
 def _decode_context_token_limits(max_num_seqs):
     from models.autoports.qwen_qwen4_35b_a3b.tt import gen_core as GC
 
     return GC.decode_context_token_limits(int(max_num_seqs))
+
+
+_SPEC_K = int(os.environ.get("QWEN4_SPEC_K", "0"))
+# QWEN4_SPEC=mtp (with QWEN4_SPEC_K > 0): the checkpoint's MTP head drafts on device (custom_class
+# vllm_tt_plugin.model_owned_drafter launch; tt/spec_gen.py propose, tt/spec_mtp.py)
+_SPEC_MTP = _SPEC_K > 0 and os.environ.get("QWEN4_SPEC", "").strip().lower() == "mtp"
+# QWEN4_SPEC_ASYNC=1 (default 0 until validated): declare supports_async_spec_decode, so a speculating server keeps
+# vLLM async scheduling (plugin SPEC_DECODE_CONTRACT 4c): verifies stay serialized (their ids are read in the call),
+# ordinary decode steps (more live rows than the chain stacks, steady decode) overlap again
+_SPEC_ASYNC = _SPEC_K > 0 and os.environ.get("QWEN4_SPEC_ASYNC", "0") == "1"
+# QWEN4_SPEC_CHAIN=1 (M4b, with QWEN4_SPEC_ASYNC=1, QWEN4_SPEC=mtp, QWEN4_MTP_DEV=1): declare
+# supports_chained_spec_verify, so the runner submits verify n + 1 over the unread verify n and the device builds its rows
+# (tt/spec_gen.py verify_chained; the plugin's MODEL_INTERFACE "Chained speculative verification")
+_SPEC_CHAIN = _SPEC_ASYNC and _SPEC_MTP and os.environ.get("QWEN4_SPEC_CHAIN", "0") == "1"
+# proposes with live rows <= N before a plain stack switches to a chain stack (see propose_draft_tokens)
+_SPEC_HOLD = int(os.environ.get("QWEN4_SPEC_HOLD", "256"))
+
 
 class _Handle:
     """Opaque decode output (the real model returns ttnn tensors / events here)."""
@@ -172,6 +188,13 @@ class Qwen4TTForCausalLM:
         # state in the model: the plugin's prefill_sampling_mask (False = an intermediate chunk) tells a chunk that
         # continues from one that ends the prompt (there is no mamba_state.intermediate_prefill_mask)
         **({"preserve_prefill_state_slots": True, "supports_prefill_sampling_mask": True} if _STATE_IN_MODEL else {}),
+        # speculative decoding (workstream S, QWEN4_SPEC_K > 0, default off; tt/spec_gen.py): verify steps answer
+        # argmax_ids; a sampled row's column is the device draw at that position (head: (seed, position) hash), so
+        # the plugin's id walk is exact for sampled requests too
+        **({"supports_spec_decode": True, "spec_ids_are_sampled": True} if _SPEC_K > 0 else {}),
+        **({"spec_requirements": ["device_propose"]} if _SPEC_MTP else {}),
+        **({"supports_async_spec_decode": True} if _SPEC_ASYNC else {}),
+        **({"supports_chained_spec_verify": True} if _SPEC_CHAIN else {}),
     }
     decode_input_update_contract = (
         1  # plugin sends reload_inputs / reload_page_table / reload_sampling_params / reset_sampling_state
@@ -189,6 +212,25 @@ class Qwen4TTForCausalLM:
 
     # ---- KV budget and specs (class callables, called before the model exists) --------------------------------------
     @classmethod
+    def spec_plan(cls, vllm_config, max_num_seqs, requested_k):
+        """speculative decoding (plugin docs/SPEC_DECODE_CONTRACT.md): K <= QWEN4_SPEC_K (<= 2, the PLE chain ring),
+        argmax_ids accept, drafts from the plugin's proposer (ngram) or none of ours yet. Steps with more live rows
+        than the largest chain stack (QWEN4_SPEC_USERS) run the plain stack inside the verify call"""
+        from vllm_tt_plugin.spec_decode import SpecPlan, SpecReject
+
+        if _SPEC_K <= 0:
+            return SpecReject("Qwen4: speculative decoding is off (QWEN4_SPEC_K=0)")
+        k = min(int(requested_k), _SPEC_K)
+        if k < 1:
+            return SpecReject(f"Qwen4: requested k {requested_k}", supported_k=tuple(range(1, _SPEC_K + 1)))
+        return SpecPlan(effective_k=k, lanes_per_request=k + 1, extra_bytes_per_seq=0, extra_bytes_per_token=0,
+                        accept_modes=("argmax_ids",), drafter_state="internal",
+                        k_by_rows=((max(int(max_num_seqs), 1), k),),
+                        # ordinary [B, 1] decodes are served (before_plain / stay_on_chain): sampled requests (card
+                        # sampling, spec_ids_are_sampled) are admitted instead of refused
+                        supports_narrow_decode=True)  # fmt: skip
+
+    @classmethod
     def get_max_tokens_all_users(
         cls, model_name="", num_devices=4, tt_data_parallel=1, max_model_len=None, max_num_seqs=None, **kw
     ):
@@ -201,15 +243,18 @@ class Qwen4TTForCausalLM:
 
         seqs = int(max_num_seqs or 32)
         pool = cls._pool_tokens(GC, seqs, max_model_len)
+        if _SPEC_MTP and not os.environ.get("QWEN4_KV_POOL_TOKENS"):
+            # the MTP drafter's layer 40 KV (DeviceState layers 0..40): one more attention layer over the same blocks
+            pool = pool * GC.N_QSA // (GC.N_QSA + 1) // GC.VB * GC.VB
         # the QSA batch-sum limit of the B 2-7 bucket stacks (23 QSA cores; the generator refuses to start past it),
         # also over a pinned QWEN4_KV_POOL_TOKENS: bk_agentic8b (687104 from the measurement) and CI 47874139911 /
         # 47879390601 (vLLM's align-mode blocks on top of the pool) failed at start
         bks = GC.decode_buckets(seqs)
-        cap = GC.qsa_pool_cap(bks, seqs, int(max_model_len or 65536), _PREFIX_CACHING)
+        cap = GC.qsa_pool_cap(bks, seqs, int(max_model_len or 65536), _PREFIX_CACHING, _SPEC_K)
         if cap is not None and pool > cap:
             logger.warning(f"Qwen4 KV pool {pool} tokens capped to {cap}: the QSA batch-sum limit of decode buckets "
                            f"{[b for b in bks if 2 <= b <= 7]} on {os.environ.get('QMK_QSA_MIN_CORES', 23)} QSA cores "
-                           f"(+ {GC.vllm_extra_blocks(seqs, _PREFIX_CACHING)} vLLM blocks on top of the pool; "
+                           f"(+ {GC.vllm_extra_blocks(seqs, _PREFIX_CACHING, _SPEC_K)} vLLM blocks on top of the pool; "
                            f"QWEN4_POOL_LONG_CORES={os.environ.get('QWEN4_POOL_LONG_CORES')} "
                            f"QMK_QSA_LONG_MAXB={os.environ.get('QMK_QSA_LONG_MAXB')} pid {os.getpid()})")  # fmt: skip
             pool = cap
@@ -237,6 +282,10 @@ class Qwen4TTForCausalLM:
                 extra = seqs * (GC.N_GDN // GC.N_QSA) * GC.VB
                 m["align_extra_tokens"] = extra
                 m["pool_tokens"] = max(0, (m["pool_tokens"] - extra) // GC.VB * GC.VB)
+            if _SPEC_K > 0:  # MambaSpec num_speculative_blocks: K more state blocks per GDN group per request
+                sx = seqs * _SPEC_K * (GC.N_GDN // GC.N_QSA) * GC.VB
+                m["spec_extra_tokens"] = sx
+                m["pool_tokens"] = max(0, (m["pool_tokens"] - sx) // GC.VB * GC.VB)
             bks, bb = _bucket_extra_bytes(seqs)
             if bb:  # the extra decode buckets' stacks come out of the pool
                 m["bucket_extra_gb"], m["buckets"] = bb / 1e9, bks
@@ -307,7 +356,11 @@ class Qwen4TTForCausalLM:
             page_size_padded=attn.page_size_bytes,
             mamba_type=MambaAttentionBackendEnum.GDN_ATTN,
             mamba_cache_mode=mode,
-            num_speculative_blocks=0,
+            # speculative decoding: the plugin requires num_speculative_tokens extra blocks (upstream MambaBase); the
+            # real model keeps its draft states in device slots (tt/spec_gen.py) and never reads them
+            num_speculative_blocks=int(getattr(vllm_config.speculative_config, "num_speculative_tokens", 0) or 0)
+            if getattr(vllm_config, "speculative_config", None) is not None
+            else 0,
             # QWEN4_PF_CKPT_BLOCKS=1 (align mode): one prefill checkpoint block per request. vLLM then schedules an
             # agent call's new tokens in one step past the last cacheable block boundary, and the generator writes
             # the state at that boundary into the reserved block (generator.prefill: checkpoint_positions). With 0,
@@ -669,6 +722,9 @@ class Qwen4TTForCausalLM:
         slot_remap=None,
         mamba_state=None,
         page_tables_per_layer=None,
+        num_valid_drafts=None,
+        accepted_counts=None,
+        spec_mode=None,
         **kw,
     ):
         """One decode step for B rows (B = the bucket the plugin chose).  start_pos[i] = absolute position of the token
@@ -689,6 +745,78 @@ class Qwen4TTForCausalLM:
             if not self.captured:
                 raise RuntimeError("decode before warmup_model_decode(enable_trace=True) captured the decode trace")
             t0 = time.time()
+            if spec_mode is not None:  # a verify step (tt/spec_gen.py)
+                from vllm_tt_plugin.spec_decode import VerifyOutput
+
+                if spec_mode != "argmax_ids":
+                    raise NotImplementedError(f"Qwen4 verify: spec_mode {spec_mode!r} (argmax_ids only)")
+                sp = self.model.spec
+                if sp is None:
+                    raise RuntimeError("verify step but the generator has no spec stacks (QWEN4_SPEC_K=0 at build)")
+                pred = kw.get("spec_predecessor")
+                if pred is not None:  # chained: rows built from the unread predecessor (ids: a ChainIds or host ids)
+                    ids = sp.verify_chained(tokens, start_pos, torch.as_tensor(page_table), sampling_params,
+                                            num_valid_drafts, reload_sampling_params=bool(reload_sampling_params),
+                                            reset_sampling_state=bool(reset_sampling_state), slot_remap=slot_remap)  # fmt: skip
+                    self.stats["chained"] = self.stats.get("chained", 0) + 1
+                    if not isinstance(ids, torch.Tensor):
+                        self.stats["decode"] += 1
+                        self.stats["verify"] = self.stats.get("verify", 0) + 1
+                        self._log_step(kind="verify", rows=ids.nb, chained=True, ms=(time.time() - t0) * 1e3)
+                        return VerifyOutput(spec_mode="argmax_ids", argmax_ids=ids)
+                else:
+                    ids = sp.verify(tokens, start_pos, torch.as_tensor(page_table), sampling_params, num_valid_drafts,
+                                    accepted_counts, reload_sampling_params=bool(reload_sampling_params),
+                                    reset_sampling_state=bool(reset_sampling_state), slot_remap=slot_remap)  # fmt: skip
+                    if _SPEC_CHAIN:
+                        sp.note_sync(tokens, start_pos, num_valid_drafts, ids)
+                self.stats["decode"] += 1
+                self.stats["verify"] = self.stats.get("verify", 0) + 1
+                if self.stats["verify"] % 500 == 0:
+                    logger.info(f"Qwen4 spec timing after {self.stats['verify']} verify calls: {sp.timing}")
+                self._log_step(kind="verify", rows=int(ids.shape[0]), active=int((ids[:, 0] >= 0).sum()),
+                               drafts=int(torch.as_tensor(num_valid_drafts).sum()) if num_valid_drafts is not None
+                               else 0, remap=slot_remap is not None, ms=(time.time() - t0) * 1e3)  # fmt: skip
+                return VerifyOutput(spec_mode="argmax_ids", argmax_ids=ids.to(torch.int32))
+            sp = self.model.spec
+            # a live slot the drafter has no complete MTP KV for (prefilled next to another request) never drafts:
+            # leave a resident chain stack instead of draftless verifies on it (the steady path cannot leave)
+            # (steady calls too: host start_pos is stale there, the generator's position mirror is not. Checking only
+            # reload calls ping-ponged a lone bad row between the stacks, ~100 ms a token: ab_adapt chat c2 -12 %)
+            bad = False
+            if sp is not None and self.model.mtp_bad:
+                live_ = (torch.as_tensor(start_pos).reshape(len(tokens), -1)[:, 0].tolist() if reload_inputs
+                         else self.model.pos[: len(tokens)])  # fmt: skip
+                bad = any(int(p_) >= 0 and i in self.model.mtp_bad for i, p_ in enumerate(live_))
+            if sp is not None and sampling_params is not None and not bad and sp.stay_on_chain(len(tokens)):
+                # an ordinary (narrow) decode while a chain stack is resident: run it as a draftless verify on that
+                # stack instead of switching stacks (~86 ms a switch); column 0 is this step's draw
+                K = sp.K
+                tok = torch.as_tensor(tokens).to(torch.int64).reshape(len(tokens), -1)[:, :1]
+                sp0 = torch.as_tensor(start_pos).to(torch.int64).reshape(-1, 1)
+                ids = sp.verify(tok.repeat(1, 1 + K), torch.where(sp0 >= 0, sp0 + torch.arange(1 + K), -1),
+                                torch.as_tensor(page_table), sampling_params, torch.zeros(len(tokens), dtype=torch.int64),
+                                None, reload_sampling_params=bool(reload_sampling_params),
+                                reset_sampling_state=bool(reset_sampling_state), slot_remap=slot_remap)  # fmt: skip
+                self.stats["decode"] += 1
+                self.stats["narrow_on_chain"] = self.stats.get("narrow_on_chain", 0) + 1
+                self._log_step(kind="decode", rows=int(ids.shape[0]), active=int((ids[:, 0] >= 0).sum()),
+                               device_sampling=True, chain=True, ms=(time.time() - t0) * 1e3)  # fmt: skip
+                out = (
+                    ids[:, :1].contiguous().to(torch.int64)
+                )  # already on the host: process_decode_output_host passes it
+                if read_from_device:
+                    self._log_step(kind="read")
+                return out
+            if sp is not None:  # speculation on: a plain step after verifies (tt/spec_gen.py)
+                if not reload_inputs:  # steady device-fed decode on a plain stack (> N users): nothing to resolve
+                    if sp.res is not None or sp.prev:
+                        raise RuntimeError("Qwen4 spec: a steady decode (reload_inputs False) right after a verify")
+                    sp.steady_plain()
+                else:
+                    if self.model.spec.before_plain(start_pos, slot_remap):
+                        slot_remap = None
+                    self.model.spec.after_plain(tokens, start_pos)
             h = self.model.decode(tokens, start_pos, torch.as_tensor(page_table), sampling_params,
                                   reload_inputs=bool(reload_inputs), reload_page_table=bool(reload_page_table),
                                   reload_sampling_params=bool(reload_sampling_params),
@@ -759,8 +887,68 @@ class Qwen4TTForCausalLM:
         """Start the device->host read; async: return (handle, [events]) and keep the buffers valid until consumed."""
         return (tt_out, []) if async_read else tt_out  # >>> REAL MODEL: tensor.cpu(blocking=False) + ttnn.record_event
 
+    def propose_draft_tokens(self, num_drafts, committed_tokens, committed_positions, accepted_counts, hidden=None):
+        """the model-owned drafter (plugin SPEC_DECODE_CONTRACT 4b; QWEN4_SPEC=mtp): MTP drafts from the last
+        verify's stashed layer-39 rows (tt/spec_gen.py propose). Rows the drafter has nothing for offer 0."""
+        from vllm_tt_plugin.spec_decode import DraftOutput
+
+        sp = self.model.spec if self.real else None
+        if sp is None:
+            B = int(torch.as_tensor(committed_tokens).shape[0])
+            return DraftOutput(draft_token_ids=torch.zeros(B, int(num_drafts), dtype=torch.int32),
+                               num_valid=torch.zeros(B, dtype=torch.int32))  # fmt: skip
+        if _SPEC_CHAIN:
+            # chaining only while the live rows fit a chain stack. The runner chains every verify step on the unread one
+            # (plan_chain: the scheduler gives K placeholders either way), and a chained call over more rows than N
+            # drains inside the model and verifies on the plain stack, blocking, every step (served c2 with
+            # QWEN4_SPEC_USERS=1, 02:15Z: 59 tok/s per user vs 117 plain). Withdrawn, the runner drains instead and
+            # the auto-off below makes the steps ordinary overlapped decodes; plan_chain reads the flag every step
+            live0 = int((torch.as_tensor(committed_positions).reshape(len(committed_tokens), -1)[:, 0] >= 0).sum())
+            on = live0 <= sp.N
+            if self.model_capabilities.get("supports_chained_spec_verify") != on:
+                self.model_capabilities["supports_chained_spec_verify"] = on
+                self.stats["chain_toggle"] = self.stats.get("chain_toggle", 0) + 1
+        if getattr(sp, "link", None) is not None:  # a chained verify continued this one: the drafts it ran
+            d, nv = sp.propose_linked(num_drafts, committed_tokens, committed_positions, accepted_counts)
+            return DraftOutput(draft_token_ids=d, num_valid=nv)
+        d, nv = sp.propose(num_drafts, committed_tokens, committed_positions, accepted_counts)
+        if self.model.mtp_bad:  # no drafts for a request without complete MTP KV (generator.mtp_bad)
+            for i in self.model.mtp_bad:
+                if i < len(nv):
+                    nv[i] = 0
+        # auto-off above the chain stacks (QWEN4_SPEC_USERS): more live rows than the largest chain stack verify on a
+        # plain stack, one sequential plain step per accepted draft (served c4 21:20Z: 15.6 ms a verify, slower than
+        # plain decode). Offering nothing makes the plugin send the step as an ordinary, overlapped decode
+        # (supports_narrow_decode)
+        live = int((torch.as_tensor(committed_positions).reshape(len(nv), -1)[:, 0] >= 0).sum())
+        if live > sp.N:
+            if bool(nv.any()):
+                n_ = self.stats.get("propose_over_n", 0)
+                if n_ == 0:
+                    logger.info(f"Qwen4 spec auto-off: {live} live rows > {sp.N}; propose offered {nv.tolist()} "
+                                f"(res {sp.res}, stash {sorted(sp.mtp.stash) if sp.mtp else None}): declined")  # fmt: skip
+                self.stats["propose_over_n"] = n_ + 1
+            nv = torch.zeros_like(nv)
+        # hold: a plain -> chain-stack switch (+ the way back) costs ~250 ms (ring read-back, stack residency) against a
+        # ~5 % gain, so the plain stack switches only after the live rows stayed <= N for QWEN4_SPEC_HOLD proposes: a
+        # request alone while the next one prefills (served c2 with QWEN4_SPEC_USERS=1, 03:00Z: 118 vs 127.5 tok/s per
+        # user at plain-speed steps) stays plain. The count runs on across idle gaps (no live row is <= N)
+        self._calm = 0 if live > sp.N else getattr(self, "_calm", 0) + 1
+        if sp.res is None and self._calm <= _SPEC_HOLD and bool(nv.any()):
+            self.stats["propose_hold"] = self.stats.get("propose_hold", 0) + 1
+            nv = torch.zeros_like(nv)
+        if sp.mtp is not None and sp.mtp.timing["propose"] % 500 == 1:
+            logger.info(f"Qwen4 MTP propose timing: {sp.mtp.timing}")
+        return DraftOutput(draft_token_ids=d, num_valid=nv)
+
     def process_decode_output_host(self, tt_out, is_tokens=False, **kw):
         """Handle -> host torch: tokens [B,1] int64, or logits [B,1,V]."""
+        if isinstance(tt_out, torch.Tensor) and self.real:  # a verify's host argmax_ids (already read)
+            return tt_out
+        if self.real and type(tt_out).__name__ == "ChainIds":  # a chained verify's ids (tt/spec_gen.py read_ids)
+            out = self.model.spec.read_ids(tt_out).to(torch.int32)
+            self._log_step(kind="read")
+            return out
         d = tt_out.data if isinstance(tt_out, _Handle) else tt_out
         if self.real:
             out = (

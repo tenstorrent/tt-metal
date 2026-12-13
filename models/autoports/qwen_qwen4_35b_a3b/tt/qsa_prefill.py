@@ -38,6 +38,7 @@ import os
 import torch
 
 import ttnn
+from models.autoports.qwen_qwen4_35b_a3b.tt.gen_core import TAIL_ROW, TAIL_SLOTS
 from models.autoports.qwen_qwen4_35b_a3b.tt.mk import qsa_ref as R
 from models.autoports.qwen_qwen4_35b_a3b.tt.qsa_prefill_weights import (  # noqa: F401
     C_END,
@@ -1235,8 +1236,11 @@ class QsaPrefill:
         r = pos0 % 4
         P["r"] = r
         P["Rp"] = Rp = rup(r + S, 128) if self.nobucket else Sp + 128  # >= r + S (r <= 3): fixed by the bucket
+        go = pos0 // 4  # the open group (its slots: ring of TAIL_SLOTS, gen_core)
         P["tail_r"] = self._table(
-            torch.tensor([[slot, 512 * j, j, 0] for j in range(r)], dtype=torch.long).reshape(-1, 4)
+            torch.tensor([[slot, 512 * ((4 * go + j) % TAIL_SLOTS), j, 0] for j in range(r)], dtype=torch.long).reshape(
+                -1, 4
+            )
         )
         P["ik_r"] = self._table(torch.stack([torch.arange(S), torch.zeros(S, dtype=torch.long), torch.arange(S) + r,
                                              torch.zeros(S, dtype=torch.long)], 1))  # fmt: skip
@@ -1244,7 +1248,8 @@ class QsaPrefill:
         g0 = (pos0 - r) // 4  # first of them
         P["ng"], P["g0"] = ng, g0
         nt = (r + S) % 4  # new tail rows
-        P["tail_w"] = self._table(torch.tensor([[4 * ng + j, 0, slot, 512 * j] for j in range(nt)],
+        P["tail_w"] = self._table(torch.tensor([[4 * ng + j, 0, slot, 512 * ((4 * (g0 + ng) + j) % TAIL_SLOTS)]
+                                                for j in range(nt)],
                                                dtype=torch.long).reshape(-1, 4))  # fmt: skip
         e0 = g0 % 32
         P["e0"] = e0
@@ -1371,10 +1376,10 @@ class QsaPrefill:
             self._copy(kvrow, st["kv"], P["kv_w"], 1024, 1024, 4096)
         # ---- indexer raw rows -> compressed keys of the completed groups, new tail
         raw = self._zeros((1, 1, P["Rp"], 128), FP32, ttnn.ROW_MAJOR_LAYOUT)
-        self._copy(st["tail"], raw, P["tail_r"], 512, 2048, 512)
+        self._copy(st["tail"], raw, P["tail_r"], 512, TAIL_ROW, 512)
         ik_rm = ttnn.to_layout(ik, ttnn.ROW_MAJOR_LAYOUT)
         self._copy(ik_rm, raw, P["ik_r"], 512, 512, 512)
-        self._copy(raw, st["tail"], P["tail_w"], 512, 512, 2048)
+        self._copy(raw, st["tail"], P["tail_w"], 512, 512, TAIL_ROW)
         if P["ng"]:
             Rq = P["Rp"] // 4
             raw4 = ttnn.to_layout(ttnn.reshape(raw, (1, 1, Rq, 512)), ttnn.TILE_LAYOUT)

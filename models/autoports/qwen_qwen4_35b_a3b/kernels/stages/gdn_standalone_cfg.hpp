@@ -5,9 +5,10 @@
 // Standalone GDN stage program (tt/mk/gdn_stage.py GdnStage.__call__ / time_us): the stage config from compile-time
 // args, shared by the three kernels. CT: 0..8 CB_VEC, CB_CONV, CB_HC, CB_S, CB_VEC2, CB_DELTA, CB_ST, CB_ON, CB_SCR;
 // 9 IN_FP32, 10 IN_DRAM, 11 OUT_DRAM, 12 SCALE_BITS, 13 EPS_BITS, 14 INV_V_BITS, 15 REPS (timing: the stage looped),
-// 16 SPLIT, 17 IN_TR, 18 OUT_TR, 19 CB_RECW, 20 CB_PSUM, 21 CB_PIN, 22 XSEM (semaphore id), 23 IN_PERM.
+// 16 SPLIT, 17 IN_TR, 18 OUT_TR, 19 CB_RECW, 20 CB_PSUM, 21 CB_PIN, 22 XSEM (semaphore id), 23 IN_PERM, 24 CH (chain
+// length, 1 = off), 25 CB_CHR, 26 CHSEM (semaphore id), 27 SEL_DRAM, 28 SEL.
 // RT: 0 head, 1 blk, 2 b0, 3 bstep, 4 nb, 5..9 in, conv, hc, state, out addresses, 10..11 timeline probe (address,
-// row), 12.. the peers' NoC (x, y).
+// row), 12 sel address (SEL), 13.. the peers' NoC (x, y).
 #pragma once
 
 #include <cstdint>
@@ -36,6 +37,11 @@ struct GdnStandaloneCfg {
     static constexpr uint32_t CB_PIN = get_compile_time_arg_val(21);
     static constexpr uint32_t XSEM = get_compile_time_arg_val(22);
     static constexpr bool IN_PERM = get_compile_time_arg_val(23) != 0;
+    static constexpr uint32_t CH = get_compile_time_arg_val(24);
+    static constexpr uint32_t CB_CHR = get_compile_time_arg_val(25);
+    static constexpr uint32_t CHSEM = get_compile_time_arg_val(26);
+    static constexpr uint32_t SEL_DRAM = get_compile_time_arg_val(27);
+    static constexpr bool SEL = get_compile_time_arg_val(28) != 0;
     static constexpr uint32_t IN_MODE = 0, OUT_MODE = 0, IN_P = 1, IN_H = 1;
     static constexpr uint32_t POLL = 32;
     static constexpr uint32_t ABL = GDN_ABL;  // gdn.hpp (defines GDN_ABL 0 unless set)
@@ -58,7 +64,8 @@ inline GdnRt gdn_standalone_rt() {
     a.hc_addr = get_arg_val<uint32_t>(7);
     a.s_addr = get_arg_val<uint32_t>(8);
     a.out_addr = get_arg_val<uint32_t>(9);
-    a.peers_arg0 = 12;
+    a.sel_addr = get_arg_val<uint32_t>(12);
+    a.peers_arg0 = 13;
     a.xbase = 0;
     return a;
 }

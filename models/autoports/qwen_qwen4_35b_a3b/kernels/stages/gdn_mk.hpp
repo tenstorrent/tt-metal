@@ -36,7 +36,9 @@ FORCE_INLINE GdnRt gdn_mk_rt() {
     a.cons_arg0 = r + 16 + 2 * (C::SPLIT - 1);
     a.xbase = 0;
     a.pos_addr = C::POS ? get_arg_val<uint32_t>(a.cons_arg0 + 2 * a.n_cons) : 0;  // after the consumers
-    a.hold_arg0 = a.cons_arg0 + 2 * a.n_cons + (C::POS ? 1 : 0);                  // IN_MODE 2: holders (x, y)
+    const uint32_t r_sel = a.cons_arg0 + 2 * a.n_cons + (C::POS ? 1 : 0);
+    a.sel_addr = C::SEL ? get_arg_val<uint32_t>(r_sel) : 0;  // the slot selector (speculative decoding)
+    a.hold_arg0 = r_sel + (C::SEL ? 1 : 0);                   // IN_MODE 2: holders (x, y)
     return a;
 }
 

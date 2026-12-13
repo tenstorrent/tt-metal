@@ -42,9 +42,14 @@ from models.autoports.qwen_qwen4_35b_a3b.tt.mk.qsa_stage import BLOCK_TOK, PAGES
 
 # image input (workstream V): the QSA decode stage reads a per-slot RoPE offset (QSA_ROFF); off = the release kernels
 _VISION = os.environ.get("QWEN4_VISION", "0") == "1"
+_BT_MEMO = os.environ.get("QWEN4_BT_MEMO", "1") == "1"  # tt/device_state.set_block_table
 
 NLAYERS = 40
 QSA_LAYERS = tuple(range(3, 40, 4))
+# + the MTP drafter's decoder layer 40 (QSA + indexer, its own KV: speculative decoding, tt/spec_mtp.py). A state or
+# stack built with layer 40 holds its caches next to the target's; the served target lists stay QSA_LAYERS
+MTP_LAYER = 40
+ATTN_LAYERS = QSA_LAYERS + (MTP_LAYER,)
 NCHIP = 4
 
 
@@ -56,11 +61,16 @@ def chip_channels(c: int) -> torch.Tensor:
 
 class DeviceState:
     def __init__(self, mesh, *, B: int = 32, max_ctx: int = 4096, layers=range(NLAYERS), num_blocks: int | None = None,
-                 qsa_weights=None, cache_dir: str | None = None, spare_blocks: int = 16):  # fmt: skip
+                 qsa_weights=None, cache_dir: str | None = None, spare_blocks: int = 16,
+                 gdn_rows: int | None = None):  # fmt: skip
         """qsa_weights: {layer: qsa_ref.Weights} (the norm vectors the QSA constants tiles come from); default: from
         the weight cache's small.pt (cache_dir), else the layers' values do not matter for state (random)"""
         assert 1 <= B <= 32
         self.mesh, self.B, self.max_ctx = mesh, B, max_ctx
+        # GDN state slots (>= B): speculative decoding's draft rows write extra slots (GdnMk slot selector);
+        # env QWEN4_GDN_ROWS overrides (default B)
+        self.gdn_rows = max(B, int(gdn_rows or os.environ.get("QWEN4_GDN_ROWS", B)))
+        assert self.gdn_rows <= 32, self.gdn_rows
         self.layers = list(layers)
         self.ndev = int(mesh.get_num_devices())
         self.bpu = math.ceil((max_ctx + 8) / BLOCK_TOK)
@@ -73,10 +83,10 @@ class DeviceState:
         stub._upload = lambda t, dtype, layout, mem: GdnStage._upload(stub, t, dtype, layout, mem)
         self._gdn_stub = stub
         self.gdn = {}
-        conv0 = torch.zeros(self.ndev, B, GR.CONV_CH, 3)
-        s0 = torch.zeros(self.ndev, B, GR.NV, 128, 128)
+        conv0 = torch.zeros(self.ndev, self.gdn_rows, GR.CONV_CH, 3)
+        s0 = torch.zeros(self.ndev, self.gdn_rows, GR.NV, 128, 128)
         for L in self.layers:
-            if L not in QSA_LAYERS:
+            if L not in ATTN_LAYERS:
                 self.gdn[L] = GdnStage.make_state(stub, conv0, s0)
         # ---- QSA: caches / page table / positions / rope / constants via QsaStage.alloc
         self.qsa_stage = QsaStage(mesh, num_blocks=self.num_blocks, max_blocks=self.max_blocks, max_pos=self.max_pos,
@@ -90,11 +100,11 @@ class DeviceState:
         shared = None
         self.shared_rope = None
         for L in self.layers:
-            if L not in QSA_LAYERS:
+            if L not in ATTN_LAYERS:
                 continue
             w = self._qsa_weights(qsa_weights, cache_dir, L)
             ts = bool(os.environ.get("QMK_QSA_TS")) and L == max(
-                x for x in self.layers if x in QSA_LAYERS
+                x for x in self.layers if x in ATTN_LAYERS
             )  # last QSA layer
             # one rope table for every QSA layer (2.4 GB per chip saved at 1M context)
             t = self.qsa_stage.alloc(w, bt=[self.bt] * self.ndev, pos=[self.pos] * self.ndev, debug_sel=False,
@@ -132,7 +142,14 @@ class DeviceState:
         assert tuple(bt.shape) == (32, self.max_blocks)
         self.bt = bt.to(torch.int32)
         if self.qsa:
-            self.qsa_stage.write(next(iter(self.qsa.values())), "bt", [self.bt] * self.ndev)
+            t = next(iter(self.qsa.values()))
+            # QWEN4_BT_MEMO (default 1): skip the upload when the table and the device tensor are the ones last written
+            # (this is the only writer of t["bt"]; no kernel writes it). ~1.7 ms per spec verify call (4-chip upload)
+            up = getattr(self, "_bt_up", None)
+            if _BT_MEMO and up is not None and up[0] is t["bt"] and torch.equal(up[1], self.bt):
+                return
+            self.qsa_stage.write(t, "bt", [self.bt] * self.ndev)
+            self._bt_up = (t["bt"], self.bt.clone())
 
     def set_positions(self, pos: list):
         """pos: per slot the current position (tokens already in the cache), -1 = inactive; len <= 32"""
@@ -183,10 +200,10 @@ class DeviceState:
         dirs = sorted({v["dir"] for v in info.values()})
         # ---- GDN layers (+ the PLE ring of layer 1)
         for L in self.layers:
-            if L in QSA_LAYERS:
+            if L in ATTN_LAYERS:
                 continue
-            conv = torch.zeros(nd, B, GR.CONV_CH, 3)
-            S = torch.zeros(nd, B, GR.NV, 128, 128)
+            conv = torch.zeros(nd, self.gdn_rows, GR.CONV_CH, 3)
+            S = torch.zeros(nd, self.gdn_rows, GR.NV, 128, 128)
             ring = {}
             for d in dirs:
                 cache = torch.load(os.path.join(d, "cache_after_prefill", f"layer_{L:02d}.pt"))
@@ -206,7 +223,7 @@ class DeviceState:
         users = [None] * 32
         P_of = {u: (fill_to or info[u]["P"]) for u in slots}
         for L in self.layers:
-            if L not in QSA_LAYERS:
+            if L not in ATTN_LAYERS:
                 continue
             caches_l = {d: torch.load(os.path.join(d, "cache_after_prefill", f"layer_{L:02d}.pt")) for d in dirs}
             per_chip = []
@@ -260,7 +277,7 @@ class DeviceState:
 
     def _write_gdn(self, L, conv, S):
         rec_t, s_t = self.gdn[L]
-        nd, B = self.ndev, self.B
+        nd, B = self.ndev, self.gdn_rows
         rec = torch.stack([conv_to_records(conv[c]) for c in range(nd)])  # [nd, B * 8, 1152]
         mapper = ttnn.ShardTensorToMesh(self.mesh, dim=0)
         h = ttnn.from_torch(rec.reshape(nd * B * GR.NV, -1).contiguous(), dtype=ttnn.float32,
@@ -280,13 +297,13 @@ class DeviceState:
     def read_gdn(self, L, chip: int = 0):
         """(conv [B, 2048, 3], S [B, 8, 128, 128]) of chip"""
         stub = self._gdn_stub
-        return GdnStage.read_state(stub, *self.gdn[L], self.B, chip)
+        return GdnStage.read_state(stub, *self.gdn[L], self.gdn_rows, chip)
 
     def read_qsa(self, L, key: str):
         return self.qsa_stage.read(self.qsa[L], key)
 
     def device_bytes_per_chip(self) -> dict:
-        gdn = sum(8 * 128 * 128 * 4 * self.B + self.B * 8 * 1152 * 4 for _ in self.gdn)
+        gdn = sum(8 * 128 * 128 * 4 * self.gdn_rows + self.gdn_rows * 8 * 1152 * 4 for _ in self.gdn)
         qsa = len(self.qsa) * (self.num_blocks * PAGES_PER_BLOCK * 4 * GC.KV_BYTES_PER_TOKEN_LAYER + 32 * 512 * 4)
         return dict(gdn=gdn, qsa=qsa)
 

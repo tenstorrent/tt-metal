@@ -82,6 +82,12 @@ def ensure_caches(mesh):
             WC.build_cache(out, mesh=mesh, log=logger.info)
             WC._FRESH.clear()
             logger.info(f"Qwen4 caches: decode weight cache built in {time.time() - t0:.0f}s")
+        # 3b. QWEN4_SPEC=mtp: the MTP drafter's caches (decode layer_40, MTP head, prefill v0 layer_40; ~2.5 GB, seconds)
+        from models.autoports.qwen_qwen4_35b_a3b.tt import spec_mtp as SM
+
+        if SM.spec_mode() == "mtp":
+            built = SM.ensure_caches(mesh, out, log=logger.info)
+            logger.info(f"Qwen4 caches: MTP caches {'built: ' + ', '.join(built) if built else 'present'}")
         # 4. QSA prefill host weights: tt/qsa_prefill_weights.host_weights builds each layer's file on first use
     finally:
         stop.set()

@@ -53,6 +53,7 @@ NCHIP = 4
 EPS = 1e-6
 NLAYERS = 40
 QSA_LAYERS = tuple(range(3, 40, 4))
+ATTN_LAYERS = QSA_LAYERS + (40,)  # + the MTP drafter's layer 40 (tt/spec_mtp.py MtpPrefill)
 PLE_LAYER = 1
 TOPK = 8
 NEXP = 256
@@ -518,6 +519,9 @@ class Prefill:
             emb = torch.load(f"{root}/head/embed.pt")
             self.emb = up_rep(mesh, emb, ttnn.bfloat16, ttnn.ROW_MAJOR_LAYOUT)
         self.timing = {}
+        # after_layers(pf, r, ids, S, pos0, carry, slot): called per chunk with the final stream r (after the inject
+        # flush, before the logits; r stays owned by the caller): speculative decoding's MTP KV fill (spec_mtp.py)
+        self.after_layers = None
         self.prof = False
         self.prof_t = {}
         self._t_last = time.perf_counter()
@@ -1439,7 +1443,7 @@ class Prefill:
         self._pos0 = pos0  # moe_dev_plan_first
         w = self.w[L]
         dtmp = self.dense.fill(L, w) if self.dense is not None else []
-        kind = "qsa" if L in QSA_LAYERS else "gdn"
+        kind = "qsa" if L in ATTN_LAYERS else "gdn"
         self.mark("other")
         rr = {} if rec is not None else None
         ginj = self.o.gr_inj and self.o.gr_head and self.o.inject_kernel and rec is None
@@ -1463,7 +1467,7 @@ class Prefill:
         ttnn.deallocate(x16)
         self.mark("ccl")
         sub = {} if rr is not None else None
-        if L in QSA_LAYERS:
+        if L in ATTN_LAYERS:
             if self.qsa_ext is not None:
                 Sp = xa.shape[-2]  # the QSA stage takes the padded rows (S valid; shapes follow Sp)
                 yp = self.qsa_ext(L, xa, slot=slot, pos0=pos0, S=S)
@@ -1477,7 +1481,7 @@ class Prefill:
         if rr is not None:
             ysum = sum(t.float().reshape(-1, H) for t in chips(yp))[:S]
             rr["blk.y"] = ysum
-            if L not in QSA_LAYERS:
+            if L not in ATTN_LAYERS:
                 for k_ in ("z", "g", "beta", "qkv_conv"):
                     rr["gdn." + k_] = sub[k_]
                 o = sub["core_out"]
@@ -1834,6 +1838,9 @@ class Prefill:
                 if ts is not None:
                     print(f"[prefill] S {S}: stall {self._stall_s:.4f} s issued at {ts - t0:.4f} s; layers after PLE: "
                           f"host enqueue {te - ts:.4f} s, device {td - ts - self._stall_s:.4f} s", flush=True)  # fmt: skip
+            if self.after_layers is not None:
+                nxt = ids[p + 1 : p + S + 1]  # x[t + 1] of every row (the last prompt row: none yet)
+                self.after_layers(self, r, nxt, S, carry.pos, carry, slot)
             if logits and self.head is not None and p + S == N:
                 if os.environ.get("QWEN4_PF_TENQ", "0") == "1":
                     tl0 = time.time()
