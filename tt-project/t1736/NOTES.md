@@ -35,3 +35,24 @@ Write the driver, job script and env files; stage; launch detached; step 3 pictu
 - Twin of the first clip: the box's proof clip ex4s-n243-f6-e-s44 (latent 4f8fb198efee2097, frames 1130b80f...,
   sound e72f3fe5...) runs first in the stock arm.
 - Next step: write the scripts, the dated rule addendum, stage them, launch detached.
+
+## 22:42 PST 12-12: device job a sent to yyz2-d35u02 (run 6806)
+
+- Files of this task (all committed): `drive_flash1736.py` (t1588's driver + `T1736_SOL_ALL=1`: the Sol request goes to
+  every block, each request logged to `<out>/sol1736.jsonl`), `job1736.sh` (lane job, a copy of job1731.sh),
+  `run1736.sh` (box side: arms as blocks in one lock hold, kernel-cache files written after each arm's warm-up clip),
+  `send1736.sh` (host side: gate1731.sh, then `ttp lock --timeout 600 yyz2-d35u02 -- ssh ... run1736.sh`),
+  `t1736-sol6.env` (H3_SOL_ATTN=1, H3_SOL_TAU=1.25, H3_SOL_DENSE_STEPS=0, T1736_SOL_ALL=1), `t1736-lofi3456.env`,
+  `RULE-ADDENDUM.md` (written before any clip).
+- Staged on the box (ledger entry 9810): bin/job1736.sh, bin/run1736.sh, in/drive_flash1736.py, tasks/t1736-*.env.
+  READY and USABLE were there at 22:40 PST; lanes row of d35u02 is in fasth3-lanes.txt.
+- Job a: `ttp detach job1736a ... send1736.sh a 570 stock=<6 clips> sol6=<6 clips> lofi3456=<4 clips>`;
+  rc file `tt-project/state/runs/6806/job1736a.rc`, box log copy `/home/smarton/fasth3/data/flash-sol/jobs/a.log`.
+  Labels on the box: `/mnt/raid/smarton/fasth3-d35u02/out/fl1736-{stock,sol6,lofi3456}/`.
+  Exit 7 = send again (only missing clips render); a second job is the last one (two at most).
+- Twin check: `fl1736-stock-ex4s-n243-f6-e-s44.json` must show latent 4f8fb198efee2097, frames 1130b80f..., sound e72f3fe5...
+- After the job: fetch the json files and sol1736.jsonl into `/home/smarton/fasth3/data/flash-sol/out/<label>/`;
+  rows per arm from `step_t` and `marks`; then the picture lines (rule of task 1700 unchanged): a copy of
+  `tt-project/t1700/rows1700.sh` for the in-place frames route d35u02 -> yyz2-c31u02, `scatter1700.py --allow
+  tt-project/t1700/ALLOW-rule.json`, sheet by a copy of `look1700.py` into `/home/smarton/fasth3/private/flash-sol/`.
+- Obligation o692: progress recorded 22:26 PST; receipt once the answer exists.
