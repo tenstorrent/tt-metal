@@ -343,6 +343,25 @@ SOL_DENSE_JOB_ENV = "H3_SOL_DENSE_JOB"
 #: no sparse step to a job the schedule runs dense on every step, and `H3_SOL_DENSE_JOB=1` wins over it. Any other
 #: value is ignored, and unset changes nothing.
 SOL_DENSE_STEPS_JOB_ENV = "H3_SOL_DENSE_STEPS_JOB"
+#: `H3_SOL_SPARSE_STEPS=<first>-<last>` names the forwards that may run sparse under the Sol-Attn schedule in force,
+#: counted from 1 as `H3_SOL_DENSE_STEPS` counts them: every other forward runs dense, on the dense trace, so the
+#: forwards after `<last>` are dense again (`2-4` beside `H3_SOL_DENSE_STEPS=1`: forwards 1, 5 and 6 of 6 dense).
+#: `H3_SOL_SPARSE_STEPS_JOB` is its per-job twin and wins over it. `sol_schedule` reads neither, so a worker whose
+#: jobs name different forwards recaptures and compiles nothing. They add no sparse step to a forward the schedule
+#: runs dense, and unset or empty changes nothing. Any other value is refused (`sol_sparse_steps`).
+SOL_SPARSE_STEPS_ENV = "H3_SOL_SPARSE_STEPS"
+SOL_SPARSE_STEPS_JOB_ENV = "H3_SOL_SPARSE_STEPS_JOB"
+
+
+def sol_sparse_steps(env: Mapping[str, str]) -> range | None:
+    """The steps `H3_SOL_SPARSE_STEPS_JOB`, else `H3_SOL_SPARSE_STEPS`, lets run sparse. None, every step: unset."""
+    name = SOL_SPARSE_STEPS_JOB_ENV if env.get(SOL_SPARSE_STEPS_JOB_ENV) else SOL_SPARSE_STEPS_ENV
+    if not env.get(name):
+        return None
+    first, _, last = env[name].partition("-")
+    if not (first.isdecimal() and last.isdecimal() and 1 <= int(first) <= int(last)):
+        raise ValueError(f"{name}={env[name]!r}: expected <first>-<last>, the forwards that run sparse, such as 2-4")
+    return range(int(first) - 1, int(last))
 
 
 def sol_schedule(env: Mapping[str, str], preset: str | None = None, *, default_on: bool = True) -> SolSchedule | None:
@@ -350,8 +369,9 @@ def sol_schedule(env: Mapping[str, str], preset: str | None = None, *, default_o
 
     `H3_SOL_ATTN=1` turns it on for every clip length and any other value is the off switch; unset, it is on only for
     a pipeline whose `preset` is in `SOL_DEFAULT_ON` (and only with `default_on`), up to that entry's clip length.
-    The schedule is the `SOL_PRESETS` entry of `preset`, the model the pipeline reads from its files; `H3_SOL_TAU` and
-    `H3_SOL_DENSE_STEPS` override their field and `H3_SOL_POOLED=0` drops the pooled term.
+    The schedule is the `SOL_PRESETS` entry of `preset`, the model the pipeline reads from its files; `H3_SOL_TAU`,
+    `H3_SOL_DENSE_STEPS` and `H3_SOL_DENSE_LAYERS` (0: Sol-Attn on every block) override their field and
+    `H3_SOL_POOLED=0` drops the pooled term.
     """
     by_default = default_on and "H3_SOL_ATTN" not in env and preset in SOL_DEFAULT_ON
     if not by_default and env.get("H3_SOL_ATTN") != "1":
@@ -361,6 +381,7 @@ def sol_schedule(env: Mapping[str, str], preset: str | None = None, *, default_o
         base,
         tau=float(env.get("H3_SOL_TAU", base.tau)),
         dense_steps=int(env.get("H3_SOL_DENSE_STEPS", base.dense_steps)),
+        dense_layers=int(env.get("H3_SOL_DENSE_LAYERS", base.dense_layers)),
         max_frames=SOL_DEFAULT_ON[preset] if by_default else None,
         pooled=env["H3_SOL_POOLED"] != "0" if "H3_SOL_POOLED" in env else base.pooled,
     )

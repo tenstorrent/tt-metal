@@ -195,6 +195,7 @@ from .policy import (
     served_reference_image_sizes,
     sol_ref_job_kind,
     sol_schedule,
+    sol_sparse_steps,
     step_cache_default,
     vae_tile_overlap,
     vae_tile_overlap_32_jobs,
@@ -2841,6 +2842,7 @@ class MiniMaxH3Pipeline(PipelineAPIMixin):
             num_frames=num_frames if self._force_bucket is None and self._force_pad_to is None else None,
         )
         self._refine_schedulers()  # a refine pass this pipeline has no form for is refused before any device work
+        sol_sparse_steps(os.environ)  # and so is a bad `H3_SOL_SPARSE_STEPS` or `H3_SOL_SPARSE_STEPS_JOB`
         kinds = ("bicubic", "trilinear", "learned")[: 3 if self._latent_upscaler else 2]
         if os.environ.get(LOWRES_UPSCALE_ENV, "bicubic") not in kinds:
             raise ValueError(
@@ -4284,7 +4286,8 @@ class MiniMaxH3Pipeline(PipelineAPIMixin):
         its first step dense if a clip can run one (a dense step count, or a `max_frames` to exceed) and its second one
         sparse. A request with `H3_SOL_DENSE_JOB=1` (`policy.SOL_DENSE_JOB_ENV`) runs every step dense, on the same two
         traces; one with `dense_steps` (`_sol_job_dense_steps`) runs the schedule's dense steps from that step on
-        sparse, on them too."""
+        sparse, on them too, and one with `H3_SOL_SPARSE_STEPS_JOB` or `H3_SOL_SPARSE_STEPS` (`policy.sol_sparse_steps`)
+        runs every step outside the named ones dense."""
         schedule = self._sol_schedule
         if schedule is None:
             return False
@@ -4293,6 +4296,9 @@ class MiniMaxH3Pipeline(PipelineAPIMixin):
         if self._warming:
             return step == 0 and (schedule.dense_steps > 0 or schedule.max_frames is not None)
         if os.environ.get(SOL_DENSE_JOB_ENV) == "1":
+            return True
+        sparse_steps = sol_sparse_steps(os.environ)
+        if sparse_steps is not None and step not in sparse_steps:
             return True
         # The Sol-Attn request and both traces stay as for a short clip: a length change recaptures nothing.
         max_frames = schedule.max_frames

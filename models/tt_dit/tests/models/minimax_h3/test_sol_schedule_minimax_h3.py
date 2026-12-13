@@ -24,6 +24,8 @@ from ....pipelines.minimax_h3.policy import (
     EROS_MAX_V1_TURBO_MYSTIC_025,
     SOL_DENSE_JOB_ENV,
     SOL_DENSE_STEPS_JOB_ENV,
+    SOL_SPARSE_STEPS_ENV,
+    SOL_SPARSE_STEPS_JOB_ENV,
     SolSchedule,
     sol_ref_job_kind,
 )
@@ -32,9 +34,12 @@ _SOL_ENV = (
     "H3_SOL_ATTN",
     "H3_SOL_TAU",
     "H3_SOL_DENSE_STEPS",
+    "H3_SOL_DENSE_LAYERS",
     "H3_SOL_POOLED",
     SOL_DENSE_JOB_ENV,
     SOL_DENSE_STEPS_JOB_ENV,
+    SOL_SPARSE_STEPS_ENV,
+    SOL_SPARSE_STEPS_JOB_ENV,
 )
 
 
@@ -482,6 +487,37 @@ def test_a_dense_job_between_sol_jobs_keeps_the_schedule_and_the_denoise_traces(
         assert buckets[8].warm and pipeline._request_state.warm
     assert len(releases) == 1
     assert {sol for sol, _ in requests} == {(8, 4096, 512)}  # each request kept the rung's Sol request
+
+
+# HyperFlow Flash's measured arms: one dense forward, then Sol-Attn on every block.
+_FLASH_ARM = {"H3_SOL_ATTN": "1", "H3_SOL_TAU": "1.25", "H3_SOL_DENSE_STEPS": "1", "H3_SOL_DENSE_LAYERS": "0"}
+
+
+@pytest.mark.parametrize(
+    ("env", "sparse"),
+    [
+        ({}, [False, True, True, True, True, True]),  # neither key: every forward after the schedule's dense one
+        ({SOL_SPARSE_STEPS_JOB_ENV: "2-4"}, [False, True, True, True, False, False]),  # forwards 5 and 6 dense again
+        ({SOL_SPARSE_STEPS_ENV: "2-3"}, [False, True, True, False, False, False]),  # the worker's key: 4 to 6 dense
+        ({SOL_SPARSE_STEPS_ENV: "2-3", SOL_SPARSE_STEPS_JOB_ENV: "2-4"}, [False, True, True, True, False, False]),
+        ({SOL_SPARSE_STEPS_JOB_ENV: "1-9"}, [False, True, True, True, True, True]),  # no dense forward turns sparse
+        # an empty value is an unset key
+        ({SOL_SPARSE_STEPS_ENV: "2-3", SOL_SPARSE_STEPS_JOB_ENV: ""}, [False, True, True, False, False, False]),
+        ({SOL_SPARSE_STEPS_ENV: ""}, [False, True, True, True, True, True]),
+    ],
+)
+def test_only_the_named_forwards_run_sparse(monkeypatch, env, sparse):
+    pipeline = _pipeline(monkeypatch, {**_FLASH_ARM, **env})
+    assert _sparse_steps(pipeline, "text", 243, 6) == sparse
+    assert pipeline._sol_schedule == SolSchedule(tau=1.25, dense_steps=1, dense_layers=0)  # the keys are not in it
+
+
+@pytest.mark.parametrize("name", [SOL_SPARSE_STEPS_ENV, SOL_SPARSE_STEPS_JOB_ENV])
+@pytest.mark.parametrize("value", ["3", "4-2", "0-3", "2-", "-4", "2-4-6", "two-four"])
+def test_a_bad_sparse_forwards_value_is_refused(monkeypatch, expect_error, name, value):
+    pipeline = _pipeline(monkeypatch, {**_FLASH_ARM, name: value})
+    with expect_error(ValueError, f"{name}=.*expected <first>-<last>"):
+        _sparse_steps(pipeline, "text", 243, 6)
 
 
 _RULE = {"band": 1, "force_first_block": True, "dense_prefix_queries": True}
