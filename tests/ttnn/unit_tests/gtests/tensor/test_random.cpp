@@ -30,4 +30,40 @@ TEST(RandomTest, Uint8DrawsValuesInRange) { expect_zeros_and_ones<uint8_t>(tt::t
 
 TEST(RandomTest, Uint16DrawsValuesInRange) { expect_zeros_and_ones<uint16_t>(tt::tt_metal::DataType::UINT16); }
 
+// Two draws of 32 values must continue one sequence, i.e. match a single draw of 64.
+template <typename T>
+void expect_random_draws_continue_sequence(tt::tt_metal::DataType dtype) {
+    seed(0);
+    auto draws = random(ttnn::Shape({1, 32}), dtype).to_vector<T>();
+    const auto next = random(ttnn::Shape({1, 32}), dtype).to_vector<T>();
+    draws.insert(draws.end(), next.begin(), next.end());
+
+    seed(0);
+    const auto single = random(ttnn::Shape({1, 64}), dtype).to_vector<T>();
+    EXPECT_EQ(draws, single);
+}
+
+// Regression: each call drew from a copy of the generator, so every call repeated the same tensor.
+TEST(RandomTest, Uint8Uint16DrawsAdvanceTheGenerator) {
+    expect_random_draws_continue_sequence<uint8_t>(tt::tt_metal::DataType::UINT8);
+    expect_random_draws_continue_sequence<uint16_t>(tt::tt_metal::DataType::UINT16);
+    seed(0);
+}
+
+// seed(k) must make random() reproducible.
+template <typename T>
+void expect_seed_reproducible(tt::tt_metal::DataType dtype) {
+    seed(7);
+    const auto first = random(ttnn::Shape({1, 32}), dtype).to_vector<T>();
+    seed(7);
+    const auto second = random(ttnn::Shape({1, 32}), dtype).to_vector<T>();
+    EXPECT_EQ(first, second);
+}
+
+TEST(RandomTest, Uint8Uint16SeedIsReproducible) {
+    expect_seed_reproducible<uint8_t>(tt::tt_metal::DataType::UINT8);
+    expect_seed_reproducible<uint16_t>(tt::tt_metal::DataType::UINT16);
+    seed(0);
+}
+
 }  // namespace ttnn::random::test
