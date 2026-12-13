@@ -48,6 +48,7 @@ job() {
   secs=$(grep -o -E "job1793 $TAG (ref|fl) rc [0-9]+ after [0-9]+ s" $J/$JT.log 2> /dev/null | tail -n 1 | awk '{print $7}')
   load=$(grep -o -E "after [0-9]+ s load [0-9.]+" $J/$JT.log 2> /dev/null | tail -n 1 | awk '{print $5}')
   echo "${rc:-none} ${secs:-0} ${load:-?}" > $J/$JT.res
+  $TTP progress report result --key $JT "job $JT rc ${rc:-none}, ${secs:-0} s on the box" > /dev/null 2>&1
   say "job $JT over: rc ${rc:-none}, ${secs:-?} s, box load1 ${load:-?}"
   exit 0
 }
