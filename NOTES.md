@@ -10,3 +10,17 @@ State at 13:05 PST 12-13 (run 7052):
 - Next: code + CPU test in test_lowres_steps_minimax_h3.py; rule file under /home/smarton/fasth3/data/split-voice/
   before any clip; one device job on yyz2-d30u08 (arms A 2+2 voice, B 2+2 plain, C one pass voice; seeds 42-44).
 - Task 1777's driver, pictures and noise: /home/smarton/fasth3/data/stream-2p2/.
+
+State at 13:15 PST (3rd compaction; no code edited yet). Design, exact:
+- New keyword `lowres_job` on `_denoise_and_decode` = `(small layout, {"condition_spec": ..., "reference_kinds": ...})`,
+  default None; handed on to `_first_pass` and `_denoise_lowres` (test_decode_order's `_lowres` stubs take
+  `*request` / `*rest`, so pass it positionally before `stage=`).
+- `_first_pass`: no_form only when `lowres_job is None`.
+- `_denoise_lowres`: with a `lowres_job` use its layout and add its dict to the small `_denoise` call; the audio
+  rows `[cond | target]` go through as they are.
+- `_call_ref2va` after `_build_schedulers`: gate `LOWRES_STEPS_ENV in os.environ` and every reference a sound or an
+  anchored picture and `_lowres_stage(...)` a tuple; small copies of the anchored pictures
+  (`prepare_keyframe_image(image, h*ratio, w*ratio, True)`), encoded in the same `encode_references` call
+  (prepared + small, video rows split at the full-size count), noised like fl2va's (`lowres_noise_rows`);
+  small layout from `build_ref2va_packed_sequence` at the small size; block list from `split_condition_blocks`.
+- Tests: test_lowres_steps_minimax_h3.py (unit via `_run_lowres`, request-level via `pipeline(references=...)`).
