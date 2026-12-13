@@ -25,3 +25,37 @@ Written 2026-12-13 00:20 PST, before any clip of this task exists. Times are PST
 
 ## State
 - 00:20 addendum written. Nothing rendered yet.
+
+## State 00:27 PST 12-13: renders HELD by the coordinator's update of 00:22 PST (order o705, message id 5154)
+
+Done: step 1 (RULE-ADDENDUM.md, commit a869bfddefca). Scripts written, syntax-checked and killscan-clean, nothing started:
+no clip, no lane step, no ledger entry, no note to Quad yet.
+
+The update (it wins over the spec): TT Console LightX2V is scored with our rule lines first by another task (rows by
+about 03:00 PST). Wait check: `test -e /home/smarton/fasth3/data/console-lines/DONE`. When it exists:
+1. Read the two Console columns of /home/smarton/fasth3/private/best-timings/TABLE.md, section 'On today's tree'
+   (Console's figure per line; better / level / worse).
+2. For each of the four rows: level with or better than Console on every line -> no more seeds, say so, skip it.
+   Still worse than Console on its line in question (C for the three text rows, A for LightX2V first+last) -> render it.
+3. `bash tt-project/t1739/launch1739.sh <rows>` with rows from: hf (HyperFlow 8 text), fl (Flash text), lxt (LightX2V
+   text), lxe (LightX2V first+last). fl and lxt bring HyperFlow's text clips (their line C reference). It checks ssh
+   (exit 75: lane host down, wait), adds the ledger entry (expires 12-15, --test) and starts chain1739.sh detached.
+   No row left: no chain; write the verdicts from the Console columns and task 1712's rows.
+4. Hand off waiting with `bash /home/smarton/fasth3/tt-metal/tt-project/t1739/probe1739.sh` (standard tier: that wake judges).
+
+The chain (chain1739.sh): lane check (read only) -> per model one label, jobs of at most 570 s under `ttp lock
+yyz2-c21u08`, lock released between jobs -> twin check of the seed-44 clip against twins.txt (first model not equal:
+chain stops, STOPPED says so; later model: model left, TWIN-NOT-EQUAL) -> frames packed, fetched, unpacked into
+/home/smarton/fasth3/data/t1739/outB/<hf|fl|lx> -> finish1739.sh: one encode (enc/), line A (measures/lx.rule.txt,
+lx.lines.txt), line C pairs (measures/bg-flt.jsonl, bg-lxt.jsonl) and own still area (measures/bg-one-<m>-t-s<seed>.jsonl,
+six seeds), measures/ROWS.txt (table1739.py: every row per seed, no mean), chain/MEASURED, then the scoring list
+(fasth3-score; SCORE_RC 75 = no route, line D of the new clips then not read) -> chain/DONE.
+Box hours are added per job by the chain (task 1739). One line to Quad goes out before the first device job (chain/QUAD-FIRST).
+
+After the chain (the judging wake): read measures/ROWS.txt; verdict per row per seed over six seeds (42-47), never a
+mean; name the reference of each line C read (pairs: this task's HyperFlow 8 text clip; HyperFlow itself: own still
+area, no main-tree clip could be rendered on the lane); add the rows to TABLE.md (backup first); one note starting
+'ROWS as-served more seeds:'; say no person watched; ledger entry stays until its expiry (or undo and close).
+Line A on record (task 1712, LightX2V first+last): seed 44 text 0.15 leaves 0.16 MISSED; seed 42 0.14/0.15 holds;
+seed 43 0.13/0.18 MISSED.
+ssh from the project host to yyz2-c21u08 answered at 00:26 PST (it had failed at 00:18 PST per the coordinator).
