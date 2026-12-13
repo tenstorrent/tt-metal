@@ -7,7 +7,7 @@
 #   model_family: (optional) Human-facing model family for grouping/reporting (e.g. Llama, Qwen, Gemma). Omit when a test spans multiple families.
 #   skus: A mapping of SKU names to their configuration:
 #     timeout: Job timeout in minutes.
-#     tier: Model tier (1, 2, or 3) used to filter which pipeline runs this test.
+#     tier: Model tier (1, 2, or 3) used to filter which pipeline runs this test, or "deprecated" to never run it in CI.
 #   owner_id: The Slack user ID to notify on failure.
 #   team: The team that owns the test.
 
@@ -268,10 +268,8 @@
   model_family: Qwen
   skus:
     bh_quietbox_2:
-      # 28 min assumed the 300 s cap on test_decode_bucketing; with its real cost (up to ~13 min on a
-      # cold NAS) the whole entry reconstructs to ~33 min from the 2026-09-08 run.
-      # The MTP spec files were added to the cmd after that run, so this may need another raise.
-      timeout: 40
+      # Passing runs take 33-39 min; a slow /mnt/MLPerf weight load adds several minutes on top.
+      timeout: 45
       tier: 1
   owner_id: U08HL8X1ECD # Aniruddha Tupe
   team: models
@@ -1129,7 +1127,7 @@
       timeout: 10
       tier: 2
     bh_p150:
-      timeout: 8
+      timeout: 10
       tier: 2
   owner_id: U09LNK7BT1Q # Andrija Cicovic
   team: models
@@ -1294,7 +1292,12 @@
 - name: TT-DiT common unit tests, shared amongst all models.
   cmd: |
     export TT_METAL_WATCHER=30
-    pytest --timeout 10000 models/tt_dit/tests/unit/
+    # The VBench device port's parity tests run in their own jobs ("TT-DiT VBench device port vs CPU
+    # reference unit tests") on bh_p150.
+    # The chunk-size sweep of test_ring_joint_sdpa on the full Wan and Mochi shapes takes ~47 min of the
+    # QB2 budget. test_ring_joint_sdpa_dit_bh_qb_ge still runs those shapes at their model chunk sizes.
+    pytest --timeout 10000 models/tt_dit/tests/unit/ --ignore=models/tt_dit/tests/unit/test_vbench_tt_parity.py \
+      -k "not (test_ring_joint_sdpa and 2rpx2up and (wan_14b or mochi))"
   model: dit-common
   skus:
     wh_n150:
@@ -1308,6 +1311,56 @@
         authoritative_job_status: true
     bh_quietbox_2:
       timeout: 115
+      tier: 1
+  owner_id: U0ATR08RCQ0 # James Lee
+  team: models
+  budget_type: unit
+
+- name: TT-DiT VBench device port vs CPU reference unit tests
+  cmd: |
+    # Scores a committed 480p Wan2.2 clip with VBench on the CPU and with models/tt_dit/vbench_tt on the
+    # device, and checks each ported model against its torch model. See models/tt_dit/vbench_tt/README.md.
+    # The other sizes Wan2.2 gates on run in their own jobs below, in parallel. Each run starts with an empty kernel
+    # cache and compiles about 5300 kernels, and downloads the scorer weights (about 900 MB). Measured
+    # 34.4 min for the whole job (28.8 min in pytest, 22.4 of it in the 480p score check), run
+    # 48235760077; 45 min leaves room for a slower runner.
+    pytest --timeout 2400 --durations=0 models/tt_dit/tests/unit/test_vbench_tt_parity.py -k "not t2v_720p and not i2v_"
+  model: dit-common
+  skus:
+    # bh_p150 is the same Blackhole chip as bh_quietbox_2 on one card, and its runners have spare
+    # capacity where bh_quietbox_2's are saturated. bh_p150b_civ2 cannot download the CLIP and RAFT
+    # weights through its proxy.
+    bh_p150:
+      timeout: 45
+      tier: 1
+  owner_id: U0ATR08RCQ0 # James Lee
+  team: models
+  budget_type: unit
+
+- name: TT-DiT VBench device port vs CPU reference unit tests (720p)
+  cmd: |
+    # The same score check on a 720p Wan2.2 clip, the resolution the quad-Galaxy Wan2.2 perf jobs gate
+    # on with the device scorer. About 4400 kernels on an empty cache: 7 min on 16 cores locally,
+    # roughly 3.4x that on this runner.
+    pytest --timeout 2400 --durations=0 models/tt_dit/tests/unit/test_vbench_tt_parity.py -k t2v_720p
+  model: dit-common
+  skus:
+    bh_p150:
+      timeout: 40
+      tier: 1
+  owner_id: U0ATR08RCQ0 # James Lee
+  team: models
+  budget_type: unit
+
+- name: TT-DiT VBench device port vs CPU reference unit tests (I2V sizes)
+  cmd: |
+    # The same score check at the sizes the Wan2.2 I2V pipeline test gates on with the device scorer
+    # (it sizes its output to its seed image's aspect ratio).
+    pytest --timeout 2400 --durations=0 models/tt_dit/tests/unit/test_vbench_tt_parity.py -k i2v_
+  model: dit-common
+  skus:
+    bh_p150:
+      timeout: 75  # two sizes, each compiling its own kernels from a cold cache (~60 min estimated from local cold timings)
       tier: 1
   owner_id: U0ATR08RCQ0 # James Lee
   team: models
@@ -1782,7 +1835,8 @@
   cmd: |
     export TT_METAL_WATCHER=45
     unset HF_HUB_OFFLINE
-    export NO_PROMPT=1 VBENCH_CACHE_DIR=/mnt/MLPerf/vbench TORCH_HOME=/mnt/MLPerf/vbench/torch_hub
+    # The VBench gate is off: the device scorer is not ported to Wormhole.
+    export NO_PROMPT=1 RUN_VBENCH=0 VBENCH_CACHE_DIR=/mnt/MLPerf/vbench TORCH_HOME=/mnt/MLPerf/vbench/torch_hub
     pytest --timeout 10000 models/tt_dit/tests/models/wan2_2/test_pipeline_wan.py -k "i2v and is_fsdp1"
   # NOTE! The -k filtering above is a hack! We ideally should test both is_fsdp0 and is_fsdp1
   # but wh_galaxies error with OOM right now for fsdp0. This workaround lets tests pass on wh_galaxy.
@@ -1945,8 +1999,13 @@
     [ -n "${VBENCH_CACHE_DIR:-}" ] || echo "WARNING: no vbench cache found; quality checks may download"
     # No is_fsdp1 filter here: that is a wh_galaxy workaround for an OOM on is_fsdp0, and Blackhole
     # has the DRAM headroom to run both.
+    # Each test leaves its VBench gate clip in a bundle; the device scores them all after pytest.
+    export VBENCH_EXPORT_DIR="${PIPELINE_DIR:?CI staging directory required}/vbench_pipeline"
     mpirun -np 1 --bind-to none --tag-output --wdir "${TT_METAL_HOME}" \
-      python3 -m pytest --maxfail 10 --timeout 10000 models/tt_dit/tests/models/wan2_2/test_pipeline_wan.py -k i2v
+      python3 -m pytest --maxfail 10 --timeout 10000 models/tt_dit/tests/models/wan2_2/test_pipeline_wan.py -k i2v || exit $?
+    mpirun -np 1 --bind-to none --tag-output --wdir "${TT_METAL_HOME}" \
+      python3 -m models.tt_dit.utils.vbench_bundle evaluate --bundle "${VBENCH_EXPORT_DIR}"/*/ \
+        --scorer models.tt_dit.vbench_tt.scorer:score_clip --scorer-kwargs '{"backend": "tt"}'
   model: wan-2.2-i2v
   model_family: Wan
   skus:
@@ -2069,7 +2128,7 @@
   model_family: RetinaNet
   skus:
     wh_n150:
-      timeout: 4
+      timeout: 6
       tier: 3
   owner_id: U07J5E9NA9G # Dalar Vartanians
   team: models

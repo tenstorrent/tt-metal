@@ -29,8 +29,7 @@ jobs:
           content-type: application/junit+xml
           when: always
     env:
-      - name: CHIP_ARCH
-        value: quasar
+      CHIP_ARCH: quasar
     steps:
       - id: setup
         kind: shell

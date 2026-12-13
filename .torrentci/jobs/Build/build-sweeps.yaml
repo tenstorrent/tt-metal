@@ -28,21 +28,16 @@ jobs:
             memory: 32Gi
             ephemeral-storage: 150Gi
     env:
-      - name: CMAKE_BUILD_PARALLEL_LEVEL
-        value: '16'
+      CMAKE_BUILD_PARALLEL_LEVEL: '16'
       # Hash the compiler, not its mtime, so hits survive image rebuilds.
-      - name: CCACHE_COMPILERCHECK
-        value: content
+      CCACHE_COMPILERCHECK: content
       # Strips the workspace prefix from paths so cache keys do not depend on
       # the checkout location.
-      - name: CCACHE_BASEDIR
-        value: /workspace
-      - name: CPM_SOURCE_CACHE
-        value: /workspace/.cpmcache
+      CCACHE_BASEDIR: /workspace
+      CPM_SOURCE_CACHE: /workspace/.cpmcache
       # Cached dependency sources have no .git; stop git there from walking up
       # into tt-metal's repo and reporting its state.
-      - name: GIT_CEILING_DIRECTORIES
-        value: /workspace/.cpmcache
+      GIT_CEILING_DIRECTORIES: /workspace/.cpmcache
     steps:
       - id: configure
         kind: shell
@@ -85,21 +80,16 @@ jobs:
             memory: 32Gi
             ephemeral-storage: 150Gi
     env:
-      - name: CMAKE_BUILD_PARALLEL_LEVEL
-        value: '16'
+      CMAKE_BUILD_PARALLEL_LEVEL: '16'
       # Hash the compiler, not its mtime, so hits survive image rebuilds.
-      - name: CCACHE_COMPILERCHECK
-        value: content
+      CCACHE_COMPILERCHECK: content
       # Strips the workspace prefix from paths so cache keys do not depend on
       # the checkout location.
-      - name: CCACHE_BASEDIR
-        value: /workspace
-      - name: CPM_SOURCE_CACHE
-        value: /workspace/.cpmcache
+      CCACHE_BASEDIR: /workspace
+      CPM_SOURCE_CACHE: /workspace/.cpmcache
       # Cached dependency sources have no .git; stop git there from walking up
       # into tt-metal's repo and reporting its state.
-      - name: GIT_CEILING_DIRECTORIES
-        value: /workspace/.cpmcache
+      GIT_CEILING_DIRECTORIES: /workspace/.cpmcache
     steps:
       - id: configure
         kind: shell
@@ -142,21 +132,16 @@ jobs:
             memory: 32Gi
             ephemeral-storage: 150Gi
     env:
-      - name: CMAKE_BUILD_PARALLEL_LEVEL
-        value: '16'
+      CMAKE_BUILD_PARALLEL_LEVEL: '16'
       # Hash the compiler, not its mtime, so hits survive image rebuilds.
-      - name: CCACHE_COMPILERCHECK
-        value: content
+      CCACHE_COMPILERCHECK: content
       # Strips the workspace prefix from paths so cache keys do not depend on
       # the checkout location.
-      - name: CCACHE_BASEDIR
-        value: /workspace
-      - name: CPM_SOURCE_CACHE
-        value: /workspace/.cpmcache
+      CCACHE_BASEDIR: /workspace
+      CPM_SOURCE_CACHE: /workspace/.cpmcache
       # Cached dependency sources have no .git; stop git there from walking up
       # into tt-metal's repo and reporting its state.
-      - name: GIT_CEILING_DIRECTORIES
-        value: /workspace/.cpmcache
+      GIT_CEILING_DIRECTORIES: /workspace/.cpmcache
     steps:
       - id: configure
         kind: shell
@@ -199,21 +184,16 @@ jobs:
             memory: 32Gi
             ephemeral-storage: 150Gi
     env:
-      - name: CMAKE_BUILD_PARALLEL_LEVEL
-        value: '16'
+      CMAKE_BUILD_PARALLEL_LEVEL: '16'
       # Hash the compiler, not its mtime, so hits survive image rebuilds.
-      - name: CCACHE_COMPILERCHECK
-        value: content
+      CCACHE_COMPILERCHECK: content
       # Strips the workspace prefix from paths so cache keys do not depend on
       # the checkout location.
-      - name: CCACHE_BASEDIR
-        value: /workspace
-      - name: CPM_SOURCE_CACHE
-        value: /workspace/.cpmcache
+      CCACHE_BASEDIR: /workspace
+      CPM_SOURCE_CACHE: /workspace/.cpmcache
       # Cached dependency sources have no .git; stop git there from walking up
       # into tt-metal's repo and reporting its state.
-      - name: GIT_CEILING_DIRECTORIES
-        value: /workspace/.cpmcache
+      GIT_CEILING_DIRECTORIES: /workspace/.cpmcache
     steps:
       - id: configure
         kind: shell
@@ -257,21 +237,16 @@ jobs:
             memory: 32Gi
             ephemeral-storage: 150Gi
     env:
-      - name: CMAKE_BUILD_PARALLEL_LEVEL
-        value: '16'
+      CMAKE_BUILD_PARALLEL_LEVEL: '16'
       # Hash the compiler, not its mtime, so hits survive image rebuilds.
-      - name: CCACHE_COMPILERCHECK
-        value: content
+      CCACHE_COMPILERCHECK: content
       # Strips the workspace prefix from paths so cache keys do not depend on
       # the checkout location.
-      - name: CCACHE_BASEDIR
-        value: /workspace
-      - name: CPM_SOURCE_CACHE
-        value: /workspace/.cpmcache
+      CCACHE_BASEDIR: /workspace
+      CPM_SOURCE_CACHE: /workspace/.cpmcache
       # Cached dependency sources have no .git; stop git there from walking up
       # into tt-metal's repo and reporting its state.
-      - name: GIT_CEILING_DIRECTORIES
-        value: /workspace/.cpmcache
+      GIT_CEILING_DIRECTORIES: /workspace/.cpmcache
     steps:
       - id: configure
         kind: shell

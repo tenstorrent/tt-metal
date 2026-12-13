@@ -139,6 +139,8 @@ inline constexpr const char* kKShards = "k_shards";
 inline constexpr const char* kSharedExpertHSlots = "shared_expert_h_slots";
 inline constexpr const char* kSharedExpertAccumulatorPages = "shared_expert_accumulator_pages";
 inline constexpr const char* kSharedExpertDestTiles = "shared_expert_dest_tiles";
+// gate / up holds a DEST window over a shard's K (else wide passes)
+inline constexpr const char* kGateUpHoldsDest = "gate_up_holds_dest";
 // (0: chunk-major)
 inline constexpr const char* kSharedExpertOwnerChunkRowTiles = "shared_expert_owner_chunk_row_tiles";
 inline constexpr const char* kSharedExpertOwnerRowTiles = "shared_expert_owner_row_tiles";

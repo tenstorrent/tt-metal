@@ -257,6 +257,13 @@ void uninit_zone()
 // Out of line and after run_kernel, so adding the zone leaves run_kernel's code unchanged.
 __attribute__((noipa, section(".text.uninit_zone"))) void uninit_zone();
 
+// L1_ACC=1 is production's pattern: the first block overwrites the output, later blocks add onto it.
+// L1_ACC=0 overwrites every block, so the output holds the last block.
+inline bool l1_acc_on_block(const int l1_acc, const std::uint32_t block)
+{
+    return l1_acc != 0 && block != 0;
+}
+
 void run_kernel(RUNTIME_PARAMETERS params)
 {
 #if defined(RUNTIME_FORMATS) && !defined(SPEED_OF_LIGHT)
@@ -265,6 +272,7 @@ void run_kernel(RUNTIME_PARAMETERS params)
 #ifndef SPEED_OF_LIGHT
     const std::uint32_t LOOP_FACTOR               = params.LOOP_FACTOR;
     const int RELU_CONFIG                         = params.RELU_CONFIG;
+    const int L1_ACC                              = params.L1_ACC;
     const std::uint32_t OUTPUT_NUM_BLOCKS         = params.OUTPUT_NUM_BLOCKS;
     const std::uint32_t OUTPUT_NUM_TILES_IN_BLOCK = params.OUTPUT_NUM_TILES_IN_BLOCK;
     const std::uint32_t TEST_FACE_R_DIM           = params.TEST_FACE_R_DIM;
@@ -316,7 +324,7 @@ void run_kernel(RUNTIME_PARAMETERS params)
             {
                 for (std::uint32_t block = 0; block < output_num_blocks; block++)
                 {
-                    _llk_pack_set_l1_acc_<p_pacr::PACK0>(block == 0 ? false : true /*l1_acc_en*/);
+                    _llk_pack_set_l1_acc_<p_pacr::PACK0>(l1_acc_on_block(L1_ACC, block) /*l1_acc_en*/);
                     for (std::uint32_t tile = 0; tile < output_tiles_in_block; tile++)
                     {
                         _llk_pack_(tile, tile, ckernel::DEFAULT_TENSOR_SHAPE);
@@ -330,7 +338,7 @@ void run_kernel(RUNTIME_PARAMETERS params)
             {
                 for (std::uint32_t block = 0; block < output_num_blocks; block++)
                 {
-                    _llk_pack_set_l1_acc_<p_pacr::PACK0>(block == 0 ? false : true /*l1_acc_en*/);
+                    _llk_pack_set_l1_acc_<p_pacr::PACK0>(l1_acc_on_block(L1_ACC, block) /*l1_acc_en*/);
                     for (std::uint32_t tile = 0; tile < output_tiles_in_block; tile++)
                     {
                         _llk_pack_(tile, tile, ckernel::DEFAULT_TENSOR_SHAPE);

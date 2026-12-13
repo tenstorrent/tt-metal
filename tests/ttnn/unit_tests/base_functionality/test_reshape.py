@@ -349,6 +349,82 @@ def test_reshape_hw_mul2_rm(device, n, c, h, w):
     assert_equal(torch_output_tensor, output_tensor)
 
 
+def assert_memory_config_equal(actual, expected):
+    assert actual.memory_layout == expected.memory_layout
+    assert actual.buffer_type == expected.buffer_type
+    if expected.shard_spec is None:
+        assert actual.shard_spec is None
+        return
+    assert actual.shard_spec is not None
+    assert actual.shard_spec.grid == expected.shard_spec.grid
+    assert tuple(actual.shard_spec.shape) == tuple(expected.shard_spec.shape)
+    assert actual.shard_spec.orientation == expected.shard_spec.orientation
+
+
+@pytest.mark.parametrize("layout", [ttnn.ROW_MAJOR_LAYOUT, ttnn.TILE_LAYOUT])
+@pytest.mark.parametrize(
+    "input_memory_config, output_memory_config",
+    [
+        (ttnn.DRAM_MEMORY_CONFIG, ttnn.L1_MEMORY_CONFIG),
+        (ttnn.L1_MEMORY_CONFIG, ttnn.DRAM_MEMORY_CONFIG),
+        (
+            ttnn.DRAM_MEMORY_CONFIG,
+            ttnn.create_sharded_memory_config(
+                (6, 1, 32, 32),
+                core_grid=ttnn.CoreGrid(y=1, x=6),
+                strategy=ttnn.ShardStrategy.HEIGHT,
+                use_height_and_width_as_shard_shape=False,
+            ),
+        ),
+    ],
+)
+def test_reshape_on_device_view_memory_config(device, layout, input_memory_config, output_memory_config):
+    torch_input_tensor = torch.rand((2, 3, 32, 32), dtype=torch.bfloat16)
+    torch_output_tensor = torch_input_tensor.reshape(6, 1, 32, 32)
+
+    input_tensor = ttnn.from_torch(torch_input_tensor, layout=layout, device=device, memory_config=input_memory_config)
+    output_tensor = ttnn.reshape_on_device(input_tensor, 6, 1, 32, 32, memory_config=output_memory_config)
+
+    assert_memory_config_equal(output_tensor.memory_config(), output_memory_config)
+    assert_equal(torch_output_tensor, ttnn.to_torch(output_tensor))
+
+
+@pytest.mark.parametrize("layout", [ttnn.ROW_MAJOR_LAYOUT, ttnn.TILE_LAYOUT])
+def test_reshape_on_device_view_keeps_sharded_input_config(device, layout):
+    # No memory_config: the view branch keeps the input's shard spec for the new shape.
+    torch_input_tensor = torch.rand((2, 3, 32, 32), dtype=torch.bfloat16)
+    torch_output_tensor = torch_input_tensor.reshape(6, 1, 32, 32)
+
+    sharded_config = ttnn.create_sharded_memory_config(
+        (2, 3, 32, 32),
+        core_grid=ttnn.CoreGrid(y=1, x=6),
+        strategy=ttnn.ShardStrategy.HEIGHT,
+        use_height_and_width_as_shard_shape=False,
+    )
+    input_tensor = ttnn.from_torch(torch_input_tensor, layout=layout, device=device, memory_config=sharded_config)
+    output_tensor = ttnn.reshape_on_device(input_tensor, 6, 1, 32, 32)
+
+    assert output_tensor.memory_config().is_sharded()
+    assert_memory_config_equal(output_tensor.memory_config(), sharded_config)
+    assert_equal(torch_output_tensor, ttnn.to_torch(output_tensor))
+
+
+def test_reshape_on_device_host_tensor_raises(expect_error):
+    # Only the branch that copies rejects host tensors.
+    input_tensor = ttnn.from_torch(torch.rand((2, 3, 32, 32), dtype=torch.bfloat16), layout=ttnn.TILE_LAYOUT)
+    with expect_error(RuntimeError, "Input tensor must be on device"):
+        ttnn.reshape_on_device(input_tensor, 6, 1, 32, 32, memory_config=ttnn.L1_MEMORY_CONFIG)
+
+
+def test_reshape_on_device_host_tensor_view_unchanged():
+    # A host tensor with an unchanged last dim and no memory_config still takes the view branch.
+    torch_input_tensor = torch.rand((2, 3, 32, 32), dtype=torch.bfloat16)
+    input_tensor = ttnn.from_torch(torch_input_tensor, layout=ttnn.TILE_LAYOUT)
+    output_tensor = ttnn.reshape_on_device(input_tensor, 6, 1, 32, 32)
+
+    assert_equal(torch_input_tensor.reshape(6, 1, 32, 32), ttnn.to_torch(output_tensor))
+
+
 def run_reshape_hw_rm_with_program_cache(device, n, c, h, w):
     torch_input_tensor = torch.rand((n, c, h, w), dtype=torch.bfloat16)
     torch_output_tensor = torch_input_tensor.reshape(n, c, h // 2, w * 2)

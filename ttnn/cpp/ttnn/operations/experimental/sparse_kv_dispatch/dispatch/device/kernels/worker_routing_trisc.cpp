@@ -361,6 +361,9 @@ void kernel_main() {
     const uint32_t ctrl = get_tile_address(cb_ctrl, 0);
     const uint32_t pool_base = align64(get_tile_address(cb_pool, 0));
     auto* worker_control = reinterpret_cast<volatile WorkerControl*>(ctrl);
+    if (worker_control->inactive) {
+        return;  // the chunk starts before active_from
+    }
 
     const MeshRouting routing{x_spans.data(), y_spans.data()};
     const uint32_t local_mesh_row = local_chip_index / mesh_columns;

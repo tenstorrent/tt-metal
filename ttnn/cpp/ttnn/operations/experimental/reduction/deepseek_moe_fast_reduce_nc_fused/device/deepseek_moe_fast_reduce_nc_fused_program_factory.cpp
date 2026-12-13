@@ -7,13 +7,18 @@
 #include <optional>
 #include <vector>
 
+#include <string>
+#include <utility>
+
 #include <tt-metalium/utils/work_split.hpp>
 #include <tt-metalium/data_formats/tile_constants.hpp>
-#include <tt-metalium/workload/legacy/host_api.hpp>
-#include <tt-metalium/workload/legacy/tensor_accessor_args.hpp>
 #include <tt-metalium/experimental/mesh_device_properties.hpp>
+#include <tt-metalium/memory/buffer/mesh_buffer.hpp>
 #include <tt-metalium/utils/math.hpp>
+#include <tt-metalium/workload/run_args/program_run_args.hpp>
+#include <tt-metalium/workload/specification/program_spec.hpp>
 
+#include "ttnn/operations/core/data_movement_kernel/datamovement_kernel_config.hpp"
 #include "ttnn/operations/experimental/reduction/deepseek_moe_fast_reduce_nc_fused/device/deepseek_moe_fast_reduce_nc_fused_program_factory.hpp"
 
 using namespace tt;
@@ -22,73 +27,9 @@ using namespace tt::tt_metal;
 
 namespace {
 
-// Matches compile-time arg order in deepseek_moe_fast_reduce_nc_fused_reader.cpp (get_compile_time_arg_val 0..26).
-struct DeepseekMoeFastReduceNcFusedReaderCtArgs {
-    uint32_t cb_in_act_id{};
-    uint32_t cb_scores_id{};
-    uint32_t cb_scores_rm_id{};
-    uint32_t act_page_size{};
-    uint32_t scores_buf_page_size{};
-    uint32_t scores_tile_size{};
-    uint32_t num_cores{};
-    uint32_t input_granularity{};
-    uint32_t reduction_dim{};
-    uint32_t reduction_dim_size{};
-    uint32_t inner_num_tiles{};
-    uint32_t reduction_num_tiles{};
-    uint32_t num_tokens{};
-    uint32_t num_tokens_x32{};
-    uint32_t scores_cb_rm_page_size{};
-    uint32_t expert_indices_page_size{};
-    uint32_t expert_mapping_page_size{};
-    uint32_t cluster_axis{};
-    uint32_t cb_expert_indices_id{};
-    uint32_t cb_expert_mapping_id{};
-    uint32_t expert_indices_cb_page_size{};
-    uint32_t expert_mapping_cb_page_size{};
-    uint32_t expert_indices_num_pages{};
-    uint32_t expert_mapping_num_pages{};
-    uint32_t mesh_cols{};  // mesh_shape[1]; lets the kernel decode linearized device ids into (row, col)
-    uint32_t num_shared_experts{};
-    uint32_t shared_expert_scale_bf16{};  // BF16 bit pattern in low 16 bits (upper 16 bits of float32)
-};
-
-std::vector<uint32_t> to_reader_ct_arg_vector(const DeepseekMoeFastReduceNcFusedReaderCtArgs& ct) {
-    return {
-        ct.cb_in_act_id,
-        ct.cb_scores_id,
-        ct.cb_scores_rm_id,
-        ct.act_page_size,
-        ct.scores_buf_page_size,  // DRAM page size
-        ct.scores_tile_size,
-        ct.num_cores,
-        ct.input_granularity,
-        ct.reduction_dim,
-        ct.reduction_dim_size,   // experts_k
-        ct.inner_num_tiles,      // the number of tiles in the inner dimensions: [reduction_dim+1,...,rank-1]
-        ct.reduction_num_tiles,  // the number of tiles in the reduction dimension: inner_num_tiles * reduction_dim_size
-        ct.num_tokens,
-        ct.num_tokens_x32,
-        ct.scores_cb_rm_page_size,    // cb_scores_rm_id page size: one page = one token row
-        ct.expert_indices_page_size,  // DRAM page size for expert_indices_tensor
-        ct.expert_mapping_page_size,  // DRAM page size for expert_mapping_tensor
-        ct.cluster_axis,
-        ct.cb_expert_indices_id,
-        ct.cb_expert_mapping_id,
-        ct.expert_indices_cb_page_size,  // L1-aligned CB stride for expert_indices
-        ct.expert_mapping_cb_page_size,  // L1-aligned CB stride for expert_mapping
-        ct.expert_indices_num_pages,
-        ct.expert_mapping_num_pages,
-        ct.mesh_cols,
-        ct.num_shared_experts,
-        ct.shared_expert_scale_bf16,
-    };
-}
-
-// Builds the per-mesh-coord ProgramDescriptor.  The mesh coordinate enters via
-// reader runtime args at positions [4]/[5] (row/col), so each coord needs its
-// own descriptor.
-tt::tt_metal::ProgramDescriptor build_program_descriptor(
+// Builds the per-mesh-coord ProgramSpec and run args.  The mesh coordinate enters via the reader's
+// mesh_coord_row / mesh_coord_col runtime args, so each coord needs its own program.
+ttnn::device_operation::ProgramArtifacts build_program_artifacts(
     const ttnn::experimental::prim::DeepseekMoEFastReduceNCFusedParams& operation_attributes,
     const ttnn::MeshCoordinate& mesh_coordinate,
     const ttnn::experimental::prim::DeepseekMoEFastReduceNCFusedInputs& tensor_args,
@@ -98,6 +39,22 @@ tt::tt_metal::ProgramDescriptor build_program_descriptor(
     ////////////////////////////////////////////////////////////////////////////
     auto* device = tensor_args.input_tensor.device();
     const uint32_t mesh_cols = device->get_view().num_cols();
+
+    // Resource names. Function-local so the unity build cannot collide them with another op's.
+    const KernelSpecName READER{"reader"};
+    const KernelSpecName WRITER{"writer"};
+    const KernelSpecName COMPUTE_GROUP_1{"compute_group_1"};
+    const KernelSpecName COMPUTE_GROUP_2{"compute_group_2"};
+    const DFBSpecName ACT_DFB{"act"};
+    const DFBSpecName SCORES_DFB{"scores"};
+    const DFBSpecName OUTPUT_DFB{"out"};
+    const ScratchpadSpecName SCORES_RM_SCRATCH{"scores_rm"};
+    const ScratchpadSpecName EXPERT_INDICES_SCRATCH{"expert_indices"};
+    const ScratchpadSpecName EXPERT_MAPPING_SCRATCH{"expert_mapping"};
+    const TensorParamName INPUT{"input"};
+    const TensorParamName SCORES{"scores"};
+    const TensorParamName EXPERT_INDICES{"expert_indices"};
+    const TensorParamName EXPERT_MAPPING{"expert_mapping"};
 
     ////////////////////////////////////////////////////////////////////////////
     //                         Parameters Setup
@@ -151,7 +108,7 @@ tt::tt_metal::ProgramDescriptor build_program_descriptor(
             tt::tt_metal::split_work_to_cores(grid, num_output_tiles, /*row_wise=*/true);
 
     ////////////////////////////////////////////////////////////////////////////
-    //                         CircularBuffer Setup
+    //                         DataflowBuffer Setup
     ////////////////////////////////////////////////////////////////////////////
     const auto input_data_format = datatype_to_dataformat_converter(input_tensor.dtype());
     const auto scores_data_format = datatype_to_dataformat_converter(scores_tensor.dtype());
@@ -171,95 +128,59 @@ tt::tt_metal::ProgramDescriptor build_program_descriptor(
     const uint32_t expert_indices_num_pages = expert_indices_tensor.mesh_buffer().num_pages();
     const uint32_t expert_mapping_num_pages = expert_mapping_tensor.mesh_buffer().num_pages();
 
-    const auto expert_indices_data_format = datatype_to_dataformat_converter(expert_indices_tensor.dtype());
-    const auto expert_mapping_data_format = datatype_to_dataformat_converter(expert_mapping_tensor.dtype());
-
     const uint32_t scores_rm_cb_num_pages = num_tokens;
     const uint32_t scores_tile_size = tt::tile_size(scores_data_format);
 
     const uint32_t input_tensor_buffer_factor = input_granularity * 2;
     const uint32_t output_tensor_buffer_factor = 2;
 
-    tt::tt_metal::ProgramDescriptor desc;
+    Group<DataflowBufferSpec> dataflow_buffers = {
+        // activation tiles (double-buffered)
+        DataflowBufferSpec{
+            .unique_id = ACT_DFB,
+            .entry_size = input_page_size,
+            .num_entries = input_tensor_buffer_factor,
+            .data_format_metadata = input_data_format,
+        },
+        // pre-processed score tiles (one per row tile and expert), held resident during compute
+        DataflowBufferSpec{
+            .unique_id = SCORES_DFB,
+            .entry_size = scores_tile_size,
+            .num_entries = num_row_tiles * reduction_dim_size,
+            .data_format_metadata = scores_data_format,
+        },
+        // output tiles (double-buffered)
+        DataflowBufferSpec{
+            .unique_id = OUTPUT_DFB,
+            .entry_size = output_page_size,
+            .num_entries = output_tensor_buffer_factor,
+            .data_format_metadata = output_data_format,
+        },
+    };
 
-    // CB c_0: activation tiles (double-buffered)
-    const uint32_t cb_in_act_id = tt::CBIndex::c_0;
-    desc.cbs.push_back(tt::tt_metal::CBDescriptor{
-        .total_size = input_tensor_buffer_factor * input_page_size,
-        .core_ranges = all_cores,
-        .format_descriptors = {{tt::tt_metal::CBFormatDescriptor{
-            .buffer_index = static_cast<uint8_t>(cb_in_act_id),
-            .data_format = input_data_format,
-            .page_size = input_page_size,
-        }}},
-    });
-
-    // CB c_1: pre-processed score tiles (one per row tile and expert), held resident during compute
-    const uint32_t cb_scores_id = tt::CBIndex::c_1;
-    desc.cbs.push_back(tt::tt_metal::CBDescriptor{
-        .total_size = num_row_tiles * reduction_dim_size * scores_tile_size,
-        .core_ranges = all_cores,
-        .format_descriptors = {{tt::tt_metal::CBFormatDescriptor{
-            .buffer_index = static_cast<uint8_t>(cb_scores_id),
-            .data_format = scores_data_format,
-            .page_size = scores_tile_size,
-        }}},
-    });
-
-    // CB c_2: scratch for reading raw RM scores from DRAM (one page = one token row)
-    const uint32_t cb_scores_rm_id = tt::CBIndex::c_2;
-    desc.cbs.push_back(tt::tt_metal::CBDescriptor{
-        .total_size = scores_rm_cb_num_pages * scores_cb_rm_page_size,
-        .core_ranges = all_cores,
-        .format_descriptors = {{tt::tt_metal::CBFormatDescriptor{
-            .buffer_index = static_cast<uint8_t>(cb_scores_rm_id),
-            .data_format = scores_data_format,
-            .page_size = scores_cb_rm_page_size,
-        }}},
-    });
-
-    // CB c_3: full expert_indices_tensor mirrored in L1. Sized to hold every page once;
-    // the reader loads all pages up front before the score-tilization prologue.
-    const uint32_t cb_expert_indices_id = tt::CBIndex::c_3;
-    desc.cbs.push_back(tt::tt_metal::CBDescriptor{
-        .total_size = expert_indices_num_pages * expert_indices_cb_page_size,
-        .core_ranges = all_cores,
-        .format_descriptors = {{tt::tt_metal::CBFormatDescriptor{
-            .buffer_index = static_cast<uint8_t>(cb_expert_indices_id),
-            .data_format = expert_indices_data_format,
-            .page_size = expert_indices_cb_page_size,
-        }}},
-    });
-
-    // CB c_4: full expert_mapping_tensor mirrored in L1, same loading pattern as c_3.
-    const uint32_t cb_expert_mapping_id = tt::CBIndex::c_4;
-    desc.cbs.push_back(tt::tt_metal::CBDescriptor{
-        .total_size = expert_mapping_num_pages * expert_mapping_cb_page_size,
-        .core_ranges = all_cores,
-        .format_descriptors = {{tt::tt_metal::CBFormatDescriptor{
-            .buffer_index = static_cast<uint8_t>(cb_expert_mapping_id),
-            .data_format = expert_mapping_data_format,
-            .page_size = expert_mapping_cb_page_size,
-        }}},
-    });
-
-    // CB c_16: output tiles (double-buffered)
-    const uint32_t cb_out_id = tt::CBIndex::c_16;
-    desc.cbs.push_back(tt::tt_metal::CBDescriptor{
-        .total_size = output_tensor_buffer_factor * output_page_size,
-        .core_ranges = all_cores,
-        .format_descriptors = {{tt::tt_metal::CBFormatDescriptor{
-            .buffer_index = static_cast<uint8_t>(cb_out_id),
-            .data_format = output_data_format,
-            .page_size = output_page_size,
-        }}},
-    });
+    // The reader's own working memory: it fills each region and reads it back itself.
+    Group<ScratchpadSpec> scratchpads = {
+        // raw RM scores read from DRAM (one page = one token row)
+        ScratchpadSpec{
+            .unique_id = SCORES_RM_SCRATCH,
+            .size_per_node = scores_rm_cb_num_pages * scores_cb_rm_page_size,
+        },
+        // full expert_indices_tensor mirrored in L1; the reader loads all pages up front before the
+        // score-tilization prologue.
+        ScratchpadSpec{
+            .unique_id = EXPERT_INDICES_SCRATCH,
+            .size_per_node = expert_indices_num_pages * expert_indices_cb_page_size,
+        },
+        // full expert_mapping_tensor mirrored in L1, same loading pattern as expert_indices.
+        ScratchpadSpec{
+            .unique_id = EXPERT_MAPPING_SCRATCH,
+            .size_per_node = expert_mapping_num_pages * expert_mapping_cb_page_size,
+        },
+    };
 
     ////////////////////////////////////////////////////////////////////////////
     //                      DataMovementKernel SetUp
     ////////////////////////////////////////////////////////////////////////////
-    // Reader CT args: fields 0..26 = DeepseekMoeFastReduceNcFusedReaderCtArgs; then four
-    // TensorAccessorArgs (input, scores, expert_indices, expert_mapping) appended in that order.
     // Convert the host-side float32 scale to BF16 by taking the upper 16 bits of its IEEE-754
     // representation (truncation, matching the BF16 layout used elsewhere on device).
     uint32_t shared_expert_scale_f32_bits = 0;
@@ -267,53 +188,16 @@ tt::tt_metal::ProgramDescriptor build_program_descriptor(
     std::memcpy(&shared_expert_scale_f32_bits, &shared_expert_scale_value, sizeof(uint32_t));
     const uint32_t shared_expert_scale_bf16 = shared_expert_scale_f32_bits >> 16;
 
-    const DeepseekMoeFastReduceNcFusedReaderCtArgs reader_ct_named{
-        .cb_in_act_id = cb_in_act_id,
-        .cb_scores_id = cb_scores_id,
-        .cb_scores_rm_id = cb_scores_rm_id,
-        .act_page_size = input_page_size,
-        .scores_buf_page_size = scores_page_size,
-        .scores_tile_size = scores_tile_size,
-        .num_cores = num_cores,
-        .input_granularity = input_granularity,
-        .reduction_dim = reduction_dim,
-        .reduction_dim_size = reduction_dim_size,
-        .inner_num_tiles = inner_num_tiles,
-        .reduction_num_tiles = reduction_num_tiles,
-        .num_tokens = num_tokens,
-        .num_tokens_x32 = num_tokens_x32,
-        .scores_cb_rm_page_size = scores_cb_rm_page_size,
-        .expert_indices_page_size = expert_indices_page_size,
-        .expert_mapping_page_size = expert_mapping_page_size,
-        .cluster_axis = operation_attributes.cluster_axis,
-        .cb_expert_indices_id = cb_expert_indices_id,
-        .cb_expert_mapping_id = cb_expert_mapping_id,
-        .expert_indices_cb_page_size = expert_indices_cb_page_size,
-        .expert_mapping_cb_page_size = expert_mapping_cb_page_size,
-        .expert_indices_num_pages = expert_indices_num_pages,
-        .expert_mapping_num_pages = expert_mapping_num_pages,
-        .mesh_cols = mesh_cols,
-        .num_shared_experts = operation_attributes.num_shared_experts,
-        .shared_expert_scale_bf16 = shared_expert_scale_bf16,
-    };
-    std::vector<uint32_t> reader_ct_args = to_reader_ct_arg_vector(reader_ct_named);
-    TensorAccessorArgs(input_tensor.buffer()).append_to(reader_ct_args);
-    TensorAccessorArgs(scores_tensor.buffer()).append_to(reader_ct_args);
-    TensorAccessorArgs(expert_indices_tensor.buffer()).append_to(reader_ct_args);
-    TensorAccessorArgs(expert_mapping_tensor.buffer()).append_to(reader_ct_args);
-
-    std::vector<uint32_t> writer_ct_args = {
-        cb_out_id,
-        output_page_size,
-        num_cores,
-        input_tensor_Wt,
-        slice_Wt,
-        static_cast<uint32_t>(output_tensors.size())};
+    // One tensor binding per output, plus a sequence over them: the writer picks the output of each tile at
+    // run time.
+    std::vector<TensorParamName> OUTPUTS;
+    Group<TensorBinding> writer_tensor_bindings;
+    std::vector<std::string> output_accessor_names;
     for (uint32_t i = 0; i < output_tensors.size(); ++i) {
-        writer_ct_args.push_back(output_page_size);
-    }
-    for (const ttnn::Tensor& output_tensor : output_tensors) {
-        TensorAccessorArgs(output_tensor.buffer()).append_to(writer_ct_args);
+        OUTPUTS.emplace_back("output_" + std::to_string(i));
+        output_accessor_names.push_back("out" + std::to_string(i));
+        writer_tensor_bindings.push_back(
+            TensorBinding{.tensor_parameter_name = OUTPUTS.back(), .accessor_name = output_accessor_names.back()});
     }
 
     constexpr const char* reader_kernel_file =
@@ -323,85 +207,160 @@ tt::tt_metal::ProgramDescriptor build_program_descriptor(
         "ttnn/cpp/ttnn/operations/experimental/reduction/deepseek_moe_fast_reduce_nc/device/kernels/"
         "deepseek_moe_fast_reduce_nc_writer.cpp";
 
-    tt::tt_metal::KernelDescriptor reader_desc;
-    reader_desc.kernel_source = reader_kernel_file;
-    reader_desc.source_type = tt::tt_metal::KernelDescriptor::SourceType::FILE_PATH;
-    reader_desc.core_ranges = all_cores;
-    reader_desc.compile_time_args = std::move(reader_ct_args);
-    reader_desc.config = tt::tt_metal::ReaderConfigDescriptor{};
+    KernelSpec reader_spec{
+        .unique_id = READER,
+        .source = reader_kernel_file,
+        .dfb_bindings =
+            {
+                ProducerOf(ACT_DFB, "act"),
+                ProducerOf(SCORES_DFB, "scores"),
+            },
+        .scratchpad_bindings =
+            {
+                ScratchpadBinding{.scratchpad_spec_name = SCORES_RM_SCRATCH, .accessor_name = "scores_rm"},
+                ScratchpadBinding{.scratchpad_spec_name = EXPERT_INDICES_SCRATCH, .accessor_name = "expert_indices"},
+                ScratchpadBinding{.scratchpad_spec_name = EXPERT_MAPPING_SCRATCH, .accessor_name = "expert_mapping"},
+            },
+        .tensor_bindings =
+            {
+                TensorBinding{.tensor_parameter_name = INPUT, .accessor_name = "input"},
+                TensorBinding{.tensor_parameter_name = SCORES, .accessor_name = "scores"},
+                TensorBinding{.tensor_parameter_name = EXPERT_INDICES, .accessor_name = "expert_indices"},
+                TensorBinding{.tensor_parameter_name = EXPERT_MAPPING, .accessor_name = "expert_mapping"},
+            },
+        .compile_time_args =
+            {
+                {"act_page_size", input_page_size},
+                {"scores_page_size", scores_page_size},  // DRAM page size
+                {"scores_tile_size", scores_tile_size},
+                {"num_cores_to_be_used", num_cores},
+                {"input_granularity", input_granularity},
+                {"reduction_dim", reduction_dim},
+                {"reduction_dim_size", reduction_dim_size},  // experts_k
+                // the number of tiles in the inner dimensions: [reduction_dim+1,...,rank-1]
+                {"inner_num_tiles", inner_num_tiles},
+                // the number of tiles in the reduction dimension: inner_num_tiles * reduction_dim_size
+                {"reduction_num_tiles", reduction_num_tiles},
+                {"num_tokens", num_tokens},
+                {"num_tokens_x32", num_tokens_x32},
+                {"cb_scores_rm_page_size", scores_cb_rm_page_size},  // scores_rm page size: one page = one token row
+                {"expert_indices_page_size", expert_indices_page_size},  // DRAM page size for expert_indices_tensor
+                {"expert_mapping_page_size", expert_mapping_page_size},  // DRAM page size for expert_mapping_tensor
+                {"cluster_axis", operation_attributes.cluster_axis},
+                {"expert_indices_cb_page_size", expert_indices_cb_page_size},  // L1-aligned stride for expert_indices
+                {"expert_mapping_cb_page_size", expert_mapping_cb_page_size},  // L1-aligned stride for expert_mapping
+                {"expert_indices_num_pages", expert_indices_num_pages},
+                {"expert_mapping_num_pages", expert_mapping_num_pages},
+                {"mesh_cols", mesh_cols},
+                {"num_shared_experts", operation_attributes.num_shared_experts},
+                {"shared_expert_scale_bf16", shared_expert_scale_bf16},
+            },
+        .runtime_arg_schema =
+            {.runtime_arg_names = {"start_tiles_read", "start_tiles_to_read", "mesh_coord_row", "mesh_coord_col"}},
+        .hw_config = ttnn::create_reader_datamovement_config(),
+    };
 
-    tt::tt_metal::KernelDescriptor writer_desc;
-    writer_desc.kernel_source = writer_kernel_file;
-    writer_desc.source_type = tt::tt_metal::KernelDescriptor::SourceType::FILE_PATH;
-    writer_desc.core_ranges = all_cores;
-    writer_desc.compile_time_args = std::move(writer_ct_args);
-    writer_desc.config = tt::tt_metal::WriterConfigDescriptor{};
+    KernelSpec writer_spec{
+        .unique_id = WRITER,
+        .source = writer_kernel_file,
+        .dfb_bindings = {ConsumerOf(OUTPUT_DFB, "out")},
+        .tensor_bindings = std::move(writer_tensor_bindings),
+        .compile_time_args =
+            {
+                {"page_size", output_page_size},
+                {"num_cores_to_be_used", num_cores},
+                {"input_tensor_Wt", input_tensor_Wt},
+                {"slice_Wt", slice_Wt},
+            },
+        .runtime_arg_schema =
+            {.runtime_arg_names =
+                 {"start_tiles_read", "start_tiles_to_read", "start_slice_row_offset", "start_pages_read_in_row"}},
+        .hw_config = ttnn::create_writer_datamovement_config(),
+        .advanced_options =
+            {.tensor_binding_sequences = {tt::tt_metal::experimental::KernelAdvancedOptions::TensorBindingSequence{
+                 .sequence_name = "outputs", .members = std::move(output_accessor_names)}}},
+    };
 
     ////////////////////////////////////////////////////////////////////////////
     //                      ComputeKernel SetUp
     ////////////////////////////////////////////////////////////////////////////
     // NOTE: packer_l1_acc and dst_full_sync_en from get_compute_kernel_config_args are intentionally
-    // not destructured here; the legacy factory did not propagate them either. dst_full_sync_en is
-    // also available on ComputeConfigDescriptor but is left at its default to match prior behavior.
+    // not used here; the legacy factory did not propagate them either (double-buffered DEST).
     const auto [math_fidelity, math_approx_mode, fp32_dest_acc_en, _packer_l1_acc, _dst_full_sync_en] =
         get_compute_kernel_config_args(input_tensor.device()->arch(), operation_attributes.compute_kernel_config);
     (void)_packer_l1_acc;
     (void)_dst_full_sync_en;
 
-    tt::tt_metal::KernelDescriptor::Defines compute_defines;
+    KernelSpec::CompilerOptions::Defines compute_defines;
     if (fp32_dest_acc_en) {
-        compute_defines.emplace_back("FP32_DEST_ACC_EN", "1");
+        compute_defines.emplace("FP32_DEST_ACC_EN", "1");
     }
     constexpr const char* compute_kernel_file =
         "ttnn/cpp/ttnn/operations/experimental/reduction/deepseek_moe_fast_reduce_nc_fused/device/kernels/"
         "deepseek_moe_fast_reduce_nc_fused_compute.cpp";
 
-    tt::tt_metal::KernelDescriptor compute_desc_group_1;
-    compute_desc_group_1.kernel_source = compute_kernel_file;
-    compute_desc_group_1.source_type = tt::tt_metal::KernelDescriptor::SourceType::FILE_PATH;
-    compute_desc_group_1.core_ranges = core_group_1;
-    compute_desc_group_1.compile_time_args = {
-        num_cols_per_core_group_1,
-        reduction_dim_size,
-        input_granularity,
-        cb_in_act_id,
-        cb_scores_id,
-        cb_out_id,
-        num_cores,
-        input_tensor_Wt,
-        num_row_tiles,
-    };
-    compute_desc_group_1.defines = compute_defines;
-    compute_desc_group_1.config = tt::tt_metal::ComputeConfigDescriptor{
-        .math_fidelity = math_fidelity,
-        .fp32_dest_acc_en = fp32_dest_acc_en,
-        .math_approx_mode = math_approx_mode,
+    const ComputeHardwareConfig compute_hw_config{
+        .fpu_math_fidelity = math_fidelity,
+        .sfpu_precision_mode = math_approx_mode ? Precision::Approximate : Precision::Precise,
+        .enable_32_bit_dest = fp32_dest_acc_en,
+        .double_buffer_dest = true,
     };
 
-    std::optional<tt::tt_metal::KernelDescriptor> compute_desc_group_2;
+    const auto make_compute_spec = [&](const KernelSpecName& unique_id, uint32_t num_output_tiles) {
+        return KernelSpec{
+            .unique_id = unique_id,
+            .source = compute_kernel_file,
+            .compiler_options = {.defines = compute_defines, .opt_level = KernelBuildOptLevel::O3},
+            .dfb_bindings =
+                {
+                    ConsumerOf(ACT_DFB, "act"),
+                    ConsumerOf(SCORES_DFB, "scores"),
+                    ProducerOf(OUTPUT_DFB, "out"),
+                },
+            .compile_time_args =
+                {
+                    {"num_output_tiles", num_output_tiles},
+                    {"reduction_dim_size", reduction_dim_size},
+                    {"input_granularity", input_granularity},
+                    {"num_cores_to_be_used", num_cores},
+                    {"input_tensor_Wt", input_tensor_Wt},
+                    {"num_row_tiles", num_row_tiles},
+                },
+            .runtime_arg_schema = {.runtime_arg_names = {"start_tiles_read"}},
+            .hw_config = compute_hw_config,
+        };
+    };
+
+    Group<KernelSpec> kernels = {
+        std::move(reader_spec), std::move(writer_spec), make_compute_spec(COMPUTE_GROUP_1, num_cols_per_core_group_1)};
+    Group<WorkUnitSpec> work_units = {
+        WorkUnitSpec{
+            .name = "core_group_1", .kernels = {READER, WRITER, COMPUTE_GROUP_1}, .target_nodes = core_group_1},
+    };
     if (!core_group_2.ranges().empty()) {
-        compute_desc_group_2.emplace();
-        compute_desc_group_2->kernel_source = compute_kernel_file;
-        compute_desc_group_2->source_type = tt::tt_metal::KernelDescriptor::SourceType::FILE_PATH;
-        compute_desc_group_2->core_ranges = core_group_2;
-        compute_desc_group_2->compile_time_args = {
-            num_cols_per_core_group_2,
-            reduction_dim_size,
-            input_granularity,
-            cb_in_act_id,
-            cb_scores_id,
-            cb_out_id,
-            num_cores,
-            input_tensor_Wt,
-            num_row_tiles,
-        };
-        compute_desc_group_2->defines = compute_defines;
-        compute_desc_group_2->config = tt::tt_metal::ComputeConfigDescriptor{
-            .math_fidelity = math_fidelity,
-            .fp32_dest_acc_en = fp32_dest_acc_en,
-            .math_approx_mode = math_approx_mode,
-        };
+        kernels.push_back(make_compute_spec(COMPUTE_GROUP_2, num_cols_per_core_group_2));
+        work_units.push_back(WorkUnitSpec{
+            .name = "core_group_2", .kernels = {READER, WRITER, COMPUTE_GROUP_2}, .target_nodes = core_group_2});
     }
+
+    Group<TensorParameter> tensor_parameters = {
+        TensorParameter{.unique_id = INPUT, .spec = input_tensor.tensor_spec()},
+        TensorParameter{.unique_id = SCORES, .spec = scores_tensor.tensor_spec()},
+        TensorParameter{.unique_id = EXPERT_INDICES, .spec = expert_indices_tensor.tensor_spec()},
+        TensorParameter{.unique_id = EXPERT_MAPPING, .spec = expert_mapping_tensor.tensor_spec()},
+    };
+    for (uint32_t i = 0; i < output_tensors.size(); ++i) {
+        tensor_parameters.push_back(TensorParameter{.unique_id = OUTPUTS[i], .spec = output_tensors[i].tensor_spec()});
+    }
+
+    ProgramSpec spec{
+        .name = "deepseek_moe_fast_reduce_nc_fused",
+        .kernels = std::move(kernels),
+        .dataflow_buffers = std::move(dataflow_buffers),
+        .scratchpads = std::move(scratchpads),
+        .tensor_parameters = std::move(tensor_parameters),
+        .work_units = std::move(work_units),
+    };
 
     ////////////////////////////////////////////////////////////////////////////
     //                      RuntimeArgs SetUp
@@ -437,6 +396,10 @@ tt::tt_metal::ProgramDescriptor build_program_descriptor(
 
     const auto core_groups = {core_group_1, core_group_2};
 
+    KernelRunArgs reader_run_args{.kernel = READER};
+    KernelRunArgs writer_run_args{.kernel = WRITER};
+    KernelRunArgs compute_group_1_run_args{.kernel = COMPUTE_GROUP_1};
+    KernelRunArgs compute_group_2_run_args{.kernel = COMPUTE_GROUP_2};
     uint32_t start_tiles_read = 0;
     for (const auto& core_group : core_groups) {
         if (core_group.ranges().empty()) {
@@ -446,85 +409,80 @@ tt::tt_metal::ProgramDescriptor build_program_descriptor(
         const bool is_group_1 = core_group_1.contains(core_group.ranges().at(0));
         uint32_t num_tiles_per_core = is_group_1 ? num_cols_per_core_group_1 : num_cols_per_core_group_2;
         uint32_t page_id_range_length = num_tiles_per_core * num_cores;
-        tt::tt_metal::KernelDescriptor& compute_desc = is_group_1 ? compute_desc_group_1 : *compute_desc_group_2;
+        KernelRunArgs& compute_run_args = is_group_1 ? compute_group_1_run_args : compute_group_2_run_args;
 
         for (const auto& core : corerange_to_cores(core_group)) {
             uint32_t start_tiles_to_read = start_tiles_read + page_id_range_length;
 
-            // Compute RT args: [0] start_tiles_read (the core's first output tile id; the kernel derives each
-            // output tile's row tile from it to pick the row tile's score tiles).
-            compute_desc.emplace_runtime_args(core, {start_tiles_read});
+            // Compute: start_tiles_read (the core's first output tile id; the kernel derives each output tile's row
+            // tile from it to pick the row tile's score tiles).
+            AddRuntimeArgsForNode(compute_run_args.runtime_arg_values, core, {{"start_tiles_read", start_tiles_read}});
 
             uint32_t start_slice_row_offset = (start_tiles_read / input_tensor_Wt) * slice_Wt;
             uint32_t start_pages_read_in_row = start_tiles_read % input_tensor_Wt;
 
-            // Reader RT args layout:
-            //   [0] input addr
-            //   [1] scores addr
-            //   [2] start_tiles_read
-            //   [3] start_tiles_to_read
-            //   [4] mesh_coord_row
-            //   [5] mesh_coord_col
-            //   [6] expert_indices addr
-            //   [7] expert_mapping addr
-            // Buffer* entries register as buffer bindings so the framework's
-            // cache-hit fast path can patch their addresses without re-running
-            // create_workload_descriptor.
-            reader_desc.emplace_runtime_args(
+            AddRuntimeArgsForNode(
+                reader_run_args.runtime_arg_values,
                 core,
-                {input_tensor.buffer(),
-                 scores_tensor.buffer(),
-                 start_tiles_read,
-                 start_tiles_to_read,
-                 mesh_coord_row,
-                 mesh_coord_col,
-                 expert_indices_tensor.buffer(),
-                 expert_mapping_tensor.buffer()});
+                {{"start_tiles_read", start_tiles_read},
+                 {"start_tiles_to_read", start_tiles_to_read},
+                 {"mesh_coord_row", mesh_coord_row},
+                 {"mesh_coord_col", mesh_coord_col}});
 
-            tt::tt_metal::KernelDescriptor::RTArgList writer_rt_args;
-            writer_rt_args.push_back(start_tiles_read);
-            writer_rt_args.push_back(start_tiles_to_read);
-            writer_rt_args.push_back(start_slice_row_offset);
-            writer_rt_args.push_back(start_pages_read_in_row);
-            for (const ttnn::Tensor& output_tensor : output_tensors) {
-                writer_rt_args.push_back(output_tensor.buffer());
-            }
-            writer_desc.emplace_runtime_args(core, writer_rt_args);
+            AddRuntimeArgsForNode(
+                writer_run_args.runtime_arg_values,
+                core,
+                {{"start_tiles_read", start_tiles_read},
+                 {"start_tiles_to_read", start_tiles_to_read},
+                 {"start_slice_row_offset", start_slice_row_offset},
+                 {"start_pages_read_in_row", start_pages_read_in_row}});
 
             start_tiles_read++;
         }
     }
 
-    desc.kernels.push_back(std::move(reader_desc));
-    desc.kernels.push_back(std::move(writer_desc));
-    desc.kernels.push_back(std::move(compute_desc_group_1));
-    if (compute_desc_group_2.has_value()) {
-        desc.kernels.push_back(std::move(*compute_desc_group_2));
+    ProgramRunArgs run_args;
+    run_args.kernel_run_args.push_back(std::move(reader_run_args));
+    run_args.kernel_run_args.push_back(std::move(writer_run_args));
+    run_args.kernel_run_args.push_back(std::move(compute_group_1_run_args));
+    if (!core_group_2.ranges().empty()) {
+        run_args.kernel_run_args.push_back(std::move(compute_group_2_run_args));
+    }
+    run_args.tensor_args.emplace(INPUT, input_tensor.mesh_tensor());
+    run_args.tensor_args.emplace(SCORES, scores_tensor.mesh_tensor());
+    run_args.tensor_args.emplace(EXPERT_INDICES, expert_indices_tensor.mesh_tensor());
+    run_args.tensor_args.emplace(EXPERT_MAPPING, expert_mapping_tensor.mesh_tensor());
+    for (uint32_t i = 0; i < output_tensors.size(); ++i) {
+        run_args.tensor_args.emplace(OUTPUTS[i], output_tensors[i].mesh_tensor());
     }
 
-    return desc;
+    return ttnn::device_operation::ProgramArtifacts{.spec = std::move(spec), .run_params = std::move(run_args)};
 }
 
 }  // namespace
 
 namespace ttnn::experimental::prim {
 
-tt::tt_metal::WorkloadDescriptor DeepseekMoEFastReduceNCFusedMeshWorkloadFactory::create_workload_descriptor(
+ttnn::device_operation::MeshWorkloadArtifacts
+DeepseekMoEFastReduceNCFusedMeshWorkloadFactory::create_mesh_workload_artifacts(
     const DeepseekMoEFastReduceNCFusedParams& operation_attributes,
     const DeepseekMoEFastReduceNCFusedInputs& tensor_args,
     std::vector<ttnn::Tensor>& tensor_return_value,
     const ttnn::MeshCoordinateRangeSet& tensor_coords) {
-    tt::tt_metal::WorkloadDescriptor workload_descriptor;
-    // Per-coord programs: each coord encodes its own (row, col) in reader RT
-    // args [4]/[5], so a single shared descriptor would not be correct.  Build
-    // one descriptor per individual coordinate.
+    ttnn::device_operation::MeshWorkloadArtifacts artifacts;
+    // Per-coord programs: each coord passes its own (row, col) in the reader's mesh_coord_row /
+    // mesh_coord_col runtime args, so a single shared spec would not be correct.  Build one program
+    // per individual coordinate.
     const auto coords = tensor_coords.coords();
-    workload_descriptor.programs.reserve(coords.size());
+    artifacts.programs.reserve(coords.size());
     for (const auto& coord : coords) {
-        auto desc = build_program_descriptor(operation_attributes, coord, tensor_args, tensor_return_value);
-        workload_descriptor.programs.push_back({ttnn::MeshCoordinateRange(coord), std::move(desc)});
+        auto program = build_program_artifacts(operation_attributes, coord, tensor_args, tensor_return_value);
+        artifacts.programs.push_back(
+            {.range = ttnn::MeshCoordinateRange(coord),
+             .spec = std::move(program.spec),
+             .run_params = std::move(program.run_params)});
     }
-    return workload_descriptor;
+    return artifacts;
 }
 
 }  // namespace ttnn::experimental::prim

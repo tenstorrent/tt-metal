@@ -128,6 +128,9 @@ void kernel_main() {
     }
 
     noc.async_write_barrier();
-    dfb_out0.pop_front(out_num_tiles_read_out0);
-    dfb_out1.pop_front(out_num_tiles_read_out1);
+    // The counters start at block_size (the first wait target), so they end one block past the
+    // number of tiles actually consumed. Pop only what was waited for: popping the extra block
+    // pushes fifo_rd_ptr past fifo_limit of the K DFB (sized to exactly one tensor).
+    dfb_out0.pop_front(out_num_tiles_read_out0 - block_size);
+    dfb_out1.pop_front(out_num_tiles_read_out1 - block_size);
 }

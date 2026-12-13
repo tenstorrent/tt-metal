@@ -1,14 +1,12 @@
 # SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
 # SPDX-License-Identifier: Apache-2.0
 
-"""4x4 bit-exact splice on both SP axes. Galaxy / manual only: not in the bh_p150 CI command.
+"""4x4 bit-exact splice. Galaxy / manual only: not in the bh_p150 CI command.
 
-A 4x4 stage can carry SP on either mesh axis, TP taking the other (``PREFILL_SP_AXIS``):
-kimi_k3_1.json and kimi_k3_1_packed.json (the base of kimi_k3_1_media.json) use axis 0,
-run_4x4_stage_tests.sh uses axis 1, so this runs both. One image crosses the boundary between two
-chunks. For each axis the id block and the embedding are sharded that way, the ids read back
-chip-major are checked against the refs, and the gathered hidden is compared as four TP slices.
-The splice runs no collective, so the 4x4 block's [LINE, RING] fabric serves either axis.
+A 4x4 stage carries SP on mesh axis 0 and TP on axis 1 (runner_utils.SP_AXIS, TP_AXIS). One image
+crosses the boundary between two chunks. The id block and the embedding are sharded that way, the ids
+read back chip-major are checked against the refs, and the gathered hidden is compared as four TP
+slices. The splice runs no collective.
 
 On one 4x4 block of a Galaxy (the script narrows the mesh to [4, 4]):
 
@@ -27,6 +25,7 @@ import torch
 import ttnn
 from models.demos.common.prefill.media.stub_keys import stub_media_key
 from models.demos.common.prefill.prefill_chunk import MediaRef, PrefillChunk, validate_media_refs
+from models.demos.common.prefill.runners.runner_utils import SP_AXIS, TP_AXIS
 from models.demos.deepseek_v3_d_p.tests.fabric_profiles import torus_x_device_params
 from models.demos.deepseek_v3_d_p.tests.kimi_k3.media_helpers import (
     assert_chip_major_placeholders,
@@ -40,24 +39,22 @@ from models.demos.deepseek_v3_d_p.tt.tt_parallel_embedding import TtParallelEmbe
 from models.experimental.kimi_k3_moonvit_v2.service.format import embeddings
 
 MESH = (4, 4)
-SP_AXES = (0, 1)
 VOCAB, HIDDEN, CHUNK_LOCAL = 64, 128, 32
 PLACEHOLDER = 17
 
 
-def composer_dims(sp_axis: int) -> tuple:
+def composer_dims() -> tuple:
     """ConcatMesh2dToTensor dims for [1, 1, seq, hidden/tp]: seq (2) over the SP axis, hidden (3) over TP."""
     dims = [None, None]
-    dims[sp_axis], dims[1 - sp_axis] = 2, 3
+    dims[SP_AXIS], dims[TP_AXIS] = 2, 3
     return tuple(dims)
 
 
-def host_setup(sp_axis: int) -> SimpleNamespace:
+def host_setup() -> SimpleNamespace:
     """Everything the 4x4 test builds before device work: two chunks of one slot, one image crossing the chunk
     boundary at 128, the refs (checked with validate_media_refs, as the runner does), and the chip-major ids.
-    test_media_splice_host.py runs this on both SP axes without a device."""
-    tp_axis = 1 - sp_axis
-    sp, tp = MESH[sp_axis], MESH[tp_axis]
+    test_media_splice_host.py runs this without a device."""
+    sp, tp = MESH[SP_AXIS], MESH[TP_AXIS]
     chunk = sp * CHUNK_LOCAL
     assert (sp, tp) == (4, 4) and chunk == 128
     assert HIDDEN != VOCAB and HIDDEN % tp == 0
@@ -80,7 +77,6 @@ def host_setup(sp_axis: int) -> SimpleNamespace:
     return SimpleNamespace(
         sp=sp,
         tp=tp,
-        tp_axis=tp_axis,
         table=table,
         seq=seq,
         lo=lo,
@@ -93,7 +89,6 @@ def host_setup(sp_axis: int) -> SimpleNamespace:
     )
 
 
-@pytest.mark.parametrize("sp_axis", SP_AXES, ids=[f"sp{a}" for a in SP_AXES])
 @pytest.mark.parametrize(
     "mesh_device, device_params",
     [
@@ -106,13 +101,13 @@ def host_setup(sp_axis: int) -> SimpleNamespace:
     ],
     indirect=True,
 )
-def test_kimi_embed_splice_on_4x4_is_bit_exact(mesh_device, sp_axis):
-    s = host_setup(sp_axis)
-    sp, tp, tp_axis, chip, chunks, refs, positions = s.sp, s.tp, s.tp_axis, s.chip, s.chunks, s.refs, s.positions
+def test_kimi_embed_splice_on_4x4_is_bit_exact(mesh_device):
+    s = host_setup()
+    sp, tp, chip, chunks, refs, positions = s.sp, s.tp, s.chip, s.chunks, s.refs, s.positions
     reader = StubEmbeddingReader(HIDDEN)
 
     embed = TtParallelEmbedding(
-        mesh_device, vocab_size=VOCAB, emb_dim=HIDDEN, torch_weight=s.table, sp_axis=sp_axis, tp_axis=tp_axis
+        mesh_device, vocab_size=VOCAB, emb_dim=HIDDEN, torch_weight=s.table, sp_axis=SP_AXIS, tp_axis=TP_AXIS
     )
     ids = ttnn.from_torch(
         chip.to(torch.int32).reshape(sp, 1, -1),
@@ -120,19 +115,19 @@ def test_kimi_embed_splice_on_4x4_is_bit_exact(mesh_device, sp_axis):
         dtype=ttnn.uint32,
         layout=ttnn.ROW_MAJOR_LAYOUT,
         memory_config=ttnn.DRAM_MEMORY_CONFIG,
-        mesh_mapper=ttnn.ShardTensor2dMesh(mesh_device, mesh_shape=MESH, dims=mesh_shard_dims(0, sp_axis)),
+        mesh_mapper=ttnn.ShardTensor2dMesh(mesh_device, mesh_shape=MESH, dims=mesh_shard_dims(0, SP_AXIS)),
     )
     # The ids read back from the device, chip-major, are the placeholder where each ref covers them.
-    assert torch.equal(chip_major_ids(mesh_device, ids, sp_axis), chip)
-    assert_chip_major_placeholders(chip_major_ids(mesh_device, ids, sp_axis), chunks, refs, placeholder_id=PLACEHOLDER)
+    assert torch.equal(chip_major_ids(mesh_device, ids, SP_AXIS), chip)
+    assert_chip_major_placeholders(chip_major_ids(mesh_device, ids, SP_AXIS), chunks, refs, placeholder_id=PLACEHOLDER)
 
     hidden = ttnn.unsqueeze_to_4D(embed(ids))
     hidden = KimiMediaSplice(
-        mesh_device, hidden=HIDDEN, sp=sp, mesh_shape=MESH, sp_axis=sp_axis, tp_axis=tp_axis, reader=reader
+        mesh_device, hidden=HIDDEN, sp=sp, mesh_shape=MESH, sp_axis=SP_AXIS, tp_axis=TP_AXIS, reader=reader
     ).apply(hidden, chunks, refs)
     got = ttnn.to_torch(
         hidden,
-        mesh_composer=ttnn.ConcatMesh2dToTensor(mesh_device, mesh_shape=MESH, dims=composer_dims(sp_axis)),
+        mesh_composer=ttnn.ConcatMesh2dToTensor(mesh_device, mesh_shape=MESH, dims=composer_dims()),
     )
     got = got.reshape(sp * CHUNK_LOCAL * 2, HIDDEN).to(torch.bfloat16)
     bits = np.copy(embeddings(reader.fetch(s.key), HIDDEN))
