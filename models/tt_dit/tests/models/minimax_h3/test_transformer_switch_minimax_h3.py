@@ -180,10 +180,42 @@ def test_kept_audio_encoder_is_listed_by_no_module(tmp_path, monkeypatch, coresi
     pipeline._audio_encoder, pipeline._audio_encoder_spec = encoder, lambda: {"subfolder": "audio_encoder"}
     pipeline._register_residency()
     listed = lambda: any(encoder in e.evicts for e in pipeline.residency._entries.values())
-    assert listed()                                  # as before: the transformer evicts it
+    assert listed()  # as before: the transformer evicts it
     pipeline.keep_audio_encoder = True
     pipeline._register_residency()
     assert not listed() and encoder in pipeline.residency._entries
+
+
+@pytest.mark.parametrize("keep, t_shard", [(None, False), (False, False), (None, True)])
+def test_audio_encoder_beside_a_kept_vae_loads_once(tmp_path, monkeypatch, keep, t_shard):
+    """Two ref2va jobs beside a kept VAE, the denoise traced: one load, unless `keep_audio_encoder` is False or the
+    encoder is T-sharded (its tail masks are uploaded after the capture)."""
+    log: list = []
+    pipeline, _ = _built_pipeline(tmp_path, monkeypatch, log, coresident=True)
+    pipeline.vae_residency_mode, pipeline.trace_denoise, pipeline.keep_audio_encoder = "keep", True, keep
+    pipeline.audio_t_shard = t_shard
+    monkeypatch.setattr(pipeline, "_release_denoise_traces", lambda: log.append("denoise traces released"))
+    pipeline._audio_encoder_spec = lambda: {"subfolder": "audio_encoder"}
+    monkeypatch.setattr(
+        pipeline, "_build_audio_encoder", lambda: setattr(pipeline, "_audio_encoder", _Module("audio_encoder", log))
+    )
+
+    def job():
+        log.clear()
+        pipeline._prepare_audio_encoder()
+        pipeline._prepare_transformer()
+        return [event for event in log if "audio_encoder" in event or event == "denoise traces released"]
+
+    load = ("load_model", "audio_encoder", "audio_encoder")
+    if keep is None and not t_shard:
+        # A replay of a denoise trace captured before the late load could overwrite the kept weights.
+        assert job() == ["denoise traces released", load]
+        pipeline._transformer = pipeline._transformer
+        assert job() == [], "the next job finds it loaded, after the table is filled again"
+    else:
+        first = job()
+        assert [event[:2] for event in first] == [load[:2], ("deallocate", "audio_encoder")]
+        assert job() == first
 
 
 needs_switch_files = pytest.mark.skipif(

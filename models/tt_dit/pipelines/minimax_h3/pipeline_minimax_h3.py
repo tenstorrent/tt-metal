@@ -927,8 +927,11 @@ class MiniMaxH3Pipeline(PipelineAPIMixin):
     _overlap_32_built: frozenset[tuple[int, int, int]] = frozenset()
     transformer_file: Path | None = None
     #: True: the ref2va audio encoder is a permanent row of the residency table (the vision tower's way): no module
-    #: evicts it, so a new reference soundtrack pays no reload. Serving sets it; its weights stay on device.
-    keep_audio_encoder: bool = False
+    #: evicts it, so a new reference soundtrack pays no reload; its weights stay on device. None, with no word from
+    #: the host: True beside a kept VAE (co-resident tasks, `vae_residency_mode` "keep") unless the denoise is traced
+    #: and the encoder T-sharded (the quad). False turns it off. Read when the residency table is filled.
+    keep_audio_encoder: bool | None = None
+    _audio_encoder_kept: bool = False  # what `_register_residency` made of it
 
     def __init__(
         self,
@@ -2389,17 +2392,26 @@ class MiniMaxH3Pipeline(PipelineAPIMixin):
         self.__dict__.pop("residency", None)
         transformer, text_encoder, decoder = self._transformer, self._text_encoder, self._vae.decoder
         vae_modules = list(self._vae.modules)
-        # `keep_audio_encoder`: no module lists the audio encoder, so a new soundtrack finds it loaded.
-        kept_audio = self._audio_encoder if self.keep_audio_encoder else None
+        # `keep_audio_encoder`: no module lists the audio encoder, so a new soundtrack finds it loaded. Not by default
+        # where the denoise is traced and the encoder T-sharded: it uploads a tail mask per soundtrack length, and a
+        # replay of a trace captured before that upload could overwrite the mask.
+        keep = self.keep_audio_encoder
+        if keep is None:
+            kept_vae = self.coresident and self.vae_residency_mode == "keep"
+            keep = kept_vae and not (self.trace_denoise and self.audio_t_shard)
+        self._audio_encoder_kept = keep
+        kept_audio = self._audio_encoder if self._audio_encoder_kept else None
         audio = [m for m in (self._audio_encoder, self._audio_decoder) if m is not None and m is not kept_audio]
         register = self.residency.register
         if self.coresident:
             evict_vae = self.vae_residency_mode != "keep"
-            # The reference encoders (ref2va's video VAE encoder and the audio encoder) run before the denoise and not
-            # again until the next job's encode, so the transformer evicts them in every mode: with the VAE kept, the
+            # The reference encoders (ref2va's video VAE encoder and the audio encoder, unless kept) run before the
+            # denoise and not again until the next job's encode, so the transformer evicts them: with the VAE kept, the
             # video reference's encode buffers then fit beside it job after job. They hold no trace, so their eviction
             # releases none.
-            ref_encoders = [m for m in (self._vae.video_encoder, self._audio_encoder) if m is not None and m is not kept_audio]
+            ref_encoders = [
+                m for m in (self._vae.video_encoder, self._audio_encoder) if m is not None and m is not kept_audio
+            ]
             evicts = [*vae_modules, *(m for m in ref_encoders if m not in vae_modules)] if evict_vae else ref_encoders
             register(transformer, self._transformer_spec(), evicts=evicts)
             register(text_encoder, self._text_encoder_spec())
@@ -2567,8 +2579,15 @@ class MiniMaxH3Pipeline(PipelineAPIMixin):
     def _prepare_audio_encoder(self) -> MiniMaxH3AudioEncoder:
         if self._audio_encoder is None:  # built for another task: a serving task switch to ref2va builds none
             self._build_audio_encoder()
-        self._load_resident(self._audio_encoder)
-        return self._audio_encoder
+        encoder = self._audio_encoder
+        if encoder not in self.residency._entries:  # as `_load_resident`: the table decides below
+            self._register_residency()
+        if self._audio_encoder_kept and not encoder.is_loaded() and self.trace_denoise:
+            # Kept through the denoise from here on, where a replay of a trace captured before this load could
+            # overwrite it: the denoise traces are released first (the audio decoder's hold what they freed).
+            self._release_denoise_traces()
+        self._load_resident(encoder)
+        return encoder
 
     def _encode_keyframes(self, vae: MiniMaxH3Vae, keyframes: Sequence[Image.Image]) -> torch.Tensor:
         """Prepared keyframes to packed conditioning rows, via the device VAE encoder.
