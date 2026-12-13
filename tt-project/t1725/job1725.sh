@@ -184,7 +184,7 @@ passed=$(grep -acE '^=+ 1 passed' $LOG)
 skipped=0; if grep -aqF 'T1707 stopped before the device open' $LOG; then skipped=$(grep -acE '^=+ 1 skipped' $LOG); fi
 errs() { grep -anE 'Error|Traceback|FAILED|TT_FATAL|TT_THROW|refus|not found' $LOG | head -n 4 | cut -c1-300; }
 grep -aE 'T1707 (import|gate|body|load|loaded|build|clip|warn|stop|end)' $LOG | tail -n 30 | cut -c1-420
-if [ -e $J/warm.mark ]; then job_say "kernel-cache files written after the first clip of this job (0 = no kernel build in the timed clips): $(find $JIT -type f -newer $J/warm.mark 2> /dev/null | wc -l)"; fi
+if [ -e $J/warm.mark ]; then job_say "kernel-cache files written after the first clip of this job (0 = no kernel build in the timed clips): $(find $JIT -type f -newer $J/warm.mark 2> /dev/null | wc -l); by suffix: $(find $JIT -type f -newer $J/warm.mark 2> /dev/null | sed 's/.*\///; s/.*\.//' | sort | uniq -c | sort -rn | head -n 6 | tr -s ' \n' ' ')"; fi
 job_say "DRAM fallback or rung lines in the log: $(grep -aciE 'fallback|falls back|lower rung' $LOG)"
 if [ $ACT = case ]; then
   grep -a 'PERF audio_encode pipeline build' $LOG | sed 's/^.*PERF/PERF/' | cut -c1-200 | tee $OUT/rows.txt

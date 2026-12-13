@@ -6,7 +6,7 @@
 # 253 the runner is still alive at budget + 90 s (hung: no reset by us, a note to Quad); 252 the route went down.
 set -uo pipefail
 P=/home/smarton/fasth3/tt-metal/tt-project; BOX=yyz2-d30u08; Q=/mnt/raid/smarton/fasth3-d30u08/t1725
-D=/home/smarton/fasth3/data/t1725/box; S="ssh -o BatchMode=yes -o ConnectTimeout=12"; ME=$(readlink -f "$0")
+D=${T1725_L:-/home/smarton/fasth3/data/t1725/box}; S="ssh -o BatchMode=yes -o ConnectTimeout=12"; ME=$(readlink -f "$0")
 if [ "${1:-}" != --held ]; then
   TAG=${1:?tag}; BUDGET=${2:?budget}
   [ "$BUDGET" -le 570 ] || { echo "budget at most 570 s"; exit 2; }

@@ -5,8 +5,8 @@
 # Started again after a stop it skips the steps that are done. Nothing is pushed from here.
 set -uo pipefail
 P=/home/smarton/fasth3/tt-metal/tt-project; W=$P/worktrees/t1725; X=$W/tt-project/t1725
-BOX=yyz2-d30u08; T=/mnt/raid/smarton/fasth3-d30u08; Q=$T/t1725; L=/home/smarton/fasth3/data/t1725/box
-S="ssh -o BatchMode=yes -o ConnectTimeout=12"; BASE=a03c58046a92; HEAD=b45bf20e1e63; BK=a29b7b89691c
+BOX=yyz2-d30u08; T=/mnt/raid/smarton/fasth3-d30u08; Q=$T/t1725; L=${T1725_L:-/home/smarton/fasth3/data/t1725/box}; SFX=${T1725_SFX:-}
+S="ssh -o BatchMode=yes -o ConnectTimeout=12"; BASE=${T1725_BASE:-a03c58046a92}; HEAD=${T1725_HEAD:-b45bf20e1e63}; BK=a29b7b89691c
 PY=/home/smarton/fasth3/tt-metal/python_env/bin/python; CPU=$P/harness/bin/fasth3-cpu; T0=$(date +%s); LASTTAG=
 cd /home/smarton/fasth3/tt-metal || exit 2
 mkdir -p $L/jobs
@@ -56,7 +56,7 @@ fetch() {  # fetch <what> <arm...>: the rows, the reference rows and the job log
   for a in "${@:2}"; do
     mkdir -p $L/$1/$a
     timeout 200 rsync -rc --bwlimit=4000 -e "$S" --include=results.jsonl --include=run.log --include=rows.txt --include=rows/ \
-      --include='rows/*.pt' --exclude='*' $BOX:$Q/out/$1-$a/ $L/$1/$a/ || return 1
+      --include='rows/*.pt' --exclude='*' $BOX:$Q/out/$1$SFX-$a/ $L/$1/$a/ || return 1
   done
 }
 twin() {
@@ -96,13 +96,13 @@ rows() {  # rows <what>: the table and the pass lines, as one note
   local F=$L/$1/rows1725-head.md lb lh k
   ROWS_BOX="yyz2-d30u08, build-$BK" $CPU $PY $X/rows1725.py $L/$1 base head > $L/$1/rows.out 2>&1 || { say "rows1725.py failed: $(tail -n 2 $L/$1/rows.out | tr '\n' ' ' | cut -c1-200)"; return 1; }
   k=$(grep -ah 'kernel-cache files written\|DRAM fallback or rung lines' $L/jobs/$1*.log 2> /dev/null | sed 's/^job1725 [^:]*:[0-9:]* PST: //; s/ (0 = no kernel build in the timed clips)//' | tr '\n' ';' | cut -c1-400)
-  note "ROWS cut 4 $1 on yyz2-d30u08 ($2; base tree-$BASE = ltx-rt tip, head tree-$HEAD, both on build-$BK, keep_audio_encoder on in both arms so ref_encode:audio is the encoder forward; $(cat $L/pair/twin.txt 2> /dev/null | head -n 1)). $(grep -E 'PASS|MISS|^- bytes' $F | tr '\n' ' ' | cut -c1-900) Job lines: $k Table: $(grep -v '^|---' $F | grep '^|' | tr '\n' ' ' | cut -c1-1500) File: $F"
+  note "ROWS cut 4 $1 on yyz2-d30u08 ($2; base tree-$BASE = ltx-rt tip, head tree-$HEAD, both on build-$BK, ${KEEPTXT:-keep_audio_encoder on in both arms so ref_encode:audio is the encoder forward}; $(cat $L/pair/twin.txt 2> /dev/null | head -n 1)). $(grep -E 'PASS|MISS|^- bytes' $F | tr '\n' ' ' | cut -c1-900) Job lines: $k Table: $(grep -v '^|---' $F | grep '^|' | tr '\n' ' ' | cut -c1-1500) File: $F"
 }
 [ -e $L/DONE ] && { say "done already"; exit 0; }
 rm -f $L/FAIL
 if [ ! -e $L/pair.ok ]; then
   [ -e $L/QUADREPLY ] || ttp note --reply 266f2784e7e61db4 'FastH3 task 1725 on yyz2-d30u08 from now: the audio ref cut 4 pair (two arms in one job, about 6 min), one device test (about 3 min) and the served-order pair (about 5 min), each job under the box lock, at most 570 s, lock free between jobs; no reset by us. [Authored by AI]' > $L/QUADREPLY 2>&1
-  step pair 570 pair $BASE $HEAD || after pair $?
+  step pair 570 pair$SFX $BASE $HEAD || after pair $?
   fetch pair base head || fail pair "the rows could not be copied back from the box"
   if twin > $L/pair/twin.txt 2>&1; then
     rows pair "new 5 s and 8 s soundtrack, the 5 s one again, the twin without sound, seed 42, an untimed warm-up clip per arm" || fail pair "rows1725.py failed, see $L/pair/rows.out"
@@ -114,7 +114,7 @@ if [ ! -e $L/pair.ok ]; then
   ttp obligation progress o671 "cut 4 pair on yyz2-d30u08, head $HEAD against the tip: $(grep -E 'PASS|MISS|^- bytes' $L/pair/rows1725-head.md | tr '\n' ' ' | cut -c1-600)" > /dev/null 2>&1
 fi
 if [ ! -e $L/case.ok ] && [ ! -e $L/case.fail ]; then
-  if step case 420 case $HEAD; then
+  if step case 420 case$SFX $HEAD; then
     fetch case head; touch $L/case.ok
     note "ROWS cut 4 device case on yyz2-d30u08 (test_audio_minimax_h3.py -k as_the_pipeline_builds_it, tree-$HEAD, build-$BK): $(tr '\n' ' ' < $L/case/head/rows.txt | cut -c1-500)"
   else
@@ -124,7 +124,7 @@ if [ ! -e $L/case.ok ] && [ ! -e $L/case.fail ]; then
   fi
 fi
 if [ ! -e $L/srv.ok ]; then
-  step srv 570 srv $BASE $HEAD || after srv $?
+  step srv 570 srv$SFX $BASE $HEAD || after srv $?
   fetch srv base head || fail srv "the rows could not be copied back from the box"
   rows srv "served order: a warm-up clip without sound, then the first new 8 s soundtrack, then the twin without sound; LTX_TRACED=1, MINIMAX_H3_DYNAMIC_LENGTH=0" || fail srv "rows1725.py failed, see $L/srv/rows.out"
   touch $L/srv.ok
