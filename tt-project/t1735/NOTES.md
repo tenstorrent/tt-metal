@@ -210,3 +210,11 @@ Next step, exactly:
 - drive1735e.py: new text-only arm `t2` (for the woman start picture); prompt-woman-pic.txt staged on d35u02. chain1735f.sh queued `send1735d.sh t2-N 400 eros-t2 fl t2-s42 <prompt>` behind the twin (state data/t1735/chainf.state, log chainf.log).
 - ErosMax twin eros-fl: job fl-1 on d35u02 since 23:52 PST (plan wfl-s42,fl-s42,fl-s43,fl-s44); chain1735d2.
 - Next: after1735.sh eros-fl; re-judge eros-ref with twin out/eros-fl and box label yyz2-d35u02; cut frames at 1.0 s and 5.5 s of the t2 clip as the woman's first/last picture (state source = our ErosMax output); RULE-voice.txt dated addendum naming the scene BEFORE opening its clips; reply to sulphur on note dffb4716b18d4bd7 with picture + prompt before rendering; LightX2V ref2v female scene on blx04 (voice B, controls no ref and voice A, seeds 42-44; TT_METAL_HOME in job env); voice-tag and longer-reference arms for seed 43; re-timed new-voice clip with encoder kept; sync check; verdict note by 02:30 PST incl. folder path; ttp obligation progress o691.
+
+## 00:20 PST 12-13: state (run 6836)
+- Fixed: env1735.yaml (TT_METAL_HOME in the broker job env), hook box label (eros-* -> yyz2-d35u02), eros-ref re-judged against twin eros-fl.
+- lx-w (female scene, LightX2V ref2v, anc/vb/va x seeds 42-44) rendered: blx04 job 727, exit 0. Hook after-lx-w + sync-w running detached (state/runs/6836).
+  Chain `chain-w` (chain1735w.sh) then runs lx-tag (tag prompt arms). Not yet queued: longer-reference arm, ErosMax tag arm, re-timed new-voice with encoder kept.
+- Sync: grid proxy sync1735.py on the man clips is NOISE (corr <= null); woman scene uses SYNC_BOX on a still speaker; plus a look at 3 clips.
+- private/voice-ref/erosmax/ built (13 clips, recordings, README). lightx2v-woman not yet.
+- New observation: lx-w new-voice clip costs +0.8 s vs the same job's no-reference clip (job 727), against +2.9..3.3 s in job 712/721: host load dependent encode? read judge.md load column.
