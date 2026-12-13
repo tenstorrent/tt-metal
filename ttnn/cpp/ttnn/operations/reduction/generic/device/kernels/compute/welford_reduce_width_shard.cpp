@@ -102,11 +102,8 @@ void kernel_main() {
             mean_dst, reciprocal_bits[i - 1], __builtin_bit_cast(uint32_t, float(count)));
     }
     gathered.pop_front(shards);
-    // Re-acquire a clean destination section for the sparse result row.
-    tile_regs_commit();
-    tile_regs_wait();
-    tile_regs_release();
-    tile_regs_acquire();
+    // Since the shard's SyncFull release, the merge has written only the M2 vector in tile 1.
+    // Finalization overwrites that vector, so the padding stays zero without another DST clear.
     two_pass_stats_finalize_to_row<false /*dual_m2*/, false /*store_mean*/>(mean_dst, get_arg(args::inv_divisor));
     transpose_dest_init<DST_ACCUM_MODE>();
     transpose_dest<DST_ACCUM_MODE>(m2_dst);
