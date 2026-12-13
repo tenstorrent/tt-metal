@@ -20,6 +20,7 @@ ttnn::Tensor fold(
         std::array<uint32_t, 2>{0, 0},
     const std::optional<CoreRangeSet>& core_grid = std::nullopt,
     const std::optional<MemoryConfig>& override_memory_config = std::nullopt,
-    bool collapse_output = false);
+    bool collapse_output = false,
+    bool channels_first = false);
 
 }  // namespace ttnn

@@ -23,7 +23,10 @@
 #include "ttnn/operations/data_movement/fold/device/fold_device_op.hpp"
 #include "ttnn/operations/core/core.hpp"
 
+#include <algorithm>
+
 #include "fold.hpp"
+#include "device/fold_channels_first_device_op.hpp"
 
 namespace ttnn::operations::data_movement {
 
@@ -424,7 +427,19 @@ Tensor fold(
     std::variant<std::array<uint32_t, 2>, std::array<uint32_t, 4>, std::array<uint32_t, 6>> padding,
     const std::optional<CoreRangeSet>& core_grid,
     const std::optional<MemoryConfig>& override_memory_config,
-    bool collapse_output) {
+    bool collapse_output,
+    bool channels_first) {
+    if (channels_first) {
+        // An NCHW TILE tensor straight into the collapsed NHWC fold in TILE, one program (fold_channels_first).
+        const std::array<uint32_t, 6> pads = operations::data_movement::extract_padding_values(padding);
+        TT_FATAL(
+            std::all_of(pads.begin(), pads.end(), [](uint32_t v) { return v == 0; }) && !use_transpose_as_fold &&
+                !output_shape.has_value(),
+            "Fold: channels_first=True takes no padding, use_transpose_as_fold or output_shape.");
+        TT_FATAL(collapse_output, "Fold: channels_first=True needs collapse_output=True ([1, 1, N * H' * W', C']).");
+        TT_FATAL(stride_h == stride_w, "Fold: channels_first=True needs stride_h == stride_w.");
+        return ttnn::prim::fold_channels_first(input_tensor_, stride_h, override_memory_config);
+    }
     // Extract padding values
     const std::array<uint32_t, 6> padding_values = operations::data_movement::extract_padding_values(padding);
     const uint32_t pad_top = padding_values[0];

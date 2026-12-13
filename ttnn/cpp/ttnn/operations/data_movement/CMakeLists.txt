@@ -134,6 +134,7 @@ target_sources(
             # fold/
             fold/fold.hpp
             fold/fold_nanobind.hpp
+            fold/device/fold_channels_first_device_op.hpp
             fold/device/fold_device_op.hpp
             # gather/
             gather/gather.hpp
