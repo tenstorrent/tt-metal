@@ -4,6 +4,8 @@
 
 """Replay one all-to-all tail with changing live rows, including reuse of worker L1 slots."""
 
+from dataclasses import replace
+
 import pytest
 import torch
 
@@ -12,34 +14,56 @@ from models.demos.deepseek_v3_d_p.tests.moe_block.block_cases import MESHES, MOD
 from models.demos.deepseek_v3_d_p.tt.moe_block.moe_block import forward_words
 from models.demos.deepseek_v3_d_p.tt.moe_impl import moe_block_dims, moe_block_words_slab
 
-MODEL = MODELS["glm53"]
 SHAPE, device_config, topology = MESHES["xy4"]
+
+
+class UnevenConfig(MODELS["mistral_large_4"].cfg):
+    # 44 tiles per destination. Some banks have one more tile than the others.
+    EMB_SIZE = 5632
+
+
+def cases():
+    glm = MODELS["glm53"]
+    uneven = replace(MODELS["mistral_large_4"], name="uneven", cfg=UnevenConfig)
+    for model, chunk, parts, blocks, shared in [
+        (glm, 2560, 2, 1, True),
+        (glm, 2560, 4, 2, True),  # fills the 20 L1 slots
+        (glm, 4096, 3, 3, True),  # wraps in the last block
+        (glm, 4096, 3, 3, False),  # no shared input
+        (MODELS["dsv41_flash"], 2560, 2, 1, True),
+        (MODELS["mistral_large_4"], 2560, 4, 2, True),
+        (MODELS["minimax_m4"], 2560, 3, 3, True),
+        (uneven, 2560, 2, 1, True),
+    ]:
+        yield pytest.param(
+            SHAPE,
+            device_config(**model.mesh_params()),
+            model,
+            chunk,
+            parts,
+            blocks,
+            shared,
+            id=f"{model.name}-xy4-{chunk}x{parts}-shared{int(shared)}",
+        )
 
 
 @pytest.mark.requires_mesh_topology(mesh_shape=SHAPE, topology=topology)
 @pytest.mark.parametrize(
-    "mesh_device,device_params", [(SHAPE, device_config(**MODEL.mesh_params()))], indirect=True, ids=["glm53-xy4"]
+    "mesh_device,device_params,model,chunk,parts,blocks,shared",
+    list(cases()),
+    indirect=["mesh_device", "device_params"],
 )
-@pytest.mark.parametrize(
-    "chunk,parts,blocks,shared",
-    [
-        (2560, 2, 1, True),
-        (2560, 4, 2, True),  # fills the 20 L1 slots
-        (4096, 3, 3, True),  # wraps in the last block
-        (4096, 3, 3, False),  # no shared input
-    ],
-)
-def test_moe_tail_packed_replay(mesh_device, device_params, chunk, parts, blocks, shared, request):
+def test_moe_tail_packed_replay(mesh_device, device_params, model, chunk, parts, blocks, shared, request):
     mesh = mesh_device
     sp, tp = SHAPE
-    width = MODEL.cfg.EMB_SIZE
+    width = model.cfg.EMB_SIZE
     tokens = chunk * parts
     m = ttnn._ttnn.operations.experimental.moe_block
     cfg = m.MoEBlockConfig(chunk_tokens=tokens, num_links=2, persist_l1_small=True)
     cfg.sp_axis = 0
     cfg.forward_chunks = parts
-    cfg.words_slab_bytes = moe_block_words_slab(MODEL.cfg)
-    res = m.MoEBlockResources(mesh, moe_block_dims(MODEL.cfg)[0], cfg, m.MoEDtypes())
+    cfg.words_slab_bytes = moe_block_words_slab(model.cfg)
+    res = m.MoEBlockResources(mesh, moe_block_dims(model.cfg)[0], cfg, m.MoEDtypes())
     request.addfinalizer(res.release)
     generator = torch.Generator().manual_seed(42)
 

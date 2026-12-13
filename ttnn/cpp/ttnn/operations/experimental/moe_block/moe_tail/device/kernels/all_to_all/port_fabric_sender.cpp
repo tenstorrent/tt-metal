@@ -41,7 +41,6 @@ void kernel_main() {
     const uint32_t output_address = moe_block_args::arg(arg_index++), my_position = moe_block_args::arg(arg_index++);
     const uint32_t owned_row_tiles = moe_block_args::arg(arg_index++);
     const uint32_t block_tiles = moe_block_args::arg(arg_index++), link = moe_block_args::arg(arg_index++);
-    const uint32_t num_links = moe_block_args::arg(arg_index++);
     const uint32_t arrival_address = moe_block_args::arg(arg_index++),
                    expected_arrivals = moe_block_args::arg(arg_index++);
     const uint32_t ready_address = moe_block_args::arg(arg_index++),
@@ -61,6 +60,11 @@ void kernel_main() {
     const bool sends = num_destinations > 0 || num_readies > 0;
     WorkerToFabricEdmSender connection;
     constexpr uint32_t flush_runs = 8;
+    static_assert(packet_slots % flush_runs == 0);
+    static_assert(max_destinations <= packet_slots);
+    static_assert(2 * sizeof(PACKET_HEADER_TYPE) <= page_bytes);  // Route template and inline header.
+    const uint32_t base = get_read_ptr(staging_cb);
+    constexpr uint32_t packet_bytes = packet_pages * page_bytes;
     volatile tt_l1_ptr PACKET_HEADER_TYPE* control = nullptr;
     if (sends) {
         // (the fabric connection's args - the block's last three: runtime args too, kept from index 0; their eth
@@ -99,29 +103,30 @@ void kernel_main() {
             }
             if (num_destinations > 0) {
                 volatile tt_l1_ptr uint32_t* ready = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(ready_address);
-                if constexpr (fixed_routes) {
-                    // Install the routes while the ready packets travel. Eight packets go to each
-                    // destination, so the same one or two routes repeat every 16 slots.
-                    for (uint32_t slot = 0; slot < 16; slot += 8) {
-                        const uint32_t args = destinations + 6 * (num_destinations == 2 ? slot / 8 : 0);
-                        const uint32_t payload =
-                            get_read_ptr(staging_cb) + (slot * packet_pages + header_pages) * page_bytes;
-                        auto* header = reinterpret_cast<volatile tt_l1_ptr PACKET_HEADER_TYPE*>(
-                            payload - sizeof(PACKET_HEADER_TYPE));
-                        route_to(
-                            header,
-                            moe_block_args::arg(args + 1),
-                            moe_block_args::arg(args + 2),
-                            moe_block_args::arg(args + 3));
-                        // Expand the route once per group. Copy only the header into the
-                        // next seven slots, disjoint from the reader's payload writes.
-                        // Each send fills in its own NoC command after the read barrier.
-                        const uint32_t addr = reinterpret_cast<uint32_t>(header);
+                // Prepare one route per destination in the free space at the front of its
+                // first staging page. Every payload starts on the next page.
+                for (uint32_t d = 0; d < num_destinations; ++d) {
+                    const uint32_t args = destinations + 6 * d;
+                    const uint32_t addr = base + d * packet_bytes;
+                    auto* header = reinterpret_cast<volatile tt_l1_ptr PACKET_HEADER_TYPE*>(addr);
+                    route_to(
+                        header,
+                        moe_block_args::arg(args + 1),
+                        moe_block_args::arg(args + 2),
+                        moe_block_args::arg(args + 3));
+                    if constexpr (packets_per_destination > 0) {
+                        // A whole number of live rows fits in the ring. Padding consumes no packet slots.
                         noc_async_read_one_packet_set_state(get_noc_addr(addr), sizeof(PACKET_HEADER_TYPE));
-                        for (uint32_t i = 1; i < 8; ++i) {
-                            noc_async_read_one_packet_with_state(addr, addr + i * packet_pages * page_bytes);
+                        for (uint32_t first = d * packets_per_destination; first < packet_slots;
+                             first += num_destinations * packets_per_destination) {
+                            for (uint32_t i = 0; i < packets_per_destination; ++i) {
+                                const uint32_t payload = base + (first + i) * packet_bytes + page_bytes;
+                                noc_async_read_one_packet_with_state(addr, payload - sizeof(PACKET_HEADER_TYPE));
+                            }
                         }
                     }
+                }
+                if constexpr (packets_per_destination > 0) {
                     noc_async_read_barrier();
                 }
                 noc_semaphore_wait_min(ready, expected_readies);
@@ -147,7 +152,7 @@ void kernel_main() {
                     // (a padding row tile: nothing sent, its runs counted - an increment due goes alone, so the
                     // destination's arrival count stays the plan's)
                     if (!row_tile_is_live<skip_padding>(live_mask, row_tile)) {
-                        for_each_run(block_tiles, link, num_links, part, destination_index, [&](uint32_t, uint32_t) {
+                        for_each_run(block_tiles, link, part, destination_index, [&](uint32_t, uint32_t) {
                             if (++runs_sent[destination_index] % arrival_increment_every == 0 ||
                                 runs_sent[destination_index] == runs) {
                                 route_to(control, chip, mesh, hops);
@@ -161,12 +166,7 @@ void kernel_main() {
                         continue;
                     }
                     for_each_run(
-                        block_tiles,
-                        link,
-                        num_links,
-                        part,
-                        destination_index,
-                        [&](uint32_t run_first_page, uint32_t pages) {
+                        block_tiles, link, part, destination_index, [&](uint32_t run_first_page, uint32_t pages) {
                             cb_wait_front(staging_cb, packet_pages * (unflushed + 1));
                             const uint32_t source =
                                 get_read_ptr(staging_cb) + (unflushed * packet_pages + header_pages) * page_bytes;
@@ -174,11 +174,15 @@ void kernel_main() {
                             // (pages run_first_page, + banks, ..: consecutive)
                             const uint64_t destination = tt::tt_fabric::linear::addrgen_detail::get_noc_address(
                                 output, row_tile_first_page + run_first_page);
-                            static_assert(sizeof(PACKET_HEADER_TYPE) <= page_bytes);
                             auto* header = reinterpret_cast<volatile tt_l1_ptr PACKET_HEADER_TYPE*>(
                                 source - sizeof(PACKET_HEADER_TYPE));
-                            if constexpr (!fixed_routes) {
-                                route_to(header, chip, mesh, hops);
+                            if constexpr (packets_per_destination == 0) {
+                                // Irregular packet counts can change the route when a slot wraps.
+                                noc_async_read_one_packet(
+                                    get_noc_addr(base + destination_index * packet_bytes),
+                                    reinterpret_cast<uint32_t>(header),
+                                    sizeof(PACKET_HEADER_TYPE));
+                                noc_async_read_barrier();
                             }
                             if (++runs_sent[destination_index] % arrival_increment_every == 0 ||
                                 runs_sent[destination_index] == runs) {
