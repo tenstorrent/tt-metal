@@ -117,7 +117,7 @@ ffstage() {   # in place: yyz2-c31u02's ffmpeg (wrappers, binaries, their librar
     if ! [ -s "$c.ok" ]; then
         got=$(HOST=yyz2-c31u02 try 3 rsh "cd $src && find bin lib \\( -type f -o -type l \\) -printf '%s %p\n'; echo 0 LISTED") && [[ $got == *LISTED* ]] || { say "no ffmpeg listing from yyz2-c31u02"; return 1; }
         grep -v ' LISTED$' <<< "$got" > "$ST/ffget"
-        [ "$(awk '{ b += $1 } END { print int(b / 1e6) }' "$ST/ffget")" -lt 200 ] || { say "the ffmpeg on yyz2-c31u02 is over 200 MB: not copied through blx04"; return 1; }
+        [ "$(awk '{ b += $1 } END { print int(b / 1e6) }' "$ST/ffget")" -lt "${ROWS1736_FF_MAX:-200}" ] || { say "the ffmpeg on yyz2-c31u02 is over ${ROWS1736_FF_MAX:-200} MB: not copied through blx04"; return 1; }
         mkdir -p "$c"; split "$ST/ffget" "$ST/ffget"
         HOST=yyz2-c31u02 par "$ST/ffget" --zc=zstd --zl=6 "yyz2-c31u02:$src/" "$c/" || { say "ffmpeg not fetched from yyz2-c31u02"; return 1; }
         cp "$ST/ffget" "$c.ok"

@@ -10,9 +10,9 @@ say() { echo "$(TZ=America/Los_Angeles date '+%H:%M:%S PST') pic1736: $*"; }
 cd "$G" || exit 2
 rc=1
 for i in 1 2 3 4 5 6 7 8; do
-  ROWS1700_LANE=yyz2-d35u02 T1700_SEEDS="44 42 43" bash "$P/t1736/rows1736.sh" "$ARM" "$BASE" "$CASE"; rc=$?
+  ROWS1736_FF_MAX=210 ROWS1700_LANE=yyz2-d35u02 T1700_SEEDS="44 42 43" bash "$P/t1736/rows1736.sh" "$ARM" "$BASE" "$CASE"; rc=$?
   say "rows try $i rc $rc"
-  [ $rc -eq 7 ] || [ $rc -eq 75 ] || [ $rc -eq 6 ] || break
+  [ $rc -eq 7 ] || [ $rc -eq 75 ] || [ $rc -eq 6 ] || [ $rc -eq 4 ] || break
   sleep 90          # 7: send again; 75: the box is held by another job; 6: the job still runs there, the same call adopts it
 done
 say "PIC1736_ROWS rc=$rc"
