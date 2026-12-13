@@ -153,6 +153,9 @@ FORCE_INLINE void writer_load_b_window(
     }
 }
 
+// The K-streamed B ring's transaction ids on NoC1 (one per ring slot, this RISC's alone there on the 2D maps).
+constexpr uint32_t B_RING_TRID0 = 1;
+
 // B NoC balance: see the header comment.
 FORCE_INLINE void resync_noc_reads_after_reader() {
     noc_reads_num_issued[noc_index] = NOC_STATUS_READ_REG(noc_index, NIU_MST_RD_RESP_RECEIVED);
@@ -574,37 +577,74 @@ void kernel_main() {
                 }
             }
         };
+        // Injector read-ahead: a window this core injects is read into its slot as soon as the slot is free (its
+        // compute has consumed the window depth windows back), tagged with the slot's transaction id, so its DRAM
+        // reads overlap the windows received in between instead of starting when the window is next to send. The
+        // window to send next is read blocking; a K-padded window only then (its NoC zeros are not counted per id).
+        auto window_k_pad = [&](uint32_t gi) { return core_holds_k_pad && (gi % num_k_chunks) == num_k_chunks - 1; };
+        auto read_window = [&](uint32_t gi) {
+            const BlockCoord bc = block_coord(gi / num_k_chunks);
+            const uint32_t n0 = bc.nb * bn;
+            const uint32_t valid_cols =
+                n0 >= tensor_n_tiles ? 0u : ((tensor_n_tiles - n0) < bn ? (tensor_n_tiles - n0) : bn);
+            const uint32_t wi = gi % num_k_chunks;
+            const uint32_t k_width = wi == num_k_chunks - 1 ? last_k_chunk_tiles : k_chunk_tiles;
+            dataflow_kernel_lib::set_read_trid(noc, B_RING_TRID0 + gi % bd);
+#ifndef ATEN_MM_ABLATE_B_READ
+            writer_load_b_window<tensor_k_tiles, tensor_n_tiles, bn, transpose_b>(
+                b_acc,
+                b_ring + (gi % bd) * b_window_bytes,
+                b_tile_bytes,
+                n0,
+                valid_cols,
+                k_tile_begin + wi * k_chunk_tiles,
+                k_width,
+                window_k_pad(gi),
+                b_k_pad_plan,
+                noc,
+                b_cb);
+#else
+            (void)valid_cols;
+            (void)k_width;
+#endif
+        };
+        uint32_t issued = 0;
+        auto issue = [&](uint32_t pushed, uint32_t end) {
+            for (; issued < end && issued < num_windows; ++issued) {
+                if (!BStream::can_send(issued % bd)) {
+                    continue;
+                }
+                if (issued > pushed &&
+                    (window_k_pad(issued) ||
+                     !cb_pages_reservable_at_back(cb_b_chunk, (issued - pushed + 1) * b_window_tiles))) {
+                    break;
+                }
+                cb_reserve_back(cb_b_chunk, (issued - pushed + 1) * b_window_tiles);
+                read_window(issued);
+            }
+            dataflow_kernel_lib::set_read_trid(noc, 0);
+        };
         MaybeDeviceZoneScope("writer_b_ring");  // injector: reads + acks + sends; receivers: slots + data; stores
         for (uint32_t g = 0; g < num_windows; ++g) {
-            const uint32_t w = g % num_k_chunks;
             const uint32_t slot_l1 = b_ring + (g % bd) * b_window_bytes;
             cb_reserve_back(cb_b_chunk, b_window_tiles);
+            // This core's windows up to its next one a ring ahead (g + bd) whose slots are free.
+            issue(g, g + bd + 1);
             if (BStream::can_send(g % bd)) {
-                const BlockCoord bc = block_coord(g / num_k_chunks);
-                const uint32_t n0 = bc.nb * bn;
-                const uint32_t valid_cols =
-                    n0 >= tensor_n_tiles ? 0u : ((tensor_n_tiles - n0) < bn ? (tensor_n_tiles - n0) : bn);
-                const uint32_t k_width = w == num_k_chunks - 1 ? last_k_chunk_tiles : k_chunk_tiles;
-                const bool k_pad = core_holds_k_pad && w == num_k_chunks - 1;
-#ifndef ATEN_MM_ABLATE_B_READ
-                writer_load_b_window<tensor_k_tiles, tensor_n_tiles, bn, transpose_b>(
-                    b_acc,
-                    slot_l1,
-                    b_tile_bytes,
-                    n0,
-                    valid_cols,
-                    k_tile_begin + w * k_chunk_tiles,
-                    k_width,
-                    k_pad,
-                    b_k_pad_plan,
-                    noc,
-                    b_cb);
-#endif
-                noc_async_read_barrier();
-                if constexpr (k_pad_valid != 0) {
-                    if (k_pad && b_k_pad_plan.cpu_col_byte != 0) {  // partial K columns (B stored transposed)
-                        for (uint32_t c = 0; c < valid_cols; ++c) {
-                            zero_k_pad_partial_cols(slot_l1 + ((k_width - 1) * bn + c) * b_tile_bytes, b_k_pad_plan);
+                if (!window_k_pad(g)) {
+                    dataflow_kernel_lib::async_read_barrier_with_trid(noc, B_RING_TRID0 + g % bd);
+                } else {
+                    noc_async_read_barrier();
+                    if constexpr (k_pad_valid != 0) {
+                        if (b_k_pad_plan.cpu_col_byte != 0) {  // partial K columns (B stored transposed)
+                            const BlockCoord bc = block_coord(g / num_k_chunks);
+                            const uint32_t n0 = bc.nb * bn;
+                            const uint32_t valid_cols =
+                                n0 >= tensor_n_tiles ? 0u : ((tensor_n_tiles - n0) < bn ? (tensor_n_tiles - n0) : bn);
+                            for (uint32_t c = 0; c < valid_cols; ++c) {
+                                zero_k_pad_partial_cols(
+                                    slot_l1 + ((last_k_chunk_tiles - 1) * bn + c) * b_tile_bytes, b_k_pad_plan);
+                            }
                         }
                     }
                 }
