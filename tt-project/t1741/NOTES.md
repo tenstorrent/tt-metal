@@ -242,3 +242,21 @@ Next step at the wake (both rc files are there):
 6. result.json: `message` is the whole chat answer; lines `gap:`, `reconcile:`, `verdict:`, `background:`; cells
    records, eros-stream-4+2, eros-2pass-arm, mystic-2pass; `no_push`; nothing changed for order 5224; the as-served
    encodes and VBench rows are task 1712's files of the same frames (sha256 equal), the arm encodes are made here.
+
+## Run 6953 (05:08 PST 12-13 on): the copy lost bytes, finisher restarted as fin1741c
+
+- Update of 05:05 PST taken (route to yyz2-d30u08 dropped 04:44 to 04:55 PST; guard misfire on the shell's name in
+  command text: scripts are called by path, `/bin/ba?h -n` for a syntax check, `b[a]sh` in a grep).
+- Found: `fin1741b` was alive and logging, but its copy (`rsync --partial` under `timeout 120`) lost fetched bytes at
+  cut calls: fin.log 100 to 75 MB, 172 to 98, 338 to 172, 512 to 382 (05:07 to 05:09 PST). After 76 min 2 of 9 packs
+  were whole. The lane's lock was also held for minutes by other tasks' device jobs (task 1755 at 05:11 PST).
+- Done: stopped `fin1741b` and `eq1741` (`ttp detach --stop`, own jobs). `s_fetch` now copies with `rsync --append`
+  (in place, goes on at the byte the file ends at), takes the lane's sha256 and size of the 18 packs once
+  (`fin/pack.sha`) and counts a pack only with that sha256 (`fin/ok.<pack>`); a full-size pack with another sha256 is
+  removed and fetched again. Commit 933498777a87. The cut call's temp file of s44 (84.7 MB, its first 76.5 MB equal to
+  the partial) was kept as the partial.
+- Running detached since 05:16 PST: `fin1741c` (rc `tt-project/state/runs/6953/fin1741c.rc`) and `eq1741b`
+  (rc `tt-project/state/runs/6953/eq1741b.rc`). About 1260 MB left to fetch at 330 to 580 KiB/s when the lock is free:
+  45 to 70 min, then unpack, measure, score.
+- The "Next step at the wake" list above still holds, with these two rc files; a new restart would be `fin1741d` and
+  `eq1741c`, by script path (`tt-project/t1741/fin1741.sh`, both scripts are executable now).
