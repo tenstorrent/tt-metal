@@ -51,11 +51,13 @@ def run_pack_tiny_tile(
     run_types=None,
     loop_factor=1,
     pack_block_method=PackBlockMethod.BlockContiguous,
+    unpack_to_dest=False,
 ):
     """Execute a pack tiny-tile kernel for one tile shape and tile count.
 
     The reconfig kernel always packs with _llk_pack_block_contiguous_ and ignores
     ``pack_block_method``; the block kernel also has the per-tile baseline.
+    Only the block kernel honours ``unpack_to_dest``.
     """
     tile_r, tile_c = tile_dims
     face_r_dim, num_faces_r_dim, num_faces_c_dim = get_tile_params(tile_dims)
@@ -123,6 +125,7 @@ def run_pack_tiny_tile(
                 ),
             ),
             dest_acc=dest_acc,
+            unpack_to_dest=unpack_to_dest,
         ),
     )
 

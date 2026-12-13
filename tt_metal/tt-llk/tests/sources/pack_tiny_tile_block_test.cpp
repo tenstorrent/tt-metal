@@ -10,6 +10,8 @@
 // slots via W counter and writes dense L1 via auto-increment.
 // PackBlockMethod::PerTile packs the same block with one _llk_pack_ per tile
 // (the WH path), as the baseline the block-contiguous MOP replaces.
+// A 32-bit input with 32-bit DEST unpacks straight to DEST (unpack_to_dest),
+// so a Float32 block reaches the packer without passing through Tf32 SrcA.
 
 #include <cstdint>
 
@@ -38,7 +40,7 @@ inline void unpack_tiles(const Operand& buffer_A, const FormatConfig& formats, s
 {
     for (std::uint32_t tile = 0; tile < total_tiles; ++tile)
     {
-        _llk_unpack_A_<BroadcastType::NONE, false /* acc_to_dest */, EltwiseBinaryReuseDestType::NONE, false /* unpack_to_dest */>(
+        _llk_unpack_A_<BroadcastType::NONE, false /* acc_to_dest */, EltwiseBinaryReuseDestType::NONE, unpack_to_dest>(
             L1_ADDRESS(buffer_A[tile]), formats.unpack_A_src, formats.unpack_A_dst);
     }
 }
@@ -69,7 +71,7 @@ void run_kernel(RUNTIME_PARAMETERS params)
         _llk_unpack_hw_configure_<is_fp32_dest_acc_en>(
             formats.unpack_A_src, formats.unpack_B_src, formats.unpack_A_dst, formats.unpack_B_dst, face_r_dim, face_r_dim, num_faces, num_faces);
 
-        _llk_unpack_A_init_<BroadcastType::NONE, false /* acc_to_dest */, EltwiseBinaryReuseDestType::NONE, false /* unpack_to_dest */>(
+        _llk_unpack_A_init_<BroadcastType::NONE, false /* acc_to_dest */, EltwiseBinaryReuseDestType::NONE, unpack_to_dest>(
             0 /* transpose_of_faces */,
             0 /* within_face_16x16_transpose */,
             ckernel::make_tensor_shape_from_legacy(face_r_dim, num_faces),
@@ -84,7 +86,21 @@ void run_kernel(RUNTIME_PARAMETERS params)
         }
         else if constexpr (PERF_RUN_TYPE == PerfRunType::MATH_ISOLATE)
         {
-            _perf_unpack_stream_set_valid<true /* set_a */, true /* set_b */, PERF_RUN_TYPE>(src_handshake_iters);
+            if constexpr (unpack_to_dest)
+            {
+                // Stand in for unpack's half of the unpack-to-DEST handshake:
+                // accept math's DEST index and release one tile without reading L1.
+                for (std::uint32_t tile = 0; tile < loop_factor * total_tiles; ++tile)
+                {
+                    (void)mailbox_read(ThreadId::MathThreadId);
+                    wait_for_dest_available();
+                    t6_semaphore_post<p_stall::UNPACK0>(semaphore::UNPACK_TO_DEST);
+                }
+            }
+            else
+            {
+                _perf_unpack_stream_set_valid<true /* set_a */, true /* set_b */, PERF_RUN_TYPE>(src_handshake_iters);
+            }
         }
         else
         {
@@ -114,7 +130,7 @@ inline void math_block(const FormatConfig& formats, const ckernel::TensorShape& 
 {
     for (std::uint32_t tile = 0; tile < num_tiles_in_block; ++tile)
     {
-        _llk_math_eltwise_unary_datacopy_wrapper_<DataCopyType::A2D, DstSync::SyncHalf, is_fp32_dest_acc_en, BroadcastType::NONE, false /* unpack_to_dest */>(
+        _llk_math_eltwise_unary_datacopy_wrapper_<DataCopyType::A2D, DstSync::SyncHalf, is_fp32_dest_acc_en, BroadcastType::NONE, unpack_to_dest>(
             tile, formats.math, formats.math, tensor_shape);
     }
 }
@@ -159,7 +175,21 @@ void run_kernel(RUNTIME_PARAMETERS params)
         }
         else if constexpr (PERF_RUN_TYPE == PerfRunType::UNPACK_ISOLATE)
         {
-            _perf_math_stream_clear_valid<true /* clear_a */, true /* clear_b */, PERF_RUN_TYPE>(src_handshake_iters);
+            if constexpr (unpack_to_dest)
+            {
+                // With unpack-to-DEST the datacopy only runs the handshake that hands unpack each DEST slot.
+                for (std::uint32_t loop = 0; loop < loop_factor; ++loop)
+                {
+                    for (std::uint32_t block = 0; block < num_blocks; ++block)
+                    {
+                        math_block(formats, tensor_shape, num_tiles_in_block);
+                    }
+                }
+            }
+            else
+            {
+                _perf_math_stream_clear_valid<true /* clear_a */, true /* clear_b */, PERF_RUN_TYPE>(src_handshake_iters);
+            }
         }
         else
         {
