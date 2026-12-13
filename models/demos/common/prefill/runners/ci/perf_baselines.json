@@ -133,7 +133,7 @@
           },
           "@100k": {
             "throughput_tok_s": 71865,
-            "ttft_s": 1.56,
+            "ttft_s": 1.5,
             "chunk_time_ms": 255
           },
           "@252k": {
@@ -192,8 +192,8 @@
           },
           "@50k": {
             "throughput_tok_s": 88104,
-            "ttft_s": 1.24,
-            "chunk_time_ms": 202
+            "ttft_s": 1.19,
+            "chunk_time_ms": 194
           },
           "@100k": {
             "throughput_tok_s": 82996,
@@ -213,7 +213,7 @@
           "@1020k": {
             "throughput_tok_s": 49134,
             "ttft_s": 17.23,
-            "chunk_time_ms": 339
+            "chunk_time_ms": 331
           }
         }
       },

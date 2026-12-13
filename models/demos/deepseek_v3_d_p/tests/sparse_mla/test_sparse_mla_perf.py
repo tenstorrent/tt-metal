@@ -76,7 +76,8 @@ MODES = ("untraced", "traced")
 # full layers dispatch from the model's cutoff, so each is the gather-only value, sourced as above, times that case and
 # mode's dispatch / gather-only time from both builds run back to back on one Galaxy. Galaxy: the mean of two CI runs on
 # different hosts. Run 48934224239 refreshes faster Galaxy GLM and Galaxy 4x4 K3.1 warm timings
-# after the sparse MLA fusion, including the GLM real-data cases below.
+# after the sparse MLA fusion, including the GLM real-data cases below. Galaxy 4x4 K3.1 long traced averages
+# the Dec 12 run and the Dec 13 rerun on d08u08. GLM no-indexer subtorus uses Dec 13 job 150942964051.
 _TARGETS_MS = {
     "Galaxy": {
         "kimi_k3_1": (2.17, 1.74, 4.03, 3.69),
@@ -84,14 +85,14 @@ _TARGETS_MS = {
         "glm_5_3-no_indexer": (1.39, 1.06, 1.39, 1.06),
     },
     "Galaxy 4x4": {
-        "kimi_k3_1": (1.91, 1.69, 3.82, 3.54),
+        "kimi_k3_1": (1.91, 1.69, 3.82, 3.65),
         "glm_5_3": (2.49, 2.16, 3.97, 3.56),
         "glm_5_3-no_indexer": (1.93, 1.47, 1.72, 1.49),
     },
     "Galaxy 4x4 subtorus": {
         "kimi_k3_1": (2.42, 2.24, 4.05, 3.85),
         "glm_5_3": (2.01, 1.71, 3.75, 3.43),
-        "glm_5_3-no_indexer": (1.32, 1.08, 1.35, 1.10),
+        "glm_5_3-no_indexer": (1.23, 0.99, 1.25, 1.02),
     },
     "LoudBox": {
         # With a populated, seeded synthetic prefix.

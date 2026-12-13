@@ -87,8 +87,9 @@ TARGETS_MS = {
     # gather, port polls once a packet group, mixed gate / up passes: -167 us)
     "kimi_k3_1-xy4-2560": (3.06, 3.00),
     "kimi_k3-xy4-5120-packed-2560@0-2560@2560": (3.69, 3.59),
-    # (K3 packed 10k: the midpoint of three CI hosts ~5% apart, less the moe_head A/Bs at the top)
-    "kimi_k3-xy4-10240-packed-2560@0-2560@2560-2560@5120-2560@7680": (5.40, 5.18),
+    # K3 packed 10k traced: midpoint of 5.021 ms on d08u08 and the d09u02 estimate
+    # (5.363 ms before #68566 less its 0.046 ms moe_head saving).
+    "kimi_k3-xy4-10240-packed-2560@0-2560@2560-2560@5120-2560@7680": (5.40, 5.17),
     "glm53-8x4-5120": (1.26, 1.20),
     "glm53-xy4-2560": (1.37, 1.30),
     "glm53-xy4-5120-packed-2560@0-2560@2560": (1.78, 1.68),
