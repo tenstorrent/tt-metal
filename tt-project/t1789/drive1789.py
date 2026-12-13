@@ -29,6 +29,7 @@ from loguru import logger
 from PIL import Image
 
 from models.tt_dit.pipelines.minimax_h3 import pipeline_minimax_h3 as pm
+from models.tt_dit.pipelines.minimax_h3 import pipeline_minimax_h3_turbo as pt
 from models.tt_dit.pipelines.minimax_h3.conditioning import keyframe_condition_noise
 from models.tt_dit.pipelines.minimax_h3.packing_ref2va import MiniMaxH3Reference
 from models.tt_dit.tests.models.minimax_h3.common import GALAXY_MESHES
@@ -175,7 +176,9 @@ def _run(mesh_device):
                filter=lambda r: "packed sequence" in r["message"] or "condition rows" in r["message"], format="{message}")
     t0 = time.time()
     try:
-        pipeline = pm.MiniMaxH3Pipeline.create_pipeline(
+        # the step adapters load only through the Turbo pipeline (the plain class takes no lora_path)
+        cls = pm.MiniMaxH3Pipeline if MODEL == "em" else pt.MiniMaxH3TurboPipeline
+        pipeline = cls.create_pipeline(
             mesh_device=mesh_device, weights_dir=weights_dir(*parts), task=task, vae_output_type="yuv420", warmup=False,
             **extra)
         if MODEL == "hf":
