@@ -155,3 +155,30 @@ Lane folder on the box: /mnt/raid/smarton/fasth3-d35u02 (nothing of ours elsewhe
   d35u02-reach, d35u02-tree, d35u02-weights, d35u02-proof; no_push). Rows differ: NOT-USABLE on the box, one line to
   Quad, a ROWS note that says not usable, no lanes row, no retry loop. Lane exit 15 or 17: chain/QUAD_LINE.txt as one
   urgent note to Quad, then wait for its word.
+
+## Result of the proof (run 6804, 22:22 PST 12-12): repeat-equal, differs from blx04 job 343, equal to the tip-era twins
+
+- The lane ended 22:22:10 PST: `finish1731 rc 4`, `LANE_END rc 0`. Rows: `/home/smarton/fasth3/data/t1731/PROOF.txt`.
+  `BYTES_DIFFER` against blx04 job 343 (task 1526, tree 14036f3c9c2f), `REPEAT_EQUAL` (jobs p1-061648 112 s and
+  q1-061856 108 s, rc 0, render call 14.9 s each; the clip of cache job c2-061016 has the same hashes: three equal renders).
+- Noise equal in all rows (video 66c38c4a09d8, audio 71125d391cae). Job 343: latent 9e4ba95f7a2ecf18, frames
+  0b9816e082610250, sound b0a8bb3af139fae6. The box, three times: latent 4f8fb198efee2097, frames 1130b80fcce284ad,
+  sound e72f3fe53ece761c.
+- Cause: ltx-rt commit a3bcb6465a02 ("minimax_h3 Flash: the 10 s first + last request at 1344x768 runs the BALANCED
+  all-gather matmul pins", landed 12-09 about 15:00 PST) lies between job 343's tree and the tip and changes this cell's
+  bytes. Task 1634's A/B at one tree (941295c29c7f) shows it: arm base gives latent 9e4ba95f7a2ecf18, arm bal gives
+  4f8fb198efee2097 with frames 1130b80fcce284ad and sound e72f3fe53ece761c.
+- Every blx04 record of this clip (jobs 993, 343, 348, 366, 371, 373) is from before that commit: no blx04 twin of a
+  tip-era tree exists.
+- Records of the same clip from the same noise at trees that hold the commit, all three hashes equal to the box's:
+  `data/t1633/out/fl1633p` (tree a3bcb6465a02, job p48-153040-1, lane yyz2-d30u08), `data/t1633/out/fl1633l` (tree
+  4b4bad81c4ce, lane yyz2-c21u08), `data/t1633/out/fl1633e`, `data/t1652/lane-yyz2-d30u08/out/ss1652f0` and `ss1652y0`
+  (tree 00cabdd538c1), `data/t1661/out/fl1661w5` (tree 29a433ebbce3, an ancestor of the tip), `data/t1656/out/fl1656c-base`.
+  Both lanes were themselves proven by bytes against blx04 before the commit.
+- Decision: the box is usable. The spec's twin does not fit (older tree); a blx04 twin at the tip would take blx04's one
+  FastH3 turn that orders o671, o672 and o675 wait for, and the two proven lanes give the same proof. Every text says
+  it as it is: differs from job 343, equal to the lanes' tip-era records, repeat-equal.
+- Next step: `tiptwin1731.sh` appends the checked `BYTES_EQUAL_TIP` rows to PROOF.txt; the texts of ready1731.sh,
+  finish1731.sh and end1731.sh are corrected; then `finish1731.sh` once (USABLE and READY on the box, lanes row, ROWS
+  note, reply to Quad), `ttp obligation receipt o674`, hand-off done. end1731.sh was written as the model-free ending
+  of the lane wait and was not used (the lane ended inside this run).

@@ -42,7 +42,6 @@ for l in open(sys.argv[1], errors="replace"):
             pass
 secs = ["%.1f s" % float(r.get("call_s") or 0) for r in rows[1:3]]
 e = os.environ
-link = "[task #1731](https://tt-project.local/FastH3/tasks/1731)" if False else "task #1731"
 summary = (
     "Conclusion: yyz2-d35u02 is usable for FastH3 device jobs. The proof clip (Flash 10 s 1344x768 first+last, seed 44, "
     "6 forwards) was rendered twice on the box (%s for the render call): noise, latent, frames and sound hashes each equal "
