@@ -8,6 +8,8 @@
 
 #include "moe_tail_plan.hpp"
 
+#include "kernels/latent_engine/short_ports.hpp"
+
 #include <algorithm>
 #include <numeric>
 
@@ -509,17 +511,26 @@ std::map<std::pair<uint32_t, uint32_t>, std::vector<uint32_t>> engine_watchers(
         const uint32_t end_column = part == 1 ? geometry.engine_columns / 2 : geometry.engine_columns;
         const uint32_t chunk_position =
             static_cast<uint32_t>(std::find(order.begin(), order.end(), source_position) - order.begin());
+        // Match the port walk. A column with no transport share sends no packet.
+        std::vector<uint32_t> owners;
+        for (uint32_t column = first_column; column < end_column; ++column) {
+            const auto [begin, end] = geometry.share_k_ranges[column];
+            if (begin != end) {
+                owners.push_back(column);
+            }
+        }
         for (uint32_t chunk_row_tile = 0; chunk_row_tile < geometry.row_tiles_per_chunk; ++chunk_row_tile) {
             const uint32_t row_tile = chunk_position * geometry.row_tiles_per_chunk + chunk_row_tile,
                            pair = row_tile % geometry.num_pairs, step = row_tile / geometry.num_pairs;
-            for (uint32_t group_first_column = first_column; group_first_column < end_column;
-                 group_first_column += group_columns) {
-                const uint32_t group_end_column = std::min(group_first_column + group_columns, end_column);
+            for (uint32_t first = 0; first < owners.size(); first += group_columns) {
+                const uint32_t end = std::min<uint32_t>(first + group_columns, owners.size());
+                if (end - first < 2) {
+                    continue;
+                }
+                const uint32_t watcher = owners[end - 1];
                 for (uint32_t half = 0; half < 2; ++half) {
-                    if (group_end_column - group_first_column > 1) {
-                        out[{group_end_column - 1, pair + geometry.num_pairs * half}].push_back(
-                            step | group_first_column << 8 | group_end_column << 16);
-                    }
+                    out[{watcher, pair + geometry.num_pairs * half}].push_back(
+                        step | owners[first] << 8 | (watcher + 1) << 16);
                 }
             }
         }
@@ -565,28 +576,136 @@ std::shared_ptr<const TailEnginePlan> make_tail_engine_plan(
     plan->num_dram_banks = mesh.dram_grid_size().x;
     plan->tiles_per_packet =
         std::max<uint32_t>(1, static_cast<uint32_t>(resources.fabric_max_payload_bytes() / kBf16TileBytes));
-    plan->norm_eps = resources.dims().norm_eps;
-    plan->links = row_links(resources.mesh_plan());
-    // (the ports' column has no row with room for a placement search: placed down it - forward above, backward below,
-    // a link apart)
-    const std::array<uint32_t, 4> port_rows = {
-        engine_rows / 10, 3 * engine_rows / 10, 6 * engine_rows / 10, 8 * engine_rows / 10};
-    std::vector<CoreRange> ranges;
-    for (uint32_t direction_index = 0; direction_index < 2; ++direction_index) {
-        for (uint32_t link = 0; link < 2; ++link) {
-            const CoreCoord core(engine_columns, port_rows[2 * direction_index + link]);
-            plan->ports[{direction_index == 0 ? TailDirection::Forward : TailDirection::Backward, link}] = core;
-            ranges.emplace_back(core, core);
+    // On the 11-column K3 engine each of the two relay directions carries half of K/2.
+    // A column is one landing destination, so its last partial packet cannot be combined
+    // with the next column. Balance bytes AND packets per direction (28 tiles in 10 packets
+    // each instead of 26 in 10 and 30 in 12) without growing the six-tile landing slots.
+    if (plan->ring && topology.C == 4 && plan->tiles_per_packet == 3 && engine_columns == 11 &&
+        plan->geometry.k_half_tiles == 56) {
+        constexpr std::array<uint32_t, 11> widths = {6, 6, 6, 6, 4, 6, 6, 6, 4, 3, 3};
+        uint32_t first = 0;
+        for (uint32_t col = 0; col < widths.size(); ++col) {
+            plan->geometry.share_k_ranges[col] = {first, first + widths[col]};
+            first += widths[col];
         }
     }
-    plan->port_cores = CoreRangeSet(ranges);
-    plan->engine_cores = CoreRangeSet(CoreRange(CoreCoord(0, 0), CoreCoord(engine_columns - 1, engine_rows - 1)));
+    plan->norm_eps = resources.dims().norm_eps;
+    plan->links = row_links(resources.mesh_plan());
+    const auto& g = plan->geometry;
+    constexpr uint32_t finish_bytes = 14 * 8 * 2 * kFp32TileBytes + 48 * kBf16TileBytes;
+    // A TP group sees one row block at a time. Changing the number of SP
+    // ranks leaves the gather and projection unchanged at equal local work.
+    const uint32_t blocks = resources.config().split_tokens() / topology.R / rows;
+    const bool one_block = blocks == 1;
+    const bool short_rows = g.row_tiles_per_chunk == g.num_pairs;
+    const bool long_rows = g.row_tiles_per_chunk == 2 * g.num_pairs;
+    // Seven BF16 tiles fit in two packets of 7,168 bytes at the model's
+    // 7,232-byte payload limit. Eight owners cover both 28-tile panels.
+    const bool seven_tile_owners = mesh.arch() == tt::ARCH::BLACKHOLE && grid.x == 12 && grid.y == 10 &&
+                                   topology.C == 4 && !topology.transposed && g.k_half_tiles == 56 &&
+                                   g.output_tiles == 56 && w_tile_bytes == tt::tile_size(tt::DataFormat::Bfp8_b) &&
+                                   resources.fabric_max_payload_bytes() == 7232;
+    // Only a ring can split its opposite rank's rows across two directions.
+    const bool split_finish = seven_tile_owners && plan->ring && blocks == 2 && long_rows &&
+                              capacity_bytes >= finish_bytes && g.ring_slots >= 4 && g.finished_ring_pages == 6;
+    // Repeated four-step blocks reuse the same landing window. Two
+    // eight-step blocks on a line also use this rectangular layout.
+    const bool rectangular =
+        seven_tile_owners && (short_rows || (long_rows && (one_block || (!plan->ring && blocks == 2))));
+    if (split_finish || rectangular) {
+        auto wide = g;
+        wide.max_share_tiles = 7;
+        wide.arena_bytes = wide.layout(wide.ring_slots).second;
+        if (wide.arena_bytes <= capacity_bytes) {
+            // Bit i selects logical column i, counting from the low bit.
+            plan->transport_mask = split_finish ? 0b11001111011 : 0b10111011110;
+            plan->packets_per_group = split_finish ? 8 : 4;
+            // Each rectangular owner can start when its second packet arrives.
+            // Folded streams amortize one flushed increment across two owners.
+            plan->landed_group_columns = split_finish ? 2 : 1;
+            uint32_t first = 0;
+            for (uint32_t column = 0; column < engine_columns; ++column) {
+                const uint32_t width = ((plan->transport_mask >> column) & 1) ? wide.max_share_tiles : 0;
+                wide.share_k_ranges[column] = {first, first + width};
+                first += width;
+            }
+            TT_FATAL(
+                first == wide.k_half_tiles && wide.share_k_ranges[4].second == first / 2,
+                "moe_tail: transport columns must cover both K panels");
+            plan->geometry = std::move(wide);
+        }
+    }
+    if (split_finish) {
+        MeshPlan row_plan = resources.mesh_plan();
+        for (auto& [chip, directions] : row_plan.chips) {
+            directions[static_cast<size_t>(Dir::YPlus)].reset();
+            directions[static_cast<size_t>(Dir::YMinus)].reset();
+        }
+        std::vector<CoreCoord> allowed;
+        for (uint32_t x = 0; x < grid.x; x++) {
+            // Reserve x=4,5 for projection and x=6..10 for the five output workers.
+            if (x < 4 || x == 11) {
+                allowed.emplace_back(x, 0);
+            }
+        }
+        const auto cores = place_ports(mesh, row_plan, allowed, &resources.first_hops(), /*joint_row=*/true);
+        std::set<std::pair<size_t, size_t>> taken;
+        std::vector<CoreRange> ranges;
+        for (const auto& [key, core] : cores) {
+            const TailDirection direction = key.dir == Dir::XPlus ? TailDirection::Forward : TailDirection::Backward;
+            plan->chip_ports[key.chip][{direction, key.link_index}] = core;
+            if (taken.insert({core.x, core.y}).second) {
+                ranges.emplace_back(core, core);
+            }
+        }
+        plan->port_cores = CoreRangeSet(ranges);
+        plan->engine_cores = CoreRangeSet(std::vector<CoreRange>{
+            CoreRange(CoreCoord(0, 1), CoreCoord(11, 9)), CoreRange(CoreCoord(4, 0), CoreCoord(5, 0))});
+    } else {
+        // Split the rectangular senders between the two edges. Each K half
+        // keeps contiguous row and weight multicasts. F1 moves one row closer
+        // to the middle on the eight-step schedule. Order is F0, F1, B0, B1.
+        plan->shift_lower_half = plan->transport_mask != 0;
+        plan->edge_finish = plan->shift_lower_half && one_block && long_rows &&
+                            plan->geometry.finished_ring_pages == 6 &&
+                            capacity_bytes >= 14 * 8 * kFp32TileBytes + 48 * kBf16TileBytes;
+        const uint32_t half_rows = engine_rows / 2;
+        namespace short_ports = moe_tail_short_ports;
+        const std::array<uint32_t, 4> edge_rows = {
+            short_ports::forward_row(false),
+            short_rows ? short_ports::forward_row(true) : 8u,
+            short_ports::backward_row(false),
+            short_ports::backward_row(true)};
+        const std::array<uint32_t, 4> port_rows =
+            plan->shift_lower_half
+                ? edge_rows
+                : std::array<uint32_t, 4>{
+                      engine_rows / 10, 3 * engine_rows / 10, 6 * engine_rows / 10, 8 * engine_rows / 10};
+        std::vector<CoreRange> ranges;
+        for (uint32_t direction_index = 0; direction_index < 2; ++direction_index) {
+            for (uint32_t link = 0; link < 2; ++link) {
+                const uint32_t row = port_rows[2 * direction_index + link];
+                const CoreCoord core(plan->shift_lower_half ? short_ports::port_column(row) : engine_columns, row);
+                plan->ports[{direction_index == 0 ? TailDirection::Forward : TailDirection::Backward, link}] = core;
+                ranges.emplace_back(core, core);
+            }
+        }
+        plan->port_cores = CoreRangeSet(ranges);
+        if (plan->shift_lower_half) {
+            plan->engine_cores = CoreRangeSet(std::vector<CoreRange>{
+                CoreRange(CoreCoord(0, 0), CoreCoord(engine_columns - 1, half_rows - 1)),
+                CoreRange(CoreCoord(1, half_rows), CoreCoord(engine_columns, engine_rows - 1))});
+        } else {
+            plan->engine_cores =
+                CoreRangeSet(CoreRange(CoreCoord(0, 0), CoreCoord(engine_columns - 1, engine_rows - 1)));
+        }
+    }
     const auto& geometry = plan->geometry;
     // (a port core holds the landing CB (its base names the engine's landing slots), its staging (three groups: one
     // sending, one landing, one being issued), the group counts and the poll words)
     const uint32_t port_bytes = geometry.max_steps * geometry.max_share_tiles * kBf16TileBytes +
-                                3 * kPacketsPerGroup * plan->tiles_per_packet * kBf16TileBytes + 64 + 16 +
-                                geometry.row_tiles_per_chunk * geometry.engine_columns * 16;
+                                3 * plan->packets_per_group * plan->staging_pages_per_packet() * kBf16TileBytes + 64 +
+                                16 + geometry.row_tiles_per_chunk * geometry.engine_columns * 16;
     TT_FATAL(
         port_bytes <= capacity_bytes,
         "moe_tail (engine): a port core's L1 {} KB > {} KB",

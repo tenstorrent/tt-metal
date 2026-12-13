@@ -9,12 +9,12 @@
 //
 // Which kernel takes which names:
 //   latent engine, engine_dram_reader / engine_row_exchange_writer (engine_common.hpp): the engine group, the row
-//     blocks; the reader also kRowsBlockStrideBytes, kSharedExpertBlockStrideBytes, kMaxShareTiles; the writer also
-//     kOutputBlockStrideBytes
+//     blocks and kTransportMask; the reader also kRowsBlockStrideBytes, kSharedExpertBlockStrideBytes, kMaxShareTiles
+//     and kOutputBlockStrideBytes and kShiftLowerHalf; the writer also kReductionColumn and kDirectStart
 //   latent engine, engine_norm_projection_compute: kKHalfTiles, kEngineColumns, kMaxShareTiles,
 //     kInverseLatentDimBits, kNormEpsBits, kExchangeTiles, kRowBlocks, kMaxSteps
 //   latent engine, gather_port_staging_reader / gather_port_fabric_sender (gather_port_common.hpp): the gather port
-//     group, kRowBlocks
+//     group, kRowBlocks and kDirectStart
 //   all-to-all, the workers: kWorkerColumns, kHasSharedExpert (not the writer), kRowBlocks and the block strides of
 //     the buffers the kernel addresses, kSkipPadding
 //   all-to-all, port_staging_reader / port_fabric_sender (port_common.hpp): the all-to-all port group, kRowBlocks (the
@@ -47,12 +47,21 @@ inline constexpr const char* kRingSlots = "ring_slots";
 inline constexpr const char* kLatentTiles = "latent_tiles";
 inline constexpr const char* kExchangeTiles = "exchange_tiles";
 inline constexpr const char* kNumPairs = "num_pairs";
+// First output tile of the second column assigned to each output worker. Zero selects one column.
+inline constexpr const char* kSecondFinishTile = "second_finish_tile";
+inline constexpr const char* kReductionColumn = "reduction_column";
+inline constexpr const char* kPanelColumns = "panel_columns";
+inline constexpr const char* kShiftLowerHalf = "shift_lower_half";
+inline constexpr const char* kFinishWorkers = "finish_workers";
+inline constexpr const char* kResidentBlocks = "resident_blocks";
 inline constexpr const char* kMaxSteps = "max_steps";
 inline constexpr const char* kMaxShareTiles = "max_share_tiles";
 inline constexpr const char* kInverseLatentDimBits = "inverse_latent_dim_bits";  // 1 / latent_dim, fp32 bits
 inline constexpr const char* kNormEpsBits = "norm_eps_bits";                     // the rmsnorm's eps, fp32 bits
 
 // ---- the latent engine's gather ports (gather_port_common.hpp) ----
+inline constexpr const char* kDirectStart = "direct_start";
+inline constexpr const char* kTransportMask = "transport_mask";  // 0 uses the standard whole-tile schedule
 inline constexpr const char* kTilesPerPacket = "tiles_per_packet";
 inline constexpr const char* kPacketsPerGroup = "packets_per_group";
 inline constexpr const char* kLandedGroupColumns = "landed_group_columns";
