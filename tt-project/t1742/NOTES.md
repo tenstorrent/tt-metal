@@ -3,3 +3,9 @@
 - Changed arm H1: patch handover.patch (MINIMAX_H3_LOWRES_HANDOVER, tree-ba296b215de6h1 on yyz2-c21u08 = hardlink copy of the staged tree + the patch), driver drive_flash1713.py (4th field of T1713_ARM = hand-over sigma index), env t1742ab-h1.env. CPU test test_handover.py: OK (window sigmas 0.825217, 0.471725, 0.147401, 0.049626 -> 0).
 - Chain: chain1742.sh (ttp detach --idle-ok ... -- bash tt-project/t1742/chain1742.sh); data /home/smarton/fasth3/data/t1742.
 - Next: collect rows (rows1713k.* adapted), measures, VBench via fasth3-score, pairs to /home/smarton/fasth3/private/flash-lowres-1212, note 'ROWS flash-lowres hand-over:'.
+
+## 00:4x PST 12-13 rows builder
+- t1742/rows1742.sh and rows1742.py: sed of rows1713k.* for arm h1 (data dir data/t1742, clips t1742-h1-ex4s-n243-f6-e-s<seed>[-h1]); form check compares only lowres steps and scale. Helpers stay in t1713/.
+- Render chain1742 running detached (log state/runs/6845/chain1742.log, rc chain1742.rc), holds `ttp lock yyz2-c21u08`.
+- Next: when chain ends -> check FIRST_TWIN_EQUAL/ARM_END, run `t1742/rows1742.sh h1`, fasth3-score for VBench (Beanfield, never blx04), pairs in private/flash-lowres-1212, note 'ROWS flash-lowres hand-over:'.
+- Update o705 (Console LightX2V scoring) does not touch this task; nothing changed in the plan.
