@@ -1,5 +1,5 @@
 #!/bin/bash
-# t1741, blx04 side: stage ltx-rt commit f262f850d736 (the tip; Python only) as tree-f262f850d736 on a lane box, with
+# t1741, blx04 side: stage ltx-rt commit 3dba04a274bc (the tip; Python only) as tree-3dba04a274bc on a lane box, with
 # the driver, the job script, the tasks file and the clip inputs (CPU and disk only: no device, no lock, writes only
 # under the lane's FastH3 folder; the box side runs at nice 19, idle disk class). The tree is hard-linked on the box
 # against a tree that is already there, so only the changed files cross the copy queue (made from t1738/stage1738.sh).
@@ -17,7 +17,9 @@ yyz2-d35u02) T=/mnt/raid/smarton/fasth3-d35u02 ;;
 *) echo "stage: box yyz2-d30u08 or yyz2-d35u02"; exit 2 ;;
 esac
 case $BASE in *..*|/*|*[!A-Za-z0-9_./-]*) echo "stage: the base tree is a folder under $T"; exit 2 ;; esac
-C=$(git -C $G rev-parse --verify "f262f850d736^{commit}"); K=7521c0d87053
+C=$(git -C $G rev-parse --verify "3dba04a274bc^{commit}")
+# the lane's build (job1741.sh): a29b7b89691c on yyz2-d30u08, 7521c0d87053 on yyz2-d35u02
+case $BOX in yyz2-d30u08) K=a29b7b89691c ;; *) K=7521c0d87053 ;; esac
 SSH="ssh -o BatchMode=yes -o ConnectTimeout=15"
 # the box's build serves the tree only if nothing but the dispatch kernel fix 7521c0d87053 lies between them
 n=$(git -C $G diff --name-only $K $C -- ttnn tt_metal runtime | grep -vc '^tt_metal/impl/dispatch/kernels/cq_dispatch_subordinate.cpp$' || true)
@@ -31,6 +33,7 @@ if [ ! -e $W/COMMIT ]; then
   git -C $G archive $C models tests tt_py_test_utils_common conftest.py pytest.ini | tar -x -C $W.new
   echo $K > $W.new/BUILD; echo $C > $W.new/COMMIT; mv $W.new $W
 fi
+echo $K > $W/BUILD  # per box, on every call
 # the base tree's times on every file: with equal content (-c) and equal times the box hard-links, nothing is copied
 TS=$($SSH $BOX stat -c %Y $T/$BASE/pytest.ini); case $TS in ''|*[!0-9]*) echo "stage: no time from $T/$BASE"; exit 3 ;; esac
 find $W -exec touch -h -d @$TS {} +

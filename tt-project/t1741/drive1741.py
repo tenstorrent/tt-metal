@@ -1,7 +1,7 @@
 # READYA1741
 """Task #1741: tt-project/t1712/driveA1712.py (task 1712's chain A driver) with three more arms, for A/B pairs of
 10 s (243 frames) 1344x768 clips of ErosMax (file v1t) and Mystic (file v1tm025) on a lane galaxy (job1741.sh),
-tree f262f850d736. Task 1712's tokens give the same clip names and request keys here as there (its clips are the twins).
+tree 3dba04a274bc. Task 1712's tokens give the same clip names and request keys here as there (its clips are the twins).
 
 One model load per job (label em* = v1t, mys* = v1tm025; job1741.sh sets the load keys), then the plan's clips.
 Made from tt-project/t1460/drive_t1460.py (the proven ErosMax driver of these recipes: tokens, request keys, hooks,

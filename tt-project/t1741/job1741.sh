@@ -7,7 +7,7 @@
 #   ... job1741.sh stop <tag>  (stops that running job: SIGTERM to its job body only, which stops its driver)
 # Structure and stop path: tt-project/t1738/job1738.sh. Load keys and the model by label: tt-project/t1712/jobA1712.sh
 # (what serving sets for these models): label em-<x> = ErosMax, file v1t; mys<x> = Mystic 0.25 fuse, file v1tm025.
-# Driver: in/t1741/drive1741.py. Tree: tree-f262f850d736, or the line T1588_TREE=tree-<12 hex> of the tasks file (no
+# Driver: in/t1741/drive1741.py. Tree: tree-3dba04a274bc, or the line T1588_TREE=tree-<12 hex> of the tasks file (no
 # other line is taken: the env list below is fixed). Build: build-7521c0d87053. Caches: the lane's own cache/jit
 # (kernels) and cache/dit (weights), as job1738.sh and job1735d.sh. Output: <lane folder>/t1741/out/<label>.
 # `build`: a missing transformer weight leaf is converted and written (resumable, several sends) instead of refused.
@@ -24,7 +24,10 @@ bh-glx-803-d30u08) T=/mnt/raid/smarton/fasth3-d30u08 ;;
 bh-glx-803-d35u02) T=/mnt/raid/smarton/fasth3-d35u02 ;;
 *) echo "job1741: this is $(hostname -s), not yyz2-d30u08 or yyz2-d35u02"; exit 2 ;;
 esac
-K=7521c0d87053; B=$T/build-$K; W=$T/tree-f262f850d736; Q=$T/t1741; IN=$T/in/t1741; V=$T/models/v1
+# the lane's build: yyz2-d30u08 has a29b7b89691c (the build of task 1712's records), yyz2-d35u02 7521c0d87053; the
+# two differ only in the dispatch kernel fix (tt_metal/impl/dispatch/kernels/cq_dispatch_subordinate.cpp)
+case $T in */fasth3-d30u08) K=a29b7b89691c ;; *) K=7521c0d87053 ;; esac
+B=$T/build-$K; W=$T/tree-3dba04a274bc; Q=$T/t1741; IN=$T/in/t1741; V=$T/models/v1
 START=$(date +%s)
 say() { echo "job1741 $(TZ=America/Toronto date '+%H:%M:%S EST'): $*"; }
 ms() { echo $(($(date +%s%N) / 1000000)); }
@@ -92,7 +95,7 @@ for f in $W/COMMIT $W/pytest.ini $W/conftest.py $W/models/tt_dit/pipelines/minim
   [ -e $f ] || { say "missing: $f; nothing opened"; exit 3; }
 done
 grep -q '^# READYA1741' $IN/drive1741.py || { say "the driver copy is not whole"; exit 3; }
-# the staged tree names its build (stage1741.sh): only the box's build 7521c0d87053 serves here
+# the staged tree names its build (stage1741.sh): only the box's build $K serves here
 if [ -s $W/BUILD ]; then
   [ "$(head -c 40 $W/BUILD | tr -d '\n')" = $K ] || { say "$W names another build than $K; nothing opened"; exit 3; }
 fi
