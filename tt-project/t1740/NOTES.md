@@ -126,6 +126,36 @@ authors' VAE on CPU (yyz2-c31u02, not blx04) and read B1 beside the reference cl
 is the stage; a gain means the small latent difference is. Second arm of the same job: the reference's own final
 latents with the first latent frame scaled by 0.9937, to see what that size alone does to frame 0.
 
+## Lines A and B2 on the same pairs (00:38 PST)
+
+`tt-project/t1740/first1740.sh` (first.py, read only, one clip at a time through fasth3-cpu), output
+`/home/smarton/fasth3/data/t1740/first-ref.txt`. Line A: static text / leaves, frames 24..last, bar 0.15 each.
+Line B2: "soft vs pic" at frames 8 / 24, bar 0.90.
+
+| pair (107 frames) | A: authors' code | A: ours, same noise | B2: authors' code | B2: ours |
+|---|---|---|---|---|
+| HyperFlow 8 seed 44 | 0.20 / 0.13 | 0.23 / 0.16 | 1.18 / 1.19 | 1.18 / 1.17 |
+| HyperFlow 8 seed 42 | 0.18 / 0.20 | 0.22 / 0.25 | 1.19 / 1.20 | 1.19 / 1.20 |
+| HyperFlow 8 seed 43 | 0.20 / 0.15 | 0.23 / 0.21 | 1.19 / 1.20 | 1.22 / 1.22 |
+| Flash seed 44 | 0.11 / 0.07 | 0.12 / 0.09 | 1.27 / 1.34 | 1.26 / 1.32 |
+| Flash seed 42 | 0.10 / 0.11 | 1.88 / 1.29 | 1.29 / 1.35 | 1.23 / 1.18 |
+| Flash seed 43 | 0.11 / 0.10 | 0.12 / 0.11 | 1.30 / 1.33 | 1.27 / 1.31 |
+| LightX2V 39 frames seed 44 (reference only, frames 24..38) | 0.16 / 0.11 | none | 1.35 / 1.36 | none |
+
+B2 holds everywhere. Line A at 4.4 s: the HyperFlow reference itself reads 0.18 to 0.20 on the text (over the bar),
+ours 0.03 to 0.06 above it. Flash holds on both, except ours at seed 42 (1.88 / 1.29 against 0.10 / 0.11): content
+moves through the windows in ours and not in the reference (not looked at; task 1712's served Flash clips read
+1.55 / 0.69 at seed 42 and 4.43 / 3.92 at seed 43 at 243 frames, HyperFlow 0.13-0.14 / 0.12-0.17). So at seed 42 the
+Flash twin does not follow the reference's motion, and its 0.9 to 1.2 darker luma there may be content, not a shift.
+
+## Follow-up to file with the final hand-off (not filed yet)
+
+Bisect of our own part at frame 0, no device and no denoise, on a CPU host that is not blx04: (a) encode the hedgehog
+ex4 start picture with the authors' code and with our pipeline's host path and compare the tokens (ours 0.63%
+smaller, PCC 0.99993: picture preprocessing or the encoder); (b) decode the device twin's kept rows with the
+authors' VAE and read B1 beside the reference clip; (c) the reference's final latents with latent frame 1 scaled by
+0.9937, decoded, to see what that size does to frame 0.
+
 ## Exact next step
 
 1. Wait check: `test -e /home/smarton/fasth3/data/console-lines/DONE || exit 1`.
@@ -135,5 +165,5 @@ latents with the first latent frame scaled by 0.9937, to see what that size alon
    state after each forward, done by 08:00 PST 12-14; base H3 and the LightX2V adapter are not staged there yet;
    driver to start from: `tt-project/t1678/ref1678.py`), plus a 107-frame device clip of the same request is NOT
    allowed here (no device job): read the served 243-frame clip at the same frames beside it and say so.
-3. Optional cheap reads, no render: current first.py on the t1420/t1446 reference clips and twins for lines A and B2.
+3. Lines A and B2 on the reference pairs are read (section above).
 4. Final verdict per model in result.json `message`.
