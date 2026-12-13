@@ -31,6 +31,10 @@ ponytail lane were run in run 6771 (see result.json of run 6771).
 
 Run 6742 started 18:12 PST 12-12. Head at start 2e1ce1686eb7 (= ltx-rt minus one unrelated commit; tip 7521c0d87053).
 
+- Split fallback (added 19:42 PST 12-12): `tt-project/t1725/split1725.sh` runs detached (`split1725`), waits for
+  `$Q/chain-1725.done`, and sends the encoder split again (3 sends at most, 90 tries each) only when
+  `$Q/rows-split-1722.md` is missing; marker `$Q/chain-split2.done`, log `$Q/chain-split2.log`. The wake probe
+  `$D/probe1725.sh` now passes on that marker (or after 23:30 PST 12-12).
 ## Step 1: stage split from existing logs (no device job needed for this part)
 
 Source: blx04 pair job 603 (t1709, 17:36-17:38 PST 12-12), `/home/smarton/fasth3/data/t1709/out/j1212-173214/`,
