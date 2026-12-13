@@ -51,6 +51,10 @@ from diffusers.utils import load_image  # noqa: E402
 
 A_MEAN, A_STD = (0.485, 0.456, 0.406), (0.229, 0.224, 0.225)
 res = {"tree": subprocess.run(["git", "-C", TREE, "rev-parse", "HEAD"], capture_output=True, text=True).stdout.strip()}
+RESUME = os.environ.get("COLOUR1795_RESUME") == "1"  # keep the parts an earlier run already wrote
+ROWS_FOR = ("ours_export", "bt709_tv_untagged", "bt601_full_untagged")
+if RESUME:
+    res.update(json.load(open(OUT + "/colour1795.json")))
 t0 = time.time()
 
 
@@ -189,78 +193,75 @@ pic = Image.open(PIC)
 log("picture", pic.size, pic.mode)
 kp, kr, kimg = via_keyframe(pic, stretch=True)
 log("keyframe path done")
-rp, rr, rimg = via_reference(Image.open(PIC), "first")
-log("anchored reference path done")
-fp_, fr, fimg = via_reference(Image.open(PIC), None)
-log("free reference path done", fimg.size)
-ap, ar, aimg = via_authors(PIC)
-log("authors' path done")
-res["picture"] = {
-    "file": PIC,
-    "pixels_keyframe": stats(kp),
-    "pixels_reference_anchored": stats(rp),
-    "pixels_reference_free": stats(fp_),
-    "pixels_authors": stats(ap),
-    "free_reference_size": list(fimg.size),
-    "pixels_max_abs_diff": {
-        "keyframe_vs_reference_anchored": float((kp - rp).abs().max()),
-        "keyframe_vs_reference_free": float((kp - fp_).abs().max()) if kp.shape == fp_.shape else "other size",
-        "keyframe_vs_authors": float((kp - ap).abs().max()),
-    },
-    "rows_keyframe_vs_reference_anchored": rows_cmp(kr, rr),
-    "rows_keyframe_vs_reference_free": rows_cmp(kr, fr) if kr.numel() == fr.numel() else "other size",
-    "rows_keyframe_vs_authors": rows_cmp(kr, ar),
-}
-log(json.dumps(res["picture"], indent=1))
-save()
+if not RESUME:
+    rp, rr, rimg = via_reference(Image.open(PIC), "first")
+    log("anchored reference path done")
+    fp_, fr, fimg = via_reference(Image.open(PIC), None)
+    log("free reference path done", fimg.size)
+    ap, ar, aimg = via_authors(PIC)
+    log("authors' path done")
+    res["picture"] = {
+        "file": PIC,
+        "pixels_keyframe": stats(kp),
+        "pixels_reference_anchored": stats(rp),
+        "pixels_reference_free": stats(fp_),
+        "pixels_authors": stats(ap),
+        "free_reference_size": list(fimg.size),
+        "pixels_max_abs_diff": {
+            "keyframe_vs_reference_anchored": float((kp - rp).abs().max()),
+            "keyframe_vs_reference_free": float((kp - fp_).abs().max()) if kp.shape == fp_.shape else "other size",
+            "keyframe_vs_authors": float((kp - ap).abs().max()),
+        },
+        "rows_keyframe_vs_reference_anchored": rows_cmp(kr, rr),
+        "rows_keyframe_vs_reference_free": rows_cmp(kr, fr) if kr.numel() == fr.numel() else "other size",
+        "rows_keyframe_vs_authors": rows_cmp(kr, ar),
+    }
+    log(json.dumps(res["picture"], indent=1))
+    save()
 
-# The rows the device made for the same picture on the reference route (task 1524, arm lxr-fl).
+# The rows the device made for the same pictures on the reference route (task 1524, arm lxr-fl).
+dev_blocks = {}
 try:
     dev = torch.load(ARM + "/anchors.pt", map_location="cpu")
-    if isinstance(dev, dict):
-        cand = [x for x in dev.values() if torch.is_tensor(x)]
-        dev = cand[0] if cand else dev
-    if isinstance(dev, (list, tuple)):
-        dev = torch.cat([x.reshape(-1, x.shape[-1]) for x in dev])
-    dev = dev.reshape(-1, dev.shape[-1]).float()
-    n = kr.reshape(-1, kr.shape[-1]).shape[0]
+    dev_blocks = {b["name"]: b["rows"].float() for b in dev["blocks"]}
     res["device_rows_1524"] = {
-        "what": "clean rows the device encoder made on the reference route for anchor-first.png (anchors.pt) "
-        "against the CPU fp32 start-picture path here",
-        "device_rows": list(dev.shape),
-        "first_picture": rows_cmp(dev[:n], kr),
+        "what": "clean rows the device encoder made on the reference route (anchors.pt of the recorded clip) "
+        "against the start-picture path here on CPU in fp32; offsets are device minus CPU",
+        "state": dev.get("state"),
+        "first": rows_cmp(dev_blocks["first"], kr),
     }
-    log("device rows", res["device_rows_1524"])
+    log("device rows", json.dumps(res["device_rows_1524"]))
 except Exception as e:  # the record's layout is not ours to assume
     res["device_rows_1524"] = {"error": repr(e)}
     log("device rows: could not read", repr(e))
 save()
 
-# The 1920x1088 source through both resizes (geometry: the first keyframe is stretched, an anchor is cover-cropped).
-jpg = Image.open(JPG)
-jp, jr, jimg = via_keyframe(jpg, stretch=True)
-cp, cr, cimg = via_keyframe(jpg, stretch=False)
-sp, sr, simg = via_reference(Image.open(JPG), "first")
-res["source_jpg"] = {
-    "file": JPG,
-    "size": list(jpg.size),
-    "pixels_keyframe_stretched": stats(jp),
-    "pixels_keyframe_cover": stats(cp),
-    "pixels_reference_anchored": stats(sp),
-    "pixels_max_abs_diff": {
-        "keyframe_cover_vs_reference_anchored": float((cp - sp).abs().max()),
-        "keyframe_stretched_vs_reference_anchored": float((jp - sp).abs().max()),
-    },
-    "luma_mean_levels_tv": {
-        "keyframe_stretched": round(float(tv(luma601(jimg)).mean()), 3),
-        "keyframe_cover": round(float(tv(luma601(cimg)).mean()), 3),
-        "reference_anchored": round(float(tv(luma601(simg)).mean()), 3),
-    },
-    "rows_keyframe_cover_vs_reference_anchored": rows_cmp(cr, sr),
-    "rows_keyframe_stretched_vs_reference_anchored": rows_cmp(jr, sr),
-}
-log(json.dumps(res["source_jpg"], indent=1))
-save()
+if not RESUME:
+    # The 1920x1088 source through both resizes (geometry: the first keyframe is stretched, an anchor is cover-cropped).
+    jpg = Image.open(JPG)
+    jp, jr, jimg = via_keyframe(jpg, stretch=True)
+    cp, cr, cimg = via_keyframe(jpg, stretch=False)
+    sp, sr, simg = via_reference(Image.open(JPG), "first")
+    res["source_jpg"] = {
+        "file": JPG,
+        "size": list(jpg.size),
+        "pixels_keyframe_stretched": stats(jp),
+        "pixels_keyframe_cover": stats(cp),
+        "pixels_reference_anchored": stats(sp),
+        "pixels_max_abs_diff": {
+            "keyframe_cover_vs_reference_anchored": float((cp - sp).abs().max()),
+            "keyframe_stretched_vs_reference_anchored": float((jp - sp).abs().max()),
+        },
+        "luma_mean_levels_tv": {
+            "keyframe_stretched": round(float(tv(luma601(jimg)).mean()), 3),
+            "keyframe_cover": round(float(tv(luma601(cimg)).mean()), 3),
+            "reference_anchored": round(float(tv(luma601(simg)).mean()), 3),
+        },
+        "rows_keyframe_cover_vs_reference_anchored": rows_cmp(cr, sr),
+        "rows_keyframe_stretched_vs_reference_anchored": rows_cmp(jr, sr),
+    }
+    log(json.dumps(res["source_jpg"], indent=1))
+    save()
 
 # ---------------------------------------------------------------- 2. a frame from a video file against the picture
 rgb = np.asarray(Image.open(PIC).convert("RGB"))
@@ -294,17 +295,26 @@ if "loguru" not in sys.modules:
         sys.modules["loguru"] = types.SimpleNamespace(logger=_Quiet())
 spec = importlib.util.spec_from_file_location("t1795_video", os.path.join(TREE, "models/tt_dit/utils/video.py"))
 video = importlib.util.module_from_spec(spec)
+sys.modules["t1795_video"] = video  # dataclasses look the module up by name
 spec.loader.exec_module(video)
 
 N = 25
 files = {}
 # (a) our own export: the tree's exporter fed BT.601 limited planes, as a served clip is written.
 files["ours_export"] = OUT + "/v-ours-export.mp4"
-video.export_video_audio_yuv(np.repeat(to_yuv420(rgb)[None], N, axis=0), files["ours_export"], fps=24)
+try:
+    video.export_video_audio_yuv(np.repeat(to_yuv420(rgb)[None], N, axis=0), files["ours_export"], fps=24)
+except Exception as e:
+    log("our export failed", repr(e)[:300])
+    files.pop("ours_export")
 # (b) the first 25 frames of a real device clip through the same exporter.
 real = np.memmap(ARM + "/frames.yuv", dtype=np.uint8, mode="r").reshape(-1, H * 3 // 2, W)
 files["device_frames_export"] = OUT + "/v-device-frames-export.mp4"
-video.export_video_audio_yuv(np.ascontiguousarray(real[:N]), files["device_frames_export"], fps=24)
+try:
+    video.export_video_audio_yuv(np.ascontiguousarray(real[:N]), files["device_frames_export"], fps=24)
+except Exception as e:
+    log("export of the device frames failed", repr(e)[:300])
+    files.pop("device_frames_export")
 # (c) foreign files, made with ffmpeg from the same picture.
 FF = ["/usr/bin/ffmpeg", "-v", "error", "-y", "-loop", "1", "-framerate", "24", "-i", PIC, "-frames:v", str(N)]
 X264 = ["-c:v", "libx264", "-crf", "12", "-preset", "veryfast"]
@@ -333,7 +343,7 @@ for name, (vf, tags) in foreign.items():
 
 res["video"] = {}
 mid = N // 2
-for name, path in files.items():
+def video_row(name, path):
     probe = subprocess.run(
         ["/usr/bin/ffprobe", "-v", "error", "-select_streams", "v:0", "-show_entries",
          "stream=pix_fmt,color_range,color_space,color_transfer,color_primaries", "-of", "json", path],
@@ -352,10 +362,11 @@ for name, path in files.items():
         row["decoded_luma_minus_device_Y_mean_abs_levels_tv"] = round(float(np.abs(y_file - y_dev).mean()), 3)
     else:
         row["frame_vs_picture_uint8"] = u8_cmp(frames[mid], rgb)
-        vp, vr, _ = via_keyframe(Image.fromarray(frames[mid]), stretch=True)
-        row["pixels_frame"] = stats(vp)
-        row["pixels_max_abs_diff_vs_picture"] = float((vp - kp).abs().max())
-        row["rows_frame_vs_picture"] = rows_cmp(vr, kr)
+        if name in ROWS_FOR:  # one VAE encode each: the files where a shift can show, and our own
+            vp, vr, _ = via_keyframe(Image.fromarray(frames[mid]), stretch=True)
+            row["pixels_frame"] = stats(vp)
+            row["pixels_max_abs_diff_vs_picture"] = float((vp - kp).abs().max())
+            row["rows_frame_vs_picture"] = rows_cmp(vr, kr)
         # as a reference video is prepared: resample to 24 fps, onto the canvas
         try:
             prepared, _ = refs.prepare_references(
@@ -370,6 +381,15 @@ for name, path in files.items():
     res["video"][name] = row
     log(name, json.dumps(row))
     save()
+
+
+for name, path in files.items():
+    try:
+        video_row(name, path)
+    except Exception as e:  # one file's failure does not stop the others
+        res["video"][name] = {"file": path, "error": repr(e)[:300]}
+        log(name, "failed", repr(e)[:300])
+        save()
 
 # ---------------------------------------------------------------- 3. what the device clip of record shows, and what a mismatch would look like
 y_first, y_last = luma601(rgb), luma601(np.asarray(Image.open(PIC_LAST).convert("RGB")))
@@ -400,6 +420,12 @@ res["mismatch_signatures"] = {
 }
 log(json.dumps(res["record_1524_lxr_fl"], indent=1))
 log(json.dumps(res["mismatch_signatures"], indent=1))
+# The device's rows for the last picture against the start-picture path on CPU (one more encode).
+if dev_blocks.get("last") is not None:
+    _, lr, _ = via_keyframe(Image.open(PIC_LAST), stretch=False)
+    res["device_rows_1524"]["last"] = rows_cmp(dev_blocks["last"], lr)
+    log("device rows, last", json.dumps(res["device_rows_1524"]["last"]))
+    save()
 res["wall_s"] = round(time.time() - t0, 1)
 save()
 log("DONE")
