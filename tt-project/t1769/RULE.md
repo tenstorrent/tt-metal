@@ -35,3 +35,6 @@ own latents on the first+last path. So this job is one confirming stage row a se
 two-pass path the model's loss arises (small pass, upscaler or full pass) and the device VAE round trip of the still.
 
 No person watches the clips. No seconds are measured. No default and no tree file is changed.
+
+Correction, 2026-12-13 09:02 PST: the stamp "09:20 PST" of block 1 above was written without reading the clock. The block
+was written at about 08:47 PST; commit c8dcd30caba0's own time is the proof that it predates any clip of this task.
