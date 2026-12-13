@@ -515,7 +515,11 @@ def test_warmup_of_named_rungs_binds_them_all_then_captures_them_and_runs_nothin
     pipeline = _built_base_pipeline()
     pipeline.dynamic_length, pipeline.trace_audio, pipeline.trace_denoise = False, True, True
     pipeline.bucket_ladder, pipeline._buckets = (73728, 77824, 79872, 81920), {}
-    ran, captured = [], set()
+    ran, captured, encodes = [], set(), []
+    # A kept reference-audio encoder is run once a call, before any bind: its first forward is not the first job's.
+    pipeline._audio_encoder_kept, pipeline.audio_ccl_manager = True, None
+    encoder = lambda waveform: encodes.append((tuple(waveform.shape), list(ran)))
+    monkeypatch.setattr(pipeline, "_prepare_audio_encoder", lambda: encoder)
 
     def run_forced(rung, prompt, request):
         assert pipeline.trace_audio, "audio decodes as served: an untraced decode beside a live trace raises"
@@ -538,6 +542,8 @@ def test_warmup_of_named_rungs_binds_them_all_then_captures_them_and_runs_nothin
             (79872, "audio", "capture"),
         ]
     assert set(pipeline._buckets) == set(requests) and (pipeline.trace_audio, pipeline._warming) == (True, False)
+    padded = tuple(pm.pad_waveform_to_max_duration(torch.zeros(2, 1))[:, None].shape)
+    assert encodes == [(padded, [])] + [(padded, ran)], "one padded encode a call, ahead of the binds"
 
 
 @pytest.mark.parametrize("rungs, message", [((75776,), "not on bucket_ladder"), ((77824,), "no rung_requests entry")])
