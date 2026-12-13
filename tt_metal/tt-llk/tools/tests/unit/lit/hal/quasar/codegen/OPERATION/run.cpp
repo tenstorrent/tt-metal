@@ -2,7 +2,7 @@
 //
 // SPDX-License-Identifier: Apache-2.0
 
-// RUN: %{quasar_tensix_compile} %{quasar_math_thread} -ffunction-sections -fno-ipa-icf -c %s -o %t.o
+// RUN: %{quasar_tensix_compile} %{quasar_math_thread} -fno-ipa-icf -c %s -o %t.o
 // RUN: %{quasar_objdump} -drz %t.o > %t.dump
 // RUN: %{quasar_compare_codegen} %t.dump
 // RUN: FileCheck %s < %t.dump
