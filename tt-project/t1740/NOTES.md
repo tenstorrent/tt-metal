@@ -70,11 +70,44 @@ Not known from these: frame 120 and anything past 4.4 s on a reference; first+la
 HyperFlow and Flash; a same-noise twin on today's tree 2714361fe8e8 (the twins are of the 12-07 tree); lines A and B2
 in the current form of first.py on the reference clips (their first.txt is of the older copy, without "vs pic").
 
-## Cell "lx-ref": open
+## Cell "lx-ref": read from what exists (39 frames), not settled
 
 Task 1712's miss is the bright-end gain at frames 8, 24 and 120 on start-picture clips (seed 44 +2.0 +2.0 +2.3,
-seed 42 up to +4.9; mean offset holds). No reference of 4 s exists. A 4 s render (about 30 min a forward at 24
-threads, 4 forwards) waits on the Console rows, per message id 5154.
+seed 42 up to +4.9; mean offset holds). No reference of 4 s exists; a 4 s render waits on the Console rows (5154).
+
+Read 1 (00:27 PST): the 39-frame reference of task 1185 (authors' code, blx04 CPU 4 threads, seed 44, 1344x768, same
+picture sha fa775f75695ceac3; 39 frames is under the authors' 5 s minimum, lifted in that run) encoded from its PNG
+frames with the one encode to `/home/smarton/fasth3/data/t1740/lx39/ref-lx-n39-s44.mp4`, read with
+`tt-project/t1740/dark1740.py` (copy of dark.py, frame 38 in place of 120) beside task 1712's served 243-frame clips
+at the same frames (`/home/smarton/fasth3/data/t1740/lx39/dark.txt`):
+
+| clip | offset f0 / f8 / f24 / f38 | bright end f8 / f24 / f38 | B1 |
+|---|---|---|---|
+| authors' code, 39 frames, seed 44 | -0.96 -0.75 -0.87 -0.87 | +0.12 -0.12 -0.12 | holds (0.96) |
+| ours served, 243 frames, seed 44 | -1.31 -0.39 -0.48 -0.48 | +1.86 +1.75 +1.98 | holds here (1.98), misses at f120 in 1712 (+2.33) |
+| ours served, seed 42 | -1.89 -0.57 -0.57 -0.31 | +3.96 +3.96 +3.96 | MISSED |
+| ours served, seed 43 | -1.31 -0.95 -0.99 -0.65 | +1.86 +2.68 +3.26 | MISSED |
+
+The reference shows no bright-end gain after frame 0; ours gains about +1.9 at the same seed and frames. The two
+differ in length (39 against 243 frames), so this is not a same-request pair.
+
+Read 2 (`tt-project/t1740/lat39.py`, output `/home/smarton/fasth3/data/t1740/lx39/lat39.txt`): the 39-frame device
+twin of the same noise (blx04 job 350 of task 1194, commit b6a77fd244e6, 12-03) kept its token rows. Against the
+reference's states: device start-picture tokens = 0.9937 x the reference's (PCC 0.99993, rms diff 1.3%); device final
+video latents against the reference's final (x3 + 0.6667*v3): PCC 0.994 over all, 0.9998 at latent frame 1 down to
+0.989 at frames 8-9; std ratio device/reference 0.9968 at latent frame 1 and 1.000 to 1.001 at frames 2-12; mean
+difference within 0.003. So at 39 frames the denoise does not add contrast: the latents match in size. What is left
+for the gain on our 243-frame clips: the VAE decode and export of ours, the clip length, or the tree after 12-03.
+
+Seen on the HyperFlow and Flash pairs too: our frame 0 is 0.1 to 0.9 darker than the reference's frame 0 at every
+seed, while later frames are close. Because line B1's ends are read against the clip's own frame 0, a duller frame 0
+of ours reads as a gain after frame 0 where the model holds (LightX2V) and as less loss where the model loses
+(HyperFlow: reference bright end -1.3 to -2.0 after frame 0, ours -0.2 to -0.9).
+
+Cheapest next bisect, no device and no denoise: decode the device twin's kept rows
+(`/home/smarton/fasth3/data/t1194/out/lx/lx-ex4s-n39-f4-a-s44.rows.npy`, tokens 1008.. = 12 latent frames) with the
+authors' VAE on CPU (yyz2-c31u02, not blx04) and read B1 beside the reference clip: equal means our decode or export
+is the stage; a gain means the small latent difference is.
 
 ## Exact next step
 
