@@ -1,0 +1,25 @@
+# t1758: wider trial of the VBench scorer of tt-metal PR 68772 (head c75cccda0748)
+
+Measure only, no_push. Order: message 5239 (obligation o724, due 10:30 PST 12-13). Box: yyz2-c21u08
+(lane /mnt/raid/smarton/fasth3-c21u08, staging folder t1758 inside it). Results: /home/smarton/fasth3/data/scorer-wide/.
+
+## Clips (verified 07:40 PST 12-13: all 1344x768, 24 fps, 243 frames). D = /home/smarton/fasth3/data
+| tag | what | path | sha256 (first 16) | our CPU VBench on record |
+| a cam  | Flash stock, 6 forwards, text, seed 44, fast camera 18.6 px/frame, rendered on yyz2-c21u08 | D/t1700/post/vbclips/fl1700a-stock-mos-n243-fx-t-s44-raw.mp4 | 6114cecd8c571119 | subj 0.8515 bg 0.9204 img 0.6986 motion 0.9858 dyn 1.0 (D/t1700/post/vb/fl1700a-stock-s44-*.log) |
+| b start | LightX2V as served, 4 forwards, hedgehog start picture, seed 44, rendered on yyz2-c21u08 | D/t1712/outB/lx/t1712lx-served-lex4s-n243-f4-a-s44.mp4 | 4ad06243f67f1ea3 | 0.9792 / 0.9819 / 0.7862 (D/t1712/measures/vb-t1712-lxa-s44.log), but on task 1712's crf-17 encode, not this file |
+| c fl   | Flash as served, 6 forwards, first+last, seed 44, rendered on yyz2-c21u08 | D/t1712/outB/fl/t1712fl-served-ex4s-n243-f6-e-s44.mp4 | 7b494d2473cbc799 | 0.9739 / 0.9849 / 0.7826 (D/t1712/measures/vb-fle-s44.log), same caveat |
+| d console | TT Console LightX2V, text, seed 44, as delivered | D/console-lines/clips/ttc-lx-mos-t-s44/ttc-lx-mos-t-s44.mp4 | 378df63d19cfb280 | 0.8965 / 0.9176 / 0.6527, motion 0.9851, dyn 1.0 (D/t1701/vb/ttc-lightx2v-s44-*.log) |
+
+## Plan
+- Stage as task 1711 did (files in D/t1711): his models tree by `git archive c75cccda0748 models/tt_dit models/common models/conftest.py`
+  -> t1758/w; site (D/t1711/site) -> t1758/site; weights (D/t1711/vbcache, sha256 in D/t1711/out/vbcache-big.sha256) -> t1758/vbcache;
+  build of the PR head (key 70b419353142) put together on the box from lane build build-f1d42f712847 + D/t1711/out/delta.tar.xz
+  (plan.tsv, want.files) then fix.tar.xz (fix.list, fix.files) -> t1758/build. Both archives are needed.
+- Device backend: lane venv python, PYTHONPATH w:build/ttnn:build/tools:site, TT_METAL_HOME=build. Job A = run 1 of all four clips in
+  one process (budget 570 s), job B = run 2 in a new process. A job stopped on time is sent again and resumes.
+- CPU backend: on yyz2-c21u08's own CPUs (yyz2-c31u02 still runs task 1740's work), /mnt/raid/smarton/fasth3-score/venv python,
+  24 threads, nice 19, one clip per `ttp lock --cpu` command.
+- Table: table1758.py -> D/scorer-wide/table.txt, copy here.
+
+## State
+- 07:40 PST: clips verified. Nothing on the box yet. Next: write scripts here, add the ledger entry, stage, launch chain.
