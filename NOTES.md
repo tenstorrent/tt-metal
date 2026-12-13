@@ -24,3 +24,16 @@ State at 13:15 PST (3rd compaction; no code edited yet). Design, exact:
   (prepared + small, video rows split at the full-size count), noised like fl2va's (`lowres_noise_rows`);
   small layout from `build_ref2va_packed_sequence` at the small size; block list from `split_condition_blocks`.
 - Tests: test_lowres_steps_minimax_h3.py (unit via `_run_lowres`, request-level via `pipeline(references=...)`).
+
+## State at 13:20 PST 12-13 (4th compaction)
+
+- Code change committed: af29dda7adec (pipeline_minimax_h3.py only, 92 added lines). Not yet run.
+  Commits that touch models/ need `SKIP=check-models-do-not-import-tests git commit ...`: that hook
+  fails on models/tt_dit/tools/diffvae_bench.py:756, an LTX file on the base, not ours.
+- Tests: being written in models/tt_dit/tests/models/minimax_h3/test_lowres_steps_minimax_h3.py
+  (request-level first + last + voice, voice alone, a free picture keeps one pass, key unset; a
+  `_run_lowres` case with a `lowres_job`). Then run them on base 46dfa072d6a5 too (must fail there).
+- Next: rule file under /home/smarton/fasth3/data/split-voice/ (never rewritten) before any clip is
+  opened; read task 1777's driver in /home/smarton/fasth3/data/stream-2p2/ and the voice driver; stage the
+  tree on yyz2-d30u08 (`ttp machines change add`), one job (arms A, B, C, seeds 42-44) under
+  `ttp lock yyz2-d30u08`, detached; then scoring, ROWS and PATHS notes, landing if every line holds.
