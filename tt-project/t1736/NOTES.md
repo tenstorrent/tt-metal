@@ -312,3 +312,19 @@ Next, in order:
   6 result.json via scratch/mk_result.py <run dir> done scratch/extra-6841.json (edit it first).
 - Not done as the coordinator asked (01:10 PST point 3): the tables still run in place on the lane, not on yyz2-c31u02
   (frames are 5 G an arm and only on the lane). If the lane's lock holds the tables up, that route is the fix.
+
+## 01:30 PST 12-13, run 6841, after the 01:22 PST update (message id 5185: flicker and pulse on equal encodes)
+- Console row file: all-6 first+last VBench cells filled (no open cell), and a line that names the encode of every figure
+  (delivered export crf 17; frame-0 / last-frame / correlation lines from lossless frames). Note sent 01:28 PST:
+  private/flash-sol/rows/FL-VBENCH-D-and-S.txt (both arms level with stock on first+last, largest gap 0.0036).
+- eq1736.sh (commits c44f2ac22cb5, dc7888dd9b33): re-encodes arm and stock raw clips at crf 23 (same x264 line), reads
+  method.py static_text / static_leaves and pulse1432.py still amp, writes post/eq23/EQ-<arm>.txt with both encodes.
+  Running detached in run 6841: eqa1736 (sol6, sol5d1; log eqa1736.log) and eqsw1736 (the six sweep arms, each after its
+  SW1736_TABLE line; log eqsw1736.log, markers EQ1736_GO / EQ1736_ARM / EQ1736_END). The stopped eqs1736 was its first try.
+- The sweep note gives flicker and pulse twice per arm and seed: as delivered (crf 17, from the RULE table) and at crf 23
+  (from post/eq23/EQ-<arm>.txt), each column named by its encode; detail and sharpness lines only on the delivered clips.
+  The best-arm sentence is judged on the delivered clips by the addendum (written before the clips); say beside it
+  whether the crf 23 read changes it.
+- Order o711 (message id 5191, voice overhead table, owner task 1749): names no Flash work; nothing changed here for it.
+- yyz2-c21u08: not to be used until Quad says it is clear.
+- Hand-off: retry_when = ttp detach --check on sw1736.rc and eqsw1736.rc (run 6841).
