@@ -189,7 +189,7 @@ On yyz2-c31u02 (bh-glx-803-c31u02): folder `/mnt/raid/smarton/fasth3-t1740` (led
 run on the project host), `tt-project/t1740/c31/job1740.sh` (the job on the host). The job reads task 1659's venv and
 H3 parts through links (never written), fetches the fl2va `transformer/` (62 GB) and the fl2v v1.3 adapter from the
 public Hugging Face repos with no token, checks each against the project host's sha256 lists, waits for the
-one-render gate, then renders at nice 19 on CPUs 40-63 with 24 threads. Started 03:27 PST as
+one-render gate, then renders at nice 19 on CPUs 40-63 with 24 threads. Started 03:19 PST as
 `ttp detach --remote yyz2-c31u02 --dir /mnt/raid/smarton/fasth3-t1740/detach lx1740` (driver pid 2415504).
 Files there: `job.log`, `state`, `out/render.log`, `out/forwardNN.pt`, `out/frames/`, `out/frames.tar`,
 `out/final-latents.pt`, `out/record.json`, `out/DONE`. `touch stop` in the folder ends it; a relaunch
