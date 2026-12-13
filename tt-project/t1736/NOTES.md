@@ -365,3 +365,9 @@ NEXT WAKE (in order):
 1. grep PIC1736_ tt-project/state/runs/6896/pic6t10-1736.log; VB lines in /home/smarton/fasth3/data/flash-sol/post/vb/ for sol6t10 text against stock's range over seeds 42-44; one ROWS note.
 2. test -e /home/smarton/fasth3/data/console-lines/DONE: Console columns for our three rows (order o705), else wait on that test.
 3. ttp obligation receipt o692 and o705; result.json done via scratch/mk_result.py with scratch/extra-6902.json (edit arms and summary first).
+
+## 02:40 PST 12-13, run 6902, hand-off done
+
+- pic6t10-1736 ended rc 0 at 02:30 PST. Tau 1.0 all-6 text VBench against stock (seeds 42 / 43 / 44): imaging 0.5496 / 0.5725 / 0.5849 against 0.6363 / 0.7395 / 0.6986 (under on every seed); background 0.9334 / 0.9361 / 0.9471 against 0.9130 / 0.9056 / 0.9204; subject 0.8951 / 0.8983 / 0.9050 against 0.8395 / 0.9169 / 0.8515; motion 0.9881 / 0.9884 / 0.9846 against 0.9870 / 0.9918 / 0.9858. Sent as a ROWS note.
+- The seconds-line note went out at 02:30 PST (the entry above says 02:32).
+- result.json of run 6902: done, built from scratch/extra-6902.json. Left as a follow-up: the two Console columns (order o705) once /home/smarton/fasth3/data/console-lines/DONE exists. Steps 1 and 3 of NEXT WAKE above are done except the o705 receipt.
