@@ -9,7 +9,9 @@
 #   ... job1717.sh stop <tag>   (SIGTERM to that job's body only; its loop stops the driver)
 #   ... job1717.sh holders     (read only: who has a chip open)
 # mode fl:  t2va + the LightX2V fl2v 4-step adapter; plan arms: fl
-# mode ref: ref2va + the LightX2V ref2v 4-step adapter; plan arms: anc, a5, a8 (a5, a8: + t1707/in/ref-a5.wav, ref-a8.wav)
+# mode ref: ref2va + the LightX2V ref2v 4-step adapter; plan arms: anc, a5, a65, a8 (+ ref-a5.wav, ref-a65.wav, ref-a8.wav)
+# T1707_SERVE=1 (serving's rung every 2048 rows on top of the tree's ladder) and T1717_WARM=<rung>:<arm>,... (those rungs
+#   bound through the tree's warmup(rungs=...)) pass from the caller to the driver.
 # plan: comma list of [w]<arm>-s<seed>; a leading w marks an untimed warm-up clip. A job runs its whole plan in order.
 # build: a missing transformer leaf is converted and written to the DiT cache by the resumable writer; that job
 #   renders nothing and ends with 7; send it again (while a build line shows progress) until the plan runs.
@@ -82,17 +84,21 @@ fl) AD=minimax_h3_fl2v_turbo_4step_v1.3_768p_bf16; TR=transformer ;;
 ref) AD=minimax_h3_ref2v_turbo_4step_v1.0_768p_bf16; TR=transformer_ref ;;
 *) echo "mode: fl or ref"; exit 2 ;;
 esac
-case $PLAN in ''|,*|*,|*,,*|*[!a-z0-9,-]*) echo "plan: tokens [w](fl|anc|a5|a8)-s<seed>, joined by commas"; exit 2 ;; esac
-A5=${T1707_A5:-$Q/in/ref-a5.wav}; A8=${T1707_A8:-$Q/in/ref-a8.wav}
+case $PLAN in ''|,*|*,|*,,*|*[!a-z0-9,-]*) echo "plan: tokens [w](fl|anc|a5|a65|a8)-s<seed>, joined by commas"; exit 2 ;; esac
+A5=${T1707_A5:-$Q/in/ref-a5.wav}; A8=${T1707_A8:-$Q/in/ref-a8.wav}; A65=${T1707_A65:-$Q/in/ref-a65.wav}
+SERVE=${T1707_SERVE:-0}; WARMR=${T1717_WARM:-}
+case $SERVE in 0|1) ;; *) echo "T1707_SERVE: 0 or 1"; exit 2 ;; esac
+case $WARMR in *[!a-z0-9:,]*) echo "T1717_WARM: <rung>:<arm>,..."; exit 2 ;; esac
 FIRST=${T1707_FIRST:-$Q/in/t1663/first.jpg}; LASTP=${T1707_LAST:-$Q/in/t1663/last.jpg}; PROMPT=${T1707_PROMPT:-$Q/in/t1663/prompt.txt}
 NEED=("$FIRST" "$LASTP" "$PROMPT")
 for k in ${PLAN//,/ }; do  # the driver checks the plan again; here so that a bad plan opens nothing at all
-  [[ $k =~ ^w?(fl|anc|a5|a8)-s[0-9]{1,6}$ ]] || { echo "plan token '$k': [w](fl|anc|a5|a8)-s<seed>"; exit 2; }
+  [[ $k =~ ^w?(fl|anc|a5|a65|a8)-s[0-9]{1,6}$ ]] || { echo "plan token '$k': [w](fl|anc|a5|a65|a8)-s<seed>"; exit 2; }
   case $KIND:${BASH_REMATCH[1]} in
   fl:fl|ref:anc) ;;
   ref:a5) NEED+=("$A5") ;;
   ref:a8) NEED+=("$A8") ;;
-  *) echo "plan token '$k': arm ${BASH_REMATCH[1]} does not fit mode $KIND (fl: fl; ref: anc, a5, a8)"; exit 2 ;;
+  ref:a65) NEED+=("$A65") ;;
+  *) echo "plan token '$k': arm ${BASH_REMATCH[1]} does not fit mode $KIND (fl: fl; ref: anc, a5, a65, a8)"; exit 2 ;;
   esac
 done
 BUILD=0; EAGER=0
@@ -147,7 +153,7 @@ rm -f $OUT/stopped $OUT/done
 RUN=(MINIMAX_H3_MODEL_PATH=$T/models/minimax-h3 LTX_TRACED=1 MINIMAX_H3_WARMUP_SKIP_DECODE_WARM=1
   T1707_ROOT=$T T1707_OUT=$OUT T1707_DEADLINE=$DL T1707_LABEL=$LABEL T1707_MODE=$KIND T1707_PLAN=$PLAN
   T1707_BUILD=$BUILD T1707_AUDIO_EAGER=$EAGER T1707_STOP=$J/stop T1707_JOB=$JOB T1707_SHA=$(cat $W/COMMIT)
-  T1707_FIRST=$FIRST T1707_LAST=$LASTP T1707_PROMPT=$PROMPT T1707_A5=$A5 T1707_A8=$A8 T1707_A65=$Q/in/ref-a65.wav
+  T1707_FIRST=$FIRST T1707_LAST=$LASTP T1707_PROMPT=$PROMPT T1707_A5=$A5 T1707_A8=$A8 T1707_A65=$A65 T1707_SERVE=$SERVE T1717_WARM=$WARMR
   T1707_ADAPTERS=$T/models/lightx2v-h3-turbo)
 job_say "start $JOB: mode $KIND, label $LABEL, plan $PLAN, build $BUILD, eager $EAGER, $left s to the deadline, tree $(cat $W/COMMIT) (${W##*/}), ${B##*/}, load $(cut -d' ' -f1 /proc/loadavg), log ${LOG#$T/}"
 STOPF=$J/stop; rm -f $STOPF; echo $$ > $Q/jobs/$JOB.pid

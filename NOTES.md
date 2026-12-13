@@ -482,3 +482,27 @@ Exact next step (f201 route, nothing of it written yet at 19:05 PST):
 6. ROWS-1717.md (job 624 rows with the caveat), rows-pb1.md (the two ErosMax lines), result.json waiting on the chain.
 After the pair passes on 347da6f53d63: `ttp push` from `/home/smarton/fasth3/data/t1717/land`, landed note, note to
 sulphur, the serve line, `ttp obligation receipt o671`.
+
+## Run 6755, 19:05-19:12 PST 12-12 (state save after the 4th compaction)
+
+Done since 19:05 PST:
+- f201 route staged for the pair on the land head 347da6f53d63: `stage1717f.sh` ran, `/home/smarton/fasth3/data/t1717/c3f/STAGED`
+  exists; on f201 `/home/smarton/fasth3-f201/t1717/tree-2e1ce1686eb7` and `tree-347da6f53d63` (pipeline sha256 prefixes
+  230bd6c265f196b8 and 9f36189b93255677), `job1717.sh`, `job1717f.sh`, `in/ref-a65.wav`. Change ledger entry 9754 on f201
+  (undo: `ssh f201 rm -rf /home/smarton/fasth3-f201/t1717`).
+- `chain1717f.sh` (f201 chain, not launched) and `probe1717f.sh` written in `/home/smarton/fasth3/data/t1717/job/`, copies here.
+- `job1717.sh` admits arm a65 and passes T1707_SERVE and T1717_WARM; `job1717f.sh` runs before 2e1ce1686eb7 and after 347da6f53d63
+  with serving's ladder and the warm rungs.
+- Chain c4 (blx04, arms before:2e1ce1686eb7 after:347da6f53d63) runs detached from run 6755: log
+  `tt-project/state/runs/6755/chain1717c4.log`, state `/home/smarton/fasth3/data/t1717/chain-c4.state`. Refused each minute
+  (another owner's job waits in blx04's queue), no job id at 19:11 PST.
+
+Update of 19:08 PST (binding): the pair goes to whichever of blx04 and f201 opens first, never to both; the job itself checks that
+the after arm's tree is the land head and prints its HEAD into the rows; no `ttp push` before that pair passes; hand back waiting
+at light tier while only the chain is pending. On f201: `fasth3-warm-cover f201` before each submit, stay off while
+`/etc/ltx-host/deploying` is present or sulphur's update or export test (about 20:00 PST) holds the box.
+
+Exact next step: (1) add the land-head check to `job1717f.sh` and `run1717c.sh`; (2) make the two routes exclude each other
+(a route submits only while the other chain's state holds no job id); (3) launch the f201 chain detached; (4) hand off waiting.
+After the pair passes: push 347da6f53d63 from `/home/smarton/fasth3/data/t1717/land`, the landed note, the note to sulphur, the
+serve line, `ttp obligation receipt o671`.
