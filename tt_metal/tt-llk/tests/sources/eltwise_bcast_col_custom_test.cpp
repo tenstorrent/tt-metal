@@ -22,12 +22,10 @@ std::uint32_t math_sync_tile_dst_index = 0;
 // measures only the per-tile calls. An isolate run type keeps the measured thread's loop as is and
 // stubs out the other threads.
 //
-// A dest section holds BLOCK_RT_DIM tile rows of ct_dim tiles (num_tiles_in_block = BLOCK_RT_DIM *
-// ct_dim), as SDPA's sub block does: row r reads srcB tile r and writes dest slots from r * ct_dim.
-//
-// COMPENSATED swaps the math pair for LayerNorm Welford's cancellation-resistant subtraction
-// (input - anchor) + (anchor - mean); the unpack is the same. REINIT_PER_BLOCK repeats the unpack
-// and math inits once per dest section inside TILE_LOOP, as production re-inits per block.
+// A dest section holds BLOCK_RT_DIM rows of ct_dim tiles (num_tiles_in_block = BLOCK_RT_DIM *
+// ct_dim): row r reads srcB tile r and writes dest slots from r * ct_dim. COMPENSATED swaps the
+// math pair for LayerNorm Welford's (input - anchor) + (anchor - mean). REINIT_PER_BLOCK repeats
+// the unpack and math inits per dest section inside TILE_LOOP.
 
 #ifdef LLK_TRISC_UNPACK
 

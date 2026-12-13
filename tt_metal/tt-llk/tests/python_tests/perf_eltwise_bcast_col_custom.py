@@ -2,7 +2,6 @@
 # SPDX-License-Identifier: Apache-2.0
 
 import pytest
-from helpers.format_config import DataFormat
 from helpers.llk_params import (
     ALL_MATH_FIDELITIES,
     BroadcastType,
@@ -16,6 +15,7 @@ from test_eltwise_bcast_col_custom import (
     _run_eltwise_bcast_col_custom,
     get_bcast_col_custom_compensated,
     get_bcast_col_custom_ct_dims,
+    get_bcast_col_custom_dest_accs,
     get_bcast_col_custom_num_blocks,
     get_bcast_col_custom_reinit_per_block,
     get_bcast_col_custom_rows_per_section,
@@ -24,15 +24,15 @@ from test_eltwise_bcast_col_custom import (
 
 
 def _perf_dest_accs(formats, compensated):
-    """Narrowed to dest_acc=No for the reuse op, which measures every block shape there; its
-    dest_acc=Yes points (sections of at most 4 tiles, and (4, 4, 1)) and its Float32 rows, which
-    need a 32-bit Dest, are correctness coverage only. The compensated op runs only at
-    dest_acc=Yes, so it is measured there, in Float16_b and Float32."""
-    if compensated:
-        return [DestAccumulation.Yes]
-    if formats.input_format == DataFormat.Float32:
-        return []
-    return [DestAccumulation.No]
+    """The reuse op is measured at dest_acc=No only, where every block shape runs; its
+    dest_acc=Yes points and Float32 rows are correctness coverage. The compensated op is
+    measured at its only width, dest_acc=Yes."""
+    keep = DestAccumulation.Yes if compensated else DestAccumulation.No
+    return [
+        dest_acc
+        for dest_acc in get_bcast_col_custom_dest_accs(formats, compensated)
+        if dest_acc == keep
+    ]
 
 
 @pytest.mark.perf

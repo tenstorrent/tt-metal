@@ -2,7 +2,6 @@
 # SPDX-License-Identifier: Apache-2.0
 
 import logging
-from dataclasses import dataclass
 
 import pytest
 import torch
@@ -12,6 +11,7 @@ from helpers.golden_generators import (
     BroadcastGolden,
     EltwiseBinaryGolden,
     get_golden_generator,
+    truncate_to_tf32,
 )
 from helpers.llk_params import (
     ALL_MATH_FIDELITIES,
@@ -37,7 +37,10 @@ from helpers.stimuli_generator import generate_stimuli
 from helpers.test_config import TestConfig
 from helpers.test_variant_parameters import (
     ACC_TO_DEST,
+    BCAST_COL_COMPENSATED,
+    BCAST_COL_REINIT_PER_BLOCK,
     BROADCAST_TYPE,
+    CT_DIM,
     DEST_SYNC,
     IN_FACE_DIMS,
     INPUT_DIMENSIONS,
@@ -50,12 +53,12 @@ from helpers.test_variant_parameters import (
     NUM_FACES_R_DIM,
     NUM_TILES_IN_BLOCK,
     PERF_RUN_TYPE,
+    PRESERVE_SRC_ZERO_FLAG,
     REUSE_DEST_TYPE,
     TEST_FACE_DIMS,
     TILE_COUNT,
     UNPACK_TRANS_FACES,
     UNPACK_TRANS_WITHIN_FACE,
-    TemplateParameter,
     generate_input_dim,
 )
 from helpers.tile_constants import (
@@ -68,44 +71,6 @@ from helpers.tilize_untilize import tilize_block, untilize_block
 from helpers.utils import passed_test, result_tensor
 
 logger = logging.getLogger(__name__)
-
-
-@dataclass
-class CT_DIM(TemplateParameter):
-    ct_dim: int
-
-    def convert_to_cpp(self) -> str:
-        return f"constexpr std::uint32_t CT_DIM = {self.ct_dim};"
-
-
-@dataclass
-class PRESERVE_SRC_ZERO_FLAG(TemplateParameter):
-    """Math sets the Src zero flag to keep before the custom init, as a preceding copy_init does."""
-
-    bcast_preserve: bool = False
-
-    def convert_to_cpp(self) -> str:
-        return f"constexpr bool PRESERVE_SRC_ZERO_FLAG = {str(self.bcast_preserve).lower()};"
-
-
-@dataclass
-class BCAST_COL_COMPENSATED(TemplateParameter):
-    """Math runs LayerNorm Welford's compensated subtraction instead of the reuse op."""
-
-    bcast_compensated: bool = False
-
-    def convert_to_cpp(self) -> str:
-        return f"constexpr bool COMPENSATED = {str(self.bcast_compensated).lower()};"
-
-
-@dataclass
-class BCAST_COL_REINIT_PER_BLOCK(TemplateParameter):
-    """Unpack and math re-run their inits once per dest section inside TILE_LOOP."""
-
-    bcast_reinit_per_block: bool = False
-
-    def convert_to_cpp(self) -> str:
-        return f"constexpr bool REINIT_PER_BLOCK = {str(self.bcast_reinit_per_block).lower()};"
 
 
 # Tile shape of the srcA operand: 32x32 is a full tile (num_faces=4), 16x32 a "tiny tile" (one
@@ -217,17 +182,11 @@ TF32_DROPPED_BITS = 23 - TF32_MANTISSA_BITS
 TF32_CANCELLATION_STEPS = 16
 
 
-def _truncate_to_tf32(values):
-    """What the Float32 -> Tf32 unpack leaves of each value."""
-    mask = ~((1 << TF32_DROPPED_BITS) - 1)
-    return (values.to(torch.float32).view(torch.int32) & mask).view(torch.float32)
-
-
 def tf32_exact_sub_operands(
     input_dimensions_A, input_dimensions_B, compensated, seed=0
 ):
-    """Float32 SUB operands on the TF32 grid of each row plus random sub-TF32 bits, so the
-    result is bit exact from TF32 sources and a 16-bit source register moves it."""
+    """Float32 SUB operands on each row's TF32 grid plus random sub-TF32 bits: the result is
+    bit exact from TF32 sources, and a 16-bit source register would change it."""
     generator = torch.Generator().manual_seed(seed)
     rows = input_dimensions_A[0]
     one = 1 << TF32_MANTISSA_BITS
@@ -235,10 +194,14 @@ def tf32_exact_sub_operands(
     def randint(low, high, shape):
         return torch.randint(low, high, shape, generator=generator).double()
 
+    def random_sign(shape):
+        return torch.where(
+            torch.rand(shape, generator=generator) < 0.5, -1.0, 1.0
+        ).double()
+
     exponent = randint(-8, 9, (rows, 1))
     step = torch.pow(2.0, exponent - TF32_MANTISSA_BITS)
-    sign = torch.where(torch.rand((rows, 1), generator=generator) < 0.5, -1.0, 1.0)
-    sign = sign.double()
+    sign = random_sign((rows, 1))
 
     src_B = sign * (one + randint(0, one, (rows, input_dimensions_B[1]))) * step
     anchor_k = src_B[:, STAT_ANCHOR_COL : STAT_ANCHOR_COL + 1] / (sign * step) - one
@@ -249,11 +212,8 @@ def tf32_exact_sub_operands(
             (rows, input_dimensions_A[1]),
         )
         src_A = sign * (one + (anchor_k + offset).clamp(0, one - 1)) * step
-        correction_sign = torch.where(
-            torch.rand((rows,), generator=generator) < 0.5, -1.0, 1.0
-        )
         src_B[:, STAT_ANCHOR_MINUS_MEAN_COL] = (
-            correction_sign.double() * randint(one // 4, one, (rows,)) * step[:, 0]
+            random_sign((rows,)) * randint(one // 4, one, (rows,)) * step[:, 0]
         )
     else:
         src_A = sign * (one + randint(0, one, tuple(input_dimensions_A))) * step
@@ -518,30 +478,22 @@ def _run_eltwise_bcast_col_custom(
     src_B_expanded = src_B_2d.repeat(1, input_dimensions_A[1] // input_dimensions_B[1])
     src_B_golden_expanded = src_B_expanded.flatten()
 
-    generate_golden = get_golden_generator(EltwiseBinaryGolden)
-    golden_tensor = generate_golden(
-        mathop, src_A, src_B_golden_expanded, formats.output_format, math_fidelity
-    )
     if compensated or tf32_exact_sub:
-        # srcB's anchor column is what the column broadcast subtracts. For the compensated op
-        # srcB is the split statistic, and the op computes (A - anchor) + (anchor - mean).
-        # Float32 operands are seen as TF32; the golden is exact in float64.
-        seen_A, seen_B = (
-            (_truncate_to_tf32(src_A), _truncate_to_tf32(src_B))
-            if tf32_exact_sub
-            else (src_A, src_B)
-        )
-        stat = seen_B.view(input_dimensions_B).double()
+        # The column broadcast subtracts srcB's anchor column; the compensated op's srcB is the
+        # split statistic and it computes (A - anchor) + (anchor - mean). Exact in float64 on the
+        # TF32 values the unpack leaves.
+        stat = truncate_to_tf32(src_B).view(input_dimensions_B).double()
         golden = (
-            seen_A.view(input_dimensions_A).double()
-            - stat[:, STAT_ANCHOR_COL : STAT_ANCHOR_COL + 1]
+            truncate_to_tf32(src_A).view(input_dimensions_A).double()
+            - stat[:, [STAT_ANCHOR_COL]]
         )
         if compensated:
-            golden = (
-                golden
-                + stat[:, STAT_ANCHOR_MINUS_MEAN_COL : STAT_ANCHOR_MINUS_MEAN_COL + 1]
-            )
+            golden = golden + stat[:, [STAT_ANCHOR_MINUS_MEAN_COL]]
         golden_tensor = golden.flatten().to(format_dict[formats.output_format])
+    else:
+        golden_tensor = get_golden_generator(EltwiseBinaryGolden)(
+            mathop, src_A, src_B_golden_expanded, formats.output_format, math_fidelity
+        )
 
     # The swept (ct_dim, num_blocks, rows_per_section) must give the (num_blocks,
     # num_tiles_in_block = ct_dim * rows_per_section) split the harness derives for this width.

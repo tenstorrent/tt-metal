@@ -2924,3 +2924,41 @@ class GATED_REDUCE_SCALARS(RuntimeParameter):
             "\n".join(f"std::uint32_t {name.upper()};" for name in vars(self)),
             "IIII",
         )
+
+
+@dataclass
+class CT_DIM(TemplateParameter):
+    ct_dim: int
+
+    def convert_to_cpp(self) -> str:
+        return f"constexpr std::uint32_t CT_DIM = {self.ct_dim};"
+
+
+@dataclass
+class PRESERVE_SRC_ZERO_FLAG(TemplateParameter):
+    """Math sets the Src zero flag to keep before the custom init, as a preceding copy_init does."""
+
+    bcast_preserve: bool = False
+
+    def convert_to_cpp(self) -> str:
+        return f"constexpr bool PRESERVE_SRC_ZERO_FLAG = {str(self.bcast_preserve).lower()};"
+
+
+@dataclass
+class BCAST_COL_COMPENSATED(TemplateParameter):
+    """Math runs LayerNorm Welford's compensated subtraction instead of the reuse op."""
+
+    bcast_compensated: bool = False
+
+    def convert_to_cpp(self) -> str:
+        return f"constexpr bool COMPENSATED = {str(self.bcast_compensated).lower()};"
+
+
+@dataclass
+class BCAST_COL_REINIT_PER_BLOCK(TemplateParameter):
+    """Unpack and math re-run their inits once per dest section inside TILE_LOOP."""
+
+    bcast_reinit_per_block: bool = False
+
+    def convert_to_cpp(self) -> str:
+        return f"constexpr bool REINIT_PER_BLOCK = {str(self.bcast_reinit_per_block).lower()};"
