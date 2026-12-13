@@ -73,3 +73,21 @@
   /home/smarton/fasth3/private/fl2v-ref/cells-erosmax/, full ROWS note for erosmax-pictures. When chain1786.rc exists: detach
   `read1786-video` (ttp lock --cpu --timeout 1500 yyz2-d30u08 -- bash tt-project/t1786/read1786.sh video), then the same for video.
   Then PATHS note, CELLS-erosmax.md, result.json (no_push, cells), obligation receipt o856.
+
+## 14:15 PST (run 7057, after the 8th compaction): both cells read, rows sent, hand-off
+
+- Video job t1786-video-1: rc 0, 257 s, over 13:59 PST. Both CPU reads over at 14:00 PST (rc 0, PyAV on the box: pairs as mp4).
+- Scripts added: after1786.sh (waits for the chain, then reads cell video under the cpu lock), post1786.sh (copies
+  pairs and grids to /home/smarton/fasth3/private/fl2v-ref/cells-erosmax/).
+- Look (L3) read by two subagents on the grids (strip and mid), not on the playing pairs.
+- erosmax-pictures: runs; 3024 condition rows; held 0 of 3 = not told apart from the twin (the start and last pictures
+  already show the sheet's characters); R3 inside 6.0, s42 f24 0.38 under twin (spread 0.33); detail under the twin's
+  line at f4 or f8 on 3 of 3 (0.01-0.02 past it); flicker inside; 14.2-14.7 s against 12.9-13.2 s.
+- erosmax-video-ref: runs; 24192 condition rows; held 3 of 3 (ginger cat of the clip; twin draws other tabbies); R3
+  inside 6.0, s42 f24 0.82 under twin (spread 0.54); detail line missed on s42 and s44 by 0.001-0.008; flicker inside;
+  23.4-24.3 s against 12.9-13.2 s (3.11 against 1.87 s a forward + 2.9 s reference encode a job).
+- Sent: ROWS notes for both cells (14:10 PST), PATHS note (14:14 PST). Table: /home/smarton/fasth3/private/fl2v-ref/CELLS-erosmax.md.
+- Not read: VBench, background-stability tool, sound. No tree change (no_push).
+- Left on the box: ledger entry #10012 (tree-b5fe2096ada7 and t1786 under /mnt/raid/smarton/fasth3-d30u08; expires in 3 days).
+- Next step: none for this task; follow-ups named in result.json (a sheet case whose characters are not in the start
+  picture; VBench rows if wanted).
