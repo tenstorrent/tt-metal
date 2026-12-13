@@ -28,8 +28,9 @@ FLASH_PATH_ENV = "MINIMAX_H3_FLASH_PATH"
 # The ladder rungs, by (task, TP, SP) of a Blackhole mesh, where Flash reads the fused-matmul block table with its
 # floor: each was measured there, on first + last clips, to save 0.2 s or more a clip with the picture held.
 # TABLE_FLOOR_FLAG=0 turns them all off.
-# 77824 serves the 10 s first + last request at 1344x768, 113664 the 15 s one.
-FLASH_TABLE_FLOOR_RUNGS = {("t2va", 4, 8): (77824, 113664)}
+# 77824 serves the 10 s first + last request at 1344x768, 113664 the 15 s one. 79872 is the same 10 s request with a
+# prompt too long for 77824, on a ladder that has the rung (a host's, 2048 rows apart): 26 tiles a core, as 77824.
+FLASH_TABLE_FLOOR_RUNGS = {("t2va", 4, 8): (77824, 79872, 113664)}
 # The floor rungs a first + last request does not take, by its canvas in pixels (height, width): it packs to the next
 # rung it has. At 768x1344 the 10 s clip repainted its background under 77824 where 82688 held it; the 15 s
 # clip there keeps 113664. FLOOR_EVERY_CANVAS_FLAG=1 takes this table away.
