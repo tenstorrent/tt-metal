@@ -29,6 +29,11 @@
 #if !defined(LLK2_SDPA_NO_VEC_KEEP) && !defined(LLK2_VEC_KEEP_CONFIGURED)
 #define LLK2_VEC_KEEP_CONFIGURED 1
 #endif
+// Its packs share one base configuration (bf16 from a 16-bit Dest, tiled): keep the packer's configured state in parts
+// (llk_lib/pack.h, opt-in LLK2_PACK_KEEP_BASE). LLK2_SDPA_NO_PACK_KEEP (experiment): configure in full on every pack.
+#if !defined(LLK2_SDPA_NO_PACK_KEEP) && !defined(LLK2_PACK_KEEP_BASE)
+#define LLK2_PACK_KEEP_BASE 1
+#endif
 
 #include <cstdint>
 
