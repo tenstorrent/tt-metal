@@ -28,7 +28,7 @@ By your rule neither arm goes to the serving project for the one-box proof, and 
   seed 44: stock 0.0522, 0.0961; T3 0.0432, 0.0614; T2 0.0413, 0.0596; Console 0.1833, 0.1482
 - Background stability (bar 1.10 x stock, all nine reads valid): T3 holds 8 of 9; library seed 42 reads 1.40 (T2 reads 1.33 there). Text: 0.59, 0.67, 1.40, 0.90, 1.03, 1.06. First+last: 1.05, 0.90, 0.68.
 - First+last brightness (luma lines are read on raw clips; the serving host applies its own start-picture correction for users; Flash: not stated): T3 is within 0.5 grey levels of stock at frame 120. Holds. Against the start picture stock and T3 both dim 3.0-4.0 grey levels by frame 120.
-- VBench: VBT3LINE
+- VBench: on CPU (the nine T3 clips) inside on 3 of 8: text subject and imaging; first+last imaging. Outside on 5, lowest T3 clip against stock's lowest: text background consistency 0.9681 against 0.9849 (4 of 6 clips inside, 5 with the scorer's spread of 0.0008); text motion smoothness 0.9955 against 0.9971 (5 of 6 clips inside); first+last subject consistency 0.9727 against 0.9734 (1 of 3 clips inside, 2 with the scorer's spread of 0.0005); first+last background consistency 0.9817 against 0.9828 (2 of 3 clips inside); first+last motion smoothness 0.9946 against 0.9947 (2 of 3 clips inside, 3 with the scorer's spread of 0.0003). T3's misses are then the flicker line on 3 of 9 clips, the background on 1 of 9 and these VBench lines.
 - Frames 8, 60, 120, 180, 240 on 9 of 9 sheets: whole and sharp, no artifact. On text the T3 clip is another take of the same scene (the layout differs from stock's, from the same noise); on first+last it is near-identical to stock.
 
 4. The figure that does not lean on Console: T2 against HyperFlow 8 as served (same two still windows, crf 23)

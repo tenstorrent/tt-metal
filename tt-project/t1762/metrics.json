@@ -98,5 +98,6 @@
  "t2_under_hyperflow8_windows": "6 of 6",
  "t3_under_hyperflow8_windows": "5 of 6",
  "arm_to_serving": "neither",
- "t3_job": "t1762dg1-185436, 476 s on the device, 29 clips"
+ "t3_job": "t1762dg1-185436, 476 s on the device, 29 clips",
+ "t3_vbench_cpu_lines_inside": "3 of 8"
 }

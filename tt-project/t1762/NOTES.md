@@ -395,3 +395,10 @@ metrics.json, followups.json, then `result1762.py <run dir> done`.
   another shape; then a model run finishes by hand (the same steps, then `result1762.py <run dir> done`).
 - Tested at 11:53 PST on T2's CPU lines relabelled T3 (the line builder) and on today's rows (refused: not yet).
 - Still in force: no further arm, no new device job, nothing to the serving project, no key code; clean1762.sh not run.
+
+## Last step (final1762.py), 11:55 PST 12-13
+
+- The CPU scoring of T3's nine clips ended (rc 0); rows rebuilt.
+- T3 VBench: on CPU (the nine T3 clips) inside on 3 of 8: text subject and imaging; first+last imaging. Outside on 5, lowest T3 clip against stock's lowest: text background consistency 0.9681 against 0.9849 (4 of 6 clips inside, 5 with the scorer's spread of 0.0008); text motion smoothness 0.9955 against 0.9971 (5 of 6 clips inside); first+last subject consistency 0.9727 against 0.9734 (1 of 3 clips inside, 2 with the scorer's spread of 0.0005); first+last background consistency 0.9817 against 0.9828 (2 of 3 clips inside); first+last motion smoothness 0.9946 against 0.9947 (2 of 3 clips inside, 3 with the scorer's spread of 0.0003). T3's misses are then the flicker line on 3 of 9 clips, the background on 1 of 9 and these VBench lines.
+- Line written into message.txt and summary.txt; note `ROWS flash T3 VBench:` with T2's three background misses; receipts of o749 and o825; done hand-off. Nothing is left for this task.
+- The clips, hash lists, inputs and driver stay in place for the key task's proof (clean1762.sh not run).
