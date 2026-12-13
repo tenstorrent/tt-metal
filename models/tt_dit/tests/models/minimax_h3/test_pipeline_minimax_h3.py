@@ -292,6 +292,14 @@ def test_quad_preset_bucket_ladder_is_aligned(task):
     validate_bucket_ladder(_PRESETS_BH[(4, 32)]["bucket_ladder"][task], 32 * ttnn.TILE_SIZE)
 
 
+def test_blackhole_presets_time_shard_the_reference_soundtrack_encoder():
+    """Unsharded, each chip of a Galaxy encodes the whole 604-hop soundtrack: about 0.7 s for a new one."""
+    assert _PRESETS_BH[(4, 8)]["audio_t_shard"] and _PRESETS_BH[(4, 32)]["audio_t_shard"]
+    # The decoder's shard is its own setting, and the 4x8 preset leaves it at the default.
+    assert "audio_t_factor" not in _PRESETS_BH[(4, 8)]
+    assert not _PRESETS_WH[(4, 8)].get("audio_t_shard", False)
+
+
 def test_presets_never_trace_a_dynamic_length():
     for presets in (_PRESETS_BH, _PRESETS_WH):
         for shape, preset in presets.items():
