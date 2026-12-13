@@ -929,7 +929,7 @@ PERF_TEST_SCHEMAS = {
         "test_name_aliases": {"perf_pack_rows_to_addr": "perf_pack_rows_to_addr"},
     },
     "perf_sdpa_bcast_col_srca_srcb_reuse": {
-        "version": 1,
+        "version": 2,
         "columns": [
             "dest_acc",
             "formats.input_A",
@@ -942,12 +942,18 @@ PERF_TEST_SCHEMAS = {
             "loop_factor",
             "marker",
             "math_fidelity",
+            "mathop",
             "num_faces",
             "num_faces_A",
             "num_faces_B",
+            "sdpa_bcast_num_tiles",
             "tile_cnt",
             "unpack_to_dest",
         ],
+        "column_defaults": {
+            "mathop": "MathOperation.Elwmul",
+            "sdpa_bcast_num_tiles": 1,
+        },
         "aliases": {},
         "test_name_aliases": {
             "perf_sdpa_bcast_col_srca_srcb_reuse": "perf_sdpa_bcast_col_srca_srcb_reuse"
@@ -1223,7 +1229,7 @@ PERF_TEST_SCHEMAS = {
         "test_name_aliases": {"perf_rope": "perf_rope"},
     },
     "perf_sdpa_bcast_col_srcb_reuse": {
-        "version": 1,
+        "version": 2,
         "columns": [
             "dest_acc",
             "formats.input_A",
@@ -1243,10 +1249,12 @@ PERF_TEST_SCHEMAS = {
             "num_faces",
             "num_faces_A",
             "num_faces_B",
+            "sdpa_bcast_dense",
             "sdpa_bcast_num_tiles",
             "tile_cnt",
             "unpack_to_dest",
         ],
+        "column_defaults": {"sdpa_bcast_dense": False},
         "aliases": {},
         "test_name_aliases": {
             "perf_sdpa_bcast_col_srcb_reuse": "perf_sdpa_bcast_col_srcb_reuse"
