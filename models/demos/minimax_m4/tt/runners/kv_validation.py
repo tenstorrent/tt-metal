@@ -30,7 +30,9 @@ INDEX_ENTRY_TOKENS = 128
 
 
 def golden_dir(trace_dir, seed: int, quant: str) -> Path:
-    return Path(trace_dir) / GOLDEN_FMT.format(seed=seed, quant=quant)
+    """M4_SYNTHETIC_DISTINCT_EXPERTS=N adds a _dN suffix: the goldens of the N-distinct-expert weights."""
+    n = int(os.environ.get("M4_SYNTHETIC_DISTINCT_EXPERTS", "0"))
+    return Path(trace_dir) / (GOLDEN_FMT.format(seed=seed, quant=quant) + (f"_d{n}" if n else ""))
 
 
 def generate(trace_dir: str, num_layers: int, n_tokens: int, seed: int, quant: str) -> Path:
@@ -43,17 +45,33 @@ def generate(trace_dir: str, num_layers: int, n_tokens: int, seed: int, quant: s
     tokens = torch.tensor(meta["token_ids"][:n_tokens], dtype=torch.long)
     assert len(tokens) == n_tokens, f"trace has {len(tokens)} tokens < {n_tokens}"
     cfg = M4Config.load()
-    w = BankedSyntheticM4Weights(cfg, seed=seed, layers=list(range(num_layers)), quant=None if quant == "none" else quant)
+    w = BankedSyntheticM4Weights(
+        cfg, seed=seed, layers=list(range(num_layers)), quant=None if quant == "none" else quant
+    )
     m = M4Reference(cfg, w)
     _, outs = m.forward_layers(m.embed(tokens), range(num_layers))
     lp, ip = latent_perm(cfg.head_dim, cfg.rotary_dim), index_perm(cfg.idx_dim, cfg.idx_rotary_dim)
     out = golden_dir(trace_dir, seed, quant)
     out.mkdir(exist_ok=True)
     for l, o in outs.items():
-        torch.save({"latent": o.kv_rows[:, lp].contiguous().bfloat16(), "index_k": o.index_keys[:, ip].contiguous().bfloat16()},
-                   out / f"L{l}.pt")
-    (out / "meta.json").write_text(json.dumps({"num_layers": num_layers, "tokens": n_tokens, "seed": seed,
-                                               "quant": quant, "order": "device (latent_perm / index_perm)"}))
+        torch.save(
+            {
+                "latent": o.kv_rows[:, lp].contiguous().bfloat16(),
+                "index_k": o.index_keys[:, ip].contiguous().bfloat16(),
+            },
+            out / f"L{l}.pt",
+        )
+    (out / "meta.json").write_text(
+        json.dumps(
+            {
+                "num_layers": num_layers,
+                "tokens": n_tokens,
+                "seed": seed,
+                "quant": quant,
+                "order": "device (latent_perm / index_perm)",
+            }
+        )
+    )
     logger.info(f"[m4 golden] {num_layers} layers x {n_tokens} tokens -> {out}")
     return out
 
@@ -76,6 +94,7 @@ def read_slot_kv_and_check_pcc(table, device_map, slot_id: int, real_len: int, t
     n = min(real_len, meta["tokens"])
     n -= n % INDEX_ENTRY_TOKENS
     assert n > 0, f"slot {slot_id}: real_len {real_len} shorter than one index_k entry"
+
     def dec_lat(raw):
         fp8 = len(raw) == LATENT_ENTRY_TOKENS * 256  # 4096 B fp8 entry, 8192 B bf16
         x = torch.frombuffer(bytearray(bytes(raw)), dtype=torch.uint8)
@@ -84,7 +103,12 @@ def read_slot_kv_and_check_pcc(table, device_map, slot_id: int, real_len: int, t
         return torch.where(x.abs() < 2**-6, torch.zeros_like(x), x) if fp8 else x
 
     mins = {"latent": 1.0, "index_k": 1.0}
-    for l in range(meta["num_layers"]):
+    # M4_KV_CHECK_LAYERS="a-b": only golden layers a..b (multi-host: a process reads only its own host's chips).
+    lo, hi = 0, meta["num_layers"] - 1
+    if os.environ.get("M4_KV_CHECK_LAYERS"):
+        lo, hi = (int(x) for x in os.environ["M4_KV_CHECK_LAYERS"].split("-"))
+        hi = min(hi, meta["num_layers"] - 1)
+    for l in range(lo, hi + 1):
         g = torch.load(gdir / f"L{l}.pt")
         raws = prod._read_chunks(table, device_map, 0, l, slot_id, range(0, n, LATENT_ENTRY_TOKENS))
         lat = torch.cat([dec_lat(r) for r in raws])
@@ -92,8 +116,10 @@ def read_slot_kv_and_check_pcc(table, device_map, slot_id: int, real_len: int, t
         keys = torch.cat([prod._decode_bfp8_chunk(bytes(r), 128) for r in raws])
         pl, rl = _pcc(g["latent"][:n], lat)
         pk, rk = _pcc(g["index_k"][: n // 4], keys)
-        logger.info(f"[m4 kv check] slot {slot_id} L{l} (n={n}): latent PCC {pl:.6f} rel_L2 {rl:.4f} | "
-                    f"index_k PCC {pk:.6f} rel_L2 {rk:.4f}")
+        logger.info(
+            f"[m4 kv check] slot {slot_id} L{l} (n={n}): latent PCC {pl:.6f} rel_L2 {rl:.4f} | "
+            f"index_k PCC {pk:.6f} rel_L2 {rk:.4f}"
+        )
         mins["latent"], mins["index_k"] = min(mins["latent"], pl), min(mins["index_k"], pk)
     return mins
 
@@ -114,7 +140,6 @@ def dump_slot_kv(table_path: str, device_map_path: str, slot_id: int, n_tokens: 
     rotary_permutation(128, 64)). Device-less (UMD DRAM reads); safe while the runner serves. For P/D gate (b):
     compare decode's imported rows against these (exact after FTZ expected; the migration is a byte copy)."""
     import ttnn
-
     from models.demos.common.prefill.runners import prefill_producer as prod
 
     table = ttnn.experimental.disaggregation.import_from_protobuf_file(table_path)
@@ -123,20 +148,29 @@ def dump_slot_kv(table_path: str, device_map_path: str, slot_id: int, n_tokens: 
     res = {"meta": {"slot": slot_id, "tokens": n_tokens, "table": table_path, "order": "device"}}
     for l in layers:
         raws = prod._read_chunks(table, dmap, 0, l, slot_id, range(0, n_tokens, LATENT_ENTRY_TOKENS))
-        lat_raw = torch.cat([torch.frombuffer(bytearray(bytes(r)), dtype=torch.uint8).reshape(LATENT_ENTRY_TOKENS, -1)
-                             for r in raws])[:n_tokens]
+        lat_raw = torch.cat(
+            [torch.frombuffer(bytearray(bytes(r)), dtype=torch.uint8).reshape(LATENT_ENTRY_TOKENS, -1) for r in raws]
+        )[:n_tokens]
         fp8 = lat_raw.shape[1] == 256
         lat = lat_raw.view(torch.float8_e4m3fn if fp8 else torch.bfloat16).float()
         if fp8:
             lat = torch.where(lat.abs() < 2**-6, torch.zeros_like(lat), lat)
         entry = {"latent_raw": lat_raw.clone(), "latent": lat}
         if table.num_configs() > 1 and n_idx:
-            raws = prod._read_chunks(table, dmap, 1, l, slot_id, range(0, -(-n_tokens // INDEX_ENTRY_TOKENS) * INDEX_ENTRY_TOKENS,
-                                                                     INDEX_ENTRY_TOKENS))
+            raws = prod._read_chunks(
+                table,
+                dmap,
+                1,
+                l,
+                slot_id,
+                range(0, -(-n_tokens // INDEX_ENTRY_TOKENS) * INDEX_ENTRY_TOKENS, INDEX_ENTRY_TOKENS),
+            )
             entry["index_k"] = torch.cat([prod._decode_bfp8_chunk(bytes(r), 128) for r in raws])[:n_idx]
         res[f"L{l}"] = entry
-        logger.info(f"[m4 kv dump] slot {slot_id} L{l}: latent {tuple(lat.shape)} ({'fp8' if fp8 else 'bf16'}), "
-                    f"index_k {tuple(entry['index_k'].shape) if 'index_k' in entry else None}")
+        logger.info(
+            f"[m4 kv dump] slot {slot_id} L{l}: latent {tuple(lat.shape)} ({'fp8' if fp8 else 'bf16'}), "
+            f"index_k {tuple(entry['index_k'].shape) if 'index_k' in entry else None}"
+        )
     torch.save(res, out)
     logger.info(f"[m4 kv dump] -> {out}")
     return out
@@ -151,11 +185,12 @@ if __name__ == "__main__":
     ap.add_argument("--quant", default="bf4")
     ap.add_argument("--dump", metavar="OUT.pt", help="dump slot --slot's KV [0, --tokens) for layers 0..--layers-1")
     ap.add_argument("--slot", type=int, default=0)
+    ap.add_argument("--first-layer", type=int, default=0, help="--dump layers --first-layer .. --layers-1")
     ap.add_argument("--table", default=os.environ.get("PREFILL_MIGRATION_TABLE_PATH"))
     ap.add_argument("--device-map", default=os.environ.get("PREFILL_MIGRATION_DEVICE_MAP_PATH"))
     a = ap.parse_args()
     if a.dump:
-        dump_slot_kv(a.table, a.device_map, a.slot, a.tokens, range(a.layers), a.dump)
+        dump_slot_kv(a.table, a.device_map, a.slot, a.tokens, range(a.first_layer, a.layers), a.dump)
     else:
         assert a.trace_dir, "--trace-dir is required to generate goldens"
         generate(a.trace_dir, a.layers, a.tokens, a.seed, a.quant)
