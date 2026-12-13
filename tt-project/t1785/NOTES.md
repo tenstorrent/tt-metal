@@ -62,3 +62,21 @@ Obligation o856: `ttp obligation progress o856 "<evidence>"`, receipt once rows 
   obligation o856 receipt. If the box read of lx timed out: `ttp detach read-lx --idle-ok ... -- env READ_TIMEOUT=2400
   bash tt-project/t1785/post1785.sh lx read`, then run the table again (the box rows replace the mp4 R3).
 - Owed: ledger entry for `/mnt/raid/smarton/fasth3-t1785` on yyz2-c31u02 (made at 13:55 PST).
+
+## 14:10 PST (run 7056, after the 9th compaction): both cells read, table and pairs delivered
+- Done: both jobs (lx-1 rc 0, 304 s; hf-1 rc 0, 356 s), both `ROWS ref cells base:` notes (14:00 PST, R3 on the mp4), the
+  raw-frame R3 note and the `PATHS ref cells base:` note (14:08 PST).
+- Box read rows arrived: `$D/read/pic-{lx-vid,hf-va}-{ref,fl}.jsonl`, 3 rows each, R3 on `raw/<name>/frames.yuv`
+  (243 frames each). `table1785.py lx|hf` rerun on them: tables say "R3 is read on: ... the raw frames". At most 0.4 grey
+  levels off the mp4 read; no verdict line changed. `CELLS-base.md` rebuilt with these tables.
+- lightx2v-video-ref: runs 3 of 3; clip's voice held 0 of 3 (0.137/0.194/0.122, line 0.68); R3 f8/f24/f120
+  s42 -0.6/-3.2/-46.0; s43 -11.0/-54.4/-64.6; s44 -9.0/-10.6/-9.7 (twin within 0.7); last frame 33.1/33.5/33.1 dB
+  (twin 36.1/36.2/36.2); flicker 3.11 (twin 0.985); seconds 21.55 against 12.00 (+9.55 s).
+- hyperflow-voice: runs 3 of 3; voice held 3 of 3 (0.749/0.682/0.690); R3 s42 -1.7/-3.4/-2.7; s43 -2.0/-3.5/-2.7;
+  s44 -2.3/-4.1/-3.6 (twin +0.7 to -0.9): inside 6.0, 2-4 levels under the twin; last frame 32.9/32.9/33.1 dB
+  (twin 35.7/35.7/35.8); flicker 0.824 (twin 1.187); seconds 23.22 against 22.54 (+0.67 s).
+- Sheet step fix: read1785.py's `sheet()` skips stills with a non-numeric frame suffix (`<name>-flast.jpg` broke the
+  sort; post-lx and read-hf ended rc 1 only there). The sheets in the pairs folder are the CPU-host ones.
+- Order o868 (message 5454): another task's code change; nothing changed here for it.
+- Left: nothing of the spec. Ledger #10008 (yyz2-d30u08 staged files) and #10015 (yyz2-c31u02
+  /mnt/raid/smarton/fasth3-t1785) expire 2026-12-20. No job of this task is running.

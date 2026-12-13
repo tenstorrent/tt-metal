@@ -121,7 +121,7 @@ def sheet(title, first, last, ref, twin, cell, dst):
         rows[0] += [(f"reference clip {p.stem.split('-')[-1]}", p) for p in sorted(Path(ref).glob("ref-*.jpg"))[:2]]
     for s in seeds:
         for name, d in (("twin (first + last only)", twin), ("cell (with the reference)", cell)):
-            fs = sorted(d.glob(f"*-s{s}-f*.jpg"), key=lambda p: int(p.stem.split("-f")[-1]))
+            fs = sorted((p for p in d.glob(f"*-s{s}-f*.jpg") if p.stem.split("-f")[-1].isdigit()), key=lambda p: int(p.stem.split("-f")[-1]))
             rows.append([(f"{name} seed {s} frame {p.stem.split('-f')[-1]}", p) for p in fs if int(p.stem.split("-f")[-1]) in SHEETF])
     img = Image.new("RGB", (4 * tw, lab + len(rows) * (th + lab)), "white")
     dr = ImageDraw.Draw(img)
