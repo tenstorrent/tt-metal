@@ -79,3 +79,19 @@ then the drivers, then the ErosMax job under `ttp lock yyz2-d30u08`.
   commit, `ttp occupancy yyz2-d30u08 --step test`, launch
   `ttp detach chain1789 --idle-ok "waits on the yyz2-d30u08 lock" -- bash tt-project/t1789/send1789.sh chain em-fl lx-fl hf-fl lx-st`,
   `ttp obligation progress o877 ...`; while it runs: read1789.py / read1789.sh / rows1789.py (from t1786's).
+
+## 15:10 PST: state at the 7th compaction
+- Done since 15:06: send1789.sh + selftest1789.py/.sh written and committed (9d6c85bbdae5); the CPU self-test of the
+  noise hook passed on the box for arms fl and st; ledger entry #10042 (folder t1789 on the box); inputs copied to
+  /home/smarton/fasth3/data/ref-cells-base/in-novel/ too.
+- Chain launched 15:07 PST: `ttp detach chain1789` (pid 2770145), tags em-fl, lx-fl, hf-fl, lx-st in that order.
+  Log: tt-project/state/runs/7073/chain1789.log; rc: tt-project/state/runs/7073/chain1789.rc.
+  retry_when: /home/smarton/fasth3/tt-metal/tt-project/harness/bin/ttp detach --check /home/smarton/fasth3/tt-metal/tt-project/state/runs/7073/chain1789.rc
+  Job t1789-em-fl-1 started on the box at 15:07:39 PST.
+- o877 progress sent 15:08 PST.
+- Not written yet: read1789.py, read1789.sh, rows1789.py (base: tt-project/t1786/read1786.py, read1786.sh).
+- Next: write the read scripts while the chain runs; per finished tag: run the read under
+  `ttp lock --cpu yyz2-d30u08`, pull out/<tag>/read/, LOOK at the grids (the look decides), send the ROWS note,
+  add the dated sections to CELLS-erosmax.md / CELLS-base.md, copy pairs and strips to private/fl2v-ref/cells-*/.
+- If the chain log shows `T1789 FAILED` in mode ref with an assert of the hook: fix drive1789.py `_draw`, remove
+  out/<tag>/ref/failed on the box, send that tag again.
