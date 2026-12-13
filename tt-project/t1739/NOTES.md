@@ -89,3 +89,21 @@ not rendered: its line A is better than Console's (0.13-0.18 against 0.17-0.18),
 - Console clips at seeds 45-47: console1739.py (copy of t1745/console1745.py, seed list widened), out root
   /home/smarton/fasth3/data/t1739/console; then crf-17 encode as t1745/enc1745.sh, then bgstab.py --pairs (Console as reference).
 - Next step: write and launch those two detached jobs, extend probe1739.sh, hand off waiting if they outlast the run.
+
+### State 03:38 PST 12-13 (run 6917, after the 6th compaction)
+- chain1739 (rows hf, lxt) on yyz2-c21u08: both device blocks done in one job each, both seed-44 twins equal by bytes.
+  It now fetches the lossless frames (about 185-191 MB a clip, the link gives about 280 KiB/s: about 45 min a model),
+  then finish1739.sh (encode, line C, ROWS.txt, MEASURED, VBench list), then chain/DONE.
+- Console LightX2V text clips: seeds 46 and 47 made and encoded (03:26 PST). Seed 45: the service said `completed`
+  after 16.8 s but gave no file; its record is kept in console/try1-ttc-lx-mos-t-s45; sent again 03:33 PST (cons1739b).
+- Flash (stock + the arm 'first forward dense, forwards 2-6 sparse, tau 1.25'): yyz2-d35u02, where task 1736 ran the
+  arm, is held by Quad task 15777's 12 h soak since 02:55 PST (ledger 9894), so nothing was staged or sent there.
+  flash1739.sh and its files (sendfl1739.sh, run1739.sh, job1739.sh, drive_flash1739.py, fetchfl1739.sh) are ready
+  for that box if it frees. Route now tried: yyz2-c21u08 on task 1712's staged tree (2714361fe8e8 is an ancestor of
+  task 1736's a03c58046a92, 4 commits apart: references.py, tests and one dispatch kernel; the H3_SOL_* keys are in
+  2714361fe8e8), stock through the unchanged job1712.sh, the arm through a copy that takes the arm's keys and task
+  1736's all-blocks switch (job1739c.sh, drive1739c.py), both in one lock hold.
+- Next: launch that job once chain1739's lane steps are over and the box lock is free; twin check at seed 44 (stock
+  against task 1712's record 73e4c51f503360d3 / c126f1c4565da800; the arm against task 1736's record
+  cb0e61e184bfb549 / dfd6eda4cbb584de, a difference is reported); then encode, line C against Console per seed
+  (lineC1739.sh), pairs, VBench, the table and the two ROWS notes.
