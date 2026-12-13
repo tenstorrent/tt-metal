@@ -118,6 +118,15 @@ bool sdpa_kv_chains_any_segment() {
     return any;
 }
 
+// K/V residency (A/B comparisons): TT_METAL_SDPA_KV_RESIDENT=0 re-reads K and V for every Q chunk.
+bool sdpa_kv_resident_off() {
+    static const bool off = [] {
+        const char* e = std::getenv("TT_METAL_SDPA_KV_RESIDENT");
+        return e != nullptr && e[0] == '0';
+    }();
+    return off;
+}
+
 // fp32_variant_supported: the fp32 streaming path covers the plain variants (causal or not, with or without a
 // provided mask, padded K, GQA) up to sdpa_fp32_streaming_max_k_chunks() K chunks; attention sinks, sliding windows,
 // chunked prefill and windowed mode keep the legacy kernel with fp32 dest-accumulate.
@@ -1831,6 +1840,20 @@ ProgramDescriptor SDPAOperation::SDPAProgramFactory::create_descriptor(
     // Update mcast_enabled compile-time arg now that chain construction is complete
     reader_compile_time_args[sem_args_offset + 3] = (mcast_chains > 0) ? 1 : 0;
 
+    // K/V residency: with one K chunk per Q chunk, a core's consecutive Q chunks of one head read the same K and V
+    // chunk; the reader reads it once per head segment and compute keeps it (no pop) until the head changes. Plain
+    // non-causal streaming SDPA. A core's K/V chain segment (its first segment: the chain relays K/V per Q chunk) is
+    // left out (compute's runtime arg kv_resident_from). BGE-M3 [8, 16, 512, 64] at q128: 4.65 Q chunks per core
+    // re-read 128 KB of K/V each, 64 MB per call (DRAM bound).
+    const bool kv_resident = use_streaming_compute && !use_causal_kernel && !is_chunked && !is_windowed &&
+                             !has_sliding_window && !use_attention_sink && !use_mla && k_num_chunks == 1 &&
+                             max_global_q_chunks_per_core > 1 && !sdpa_kv_chains_any_segment() &&
+                             !sdpa_kv_resident_off();
+    if (kv_resident) {
+        defines.emplace_back("SDPA_KV_RESIDENT", "1");
+    }
+    log_debug(tt::LogOp, "kv_resident: {}", kv_resident);
+
     // ---- Kernels (deferred until after chain construction for mcast_enabled flag) ----
 
     KernelDescriptor reader_desc;
@@ -1963,7 +1986,9 @@ ProgramDescriptor SDPAOperation::SDPAProgramFactory::create_descriptor(
              chunked_q_chunk_offset,                           // 2: phase_1
              0u,                                               // 3: phase_2 chunked offset (unused, num_phases==1)
              global_q_start,                                   // 4
-             global_q_count});                                 // 5
+             global_q_count,                                   // 5
+             // 6: K/V residency from this Q chunk of the core on (its chain segment, the first, before it)
+             kv_resident && chain.participates ? chain.q_chunk_count : 0u});
     }
 
     desc.kernels.push_back(std::move(reader_desc));
