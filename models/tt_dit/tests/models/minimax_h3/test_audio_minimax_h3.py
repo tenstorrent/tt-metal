@@ -914,6 +914,6 @@ def test_audio_encode_as_the_pipeline_builds_it(mesh_device):
     assert means["unsharded"].shape == means["time_sharded"].shape == expected_shape
     mean_psnr = psnr(means["unsharded"], means["time_sharded"])
     logger.info(f"PERF audio_encode pipeline build: time-sharded mean PSNR vs unsharded {mean_psnr:.1f} dB")
-    assert (
-        mean_psnr >= 40.0
+    assert torch.equal(
+        means["unsharded"], means["time_sharded"]
     ), f"the pipeline's time-sharded encoder diverges from its unsharded build: {mean_psnr:.1f} dB"

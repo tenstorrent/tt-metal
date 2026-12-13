@@ -3558,6 +3558,10 @@ class MiniMaxH3Pipeline(PipelineAPIMixin):
         in its first step, and on a traced denoise it also drops the traces of every other rung. Name every
         rung the host serves in one call, each with its request in `rung_requests`: a rung that is not on the
         ladder, or that has no request there, raises ValueError.
+
+        A reference soundtrack encoder that is kept loaded runs once here on the `ref2va` task. One that is
+        not kept, time-sharded or not, gets no warm-up: the first soundtrack after a load pays its first
+        forward.
         """
         if not (self.bucket_denoise or self.dynamic_length):
             return
