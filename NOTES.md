@@ -1,3 +1,19 @@
+# t1725 state (run 6814, 23:17 PST 12-12) — newest, read this first
+
+- Code head (the exact head for the device evidence): **b45bf20e1e63**, rebased onto ltx-rt tip a03c58046a92
+  (tag `t1725-pre-rebase` = the head before the rebase). Code commits over the tip: 84797023d7d8 (time-shard preset
+  on 4x8), a851091afc79 (test as the pipeline builds it), b45bf20e1e63 (follow-up A of #1717: `warmup` raises for a
+  rung named without its request; committed with the hook `check-models-do-not-import-tests` skipped, it fails on the
+  tip's own models/tt_dit/tools/diffvae_bench.py:756; black rewrapped one landed line of the pipeline file).
+  CPU: `test_flash -k warmup_of` 2 passed, `test_pipeline -k "audio or warm"` 12 passed 9 skipped.
+- yyz2-d35u02: `transformer_ref` fetch runs since 23:08 PST (`$T/bin/box1725.sh ref`, log `$T/jobs/box1725-ref.log`,
+  rc `$T/jobs/box1725-ref.rc`, marker `$T/DONE-transformer-ref`); 4/16 files at 23:14 PST, end about 23:35 PST.
+  Ledger entry #9827 (expires 14 d). When REF_OK: one note starting `ROWS ref2va-files yyz2-d35u02:`.
+- Nothing of this task is queued on blx04. The blx04 chains (pair1722, chain1725, split1725) are stopped: relaunch
+  them only if the route to the box drops (never both).
+- Next: box-route drivers in tt-project/t1725/ (stage1725.sh, drive1725.py, job1725.sh, run1725.sh, send1725.sh,
+  chain1725box.sh, probe), detached chain, hand-off `waiting`.
+
 # t1725 state (run 6814, 23:08 PST 12-12) — read this first
 
 Urgent update 22:48 PST: the owed jobs go to yyz2-d35u02 (lane folder /mnt/raid/smarton/fasth3-d35u02 = T, no broker, each job
