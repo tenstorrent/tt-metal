@@ -72,3 +72,11 @@ Plan:
 5. Verdict by RULE-1777.txt, ROWS note, note to sulphur only if it holds, box cleanup, result.json.
 
 Data: /home/smarton/fasth3/data/stream-2p2/. Task 1771's: /home/smarton/fasth3/data/stream-3p2/.
+
+## State at 11:20 PST (run 7031, after the 6th compaction)
+- calm1777 alive: fetch done 11:17:11 PST, box load1 3.63 and lane lock free at 11:17:14 PST, the timing job
+  (label em-c1777) was sent then (log runs/7031/calm1777.log, calm/chain.log, calm/load-before-submit.txt).
+- fin1777: measure done 11:18:14 PST, score (device backend) started 11:18:14 PST. eq1777, post1777, tail1777 wait on it.
+- Next: when calm1777.rc and tail1777.rc exist: CALM_END rc=0, calm/SAME.txt (CALMSAME_END rc=0), SECONDS-calm.md;
+  verdict1777.py > VERDICT.md; ROWS note (calm line of its own); sulphur note only if it holds; box cleanup
+  (ledger 9979; tree 9974 only if no other tasks/*.env names it); obligation o831 receipt; result.json.
