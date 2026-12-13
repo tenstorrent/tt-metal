@@ -228,3 +228,30 @@ Read this section first. The hand-off of this run is `waiting` on the detached C
 - Order o882 (Flash, message id 5482) is task 1793's: nothing changed here for it.
 - The earlier hand-off text of this run (message, cells, metrics, tried) is in `scratch/result1783.py`'s output;
   the final hand-off of the task carries the follow-up "land the change on the owner's yes".
+
+## Run 7087 (from 15:21 PST 12-13): the full-sound lever, jobs 5 and 6
+
+- Step 1 of the 15:11 PST order is done (note 15:24 PST).
+- Step 2, code: commit 3eac3ce13fc9 `minimax_h3: the refine pass of a request with a reference soundtrack returns its
+  own sound` (`_denoise_refine` returns `(video_rows, sound)`; the sound is the stepped copy when
+  `layout.num_condition_audio_rows`, else the first pass's rows as before). CPU tests: the two test files give
+  183 passed on the head; with the previous head's pipeline file 5 fail (the new test and the 4 changed ones).
+  Caveat for the hand-off: any request with a reference soundtrack and a refine pass now takes the refine pass's
+  sound (no served cell: serving refuses references on the split).
+- Rule block: `/home/smarton/fasth3/data/split-voice/RULE-1783-fullsound.txt` (read-only, 15:36 PST, before any clip
+  of job 5; lines 9-13 and the verdict). `RULE-1783.txt` is untouched.
+- Job plan (at most 2 jobs, about 10 box-minutes):
+  - job 5, label `sv5`: proc `card` (ref2va, card) = man f2r2 (warm-up + seeds 44, 42, 43), man f3r2 (warm-up + 3),
+    woman f2r2 (3, voice B), woman f3r2 (3, voice B); proc `served` (ref2va, v1t) = man f2r2 (warm-up + 3), woman
+    f2r2 (3, voice B). Every clip also saves `<clip>-p1.wav`, the first pass's sound of the same clip (the control).
+  - job 6, label `sv6`: served file, one pass with voice A on the man scene at 6 and 8 Euler forwards
+    (warm-up + 3 each).
+- Still to do before job 5 (nothing staged yet at 15:40 PST): `drive1783.py` (case `wom` in the token regex, the
+  two v1t one-pass 6 / 8 voice entries of RECIPES, the `-p1.wav` capture around `_denoise_refine` and
+  `_decode_audio`), `job1783.sh` tree name -> `tree-3eac3ce13fc9`, `job5.procs`, `job6.procs`, `stage5-1783.sh`
+  (new tree with `--link-dest` against `tree-264031bf5552`; cases.json and frames with the woman scene of
+  `/home/smarton/fasth3/private/voice-ref/set-woman`), `go5-1783.sh`; `ttp machines change add` for the new tree;
+  then `ttp detach ... -- tt-project/t1783/go5-1783.sh`.
+- After the jobs: likeness per seed for both sounds (spk1760.sh on yyz2-c31u02), speech stop, loudness / clipping /
+  noise floor, picture twin check against jobs 3 and 4, seconds with the stage split; notes `ROWS split + voice
+  full-sound: ...` and `FASTEST voice-holding: ...`; chat time about 18:15 PST, at the latest 19:00 PST.
