@@ -65,6 +65,10 @@ cut-1 tree 941156b2a75e, env MINIMAX_H3_DYNAMIC_LENGTH=0 LTX_TRACED=1 MINIMAX_H3
   1. `chain1722` (split job, since 18:31 PST): log /home/smarton/fasth3/data/t1722/chain-split.log, rows -> rows-split-1722.md, marker chain-split.done.
   2. `pair1722` (since 18:50 PST; starts after the split chain's marker): arms base, cut, cut14, one job each (run id pair1, out/pair1/<arm>/),
      log chain-pair.log, rows -> /home/smarton/fasth3/data/t1722/rows-pair-1722.md, rc file tt-project/state/runs/6742/pair1722.rc.
+- Also detached at 18:51 PST: `checks1722` = `ttp checks --target origin/ltx-rt` on head 3c93f4751e4b (code commit 8d33cd20d602); result in
+  tt-project/state/runs/6742/checks1722.{log,rc}. `ttp slop --diff 1b60ae05655f..8d33cd20d602`: adds none of what the scan counts.
+- Wake probe: `bash /home/smarton/fasth3/data/t1722/job/probe1722.sh` (0 once out/pair1/cut/done or chain-pair.done exists, or after 20:50 PST).
+  If it woke on the time bound with no rows: look at the hold, `tt-project/t1597/gate1597.sh check` (f201) and the chain logs; both chains keep retrying.
 - Next (a wake that judges): read rows-split-1722.md (what the 0.68-0.74 s is made of; tshard8 time and row hashes against served) and
   rows-pair-1722.md (per arm: ref_encode:audio, clip minus twin, bytes against job 603 and against base). Then:
   - tshard8 good (encode <= 0.3 s or cut14 a8 within 0.5 s of its twin; rows equal, or picture lines + sound quality hold):
