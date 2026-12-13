@@ -11,6 +11,7 @@ from test_sdpa_bcast_col_srcb_reuse import (
 )
 
 
+# Narrowing vs the functional sweep: cancellation only changes stimuli values, not the measured kernel.
 @pytest.mark.perf
 @blackhole_only
 @parametrize(**SDPA_BCAST_COL_SRCB_REUSE_SWEEP)

@@ -20,6 +20,9 @@
 //         DEST[dst] = DEST[dst] + DEST[dst] * broadcast_col(DEST[isrc])
 //     i.e. an in-place scale-by-(1 + scale). This is exactly why the demo's SFPU side subtracts 1 from the scale it
 //     produces (sdpa.h: "Without -1: bcast = prev * exp + prev  /  With -1: bcast = prev * exp"). Verified on p100a.
+//   - The bullets above describe SDPA_OP == ELWMUL (the output correction). With SDPA_OP == ELWSUB (the softmax
+//     max-subtract) the same [MOVD2A, MOVD2A, op] body runs with acc_to_dest == 0, like the production call, so it
+//     OVERWRITES instead of accumulating: DEST[dst] = DEST[dst] - broadcast_col(DEST[isrc]).
 //   - Both DEST indices are RAW DEST ROW offsets (TT_SETC16 of DEST_TARGET_REG_CFG_MATH_Offset), not tile indices,
 //     so they are 64 apart per 32x32 dest tile.
 //
@@ -132,7 +135,9 @@ void run_kernel(RUNTIME_PARAMETERS params)
     const Operand& buffer_B         = params.buffer_B;
 #endif
     // num_faces 16x16 faces per host tile; each face is one of the op's 8x32 logical tiles (see the banner).
-    const ckernel::TensorShape tensor_shape = ckernel::make_tensor_shape_from_legacy(FACE_R_DIM, num_faces);
+    // constexpr so the unpack init folds the shape the way main's brace-initialized one did; a runtime
+    // make_tensor_shape_from_legacy here left the shape on the stack and cost INIT UNPACK_ISOLATE ~48 cycles.
+    constexpr ckernel::TensorShape tensor_shape = ckernel::tensor_shape_from_num_faces(FACE_R_DIM, num_faces);
 
     {
         START_PERF_MEASURE("INIT")

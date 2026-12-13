@@ -30,17 +30,20 @@
 # num_tiles 1, 2 and the SDPA tail block sizes 4 and 8, with a 16- and a 32-bit DEST. Every op accumulates both MOP
 # passes into dest, giving (A0 op P1) + (A1 op P2). `dense` (tiles 32 DEST rows apart) is swept on MUL with an even
 # num_tiles, the only combination the production tail uses; non-dense num_tiles 8 does not fit a 32-bit DEST half.
+# MUL also runs with `cancellation` stimuli whose two terms cancel, so a kernel on the other DEST width fails the
+# golden (see _cancellation_stimuli in helpers/sdpa_bcast_utils.py).
 #
 # Blackhole-only (@blackhole_only): the primitive headers live under the Blackhole experimental/ tree.
 
 from conftest import blackhole_only
 from helpers.device import BootMode
 from helpers.llk_params import DestAccumulation, MathOperation
-from helpers.param_config import parametrize
+from helpers.param_config import parametrize, runtime
 from helpers.sdpa_bcast_utils import (
     SDPA_BCAST_FORMATS,
     SDPA_BCAST_TILE_COUNTS,
     run_sdpa_bcast_col_srcb_reuse,
+    sdpa_bcast_cancellation_modes,
     sdpa_bcast_dense_modes,
     sdpa_bcast_dest_acc_modes,
 )
@@ -61,6 +64,7 @@ def _run_sdpa_bcast_col_srcb_reuse(
     dense=False,
     dest_acc=DestAccumulation.No,
     boot_mode=BootMode.DEFAULT,
+    cancellation=False,
     *,
     is_perf=False,
     perf_report=None,
@@ -75,6 +79,7 @@ def _run_sdpa_bcast_col_srcb_reuse(
         dense=dense,
         dest_acc=dest_acc,
         boot_mode=boot_mode,
+        cancellation=cancellation,
         is_perf=is_perf,
         perf_report=perf_report,
         run_types=run_types,
@@ -83,17 +88,21 @@ def _run_sdpa_bcast_col_srcb_reuse(
 
 
 @blackhole_only
-@parametrize(**SDPA_BCAST_COL_SRCB_REUSE_SWEEP)
+@parametrize(
+    **SDPA_BCAST_COL_SRCB_REUSE_SWEEP,
+    cancellation=runtime(sdpa_bcast_cancellation_modes),
+)
 def test_sdpa_bcast_col_srcb_reuse(
     formats,
     mathop,
     num_tiles,
     dense,
     dest_acc,
+    cancellation,
     boot_mode=BootMode.DEFAULT,
 ):
     _run_sdpa_bcast_col_srcb_reuse(
-        formats, mathop, num_tiles, dense, dest_acc, boot_mode
+        formats, mathop, num_tiles, dense, dest_acc, boot_mode, cancellation
     )
 
 

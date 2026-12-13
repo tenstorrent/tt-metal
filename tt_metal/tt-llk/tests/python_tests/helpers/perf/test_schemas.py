@@ -950,6 +950,10 @@ PERF_TEST_SCHEMAS = {
             "tile_cnt",
             "unpack_to_dest",
         ],
+        "column_defaults": {
+            "mathop": "MathOperation.Elwmul",
+            "sdpa_bcast_num_tiles": 1,
+        },
         "aliases": {},
         "test_name_aliases": {
             "perf_sdpa_bcast_col_srca_srcb_reuse": "perf_sdpa_bcast_col_srca_srcb_reuse"
@@ -1250,6 +1254,7 @@ PERF_TEST_SCHEMAS = {
             "tile_cnt",
             "unpack_to_dest",
         ],
+        "column_defaults": {"sdpa_bcast_dense": False},
         "aliases": {},
         "test_name_aliases": {
             "perf_sdpa_bcast_col_srcb_reuse": "perf_sdpa_bcast_col_srcb_reuse"

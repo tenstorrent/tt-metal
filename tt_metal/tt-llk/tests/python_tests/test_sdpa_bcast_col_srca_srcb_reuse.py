@@ -23,9 +23,10 @@
 # Geometry: the MOP covers two 8-row groups with dest.incr == 8 and srcb.incr == 0, i.e. 16 CONTIGUOUS dest rows with
 # both halves reusing the same 8 per-row scales. That is the demo's tile -- an 8x32 logical tile packed into one
 # 16x16 DEST face ("Each tile is 8x32, which is the same as a full 16x16 face", sdpa.h:317) with dest rows 0-7
-# holding logical columns 0-15 and rows 8-15 holding columns 16-31. So the test drives a single 16x16 face
-# (num_faces == 1 on the unpack/pack side) and builds the golden directly in that flat DEST-row order; the MATH mop
-# still gets num_faces == 2, the only value its LLK_ASSERT permits, which is where the two 8-row chunks come from.
+# holding logical columns 0-15 and rows 8-15 holding columns 16-31. So the test drives one 16x16 face per logical
+# tile (num_faces == 1 on the unpack/pack side for num_tiles 1, 4-face host tiles for num_tiles 4 and 8, see below)
+# and builds the golden directly in that flat DEST-row order; the MATH mop still gets num_faces == 2, the only value
+# its LLK_ASSERT permits, which is where the two 8-row chunks come from.
 #
 # This test deliberately does NOT share helpers/sdpa_bcast_utils.py with the srcb_reuse pair: same op family, but a
 # different function of the inputs (DEST-to-DEST scale-by-(1+P) vs a two-operand-tile SrcA stream), so there is no
