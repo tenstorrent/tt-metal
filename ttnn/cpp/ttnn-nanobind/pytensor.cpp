@@ -426,7 +426,9 @@ HostBuffer convert_py_tensor_to_host_buffer(const nb::ndarray<nb::array_api>& py
     const auto& contiguous_py_tensor = preprocessed_py_tensor.contiguous_py_tensor;
     // The HostBuffer borrows the contiguous array's memory and pins the Python object; the pin and GIL rules are in
     // py_buffer::borrow_py_buffer, shared with host_tensor_from_bytes.
-    return py_buffer::borrow_py_buffer(contiguous_py_tensor, target_dtype, contiguous_py_tensor.size());
+    // Unaligned data (e.g. a view into a safetensors mmap at an odd offset) is copied: backport of cee80925.
+    return py_buffer::borrow_py_buffer(
+        contiguous_py_tensor, target_dtype, contiguous_py_tensor.size(), /*copy_if_unaligned=*/true);
 }
 
 }  // namespace
