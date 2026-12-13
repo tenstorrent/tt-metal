@@ -100,9 +100,14 @@ def _wide_range_spec(fmt: DataFormat):
     """Return a ``StimuliSpec`` with a wider-than-default range for 32-bit formats.
 
     The exact bounds are arbitrary but chosen to stress-test with a broader
-    range of values than the generator defaults provide.  Non-32-bit formats
-    return ``None`` so the generator falls back to its own defaults.
+    range of values than the generator defaults provide.  UInt16 is pinned to its
+    full range: it rides the Int16 container, so 0x8000 and above are the values a
+    signed path could corrupt.  The default reaches them too, but only because it
+    clamps an int32-sized range to 16 bits.  Other non-32-bit formats return
+    ``None`` so the generator falls back to its own defaults.
     """
+    if fmt == DataFormat.UInt16:
+        return StimuliSpec.uniform(low=0, high=65535)
     if not fmt.is_32_bit():
         return None
     if fmt.is_integer():

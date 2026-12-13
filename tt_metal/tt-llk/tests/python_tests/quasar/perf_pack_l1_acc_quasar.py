@@ -17,13 +17,25 @@ from quasar.test_pack_l1_acc_quasar import (
 )
 from quasar.test_pack_l1_acc_quasar import test_pack_l1_acc_quasar as run_pack_l1_acc
 
+# The largest functional shape (96 tiles today), picked by size so the filter keeps matching if
+# INPUT_DIMENSIONS changes.
+_LARGEST_DIMENSIONS = max(INPUT_DIMENSIONS, key=lambda dims: dims[0] * dims[1])
+
 
 def perf_input_dimensions(dest_acc, l1_acc):
-    """The functional shapes, except the 96-tile [192, 512] with a 32-bit Dest and L1 accumulation
-    off: its PACK_ISOLATE hangs on the perf simulator (three runs; L1_TO_L1 and the other isolates
-    pass), so that perf point is left out until the hang is understood."""
+    """The functional shapes, except the largest one with a 32-bit Dest and L1 accumulation off.
+
+    Its PACK_ISOLATE hung in three of three perf-simulator runs, while its L1_TO_L1 and the other
+    isolates pass. The simulator also hung now and then on points this module does not change, so
+    it is not settled whether this is a simulator artifact or a real PACK_ISOLATE problem.
+    TODO(#69560): restore the point once the hang is explained.
+
+    PERF_RUN_TYPES_QUASAR is one parametrize value (all four run types in one row, so the CSV
+    schema stays homogeneous). Dropping the shape therefore also drops its L1_TO_L1,
+    UNPACK_ISOLATE and MATH_ISOLATE perf rows, not just PACK_ISOLATE. The functional twin still
+    runs the point."""
     if dest_acc == DestAccumulation.Yes and l1_acc == L1Accumulation.No:
-        return [dims for dims in INPUT_DIMENSIONS if dims != [192, 512]]
+        return [dims for dims in INPUT_DIMENSIONS if dims != _LARGEST_DIMENSIONS]
     return INPUT_DIMENSIONS
 
 
