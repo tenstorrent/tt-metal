@@ -67,6 +67,7 @@ for c, s in TEXT:
     print(f"{NAME[c]} s{s} | {b:.4f} | {1.2 * b:.4f} | {'-' if cv is None else f'{cv:.4f}'} | {'-' if a2 is None else f'{a2:.4f}'} | {a3:.4f} ({'-' if a3e is None else f'{a3e:.4f}'}) | {a3 / b:.2f} | {'holds' if ok else 'OVER'} | {'-' if cv is None else 'under' if a3 <= cv else 'OVER'} | {'-' if a2 is None or not b2 else f'{a2 / b2:.2f}'} | {'-' if cv is None or a2 is None else 'under' if a2 <= cv else 'OVER'}")
 
 print("== 3. first+last: flicker in the two fixed windows at crf 23 (sign text | leaves) and brightness against the start picture")
+print("luma lines are read on raw clips; the serving host applies its own start-picture correction for users (Flash: not stated)")
 print("first.py prints two decimals: the finer figures of section 3b decide a ratio near its bar")
 print("seed | stock text | leaves | T2 text | leaves | T3 text | leaves | Console text | leaves | T3 x stock text | leaves | T3 against 1.2 x stock | T3 against Console | T2 against Console | luma f0 and change at 1,2,4,8,12,24,48,120: stock ; T3")
 FLROW = {}

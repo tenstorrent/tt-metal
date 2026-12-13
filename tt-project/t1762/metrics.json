@@ -42,5 +42,61 @@
  "video_decode_s": 1.39,
  "text_padded": 73728,
  "fl_padded": 77824,
- "box": "yyz2-c21u08"
+ "box": "yyz2-c21u08",
+ "t3_text_clip_s": "12.31-12.57",
+ "t3_text_saved_s": "1.36-1.59",
+ "t3_text_over_8_s": "4.31-4.57",
+ "t3_fl_clip_s": "13.45-13.79",
+ "t3_fl_saved_s": "1.08-1.34",
+ "t3_fl_over_8_s": "5.45-5.79",
+ "t3_text_flicker_crf23_x_stock": [
+  1.09,
+  1.23,
+  0.63,
+  1.07,
+  1.07,
+  1.23
+ ],
+ "t3_fl_flicker_crf23_text_leaves": [
+  [
+   0.0418,
+   0.0504
+  ],
+  [
+   0.0437,
+   0.1055
+  ],
+  [
+   0.0432,
+   0.0614
+  ]
+ ],
+ "t3_text_bgstab_ratio_own": [
+  0.592,
+  0.668,
+  1.398,
+  0.898,
+  1.03,
+  1.061
+ ],
+ "t3_fl_bgstab_ratio_own": [
+  1.052,
+  0.899,
+  0.675
+ ],
+ "t3_fl_luma_minus_stock_f120": [
+  0.0,
+  0.5,
+  -0.2
+ ],
+ "t3_flicker_line_1p2x_stock": "6 of 9 clips",
+ "t3_under_console": "9 of 9 clips",
+ "t3_bgstab_holds": "8 of 9",
+ "t2_under_console": "9 of 9 clips",
+ "t2_vbench_cpu_lines_inside": "5 of 8",
+ "t2_bgstab_holds": "6 of 9",
+ "t2_under_hyperflow8_windows": "6 of 6",
+ "t3_under_hyperflow8_windows": "5 of 6",
+ "arm_to_serving": "neither",
+ "t3_job": "t1762dg1-185436, 476 s on the device, 29 clips"
 }
