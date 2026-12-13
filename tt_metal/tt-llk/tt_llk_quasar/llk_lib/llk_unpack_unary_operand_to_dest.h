@@ -139,6 +139,33 @@ inline void _llk_unpack_unary_operand_to_dest_tile_(
 }
 
 /**
+ * @brief Like @ref _llk_unpack_unary_operand_to_dest_tile_, but the last UNPACR_DEST of the tile sets the Dest dvalid
+ *        itself (SetDatValid = 1). Use it for the last tile of a section instead of the tile call followed by
+ *        @ref _llk_unpack_dest_dvalid_section_done_ (SyncHalf only: SyncFull still needs the bank 1 clear there).
+ *
+ * @param buf_desc_id: The buffer descriptor ID passed to @ref _llk_unpack_unary_operand_to_dest_init_
+ * @param l1_tile_idx: Index into the L1 buffer of the tile
+ * @param dst_tile_idx: DEST tile index, relative to the current section base
+ * @param tensor_shape: Tile shape passed to @ref _llk_unpack_unary_operand_to_dest_init_; defaults to 32x32
+ * @note Call @ref _llk_unpack_unary_operand_to_dest_init_ before this function.
+ */
+inline void _llk_unpack_unary_operand_to_dest_tile_set_dvalid_(
+    const std::uint32_t buf_desc_id,
+    const std::uint32_t l1_tile_idx,
+    const std::uint32_t dst_tile_idx,
+    const TensorShape& tensor_shape = DEFAULT_TENSOR_SHAPE)
+{
+    TT_SET_SRC_TILE_FACE_ROW_IDX(p_set_inc_sel::TILE_SEL, p_unpacr::UNP_A, _llk_unpack_to_dest_src_tile_counter_(tensor_shape, l1_tile_idx));
+    TT_SET_DST_TILE_FACE_ROW_IDX(p_set_inc_sel::TILE_SEL, p_unpacr::UNP_A, _llk_unpack_to_dest_dst_tile_counter_(tensor_shape, dst_tile_idx));
+    const std::uint32_t runs = tensor_shape.total_num_faces() == NUM_FACES ? 1 : tensor_shape.total_num_faces();
+    for (std::uint32_t i = 0; i + 1 < runs; i++)
+    {
+        TT_UNPACR_DEST_TILE_INC(tiny_face_stride(tensor_shape) /*Dst_Tile_Idx_Inc*/, 1 /*Src_Tile_Idx_Inc*/, buf_desc_id, 0 /*SetDatValid*/);
+    }
+    TT_UNPACR_DEST_TILE_INC(tiny_face_stride(tensor_shape) /*Dst_Tile_Idx_Inc*/, 1 /*Src_Tile_Idx_Inc*/, buf_desc_id, 1 /*SetDatValid*/);
+}
+
+/**
  * @brief Unpacks num_tiles tiles of a single operand, l1_tile_stride L1 tiles apart, directly into DEST tiles
  *        [dst_tile_idx, dst_tile_idx + num_tiles) of the current section. No synchronization.
  *

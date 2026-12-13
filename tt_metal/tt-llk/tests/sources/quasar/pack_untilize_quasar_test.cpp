@@ -120,9 +120,19 @@ void run_kernel(RUNTIME_PARAMETERS params)
                     // ZEROACC to wipe subsequent tile rows after packing the first one.
                     for (std::uint32_t block_ct = 0; block_ct < BLOCK_CT_DIM; block_ct++)
                     {
+                        if constexpr (PERF_RUN_TYPE == PerfRunType::L1_TO_L1 && dest_sync == DstSync::SyncHalf)
+                        {
+                            if (block_ct == BLOCK_CT_DIM - 1)
+                            {
+                                // The last UNPACR_DEST of the section sets the Dest dvalid itself.
+                                _llk_unpack_unary_operand_to_dest_tile_set_dvalid_(
+                                    ckernel::trisc::BFD_ID_UNP0, block_rt * BLOCK_CT_DIM + block_ct /*l1_tile_idx*/, block_ct /*dst_tile_idx*/, tensor_shape_A);
+                                continue;
+                            }
+                        }
                         _llk_unpack_unary_operand_to_dest_tile_(block_rt * BLOCK_CT_DIM + block_ct /*l1_tile_idx*/, block_ct /*dst_tile_idx*/, tensor_shape_A);
                     }
-                    if constexpr (PERF_RUN_TYPE == PerfRunType::L1_TO_L1)
+                    if constexpr (PERF_RUN_TYPE == PerfRunType::L1_TO_L1 && dest_sync != DstSync::SyncHalf)
                     {
                         _llk_unpack_dest_dvalid_section_done_<dest_sync>();
                     }
