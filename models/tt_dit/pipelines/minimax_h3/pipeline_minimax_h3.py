@@ -200,7 +200,13 @@ from .policy import (
     vae_tile_overlap_32_jobs,
     validate_request,
 )
-from .references import encode_references, prepare_references, reference_condition_shapes, split_condition_blocks
+from .references import (
+    encode_references,
+    pad_waveform_to_max_duration,
+    prepare_references,
+    reference_condition_shapes,
+    split_condition_blocks,
+)
 from .scheduler import MiniMaxH3Scheduler, refine_sigmas, shift_sigmas
 from .vsa_geometry import MiniMaxH3VSAGeometry, build_vsa_geometry, prefix_segments_from_layout, vsa_min_padded_len
 from .weights_minimax_h3 import resolve_weights_dir
@@ -3581,6 +3587,12 @@ class MiniMaxH3Pipeline(PipelineAPIMixin):
         self._log_generation = False
         self._warming = True
         try:
+            if self._audio_encoder_kept:
+                # A kept reference-audio encoder runs once here, at the one padded length every soundtrack is encoded
+                # at and before any capture: else the first soundtrack after a load pays its first forward (2-3 s).
+                with self._audio_ccl_transient():
+                    silence = pad_waveform_to_max_duration(torch.zeros(MINIMAX_H3_AUDIO_CHANNELS, 1))
+                    self._prepare_audio_encoder()(silence[:, None])
             # The ladder walk goes first: it is the only stage that can run out of DRAM (each rung's
             # forced request binds the DiT's buffers and compiles its own decodes on the way), and on a
             # memory-tight mesh an OOM should surface minutes after launch, not after the compile-only
