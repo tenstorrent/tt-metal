@@ -138,7 +138,7 @@ Exact next step (a light wake):
    or hand off done with the CPU rows named as out: the verdict by the rule does not depend on them.
 Nothing of this task runs on yyz2-d30u08; the staged tree there is kept for task 1778 (ledger entry 9974 open).
 
-## State at 11:41 PST (run 7037: the waiting hand-off written again)
+## State at 11:39 PST (run 7037: the waiting hand-off written again)
 
 The hand-off of run 7031 was not taken: its on_pass_cmd wrote no hand-off to $TTP_RESULT. `final1777.py` now does:
 with TTP_RESULT set (the daemon's wait step) it writes the done hand-off there and exits 0, with the CPU sentence in
