@@ -35,3 +35,20 @@
   audio decode seconds = marks `audio:end - audio:start`; middle clip's sound from frames/<name>.audio.npy.
 - Still to do after the job: ttp slop, ponytail lane (opus subagent), ttp checks --target origin/ltx-rt,
   land branch + ttp push --detach, `landed:` note, reply note d6472bbdfa81e048, result.json.
+
+## State at 09:37 PST 2026-12-13 (run 6999, after the 5th compaction)
+- `ttp checks --target origin/ltx-rt` passed on b2495fbb255c (4 checks; log state/runs/6999/checks.log).
+- Device job: sent detached as `t1772-send` (pid 3490550) under the yyz2-c21u08 lane lock (`ttp detach --lock`), queued
+  behind the lane's waiters. yyz2-d35u02 is held by Quad task 15777's soak until about 14:55 PST, yyz2-d30u08 by Quad
+  task 15829: BOX note written. Ledger entry #9963 covers /mnt/raid/smarton/fasth3-c21u08/t1772 (expires in 3 d).
+  - log `tt-project/state/runs/6999/t1772-send.log`, rc `.../t1772-send.rc`;
+    probe: `ttp detach --check /home/smarton/fasth3/tt-metal/tt-project/state/runs/6999/t1772-send.rc`
+  - the script stages (output `/home/smarton/fasth3/data/t1772/jobs/vshape-1.stage`), then starts job1772.sh on the box
+    (tag vshape-1, label t1772lx-served, plan 243, 124, 243 again as `-r2`), then brings back
+    `/home/smarton/fasth3/data/t1772/out/` and `/home/smarton/fasth3/data/t1772/jobs/vshape-1.log`.
+  - rc 0 done; 7 out of time (a re-send is a new process: use a fresh label, `T1772_LABEL=t1772lxb-served`, or the
+    plan 158, 107, 158); 75 not now (send again); 255 not started or staging failed (read vshape-1.stage / .log).
+- Next: read results.jsonl (frames_sha256, audio_sha256 of clip 3 against clip 1; audio:start/audio:end marks per clip;
+  the middle clip's sound from frames/<name>.audio.npy), ROWS note, `ttp slop --diff cbe00d7cae34..HEAD`, ponytail lane
+  (opus subagent), land branch at 4faae95565f6 + `ttp push --detach`, `landed:` note, reply to d6472bbdfa81e048,
+  result.json.
