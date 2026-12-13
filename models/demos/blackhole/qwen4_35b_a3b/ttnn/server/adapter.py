@@ -220,10 +220,11 @@ def _vocab_size() -> int:
 class _Chunked:
     """A prefill under way between two ``prefill_forward`` calls: the lane it holds, its prefix handle, the resumable driver job and the full prompt (from the admission hold).  (A plain class: the host tests load this module without registering it in ``sys.modules``, which ``@dataclass`` needs under ``from __future__ import annotations``.)"""
 
-    __slots__ = ("lane", "tag", "h", "job", "ids")
+    __slots__ = ("lane", "tag", "h", "job", "ids", "nxt")
 
     def __init__(self, lane, tag, h, job, ids):
         self.lane, self.tag, self.h, self.job, self.ids = lane, tag, h, job, ids
+        self.nxt = None  # where the SCHEDULER's next call for this request starts (it can lag the job: a resident hit resumes the job past the scheduler's first cuts)
 
 
 class Qwen4MTPForCausalLM:
@@ -1100,14 +1101,15 @@ class Qwen4MTPForCausalLM:
                 rid, start, end = str(request_ids[i]), starts[i], ends[i]
                 final = nxt is None or int(nxt[i]) < 0
                 ent = self._chunk.get(rid)
-                if ent is not None and start != ent.job.pos:
+                if ent is not None and start != ent.nxt:
                     logger.warning(
-                        "[qwen4] chunked prefill rid=%s: call resumes at %d, the job is at %d: restarted, the old job is dropped", rid, start, ent.job.pos
+                        "[qwen4] chunked prefill rid=%s: call resumes at %d, the scheduler was at %d (the job at %d): restarted, the old job is dropped", rid, start, ent.nxt, ent.job.pos
                     )  # fmt: skip
                     self._chunk_drop(rid)
                     ent = None
                 if ent is None:
                     ent = self._chunk_begin(i, rid, tokens, start, end, slots[i], holds.get(i), final)
+                    ent.nxt = start
                 elif [int(t) for t in tokens[i, start:end]] != list(ent.ids[start:end]):
                     self._chunk_drop(rid)
                     raise ValueError(
@@ -1115,6 +1117,7 @@ class Qwen4MTPForCausalLM:
                     )
                 t1 = time.perf_counter()
                 first[i] = self._chunk_step(ent, rid, end, final)
+                ent.nxt = end
                 logger.info(
                     "[qwen4] chunk call=%d row=%d/%d rid=%s lane=%d [%d, %d) of %d %s %.2f s",
                     self._calls, i + 1, N, rid, ent.lane, start, end, len(ent.ids), "final" if final else "more", time.perf_counter() - t1,

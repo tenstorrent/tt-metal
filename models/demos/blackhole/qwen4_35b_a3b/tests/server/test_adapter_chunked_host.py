@@ -53,6 +53,8 @@ class Job:
     def step(self, until=None):
         if self.closed:
             raise ValueError("closed")
+        if until is not None and until < self.pos:
+            return 0
         if until is not None and until != self.pos and until not in self.boundaries():
             raise ValueError(f"cut at {until} is not a chunk boundary")
         d, pg = self.d, self.d.model.paged
@@ -201,6 +203,25 @@ def test_a_chunk_resumes_at_a_prefix_hit_and_the_hit_equals_cold(monkeypatch):
     adm = admit(a, "h", Q)
     assert adm.hit_tokens == 768
     assert first(chunk_call(a, "h", Q, 768, 1024, 1, False)) == [0]
+    assert first(chunk_call(a, "h", Q, 1024, len(Q), 1, True)) == [cold_first(Q)]
+    a.release_request(1)
+    idle(a, pg)
+
+
+def test_scheduler_cuts_below_the_hit_resume_position_are_noops_and_the_request_completes(monkeypatch):
+    # D-673: the scheduler counted no hit (stage A starts at 0) but the model resumes at 768: the cut [0, 512) is already served, [512, 1024) runs from 768
+    a, model, drv, pg = chunked(monkeypatch)
+    P = prompt(3, 1000)
+    admit(a, "c", P)
+    assert first(chunk_call(a, "c", P, 0, 1000, 0, True)) == [cold_first(P)]
+    a.release_request(0)
+    Q = P[:900] + prompt(30, 700)
+    assert admit(a, "h", Q).hit_tokens == 768
+    ran0 = len(drv.ran)
+    assert (
+        first(chunk_call(a, "h", Q, 0, 512, 1, False)) == [0] and len(drv.ran) == ran0
+    )  # nothing ran, the job was not restarted
+    assert first(chunk_call(a, "h", Q, 512, 1024, 1, False)) == [0] and drv.ran[ran0:] == [(768, 1024)]
     assert first(chunk_call(a, "h", Q, 1024, len(Q), 1, True)) == [cold_first(Q)]
     a.release_request(1)
     idle(a, pg)

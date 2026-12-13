@@ -580,6 +580,8 @@ class PrefillJob:
         """Run the chunks ending at or before ``until``; -> the tokens advanced.  ``until`` must be a plan boundary (or the end)."""
         if self.closed:
             raise ValueError(f"prefill job {self.request_id} is closed")
+        if until is not None and until < self.pos:
+            return 0  # a prefix hit resumed this job past the scheduler's cut (the scheduler counted a smaller hit than the model's): that part is already served
         if until is not None and until != self.pos and until not in self.boundaries():
             raise ValueError(
                 f"prefill job {self.request_id}: cut at {until} is not a chunk boundary (next boundaries {self.boundaries()[:4]}); align the scheduler's chunk ends to the chunk grid"
