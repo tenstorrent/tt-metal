@@ -100,7 +100,7 @@ on one prompt. 11-07 is only the v1.3 file's time on blx04. Brightness and flick
 - Hiss measure = ltx-server run 12852 audio_stats.py: power above 8 kHz / all power, whole-clip Hann FFT of the L+R mean.
 - Lane (look job 08:20 PST): 62 G free; 21.7 G of .yuv older than 3 h under t1712/out, t1700/out, t1693/out (tasks
   1712, 1739, 1700, 1693 all done). send1764.sh now calls room1764.sh (lane side) when under 80 G, then reads df again.
-  After it runs: ledger entry for the removal (count and GB from the chain's cold log line ROOMFREED), undo "none".
+  After it runs: ledger entry for the removal (count and GB from the chain's cold log line FRAMES-FREED), undo "none".
 - Scripts: hiss1764.py, detail1764.py (lane venv: scipy, PIL, PyAV), reads-lane1764.sh hedgehog|owl (lane),
   reads1764.sh (blx04 side, under ttp lock --cpu), room1764.sh, after1764.sh <chain rc file> (rd1764.sh all, copies
   to /home/smarton/fasth3/data/adapter-v12-scene2 and /home/smarton/fasth3/private/adapter-v12/scene2, then reads owl).

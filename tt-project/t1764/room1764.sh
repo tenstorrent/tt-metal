@@ -17,8 +17,8 @@ open=0
 if command -v lsof > /dev/null 2>&1; then
   open=$(lsof 2> /dev/null | grep -E "$T/(t1712|t1700|t1693)/out/.*\.yuv" | wc -l)
 fi
-if [ "$open" != 0 ]; then echo "ROOMFREED none: $open of these frame files are open in a process"; exit 4; fi
+if [ "$open" != 0 ]; then echo "FRAMES-FREED none: $open of these frame files are open in a process"; exit 4; fi
 while read -r s p; do
   case $p in $T/t1712/out/*|$T/t1700/out/*|$T/t1693/out/*) rm -f -- "$p" ;; esac
 done < $LIST
-echo "ROOMFREED $n files, $gb GB; list $LIST; free now $(df -BG --output=avail $T | tail -1 | tr -dc 0-9) G"
+echo "FRAMES-FREED $n files, $gb GB; list $LIST; free now $(df -BG --output=avail $T | tail -1 | tr -dc 0-9) G"
