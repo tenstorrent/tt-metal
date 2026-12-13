@@ -63,6 +63,10 @@ constexpr double K_STREAM_WRITER_BLOCK_TILE_NS = 400.0;  // the writer B ring's 
 constexpr double K_STREAM_WRITER_RX_FACTOR = 1.15;       // the writer's B intake next to its output stores
 constexpr double K_STREAM_WINDOW_MIN_NS = 3400.0;        // the writer B ring's shortest window cycle
 constexpr double K_STREAM_DRAM_BYTES_PER_NS = 450.0;
+// The 1D A ring's intake: every core receives its block-row's whole A panel, bm tiles a K step, at about this many ns
+// a bfloat16 tile (16-row blocks at 512 rows, us / A tiles a core: bfloat4_b K 5120 in_proj_qkv 299.5 / 2560, q 307.6
+// / 2560; bfloat16 Llama-3.2-3B o 184 / 1536, down 504 / 4096).
+constexpr double A_RING_1D_A_TILE_NS = 120.0;
 constexpr double BLOCKING_TILE_PRODUCT_NS = 44.0;
 constexpr double BLOCKING_DRAM_BYTES_PER_NS = 470.0;
 constexpr double DRAM_AWARE_MIN_GAIN = 1.1;
@@ -958,6 +962,39 @@ struct Solver {
     }
     i64 mcast_2d_fits(i64 bm, i64 bn) const { return mcast_2d_fit(bm, bn).waves; }
 
+    // A 1D A-ring pick against the K-streamed map's best blocking, by their times: the ring's busiest core (its A
+    // intake, A_RING_1D_A_TILE_NS a tile, or its tile products) against kstream_time_ns. The waves-first key prefers
+    // the ring's smaller blocks, but its tall blocks (bm rows of the whole K to every core) make it slower from ~512
+    // rows with a long K: us, ring -> K-streamed, 512 rows: bfloat4_b LoFi Qwen3.8's in_proj_qkv 299.5 -> 234.7,
+    // in_proj_z 247.1 -> 150.0; bfloat16 HiFi3 Llama-3.2-3B's o 184 -> 108, down 504 -> 274. Below that the ring stays
+    // (256 rows: in_proj_qkv 173.7 ring, 214.1 K-streamed; 128 rows: 2-4x).
+    std::pair<i64, i64> kstream_over_ring(std::pair<i64, i64> pick) const {
+        const auto [bm, bn] = pick;
+        if (bm * bn > OUT_BLOCK_TILES_MAX || mcast_2d_fit(bm, bn).waves != 0) {
+            return pick;
+        }
+        const i64 strided_nbn = strided_num_blocks_n(bm, bn);
+        const i64 nbn = strided_nbn != 0 ? strided_nbn : ceil_div(g.nt(), bn);
+        const i64 num_blocks = g.groups() * ceil_div(g.mt(), bm) * nbn;
+        if (!ring_1d_applies(num_blocks, nbn, bm, bn) ||
+            a_mcast_applies(num_blocks, num_grid_cores, nbn, a_panel_bytes(bm, g.kt(), bn, tile_a, tile_b, 0))) {
+            return pick;
+        }
+        const auto ks = best_kstream_blocking();
+        if (!ks.has_value()) {
+            return pick;
+        }
+        const auto kp = mcast_2d_kstream(ks->first, ks->second);
+        if (!kp.has_value()) {
+            return pick;
+        }
+        const double tp = K_STREAM_TILE_PRODUCT_NS[static_cast<int>(fidelity_phases(in.math_fidelity)) - 1];
+        const double ring_ns =
+            static_cast<double>(ceil_div(num_blocks, num_grid_cores) * g.kt()) *
+            std::max(static_cast<double>(bm * bn) * tp, static_cast<double>(bm) * A_RING_1D_A_TILE_NS);
+        return kstream_time_ns(ks->first, ks->second, *kp) < ring_ns ? *ks : pick;
+    }
+
     // choose_output_blocking with the arguments create_program_descriptor passes.
     std::pair<i64, i64> choose_output_blocking(Regime regime) const {
         const bool fp32 = regime == Regime::Fp32SfpuRank1;
@@ -1050,10 +1087,10 @@ struct Solver {
         if (priced && best_cost.has_value() && best_cost->second != best->second) {
             const double default_ns = cost_ns.at(best->second);
             if (default_ns >= DRAM_AWARE_MIN_NS && default_ns >= DRAM_AWARE_MIN_GAIN * cost_ns.at(best_cost->second)) {
-                return with_2d ? kstream_refined(best_cost->second) : best_cost->second;
+                return with_2d ? kstream_over_ring(kstream_refined(best_cost->second)) : best_cost->second;
             }
         }
-        return with_2d ? kstream_refined(best->second) : best->second;
+        return with_2d ? kstream_over_ring(kstream_refined(best->second)) : best->second;
     }
 
     Plan solve() const;
