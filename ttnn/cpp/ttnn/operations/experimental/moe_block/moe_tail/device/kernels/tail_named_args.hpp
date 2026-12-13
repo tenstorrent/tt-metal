@@ -71,6 +71,7 @@ inline constexpr const char* kPollCb = "poll_cb";
 inline constexpr const char* kLandingCb = "landing_cb";
 
 // ---- the all-to-all (the workers; port_common.hpp, the ports) ----
+inline constexpr const char* kResidentOutput = "resident_output";
 inline constexpr const char* kWorkerColumns = "worker_columns";
 inline constexpr const char* kHasSharedExpert = "has_shared_expert";  // 1: the workers add the shared expert
 inline constexpr const char* kPageBytes = "page_bytes";               // the ports' pages: bfloat16 tiles
