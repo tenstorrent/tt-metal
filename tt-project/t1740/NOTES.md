@@ -668,8 +668,8 @@ NEXT (in this order):
    proof line `grep -a "T1770 mm arm" /home/smarton/fasth3/data/t1740/swap/out/t1770lx-served-mm4all/run.log` (expect qkv=HiFi4 ff1=HiFi4),
    seconds `python_env/bin/python tt-project/t1740/swap/secs1770.py t1770lx-served-mm4all`; note `ROWS port arm a2:` and a reply to
    sulphur (`ttp note --reply 2d7faed7a749c5f4`, under 1000 characters). rc 75 -> the lane stayed busy for all rounds: start
-   the chain again (`ttp detach chain1770b --idle-ok "waits on the lane lock" -- bash tt-project/t1740/swap/chain1770.sh`; the
-   stock and arm a clips are kept, it skips to a2). Other rc: quote the job log's last 20 lines and first error line.
+   arm a2 alone (`ttp detach a2only1770 --idle-ok "waits on the lane lock" -- bash tt-project/t1740/swap/a2only1770.sh`; never
+   chain1770.sh again: it would send the stock job a second time). Other rc: quote the job log's last 20 lines and first error line.
 2. Then clean the lane: `tt-project/harness/bin/ttp lock yyz2-d30u08 -- bash /home/smarton/fasth3/tt-metal/tt-project/t1740/swap/cleanlane1770.sh yyz2-d30u08 9962`.
 3. Then wait on lxlong243b (retry_when: `ttp detach --check --host yyz2-c31u02 --mirror <run dir> /mnt/raid/smarton/fasth3-t1740/detach/lxlong243b.rc`),
    on pass `bash tt-project/t1740/lx243.sh`, read /home/smarton/fasth3/data/t1740/lx243/rows.txt, note `ROWS swap next:`, reply to
