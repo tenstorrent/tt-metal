@@ -371,7 +371,9 @@ def _rows_sha(spies, name):
     try:
         (OUT / "rows").mkdir(parents=True, exist_ok=True)
         torch.save(rows, OUT / "rows" / f"{name}.pt")
-        return [None if x is None else hashlib.sha256(np.ascontiguousarray(x.numpy()).tobytes()).hexdigest() for x in rows]
+        return [
+            None if x is None else hashlib.sha256(np.ascontiguousarray(x.numpy()).tobytes()).hexdigest() for x in rows
+        ]
     except Exception as e:  # noqa: BLE001 - the clip matters more than the copy
         return f"not hashed: {type(e).__name__}: {e}"[:200]
 
@@ -1220,6 +1222,13 @@ def _run_plan(mesh_device):
                     }
                 )
                 raise
+        if WARM and os.environ.get("T1725_WARM2"):
+            # a second warmup(rungs=...) in the same process, as serving's worker calls it after a swap: its seconds are
+            # the second warm_rungs row; a failure of it is a row, the clips above stay
+            try:
+                _warm_rungs(pipeline, mesh_device, pics, prompt)
+            except Exception as e:
+                _row({"event": "warm2_failed", "error": f"{type(e).__name__}: {e}"[:600]})
     finally:
         REQ.clear()
         cache.load_model = _orig_load_model
