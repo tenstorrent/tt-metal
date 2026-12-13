@@ -96,6 +96,16 @@ struct region_walk
 
 inline constexpr std::uint32_t face_rows = 16;
 
+#if defined(LLK2_VEC_KEEP_CONFIGURED)
+// Kernel opt-in (spec experiment, A1 for the SFPU): the vec function this thread's SFPU state was last configured
+// for. A call of the same function with the same params skips vec_configure (the constants, macros and replay slots it
+// would write are already there); any other one configures and takes the tag. Only for kernels whose thread runs
+// nothing else that writes the SFPU's state (the SDPA kernels: vec functions on the pack thread, packs).
+template <vec_params P>
+inline constexpr char tag     = 0;
+inline const char* configured = nullptr;
+#endif
+
 } // namespace vec_detail
 
 template <vec_params P>
@@ -145,7 +155,15 @@ inline __attribute__((always_inline)) void vec(const Counts& counts, const std::
     {
 #if LLK2_SFPU_THREAD
         constexpr vec_params P = vec_params_from(Pl);
+#if defined(LLK2_VEC_KEEP_CONFIGURED)
+        if (vec_detail::configured != &vec_detail::tag<P>)
+        {
+            vec_configure<P>();
+            vec_detail::configured = &vec_detail::tag<P>;
+        }
+#else
         vec_configure<P>();
+#endif
         vec_execute<P>(row, value(counts.rows) * value(counts.cols), scalars...);
 #endif
     }
