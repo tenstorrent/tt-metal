@@ -18,6 +18,9 @@
 #include <x86intrin.h>
 #endif
 
+// Feature test for users that build against several tt-metal trees: per-operation accounting (op_accumulators).
+#define TT_HOST_TIMING_HAS_OPS 1
+
 namespace tt::tt_metal::experimental::host_timing {
 
 enum class Phase : uint32_t {
@@ -33,11 +36,14 @@ enum class Phase : uint32_t {
     CacheMiss,          // launch: create and cache a mesh workload, enqueue excluded
     EnqueueOp,          // launch: ttnn enqueue_mesh_workload (runtime id, inspector entry, EnqueueMeshWorkload)
     EnqueueInspector,   //   ttnn enqueue: inspector debug entry
+    InspectorTraceId,   //     inspector: GetCurrentMeshTraceId
+    InspectorEmit,      //     inspector: EmitMeshWorkloadDebugEntry
     EnqueueMeshWorkload,  // tt-metal EnqueueMeshWorkload
     EnqCompile,         //   compile (flag checks once compiled)
     EnqLoadBinaries,    //   load_binaries
     EnqGenCommands,     //   generate_dispatch_commands
     EnqCq,              //   FDMeshCommandQueue::enqueue_mesh_workload
+    EnqReserve,         //     reserve_space_in_kernel_config_buffer
     EnqUpdateCommands,  //     update_program_dispatch_commands
     EnqWriteCommands,   //     write_program_commands_to_devices
     CreateDeviceTensor,  // ttnn::create_device_tensor
@@ -54,6 +60,10 @@ struct Accumulator {
 extern bool g_enabled;  // TT_METAL_HOST_TIMING=1 at process start
 
 Accumulator* accumulators();  // Phase::Count entries
+// Per operation type (its type name: static storage): Phase::Count entries, created on first use.
+Accumulator* op_accumulators(std::string_view op_name);
+// (op name, its Phase::Count accumulators) for every operation type seen since the last reset
+void for_each_op(void (*fn)(std::string_view op_name, const Accumulator* acc, void* ctx), void* ctx);
 std::string_view phase_name(Phase p);
 void reset();
 double tsc_ghz();  // TSC ticks per nanosecond, measured once
@@ -81,6 +91,30 @@ public:
 
 private:
     Phase phase_;
+    uint64_t t0_;
+};
+
+// A Scope that also accounts the time to its operation type.
+class OpScope {
+public:
+    OpScope(Phase p, std::string_view op_name) : phase_(p), op_name_(op_name), t0_(g_enabled ? now_cycles() : 0) {}
+    ~OpScope() {
+        if (t0_ != 0) {
+            const uint64_t dt = now_cycles() - t0_;
+            Accumulator& a = accumulators()[static_cast<size_t>(phase_)];
+            a.cycles += dt;
+            a.calls += 1;
+            Accumulator& o = op_accumulators(op_name_)[static_cast<size_t>(phase_)];
+            o.cycles += dt;
+            o.calls += 1;
+        }
+    }
+    OpScope(const OpScope&) = delete;
+    OpScope& operator=(const OpScope&) = delete;
+
+private:
+    Phase phase_;
+    std::string_view op_name_;
     uint64_t t0_;
 };
 

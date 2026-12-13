@@ -676,11 +676,21 @@ std::shared_ptr<Kernel> detail::ProgramImpl::get_kernel(KernelHandle kernel_id) 
     // this->id);
     //  find coretype based on kernel_id
     for (const auto& kernels : this->kernels_) {
-        if (kernels.contains(kernel_id)) {
-            return kernels.at(kernel_id);
+        if (auto it = kernels.find(kernel_id); it != kernels.end()) {
+            return it->second;
         }
     }
 
+    TT_ASSERT(false, "Did not find kernel id across all core types!");
+    return nullptr;
+}
+
+Kernel* detail::ProgramImpl::get_kernel_ptr(KernelHandle kernel_id) const {
+    for (const auto& kernels : this->kernels_) {
+        if (auto it = kernels.find(kernel_id); it != kernels.end()) {
+            return it->second.get();
+        }
+    }
     TT_ASSERT(false, "Did not find kernel id across all core types!");
     return nullptr;
 }

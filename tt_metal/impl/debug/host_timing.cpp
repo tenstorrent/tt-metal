@@ -6,6 +6,7 @@
 
 #include <array>
 #include <chrono>
+#include <unordered_map>
 #include <cstdlib>
 #include <cstring>
 #include <thread>
@@ -18,13 +19,28 @@ bool read_enabled() {
     return v != nullptr && std::strcmp(v, "0") != 0 && v[0] != '\0';
 }
 std::array<Accumulator, static_cast<size_t>(Phase::Count)> g_acc{};
+std::unordered_map<std::string_view, std::array<Accumulator, static_cast<size_t>(Phase::Count)>>& op_acc() {
+    static auto* m = new std::unordered_map<std::string_view, std::array<Accumulator, static_cast<size_t>(Phase::Count)>>();
+    return *m;
+}
 }  // namespace
 
 bool g_enabled = read_enabled();
 
 Accumulator* accumulators() { return g_acc.data(); }
 
-void reset() { g_acc.fill(Accumulator{}); }
+Accumulator* op_accumulators(std::string_view op_name) { return op_acc()[op_name].data(); }
+
+void for_each_op(void (*fn)(std::string_view op_name, const Accumulator* acc, void* ctx), void* ctx) {
+    for (const auto& [name, acc] : op_acc()) {
+        fn(name, acc.data(), ctx);
+    }
+}
+
+void reset() {
+    g_acc.fill(Accumulator{});
+    op_acc().clear();
+}
 
 std::string_view phase_name(Phase p) {
     switch (p) {
@@ -40,11 +56,14 @@ std::string_view phase_name(Phase p) {
         case Phase::CacheMiss: return "cache_miss";
         case Phase::EnqueueOp: return "enqueue_op";
         case Phase::EnqueueInspector: return "enqueue_inspector";
+        case Phase::InspectorTraceId: return "inspector_trace_id";
+        case Phase::InspectorEmit: return "inspector_emit";
         case Phase::EnqueueMeshWorkload: return "enqueue_mesh_workload";
         case Phase::EnqCompile: return "enq_compile";
         case Phase::EnqLoadBinaries: return "enq_load_binaries";
         case Phase::EnqGenCommands: return "enq_gen_commands";
         case Phase::EnqCq: return "enq_cq";
+        case Phase::EnqReserve: return "enq_reserve";
         case Phase::EnqUpdateCommands: return "enq_update_commands";
         case Phase::EnqWriteCommands: return "enq_write_commands";
         case Phase::CreateDeviceTensor: return "create_device_tensor";

@@ -219,7 +219,12 @@ void enqueue_mesh_workload(
                 [&](const Tensor& t) { spec_copies.emplace_back(t.tensor_spec()); }, tensor_args);
         }
 
-        auto trace_id = tt::tt_metal::experimental::inspector::GetCurrentMeshTraceId(mesh_device);
+        std::optional<tt::tt_metal::distributed::MeshTraceId> trace_id;
+        {
+            TT_HOST_TIMING_SCOPE(InspectorTraceId);
+            trace_id = tt::tt_metal::experimental::inspector::GetCurrentMeshTraceId(mesh_device);
+        }
+        TT_HOST_TIMING_SCOPE(InspectorEmit);
         tt::tt_metal::experimental::inspector::EmitMeshWorkloadDebugEntry(
             workload, runtime_id, operation_name, std::move(spec_copies), trace_id);
     }
@@ -307,7 +312,9 @@ void handle_mesh_adapter_cache_hit(
         auto& cached_mesh_workload = cached_program_factory.cached_program.template get<cached_mesh_workload_t>();
 
         if (!graph_capture_blocks_dispatch()) {
-            TT_HOST_TIMING_SCOPE(OverrideArgs);
+            tt::tt_metal::experimental::host_timing::OpScope override_scope(
+                tt::tt_metal::experimental::host_timing::Phase::OverrideArgs,
+                ttsl::get_type_name<typename mesh_device_operation_t::device_operation_t>());
             if constexpr (requires { &WorkloadFactory::apply_descriptor; }) {
                 WorkloadFactory::apply_descriptor(
                     cached_mesh_workload, operation_attributes, tensor_args, tensor_return_value);
@@ -653,7 +660,8 @@ template <DeviceOperationConcept device_operation_t>
 typename device_operation_t::tensor_return_value_t launch(
     const typename device_operation_t::operation_attributes_t& operation_attributes,
     const typename device_operation_t::tensor_args_t& tensor_args) {
-    TT_HOST_TIMING_SCOPE(Launch);
+    tt::tt_metal::experimental::host_timing::OpScope launch_scope(
+        tt::tt_metal::experimental::host_timing::Phase::Launch, ttsl::get_type_name<device_operation_t>());
     std::vector<std::reference_wrapper<const Tensor>> input_tensors;
     ttsl::reflection::visit_object_of_type<Tensor>(
         [&input_tensors](const Tensor& t) { input_tensors.push_back(std::cref(t)); }, tensor_args);

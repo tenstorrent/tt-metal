@@ -493,6 +493,10 @@ void FDMeshCommandQueue::enqueue_mesh_workload(MeshWorkload& mesh_workload, bool
 
     const auto& program_config_sizes = mesh_workload.impl().get_program_config_sizes();
     // Reserve space in the L1 Kernel Config Ring Buffer for this workload.
+    std::optional<experimental::host_timing::Scope> reserve_scope;
+    if (experimental::host_timing::g_enabled) {
+        reserve_scope.emplace(experimental::host_timing::Phase::EnqReserve);
+    }
     program_dispatch::reserve_space_in_kernel_config_buffer(
         this->get_config_buffer_mgr(*sub_device_id),
         program_config_sizes,
@@ -501,6 +505,7 @@ void FDMeshCommandQueue::enqueue_mesh_workload(MeshWorkload& mesh_workload, bool
         expected_num_workers_completed,
         program_ordering_sync_count,
         dispatch_metadata);
+    reserve_scope.reset();
 
     const bool covers_entire_mesh = mesh_workload.impl().get_num_program_devices() == mesh_device_->shape().mesh_size();
     std::unordered_set<uint32_t> chip_ids_in_workload;
