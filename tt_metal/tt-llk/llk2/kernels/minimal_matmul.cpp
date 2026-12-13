@@ -22,6 +22,14 @@
 // Not ported (the factory keeps 1.0 for them): FUSE_SWIGLU / swiglu_in_k_loop, TERNARY_B_IS_FLOAT32, MM_THROTTLE,
 // activations other than gelu_tanh.
 
+// Configured state between calls (spec draft A1, merged from the cfg experiment): an op skips its configure when its
+// thread still holds the configuration of the op's plan. Only with a compiler that does not fold configuration
+// writes itself (stock sfpi, GCC 16); with Ivan's folding compiler (GCC 15) the run-time check costs more than it
+// saves.
+#if defined(__GNUC__) && __GNUC__ >= 16 && !defined(LLK2_KEEP_CONFIGURED)
+#define LLK2_KEEP_CONFIGURED 1
+#endif
+
 #include <algorithm>
 #include <cstdint>
 #include <type_traits>
@@ -232,15 +240,16 @@ template <class T>
 inline __attribute__((always_inline)) auto activation(const T& y)
 {
 #ifdef SFPU_OP_INIT_ACTIVATION
-    return llk::vec_gelu_tanh(y); // the factory selects 2.0 only for gelu_tanh_tile (fast = false)
+    // The factory selects 2.0 only for gelu_tanh_tile (fast = false); B1: the Polynomial form (see activation_on_pack).
+    return llk::vec_gelu_tanh<llk::vec_modifiers {.form = llk::VecForm::Polynomial}>(y);
 #else
     return y;
 #endif
 }
 
 // The activation of the fused last K block, on the pack thread's SFPU: math moves on to the next section's add and
-// matmul while pack runs it. Fast form (B1 bound, not 1.0's FP32 tanh): the 16-bit Dest kernel's exp-based
-// x / (1 + e^-2u) on the FP32 section, about half the SFPU work; the packer narrows to the output format.
+// matmul while pack runs it. Polynomial form (B1 bound, not 1.0's FP32 tanh): 0.5 x + s q(s) on |x| <= 3.5,
+// max(x, 0) beyond; about a quarter of the FP32 tanh form's SFPU work. The packer narrows to the output format.
 template <class T>
 inline __attribute__((always_inline)) auto activation_on_pack(const T& y)
 {
@@ -270,9 +279,13 @@ constexpr bool addcmul_one_pass = false;
 #endif
 
 constexpr std::uint32_t fp32_one = 0x3f800000u;
-// Which N blocks take the fused last K step (all by default; a run-time condition on the block's place).
+// Which N blocks take the fused last K step: all but a core's last N block of an M block when that block runs K in
+// reverse (odd n: the DM kernels alternate the K order per N block). Measured, not derived: on v_526b638a (2 N
+// blocks per core) fusing that block costs ~17 us per M block (a stall the compute side does not cause: freeing
+// the in0/in1 slots or the bias early does not change it), while fusing the other blocks, and every block of the
+// variants with 1 or 3 N blocks per core, gains.
 #ifndef LLK2_MM_FUSE_WHEN
-#define LLK2_MM_FUSE_WHEN(n_iter, n_blocks) true
+#define LLK2_MM_FUSE_WHEN(n_iter, n_blocks) (!((n_iter) + 1 == (n_blocks) && (n_iter) % 2 == 1))
 #endif
 
 } // namespace
