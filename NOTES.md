@@ -24,3 +24,22 @@
 3. Picture lines (t1713/judge1713w.py), VBench via fasth3-score --list, sheet in /home/smarton/fasth3/private/flash-floor-79872/.
 4. Land (land branch with only d37a0b01287f, ponytail, slop, checks, ttp push --detach) or miss table.
 - Pending: obligation o690 progress/receipt; landing note to sulphur as reply on note 624a6cec1f04faea.
+
+## 23:02 PST 12-12 (after the 5th compaction): step 3 design, nothing staged yet
+- Box: yyz2-d35u02 (lock `yyz2-d35u02`, folder /mnt/raid/smarton/fasth3-d35u02). It has tree-a03c58046a92 (the parent)
+  and build-7521c0d87053 (the exact head's build key). yyz2-c21u08 has no build for the head.
+- Twin (lanes' record, tree a03c58046a92, clip ex4s-n243-f6-e-s44): latent 4f8fb198efee2097, frames 1130b80fcce284ad,
+  sound e72f3fe53ece761c.
+- Files to write under /home/smarton/fasth3/tt-metal/tt-project/t1738/ (tp-commit them):
+  drive_flash1738.py = t1713/drive_flash1713.py + a `:B` flag in T1713_PAD (base arm: the modules' table-floor rows minus
+  79872/8 = 9984, switched only on a warm-up clip, traces released); job1738.sh = t1731/job1731.sh with the driver path
+  in/t1738/drive_flash1738.py; stage1738.sh (git archive of d37a0b01287f -> tree-d37a0b01287f, rsync --link-dest against
+  tree-a03c58046a92; driver, job script, tasks/t1738-pair.env); chain1738.sh from t1713/chain1713r.sh (gate1731.sh,
+  occupancy, ttp lock --timeout 600 yyz2-d35u02, twin check, box-hours); finish (rows, reconcile, gap, judge1713w.py).
+- tasks env: T1588_TREE=tree-d37a0b01287f, T1713_DENSE=2048, T1713_PAD=n:0:L,b:0:L:B,c:0:B
+- Plan: wex4s-n243-f6-e-s44,ex4s-n243-f6-e-s44,wnex4s-n243-f6-e-s44,nex4s-n243-f6-e-s44,nex4s-n243-f6-e-s42,
+  nex4s-n243-f6-e-s43,wbex4s-n243-f6-e-s44,bex4s-n243-f6-e-s44,bex4s-n243-f6-e-s42,bex4s-n243-f6-e-s43,
+  wcex4s-n243-f6-e-s44,cex4s-n243-f6-e-s44 (n = head, b = base, c = short prompt in the base arm; plain = twin).
+- 1713's floor job (8 clips) took 209 s on c21u08: 12 clips fit one 570 s body.
+- Results go to /home/smarton/fasth3/data/flash-floor-79872/, the sheet to /home/smarton/fasth3/private/flash-floor-79872/.
+- Next: write the files, stage, ledger entry, launch the chain detached, hand off waiting if it outlasts the run.
