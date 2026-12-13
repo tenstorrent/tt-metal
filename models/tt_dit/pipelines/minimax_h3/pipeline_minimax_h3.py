@@ -411,6 +411,13 @@ def _resolve_audio_t_shard(
     return 1, None
 
 
+def _audio_encoder_t_shard(preset: Mapping) -> bool:
+    """Whether the reference soundtrack encoder is time-sharded over the mesh columns: the preset's
+    `audio_t_shard`, unless `MINIMAX_H3_AUDIO_T_SHARD` is set (1 on, anything else off)."""
+    env = os.environ.get("MINIMAX_H3_AUDIO_T_SHARD")
+    return env == "1" if env is not None else preset.get("audio_t_shard", False)
+
+
 # Cache namespace under TT_DIT_CACHE_DIR. `utils.cache` keys each entry on this plus the subfolder,
 # the parallel config, the mesh shape, the dtype and the FSDP flag.
 MODEL_NAME = "minimax-h3"
@@ -1002,10 +1009,7 @@ class MiniMaxH3Pipeline(PipelineAPIMixin):
             topology = ttnn.Topology.Linear if fabric_is_line else preset["topology"]
         residency_preset = preset.get("residency", MiniMaxH3Residency())
         coresident = task in residency_preset.coresident_tasks if coresident is None else coresident
-        env_audio_t_shard = os.environ.get("MINIMAX_H3_AUDIO_T_SHARD")
-        self.audio_t_shard = (
-            env_audio_t_shard == "1" if env_audio_t_shard is not None else preset.get("audio_t_shard", False)
-        )
+        self.audio_t_shard = _audio_encoder_t_shard(preset)
         self.coresident = coresident
         path = _resolve_denoise_path(
             preset,

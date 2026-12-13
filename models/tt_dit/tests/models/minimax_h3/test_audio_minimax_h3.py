@@ -40,7 +40,7 @@ from ....parallel.manager import CCLManager
 from ....pipelines.minimax_h3.pipeline_minimax_h3 import resolve_mesh_preset
 from ....utils.check import assert_quality
 from ....utils.tracing import Tracer
-from .common import build_audio_decoder, load_config, psnr, weights_subdir
+from .common import MESH_4X8_RING, build_audio_decoder, load_config, psnr, weights_subdir
 
 # The vocoder needs extra L1 scratch, as the LTX audio tests do.
 SINGLE_DEVICE = [pytest.param((1, 1), {"l1_small_size": 65536}, id="single_device")]
@@ -861,3 +861,58 @@ def test_audio_encode_t_parallel(mesh_device):
 
     baseline_ran = any(seconds is not None and factor == 1 for factor, _, seconds, _ in results)
     assert baseline_ran, "the single-device encode baseline did not run, so nothing was compared"
+
+
+# The padded length, in hops, of every reference soundtrack the pipeline encodes.
+REFERENCE_HOPS = 604
+
+
+@pytest.mark.timeout(600)
+@pytest.mark.parametrize(("mesh_device", "device_params"), [MESH_4X8_RING], indirect=["mesh_device", "device_params"])
+def test_audio_encode_as_the_pipeline_builds_it(mesh_device):
+    """The pipeline's own `_build_audio_encoder` on the served 4x8 mesh: stereo over the rows, time over the columns
+    through the audio CCL manager, `split_mode="weight"`. Mean rows against the same build with the time shard off."""
+    weights_dir = weights_subdir("audio_vae")
+    if weights_dir is None:
+        pytest.skip("MiniMax-H3 audio_vae not found; set MINIMAX_H3_MODEL_PATH")
+    from safetensors.torch import load_file
+
+    from ....models.audio_vae.minimax_h3.convert_minimax_h3_audio import convert_minimax_h3_audio_state_dict
+    from ....pipelines.minimax_h3.pipeline_minimax_h3 import MiniMaxH3Pipeline
+
+    converted = convert_minimax_h3_audio_state_dict(
+        load_file(os.path.join(weights_dir, "diffusion_pytorch_model.safetensors"))
+    )
+    encoder_state = {
+        k: v for k, v in converted.items() if k.startswith(("encoder.", "pre_block.", "mean_proj.", "logs_proj."))
+    }
+    torch.manual_seed(2)
+    waveform = torch.randn(2, 1, REFERENCE_HOPS * HOP_LENGTH) * 0.1
+
+    pipeline = MiniMaxH3Pipeline.__new__(MiniMaxH3Pipeline)
+    pipeline.mesh_device = mesh_device
+    pipeline.audio_config = load_config(weights_dir)
+    pipeline.audio_ccl_manager = CCLManager(
+        mesh_device=mesh_device,
+        num_links=resolve_mesh_preset(tuple(mesh_device.shape))["num_links"],
+        topology=ttnn.Topology.Linear,
+    )
+    means = {}
+    for name, t_shard in (("unsharded", False), ("time_sharded", True)):
+        pipeline.audio_t_shard = t_shard
+        pipeline._build_audio_encoder()
+        encoder = pipeline._audio_encoder
+        encoder.load_torch_state_dict(dict(encoder_state))
+        encoder(waveform)  # compiles
+        start = time.perf_counter()
+        means[name], _ = encoder(waveform)
+        logger.info(f"PERF audio_encode pipeline build {name}: {time.perf_counter() - start:.4f} s")
+        del encoder, pipeline._audio_encoder
+
+    expected_shape = (2, pipeline.audio_config["latent_channels"], REFERENCE_HOPS)
+    assert means["unsharded"].shape == means["time_sharded"].shape == expected_shape
+    mean_psnr = psnr(means["unsharded"], means["time_sharded"])
+    logger.info(f"PERF audio_encode pipeline build: time-sharded mean PSNR vs unsharded {mean_psnr:.1f} dB")
+    assert (
+        mean_psnr >= 40.0
+    ), f"the pipeline's time-sharded encoder diverges from its unsharded build: {mean_psnr:.1f} dB"

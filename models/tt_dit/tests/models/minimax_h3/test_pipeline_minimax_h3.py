@@ -16,6 +16,7 @@ are silent unless `H3_LOG_QUALITY=1`.
 from __future__ import annotations
 
 import os
+from types import SimpleNamespace
 
 import pytest
 import torch
@@ -37,6 +38,7 @@ from ....pipelines.minimax_h3.pipeline_minimax_h3 import (
     _PRESETS_WH,
     MiniMaxH3Pipeline,
     MiniMaxH3Residency,
+    _audio_encoder_t_shard,
     _DenoisePath,
     _requested_audio_t_factor,
     _requested_dynamic_length,
@@ -292,12 +294,34 @@ def test_quad_preset_bucket_ladder_is_aligned(task):
     validate_bucket_ladder(_PRESETS_BH[(4, 32)]["bucket_ladder"][task], 32 * ttnn.TILE_SIZE)
 
 
-def test_blackhole_presets_time_shard_the_reference_soundtrack_encoder():
-    """Unsharded, each chip of a Galaxy encodes the whole 604-hop soundtrack: about 0.7 s for a new one."""
-    assert _PRESETS_BH[(4, 8)]["audio_t_shard"] and _PRESETS_BH[(4, 32)]["audio_t_shard"]
-    # The decoder's shard is its own setting, and the 4x8 preset leaves it at the default.
-    assert "audio_t_factor" not in _PRESETS_BH[(4, 8)]
-    assert not _PRESETS_WH[(4, 8)].get("audio_t_shard", False)
+def test_build_audio_encoder_time_shards_over_the_columns_of_the_4x8_blackhole_preset(monkeypatch):
+    """The reference soundtrack encoder as the pipeline builds it on a Blackhole Galaxy: stereo over the mesh rows,
+    time over its columns through the audio CCL manager. `MINIMAX_H3_AUDIO_T_SHARD=0` is the off switch."""
+    built = {}
+    monkeypatch.setattr(f"{MiniMaxH3Pipeline.__module__}.MiniMaxH3AudioEncoder", lambda **kwargs: built.update(kwargs))
+    monkeypatch.setattr(f"{MiniMaxH3Pipeline.__module__}._is_host_rank", lambda: False)  # no build log, no device
+    pipeline = MiniMaxH3Pipeline.__new__(MiniMaxH3Pipeline)
+    pipeline.mesh_device = SimpleNamespace(shape=(4, 8))
+    pipeline.audio_ccl_manager = object()
+    pipeline.audio_config = {
+        "encoder_dim": 1,
+        "encoder_rates": [2],
+        "latent_dim": 1,
+        "latent_channels": 1,
+        "num_attention_heads": 1,
+    }
+
+    monkeypatch.delenv("MINIMAX_H3_AUDIO_T_SHARD", raising=False)
+    pipeline.audio_t_shard = _audio_encoder_t_shard(_PRESETS_BH[(4, 8)])
+    pipeline._build_audio_encoder()
+    assert (built["parallel_config"].factor, built["parallel_config"].mesh_axis) == (8, 1)
+    assert built["ccl_manager"] is pipeline.audio_ccl_manager
+    assert (built["stereo_split_axis"], built["split_mode"]) == (0, "weight")
+
+    monkeypatch.setenv("MINIMAX_H3_AUDIO_T_SHARD", "0")
+    pipeline.audio_t_shard = _audio_encoder_t_shard(_PRESETS_BH[(4, 8)])
+    pipeline._build_audio_encoder()
+    assert built["parallel_config"] is None and built["ccl_manager"] is None
 
 
 def test_presets_never_trace_a_dynamic_length():
