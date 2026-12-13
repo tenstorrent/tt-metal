@@ -194,3 +194,7 @@ Next step, exactly:
 ## 23:36 PST 12-13 (run 6827): wake was spurious
 - The probe matched the stale "chain done/stop" line of the first chain1735d run (tag with a dot, rc 2). chain1735d2 (pid 1246224) is running; warm-1 on yyz2-d35u02 started 23:31 PST, no rc yet. Nothing to measure yet.
 - Probe now: chaind.state has `ref` (eros-ref clips done) or chaind.log has a 2nd "chain done/stop" line.
+
+## 23:41 PST 12-12 (run 6829): warm-1 done, ref running
+- warm-1 rc 0 at 23:37 PST (ErosMax dit cache built on yyz2-d35u02). chain1735d2 (pid 1246224) moved on to the ref step (13 clips).
+- Probe: chaind.state holds `ref`, or a chain-done line after 23:37 PST in chaind.log. Then: measures on c31u02 for out/eros-ref, judge table, ROWS; then eros-fl; lx-fl on blx04 when its gate opens; female-scene addition (update 23:36), folders voice-ref/lightx2v and voice-ref/erosmax.
