@@ -20,6 +20,7 @@ for arm in fl1736-sol6 fl1736-sol5d1; do for f in $FS/$arm-vs-fl1736-stock/clips
   echo -e "$b\t$f\t$(kindof $b)\t${b##*-s}" >> $LIST
   s=${b/$arm/fl1736-stock}; [ -s $EQ/../eq/$s.mp4 ] || grep -q "^$s	" $LIST || echo -e "$s\t$FS/$arm-vs-fl1736-stock/clips/$s-raw.mp4\t$(kindof $s)\t${s##*-s}" >> $LIST; done; done
 while IFS=$'\t' read -r name src kind seed; do
+  case $name in fl1736-*) [ "${SET:-all}" = rest ] && continue;; *) [ "${SET:-all}" = flash ] && continue;; esac
   [ -s $EQ/$name.mp4 ] && continue
   br=$(cbr $kind $seed); [ -n "$br" ] || { echo "eqenc1745: no Console rate for $kind s$seed"; continue; }
   pl=$EQ/tmp/$name

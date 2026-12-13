@@ -8,11 +8,10 @@ set -u
 P=/home/smarton/fasth3/tt-metal/tt-project; D=/home/smarton/fasth3/data/console-lines; EQ=$D/eq; O=$EQ/m; mkdir -p $O
 PY=/home/smarton/fasth3/tt-metal/python_env/bin/python; CPU=$P/harness/bin/fasth3-cpu
 PIC=/home/smarton/fasth3/data/t1431/frames/ex4-first.png
-RC=/home/smarton/fasth3/tt-metal/tt-project/state/runs/6886/eqenc1745b.rc
-while [ ! -e $RC ]; do sleep 20; done
 run() { local out=$1; shift; [ -s "$out" ] && return 0
   if "$@"; then mv "$out.tmp" "$out"; else echo "eqmeas1745: FAILED $out"; rm -f "$out.tmp"; fi; }
 while IFS=$'\t' read -r name src kind seed; do
+  case $name in fl1736-*) [ "${SET:-all}" = rest ] && continue;; *) [ "${SET:-all}" = flash ] && continue;; esac
   [ -s $EQ/$name.mp4 ] || continue
   for v in eq dl; do
     c=$EQ/$name.mp4; [ $v = dl ] && c=$src
