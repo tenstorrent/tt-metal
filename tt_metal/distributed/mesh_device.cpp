@@ -2,6 +2,8 @@
 //
 // SPDX-License-Identifier: Apache-2.0
 
+#include "tt_metal/distributed/mesh_buffer_cache.hpp"
+#include <cstdlib>
 #include <tt_stl/fmt.hpp>
 #include <initializer_list>
 #include <tt-logger/tt-logger.hpp>
@@ -380,6 +382,9 @@ MeshDeviceImpl::MeshDeviceImpl(
     reader_thread_pool_(create_default_thread_pool(context_id_, extract_locals(scoped_devices_->root_devices()))),
     program_cache_(std::make_unique<program_cache::detail::ProgramCache>()) {
     local_devices_ = view_->impl().get_devices();
+    if (const char* mb = std::getenv("TT_METAL_MESH_BUFFER_CACHE_MB"); mb != nullptr && std::atol(mb) > 0) {
+        buffer_cache_ = std::make_shared<MeshBufferCache>(*this, static_cast<size_t>(std::atol(mb)) << 20);
+    }
     const auto& mpi_context = metal_env().get_control_plane().get_distributed_context(view_->mesh_id());
     distributed_context_ =
         mpi_context->split(distributed::multihost::Color(id()), distributed::multihost::Key(*mpi_context->rank()));
@@ -1131,6 +1136,11 @@ bool MeshDeviceImpl::close_impl(MeshDevice* pimpl_wrapper) {
     TTZoneScopedD(MISC);
 
     log_trace(tt::LogMetal, "Closing mesh device {}", this->id());
+
+    // The cached tensor buffers are freed while the allocator is alive; tensors freed after this skip the cache.
+    if (buffer_cache_) {
+        buffer_cache_->shutdown();
+    }
 
     // Shut down the CQ first so dispatch_s sends TERMINATE to the profiler core with the
     // final buffer; the push kernel, receiver thread, and callbacks must still be alive.

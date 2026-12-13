@@ -197,6 +197,8 @@ struct DeviceStorage {
 
 private:
     struct MeshTensorHolder;
+    // The holder of every moved-from and default-constructed DeviceStorage (never allocated).
+    static const std::shared_ptr<MeshTensorHolder>& empty_mesh_tensor_holder();
 
     // Main internal constructor, performs all validation
     DeviceStorage(

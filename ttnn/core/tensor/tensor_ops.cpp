@@ -23,6 +23,7 @@
 #include <tt-metalium/experimental/per_core_allocation/memory_config.hpp>
 #include <tt-metalium/experimental/range_lockstep_allocation/memory_config.hpp>
 #include <tracy/Tracy.hpp>
+#include <tt-metalium/experimental/host_timing.hpp>
 #include "ttnn/graph/graph_serialization.hpp"
 
 #include <tt-metalium/tensor/tensor_apis.hpp>
@@ -80,6 +81,7 @@ Tensor create_device_tensor(
     const TensorSpec& tensor_spec,
     tt::tt_metal::distributed::MeshDevice* mesh_device,
     std::optional<TensorTopology> tensor_topology) {
+    TT_HOST_TIMING_SCOPE(CreateDeviceTensor);
     auto guard = tt::tt_metal::make_allocation_context_guard("ttnn.allocate_tensor_on_device");
     GraphTracker::instance().track_function_start(
         "tt::tt_metal::create_device_tensor",
@@ -462,7 +464,7 @@ Tensor view_device(const Tensor& input_tensor, const Shape& new_logical_shape, c
             input_buffer.address());
 
         MeshTensor view_mesh_tensor = mesh_tensor_from_buffer_with_topology(
-            std::move(*view_mesh_buffer), new_spec, input_tensor.tensor_topology());
+            std::move(view_mesh_buffer), new_spec, input_tensor.tensor_topology());
         DeviceStorage view_storage(input_tensor.device_storage(), std::move(view_mesh_tensor));
         return Tensor(std::move(view_storage));
     }
@@ -476,7 +478,7 @@ Tensor view_device(const Tensor& input_tensor, const Shape& new_logical_shape, c
             input_buffer.global_config(), new_device_config, input_buffer.device(), input_buffer.address());
 
         MeshTensor view_mesh_tensor = mesh_tensor_from_buffer_with_topology(
-            std::move(*view_mesh_buffer), new_spec, input_tensor.tensor_topology());
+            std::move(view_mesh_buffer), new_spec, input_tensor.tensor_topology());
         DeviceStorage view_storage(input_tensor.device_storage(), std::move(view_mesh_tensor));
         return Tensor(std::move(view_storage));
     }
@@ -513,7 +515,7 @@ Tensor view_device(const Tensor& input_tensor, const Shape& new_logical_shape, c
 
     ttnn::DeviceStorage view_storage(
         input_tensor.device_storage(),
-        mesh_tensor_from_buffer_with_topology(std::move(*view_mesh_buffer), new_spec, input_tensor.tensor_topology()));
+        mesh_tensor_from_buffer_with_topology(std::move(view_mesh_buffer), new_spec, input_tensor.tensor_topology()));
     return Tensor(std::move(view_storage));
 }
 
@@ -563,7 +565,7 @@ Tensor unchecked_reinterpret_layout(const Tensor& input_tensor, Layout target_la
         input_buffer.device(),
         input_buffer.address());
 
-    MeshTensor reinterpreted = mesh_tensor_from_buffer_with_topology(std::move(*new_mesh_buffer), new_spec, topology);
+    MeshTensor reinterpreted = mesh_tensor_from_buffer_with_topology(std::move(new_mesh_buffer), new_spec, topology);
     DeviceStorage reinterpreted_storage(input_tensor.device_storage(), std::move(reinterpreted));
     return Tensor(std::move(reinterpreted_storage));
 }

@@ -1048,17 +1048,17 @@ void SetCommonRuntimeArgs(
 
 RuntimeArgsData& GetRuntimeArgs(const Program& program, KernelHandle kernel_id, const CoreCoord& logical_core) {
     ValidateLegacyRuntimeArgsAPI(program, "GetRuntimeArgs");
-    return program.impl().get_kernel(kernel_id)->runtime_args_data(logical_core);
+    return program.impl().get_kernel_ptr(kernel_id)->runtime_args_data(logical_core);
 }
 
 std::vector<std::vector<RuntimeArgsData>>& GetRuntimeArgs(const Program& program, KernelHandle kernel_id) {
     ValidateLegacyRuntimeArgsAPI(program, "GetRuntimeArgs");
-    return program.impl().get_kernel(kernel_id)->runtime_args_data();
+    return program.impl().get_kernel_ptr(kernel_id)->runtime_args_data();
 }
 
 RuntimeArgsData& GetCommonRuntimeArgs(const Program& program, KernelHandle kernel_id) {
     ValidateLegacyRuntimeArgsAPI(program, "GetCommonRuntimeArgs");
-    return program.impl().get_kernel(kernel_id)->common_runtime_args_data();
+    return program.impl().get_kernel_ptr(kernel_id)->common_runtime_args_data();
 }
 
 namespace experimental::lightmetal {

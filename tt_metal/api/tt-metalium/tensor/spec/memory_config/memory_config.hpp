@@ -88,7 +88,9 @@ private:
 
     // impl_ may be nullptr if the MemoryConfig is in a moved-from state.
     // Avoid using impl_ directly; use the impl() accessor instead.
-    std::unique_ptr<MemoryConfigImpl> impl_;
+    // Copy-on-write: copies share the impl (a TensorSpec is copied many times per op); the non-const impl() first gives
+    // this object an impl of its own when it is shared.
+    std::shared_ptr<MemoryConfigImpl> impl_;
 };
 
 std::ostream& operator<<(std::ostream& os, const MemoryConfig& config);

@@ -6,9 +6,12 @@
 #include <tt-metalium/math.hpp>
 #include <tt-metalium/shape2d.hpp>
 #include <tt-metalium/float8.hpp>
+#include <tt-metalium/experimental/host_timing.hpp>
 
 #include "tensor_impl.hpp"
 #include "tt_metal/distributed/mesh_device_view_impl.hpp"
+#include "tt_metal/distributed/mesh_device_impl.hpp"
+#include "tt_metal/distributed/mesh_buffer_cache.hpp"
 
 #include <vector>
 
@@ -39,6 +42,7 @@ LocalHostShards select_local_host_shards(
 
 std::shared_ptr<distributed::MeshBuffer> allocate_device_buffer(
     distributed::MeshDevice* mesh_device, const TensorSpec& tensor_spec) {
+    TT_HOST_TIMING_SCOPE(AllocateBuffer);
     const auto& memory_config = tensor_spec.tensor_layout().get_memory_config();
 
     distributed::DeviceLocalBufferConfig device_local_buffer_config{
@@ -52,6 +56,31 @@ std::shared_ptr<distributed::MeshBuffer> allocate_device_buffer(
     const distributed::ReplicatedBufferConfig replicated_buffer_config{
         .size = tensor_spec.compute_packed_buffer_size_bytes(),
     };
+
+    // The cache of freed buffers (TT_METAL_MESH_BUFFER_CACHE_MB): DRAM interleaved buffers only, and never while a
+    // trace exists or is captured, while graph or allocation tracking is on (they must see every allocation).
+    distributed::MeshBufferCache* cache = mesh_device->impl().buffer_cache();
+    if (cache != nullptr && memory_config.buffer_type() == BufferType::DRAM && !memory_config.is_sharded() &&
+        !device_local_buffer_config.sharding_args.buffer_distribution_spec().has_value() &&
+        !device_local_buffer_config.sharding_args.shard_spec().has_value() && !mesh_device->get_device_ids().empty() &&
+        cache->usable()) {
+        const distributed::MeshBufferCache::Key key{
+            replicated_buffer_config.size, device_local_buffer_config.page_size, BufferType::DRAM};
+        if (auto cached = cache->take(key)) {
+            return cached;
+        }
+        std::shared_ptr<distributed::MeshBuffer> created;
+        try {
+            created = distributed::MeshBuffer::create(replicated_buffer_config, device_local_buffer_config, mesh_device);
+        } catch (const std::exception& e) {
+            if (std::string_view(e.what()).find("Out of Memory") == std::string_view::npos) {
+                throw;
+            }
+            cache->clear();  // the memory the cache holds, then once more
+            created = distributed::MeshBuffer::create(replicated_buffer_config, device_local_buffer_config, mesh_device);
+        }
+        return cache->wrap(std::move(created), key);
+    }
 
     return distributed::MeshBuffer::create(replicated_buffer_config, device_local_buffer_config, mesh_device);
 }

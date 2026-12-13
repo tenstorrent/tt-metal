@@ -529,10 +529,29 @@ void ValidateProgramRunArgs(const Program& program, const ProgramRunArgs& params
 //
 // Pre-condition: ValidateTensorArgs has enforced that every declared TensorParameter
 // has a corresponding TensorArgument, so the lookup below cannot miss for any registered binding.
+// TensorParameter name -> MeshTensor for one run-args call. A program has a handful of tensor parameters: a linear
+// search over views of the caller's names, where an unordered_map<std::string, ...> built per call (every cache-hit
+// enqueue of a ProgramSpec op runs UpdateTensorArgs) cost a string copy and a node per parameter plus a hash per
+// binding. Duplicate names: the first one wins, as unordered_map::emplace kept it.
+class TensorByParam {
+public:
+    void reserve(size_t n) { entries_.reserve(n); }
+    void emplace(std::string_view name, const MeshTensor* tensor) { entries_.emplace_back(name, tensor); }
+    const MeshTensor* find(std::string_view name) const {
+        for (const auto& [entry_name, tensor] : entries_) {
+            if (entry_name == name) {
+                return tensor;
+            }
+        }
+        return nullptr;
+    }
+
+private:
+    std::vector<std::pair<std::string_view, const MeshTensor*>> entries_;
+};
+
 void AttachBorrowedDFBBuffers(
-    detail::ProgramImpl& program_impl,
-    const std::unordered_map<std::string, const MeshTensor*>& tensor_by_param,
-    bool require_all = true) {
+    detail::ProgramImpl& program_impl, const TensorByParam& tensor_by_param, bool require_all = true) {
     const auto& borrowed_bindings = program_impl.get_dfb_borrowed_bindings();
     if (borrowed_bindings.empty()) {
         return;
@@ -541,8 +560,8 @@ void AttachBorrowedDFBBuffers(
     // tensor_by_param is the param_name -> MeshTensor lookup the caller already built to fill the
     // binding CRTA sections; reuse it here rather than rebuilding an identical map per enqueue.
     for (const auto& [dfb_id, tp_name] : borrowed_bindings) {
-        auto it = tensor_by_param.find(tp_name);
-        if (it == tensor_by_param.end()) {
+        const MeshTensor* found = tensor_by_param.find(tp_name);
+        if (found == nullptr) {
             // Partial update (require_all=false): the borrowed TensorParameter was omitted; the DFB
             // keeps its previously-attached backing buffer. On the full path (require_all=true) every
             // borrowed binding must have been supplied.
@@ -554,7 +573,7 @@ void AttachBorrowedDFBBuffers(
                 tp_name);
             continue;
         }
-        const MeshTensor& tensor = *it->second;
+        const MeshTensor& tensor = *found;
         const tt::tt_metal::Buffer* buffer = tensor.mesh_buffer().get_reference_buffer();
 
         // Attach-time legality checks (analogous to dynamic CB's
@@ -620,7 +639,7 @@ void SetProgramRunArgs(Program& program, const ProgramRunArgs& params, bool skip
     // base address (always present); additionally, any runtime accessor field words the
     // TensorParameter opts into via dynamic_tensor_shape.
     // NOTE: We assume lockstep mesh allocation, so a device-independent set of values per binding.
-    std::unordered_map<std::string, const MeshTensor*> tensor_by_param;
+    TensorByParam tensor_by_param;
     tensor_by_param.reserve(params.tensor_args.size());
     for (const auto& [param_name, tensor_arg] : params.tensor_args) {
         tensor_by_param.emplace(param_name.get(), &mesh_tensor_of(tensor_arg));
@@ -632,13 +651,13 @@ void SetProgramRunArgs(Program& program, const ProgramRunArgs& params, bool skip
     // kernel_run_args loop below and the binding-only second pass after it.
     auto append_binding_crtas = [&](const auto& binding_handles, std::vector<uint32_t>& out) {
         for (const auto& handle : binding_handles) {
-            auto t_it = tensor_by_param.find(handle.tensor_parameter_name);
+            const MeshTensor* bound = tensor_by_param.find(handle.tensor_parameter_name);
             TT_FATAL(
-                t_it != tensor_by_param.end(),
+                bound != nullptr,
                 "Internal error: tensor binding '{}' has no resolved MeshTensor (validation should have caught "
                 "this).",
                 handle.tensor_parameter_name);
-            EmitBindingCrtaValues(handle, *t_it->second, [&out](uint32_t w) { out.push_back(w); });
+            EmitBindingCrtaValues(handle, *bound, [&out](uint32_t w) { out.push_back(w); });
         }
     };
 
@@ -919,7 +938,7 @@ void UpdateTensorArgs(
     // Build a tensor_parameter_name -> MeshTensor lookup.
     // As in SetProgramRunArgs, this assumes lockstep mesh allocation:
     // a single device-independent value set per binding.
-    std::unordered_map<std::string, const MeshTensor*> tensor_by_param;
+    TensorByParam tensor_by_param;
     tensor_by_param.reserve(tensor_args.size());
     for (const auto& [param_name, tensor_arg] : tensor_args) {
         tensor_by_param.emplace(param_name.get(), &mesh_tensor_of(tensor_arg));
@@ -932,8 +951,11 @@ void UpdateTensorArgs(
     // CRTAs, vararg CRTAs) is left untouched and retains the values installed by the most
     // recent SetProgramRunArgs call. The kernel's RTA buffer is also left untouched
     // (tensor binding state lives in CRTAs only).
-    for (const auto& kernel_name : program_impl.get_registered_kernel_names()) {
-        std::shared_ptr<Kernel> kernel = program_impl.get_kernel_by_spec_name(kernel_name);
+    // (the registry's name -> handle map walked in place: get_registered_kernel_names() copied every name)
+    const auto* kernel_handles = program_impl.registered_kernel_handles();
+    TT_FATAL(kernel_handles != nullptr, "UpdateTensorArgs requires a Metal 2.0 Program.");
+    for (const auto& [kernel_name, kernel_handle] : *kernel_handles) {
+        Kernel* kernel = program_impl.get_kernel_ptr(kernel_handle);
         const auto& binding_handles = kernel->tensor_binding_handles();
         if (binding_handles.empty()) {
             continue;
@@ -950,15 +972,15 @@ void UpdateTensorArgs(
 
         RuntimeArgsData& crta = kernel->common_runtime_args_data();
         for (const auto& handle : binding_handles) {
-            auto t_it = tensor_by_param.find(handle.tensor_parameter_name);
+            const MeshTensor* bound = tensor_by_param.find(handle.tensor_parameter_name);
             TT_FATAL(
-                t_it != tensor_by_param.end(),
+                bound != nullptr,
                 "Internal error: tensor binding '{}' has no resolved MeshTensor (validation should have "
                 "caught this).",
                 handle.tensor_parameter_name);
             // addr_crta_offset is a byte offset; data() is uint32_t*.
             uint32_t* dst = crta.data() + (handle.addr_crta_offset / sizeof(uint32_t));
-            EmitBindingCrtaValues(handle, *t_it->second, [&dst](uint32_t w) { *dst++ = w; });
+            EmitBindingCrtaValues(handle, *bound, [&dst](uint32_t w) { *dst++ = w; });
         }
     }
 
@@ -1326,21 +1348,23 @@ void UpdateProgramRunArgs(Program& program, const ProgramRunArgs& params, bool s
     // ---- Tensor bindings: patch CRTA address slots for SUPPLIED tensors only ----
     // (Tensors omitted from params keep their previously-patched binding slots.)
     if (!params.tensor_args.empty()) {
-        std::unordered_map<std::string, const MeshTensor*> tensor_by_param;
+        TensorByParam tensor_by_param;
         tensor_by_param.reserve(params.tensor_args.size());
         for (const auto& [param_name, tensor_arg] : params.tensor_args) {
             tensor_by_param.emplace(param_name.get(), &mesh_tensor_of(tensor_arg));
         }
 
-        for (const auto& kernel_name : program_impl.get_registered_kernel_names()) {
-            std::shared_ptr<Kernel> kernel = program_impl.get_kernel_by_spec_name(kernel_name);
+        const auto* kernel_handles = program_impl.registered_kernel_handles();
+        TT_FATAL(kernel_handles != nullptr, "UpdateProgramRunArgs requires a Metal 2.0 Program.");
+        for (const auto& [kernel_name, kernel_handle] : *kernel_handles) {
+            Kernel* kernel = program_impl.get_kernel_ptr(kernel_handle);
             const auto& binding_handles = kernel->tensor_binding_handles();
             if (binding_handles.empty()) {
                 continue;
             }
             bool any_supplied = false;
             for (const auto& handle : binding_handles) {
-                if (tensor_by_param.contains(handle.tensor_parameter_name)) {
+                if (tensor_by_param.find(handle.tensor_parameter_name) != nullptr) {
                     any_supplied = true;
                     break;
                 }
@@ -1355,12 +1379,12 @@ void UpdateProgramRunArgs(Program& program, const ProgramRunArgs& params, bool s
                 kernel_name);
             RuntimeArgsData& crta = kernel->common_runtime_args_data();
             for (const auto& handle : binding_handles) {
-                auto t_it = tensor_by_param.find(handle.tensor_parameter_name);
-                if (t_it == tensor_by_param.end()) {
+                const MeshTensor* bound = tensor_by_param.find(handle.tensor_parameter_name);
+                if (bound == nullptr) {
                     continue;  // tensor omitted → binding slot retained.
                 }
                 uint32_t* dst = crta.data() + (handle.addr_crta_offset / sizeof(uint32_t));
-                EmitBindingCrtaValues(handle, *t_it->second, [&dst](uint32_t w) { *dst++ = w; });
+                EmitBindingCrtaValues(handle, *bound, [&dst](uint32_t w) { *dst++ = w; });
             }
         }
 

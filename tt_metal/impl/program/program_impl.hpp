@@ -309,6 +309,8 @@ public:
     const std::optional<uint64_t>& get_cached() const { return this->cached_device_hash_; }
     void set_program_binary_status(ChipId device_id, ProgramBinaryStatus status);
     std::shared_ptr<Kernel> get_kernel(KernelHandle kernel_id) const;
+    // The same without a shared_ptr copy (two atomic updates) for accessors that only reach into the kernel.
+    Kernel* get_kernel_ptr(KernelHandle kernel_id) const;
     ProgramConfig& get_program_config(uint32_t programmable_core_type_index);
     const ProgramConfig& get_program_config(uint32_t programmable_core_type_index) const;
     const std::vector<SubDeviceId>& determine_sub_device_ids(const IDevice* device);
@@ -652,6 +654,10 @@ public:
 
     // Metal 2.0: Get all registered kernel names (for completeness validation)
     std::vector<std::string> get_registered_kernel_names() const;
+    // Metal 2.0: the registered kernel name -> handle map without copying it (nullptr for a legacy Program)
+    const std::unordered_map<std::string, KernelHandle>* registered_kernel_handles() const {
+        return metal2_registry_ ? &metal2_registry_->kernel_handles : nullptr;
+    }
 
     // Metal 2.0: Pre-size RTA/CRTA host buffers from the registered schema + CRTA layout so
     // finalize_offsets can compute dispatch sizes before SetProgramRunArgs fills values.

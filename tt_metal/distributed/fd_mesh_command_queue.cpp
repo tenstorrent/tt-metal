@@ -5,6 +5,7 @@
 #include "impl/buffers/buffer_impl.hpp"
 #include <tt_stl/fmt.hpp>
 #include "fd_mesh_command_queue.hpp"
+#include <tt-metalium/experimental/host_timing.hpp>
 
 #include <tracy/Tracy.hpp>
 
@@ -408,6 +409,7 @@ void FDMeshCommandQueue::clear_expected_num_workers_completed() {
 
 void FDMeshCommandQueue::enqueue_mesh_workload(MeshWorkload& mesh_workload, bool blocking) {
     ZoneScopedN("EnqueueProgram");
+    TT_HOST_TIMING_SCOPE(EnqCq);
     auto lock = lock_api_function_();
     in_use_ = true;
     // The active sub-device manager id doubles as the key for per-program cached command sequences.
@@ -491,6 +493,10 @@ void FDMeshCommandQueue::enqueue_mesh_workload(MeshWorkload& mesh_workload, bool
 
     const auto& program_config_sizes = mesh_workload.impl().get_program_config_sizes();
     // Reserve space in the L1 Kernel Config Ring Buffer for this workload.
+    std::optional<experimental::host_timing::Scope> reserve_scope;
+    if (experimental::host_timing::g_enabled) {
+        reserve_scope.emplace(experimental::host_timing::Phase::EnqReserve);
+    }
     program_dispatch::reserve_space_in_kernel_config_buffer(
         this->get_config_buffer_mgr(*sub_device_id),
         program_config_sizes,
@@ -499,6 +505,7 @@ void FDMeshCommandQueue::enqueue_mesh_workload(MeshWorkload& mesh_workload, bool
         expected_num_workers_completed,
         program_ordering_sync_count,
         dispatch_metadata);
+    reserve_scope.reset();
 
     const bool covers_entire_mesh = mesh_workload.impl().get_num_program_devices() == mesh_device_->shape().mesh_size();
     std::unordered_set<uint32_t> chip_ids_in_workload;
@@ -531,7 +538,10 @@ void FDMeshCommandQueue::enqueue_mesh_workload(MeshWorkload& mesh_workload, bool
         cq_shared_state_->worker_launch_message_buffer_state[*sub_device_id].get_mcast_wptr();
     const SubDeviceRecorder sub_device_recorder(mesh_device_, sub_device_id);
 #if defined(TRACY_ENABLE)
-    const bool tag_tracy_zones = !tt::tt_metal::getDeviceProfilerState(mesh_device_->impl().metal_env());
+    // The tag is a Tracy message: format it only while Tracy records messages (TracyMessage drops it otherwise, after
+    // the connect window of a process nobody profiles lapses), not on every enqueue.
+    const bool tag_tracy_zones = !tracy::GetProfiler().IsEmitSuppressed() &&
+                                 !tt::tt_metal::getDeviceProfilerState(mesh_device_->impl().metal_env());
 #endif
 
     // Iterate over all programs. Update dispatch commands per program to reflect
@@ -545,18 +555,24 @@ void FDMeshCommandQueue::enqueue_mesh_workload(MeshWorkload& mesh_workload, bool
             "use_prefetcher_cache: {}, program_cmd_seq.prefetcher_cache_used: {}",
             use_prefetcher_cache,
             program_cmd_seq.prefetcher_cache_used);
-        program_dispatch::update_program_dispatch_commands(
-            program.impl(),
-            program_cmd_seq,
-            mcast_launch_msg_wptr,
-            expected_num_workers_completed,
-            dispatch_metadata,
-            program_binary_status);
+        {
+            TT_HOST_TIMING_SCOPE(EnqUpdateCommands);
+            program_dispatch::update_program_dispatch_commands(
+                program.impl(),
+                program_cmd_seq,
+                mcast_launch_msg_wptr,
+                expected_num_workers_completed,
+                dispatch_metadata,
+                program_binary_status);
+        }
 
         const auto& local_devices = mesh_device_->impl().get_local_devices(device_range);
         sub_device_recorder.record(local_devices, program.get_runtime_id(), sub_device_id);
-        this->write_program_commands_to_devices(
-            local_devices, program_cmd_seq, dispatch_metadata.stall_first, dispatch_metadata.stall_before_program);
+        {
+            TT_HOST_TIMING_SCOPE(EnqWriteCommands);
+            this->write_program_commands_to_devices(
+                local_devices, program_cmd_seq, dispatch_metadata.stall_first, dispatch_metadata.stall_before_program);
+        }
         if (!covers_entire_mesh) {
             for (const auto* device : local_devices) {
                 chip_ids_in_workload.insert(device->id());

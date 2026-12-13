@@ -54,11 +54,19 @@ BufferShardingArgsImpl make_sharding_args_impl(std::optional<BufferDistributionS
 }  // namespace
 
 BufferShardingArgs::BufferShardingArgs(BufferShardingArgsImpl impl) :
-    impl_(std::make_unique<BufferShardingArgsImpl>(std::move(impl))) {}
+    impl_(std::make_shared<BufferShardingArgsImpl>(std::move(impl))) {}
 
-BufferShardingArgs::BufferShardingArgs() : BufferShardingArgs(BufferShardingArgsImpl{}) {}
+namespace {
+// Interleaved, no shard spec: one impl shared by every default BufferShardingArgs (copy-on-write).
+const std::shared_ptr<BufferShardingArgsImpl>& default_sharding_args_impl() {
+    static const auto impl = std::make_shared<BufferShardingArgsImpl>();
+    return impl;
+}
+}  // namespace
 
-BufferShardingArgs::BufferShardingArgs(std::nullopt_t) : BufferShardingArgs(BufferShardingArgsImpl{}) {}
+BufferShardingArgs::BufferShardingArgs() : impl_(default_sharding_args_impl()) {}
+
+BufferShardingArgs::BufferShardingArgs(std::nullopt_t) : impl_(default_sharding_args_impl()) {}
 
 BufferShardingArgs::BufferShardingArgs(BufferDistributionSpec buffer_distribution_spec) :
     BufferShardingArgs(
@@ -80,11 +88,14 @@ BufferShardingArgs::BufferShardingArgs(
     BufferShardingArgs(
         BufferShardingArgsImpl{std::move(buffer_distribution_spec), std::move(shard_spec), buffer_layout}) {}
 
-BufferShardingArgs::BufferShardingArgs(const BufferShardingArgs& other) : BufferShardingArgs(other.impl()) {}
+BufferShardingArgs::BufferShardingArgs(const BufferShardingArgs& other) : impl_(other.impl_) {
+    TT_FATAL(impl_ != nullptr, "BufferShardingArgs is in a moved-from state.");
+}
 
 BufferShardingArgs& BufferShardingArgs::operator=(const BufferShardingArgs& other) {
     if (this != &other) {
-        impl_ = std::make_unique<BufferShardingArgsImpl>(other.impl());
+        TT_FATAL(other.impl_ != nullptr, "BufferShardingArgs is in a moved-from state.");
+        impl_ = other.impl_;
     }
     return *this;
 }
@@ -108,6 +119,9 @@ const BufferShardingArgsImpl& BufferShardingArgs::impl() const {
 
 BufferShardingArgsImpl& BufferShardingArgs::impl() {
     TT_FATAL(impl_ != nullptr, "BufferShardingArgs is in a moved-from state.");
+    if (impl_.use_count() > 1) {
+        impl_ = std::make_shared<BufferShardingArgsImpl>(*impl_);  // copy on write
+    }
     return *impl_;
 }
 

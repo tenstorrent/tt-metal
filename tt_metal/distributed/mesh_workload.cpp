@@ -153,9 +153,10 @@ void MeshWorkloadImpl::compile(MeshDevice* mesh_device) {
     // handing those to the thread pool costs a worker wake-up and a join for no work. Only the
     // first compile of a multi-program workload does enough to be worth parallelizing.
     if (programs_.size() == 1 || this->is_finalized()) {
-        // Compile from main thread for homogeneous workloads
-        for (auto& [device_range, _] : programs_) {
-            this->compile_program(device_range, mesh_device);
+        // Compile from main thread for homogeneous workloads (each program directly: compile_program would look it
+        // up again by its range)
+        for (auto& [device_range, program] : programs_) {
+            program.impl().compile_and_allocate(mesh_device, false);
         }
     } else {
         for (auto& [device_range, _] : programs_) {
@@ -298,6 +299,10 @@ void MeshWorkloadImpl::generate_dispatch_commands(MeshCommandQueue& mesh_cq) {
     // These commands will be updated based on MeshDevice state when the
     // workload is enqueued.
     auto* mesh_device = mesh_cq.device();
+    const std::pair<int, uint64_t> generated_key{mesh_device->id(), *mesh_device->get_active_sub_device_manager_id()};
+    if (dispatch_commands_generated_for_ == generated_key) {
+        return;
+    }
     uint32_t prefetcher_cache_sizeB = mesh_device->impl().metal_context().dispatch_mem_map().ringbuffer_size();
 
     const uint32_t max_program_kernels_sizeB = get_finalized_metadata().max_program_kernels_sizeB;
@@ -306,6 +311,7 @@ void MeshWorkloadImpl::generate_dispatch_commands(MeshCommandQueue& mesh_cq) {
         program.impl().generate_dispatch_commands(mesh_device, use_prefetcher_cache);
     }
     this->use_prefetcher_cache_ = use_prefetcher_cache;
+    dispatch_commands_generated_for_ = generated_key;
 }
 
 bool MeshWorkloadImpl::runs_on_noc_multicast_only_cores() {
