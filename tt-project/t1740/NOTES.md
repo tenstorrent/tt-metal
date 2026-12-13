@@ -212,12 +212,12 @@ Exact next step (the wake after the render):
 5. Remove the 62 GB `dl/` on the host (`rm -rf /mnt/raid/smarton/fasth3-t1740`, our own folder) once the files are
    here and checked, and close ledger entry 9900 (`ttp machines change close 9900`). Before 08:00 PST 12-14.
 
-## 03:50 PST 12-13, run 6918: order 5220 (user order o715), same-model read
+## 03:43 PST 12-13, run 6918: order 5220 (user order o715), same-model read
 
 What changed for the order: before the LightX2V verdict, part (b) was done from records only (no device job):
 LightX2V start-picture clips of tt-metal main, of our branch with the speed defaults off, of our branch as served
 and of TT Console, one encode step, line B1 and whole-frame mean at frames 0, 2, 8, 24, 120, 242; then Console's
-deployment against ours item by item. Posted as the note `ROWS lx-same-model:` at 03:47 PST (text:
+deployment against ours item by item. Posted as the note `ROWS lx-same-model:` at 03:42 PST (text:
 tt-project/t1740/ROWS-lx-same-model.txt); the new number went to sulphur as note b367fb661d0f7ae8 (its text ran
 a little over the 1000 characters the order named; not resent).
 
@@ -244,3 +244,20 @@ Next step: unchanged ("Exact next step (the wake after the render)" above), with
 posted yet. If the 107-frame reference holds the bright end: the verdict says the gain is in tt-metal's port
 (main and ours alike), and the follow-up is a CPU bisect of main's port against the authors' code, not of our
 branch's defaults.
+
+## 03:50 PST 12-13, run 6918: the next wake's script and the twins' rows at frames 0, 8, 24, 96
+
+- `tt-project/t1740/lx107.sh` does points 2 and 3 of "Exact next step": fetch (resumes; exit 75 = run it again),
+  sha256 check, untar, the one encode with task 1419's line (post1420.sh line 28), `dark96.py` + `b1any.py`,
+  `first.py`. Output in `/home/smarton/fasth3/data/t1740/lx107/` (`b1.txt`, `first.txt`, `ref-lx-n107-s44.mp4`).
+  Not run yet on the reference (it does not exist yet); syntax and killscan checked. If the fetch is slow, start it
+  with `ttp detach lxfetch --idle-ok "fetch from yyz2-c31u02" -- bash tt-project/t1740/lx107.sh`.
+- `tt-project/t1740/dark96.py`: dark1740.py with frame 96 in place of 38.
+- The twins are read already (`/home/smarton/fasth3/data/t1740/lx107/dark96-twins.txt`), seed 44, 243 frames, B1
+  offset f0 f8 f24 f96 | bright end f8 f24 f96:
+  as served (t1712 enc)   -1.31 -0.31 -0.40 -0.49 | +2.10 +2.10 +2.45  (missed)
+  served raw twin (t1419) -1.19 -0.28 -0.37 -0.29 | +2.45 +2.21 +2.68  (missed)
+  Console                 -0.73 -0.38 -0.64 -0.73 | +0.82 +0.35 +0.47  (holds)
+  main ef845e9eb28a       -1.66 -0.56 -0.62 -0.31 | +3.38 +3.49 +3.96  (missed)
+  The reference's row goes beside these: bright end near 0 = the gain is tt-metal's port (main and ours);
+  +2 or more = the model's.
