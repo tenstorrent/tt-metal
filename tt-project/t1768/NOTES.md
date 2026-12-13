@@ -106,3 +106,34 @@ Exact next step: pick the box (lock probes), adapt job1768.sh's paths to that bo
   send1768.sh (chain: occupancy check, `ttp lock --timeout 600 yyz2-d30u08`, stage inside the lock, job detached on the
   box, pull without frames.yuv, box-hours); ledger entry; killscan; commit; (5) `ttp detach hf1768 --idle-ok ...`;
   hand off waiting with the records finding in the message.
+
+## State at 09:56 PST 12-13 (6th compaction; ONE confirming job is all that is left)
+
+The coordinator's 09:47 PST update (wins over the spec): the owner's word (message id 5355, 09:38 PST) settles the
+question from the record pair of task 1659 (frame 24: ours -6.49, the authors' code -6.35): the darkening is the
+model's own, the serving project's host-side brightness lock stays. Left for this task: ONE confirming row on today's
+tip on the serving project's sheet case, at most 600 s, behind the jobs of tasks 1771, 1773 and 1762 on yyz2-d30u08
+(not yyz2-d35u02). No authors' render, no second job, no defaults-off arm, no code task.
+
+The serving project's case (its reply bcf088e01e1a5835; folder /home/smarton/ltx-fasth3-share/t10793, read only):
+- weights h3-hyperflow-r2v, task ref2va, 1344x768, 243 frames, seeds 42-44, no negative prompt, tree 54bc1bd94258.
+- pipeline call: `pipeline(text, num_frames=243, height=768, width=1344, seed=..., num_inference_steps=9,
+  references=[MiniMaxH3Reference(image=sheet), MiniMaxH3Reference(image=first, anchor="first")], on_event=...)`
+  (sheet first, start picture second). `num_inference_steps=9` is the HyperFlow default (8 forwards).
+- "pinned" is host post-processing after the decode (luma fit of frame 0, frame 0 replaced by the cover-cropped
+  picture with a 4-frame hand-off), not a pipeline argument. Its rows' "frame 0" is therefore the picture itself.
+- its measure (driver/dark.py): Y plane in limited-range codes, 5x5 box mean, still = |y24-y8|<3 & |y120-y24|<6,
+  fit Y[n] = a*Y[0] + b over still pixels, shadows = a*30+b-30, highlights = a*220+b-220, whole frame.
+- its rows without the lock, f24 shadows/highlights: seed 42 -6.2/-5.0, seed 43 -7.9/-4.7, seed 44 -6.8/-6.2;
+  whole-frame mean f24/f120: -7.4/-8.4, -6.8/-4.7, -8.5/-9.6.
+
+Our job: seed 44 first (42, 43 only if they fit), tip Python tree cbe00d7cae34 on build a29b7b89691c (the tip's
+build key differs in one C++ file, profiler terminate at mesh close, no arithmetic), raw decoded frames (no pin, no
+luma fit, no mp4 encode: said in the row). The row reads frames 24 and 120 against raw frame 0 and against the
+cover-cropped start picture, with the fit above. Inputs: /home/smarton/fasth3/data/hf-ref2v-dark/in/ (sheet.jpg,
+first.jpg, prompt_h3.txt, sha256 equal to the share's).
+
+Next step: drive1768.py and job1768.sh changed to that case, send1768.sh (one job) launched with
+`ttp detach hf1768 --idle-ok ...`; ledger entry for yyz2-d30u08; `ttp obligation progress o772` by 11:20 PST; hand off
+`waiting`. When the row reads: note `ROWS hf ref2v confirm: confirms|does not confirm ...`, one reply to the serving
+project (`ttp note --reply bcf088e01e1a5835`), receipt o772, result.json.

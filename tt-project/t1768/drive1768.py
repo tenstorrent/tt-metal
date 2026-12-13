@@ -36,7 +36,7 @@ W, H, B = 1344, 768, 16
 G = 219.0 / 255.0
 FORWARDS = 8
 D2 = [0, 2, 8, 24, 60, 120] if FRAMES > 121 else [0, 2, 8, 24, 60, 96]
-FIRST_CLIP_S = 330.0  # a guess for the first clip of a process (it also compiles); only for fitting the budget
+FIRST_CLIP_S = 200.0  # a guess for the first clip of a process (it also compiles); only for fitting the budget
 SWITCHES = ("MINIMAX_H3_DIT_FSDP", "MINIMAX_H3_DYNAMIC_LENGTH", "MINIMAX_H3_LOWRES_STEPS", "MINIMAX_H3_PROMPT_REUSE",
             "MINIMAX_H3_LORA_STRENGTH", "MINIMAX_H3_VIDEO_SHIFT", "MINIMAX_H3_AUDIO_SHIFT", "H3_SOL_ATTN", "LTX_TRACED",
             "MINIMAX_H3_WARMUP_SKIP_DECODE_WARM")

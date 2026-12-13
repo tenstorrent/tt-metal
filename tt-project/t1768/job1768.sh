@@ -1,14 +1,14 @@
 #!/bin/bash
-# t1768, box side (yyz2-d35u02, from t1735/job1735d.sh): one device job of HyperFlow 8 reference-to-video on the tip tree.
+# t1768, box side (yyz2-d30u08, from t1735/job1735d.sh; build a29b7b89691c: the tip's build differs only by the profiler terminate at mesh close): one device job of HyperFlow 8 reference-to-video on the tip tree.
 #   job1768.sh <tag> <budget s 150..570> <label> <served|off> [seeds] [frames]
 # served: serving's HyperFlow keys. off: those plus every speed default of ours off (the hfo list of t1419/run1419.sh).
 # Exit 0: all seeds done. 7: stopped at a clip boundary or by the budget (send again). 75: box not free. Else: failed.
 set -uo pipefail
 TAG=${1:?tag}; BUDGET=${2:?budget}; L=${3:?label}; MODE=${4:?served|off}; SEEDS=${5:-42,43,44}; FRAMES=${6:-243}
 START=$(date +%s)
-T=/mnt/raid/smarton/fasth3-d35u02; Q=$T/t1768; B=$T/build-7521c0d87053; W=$T/tree-cbe00d7cae34; DRV=$Q/drive1768.py
+T=/mnt/raid/smarton/fasth3-d30u08; Q=$T/t1768; B=$T/build-a29b7b89691c; W=$T/tree-cbe00d7cae34; DRV=$Q/drive1768.py
 AD=$T/models/lightx2v-h3-turbo/minimax_h3_hyperflow_8step_v1.0.safetensors
-[ "$(hostname -s)" = bh-glx-803-d35u02 ] || { echo "job1768: not yyz2-d35u02"; exit 2; }
+[ "$(hostname -s)" = bh-glx-803-d30u08 ] || { echo "job1768: not yyz2-d30u08"; exit 2; }
 { [ "$BUDGET" -ge 150 ] && [ "$BUDGET" -le 570 ]; } || { echo "budget 150..570"; exit 2; }
 case $TAG$L in *[!A-Za-z0-9_-]*) echo "tag/label chars"; exit 2 ;; esac
 case $SEEDS$FRAMES in *[!0-9,]*) echo "seeds/frames chars"; exit 2 ;; esac
