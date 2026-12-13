@@ -93,7 +93,7 @@ Measure only, no_push. Order: message 5239 (obligation o724, due 10:30 PST 12-13
      (`ttp lock yyz2-c21u08 -- ssh yyz2-c21u08 "bash /mnt/raid/smarton/fasth3-c21u08/t1758/drv/box1758.sh folder <run> <dir>"`),
      what is staged (ledger entry #9949), `no_push` "measure only".
 
-## State 09:50 PST 12-13 (run 7010: all rows in, table written)
+## State 09:40 PST 12-13 (run 7010: all rows in, table written)
 - The chain ended rc 1 only because the route to the box dropped at 09:34 PST during the last CPU send (rc 255). The CPU job for
   clips b,c went on on the box and ended `RESULT DONE` at 09:38 PST. Pulled out/ and jobs/ by rsync at 09:40 PST.
 - `python3 tt-project/t1758/table1758.py --write` exits 0: 20 of 20 rows inside the tolerance, device run 2 = run 1 on every
@@ -104,7 +104,7 @@ Measure only, no_push. Order: message 5239 (obligation o724, due 10:30 PST 12-13
   jobs that ran (tt mode); its clip list is the only new part and was not run on a device.
 - Left: ROWS note, obligation receipt o724, result.json. Nothing runs on the box for this task.
 
-## State 10:05 PST 12-13 (run 7010: handed off done)
+## State 09:45 PST 12-13 (run 7010: handed off done; the commit messages say 09:50 and 10:05 PST, those labels were ahead of the clock)
 - Table committed (54e8b41ee68b; `chain/` is ignored state and stays untracked: tp-commit refuses a directory path).
 - `ROWS scorer-wide:` note posted; `ttp obligation receipt o724` recorded; box hours were recorded by the chain (478, 97, 145 s).
 - Folder mode of box1758.sh: its clip-list lines checked off the device (tag = basename, empty and non-mp4 files skipped,
