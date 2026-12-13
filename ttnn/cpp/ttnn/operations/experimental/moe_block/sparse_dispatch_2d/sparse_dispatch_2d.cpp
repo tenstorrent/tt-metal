@@ -52,7 +52,6 @@ Tensor sparse_dispatch_2d(
     const SparseDispatch2dParams params{
         .plan_key = resources.plan_key(),
         .group = dispatch_group(resources),
-        .manifest_batch = kManifestBatch,
         .pack = default_pack(row_bytes, resources.fabric_max_payload_bytes()),
         .ports = state.ports,
     };

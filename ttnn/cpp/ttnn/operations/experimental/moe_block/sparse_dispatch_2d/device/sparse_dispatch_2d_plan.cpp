@@ -4,6 +4,7 @@
 
 #include "sparse_dispatch_2d_plan.hpp"
 
+#include <algorithm>
 #include <set>
 #include <utility>
 
@@ -24,6 +25,18 @@ bool has_port(const MeshPlan& plan, ChipCoord chip, Dir d) {
 
 }  // namespace sparse_dispatch_2d_detail
 
+uint32_t axis_hops(uint32_t size, bool wrap, const std::vector<uint8_t>& ring) {
+    if (!wrap) {
+        return size - 1;
+    }
+    namespace lay = sparse_dispatch_2d_layout;
+    uint32_t longest = 0;
+    for (uint8_t entry : ring) {
+        longest = std::max({longest, lay::kSpanForward.get(entry), lay::kSpanBackward.get(entry)});
+    }
+    return longest;
+}
+
 PortWiring wiring(const MeshPlan& plan, ChipCoord chip, Dir d) {
     using namespace sparse_dispatch_2d_detail;
     const auto& topo = plan.topo;
@@ -34,8 +47,6 @@ PortWiring wiring(const MeshPlan& plan, ChipCoord chip, Dir d) {
     const auto behind = topo.neighbor(chip, opposite(d));
     if (behind && has_port(plan, *behind, d)) {
         w.ring_mask |= 1;
-    } else if (!has_port(plan, chip, opposite(d)) && !has_port(plan, chip, pa) && !has_port(plan, chip, ma)) {
-        w.ring_mask |= 1 | 8;  // (the link from the port d's neighbour ends here)
     }
     const auto src_plus = topo.neighbor(chip, ma);  // a row moving + arrives from the - side
     if (src_plus && has_port(plan, *src_plus, pa)) {
@@ -48,15 +59,10 @@ PortWiring wiring(const MeshPlan& plan, ChipCoord chip, Dir d) {
     const ChipCoord peer = port->peer;
     const uint32_t k_turn = is_plus(d) ? 1 : 2;  // (ring 1 at the neighbour if this port moves rows +, else ring 2)
     const std::array<std::pair<Dir, uint32_t>, 3> targets = {{{d, 0}, {pa, k_turn}, {ma, k_turn}}};
-    bool any = false;
     for (size_t s = 0; s < 3; ++s) {
         const auto [t, k] = targets[s];
         const uint32_t on = has_port(plan, peer, t) ? 1 : 0;
         w.streams[s] = StreamWiring{.on = on, .target = t, .ring = k};
-        any = any || on;
-    }
-    if (!any) {
-        w.streams[0] = StreamWiring{.on = 2, .target = opposite(d), .ring = 0};
     }
     return w;
 }
@@ -73,19 +79,13 @@ std::vector<tt::tt_metal::CoreRange> port_cell_ranges(const PortCores& cores) {
 }
 
 CbSizes cb_sizes(
-    const MeshTopology& topo,
-    uint32_t S,
-    uint32_t row_bytes,
-    uint32_t plan_bytes,
-    uint32_t group,
-    uint32_t manifest_batch) {
-    const auto ml = manifest_layout(topo.R, topo.C, topo.wrap_x, topo.wrap_y, S);
+    uint32_t manifest_entries, uint32_t row_bytes, uint32_t plan_bytes, uint32_t group, uint32_t manifest_batch) {
     return CbSizes{
         .rows = 2 * group * row_bytes,
         .meta = 2 * group * META_PAGE,
         .plan = plan_bytes,
-        .stage = 3 * 2 * manifest_batch * sparse_dispatch_2d_layout::kEntryBytes,
-        .manifest = ml.total_entries * sparse_dispatch_2d_layout::kEntryBytes,
+        .stage = 3 * manifest_batch * sparse_dispatch_2d_layout::kEntryBytes,
+        .manifest = manifest_entries * sparse_dispatch_2d_layout::kEntryBytes,
     };
 }
 

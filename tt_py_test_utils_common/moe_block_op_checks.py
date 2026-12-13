@@ -17,6 +17,7 @@ program profiler (no Tracy build, no CSVs). Lives here so model tests and ttnn t
 
 import os
 import statistics
+from contextlib import contextmanager
 
 import torch
 from loguru import logger
@@ -32,6 +33,21 @@ BLOCK_OPS = {
     "routed_experts_combine": "moe_block/routed_experts_combine/device/kernels",
     "moe_tail": "moe_block/moe_tail/device/kernels",
 }
+
+
+@contextmanager
+def check_dispatch_landing(mesh_device, arena, expected_word):
+    """Check that chip 0 actually sent a fresh encoded first page to chip 1."""
+    # sparse_dispatch_2d_layout.hpp maps worker 0 to logical (6, 7).
+    # The first incoming page starts at the arena base plus kOffset (two SFPU vectors).
+    core, chip = ttnn.CoreCoord(6, 7), ttnn.MeshCoordinate(0, 1)
+    address = arena.buffer_address() + 128
+    ttnn.synchronize_device(mesh_device)
+    ttnn.experimental.reload.write_core_l1(mesh_device, core, address, [0xDEADBEEF] * 4, chip)
+    yield
+    ttnn.synchronize_device(mesh_device)
+    words = ttnn.experimental.reload.read_core_l1(mesh_device, core, address, 16, chip)
+    assert list(words) == [expected_word] * 4, f"expected a fresh encoded row in the current arena, got {list(words)}"
 
 
 class DeterminismMarker:
