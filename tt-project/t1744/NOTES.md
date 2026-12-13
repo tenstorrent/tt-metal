@@ -41,3 +41,20 @@ Next:
 4. Note `ROWS kept-encoder check: PASS|DIFFERS ...`; on a pass of both: line 1 of
    `/home/smarton/fasth3/private/serve/LTX-RT-SERVE.txt` to f262f850d736a5d96a7d83b9b98b5c227199890a and one
    note to sulphur; then result.json (cells lx-pair, eros-pair, serve-line; no_push).
+
+## State 2026-12-13 00:52 PST (run 6847): chain running
+
+- Staged on yyz2-d30u08 00:42 PST: `t1744/tree-f262f850d736` (cp -al of `t1725/tree-a03c58046a92`, 4 files + COMMIT
+  copied), `drive1744.py`, `job1744.sh`; 7 files sha-equal with the host (`/home/smarton/fasth3/data/t1744/stage/`).
+- Ledger: change #9860 (yyz2-d30u08), #9861 (blx04 data folder). Quad told (note bb203bbb8ac12eb7).
+- Chain: `ttp detach chain1744` from run 6847, started 00:45 PST; log `/home/smarton/fasth3/data/t1744/chain.log`,
+  rc file `tt-project/state/runs/6847/chain1744.rc`. At 00:50 PST job lx-1 waited on the box lock behind a Quad job.
+  If the chain died with the run (no process, no `CHAIN END` line): start it again the same way; it resumes
+  (`chain.state` holds finished models, a finished arm is skipped on the box).
+- Judge: `python3 tt-project/t1744/judge1744.py` (rows per arm and `VERDICT <m>: PASS|DIFFERS`), plus the job logs
+  `/home/smarton/fasth3/data/t1744/jobs/<m>-<n>.log` (the box's own BYTES line and load-cache counts).
+- Box hours: send1744.sh adds each job's seconds itself.
+- If lx fails at the warm-up because `anc` cannot bind at 79872: send by hand with the fallback
+  `bash tt-project/t1744/send1744.sh lx-<n> 540 lx 77824:anc wanc-s42,va-s42,vb-s42,va-s42` (detached), same for eros,
+  and say in the rows "one clip without an audio reference first" (judge expects 6 files: the wanc clip adds 2,
+  so read its VERDICT line by hand then).
