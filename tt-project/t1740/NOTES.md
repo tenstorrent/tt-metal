@@ -745,6 +745,15 @@ The NEXT list above is replaced by this section.
   Do not run them: gofold1770.sh and readfold1770.sh name yyz2-d26u08.
 - Small local leftovers in my own data folder on the project host: /home/smarton/fasth3/data/t1740/fold/ (stage, c31-out).
 
+- 10:09 PST: model-free job hb1770b (tt-project/t1740/hb1770.sh, detached from run 7011, rc file
+  tt-project/state/runs/7011/hb1770b.rc) reads the render's state every 50 minutes (one read-only ssh under the CPU lock
+  of yyz2-c31u02) and records it: a counted result for each new line of the render's progress.jsonl, a progress line on
+  o772 at each new line or every second round. It ends by itself when the render's rc file exists or at 00:20 PST 12-14.
+  To end it earlier: `mkdir -p /home/smarton/fasth3/data/t1740/lx243 && touch /home/smarton/fasth3/data/t1740/lx243/hb.stop`
+  or `tt-project/harness/bin/ttp detach --stop /home/smarton/fasth3/tt-metal/tt-project/state/runs/7011/hb1770b.rc`.
+  At 10:08 PST the render had 1 progress line (stage text, 69 s): still in forward 0 since 08:23 PST.
+- Lane yyz2-d30u08 at 10:06 PST: held by task 1768, 1 waiting: the lane clean (ledger 9962) waits.
+
 NEXT (in this order):
 1. Fold check: skipped, nothing to read (see above).
 2. Lane yyz2-d30u08: tasks 1771, 1773 and 1762 go first; when the lock is free:
