@@ -135,3 +135,10 @@ chain1745.log (if the chain still runs then: hand off `waiting` on chain1745.rc 
 - eqstreamA: order eq/order-A.txt = Flash arms (first+last, then text), then order-B reversed (so A helps B's tail when it ends). eqstreamB: eq/order-B.txt, guard: waits while 1-min load > 30. Priority of B: start-picture rows whose delivered flicker is worse than Console's (ErosMax 1 pass, LightX2V... Flash a, Mystic), then first+last rows, text rows, then the other start-picture rows.
 - 60 clips in all (18 Flash + 42 non-Flash); done at 01:53: 2 Flash encodes (sol6 s42, stock s42).
 - Next: eq1745.py when Flash eq/m figures exist; table with what is in at 03:00 PST; DONE once delivered columns and the priority rows are in.
+
+## State 02:08 PST 12-13 (run 6898, 02:05 update)
+- yyz2-c31u02 checked (path, ~/ttb-spill, ~/t13330, /opt, libs, python av/cv2): no ffmpeg or libx264; none may be brought. Stay on the project host; nothing changed on that box (no ledger entry).
+- Project host ffmpeg 4.4.2-0ubuntu0.22.04.1 with libx264. Load 39 at 02:03 PST, so stream B (guard >30) waits; stream A (Flash) alone runs.
+- 3 of 60 equal-encode clips done at 02:03 PST. Estimate: Flash 18 end ~03:25 PST, all ~06:30-07:00 PST. 04:00 PST equal-encode line at risk for non-Flash rows (noted via ttp note + o705 progress).
+- chain1745 still runs (lines-del 4 of 6 done 01:52 PST, then 6 camera reads); eqcons1745 runs.
+- Next (02:35 PST): if chain1745 ended (CHAIN-END in state/runs/6850/chain1745.log): finish1745.sh, eq1745.py on eq/m, table with equal-encode columns as follows/in, ROWS notes, DONE when delivered columns and the Flash equal-encode rows are in.
