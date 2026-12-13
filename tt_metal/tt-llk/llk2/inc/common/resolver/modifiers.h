@@ -71,6 +71,9 @@ struct matmul_modifiers
     bool transpose_in1 = false;
     // Add into acc, the FPU's MVMUL form. Not ported: false, a matmul that overwrites acc.
     bool accumulate = true;
+    // Compile-time configured state (spec A1, scope form): the calling thread still holds this call's
+    // configuration (an earlier call of the same plan, nothing configuring the unit since).
+    bool kept = false;
 };
 
 // copy(src, acc): L1 tiles -> Dest. At most one of .transpose and .bcast.
