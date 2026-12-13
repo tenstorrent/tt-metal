@@ -53,3 +53,19 @@ Next, in order (one CPU process at a time, each seconds):
    against the pictures, arms lx-fl, lxr-fl, lxr-rfl, hfr-fl, hfr-rfl).
 3. fix COLOUR.md.part3 (export/read bullet said "within 0.4": wrong) and 2e wording in page1795.py; run page1795.py.
 4. second `COLOUR` note; tp-commit t1795 files; `ttp obligation receipt o879`; result.json (done, no_push).
+
+## State at 15:56 PST: all evidence in, answer is NO
+
+- colour1795b.json: whole pixel tensors equal (max abs diff 0.0: start path / anchored ref / free ref / authors').
+- frames1795.json: anchored frames against their pictures, slope 1.00-1.03, r 0.999 on all five recorded arms
+  (range step would be 0.86 / 1.16). LightX2V reference route: even -3.1 / -2.3 under the pictures; plain
+  first + last: -1.2 / -0.7.
+- decode1795.json (side finding): a frame read from a video file loses 1.26 levels (0.73 full range) in the
+  library's default YUV to RGB conversion (packing_ref2va.py:741); stored Y is right (+0.03); accurate rounding
+  (`frame.reformat(format="rgb24", interpolation=0x40000 | 0x2000 | 4)`) reads it back to +0.03. Not fixed here:
+  it is not the dip (46-65 levels), and the authors' code reads the same way. Handed on as a follow-up.
+- Page: /home/smarton/fasth3/private/ref-colour/COLOUR.md (page1795.py builds it from part1 + JSONs + part3).
+- Notes posted: COLOUR (pictures) about 15:25 PST, COLOUR (video files, device rows, output side) about 15:50 PST.
+- Obligation o879: receipt recorded.
+- Scripts tp-committed on fasth3-opt: 6d8c77ca542f, d96379bc2575, 0f4537d9c614, 27b8aeda987c.
+- No code change, no device job, nothing put on yyz2-d30u08. Left: result.json (done, no_push).
