@@ -4,6 +4,8 @@
 
 #include "impl/buffers/buffer_impl.hpp"
 #include <tt_stl/fmt.hpp>
+#include <cstdio>
+#include <cstdlib>
 #include "fd_mesh_command_queue.hpp"
 #include <tt-metalium/experimental/host_timing.hpp>
 
@@ -1733,6 +1735,20 @@ void FDMeshCommandQueue::record_end() {
                 // Binary too large for the prefetcher cache. Reset the cache so that later
                 // programs can reload it from scratch.
                 this->reset_prefetcher_cache_manager();
+            }
+            static const bool dbg_log = std::getenv("TT_METAL_TRACE_ALLOC_LOG") != nullptr;
+            if (dbg_log) {
+                std::fprintf(
+                    stderr,
+                    "TRACE_PREFETCH i=%u send_binary=%d pf_cache_used=%d kernel_bins=%u pf_cached=%d pf_cache_size=%u\n",
+                    node_idx,
+                    (int)node.dispatch_metadata.send_binary,
+                    (int)cached_program_command_sequence.prefetcher_cache_used,
+                    (unsigned)cached_program_command_sequence.kernel_bins_sizeB,
+                    (int)(node.dispatch_metadata.send_binary && cached_program_command_sequence.prefetcher_cache_used
+                              ? node.dispatch_metadata.prefetcher_cache_info.is_cached
+                              : 0),
+                    (unsigned)this->prefetcher_cache_sizeB_);
             }
 
             auto& worker_launch_msg_state = worker_launch_message_buffer_state[*sub_device_id];
