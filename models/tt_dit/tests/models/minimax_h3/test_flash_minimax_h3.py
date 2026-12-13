@@ -448,6 +448,7 @@ def test_flash_s_balanced_pins_run_at_the_10_s_first_last_rung_on_the_measured_c
     # 77824 tokens over 8 devices: not the 15 s first + last rung (14208 rows) and no text rung.
     assert pipeline._balanced_pin_rows() == frozenset({9728})
     assert {canvas: pipeline._balanced_pins_at(77824, canvas) for canvas in canvases} == canvases
+    assert {canvas: pipeline._balanced_pins_at(79872, canvas) for canvas in canvases} == canvases, "the floor's gate"
     assert all(pipeline._balanced_pins_at(73728, canvas) for canvas in canvases), "a rung without the pins: one trace"
     monkeypatch.setenv("MINIMAX_H3_AGMM_MODE", "accurate")
     assert pipeline._balanced_pin_rows() == frozenset(), "the off value: a mode asked in the environment"
@@ -459,7 +460,7 @@ def test_flash_s_balanced_pins_run_at_the_10_s_first_last_rung_on_the_measured_c
     # The transformer hands those rows down: there to_qkv and ff1 run BALANCED's blocking with its Dst accumulation.
     # At the 10 s text rung's rows, and at the pinned rows with the gate off, they read the table with their own
     # compute config; on puts the pins back. to_out, which BALANCED does not pin, always reads the table.
-    transformer = _one_block_transformer(monkeypatch, {9728}, balanced_rows={9728})
+    transformer = _one_block_transformer(monkeypatch, {9728, 9984}, balanced_rows={9728})
     block = transformer.transformer_blocks[0]
     attn = block.attn
     for rows, on in ((9728, None), (73728 // 8, None), (9728, False), (9728, True)):  # None: as built
@@ -474,6 +475,7 @@ def test_flash_s_balanced_pins_run_at_the_10_s_first_last_rung_on_the_measured_c
             (pinned, not pinned)
         ] * 2
         assert "default_block_size" in attn._agmm_kwargs(attn._out_pins, 7168, 1344, x)
+        assert attn.agmm_table_floor_rows == block.agmm_table_floor_rows == ({9728} if on is False else {9728, 9984})
     assert (ff1_pin := block._ff1_pins[9728].matmul_config).M_block_size == 8 and ff1_pin.N_block_size == 16
 
 
