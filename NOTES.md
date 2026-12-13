@@ -81,3 +81,7 @@ Next steps, in order:
   Check: `ttp detach --check /home/smarton/fasth3/tt-metal/tt-project/state/runs/7040/t1779-clean.rc`.
 - Order o843 (next Flash arm on top of T2): the coordinator started task 1781 for it; no follow-up from this task.
 - Nothing left but the hand-off (result.json).
+
+## 12:49 PST: closed
+- Box clean-up ran at 12:45 PST: /mnt/raid/smarton/fasth3-c21u08/t1779 removed, ledger entry 9997 closed.
+- Hand-off written (run 7040, status done). Nothing left to do.
