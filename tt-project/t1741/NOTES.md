@@ -103,3 +103,39 @@ To do at the wake (exact next step):
 
 Order o706 (message id 5171, 00:50 PST): its text reached this run cut after part (2) (Flash 79872 landing stands;
 voice verdict at 02:30 PST). Neither part is on this task; nothing changed for it. Read the rest at the wake.
+
+## Run 6919 (03:04 to 03:20 PST 12-13): step 2 started
+
+Console gate (coordinator update 03:07 PST, message id 5154 before it): Console rows are in
+(`/home/smarton/fasth3/private/best-timings/TABLE.md`, section "Against TT Console LightX2V"). No pair is skipped:
+pair a for row 1 (worse than Console on A, B1, B2, B3); pair b for row 3 (worse on B1 only: say in the report that its
+flicker line is level with or better than Console and that `MINIMAX_H3_REFINE_DENOISE=0.2` was picked for flicker with
+no luma record, task 1360); pair c for row 11 (worse on A, B1, B2, D, E).
+
+Tree and build: Python tree = ltx-rt tip 3dba04a274bc (checked with `git ls-remote` at 03:10 PST). yyz2-d30u08 has no
+build-7521c0d87053: its lane build is a29b7b89691c, the build of all of task 1712's records. The two differ in
+ttnn/tt_metal/runtime only by the dispatch kernel fix (`tt_metal/impl/dispatch/kernels/cq_dispatch_subordinate.cpp`).
+stage1741.sh and job1741.sh pick the build per box (a29b7b89691c on d30u08, 7521c0d87053 elsewhere); commit 054fb40fdd9b.
+The report says: tree 3dba04a274bc on build a29b7b89691c, one dispatch kernel fix apart from the tip's build.
+
+Box: yyz2-d30u08 (yyz2-d35u02 was busy with Quad's soak since 02:55 PST). Staged under the lock (rc 0, log
+`/home/smarton/fasth3/data/t1741/stage-d30u08.log`): tree-3dba04a274bc (BUILD a29b7b89691c), in/t1741, bin/job1741.sh,
+tasks/t1741.env. v1t leaf present, no v1tm025 leaf (pair c is sent with `build`). Ledger entry #9898 (expires 3d; undo:
+`ssh yyz2-d30u08 'cd /mnt/raid/smarton/fasth3-d30u08 && rm -rf tree-3dba04a274bc in/t1741 bin/job1741.sh tasks/t1741.env t1741 jobs/t1741-*'`).
+Line to Quad sent (note id 58199197e57fbcb2).
+
+Chain: `run1741.sh yyz2-d30u08` (commit e29a2d23de48) started detached at 03:14 PST, pid 2730563:
+log `tt-project/state/runs/6919/run1741.log`, rc `tt-project/state/runs/6919/run1741.rc`. It runs pairs a, b, c in
+order by chain1741.sh (570 s a job, lock free between jobs, up to 5 chain calls a pair). First job
+t1741-em-b1741-1-111407 took the lock at 03:14 PST. Per pair one line in `/home/smarton/fasth3/data/t1741/chain/pairs.rc`
+(`<pair> <label> <rc> <calls> <time>`; rc 0 done and twin equal, 6 job failed, 7 not done, 8 twin differs, 75 busy).
+retry_when: `tt-project/harness/bin/ttp detach --check /home/smarton/fasth3/tt-metal/tt-project/state/runs/6919/run1741.rc`
+
+Next step at the wake:
+1. `cat /home/smarton/fasth3/data/t1741/chain/pairs.rc`; per label `chain/<label>.twin` and `<label>.TWIN-OK`;
+   rows in `/home/smarton/fasth3/data/t1741/out/<label>/results.jsonl` (tree, load1). A failed job: quote its last 20
+   log lines and first error line. A hung or killed job or chip trouble: one urgent note to Quad, take the other box.
+   A pair not done (rc 7 or 75): `run1741.sh yyz2-d30u08 "<pairs left>"` detached again.
+2. Measures per pair (step 3 above), VBench with `fasth3-score --list` detached, pairs to
+   `/home/smarton/fasth3/private/eros-mystic-levers/`, ROWS notes, hand-off with `message` (the chat answer).
+3. At the end: undo and close ledger #9898 once the clips are pulled (or leave it open with its 3d expiry and say so).
