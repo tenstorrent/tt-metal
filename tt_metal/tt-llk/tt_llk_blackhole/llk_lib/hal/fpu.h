@@ -4,10 +4,14 @@
 
 #pragma once
 
+#include <cstddef>
 #include <cstdint>
+#include <type_traits>
+#include <utility>
 
 #include "cfg/detail/mmio_read.h"
 #include "ckernel.h"
+#include "move.h"
 #include "utils/address_modifier.h"
 #include "utils/helpers.h"
 #include "utils/operation.h"
@@ -264,22 +268,22 @@ inline constexpr __attribute__((always_inline)) void validate(const Pool operati
 
 constexpr std::uint32_t value(const SrcBBroadcast broadcast)
 {
-    return static_cast<std::uint32_t>(broadcast);
+    return hal::to_underlying(broadcast);
 }
 
 constexpr std::uint32_t value(const SrcBRowBroadcast broadcast)
 {
-    return static_cast<std::uint32_t>(broadcast);
+    return hal::to_underlying(broadcast);
 }
 
 constexpr std::uint32_t value(const DestWriteMode mode)
 {
-    return static_cast<std::uint32_t>(mode);
+    return hal::to_underlying(mode);
 }
 
 constexpr std::uint32_t value(const SourceRelease release)
 {
-    return static_cast<std::uint32_t>(release);
+    return hal::to_underlying(release);
 }
 
 constexpr std::uint32_t eltwise_operation(const Eltwise operation)
@@ -335,6 +339,26 @@ constexpr std::uint32_t pool_operation(const Pool operation)
                                                          0 /*max_pool_index_en*/,
                                                          operation.dest_row_offset /*dst*/);
 }
+
+template <auto Options>
+inline constexpr bool is_transfer = move::detail::is_transfer<std::remove_cv_t<decltype(Options)>>;
+
+template <auto Options>
+inline constexpr bool is_span = move::detail::is_span<std::remove_cv_t<decltype(Options)>>;
+
+template <auto Options, std::size_t... Index>
+inline __attribute__((always_inline)) void run_span(std::index_sequence<Index...>)
+{
+    (hal::detail::run_immediate<move::detail::encode(Options, Index)>(), ...);
+}
+
+// One guarded slot per possible instruction; the guards fold away when rows is a constant.
+template <typename Source, typename Destination, std::size_t... Slot>
+inline __attribute__((always_inline)) void run_span(const move::Span<Source, Destination> options, std::index_sequence<Slot...>)
+{
+    const std::uint32_t count = move::detail::instruction_count(options);
+    ((Slot < count ? hal::run(hal::detail::make_operation(move::detail::encode(options, Slot))) : void()), ...);
+}
 } // namespace detail
 
 /** @brief Return whether eltwise options can be encoded without truncation. */
@@ -366,6 +390,11 @@ constexpr bool is_valid(const Pool operation)
  * MatrixUnit.matmul({.address_modifier = address_modifier, .release = SourceRelease::None});
  *
  * constexpr std::uint32_t mvmul = MatrixUnit.operation().matmul<Matmul {.release = SourceRelease::SrcA}>();
+ *
+ * namespace mv = hal::move;
+ * MatrixUnit.transfer<mv::Transfer<mv::Dst, mv::SrcB> {.from_row = 0, .to_row = 16, .number_of_rows = mv::rows::Four}>();
+ * // A face as four MOVD2B: Dst rows 0..15 to SrcB rows 16..31, where AddrMod0 advances no row counter.
+ * MatrixUnit.transfer<mv::Span<mv::Dst, mv::SrcB> {.to_row = 16, .rows = mv::rows::Face}>();
  * @endcode
  */
 class Fpu
@@ -446,6 +475,43 @@ public:
             detail::validate(options);
             return hal::detail::make_operation(detail::pool_operation(options));
         }
+
+        /**
+         * @brief Encode one row move (MOVA2D, MOVB2D, MOVD2A, MOVD2B or MOVB2A).
+         *
+         * @tparam Options: A hal::move::Transfer.
+         */
+        template <auto Options>
+        [[nodiscard]] constexpr hal::Operation transfer() const
+        {
+            static_assert(detail::is_transfer<Options>, "operation().transfer() encodes one hal::move::Transfer; issue a Span with MatrixUnit.transfer()");
+            if constexpr (detail::is_transfer<Options>)
+            {
+                static_assert(
+                    !move::detail::selects_four_row_mova2d(Options),
+                    "one-row MOVA2D with an odd address modifier is experimental: use hal::fpu::experimental::transfer");
+                static_assert(move::detail::selects_four_row_mova2d(Options) || move::is_valid(Options), "invalid move transfer");
+                return hal::detail::make_operation(move::detail::encode(Options));
+            }
+            else
+            {
+                // Only keeps the return type well-formed once the static_assert above has failed.
+                return hal::detail::make_operation(0u /*word*/);
+            }
+        }
+
+        /**
+         * @brief Encode one runtime-selected row move (MOVA2D, MOVB2D, MOVD2A, MOVD2B or MOVB2A).
+         *
+         * @param options: Move transfer.
+         * @note Invalid options fail constant evaluation; at runtime, enable LLK assertions to diagnose them.
+         */
+        template <typename Source, typename Destination>
+        [[nodiscard]] inline constexpr __attribute__((always_inline)) hal::Operation transfer(const move::Transfer<Source, Destination> options) const
+        {
+            move::detail::validate(options);
+            return hal::detail::make_operation(move::detail::encode(options));
+        }
     };
 
     /** @brief Return an encoding view of the Matrix Unit. */
@@ -506,6 +572,55 @@ public:
     }
 
     /**
+     * @brief Issue a row move: one instruction for a hal::move::Transfer, one per block for a hal::move::Span.
+     *
+     * @tparam Options: A hal::move::Transfer or hal::move::Span.
+     */
+    template <auto Options>
+    inline __attribute__((always_inline)) void transfer() const
+    {
+        static_assert(detail::is_transfer<Options> || detail::is_span<Options>, "transfer() takes a hal::move::Transfer or hal::move::Span");
+        if constexpr (detail::is_span<Options>)
+        {
+            static_assert(move::is_valid(Options), "invalid move span");
+            if constexpr (move::is_valid(Options))
+            {
+                detail::run_span<Options>(std::make_index_sequence<move::detail::instruction_count(Options)> {});
+            }
+        }
+        else
+        {
+            hal::detail::run_immediate<Operations {}.transfer<Options>()>();
+        }
+    }
+
+    /**
+     * @brief Issue one runtime-selected row move (MOVA2D, MOVB2D, MOVD2A, MOVD2B or MOVB2A).
+     *
+     * @note Enable LLK assertions to diagnose invalid options; disabled assertions add no runtime check.
+     */
+    template <typename Source, typename Destination>
+    inline __attribute__((always_inline)) void transfer(const move::Transfer<Source, Destination> options) const
+    {
+        hal::run(operation().transfer(options));
+    }
+
+    /**
+     * @brief Issue a runtime-selected span of rows as consecutive move instructions.
+     *
+     * Keep rows a compile-time constant: a runtime row count unrolls all @ref hal::move::MaxSpanInstructions
+     * instructions at the call site, each behind a check of the count.
+     *
+     * @note Enable LLK assertions to diagnose invalid options; disabled assertions add no runtime check.
+     */
+    template <typename Source, typename Destination>
+    inline __attribute__((always_inline)) void transfer(const move::Span<Source, Destination> options) const
+    {
+        move::detail::validate(options);
+        detail::run_span(options, std::make_index_sequence<move::MaxSpanInstructions> {});
+    }
+
+    /**
      * @brief Read the sticky special-value flags raised since the last clear.
      *
      * One RISC load of RISCV_DEBUG_REG_FPU_STICKY_BITS, which the Matrix Unit and the Vector Unit share:
@@ -532,5 +647,65 @@ public:
 
 /** @brief The Matrix Unit (FPU). */
 inline constexpr Fpu MatrixUnit {};
+
+/**
+ * @brief Operations the Blackhole ISA marks UnsupportedFunctionality but that experimental kernels rely on.
+ *
+ * Name the namespace at each call site; these operations have documented hardware behavior but no
+ * contractual guarantee.
+ */
+namespace experimental
+{
+/**
+ * @brief Encode a SrcA-to-Dst transfer, including a one-row MOVA2D with an odd address modifier, without issuing it.
+ *
+ * On Blackhole the low bit of the address modifier also selects a four-row mode on a one-row MOVA2D: the move copies
+ * the aligned group of four SrcA rows holding from_row to the aligned group of four Dst rows holding to_row,
+ * and marks those four Dst rows valid. The address modifier still advances the counters.
+ *
+ * @tparam Options: SrcA and Dst rows, one or eight rows, address modifier and 32-bit low half.
+ */
+template <move::Transfer<move::SrcA, move::Dst> Options>
+[[nodiscard]] constexpr hal::Operation transfer_operation()
+{
+    static_assert(move::detail::is_encodable(Options), "invalid MOVA2D transfer");
+    return hal::detail::make_operation(move::detail::encode(Options));
+}
+
+/**
+ * @brief Encode a runtime-selected SrcA-to-Dst transfer, including a one-row MOVA2D with an odd address modifier,
+ *        without issuing it.
+ *
+ * @param options: SrcA and Dst rows, one or eight rows, address modifier and 32-bit low half.
+ * @note Invalid options fail constant evaluation; at runtime, enable LLK assertions to diagnose them.
+ */
+[[nodiscard]] inline constexpr __attribute__((always_inline)) hal::Operation transfer_operation(const move::Transfer<move::SrcA, move::Dst> options)
+{
+    move::detail::validate_encodable(options);
+    return hal::detail::make_operation(move::detail::encode(options));
+}
+
+/**
+ * @brief Issue a SrcA-to-Dst transfer, including a one-row MOVA2D with an odd address modifier.
+ *
+ * @tparam Options: SrcA and Dst rows, one or eight rows, address modifier and 32-bit low half.
+ */
+template <move::Transfer<move::SrcA, move::Dst> Options>
+inline __attribute__((always_inline)) void transfer()
+{
+    hal::detail::run_immediate<transfer_operation<Options>()>();
+}
+
+/**
+ * @brief Issue a runtime-selected SrcA-to-Dst transfer, including a one-row MOVA2D with an odd address modifier.
+ *
+ * @param options: SrcA and Dst rows, one or eight rows, address modifier and 32-bit low half.
+ * @note Enable LLK assertions to diagnose invalid options; disabled assertions add no runtime check.
+ */
+inline __attribute__((always_inline)) void transfer(const move::Transfer<move::SrcA, move::Dst> options)
+{
+    hal::run(transfer_operation(options));
+}
+} // namespace experimental
 
 } // namespace hal::fpu

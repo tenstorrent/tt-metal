@@ -506,6 +506,63 @@ bool noc_operand_ok(const tt::tt_metal::MemoryConfig& mc) {
     }
     return mc.buffer_type() == BufferType::DRAM && is_2d_shard_layout(mc);
 }
+
+bool is_32x32_tile(const tt::tt_metal::Tile& tile) {
+    return tile.get_height() == tt::constants::TILE_HEIGHT && tile.get_width() == tt::constants::TILE_WIDTH;
+}
+
+// A zero-volume output has no work to place, and an empty worker grid has nowhere to place it.
+bool has_work_to_place(const tt::tt_metal::TensorSpec& out_spec, const CoreRangeSet& worker_grid) {
+    return out_spec.padded_shape().volume() != 0 && worker_grid.num_cores() != 0;
+}
+
+// Mirrors dataflow_buffer.cpp's two directional STRIDED asserts; reject rather than trip them. The counts are the NoC
+// path's, the most DM threads a program runs. The rule's values always pass, so only a set R or W beside the compute
+// count can fail. A COL, SCALAR or VALUE operand (`one_entry_operand`) needs each compute thread to own one tile
+// counter of its input ring, so R <= C. The rule never sets R above C; a set R can.
+bool native_thread_counts_ok(const NativeTuning& tuning, bool one_entry_operand) {
+    const NativeConfig noc = resolve_native_config(tuning, {.inputs = true, .output = true});
+    const auto ratio_ok = [](uint32_t p, uint32_t c) { return std::max(p, c) % std::min(p, c) == 0; };
+    return ratio_ok(noc.reader_threads, noc.compute_threads) && ratio_ok(noc.compute_threads, noc.writer_threads) &&
+           (!one_entry_operand || noc.reader_threads <= noc.compute_threads);
+}
+
+// where(c, s, t) (WHERE_TST) and where(c, t, s) (WHERE_TTS), with a the condition and b the tensor value, are
+// validated on Quasar only for a bf16 condition, value and output of one shape, in 32x32 tiles, each interleaved in L1
+// or DRAM, with no activation.
+bool where_with_a_scalar_ok(
+    const BinaryNgDeviceOperation::operation_attributes_t& attributes,
+    const BinaryNgDeviceOperation::tensor_args_t& tensor_args) {
+    if (!tensor_args.input_tensor_b.has_value() || !attributes.scalar.has_value()) {
+        return false;
+    }
+    const Tensor& c = tensor_args.input_tensor_a;
+    const Tensor& t = *tensor_args.input_tensor_b;
+    // One logical shape: no subtile broadcast and no outer-dim broadcast.
+    if (c.dtype() != DataType::BFLOAT16 || t.dtype() != DataType::BFLOAT16 || c.logical_shape() != t.logical_shape()) {
+        return false;
+    }
+    if (attributes.input_layout_a != Layout::TILE || attributes.input_layout_b != Layout::TILE ||
+        attributes.output_layout != Layout::TILE) {
+        return false;
+    }
+    if (!attributes.lhs_activations.empty() || !attributes.rhs_activations.empty() ||
+        !attributes.post_activations.empty()) {
+        return false;
+    }
+    const auto interleaved = [](const tt::tt_metal::MemoryConfig& mc) {
+        return mc.memory_layout() == TensorMemoryLayout::INTERLEAVED &&
+               (mc.buffer_type() == BufferType::L1 || mc.buffer_type() == BufferType::DRAM);
+    };
+    // The factory splits work off the output, so its spec decides the output's checks.
+    const tt::tt_metal::TensorSpec out_spec = BinaryNgDeviceOperation::compute_output_specs(attributes, tensor_args);
+    const bool all_32x32 = is_32x32_tile(c.tensor_spec().tile()) && is_32x32_tile(t.tensor_spec().tile()) &&
+                           is_32x32_tile(out_spec.tile());
+    const bool all_interleaved =
+        interleaved(c.memory_config()) && interleaved(t.memory_config()) && interleaved(out_spec.memory_config());
+    const bool bf16_output = out_spec.data_type() == DataType::BFLOAT16;
+    return all_32x32 && all_interleaved && bf16_output && has_work_to_place(out_spec, attributes.worker_grid);
+}
 }  // namespace CMAKE_UNIQUE_NAMESPACE
 }  // namespace
 
@@ -692,9 +749,15 @@ bool BinaryNgDeviceOperation::matches_quasar_native_slice(
     }
     const auto* b = is_scalar ? nullptr : &*tensor_args.input_tensor_b;
 
-    // where-op / quantization carry their own kernels, none of which were copied.
-    if (attributes.is_where_op || attributes.is_quant_op) {
+    // Quantization needs its own kernels, and the native factory has none.
+    if (attributes.is_quant_op) {
         return false;
+    }
+    // where with two tensors and one scalar runs the where branch of the SFPU kernel, on a slice of its own. Its scalar
+    // is filled in DST, not read from a ring, so it is no one-entry operand.
+    if (attributes.is_where_op) {
+        return CMAKE_UNIQUE_NAMESPACE::where_with_a_scalar_ok(attributes, tensor_args) &&
+               CMAKE_UNIQUE_NAMESPACE::native_thread_counts_ok(tuning, /*one_entry_operand=*/false);
     }
     // Subtile broadcast runs in bf16 and fp32. In bf16 the compute expands ROW, COL and SCALAR with unary_bcast. That
     // takes no 32-bit operand on Quasar, so in fp32 the reader expands them in software and the compute copies them.
@@ -811,10 +874,8 @@ bool BinaryNgDeviceOperation::matches_quasar_native_slice(
         attributes.output_layout != Layout::TILE) {
         return false;
     }
-    const auto is_32x32 = [](const tt::tt_metal::Tile& tile) {
-        return tile.get_height() == tt::constants::TILE_HEIGHT && tile.get_width() == tt::constants::TILE_WIDTH;
-    };
-    if (!is_32x32(a.tensor_spec().tile()) || (!is_scalar && !is_32x32(b->tensor_spec().tile()))) {
+    if (!CMAKE_UNIQUE_NAMESPACE::is_32x32_tile(a.tensor_spec().tile()) ||
+        (!is_scalar && !CMAKE_UNIQUE_NAMESPACE::is_32x32_tile(b->tensor_spec().tile()))) {
         return false;
     }
 
@@ -863,8 +924,7 @@ bool BinaryNgDeviceOperation::matches_quasar_native_slice(
         return false;
     }
     // get_shard_volumes counts every operand's shard in the output's tiles, so those must be 32x32 too.
-    if (out_spec.tile().get_height() != tt::constants::TILE_HEIGHT ||
-        out_spec.tile().get_width() != tt::constants::TILE_WIDTH) {
+    if (!CMAKE_UNIQUE_NAMESPACE::is_32x32_tile(out_spec.tile())) {
         return false;
     }
 
@@ -879,26 +939,18 @@ bool BinaryNgDeviceOperation::matches_quasar_native_slice(
         return false;
     }
 
-    // A zero-volume output has no work to place, and an empty worker grid has nowhere to place it.
-    // Beyond that there is NO divisibility requirement: every kernel derives its own share from
+    // Beyond the work to place there is NO divisibility requirement: every kernel derives its own share from
     // thread_id and num_threads, so a remainder just gives the low thread ids one extra tile, and
     // split_work_to_cores already hands each core its own count. Threads that draw zero tiles are fine.
-    if (out_spec.padded_shape().volume() == 0 || attributes.worker_grid.num_cores() == 0) {
+    if (!CMAKE_UNIQUE_NAMESPACE::has_work_to_place(out_spec, attributes.worker_grid)) {
         return false;
     }
-    // Mirrors dataflow_buffer.cpp's two directional STRIDED asserts; reject rather than trip them. The counts
-    // are the NoC path's, the most DM threads a program runs. The rule's values always pass, so only a set R or
-    // W beside the compute count can fail.
-    const NativeConfig noc = resolve_native_config(tuning, {.inputs = true, .output = true});
-    const auto ratio_ok = [](uint32_t p, uint32_t c) { return std::max(p, c) % std::min(p, c) == 0; };
-    // A COL, SCALAR or VALUE operand needs each compute thread to own one tile counter of its input ring, so R <= C.
-    // A scalar has one, and so does every type but NONE and ROW. The rule never sets R above C; a set R can.
+    // A scalar is a one-entry operand, and so is an operand of every subtile broadcast type but NONE and ROW.
     const SubtileBroadcastType type = attributes.subtile_broadcast_type;
     const bool one_entry_operand =
         is_scalar || (type != SubtileBroadcastType::NONE && type != SubtileBroadcastType::ROW_A &&
                       type != SubtileBroadcastType::ROW_B);
-    return ratio_ok(noc.reader_threads, noc.compute_threads) && ratio_ok(noc.compute_threads, noc.writer_threads) &&
-           (!one_entry_operand || noc.reader_threads <= noc.compute_threads);
+    return CMAKE_UNIQUE_NAMESPACE::native_thread_counts_ok(tuning, one_entry_operand);
 }
 
 BinaryNgDeviceOperation::program_factory_t BinaryNgDeviceOperation::select_program_factory(
@@ -919,7 +971,8 @@ BinaryNgDeviceOperation::program_factory_t BinaryNgDeviceOperation::select_progr
         "ttnn.experimental.quasar binary op {} is not supported for a {} {}, b {}, broadcast {}. On Quasar the native "
         "factory runs what its gate admits; TTNN_QSR_NATIVE=0 selects the deprecated Metal 2.0 factory instead, which "
         "refuses a float32 subtile broadcast and a DRAM shard. Unsupported cases include mixed a and b dtypes, int32, "
-        "row-major layout, where, quantization, zero volume, an op or format that the native gate does not admit, and "
+        "row-major layout, where with a scalar unless its condition and value are bf16 of one shape and interleaved, "
+        "quantization, zero volume, an op or format that the native gate does not admit, and "
         "TTNN_QSR_* thread counts that break a ring's ratio, or that put more reader than compute threads beside a "
         "COL, SCALAR or scalar operand. On Wormhole or Blackhole, use the production ttnn op.",
         enchantum::to_string(attributes.binary_op_type),

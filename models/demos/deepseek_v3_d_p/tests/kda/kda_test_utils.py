@@ -1,6 +1,8 @@
 # SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
 # SPDX-License-Identifier: Apache-2.0
-"""Dependency-light numerical assertions shared by KDA tests."""
+"""KDA test helpers: convolution-tail layouts, qkv inputs and references, device setup, and repeated-run collection.
+
+Accuracy assertions live in ``models/demos/deepseek_v3_d_p/tests/measure/accuracy.py``."""
 
 from __future__ import annotations
 
@@ -8,10 +10,8 @@ from collections.abc import Callable, Sequence
 
 import torch
 import torch.nn.functional as F
-from loguru import logger
 
 import ttnn
-from models.demos.common.prefill.long_context_accuracy.windowed_errors import golden_floor
 
 
 def encode_tail(rows: torch.Tensor, page_channels: int | None) -> torch.Tensor:
@@ -42,183 +42,6 @@ def decode_tail(tail: torch.Tensor, page_channels: int | None) -> torch.Tensor:
         .transpose(-3, -2)
         .reshape(*lead, history_rows, pages * page_channels)
     )
-
-
-def _finiteness(name: str, tensor: torch.Tensor) -> tuple[list[str], str]:
-    element_count = tensor.numel()
-    nan_count = int(torch.isnan(tensor).sum().item()) if tensor.dtype.is_floating_point else 0
-    positive_inf_count = int(torch.isposinf(tensor).sum().item()) if tensor.dtype.is_floating_point else 0
-    negative_inf_count = int(torch.isneginf(tensor).sum().item()) if tensor.dtype.is_floating_point else 0
-    non_finite_count = nan_count + positive_inf_count + negative_inf_count
-    summary = (
-        f"{name} finiteness: non_finite={non_finite_count}/{element_count}, "
-        f"nan={nan_count}/{element_count}, +inf={positive_inf_count}/{element_count}, "
-        f"-inf={negative_inf_count}/{element_count}"
-    )
-    failures = [] if non_finite_count == 0 else [summary]
-    return failures, summary
-
-
-def _pcc(expected: torch.Tensor, actual: torch.Tensor) -> float:
-    expected_flat = expected.detach().float().reshape(-1)
-    actual_flat = actual.detach().float().reshape(-1)
-    if torch.equal(expected_flat, actual_flat):
-        return 1.0
-    expected_centered = expected_flat.double() - expected_flat.double().mean()
-    actual_centered = actual_flat.double() - actual_flat.double().mean()
-    denominator = torch.linalg.vector_norm(expected_centered) * torch.linalg.vector_norm(actual_centered)
-    if denominator == 0:
-        return float(torch.allclose(expected_flat, actual_flat, rtol=1e-5, atol=1e-4))
-    return float(torch.dot(expected_centered, actual_centered) / denominator)
-
-
-def _pcc_per_slice(expected: torch.Tensor, actual: torch.Tensor, keep_dims: Sequence[int]) -> torch.Tensor:
-    """PCC of each slice that ``keep_dims`` indexes, computed over the remaining dimensions."""
-    if not keep_dims:
-        return torch.tensor([_pcc(expected, actual)], dtype=torch.float64)
-    keep = sorted(dim % expected.ndim for dim in keep_dims)
-    order = keep + [dim for dim in range(expected.ndim) if dim not in keep]
-    slices = expected.permute(order).flatten(0, len(keep) - 1)
-    actual_slices = actual.permute(order).flatten(0, len(keep) - 1)
-    return torch.tensor([_pcc(e, a) for e, a in zip(slices, actual_slices)], dtype=torch.float64)
-
-
-def _as_float64(name: str, tensor: torch.Tensor) -> torch.Tensor:
-    tensor = tensor.detach().to(torch.float64)
-    if not torch.isfinite(tensor).all():
-        raise ValueError(f"{name} has {int((~torch.isfinite(tensor)).sum())} non-finite values")
-    return tensor
-
-
-def nrmse(
-    expected: torch.Tensor,
-    actual: torch.Tensor,
-    keep_dims: Sequence[int] = (),
-    floor: float | None = None,
-) -> torch.Tensor:
-    """Normalized RMS error ``‖actual − expected‖₂ / ‖expected‖₂`` in FP64, one value per kept slice.
-
-    PCC is a correlation: it stays near 1 when a tensor is uniformly scaled and averages a small
-    wrong region away, while NRMSE grows with the error's energy and sees both. It reduces over every
-    dimension except ``keep_dims`` (``()`` gives one whole-tensor value), so one bad head or token is
-    not averaged away. A slice whose expected norm is near zero would report its own magnitude, so each
-    denominator is floored at ``floor``; by default ``golden_floor`` of this tensor's slices, which is
-    right when ``expected`` is the whole golden. Score a window of a longer golden with the whole
-    golden's floor, so a slice scores the same in any window. A slice with zero expected norm and no
-    floor is 0 when it matches exactly and inf otherwise.
-    """
-    if expected.shape != actual.shape:
-        raise ValueError(f"actual shape {tuple(actual.shape)} != expected shape {tuple(expected.shape)}")
-    expected = _as_float64("expected", expected)
-    actual = _as_float64("actual", actual)
-    keep = sorted(dim % expected.ndim for dim in keep_dims) if expected.ndim else []
-    reduce = tuple(dim for dim in range(expected.ndim) if dim not in keep)
-    error_squared, norm_squared = (actual - expected).square(), expected.square()
-    if reduce:  # sum(dim=()) would sum the whole tensor, not nothing
-        error_squared, norm_squared = error_squared.sum(dim=reduce), norm_squared.sum(dim=reduce)
-    error, norm = error_squared.sqrt(), norm_squared.sqrt()
-    floor = golden_floor(norm) if floor is None else floor
-    denominator = norm.clamp_min(floor)
-    return torch.where(error == 0, torch.zeros_like(error), error / denominator)
-
-
-def assert_accurate(
-    expected: torch.Tensor,
-    actual: torch.Tensor,
-    *,
-    name: str = "accuracy",
-    pcc_threshold: float = 0.999,
-    nrmse_threshold: float | None,
-    nrmse_keep_dims: Sequence[int] = (),
-    pcc_keep_dims: Sequence[int] = (),
-    linf_threshold: float | None = None,
-) -> float:
-    """Require matching metadata, finite tensors, PCC, NRMSE and relative L-inf.
-
-    PCC and NRMSE fail differently. PCC is a correlation: it catches a structurally wrong
-    result but stays near 1 under a uniform scale error (a state decayed 5% too much keeps
-    PCC 1.0). NRMSE (``nrmse``) measures the error's energy against the expected signal, so
-    it sees scale errors and precision regressions. ``nrmse_threshold`` is required: pass
-    the clean NRMSE measured for the tensor at hand plus headroom, rounded down to one significant
-    digit (0.0X5 if that leaves under 10%), or ``None`` to skip the NRMSE gate.
-    With ``nrmse_keep_dims`` the gate applies to the worst slice (e.g. per head of a recurrent
-    state), so one drifting slice is not averaged away; ``pcc_keep_dims`` does the same for PCC.
-
-    Both still average: eleven wrong rows in 1280 held PCC at 0.9996 and lifted NRMSE only
-    from 1.3e-2 to 1.6e-2, inside the BF16 output's own noise. Relative L-inf does not
-    average, and on the same data it separated cleanly -- 1.6e-2 when correct against
-    1.3e-1 to 2.7e-1 when a few rows were fed the wrong carry. It is always reported but
-    gated only when ``linf_threshold`` is given, because a peak divided by a whole-tensor
-    RMS depends on how concentrated the signal is: correct runs here span 1.4e-2 on a
-    convolution carry to 1.6e+0 on a recurrent state. Pass the clean value you measured.
-    """
-    failures = []
-    if expected.shape != actual.shape:
-        failures.append(f"{name} shape {tuple(actual.shape)} != {tuple(expected.shape)}")
-    if expected.dtype != actual.dtype:
-        failures.append(f"{name} dtype {actual.dtype} != {expected.dtype}")
-    expected_failures, expected_summary = _finiteness(f"{name} expected", expected)
-    actual_failures, actual_summary = _finiteness(f"{name} actual", actual)
-    failures.extend(expected_failures)
-    failures.extend(actual_failures)
-    if failures:
-        raise AssertionError("\n".join(failures))
-
-    pcc_slices = _pcc_per_slice(expected, actual, pcc_keep_dims if expected.numel() else ())
-    pcc_worst_slice = int(pcc_slices.argmin()) if pcc_slices.numel() > 1 else None
-    pcc = float(pcc_slices.min())
-    per_slice = nrmse(expected, actual, nrmse_keep_dims) if expected.numel() else torch.zeros(())
-    worst_slice = int(per_slice.argmax()) if per_slice.numel() > 1 else None
-    error = float(per_slice.max())
-    max_abs = float((expected.float() - actual.float()).abs().max()) if expected.numel() else 0.0
-    scale = float(expected.float().pow(2).mean().sqrt()) if expected.numel() else 0.0
-    linf = max_abs / scale if scale > 0 else max_abs
-    logger.debug(expected_summary)
-    logger.debug(actual_summary)
-    worst = "" if worst_slice is None else f" (worst slice {worst_slice} over dims {tuple(nrmse_keep_dims)})"
-    pcc_worst = "" if pcc_worst_slice is None else f" (worst slice {pcc_worst_slice} over dims {tuple(pcc_keep_dims)})"
-    logger.debug(
-        f"{name}: PCC={pcc:.6f}{pcc_worst}, NRMSE={error:.3e}{worst}, rel_Linf={linf:.3e}, max_abs={max_abs:.6e}"
-    )
-    if pcc < pcc_threshold:
-        raise AssertionError(f"{name} PCC {pcc:.6f}{pcc_worst} < {pcc_threshold}")
-    if nrmse_threshold is not None and error > nrmse_threshold:
-        raise AssertionError(f"{name} NRMSE {error:.3e}{worst} > {nrmse_threshold:.3e}")
-    if linf_threshold is not None and linf > linf_threshold:
-        raise AssertionError(
-            f"{name} relative L-inf {linf:.3e} > {linf_threshold:.3e} (max_abs {max_abs:.3e}) -- "
-            "a localised fault, typically a few rows given the wrong carry"
-        )
-    return pcc
-
-
-def assert_equal(expected: torch.Tensor, actual: torch.Tensor, *, name: str = "equality") -> None:
-    """Require finite tensors with identical metadata and values."""
-    failures = []
-    if expected.shape != actual.shape:
-        failures.append(f"{name} shape {tuple(actual.shape)} != {tuple(expected.shape)}")
-    if expected.dtype != actual.dtype:
-        failures.append(f"{name} dtype {actual.dtype} != {expected.dtype}")
-    failures.extend(_finiteness(f"{name} expected", expected)[0])
-    failures.extend(_finiteness(f"{name} actual", actual)[0])
-    if expected.shape == actual.shape and expected.dtype == actual.dtype and not torch.equal(expected, actual):
-        failures.append(f"{name} values differ")
-    if failures:
-        raise AssertionError("\n".join(failures))
-
-
-def assert_bit_identical(expected: torch.Tensor, actual: torch.Tensor, *, name: str = "determinism") -> None:
-    """Require finite tensors with identical metadata and bit patterns."""
-    assert_equal(expected, actual, name=name)
-    expected_bytes = expected.detach().contiguous().reshape(-1).view(torch.uint8)
-    actual_bytes = actual.detach().contiguous().reshape(-1).view(torch.uint8)
-    if not torch.equal(expected_bytes, actual_bytes):
-        raise AssertionError(f"{name} bit patterns differ")
-
-
-def all_zero_bits(tensor: torch.Tensor) -> bool:
-    """Whether every byte is zero; unlike a value check, ``-0.0`` fails it."""
-    return not torch.any(tensor.detach().contiguous().view(torch.uint8))
 
 
 def collect_accuracy_and_determinism_results(

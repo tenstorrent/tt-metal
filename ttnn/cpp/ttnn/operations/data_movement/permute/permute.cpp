@@ -3,6 +3,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 #include "permute.hpp"
+#include "ttnn/operations/data_movement/common/common.hpp"
 
 #include "ttnn/operations/data_movement/transpose/transpose.hpp"
 #include "ttnn/operations/data_movement/transpose/device/transpose_utils.hpp"
@@ -55,7 +56,11 @@ ttnn::Tensor permute_impl(
             }
             auto output_padded_shape = ttnn::Shape(std::move(out_padded_vec));
             auto spec = ttnn::operations::data_movement::transpose::generate_transpose_shard_spec(
-                a, output_padded_shape, output_mem_config->memory_layout(), input_orientation_hint);
+                a,
+                output_padded_shape,
+                output_mem_config->memory_layout(),
+                output_mem_config->buffer_type(),
+                input_orientation_hint);
             resolved_mc =
                 MemoryConfig(output_mem_config->memory_layout(), output_mem_config->buffer_type(), std::move(spec));
         }
@@ -245,6 +250,7 @@ ttnn::Tensor permute(
     if (operations::data_movement::detail::is_permute_nop(input_tensor, normalized_dims)) {
         return ttnn::to_memory_config(input_tensor, memory_config.value_or(input_tensor.memory_config()));
     }
+    operations::data_movement::validate_default_tile(input_tensor, "ttnn.permute");
 
     auto adjust_order = [](const ttsl::SmallVector<uint32_t>& dims) {
         ttsl::SmallVector<uint32_t> new_order;

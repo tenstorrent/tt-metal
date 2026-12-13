@@ -87,8 +87,9 @@ void run_kernel(RUNTIME_PARAMETERS params)
     TTI_WRCFG(p_gpr_unpack::TMP0, p_cfg::WRCFG_32b, SCRATCH_SEC1_val_ADDR32);
     TTI_NOP;
 
+    constexpr ckernel::TensorShape tensor_shape = ckernel::tensor_shape_from_tile_dims(TILE_R_DIM, TILE_C_DIM);
     _llk_unpack_AB_matmul_init_<MATMUL_KERNEL_BROADCAST_A, MATMUL_KERNEL_BROADCAST_B>(
-        0 /*transpose*/, CT_DIM, RT_DIM, KT_DIM, FACE_R_DIM, FACE_R_DIM, num_faces_B, num_faces_A, false /*unpA_partial_face*/, false /*unpB_partial_face*/);
+        0 /*transpose*/, CT_DIM, RT_DIM, KT_DIM, tensor_shape, tensor_shape);
 
     if constexpr (MATMUL_RECONFIG_AFTER_INIT)
     {
@@ -111,8 +112,8 @@ void run_kernel(RUNTIME_PARAMETERS params)
             j * CT_DIM,
             TILE_SIZE_UNPACK_A,
             TILE_SIZE_UNPACK_B,
-            false /*unpA_partial_face*/,
-            false /*unpB_partial_face*/,
+            tensor_shape,
+            tensor_shape,
             CT_DIM,
             RT_DIM,
             KT_DIM);
@@ -145,8 +146,8 @@ void run_kernel(RUNTIME_PARAMETERS params)
 #endif
 
     _llk_math_hw_configure_<is_fp32_dest_acc_en>(formats.math, formats.math);
-    _llk_math_matmul_init_<MATH_FIDELITY, THROTTLE_LEVEL>(
-        TILE_R_DIM, TILE_C_DIM, TILE_R_DIM, TILE_C_DIM, false /*partial_face*/, 0 /*transpose*/, CT_DIM, RT_DIM);
+    constexpr ckernel::TensorShape tensor_shape = ckernel::tensor_shape_from_tile_dims(TILE_R_DIM, TILE_C_DIM);
+    _llk_math_matmul_init_<MATH_FIDELITY, THROTTLE_LEVEL>(tensor_shape, tensor_shape, 0 /*transpose*/, CT_DIM, RT_DIM);
     _llk_math_pack_sync_init_<dest_sync, is_fp32_dest_acc_en>();
 
     _llk_math_wait_for_dest_available_<dest_sync>();

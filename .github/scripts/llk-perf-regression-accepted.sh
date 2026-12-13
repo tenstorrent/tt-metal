@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # Usage: llk-perf-regression-accepted.sh <pr-number>
 # Writes accepted=true to $GITHUB_OUTPUT when the PR has the llk-perf-accept-regression label, the
-# last person who added it is in tenstorrent/regression-approve, and that person is not the PR author.
+# last person who added it is in tenstorrent/regression-approve or listed in .github/llk-perf-approvers
+# on main, and that person is not the PR author.
 # Anything else, a failed API call included, writes accepted=false.
 # GH_TOKEN reads the PR; TEAM_TOKEN needs org read to see the team.
 set -uo pipefail
@@ -30,6 +31,11 @@ AUTHOR=$(gh api "repos/${REPO}/pulls/${PR}" --jq .user.login)
   || result false "could not find who added the ${LABEL} label, so the regression is not accepted."
 [ "$ACTOR" != "$AUTHOR" ] \
   || result false "@${ACTOR} added the ${LABEL} label to their own PR. The author cannot accept their own regression."
+
+# Read from main, not from this checkout, so a PR cannot add its own approver.
+gh api -H "Accept: application/vnd.github.raw" "repos/${REPO}/contents/.github/llk-perf-approvers?ref=main" 2>/dev/null \
+  | grep -v '^#' | grep -qixF "$ACTOR" \
+  && result true "@${ACTOR} (.github/llk-perf-approvers) accepted the LLK perf regression with the ${LABEL} label."
 
 CODE=$(curl -s -g -o /dev/null -w '%{http_code}' \
   -H "Authorization: Bearer ${TEAM_TOKEN}" -H "Accept: application/vnd.github+json" \
