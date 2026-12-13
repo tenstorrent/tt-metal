@@ -67,7 +67,7 @@
   "perf_matmul_custom_compressed": 421.0,
   "perf_matmul_face_compressed": 332.0,
   "perf_matmul_in1_column_stride": 7.8,
-  "perf_mul_reduce_scalar": 54.0,
+  "perf_mul_reduce_scalar": 81.0,
   "perf_mul_reduce_scalar_chunked": 14.3,
   "perf_mul_reduce_scalar_clear_product_tile": 11.0,
   "perf_pack": 27.7,
