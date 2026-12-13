@@ -241,3 +241,32 @@ VBench of sol6 and stock: chain pic1736sol2 (run 6806) on yyz2-c21u08, logs post
 - Next: read post/after-rows-f.txt (D first+last seconds), the D first+last RULE table, `addendum1736.py sol5d1 D`
   again once D's text VBench is in; send 'ROWS flash-sol first-dense first+last:' and 'ROWS flash-sol first-dense
   text:'; then the all-6 first+last note, the alike reading, Console columns if DONE exists, README lines, result.json.
+
+## State at 00:48 PST 12-13 (run 6841, after the 5th compaction)
+
+Done and sent:
+- Item (3) of message id 5154 (all-6 imaging: picture or camera): note sent ~00:40 PST, "it is the picture".
+  Imaging on frames moving alike: seed 42 0.5501 vs stock 0.6388 (43 frames), seed 44 0.5932 vs 0.6867 (47 frames),
+  seed 43 only 4 frames alike, no reading. Files: post/alike/alike.txt, post/vb/*-alike-iq.log, *-allfr-iq.log.
+- 'ROWS flash-sol first-dense text:' sent 00:47 PST; text in /home/smarton/fasth3/private/flash-sol/rows/TEXT-VERDICT-D-first-dense.txt.
+  Verdict: D keeps stock's scene 3 of 3 but misses swim (seed 44, +0.182), flicker (seed 44, +0.53), edge-scale f120 (seed 42, -0.21).
+  VBench per seed for D text NOT yet in it (fdvb1736 scores it; marker FDVB1736_D_TEXT): owed in the first+last note.
+- Where/when reading of the missed text lines: scratch/misswhere.py, scratch/misswhere.sh (log in the run folder, figures in the note).
+- 00:40 PST update (move CPU measures off the lane): not done, said why in an `update:` note (the rule's tools read the
+  lane's frame packs, ~380 MB a clip; mp4s do not do). Rows job stays on the lane.
+
+Seconds, first+last (yyz2-d35u02, tree a03c58046a92): D 11.39 / 11.42 / 11.75 s; all-6 11.11 / 10.80 / 11.21 s;
+stock 14.93 / 14.63 / 15.06 s (stock seed 44 again in D's job f: 14.93 s). Author: 12.87 s.
+D first+last reconcile (seed 42): 0.02 + 0.16 + 0.75 + 8.95 + 0.06 + 1.39 = 11.33 s against 11.39 s.
+
+Still running (detached under run 6841): fd1736 (D first+last rows job on the lane since ~00:41 PST, then all-6
+first+last rows, pairs, look, where, VB list), fdvb1736 (D text VBench, then D and S first+last VBench).
+
+Next, in order:
+1. FD1736_TABLE_D_FL in fd1736.log -> read post/RULE-fl1736-sol5d1-vs-fl1736-stock-ex4s-n243-f6-e.txt (+ QUAL twin)
+   -> note 'ROWS flash-sol first-dense first+last:' (verdict first; line 7 LAST FRAME; seconds; gap vs 12.87 s and 8.0 s;
+   reconcile; background; D text VBench per seed from `fasth3-cpu python addendum1736.py sol5d1 D`; "No person watched").
+2. FD1736_TABLE_S_FL -> note 'ROWS flash-sol first+last:' for the all-6 arm.
+3. /home/smarton/fasth3/data/console-lines/DONE -> Console columns for D and S (not there at 00:42 PST).
+4. tau 1.0 text table (pic1736.sh sol6t10), lowest priority; else a continue: follow-up.
+5. result.json via scratch/mk_result.py; obligations o692, o705 progress/receipt.
