@@ -41,7 +41,7 @@ $P/harness/bin/fasth3-warm-cover $BOX > $D/jobs/$TAG.cover 2>&1 || { echo "send1
 t0=$(date +%s); rc=
 # the driver and the job script as they are here (a plan other than the swap clip needs the newer job script)
 nice -n 19 rsync -a -c --timeout=60 -e "$S" $P/t1740/swap/drive1740.py $P/t1740/swap/job1740.sh $BOX:$T/t1740/ || { echo "send1740: scripts not copied" | tee $D/jobs/$TAG.log; exit 1; }
-timeout 40 $S $BOX "rm -f $T/t1740/jobs/$TAG.rc; setsid nohup bash -c '$T/t1740/job1740.sh flash $TAG $BUDGET $LABEL $PLAN $ENVF lightx2v > $T/t1740/jobs/$TAG.out 2>&1; echo \$? > $T/t1740/jobs/$TAG.rc' < /dev/null > /dev/null 2>&1 & echo started" > $D/jobs/$TAG.start
+timeout 40 $S $BOX "rm -f $T/t1740/jobs/$TAG.rc; setsid nohup bash -c 'bash $T/t1740/job1740.sh flash $TAG $BUDGET $LABEL $PLAN $ENVF lightx2v > $T/t1740/jobs/$TAG.out 2>&1; echo \$? > $T/t1740/jobs/$TAG.rc' < /dev/null > /dev/null 2>&1 & echo started" > $D/jobs/$TAG.start
 grep -q started $D/jobs/$TAG.start || { echo "send1740: $TAG not started: $(tail -n 1 $D/jobs/$TAG.start | cut -c1-200)" | tee $D/jobs/$TAG.log; exit 255; }
 while [ $(date +%s) -lt $((t0 + BUDGET + 60)) ]; do
   sleep 20

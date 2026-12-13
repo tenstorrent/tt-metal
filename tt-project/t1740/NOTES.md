@@ -458,3 +458,22 @@ Next steps, in order:
   the gain comes with 243 frames under v1.3; authors'-code row at 243 frames costs about 12-14 h, not started; first
   arm to try: MINIMAX_H3_SDPA_MM_FIDELITY=HiFi4 at 243 frames, then the chunk pair of the long length class; Console's
   branch sadesoye/complete_h3_metal_policy is not a public ref, so its denoise changes are not known); result.json.
+
+## 08:03 PST 12-13, run 6974 (after the 6th compaction): state for the 07:45 PST update's steps
+- Step 1 done: reply to the serving project e518a3f3d165f7c0 (07:48 PST); note `SENT swap first:` written 08:00 PST.
+- Step 2: job `t1740-len` (len-1) ended rc 126 after 129 s: `job1740.sh: Permission denied` on the box (the rsync of the
+  edited script dropped its exec bit). send1740.sh line 44 now calls it through `bash`. Relaunched 08:00 PST as detached
+  `t1740-lenb` (go1740.sh lenb; plan n192, n158, n124 on seed 44 and n107 on seed 42; rc file
+  tt-project/state/runs/6974/t1740-lenb.rc; log /home/smarton/fasth3/data/t1740/swap/jobs/lenb.go, lenb-<n>.log).
+  Clips land in /home/smarton/fasth3/data/t1740/swap/out/t1740lx-served/. 6 s = 158 frames, 8 s = 192 (counts 17k+5).
+- One-encode rows of the two device decodes at 107 frames (swap/read/dark96-x264.txt), bright end at frames 8 / 24 / 96
+  (dark end): device latent + device decode +1.0 / +0.8 / +0.8 (-0.7 / -0.6 / -0.3); authors' latent + device decode
+  -0.0 / -0.1 / -0.6 (+0.1 / +0.2 / +1.6). On record: authors' latent + authors' VAE -0.12 / -0.35 / -0.82.
+- 243-frame device latent through the authors' VAE on CPU (xdec1740; xdec/read/b1.txt, first 107 frames, one encode):
+  bright end +1.98 / +1.86 / +2.33 MISSED; our own decode of the same latent +2.45 / +2.21 / +2.68. So the device
+  latent carries about +2.0 of it and the device decode adds +0.35 to +0.47 at 243 frames (+0.1 to +0.2 at 107).
+- Open: xdec4s1740 on yyz2-c31u02 (device 4 s latent through the authors' VAE), then
+  `bash tt-project/t1740/swap/xread4s1740.sh` -> swap/xdec4s-read/b1.txt; then `ROWS swap:` (owed 08:45 PST).
+- Step 3 read done (records and code): in the summary of this run; goes in `ROWS swap next:`.
+- Step 4 figures: the 107-frame reference took 2081-2512 s a forward, 1616 s decode, peak 187 GB (host had 266 GB
+  free at the lowest). Not started yet; needs the length from step 2.
