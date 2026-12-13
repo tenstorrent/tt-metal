@@ -128,8 +128,7 @@ struct TailAllToAllGeometry {
     uint32_t worker_columns = 0;   // tile columns per worker, at most eight
     uint32_t num_workers = 0;      // hidden_tiles / worker_columns
     uint32_t num_dram_banks = 0;
-    uint32_t pages_per_run = 0;   // tiles a fabric packet (the fabric's max payload / a tile)
-    uint32_t runs_per_group = 0;  // runs a port's staging group
+    uint32_t pages_per_run = 0;  // tiles a fabric packet (the fabric's max payload / a tile)
 
     static TailAllToAllGeometry make(
         uint32_t tp_size, uint32_t rows, uint32_t hidden_dim, uint32_t num_dram_banks, size_t max_payload_bytes);
@@ -143,13 +142,11 @@ struct TailAllToAllPlan {
     uint32_t num_links = 0;
     TailSchedule schedule;
 
-    // The worker-to-port path sends eight packets per destination on each link.
-    bool supports_resident_output() const {
+    // Two directions with one or two destinations each. The same routes repeat every 16 packets.
+    bool has_fixed_routes() const {
         return ring && geometry.tp_size == 4 && num_links == 2 && geometry.block_tiles == 48 &&
                geometry.num_dram_banks == 8 && geometry.pages_per_run == 3;
     }
-
-    bool resident_output = false;  // dense, with a shared expert and space for all blocks in worker L1
 
     // port core of (chip, direction, link); only directions with a neighbour
     std::map<std::tuple<ChipCoord, TailDirection, uint32_t>, tt::tt_metal::CoreCoord> ports;
@@ -159,7 +156,7 @@ struct TailAllToAllPlan {
 };
 
 std::shared_ptr<const TailAllToAllPlan> make_tail_all_to_all_plan(
-    MoEBlockResources& resources, uint32_t rows, uint32_t hidden_dim, uint32_t dense_blocks = 0);
+    MoEBlockResources& resources, uint32_t rows, uint32_t hidden_dim);
 
 // ---- latent engine ----
 inline constexpr uint32_t kExchangeTiles = 4;  // a step's exchange: up to 3 partial tiles + the half's sum of squares
