@@ -1,6 +1,6 @@
 #!/bin/bash
 # eqmeas1745.sh: the flicker and pulse figures of the Console columns' equal-encode rows (message id 5185), after eqenc1745.sh.
-# Per job in eq/jobs.tsv: kind a: dark.py on the equal-encode clip (line A, static text and leaves); kind e: dark.py (eq), and
+# Per job in eq/jobs.tsv: kind a: first.py (line A, the rule's own script) on the equal-encode clip (line A, static text and leaves); kind e: first.py (eq), and
 # method.py + pulse1432.py read on the equal-encode clip (eq) and on the clip as delivered (dl); kind t / emt:
 # flicker1634c.py and pulse1634c.py on both (eq, dl). The scripts are the ones fd1745.sh uses, unchanged. CPU only, one call at
 # a time through fasth3-cpu, python -I. Writes eq/m/<name>-<eq|dl>-*. No device.
@@ -16,8 +16,8 @@ while IFS=$'\t' read -r name src kind seed; do
   for v in eq dl; do
     c=$EQ/$name.mp4; [ $v = dl ] && c=$src
     case $kind in
-      a) [ $v = eq ] && { [ -s $O/$name-eq-dark.txt ] || { $CPU $PY -I /home/smarton/chat-run/dark.py $PIC $c > $O/$name-eq-dark.txt.tmp 2>/dev/null && mv $O/$name-eq-dark.txt.tmp $O/$name-eq-dark.txt; }; } ;;
-      e) [ $v = eq ] && { [ -s $O/$name-eq-dark.txt ] || { $CPU $PY -I /home/smarton/chat-run/dark.py $PIC $c > $O/$name-eq-dark.txt.tmp 2>/dev/null && mv $O/$name-eq-dark.txt.tmp $O/$name-eq-dark.txt; }; }
+      a) [ $v = eq ] && { [ -s $O/$name-eq-first.txt ] || { $CPU $PY -I /home/smarton/chat-run/first.py $PIC $c > $O/$name-eq-first.txt.tmp 2>/dev/null && mv $O/$name-eq-first.txt.tmp $O/$name-eq-first.txt; }; } ;;
+      e) [ $v = eq ] && { [ -s $O/$name-eq-first.txt ] || { $CPU $PY -I /home/smarton/chat-run/first.py $PIC $c > $O/$name-eq-first.txt.tmp 2>/dev/null && mv $O/$name-eq-first.txt.tmp $O/$name-eq-first.txt; }; }
          run $O/$name-$v-method.json $CPU $PY -I /home/smarton/chat-run/method.py $PIC $O/$name-$v-method.json.tmp $c
          echo "$name|x|4|$c" > $O/$name-$v.list
          run $O/$name-$v-pulse.jsonl $CPU $PY -I $P/t1438/pulse1432.py read $O/$name-$v-pulse.jsonl.tmp $O/$name-$v.list ;;
