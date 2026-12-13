@@ -112,7 +112,7 @@ on one prompt. 11-07 is only the v1.3 file's time on blx04. Brightness and flick
   when t1764after ends: look at pairs and stills, FIRST and ROWS adapter scene2, line D through fasth3-score --list;
   at the end remove the v1.2 fold (ledger 9953) and write result.json.
 
-## state at the hand-off of run 6980 (08:36 PST 12-13), 8th compaction: waiting
+## state at the hand-off of run 6980 (08:34 PST 12-13), 8th compaction: waiting
 
 - Detached jobs (run folder tt-project/state/runs/6980), all started about 08:26 PST, all waiting on the yyz2-c21u08
   lock (task 1762's device job held it since 08:25 PST):
@@ -123,7 +123,7 @@ on one prompt. 11-07 is only the v1.3 file's time on blx04. Brightness and flick
   - t1764after: after1764.sh on the chain's rc: scene-2 reads (rd1764.sh all), copies to
     /home/smarton/fasth3/data/adapter-v12-scene2 and /home/smarton/fasth3/private/adapter-v12/scene2, then the owl
     hiss and detail read (reads-owl.txt in the data folder).
-- Coordinator update of 08:27 PST: (1) BOX note written at 08:34 PST: stay on yyz2-c21u08, room by the send's own
+- Coordinator update of 08:27 PST: (1) BOX note written at 08:31 PST: stay on yyz2-c21u08, room by the send's own
   step; if it leaves under 80 G (ROOM line, chain rc 3): move part 2 to yyz2-d30u08 (tree and v1.3 cache of tasks
   1741, 1761 to be checked there; v1.2 file pulled from Hugging Face on the box, no token; task 1763's job first;
   own ledger entry). (2) The reads cannot run on the project host: its copies (data/adapter-v12/enc, 12 clips; pairs,
@@ -142,3 +142,7 @@ on one prompt. 11-07 is only the v1.3 file's time on blx04. Brightness and flick
   3. End: remove the v1.2 fold on the lane (removal rule), close #9953, `tp-commit --check`, final `message`
      (card block of ROWS-adapter-card.txt plus scene 2, hiss, detail; no AI tag), cells scene2-10s, scene2-5s,
      `ttp obligation receipt o759`.
+- 08:33 PST: t1764reads2 (reads-again1764.sh) waits for t1764reads.rc; if that read's lock wait ran out (1800 s from
+  08:26 PST) it runs the read once more with a 3600 s lock wait. The wake's check is t1764reads2.rc; the rows are in
+  whichever of t1764reads.log and t1764reads2.log has the line `READS-END hedgehog`.
+- tt-project/t1764/chain/chain.log is tracked and the detached chain writes to it: commit it on the wake (tp-commit).
