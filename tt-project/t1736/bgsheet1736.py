@@ -24,6 +24,8 @@ BASE, CASE, FX, SEEDS = "fl1736-stock", "mos-n243-f6-t", "mos-n243-fx-t", (44, 4
 ARMS = (
     ("S", "fl1736-sol6", "Sol-Attn on every block of all 6 forwards, tau 1.25"),
     ("F", "fl1736-lofi3456", "LoFi attention on forwards 3-6"),
+    ("D", "fl1736-sol5d1", "Sol-Attn on every block of forwards 2-6, tau 1.25, the first forward dense"),
+    ("L", "fl1736-sol6lofi", "Sol-Attn on every block of all 6 forwards, tau 1.25, with LoFi on forwards 3-6"),
 )
 LINE = 1.10  # the task's line, written before the renders (RULE.md): ratio_own at most 1.10 on each seed
 
@@ -37,19 +39,20 @@ def rows(lab):
     for s in SEEDS:
         r = json.loads((D / "post" / f"{lab}-vs-{BASE}" / "bg" / f"{FX}-s{s}.jsonl").read_text().splitlines()[0])
         d, a = r["dense"], r["arm"]
-        cd, ca = d["cam_px"], a["own"]["cam_px"]
+        own = a.get("own") or {}  # empty: the arm has no static area of its own, its values are read on stock's area
+        cd, ca = d["cam_px"], own.get("cam_px", a["cam_px"])
         counts = min(cd, ca) >= 0.5 and max(cd, ca) <= 3 * min(cd, ca)
         out.append(
             dict(
                 seed=s,
                 counts=counts,
                 ds=d["swim_mean"],
-                as_=a["own"]["swim_mean"],
-                ro=r["ratio_own"],
+                as_=own.get("swim_mean", a["swim_mean"]),
+                ro=r.get("ratio_own", float("nan")),  # nan: no ratio on its own area
                 rm=r["ratio_mean"],
                 iou=a["mask_iou"],
                 dp=d["swim_p95"],
-                ap=a["own"]["swim_p95"],
+                ap=own.get("swim_p95", a["swim_p95"]),
                 dst=d["static_frac"],
                 ast=a["static_frac"],
                 cd=cd,
@@ -138,12 +141,15 @@ def main():
             f"  {'seed':5} {'counts':6} {'swim stock':10} {'swim arm':8} {'ratio':6} {'task line':9} "
             f"{'static stock / arm':18} {'kept':5} {'sheet rule':10} camera stock / arm"
         )
-        miss, out = [], []
+        miss, out, nas = [], [], []
         for r in allr[lab]:
             kept = r["ast"] / r["dst"]
+            na = r["ro"] != r["ro"]
             task_ok = r["ro"] <= LINE
             sheet_out = r["counts"] and (r["ro"] - 1 > 2 * spread or (r["dst"] >= 0.15 and kept < 0.7))
-            if not task_ok:
+            if na:
+                nas.append(r["seed"])
+            elif not task_ok:
                 miss.append(r["seed"])
             if sheet_out:
                 out.append(r["seed"])
@@ -156,12 +162,13 @@ def main():
             )
             t.append(
                 f"  {r['seed']:<5} {'yes' if r['counts'] else 'no':6} {r['ds']:<10.3f} {r['as_']:<8.3f} {r['ro']:<6.3f} "
-                f"{'ok' if task_ok else 'OVER':9} {r['dst']:.3f} / {r['ast']:.3f}      {kept:<5.2f} "
+                f"{'n/a' if na else 'ok' if task_ok else 'OVER':9} {r['dst']:.3f} / {r['ast']:.3f}      {kept:<5.2f} "
                 f"{'outside' if sheet_out else 'inside':10} {r['cd']:.2f} / {r['ca']:.2f}"
             )
         v = (
             f"Task line (ratio at most {LINE:.2f}): "
-            + ("holds on 3 of 3 seeds" if not miss else f"missed on seed {', '.join(map(str, miss))}")
+            + ("holds on 3 of 3 seeds" if not miss and not nas else f"missed on seed {', '.join(map(str, miss)) or 'none'}")
+            + (f"; not measurable on seed {', '.join(map(str, nas))} (the arm has no static area of its own)" if nas else "")
             + ". Sheet rule: "
             + (
                 "inside on 3 of 3 seeds"

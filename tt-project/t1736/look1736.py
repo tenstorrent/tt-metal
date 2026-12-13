@@ -42,6 +42,20 @@ ARMS = [  # letter, label, file name part, what it is, keys
         "LoFi attention on forwards 3-6",
         "MINIMAX_H3_SDPA_LOFI_FORWARDS=3,4,5,6",
     ),
+    (
+        "D",
+        "fl1736-sol5d1",
+        "sol-first-dense",
+        "Sol-Attn on every block of forwards 2-6, tau 1.25, the first forward dense",
+        "H3_SOL_ATTN=1 H3_SOL_TAU=1.25 H3_SOL_DENSE_STEPS=1 T1736_SOL_ALL=1",
+    ),
+    (
+        "L",
+        "fl1736-sol6lofi",
+        "sol-all-6-lofi-3-4-5-6",
+        "Sol-Attn on every block of all 6 forwards, tau 1.25, with LoFi on forwards 3-6",
+        "H3_SOL_ATTN=1 H3_SOL_TAU=1.25 H3_SOL_DENSE_STEPS=0 T1736_SOL_ALL=1 MINIMAX_H3_SDPA_LOFI_FORWARDS=3,4,5,6",
+    ),
 ]
 JOBS = {}  # job id -> start, EST (to fill in when the jobs have run; without it the id's own clock time is shown)
 

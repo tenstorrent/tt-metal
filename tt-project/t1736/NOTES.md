@@ -142,3 +142,25 @@ Next steps for the wake (in order):
 6. Sheet in /home/smarton/fasth3/private/flash-sol/, then the final answer (one table, then at most six lines), the
    o692 receipt, result.json `done` with `no_push`.
 The LoFi 3-6 pair's picture lines were judged by task 1700 (cite it; no second pair unless time allows).
+
+## Run 6821 (2026-12-12 23:25 PST on): picture lines of sol6, the coordinator's update of 23:22 PST
+
+Picture table of `fl1736-sol6` against `fl1736-stock` (text, cell tx10) is in:
+/home/smarton/fasth3/data/flash-sol/post/RULE-fl1736-sol6-vs-fl1736-stock.txt (copy with `-mos-n243-f6-t` suffix).
+Verdict by task 1700's rule unchanged: OVER (19 seed reads). The arm is a different clip from the same noise
+(PCC frames 0.27 / 0.44 / 0.06 for seeds 44 / 42 / 43). Misses: luma (s42 +6.0 to +7.2 at all four frames, s43 +20.6
+to +34.8, s44 +14.4 at frame 120), background ratio_own 1.246 (s44) and 1.113 (s42) against 1.10, n/a on s43 (the arm
+has no static area of its own), camera px, swim s44, beside-flicker s44 and s43. Holds on 3 of 3: flicker on the
+arm's own still area, pulse, held frames. Blind by-eye read (a model subagent on stills of the pair videos, no person):
+a different sample of the same prompt, about as good as stock on 3 of 3 seeds.
+
+From code (policy.py SolSchedule; sol_route_compute.cpp): the smallest change that could hold the lines is the first
+forward dense (`H3_SOL_DENSE_STEPS=1`), expected 10.1-10.3 s (one dense forward costs 0.76 s more than a sparse one).
+Arms added (addendum lines committed before their clips): `sol5d1` (that arm) and `sol6lofi` (sol6 + LoFi 3-6).
+`pic1736.sh <arm> [<case>]` now takes the case; `fetch1736.sh <arm>...` copies an arm's mp4s and records here.
+
+Jobs of this run (yyz2-d35u02, each under `ttp lock yyz2-d35u02`, released between jobs; task 1735 shares the box):
+- job c: `send1736.sh c 300 sol5d1=<warm-up + seeds 44, 42, 43 text>`; rc file tt-project/state/runs/6821/job1736c.rc.
+- job d (after the picture ROWS note): sol6lofi text 3 seeds; stock and sol6 on first+last seeds 42 and 43.
+- picture chains: `pic1736.sh sol5d1`, `pic1736.sh sol6lofi`, `pic1736.sh sol6 ex4s-n243-f6-e` (cell fl10).
+VBench of sol6 and stock: chain pic1736sol2 (run 6806) on yyz2-c21u08, logs post/vb/*.log (0 bytes at 23:35 PST).
