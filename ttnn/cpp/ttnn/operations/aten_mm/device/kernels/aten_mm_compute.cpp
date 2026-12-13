@@ -22,6 +22,12 @@
 //                            the output is reserved / pushed per DEST batch (block_size is clamped by the
 //                            chain to DEST_AUTO_LIMIT), so the writer still starts on the first rows early.
 //
+//   kmajor_last_window_block (LAST_WINDOW_EPILOGUE: the K-streamed map's single-wave blocks of 20 tiles or more)
+//                            replaces the two stages above: window 0 seeds DEST with the row bias, the middle windows
+//                            packer-L1-accumulate the fp32 partial, and the last window reloads it losslessly, adds its
+//                            products and the residual and packs the output (activation, single rounding), so the
+//                            output rows leave during the last window instead of after it.
+//
 //   combine_block            (split-K root only, regime bf16_splitk_combine, Refinement 5) between the two above:
 //                            the reader pushes the Gk - 1 peers' fp32 partials (cb_partial_gather) once they have all
 //                            landed; each is reloaded losslessly (UnpackToDestFp32) and packer-L1-accumulated onto the
@@ -563,6 +569,135 @@ ALWI void panel_rows_epi_chunk(uint32_t chunk_subblocks) {
     cb_pop_front(cb_a, a_tiles);
 }
 
+// kmajor_last_window_block (K-major blocks, LAST_WINDOW_EPILOGUE): matmul_accumulate_block and the downcast stages in
+// one pass whose last K window packs the output. Sub-blocks are the epilogue's chunks (out_subblock_h rows x up to
+// epi_chunk_tiles / out_subblock_h columns, bn split evenly: the order the writer's residual follows). Window 0 seeds
+// each sub-block's DEST with the row bias (exact: bf16 in SrcB, fp32 DEST) and packs its sum to the fp32 partial
+// (cb_partial, TileRowMajor); the middle windows packer-L1-accumulate onto it; the last window reloads it
+// (UnpackToDestFp32: lossless), adds its tile products and the residual (DEST through SrcA, the epilogue downcast's
+// precision) and packs once to the output dtype after the activation. So the output rows leave during the last window
+// instead of after it (their stores overlap its tile products; BGE-M3 4096 x 4096 x 1024 stored ~25 us after the last
+// product before) and the separate downcast pass is gone. A single-window block seeds, multiplies and packs at once.
+template <
+    uint32_t bm,
+    uint32_t bn,
+    uint32_t out_subblock_h,
+    uint32_t k_chunk_tiles,
+    bool transpose_b,
+    uint32_t cb_a,
+    uint32_t cb_b,
+    bool has_bias,
+    uint32_t cb_bias,
+    uint32_t cb_out,
+    uint32_t activation,
+    bool has_residual,
+    uint32_t cb_residual,
+    uint32_t epi_chunk_tiles,
+    uint32_t cb_partial>
+ALWI void kmajor_last_window_block(uint32_t num_k_chunks, uint32_t last_k_chunk_tiles) {
+    constexpr uint32_t h = out_subblock_h;
+    constexpr uint32_t w_max = epi_chunk_tiles / h;
+    static_assert(w_max >= 1, "aten_mm: a sub-block row fits DEST");
+    static_assert(bm % h == 0, "aten_mm: a block is whole sub-block rows");
+    constexpr uint32_t groups = (bn + w_max - 1) / w_max;
+    constexpr uint32_t row_group_tiles = h * bn;
+    constexpr uint32_t a_window_tiles = bm * k_chunk_tiles;
+    constexpr uint32_t b_window_tiles = k_chunk_tiles * bn;
+    constexpr uint32_t block_tiles = bm * bn;
+    if (num_k_chunks > 1) {
+        cb_reserve_back(cb_partial, block_tiles);
+    }
+    if constexpr (has_bias) {
+        cb_wait_front(cb_bias, bn);
+    }
+    for (uint32_t win = 0; win < num_k_chunks; ++win) {
+        const bool first = win == 0;
+        const bool last = win == num_k_chunks - 1;
+        const uint32_t steps = last ? last_k_chunk_tiles : k_chunk_tiles;
+        cb_wait_front(cb_a, a_window_tiles);
+        cb_wait_front(cb_b, b_window_tiles);
+        if (last) {
+            if (!first) {
+                // The partial is complete (packed by the earlier windows): hand it from the packer to the unpacker.
+                cb_push_back(cb_partial, block_tiles);
+                cb_wait_front(cb_partial, block_tiles);
+            }
+            pack_reconfig_data_format(cb_out);
+            PACK((llk_pack_reconfig_l1_acc(0)));
+            out_relu<activation>(true);
+        } else {
+            pack_reconfig_data_format(cb_partial);
+            PACK((llk_pack_reconfig_l1_acc(first ? 0 : 1)));
+            out_relu<activation>(false);
+        }
+        // A middle window only multiplies: the matmul state is set once per sub-block width (the seed / reload /
+        // residual steps of the first and last windows reconfigure the unpacker and re-init it per sub-block).
+        const bool reinit = first || last;
+        uint32_t init_w = 0;
+        for (uint32_t row = 0; row < bm; row += h) {
+            if (last) {
+                cb_reserve_back(cb_out, row_group_tiles);
+            }
+            for (uint32_t g = 0; g < groups; ++g) {
+                const uint32_t c0 = g * bn / groups;
+                const uint32_t w = ((g + 1) * bn / groups) - c0;
+                tile_regs_acquire();
+                if (first) {
+                    epi_seed_dest<has_bias, cb_bias, /*has_residual=*/false, cb_residual, epi_chunk_tiles, cb_a>(
+                        h, w, c0);
+                } else if (last) {
+                    reconfig_data_format_srca(cb_partial);
+                    copy_init(cb_partial);
+                    ckl::copy_subblock_row_strided(cb_partial, (row * bn) + c0, bn, h, w);
+                }
+                if (reinit || w != init_w) {
+                    reconfig_data_format(cb_b, cb_a);  // matmul: SrcA <- in1 (B), SrcB <- in0 (A)
+                    ckernel::matmul_block_init(cb_a, cb_b, transpose_b, w, h, k_chunk_tiles);
+                    init_w = w;
+                }
+                uint32_t in0_index = row * k_chunk_tiles;  // A tile (r, k) at r * k_chunk_tiles + k
+                uint32_t in1_index = c0;                   // B tile (k, c) at k * bn + c
+                for (uint32_t k = 0; k < steps; ++k) {
+                    ckernel::matmul_block(cb_a, cb_b, in0_index, in1_index, 0, transpose_b, w, h, k_chunk_tiles);
+                    ++in0_index;
+                    in1_index += bn;
+                }
+                if constexpr (has_residual) {
+                    if (last) {
+                        cb_wait_front(cb_residual, epi_chunk_tiles);
+                        reconfig_data_format_srcb(cb_a, cb_residual);
+                        add_reuse_dest_init<EltwiseBinaryReuseDestType::DEST_TO_SRCA>(cb_residual);
+                        for (uint32_t i = 0; i < h * w; ++i) {
+                            add_reuse_dest_tiles<EltwiseBinaryReuseDestType::DEST_TO_SRCA>(cb_residual, i, i);
+                        }
+                        cb_pop_front(cb_residual, epi_chunk_tiles);
+                    }
+                }
+                tile_regs_commit();
+                if (last) {
+                    out_activation_wait<activation>(h * w);
+                    ckl::pack_subblock_row_strided(0, cb_out, c0, bn, h, w);
+                } else {
+                    tile_regs_wait();
+                    ckl::pack_subblock_row_strided(0, cb_partial, (row * bn) + c0, bn, h, w);
+                }
+                tile_regs_release();
+            }
+            if (last) {
+                cb_push_back(cb_out, row_group_tiles);
+            }
+        }
+        cb_pop_front(cb_a, a_window_tiles);
+        cb_pop_front(cb_b, b_window_tiles);
+    }
+    if (num_k_chunks > 1) {
+        cb_pop_front(cb_partial, block_tiles);
+    }
+    if constexpr (has_bias) {
+        cb_pop_front(cb_bias, bn);
+    }
+}
+
 }  // namespace
 
 void kernel_main() {
@@ -609,6 +744,8 @@ void kernel_main() {
     constexpr bool has_residual = get_compile_time_arg_val(aten_mm_args::compute_ct::HAS_RESIDUAL) != 0;
     constexpr uint32_t cb_residual = get_compile_time_arg_val(aten_mm_args::compute_ct::CB_RESIDUAL);
     constexpr uint32_t epi_chunk_tiles = get_compile_time_arg_val(aten_mm_args::compute_ct::EPI_CHUNK_TILES);
+    // K-major blocks whose last K window packs the output (kmajor_last_window_block; the host's choice).
+    constexpr bool last_window_epilogue = get_compile_time_arg_val(aten_mm_args::compute_ct::LAST_WINDOW_EPILOGUE) != 0;
     static_assert(epi_chunk_tiles == ckl::DEST_AUTO_LIMIT, "aten_mm: the host's epilogue chunk is DEST's capacity");
     static_assert(!has_residual || !bias_exact, "aten_mm: the parked exact bias downcast takes no residual");
 
@@ -803,6 +940,29 @@ void kernel_main() {
                 has_residual,
                 cb_residual,
                 epi_chunk_tiles>(num_k_chunks, last_k_chunk_tiles);
+            continue;
+        }
+        if constexpr (last_window_epilogue) {
+            static_assert(
+                !last_window_epilogue || (num_k_slices == 1 && !transpose_a),
+                "aten_mm: the last-window epilogue is the unsplit K-major path");  // (evaluated in every build)
+            MaybeDeviceZoneScope("compute_matmul_block");  // occupancy: includes the per-window A / B waits
+            kmajor_last_window_block<
+                bm,
+                bn,
+                out_subblock_h,
+                k_chunk_tiles,
+                transpose_b,
+                cb_a_chunk,
+                cb_b_chunk,
+                has_bias,
+                cb_bias,
+                cb_out_block,
+                activation,
+                has_residual,
+                cb_residual,
+                epi_chunk_tiles,
+                cb_partial_acc>(num_k_chunks, last_k_chunk_tiles);
             continue;
         }
         // ---- matmul_accumulate_block: whole K range, fp32 partial resident in cb_partial_acc ----

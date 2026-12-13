@@ -241,6 +241,9 @@ void kernel_main() {
     constexpr uint32_t res_rg_rows = get_compile_time_arg_val(tail_ct + aten_mm_args::writer_tail_ct::RES_RG_ROWS);
     constexpr uint32_t epi_chunk_tiles =
         get_compile_time_arg_val(tail_ct + aten_mm_args::writer_tail_ct::EPI_CHUNK_TILES);
+    // The compute packs a K-major block's output (and consumes its residual) during its last K window.
+    constexpr bool last_window_epilogue =
+        get_compile_time_arg_val(tail_ct + aten_mm_args::writer_tail_ct::LAST_WINDOW_EPILOGUE) != 0;
     constexpr auto b_args = TensorAccessorArgs<tail_ct + aten_mm_args::writer_tail_ct::COUNT>();
     constexpr auto res_args = TensorAccessorArgs<b_args.next_compile_time_args_offset()>();
     constexpr uint32_t b_mcast_ct_offset = get_named_compile_time_arg_val("b_mcast_ct_offset");
@@ -400,6 +403,11 @@ void kernel_main() {
 
     auto store_row = [&](const OutBlock& blk, uint32_t r) {
         res_ensure(blk.res_chunk0 + (r / res_h + 1) * res_groups);  // compute needs the row group's residual first
+        if constexpr (has_residual) {
+            while (!cb_pages_available_at_front(cb_out_block, bn)) {
+                res_service();  // the next rows' chunks while this one computes
+            }
+        }
         cb_wait_front(cb_out_block, bn);
         if (r < blk.valid_rows) {
             const uint32_t l1_row = get_read_ptr(cb_out_block);
@@ -727,7 +735,9 @@ void kernel_main() {
                 // before it, residual included: push those blocks' chunks first (storing ready rows meanwhile, so
                 // compute keeps its output room), or this core's compute could wait on a chunk this RISC never sends.
                 if (g >= bd) {
-                    const uint32_t need = ((g - bd) / num_k_chunks) * res_chunks_per_block;
+                    // (The last-window epilogue consumes a block's residual during its last window, not after it.)
+                    const uint32_t need =
+                        ((g - bd + (last_window_epilogue ? 1u : 0u)) / num_k_chunks) * res_chunks_per_block;
                     while (res_pushed < (need < res_total ? need : res_total)) {
                         res_service();
                         drain(false);

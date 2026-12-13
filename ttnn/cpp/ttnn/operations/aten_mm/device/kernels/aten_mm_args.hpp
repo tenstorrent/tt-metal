@@ -168,9 +168,10 @@ enum : uint32_t {
     TRANSPOSE_B,
     HAS_RESIDUAL,  // the epilogue's residual: this kernel reads its tiles, chunk by chunk, in compute's order
     CB_RESIDUAL,
-    RES_RG_ROWS,      // a chunk's tile rows (the compute's out_subblock_h)
-    EPI_CHUNK_TILES,  // as compute's
-    COUNT             // TensorAccessorArgs(b), then TensorAccessorArgs(residual or the output) follow
+    RES_RG_ROWS,           // a chunk's tile rows (the compute's out_subblock_h)
+    EPI_CHUNK_TILES,       // as compute's
+    LAST_WINDOW_EPILOGUE,  // as compute's: a block's residual is consumed during its last K window
+    COUNT                  // TensorAccessorArgs(b), then TensorAccessorArgs(residual or the output) follow
 };
 }  // namespace writer_tail_ct
 namespace writer_common {
@@ -224,6 +225,8 @@ enum : uint32_t {
     HAS_RESIDUAL,  // the epilogue's residual: added to the product (+ bias) before the activation
     CB_RESIDUAL,
     EPI_CHUNK_TILES,  // DEST tiles an epilogue chunk holds (out_subblock_h rows x up to this / out_subblock_h columns)
+    // K-major blocks: the last K window packs the output (kmajor_last_window_block)
+    LAST_WINDOW_EPILOGUE,
     COUNT
 };
 }  // namespace compute_ct

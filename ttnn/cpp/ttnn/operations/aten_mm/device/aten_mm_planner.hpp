@@ -28,6 +28,8 @@ constexpr uint32_t B_NOC1_MIN_TILES = 16;
 constexpr uint32_t A_MCAST_SLICES_MAX = 4;
 constexpr uint32_t A_READ_AHEAD_SLICES_2D = 2;
 constexpr uint32_t OUT_STREAM_DEPTH_SLICES = 3;
+// The smallest K-streamed block that packs its output in its last K window (the factory's last_window_epilogue).
+constexpr uint32_t LAST_WINDOW_EPILOGUE_MIN_TILES = 20;
 constexpr uint32_t BIAS_DEPTH_BLOCKS = 2;
 constexpr uint32_t CB_TOKEN_PAGE_BYTES = 64;  // cb_a_token / cb_a_landed page: a token carries no payload
 constexpr uint32_t SPLAT_WORDS_TILE_BYTES = 8192;
