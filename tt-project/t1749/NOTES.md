@@ -206,3 +206,12 @@ yyz2-d30u08, check the box's cache/dit for new weight caches of the card job (le
 result.json of run 6915 with RESULTS.md as `message`, cells table-lightx2v table-erosmax earlier-figures
 card-read card-job, no_push, follow-ups (upstream guard text; card file as ErosMax reference transformer after a
 wider check; reference route encodes the text on every clip; confirm row c on the landed tip 3dba04a274bc).
+
+## 03:23 PST 12-13 (run 6915, after its 4th compaction)
+- Both ROWS notes are posted ('ROWS voice overhead table', 'ROWS voice card file').
+- Ledger: 9880 (t1749 folder on yyz2-d30u08), 9896 (folder on yyz2-c31u02), 9901 (card job's weight cache leaf) open with expiries; 9862 stays open (the card file is used).
+- Box-hours: the chain wrote its 9 lines (2886 s on yyz2-d30u08); nothing to add.
+- Nothing of ours runs on yyz2-d30u08 or yyz2-c31u02 (process listings).
+- Order o715 (message 5220) is for task 1740; it changes nothing here.
+- Chat message (trimmed RESULTS.md, 10050 chars): /home/smarton/fasth3/data/t1749/msg/message.md.
+- Next and last step: result.json of run 6915.
