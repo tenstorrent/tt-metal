@@ -22,10 +22,11 @@
 // Not ported (the factory keeps 1.0 for them): FUSE_SWIGLU / swiglu_in_k_loop, TERNARY_B_IS_FLOAT32, MM_THROTTLE,
 // activations other than gelu_tanh.
 
-// Configured state between calls (spec draft A1, compile-time scope form, llk::*_modifiers .kept): in the K loop,
-// every subblock after a block's first one (and every subblock of a later K block of the same N block) runs the
-// same matmul and pack plans as the one before it, so it is called with .kept = true and does not configure.
-// LLK2_MM_KEPT 0 configures on every call (as base). (Replaces round 1's run-time tag, LLK2_KEEP_CONFIGURED.)
+// Configured state between calls (spec draft A1, compile-time scope form): in the K loop's fast paths the first K
+// block configures the subblock's matmul and pack plans once (llk::prepare_matmul, llk::prepare_pack) and every
+// subblock matmul and pack then runs with .kept = true: between them the threads run only those two plans. The next
+// K blocks of the N block keep it too (only dataflow calls between them). LLK2_MM_KEPT 0 configures on every call (as
+// base). (Replaces round 1's run-time tag, LLK2_KEEP_CONFIGURED.)
 #ifndef LLK2_MM_KEPT
 #define LLK2_MM_KEPT 1
 #endif
@@ -36,6 +37,7 @@
 
 #include "api/compute/common.h"
 #include "api/dataflow/dataflow_buffer.h"
+#include "compute_api/configured.h"
 #include "compute_api/copy.h"
 #include "compute_api/dataflow.h"
 #include "compute_api/dest.h"
@@ -159,14 +161,29 @@ inline __attribute__((always_inline)) void with_const(const std::uint32_t v, con
     f(std::integral_constant<std::uint32_t, Max> {});
 }
 
+template <std::uint32_t H, std::uint32_t W>
+using SubRing = llk::DestRing<llk::spec_object<llk::make_spec<32 * H, 32 * W, llk::kernel_dest_format, 32, 32>(llk::Storage::Dest)>>;
+
+#if (defined(LLK2_NEGATIVE_CONTROL) && LLK2_NEGATIVE_CONTROL == 2) || !LLK2_MM_KEPT
+constexpr bool mm_kept = false; // negative control 2: two matmuls of different K per subblock
+#else
+constexpr bool mm_kept = true;
+#endif
+
+// Configures the H x W subblock's matmul and pack plans (spec A1): the K loop's subblocks then run kept.
+template <std::uint32_t H, std::uint32_t W, class A, class B, class O>
+inline __attribute__((always_inline)) void prepare_subblock(const A& a, const B& b, const O& o)
+{
+    llk::prepare_matmul<llk::matmul_modifiers {}, llk::spec_of<decltype(llk::rows<H>(a, 0u))>, llk::spec_of<decltype(llk::cols<W>(b, 0u))>>();
+    llk::prepare_pack<acc_pack, llk::spec_of<decltype(llk::reserve_back<SubRing<H, W>>())>, llk::spec_of<decltype(llk::cols<W>(llk::rows<H>(o, 0u), 0u))>>();
+}
+
 // One H x W subblock over the K block: matmul into a Dest ring tensor, packed into its window of the
-// intermediate block (accumulating in L1 when l1_acc).
-// Kept (spec A1, compile-time scope form): the threads hold this subblock's configuration (the subblock before it
-// in this K block, or the last one of the previous K block of this N block, had the same plans).
-template <std::uint32_t H, std::uint32_t W, bool Kept = false, class A, class B, class O>
+// intermediate block (accumulating in L1 when l1_acc). Kept: the threads hold this subblock's plans.
+template <std::uint32_t H, std::uint32_t W, bool Kept, class A, class B, class O>
 inline __attribute__((always_inline)) void subblock(const A& a, const B& b, const O& o, const std::uint32_t m0, const std::uint32_t n0, const bool l1_acc)
 {
-    using Ring = llk::DestRing<llk::spec_object<llk::make_spec<32 * H, 32 * W, llk::kernel_dest_format, 32, 32>(llk::Storage::Dest)>>;
+    using Ring = SubRing<H, W>;
 #if defined(LLK2_NEGATIVE_CONTROL) && LLK2_NEGATIVE_CONTROL == 2
     // Negative control 2 only (a test twin defines it): the K block's second half is summed before its first half.
     constexpr std::uint32_t kh = K_block_tiles / 2;
@@ -181,29 +198,8 @@ inline __attribute__((always_inline)) void subblock(const A& a, const B& b, cons
     llk::release(y);
 }
 
-// Every subblock of one call has one plan: the first is kept when KeptFirst (a later K block of the N block), the
-// others always (spec A1, compile-time scope form; LLK2_MM_KEPT 0: none).
-template <bool KeptFirst, std::uint32_t H, std::uint32_t W, class A, class B, class O>
-inline __attribute__((always_inline)) void subblocks(
-    const A& a, const B& b, const O& o, const std::uint32_t current_M, const std::uint32_t current_N, const bool l1_acc)
-{
-#if (defined(LLK2_NEGATIVE_CONTROL) && LLK2_NEGATIVE_CONTROL == 2) || !LLK2_MM_KEPT
-    constexpr bool kept_first = false, kept_rest = false; // NC 2: two matmuls of different K per subblock
-#else
-    constexpr bool kept_first = KeptFirst, kept_rest = true;
-#endif
-    subblock<H, W, kept_first>(a, b, o, 0, 0, l1_acc);
-    for (std::uint32_t m0 = 0; m0 < current_M; m0 += H)
-    {
-        for (std::uint32_t n0 = m0 == 0 ? W : 0; n0 < current_N; n0 += W)
-        {
-            subblock<H, W, kept_rest>(a, b, o, m0, n0, l1_acc);
-        }
-    }
-}
-
 // 1.0's matmul_blocks: subblocks of h x w (h, w the clamped subblock sizes) over the current_M x current_N part.
-template <bool KeptFirst, class A, class B, class O>
+template <class A, class B, class O>
 inline __attribute__((always_inline)) void matmul_blocks(
     const A& a,
     const B& b,
@@ -220,13 +216,33 @@ inline __attribute__((always_inline)) void matmul_blocks(
         if (h == subblock_h && w == subblock_w && current_M % subblock_h == 0 && current_N % subblock_w == 0 && current_M % kernel_sub_h == 0 &&
             current_N % kernel_sub_w == 0)
         {
-            subblocks<KeptFirst, kernel_sub_h, kernel_sub_w>(a, b, o, current_M, current_N, l1_acc);
+            if (mm_kept && !l1_acc) // the N block's first K block
+            {
+                prepare_subblock<kernel_sub_h, kernel_sub_w>(a, b, o);
+            }
+            for (std::uint32_t m0 = 0; m0 < current_M; m0 += kernel_sub_h)
+            {
+                for (std::uint32_t n0 = 0; n0 < current_N; n0 += kernel_sub_w)
+                {
+                    subblock<kernel_sub_h, kernel_sub_w, mm_kept>(a, b, o, m0, n0, l1_acc);
+                }
+            }
             return;
         }
     }
     if (h == subblock_h && w == subblock_w)
     {
-        subblocks<KeptFirst, subblock_h, subblock_w>(a, b, o, current_M, current_N, l1_acc);
+        if (mm_kept && !l1_acc)
+        {
+            prepare_subblock<subblock_h, subblock_w>(a, b, o);
+        }
+        for (std::uint32_t m0 = 0; m0 < current_M; m0 += subblock_h)
+        {
+            for (std::uint32_t n0 = 0; n0 < current_N; n0 += subblock_w)
+            {
+                subblock<subblock_h, subblock_w, mm_kept>(a, b, o, m0, n0, l1_acc);
+            }
+        }
         return;
     }
     // A clamped subblock: h < subblock_h means one subblock row (current_M < subblock_h), likewise for w.
@@ -235,7 +251,9 @@ inline __attribute__((always_inline)) void matmul_blocks(
         for (std::uint32_t n0 = 0; n0 < current_N; n0 += subblock_w)
         {
             with_const<subblock_h>(
-                h, [&](auto hc) { with_const<subblock_w>(w, [&](auto wc) { subblock<decltype(hc)::value, decltype(wc)::value>(a, b, o, m0, n0, l1_acc); }); });
+                h,
+                [&](auto hc)
+                { with_const<subblock_w>(w, [&](auto wc) { subblock<decltype(hc)::value, decltype(wc)::value, false>(a, b, o, m0, n0, l1_acc); }); });
         }
     }
 }
@@ -356,16 +374,7 @@ void kernel_main()
                 // Negative control 1 only (a test twin defines it): the last K block is dropped.
                 if (k_block + 1 != K_num_blocks)
 #endif
-                {
-                    if (k_block == 0)
-                    {
-                        matmul_blocks<false>(a, b, acc_block, current_M, current_N, h, w, false);
-                    }
-                    else
-                    {
-                        matmul_blocks<true>(a, b, acc_block, current_M, current_N, h, w, true);
-                    }
-                }
+                    matmul_blocks(a, b, acc_block, current_M, current_N, h, w, k_block > 0);
                 // On the last K block of every N block but the core's last, in0 stays for the next N block.
                 const bool reuse_in0_block = k_block == K_num_blocks - 1 && n_block_iter < N_blocks_per_core - 1;
                 if (!reuse_in0_block)

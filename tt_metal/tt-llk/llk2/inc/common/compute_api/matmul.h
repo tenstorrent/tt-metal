@@ -64,4 +64,15 @@ inline auto matmul(const Tensor<A, RA>& in0, const Tensor<B, RB>& in1, const Ten
     }
 }
 
+// Compile-time configured state (spec A1, scope form): configure unpack and math for a matmul of A by B now (e.g.
+// before a loop of matmuls of that plan); those calls then run with .kept = true.
+template <matmul_modifiers M, const auto& A, const auto& B>
+inline __attribute__((always_inline)) void prepare_matmul()
+{
+    static_assert(!M.kept, "prepare_matmul: the modifiers of the configuring call");
+    constexpr const Resolved& r = resolved<matmul_op, A, B, M>;
+    llk_lib::unpack_prepare<Thread::Unpack, r.plan>();
+    llk_lib::matmul_prepare<Thread::Math, r.plan>();
+}
+
 } // namespace llk
