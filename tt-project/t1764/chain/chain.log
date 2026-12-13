@@ -2,3 +2,9 @@
 08:07:23 PST cold send 1 ended rc 3 after 39 s (lock wait included), lane load 
 08:07:23 PST chain ends rc 3 at cold
 08:25:52 PST cold send 1 (lock wait 1)
+08:40:13 PST cold send 1 ended rc 7 after 858 s (lock wait included), lane load 
+08:40:16 PST cold: the v1.2 fold is whole after send 1; the cold job's spare clip is left out, both arms next
+08:40:16 PST ab send 1 (lock wait 1)
+08:43:00 PST ab send 1 ended rc 6 after 163 s (lock wait included), lane load 
+08:43:00 PST chain ends rc 6 at ab
+08:50:18 PST ab2 send 1 (lock wait 1)

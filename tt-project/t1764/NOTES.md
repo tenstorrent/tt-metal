@@ -146,3 +146,39 @@ on one prompt. 11-07 is only the v1.3 file's time on blx04. Brightness and flick
   08:26 PST) it runs the read once more with a 3600 s lock wait. The wake's check is t1764reads2.rc; the rows are in
   whichever of t1764reads.log and t1764reads2.log has the line `READS-END hedgehog`.
 - tt-project/t1764/chain/chain.log is tracked and the detached chain writes to it: commit it on the wake (tp-commit).
+
+## Run 6994 (12-13, from 08:40 PST), state at 08:55 PST
+
+Done in this run
+- `ROWS adapter hiss:` and `ROWS adapter detail:` notes (hedgehog clips of task 1757) and their replies on the sulphur
+  thread 94062a9a6b1a3695: hiss f7d675f0bf870ebf, detail 06e9caed73922bb3. Table: `/home/smarton/fasth3/data/adapter-v12-scene2/hedgehog-table.txt`
+  (made by `table1764.py <run 6980>/t1764reads.log`); crops `/home/smarton/fasth3/data/adapter-v12-scene2/crops-hedgehog/`.
+  - hiss (share above 8 kHz, v1.3 / v1.2): start picture s42 0.82 / 2.10 %, s43 0.88 / 1.22, s44 1.36 / 1.44; first+last
+    s42 0.67 / 1.40, s43 0.98 / 1.35, s44 0.96 / 1.12; mean 0.95 against 1.44 % (1.5x; 6x on 11-14).
+  - fair detail (v1.2 over v1.3 less 1, raw -> same contrast): whole frame hair -17 -> -12 %, edge -13 -> -8 %; still sign
+    text hair -18 -> -8 %, edge -15 -> -6 %. Fur window not usable (the hedgehog moves).
+- o779 (message 5326, task 1770's order): acked, nothing changes here.
+- o759 progress filed at 08:50 PST.
+
+Device jobs (2 sent of 4 before this block; cap 4)
+- Job 2 (`ab` send 1, 08:40 PST) FAILED rc 6 after 134 s: `RuntimeError: audio CCL is not prepared for this decoder/shape;
+  warm before capture` (chain/ab-1.log line 732). Cause: one process cannot change the clip length (the audio decoder's
+  trace of the first length is live; vocoder_ltx.py:497 of tree 3dba04a274bc). Left: v1.3 10 s clips s42, s43.
+- Fix: `seq1764.sh` (one process per arm and length), step `ab2` of `send1764.sh`, `chain1764.sh ab2`.
+  Items: v12 10 s (w, s42, s43), v13 5 s (w, s42, s43), v12 5 s (w, s42, s43). ab2-1 = job 3, ab2-2 = job 4 (only on rc 7).
+- Launched 08:50 PST: `t1764chain3` (rc file `tt-project/state/runs/6994/t1764chain3.rc`), waits on the box lock behind
+  task 1758; `t1764after2` (rc file `.../6994/t1764after2.rc`) runs `after1764.sh` once the chain's rc is 0: reads on the
+  lane, copies to `/home/smarton/fasth3/private/adapter-v12/scene2` and `/home/smarton/fasth3/data/adapter-v12-scene2`,
+  then `reads-owl.txt` there.
+
+Exact next step
+1. `ttp detach --check tt-project/state/runs/6994/t1764after2.rc` (and the chain's). Chain rc other than 0: read
+   `tt-project/t1764/chain/ab2-*.log` (first error line, last 20 lines); at most 4 `.sent` files in `chain/`.
+2. Look at the pairs, difference videos and stills under private/adapter-v12/scene2 before any number.
+3. Notes `FIRST: adapter scene2` (first B1 row), `ROWS adapter scene2:`, the owl hiss and detail rows
+   (`table1764.py /home/smarton/fasth3/data/adapter-v12-scene2/reads-owl.txt`), replies on the sulphur thread.
+   Line A's windows on the owl picture hold the car's rear windows (1150,300) and the shop's left edge (0,270).
+   Seconds: the 10 s pair is split over jobs 2 (v1.3) and 3 (v1.2); the 5 s pair is in one job.
+4. Line D: `fasth3-score --list`, detached.
+5. End: remove the v1.2 fold on the lane, close ledger entries 9953, 9959 (9952 when the folder goes), tp-commit --check,
+   result.json with `message`, `cells`, `no_push`; `ttp obligation receipt o759`.

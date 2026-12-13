@@ -3,7 +3,7 @@
 #   cold = arm v1.2 alone on the owl picture (rebuilds its folded weights), ab = both arms, 10 s and 5 s, seeds 42 and 43.
 # At most 4 device jobs in all (the spec's cap); a job that stops on time (rc 7) keeps its clips and is sent again.
 # A lock wait that ends busy sends nothing and is tried again (at most 3 waits a step). Never over 570 s a job.
-# Usage (detached): chain1764.sh.  State and logs: tt-project/t1764/chain/.
+# Usage (detached): chain1764.sh [steps, default: cold ab]; `chain1764.sh ab2` after ab failed at the change of length.  State and logs: tt-project/t1764/chain/.
 # Exit: 0 both done, 3 staging or room, 75 box held, 7 the cap of 4 jobs reached, else the failing job's code.
 set -u
 cd /home/smarton/fasth3/tt-metal || exit 2
@@ -29,7 +29,7 @@ run() { # <name>
       say "$n send $k: the lock was not ours after $((t1 - t0)) s (rc $r)"
     done
     [ -e $C/$n-$k.sent ] || return 75
-    say "$n send $k ended rc $r after $((t1 - t0)) s (lock wait included), lane load $(rsh cut -d' ' -f1 /proc/loadavg)"
+    say "$n send $k ended rc $r after $((t1 - t0)) s (lock wait included), lane load $(rsh "cut -d' ' -f1 /proc/loadavg")"
     if grep -q '^FOLD-WHOLE\|^ROOM\|^send1764: staging\|^send1764: the staged' $C/$n-$k.log; then
       rm -f $C/$n-$k.sent; mv $C/$n-$k.log $C/$n-$k-nojob.log   # no device job went
       [ $r = 0 ] && { touch $C/$n.done; return 0; }
@@ -45,7 +45,6 @@ run() { # <name>
   done
   return 7
 }
-run cold || { r=$?; say "chain ends rc $r at cold"; exit $r; }
-run ab || { r=$?; say "chain ends rc $r at ab"; exit $r; }
-say "both jobs done"
+for s in ${@:-cold ab}; do run $s || { r=$?; say "chain ends rc $r at $s"; exit $r; }; done
+say "steps done: ${*:-cold ab}"
 exit 0

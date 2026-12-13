@@ -1,6 +1,7 @@
 #!/bin/bash
 # task 1764: one step on the lane yyz2-c21u08, run by chain1764.sh under the box lock (`ttp lock yyz2-c21u08 --`).
 #   send1764.sh cold <marker>   stage the kit (seconds, idempotent), check the room, then the cold v1.2 job (builds its fold)
+#   send1764.sh ab2 <marker>    the clips ab left open: v1.2 10 s, then v1.3 5 s and v1.2 5 s, one process each, one job
 #   send1764.sh ab <marker>     both arms from the same noise in one job: 10 s seeds 42, 43 and 5 s seeds 42, 43
 # <marker> is touched once the lock is ours. Exit: the job's code; 0 with "FOLD-WHOLE" when cold has nothing to build;
 # 3 staging failed or too little room (under 80 G before the fold is built, under 12 G before the arms).
@@ -41,6 +42,14 @@ elif [ $N = ab ]; then
   echo "send1764: free on the lane ${free:-?} G"
   [ "${free:-0}" -ge 12 ] || { echo "ROOM: under 12 G free on the lane (${free:-?} G): the arms are not started"; exit 3; }
   rsh "$L/both1764.sh t1764-ab $P2 $E 570 v13,v12"
+elif [ $N = ab2 ]; then  # what ab left open (it failed at the change of length): one process a length, seq1764.sh
+  nice -n 19 rsync -a -c --timeout=120 -e "ssh $SO" tt-project/t1764/seq1764.sh $BOX:$L/ && rsh "test -x $L/seq1764.sh" \
+    || { echo "send1764: staging failed"; exit 3; }
+  free=$(rsh "df -BG --output=avail $T | tail -1 | tr -dc 0-9")
+  echo "send1764: free on the lane ${free:-?} G"
+  [ "${free:-0}" -ge 12 ] || { echo "ROOM: under 12 G free on the lane (${free:-?} G): the arms are not started"; exit 3; }
+  PA=wlows-n243-f4-a-s42,lows-n243-f4-a-s42,lows-n243-f4-a-s43; PB=wlows-n124-f4-a-s42,lows-n124-f4-a-s42,lows-n124-f4-a-s43
+  rsh "$L/seq1764.sh t1764-ab2 $E 570 v12:$PA v13:$PB v12:$PB"
 else
-  echo "send1764: cold or ab"; exit 2
+  echo "send1764: cold, ab or ab2"; exit 2
 fi
