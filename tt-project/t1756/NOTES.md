@@ -116,3 +116,8 @@ serving project; table, pairs and my recommendation.
   tt-project/t1712/measureA1712.sh, v1t left, card right, labelled, 1280 px, with sound) under
   /home/smarton/fasth3/private/voice-ref/cardfile/ with the per-seed table; verdict per combination; if every line
   holds, the note to sulphur in the same turn (under 1000 characters, [Authored by AI]) with the load cost above.
+- 04:26 PST: (the line above was written at 04:22 PST; t1756after started 04:21 PST.) Handed off `waiting` on
+  `bash tt-project/t1756/probe1756.sh man <run 6925 dir>` (passes once after.log has `table man rc`). The after step
+  of run 6925 keeps running detached: its rc file is tt-project/state/runs/6925/t1756after.rc; the later wait is
+  `probe1756.sh all <run 6925 dir>`. Orders: 5224 changed this task (load cost in the note to the serving project,
+  the two due times); its points 1 and 2, and orders o720 and o724, are other tasks' and changed nothing here.
