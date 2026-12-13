@@ -313,3 +313,7 @@ Next step (exact):
   note-df.txt lines) and run `python3 -I scripts/final.py` in `/home/smarton/fasth3/private/flash-still`; send the
   note `ROWS flash dense-tail VBench: ...`; replace `VBT2` in message.txt and summary.txt; `ttp obligation receipt
   o749 "<evidence>"`; `tp-commit`; `python3 -I tt-project/t1762/result1762.py <run dir> done`.
+- 10:44 PST: correction note sent (first+last flicker of T2 holds stock's 1.10 bar on 2 of 3 seeds, not 3 of 3: seed 42
+  leaves 0.06 against 0.04); section.md and TABLE.md carry the corrected read; note-df.txt has it appended.
+- 10:47 PST: hand-off `waiting` written (run 7023) on `runs/7023/vb1762t2.rc`; hand-off files committed (196f4262a822).
+  At the wake: the "Next" steps above; `result1762.py <run dir> done` refuses while `VBT2` is in message.txt or summary.txt.
