@@ -20,6 +20,6 @@ stage)
     ls -l models/v1/v1t.safetensors models/upscaler/upscaler.safetensors 2>&1 | cut -c1-140; df -h --output=avail $T | tail -n 1"
   echo "blx04 side:"; sha256sum $S/in/t1769/drive1769.py $S/in/t1769/cases.json $S/in/t1769/frames/ex4-first.png $S/bin/job1769.sh | cut -c1-16,65-200 ;;
 unstage)  # only this task's own files and folders
-  $SSH $BOX "cd $T && rm -rf in/t1769 bin/job1769.sh tasks/t1769.env t1769 && rm -f tree-$C/models/tt_dit/tests/models/minimax_h3/drive_a1769_*.py; ls -d in/t1769 t1769 bin/job1769.sh 2>&1 | cut -c1-200" ;;
+  $SSH $BOX "cd $T && rm -rf in/t1769 bin/job1769.sh tasks/t1769.env t1769 jobs/t1769-* && rm -f tree-$C/models/tt_dit/tests/models/minimax_h3/drive_a1769_*.py; ls -d in/t1769 t1769 bin/job1769.sh 2>&1 | cut -c1-200" ;;
 *) echo "stage1769.sh stage | unstage"; exit 2 ;;
 esac

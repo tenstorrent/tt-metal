@@ -51,3 +51,20 @@ Queue order (update of 08:42 PST): after tasks 1763, 1771, 1770, 1768. Render ne
 
 Next step: write mk1769.py, job1769.sh; py_compile, bash -n, killscan; commit; stage the small files when the lock is
 free; ledger entry; send the one job detached; RATE note.
+
+## State at 09:11 PST 12-13 (run 6990, after the 6th compaction)
+- Written and committed: mk1769.py -> drive1769.py (stage hooks in the job driver, no tree code), job1769.sh, stage1769.sh
+  (stage | unstage; unstage also removes jobs/t1769-*), send1769.sh (the ONE send: occupancy, then under the box's lock
+  the staging of the small files, the ledger entry, the job, the pull of records + frames 0/8/24/120 of each stage, the
+  box-hours row), mkred1769.py + measure1769.sh (the measure: task 1712's ruleA1712.sh + lines2dp.py unchanged on
+  121-frame clips that hold a stage's 4 frames at their own indexes; `val` = proof on task 1741's own lossless clips).
+- Nothing staged on the box, no ledger entry, no job sent, no RATE note yet. Box at 09:10 PST: lock held by task 1770's
+  chain1770 (since 09:03 PST), 2 waiting. Queue order (update 08:42 PST): after the jobs of tasks 1763, 1771, 1770, 1768.
+  Ledger entry 9961 (task 1771) names tree-3dba04a274bc in its undo: send1769.sh checks the tree first (exit 5 if gone).
+- `val` proof started detached at 09:10 PST: log state/runs/6990/val1769.log, rows in
+  /home/smarton/fasth3/data/luma-stages/measures/val.lines.txt; must give task 1741's row (seed 44: -4.22 -3.63 -3.84 -3.47).
+- Next step, exactly: when `ttp lock --probe yyz2-d30u08` is free (and chain1770 has ended):
+  `ttp detach send1769 --idle-ok "waits on the yyz2-d30u08 lock" -- tt-project/t1769/send1769.sh send t1769-em-a1769-1-<HHMMSS>`;
+  `ttp note "RATE: luma stages <HH:MM PST>"`; when its .rc is there: `t1769/measure1769.sh stages` (detached), table from
+  measures/stages.lines.txt + stages.jsonl (ymean, frames_sha256 of d against task 1741's), verdict by RULE.md, the
+  FIRST and both ROWS notes (also to sulphur), then `stage1769.sh unstage`, close the ledger entry, result.json.
