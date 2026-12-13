@@ -14,8 +14,11 @@ from .module import Module, Parameter
 
 
 class RMSNorm(Module):
-    """`ttnn.rms_norm` outputs the input's dtype. `output_dtype` casts the result when it differs: the
-    encoder norms read the fp32 residual stream and hand bf16 to the matmuls after them."""
+    """`ttnn.rms_norm` outputs the input's dtype. With an `output_dtype` other than the input's, the norm runs
+    as `ttnn.experimental.dit_fused_distributed_rmsnorm` without a cluster axis, which normalizes each chip's
+    rows locally and packs the result in `output_dtype`, in place of `ttnn.rms_norm` and a `ttnn.typecast`:
+    the encoder norms read the fp32 residual stream and hand bf16 to the matmuls after them.
+    `memory_config` is the output's."""
 
     def __init__(
         self,
@@ -24,9 +27,12 @@ class RMSNorm(Module):
         eps: float,
         mesh_device: ttnn.MeshDevice,
         compute_kernel_config,
+        memory_config: ttnn.MemoryConfig,
         output_dtype: ttnn.DataType | None = None,
     ) -> None:
         super().__init__()
+        self.mesh_device = mesh_device
+        self.memory_config = memory_config
         self.eps = eps
         self.compute_kernel_config = compute_kernel_config
         self.output_dtype = output_dtype
@@ -37,15 +43,24 @@ class RMSNorm(Module):
             state["weight"] = state["weight"].reshape(1, -1)
 
     def forward(self, x: ttnn.Tensor) -> ttnn.Tensor:
-        out = ttnn.rms_norm(
-            x,
-            epsilon=self.eps,
-            weight=self.weight.data,
-            compute_kernel_config=self.compute_kernel_config,
-            memory_config=ttnn.DRAM_MEMORY_CONFIG,
-        )
-        if self.output_dtype is not None and out.dtype != self.output_dtype:
-            cast = ttnn.typecast(out, self.output_dtype, memory_config=ttnn.DRAM_MEMORY_CONFIG)
-            ttnn.deallocate(out)
-            out = cast
-        return out
+        if self.output_dtype is None or x.dtype == self.output_dtype:
+            return ttnn.rms_norm(
+                x,
+                epsilon=self.eps,
+                weight=self.weight.data,
+                compute_kernel_config=self.compute_kernel_config,
+                memory_config=self.memory_config,
+            )
+        else:
+            return ttnn.experimental.dit_fused_distributed_rmsnorm(
+                x,
+                None,  # cluster_axis: each chip normalizes its own rows, with no gather
+                self.mesh_device,
+                [],  # no semaphores without a gather
+                topology=ttnn.Topology.Linear,
+                epsilon=self.eps,
+                weight=self.weight.data,
+                dtype=self.output_dtype,
+                memory_config=self.memory_config,
+                compute_kernel_config=self.compute_kernel_config,
+            )

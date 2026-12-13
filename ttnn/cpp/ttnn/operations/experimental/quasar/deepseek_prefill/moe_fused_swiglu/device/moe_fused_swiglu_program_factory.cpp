@@ -12,7 +12,7 @@
 #include <vector>
 
 #include <tt-logger/tt-logger.hpp>
-#include <tt-metalium/discovery/hal.hpp>
+#include <tt-metalium/experimental/mesh_device_properties.hpp>
 #include <tt-metalium/workload/legacy/host_api.hpp>
 #include <tt-metalium/workload/legacy/program_descriptors.hpp>
 #include <tt-metalium/workload/legacy/tensor_accessor_args.hpp>
@@ -393,7 +393,8 @@ tt::tt_metal::ProgramDescriptor create_moe_fused_swiglu_program_descriptor(
     const uint32_t kr_pad = ((emb / geo::TILE) + kgroups - 1) / kgroups;
     const uint32_t activation_slice =
         activations_are_row_major ? kr_pad * geo::TILE * tensor_arguments.activations.element_size() : bfp8_tile;
-    const uint32_t l1_max = hal::get_max_worker_l1_unreserved_size();
+    const auto props = tt::tt_metal::experimental::get_device_properties(*device);
+    const uint32_t l1_max = props.max_worker_node_local_mem_unreserved_size();
     TT_FATAL(l1_max > geo::L1_CB_RESERVE, "moe_fused_swiglu: invalid worker L1 budget");
 
     geo::Blocking blocking(
@@ -414,7 +415,7 @@ tt::tt_metal::ProgramDescriptor create_moe_fused_swiglu_program_descriptor(
 
     const bool direct_write = tensor_arguments.expert_region_offsets.has_value();
     const Tensor& start_tensor = direct_write ? *tensor_arguments.expert_region_offsets : tensor_arguments.counts;
-    const uint32_t dram_alignment = hal::get_dram_alignment();
+    const uint32_t dram_alignment = props.dram_alignment();
     const uint32_t idx_page =
         std::max<uint32_t>(tensor_arguments.global_expert_idx_table.mesh_buffer().aligned_page_size(), dram_alignment);
     const uint32_t start_page = std::max<uint32_t>(start_tensor.mesh_buffer().aligned_page_size(), dram_alignment);
@@ -521,14 +522,14 @@ tt::tt_metal::ProgramDescriptor create_moe_fused_swiglu_program_descriptor(
         wd);
     append(reader_ct, x_mcast_ct);
     append(reader_ct, h_mcast_ct);
-    for (auto* buffer :
-         {tensor_arguments.activations.buffer(),
-          tensor_arguments.w_gates[0].buffer(),
-          tensor_arguments.w_downs[0].buffer(),
-          tensor_arguments.counts.buffer(),
-          tensor_arguments.global_expert_idx_table.buffer(),
-          start_tensor.buffer()}) {
-        TensorAccessorArgs(buffer).append_to(reader_ct);
+    for (const auto* tensor :
+         {&tensor_arguments.activations,
+          &tensor_arguments.w_gates.front(),
+          &tensor_arguments.w_downs.front(),
+          &tensor_arguments.counts,
+          &tensor_arguments.global_expert_idx_table,
+          &start_tensor}) {
+        TensorAccessorArgs(tensor->mesh_tensor()).append_to(reader_ct);
     }
     // Bias CB ids then the three bias accessors, appended last so every offset the reader already
     // derives is unmoved. Only present when fuse_bias, which is in the program cache key.
@@ -536,11 +537,11 @@ tt::tt_metal::ProgramDescriptor create_moe_fused_swiglu_program_descriptor(
         reader_ct.push_back(geo::CB_GATE_BIAS);
         reader_ct.push_back(geo::CB_UP_BIAS);
         reader_ct.push_back(geo::CB_DOWN_BIAS);
-        for (auto* buffer :
-             {tensor_arguments.gate_biases[0].buffer(),
-              tensor_arguments.up_biases[0].buffer(),
-              tensor_arguments.down_biases[0].buffer()}) {
-            TensorAccessorArgs(buffer).append_to(reader_ct);
+        for (const auto* tensor :
+             {&tensor_arguments.gate_biases.front(),
+              &tensor_arguments.up_biases.front(),
+              &tensor_arguments.down_biases.front()}) {
+            TensorAccessorArgs(tensor->mesh_tensor()).append_to(reader_ct);
         }
     }
 
@@ -555,9 +556,9 @@ tt::tt_metal::ProgramDescriptor create_moe_fused_swiglu_program_descriptor(
         output_tile,
         wg,
         wd);
-    for (auto* buffer :
-         {tensor_arguments.w_ups[0].buffer(), tensor_return_value.buffer(), tensor_arguments.w_downs[0].buffer()}) {
-        TensorAccessorArgs(buffer).append_to(writer_ct);
+    for (const auto* tensor :
+         {&tensor_arguments.w_ups.front(), &std::as_const(tensor_return_value), &tensor_arguments.w_downs.front()}) {
+        TensorAccessorArgs(tensor->mesh_tensor()).append_to(writer_ct);
     }
     auto compute_ct = make_compute_ct(blocking, experts_per_chip, activations_are_row_major);
 
@@ -620,15 +621,15 @@ tt::tt_metal::ProgramDescriptor create_moe_fused_swiglu_program_descriptor(
 
     // Tensor bindings are uniform across workers; keep only scheduling metadata per core.
     KernelDescriptor::RTArgList reader_bindings;
-    reader_bindings.push_back(tensor_arguments.activations.buffer());
-    reader_bindings.push_back(tensor_arguments.counts.buffer());
-    reader_bindings.push_back(tensor_arguments.global_expert_idx_table.buffer());
-    reader_bindings.push_back(start_tensor.buffer());
+    reader_bindings.push_back(tensor_arguments.activations.mesh_tensor());
+    reader_bindings.push_back(tensor_arguments.counts.mesh_tensor());
+    reader_bindings.push_back(tensor_arguments.global_expert_idx_table.mesh_tensor());
+    reader_bindings.push_back(start_tensor.mesh_tensor());
     KernelDescriptor::RTArgList writer_bindings;
-    writer_bindings.push_back(tensor_return_value.buffer());
+    writer_bindings.push_back(tensor_return_value.mesh_tensor());
     for (const auto* weights : {&tensor_arguments.w_gates, &tensor_arguments.w_downs}) {
         for (const auto& weight : *weights) {
-            reader_bindings.push_back(weight.buffer());
+            reader_bindings.push_back(weight.mesh_tensor());
         }
     }
     // The full-grid multicast table is identical on every worker. Send it once
@@ -640,13 +641,13 @@ tt::tt_metal::ProgramDescriptor create_moe_fused_swiglu_program_descriptor(
         for (const auto* biases :
              {&tensor_arguments.gate_biases, &tensor_arguments.up_biases, &tensor_arguments.down_biases}) {
             for (const auto& bias : *biases) {
-                reader_bindings.push_back(bias.buffer());
+                reader_bindings.push_back(bias.mesh_tensor());
             }
         }
     }
     for (const auto* weights : {&tensor_arguments.w_ups, &tensor_arguments.w_downs}) {
         for (const auto& weight : *weights) {
-            writer_bindings.push_back(weight.buffer());
+            writer_bindings.push_back(weight.mesh_tensor());
         }
     }
     for (const auto arg : h_mcast_noc1_args) {

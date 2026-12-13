@@ -38,7 +38,7 @@ uint32_t EriscDatamoverConfig::get_buffers_base_address(std::size_t num_edm_chan
 uint32_t EriscDatamoverConfig::compute_buffer_size(
     std::size_t num_edm_channels, std::size_t num_buffers_per_channel, uint32_t page_size) {
     page_size = std::max<uint32_t>(page_size, eth_word_size_bytes);
-    TT_ASSERT(num_edm_channels > 0);
+    TT_FATAL(num_edm_channels > 0, "num_edm_channels should be positive but is zero");
     std::size_t channel_sync_bytes_overhead = (enable_merged_payload_and_channel_sync * 16);
     std::size_t total_usable_space = total_l1_buffer_space - get_buffers_region_start_offset(num_edm_channels);
     std::size_t l1_per_buffer_region =

@@ -3,7 +3,7 @@
 
 """The seam between the shared prefill runtime and Kimi-K3's own transformer.
 
-`TtPrefillRuntime._build_model` calls `self.MODEL_CLS(...)` with a fixed keyword list. Kimi-K3's
+`TtPrefillRuntime._build_model` constructs `MODEL_CLS` through `_new_model` with a fixed keyword list. Kimi-K3's
 transformer names the model-level knobs it understands and forwards the rest to `TtKimiK3Block` as
 `**block_kwargs`, so a knob added upstream and NOT named here does not fail at the seam -- it
 silently becomes a block argument and raises `TypeError` on the first layer, after mesh bringup and
@@ -13,8 +13,9 @@ weight load. That is a long way to travel for a signature mismatch, and it is on
 `tp_shard_kv` did exactly this: it arrived with GLM-5.3's 2D KV sharding (#51968), after the branch's
 merge-base, and broke every runner construction until it was named.
 
-Hardware-free: this reads the call site's keyword list out of the source and binds it against the two
-signatures. No mesh, no weights, no checkpoint.
+Hardware-free: this records the keywords that reach `MODEL_CLS` from the real build path, reads the
+other call sites' keyword lists out of the source, and binds them against the signatures. No mesh, no
+weights, no checkpoint.
 """
 
 from __future__ import annotations
@@ -51,14 +52,14 @@ from models.demos.deepseek_v3_d_p.tt.kimi_k3.transformer import TtKimiK3Transfor
 _RUNTIME_SRC = Path(__file__).parents[2] / "tt" / "tt_prefill_runtime.py"
 
 
-def _call_sites(callee: str, expected: int = 1) -> list[ast.Call]:
-    """The calls to `callee` in `TtPrefillRuntime`, read off the source."""
+def _call_sites(callee: str, expected: int = 1, *, bindable: bool = True) -> list[ast.Call]:
+    """The calls to `callee` in `TtPrefillRuntime`, read off the source; `bindable=False` only counts them."""
     tree = ast.parse(_RUNTIME_SRC.read_text(encoding="utf-8"))
     calls = [node for node in ast.walk(tree) if isinstance(node, ast.Call) and ast.unparse(node.func) == callee]
     assert (
         len(calls) == expected
     ), f"expected {expected} {callee} call site(s), found {len(calls)}; the test needs updating, not deleting"
-    for call in calls:
+    for call in calls if bindable else ():
         assert not any(isinstance(arg, ast.Starred) for arg in call.args) and all(
             kw.arg or ast.unparse(kw.value).startswith("self._seed_kwargs(") for kw in call.keywords
         ), f"{callee} is called with */** expansion, which this test cannot bind; the test needs updating"
@@ -70,8 +71,24 @@ def _bind(func, call: ast.Call, *leading) -> None:
 
 
 def _model_cls_kwargs() -> list[str]:
-    """The keywords `_build_model` passes to `MODEL_CLS`."""
-    return [kw.arg for kw in _call_sites("self.MODEL_CLS")[0].keywords]
+    """The keywords Kimi-K3's runtime passes to `MODEL_CLS`, recorded at the constructor.
+
+    `_new_model` forwards its keywords with `**`, so they cannot be read off one call site; the real
+    `_build_model_layers` runs on a bare runtime with a recording `MODEL_CLS` instead, through whatever
+    `_new_model` Kimi-K3 resolves. The source checks keep that the only build path.
+    """
+    from models.demos.deepseek_v3_d_p.tt.kimi_k3.runtime import TtKimiK3Runtime
+
+    _call_sites("self.MODEL_CLS", bindable=False)
+    _call_sites("self._new_model")
+    runtime = object.__new__(TtKimiK3Runtime)
+    runtime.config = Mock(mtp_levels=0)
+    runtime.mesh_device = runtime.hf_config = runtime.mtp_predictor = None
+    runtime.MODEL_CLS = Mock()
+    runtime._build_model_layers(None, {})
+    runtime.MODEL_CLS.assert_called_once()
+    assert not runtime.MODEL_CLS.call_args.args, "MODEL_CLS takes keywords only; the test needs updating"
+    return list(runtime.MODEL_CLS.call_args.kwargs)
 
 
 def test_every_runtime_kwarg_binds_to_the_transformer_or_the_block():
@@ -100,6 +117,32 @@ def test_every_forward_call_binds_to_the_transformer():
         _bind(TtKimiK3Transformer.forward, call, None)
 
 
+def _bare_transformer():
+    """A TtKimiK3Transformer without __init__ (no device): only what forward reads before device work."""
+    model = object.__new__(TtKimiK3Transformer)
+    model.media_refs_hook, model.is_balanced = None, False
+    return model
+
+
+def test_forward_rejects_media_off_the_first_rank(expect_error):
+    model = _bare_transformer()
+    model.is_first_rank = False
+    model.has_indexer = False
+    model.schedule = SimpleNamespace(num_mla_layers=0)
+    model.padding_side = "right"
+    with expect_error(ValueError, "first rank"):
+        model.forward(object(), media_refs=(object(),))
+
+
+def test_forward_packed_rejects_traced_media(expect_error):
+    model = _bare_transformer()
+    model.forward_chunks = 1
+    model.has_indexer = False
+    model.is_first_rank = True
+    with expect_error(ValueError, "takes no media refs"):
+        model.forward_packed(object(), None, None, metadata=[object()], padding_config=object(), media_refs=(object(),))
+
+
 @pytest.mark.parametrize(
     "mtp_kwargs",
     [
@@ -111,14 +154,14 @@ def test_every_forward_call_binds_to_the_transformer():
     ],
 )
 def test_forward_rejects_mtp_arguments_before_device_work(expect_error, mtp_kwargs):
-    model = object.__new__(TtKimiK3Transformer)
+    model = _bare_transformer()
     with expect_error(ValueError, "no MTP predictor"):
         model.forward(object(), **mtp_kwargs)
 
 
 def test_forward_checks_the_index_cache_against_the_config(expect_error):
     """K3 has no DSA indexer, so an index cache is a wiring mistake; K3.1's DSA layers cannot run without one."""
-    model = object.__new__(TtKimiK3Transformer)
+    model = _bare_transformer()
     model.has_indexer = False
     with expect_error(ValueError, "no DSA indexer"):
         model.forward(object(), index_kv_cache=object())
@@ -180,29 +223,29 @@ def test_the_block_kwargs_that_are_swept_through_are_genuinely_block_level():
     )
 
 
-@pytest.mark.parametrize("sp_axis,tp_axis", [(0, 1), (1, 0)])
-def test_kda_construction_passes_global_and_local_geometry(monkeypatch, sp_axis, tp_axis):
+@pytest.mark.parametrize("mesh_shape,summary_group_chunks", [((8, 4), 10), ((4, 4), 20)], ids=["8x4", "4x4"])
+def test_kda_construction_passes_global_and_local_geometry(monkeypatch, mesh_shape, summary_group_chunks):
     constructor = create_autospec(ttKDA)
     constructor.return_value.convolution_page_channels = KDA_CONVOLUTION_PAGE_CHANNELS
     monkeypatch.setattr("models.demos.deepseek_v3_d_p.tt.kda.kda.ttKDA", constructor)
     monkeypatch.setattr("models.demos.deepseek_v3_d_p.tt.tt_ccl.get_tt_ccl", lambda device: None)
     build_attention(
-        SimpleNamespace(shape=(8, 4)),
+        SimpleNamespace(shape=mesh_shape),
         None,
         None,
         {},
         1,
         SimpleNamespace(is_mla=lambda layer: False),
         seq_len=2560,
-        sp_axis=sp_axis,
-        tp_axis=tp_axis,
+        sp_axis=0,
+        tp_axis=1,
         topology=(ttnn.Topology.Linear, ttnn.Topology.Linear),
     )
     kwargs = constructor.call_args.kwargs
     assert kwargs["active_seq_len"] == 2560
     assert kwargs["program_config"].convolution_page_channels == KDA_CONVOLUTION_PAGE_CHANNELS
     # SP8 owns 320 rows (10 chunks); SP4 owns 640 rows (20 chunks).
-    assert kwargs["program_config"].recurrence.summary_group_chunks == (10 if sp_axis == 0 else 20)
+    assert kwargs["program_config"].recurrence.summary_group_chunks == summary_group_chunks
 
 
 @pytest.mark.parametrize("host_start,host_end", [(None, None), (672, None), (672, 704), (0, 32)])
@@ -395,6 +438,7 @@ def _runtime_serving(*, num_users: int, kda_layer_ids: tuple[int, ...], has_kda_
     runtime.config = SimpleNamespace(num_users=num_users)
     schedule = SimpleNamespace(rank_kda_layer_ids=lambda: kda_layer_ids)
     runtime.model = SimpleNamespace(has_kda_layers=has_kda_layers, kda_states=None, schedule=schedule)
+    runtime.media_embedding_reader = None
     return runtime
 
 
@@ -469,8 +513,8 @@ def test_build_runtime_hands_the_forward_budget_to_the_runtime(monkeypatch, adap
         gate_mode_name="DEVICE_FP32",
         kv_only_last_layer=False,
         weight_cache_path=None,
-        sp_axis=1,
-        tp_axis=0,
+        sp_axis=0,
+        tp_axis=1,
         use_trace=True,
         forward_chunks=2,
     )
@@ -537,11 +581,16 @@ class _GuardsPassed(Exception):
 
 def _k31_stub(forward_chunks=2, has_indexer=True, num_mla_layers=1):
     class Stub(SimpleNamespace):
+        _take_media_hook = TtKimiK3Transformer._take_media_hook
+        _check_media = TtKimiK3Transformer._check_media
+
         @property
         def is_first_rank(self):  # first read after the argument checks
             raise _GuardsPassed("argument checks passed")
 
     return Stub(
+        media_refs_hook=None,
+        is_balanced=False,
         forward_chunks=forward_chunks,
         has_indexer=has_indexer,
         schedule=SimpleNamespace(num_mla_layers=num_mla_layers),
@@ -568,3 +617,38 @@ def test_k31_packed_forward_takes_the_index_cache(expect_error):
         fwd(_k31_stub(has_indexer=False), None, None, chunks, index_kv_cache=object())
     with expect_error(_GuardsPassed, "argument checks passed"):
         fwd(_k31_stub(has_indexer=False), None, None, chunks)
+
+
+def test_kimi_packed_forward_skips_only_a_traced_empty_tail(expect_error):
+    """active_chunks (the traced empty tail skips its attention) needs the traced form and 1..forward_chunks; with it
+    the runtime captures one forward per real-chunk count (packed_trace_skips_empty_positions)."""
+    assert TtKimiK3Transformer.packed_trace_skips_empty_positions
+    fwd = TtKimiK3Transformer.forward_packed
+    eager = [PrefillChunk(0, 0, 2560), EMPTY_CHUNK]
+    with expect_error(ValueError, "needs the traced form"):
+        fwd(_k31_stub(), None, None, eager, index_kv_cache=object(), active_chunks=1)
+    metadata = [object(), object()]
+    for bad in (0, 3):
+        with expect_error(ValueError, "needs the traced form"):
+            fwd(
+                _k31_stub(),
+                None,
+                None,
+                None,
+                index_kv_cache=object(),
+                metadata=metadata,
+                padding_config=object(),
+                active_chunks=bad,
+            )
+    for good in (None, 1, 2):
+        with expect_error(_GuardsPassed, "argument checks passed"):
+            fwd(
+                _k31_stub(),
+                None,
+                None,
+                None,
+                index_kv_cache=object(),
+                metadata=metadata,
+                padding_config=object(),
+                active_chunks=good,
+            )

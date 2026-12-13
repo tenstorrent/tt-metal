@@ -161,9 +161,7 @@ auto get_operation_name(const typename device_operation_t::operation_attributes_
     }
 }
 
-// GCC 12 has a bug that causes a segfault when using reflection to log tensors in debug mode.
-// If building with clang, allow this to be compiled
-#if !defined(NDEBUG) && defined(__clang__)
+#if !defined(NDEBUG)
 
 template <typename device_operation_t>
 inline void log_operation(
@@ -456,16 +454,13 @@ CachedProgramFactory create_mesh_workload(
 
     auto program_factory = mesh_device_operation_t::select_program_factory(operation_attributes, tensor_args);
     auto program_factory_index = program_factory.index();
-    auto log_msg_func = [] {
-        log_warning(
-            tt::LogOp,
-            "Tensors that are distributed across mesh device unevenly negatively affect Op dispatch performance.");
-    };
     std::optional<CachedProgramFactory> created;
     // WorkloadFactory is unconstrained — dispatch_to_mesh_workload_factory resolves the type.
     dispatch_to_mesh_workload_factory<mesh_device_operation_t>(program_factory, [&]<typename WorkloadFactory>() {
         if (!mesh_device_operation_utils::all_tensors_have_uniform_storage(tensor_args)) {
-            log_msg_func();  // Work around for g++12 compiler bug
+            log_warning(
+                tt::LogOp,
+                "Tensors that are distributed across mesh device unevenly negatively affect Op dispatch performance.");
         }
         const ttnn::MeshCoordinateRangeSet tensor_coords =
             mesh_device_operation_utils::launch_ranges(tensor_args, mesh_device);
@@ -784,6 +779,7 @@ typename device_operation_t::tensor_return_value_t launch_operation(
     // marking it aborted, so the capture does not lose the failing op and misnest everything after
     // it.
     tt::tt_metal::internal::ScopedTrackedFunction tracked_function(operation_name, operation_attributes, input_tensors);
+    detail::MarkCommandListRecordingFailedOnThrow mark_recording_failed_on_throw;
 
     detail::validate_input_tensors<device_operation_t>(operation_attributes, input_tensors);
 

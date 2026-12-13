@@ -572,7 +572,9 @@ class StackBackend(ModelBackend):
             hfab = FAR.FabricPhase(mesh, max_batch, lanes=hfab.lanes, mode="cb")
             hfab.probe()
         self.head = MKH.MkHead(mesh, lm, norm, t=max_batch, eps=self.cfg.rms_norm_eps, topk=topk, fabric=hfab,
-                               n_prod=self.fl.n_readers if self.fl is not None else None, sample=self.sample)  # fmt: skip
+                               n_prod=self.fl.n_readers if self.fl is not None else None, sample=self.sample,
+                               mask=MKH.device_grammar() and self.sample)  # fmt: skip
+        self._token_mask_set = False
         self._rng_counter = 0
         del lm
         # GLM53_STACK_MM=1 (MKH.mm_extra_rows): the table's extra rows for image input (stage_mm_rows); off: the text
@@ -1230,7 +1232,8 @@ class StackBackend(ModelBackend):
         """
         K = int(os.environ.get("GLM53_SPEC_K", "0") or 0) if self.fl is not None else 0
         drafter = os.environ.get("GLM53_SPEC_KIND") or os.environ.get("GLM53_SPEC_DRAFTER", "mtp")
-        return spec_step_caps(K, drafter, getattr(self.head, "sample", False), int(getattr(self.head, "topk", 1)))
+        return spec_step_caps(K, drafter, getattr(self.head, "sample", False), int(getattr(self.head, "topk", 1)),
+                              head_mask=getattr(self.head, "mask_flags", None) is not None)  # fmt: skip
 
     def allocate_decode_io(self, kv: StackCache) -> DecodeIO:
         B = kv.max_batch
@@ -1456,10 +1459,45 @@ class StackBackend(ModelBackend):
         return page
 
     def _write_page(self, t, page: torch.Tensor) -> None:
-        repl = ttnn.ReplicateTensorToMesh(self.mesh) if self.tp > 1 else None
-        bits = ((page.reshape(1, 128).to(torch.int64) & 0xFFFFFFFF) ^ 0x80000000) - 0x80000000  # uint32 bits as int32
-        host = ttnn.from_torch(bits.to(torch.int32), dtype=ttnn.uint32, layout=ttnn.ROW_MAJOR_LAYOUT, mesh_mapper=repl)
+        self._write_u32(t, page.reshape(1, 128), shard=False)
+
+    def _write_u32(self, t, vals: torch.Tensor, shard: bool) -> None:
+        """a ROW_MAJOR uint32 DRAM tensor <- vals (int64 uint32 values): dim 0 sharded over the chips, or replicated"""
+        bits = ((vals.to(torch.int64) & 0xFFFFFFFF) ^ 0x80000000) - 0x80000000  # uint32 bits as int32
+        mapper = None
+        if self.tp > 1:
+            mapper = ttnn.ShardTensorToMesh(self.mesh, dim=0) if shard else ttnn.ReplicateTensorToMesh(self.mesh)
+        host = ttnn.from_torch(
+            bits.to(torch.int32), dtype=ttnn.uint32, layout=ttnn.ROW_MAJOR_LAYOUT, mesh_mapper=mapper
+        )
         ttnn.copy_host_to_device_tensor(host, t)
+
+    def set_token_mask(self, rows: dict) -> None:
+        """GLM53_DEVICE_GRAMMAR (MkHead mask, kernels/mk/topk.hpp MK_TOPK_MASK): the next head launch draws row s only
+        from the tokens rows[s] allows (vLLM's packed grammar bitmask: int32 words, bit j of word w allows token
+        32 w + j; words past the given ones, i.e. the TP padding of the vocabulary, are disallowed); every other row is
+        unconstrained. Written on the command queue ahead of the step; clear_token_mask() after it."""
+        h = self.head
+        if h.mask_flags is None:
+            raise RuntimeError("set_token_mask: the head was built without the vocab mask (GLM53_DEVICE_GRAMMAR=0)")
+        from models.autoports.zai_org_glm_5_3_flash.tt.sampling import mask_pages_host
+
+        words, flags = mask_pages_host(rows, h.tp, h.w)
+        self._write_u32(h.mask_pages, words, shard=True)
+        self._write_u32(h.mask_flags, flags, shard=False)
+        self._token_mask_set = True
+        self.counters["token_mask_steps"] = self.counters.get("token_mask_steps", 0) + 1
+
+    @property
+    def supports_token_mask(self) -> bool:
+        """the sampling head was built with the vocab mask (GLM53_DEVICE_GRAMMAR=1 and the device sampler)"""
+        return getattr(self.head, "mask_flags", None) is not None
+
+    def clear_token_mask(self) -> None:
+        """every row unconstrained again (the flags page only; ordered after the masked step on the command queue)"""
+        if self._token_mask_set:
+            self._write_u32(self.head.mask_flags, torch.zeros(1, 32, dtype=torch.int64), shard=False)
+            self._token_mask_set = False
 
     def _read_rng(self) -> torch.Tensor:
         """the device RNG page (chip 0: every chip draws identically) -> [32, 4] int64 (uint32 values)"""
@@ -1600,10 +1638,11 @@ class StackBackend(ModelBackend):
         return int(getattr(embed, "extra_rows", 0)) if embed is not None else 0
 
     def stage_mm_rows(self, rows: torch.Tensor) -> int:
-        """ModelBackend.stage_mm_rows: a chunk's image feature rows into the table's extra rows (MkEmbed.stage: host
-        write + SlotOps copy on the command queue, behind the previous chunk's replay) -> V, the id of rows[0]; the
-        generator remaps the chunk's image positions to V + j, which the TP prefill's ttnn.embedding (inside the
-        bucket's trace) and the decode-program embed read like any token. The device is settled first: the previous
+        """ModelBackend.stage_mm_rows: a chunk's image feature rows (or a packed replay's image segments' rows, in
+        segment order) into the table's extra rows (MkEmbed.stage: host write + SlotOps copy on the command queue,
+        behind the previous replay) -> V, the id of rows[0]; the generator remaps the image positions to V + j, which
+        the TP prefill's ttnn.embedding (inside the bucket's or the packed key's trace: TPPrefill.embed) and the
+        decode-program embed read like any token. The device is settled first: the previous
         chunk (a head-less replay is only enqueued) may still embed from the rows the copy rewrites, and after trace
         replays an eager program's go-wait can pass early (TPPrefill.quiesce); GLM53_STACK_MM_SYNC=0 relies on the
         command queue's order alone"""
@@ -1687,12 +1726,7 @@ class StackBackend(ModelBackend):
             if not (0 <= src < rows and 0 <= dst < rows):
                 raise ValueError(f"DSA state copy {src} -> {dst}: a per-slot store of {rows} rows")
             n = _pages(t) // rows
-            units = None if upto is None else -(-int(upto) // self.DSA_UNIT)
-            if units is not None and kv.extra.get("dsa_shard") is not None:
-                # the sharded store holds a slot's LOCAL units: chip r owns ceil((U - r) / C) of [0, U); every chip
-                # copies the same ceil(U / C) (one program; the extra unit's rows are never selected)
-                units = -(-units // kv.extra["dsa_shard"][0])
-            m = n if units is None or not paged else min(n, units * 4)
+            m = self._dsa_move_tiles(kv, n, paged, None if upto is None else -(-int(upto) // self.DSA_UNIT))
             if m:
                 addr = int(t.buffer_address())
                 ops.append((1, addr, src * n, addr, dst * n, m, _pages_bytes(t), 0))
@@ -2022,16 +2056,29 @@ class StackBackend(ModelBackend):
         kv.extra["dsa_stage"] = ttnn.zeros((n, 1, 32, 32), dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT,
                                            device=self.mesh, memory_config=DRAM)  # fmt: skip
 
+    def _dsa_move_tiles(self, kv: StackCache, per: int, paged: bool, units: Optional[int]) -> int:
+        """tiles of one slot's rows of a DSA tensor that a copy moves on every chip (per = the slot's tiles per chip;
+        _dsa_ops, the host export / import, the state snapshot): the whole slot, except a unit-paged store with `units`
+        set -- its first `units` units, which under GLM53_DSA_SHARD (unit u on chip u % C, local unit u // C) are the
+        first ceil(units / C) LOCAL units of every chip (chip r owns ceil((units - r) / C); the one unit past them on
+        some chips is never selected, as past a blob's units)"""
+        if not paged or units is None:
+            return int(per)
+        shard = kv.extra.get("dsa_shard")
+        c = int(shard[0]) if shard is not None else 1
+        return min(int(per), self.DSA_TILES_PER_UNIT * -(-int(units) // c))
+
     def _dsa_rounds(self, kv: StackCache, slot: int, units: Optional[int]) -> list:
         """the copy plan of slot's DSA rows: rounds of [(key, tensor tile0, tiles, staging tile0)], each round filling at
-        most the staging buffer; a unit-paged tensor moves its first `units` units (None: every unit of the slot)"""
+        most the staging buffer; a unit-paged tensor moves its first `units` units (None: every unit of the slot;
+        _dsa_move_tiles)"""
         cap = int(kv.extra["dsa_stage"].padded_shape[0])
         rounds, cur, used = [], [], 0
         for key, t, rows, paged in self._dsa_tensors(kv):
             if not 0 <= slot < rows:
                 raise ValueError(f"DSA export of slot {slot}: {key} has {rows} rows")
             per = _pages(t) // rows
-            n = per if not paged or units is None else min(per, 4 * int(units))
+            n = self._dsa_move_tiles(kv, per, paged, units)
             off = 0
             while off < n:
                 take = min(n - off, cap - used)
@@ -2227,7 +2274,7 @@ class StackBackend(ModelBackend):
             ):
                 if C > 1:  # unit order -> this cache's local units; tiles per chip = the copy plan's count
                     per = _pages(t) // int(rows)
-                    local = per if units is None else min(per, tpu * int(units))
+                    local = self._dsa_move_tiles(kv, per, True, units)  # (= the copy plan's tiles per chip)
                     v = dsa_unit_order_to_chips(v, C, local, tpu)
             elif int(v.shape[0]) not in (1, C):
                 raise ValueError(f"DSA blob {key}: {int(v.shape[0])} chip rows for a cache of {C} chips")
@@ -2411,7 +2458,7 @@ class StackBackend(ModelBackend):
         eager forward each, before any capture); its traces are captured with the full-width decode trace"""
         self._kv = kv
         if os.environ.get("GLM53_STACK_PREFILL", "decode") == "tp" and getattr(self, "tpp", None) is None:
-            from models.autoports.zai_org_glm_5_3_flash.tt.prefill_tp import TPPrefill
+            from models.autoports.zai_org_glm_5_3_flash.tt.prefill_tp import KPOOL, POOL_PAGE, TPPrefill
 
             # default 256 / 512 / 2,048 (coordinator 2026-10-22 15:50Z): every bucket sequence-parallel at TP8 (256 = 32 x 8),
             # so a prompt's bucket MODE never flips between its solo and its grouped (packed / batched) admission
@@ -2420,8 +2467,11 @@ class StackBackend(ModelBackend):
             if self.tpp.has_dsa() and os.environ.get("GLM53_DSA_EXPORT_STAGE_TILES"):
                 self._ensure_dsa_stage(kv)  # explicit: the DSA host export's staging, before any capture
             # the generator refuses continuation starts the prefill's SDPA cannot take (q 128: 128-aligned chunks; the
-            # vLLM plugin's tt.prefill_chunk_alignment is 128 in the served config)
-            self.continuation_align = max(BLOCK_SIZE, self.tpp.start_align)
+            # vLLM plugin's tt.prefill_chunk_alignment is 128 in the served config) and, with the sparse_dsa prefill,
+            # starts off the pooled-key store's 128-token pages (TPPrefill.write_inputs: a chunk starts on one) -- the
+            # vLLM adapter keeps an image prompt's continuations on this grid
+            self.continuation_align = max(BLOCK_SIZE, self.tpp.start_align,
+                                          KPOOL * POOL_PAGE if self.tpp.has_dsa() else BLOCK_SIZE)  # fmt: skip
             # PREFILL MEGAKERNEL stack (tt/pmk_stack.py, Stage 16 B5): GLM53_PMK_LAYERS = n -> layers [0, n) of every
             # planned bucket run as persistent programs inside the bucket trace (built here, inside the backend build
             # window, so a resident image replays its uploads; the compile launches below are the programs' first
@@ -2971,6 +3021,19 @@ class StackBackend(ModelBackend):
             tpp.mtp_req = None
         return rows
 
+    def mtp_armed_ids(self, slot: int):
+        """the ids the MTP-cache fill armed for `slot` reads (arm_mtp_prefill's copy, mutable), or None (not armed).
+        Glm53Generator._mm_stage writes an image prompt's staged extra-row ids at its image positions, so the fill
+        embeds the feature rows the chunk's own lookup reads (GLM53_STACK_MM=1)."""
+        tpp = getattr(self, "tpp", None)
+        req = getattr(tpp, "mtp_req", None) if tpp is not None else None
+        if isinstance(req, dict) and "slots" in req:  # GLM53_SPEC_MULTI: one armed request per group base
+            req = req["slots"].get(int(slot))
+        if req is not None and int(req["slot"]) == int(slot):
+            return req["ids"]
+        a = getattr(self, "_mtp_pf", None)  # GLM53_SPEC_MTP_PREFILL=launch (M0)
+        return a["ids"] if a is not None and int(a["slot"]) == int(slot) else None
+
     def _mtp_prefill_chunk(self, slot: int, chunk_start: int, n_valid: int, bucket) -> None:
         """after a TP prefill chunk's replay (bucket = TPPrefill.prefill's): its MTP rows (generator.mtp_prefill_span)
         from the bucket's tap, eager, on the same queue"""
@@ -3340,7 +3403,7 @@ class StackBackend(ModelBackend):
                 if not 0 <= slot < rows:
                     raise ValueError(f"DSA snapshot of slot {slot}: {key} has {rows} rows")
                 per = _pages(t) // rows
-                n = per if not paged or units is None else min(per, 4 * int(units))
+                n = self._dsa_move_tiles(kv, per, paged, units)
                 if used + n > cap:
                     self.counters["state_snapshot_too_big"] = self.counters.get("state_snapshot_too_big", 0) + 1
                     return None

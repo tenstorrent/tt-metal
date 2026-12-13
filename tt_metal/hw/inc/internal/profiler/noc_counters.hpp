@@ -1,0 +1,135 @@
+// SPDX-FileCopyrightText: © 2026 Tenstorrent AI ULC
+//
+// SPDX-License-Identifier: Apache-2.0
+
+// Per-launch capture of the NoC interface counters (tables in tt-llk perf_counters/noc_counters_*.h): the BRISC
+// firmware opens the window before it starts the other cores, the kernel entry closes it; on Quasar DM0 does both.
+
+#pragma once
+
+#include "perf_counters/noc_counters_types.h"
+
+// One launch's markers share a timestamp and the host keeps one marker per (timestamp, core, risc, id), so each pair
+// of counters has its own id. The ids are in the tt-llk header the host decoder parses.
+constexpr uint16_t NOC_COUNTERS_HEADER_PROFILER_ID =
+    llk::perf::noc::MARKER_HEADER_ID;  // (noc count << 32) | group mask
+constexpr uint16_t NOC_COUNTERS_PAIR_PROFILER_ID_BASE =
+    llk::perf::noc::MARKER_PAIR_ID_BASE;  // base + k: (counter[2k + 1] << 32) | counter[2k]
+constexpr uint16_t NOC_COUNTERS_MAX_PAIRS = llk::perf::noc::MARKER_MAX_PAIRS;
+
+#if (defined(ARCH_BLACKHOLE) || defined(ARCH_WORMHOLE)) && defined(COMPILE_FOR_BRISC) && defined(FW_BUILD)
+#define NOC_COUNTERS_OPEN 1
+#elif (defined(ARCH_BLACKHOLE) || defined(ARCH_WORMHOLE)) && defined(COMPILE_FOR_BRISC) && !defined(DISPATCH_KERNEL)
+#define NOC_COUNTERS_CLOSE 1
+#elif defined(ARCH_QUASAR) && defined(COMPILE_FOR_DM) && defined(FW_BUILD)
+#define NOC_COUNTERS_OPEN 1
+#define NOC_COUNTERS_CLOSE 1
+#endif
+
+// The streaming profiler has no TS_DATA path.
+#if defined(PROFILE_NOC_COUNTERS) && defined(PROFILE_KERNEL) && !defined(PROFILE_STREAMING) && \
+    (defined(NOC_COUNTERS_OPEN) || defined(NOC_COUNTERS_CLOSE))
+#define NOC_COUNTERS_CAPTURE 1
+
+#include "internal/profiler/tile_counter_markers.hpp"
+#include "perf_counters/noc_counters_hw.h"
+
+namespace kernel_profiler {
+namespace noc_counters {
+
+constexpr uint32_t kGroups = PROFILE_NOC_COUNTERS;
+constexpr uint32_t kTotal = llk::perf::noc::value_count<kGroups>();
+constexpr uint32_t kPairs = kTotal / 2;
+constexpr uint32_t kReservedWords = NOC_COUNTERS_HOLD_BACK_WORDS;
+static_assert(kReservedWords == (1 + kPairs) * TS_DATA_MARKER_WORDS, "one header marker and one marker per pair");
+static_assert(kTotal % 2 == 0, "counters are emitted in pairs");
+static_assert(kPairs <= NOC_COUNTERS_MAX_PAIRS, "pair ids end at 9116");
+
+// The tt-llk table keeps its own copy of the status register indices; this build checks it against the metal header.
+constexpr bool regs_match_noc_parameters() {
+    using llk::perf::noc::NocCounter;
+    for (const auto& e : llk::perf::noc::noc_counters) {
+        uint32_t index = 0;
+        switch (e.counter) {
+#define NOC_COUNTERS_CHECK(name) \
+    case NocCounter::name: index = NIU_##name; break;
+            NOC_COUNTERS_CHECK(MST_RD_REQ_SENT)
+            NOC_COUNTERS_CHECK(MST_RD_DATA_WORD_RECEIVED)
+            NOC_COUNTERS_CHECK(MST_NONPOSTED_WR_REQ_SENT)
+            NOC_COUNTERS_CHECK(MST_NONPOSTED_WR_DATA_WORD_SENT)
+            NOC_COUNTERS_CHECK(MST_POSTED_WR_REQ_SENT)
+            NOC_COUNTERS_CHECK(MST_POSTED_WR_DATA_WORD_SENT)
+            NOC_COUNTERS_CHECK(MST_NONPOSTED_ATOMIC_SENT)
+            NOC_COUNTERS_CHECK(MST_POSTED_ATOMIC_SENT)
+            NOC_COUNTERS_CHECK(SLV_RD_REQ_RECEIVED)
+            NOC_COUNTERS_CHECK(SLV_RD_DATA_WORD_SENT)
+            NOC_COUNTERS_CHECK(SLV_NONPOSTED_WR_REQ_RECEIVED)
+            NOC_COUNTERS_CHECK(SLV_NONPOSTED_WR_DATA_WORD_RECEIVED)
+            NOC_COUNTERS_CHECK(SLV_POSTED_WR_REQ_RECEIVED)
+            NOC_COUNTERS_CHECK(SLV_POSTED_WR_DATA_WORD_RECEIVED)
+            NOC_COUNTERS_CHECK(SLV_NONPOSTED_ATOMIC_RECEIVED)
+            NOC_COUNTERS_CHECK(SLV_POSTED_ATOMIC_RECEIVED)
+#undef NOC_COUNTERS_CHECK
+            default: return false;
+        }
+        if (index != e.reg) {
+            return false;
+        }
+    }
+    return true;
+}
+static_assert(regs_match_noc_parameters(), "noc_counters table disagrees with the NIU_ register indices");
+
+}  // namespace noc_counters
+}  // namespace kernel_profiler
+
+// The start values live in the firmware, which the BRISC kernel links against; end() turns them into the deltas.
+#if defined(FW_BUILD)
+uint32_t noc_counters_values[kernel_profiler::noc_counters::kTotal] __attribute__((used));
+#else
+extern uint32_t noc_counters_values[kernel_profiler::noc_counters::kTotal];
+#endif
+
+namespace kernel_profiler {
+namespace noc_counters {
+
+#if defined(NOC_COUNTERS_OPEN)
+__attribute__((noinline)) void begin() { llk::perf::noc::capture<kGroups>(noc_counters_values, false); }
+#endif
+
+#if defined(NOC_COUNTERS_CLOSE)
+// Holds back room for the markers so a kernel that fills the buffer does not drop them.
+inline __attribute__((always_inline)) void reserve() { stackSize += kReservedWords; }
+
+__attribute__((noinline)) void end() {
+    stackSize -= kReservedWords;
+    llk::perf::noc::capture<kGroups>(noc_counters_values, true);
+    emit_tile_counter_markers(
+        kReservedWords,
+        NOC_COUNTERS_HEADER_PROFILER_ID,
+        NOC_COUNTERS_PAIR_PROFILER_ID_BASE,
+        llk::perf::noc::NIU_NOCS,
+        kGroups,
+        kTotal,
+        [](uint32_t i) { return noc_counters_values[i]; });
+}
+#endif
+
+}  // namespace noc_counters
+}  // namespace kernel_profiler
+
+#endif
+
+#if defined(NOC_COUNTERS_CAPTURE) && defined(NOC_COUNTERS_OPEN)
+#define NocCountersBegin() kernel_profiler::noc_counters::begin()
+#else
+#define NocCountersBegin()
+#endif
+
+#if defined(NOC_COUNTERS_CAPTURE) && defined(NOC_COUNTERS_CLOSE)
+#define NocCountersReserve() kernel_profiler::noc_counters::reserve()
+#define NocCountersEnd() kernel_profiler::noc_counters::end()
+#else
+#define NocCountersReserve()
+#define NocCountersEnd()
+#endif

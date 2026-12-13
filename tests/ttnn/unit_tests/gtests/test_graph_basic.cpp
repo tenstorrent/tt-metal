@@ -40,6 +40,7 @@
 #include "ttnn/tensor/layout/tensor_layout.hpp"
 #include "ttnn/tensor/shape/shape.hpp"
 #include "ttnn/tensor/tensor.hpp"
+#include "ttnn/tensor/to_string.hpp"
 #include "ttnn/tensor/types.hpp"
 #include "ttnn/types.hpp"
 #include "ttnn_test_fixtures.hpp"
@@ -858,6 +859,49 @@ INSTANTIATE_TEST_SUITE_P(
             default: return "UNKNOWN";
         }
     });
+
+// Every ttnn::to_string call must close its function scope, whatever kind of tensor it prints
+TEST_F(TestScopedGraphCapture, ToStringFunctionScopesAreBalanced) {
+    ASSERT_EQ(device_->num_devices(), 1);
+
+    const auto tensor_spec = tt::tt_metal::TensorSpec(
+        ttnn::Shape(ttnn::Array4D{1, 1, 2, 2}),
+        tt::tt_metal::TensorLayout(
+            tt::tt_metal::DataType::FLOAT32,
+            tt::tt_metal::PageConfig(tt::tt_metal::Layout::ROW_MAJOR),
+            ttnn::DRAM_MEMORY_CONFIG));
+    const std::vector<float> data = {1.0F, 2.0F, 3.0F, 4.0F};
+
+    const auto host_tensor = ttnn::Tensor::from_vector(data, tensor_spec);
+    const auto device_tensor = ttnn::Tensor::from_vector(data, tensor_spec, device_);
+    auto deallocated_tensor = ttnn::Tensor::from_vector(data, tensor_spec, device_);
+    deallocated_tensor.deallocate(/*force=*/true);
+    ASSERT_FALSE(deallocated_tensor.is_allocated());
+
+    constexpr std::string_view kToStringName = "ttnn::to_string";
+    std::string device_tensor_string;
+    nlohmann::json trace;
+    {
+        auto capture = ttnn::graph::ScopedGraphCapture(IGraphProcessor::RunMode::NORMAL);
+        device_tensor_string = ttnn::to_string(device_tensor);
+        ttnn::to_string(deallocated_tensor);
+        ttnn::to_string(host_tensor);
+        trace = capture.end_graph_capture();
+    }
+
+    const auto count_named = [&](const char* node_type) {
+        return std::count_if(trace.begin(), trace.end(), [&](const nlohmann::json& node) {
+            return node.at(ttnn::graph::kNodeType) == node_type &&
+                   node.at(ttnn::graph::kParams).at(ttnn::graph::kName).get<std::string>() == kToStringName;
+        });
+    };
+    EXPECT_EQ(count_named(ttnn::graph::kNodeFunctionStart), 3);
+    EXPECT_EQ(count_named(ttnn::graph::kNodeFunctionEnd), 3);
+
+    // Single-device meshes print without the per-shard device_id header used for multi-device meshes
+    EXPECT_TRUE(device_tensor_string.starts_with("ttnn.Tensor(")) << device_tensor_string;
+    EXPECT_EQ(device_tensor_string.find("device_id:"), std::string::npos) << device_tensor_string;
+}
 
 // Test report contains cluster_descriptor when devices are present
 TEST_F(TestScopedGraphCapture, ReportContainsClusterDescriptor) {

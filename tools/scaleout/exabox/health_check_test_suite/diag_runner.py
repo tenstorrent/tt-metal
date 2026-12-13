@@ -21,6 +21,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import socket
 import sys
 import time
@@ -56,6 +57,13 @@ from diag.snapshot_checks import validate_snapshot  # noqa: E402
 from diag.sys_triage import SYS_TRIAGE_BIN, run_sys_triage  # noqa: E402
 from diag.triage import TRIAGE_DIR_ENV, TRIAGE_SUBDIR, default_triage_dir, run_triage  # noqa: E402
 from tiers import DEPRECATED_TIER_ALIASES, TIERS  # noqa: E402
+
+
+def _positive_int(value: str) -> int:
+    n = int(value)
+    if n <= 0:
+        raise argparse.ArgumentTypeError(f"must be > 0, got {value}")
+    return n
 
 
 def build_diag_arg_parser() -> argparse.ArgumentParser:
@@ -157,6 +165,14 @@ def build_diag_arg_parser() -> argparse.ArgumentParser:
     )
     ap.add_argument(
         "--tt-smi-path", help=f"tt-smi binary or repo path. Default: {DEFAULT_TT_SMI_PROVISIONED} else PATH."
+    )
+    ap.add_argument(
+        "--gddr-mbytes",
+        type=_positive_int,
+        help=(
+            "MB tested per GDDR controller by the GDDR tests (DRAM_TEST_MBYTES). Default: the test's "
+            "own 32 MB of each 4 GB controller. The test clamps it to 4 GB - 16 MB - 2 KB."
+        ),
     )
     ap.add_argument(
         "--tt-metal-path",
@@ -262,6 +278,7 @@ def run_diag(
     input_snapshot: Path | None = None,
     tt_smi_path: str | None = None,
     tt_metal_path: Path | None = None,
+    gddr_mbytes: int | None = None,
     triage_dir: Path | None = None,
     triage_gating: bool = False,
     qsfp_tool_path: str | None = None,
@@ -326,7 +343,7 @@ def run_diag(
     # Host FRU inventory (BMC identity: part numbers, serials, mfg dates) —
     # store-only forensics alongside the chip-level snapshot checks; runs even
     # when the tt-smi snapshot itself failed.
-    collect_fru_info(snap_phase, dry_run)
+    fru_text = collect_fru_info(snap_phase, dry_run)
     _finish(report, snap_phase, t0, summary=True)
 
     # Where every phase drops its raw tool output. Derived once: the reset
@@ -336,6 +353,14 @@ def run_diag(
     output_dir = output.resolve().parent
     output_dir.mkdir(parents=True, exist_ok=True)
     logs_dir = output_dir / "logs"
+
+    # The tests name each failing chip's tray serial from the same FRU text the report holds, so the two cannot
+    # disagree, and a test needs neither sudo nor the BMC.
+    if fru_text and "TT_FRU_FILE" not in os.environ:
+        logs_dir.mkdir(parents=True, exist_ok=True)
+        fru_file = logs_dir / "fru_print.txt"
+        fru_file.write_text(fru_text)
+        os.environ["TT_FRU_FILE"] = str(fru_file)
 
     # Phase 2: reset loop + per-reset snapshot revalidations
     reset_phase = Phase(name="reset_loop")
@@ -373,7 +398,14 @@ def run_diag(
     elif not plan.tests:
         test_phase.add(Check(name="tests", status=SKIP, details=f"no tests for tier '{tier}'", ip="other"))
     else:
-        _guarded(test_phase, "tests", FAIL, lambda: run_tests(tt_metal_path, plan.tests, test_phase, dry_run, logs_dir))
+        _guarded(
+            test_phase,
+            "tests",
+            FAIL,
+            lambda: run_tests(
+                tt_metal_path, plan.tests, test_phase, dry_run, logs_dir, skip_reset=skip_reset, gddr_mbytes=gddr_mbytes
+            ),
+        )
     # tests phase prints its own per-test lines as they run — no inline summary.
     _finish(report, test_phase, t0, summary=False)
 
@@ -584,6 +616,7 @@ def main() -> int:
         input_snapshot=args.input_snapshot,
         tt_smi_path=args.tt_smi_path,
         tt_metal_path=args.tt_metal_path,
+        gddr_mbytes=args.gddr_mbytes,
         triage_dir=args.triage_dir,
         triage_gating=args.triage_gating,
         qsfp_tool_path=args.qsfp_tool_path,

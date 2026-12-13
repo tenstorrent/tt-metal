@@ -170,7 +170,18 @@ enum TensorPrefetcherSelectorMode : uint8_t {
     // Read num_groups 16-bit words from the selector page and stream, in ascending order, only the
     // groups whose word is non-zero. The consumer scans the same mask in the same order.
     TENSOR_PREFETCHER_SELECTOR_NONZERO_MASK = 1,
+    // Read num_groups 16-bit group ids from the selector page and stream those groups in list order
+    // (duplicates allowed). num_groups is the list length here, not the tensor's group count: the kernel
+    // bounds each id by the layout instead (index_list_group_in_range) and streams group 0 for an id out of
+    // range, so the consumer's block count still matches. The consumer reads the same list.
+    TENSOR_PREFETCHER_SELECTOR_INDEX_LIST = 2,
 };
+
+// Whether INDEX_LIST id `group` names one of the tensor's groups. A receiver's slab stacks its groups
+// group_stride_bytes apart, recv_stride_bytes in all, so the id is in range when its group starts inside the slab.
+constexpr bool index_list_group_in_range(uint32_t group, uint32_t group_stride_bytes, uint32_t recv_stride_bytes) {
+    return static_cast<uint64_t>(group) * group_stride_bytes < recv_stride_bytes;
+}
 
 // Where an entry's selector page is (TensorPrefetcherEntry::selector_location).
 enum TensorPrefetcherSelectorLocation : uint8_t {
@@ -202,7 +213,8 @@ struct TensorPrefetcherEntry {
     uint32_t selector_noc_xy = 0;
     uint32_t selector_addr = 0;
     // Groups the tensor stacks per receiver slab: 1 for an ungrouped tensor. With a selector this is
-    // also how many selector words the kernel reads.
+    // also how many selector words the kernel reads: every group's mask word (NONZERO_MASK), or the
+    // length of the group id list (INDEX_LIST).
     uint16_t num_groups = 1;
     TensorPrefetcherSelectorMode selector_mode = TENSOR_PREFETCHER_SELECTOR_NONE;
     TensorPrefetcherSelectorLocation selector_location = TENSOR_PREFETCHER_SELECTOR_AT_NOC_XY;

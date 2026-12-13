@@ -46,7 +46,7 @@ FORCE_INLINE void fabric_sender_side_handshake(
             count = 0;
 
 #if (defined(COMPILE_FOR_AERISC) && (PHYSICAL_AERISC_ID == 0)) || !defined(ARCH_BLACKHOLE)
-            run_routing();
+            fabric_run_routing();
 #endif
         } else {
             count++;
@@ -80,7 +80,7 @@ FORCE_INLINE void fabric_receiver_side_handshake(
             count = 0;
 
 #if (defined(COMPILE_FOR_AERISC) && (PHYSICAL_AERISC_ID == 0)) || !defined(ARCH_BLACKHOLE)
-            run_routing();
+            fabric_run_routing();
 #endif
         } else {
             count++;

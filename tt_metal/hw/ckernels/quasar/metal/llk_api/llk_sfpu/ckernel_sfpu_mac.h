@@ -27,6 +27,7 @@ namespace ckernel::sfpu {
 // The count is therefore a property of what sfpi emits for this arch, not of the source
 // below - if mac_init()'s body changes, or sfpi changes how it schedules the block,
 // re-check these against the generated kernel's disassembly.
+// See tenstorrent/tt-metal#67156.
 inline constexpr int MAC_REPLAY_SLOT = 0;
 template <bool is_fp32_dest_acc_en>
 inline constexpr int mac_replay_len = is_fp32_dest_acc_en ? 10 : 12;

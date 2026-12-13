@@ -16,7 +16,7 @@ blocks: snapshots at the on-grid chunk ends, the hit confirmation, the attach of
 on shared pages, the release, the LRU reuse of unpinned entries, and the fallbacks to a prefill from 0. Image input
 (GLM53_STACK_MM): the generator's per-chunk staging + id remap into the mock's extra embedding rows, image prompts kept
 out of the batched / packed replays, ``GLM53StackForConditionalGeneration`` (declaration with / without vLLM, the 0.31 /
-0.30 processor module, the plugin's per-row image items routed to the generator through a fake encoder: the feature cache (keyed by content, bounded in bytes: identical images of 16 requests encode once), an off-grid continuation re-run from 0, a failed image request ending on a stop token beside served rows, image requests kept out of the prefix cache; the device tower's L1 plan and encoder selection) and, with a
+0.30 processor module, the plugin's per-row image items routed to the generator through a fake encoder: the feature cache (keyed by content, bounded in bytes: identical images of 16 requests encode once), an off-grid continuation re-run from 0, a failed image request ending on a stop token beside served rows, image requests on the prefix cache under keys salted with their items; the device tower's L1 plan and encoder selection) and, with a
 vLLM interpreter (``GLM53_VLLM_PYTHON``, a subprocess: this process stays vLLM- and ttnn-free) and the checkpoint, the
 real processor the class registers run on the demo image.
 
@@ -33,6 +33,7 @@ import json
 import os
 import subprocess
 import sys
+import textwrap
 import threading
 import types
 from dataclasses import dataclass, field
@@ -65,6 +66,7 @@ from models.autoports.zai_org_glm_5_3_flash.tt.generator import (
     spec_sampled_verify,
     spec_sampler_pages,
     spec_step_caps,
+    spec_verify_mask_rows,
     spec_verify_masks,
     spec_verify_row_state,
     spec_widths,
@@ -84,7 +86,7 @@ from models.demos.glm53_flash.tt.generator_vllm_stack import (
     spec_plan_for,
     trim_page_rows,
 )
-from models.demos.glm53_flash.tt.mm_inputs import IMAGE_TOKEN_ID, MMItem
+from models.demos.glm53_flash.tt.mm_inputs import IMAGE_TOKEN_ID, VIDEO_END_ID, VIDEO_START_ID, MMItem
 from models.demos.glm53_flash.tt.vllm_spec import PLACEHOLDER_TOKEN_ID, accept_greedy_walk, contract_types
 
 VOCAB = 64
@@ -125,6 +127,7 @@ def test_module_imports_without_ttnn():
         "confirms_prefix_cache_hits",
         "supports_async_spec_decode",
         "supports_spec_decode",
+        "supports_spec_device_mask",
         "supports_device_grammar",
         "supports_compact_host_logits",
         "supports_selective_host_readback",
@@ -183,6 +186,7 @@ class _MockStackBackend(ModelBackend):
     width_bucketed_decode = False
     samples_in_decode_trace = True
     copy_slot_keeps_sampler_rng = True
+    supports_token_mask = True  # (StackBackend: the head built with the vocab mask, GLM53_DEVICE_GRAMMAR)
     layer_kinds = ("dense_kda",)
     mm_extra_rows = 64  # MM_ROWS
 
@@ -197,6 +201,8 @@ class _MockStackBackend(ModelBackend):
         self.releases: list = []
         self.decodes = 0
         self.prepared = (False, False)
+        self.token_mask: dict = {}  # GLM53_DEVICE_GRAMMAR: slot -> packed words for the next decode only
+        self.mask_calls: list = []
 
     # ---- state ownership
     def allocate_kv_cache(self, *, max_batch, max_seq_len, num_blocks=None):
@@ -238,6 +244,16 @@ class _MockStackBackend(ModelBackend):
 
     def release_slot(self, kv, slot):
         self.releases.append(slot)
+
+    # ---- GLM53_DEVICE_GRAMMAR (StackBackend.set_token_mask / clear_token_mask): a constrained row draws its argmax among
+    # the ids its mask allows (equal logits: the lowest id, as the device top-K's tie break)
+    def set_token_mask(self, rows):
+        self.token_mask = {int(s): torch.as_tensor(w).clone() for s, w in rows.items()}
+        self.mask_calls.append(("set", sorted(self.token_mask)))
+
+    def clear_token_mask(self):
+        self.token_mask = {}
+        self.mask_calls.append(("clear",))
 
     def stage_mm_rows(self, rows):
         assert 1 <= int(rows.shape[0]) <= self.mm_extra_rows, tuple(rows.shape)
@@ -297,6 +313,9 @@ class _MockStackBackend(ModelBackend):
             assert blk > 0, f"slot {s}: position {p} maps to block {blk} (null / unmapped)"
             st.append(int(tok[s]))
             nxt = (int(tok[s]) + 1) % VOCAB
+            if s in self.token_mask:
+                allowed = [i for i in range(VOCAB) if (int(self.token_mask[s][i // 32]) >> (i % 32)) & 1]
+                nxt = nxt if nxt in allowed else allowed[0]
             logits[s, nxt] = 1.0
             sampled[s] = nxt
         io.logits.t = logits
@@ -831,7 +850,7 @@ def test_zz_no_ttnn_was_imported_by_the_suite():
     assert "ttnn" not in sys.modules
 
 
-def test_sampled_rows_take_the_device_route():
+def test_sampled_rows_take_the_device_route(monkeypatch):
     """With the device sampler (the default construction) a sampled row -- temperature 1.0 / top-p 0.95 and no top-k,
     GLM's generation config -- is passed to the generator on the device route instead of refused. A decode layout
     change (the plugin's reset_sampling_state) re-seeds only a request not seeded yet: a continuing seeded request
@@ -866,6 +885,135 @@ def test_sampled_rows_take_the_device_route():
                       kv_cache=kv, sampling_params=rows, reload_inputs=True, reload_page_table=False,
                       reload_sampling_params=True, reset_sampling_state=True)  # fmt: skip
     assert gen.counters["seed_writes"] == w0 + 1 and gen._binding(kv).slots[0].rng_seed == (5,)
+
+    # GLM53_DEVICE_GRAMMAR (vllm-tt-plugin DEVICE_GRAMMAR_CONTRACT.md): a structured row's step is held at
+    # decode_forward(defer_device_sampling=True) -- nothing reaches the backend -- and sample_deferred_decode runs it with
+    # the row's grammar mask in the sampling head, cleared after the step; the next ordinary step is unconstrained
+    ad.enable_device_grammar()  # GLM53_DEVICE_GRAMMAR off: left disabled, the plugin keeps host sampling
+    assert ad.device_grammar_enabled is False
+    # the mask pages' layout (StackBackend.set_token_mask): chip r's page i = bitmask word 152 r + i at TP32 (W 4,864),
+    # one column per head row; the TP padding of the vocabulary (words 4,840..4,863) disallowed
+    from models.autoports.zai_org_glm_5_3_flash.tt.sampling import mask_pages_host
+
+    words = torch.arange(4840, dtype=torch.int64)  # word i = i: where each word lands is visible
+    pages, flags = mask_pages_host({3: words}, 32, 4864)
+    assert tuple(pages.shape) == (32 * 152, 32) and flags[0].tolist() == [0, 0, 0, 1] + [0] * 28
+    assert int(pages[152 * 5 + 2, 3]) == 152 * 5 + 2 and int(pages[152 * 31 + 7, 3]) == 152 * 31 + 7
+    assert int(pages[152 * 31 + 151, 3]) == 0 and int(pages[:, 0].abs().sum()) == 0
+    with expect_error(ValueError, "outside"):
+        mask_pages_host({32: words}, 32, 4864)
+    monkeypatch.setattr(gvs, "DEVICE_GRAMMAR", True)
+    ad, backend, gen, kv = _adapter()
+    p = _prompt(10, 1)
+    out = ad.prefill_forward(_history([p]), page_table=_table([_blocks(0, 10)], 1), kv_cache=kv, prompt_lens=[10],
+                             start_pos=[0], empty_slots=[0], sampling_params=_greedy(1))  # fmt: skip
+    tok = int(out[0][0, 0])
+    kw = dict(page_table=_table([_blocks(0, 14)], B), kv_cache=kv, enable_trace=True, read_from_device=False,
+              reload_inputs=True)  # fmt: skip
+    toks, pos = torch.tensor([[tok], [0], [0], [0]], dtype=torch.int32), torch.tensor([10, -1, -1, -1])
+    with expect_error(RuntimeError, "enable_device_grammar"):
+        ad.decode_forward(toks, pos, defer_device_sampling=True, **kw)
+    ad.enable_device_grammar()
+    assert ad.device_grammar_enabled is True
+    decodes = backend.decodes
+    held = ad.decode_forward(toks, pos, defer_device_sampling=True, **kw)
+    assert backend.decodes == decodes and backend.mask_calls == []  # held: nothing ran
+    with expect_error(RuntimeError, "pending"):
+        ad.decode_forward(toks, pos, sampling_params=_greedy(B), **kw)
+    with expect_error(RuntimeError, "second deferred"):
+        ad.decode_forward(toks, pos, defer_device_sampling=True, **kw)
+    with expect_error(RuntimeError, "release_request while a deferred decode is pending"):
+        ad.release_request(0)
+    with expect_error(RuntimeError, "propose_draft_tokens while a deferred decode is pending"):
+        ad.propose_draft_tokens(1, torch.zeros(B, 2, dtype=torch.int32), torch.full((B, 2), -1), torch.ones(B))
+    assert gen.live_slots(kv) == [0] and backend.decodes == decodes  # (refused: nothing released, nothing ran)
+    allowed = (tok + 5) % VOCAB  # the grammar forbids the model's pick (tok + 1)
+    bm = torch.full((B, -(-VOCAB // 32)), -1, dtype=torch.int32)  # all -1: an unconstrained row
+    bm[0] = 0
+    bm[0, allowed // 32] = 1 << (allowed % 32)
+    ids = ad.process_decode_output_host(
+        ad.sample_deferred_decode(held, sampling_params=_greedy(B), grammar_bitmask=bm), is_tokens=True
+    )
+    assert ids.reshape(-1).tolist() == [allowed, 0, 0, 0]
+    assert backend.decodes == decodes + 1 and backend.mask_calls == [("set", [0]), ("clear",)]
+    nxt = ad.process_decode_output_host(_decode(ad, kv, [allowed, 0, 0, 0], [11, -1, -1, -1], [_blocks(0, 14)]),
+                                        is_tokens=True)  # fmt: skip
+    assert nxt.reshape(-1).tolist()[0] == (allowed + 1) % VOCAB  # unconstrained again
+    assert kv.state[0] == p + [tok, allowed]
+    # a resident chain step (reload_inputs=False: the decode layout did not change) is held and masked the same way
+    allowed2 = (allowed + 9) % VOCAB
+    held = ad.decode_forward(torch.zeros(B, 1, dtype=torch.int32), torch.full((B,), -1, dtype=torch.int32),
+                             page_table=None, kv_cache=kv, enable_trace=True, read_from_device=False,
+                             reload_inputs=False, defer_device_sampling=True)  # fmt: skip
+    bm2 = torch.full((B, -(-VOCAB // 32)), -1, dtype=torch.int32)
+    bm2[0] = 0
+    bm2[0, allowed2 // 32] = 1 << (allowed2 % 32)
+    ids = ad.process_decode_output_host(
+        ad.sample_deferred_decode(held, sampling_params=_greedy(B), grammar_bitmask=bm2), is_tokens=True
+    )
+    assert ids.reshape(-1).tolist()[0] == allowed2
+    assert backend.mask_calls[-2:] == [("set", [0]), ("clear",)]
+    assert kv.state[0] == p + [tok, allowed, (allowed + 1) % VOCAB]
+    # a constrained row that allows no token is refused, and the adapter stays failed (the plugin poisons the runner)
+    held = ad.decode_forward(torch.tensor([[allowed2], [0], [0], [0]], dtype=torch.int32),
+                             torch.tensor([13, -1, -1, -1]), defer_device_sampling=True, **kw)  # fmt: skip
+    bm[0] = 0
+    with expect_error(ValueError, "allows no token"):
+        ad.sample_deferred_decode(held, sampling_params=_greedy(B), grammar_bitmask=bm)
+    with expect_error(RuntimeError, "failed earlier"):
+        ad.decode_forward(toks, pos, defer_device_sampling=True, **kw)
+    with expect_error(RuntimeError, "failed earlier"):  # every later call, not only the deferred route
+        ad.decode_forward(toks, pos, sampling_params=_greedy(B), **kw)
+    with expect_error(RuntimeError, "failed earlier"):
+        ad.prefill_forward(_history([p]), page_table=_table([_blocks(1, 10)], 1), kv_cache=kv, prompt_lens=[10],
+                           start_pos=[0], empty_slots=[1], sampling_params=_greedy(1))  # fmt: skip
+
+    # the rows' mapping: two live requests under a 2-cycle remap (plugin row 0 -> generator slot 1): each plugin row's
+    # mask constrains its own request, on the held reload step and on the resident chain step after it (whose live
+    # slots, sorted [0, 1], differ from the plugin's row order [1, 0])
+    def bit(x):  # (bit x % 32 of an int32 word)
+        return (1 << (x % 32)) - (1 << 32 if x % 32 == 31 else 0)
+
+    ad, backend, gen, kv = _adapter()
+    ad.enable_device_grammar()
+    pa, pb = _prompt(10, 1), _prompt(20, 30)
+    out = ad.prefill_forward(_history([pa, pb]), page_table=_table([_blocks(0, 10), _blocks(1, 20)], 2), kv_cache=kv,
+                             prompt_lens=[10, 20], start_pos=[0, 0], empty_slots=[0, 1], sampling_params=_greedy(2))  # fmt: skip
+    ta, tb = int(out[0][0, 0]), int(out[0][1, 0])
+    held = ad.decode_forward(torch.tensor([[tb], [ta], [0], [0]], dtype=torch.int32), torch.tensor([20, 10, -1, -1]),
+                             page_table=_table([_blocks(1, 22), _blocks(0, 12)], B), kv_cache=kv, enable_trace=True,
+                             read_from_device=False, slot_remap=torch.tensor([1, 0, 2, 3], dtype=torch.int32),
+                             reload_inputs=True, reload_page_table=False, reload_sampling_params=True,
+                             reset_sampling_state=True, defer_device_sampling=True)  # fmt: skip
+    xa, xb = (ta + 7) % VOCAB, (tb + 11) % VOCAB  # what each request's grammar allows
+    bm = torch.full((B, -(-VOCAB // 32)), -1, dtype=torch.int32)
+    bm[0], bm[1] = 0, 0
+    bm[0, xb // 32], bm[1, xa // 32] = bit(xb), bit(xa)  # plugin row 0 = request b, row 1 = request a
+    ids = ad.process_decode_output_host(
+        ad.sample_deferred_decode(held, sampling_params=_greedy(B), grammar_bitmask=bm), is_tokens=True
+    )
+    assert ids.reshape(-1).tolist()[:2] == [xb, xa] and ad._alias[:2] == [1, 0]
+    assert kv.state[1] == pb + [tb] and kv.state[0] == pa + [ta]
+    ya, yb = (xa + 3) % VOCAB, (xb + 5) % VOCAB
+    held = ad.decode_forward(torch.zeros(B, 1, dtype=torch.int32), torch.full((B,), -1, dtype=torch.int32),
+                             page_table=None, kv_cache=kv, enable_trace=True, read_from_device=False,
+                             reload_inputs=False, defer_device_sampling=True)  # fmt: skip
+    bm = torch.full((B, -(-VOCAB // 32)), -1, dtype=torch.int32)
+    bm[0], bm[1] = 0, 0
+    bm[0, yb // 32], bm[1, ya // 32] = bit(yb), bit(ya)
+    ids = ad.process_decode_output_host(
+        ad.sample_deferred_decode(held, sampling_params=_greedy(B), grammar_bitmask=bm), is_tokens=True
+    )
+    assert ids.reshape(-1).tolist()[:2] == [yb, ya]
+    assert backend.mask_calls == [("set", [0, 1]), ("clear",), ("set", [0, 1]), ("clear",)]
+    # a bitmask of another width (or dtype) than ceil(V / 32) int32 words is refused, not cut or zero-filled
+    held = ad.decode_forward(torch.zeros(B, 1, dtype=torch.int32), torch.full((B,), -1, dtype=torch.int32),
+                             page_table=None, kv_cache=kv, enable_trace=True, read_from_device=False,
+                             reload_inputs=False, defer_device_sampling=True)  # fmt: skip
+    with expect_error(ValueError, "int32"):
+        ad.sample_deferred_decode(
+            held, sampling_params=_greedy(B), grammar_bitmask=torch.zeros(B, 3, dtype=torch.int32)
+        )
 
 
 def test_device_top_k_follows_the_head_gather(monkeypatch):
@@ -1099,7 +1247,7 @@ def test_prefix_cache_snapshot_confirm_attach_release(monkeypatch):
     assert ad.confirm_prefix_cache_hit(b, [], 256) == 256  # the same prompt confirmed again
     assert e256.readers == 0 and pc.store.entries[pc.store.key(a, 128)].readers == 0  # pure: nothing held
     assert ad.confirm_prefix_cache_hit(b, [], 0) == 0 and ad.confirm_prefix_cache_hit(b, [], 64) == 0
-    assert ad.confirm_prefix_cache_hit(b, [("img", 3, 4, "image")], 256) == 0  # text only
+    assert ad.confirm_prefix_cache_hit(b, [("img", 3, 4, "image")], 256) == 0  # an image item at 3 salts every key
     assert ad.confirm_prefix_cache_hit(_prompt(300, 33), [], 256) == 0  # another prefix
     # ---- B: admitted at 256 in plugin slot 2 (vLLM's cached blocks first in its row) -> generator slot 0
     row_b = row_a[:4] + _blocks(1, len(b))[4:]
@@ -1296,6 +1444,63 @@ def test_prefix_cache_holds_lru_and_eviction_fallbacks(monkeypatch):
     o, (ph, done, err) = two_hits(3, spare=False)  # 2 blocks per chip: no room for 22 -- slot 1 is refused, the hit's
     assert isinstance(err, RuntimeError) and "no free physical block" in str(err) and done == []  # blocks stay cached
     assert o.physical(10) is not None and o.physical(11) is not None and o.evictions == 0 and o.rows[1] == [13]
+    # ---- a failed row leaves the map exactly as it found it, the cached blocks' LRU order included: it reclaims two
+    #      cached blocks (31 on chip 1, then 30 on chip 0) before it lists 40 twice; the rollback re-files them in place
+    o3 = OwnerBlockMap(2, 3, 1)
+    o3.set_row(0, [30, 31, 32, 33], 4)
+    o3.release_slot(0)  # chip 0 caches 30, 32 and chip 1 31, 33 (least recently released first); no free block left
+
+    def full(m):
+        return (
+            dict(m.phys),
+            dict(m.refs),
+            [list(f) for f in m.free],
+            [list(od) for od in m.idle],
+            dict(m.rows),
+            m.evictions,
+        )
+
+    before = full(o3)
+    with expect_error(ValueError, "listed twice"):
+        o3.set_row(1, [32, 40, 41, 40], 4, keep=1)
+    assert full(o3) == before and [list(od) for od in o3.idle] == [[30, 32], [31, 33]]
+    o3.set_row(1, [32, 40, 41], 3, keep=1)  # the same row without the repeat: the same two least recently released
+    assert o3.evictions == 2 and [list(od) for od in o3.idle] == [[], [33]]  # victims (32 is listed: kept)
+    assert o3.physical(30) is None and o3.physical(31) is None and o3.rows[1] == [32, 40, 41]
+    # ---- seeded random rows / releases / admits / forgets: after every op each chip's idle list is in release-stamp
+    #      (LRU) order, holds exactly the stamped blocks, all unreferenced and mapped on that chip; a failed call leaves
+    #      the map as it found it, stamps included
+    import random
+
+    for seed in range(40):
+        rng = random.Random(seed)
+        m = OwnerBlockMap(rng.choice([1, 2, 3]), rng.randint(2, 7), rng.choice([1, 2]))
+        lived = {}
+        for _ in range(60):
+            s, op, before = rng.randrange(5), rng.random(), (full(m), dict(m._stamp))
+            try:
+                if op < 0.5:
+                    base = list(lived.get(rng.randrange(5), []))[: rng.randint(0, 5)]
+                    row = base + [x for x in rng.sample(range(1, 40), rng.randint(0, 4)) if x not in base]
+                    if row and rng.random() < 0.15:
+                        row.append(row[0])  # (listed twice: raises)
+                    cov = rng.randint(0, len(row))
+                    m.set_row(
+                        s, row, cov, keep=rng.randint(0, len(base)), pinned=frozenset(rng.sample(range(1, 40), 2))
+                    )
+                    lived[s] = row[:cov]
+                elif op < 0.75:
+                    m.release_slot(s)
+                elif op < 0.9:
+                    m.admit([(x, rng.randrange(8)) for x in rng.sample(range(1, 40), rng.randint(1, 3))])
+                else:
+                    m.forget(rng.randrange(1, 40))
+            except (RuntimeError, ValueError):
+                assert (full(m), dict(m._stamp)) == before, seed
+            for r, od in enumerate(m.idle):
+                assert [m._stamp[b] for b in od] == sorted(m._stamp[b] for b in od), seed
+                assert all(m.phys[b] % m.C == r and not m.refs.get(b) for b in od), seed
+            assert set(m._stamp) == {b for od in m.idle for b in od}, seed
 
     # ---- one device entry: confirm gets no request identity and no abort notice, so nothing it held for a request
     #      deferred and then aborted before its prefill could ever be released, and every later snapshot would be skipped
@@ -1840,7 +2045,13 @@ def test_prefix_cache_host_tier_spill_restore_and_dominated(monkeypatch):
     monkeypatch.setenv("GLM53_PREFIX_SPILL_MIN", "0")
     backend = _MockHostTierBackend(B)
     gen = Glm53Generator(backend, tokenizer=SimpleNamespace(stop_token_ids=()), max_batch=B, max_seq_len=SEQ)
-    ad = GLM53StackForCausalLM(gen, B, SEQ)
+    # GLM53_STACK_SPEC_TIMING's wrappers (the module installs them at import with the env set; here on a subclass):
+    # every prefill piece's label, to check where the host-tier spills land
+    timed = gvs._install_spec_timing(type("TimedStack", (GLM53StackForCausalLM,), {}))
+    ad = timed(gen, B, SEQ)
+    tm = ad._spec_timing = gvs._SpecTiming()
+    labels, add0 = [], tm.add
+    tm.add = lambda label, dt: (labels.append(label), add0(label, dt))[1]
     kv = ad.allocate_kv_cache((NUM_BLOCKS, 1, BLOCK_SIZE, LATENT_DIM), torch.bfloat16, 45)
     ad.warmup_model_prefill(kv_cache=kv, enable_trace=True, can_sample_on_device=True)
     ad.warmup_model_decode(kv_cache=kv, enable_trace=True, max_batch_size=B, num_blocks=BPS, can_sample_on_device=True)
@@ -1858,6 +2069,7 @@ def test_prefix_cache_host_tier_spill_restore_and_dominated(monkeypatch):
     ad.release_request(1)
     assert pc.store.entries[key128].tier == "host" and pc.store.entries[key256].tier == "host"
     assert [x[0] for x in backend.exports] == [0, 1] and pc.stats["spills"] == 2
+    assert labels.count("spill") == 2 and "spill_r" not in labels and "restore" not in labels  # (the attach plan's)
     assert pc.store.host_used == sum(e.bytes for e in pc.store.entries.values() if e.tier == "host") > 0
     # ---- B: vLLM proposes A's 4 cached blocks; the host entry at 256 is confirmed (its pages are resident) ...
     assert ad.confirm_prefix_cache_hit(b, [], 256) == 256 and pc.stats["confirmed_host"] == 1
@@ -1872,6 +2084,10 @@ def test_prefix_cache_host_tier_spill_restore_and_dominated(monkeypatch):
     assert kv.state[g] == b and int(out[0][0, 0]) == (b[-1] + 1) % VOCAB
     assert pc.stats["restores"] == 1 and pc.stats["attaches"] == 1 and pc.stats["fallbacks"] == 0
     assert pc.store.entries[pc.store.key(c, 128)].tier == "host" and pc.stats["spills"] == 3
+    # the restore ran inside B's attach plan, and the spill its own reserve triggered counts as the restore's
+    assert labels.count("restore") == 1 and labels.count("spill_r") == 1 and labels.count("spill") == 2
+    assert labels.index("spill_r") < labels.index("restore") < len(labels) - 1 - labels[::-1].index("plan")
+    assert tm.ph["restore"] >= tm.ph["spill_r"]
     ad.release_request(2)
     # ---- dominated: above the head (128 here) a conversation turn's snapshot is superseded by its next turn's
     pc.head = 128
@@ -1950,6 +2166,10 @@ def test_prefix_cache_host_tier_spill_restore_and_dominated(monkeypatch):
     assert len(backend.exports) == n_exp  # (dominated victims are dropped too: no export)
     for ent in held:
         pc.store.unreserve(ent)
+    # GLM53_STACK_SPEC_TIMING's prefill split: the restore (with the spills its own reserve triggered) and the plan's
+    # other spills come out of the attach plan
+    line = gvs._SpecTiming.split(dict(plan=0.010, restore=0.004, spill_r=0.001, spill=0.003), 0.010, 1)
+    assert line.startswith("attach plan 3.0 (host-tier restore 4.0, of it spills 1.0) + spills 3.0 + page rows 0.0")
 
 
 def test_prefix_cache_no_host_tier_without_the_env(monkeypatch):
@@ -2026,9 +2246,15 @@ def test_generator_stages_image_rows_per_planned_chunk():
     assert backend3.chunks == []  # refused before any chunk ran
 
 
-def test_image_prompts_stay_out_of_the_batched_and_packed_replays(monkeypatch):
-    """A batched admission (generate_batch) and a packed step (prefill_forward) take the text prompts only: the image
-    prompt runs the per-user path, where its chunk is staged and remapped."""
+def test_image_prompts_join_packed_replays_not_batched_ones(monkeypatch):
+    """A batched admission (generate_batch) takes the text prompts only -- the image prompt runs the per-user path.
+    A packed replay (prefill_forward: the packed step, and the fresh packed admission of a backend without head-less
+    segments, as StackBackend) takes image prompts too: ONE stage of the group's image rows in segment order before
+    the replay, each segment's image positions remapped to its own rows' ids (VOCAB + offset), the call's token
+    history untouched; a continuation's image positions are remapped chunk-local, and the row at its end (the MTP
+    fill's) is not staged. A group closes at the extra rows (the next image starts the next group); an image whose rows
+    exceed the extra rows or whose slot has an MTP-cache fill armed runs the per-user path, and the packed step still
+    packs the rows after it."""
     backend, gen = _mm_generator()
     calls = []
 
@@ -2054,54 +2280,147 @@ def test_image_prompts_stay_out_of_the_batched_and_packed_replays(monkeypatch):
     assert gen._own_binding().kv_cache.state[1] == _ledger(img, lo, hi)
     assert out == [[(texts[0][-1] + 1) % VOCAB], [(img[-1] + 1) % VOCAB], [(texts[1][-1] + 1) % VOCAB]]
 
-    # prefill_forward under a packed-step backend (continuation + head-less segments): the image row runs alone
-    backend, gen = _mm_generator()
-    packed = []
+    def packed_gen(sizes, caps, armed=()):
+        """a generator over a packed-replay backend -> (backend, gen, kv, packed slot groups, packed segment ids)"""
+        backend, gen = _mm_generator()
+        packed, seg_ids = [], []
 
-    def packed_tp(reqs, *, kv_cache, io, t, sample=None, starts=None, heads=None):
-        packed.append([int(slot) for _, slot, _ in reqs])
-        firsts = []
-        for (ids, slot, n), st in zip(reqs, starts):
-            kv_cache.state[slot] = kv_cache.state[slot][:st] + [int(x) for x in ids[:n].tolist()]
-            nxt = (int(ids[n - 1]) + 1) % VOCAB
-            io.tokens.t[slot], io.sampled.t[slot] = nxt, nxt
-            firsts.append(nxt)
-        return firsts
+        def packed_tp(reqs, *, kv_cache, io, t, sample=None, starts=None, heads=None):
+            packed.append([int(slot) for _, slot, _ in reqs])
+            seg_ids.append([ids[:n].clone() for ids, _, n in reqs])
+            firsts = []
+            for j, (ids, slot, n) in enumerate(reqs):
+                st = 0 if starts is None else starts[j]
+                row = [x if x < VOCAB else ("img", int(backend.mm_table[x - VOCAB][0])) for x in ids[:n].tolist()]
+                kv_cache.state[slot] = kv_cache.state[slot][:st] + row
+                nxt = ((row[-1] if isinstance(row[-1], int) else row[-1][1]) + 1) % VOCAB
+                io.tokens.t[slot], io.sampled.t[slot] = nxt, nxt
+                firsts.append(nxt)
+            return firsts
 
-    backend.prefill_packed_caps = lambda: {"continuation": True, "no_head": True}
-    backend.prefill_packed_sizes = lambda: [(256, 4)]
-    backend.prefill_packed_tp = packed_tp
-    kv = gen.allocate_kv_cache(B, SEQ, num_blocks=NUM_BLOCKS, null_block=0)
-    gen.warmup(kv, capture=True)
-    prompts = [texts[0], img, texts[1]]
-    toks = _history(prompts)
-    toks[1, lo:hi] = IMAGE_TOKEN_ID
-    got = gen.prefill_forward(
-        toks,
-        page_table=trim_page_rows(_table([_blocks(i, len(q)) for i, q in enumerate(prompts)], 3)),
-        kv_cache=kv,
-        prompt_lens=[len(q) for q in prompts],
-        empty_slots=[0, 1, 2],
-        sampling_params=[SamplingParams()] * 3,
-        mm_rows={1: (pos, _img_rows(pos))},
-    )
-    assert packed == [[0, 2]] and backend.chunks == [(1, 0, 70, "last", True)]
-    assert kv.state[1] == _ledger(img, lo, hi)
+        backend.prefill_packed_caps = lambda: caps
+        backend.prefill_packed_sizes = lambda: sizes
+        backend.prefill_packed_tp = packed_tp
+        if armed:
+            backend.mtp_armed_ids = lambda s: torch.zeros(8, dtype=torch.int64) if s in armed else None
+        kv = gen.allocate_kv_cache(B, SEQ, num_blocks=NUM_BLOCKS, null_block=0)
+        gen.warmup(kv, capture=True)
+        return backend, gen, kv, packed, seg_ids
+
+    def call(gen, kv, prompts, runs, starts=None, ends=None):
+        """prefill_forward of the chunks prompts[i][starts[i]:ends[i]] (row i in slot i; runs = {row: (lo, hi)} image
+        runs, every row of a run passed: more than the adapter's rows inside the chunk, the generator drops the others)
+        -> first tokens; the call's ids stay untouched"""
+        st = starts or [0] * len(prompts)
+        en = ends or [len(q) for q in prompts]
+        toks = _history([q[s_:e_] for q, s_, e_ in zip(prompts, st, en)])
+        hist = toks.clone()
+        got = gen.prefill_forward(
+            toks,
+            page_table=trim_page_rows(_table([_blocks(i, len(q)) for i, q in enumerate(prompts)], len(prompts))),
+            kv_cache=kv,
+            prompt_lens=[e_ - s_ for s_, e_ in zip(st, en)],
+            start_pos=st,
+            empty_slots=list(range(len(prompts))),
+            sampling_params=[SamplingParams()] * len(prompts),
+            mm_rows={i: (torch.arange(a, z), _img_rows(torch.arange(a, z))) for i, (a, z) in runs.items()},
+        )
+        assert torch.equal(toks, hist)  # (the remap works on copies)
+        return got
+
+    def run(prompts, runs, sizes, caps, armed=()):
+        """one prefill_forward of whole prompts -> (backend, gen, packed slot groups, packed segment ids); checks the
+        first tokens and every slot's ledger"""
+        backend, gen, kv, packed, seg_ids = packed_gen(sizes, caps, armed)
+        got = call(gen, kv, prompts, runs)
+        assert got.tolist() == [(q[-1] + 1) % VOCAB for q in prompts]
+        for i, q in enumerate(prompts):
+            a, z = runs.get(i, (0, 0))
+            assert kv.state[i] == _ledger(q, a, z), i
+        return backend, gen, packed, seg_ids
+
+    def remapped(q, a, z, first):
+        want = torch.tensor(q, dtype=torch.int64)
+        want[a:z] = first + torch.arange(z - a)
+        return want
+
+    # the packed step (continuation + head-less segments): the image row joins the text rows' replay
+    cont = {"continuation": True, "no_head": True}
+    backend, gen, packed, seg_ids = run([texts[0], img, texts[1]], {1: (lo, hi)}, [(256, 4)], cont)
+    assert packed == [[0, 1, 2]] and backend.chunks == []
+    assert [(k, r[:, 0].tolist()) for k, r in backend.mm_stages] == [(0, list(range(lo, hi)))]
+    assert torch.equal(seg_ids[0][1], remapped(img, lo, hi, VOCAB))
+    assert gen.counters["mm_packed_segments"] == 1 and gen.counters["mm_rows"] == hi - lo
+    # ... in chunks [0, 64) then [64, end): the run [40, 110) crosses the first end; each call stages its chunk's rows
+    # only (row 64 is the MTP fill's), remapped chunk-local
+    t2, t3, long_img = _prompt(100, 8), _prompt(120, 9), _mm_prompt(150, 40, 110, 7)
+    backend, gen, kv, packed, seg_ids = packed_gen([(256, 4)], cont)
+    prompts = [t2, long_img, t3]
+    call(gen, kv, prompts, {1: (40, 110)}, ends=[64] * 3)
+    got = call(gen, kv, prompts, {1: (40, 110)}, starts=[64] * 3)
+    assert packed == [[0, 1, 2], [0, 1, 2]] and backend.chunks == []
+    assert [(k, r[:, 0].tolist()) for k, r in backend.mm_stages] == [
+        (0, list(range(40, 64))),
+        (0, list(range(64, 110))),
+    ]
+    assert torch.equal(seg_ids[0][1], remapped(long_img[:64], 40, 64, VOCAB))
+    assert torch.equal(seg_ids[1][1], remapped(long_img[64:], 0, 46, VOCAB))
     assert got.tolist() == [(q[-1] + 1) % VOCAB for q in prompts]
+    assert kv.state[1] == _ledger(long_img, 40, 110) and kv.state[0] == t2 and kv.state[2] == t3
+    # an image row that cannot pack (an armed MTP fill) is skipped: the text rows after it still pack
+    backend, gen, packed, seg_ids = run([img, texts[0], texts[1]], {0: (lo, hi)}, [(256, 4)], cont, armed={0})
+    assert packed == [[1, 2]] and backend.chunks == [(0, 0, 70, "last", True)]
+    # the fresh packed admission (StackBackend's caps: no head-less segments): two images, ONE stage in segment order
+    img_b = _mm_prompt(90, 10, 50, 4)
+    fresh = {"fresh": True, "continuation": False, "headless": False}
+    backend, gen, packed, seg_ids = run([texts[0], img, img_b, texts[1]], {1: (lo, hi), 2: (10, 50)}, [(512, 4)], fresh)
+    assert packed == [[0, 1, 2, 3]] and backend.chunks == []
+    assert [r[:, 0].tolist() for _, r in backend.mm_stages] == [list(range(lo, hi)) + list(range(10, 50))]
+    assert torch.equal(seg_ids[0][1], remapped(img, lo, hi, VOCAB))
+    assert torch.equal(seg_ids[0][2], remapped(img_b, 10, 50, VOCAB + hi - lo))
+    assert gen.counters["mm_packed_segments"] == 2 and gen.counters["mm_rows"] == 60
+    # 40 + 40 image rows > the 64 extra rows: the second image starts the next group (one stage per replay)
+    img_c = _mm_prompt(80, 30, 70, 5)
+    backend, gen, packed, seg_ids = run(
+        [texts[0], img_b, img_c, texts[1]], {1: (10, 50), 2: (30, 70)}, [(512, 4)], fresh
+    )
+    assert packed == [[0, 1], [2, 3]] and backend.chunks == []
+    assert [(k, r[:, 0].tolist()) for k, r in backend.mm_stages] == [(0, list(range(10, 50))), (0, list(range(30, 70)))]
+    assert torch.equal(seg_ids[1][0], remapped(img_c, 30, 70, VOCAB))
+    # an MTP-cache fill armed for the image's slot: the per-user path (it points the fill at the staged rows)
+    backend, gen, packed, seg_ids = run([texts[0], img, texts[1]], {1: (lo, hi)}, [(256, 4)], fresh, armed={1})
+    assert packed == [[0, 2]] and backend.chunks == [(1, 0, 70, "last", True)]
+    # 80 image rows > the 64 extra rows: the per-user path, which stages them per planned chunk (38 + 42)
+    big = _mm_prompt(230, 90, 170, 6)
+    backend, gen, packed, seg_ids = run([texts[0], big, texts[1]], {1: (90, 170)}, [(512, 4)], fresh)
+    assert packed == [[0, 2]] and [c[:3] for c in backend.chunks] == [(1, 0, 128), (1, 128, 102)]
+    assert [r.shape[0] for _, r in backend.mm_stages] == [38, 42] and "mm_packed_segments" not in gen.counters
+    # the packed step past the extra rows (40 + 40 > 64): the second image is skipped, the text row after it joins
+    backend, gen, packed, seg_ids = run([img_b, img_c, texts[1]], {0: (10, 50), 1: (30, 70)}, [(512, 4)], cont)
+    assert packed == [[0, 2]] and [c[:3] for c in backend.chunks] == [(1, 0, 80)]
+    assert [r[:, 0].tolist() for _, r in backend.mm_stages] == [list(range(10, 50)), list(range(30, 70))]
 
 
-def test_multimodal_class_declaration_with_and_without_vllm():
+def test_multimodal_class_declaration_with_and_without_vllm(monkeypatch):
     """GLM53StackForConditionalGeneration: the text adapter + SupportsMultiModal + the upstream processor registration
     (a fake vLLM api here); the text class stays text-only. Without vLLM (this host) the module-level class is the plain
-    declaration with the same flags, reachable through MM_ADAPTER_TARGET."""
+    declaration with the same flags, reachable through MM_ADAPTER_TARGET. Its construction refuses a backend with fewer
+    extra embedding rows than the prefill chunk (a chunk of image or video rows would fail inside the engine step)."""
     plain = declare_multimodal_class(None)
     assert issubclass(plain, GLM53StackForCausalLM) and plain.supports_multimodal is True
     assert GLM53StackForCausalLM.supports_multimodal is False
     assert plain.__name__ == plain.__qualname__ == "GLM53StackForConditionalGeneration"
     assert plain.get_placeholder_str("image", 0) == "<|begin_of_image|><|image|><|end_of_image|>"
-    with expect_error(ValueError, "Only image"):
-        plain.get_placeholder_str("video", 0)
-    assert plain.model_capabilities is GLM53StackForCausalLM.model_capabilities
+    assert plain.get_placeholder_str("video", 0) == "<|begin_of_video|><|video|><|end_of_video|>"
+    with expect_error(ValueError, "Only image or video"):
+        plain.get_placeholder_str("audio", 0)
+    # the text class's capabilities, with prefill_next_token_ids always on (the plugin marks an image prompt's
+    # intermediate chunks: _mm_plan holds them on the grid, with or without speculation)
+    assert plain.model_capabilities == {
+        **GLM53StackForCausalLM.model_capabilities,
+        "prefill_next_token_ids": True,
+        "supports_chunked_multimodal_input": True,
+    }
     assert plain.decode_input_update_contract == 1 and plain.mm_encoder is None
 
     class SupportsMultiModal:
@@ -2123,6 +2442,22 @@ def test_multimodal_class_declaration_with_and_without_vllm():
     assert getattr(importlib.import_module(mod), name) is gvs.GLM53StackForConditionalGeneration
     assert gvs.GLM53StackForConditionalGeneration.supports_multimodal is True
     assert "vllm" not in sys.modules  # the host declaration never imported vLLM (its platform plugins import ttnn)
+
+    # the warm-up: one extra embedding row per prefill chunk token at least, checked once the chunk is final (the
+    # backend's prefill_chunk_tokens is PREFILL_CHUNK until the preparation attaches the TP prefill's buckets)
+    class LateChunk(_MockStackBackend):
+        def prepare_prefill(self, kv):
+            super().prepare_prefill(kv)
+            self.prefill_chunk_tokens = 256
+
+    for rows, ok in ((256, True), (128, False)):
+        backend = LateChunk(B)
+        backend.mm_extra_rows = rows  # (128: one row per token of the chunk before the preparation)
+        if ok:
+            _mm_adapter(backend=backend)
+        else:
+            with expect_error(RuntimeError, "128 extra embedding rows < the 256-token prefill chunk"):
+                _mm_adapter(backend=backend)
 
 
 def test_vllm_multimodal_api_takes_the_031_module_then_the_030_one(monkeypatch):
@@ -2166,12 +2501,17 @@ def test_vllm_multimodal_api_takes_the_031_module_then_the_030_one(monkeypatch):
 STOP = VOCAB - 1  # the mock tokenizer's stop token (a failed image request ends on it)
 
 
-def _mm_adapter(encoder=None, backend=None):
-    """the multimodal class over the CPU mock (plain declaration: no vLLM here), warmed, with a recording encoder"""
+def _mm_adapter(encoder=None, backend=None, warm_encoder=None):
+    """the multimodal class over the CPU mock (plain declaration: no vLLM here), warmed, with a recording encoder
+    (``warm_encoder``: the encoder the warm-up runs with, the class default None otherwise)"""
     cls = declare_multimodal_class(None)
     backend = backend or _MockStackBackend(B)
+    if "mm_extra_rows" not in vars(backend):  # (the served build: one extra row per chunk token, mk_head.mm_extra_rows)
+        backend.mm_extra_rows = backend.prefill_chunk_tokens
     gen = Glm53Generator(backend, tokenizer=SimpleNamespace(stop_token_ids=(STOP,)), max_batch=B, max_seq_len=SEQ)
     ad = cls(gen, B, SEQ)
+    if warm_encoder is not None:
+        ad.mm_encoder = warm_encoder
     kv = ad.allocate_kv_cache((NUM_BLOCKS, 1, BLOCK_SIZE, LATENT_DIM), torch.bfloat16, 45)
     ad.warmup_model_prefill(kv_cache=kv, enable_trace=True)
     ad.warmup_model_decode(kv_cache=kv, enable_trace=True, max_batch_size=B)
@@ -2200,9 +2540,10 @@ def test_multimodal_adapter_routes_image_items_to_the_generator(monkeypatch):
     """The plugin's per-row image items (pixel_values / image_grid_thw lists + placeholder ranges) on the multimodal
     class: the item's rows found in the row's prefix, the item encoded ONCE (the second chunk reads the feature cache),
     the chunk's rows handed to the generator -- an image straddling the two scheduler chunks of a 200-token prompt is
-    staged by both; text rows of the same batch and a text-only batch (pixel_values=[None]) take the text path; a
-    video, a missing encoder and a backend without extra rows fail THAT request (the head returns the stop token, the
-    slot stays consistent); the text class still refuses pixels."""
+    staged by both; text rows of the same batch and a text-only batch (pixel_values=[None]) take the text path;
+    inconsistent items (video pixels without their grid), a missing encoder and a backend without extra rows fail THAT
+    request (the head returns the stop token, the slot stays consistent); a video (one item of frame groups) is encoded
+    once and its rows staged in prompt order; the text class still refuses pixels."""
     ad, backend, gen, kv, encoded = _mm_adapter()
     lo, n_img = 112, 32  # grid (1, 8, 16): 128 patches -> 32 image tokens at [112, 144)
     img = _mm_prompt(200, lo, lo + n_img, 9)
@@ -2234,9 +2575,10 @@ def test_multimodal_adapter_routes_image_items_to_the_generator(monkeypatch):
     # failures: the request ends on the stop token, its chunk ran as text (raw image token ids), nothing raised
     one = dict(page_table=_table([_blocks(3, 200)], 1), kv_cache=kv, prompt_lens=[200], start_pos=[0], empty_slots=[3],
                sampling_params=_greedy(1))  # fmt: skip
-    video = dict(pixel_values_videos=[[torch.zeros(256, 4)]], video_grid_thw=[[torch.tensor([[2, 8, 16]])]])
+    bad = dict(pixel_values_videos=[[torch.zeros(256, 4)]], video_grid_thw=[[None]])  # (inconsistent items)
+    enc = ad.mm_encoder
     for setup, args in (
-        (lambda: None, video),
+        (lambda: None, bad),
         (lambda: setattr(ad, "mm_encoder", None), {k: [v[1]] for k, v in kw.items()}),
         (lambda: setattr(backend, "mm_extra_rows", 0), {k: [v[1]] for k, v in kw.items()}),
     ):
@@ -2245,17 +2587,65 @@ def test_multimodal_adapter_routes_image_items_to_the_generator(monkeypatch):
         assert int(ids[0, 0]) == STOP and kv.state[ad._alias[3]][lo] == IMAGE_TOKEN_ID
         ad.release_request(3)
     assert ad.mm_stats["failed"] == 3 and ad._mm_failed == set()
+    # a video: one item of two frame groups (grid (2, 8, 16): 2 x 32 image tokens in its span, a timestamp between),
+    # encoded once, its 64 rows staged in prompt order
+    ad.mm_encoder, backend.mm_extra_rows = enc, backend.prefill_chunk_tokens
+    vid = _prompt(200, 6)
+    vid[100], vid[175] = VIDEO_START_ID, VIDEO_END_ID
+    frames = list(range(102, 134)) + list(range(139, 171))
+    for r in frames:
+        vid[r] = IMAGE_TOKEN_ID
+    vkw = dict(pixel_values_videos=[[torch.zeros(256, 4)]], video_grid_thw=[[torch.tensor([[2, 8, 16]])]],
+               mm_placeholder_offsets=[[100]], mm_placeholder_lengths=[[76]])  # fmt: skip
+    n_enc, n_rows = len(encoded), ad.mm_stats["rows_staged"]
+    ids, _ = ad.prefill_forward(_history([vid]), **vkw, **one)
+    want = list(vid)
+    for j, r in enumerate(frames):
+        want[r] = ("img", 100 + j)
+    assert int(ids[0, 0]) == (vid[-1] + 1) % VOCAB and kv.state[ad._alias[3]] == want
+    assert ad.mm_stats["rows_staged"] - n_rows == 64 and ad.mm_stats["failed"] == 3
+    ad.release_request(3)
+    # the same video cut across two chunks (supports_chunked_multimodal_input: vLLM may end a chunk inside an item):
+    # [0, 128) stages the first 26 rows, [128, 200) the other 38 from the feature cache -- one encoder call in all
+    hits, vkw = ad.mm_stats["cache_hits"], {**vkw, "pixel_values_videos": [[torch.ones(256, 4)]]}  # (a new video)
+    n_st = len(backend.mm_stages)
+    ad.prefill_forward(_history([vid[:128]]), page_table=_table([_blocks(3, 128)], 1), kv_cache=kv, prompt_lens=[128],
+                       start_pos=[0], empty_slots=[3], sampling_params=None, **vkw)  # fmt: skip
+    ids, _ = ad.prefill_forward(_history([vid]), **vkw, **{**one, "start_pos": [128]})
+    assert int(ids[0, 0]) == (vid[-1] + 1) % VOCAB and kv.state[ad._alias[3]] == want
+    assert len(encoded) == n_enc + 2 and ad.mm_stats["cache_hits"] == hits + 1
+    assert [r.shape[0] for _, r in backend.mm_stages[n_st:]] == [26, 38]
+    ad.release_request(3)
+    # ... cut off the grid inside the video with the plugin's next token (vLLM's budget end): [0, 150) runs to the
+    # grid (128) and holds [128, 150) for the next chunk, which resumes at the slot's length -- the same rows
+    vkw, n_st = {**vkw, "pixel_values_videos": [[torch.full((256, 4), 2.0)]]}, len(backend.mm_stages)
+    held, resumes = ad.mm_stats["held"], ad.mm_stats["resumes"]
+    ad.prefill_forward(_history([vid[:150]]), page_table=_table([_blocks(3, 150)], 1), kv_cache=kv, prompt_lens=[150],
+                       start_pos=[0], empty_slots=[3], sampling_params=None, next_token_ids=[vid[150]], **vkw)  # fmt: skip
+    ids, _ = ad.prefill_forward(_history([vid]), **vkw, **{**one, "start_pos": [150]}, next_token_ids=[-1])
+    assert int(ids[0, 0]) == (vid[-1] + 1) % VOCAB and kv.state[ad._alias[3]] == want
+    assert ad.mm_stats["held"] == held + 1 and ad.mm_stats["resumes"] == resumes + 1
+    assert [r.shape[0] for _, r in backend.mm_stages[n_st:]] == [26, 38]
+    ad.release_request(3)
+    # a row shorter than the batch's longest: its history row at the chunk end is padding, so the plugin's next token
+    # wins (an image item that ends at the next chunk's first token keeps all its rows); -1 (a final chunk): no row
+    toks = _history([vid, vid[:150]])
+    assert ad._mm_hist(toks, 1, 150, vid[150]).tolist() == vid[:151]
+    assert ad._mm_hist(toks, 1, 150, -1).tolist() == vid[:150] and int(toks[1, 150]) == 0
     text_ad, *_ = _adapter()
     with expect_error(NotImplementedError, "text-only"):
         text_ad.prefill_forward(_history([img]), **{k: [v[1]] for k, v in kw.items()}, **one)
     assert "ttnn" not in sys.modules and "vllm" not in sys.modules
 
 
-def test_off_grid_continuation_inside_an_image_reruns_from_zero():
+def test_off_grid_image_continuation_resumes_or_reruns():
     """vLLM may end an image prompt's chunk anywhere (the plugin aligns text prompts only): a continuation off the
     backend's 64-token grid -- here [96, 260) after [0, 96), the cut inside the image item [80, 112) -- re-runs [0, 260)
     from position 0 in the request's own slot, the image's rows from the feature cache (one encoder call in all);
-    the slot's state is the whole prompt with every image row, the head is the prompt's next token."""
+    the slot's state is the whole prompt with every image row, the head is the prompt's next token.
+    With the plugin's next_token_ids (prefill_next_token_ids: the intermediate chunk is known) the first chunk runs to
+    the grid [0, 64) and holds its tail [64, 96); the continuation resumes at 64 and runs [64, 260) -- nothing re-runs
+    from 0, the slot's state is the same."""
     ad, backend, gen, kv, encoded = _mm_adapter()
     lo, n_img = 80, 32
     img = _mm_prompt(260, lo, lo + n_img, 5)
@@ -2270,6 +2660,120 @@ def test_off_grid_continuation_inside_an_image_reruns_from_zero():
     assert kv.state[g] == _ledger(img, lo, lo + n_img) and int(out[0][0, 0]) == (img[-1] + 1) % VOCAB
     assert encoded == [[32]] and ad.mm_stats["restarts"] == 1 and ad.mm_stats["cache_hits"] == 1
     assert gen.live_slots(kv) == [g]
+    ad.release_request(0)
+    n0 = len(backend.chunks)
+    ad.prefill_forward(_history([img[:96]]), page_table=_table([_blocks(1, 96)], 1), kv_cache=kv, prompt_lens=[96],
+                       start_pos=[0], empty_slots=[0], sampling_params=None, next_token_ids=torch.tensor([img[96]]),
+                       **kw)  # fmt: skip
+    g = ad._alias[0]
+    assert backend.chunks[n0:] == [(g, 0, 64, "last", False)] and kv.state[g] == img[:64]
+    out = ad.prefill_forward(_history([img]), page_table=_table([_blocks(1, 260)], 1), kv_cache=kv, prompt_lens=[260],
+                             start_pos=[96], empty_slots=[0], sampling_params=_greedy(1),
+                             next_token_ids=torch.tensor([-1]), **kw)  # fmt: skip
+    assert backend.chunks[n0 + 1 :] == [(g, 64, 128, "none", False), (g, 192, 68, "last", True)]
+    assert kv.state[g] == _ledger(img, lo, lo + n_img) and int(out[0][0, 0]) == (img[-1] + 1) % VOCAB
+    assert encoded == [[32]] and ad.mm_stats["restarts"] == 1 and ad.mm_stats["held"] == 1
+    assert ad.mm_stats["resumes"] == 1 and gen.live_slots(kv) == [g]
+    # the chunk grid first (prefill_chunk_tokens 128 here; 8,192 on the 1M profile, whose engine chunks are 8,256): a
+    # 400-token image prompt in engine chunks [0, 150) / [150, 300) / [300, 400), the image [100, 164) across both
+    # cuts -- each intermediate call runs one whole chunk ([0, 128), then [128, 256)), the tail (22, then 44 tokens)
+    # held; the final call resumes at 256
+    ad.release_request(0)
+    n0, img2 = len(backend.chunks), _mm_prompt(400, 100, 164, 7)
+    kw2 = _items(100, 64, ident="img-g", fill=3.0)
+    for s, e in ((0, 150), (150, 300)):
+        ad.prefill_forward(_history([img2[:e]]), page_table=_table([_blocks(1, e)], 1), kv_cache=kv, prompt_lens=[e],
+                           start_pos=[s], empty_slots=[0], sampling_params=None,
+                           next_token_ids=torch.tensor([img2[e]]), **kw2)  # fmt: skip
+    g = ad._alias[0]
+    out = ad.prefill_forward(_history([img2]), page_table=_table([_blocks(1, 400)], 1), kv_cache=kv, prompt_lens=[400],
+                             start_pos=[300], empty_slots=[0], sampling_params=_greedy(1),
+                             next_token_ids=torch.tensor([-1]), **kw2)  # fmt: skip
+    assert backend.chunks[n0:] == [(g, 0, 128, "last", False), (g, 128, 128, "last", False),
+                                   (g, 256, 128, "none", False), (g, 384, 16, "last", True)]  # fmt: skip
+    assert kv.state[g] == _ledger(img2, 100, 164) and int(out[0][0, 0]) == (img2[-1] + 1) % VOCAB
+    assert ad.mm_stats["held"] == 3 and ad.mm_stats["resumes"] == 3 and ad.mm_stats["restarts"] == 1
+
+    def run(prompt, pairs, kw, row_blocks, slot=0):  # (start, end) engine chunks; the last one final
+        outs = []
+        for s, e in pairs:
+            final = e == len(prompt)
+            outs.append(ad.prefill_forward(_history([prompt[: len(prompt) if final else max(e + 1, 0)]]),
+                                           page_table=_table([_blocks(row_blocks, e)], 1), kv_cache=kv,
+                                           prompt_lens=[e], start_pos=[s], empty_slots=[slot],
+                                           sampling_params=_greedy(1) if final else None,
+                                           next_token_ids=torch.tensor([-1 if final else prompt[e]]), **kw))  # fmt: skip
+        return outs
+
+    # the image after the first engine chunk: the leading chunk holds no image token, but the row carries the request's
+    # image item, so the chunk is held on the grid too
+    ad.release_request(0)
+    n0, img3 = len(backend.chunks), _mm_prompt(400, 200, 232, 3)  # (positions below 256: exact in the bf16 rows)
+    run(img3, ((0, 150), (150, 300), (300, 400)), _items(200, 32, ident="img-h", fill=4.0), 2)
+    g = ad._alias[0]
+    assert backend.chunks[n0:] == [(g, 0, 128, "last", False), (g, 128, 128, "last", False),
+                                   (g, 256, 128, "none", False), (g, 384, 16, "last", True)]  # fmt: skip
+    assert kv.state[g] == _ledger(img3, 200, 232) and ad.mm_stats["held"] == 5 and ad.mm_stats["resumes"] == 5
+    # a short chunk after a resume ([150, 170): no grid position past 128): held whole -- the row stays out of the
+    # call (its head is zeros), the next chunk resumes at 128 as recorded
+    ad.release_request(0)
+    n0 = len(backend.chunks)
+    outs = run(img3, ((0, 150), (150, 170), (170, 300), (300, 400)), _items(200, 32, ident="img-h", fill=4.0), 3)
+    g = ad._alias[0]
+    assert backend.chunks[n0:] == [(g, 0, 128, "last", False), (g, 128, 128, "last", False),
+                                   (g, 256, 128, "none", False), (g, 384, 16, "last", True)]  # fmt: skip
+    assert not bool(outs[1].any()) and tuple(outs[1].shape) == (1, 1, VOCAB) and ad.mm_stats["idle"] == 1
+    assert kv.state[g] == _ledger(img3, 200, 232) and ad.mm_stats["resumes"] == 8 and ad.mm_stats["restarts"] == 1
+    # the backend's last resumable start (prefill_resume_max, F27) caps the cut: [0, 300) holds at 192, not 256
+    ad.release_request(0)
+    backend.prefill_resume_max = lambda: 192
+    n0 = len(backend.chunks)
+    run(img3, ((0, 300), (300, 400)), _items(200, 32, ident="img-h", fill=4.0), 0)
+    g = ad._alias[0]
+    assert backend.chunks[n0:] == [(g, 0, 128, "none", False), (g, 128, 64, "last", False),
+                                   (g, 192, 128, "none", False), (g, 320, 80, "last", True)]  # fmt: skip
+    assert kv.state[g] == _ledger(img3, 200, 232) and ad.mm_stats["resumes"] == 9
+    del backend.prefill_resume_max
+    ad.release_request(0)
+    # a NEW request that _admit moves to another generator slot (the lowest free one): its hold is recorded under the
+    # slot it runs in -- the first chunk ends on the 64 grid at 192 (held at 128), so a lost record would continue a
+    # slot that holds 128 tokens at 192
+    txt = _prompt(60, 21)
+    ad.prefill_forward(_history([txt]), page_table=_table([_blocks(1, 60)], 1), kv_cache=kv, prompt_lens=[60],
+                       start_pos=[0], empty_slots=[0], sampling_params=_greedy(1))  # fmt: skip
+    free = sorted(set(range(B)) - {ad._alias[0]})
+    p = next(q for q in range(1, B) if ad._alias[q] != free[0])  # (a plugin slot whose alias is not the free one)
+    n0, r0 = len(backend.chunks), ad.mm_stats["restarts"]
+    run(img3, ((0, 192), (192, 300), (300, 400)), _items(200, 32, ident="img-h", fill=4.0), 2, slot=p)
+    g = ad._alias[p]
+    assert g == free[0] and backend.chunks[n0:] == [(g, 0, 128, "last", False), (g, 128, 128, "last", False),
+                                                    (g, 256, 128, "none", False), (g, 384, 16, "last", True)]  # fmt: skip
+    assert kv.state[g] == _ledger(img3, 200, 232) and ad.mm_stats["resumes"] == 11 and ad.mm_stats["restarts"] == r0
+    ad.release_request(p)
+    ad.release_request(0)
+    # one call of three rows -- a text prompt, an image chunk held whole (idle), an image chunk held at 256: the idle row
+    # stays out of the call (its head zeros), the others run with their part of the plan (the held row moves from index
+    # 2 to 1 in that call)
+    imb, imc = _mm_prompt(400, 100, 164, 5), _mm_prompt(400, 100, 164, 6)
+    kb, kc = _items(100, 64, ident="img-b2", fill=5.0), _items(100, 64, ident="img-c2", fill=6.0)
+    both = {k: kb[k] + kc[k] for k in kb}
+    ad.prefill_forward(_history([imb[:151], imc[:151]]), page_table=_table([_blocks(1, 150), _blocks(2, 150)], 2),
+                       kv_cache=kv, prompt_lens=[150, 150], start_pos=[0, 0], empty_slots=[1, 2], sampling_params=None,
+                       next_token_ids=torch.tensor([imb[150], imc[150]]), **both)  # fmt: skip
+    gb, gc = ad._alias[1], ad._alias[2]
+    txt2 = _prompt(60, 22)
+    three = {k: [None] + kb[k] + kc[k] for k in kb}
+    n0 = len(backend.chunks)
+    out = ad.prefill_forward(_history([txt2, imb[:171], imc[:301]]),
+                             page_table=_table([_blocks(3, 60), _blocks(1, 170), _blocks(2, 300)], 3), kv_cache=kv,
+                             prompt_lens=[60, 170, 300], start_pos=[0, 150, 150], empty_slots=[0, 1, 2],
+                             sampling_params=None, next_token_ids=torch.tensor([-1, imb[170], imc[300]]),
+                             **three)  # fmt: skip
+    ga = ad._alias[0]
+    assert backend.chunks[n0:] == [(ga, 0, 60, "last", False), (gc, 128, 128, "last", False)]  # (no chunk of gb)
+    assert tuple(out.shape) == (3, 1, VOCAB) and not bool(out[1].any()) and bool(out[0].any()) and bool(out[2].any())
+    assert kv.state[gb] == _ledger(imb[:128], 100, 128) and kv.state[gc] == _ledger(imc[:256], 100, 164)
+    assert ad._held == {gb: 170, gc: 300} and kv.state[ga] == txt2
 
 
 def test_failed_image_request_does_not_stop_the_batch_or_the_engine():
@@ -2313,7 +2817,11 @@ def test_failed_image_request_does_not_stop_the_batch_or_the_engine():
 def test_identical_images_encode_once_across_requests(monkeypatch):
     """The feature cache is keyed by content (``mm_content_key``: the processed pixels + grid): 16 requests showing the
     same image under 16 identifiers (vLLM's per-request uuids without its processor cache) encode it ONCE; a request's
-    later chunk finds the item by its identifier alone (an alias of the key: no re-hash); other pixels encode anew."""
+    later chunk finds the item by its identifier alone (an alias of the key: no re-hash); other pixels encode anew.
+    The new images of all rows of one prefill call go to the encoder in ONE call (``_mm_prefetch``: the device tower
+    runs one image per chip in a replay), hashed once each and counted as the per-row pass counts them; an encoder that
+    refuses the batch leaves each row to encode its own, and an image the encoder cannot take fails only its own
+    request."""
     ad, backend, gen, kv, encoded = _mm_adapter()
     hashed = []
     real = gvs.mm_content_key
@@ -2344,6 +2852,59 @@ def test_identical_images_encode_once_across_requests(monkeypatch):
                        start_pos=[0], empty_slots=[1], sampling_params=_greedy(1),
                        **_items(lo, n_img, ident="req17-mm-0", fill=0.25))  # fmt: skip
     assert encoded == [[32], [32]] and ad.mm_stats["items_encoded"] == 2 and len(ad._feat_cache) == 2
+    # two requests with two new images in ONE prefill call: one encoder call for both, each row stages its own
+    a_img, b_img = _mm_prompt(120, 20, 52, 3), _mm_prompt(120, 20, 52, 5)
+
+    def two(fa: float, fb: float, ia: str, ib: str) -> dict:
+        x, y = _items(20, 32, ident=ia, fill=fa), _items(20, 32, ident=ib, fill=fb)
+        return {k: x[k] + y[k] for k in x}
+
+    hits, h0 = ad.mm_stats["cache_hits"], len(hashed)
+    ids, _ = ad.prefill_forward(_history([a_img, b_img]), page_table=_table([_blocks(2, 120), _blocks(3, 120)], 2),
+                                kv_cache=kv, prompt_lens=[120, 120], start_pos=[0, 0], empty_slots=[2, 3],
+                                sampling_params=_greedy(2), **two(0.75, 0.125, "x0", "x1"))  # fmt: skip
+    assert encoded[2:] == [[32, 32]] and ad.mm_stats["batched_calls"] == 1 and ad.mm_stats["items_encoded"] == 4
+    assert len(hashed) == h0 + 2 and ad._batch == {} and ad._call_keys == {}  # (the rows reuse the call's keys)
+    assert ad.mm_stats["cache_hits"] == hits and len(ad._feat_cache) == 4
+    assert [int(t) for t in ids[:, 0]] == [(a_img[-1] + 1) % VOCAB, (b_img[-1] + 1) % VOCAB]
+    assert kv.state[ad._alias[2]] == _ledger(a_img, 20, 52) and kv.state[ad._alias[3]] == _ledger(b_img, 20, 52)
+    for slot in (2, 3):
+        ad.release_request(slot)
+    # an encoder that refuses a batch: each row encodes its own item (the batch is only a speed-up)
+    sizes = []
+
+    def single_only(items):
+        sizes.append(len(items))
+        if len(items) > 1:
+            raise RuntimeError("one item per call")
+        return [_img_rows(torch.arange(it.offset, it.offset + it.n_tokens)) for it in items]
+
+    ad.mm_encoder = single_only
+    ids, _ = ad.prefill_forward(_history([a_img, b_img]), page_table=_table([_blocks(2, 120), _blocks(3, 120)], 2),
+                                kv_cache=kv, prompt_lens=[120, 120], start_pos=[0, 0], empty_slots=[2, 3],
+                                sampling_params=_greedy(2), **two(0.375, 0.625, "y0", "y1"))  # fmt: skip
+    assert sizes == [2, 1, 1] and ad.mm_stats["batched_calls"] == 1 and ad.mm_stats["items_encoded"] == 6
+    assert ad.mm_stats["failed"] == 0 and ad.mm_stats["cache_hits"] == hits and len(hashed) == h0 + 4
+    assert kv.state[ad._alias[2]] == _ledger(a_img, 20, 52) and kv.state[ad._alias[3]] == _ledger(b_img, 20, 52)
+    for slot in (2, 3):
+        ad.release_request(slot)
+    # an image the encoder cannot take, batched with a good one: the batch is refused, the good row is served alone and
+    # only the bad row's request fails (its head on the stop token)
+    sizes.clear()
+
+    def flaky(items):
+        sizes.append(len(items))
+        if any(float(it.pixel_values[0, 0]) == 0.875 for it in items):
+            raise RuntimeError("bad image")
+        return [_img_rows(torch.arange(it.offset, it.offset + it.n_tokens)) for it in items]
+
+    ad.mm_encoder = flaky
+    ids, _ = ad.prefill_forward(_history([a_img, b_img]), page_table=_table([_blocks(2, 120), _blocks(3, 120)], 2),
+                                kv_cache=kv, prompt_lens=[120, 120], start_pos=[0, 0], empty_slots=[2, 3],
+                                sampling_params=_greedy(2), **two(0.875, 0.0625, "z0", "z1"))  # fmt: skip
+    assert sizes == [2, 1, 1] and int(ids[0, 0]) == STOP and int(ids[1, 0]) == (b_img[-1] + 1) % VOCAB
+    assert ad.mm_stats["failed"] == 1 and ad._mm_failed == {ad._alias[2]} and len(hashed) == h0 + 6
+    assert kv.state[ad._alias[3]] == _ledger(b_img, 20, 52)
 
 
 def test_feature_cache_is_bounded_in_bytes(monkeypatch):
@@ -2366,10 +2927,19 @@ def test_feature_cache_is_bounded_in_bytes(monkeypatch):
     assert len(encoded) == 4 and list(ad._feat_cache) == [gvs.mm_content_key(x) for x in (c, b)]
     assert ad.mm_stats["evicted"] == 2 and ad._feat_bytes == 2 * item_bytes
     monkeypatch.setenv(gvs.MM_CACHE_ENV, "0")
-    tiny, *_, tiny_encoded = _mm_adapter()
+    tiny, _, _, tkv, tiny_encoded = _mm_adapter()
     for _ in range(2):
         tiny._mm_features(a, None)
     assert len(tiny_encoded) == 1 and len(tiny._feat_cache) == 1 and tiny.mm_stats["content_hits"] == 1
+    # two new images in one prefill call under the 0 MB bound: ONE encoder call, and each row's features reach the
+    # cache when that row asks for them (all put first, the second would evict the first before its row ran)
+    pa, pb = _mm_prompt(120, 20, 52, 3), _mm_prompt(120, 20, 52, 5)
+    xa, xb = _items(20, 32, ident="ta", fill=0.75), _items(20, 32, ident="tb", fill=0.125)
+    tiny.prefill_forward(_history([pa, pb]), page_table=_table([_blocks(0, 120), _blocks(1, 120)], 2), kv_cache=tkv,
+                         prompt_lens=[120, 120], start_pos=[0, 0], empty_slots=[0, 1], sampling_params=_greedy(2),
+                         **{k: xa[k] + xb[k] for k in xa})  # fmt: skip
+    assert tiny_encoded[1:] == [[32, 32]] and tiny.mm_stats["items_encoded"] == 3 and len(tiny._feat_cache) == 1
+    assert tkv.state[tiny._alias[0]] == _ledger(pa, 20, 52) and tkv.state[tiny._alias[1]] == _ledger(pb, 20, 52)
     monkeypatch.setenv(gvs.MM_CACHE_ENV, "-1")
     with expect_error(ValueError, "must be >= 0 MB"):
         _mm_adapter()
@@ -2388,66 +2958,452 @@ class _MockMMPrefixBackend(_MockPrefixBackend):
             )
 
 
-def test_image_requests_take_no_prefix_snapshot_or_hit(monkeypatch):
-    """GLM53_STACK_PREFIX on the multimodal class: the store's key hashes token ids, which carry no pixels (every image
-    row is the same <|image|> id), so an image request neither snapshots its on-grid chunk ends nor attaches -- confirm
-    refuses its mm items, and a new image request vLLM admitted at start > 0 all the same (a text document's snapshot
-    matches its first 128 tokens) re-runs from 0 with its image staged; a text request on the same adapter snapshots,
-    is confirmed and attaches as on the text class."""
+class _MockMMPrefixCutBackend(_MockPrefixCutBackend, _MockMMPrefixBackend):
+    """the in-replay cut mock whose pages hold the slot's state (image rows included); a larger snapshot pool"""
+
+    snapshot_entries = 8
+
+
+def test_image_requests_snapshot_and_attach_under_image_keys(monkeypatch):
+    """GLM53_STACK_PREFIX on the multimodal class: the token-id key carries no pixels (every image row is the same
+    <|image|> id), so an image request's keys are salted with its image items (vLLM's identifier and placeholder
+    range: prefix_cache.mm_key). An image prompt snapshots its on-grid chunk ends; its next turn -- the same image,
+    whose pixels vLLM strips inside the cached prefix -- is confirmed and attaches with no encoder call; the same text
+    with another image, an item without an identifier and an audio item are refused. A hit that cannot attach (its entry was
+    evicted after the confirmation) runs from 0 with the image rows from the feature cache, or fails its request (stop
+    token, its snapshot dropped) when those features are gone. A prefix that ends before the image keeps its token-id
+    key, so a text document's snapshot serves an image question about it. Exact split: an image prompt's last chunk
+    takes the snapshot only as the in-pass cut (GLM53_STACK_PREFIX_CUT), never the head-less split or on an
+    intermediate chunk; a held chunk end snapshots under the image key too."""
+    from models.autoports.zai_org_glm_5_3_flash.tt.prefix_cache import mm_key
+
     monkeypatch.setattr(gvs, "PREFIX_CACHE", True)
     ad, backend, gen, kv, encoded = _mm_adapter(backend=_MockMMPrefixBackend(B))
     pc = ad.prefix
-    assert pc is not None and pc.grid == 128 and gen.shared_pages
+    assert pc is not None and pc.grid == 128 and gen.shared_pages and not pc.cut
     none = dict(
         pixel_values=[None], image_grid_thw=[None], mm_placeholder_offsets=[None], mm_placeholder_lengths=[None]
     )
 
-    def steps(prompt, slot, ends, row, **kw):
+    def steps(a, prompt, slot, ends, row, **kw):
         start = 0
         for end in ends:
-            out = ad.prefill_forward(_history([prompt[:end]]), page_table=_table([row[: -(-end // BLOCK_SIZE)]], 1),
-                                     kv_cache=kv, prompt_lens=[end], start_pos=[start], empty_slots=[slot],
-                                     sampling_params=_greedy(1) if end == len(prompt) else None, **kw)  # fmt: skip
+            out = a.prefill_forward(_history([prompt[:end]]), page_table=_table([row[: -(-end // BLOCK_SIZE)]], 1),
+                                    kv_cache=a.kv_cache, prompt_lens=[end], start_pos=[start], empty_slots=[slot],
+                                    sampling_params=_greedy(1) if end == len(prompt) else None, **kw)  # fmt: skip
             start = end
         return out
 
-    # an image prompt in three engine steps: its chunk ends 128 / 256 are on the grid, neither is snapshotted
+    def stripped(lo, n, ident):  # one row whose one item lies inside the cached prefix: vLLM strips its pixels
+        return dict(pixel_values=[[None]], image_grid_thw=[[None]], mm_placeholder_offsets=[[lo]],
+                    mm_placeholder_lengths=[[n]], mm_identifiers=[[ident]])  # fmt: skip
+
+    # turn 1: an image prompt in three engine steps snapshots its on-grid chunk ends 128 / 256 under image keys
     lo, n_img = 80, 32
     img = _mm_prompt(300, lo, lo + n_img, 9)
+    ia = (("img-a", lo, n_img),)
+    k128, k256 = (mm_key(pc.store.key(img, n), ia, n) for n in (128, 256))
+    assert len({k128, k256, pc.store.key(img, 128), pc.store.key(img, 256)}) == 4
+    hs, late = pc.store.hashes(img), (("img-x", 200, 16),)  # (an item from 200 on: the 128 key stays the token-id key)
+    assert pc.mm_hashes(hs, ia, 128) == [k128, k256] == [mm_key(h, ia, (j + 1) * 128) for j, h in enumerate(hs)]
+    assert pc.mm_hashes(hs, late, 128) == [hs[0], mm_key(hs[1], late, 256)] and hs[1] != mm_key(hs[1], late, 256)
     n0 = len(backend.state_io)
-    steps(img, 0, [128, 256, 300], _blocks(0, 300), **_items(lo, n_img, ident="img-a"))
-    assert [io[3] for io in backend.state_io[n0:]] == [None] * 3 and kv.state[ad._alias[0]] == _ledger(img, lo, lo + 32)
-    assert pc.stats["snapshots"] == 0 and pc.stats["mm_excluded"] == 2 and not pc.store.entries and encoded == [[32]]
+    steps(ad, img, 0, [128, 256, 300], _blocks(0, 300), **_items(lo, n_img, ident="img-a"))
+    assert [io[3] for io in backend.state_io[n0:]] == [0, 1, None] and set(pc.store.entries) == {k128, k256}
+    assert kv.state[ad._alias[0]] == _ledger(img, lo, lo + n_img) and kv.state[B + 1] == _ledger(img, lo, lo + 32)[:256]
+    assert pc.stats["mm_snapshots"] == 2 and pc.stats["mm_excluded"] == 0 and encoded == [[32]]
     ad.release_request(0)
-    assert ad.confirm_prefix_cache_hit(img, [("img-a", lo, n_img, "image")], 256) == 0
-    # a text document on the same adapter: a snapshot at 128, confirmed and attached for another question
+    # the scheduler's confirmation of the next turn: the same image hits (memoized); another image, an item without an
+    # identifier, an audio item and the bare token-id key do not
+    a2 = img + _prompt(40, 60)
+    calls, mmh = [], pc.mm_hashes
+    pc.mm_hashes = lambda *a: calls.append(1) or mmh(*a)  # (the memo: one salted list for both confirmations)
+    for _ in range(2):
+        assert ad.confirm_prefix_cache_hit(a2, [("img-a", lo, n_img, "image")], 256) == 256
+    assert len(calls) == 1
+    pc.mm_hashes = mmh
+    for bad in ([("img-z", lo, n_img, "image")], [(None, lo, n_img, "image")], [("img-a", lo, n_img, "audio")], []):
+        assert ad.confirm_prefix_cache_hit(a2, bad, 256) == 0
+    assert pc.stats["confirmed_mm"] == 2 and len(pc._mm_memo) == 2
+    # a video item confirms like an image (the keys carry vLLM's identifier, which hashes the item with its modality)
+    assert ad.confirm_prefix_cache_hit(a2, [("img-a", lo, n_img, "video")], 256) == 256
+    assert pc.stats["confirmed_mm"] == 3
+    # the next turn, admitted at 256 with the image's pixels stripped: attaches the 256 snapshot, nothing encoded
+    row_a2 = _blocks(0, 300)[:4] + _blocks(1, len(a2))[4:]
+    n0 = len(backend.state_io)
+    out = ad.prefill_forward(_history([a2]), page_table=_table([row_a2], 1), kv_cache=kv, prompt_lens=[len(a2)],
+                             start_pos=[256], empty_slots=[1], sampling_params=_greedy(1),
+                             **stripped(lo, n_img, "img-a"))  # fmt: skip
+    g1 = ad._alias[1]
+    assert backend.state_io[n0:] == [(g1, 256, pc.store.entries[k256].device_entry, None)] and not pc._held
+    assert kv.state[g1] == _ledger(a2, lo, lo + n_img) and int(out[0][0, 0]) == (a2[-1] + 1) % VOCAB
+    assert encoded == [[32]] and pc.stats["mm_attaches"] == pc.stats["attaches"] == 1
+    ad.release_request(1)
+    # a turn that adds a second image: A stripped inside the cached prefix (attach at 128), E at [160, 192) encoded
+    # once; the snapshot at 256 carries both items
+    ae = img[:128] + _mm_prompt(150, 32, 64, 21)
+    two = (("img-a", lo, n_img), ("img-e", 160, 32))
+    hae = pc.store.hashes(ae)
+    assert pc.mm_hashes(hae, two, 128) == [mm_key(h, two, (j + 1) * 128) for j, h in enumerate(hae)]
+    assert ad.confirm_prefix_cache_hit(ae, [("img-a", lo, n_img, "image"), ("img-e", 160, 32, "image")], 256) == 128
+    kwe = _items(160, 32, ident="img-e", fill=4.0)
+    kw2 = dict(pixel_values=[[None, kwe["pixel_values"][0][0]]], image_grid_thw=[[None, kwe["image_grid_thw"][0][0]]],
+               mm_placeholder_offsets=[[lo, 160]], mm_placeholder_lengths=[[n_img, 32]],
+               mm_identifiers=[["img-a", "img-e"]])  # fmt: skip
+    row_ae = _blocks(0, 300)[:2] + _blocks(1, len(ae))[2:]
+    n0, e0 = len(backend.state_io), len(encoded)
+    ad.prefill_forward(_history([ae[:256]]), page_table=_table([row_ae[:4]], 1), kv_cache=kv, prompt_lens=[256],
+                       start_pos=[128], empty_slots=[1], sampling_params=None, **kw2)  # fmt: skip
+    ad.prefill_forward(_history([ae]), page_table=_table([row_ae], 1), kv_cache=kv, prompt_lens=[len(ae)],
+                       start_pos=[256], empty_slots=[1], sampling_params=_greedy(1), **kw2)  # fmt: skip
+    g1 = ad._alias[1]
+    kae = pc.store.entries[mm_key(pc.store.key(ae, 256), two, 256)]
+    assert backend.state_io[n0] == (g1, 128, pc.store.entries[k128].device_entry, kae.device_entry)
+    assert kv.state[g1] == [("img", i) if lo <= i < lo + n_img or 160 <= i < 192 else t for i, t in enumerate(ae)]
+    assert encoded[e0:] == [[32]] and pc.stats["mm_attaches"] == 2
+    ad.release_request(1)
+    # a confirmed hit whose entry is evicted before the prefill: runs from 0, the stripped image from the feature cache
+    a3 = img + _prompt(20, 70)
+    assert ad.confirm_prefix_cache_hit(a3, [("img-a", lo, n_img, "image")], 256) == 256
+    pc.store.evict(k256)
+    n0, r0, e0 = len(backend.state_io), ad.mm_stats["restarts"], len(encoded)
+    out = ad.prefill_forward(_history([a3]), page_table=_table([_blocks(2, len(a3))], 1), kv_cache=kv,
+                             prompt_lens=[len(a3)], start_pos=[256], empty_slots=[2], sampling_params=_greedy(1),
+                             **stripped(lo, n_img, "img-a"))  # fmt: skip
+    g2 = ad._alias[2]
+    assert [io[1:3] for io in backend.state_io[n0:]] == [(0, None), (128, None), (256, None)]  # (128-token pieces)
+    assert pc.stats["fallbacks"] == 1
+    assert kv.state[g2] == _ledger(a3, lo, lo + n_img) and int(out[0][0, 0]) == (a3[-1] + 1) % VOCAB
+    assert len(encoded) == e0 and ad.mm_stats["restarts"] == r0 + 1  # (no encoder call: the feature cache)
+    ad.release_request(2)
+    # ... and one whose stripped image is in no cache (another identifier): its request fails on the stop token and
+    # does not run -- a run from 0 as text would write placeholder KV over the shared blocks of turn 1 (vLLM's hit) --
+    # the snapshot planned at its on-grid end (384) is dropped, its own blocks stay unwritten
+    a4 = img[:256] + _prompt(128, 77)
+    row_a4 = _blocks(0, 300)[:4] + _blocks(3, len(a4))[4:]
+    pages0 = dict(kv.pages)  # (every page the mock holds, turn 1's shared ones included)
+    n_entries, f0, n_io = len(pc.store.entries), ad.mm_stats["failed"], len(backend.state_io)
+    free0, s_mm0 = len(pc.store.free_device), pc.stats["mm_snapshots"]
+    ids, _ = ad.prefill_forward(_history([a4]), page_table=_table([row_a4], 1), kv_cache=kv, prompt_lens=[len(a4)],
+                                start_pos=[256], empty_slots=[3], sampling_params=_greedy(1),
+                                **stripped(lo, n_img, "img-q"))  # fmt: skip
+    assert int(ids[0, 0]) == STOP and ad.mm_stats["failed"] == f0 + 1 and len(backend.state_io) == n_io
+    assert kv.pages == pages0  # (nothing written: a run from 0 would put placeholder KV in turn 1's pages)
+    assert set(row_a4[4:6]) <= ad._unwritten and ad._alias[3] not in ad._mm_failed
+    assert len(pc.store.entries) == n_entries and not pc._pending
+    assert pc.stats["mm_snapshots"] == s_mm0 + 1 and len(pc.store.free_device) == free0  # (planned, then returned)
+    # vLLM still decodes it when it ignores the stop token (ignore_eos): an idle row, the step goes on -- also after a
+    # gather moves it (plugin slot 3 -> 2), the mask pure (a deferred step's second pass gives the same rows); its
+    # generator slot stays reserved while it lives, and released it is forgotten (the end of this test: an inactive row
+    # of no dropped request still raises)
+    g_dead = ad._alias[3]
+    assert ad._dead_g == {g_dead} and g_dead not in gen.live_slots(kv)
+    _decode(ad, kv, [0, 0, 0, STOP], [-1, -1, -1, len(a4)], [[], [], [], row_a4], read=True)
+    swap, pos = torch.tensor([0, 1, 3, 2], dtype=torch.int32), torch.tensor([-1, -1, len(a4), -1], dtype=torch.int32)
+    assert ad._mask_dead_rows(pos, swap).tolist() == ad._mask_dead_rows(pos, swap).tolist() == [-1] * 4
+    _decode(ad, kv, [0, 0, STOP, 0], [-1, -1, len(a4), -1], [[], [], row_a4, []], remap=[0, 1, 3, 2], read=True)
+    assert ad.mm_stats["dead_rows"] == 4 and ad._alias[2] == g_dead and ad._dead_g == {g_dead}  # (2 + 2 direct)
+    # a dropped failed row ahead of an attaching one in the same call: the speculation verdict reads the call's own row
+    # indices (row 1's attach, row 0's failure), not the compacted ones of the generator call -- neither speculates
+    a8, a9 = img[:256] + _prompt(64, 81), img[:128] + _prompt(100, 83)
+    kw89 = {k: v + v for k, v in stripped(lo, n_img, "img-q2").items()}
+    kw89["mm_identifiers"] = [["img-q2"], ["img-a"]]
+    att0 = pc.stats["mm_attaches"]
+    with monkeypatch.context() as mp:
+        mp.setattr(ad, "spec", True)
+        mp.setattr(ad, "_spec_stop", lambda kv: None)
+        mp.setattr(ad, "_spec_seed", lambda kv: None)
+        ids, _ = ad.prefill_forward(_history([a8, a9]), page_table=_table([_blocks(0, 300)[:4] + _blocks(1, len(a8))[4:],
+                                    _blocks(0, 300)[:2] + _blocks(2, len(a9))[2:]], 2), kv_cache=kv,
+                                    prompt_lens=[len(a8), len(a9)], start_pos=[256, 128], empty_slots=[0, 1],
+                                    sampling_params=_greedy(2), **kw89)  # fmt: skip
+    assert int(ids[0, 0]) == STOP and {ad._alias[0], ad._alias[1]} <= ad._no_spec
+    assert pc.stats["mm_attaches"] == att0 + 1  # (row 1 attached the 128 snapshot)
+    ad.release_request(0)
+    ad.release_request(1)
+    # a failed image request at a hit whose snapshot is there (an inconsistent item after the hit) attaches it and
+    # runs its own chunk as text: the slot stays consistent, its decode is an ordinary row
+    a7 = img[:128] + _prompt(100, 79)
+    kw7 = dict(pixel_values=[[None, None]], image_grid_thw=[[None, None]],
+               pixel_values_videos=[[None, torch.zeros(256, 4)]], video_grid_thw=[[None, None]],
+               mm_placeholder_offsets=[[lo, 160]], mm_placeholder_lengths=[[n_img, 32]],
+               mm_identifiers=[["img-a", "vid-1"]])  # fmt: skip
+    row_a7 = _blocks(0, 300)[:2] + _blocks(3, len(a7))[2:]
+    n0, s_mm0 = len(backend.state_io), pc.stats["mm_snapshots"]
+    ids, _ = ad.prefill_forward(_history([a7]), page_table=_table([row_a7], 1), kv_cache=kv, prompt_lens=[len(a7)],
+                                start_pos=[128], empty_slots=[3], sampling_params=_greedy(1), **kw7)  # fmt: skip
+    g7 = ad._alias[3]
+    assert int(ids[0, 0]) == STOP and backend.state_io[n0][:3] == (g7, 128, pc.store.entries[k128].device_entry)
+    assert kv.state[g7][128:] == a7[128:] and pc.stats["mm_snapshots"] == s_mm0 and g7 in ad._mm_failed
+    assert g7 != g_dead and ad._alias[2] == g_dead  # (the dead request's slot is reserved)
+    d0 = ad.mm_stats["dead_rows"]
+    _decode(ad, kv, [0, 0, STOP, STOP], [-1, -1, len(a4), len(a7)], [[], [], row_a4, row_a7], read=True)
+    assert ad.mm_stats["dead_rows"] == d0 + 1  # (the dead row only; a7 decodes as an ordinary row)
+    ad.release_request(2)
+    assert not ad._dead_g
+    ad.release_request(3)
+    # the same failure on an intermediate chunk [256, 384): dropped (its head is discarded), so the request's next chunk
+    # arrives as a new request at 384 -- it fails again while the image is in no cache (stop token, nothing written),
+    # and runs from 0 (its image restaged) once the feature cache holds it
+    a5 = img[:256] + _prompt(256, 78)
+    for slot, cached in ((3, False), (2, True)):
+        row_a5 = _blocks(0, 300)[:4] + _blocks(slot, len(a5))[4:]
+        n_io = len(backend.state_io)
+        ad.prefill_forward(_history([a5[:384]]), page_table=_table([row_a5[:6]], 1), kv_cache=kv, prompt_lens=[384],
+                           start_pos=[256], empty_slots=[slot], sampling_params=None, next_token_ids=[a5[384]],
+                           **stripped(lo, n_img, "img-r"))  # fmt: skip
+        assert len(backend.state_io) == n_io and set(row_a5[4:6]) <= ad._unwritten
+        assert ad._alias[slot] not in gen.live_slots(kv) and ad._alias[slot] not in ad._mm_failed
+        if cached:  # (the image reaches the feature cache, e.g. through another request)
+            ad._mm_features(MMItem("image", torch.full((128, 4), 8.0), torch.tensor([[1, 8, 16]]), lo, n_img), "img-r")
+        ids, _ = ad.prefill_forward(_history([a5]), page_table=_table([row_a5], 1), kv_cache=kv, prompt_lens=[len(a5)],
+                                    start_pos=[384], empty_slots=[slot], sampling_params=_greedy(1),
+                                    next_token_ids=[-1], **stripped(lo, n_img, "img-r"))  # fmt: skip
+        g5 = ad._alias[slot]
+        if cached:
+            assert backend.state_io[n_io][1] == 0 and kv.state[g5] == _ledger(a5, lo, lo + n_img)
+            assert int(ids[0, 0]) == (a5[-1] + 1) % VOCAB and not set(row_a5) & ad._unwritten
+        else:
+            assert int(ids[0, 0]) == STOP and len(backend.state_io) == n_io and set(row_a5[4:8]) <= ad._unwritten
+        ad.release_request(slot)
+    # a text document's snapshot at 128 (the token-id key) serves an image question about it: the image starts at 136
     doc = _prompt(128, 5)
-    t1, t2 = doc + _prompt(40, 50), doc + _prompt(30, 20)
+    t1 = doc + _prompt(40, 50)
     row1 = _blocks(1, len(t1))
-    steps(t1, 1, [128, len(t1)], row1, **none)
-    assert pc.stats["snapshots"] == 1 and [e.n_tokens for e in pc.store.entries.values()] == [128]
+    steps(ad, t1, 1, [128, len(t1)], row1, **none)
     e128 = pc.store.entries[pc.store.key(t1, 128)]
     ad.release_request(1)
+    t2 = doc + _prompt(30, 20)  # a text request on the multimodal class attaches as on the text class
     assert ad.confirm_prefix_cache_hit(t2, [], 128) == 128
-    out = ad.prefill_forward(_history([t2]), page_table=_table([row1[:2] + _blocks(2, len(t2))[2:]], 1), kv_cache=kv,
-                             prompt_lens=[len(t2)], start_pos=[128], empty_slots=[2], sampling_params=_greedy(1),
-                             **none)  # fmt: skip
-    g2 = ad._alias[2]
-    assert backend.state_io[-1] == (g2, 128, e128.device_entry, None) and kv.state[g2] == t2
-    assert int(out[0][0, 0]) == (t2[-1] + 1) % VOCAB and pc.stats["attaches"] == 1
-    # an image request behind the same document: its first 128 tokens match the text snapshot, but the hit is refused
+    ad.prefill_forward(_history([t2]), page_table=_table([row1[:2] + _blocks(3, len(t2))[2:]], 1), kv_cache=kv,
+                       prompt_lens=[len(t2)], start_pos=[128], empty_slots=[3], sampling_params=_greedy(1), **none)  # fmt: skip
+    assert backend.state_io[-1] == (ad._alias[3], 128, e128.device_entry, None) and kv.state[ad._alias[3]] == t2
+    ad.release_request(3)
     i2 = doc + _mm_prompt(64, 8, 40, 7)  # the image at [136, 168) (positions below 256: exact in the mock's bf16 rows)
-    assert ad.confirm_prefix_cache_hit(i2, [("img-b", 136, 32, "image")], 128) == 0
-    # ... and admitted at 128 all the same (in plugin slot 3): re-run from 0, the image staged, no attach, no snapshot
+    att0 = pc.stats["mm_attaches"]
+    assert ad.confirm_prefix_cache_hit(i2, [("img-b", 136, 32, "image")], 128) == 128
     n0 = len(backend.state_io)
-    ids, _ = ad.prefill_forward(_history([i2]), page_table=_table([row1[:2] + _blocks(3, len(i2))[2:]], 1),
-                                kv_cache=kv, prompt_lens=[len(i2)], start_pos=[128], empty_slots=[3],
+    ids, _ = ad.prefill_forward(_history([i2]), page_table=_table([row1[:2] + _blocks(2, len(i2))[2:]], 1),
+                                kv_cache=kv, prompt_lens=[len(i2)], start_pos=[128], empty_slots=[2],
                                 sampling_params=_greedy(1), **_items(136, 32, ident="img-b", fill=1.0))  # fmt: skip
-    g3 = ad._alias[3]
-    assert [io[1:] for io in backend.state_io[n0:]] == [(0, None, None), (128, None, None)]
-    assert kv.state[g3] == _ledger(i2, 136, 168) and int(ids[0, 0]) == (i2[-1] + 1) % VOCAB
-    assert encoded == [[32], [32]] and ad.mm_stats["restarts"] == 1
-    assert pc.stats["attaches"] == 1 and pc.stats["snapshots"] == 1 and pc.stats["mm_excluded"] == 2
+    g = ad._alias[2]
+    assert backend.state_io[n0:] == [(g, 128, e128.device_entry, None)] and kv.state[g] == _ledger(i2, 136, 168)
+    assert int(ids[0, 0]) == (i2[-1] + 1) % VOCAB and encoded[-1] == [32] and pc.stats["mm_attaches"] == att0 + 1
+    ad.release_request(2)
+    # a failed image request at the text document's hit whose snapshot is gone: no image lies below its start, so it
+    # runs from 0 as text (the same KV for the document's shared blocks)
+    pc.store.evict(pc.store.key(t1, 128))
+    kw8 = dict(pixel_values=[[None]], image_grid_thw=[[None]], pixel_values_videos=[[torch.zeros(128, 4)]],
+               video_grid_thw=[[None]], mm_placeholder_offsets=[[136]],
+               mm_placeholder_lengths=[[32]], mm_identifiers=[["vid-2"]])  # fmt: skip
+    n0 = len(backend.state_io)
+    ids, _ = ad.prefill_forward(_history([i2]), page_table=_table([row1[:2] + _blocks(2, len(i2))[2:]], 1),
+                                kv_cache=kv, prompt_lens=[len(i2)], start_pos=[128], empty_slots=[2],
+                                sampling_params=_greedy(1), **kw8)  # fmt: skip
+    assert int(ids[0, 0]) == STOP and [io[1:3] for io in backend.state_io[n0:]] == [(0, None), (128, None)]
+    assert kv.state[ad._alias[2]] == i2  # (as text: raw image ids)
+    ad.release_request(2)
+    # an image request without item keys (no identifiers from the plugin): neither snapshots nor attaches; admitted at
+    # 256 all the same, it re-runs from 0 with its image staged
+    n0, x0, r0, n_entries = (
+        len(backend.state_io),
+        pc.stats["mm_excluded"],
+        ad.mm_stats["restarts"],
+        len(pc.store.entries),
+    )
+    steps(ad, img, 2, [128, 256, 300], _blocks(2, 300), **_items(lo, n_img, fill=5.0))
+    assert [io[3] for io in backend.state_io[n0:]] == [None] * 3 and pc.stats["mm_excluded"] == x0 + 2
+    assert len(pc.store.entries) == n_entries and kv.state[ad._alias[2]] == _ledger(img, lo, lo + n_img)
+    ad.release_request(2)
+    n0 = len(backend.state_io)
+    ad.prefill_forward(_history([img]), page_table=_table([_blocks(3, 300)], 1), kv_cache=kv, prompt_lens=[300],
+                       start_pos=[256], empty_slots=[3], sampling_params=_greedy(1), **_items(lo, n_img, fill=5.0))  # fmt: skip
+    assert [io[1:3] for io in backend.state_io[n0:]] == [(0, None), (128, None), (256, None)]
+    assert ad.mm_stats["restarts"] == r0 + 1 and kv.state[ad._alias[3]] == _ledger(img, lo, lo + n_img)
+    ad.release_request(3)
+    bad_rows = dict(mm_placeholder_offsets=[[1, 9]], mm_placeholder_lengths=[[4, 4]], mm_identifiers=[["x"]])
+    assert ad._mm_keys(bad_rows, 0) is None and ad._mm_keys(none, 0) == ()
+    assert ad._mm_keys(_items(lo, n_img, ident="img-a"), 0) == ia
+    # GLM53_STACK_PREFIX_EXACT without the cut: a text prompt's last chunk is split at its last 128 boundary and
+    # snapshotted there, as on the text class (the 1M profile's warm turns attach at that snapshot); an image prompt's
+    # is not split (the head-less inner call carries no image input)
+    pc.exact, pc.exact_min = True, 64
+    s0 = pc.stats["exact_splits"]
+    t3 = _prompt(200, 33)
+    steps(ad, t3, 2, [200], _blocks(0, 200), **none)
+    assert (
+        pc.stats["exact_splits"] == s0 + 1
+        and pc.store.key(t3, 128) in pc.store.entries
+        and kv.state[ad._alias[2]] == t3
+    )
+    i3, s_mm0 = _mm_prompt(200, 20, 52, 11), pc.stats["mm_snapshots"]
+    steps(ad, i3, 3, [200], _blocks(3, 200), **_items(20, 32, ident="img-c", fill=2.0))
+    assert pc.stats["exact_splits"] == s0 + 1 and kv.state[ad._alias[3]] == _ledger(i3, 20, 52)
+    assert (
+        pc.stats["mm_snapshots"] == s_mm0
+        and mm_key(pc.store.key(i3, 128), (("img-c", 20, 32),), 128) not in pc.store.entries
+    )
+    ad.release_request(2)
+    ad.release_request(3)
+    # vLLM registers a held tail's full blocks as computed before any call writes them: C's snapshot at 256, then H (the
+    # same prompt) holds [128, 200), its block [128, 192) unwritten; B's hit at 256 shares that block (vLLM keeps the
+    # first registered copy) -- B is prefilled from 0 instead of attaching over it; H's next chunk resumes as before
+    hp = _mm_prompt(300, 20, 52, 81)
+    kwh = _items(20, 32, ident="img-h", fill=7.0)
+    row_c = _blocks(0, 300)
+    steps(ad, hp, 0, [128, 256, 300], row_c, **kwh)
+    ad.release_request(0)
+    row_h, u0 = _blocks(2, 300), set(ad._unwritten)
+    ad.prefill_forward(_history([hp[:200]]), page_table=_table([row_h[:4]], 1), kv_cache=kv, prompt_lens=[200],
+                       start_pos=[0], empty_slots=[2], sampling_params=None, next_token_ids=[hp[200]], **kwh)  # fmt: skip
+    gh = ad._alias[2]
+    assert ad._held == {gh: 200} and ad._unwritten - u0 == {row_h[2]}
+    hb = hp + _prompt(30, 83)
+    row_b = row_c[:2] + [row_h[2]] + row_c[3:4] + _blocks(3, len(hb))[4:]
+    assert ad.confirm_prefix_cache_hit(hb, [("img-h", 20, 32, "image")], 256) == 256
+    n0, u0 = len(backend.state_io), pc.stats.get("unwritten_refused", 0)
+    ad.prefill_forward(_history([hb]), page_table=_table([row_b], 1), kv_cache=kv, prompt_lens=[len(hb)],
+                       start_pos=[256], empty_slots=[3], sampling_params=_greedy(1), **stripped(20, 32, "img-h"))  # fmt: skip
+    assert backend.state_io[n0][1:3] == (0, None) and pc.stats["unwritten_refused"] == u0 + 1
+    assert kv.state[ad._alias[3]] == _ledger(hb, 20, 52) and row_h[2] not in ad._unwritten  # (B wrote it)
+    ad.prefill_forward(_history([hp]), page_table=_table([row_h], 1), kv_cache=kv, prompt_lens=[300], start_pos=[200],
+                       empty_slots=[2], sampling_params=_greedy(1), **kwh)  # fmt: skip
+    assert kv.state[gh] == _ledger(hp, 20, 52) and not set(row_h[:4]) & ad._unwritten
+    # a failed image request (an inconsistent item) runs as text from 0: its blocks hold text KV under vLLM's image
+    # hashes, so they join the unwritten set
+    vid = _mm_prompt(256, 20, 52, 85)
+    row_v = _blocks(1, 256)
+    ids, _ = ad.prefill_forward(_history([vid]), page_table=_table([row_v], 1), kv_cache=kv, prompt_lens=[256],
+                                start_pos=[0], empty_slots=[1], sampling_params=_greedy(1),
+                                pixel_values_videos=[[torch.zeros(256, 4)]], video_grid_thw=[[None]])  # fmt: skip
+    assert int(ids[0, 0]) == STOP and set(row_v[:4]) <= ad._unwritten
+    # with GLM53_STACK_PREFIX_CUT: an image prompt's intermediate chunk is held on the grid and snapshots its end (128)
+    # under its image key, no cut; its final chunk takes the in-pass cut at 256; the next turn attaches the cut
+    monkeypatch.setattr(gvs, "PREFIX_CUT", True)
+    ad, backend, gen, kv, encoded = _mm_adapter(backend=_MockMMPrefixCutBackend(B))
+    pc = ad.prefix
+    assert pc.cut
+    pc.exact, pc.exact_min = True, 32
+    i4 = _mm_prompt(300, 20, 52, 13)
+    i4k = (("img-d", 20, 32),)
+    kw = _items(20, 32, ident="img-d", fill=3.0)
+    ad.prefill_forward(_history([i4[:200]]), page_table=_table([_blocks(0, 200)], 1), kv_cache=kv, prompt_lens=[200],
+                       start_pos=[0], empty_slots=[0], sampling_params=None, next_token_ids=[i4[200]], **kw)  # fmt: skip
+    g = ad._alias[0]
+    k4 = mm_key(pc.store.key(i4, 128), i4k, 128)
+    assert pc.stats["exact_splits"] == 0 and not backend.cuts and kv.state[g] == _ledger(i4[:128], 20, 52)
+    assert set(pc.store.entries) == {k4} and ad._held == {g: 200}
+    ad.prefill_forward(_history([i4]), page_table=_table([_blocks(0, 300)], 1), kv_cache=kv, prompt_lens=[300],
+                       start_pos=[200], empty_slots=[0], sampling_params=_greedy(1), next_token_ids=[-1], **kw)  # fmt: skip
+    k256 = mm_key(pc.store.key(i4, 256), i4k, 256)
+    e256 = pc.store.entries[k256]
+    assert backend.cuts == [(g, 128, 128, 256, e256.device_entry)]  # (the piece [128, 256) carries the cut)
+    assert kv.state[B + e256.device_entry] == _ledger(i4, 20, 52)[:256]
+    assert kv.state[g] == _ledger(i4, 20, 52) and pc.stats["exact_cuts"] == 1
+    ad.release_request(0)
+    i5 = i4 + _prompt(30, 40)
+    assert ad.confirm_prefix_cache_hit(i5, [("img-d", 20, 32, "image")], 256) == 256
+    ad.prefill_forward(_history([i5]), page_table=_table([_blocks(0, 300)[:4] + _blocks(1, len(i5))[4:]], 1),
+                       kv_cache=kv, prompt_lens=[len(i5)], start_pos=[256], empty_slots=[1], sampling_params=_greedy(1),
+                       next_token_ids=[-1], **stripped(20, 32, "img-d"))  # fmt: skip
+    assert backend.state_io[-1][:3] == (ad._alias[1], 256, e256.device_entry) and kv.state[ad._alias[1]] == _ledger(
+        i5, 20, 52
+    )
+    assert encoded == [[32]] and pc.stats["mm_attaches"] == 1
+    ad.release_request(1)
+    # a hit that cannot attach and whose stripped image is in no cache, with the cut at 256 planned: the request fails,
+    # the cut is never written and its device entry is returned
+    i4q = i4[:256] + _prompt(44, 43)
+    free0, c0, n_io = len(pc.store.free_device), len(backend.cuts), len(backend.state_io)
+    ids, _ = ad.prefill_forward(_history([i4q]), page_table=_table([_blocks(2, 300)], 1), kv_cache=kv, prompt_lens=[300],
+                                start_pos=[128], empty_slots=[2], sampling_params=_greedy(1), next_token_ids=[-1],
+                                **stripped(20, 32, "img-q"))  # fmt: skip
+    assert int(ids[0, 0]) == STOP and len(backend.cuts) == c0 and len(pc.store.free_device) == free0 and not pc._pending
+    assert len(backend.state_io) == n_io  # (the failed hit did not run)
+    ad.release_request(2)
+    # an image request admitted at the hit with an intermediate chunk: attaches 256 and holds its tail at 384 (the
+    # snapshot there under its image key)
+    i6 = i4[:256] + _prompt(250, 41)
+    row6 = _blocks(0, 300)[:4] + _blocks(1, len(i6))[4:]
+    assert ad.confirm_prefix_cache_hit(i6, [("img-d", 20, 32, "image")], 256) == 256
+    n0 = len(backend.state_io)
+    ad.prefill_forward(_history([i6[:400]]), page_table=_table([row6[:7]], 1), kv_cache=kv, prompt_lens=[400],
+                       start_pos=[256], empty_slots=[1], sampling_params=None, next_token_ids=[i6[400]],
+                       **stripped(20, 32, "img-d"))  # fmt: skip
+    g6 = ad._alias[1]
+    e384 = pc.store.entries[mm_key(pc.store.key(i6, 384), i4k, 384)]
+    assert backend.state_io[n0] == (g6, 256, e256.device_entry, e384.device_entry) and ad._held == {g6: 400}
+    assert kv.state[g6] == _ledger(i6[:384], 20, 52)
+    # its next intermediate chunk [400, 430) has no grid position past 384: idle, beside a new image prompt whose
+    # snapshot at 256 is keyed by ITS item (the idle call's remapped rows)
+    i7 = _mm_prompt(256, 30, 62, 17)
+    kwf = _items(30, 32, ident="img-f", fill=6.0)
+    kw2 = dict(pixel_values=[[None], kwf["pixel_values"][0]], image_grid_thw=[[None], kwf["image_grid_thw"][0]],
+               mm_placeholder_offsets=[[20], [30]], mm_placeholder_lengths=[[32], [32]],
+               mm_identifiers=[["img-d"], ["img-f"]])  # fmt: skip
+    out = ad.prefill_forward(_history([i6[:430], i7]), page_table=_table([row6[:7], _blocks(2, 256)], 2), kv_cache=kv,
+                             prompt_lens=[430, 256], start_pos=[400, 0], empty_slots=[1, 2], sampling_params=None,
+                             next_token_ids=[i6[430], -1], **kw2)  # fmt: skip
+    assert ad._held[g6] == 430 and kv.state[g6] == _ledger(i6[:384], 20, 52) and float(out[0].abs().sum()) == 0.0
+    kf = mm_key(pc.store.key(i7, 256), (("img-f", 30, 32),), 256)
+    assert kf in pc.store.entries and kv.state[ad._alias[2]] == _ledger(i7, 30, 62)
+    ad.release_request(2)
+    # a new request at the hit whose first chunk [256, 290) has no aligned position past 256 waits whole (idle, not
+    # admitted); its next chunk -- arriving in another plugin slot (the plugin's slots move) -- starts off the grid and
+    # resumes at its longest snapshot (256: found by its tokens and image), held by the call, and holds its tail at 384
+    i9 = i4[:256] + _prompt(200, 61)
+    row9 = _blocks(0, 300)[:4] + _blocks(3, len(i9))[4:]
+    out = ad.prefill_forward(_history([i9[:290]]), page_table=_table([row9[:5]], 1), kv_cache=kv, prompt_lens=[290],
+                             start_pos=[256], empty_slots=[3], sampling_params=None, next_token_ids=[i9[290]],
+                             **stripped(20, 32, "img-d"))  # fmt: skip
+    assert float(out.abs().sum()) == 0.0 and ad.mm_stats["idle"] >= 1 and ad._alias[3] not in gen.live_slots(kv)
+    assert pc.resume_point(torch.tensor(i9), 290, i4k) == 256 and pc.resume_point(torch.tensor(i9), 290, ()) == 0
+    n0, held_seen = len(backend.state_io), []
+    hold = pc.holding
+    pc.holding = lambda rows: held_seen.append(dict(rows)) or hold(rows)
+    ad.prefill_forward(_history([i9[:400]]), page_table=_table([row9[:7]], 1), kv_cache=kv, prompt_lens=[400],
+                       start_pos=[290], empty_slots=[2], sampling_params=None, next_token_ids=[i9[400]],
+                       **stripped(20, 32, "img-d"))  # fmt: skip
+    pc.holding = hold
+    g9 = ad._alias[2]
+    assert [{p: r[0] for p, r in h.items()} for h in held_seen] == [{2: 256}] and ad._resume_at == {2: (290, 256)}
+    assert backend.state_io[n0][:3] == (g9, 256, e256.device_entry) and ad._held == {g6: 430, g9: 400}
+    assert kv.state[g9] == _ledger(i9[:384], 20, 52)
+    ad.release_request(2)
+    # an idle call (A waits again) beside a new image hit that cannot attach (its entry evicted): the inner call of the
+    # idle split gets the kept row's image lists, so the row runs from 0 with its stripped image from the feature cache
+    i10 = i7 + _prompt(40, 66)
+    pc.store.evict(kf)
+    kw3 = dict(pixel_values=[[None], [None]], image_grid_thw=[[None], [None]], mm_placeholder_offsets=[[20], [30]],
+               mm_placeholder_lengths=[[32], [32]], mm_identifiers=[["img-d"], ["img-f"]])  # fmt: skip
+    r0 = ad.mm_stats["restarts"]
+    ad.prefill_forward(_history([i6[:440], i10]), page_table=_table([row6[:7], _blocks(2, len(i10))], 2), kv_cache=kv,
+                       prompt_lens=[440, len(i10)], start_pos=[430, 256], empty_slots=[1, 2], sampling_params=None,
+                       next_token_ids=[i6[440], -1], **kw3)  # fmt: skip
+    assert ad._held[g6] == 440 and ad.mm_stats["restarts"] == r0 + 1
+    assert kv.state[ad._alias[2]] == _ledger(i10, 30, 62)
+    # a waited request whose hit entry (256) is evicted during the wait resumes at its longest snapshot below (128)
+    i11 = i4[:256] + _prompt(120, 71)
+    row11 = _blocks(0, 300)[:4] + _blocks(3, len(i11))[4:]
+    ad.prefill_forward(_history([i11[:300]]), page_table=_table([row11[:5]], 1), kv_cache=kv, prompt_lens=[300],
+                       start_pos=[256], empty_slots=[3], sampling_params=None, next_token_ids=[i11[300]],
+                       **stripped(20, 32, "img-d"))  # fmt: skip
+    pc.store.evict(k256)
+    assert pc.resume_point(torch.tensor(i11), 300, i4k) == 128 and k4 in pc.store.entries
+    n0, held_seen = len(backend.state_io), []
+    pc.holding = lambda rows: held_seen.append(dict(rows)) or hold(rows)
+    ad.prefill_forward(_history([i11]), page_table=_table([row11], 1), kv_cache=kv, prompt_lens=[len(i11)],
+                       start_pos=[300], empty_slots=[0], sampling_params=_greedy(1), next_token_ids=[-1],
+                       **stripped(20, 32, "img-d"))  # fmt: skip
+    pc.holding = hold
+    g11 = ad._alias[0]
+    assert [{p: r[0] for p, r in h.items()} for h in held_seen] == [{0: 128}]
+    assert backend.state_io[n0][:3] == (g11, 128, pc.store.entries[k4].device_entry)
+    assert kv.state[g11] == _ledger(i11, 20, 52)
+    # the decode guard is only for dropped requests: a decode row of an inactive slot no drop recorded still raises
+    assert not ad._dead_g and ad._alias[3] not in gen.live_slots(kv)
+    with expect_error(ValueError, "slot"):
+        _decode(ad, kv, [0, 0, 0, 1], [-1, -1, -1, 70], [[], [], [], _blocks(3, 128)], read=True)
 
 
 # the HF reference prompt of demo/sample_prompts/shapes_hello.png + the question (doc/vision/multimodal.md: 286 tokens,
@@ -2552,10 +3508,23 @@ def test_device_tower_l1_plan_fits_beside_the_stack():
         MP.tower_mm_plan(12, 10, 9, 128, 640, in0=4096, in1=2048, out=4096, bias=0, budget=budget)
 
 
-def test_mm_encoder_selection():
+def test_mm_encoder_selection(monkeypatch):
     """GLM53_STACK_MM_ENCODER: device (the default with a backend) registers the tower's build + warm-up as the
     backend's pre-capture hook and refuses a call before it ran; hf_cpu is the default without one; none disables
-    image input; another value is refused. The device encoder's tower kwargs follow the GLM53_STACK_MM_TOWER_* knobs."""
+    image input; another value is refused; the host encoder runs a video as one (1, h, w) window per 2-frame group
+    (HF get_video_features). The device encoder's tower kwargs follow the GLM53_STACK_MM_TOWER_* knobs
+    (TRACE: its replays, on by default). The multimodal class captures the device encoder's traces after every traced
+    warm-up call (never after an untraced one) and releases them at teardown. The encoder (a child with a stub ttnn):
+    a call replays only while the mesh holds no more memory per bank and no smaller largest free block than after the
+    capture, else eager; the capture runs again only when the memory changed, is skipped without trace room, and a
+    failed one is released (eager) -- except one left open, which is raised; TowerTraces.capture ends and releases a
+    capture whose forward or end fails."""
+    host, grids = gvs.HostVisionEncoder(Path("/nonexistent")), []
+    host.model = lambda pv, grid_thw: grids.append(grid_thw.tolist()) or SimpleNamespace(
+        pooler_output=torch.zeros(int(pv.shape[0]) // 4, 4)
+    )
+    out = host([MMItem("video", torch.zeros(256, 4), torch.tensor([[2, 8, 16]]))])
+    assert grids == [[[1, 8, 16], [1, 8, 16]]] and tuple(out[0].shape) == (64, 4)
     backend = SimpleNamespace(mesh=object(), pre_capture_hooks=[])
     enc = gvs.make_mm_encoder(Path("/nonexistent"), env={}, backend=backend)
     assert isinstance(enc, gvs.DeviceVisionEncoder) and backend.pre_capture_hooks == [enc.attach]
@@ -2573,13 +3542,55 @@ def test_mm_encoder_selection():
         gvs.make_mm_encoder(Path("/nonexistent"), env={"GLM53_STACK_MM_ENCODER": "device"})
     with expect_error(ValueError, "device \\| hf_cpu \\| none"):
         gvs.make_mm_encoder(Path("/nonexistent"), env={"GLM53_STACK_MM_ENCODER": "gpu"}, backend=backend)
+    no_trace = gvs.make_mm_encoder(Path("/nonexistent"), env={"GLM53_STACK_MM_TOWER_TRACE": "0"}, backend=backend)
+    assert enc.trace and not no_trace.trace and enc.mem0 is None
+    calls = []
+    monkeypatch.setattr(gvs.DeviceVisionEncoder, "capture", lambda self: calls.append(("capture", self)))
+    monkeypatch.setattr(gvs.DeviceVisionEncoder, "release_traces", lambda self: calls.append(("release", self)))
+    dev = object.__new__(gvs.DeviceVisionEncoder)
+    ad, _, _, kv, _ = _mm_adapter(warm_encoder=dev)  # (its warm-up: prefill then decode, both traced)
+    assert calls == [("capture", dev)] * 2
+    ad.mm_encoder = dev
+    ad.warmup_model_prefill(kv_cache=kv, enable_trace=False)
+    ad.warmup_model_decode(kv_cache=kv, enable_trace=False, max_batch_size=B)
+    assert len(calls) == 2
+    ad.warmup_model_decode(kv_cache=kv, enable_trace=True, max_batch_size=B)
+    ad.release_persistent_capture()
+    assert calls[2:] == [("capture", dev), ("release", dev)]
+    monkeypatch.undo()
+    _stub_child_fn(_vision_encoder_child, "VISION_ENCODER_OK")
     assert "ttnn" not in sys.modules
 
 
 # ------------------------------------------------------------------------------------------ Stage 17 M0: the spec loop
 # Glm53Generator.generate_batch(spec_k=K) over a CPU stand-in of the backend's speculative step (tt/spec_mtp.py SpecMTP's
 # host contract: set_page_table / enter / step / read / leave + StackBackend.arm_mtp_prefill / disarm_mtp_prefill).
-class _MockSpec:
+class _VerifyHeadMask:
+    """the verify head's own vocab mask on a spec mock (tt/spec_mtp.py SpecMTP.set_token_mask / clear_token_mask,
+    GLM53_SPEC_DEVICE_MASK; built only where token_masks is True): verify row r (user u's column j = u (K + 1) + j)
+    takes the model's pick when its mask allows it, else the lowest id the mask allows (the device top-K's tie break
+    over the mock's equal logits)"""
+
+    token_masks = False
+
+    def set_token_mask(self, rows) -> None:
+        assert self.token_masks, "set_token_mask on a verify head built without the vocab mask"
+        self.vmask = {int(r): torch.as_tensor(w).clone() for r, w in rows.items()}
+        self.__dict__.setdefault("vmask_calls", []).append(("set", sorted(self.vmask)))
+
+    def clear_token_mask(self) -> None:
+        self.vmask = {}
+        self.__dict__.setdefault("vmask_calls", []).append(("clear",))
+
+    def _vpick(self, row: int, nxt: int) -> int:
+        w = getattr(self, "vmask", {}).get(int(row))
+        if w is None:
+            return nxt
+        allowed = [t for t in range(VOCAB) if (int(w[t // 32]) >> (t % 32)) & 1]
+        return nxt if nxt in allowed else allowed[0]
+
+
+class _MockSpec(_VerifyHeadMask):
     """The speculative step of the lone user in slot 0 on the mock: the bootstrap drafts K tokens after the next input;
     a step "verifies" [bonus, d1..dK] with the mock model (a_j = (row j + 1) % V, kernels/spec/spec_ctl.cpp ACCEPT: n =
     the longest prefix with a_(j-1) == d_j), the slot's state ledger takes the committed rows b, d1..dn, the bonus a_n
@@ -2618,7 +3629,7 @@ class _MockSpec:
         pt = getattr(getattr(io, "page_table", None), "t", None)
         if pt is not None and pt.dim() == 2 and int(pt.shape[1]) > (c + 2 * self.K) // BLOCK_SIZE:
             assert int(pt[0, (c + 2 * self.K) // BLOCK_SIZE]) != 0, f"step at {c}: position {c + 2 * self.K} unmapped"
-        a = [(r + 1) % VOCAB for r in rows]
+        a = [self._vpick(j, (r + 1) % VOCAB) for j, r in enumerate(rows)]
         n = 0
         for j in range(1, self.K + 1):
             if a[j - 1] != rows[j]:
@@ -2675,11 +3686,15 @@ class _MockSpecBackend(_MockStackBackend):
         a, self.armed = self.armed, None
         return int(a["rows"]) if a else 0
 
+    def mtp_armed_ids(self, slot):  # (StackBackend.mtp_armed_ids: the armed fill's ids, mutable)
+        a = self.armed
+        return a["ids"] if a is not None and a["slot"] == int(slot) else None
+
     def prefill_chunk(self, tokens, *, kv_cache, slot, chunk_start, n_valid, logits_rows, sample=None, io=None, **sio):
         out = super().prefill_chunk(tokens, kv_cache=kv_cache, slot=slot, chunk_start=chunk_start, n_valid=n_valid,
                                     logits_rows=logits_rows, sample=sample, io=io, **sio)  # fmt: skip
         a = self.armed
-        if a is not None and a["slot"] == slot:  # (StackBackend._mtp_prefill_chunk)
+        if a is not None and a["slot"] == slot:  # (StackBackend._mtp_prefill_chunk: the ids as the replay reads them)
             p0, n = mtp_prefill_span(chunk_start, n_valid, int(a["ids"].numel()))
             if n:
                 self.mtp_spans.append((p0, n, a["ids"][p0 + 1 : p0 + 1 + n].tolist()))
@@ -2927,19 +3942,19 @@ def test_generate_batch_explicit_slots_pick_the_first_step_that_holds_them():
 
 def test_spec_admit_keeps_speculation_on_attach_with_mtp_snapshots():
     """GLM53_SPEC_SNAPSHOT_MTP (F20): a prefix attach keeps the request speculable when the backend's snapshots carry the
-    MTP layer's state (StackBackend.snapshot_has_mtp); without it the attach declines (the MTP history is missing); an
-    image request always declines; a fresh start clears an earlier verdict"""
+    MTP layer's state (StackBackend.snapshot_has_mtp); without it the attach declines (the MTP history is missing); a
+    failed image request always declines; a fresh start clears an earlier verdict"""
     import types
 
-    def admit(has_mtp, no_spec, starts, attach, vision):
+    def admit(has_mtp, no_spec, starts, attach, failed):
         obj = types.SimpleNamespace(gen=types.SimpleNamespace(backend=types.SimpleNamespace(
             snapshot_has_mtp=lambda: has_mtp)), _no_spec=set(no_spec))  # fmt: skip
-        gvs.GLM53StackForCausalLM._spec_admit(obj, [0, 4, 8], starts, attach, vision)
+        gvs.GLM53StackForCausalLM._spec_admit(obj, [0, 4, 8], starts, attach, failed)
         return obj._no_spec
 
     assert admit(False, set(), [0, 32768, 0], {1: 3}, ()) == {4}  # attach without MTP state: declines
     assert admit(True, {4}, [0, 32768, 0], {1: 3}, ()) == set()  # attach with MTP state: speculable (verdict cleared)
-    assert admit(True, set(), [0, 0, 0], {}, (2,)) == {8}  # image rows: never
+    assert admit(True, set(), [0, 0, 0], {}, (2,)) == {8}  # a failed image request: never
     assert admit(True, {0}, [0, 0, 0], {}, ()) == set()  # a fresh start clears it
     assert admit(False, {0}, [128, 0, 0], {}, ()) == {0}  # a continuation keeps it
 
@@ -3047,7 +4062,7 @@ def test_spec_refusals():
     with expect_error(ValueError, "greedy sampling"):
         gen.generate_batch([_prompt(10, 1)], 4, spec_k=3, sampling=[SamplingParams(temperature=1.0, seed=1)])
     img_pos = torch.arange(2, 6)
-    with expect_error(ValueError, "a text prompt"):  # (the MTP-cache prefill embeds the placeholder ids)
+    with expect_error(ValueError, "a text prompt"):  # (spec_k on generate_batch: text prompts only)
         gen.generate_batch([_mm_prompt(10, 2, 6, 1)], 4, spec_k=3, mm=[(img_pos, _img_rows(img_pos))])
     plain_gen = Glm53Generator(
         _MockStackBackend(B), tokenizer=SimpleNamespace(stop_token_ids=()), max_batch=B, max_seq_len=SEQ
@@ -3058,7 +4073,7 @@ def test_spec_refusals():
 
 
 # ------------------------------------------------------------------- GLM53_SPEC_MULTI: the multi-user step (batch 2)
-class _MockSpecMulti:
+class _MockSpecMulti(_VerifyHeadMask):
     """tt/spec_mtp.py SpecMTP with groups = G (the fixed-G step, doc/perf/mtp_multi_user_design.md section 6) on the
     mock: user u lives in slot u (K + 1) (its group base); the bootstrap / step / leave of _MockSpec per group (spec_ctl
     SPEC_GROUPS: c_u from the base row's position, the bonus to the base token row, one record per user, group order),
@@ -3105,7 +4120,7 @@ class _MockSpecMulti:
             c = prev["c"] + prev["n"] + 1
             rows = [int(io.tokens.t[s])] + self._drafts[s]
             assert len(st) == c, f"user {u}: verify at {c}, its state holds {len(st)} tokens"
-            a = [(r + 1) % VOCAB for r in rows]
+            a = [self._vpick(u * (self.K + 1) + j, (r + 1) % VOCAB) for j, r in enumerate(rows)]
             n = 0
             for j in range(1, self.K + 1):
                 if a[j - 1] != rows[j]:
@@ -3361,12 +4376,31 @@ def test_spec_multi_refusals_and_room(monkeypatch):
     # allocate_kv_cache builds the step (backend.spec None) -> the capability of the step the backend WILL build
     # (spec_build_caps = spec_step_caps, SpecMTP's own flags); once the cache built it, the built step's flags
     env = {"GLM53_SPEC_MULTI": "1", "GLM53_SPEC_MULTI_USERS": "2", "GLM53_SPEC_SAMPLED": "1", "GLM53_SPEC_PARTIAL": "1"}
-    assert spec_step_caps(1, "mtp", True, 10, env) == dict(groups=2, samples=True, partial=True)
-    assert spec_step_caps(0, "mtp", True, 10, env) == dict(groups=0, samples=False, partial=False)  # (no step)
+    assert spec_step_caps(1, "mtp", True, 10, env) == dict(groups=2, samples=True, partial=True, token_masks=False)
+    # (no step)
+    assert spec_step_caps(0, "mtp", True, 10, env) == dict(groups=0, samples=False, partial=False, token_masks=False)
     assert not any(spec_step_caps(1, d, s, k, env)["samples"] for d, s, k in (("none", True, 10), ("mtp", False, 10),
                                                                               ("mtp", True, 1)))  # fmt: skip
     assert spec_step_caps(3, "mtp", True, 10, {**env, "GLM53_SPEC_MULTI": "0"}) == dict(groups=0, samples=True,
-                                                                                     partial=False)  # fmt: skip
+                                                                                     partial=False,
+                                                                                     token_masks=False)  # fmt: skip
+    # GLM53_SPEC_DEVICE_MASK: the verify head's own vocab mask -- only a sampled verify over a masked decode head
+    # (GLM53_DEVICE_GRAMMAR's MkHead(mask=True): head_mask)
+    menv = {**env, "GLM53_SPEC_DEVICE_MASK": "1"}
+    assert spec_step_caps(1, "mtp", True, 10, menv, head_mask=True)["token_masks"] is True
+    assert not any(spec_step_caps(1, d, sm, k, e, head_mask=hm)["token_masks"]
+                   for d, sm, k, e, hm in (("mtp", True, 10, menv, False), ("mtp", True, 10, env, True),
+                                           ("mtp", False, 10, menv, True), ("none", True, 10, menv, True),
+                                           ("mtp", True, 10, {**menv, "GLM53_SPEC_SAMPLED": "0"}, True)))  # fmt: skip
+    assert spec_step_caps(0, "mtp", True, 10, menv, head_mask=True)["token_masks"] is False
+    # the verify head's rows of a step's mask: user u (slots[u]) column j = verify row u (K + 1) + j
+    w = torch.arange(2)
+    assert sorted(spec_verify_mask_rows(1, (0, 2), {2: {0: w, 1: w}, 0: {1: w}})) == [1, 2, 3]
+    assert sorted(spec_verify_mask_rows(3, (0,), {0: {0: w, 3: w}})) == [0, 3]
+    with expect_error(ValueError, "not a speculating user's base"):
+        spec_verify_mask_rows(1, (0, 2), {1: {0: w}})
+    with expect_error(ValueError, "outside the verify's columns"):
+        spec_verify_mask_rows(1, (0, 2), {0: {2: w}})
     nb = mb * SEQ // BLOCK_SIZE + mb
     for built_greedy in (False, True):
         be2 = (_MockSpecMultiBackend if built_greedy else _MockSpecMultiSampledBackend)(mb, K, G)
@@ -3516,6 +4550,16 @@ def test_spec_plan_for_the_lone_user():
     assert spec_plan_for(16, 15, T, dict(menv, GLM53_SPEC_STEPS_PER_CALL="2")).effective_k == 7
     assert isinstance(spec_plan_for(4, 15, T, dict(e4, GLM53_STACK_VLLM_SPEC_ASYNC="1")), T["SpecReject"])
     assert spec_plan_for(4, 3, T, dict(env, GLM53_SPEC_STEPS_PER_CALL="1")).accept_modes == ("argmax_ids",)
+    # GLM53_SPEC_DEVICE_MASK (supports_spec_device_mask; needs GLM53_SPEC_SAMPLED and GLM53_DEVICE_GRAMMAR): with M > 1
+    # argmax_ids beside fused_sample (the plugin's token-masked verify: one argmax_ids device step); M 1: argmax_ids
+    mk = dict(e4, GLM53_SPEC_SAMPLED="1", GLM53_DEVICE_GRAMMAR="1", GLM53_SPEC_DEVICE_MASK="1")
+    assert gvs.spec_device_mask_enabled(mk) and not gvs.spec_device_mask_enabled(dict(mk, GLM53_STACK_VLLM_SPEC="0"))
+    assert spec_plan_for(4, 15, T, mk).accept_modes == ("fused_sample", "argmax_ids")
+    assert spec_plan_for(16, 15, T, dict(mk, GLM53_SPEC_MULTI="1")).accept_modes == ("fused_sample", "argmax_ids")
+    assert spec_plan_for(4, 3, T, dict(mk, GLM53_SPEC_STEPS_PER_CALL="1")).accept_modes == ("argmax_ids",)
+    for k in ("GLM53_SPEC_SAMPLED", "GLM53_DEVICE_GRAMMAR", "GLM53_SPEC_DEVICE_MASK"):
+        assert spec_plan_for(4, 15, T, dict(mk, **{k: "0"})).accept_modes == ("fused_sample",), k
+    assert GLM53StackForCausalLM.model_capabilities["supports_spec_device_mask"] is gvs.SPEC_DEVICE_MASK is False
     assert gvs.spec_plugin_k(3, 1) == 3 and gvs.spec_plugin_k(1, 4) == 7
     ids, counts, n = gvs.fused_sample_block([dict(n=1, a=[5, 6, 9]), dict(n=0, a=[7, 1, 1])], 2, 4, 8, -1)
     assert n == 3 and counts.tolist() == [1, 1, 3, 1] and ids[2].tolist() == [5, 6, 7] + [-1] * 5
@@ -3526,10 +4570,10 @@ def test_spec_plan_for_the_lone_user():
         gvs.fused_sample_block([dict(n=1, a=[5, 6]), dict(n=0, a=[7, 1])], 0, 4, 2, -1)
 
 
-def _spec_adapter(K: int = 3, good=lambda step: 3, backend_cls=None):
+def _spec_adapter(K: int = 3, good=lambda step: 3, backend_cls=None, **kw):
     backend = (backend_cls or _MockSpecBackend)(B, K, good)
     gen = Glm53Generator(backend, tokenizer=SimpleNamespace(stop_token_ids=()), max_batch=B, max_seq_len=SEQ)
-    ad = GLM53StackForCausalLM(gen, B, SEQ, spec=True)
+    ad = GLM53StackForCausalLM(gen, B, SEQ, spec=True, **kw)
     kv = ad.allocate_kv_cache((NUM_BLOCKS, 1, BLOCK_SIZE, LATENT_DIM), torch.bfloat16, 45)
     ad.warmup_model_prefill(kv_cache=kv, enable_trace=True, can_sample_on_device=True)
     ad.warmup_model_decode(kv_cache=kv, enable_trace=True, max_batch_size=B, num_blocks=BPS, can_sample_on_device=True)
@@ -3791,6 +4835,7 @@ def test_served_spec_lone_user_flow(monkeypatch):
     assert stream == [(prompt[-1] + 1 + i) % VOCAB for i in range(len(stream))]
     ad.release_request(0)  # released while speculating: abort, no leave
     assert backend.spec.counters.get("aborts") == 1 and getattr(gen._binding(kv), "spec", None) is None
+    _served_masked_lone(monkeypatch)
     _served_chain_lone(monkeypatch)
     _served_chain_lone(monkeypatch, sharded=True)
     assert "ttnn" not in sys.modules
@@ -3897,6 +4942,7 @@ def test_served_spec_multi_user_flow(monkeypatch):
         pb_ += 1
     assert sb == want(pb, sb)
     _served_alt_flow()
+    _served_masked_multi(monkeypatch)
     _served_chain_multi(monkeypatch)
     assert "ttnn" not in sys.modules
 
@@ -4404,12 +5450,65 @@ def test_served_spec_with_the_prefix_cache(monkeypatch):
     assert sc.get("aborts") == 1 and "ttnn" not in sys.modules
 
 
-def test_served_spec_declines_image_requests():
-    """an image request (the multimodal class) never speculates -- the MTP-cache fill embeds token ids, so its image
-    positions would carry the placeholder's embedding, not the feature rows: no MTP fill, no seed, its proposals
-    decline and it decodes plainly; a text request in the same generator slot afterwards speculates"""
+def _mm_backend_child():
+    """(runs in a child with a stub ttnn: ``_stub_child_fn``; imports what it uses) StackBackend.mtp_armed_ids per
+    fill mode, and the continuation grid prepare_prefill sets (the pooled-key page with sparse_dsa)"""
+    import os
+    import sys
+    from types import SimpleNamespace
+    from unittest import mock
+
+    import torch
+
+    sys.modules["ttnn"] = mock.MagicMock()  # stack_model / prefill_tp import ttnn at module level; unused below
+    from models.autoports.zai_org_glm_5_3_flash.tt import prefill_tp as PT
+    from models.autoports.zai_org_glm_5_3_flash.tt import stack_model as SM
+
+    # StackBackend.mtp_armed_ids: the armed fill's own (mutable) ids per mode
+    be = object.__new__(SM.StackBackend)
+    t0, t4, t2 = torch.arange(5), torch.arange(6), torch.arange(7)
+    be.tpp, be._mtp_pf = (
+        SimpleNamespace(mtp_req=dict(slots={0: dict(slot=0, ids=t0, rows=0), 4: dict(slot=4, ids=t4, rows=0)})),
+        None,
+    )
+    assert be.mtp_armed_ids(0) is t0 and be.mtp_armed_ids(4) is t4 and be.mtp_armed_ids(2) is None  # GLM53_SPEC_MULTI
+    be.mtp_armed_ids(4)[1] = 99
+    assert int(be.tpp.mtp_req["slots"][4]["ids"][1]) == 99  # (a write through the returned tensor reaches the fill)
+    be.tpp.mtp_req = dict(slot=0, ids=t0, rows=0)  # one armed request (trace mode)
+    assert be.mtp_armed_ids(0) is t0 and be.mtp_armed_ids(1) is None
+    be.tpp.mtp_req, be._mtp_pf = None, dict(slot=2, ids=t2, rows=0)  # GLM53_SPEC_MTP_PREFILL=launch (M0)
+    assert be.mtp_armed_ids(2) is t2 and be.mtp_armed_ids(0) is None
+    del be.tpp
+    be._mtp_pf = None
+    assert be.mtp_armed_ids(0) is None  # (no TP prefill, nothing armed)
+
+    # StackBackend.prepare_prefill's continuation grid: the TP prefill's start alignment (its SDPA q tile), and the
+    # pooled-key page (128) with sparse_dsa layers -- a 64-aligned start would fail TPPrefill.write_inputs
+    assert PT.KPOOL * PT.POOL_PAGE == 128
+    os.environ["GLM53_STACK_PREFILL"] = "tp"
+    for dsa, q, want in ((True, 64, 128), (False, 64, 64), (True, 256, 256)):
+        fake = mock.MagicMock(start_align=q, sio=None, layers=[])
+        fake.has_dsa.return_value = dsa
+        be = object.__new__(SM.StackBackend)
+        be.tpp, be.counters = None, {}  # (kda_checkpoint_in_replay: a property on the env knob, off here)
+        be._prep_dram = lambda stage: None
+        be._compile_groups = lambda: None
+        with mock.patch.object(PT, "TPPrefill", lambda backend, kv, buckets: fake):
+            be.prepare_prefill(SimpleNamespace())
+        assert be.continuation_align == want, (dsa, q, be.continuation_align)
+    print("MM_BACKEND_OK")
+
+
+def test_served_spec_image_requests_speculate():
+    """an image request (the multimodal class) speculates: its MTP-cache fill is armed and the generator points the
+    fill's image positions at the staged feature rows (Glm53Generator._mm_stage through mtp_armed_ids) -- MTP position
+    p embeds the token at p + 1, so positions lo - 1 .. hi - 2 read the staged ids VOCAB + j, never the placeholder;
+    seeded, its proposals verify. An image straddling the 128-token chunk boundary: the first chunk's last fill row
+    reads the next chunk's first image row, staged behind the chunk's own rows (9 = 8 + 1), the next chunk stages its
+    24 rows. A text request on the class afterwards speculates as before."""
     K = 3
     backend = _MockSpecBackend(B, K, good=lambda step: K)
+    backend.mm_extra_rows = backend.prefill_chunk_tokens  # (the served build: one extra row per chunk token)
     gen = Glm53Generator(backend, tokenizer=SimpleNamespace(stop_token_ids=(STOP,)), max_batch=B, max_seq_len=SEQ)
     ad = declare_multimodal_class(None)(gen, B, SEQ, spec=True)
     kv = ad.allocate_kv_cache((NUM_BLOCKS, 1, BLOCK_SIZE, LATENT_DIM), torch.bfloat16, 45)
@@ -4422,29 +5521,63 @@ def test_served_spec_declines_image_requests():
     out, _ = ad.prefill_forward(_history([img]), page_table=table[:1], kv_cache=kv, prompt_lens=[100], start_pos=[0],
                                 empty_slots=[0], sampling_params=_greedy(1), **_items(lo, n_img))  # fmt: skip
     assert kv.state[0] == _ledger(img, lo, lo + n_img) and ad.mm_stats["rows_staged"] == n_img
-    assert ad._no_spec == {0} and backend.mtp_spans == [] and ad.spec_stats["seeds"] == 0
-    tok, pos = int(out[0, 0]), 100
-    for _ in range(3):
-        do = ad.propose_draft_tokens(K, *_block({0: ([tok], pos)}, K))
-        assert do.num_valid.tolist() == [0] * B
-        ids = ad.decode_forward(torch.tensor([[tok], [0], [0], [0]]), torch.tensor([pos, -1, -1, -1]),
-                                page_table=table, kv_cache=kv, sampling_params=_greedy(B))  # fmt: skip
-        assert int(ids[0, 0]) == (tok + 1) % VOCAB
-        tok, pos = int(ids[0, 0]), pos + 1
-    assert backend.spec.counters["enters"] == 0
-    ad.release_request(0)
-    # a text request on the multimodal class (pixel_values=[None]): armed, seeded, speculates
-    text = _prompt(100, 4)
-    table = _table([_blocks(1, 400)], B)
-    out, _ = ad.prefill_forward(_history([text]), page_table=table[:1], kv_cache=kv, prompt_lens=[100], start_pos=[0],
-                                empty_slots=[0], sampling_params=_greedy(1), pixel_values=[None], image_grid_thw=[None],
-                                mm_placeholder_offsets=[None], mm_placeholder_lengths=[None])  # fmt: skip
-    assert ad._no_spec == set() and backend.mtp_spans[-1][:2] == (0, 99) and ad.spec_stats["seeds"] == 1
+    want = list(img[1:100])
+    want[lo - 1 : lo - 1 + n_img] = [VOCAB + j for j in range(n_img)]
+    assert ad._no_spec == set() and backend.mtp_spans == [(0, 99, want)] and ad.spec_stats["seeds"] == 1
     ids = ad.decode_forward(torch.tensor([[int(out[0, 0])], [0], [0], [0]]), torch.tensor([100, -1, -1, -1]),
                             page_table=table, kv_cache=kv, sampling_params=_greedy(B))  # fmt: skip
     do = ad.propose_draft_tokens(K, *_block({0: ([int(ids[0, 0])], 101)}, K))
     assert do.num_valid.tolist() == [K, 0, 0, 0] and ad.spec_stats["enters"] == 1
     ad.release_request(0)
+    # the image straddles the planned chunks [0, 128) / [128, 200)
+    lo, n_img = 120, 32
+    img = _mm_prompt(200, lo, lo + n_img, 9)
+    table = _table([_blocks(1, 400)], B)
+    stages, spans = len(backend.mm_stages), len(backend.mtp_spans)
+    out, _ = ad.prefill_forward(_history([img]), page_table=table[:1], kv_cache=kv, prompt_lens=[200], start_pos=[0],
+                                empty_slots=[0], sampling_params=_greedy(1), **_items(lo, n_img, fill=1.0))  # fmt: skip
+    assert kv.state[0] == _ledger(img, lo, lo + n_img) and ad._no_spec == set()
+    assert [int(r.shape[0]) for _, r in backend.mm_stages[stages:]] == [9, 24]
+    assert [int(r[0, 0]) for _, r in backend.mm_stages[stages:]] == [lo, 128]  # (row j names its prompt position)
+    a0, a1 = list(img[1:129]), list(img[129:200])
+    a0[lo - 1 : 128] = [VOCAB + j for j in range(9)]  # positions 119 .. 127 read rows 120 .. 128 (128: the extra row)
+    a1[: lo + n_img - 129] = [VOCAB + j for j in range(1, 24)]  # positions 128 .. 150 read rows 129 .. 151
+    assert backend.mtp_spans[spans:] == [(0, 128, a0), (128, 71, a1)] and ad.spec_stats["seeds"] == 2
+    ad.release_request(0)
+    # the same prompt in two engine chunks [0, 150) / [150, 200) (next_token_ids): the first call holds at 128, inside
+    # the image -- its last fill row reads the row at 128 (passed with the call, staged behind the chunk's), and the
+    # resumed call [128, 200) fills from 128 on: the same fill ids as one call
+    table = _table([_blocks(1, 400)], B)
+    stages, spans = len(backend.mm_stages), len(backend.mtp_spans)
+    vocab, ad.vocab_size = ad.vocab_size, IMAGE_TOKEN_ID + 1  # (the model's vocabulary holds the placeholder id: the
+    # held next token, an image row, is embedded -- the mock's VOCAB would drop it in mtp_fill_ids)
+    ad.prefill_forward(_history([img[:151]]), page_table=table[:1], kv_cache=kv, prompt_lens=[150], start_pos=[0],
+                       empty_slots=[0], sampling_params=None, next_token_ids=torch.tensor([img[150]]),
+                       **_items(lo, n_img, fill=1.0))  # fmt: skip
+    out, _ = ad.prefill_forward(_history([img]), page_table=table[:1], kv_cache=kv, prompt_lens=[200], start_pos=[150],
+                                empty_slots=[0], sampling_params=_greedy(1), next_token_ids=torch.tensor([-1]),
+                                **_items(lo, n_img, fill=1.0))  # fmt: skip
+    assert kv.state[ad._alias[0]] == _ledger(img, lo, lo + n_img) and ad._no_spec == set()
+    assert [int(r.shape[0]) for _, r in backend.mm_stages[stages:]] == [9, 24]
+    assert backend.mtp_spans[spans:] == [(0, 128, a0), (128, 71, a1)] and ad.mm_stats["held"] == 1
+    ad.vocab_size = vocab
+    ad.release_request(0)
+    # a text request on the multimodal class (pixel_values=[None]): armed, seeded, speculates
+    text = _prompt(100, 4)
+    table = _table([_blocks(2, 400)], B)
+    out, _ = ad.prefill_forward(_history([text]), page_table=table[:1], kv_cache=kv, prompt_lens=[100], start_pos=[0],
+                                empty_slots=[0], sampling_params=_greedy(1), pixel_values=[None], image_grid_thw=[None],
+                                mm_placeholder_offsets=[None], mm_placeholder_lengths=[None])  # fmt: skip
+    assert ad._no_spec == set() and backend.mtp_spans[-1] == (0, 99, list(text[1:100])) and ad.spec_stats["seeds"] == 4
+    ids = ad.decode_forward(torch.tensor([[int(out[0, 0])], [0], [0], [0]]), torch.tensor([100, -1, -1, -1]),
+                            page_table=table, kv_cache=kv, sampling_params=_greedy(B))  # fmt: skip
+    do = ad.propose_draft_tokens(K, *_block({0: ([int(ids[0, 0])], 101)}, K))
+    assert do.num_valid.tolist() == [K, 0, 0, 0] and ad.spec_stats["enters"] == 2
+    ad.release_request(0)
+    # the real backend's side (a child with a stub ttnn): StackBackend.mtp_armed_ids per fill mode, and the continuation
+    # grid prepare_prefill sets (the pooled-key page with sparse_dsa)
+    _stub_child_fn(_mm_backend_child, "MM_BACKEND_OK")
+    assert "ttnn" not in sys.modules
     assert "ttnn" not in sys.modules and "vllm" not in sys.modules
 
 
@@ -4475,6 +5608,380 @@ def _drain(ad, out):
     h, events = ad.read_decode_output(out, async_read=True)
     assert events == []
     return ad.process_decode_output_host(h, is_tokens=True)
+
+
+# ------------------------------------------------------------------- GLM53_SPEC_DEVICE_MASK: the token-masked verify
+class _MockSpecMaskedDeferred(_SampledVerifyPages, _MockSpecDeferred):
+    pass
+
+
+class _MaskedBuild:
+    """GLM53_SPEC_DEVICE_MASK on a sampled spec mock backend: the step built with the decode IO has the verify head's
+    own vocab mask (token_masks), the deferred record read with ``deferred`` (GLM53_STACK_VLLM_SPEC_ASYNC), and the
+    build-time caps the adapter's init reads (StackBackend.spec_build_caps)"""
+
+    deferred = False
+
+    def allocate_decode_io(self, kv):
+        io = super().allocate_decode_io(kv)
+        if self.deferred:
+            self.spec = _MockSpecMaskedDeferred(self, self.K, self.good)
+        self.spec.token_masks = True
+        return io
+
+    def spec_build_caps(self) -> dict:
+        return dict(samples=True, partial=False, token_masks=True)
+
+
+class _MockSpecMaskedBackend(_MaskedBuild, _MockSpecSampledBackend):
+    pass
+
+
+class _MockSpecMaskedAsyncBackend(_MaskedBuild, _MockSpecSampledBackend):
+    deferred = True
+
+
+class _MockSpecMultiMaskedBackend(_MaskedBuild, _MockSpecMultiSampledBackend):
+    pass
+
+
+def _words(allowed) -> torch.Tensor:
+    """one column of a packed token mask (vLLM's int32 bitmask words) allowing exactly the ids `allowed`"""
+    w = torch.zeros(-(-VOCAB // 32), dtype=torch.int64)
+    for t in allowed:
+        w[int(t) // 32] |= 1 << (int(t) % 32)
+    return (((w & 0xFFFFFFFF) ^ 0x80000000) - 0x80000000).to(torch.int32)
+
+
+def _masked_verify(ad, kv, rows: dict, table, K: int, *, W: int | None = None, walk=None, between=None):
+    """one token-masked verify as the plugin drives it (SPEC_DECODE_CONTRACT.md 4j): rows = plugin row -> (committed
+    token, its position, the submitted drafts, {column: allowed ids}); decode_forward(spec_mode="argmax_ids",
+    defer_device_sampling=True, read_from_device=False) holds it (nothing runs), ``between(held, tok, pos, nv)`` runs
+    while it is held, sample_deferred_decode(the sampling params, the mask -- None when no column is constrained -- and
+    the walk's counts ``walk``, default the submitted ones) runs it -> (the verify's ids, the walk's (committed, counts)).
+    A row's drafts past its count: position -1 (the plugin's padding); W: the block's width (default 1 + K)"""
+    W = 1 + K if W is None else W
+    tok = torch.zeros(B, W, dtype=torch.int32)
+    pos = torch.full((B, W), -1, dtype=torch.int32)
+    nv = torch.zeros(B, dtype=torch.int32)
+    dr = torch.full((B, W - 1), PLACEHOLDER_TOKEN_ID, dtype=torch.int32)
+    bm = torch.full((B, W, -(-VOCAB // 32)), -1, dtype=torch.int32)
+    for i, (t, p, d, cols) in rows.items():
+        tok[i, 0], pos[i, 0] = t, p
+        for j, x in enumerate(d):
+            tok[i, 1 + j], pos[i, 1 + j], dr[i, j] = x, p + 1 + j, x
+        nv[i] = len(d)
+        for j, allowed in cols.items():
+            bm[i, j] = _words(allowed)
+    held = ad.decode_forward(tok, pos, page_table=table, kv_cache=kv, enable_trace=True, read_from_device=False,
+                             num_valid_drafts=nv, accepted_counts=torch.ones(B, dtype=torch.int32),
+                             spec_mode="argmax_ids", reload_inputs=True, defer_device_sampling=True)  # fmt: skip
+    assert ad._deferred is held
+    if between is not None:
+        between(held, tok, pos, nv)
+    nvw = nv if walk is None else torch.as_tensor(walk, dtype=torch.int32)
+    vo = ad.sample_deferred_decode(held, sampling_params=_greedy(B), num_valid_drafts=nvw,
+                                   grammar_bitmask=bm if any(c for *_r, c in rows.values()) else None)  # fmt: skip
+    assert ad._deferred is None and vo.spec_mode == "argmax_ids"
+    ids = vo.argmax_ids
+    if isinstance(ids, gvs.SpecReadback):  # (GLM53_STACK_VLLM_SPEC_ASYNC: the unread verify, as an immediate one's)
+        ids = _drain(ad, ids)
+    return ids, accept_greedy_walk(ids, dr[:, : int(ids.shape[1]) - 1], nvw)
+
+
+def _masked_start(ad, kv, K: int, Kp: int | None = None):
+    """a lone greedy request prefilled, one ordinary decode, the bootstrap's proposal -> (prompt, table, stream, the
+    next input's position, the K drafts)"""
+    prompt, table = _prompt(100, 7), _table([_blocks(0, 400)], B)
+    out, _ = ad.prefill_forward(_history([prompt]), page_table=table, kv_cache=kv, prompt_lens=[100], start_pos=[0],
+                                empty_slots=[0], sampling_params=_greedy(1))  # fmt: skip
+    stream = [int(out[0, 0])]
+    ids = ad.decode_forward(torch.tensor([[stream[-1]], [0], [0], [0]]), torch.tensor([100, -1, -1, -1]),
+                            page_table=table, kv_cache=kv, sampling_params=_greedy(B))  # fmt: skip
+    stream.append(int(ids[0, 0]))
+    Kp = K if Kp is None else Kp
+    do = ad.propose_draft_tokens(Kp, *_block({0: ([stream[-1]], 101)}, Kp))
+    assert do.num_valid.tolist() == [K, 0, 0, 0]
+    return prompt, table, stream, 101, [int(v) for v in do.draft_token_ids[0, :K].tolist()]
+
+
+def _served_masked_lone(monkeypatch):
+    """GLM53_SPEC_DEVICE_MASK on the lone-user served path (vllm-tt-plugin #380, SPEC_DECODE_CONTRACT.md 4j; the mock's
+    pick at a constrained column: its model token if allowed, else the lowest allowed id). The held verify runs nothing
+    and refuses another decode / verify / prefill; sampled, it runs ONE device step with each constrained column on
+    verify row j (the head's mask set ahead, cleared behind), the walk accepts what the device accepted:
+      A  column 0 allows its draft, column 1 a token other than draft 2 -> the step commits [d1, x];
+      B  the plugin walks the row with no draft (num_valid_drafts 0 at sampling) and column 0 forbids draft 1 -> still
+         the fused step (the device's walk stops at 0 too), a column past the walk that allows nothing is never read;
+      C  walked with no draft but column 0 allows draft 1 -> the ordinary decode of column 0 under its mask (the decode
+         head's), the speculation left; the next proposal re-enters;
+      D  the scheduler cut the drafts to 1 at the grammar (columns 2.. padding) and column 1 forbids draft 2 -> fused;
+      E  no column constrained (grammar_bitmask None) -> the plain fused step, no mask written.
+    Every stream token is the model's next token except the forced ones; the slot ledger holds exactly the committed
+    stream. Then: the init / hold refusals, the latching ones (each on its own adapter), the async readback and a
+    GLM53_SPEC_STEPS_PER_CALL = 3 launch: its masked verify is one device step (no chain), fused_sample chains after"""
+    monkeypatch.setenv("GLM53_SPEC_STEPS_PER_CALL", "1")
+    sampled0, K = gvs.SPEC_SAMPLED, 3
+    ad0, *_ = _spec_adapter(K)  # (no GLM53_SPEC_DEVICE_MASK)
+    tz, pz = torch.zeros(B, 1 + K, dtype=torch.int32), torch.full((B, 1 + K), -1, dtype=torch.int32)
+    with expect_error(RuntimeError, "declares no supports_spec_device_mask"):
+        ad0.decode_forward(tz, pz, num_valid_drafts=torch.zeros(B, dtype=torch.int32), spec_mode="argmax_ids",
+                           defer_device_sampling=True, read_from_device=False)  # fmt: skip
+    with expect_error(RuntimeError, "needs the sampled verify"):  # (GLM53_SPEC_SAMPLED off)
+        _spec_adapter(K, backend_cls=_MockSpecMaskedBackend, spec_device_mask=True)
+    monkeypatch.setattr(gvs, "SPEC_SAMPLED", True)
+    be = _MockSpecSampledBackend(B, K)
+    be.spec_build_caps = lambda: dict(samples=True, partial=False, token_masks=False)
+    with expect_error(RuntimeError, "carries no vocab mask"):  # (a verify head built without it)
+        GLM53StackForCausalLM(Glm53Generator(be, tokenizer=SimpleNamespace(stop_token_ids=()), max_batch=B,
+                                             max_seq_len=SEQ), B, SEQ, spec=True, spec_device_mask=True)  # fmt: skip
+    be.spec_build_caps = lambda: dict(samples=True, partial=False, token_masks=True)  # (declared, then built without)
+    ad1 = GLM53StackForCausalLM(Glm53Generator(be, tokenizer=SimpleNamespace(stop_token_ids=()), max_batch=B,
+                                               max_seq_len=SEQ), B, SEQ, spec=True, spec_device_mask=True)  # fmt: skip
+    with expect_error(RuntimeError, "no masked verify head"):
+        ad1.allocate_kv_cache((NUM_BLOCKS, 1, BLOCK_SIZE, LATENT_DIM), torch.bfloat16, 45)
+
+    ad, backend, gen, kv = _spec_adapter(K, backend_cls=_MockSpecMaskedBackend, spec_device_mask=True)
+    sp, b = backend.spec, gen._binding(kv)
+    assert ad.spec_device_mask and gen.spec_token_masks() and sp.samples
+    prompt, table, stream, pos, d = _masked_start(ad, kv, K)
+
+    def step(cols, *, drafts=None, walk=None, between=None):
+        """one masked verify of the lone row -> (its ids, the committed tokens, the block for the next proposal)"""
+        nonlocal pos
+        ids, (committed, counts) = _masked_verify(ad, kv, {0: (stream[-1], pos, d if drafts is None else drafts, cols)},
+                                                  table, K, walk=walk, between=between)  # fmt: skip
+        new = [int(v) for v in committed[0, : int(counts[0])].tolist()]
+        blk = _block({0: (new, pos + 1)}, K)  # (the first committed token sits after the verified one)
+        stream.extend(new)
+        pos += len(new)
+        return ids, new, blk
+
+    def held_refusals(held, tok, pos_, nv):
+        s0 = sp.counters["steps"]
+        with expect_error(RuntimeError, "pending"):
+            ad.decode_forward(tok, pos_, page_table=table, kv_cache=kv, sampling_params=_greedy(B), num_valid_drafts=nv,
+                              spec_mode="argmax_ids")  # fmt: skip
+        with expect_error(RuntimeError, "second deferred"):
+            ad.decode_forward(tok, pos_, page_table=table, kv_cache=kv, num_valid_drafts=nv, spec_mode="argmax_ids",
+                              defer_device_sampling=True, read_from_device=False)  # fmt: skip
+        with expect_error(RuntimeError, "pending"):
+            ad.prefill_forward(_history([_prompt(10, 3)]), page_table=_table([_blocks(1, 10)], 1), kv_cache=kv,
+                               prompt_lens=[10], start_pos=[0], empty_slots=[1], sampling_params=_greedy(1))  # fmt: skip
+        with expect_error(ValueError, "not the pending"):  # (a stale payload: the held one stays, nothing latches)
+            ad.sample_deferred_decode(object(), sampling_params=_greedy(B))
+        with expect_error(RuntimeError, "propose_draft_tokens while a deferred decode is pending"):
+            ad.propose_draft_tokens(K, *_block({0: ([int(tok[0, 0])], int(pos_[0, 0]))}, K))
+        with expect_error(RuntimeError, "release_request while a deferred decode is pending"):
+            ad.release_request(0)
+        assert gen.live_slots(kv) == [0] and getattr(b, "spec", None) is not None  # (refused: nothing released / left)
+        assert sp.counters["steps"] == s0 and ad._deferred is held and not ad._device_grammar_failed
+
+    # refusals at the hold: nothing held, nothing latched
+    kw = dict(page_table=table, kv_cache=kv, num_valid_drafts=torch.zeros(B, dtype=torch.int32),
+              read_from_device=False, defer_device_sampling=True)  # fmt: skip
+    with expect_error(ValueError, "argmax_ids verify"):
+        ad.decode_forward(tz, pz, spec_mode="fused_sample", **kw)
+    with expect_error(ValueError, "reloads its inputs"):
+        ad.decode_forward(tz, pz, spec_mode="argmax_ids", reload_inputs=False, **kw)
+    with expect_error(ValueError, "at sample_deferred_decode"):
+        ad.decode_forward(tz, pz, spec_mode="argmax_ids", sampling_params=_greedy(B), **kw)
+    assert ad._deferred is None and not ad._device_grammar_failed
+    steps0, f0 = sp.counters["steps"], ad.spec_stats["fused"]
+    # A: draft 1 accepted under its mask, column 1 forced off draft 2
+    x = (d[1] + 9) % VOCAB
+    ids, new, blk = step({0: [d[0]], 1: [x]}, between=held_refusals)
+    assert ids[0].tolist() == [d[0], x, d[2], (d[2] + 1) % VOCAB] and new == [d[0], x] and ad._spec_n == 1
+    assert sp.vmask_calls == [("set", [0, 1]), ("clear",)] and sp.vmask == {}
+    assert sp.counters["steps"] == steps0 + 1 and ad.spec_stats["fused"] == f0 + 1 and ad.spec_stats["masked"] == 1
+    d = [int(v) for v in ad.propose_draft_tokens(K, *blk).draft_token_ids[0].tolist()]
+    assert d == [(x + 1 + j) % VOCAB for j in range(K)]  # (the device's drafts after the forced token)
+    # B: walked with no draft, column 0 forbids draft 1 (column 2 allows nothing: past the walk, never read)
+    y = (stream[-1] + 20) % VOCAB
+    ids, new, blk = step({0: [y], 2: []}, walk=[0, 0, 0, 0])
+    assert new == [y] and ad._spec_n == 0 and ad.spec_stats["fallback"] == 0 and ad.spec_stats["masked"] == 2
+    assert sp.vmask_calls[2:] == [("set", [0]), ("clear",)]
+    d = [int(v) for v in ad.propose_draft_tokens(K, *blk).draft_token_ids[0].tolist()]
+    # C: walked with no draft, column 0 allows draft 1 -> the ordinary decode of column 0, masked on the decode head
+    m0 = len(backend.mask_calls)
+    ids, new, blk = step({0: [d[0], (d[0] + 30) % VOCAB]}, walk=[0, 0, 0, 0])
+    assert tuple(ids.shape) == (B, 1) and new == [d[0]] and getattr(b, "spec", None) is None
+    assert backend.mask_calls[m0:] == [("set", [0]), ("clear",)] and len(sp.vmask_calls) == 4
+    assert ad.spec_stats["fallback"] == 1 and ad.spec_stats["masked_fallback"] == 1
+    do = ad.propose_draft_tokens(K, *blk)  # (re-entered: the bootstrap's drafts)
+    d = [int(v) for v in do.draft_token_ids[0].tolist()]
+    assert do.num_valid.tolist() == [K, 0, 0, 0] and ad.spec_stats["enters"] == 2
+    # D: the scheduler cut the drafts to 1 at the grammar, column 1 forbids draft 2 -> fused
+    z = (d[1] + 3) % VOCAB
+    ids, new, blk = step({1: [z]}, drafts=d[:1])
+    assert new == [d[0], z] and ad._spec_n == 1 and ad.spec_stats["masked"] == 3 and ad.spec_stats["fallback"] == 1
+    assert sp.vmask_calls[4:] == [("set", [1]), ("clear",)]
+    d = [int(v) for v in ad.propose_draft_tokens(K, *blk).draft_token_ids[0].tolist()]
+    # E: no column constrained -> the plain fused step, all K accepted (the mock's drafts are right), no mask written
+    ids, new, blk = step({})
+    assert new == d + [(d[-1] + 1) % VOCAB] and len(sp.vmask_calls) == 6 and ad.spec_stats["masked"] == 3
+    assert gen.counters["spec_masked_steps"] == 3
+    assert kv.state[0] == prompt + stream[:-1]  # the slot consumed exactly the committed stream
+    forced = {x, y, z}
+    assert all(t == (u + 1) % VOCAB or t in forced for u, t in zip(stream, stream[1:]))
+
+    # refusals at the sampling: each latches its adapter (no further decode or prefill)
+    def latched(cols, walk=None, **sample_kw):
+        a, be2, g2, kv2 = _spec_adapter(K, backend_cls=_MockSpecMaskedBackend, spec_device_mask=True)
+        _p, t2, st2, p2, d2 = _masked_start(a, kv2, K)
+        tok2, pos2 = torch.zeros(B, 1 + K, dtype=torch.int32), torch.full((B, 1 + K), -1, dtype=torch.int32)
+        tok2[0] = torch.tensor([st2[-1]] + d2, dtype=torch.int32)
+        pos2[0] = torch.arange(p2, p2 + 1 + K)
+        nv2 = torch.tensor([K, 0, 0, 0], dtype=torch.int32)
+        held = a.decode_forward(tok2, pos2, page_table=t2, kv_cache=kv2, num_valid_drafts=nv2, spec_mode="argmax_ids",
+                                read_from_device=False, defer_device_sampling=True)  # fmt: skip
+        bm = torch.full((B, 1 + K, -(-VOCAB // 32)), -1, dtype=torch.int32)
+        for j, allowed in cols.items():
+            bm[0, j] = _words(allowed)
+        kw2 = dict(sampling_params=_greedy(B), grammar_bitmask=bm, num_valid_drafts=nv2 if walk is None else walk)
+        kw2.update(sample_kw)
+        s0 = be2.spec.counters["steps"]
+        a.sample_deferred_decode(held, **kw2)  # (raises)
+        return a, be2, s0
+
+    for cols, walk, extra, err in (
+        ({1: []}, None, {}, r"allows no token at \(row, column\) \[\[0, 1\]\]"),
+        ({}, torch.tensor([K + 1, 0, 0, 0]), {}, "num_valid_drafts"),
+        ({}, None, dict(grammar_bitmask=torch.zeros(B, 1 + K, 3, dtype=torch.int32)), r"int32 \[4, 4, 2\]"),
+        ({}, None, dict(grammar_bitmask=torch.zeros(B, 1 + K, 2, dtype=torch.int64)), "int32"),
+        ({}, None, dict(sampling_params=None), "needs sampling_params"),
+    ):
+        box = {}
+        with expect_error(ValueError, err):
+            box["r"] = latched(cols, walk, **extra)
+        assert "r" not in box
+    # (the adapter of the last refusal) -- rebuilt to look at it: the refusal ran nothing and every later call fails
+    a, be2, g2, kv2 = _spec_adapter(K, backend_cls=_MockSpecMaskedBackend, spec_device_mask=True)
+    _p, t2, st2, p2, d2 = _masked_start(a, kv2, K)
+    s0 = be2.spec.counters["steps"]
+    with expect_error(ValueError, "allows no token"):
+        _masked_verify(a, kv2, {0: (st2[-1], p2, d2, {0: []})}, t2, K)
+    assert be2.spec.counters["steps"] == s0 and a._device_grammar_failed and a._deferred is None
+    with expect_error(RuntimeError, "failed earlier"):
+        a.decode_forward(torch.tensor([[st2[-1]], [0], [0], [0]]), torch.tensor([p2, -1, -1, -1]), page_table=t2,
+                         kv_cache=kv2, sampling_params=_greedy(B))  # fmt: skip
+    with expect_error(RuntimeError, "failed earlier"):
+        a.prefill_forward(_history([_prompt(10, 3)]), page_table=_table([_blocks(1, 10)], 1), kv_cache=kv2,
+                          prompt_lens=[10], start_pos=[0], empty_slots=[1], sampling_params=_greedy(1))  # fmt: skip
+
+    # GLM53_STACK_VLLM_SPEC_ASYNC: the sampled verify is unread (a SpecReadback), drained as an immediate one's
+    backend = _MockSpecMaskedAsyncBackend(B, K, lambda step: 3)
+    gen = Glm53Generator(backend, tokenizer=SimpleNamespace(stop_token_ids=()), max_batch=B, max_seq_len=SEQ)
+    ad = GLM53StackForCausalLM(gen, B, SEQ, spec=True, spec_async=True, spec_device_mask=True)
+    kv = ad.allocate_kv_cache((NUM_BLOCKS, 1, BLOCK_SIZE, LATENT_DIM), torch.bfloat16, 45)
+    ad.warmup_model_prefill(kv_cache=kv, enable_trace=True, can_sample_on_device=True)
+    ad.warmup_model_decode(kv_cache=kv, enable_trace=True, max_batch_size=B, num_blocks=BPS, can_sample_on_device=True)
+    _p, table, stream, pos, d = _masked_start(ad, kv, K)
+    x = (d[0] + 7) % VOCAB
+    ids, (committed, counts) = _masked_verify(ad, kv, {0: (stream[-1], pos, d, {0: [x]})}, table, K)
+    assert ids[0, 0] == x and int(counts[0]) == 1 and ad.spec_stats["deferred"] == 1
+    assert backend.spec.counters["async_reads"] == 1 and backend.spec.vmask_calls == [("set", [0]), ("clear",)]
+
+    # GLM53_SPEC_STEPS_PER_CALL = 3 (effective_k 11): the masked argmax_ids verify is one device step (no chain), the
+    # unmasked fused_sample verifies chain as before
+    monkeypatch.setenv("GLM53_SPEC_STEPS_PER_CALL", "3")
+    Kp = gvs.spec_plugin_k(K, 3)
+    ad, backend, gen, kv = _spec_adapter(K, backend_cls=_MockSpecMaskedBackend, spec_device_mask=True)
+    _p, table, stream, pos, d = _masked_start(ad, kv, K, Kp)
+    s0, c0 = backend.spec.counters["steps"], gen.counters.get("spec_chains", 0)
+    x = (d[1] + 9) % VOCAB
+    ids, (committed, counts) = _masked_verify(ad, kv, {0: (stream[-1], pos, d, {0: [d[0]], 1: [x]})}, table, K,
+                                              W=1 + Kp)  # fmt: skip
+    assert tuple(ids.shape) == (B, 1 + Kp) and committed[0, :2].tolist() == [d[0], x] and int(counts[0]) == 2
+    assert backend.spec.counters["steps"] == s0 + 1 and gen.counters.get("spec_chains", 0) == c0
+    do = ad.propose_draft_tokens(Kp, *_block({0: ([d[0], x], pos + 1)}, Kp))
+    stream += [d[0], x]
+    pos += 2
+    d = [int(v) for v in do.draft_token_ids[0, :K].tolist()]
+    acc, counts = _fused_verify(ad, kv, Kp, {0: (stream[-1], pos, d)}, _table([_blocks(0, 400)], B))
+    assert backend.spec.counters["steps"] == s0 + 4 and gen.counters["spec_chains"] == c0 + 1
+    monkeypatch.setenv("GLM53_SPEC_STEPS_PER_CALL", "1")
+    monkeypatch.setattr(gvs, "SPEC_SAMPLED", sampled0)  # (the flows after this one: greedy verify heads)
+
+
+def _served_masked_multi(monkeypatch):
+    """GLM53_SPEC_DEVICE_MASK with GLM53_SPEC_MULTI (G 2, K 1: bases 0 / 2): plugin row i's column j lands on verify
+    row u (K + 1) + j of its user u -- user A's column 1 (row 1) and user B's column 0 (row 2) forced; A accepts its
+    draft and commits the forced bonus, B rejects its draft at the forced column; an unmasked verify after it. Then the
+    walk cut on one user (the lone user's B and C): A walked with no draft while B walks its K --
+      a  A's column 0 forbids its draft -> still the fused step (A's device walk stops at 0), only A's row masked;
+      b  A's column 0 allows its draft -> the ordinary decode of column 0, both live rows under their column-0 masks on
+         the decode head (generator slots 0 and 2); the next proposal re-enters both users"""
+    sampled0 = gvs.SPEC_SAMPLED
+    monkeypatch.setattr(gvs, "SPEC_SAMPLED", True)
+    K, G = 1, 2
+    backend = _MockSpecMultiMaskedBackend(B, K, G, lambda step: K)
+    gen = Glm53Generator(backend, tokenizer=SimpleNamespace(stop_token_ids=()), max_batch=B, max_seq_len=SEQ)
+    ad = GLM53StackForCausalLM(gen, B, SEQ, spec=True, spec_device_mask=True)
+    kv = ad.allocate_kv_cache((NUM_BLOCKS, 1, BLOCK_SIZE, LATENT_DIM), torch.bfloat16, 45)
+    ad.warmup_model_prefill(kv_cache=kv, enable_trace=True, can_sample_on_device=True)
+    ad.warmup_model_decode(kv_cache=kv, enable_trace=True, max_batch_size=B, num_blocks=BPS, can_sample_on_device=True)
+    assert ad.spec_multi_capable and gen.spec_slots() == (0, 2) and gen.spec_token_masks()
+    pa, pb = _prompt(100, 7), _prompt(90, 20)
+    table = _table([_blocks(0, 400), _blocks(1, 400)], B)
+    sa, sb = [], []
+    for i, (p, s_) in enumerate(((pa, sa), (pb, sb))):
+        out, _ = ad.prefill_forward(_history([p]), page_table=table[i : i + 1], kv_cache=kv, prompt_lens=[len(p)],
+                                    start_pos=[0], empty_slots=[i], sampling_params=_greedy(1))  # fmt: skip
+        s_.append(int(out[0, 0]))
+    ids = ad.decode_forward(torch.tensor([[sa[-1]], [sb[-1]], [0], [0]]), torch.tensor([100, 90, -1, -1]),
+                            page_table=table, kv_cache=kv, sampling_params=_greedy(B))  # fmt: skip
+    sa.append(int(ids[0, 0]))
+    sb.append(int(ids[1, 0]))
+    pa_, pb_ = 101, 91
+    do = ad.propose_draft_tokens(K, *_block({0: ([sa[-1]], pa_), 1: ([sb[-1]], pb_)}, K))
+    da, db = ([int(v) for v in do.draft_token_ids[i].tolist()] for i in (0, 1))
+    xa, xb = (da[0] + 11) % VOCAB, (db[0] + 13) % VOCAB
+    ids, (committed, counts) = _masked_verify(ad, kv, {0: (sa[-1], pa_, da, {1: [xa]}), 1: (sb[-1], pb_, db, {0: [xb]})},
+                                              table, K)  # fmt: skip
+    assert backend.spec.vmask_calls == [("set", [1, 2]), ("clear",)] and ad.spec_stats["masked"] == 1
+    na, nb = ([int(v) for v in committed[i, : int(counts[i])].tolist()] for i in (0, 1))
+    assert na == [da[0], xa] and nb == [xb] and ad._spec_n == {0: 1, 2: 0}
+    do = ad.propose_draft_tokens(K, *_block({0: (na, pa_ + 1), 1: (nb, pb_ + 1)}, K))
+    sa += na
+    sb += nb
+    pa_, pb_ = pa_ + len(na), pb_ + len(nb)
+    da, db = ([int(v) for v in do.draft_token_ids[i].tolist()] for i in (0, 1))
+    ids, (committed, counts) = _verify(ad, kv, K, {0: (sa[-1], pa_, da), 1: (sb[-1], pb_, db)}, table)
+    assert counts[:2].tolist() == [K + 1, K + 1] and len(backend.spec.vmask_calls) == 2  # (unmasked: nothing written)
+
+    def commit(committed, counts):
+        """both users' committed tokens into their streams -> the next proposal's drafts (A's, B's)"""
+        nonlocal pa_, pb_
+        na, nb = ([int(v) for v in committed[i, : int(counts[i])].tolist()] for i in (0, 1))
+        do = ad.propose_draft_tokens(K, *_block({0: (na, pa_ + 1), 1: (nb, pb_ + 1)}, K))
+        assert do.num_valid.tolist() == [K, K, 0, 0]
+        sa.extend(na)
+        sb.extend(nb)
+        pa_, pb_ = pa_ + len(na), pb_ + len(nb)
+        return ([int(v) for v in do.draft_token_ids[i].tolist()] for i in (0, 1))
+
+    da, db = commit(committed, counts)
+    # a: A walked with no draft and its column 0 forbids its draft, B walks its K -> fused
+    f0, fb0, xa = ad.spec_stats["fused"], ad.spec_stats["fallback"], (da[0] + 17) % VOCAB
+    ids, (committed, counts) = _masked_verify(ad, kv, {0: (sa[-1], pa_, da, {0: [xa]}), 1: (sb[-1], pb_, db, {})},
+                                              table, K, walk=[0, K, 0, 0])  # fmt: skip
+    assert ad.spec_stats["fused"] == f0 + 1 and ad.spec_stats["fallback"] == fb0 and ad.spec_stats["masked"] == 2
+    assert backend.spec.vmask_calls[2:] == [("set", [0]), ("clear",)] and ad._spec_n == {0: 0, 2: K}
+    assert counts[:2].tolist() == [1, K + 1] and int(committed[0, 0]) == xa and int(committed[1, 0]) == db[0]
+    da, db = commit(committed, counts)
+    # b: A walked with no draft and its column 0 allows its draft -> the ordinary decode of column 0, both rows masked
+    yb, m0 = (db[0] + 21) % VOCAB, len(backend.mask_calls)
+    ids, (committed, counts) = _masked_verify(ad, kv, {0: (sa[-1], pa_, da, {0: [da[0], (da[0] + 30) % VOCAB]}),
+                                                       1: (sb[-1], pb_, db, {0: [yb]})}, table, K, walk=[0, K, 0, 0])  # fmt: skip
+    assert tuple(ids.shape) == (B, 1) and ids[:2, 0].tolist() == [da[0], yb]
+    assert backend.mask_calls[m0:] == [("set", [0, 2]), ("clear",)] and len(backend.spec.vmask_calls) == 4
+    assert ad.spec_stats["fallback"] == fb0 + 1 and ad.spec_stats["masked_fallback"] == 1
+    assert getattr(gen._binding(kv), "spec", None) is None and ad.spec_stats["enters"] == 1
+    commit(committed, counts)  # (the proposal re-enters both users: K drafts each)
+    assert ad.spec_stats["enters"] == 2
+    assert kv.state[0] == pa + sa[:-1] and kv.state[2] == pb + sb[:-1]  # (each slot consumed its committed stream)
+    monkeypatch.setattr(gvs, "SPEC_SAMPLED", sampled0)
 
 
 def test_spec_async_capability_knob():
@@ -4800,6 +6307,146 @@ def _stub_child(code: str, ok: str):
                        timeout=300)  # fmt: skip
     assert r.returncode == 0 and ok in r.stdout, (r.returncode, r.stdout[-2000:], r.stderr[-4000:])
     return r
+
+
+def _vision_encoder_child():
+    """(runs in a child with a stub ttnn: ``_stub_child_fn``) DeviceVisionEncoder's replay guard, its capture rules and
+    fallbacks, and TowerTraces' capture error path"""
+    import importlib.abc
+    import importlib.machinery
+    import sys
+    from pathlib import Path
+    from types import SimpleNamespace
+    from unittest import mock
+
+    import torch
+
+    from models.demos.glm53_flash.tt import generator_vllm_stack as gvs  # (ttnn-free, as in the parent)
+
+    class StubTtnn(importlib.abc.MetaPathFinder, importlib.abc.Loader):
+        """ttnn and every ttnn.* module as a mock package (multimodal's imports reach several)"""
+
+        def find_spec(self, name, path, target=None):
+            if name == "ttnn" or name.startswith("ttnn."):
+                return importlib.machinery.ModuleSpec(name, self, is_package=True)
+
+        def create_module(self, spec):
+            m = mock.MagicMock()
+            m.__path__, m.__spec__, m.__name__ = [], spec, spec.name
+            return m
+
+        def exec_module(self, module):
+            pass
+
+    sys.meta_path.insert(0, StubTtnn())
+    import ttnn as tt
+    from models.demos.glm53_flash.tt import multimodal as mm
+
+    room = SimpleNamespace(
+        total_bytes_allocated_per_bank=0, largest_contiguous_bytes_free_per_bank=1 << 40, num_banks=1
+    )
+    tt.get_memory_view.return_value = room
+    mesh = mock.MagicMock()
+    mesh.num_program_cache_entries.return_value = 0
+    backend = SimpleNamespace(mesh=mesh, pre_capture_hooks=[])
+    enc = gvs.DeviceVisionEncoder(backend, Path("/nonexistent"), env={"GLM53_STACK_MM_TOWER_FENCE": "0"})
+    traces = SimpleNamespace(captured=False, rows=[1056, 2080], n_dev=32, last_ms=(1.0, 2.0, 50.0, 1.0))
+    log = []
+    traces.release = lambda: log.append("release")
+
+    def capture_traces():
+        log.append("capture")
+        traces.captured = True
+        return 0.1
+
+    def encode(items, traced=True):
+        log.append(("encode", traced))
+        return [torch.zeros(2, 4) for _ in items]
+
+    enc.runtime = SimpleNamespace(traces=traces, encode=encode, capture_traces=capture_traces)
+    mem = [(100, 10, 500, 50)]  # (DRAM, L1) bytes allocated per bank, (DRAM, L1) largest free block
+    enc._mem = lambda: mem[0]
+    item = SimpleNamespace(kind="image")
+    enc([item])  # before any capture: eager
+    enc.capture()  # once after the backend's captures; again only when the memory changed since
+    enc.capture()
+    mem[0] = (120, 10, 500, 50)
+    enc.capture()
+    assert log == [("encode", False), "capture", "capture"] and enc.mem0 == (120, 10, 500, 50), log
+    # the guard: no more bytes allocated and no smaller largest free block than right after the capture
+    enc.mem0, log[:] = (100, 10, 500, 50), []
+    for now, ok in (((100, 10, 500, 50), True), ((90, 10, 600, 60), True), ((101, 10, 500, 50), False),
+                    ((100, 11, 500, 50), False), ((100, 10, 499, 50), False), ((100, 10, 500, 49), False)):  # fmt: skip
+        mem[0] = now
+        enc([item])
+    assert log == [("encode", ok) for ok in (True, True, False, False, False, False)], log
+    assert enc.unsafe_calls == 4 and enc.replay_calls == 2 and enc.eager_calls == 5
+    assert enc.last_run_ms is None  # (the last call ran eager: no replay timing)
+    mem[0] = (100, 10, 500, 50)
+    enc([item])
+    assert enc.last_run_ms == (1.0, 2.0, 50.0, 1.0)
+    # no trace room: no capture (eager); a capture that fails: released, eager; one left open: raised
+    tt.get_memory_view.return_value = SimpleNamespace(total_bytes_allocated_per_bank=0, num_banks=1,
+                                                      largest_contiguous_bytes_free_per_bank=8 << 20)  # fmt: skip
+    traces.captured, log[:] = False, []
+    mem[0] = (130, 10, 500, 50)
+    enc.capture()
+    assert log == [] and not traces.captured
+    tt.get_memory_view.return_value = room
+
+    def fails():
+        raise RuntimeError("no DRAM room")
+
+    enc.runtime.capture_traces = fails
+    enc.capture()
+    assert log == ["release"] and enc.mem0 is None
+
+    def left_open():
+        raise mm.TowerCaptureLeftOpen("the 1056-row tower trace capture could not be ended")
+
+    enc.runtime.capture_traces = left_open
+    try:
+        enc.capture()
+        raise AssertionError("TowerCaptureLeftOpen was swallowed")
+    except mm.TowerCaptureLeftOpen:
+        pass
+    # TowerTraces.capture: a forward error ends and releases the open capture, then raises it
+    tr = object.__new__(mm.TowerTraces)
+    tr.device, tr.rows, tr.inputs, tr.out, tr.tid = mesh, [1056], {}, {}, {}
+    tr._alloc = lambda S: {}
+    tr._forward = mock.MagicMock(side_effect=RuntimeError("op failed"))
+    tt.begin_trace_capture.return_value = 7
+    try:
+        tr.capture()
+        raise AssertionError("the forward's error was swallowed")
+    except RuntimeError as e:
+        assert "op failed" in str(e)
+    tt.end_trace_capture.assert_called_with(mesh, 7, cq_id=0)
+    tt.release_trace.assert_called_with(mesh, 7)
+    assert tr.tid == {} and not tr.captured
+    # an end that fails but whose trace is released: raised as is (the encoder falls back); not released: left open
+    tr._forward = lambda dev, S: mock.MagicMock()
+    tt.end_trace_capture.side_effect = RuntimeError("trace region full")
+    try:
+        tr.capture()
+        raise AssertionError("the end's error was swallowed")
+    except mm.TowerCaptureLeftOpen:
+        raise AssertionError("a released capture reported as left open")
+    except RuntimeError as e:
+        assert "trace region full" in str(e)
+    tt.release_trace.side_effect = RuntimeError("busy")
+    try:
+        tr.capture()
+        raise AssertionError("the end's error was swallowed")
+    except mm.TowerCaptureLeftOpen:
+        pass
+    print("VISION_ENCODER_OK")
+
+
+def _stub_child_fn(fn, ok: str):
+    """``_stub_child`` of a module-level function's source (checked code, not a string): the child runs its body, which
+    imports what it uses"""
+    return _stub_child(textwrap.dedent(inspect.getsource(fn)) + f"\n{fn.__name__}()\n", ok)
 
 
 def test_f27_prefill_planning_never_starts_a_piece_past_resume_max():
@@ -5128,15 +6775,28 @@ def buf(chips, tiles, dt, gen=None):
                            ttnn.bfloat16, buffer_address=lambda a=a: a)
 
 
+STAGED = {}  # destination buffer address -> the tiles the tile copies moved into it (on every chip)
+
+
 def run(ops):  # SlotOps: kind 1 = tile copy, kind 2 = conv row (src row << 16 | dst row) of every tile
     for kind, sa, s0, da, d0, n, _nb, rows in ops:
         if kind == 1:
             MEM[da][:, d0 : d0 + n] = MEM[sa][:, s0 : s0 + n]
+            STAGED[da] = STAGED.get(da, 0) + n
         else:
             MEM[da][:, :n, rows & 0xFFFF, :] = MEM[sa][:, :n, rows >> 16, :]
 
 
 ttnn.from_device = lambda t, blocking=True: Copy(MEM[t.buffer_address()])
+ttnn.from_torch = lambda x, **k: SimpleNamespace(data=x)  # (_stage_write's host tiles, [chips or 1 x tiles, 1, 32, 32])
+
+
+def h2d(h, t):  # ttnn.copy_host_to_device_tensor: the staging's tiles (a [1, ...] host copy on every chip)
+    d = MEM[t.buffer_address()]
+    d[:] = h.data.reshape(-1, d.shape[1], 32, 32).to(d.dtype)
+
+
+ttnn.copy_host_to_device_tensor = h2d
 ttnn.to_torch = lambda t, mesh_composer=None: (t.data if isinstance(t, Copy) else MEM[t.buffer_address()]).clone()
 CHUNK, MB, ENTRIES, CH, N_S = 4, 4, 4, 2, 2  # 2 chips; the entries are virtual slots 4..7 (state chunk 1)
 SEQ = [dict(L=0, sparse=None), dict(L=1, sparse="dsa"), dict(L=2, sparse=None), dict(L=3, sparse=None),
@@ -5186,10 +6846,12 @@ n_cases = 0
 for shard in (False, True):
     for rep in (False, True):
         for paged in (False, True):
-            for n_tokens in (300, None):
+            for n_tokens in (130, 300, None):  # (130: 2 units, one LOCAL unit per chip of the 2-chip shard)
                 be, kv = rig(shard, rep, paged, seed=n_cases)
                 c0 = {k: be.counters.get(k, 0) for k in KEYS}
+                STAGED.clear()
                 blob = be.export_snapshot(kv, 2, n_tokens=n_tokens)
+                staged = STAGED.get(kv.extra["dsa_stage"].buffer_address(), 0)
                 c1 = {k: be.counters.get(k, 0) for k in KEYS}
                 finish, bound = be.export_snapshot_async(kv, 2, n_tokens=n_tokens)
                 for t in MEM.values():  # a later prefill / import rewrites the entry and the staging: the reads
@@ -5200,16 +6862,55 @@ for shard in (False, True):
                 assert [k for d in blob for k in d] == ["kda", "dsa"]
                 dsa = blob[1]["dsa"]
                 assert dsa["layout"] == ("unit" if shard else "chip") and dsa["pools"] == (not paged)
-                assert dsa["units"] == (0 if paged else None if n_tokens is None else 3)
+                assert dsa["units"] == (0 if paged else None if n_tokens is None else -(-n_tokens // 128))
                 assert dsa["replicated"] == rep, (shard, rep, paged, dsa["replicated"])
+                # the export staged exactly the moved tiles: a unit-paged tensor's first units (on the shard, the
+                # chip-LOCAL units that hold them: ceil(units / C) per chip), every other tensor's whole slot
+                units, moved = dsa["units"], 0
+                for _key, t, rows_, unit_paged in be._dsa_tensors(kv):
+                    per = MEM[t.buffer_address()].shape[1] // rows_
+                    moved += per if not unit_paged or units is None else min(per, 4 * -(-units // (CH if shard else 1)))
+                assert staged == moved, (shard, rep, paged, n_tokens, staged, moved)
                 assert all(c2[k] - c1[k] == c1[k] - c0[k] for k in KEYS), (c0, c1, c2)
                 assert c1["dsa_export_bytes"] - c0["dsa_export_bytes"] == sum(
                     v.numel() * v.element_size() for v in dsa["tensors"].values()) > 0
                 kda = blob[0]["kda"]
                 assert bound >= sum(v.numel() * v.element_size() for v in (kda["S"], kda["C"])) + c1[
                     "dsa_export_bytes"] - c0["dsa_export_bytes"], "the admission bound covers the blob"
+                # the blob into entry 3 (a fresh rig of the same seed: entry 2 as exported) restores entry 2's moved
+                # rows: the KDA pages / conv rows, the ring, and the pooled keys' first units -- on the shard, the
+                # chip-LOCAL units that hold them (ceil(units / C) per chip). (A non-shard cache imports a replicated
+                # blob only: its per-chip rows need the shard's C.)
+                be, kv = rig(shard, rep, paged, seed=n_cases)
+                kv.extra.update(snap_s=buf(CH, 3 * N_S, torch.float32), snap_c=buf(CH, 3, torch.bfloat16),
+                                snap_d=buf(CH, 64, torch.bfloat16))  # fmt: skip
+                STAGED.clear()
+                plan = be.snapshot_state(kv, MB + 2, n_tokens)  # (the page-DMA's checkpoint: the same blob)
+                assert STAGED.get(kv.extra["snap_d"].buffer_address(), 0) == moved, (shard, rep, paged, n_tokens)
+                snap = [kv.extra[k] for k in ("snap_s", "snap_c", "snap_d")]
+                same(blob, STM.StackBackend.collect_snapshot(plan, lambda i: MEM[snap[i].buffer_address()].clone()))
+                if not (shard or rep):
+                    n_cases += 1
+                    continue
+                be.import_snapshot(kv, 3, blob)
+                src, dst = MB + 2, MB + 3
+                for S, C in (st for st in kv.states[src // CHUNK] if st is not None):
+                    sa, ca = MEM[S.buffer_address()], MEM[C.buffer_address()]
+                    rs, rd = src % CHUNK, dst % CHUNK
+                    assert torch.equal(sa[:, rd * N_S : (rd + 1) * N_S], sa[:, rs * N_S : (rs + 1) * N_S])
+                    assert torch.equal(ca[:, :, rd, :], ca[:, :, rs, :])
+                for key, t, rows_, unit_paged in be._dsa_tensors(kv):
+                    per = MEM[t.buffer_address()].shape[1] // rows_
+                    n = be._dsa_move_tiles(kv, per, unit_paged, units)
+                    if unit_paged and units == 2:
+                        assert n == (4 if shard else 8), (shard, n)  # (shard: 1 local unit; else 2 = the slot)
+                    m = MEM[t.buffer_address()]
+                    for c in range(CH):  # (a unit-paged store: chip c's local units of the global units < units)
+                        own = n if units is None else 4 * max(0, -(-(units - c) // (CH if shard else 1)))
+                        k = min(n, own) if unit_paged else n
+                        assert torch.equal(m[c, dst * per : dst * per + k], m[c, src * per : src * per + k]), (key, c)
                 n_cases += 1
-assert n_cases == 16
+assert n_cases == 24
 print("ASYNC_EXPORT_OK")
 """
 

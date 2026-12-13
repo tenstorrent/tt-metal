@@ -37,6 +37,8 @@ Env the operator sets (mirrors the rest of the M3 ecosystem):
   TT_CACHE_PATH                 tilized weight-cache root (default: the variant's weka cache root for its default
                                 checkpoint when present, else the checkpoint dir)
   PREFILL_TRACE_DIR             golden trace dir (metadata.json + kv_cache/) for KV-PCC validation
+  PREFILL_MEDIA_STORE_*         media embedding store on the first rank's host (models/common/multimedia_store/
+                                config.py); on when PREFILL_MEDIA_STORE_MASTER is set and PREFILL_MEDIA_MAX_REFS > 0
 """
 
 from __future__ import annotations
@@ -126,6 +128,7 @@ class MiniMaxM3PrefillAdapter(PrefillModelAdapter):
 
     # TtPrefillRuntime.prefill_forward runs PREFILL_FORWARD_TOKENS_BUDGET / PREFILL_CHUNK_SIZE chunks per forward.
     supports_packed_forward = True
+    supports_media = True
 
     # The D2D hidden state ships in the residual stream's layer-boundary layout (see tt/residual.py).
     @property
@@ -189,6 +192,44 @@ class MiniMaxM3PrefillAdapter(PrefillModelAdapter):
         """Construct the M3 model and return the runtime. Weights load from the tilized cache when it is
         complete (empty state_dict, ~869GB bf16 source never read — DeepSeek's state_dict={} trick);
         otherwise the bf16 source is read (slow, first-run / cache-populate)."""
+        from models.common.multimedia_store.config import MediaEmbeddingStoreConfig
+
+        # The first rank injects media embeddings, so its host holds this runner's part of the media embedding
+        # store. Start it before the weights load, so a bad store config fails in seconds, not minutes.
+        media_embedding_reader = None
+        if params.is_first_rank and params.media_max_refs:
+            media_store_config = MediaEmbeddingStoreConfig.from_env()
+            if media_store_config is not None:  # imports Mooncake only when the store is on
+                from models.common.multimedia_store.mooncake_store import MooncakeEmbeddingReader
+
+                media_embedding_reader = MooncakeEmbeddingReader.open(media_store_config)
+            elif os.environ.get("PREFILL_MEDIA_STUB_EMBEDDINGS") == "1":
+                from models.demos.minimax_m3.multimodal.stub_reader import StubEmbeddingReader
+
+                media_embedding_reader = StubEmbeddingReader(hf_config.hidden_size)
+            else:
+                raise ValueError(
+                    "PREFILL_MEDIA_MAX_REFS > 0 needs the media embedding store (PREFILL_MEDIA_STORE_MASTER) "
+                    "or PREFILL_MEDIA_STUB_EMBEDDINGS=1"
+                )
+
+        try:
+            return self._build_runtime(
+                mesh_device=mesh_device,
+                hf_config=hf_config,
+                params=params,
+                media_embedding_reader=media_embedding_reader,
+            )
+        except BaseException:
+            if media_embedding_reader is not None:
+                try:
+                    media_embedding_reader.close()
+                except Exception:
+                    logger.exception("[minimax_m3] closing the media embedding reader after a failed build")
+            raise
+
+    def _build_runtime(self, *, mesh_device, hf_config, params: PrefillRunParams, media_embedding_reader):
+        """The rest of build_runtime, once the media reader is open: load the weights and build the runtime."""
         from models.demos.minimax_m3.tt.model_config import ModelArgs
         from models.demos.minimax_m3.tt.tt_prefill_runtime import TtPrefillRuntime, TtPrefillRuntimeConfig
         from models.demos.minimax_m3.tt.weight_cache import weight_cache_is_complete
@@ -252,4 +293,5 @@ class MiniMaxM3PrefillAdapter(PrefillModelAdapter):
             hf_config=hf_config,
             state_dict=state_dict,
             config=runtime_config,
+            media_embedding_reader=media_embedding_reader,
         )
