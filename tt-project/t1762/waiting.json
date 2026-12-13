@@ -1,5 +1,7 @@
-{"waiting_for": "the text VBench scoring on yyz2-c31u02 (detached job vb1762text, 14 clips)",
- "retry_after_s": 600,
+{
+ "waiting_for": "the text VBench scoring (detached job vb1762text, 14 clips; it moved from yyz2-c31u02 to yyz2-c21u08 at 09:01 PST and started again; likely end 09:45 PST, conservative 10:15 PST)",
+ "retry_after_s": 1500,
  "retry_when": "test -e /home/smarton/fasth3/tt-metal/tt-project/state/runs/6992/vb1762text.rc || { echo 'waiting on vb1762text (text VBench on yyz2-c31u02)'; exit 1; }",
  "wake_tier": "standard",
- "next_step": "cd /home/smarton/fasth3/private/flash-still && python3 -I scripts/tpic.py > rows/text-picture.txt; read section 3 against the spreads, fill VB-TEXT in rows/verdict.md and VBTEXT in tt-project/t1762/message.txt and summary.txt, python3 -I scripts/final.py, send the VBench line as a note, ttp obligation receipt o749, python3 tt-project/t1762/result1762.py $TTP_RUN_DIR done"}
+ "next_step": "cd /home/smarton/fasth3/private/flash-still && python3 -I scripts/tpic.py > rows/text-picture.txt; read section 3 against the spreads, fill VB-TEXT in rows/verdict.md and VBTEXT in tt-project/t1762/message.txt and summary.txt, python3 -I scripts/final.py, send the VBench line as a note, ttp obligation receipt o749, python3 tt-project/t1762/result1762.py $TTP_RUN_DIR done"
+}

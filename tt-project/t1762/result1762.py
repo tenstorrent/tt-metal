@@ -29,6 +29,10 @@ r = {
 }
 if status == "waiting":
     r.update(json.load(open(f"{T}/waiting.json")))
+    # a waiting hand-off posts no chat answer (the full one goes with done) and names the open rows
+    r.pop("message", None)
+    r["summary"] = r["summary"].replace("VBTEXT", "text VBench is not scored yet (the scoring moved from yyz2-c31u02 to yyz2-c21u08 at 09:01 PST and started again), its rows cannot turn the verdict.")
+    r.pop("outcome", None)
 json.dump(r, open(f"{run}/result.json.tmp", "w"), indent=1)
 os.replace(f"{run}/result.json.tmp", f"{run}/result.json")
 print("result.json", status, len(msg), "chars of message")

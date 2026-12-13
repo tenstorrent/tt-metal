@@ -169,3 +169,21 @@ Next: look at one flicker-view frame and fill FLICKVIEW-LOOK; send `ROWS flash s
 when vb1762text.rc exists: `python3 -I scripts/tpic.py > rows/text-picture.txt`, fill VB-TEXT and VBTEXT,
 `python3 -I scripts/final.py`, `ttp obligation receipt o749`, result done. If it still runs: o749 progress
 line, hand off waiting with waiting.json.
+
+## State at 09:08 PST (run 6992): waiting on the text VBench rows only
+
+Sent at 09:05 PST: `ROWS flash still:` and `REST flash:` (full, with the verdict and all paths), o749 progress.
+TABLE.md is built without the text VBench rows (`python3 -I scripts/final.py --allow-missing`; it now reads
+TABLE.draft.md, so it can be run again). FLICKVIEW-LOOK is filled.
+vb1762text: fasth3-score moved the 14 clips from yyz2-c31u02 (Quad's status file turned it cpu-only-test, not
+usable, 0 clips complete after 1314 s) to yyz2-c21u08 at 09:01 PST and started the 28 parts again; likely end
+about 09:45 PST.
+On wake (vb1762text.rc exists):
+1. `cd /home/smarton/fasth3/private/flash-still && python3 -I scripts/tpic.py > rows/text-picture.txt`
+2. read section 3 (arm - stock per dimension against spread A, spread B and stock's seed 42 against 43); fill
+   `VB-TEXT` in rows/verdict.md and `VBTEXT` in tt-project/t1762/message.txt and summary.txt
+3. `python3 -I scripts/final.py` (State: final)
+4. `ttp note "ROWS flash still, text VBench: ..."`, `ttp obligation receipt o749 "<evidence>"` (due 10:30 PST)
+5. `python3 -I tt-project/t1762/result1762.py $TTP_RUN_DIR done`, tp-commit, `tp-commit --check`
+If the rc is not 0 or rows are missing: say so in the rows (a miss of the read, not of the arm), finish with the
+verdict as it stands (flicker and background decide it) and name the unscored clips.
