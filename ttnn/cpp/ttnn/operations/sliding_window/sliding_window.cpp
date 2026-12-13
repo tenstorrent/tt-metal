@@ -16,7 +16,44 @@ using namespace tt::tt_metal;
 
 namespace ttnn::operations::sliding_window {
 
-std::size_t SlidingWindowConfig::get_hash() const { return std::hash<std::string>{}(to_string()); }
+// The fields to_string() keys (the same ones, in the same coarseness: the effective ceil padding, padding_mode as
+// replicate or not, the grid's ranges), mixed without building the string: it ran on every halo and conv call (the
+// halo's max-sticks lookup, the program cache's hash of both operations).
+std::size_t SlidingWindowConfig::get_hash() const {
+    uint64_t h = 0xcbf29ce484222325ull;
+    auto mix = [&h](uint64_t v) {
+        v += 0x9e3779b97f4a7c15ull;
+        v = (v ^ (v >> 30)) * 0xbf58476d1ce4e5b9ull;
+        v = (v ^ (v >> 27)) * 0x94d049bb133111ebull;
+        v ^= v >> 31;
+        h = (h ^ v) * 0x100000001b3ull;
+    };
+    const auto [ceil_pad_h, ceil_pad_w] = get_ceil_pad_hw();
+    for (uint64_t v : {static_cast<uint64_t>(batch_size), static_cast<uint64_t>(channels),
+                       static_cast<uint64_t>(std::get<0>(input_hw)), static_cast<uint64_t>(std::get<1>(input_hw)),
+                       static_cast<uint64_t>(std::get<0>(window_hw)), static_cast<uint64_t>(std::get<1>(window_hw)),
+                       static_cast<uint64_t>(std::get<0>(stride_hw)), static_cast<uint64_t>(std::get<1>(stride_hw)),
+                       static_cast<uint64_t>(padding[0]), static_cast<uint64_t>(padding[1]),
+                       static_cast<uint64_t>(padding[2]), static_cast<uint64_t>(padding[3]),
+                       static_cast<uint64_t>(std::get<0>(output_pad_hw)), static_cast<uint64_t>(std::get<1>(output_pad_hw)),
+                       static_cast<uint64_t>(std::get<0>(dilation_hw)), static_cast<uint64_t>(std::get<1>(dilation_hw)),
+                       static_cast<uint64_t>(scale_h), static_cast<uint64_t>(scale_w),
+                       static_cast<uint64_t>(num_cores_nhw), static_cast<uint64_t>(num_cores_c),
+                       static_cast<uint64_t>(snap_to_tile), static_cast<uint64_t>(is_bilinear),
+                       static_cast<uint64_t>(is_transpose), static_cast<uint64_t>(ceil_mode),
+                       static_cast<uint64_t>(padding_mode == PaddingMode::Replicate),
+                       static_cast<uint64_t>(ceil_pad_h), static_cast<uint64_t>(ceil_pad_w)}) {
+        mix(v);
+    }
+    mix(core_range_set.ranges().size());
+    for (const auto& r : core_range_set.ranges()) {
+        mix(r.start_coord.x);
+        mix(r.start_coord.y);
+        mix(r.end_coord.x);
+        mix(r.end_coord.y);
+    }
+    return static_cast<std::size_t>(h);
+}
 
 std::array<uint32_t, 4> get_pair_n4_padding(
     const std::variant<std::array<uint32_t, 2>, std::array<uint32_t, 4>>& padding) {

@@ -4,9 +4,13 @@
 
 #include <sys/types.h>
 #include <cstdint>
+#include <mutex>
 #include <optional>
 #include <shared_mutex>
 #include <tuple>
+#include <unordered_map>
+#include <vector>
+#include <tt_stl/reflection.hpp>
 
 #include "conv2d_utils.hpp"
 #include <tt-metalium/buffer_types.hpp>
@@ -1182,6 +1186,45 @@ core_count_and_size calculate_L1_usage_for_conv_op(
         .conv_config = conv_config};
 };
 
+namespace {
+Conv2dConfig determine_conv_config_for_auto_shard_uncached(
+    const Conv2dConfig& conv_config,
+    bool is_mm_conv,
+    uint32_t batch_size,
+    uint32_t in_channels,
+    uint32_t out_channels,
+    uint32_t output_height,
+    uint32_t output_width,
+    uint32_t input_height,
+    uint32_t input_width,
+    const CoreCoord& compute_grid_size,
+    Layout input_layout,
+    tt::tt_metal::DataType input_datatype,
+    tt::tt_metal::DataType output_datatype,
+    const std::optional<const MemoryConfig>& input_memory_config,
+    const std::array<uint32_t, 2>& kernel_size,
+    const std::array<uint32_t, 2>& stride,
+    const std::array<uint32_t, 2>& dilation,
+    const std::array<uint32_t, 4>& padding,
+    uint32_t groups,
+    bool enable_bias,
+    const DeviceComputeKernelConfig& compute_config);
+
+// determine_conv_config_for_auto_shard's results, memoized: it estimates the L1 usage of height, block and width
+// sharding (calculate_L1_usage_for_conv_op, three times) on every ttnn.conv2d call of an unsharded input, a pure
+// function of its arguments. Keyed by their hash, a hit checked against the scalar arguments as well.
+struct AutoShardEntry {
+    std::vector<uint64_t> scalars;
+    Conv2dConfig config;
+};
+constexpr size_t kAutoShardCacheMax = 4096;
+std::mutex g_auto_shard_mutex;
+std::unordered_map<size_t, AutoShardEntry>& auto_shard_cache() {
+    static auto* m = new std::unordered_map<size_t, AutoShardEntry>();  // (never destroyed)
+    return *m;
+}
+}  // namespace
+
 Conv2dConfig determine_conv_config_for_auto_shard(
     const Conv2dConfig& conv_config,
     bool is_mm_conv,
@@ -1198,6 +1241,101 @@ Conv2dConfig determine_conv_config_for_auto_shard(
     tt::tt_metal::DataType input_datatype,
     tt::tt_metal::DataType output_datatype,
     std::optional<const MemoryConfig> input_memory_config,
+    const std::array<uint32_t, 2>& kernel_size,
+    const std::array<uint32_t, 2>& stride,
+    const std::array<uint32_t, 2>& dilation,
+    const std::array<uint32_t, 4>& padding,
+    uint32_t groups,
+    bool enable_bias,
+    const DeviceComputeKernelConfig& compute_config) {
+    std::optional<MemoryConfig> mem_config;
+    if (input_memory_config.has_value()) {
+        mem_config = *input_memory_config;
+    }
+    const size_t key = ttsl::hash::hash_objects_with_default_seed(
+        conv_config,
+        is_mm_conv,
+        batch_size,
+        in_channels,
+        out_channels,
+        output_height,
+        output_width,
+        input_height,
+        input_width,
+        compute_grid_size,
+        input_layout,
+        input_datatype,
+        output_datatype,
+        mem_config,
+        kernel_size,
+        stride,
+        dilation,
+        padding,
+        groups,
+        enable_bias,
+        compute_config);
+    std::vector<uint64_t> scalars = {
+        is_mm_conv,           batch_size,           in_channels,         out_channels,
+        output_height,        output_width,         input_height,        input_width,
+        compute_grid_size.x,  compute_grid_size.y,  static_cast<uint64_t>(input_layout),
+        static_cast<uint64_t>(input_datatype),      static_cast<uint64_t>(output_datatype),
+        kernel_size[0],       kernel_size[1],       stride[0],           stride[1],
+        dilation[0],          dilation[1],          padding[0],          padding[1],
+        padding[2],           padding[3],           groups,              enable_bias,
+        mem_config.has_value()};
+    {
+        std::lock_guard<std::mutex> lock(g_auto_shard_mutex);
+        auto it = auto_shard_cache().find(key);
+        if (it != auto_shard_cache().end() && it->second.scalars == scalars) {
+            return it->second.config;
+        }
+    }
+    Conv2dConfig config = determine_conv_config_for_auto_shard_uncached(
+        conv_config,
+        is_mm_conv,
+        batch_size,
+        in_channels,
+        out_channels,
+        output_height,
+        output_width,
+        input_height,
+        input_width,
+        compute_grid_size,
+        input_layout,
+        input_datatype,
+        output_datatype,
+        input_memory_config,
+        kernel_size,
+        stride,
+        dilation,
+        padding,
+        groups,
+        enable_bias,
+        compute_config);
+    std::lock_guard<std::mutex> lock(g_auto_shard_mutex);
+    if (auto_shard_cache().size() >= kAutoShardCacheMax) {
+        auto_shard_cache().clear();
+    }
+    auto_shard_cache()[key] = AutoShardEntry{std::move(scalars), config};
+    return config;
+}
+
+namespace {
+Conv2dConfig determine_conv_config_for_auto_shard_uncached(
+    const Conv2dConfig& conv_config,
+    bool is_mm_conv,
+    uint32_t batch_size,
+    uint32_t in_channels,
+    uint32_t out_channels,
+    uint32_t output_height,
+    uint32_t output_width,
+    uint32_t input_height,
+    uint32_t input_width,
+    const CoreCoord& compute_grid_size,
+    Layout input_layout,
+    tt::tt_metal::DataType input_datatype,
+    tt::tt_metal::DataType output_datatype,
+    const std::optional<const MemoryConfig>& input_memory_config,
     const std::array<uint32_t, 2>& kernel_size,
     const std::array<uint32_t, 2>& stride,
     const std::array<uint32_t, 2>& dilation,
@@ -1276,6 +1414,7 @@ Conv2dConfig determine_conv_config_for_auto_shard(
         winning_config.total_size);
     return winning_config.conv_config;
 }
+}  // namespace
 
 std::tuple<Conv2dParallelizationConfig, Conv2dBlockConfig, MemoryConfig> get_conv_configs(
     const Conv2dConfig& conv_config,
