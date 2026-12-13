@@ -92,3 +92,18 @@
   alternating lengths pays about 1.85 s at every switch.
 - Next: land 4faae95565f6 (`-land` branch, `ttp push`), `landed:` note, reply to d6472bbdfa81e048, final result.json,
   clean the box folder (ledger entry #9963).
+
+## 10:02 PST: landed, replies sent, box cleaned (the task is finished)
+- Landed: ltx-rt 4faae95565f6 (cbe00d7cae34..4faae95565f6, fast-forward) through `ttp push` from the `-land` branch,
+  after `ttp checks --target origin/ltx-rt` passed on that exact commit (4 checks) and the ponytail lane passed on it
+  (no findings). `landed:` note written.
+- Reply to sulphur: `ttp note --reply d6472bbdfa81e048`, filed as 27d13ccacecb23fe (982 characters of mine). One short
+  addition filed as fa6af5a999431c4a: `release_trace()` clears every prepared record of this decoder
+  (vocoder_ltx.py:440), so once one unwarmed length has arrived, each later change of clip length pays about 1.85 s
+  on its first audio decode (also for lengths warmed at start), until the warm-up runs again.
+- Box: `/mnt/raid/smarton/fasth3-c21u08/t1772` on yyz2-c21u08 removed under the lane lock (the job's rc file read 0
+  first; the base tree t1757/tree-3dba04a274bc is still there); ledger entry #9963 closed.
+- Nothing was changed for order o788 (card file loudness, Flash sparse arm): not this task's work.
+- Open idea, not started (optimization work, needs the user's order): keep the other lengths' prepared records
+  across a switch, or prepare them again, so that only the new length pays.
+- Next: nothing. The final hand-off is result.json of run 6999.
