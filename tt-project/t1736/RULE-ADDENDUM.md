@@ -1,4 +1,4 @@
-# Task 1736: addendum to the rule of task 1700, written 2026-12-12 22:50 PST, before any clip of this task exists
+# Task 1736: addendum to the rule of task 1700, written 2026-12-12 22:40 PST, before any clip of this task exists
 
 The rule is `tt-project/t1700/RULE.md` (it points to `RULE-1686.md`; numbers in `ALLOW-rule.json`, cell `tx10`),
 unchanged: per seed, never a mean; flicker under one encode; the background line.
