@@ -242,3 +242,44 @@ criteria stay.
 - Then: the ROWS note, pairs under /home/smarton/fasth3/data/t1717/padding/, the table by 18:15 PST (Flash from task
   1713, ErosMax from task 1712), a landing per model that holds, the warm-up at load, the audio-ref pair on the exact
   head (job1717f.sh on f201, or chain1717.sh with job2.spec on blx04 once the hold lifts), checks, ponytail, ttp push.
+
+## 17:05 PST 12-12: run 6724, order o675 (the 16:45 PST update): steps 1 and 2 sent, part B's job ready, no box
+
+Done in this run (no device job ran: every guest route refused at 16:50-16:53 and f201 again at 17:01 PST; blx04 is
+under the serving project's test hold, its task 10416, gate not passed at 17:02 PST, latest 23:54 PST; exabox
+connection down):
+- Step 1: the `FIRST2:` note (about 16:48 PST) and the reply to the serving project, note 67601c15ed247369 (answer to
+  2887cd6f2f9b04c5), with correction note 8705abed5b67270f (the 79872 bucket holds a reference of up to 24.5 s at the
+  served prompt length; pre-warm 79872 on the ref2va twin for audio ref). Table and texts:
+  `/home/smarton/fasth3/data/t1717/FIRST2.md`, `first2-note.txt`, `first2-sulphur.txt`.
+- Step 2 (sizing, estimates at 0.03 s per 1000 rows a forward): the 2048 edge costs a served-length prompt 1898-1962
+  rows = 0.23/0.35/0.47 s a clip at 4/6/8 forwards; a 1024 step saves at most 0.12/0.18/0.25 s; a 256 step at most
+  0.22/0.32/0.43 s but multiplies the lengths to warm (each cold once, 4-8 s). Recommendation: no 256 rule; 1024
+  between 73728 and 81920 only if part B shows 0.1 s a clip or more at 78848 against 79872 with the picture held; it
+  is a serving-side setting (H3_BUCKET_STEP), no tree change.
+- Step 3 (part B, the LightX2V padding arms): files in `tt-project/t1717/` and copies in
+  `/home/smarton/fasth3/data/t1717/job/` (the chain reads them there):
+  - `drive1717b.py`: task 1707's driver with arms fl (our prompt, 77824), flp (served-length prompt, 489 tokens, 79872),
+    flq (the same with a rung every 1024 rows from 73728 to 81920: 78848), tx and txp (text clips: 73728, 75776); it
+    sets `pipeline.bucket_ladder` and the prompt per clip; test `test_t1717b`; rows keep the T1707 names.
+  - `in/prompt-long.txt`; `job1717b.sh` (the job body on the box, tree read in place from task 1707's
+    `$T/t1707/tree-d9649bb06011`, mode fl, last word `serve`); `job1717bf.sh` (the broker wrapper, RESULT1717 line).
+  - `chain1717b.sh`: f201 through its broker, `-t 600 --preemptable`, budget 570 s, label `pad`, plan
+    `wfl-s42,wflp-s42,wflq-s42,wtx-s42,fl-s42,flp-s42,flq-s42,tx-s42,fl-s43,flp-s43,flq-s43,fl-s44,flp-s44,flq-s44`;
+    gate1597 check, occupancy check, `ttp lock f201` a job, warm cover and the box-hours line through chain_job
+    (CHAIN_BOX=f201, CHAIN_TASK=1717); a stopped job is sent again (up to 4 tags `t1717padj<i>`) until the rows hold a
+    timed seed-42 clip of every arm; a lost ssh ends it with `ROUTE` (no ssh loop). State, logs, rows and the flp/flq
+    clips: `/home/smarton/fasth3/data/t1717/padb/` (`CHAIN-END`, `out/pad/results.jsonl`, `out/pad/clips/`).
+  - `probe1717b.sh`: the wait probe (chain ended, or no chain runs and f201 answers with its gate at GO).
+  Checked without a device: python syntax, `bash -n`, `ttp killscan`, the plan parser self-test (14 clips, 4 warm, the
+  refusals). Not checked: a run on the box (the tree path, the ladder switch between clips, the long prompt's row count).
+- WAIT lines of this run are in the box log (f201 from 16:29 PST, blx04 from 16:44 PST).
+
+Exact next step: when `tt-project/t1717/probe1717b.sh` passes on the route, start
+`ttp detach pad1717 --idle-ok "waits on the f201 broker" -- bash /home/smarton/fasth3/data/t1717/job/chain1717b.sh`
+and wait on its CHAIN-END. Then: rows from `padb/out/pad/results.jsonl` (seconds a clip, stage split, 'packed sequence
+N -> bucket R' per arm), the picture lines of flq against flp from the same noise with h3_clip_measures.py and
+h3_bg_stability.py through `fasth3-cpu`, judged by RULE-padding.txt; the `ROWS` note; the recommendation on the 1024
+step to the serving project. The rung cut 80896 (land head a4e6f5094eea) stays unpushed: as served no audio-ref
+request lands on it (they pad to 79872); only the 4-picture request would move from 81920 to 80896, and its
+before/after pair has not run.
