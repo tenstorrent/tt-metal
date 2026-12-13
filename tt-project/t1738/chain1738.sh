@@ -1,6 +1,6 @@
 #!/bin/bash
 # FastH3 task 1738 (order o690): the pair of the Flash table floor at 79872 (head) against the parent's table (base arm
-# of drive_flash1738.py), as direct runs under `ttp lock yyz2-d35u02` (bin/job1738.sh there), body 570 s, never more.
+# of drive_flash1738.py), as direct runs under `ttp lock yyz2-d30u08` (bin/job1738.sh there), body 570 s, never more.
 # T1738_KEY names the tasks file t1738-<key>.env and the label, T1738_PLAN the clips. A job that stops on time is sent
 # again with a new tag: the driver skips the clips it has. Rows reach $O only after the short-prompt clip of seed 44
 # equals the lanes' twin by bytes (latent 4f8fb198efee2097, frames 1130b80fcce284ad).
@@ -8,7 +8,7 @@
 #   75 the box or its lock stayed busy.
 set -u
 P=/home/smarton/fasth3/tt-metal/tt-project; D=/home/smarton/fasth3/data/flash-floor-79872
-BOX=yyz2-d35u02; T=/mnt/raid/smarton/fasth3-d35u02
+BOX=yyz2-d30u08; T=/mnt/raid/smarton/fasth3-d30u08
 if [ "${1:-}" = _job ]; then K=$3; PLAN=$4; else K=${T1738_KEY:?}; PLAN=${T1738_PLAN:?}; fi
 LABEL=t1738-$K
 SSH="ssh -o BatchMode=yes -o ConnectTimeout=15"; TTP=$P/harness/bin/ttp
@@ -30,17 +30,17 @@ twin() {  # 0 equal by bytes, 1 differs, 2 no record yet
 import json, os, sys
 p = sys.argv[1]
 if not os.path.exists(p):
-    print("TWIN yyz2-d35u02 NO_STOCK_S44_RECORD"); sys.exit(2)
+    print("TWIN yyz2-d30u08 NO_STOCK_S44_RECORD"); sys.exit(2)
 r = json.load(open(p))
 ok = str(r.get("latent_sha256", "")).startswith("4f8fb198efee2097") and str(r.get("frames_sha256", "")).startswith("1130b80fcce284ad")
-print("TWIN yyz2-d35u02", "BYTES_EQUAL" if ok else "DIFFERS", "latent", str(r.get("latent_sha256"))[:16], "frames", str(r.get("frames_sha256"))[:16], "(the lanes' twin at trees with a3bcb6465a02: 4f8fb198efee2097, 1130b80fcce284ad)")
+print("TWIN yyz2-d30u08", "BYTES_EQUAL" if ok else "DIFFERS", "latent", str(r.get("latent_sha256"))[:16], "frames", str(r.get("frames_sha256"))[:16], "(the lanes' twin at trees with a3bcb6465a02: 4f8fb198efee2097, 1130b80fcce284ad)")
 sys.exit(0 if ok else 1)
 PY
 }
 k=0; n75=0; rc=7; tw=2
 while [ $k -lt 4 ]; do
   k=$((k + 1)); tag=t1738k$K$k-$(date +%H%M%S)
-  $P/t1731/gate1731.sh > $C/$tag.occ 2>&1; rc=$?; [ $rc = 1 ] && rc=75
+  timeout 40 $TTP occupancy $BOX --step test > $C/$tag.occ 2>&1; rc=$?; [ $rc = 1 ] && rc=75
   if [ $rc = 0 ]; then
     t0=$(date +%s)
     $TTP lock --timeout 600 $BOX -- $P/t1738/chain1738.sh _job $tag $K $PLAN > $C/$tag.log 2>&1; rc=$?
@@ -58,7 +58,7 @@ while [ $k -lt 4 ]; do
   grep -a 'job1738 .*start \|T1205 clip\|T1205 load' $C/$tag.log | cut -c1-240 | tail -n 12
   [ -n "$secs" ] && $P/harness/bin/fasth3-box-hours add $BOX 1738 $secs "Flash floor-79872 pair $K (order o690), direct run $tag under the lane lock, rc $rc" > /dev/null 2>&1
   w=$(( (t1 - t0 - ${secs:-0}) / 60 )); [ $w -ge 5 ] && $P/harness/bin/fasth3-box-hours add --wait $BOX 1738 $w "the lane lock was held by other jobs before $tag" > /dev/null 2>&1
-  $TTP progress report result --key "t1738-$tag" "yyz2-d35u02 job $tag rc=$rc: $(grep -a . $C/$tag.log | tail -n 1 | cut -c1-160)" > /dev/null 2>&1 || true
+  $TTP progress report result --key "t1738-$tag" "yyz2-d30u08 job $tag rc=$rc: $(grep -a . $C/$tag.log | tail -n 1 | cut -c1-160)" > /dev/null 2>&1 || true
   [ $rc = 255 ] && { say "ssh was lost during $tag; the next job continues from the clips on the box"; rc=7; }
   pull $tag
   twin; tw=$?
