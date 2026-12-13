@@ -124,3 +124,8 @@ chain1745.log (if the chain still runs then: hand off `waiting` on chain1745.rc 
 - eqmeas1745.sh (detached as eqmeas1745) starts when eqenc1745b.rc exists: figures to eq/m/.
 - Next: fd1745 and chain1745 end; read stills, write lineE1745.json; extend the table (eq-enc and delivered columns, three Flash rows); ROWS notes; DONE.
 - 5191 (voice overhead chain) does not touch this task.
+
+## State 01:50 PST 12-13 (run 6886, 5th context)
+- Running detached (state/runs/6886/): eqchain1745 (SET=flash eqenc, eqmeas, then SET=rest) and eqcons1745 (Console ex4s-t measures); fd1745 and chain1745 (state/runs/6850) still run. Two-pass encodes take ~5 min each at load 30, so not all 54 clips will finish by 03:00 PST.
+- Files written: eqenc1745.sh, eqmeas1745.sh, eqchain1745.sh, eqcons1745.sh, eq1745.py (reads eq/m and measures/, writes eq1745.json/.md), lineE1745.json.
+- Next: (1) when Flash eq/m figures exist run `python -I eq1745.py`; Flash pass = Console flicker and pulse at or above the arm's (eq-enc) AND arm level/better on other lines (figures in /home/smarton/fasth3/data/flash-sol/post/ROW-first-dense-for-console.md; arm absolutes are the first number of arm/stock); send note `ROWS console lines, Flash first dense:`. (2) Extend section1745.py/finish1745.sh with an eq block (eq1745.md + Flash rows + headers naming encodes). (3) At ~03:00 PST (11:00 UTC) send table as delivered, eq-enc "follows" where unfinished. (4) pairs, DONE, obligation receipt o705, result.json (no_push, cells, context_gaps; 5191 changed nothing).
