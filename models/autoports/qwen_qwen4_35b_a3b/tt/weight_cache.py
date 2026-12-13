@@ -407,6 +407,18 @@ def capture_experts(ctx, mesh, rpb, name, gu, dn, wdtype, ks=2):
     b.add(Experts(name, gu, dn, xf, tk, wdtype=wdtype, out=OutL1([PRODUCER], 0, "cap"), ks=ks))
 
 
+def _free_l1(b, *more):
+    """deallocates the device tensors a capture builder made (GR landing buffers, a GR stream's r / mask, stage
+    scratch): the captured weights are host copies in ctx.records, but the records keep the stage, hence these
+    tensors, alive until the layer is done. Without this, layer 40's GR captures held up to 1.1 MB of the 1.24 MB L1
+    bank (more with fewer GC passes), and an in-server MTP cache build (spec_mtp.ensure_caches) could hit L1 OOM."""
+    ts = list(b.extra_tensors) + [t for s in b.stages for t in s.tensors()] + list(more)
+    b.extra_tensors.clear()
+    for t in ts:
+        if isinstance(t, ttnn.Tensor) and t.storage_type() == ttnn.StorageType.DEVICE and t.is_allocated():
+            ttnn.deallocate(t)
+
+
 def _free_cores(b, n):
     used = set(b.rect_cores) | {c for cs in b.roles.values() for c in cs} | {PRODUCER}
     gx, gy = b.grid
@@ -427,6 +439,7 @@ def capture_gr(ctx, mesh, rpb, name, w, wdtype, batch):
     ng = lay.NG
     stream = GrStream(mesh, batch, _free_cores(b, ng))
     add_gr_read(b, name, stream, w, wdtype=wdtype)
+    _free_l1(b, stream.r, stream.mm)
     del stream, b
     return ng
 
