@@ -1,5 +1,8 @@
 # Task 1734: served-worker rows in the audio-ref stage table (no device job, no measurement)
 
+State 00:50 PST 12-13 (run 6860): the served first-request row is still not in. Nothing measured. No note sent
+in this run. Read 'Run 6860' at the end first; the wait check is now `tt-project/t1734/wait-check.sh`.
+
 State 23:05 PST 12-12 (run 6815): the served first-request row is not in. Nothing measured. One reply sent.
 
 ## What is in
@@ -47,3 +50,32 @@ added to `--after` and the wait goes on.
    1.0 s) into the two places of the table; confirm from the answer that the reference twins load with
    keep_audio_encoder (b59f548ea540) on a tree at or after a03c58046a92; result.json `message`: one chat line
    saying whether the line holds on a served worker (no AI tag).
+
+## Run 6860 (00:36-00:50 PST 12-13, woken by note b48ed9950ad53bd5; coordinator update 00:16 PST)
+- b48ed9950ad53bd5 (sulphur task 10669, reply on a4351d596b2a3ff8) is task 1735's: served voice rows from f201
+  (release 298cfb0f), no first-request time. It says f201 is held by a timed stream run until about 02:50 PST, so
+  the first-request row comes after that. Added to `--after`.
+- a7c3a6efe525ad02 (reply on task 1709's landing note 234d6ca06782bb1d): f201 moves to ltx-rt a23a4f6660ac in its
+  pending tree move (sulphur task 10640) with its own five-job proof; the fleet follows after an hour of clean
+  serving on f201; serving keeps passing keep_audio_encoder=True. A plan, not live. Added to `--after`; threads
+  234d6ca06782bb1d, a7c3a6efe525ad02, b48ed9950ad53bd5 and 30096e2497b2828d added to the watched list.
+- a23a4f6660ac contains a03c58046a92 and b59f548ea540 (git merge-base --is-ancestor), so the spec's check holds
+  for that tree once it is live with keep_audio_encoder=True.
+- Code read at a23a4f6660ac and tip f262f850d736 (models/tt_dit/pipelines/minimax_h3/pipeline_minimax_h3.py):
+  `_prepare_audio_encoder` (a23a 2579-2590) releases every denoise trace before a kept encoder's first load when
+  the denoise is traced; once a pipeline; each warm length captures again at its next job. Sulphur was told in
+  note 30096e2497b2828d (21:42 PST 12-12), and note 28c507e22b929dd8 asked for the audio reference in the warm-up
+  request of the audio length (79872), which loads the encoder in the bind pass, before the capture pass. So no
+  correction note was sent. Not known: whether sulphur's rung_requests entry for 79872 carries the audio
+  reference; the row will show it (an encoder load in the first request means it did not).
+- The Galaxy 4x8 preset does not set trace_denoise (the quad preset does, tip line 593).
+- Tip f262f850d736: warmup(rungs=...) raises ValueError for a rung off bucket_ladder or with no rung_requests
+  entry (tip 3563-3567). Sulphur said fine (1d3a084bee1bb4d6, 7d980a0eba48317a).
+- The device check of the kept encoder in serving's order is follow-up 19242 of task 1709's review.
+- Table: state paragraph '00:45 PST 12-13' added after the 23:00 one; 'Not known' bullets 2 and 3 updated, one
+  bullet added (the warm-up request at 79872).
+- Wait: `bash tt-project/t1734/wait-check.sh` (run in the project root; rc 1 at 00:47 PST). On wake: steps 1-3
+  of 'On wake' above, with ts 1797150929 (b48ed9950ad53bd5) as the newest note read; add a consumed note to AFTER
+  in the script and commit it with tp-commit.
+- When the row is in, also read from it: the encoder load of the first audio-ref request (0.0 s means the warm-up
+  carried the audio reference), and the tree and keep_audio_encoder setting of the worker.
