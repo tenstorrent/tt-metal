@@ -506,3 +506,26 @@ Exact next step: (1) add the land-head check to `job1717f.sh` and `run1717c.sh`;
 (a route submits only while the other chain's state holds no job id); (3) launch the f201 chain detached; (4) hand off waiting.
 After the pair passes: push 347da6f53d63 from `/home/smarton/fasth3/data/t1717/land`, the landed note, the note to sulphur, the
 serve line, `ttp obligation receipt o671`.
+
+## Run 6755, 19:12-19:20 PST 12-12: the pair on the land head is out, one box only
+
+- One-box rule: both chains submit through `job/pair-submit.sh <route> <submit...>` (folder lock `pair-c4.lock`, marker
+  `/home/smarton/fasth3/data/t1717/pair-c4.sent` = "<route> job <id> sent <time>"). Chain c4 (blx04) calls
+  `job/blx04-submit.sh`, now a 1-line wrapper (copy here: `blx04-submit-pair.sh`) around `job/blx04-submit-real.sh`.
+  The f201 chain removes its marker when its job ended without both arms' rows.
+- Land-head check in the job: `job1717f.sh` (f201) and `run1717c.sh` (blx04) refuse unless tree-347da6f53d63 has that
+  COMMIT and the two changed files match `land-347da6f53d63.sha256` (made from `git show HEAD:<file>` of the land
+  worktree); both print a LANDHEAD line; every row carries `tree`. Staged on f201 (job1717f.sh sha256 c7cb765253977cdf).
+- f201 chain launched 19:16 PST: `ttp detach chain1717f`, rc file `tt-project/state/runs/6755/chain1717f.rc`, log beside
+  it, per-job logs `/home/smarton/fasth3/data/t1717/c3f/<tag>.log`, end line `c3f/CHAIN-END`. It checks occupancy, the
+  marker, `/etc/ltx-host/deploying`, gate1597 and (in chain_job) warm cover before each submit.
+- Wake: `bash /home/smarton/fasth3/data/t1717/job/probe1717p.sh` (0 when the pair's chain ended, or 21:45 PST), then
+  `bash job/onpass1717.sh` judges each pair folder with `job/judge1717.py` into `c4-verdict.txt`.
+- Rows files: ROWS-1717.md has job 624's table with the caveat; rows-pb1.md has the two ErosMax lines.
+
+Exact next step at the wake: read `c4-verdict.txt`. PASS on 347da6f53d63: stop the other chain
+(`ttp detach --stop chain1717c4|chain1717f --why "the pair ran on the other box"`), `ttp note "ROWS ..."`, add the rows to
+ROWS-1717.md, then in `/home/smarton/fasth3/data/t1717/land`: `git diff --numstat origin/ltx-rt...HEAD`, `ttp push`
+(detached), `ttp note "landed: ..."`, the note to sulphur, the serve line, `ttp obligation receipt o671`. On f201 the first
+clip (anc) is checked against its blx04 twin by bytes: frames 0a5d9e4e2b1c64c70985, audio 0172383c443ea48b0b7a.
+No pair by 21:45 PST: say so, keep the chains, hand off waiting again.

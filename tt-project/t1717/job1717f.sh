@@ -18,6 +18,13 @@ LB=$(printf %s "$TAG" | tr 'A-Z_' 'a-z-'); T=$(dirname "$Q"); I=$T/t1707/in
 export T1707_SERVE=1 T1717_WARM=${T1717_WARM:-77824:anc,79872:a5}
 export T1707_A5=$I/ref-a5.wav T1707_A8=$I/ref-a8.wav T1707_FIRST=$I/t1663/first.jpg T1707_LAST=$I/t1663/last.jpg T1707_PROMPT=$I/t1663/prompt.txt
 mkdir -p $Q/res || exit 3
+LAND=347da6f53d63  # the land head: the after arm's tree must be it (COMMIT, and the changed files by sha256), checked here in the job
+HC=$(cut -c1-12 $Q/tree-$LAND/COMMIT 2> /dev/null)
+if [ "$HC" != $LAND ] || ! (cd $Q/tree-$LAND && sha256sum -c --quiet $Q/land-$LAND.sha256) > /dev/null 2>&1; then
+  L="REFUSED tree: tree-$LAND is not the land head (its COMMIT says '$HC', or a file differs from land-$LAND.sha256)"
+  echo "$L" > $Q/res/$TAG.tmp && mv $Q/res/$TAG.tmp $Q/res/$TAG; echo "RESULT1717 $TAG $L"; exit 0
+fi
+echo "job1717f LANDHEAD after arm: tree-$LAND, COMMIT $HC, pipeline_minimax_h3.py sha256 $(sha256sum $Q/tree-$LAND/models/tt_dit/pipelines/minimax_h3/pipeline_minimax_h3.py | cut -c1-16), files as land-$LAND.sha256"
 S0=$(date +%s); C=0; TERMED=0
 trap 'TERMED=1; [ $C -gt 0 ] && kill -TERM $C 2> /dev/null' TERM HUP INT
 arm() {  # arm <b|a> <label> <tree, 12 hex> <budget s>
@@ -36,7 +43,7 @@ if [ $TERMED = 0 ] && { [ $rb = 0 ] || [ $rb = 7 ]; } && [ $left -ge 150 ]; then
 fi
 wb=$(word $rb); wa=$(word $ra)
 case "$wb|$wa" in "DONE|DONE") W=DONE ;; *FAILED*) W=FAILED ;; REFUSED*) W=$wb ;; *) W=STOPPED ;; esac
-L="$W before=$rb after=$ra held_s=$(($(date +%s) - S0)) end=$(TZ=America/Los_Angeles date '+%H:%M PST') load=$(cut -d' ' -f1 /proc/loadavg)"
+L="$W before=$rb after=$ra head=$LAND held_s=$(($(date +%s) - S0)) end=$(TZ=America/Los_Angeles date '+%H:%M PST') load=$(cut -d' ' -f1 /proc/loadavg)"
 echo "$L" > $Q/res/$TAG.tmp && mv $Q/res/$TAG.tmp $Q/res/$TAG
 echo "RESULT1717 $TAG $L"
 [ "$W" = FAILED ] && exit 6

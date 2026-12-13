@@ -1,0 +1,2 @@
+9f36189b93255677d83f55a292977f90ce0759cea7efd00c82a1fbb00c028741  models/tt_dit/pipelines/minimax_h3/pipeline_minimax_h3.py
+907eef3c041e4950e8267584e03988519d5f7097866d91edc6fdd06ee29efb92  models/tt_dit/tests/models/minimax_h3/test_flash_minimax_h3.py
