@@ -1,0 +1,86 @@
+ROWS adapter card (task #1764, part 1; written 07:52 PST 2026-12-13; no device job)
+
+Sources
+  HF   https://huggingface.co/lightx2v/Minimax-h3-Turbo (card, file list, commits, discussions)
+  D57  https://huggingface.co/lightx2v/Minimax-h3-Turbo/discussions/57 (release post of the v1.3 files, Oct 20)
+  D52  https://huggingface.co/lightx2v/Minimax-h3-Turbo/discussions/52 (release post of v1.2, Sep 4)
+  D54, D42, D9  .../discussions/54, /42, /9 (outside users)
+  GH1  https://github.com/ModelTC/Minimax-H3-Turbo (README, "Model specs")
+  GH2  https://github.com/ModelTC/LightX2V/blob/main/scripts/minimax_h3/README.md ("LoRA")
+  The pages show month and day only. The card links no paper.
+  Not read: the 10 closed discussions, discussion 47, GH1's ComfyUI and Diffusers set-up pages, the distill config JSONs.
+
+1. What v1.3 changed against v1.2, by the authors
+  - Nothing stated. The card has no change notes and no version table and never names v1.3 (HF, card text).
+  - v1.3 came on Oct 20 in HF commit 30f485e "Release updated FL2V and REF2V BF16 and ComfyUI LoRAs" (HF, commits).
+    Its release post (D57, account lightx2v, Owner) lists the files and recommends video flow shift 6 for the
+    4-step and 8-step fl2v files with steps matching the file. It says nothing on what changed.
+  - An outside user asked there on Oct 26 what 1.3 improves over 1.2 (audio, speed, quality): no answer (D57).
+  - v1.2 (Sep 4, HF commit c6a8c40) against v1.1, by the authors (D52, title "... improved audio quality"):
+    cleaner, more stable audio with fewer artifacts, same 4-step setup.
+  - No 4-step fl2v file above v1.3 exists (HF, file list). 4-step fl2v files: v0.1 Aug 7, v1.0 768p Aug 11,
+    v1.1 Aug 20, v1.2 Sep 4, v1.3 Oct 20.
+  - Brightness, contrast, colour, flicker: no author statement on any page read.
+  - Outside users, not the authors: v1.3 gives badly degraded results with VEDA or H3 sparse attention and with
+    extra LoRAs, v1.2 in the same workflow is fine (D57, Oct 20). A reply in the authors' voice (account
+    gushiqiao, no owner badge, Oct 23): noted, to be improved in future releases; meanwhile raise the adapter
+    strength, perhaps to 2.0. Others: v1.1 "too dark", "dark and high contrast" (D54, D42); v1.2 "alters the
+    original too much" (D54); v0.1 colours dull under strength 1.0 (D9).
+
+2. Settings: the authors' beside ours
+  authors, v1.2 (D52): 4 steps, video shift 6, audio shift 3, Euler, up to 768p; strength not stated.
+  authors, v1.3 (D57): 4 steps, video shift 6; audio shift, sampler and strength not stated.
+  authors, 4-step v1.0 768p (GH2 "LoRA", GH1 "Model specs"): 4 steps, video_flow_shift 6.0, audio_flow_shift 3.0,
+    euler, strength 1.0, alpha 128, trained at 1344x768; default config 124 frames, frame rule 17n+5.
+  ours (ltx-rt, recipe lightx2v): 4 forwards, sigmas 1, 0.947, 0.857, 0.667, 0 (= shift 6 on 1, .75, .5, .25, 0),
+    audio shift 3, Euler, strength 1.0, no CFG, 1344x768.
+  Difference: length only. We serve 243 frames (10 s; 17*14+5, inside the frame rule); the authors' default is
+    124 frames (about 5 s). The 5 s arm of part 2 is the arm for it.
+
+3. The move to v1.3: who, when, on what evidence
+  - The served fl2v adapter was v1.0 from 10-12 until 11-14 (the serving project's ltx_server/h3.py, TURBO_LORA;
+    served_source_config_20261110.json on ltx-rt still lists v1.0 on 11-10).
+  - 11-07 is not the day of the move: it is the file time (UTC) of the v1.3 file on blx04, 11-06 16:22 PST.
+    Who fetched it is not in the records read.
+  - The move: the serving project, 11-14 13:19 PST, ltx-server commit 003f3933c (its task #4052), on user
+    msgs #2313 and #2330 (Jared: h3-fast "seems to do weird stuff to the audio, and also changes the camera
+    framing/backgrounds a lot compared to console h3"). From v1.0 straight to v1.3.
+  - Evidence then: one A/B on blx04 (run 12852), Jared's 10 s prompts and seeds, LightX2V's own settings.
+      v1.0: background drift 70-77 with 3-4 cuts; audio peak +0.07 dBFS with samples at full scale; L/R corr 0.80-0.86
+      v1.3: drift 2.4-6.8, no cuts; peak -0.5 to -0.7 dBFS; L/R corr 0.97-0.99; high-frequency share 0.29-0.40 %
+            (full H3 0.32-0.38 %)
+      v1.2 (Console's file, the choice of the serving project's task #4060 that day): held the framing, but
+            1.94 % high-frequency share on prompt A (about 6x the hiss)
+    So v1.3 was picked over v1.2 on audio, on one prompt. Brightness, contrast and flicker were not measured.
+    Sheets: /home/smarton/sulphur/ab/h3fast-compare-1114.
+  - On all serving boxes by 11-15 01:55 PST (the serving project's msg #2430).
+  - FastH3 did not move: the tree picks the adapter by path (MINIMAX_H3_LORA_PATH) and has no default. Our rows
+    follow the served file. ltx-rt names v1.3 from 11-28
+    (https://github.com/tenstorrent/tt-metal/commit/9c3d746b93a9).
+  - Our own later check, task #1321 (12-05, blx04, hedgehog, seeds 42-44, same noise): v1.2 softer than v1.3
+    on 3 of 3 seeds (detail against the start picture at frames 8, 24, 120: 1.33-1.39 against 1.72-1.98,
+    -19 % to -32 %), so v1.3 stayed. v1.2 on our stack read like Console's clips (1.26-1.41 against 1.40-1.44).
+    Only an AI looked. Page: /home/smarton/fasth3/private/lx-frame0-pin/index.html.
+
+4. What v1.2 loses against v1.3
+  by the authors: nothing stated.
+  by our rows:
+    - still-text flicker: line A 0.22 against 0.14 on first+last (Console 0.21; our fixed line 0.15)  [task #1757]
+    - VBench subject_consistency 0.966-0.967 against 0.973-0.975                                       [task #1757]
+    - detail against the start picture -19 % to -32 % (see the caution below)                          [task #1321]
+    - audio: 1.94 % high-frequency share against 0.29-0.40 % on one prompt, 11-14, not read again since
+  v1.2 keeps: the bright end within about 1 grey level of the start picture, where v1.3 gains +2.3 to +4.9 at
+    frame 120 [task #1757]; equal seconds a clip (10.8-10.9 s start picture, 12.2 s first+last).
+  each of these lands v1.2 at TT Console's level (Console runs v1.2).
+  caution (my reading, not measured): task #1321's "detail" is a ratio against the start picture, and v1.3 read
+    up to 1.98 at frame 120. Part of v1.3's lead there may be the same contrast gain task #1757 found, not more
+    true detail.
+  not known:
+    - what the authors changed in v1.3
+    - whether v1.3's bright-end gain is in how tt-metal folds it or comes with the 243-frame length
+      (task #1740, rows due 08:45 PST; the authors' code on CPU with v1.3 at 4 s holds the bright end)
+    - v1.2's audio on today's tree
+    - a second scene and the 5 s length (part 2 of this task)
+    - whether the outside report of v1.3 breaking with sparse attention bears on us (LightX2V is served with
+      H3_SOL_ATTN=0; we have not tested it)
+  not touched: reference-to-video runs its own ref2v 4-step v1.0 file, the same as Console's.
