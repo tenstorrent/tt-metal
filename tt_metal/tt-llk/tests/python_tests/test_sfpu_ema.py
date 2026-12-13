@@ -13,9 +13,11 @@ Three tests, all driving `sources/sfpu_ema_test.cpp` through `_run_sfpu_ema`:
 
 The functional tests pin the alpha Quasar's EMA test uses (EMA_ALPHA in
 helpers/sfpu_dispatch_constants.py, 0.6f): it is not a power of two, so
-`alpha * EMA_old` rounds and a reassociated recurrence shows up. The sweep exists
-because one alpha is one point: `ttnn.ema` takes an arbitrary float alpha with no
-default, so the documented input range is the whole interval.
+`alpha * EMA_old` rounds and a reassociated recurrence shows up. They compare
+within EMA_MAX_ULP bf16 steps, tight enough that alpha and beta truncated to
+bf16 fail. The sweep exists because one alpha is one point: `ttnn.ema` takes an
+arbitrary float alpha with no default, so the documented input range is the
+whole interval.
 """
 
 import os
@@ -68,6 +70,11 @@ SFPU_EMA_PERF_SWEEP = dict(
 SWEEP_NUM_TIME_TILES = 2
 
 AFTER_INIT_NUM_TIME_TILES = 2
+
+# Step budget of the default-suite checks, in bf16 ULPs against the fp32 golden. On Blackhole the
+# correct kernel is bit-exact on a 32-bit Dest and within 1 ULP on a 16-bit one (the store into
+# Dest narrows); with alpha and beta truncated to bf16 every id fails at a p95 of 7 to 10 ULPs.
+EMA_MAX_ULP = 1
 
 # k/1000 for k in 0..999. alpha=0 is a degenerate pass-through (beta=1) and is kept
 # deliberately: it is the cheapest check that the carry term is actually multiplied
@@ -234,7 +241,7 @@ def test_sfpu_ema(dest_acc, num_time_tiles):
     golden_tensor = _ema_golden(golden_input, EMA_ALPHA, EMA_BETA)
 
     assert passed_test(
-        golden_tensor, res_tensor, DataFormat.Float16_b
+        golden_tensor, res_tensor, DataFormat.Float16_b, max_ulp=EMA_MAX_ULP
     ), "EMA result does not match golden"
 
 
@@ -255,7 +262,7 @@ def test_sfpu_ema_after_binary_init(dest_acc):
     golden_tensor = _ema_golden(golden_input, EMA_ALPHA, EMA_BETA)
 
     assert passed_test(
-        golden_tensor, res_tensor, DataFormat.Float16_b
+        golden_tensor, res_tensor, DataFormat.Float16_b, max_ulp=EMA_MAX_ULP
     ), "EMA result after an eltwise binary init does not match golden"
 
 

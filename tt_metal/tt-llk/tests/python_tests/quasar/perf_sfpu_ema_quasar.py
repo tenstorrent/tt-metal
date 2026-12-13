@@ -11,25 +11,14 @@ import pytest
 from helpers.llk_params import (
     PERF_LOOP_FACTOR_QUASAR,
     PERF_RUN_TYPES_QUASAR,
-    DestAccumulation,
     DestSync,
-    Transpose,
 )
 from helpers.param_config import parametrize
 from quasar.test_sfpu_ema_quasar import EMA_SWEEP
 from quasar.test_sfpu_ema_quasar import test_sfpu_ema_quasar as run_sfpu_ema_quasar
 
-# Quasar perf runs DestSync.Half only. The 32-bit Dest and transpose_dest forms are
-# functional-only: their L1_TO_L1 run (LOOP_FACTOR chains back to back) hangs on the perf simulator
-# in every attempt while the isolates pass, and a single functional chain of 16 transposed tiles
-# hangs too, so long chains whose datacopy or transpose consumes SrcB need an LLK-side look first.
-# Functional-only until https://github.com/tenstorrent/tt-metal/issues/69559 is resolved.
-PERF_EMA_SWEEP = {
-    **EMA_SWEEP,
-    "dest_sync": [DestSync.Half],
-    "dest_acc": [DestAccumulation.No],
-    "math_transpose_faces": [Transpose.No],
-}
+# Quasar perf runs DestSync.Half only; every other axis is the functional sweep.
+PERF_EMA_SWEEP = {**EMA_SWEEP, "dest_sync": [DestSync.Half]}
 
 
 @pytest.mark.perf
