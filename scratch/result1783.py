@@ -10,7 +10,7 @@ After my change (on the task branch, not landed) the split recipe (2 small + 2 f
 - picture (raw clips): as good as plain 2 + 2 on every line, and better than today's one pass (text flicker 0.37-0.39 against 0.51-0.53, last frame 28.4-28.6 dB against 27.5-27.6 dB). Still camera in both.
 - voice: it does not hold on the served file. Likeness to the reference voice (line 0.68) on the man scene: split 0.29 / 0.43 / 0.37, today's one pass 0.71 / 0.63 / 0.62 (1 of 3). The split makes the sound in its 2 small forwards alone, and that costs about 0.29 of likeness. The words are right (the 11-word line exactly on 3 of 3), the voice is not the reference's.
 
-Why can't we do as well as the model card? The card's numbers come from the card's own file (10Eros_Max_8stepTurbo_v1.0_ref2va_orthfix), which is merged on the reference base model. The file we serve (..._v1.0_hybrid) has no reference base in its merge record. The card also says low-step sound is always worse than full-step sound and recommends 8-12 forwards; we run 4. That the missing reference base is the cause is my assumption: no job here separates the file from the number of forwards.
+Why can't we do as well as the model card? The card's numbers come from the card's own file (10Eros_Max_8stepTurbo_v1.0_ref2va_orthfix), which is merged on the reference base model. The file we serve (..._v1.0_hybrid) has no reference base in its merge record. The card also says sound on turbo files is always worse than on full-step files, and recommends 8-12 forwards; we run 4. That the missing reference base is the cause is my assumption: no job here separates the file from the number of forwards.
 
 The card's file on the same split recipe, man scene, likeness per seed 42 / 43 / 44:
 - 2 small + 2 full: 8.05 s, 0.53 / 0.56 / 0.58 (0 of 3)
@@ -20,11 +20,11 @@ The card's file on the same split recipe, man scene, likeness per seed 42 / 43 /
 
 Fastest setting that holds the voice: the card's file at 3 small + 2 full, 8.81 s, 0.81 s over the 8.0 s target. The card's level costs 13.6 s. Under 8.0 s nothing holds it, and no setting of the served file holds it. {d2pic} Its speech goes on with made-up words after the line on 3 of 3 clips, and it was judged on one scene only.
 
-By the rule I wrote before the clips: voice misses (the split's own, on the served file), seconds miss by 0.04 s (0.44 against 0.4 s over plain), VBench on CPU misses by at most 0.0010 (the size of plain's own seed range); picture and sound quality hold. So nothing is pushed: the change (commits af29dda7adec and 264031bf5552) is a proposal. Which file and recipe users get is the serving project's and your call.
+By the rule I wrote before the clips: voice misses (the split's own, on the served file), seconds miss by 0.04 s (0.44 against 0.4 s over plain), VBench on CPU misses by at most 0.0010 (the size of plain's own seed range); picture and sound quality hold. So nothing is pushed: the change (commits af29dda7adec and 264031bf5552 on the task branch in /home/smarton/fasth3/tt-metal/tt-project/worktrees/t1783, not on GitHub) is a proposal. Which file and recipe users get is the serving project's and your call.
 
-Not run: the served file at 3 + 2 (my driver refused it), the served file at 6-8 forwards with a voice, and a split that also updates the sound in the full forwards. Each is one job of about 6-7 box-minutes. On the hedgehog scene no arm takes the voice at all, one pass included, so only the man scene judges the voice.
+Not run: the served file at 3 + 2 (my driver refused it) and at 6-8 forwards with a voice, and a split that also updates the sound in its full forwards: one job each, about 6-7 box-minutes. On the hedgehog scene no arm takes the voice at all, one pass included, so only the man scene judges it.
 
-For orders o874 and o879 I added the man scene (jobs 3 and 4: served and card file, 2 + 2, 3 + 2, 4 + 2, one pass), the note WHY voice from the card and the two files' merge records, and the served-path answer in the note FASTEST voice-holding. Tables: {D}/rows/SECONDS.md, {D}/rows/LIKENESS-sv3.md, {D}/rows/LIKENESS-sv4.md, {D}/rows/SOUND.md; pairs in /home/smarton/fasth3/private/split-voice/."""
+For orders o874 and o879 I added the man scene (jobs 3 and 4), the note WHY voice and the served-path answer in the note FASTEST voice-holding. Tables: {D}/rows/ (SECONDS.md, LIKENESS-sv3.md, LIKENESS-sv4.md, SOUND.md); pairs: /home/smarton/fasth3/private/split-voice/."""
 summary = (
     "After the change (code af29dda7adec, tests 264031bf5552; 172 + 10 CPU tests pass) the ErosMax split recipe (2 small + 2 full) runs on first + last + voice jobs: 8.04-8.15 s against 7.71 s plain 2 + 2 and 9.79-9.83 s for today's one pass of 4 Euler forwards with a voice (10 s, 1344x768, seeds 42-44, yyz2-d30u08, host load 7-16). "
     "Voice likeness per seed 42 / 43 / 44 on the man scene (line 0.68): served split 0.294 / 0.428 / 0.365, served one pass 0.709 / 0.627 / 0.621; card file 2 + 2 0.527 / 0.555 / 0.578, 3 + 2 0.680 / 0.739 / 0.714 (8.81 s), 4 + 2 0.741 / 0.791 / 0.734 (9.56 s), one pass 6 0.807 / 0.817 / 0.774 (13.63 s). "
@@ -45,8 +45,8 @@ res = {
     "no_push": "rule lines 1 (voice), 2 (seconds, by 0.04 s) and 4 (VBench, by at most 0.0010) miss: by the spec the rows and pairs are a proposal and nothing is pushed; the branch also holds notes and drivers",
     "outcome": "shelved",
     "artifacts": [
-        T + "af29dda7adec",
-        T + "264031bf5552",
+        "commit af29dda7adec (code) on branch ttp/t1783-erosmax-stream-split-recipe-2-small-2-fu, worktree /home/smarton/fasth3/tt-metal/tt-project/worktrees/t1783 (not on GitHub)",
+        "commit 264031bf5552 (tests) on the same branch (not on GitHub)",
         D + "/RULE-1783.txt",
         D + "/rows/SECONDS.md",
         D + "/rows/LIKENESS-sv3.md",
