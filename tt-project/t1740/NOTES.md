@@ -211,3 +211,36 @@ Exact next step (the wake after the render):
    no device job here; frames past 4.4 s; one seed).
 5. Remove the 62 GB `dl/` on the host (`rm -rf /mnt/raid/smarton/fasth3-t1740`, our own folder) once the files are
    here and checked, and close ledger entry 9900 (`ttp machines change close 9900`). Before 08:00 PST 12-14.
+
+## 03:50 PST 12-13, run 6918: order 5220 (user order o715), same-model read
+
+What changed for the order: before the LightX2V verdict, part (b) was done from records only (no device job):
+LightX2V start-picture clips of tt-metal main, of our branch with the speed defaults off, of our branch as served
+and of TT Console, one encode step, line B1 and whole-frame mean at frames 0, 2, 8, 24, 120, 242; then Console's
+deployment against ours item by item. Posted as the note `ROWS lx-same-model:` at 03:47 PST (text:
+tt-project/t1740/ROWS-lx-same-model.txt); the new number went to sulphur as note b367fb661d0f7ae8 (its text ran
+a little over the 1000 characters the order named; not resent).
+
+- Scripts: tt-project/t1740/dark6.py (dark.py's measures at 6 frames, 2 decimals), tt-project/t1740/same1740.sh
+  (the encodes and the read; run as `tt-project/harness/bin/fasth3-cpu bash tt-project/t1740/same1740.sh`).
+- Results: /home/smarton/fasth3/data/t1740/same-model/{dark6.txt,b1.txt,enc/}.
+- Finding: main ef845e9eb28a (job 291, 12-02, seed 44, same noise as ours, lossless frames) gains the bright end
+  of the still-pixel fit +3.1 to +3.7 after frame 0; ours all-off (tree 9cf21b09f31b, arm d) +3.0 to +3.7; ours
+  attention-off (4e1ea29b1714) +2.1 to +2.6; as served (2714361fe8e8) +2.0 to +2.3; Console within 0.7 at all
+  three seeds. Frame 0 offset: main and all-off -1.68, served -1.29, Console -0.78. Whole-frame mean moves alike
+  on all. So the gain is not from our speed defaults or branch changes; it is in main too. Part (c): no device
+  job named (a usable main clip exists and main does not hold).
+- Main since ef845e9eb28a: 2 commits on the H3 pipeline folder (bcf15a7d3fe6 12-03 limits, cab65f6a3e53 12-07
+  attention configs), neither on brightness.
+- Not known: Console's tree and recipe (asked of sulphur in the note); whether the authors' code gains the bright
+  end at 107 frames (the reference below).
+- Order 5224 (audio-reference cuts) does not touch this task.
+
+Reference render state at 03:42 PST: job since 03:19 PST, render started 03:24 PST (24 threads, CPUs 40-63,
+5-minute load 10), adapter loaded at +78 s, first forward not timed yet (out/progress.jsonl on the host has the
+forwards). RATE line still owed: `RATE: lx-ref first forward <minutes>, expected end <HH:MM PST>`.
+
+Next step: unchanged ("Exact next step (the wake after the render)" above), with the RATE note first if it is not
+posted yet. If the 107-frame reference holds the bright end: the verdict says the gain is in tt-metal's port
+(main and ours alike), and the follow-up is a CPU bisect of main's port against the authors' code, not of our
+branch's defaults.

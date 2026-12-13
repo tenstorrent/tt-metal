@@ -1,0 +1,30 @@
+ROWS lx-same-model: LightX2V start-picture clips, hedgehog ex4, 10 s (243 frames), 1344x768. tt-metal main does not hold the brightness either; only TT Console does.
+One encode step for all: x264 veryfast crf 17 yuv420p. Main s44, ours attention-off and ours as served come from lossless frames; Console (delivered crf 23), ours all-off and main s42/s43 exist only as lossy exports, so theirs is a second generation (Console delivered against re-encoded agree within 0.1).
+Per clip: whole-frame mean brightness at frames 0/2/8/24/120/242 (picture = 124.73 on this scale) | line B1 offset against the picture, same frames, grey levels | bright end of the still-pixel fit at frames 2/8/24/120.
+- main ef845e9eb28a, 12-02, s44, same noise as ours: 123.28 124.00 124.66 124.33 122.88 122.30 | -1.68 -0.74 -0.49 -0.67 -0.50 -0.11 | +2.10 +3.14 +3.26 +3.73
+- main ef845e9eb28a, 12-01, s42, picture stretched: 122.63 124.07 124.79 125.01 124.18 126.45 | -2.44 -1.56 -1.27 -1.28 -1.05 n/a | +1.75 +3.14 +3.49 +4.31
+- main ef845e9eb28a, 12-01, s43, picture stretched: 122.79 123.67 123.67 123.30 121.76 121.64 | -2.25 -1.46 -1.81 -1.64 -1.56 -1.49 | +1.75 +3.96 +4.19 +4.66
+- ours, every speed default off (tree 9cf21b09f31b, 12-02), s44: 123.28 124.00 124.62 124.01 122.88 122.43 | -1.68 -0.57 -0.64 -0.82 -0.50 -0.04 | +2.21 +3.03 +3.03 +3.73
+- ours, attention defaults off (ltx-rt 4e1ea29b1714, 12-02), s44: 123.67 124.41 125.12 124.47 122.92 122.64 | -1.23 -0.34 -0.29 -0.52 -0.44 +0.05 | +1.75 +2.33 +2.10 +2.56
+- ours as served (ltx-rt tree 2714361fe8e8, 12-12), s44: 123.62 124.26 124.73 124.09 122.72 122.52 | -1.29 -0.39 -0.54 -0.63 -0.46 +0.11 | +1.63 +1.98 +1.98 +2.33
+- as served s42: 123.14 124.62 124.92 125.07 124.05 126.45 | -1.84 -1.00 -0.97 -0.97 -0.72 n/a | +2.56 +4.08 +3.96 +4.89
+- as served s43: 123.56 124.14 124.26 123.94 122.67 122.50 | -1.36 -0.90 -1.15 -1.07 -0.83 -0.50 | +1.05 +2.10 +2.91 +4.08
+- Console (12-13) s44: 124.05 123.98 125.14 123.51 121.82 122.19 | -0.78 -0.55 -0.44 -0.73 -0.67 +0.21 | +0.23 +0.70 +0.35 +0.58
+- Console s42: 123.99 124.29 125.41 124.48 123.31 125.26 | -0.85 -0.57 -0.33 -0.77 -0.88 n/a | +0.47 +0.70 0.00 -0.58
+- Console s43: 124.06 124.36 125.34 123.73 123.02 124.60 | -0.77 -0.40 -0.16 -0.57 -0.56 n/a | +0.47 +0.70 0.00 -0.35
+(n/a: the scene has moved by the last frame, the fit is not usable.)
+Reading: (1) main gains the bright end +3.1 to +3.7 at seed 44 from the same noise, like ours with everything off and more than ours as served (+2.0 to +2.3). So the gain is not from our speed defaults or branch changes, and the main-against-ours device job of part (c) is not needed. (2) Console alone holds the bright end (within 0.7) and starts 0.5 brighter at frame 0. (3) The whole-frame mean moves alike on all, Console included (up 1 by frame 8, down 2 by frame 120): the difference is contrast, not the mean.
+Console against ours, item by item ("if main" = assuming Console runs tt-metal main; no record says so):
+- tree or release: not known. Its record names only the model tenstorrent/minimax-h3-fl2va-lightx2v and 768p. Check: its commit or image tag, from its owners.
+- request: same (same 1344x768 PNG, 10 s, seeds; no steps, shift or guidance sent; tt-project/t1745/console1745.py:122).
+- steps and sigma grid: ours 4 forwards, sigmas 1, 0.947, 0.857, 0.667, 0, Euler; same if main (pipeline_minimax_h3_turbo.py:52,167).
+- shift: ours 6.0; same if main. Adapter: merged at strength 1.0 on both if main.
+- picture resize and range conversion: same if main (no resample; /255, then mean and std).
+- start-picture encode: differs if main: main's encoder is bfloat16 (run 4143: latent gain 0.9865 of the authors' fp32), ours float32. Noise on the picture: same if main (0.999).
+- precision of the transformer: ours bf16; Console's not known.
+- decode: differs if main: main bf16 VAE, attention HiFi2; ours fp32 decoder leaf, HiFi4.
+- export encode: differs: Console x264 crf 23 at 1.4 to 1.7 Mbit/s (not main's export code), ours crf 20 at 4.2 Mbit/s. It does not explain the hold: Console as delivered and re-encoded read the same.
+- colour range: same (no tags; BT.601 limited fits both).
+- noise draw per seed: not known. Check: Console's seed-44 clip against ours frame by frame after the reference is in.
+Still open: whether the authors' code gains the bright end at 4 s (the 107-frame seed-44 reference renders on yyz2-c31u02 since 03:24 PST; the 39-frame one holds it within 0.12). If it holds, the gain is in tt-metal's port, shared by main and ours, and Console runs something else.
+Full rows: /home/smarton/fasth3/data/t1740/same-model/b1.txt
