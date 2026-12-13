@@ -31,14 +31,19 @@ One device operation (`ttnn::prim::moe_block_tail`), two program factories; one 
   completed row from worker L1 or DRAM. `port_fabric_sender` sends it over the fabric (2D multi-hop) into
   the destination chip's output, with an arrival count the destination waits for.
 
-For dense GLM-5.3 on a TP4 ring with two links per direction, each worker keeps eight tile
-columns across at most 20 local tile rows (320 KiB). The reader fetches the combined rows on
-NoC 1 while the writer prefetches the shared expert on NoC 0. On a 12×10 grid, two workers per
-column sit below the ports, staggered across eight rows. The default placement still applies
-if the grid is smaller or a port overlaps those workers.
+For dense GLM-5.3 on a TP4 ring with two links per direction, the plan assigns six tile
+columns to each of 32 workers in row order, skipping the fabric ports. Each worker keeps
+up to 20 tile rows (240 KiB) in L1. If fewer than 32 cores are free, the plan uses 24 workers
+with eight columns each (up to 320 KiB). Dense and padded calls cache their layouts separately.
+
+The reader fetches the combined rows on NoC 0, keeping its 32 reads per tile row off the
+fabric sender's NoC. Workers issue the first row in one burst to start the fabric early.
+Later rows use two batches of 16 reads to reduce contention with incoming fabric writes.
+The writer prefetches the first shared-expert tiles on NoC 1 while loading its argument
+table. Its starting column stays in runtime arguments so it can begin that read immediately.
 
 Each destination has its own counter in each row's 16-byte ready slot. A port can pull a
-destination's tiles from L1 when its six workers finish. The two-hop destination goes first.
+destination's tiles from L1 when its workers finish. The two-hop destination goes first.
 Each link sends eight three-tile packets per destination per row, striped over four DRAM banks.
 The reader alternates two NoC transaction IDs. It publishes the first packet immediately
 and then reads the next packet while the previous one lands. The second destination starts

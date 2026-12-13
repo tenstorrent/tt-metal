@@ -258,6 +258,7 @@ uint32_t block_stride(const Tensor& tensor, uint32_t row_blocks, const char* wha
 struct DataMovementPair {
     size_t reader, writer;
     CoreRangeSet cores;
+    bool keep_writer_column = false;
 };
 
 // The chips' programs as one program for the mesh (common/args_table.hpp): each data-movement kernel's per-core args
@@ -293,11 +294,20 @@ std::pair<ChipWorkload, ProgramAddresses> one_program(
         return args_block_bytes(as_uint32(words), as_uint32(fixups));
     };
     std::vector<ArgsTableKernel> kernels;
-    for (const auto& [reader, writer, cores] : pairs) {
+    for (const auto& [reader, writer, cores, keep_writer_column] : pairs) {
         ArgsTableKernel reader_kernel{.kernel = reader, .block_cb = cb_id};
         ArgsTableKernel writer_kernel{.kernel = writer, .block_cb = cb_id};
         fixups_from_buffer_bindings(chips, reader_kernel, sources);
         fixups_from_buffer_bindings(chips, writer_kernel, sources);
+        // Resident workers start the shared-expert read while fetching the table. The
+        // column at writer arg 2 is identical across chips and moves to runtime arg 0.
+        if (keep_writer_column) {
+            for (size_t c = 0; c < chips.size(); ++c) {
+                for (const auto& [core, args] : chips[c].second.kernels[writer].runtime_args) {
+                    writer_kernel.kept[c][{core.x, core.y}] = {2, 1};
+                }
+            }
+        }
         // a fabric sender's connection args (its block's last three) stay runtime args too (kept: from index 0),
         // opened with build_from_args; their eth channel differs by chip - a per-device runtime arg of the one program
         if (chips.front().second.kernels[writer].kernel_source.find("fabric_sender") != std::string::npos) {
@@ -427,7 +437,7 @@ TailAllToAllFactory::cached_mesh_workload_t TailAllToAllFactory::create_mesh_wor
         all_to_all_workload(attributes, tensor_args, output, tensor_coordinates),
         *tensor_args.y_own.device(),
         all_to_all_cb::CB_ARGS,
-        {{0, 2, core_ranges_of(plan.workers)}, {3, 4, plan.port_union}},
+        {{0, 2, core_ranges_of(plan.workers), plan.resident_output}, {3, 4, plan.port_union}},
         sources_of(tensor_args, output),
         "all-to-all");
     return to_cached(*tensor_args.y_own.device(), workload, std::move(addresses));
@@ -1148,8 +1158,9 @@ tt::tt_metal::WorkloadDescriptor moe_tail_factory_detail::all_to_all_workload(
     // Keep the complete packed output on each worker (at most 320 KiB). A port can then read it
     // directly, even after the worker starts the next block. Padding compacts the worker's output
     // ring, so only the dense case has the fixed row-to-slot mapping used here.
-    const bool resident = !skip_padding && shared_expert_buffer && plan.supports_resident_output() &&
-                          geometry.owned_row_tiles <= 20 / row_blocks;
+    const bool resident = plan.resident_output;
+    TT_FATAL(
+        !resident || (!skip_padding && shared_expert_buffer), "moe_tail: resident output needs dense shared input");
     const uint32_t ready_rows = geometry.owned_row_tiles * (resident ? row_blocks : 1);
     // Two destinations per busy port, eight packets each. Give every packet room for its header.
     const uint32_t runs_per_group = resident ? 1 : geometry.runs_per_group;
@@ -1258,13 +1269,18 @@ tt::tt_metal::WorkloadDescriptor moe_tail_factory_detail::all_to_all_workload(
             program_descriptor.cbs.push_back(cb(CB_LIVE_ROW_TILES, workers, 128, tt::DataFormat::UInt32, 128));
         }
 
+        // In the resident path the ports inject fabric packets on NoC 1. Keep the workers'
+        // 32 row-major reads per tile row on NoC 0 and the shared-expert reads on NoC 1.
+        const auto reader_noc = resident ? NOC::NOC_0 : NOC::NOC_1;
+        const auto writer_noc = resident ? NOC::NOC_1 : NOC::NOC_0;
         auto worker_reader = kernel(
-            "all_to_all/worker_input_reader.cpp", workers, data_movement(DataMovementProcessor::RISCV_1, NOC::NOC_1));
+            "all_to_all/worker_input_reader.cpp", workers, data_movement(DataMovementProcessor::RISCV_1, reader_noc));
         append_accessor(worker_reader, y_own_buffer);
         append_accessor(worker_reader, shared_expert_buffer != nullptr ? shared_expert_buffer : y_own_buffer);
         set_named_args(
             worker_reader,
             {{names::kWorkerColumns, worker_columns},
+             {names::kResidentOutput, resident},
              {names::kHasSharedExpert, resident ? 0u : has_shared_expert},
              {names::kRowBlocks, row_blocks},
              {names::kRowsBlockStrideBytes, rows_block_stride_bytes},
@@ -1281,14 +1297,12 @@ tt::tt_metal::WorkloadDescriptor moe_tail_factory_detail::all_to_all_workload(
             {{names::kWorkerColumns, worker_columns},
              {names::kHasSharedExpert, has_shared_expert},
              {names::kRowBlocks, row_blocks}});
-        // (NOC0: the staging buffer lands in DRAM through the NOC0 endpoint the port reader reads it through - a read
-        // through the other NoC endpoint can return a page's previous contents after the write's ack, the BH DRAM
-        // cross-port stale read; the worker reader, NOC1, reads only an earlier program's y and shared expert)
+        // On the DRAM path the writer and port reader must both use NoC 0 to avoid stale
+        // cross-port reads on Blackhole. Resident workers have no DRAM staging writes.
         auto worker_writer = kernel(
-            "all_to_all/worker_output_writer.cpp", workers, data_movement(DataMovementProcessor::RISCV_0, NOC::NOC_0));
+            "all_to_all/worker_output_writer.cpp", workers, data_movement(DataMovementProcessor::RISCV_0, writer_noc));
         append_accessor(worker_writer, output_buffer);
-        // Resident output needs no DRAM staging. Use this accessor and address for shared-expert
-        // reads on NoC 0 while the row-major input streams on NoC 1.
+        // The resident writer uses this accessor to read the shared expert.
         auto* writer_buffer = resident ? shared_expert_buffer : staging_buffer;
         append_accessor(worker_writer, writer_buffer);
         set_named_args(

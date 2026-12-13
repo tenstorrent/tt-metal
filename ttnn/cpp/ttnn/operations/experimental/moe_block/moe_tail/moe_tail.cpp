@@ -129,9 +129,14 @@ Tensor moe_tail(
         inputs.ready = resources.persistent_words("moe_tail/engine_ready", plan->port_cores, 4);
     } else {
         TT_FATAL(!w_up.has_value(), "moe_tail: a model without a latent takes no w_up");
+        // Only the unpadded shared-expert path can keep every tile in worker L1. Its
+        // worker layout can differ from the DRAM path even for the same row blocks.
+        const bool dense = shared_expert.has_value() && !actual_start.has_value() && !metadata.has_value();
         const auto& plan = resources.plan<AllToAllPlanPtr>(
-            "moe_tail/all_to_all_plan/b" + std::to_string(row_blocks),
-            [&] { return make_tail_all_to_all_plan(resources, rows_of(resources, row_blocks), dims.emb_dim); });
+            "moe_tail/all_to_all_plan/b" + std::to_string(row_blocks) + (dense ? "/dense" : ""), [&] {
+                return make_tail_all_to_all_plan(
+                    resources, rows_of(resources, row_blocks), dims.emb_dim, dense ? row_blocks : 0);
+            });
         const auto& geometry = plan->geometry;
         params.kind = TailKind::AllToAll;
         params.all_to_all_plan = plan;
