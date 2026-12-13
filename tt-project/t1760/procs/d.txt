@@ -1,0 +1,3 @@
+man-card8l 200 man card 8 wanc-s42,vb-s42,vb-s43,vb-s44,va-s42,va-s43,va-s44 drive1756.py MINIMAX_H3_SAMPLER=lcm
+woman-card8l 150 woman card 8 wanc-s42,va-s42,va-s43,va-s44 drive1756.py MINIMAX_H3_SAMPLER=lcm
+man-card12l 180 man card 12 wanc-s42,vb-s42,vb-s43,vb-s44 drive1756.py MINIMAX_H3_SAMPLER=lcm

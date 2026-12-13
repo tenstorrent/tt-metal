@@ -167,3 +167,35 @@ with reference audio rows: `_first_pass` (pipeline_minimax_h3.py line 4506) retu
 low-res form" when `layout.num_condition_audio_rows` is not zero, and the request runs one pass at full size. So
 `settings-2pass` is unrunnable for a voice reference job on this tree; serving's two_pass_job leaves reference jobs
 out for the same reason.
+
+### Part B result (task #1763, job b, 07:13-07:16 PST 12-13; rows /home/smarton/fasth3/data/voice-cardfile/out/man-swap/results.jsonl, job log jobs/b.log)
+
+- Job b: rc 0 after 150 s (send 165 s), one process `man-swap`, host load 5.5-7.5, 481 GB of memory available.
+- Swap v1t -> card file: 6.86 s (load_model 6.535, old object freed 0.201, build 0.060, release_traces 0.054, the rest 0.01).
+  Swap card file -> v1t: 7.10 s (load_model 6.796, old object freed 0.199, build 0.040, release_traces 0.053, the rest 0.01).
+  Both are over the owner's agent's line of about 2 s. Path: the tree test's switch (leaf set by cache.load_model, plain place).
+- Clips (10 s, 1344x768, man, voice A, seed 42, 6 forwards): va-s42 on v1t 13.38 s; first after the swap to the card file
+  15.77 s (steps 3.01 + 5 x 1.90; sections audio 1.68 s against 0.06 s); second 13.30 s (steady); first after the swap back 15.85 s.
+  So the first clip after a swap costs 2.5 s more (0.9 s first step, 1.6 s sound decode whose trace release_traces drops),
+  and the next clip is already steady: the tree captures in the first clip, not the second.
+  One swap costs a voice job 9.3 s (to the card file) or 9.7 s (back), clip included.
+- Rule B-twin: every clip is bit-identical to its twin of task #1756 (noise, latent, frames and sound sha256 equal):
+  va-s42 = man-v1t va-s42, va-s42-r2 and -r3 = man-card va-s42, va-s42-r4 = man-v1t va-s42. Pass, stronger than the rule asks
+  (similarity, words and luma are those of the twin by identity; no separate read needed).
+- Sent 07:22 PST: `ROWS card swap:` note, and the reply to the serving project on its note 2b9d3a9ed93d77b2 (coordinator's
+  update of 07:15 PST names that note; stored as 250ea79b24907502, 930 characters by wc -m). Obligation o740 progress recorded.
+- Serving's own h3_dit_swap keeps leaf sets in host RAM and the audio traces: its number on f201 may be lower; not measured here.
+
+### Part C state at 07:25 PST
+
+- settings-2pass: unrunnable on the tree at 3dba04a274bc for voice reference jobs (`_first_pass`: audio reference rows have no
+  low-res form; the refine pass is dropped with it, pipeline lines 3320-3333).
+- Job c (procs/c.txt: man-card8 = wanc, vb x 3, va x 3; woman-card8 = wanc, va x 3; 8 forwards, one pass, tree's default
+  sampler Euler) queued 07:19 PST as detached t1763c (tmp/c1763.sh: stage, then send1760.sh) behind task #1761's job.
+- Job d (procs/d.txt, not sent yet; send only when c is done and no other task waits): the card's sampler (MINIMAX_H3_SAMPLER=lcm)
+  at 8 forwards, same clips (man-card8l, woman-card8l), and 12 forwards on the cross-gender clips (man-card12l). This is the
+  second device job part C allows; it stands in for the runnable part (the sampler) of the two-pass recipe.
+- Post chain per job: `post1760.sh man8 man man-v1t man-card8` and `post1760.sh woman8 woman woman-v1t woman-card8` (new keys;
+  A is the v1t label), then tables from a shadow data dir S (S/out/<pic>-card -> out/<pic>-card8, S/read/pic-<pic>-card.jsonl ->
+  read/pic-<pic>-card8.jsonl, S/read/bg-<pic>.jsonl -> read/bg-<key>.jsonl): `python3 table1760.py S man woman --json f` and
+  `python3 lumatable1760.py S/read f.md man`. Clips by fetch1760.sh.
