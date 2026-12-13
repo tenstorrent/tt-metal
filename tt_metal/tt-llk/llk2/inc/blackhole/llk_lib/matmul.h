@@ -140,6 +140,7 @@ inline void matmul_configure()
         math_addr_mod {counter_step {0, 1, 1}, counter_step {0, 1, 1}, dest_step {0, 1, 1}, static_cast<std::uint8_t>(high_fidelity(P) ? 1 : 0), 0}>();
 
     hal::replay::record<tile_replay>([] __attribute__((always_inline)) { record_tile<P>(); });
+#if !defined(LLK2_MATMUL_NO_MOP)
     constexpr std::uint32_t play = TT_OP_REPLAY(tile_replay.start, tile_replay.count, 0, 0);
     if constexpr (high_fidelity(P))
     {
@@ -150,6 +151,7 @@ inline void matmul_configure()
     {
         hal::mop::program(hal::mop::loop(1, hal::mop::loop(1, play)));
     }
+#endif
 
     // MVMUL releases its banks (no dvalid-clear override); compute substitutes Src zeros (UInt16 keeps them).
     platform::setc16<CLR_DVALID_SrcA_Disable_ADDR32>(0);
@@ -171,7 +173,21 @@ inline __attribute__((always_inline)) void matmul_execute(const std::uint32_t ro
             {
                 const std::uint32_t tile = P.hold_in0 ? r * P.tile_cols + t : t * P.tile_cols + r;
                 math_dest_row(row + tile * tile_rows);
+#if defined(LLK2_MATMUL_NO_MOP)
+                // The MOP's sequence issued here (no MOP program, so no wait for the MOP expander in configure):
+                // the tile's replay once per fidelity phase, then (HiFi) release the streamed bank and reset.
+#pragma GCC unroll 4
+                for (std::uint32_t ph = 0; ph < phases(P); ph++)
+                {
+                    hal::replay::run<tile_replay>();
+                }
+                if constexpr (high_fidelity(P))
+                {
+                    platform::issue<TT_OP_SETRWC(streamed_clear(P), 0, 0, 0, 0, ckernel::p_setrwc::SET_ABD_F)>();
+                }
+#else
                 hal::mop::Runner<hal::mop::MopTemplate::Template1>::run();
+#endif
             }
             platform::issue<TT_OP_SETRWC(held_clear(P), 0, 0, 0, 0, ckernel::p_setrwc::SET_ABD_F)>();
         }
