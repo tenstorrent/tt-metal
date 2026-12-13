@@ -64,3 +64,8 @@ serving project; table, pairs and my recommendation.
 ## Log
 - 03:32-03:46 PST read-in (task 1749 scripts and notes, task 1712 RULE.txt, measure1735.py, the tree's measure tools,
   box state: lock free, READY, no HOLD or NOT-USABLE, both weight files and their cache leaves on the box, load 3.3).
+- 03:57 PST: staged on yyz2-d30u08 (`stage1756.sh`, detached, rc 0): tree 3dba04a274bc 721 files match git, driver the same
+  as task 1749's, 12 input files match. Scripts: job1756.sh (one picture a job, v1t process then card process, 10 clips each:
+  1 warm + 3 no-sound + 3 voice A + 3 voice B), send1756.sh, fetch1756.sh (clips back outside the device lock),
+  chain1756.sh (man, then woman; at most 2 jobs a picture). Next: gates, then
+  `ttp detach --idle-ok "waits on the yyz2-d30u08 lock" t1756chain -- bash tt-project/t1756/chain1756.sh`.
