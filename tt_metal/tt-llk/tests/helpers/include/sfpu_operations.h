@@ -1756,7 +1756,8 @@ void call_binary_sfpu_operation_init([[maybe_unused]] std::uint32_t zero_point =
     }
     else if constexpr (BINOP == BinaryOp::POW)
     {
-        SFPU_BINARY_INIT_FN(power, sfpu_binary_init, (APPROXIMATION_MODE, BINOP));
+        // The init power_binary_tile_init() runs: the log2/exp2 constants calculate_sfpu_binary_pow reads.
+        SFPU_BINARY_INIT_FN(power, sfpu_binary_pow_init, (APPROXIMATION_MODE));
     }
     else if constexpr (BINOP == BinaryOp::ADD_TOP_ROW)
     {
@@ -2027,7 +2028,7 @@ constexpr std::uint32_t ISCLOSE_ATOL_BITS = 0x322bcc77u; // 1e-8f
  * LLK_ASSERTs run against the kernel's actual sync/accumulation mode.
  *
  * DST_ROUNDING is forwarded only on the generic float arm (ADD, SUB, RSUB,
- * XLOGY, POW). The ckernel applies NearestEven only for ADD, SUB, and RSUB
+ * XLOGY). The ckernel applies NearestEven only for ADD, SUB, and RSUB
  * with a 16-bit Dest. DIV, MUL, the integer arms, and fp32 Dest drop it.
  * MUL uses calculate_sfpu_binary_mul, which applies its own RNE and then
  * stores +0 when either input is 0 on a 16-bit Dest.
@@ -2124,7 +2125,22 @@ void call_binary_sfpu_operation(
             dst_index_out,
             vector_mode);
     }
-    else if constexpr (BINOP == BinaryOp::ADD || BINOP == BinaryOp::SUB || BINOP == BinaryOp::RSUB || BINOP == BinaryOp::XLOGY || BINOP == BinaryOp::POW)
+    else if constexpr (BINOP == BinaryOp::POW)
+    {
+        // The kernel power_binary_tile() dispatches: _sfpu_binary_power_21f_ on a 16-bit Dest,
+        // _sfpu_binary_power_f32_ on fp32 Dest. The generic calculate_sfpu_binary POW arm has no
+        // production caller.
+        SFPU_BINARY_CALL(
+            DST_SYNC_MODE,
+            DST_ACCUM_MODE,
+            calculate_sfpu_binary_pow,
+            (APPROXIMATION_MODE, PER_FACE_ITERATIONS, DST_ACCUM_MODE),
+            dst_index_in0,
+            dst_index_in1,
+            dst_index_out,
+            vector_mode);
+    }
+    else if constexpr (BINOP == BinaryOp::ADD || BINOP == BinaryOp::SUB || BINOP == BinaryOp::RSUB || BINOP == BinaryOp::XLOGY)
     {
         if constexpr (BINOP == BinaryOp::ADD && MATH_FORMAT == static_cast<std::uint32_t>(DataFormat::Int32))
         {

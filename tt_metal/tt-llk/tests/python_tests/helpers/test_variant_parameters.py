@@ -126,6 +126,16 @@ class MATMUL_ROW_MOP(TemplateParameter):
 
 
 @dataclass
+class CONFIGURE_REMAP(TemplateParameter):
+    """Blackhole fast untilize: False selects the skip-remap math init (Dest remap already configured)."""
+
+    configure_remap: bool = True
+
+    def convert_to_cpp(self) -> str:
+        return f"constexpr bool CONFIGURE_REMAP = {str(self.configure_remap).lower()};"
+
+
+@dataclass
 class ADDRMOD_CALLER_SCOPED(TemplateParameter):
     """Scalar-block multiply: the kernel brackets its executes with the addrmod set/restore helpers."""
 
@@ -180,7 +190,8 @@ class SEED_BROADCAST_TYPE(TemplateParameter):
 
 @dataclass
 class SFPU_BCAST_DIM(TemplateParameter):
-    """Dest-side SFPU row/col broadcast for ``sfpu_binary_bcast_test.cpp``.
+    """Dest-side SFPU row/col broadcast for ``sfpu_binary_bcast_test.cpp`` and
+    ``quasar/eltwise_binary_sfpu_quasar_test.cpp``.
 
     Distinct from :class:`BROADCAST_TYPE`, which selects unpack-A broadcast on
     the pairing kernel. ``None_`` is unused by the 3-tile kernel; pairing and
@@ -611,8 +622,9 @@ class SFPU_UNARY_MAX_MIN_SIGN_MAGNITUDE(TemplateParameter):
 
 @dataclass
 class SFPU_COMPUTE_API_KERNELS(TemplateParameter):
-    """Quasar: run exp / float ADD through ``calculate_exponential`` / ``calculate_sfpu_binary``, the
-    kernels ``exp_tile`` / ``add_binary_tile`` call (HW-implied Dest format), not the op types.
+    """Quasar: run exp / square / float ADD through ``calculate_exponential`` / ``calculate_square`` /
+    ``calculate_sfpu_binary``, the kernels ``exp_tile`` / ``square_tile`` / ``add_binary_tile`` call
+    (HW-implied Dest format), not the op types. Every perf id sets it.
 
     A macro because sfpu_operations_quasar.h selects on ``#ifdef``, like SFPU_UNARY_MAX_MIN_SIGN_MAGNITUDE.
     """
@@ -1121,6 +1133,16 @@ class REDUCE_BLOCK_CT_DIM(TemplateParameter):
         return (
             f"constexpr std::uint32_t REDUCE_BLOCK_CT_DIM = {self.reduce_block_ct_dim};"
         )
+
+
+@dataclass
+class REDUCE_ROWS_PER_DEST(TemplateParameter):
+    """Block reduces per dest section for reduce_block_max_row: reduce r writes DEST[r]."""
+
+    reduce_rows_per_dest: int = 1
+
+    def convert_to_cpp(self) -> str:
+        return f"constexpr std::uint32_t REDUCE_ROWS_PER_DEST = {self.reduce_rows_per_dest};"
 
 
 @dataclass

@@ -8,11 +8,93 @@
 #include <cmath>
 #include <limits>
 #include <algorithm>
+#include <string>
+#include <tuple>
 
 #include <tt-metalium/data_formats/data_format.hpp>  // tt::DataFormat, tt::tile_size
+#include <tt-metalium/utils/math.hpp>
+#include <tt-metalium/data_formats/tile_constants.hpp>
 #include <ttnn/tensor/types.hpp>                 // tt::tt_metal::datatype_to_dataformat_converter
 
 namespace ttnn::prim {
+
+void add_group_norm_mean_rstd_spec(
+    tt::tt_metal::ProgramSpec& spec,
+    tt::tt_metal::ProgramRunArgs& run_args,
+    const std::vector<tt::tt_metal::KernelSpec*>& writers,
+    const std::vector<tt::tt_metal::KernelSpec*>& computes,
+    const GroupNormInputs& tensor_args,
+    uint32_t tile_size,
+    tt::DataFormat data_format) {
+    using namespace tt::tt_metal;
+    if (!tensor_args.mean.has_value() && !tensor_args.rstd.has_value()) {
+        return;
+    }
+    for (KernelSpec* writer : writers) {
+        writer->runtime_arg_schema.runtime_arg_names.insert(
+            writer->runtime_arg_schema.runtime_arg_names.end(),
+            {"stats_owner", "stats_first_batch", "stats_first_group", "stats_width_tiles"});
+    }
+    for (const auto& [stat, name, define] :
+         {std::tuple{&tensor_args.mean, "mean", "MEAN_OUT"}, std::tuple{&tensor_args.rstd, "rstd", "RSTD_OUT"}}) {
+        if (!stat->has_value()) {
+            continue;
+        }
+        const auto& mesh_tensor = stat->value().mesh_tensor();
+        spec.tensor_parameters.push_back(
+            TensorParameter{.unique_id = TensorParamName{name}, .spec = mesh_tensor.tensor_spec()});
+        run_args.tensor_args.emplace(TensorParamName{name}, mesh_tensor);
+        const std::string dfb_name = std::string(name) + "_out";
+        spec.dataflow_buffers.push_back(DataflowBufferSpec{
+            .unique_id = DFBSpecName{dfb_name},
+            .entry_size = tile_size,
+            .num_entries = 1,
+            .data_format_metadata = data_format,
+        });
+        for (KernelSpec* writer : writers) {
+            writer->compiler_options.defines[define] = "1";
+            writer->tensor_bindings.push_back(
+                TensorBinding{.tensor_parameter_name = TensorParamName{name}, .accessor_name = name});
+            writer->dfb_bindings.push_back(DFBBinding{
+                .dfb_spec_name = DFBSpecName{dfb_name},
+                .accessor_name = dfb_name,
+                .endpoint_type = DFBEndpointType::CONSUMER});
+        }
+        for (KernelSpec* compute : computes) {
+            compute->compiler_options.defines[define] = "1";
+            compute->dfb_bindings.push_back(DFBBinding{
+                .dfb_spec_name = DFBSpecName{dfb_name},
+                .accessor_name = dfb_name,
+                .endpoint_type = DFBEndpointType::PRODUCER});
+        }
+    }
+}
+
+void add_group_norm_mean_rstd_writer_args(
+    tt::tt_metal::ProgramRunArgs::KernelRunArgs::RuntimeArgValues& values,
+    const tt::tt_metal::CoreCoord& core,
+    const GroupNormInputs& tensor_args,
+    uint32_t out_tile_start_id,
+    uint32_t width_tiles,
+    uint32_t height_tiles_per_batch,
+    uint32_t channels_per_group,
+    uint32_t tile_width) {
+    if (!tensor_args.mean.has_value() && !tensor_args.rstd.has_value()) {
+        return;
+    }
+    const uint32_t start_row = out_tile_start_id / width_tiles;
+    // mean/rstd are [1, 1, N, num_groups] in 32x32 tiles.
+    const uint32_t num_groups = tensor_args.input.padded_shape()[3] / channels_per_group;
+    tt::tt_metal::AddRuntimeArgsForNode(
+        values,
+        core,
+        {
+            {"stats_owner", static_cast<uint32_t>(start_row % height_tiles_per_batch == 0)},
+            {"stats_first_batch", start_row / height_tiles_per_batch},
+            {"stats_first_group", (out_tile_start_id % width_tiles) * tile_width / channels_per_group},
+            {"stats_width_tiles", tt::div_up(num_groups, tt::constants::TILE_WIDTH)},
+        });
+}
 
 uint32_t GroupNormPadCorrection::scaler_bits(uint32_t reduce_factor_w) const {
     const float sc =

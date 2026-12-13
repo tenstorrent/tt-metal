@@ -117,9 +117,6 @@ class TtIndexerBase:
 
     key_only = False  # set per instance by the DSA constructor; variants with their own __init__ keep this
 
-    # score()/forward() accept qr already reduced to this TP rank's query rows (qr_tp_local=True).
-    accepts_tp_local_qr = True
-
     # --- DSA ownership: weight names, config-field detection, host/cache API. ttMLA routes all
     # indexer weight-name / config-field / cache-file / placeholder decisions through these so the
     # DSA facts live here, not in ttMLA. Mirrors dense ttMLA's check/build/convert cache pattern.
@@ -310,16 +307,16 @@ class TtIndexerBase:
         # (per-layer PCC gate confirms). weights_proj (per-head gate) stays bf16 — the gate is precision-sensitive.
         # key_only (a KV-only layer only writes index keys): skip the query-side wq_b and weights_proj.
         result = {
-            "wq_b": None
-            if key_only
-            else repl(
-                wq_b, cls._cache_short_name("indexer.wq_b"), transpose=True, dtype=cls.WEIGHT_DTYPES["indexer.wq_b"]
+            "wq_b": (
+                None
+                if key_only
+                else repl(
+                    wq_b, cls._cache_short_name("indexer.wq_b"), transpose=True, dtype=cls.WEIGHT_DTYPES["indexer.wq_b"]
+                )
             ),  # [q_lora_rank, H_idx*D_idx] replicated (all heads)
             "wk": shard(wk, 0, "wk", dtype=cls.WEIGHT_DTYPES["indexer.wk"]),  # [dim, D_idx] sharded on dim
-            "weights_proj": None
-            if key_only
-            else shard(
-                wproj, 0, "weights_proj", dtype=cls.WEIGHT_DTYPES["indexer.weights_proj"]
+            "weights_proj": (
+                None if key_only else shard(wproj, 0, "weights_proj", dtype=cls.WEIGHT_DTYPES["indexer.weights_proj"])
             ),  # [dim, H_idx] sharded on dim
             "k_norm": repl(knorm, "k_norm", dtype=cls.WEIGHT_DTYPES["indexer.k_norm"]),  # [D_idx]
             "k_norm_bias": repl(knorm_b, "k_norm_bias", dtype=cls.WEIGHT_DTYPES["indexer.k_norm_bias"]),  # [D_idx]
@@ -932,7 +929,7 @@ class TtIndexerBase:
 
         # Select the indexer's query rows BEFORE the replicated Q projection/RoPE/Hadamard.
         # Keep the original shared latent alive: the main MLA Q stem consumes it after this forward.
-        # qr_tp_local: the caller already reduced the q_a latent to these rows (see ttMLA._q_a_latent_tp_rows).
+        # qr_tp_local: the caller already reduced the q_a latent to these rows (see ttMLA._qkv_a_latent_tp_rows).
         tpsp = self.tp_factor > 1
         qr_local = ttnn.mesh_partition(qr, dim=2, cluster_axis=self.tp_axis) if tpsp and not qr_tp_local else qr
         sq_local = seq_len // self.tp_factor
@@ -1232,8 +1229,6 @@ class TtCsaIndexer(TtIndexerBase):
     ``index_entries`` are compressed-entry counts, while ``active_seq_len_local`` and forward's
     ``seq_len`` remain token counts.
     """
-
-    accepts_tp_local_qr = False  # forward() takes the full q_a latent
 
     WEIGHT_NAMES = (
         "compressor.indexer.q_b_proj",

@@ -284,9 +284,9 @@ case "${MODEL}" in
     # a chunk's time does not depend on the slot count. Capacity on the MoE block, each stage alone on one 8x4 galaxy
     # with real weights and the 1M request: G1 binds (35 fits, 36 runs out on the DSA indexer score buffer at trace
     # capture), G2 fits 37, and 32 fits on all four stages.
-    # Gated on perf_baselines.json glm54/sc4 at @1020k (throughput and TTFT, two-sided). No chunk_time: the summary
-    # does not split a looped model's acks by stage. Still demand a measurement, so a run that measured nothing
-    # cannot pass green.
+    # Gated on perf_baselines.json glm54/sc4 at @1020k (throughput and TTFT, two-sided). The summary reports chunk_time
+    # per stage (each rank logs the ids its passes ack under), but it is not gated yet: glm54 has no chunk_time
+    # baseline. Still demand a measurement, so a run that measured nothing cannot pass green.
     REQUIRE_TPS="${PREFILL_REQUIRE_TPS:-1}"
     # Four galaxies bring up 106 traced layer passes: all 4 ranks entered the request loop 235 s after launch in run
     # 45418316719 (d20054ac6ca, TtMoe). The MoE block lays out each layer's routed experts at the first forward, which
@@ -303,27 +303,6 @@ case "${MODEL}" in
       # Gated on perf_baselines.json glm54/sc1 at @1020k, as sc4 is on glm54/sc4.
       READY_RANKS=1
       SC1_NUM_USERS="${PREFILL_NUM_USERS:-5}"
-    fi
-    # Per-run /dev/shm names in CI (MINFRA-2672). The runner creates its layer-completion ring, the scheduler ack
-    # segment and the H2D descriptor afresh under fixed names, after removing a prior run's; a host can keep another
-    # user's leftover that this job may not remove (a root-owned ring_0 failed runs 48367813203 and 48372683094). The
-    # service id names the ack segment and the H2D descriptor, which the runner and producer both derive from it; the
-    # ring base names the runner's ring. A caller's value wins; manual runs keep the defaults (ds_prefill).
-    if [ -n "${GITHUB_RUN_ID:-}" ]; then
-      : "${PREFILL_H2D_SERVICE_ID:=glm54_${CONFIG}_${GITHUB_RUN_ID}_${GITHUB_RUN_ATTEMPT:-1}}"
-      : "${PREFILL_LAYER_COMPLETION_RING:=/tt_prefill_layer_completion_ring_${PREFILL_H2D_SERVICE_ID}}"
-    fi
-    # tt-run does not forward PREFILL_*: pass both to the ranks, and the service id to the producer.
-    if [ -n "${PREFILL_H2D_SERVICE_ID:-}" ]; then
-      [[ "${PREFILL_H2D_SERVICE_ID}" =~ ^[A-Za-z0-9_.-]+$ ]] ||
-        { echo "PREFILL_H2D_SERVICE_ID must be letters, digits, '_', '-' or '.', got '${PREFILL_H2D_SERVICE_ID}'" >&2; exit 2; }
-      RUNNER_ENV+=" export PREFILL_H2D_SERVICE_ID=${PREFILL_H2D_SERVICE_ID};"
-      PRODUCER_ENV+=" export PREFILL_H2D_SERVICE_ID=${PREFILL_H2D_SERVICE_ID};"
-    fi
-    if [ -n "${PREFILL_LAYER_COMPLETION_RING:-}" ]; then
-      [[ "${PREFILL_LAYER_COMPLETION_RING}" =~ ^/[A-Za-z0-9_.-]+$ ]] ||
-        { echo "PREFILL_LAYER_COMPLETION_RING must be '/' then letters, digits, '_', '-' or '.', got '${PREFILL_LAYER_COMPLETION_RING}'" >&2; exit 2; }
-      RUNNER_ENV+=" export PREFILL_LAYER_COMPLETION_RING=${PREFILL_LAYER_COMPLETION_RING};"
     fi
     ;;
   kimi_k3)
@@ -453,6 +432,28 @@ case "${MODEL}" in
   *) REQUIRE_BASELINE=0 ;;
 esac
 PRODUCER_ENV="export PREFILL_PRODUCER_MANIFEST='${MANIFEST}'; ${PRODUCER_ENV}"
+
+# Per-run /dev/shm names in CI (MINFRA-2672). The runner creates its layer-completion ring, the scheduler ack segment
+# and the H2D descriptor afresh under fixed names, after removing a prior run's; CI containers share a host's /dev/shm,
+# and a killed job can leave a root-owned ring this job may not remove. The service id names the ack segment and the
+# H2D descriptor, which the runner and producer both derive from it; the ring base names the runner's ring. A caller's
+# value wins; manual runs keep the defaults (ds_prefill).
+if [ -n "${GITHUB_RUN_ID:-}" ]; then
+  : "${PREFILL_H2D_SERVICE_ID:=${RUN_NAME}_${CONFIG}_${GITHUB_RUN_ID}_${GITHUB_RUN_ATTEMPT:-1}}"
+  : "${PREFILL_LAYER_COMPLETION_RING:=/tt_prefill_layer_completion_ring_${PREFILL_H2D_SERVICE_ID}}"
+fi
+# tt-run does not forward PREFILL_*: pass both to the ranks, and the service id to the producer.
+if [ -n "${PREFILL_H2D_SERVICE_ID:-}" ]; then
+  [[ "${PREFILL_H2D_SERVICE_ID}" =~ ^[A-Za-z0-9_.-]+$ ]] ||
+    { echo "PREFILL_H2D_SERVICE_ID must be letters, digits, '_', '-' or '.', got '${PREFILL_H2D_SERVICE_ID}'" >&2; exit 2; }
+  RUNNER_ENV+=" export PREFILL_H2D_SERVICE_ID=${PREFILL_H2D_SERVICE_ID};"
+  PRODUCER_ENV+=" export PREFILL_H2D_SERVICE_ID=${PREFILL_H2D_SERVICE_ID};"
+fi
+if [ -n "${PREFILL_LAYER_COMPLETION_RING:-}" ]; then
+  [[ "${PREFILL_LAYER_COMPLETION_RING}" =~ ^/[A-Za-z0-9_.-]+$ ]] ||
+    { echo "PREFILL_LAYER_COMPLETION_RING must be '/' then letters, digits, '_', '-' or '.', got '${PREFILL_LAYER_COMPLETION_RING}'" >&2; exit 2; }
+  RUNNER_ENV+=" export PREFILL_LAYER_COMPLETION_RING=${PREFILL_LAYER_COMPLETION_RING};"
+fi
 
 # A PP model carries its descriptor in its rank binding, so only the discovery path needs one.
 if [ "${PP_RANKS}" -eq 0 ]; then

@@ -109,6 +109,7 @@ def run_test_linear_impl(
     chunk_sizes=None,
     broadcast_gate=True,
     fuse_swiglu=False,
+    situ_betas=None,
     residual_memory_config=ttnn.DRAM_MEMORY_CONFIG,
     gate_memory_config=ttnn.DRAM_MEMORY_CONFIG,
     num_buffers_per_channel=48,
@@ -206,7 +207,15 @@ def run_test_linear_impl(
             torch_output = torch_output + bias_input
         if fuse_swiglu:
             first, second = torch.chunk(torch_output, 2, dim=-1)
-            torch_output = first * torch.nn.functional.silu(second)
+            if situ_betas is None:
+                torch_output = first * torch.nn.functional.silu(second)
+            else:
+                # SiTU-GLU (ttnn.situ_glu): beta tanh(gate / beta) sigmoid(gate) * linear_beta tanh(up / linear_beta)
+                beta, linear_beta = situ_betas
+                gate, up = second, first
+                torch_output = (beta * torch.tanh(gate / beta) * torch.sigmoid(gate)) * (
+                    linear_beta * torch.tanh(up / linear_beta)
+                )
         if fuse_addcmul:
             torch_output = torch.addcmul(torch_addcmul_a, torch_output, torch_addcmul_b, value=addcmul_scalar)
 
@@ -313,6 +322,8 @@ def run_test_linear_impl(
                 chunks=chunks,
                 chunk_sizes=list(chunk_sizes) if chunk_sizes else [],
                 fuse_swiglu=fuse_swiglu,
+                situ_beta=situ_betas[0] if situ_betas else None,
+                situ_linear_beta=situ_betas[1] if situ_betas else None,
                 transpose_core_grid=transpose_core_grid,
                 dtype=output_dtype,
             )
@@ -445,6 +456,7 @@ def run_test_linear(
     chunk_sizes=None,
     broadcast_gate=True,
     fuse_swiglu=False,
+    situ_betas=None,
     residual_memory_config=ttnn.DRAM_MEMORY_CONFIG,
     gate_memory_config=ttnn.DRAM_MEMORY_CONFIG,
     num_buffers_per_channel=48,
@@ -568,6 +580,7 @@ def run_test_linear(
         chunk_sizes=chunk_sizes,
         broadcast_gate=broadcast_gate,
         fuse_swiglu=fuse_swiglu,
+        situ_betas=situ_betas,
         residual_memory_config=residual_memory_config,
         gate_memory_config=gate_memory_config,
         num_buffers_per_channel=num_buffers_per_channel,
@@ -1732,8 +1745,21 @@ def test_linear_output_dtype(
             9,
             0,
         ],
+        # Wormhole T3K, a ring of 4 along mesh axis 1 (test_linear's 2x4links1): the fused SiLU-GLU on Wormhole
+        [
+            (2, 4),
+            {"fabric_config": ttnn.FabricConfig.FABRIC_1D, "trace_region_size": 90112},
+            ttnn.Topology.Ring,
+            1,
+            4,
+            0,
+            1,
+            4,
+            4,
+            1,
+        ],
     ],
-    ids=["bh4x8links2"],
+    ids=["bh4x8links2", "t3k_ring"],
     indirect=["mesh_device", "device_params"],
 )
 @pytest.mark.parametrize("use_bias", [False, True], ids=["no_bias", "bias"])
@@ -1745,6 +1771,8 @@ def test_linear_output_dtype(
     ],
     ids=["3072x5120x1280", "3072x5120x3840"],
 )
+# The fused GLU: SwiGLU, or SiTU-GLU at Kimi-K3's betas and at another pair (the kernel takes the caller's betas).
+@pytest.mark.parametrize("situ_betas", [None, (4.0, 25.0), (2.5, 10.0)], ids=["silu", "situ_k3", "situ_2.5_10"])
 def test_linear_swiglu(
     mesh_device,
     M,
@@ -1764,13 +1792,16 @@ def test_linear_swiglu(
     tp_axis,
     cluster_axis,
     use_bias,
+    situ_betas,
 ):
-    """Ring-fused all_gather_minimal_matmul_async with FUSE_SWIGLU.
+    """Ring-fused all_gather_minimal_matmul_async with FUSE_SWIGLU (SiTU-GLU with situ_betas).
 
     The (replicated) weight is the packed [gate|up] of width 2N, tile-pair interleaved so each
     ring device's N-slice holds whole pairs; the op emits silu(gate)*up of width N in one matmul.
     N here is the OUTPUT width (weight width is 2N).
     """
+    if situ_betas is not None and mesh_device.arch() != ttnn.device.Arch.BLACKHOLE:
+        pytest.skip("SiTU-GLU is Blackhole only")
     submesh = _create_cluster_submesh(mesh_device, cluster_axis)
     check_result = run_test_linear(
         submesh,
@@ -1792,6 +1823,7 @@ def test_linear_swiglu(
         use_bias=use_bias,
         cluster_axis=cluster_axis,
         fuse_swiglu=True,
+        situ_betas=situ_betas,
     )
     for c in range(1):
         for i in range(submesh.get_num_devices()):
