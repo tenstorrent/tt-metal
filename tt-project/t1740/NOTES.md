@@ -632,3 +632,23 @@ Port-arm plan (nothing edited, staged or sent at 08:51 PST):
   the mm4 proof line, `python_env/bin/python tt-project/t1740/swap/secs1770.py t1770lx-served t1770lx-served-mm4`,
   note `ROWS port arm a:`, reply to sulphur (`ttp note --reply 2d7faed7a749c5f4`), `ttp obligation progress o772`.
   Then clean the lane (cleanlane1770.sh yyz2-d30u08 9962 under `ttp lock yyz2-d30u08`), wait on lxlong243b.
+
+## Run 6991, 09:21 PST 12-13: arm a read and sent
+
+- Arm a (job port-mm4-1, yyz2-d30u08, tree 3dba04a274bc; proof `exp_ring=False sdpa_cfg=HiFi4 blocks_hifi4=50/50
+  sdpa_mm=HiFi4 qkv=HiFi2 ff1=HiFi2`). Bright end of B1 at frames 8/24/96/120/194, full range:
+  seed 44 stock +2.10/+2.10/+2.45/+2.33/+2.33, arm a +1.63/+1.63/+1.86/+1.63/+1.86 (MAX +1.86);
+  seed 42 stock +3.49/+3.73/+4.66/+4.66/+4.54, arm a +3.14/+3.49/+4.54/+4.54/+4.66 (MAX +4.66).
+  Dark end seed 42: stock -1.51/-1.86/-2.33/-2.33/-1.98, arm a -1.28/-1.63/-2.10/-2.10/-2.33 (a contrast gain, not a
+  plain offset); seed 44 dark -0.35 to -0.70 in both.
+  By RULE.txt arm a is NOT the answer (seed 42 stays over 2.0).
+- Seconds: stock steady 10.98 s = 4 x 2.244 + 0.55 + 1.46 (load 32.7; cold 34.30); arm a steady 15.00 s = 4 x 3.242 +
+  0.56 + 1.47 (load 14.4; cold 32.61). Arm a costs 1.00 s a forward, 4.0 s a clip.
+- Sent: notes `ROWS port stock`, `ROWS port arm a`, `NEED code: fold precision`; reply to sulphur filed as
+  896c08be5e441b3d; `ttp obligation progress o772` at 09:13 PST. Update o788 (message 5339) acked: not this task's.
+- New: tt-project/t1740/lx243.sh (commit 5766d686fdc9): model-free fetch, encode and read of the 243-frame reference
+  (rows in /home/smarton/fasth3/data/t1740/lx243/rows.txt, b1.txt). Use it as `on_pass_cmd` of the wait on lxlong243b.
+- Chain went on to arm a2 at 09:18:54 PST (label t1770lx-served-mm4all, job tag port-mm4all).
+- NEXT: when $TTP_RUN_DIR/chain1770.rc exists: read port-t1770lx-served-mm4all.txt, proof line, secs1770.py, note
+  `ROWS port arm a2:` (+ sulphur reply); clean the lane (ledger 9962); obligation progress; hand off `waiting` on
+  lxlong243b with on_pass_cmd `bash tt-project/t1740/lx243.sh`.
