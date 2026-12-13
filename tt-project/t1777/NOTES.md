@@ -10,8 +10,38 @@ State at 11:08 PST 12-13 (run 7031):
   Log tt-project/state/runs/7031/chain1777.log, /home/smarton/fasth3/data/stream-2p2/chain/<tag>.log; rc file
   tt-project/state/runs/7031/chain1777.rc (a later run: read CHAIN_END in the chain log instead).
 
-Next step (exact): on CHAIN_END rc=0 run plan steps 3 to 5 below. Launch lines for step 4 as in t1771/NOTES.md
-(`grep -n detach tt-project/t1771/NOTES.md`), names 1777.
+## State at 11:13 PST 12-13 (run 7031): the device job is done, the reads run detached
+
+- Device job t1777-em-b1777-1-190503: 237 s, rc 0, 12 rows, CHAIN_END rc=0, twin equal by bytes. same1777.py: SAME_END
+  rc=0 (as served and 3+2 equal task 1771's by latent, frames and noise; 2+2 draws equal 3+2's).
+- Seconds (/home/smarton/fasth3/data/stream-2p2/SECONDS.md, residue 0.000), seeds 42/43/44:
+  2+2 8.07 / 7.73 / 8.38, mean 8.06 s (load1 55.7 / 53.2 / 51.6): 2 x 0.66 small + 2 x 1.88 full = 5.09 s of forwards,
+  upscale 0.31-0.39, between 0.28-0.39, encodes 0.50-0.66, decodes 1.56-1.72, rest 0.06-0.08.
+  3+2 8.50 / 8.55 / 8.49, mean 8.51 s (load 50-64; 8.37 s in task 1771 at load 16). As served 9.27 / 9.29 / 9.22, mean 9.26 s
+  (load 85-115). The host was loaded by another party's work: host parts of 2+2 are 0.1-0.4 s over task 1771's calm
+  ones (upscale 0.28, between 0.26, encodes 0.46, decodes 1.56, rest 0.07 = 2.63 s; with them 2+2 is about 7.72 s).
+- FIRST note sent 11:10 PST. READ-1777.txt (how the rule is read) and verdict1777.py committed b22dded8ce83 before
+  any clip was measured.
+- Detached 11:11 PST in run 7031: fin1777 (reuse, pack done; fetch of 534 MB takes about 30 min; then unpack, measure,
+  score on the device backend), eq1777 (waits for fin/measure.done), post1777 (POST_WAIT=1), tail1777 (restarts
+  fin/eq/post after a busy lock). Wait check:
+  `ttp detach --check /home/smarton/fasth3/tt-metal/tt-project/state/runs/7031/tail1777.rc`.
+
+Next step (exact), once tail1777.rc is there:
+1. `tail -n 2 /home/smarton/fasth3/data/stream-2p2/{fin/fin.log,eq/eq.log,post/post.log}` (FIN_END, EQ_END, POST_END rc=0).
+2. `python3 tt-project/t1777/verdict1777.py > /home/smarton/fasth3/data/stream-2p2/VERDICT.md` (last line VERDICT_END);
+   read /home/smarton/fasth3/data/stream-2p2/measures/em-b1777/TABLE.md (VBench device rows; a 2+2 line within 0.002 of
+   its bar gets a CPU score through fasth3-score), eq/EQ.md, the pairs and sheets under
+   /home/smarton/fasth3/private/eros-mystic-levers/ (pair-em-b1777-s*.mp4, pair-32v22-1777-s*.mp4, sheet-1777-s*.png):
+   look at one sheet.
+3. `ttp note "ROWS stream 2+2: holds|does not hold ..."` (per-seed figures beside as served and 3+2, stage split, gap to
+   8.0 s, open cuts). If it holds: `ttp note --to sulphur` (at most 1000 chars, shell length guard, ends
+   "[Authored by AI]": keys = 3+2's with MINIMAX_H3_LOWRES_STEPS=2; seconds; "a split recipe for first+last and stream
+   clips is served only on the owner's agent's word after the serving project's one-box proof and the agent's look at its
+   clips"), then `ttp note "SENT stream 2+2: <note id>"`. If not: send nothing, name the figure and seed.
+4. Box cleanup under `ttp lock --cpu yyz2-d30u08`: rm my files (ledger 9979's undo), `ttp machines change close 9979`;
+   tree-3dba04a274bc and ledger 9974 only if no other tasks/*.env names it and no process uses it, else extend 9974.
+5. `tp-commit --check`; result.json (cells s42, s43, s44; no_push; message = the whole answer).
 
 Plan:
 1. `ttp note "RATE: stream 2+2 ..."`, then `stage1777.sh yyz2-d30u08 tree-3dba04a274bc` and a ledger entry for my files.
