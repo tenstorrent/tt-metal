@@ -80,6 +80,7 @@ void kernel_main() {
     if constexpr (skip_padding) {
         padded_rows = read_padded_rows(padding_args, get_write_ptr(CB_PADDING_SCRATCH) + PADDING_SCRATCH_WRITER_OFFSET);
     }
+    bool zero_tile_ready = false;
     uint32_t slot = 0;
     for (uint32_t block = 0; block < row_blocks; ++block) {
         if constexpr (has_shared && !skip_padding) {
@@ -159,18 +160,19 @@ void kernel_main() {
             const uint32_t units = (hidden_tiles / block_tiles) * owned_row_tiles * column_groups;
             const uint32_t sp_row_first_row = first_row - my_position * tt::constants::TILE_HEIGHT * owned_row_tiles;
             const uint32_t zero_tile = get_write_ptr(CB_PADDING_SCRATCH) + PADDING_SCRATCH_ZERO_TILE_OFFSET;
-            bool filled = false;
             for (uint32_t unit = worker_index; unit < units; unit += num_workers) {
                 const uint32_t row_tile = unit / column_groups, column_group = unit % column_groups;
                 if (padded_tile_real(padded_rows, sp_row_first_row, row_tile)) {
                     continue;
                 }
-                if (!filled) {
-                    volatile tt_l1_ptr uint32_t* words = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(zero_tile);
-                    for (uint32_t i = 0; i < tile_bytes / sizeof(uint32_t); ++i) {
-                        words[i] = 0;
+                if (!zero_tile_ready) {
+                    // The zero tile has its own scratch space and stays valid across row blocks.
+                    static_assert(tile_bytes % MEM_ZEROS_SIZE == 0);
+                    for (uint32_t offset = 0; offset < tile_bytes; offset += MEM_ZEROS_SIZE) {
+                        noc_async_read(get_noc_addr(MEM_ZEROS_BASE), zero_tile + offset, MEM_ZEROS_SIZE);
                     }
-                    filled = true;
+                    noc_async_read_barrier();
+                    zero_tile_ready = true;
                 }
                 for (uint32_t column = 0; column < worker_columns; ++column) {
                     noc_async_write(
