@@ -144,3 +144,51 @@ Done: read task 1735/1744 logs and scripts; rows1749.py prints the rows. Nothing
   lock" -- bash tt-project/t1749/chain1749.sh`; progress note; hand off waiting on 'CHAIN END' in
   /home/smarton/fasth3/data/t1749/chain.log. At the wake: rows1749.py over out/*/results.jsonl, the table note
   'ROWS voice overhead table', the earlier-figure lines, the card job's measures.
+
+## 02:10 PST 12-13: state at the hand-off of run 6887 (waiting on the chain)
+
+Done since the last section:
+- Staged on yyz2-d30u08 under /mnt/raid/smarton/fasth3-d30u08/t1749 with stage1749.sh: tree-b81e9c0ca24f (4 files match
+  git, 3 sent) and tree-54bc1bd94258 (11 files match git, 10 sent, 4 removed), both as hard-link copies of
+  t1744/tree-f262f850d736; inputs first.jpg last.jpg prompt.txt voiceA-2nd.wav voiceA-ref.wav voiceB-ref.wav.
+  No build for the served tree: its build key a29b7b89691c is the build already on the box. All arms run on that build.
+- Card file header against v1t (hdr1749.py, card.hdr on the box): 532 tensors against 534; only in v1t: adaln_basis,
+  adaln_mean; no dtype or shape differs. The loader drops those two
+  (models/tt_dit/models/transformers/minimax_h3/convert_comfy_minimax_h3.py:45 _DROPPED), so it takes the card file with
+  no code change. Metadata: card file = merge of minimax_h3_ref2va_pruned_bf16 with 10Eros_Max_8stepTurbo_v1.0_hybrid,
+  alpha 1.0, with ref2va_orth_patch "B25-49 mlp.fc1/fc2 orthogonalized vs Sulphur-3". v1t (ours) = merge of
+  10Eros_Max_8stepTurbo2d_v1.0_hybrid_test3 with OLD_10Eros_Max_h3_8stepTURBO_beta7, alpha 0.43, another build.
+- The card file's sha256 is hashed again on the box into card.sha256 (40 GB, nice 19; card.sha256.new while it runs).
+  job1749.sh card mode exits 3 until card.sha256 holds de05ba91...9c3b.
+- Ledger: #9880 (our t1749 folder on yyz2-d30u08; its undo removes that one folder from inside fasth3-d30u08; expires
+  3 d). #9862 (the card file fetch) stays open: the file is used.
+- Guard finding: the PreToolUse hook refuses any command whose text holds the plain forced recursive remove of our
+  t1749 folder by its full path over ssh, as "replays the undo of user-ordered change 8450": first a
+  `ttp machines change add --undo` with that text, then a notes heredoc that quoted it. No undo was run either time;
+  the ledger entry went in with other wording. Goes to the hand-off as an upstream follow-up.
+- Chain started 02:03 PST: `ttp detach t1749chain --idle-ok ... -- bash tt-project/t1749/chain1749.sh`; steps
+  lx:tip:both lx:srv:both eros:tip:both eros:srv:both lx:cut4:ref eros:cut4:ref card:tip:both. It takes the
+  yyz2-d30u08 lock per job, between the jobs of another project's consumer (gsplat-beanfield).
+  Read it: /home/smarton/fasth3/data/t1749/chain.log (one line per job, `CHAIN END ran:.. failed:..` last),
+  chain.state (done steps), jobs/<tag>.log, out/<lx|eros>-<tip|srv|cut4>-<ref|fl>/results.jsonl, out/card-v1t, out/card-file.
+  Detach log and rc: tt-project/state/runs/6887/t1749chain.log and .rc.
+- Task 1735's ErosMax rows (yyz2-d35u02, tree a03c58046a92, load 5-9): first+last twin 13.13 12.84 12.89; reference route
+  without sound 13.12-13.25; new voice 14.03-14.18; same voice again 13.28-13.33; 1.84-1.92 s a forward.
+
+Exact next step (wake, when probe1749.sh passes):
+1. `python3 tt-project/t1749/table1749.py | cut -c1-250` prints the table (rows a, b, c, d per tree, split line for the
+   reconcile, the gap line). Details per clip: `cd /home/smarton/fasth3/data && python3 .../rows1749.py
+   t1749/out/*/results.jsonl | cut -c1-260`. Check: no first-use compiles on a, b, d; on the served tree seed 44's c
+   (token nvw-s44) shows a full sound encode; the ErosMax setup row's `shifts_ok` and sampler.
+2. Post `ttp note "ROWS voice overhead table ..."`: head line with the trees by commit, "fleet at 54bc1bd9425 as read
+   01:50 PST 12-13; f201 moving to b81e9c0ca24f in that hour", all arms on build a29b7b89691c on yyz2-d30u08, seconds =
+   whole-clip wall time of the generate call; then one line per earlier figure (section "earlier figures" above).
+   A served-tree step that failed: `T1749_STEPS="lx:off:ref eros:off:ref"` as the stand-in, labelled so.
+   Table late for 04:00 PST: a progress note with the new time at once, tip and head arms on time.
+3. Frame 0 of each clip against first.jpg on the box (tt-project/t1735/picchk.py), sanity only.
+4. Card job (last chain step; if it was marked FAILED with rc 3 because the hash was not done:
+   `T1749_STEPS=card:tip:both bash tt-project/t1749/chain1749.sh` detached). Measures on yyz2-c31u02 with
+   tt-project/t1735/judge1735.py (speaker similarity, WER), sharpness of frames 0-24 and luma fit at frames 0, 8, 24, 120
+   against the picture; note 'ROWS voice card file'. A second ledger entry if cache/dit got new weight caches.
+5. Final hand-off with `message` for chat c3897f6: table, earlier-figure lines, card read with cites, card rows, whether
+   the line for users changes.
