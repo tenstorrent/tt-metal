@@ -508,6 +508,36 @@ def test_warmup_runs_a_balanced_pins_rung_on_the_table_canvas_too(monkeypatch):
     assert pipeline._table_key_request(77824, request) is None, "the off value leaves the rung one key"
 
 
+def test_warmup_of_named_rungs_binds_them_all_then_captures_them_and_runs_nothing_else(monkeypatch):
+    """A host's own ladder, set after the load: the rungs its requests land on are cold until it names them."""
+    pipeline = _built_base_pipeline()
+    pipeline.dynamic_length, pipeline.trace_audio, pipeline.trace_denoise = False, True, True
+    pipeline.bucket_ladder, pipeline._buckets = (73728, 77824, 79872, 81920), {}
+    ran, captured = [], set()
+
+    def run_forced(rung, prompt, request):
+        assert pipeline.trace_audio, "audio decodes as served: an untraced decode beside a live trace raises"
+        state = pipeline._buckets.setdefault(rung, pm._BucketState())
+        ran.append((rung, request["references"], "capture" if state.warm else "bind"))
+        captured.update({rung} if state.warm else ())
+        state.warm = state.warm_table = True
+
+    monkeypatch.setattr(pipeline, "_run_forced", run_forced)
+    monkeypatch.setattr(pipeline, "_rung_captured", captured.__contains__)
+    monkeypatch.setattr(pm, "_is_host_rank", lambda: False)
+    shape = dict(num_frames=124, height=768, width=1344)
+    requests = {79872: dict(shape, references="audio"), 81920: dict(shape, references="pictures")}
+    for _ in range(2):  # the second call finds both rungs warm and captured
+        pipeline.warmup(rungs=tuple(requests), rung_requests=requests)
+        assert ran == [
+            (81920, "pictures", "bind"),
+            (79872, "audio", "bind"),
+            (81920, "pictures", "capture"),
+            (79872, "audio", "capture"),
+        ]
+    assert set(pipeline._buckets) == set(requests) and (pipeline.trace_audio, pipeline._warming) == (True, False)
+
+
 @pytest.mark.parametrize(
     ("cls", "task", "mesh", "blackhole", "flag", "rungs"),
     [

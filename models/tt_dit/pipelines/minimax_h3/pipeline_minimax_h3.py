@@ -3510,15 +3510,24 @@ class MiniMaxH3Pipeline(PipelineAPIMixin):
         width: int | None = None,
         aspect_ratio: tuple[int, int] = (16, 9),
         rung_requests: Mapping[int, dict] | None = None,
+        rungs: Sequence[int] | None = None,
     ) -> None:
         """
         Buffer allocation and, when tracing, trace capture. A bucketed pipeline compiles one program set
         per rung, a dynamic-length one warms its single set at the capacity point, the shortest request and
         one point per uncovered class; the legacy unbucketed pipeline has nothing bounded to warm. Both end
         with `lowres_default_requests`, each run as served.
+
+        `rungs` binds only those rungs of the ladder in use (on a traced denoise it then captures their
+        traces) and runs nothing else. It is for a host that set its own `bucket_ladder` after the load or
+        dropped its buckets on a model switch: the first request at a cold rung compiles the rung's programs
+        in its first step, and on a traced denoise it also drops the traces of every other rung. Name every
+        rung the host serves in one call, each with its request in `rung_requests`.
         """
         if not (self.bucket_denoise or self.dynamic_length):
             return
+        if rungs is not None and not self.bucket_denoise:
+            return  # a dynamic-length pipeline has one program set, warmed at the load
         generation_kwargs = dict(
             image=image,
             last_image=last_image,
@@ -3530,10 +3539,11 @@ class MiniMaxH3Pipeline(PipelineAPIMixin):
         )
         overrides = dict(rung_requests or {})
         # Warmup generations decode audio untraced so every program is compiled before any trace
-        # is captured; `_capture_audio` is the only place audio traces are taken.
+        # is captured; `_capture_audio` is the only place audio traces are taken. A `rungs` call comes on a
+        # live host, where an untraced decode beside a live audio trace raises: there audio decodes as served.
         trace_audio = self.trace_audio
         self._warming_audio_trace = trace_audio
-        self.trace_audio = False
+        self.trace_audio = trace_audio and rungs is not None
         self._log_generation = False
         self._warming = True
         try:
@@ -3545,7 +3555,10 @@ class MiniMaxH3Pipeline(PipelineAPIMixin):
             if self.dynamic_length:
                 fitted = self._warm_denoise_envelope(prompt, generation_kwargs, overrides)
             else:
-                fitted = self._warm_denoise_buckets(prompt, generation_kwargs, overrides)
+                fitted = self._warm_denoise_buckets(prompt, generation_kwargs, overrides, rungs)
+            if rungs is not None:
+                self._capture_denoise(prompt, fitted, overrides)
+                return
             # Diagnostic mode (MINIMAX_H3_WARMUP_SKIP_DECODE_WARM=1): skip the decode length/canvas warms
             # (the audio length warm has hung on this mesh). An audio capture needs the eager warm of every
             # length it captures (it prepares the trace's CCL buffers), so with audio traced that warm stays.
@@ -3569,13 +3582,13 @@ class MiniMaxH3Pipeline(PipelineAPIMixin):
             self(prompt, **request)
 
     def _warm_denoise_buckets(
-        self, prompt: str, generation_kwargs: dict, overrides: Mapping[int, dict]
+        self, prompt: str, generation_kwargs: dict, overrides: Mapping[int, dict], rungs: Sequence[int] | None = None
     ) -> dict[int, dict]:
-        """Bind each rung's buffers. Returns the request that fit each rung, for `_capture_denoise`."""
+        """Bind the buffers of each rung, or of `rungs` only. Returns the request that fit each rung."""
         fitted: dict[int, dict] = {}
         shrunk = generation_kwargs
         host = _is_host_rank()
-        bind_rungs = sorted(self.bucket_ladder, reverse=True)
+        bind_rungs = sorted(self.bucket_ladder if rungs is None else rungs, reverse=True)
         if host:
             _tqdm_spacer()
         for rung in tqdm.tqdm(
