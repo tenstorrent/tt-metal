@@ -19,8 +19,12 @@ rm9908.log / rm9908.rc (detached job `rm9908`, queued behind the box lock that t
 - Running task 1783 uses it as the link-dest base of its staged tree (tt-project/t1783/go1783.sh, stage1783.sh;
   entry 10016). Left in place; end moved from 2026-12-16 10:37 PST to 2026-12-17 10:37 PST; text names task 1783.
 
-## Not covered by any entry
-- bin/jobda1755.sh and folder t1755da (task 1755's) on the box: not named by entry 9908, not removed.
+## Not covered by entry 9908 (now entry 10045)
+- Task 1755's files that entry 9908 did not name, left in place: bin/jobda1755.sh, folder t1755da (280 MB),
+  jobs/jobda1755-{eros,lx}-1.{log,rc} and eight small jobs/t1755k* folders. All owned by smarton, no symlinks,
+  no process names them; bin/jobda1761.sh (done task 1761, entry 9940) is the only other file naming t1755da.
+- Recorded as entry 10045 at 15:18 PST, ends 2026-12-16 20:00 PST, with its undo. Not removed here: the spec
+  limits removal to the paths entry 9908 names.
 
 ## Result (15:11 PST 12-13)
 - The job got the box lock after 0.4 min, the guards passed again, rm rc 0, nothing left of the paths, READY and
@@ -29,6 +33,15 @@ rm9908.log / rm9908.rc (detached job `rm9908`, queued behind the box lock that t
   In 1K blocks: used 1992869656 before, 1979110696 after: 13758960 KiB (13.1 GiB) freed.
 - Entry 8450 (the lane folder, user-ordered) untouched.
 
+## Safety update of 15:10 PST (reached this run at about 15:13 PST, after the removal)
+- Its checks were done before the removal (local grep of the task folders of 1783, 1789, 1793, 1795 and the
+  other open tasks; box grep of bin, tasks, in) and repeated on the box at 15:16 PST (post1.txt): the only
+  file in bin, tasks, jobs and the task folders that names the removed paths is bin/jobda1755.sh, finished
+  task 1755's own; no process names them. Nothing of an open task was touched.
+
 ## Left for later
 - Entry 9974: remove tree-3dba04a274bc by the message-5106 rule and close the entry once task 1783 has ended.
-- bin/jobda1755.sh and t1755da on the box have no ledger entry: record or remove them.
+- Entry 10045: remove task 1755's leftovers by the same rule and close it (bin/jobda1755.sh names the removed
+  tree and cannot run any more).
+- Entry 9927 (task 1755's, not this task's) also names tasks/t1755-r.env, which entry 9908's glob covered:
+  that file is gone; its tree-08102a75f145 is in place.
