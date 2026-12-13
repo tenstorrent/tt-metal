@@ -65,3 +65,17 @@ then the drivers, then the ErosMax job under `ttp lock yyz2-d30u08`.
 - Next: ack the two updates; append the start-only block to the rule (sha noted); write drive1789.py, job1789.sh,
   send1789.sh, read1789.py/.sh, rows1789.py; commit; `ttp occupancy yyz2-d30u08 --step test`; launch
   `ttp detach chain1789 --idle-ok "waits on the yyz2-d30u08 lock" -- bash tt-project/t1789/send1789.sh chain em-fl lx-fl hf-fl lx-st`.
+
+## 15:06 PST: state at the 6th compaction
+- Rule: both blocks written before any clip; sha256 7a0ce7c5369b048b5bd71d434f6ba9a67b71ad52f53c271a9fce8dfe93f240cf
+  (noted). The two updates (7074.14, o879) are acked.
+- Written: drive1789.py (one driver, tags em-fl, lx-fl, hf-fl, lx-st; modes ref / fl; the same-noise hook on
+  `pm.draw_request_latents`; warm clip seed 41 not kept) and job1789.sh (box side, `<tag> <budget>`; folder
+  /mnt/raid/smarton/fasth3-d30u08/t1789; per-model env as job1786.sh / job1785.sh).
+- No clip of any arm exists yet. No device job sent yet.
+- Local results: ErosMax → /home/smarton/fasth3/data/ref-cells-erosmax/out/novel-em-fl; base models →
+  /home/smarton/fasth3/data/ref-cells-base/out/novel-<tag>; job logs under each folder's jobs/.
+- Next: send1789.sh (from t1786/send1786.sh; chain em-fl lx-fl hf-fl lx-st), ledger entry for the box folder t1789,
+  commit, `ttp occupancy yyz2-d30u08 --step test`, launch
+  `ttp detach chain1789 --idle-ok "waits on the yyz2-d30u08 lock" -- bash tt-project/t1789/send1789.sh chain em-fl lx-fl hf-fl lx-st`,
+  `ttp obligation progress o877 ...`; while it runs: read1789.py / read1789.sh / rows1789.py (from t1786's).
