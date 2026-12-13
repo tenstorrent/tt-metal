@@ -114,3 +114,30 @@ Next: (1) a third job on the man scene (pictures and prompt of /home/smarton/fas
 at t1756/in-man/): A and C on the served file, D1 on the card file, seeds 42 to 44, to see whether 2 + 2 keeps the voice
 where one pass holds it; the driver's token needs the case `man`. (2) Notes ROWS / PATHS / FASTEST, verdict by the rule
 (line 2 misses by 0.04 s: a proposal, nothing pushed), result.json with `message`, ledger entry #10016 closed.
+
+## State at 14:42 PST 12-13 (run 7069, after the 5th compaction)
+
+Done since the last section:
+- Picture lines of A against B (rule line 3) read from `data/split-voice/measures/em-sv1783/TABLE.md`: hold
+  (nothing worse than B beyond B's own spread over the seeds; still camera on all six clips).
+- VBench line 4, device read: subject and background of A under B's range by at most 0.0010 (all within 0.002
+  of the bar), imaging inside. CPU scoring launched: detached `vbcpu1783` (table `data/split-voice/measures/cpu/CPU.md`).
+- Rule line 2 (seconds): A - B = +0.44 s against a 0.4 s line: misses by 0.04 s. By the spec: rows and pairs as a
+  proposal, nothing pushed (`no_push`).
+- Likeness on the hedgehog scene is at the no-voice level for every arm, one pass included (0 of 3 everywhere):
+  the scene, not the split. Job 3 (label sv3) runs the man scene of task 1756: A, C on the served file; D1, D0 on
+  the card file; each a warm-up then seeds 44, 42, 43.
+- `go3-1783` staged job 3's inputs on the box (sha256 lines in its log) and then failed rc 2: chain1783.sh
+  compares the procs file with `stage/in/t1783/<name>`; fixed (copy there, stage3-1783.sh does it now) and the
+  chain relaunched as detached `go3b-1783` (rc file `tt-project/state/runs/7069/go3b-1783.rc`).
+- `fin1783` still makes em-svd1783 (card D1 against B); em-svc1783 (C against A) is made.
+
+Next steps, in order:
+1. Notes due 15:30 PST from the rows in hand: `ROWS split + voice:`, `PATHS split + voice:`,
+   `ROWS split + voice card:`, `FASTEST voice-holding:`.
+2. When `go3b-1783` ends: extend `snd1783.sh` / `snd1783.py` to sv3 (stems `em-manfl-10-f2r2-2p-va`,
+   `em-manfl-10-f4-eu-va`, `ec-manfl-10-f2r2-2p-va`, `ec-manfl-10-f6-eu-va`), run it, read likeness on the man
+   scene, then decide rule lines 1, 6, 7 there and send the `FASTEST voice-holding:` note again with it.
+3. Read `measures/cpu/CPU.md` (line 4 on CPU), `measures/em-svc1783/TABLE.md` (background against dense
+   full-resolution steps), `measures/em-svd1783/TABLE.md`.
+4. result.json with `message`, `no_push`, cells; close ledger entry #10016 once no job of mine needs the box.
