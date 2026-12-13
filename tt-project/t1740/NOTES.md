@@ -710,6 +710,18 @@ The NEXT list above is replaced by this section.
   Expected: fetch about 5 min, render about 3 h (the fp32 run on yyz2-c31u02 took 3 h), rows about 13:30 PST.
   If the render stops on a missing text_encoder: add text_encoder to PARTS and to SHA256SUMS.parts and relaunch only
   when it can still end today; else note `SKIPPED fold check: <why>`.
+  Launched: stager rc 0, remote job fold1770 pid 2394621 at 09:57 PST; venv built and adapter fetched (equal to the list)
+  by 09:57:35 PST, parts fetch running at 09:58 PST. Note `RATE: fold check` sent with rows about 13:30 PST.
+- Small read 3a (header of /home/smarton/models/lightx2v-h3-turbo/minimax_h3_fl2v_turbo_4step_v1.3_768p_bf16.safetensors,
+  read with python -I): 624 tensors, 312 A and 312 B, every A of rank 128, no tensor with alpha in its name (no alpha per
+  layer); the file's metadata has one `alpha = 8` (other keys: floating_dtype, format, key_format). So every layer is
+  applied at 8/128 = 0.0625, as our fold and the authors' PEFT load do.
+- Small read 3b (the open item of the 08:30 PST section, reconciled): both rows come from the same file,
+  /home/smarton/fasth3/data/t1712/enc/t1712lx-served-lex4s-n243-f4-a-s44.mp4. +2.10/+2.10/+2.45 (frames 8/24/96) is full
+  range (len-b1-full.txt line 7); +1.8/+1.8/+2.1 is the same fit in the clip's limited range (x 219/255: 1.80/1.80/2.10).
+  No second file, no reader change. All rows sent since 08:30 PST are full range.
+- lxlong243b at 09:59 PST: running since 08:23 PST, still in forward 0 (no forward line in render.log yet); /mnt/raid
+  383 G free. Ledger 9900 already ends 05:45 PST 12-14 (the latest end 23:45 PST plus 6 h): not renewed.
 
 NEXT (in this order):
 1. Fold check: `tt-project/harness/bin/ttp detach --check --host yyz2-d26u08 --mirror <run dir> /mnt/raid/smarton/fasth3-t1770fold/detach/fold1770.rc`.
