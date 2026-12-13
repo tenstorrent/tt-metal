@@ -115,8 +115,11 @@ def vocoder(m, native):
 
 
 def live_trace(v, key="z"):
-    """Mark a captured trace at another key live on `v`: no eager warm may run then."""
-    type(v)._forward_device._tracers_keyed[v] = {key: SimpleNamespace(trace_captured=True)}
+    """Leave one captured trace, at `key`, live on `v`; returns its tracer."""
+    tracer = SimpleNamespace(trace_captured=True)
+    tracer.release_trace = lambda: setattr(tracer, "trace_captured", False)
+    type(v)._forward_device._tracers_keyed[v] = {key: tracer}
+    return tracer
 
 
 def tensor(length=32, dtype="bf16"):
@@ -147,6 +150,7 @@ class PreparationTest(unittest.TestCase):
         p.trace_audio = True
         p.use_persistent_ccl_buffers = False
         p.audio_ccl_manager = m
+        p._audio_encoder_kept = False
         p.vae_output_type = "float"
         p.mesh_device = SimpleNamespace(num_program_cache_entries=lambda: 0)
         p._warm_denoise_buckets = lambda *args: {}
@@ -207,6 +211,7 @@ class PreparationTest(unittest.TestCase):
                 p.trace_audio = trace_audio
                 p.use_persistent_ccl_buffers = False
                 p.audio_ccl_manager = m
+                p._audio_encoder_kept = False
                 p.vae_output_type = "yuv420"
                 p.mesh_device = SimpleNamespace(num_program_cache_entries=lambda: 0)
                 p._warm_denoise_buckets = lambda *args: {}
@@ -255,9 +260,6 @@ class PreparationTest(unittest.TestCase):
         a, b = vocoder(m, native), vocoder(m, native)
         x = tensor()
         a.forward_device_BTC(x, t_pad=0, trace_key="a")
-        # With a trace live no eager warm can run, so a mismatch is rejected rather than re-warmed.
-        live_trace(a)
-        live_trace(b)
         for target, value, pad, key in [
             (b, x, 0, "a"),
             (a, tensor(64), 0, "a"),
@@ -266,11 +268,14 @@ class PreparationTest(unittest.TestCase):
             (a, x, 0, "b"),
         ]:
             with self.subTest(target=target, shape=value.shape, pad=pad, key=key):
-                with self.assertRaisesRegex(RuntimeError, "prepar|warm"):
-                    target.forward_device_BTC(value, t_pad=pad, traced=True, trace_key=key)
+                n = len(target.calls)
+                target.forward_device_BTC(value, t_pad=pad, traced=True, trace_key=key)
+                self.assertEqual(target.calls[n:], [False, True])  # a's record does not fit: its own warm first
+        n = len(a.calls)
         a.forward_device_BTC(x, t_pad=0, traced=True, trace_key="a")
+        self.assertEqual(a.calls[n:], [True])
 
-    def test_removed_replaced_or_foreign_manager_rejected_before_capture(self):
+    def test_removed_replaced_or_foreign_manager_releases_and_warms_before_capture(self):
         for mutation in ("removed", "replaced", "element", "manager", "mesh"):
             with self.subTest(mutation=mutation):
                 native = Native()
@@ -278,7 +283,7 @@ class PreparationTest(unittest.TestCase):
                 v = vocoder(m, native)
                 x = tensor()
                 v.forward_device_BTC(x, t_pad=0, trace_key="a")
-                live_trace(v)
+                tracer = live_trace(v)
                 if mutation == "mesh":
                     v.mesh_device = object()
                 elif mutation == "manager":
@@ -291,11 +296,9 @@ class PreparationTest(unittest.TestCase):
                         m._ping_pong_buffer_cache[k][0] = object()
                     else:
                         m._ping_pong_buffer_cache[k] = [object(), object()]
-                syncs = native.syncs
-                with self.assertRaisesRegex(RuntimeError, "prepar|warm|buffer"):
-                    v.forward_device_BTC(x, t_pad=0, traced=True, trace_key="a")
-                self.assertEqual(v.calls, [False])
-                self.assertEqual(native.syncs, syncs)
+                v.forward_device_BTC(x, t_pad=0, traced=True, trace_key="a")
+                self.assertFalse(tracer.trace_captured)
+                self.assertEqual(v.calls, [False, False, True])
 
     def test_unwarmed_collective_rejected_without_sync_and_scope_restored(self):
         native = Native()
@@ -359,10 +362,6 @@ class PreparationTest(unittest.TestCase):
         v.forward_device_BTC(x, t_pad=0, trace_key="a")
         v.release_trace()
         self.assertEqual(v._prepared_audio_ccl, {})
-        live_trace(v)
-        with self.assertRaisesRegex(RuntimeError, "prepar|warm"):
-            v.forward_device_BTC(x, t_pad=0, traced=True, trace_key="a")
-        self.assertEqual(v.calls, [False])
 
     def test_traced_decode_after_release_warms_eagerly_before_capture(self):
         # A server guard calls the pipeline's release_traces() and then a traced decode (ltx-server
@@ -399,14 +398,19 @@ class PreparationTest(unittest.TestCase):
         v.forward_device_BTC(x, t_pad=0, traced=True, trace_key="a")
         self.assertEqual(v.calls, [False, True, False, True, True])
 
-    def test_new_shape_with_a_live_trace_is_still_rejected(self):
+    def test_new_shape_with_a_live_trace_releases_then_warms_and_captures(self):
+        # A clip length the warm did not cover arrives while another length's trace is captured.
         native = Native()
         v = vocoder(manager(native), native)
         v.forward_device_BTC(tensor(32), t_pad=0, trace_key=(32,))
-        live_trace(v, (32,))
-        with self.assertRaisesRegex(RuntimeError, "prepar|warm"):
-            v.forward_device_BTC(tensor(64), t_pad=0, traced=True, trace_key=(64,))
-        self.assertEqual(v.calls, [False])
+        tracer = live_trace(v, (32,))
+        v.forward_device_BTC(tensor(64), t_pad=0, traced=True, trace_key=(64,))
+        self.assertFalse(tracer.trace_captured)
+        self.assertEqual(v.calls, [False, False, True])
+        # the release dropped the first length's record too: back at it, it warms and captures again
+        live_trace(v, (64,))
+        v.forward_device_BTC(tensor(32), t_pad=0, traced=True, trace_key=(32,))
+        self.assertEqual(v.calls, [False, False, True, False, True])
 
     def test_eager_warm_compiles_the_replay_input_copy(self):
         # A replay copies its input into the trace's slot (ttnn.copy); the eager warm builds that program first.
@@ -457,9 +461,7 @@ class PreparationTest(unittest.TestCase):
                 x = tensor()
                 v.forward_device_BTC(x, t_pad=0, trace_key="a")
                 v.forward_device_BTC(x, t_pad=0, traced=True, trace_key="a")
-                tracer = SimpleNamespace(trace_captured=True)
-                tracer.release_trace = lambda t=tracer: setattr(t, "trace_captured", False)
-                type(v)._forward_device._tracers_keyed[v] = {"a": tracer}
+                tracer = live_trace(v, "a")
                 v._tpad_mask_cache["mask"] = object()
                 k = next(iter(m._ping_pong_buffer_cache))
                 if mutation == "removed":

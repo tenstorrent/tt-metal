@@ -475,19 +475,16 @@ class Vocoder(Module):
             if prepared is not None and prepared[0] is manager and current is not None and not current(prepared[1]):
                 # Stale record: a buffer it names was freed or replaced after it was made, e.g. an untraced
                 # decode inside the pipeline's transient CCL scope (ltx-server's warm gens) freed the pool it
-                # recorded. Drop it; if this shape's own trace is live, release this decoder's traces so the
-                # eager warm below can run and the capture is redone over the current buffers.
-                self._prepared_audio_ccl.pop(key, None)
+                # recorded. The eager warm below records the current buffers.
                 prepared = None
-                if trace_key in tracers and tracers[trace_key].trace_captured:
+            if prepared is None or prepared[0] is not manager:
+                # Not prepared (first decode after `release_trace`, a warm that skipped the decode warm, or a
+                # clip length the warm did not cover): run the eager warm a capture needs here, on a copy
+                # because the forward may free its input. Its output is dropped; the capture below computes
+                # the result as before. An eager warm is unsafe under a live trace, so this decoder's traces
+                # are released first: another length then warms and captures again at its next decode.
+                if trace_live:
                     self.release_trace()
-                    trace_live = any(t.trace_captured for t in tracers.values())
-            if (prepared is None or prepared[0] is not manager) and not trace_live:
-                # No trace is live (first decode after `release_trace`, e.g. a server's guard that releases
-                # before a decode, or a warm that skipped the decode warm): run the eager warm a capture needs
-                # here, on a copy because the forward may free its input. Its output is dropped; the capture
-                # below computes the result as before. With another trace live an eager warm is unsafe, so
-                # that case still raises.
                 warm = ttnn.allocate_tensor_on_device(x_dev.spec, x_dev.device())
                 ttnn.copy(x_dev, warm)
                 self.forward_device_BTC(warm, t_pad=t_pad, traced=False, trace_key=trace_key)
