@@ -1532,7 +1532,7 @@ PERF_TEST_SCHEMAS = {
         "test_name_aliases": {"perf_pack_rows": "perf_pack_rows"},
     },
     "perf_pack": {
-        "version": 4,
+        "version": 5,
         "columns": [
             "block_ct_dim",
             "block_rt_dim",
@@ -1559,6 +1559,7 @@ PERF_TEST_SCHEMAS = {
             "num_tiles_in_block",
             "output_num_blocks",
             "output_num_tiles_in_block",
+            "pack_block",
             "pack_reconfig",
             "relu_config",
             "relu_type",

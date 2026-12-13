@@ -12,6 +12,9 @@
 
 #include "llk_pack.h"
 #include "llk_pack_untilize.h"
+#ifdef ARCH_BLACKHOLE
+#include "pack_harness_blocks.h"
+#endif
 
 using ckernel::FACE_R_DIM;
 using ckernel::PackMode;
