@@ -738,23 +738,128 @@ void kernel_main() {
     [[maybe_unused]] uint32_t sl_dst[is_sharded ? num_slices : 1];
     [[maybe_unused]] uint32_t sl_bytes[is_sharded ? num_slices : 1];
 
-    // First-fill split (conv2d_nhwc_common.hpp c_fill_split): this RISC is idle until compute untilizes the
-    // first fill, so it reads that fill's second half on its own NoC (same walk as the writer's fill_tiles_of)
-    // and pushes one cb_split_token page per writer-sized batch. Measured on conv2d-008: first fill max
-    // 29.6 -> 13.8 us, 154 -> 141 us (perf_experiments/fill_reads).
-    if constexpr (conv2d_nhwc::c_fill_split && in_tiled && is_window) {
-        if (num_units > 0) {
-            MaybeDeviceZoneScope("reader_split_reads");
+    // fill_on_reader (conv2d_nhwc_common.hpp c_fill_on_reader): this RISC reads every window fill's band tiles (the
+    // writer's fill_tiles_of walk, plain path: in-image window rows, then input tile-columns; edge tile-columns by face
+    // rows) and is cb_input_tiles' sole producer. fill_batch blocks per reservation / barrier; the ring index wraps at
+    // fill_tiles_ring like the writer's. A reservation waits only on compute's untilize of the previous fill.
+    [[maybe_unused]] uint32_t fr_wr = 0;
+    [[maybe_unused]] const uint32_t fr_base = conv2d_nhwc::c_fill_on_reader ? get_write_ptr(cb_input_tiles) : 0;
+    auto reader_fill_tiles_of = [&](uint32_t local) {
+        if constexpr (conv2d_nhwc::c_fill_on_reader) {
             constexpr uint32_t wfb = get_named_compile_time_arg_val("fill_batch");
-            constexpr uint32_t cb_tok = get_named_compile_time_arg_val("cb_split_token");
-            const uint32_t unit = first_unit;
+            const uint32_t unit = conv2d_nhwc::unit_at(first_unit, local);
+            if (local >= num_units || !conv2d_nhwc::unit_fills_window(unit, local)) {
+                return;
+            }
+            MaybeDeviceZoneScope("reader_fill_reads");
             const uint32_t ct0 = ((unit / num_n_blocks) % num_bands) * band_cin / 32;
             const conv2d_nhwc::MBlock mb = conv2d_nhwc::decode_m_block(conv2d_nhwc::unit_m_block(unit));
             const conv2d_nhwc::FillExtent fx = conv2d_nhwc::fill_extent(mb);
             const conv2d_nhwc::FillTiles ft = conv2d_nhwc::fill_tiles(fx);
+            uint32_t left = ft.count, cur = 0, batch = 0;
+            for (uint32_t r = 0; r < fx.need_rows && left > 0; ++r) {
+                const int32_t ih = conv2d_nhwc::win_row_ih(fx, r);
+                const bool row_in = pad_mode == conv2d_nhwc::PAD_ZEROS
+                                        ? (ih >= 0 && ih < static_cast<int32_t>(img_h) && fx.c_a < fx.c_b)
+                                        : true;
+                if (!row_in) {
+                    continue;
+                }
+                const uint32_t tr_row = (mb.n * img_h + conv2d_nhwc::map_coord(ih, img_h)) * in_wt;
+                for (uint32_t wt = ft.wt_lo; wt <= ft.wt_hi; ++wt) {
+                    const uint32_t tr = tr_row + wt;
+                    if (cur == 0) {
+                        batch = left < wfb ? left : wfb;
+                        cb_reserve_back(cb_input_tiles, batch * in_ct_block);
+                    }
+                    const uint32_t dst = fr_base + fr_wr * tiles_block_bytes;
+                    fr_wr = fr_wr + 1 == fill_tiles_ring ? 0 : fr_wr + 1;
+                    uint32_t rlo = 0, rhi = 31;
+                    if constexpr (pad_mode == conv2d_nhwc::PAD_ZEROS) {
+                        const int32_t t0 = static_cast<int32_t>(wt * 32);
+                        const int32_t lo_s = fx.iw_base + static_cast<int32_t>(fx.c_a) - t0;
+                        const int32_t hi_s = fx.iw_base + static_cast<int32_t>(fx.c_b) - 1 - t0;
+                        rlo = lo_s < 0 ? 0 : static_cast<uint32_t>(lo_s);
+                        rhi = hi_s > 31 ? 31 : static_cast<uint32_t>(hi_s);
+                    }
+                    constexpr uint32_t face_b = in_tile_bytes / 4, row_b = face_b / 16;
+                    for (uint32_t i = 0; i < in_ct_block; ++i) {
+                        const uint32_t ct = (ct0 + i) < in_ct ? (ct0 + i) : (in_ct - 1);
+                        const uint64_t src = in_acc.get_noc_addr(tr * in_ct + ct);
+                        const uint32_t d = dst + i * in_tile_bytes;
+                        if (rlo == 0 && rhi == 31) {
+                            noc_async_read(src, d, in_tile_bytes);
+                            continue;
+                        }
+                        for (uint32_t pair = rlo / 16; pair <= rhi / 16; ++pair) {
+                            const uint32_t a = (rlo > pair * 16 ? rlo : pair * 16) - pair * 16;
+                            const uint32_t b = (rhi < pair * 16 + 15 ? rhi : pair * 16 + 15) - pair * 16;
+                            const uint32_t base = pair * 2 * face_b;
+                            if (a == 0 && b == 15) {
+                                noc_async_read(src + base, d + base, 2 * face_b);
+                            } else {
+                                const uint32_t off = base + a * row_b, n = (b - a + 1) * row_b;
+                                noc_async_read(src + off, d + off, n);
+                                noc_async_read(src + off + face_b, d + off + face_b, n);
+                            }
+                        }
+                    }
+                    --left;
+                    if (++cur == batch) {
+                        noc_async_read_barrier();
+                        for (uint32_t i = 0; i < cur; ++i) {
+                            cb_push_back(cb_input_tiles, in_ct_block);
+                        }
+                        cur = 0;
+                    }
+                }
+            }
+        }
+    };
+
+    if constexpr (weight_bcast) {
+        // Slots 0..num_k_blocks-1 are free (nothing pushed yet): the whole resident weight lands in one
+        // multicast round; the unit loop then only reserves / pushes them.
+        MaybeDeviceZoneScope("reader_w_bcast");
+        if (w_injector) {
+            for (uint32_t kb = 0; kb < num_k_blocks; ++kb) {
+                load_weight_block(w_acc, b_acc, kb, 0, 0, w_cb_base + kb * weight_block_bytes);
+            }
+            noc_async_read_barrier();
+            w_sender->send(w_cb_base, w_cb_base, num_k_blocks * weight_block_bytes);
+        } else {
+            w_receiver->receive(0);
+        }
+    }
+
+    // (After the weight broadcast: its multicast waits on every receiver's ack, so a receiver's split reads before
+    // its receive() would hold every core's weights until the slowest core's half had landed.)
+    // First-fill split (conv2d_nhwc_common.hpp c_fill_split): this RISC is idle until compute untilizes the
+    // first fill, so it reads that fill's second half on its own NoC (same walk as the writer's fill_tiles_of)
+    // and pushes one cb_split_token page per writer-sized batch. Measured on conv2d-008: first fill max
+    // 29.6 -> 13.8 us, 154 -> 141 us (perf_experiments/fill_reads).
+    // Split every fill (c_split_every, reader-idle plans): the same for each later fill, issued once this unit's pushes
+    // are done (compute has then untilized the current fill, so the next one's ring slots are free); split_start tracks
+    // the writer's ring index (tiles_wr) over the fills.
+    [[maybe_unused]] uint32_t split_start = 0;
+    [[maybe_unused]] const uint32_t split_tiles_base =
+        conv2d_nhwc::c_fill_split && in_tiled && is_window ? get_write_ptr(cb_input_tiles) : 0;
+    auto reader_split_half = [&](uint32_t local) {
+    if constexpr (conv2d_nhwc::c_fill_split && in_tiled && is_window) {
+        if (local < num_units && conv2d_nhwc::unit_fills_window(conv2d_nhwc::unit_at(first_unit, local), local)) {
+            MaybeDeviceZoneScope("reader_split_reads");
+            constexpr uint32_t wfb = get_named_compile_time_arg_val("fill_batch");
+            constexpr uint32_t cb_tok = get_named_compile_time_arg_val("cb_split_token");
+            const uint32_t unit = conv2d_nhwc::unit_at(first_unit, local);
+            const uint32_t ct0 = ((unit / num_n_blocks) % num_bands) * band_cin / 32;
+            const conv2d_nhwc::MBlock mb = conv2d_nhwc::decode_m_block(conv2d_nhwc::unit_m_block(unit));
+            const conv2d_nhwc::FillExtent fx = conv2d_nhwc::fill_extent(mb);
+            const conv2d_nhwc::FillTiles ft = conv2d_nhwc::fill_tiles(fx);
+            const uint32_t start = split_start;
+            split_start = (split_start + ft.count) % fill_tiles_ring;
             if (ft.count <= fill_tiles_ring) {
                 const uint32_t half = conv2d_nhwc::split_half(ft.count, wfb);
-                const uint32_t tiles_base = get_write_ptr(cb_input_tiles);
+                const uint32_t tiles_base = split_tiles_base;
                 const bool whole_block =
                     ct0 + in_ct_block <= in_ct && (!is_sharded || ct0 / shard_ch == (ct0 + in_ct_block - 1) / shard_ch);
                 uint32_t idx = 0, cur = 0;
@@ -772,7 +877,9 @@ void kernel_main() {
                             continue;
                         }
                         const uint32_t tr = tr_row + wt;
-                        const uint32_t dst = tiles_base + idx * tiles_block_bytes;
+                        const uint32_t slot = start + idx < fill_tiles_ring ? start + idx
+                                                                         : start + idx - fill_tiles_ring;
+                        const uint32_t dst = tiles_base + slot * tiles_block_bytes;
                         auto src_of = [&](uint32_t ct) -> uint64_t {
                             if constexpr (is_sharded) {
                                 const uint32_t sh_row = tr / shard_px;
@@ -832,24 +939,13 @@ void kernel_main() {
             }
         }
     }
-
-    if constexpr (weight_bcast) {
-        // Slots 0..num_k_blocks-1 are free (nothing pushed yet): the whole resident weight lands in one
-        // multicast round; the unit loop then only reserves / pushes them.
-        MaybeDeviceZoneScope("reader_w_bcast");
-        if (w_injector) {
-            for (uint32_t kb = 0; kb < num_k_blocks; ++kb) {
-                load_weight_block(w_acc, b_acc, kb, 0, 0, w_cb_base + kb * weight_block_bytes);
-            }
-            noc_async_read_barrier();
-            w_sender->send(w_cb_base, w_cb_base, num_k_blocks * weight_block_bytes);
-        } else {
-            w_receiver->receive(0);
-        }
-    }
+    };
+    reader_split_half(0);
 
     uint32_t cached_m_block = 0xFFFFFFFFu, cached_band = 0xFFFFFFFFu;
     [[maybe_unused]] uint32_t prefetched_step = 0xFFFFFFFFu;  // weight step whose DRAM read was prefetched
+
+    reader_fill_tiles_of(0);  // fill_on_reader: the first fill (no-op otherwise)
 
     in_unit_loop = true;
     for (uint32_t u = 0; u < num_units; ++u) {
@@ -1421,6 +1517,12 @@ void kernel_main() {
             if constexpr (!tfw) {
                 cb_push_back(cb_a_block, k_block_pages);
             }
+        }
+        // fill_on_reader: the next unit's fill, after every push compute needs for this unit (compute untilizes it
+        // after this unit's last tilize, so a ring smaller than the fill only paces these reads; no-op otherwise).
+        reader_fill_tiles_of(u + 1);
+        if constexpr (conv2d_nhwc::c_split_every) {
+            reader_split_half(u + 1);
         }
     }
 

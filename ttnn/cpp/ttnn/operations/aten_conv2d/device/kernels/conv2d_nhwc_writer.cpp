@@ -261,7 +261,7 @@ void kernel_main() {
     // A reservation waits only on compute's untilize of the previous fill. Chunk-major (Refinement 7): fill `chunk`
     // of the unit, its in_ct_block (= k_block_chunk_tiles) channel tiles from chunk * in_ct_block.
     auto fill_tiles_of = [&](uint32_t local, uint32_t chunk) {
-        if constexpr (fill_reads) {
+        if constexpr (fill_reads && !conv2d_nhwc::c_fill_on_reader) {
             const uint32_t unit = conv2d_nhwc::unit_at(first_unit, local);
             if (local >= num_units || !conv2d_nhwc::unit_fills_window(unit, local)) {
                 return;
@@ -369,7 +369,8 @@ void kernel_main() {
             uint32_t left = ft.count, cur = 0, batch = 0;
             // First-fill split (conv2d_nhwc_common.hpp): blocks >= half are the reader's; their batch is
             // complete when its token arrives (instead of this RISC's read barrier).
-            const bool split = conv2d_nhwc::c_fill_split && local == 0 && ft.count <= fill_tiles_ring;
+            const bool split = conv2d_nhwc::c_fill_split && (local == 0 || conv2d_nhwc::c_split_every) &&
+                               ft.count <= fill_tiles_ring;
             const uint32_t half = split ? conv2d_nhwc::split_half(ft.count, fill_batch) : 0xFFFFFFFFu;
             uint32_t blk = 0;
             for (uint32_t r = 0; r < fx.need_rows && left > 0; ++r) {

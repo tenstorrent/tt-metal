@@ -1,6 +1,8 @@
 // SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
 // SPDX-License-Identifier: Apache-2.0
 
+#include <cstdlib>
+#include <string>
 #include "aten_conv2d_program_factory.hpp"
 
 #include <algorithm>
@@ -476,6 +478,18 @@ ProgramDescriptor conv_descriptor(
     // Every kernel takes the same named args (reader's multicast offsets were appended by attach).
     for (KernelDescriptor* k : {&reader, &writer, &compute}) {
         k->named_compile_time_args.insert(k->named_compile_time_args.end(), named.begin(), named.end());
+    }
+    if (const char* defs = std::getenv("ATEN_CONV_DEFINES"); defs != nullptr) {  // DEBUG (local only): zones, ablations
+        std::string list(defs);
+        size_t pos = 0;
+        while (pos < list.size()) {
+            const size_t end = list.find(',', pos) == std::string::npos ? list.size() : list.find(',', pos);
+            const std::string name = list.substr(pos, end - pos);
+            for (KernelDescriptor* k : {&reader, &writer, &compute}) {
+                k->defines.emplace_back(name, "1");
+            }
+            pos = end + 1;
+        }
     }
 
     desc.kernels.resize(args::kernel::COUNT);

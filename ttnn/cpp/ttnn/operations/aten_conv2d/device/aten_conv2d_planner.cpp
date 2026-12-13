@@ -15,12 +15,15 @@
 #include "aten_conv2d_planner.hpp"
 
 #include <algorithm>
+#include <cstdio>
+#include <cstdlib>
 #include <cmath>
 #include <map>
 #include <mutex>
 #include <numeric>
 #include <optional>
 #include <set>
+#include <string>
 #include <utility>
 
 #include <fmt/format.h>
@@ -244,7 +247,11 @@ uint32_t fill_rows_ring(const Fmt& fm) { return FILL_RING_BATCHES * fill_batch(f
 
 uint32_t fill_tiles_ring(const Fmt& fm, uint32_t cache_rows, uint32_t cache_cols) {
     const uint32_t whole = cache_rows * (cdiv(cache_cols - 1, TILE) + 1);
-    const uint32_t ring_cap = fm.fill_ring_cap.has_value() ? *fm.fill_ring_cap : FILL_TILES_RING_MAX_BYTES;
+    // DEBUG (local only): ATEN_CONV_RING_CAP_KB overrides the ring cap.
+    static const uint32_t cap_env = std::getenv("ATEN_CONV_RING_CAP_KB") != nullptr
+                                        ? static_cast<uint32_t>(std::atol(std::getenv("ATEN_CONV_RING_CAP_KB"))) * 1024
+                                        : FILL_TILES_RING_MAX_BYTES;
+    const uint32_t ring_cap = fm.fill_ring_cap.has_value() ? *fm.fill_ring_cap : cap_env;
     const uint32_t cap = std::max(1u, ring_cap / (fm.in_ct_block * fm.t_in));
     return std::max(fill_batch(fm), std::min(whole, cap));
 }
@@ -574,6 +581,45 @@ struct SolveCtx {
     uint32_t fidelity_phases;
 };
 
+// DEBUG (local only): ATEN_CONV_FORCE="bm=4,bn=8,bk=24,depth=2,mcast=1,fullk=0,rs=0" restricts the solve (plan sweeps).
+struct DebugForce {
+    uint32_t bm = 0, bn = 0, bk = 0, depth = 0;
+    int mcast = -1, fullk = -1, rs = -1;
+};
+inline const DebugForce& debug_force() {
+    static const DebugForce f = [] {
+        DebugForce d;
+        const char* e = std::getenv("ATEN_CONV_FORCE");
+        if (e == nullptr) {
+            return d;
+        }
+        std::string str(e);
+        size_t pos = 0;
+        while (pos < str.size()) {
+            size_t end = str.find(',', pos);
+            if (end == std::string::npos) {
+                end = str.size();
+            }
+            const std::string kv = str.substr(pos, end - pos);
+            const size_t eq = kv.find('=');
+            if (eq != std::string::npos) {
+                const std::string k = kv.substr(0, eq);
+                const long v = std::atol(kv.c_str() + eq + 1);
+                if (k == "bm") d.bm = v;
+                if (k == "bn") d.bn = v;
+                if (k == "bk") d.bk = v;
+                if (k == "depth") d.depth = v;
+                if (k == "mcast") d.mcast = static_cast<int>(v);
+                if (k == "fullk") d.fullk = static_cast<int>(v);
+                if (k == "rs") d.rs = static_cast<int>(v);
+            }
+            pos = end + 1;
+        }
+        return d;
+    }();
+    return f;
+}
+
 // _solve: the coarsest L1-feasible (block_m, block_n, block_k) by modelled cost. grid_x 0 = None.
 std::optional<Pl> solve_extents(const SolveCtx& c, Regime regime, const Fmt& fm, bool mcast, uint32_t grid_x) {
     const ConvGeometry& g = c.g;
@@ -611,8 +657,14 @@ std::optional<Pl> solve_extents(const SolveCtx& c, Regime regime, const Fmt& fm,
         for (const auto& [bm_target, shape] : shapes) {
             const auto [bh, bw] = shape;
             const uint32_t bm = block_m(bh, bw);
+            if (debug_force().bm != 0 && bm != debug_force().bm) {  // DEBUG (local only)
+                continue;
+            }
             const uint64_t m_blocks = static_cast<uint64_t>(g.N) * cdiv(g.H_out, bh) * cdiv(g.W_out, bw);
             for (const uint32_t bn : bn_set) {
+                if (debug_force().bn != 0 && bn != debug_force().bn) {  // DEBUG (local only)
+                    continue;
+                }
                 const uint32_t nnb = cdiv(g.N_band_tiles, bn);
                 const uint64_t units = m_blocks * g.num_bands * nnb;
                 uint64_t upc = tt::div_up(units, c.num_cores);
@@ -629,10 +681,16 @@ std::optional<Pl> solve_extents(const SolveCtx& c, Regime regime, const Fmt& fm,
                 }
                 const auto [sb_h, sb_w] = subblock(bm, bn, fp32_dest);
                 for (const uint32_t bk : k_cands) {
+                    if (debug_force().bk != 0 && bk != debug_force().bk) {  // DEBUG (local only)
+                        continue;
+                    }
                     const std::vector<uint32_t> depths =
                         mcast ? std::vector<uint32_t>(WEIGHT_MCAST_DEPTHS.begin(), WEIGHT_MCAST_DEPTHS.end())
                               : std::vector<uint32_t>{WEIGHT_DEPTH};
                     for (const uint32_t depth : depths) {
+                        if (debug_force().depth != 0 && depth != debug_force().depth) {  // DEBUG (local only)
+                            continue;
+                        }
                         const uint64_t l1 = l1_total(g, regime, bh, bw, bn, bk, c.has_bias, fm_c, depth);
                         if (l1 > c.budget) {
                             continue;
@@ -779,7 +837,10 @@ std::optional<Pl> solve_with_mcast(const SolveCtx& c, Regime regime, const Fmt& 
     if (plan.has_value()) {
         plan = with_resident_weights(c, *plan, fm);
     }
-    if (plan.has_value() && !fm.sfpu && weight_dominated(c, *plan, fm)) {
+    if (debug_force().mcast == 0) {  // DEBUG (local only)
+        return plan;
+    }
+    if (plan.has_value() && !fm.sfpu && (debug_force().mcast == 1 || weight_dominated(c, *plan, fm))) {
         std::optional<Pl> mplan = solve_extents(c, regime, fm, true, 0);
         if (grid_x != 0 && mplan.has_value() && mplan->bm <= NGROUP_MAX_WHOLE_N_BM) {
             mplan = solve_extents(c, regime, fm, true, grid_x);
@@ -1081,8 +1142,8 @@ ConvPlan solve(const ConvPlanInputs& in) {
     auto solve_grid = [&](uint32_t gx) {
         const Pl p = select_plan(ctx, fm, gx, forced);
         const Fmt pfm = plan_formats(fm, p);
-        const Pl kb = fullk_plan(ctx, p, pfm);
-        auto rs = rowstream_plan(ctx, p, kb, pfm);
+        const Pl kb = debug_force().fullk == 0 ? p : fullk_plan(ctx, p, pfm);  // DEBUG (local only): fullk=0
+        auto rs = debug_force().rs == 0 ? std::nullopt : rowstream_plan(ctx, p, kb, pfm);  // DEBUG (local only)
         return Solved{p, kb, rs};
     };
     Solved s = solve_grid(grid_x);
@@ -1261,7 +1322,10 @@ ConvPlan solve(const ConvPlanInputs& in) {
     // Shared window fill: an n-grouped TILE-input window plan. First-fill split: the NHWC entry's per-step weight
     // multicast on a TILE-input window (never on the NCHW entry), where no fill is shared.
     out.fill_share = out.n_grouped && plan.regime == Regime::WINDOW && nnb > 1;
-    out.fill_split = !g.nchw && plan.mcast && plan.regime == Regime::WINDOW && !out.fill_share;
+    // DEBUG (local only): ATEN_CONV_FILL_SPLIT_ANY=1 also splits the first fill on plans without the weight multicast.
+    static const bool split_any = std::getenv("ATEN_CONV_FILL_SPLIT_ANY") != nullptr &&
+                                  std::string(std::getenv("ATEN_CONV_FILL_SPLIT_ANY")) == "1";
+    out.fill_split = !g.nchw && (plan.mcast || split_any) && plan.regime == Regime::WINDOW && !out.fill_share;
     out.weight_wl = plan.mcast && wp_wl && has_bias == 0 && out.mcast_units * nkb <= plan.depth;
     out.fill_before_weight = out.tfw && plan.depth == 1;
     out.zero_im2col_ring = g.W_out % TILE != 0;
@@ -1429,6 +1493,20 @@ const ConvPlan& solve_conv_plan(const ConvPlanInputs& in) {
         }
     }
     ConvPlan plan = impl::solve(in);
+    if (std::getenv("ATEN_CONV_PLAN_LOG") != nullptr) {  // DEBUG (local only)
+        const auto& g = plan.g;
+        fmt::print(
+            stderr,
+            "ATEN_CONV_PLAN N{} {}x{} C{}->{} k{}x{} s{} d{} p{} -> {}x{} | tiles={} bh={} bw={} bm={} bn={} bk={} "
+            "taps={} chunk={} kblocks={} units={} cores={} wmcast={} ngroup={} rowstream={} wdepth={} wresident={} "
+            "wbcast={} tfw={} uiw={} cache={}x{} nblk={} sub={}x{} mcast_units={} fill_split={} fill_share={}\n",
+            g.N, g.H, g.W, g.C_in, g.C_out, g.kH, g.kW, g.s_h, g.d_h, g.pt, g.H_out, g.W_out, plan.tile_direct,
+            plan.block_h_out, plan.block_w_out, plan.block_m_tiles, plan.block_n_tiles, plan.block_k_tiles,
+            plan.k_block_taps, plan.k_block_chunk_tiles, plan.num_k_blocks, plan.num_units, plan.assignment.size(),
+            plan.weight_mcast, plan.n_grouped, plan.rowstream, plan.weight_depth, plan.weight_resident,
+            plan.weight_bcast, plan.tfw, plan.uiw, plan.cache_rows, plan.cache_cols, plan.num_n_blocks,
+            plan.out_subblock_h, plan.out_subblock_w, plan.mcast_units, plan.fill_split, plan.fill_share);
+    }
     const std::lock_guard<std::mutex> lock(mutex);
     return cache.get().try_emplace(in, std::move(plan)).first->second;
 }

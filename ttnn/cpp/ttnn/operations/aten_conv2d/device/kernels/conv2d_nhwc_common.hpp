@@ -291,6 +291,32 @@ inline uint32_t split_half(uint32_t count, uint32_t batch) { return (count / 2 /
 // phase C reads it.
 constexpr bool c_nchw = get_named_compile_time_arg_val("nchw") != 0;
 
+// fill_on_reader (EXPERIMENT, define FILL_ON_READER): on a reader-idle window plan (TILE input, untilize_into_window +
+// tilize_from_window, no weight multicast steps, no shared fill, no first-fill split, interleaved input, one fill per
+// unit) the reader (NoC0) reads every window fill's band tiles instead of the writer (NoC1), which then only stores.
+// Split every fill (EXPERIMENT, define SPLIT_EVERY_FILL): on a reader-idle plan with the first-fill split the reader
+// reads the second half of every fill, not only the first (the writer reads the first half and pushes, as for the first).
+#ifdef SPLIT_EVERY_FILL
+constexpr bool c_split_every =
+    c_fill_split && get_named_compile_time_arg_val("weight_mcast") == 0 &&
+    get_named_compile_time_arg_val("weight_wl") == 0 && get_named_compile_time_arg_val("untilize_into_window") != 0 &&
+    get_named_compile_time_arg_val("tilize_from_window") != 0 && get_named_compile_time_arg_val("is_sharded") == 0 &&
+    !c_nchw && c_fills_per_unit == 1;
+#else
+constexpr bool c_split_every = false;
+#endif
+
+#ifdef FILL_ON_READER
+constexpr bool c_fill_on_reader =
+    get_named_compile_time_arg_val("in_tiled") != 0 && get_named_compile_time_arg_val("is_window") != 0 &&
+    get_named_compile_time_arg_val("untilize_into_window") != 0 &&
+    get_named_compile_time_arg_val("tilize_from_window") != 0 && get_named_compile_time_arg_val("weight_mcast") == 0 &&
+    get_named_compile_time_arg_val("weight_wl") == 0 && get_named_compile_time_arg_val("fill_share") == 0 &&
+    !c_fill_split && get_named_compile_time_arg_val("is_sharded") == 0 && !c_nchw && c_fills_per_unit == 1;
+#else
+constexpr bool c_fill_on_reader = false;
+#endif
+
 // Work unit = (n, th, hf, tw, tc): image rows th * 32 + hf * 16 * k + [0, 16 * k) x 32 columns x 32 channels, k = 1
 // (a half cube: faces 2 hf, 2 hf + 1 of a tile, one contiguous half-tile) or 2 (a whole cube, hf = 0: whole tiles);
 // unit index over the grid [N, Ht, 2 / k, Wt, Ct] (tc fastest). k per phase is a host knob (CT nchw_k_in / nchw_k_out).
