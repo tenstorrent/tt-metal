@@ -213,3 +213,32 @@ Next step: write `tt-project/t1717/job1717f.sh` (both arms in one job, before 2e
 a4e6f5094eea, driver drive1717.py, own folder $T/t1717), stage with rsync --copy-dest, `ttp occupancy f201 --step
 test`, launch the chain detached, hand off `waiting` on its rc. RULE.txt names blx04; the box is now f201, the
 criteria stay.
+
+## 16:35 PST 12-12: order o675 (message id 5048) acted on, routes down, hand-off waiting (run 6707)
+
+- The 16:20 PST update (padding lead) is acked. Part A went out 16:24 PST as `ttp note 'FIRST ...'`, from code and logs:
+  - 10 s 1344x768, t1663 prompt: first+last 77690 rows, text 73475 (serving's Flash log: 77910 with its prompt).
+  - MINIMAX_H3_DYNAMIC_LENGTH=0 (ladder): LightX2V 4 and ErosMax v1t first+last 82688, text 76800; Flash first+last 82688
+    (77824 barred on this canvas, pipeline_minimax_h3_flash.py:33-36), text 73728. Tree default (dynamic): 77824 / 73728.
+  - 90368 is the ref2va ladder only: plain first+last pads 6.4%, not the lead's 16%.
+  - 79872 (serving, Flash) is no rung on ltx-rt 2e1ce1686eb7 nor in its history: needs serving's log line and load line.
+  - estimate: 82688 -> 78848 saves about 0.5 s a clip at 4 forwards, 0.7 s at Flash 6 (0.03 s per 1000 rows a forward).
+  - ladder: pipeline_minimax_h3.py:426-428; pick :461 and :2255-2273; no env sets a rung; arm = bucket_ladder= kwarg
+    (:952, :1326) with 78848 (1024 step) or 79872 (2048 step) added.
+  - records: task 1243 (the switch is not behind the sign-text wobble), task 1200 (dynamic off changes pixels against
+    main), task 1660 (Flash dynamic=1 + BF16 encoder: 0.95 s faster, missed its rule at seed 42: flicker 120.5%,
+    background 1.202 against 1.10). The 12-01 warm LightX2V first+last flicker record: not found.
+- Route tests 16:24 PST: f201 and om-f3-gbh02 "route (bridge or tunnel) down: the loopback forward refused the
+  connection"; the blx04 hold file is still there. WAIT lines written. No device job ran in run 6707.
+- New files in tt-project/t1717/: job1717.sh (one arm on f201, T1717_TREE=<12 hex>), job1717f.sh (the audio-ref pair:
+  before 2e1ce1686eb7 then after a4e6f5094eea in one job), RULE-padding.txt (pass rule of the padding arms, written
+  before any clip), probe1717.sh (the wait; copy in /home/smarton/fasth3/data/t1717/job/).
+- NOT done, part B's job body. Plan: drive1717.py mode fl, one load with bucket_ladder = base + (78848, 79872); force
+  the rung per clip (the warm-up's forced-bucket path, :2262-2270: read it before use): arm 1 82688, arm 2 78848,
+  arm 3 79872, one text clip unforced (76800); a w clip per new rung first; seed 42, then 43 and 44 if room. Check arm 1
+  against an as-served clip of the same seed (final latent bit-equal), so the wider ladder itself changes nothing.
+  Stage only changed files with --link-dest against task 1707's tree on the box; submit with chain_job (CHAIN_BOX,
+  CHAIN_TASK=1717) under `ttp lock <box>` after `ttp occupancy <box> --step test` and the warm-cover check.
+- Then: the ROWS note, pairs under /home/smarton/fasth3/data/t1717/padding/, the table by 18:15 PST (Flash from task
+  1713, ErosMax from task 1712), a landing per model that holds, the warm-up at load, the audio-ref pair on the exact
+  head (job1717f.sh on f201, or chain1717.sh with job2.spec on blx04 once the hold lifts), checks, ponytail, ttp push.

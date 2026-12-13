@@ -1,0 +1,19 @@
+RULE for the padding arms of order o675 (message id 5048), task 1717. Written 16:35 PST 12-12, before any clip of
+these arms exists. Never rewritten.
+
+Arms: 10 s 1344x768 first+last, LightX2V 4 forwards on the t2va transformer, one job, one box, warm, same seed and noise.
+  arm 1: the padded length as served (82688)
+  arm 2: 78848 (the next 1024 step above the real rows)
+  arm 3: 79872 (the next 2048 step), if the job has room
+An arm passes for the model only if every seed that ran passes every line against arm 1 of the same seed:
+  1. the padded length in the log is the arm's.
+  2. seconds: the warm clip (first clip of each length dropped) is at least 0.3 s under arm 1's; less is "no gain", not landed.
+  3. still-pixel flicker on static regions: at most 110% of arm 1's.
+  4. background stability (h3_bg_stability.py): ratio to arm 1 at most 1.10; a cell that swims fails.
+  5. first frames against the start picture at frames 0, 8, 24 and 120: luma offset within 2.0 grey levels of arm 1's,
+     detail at least 90% of arm 1's.
+  6. last frame against the last picture: PSNR at most 1.0 dB under arm 1's.
+  7. before a landing: VBench not worse than arm 1 (no dimension more than 0.01 under) and the side-by-side look:
+     visible artefacts, a repainted background or tile seams fail.
+PSNR, PCC and audio cosine against arm 1 are a first pass: reported, never the verdict.
+One seed's miss is the arm's miss. A miss is reported with its pairs and per-seed table and is not landed.
