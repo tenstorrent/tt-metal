@@ -1645,9 +1645,9 @@ void ControlPlane::compute_domain_routing_plane_count() {
     const size_t global_min = *std::min_element(mins.begin(), mins.end());
     this->domain_routing_plane_count_ = global_min;
     if (global_min == std::numeric_limits<size_t>::max()) {
-        log_info(tt::LogFabric, "routing planes: no router has an N/S/E/W port, so none is shared over the fabric");
+        log_debug(tt::LogFabric, "routing planes: no router has an N/S/E/W port, so none is shared over the fabric");
     } else {
-        log_info(tt::LogFabric, "routing planes: {} over the fabric", global_min);
+        log_debug(tt::LogFabric, "routing planes: {} over the fabric", global_min);
     }
 }
 
