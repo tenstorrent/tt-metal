@@ -2,6 +2,7 @@
 //
 // SPDX-License-Identifier: Apache-2.0
 
+#include <cstdlib>
 #include "ttnn/operations/transformer/sdpa/device/ring_joint_sdpa_program_factory.hpp"
 #include "ttnn/operations/transformer/sdpa/device/ring_joint_sdpa_device_operation.hpp"
 #include "kernels/chunked_q_mapping.hpp"
@@ -3467,6 +3468,12 @@ tt::tt_metal::ProgramDescriptor build_ring_joint_sdpa_program_descriptor(
                     "llk2_cb_p", allocate_tile_cb(2 * sk, qk_im_tile_size, qk_im_df));
                 compute_kernel.named_compile_time_args.emplace_back(
                     "llk2_cb_m", allocate_tile_cb(4, stats_tile_size, stats_df));
+                // Experiment switch: L's new part as P x a ones column on the FPU (the kernel's Sk ones tiles).
+                if (std::getenv("LLK2_SDPA_L_MATMUL") != nullptr) {
+                    compute_kernel.defines.emplace_back("LLK2_SDPA_L_MATMUL", "1");
+                    compute_kernel.named_compile_time_args.emplace_back(
+                        "llk2_cb_ones", allocate_tile_cb(sk, qk_im_tile_size, qk_im_df));
+                }
                 compute_kernel.defines.emplace_back("LLK2_DEST_FP32", "0");
                 compute_kernel.defines.emplace_back(
                     "LLK2_MATH_FIDELITY", std::to_string(static_cast<uint32_t>(math_fidelity)));

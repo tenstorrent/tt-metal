@@ -153,7 +153,17 @@ void kernel_main()
 
     DataflowBuffer p_buf(get_named_compile_time_arg_val("llk2_cb_p"));
     DataflowBuffer m_buf(get_named_compile_time_arg_val("llk2_cb_m"));
-    const sdpa3::Buffers bufs {&q_in, &k_in, &v_in, &qk_im, &p_buf, &m_buf, &exp_max_diff, &recip_scratch, &out, &signal, partial_mask_addr};
+#if defined(LLK2_SDPA_L_MATMUL)
+    DataflowBuffer ones_buf(get_named_compile_time_arg_val("llk2_cb_ones"));
+#else
+    DataflowBuffer& ones_buf = m_buf; // unused
+#endif
+    sdpa3::Buffers bufs {&q_in, &k_in, &v_in, &qk_im, &p_buf, &m_buf, &exp_max_diff, &recip_scratch, &out, &signal, partial_mask_addr};
+    if constexpr (sdpa3::l_on_fpu)
+    {
+        bufs.ones = &ones_buf;
+        sdpa3::fill_ones(bufs, col_identity);
+    }
     const sdpa3::State halves[2] = {{&sum_A, &max_A, &out_im_A}, {&sum_B, &max_B, &out_im_B}};
     const sdpa3::State staging_in {&sum_in, &max_in, &prev_out};
     const sdpa3::State staging_out {&sum_out, &max_out, &out};

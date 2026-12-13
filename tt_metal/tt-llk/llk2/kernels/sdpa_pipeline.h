@@ -56,6 +56,13 @@ inline constexpr std::uint32_t dest_tiles = llk::kernel_settings.dest_fp32 ? 4 :
 static_assert(!llk::kernel_settings.dest_fp32, "the SDPA pipeline: a 16-bit Dest");
 
 inline constexpr std::uint32_t GR = 2; // Q tile rows of a group
+// L's new part as P times a column of ones on the FPU (one matmul beside U's) instead of the packer's tile sums:
+// the factory defines LLK2_SDPA_L_MATMUL and adds the ones buffer (llk2_cb_ones, Sk tiles).
+#if defined(LLK2_SDPA_L_MATMUL)
+inline constexpr bool l_on_fpu = true;
+#else
+inline constexpr bool l_on_fpu = false;
+#endif
 static_assert(Sq % GR == 0 && Sq >= 2 * GR, "the SDPA pipeline: whole groups, two of them in cb_s and cb_alpha");
 inline constexpr std::uint32_t G = Sq / GR;
 static_assert(Sk <= 16, "reduce takes at most 16 tile columns");
@@ -90,6 +97,7 @@ inline constexpr const llk::Spec& u_spec        = llk::l1_spec<32 * GR, 32 * vDH
 inline constexpr const llk::Spec& u_row_spec    = llk::l1_spec<32, 32 * vDHt, im_f>;
 inline constexpr const llk::Spec& norm_row_spec = llk::l1_spec<32, 32 * vDHt, out_f>;
 inline constexpr const llk::Spec& tile_spec     = llk::l1_spec<32, 32, im_f>;
+inline constexpr const llk::Spec& ones_spec     = llk::l1_spec<32 * Sk, 32, im_f>; // Sk column-identity tiles
 
 // Dest
 using BlockRing = llk::DestRing<llk::dst_spec<32, 32 * BW, dest_f>>;
@@ -158,7 +166,23 @@ struct Buffers
     DataflowBuffer* out;          // the normalized output
     DataflowBuffer* signal;       // a page when a chunk with Chunk::signal starts, or nullptr
     std::uint32_t mask_tile_addr; // the partial-key mask tile (L1, read on unpack)
+    DataflowBuffer* ones = nullptr; // l_on_fpu: Sk column-identity tiles (filled once by fill_ones, never popped)
 };
+
+// l_on_fpu: the ones column, Sk copies of the column identity (ones in column 0), so P [GR, Sk] x ones gives each
+// row's sum over the live keys in column 0 (as 1.0's normalization takes it from L x column identity).
+template <class Ci>
+inline void fill_ones(const Buffers& b, const Ci& col_identity)
+{
+    auto slot = llk::reserve_back<ones_spec>(*b.ones);
+    for (std::uint32_t j = 0; j < Sk; ++j)
+    {
+        const auto t = llk::copy(col_identity, llk::reserve_back<TileRing>());
+        llk::pack<plain>(t, llk::tile(slot, j));
+        llk::release(t);
+    }
+    llk::release(slot);
+}
 
 // One K chunk of the Q chunk.
 struct Chunk
@@ -190,16 +214,19 @@ inline void p_block(const St& s, const Mt& m, const Ps& p_slot, const Ls& l_slot
     const auto d           = llk::sub<sub_col>(llk::cols<BW>(llk::rows<1>(s, i), c0), llk::rows<1>(m, i), llk::reserve_back<BlockRing>());
     const auto e           = llk::vec_exp<p_exp>(d);
     llk::pack<relu>(e, llk::cols<BW>(llk::rows<1>(p_slot, i), c0));
-    const auto l = llk::tile(l_slot, i);
-    if (active - c0 >= BW)
+    if constexpr (!l_on_fpu)
     {
-        llk::pack<relu_summed>(e, l, blk > 0);
-    }
-    else
-    {
-        for (std::uint32_t j = 0; j < active - c0; ++j)
+        const auto l = llk::tile(l_slot, i);
+        if (active - c0 >= BW)
         {
-            llk::pack<relu_summed>(llk::tile(e, j), l, c0 + j > 0);
+            llk::pack<relu_summed>(e, l, blk > 0);
+        }
+        else
+        {
+            for (std::uint32_t j = 0; j < active - c0; ++j)
+            {
+                llk::pack<relu_summed>(llk::tile(e, j), l, c0 + j > 0);
+            }
         }
     }
     llk::release(e);
@@ -400,7 +427,7 @@ inline void q_chunk(const Buffers& b, const std::uint32_t n_chunks, ChunkAt&& ch
 
             // L(cur) = P sums + alpha L_prev
             const auto alpha = llk::wait_front<stat_spec>(*b.alpha, !cc.first);
-            if (!cc.first)
+            if (!l_on_fpu && !cc.first)
             {
                 const auto lp = llk::wait_front<stat_spec>(*cc.rd.sum);
                 const auto l  = llk::mul<mul_col>(lp, alpha, llk::reserve_back<StatRing>());
@@ -408,10 +435,28 @@ inline void q_chunk(const Buffers& b, const std::uint32_t n_chunks, ChunkAt&& ch
                 llk::release(l);
                 llk::release(lp);
             }
-            llk::release(l_slot); // push L(cur)
+            if constexpr (!l_on_fpu)
+            {
+                llk::release(l_slot); // push L(cur)
+            }
 
             // U(cur) = P V + alpha U_prev: one Dest tensor, one pack.
             const auto p  = llk::wait_front<s_spec>(*b.p);
+            if constexpr (l_on_fpu)
+            {
+                // L(cur) = P ones + alpha L_prev: one Dest tensor, one pack.
+                const auto ones = llk::peek_front<ones_spec>(*b.ones);
+                const auto acc  = llk::matmul(llk::cols_up_to<Sk>(p, 0, cc.active), llk::rows_up_to<Sk>(ones, 0, cc.active), llk::reserve_back<StatRing>());
+                const auto lp   = llk::wait_front<stat_spec>(*cc.rd.sum, !cc.first);
+                if (!cc.first)
+                {
+                    llk::mul<mul_col_acc>(lp, alpha, acc);
+                }
+                llk::pack<plain>(acc, l_slot);
+                llk::release(acc);
+                llk::release(lp);
+                llk::release(l_slot); // push L(cur)
+            }
             const auto v  = llk::peek_front<v_spec>(*b.v);
             const auto up = llk::wait_front<u_spec>(*cc.rd.out, !cc.first);
             auto u_slot   = llk::reserve_back<u_spec>(*cc.wr.out);
