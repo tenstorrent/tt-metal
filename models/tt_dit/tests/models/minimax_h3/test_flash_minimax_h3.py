@@ -446,9 +446,9 @@ def test_flash_s_balanced_pins_run_at_the_10_s_first_last_rung_on_the_measured_c
     assert pipeline._balanced_pin_rows() == frozenset(), "every model but Flash keeps its mode's pins"
     assert all(pipeline._balanced_pins_at(77824, canvas) for canvas in canvases), "and has no gate"
     pipeline.__class__ = MiniMaxH3FlashPipeline
-    # 77824 and 79872 tokens over 8 devices: not the 15 s first + last rung (14208 rows) and no text rung.
-    assert pipeline._balanced_pin_rows() == frozenset({9728, 9984})
-    assert pipeline._gated_floor_rows() == frozenset({9984}), "79872 keeps its floor to the measured canvas"
+    # 77824, 78080 and 79872 tokens over 8 devices: not the 15 s first + last rung (14208 rows) and no text rung.
+    assert pipeline._balanced_pin_rows() == frozenset({9728, 9760, 9984})
+    assert pipeline._gated_floor_rows() == frozenset({9760, 9984}), "both keep their floor to the measured canvas"
     assert {canvas: pipeline._balanced_pins_at(77824, canvas) for canvas in canvases} == canvases
     assert {canvas: pipeline._balanced_pins_at(79872, canvas) for canvas in canvases} == canvases, "the floor's gate"
     assert all(pipeline._balanced_pins_at(73728, canvas) for canvas in canvases), "a rung without the pins: one trace"
@@ -567,7 +567,7 @@ def test_warmup_of_named_rungs_refuses_a_rung_off_the_ladder_or_with_no_request(
 @pytest.mark.parametrize(
     ("cls", "task", "mesh", "blackhole", "flag", "rungs"),
     [
-        (MiniMaxH3FlashPipeline, "t2va", (4, 8), True, None, (77824, 79872, 113664)),
+        (MiniMaxH3FlashPipeline, "t2va", (4, 8), True, None, (77824, 78080, 79872, 113664)),
         (MiniMaxH3FlashPipeline, "t2va", (4, 8), True, "0", ()),
         # Not measured there: the reference-picture task, the other meshes and Wormhole's 4x8 read the table as it is.
         (MiniMaxH3FlashPipeline, "ref2va", (4, 8), True, None, ()),
@@ -590,7 +590,7 @@ def test_only_flash_reads_the_block_table_floor_and_only_at_its_measured_rungs(
     pipeline.task, (pipeline.tp_factor, pipeline.sp_factor) = task, mesh
     assert pipeline._table_floor_rungs() == rungs
     # The transformer reads the floor at a rung's rows per device: the counts it was measured at.
-    assert pipeline._table_floor_rows() == frozenset({9728, 9984, 14208} if rungs else ())
+    assert pipeline._table_floor_rows() == frozenset({9728, 9760, 9984, 14208} if rungs else ())
     pipeline.bucket_denoise = False
     assert pipeline._table_floor_rungs() == (), "the unpadded path was never measured with the floor"
 
@@ -636,7 +636,7 @@ def test_every_floor_rung_sdpa_chunk_pair_sits_at_a_flash_floor_rung():
 @pytest.mark.parametrize(
     ("cls", "flag", "added"),
     [
-        (MiniMaxH3FlashPipeline, None, (73728, 77824, 79872, 109568, 113664)),
+        (MiniMaxH3FlashPipeline, None, (73728, 77824, 78080, 79872, 109568, 113664)),
         (MiniMaxH3FlashPipeline, "0", ()),
         # Every other model keeps the very tuple it was given, whatever the flag says.
         (MiniMaxH3Pipeline, None, ()),
@@ -660,7 +660,7 @@ def test_a_ladder_gains_the_table_floor_rungs_it_lacks_and_is_itself_without_any
     tokens = (76800, 76801, 77824, 77825, 82688)
     tokens_15s = (111616, 111617, 113664, 113665)
     for anchors in (FIRST_LAST, ("first", "first_hold", "last")):
-        assert [pipeline._select_bucket(n, anchors) for n in tokens] == [76800, 77824, 77824, 79872, 82688]
+        assert [pipeline._select_bucket(n, anchors) for n in tokens] == [76800, 77824, 77824, 78080, 82688]
         assert [pipeline._select_bucket(n, anchors) for n in tokens_15s] == [111616, 113664, 113664, 120320]
     # Measured on first + last clips only: a text, first-keyframe or last-keyframe request of that length keeps the
     # rung it had, and so does a first + last one once the floor is off.
@@ -670,9 +670,10 @@ def test_a_ladder_gains_the_table_floor_rungs_it_lacks_and_is_itself_without_any
     for anchors in (("first",), ("first", "first_hold"), ("last",)):
         assert pipeline._request_ladder(anchors, 73386) == served
     assert pipeline._request_ladder((), 73386) == tuple(sorted(served + (73728, 109568)))
-    assert pipeline._request_ladder(FIRST_LAST, 73386) == tuple(sorted(served + (77824, 79872, 113664)))
+    assert pipeline._request_ladder(FIRST_LAST, 73386) == tuple(sorted(served + (77824, 78080, 79872, 113664)))
     # The served 10 s first + last request with a full-length prompt packs to 77925 tokens: its rung reads the floor.
-    assert pipeline._select_bucket(77925, FIRST_LAST) // 8 == 9984 in pipeline._table_floor_rows()
+    assert pipeline._select_bucket(77925, FIRST_LAST) // 8 == 9760 in pipeline._table_floor_rows()
+    assert [pipeline._select_bucket(n, FIRST_LAST) for n in (78080, 78081)] == [78080, 79872], "its last token"
     # 15 s at 1344x768 packs to 109151 tokens from text alone: the rung of its own, which no keyframe request reads.
     kinds = ((), ("first",), ("first", "first_hold"), ("last",), FIRST_LAST)
     by_kind = [pipeline._select_bucket(109151, anchors) for anchors in kinds]

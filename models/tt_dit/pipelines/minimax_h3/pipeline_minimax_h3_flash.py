@@ -30,11 +30,13 @@ FLASH_PATH_ENV = "MINIMAX_H3_FLASH_PATH"
 # TABLE_FLOOR_FLAG=0 turns them all off.
 # 77824 serves the 10 s first + last request at 1344x768, 113664 the 15 s one. 79872 is the same 10 s request with a
 # prompt too long for 77824 (a host's ladder has the rung, 2048 rows apart, and Flash's own gets it): 26 tiles a core.
-FLASH_TABLE_FLOOR_RUNGS = {("t2va", 4, 8): (77824, 79872, 113664)}
+# 78080 is the smallest rung over 77824 that holds that request with a prompt of up to 646 tokens (256 rows over 77824,
+# 1792 under 79872); a host warms it with warmup(rungs=...).
+FLASH_TABLE_FLOOR_RUNGS = {("t2va", 4, 8): (77824, 78080, 79872, 113664)}
 # The floor rungs a first + last request does not take, by its canvas in pixels (height, width): it packs to the next
 # rung it has. At 768x1344 the 10 s clip repainted its background under 77824 where 82688 held it; the 15 s
-# clip there keeps 113664. FLOOR_EVERY_CANVAS_FLAG=1 takes this table away.
-FLASH_NO_FLOOR_RUNGS = {(1344, 768): (77824,)}
+# clip there keeps 113664, and 78080 was rendered at 1344x768 only. FLOOR_EVERY_CANVAS_FLAG=1 takes this table away.
+FLASH_NO_FLOOR_RUNGS = {(1344, 768): (77824, 78080)}
 FLOOR_EVERY_CANVAS_FLAG = "MINIMAX_H3_FLASH_FLOOR_EVERY_CANVAS"
 # The rungs only a Flash request without a keyframe (text alone) reads, by the same key, measured on such clips:
 # 109568 serves the 15 s one at 1344x768 in place of 111616. Its 36 tiles a core take the table's 12-tile block as it
@@ -51,7 +53,9 @@ FLASH_TEXT_RUNG_MIN_TOKENS = {73728: 73386}
 # Text clips missed flicker, pulse and luma with these pins, so no text rung is here. The 10 s first + last request
 # packs to 77824 at 1536x672 too and to 79872 at 768x1344 (82688 when measured): each canvas was rendered with these
 # pins on three seeds and missed a picture line on a seed, so both keep the table.
-FLASH_BALANCED_RUNGS = {("t2va", 4, 8): (77824, 79872)}
+# 78080 is the smallest rung over 77824 that holds that request with a prompt of up to 646 tokens (256 rows over 77824,
+# 1792 under 79872); a host warms it with warmup(rungs=...).
+FLASH_BALANCED_RUNGS = {("t2va", 4, 8): (77824, 78080, 79872)}
 FLASH_BALANCED_CANVAS = (768, 1344)
 # The other served canvas whose 10 s first + last request packs to that rung, where it reads the table: warmup runs the
 # rung on it as well, so its first request finds those programs made.
@@ -59,7 +63,9 @@ FLASH_TABLE_CANVAS = (672, 1536)
 # The floor rungs read with their floor on `FLASH_BALANCED_CANVAS` alone, gated as those pins are: 79872 has picture
 # rows at 1344x768 only, and 768x1344 repainted its background under the floor at 77824. Any other canvas keeps the
 # rung and reads the table without its floor.
-FLASH_FLOOR_ONE_CANVAS_RUNGS = {("t2va", 4, 8): (79872,)}
+# 78080 is the smallest rung over 77824 that holds that request with a prompt of up to 646 tokens (256 rows over 77824,
+# 1792 under 79872); a host warms it with warmup(rungs=...).
+FLASH_FLOOR_ONE_CANVAS_RUNGS = {("t2va", 4, 8): (78080, 79872)}
 TABLE_FLOOR_FLAG = "MINIMAX_H3_AGMM_TABLE_FLOOR"
 # The text rungs, by the same key, where SDPA_LOFI_FORWARDS_FLAG takes effect, on the canvas below (pixels, height by
 # width) and with FLASH_DEFAULT_FORWARDS forwards: the 10 s text clip at 1344x768, the one request it was rendered on.
