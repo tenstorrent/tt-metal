@@ -150,13 +150,13 @@ def _floor_arm(pipeline, c):
     if want != FLOORARM["on"]:
         assert c["warm"], f"{c['name']}: a floor switch on a timed clip"
         drop = BASE_DROP // pipeline.sp_factor
+        assert want != "B" or any(drop in frozenset(orig or ()) for _, orig in FLOORARM["mods"]), f"{c['name']}: no module's floor rows hold {drop}: not the head"
         for o, orig in FLOORARM["mods"]:
             own = frozenset(orig or ())
             if want == "F":
                 o.agmm_table_floor_rows = own | {c["pad_rung"] // pipeline.sp_factor}
             elif want == "B":
-                assert drop in own, f"{c['name']}: the tree's floor rows {sorted(own)} lack {drop}: not the head"
-                o.agmm_table_floor_rows = own - {drop}
+                o.agmm_table_floor_rows = own - {drop}  # a module built with no floor rows (96 hold the attribute, not all the floor) stays as it is
             else:
                 o.agmm_table_floor_rows = orig
         # the head's guard writes the modules' rows from the transformer's table on every request: the arm changes it too
@@ -173,10 +173,10 @@ def _floor_arm(pipeline, c):
             vars(pipeline).pop("_one_canvas_rows", None)
         pipeline._release_denoise_traces()
         FLOORARM["on"] = want
-        print(f"T1713 floor arm {want or 'off'} at {c['name']}: {len(FLOORARM['mods'])} modules, rows {sorted(FLOORARM['mods'][0][0].agmm_table_floor_rows or ())}", flush=True)
+        print(f"T1713 floor arm {want or 'off'} at {c['name']}: {len(FLOORARM['mods'])} modules, rows {sorted({int(x) for m, _ in FLOORARM['mods'] for x in (m.agmm_table_floor_rows or ())})}", flush=True)
     STATE1713["floor_on"] = FLOORARM["on"]
     STATE1713["floor_modules"] = len(FLOORARM["mods"])
-    STATE1713["floor_rows"] = sorted(int(x) for x in (FLOORARM["mods"][0][0].agmm_table_floor_rows or ())) if FLOORARM["mods"] else None
+    STATE1713["floor_rows"] = sorted({int(x) for m, _ in FLOORARM["mods"] for x in (m.agmm_table_floor_rows or ())}) if FLOORARM["mods"] else None
 
 
 
@@ -562,8 +562,8 @@ def _render(pipeline, c, req, image, first, last):
     finally:
         req["progs1"] = _progs()
         if FLOORARM["mods"]:  # what the request itself ran with (the guard's setter writes them per request)
-            m0 = FLOORARM["mods"][0][0]
-            req["floor_rows_run"] = sorted(int(x) for x in (m0.agmm_table_floor_rows or ()))
+            m0 = next((m for m, orig in FLOORARM["mods"] if orig), FLOORARM["mods"][0][0])  # a module the tree gave floor rows
+            req["floor_rows_run"] = sorted({int(x) for m, _ in FLOORARM["mods"] for x in (m.agmm_table_floor_rows or ())})  # over all modules
             req["rows_pins_run"] = getattr(m0, "balanced_rows_pins", None)
         if PADSTATE:
             pipeline.bucket_ladder = PADSTATE["served"]
