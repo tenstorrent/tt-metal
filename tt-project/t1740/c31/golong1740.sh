@@ -22,4 +22,4 @@ echo "golong1740: $(grep -c . $D/MANIFEST-n$NF.sha256) files staged locally, $(d
 ttp lock --cpu $H -- timeout 250 rsync -a -e "$S" --relative $D/./bin/joblong1740.sh $D/./in/noise-n$NF-s44 $D/./MANIFEST-n$NF.sha256 $H:$T/ || exit 1
 ttp lock --cpu $H -- timeout 60 $S $H "cd $T && sha256sum -c --quiet MANIFEST-n$NF.sha256 && echo staged-ok && ls bin in && awk '/^MemAvailable:/ {print int(\$2 / 1048576) \" GB available\"}' /proc/meminfo && cut -d' ' -f1-3 /proc/loadavg; ls stop 2>/dev/null; true" | tee $D/staged-n$NF.txt; grep -q staged-ok $D/staged-n$NF.txt || exit 1
 [ "${2:-}" = stage ] && exit 0
-ttp lock --cpu $H -- ttp detach --remote $H --dir $T/detach lxlong$NF -- env NF=$NF NEED_GB=${NEED_GB:-240} bash $T/bin/joblong1740.sh
+ttp lock --cpu $H -- ttp detach --remote $H --dir $T/detach ${LXNAME:-lxlong$NF} -- env NF=$NF NEED_GB=${NEED_GB:-240} bash $T/bin/joblong1740.sh

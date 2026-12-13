@@ -495,3 +495,43 @@ Next steps, in order:
   job-out-n<frames>.log, state-out-n<frames>; it waits by itself while another render or decode of ours runs).
   Time by the 107-frame run (2081-2512 s a forward, tokens 2.25x at 243 frames, cost between linear and squared):
   4700-12700 s a forward, 5.2-14.1 h for four, plus the decode (55.8 min measured at 243 frames by xdec1740).
+
+## 08:35 PST 12-13 (run 6974, hand-off: done with a continue follow-up)
+
+Length rows (step 2 of the 07:45 PST update; order o772 point 1). LightX2V 4 forwards, adapter v1.3 as served, same picture,
+clips as exported, line B1 bright end at frames 8 / 24 / about 80% of the clip (dark end in brackets); file
+/home/smarton/fasth3/data/t1740/swap/read/len-b1.txt, reader swap/lenread1740.sh:
+- 4 s, 107 frames, seed 44: +0.9 +0.7 +0.7 (-0.6 -0.6 -0.3)
+- 4 s, 107 frames, seed 42: +0.5 +0.4 +0.1 (-0.3 -0.4 -0.2)
+- 5 s, 124 frames, seed 44: +0.5 +0.7 +1.0 (-0.0 -0.1 -0.0)
+- 6 s, 158 frames, seed 44: +0.9 +0.8 +1.1 (-0.3 -0.3 -0.2)
+- 8 s, 192 frames, seed 44: +1.2 +1.0 +1.2 (-0.5 -0.6 -0.2)
+- 10 s, 243 frames, seed 44 (task 1712's clip, tree 2714361fe8e8): +1.7 +1.7 +2.1 (-0.3 -0.5 -0.3)
+Shortest web length where the bright end passes +2.0: 10 s (243 frames), late in the clip. Noted as `ROWS swap length:`,
+sent to sulphur as note 092a4235dd3ea20c. Not rendered: seeds 42 and 43 above 4 s; 209 and 226 frames.
+Open, not reconciled: the earlier row for "ours as served (243 frames)" read +2.10 / +2.10 / +2.45 at frames 8 / 24 / 96; the
+same reader on /home/smarton/fasth3/data/t1712/enc/t1712lx-served-lex4s-n243-f4-a-s44.mp4 now reads +1.8 / +1.8 / +2.1. Which
+file the earlier row came from was not checked (maybe a 107-frame cut with one encode). The length rows all use the same reader.
+
+Device jobs on yyz2-c21u08 (lane lock, at most 600 s, preemptable): lenc-1 (08:08-08:10 PST, 170 s, rc 1: the 192-frame clip
+came, the second length stopped at `RuntimeError: audio CCL is not prepared for this decoder/shape; warm before capture`,
+models/tt_dit/models/audio_vae/vocoder_ltx.py:497), lend-1 (08:17-08:22 PST, rc 0, one process per length through
+swap/split1740.sh, `T1740_SPLIT=1`). Box hours: send1740.sh adds them; I also added lenc-1's 170 s by hand, so they count twice.
+
+Long reference (step 4; order o772 point 2): the authors' code, adapter v1.3, 243 frames, seed 44, fp32, yyz2-c31u02 CPUs
+40-63, nice 19. First launch lxlong243 (08:17 PST) waited on a check suite of another project (pytest, 51 CPUs): c31/joblong1740.sh
+now skips pytest and fasth3-score in its "other render" gate (the load gate still counts them); stopped with the stop file,
+relaunched as **lxlong243b** (c31/golong1740.sh takes the name from LXNAME), render started 08:23 PST with 488 GB free.
+Expected end between 15:00 and 23:45 PST 12-13. On the box: detach/lxlong243b.{log,rc}, job-out-n243.log, out-n243/render.log,
+state-out-n243. Check: `ttp detach --check --host yyz2-c31u02 --mirror <run dir> /mnt/raid/smarton/fasth3-t1740/detach/lxlong243b.rc`.
+Ledger 9900 runs to 05:45 PST 12-14 (renew to the render's end plus 6 h; do not remove the box folder before the read).
+
+Still open at hand-off: xdec4s1740 on yyz2-c31u02 (CPUs 16-39, started 07:33 PST): the 4 s device latent through the authors'
+VAE, the fourth `ROWS swap:` row. When its rc file is there: `bash tt-project/t1740/swap/xread4s1740.sh` (rerun on exit 75),
+row in /home/smarton/fasth3/data/t1740/swap/xdec4s-read/b1.txt; then note `ROWS swap:` with the four rows and send them to sulphur.
+
+Model card read (08:20 PST): Hugging Face lightx2v/Minimax-h3-Turbo and GitHub ModelTC/Minimax-H3-Turbo give for the 4-step
+fl2v adapter: 4 steps, Euler, video / audio shift 6 / 3, strength 1.0, 1344x768, frames 17n+5 within 22-362, default 124 frames
+(5 s). The card never names v1.3 (the file is in the listing, "Release updated FL2V and REF2V BF16 and ComfyUI LoRAs"); its
+v1.0 command passes alpha 128, our reference and fold use the v1.3 file's own alpha 8.0 at rank 128 (not checked beyond that).
+Facts for the result: handoff/parts.md.

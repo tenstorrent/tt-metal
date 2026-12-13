@@ -93,6 +93,7 @@ other() {  # prints why and returns 0 when another FastH3 render, or a busy pyth
       *python*/mnt/raid/smarton/fasth3-t[0-9]*|*python*/mnt/raid/smarton/fasth3-ref[0-9]*|*/mnt/raid/smarton/fasth3-t[0-9]*python*|*/mnt/raid/smarton/fasth3-ref[0-9]*python*|*python*ref1[0-9][0-9][0-9].py*)
         echo "render pid $p: ${c:0:110}"; return 0 ;;
     esac
+    case $c in *pytest*|*fasth3-score*) continue ;; esac  # a check suite or a scoring clip is not a render: only the load gate counts it (08:20 PST 12-13; a check suite of another project held the start)
     [ "$u" = "$me" ] && d=$(ticks $p) && a[$p]=$d
   done < <(ps -eww -o pid=,uid=,args= 2> /dev/null)
   sleep 20

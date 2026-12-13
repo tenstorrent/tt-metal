@@ -22,7 +22,7 @@ if [ "$MODE" = stage ]; then
   printf 'T1593_TREE=tree-%s\nT1700_BUILD=%s\n' $C $K > $D/stage/tasks/$ENVF
   timeout 120 $S -n $BOX "set -e; mkdir -p $T/t1740/in $T/t1740/tasks $T/t1740/out $T/t1740/jobs $T/t1740/stop; [ -d $T/t1740/tree-$C ] || cp -al $T/$BASE $T/t1740/tree-$C" || exit 1
   RS=(nice -n 19 rsync -a -c --partial --timeout=120 -e "$S")
-  "${RS[@]}" $P/t1740/swap/drive1740.py $P/t1740/swap/job1740.sh $BOX:$T/t1740/ || exit 1
+  "${RS[@]}" $P/t1740/swap/drive1740.py $P/t1740/swap/job1740.sh $P/t1740/swap/split1740.sh $BOX:$T/t1740/ || exit 1
   "${RS[@]}" $D/stage/tasks/$ENVF $BOX:$T/t1740/tasks/ || exit 1
   "${RS[@]}" $D/rows/ref-rows-n107-s44.npy $BOX:$T/t1740/in/ || exit 1
   timeout 60 $S -n $BOX "cd $T/t1740 && chmod +x job1740.sh && cat tree-$C/COMMIT && cat tasks/$ENVF && grep -c '# READY1205' drive1740.py && sha256sum drive1740.py job1740.sh in/ref-rows-n107-s44.npy | cut -c1-16,65-"
@@ -40,8 +40,9 @@ BOX=$2; TAG=$3; BUDGET=$4; lane $BOX
 $P/harness/bin/fasth3-warm-cover $BOX > $D/jobs/$TAG.cover 2>&1 || { echo "send1740: warm-cover says not now: $(tail -n 1 $D/jobs/$TAG.cover | cut -c1-200)" | tee $D/jobs/$TAG.log; exit 75; }
 t0=$(date +%s); rc=
 # the driver and the job script as they are here (a plan other than the swap clip needs the newer job script)
-nice -n 19 rsync -a -c --timeout=60 -e "$S" $P/t1740/swap/drive1740.py $P/t1740/swap/job1740.sh $BOX:$T/t1740/ || { echo "send1740: scripts not copied" | tee $D/jobs/$TAG.log; exit 1; }
-timeout 40 $S $BOX "rm -f $T/t1740/jobs/$TAG.rc; setsid nohup bash -c 'bash $T/t1740/job1740.sh flash $TAG $BUDGET $LABEL $PLAN $ENVF lightx2v > $T/t1740/jobs/$TAG.out 2>&1; echo \$? > $T/t1740/jobs/$TAG.rc' < /dev/null > /dev/null 2>&1 & echo started" > $D/jobs/$TAG.start
+nice -n 19 rsync -a -c --timeout=60 -e "$S" $P/t1740/swap/drive1740.py $P/t1740/swap/job1740.sh $P/t1740/swap/split1740.sh $BOX:$T/t1740/ || { echo "send1740: scripts not copied" | tee $D/jobs/$TAG.log; exit 1; }
+CALL="bash $T/t1740/job1740.sh flash $TAG $BUDGET $LABEL $PLAN $ENVF lightx2v"; [ -z "${T1740_SPLIT:-}" ] || CALL="bash $T/t1740/split1740.sh $TAG $BUDGET $LABEL $PLAN $ENVF"  # T1740_SPLIT: one process per clip
+timeout 40 $S $BOX "rm -f $T/t1740/jobs/$TAG.rc; setsid nohup bash -c '$CALL > $T/t1740/jobs/$TAG.out 2>&1; echo \$? > $T/t1740/jobs/$TAG.rc' < /dev/null > /dev/null 2>&1 & echo started" > $D/jobs/$TAG.start
 grep -q started $D/jobs/$TAG.start || { echo "send1740: $TAG not started: $(tail -n 1 $D/jobs/$TAG.start | cut -c1-200)" | tee $D/jobs/$TAG.log; exit 255; }
 while [ $(date +%s) -lt $((t0 + BUDGET + 60)) ]; do
   sleep 20
