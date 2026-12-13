@@ -1,38 +1,49 @@
-# Task 1759, read-only helper of wait-check.sh: prints one line once the serving project's LightX2V voice-row
-# driver for f201 (its task 10744; rows file below, listed and read only) has clip rows worth a read:
-# all 12 counted legs passed, or at least one voice leg passed and no leg has passed for 15 minutes
-# (the driver ended or a user's stream holds the box again: the rows that exist are read then).
+# Task 1759, read-only helper of wait-check.sh: prints one line once the serving project's voice-row driver
+# (its task 10744, run 33253; test renders on f302 from a private build of ltx-rt b81e9c0ca24f; folder below,
+# listed and read only) has rows worth a read: its own table (rows.json with rows), the driver's end
+# (drive.done), or a voice leg not read yet (LV LightX2V, EV ErosMax; legs already read are the arguments)
+# with at least 3 counted clips (seeds 42-44) beside at least 2 counted clips of its plain twin (LP, EP).
+# The driver copies clips_<leg>.json here after each leg's job ended.
 import json
-import time
+import os
+import sys
 
-P = "/home/smarton/sulphur/ltx-server/tt-project/state/runs/33194/vrl/rows.jsonl"
-try:
-    f = open(P)
-except OSError:
-    raise SystemExit(0)
-ok = {}
-for x in f:
+RN = "/home/smarton/sulphur/ltx-server/tt-project/state/runs/33253"
+READ = set(sys.argv[1:])
+
+
+def counted(leg):
     try:
-        r = json.loads(x)
-    except Exception:
+        d = json.load(open(os.path.join(RN, "clips_%s.json" % leg)))
+    except (OSError, ValueError):
+        return 0
+    clips = d.get("clips") if isinstance(d, dict) else None
+    if not isinstance(clips, dict):
+        return 0
+    return sum(1 for c in clips.values()
+               if isinstance(c, dict) and c.get("seed") in (42, 43, 44) and c.get("completed"))
+
+
+try:
+    t = json.load(open(os.path.join(RN, "rows.json")))
+    if isinstance(t, dict) and t.get("rows"):
+        print("the serving project's voice-row table has %d rows: %s/rows.json" % (len(t["rows"]), RN))
+        raise SystemExit(0)
+except (OSError, ValueError):
+    pass
+if os.path.exists(os.path.join(RN, "drive.done")):
+    rc = ""
+    try:
+        rc = open(os.path.join(RN, "drive.rc")).read().strip()
+    except OSError:
+        pass
+    print("the serving project's voice-row driver ended (drive.rc '%s'): read %s/clips_*.json" % (rc, RN))
+    raise SystemExit(0)
+for voice, plain, name in (("LV", "LP", "LightX2V"), ("EV", "EP", "ErosMax")):
+    if voice in READ:
         continue
-    if isinstance(r, dict) and r.get("model") and r.get("ok") and isinstance(r.get("name"), str):
-        ok[r["name"]] = str(r.get("at", ""))
-want = ["lightx2v-plain-s%d" % s for s in (42, 43, 44)] + \
-    ["lightx2v-%s-s%d" % (v, s) for s in (42, 43, 44) for v in ("A-new", "A-rep", "B-new")]
-have = [n for n in want if n in ok]
-voice = [n for n in have if "-A-" in n or "-B-" in n]
-if len(have) == len(want):
-    print("all 12 counted LightX2V legs on f201 have rows: " + P)
-elif voice:
-    now = time.gmtime()
-    sod = now.tm_hour * 3600 + now.tm_min * 60 + now.tm_sec
-    ages = []
-    for at in ok.values():   # "HH:MM:SSZ", UTC, no date
-        try:
-            h, m, s = (int(v) for v in at.rstrip("Z").split(":"))
-        except ValueError:
-            continue
-        ages.append((sod - (h * 3600 + m * 60 + s)) % 86400)
-    if ages and min(ages) > 900:
-        print("%d of 12 counted LightX2V legs on f201 have rows and none is newer than 15 min: %s" % (len(have), P))
+    nv, npl = counted(voice), counted(plain)
+    if nv >= 3 and npl >= 2:
+        print("%s voice leg %s has %d counted clips beside %d plain (%s): %s/clips_%s.json"
+              % (name, voice, nv, npl, plain, RN, voice))
+        break

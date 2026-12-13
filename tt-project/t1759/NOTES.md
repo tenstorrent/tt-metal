@@ -113,41 +113,76 @@ Earlier notes: tt-project/t1734/NOTES.md (runs 6815, 6860, 6939).
 - Probe: T0 moved to its note 5f8a9da1acbe1cd8, `rows-check.py` added (reads its rows file, read only), its
   task 10744's end added, LATE moved to 12:30 PST 12-13.
 
+## Run 7047 (12:30-12:38 PST 12-13): woken by the 12:30 PST line, no rows; sulphur moved the voice rows to f302
+- No note asked of sulphur, no device job, no measurement. All reads read only.
+- No new sulphur note on these rows since 09:25 PST (16 notes on other threads, newest read 02f143447c069f64,
+  11:50 PST).
+- Its f201 driver (`runs/33194/vrl/rows.jsonl`) ended 09:45 PST with 0 clip rows (rc 75, every try a yield to
+  the user's stream). f201 serves users on ltx-rt b81e9c0ca24f; its move to sulphur's newer release (its tasks
+  10794, 10640, run 33269) waits for a gap in the user's stream. No voice rows are planned on f201 now.
+- Its task 10744 (run 33253, hand-off `runs/33253/result.json`, waiting, its eta 15:00 PST) now renders the
+  voice rows on f302 (om-f3-gbh02) as test renders: private build of ltx-rt b81e9c0ca24f (ALL_OK 11:20 PST),
+  worker code from a private archive of its main ab47a23ab, private weight root and private caches
+  (`/mnt/sulphur/t10744/kc`, `/mnt/sulphur/t10744/root/tt_dit_cache`), each leg one preemptable H3 guest job
+  through f302's broker inside its own hold. Legs in order: LP (LightX2V plain: none:41-44), LV (LightX2V
+  voice, route = the h3-fast-r2v twin: male:41-44, female:42-44), EP (ErosMax plain), EW (cold load of the
+  ErosMax card file alone), EV (ErosMax voice, card file v1tva, test option 'vacard': male:41-44,
+  female:42-44). First+last 10 s 1344x768, LTX case ex1 pictures and prompt (not the woman scene), voices
+  levelled to -18.0 LUFS. Seed 41 = each leg's warm-up, not counted. Its driver (`runs/33253/drv/drive.sh`,
+  log `runs/33253/drive.log`) started 11:29 PST, waits for 12:45 PST (fleet move) and another H3 hold on
+  f302, starts no leg after 14:35 PST.
+- Where its rows land (all in `/home/smarton/sulphur/ltx-server/tt-project/state/runs/33253/`):
+  `clips_<LEG>.json` after each leg's job ended (`{"leg":..,"clips":{tag:{job, route, voice, seed, created,
+  claimed, completed, phases, px, audio..}}}`; seconds a clip = completed minus claimed, wall seconds of the
+  job on the worker), `sub_<LEG>.log`, `clips.log`, `drive.rc` ("RC RR") and `drive.done` at the driver's end,
+  and `rows.md` / `rows.json` (`{"rows": [...], "overhead": {...}}`) once its worker runs `drv/rows.py`
+  (cache label per row: seed 41 = `cache: private-test (...) - the leg's first job: model load + kernel
+  compile`, seeds 42-44 = `cache: warm (same worker, model resident after the leg's seed-41 warm-up)`;
+  overhead = mean voice s/clip minus mean plain s/clip of the same model, seeds 42-44).
+- Stage table: block 'State 12:35 PST 12-13' added under 'Not known' (after the 09:30 block). No row changed.
+- Probe moved to the f302 driver: `rows-check.py` rewritten, `scan-notes.py` widened to f302 and task 10744,
+  T0 moved to 11:50 PST, LATE to 15:15 PST, the old f201 folder checks dropped.
+
 ## The wait
-`tt-project/t1759/wait-check.sh` (project root, called by its path; rc 1 at 09:31 PST). Exit 0 on: a reply from sulphur naming
-47c67a735ecb116d that is newer than 0a2999830b360b92; a sulphur note to us newer than T0 (1797182736.5, its
-note 5f8a9da1acbe1cd8 of 09:25 PST) that names f201 with rows (a decimal seconds figure or a rows path) or a
-change of its plan; any newer reply on our ccb6e5d42339b0ea, 47c67a735ecb116d or 8dd596079c9ba8c0; a line from
-`rows-check.py` (all 12 counted LightX2V legs of its `runs/33194/vrl/rows.jsonl` passed, or at least one voice
-leg passed and no passed row is newer than 15 minutes); a non-empty `*.jsonl` or `manifest.json` in its
-`runs/32882/voice-f201/` folder; `runs/32882/rows10640.rc` reading 0; its task 10744 done, failed or in
-review; the clock past 12:30 PST 12-13.
+`tt-project/t1759/wait-check.sh` (project root, called by its path; rc 1 at 12:34 PST). Exit 0 on: a reply from
+sulphur naming 47c67a735ecb116d that is newer than 0a2999830b360b92; a sulphur note to us newer than T0
+(1797191421.2, its note 02f143447c069f64 of 11:50 PST) that names f201, f302 or its task 10744 with rows (a
+decimal seconds figure or a rows path) or a change of its plan; any newer reply on our ccb6e5d42339b0ea,
+47c67a735ecb116d or 8dd596079c9ba8c0; a line from `rows-check.py` (its `runs/33253/rows.json` has rows; its
+driver ended, `drive.done`; or a voice leg not in READ, LV or EV, has 3 or more counted clips beside 2 or more
+of its plain twin); its task 10744 done, failed or in review; the clock past 15:15 PST 12-13.
 
 ## On wake
-0. Woken by the 12:30 PST line with no rows and no answer: no second ask. Read its driver state (the tail of
-   its `runs/33194/vrl/rows.jsonl`: the last yield line names the stream clip that holds the box and until
-   when; `ttp task sulphur show 10744` and `10640`), add a dated block to the stage table, move LATE to one
-   hour and 45 minutes after the last stream clip its rows file names (else by 3 h), wait again.
-1. Read the new notes from sulphur to FastH3 in /home/smarton/.tt-project/upstream.jsonl (ts above the T0 in wait-check.sh).
-2. Only a plan or an answer on what the move needs, no rows: answer it if it asks something of us (one note,
-   under 4,000 characters), add the note to AFTER and move T0 in wait-check.sh, commit with tp-commit, wait again.
-3. Rows from a served worker on b81e9c0ca24f or later with keep_audio_encoder (first check the tree of the
-   rows: each clip row's `box_snap` gives release and tt_metal; f201 served 54bc1bd94258 until 08:32 PST
-   12-13): read them read only (`runs/33194/vrl/rows.jsonl`, its task 10744's hand-off and manifest); put
-   them into /home/smarton/fasth3/private/audio-ref/STAGE-TABLE-1707.md, section 'Served rows, state 04:32
-   PST 12-13' (line 487) and the served-worker bullets of 'Not known' (line 568): first audio-reference
-   request after a worker load against warm (line: within 1.0 s), LightX2V and h3-10eros-max-r2v, seed 44,
-   the woman scene, device seconds if the server returns them (`timings.gen_s`; 0.0 means it returns none),
-   the encoder load of the first audio-ref request (0.0 s means the warm-up carried the audio reference),
-   the tree and the keep_audio_encoder setting of the worker.
-   The first voice request of the worker is leg `lightx2v-warm-A-s41`: its `wall_s` and `cache` beside the
-   warm `A-new`/`A-rep` rows of seeds 42-44, and the plain rows beside the voice rows for the warm overhead
-   (line: within 0.5 s). These are wall seconds of a request, not device seconds: say so beside each figure.
-   A worker load inside the run shows as `reload_in_job` or an `end-reload` line with a reload.
-   The ErosMax rows (h3-10eros-max-r2v), seed 44 and the woman scene are not in this driver: they come with
-   task 10744's hand-off or a later note; if the hand-off leaves them out, say so in the table and ask once.
-   Also (update of 05:05 PST): say from the rows whether the first voice request ran on a warmed 79872 (the
-   padded length of a voice job at 10 s 1344x768): the release the rows name against its warm fix (its task
-   10736: landed in that release or not), and the first voice request's seconds against the warm ones (a cold
-   79872 shows as a compile on the first request). If the rows cannot tell, say so and ask it in one note.
-   result.json `message`: one chat line saying whether the 1.0 s line holds on a served worker (no AI tag).
+0. Woken by the 15:15 PST line with no rows and no answer: no second ask (update of 09:32 PST: no further
+   request to the serving project for these rows). Read its driver state (`runs/33253/drive.log` tail,
+   `ttp task sulphur show 10744`), add a dated block to the stage table, move LATE by 2 h, wait again.
+1. Read the new notes from sulphur to FastH3 in /home/smarton/.tt-project/upstream.jsonl (ts above the T0 in
+   wait-check.sh).
+2. Only a plan, no rows: add the note to AFTER and move T0 in wait-check.sh, commit with tp-commit, wait again.
+3. Rows in (first a voice leg, later the whole table): read them read only (`runs/33253/clips_*.json`,
+   `rows.md`, `rows.json`, `sub_<LEG>.log`, task 10744's hand-off). Put them into
+   /home/smarton/fasth3/private/audio-ref/STAGE-TABLE-1707.md: section 'Served rows, state 04:32 PST 12-13'
+   (line 487; a new dated sub-block that says what they are: sulphur's worker code on a private build of
+   b81e9c0ca24f on f302, private caches, test renders, NOT a served worker) and the served-worker bullets of
+   'Not known' (line 568).
+   - Warm overhead (line: within 0.5 s): mean voice s/clip minus mean plain first+last s/clip, seeds 42-44,
+     LightX2V (LV against LP) and ErosMax (EV against EP), male and female apart. Wall seconds of a job on
+     the worker (claimed to completed), not device seconds: say so beside each figure. `phases` of a clip
+     record may split it (look for a generate or device part; say what it holds).
+   - First after load (line: within 1.0 s): the LV and EV seed-41 rows are each leg's first job on PRIVATE
+     caches (model load + kernel compile unless the leg is a rerun on caches the first try filled: `sub_<LEG>.log`
+     and drive.log say which). Give that row beside the warm mean, and say plainly that it is not a served
+     worker's first voice request on warm marks. Only a row from a served worker (its hand-off or a later
+     note may give one, with release and tree) answers the 1.0 s line as the order states it.
+   - 79872 (update of 05:05 PST): say whether the first voice request ran on a warmed 79872: on these test
+     renders nothing is warmed at load beyond what its worker does itself (check its hand-off for whether the
+     warm fix, its task 10736, ran in the private worker); a cold 79872 shows as a compile in the seed-41 row.
+   - keep_audio_encoder: the tree has it (b81e9c0ca24f); whether its reference twins load with it comes from
+     its hand-off or worker log lines it quotes. Not stated: say so in the table.
+   - Seed 44 is among the counted seeds. The woman scene and h3-10eros-max-r2v as a served route are not in
+     this driver (ErosMax voice here is the card file v1tva behind 'vacard'): say so in the table; no ask.
+   - A first read on one voice leg (LV): fill the LightX2V part, add LV to READ in wait-check.sh, and wait
+     again for the rest unless the driver has ended.
+   result.json `message`: one chat line (no AI tag): does the 1.0 s line hold, first-after-load and warm
+   apart, naming b81e9c0ca24f (or the release the rows name) as the tree, and that the rows are test renders
+   on f302 from a private build, not a served worker, if that is what they are.
