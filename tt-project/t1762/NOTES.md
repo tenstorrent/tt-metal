@@ -222,3 +222,18 @@ Next step (exact):
 3. Notes `FIRST: flash dense-tail`, then `ROWS flash dense-tail: ...` ending in the candidate line; o749 receipt.
 4. Text VBench (job vb1762text of run 6992, rc file not there at 09:26 PST): tpic.py, fill VB-TEXT / VBTEXT, final.py.
 5. Hand-off by 10:40 PST; if the chain still runs: `waiting`, standard, on the tail1762 rc check.
+
+## State at 09:33 PST (run 7002, after the 4th compaction)
+
+- Read scripts committed (6220c0357dc1): `post1762t.sh` (crf 23, flicker, first+last windows, background, pairs, views;
+  run as `tt-project/harness/bin/fasth3-cpu bash tt-project/t1762/post1762t.sh`) and `rows1762t.py`
+  (`python_env/bin/python -I tt-project/t1762/rows1762t.py`: rows, checks, verdict by RULE.txt block 4).
+- Chain `tail1762` (pid 2897507, since 09:24:29 PST) still waits at its staging step in the yyz2-c21u08 lock queue
+  (behind task 1764's exclusive request and task 1758's hold). No device job of mine has run yet.
+- Idea in work: Console clip of the cafe prompt (st1, seeds 42 and 43) through a wrapper that imports
+  `tt-project/t1745/console1745.py` (key read inside that script, never printed), then crf 23 and flicker1634c.py,
+  for the "beside Console" figure on text. Only if under 15 minutes.
+- Next: when `/home/smarton/fasth3/data/flash-still/out/t1762dt-served/` has the clips: post1762t.sh, rows1762t.py,
+  notes `FIRST: flash dense-tail` and `ROWS flash dense-tail: ...`, TABLE.md rows, `ttp obligation receipt o749`.
+- Hand-off by 10:40 PST. If the chain still runs then: `waiting`, retry_when
+  `/home/smarton/fasth3/tt-metal/tt-project/harness/bin/ttp detach --check /home/smarton/fasth3/tt-metal/tt-project/state/runs/7002/tail1762.rc`.
