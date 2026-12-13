@@ -1,3 +1,40 @@
+# t1725 state (run 6837, 00:28 PST 12-13) — newest, read this first: second chain's pair and case are in, srv and the third chain run
+
+- Code head 5e744a06f04c over ltx-rt tip f262f850d736 (133 added lines in models/). `ttp checks --target origin/ltx-rt`:
+  4 checks passed (on 00520a72bf03, same code). Ponytail lane (opus) on 5e744a06f04c: pass, no block finding
+  (tt-project/state/runs/6837/ponytail.json); notes: the two `deallocate_weights` overrides in
+  encoder_minimax_h3_audio.py (:176, :238) now free nothing (-8 lines possible); the comment in `_register_residency`
+  could name the halo buffers of the audio CCL manager (safe because every soundtrack is padded to 604 hops and the
+  first encode comes before the capture: `_prepare_audio_encoder` releases the denoise traces before a kept encoder
+  loads); test_audio_minimax_h3.py REFERENCE_HOPS = 604 repeats MINIMAX_H3_MAX_REFERENCE_AUDIO_LATENTS. Code left as
+  is: the device rows are on this exact head.
+- Second chain (box2, defaults in both arms, base = tip f262f850d736, head 5e744a06f04c, build-a29b7b89691c):
+  - pair (job pair1-001945, 282 s, 0 kernel-cache files after the first clip in both arms): a5-s42 13.816 -> 13.357 s,
+    a8-s42 13.890 -> 13.424 s; encode 0.743 -> 0.185 s and 0.739 -> 0.183 s (forward 0.737 -> 0.179, 0.733 -> 0.177);
+    clip minus twin: base +0.707 / +0.781 s (MISS), head +0.266 / +0.333 s (PASS, and the encode is under 0.3 s);
+    repeated soundtrack 13.090 / 13.132 s, twin 13.109 / 13.091 s; reference rows, picture and sound equal on all 5
+    clips; rung 90368/90368; 0 OOM lines; 1-min load 3-8; first clip equal by bytes to the project host's twin.
+    One 'Allocating device buffers is potentially unsafe' warning line in each arm (base too).
+  - device case (case1-002519, 65 s): unsharded 0.6988 s, time-sharded 0.1701 s, PSNR inf dB, 1 passed (the mask
+    assertion included).
+  - srv (srvdef: wanc-s42, a8-s42, anc-s42): running at 00:27 PST. Rows: box2/srv/rows1725-head.md; the kernel-cache
+    line with suffixes: box2/jobs/send-srv*.out.
+- Third chain: `ttp detach chain3-1725` (run 6837; rc tt-project/state/runs/6837/chain3-1725.rc) waits for box2/DONE,
+  then one job srv4def (wanc-s42, a8-s42, anc-s42, a5-s42: the fourth clip is the worker's second new soundtrack, the
+  figure a served worker repeats in served order). Results: /home/smarton/fasth3/data/t1725/box3/srv/rows1725-head.md,
+  marker box3/DONE or box3/FAIL.
+- Why the first request with sound of a worker costs more (both arms): the kept encoder loads after the soundless
+  warm-up's trace capture, so `_prepare_audio_encoder` releases the denoise traces and the next denoise captures again
+  (cut 1's design, task 1709), plus the encoder's weight load and first programs. One time per worker start; a warm-up
+  request with a soundtrack removes it.
+- Next step when both chains are DONE: read srvdef (a8 minus twin per arm, files written, suffixes) and srv4def (a5
+  minus twin per arm = the repeat figure; a5 rows against the pair's a5); `ttp note` the rows as the coordinator asked
+  (the warm served-order row, the one-time figure per box beside it); if the warm a8 row misses 0.5 s on the head: say
+  so first, numbers back, no push (coordinator 00:10 PST) and give the fourth clip beside it; note to sulphur
+  (`ttp note --to sulphur`: off switch MINIMAX_H3_AUDIO_T_SHARD=0, the first new soundtrack of a worker pays the
+  one-time figure, a warm-up with a soundtrack removes it); `ttp obligation progress o671`; `ttp checks --target
+  origin/ltx-rt` on the final head if it moved; result.json. The push is re-review 1726's.
+
 # t1725 state (run 6837, 00:20 PST 12-13) — newest, read this first: the second chain runs on yyz2-d30u08
 
 - Rebased onto ltx-rt tip f262f850d736 (tag t1725-pre-rebase2 = the old head c9eabe9191ce). Code commits over the tip:
