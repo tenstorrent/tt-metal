@@ -409,6 +409,11 @@ class AckBridge:
         self.ring, self.counter = ring, counter
         self.seq = AckSequencer(layers_per_chunk, **kw)
         self.poll_s, self.stall_warn_s = float(poll_s), float(stall_warn_s)
+        # DS41F-0178 (12-13): the CALLER's flush after every chunk sleeps in steps of this (DNIJ_ACK_FLUSH_POLL_US; default
+        # = poll_s, as before). One 0.5 ms step was ~0.7 ms a chunk on the serving runner (py-spy); the records usually
+        # arrive within tens of microseconds. The daemon thread keeps poll_s.
+        v = os.environ.get("DNIJ_ACK_FLUSH_POLL_US")
+        self.flush_poll_s = self.poll_s if v is None else max(0.0, float(v)) * 1e-6
         # worst (pop time - their host_timestamp_ns): the bridge's added latency, measured per record
         self.max_lag_ns = 0
         self._stop = threading.Event()
@@ -482,7 +487,7 @@ class AckBridge:
                         f"ack bridge flush: {self.seq.records} of {records} records; "
                         f"open {self.seq.snapshot()}, ring (enqueue, dequeue) {self.ring.positions()}"
                     )
-            time.sleep(self.poll_s)
+            time.sleep(self.flush_poll_s)
 
     def _watch_stall(self) -> None:
         if not self.seq.open_chunks or time.monotonic() - self.seq.last_progress < self.stall_warn_s:

@@ -43,6 +43,7 @@ ENV_CAPDEFER = "DNIJ_CAPTURE_DEFER"
 # synchronized ONCE, and the same host rows are assembled from them. 0 = as before. DNIJ_CAPTURE_BATCH_CHECK=1 (device tests):
 # each batched piece is compared with the old path's read of the same device tensor, and a mismatch raises.
 ENV_CAPBATCH, ENV_CAPBATCH_CHECK = "DNIJ_CAPTURE_BATCH", "DNIJ_CAPTURE_BATCH_CHECK"
+ENV_LAZY = "DNIJ_RESTORE_LAZY"  # 1: a restore's export-carry halves built on a device record cache miss only (_Lazy); 0 = as before
 ENV_CAPTIME = "DNIJ_CAPTURE_TIMING"  # 1: a log line a captured chunk with its read-back time (diagnosis; no extra sync)
 ENV_PROFILE = (
     "DNIJ_RESTORE_PROFILE"  # 1: fenced per-stage restore timings, one log line a restore (diagnosis only: adds syncs)
@@ -152,6 +153,24 @@ class _DevCache:
         )
 
 
+class _Lazy:
+    """A host row block built only if it is needed (DNIJ_RESTORE_LAZY, DS41F-0178 12-13): ``shape`` without the copy. A
+    device record cache hit reads only the blocks' row counts, so the export carries' chip-major halves (a permute +
+    copy of every source's entry rows, ~0.35 ms a restored chunk on the serving runner, py-spy) are made on a miss only.
+    """
+
+    __slots__ = ("shape", "_fn")
+
+    def __init__(self, shape, fn):
+        self.shape, self._fn = torch.Size(shape), fn
+
+    def get(self):
+        t = self._fn()
+        if tuple(t.shape) != tuple(self.shape):
+            raise RuntimeError(f"host prefix: a lazy block made {tuple(t.shape)}, expected {tuple(self.shape)}")
+        return t
+
+
 def _replicated(mesh, hosts: list, width: int, prof=None, cache=None, key=None):
     """Host row blocks [n_i, width] -> ONE device tensor [1, 1, R, width] bf16 ROW_MAJOR, the same rows on every chip,
     and each block's first row. On a mesh with the fabric collectives: a sharded upload (chip (r, c) gets rows
@@ -178,7 +197,7 @@ def _replicated(mesh, hosts: list, width: int, prof=None, cache=None, key=None):
         offs, o = [], 0
         for h in hosts:
             n = int(h.shape[0])
-            flat[o : o + n] = h
+            flat[o : o + n] = h.get() if isinstance(h, _Lazy) else h
             offs.append(o)
             o += n
         flat[o:].zero_()  # (only the padding: every other row is written above)
@@ -493,7 +512,7 @@ class HostPrefix:
             mesh_mapper=ttnn.ReplicateTensorToMesh(self.rt.mesh_device),
         )
 
-    def _export_carries(self, parts, nkv, wins, entries=True, windows=True):
+    def _export_carries(self, parts, nkv, wins, entries=True, windows=True, lazy=False):
         """DS41F-0183 lean restore 2: the window export's input for each restored window layer, prepared on the host --
         the record's ring rows [end - 128, end) (natural order, ``_ring_natural``'s last 128 rows) are exactly the 128-row
         carry the export reads back from their snapshot after ``write_snapshot``. swa layers: the carry as is, key
@@ -517,6 +536,13 @@ class HostPrefix:
             n, w = int(p.shape[-2]), int(p.shape[-1])
             if w != 512 or n % 16:
                 return []
+            if lazy:  # (DNIJ_RESTORE_LAZY: the same halves, made by _replicated only on a device record cache miss)
+
+                def half(c, p=p, n=n):
+                    return p.reshape(n // 16, 2, 8, 512).permute(1, 0, 2, 3)[c].reshape(n // 2, 512).contiguous()
+
+                out += [(("xe", i, c), _Lazy((n // 2, 512), lambda c=c, half=half: half(c))) for c in (0, 1)]
+                continue
             halves = p.reshape(n // 16, 2, 8, 512).permute(1, 0, 2, 3).reshape(2, n // 2, 512)
             out += [(("xe", i, 0), halves[0].contiguous()), (("xe", i, 1), halves[1].contiguous())]
         for idx, i in enumerate(wins if xw_on else []):
@@ -547,7 +573,8 @@ class HostPrefix:
             if h.dtype != torch.bfloat16:  # (records hold bf16 rows: _ring_natural / the writer taps' bf16 rows_rm)
                 raise ValueError(f"host prefix: piece {k} is {h.dtype}; the bulk batch is bf16")
             groups.setdefault(int(h.shape[-1]), []).append((k, h, shape))
-        for key, rows in self._export_carries(parts, nkv, wins, entries=entries, windows=len(parts) > nkv):
+        lazy = rec is not None and self.devcache is not None and _flag(ENV_LAZY, "0")
+        for key, rows in self._export_carries(parts, nkv, wins, entries=entries, windows=len(parts) > nkv, lazy=lazy):
             groups.setdefault(int(rows.shape[-1]), []).append((key, rows, (1, 1) + tuple(rows.shape)))
         check = _flag(ENV_CHECK, "0")
         dev = {}

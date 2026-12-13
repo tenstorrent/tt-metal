@@ -66,6 +66,23 @@ SPEC_PATH = Path(__file__).resolve().parents[2] / "bringup" / "spec.yaml"
 PAD_ID = 0xFFFFFFFF
 
 
+def _host_ids_fast() -> bool:
+    """DNIJ_HOST_IDS_FAST (DS41F-0178, 12-13): batched engine-input read + per-chunk memo in ``_host_ids``; default 0."""
+    import os
+
+    v = os.environ.get("DNIJ_HOST_IDS_FAST", "0")
+    if v not in ("0", "1"):
+        raise ValueError(f"DNIJ_HOST_IDS_FAST={v!r}: 0 or 1")
+    return v == "1"
+
+
+def _host_ids_check() -> bool:
+    """DNIJ_HOST_IDS_CHECK=1 (device tests): ``_host_ids`` also does the blocking per-row read and compares; default 0."""
+    import os
+
+    return os.environ.get("DNIJ_HOST_IDS_CHECK", "0") == "1"
+
+
 class _FabricPayload(type):
     """``DS41Config.FABRIC_PAYLOAD_SIZE``, read when the runner opens its mesh (runner_utils.open_mesh_device; K-79):
     the payload bringup/hooks.py:device_params gives every bring-up mesh, so the runner's fabric matches the tests':
@@ -245,14 +262,38 @@ class DS41PrefillRuntime:
 
     def _host_ids(self, inp, start: int, end: int):
         """Engine input -> the chunk's ids in natural order [chunk] int64 (PAD_ID past ``end``): one read of mesh
-        column 0's rows, un-shuffled with the load-time server order."""
+        column 0's rows, un-shuffled with the load-time server order.
+
+        DS41F-0178 (12-13) DNIJ_HOST_IDS_FAST=1: the SP rows' reads ENQUEUED non-blocking (``cpu_shards``, the shard
+        order of ``get_device_tensors``) and the mesh synchronized ONCE, instead of one blocking command-queue round trip
+        per row (~2 ms a chunk, MEASURED by py-spy on the serving runner); and the server-order rows kept in
+        ``_ids_memo`` for the rest of the chunk (the dnij host prefix reads a chunk's ids before its compute reads them
+        again; the dnij runtime clears the memo around every chunk). The same bytes either way."""
         import torch
 
         ttnn = self._ttnn
         g = self.geo
-        dev = ttnn.get_device_tensors(inp)
-        rows = [ttnn.to_torch(dev[r * g.tp]).reshape(-1).to(torch.int64) & 0xFFFFFFFF for r in range(g.sp)]
-        srv = torch.stack(rows)  # [SP, W] the server's order
+        memo = getattr(self, "_ids_memo", None)
+        if memo is not None and memo[0] is inp and memo[1] == start:
+            srv = memo[2]
+        elif _host_ids_fast():
+            coords = inp.device_coords()
+            shards = inp.cpu_shards([coords[r * g.tp] for r in range(g.sp)], blocking=False)
+            ttnn.synchronize_device(self.mesh_device)  # (every read above is complete after this)
+            srv = torch.stack([ttnn.to_torch(t).reshape(-1).to(torch.int64) & 0xFFFFFFFF for t in shards])
+            if _host_ids_check():  # (device tests: the batched read == the blocking per-row read, every chunk)
+                dev = ttnn.get_device_tensors(inp)
+                ref = torch.stack(
+                    [ttnn.to_torch(dev[r * g.tp]).reshape(-1).to(torch.int64) & 0xFFFFFFFF for r in range(g.sp)]
+                )
+                if not torch.equal(ref, srv):
+                    raise RuntimeError(f"DNIJ_HOST_IDS_FAST: the batched engine-input read differs at chunk {start}")
+            if getattr(self, "_ids_memo_scope", False):  # (only inside a dnij runtime chunk, which clears it after)
+                self._ids_memo = (inp, start, srv)
+        else:
+            dev = ttnn.get_device_tensors(inp)
+            rows = [ttnn.to_torch(dev[r * g.tp]).reshape(-1).to(torch.int64) & 0xFFFFFFFF for r in range(g.sp)]
+            srv = torch.stack(rows)  # [SP, W] the server's order
         nat = torch.empty(g.chunk, dtype=torch.int64)
         nat[g.server_rows(start).reshape(-1)] = srv.reshape(-1)
         nat[end - start :] = PAD_ID

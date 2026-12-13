@@ -433,6 +433,8 @@ class DnijPortRuntime:
         metadata_msg=None,
         **_unused,
     ):
+        self.inner._ids_memo = None  # (DNIJ_HOST_IDS_FAST: a chunk's engine-input read is memoized for this chunk only)
+        self.inner._ids_memo_scope = True
         try:
             if d2h_service is not None:
                 raise NotImplementedError("dnij port: no D2H acks (PREFILL_LAYER_ACK_D2H unset): the host sink acks")
@@ -473,6 +475,7 @@ class DnijPortRuntime:
                 self.host_prefix.abort(slot)
             raise
         finally:
+            self.inner._ids_memo, self.inner._ids_memo_scope = None, False
             if metadata_msg is not None:  # (single rank: never forwarded; the runner hands it over, ours frees it)
                 ttnn.deallocate(metadata_msg)
 
