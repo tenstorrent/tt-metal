@@ -303,5 +303,5 @@ Exact next steps (the wake):
   (measures.jsonl, wavs on yyz2-c31u02) come from the chain's e posts (marker t1763eposts.done in run dir 6975).
 - The chain t1763chainb goes on to job d (LCM at 8 and 12 forwards) and its reads (marker t1763dposts.done).
 - result.json of run 6975 is written: waiting, probe on t1763eposts.done or t1763chainb.rc.
-- Next steps for the wake, in order: the level verdict from job e (rule above),  and the note
+- Next steps for the wake, in order: the level verdict from job e (rule above), the note `ROWS card level:` and the reply
   on thread 2b9d3a9ed93d77b2; job d's rows; the luma fit and the look of the 8-forward clips; the o740 receipt.
