@@ -126,23 +126,22 @@ struct vec_function<VecFunction::GeluTanh>
         if constexpr (P.dest_fp32 && P.form == VecForm::Polynomial)
         {
             // Polynomial (spec experiment, B1 bound only): x tanh(u) is even in x and smooth in s = x^2, so for
-            // |x| <= 3.5 gelu = 0.5 x + s q(s) with q of degree 5 (least squares, halves folded in; max error
-            // 6.2e-4 vs the tanh form), and max(x, 0) beyond (error there < 6.2e-4 as well). No programmable
-            // constants; about half the SFPU instructions of the Fast form.
+            // |x| <= 3.25 gelu = 0.5 x + s q(s) with q of degree 4 (least squares, halves folded in; max error
+            // 1.6e-3 vs the tanh form, at the cutoff), and max(x, 0) beyond. No programmable constants; less than
+            // half the SFPU instructions of the Fast form.
             loop(
                 []() __attribute__((always_inline))
                 {
                     const sfpi::vFloat x  = sfpi::dst_reg[0];
                     const sfpi::vFloat x2 = x * x;
-                    const sfpi::vFloat s  = sfpi::min(x2, 12.25f);
-                    sfpi::vFloat q        = -8.354580245395482e-07f;
-                    q                     = q * s + 3.913359978469089e-05f;
-                    q                     = q * s + -0.0007774890400469303f;
-                    q                     = q * s + 0.008781657554209232f;
-                    q                     = q * s + -0.06487612426280975f;
-                    q                     = q * s + 0.398158460855484f;
+                    const sfpi::vFloat s  = sfpi::min(x2, 10.5625f);
+                    sfpi::vFloat q        = 1.4661816749139689e-05f;
+                    q                     = q * s + -0.0005161507287994027f;
+                    q                     = q * s + 0.007556934840977192f;
+                    q                     = q * s + -0.06252522021532059f;
+                    q                     = q * s + 0.3968897759914398f;
                     sfpi::vFloat out      = q * s + 0.5f * x;
-                    v_if (x2 > 12.25f)
+                    v_if (x2 > 10.5625f)
                     {
                         out = sfpi::max(x, 0.0f);
                     }
