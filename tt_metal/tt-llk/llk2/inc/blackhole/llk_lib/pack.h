@@ -8,10 +8,13 @@
 //
 //   pack_params              formats, faces, tile size, relu, l1_acc (Off/On/Runtime), sum_tiles, steps
 //   pack_params_from(Plan)   the Plan's pack part
-//   pack_configure<P>()      waits for the packer, then strides, formats, relu, L1 accumulation, counters, tile
-//                            header, address modifiers and the MOP (one tile per run)
-//   pack_execute<P>(...)     every tile of a rows x cols block: Dest offset and W counter from the source row,
+//   pack_configure<P, T>()   waits for the packer, then strides, formats, relu, L1 accumulation, counters, tile
+//                            header, address modifiers and the MOP (T tiles per run, default one)
+//   pack_execute<P, T>(...)  every tile of a rows x cols block: Dest offset and W counter from the source row,
 //                            L1 address from the block's base and tile-row step. sum_tiles: every tile into one.
+//                            Rows of 2+ tiles of a flat format (bf16/fp16/fp32, 32x32): one MOP run per row
+//                            (1.0's blocked pack): T = cols when cols is compile time, else the MOP's face count
+//                            is set per call.
 //
 // Tilize's results (src_layout): DestRowPairs packs each tile with 1.0's tilize MOP (Z steps two faces; per row
 // pair interfaces 0101 then 1010 read the left and right halves), tile by tile like a Tiled src. DestStrided packs
@@ -114,6 +117,77 @@ constexpr std::uint32_t dest_read_ctrl(const pack_params& p)
     v |= (!(p.dest_fp32 || src_32b) && src_int8) ? 4u : 0u;
     v |= ((p.dest_fp32 && p.in_format == DataFormat::Float16) || (!is_a_src && is_fp8_e4m3(p.writes))) ? 8u : 0u;
     return v;
+}
+
+// Row-blocked pack (1.0's blocked MOP, llk_pack_init(num_tiles)): a row of tiles that are consecutive in Dest and
+// adjacent in L1 packs with one MOP run whose face loop walks on through the row's tiles (Z), closing only the
+// last one. The bytes equal tile-by-tile packs only where an L1 tile is its four faces back to back: formats
+// without an exponent section or 8-bit start offset. At most a Dest half of tiles per run (1.0's asserts).
+constexpr bool row_blockable(const pack_params& p)
+{
+    const bool flat_tile = p.writes == DataFormat::Float16_b || p.writes == DataFormat::Float16 || p.writes == DataFormat::Float32;
+    return p.src_layout == Layout::Tiled && !p.sum_tiles && p.num_faces == 4 && p.face_r_dim == 16 && p.src_tile_rows == 64 && flat_tile;
+}
+
+constexpr std::uint32_t max_row_tiles(const pack_params& p)
+{
+    return p.in_format == DataFormat::Float32 ? 4 : 8;
+}
+
+// Negative control (tests only): a blocked row starts one Dest tile late.
+#if defined(LLK2_TEST_PACK_BLOCKED_NEG)
+inline constexpr std::uint32_t blocked_src_skew = 1;
+#else
+inline constexpr std::uint32_t blocked_src_skew = 0;
+#endif
+
+// The tiles one MOP run packs for a block whose rows are Cols wide: the row when Cols is compile time and the
+// row may be blocked, else one (a run-time row count is set per call by pack_execute).
+// A dense block (its tile rows adjacent in L1, dst_row_step == Cols) of at most a run's tiles is one row of
+// Rows x Cols tiles (spec experiment A2: a dense run of tiles in one MOP).
+template <pack_params P, class Rows, class Cols>
+constexpr std::uint32_t mop_tiles()
+{
+    if constexpr (row_blockable(P) && is_ct_v<Cols> && is_ct_v<Rows>)
+    {
+        if constexpr (Rows::value > 1 && P.dst_row_step == Cols::value && Rows::value * Cols::value <= max_row_tiles(P))
+        {
+            return Rows::value * Cols::value;
+        }
+        return (Cols::value >= 2 && Cols::value <= max_row_tiles(P)) ? Cols::value : 1;
+    }
+    else if constexpr (row_blockable(P) && is_ct_v<Cols>)
+    {
+        return (Cols::value >= 2 && Cols::value <= max_row_tiles(P)) ? Cols::value : 1;
+    }
+    else
+    {
+        return 1;
+    }
+}
+
+// Sum form (spec experiment B3): a sum_tiles pack of a compile-time block of N >= 2 tiles packs the first tile with
+// its PACRs issued one by one and the other N - 1 with one MOP run. Every tile closes (Last), so the packer takes its
+// output address from L1_Dest_addr again for the next tile: each tile lands on the same L1 tile, added there by the
+// L1 accumulation that is switched on after the first. Y walks the Dest rows linearly through the tiles (Ystride is
+// one row: face f's row r of tile t is Y = 64 t + 16 f + r), and the run's final PACR clears Y and Z.
+constexpr bool sum_blockable(const pack_params& p)
+{
+    return p.sum_tiles && p.src_layout == Layout::Tiled && p.num_faces == 4 && p.face_r_dim == 16 && p.src_tile_rows == 64;
+}
+
+// The tiles the sum form's MOP runs over (all but the first), or 0 for the per-tile path.
+template <pack_params P, class Rows, class Cols>
+constexpr std::uint32_t sum_mop_tiles()
+{
+    if constexpr (sum_blockable(P) && is_ct_v<Rows> && is_ct_v<Cols>)
+    {
+        return Rows::value * Cols::value >= 2 ? Rows::value * Cols::value - 1 : 0;
+    }
+    else
+    {
+        return 0;
+    }
 }
 
 constexpr std::uint32_t pacr(const std::uint32_t addr_mod, const std::uint32_t last)
@@ -254,11 +328,12 @@ inline __attribute__((always_inline)) void strided_pack_program()
 
 } // namespace pack_detail
 
-template <pack_params P>
+template <pack_params P, std::uint32_t Tiles = 1, std::uint32_t SumRest = 0>
 inline void pack_configure()
 {
     using namespace pack_detail;
     static_assert(P.face_r_dim == 16, "pack: partial faces are not ported");
+    static_assert(Tiles == 1 || (row_blockable(P) && Tiles <= max_row_tiles(P)), "pack: a blocked MOP needs a row-blockable plan");
     static_assert(P.num_faces == 1 || P.num_faces == 2 || P.num_faces == 4, "pack: 1, 2 or 4 faces");
 
     // Nothing of an earlier pack may still read the config being changed.
@@ -327,13 +402,28 @@ inline void pack_configure()
     }
     else
     {
-        // Source walk: 4 rows per PACR; next face; next tile.
+        // Source walk: 4 rows per PACR; next face; next tile. Tiles > 1: the face walk runs on through a row of
+        // tiles and only the last face closes (1.0's blocked MOP).
         platform::set_pack_addr_mod(ckernel::ADDR_MOD_0, 4, 0, 0, 0);
         platform::set_pack_addr_mod(ckernel::ADDR_MOD_1, 0, 1, 0, 1);
         platform::set_pack_addr_mod(ckernel::ADDR_MOD_2, 0, 1, 1, 0);
-        hal::mop::program(hal::mop::loop(P.num_faces, hal::mop::loop(P.face_r_dim >> 2, pacr(ckernel::ADDR_MOD_0, 0)))
-                              .patch(hal::mop::last_inner, pacr(ckernel::ADDR_MOD_2, 0))
-                              .patch(hal::mop::last_outer, pacr(ckernel::ADDR_MOD_1, 1)));
+        if constexpr (SumRest > 1)
+        {
+            // Sum form: SumRest tiles of 16 PACRs, Y on by 4 rows each, every tile closed, the last also clearing Y, Z.
+            hal::mop::program(hal::mop::loop(SumRest, hal::mop::loop(16, pacr(ckernel::ADDR_MOD_0, 0)))
+                                  .patch(hal::mop::last_inner, pacr(ckernel::ADDR_MOD_0, 1))
+                                  .patch(hal::mop::last_outer, pacr(ckernel::ADDR_MOD_1, 1)));
+        }
+        else if constexpr (SumRest == 1)
+        {
+            hal::mop::program(hal::mop::loop(1, hal::mop::loop(16, pacr(ckernel::ADDR_MOD_0, 0))).patch(hal::mop::last_outer, pacr(ckernel::ADDR_MOD_1, 1)));
+        }
+        else
+        {
+            hal::mop::program(hal::mop::loop(P.num_faces * Tiles, hal::mop::loop(P.face_r_dim >> 2, pacr(ckernel::ADDR_MOD_0, 0)))
+                                  .patch(hal::mop::last_inner, pacr(ckernel::ADDR_MOD_2, 0))
+                                  .patch(hal::mop::last_outer, pacr(ckernel::ADDR_MOD_1, 1)));
+        }
     }
     platform::issue<TT_OP_SETADCXX(ckernel::p_setadc::PAC, 15, 0x0)>();
 
@@ -374,8 +464,9 @@ inline __attribute__((always_inline)) void pack_one(const std::uint32_t dest_til
 
 // A rows x cols block of tiles. src_row: Dest row of the first source tile (sources follow src_tile_rows
 // apart, row-major). dst_byte: L1 byte address of the first destination tile; destination tile rows are
-// dst_row_step tiles apart. l1_acc: the run-time switch when P.l1_acc is Runtime.
-template <pack_params P, class Rows, class Cols>
+// dst_row_step tiles apart. l1_acc: the run-time switch when P.l1_acc is Runtime. Tiles: what the configured MOP
+// packs per run (pack_configure<P, Tiles>): Tiles > 1 packs each row with one run.
+template <pack_params P, std::uint32_t Tiles = 1, std::uint32_t SumRest = 0, class Rows, class Cols>
 inline __attribute__((always_inline)) void pack_execute(
     const std::uint32_t src_row, const std::uint32_t dst_byte, const Rows rows, const Cols cols, const bool l1_acc = false)
 {
@@ -402,6 +493,66 @@ inline __attribute__((always_inline)) void pack_execute(
         return;
     }
     const std::uint32_t first_tile = (src_row & (platform::dest_half_rows - 1)) / P.src_tile_rows;
+    if constexpr (SumRest > 0)
+    {
+        // Sum form: the first tile's 16 PACRs here, then (with L1 accumulation on) one MOP run over the rest.
+        const std::uint32_t l1_word = platform::l1_word_address(dst_byte);
+        platform::issue(TT_OP_SETADC(ckernel::p_setadc::PAC, ckernel::p_setadc::CH_0, ckernel::p_setadc::SET_W, first_tile));
+        gpr::set_lo<gpr::pack::output_addr>(l1_word);
+        gpr::set_hi<gpr::pack::output_addr>(((1u << 31) | l1_word) >> 16);
+        hal::sync::wait::stall<hal::sync::StallTarget::Config, hal::sync::StallCondition::ScalarIdle>();
+        platform::wrcfg<gpr::pack::output_addr, THCON_SEC0_REG1_L1_Dest_addr_ADDR32>();
+        gpr::set_hi<gpr::pack::output_addr>(l1_word >> 16);
+        platform::issue<TT_OP_DMANOP>();
+        for (std::uint32_t i = 0; i < 15; i++)
+        {
+            platform::issue<pack_detail::pacr(ckernel::ADDR_MOD_0, 0)>();
+        }
+        platform::issue<pack_detail::pacr(ckernel::ADDR_MOD_0, 1)>();
+        if (!(P.l1_acc == Toggle::On || (P.l1_acc == Toggle::Runtime && l1_acc)))
+        {
+            // The packer held as well: the switch must not land before the first tile's PACRs are done.
+            hal::sync::wait::stall<hal::sync::StallTarget::Config | hal::sync::StallTarget::Pack, hal::sync::StallCondition::PackerIdle>();
+            pack_detail::set_l1_acc(1);
+        }
+        hal::mop::Runner<hal::mop::MopTemplate::Template1>::run();
+        platform::issue<TT_OP_SETADCZW(ckernel::p_setadc::PAC, 0, 0, 0, 0, 0b0101)>();
+        return;
+    }
+    else if constexpr (Tiles > 1)
+    {
+        // One MOP run per row: the row's first source tile and L1 address; the MOP walks the rest. A dense block
+        // configured as one run of all its tiles: one run.
+        static_assert(
+            is_ct_v<Cols> && (Cols::value == Tiles || (is_ct_v<Rows> && Rows::value * Cols::value == Tiles)),
+            "pack: the blocked MOP is configured for the row width or the dense block");
+        if constexpr (is_ct_v<Rows> && Rows::value > 1 && Rows::value * Cols::value == Tiles)
+        {
+            pack_detail::pack_one(first_tile + pack_detail::blocked_src_skew, platform::l1_word_address(dst_byte));
+            return;
+        }
+        for (std::uint32_t r = 0; r < value(rows); r++)
+        {
+            pack_detail::pack_one(
+                first_tile + r * Tiles + pack_detail::blocked_src_skew, platform::l1_word_address(dst_byte + r * P.dst_row_step * P.tile_bytes));
+        }
+        return;
+    }
+    else if constexpr (pack_detail::row_blockable(P) && !is_ct_v<Cols>)
+    {
+        // A run-time row width: the MOP's face count follows it (pack_configure programs it for one tile).
+        const std::uint32_t n = value(cols);
+        if (n >= 2 && n <= pack_detail::max_row_tiles(P))
+        {
+            hal::mop::update(hal::mop::outer_count(P.num_faces * n));
+            for (std::uint32_t r = 0; r < value(rows); r++)
+            {
+                pack_detail::pack_one(
+                    first_tile + r * n + pack_detail::blocked_src_skew, platform::l1_word_address(dst_byte + r * P.dst_row_step * P.tile_bytes));
+            }
+            return;
+        }
+    }
     bool accumulating              = P.l1_acc == Toggle::On || (P.l1_acc == Toggle::Runtime && l1_acc);
     std::uint32_t t                = 0;
     for (std::uint32_t r = 0; r < value(rows); r++)
@@ -430,9 +581,11 @@ inline __attribute__((always_inline)) void pack(const Counts& counts, const std:
 {
     if constexpr (runs_on<On>)
     {
-        constexpr pack_params P = pack_params_from(Pl);
-        pack_configure<P>();
-        pack_execute<P>(src_row, dst_byte, counts.rows, counts.cols, l1_acc);
+        constexpr pack_params P     = pack_params_from(Pl);
+        constexpr std::uint32_t mop = pack_detail::mop_tiles<P, std::decay_t<decltype(counts.rows)>, std::decay_t<decltype(counts.cols)>>();
+        constexpr std::uint32_t sum = pack_detail::sum_mop_tiles<P, std::decay_t<decltype(counts.rows)>, std::decay_t<decltype(counts.cols)>>();
+        pack_configure<P, mop, sum>();
+        pack_execute<P, mop, sum>(src_row, dst_byte, counts.rows, counts.cols, l1_acc);
     }
 }
 
