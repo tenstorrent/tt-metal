@@ -86,3 +86,59 @@ Picture lines (after job b, detached; runs the CPU measures on the lane box unde
   python3 -I tt-project/t1700/scatter1700.py --allow tt-project/t1700/ALLOW-rule.json <post/QUAL-...txt> > <post/RULE-...txt>
   python3 tt-project/t1736/bgsheet1736.py ; python3 tt-project/t1736/look1736.py   (sheet in /home/smarton/fasth3/private/flash-sol/)
 Then result.json (cells table, stock-3seeds, sol-all6-3seeds done; lofi-3to6 and picture-lines as they finish), o692 receipt.
+
+## State 23:10 PST 12-12 (run 6806, after compaction 8): both device jobs done, ROWS note sent, picture lines running
+
+Device rows (yyz2-d35u02, one Galaxy, tree a03c58046a92; Flash text 10 s, 1344x768, 243 frames, 6 forwards, same
+noise per seed; call seconds = text encode to decode, export 0.18-0.29 s outside; video decode 1.38-1.41 s and audio
+decode 0.06 s in every row). Records: /home/smarton/fasth3/data/flash-sol/out/fl1736-{stock,sol6,lofi3456}/*.json,
+jobs/a.log, jobs/b.log, rows1736.json (`python3 -I tt-project/t1736/rows1736.py`).
+
+| job | arm | s42 | s43 | s44 | s a forward | load1 |
+|---|---|---|---|---|---|---|
+| a (22:42-22:48 PST) | stock | 13.99 | 13.94 | 14.04 | 2.03-2.05 | 8-10 |
+| a | sol6 (H3_SOL_ATTN=1, tau 1.25, dense_steps 0, T1736_SOL_ALL=1: 47 of 47 blocks sparse) | 9.35 | 9.38 | 9.56 | 1.29 | 16-17 |
+| b (22:59-23:03 PST) | stock (-r2) | 13.84 | 13.89 | 13.93 | 2.02-2.05 | 8-10 |
+| b | lofi3456 | 12.58 | 12.64 | 12.71 | 1.72-1.73 | 11-13 |
+
+- First+last 10 s seed 44 (job a): stock 15.06 s, sol6 11.21 s (author 12.87 s).
+- Savings per seed 42/43/44: sol6 4.64/4.55/4.48 s against job a's stock; lofi 1.26/1.25/1.22 s against job b's stock.
+- Stock of job a and job b: frames and audio hashes equal on all three seeds.
+- Kernel builds: 0 in every timed clip of every arm (the 2532 kernel-cache files of sol6 were all written in the
+  untimed first+last warm-up clip).
+- Stage split, s42: stock 0.00 text + 0.15 set-up + 12.32 forwards + 0.06 audio + 1.39 video = 13.92 against 13.99
+  (rest 0.07 s); sol6 0.00 + 0.10 + 7.73 + 0.06 + 1.39 = 9.28 against 9.35 (rest 0.07 s).
+- Gap: author 10.44 s; sol6 is 0.9-1.1 s under it; 1.35-1.56 s over 8.0 s. Open cuts: low-res first forward 1.18 s
+  (task 1713, measured on stock, not with Sol); LoFi 3-6 1.22-1.26 s (on dense forwards; not additive with Sol as is).
+- ab-check: task 1581's Sol A/B (tree defaults) saved 0.63 s a sparse forward; here 0.76 s a forward with every block
+  sparse. Consistent. No profiler used.
+- ROWS note sent 23:06 PST; o692 progress recorded 23:06 PST (no receipt yet: picture lines not judged).
+- Ledger: #9810 (staged job files, out/fl1736-*), #9826 (lane work folder t1736 with the staged ffmpeg).
+
+Picture lines (cell `picture-lines`, NOT finished): chain `pic1736sol2` detached at 23:06 PST
+(`bash tt-project/t1736/pic1736.sh sol6`), log `tt-project/state/runs/6806/pic1736sol2.log`, rc file
+`tt-project/state/runs/6806/pic1736sol2.rc`. The first chain (`pic1736sol`) ended rc 4: the ffmpeg bundle on
+yyz2-c31u02 is 202 MB raw (202 files), over rows1736.sh's 200 MB limit; the lane box has no ffmpeg. Fix: the limit
+is `ROWS1736_FF_MAX` (pic1736.sh passes 210; sent zstd-packed, so under 200 MB on the wire).
+Markers in the chain log: `PIC1736_ROWS rc=`, `PIC1736_RULE`, `PIC1736_VB rc=`, `PIC1736_END rc=0`.
+Rows log: /home/smarton/fasth3/data/flash-sol/rows1700/fl1736-sol6-vs-fl1736-stock.lane/rows.log.
+
+Next steps for the wake (in order):
+1. `tail tt-project/state/runs/6806/pic1736sol2.log`; a rows rc other than 0: read the rows log's last lines
+   (exit 3 names a missing input: lane python lacking numpy/scipy/PIL/cv2 -> `T1700_PY`; CPUs 56-63 -> `T1700_CPUS`);
+   run `tt-project/harness/bin/ttp detach pic1736sol3 --idle-ok "waits on the lane lock and the scoring host" -- bash tt-project/t1736/pic1736.sh sol6`
+   again (the tools resume).
+2. Read /home/smarton/fasth3/data/flash-sol/post/QUAL-fl1736-sol6-vs-fl1736-stock.txt and
+   post/RULE-fl1736-sol6-vs-fl1736-stock.txt per seed against tt-project/t1700/ALLOW-rule.json cell tx10
+   (limits in RULE-ADDENDUM.md). First pass: PSNR, PCC, audio cosine from the QUAL table.
+3. Fetch the job mp4s for the look sheet (about 41 MB an arm):
+   `rsync -a yyz2-d35u02:/mnt/raid/smarton/fasth3-d35u02/out/fl1736-{stock,sol6}/*mos-n243-f6-t-s4?.mp4` into
+   /home/smarton/fasth3/private/flash-sol/out/<lab>/ (with the .json beside them), then
+   `python3 -I tt-project/t1736/bgsheet1736.py` (maybe `--sheet`) and `python3 -I tt-project/t1736/look1736.py`.
+4. VBench: logs post/vb/<lab>-s<seed>-{fast,ms}.log (`VB {json}` lines); a `route none` from fasth3-score (exit 75):
+   wait on `tt-project/harness/bin/fasth3-score-bean up`, then
+   `tt-project/harness/bin/fasth3-score --list /home/smarton/fasth3/data/flash-sol/post/vb/vb-list-sol6.txt`.
+5. By-eye read of the x8 difference videos (post/<pair>/look/*-absdiff.mp4): busier / same / calmer per seed.
+6. Sheet in /home/smarton/fasth3/private/flash-sol/, then the final answer (one table, then at most six lines), the
+   o692 receipt, result.json `done` with `no_push`.
+The LoFi 3-6 pair's picture lines were judged by task 1700 (cite it; no second pair unless time allows).
