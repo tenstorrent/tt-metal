@@ -159,7 +159,7 @@ inline __attribute__((always_inline)) void vec_binary_function_face(
     }
     else
     {
-        vec_binary_arith_iterations<P.function, n>(a / sfpi_row, b / sfpi_row, out / sfpi_row);
+        vec_binary_arith_iterations<P.function, n, P.dest_fp32>(a / sfpi_row, b / sfpi_row, out / sfpi_row);
     }
 #endif
 }

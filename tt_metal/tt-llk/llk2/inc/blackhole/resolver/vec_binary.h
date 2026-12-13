@@ -9,15 +9,16 @@
 // None and its walk is empty; MathPlan.vec_region is the region, the function is the call's (llk_lib/vec_binary.h
 // takes it from the vec_binary_call, as the Plan has no field for a two-operand function).
 //
-//   accepts   a and b in Dest, in FP32 with a 32-bit Dest, in 32x32 tiles, with equal tile grids (Copy: b is a); the
+//   accepts   a and b in Dest, in FP32 with a 32-bit Dest (mul: also BF16 with a 16-bit Dest), in 32x32 tiles, with equal tile grids (Copy: b is a); the
 //             Exact form, region All or TopFaces (1.0's VectorMode::R), no input scale,
 //             input clamping on (the default); driven from math or pack
 //   options   the SFPU reads and writes Dest in FP32; the result has a's spec
 //   work      a's tile grid and the tile geometry
 //   plan      the region and the Dest mode
 //
-// Not ported (refused at compile time): a 16-bit Dest (1.0's bf16 rounding arms of mul / silu_glu and the
-// DstRoundingMode of add / sub are not in the model's usage contract: every model call site runs on an FP32 Dest);
+// Not ported (refused at compile time): a 16-bit Dest for every function but mul (1.0's bf16 rounding arm of silu_glu
+// and the DstRoundingMode of add / sub; mul's bf16 arm is ported for binary_ng's eltwise_binary_sfpu_scalar in
+// bert_tiny, llk-regen unit u05-sfpu-scalar);
 // LeftFaces / LeftFacesEvenColumns (1.0's VectorMode::C is not used with these functions); the Fast and Polynomial
 // forms (these functions have one form); integer max / min, min. Note: 1.0's copy_dest_values takes no VectorMode (it
 // always copies the whole tile); vec_copy's TopFaces copies rows 0..15 only.
@@ -51,7 +52,11 @@ constexpr Accepts vec_binary_accepts(const Spec& a, const Spec& b, const vec_bin
     const bool storage        = a.storage == Storage::Dest && b.storage == Storage::Dest;
     const bool tiles          = has_default_tiles(a.shape) && has_default_tiles(b.shape);
     const bool shapes         = equal(a.shape.sizes, b.shape.sizes) && same_runtime_size(a, b);
-    const bool formats        = settings.dest_fp32 && a.format == DataFormat::Float32 && b.format == DataFormat::Float32;
+    // FP32 with a 32-bit Dest; mul also BF16 with a 16-bit Dest (1.0's bf16 RNE and zero fix-up: llk_lib/vec/binary_arith.h).
+    const bool fp32_dest   = settings.dest_fp32 && a.format == DataFormat::Float32 && b.format == DataFormat::Float32;
+    const bool bf16_dest   = !settings.dest_fp32 && call.function == VecBinaryFunction::Mul && a.format == DataFormat::Float16_b &&
+                           b.format == DataFormat::Float16_b;
+    const bool formats     = fp32_dest || bf16_dest;
     const bool modifiers      = call.function != VecBinaryFunction::None && mods.form == VecForm::Exact && vec_binary_has_region(call.function, mods.region) &&
                            mods.clamp_input && mods.input_scale == vec_fp32_one && (mods.thread == Thread::Math || mods.thread == Thread::Pack);
     // A run-time size (resolver/work_counts.h): tile rows, or the tile columns of one tile row (the tiles follow each other).
