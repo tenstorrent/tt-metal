@@ -78,3 +78,27 @@ The reading under the table.
 - Console's delivery seconds, as the service reports them, are another deployment's delivery time: they are printed
   marked so and are no part of any reading, not like for like with our device seconds.
 - No person watches in this task: every reading is by measurement and the worker's stills.
+
+----------------------------------------------------------------------------------------------------------------
+Addition 2026-12-13 01:30 PST (order: message id 5185, 01:11 PST, the owner's word through the owner's agent). Written
+before any equal-encode figure of this task was computed. Nothing above is rewritten; the one-encode columns stay.
+Verbatim from the order: "So read the flicker and pulse lines on equal encodes: re-encode our clips to Console's
+bitrate before those two lines, and give both figures (as delivered and at equal encode). Detail lines drop 6 to 13
+percent at crf 23, so say which encode each column is from."
+Rule. Flicker (line A: static text, static leaves; the Flash rows' flicker on the sign text and leaves; the text
+rows' still-area flicker) and pulse (the still area's pulse) are compared with Console on EQUAL ENCODES:
+- Console's side: its clip as delivered (its own bitrate, ffprobe stream bit_rate named per clip).
+- Our side: each of our clips with a row in the table (the 14 as-served rows; the Flash all-6 and first-dense arms and
+  their stock twins) is re-encoded to the video bit rate of the Console clip of the same job kind and the same seed
+  number (start picture, first+last, text `mo`, text ex4), two-pass x264 average bitrate, same codec settings
+  otherwise (veryfast, yuv420p, 4 threads), from the file the row's figures were read on. That is one more
+  generation, which Console's clip also has; said in the table.
+- better / level / worse for these lines is read on the equal-encode figures (tolerance as in the addendum above:
+  Console's own spread over its three seeds between the reading step and the cap). The as-delivered reading
+  (the one-encode figures already in the table) is given beside it.
+- Every column header names its encode: "1x crf17" (our row's one encode; Console's re-encoded once to crf 17),
+  "delivered" (Console as it came), "eq-enc" (our clip at Console's bitrate). Detail lines (B2 soft, thin lines,
+  imaging_quality), luma (B1, B3), background (C) and VBench (D) stay on the one-encode clips ("1x crf17") and say so;
+  Console's own detail figures come from its coarser encode and the note says it.
+- If the re-encodes cannot be read by 03:00 PST, the table goes out as delivered with the eq-enc columns marked
+  "follows" and they are added when done.
