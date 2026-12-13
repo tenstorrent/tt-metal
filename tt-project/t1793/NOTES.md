@@ -55,3 +55,13 @@ Done since 15:17:
 Open: RULE.txt (before any clip), drive1793.py, job1793.sh, chain; table fix in private/fl2v-ref; note to sulphur.
 Window on the box told to Quad: 17:00-18:30 PST. This run ends about 16:57 PST: launch the chain detached, hand off waiting.
 Exact next step: write RULE.txt and commit; then drive1793.py from drive1789.py (model fx, cells voice + pictures).
+
+## State at 15:27 PST (5th compaction)
+- Serving's rule for Flash, read from /home/smarton/sulphur/ltx-server/ltx_server/h3.py (a1baa0f1a, read only):
+  FLASH_MODES h3-hyperflow-flash (fl2va DiT, speed defaults on) and h3-hyperflow-flash-r2v (ref2va DiT, off keys
+  MINIMAX_H3_LOWRES_STEPS=0 H3_SOL_ATTN=0); fsdp off for both (DIT_FSDP_MODES holds only h3-hyperflow-r2v); 6 forwards.
+- Decided build of the proof: RULE.txt (this commit). Order update o879 (msg 5496) acknowledged, no change of plan.
+- drive1793.py / job1793.sh: raw copies of task 1789's (renamed), being rewritten for Flash (cells voice + pics,
+  resumable leaf writer from tt-project/t1785/drive1785.py:680-803, sound kept as wav).
+- Next: finish driver + job + chain, bash -n / py_compile / killscan, stage to yyz2-d30u08:/mnt/raid/smarton/fasth3-t1793
+  (bin/, in/), fix the Flash line in private/fl2v-ref, note to sulphur, launch the chain detached for 17:00 PST, hand off waiting.

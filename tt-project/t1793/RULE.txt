@@ -1,0 +1,49 @@
+RULE of task 1793 (2026-12-13 15:27 PST; written and committed before any Flash clip with a reference exists; not
+rewritten once one does)
+
+luma lines are read on raw clips; the serving host corrects them for users
+
+Model: HyperFlow H3 Flash (VideoRebirthAI/hyperflow-h3-flash at 6834923e1a9c), 6 forwards, 10 s 1344x768 (243 frames),
+seeds 42, 43, 44, tree b5fe2096ada7 over build a29b7b89691c on yyz2-d30u08, weights from
+/mnt/raid/smarton/fasth3-t1793/flash (sha256 equal to the source, 8 of 8 files of ref2va_bf16).
+Built as the serving project's h3.py (checkout a1baa0f1a) runs Flash:
+- the cell with a reference = its mode h3-hyperflow-flash-r2v: the ref2va_bf16 weights, task ref2va, fsdp off, with the
+  off keys MINIMAX_H3_LOWRES_STEPS=0 and H3_SOL_ATTN=0 (full attention at full size on all 6 forwards);
+- the plain twin = its mode h3-hyperflow-flash: the fl2va_bf16 weights, task t2va with image= and last_image=, fsdp
+  off, the tree's speed defaults (low-res first steps and Sol-Attn, the sparse attention) as the tree sets them.
+Both: MINIMAX_H3_DYNAMIC_LENGTH=0, serving's rung rule (a rung every 2048 rows), no warm-up call (the first clip of a
+process, seed 41, is not kept).
+
+Cell V, Flash + voice + start + last: task 1783's man scene (man-first.png, man-last.png, its prompt ), the man's
+voice as the reference (voiceA-ref-l18.wav: -18.0 LUFS, peaks limited to -6 dBFS). References = [start picture (anchor
+first), last picture (anchor last), the voice]. The twin has the two pictures and the same prompt, no voice.
+Cell P, Flash + reference pictures + start + last: task 1789's case as it is (hedgehog start + last pictures, the sheet
+with a ginger tabby cat that is in neither picture, its prompt). References = [sheet, start picture (anchor first), last
+picture (anchor last)]. The twin has the two pictures and the same prompt.
+Noise: a cell and its twin of a seed start from the same noise: the two pictures' blocks, the video block and the audio
+block (sha256 of the three in each clip's row; unequal = the pair is "not the same noise" and is said so). In cell V the
+tree's own draw gives that already (a voice adds no drawn block before them); in cell P the sheet's block comes from a
+second generator (seed + 3000003), as in task 1789.
+
+Lines per cell:
+- runs N of 3 (a clip that raised is its error with its first error line, not a miss of the reference). Under 3 of 3,
+  the cell is not said to work.
+- V, the voice is held on a seed when the ECAPA cosine (tt-project/t1735/measure1735.py, as tasks 1760, 1783 and 1785
+  use it) of the clip's sound against the reference voice is at least 0.68 and above its twin's figure. Held by the
+  model: 3 of 3 seeds. Beside it the sound's own quality: loudness (LUFS), peak, the share of clipped samples, and
+  whether there is speech at all (a silent or noise-only clip is a fail whatever its cosine).
+- P, the sheet is held on a seed by the look of task 1789's rule (tt-project/t1789/RULE-sheet-novel.txt: frames 8 / 24 /
+  60 / 120 / 180 / 235, the sheet's cat with its ginger tabby coat in the cell and not in the twin). Held by the model:
+  3 of 3 seeds. The fur figure of that rule is a first pass only.
+- raw luma (mean stored Y) against the start picture at frames 0 / 8 / 24 / 120, and the last frame against the last
+  picture, cell and twin, under the head line above.
+- still-area flicker (h3_clip_measures.still_flicker of the tree) of the cell against its twin, both read from the raw
+  frames (no encode in between, so the encode is equal).
+- seconds: the mean of the kept clips' wall seconds (pipeline call: text encode to decoded frames, no export), cell
+  beside twin, with the 1-minute host load and the prompt's padded length of each. The line to meet: a reference adds
+  at most 0.5 s against its twin. As served the two differ by more than the reference (the twin runs the speed
+  defaults, the cell runs with them off), so the line is given as measured and that difference is named with it;
+  no extra arm is run for it. Clip time against the target of 8.0 s on the device is given with the gap left.
+- faults seen in the look (overlaps, smears, a cut to another scene, the sheet's background drawn).
+First pass and verdict: PSNR, PCC and audio cosine are a first pass. No VBench run and no dense-against-sparse pair
+here: this is the proof that the job runs and holds its reference, not a quality sign-off of Flash's reference mode.
