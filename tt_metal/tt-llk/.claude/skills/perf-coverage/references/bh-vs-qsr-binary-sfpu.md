@@ -24,8 +24,8 @@ On the paired float/int families, BH swept `formats` + `dest_acc` + `mathop` + `
 
 **BH vs QSR perf** (`--cross-arch blackhole quasar --kind perf`)
 
-- Float: `dest_acc` identical. Float perf `approx_mode` is a Blackhole subset of Quasar (`[No]` versus `[No, Yes]`) because atan2 stays in the Quasar float family. `formats` QSR subset (no Bfp8; do not add Bfp8_b to DIV). `mathop` DIFFERENT (shared add/sub/mul; BH rsub/pow/xlogy; QSR div/atan2 — BH already has `div`/`atan2` as separate unmatched families). `bcast_dim` is `[B]`. `iterations` is `[i]`.
-- Int: `formats`, `dest_acc`, `approx_mode` identical (`approx_mode` No). `mathop` DIFFERENT (shared add + ElwLt/Gt/Le/Ge; BH sub).
+- Float: `dest_acc` identical. Float perf `approx_mode` is a Blackhole subset of Quasar (`[No]` versus `[No, Yes]`) because atan2 stays in the Quasar float family. `formats` QSR subset (no Bfp8; do not add Bfp8_b to DIV). `mathop` DIFFERENT (shared add/sub/rsub/mul/pow/logaddexp/logaddexp2/copy_dest; BH xlogy; QSR div/atan2/remainder/isclose — BH already has `div`/`atan2`/`isclose` as separate unmatched families and remainder in its float-extended family). `bcast_dim` is `[B]`. `iterations` is `[i]`.
+- Int: `formats`, `dest_acc`, `approx_mode` identical (`approx_mode` No). `mathop` DIFFERENT (shared add/mul_int32/gcd/lcm/copy_dest + ElwLt/Gt/Le/Ge + the three shifts; BH sub; QSR bitwise and/or/xor, DivInt32/DivInt32Floor, RemainderInt32, FmodInt32 and RsubInt32 — BH sweeps those in its separate `bitwise`, `int_uniform` and `rsub_int32` families).
 
 **BH vs QSR functional** is the same pairing with `--kind func`. Functional QSR DIV `approx_mode` Yes/No is then a real difference from BH, which pins DIV to No.
 
@@ -33,7 +33,7 @@ Further float mathop greening would be splitting QSR `div`/`atan2` into wrappers
 
 ## Kernel facts that blocked fake equality
 
-- QSR `BinaryOp` has ADD/SUB/MUL/DIV/GT/LT/LE/GE/MAX/MIN/QUANT*/ATAN2 and `RSHFT`/`LSHFT`/`LOGICAL_RSHFT`. The Quasar int sweep later gained the shifts, bitwise and int div/remainder/fmod/rsub, so shifts are shared with BH.
+- QSR `BinaryOp` has ADD/SUB/MUL/DIV/GT/LT/LE/GE/MAX/MIN/QUANT*/ATAN2 and `RSHFT`/`LSHFT`/`LOGICAL_RSHFT`. The Quasar int sweep now has the shifts (shared with BH) plus bitwise and int div/remainder/fmod/rsub, which BH keeps in separate families.
 - QSR int SUB is not ported (`sub_int_sfpu.h` is WH-only); SUB is float-only in `sfpu_operations_quasar.h`.
 - Int ADD/compares/MUL pass `false` for approximation. Perf pins No. Functional QSR DIV Yes is a real kernel path (`_init_reciprocal_`), not packaging.
 - The new two-operand kernel's `tile_cnt` counts both operand tiles, so per-tile MATH_ISOLATE is about half a result tile versus the old one-operand perf kernel, and the schema went from v3 to v5. Neither is a speedup; see `perf-test/references/perf-facts.md`, "Accounting".

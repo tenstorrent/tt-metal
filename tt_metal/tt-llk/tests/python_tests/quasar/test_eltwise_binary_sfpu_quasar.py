@@ -4,7 +4,7 @@
 import math
 import struct
 from fractions import Fraction
-from typing import List
+from typing import List, NamedTuple
 
 import numpy as np
 import pytest
@@ -349,14 +349,26 @@ def _prepare_lcm_stimuli(input_dimensions):
     return src_A, tile_cnt_A, src_B
 
 
+class _SignedNonzero(NamedTuple):
+    """A magnitude drawn from [1, high] with a random sign: a nonzero divisor of either sign."""
+
+    high: int
+
+
+def _draw_int_operand(spec):
+    shape = (MAX_TILE_ELEMENTS,)
+    if isinstance(spec, _SignedNonzero):
+        magnitude = torch.randint(1, spec.high + 1, shape, dtype=torch.int64)
+        sign = torch.randint(0, 2, shape, dtype=torch.int64) * 2 - 1
+        return (sign * magnitude).to(torch.int32)
+    low, high = spec
+    return torch.randint(low, high + 1, shape, dtype=torch.int64).to(torch.int32)
+
+
 def _prepare_int_operand_range_stimuli(src0_idx, src1_idx, ranges):
-    """Operand 0 and operand 1 drawn uniformly from their own inclusive (low, high) ranges."""
-    op0, op1 = (
-        torch.randint(low, high + 1, (MAX_TILE_ELEMENTS,), dtype=torch.int64).to(
-            torch.int32
-        )
-        for low, high in ranges
-    )
+    """Operand 0 and operand 1 drawn uniformly from their own inclusive (low, high) range
+    or _SignedNonzero spec."""
+    op0, op1 = (_draw_int_operand(spec) for spec in ranges)
     src_A, tile_cnt = _stage_binary_operands(
         op0, op1, (src0_idx, src1_idx, 0), torch.int32
     )
@@ -400,18 +412,24 @@ _INT_CLAMP = {
 }
 
 _INT32_MIN, _INT32_MAX = -(2**31), 2**31 - 1
-# (operand 0, operand 1) inclusive ranges for the ops whose operands need their own domain.
+# (operand 0, operand 1) inclusive ranges, or _SignedNonzero, for the ops whose operands need
+# their own domain.
 _INT_OPERAND_RANGES = {
     # A full-range two's-complement value and an in-range shift amount.
     MathOperation.SfpuElwRightShift: ((_INT32_MIN, _INT32_MAX), (0, 31)),
     MathOperation.SfpuElwLeftShift: ((_INT32_MIN, _INT32_MAX), (0, 31)),
     MathOperation.SfpuElwLogicalRightShift: ((_INT32_MIN, _INT32_MAX), (0, 31)),
-    # Non-negative operands below 2**24 with a divisor >= 1: the quotient goes through an
-    # exact int -> fp32 reciprocal, and trunc and floor agree (the Blackhole ranges).
-    MathOperation.SfpuDivInt32: ((0, 8_000_000), (1, 8_000_000)),
-    MathOperation.SfpuDivInt32Floor: ((0, 8_000_000), (1, 8_000_000)),
-    MathOperation.SfpuRemainderInt32: ((0, 10_000), (1, 10_000)),
-    MathOperation.SfpuFmodInt32: ((0, 10_000), (1, 10_000)),
+    # Both operands of either sign below 2**24 in magnitude, the divisor nonzero: the quotient
+    # goes through an exact int -> fp32 reciprocal. Mixed-sign non-multiples are where trunc and
+    # floor division, and remainder and fmod, differ. Int32 is staged in two's complement here,
+    # so the non-negative limit of the Blackhole ranges (sign-magnitude pack) does not apply.
+    MathOperation.SfpuDivInt32: ((-8_000_000, 8_000_000), _SignedNonzero(8_000_000)),
+    MathOperation.SfpuDivInt32Floor: (
+        (-8_000_000, 8_000_000),
+        _SignedNonzero(8_000_000),
+    ),
+    MathOperation.SfpuRemainderInt32: ((-10_000, 10_000), _SignedNonzero(10_000)),
+    MathOperation.SfpuFmodInt32: ((-10_000, 10_000), _SignedNonzero(10_000)),
     # Both signs, small enough that in1 - in0 cannot overflow.
     MathOperation.SfpuRsubInt32: ((-(2**29), 2**29), (-(2**29), 2**29)),
 }
@@ -547,8 +565,7 @@ def _prepare_float_inputs(src_A, data_format, src0_idx, src1_idx, mathop):
         return flat.to(torch_format).reshape(src_A.shape)
     if mathop in (MathOperation.SfpuLogaddexp, MathOperation.SfpuLogaddexp2):
         # Gaps from 0 to 40, the band where the log1p correction matters.
-        scaled = ((src_A.to(torch.float32) - 0.5) * 40.0).to(torch_format)
-        return scaled.flatten().reshape(scaled.shape)
+        return ((src_A.to(torch.float32) - 0.5) * 40.0).to(torch_format)
     if mathop == MathOperation.SfpuBinaryRemainder:
         # The divisor stays away from zero, as for div.
         flat = _map_operand_tiles(

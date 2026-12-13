@@ -6,7 +6,7 @@
 //   buffer_A[i] -> Dest[i]; SFPU writes the result to Dest[DST_TILE_IDX];
 //   PACK reads Dest[DST_TILE_IDX] (one tile).
 // For max/min the convention is in0=Dest[0], in1=Dest[1], out=Dest[2].
-// VECTOR_MODE picks the faces the SFPU op covers; the faces it skips keep what Dest held.
+// VECTOR_MODE picks the faces max/min cover; the faces they skip keep what Dest held. Other ops ignore it.
 //
 // With operand B in its own L1 format (unpack_to_dest only), buffer_A holds one src0 tile and
 // buffer_B one src1 tile per block, each unpacked with its own format (UInt8 bytes beside fp32 scales).
@@ -197,6 +197,10 @@ using namespace ckernel::sfpu;
 
 void run_kernel(RUNTIME_PARAMETERS params)
 {
+    // Only max/min pass VECTOR_MODE on; every other op and the bcast path run fixed faces.
+    static_assert(
+        VECTOR_MODE == VectorMode::RC || (test_utils::quasar_binary_op_is_max_min(SFPU_BINARY_OPERATION) && BCAST_DIM == BroadcastType::NONE),
+        "VECTOR_MODE other than RC is swept only for non-broadcast max/min");
 #if defined(RUNTIME_FORMATS) && !defined(SPEED_OF_LIGHT)
     const FormatConfig& formats = params.formats;
 #endif

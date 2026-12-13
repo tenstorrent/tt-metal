@@ -787,7 +787,11 @@ def resolve_quasar_sfpu_variant(
     datacopy, True and False take only that route (None when it is not valid).
     """
     if op == MathOperation.Typecast:
-        return _resolve_quasar_typecast_variant(formats, dest_acc)
+        variant = _resolve_quasar_typecast_variant(formats, dest_acc)
+        if variant is None or unpack_to_dest is None:
+            return variant
+        # Typecast has one route per format pair; honour the pin by rejecting the other one.
+        return variant if variant.unpack_to_dest == unpack_to_dest else None
 
     # Only SFPU typecast may cross the integer/float boundary.
     if formats.input_format.is_integer() != formats.output_format.is_integer():
