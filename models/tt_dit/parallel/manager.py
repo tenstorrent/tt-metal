@@ -898,8 +898,10 @@ class CCLManager:
     def _usable(self, topology):
         # Per mesh axis: Ring where the fabric wraps that axis and `topology` (None: the fabric's own) allows a
         # ring, else Linear. Per-axis CCLs run only Ring or Linear.
+        if topology not in (None, ttnn.Topology.Ring, ttnn.Topology.Linear):
+            raise ValueError(f"CCLManager runs per-axis CCLs: topology must be None, Ring or Linear, got {topology}")
         fabric = ttnn.get_fabric_config(self.mesh_device)
-        ring_ok = topology in (None, ttnn.Topology.Ring, ttnn.Topology.Torus)
+        ring_ok = topology != ttnn.Topology.Linear
         return [
             ttnn.get_axis_topology(self.mesh_device, fabric, axis) if ring_ok else ttnn.Topology.Linear
             for axis in range(self.mesh_device.shape.dims())

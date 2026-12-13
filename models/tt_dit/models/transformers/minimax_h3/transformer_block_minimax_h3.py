@@ -490,9 +490,9 @@ class MiniMaxH3TransformerBlock(Module):
         # step of the first request -- long after warmup reports the model loaded.
         #
         # The dynamic-length path resolved its one blocking at construction and skips the M-keyed gate.
-        ring = self.ccl_manager.get_topology(self.tp_mesh_axis, CCLOp.REDUCE_SCATTER) == ttnn.Topology.Ring
-        fused = ring and self._mmrs_pin is not None
-        if not fused and ring and self.tp_factor > 1:
+        is_ring = self.ccl_manager.get_topology(self.tp_mesh_axis, CCLOp.REDUCE_SCATTER) == ttnn.Topology.Ring
+        fused = is_ring and self._mmrs_pin is not None
+        if not fused and is_ring and self.tp_factor > 1:
             ff2_shape = (normed.shape[2], self.ffn_dim // self.tp_factor, self.hidden_size)
             # The grid is what decides whether a swept blocking or a rule pick can be resolved at all,
             # so it has to reach the gate: without it every tile-aligned M looked servable, and Wormhole

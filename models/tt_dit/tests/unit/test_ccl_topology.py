@@ -41,6 +41,12 @@ def test_set_topology_refuses_a_topology_the_axis_cannot_run(expect_error) -> No
     assert manager.get_topology(1, CCLOp.REDUCE_SCATTER) == Linear
 
 
+@pytest.mark.parametrize("topology", [ttnn.Topology.Torus, ttnn.Topology.Mesh], ids=["torus", "mesh"])
+def test_manager_refuses_a_2d_topology(expect_error, topology) -> None:
+    with expect_error(ValueError, "must be None, Ring or Linear"):
+        CCLManager._usable(CCLManager.__new__(CCLManager), topology)
+
+
 @pytest.mark.parametrize(
     ("mesh_axis", "reduce_scatter"), [(1, None), (0, Linear)], ids=["line_axis", "linear_reduce_scatter"]
 )
