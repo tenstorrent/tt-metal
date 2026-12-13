@@ -166,3 +166,20 @@ Next (in this order):
    scratch/notes-draft-1783.md; man-scene rows from this section). Due 15:30 PST.
 3. `ttp obligation progress o850`, ledger entry 10016 on yyz2-d30u08, `tp-commit --check`, result.json (status done,
    `no_push`, `message` for chat c3897f6) by 15:44 PST.
+
+## State at 15:08 PST 12-13 (run 7069, after the 7th compaction): all rows in, hand-off next
+
+- Job 4 (sv4, the man scene, 14:54-14:57 PST): D2 card 3 + 2: 8.84 / 8.78 / 8.80 s (seeds 44, 42, 43; mean 8.81),
+  likeness 0.680 (0.6802) / 0.739 / 0.714 (seeds 42, 43, 44): 3 of 3. D3 card 4 + 2: 9.58 / 9.50 / 9.59 s (9.56),
+  likeness 0.741 / 0.791 / 0.734: 3 of 3. Served 3 + 2 was refused by my driver's own recipe table
+  (`drive1783.py` lines 95-100; rc 6): not rerun (the served file's one pass holds 1 of 3).
+- CPU VBench (line 4), `/home/smarton/fasth3/data/split-voice/measures/cpu/CPU.md`: subject A under B's range by
+  0.0010 and 0.0002 (seeds 43, 44), background by 0.0006 and 0.0008 (seeds 42, 44), imaging holds: line 4 misses
+  by the letter, by the size of B's own seed range.
+- Verdict: lines 1 (voice; the split's on the served file), 2 (seconds, by 0.04 s) and 4 (VBench, by at most
+  0.0010) miss; 3 (picture) and 5 (sound) hold. Nothing pushed (`no_push`); code af29dda7adec and tests
+  264031bf5552 stay on the task branch.
+- Fastest voice-holding setting (rule line 7): D2, the card's file, 3 small + 2 full, 8.81 s, +0.81 s to 8.0 s.
+- Notes sent (texts in `scratch/note-*.txt`): ROWS, PATHS, WHY voice, ROWS card, FASTEST voice-holding, line 4 on
+  CPU with the sized line and the box minutes.
+- Left: ledger entry #10016 on yyz2-d30u08, `tp-commit --check`, result.json.
