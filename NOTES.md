@@ -243,7 +243,7 @@ criteria stay.
   1713, ErosMax from task 1712), a landing per model that holds, the warm-up at load, the audio-ref pair on the exact
   head (job1717f.sh on f201, or chain1717.sh with job2.spec on blx04 once the hold lifts), checks, ponytail, ttp push.
 
-## 17:05 PST 12-12: run 6724, order o675 (the 16:45 PST update): steps 1 and 2 sent, part B's job ready, no box
+## 17:02 PST 12-12: run 6724, order o675 (the 16:45 PST update): steps 1 and 2 sent, part B's job ready, no box
 
 Done in this run (no device job ran: every guest route refused at 16:50-16:53 and f201 again at 17:01 PST; blx04 is
 under the serving project's test hold, its task 10416, gate not passed at 17:02 PST, latest 23:54 PST; exabox
@@ -283,3 +283,21 @@ h3_bg_stability.py through `fasth3-cpu`, judged by RULE-padding.txt; the `ROWS` 
 step to the serving project. The rung cut 80896 (land head a4e6f5094eea) stays unpushed: as served no audio-ref
 request lands on it (they pad to 79872); only the 4-picture request would move from 81920 to 80896, and its
 before/after pair has not run.
+
+### 17:10 PST 12-12 (run 6724, after the ROWS note)
+- ROWS note sent 17:03 PST (text: /home/smarton/fasth3/data/t1717/rows-note-1710.txt; also in ROWS-1717.md). FIRST2 sent before it.
+- New, before any clip: `tt-project/t1717/RULE-padding-arms.txt` (arm 1 = flp as served 79872, arm 2 = flq 78848; fl and tx are
+  reference rows). RULE-padding.txt line 2 governs: flq must be at least 0.3 s under flp, else "no gain" and the 1024 step is
+  not recommended to serving. The 0.1 s of my 16:48 PST notes gives way to it. Estimate bound for the 1024 step: 0.12/0.18/0.25 s
+  at 4/6/8 forwards, so "no gain" is the expected outcome.
+- `rows1717b.py <results.jsonl>`: one line a clip, MEAN per arm, PAIR flq - flp per seed, FL-TX per seed.
+- `measure1717b.sh`: picture lines for flp/flq pairs through fasth3-cpu (first_frames, still_flicker, bg stability, last-frame
+  PSNR with last1717b.py) into /home/smarton/fasth3/data/t1717/padb/measures.jsonl. still_flicker alone runs over 2 min a clip:
+  start it with `ttp detach`, never inline.
+- Smoke test of the tools on two old clips: tmp/smoke1717b.sh, log /home/smarton/fasth3/data/t1717/padb/smoke.log (ends SMOKE-END).
+- No device job ran in run 6724: f201 route refused 16:50 and 17:01 PST, blx04 under the serving project's test hold, exabox down.
+- Exact next step: `/home/smarton/fasth3/data/t1717/job/probe1717b.sh` exits 0 -> if no CHAIN-END:
+  `ttp detach pad1717 --idle-ok "waits on the f201 broker" -- bash /home/smarton/fasth3/data/t1717/job/chain1717b.sh`, hand off
+  waiting on the same probe; when CHAIN-END says DONE: `python3 tt-project/t1717/rows1717b.py
+  /home/smarton/fasth3/data/t1717/padb/out/pad/results.jsonl`, then `ttp detach meas1717 --step none -- bash tt-project/t1717/measure1717b.sh`,
+  judge by RULE-padding.txt + RULE-padding-arms.txt, update the ROWS note, tell sulphur.

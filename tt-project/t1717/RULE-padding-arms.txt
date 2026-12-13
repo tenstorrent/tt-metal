@@ -1,0 +1,11 @@
+Addendum to RULE-padding.txt (task 1717), written 17:08 PST 12-12, before any clip of these arms exists.
+RULE-padding.txt itself is not rewritten; its lines 1-7 and its last two sentences hold as written.
+
+The 16:45 PST update of order o675 changed the arms: the worker serves with rungs every 2048 rows, so the padded
+length as served is not 82688. The arms of the one job (chain1717b.sh, drive1717b.py), all loaded as served:
+  arm 1 (the rule's "arm 1", the as-served arm): flp, first+last with a served-length prompt, padded to 79872.
+  arm 2 (the arm judged): flq, the same request and noise with a rung every 1024 rows, padded to 78848.
+  reference rows, not judged: fl (first+last with our test prompt, 77824) and tx (a text clip, 73728).
+The rule's arm 3 (79872) is now arm 1. flq passes only if every seed that ran passes every line against flp of the
+same seed and noise. Line 2 stays: at least 0.3 s under flp's warm clip; less is "no gain", and then the 1024-row step
+is not recommended to the serving project (the looser 0.1 s named in my notes of 16:48 PST gives way to this line).
