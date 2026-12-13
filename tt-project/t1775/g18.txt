@@ -1,0 +1,4 @@
+# task #1775, message 5339 card level 3: both references limited to -6 dBFS peaks and reading -18.0 LUFS after the limit (voiceA-ref-l18.wav, voiceB-ref-l18.wav), card file, 6 forwards Euler, the noise of the rows on record; the man and the woman are the verdict, the pier last as rows beside
+man-card18 300 man card 6 wanc-s42,va-s42,va-s43,va-s44 drive1756.py T1735_VA=/mnt/raid/smarton/fasth3-d30u08/t1756/in-man/voiceA-ref-l18.wav
+woman-card18 140 woman card 6 wanc-s42,vb-s42,vb-s43,vb-s44 drive1756.py T1735_VB=/mnt/raid/smarton/fasth3-d30u08/t1756/in-man/voiceB-ref-l18.wav
+pier-card18 140 pier card 6 wanc-s42,va-s42,va-s43,va-s44 drive1756.py T1735_VA=/mnt/raid/smarton/fasth3-d30u08/t1756/in-man/voiceA-ref-l18.wav
