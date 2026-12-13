@@ -21,7 +21,9 @@ namespace llk::llk_lib
 // No math or SFPU instruction may still read the config being changed.
 inline __attribute__((always_inline)) void math_configure_stall()
 {
+#if !defined(LLK2_ABL_MS) // timing ablation: no math / SFPU idle wait before a math configure
     hal::sync::wait::stall<hal::sync::StallTarget::Config, hal::sync::StallCondition::MathIdle | hal::sync::StallCondition::SfpuIdle>();
+#endif
 }
 
 template <bool DestFp32, bool IntMath = false>

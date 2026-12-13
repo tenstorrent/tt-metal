@@ -247,9 +247,11 @@ inline __attribute__((always_inline)) void unpack_configure_formats()
     configured::forget();
 
     // No context may be in flight while the config changes (the MMIO stores below race the unpackers otherwise).
+#if !defined(LLK2_ABL_UD) // timing ablation (wrong results): no unpack drain before a configure
     while (hal::sync::semaphore::read<sem::unpack_sync>() > 0)
     {
     }
+#endif
 
     // Address counters: X/Y of both channels, then Z/W.
     platform::issue<TT_OP_SETADCXY(0b011, 0, 0, 0, 0, 0b1011)>();
@@ -386,12 +388,104 @@ inline __attribute__((always_inline)) void unpack_configure_walk()
     }
 }
 
+// The full configure: both parts. With LLK2_UNPACK_KEEP_BASE (below) the configure entry keeps the state in parts.
 template <unpack_params P>
+#if defined(LLK2_UNPACK_KEEP_BASE)
+inline void unpack_configure_full()
+#else
 inline void unpack_configure()
+#endif
 {
     unpack_configure_formats<P>();
     unpack_configure_walk<P>();
 }
+
+#if defined(LLK2_UNPACK_KEEP_BASE)
+// Kernel opt-in (spec experiment, A1 for the unpackers, the configured state in parts): the unpack thread keeps
+// what its unpackers are configured for, in three parts:
+//   base    formats, tile descriptors, strides, signedness, face sizes, Src write base: everything the full configure
+//           stores through MMIO. Written (behind the unpack drain, with the config context reset) only when another
+//           base is held: in a kernel whose operands share one base (SDPA: bf16 32x32 tiles) once per launch. With
+//           it held there is no drain and the config contexts alternate on across ops.
+//   haloize the within-face transpose, in the instruction stream (taken when an UNPACR starts), when it changes.
+//   walk    the X end, streamed step, replays and MOP (unpack_configure_walk), when another walk is held.
+// An unpack to Dest configures in full and forgets the state. Only for kernels whose unpack thread writes the
+// unpackers' config through unpack() alone (the SDPA kernels). Kernel .bss is zeroed at every launch.
+namespace unpack_detail
+{
+struct unpack_base
+{
+    DataFormat a_reads, a_writes, b_reads, b_writes;
+    std::uint32_t a_faces, b_faces, a_face_rows, b_face_rows;
+};
+
+constexpr unpack_base base_of(const unpack_params& p)
+{
+    const unpack_stream A = a_side(p);
+    const unpack_stream B = b_side(p);
+    return unpack_base {A.reads, A.writes, B.reads, B.writes, A.num_faces, B.num_faces, A.face_r_dim, B.face_r_dim};
+}
+
+// The walk part's key: the plan without what the walk part does not read (the within-face transpose, steps
+// between runs and steps; the streamed step is a GPR the walk part sets, kept in the key).
+constexpr unpack_params walk_of(unpack_params p)
+{
+    p.a.transpose_faces = false;
+    p.a.per_run         = 0;
+    p.a.per_step        = 0;
+    p.b.per_run         = 0;
+    p.b.per_step        = 0;
+    return p;
+}
+
+template <unpack_base B>
+inline constexpr char base_tag = 0;
+template <unpack_params W>
+inline constexpr char walk_tag    = 0;
+inline const char* held_base      = nullptr;
+inline const char* held_walk_part = nullptr;
+inline std::uint32_t held_haloize = 2;
+} // namespace unpack_detail
+
+template <unpack_params P>
+inline void unpack_configure()
+{
+    using namespace unpack_detail;
+    constexpr unpack_stream A = a_side(P);
+    if constexpr (to_dest(P))
+    {
+        unpack_configure_full<P>();
+        held_base      = nullptr;
+        held_walk_part = nullptr;
+        held_haloize   = 2;
+    }
+    else
+    {
+        constexpr unpack_base Bk  = base_of(P);
+        constexpr unpack_params W = walk_of(P);
+        if (held_base != &base_tag<Bk>)
+        {
+            unpack_configure_full<P>();
+            held_base      = &base_tag<Bk>;
+            held_walk_part = &walk_tag<W>;
+            held_haloize   = A.transpose_faces ? 1 : 0;
+            return;
+        }
+        platform::issue<TT_OP_SETADCXY(0b011, 0, 0, 0, 0, 0b1011)>();
+        platform::issue<TT_OP_SETADCZW(0b011, 0, 0, 0, 0, 0b1111)>();
+        if (held_haloize != (A.transpose_faces ? 1u : 0u))
+        {
+            platform::rmw<LLK2_FIELD(THCON_SEC0_REG2_Haloize_mode)>(A.transpose_faces ? 1 : 0);
+            held_haloize = A.transpose_faces ? 1 : 0;
+        }
+        if (held_walk_part != &walk_tag<W>)
+        {
+            unpack_configure_walk<P>();
+            held_walk_part = &walk_tag<W>;
+        }
+    }
+}
+#endif
 
 namespace unpack_detail
 {

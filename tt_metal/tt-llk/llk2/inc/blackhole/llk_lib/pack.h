@@ -208,8 +208,16 @@ constexpr std::uint32_t pacr(const std::uint32_t addr_mod, const std::uint32_t l
         last);
 }
 
+#if defined(LLK2_PACK_KEEP_BASE)
+// LLK2_PACK_KEEP_BASE: the pack thread's L1 accumulation switch as last written (2: unknown).
+inline std::uint32_t held_l1_acc = 2;
+#endif
+
 inline __attribute__((always_inline)) void set_l1_acc(const std::uint32_t on)
 {
+#if defined(LLK2_PACK_KEEP_BASE)
+    held_l1_acc = on;
+#endif
     platform::rmw<LLK2_FIELD(THCON_SEC0_REG1_Pack_L1_Acc)>(on);
 #if !defined(TT_METAL_TTSIM) // ttsim does not model PACK_GLOBAL_CFG_CTL
     platform::rmw<LLK2_FIELD(PACK_GLOBAL_CFG_CTL_pack_disable_fast_tile_end_drain)>(on);
@@ -329,8 +337,13 @@ inline __attribute__((always_inline)) void strided_pack_program()
 
 } // namespace pack_detail
 
+#if defined(LLK2_PACK_KEEP_BASE)
+template <pack_params P, std::uint32_t Tiles = 1, std::uint32_t SumRest = 0>
+inline void pack_configure_full()
+#else
 template <pack_params P, std::uint32_t Tiles = 1, std::uint32_t SumRest = 0>
 inline void pack_configure()
+#endif
 {
     using namespace pack_detail;
     static_assert(P.face_r_dim == 16, "pack: partial faces are not ported");
@@ -339,8 +352,10 @@ inline void pack_configure()
     configured::forget();
 
     // Nothing of an earlier pack may still read the config being changed.
+#if !defined(LLK2_ABL_PK) // timing ablation (wrong results possible): no drain before a pack configure
     hal::sync::wait::stall<hal::sync::StallTarget::Pack, hal::sync::StallCondition::PackerIdle>();
     hal::sync::wait::thread_idle();
+#endif
 
     // Source strides: row, face, tile.
     constexpr std::uint32_t x = platform::datum_step_bytes(P.in_format);
@@ -434,13 +449,162 @@ inline void pack_configure()
     platform::issue<TT_OP_SETADCZW(0b100, 0, 0, 0, 0, 0b1111)>();
 }
 
+#if defined(LLK2_PACK_KEEP_BASE)
+// Kernel opt-in (spec experiment, A1 for the packer, the configured state split in parts): the pack thread keeps
+// what its packer is configured for, in three parts, and a Tiled pack writes only the parts that differ:
+//   base    everything but relu, L1 accumulation and the MOP: strides, formats, Dest format, exponent threshold,
+//           sections, counters per plane, edge masks, tile header, the address modifiers. Written (behind the
+//           drain of the packer and the thread, as a full configure) only when another base is held: in a kernel
+//           whose packs share one base (SDPA: bf16 from a 16-bit Dest) once per launch.
+//   relu    the ReLU word, behind an in-stream wait for the packer (no thread drain).
+//   l1_acc  the accumulation switch, likewise (set_l1_acc keeps held_l1_acc in step everywhere).
+//   MOP     the pack MOP, programmed (behind the MOP expander) only when another shape is held.
+// A non-Tiled pack (tilize results) configures in full and forgets the state. Only for kernels whose pack thread
+// writes the packer's config through pack() alone (the SDPA kernels: packs and vec functions on pack). Kernel .bss is
+// zeroed at every launch, so every launch starts with nothing held.
+namespace pack_detail
+{
+inline const char* held_base   = nullptr;
+inline const char* held_mop    = nullptr;
+inline std::uint32_t held_relu = 0xffffffffu;
+template <pack_params B>
+inline constexpr char base_tag = 0;
+template <std::uint32_t Faces, std::uint32_t Tiles, std::uint32_t SumRest>
+inline constexpr char mop_tag = 0;
+
+constexpr pack_params base_of(const pack_params& p)
+{
+    return pack_params {
+        p.writes, p.in_format, p.dest_fp32, p.face_r_dim, p.num_faces, p.tile_bytes, Relu::None, 0, Toggle::Off, false, 0, p.src_tile_rows, p.src_layout, 0};
+}
+
+constexpr std::uint32_t relu_word(const pack_params& p)
+{
+    return static_cast<std::uint32_t>(p.relu) | ((p.relu_threshold & 0xffff) << 4);
+}
+
+// The base of a Tiled pack (one copy per base, not per plan).
+template <pack_params B>
+__attribute__((noinline)) void pack_configure_base()
+{
+    hal::sync::wait::stall<hal::sync::StallTarget::Pack, hal::sync::StallCondition::PackerIdle>();
+    hal::sync::wait::thread_idle();
+    constexpr std::uint32_t x = platform::datum_step_bytes(B.in_format);
+    constexpr std::uint32_t y = 16 * x;
+    constexpr std::uint32_t z = 16 * y;
+    constexpr std::uint32_t w = 1024 * x;
+    gpr::set<gpr::pack::tmp0>(y << PCK0_ADDR_CTRL_XY_REG_0_Ystride_SHAMT);
+    gpr::set_lo<gpr::pack::tmp1>(z << PCK0_ADDR_CTRL_ZW_REG_0_Zstride_SHAMT);
+    gpr::set_hi<gpr::pack::tmp1>(((w << PCK0_ADDR_CTRL_ZW_REG_0_Wstride_SHAMT) >> 16));
+    hal::sync::wait::stall<hal::sync::StallTarget::Config, hal::sync::StallCondition::ScalarIdle>();
+    platform::wrcfg<gpr::pack::tmp0, PCK0_ADDR_CTRL_XY_REG_0_Xstride_ADDR32>();
+    platform::wrcfg<gpr::pack::tmp1, PCK0_ADDR_CTRL_ZW_REG_0_Zstride_ADDR32>();
+    platform::wrcfg<gpr::zero, PCK0_ADDR_CTRL_XY_REG_1_Xstride_ADDR32>();
+    platform::wrcfg<gpr::zero, PCK0_ADDR_CTRL_ZW_REG_1_Zstride_ADDR32>();
+    platform::issue<TT_OP_NOP>();
+    platform::issue<TT_OP_NOP>();
+    hal::sync::mutex::acquire<hal::sync::Mutex::M0>();
+    platform::rmw<LLK2_FIELD(THCON_SEC0_REG1_Pac_LF8_4b_exp)>(is_fp8_e4m3(B.writes) ? 1 : 0);
+    platform::rmw<LLK2_FIELD(ALU_FORMAT_SPEC_REG2_Dstacc)>(hw_in_format(B));
+    platform::rmw<platform::state_field<ALU_FORMAT_SPEC_REG_Dstacc_val_ADDR32, ALU_FORMAT_SPEC_REG_Dstacc_val_SHAMT, 0x7c00>>(0);
+    hal::sync::mutex::release<hal::sync::Mutex::M0>();
+    constexpr bool exp_threshold_on = B.dest_fp32 && platform::is_bfp_a(B.writes);
+    platform::rmw<LLK2_FIELD(THCON_SEC0_REG1_Exp_threshold_en)>(exp_threshold_on ? 1 : 0);
+    platform::rmw<LLK2_FIELD(THCON_SEC0_REG1_Exp_threshold)>(exp_threshold_on ? 113 : 0);
+    platform::store_word<THCON_SEC0_REG1_Row_start_section_size_ADDR32>(config_word0(B));
+    platform::store_word<THCON_SEC0_REG1_Row_start_section_size_ADDR32 + 2>(config_word2(B));
+    platform::store_word<PCK_DEST_RD_CTRL_Read_32b_data_ADDR32>(dest_read_ctrl(B));
+    gpr::set<gpr::pack::exp_sec_size>(B.num_faces << THCON_SEC0_REG8_Exp_section_size_SHAMT);
+    platform::store_word<PACK_COUNTERS_SEC0_pack_per_xy_plane_ADDR32>(1u << PACK_COUNTERS_SEC0_pack_reads_per_xy_plane_SHAMT);
+    platform::store_word<PCK_EDGE_OFFSET_SEC0_mask_ADDR32>(0xffff);
+    platform::store_word<TILE_ROW_SET_MAPPING_0_row_set_mapping_0_ADDR32>(0);
+    platform::store_word<PCK_EDGE_TILE_FACE_SET_SELECT_select_ADDR32>(0);
+    gpr::set<gpr::pack::tile_header>(B.tile_bytes >> 4);
+    gpr::set<gpr::pack::tile_header + 1>(0);
+    gpr::set<gpr::pack::tile_header + 2>(0);
+    gpr::set<gpr::pack::tile_header + 3>(0);
+    platform::set_math_addr_mod(ckernel::ADDR_MOD_7, 0, 0, 0);
+    platform::set_math_addr_mod(ckernel::ADDR_MOD_6, 0, 0, 2);
+    platform::set_pack_addr_mod(ckernel::ADDR_MOD_0, 4, 0, 0, 0);
+    platform::set_pack_addr_mod(ckernel::ADDR_MOD_1, 0, 1, 0, 1);
+    platform::set_pack_addr_mod(ckernel::ADDR_MOD_2, 0, 1, 1, 0);
+    held_base = &base_tag<B>;
+}
+} // namespace pack_detail
+
+template <pack_params P, std::uint32_t Tiles = 1, std::uint32_t SumRest = 0>
+inline void pack_configure()
+{
+    using namespace pack_detail;
+    if constexpr (P.src_layout != Layout::Tiled)
+    {
+        pack_configure_full<P, Tiles, SumRest>();
+        held_base   = nullptr;
+        held_mop    = nullptr;
+        held_relu   = 0xffffffffu;
+        held_l1_acc = 2;
+    }
+    else
+    {
+        static_assert(P.face_r_dim == 16, "pack: partial faces are not ported");
+        static_assert(Tiles == 1 || (row_blockable(P) && Tiles <= max_row_tiles(P)), "pack: a blocked MOP needs a row-blockable plan");
+        static_assert(P.num_faces == 1 || P.num_faces == 2 || P.num_faces == 4, "pack: 1, 2 or 4 faces");
+        constexpr pack_params B = base_of(P);
+        if (held_base != &base_tag<B>)
+        {
+            pack_configure_base<B>();
+        }
+        if (held_relu != relu_word(P))
+        {
+            hal::sync::wait::stall<hal::sync::StallTarget::Config, hal::sync::StallCondition::PackerIdle>();
+            hal::sync::mutex::acquire<hal::sync::Mutex::M0>();
+            platform::rmw<platform::state_field<STACC_RELU_ApplyRelu_ADDR32, STACC_RELU_ApplyRelu_SHAMT, 0x3ffffcu>>(relu_word(P));
+            hal::sync::mutex::release<hal::sync::Mutex::M0>();
+            held_relu = relu_word(P);
+        }
+        constexpr std::uint32_t l1 = P.l1_acc == Toggle::On ? 1 : 0;
+        if (held_l1_acc != l1)
+        {
+            hal::sync::wait::stall<hal::sync::StallTarget::Config, hal::sync::StallCondition::PackerIdle>();
+            set_l1_acc(l1);
+        }
+        if (SumRest == 0 && held_mop != &mop_tag<P.num_faces, Tiles, SumRest>) // the sum form issues its PACRs itself
+        {
+            if constexpr (SumRest > 1)
+            {
+                hal::mop::program(hal::mop::loop(SumRest, hal::mop::loop(16, pacr(ckernel::ADDR_MOD_0, 0)))
+                                      .patch(hal::mop::last_inner, pacr(ckernel::ADDR_MOD_0, 1))
+                                      .patch(hal::mop::last_outer, pacr(ckernel::ADDR_MOD_1, 1)));
+            }
+            else if constexpr (SumRest == 1)
+            {
+                hal::mop::program(
+                    hal::mop::loop(1, hal::mop::loop(16, pacr(ckernel::ADDR_MOD_0, 0))).patch(hal::mop::last_outer, pacr(ckernel::ADDR_MOD_1, 1)));
+            }
+            else
+            {
+                hal::mop::program(hal::mop::loop(P.num_faces * Tiles, hal::mop::loop(P.face_r_dim >> 2, pacr(ckernel::ADDR_MOD_0, 0)))
+                                      .patch(hal::mop::last_inner, pacr(ckernel::ADDR_MOD_2, 0))
+                                      .patch(hal::mop::last_outer, pacr(ckernel::ADDR_MOD_1, 1)));
+            }
+            held_mop = &mop_tag<P.num_faces, Tiles, SumRest>;
+        }
+        platform::issue<TT_OP_SETADCXX(ckernel::p_setadc::PAC, 15, 0x0)>();
+        platform::issue<TT_OP_SETADCXY(0b100, 0, 0, 0, 0, 0b1011)>();
+        platform::issue<TT_OP_SETADCZW(0b100, 0, 0, 0, 0, 0b1111)>();
+    }
+}
+#endif
+
 namespace pack_detail
 {
 
 // The packer reads Dest from this section offset (0 or half), the tile from the W counter.
 inline __attribute__((always_inline)) void select_dest_half(const std::uint32_t half_row)
 {
+#if !defined(LLK2_ABL_DH) // timing ablation (wrong results possible): no packer drain before the Dest half switch
     hal::sync::wait::stall<hal::sync::StallTarget::Tdma | hal::sync::StallTarget::Scalar, hal::sync::StallCondition::PackerIdle>();
+#endif
     gpr::set_lo<gpr::pack::dest_offset>(half_row);
     gpr::set_hi<gpr::pack::dest_offset>(0);
     hal::sync::wait::stall<hal::sync::StallTarget::Config, hal::sync::StallCondition::ScalarIdle>();
@@ -517,7 +681,27 @@ inline __attribute__((always_inline)) void pack_execute(
             hal::sync::wait::stall<hal::sync::StallTarget::Config | hal::sync::StallTarget::Pack, hal::sync::StallCondition::PackerIdle>();
             pack_detail::set_l1_acc(1);
         }
+#if defined(LLK2_PACK_KEEP_BASE)
+        // The rest issued here, not by a MOP: the tiled packs' MOP stays programmed (the same PACRs as the sum MOP).
+#pragma GCC unroll 1
+        for (std::uint32_t t = 0; t < SumRest; t++)
+        {
+            for (std::uint32_t i = 0; i < 15; i++)
+            {
+                platform::issue<pack_detail::pacr(ckernel::ADDR_MOD_0, 0)>();
+            }
+            if (t + 1 < SumRest)
+            {
+                platform::issue<pack_detail::pacr(ckernel::ADDR_MOD_0, 1)>();
+            }
+            else
+            {
+                platform::issue<pack_detail::pacr(ckernel::ADDR_MOD_1, 1)>();
+            }
+        }
+#else
         hal::mop::Runner<hal::mop::MopTemplate::Template1>::run();
+#endif
         platform::issue<TT_OP_SETADCZW(ckernel::p_setadc::PAC, 0, 0, 0, 0, 0b0101)>();
         return;
     }
@@ -547,6 +731,9 @@ inline __attribute__((always_inline)) void pack_execute(
         if (n >= 2 && n <= pack_detail::max_row_tiles(P))
         {
             hal::mop::update(hal::mop::outer_count(P.num_faces * n));
+#if defined(LLK2_PACK_KEEP_BASE)
+            pack_detail::held_mop = nullptr; // the MOP no longer has its configured shape
+#endif
             for (std::uint32_t r = 0; r < value(rows); r++)
             {
                 pack_detail::pack_one(

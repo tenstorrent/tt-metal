@@ -163,6 +163,12 @@ static_assert(vDHt <= dest_tiles, "an output row fits a Dest section");
 
 // Modifiers
 inline constexpr llk::matmul_modifiers qk_mm {.transpose_in1 = true};
+// U = P V at LoFi (option LLK2_SDPA_PV_LOFI, B1 numerics change): one fidelity phase instead of the kernel's.
+#if defined(LLK2_SDPA_PV_LOFI)
+inline constexpr llk::matmul_modifiers pv_mm {.low_fidelity = true};
+#else
+inline constexpr llk::matmul_modifiers pv_mm {};
+#endif
 inline constexpr llk::reduce_modifiers row_max {.kind = llk::ReduceKind::Max};
 inline constexpr llk::sub_modifiers sub_col {.bcast = llk::Broadcast::Col};
 inline constexpr llk::mul_modifiers mul_col {.bcast = llk::Broadcast::Col};
@@ -457,7 +463,8 @@ inline void u_row(const Buffers& b, const Chunk& c, const Vt& v, const At& alpha
             llk::matmul(
                 llk::cols_up_to<Sk>(p, 0, c.active / 2), llk::rows_up_to<Sk>(llk::cols<VW1>(v, j * VW1), 0, c.active / 2), llk::reserve_back<URowRing>());
 #else
-            llk::matmul(llk::cols_up_to<Sk>(p, 0, c.active), llk::rows_up_to<Sk>(llk::cols<VW1>(v, j * VW1), 0, c.active), llk::reserve_back<URowRing>());
+            llk::matmul<pv_mm>(
+                llk::cols_up_to<Sk>(p, 0, c.active), llk::rows_up_to<Sk>(llk::cols<VW1>(v, j * VW1), 0, c.active), llk::reserve_back<URowRing>());
 #endif
         if (!c.first)
         {
