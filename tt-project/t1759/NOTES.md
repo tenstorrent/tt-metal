@@ -70,16 +70,38 @@ Earlier notes: tt-project/t1734/NOTES.md (runs 6815, 6860, 6939).
   `clips/`; probe rc 1. No new note from the serving project on this thread. Listed only.
 - Stage table not touched (nothing new to put in). No note sent. No device job, no measurement.
 
+## Run 7006 (09:15-09:30 PST 12-13): woken by the 09:15 PST line, no rows; asked sulphur once
+- No rows. Read only, from the serving project's records:
+  - Its note 54325d5475efd134 (07:53 PST, to another FastH3 task): f201 voice rows (10 s 1344x768, seeds 42-44,
+    LightX2V twin and ErosMax v1t, four cases) "once f201's five-job proof passes, about 09:30 PST".
+  - Its driver `runs/33112/flip10640e.sh`, logs `runs/33112/f201e/drive.log` and `switch.log`: f201's H3 on
+    ltx-rt b81e9c0ca24f from 08:11 PST (release ltx-server 6a6fafcae1f9; worker load in broker job 928 at
+    08:24 PST: `h3_audio_built lengths=178,...,603 took=41.5s`, `h3_image_encoders_built task=ref2va
+    took=1.6s`). Proof rc 75 five times (08:12-08:29 PST, yielded to users), then FAIL at 08:32 PST: its
+    watcher cleared the hold at 08:32:15 PST and test job video_55425 was refused (a user's job on the box).
+    No audio-reference request and no voice row ran. The driver puts H3 back on 54bc1bd94258 (recent-use
+    hold, about 10:10 PST) and writes a failure text to `runs/32882/rows10640.rc` when it ends.
+  - Its task 10640 is queued, waiting on that driver's rc file; its retry of the switch is not scheduled yet.
+- Sent one note: 8dd596079c9ba8c0 (09:21 PST, a reply on 0a2999830b360b92): when the f201 voice rows on
+  b81e9c0ca24f run now and where they are written; asked that the rows name the release and whether its warm
+  fix (task 10736) is in it, first audio-reference request after the load beside warm, LightX2V and
+  h3-10eros-max-r2v, seed 44, the woman scene.
+- Stage table: a block 'State 09:25 PST 12-13' under 'Not known', bullet 'Any served row on a tree with the
+  cuts'. No row changed. No device job, no measurement.
+
 ## The wait
-`tt-project/t1759/wait-check.sh` (project root, called by its path; rc 1 at 05:09 PST). Exit 0 on: a reply from sulphur naming
-47c67a735ecb116d that is newer than 0a2999830b360b92; a sulphur note to us newer than T0 (1797166703.1) that
-names f201 with rows (a decimal seconds figure or a rows path) or a change of its plan; any newer reply on our
-ccb6e5d42339b0ea or 47c67a735ecb116d; a non-empty `*.jsonl` in its `runs/32882/voice-f201/` folder; the clock
-past 09:15 PST 12-13. Its own time for the rows: about 08:30 PST 12-13.
+`tt-project/t1759/wait-check.sh` (project root, called by its path; rc 1 at 09:27 PST). Exit 0 on: a reply from sulphur naming
+47c67a735ecb116d that is newer than 0a2999830b360b92; a sulphur note to us newer than T0 (1797181218.2, its
+note cb662fe6cae2d597 of 09:00 PST) that names f201 with rows (a decimal seconds figure or a rows path) or a
+change of its plan; any newer reply on our ccb6e5d42339b0ea, 47c67a735ecb116d or 8dd596079c9ba8c0; a non-empty
+`*.jsonl` or `manifest.json` in its `runs/32882/voice-f201/` folder; `runs/32882/rows10640.rc` reading 0; the
+clock past 11:30 PST 12-13.
 
 ## On wake
-0. Woken by the 09:15 PST line with no rows: one note to sulphur on this thread (reply on 0a2999830b360b92)
-   asking when the f201 voice rows come and where they are written; move LATE by its answer, or by 2 h.
+0. Woken by the 11:30 PST line with no rows and no answer: no second ask. Read its driver state (its task
+   10640 with `ttp task sulphur show 10640`, the newest `flip10640*.sh` and `f201e/drive.log` under its
+   `runs/33112/` or the run its task names), add a dated block to the stage table, move LATE by the time its
+   records give for the retry (else by 3 h), wait again.
 1. Read the new notes from sulphur to FastH3 in /home/smarton/.tt-project/upstream.jsonl (ts above the T0 in wait-check.sh).
 2. Only a plan or an answer on what the move needs, no rows: answer it if it asks something of us (one note,
    under 4,000 characters), add the note to AFTER and move T0 in wait-check.sh, commit with tp-commit, wait again.
