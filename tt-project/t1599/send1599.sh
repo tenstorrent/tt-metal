@@ -12,7 +12,8 @@
 #        send1599.sh ready      writes READY in the lane folder from $D/ROWS.txt and READY.tmpl, either verdict
 set -uo pipefail
 P=/home/smarton/fasth3/tt-metal/tt-project; BOX=om-f3-gbh02; D=/home/smarton/fasth3/data/t1599
-PLAN=wex4s-n243-f6-e-s44,ex4s-n243-f6-e-s44; CLIP=ex4s-n243-f6-e-s44
+PLAN=${SEND1599_PLAN:-wex4s-n243-f6-e-s44,ex4s-n243-f6-e-s44}; CLIP=ex4s-n243-f6-e-s44   # SEND1599_PLAN: a task's own plan (task 1713: three seeds)
+case $PLAN in ''|*[!a-z0-9,-]*) echo "send1599: plan: tokens of a-z, 0-9 and -, joined by commas"; exit 2 ;; esac
 SSH="ssh -o BatchMode=yes -o ConnectTimeout=15"
 [ -s $P/t1599/LANE ] || { echo "send1599: no tt-project/t1599/LANE (the folder from sulphur's answer): no lane yet"; exit 75; }
 T=$(head -n 1 $P/t1599/LANE)

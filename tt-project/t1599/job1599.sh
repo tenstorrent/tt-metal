@@ -44,6 +44,14 @@ if [ -n "$MORE" ]; then
   [ -f $T/tasks/$MORE ] || { say "missing: tasks/$MORE"; end "FAILED missing tasks/$MORE" 3; }
   while IFS= read -r l; do case $l in [A-Z]*=*) EXTRA+=("$l") ;; esac; done < $T/tasks/$MORE
 fi
+# another driver for a task's own arms (task 1713: stock and an arm in the same process, pair by pair): a line
+# T1599_DRIVER=drive_flash<digits>.py in the tasks/ file, the file under in/. It must be whole and carry the stop gate.
+SRC=$T/in/drive_flash.py
+for l in "${EXTRA[@]}"; do case $l in T1599_DRIVER=*)
+  v=${l#T1599_DRIVER=}
+  case $v in *[!a-z0-9_.]*) say "driver name: $v; nothing opened"; end "FAILED driver name" 3 ;; drive_flash[0-9]*.py) SRC=$T/in/$v ;; *) say "driver name: $v; nothing opened"; end "FAILED driver name" 3 ;; esac ;;
+esac; done
+{ grep -q '# READY1205' $SRC 2> /dev/null && grep -q '_stop_gate' $SRC; } || { say "the driver ${SRC##*/} is missing, not whole or without the stop gate; nothing opened"; end "FAILED driver ${SRC##*/}" 3; }
 [ -s $W/COMMIT ] || { say "no staged tree $W"; end "FAILED no tree" 3; }
 exec 9> $T/job.lock
 flock -n 9 || { say "another FastH3 job holds $T/job.lock; nothing opened"; end "STOPPED another FastH3 job runs" 0; }
@@ -67,7 +75,7 @@ N=$(ls /dev/tenstorrent 2> /dev/null | grep -c '^[0-9]')
 [ "$N" = 32 ] || { say "not started: $N of 32 chips in /dev/tenstorrent; nothing opened"; end "FAILED $N of 32 chips" 4; }
 DL=$((START + BUDGET - 30))
 DRV=$W/models/tt_dit/tests/models/minimax_h3/drive_t1205_${LABEL//-/_}_${JOB//-/_}.py
-cp $T/in/drive_flash.py $DRV || end "FAILED driver copy" 3
+cp $SRC $DRV || end "FAILED driver copy" 3
 cd $O || end "FAILED no out folder" 3
 rm -f $ROOT/stopped $ROOT/done
 left=$((DL - $(date +%s)))
