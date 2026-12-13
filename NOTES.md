@@ -262,3 +262,20 @@ steps 4-5 of the spec.
      effect (c): the tree's own ladder packs the 768x1344 clip to 79872 instead of 82688; the guard's extra program set at
      79872 for portrait: 70 kernel builds, 18.02 against 17.64 s on the warm-up clip here) `[Authored by AI]`;
      `fasth3-gap-row` (no row key of fasth3-rows-owners.json names Flash: say so if none fits); `ttp obligation receipt o690`.
+
+## Task 1747 (fix of review 1746), state at 00:45 PST 12-13
+
+- Review 1746's finding is a decision, not a defect: no code change, NO PUSH.
+- Records confirm it (/home/smarton/fasth3/data/flash-floor-79872/ROWS-pair.md, lines 29-56): speed holds on every seed
+  (head / as served 15.51/16.42, 15.47/16.41, 15.87/16.42 s for seeds 42/43/44); picture line 5 MISSED on seed 42
+  (frame 120 detail 90%, 0.899 against 0.90) and on seed 43 (frame 120 luma +2.54 grey against 2.0); seed 44 holds lines 3-6;
+  lines 3, 4, 6 hold on all seeds; VBench line holds (imaging -0.0002, motion -0.0001, review 1746).
+- Sheet with the playable pairs (base left, head right): /home/smarton/fasth3/private/flash-floor-79872/index.html (15 mp4, ROWS-pair.md beside it).
+- The one ROWS note is sent. The coordinator decides (rule of message id 3135): proposal to the user with the pairs, or shelve.
+- If the user says yes: land head b81e9c0ca24f, branch ttp/t1738-land2 in the land worktree
+  /home/smarton/fasth3/data/flash-floor-79872/land (rebase there if origin/ltx-rt moved from f262f850d736, checks again),
+  ttp push --detach there, one job on the landed tip on the tip's own build, reply on sulphur's note 624a6cec1f04faea
+  (side effect (c): the tree's own ladder 82688 -> 79872 for 768x1344; extra warm trace: 79872 with floor 16.28 s with
+  40 kernel builds, portrait 18.02 s with 70), landed note, fasth3-gap-row matmuls, receipt o690.
+- If shelved: git worktree remove the land worktree; 79872 stays as served.
+- Ledger entries 9846 and 9851 on yyz2-d30u08 (staged trees in FastH3's lane folder) are still open.
