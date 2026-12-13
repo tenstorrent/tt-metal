@@ -170,3 +170,14 @@ Reads of lx-fl and hf-fl done (read1789-lxhf rc 0). Same noise in cell and twin 
 - Left: ROWS notes (4) + PATHS note, dated sections in CELLS-erosmax.md / CELLS-base.md with copies under
   /home/smarton/fasth3/private/fl2v-ref/cells-erosmax/ and cells-base/ (novel-<tag>- prefix), box hours, o877
   progress + receipt, tp-commit --check, result.json (message, cells, no_push).
+
+## 15:37 PST: run 2, tables written, notes sent; only the hand-off is left
+- Dated sections added to /home/smarton/fasth3/private/fl2v-ref/CELLS-erosmax.md (end) and CELLS-base.md (end, plus the
+  start-only line under Answer); every number checked against the reader's rows.md (72 of 72 found).
+- Copies: cells-erosmax/novel-em-fl-* (17 files), cells-base/novel-{lx-fl,hf-fl,lx-st}-* (49 files), RULE-sheet-novel.txt.
+- Notes sent 15:36 PST: ROWS sheet novel erosmax / lightx2v / hyperflow, ROWS lightx2v refs start-only, PATHS sheet novel.
+- Box hours already on record by the send script (/home/smarton/fasth3/data/box-hours/2026-12-13.tsv lines 149-154:
+  205 + 30 + 30 + 207 + 209 + 289 s; the two 30 s lines are the sends that stopped at pipeline creation).
+- Correction to the look of em-fl: the twin of seed 44 pastes panels with tan-brown tabby faces (seen again at 15:35 PST);
+  its walking cat is grey-brown, no light paws. Held stands; seed 44 is the closest of the three.
+- Next: ttp obligation receipt o877, tp-commit --check, result.json.
