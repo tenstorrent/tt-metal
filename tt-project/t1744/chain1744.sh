@@ -8,7 +8,7 @@ say() { echo "$(TZ=America/Los_Angeles date '+%H:%M:%S PST') $*" | tee -a $D/cha
 for M in lx eros; do
   grep -qx "$M" $D/chain.state && { say "$M: done before"; continue; }
   n=$(ls $D/jobs 2> /dev/null | grep -c "^$M-[0-9]*\.start$"); tries=0; ok=0; sevens=0
-  while [ $tries -lt 12 ]; do
+  while [ $tries -lt 24 ]; do
     tries=$((tries + 1)); n=$((n + 1)); TAG=$M-$n
     bash $P/t1744/send1744.sh $TAG 540 $M > $D/jobs/$TAG.send 2>&1; rc=$?
     say "$M job $TAG rc $rc: $(grep -h -E '^(BYTES|job1744 .* end|arm [ab] \(|send1744:)' $D/jobs/$TAG.log 2> /dev/null | tail -n 4 | tr '\n' ';' | cut -c1-420)"
