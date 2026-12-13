@@ -111,3 +111,34 @@ on one prompt. 11-07 is only the v1.3 file's time on blx04. Brightness and flick
 - Next: read t1764reads.log -> ROWS adapter hiss / detail notes + replies on the thread; ledger entry for the frames;
   when t1764after ends: look at pairs and stills, FIRST and ROWS adapter scene2, line D through fasth3-score --list;
   at the end remove the v1.2 fold (ledger 9953) and write result.json.
+
+## state at the hand-off of run 6980 (08:36 PST 12-13), 8th compaction: waiting
+
+- Detached jobs (run folder tt-project/state/runs/6980), all started about 08:26 PST, all waiting on the yyz2-c21u08
+  lock (task 1762's device job held it since 08:25 PST):
+  - t1764chain2 (.log/.rc): chain1764.sh, cold send (stages the kit, room step room1764.sh, then the v1.2 cold job),
+    then the two-arm job. Per send logs in tt-project/t1764/chain/. rc 0 both done, 3 staging or room, 75 box held.
+  - t1764reads: `ttp lock --cpu --timeout 1800 yyz2-c21u08 -- tt-project/t1764/reads1764.sh hedgehog`: hiss and
+    fair detail of task 1757's 12 clips on the lane. Lines HISS, TABLE, TABLEF in t1764reads.log.
+  - t1764after: after1764.sh on the chain's rc: scene-2 reads (rd1764.sh all), copies to
+    /home/smarton/fasth3/data/adapter-v12-scene2 and /home/smarton/fasth3/private/adapter-v12/scene2, then the owl
+    hiss and detail read (reads-owl.txt in the data folder).
+- Coordinator update of 08:27 PST: (1) BOX note written at 08:34 PST: stay on yyz2-c21u08, room by the send's own
+  step; if it leaves under 80 G (ROOM line, chain rc 3): move part 2 to yyz2-d30u08 (tree and v1.3 cache of tasks
+  1741, 1761 to be checked there; v1.2 file pulled from Hugging Face on the box, no token; task 1763's job first;
+  own ledger entry). (2) The reads cannot run on the project host: its copies (data/adapter-v12/enc, 12 clips; pairs,
+  6 at 1280x732) are video only, no sound track; said in the `update:` note. (3) RATE notes: detail+hiss 09:15 PST,
+  scene2 10:15 PST.
+- Ledger: #9952 (folder t1764, 3 d), #9953 (the v1.2 fold, 8 h), #9959 (frame removal, written before it ran: give
+  the real count from the FRAMES-FREED line of chain/cold-1.log in a note).
+- Next, on the wake (t1764reads.rc exists):
+  1. t1764reads.log: `ROWS adapter hiss:` (band: power above 8 kHz over all power, one Hann FFT over the whole clip,
+     mean of the channels, the mp4's own track and rate, PyAV; tree 3dba04a274bc; v1.2 beside v1.3 per clip) and
+     `ROWS adapter detail:` (raw beside matched, frames 8, 24, 120, subject and still window; how much of task 1321's
+     19-32 % was contrast); each also as `ttp note --reply 94062a9a6b1a3695` (at most 1000 characters,
+     [Authored by AI]) in the same turn. `ttp obligation progress o759`.
+  2. Then wait on t1764after.rc: look at pairs, difference videos and stills (frames 24, 120) before any number;
+     `FIRST: adapter scene2`, `ROWS adapter scene2:` and thread replies; line D: fasth3-score --list, detached.
+  3. End: remove the v1.2 fold on the lane (removal rule), close #9953, `tp-commit --check`, final `message`
+     (card block of ROWS-adapter-card.txt plus scene 2, hiss, detail; no AI tag), cells scene2-10s, scene2-5s,
+     `ttp obligation receipt o759`.
