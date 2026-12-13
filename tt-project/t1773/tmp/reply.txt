@@ -1,0 +1,10 @@
+Card file voice level at intake, FastH3 task #1773, 10:02 PST 12-13: does not hold, so no target is proven yet. Please keep target and peak limit as settings.
+Run: voice clip limited to -6 dBFS peaks, then to -17.2 LUFS; card file, 6 forwards, man and woman, seeds 42-44.
+Lines (set by the owner's agent): clip -19 to -15 LUFS, peak -1 dBFS or under, fitting voice 0.68 or more (woman 44: 0.65).
+Loudness 5 of 6: woman seed 43 reads -14.87 LUFS, 0.13 dB too loud. Peak 6 of 6. Similarity 6 of 6.
+man 42/43/44: -17.66/-17.09/-16.42 LUFS, peak -2.94/-1.60/-1.89 dBFS, similarity 0.822/0.799/0.783
+woman 42/43/44: -15.70/-14.87/-16.59 LUFS, peak -1.84/-1.45/-2.95 dBFS, similarity 0.696/0.721/0.693
+The figures point to about -18.0 LUFS with the same limit (not run); the owner's agent decides the next setting.
+The card file stays off for users until the owner's agent says so. No loudness step at export.
+Table: /home/smarton/fasth3/data/voice-cardfile/level/proof-17.md
+[Authored by AI]
