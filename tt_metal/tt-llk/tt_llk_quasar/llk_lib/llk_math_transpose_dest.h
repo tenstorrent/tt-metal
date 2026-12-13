@@ -18,7 +18,7 @@ template <bool TRANSPOSE_OF_FACES, bool EN_32BIT_DEST>
 inline void _llk_math_transpose_dest_addrmod_()
 {
     // 16-bit uses ADDR_MOD_1 only; ADDR_MOD_0 and ADDR_MOD_2 are written for the 32-bit mops (faces-No uses ADDR_MOD_2 as the lo16 final addr mod).
-    if constexpr (!TRANSPOSE_OF_FACES || EN_32BIT_DEST)
+    if constexpr (EN_32BIT_DEST)
     {
         addr_mod_t {
             .srca = {.incr = 0},
