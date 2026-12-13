@@ -8,3 +8,5 @@
 08:43:00 PST ab send 1 ended rc 6 after 163 s (lock wait included), lane load 
 08:43:00 PST chain ends rc 6 at ab
 08:50:18 PST ab2 send 1 (lock wait 1)
+08:56:56 PST ab2 send 1 ended rc 0 after 395 s (lock wait included), lane load 18.80
+08:56:56 PST steps done: ab2
