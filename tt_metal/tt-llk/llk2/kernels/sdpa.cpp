@@ -27,12 +27,6 @@
 
 #if LLK2_DEST_FP32
 
-// The pack thread runs vec functions and packs only: keep its SFPU configured between calls of the same vec function
-// (llk_lib/vec.h, opt-in LLK2_VEC_KEEP_CONFIGURED). LLK2_SDPA_NO_VEC_KEEP (experiment): configure on every call.
-#if !defined(LLK2_SDPA_NO_VEC_KEEP) && !defined(LLK2_VEC_KEEP_CONFIGURED)
-#define LLK2_VEC_KEEP_CONFIGURED 1
-#endif
-
 #include <cstdint>
 
 #include "api/compute/common.h"

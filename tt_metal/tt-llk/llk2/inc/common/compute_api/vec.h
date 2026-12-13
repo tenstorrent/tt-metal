@@ -100,11 +100,22 @@ inline __attribute__((always_inline)) auto vec(const Tensor<D, RD>& acc, const S
 
     llk_lib::acquire<Call.mods.thread, Exu::Sfpu, D>();
     const auto counts = work_counts<r.work>(acc, acc);
-    llk_lib::vec<Call.mods.thread, r.plan>(counts, acc.address, scalars...);
+    llk_lib::vec<Call.mods.thread, r.plan, Call.mods.kept>(counts, acc.address, scalars...);
     return as_owned<Call.mods.thread, Exu::Sfpu>(acc);
 }
 
 } // namespace detail
+
+// Compile-time configured state (spec A1, scope form): configure the SFPU of M.thread for function F on a Dest
+// tensor of spec D now (e.g. before a loop, before any wait); later calls of that plan run with .kept = true, with
+// no other SFPU configure on the thread in between.
+template <VecFunction F, vec_modifiers M, const auto& D>
+inline __attribute__((always_inline)) void prepare_vec()
+{
+    static_assert(!M.kept, "prepare_vec: the modifiers of the configuring call");
+    constexpr const Resolved& r = resolved<vec_op, D, D, vec_call {F, M}>;
+    llk_lib::vec_prepare<M.thread, r.plan>();
+}
 
 // x * x.
 template <vec_modifiers M = vec_modifiers {}, const auto& D, class RD>

@@ -79,6 +79,9 @@ struct vec_modifiers
     // exp only: e^(input_scale x), FP32 bits known at compile time. Fast folds it into its constants as an FP32;
     // Exact and Polynomial multiply by its bf16 (the high half, as 1.0's callers pass `scale_fp32 >> 16`).
     std::uint32_t input_scale = vec_fp32_one;
+    // Compile-time configured state (spec A1, scope form): the driving thread's SFPU still holds this call's
+    // configuration (an llk::prepare_vec or an earlier call of the same plan, no other SFPU configure since).
+    bool kept = false;
 };
 
 // What a vec_ call hands the Resolver as its Mods: the function it names, and its modifiers.

@@ -170,6 +170,21 @@ inline constexpr llk::mul_modifiers mul_col_acc {.bcast = llk::Broadcast::Col, .
 // P = exp(scale x): 1.0's exp_packthread_tile<true, false, InputClamping::None> (init with the FP32 scale).
 inline constexpr llk::vec_modifiers p_exp {
     .form = llk::VecForm::Fast, .region = llk::VecRegion::All, .thread = llk::Thread::Pack, .clamp_input = false, .input_scale = sdpa_cfg::scale_fp32};
+// Configured state, compile-time scope form (spec A1): each pass configures P's exp up front (llk::prepare_vec,
+// before its waits); the pass's exps of P run kept (the pack thread runs no other vec function in between, and packs
+// leave the SFPU as it is). LLK2_SDPA_NO_VEC_KEEP (experiment): configure on every call.
+#if defined(LLK2_SDPA_NO_VEC_KEEP)
+inline constexpr bool p_exp_kept = false;
+#else
+inline constexpr bool p_exp_kept = true;
+#endif
+inline constexpr llk::vec_modifiers p_exp_in_pass {
+    .form        = llk::VecForm::Fast,
+    .region      = llk::VecRegion::All,
+    .thread      = llk::Thread::Pack,
+    .clamp_input = false,
+    .input_scale = sdpa_cfg::scale_fp32,
+    .kept        = p_exp_kept};
 // alpha = exp(scale x) on the first column: 1.0's exp_tile_first_column<false, scale_bf16> on pack.
 inline constexpr llk::vec_modifiers alpha_exp {
     .form = llk::VecForm::Polynomial, .region = llk::VecRegion::LeftFacesEvenColumns, .thread = llk::Thread::Pack, .input_scale = sdpa_cfg::scale_fp32};
@@ -288,7 +303,7 @@ inline void p_block(
 #if defined(LLK2_ABL_EXP) // timing ablation: no exp
     const auto& e = d;
 #else
-    const auto e = llk::vec_exp<p_exp>(d);
+    const auto e = llk::vec_exp<p_exp_in_pass>(d);
 #endif
     llk::pack<relu>(e, llk::cols<BW>(llk::rows<1>(p_slot, pi), pc0));
 #if defined(LLK2_ABL_SUM) // timing ablation: no L sums
@@ -532,6 +547,10 @@ inline void q_chunk(
         // P(cur) || S(next)
         {
             SDPA3_ZONE("PASS");
+            if constexpr (p_exp_kept)
+            {
+                llk::prepare_vec<llk::VecFunction::Exp, p_exp, BlockRing::spec>();
+            }
             if (has_next && ng == 0 && nc.signal)
             {
                 b.signal->reserve_back(1);
