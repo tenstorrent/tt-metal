@@ -66,3 +66,16 @@ Added for part A, dated 06:25 PST 2026-12-13:
 - New: post1760.sh / boxread1760.sh / spk1760.sh (task 1756's post chain with labels as arguments and read1760.py).
   Running detached since 06:47 PST: `t1760post-pier` (rc file in run 6962's folder): pier picture rows, sheets, bg, sound arrays, speaker measure.
 - Next: luma table and `ROWS card luma:` (own note + reply on 353ba845240ffd5c); part B's driver drive1760b.py + procs/b.txt, one device job; `ROWS card moving:` when the pier read is back; part C.
+
+## State at 06:55 PST
+
+- `ROWS card luma:` sent 06:54 PST (own note; reply to the serving project filed as 149f4e5aac135b95). Table:
+  /home/smarton/fasth3/data/voice-cardfile/table-luma.md (lumatable1760.py; rerun with `woman man pier`).
+  Woman (still camera, 79-85% still): no darkening after frame 0 with either file; card 0.9-1.1 grey levels closer
+  to the picture at frame 120 on all 9 clips. Man (moving camera): 6-10% still pixels, no valid fit; whole-frame
+  card minus v1t at frame 120: anc -0.45/-2.05/-3.88, va +0.13/-0.50/-1.43, vb -0.13/-0.16/-2.06.
+- t1760post-pier done rc 0 at 06:52 PST: pic-pier-*.jsonl, bg-pier.jsonl, measures.jsonl of both pier labels are
+  under /home/smarton/fasth3/data/voice-cardfile/{read,out}.
+- Update of 06:50 PST (order o729, message 5250) is task 1755's; only the box lock's order touches this task.
+- Next: part A's rows (`ROWS card moving:` + reply on 353ba845240ffd5c), clips fetch and pairs for pier, then
+  part B's driver drive1760b.py + procs/b.txt, one device job; then part C.
