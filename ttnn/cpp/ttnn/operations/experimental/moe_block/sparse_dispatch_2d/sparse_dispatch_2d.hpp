@@ -17,14 +17,11 @@ namespace ttnn::operations::experimental::moe_block::sparse_dispatch_2d {
 
 // Every chip's own S rows sit at slots (r * C + c) * S + t of xbuf ([1, 1, N * S, W] ROW_MAJOR, DRAM interleaved);
 // route ([1, 1, 1, RW * S] uint32) holds their route words. Each row lands in the same slot of every chip its route
-// word names; xbuf is returned (filled in place). Rows a reader -> sender hand-off: dispatch_group(resources); rows a
-// fabric packet: 2 when two rows fit the payload; manifest entries a stream batch: 16.
-// The row group the dispatch takes by default: the block's L1 plan's (BlockL1Plan.dispatch_group), else the largest
-// supported (kGroups).
+// word names; xbuf is returned (filled in place).
+// The L1 plan limits the reader group size. The dispatch may choose a smaller group for wide rows.
 uint32_t dispatch_group(const MoEBlockResources& resources);
 
-// arena: the block's L1 arena of the call; the CBs go in its first CbSizes::arena_bytes() on every port core
-// (device/sparse_dispatch_2d_plan.hpp) instead of being static CBs. Absent: static CBs.
+// An arena backs the port CBs and any codec workers. Without it, only the static port CBs are used.
 Tensor sparse_dispatch_2d(
     const Tensor& xbuf,
     const Tensor& route,
