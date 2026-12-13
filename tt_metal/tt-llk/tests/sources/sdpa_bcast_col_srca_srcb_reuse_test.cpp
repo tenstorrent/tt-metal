@@ -135,8 +135,7 @@ void run_kernel(RUNTIME_PARAMETERS params)
     const Operand& buffer_B         = params.buffer_B;
 #endif
     // num_faces 16x16 faces per host tile; each face is one of the op's 8x32 logical tiles (see the banner).
-    // constexpr so the unpack init folds the shape the way main's brace-initialized one did; a runtime
-    // make_tensor_shape_from_legacy here left the shape on the stack and cost INIT UNPACK_ISOLATE ~48 cycles.
+    // constexpr so the unpack init can fold the shape at compile time.
     constexpr ckernel::TensorShape tensor_shape = ckernel::tensor_shape_from_num_faces(FACE_R_DIM, num_faces);
 
     {
