@@ -425,6 +425,17 @@ def test_wait_per_token_budget_is_the_cost_of_reprefilling_the_hit():
     assert (a.verdict, a.pair, a.hit_tokens) == (ADMIT, 1, 0)
 
 
+def test_balance_rotates_cold_requests_over_tied_pairs_and_off_keeps_pair_zero():
+    for balance, want in ((False, [0, 0, 0]), (True, [0, 1, 0])):
+        r = Rig(balance=balance)
+        got = []
+        for i in range(3):
+            r.gate.begin_pass()
+            got.append(r.ask(f"c{i}", P(20 + i)).pair)
+            r.gate.release(f"c{i}")  # idle again: both pairs tie on lanes every time (the probe's sequential warm-up)
+        assert got == want, (balance, got)
+
+
 def test_images_never_hit_and_may_go_to_any_pair():
     r = Rig()
     r.cached(P(1))

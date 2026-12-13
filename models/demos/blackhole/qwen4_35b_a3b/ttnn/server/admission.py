@@ -32,6 +32,7 @@ ADMIT, WAIT = "ADMIT", "WAIT"
 ENV = "QWEN4_ADMISSION"  # 1: the model gates admission (capability ``gates_admission``; needs QWEN4_PREFIX_CACHE=1); default 0 = the PoolFull refusal as before, bit for bit
 WAIT_ENV = "QWEN4_ADMISSION_WAIT_S"  # seconds a request with a resident prefix waits for its holder pair before it may run cold on the other one; unset = for ever
 WAIT_TOK_ENV = "QWEN4_ADMISSION_WAIT_S_PER_TOKEN"  # per-request wait budget = this x the resident hit's tokens (ski rental: never wait longer than re-prefilling the hit would take; ~0.00028 s/token measured); unset = off
+BALANCE_ENV = "QWEN4_ADMISSION_BALANCE"  # 1: requests with no resident hit rotate over the pairs that tie on idle lanes (default: always the first = pair 0, so idle-time arrivals pile their prefix chains on one pair)
 TTL_ENV = "QWEN4_ADMISSION_TTL_S"  # seconds an unbound hold lives (leak guard)
 
 
@@ -44,6 +45,7 @@ def from_env() -> dict:
         wait_budget=float(os.environ[WAIT_ENV]) if os.environ.get(WAIT_ENV) else None,
         ttl=float(os.environ.get(TTL_ENV, "600")),
         wait_per_token=float(os.environ[WAIT_TOK_ENV]) if os.environ.get(WAIT_TOK_ENV) else None,
+        balance=os.environ.get(BALANCE_ENV, "0") == "1",
     )
 
 
@@ -88,11 +90,12 @@ class AdmissionGate:
         wait_budget: float | None = None,
         ttl: float = 600.0,
         wait_per_token: float | None = None,
+        balance: bool = False,
     ):
         """``cache`` = ``PrefixCache`` (its ``kv`` is the model's ``PagedKV``); ``bound_lanes()`` -> the lanes with a live request or a prefill under way (the adapter: lanes with pages mapped); ``wait_budget`` None = a request with a resident prefix waits for its holder pair."""
         self.cache, self.kv, self.context = cache, cache.kv, int(context)
         self.bound_lanes, self.clock, self.wait_budget, self.ttl = bound_lanes, clock, wait_budget, float(ttl)
-        self.wait_per_token = wait_per_token
+        self.wait_per_token, self.balance, self._rr = wait_per_token, balance, 0
         self.holds: dict[str, Hold] = {}
         self.first_ask: dict[str, float] = {}
         self.blocked: set[int] = set()
@@ -172,10 +175,15 @@ class AdmissionGate:
             usable = [
                 p in cands and p not in self.blocked and info[p][1] and free_lanes[p] > 0 for p in range(len(info))
             ]
-            pair = pick_pair(resume, usable, max(range(len(info)), key=lambda p: free_lanes[p]))
+            mx = max(free_lanes)
+            tied = [p for p in range(len(info)) if free_lanes[p] == mx]
+            prefer = tied[self._rr % len(tied)] if self.balance else tied[0]
+            pair = pick_pair(resume, usable, prefer)
             if pair is None:
                 return self._wait(rid, cands, "lanes" if all(free_lanes[p] <= 0 for p in cands) else "pages")
             pin = self.cache.pin(pair, tokens) if resume[pair] else None
+            if pin is None:
+                self._rr += 1  # a cold placement: the next tie goes to the other pair
             fresh = need - (0 if pin is None else len(pin.pages))
             self.holds[rid] = Hold(rid, pair, tok, fresh, pin, now, ids=tokens)
             self.S["admitted"] += 1
