@@ -9,7 +9,7 @@
 // Modifiers. One named modifier struct per op (one per family), passed as a template argument on every call. Every
 // field has a default, so a call names only what it changes: matmul<matmul_modifiers{.transpose_in1 = true}>(in0, in1,
 // acc). A modifier the hardware has but the stack does not do yet is still a field, rejected by the Resolver's accepts
-// as "not ported" (pack's untilize, reduce's dim, .accumulate for add and sub, a matmul that overwrites).
+// as "not ported" (reduce's dim, .accumulate for add and sub, a matmul that overwrites).
 //
 // One name for one thing across the ops. .accumulate: an FPU op folds its result into what acc holds in Dest instead
 // of overwriting it (mul adds, reduce takes the max or adds; matmul has only this; add and sub do not have it yet).
@@ -77,10 +77,9 @@ struct copy_modifiers
     /// src's: its block's width for a row_major_cols window (tensor/tensor.h), else its own width. 0: no check; any
     /// other value must equal it (resolver/copy.h refuses the call otherwise)
     std::uint32_t row_pitch_tiles = 0;
-    /// src is one tile row in tiles; Dest gets its datums in row-major order (LLK 1.0's untilize; extension
-    /// llk2.ext.untilize): Dest row 2 * Ct * r + 2 * t + h holds the 16 datums of row r of tile t, half h (h = 0:
-    /// columns 0..15). A plain pack of that Dest tensor then writes the row-major block to L1, row after row.
-    /// Float16_b with a 16-bit Dest only (resolver/copy.h)
+    /// the copy feeds pack<.untilize> (LLK 1.0's untilize; extension llk2.ext.untilize): the tiles go to Dest as for a
+    /// plain copy, with Dest remap on (the strided packer reads need it) and 1.0's untilize Src zero flag. One tile
+    /// row, Float16_b with a 16-bit Dest only (resolver/copy.h)
     bool untilize = false;
 };
 
@@ -114,7 +113,7 @@ struct pack_modifiers
 {
     bool relu      = false;       ///< ReLU on the way out: negatives become 0 (the packer's ZERO_RELU mode)
     Toggle l1_acc  = Toggle::Off; ///< add into what is already in L1 instead of overwriting it (the packer's L1 accumulation, Pack_L1_Acc)
-    bool untilize  = false;       ///< write rows instead of tiles; not ported yet, rejected at compile time
+    bool untilize  = false;       ///< write the tile row's rows instead of its tiles (from copy<.untilize>; resolver/pack.h)
     bool sum_tiles = false;       ///< dst is one tile: every tile of src is added up into it, in dst's format in L1 (the packer's
                                   ///< L1 accumulation from the second tile on). l1_acc then says what the first tile does:
                                   ///< Off overwrites dst (dst = the sum), On adds as well (dst += the sum)

@@ -42,15 +42,19 @@
 // and in a 32-bit one. LLK 1.0 moves the interleaved rows as they are (MOVA2D, or ELWADD with a 32-bit Dest) and has the packer
 // undo the interleave (PackMode::Tilize).
 //
-// Untilize (copy_modifiers::untilize, extension llk2.ext.untilize). The unpacker writes each tile to SrcA as for a
-// plain copy (faces 0, 1, 2, 3, 16 rows each). Math moves it to Dest one row per MOVA2D, in the block's row-major
-// order: SrcA row 16f + k (face f, row k) of tile t to Dest row 2 * Ct * (16 * (f / 2) + k) + 2 * t + f % 2, Ct the
-// tiles of the block. The Dest offset is set per tile to the block's first row + 2t, so the 64 MOVA2Ds of a tile are
-// the same instruction words for every tile (immediate rows, address modifier addr_mod_hold); then SrcA goes back.
-// Pack then reads Dest row by row (its block form), which is the row-major block. The Src zero flag is the operand
-// rule, as for tilize: LLK 1.0's fast_untilize (the Blackhole untilize this replaces) does not run copy_init's flag
-// write, and its MOVA2Ds run on the flag compute_kernel_hw_startup left (llk_math_fast_untilize.h). Its moves are
-// eight rows to a Dest order its packer reads strided; the bits in L1 are the same.
+// Untilize (copy_modifiers::untilize, extension llk2.ext.untilize): for pack<.untilize> (pack.h), which reads Dest
+// strided, two read interfaces 16 rows apart. The tiles move as in a plain copy (eight-row MOVA2Ds), with two
+// differences, both LLK 1.0's untilize on Blackhole:
+//   - Dest remap on (DEST_ACCESS_CFG remap_addrs and swizzle_32b, 1.0's pack_untilize_init / fast_untilize_init on
+//     math: _llk_math_reconfig_remap_(true)). The strided packer reads need it. The remap applies to every Dest access,
+//     writes and reads, so it changes nothing for the other ops (1.0 never turns it off again). configure writes it
+//     on the first untilize copy of a kernel launch (copy_dest_remap_set, .bss), after waiting until no other Dest
+//     section is held by the packer and math, the SFPU and the packer are idle (1.0's wait); later ones find it on.
+//   - the Src zero flag is the operand rule, as for tilize: 1.0's Blackhole untilize of a Float16_b row of 2..8 tiles
+//     (fast_untilize) does not run copy_init's flag write, so its MOVA2Ds flush what the operand rule flushes
+//     (exponent-0 datums to +0; NaN as the flag makes it). The bits in L1 are 1.0's.
+// One-row MOVA2Ds cannot build the row order in Dest instead: on Blackhole an odd address modifier makes them move
+// four rows, and SrcA rows 16..31 and 48..63 move as zeros (tt-isa-documentation, MOVA2D.md).
 //
 // Straight to Dest (unpack.h, "Unpack to Dest"). Math tells the unpacker where to write and waits until it has:
 //   1. wait until math's own earlier Dest writes are done (semaphore MATH_DONE, math_done_sync: posted from the math
@@ -98,7 +102,6 @@
 #pragma once
 
 #include <cstdint>
-#include <utility>
 
 #include "hal/cfg.h"
 #include "hal/dst.h"
@@ -138,7 +141,7 @@ struct copy_params
     bool tilize;              ///< through SrcA, rows interleaved by the unpacker's tileize mode: move them into face order
     bool add_zero;            ///< through SrcA into a 32-bit Dest, plain: ELWADD SrcA + a cleared SrcB bank, not MOVA2D
                               ///< (resolver/copy.h copy_adds_zero; see copy_through_fpu)
-    bool untilize;            ///< through SrcA: write the tiles' datums to Dest in the block's row-major order
+    bool untilize;            ///< through SrcA, for pack<.untilize>: Dest remap on, the operand rule's Src zero flag
 };
 
 /// The Plan of a copy as math parameters.
@@ -245,23 +248,24 @@ inline __attribute__((always_inline)) void copy_tilize_tile()
     set<MathCounter {.src_b = Set(0), .dest = Set(0), .flip = Src::B}>();
 }
 
-/// Untilize: SrcA row Row of the current bank (face Row / 16, row Row % 16 of the tile) to its row-major Dest row,
-/// relative to the Dest offset (the block's first row + 2 * the tile's index): one MOVA2D of one row, no counter moves.
-template <copy_params P, std::uint32_t Row>
-inline __attribute__((always_inline)) void copy_untilize_row()
-{
-    constexpr std::uint32_t face      = Row / max_face_rows;
-    constexpr std::uint32_t tile_row  = (face / faces_per_face_row) * max_face_rows + Row % max_face_rows; // 0..31
-    constexpr std::uint32_t dest_row  = tile_row * faces_per_face_row * P.tiles + face % faces_per_face_row;
-    hal::move::run<hal::move::Transfer<hal::move::SrcA, hal::move::Dst> {
-        .source_row = Row, .destination_row = dest_row, .address_mode = addr_mod_hold, .number_of_rows = hal::move::rows::One}>();
-}
+/// Untilize: whether this launch's math thread has turned Dest remap on (copy_configure). In .bss: false at every
+/// kernel launch.
+inline bool copy_dest_remap_set = false;
 
-/// Untilize: the 64 rows of the tile in the current SrcA bank (see the file comment).
-template <copy_params P, std::uint32_t... Rows>
-inline __attribute__((always_inline)) void copy_untilize_tile(std::integer_sequence<std::uint32_t, Rows...>)
+/// Untilize: Dest remap on, once per kernel launch (see the file comment), as 1.0's _llk_math_reconfig_remap_(true).
+inline __attribute__((always_inline)) void copy_set_dest_remap()
 {
-    (copy_untilize_row<P, Rows>(), ...);
+    if (!copy_dest_remap_set)
+    {
+        // Math holds its own section (reserved before this op); wait until the packer has released every other one.
+        while (hal::sync::semaphore::read<dest_ring_sync>() > 1)
+        {
+        }
+        hal::sync::wait::stall<StallTarget::Config, StallCondition::MathIdle | StallCondition::SfpuIdle | StallCondition::PackerIdle>();
+        cfg::write<cfg::Access::TensixCfgUnit, cfg::DestAccessCfg::remap_addrs, cfg::Sec::S0, 1>();
+        cfg::write<cfg::Access::TensixCfgUnit, cfg::DestAccessCfg::swizzle_32b, cfg::Sec::S0, 1>();
+        copy_dest_remap_set = true;
+    }
 }
 
 // In-Dest transpose (32-bit Dest; see the file comment). Address modifier slots, as tt-llk's
@@ -482,7 +486,7 @@ inline __attribute__((always_inline)) void copy_configure()
         }
         if constexpr (P.untilize)
         {
-            set_hold_addr_mod(); // the one-row MOVA2Ds move no counter (copy_untilize_row)
+            copy_set_dest_remap();
         }
         reset_math_counters();
     }
@@ -547,14 +551,6 @@ inline __attribute__((always_inline)) void copy_through_src(std::uint32_t dest_r
     constexpr auto release_src_a = MathCounter {.src_a = Set(0), .dest = Set(0), .flip = Src::A};
     for (std::uint32_t tile = 0; tile < P.tiles; tile++)
     {
-        if constexpr (P.untilize)
-        {
-            // Tile t's rows interleave with the other tiles': its halves of row r are Dest rows 2 * Ct * r + 2t, + 1.
-            set_math_dest_row(dest_row + faces_per_face_row * tile);
-            copy_untilize_tile<P>(std::make_integer_sequence<std::uint32_t, faces_per_full_tile * max_face_rows> {});
-            set<release_src_a>();
-            continue;
-        }
         set_math_dest_tile<P>(dest_row, tile);
         if constexpr (P.tilize)
         {

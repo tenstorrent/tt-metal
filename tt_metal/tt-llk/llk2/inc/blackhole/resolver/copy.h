@@ -34,14 +34,10 @@
 // LLK 1.0's tilize_block (llk_unpack_tilize.h, the whole-tile Blackhole path) on the same data. Float16_b only
 // (pr_tilize, attn2), not transposed, not straight to Dest.
 //
-// Untilize (copy_modifiers::untilize, extension llk2.ext.untilize): src is one tile row, [1, Ct], in tiles. The
-// unpacker is a plain copy's; math writes each tile's datums to Dest in row-major order, one row (16 datums) per
-// MOVA2D: Dest row 2 * Ct * r + 2 * t + h gets row r of tile t, columns 16h..16h+15 (llk_lib/copy.h). The Dest tensor
-// then holds the block's 32 rows of Ct * 32 datums one after another, and a plain pack (its block form: Dest rows to
-// L1 linearly) writes the row-major block. LLK 1.0's untilize on Blackhole for a Float16_b block of 2..4 tiles
-// (fast_untilize: MOVA2D into a Dest order the packer reads strided) gives the same bits: both are moves of 16-bit
-// datums with the operand rule's Src zero flag (llk_lib/copy.h, copy_src_zero_flag). Float16_b with a 16-bit Dest
-// only, not transposed, not tilized.
+// Untilize (copy_modifiers::untilize, extension llk2.ext.untilize): the copy that feeds pack<.untilize>
+// (resolver/pack.h). src is one tile row, [1, Ct], in tiles; the tiles go to Dest as in a plain copy, with Dest remap
+// on and the operand rule's Src zero flag (LLK 1.0's Blackhole untilize; llk_lib/copy.h). Float16_b with a 16-bit
+// Dest, Ct of 1 to 8, not transposed, not tilized.
 //
 // Not ported: integer formats (through SrcA they need the integer datapath; to Dest only INT32 / UINT32 work),
 // broadcasts, tiles other than 32x32, a window of a wider tile grid as src.
@@ -85,9 +81,9 @@ constexpr bool copy_tilize_accepts(const Spec& src, const copy_modifiers& mods)
     return format && pitch && src.shape.sizes[TileY] == 1 && !mods.transpose;
 }
 
-/// Untilize: what copy takes (see the file comment): one tile row of at most copy_untilize_max_tiles tiles (Dest row
-/// 2 * Ct * 31 + 2 * Ct - 1 must fit a MOVA2D's 10-bit row field), Float16_b, a 16-bit Dest, no transpose or tilize.
-inline constexpr std::uint32_t copy_untilize_max_tiles = 16;
+/// Untilize: what copy takes (see the file comment): one tile row of at most copy_untilize_max_tiles tiles (what
+/// pack<.untilize> takes), Float16_b, a 16-bit Dest, no transpose or tilize.
+inline constexpr std::uint32_t copy_untilize_max_tiles = 8;
 
 constexpr bool copy_untilize_accepts(const Spec& src, const copy_modifiers& mods, const KernelSettings& settings)
 {

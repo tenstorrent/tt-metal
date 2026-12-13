@@ -13,6 +13,8 @@
 //                                                        // for both (the bit is written from the argument)
 //   With Toggle::Off or Toggle::On the argument may be left out; if given, it is ignored.
 //   out = pack<pack_modifiers{.sum_tiles = true}>(src, dst);                 // out = src's tiles added up; dst: one tile
+//   out = pack<pack_modifiers{.untilize = true}>(src, dst);  // src: one tile row from copy<.untilize>; dst: its pages
+//                                                            // row-major (resolver/pack.h, "Untilize")
 //   out = pack<pack_modifiers{.l1_acc = Toggle::On, .sum_tiles = true}>(src, dst);        // out = dst + src's tiles added up
 //   out = pack<pack_modifiers{.l1_acc = Toggle::Runtime, .sum_tiles = true}>(src, dst, accumulate);
 //                                                        // the same two, chosen by the argument
@@ -83,7 +85,8 @@ inline __attribute__((always_inline)) auto pack(const Tensor<Dst, RD>& src, cons
         "pack takes a Dest format of the kernel's Dest mode (Float32 or Int32 with a 32-bit Dest, else Float16_b, Float16 or UInt16) and an L1 format the "
         "packer can convert it to");
     static_assert(
-        ok.modifiers, "pack adds into L1 (l1_acc On or Runtime, or sum_tiles) only in Float32, Float16_b or Float16, and not into 1x32 tiles. Not ported: untilize");
+        ok.modifiers, "pack adds into L1 (l1_acc On or Runtime, or sum_tiles) only in Float32, Float16_b or Float16, and not into 1x32 tiles; untilize takes one Float16_b tile row of at most 8 tiles from a 16-bit Dest, without ReLU, "
+        "L1 accumulation, sum_tiles or a run-time size");
     static_assert(
         ok.runtime,
         "pack takes a run-time size as tile rows, or as the tile columns of one tile row: src's, as the op that wrote it returned it, and then also dst's "
