@@ -305,3 +305,32 @@ Exact next steps (the wake):
 - result.json of run 6975 is written: waiting, probe on t1763eposts.done or t1763chainb.rc.
 - Next steps for the wake, in order: the level verdict from job e (rule above), the note `ROWS card level:` and the reply
   on thread 2b9d3a9ed93d77b2; job d's rows; the luma fit and the look of the 8-forward clips; the o740 receipt.
+
+## Task #1763 state at 08:08 PST 12-13 (run 6984): card level verdict delivered, job d's reads running
+
+- Level verdict (order o759): **a setting of ours**, not the file's own level. The voice reference clip is passed
+  un-levelled, and the card's file follows its level about 1:1 (0.95 dB out per dB in). Job e (voice A's reference
+  -24.44 -> about -17.4 LUFS, peak -1.0 dBFS; same noise, 6 forwards, seeds 42/43/44):
+  man card -24.67/-24.09/-23.43 -> -17.43/-17.14/-17.40 LUFS (mean +6.74 dB of the 7), peaks -0.25/-0.71/-0.42 dBFS,
+  sA 0.808/0.816/0.759 -> 0.823/0.823/0.796; pier card -24.07/-22.11/-22.07 -> -16.82/-15.67/-15.95 (+6.60),
+  peaks 0.00/0.00/-0.12 dBFS (1 sample at full scale on s42 and s43), sA 0.844/0.809/0.804 -> 0.782/0.809/0.807
+  (s42 -0.062, the one miss of the within-0.05 clause; all over 0.68); man v1t -20.83/-18.42/-18.06 ->
+  -17.02/-15.26/-14.70 (+3.44), sA 0.685/0.535/0.620 -> 0.735/0.565/0.698. Seconds a clip 13.29-13.55 s.
+  Table: `$D/level/level-p7.md`; rows `$D/level/level-p7.out`.
+- Least-change fix: a loudness target on the uploaded voice clip at the serving project's input step, voice jobs
+  only; no tree change, no export change, v1t not touched. Target -20 LUFS on the reference (an estimate from the
+  slope, not run): card clips about -19.8 LUFS (man), -18.6 (pier), peaks about -2.7 dBFS (man), -2.7/-1.1/-0.5 (pier).
+  Measured clean point: voice B at its own -19.3 LUFS -> woman card -18.5 LUFS, peak -0.5 dBFS, none at full scale.
+  Export alternative: each clip to -20 LUFS, peaks at most -1.17 dBFS on the 9 clips where the card takes the voice,
+  no limiter needed; a flat +7.8 dB gain clips (pier +3.5 dBFS).
+- Delivered about 08:03 PST: own note `ROWS card level (final ...)` (text: tmp/rows-level.txt) and the reply
+  6f327587964928d8 on the serving project's thread 2b9d3a9ed93d77b2 (text: tmp/reply-level.txt). Progress on o759
+  recorded (its text says 08:14 PST by mistake; the send was about 08:03 PST).
+- No confirm job run for the -20 LUFS reference: named as a follow-up (one job, about 350 s on yyz2-d30u08).
+- Coordinator update of 08:00 PST: two passes for reference jobs are not built in this task, no code change.
+- LUFS of the 8-forward arm (`$D/level/level-c8.out`): man-card8 va -24.46/-23.73/-23.08 (mean -23.76; 6 forwards
+  -24.06), vb -13.06 mean; woman-card8 va -20.85 mean (6 forwards -20.95). The forward count does not move the level.
+- Job d (LCM at 8 and 12 forwards, card file) ended rc 0 at 08:02 PST after 506 s (531 s with the send; box-hours
+  recorded by send1760). Its reads (chain's d posts) run; marker t1763dposts.done in run dir 6975.
+- Next: step 3 above (simrows, `shadow1763.sh 8l man woman`, `shadow1763.sh 12l man`, lufs rows of the LCM arms), the
+  second `ROWS card settings:` note and reply, o740 receipt, result.json in run dir 6984.
