@@ -56,6 +56,10 @@ FLASH_BALANCED_CANVAS = (768, 1344)
 # The other served canvas whose 10 s first + last request packs to that rung, where it reads the table: warmup runs the
 # rung on it as well, so its first request finds those programs made.
 FLASH_TABLE_CANVAS = (672, 1536)
+# The floor rungs read with their floor on `FLASH_BALANCED_CANVAS` alone, gated as those pins are: 79872 has picture
+# rows at 1344x768 only, and 768x1344 repainted its background under the floor at 77824. Any other canvas keeps the
+# rung and reads the table without its floor.
+FLASH_FLOOR_ONE_CANVAS_RUNGS = {("t2va", 4, 8): (79872,)}
 TABLE_FLOOR_FLAG = "MINIMAX_H3_AGMM_TABLE_FLOOR"
 # The text rungs, by the same key, where SDPA_LOFI_FORWARDS_FLAG takes effect, on the canvas below (pixels, height by
 # width) and with FLASH_DEFAULT_FORWARDS forwards: the 10 s text clip at 1344x768, the one request it was rendered on.
@@ -312,13 +316,18 @@ class MiniMaxH3FlashPipeline(MiniMaxH3Pipeline):
             return frozenset()
         return frozenset(rung // self.sp_factor for rung in _own_rungs(self, FLASH_BALANCED_RUNGS))
 
+    def _one_canvas_rows(self) -> frozenset[int]:
+        """The rows per device read as measured on `FLASH_BALANCED_CANVAS` alone: those pins' and the floor's."""
+        floor = _own_rungs(self, FLASH_FLOOR_ONE_CANVAS_RUNGS)
+        return self._balanced_pin_rows() | {rung // self.sp_factor for rung in floor}
+
     def _balanced_pins_at(self, rung: int, canvas: tuple[int, int]) -> bool:
-        """Off only at a rung of `FLASH_BALANCED_RUNGS` on another canvas than the measured one, so a rung without
-        these pins keeps one trace for every canvas."""
-        return rung // self.sp_factor not in self._balanced_pin_rows() or self._pixels(canvas) == FLASH_BALANCED_CANVAS
+        """Off only at a rung of `_one_canvas_rows` on another canvas than the measured one, so any other rung keeps
+        one trace for every canvas."""
+        return rung // self.sp_factor not in self._one_canvas_rows() or self._pixels(canvas) == FLASH_BALANCED_CANVAS
 
     def _table_key_request(self, rung: int, request: dict) -> dict | None:
-        if rung // self.sp_factor not in self._balanced_pin_rows():
+        if rung // self.sp_factor not in self._one_canvas_rows():
             return None
         height, width = FLASH_TABLE_CANVAS
         return dict(request, height=height, width=width)
