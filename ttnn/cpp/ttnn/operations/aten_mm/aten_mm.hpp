@@ -33,6 +33,7 @@ Tensor aten_mm(
     const std::optional<Tensor>& bias = std::nullopt,
     const std::optional<tt::tt_metal::ComputeConfigDescriptor>& compute_kernel_config = std::nullopt,
     const std::optional<Tensor>& output_tensor = std::nullopt,
-    const std::optional<std::string>& activation = std::nullopt);
+    const std::optional<std::string>& activation = std::nullopt,
+    const std::optional<Tensor>& residual = std::nullopt);
 
 }  // namespace ttnn

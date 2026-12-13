@@ -15,7 +15,8 @@ Tensor aten_mm(
     const std::optional<Tensor>& bias,
     const std::optional<tt::tt_metal::ComputeConfigDescriptor>& compute_kernel_config,
     const std::optional<Tensor>& output_tensor,
-    const std::optional<std::string>& activation) {
+    const std::optional<std::string>& activation,
+    const std::optional<Tensor>& residual) {
     using operations::aten_mm::AtenMmActivation;
     using operations::aten_mm::AtenMmParams;
     AtenMmActivation act = AtenMmActivation::NONE;
@@ -54,8 +55,8 @@ Tensor aten_mm(
     };
     // The framework allocates the output before it validates: refuse here first, in the Python's order.
     operations::aten_mm::check_support(
-        params, {.a = a, .b = b, .bias = bias, .output = output_tensor}, config.fp32_dest_acc_en);
-    return ttnn::prim::aten_mm(a, b, bias, output_tensor, params);
+        params, {.a = a, .b = b, .bias = bias, .output = output_tensor, .residual = residual}, config.fp32_dest_acc_en);
+    return ttnn::prim::aten_mm(a, b, bias, output_tensor, params, residual);
 }
 
 }  // namespace ttnn

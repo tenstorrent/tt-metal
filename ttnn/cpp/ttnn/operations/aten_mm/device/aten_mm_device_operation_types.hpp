@@ -39,6 +39,9 @@ struct AtenMmInputs {
     // Preallocated output; must equal the spec the op would allocate. In place (sharing a's / b's / bias's
     // buffer) is refused.
     const std::optional<Tensor>& output;
+    // The epilogue's residual: a tensor of the output's shape, a's dtype (bfloat16), TILE, DRAM interleaved, added to
+    // the product (+ bias) before the activation; absent: none.
+    const std::optional<Tensor>& residual;
 };
 
 // The one way the support contract refuses (SUPPORTED: dtype, layout). EXCLUSIONS is empty in the Python, so there

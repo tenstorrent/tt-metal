@@ -37,16 +37,23 @@
 //                            the downcast copy is replaced by compute_kernel_lib::add_bias_bcast_rows (FPU: partial
 //                            via SrcA + bias row broadcast from SrcB -> DEST -> one pack), or, with the parked knob
 //                            BIAS_DOWNCAST_EXACT, by bias_downcast_exact (partial reloaded losslessly, SFPU fp32 add).
-//                            panel_rows_block: each sub-block's DEST is preloaded the same way (panel_rows_bias_chunk),
+//                            panel_rows_block: each sub-block's DEST is preloaded the same way (panel_rows_epi_chunk),
 //                            so its biased sum packs straight to the output dtype (no fp32 partial, no bias pass).
 //                            A split-K peer never adds it (its partial is not the block's sum).
+//
+//   residual (has_residual): an output-shaped bfloat16 tensor added to the fp32 sum (with the bias) before the
+//                            activation and the single rounding. The writer reads it in epilogue chunks (out_subblock_h
+//                            tile rows x up to epi_chunk_tiles / out_subblock_h columns, one ring slot each) in the
+//                            order compute consumes them: dest_resident_block and panel_rows_epi_chunk seed DEST with
+//                            the chunk (epi_seed_dest: residual, or residual + bias row in one FPU add) before the tile
+//                            products; the K-major stages add it in epi_downcast_block instead of the downcast copy.
 //
 //   panel_rows_block         (the 2D map's row-sliced panels, Refinement 7b; replaces the K-major stages above unless
 //                            dest_resident_block applies) both K-panels are resident and whole-K (one window), and the
 //                            A panel arrives in row slices (a_slice_unit_rows rows each). Per A slice, one
 //                            compute_kernel_lib::matmul_block call over its rows x bn with the whole K in DEST (fp32,
 //                            num_k_blocks = 1): packed straight to the output dtype (the single rounding); with a row
-//                            bias, the products accumulate onto DEST preloaded with it (panel_rows_bias_chunk, up to
+//                            bias, the products accumulate onto DEST preloaded with it (panel_rows_epi_chunk, up to
 //                            DEST_AUTO_LIMIT / out_subblock_h columns a sub-block; BGE-M3 / ViT-Base / Whisper's
 //                            biased single-window projections 2-6% faster than the former fp32 chunk and its
 //                            add_bias_bcast_rows pass). B is waited once and kept (WaitAndRetainOnLastBlock) for every
@@ -78,10 +85,13 @@
 //                            restores the matmul unpack/math/pack state after each window's transpose.
 //
 // Raw calls:
-//   * dest_resident_block's and panel_rows_bias_chunk's bias preload: unary_bcast_init / unary_bcast<ROW> /
-//     unary_bcast_uninit into the DEST the matmul then accumulates into. The kernel_lib UnaryBcast chain element owns
-//     its own acquire / pack, so it cannot seed that DEST.
-//   * panel_rows_bias_chunk: matmul_block_init / matmul_block / tile_regs_* / pack_subblock_row_strided per sub-block:
+//   * epi_seed_dest (dest_resident_block's and panel_rows_epi_chunk's bias / residual preload): unary_bcast<ROW>,
+//     copy_tile or add_tiles_bcast_rows into the DEST the matmul then accumulates into. The kernel_lib chain elements
+//     own their own acquire / pack, so they cannot seed that DEST.
+//   * epi_downcast_block: add_tiles / add_tiles_bcast_rows / add_reuse_dest_tiles + pack_subblock_row_strided per
+//     chunk. add_bias_bcast_rows inits its add once per call, so its PostBiasFn cannot run another unpack (the
+//     residual) between sub-blocks; the eltwise chain has no strided row-group pack.
+//   * panel_rows_epi_chunk: matmul_block_init / matmul_block / tile_regs_* / pack_subblock_row_strided per sub-block:
 //     compute_kernel_lib::matmul_block has no hook between a sub-block's DEST acquire and its first tile products
 //     (PreKBlockFn runs once per K block before the sub-block loop, PostComputeFn after the products). Gap: a
 //     per-sub-block pre-compute hook (DEST acquired, before the products; the helper re-inits the matmul after it).
@@ -114,6 +124,7 @@
 #include "api/compute/pack.h"
 #include "api/compute/reconfig_data_format.h"
 #include "api/compute/bcast.h"
+#include "api/compute/eltwise_binary.h"
 #include "api/compute/tile_move_copy.h"
 #include "api/compute/sfpu_binary_bcast.h"
 #include "api/dataflow/circular_buffer.h"
@@ -123,6 +134,7 @@
 #include "ttnn/cpp/ttnn/kernel_lib/sfpu_activation_helpers.hpp"
 #include "aten_mm_split_k.hpp"
 #include "aten_mm_args.hpp"
+#include "aten_mm_sfpu.hpp"
 #include "ttnn/cpp/ttnn/kernel_lib/perf_instrumentation.hpp"
 
 namespace ckl = compute_kernel_lib;
@@ -143,21 +155,41 @@ struct LastKChunkInnerDim {
 };
 
 // The output's activation (compute_ct::ACTIVATION): the SFPU ones run on the packer thread right before each final
-// output pack (compute_kernel_lib::apply_activation_from_pack, in place of tile_regs_wait), so they overlap the math
-// thread's next sub-block; relu is the packer's own (no SFPU). Never on an fp32 partial.
+// output pack (compute_kernel_lib::apply_activation_from_pack, in place of tile_regs_wait); relu is the packer's own
+// (no SFPU). Never on an fp32 partial. The output is bfloat16, so the gelu forms are the LLK's bfloat16-result bodies
+// (within 1 bfloat16 ULP of torch: gelu's piecewise CDF instead of its float32 16/16 rational erf, gelu tanh's fast
+// form): the pack-thread SFPU does not overlap the matmul, so its instruction count is the epilogue's cost.
 template <uint32_t activation>
 using OutActivation = std::conditional_t<
     activation == 1,
-    ckl::ActivationOp<KernelActivation::GELU, 0>,
+    ckl::GeluActivation</*Fast=*/0, /*Bf16Result=*/1>,
     std::conditional_t<
         activation == 2,
-        ckl::ActivationOp<KernelActivation::GELU_TANH, 0>,
+        ckl::ActivationOp<KernelActivation::GELU_TANH, /*fast=*/1>,
         std::conditional_t<activation == 3, ckl::SiluActivation, ckl::NoneActivation>>>;
+
+// gelu (activation 1): aten_unary's bfloat16 body (aten_mm_sfpu.hpp), about half the SFPU cost of the LLK's bfloat16
+// body (ViT-Base fc1 (1970, 768) @ (768, 3072) with gelu 148.7 -> 120.4 us, the product alone 88.1; the float32 body
+// 168.1), on every pack of this kernel: the kernel_lib helpers that would pack a gelu output (matmul_block, the bias
+// downcast) are routed around (panel_rows_epi_chunk, epi_downcast_block), as they reach only the LLK's bodies.
+constexpr bool GELU_OWN_BODY = true;
+
+template <uint32_t activation>
+ALWI void out_activation_init() {
+    using Act = OutActivation<activation>;
+    if constexpr (activation == 1 && GELU_OWN_BODY) {
+        aten_mm::gelu_bf16_init_pack();
+    } else {
+        ckl::ActivationInitHelper<Act::activation, Act::param0, Act::param1>::init();
+    }
+}
 
 template <uint32_t activation>
 ALWI void out_activation_wait(uint32_t num_tiles) {
     using Act = OutActivation<activation>;
-    if constexpr (Act::activation != KernelActivation::NONE) {
+    if constexpr (activation == 1 && GELU_OWN_BODY) {
+        aten_mm::gelu_bf16_from_pack(num_tiles);
+    } else if constexpr (Act::activation != KernelActivation::NONE) {
         ckl::apply_activation_from_pack<Act::activation, Act::param0, Act::param1, Act::param2>(num_tiles);
     } else {
         tile_regs_wait();
@@ -238,6 +270,131 @@ struct ReleaseAStoredWindow {
     ALWI void operator()(uint32_t, uint32_t, bool) const { cb_pop_front(cb_a_stored, window_tiles); }
 };
 
+// epi_seed_dest: the epilogue's DEST seed for one chunk of h x w output tiles (DEST tile r * w + c), before the
+// matmul's tile products accumulate onto it: the row-broadcast bias (bias columns c0 + c: FPU datacopy B2D, row
+// broadcast), the residual chunk (the writer's ring slot, tile r * w + c: FPU datacopy A2D), or their sum (one FPU add:
+// the residual in SrcA, the bias row broadcast from SrcB). The bias and the residual are bfloat16, exact in SrcA / SrcB
+// and in fp32 DEST, so the output still rounds once. The residual slot is popped once its tiles are in DEST.
+// `cb_srcb_prev`: the CB SrcB was last configured for (the bias-only seed reconfigures from it).
+template <
+    bool has_bias,
+    uint32_t cb_bias,
+    bool has_residual,
+    uint32_t cb_residual,
+    uint32_t epi_chunk_tiles,
+    uint32_t cb_srcb_prev>
+ALWI void epi_seed_dest(uint32_t h, uint32_t w, uint32_t c0) {
+    if constexpr (has_residual) {
+        cb_wait_front(cb_residual, epi_chunk_tiles);
+        if constexpr (has_bias) {
+            reconfig_data_format(cb_residual, cb_bias);
+            add_bcast_rows_init(cb_residual, cb_bias);
+            for (uint32_t r = 0; r < h; ++r) {
+                for (uint32_t c = 0; c < w; ++c) {
+                    add_tiles_bcast_rows(cb_residual, cb_bias, (r * w) + c, c0 + c, (r * w) + c);
+                }
+            }
+        } else {
+            reconfig_data_format_srca(cb_residual);
+            copy_init(cb_residual);
+            for (uint32_t i = 0; i < h * w; ++i) {
+                copy_tile(cb_residual, i, i);
+            }
+        }
+        cb_pop_front(cb_residual, epi_chunk_tiles);
+    } else if constexpr (has_bias) {
+        reconfig_data_format_srcb(cb_srcb_prev, cb_bias);
+        unary_bcast_init<BroadcastType::ROW>(cb_bias);
+        for (uint32_t r = 0; r < h; ++r) {
+            for (uint32_t c = 0; c < w; ++c) {
+                unary_bcast<BroadcastType::ROW>(cb_bias, c0 + c, (r * w) + c);
+            }
+        }
+        unary_bcast_uninit<BroadcastType::ROW>(cb_bias);
+    }
+}
+
+// epi_downcast_block (K-major stages with a residual, or with a bias and this kernel's own gelu body): the block's fp32
+// partial (cb_partial, TileRowMajor) plus the residual and / or the row bias, packed once to the output dtype after the
+// activation. Epilogue chunks in the writer's order: per tile row group of h = out_subblock_h rows, the bn columns in
+// balanced groups of at most epi_chunk_tiles / h (the residual ring's slots). Per chunk, one FPU add into DEST:
+// partial (SrcA) + residual (SrcB), or partial (SrcA) + bias row (SrcB, row broadcast), then with both + residual (DEST
+// reused as SrcA). The partial passes the 19-bit SrcA like add_bias_bcast_rows' (the bias downcast's precision). The
+// output row group is reserved / pushed whole and each chunk packed at its row-major slots.
+template <
+    uint32_t bm,
+    uint32_t bn,
+    uint32_t h,
+    uint32_t epi_chunk_tiles,
+    uint32_t cb_partial,
+    bool has_residual,
+    uint32_t cb_residual,
+    bool has_bias,
+    uint32_t cb_bias,
+    uint32_t cb_out,
+    uint32_t activation>
+ALWI void epi_downcast_block() {
+    static_assert(has_residual || has_bias, "aten_mm: the epilogue downcast adds a residual or a bias");
+    constexpr uint32_t w_max = epi_chunk_tiles / h;
+    static_assert(w_max >= 1, "aten_mm: an epilogue chunk row fits DEST");
+    constexpr uint32_t groups = (bn + w_max - 1) / w_max;
+    constexpr uint32_t row_group_tiles = h * bn;
+    cb_wait_front(cb_partial, bm * bn);  // compute -> compute: the block was pushed in one go
+    pack_reconfig_data_format(cb_out);
+    if constexpr (!has_bias) {
+        reconfig_data_format(cb_partial, cb_residual);
+        add_init(cb_partial, cb_residual);
+    }
+    if constexpr (has_bias && !has_residual) {
+        reconfig_data_format(cb_partial, cb_bias);
+        add_bcast_rows_init(cb_partial, cb_bias);
+    }
+    for (uint32_t rg = 0; rg < bm / h; ++rg) {
+        cb_reserve_back(cb_out, row_group_tiles);
+        for (uint32_t g = 0; g < groups; ++g) {
+            const uint32_t c0 = g * bn / groups;
+            const uint32_t w = ((g + 1) * bn / groups) - c0;
+            if constexpr (has_residual) {
+                cb_wait_front(cb_residual, epi_chunk_tiles);
+            }
+            tile_regs_acquire();
+            if constexpr (has_bias) {
+                if constexpr (has_residual) {
+                    reconfig_data_format(cb_partial, cb_bias);
+                    add_bcast_rows_init(cb_partial, cb_bias);
+                }
+                for (uint32_t r = 0; r < h; ++r) {
+                    for (uint32_t c = 0; c < w; ++c) {
+                        add_tiles_bcast_rows(cb_partial, cb_bias, ((rg * h + r) * bn) + c0 + c, c0 + c, (r * w) + c);
+                    }
+                }
+                if constexpr (has_residual) {
+                    reconfig_data_format_srcb(cb_bias, cb_residual);
+                    add_reuse_dest_init<EltwiseBinaryReuseDestType::DEST_TO_SRCA>(cb_residual);
+                    for (uint32_t i = 0; i < h * w; ++i) {
+                        add_reuse_dest_tiles<EltwiseBinaryReuseDestType::DEST_TO_SRCA>(cb_residual, i, i);
+                    }
+                }
+            } else {
+                for (uint32_t r = 0; r < h; ++r) {
+                    for (uint32_t c = 0; c < w; ++c) {
+                        add_tiles(cb_partial, cb_residual, ((rg * h + r) * bn) + c0 + c, (r * w) + c, (r * w) + c);
+                    }
+                }
+            }
+            tile_regs_commit();
+            out_activation_wait<activation>(h * w);
+            ckl::pack_subblock_row_strided(0, cb_out, c0, bn, h, w);
+            tile_regs_release();
+            if constexpr (has_residual) {
+                cb_pop_front(cb_residual, epi_chunk_tiles);
+            }
+        }
+        cb_push_back(cb_out, row_group_tiles);
+    }
+    cb_pop_front(cb_partial, bm * bn);
+}
+
 // dest_resident_block: see the header. DEST holds the block row-major (r * bn + c), the TileRowMajor output order.
 // Precision: the whole K range accumulates in fp32 DEST (FPU adds) instead of per-window DEST sums packer-added into an
 // fp32 L1 partial; rounded once to the output dtype as before (not bit-identical on multi-window blocks).
@@ -256,7 +413,10 @@ template <
     uint32_t cb_out,
     bool has_bias,
     uint32_t cb_bias,
-    uint32_t activation>
+    uint32_t activation,
+    bool has_residual,
+    uint32_t cb_residual,
+    uint32_t epi_chunk_tiles>
 ALWI void dest_resident_block(uint32_t num_k_chunks, uint32_t last_k_chunk_tiles) {
     constexpr uint32_t a_window_tiles = bm * k_chunk_tiles;
     constexpr uint32_t b_window_tiles = k_chunk_tiles * bn;
@@ -264,15 +424,9 @@ ALWI void dest_resident_block(uint32_t num_k_chunks, uint32_t last_k_chunk_tiles
     tile_regs_acquire();
     if constexpr (has_bias) {
         cb_wait_front(cb_bias, bn);
-        reconfig_data_format_srcb(cb_a, cb_bias);
-        unary_bcast_init<BroadcastType::ROW>(cb_bias);
-        for (uint32_t r = 0; r < bm; ++r) {
-            for (uint32_t c = 0; c < bn; ++c) {
-                unary_bcast<BroadcastType::ROW>(cb_bias, c, r * bn + c);
-            }
-        }
-        unary_bcast_uninit<BroadcastType::ROW>(cb_bias);
     }
+    // The block is one epilogue chunk (bm = out_subblock_h rows, bn columns): DEST seeded with its bias / residual.
+    epi_seed_dest<has_bias, cb_bias, has_residual, cb_residual, epi_chunk_tiles, cb_a>(bm, bn, 0);
     reconfig_data_format(cb_b, cb_a);  // matmul: SrcA <- in1 (B), SrcB <- in0 (A)
     pack_reconfig_data_format(cb_out);
     PACK((llk_pack_reconfig_l1_acc(0)));
@@ -350,13 +504,13 @@ ALWI void bias_downcast_exact(uint32_t rows) {
     cb_pop_front(cb_partial, rows * bn);
 }
 
-// panel_rows_bias_chunk: one A row slice (chunk_subblocks sub-block rows x the whole K) of panel_rows_block with a row
-// bias. Per sub-block, DEST is seeded with the row-broadcast bias (dest_resident_block's preload: exact bf16 bias in
-// fp32 DEST) before the whole K's tile products accumulate onto it, and the biased sum is packed once, straight to the
-// output dtype at its row-major slots: no fp32 partial, no add_bias_bcast_rows pass. A sub-block is out_subblock_h
-// rows by up to DEST_AUTO_LIMIT / out_subblock_h columns, bn split evenly (ragged widths: each preload is followed by
-// the matmul init anyway, which takes the sub-block's width). The B panel stays waited (the caller pops it after the
-// block); the A slice is popped at the end.
+// panel_rows_epi_chunk: one A row slice (chunk_subblocks sub-block rows x the whole K) of panel_rows_block with a row
+// bias and / or a residual. Per sub-block, DEST is seeded with them (epi_seed_dest: exact bf16 values in fp32 DEST)
+// before the whole K's tile products accumulate onto it, and the sum is packed once, straight to the output dtype at
+// its row-major slots: no fp32 partial, no add_bias_bcast_rows pass. A sub-block is out_subblock_h rows by up to
+// epi_chunk_tiles (= DEST_AUTO_LIMIT) / out_subblock_h columns, bn split evenly (ragged widths: each preload is
+// followed by the matmul init anyway, which takes the sub-block's width): the residual's epilogue chunk. The B panel
+// stays waited (the caller pops it after the block); the A slice is popped at the end.
 template <
     uint32_t bn,
     uint32_t out_subblock_h,
@@ -364,12 +518,16 @@ template <
     bool transpose_b,
     uint32_t cb_a,
     uint32_t cb_b,
+    bool has_bias,
     uint32_t cb_bias,
     uint32_t cb_out,
-    uint32_t activation>
-ALWI void panel_rows_bias_chunk(uint32_t chunk_subblocks) {
+    uint32_t activation,
+    bool has_residual,
+    uint32_t cb_residual,
+    uint32_t epi_chunk_tiles>
+ALWI void panel_rows_epi_chunk(uint32_t chunk_subblocks) {
     constexpr uint32_t h = out_subblock_h;
-    constexpr uint32_t w_max = ckl::DEST_AUTO_LIMIT / h;
+    constexpr uint32_t w_max = epi_chunk_tiles / h;
     static_assert(w_max >= 1, "aten_mm: a sub-block row fits DEST");
     constexpr uint32_t groups = (bn + w_max - 1) / w_max;
     constexpr uint32_t row_group_tiles = h * bn;
@@ -385,14 +543,7 @@ ALWI void panel_rows_bias_chunk(uint32_t chunk_subblocks) {
             const uint32_t c0 = g * bn / groups;
             const uint32_t w = ((g + 1) * bn / groups) - c0;
             tile_regs_acquire();
-            reconfig_data_format_srcb(cb_a, cb_bias);
-            unary_bcast_init<BroadcastType::ROW>(cb_bias);
-            for (uint32_t r = 0; r < h; ++r) {
-                for (uint32_t c = 0; c < w; ++c) {
-                    unary_bcast<BroadcastType::ROW>(cb_bias, c0 + c, (r * w) + c);
-                }
-            }
-            unary_bcast_uninit<BroadcastType::ROW>(cb_bias);
+            epi_seed_dest<has_bias, cb_bias, has_residual, cb_residual, epi_chunk_tiles, cb_a>(h, w, c0);
             reconfig_data_format(cb_b, cb_a);  // matmul: SrcA <- in1 (B), SrcB <- in0 (A)
             ckernel::matmul_block_init(cb_a, cb_b, transpose_b, w, h, k_chunk_tiles);
             uint32_t in0_index = s * in0_subblock_tiles;
@@ -452,6 +603,14 @@ void kernel_main() {
     constexpr uint32_t activation = get_compile_time_arg_val(22);
     using Act = OutActivation<activation>;
     static_assert(activation == 0 || !bias_exact, "aten_mm: the parked exact bias downcast takes no activation");
+    // The epilogue's residual (an output-shaped bfloat16 tensor): the writer pushes its tiles in epilogue chunks of
+    // out_subblock_h rows x up to epi_chunk_tiles / out_subblock_h columns, one ring slot of epi_chunk_tiles pages
+    // each; added to the product (and the bias) in fp32 before the activation and the single rounding.
+    constexpr bool has_residual = get_compile_time_arg_val(aten_mm_args::compute_ct::HAS_RESIDUAL) != 0;
+    constexpr uint32_t cb_residual = get_compile_time_arg_val(aten_mm_args::compute_ct::CB_RESIDUAL);
+    constexpr uint32_t epi_chunk_tiles = get_compile_time_arg_val(aten_mm_args::compute_ct::EPI_CHUNK_TILES);
+    static_assert(epi_chunk_tiles == ckl::DEST_AUTO_LIMIT, "aten_mm: the host's epilogue chunk is DEST's capacity");
+    static_assert(!has_residual || !bias_exact, "aten_mm: the parked exact bias downcast takes no residual");
 
     constexpr uint32_t bm = in0_num_subblocks * out_subblock_h;
     constexpr uint32_t bn = in1_num_subblocks * out_subblock_w;
@@ -476,7 +635,7 @@ void kernel_main() {
     // Matmul maps in0 -> SrcB and in1 -> SrcA: boot once with SrcOrder::Reverse.
     compute_kernel_hw_startup<SrcOrder::Reverse>(cb_a_chunk, cb_b_chunk, cb_partial_acc);
     // The SFPU activation's packer-thread state, once: nothing else in this kernel runs the SFPU.
-    ckl::ActivationInitHelper<Act::activation, Act::param0, Act::param1>::init();
+    out_activation_init<activation>();
 
     // ---- transpose_a_slice (A multicast injector, bfloat16 transpose_a): every panel slice transposed in place before
     // its multicast; the matmul below then reads logical tiles, like every receiver ----
@@ -566,18 +725,23 @@ void kernel_main() {
             const uint32_t chunk_subblocks = (u1 - u0) * a_slice_unit_rows / out_subblock_h;
             const auto chunk_shape = ckl::MatmulBlockShape::of(
                 chunk_subblocks, in1_num_subblocks, out_subblock_h, out_subblock_w, k_chunk_tiles, 1);
-            if constexpr (has_bias) {
-                // The bias seeds each sub-block's DEST: no fp32 partial, no separate bias pass.
-                panel_rows_bias_chunk<
+            if constexpr (has_bias || has_residual || (activation == 1 && GELU_OWN_BODY)) {
+                // The bias / residual seed each sub-block's DEST: no fp32 partial, no separate epilogue pass (gelu
+                // without them too: the matmul_block helper's pack would take the LLK's gelu body).
+                panel_rows_epi_chunk<
                     bn,
                     out_subblock_h,
                     k_chunk_tiles,
                     transpose_b,
                     cb_a_chunk,
                     cb_b_chunk,
+                    has_bias,
                     cb_bias,
                     cb_out_block,
-                    activation>(chunk_subblocks);
+                    activation,
+                    has_residual,
+                    cb_residual,
+                    epi_chunk_tiles>(chunk_subblocks);
             } else {
                 ckl::matmul_block<
                     transpose_b,
@@ -635,7 +799,10 @@ void kernel_main() {
                 cb_out_block,
                 has_bias,
                 cb_bias,
-                activation>(num_k_chunks, last_k_chunk_tiles);
+                activation,
+                has_residual,
+                cb_residual,
+                epi_chunk_tiles>(num_k_chunks, last_k_chunk_tiles);
             continue;
         }
         // ---- matmul_accumulate_block: whole K range, fp32 partial resident in cb_partial_acc ----
@@ -710,6 +877,32 @@ void kernel_main() {
 
         // ---- downcast_block: fp32 partial -> output dtype (the single rounding) ----
         MaybeDeviceZoneScope("compute_downcast");
+        if constexpr (has_residual || (has_bias && activation == 1 && GELU_OWN_BODY)) {
+            // epi_downcast_block: the residual and / or the row bias join the fp32 sum here, chunk by chunk (a bias
+            // with gelu too: add_bias_bcast_rows' pack would take the LLK's gelu body).
+            [[maybe_unused]] CircularBuffer bias_buf(cb_bias);
+            if constexpr (has_bias) {
+                bias_buf.wait_front(bn);
+            }
+            out_relu<activation>(true);
+            epi_downcast_block<
+                bm,
+                bn,
+                out_subblock_h,
+                epi_chunk_tiles,
+                cb_partial_acc,
+                has_residual,
+                cb_residual,
+                has_bias,
+                cb_bias,
+                cb_out_block,
+                activation>();
+            out_relu<activation>(false);
+            if constexpr (has_bias) {
+                bias_buf.pop_front(bn);
+            }
+            continue;
+        }
         if constexpr (has_bias) {
             // bias_downcast_block: the row bias joins the fp32 sum here, once per block (on the split-K root after the
             // combine), before the single rounding to the output dtype.

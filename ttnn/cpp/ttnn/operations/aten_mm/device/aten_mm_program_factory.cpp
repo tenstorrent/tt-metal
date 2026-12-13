@@ -153,6 +153,10 @@ ProgramDescriptor AtenMmProgramFactory::create_descriptor(
     const planner::Plan& plan = planner::solve_plan(in);
     auto* device = t.a.device();
     const bool has_bias = t.bias.has_value();
+    const bool has_residual = t.residual.has_value();
+    // The epilogue's chunk: out_subblock_h tile rows by up to EPI_CHUNK_TILES / out_subblock_h columns (DEST's fp32
+    // capacity: half-sync 4 tiles, full-sync 8); the residual CB is a ring of cb::RESIDUAL_SLOTS chunk slots.
+    const uint32_t epi_chunk_tiles = plan.dest_tiles;
     const bool fp32_regime = plan.regime == planner::Regime::Fp32SfpuRank1;
     const uint32_t tile_h = tt::constants::TILE_HEIGHT;
     const uint32_t bm = plan.bm;
@@ -275,9 +279,9 @@ ProgramDescriptor AtenMmProgramFactory::create_descriptor(
     // Trimmed A (decode): only on this reader's own 1D A reads or the 1D A ring's (no resident A multicast, no 2D map).
     const bool a_trim = !fp32_regime && !a_mcast && !is_2d && planner::a_trim_rows(in) != 0;
     // Pipelined 1D window stream (the reader's stream_windows_pipelined): this reader's own A and B, K tile-aligned (a
-    // row bias read per block); up to pipe_depth windows on the wire ahead of compute, in rings of pipe_depth + 1 windows (A and B) that
-    // take no more L1 than the one-window-in-flight loop's 2 A + 3 B windows, or 512 KB. A window's reads share one
-    // transaction id, whose counter holds at most NOC_MAX_TRANSACTION_ID_COUNT (255) reads.
+    // row bias read per block); up to pipe_depth windows on the wire ahead of compute, in rings of pipe_depth + 1
+    // windows (A and B) that take no more L1 than the one-window-in-flight loop's 2 A + 3 B windows, or 512 KB. A
+    // window's reads share one transaction id, whose counter holds at most NOC_MAX_TRANSACTION_ID_COUNT (255) reads.
     uint32_t pipe_depth = 0;
     uint32_t b_chunk_tiles = plan.b_chunk_tiles;
     if (!fp32_regime && !is_2d && plan.a_stream_depth == 0 && plan.b_stream_depth == 0 && !a_mcast &&
@@ -359,6 +363,10 @@ ProgramDescriptor AtenMmProgramFactory::create_descriptor(
     }
     if (has_bias) {
         desc.cbs.push_back(pf_cb(cb::BIAS, t.bias->dtype(), in.bias_page_bytes, plan.bias_depth * bn, all_cores));
+    }
+    if (has_residual) {
+        desc.cbs.push_back(
+            pf_cb(cb::RESIDUAL, t.residual->dtype(), in.tile_out, cb::RESIDUAL_SLOTS * epi_chunk_tiles, all_cores));
     }
     if (num_a_read_slices != 0) {
         desc.cbs.push_back(
@@ -472,11 +480,17 @@ ProgramDescriptor AtenMmProgramFactory::create_descriptor(
         tail[writer_tail_ct::B_STREAM_DEPTH] = plan.kstream_b_on_writer ? plan.b_stream_depth : 0u;
         tail[writer_tail_ct::CB_B_CHUNK] = cb::B_CHUNK;
         tail[writer_tail_ct::TRANSPOSE_B] = attrs.transpose_b ? 1u : 0u;
+        tail[writer_tail_ct::HAS_RESIDUAL] = has_residual ? 1u : 0u;
+        tail[writer_tail_ct::CB_RESIDUAL] = cb::RESIDUAL;
+        tail[writer_tail_ct::RES_RG_ROWS] = plan.out_subblock_h;
+        tail[writer_tail_ct::EPI_CHUNK_TILES] = epi_chunk_tiles;
         ct.insert(ct.end(), tail.begin(), tail.end());
         TensorAccessorArgs(*t.b.buffer()).append_to(ct);
+        TensorAccessorArgs(has_residual ? *t.residual->buffer() : *output.buffer()).append_to(ct);
         writer.compile_time_args = std::move(ct);
     }
-    writer.emplace_common_runtime_args({output.buffer(), t.a.buffer(), t.b.buffer()});
+    writer.emplace_common_runtime_args(
+        {output.buffer(), t.a.buffer(), t.b.buffer(), has_residual ? t.residual->buffer() : output.buffer()});
     TT_FATAL(
         reader.common_runtime_args.size() == reader_common::COUNT &&
             writer.common_runtime_args.size() == writer_common::COUNT,
@@ -540,6 +554,9 @@ ProgramDescriptor AtenMmProgramFactory::create_descriptor(
         ct[compute_ct::A_SLICE_UNIT_ROWS] = plan.a_slice_unit_rows;
         ct[compute_ct::A_STREAM_SLICE_ROWS] = plan.a_stream_slice_rows;
         ct[compute_ct::ACTIVATION] = static_cast<uint32_t>(attrs.activation);
+        ct[compute_ct::HAS_RESIDUAL] = has_residual ? 1u : 0u;
+        ct[compute_ct::CB_RESIDUAL] = cb::RESIDUAL;
+        ct[compute_ct::EPI_CHUNK_TILES] = epi_chunk_tiles;
         compute.compile_time_args = std::move(ct);
     }
     {
@@ -551,8 +568,8 @@ ProgramDescriptor AtenMmProgramFactory::create_descriptor(
         };
         config.unpack_to_dest_mode.assign(NUM_CIRCULAR_BUFFERS, UnpackToDestMode::Default);
         config.unpack_to_dest_mode[fp32_regime ? cb::B_CHUNK : cb::PARTIAL_ACC] = UnpackToDestMode::UnpackToDestFp32;
-        if (has_bias && !fp32_regime) {
-            // The FPU bias add reads the partial through SrcA: no unpack-to-dest on it.
+        if ((has_bias || has_residual) && !fp32_regime) {
+            // The FPU bias / residual add reads the partial through SrcA: no unpack-to-dest on it.
             config.unpack_to_dest_mode[cb::PARTIAL_ACC] = UnpackToDestMode::Default;
         }
         if (has_bias && fp32_regime) {
@@ -688,7 +705,9 @@ ProgramDescriptor AtenMmProgramFactory::create_descriptor(
         }
         const uint32_t b_stream_tiles =
             (plan.stream_k ? num_units_this_core : (k_tile_end - k_tile_begin) * num_blocks_this_core) * bn;
-        const bool b_noc1_share = !b_mcast && (b_stream_tiles >= planner::B_NOC1_MIN_TILES || plan.num_row_slabs > 1);
+        // (not with a residual: the writer reads its tiles on NoC1, whose read command buffer one RISC may use)
+        const bool b_noc1_share =
+            !b_mcast && !has_residual && (b_stream_tiles >= planner::B_NOC1_MIN_TILES || plan.num_row_slabs > 1);
 
         ArgList r(reader_rt::COUNT, 0u);
         r[reader_rt::BLOCK_START] = block_start;
@@ -807,6 +826,8 @@ void AtenMmProgramFactory::override_runtime_arguments(
     writer_common_args[writer_common::OUT_ADDR] = output.buffer()->address();
     writer_common_args[writer_common::A_ADDR] = a_addr;
     writer_common_args[writer_common::B_ADDR] = t.b.buffer()->address();
+    writer_common_args[writer_common::RESIDUAL_ADDR] =
+        t.residual.has_value() ? t.residual->buffer()->address() : output.buffer()->address();
 }
 
 }  // namespace ttnn::operations::aten_mm

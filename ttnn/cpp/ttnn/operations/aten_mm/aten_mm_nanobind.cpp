@@ -60,6 +60,8 @@ void bind_aten_mm_operation(nb::module_& mod) {
             activation (str, optional): the output's activation, applied to the product (+ bias) before its single
                 rounding: "gelu" (torch's erf form), "gelu_tanh" (approximate='tanh'), "silu", "relu"; None or
                 "none": no activation. bfloat16 only.
+            residual (ttnn.Tensor, optional): a tensor of the output's shape (a's dtype, TILE, DRAM interleaved)
+                added to the product (+ bias) before the activation (the epilogue). bfloat16 only.
 
         Returns:
             ttnn.Tensor: the product.
@@ -79,7 +81,8 @@ void bind_aten_mm_operation(nb::module_& mod) {
         nb::arg("bias") = nb::none(),
         nb::arg("compute_kernel_config") = nb::none(),
         nb::arg("output_tensor") = nb::none(),
-        nb::arg("activation") = nb::none());
+        nb::arg("activation") = nb::none(),
+        nb::arg("residual") = nb::none());
 }
 
 }  // namespace ttnn::operations::aten_mm

@@ -91,6 +91,10 @@ EXCLUSIONS = []
 # eval/golden_tests/aten_mm/test_epilogue.py.
 ACTIVATIONS = (None, "none", "gelu", "gelu_tanh", "silu", "relu")
 
+# The epilogue's residual (outside the registry axes, reached only through the backend's fusions, like ACTIVATIONS): a
+# tensor of the output's shape, A's dtype and layout, DRAM interleaved, added to the product (+ bias) in float32 before
+# the activation and the single rounding. bfloat16 A only. Golden tests: eval/golden_tests/aten_mm/test_epilogue.py.
+
 # A block-float B against a bfloat16 A (outside the registry axes, which describe A): a weight held in bfloat8_b /
 # bfloat4_b, as tt-metal's models hold their weights, read as it is (the matrix unit unpacks its blocks). B as matmul
 # reads it (transpose_b=False) with K a multiple of 32; the output is A's dtype. Golden tests:
@@ -180,6 +184,34 @@ def _check_contract(a, b, transpose_a, transpose_b, compute_kernel_config, bias=
     _check_bias(bias, a, n)
 
 
+def _output_shape(a, b, transpose_a, transpose_b):
+    """torch.broadcast_shapes(A_lead, B_lead) + (M, N), as the C++ compute_output_specs."""
+    a_shape, b_shape = logical_shapes(a.shape, b.shape, transpose_a, transpose_b)
+    a_lead, b_lead = list(a_shape[:-2]), list(b_shape[:-2])
+    rank = max(len(a_lead), len(b_lead))
+    a_lead = [1] * (rank - len(a_lead)) + a_lead
+    b_lead = [1] * (rank - len(b_lead)) + b_lead
+    return tuple(max(x, y) for x, y in zip(a_lead, b_lead)) + (a_shape[-2], b_shape[-1])
+
+
+def _check_residual(residual, a, b, transpose_a, transpose_b):
+    """residual: None, or a device tensor of the output's shape, A's dtype and layout, DRAM interleaved."""
+    if residual is None:
+        return
+    if not isinstance(residual, ttnn.Tensor):
+        raise ValueError("aten_mm: residual must be a ttnn.Tensor or None")
+    if residual.dtype != a.dtype or residual.layout != a.layout:
+        raise ValueError(f"aten_mm: residual must have A's dtype and layout, got {residual.dtype} / {residual.layout}")
+    if not ttnn.is_tensor_storage_on_device(residual):
+        raise ValueError("aten_mm: residual must be on device")
+    mc = residual.memory_config()
+    if mc.buffer_type != ttnn.BufferType.DRAM or mc.memory_layout != ttnn.TensorMemoryLayout.INTERLEAVED:
+        raise ValueError(f"aten_mm: residual must be DRAM interleaved, got {mc}")
+    expected = _output_shape(a, b, transpose_a, transpose_b)
+    if tuple(residual.shape) != expected:
+        raise ValueError(f"aten_mm: residual must have the output's shape {list(expected)}, got {list(residual.shape)}")
+
+
 def _axes(a, b, transpose_a, transpose_b, bias=None):
     axes = {
         "dtype": a.dtype,
@@ -194,11 +226,22 @@ def _axes(a, b, transpose_a, transpose_b, bias=None):
     return axes
 
 
-def validate(a, b, *, transpose_a=False, transpose_b=False, bias=None, compute_kernel_config=None, activation=None):
+def validate(
+    a,
+    b,
+    *,
+    transpose_a=False,
+    transpose_b=False,
+    bias=None,
+    compute_kernel_config=None,
+    activation=None,
+    residual=None,
+):
     """Runtime gate: 1. contract (ValueError), 2. SUPPORTED (UnsupportedAxisValue), 3. EXCLUSIONS (ExcludedCell)."""
     _check_contract(a, b, transpose_a, transpose_b, _resolve_compute_kernel_config(compute_kernel_config), bias)
     if activation not in ACTIVATIONS:
         raise ValueError(f"aten_mm: activation must be one of {ACTIVATIONS[1:]} or None, got {activation!r}")
+    _check_residual(residual, a, b, transpose_a, transpose_b)
 
     axes = _axes(a, b, transpose_a, transpose_b, bias)
     for axis, allowed in SUPPORTED.items():
@@ -206,6 +249,8 @@ def validate(a, b, *, transpose_a=False, transpose_b=False, bias=None, compute_k
             raise UnsupportedAxisValue(f"aten_mm: {axis}={axes[axis]!r} not in SUPPORTED {allowed}")
     if activation not in (None, "none") and a.dtype != ttnn.bfloat16:
         raise UnsupportedAxisValue(f"aten_mm: activation={activation!r} needs a bfloat16 A, got {a.dtype}")
+    if residual is not None and a.dtype != ttnn.bfloat16:
+        raise UnsupportedAxisValue(f"aten_mm: a residual needs a bfloat16 A, got {a.dtype}")
     if b.dtype in BLOCK_FLOAT_B:
         if transpose_b:
             raise UnsupportedAxisValue(f"aten_mm: a {b.dtype} B stored transposed (transpose_b) is not supported")
