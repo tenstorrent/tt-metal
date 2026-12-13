@@ -938,7 +938,7 @@ class MiniMaxH3Pipeline(PipelineAPIMixin):
     #: True: the ref2va audio encoder is a permanent row of the residency table (the vision tower's way): no module
     #: evicts it, so a new reference soundtrack pays no reload; its weights stay on device. None, with no word from
     #: the host: True beside a kept VAE (co-resident tasks, `vae_residency_mode` "keep") unless the denoise is traced
-    #: and the encoder T-sharded (the quad). False turns it off. Read when the residency table is filled.
+    #: and the encoder T-sharded on the quad. False turns it off. Read when the residency table is filled.
     keep_audio_encoder: bool | None = None
     _audio_encoder_kept: bool = False  # what `_register_residency` made of it
 
@@ -2398,13 +2398,14 @@ class MiniMaxH3Pipeline(PipelineAPIMixin):
         self.__dict__.pop("residency", None)
         transformer, text_encoder, decoder = self._transformer, self._text_encoder, self._vae.decoder
         vae_modules = list(self._vae.modules)
-        # `keep_audio_encoder`: no module lists the audio encoder, so a new soundtrack finds it loaded. Not by default
-        # where the denoise is traced and the encoder T-sharded: it uploads a tail mask per soundtrack length, and a
-        # replay of a trace captured before that upload could overwrite the mask.
+        # `keep_audio_encoder`: no module lists the audio encoder, so a new soundtrack finds it loaded. A T-sharded
+        # one too: the tail masks it uploads per soundtrack are freed with each encode, so a kept encoder holds
+        # nothing that was allocated after a trace's capture. Not by default on the quad's traced denoise, where a
+        # kept encoder is unmeasured.
         keep = self.keep_audio_encoder
         if keep is None:
             kept_vae = self.coresident and self.vae_residency_mode == "keep"
-            keep = kept_vae and not (self.trace_denoise and self.audio_t_shard)
+            keep = kept_vae and not (self.trace_denoise and self.audio_t_shard and ttnn.using_distributed_env())
         self._audio_encoder_kept = keep
         kept_audio = self._audio_encoder if self._audio_encoder_kept else None
         audio = [m for m in (self._audio_encoder, self._audio_decoder) if m is not None and m is not kept_audio]

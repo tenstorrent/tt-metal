@@ -907,6 +907,10 @@ def test_audio_encode_as_the_pipeline_builds_it(mesh_device):
         start = time.perf_counter()
         means[name], _ = encoder(waveform)
         logger.info(f"PERF audio_encode pipeline build {name}: {time.perf_counter() - start:.4f} s")
+        trunk = encoder.encoder
+        assert not any(
+            getattr(m, "_tail_mask_cache", None) for m in (trunk, *trunk.block)
+        ), "a tail mask outlived its encode: a kept encoder would hold it through a trace replay"
         del encoder, pipeline._audio_encoder
 
     expected_shape = (2, pipeline.audio_config["latent_channels"], REFERENCE_HOPS)
