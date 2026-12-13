@@ -68,3 +68,6 @@ State at 09:00 PST 12-13 (run 6995):
 - Next (needs judgement): read `measures/em-b1771/TABLE.md` + `eq/EQ.md`; verdict by RULE-1771.txt; ROWS note;
   reply `ttp note --reply 41be99d1121d657c`; SENT note; `ttp obligation receipt o779`; clean the box and
   `ttp machines change close 9961`; tp-commit; result.json (message, cells stream32-s42/-s43/-s44/-seconds, no_push).
+- 09:09 PST: `tail1771` detached (tt-project/t1771/tail1771.sh <run dir>): waits for post1771's rc file; if the finisher
+  ended 75 it starts fin, eq and post again by itself (at most 20 tries). The hand-off waits on
+  `ttp detach --check tt-project/state/runs/6995/tail1771.rc` (rc 0: rows, pairs and sheets are there; 1: read the logs).
