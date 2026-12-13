@@ -131,7 +131,25 @@ void kernel_main() {
         ckernel::PoolType::MAX,
         ckernel::ReduceDim::REDUCE_ROW,
         dataflow_kernel_lib::SUM_AND_MAX_REDUCE_FACTOR>();
-    generate_bcast_col_scalar(CircularBuffer(cb_col_identity), identity_scalar_packed);
+    if constexpr (get_dataformat(cb_col_identity) == DataFormat::Float32) {
+        // fp32 column identity (the streaming kernel with fp32 dest-accumulate): 1.0f in column 0 of every row,
+        // i.e. element 0 of each row of faces 0 and 2, the layout generate_bcast_col_scalar writes in bf16.
+        CircularBuffer cb_ci(cb_col_identity);
+        cb_ci.reserve_back(1);
+        volatile tt_l1_ptr uint32_t* ptr = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(cb_ci.get_write_ptr());
+        for (uint32_t i = 0; i < 1024; ++i) {
+            ptr[i] = 0;
+        }
+        for (uint32_t k = 0; k < 4; k += 2) {
+            const uint32_t idx = k << 8;
+            for (uint32_t j = 0; j < 256; j += 16) {
+                ptr[idx + j] = 0x3F800000u;
+            }
+        }
+        cb_ci.push_back(1);
+    } else {
+        generate_bcast_col_scalar(CircularBuffer(cb_col_identity), identity_scalar_packed);
+    }
 
     // Lightweight mask: generate template tiles once, leave permanently fronted.
     // Sliding layout: [neginf, trailing_primary, leading_prev, leading_current, trailing_next, k_partial?].
