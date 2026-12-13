@@ -54,3 +54,56 @@ Next step, exactly:
 4. put the section and a state line in /home/smarton/fasth3/private/best-timings/TABLE.md (task 1712 section, line 155 on)
 5. ttp note "ROWS console lines: ...", touch /home/smarton/fasth3/data/console-lines/DONE, ttp obligation receipt o705
 6. tp-commit, tp-commit --check, result.json (message = the answer for chat c3897f6; no_push)
+
+## State at 01:10 PST 12-13 (run 6850, 8th compaction: handing off `waiting`)
+
+Three detached jobs of run 6850 (logs and rc files in /home/smarton/fasth3/tt-metal/tt-project/state/runs/6850/):
+- `chain1745` (bg pairs, then stills, lines-del, cam; ends with `CHAIN-END` in chain1745.log);
+- `pairs1745b` (9 pairs into /home/smarton/fasth3/private/console-lines-1213/, ends with `PAIRS-END`; the folder the
+  spec named is a link onto the full /mnt/MLPerf: nothing can be written there);
+- `fd1745` (order 5176: Console's side of the Flash first-forward-dense row; ends with `FD-END`; files
+  /home/smarton/fasth3/data/console-lines/measures/fd-*: method.py static_text/static_leaves and pulse1432 still amp on
+  Console's first+last clips, flicker1634c own-mask and pulse1634c whole-frame on Console's text `mo` clips; `-enc`
+  = encoded once like our rows (the like-for-like reading), `-del` = as delivered).
+
+### Order 5176 (01:00 PST, update of 01:16 PST): the Flash first-forward-dense arm as its own row, FIRST
+1. Read /home/smarton/fasth3/data/flash-sol/post/ROW-first-dense-for-console.md (task #1736 writes it; its first+last
+   table is beside it: RULE-fl1736-sol5d1-vs-fl1736-stock-ex4s-n243-f6-e.txt, rows `1 FLICKER static_text (method)`,
+   `1 FLICKER static_leaves (method)`, `2 PULSE still amp (pulse1432)`, arm/base per seed 44, 42, 43). Arm on
+   first+last: text 0.322, 0.303, 0.353; leaves 0.326, 0.320, 0.362; pulse 0.1384, 0.1427, 0.1329.
+2. The text prompt it names: if it is the `mo` prompt of tt-project/t1526/cases1526.json, Console's clips
+   ttc-lx-mos-t-s{44,42,43} are the like-for-like ones (already rendered, scored, measured by fd1745). If it is another
+   prompt: render it on Console (console1745.py takes only the mo and ex4 scenes: add the scene), encode once
+   (enc1745.sh), then fd1745.sh's text calls and VBench through fasth3-score.
+3. Reading the agent set: per job kind (text, first+last), the arm passes if Console's own clips sit at or above the
+   arm's flicker and pulse figures AND the arm is level with or better than Console on the other lines (the addendum's
+   tolerance). Add the arm to the Console table as its own row for text and for first+last (table1745.py: the rows are
+   built from /home/smarton/fasth3/data/t1712/measures; the arm's figures come from task 1736's file, so the simplest
+   is a small table of its own under the 14 rows, written by hand into under1745.md or a file appended to table1745.md).
+4. Note starting `ROWS console lines, Flash first dense:` with pass / not pass per job kind in the first sentence, as
+   soon as these figures are read, before the rest of the table if that is faster.
+   First look (enc, first.py, line A of the table): Console first+last text 0.20, 0.17, 0.17, leaves 0.17, 0.16, 0.19:
+   far under the arm's 0.30-0.36, so by this reading the arm's first+last flicker is NOT covered by Console (check with
+   fd-method-*-enc.json, the same script as task 1736's).
+
+### Then the 14-row table (all scripts ready and tested)
+1. `grep -c CHAIN-END .../runs/6850/chain1745.log`; 9 files in /home/smarton/fasth3/private/console-lines-1213/.
+2. Look at the 4 stills /home/smarton/fasth3/data/console-lines/stills/ttc-lx-{ex4s-a,ex4s-e,mos-t,ex4s-t}-s44.png
+   (frames 0, 8, 24, 120, 242) and write tt-project/t1745/lineE1745.json: {"ttc-lx-ex4s-a": "", ...}; "" = no defect
+   named, else the defect in words.
+3. `bash tt-project/t1745/finish1745.sh`: final table (measures/table1745.md, .json, with the line under the table),
+   the state line (measures/state1745.txt, from state1745.py) and the sub-section into
+   /home/smarton/fasth3/private/best-timings/TABLE.md (section1745.py, between markers, idempotent; copy from before
+   in /home/smarton/fasth3/data/console-lines/TABLE-before-t1745.md). Read the result once (the summary table and the
+   under-the-table line) before the note.
+4. `ttp note "ROWS console lines: ..."` (answer in the first sentence), `touch /home/smarton/fasth3/data/console-lines/DONE`,
+   `ttp obligation receipt o705 "<evidence>"`, tp-commit of tt-project/t1745 files, `tp-commit --check`, result.json
+   (message = the answer for chat c3897f6; cells; no_push; context_gaps: order 5171 reached this task cut off after
+   point 2 and nothing was changed for it; order 5176 added the Flash first-dense row).
+
+Reading at 01:05 PST (enc; C pairs and the delivered-file readings still coming in): no row is level with or better than
+Console on every line. Console's luma is flat (B1 about 0.8, ends 0.3-0.7, B3 0.4), so every picture row reads worse on
+B1; the LightX2V rows are better than Console on A, B2 and D and worse only on B1 (and B3 for first+last); row 12 is
+worse only on figures that still hold RULE.txt's fixed threshold. Console itself misses line A (text and leaves) on
+both picture modes after the one encode step: a line to re-set. Text rows 7, 10, 14 read worse on C (Console's text
+clips have a much more stable background than our HyperFlow 8 reference).

@@ -325,7 +325,7 @@ def main():
     for n, row, key, kind, rf, mode, tl, verdict, e_ours in ROWS:
         cm = CMODE["emt" if key == "emt2p" else kind]
         of = ours.get(mode, {}) if mode else {}
-        lines, ccol, rcol, drows = {}, [], [], []
+        lines, ccol, rcol, drows, wf = {}, [], [], [], []
         names = []
         if kind in "ae":
             names = ["A text", "A leaves", "B1 offset", "B1 ends", "B2 soft f8", "B2 soft f24"] + (["B3 last offset"] if kind == "e" else [])
@@ -347,6 +347,8 @@ def main():
             ho, hc = holds(name, ov), holds(name, cv)
             fx = "" if ho is None or hc is None else f"fixed {FIXED[name]}: ours {'holds' if ho else 'misses'}, Console {'holds' if hc else 'misses'}"
             note = "; ".join(x for x in (fx, note) if x)
+            if rd == "worse":
+                wf.append((name, ho))
             drows.append(f"| {n} | {name} | {cell(ov, DEC[ln])} | {cell(cv, DEC[ln])} | {fm(tol, 3)} | {rd or 'does not read'}{extra} | {note} |")
         for ln in ("A", "B1", "B2", "B3"):
             if ln in both:
@@ -362,6 +364,8 @@ def main():
             ccol.append("C (row over Console) " + c[0])
             rcol.append(f"C {c[1] or 'does not read'}" + (f" ({c[2]})" if c[2] else ""))
             drows.append(f"| {n} | C ratio_own, row over Console | | {c[0]} | 0.91 to 1.10 | {c[1] or 'does not read'} | {c[2]} |")
+            if c[1] == "worse":
+                wf.append(("C", None))
         else:
             oc = [cam.get(f"{mode}-s{s}") for s in SEEDS]
             cc = cams[cm]
@@ -378,6 +382,8 @@ def main():
             om = (lineD.get(key) or {}).get("mean", [None] * 3)[i]
             rd, tol, note = read(name, None, cv, ours_mean=om)
             dr.append(rd)
+            if rd == "worse":
+                wf.append((name, None))
             drows.append(f"| {n} | {name} | {fm(om, 3)} | {cell(cv, 3)} | {fm(tol, 3)} | {rd or 'does not read'} | {note} |")
         lines["D"] = line_reading(dr) if all(dr) else None
         ccol.append("D " + " / ".join(fm(statistics.mean(x), 3) if x else "not scored" for x in (vals(cD.get(cm, {}), f) for f in ("D subject", "D background", "D imaging"))))
@@ -399,6 +405,12 @@ def main():
         worse = [ln for ln in readl if lines[ln] == "worse"]
         if worse:
             bar = "does not pass: worse on " + ", ".join(worse)
+            hl = [a for a, h in wf if h is True]
+            ml = [a for a, h in wf if h is False]
+            if wf and not ml and len(hl) == len(wf):
+                bar += " (each figure it is worse on still holds RULE.txt's fixed threshold: " + ", ".join(hl) + ")"
+            elif ml:
+                bar += " (of these, over RULE.txt's fixed threshold too: " + ", ".join(ml) + ")"
         elif openl:
             bar = "level or better on the lines that read (" + ", ".join(readl) + "); open: " + ", ".join(openl)
         else:
@@ -416,10 +428,24 @@ def main():
                 "open: " + ", ".join(op) if op else "") if x)
         summary.append(f"| {n} | {row} | {verdict} | {'<br>'.join(ccol)} | {'<br>'.join(rcol)} | {bar} | {shared} |")
         detail += drows
-        out["rows"].append({"n": n, "row": row, "key": key, "console_mode": cm, "lines": lines, "bar": bar, "verdict_fixed": verdict, "missed": ms, "shared": sh, "not_shared": ns, "open": op})
+        out["rows"].append({"n": n, "row": row, "key": key, "console_mode": cm, "lines": lines, "bar": bar, "verdict_fixed": verdict, "missed": ms, "worse_figures": [[a, h] for a, h in wf], "shared": sh, "not_shared": ns, "open": op, "open_lines": openl})
     md.append("| # | row (as served, tree 2714361fe8e8) | by RULE.txt's fixed thresholds (task 1712's record) | Console's figure per line (three-seed mean; encoded once like our rows) | better / level / worse than Console per line | the user's bar by this reading | the row's recorded misses against Console |")
     md.append("|---|---|---|---|---|---|---|")
     md += summary
+    md.append("")
+    rs = out["rows"]
+    name = lambda r: f"{r['n']} ({r['row'].split('<br>')[0]})"
+    ps = [name(r) for r in rs if r["bar"].startswith("passes")]
+    lo = [name(r) + ", open: " + ", ".join(r["open_lines"]) for r in rs if r["bar"].startswith("level or better")]
+    no = [name(r) + ": worse on " + ", ".join(k for k, v in r["lines"].items() if v == "worse") for r in rs if r["bar"].startswith("does not pass")]
+    cname = {"ttc-lx-ex4s-a": "start picture", "ttc-lx-ex4s-e": "first+last", "enc": "encoded once like our rows", "del": "as delivered"}
+    deld = os.path.exists("/home/smarton/fasth3/data/console-lines/measures/console-del.rule.txt")
+    cmiss = "; ".join(f"{cname[k.split()[0]]}, {cname[k.split()[1]]}: " + ("not read yet" if k.endswith("del") and not deld else (v if isinstance(v, str) else (", ".join(v) or "none")))
+                      for k, v in out["console"]["misses"].items())  # fmt: skip
+    md.append("**Under the table (the reading of the addendum; no fixed threshold is re-set here).** Rows that pass the user's bar, level with or "
+              "better than Console on every line that applies and reads on both sides: " + ("; ".join(ps) or "none") + ". Level or better on the "
+              "lines that read, with a line that does not read on one side: " + ("; ".join(lo) or "none") + ". Rows that do not pass: "
+              + ("; ".join(no) or "none") + ". Lines Console itself misses by RULE.txt's fixed thresholds (lines to re-set): " + cmiss + ".")  # fmt: skip
     md.append("")
     md.append("Per figure (ours and Console: three-seed mean, then seeds 44, 42, 43; tolerance: Console's own spread between the reading step and the cap):\n")
     md.append("| # | figure | ours | Console | tolerance | reading | notes |")
