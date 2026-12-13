@@ -80,6 +80,10 @@ BUILD = os.environ.get("T1707_BUILD", "0") == "1"
 JOB = os.environ.get("T1707_JOB", "")
 SHA = os.environ.get("T1707_SHA", "")
 AUDIO_EAGER = os.environ.get("T1707_AUDIO_EAGER", "0") == "1"
+SERVE = os.environ.get("T1707_SERVE", "0") == "1"  # the serving project's rung rule on top of the tree's ladder
+# T1717_WARM: "<rung>:<arm>,..." (cut 3). After the ladder is set, a tree whose warmup takes `rungs` binds each named
+# rung with that arm's request; a tree without the argument (the before arm) runs nothing and says so in its row.
+WARM = {int(r): a for r, a in (x.split(":") for x in os.environ.get("T1717_WARM", "").split(",") if x)}
 FIRST = Path(os.environ.get("T1707_FIRST") or ROOT / "in/t1663/first.jpg")
 LAST = Path(os.environ.get("T1707_LAST") or ROOT / "in/t1663/last.jpg")
 PROMPT_FILE = Path(os.environ.get("T1707_PROMPT") or ROOT / "in/t1663/prompt.txt")
@@ -864,6 +868,64 @@ def _settings(pipeline, spies):
     }
 
 
+def _serve_ladder(pipeline):
+    """The rung rule of the serving project's worker (ltx-server ltx_server/worker.py h3_dense_ladder, its tree at
+    0ea3c1e4, read 12-12): a rung every H3_BUCKET_STEP rows (2048) up to min(131072, the top rung), on a bucketed,
+    untraced pipeline that is not on dynamic length. Returns what it did, for the record."""
+    ladder = getattr(pipeline, "bucket_ladder", None)
+    sp = getattr(pipeline, "sp_factor", None)
+    step = int(os.environ.get("H3_BUCKET_STEP") or 2048)
+    facts = {k: getattr(pipeline, k, None) for k in ("trace_denoise", "bucket_denoise", "dynamic_length")}
+    if (
+        step <= 0
+        or not ladder
+        or not isinstance(sp, int)
+        or facts["trace_denoise"]
+        or not facts["bucket_denoise"]
+        or facts["dynamic_length"]
+        or step % (sp * 32)
+    ):
+        msg = f"h3 bucket ladder: NOT added, as serving's rule skips it (step {step}, sp {sp}, {facts})"
+    else:
+        top = min(131072, ladder[-1])
+        extra = set(range(step * -(-ladder[0] // step), top + 1, step)) - set(ladder)
+        if extra:
+            pipeline.bucket_ladder = tuple(sorted(set(ladder) | extra))
+        msg = (
+            f"h3 bucket ladder: {len(pipeline.bucket_ladder)} rungs ({len(extra)} added, every {step} rows up to {top})"
+        )
+    print("T1707 load " + msg, flush=True)
+    return msg
+
+
+def _warm_rungs(pipeline, mesh_device, pics, prompt):
+    """Cut 3: bind the rungs T1717_WARM names, each with its arm's request, through the tree's warmup(rungs=...)."""
+    rec = {"event": "warm_rungs", "asked": {str(r): a for r, a in WARM.items()}, "ran": False, "tree": SHA}
+    if "rungs" not in inspect.signature(pipeline.warmup).parameters:
+        rec["why_not"] = "this tree's warmup has no rungs argument"
+    else:
+        requests = {}
+        for rung, arm in WARM.items():
+            refs = [MiniMaxH3Reference(image=pics[0], anchor="first"), MiniMaxH3Reference(image=pics[1], anchor="last")]
+            if arm in AUDIO_FILES:
+                wave_, rate, _ = _read_audio(AUDIO_FILES[arm])
+                refs.append(MiniMaxH3Reference(audio=wave_, sample_rate=rate))
+            requests[rung] = dict(references=refs, num_frames=FRAMES, height=HEIGHT, width=WIDTH)
+        host0, programs0 = _host(), _programs(mesh_device)
+        REQ.clear()
+        REQ.update(timers={}, spies={}, log=[], log_kept={True: 0, False: 0, "dropped": 0}, t0=time.perf_counter())
+        try:
+            pipeline.warmup(prompt=prompt, rungs=tuple(requests), rung_requests=requests)
+            rec["s"] = round(time.perf_counter() - REQ["t0"], 3)
+            rec["timers"] = {k: {"s": round(v["s"], 3), "n": v["n"]} for k, v in sorted(REQ["timers"].items())}
+        finally:
+            REQ.clear()
+        rec.update(ran=True, host_before=host0, host=_host(), programs_before=programs0)
+        rec.update(programs=_programs(mesh_device), buckets=sorted(getattr(pipeline, "_buckets", {})))
+    _row(rec)
+    logger.info(f"T1717 warm rungs ({_left():.0f} s left): {json.dumps(rec, default=str)}")
+
+
 def _clip(pipeline, mesh_device, c, pics, prompt, state):
     arm, seed, name = c["arm"], c["seed"], c["name"]
     wall0 = time.perf_counter()
@@ -1110,6 +1172,10 @@ def _run_plan(mesh_device):
             raise RuntimeError(
                 f"T1707 refused: {odd} are not at {rate} Hz and torchaudio (the tree's resampler) is missing"
             )
+        if SERVE:
+            _row({"event": "ladder", "msg": _serve_ladder(pipeline), "ladder": list(pipeline.bucket_ladder)})
+        if WARM:
+            _warm_rungs(pipeline, mesh_device, pics, prompt)
         for c in PLAN:
             why = _STOP["why"] or ("the stop file" if STOP_FILE.exists() else None)
             if why:

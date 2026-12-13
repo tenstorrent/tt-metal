@@ -349,3 +349,27 @@ Order of the 17:32 PST update: (1) padded-length job on blx04, (2) report by 18:
    step behind the padded-length job.
 3. Then `ttp checks --target origin/ltx-rt`, the ponytail lane on the exact head, `ttp push`, the landed note, the
    note to sulphur (the call to make after it sets its ladder and after each switch), `bin/fasth3-gap-row`.
+
+## Run 6735, 17:56-18:05 PST 12-12 (state save after the 4th compaction)
+
+- Land branch `ttp/t1717-cut3-warm-rungs` (worktree `/home/smarton/fasth3/data/t1717/land`) is now at
+  **fe54d7530111** (amended from 230923b6c76e): `warmup(rungs=..., rung_requests=...)`, +16 -4 in the pipeline,
+  +32 in the test file. CPU test by id passes
+  (`test_flash_minimax_h3.py::test_warmup_of_named_rungs_binds_them_all_then_captures_them_and_runs_nothing_else`).
+- Cause corrected: our jobs and the served single-box pipelines run `trace_denoise: false, bucket_denoise: true`.
+  The first request at a rung not yet visited compiles that rung's denoise programs in its first step (5.9 s
+  against 2.0-2.6 s). The "drops every rung's trace" part holds only on a traced denoise (the quad). Serving's
+  `h3_shape_warm` (worker.py:1889) warms ref2va with picture-only references at natural rungs: nothing warms
+  10 s 1344x768 first+last plus audio reference (78095-78335 rows -> rung 79872), so it is cold at the first user
+  request.
+- Driver `tt-project/t1717/drive1717.py`: new switches `T1707_SERVE=1` (serving's dense ladder on top of the
+  tree's) and `T1717_WARM="<rung>:<arm>,..."` (after the ladder is set, call `pipeline.warmup(rungs=...)` when the
+  tree has the argument; a `warm_rungs` row either way).
+- Padded-length chain `pad1717` (step pb1.1) waits for blx04's turn since 17:40 PST (try 19 at 18:00 PST; another
+  owner's job and task 1716's job ahead). Coordinator facts 18:00 PST: ErosMax (task 1712, job 609): 75776 9.45 s,
+  76800 9.41 s, 77824 9.53 s, pictures held, "no gain": goes in my table. Jobs cut by a user job end exit 7: after a
+  cut, re-send only the missing clips.
+- Next: (1) by 18:20 PST `ttp notify` + `ttp note "ROWS ..."` with what there is; (2) stage the cut-3 pair:
+  `tree-fe54d7530111` with COMMIT, a run script that exports `T1707_SERVE=1 T1717_WARM=77824:anc,79872:a5`,
+  `job3.spec` (plan `anc-s42,a5-s42,a8-s42,a5-s42,a65-s42`, `before:2e1ce1686eb7 after:fe54d7530111`), lint, chain
+  step behind pb1; (3) rows, checks, ponytail lane, push, landed note, note to sulphur.
