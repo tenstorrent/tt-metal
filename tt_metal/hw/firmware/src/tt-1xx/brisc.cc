@@ -552,6 +552,17 @@ int main() {
 
                 wait_ncrisc_trisc();
 
+                if (noc_mode == DM_DYNAMIC_NOC) {
+                    // Nothing either kernel issued may land after the next kernel took the NoC counters
+                    // (ncrisc_noc_drain). In dedicated NoC mode each kernel drains its NoC before it returns.
+                    WAYPOINT("NDYW");
+                    invalidate_l1_cache();
+                    for (uint32_t noc = 0; noc < NUM_NOCS; noc++) {
+                        while (!ncrisc_dynamic_noc_drained(noc));
+                    }
+                    WAYPOINT("NDYD");
+                }
+
                 // BRISC stops and reads perf counters after TRISCs finish (BRISC has NOC access for DRAM push).
                 StopPerfCounters();
                 ReadPerfCounters(enables);

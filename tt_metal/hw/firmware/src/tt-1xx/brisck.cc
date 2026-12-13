@@ -82,6 +82,15 @@ uint32_t _start() {
         // Unregister all the DFB L1 extents this RISC declared in the DFB ctor. Done here rather than in the dtor so
         // DFBs stays trivially copyable.
         RECORD_DFB_REGION_CLEAR();
+#ifndef DISPATCH_KERNEL
+        if constexpr (NOC_MODE == DM_DEDICATED_NOC) {
+            // Nothing the kernel issued may land after the next kernel on this NoC took the NoC counters
+            // (ncrisc_noc_drain). In dynamic NoC mode the firmware drains both NoCs once both kernels returned.
+            WAYPOINT("NKDW");
+            ncrisc_noc_drain(NOC_INDEX);
+            WAYPOINT("NKDD");
+        }
+#endif
         if constexpr (NOC_MODE == DM_DEDICATED_NOC) {
             WAYPOINT("NKFW");
             // Assert that no noc transactions are outstanding, to ensure that all reads and writes have landed and the
