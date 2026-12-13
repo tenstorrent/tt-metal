@@ -36,7 +36,8 @@ done
 [ "$(cut -c1-12 $W/COMMIT)" = "${W##*tree-}" ] || { echo "job1749: $W/COMMIT is not ${W##*tree-}"; exit 3; }
 if [ $M = card ]; then
   [ -e $CARD ] && grep -q "^$CARDSHA " $Q/card.sha256 2> /dev/null || { echo "job1749: the card's file is not checked (card.sha256)"; exit 3; }
-  [ "$(head -n 1 $Q/card.hdr 2> /dev/null)" = same ] || { echo "job1749: the card's header is not the same as v1t's (card.hdr)"; exit 3; }
+  # Same layout as v1t, or v1t with only its two extra tensors that the converter drops (_DROPPED in convert_comfy_minimax_h3.py).
+  [ "$(head -n 1 $Q/card.hdr 2> /dev/null)" = same ] || { grep -q "only card 0 \[\] only ours 2 \['adaln_basis', 'adaln_mean'\]" $Q/card.hdr 2> /dev/null && grep -q "^dtype or shape differs 0 \[\]" $Q/card.hdr; } || { echo "job1749: the card's header does not fit v1t's (card.hdr)"; exit 3; }
 fi
 mkdir -p $T/jobs $Q/cwd $Q/out $T/tmp/job $T/cache/jit $T/cache/dit $T/home
 exec 9> $T/job.lock; flock -n 9 || { echo "job1749: another job holds job.lock"; exit 75; }
