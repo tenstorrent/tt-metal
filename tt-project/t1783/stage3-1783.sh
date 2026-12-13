@@ -16,6 +16,7 @@ for f in $P/t1783/drive1783.py $P/t1783/job3.procs $CIN/cases.json $SET/first.jp
 done
 rm -rf $S/in3; mkdir -p $S/in3/t1783/frames
 cp $P/t1783/drive1783.py $P/t1783/job3.procs $S/in3/t1783/
+cp $P/t1783/job3.procs $S/in/t1783/   # chain1783.sh compares the procs file with this copy
 /home/smarton/fasth3/tt-metal/python_env/bin/python - $CIN/cases.json $SET $S/in3/t1783 <<'PY'
 import json, sys
 from PIL import Image
