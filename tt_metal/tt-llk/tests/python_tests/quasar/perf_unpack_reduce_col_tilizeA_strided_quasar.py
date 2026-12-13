@@ -11,6 +11,7 @@ from helpers.llk_params import (
 )
 from helpers.param_config import flat_axes, parametrize
 from helpers.perf.core import PerfReport
+from helpers.perf.schema import LOOP_FACTOR_COLUMN, MARKER, TILE_CNT_COLUMN
 from quasar.test_unpack_reduce_col_tilizeA_strided_quasar import (
     PERF_UNPACK_REDUCE_COL_TILIZEA_STRIDED_COMBINATIONS,
     UNPACK_REDUCE_COL_TILIZEA_STRIDED_FLAT_NAMES,
@@ -97,6 +98,7 @@ def test_perf_unpack_reduce_col_tilizeA_strided_quasar_math_isolate_alone(
     loop_factor,
     is_perf,
 ):
+    report = PerfReport()
     run_unpack_reduce_col_tilizeA_strided(
         formats,
         dest_acc,
@@ -107,5 +109,29 @@ def test_perf_unpack_reduce_col_tilizeA_strided_quasar_math_isolate_alone(
         run_types=run_types,
         loop_factor=loop_factor,
         is_perf=is_perf,
-        perf_report=PerfReport(),
+        perf_report=report,
     )
+
+    # The report never leaves this test, so check here what the run measured. MATH_ISOLATE alone: its INIT zone
+    # (which holds the SrcB scaler load) and its TILE_LOOP zone are each present once with a cycle count above
+    # zero, TILE_LOOP carries the loop factor and tile count that were requested, and no other run type was
+    # measured.
+    frame = report.frame()
+    mean_columns = [c for c in frame.columns if c.startswith("mean(")]
+    assert mean_columns and all(
+        c.startswith("mean(MATH_ISOLATE") for c in mean_columns
+    ), f"only MATH_ISOLATE should have been measured, got {mean_columns}"
+    cycles_column = "mean(MATH_ISOLATE)"
+    assert (
+        cycles_column in frame.columns
+    ), f"no {cycles_column} in {list(frame.columns)}"
+    for zone in ("INIT", "TILE_LOOP"):
+        rows = frame[frame[MARKER] == zone]
+        assert len(rows) == 1, f"expected one {zone} row, got {len(rows)}"
+        assert rows[cycles_column].iloc[0] > 0, f"{zone} cycle count is not above zero"
+    tile_loop = frame[frame[MARKER] == "TILE_LOOP"]
+    expected_tiles = (input_dimensions[0] // tile_dimensions[0]) * (
+        input_dimensions[1] // tile_dimensions[1]
+    )
+    assert tile_loop[LOOP_FACTOR_COLUMN].iloc[0] == loop_factor
+    assert tile_loop[TILE_CNT_COLUMN].iloc[0] == expected_tiles
