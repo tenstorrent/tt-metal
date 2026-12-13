@@ -17,14 +17,14 @@
 
 // (moe_tail_program_factory's all_to_all_cb: the compute's output, the z-ready words' CB - the same address on the
 // ports; the zero gate's semaphore id)
-constexpr uint32_t CB_OUTPUT = 3, CB_Z_READY = 5, ZERO_GATE_SEM = 0;
+constexpr uint32_t CB_SHARED_EXPERT = 2, CB_OUTPUT = 3, CB_Z_READY = 5, ZERO_GATE_SEM = 0;
 
 void kernel_main() {
     moe_block_args::load();  // (my args: this chip's block of the DRAM table, common/args_table.hpp)
     constexpr bool resident = get_named_compile_time_arg_val(moe_tail_named_args::kResidentOutput) != 0;
     constexpr uint32_t worker_columns = get_named_compile_time_arg_val(moe_tail_named_args::kWorkerColumns);
     constexpr auto output_args = TensorAccessorArgs<0>();
-    constexpr auto staging_args = TensorAccessorArgs<output_args.next_compile_time_args_offset()>();
+    constexpr auto aux_args = TensorAccessorArgs<output_args.next_compile_time_args_offset()>();
     // row blocks: their count and, a block, the output's rows that much further in every bank (bytes)
     constexpr uint32_t row_blocks = get_named_compile_time_arg_val(moe_tail_named_args::kRowBlocks);
     constexpr uint32_t output_block_stride_bytes =
@@ -32,8 +32,7 @@ void kernel_main() {
     constexpr bool skip_padding = get_named_compile_time_arg_val(moe_tail_named_args::kSkipPadding) != 0;
     constexpr uint32_t tile_bytes = moe_block_tiles::kBf16TileBytes;
     size_t arg_index = 0;
-    const uint32_t output_address = moe_block_args::arg(arg_index++),
-                   staging_address = moe_block_args::arg(arg_index++);
+    const uint32_t output_address = moe_block_args::arg(arg_index++), aux_address = moe_block_args::arg(arg_index++);
     const uint32_t first_column = moe_block_args::arg(arg_index++), owned_row_tiles = moe_block_args::arg(arg_index++);
     const uint32_t hidden_tiles = moe_block_args::arg(arg_index++), block_tiles = moe_block_args::arg(arg_index++);
     const uint32_t my_position = moe_block_args::arg(arg_index++), z_ready_address = get_write_ptr(CB_Z_READY);
@@ -43,9 +42,24 @@ void kernel_main() {
     }
     const uint32_t num_carrying_ports = moe_block_args::arg(arg_index++);
     const uint32_t carrying_ports = arg_index;  // (x | y << 16 each)
-    const auto staging = TensorAccessor(staging_args, staging_address, tile_bytes);
+    // For dense TP4 the writer reads the shared expert instead of writing remote tiles to staging.
+    constexpr uint32_t shared_stride =
+        get_named_compile_time_arg_val(moe_tail_named_args::kSharedExpertBlockStrideBytes);
+    const auto auxiliary = TensorAccessor(aux_args, aux_address, tile_bytes);
     const uint32_t my_block_owner = first_column / block_tiles;  // (the TP position my columns' block goes to)
     for (uint32_t block = 0; block < row_blocks; ++block) {
+        auto read_shared = [&](uint32_t row) {
+            const auto shared = TensorAccessor(aux_args, aux_address + block * shared_stride, tile_bytes);
+            cb_reserve_back(CB_SHARED_EXPERT, worker_columns);
+            const uint32_t dest = get_write_ptr(CB_SHARED_EXPERT);
+            for (uint32_t col = 0; col < worker_columns; ++col) {
+                noc_async_read(
+                    shared.get_noc_addr(row * hidden_tiles + first_column + col), dest + col * tile_bytes, tile_bytes);
+            }
+        };
+        if constexpr (resident) {
+            read_shared(0);
+        }
         const auto output = TensorAccessor(output_args, output_address + block * output_block_stride_bytes, tile_bytes);
         if ((!resident || block == 0) &&
             num_carrying_ports > 0) {  // (every carrying port's z-ready words zeroed for this block; re-armed here)
@@ -68,6 +82,13 @@ void kernel_main() {
             if (!row_tile_is_live<skip_padding>(live_mask, row_tile)) {
                 continue;  // (nor counted in: the ports skip it too)
             }
+            if constexpr (resident) {
+                noc_async_read_barrier();
+                cb_push_back(CB_SHARED_EXPERT, worker_columns);
+                if (row_tile + 1 < owned_row_tiles) {
+                    read_shared(row_tile + 1);
+                }
+            }
             cb_wait_front(CB_OUTPUT, worker_columns);
             if (!resident || my_block_owner == my_position) {
                 const uint32_t tiles_l1 = get_read_ptr(CB_OUTPUT);
@@ -77,7 +98,7 @@ void kernel_main() {
                             ? output.get_noc_addr(
                                   (my_position * owned_row_tiles + row_tile) * block_tiles + first_column -
                                   my_block_owner * block_tiles + column)
-                            : staging.get_noc_addr(row_tile * hidden_tiles + first_column + column);
+                            : auxiliary.get_noc_addr(row_tile * hidden_tiles + first_column + column);
                     noc_async_write(tiles_l1 + column * tile_bytes, destination, tile_bytes);
                 }
                 noc_async_write_barrier();
@@ -85,9 +106,15 @@ void kernel_main() {
             // A resident slot is popped for CB accounting only. It cannot wrap within this call.
             const uint32_t ready_row = resident ? block * owned_row_tiles + row_tile : row_tile;
             cb_pop_front(CB_OUTPUT, worker_columns);
+            // Each destination has its own counter in the 16-byte row slot. The local block never
+            // passes through a port and does not hold up remote transfers.
+            if (resident && my_block_owner == my_position) {
+                continue;
+            }
+            const uint32_t counter = z_ready_address + 16 * ready_row + (resident ? 4 * my_block_owner : 0);
             for (uint32_t i = 0; i < num_carrying_ports; ++i) {
                 const uint32_t port_xy = moe_block_args::arg(carrying_ports + i);
-                noc_semaphore_inc(get_noc_addr(port_xy & 0xFFFF, port_xy >> 16, z_ready_address + 16 * ready_row), 1);
+                noc_semaphore_inc(get_noc_addr(port_xy & 0xFFFF, port_xy >> 16, counter), 1);
             }
         }
         if constexpr (skip_padding) {

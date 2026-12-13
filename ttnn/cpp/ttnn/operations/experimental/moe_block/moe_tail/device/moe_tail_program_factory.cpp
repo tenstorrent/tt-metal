@@ -1148,14 +1148,13 @@ tt::tt_metal::WorkloadDescriptor moe_tail_factory_detail::all_to_all_workload(
     // Keep the complete packed output on each worker (at most 320 KiB). A port can then read it
     // directly, even after the worker starts the next block. Padding compacts the worker's output
     // ring, so only the dense case has the fixed row-to-slot mapping used here.
-    const bool resident = !skip_padding && plan.ring && geometry.tp_size == 4 && plan.num_links == 2 &&
-                          geometry.block_tiles == 48 && geometry.num_dram_banks == 8 && geometry.pages_per_run == 3 &&
-                          worker_columns == 8 && geometry.owned_row_tiles <= 20 / row_blocks;
+    const bool resident = !skip_padding && shared_expert_buffer && plan.supports_resident_output() &&
+                          geometry.owned_row_tiles <= 20 / row_blocks;
     const uint32_t ready_rows = geometry.owned_row_tiles * (resident ? row_blocks : 1);
     // Two destinations per busy port, eight packets each. Give every packet room for its header.
-    const uint32_t runs_per_group = resident ? 4 : geometry.runs_per_group;
+    const uint32_t runs_per_group = resident ? 1 : geometry.runs_per_group;
     const uint32_t group_pages = runs_per_group * (geometry.pages_per_run + (resident ? 1 : 0));
-    const uint32_t staging_pages = resident ? 4 * group_pages : 2 * group_pages;
+    const uint32_t staging_pages = resident ? 16 * group_pages : 2 * group_pages;
     TT_FATAL(
         !skip_padding || geometry.owned_row_tiles <= 64,
         "moe_tail (all-to-all): a padded forward's {} row tiles a chip (at most 64)",
@@ -1266,7 +1265,7 @@ tt::tt_metal::WorkloadDescriptor moe_tail_factory_detail::all_to_all_workload(
         set_named_args(
             worker_reader,
             {{names::kWorkerColumns, worker_columns},
-             {names::kHasSharedExpert, has_shared_expert},
+             {names::kHasSharedExpert, resident ? 0u : has_shared_expert},
              {names::kRowBlocks, row_blocks},
              {names::kRowsBlockStrideBytes, rows_block_stride_bytes},
              {names::kSharedExpertBlockStrideBytes, shared_expert_block_stride_bytes}});
@@ -1288,11 +1287,15 @@ tt::tt_metal::WorkloadDescriptor moe_tail_factory_detail::all_to_all_workload(
         auto worker_writer = kernel(
             "all_to_all/worker_output_writer.cpp", workers, data_movement(DataMovementProcessor::RISCV_0, NOC::NOC_0));
         append_accessor(worker_writer, output_buffer);
-        append_accessor(worker_writer, staging_buffer);
+        // Resident output needs no DRAM staging. Use this accessor and address for shared-expert
+        // reads on NoC 0 while the row-major input streams on NoC 1.
+        auto* writer_buffer = resident ? shared_expert_buffer : staging_buffer;
+        append_accessor(worker_writer, writer_buffer);
         set_named_args(
             worker_writer,
             {{names::kWorkerColumns, worker_columns},
              {names::kResidentOutput, resident},
+             {names::kSharedExpertBlockStrideBytes, shared_expert_block_stride_bytes},
              {names::kRowBlocks, row_blocks},
              {names::kOutputBlockStrideBytes, output_block_stride_bytes}});
         // (the port kernels' named compile-time args: port_common.hpp)
@@ -1324,7 +1327,11 @@ tt::tt_metal::WorkloadDescriptor moe_tail_factory_detail::all_to_all_workload(
 
         for (const auto& [port, core] : my_ports) {
             const auto [port_position, direction, link] = port;
-            const auto destinations = schedule.destinations(position, direction);
+            auto destinations = schedule.destinations(position, direction);
+            if (resident) {
+                // Start two-hop transfers before the direct neighbor on the same link.
+                std::reverse(destinations.begin(), destinations.end());
+            }
             TT_FATAL(
                 destinations.size() <= kMaxPortDestinations,
                 "moe_tail (all-to-all): a port's {} destinations",
@@ -1470,7 +1477,7 @@ tt::tt_metal::WorkloadDescriptor moe_tail_factory_detail::all_to_all_workload(
             worker_compute.runtime_args.emplace_back(core, std::vector<uint32_t>{geometry.owned_row_tiles});
             KernelDescriptor::RTArgList writer_args;
             writer_args.push_back(output_buffer);
-            writer_args.push_back(staging_buffer);
+            writer_args.push_back(writer_buffer);
             for (uint32_t value :
                  {first_column, geometry.owned_row_tiles, geometry.hidden_tiles, geometry.block_tiles, position}) {
                 writer_args.push_back(value);
