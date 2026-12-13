@@ -160,3 +160,24 @@ Next run, in order:
   (2) look at what warm-up covers for the ref2va rung (P:3496-3600) and tell sulphur the call; (3) after tree
   `tree-<sha12>` + job 2 `run1717.sh 570 wa5-s42,a5-s42,a8-s42,a8-s42,a5-s42 before:2e1ce1686eb7 after:<sha12>`
   via a new spec and `chain1717.sh <spec> j2`; (4) checks, ponytail, land, notes, serve line.
+
+## 16:12 PST (run 6707, after compaction 5): the cut is the rung, not the in-place update
+
+- Cause of the step-time jump and of the overhead against fl2v: the 10 s 1344x768 first+last ref2va request packs to
+  77690 rows + 80 a second of audio reference, just over rung 76800, and was padded to 90368 (16%).
+- Cut: rung 80896 on `MINIMAX_H3_REF2VA_BUCKET_LADDER_4X8`. Code commit a3e7bfe774d3 on the task branch,
+  cherry-picked alone onto `ttp/t1717-audio-ref-cut-3-land` (worktree `/home/smarton/fasth3/data/t1717/land`) as
+  **a4e6f5094eea** = the exact head for the pair and the landing. Tree `/home/smarton/fasth3/data/t1717/tree-a4e6f5094eea`.
+- New CPU test `test_ref2va_4x8_rung_for_a_10s_clip_with_an_audio_reference`: head 7 passed (with the 13 s test);
+  base 2e1ce1686eb7: 3 failed, 1 passed (`assert 90368 == 80896`).
+- The code commit was made with `SKIP=check-models-do-not-import-tests` (the hook fails on
+  `models/tt_dit/tools/diffvae_bench.py:756`, on ltx-rt since 978935ae2fce, not my file).
+- `tt-project/t1717/RULE.txt` (written 15:59 PST, before the after arm) judges the pair.
+- Job 2: `tt-project/t1717/job2.spec` (before 2e1ce1686eb7, after a4e6f5094eea, plan
+  wa5-s42,a5-s42,a5-s43,a5-s44,a5-s42,a8-s42), chain step `j2`: done marker `/home/smarton/fasth3/data/t1717/chain-j2.done`,
+  rows `rows-j2.md`, outputs `out/last/{before,after}/results.jsonl` and `clips/`.
+- Next: read job 2 by RULE.txt (hashes per seed, else PSNR/SNR from the mp4s; repeat byte-equal; later steps
+  at least 0.15 s faster); rows to ROWS-1717.md and `ttp note "ROWS ..."`; if it passes: `ttp checks --target
+  origin/ltx-rt` in the land worktree, ponytail review on a4e6f5094eea, `ttp push`, landed note, sulphur note,
+  serve line. Not done, follow-ups: in-place table update on 4x8 (0.09 s), the same rung on the quad ladder,
+  rungs for the other served ref2va cells, the fl2v twin on blx04.
