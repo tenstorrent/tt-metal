@@ -141,3 +141,28 @@ Next steps, in order:
 3. Read `measures/cpu/CPU.md` (line 4 on CPU), `measures/em-svc1783/TABLE.md` (background against dense
    full-resolution steps), `measures/em-svd1783/TABLE.md`.
 4. result.json with `message`, `no_push`, cells; close ledger entry #10016 once no job of mine needs the box.
+
+## State at 14:55 PST 12-13 (run 7069, after the 6th compaction)
+
+Job 3 (label sv3, the man scene, rc 0, 14:40-14:46 PST) and its likeness rows (snd3-1783, rc 0) are in.
+Table: /home/smarton/fasth3/data/split-voice/rows/LIKENESS-sv3.md; rows data/split-voice/snd/t1783-sv3/measures.jsonl.
+
+- Seconds, man scene (seeds 44, 42, 43): A 8.05, 8.01, 8.06 (8.04); C 9.79, 9.83, 9.87 (9.83); D1 8.05, 8.11, 8.00 (8.05);
+  D0 13.62, 13.63, 13.64 (13.63).
+- Likeness, man scene (seeds 42, 43, 44; line 0.68): A 0.294, 0.428, 0.365 (0 of 3); C 0.709, 0.627, 0.621 (1 of 3);
+  D1 0.527, 0.555, 0.578 (0 of 3); D0 0.807, 0.817, 0.774 (3 of 3; as task 1756's card row, so the driver is right).
+- So 2 + 2 carries the voice only in part: about 0.29 (served file) and 0.25 (card file) under one pass of the same file.
+  The split arms say exactly the 11-word line (WER 0 on 6 of 6) and stop at about 4.7 s; one pass goes on with made-up
+  words on 5 of 6 clips.
+- Verdict by RULE-1783: line 1 (voice) misses and it is the split's own, line 2 (seconds) misses by 0.04 s (+0.44 s),
+  line 3 (picture) holds, line 4 (VBench) waits for the CPU read (detached job vbcpu1783, table
+  data/split-voice/measures/cpu/CPU.md), line 5 holds but for 1 clipped sample in 100,000. Nothing is pushed
+  (`no_push`): rows and pairs as a proposal. Code commits af29dda7adec and 264031bf5552 stay on the task branch.
+
+Next (in this order):
+1. Job 4 (label sv4, the man scene): card file 3 + 2 (D2) and 4 + 2 (D3), served file 3 + 2 (A3): the ordered card arms
+   on the scene where the voice can be read. Drivers job4.procs, go4-1783.sh, snd4 (snd3-1783.sh with sv4).
+2. Notes: ROWS split + voice, PATHS split + voice, ROWS split + voice card, FASTEST voice-holding (drafts in
+   scratch/notes-draft-1783.md; man-scene rows from this section). Due 15:30 PST.
+3. `ttp obligation progress o850`, ledger entry 10016 on yyz2-d30u08, `tp-commit --check`, result.json (status done,
+   `no_push`, `message` for chat c3897f6) by 15:44 PST.
