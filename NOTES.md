@@ -400,3 +400,41 @@ Order of the 17:32 PST update: (1) padded-length job on blx04, (2) report by 18:
   `/home/smarton/fasth3/data/t1717/ROWS-1717.md`; then `ttp checks --result`, ponytail verdict pass on
   347da6f53d63, `ttp push` from the land worktree, `ttp note "landed: ..."`, the note to sulphur, the serve line,
   `bin/fasth3-gap-row`.
+
+## Run 6735, 18:30 PST 12-12 (state save after the 7th compaction)
+
+Done since the last save:
+- Second review (tt-ponytail-review) on land head 347da6f53d63: pass ($TTP_RUN_DIR/ponytail.json of run 6735, a later
+  run needs the lane again only if the head changes). One open note: a named rung with no entry in `rung_requests`
+  runs the default request halved until it fits; a clear ValueError would be better (not applied).
+- `ttp checks --target origin/ltx-rt` on 347da6f53d63: 4 checks passed (run 6735's checks.log).
+- Picture lines of 78848 against 79872 in /home/smarton/fasth3/data/t1717/rows-pb1.md; ROWS notes sent (18:19 and
+  about 18:25 PST). Verdict stands: no gain (LightX2V mean 0.00 s; seed 42 fails flicker and background). ErosMax
+  (task 1712, job 609): no gain. Both are in /home/smarton/fasth3/data/t1717/ROWS-1717.md.
+- Traced or not (coordinator's point of 18:24 PST): answered in a note at 18:27 PST and in ROWS-1717.md. LTX_TRACED
+  is not read by an H3 worker; the tree's preset decides: (4, 8) one galaxy untraced, (4, 32) quad traced. Single box:
+  dense ladder holds, audio-ref request runs at 79872. Quad: tree ladder, 90368.
+- box-hours line for job 617 added (660 s).
+
+Open:
+- Chain `chain1717c2` (step c3, before 2e1ce1686eb7, after 347da6f53d63) waits for its turn on blx04 (18:28 PST:
+  task 1713's job goes first). Done marker /home/smarton/fasth3/data/t1717/chain-c3.done, rows in
+  /home/smarton/fasth3/data/t1717/rows-c3.md, arms' results under /home/smarton/fasth3/data/t1717/out/j*/.
+  The chain was started by run 6735 with `ttp detach`; if it is gone and chain-c3.done does not exist, start it again:
+  `ttp detach --idle-ok "waits on the blx04 broker" --step none chain1717c3 -- bash /home/smarton/fasth3/data/t1717/job/chain1717c.sh`
+  (it sends only arms without a line in chain-c3.arms).
+
+Exact next step (a standard-tier wake once chain-c3.done exists):
+1. Read rows-c3.md and both arms' results.jsonl: first-step seconds per request (anc, a5, a8, a5, a65), steady step,
+   clip seconds, overhead against anc, the after arm's `warm_rungs` row (seconds of the warm-up call). a65 may be
+   missing in both arms (255 s window per arm): say so.
+2. `ttp note "ROWS ..."`, add the rows to ROWS-1717.md, box-hours line for the job.
+3. If the after arm's first step at 79872 is within 1.0 s of warm: land. In /home/smarton/fasth3/data/t1717/land:
+   check origin/ltx-rt has not moved (else rebase, rerun the two warmup tests, checks and the review lane on the new
+   head, and the pair is then on an older head: say so or rerun), `git diff --numstat origin/ltx-rt...HEAD` (49
+   added), `ttp push`, `ttp note "landed: <sha> ..."`, `ttp note --to sulphur "... [Authored by AI]"` (call
+   pipeline.warmup(rungs=(...), rung_requests={rung: request}) after h3_dense_ladder at build and after each swap;
+   79872 with a first+last plus audio-reference request on ref2va; seconds before and after; the 1024 step gives no
+   gain), the serve line in /home/smarton/fasth3/private/serve/LTX-RT-SERVE.txt (copy to .bak-1212<letter> first),
+   bin/fasth3-gap-row if a row of bin/fasth3-rows-owners.json is ours.
+4. If not within 1.0 s: say what the rows show, no landing.
