@@ -36,6 +36,11 @@ void bind_fold_operation(nb::module_& mod) {
             stride_w (int): Stride along W.
             collapse_output (bool, optional): Default False. When True, returns
                 (1, 1, N * Hp/stride_h * Wp/stride_w, Cp * stride_h * stride_w) instead.
+            channels_first (bool, optional): Default False. When True the input is NCHW [N, C, H, W]
+                (bfloat16, TILE, interleaved, H and W multiples of 32, stride 2, C * 4 <= 16) and one program
+                folds it into the collapsed (1, 1, N * H/2 * W/2, 4 * C) in TILE (channel (dh * 2 + dw) * C + c,
+                columns 4C..31 zero), into override_memory_config: height-sharded in L1 (ROW_MAJOR shards of
+                [k * 32, 32]) or interleaved (default DRAM). Needs collapse_output=True.
     )doc";
 
     ttnn::bind_function<"fold">(
@@ -50,7 +55,8 @@ void bind_fold_operation(nb::module_& mod) {
         nb::arg("padding") = std::array<uint32_t, 2>{0, 0},
         nb::arg("grid_size") = nb::none(),
         nb::arg("override_memory_config") = nb::none(),
-        nb::arg("collapse_output") = false);
+        nb::arg("collapse_output") = false,
+        nb::arg("channels_first") = false);
 
     // Test-only hooks: _prim_fold bypasses the composite gate so validate_fold's FATAL surfaces;
     // _is_tile_native_fold_supported lets tests derive fits/over shapes from the same predicate.
