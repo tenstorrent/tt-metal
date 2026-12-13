@@ -133,31 +133,30 @@ See the examples below for complete working code.
 
 ### **Quick Start: Run TinyLlama Inference**
 
-Get started quickly by running an existing model. This example loads TinyLlama from Hugging Face and runs inference:
+Get started quickly by running an existing model. This example loads TinyLlama from Hugging Face into the Python
+Llama (`ttml.models.llama`) and runs inference:
 
 ```python
-import os
-import sys
 import numpy as np
 import ttml
-from huggingface_hub import hf_hub_download
+import ttnn
+from huggingface_hub import snapshot_download
 from transformers import AutoTokenizer
-from ttml.common.config import load_config
-from ttml.common.model_factory import TransformerModelFactory
 from ttml.common.utils import initialize_device, set_seed
+from ttml.models.llama import Llama, LlamaConfig, load_from_safetensors
 
 # ============================================================
 # 1. Setup
 # ============================================================
 set_seed(42)
-os.chdir(os.path.join(os.environ.get("TT_METAL_HOME", "."), "tt-train"))
 
 # ============================================================
-# 2. Load Model Configuration
+# 2. Download the Weights and Read the Model Configuration
 # ============================================================
-model_config_path = "configs/model_configs/tinyllama_bpe.yaml"
-model_yaml = load_config(model_config_path)
-print(f"Loaded model config: {model_config_path}")
+model_path = "TinyLlama/TinyLlama-1.1B-Chat-v1.0"
+weights_dir = snapshot_download(model_path, allow_patterns=["*.safetensors", "config.json"])
+config = LlamaConfig.from_hf(weights_dir, max_position_embeddings=2048)
+print(f"Loaded model config from: {model_path}")
 
 # ============================================================
 # 3. Initialize Device
@@ -171,15 +170,9 @@ print("Device initialized")
 # ============================================================
 # 4. Create and Load Model
 # ============================================================
-model_factory = TransformerModelFactory(model_yaml)
-model = model_factory.create_model()
+model = Llama(config)
+load_from_safetensors(model, weights_dir)
 model.eval()
-
-# Download and load weights from Hugging Face
-model_path = "TinyLlama/TinyLlama-1.1B-Chat-v1.0"
-safetensors_dir = hf_hub_download(repo_id=model_path, filename="model.safetensors")
-safetensors_dir = safetensors_dir.replace("model.safetensors", "")
-model.load_from_safetensors(safetensors_dir)
 print(f"Model loaded from: {model_path}")
 
 # ============================================================
@@ -192,30 +185,33 @@ print(f"Tokenizer loaded (vocab size: {tokenizer.vocab_size})")
 # 6. Run Inference
 # ============================================================
 prompt = "The capital of France is"
-input_ids = tokenizer.encode(prompt, return_tensors="np")[0]
+input_ids = tokenizer.encode(prompt)
+seq_len = len(input_ids)
+padded_len = (seq_len + 31) // 32 * 32  # whole tiles of 32 tokens
 
-# Convert to TTML tensor format [B, 1, 1, seq_len]
+# Convert to TTML tensor format [B, 1, 1, padded_len], zero-padded
+tokens = np.zeros((1, 1, 1, padded_len), dtype=np.uint32)
+tokens[0, 0, 0, :seq_len] = input_ids
 input_tensor = ttml.autograd.Tensor.from_numpy(
-    input_ids.reshape(1, 1, 1, len(input_ids)),
-    layout=ttml.Layout.ROW_MAJOR,
-    new_type=ttml.DataType.UINT32
+    tokens,
+    layout=ttnn.Layout.ROW_MAJOR,
+    new_type=ttnn.DataType.UINT32
 )
 
 # Create causal mask
-seq_len = len(input_ids)
-mask_np = np.tril(np.ones((seq_len, seq_len), dtype=np.float32))
+mask_np = np.tril(np.ones((padded_len, padded_len), dtype=np.float32))
 mask = ttml.autograd.Tensor.from_numpy(
-    mask_np.reshape(1, 1, seq_len, seq_len),
-    layout=ttml.Layout.TILE,
-    new_type=ttml.DataType.BFLOAT16
+    mask_np.reshape(1, 1, padded_len, padded_len),
+    layout=ttnn.Layout.TILE,
+    new_type=ttnn.DataType.BFLOAT16
 )
 
-# Forward pass
+# Forward pass: the most likely next token at each prompt position
 logits = model(input_tensor, mask)
-output_ids = ttml.argmax(logits.get_value(), dim=-1).to_numpy(ttml.DataType.UINT32)
+output_ids = logits.to_numpy(ttnn.DataType.FLOAT32)[0, 0, :seq_len].argmax(axis=-1)
 
 # Decode output
-generated_text = tokenizer.decode(output_ids.flatten()[:len(input_ids)])
+generated_text = tokenizer.decode(output_ids)
 print(f"\nPrompt: {prompt}")
 print(f"Generated: {generated_text}")
 
@@ -848,7 +844,7 @@ TTML uses a **unified mesh API** where a single process manages all devices on a
 **Example: Single Device Optimization**
 
 ```python
-# Single device (N150/N300)
+# Single device (P100/P150)
 device_config:
   mesh_shape: [1, 1]  # Single device
   enable_ddp: false
@@ -916,8 +912,8 @@ transformer_config:
 - **TP (FSDP)**: Parameter sharding → lower memory usage per device, parameters gathered/reduced as needed
 
 **Device Mesh Shapes:**
-- **Single device**: `[1, 1]` (N150, P150) - 1 process, 1 device
-- **Dual device**: `[1, 2]` (N300, P300) - 1 process, 2 devices
+- **Single device**: `[1, 1]` (P100, P150) - 1 process, 1 device
+- **Dual device**: `[1, 2]` (P300) - 1 process, 2 devices
 - **LoudBox**: `[1, 8]` (8 devices) - 1 process, 8 devices
 - **Galaxy**: `[1, 32]` (32 devices) - 1 process, 32 devices
 - **Multi-host**: Multiple processes (1 per host), each managing its own device mesh
@@ -1062,11 +1058,9 @@ tt-train/
 │   │   │   ├── losses.cpp       # MSE, CE, NLL
 │   │   │   └── distributed/     # all_reduce, all_gather, etc.
 │   │   ├── modules/             # Composable layers
-│   │   │   ├── linear_layer.hpp
-│   │   │   ├── attention.hpp
-│   │   │   └── distributed/     # TP modules
+│   │   │   └── linear_layer.hpp
 │   │   ├── models/              # Full model implementations
-│   │   │   └── llama.hpp
+│   │   │   └── mlp.hpp
 │   │   ├── optimizers/          # AdamW, SGD
 │   │   ├── schedulers/          # LR schedulers
 │   │   ├── metal/               # Custom TT kernels
@@ -1278,7 +1272,6 @@ TEST(OpsTest, MatmulBackward) {
 Long-running tests are prefixed with `NIGHTLY_`:
 
 ```shell
-export ENABLE_NIGHTLY_TT_TRAIN_TESTS=1
 ctest --test-dir build -R NIGHTLY_
 ```
 

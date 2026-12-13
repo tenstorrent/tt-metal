@@ -32,6 +32,7 @@
 
 #include "tt_metal/fabric/control_plane.hpp"
 #include <experimental/fabric/mesh_graph.hpp>
+#include <tt-metalium/memory/buffer/buffer_types.hpp>
 #include <tt-metalium/mesh/multihost/distributed_context.hpp>
 #include <tt-metalium/discovery/system_mesh.hpp>
 #include "fabric/fabric_host_utils.hpp"
@@ -888,6 +889,15 @@ uint32_t MetalDeviceProperties::node_local_mem_size() const {
 uint32_t MetalDeviceProperties::dram_alignment() const { return impl_->get_hal().get_alignment(HalMemType::DRAM); }
 uint32_t MetalDeviceProperties::node_local_mem_alignment() const {
     return impl_->get_hal().get_alignment(HalMemType::L1);
+}
+uint32_t MetalDeviceProperties::alignment(BufferType buffer_type) const {
+    switch (buffer_type) {
+        case BufferType::DRAM:
+        case BufferType::TRACE: return dram_alignment();
+        case BufferType::L1:
+        case BufferType::L1_SMALL: return node_local_mem_alignment();
+        default: TT_THROW("No alignment for buffer type {}", enchantum::to_string(buffer_type));
+    }
 }
 uint32_t MetalDeviceProperties::num_dataflow_buffers() const { return impl_->get_hal().get_num_dataflow_buffers(); }
 uint32_t MetalDeviceProperties::max_worker_node_local_mem_unreserved_size() const {

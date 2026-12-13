@@ -707,7 +707,8 @@ class TestConfig:
 
         if detailed_artefacts:
             TestConfig.OPTIONS_ALL += (
-                "-save-temps=obj -fdump-tree-all -fdump-rtl-all -v "
+                # disable address error as -save-temps macro expansion makes it trigger
+                "-save-temps=obj -fdump-tree-all -fdump-rtl-all -v -Wno-error=address"
             )
 
         TestConfig.OPTIONS_LINK = (
@@ -715,9 +716,9 @@ class TestConfig:
             "-Wl,-z,max-page-size=16 -Wl,-z,common-page-size=16 -Wl,--trace "
         )
         # LLK_ASSERT uses ebreak under ENV_LLK_INFRA (see common/llk_assert.h). Match Hal tensix cflags
-        # (wh_hal.cpp / bh_hal.cpp): -mno-tt-fix-whbhebreak avoids 8 NOPs after ebreak.
+        # (wh_hal.cpp / bh_hal.cpp): -mno-tt-fix-ebreak avoids 8 NOPs after ebreak.
         no_wh_ebreak_fixup = (
-            "-mno-tt-fix-whbhebreak "
+            "-mno-tt-fix-ebreak "
             if TestConfig.CHIP_ARCH
             in (ChipArchitecture.WORMHOLE, ChipArchitecture.BLACKHOLE)
             else ""

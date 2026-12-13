@@ -57,7 +57,7 @@ Optimizer is configured inline under `training_config.optimizer`. See [Optimizer
 | `precision.master_dtype` | str | unset | Dtype trainable parameters (the master weights) are stored in: `"bfloat16"` or `"float32"`. `"float32"` gives fp32 master weights with fused `AdamW`; forward and backward still run in bf16. Not PyTorch FSDP2's `param_dtype`, which is the compute dtype. See [fp32 master weights](../docs/MIXED_PRECISION.md#fp32-master-weights). Unset keeps the model's dtype (bf16) |
 | `precision.reduce_dtype` | str | unset | Dtype gradients are summed in: `"float32"` sums them in fp32 across devices (the DDP sync writes a bf16 gradient's mean in bf16, FSDP keeps its mean shard in fp32) and over micro-batches, where a module parameter's gradient becomes fp32; `"bfloat16"` and unset keep the bf16 sums. See [Gradient reduction in fp32](../docs/MIXED_PRECISION.md#gradient-reduction-in-fp32) and [fp32 gradient accumulation](../docs/MIXED_PRECISION.md#fp32-gradient-accumulation) |
 
-Any other key under `precision`, or a `precision` that isn't a map, stops the run with an error. The config parser checks the block before the model is built (`ttml.common.config.TrainingConfig`, which exposes it as `.precision`). It is applied once per run: by `create_optimizer` given the whole config (`train.py`), by `SFTTrainer` given it as `precision=` and by `GRPOTrainer` from `GRPOConfig.precision` (which `get_grpo_config` reads from this block) and by the 3-tier optimizer worker. In 2- and 3-tier training, the aggregators sum the workers' gradients in bf16 whatever `reduce_dtype` says.
+Any other key under `precision`, or a `precision` that isn't a map, stops the run with an error. The config parser checks the block before the model is built (`ttml.common.config.TrainingConfig`, which exposes it as `.precision`). It is applied once per run: by `create_optimizer` given the whole config (`train.py`), by `SFTTrainer` given it as `precision=` and by `GRPOTrainer` from `GRPOConfig.precision` (which `get_grpo_config` reads from this block).
 
 ### Example
 ```yaml
@@ -108,13 +108,13 @@ Device mesh and distributed training configuration.
 ### Constraints
 - DDP and TP can be combined on a 2D mesh (e.g. `mesh_shape: [4, 8]` with `enable_ddp: true` and `enable_tp: true`).
 - For DDP: batch_size must be divisible by number of DDP devices
-- For TP: vocab_size is automatically rounded up to be divisible by (num_devices * 32)
+- For TP: the Llama pads vocab_size up to a multiple of (TP devices * 32) and masks the padded logits
 - For SP: the sequence length must be divisible by (TP devices * 32)
 - For CP: runs alone or with TP (not DDP, FSDP or SP) on an even CP axis of at least 2 devices; training runs at `max_sequence_length`, which must be divisible by cp (`contiguous`) or by 64 * cp (`zigzag`)
 
 ### Device Mesh Shapes
-- Single-device (N150, P150): [1, 1]
-- Dual-device (N300, P300): [1, 2]
+- Single-device (P100, P150): [1, 1]
+- Dual-device (P300): [1, 2]
 - LoudBox: [1, 8]
 - Single Galaxy: [1, 32]
 
@@ -369,7 +369,7 @@ multihost_config:
 
 - Environment variable `TT_METAL_HOME` must be set
 - For BPE tokenization, data should be pre-tokenized (space-separated tokens)
-- Vocabulary size is automatically adjusted to be divisible by 32 (or 32 * num_devices for TP)
+- Vocabulary size is automatically adjusted to be divisible by 32 (or 32 * TP devices for TP)
 - Model parameters are automatically loaded if both safetensors_path and model_path exist
 - Training state (optimizer, scheduler) is saved/loaded separately from model weights
 

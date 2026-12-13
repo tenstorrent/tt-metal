@@ -243,9 +243,6 @@ file.
   fp32 tensor gets the exact values, a bf16 tensor the values rounded with `ml_dtypes`. `ttml.checkpointing` (which
   loads parameters and optimizer state into the live tensors), the safetensors loaders, the SFT trainer's default
   checkpoint loader and `LinearLayer.__setstate__` use it.
-- The C++ Llama safetensors loader reads the file's values as floats and installs each one with
-  `serialization::assign_from_floats()`, which builds the host tensor in the parameter's stored dtype: an fp32
-  parameter gets the file's values exactly, a bf16 one the values rounded on the host.
 - C++ checkpoints are written as stored (`get_value(NATIVE)`), and `read_autograd_tensor` loads parameters and
   optimizer state through `assign()`. A checkpoint from an fp32 run resumes into a bf16 model as bf16, and the other
   way round, and the AdamW moments follow the parameters, as the fused kernel requires.
