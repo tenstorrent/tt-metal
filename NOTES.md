@@ -1,3 +1,20 @@
+# t1725 state (run 6814, 23:30 PST 12-12): route moved to yyz2-d30u08 (update 23:22 PST)
+
+- Order: the cut 4 pair (both arms + anchor twin in one job), then the device case, then the served-order pair go to
+  yyz2-d30u08, each job under `ttp lock yyz2-d30u08`, body at most 570 s. blx04's turn is the fallback, never both.
+- Box facts (checked 23:25 PST): T=/mnt/raid/smarton/fasth3-d30u08; builds there: a29b7b89691c, d376121a6dc3,
+  f1d42f712847 (no 7521c0d87053). Both arms run on build a29b7b89691c (the build of blx04 pair1; it differs from the
+  tip's build only in cq_dispatch_subordinate.cpp, a profiler-stop fix). Leaves in $T/cache/dit: the ref2va leaf and
+  audio_encoder_split-weight_wp3 are there. $T/t1709/tree-731af3ffe2de differs from the tip in 3 files: --link-dest base.
+- Drivers (tt-project/t1725/): job1725.sh (box job, from t1709's job1709.sh), runbox1725.sh (both arms in one hold),
+  send1725.sh (blx04 sender under the lock), stage1725.sh (trees by rsync -rlc --link-dest), chainbox1725.sh
+  (detached chain), probebox1725.sh (retry_when). Local folder: /home/smarton/fasth3/data/t1725/box/.
+- First-clip twin: blx04 pair1 base wa65-s42 (tree 2e1ce1686eb7, build a29b7b89691c, job 687),
+  /home/smarton/fasth3/data/t1722/out/pair1/base/results.jsonl: frames_sha256 and audio_sha256 must be equal.
+- Still to send: Quad reply (note 266f2784e7e61db4), ROWS note of the d35u02 fetch (13/16 files at 23:29 PST).
+- Next step if this run died here: write the drivers named above (design in the previous section), stage, launch
+  `ttp detach chainbox1725 --idle-ok "waits on the yyz2-d30u08 lock" -- bash tt-project/t1725/chainbox1725.sh`.
+
 # t1725 state (run 6814, 23:17 PST 12-12) — newest, read this first
 
 - Code head (the exact head for the device evidence): **b45bf20e1e63**, rebased onto ltx-rt tip a03c58046a92
