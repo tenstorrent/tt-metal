@@ -20,6 +20,25 @@
   branch after a push: `git switch ttp/t1709-audio-ref-cut-1-keep-the-h3-audio-encode-land` before any notes commit.
 - The review of the exact head is done: `$R/ponytail.json` (verdict pass, head a23a4f6660ac, 4 notes).
 
+### Update 21:17 PST (coordinator), acted on
+
+- The miss of the 0.5 s line (+0.771 s, 0.271 s over) does not hold the landing (rule of message id 3135; the 0.74 s
+  left is the sound encode, cut 4's part). Land once the memory row and the switch tests pass on this exact head.
+- yyz2-d30u08 stays closed to this task. Nothing of mine waits there: at 21:20 PST my only live processes were
+  chain1709q and land1709w (blx04 only); the `lock_waits.json` entry of pid 3133346 is a stale record of a wait that
+  began 20:37 PST (the pid is gone, no end was written); the 1 waiter `ttp lock --probe yyz2-d30u08` shows is another project's
+  job (run 26613, gsbf14).
+- Head a23a4f6660ac against head 731af3ffe2de, which review task #1728 passed: not a rebase only. The base moved from
+  b59f548ea540 to a03c58046a92, and the commit's own diff differs in three places:
+  1. `_register_residency`: with `keep_audio_encoder` unset the encoder is not kept where the denoise is traced and
+     the encoder T-sharded (`keep = kept_vae and not (self.trace_denoise and self.audio_t_shard)`); 731af3ffe2de kept
+     it beside every kept VAE. Comments on the field and in the table say so.
+  2. `_prepare_audio_encoder`: one `self._release_denoise_traces()` call; the env choice
+     (`_RECAPTURE_KEEPS_AUDIO_ENV`, `release_traces()` on "0") is gone.
+  3. The test `test_audio_encoder_beside_a_kept_vae_loads_once` has a third case (unset, T-sharded: reloads each job).
+  The fresh review of this run covers the whole of a23a4f6660ac (`$R/ponytail.json`: pass, 4 notes), these three
+  places among them. Review task #1728's lean cuts (follow-up 18977) are task #1721's, after the landing: no new head.
+
 ### Next wake, in order
 
 1. Read `$Q/land1709.result`, `$Q/land1709.out`, `$Q/mem-1709-731.md`, `$Q/switch-1709.md`, tail of
@@ -44,7 +63,8 @@
      `/home/smarton/fasth3/private/serve/` (check the name is free), then line 1 becomes
      `serve: <landed full sha>  # set <date time PST> (task 1709: audio ref cut 1: the audio encoder stays loaded)`,
      the earlier line kept as a comment below it.
-   - Note to sulphur, `ttp note --reply aee3a631c6fac52f`: the commit, 2.07-2.10 s of encoder reload removed on each
+   - Landing note to sulphur as a reply on its thread 8cad54f528db130b (update 21:17 PST; it serves ours and drops
+     its own switch if ours measures better on the same pair), `ttp note --reply 8cad54f528db130b`, with the rows: the commit, 2.07-2.10 s of encoder reload removed on each
      clip with a new soundtrack (task 1707's table), no request key changes, the served case h3-10eros-max-r2v (fused
      v1t file, 6 forwards, 10 s 1344x768, quality high only), `keep_audio_encoder` hosts: nothing to change.
    - `bin/fasth3-gap-row ref2va-setup 2.3 <sha> 1709`; `ttp obligation receipt o671`, `ttp obligation receipt o674`.
