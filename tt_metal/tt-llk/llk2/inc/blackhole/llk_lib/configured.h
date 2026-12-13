@@ -83,14 +83,6 @@ inline __attribute__((always_inline)) void forget_for_sfpu()
     }
 }
 
-// A configure that is not skipped runs out of line: a call site then carries only the check and the skip, not
-// up to three inlined copies of its configuration (inlined, the paths grew 2.0 matmul / SDPA TRISC code by 30-40%).
-template <class F>
-inline __attribute__((noinline)) void run_out_of_line(F& f)
-{
-    f();
-}
-
 // Run `configure` unless this thread still holds `tag`'s configuration; `skipped` runs instead when it does.
 // SurvivesSfpu: the configuration uses no replay slot and no address modifier 5 or 6 of its own (forget_for_sfpu).
 template <bool SurvivesSfpu = false, class Configure, class Skipped>
@@ -109,7 +101,7 @@ inline __attribute__((always_inline)) void configure_or_keep(const void* const t
         }
         else
         {
-            run_out_of_line(configure); // starts with forget()
+            configure(); // starts with forget()
             held              = tag;
             held_through_sfpu = SurvivesSfpu;
         }
@@ -140,13 +132,13 @@ inline __attribute__((always_inline)) void configure_or_keep_part(
         }
         else if (held_part == part_tag)
         {
-            run_out_of_line(configure_rest);
+            configure_rest();
             held              = tag;
             held_through_sfpu = SurvivesSfpu;
         }
         else
         {
-            run_out_of_line(configure); // starts with forget()
+            configure(); // starts with forget()
             held              = tag;
             held_part         = part_tag;
             held_through_sfpu = SurvivesSfpu;
