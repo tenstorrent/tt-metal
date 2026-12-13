@@ -27,13 +27,15 @@ void kernel_main() {
     if (shard == 0) {
         gathered.reserve_back(shards);
     }
-    const auto bytes = partial.get_tile_size();
+    // The compact mean offset and M2 occupy only face 0. Keep a full tile per slot for unpack.
+    const auto tile_bytes = partial.get_tile_size();
+    const auto face_bytes = tile_bytes / partial.get_tile_num_faces();
     noc.async_write(
         CoreLocalMem<uint32_t>(partial.get_read_ptr()),
         UnicastEndpoint{},
-        bytes,
+        face_bytes,
         {},
-        {.noc_x = x, .noc_y = y, .addr = gathered.get_write_ptr() + shard * bytes});
+        {.noc_x = x, .noc_y = y, .addr = gathered.get_write_ptr() + shard * tile_bytes});
     noc.async_write_barrier();
     partial.pop_front(1);
     if (shard != 0) {

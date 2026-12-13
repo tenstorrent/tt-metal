@@ -307,7 +307,7 @@ namespace sfpu
 {
 constexpr std::uint32_t WELFORD_SFPU_MEAN_TILE_OFFSET = 0;
 constexpr std::uint32_t WELFORD_SFPU_M2_TILE_OFFSET   = 64;
-// Width shards no longer need the anchor after pass two. Reuse its vector slot in the mean tile.
+// Width shards reuse the anchor slot after pass two. Keep both vectors in face 0 because only that face is transferred.
 constexpr std::uint32_t WELFORD_SFPU_COMPACT_M2_OFFSET = 4;
 
 /**
