@@ -66,3 +66,19 @@ to the user, not queued (0.3-0.4 s on text only, days of kernel work, 0 at 79,87
 
 Next step: write /home/smarton/fasth3/data/t1743/DESIGN-1743.md, ttp note, tp-commit --check, result.json
 (cells softmax-design, tile-row-design, code-task-list; no_push).
+
+## State at 01:06 PST 12-13 (after compaction 7)
+
+Done since the last section:
+- `/home/smarton/fasth3/data/t1743/DESIGN-1743.md` written (266 lines): both designs with file and line, the
+  expected seconds on the dense and Sol paths, risks, verdicts, the tile-row task spec (not queued), sources and
+  the card table, the gap rows.
+- The Flash card was read again (about 01:00 PST): no setting differs for these cuts.
+- Updates 5176 and 5177 (the same text, cut off after item 2; the first-dense Sol arm and the Console table):
+  acked; nothing in this note changes for them.
+- Hand-off written: `tt-project/state/runs/6853/result.json` (status done, cells softmax-design,
+  tile-row-design, code-task-list, no follow-ups queued, no_push).
+- Clock correction: the section above titled 01:02 PST was committed at 01:00 PST; times in it are a few
+  minutes early or late, not hours.
+
+Next step: none. If the run is restarted, check result.json exists and `tp-commit --check` lists none of t1743.
