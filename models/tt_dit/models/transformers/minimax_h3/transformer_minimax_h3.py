@@ -299,6 +299,7 @@ class MiniMaxH3Transformer3DModel(Module):
         agmm_mode: AgmmMode | str | None = None,
         agmm_table_floor_rows: Collection[int] = (),
         agmm_balanced_rows: Collection[int] = (),
+        agmm_gated_floor_rows: Collection[int] = (),
         pruned_speed_defaults: bool = True,
         ff1_output_dtype: ttnn.DataType | None = None,
         # VSA: when set, bind a geometry's pre-pass with `set_vsa_prepass` and feed the sequence in its tile order.
@@ -415,7 +416,8 @@ class MiniMaxH3Transformer3DModel(Module):
         self._sol_dense_step = False
         self._balanced_rows_pins = True
         floor = frozenset(agmm_table_floor_rows)
-        self._floor_rows = {True: floor, False: floor & frozenset(agmm_balanced_rows)}
+        gated = frozenset(agmm_gated_floor_rows)
+        self._floor_rows = {True: floor, False: floor & frozenset(agmm_balanced_rows) - gated}
         self._sdpa_step_fidelity = None  # see `set_sdpa_matmul_fidelity`
         self._sol_constants: dict = {}  # rows per device -> SolRouteConstants, shared by the blocks
         self.transformer_blocks = ModuleList(
@@ -1007,8 +1009,9 @@ class MiniMaxH3Transformer3DModel(Module):
 
     def set_balanced_rows_pins(self, on: bool) -> None:
         """Run the next forwards with the pins of `agmm_balanced_rows` (True, as built) or, at those rows too, with the
-        swept table (False), whose floor is then read at those rows alone: any other `agmm_table_floor_rows` row loses
-        it. The flag is part of `block_stack`'s trace key: a bucket holds a trace of each."""
+        swept table (False), whose floor is then read at those rows alone, less the `agmm_gated_floor_rows`: any other
+        `agmm_table_floor_rows` row loses it. The flag is part of `block_stack`'s trace key: a bucket holds a trace of
+        each."""
         self._balanced_rows_pins = on
         for block in self.transformer_blocks:
             block.balanced_rows_pins = block.attn.balanced_rows_pins = on

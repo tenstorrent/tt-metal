@@ -51,7 +51,7 @@ FLASH_TEXT_RUNG_MIN_TOKENS = {73728: 73386}
 # Text clips missed flicker, pulse and luma with these pins, so no text rung is here. The 10 s first + last request
 # packs to 77824 at 1536x672 too and to 79872 at 768x1344 (82688 when measured): each canvas was rendered with these
 # pins on three seeds and missed a picture line on a seed, so both keep the table.
-FLASH_BALANCED_RUNGS = {("t2va", 4, 8): (77824,)}
+FLASH_BALANCED_RUNGS = {("t2va", 4, 8): (77824, 79872)}
 FLASH_BALANCED_CANVAS = (768, 1344)
 # The other served canvas whose 10 s first + last request packs to that rung, where it reads the table: warmup runs the
 # rung on it as well, so its first request finds those programs made.
@@ -316,10 +316,12 @@ class MiniMaxH3FlashPipeline(MiniMaxH3Pipeline):
             return frozenset()
         return frozenset(rung // self.sp_factor for rung in _own_rungs(self, FLASH_BALANCED_RUNGS))
 
+    def _gated_floor_rows(self) -> frozenset[int]:
+        return frozenset(rung // self.sp_factor for rung in _own_rungs(self, FLASH_FLOOR_ONE_CANVAS_RUNGS))
+
     def _one_canvas_rows(self) -> frozenset[int]:
         """The rows per device read as measured on `FLASH_BALANCED_CANVAS` alone: those pins' and the floor's."""
-        floor = _own_rungs(self, FLASH_FLOOR_ONE_CANVAS_RUNGS)
-        return self._balanced_pin_rows() | {rung // self.sp_factor for rung in floor}
+        return self._balanced_pin_rows() | self._gated_floor_rows()
 
     def _balanced_pins_at(self, rung: int, canvas: tuple[int, int]) -> bool:
         """Off only at a rung of `_one_canvas_rows` on another canvas than the measured one, so any other rung keeps

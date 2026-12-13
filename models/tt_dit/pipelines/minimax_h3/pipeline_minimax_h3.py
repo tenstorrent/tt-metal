@@ -2133,6 +2133,10 @@ class MiniMaxH3Pipeline(PipelineAPIMixin):
         """Whether a request at `rung` on the latent `canvas` (height, width) runs `_balanced_pin_rows`' pins."""
         return True
 
+    def _gated_floor_rows(self) -> frozenset[int]:
+        """The `_table_floor_rows` a request `_balanced_pins_at` turns down reads without their floor: none."""
+        return frozenset()
+
     def _table_key_request(self, rung: int, request: dict) -> dict | None:
         """`request` on a canvas `_balanced_pins_at` turns down at `rung`, for warmup to compile that rung's other
         programs; None for a rung every canvas runs alike."""
@@ -2175,6 +2179,7 @@ class MiniMaxH3Pipeline(PipelineAPIMixin):
             agmm_mode=self.agmm_mode,
             agmm_table_floor_rows=self._table_floor_rows(),
             agmm_balanced_rows=self._balanced_pin_rows(),
+            agmm_gated_floor_rows=self._gated_floor_rows(),
             pruned_speed_defaults=self.transformer_file is None
             or self.transformer_file.stem not in PRUNED_SPEED_DEFAULTS_OFF,
             ff1_output_dtype=self.ff1_output_dtype,

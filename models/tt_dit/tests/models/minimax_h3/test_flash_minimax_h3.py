@@ -387,7 +387,7 @@ def test_flash_refuses_other_step_counts(tmp_path, expect_error):
         pipeline._build_schedulers(51)
 
 
-def _one_block_transformer(monkeypatch, floor_rows, balanced_rows=()):
+def _one_block_transformer(monkeypatch, floor_rows, balanced_rows=(), gated_rows=()):
     """Built with no device: two patched names upload at construction, and the SDPA config's arguments differ between
     builds."""
     monkeypatch.delenv("MINIMAX_H3_AGMM_MODE", raising=False)
@@ -406,6 +406,7 @@ def _one_block_transformer(monkeypatch, floor_rows, balanced_rows=()):
         parallel_config=SimpleNamespace(tensor_parallel=tp, sequence_parallel=sp),
         agmm_table_floor_rows=frozenset(floor_rows),
         agmm_balanced_rows=frozenset(balanced_rows),
+        agmm_gated_floor_rows=frozenset(gated_rows),
     )
 
 
@@ -445,8 +446,9 @@ def test_flash_s_balanced_pins_run_at_the_10_s_first_last_rung_on_the_measured_c
     assert pipeline._balanced_pin_rows() == frozenset(), "every model but Flash keeps its mode's pins"
     assert all(pipeline._balanced_pins_at(77824, canvas) for canvas in canvases), "and has no gate"
     pipeline.__class__ = MiniMaxH3FlashPipeline
-    # 77824 tokens over 8 devices: not the 15 s first + last rung (14208 rows) and no text rung.
-    assert pipeline._balanced_pin_rows() == frozenset({9728})
+    # 77824 and 79872 tokens over 8 devices: not the 15 s first + last rung (14208 rows) and no text rung.
+    assert pipeline._balanced_pin_rows() == frozenset({9728, 9984})
+    assert pipeline._gated_floor_rows() == frozenset({9984}), "79872 keeps its floor to the measured canvas"
     assert {canvas: pipeline._balanced_pins_at(77824, canvas) for canvas in canvases} == canvases
     assert {canvas: pipeline._balanced_pins_at(79872, canvas) for canvas in canvases} == canvases, "the floor's gate"
     assert all(pipeline._balanced_pins_at(73728, canvas) for canvas in canvases), "a rung without the pins: one trace"
@@ -477,6 +479,10 @@ def test_flash_s_balanced_pins_run_at_the_10_s_first_last_rung_on_the_measured_c
         assert "default_block_size" in attn._agmm_kwargs(attn._out_pins, 7168, 1344, x)
         assert attn.agmm_table_floor_rows == block.agmm_table_floor_rows == ({9728} if on is False else {9728, 9984})
     assert (ff1_pin := block._ff1_pins[9728].matmul_config).M_block_size == 8 and ff1_pin.N_block_size == 16
+    # A pinned row whose floor is gated (79872): with the pins off it reads the table without its floor, as before them.
+    gated = _one_block_transformer(monkeypatch, {9728, 9984}, balanced_rows={9728, 9984}, gated_rows={9984})
+    gated.set_balanced_rows_pins(False)
+    assert gated.transformer_blocks[0].attn.agmm_table_floor_rows == {9728}
 
 
 def test_warmup_runs_a_balanced_pins_rung_on_the_table_canvas_too(monkeypatch):
