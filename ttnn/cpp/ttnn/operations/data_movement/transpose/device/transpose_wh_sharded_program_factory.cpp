@@ -175,14 +175,14 @@ ttnn::device_operation::ProgramArtifacts TransposeWHShardedProgramFactory::creat
 
     // Cores outside the shard grid still run the kernels; legacy handed them a zero-filled
     // argument set so they fall straight through their loops, and that is preserved here.
-    for (uint32_t i = 0; i < cores.size(); ++i) {
-        const bool active = all_cores.contains(cores[i]);
+    for (const CoreCoord& core : cores) {
+        const bool active = all_cores.contains(core);
         AddRuntimeArgsForNode(
-            reader_run_args.runtime_arg_values, cores[i], {{"num_tiles_per_core", active ? num_blocks : 0}});
-        AddRuntimeArgsForNode(writer_run_args.runtime_arg_values, cores[i], {{"num_units", active ? num_blocks : 0}});
+            reader_run_args.runtime_arg_values, core, {{"num_tiles_per_core", active ? num_blocks : 0}});
+        AddRuntimeArgsForNode(writer_run_args.runtime_arg_values, core, {{"num_units", active ? num_blocks : 0}});
         AddRuntimeArgsForNode(
             compute_run_args.runtime_arg_values,
-            cores[i],
+            core,
             {{"NHtWt", active ? num_blocks : 0},
              {"HtWt", active ? HtWt_tile_size : 0},
              {"N", active ? num_hw_blocks_per_shard : 0},
