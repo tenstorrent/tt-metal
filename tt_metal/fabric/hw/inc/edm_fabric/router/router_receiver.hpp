@@ -299,9 +299,8 @@ FORCE_INLINE void mark_pending(uint32_t& f) {
 
 FORCE_INLINE uint32_t pending_keys(uint32_t f) { return (f & all_pending_bits) >> 1; }
 
-FORCE_INLINE void clear_pending_key(uint32_t& f, size_t key) { f &= ~(2u << key); }
-
-FORCE_INLINE void sync_any_pending_summary(uint32_t& f) {
+FORCE_INLINE void clear_pending_keys(uint32_t& f, uint32_t keys) {
+    f &= ~(keys << 1);
     if ((f & all_pending_bits) == 0) {
         f &= ~any_pending_bit;
     }
@@ -907,18 +906,17 @@ struct ReceiverChannelStates : Each<receiver_channel_keys, ReceiverChannelState>
 // Out-of-line cold helpers for non-blocking flushed atomics (instantiated only when enable_nonblocking_atomic_flush).
 // `flags` is passed by value (never by reference) so GCC keeps it in its loop-carried register, `pending_atomics`
 // lives in .bss, and `cold` keeps GCC oriented toward the non-flushing fall-through path.
-// Splitting `issue_settled_atomics` out of `poll_pending_atomics_once` keeps the "still pending" poll a zero-spill
-// leaf function (no callee-saved prologue/epilogue when nothing settled).
+// Keep the issuing loop out of settle_pending_atomics so unsuccessful polls don't pay for atomic calls.
 template <typename Flags, bool ENABLED = enable_nonblocking_atomic_flush>
 __attribute__((noinline, cold, optimize("Os"))) Flags issue_settled_atomics(uint32_t f, uint32_t settled_mask) {
-    while (settled_mask != 0) {
+    // The caller supplies a nonempty set. No channel resumes until all its increments have been issued.
+    pass_flags::clear_pending_keys(f, settled_mask);
+    do {
         const size_t key = lowest_bit(settled_mask);
         settled_mask = without_lowest_bit(settled_mask);
         const auto& a = pending_atomics_table<ENABLED>().slots[key];
         issue_local_atomic_inc(a.noc_addr, a.value);
-        pass_flags::clear_pending_key(f, key);
-    }
-    pass_flags::sync_any_pending_summary(f);
+    } while (settled_mask != 0);
     return static_cast<Flags>(f);
 }
 
