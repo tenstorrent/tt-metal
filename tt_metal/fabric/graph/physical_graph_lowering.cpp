@@ -44,6 +44,27 @@ PhysicalGraph lower_to_physical(ChannelGraph graph, const ChannelAllocator& allo
             log_info(
                 tt::LogFabric, "FDP perimeter VC2 receiver: {} {} -> {} slots", g.routers[r].id, from, rx.num_slots);
         }
+        // fabric_domains_perf exp 21 (measurement only, never ship): TT_FDP_HOST_RDMA_SLOTS=N shrinks every router's
+        // host_rdma channel to N slots in place; the freed slots stay unused. The channel is no forwarding target
+        // (channel_graph_lowering.cpp producer_counts_of), so no peer's downstream depth changes; the service reads
+        // the depth from this layout (ControlPlane::get_router_connection_info).
+        if (const char* env = std::getenv("TT_FDP_HOST_RDMA_SLOTS"); env != nullptr && *env != '\0') {
+            for (ChannelIndex c : g.routers[r].channels) {
+                if (!g.channels[c].host_rdma) {
+                    continue;
+                }
+                auto& ch = pg.layouts[r].senders[g.channels[c].vc].at(pg.index_in_vc[c]);
+                const uint32_t from = ch.num_slots;
+                const auto slots = static_cast<uint32_t>(std::stoul(env));
+                TT_FATAL(
+                    slots >= 1 && slots <= from,
+                    "TT_FDP_HOST_RDMA_SLOTS={} must be 1..{} (it only shrinks the channel)",
+                    slots,
+                    from);
+                ch.num_slots = slots;
+                log_info(tt::LogFabric, "FDP host_rdma slots: {} {} -> {} slots", g.routers[r].id, from, slots);
+            }
+        }
         const RouterChannelLayout& layout = pg.layouts[r];
         for (uint32_t vc = 0; vc < pg.sender_counts[r].size(); ++vc) {
             TT_FATAL(
