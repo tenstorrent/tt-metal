@@ -20,6 +20,7 @@
 #include "mesh_device_view_impl.hpp"
 #include "impl/context/metal_env_impl.hpp"
 #include "impl/debug/inspector/inspector.hpp"
+#include "impl/lightmetal/lightmetal_capture.hpp"
 #include <tt-metalium/distributed_context.hpp>
 
 #include <algorithm>
@@ -291,6 +292,22 @@ std::shared_ptr<MeshBuffer> MeshBuffer::create(
         mesh_buffer->initialize_device_buffers();
     }
 
+    Inspector::mesh_buffer_allocated(mesh_buffer.get());
+    return mesh_buffer;
+}
+
+std::shared_ptr<MeshBuffer> MeshBuffer::create_view(const MeshBuffer& source) {
+    MeshDevice* mesh_device = source.device();
+    // The device buffers are shared only where create() would make the same ones: an allocated source, no per-core
+    // allocation (per-device addresses), devices present, and no Light Metal capture (it records each buffer created).
+    if (!source.is_allocated() || mesh_device->get_device_ids().empty() ||
+        per_core_allocation::is_per_core_allocation(source.device_local_config_.sharding_args) ||
+        LightMetalCaptureContext::get().is_tracing()) {
+        return create(source.config_, source.device_local_config_, mesh_device, source.address_);
+    }
+    auto mesh_buffer = std::shared_ptr<MeshBuffer>(
+        new MeshBuffer(source.config_, source.device_local_config_, source.address_, source.device_local_size_, mesh_device));
+    mesh_buffer->buffers_ = source.buffers_;
     Inspector::mesh_buffer_allocated(mesh_buffer.get());
     return mesh_buffer;
 }

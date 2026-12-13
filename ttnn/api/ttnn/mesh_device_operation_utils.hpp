@@ -127,7 +127,7 @@ void update_output_tensor_topologies(
     TensorReturnValue& tensor_return_value,
     const std::vector<std::reference_wrapper<const Tensor>>& input_tensors,
     std::vector<tt::tt_metal::TensorTopology> custom_topologies) {
-    std::vector<std::reference_wrapper<Tensor>> output_tensors;
+    ttsl::SmallVector<std::reference_wrapper<Tensor>, 4> output_tensors;
     ttsl::reflection::update_object_of_type<Tensor>(
         [&output_tensors](Tensor& t) { output_tensors.push_back(std::ref(t)); }, tensor_return_value);
 
@@ -151,9 +151,9 @@ void update_output_tensor_topologies(
                 current.placements() == output_topology_result.first) {
                 continue;  // already this topology (its mesh coords are kept either way)
             }
-            auto topology = tt::tt_metal::TensorTopology(
-                output_topology_result.second, output_topology_result.first, current.mesh_coords());
-            tensor.get().update_tensor_topology(topology);
+            auto topology = tt::tt_metal::TensorTopology::with_mesh_coords_of(
+                output_topology_result.second, output_topology_result.first, current);
+            tensor.get().update_tensor_topology(std::move(topology));
         }
     }
 }

@@ -40,6 +40,23 @@ std::string stringify_tensor_specs(const std::vector<TensorSpec>& tensor_specs) 
     return std::string(buf.data(), buf.size());
 }
 
+std::string stringify_tensor_specs(const RuntimeEntryTensorSpecs& tensor_specs) {
+    if (tensor_specs.empty()) {
+        return "Not captured";
+    }
+
+    constexpr size_t TENSOR_ARGS_BUFFER_SIZE = 4096;
+    fmt::memory_buffer buf;
+    buf.reserve(TENSOR_ARGS_BUFFER_SIZE);
+    for (size_t i = 0; i < tensor_specs.size(); ++i) {
+        if (i > 0) {
+            fmt::format_to(std::back_inserter(buf), ", ");
+        }
+        fmt::format_to(std::back_inserter(buf), "[{}]: {}", i, tensor_specs[i]->spec);
+    }
+    return std::string(buf.data(), buf.size());
+}
+
 Data::Data(std::optional<int> rank, ContextId context_id) :
     context_id(context_id), logger(MetalContext::instance().rtoptions().get_inspector_log_path(), rank) {
     // Initialize RPC server if enabled

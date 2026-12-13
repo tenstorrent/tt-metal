@@ -69,6 +69,11 @@ std::string_view phase_name(Phase p) {
         case Phase::CreateDeviceTensor: return "create_device_tensor";
         case Phase::AllocateBuffer: return "allocate_buffer";
         case Phase::TensorDeallocate: return "tensor_deallocate";
+        case Phase::InspectorPrep: return "inspector_prep";
+        case Phase::CdtTopology: return "cdt_topology";
+        case Phase::CdtWrap: return "cdt_wrap";
+        case Phase::TensorView: return "tensor_view";
+        case Phase::ViewMeshBuffer: return "view_mesh_buffer";
         case Phase::Count: break;
     }
     return "?";

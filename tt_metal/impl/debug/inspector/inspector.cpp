@@ -3,6 +3,8 @@
 // SPDX-License-Identifier: Apache-2.0
 
 #include <tt_stl/fmt.hpp>
+#include <tt_stl/reflection.hpp>
+#include <tt_stl/small_vector.hpp>
 #include "inspector.hpp"
 #include "context/context_types.hpp"
 #include "impl/context/metal_context.hpp"
@@ -477,11 +479,78 @@ void Inspector::global_semaphore_reset(const distributed::MeshBuffer* buffer, ui
     }
 }
 
+namespace {
+using InternedSpecTable = std::unordered_multimap<uint64_t, std::unique_ptr<inspector::InternedTensorSpec>>;
+
+// The interned spec equal to `spec` (copied in the first time), its count of holders incremented. The table's mutex
+// held.
+inspector::InternedTensorSpec* intern_tensor_spec(InternedSpecTable& table, const TensorSpec& spec) {
+    const uint64_t hash = ttsl::hash::hash_objects_with_default_seed(spec);
+    auto [first, last] = table.equal_range(hash);
+    for (auto it = first; it != last; ++it) {
+        if (it->second->spec == spec) {
+            ++it->second->refs;
+            return it->second.get();
+        }
+    }
+    auto node = std::make_unique<inspector::InternedTensorSpec>(inspector::InternedTensorSpec{spec, hash, 1});
+    auto* raw = node.get();
+    table.emplace(hash, std::move(node));
+    return raw;
+}
+
+// An entry's specs released: an interned spec no entry holds any more is freed. The table's mutex held.
+void release_tensor_specs(InternedSpecTable& table, inspector::RuntimeEntryTensorSpecs& specs) {
+    for (auto* node : specs) {
+        if (--node->refs == 0) {
+            auto [first, last] = table.equal_range(node->hash);
+            for (auto it = first; it != last; ++it) {
+                if (it->second.get() == node) {
+                    table.erase(it);
+                    break;
+                }
+            }
+        }
+    }
+    specs.clear();
+}
+
+void set_tensor_specs(
+    InternedSpecTable& table,
+    std::mutex& table_mutex,
+    inspector::RuntimeEntryTensorSpecs& out,
+    ttsl::Span<const TensorSpec* const> specs) {
+    std::lock_guard<std::mutex> lock(table_mutex);
+    release_tensor_specs(table, out);
+    for (const TensorSpec* spec : specs) {
+        out.push_back(intern_tensor_spec(table, *spec));
+    }
+}
+}  // namespace
+
 void Inspector::emit_debug_entry(
     const distributed::MeshWorkloadImpl* mesh_workload,
     uint64_t runtime_id,
     std::string_view operation_name,
     std::vector<TensorSpec> tensor_specs,
+    std::optional<distributed::MeshTraceId> trace_id) noexcept {
+    ttsl::SmallVector<const TensorSpec*, 8> pointers;
+    for (const auto& spec : tensor_specs) {
+        pointers.push_back(&spec);
+    }
+    emit_debug_entry(
+        mesh_workload,
+        runtime_id,
+        operation_name,
+        ttsl::Span<const TensorSpec* const>(pointers.data(), pointers.size()),
+        trace_id);
+}
+
+void Inspector::emit_debug_entry(
+    const distributed::MeshWorkloadImpl* mesh_workload,
+    uint64_t runtime_id,
+    std::string_view operation_name,
+    ttsl::Span<const TensorSpec* const> tensor_specs,
     std::optional<distributed::MeshTraceId> trace_id) noexcept {
     if (!is_enabled()) {
         return;
@@ -500,7 +569,7 @@ void Inspector::emit_debug_entry(
             slot.workload_id = mesh_workload->get_id();
             slot.runtime_id = runtime_id;
             slot.operation_name = operation_name;
-            slot.tensor_specs = std::move(tensor_specs);
+            set_tensor_specs(data->interned_specs, data->interned_specs_mutex, slot.tensor_specs, tensor_specs);
             slot.trace_id = trace_id;
             if (data->runtime_entries_logging_enabled) {
                 data->logger.log_runtime_entry(slot);
@@ -512,7 +581,7 @@ void Inspector::emit_debug_entry(
             slot.workload_id = mesh_workload->get_id();
             slot.runtime_id = runtime_id;
             slot.operation_name = operation_name;
-            slot.tensor_specs = std::move(tensor_specs);
+            set_tensor_specs(data->interned_specs, data->interned_specs_mutex, slot.tensor_specs, tensor_specs);
             slot.trace_id.reset();
             if (pos == 2 * inspector::Data::kRuntimeEntriesCapacity) {
                 data->runtime_entries_write_pos = inspector::Data::kRuntimeEntriesCapacity + 1;
@@ -538,7 +607,16 @@ void Inspector::release_trace(distributed::MeshTraceId trace_id) noexcept {
     }
     try {
         std::lock_guard<std::mutex> lock(data->trace_runtime_entries_mutex);
-        data->trace_runtime_entries.erase(trace_id);
+        auto it = data->trace_runtime_entries.find(trace_id);
+        if (it != data->trace_runtime_entries.end()) {
+            {
+                std::lock_guard<std::mutex> specs_lock(data->interned_specs_mutex);
+                for (auto& entry : it->second) {
+                    release_tensor_specs(data->interned_specs, entry.tensor_specs);
+                }
+            }
+            data->trace_runtime_entries.erase(it);
+        }
     } catch (const std::exception& e) {
         TT_INSPECTOR_LOG("Failed to release trace runtime entries: {}", e.what());
     }
@@ -734,6 +812,15 @@ void EmitMeshWorkloadDebugEntry(
     std::optional<tt::tt_metal::distributed::MeshTraceId> trace_id) {
     tt::tt_metal::Inspector::emit_debug_entry(
         &workload.impl(), runtime_id, operation_name, std::move(tensor_specs), trace_id);
+}
+
+void EmitMeshWorkloadDebugEntry(
+    tt::tt_metal::distributed::MeshWorkload& workload,
+    uint64_t runtime_id,
+    std::string_view operation_name,
+    ttsl::Span<const TensorSpec* const> tensor_specs,
+    std::optional<tt::tt_metal::distributed::MeshTraceId> trace_id) {
+    tt::tt_metal::Inspector::emit_debug_entry(&workload.impl(), runtime_id, operation_name, tensor_specs, trace_id);
 }
 
 void ReleaseTraceDebugEntries(tt::tt_metal::distributed::MeshTraceId trace_id) {

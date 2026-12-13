@@ -86,20 +86,20 @@ tt::tt_metal::distributed::MeshCoordinate TensorTopology::get_device_coord(
 
     // Return the mesh coordinate at the flattened position
     TT_FATAL(
-        flattened_index < mesh_coords_.size(),
+        flattened_index < mesh_coords().size(),
         "Flattened index {} is out of bounds of mesh_coordinates {} in tensor topology with distribution shape {}",
         flattened_index,
-        mesh_coords_.size(),
+        mesh_coords().size(),
         distribution_shape_);
-    return mesh_coords_[flattened_index];
+    return mesh_coords()[flattened_index];
 }
 
 std::optional<tt::tt_metal::distributed::MeshCoordinate> TensorTopology::get_tensor_coord(
     const tt::tt_metal::distributed::MeshCoordinate& device_coord) const {
     // Search through all stored mesh coordinates to find a match
     // Assume that the mesh coordinates are unique (ie. tensor to device coords mapping is one-to-one)
-    for (std::size_t tensor_coord_idx = 0; tensor_coord_idx < mesh_coords_.size(); ++tensor_coord_idx) {
-        if (mesh_coords_[tensor_coord_idx] == device_coord) {
+    for (std::size_t tensor_coord_idx = 0; tensor_coord_idx < mesh_coords().size(); ++tensor_coord_idx) {
+        if (mesh_coords()[tensor_coord_idx] == device_coord) {
             // Convert the position index to tensor coordinate
             // This assumes that mesh coordinates are stored in row-major order
 
@@ -123,7 +123,19 @@ std::optional<tt::tt_metal::distributed::MeshCoordinate> TensorTopology::get_ten
 
 bool operator==(const TensorTopology& lhs, const TensorTopology& rhs) {
     return lhs.distribution_shape() == rhs.distribution_shape() && lhs.placements() == rhs.placements() &&
-           lhs.mesh_coords() == rhs.mesh_coords();
+           (lhs.mesh_coords_ == rhs.mesh_coords_ || lhs.mesh_coords() == rhs.mesh_coords());
+}
+
+const std::shared_ptr<const std::vector<tt::tt_metal::distributed::MeshCoordinate>>&
+TensorTopology::default_mesh_coords() {
+    static const auto coords = std::make_shared<const std::vector<tt::tt_metal::distributed::MeshCoordinate>>(
+        std::vector<tt::tt_metal::distributed::MeshCoordinate>{tt::tt_metal::distributed::MeshCoordinate{0, 0}});
+    return coords;
+}
+
+const std::vector<tt::tt_metal::distributed::MeshCoordinate>& TensorTopology::empty_mesh_coords() {
+    static const std::vector<tt::tt_metal::distributed::MeshCoordinate> empty;
+    return empty;
 }
 
 bool operator!=(const TensorTopology& lhs, const TensorTopology& rhs) { return !(lhs == rhs); }

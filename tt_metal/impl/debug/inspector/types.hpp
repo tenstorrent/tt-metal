@@ -16,6 +16,7 @@
 #include "impl/dispatch/dispatch_core_common.hpp"
 #include <tt-metalium/tensor/spec/tensor_spec.hpp>
 #include <tt-metalium/mesh_trace_id.hpp>
+#include <tt_stl/small_vector.hpp>
 
 namespace tt::tt_metal {
     class Inspector;
@@ -91,15 +92,26 @@ struct MeshSocketData {
     std::vector<MeshSocketLocalCoreData> local_cores;
 };
 
+// A tensor spec held by runtime entries, interned: each distinct spec is stored once in inspector::Data and counted
+// by the entries that hold it, so an entry keeps a pointer per tensor rather than a TensorSpec copy (copying the specs
+// into the 8192-entry ring and destroying the ones it overwrote cost most of an operation's entry).
+struct InternedTensorSpec {
+    TensorSpec spec;
+    uint64_t hash = 0;
+    uint64_t refs = 0;  // entries holding it; guarded by Data::interned_specs_mutex
+};
+using RuntimeEntryTensorSpecs = ttsl::SmallVector<InternedTensorSpec*, 4>;
+
 struct MeshWorkloadRuntimeEntry {
     uint64_t workload_id = 0;
     uint64_t runtime_id = 0;
     std::string_view operation_name;
-    std::vector<TensorSpec> tensor_specs;
+    RuntimeEntryTensorSpecs tensor_specs;
     std::optional<distributed::MeshTraceId> trace_id;
 };
 
 std::string stringify_tensor_specs(const std::vector<TensorSpec>& tensor_specs);
+std::string stringify_tensor_specs(const RuntimeEntryTensorSpecs& tensor_specs);
 
 struct CoreInfo {
     tt::tt_metal::DispatchWorkerType worker_type;

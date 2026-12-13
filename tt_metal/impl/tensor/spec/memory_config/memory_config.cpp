@@ -63,7 +63,27 @@ MemoryConfigImpl& MemoryConfig::impl() {
     if (impl_.use_count() > 1) {
         impl_ = std::make_shared<MemoryConfigImpl>(*impl_);  // copy on write
     }
+    impl_->hash_memo_.reset();  // the caller may write
     return *impl_;
+}
+
+std::size_t MemoryConfig::to_hash() const {
+    const MemoryConfigImpl& i = impl();
+    uint64_t h = i.hash_memo_.get();
+    if (h == 0) {
+        // As ttsl::hash::hash_object hashes attribute_values(), in order.
+        h = ttsl::hash::hash_objects(
+            0,
+            i.memory_layout_,
+            i.buffer_type_,
+            i.shard_spec_,
+            i.nd_shard_spec_,
+            i.created_with_nd_shard_spec_,
+            i.per_core_allocation_,
+            i.range_lockstep_allocation_);
+        i.hash_memo_.set(h);
+    }
+    return h;
 }
 
 const MemoryConfigImpl& MemoryConfig::impl() const {

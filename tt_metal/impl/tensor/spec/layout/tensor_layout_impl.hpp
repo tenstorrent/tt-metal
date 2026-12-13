@@ -9,6 +9,8 @@
 #include <tt-metalium/tensor/spec/layout/tensor_layout.hpp>
 #include <tt-metalium/tensor/spec/memory_config/memory_config.hpp>
 
+#include "impl/tensor/spec/hash_memo.hpp"
+
 namespace tt::tt_metal {
 
 class TensorLayoutImpl {
@@ -68,6 +70,9 @@ private:
     PageConfig page_config_;
     MemoryConfig memory_config_;
     Alignment alignment_;
+
+public:
+    HashMemo hash_memo_;  // TensorLayout::to_hash
 };
 
 }  // namespace tt::tt_metal

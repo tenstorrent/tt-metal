@@ -77,6 +77,30 @@ Tensor allocate_tensor_on_host(const TensorSpec& tensor_spec, tt::tt_metal::dist
         host_tensor_from_buffer_with_topology(std::move(distributed_host_buffer), tensor_spec, TensorTopology{}));
 }
 
+namespace {
+// The topology create_device_tensor gives a tensor without one: every placement Replicate, the mesh's coordinates.
+// Built once per mesh shape (per thread) and copied, its coordinates shared rather than rebuilt per tensor.
+// TODO (#25340): Implement correct logic and add test for this
+// River: why are we constructing the topology here like this instead of using the
+// TensorTopology::create_fully_replicated_tensor_topology function?
+const TensorTopology& default_device_tensor_topology(const tt::tt_metal::distributed::MeshShape& mesh_shape) {
+    thread_local std::optional<std::pair<tt::tt_metal::distributed::MeshShape, TensorTopology>> cached;
+    if (!cached.has_value() || !(cached->first == mesh_shape)) {
+        // Use Replicate as default value for placements in MeshMapperConfig
+        ttsl::SmallVector<tt::tt_metal::distributed::MeshMapperConfig::Placement> placements(
+            mesh_shape.dims(), tt::tt_metal::distributed::MeshMapperConfig::Replicate{});
+
+        std::vector<tt::tt_metal::distributed::MeshCoordinate> coordinates;
+        coordinates.reserve(mesh_shape.mesh_size());
+        for (const auto& coord : tt::tt_metal::distributed::MeshCoordinateRange(mesh_shape)) {
+            coordinates.push_back(coord);
+        }
+        cached.emplace(mesh_shape, TensorTopology{mesh_shape, std::move(placements), std::move(coordinates)});
+    }
+    return cached->second;
+}
+}  // namespace
+
 Tensor create_device_tensor(
     const TensorSpec& tensor_spec,
     tt::tt_metal::distributed::MeshDevice* mesh_device,
@@ -91,31 +115,25 @@ Tensor create_device_tensor(
         mesh_device,
         tensor_spec.tensor_layout().get_memory_config());
 
-    Tensor output;
-    auto topology = std::invoke([&]() {
-        if (tensor_topology.has_value()) {
-            return std::move(*tensor_topology);
-        }
-        // TODO (#25340): Implement correct logic and add test for this
-        // River: why are we constructing the topology here like this instead of using the
-        // TensorTopology::create_fully_replicated_tensor_topology function?
-        //
-        // Use Replicate as default value for placements in MeshMapperConfig
-        const auto& mesh_shape = mesh_device->shape();
-        ttsl::SmallVector<tt::tt_metal::distributed::MeshMapperConfig::Placement> placements(
-            mesh_shape.dims(), tt::tt_metal::distributed::MeshMapperConfig::Replicate{});
+    std::optional<tt::tt_metal::experimental::host_timing::Scope> topology_scope;
+    if (tt::tt_metal::experimental::host_timing::g_enabled) {
+        topology_scope.emplace(tt::tt_metal::experimental::host_timing::Phase::CdtTopology);
+    }
+    TensorTopology topology = tensor_topology.has_value() ? std::move(*tensor_topology)
+                                                          : default_device_tensor_topology(mesh_device->shape());
+    topology_scope.reset();
 
-        std::vector<tt::tt_metal::distributed::MeshCoordinate> coordinates;
-        coordinates.reserve(mesh_shape.mesh_size());
-        for (const auto& coord : tt::tt_metal::distributed::MeshCoordinateRange(mesh_shape)) {
-            coordinates.push_back(coord);
-        }
+    auto mesh_tensor = allocate_mesh_tensor_on_device_with_topology(*mesh_device, tensor_spec, std::move(topology));
 
-        return TensorTopology{mesh_shape, placements, std::move(coordinates)};
-    });
-
-    output = Tensor(allocate_mesh_tensor_on_device_with_topology(*mesh_device, tensor_spec, topology));
-    output = ttnn::set_tensor_id(output);
+    std::optional<tt::tt_metal::experimental::host_timing::Scope> wrap_scope;
+    if (tt::tt_metal::experimental::host_timing::g_enabled) {
+        wrap_scope.emplace(tt::tt_metal::experimental::host_timing::Phase::CdtWrap);
+    }
+    Tensor output(std::move(mesh_tensor));
+    if (GraphTracker::instance().is_enabled()) {
+        output = ttnn::set_tensor_id(output);
+    }
+    wrap_scope.reset();
 
     GraphTracker::instance().track_function_end(output);
 
@@ -457,11 +475,12 @@ Tensor view_device(const Tensor& input_tensor, const Shape& new_logical_shape, c
     if (input_tensor.layout() != Layout::ROW_MAJOR || !changing_last_dim) {
         const auto& input_buffer = input_tensor.device_storage().get_mesh_buffer();
 
-        auto view_mesh_buffer = tt::tt_metal::distributed::MeshBuffer::create(
-            input_buffer.global_config(),
-            input_buffer.device_local_config(),
-            input_buffer.device(),
-            input_buffer.address());
+        std::optional<tt::tt_metal::experimental::host_timing::Scope> buffer_scope;
+        if (tt::tt_metal::experimental::host_timing::g_enabled) {
+            buffer_scope.emplace(tt::tt_metal::experimental::host_timing::Phase::ViewMeshBuffer);
+        }
+        auto view_mesh_buffer = tt::tt_metal::distributed::MeshBuffer::create_view(input_buffer);
+        buffer_scope.reset();
 
         MeshTensor view_mesh_tensor = mesh_tensor_from_buffer_with_topology(
             std::move(view_mesh_buffer), new_spec, input_tensor.tensor_topology());
@@ -522,6 +541,7 @@ Tensor view_device(const Tensor& input_tensor, const Shape& new_logical_shape, c
 }  // namespace
 
 Tensor view(const Tensor& input_tensor, const Shape& new_logical_shape, const Shape& new_padded_shape) {
+    TT_HOST_TIMING_SCOPE(TensorView);
     tt::tt_metal::GraphTracker::instance().track_function_start(
         "Tensor::reshape", input_tensor, new_logical_shape, new_padded_shape);
 
@@ -546,6 +566,7 @@ Tensor view(const Tensor& input_tensor, const Shape& new_shape) {
 namespace ttnn {
 
 Tensor unchecked_reinterpret_layout(const Tensor& input_tensor, Layout target_layout) {
+    TT_HOST_TIMING_SCOPE(TensorView);
     const auto& old_spec = input_tensor.tensor_spec();
     const auto& old_layout = old_spec.tensor_layout();
 
@@ -559,11 +580,7 @@ Tensor unchecked_reinterpret_layout(const Tensor& input_tensor, Layout target_la
     }
 
     const auto& input_buffer = input_tensor.device_storage().get_mesh_buffer();
-    auto new_mesh_buffer = tt::tt_metal::distributed::MeshBuffer::create(
-        input_buffer.global_config(),
-        input_buffer.device_local_config(),
-        input_buffer.device(),
-        input_buffer.address());
+    auto new_mesh_buffer = tt::tt_metal::distributed::MeshBuffer::create_view(input_buffer);
 
     MeshTensor reinterpreted = mesh_tensor_from_buffer_with_topology(std::move(new_mesh_buffer), new_spec, topology);
     DeviceStorage reinterpreted_storage(input_tensor.device_storage(), std::move(reinterpreted));

@@ -4,6 +4,7 @@
 
 #include <tt_stl/fmt.hpp>
 #include <tt_stl/assert.hpp>
+#include <tt_stl/reflection.hpp>
 #include <tt-metalium/tensor/spec/layout/tensor_layout.hpp>
 
 #include <tt-metalium/math.hpp>
@@ -453,7 +454,19 @@ TensorLayoutImpl& TensorLayout::impl() {
     if (impl_.use_count() > 1) {
         impl_ = std::make_shared<TensorLayoutImpl>(*impl_);  // copy on write
     }
+    impl_->hash_memo_.reset();  // the caller may write
     return *impl_;
+}
+
+std::size_t TensorLayout::to_hash() const {
+    const TensorLayoutImpl& i = impl();
+    uint64_t h = i.hash_memo_.get();
+    if (h == 0) {
+        // As ttsl::hash::hash_object hashes attribute_values() (dtype, page config, memory config, alignment), in order.
+        h = ttsl::hash::hash_objects(0, i.get_data_type(), i.get_page_config(), i.get_memory_config(), i.get_alignment());
+        i.hash_memo_.set(h);
+    }
+    return h;
 }
 
 const TensorLayoutImpl& TensorLayout::impl() const {

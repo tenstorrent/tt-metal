@@ -4,6 +4,8 @@
 
 #pragma once
 
+#include <tt_stl/span.hpp>
+
 #include <memory>
 #include <optional>
 #include <string>
@@ -70,6 +72,13 @@ public:
         uint64_t runtime_id,
         std::string_view operation_name,
         std::vector<TensorSpec> tensor_specs,
+        std::optional<distributed::MeshTraceId> trace_id = std::nullopt) noexcept;
+    // The same with the specs by pointer: an entry keeps interned specs, so a spec is copied only the first time.
+    static void emit_debug_entry(
+        const distributed::MeshWorkloadImpl* mesh_workload,
+        uint64_t runtime_id,
+        std::string_view operation_name,
+        ttsl::Span<const TensorSpec* const> tensor_specs,
         std::optional<distributed::MeshTraceId> trace_id = std::nullopt) noexcept;
     static void release_trace(distributed::MeshTraceId trace_id) noexcept;
 

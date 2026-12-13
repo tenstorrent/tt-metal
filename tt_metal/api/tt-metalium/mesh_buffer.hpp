@@ -97,6 +97,13 @@ public:
         const DeviceLocalBufferConfig& device_local_config,
         MeshDevice* mesh_device,
         std::optional<DeviceAddr> address = std::nullopt);
+
+    // A non-owning MeshBuffer over `source`'s allocation with `source`'s configuration: what
+    // create(source.global_config(), source.device_local_config(), source.device(), source.address()) makes (a view of
+    // a tensor's buffer), sharing `source`'s per-device Buffer objects (non-owning views of the same address, with the
+    // same configuration) instead of creating new ones per device.
+    static std::shared_ptr<MeshBuffer> create_view(const MeshBuffer& source);
+
     ~MeshBuffer();
 
     // MeshBuffer manages device memory and owns the backing allocation. Copying would create
