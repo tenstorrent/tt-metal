@@ -652,3 +652,25 @@ Port-arm plan (nothing edited, staged or sent at 08:51 PST):
 - NEXT: when $TTP_RUN_DIR/chain1770.rc exists: read port-t1770lx-served-mm4all.txt, proof line, secs1770.py, note
   `ROWS port arm a2:` (+ sulphur reply); clean the lane (ledger 9962); obligation progress; hand off `waiting` on
   lxlong243b with on_pass_cmd `bash tt-project/t1740/lx243.sh`.
+
+## Run 6991, 09:25 PST 12-13: arm a2 waits on the lane lock (7th compaction)
+
+- Arm a2 (`t1770lx-served-mm4all`, tag `port-mm4all`: SDPA, QKV and FF_UP multiplies at HiFi4) is NOT rendered yet. The chain
+  `chain1770` (detached, log and rc in tt-project/state/runs/6991/chain1770.{log,rc}) went on to it at 09:18:54 PST because
+  arm a left seed 42 at +4.66. Lane yyz2-d30u08 is held by Quad task 15829 since 09:18 PST; go1740.sh's first round came
+  back 75 at 09:21:25 PST and it keeps trying (16 rounds of 150 s, about 40 to 80 min, then the chain ends with 75).
+- Nothing else changed since the 09:21 PST section: stock and arm a rows stand, `NEED code: fold precision` is sent.
+- lxlong243b on yyz2-c31u02 at 09:20 PST: running, forward 0 of 4, no rc file; /mnt/raid 383 G free; our folder 65 G.
+- Order o788 (message 5339): for tasks 1762 and 1772; nothing changed here for it.
+
+NEXT (in this order):
+1. When tt-project/state/runs/6991/chain1770.rc exists: rc 0 -> `grep "^ROW\|^MAX" /home/smarton/fasth3/data/t1740/swap/read/port-t1770lx-served-mm4all.txt`,
+   proof line `grep -a "T1770 mm arm" /home/smarton/fasth3/data/t1740/swap/out/t1770lx-served-mm4all/run.log` (expect qkv=HiFi4 ff1=HiFi4),
+   seconds `python_env/bin/python tt-project/t1740/swap/secs1770.py t1770lx-served-mm4all`; note `ROWS port arm a2:` and a reply to
+   sulphur (`ttp note --reply 2d7faed7a749c5f4`, under 1000 characters). rc 75 -> the lane stayed busy for all rounds: start
+   the chain again (`ttp detach chain1770b --idle-ok "waits on the lane lock" -- bash tt-project/t1740/swap/chain1770.sh`; the
+   stock and arm a clips are kept, it skips to a2). Other rc: quote the job log's last 20 lines and first error line.
+2. Then clean the lane: `tt-project/harness/bin/ttp lock yyz2-d30u08 -- bash /home/smarton/fasth3/tt-metal/tt-project/t1740/swap/cleanlane1770.sh yyz2-d30u08 9962`.
+3. Then wait on lxlong243b (retry_when: `ttp detach --check --host yyz2-c31u02 --mirror <run dir> /mnt/raid/smarton/fasth3-t1740/detach/lxlong243b.rc`),
+   on pass `bash tt-project/t1740/lx243.sh`, read /home/smarton/fasth3/data/t1740/lx243/rows.txt, note `ROWS swap next:`, reply to
+   sulphur, remove /mnt/raid/smarton/fasth3-t1740 on yyz2-c31u02, close ledger 9900, `ttp obligation receipt o772`.
