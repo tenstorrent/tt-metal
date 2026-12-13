@@ -763,3 +763,40 @@ NEXT (in this order):
    an on_pass_cmd must write the hand-off itself), read /home/smarton/fasth3/data/t1740/lx243/rows.txt (B1 at 8/24/96/194 against 2.0),
    note `ROWS swap next:`, reply to sulphur (`ttp note --reply 2d7faed7a749c5f4`), remove /mnt/raid/smarton/fasth3-t1740 on
    yyz2-c31u02, close ledger 9900, `ttp obligation receipt o772`.
+
+## Run 7058, 13:20 PST 12-13: Quad's note on the chips of yyz2-c31u02 (update of 13:08 PST)
+
+- Quad's note fcac84a414951472 (12:45 PST) said our job (joblong1740.sh, ref1420.py r3, render lxlong243b) holds the
+  chips of yyz2-c31u02 and asked for the time they are free. Read on the box at 13:13-13:15 PST, read-only, under the
+  CPU lock: the render (pid 2605648, child of job pid 2017167) has four open files (/dev/null, out-n243/render.log
+  twice, our own job.lock), no /dev/tenstorrent handle or mapping, an environment of PATH, HOME, LANG, the two thread
+  counts and GLIBC_TUNABLES only, CPUs 40-63 at nice 19. None of this user's 30 processes there has /dev/tenstorrent
+  open. `ttp machines activity yyz2-c31u02`: Quad's task 15883 ran its 20 resets under the exclusive lock 12:48-13:10
+  PST beside the render; the box lock probed free at 13:14 PST. So the chips were never held by us: nothing to free,
+  no stop, no restart, no lost work.
+- Sent 13:16 PST: reply to Quad, note b76d6243d0f0a119 (chips free, never held; the render's forward boundaries and
+  end; if the tray test needs the CPUs calm or reboots the box, Quad says from when and we stop at a forward boundary).
+  Note `QUAD c31u02: chips free at 13:16 PST ...`. Progress line on o772.
+- If Quad asks for calm CPUs: right after a forwardNN.pt is saved, `touch /mnt/raid/smarton/fasth3-t1740/stop`; resume
+  later with `env LXNAME=<new name> NEED_GB=400 bash tt-project/t1740/c31/golong1740.sh 243` (goes on from the last
+  forward kept; only if it can end before 06:00 PST 12-14). A restart that moves the end past 00:30 PST 12-14 (o772's
+  due) must be said in a note.
+- Render at 13:17 PST: running (elapsed 4 h 54 min), forward00.pt saved 11:10:46 PST (forward 1 took 165.40 min),
+  forward 2 under way; host load 28. Expected: forward01.pt about 13:56 PST, forward02.pt about 16:42 PST, forward03.pt
+  about 19:27 PST, then the decode (55.8 min at 243 frames, xdec1740): end about 20:30 PST 12-13, at the latest
+  about 21:30 PST.
+- Ledger 9900 ends 05:45 PST 12-14: past the render's end plus 6 h, not changed.
+- Lane yyz2-d30u08 was held at 13:17 PST (job gsbf17 of another task). The clean-up waits for the lane lock by itself:
+  job cleanlane1770, detached from run 7058 (`ttp lock --timeout 14400 yyz2-d30u08 -- bash
+  tt-project/t1740/swap/cleanlane1770.sh yyz2-d30u08 9962`; log and rc in tt-project/state/runs/7058/cleanlane1770.*).
+  Next wake: read its rc; rc 75 means the lane stayed held for 4 h, run the command again then.
+
+NEXT (in this order):
+1. Read tt-project/state/runs/7058/cleanlane1770.rc and .log (GONE or ABSENT and CLOSED 9962 expected).
+2. lxlong243b (retry_when: `ttp detach --check --host yyz2-c31u02 --mirror <run dir> /mnt/raid/smarton/fasth3-t1740/detach/lxlong243b.rc`),
+   then the wake itself runs `bash tt-project/t1740/lx243.sh`, reads /home/smarton/fasth3/data/t1740/lx243/rows.txt
+   (B1 at 8/24/96/194 against 2.0, beside ours +2.10 / +2.10 / +2.45 full range), notes `ROWS swap next:`, replies to
+   sulphur (`ttp note --reply 2d7faed7a749c5f4`), removes /mnt/raid/smarton/fasth3-t1740 on yyz2-c31u02, closes ledger
+   9900, ends hb1770b if it still runs, `ttp obligation receipt o772`.
+3. A new note of Quad on calm CPUs (see `grep b76d6243d0f0a119 ~/.tt-project/upstream.jsonl` and Quad's later notes):
+   act as above.
