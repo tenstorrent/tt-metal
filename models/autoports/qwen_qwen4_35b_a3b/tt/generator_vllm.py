@@ -554,12 +554,21 @@ class Qwen4TTForCausalLM:
                 self._venc = VT.Qwen4VisionTT(self.model.mesh, host)
                 mx = int(os.environ.get("QWEN4_VENC_MAX_TOKENS", "8192"))  # 8 MP cap = 8192 tokens of 32x32 px
                 buckets = VT.serve_buckets(mx, quantum=32 * self._venc.nd)
+                # video (QWEN4_VIDEO=1): temporal groups up to QWEN4_VENC_GROUP_MAX tokens run nd at a time, one per
+                # chip (encode_groups, own buckets); larger groups go one at a time through the image path
+                gmax = int(os.environ.get("QWEN4_VENC_GROUP_MAX", "2048"))
+                gbuckets = VT.serve_buckets(gmax, quantum=32) if os.environ.get("QWEN4_VIDEO", "0") == "1" else []
 
-                def warm(enc=self._venc, buckets=buckets):
+                def warm(enc=self._venc, buckets=buckets, gbuckets=gbuckets):
                     t1 = time.time()
                     per = enc.warm(buckets)
                     logger.info(f"Qwen4 vision encoder (device) warmed {len(per)} buckets in {time.time() - t1:.1f}s: "
                                 f"{ {k: round(v, 2) for k, v in per.items()} }")  # fmt: skip
+                    if gbuckets:
+                        t1 = time.time()
+                        per = enc.warm_groups(gbuckets)
+                        logger.info(f"Qwen4 vision encoder (device) warmed {len(per)} video group buckets in "
+                                    f"{time.time() - t1:.1f}s: { {k: round(v, 2) for k, v in per.items()} }")  # fmt: skip
 
                 self.model.pre_capture_hooks = list(getattr(self.model, "pre_capture_hooks", [])) + [warm]
                 logger.info(f"Qwen4 vision encoder (device, sp={self._venc.sp}) loaded in {time.time() - t0:.1f}s; "
@@ -570,53 +579,82 @@ class Qwen4TTForCausalLM:
         return self._venc
 
     def _mm_rows(self, tokens, starts, ends, kw):
-        """Per prefill row: None (no image) or dict(P3, img_pos, img_emb, embed, delta) for Prefill.run. The plugin's
-        multimodal kwargs are lists aligned with the rows (None for a text-only row), each a list per item in prompt
-        order: pixel_values (None when the item lies in a cached prefix), image_grid_thw (always), and the item's
-        placeholder offset / length / identifier. Positions come from the whole token history and every item's grid."""
-        from models.autoports.qwen_qwen4_35b_a3b.tt.vision_host import IMAGE_TOKEN, mrope_delta, rope_index
+        """Per prefill row: None (no image / video) or dict(P3, img_pos, img_emb, embed, delta) for Prefill.run. The
+        plugin's multimodal kwargs are lists aligned with the rows (None for a text-only row), each a list per item in
+        prompt order (images and videos interleaved; the other modality's fields are None on an item): pixel_values /
+        image_grid_thw, pixel_values_videos / video_grid_thw (pixels None when the item lies in a cached prefix, grids
+        always), and the item's placeholder offset / length / identifier. A video item (t, h, w) is t temporal groups,
+        each its own placeholder run between timestamp text, encoded as an image (1, h, w) (the tower attends within a
+        group only; its pixel rows are the item's rows [g*h*w, (g+1)*h*w)). Positions come from the whole token history
+        and every run's grid."""
+        from models.autoports.qwen_qwen4_35b_a3b.tt.vision_host import IMAGE_TOKEN, VIDEO_TOKEN, mrope_delta, rope_index
 
-        grids_all = kw.get("image_grid_thw")
         n = len(ends)
-        if not grids_all or all(g is None for g in grids_all):
+        gi_all = kw.get("image_grid_thw") or [None] * n
+        gv_all = kw.get("video_grid_thw") or [None] * n
+        if all(not a and not b for a, b in zip(gi_all, gv_all)):
             return None, [0] * n
         pvs_all = kw.get("pixel_values") or [None] * n
+        pvv_all = kw.get("pixel_values_videos") or [None] * n
         offs_all = kw.get("mm_placeholder_offsets") or [None] * n
         idents_all = kw.get("mm_identifiers") or [None] * n
         rows, deltas = [], []
         for i in range(n):
-            g = grids_all[i]
-            if not g:
+            gi, gv = gi_all[i] or [], gv_all[i] or []
+            n_items = max(len(gi), len(gv))
+            if not n_items:
                 rows.append(None)
                 deltas.append(0)
                 continue
-            grids = [tuple(int(v) for v in torch.as_tensor(x).reshape(-1)[:3]) for x in g]
+            pvs, pvv = pvs_all[i] or [None] * n_items, pvv_all[i] or [None] * n_items
+            idents, offs = idents_all[i] or [None] * n_items, offs_all[i]
+            units = []  # one per placeholder run, in prompt order
+            for k in range(n_items):
+                ig = gi[k] if k < len(gi) else None
+                vg = gv[k] if k < len(gv) else None
+                if ig is not None:
+                    units.append(dict(kind=IMAGE_TOKEN, grid=tuple(int(v) for v in torch.as_tensor(ig).reshape(-1)[:3]),
+                                      pv=pvs[k], key=idents[k], item=k))  # fmt: skip
+                elif vg is not None:
+                    t, h, w = (int(v) for v in torch.as_tensor(vg).reshape(-1)[:3])
+                    p = pvv[k]
+                    for g in range(t):
+                        units.append(dict(kind=VIDEO_TOKEN, grid=(1, h, w), item=k,
+                                          pv=None if p is None else p[g * h * w:(g + 1) * h * w],
+                                          key=None if idents[k] is None else f"{idents[k]}#g{g}"))  # fmt: skip
+            grids = [u["grid"] for u in units]
             e, s0 = int(ends[i]), int(starts[i])
             ids = torch.as_tensor(tokens[i]).reshape(-1)[:e].to(torch.int64)
             P3, _ = rope_index(ids, grids, partial_tail=True)
             delta = mrope_delta(grids)
-            # placeholder runs (one per item, in order) -> the items this chunk touches need encoder rows
-            is_img = (ids == IMAGE_TOKEN).to(torch.int8)
-            edges = torch.diff(torch.cat([torch.zeros(1, dtype=torch.int8), is_img, torch.zeros(1, dtype=torch.int8)]))
-            run_s = torch.nonzero(edges == 1).reshape(-1).tolist()
-            run_e = torch.nonzero(edges == -1).reshape(-1).tolist()
+            # placeholder runs (one per image, one per video group, in order; a change of pad kind starts a new run)
+            kind = torch.where(ids == IMAGE_TOKEN, 1, torch.where(ids == VIDEO_TOKEN, 2, 0)).to(torch.int8)
+            z = torch.zeros(1, dtype=torch.int8)
+            prev, nxt = torch.cat([z, kind[:-1]]), torch.cat([kind[1:], z])
+            run_s = torch.nonzero((kind != 0) & (kind != prev)).reshape(-1).tolist()
+            run_e = (torch.nonzero((kind != 0) & (kind != nxt)).reshape(-1) + 1).tolist()
             pos_l, emb_l, lazy = [], [], False
             for k, (a, b) in enumerate(zip(run_s, run_e)):
                 if b <= s0:
                     continue  # before the chunk (computed earlier / cached prefix)
-                offs = offs_all[i]
-                if offs is not None and offs[k] is not None and int(offs[k]) != a:
-                    raise RuntimeError(f"row {i} image {k}: placeholder run at {a}, vLLM offset {offs[k]}")
-                ident = (idents_all[i] or [None] * len(g))[k]
+                u = units[k]
+                if int(ids[a]) != u["kind"]:
+                    raise RuntimeError(f"row {i} run {k} at {a}: pad {int(ids[a])} but item {u['item']} is {u['kind']}")
+                if u["kind"] == IMAGE_TOKEN and offs is not None and offs[u["item"]] is not None \
+                        and int(offs[u["item"]]) != a:  # fmt: skip
+                    raise RuntimeError(f"row {i} image {u['item']}: placeholder run at {a}, vLLM offset {offs[u['item']]}")
+                ident = u["key"]
                 emb = self._venc_cache.get(ident) if (ident is not None and hasattr(self, "_venc_cache")) else None
+                if emb is None and u["kind"] == VIDEO_TOKEN and getattr(self, "_venc_device", False):
+                    emb = self._video_batches(units, k, i)  # this group's PendingGroup (batched with its neighbours)
                 if emb is None:
-                    pv = (pvs_all[i] or [None] * len(g))[k]
+                    pv = u["pv"]
                     if pv is None:
-                        raise RuntimeError(f"row {i} image {k} at {a}..{b} is in the chunk but has no pixel_values")
+                        raise RuntimeError(f"row {i} run {k} (item {u['item']}) at {a}..{b} is in the chunk but has no pixels")
                     if getattr(self, "_venc_device", False):
                         from models.autoports.qwen_qwen4_35b_a3b.tt.vision_tt import Pending
 
-                        emb = Pending(self._vision_encoder(), pv, grids[k])  # encoded by the generator, parked
+                        emb = Pending(self._vision_encoder(), pv, u["grid"])  # encoded by the generator, parked
                         lazy = True
                     else:
                         t1 = time.time()
@@ -626,7 +664,7 @@ class Qwen4TTForCausalLM:
                         torch.set_num_threads(int(os.environ.get("QWEN4_VENC_THREADS", "8")))
                         try:
                             with torch.inference_mode():
-                                emb = self._vision_encoder()(torch.as_tensor(pv), torch.tensor([grids[k]]))
+                                emb = self._vision_encoder()(torch.as_tensor(pv), torch.tensor([u["grid"]]))
                         finally:
                             torch.set_num_threads(nth)
                         self._log_step(kind="vision", tokens=int(emb.shape[0]), threads=int(os.environ.get("QWEN4_VENC_THREADS", "8")),
@@ -635,26 +673,60 @@ class Qwen4TTForCausalLM:
                         self._venc_cache[ident] = emb
                 elif not isinstance(emb, torch.Tensor):
                     lazy = True  # a Pending from an earlier chunk (resolved by then; LazyRows handles both)
-                full = grids[k][0] * (grids[k][1] // 2) * (grids[k][2] // 2)
+                gt, gh, gw = u["grid"]
+                full = gt * (gh // 2) * (gw // 2)
                 assert emb.shape[0] == full, (emb.shape, full)
                 pos_l.append(torch.arange(a, b))
-                emb_l.append((emb, b - a))  # a run cut by the chunk end holds the item's first b - a rows
+                emb_l.append((emb, b - a))  # a run cut by the chunk end holds the unit's first b - a rows
                 if ident is not None:
-                    if b - a == full:  # the item ends in this chunk: no later chunk needs its rows
+                    if b - a == full:  # the unit ends in this chunk: no later chunk needs its rows
                         self._venc_cache.pop(ident, None)
-                    elif len(self._venc_cache) > 64:  # aborted prefills: drop the oldest
-                        self._venc_cache.pop(next(iter(self._venc_cache)))
+                    else:
+                        self._venc_evict(ident)
             img_pos = torch.cat(pos_l) if pos_l else torch.zeros(0, dtype=torch.long)
             if lazy:
                 from models.autoports.qwen_qwen4_35b_a3b.tt.vision_tt import LazyRows
 
                 img_emb = LazyRows(emb_l)  # called by Qwen4Generator.prefill after parking the L1
             else:
-                img_emb = torch.cat([e[:n] for e, n in emb_l]) if emb_l else torch.zeros(0, 2048)
+                img_emb = torch.cat([e[:m] for e, m in emb_l]) if emb_l else torch.zeros(0, 2048)
             rows.append(dict(P3=P3, img_pos=img_pos, img_emb=img_emb, embed=self.model.embed if self.real else None,
                              delta=delta))  # fmt: skip
             deltas.append(delta)
         return rows, deltas
+
+    def _venc_evict(self, keep, max_items=16):
+        """aborted prefills leave rows / pending groups behind: above max_items distinct items (a video's groups share
+        one item key "<id>#g<k>"), drop the oldest item's entries whole, never the item in progress"""
+        root = lambda key: str(key).split("#g")[0]  # noqa: E731
+        roots = list(dict.fromkeys(root(k_) for k_ in self._venc_cache))
+        while len(roots) > max_items:
+            old = next(r for r in roots if r != root(keep))
+            for k_ in [k_ for k_ in self._venc_cache if root(k_) == old]:
+                self._venc_cache.pop(k_)
+            roots.remove(old)
+
+    def _video_batches(self, units, k, i):
+        """device path, video unit k first seen: PendingGroups for the item's groups k.. (nd * P per GroupBatch, P per
+        chip); the other groups go to the identifier cache (later chunks find them there). None: no batching (group above
+        the group buckets, no identifier, or no pixels) -> the caller encodes the unit alone."""
+        enc = self._vision_encoder()
+        gb = getattr(enc, "gbuckets", None)
+        u = units[k]
+        _, h, w = u["grid"]
+        if not gb or (h // 2) * (w // 2) > gb[-1] or u["key"] is None or u["pv"] is None:
+            return None
+        from models.autoports.qwen_qwen4_35b_a3b.tt.vision_tt import GroupBatch, PendingGroup
+
+        same = [j for j in range(k, len(units)) if units[j]["item"] == u["item"] and units[j]["key"] is not None
+                and units[j]["pv"] is not None and units[j]["key"] not in self._venc_cache]  # fmt: skip
+        per = enc.nd * (enc.gpack((h, w)) if hasattr(enc, "gpack") else 1)  # P groups per chip (packed call)
+        for b0 in range(0, len(same), per):
+            js = same[b0:b0 + per]
+            batch = GroupBatch(enc, [units[j]["pv"] for j in js], (h, w))
+            for q, j in enumerate(js):
+                self._venc_cache[units[j]["key"]] = PendingGroup(batch, q)
+        return self._venc_cache[u["key"]]
 
     def _prefill_real(self, tokens, starts, ends, page_table, slots, mamba_state, sampling_params, t0, final_mask=None,
                       mm=None, deltas=None):  # fmt: skip

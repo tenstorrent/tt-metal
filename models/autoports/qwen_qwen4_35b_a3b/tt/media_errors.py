@@ -98,4 +98,48 @@ def install():
             return None
 
     BaseRenderer._process_multimodal = process_multimodal
+    _install_video_decode_fit()
     _installed = True
+
+
+def _install_video_decode_fit():
+    """QWEN4_VIDEO_DECODE_FIT (default 0.9): the Qwen3-VL video loader samples 2 fps (<= 768 frames) and decodes every
+    sampled frame at the source resolution, so a 720p video over ~2:09 (1080p over ~58 s) exceeds
+    VLLM_MAX_MEDIA_REQUEST_DECODE_BYTES and gets a 400. Thin the sampled frames uniformly (even count) so that
+    frames * W * H * 3 <= FIT * limit (the rest stays for images in the same request). Timestamps follow the frames
+    actually read. The frames are resized to the same token budget afterwards, so fewer, larger frames."""
+    import logging
+    import os
+
+    import numpy as np
+
+    frac = float(os.environ.get("QWEN4_VIDEO_DECODE_FIT", "0.9"))
+    if frac <= 0:
+        return
+    try:
+        import cv2
+        from vllm import envs
+        from vllm.multimodal import video as Vmod
+
+        QB = Vmod.Qwen3VLVideoBackend
+        orig = QB.read_frames.__func__
+    except Exception as e:  # noqa: BLE001  (vLLM layout differs: keep stock behaviour)
+        logging.getLogger(__name__).warning("qwen4 video decode fit not installed: %r", e)
+        return
+    log = logging.getLogger(__name__)
+
+    def read_frames(cls, cap, frame_idx, total_frames_num, *, frame_recovery=False):
+        lim = envs.VLLM_MAX_MEDIA_REQUEST_DECODE_BYTES
+        w, h = int(cap.get(cv2.CAP_PROP_FRAME_WIDTH)), int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT))
+        uniq = sorted(set(frame_idx))
+        if lim > 0 and w > 0 and h > 0:
+            fit = int(lim * frac) // (w * h * 3)
+            fit -= fit % 2
+            if len(uniq) > fit >= 4:
+                sel = np.linspace(0, len(uniq) - 1, fit).round().astype(int)
+                log.info("qwen4 video decode fit: %d -> %d frames (%dx%d, budget %.0f MB)", len(uniq), fit, w, h,
+                         lim * frac / 1e6)  # fmt: skip
+                frame_idx = [uniq[i] for i in sel]
+        return orig(cls, cap, frame_idx, total_frames_num, frame_recovery=frame_recovery)
+
+    QB.read_frames = classmethod(read_frames)

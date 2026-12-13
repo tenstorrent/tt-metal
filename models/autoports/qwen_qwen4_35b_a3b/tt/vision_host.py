@@ -181,14 +181,14 @@ def mrope_delta(grids, merge=2):
 
 
 def rope_index(input_ids, grids, merge=2, image_token=IMAGE_TOKEN, video_token=VIDEO_TOKEN, partial_tail=False):
-    """3D (t, h, w) M-RoPE positions of one prompt, as HF Qwen4MoeModel.get_rope_index for images.
-    input_ids [L] (with the <|image_pad|> placeholders expanded); grids: list of (t, h, w) per image in order.
+    """3D (t, h, w) M-RoPE positions of one prompt, as HF Qwen4MoeModel.get_rope_index (transformers 5.26).
+    input_ids [L] (with the <|image_pad|> / <|video_pad|> placeholders expanded); grids: (t, h, w) per placeholder run in
+    prompt order, videos already split into their temporal groups as (1, h, w) each (see ordered_grids; HF does the same
+    split: every group sits between its own timestamp text and vision_start / vision_end, positioned like an image).
     Returns P3 [3, L] int64 and delta = max(P3) + 1 - L (decode position = index + delta)."""
     ids = torch.as_tensor(input_ids).reshape(-1)
     L = ids.numel()
-    is_img = (ids == image_token).tolist()
-    if (ids == video_token).any():
-        raise NotImplementedError("video input")
+    is_img = ((ids == image_token) | (ids == video_token)).tolist()
     P3 = torch.empty(3, L, dtype=torch.long)
     pos, i, gi = 0, 0, 0
     while i < L:
@@ -219,6 +219,25 @@ def rope_index(input_ids, grids, merge=2, image_token=IMAGE_TOKEN, video_token=V
     assert gi == len(grids) or partial_tail, (gi, len(grids))
     delta = int(P3.max()) + 1 - L if L else 0
     return P3, delta
+
+
+def ordered_grids(input_ids, image_grids=None, video_grids=None, image_token=IMAGE_TOKEN, video_token=VIDEO_TOKEN):
+    """the per-run grid list rope_index wants: image grids and video temporal groups (t, h, w) -> t x (1, h, w), in the
+    order their placeholder runs appear in input_ids"""
+    ids = torch.as_tensor(input_ids).reshape(-1).tolist()
+    im = iter([tuple(int(v) for v in g) for g in (image_grids if image_grids is not None else [])])
+    vg = []
+    for g in video_grids if video_grids is not None else []:
+        t, h, w = (int(v) for v in g)
+        vg += [(1, h, w)] * t
+    vi = iter(vg)
+    out, prev = [], None
+    for x in ids:
+        kind = 1 if x == image_token else 2 if x == video_token else 0
+        if kind and kind != prev:
+            out.append(next(im) if kind == 1 else next(vi))
+        prev = kind
+    return out
 
 
 def mrope_cos_sin32(P3, theta=1.0e7, rot=64, section=(11, 11, 10)):

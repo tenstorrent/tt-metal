@@ -38,6 +38,66 @@ ATT_BYTES = int(os.environ.get("QWEN4_VENC_ATT_MB", "256")) << 20
 # all-gathered right before their matmul, then freed (a transient <= ~10 MB, off the serving DRAM peak)
 WSHARD = os.environ.get("QWEN4_VENC_WSHARD", "1") == "1"
 SPLIT = os.environ.get("QWEN4_VENC_SPLIT", "1") == "1"  # 0: plain fp32-operand matmuls (truncated operands, faster)
+# attention speed knobs (tests/probe_att.py measures them; defaults = the gated path): math fidelity of the hi.hi
+# product (FID_MAIN) and of the two correction products (FID_CORR; SEP=1 runs them as separate matmuls so they can use
+# a lower fidelity: they are 2^-8 of the main term)
+_FID = {"4": "HiFi4", "3": "HiFi3", "2": "HiFi2", "0": "LoFi"}
+FID_MAIN = os.environ.get("QWEN4_VENC_FID_MAIN", "4")
+FID_CORR = os.environ.get("QWEN4_VENC_FID_CORR", "4")
+ATT_SEP = os.environ.get("QWEN4_VENC_ATT_SEP", "0") == "1"
+# PACK=1: the 72 real lanes (+ mask / denominator lane) of each split block packed before the attention matmuls:
+# QK inner 384 -> 224, PV widths 256 + 128 -> 160 + 96 (~40 % fewer attention FLOPs); packing / unpacking are exact 0/1
+# selection matmuls on bf16 operands (tests/probe_att.py variant "packed")
+ATT_PACK = os.environ.get("QWEN4_VENC_ATT_PACK", "0") == "1"
+# GRID=1: pass the full compute grid as core_grid to the attention matmuls (probe_att 8 MP: 1.97 -> 0.73 s per layer,
+# same numerics); MM_GRID=1: the same for the weight matmuls
+ATT_GRID = os.environ.get("QWEN4_VENC_ATT_GRID", "1") == "1"  # default on: 8 MP tower 54.7 -> 21.4 s, same numerics (E1 g1)
+MM_GRID = os.environ.get("QWEN4_VENC_MM_GRID", "0") == "1"
+# SDPA=1: flash attention (ttnn chunked SDPA, paged; scores stay in L1) on the split operands Q3 = [qh | qh | ql],
+# K3 = [kh | kl | kh] (exact split scores), V3 = [vh | vl | 0]; heads as batch, Q at absolute positions [Np, Np + R)
+# over K = [K3 (Np) ; Rp mask-lane padded keys] so causal-by-position == all Np keys. Built with
+# TTNN_NANBEIGE_PRECISION=1 set around the call only (fp32 online softmax state). Loses P and the output to bf16
+# (probe_att 8 MP: 0.278 vs 0.733 s per layer, rel 4.6e-3 vs 1.0e-3). Default off until gated.
+ATT_SDPA = os.environ.get("QWEN4_VENC_ATT_SDPA", "0") == "1"
+SDPA_BLK = 32
+# heads per SDPA call: the most (dividing 16) whose Q3 / K3 / V3 copies fit SDPA_MB (E1 8 MP: peak act ~1.04 GB +
+# 0.085 GB per head in a call; 16 heads 9.1 s / 2.50 GB, 4: 13.3 s / 1.48 GB, current path 21.4 s / 1.78 GB). HG > 0 forces.
+SDPA_HG = int(os.environ.get("QWEN4_VENC_SDPA_HG", "0"))
+SDPA_MB = int(os.environ.get("QWEN4_VENC_SDPA_MB", "768"))
+REAL_LANES = list(range(0, 36)) + list(range(HALF, HALF + 36))
+# video packing: P temporal groups per chip in one encode_groups call (block-diagonal attention). Group id g of a row in
+# binary on pad-lane pairs (GA[b], GB[b]): q = (bit, 1 - bit), k = ((1 - bit), bit) * MASK_VAL, so q.k adds MASK_VAL
+# once per differing bit (another group's key is masked like a padded key). q / k biases are 1 on these lanes and the
+# lanes take their value from cos / cos_k, which are 0 there for every image row (exact 0 contribution: image path
+# unchanged). GPACK_TOK: per-chip token budget of a packed call (0: one group per chip, as before).
+GROUP_BITS = 6
+GA = [40 + b for b in range(GROUP_BITS)]
+GB = [HALF + 40 + b for b in range(GROUP_BITS)]
+GPACK_TOK = int(os.environ.get("QWEN4_VENC_GPACK_TOK", "512"))  # device sweep ms per 28-token group 256: 9.7, 512: 10.8, 1024: 15, 2048: 24, unpacked 16; served 60 min video encoder 512: 5.1 s in 6 calls, 256: 5.0-5.7 s in 11-12 calls
+
+
+def pack_mats():
+    """SQ [384, 224]: [qh | qh | ql] -> [qh real + mask lane | qh real | ql real | 0]; SV1 [256, 160]: [vh | vl] ->
+    [vh real + den lane | vl real | 0]; SV2 [128, 96]: vh -> vh real + den lane; U1 [160, 128], U2 [96, 128]: back to the
+    128-lane layout (vh and vl columns land on the same lanes and are summed)"""
+    SQ = torch.zeros(384, 224)
+    for j, l in enumerate(REAL_LANES + [MASK_LANE]):
+        SQ[l, j] = 1
+    for j, l in enumerate(REAL_LANES):
+        SQ[HP + l, 73 + j] = 1
+        SQ[2 * HP + l, 145 + j] = 1
+    SV1, U1 = torch.zeros(256, 160), torch.zeros(160, 128)
+    for j, l in enumerate(REAL_LANES + [HP - 1]):
+        SV1[l, j] = 1
+        U1[j, l] = 1
+    for j, l in enumerate(REAL_LANES):
+        SV1[HP + l, 73 + j] = 1
+        U1[73 + j, l] = 1
+    SV2, U2 = torch.zeros(128, 96), torch.zeros(96, 128)
+    for j, l in enumerate(REAL_LANES + [HP - 1]):
+        SV2[l, j] = 1
+        U2[j, l] = 1
+    return SQ, SV1, SV2, U1, U2
 
 
 def px32(pix):
@@ -59,6 +119,8 @@ class Qwen4VisionTT:
         c = self.c
         assert c.head_dim == 72 and c.merge == 2, (c.head_dim, c.merge)
         self.buckets = None  # serving: the warmed T buckets (every image pads to one); None: _bucket_T
+        self.gbuckets = None  # serving: the warmed T buckets of encode_groups (video temporal groups)
+        self._grp = False  # inside encode_groups: every chip holds one whole group, attention stays local
         self.px_exact = (os.environ.get("QWEN4_VENC_PX32", "1") == "1") if px_exact is None else px_exact
         self.rep = ttnn.ReplicateTensorToMesh(mesh)
         # SP: sequence parallel over the mesh: chip c owns merged tokens [c*T/4, (c+1)*T/4) (its 4 patch groups),
@@ -69,10 +131,14 @@ class Qwen4VisionTT:
         self.ck = ttnn.init_device_compute_kernel_config(
             mesh.arch(), math_fidelity=ttnn.MathFidelity.HiFi4, fp32_dest_acc_en=True, packer_l1_acc=True,
             math_approx_mode=False)  # fmt: skip
-        # explicit full compute grid on the attention matmuls (QWEN4_VENC_ATT_GRID, default on): 8 MP tower 54.7 -> 21.4 s
-        # (tests/probe_att.py: 1.97 -> 0.73 s per layer), same numerics (E1 rel identical), same activation peak
         g_ = mesh.compute_with_storage_grid_size()
-        self.att_kw = {"core_grid": ttnn.CoreGrid(y=g_.y, x=g_.x)} if os.environ.get("QWEN4_VENC_ATT_GRID", "1") == "1" else {}
+        self.cgrid = ttnn.CoreGrid(y=g_.y, x=g_.x)
+        self.att_kw = {"core_grid": self.cgrid} if ATT_GRID else {}
+        self.mm_kw = {"core_grid": self.cgrid} if MM_GRID else {}
+        self.ck_att = self._ck(FID_MAIN)
+        self._sdpa_c = {}  # (Np, Rp, hg) -> (page table, chunk start); 'pad' -> (K pad block, V pad block)
+        self.ncalls = {}  # encode_one / encode_groups calls (the adapter logs them per prefill step)
+        self.ck_corr = self._ck(FID_CORR)
         self.wshard = WSHARD and self.nd > 1
         # K shards must be whole tiles per chip: pad the MLP width to 32 * nd (zero rows / columns: exact)
         q_ = 32 * self.nd if self.wshard else 32
@@ -82,6 +148,11 @@ class Qwen4VisionTT:
         self._load()
         self.load_s = time.time() - t0
 
+    def _ck(self, f):
+        return ttnn.init_device_compute_kernel_config(
+            self.mesh.arch(), math_fidelity=getattr(ttnn.MathFidelity, _FID[f]), fp32_dest_acc_en=True,
+            packer_l1_acc=True, math_approx_mode=False)  # fmt: skip
+
     # ------------------------------------------------------------------------------------------------- weights
     def _t(self, x, dtype=ttnn.float32, mapper=None):
         return ttnn.from_torch(x.contiguous(), dtype=dtype, layout=ttnn.TILE_LAYOUT, device=self.mesh,
@@ -89,7 +160,7 @@ class Qwen4VisionTT:
 
     def _gather(self, x):
         """[1, H, R, 128] local rows -> [1, H, nd*R, 128] on every chip (global row order)"""
-        if self.nd == 1:
+        if self.nd == 1 or self._grp:
             return x
         return ttnn.all_gather(x, 2, cluster_axis=1, topology=ttnn.Topology.Linear, memory_config=ttnn.DRAM_MEMORY_CONFIG)
 
@@ -145,6 +216,7 @@ class Qwen4VisionTT:
                     b_[:, HP - 1] = 1.0
                 else:  # lane 126 = 1: q's stays 1 (cos 1 on pad lanes), k's becomes the key's mask value (cos_k lane 126)
                     b_[:, MASK_LANE] = 1.0
+                    b_[:, GA + GB] = 1.0  # video group lanes (value from cos / cos_k; 0 for images)
                 b_ = b_.reshape(-1)
                 L["w" + n], L["b" + n] = self._w(w_), self._row(b_)
             wo = W[p + "attn.proj.weight"].float().reshape(d, H, 2, 36)
@@ -162,6 +234,10 @@ class Qwen4VisionTT:
                 L[n + "_g"], L[n + "_b"] = self._row(W[p + n + ".weight"]), self._row(W[p + n + ".bias"])
             self.blocks.append(L)
         self.ones_d = self._t(torch.ones(c.hidden, 32), ttnn.bfloat16)
+        if ATT_PACK:
+            SQ, SV1, SV2, U1, U2 = pack_mats()
+            r4 = lambda m: self._t(m.reshape(1, 1, *m.shape), ttnn.bfloat16)  # noqa: E731
+            self.pk = dict(SQt=r4(SQ.t()), SQ=r4(SQ), SV1=r4(SV1), SV2=r4(SV2), U1=r4(U1), U2=r4(U2))
         self.mg_g, self.mg_b = self._row(W["merger.norm.weight"]), self._row(W["merger.norm.bias"])
         self.m_w1, self.m_b1 = self._w(W["merger.linear_fc1.weight"]), self._row(W["merger.linear_fc1.bias"])
         self.m_w2, self.m_b2 = self._w(W["merger.linear_fc2.weight"]), self._row(W["merger.linear_fc2.bias"])
@@ -183,24 +259,27 @@ class Qwen4VisionTT:
         ts = [self.w_patch, self.b_patch, self.ones_d, self.mg_g, self.mg_b, self.m_w1, self.m_b1, self.m_w2, self.m_b2]
         for L in self.blocks:
             ts += list(L.values())
+        ts += list(getattr(self, "pk", {}).values())
         for t_ in ts:
             ttnn.deallocate(t_)
         self.blocks = []
 
     # ------------------------------------------------------------------------------------------------- host prep
-    def prep(self, pixel_values, grid_thw):
-        """one image (t, h, w) -> host tensors in device row order (4 groups of T rows) + bookkeeping"""
+    def prep(self, pixel_values, grid_thw, nd=None, buckets=None):
+        """one image (t, h, w) -> host tensors in device row order (4 groups of T rows) + bookkeeping.
+        nd / buckets: the row layout's chip count and bucket list (default: the SP layout and self.buckets)"""
         c = self.c
         g = torch.as_tensor(grid_thw).reshape(-1, 3).long()
         assert g.shape[0] == 1, "one image per call"
         t, h, w = (int(v) for v in g[0])
         N = t * h * w
         ntok = N // 4
-        nd = self.nd
-        if self.buckets:
-            fit = [b for b in self.buckets if b >= ntok]
+        nd = self.nd if nd is None else nd
+        buckets = self.buckets if buckets is None else buckets
+        if buckets:
+            fit = [b for b in buckets if b >= ntok]
             if not fit:
-                raise ValueError(f"image of {ntok} tokens > the largest warmed vision bucket {self.buckets[-1]}")
+                raise ValueError(f"image of {ntok} tokens > the largest warmed vision bucket {buckets[-1]}")
             T = fit[0]
         else:
             T = _bucket_T(ntok, 32 * nd)
@@ -229,6 +308,7 @@ class Qwen4VisionTT:
             COS[:, half * HALF:half * HALF + 36] = 0.0
             COS[real, half * HALF:half * HALF + 36] = cosv[src]
             SIN[real, half * HALF:half * HALF + 36] = sinv[src]
+        COS[:, GA + GB] = 0.0  # group lanes off (encode_groups sets them when it packs groups)
         COSK = COS.clone()
         COSK[:, MASK_LANE] = torch.where(real, 0.0, MASK_VAL)
         return dict(T=T, ntok=ntok, Np=Np, pix=P.reshape(1, 1, Np, -1), pe=PE.reshape(1, 1, Np, -1),
@@ -256,11 +336,11 @@ class Qwen4VisionTT:
             self._wfree(wf)
             return y
         if not SPLIT:
-            y = ttnn.matmul(x, w, compute_kernel_config=self.ck, dtype=ttnn.float32)
+            y = ttnn.matmul(x, w, compute_kernel_config=self.ck, dtype=ttnn.float32, **self.mm_kw)
         else:
             hi, lo = self._split(x)
-            y = ttnn.matmul(hi, w, compute_kernel_config=self.ck, dtype=ttnn.float32)
-            y2 = ttnn.matmul(lo, w, compute_kernel_config=self.ck, dtype=ttnn.float32)
+            y = ttnn.matmul(hi, w, compute_kernel_config=self.ck, dtype=ttnn.float32, **self.mm_kw)
+            y2 = ttnn.matmul(lo, w, compute_kernel_config=self.ck, dtype=ttnn.float32, **self.mm_kw)
             ttnn.deallocate(hi)
             ttnn.deallocate(lo)
             y = ttnn.add(y, y2, output_tensor=y)
@@ -333,18 +413,133 @@ class Qwen4VisionTT:
         ttnn.deallocate(d)
         return lo
 
+    def _sdpa_consts(self, Np, Rp, hg):
+        """page table (padded key blocks of every head -> one shared masked block), chunk start, K / V pad block"""
+        key = (Np, Rp, hg)
+        if key not in self._sdpa_c:
+            nr, nb = Np // SDPA_BLK, (Np + Rp) // SDPA_BLK
+            pt = torch.tensor([[h * nr + j for j in range(nr)] + [hg * nr] * (nb - nr) for h in range(hg)], dtype=torch.int32)
+            rm = dict(layout=ttnn.ROW_MAJOR_LAYOUT, device=self.mesh, mesh_mapper=self.rep)
+            self._sdpa_c[key] = (ttnn.from_torch(pt, dtype=ttnn.int32, **rm),
+                                 ttnn.from_torch(torch.tensor([Np], dtype=torch.int32), dtype=ttnn.int32, **rm))  # fmt: skip
+        if "pad" not in self._sdpa_c:
+            kp = torch.zeros(1, 1, SDPA_BLK, 3 * HP)
+            kp[..., MASK_LANE] = MASK_VAL  # q lane MASK_LANE carries the (scaled) 1: padded keys -> exp 0
+            self._sdpa_c["pad"] = (self._t(kp, ttnn.bfloat16), self._t(torch.zeros(1, 1, SDPA_BLK, 3 * HP), ttnn.bfloat16))
+        return self._sdpa_c[key] + self._sdpa_c["pad"]
+
+    def _attn_sdpa(self, q, k, v, R):
+        """SDPA attention, SDPA_HG heads per call (the Q3 / K3 / V3 copies are the transient peak)"""
+        H = self.c.heads
+        kg, vg = self._gather(k), self._gather(v)
+        Np = R * (1 if self._grp else self.nd)
+        if SDPA_HG > 0 and H % SDPA_HG == 0:
+            hg = SDPA_HG
+        else:
+            per = (Np + R + 256) * 3 * HP * 2 * 3  # bytes per head: K3 + V3 (+ the concat source) bf16
+            hg = max([d for d in range(1, H + 1) if H % d == 0 and d * per <= SDPA_MB << 20] or [1])
+        qs = ttnn.multiply(q, self.c.head_dim ** -0.5)
+        Rp = -(-(Np + R) // (8 * SDPA_BLK)) * 8 * SDPA_BLK - Np  # page-table rows must be 32 B (8 blocks)
+        pt, cs, kpad, vpad = self._sdpa_consts(Np, Rp, hg)
+        qc = 128 if R % 128 == 0 else 64 if R % 64 == 0 else 32
+        kc = 128 if Np % 128 == 0 else qc
+        pc = ttnn.SDPAProgramConfig(compute_with_storage_grid_size=ttnn.CoreCoord(self.cgrid.x, self.cgrid.y),
+                                    q_chunk_size=qc, k_chunk_size=kc, exp_approx_mode=False)  # fmt: skip
+        outs = []
+        for h0 in range(0, H, hg):
+            sl = lambda t, n: t if hg == H else ttnn.slice(t, [0, h0, 0, 0], [1, h0 + hg, n, HP])  # noqa: E731
+            kx, vx, qx = sl(kg, Np), sl(vg, Np), sl(qs, R)
+            kh, kl = self._split(kx)
+            vh, vl = self._split(vx)
+            qh, ql = self._split(qx)
+            if hg != H:
+                for t_ in (kx, vx, qx):
+                    ttnn.deallocate(t_)
+            z = ttnn.zeros_like(vh)
+            Q3 = ttnn.concat([qh, qh, ql], dim=-1)
+            K3a = ttnn.concat([kh, kl, kh], dim=-1)
+            V3a = ttnn.concat([vh, vl, z], dim=-1)
+            for t_ in (qh, ql, kh, kl, vh, vl, z):
+                ttnn.deallocate(t_)
+            nr = Np // SDPA_BLK  # real key blocks per head; the padded blocks share the one pad block
+            K3 = ttnn.concat([ttnn.reshape(K3a, (hg * nr, 1, SDPA_BLK, 3 * HP)), kpad], dim=0)
+            V3 = ttnn.concat([ttnn.reshape(V3a, (hg * nr, 1, SDPA_BLK, 3 * HP)), vpad], dim=0)
+            ttnn.deallocate(K3a)
+            ttnn.deallocate(V3a)
+            old = os.environ.get("TTNN_NANBEIGE_PRECISION")
+            os.environ["TTNN_NANBEIGE_PRECISION"] = "1"
+            try:
+                o3 = ttnn.transformer.chunked_scaled_dot_product_attention(
+                    ttnn.reshape(Q3, (hg, 1, R, 3 * HP)), K3, V3, pt, chunk_start_idx_tensor=cs, scale=1.0,
+                    program_config=pc, compute_kernel_config=self.ck_att)  # fmt: skip
+            finally:
+                if old is None:
+                    os.environ.pop("TTNN_NANBEIGE_PRECISION", None)
+                else:
+                    os.environ["TTNN_NANBEIGE_PRECISION"] = old
+            for t_ in (Q3, K3, V3):
+                ttnn.deallocate(t_)
+            o3 = ttnn.reshape(o3, (1, hg, R, 3 * HP))
+            a_ = ttnn.typecast(ttnn.slice(o3, [0, 0, 0, 0], [1, hg, R, HP]), ttnn.float32)
+            b_ = ttnn.typecast(ttnn.slice(o3, [0, 0, 0, HP], [1, hg, R, 2 * HP]), ttnn.float32)
+            ttnn.deallocate(o3)
+            outs.append(ttnn.add(a_, b_, output_tensor=a_))
+            ttnn.deallocate(b_)
+        for t_ in (kg, vg):
+            if t_ is not k and t_ is not v:
+                ttnn.deallocate(t_)
+        ttnn.deallocate(qs)
+        o = outs[0] if len(outs) == 1 else ttnn.concat(outs, dim=1)
+        if len(outs) > 1:
+            for t_ in outs:
+                ttnn.deallocate(t_)
+        return ttnn.reshape(ttnn.permute(o, (0, 2, 1, 3)), (1, 1, R, H * HP))
+
     def _attn(self, q, k, v, R):
+        if ATT_SDPA and SPLIT and not ATT_PACK and R % SDPA_BLK == 0:
+            return self._attn_sdpa(q, k, v, R)
         """q, k, v [1, H, R, 128] fp32 local rows; keys / values all-gathered to Np = nd * R rows.
         Padded keys carry MASK_VAL in lane MASK_LANE (q's is 1); v lane 127 == 1 carries the softmax denominator.
         split: S = [qh | qh | ql] @ [kh ; kl ; kh] (one matmul, fp32 accumulate), O = eh @ [vh | vl] + el @ vh."""
         H = self.c.heads
         kg, vg = self._gather(k), self._gather(v)
-        Np = R * self.nd
+        Np = R * (1 if self._grp else self.nd)
         kt = ttnn.transpose(kg, -2, -1)  # [1, H, 128, Np]
         if kg is not k:
             ttnn.deallocate(kg)
         q = ttnn.multiply(q, self.c.head_dim ** -0.5)  # one fp32 rounding (HF scales the scores)
-        if SPLIT:
+        sep = SPLIT and ATT_SEP
+        pack = SPLIT and ATT_PACK and not sep
+        if pack:
+            pk = self.pk
+            kh, kl = self._split(kt)
+            ttnn.deallocate(kt)
+            K3 = ttnn.concat([kh, kl, kh], dim=2)
+            for t_ in (kh, kl):
+                ttnn.deallocate(t_)
+            vh0, vl = self._split(vg)
+            V2 = ttnn.concat([vh0, vl], dim=-1)
+            ttnn.deallocate(vl)
+            qh, ql = self._split(q)
+            Q3 = ttnn.concat([qh, qh, ql], dim=-1)
+            for t_ in (qh, ql, q):
+                ttnn.deallocate(t_)
+            sel = lambda a_, b_: ttnn.matmul(a_, b_, compute_kernel_config=self.ck_att, dtype=ttnn.bfloat16)  # noqa: E731
+            Kc, Qc, Vc, vh = sel(pk["SQt"], K3), sel(Q3, pk["SQ"]), sel(V2, pk["SV1"]), sel(vh0, pk["SV2"])
+            for t_ in (K3, Q3, V2, vh0):
+                ttnn.deallocate(t_)
+        elif sep:
+            kh, kl = self._split(kt)
+            ttnn.deallocate(kt)
+            Kc = ttnn.concat([kl, kh], dim=2)  # corrections: [qh | ql] @ [kl ; kh]; main: qh @ kh
+            ttnn.deallocate(kl)
+            vh, vl = self._split(vg)
+            Vc = vl
+            qh, ql = self._split(q)
+            Qc = ttnn.concat([qh, ql], dim=-1)
+            ttnn.deallocate(ql)
+            ttnn.deallocate(q)
+        elif SPLIT:
             kh, kl = self._split(kt)
             ttnn.deallocate(kt)
             Kc = ttnn.concat([kh, kl, kh], dim=2)  # [1, H, 384, Np]
@@ -363,18 +558,61 @@ class Qwen4VisionTT:
             ttnn.deallocate(vg)
         C = max(32, min(R, (ATT_BYTES // (H * Np * 4)) // 32 * 32))
         outs = []
-        mm = lambda a_, b_: ttnn.matmul(a_, b_, compute_kernel_config=self.ck, dtype=ttnn.float32, **self.att_kw)  # noqa: E731
+        mm = lambda a_, b_, ck=self.ck_att: ttnn.matmul(a_, b_, compute_kernel_config=ck, dtype=ttnn.float32,  # noqa: E731
+                                                       **self.att_kw)
         for s in range(0, R, C):
             e = min(R, s + C)
             qc = Qc if (s == 0 and e == R) else ttnn.slice(Qc, [0, 0, s, 0], [1, H, e, Qc.shape[-1]])
-            S = mm(qc, Kc)
+            if sep:
+                qa = qh if (s == 0 and e == R) else ttnn.slice(qh, [0, 0, s, 0], [1, H, e, HP])
+                S = mm(qa, kh)
+                S2 = mm(qc, Kc, self.ck_corr)
+                S = ttnn.add(S, S2, output_tensor=S)
+                ttnn.deallocate(S2)
+                if qa is not qh:
+                    ttnn.deallocate(qa)
+            else:
+                S = mm(qc, Kc)
             if qc is not Qc:
                 ttnn.deallocate(qc)
             mx = ttnn.max(S, dim=-1, keepdim=True)  # any per-row constant works; exactness not needed
             S = ttnn.subtract(S, mx, output_tensor=S)
             ttnn.deallocate(mx)
             S = ttnn.exp(S, output_tensor=S)
-            if SPLIT:
+            if pack:
+                eh = ttnn.typecast(S, ttnn.bfloat16)
+                el = self._lo(S, eh)
+                ttnn.deallocate(S)
+                O1 = mm(eh, Vc)  # [.., C, 160]
+                ttnn.deallocate(eh)
+                O2 = mm(el, vh)  # [.., C, 96]
+                ttnn.deallocate(el)
+                o = None
+                for O, U in ((O1, pk["U1"]), (O2, pk["U2"])):  # unpack: split fp32 rows x exact 0/1
+                    oh, ol = self._split(O)
+                    ttnn.deallocate(O)
+                    for part in (oh, ol):
+                        t_ = mm(part, U)
+                        ttnn.deallocate(part)
+                        if o is None:
+                            o = t_
+                        else:
+                            o = ttnn.add(o, t_, output_tensor=o)
+                            ttnn.deallocate(t_)
+            elif sep:
+                eh = ttnn.typecast(S, ttnn.bfloat16)
+                el = self._lo(S, eh)
+                ttnn.deallocate(S)
+                o = mm(eh, vh)
+                o2 = mm(eh, Vc, self.ck_corr)  # eh @ vl
+                ttnn.deallocate(eh)
+                o3 = mm(el, vh, self.ck_corr)
+                ttnn.deallocate(el)
+                o = ttnn.add(o, o2, output_tensor=o)
+                o = ttnn.add(o, o3, output_tensor=o)
+                ttnn.deallocate(o2)
+                ttnn.deallocate(o3)
+            elif SPLIT:
                 eh = ttnn.typecast(S, ttnn.bfloat16)
                 el = self._lo(S, eh)
                 ttnn.deallocate(S)
@@ -398,7 +636,7 @@ class Qwen4VisionTT:
             o = ttnn.multiply(o, rd, output_tensor=o)
             ttnn.deallocate(rd)
             outs.append(o)
-        for t_ in (Kc, Vc, Qc) + ((vh,) if vh is not None else ()):
+        for t_ in (Kc, Vc, Qc) + ((vh,) if vh is not None else ()) + ((kh, qh) if sep else ()):
             ttnn.deallocate(t_)
         o = outs[0] if len(outs) == 1 else ttnn.concat(outs, dim=2)
         if len(outs) > 1:
@@ -443,25 +681,107 @@ class Qwen4VisionTT:
         return torch.cat(outs, 0)
 
     def encode_one(self, pixel_values, thw):
-        c = self.c
+        self.ncalls["one"] = self.ncalls.get("one", 0) + 1
         d = self.prep(pixel_values, thw)
         T, Np = d["T"], d["Np"]
+        devs = self._forward(d, T, Np // self.nd, T // self.nd)
+        return torch.cat(devs if self.nd > 1 else devs[:1], 0)[: d["ntok"]]
+
+    def gpack(self, hw):
+        """groups per chip of one packed call for groups of grid (h, w): the largest P with P * Tg a warmed group bucket
+        and P * Tg <= GPACK_TOK (Tg = the group's own bucket); 1 without group buckets or when packing is off"""
+        gb = getattr(self, "gbuckets", None)
+        h, w = (int(v) for v in hw)
+        n = (h // 2) * (w // 2)
+        if not gb or GPACK_TOK <= 0 or ATT_PACK or n > gb[-1]:
+            return 1
+        Tg = next(b for b in gb if b >= n)
+        P = 1
+        for p in range(2, min(2**GROUP_BITS, GPACK_TOK // Tg) + 1):
+            if p * Tg in gb:
+                P = p
+        return P
+
+    def encode_groups(self, pvs, hw):
+        """video: up to nd * P temporal groups of one (h, w); each chip runs P of them (no K / V gather; block-diagonal
+        attention per group via the group lanes, see GA / GB), which is exactly the per-group attention of the tower;
+        pvs: list of [h*w, 1536] pixel rows. Returns a list of [h/2 * w/2, 2048] fp32 rows. Shapes per bucket differ
+        from encode_one's: warm_groups first."""
+        G = len(pvs)
+        h, w = (int(v) for v in hw)
+        P = self.gpack(hw)
+        self.ncalls["groups"] = self.ncalls.get("groups", 0) + 1
+        assert 1 <= G <= self.nd * P, (G, self.nd, P)
+        P = -(-G // self.nd)  # a short batch uses fewer slots per chip (P * Tg must still be a bucket: checked below)
+        while P > 1 and getattr(self, "gbuckets", None) and P * self._gtok(hw) not in self.gbuckets:
+            P += 1
+        gb = getattr(self, "gbuckets", None)
+        ds = [self.prep(pv, (1, h, w), nd=1, buckets=([b for b in gb if b >= (h // 2) * (w // 2)][:1] if gb else None))
+              for pv in pvs]  # fmt: skip
+        ds += [ds[-1]] * (self.nd * P - G)  # idle slots repeat the last group (rows dropped)
+        Tg = ds[0]["T"]
+        keys = ("pix", "pe", "cos", "sin", "cosk")
+        chips = []
+        for c_ in range(self.nd):
+            grp = ds[c_ * P:(c_ + 1) * P]
+            d = {}
+            for k_ in keys:
+                parts = []
+                for p_, dg in enumerate(grp):
+                    x = dg[k_].reshape(4, Tg, -1).clone() if P > 1 else dg[k_].reshape(4, Tg, -1)
+                    if P > 1 and k_ in ("cos", "cosk"):
+                        for b in range(GROUP_BITS):
+                            bit = float((p_ >> b) & 1)
+                            if k_ == "cos":
+                                x[:, :, GA[b]], x[:, :, GB[b]] = bit, 1.0 - bit
+                            else:
+                                x[:, :, GA[b]], x[:, :, GB[b]] = (1.0 - bit) * MASK_VAL, bit * MASK_VAL
+                    parts.append(x)
+                d[k_] = torch.cat(parts, dim=1).reshape(1, 1, 4 * P * Tg, -1)
+            chips.append(d)
+        T = P * Tg
+        cat = {k_: torch.cat([d_[k_] for d_ in chips], dim=2) for k_ in keys}
+        self._grp = True
+        try:
+            devs = self._forward(cat, T, 4 * T, T)
+        finally:
+            self._grp = False
+        n = ds[0]["ntok"]
+        return [devs[i // P][(i % P) * Tg:(i % P) * Tg + n] for i in range(G)]
+
+    def _gtok(self, hw):
+        gb = self.gbuckets
+        n = (int(hw[0]) // 2) * (int(hw[1]) // 2)
+        return next(b for b in gb if b >= n)
+
+    def warm_groups(self, buckets):
+        out = {}
+        self.gbuckets = sorted(buckets)
+        for T in self.gbuckets:
+            t0 = time.time()
+            self.encode_groups([torch.zeros(4 * T, 3 * 2 * 16 * 16)] * self.nd, (2, 2 * T))
+            ttnn.synchronize_device(self.mesh)
+            out[T] = time.time() - t0
+        return out
+
+    def _forward(self, d, T, R, Tl):
+        """host tensors (device row order, rows sharded over the mesh) -> per-device [Tl, 2048] fp32 torch rows.
+        R = local rows per chip (4 * Tl), Tl = merged tokens per chip"""
+        c = self.c
         pix, pe, cos, sin, cosk = (self._t(d[k], mapper=self.shard) for k in ("pix", "pe", "cos", "sin", "cosk"))
         x = self._mmw(pix, self.w_patch, self.b_patch)
         ttnn.deallocate(pix)
         x = ttnn.add(x, pe, output_tensor=x)
         ttnn.deallocate(pe)
-        R = Np // self.nd  # local rows
         for L in self.blocks:
             x = self._block(x, L, cos, sin, cosk, R)
         for t_ in (cos, sin, cosk):
             ttnn.deallocate(t_)
         h = self._ln(x, self.mg_g, self.mg_b)
         ttnn.deallocate(x)
-        Tl = T // self.nd
         parts = [ttnn.slice(h, [0, 0, j * Tl, 0], [1, 1, (j + 1) * Tl, c.hidden]) for j in range(4)]
         ttnn.deallocate(h)
-        hc = ttnn.concat(parts, dim=-1)  # [1, 1, T, 4608]
+        hc = ttnn.concat(parts, dim=-1)  # [1, 1, Tl, 4608]
         for t_ in parts:
             ttnn.deallocate(t_)
         y = self._mmw(hc, self.m_w1, self.m_b1)
@@ -469,9 +789,7 @@ class Qwen4VisionTT:
         y = ttnn.gelu(y, output_tensor=y)
         out = self._mmw(y, self.m_w2, self.m_b2)
         ttnn.deallocate(y)
-        devs = ttnn.get_device_tensors(out)
-        r = torch.cat([ttnn.to_torch(t_).float().reshape(Tl, -1) for t_ in (devs if self.nd > 1 else devs[:1])], 0)
-        r = r[: d["ntok"]]
+        r = [ttnn.to_torch(t_).float().reshape(Tl, -1) for t_ in ttnn.get_device_tensors(out)]
         ttnn.deallocate(out)
         return r
 
@@ -515,6 +833,43 @@ class Pending:
         return self.value
 
 
+class GroupBatch:
+    """up to nd temporal groups of one video (same (h, w)), encoded together by encode_groups on first use"""
+
+    def __init__(self, enc, pvs, hw):
+        self.enc, self.pvs, self.hw = enc, list(pvs), tuple(int(v) for v in hw)
+        self.rows = None
+        self.ms = None
+
+    def get(self, i):
+        if self.rows is None:
+            t0 = time.time()
+            self.rows = self.enc.encode_groups([torch.as_tensor(p) for p in self.pvs], self.hw)
+            self.ms = (time.time() - t0) * 1e3
+            self.pvs = None
+        return self.rows[i]
+
+
+class PendingGroup:
+    """one temporal group's rows, from its GroupBatch (same interface as Pending)"""
+
+    def __init__(self, batch, i):
+        self.batch, self.i = batch, i
+        h, w = batch.hw
+        self.n = (h // 2) * (w // 2)
+
+    @property
+    def shape(self):
+        return (self.n, 2048)
+
+    @property
+    def ms(self):
+        return self.batch.ms
+
+    def get(self):
+        return self.batch.get(self.i)
+
+
 class LazyRows:
     """img_emb of one prefill row: parts (tensor or Pending, rows used); called once by the generator after parking"""
 
@@ -522,5 +877,5 @@ class LazyRows:
         self.parts = parts
 
     def __call__(self):
-        out = [(p.get() if isinstance(p, Pending) else p)[:n] for p, n in self.parts]
+        out = [(p.get() if isinstance(p, (Pending, PendingGroup)) else p)[:n] for p, n in self.parts]
         return torch.cat(out) if out else torch.zeros(0, 2048)
