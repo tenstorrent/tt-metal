@@ -517,7 +517,7 @@ def test_warmup_of_named_rungs_binds_them_all_then_captures_them_and_runs_nothin
     pipeline.bucket_ladder, pipeline._buckets = (73728, 77824, 79872, 81920), {}
     ran, captured, encodes = [], set(), []
     # A kept reference-audio encoder is run once a call, before any bind: its first forward is not the first job's.
-    pipeline._audio_encoder_kept, pipeline.audio_ccl_manager = True, None
+    pipeline.task, pipeline._audio_encoder_kept, pipeline.audio_ccl_manager = "ref2va", True, None
     encoder = lambda waveform: encodes.append((tuple(waveform.shape), list(ran)))
     monkeypatch.setattr(pipeline, "_prepare_audio_encoder", lambda: encoder)
 
@@ -544,6 +544,9 @@ def test_warmup_of_named_rungs_binds_them_all_then_captures_them_and_runs_nothin
     assert set(pipeline._buckets) == set(requests) and (pipeline.trace_audio, pipeline._warming) == (True, False)
     padded = tuple(pm.pad_waveform_to_max_duration(torch.zeros(2, 1))[:, None].shape)
     assert encodes == [(padded, [])] + [(padded, ran)], "one padded encode a call, ahead of the binds"
+    pipeline.task = "t2va"
+    pipeline.warmup(rungs=tuple(requests), rung_requests=requests)
+    assert len(encodes) == 2, "a task with no reference audio loads and runs no encoder"
 
 
 @pytest.mark.parametrize("rungs, message", [((75776,), "not on bucket_ladder"), ((77824,), "no rung_requests entry")])
