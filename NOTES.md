@@ -255,3 +255,9 @@ Read this section first. The hand-off of this run is `waiting` on the detached C
 - After the jobs: likeness per seed for both sounds (spk1760.sh on yyz2-c31u02), speech stop, loudness / clipping /
   noise floor, picture twin check against jobs 3 and 4, seconds with the stage split; notes `ROWS split + voice
   full-sound: ...` and `FASTEST voice-holding: ...`; chat time about 18:15 PST, at the latest 19:00 PST.
+
+### Run 7087, state at 15:44 PST (4th compaction)
+- Done: code 3eac3ce13fc9 (full-sound lever, 183 tests pass), rule block `/home/smarton/fasth3/data/split-voice/RULE-1783-fullsound.txt` (15:36 PST), driver edit (case `wom`, served one pass 6 / 8 with a voice, `<clip>-p1.wav` = the first pass's sound of the same clip, decoded after the timed call).
+- Not yet: job5.procs / job6.procs / job6b.procs, `job1783.sh` tree name -> `tree-3eac3ce13fc9`, stage5-1783.sh, go5-1783.sh, snd5-1783.sh, the plan check of the driver, the ledger entry of the new staged tree, the launch (`ttp detach go5-1783 ...`).
+- Job 5 (label sv5): served 2 + 2 with voice on man (voice A) and woman (voice B) scenes, seeds 42-44; card 2 + 2 the same; card 3 + 2 the same (least critical last). Job 6 (sv6): served one pass 6 and 8 Euler with voice A on the man scene; job6b adds the card woman 3 + 2 rows if job 5 dropped them. At most these 2 jobs.
+- Next step exactly: write those files, plan check with `python_env/bin/python tt-project/t1783/drive1783.py <procs>`, commit, ledger entry, launch, `ttp note`, hand off `waiting` on the detach's `retry_when` when the jobs outlast the run.

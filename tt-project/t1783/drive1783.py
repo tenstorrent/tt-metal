@@ -13,6 +13,11 @@ Changed against drive1777.py, nothing else:
   every row also gets <clip>.wav: the generated sound, 16-bit PCM, the samples the mp4's track is encoded from;
   record fields proc, task, voice, ref_audio, sound_forwards, load1_end, audio_peak, stages.reference_*_s;
   `python drive1783.py [procs file]` checks a plan on the CPU and prints each clip's request keys (nothing opened).
+Jobs 5 and 6 (order of 15:10 PST 12-13, tree 3eac3ce13fc9: the refine pass of a request with a reference soundtrack
+returns its own sound): case wom (the woman scene, voice B); the served file in one pass with a voice at 6 and 8
+forwards; and a voice clip of two passes also gets <clip>-p1.wav, the first pass's sound of the same clip (the rows
+that went into _denoise_refine, decoded after the timed call with the request's own decoder), with the record fields
+sound_differs_from_first_pass, p1_wav, p1_decode_s, p1_peak, p1_over_1.
 Made from tt-project/t1460/drive_t1460.py (the proven ErosMax driver of these recipes: tokens, request keys, hooks,
 log capture, the refused weight conversion) with the results layout and the stop path of t1712/drive1712.py.
 
@@ -94,6 +99,8 @@ RECIPES = {
     ("v1t", "fl", 4, "eu", False): "b1 ErosMax stream clip, start + last picture, one pass, 4 Euler forwards (as served)",
     ("v1t", "fl", 2, "2p", True): "A ErosMax voice + start + last picture, two passes: 2 small LCM + learned upscale + 2 full",
     ("v1t", "fl", 4, "eu", True): "C ErosMax voice + start + last picture, one pass, 4 Euler forwards",
+    ("v1t", "fl", 6, "eu", True): "C6 ErosMax voice + start + last picture, one pass, 6 Euler forwards",
+    ("v1t", "fl", 8, "eu", True): "C8 ErosMax voice + start + last picture, one pass, 8 Euler forwards",
     ("card", "fl", 6, "eu", True): "D0 card file, voice + start + last picture, one pass, 6 Euler forwards",
     ("card", "fl", 2, "2p", True): "D1 card file, voice + start + last picture, two passes: 2 small LCM + learned upscale + 2 full",
     ("card", "fl", 3, "2p", True): "D2 card file, voice + start + last picture, two passes: 3 small LCM + learned upscale + 2 full",
@@ -188,7 +195,7 @@ def served_env(c):
 
 
 def clip_of(token):
-    m = re.fullmatch(r"(ex4|ex2|man)(s|fl|t)-(10)-f(2|3|4|6|8)(?:r(2|3))?-(eu|2p)(?:-x([a-z0-9]+))?(?:-p(\d+))?(?:-v(a|b))?-s(\d+)(-w)?", token)  # fmt: skip
+    m = re.fullmatch(r"(ex4|ex2|man|wom)(s|fl|t)-(10)-f(2|3|4|6|8)(?:r(2|3))?-(eu|2p)(?:-x([a-z0-9]+))?(?:-p(\d+))?(?:-v(a|b))?-s(\d+)(-w)?", token)  # fmt: skip
     assert m, f"bad plan token {token}"
     case, shape, dur, forwards, arm, seed = m.group(1), m.group(2), int(m.group(3)), int(m.group(4)), m.group(6), int(m.group(10))  # fmt: skip
     extra = m.group(7)  # task 1777: the tag of EXTRA, part of the clip name
@@ -628,6 +635,7 @@ def _run_plan(mesh_device):
     build0, draw0, dense0 = pipeline._build_schedulers, pm.draw_request_latents, pipeline._is_sol_dense_step
     decode0, capture0, refine0 = pipeline._decode_video, ttnn.begin_trace_capture, pipeline._refine_schedulers
     select0, before0 = pipeline._select_bucket, pipeline._before_step
+    refine_pass0, decode_audio0 = pipeline._denoise_refine, pipeline._decode_audio
 
     def _sig(s):
         return [round(float(x), 5) for x in s.sigmas]
@@ -682,6 +690,14 @@ def _run_plan(mesh_device):
     def before(*args, **kw):
         req.setdefault("forward_start", []).append(time.perf_counter())
         return before0(*args, **kw)
+
+    def refine_pass(transformer, layout, embeds, video_rows, audio_rows, *args, **kw):
+        held["p1_rows"] = audio_rows  # the first pass's sound: the pass steps a copy and leaves these rows as they are
+        return refine_pass0(transformer, layout, embeds, video_rows, audio_rows, *args, **kw)
+
+    def decode_audio(decoder, rows, num_audio_latents, num_condition_audio_rows=0):
+        held["audio_call"] = (decoder, rows, num_audio_latents, num_condition_audio_rows)
+        return decode_audio0(decoder, rows, num_audio_latents, num_condition_audio_rows)
 
     def render(c, first, first_of_shape):
         name, forwards, two = c["name"], c["forwards"], c["arm"] == "2p"
@@ -781,6 +797,7 @@ def _run_plan(mesh_device):
             # the forwards that made the sound: the small ones of two passes (the full forwards refine the picture
             # rows of the upscaled latent), all of them in one pass
             "sound_forwards": forwards, "sound_from": "the small forwards" if two else "all forwards of the one pass",
+            "sound_differs_from_first_pass": None,
             "mode": "voice + start + last frame (references=[audio, image anchor first, image anchor last])" if c["voice"]
                     else {"t": "text alone", "s": "start frame only (image=)",
                           "fl": "start + last frame (image=, last_image=)"}[c["shape"]],
@@ -866,6 +883,23 @@ def _run_plan(mesh_device):
                 rec["latent_shape"] = list(rows_.shape)
             except Exception as e:  # noqa: BLE001
                 rec["latent_sha256"] = "unread: " + repr(e)[:120]
+        p1, heard_call = None, held.get("audio_call")
+        if held.get("p1_rows") is not None and heard_call:  # two passes: the control, after the timed call
+            try:
+                decoder, rows_out, n_audio, n_ref = heard_call
+                differs = not torch.equal(rows_out[n_ref:], held["p1_rows"][n_ref:])
+                rec["sound_differs_from_first_pass"] = differs
+                if differs:
+                    rec[
+                        "sound_from"
+                    ] = f"the {c['refine']} full forwards of the refine pass, from the first pass's sound"
+                    t1 = time.perf_counter()
+                    p1 = decode_audio0(decoder, held["p1_rows"], n_audio, n_ref)[0]
+                    p1 = np.ascontiguousarray(p1.detach().float().cpu().numpy())
+                    rec.update(p1_decode_s=round(time.perf_counter() - t1, 3), p1_sha256=hashlib.sha256(p1.tobytes()).hexdigest(),
+                               p1_peak=round(float(np.abs(p1).max()), 5), p1_over_1=int((np.abs(p1) >= 1.0).sum()))  # fmt: skip
+            except Exception as e:  # noqa: BLE001  the row stands without its control
+                rec["p1_error"] = f"{type(e).__name__}: {e}"[:300]
         if not c["warm"]:  # a warm-up clip is no row: its frames are not kept
             folder = ROOT / "frames"
             video.tofile(folder / f"{name}.yuv.tmp")
@@ -884,6 +918,12 @@ def _run_plan(mesh_device):
                 rec["wav"] = f"{name}.wav"
             except Exception as e:  # noqa: BLE001  frames/<clip>.audio.npy holds the samples
                 rec["wav_error"] = f"{type(e).__name__}: {e}"[:300]
+            if p1 is not None:
+                try:
+                    _write_wav(ROOT / f"{name}-p1.wav", p1, out.sampling_rate)
+                    rec["p1_wav"] = f"{name}-p1.wav"
+                except Exception as e:  # noqa: BLE001
+                    rec["p1_error"] = f"{type(e).__name__}: {e}"[:300]
             rec["export_s"] = round(time.perf_counter() - t1, 3)
         _append("results.jsonl", rec)
         (ROOT / f"{name}.json").write_text(
@@ -894,6 +934,7 @@ def _run_plan(mesh_device):
     pipeline._build_schedulers, pm.draw_request_latents, pipeline._is_sol_dense_step = build, draw, dense_step
     pipeline._decode_video, ttnn.begin_trace_capture, pipeline._refine_schedulers = decode, capture, refine
     pipeline._select_bucket, pipeline._before_step = select, before
+    pipeline._denoise_refine, pipeline._decode_audio = refine_pass, decode_audio
     rendered, seen, ran, skipped = 0, set(), [], []
     try:
         kept = _kept()
@@ -934,6 +975,7 @@ def _run_plan(mesh_device):
         pipeline._build_schedulers, pm.draw_request_latents, pipeline._is_sol_dense_step = build0, draw0, dense0
         pipeline._decode_video, ttnn.begin_trace_capture, pipeline._refine_schedulers = decode0, capture0, refine0
         pipeline._select_bucket, pipeline._before_step = select0, before0
+        pipeline._denoise_refine, pipeline._decode_audio = refine_pass0, decode_audio0
         missing = [c["name"] for c in rows if c["name"] not in _kept()]
         _append(
             "setup.jsonl",
