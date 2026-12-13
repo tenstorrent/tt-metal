@@ -228,6 +228,14 @@ class EN_DEST_REUSE(TemplateParameter):
 
 
 @dataclass
+class PER_OPERAND_SRC_FORMATS(TemplateParameter):
+    """Math configures SrcA and SrcB from each operand's unpacked format, not one shared format."""
+
+    def convert_to_cpp(self) -> str:
+        return "#define PER_OPERAND_SRC_FORMATS"
+
+
+@dataclass
 class INP_FLOAT32(TemplateParameter):
     """ttnn's float32-input tag: kernels that branch on it (erf, gelu, ...) build their float32 arm."""
 
