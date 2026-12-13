@@ -42,6 +42,7 @@ def bgs(tok):
     return f"bg ratio_own {r.get('ratio_own')} (mean {r.get('ratio_mean')}, valid {r.get('valid')}, still {r['dense'].get('mask_frac')})"
 NAMES = {0: "2-6 sparse", 1: "T1 sparse 2-5", 2: "T2 sparse 2-4", 3: "sparse 2-3", 4: "sparse 2 only", 5: "all dense"}
 holds = {1: [], 2: [], 3: [], 4: [], 5: []}
+under = {1: [], 2: [], 3: [], 4: [], 5: []}  # RULE.txt block 5: under Console's figure, each clip or window
 print("== text, cafe prompt (st1), padded 73728, yyz2-c21u08: seconds")
 for s in (42, 43):
     k = f"st1s-n243-f6-t-s{s}"
@@ -55,11 +56,16 @@ for s in (42, 43):
     b23 = fj(f"{S}/flicker-text-st1-s{s}-crf23.json", "base"); a23 = fj(f"{S}/flicker-text-st1-s{s}-crf23.json", "arm")
     be = fj(f"{S}/flicker-text-st1-s{s}-export.json", "base"); ae = fj(f"{S}/flicker-text-st1-s{s}-export.json", "arm")
     if b23: print(f"s{s} stock | {be:.4f} | {b23:.4f} | 1.00"); print(f"s{s} 2-6 sparse | {ae:.4f} | {a23:.4f} | {a23 / b23:.1f}")
+    c23 = fj(f"{W}/flicker-console-s{s}-crf23.json", "arm"); ce = fj(f"{W}/flicker-console-s{s}-export.json", "arm")
+    if c23 is not None:
+        cj = json.load(open(f"{W}/flicker-console-s{s}-crf23.json"))["arm"]
+        print(f"s{s} Console LightX2V (its own clip and still area, {cj.get('own_mask_pixels')} still pixels) | {ce if ce is None else round(ce, 4)} | {c23:.4f} | {c23 / b23:.2f}")
     for d in (1, 2, 3, 4, 5):
         v23 = fj(f"{W}/flicker-{k}-d{d}-crf23.json", "arm"); ve = fj(f"{W}/flicker-{k}-d{d}-export.json", "arm")
         if v23 is None: continue
         ok = v23 <= 1.10 * b23; holds[d].append(ok)
-        print(f"s{s} {NAMES[d]} | {ve if ve is None else round(ve, 4)} | {v23:.4f} | {v23 / b23:.2f} | {'holds' if ok else 'misses'} (limit 1.10) | {bgs(f'{k}-d{d}')}")
+        if c23 is not None: under[d].append(v23 < c23)
+        print(f"s{s} {NAMES[d]} | {ve if ve is None else round(ve, 4)} | {v23:.4f} | {v23 / b23:.2f} | {'holds' if ok else 'misses'} (limit 1.10) | {'-' if c23 is None else 'under Console' if v23 < c23 else 'over Console'} | {bgs(f'{k}-d{d}')}")
 w = fj(f"{W}/flicker-wst1s-n243-f6-t-s42-crf23.json", "arm")
 if w is not None: print(f"check: this job's own 2-6 clip (warm-up, seed 42) at crf 23: {w:.4f}")
 print("== first+last (case ex4 of task 1736's clips, seed 42), padded 77824, yyz2-c21u08: seconds")
@@ -76,8 +82,9 @@ for d in (5, 0, 1, 2, 3, 4):
     line = f"{('stock = all dense' if d == 5 else NAMES[d])} | exported {e[0] if e else '-'} | {e[1] if e else '-'} | crf 23 {a[0]} | {a[1]}"
     if st5 and d != 5:
         oks = [a[i] <= 1.10 * st5[i] or a[i] < CONSOLE[n] for i, n in ((0, "text"), (1, "leaves"))]
-        if d in holds: holds[d].append(all(oks))
-        line += f" | x stock {a[0] / st5[0]:.2f} | {a[1] / st5[1]:.2f} | text {'holds' if oks[0] else 'misses'}, leaves {'holds' if oks[1] else 'misses'} | {bgs(t)}"
+        oks = [a[i] <= 1.10 * st5[i] for i in (0, 1)]; un = [a[i] < CONSOLE[n] for i, n in ((0, "text"), (1, "leaves"))]
+        if d in holds: holds[d].append(all(oks)); under[d].append(all(un))
+        line += f" | x stock {a[0] / st5[0]:.2f} | {a[1] / st5[1]:.2f} | text {'holds' if oks[0] else 'misses'}, leaves {'holds' if oks[1] else 'misses'} (limit 1.10 x stock) | under Console: text {un[0]}, leaves {un[1]} | {bgs(t)}"
     print(line + f" | luma f0 and change at 1,2,4,8,12,24,48,120: {a[2]}")
 print("== checks")
 n = [x for x in dt.values()]
@@ -95,4 +102,5 @@ fle = {t: r["noise_sha256"] for t, r in dt.items() if "ex4s" in t}
 print("first+last same noise as task 1736's seed-42 clips:", all(json.dumps(v, sort_keys=True) == json.dumps(N1736, sort_keys=True) or v == N1736 for v in fle.values()), len(fle), "|", str(next(iter(fle.values()), ""))[:120])
 print("== verdict (RULE.txt block 4: each of the three clips at most 1.10 x stock at crf 23, or under Console's on both kinds)")
 for d in (1, 2, 3, 4, 5):
-    print(f"{NAMES[d]}: {holds[d]} -> {'holds' if holds[d] and all(holds[d]) else 'misses' if holds[d] else 'no read'}")
+    v = "no read" if not holds[d] else "holds at stock's level" if all(holds[d]) else "under Console's, over stock's" if under[d] and len(under[d]) == len(holds[d]) and all(under[d]) else "misses"
+    print(f"{NAMES[d]}: at most 1.10 x stock {holds[d]} | under Console's {under[d]} -> {v}")
