@@ -180,3 +180,20 @@ VBench of sol6 and stock: chain pic1736sol2 (run 6806) on yyz2-c21u08, logs post
   then per arm as jobs finish: fetch1736.sh, rows1736.py, pic1736.sh, bgsheet1736.py, look1736.py, one ROWS note;
   job e (first+last s42/s43: stock + sol6, warm-up token `wex4s-n243-f6-e-s44-r3`); VBench rows of sol6 (post/vb/*.log);
   o692 progress/receipt; result.json.
+
+## 00:03 PST 12-13 (run 6821, after the 5th compaction)
+- Job d (yyz2-d35u02, tree a03c58046a92, lock from 23:45 PST, 376 s, rc 0), seeds 42 / 43 / 44, call = text encode to decode:
+  same-job stock 13.88 / 13.92 / 13.96 s; sol6t10 (tau 1.0) 9.72 / 9.75 / 9.89 s (1.345-1.349 s a forward);
+  sol6lofi 9.34 / 9.37 / 9.54 s (1.287-1.291 s a forward). Rows: /home/smarton/fasth3/data/flash-sol/post/after-rows-d.txt.
+- sha256: sol6lofi clips = sol6 clips by bytes on seeds 42, 43, 44 (LoFi does nothing under Sol's kernels); same-job stock
+  (r3) = earlier stock by bytes. So pic1736.sh now skips arm sol6lofi (prints PIC1736_END rc=0): its lines are sol6's.
+- Sent: ROWS note "flash-sol seconds, tau 1.0 and LoFi under his setting" (scratch/note-rows-d.txt), 00:01 PST.
+- Running detached: chain after1736 (log tt-project/state/runs/6821/after1736.log; markers AFTER1736_*), waiting for pic1736d1
+  (first-forward-dense rule table; log pic1736d1.log in the same run folder; it waits for the lane lock, shared with task 1735's chain).
+  Then: tau 1.0 rule table, job e (first+last seeds 42, 43, stock and sol6), its table, look folder, where files, VBench.
+- Coordinator's word (23:39 PST): do not stand behind task 1735's chain over about 10 min at a time; second box yyz2-c21u08
+  (older tree: stock in the same job, name its commit). Not used yet: nothing of mine was a device job in the queue after job d.
+- Next step on wake: grep 'AFTER1736_\|PIC1736_' in both logs; per arm with a table one ROWS note (every line per seed, frames and
+  region from rows/WHERE-<letter>-vs-A.txt, same scene or not, gap / reconcile / background lines, "No person watched");
+  tables: post/RULE-fl1736-{sol5d1,sol6t10}-vs-fl1736-stock.txt, first+last post/QUAL-fl1736-sol6-vs-fl1736-stock-ex4s-n243-f6-e.txt;
+  then scratch/mk_result.py with an updated extra json (scratch/extra-wait.json is the last one), obligation o692 receipt when final.

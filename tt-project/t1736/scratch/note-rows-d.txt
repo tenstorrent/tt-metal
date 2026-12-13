@@ -1,0 +1,10 @@
+ROWS flash-sol seconds, tau 1.0 and LoFi under his setting: job d on yyz2-d35u02 (tree a03c58046a92, lock from 23:45 PST 12-12, 376 s, rc 0). Flash text 10 s, 1344x768, 243 frames, 6 forwards, same noise as stock in the same job; a call = text encode to decode; seeds 42 / 43 / 44.
+- stock, same job: 13.88 / 13.92 / 13.96 s (2.03-2.05 s a forward; 1-minute load 16.2-16.3). Its clips equal the earlier stock clips by bytes on all three seeds.
+- his setting with tau 1.0 (his code default), all 6 forwards sparse: 9.72 / 9.75 / 9.89 s (1.345-1.349 s a forward; load 15.1-17.1). 0.33-0.37 s slower than tau 1.25 (9.35 / 9.38 / 9.56 s).
+- his setting plus LoFi on forwards 3-6: 9.34 / 9.37 / 9.54 s (1.287-1.291 s a forward; load 16.4-18.0). Its clips equal his setting alone by bytes (sha256) on all three seeds: the LoFi switch changes nothing where Sol's kernels run the attention. So this arm has no picture and no speed of its own: its lines are the ones already sent for his setting (misses on 3 of 3 seeds), and I skip its rule table and its VBench job.
+gap: tau 1.0 is 0.55-0.72 s under the author's 10.44 s and 1.72-1.89 s over 8.0 s; tau 1.25 is 0.88-1.09 s under 10.44 s and 1.35-1.56 s over 8.0 s. Open cuts: first forward dense costs +0.72 s (10.07 / 10.11 / 10.26 s) and keeps the scene; none measured yet that reaches 8.0 s with the picture lines held.
+reconcile (seed 42, tau 1.0): text encode 0.00 + set-up 0.10 + six forwards 8.09 + audio decode 0.06 + video decode 1.39 = 9.64 s against 9.72 s for the call; rest 0.08 s.
+background: not read yet for tau 1.0; its rule table runs after the first-forward-dense table on the same box.
+Picture lines for tau 1.0 and for first forward dense: pending, both wait for the lane lock (shared in turns with task 1735's chain); then first+last seeds 42 and 43 (job e). The clips go into /home/smarton/fasth3/private/flash-sol/ with each table. At risk for the 00:45 PST note: both rule tables, if the lock does not come by about 00:20 PST; the seconds above and the where table of first forward dense are in.
+No person watched.
+[Authored by AI]

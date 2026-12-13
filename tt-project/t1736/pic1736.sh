@@ -22,6 +22,8 @@ rep rows-$ARM "picture-line rows job of $PAIR ended rc $rc ($D/post/QUAL-$PAIR.t
 T=$D/post/QUAL-$PAIR.txt
 [ "$CASE" = mos-n243-f6-t ] || { cp -p "$T" "$D/post/QUAL-$PAIR-$CASE.txt"; T=$D/post/QUAL-$PAIR-$CASE.txt; }   # the text table of the pair keeps its name
 RT=$D/post/RULE-$PAIR.txt; [ "$CASE" = mos-n243-f6-t ] || RT=$D/post/RULE-$PAIR-$CASE.txt
+# sol6lofi: its clips equal sol6 by bytes (sha256, seeds 42-44, job d): the lines are sol6's, no rows job and no VBench of its own.
+[ "$ARM" != sol6lofi ] || { echo "$(TZ=America/Los_Angeles date +%T) PST pic1736: sol6lofi clips equal sol6 by bytes: skipped, lines are sol6's"; echo "PIC1736_END rc=0"; exit 0; }
 python3 -I "$P/t1700/scatter1700.py" --allow "$P/t1700/ALLOW-rule.json" "$T" > "$RT"; r=$?
 say "PIC1736_RULE rc=$r: $(grep -m1 -E 'OVER the allowance|within the allowance' "$T" "$RT" 2> /dev/null | cut -c1-200)"
 rep rule-$ARM "rule table of $PAIR: $RT"
