@@ -404,7 +404,7 @@ void dispatch_s_noc_inline_dw_write(uint64_t addr, uint32_t val, uint8_t noc_id,
     WAYPOINT("NWID");
 }
 
-// Only called while rt_profiler_enabled, i.e. with a valid rt_profiler_remote_wr_idx_noc_addr.
+// Only called with a valid rt_profiler_remote_wr_idx_noc_addr (profiler on, or found on at terminate).
 FORCE_INLINE
 void write_realtime_profiler_remote_wr_idx(uint32_t value) {
     dispatch_s_noc_inline_dw_write(rt_profiler_remote_wr_idx_noc_addr, value, my_noc_index);
@@ -941,6 +941,20 @@ void kernel_main() {
                     const uint32_t final_wr_idx = (rt_record_wr_idx + 1) & REALTIME_PROFILER_RECORD_WR_IDX_MASK;
                     write_realtime_profiler_remote_wr_idx(final_wr_idx | REALTIME_PROFILER_RECORD_WR_IDX_TERMINATE);
                     noc_async_writes_flushed();
+                } else {
+                    // The host enables the RT profiler while this kernel waits for a command, so the flag read at
+                    // the loop top is stale when the mesh closes before any command follows. The RT-profiler
+                    // BRISC then never sees a terminate and stays running after close. Re-read the mailbox: no
+                    // record was opened this pass, so the current index with terminate ends it with none to read.
+                    invalidate_l1_cache();
+                    const uint32_t rt_noc_xy = rt_profiler_msg->realtime_profiler_core_noc_xy;
+                    if (rt_noc_xy != 0) {
+                        rt_profiler_remote_wr_idx_noc_addr =
+                            get_noc_addr_helper(rt_noc_xy, rt_profiler_msg->realtime_profiler_remote_wr_idx_addr);
+                        write_realtime_profiler_remote_wr_idx(
+                            rt_record_wr_idx | REALTIME_PROFILER_RECORD_WR_IDX_TERMINATE);
+                        noc_async_writes_flushed();
+                    }
                 }
 
                 // Stops the local compute helper.
