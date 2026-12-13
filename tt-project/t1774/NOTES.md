@@ -1,6 +1,10 @@
 # Task 1774: fasth3-score --device (device backend of the VBench scorer on yyz2-c21u08)
 
-State (run 7016, 12-13 about 10:25 PST): design settled, nothing built yet.
+State (run 7016, 12-13 10:17 PST): built and committed in the harness repo (b4fbcf48: bin/fasth3-score-device, `--device` in bin/fasth3-score).
+Check job started detached 10:14 PST (`ttp detach score-device`, log and rc in state/runs/7016/score-device.{log,rc});
+list tt-project/t1774/t1774-check.list, logs tt-project/t1774/check/{a,b}.log, state in
+state/fasth3-score/device/t1774-check.list-e6ec8315/ (send-N.log, tt-run1.json), ledger entry 9968 (the helper closes it).
+On the box since 10:16:06 PST under the lock.
 
 ## Design
 - `bin/fasth3-score --device` calls the new `bin/fasth3-score-device --list FILE`.
@@ -16,6 +20,8 @@ State (run 7016, 12-13 about 10:25 PST): design settled, nothing built yet.
   Tolerance: subject 0.003, background 0.004, imaging 0.002, motion 0.002, dynamic 0.
 
 ## Next step
-1. Write bin/fasth3-score-device, hook `--device` and the usage text into bin/fasth3-score.
-2. Detached first job on clips a and b; notes `FIRST: score-device`, `ROWS score-device:`.
-3. If it holds: `ttp machines change edit 9949 --expires 2027-01-10T12:00:00-08:00`; commit in the harness repo; hand-off.
+1. When score-device.rc exists: read check/{a,b}.log, device minus CPU per dimension against
+   /home/smarton/fasth3/data/scorer-wide/out/cpu-run1.json; note `ROWS score-device:` with the seconds a clip (send log).
+2. Holds: `ttp machines change edit 9949 --expires 2027-01-10T12:00:00-08:00`; check the box has no in-t1774-check* folder and 9968 is closed.
+   Does not hold: take the rule out of the usage text of bin/fasth3-score (a second harness commit) and say what differs.
+3. tp-commit tt-project/t1774 (list, logs, notes); result.json with `message`, cells route and first-job-check, no_push.
