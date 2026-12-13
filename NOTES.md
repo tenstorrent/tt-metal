@@ -261,3 +261,30 @@ Read this section first. The hand-off of this run is `waiting` on the detached C
 - Not yet: job5.procs / job6.procs / job6b.procs, `job1783.sh` tree name -> `tree-3eac3ce13fc9`, stage5-1783.sh, go5-1783.sh, snd5-1783.sh, the plan check of the driver, the ledger entry of the new staged tree, the launch (`ttp detach go5-1783 ...`).
 - Job 5 (label sv5): served 2 + 2 with voice on man (voice A) and woman (voice B) scenes, seeds 42-44; card 2 + 2 the same; card 3 + 2 the same (least critical last). Job 6 (sv6): served one pass 6 and 8 Euler with voice A on the man scene; job6b adds the card woman 3 + 2 rows if job 5 dropped them. At most these 2 jobs.
 - Next step exactly: write those files, plan check with `python_env/bin/python tt-project/t1783/drive1783.py <procs>`, commit, ledger entry, launch, `ttp note`, hand off `waiting` on the detach's `retry_when` when the jobs outlast the run.
+
+## state at 15:55 PST 12-13 (run 7087, after the 5th compaction)
+
+Done since 15:44 PST:
+- Drivers committed (d34b31e7f403): `tt-project/t1783/job5.procs` (label sv5: served file 2 + 2 with voice on the man
+  and the woman scene, card file 2 + 2 and 3 + 2 on both, seeds 42-44, 21 tokens), `job6.procs` (label sv6: served file
+  one pass 6 and 8 with voice, man scene), `job6b.procs` (job 6 plus the card woman 3 + 2 rows if job 5's deadline cut
+  them), `stage5-1783.sh` (stages tree-3eac3ce13fc9 on yyz2-d30u08), `go5-1783.sh` (stage, job 5, job 6; one send a job).
+- Box ledger #10068: `tree-3eac3ce13fc9` on yyz2-d30u08 (expires in 3 d; #10016 is the older tree).
+- Launched 15:48 PST: `ttp detach go5-1783 ... -- tt-project/t1783/go5-1783.sh`. Log
+  `tt-project/state/runs/7087/go5-1783.log`, rc file `go5-1783.rc` beside it; chain logs
+  `/home/smarton/fasth3/data/split-voice/chain/t1783-sv5-*.log`. Staging done 15:49 PST; job 5 started 15:47:55 PST
+  (served proc ended 167 s in, 7 rows, host load 42: the box is shared, read seconds with the load).
+- Sound reads: `tt-project/t1783/snd5-1783.sh [sv5] [sv6]` (tracks to yyz2-c31u02, likeness + speech + loudness; the
+  first pass's sound `<clip>-p1.wav` is a track of its own) and `snd5-1783.py` (tables in
+  `/home/smarton/fasth3/data/split-voice/rows/LIKENESS-sv5.md`, rows in `rows/sound5.json`). Tested on jobs 3 and 4.
+
+Next, in order:
+1. `tail tt-project/state/runs/7087/go5-1783.log` for `go5-1783: job5 rc=` and `go5-1783: job6 rc=` (wait check:
+   `tt-project/harness/bin/ttp detach --check tt-project/state/runs/7087/go5-1783.rc`).
+2. After job 5: `tt-project/t1783/snd5-1783.sh sv5` (detached, about 5 min), again with `sv5 sv6` after job 6.
+3. Read against `/home/smarton/fasth3/data/split-voice/RULE-1783-fullsound.txt` lines 9-13: likeness per seed (man by
+   sA, woman by sB), first-pass sound of the man scene against jobs 3 and 4 within 0.03, speech end, loudness within
+   2 LU, clipped share, noise floor within 3 dB, picture twin of jobs 3 and 4, seconds against 7.71 s and 8.0 s.
+4. Notes `ROWS split + voice full-sound: ...` and `FASTEST voice-holding: ...`; `ttp obligation progress o850` by
+   17:24 PST; pairs and wavs to `/home/smarton/fasth3/private/split-voice/`; hand-off with `no_push` unless every
+   rule line holds.
