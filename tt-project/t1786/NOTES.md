@@ -27,3 +27,19 @@
   send1786.sh stages it (link-dest tree-3dba04a274bc). No ffmpeg on the box: reads on raw frames there, pairs here.
 - Next: prompt files (pictures-fl, video-ref, video-fl), drive1786.py, job1786.sh, send1786.sh, read1786.py; note FIRST;
   send cell pictures, then cell video; read; ROWS; PATHS.
+
+## 13:46 PST (run 7057): chain launched, FIRST note sent
+- Done: RULE.txt (commit 2c0440c9d38d), inputs in /home/smarton/fasth3/data/ref-cells-erosmax/in/ (sheet, first, last,
+  vref/001-073.jpg, four prompt files), drive1786.py, job1786.sh, send1786.sh (commit 7d215429f163), ledger entry
+  #10012 on yyz2-d30u08 (staged tree-b5fe2096ada7 and folder t1786 on the box; undo: rm -rf of both), FIRST note.
+- Running: `ttp detach chain1786 ... send1786.sh chain pictures video` (started 13:44 PST). It waits in the lock queue
+  of yyz2-d30u08 (task 1785's job held it since 13:39 PST), stages the tip tree inside the lock, runs job1786.sh
+  <cell> 570 detached on the box (ref process, then the plain twin), sends once more on exit 7, pulls
+  out/<cell>/ (no frames.yuv) and jobs/t1786-<cell>-<n>.log to /home/smarton/fasth3/data/ref-cells-erosmax/.
+  Log: tt-project/state/runs/7057/chain1786.log; rc file chain1786.rc beside it;
+  retry_when: `tt-project/harness/bin/ttp detach --check /home/smarton/fasth3/tt-metal/tt-project/state/runs/7057/chain1786.rc`.
+- Next: write read1786.py (CPU on the box under `ttp lock --cpu yyz2-d30u08`: from each frames.yuv the rows of RULE
+  L4/L5, NCC of frame 0 / last frame against the pictures, JPEG stills and half-size frames for the pairs), read
+  each cell as soon as its job is over, post `ROWS ref cells erosmax: ...` per cell, then `PATHS ...`; pairs under
+  /home/smarton/fasth3/private/fl2v-ref/cells-erosmax/, table /home/smarton/fasth3/private/fl2v-ref/CELLS-erosmax.md;
+  `ttp obligation receipt o856` once the rows are out; result.json with `cells`, `message`, `no_push`.
