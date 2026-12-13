@@ -93,3 +93,54 @@ If the route to the lane is down again: the charter's fallback is blx04 through 
 (tt-project/t1712/jobB1712.sh and specB-lx.txt are the pattern; build of the tip's key on blx04:
 /home/smarton/fasth3/data/builds/7521c0d87053; `fasth3-box-health blx04` said "broker up, device not held" at 04:50 PST).
 Orders o724 (message 5239) and o729 (message 5250) changed nothing here.
+
+## State 05:32 PST 12-13 (end of run 6934; read this first)
+
+Running detached (both survive the run; logs in tt-project/state/runs/6934/):
+- `stage1757b` (stage1757.sh under the CPU lock): tree and scripts are on the lane; the adapter v1.2 copy
+  (1,383,677,808 bytes) started 05:29 PST. The shared copy wrapper (tt-project/harness/bin/rsync) caps it at
+  2000 KiB/s, so it needs about 12 min or more; then sha256 at both ends. rc file: stage1757b.rc.
+- `chain1757` (tt-project/t1757/chain1757.sh, started 05:28 PST): waits up to 45 min for stage1757b.rc = 0, checks
+  68 G free (fold 63 G + frames), then job `cold` (v1.2 alone, label t1757v12cold-served, builds the fold, about
+  490 s) and job `ab` (both1757.sh, arms v13 then v12, labels t1757v13-served and t1757v12-served, 8 clips an arm),
+  each under `ttp lock --timeout 900 yyz2-c21u08`, at most 570 s, sent again while rc 7 (at most 3 sends each).
+  It sends the `FIRST:` note at the first send, adds box hours and `ttp progress report result` per send.
+  State and logs: tt-project/t1757/chain/ (chain.log, cold-K.log, ab-K.log, cold.done, ab.done). rc file: chain1757.rc.
+  Exit 3 = staging failed, timed out or under 68 G free (nothing sent): read chain.log; when the staging ended 0
+  later, start the chain again the same way (it skips what is done; a send whose log exists is not repeated, so
+  remove the log of a send that never reached the box).
+
+Not done, first thing in the next run:
+- The ledger entry for the files on the lane. The guard refused it twice (05:29 and 05:30 PST) as "the undo of
+  user-ordered change #8453 on yyz2-c21u08" (its undo is `ttp machines add yyz2-c21u08 --unshared --no-ssh-check`;
+  my command only records a change). Noted to the coordinator as `missing-entry:` (text in
+  tt-project/state/runs/6934/guard-note2.txt). I did not reword it. Entry to add once it passes:
+  ttp machines change add yyz2-c21u08 "task 1757 (order 5233, LightX2V adapter v1.2 against v1.3): in FastH3's own
+  lane folder /mnt/raid/smarton/fasth3-c21u08 the folder t1757 (tree-3dba04a274bc, job and read scripts, clips and
+  frames of labels t1757v13-served, t1757v12-served, t1757v12cold-served), the adapter file
+  models/lightx2v-h3-turbo/minimax_h3_fl2v_turbo_4step_v1.2_768p_bf16.safetensors (1.38 GB, copied from blx04) and
+  the v1.2 folded weights (63 G) under cache/dit/minimax-h3" --undo "ssh yyz2-c21u08 'rm -rf <lane>/t1757
+  <lane>/models/lightx2v-h3-turbo/minimax_h3_fl2v_turbo_4step_v1.2_768p_bf16.safetensors
+  <lane>/cache/dit/minimax-h3/transformer_resident_adaln_minimax_h3_fl2v_turbo_4step_v1.2_768p_bf16_c3d4a2cf618e_x1.0'"
+  --expires 7d
+- The first guard misfire (any command text with the shell's name): scripts are called by path (coordinator, 05:07
+  PST). Upstream note 8a1a5d3add7d4f23 stays open; ack it only once its fix is seen.
+
+Then, when chain1757.rc is 0 (both jobs done):
+1. Check the job logs: `grep -h 'T1757 adapter arm\|both1757: arm' tt-project/t1757/chain/*.log` (file name, sha256,
+   strength, shift, sigmas per arm; rc and load per arm). `ls <lane>/t1757/out/<label>/frames/` for the clip names
+   (expected `<label>-lex4s-n243-f4-a-s44.yuv` and the like; the `w...` clips are warm-ups, not read).
+2. Reads on the lane's CPUs (`ttp lock --cpu --timeout 300 yyz2-c21u08 -- ssh -n ... "nice -n 19 <cmd>"`), scripts in
+   <lane>/t1757/rd/ (send again by rsync with tt-project/t1712/lastA1712.py, tt-project/t1712/tmp/lines2dp.py,
+   tt-project/t1740/b1any.py if missing): per arm `rule1757.py --pic <lane>/in/frames/ex4-first.png --last
+   <lane>/in/frames/ex4-last.png <label> <lane>/t1757/out/<label>/frames <lane>/t1757/rd/w-<arm> <clips>`;
+   `dark1757.py <pic> <enc mp4s>` then b1any.py for the bright end at 2/8/24/120/last and the means;
+   `b31757.py` for first+last; `pair1757.py <out.mp4> <v13.yuv> "v1.3 (ours)" <v12.yuv> "v1.2 (Console's)" --stills
+   <dir>` per seed and mode. Seed 44 start picture first: note `ROWS adapter first:`.
+3. Copy encodes and measures to /home/smarton/fasth3/data/adapter-v12/, pairs and stills to
+   /home/smarton/fasth3/private/adapter-v12/ (small rsyncs; the wrapper caps at 2000 KiB/s: a pair is about 10 MB).
+   Look at the pair video, the difference video and the stills at frames 24 and 120 before a number is quoted.
+4. Line D: `fasth3-score --list` detached (never on blx04). Seconds: results.jsonl rows with warm_up_clip false.
+5. Verdict by RULE.txt; note `ROWS adapter:`; the note to sulphur only if v1.2 holds where v1.3 gains;
+   `ttp obligation receipt o720`; result.json `message` is the chat answer.
+Times told to the chat at 05:32 PST: first rows 06:30 PST, all rows without D 06:55 PST.
