@@ -193,3 +193,38 @@ Next (in this order):
 - 15:07 PST: `fin5-1783` ended rc 0. VBench first read on the device, D2 against B (seeds 42 / 43 / 44): subject
   0.9781 / 0.9772 / 0.9776 against 0.9785 / 0.9792 / 0.9791; background 0.9849 / 0.9836 / 0.9840 against
   0.9873 / 0.9875 / 0.9870; imaging 0.7832 / 0.7820 / 0.7800 against 0.7834 / 0.7833 / 0.7812. No CPU read of D2.
+
+## State at 15:18 PST 12-13 (run 7069, 8th compaction): send-back closed, the 15:11 PST order is next
+
+Read this section first. The hand-off of this run is `waiting` on the detached CPU scoring `vbd2-1783`.
+- Hand-off check send-back (new-test check), closed:
+  - The new tests on base 46dfa072d6a5 (a checkout of it with the test file of 264031bf5552):
+    `python -m pytest models/tt_dit/tests/models/minimax_h3/test_lowres_steps_minimax_h3.py -q -p no:cacheprovider -k
+    "reference_job_runs_the_stage or voice_request_with_anchored_pictures or voice_request_with_a_free_picture"`
+    gives 4 failed, 2 passed: `reference_job_runs...[anchors0|1]` with `TypeError: _first_pass() takes 7 positional
+    arguments but 8 were given`, `anchored_pictures...[pictures0|1]` with `ValueError: not enough values to unpack
+    (expected 3, got 1)`. The 2 `free_picture_or_no_stage` ids pass there by design (they guard the one-pass path).
+  - De-slop "long functions +1" was the test helper `_frame_request` (74 -> 90 lines, limit 80): its reference
+    stand-ins are now `_stand_in_reference_encoders`, `_frame_request` is 80 lines. Test commit 6555128dbd4f;
+    182 passed on the head (the two test files). The pipeline file is as in af29dda7adec, so the staged tree
+    `tree-264031bf5552` on yyz2-d30u08 still is the measured code.
+- Coordinator's order of 15:11 PST (exceptions of message ids 5116 and 3131), acked; in this order:
+  1. D2 (card file, 3 + 2) picture against plain 2 + 2 on clips we have. Picture lines: `scratch/d2pic.txt` and
+     `data/split-voice/measures/em-sve1783/TABLE.md`; pairs `private/split-voice/pair-em-sve1783-s{42,43,44}.mp4`.
+     CPU VBench of D2 (hedgehog, 3 clips): detached `vbd2-1783`, list `data/split-voice/measures/cpu/vbcpu-d2.list`,
+     logs `measures/cpu/vb-D2-s{42,43,44}.log` (the `VB {json}` line); B's CPU rows are in `measures/cpu/CPU.md`.
+     Then the note `ROWS split + voice card D2 picture: ...`.
+  2. Sound rows updated in the full forwards of the split too (about 20 lines in `pipeline_minimax_h3.py`, with its
+     CPU test), a dated rule block before any clip, then one device job on yyz2-d30u08 (body at most 570 s): card
+     file at 2 + 2 and 3 + 2 with it, served file at 2 + 2 with it, man scene and one more scene with a speaking
+     person, seeds 42-44. Reads: likeness per seed against 0.68, seconds with the stage split, speech (does it stop
+     at the line), loudness and clipping, wavs. A new tree must be staged on the box for the changed code.
+  3. If that job has room, else one more job: served file at 6 and 8 forwards in one pass with the voice, and the
+     card file at 3 + 2 on the second scene. `drive1783.py` lines 95-100 hold the recipe table: add the new arms.
+  At most 2 more jobs, about 12 box-minutes. Notes: `ROWS split + voice full-sound: <holds at <s> | misses: which
+  line>` with the gap to 8.0 s, and an updated `FASTEST voice-holding:`. Nothing is pushed unless each rule line
+  holds. Chat time given: rows about 18:15 PST, at the latest 19:00 PST; FastH3's last job on the box ends about
+  19:30 PST. The box is shared with tasks 1789, 1793 and 1795.
+- Order o882 (Flash, message id 5482) is task 1793's: nothing changed here for it.
+- The earlier hand-off text of this run (message, cells, metrics, tried) is in `scratch/result1783.py`'s output;
+  the final hand-off of the task carries the follow-up "land the change on the owner's yes".
