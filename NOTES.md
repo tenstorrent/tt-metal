@@ -176,3 +176,20 @@ steps 4-5 of the spec.
   (plan: w,plain s44; wn,n s44,42,43; wb,b s44,42,43; wc,c s44; wq,q s44; wr,r s44; tokens `<w><letter>ex4s-n243-f6-e-s<seed>`).
   If yyz2-d30u08 cannot take the pair by about 00:30 PST: yyz2-d35u02 behind the other two chains, with a note.
   Then rows, picture lines (t1713/judge1713w.py), VBench via fasth3-score --list, sheet, ROWS note, landing or miss table.
+
+## Run 6823, state at 23:59 PST 12-12 (after compaction 5)
+
+- Pair chain launched detached about 23:55 PST: `chain1738` (key `pair`, label `t1738-pair`, box yyz2-d30u08 behind task 1725's job).
+  Log `/home/smarton/fasth3/tt-metal/tt-project/state/runs/6823/chain1738.log`, rc file beside it (`chain1738.rc`);
+  chain's own logs in `/home/smarton/fasth3/data/flash-floor-79872/chain/`; records and clips land in
+  `/home/smarton/fasth3/data/flash-floor-79872/out/pair/t1738-pair-<token>.{json,mp4}`.
+  retry_when: `/home/smarton/fasth3/tt-metal/tt-project/harness/bin/ttp detach --check /home/smarton/fasth3/tt-metal/tt-project/state/runs/6823/chain1738.rc`
+  CHAIN_END rc: 0 done and twin equal; 6 job failed; 7 not done after 4 jobs; 8 twin differs; 9 hung (urgent note to Quad, no reset, other box); 75 busy.
+- Ledger entry #9846 (files in the lane folder on yyz2-d30u08). Line to Quad sent (reply on 266f2784e7e61db4, filed 0ee6e6d65efc184e).
+- o690 progress sent about 23:51 PST; next by about 01:50 PST.
+- Copy mistake to say in the hand-off: about 240 MB crossed the rate-capped copy lane in two failed staging tries before the hard-link form worked (5 files, 117 KB).
+- Step-4 tools in root `tt-project/t1738/`: `judge1738.py` written (wrapper over judge1713w's unchanged `lines`; call
+  `python judge1738.py <out/pair> <measures.jsonl> t1738-pair`); still to write: measure1738.sh (five commands of measure1713w.sh, pair b:n,
+  seeds 44 42 43), sheet1738.sh (after pairs1713.sh, into /home/smarton/fasth3/private/flash-floor-79872/), vb.list + detached fasth3-score.
+- Next: tp-commit the scripts; read the chain result once; on rc 0: measures, judge, sheet, scoring, ROWS note; then landing or miss table.
+  If the timed n and b clips split across two jobs: render the pair again under a new key (one load). No start by about 00:30 PST: yyz2-d35u02 with a note.
