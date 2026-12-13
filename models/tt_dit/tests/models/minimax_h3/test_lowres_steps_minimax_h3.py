@@ -975,7 +975,7 @@ def test_the_refine_pass_renoises_the_target_rows_and_leaves_the_sound_alone(mon
     audio = torch.zeros((AUDIO_LATENTS * MINIMAX_H3_AUDIO_CHANNELS, 3))
     refine = pipeline._refine_schedulers()
     noise = pipeline._refine_noise(42, FRAMES, HEIGHT, WIDTH, AUDIO_LATENTS)
-    result = pipeline._denoise_refine("transformer", layout, "prompt", video, audio, *refine, 42, FRAMES, noise)
+    result, sound = pipeline._denoise_refine("transformer", layout, "prompt", video, audio, *refine, 42, FRAMES, noise)
 
     _layout_, prompt, start, scheduler, audio_scheduler, _pdd, kwargs = calls[0]
     assert len(calls) == 1 and kwargs["first_stage"] is True and prompt == "prompt"
@@ -988,9 +988,31 @@ def test_the_refine_pass_renoises_the_target_rows_and_leaves_the_sound_alone(mon
     # The noise an LCM step draws: ComfyUI's seed plus one, of the pass's own seed.
     drawn = torch.randn(4, generator=kwargs["sampler_noise"])
     assert torch.equal(drawn, torch.randn(4, generator=torch.Generator().manual_seed(1043)))
-    # The stand-in model's video comes back; its audio steps ran on a copy.
+    # The stand-in model's video comes back; its audio steps ran on a copy, and the sound is the first pass's.
     assert torch.equal(result, torch.full_like(video, 2.0))
-    assert torch.equal(audio, torch.zeros_like(audio))
+    assert sound is audio and torch.equal(audio, torch.zeros_like(audio))
+
+
+def test_the_refine_pass_of_a_request_with_a_reference_soundtrack_returns_its_own_sound(monkeypatch):
+    """The first pass of such a request may be a few small forwards; the refine pass's forwards step the sound at
+    full size beside the clean reference rows, and that is the sound the request decodes."""
+    monkeypatch.setenv(REFINE_STEPS_ENV, "2")
+    pipeline = _refine_pipeline([])
+    reference = 4  # the reference soundtrack's rows, ahead of the target rows
+    layout = dataclasses.replace(_layout(), num_condition_audio_rows=reference)
+    video = torch.ones((FRAMES * (HEIGHT // 2) * (WIDTH // 2), CHANNELS * 4))
+    audio = torch.cat([torch.full((reference, 3), 5.0), torch.zeros((AUDIO_LATENTS * MINIMAX_H3_AUDIO_CHANNELS, 3))])
+    first_pass = audio.clone()
+    refine = pipeline._refine_schedulers()
+    noise = pipeline._refine_noise(42, FRAMES, HEIGHT, WIDTH, AUDIO_LATENTS)
+    _video, sound = pipeline._denoise_refine("transformer", layout, "prompt", video, audio, *refine, 42, FRAMES, noise)
+
+    assert sound is not audio and torch.equal(audio, first_pass)
+    # The target rows went back to the audio grid's first sigma under the pass's noise, and the stand-in model's
+    # two steps added one each; the reference rows were not re-noised.
+    sigma = float(refine[1].sigmas[0])
+    assert torch.allclose(sound[reference:], sigma * noise[1] + 2.0)
+    assert torch.equal(sound[:reference], torch.full((reference, 3), 7.0))
 
 
 @pytest.mark.parametrize("anchors", [(), ("first", "last")])
@@ -1010,7 +1032,7 @@ def test_a_refine_pass_that_keeps_the_colour_moves_the_later_frames_by_one_amoun
         schedules = pipeline._refine_schedulers()
         return pipeline._denoise_refine(
             "transformer", layout, "prompt", video.clone(), audio, *schedules, 42, FRAMES, noise, **job
-        )
+        )[0]
 
     def drift(rows):  # the later frames' mean per channel against the first frame's
         color = rows[first:].reshape(FRAMES, block, CHANNELS, 4).mean((1, 3))
