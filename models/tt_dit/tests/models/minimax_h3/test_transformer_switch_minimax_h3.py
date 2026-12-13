@@ -187,22 +187,27 @@ def test_kept_audio_encoder_is_listed_by_no_module(tmp_path, monkeypatch, coresi
 
 
 @pytest.mark.parametrize(
-    "keep, t_shard, coresident, vae_mode, kept",
+    "keep, t_shard, quad, coresident, vae_mode, kept",
     [
-        (None, False, True, "keep", True),
-        (False, False, True, "keep", False),
-        (None, True, True, "keep", False),
-        (None, False, True, "deallocate", False),
-        (None, False, False, "keep", False),
+        (None, False, False, True, "keep", True),
+        (False, False, False, True, "keep", False),
+        (None, True, False, True, "keep", True),
+        (None, True, True, True, "keep", False),
+        (None, False, True, True, "keep", True),
+        (None, False, False, True, "deallocate", False),
+        (None, False, False, False, "keep", False),
     ],
 )
-def test_audio_encoder_beside_a_kept_vae_loads_once(tmp_path, monkeypatch, keep, t_shard, coresident, vae_mode, kept):
-    """Two ref2va jobs, the denoise traced: one load beside a kept VAE (co-resident tasks, mode "keep"), unless
-    `keep_audio_encoder` is False or the encoder is T-sharded (its tail masks are uploaded after the capture)."""
+def test_audio_encoder_beside_a_kept_vae_loads_once(
+    tmp_path, monkeypatch, keep, t_shard, quad, coresident, vae_mode, kept
+):
+    """Two ref2va jobs, the denoise traced: one load beside a kept VAE (co-resident tasks, mode "keep"), T-sharded
+    or not, unless `keep_audio_encoder` is False or the T-sharded encoder is the quad's (unmeasured there)."""
     log: list = []
     pipeline, _ = _built_pipeline(tmp_path, monkeypatch, log, coresident=coresident)
     pipeline.vae_residency_mode, pipeline.trace_denoise, pipeline.keep_audio_encoder = vae_mode, True, keep
     pipeline.audio_t_shard = t_shard
+    monkeypatch.setattr(pm.ttnn, "using_distributed_env", lambda: quad, raising=False)
     monkeypatch.setattr(pipeline, "_release_denoise_traces", lambda: log.append("denoise traces released"))
     pipeline._audio_encoder_spec = lambda: {"subfolder": "audio_encoder"}
     monkeypatch.setattr(

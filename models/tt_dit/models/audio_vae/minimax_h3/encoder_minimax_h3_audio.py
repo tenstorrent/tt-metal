@@ -240,6 +240,11 @@ class MiniMaxH3AudioDACEncoder(Module):
         # Eviction must take the lazily cached device constants with the weights (see `release_device_cache`).
         release_device_cache(self._tail_mask_cache)
 
+    def release_tail_masks(self) -> None:
+        """Free the tail masks of this trunk and of its blocks."""
+        for module in (self, *self.block):
+            release_device_cache(getattr(module, "_tail_mask_cache", {}))
+
     def forward(self, x_BTC: ttnn.Tensor, *, tail_rows: int = 0) -> ttnn.Tensor:
         """``tail_rows`` marks trailing T-shard alignment pad; see the block forward's docstring."""
         for layer in self.block:
@@ -503,7 +508,12 @@ class MiniMaxH3AudioEncoder(Module):
             x, device=self.mesh_device, layout=ttnn.ROW_MAJOR_LAYOUT, dtype=self.dtype, mesh_mapper=mapper
         )
 
-        trunk = self.encoder(x_device, tail_rows=tail_samples)
+        try:
+            trunk = self.encoder(x_device, tail_rows=tail_samples)
+        finally:
+            # The tail masks live for one encode. An encoder a pipeline keeps loaded would hold them through the
+            # replay of a trace captured before their upload, which may overwrite them.
+            self.encoder.release_tail_masks()
         if sharded:
             trunk = ttnn.to_layout(trunk, ttnn.TILE_LAYOUT)
             trunk = _all_gather_t(self.ccl_manager, trunk, self.parallel_config)
