@@ -166,3 +166,17 @@ Jobs of this run (yyz2-d35u02, each under `ttp lock yyz2-d35u02`, released betwe
 VBench of sol6 and stock: chain pic1736sol2 (run 6806) on yyz2-c21u08, logs post/vb/*.log (0 bytes at 23:35 PST).
 
 - 23:37 PST: picture ROWS note of sol6 sent (does not hold: 19 seed reads over; lines per seed, background, pairs path). Look folder rebuilt: 6 clips, 7 pair files, first+last seed 44 side-by-side by pairfl1736.sh. Job c (sol5d1, detached as job1736c, budget 300) waits on the lane lock held by task 1735 since 23:31 PST. Next: when job1736c.rc exists: fetch1736.sh sol5d1, rows1736.py, pic1736.sh sol5d1 detached, ROWS note; then job d (sol6lofi text 3 seeds; stock and sol6 first+last seeds 42, 43).
+
+## 23:47 PST 12-12 (run 6821, after the 4th compaction)
+- Sent: ROWS note of sol6's picture lines (23:37), "ROWS flash-sol folder:" note (23:46) with the folder list.
+- sol5d1 (first forward dense) seconds, job c: 10.07 / 10.11 / 10.26 s for s42 / s43 / s44 (dense first forward +0.72 s);
+  its picture chain `pic1736d1` (run 6821) waits on the lane lock (task 1735's chain holds it since 23:39 PST).
+- Job d (`job1736d`, run 6821: same-job stock r3 + sol6t10 + sol6lofi, text seeds 44/42/43) waits on the same lock;
+  exit 75 after 10 min = resend the same send1736.sh command when `ttp lock --probe yyz2-d35u02` is free.
+- New: `where1736.py <arm> [text|first-last]` writes rows/WHERE-<letter>-vs-A.txt in the look folder (3x3 luma grid and
+  grey-frame PCC at frames 0/8/24/120). sol6: seed 43 darker in the top third by 70-114 levels at frames 0-24 (another
+  picture), seed 42 right third by 18-36 at frames 8-24, seed 44 brighter until frame 24, darker at 120 (bottom centre -50).
+- Next: send the where-in-the-picture ROWS note (sol6; D's PCC says whether the first forward decides the scene);
+  then per arm as jobs finish: fetch1736.sh, rows1736.py, pic1736.sh, bgsheet1736.py, look1736.py, one ROWS note;
+  job e (first+last s42/s43: stock + sol6, warm-up token `wex4s-n243-f6-e-s44-r3`); VBench rows of sol6 (post/vb/*.log);
+  o692 progress/receipt; result.json.
