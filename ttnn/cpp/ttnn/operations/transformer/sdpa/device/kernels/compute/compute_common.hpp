@@ -278,9 +278,16 @@ void reduce_c(uint32_t out_cb, uint32_t prev_cb, uint32_t cols, bool do_eltwise_
     binary_max_tile_init();
     constexpr uint32_t reduce_dst_idx = 0;
     constexpr uint32_t prev_max_dst_idx = 1;
+    // REDUCE_ROW SUM/AVG unpacks the data to SrcB and the scaler to SrcA (reduce_init's contract): with an fp32
+    // in0_cb and a bf16 scaler the formats must follow the swapped operands.
+    constexpr bool swap_operands = (reduce_dim == ReduceDim::REDUCE_ROW) && (pool_type != PoolType::MAX);
 
     for (uint32_t i = 0; i < rows; i++) {
-        reconfig_data_format_srca(in0_cb);
+        if constexpr (swap_operands) {
+            reconfig_data_format(scale_cb, in0_cb);
+        } else {
+            reconfig_data_format_srca(in0_cb);
+        }
         tile_regs_acquire();
         reduce_init<pool_type, reduce_dim>(in0_cb, scale_cb, out_cb);
         for (uint32_t j = 0; j < cols; j++) {
