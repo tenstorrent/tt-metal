@@ -122,3 +122,33 @@ Next:
 2. vb1762text done: VBench verdict per dimension against spread A and B.
 3. TABLE.md, notes `ROWS flash still:` and `REST flash:`, obligation o749 receipt, result.json (message =
    the chat answer; cells record-read, text-still-s42, text-still-s43, fl-s42, fl-s43, fl-s44, stage-split).
+
+## State at 08:57 PST (run 6992, after the 4th compaction)
+
+Done since 08:52 PST:
+- /home/smarton/fasth3/private/flash-still/TABLE.md is a DRAFT of 178 lines. Section 4 (gap to 8.0 s, open cuts,
+  where the flicker comes from, from task 1736's sweep) is written. Three placeholders are left:
+  `PENDING-VERDICT`, `PENDING-TEXT-PICTURE`, `PENDING-FILES`; the "State: DRAFT" line must become final.
+- Text flicker at crf 23 (stock / arm on own mask): st1 s42 0.0192 / 0.178 (x9.3), st1 s43 0.0111 / 0.165 (x14.9),
+  st2 s42 0.0222 / 0.127 (x5.7), st2 s43 0.0129 / 0.102 (x7.9); st3 read at 08:54-08:55 PST (values in
+  rows/flicker-text-st3-s4{2,3}-crf23.json; arm s43 own mask 0.19). Line 3 misses on every pair read.
+- Sheets looked at: text-st1-s42, text-st1-s43, text-st2-s42, fl-s42/43/44. Left: text-st2-s43, text-st3-s42,
+  text-st3-s43.
+- scripts/flickview.sh (private folder) makes pairs/flicker-view-*.mp4 (top stock | arm, bottom each side's change
+  from the frame before, luma x32). Detached as flick1762 through tt-project/t1762/flick1762.sh; it starts when
+  post1762 ends.
+- Reading of task 1736's sweep for the proposal: sparse on forwards 5-6 alone carries most of the flicker excess;
+  tau 1.0 halves it and stays over stock. The arm not yet rendered: sparse on forwards 2-4, forwards 5-6 dense
+  (needs a "last n forwards dense" switch; estimate 2.3 s saved on text, 1.9 s on first+last).
+
+Jobs: post1762 (export flicker of st3, then bgstab, then 9 pairs), flick1762 (waits on it), vb1762text (3 of 14
+clips scored at 08:56 PST). Run folder: tt-project/state/runs/6992 (<name>.rc when done).
+
+Exact next steps:
+1. post1762.rc there: `cd /home/smarton/fasth3/private/flash-still && python3 -I scripts/tpic.py > rows/text-picture.txt`;
+   look at the three sheets left; ffprobe the 9 pairs and, after flick1762.rc, the 9 flicker views.
+2. vb1762text.rc there: rerun tpic.py; text VBench per dimension against spread A and B.
+3. Fill the three placeholders of TABLE.md; notes `ROWS flash still:` and `REST flash:`; `ttp obligation receipt o749`.
+4. result.json: cells record-read, text-still-s42, text-still-s43, fl-s42, fl-s43, fl-s44, stage-split; message = the
+   full answer for the chat; no_push; follow-ups: the 2-4 sparse arm, removal of the t1762 folder on yyz2-c21u08
+   (ledger entry 9954). Update o779 (08:42 PST) changed nothing here: say so.
