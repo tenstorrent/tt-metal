@@ -16,7 +16,7 @@
 //   latent engine, gather_port_staging_reader / gather_port_fabric_sender (gather_port_common.hpp): the gather port
 //     group, kRowBlocks and kDirectStart
 //   all-to-all, the workers: kWorkerColumns, kHasSharedExpert (not the writer), kRowBlocks and the block strides of
-//     the buffers the kernel addresses, kSkipPadding
+//     the buffers the kernel addresses, kSkipPadding, kResidentOutput (reader and writer)
 //   all-to-all, port_staging_reader / port_fabric_sender (port_common.hpp): the all-to-all port group, kRowBlocks (the
 //     sender also kOutputBlockStrideBytes), kSkipPadding
 //   the all-to-all's dataflow kernels also read the padded forward's names of moe_head_named_args

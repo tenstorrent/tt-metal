@@ -2,7 +2,8 @@
 //
 // SPDX-License-Identifier: Apache-2.0
 
-// Worker BRISC, NoC 0. Write local tiles to the output and publish each finished row to the ports.
+// Worker BRISC uses NoC 1 for resident output and NoC 0 for DRAM staging.
+// Write local tiles to the output and publish each finished row to the ports.
 // With resident output, the ports read remote tiles directly from CB_OUTPUT. Otherwise the worker
 // writes them to DRAM staging. The port readers release ZERO_GATE_SEM once per resident call or
 // once per block when staging is reused. Padded rows are zeroed in the final output.
@@ -20,7 +21,6 @@
 constexpr uint32_t CB_SHARED_EXPERT = 2, CB_OUTPUT = 3, CB_Z_READY = 5, ZERO_GATE_SEM = 0;
 
 void kernel_main() {
-    moe_block_args::load();  // (my args: this chip's block of the DRAM table, common/args_table.hpp)
     constexpr bool resident = get_named_compile_time_arg_val(moe_tail_named_args::kResidentOutput) != 0;
     constexpr uint32_t worker_columns = get_named_compile_time_arg_val(moe_tail_named_args::kWorkerColumns);
     constexpr auto output_args = TensorAccessorArgs<0>();
@@ -31,6 +31,27 @@ void kernel_main() {
         get_named_compile_time_arg_val(moe_tail_named_args::kOutputBlockStrideBytes);
     constexpr bool skip_padding = get_named_compile_time_arg_val(moe_tail_named_args::kSkipPadding) != 0;
     constexpr uint32_t tile_bytes = moe_block_tiles::kBf16TileBytes;
+    auto read_shared = [&](uint32_t address, uint32_t first_tile) {
+        const auto shared = TensorAccessor(aux_args, address, tile_bytes);
+        cb_reserve_back(CB_SHARED_EXPERT, worker_columns);
+        const uint32_t dest = get_write_ptr(CB_SHARED_EXPERT);
+        for (uint32_t col = 0; col < worker_columns; ++col) {
+            noc_async_read(shared.get_noc_addr(first_tile + col), dest + col * tile_bytes, tile_bytes);
+        }
+    };
+    constexpr bool early_shared = resident && moe_block_args::kEnabled;
+    if constexpr (early_shared) {
+        // Source 1 in sources_of is the shared expert, refreshed on a cache hit. Only
+        // the first column is needed before the argument table arrives. The normal
+        // read barrier below still precedes publication of the first row.
+        moe_block_args::load_with_work<3>([&]() {
+            noc_async_read_set_trid(1);
+            const uint32_t address = get_common_arg_val<uint32_t>(moe_block_args::kCommonIndex + 6 + 1);
+            read_shared(address, get_arg_val<uint32_t>(0));
+        });
+    } else {
+        moe_block_args::load();
+    }
     size_t arg_index = 0;
     const uint32_t output_address = moe_block_args::arg(arg_index++), aux_address = moe_block_args::arg(arg_index++);
     const uint32_t first_column = moe_block_args::arg(arg_index++), owned_row_tiles = moe_block_args::arg(arg_index++);
@@ -48,17 +69,10 @@ void kernel_main() {
     const auto auxiliary = TensorAccessor(aux_args, aux_address, tile_bytes);
     const uint32_t my_block_owner = first_column / block_tiles;  // (the TP position my columns' block goes to)
     for (uint32_t block = 0; block < row_blocks; ++block) {
-        auto read_shared = [&](uint32_t row) {
-            const auto shared = TensorAccessor(aux_args, aux_address + block * shared_stride, tile_bytes);
-            cb_reserve_back(CB_SHARED_EXPERT, worker_columns);
-            const uint32_t dest = get_write_ptr(CB_SHARED_EXPERT);
-            for (uint32_t col = 0; col < worker_columns; ++col) {
-                noc_async_read(
-                    shared.get_noc_addr(row * hidden_tiles + first_column + col), dest + col * tile_bytes, tile_bytes);
-            }
-        };
         if constexpr (resident) {
-            read_shared(0);
+            if (block != 0 || !early_shared) {
+                read_shared(aux_address + block * shared_stride, first_column);
+            }
         }
         const auto output = TensorAccessor(output_args, output_address + block * output_block_stride_bytes, tile_bytes);
         if ((!resident || block == 0) &&
@@ -86,7 +100,7 @@ void kernel_main() {
                 noc_async_read_barrier();
                 cb_push_back(CB_SHARED_EXPERT, worker_columns);
                 if (row_tile + 1 < owned_row_tiles) {
-                    read_shared(row_tile + 1);
+                    read_shared(aux_address + block * shared_stride, (row_tile + 1) * hidden_tiles + first_column);
                 }
             }
             cb_wait_front(CB_OUTPUT, worker_columns);
