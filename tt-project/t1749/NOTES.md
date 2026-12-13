@@ -103,3 +103,19 @@ Done: read task 1735/1744 logs and scripts; rows1749.py prints the rows. Nothing
 - warm-cover tool: tt-project/harness/bin/fasth3-warm-cover (exits 0 for a box that is not a serving box).
 - Ledger entry for $T/t1749 on yyz2-d30u08 is still to make (before the hand-off).
 - Next: write job1749.sh / send1749.sh / chain1749.sh / stage1749.sh, commit, stage, gates, ttp detach the chain.
+
+## State at 02:05 PST 12-13 (after the 6th compaction): scripts written
+- Run 6887 began about 01:23 PST; its wall clock ends about 03:23 PST. The chain outlasts it: hand off `waiting`.
+- Scripts: job1749.sh <tag> <budget> <lx|eros|card> <tip|off|cut4> [both|ref] (on the box; exit 0 done, 7 send
+  again, 6 failed, 3 file missing, 75 busy), send1749.sh (one job under `ttp lock yyz2-d30u08`, warm-cover right
+  before the submit, brings back logs and rows, no clips), chain1749.sh (steps lx:tip:both eros:tip:both
+  lx:off:ref eros:off:ref lx:cut4:ref eros:cut4:ref card:tip:both; goes on after a failed step; last line of
+  /home/smarton/fasth3/data/t1749/chain.log = "CHAIN END ran: ... failed: ..."), stage1749.sh (files only),
+  hdr1749.py (card file's header against v1t's: first line same|differs -> $Q/card.hdr).
+- Row a (first+last) is measured once per recipe, in the tip step (parts both); the off and cut4 steps run the
+  reference process only (the keep switch is not read on the first+last route; cut-4 differs from the tip in
+  warmup() only). Say so under the table.
+- Card job runs only when $Q/card.sha256 holds the published sha and card.hdr says same; else rc 3 -> the one line.
+- Timed-row check at the read: program_cache_misses 0 on a, b, d; c's count per seed.
+- Rows: cd /home/smarton/fasth3/data && python3 .../t1749/rows1749.py t1749/out/*/results.jsonl | cut -c1-330
+- Next: stage (bash stage1749.sh), ledger entry, gates, `ttp detach t1749chain --idle-ok ... -- bash chain1749.sh`.
