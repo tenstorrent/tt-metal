@@ -1,0 +1,14 @@
+Task 1777: how RULE-1777.txt is read (written 11:10 PST 12-13, while the one device job ran, before any clip was measured).
+RULE-1777.txt itself is not changed.
+- Direction of each figure. Lower is better: text flicker, leaves flicker, pulse (size of the still-pixel amplitude),
+  each as delivered and at equal encode; the background-stability measure (swim_mean of the clip, bg1777 record
+  `one-<clip>.jsonl`; these are still-camera clips, so the pair ratio of line C is not formed: swim_p95 and cam_px are
+  stated beside it). Smaller size is better: largest luma offset (the largest size of the offsets at frames 0, 8, 24, 120),
+  last-frame offset. Higher is better: sharpness at frames 8 and 24 (line B2 is "at least"), PSNR to the last picture.
+- Within the spread: the 2 + 2 figure is worse than the as-served figure of the same seed by no more than the largest
+  minus the smallest of that as-served figure over seeds 44, 42, 43.
+- Values: as printed in this task's TABLE.md (as delivered flicker, luma, sharpness, last frame, PSNR), as task 1771
+  judged; equal-encode flicker, both pulses and swim_mean from their files (3 decimals). The as-served equal-encode
+  files are task 1745's (the same clips by frame hash, checked by same1777.py and task 1771's own check).
+- 3 small + 2 full beside each figure: task 1771's files, valid while this job's 3 + 2 clips equal task 1771's by hash.
+- tt-project/t1777/verdict1777.py prints the table and the verdict line.
