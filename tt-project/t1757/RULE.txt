@@ -45,3 +45,18 @@ same thing; what no person watched is said.
 
 The yuv420 job, if both arms gain and the tree has the switch (seed 44, start picture and first+last, yuv420
 against the default, same noise): a dated line is added here before its figures.
+
+Added 08:05 PST 2026-12-13 by task 1764, before any clip of it is rendered or opened (nothing above is changed):
+Scene 2 and the 5 s length. Scene token ow: the owl mascot in front of the FreshMart shop with the white car, still
+sign text and bright white areas. Start picture /home/smarton/fasth3/data/t1065/frames/c1-s42-first.png (1344x768,
+sha256 0222438c75f667bd; the start picture of task 1065's start+last rows, a still only). Prompt: case 1 of
+tt-project/t1065/cases.json (sha256 4b3cdef3f9e4ebff) with its camera sentence ("... only the faintest, slowest
+sideways drift to the right.") replaced by "The camera is locked off on a tripod and holds a steady wide shot; the
+framing does not move at all." (tt-project/t1764/cases1764.json, prompt sha256 e832a5ecc2569628), because this rule
+reads still pixels. Why this picture: the hedgehog is excluded, the alley and yak pictures of our rows have a moving
+camera, ex2 and ex6 are reference-sheet cases, task 1762's still scenes are text alone. Arms and all else as above,
+start picture only, seeds 42 and 43. Lengths: 10 s (243 frames; frames 2, 8, 24, 120 and the last, 242) and 5 s
+(124 frames; frames 2, 8, 24, 120 and the last, 123; frame 120 is 3 frames before the end there). The per-clip and
+per-arm words and the verdict words above hold per length, over the two seeds (an arm gains when both seeds gain).
+If the camera still moves in the clips, so that under 5 % of the pixels are still, the bright end is read on what
+is still, the share is given beside it, and the row is called weak.
