@@ -36,3 +36,22 @@ Lines beside it, per model:
 - faults seen in the look (overlaps, smears, a changed sign, a cut to another scene, the sheet's door or step drawn).
 No seconds row is read (the seconds of these cells are on record from tasks 1785 and 1786). No VBench run.
 For LightX2V the serving project refuses this job kind today (pictures or video as reference with start + last).
+
+== Added 2026-12-13 15:00 PST, before any clip of this arm exists: LightX2V + the sheet + a start picture only ==
+Ordered by the owner's agent (message id 5470): does LightX2V with picture references and a start picture only (no last
+picture) hold, or go dark like start + last?
+Arm (tag lx-st, mode ref): LightX2V, 4 forwards, transformer_ref with the ref2v adapter v1.0, task ref2va; references =
+the same sheet + the start picture as an anchored reference (anchor first); no last picture.
+Twin (tag lx-st, mode fl): transformer with the fl2v adapter v1.3, task t2va, the start picture only (image=).
+Same prompt file as above for arm and twin; 10 s 1344x768 (243 frames); seeds 42-44; tree b5fe2096ada7; one job.
+Noise: as above with one anchor: the twin's stream comes from the seed; the arm takes the same stream for its start
+picture's condition noise, the video noise and the audio noise, and the sheet's block from a second generator (seed + 3000003).
+Read: raw mean stored Y against the start picture at frames 8 / 24 / 120 (also 0 and the last frame's own level), arm and
+twin, under the head line above; still-area flicker of the arm against the twin; the look at frames 8 / 24 / 60 / 120 /
+180 / 235 beside the sheet decides whether the sheet's cat is held (same wording as above), the fur figure is a first pass.
+Verdict line:
+  holds     = on all three seeds the arm's raw luma is within 2.0 grey levels of the twin at frames 8, 24 and 120, with
+              the reference held N of 3;
+  goes dark = any seed is more than 2.0 below the twin at one of those frames: the luma rows are given.
+A record exists on one seed only (task 1524, arms lxr-rf and lx-f, another tree and the old sheet); it does not decide.
+No seconds row.
