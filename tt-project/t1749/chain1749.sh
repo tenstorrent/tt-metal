@@ -7,7 +7,7 @@ set -uo pipefail
 P=/home/smarton/fasth3/tt-metal/tt-project; D=/home/smarton/fasth3/data/t1749; mkdir -p $D/jobs; touch $D/chain.state
 say() { echo "$(TZ=America/Los_Angeles date '+%H:%M:%S PST') $*" | tee -a $D/chain.log; }
 RAN=; BAD=
-for STEP in ${T1749_STEPS:-lx:tip:both eros:tip:both lx:off:ref eros:off:ref lx:cut4:ref eros:cut4:ref card:tip:both}; do
+for STEP in ${T1749_STEPS:-lx:tip:both lx:srv:both eros:tip:both eros:srv:both lx:cut4:ref eros:cut4:ref card:tip:both}; do
   M=${STEP%%:*}; X=${STEP#*:}; ARM=${X%%:*}; PARTS=${X#*:}; K=$M-$ARM
   grep -qx "$K" $D/chain.state && { say "$K: done before"; RAN="$RAN $K"; continue; }
   n=$(ls $D/jobs 2> /dev/null | grep -c "^$K-[0-9]*\.start$"); tries=0; ok=0; sevens=0; why=

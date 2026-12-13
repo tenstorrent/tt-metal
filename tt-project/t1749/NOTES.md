@@ -119,3 +119,28 @@ Done: read task 1735/1744 logs and scripts; rows1749.py prints the rows. Nothing
 - Timed-row check at the read: program_cache_misses 0 on a, b, d; c's count per seed.
 - Rows: cd /home/smarton/fasth3/data && python3 .../t1749/rows1749.py t1749/out/*/results.jsonl | cut -c1-330
 - Next: stage (bash stage1749.sh), ledger entry, gates, `ttp detach t1749chain --idle-ok ... -- bash chain1749.sh`.
+
+## 02:25 PST 12-13: the 01:54 PST update (served tree) and what changed for it
+
+- Update 01:54 PST (wins): every serving H3 box serves ltx-rt 54bc1bd94258 (sulphur's note e15c11f3337f26a3, read
+  01:50 PST); f201 moves to b81e9c0ca24f in that hour. The 'as served today' arm runs on 54bc1bd94258 itself. The
+  stand-in (tip, keep_audio_encoder off; arm `off`) runs only if that tree fails.
+- No build is needed: `fasth3-build --key 54bc1bd94258` is a29b7b89691c, the build already staged on yyz2-d30u08.
+  The tip's key is 7521c0d87053 (differs by the dispatch_s kernel commit only). All arms run on a29b7b89691c.
+- The served tree against the staged f262f850d736 tree: 14 files under models/ (10 changed, 4 not there yet).
+  stage1749.sh makes both trees ($Q/tree-b81e9c0ca24f, $Q/tree-54bc1bd94258) as hard-link copies with those files
+  sent as new files and checked by sha256 against git.
+- Driver on the served tree: its imports exist there; warmup() has no `rungs` argument, so the driver's rung
+  warm-up records why_not and the plan's w clips warm both sizes; no keep_audio_encoder and no kept reference rows
+  there (2e1ce1686eb7 is missing), so d should cost about what c costs. _forget_sound returns 0 there.
+- New arm `srv` in job1749.sh (KEEP=default). Its reference plan:
+  wanc-s42,wvw-s41,anc-s42,va-s42,va-s42,anc-s43,vb-s43,vb-s43,anc-s44,nvw-s44,vw-s44
+  (sound size warmed with seed 44's recording; check seed 44's c shows a full encode).
+- Chain default: lx:tip:both lx:srv:both eros:tip:both eros:srv:both lx:cut4:ref eros:cut4:ref card:tip:both.
+  cut4 runs the reference process only (row a taken from the tip step; say so under the table).
+- Table head line: trees by commit; "fleet at 54bc1bd9425 as read 01:50 PST 12-13; f201 moving to b81e9c0ca24f
+  in that hour"; build a29b7b89691c for all arms.
+- Next: run stage1749.sh; ledger entry for $Q; gates; `ttp detach t1749chain --idle-ok "waits on the yyz2-d30u08
+  lock" -- bash tt-project/t1749/chain1749.sh`; progress note; hand off waiting on 'CHAIN END' in
+  /home/smarton/fasth3/data/t1749/chain.log. At the wake: rows1749.py over out/*/results.jsonl, the table note
+  'ROWS voice overhead table', the earlier-figure lines, the card job's measures.

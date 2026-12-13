@@ -1,5 +1,5 @@
 #!/bin/bash
-# job1749.sh <tag> <budget 150..570> <lx|eros|card> <tip|off|cut4> [both|ref]
+# job1749.sh <tag> <budget 150..570> <lx|eros|card> <tip|srv|off|cut4> [both|ref]
 # Runs on yyz2-d30u08 under the lane's job.lock: task 1749's voice-overhead rows (message id 5191), from
 # task 1744's job1744.sh. One job = up to two processes (the two routes are two models):
 #   <m>-<arm>-ref  reference route: warm-up in serving's order with no sound (both sizes traced), one more no-sound
@@ -11,15 +11,16 @@
 # A finished process is skipped on a resend; a partial one is moved aside and run again from its start.
 # Exit: 0 done, 7 send again, 6 failed, 3 a file is missing, 4 chips, 75 busy, 2 usage.
 set -uo pipefail
-TAG=${1:?tag}; BUDGET=${2:?budget}; M=${3:?lx, eros or card}; ARM=${4:?tip, off or cut4}; PARTS=${5:-both}
+TAG=${1:?tag}; BUDGET=${2:?budget}; M=${3:?lx, eros or card}; ARM=${4:?tip, srv, off or cut4}; PARTS=${5:-both}
 T=/mnt/raid/smarton/fasth3-d30u08; Q=$T/t1749; B=$T/build-a29b7b89691c; DRV=$Q/drive1749.py; IN=$Q/in
 XFILE=$T/models/v1/v1t.safetensors; CARD=$T/models/card/10Eros_Max_8stepTurbo_v1.0_ref2va_orthfix.safetensors
 CARDSHA=de05ba910c5c360f0d5a0f51c6130dcde3c48ba76a64ccf04e2f61446a8b9c3b
 case $ARM in
+  srv) W=$Q/tree-54bc1bd94258; KEEP=default ;;  # the tree the fleet serves (msg 5191, read 01:50 PST 12-13)
   tip) W=$Q/tree-b81e9c0ca24f; KEEP=default ;;
   off) W=$Q/tree-b81e9c0ca24f; KEEP=off ;;
   cut4) W=$T/t1725/tree-51525eaa9edc; KEEP=default ;;
-  *) echo "arm: tip, off or cut4"; exit 2 ;;
+  *) echo "arm: tip, srv, off or cut4"; exit 2 ;;
 esac
 case $M in lx|eros|card) ;; *) echo "model: lx, eros or card"; exit 2 ;; esac
 case $PARTS in both|ref) ;; *) echo "parts: both or ref"; exit 2 ;; esac
@@ -79,6 +80,9 @@ run_proc() {  # <name> <ref|fl> <least seconds left> <plan> <transformer file or
 }
 
 REFPLAN=wanc-s42,anc-s42,va-s42,va-s42,anc-s43,vb-s43,vb-s43,anc-s44,vw-s44,vw-s44
+# The served tree's warmup has no rungs argument: its w clips are the warm-up, one without sound (77824 rows) and
+# one with sound (79872 rows, seed 44's recording, forgotten again before seed 44's c with the n flag).
+[ $ARM = srv ] && REFPLAN=wanc-s42,wvw-s41,anc-s42,va-s42,va-s42,anc-s43,vb-s43,vb-s43,anc-s44,nvw-s44,vw-s44
 FLPLAN=wfl-s42,fl-s42,fl-s43,fl-s44
 R=0
 case $M in
