@@ -107,3 +107,13 @@ B1; the LightX2V rows are better than Console on A, B2 and D and worse only on B
 worse only on figures that still hold RULE.txt's fixed threshold. Console itself misses line A (text and leaves) on
 both picture modes after the one encode step: a line to re-set. Text rows 7, 10, 14 read worse on C (Console's text
 clips have a much more stable background than our HyperFlow 8 reference).
+
+## Update of 01:20 PST (message id 5177), taken at 01:08 PST: THREE Flash rows in the Console table
+From task #1736's file /home/smarton/fasth3/data/flash-sol/post/ROW-first-dense-for-console.md (not there yet at
+01:07 PST; check again): (1) the all-6 arm on first+last, (2) the first-dense arm on first+last, (3) the first-dense
+arm on text. First+last figures of both arms: flicker 0.30-0.36 on the sign text and the leaves (stock 0.14-0.19),
+pulse of the still area 0.12-0.14 (stock 0.04-0.07). Console is measured the same way by job `fd1745`; the pass
+reading per job kind goes in the first sentence of the note `ROWS console lines, Flash first dense:`; this row first.
+The hand-off of 01:10 PST waits on fd1745's encoded-clip files (measures/fd-pulse-ttc-e-enc.table.txt is the last of
+them), not on the whole chain: the next run sends the Flash note first, then the 14-row table once `CHAIN-END` is in
+chain1745.log (if the chain still runs then: hand off `waiting` on chain1745.rc with on-disk state as it is).
