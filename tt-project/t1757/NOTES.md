@@ -52,3 +52,44 @@ Next step, in order:
 4. reads on the lane's CPUs, pairs under /home/smarton/fasth3/private/adapter-v12/, notes `ROWS adapter first:`,
    `ROWS adapter:`; `bin/fasth3-box-hours add yyz2-c21u08 1757 <s> <what>` after each job.
 Open: which adapter file task 1740's main row loaded (grep tt-project/t1740/*.sh for turbo_4step / LORA).
+
+## State 05:02 PST 12-13 (run 6934, after the 6th compaction)
+
+Done: rule (ab2e166aa7fe); card read; yuv420 code read (note `ROWS yuv420-code:` sent 04:43 PST); the adapter of the
+earlier rows (main ef845e9eb28a and "as served" both v1.3, 97b775707bb5..., strength 1.0; tt-project/t1740/ROWS-lx-adapter-records.txt);
+room on the lane (49.9 GB of old frames removed 04:44 PST, 73 G free then; ledger #9929).
+
+Not done: staging, every device job, every read. Nothing was submitted to a device.
+
+What held it:
+- 04:33-04:43 PST the lane lock was held by another project's job.
+- 04:47-04:53 PST the route to every box behind the Mac bridge was down; the detached prep1757 stopped with rc 1 at the
+  tree copy (run 6934's prep1757.log). The route answers again since 04:53 PST.
+- Since about 04:55 PST the harness guard `user_undo` refuses every command line that holds the word b-a-s-h (ledger
+  entry #7386 of another project on yyz2-c31u02 has an undo that the guard reduces to that one word). Refused: the
+  staging start, twice. Upstream note 8a1a5d3add7d4f23 (urgent) asks for the fix. I did not reword commands to get past
+  it. Probe: `ttp upstream --fixed 8a1a5d3add7d4f23`.
+
+Exact next steps once the guard passes them (S = the shell, the word the guard matches):
+1. Staging (the room step is done, so the stage script alone; it can be run again as is):
+   `ttp detach stage1757b --idle-ok "waits on the yyz2-c21u08 lock and a rate-limited copy" -- ttp lock --cpu --timeout 900 yyz2-c21u08 -- tt-project/harness/bin/fasth3-cpu S tt-project/t1757/stage1757.sh`
+   Then check free space on the lane (63 G for the v1.2 fold + about 5 G of frames; another project's gsplat bench
+   also writes there) and add the ledger entry for what is staged (`ttp machines change add yyz2-c21u08 ... --undo "<rm>" --expires 7d`).
+2. `ttp occupancy yyz2-c21u08 --step test`, then job 1 (v1.2 cold fold, about 490 s; stops on time with rc 7 and keeps what it wrote: send again):
+   `ttp detach job1757a --idle-ok "device job on the lane" -- ttp lock --timeout 900 yyz2-c21u08 -- ssh -n -o BatchMode=yes -o ConnectTimeout=20 -o ServerAliveInterval=30 -o ServerAliveCountMax=4 yyz2-c21u08 "S /mnt/raid/smarton/fasth3-c21u08/t1757/job1757.sh flash t1757-cold 570 t1757v12cold-served wlex4s-n243-f4-a-s44,lex4s-n243-f4-a-s44 served-3dba04a274bc-a29b7b89691c.env lightx2v"`
+   `FIRST:` note at submit; `tt-project/harness/bin/fasth3-box-hours add yyz2-c21u08 1757 <seconds> <what>` after it.
+3. Job 2, both arms from the same noise in one job (labels t1757v13-served, t1757v12-served):
+   `... yyz2-c21u08 "S /mnt/raid/smarton/fasth3-c21u08/t1757/both1757.sh t1757-ab wlex4s-n243-f4-a-s44,lex4s-n243-f4-a-s44,lex4s-n243-f4-a-s42,lex4s-n243-f4-a-s43,wlex4s-n243-f4-e-s44,lex4s-n243-f4-e-s44,lex4s-n243-f4-e-s42,lex4s-n243-f4-e-s43 served-3dba04a274bc-a29b7b89691c.env 570 v13,v12"`
+   A rest (rc 7) goes in a job 3 with the same line (kept clips are skipped).
+4. Reads on the lane's CPUs (`ttp lock --cpu yyz2-c21u08`): crf 17 encodes of the lossless frames, then
+   tt-project/t1740/dark6.py + b1any.py (bright end and means at 0, 2, 8, 24, 120, last), tt-project/t1712/ruleB1712.sh
+   (`A1712_D=<work dir>`) + tmp/lines2dp.py (lines A, B1, B2), tmp/b3.py (B3), `fasth3-score --list` (D), seconds from
+   results.jsonl rows with warm_up_clip false. No difference-video script and no PyAV encode script exists: write both.
+   Pairs (v1.3 left, v1.2 right) and stills at 24 and 120 under /home/smarton/fasth3/private/adapter-v12/.
+5. Notes `ROWS adapter first:`, `ROWS adapter:`; the verdict by RULE.txt; the note to sulphur only if v1.2 holds where
+   v1.3 gains; `ttp obligation receipt o720`.
+
+If the route to the lane is down again: the charter's fallback is blx04 through its broker with a `blx04 reason:` line
+(tt-project/t1712/jobB1712.sh and specB-lx.txt are the pattern; build of the tip's key on blx04:
+/home/smarton/fasth3/data/builds/7521c0d87053; `fasth3-box-health blx04` said "broker up, device not held" at 04:50 PST).
+Orders o724 (message 5239) and o729 (message 5250) changed nothing here.
