@@ -113,6 +113,11 @@ void kernel_main() {
     constexpr bool causal_chain = kv_chain_mode >= 2;
     constexpr bool writer_forwards = kv_chain_mode == 3;
     constexpr bool reader_forwards = !writer_forwards;
+    // A unicast receiver posts its K / V write address with its ready signal and the sender writes there: the two
+    // cores' CB write pointers need not agree (a receiver whose chain segment follows other Q chunks, or Q chunks
+    // that skip masked blocks, has pushed a different number of chunks than its sender). Multicast writes one address
+    // to every receiver; the program factory takes multicast only where every chain core starts its CBs with the chain.
+    constexpr bool post_kv_address = causal_chain || !mcast_enabled;
     // Mask block map: one int32 row of block flags per Q chunk; blocks flagged 0 are not read at all.
     constexpr bool use_mask_block_map = get_compile_time_arg_val(35) == 1;
     // K/V CB depth in chunks, and the writer's count of finished forwards that guards slot reuse.
@@ -669,7 +674,7 @@ void kernel_main() {
                     Semaphore<> receiver_sem(receiver_semaphore_id);
                     receiver_sem.set(INVALID);
                     Semaphore<>(sender_semaphore_id)
-                        .up(noc, prev_physical_x, prev_physical_y, causal_chain ? cb_k_start_address : 1u);
+                        .up(noc, prev_physical_x, prev_physical_y, post_kv_address ? cb_k_start_address : 1u);
                     receiver_sem.wait(VALID);
                     cb_k.push_back(k_chunk_tiles);
                 } else {
@@ -740,7 +745,7 @@ void kernel_main() {
                 uint32_t fwd_dst_k = cb_k_start_address;
                 if (reader_forwards && should_forward) {
                     Semaphore<> sender_sem(sender_semaphore_id);
-                    if constexpr (causal_chain) {
+                    if constexpr (post_kv_address) {
                         // the receiver posts its slot address as the ready signal
                         sender_sem.wait_min(1);
                         fwd_dst_k = sender_sem.value();
@@ -887,7 +892,7 @@ void kernel_main() {
                     Semaphore<> receiver_sem(receiver_semaphore_id);
                     receiver_sem.set(INVALID);
                     Semaphore<>(sender_semaphore_id)
-                        .up(noc, prev_physical_x, prev_physical_y, causal_chain ? cb_v_start_address : 1u);
+                        .up(noc, prev_physical_x, prev_physical_y, post_kv_address ? cb_v_start_address : 1u);
                     receiver_sem.wait(VALID);
                     cb_v.push_back(v_chunk_tiles);
                 } else {
@@ -957,7 +962,7 @@ void kernel_main() {
                 uint32_t fwd_dst_v = cb_v_start_address;
                 if (reader_forwards && should_forward) {
                     Semaphore<> sender_sem(sender_semaphore_id);
-                    if constexpr (causal_chain) {
+                    if constexpr (post_kv_address) {
                         // the receiver posts its slot address as the ready signal
                         sender_sem.wait_min(1);
                         fwd_dst_v = sender_sem.value();

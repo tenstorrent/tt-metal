@@ -1683,6 +1683,24 @@ ProgramDescriptor SDPAOperation::SDPAProgramFactory::create_descriptor(
                 break;
             }
 
+            // Eligibility condition 4: every chain core starts its K/V CBs with the chain. Multicast writes the
+            // injector's own CB address on every receiver; a core whose chain segment follows Q chunks of another head
+            // has pushed a different number of K/V chunks, so its CB write pointer can sit elsewhere (unicast chains
+            // post the receiver's address instead).
+            bool chain_first = true;
+            for (const auto& seg : segments) {
+                for (const auto& ci : chain_core_indices) {
+                    if (seg.core_idx == ci && seg.head_work_index != 0) {
+                        chain_first = false;
+                    }
+                }
+            }
+            if (!chain_first) {
+                all_eligible = false;
+                log_debug(tt::LogOp, "Head {}: mcast ineligible - a chain segment follows other work", head_id);
+                break;
+            }
+
             // Defensive: crash in all builds if a non-uniform chain slips past the check above.
             for (const auto& ci : chain_core_indices) {
                 TT_FATAL(
