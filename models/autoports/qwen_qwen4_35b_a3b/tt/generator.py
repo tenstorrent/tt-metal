@@ -418,6 +418,7 @@ class PageCopier:
         ttnn.generic_op([src, tdev, dst], prog)
 
 
+SPEC_MAX_POS_DEFAULT = 491520  # QWEN4_SPEC_MAX_POS (_mtp_fill_plan): longer contexts decode plain (0: no limit)
 ZERO_GROUP = 8  # blocks per zero_blocks table (fixed table shape)
 
 
@@ -1021,7 +1022,7 @@ class Qwen4Generator:
                         t1 = time.time()
                         m_["img_emb"] = m_["img_emb"]()
                         self.timing["venc_s"] = self.timing.get("venc_s", 0.0) + time.time() - t1
-            mtp_skip = self._mtp_fill_plan(slots)
+            mtp_skip = self._mtp_fill_plan(slots, ends)
             self._prefill_rows(tokens, starts, ends, page_table, slots, groups, ckpt_pos, sampling, intermediate,
                                out, admits)  # fmt: skip
             if mtp_skip is not None:
@@ -1048,15 +1049,23 @@ class Qwen4Generator:
             prof.t = None
         return out
 
-    def _mtp_fill_plan(self, slots):
+    def _mtp_fill_plan(self, slots, ends=()):
         """-> None (no MTP prefill hook) or whether this prefill skips the MTP KV fill: another request is live
-        (decoding, or admitted and not yet reloaded) or the prefill batches several rows (QWEN4_SPEC_PF_SKIP=1)"""
+        (decoding, or admitted and not yet reloaded) or the prefill batches several rows (QWEN4_SPEC_PF_SKIP=1), or a
+        row's context passes QWEN4_SPEC_MAX_POS. A skipped fill marks the request mtp_bad: it never drafts and decodes
+        on the plain stack, exactly as spec OFF. Long contexts: a verify's attention over the whole context costs
+        more than the drafts save (p01t07 13-12: 1M context, verify 26..45 ms for <= 3 tokens vs 9.3 ms a plain
+        token: 49 vs 107 tok/s). Spec ON vs plain, 1 request: 300K 166 / 130, 487K 149 / ~120, 678K 51 / ~115 tok/s:
+        a cliff between 487K and 678K -> default 491520"""
         hook = getattr(getattr(self, "pf", None), "after_layers", None)
         if hook is None or not hasattr(hook, "skip"):
             return None
         mine = {int(x) for x in slots}
         partner = ({i for i in range(32) if self.pos[i] >= 0} | set(self.fresh)) - mine
         hook.skip = os.environ.get("QWEN4_SPEC_PF_SKIP", "1") == "1" and (bool(partner) or len(mine) > 1)
+        max_pos = int(os.environ.get("QWEN4_SPEC_MAX_POS", str(SPEC_MAX_POS_DEFAULT)))
+        if max_pos > 0 and any(int(e) > max_pos for e in ends):
+            hook.skip = True
         return hook.skip
 
     def _mtp_fill_note(self, skipped, starts, ends, page_table, slots):
