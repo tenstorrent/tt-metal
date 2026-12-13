@@ -57,3 +57,19 @@
 - Next: rows1786.py (local table from results.jsonl + read/*.json), look at the grids (L3), ROWS note for `pictures`,
   pairs to /home/smarton/fasth3/private/fl2v-ref/cells-erosmax/, then the same for `video` once its job ends
   (`ttp detach read1786-video ... -- ttp lock --cpu --timeout 1500 yyz2-d30u08 -- bash tt-project/t1786/read1786.sh video`).
+
+## 13:55 PST (run 7057, after the 7th compaction)
+- Cell pictures: job t1786-pictures-1 rc 0 (213 s, over 13:48 PST). L1, L2 met; first-part ROWS note sent 13:58 PST... (see below).
+  - ref: 3 of 3 seeds, 243 frames, 6 forwards, seq 80005 -> 81920, 3024 condition rows, wall 14.69 / 14.18 / 14.18 s (load1 7.5 / 6.8 / 6.3).
+  - twin: 3 of 3, seq 77690 -> 77824, 2016 condition rows, wall 13.17 / 12.87 / 12.89 s (load1 4.5 / 4.2 / 7.0).
+  - R3 cell / twin: f8 +0.87/+1.32, +1.15/+0.92, +1.03/+0.72 (spread 0.60); f24 -0.19/+0.19, +0.39/-0.14, +0.08/-0.13 (0.33);
+    f120 -0.90/-0.91, -0.69/-1.08, -0.17/-0.26 (0.81). L4 per seed: 42 misses at f24 by 0.05 (0.38 under twin, spread 0.33); 43, 44 pass.
+  - stage lines: cell denoise first step 2.1 s + 5 x 2.10 s, VAE decode 1.17 s, reference encode 0.01 s: 13.98 of 14.18 s (residue 0.2 s);
+    twin first step 1.9 s + 5 x 1.87 s, decode 1.17 s: 12.57 of 12.88 s (residue 0.3 s). Gap: 14.2 s / 12.9 s against 8.0 s; no cut opened.
+- `rows1786.py <cell>` (local table from results.jsonl and read/*.json): `python_env/bin/python -I tt-project/t1786/rows1786.py pictures`.
+- Waiting on the yyz2-d30u08 lock (task 1785's chain holds it since 13:48 PST): detached `chain1786` (video-1 device job) and
+  `read1786-pictures` (CPU read; log/rc in tt-project/state/runs/7057/read1786-pictures.{log,rc}).
+- Next: when read1786-pictures.rc exists: rows1786.py pictures, look at out/pictures/read/{ref,fl}-s4x-strip.jpg (L3), pairs to
+  /home/smarton/fasth3/private/fl2v-ref/cells-erosmax/, full ROWS note for erosmax-pictures. When chain1786.rc exists: detach
+  `read1786-video` (ttp lock --cpu --timeout 1500 yyz2-d30u08 -- bash tt-project/t1786/read1786.sh video), then the same for video.
+  Then PATHS note, CELLS-erosmax.md, result.json (no_push, cells), obligation receipt o856.
