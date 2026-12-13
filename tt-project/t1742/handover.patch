@@ -1,0 +1,31 @@
+--- a/models/tt_dit/pipelines/minimax_h3/pipeline_minimax_h3.py	2026-12-13 08:11:59.259750358 +0000
++++ b/models/tt_dit/pipelines/minimax_h3/pipeline_minimax_h3.py	2026-12-13 08:18:04.951806661 +0000
+@@ -4479,16 +4479,26 @@
+         )
+         if pdd is not None:
+             self._pdd_active = ({modality: nodes[steps:] for modality, nodes in indices.items()}, weights)
++        # t1742: the video hand-over at the sigma of grid step `handover` (<= steps) instead of at steps; the full-size
++        # video forwards then run grid steps handover..total-(steps-handover), the last landing on clean, so the
++        # forward count stays `total`. Unset: the forward count, as before.
++        handover = int(os.environ.get("MINIMAX_H3_LOWRES_HANDOVER", steps))
++        assert 0 < handover <= steps, f"MINIMAX_H3_LOWRES_HANDOVER={handover} must be in 1..{steps}"
+         handoff = lowres_handoff_rows(
+             lowres_rows[lowres_layout.num_condition_video_rows :],
+             video_rows[num_cond:],
+-            float(scheduler.sigmas[steps]),
++            float(scheduler.sigmas[handover]),
+             *video_shape,
+             os.environ.get(LOWRES_UPSCALE_ENV, "bicubic" if steps == total else "trilinear"),
+             upscaler=self._learned_upscale,
+         )
+         video_rows = torch.cat([video_rows[:num_cond], handoff])
+-        return video_rows, audio_rows, scheduler.window(steps, total), audio_scheduler.window(steps, total)
++        if handover != steps:
++            self._log(f"low-res hand-over at sigma[{handover}] = {float(scheduler.sigmas[handover]):.6f}")
++            video_window = scheduler.window(handover, total - steps + handover, to_clean=True)
++        else:
++            video_window = scheduler.window(steps, total)
++        return video_rows, audio_rows, video_window, audio_scheduler.window(steps, total)
+ 
+     def _step_cache_serves(self) -> bool:
+         """Whether the cache serves this pipeline's denoise: bucketed, untraced, on one host. The cache decides each
