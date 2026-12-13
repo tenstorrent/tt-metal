@@ -600,7 +600,9 @@ namespace pack_detail
 // The packer reads Dest from this section offset (0 or half), the tile from the W counter.
 inline __attribute__((always_inline)) void select_dest_half(const std::uint32_t half_row)
 {
+#if !defined(LLK2_ABL_DH) // timing ablation (wrong results possible): no packer drain before the Dest half switch
     hal::sync::wait::stall<hal::sync::StallTarget::Tdma | hal::sync::StallTarget::Scalar, hal::sync::StallCondition::PackerIdle>();
+#endif
     gpr::set_lo<gpr::pack::dest_offset>(half_row);
     gpr::set_hi<gpr::pack::dest_offset>(0);
     hal::sync::wait::stall<hal::sync::StallTarget::Config, hal::sync::StallCondition::ScalarIdle>();
