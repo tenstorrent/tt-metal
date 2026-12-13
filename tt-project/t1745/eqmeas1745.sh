@@ -12,6 +12,7 @@ run() { local out=$1; shift; [ -s "$out" ] && return 0
   if "$@"; then mv "$out.tmp" "$out"; else echo "eqmeas1745: FAILED $out"; rm -f "$out.tmp"; fi; }
 while IFS=$'\t' read -r name src kind seed; do
   case $name in fl1736-*) [ "${SET:-all}" = rest ] && continue;; *) [ "${SET:-all}" = flash ] && continue;; esac
+  [ -n "${NAME:-}" ] && [ "$name" != "$NAME" ] && continue
   [ -s $EQ/$name.mp4 ] || continue
   for v in eq dl; do
     c=$EQ/$name.mp4; [ $v = dl ] && c=$src

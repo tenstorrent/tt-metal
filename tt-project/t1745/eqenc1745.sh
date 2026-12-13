@@ -21,7 +21,9 @@ for arm in fl1736-sol6 fl1736-sol5d1; do for f in $FS/$arm-vs-fl1736-stock/clips
   s=${b/$arm/fl1736-stock}; [ -s $EQ/../eq/$s.mp4 ] || grep -q "^$s	" $LIST || echo -e "$s\t$FS/$arm-vs-fl1736-stock/clips/$s-raw.mp4\t$(kindof $s)\t${s##*-s}" >> $LIST; done; done
 while IFS=$'\t' read -r name src kind seed; do
   case $name in fl1736-*) [ "${SET:-all}" = rest ] && continue;; *) [ "${SET:-all}" = flash ] && continue;; esac
+  [ -n "${NAME:-}" ] && [ "$name" != "$NAME" ] && continue
   [ -s $EQ/$name.mp4 ] && continue
+  mkdir $EQ/tmp/lock-$name 2>/dev/null || continue   # one stream per clip (two encode streams, 01:48 PST update)
   br=$(cbr $kind $seed); [ -n "$br" ] || { echo "eqenc1745: no Console rate for $kind s$seed"; continue; }
   pl=$EQ/tmp/$name
   $CPU ffmpeg -nostdin -loglevel error -y -i $src -an -c:v libx264 -preset veryfast -b:v $br -pix_fmt yuv420p -threads 4 -pass 1 -passlogfile $pl -f null /dev/null &&
