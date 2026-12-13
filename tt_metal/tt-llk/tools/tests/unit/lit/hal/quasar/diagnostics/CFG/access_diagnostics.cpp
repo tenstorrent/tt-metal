@@ -1,0 +1,243 @@
+// SPDX-FileCopyrightText: © 2026 Tenstorrent AI ULC
+//
+// SPDX-License-Identifier: Apache-2.0
+
+// clang-format off
+// DEFINE: %{diagnose} = %{quasar_tensix_diagnose} %{quasar_math_thread}
+// RUN: %split-file %s %t
+// RUN: not %{diagnose} %t/overlapping-fields.cpp 2>&1 | FileCheck %s --check-prefix=OVERLAP_FIELDS
+// RUN: not %{diagnose} %t/overlapping-gpr.cpp 2>&1 | FileCheck %s --check-prefix=OVERLAP_GPR
+// RUN: not %{diagnose} %t/rv-subbyte.cpp 2>&1 | FileCheck %s --check-prefix=RV_SUBBYTE
+// RUN: not %{diagnose} %t/rv-zero-mask.cpp 2>&1 | FileCheck %s --check-prefix=RV_ZERO_MASK
+// RUN: not %{diagnose} %t/rv-odd-64b.cpp 2>&1 | FileCheck %s --check-prefix=RV_ODD_64B
+// RUN: not %{diagnose} %t/rv-32b-nonzero-shamt.cpp 2>&1 | FileCheck %s --check-prefix=RV_ANCHOR
+// RUN: not %{diagnose} %t/rv-32b-narrow-bit0.cpp 2>&1 | FileCheck %s --check-prefix=RV_ANCHOR
+// RUN: not %{diagnose} %t/rv-64b-narrow-anchor.cpp 2>&1 | FileCheck %s --check-prefix=RV_64B_SPAN
+// RUN: not %{diagnose} %t/read-word-narrow-offset.cpp 2>&1 | FileCheck %s --check-prefix=READ_OFFSET
+// RUN: not %{diagnose} %t/wrcfg-narrow-bit0.cpp 2>&1 | FileCheck %s --check-prefix=WRCFG_ANCHOR
+// RUN: not %{diagnose} %t/wrcfg-narrow-128b.cpp 2>&1 | FileCheck %s --check-prefix=WRCFG_SPAN
+// RUN: not %{diagnose} %t/wrcfg-unaligned-128b.cpp 2>&1 | FileCheck %s --check-prefix=WRCFG_ALIGN
+// RUN: not %{diagnose} %t/wrcfg-gpr-oob.cpp 2>&1 | FileCheck %s --check-prefix=WRCFG_GPR_OOB
+// RUN: not %{diagnose} %t/wrcfg-gpr-unaligned.cpp 2>&1 | FileCheck %s --check-prefix=WRCFG_GPR_ALIGN
+// RUN: not %{diagnose} %t/rdcfg-narrow-field.cpp 2>&1 | FileCheck %s --check-prefix=RDCFG_ANCHOR
+// RUN: not %{diagnose} %t/shiftmask-narrow-field.cpp 2>&1 | FileCheck %s --check-prefix=SM_ANCHOR
+// RUN: not %{diagnose} %t/shiftmask-width-zero.cpp 2>&1 | FileCheck %s --check-prefix=SM_WIDTH
+// RUN: not %{diagnose} %t/shiftmask-shift-oob.cpp 2>&1 | FileCheck %s --check-prefix=SM_SHIFT
+// RUN: not %{diagnose} %t/write-indexed-uneven.cpp 2>&1 | FileCheck %s --check-prefix=WI_UNEVEN
+// RUN: not %{diagnose} %t/array-narrow-bit0.cpp 2>&1 | FileCheck %s --check-prefix=ARRAY_ANCHOR
+// RUN: not %{diagnose} %t/array-narrow-anchor.cpp 2>&1 | FileCheck %s --check-prefix=ARRAY_NARROW
+// RUN: not %{diagnose} %t/oob-table-index.cpp 2>&1 | FileCheck %s --check-prefix=OOB_TABLE
+// RUN: not %{diagnose} %t/oob-thread-index.cpp 2>&1 | FileCheck %s --check-prefix=OOB_TABLE
+
+// OVERLAP_FIELDS: error: static assertion failed: overlapping CFG field assignments in one physical word
+// OVERLAP_GPR: error: static assertion failed: overlapping field assignments or GPR destination spans in cfg::write
+// RV_SUBBYTE: error: static assertion failed: Access::RvWrcfg field writes require whole-byte masks; use Access::TensixCfgUnit or rv_write32
+// RV_ZERO_MASK: error: static assertion failed: 32-bit RV_WRCFG byte_mask must be in [0x1, 0xf]
+// RV_ODD_64B: error: static assertion failed: 64-bit RV_WRCFG destination word must be even-aligned
+// RV_ANCHOR: error: static assertion failed: RV_WRCFG requires a whole-word anchor starting at bit 0
+// RV_64B_SPAN: error: static assertion failed: 64-bit RV_WRCFG extends past its anchor field
+// READ_OFFSET: error: static assertion failed: CFG word offset extends past its anchor field
+// WRCFG_ANCHOR: error: static assertion failed: GPR-backed CFG writes require a whole-word anchor starting at bit 0
+// WRCFG_SPAN: error: static assertion failed: GPR write extends past its anchor field
+// WRCFG_ALIGN: error: static assertion failed: 128-bit GPR cfg::write destination must be four-word aligned
+// WRCFG_GPR_OOB: error: static assertion failed: GPR index must be in [0, 63]
+// WRCFG_GPR_ALIGN: error: static assertion failed: 128-bit WRCFG source GPR must be four-word aligned
+// RDCFG_ANCHOR: error: static assertion failed: RDCFG requires a whole-word anchor starting at bit 0
+// SM_ANCHOR: error: static assertion failed: CFGSHIFTMASK requires a whole-word anchor starting at bit 0
+// SM_WIDTH: error: static assertion failed: CFGSHIFTMASK mask width must be in [1, 32]
+// SM_SHIFT: error: static assertion failed: CFGSHIFTMASK circular right shift must be in [0, 31]
+// WI_UNEVEN: error: static assertion failed: write_indexed fields must be evenly spaced, increasing words; branch between write calls otherwise
+// ARRAY_ANCHOR: error: static assertion failed: MMIO array write requires a whole-word anchor starting at bit 0
+// ARRAY_NARROW: error: static assertion failed: multi-word MMIO array write requires a multi-word anchor (e.g. a Raw group)
+// OOB_TABLE: error: '__builtin_trap()' is not a constant expression
+// clang-format on
+
+//--- common.h
+#pragma once
+
+#include <array>
+#include <cstdint>
+
+#include "hal/cfg.h"
+
+namespace cfg = hal::cfg;
+
+//--- overlapping-fields.cpp
+#include "common.h"
+
+void test(std::uint32_t v)
+{
+    cfg::write<cfg::Access::TensixCfgUnit>(cfg::set<cfg::AluAccCtrl::Fp32_enabled>(v), cfg::set<cfg::AluAccCtrl::Fp32_enabled, 1u>());
+}
+
+//--- overlapping-gpr.cpp
+#include "common.h"
+
+void test()
+{
+    cfg::write<cfg::Access::TensixCfgUnit>(
+        cfg::set<cfg::BufferDescriptorTable[0].TileXDim, 16u>(), cfg::from_gpr<cfg::BufferDescriptorTable[0], cfg::GprTransferSize::Bits128>(hal::gpr<0>()));
+}
+
+//--- rv-subbyte.cpp
+#include "common.h"
+
+void test(std::uint32_t v)
+{
+    cfg::write<cfg::Access::RvWrcfg, cfg::AluAccCtrl::Fp32_enabled>(v);
+}
+
+//--- rv-zero-mask.cpp
+#include "common.h"
+
+void test(std::uint32_t v)
+{
+    cfg::rv_write32<cfg::Scratch[cfg::Thread::Unpack], 0u>(v);
+}
+
+//--- rv-odd-64b.cpp
+#include "common.h"
+
+void test(std::uint32_t lo, std::uint32_t hi)
+{
+    cfg::rv_write64<cfg::BufferDescriptorTable[0], 0xffu, 1u /*WordOffset*/>(lo, hi);
+}
+
+//--- rv-32b-nonzero-shamt.cpp
+#include "common.h"
+
+void test(std::uint32_t v)
+{
+    cfg::rv_write32<cfg::AluFormatSpecReg::SrcB_val>(v);
+}
+
+//--- rv-32b-narrow-bit0.cpp
+#include "common.h"
+
+void test(std::uint32_t v)
+{
+    cfg::rv_write32<cfg::AluFormatSpecReg::SrcA_val>(v);
+}
+
+//--- rv-64b-narrow-anchor.cpp
+#include "common.h"
+
+void test(std::uint32_t lo, std::uint32_t hi)
+{
+    cfg::rv_write64<cfg::AluFormatSpecReg::SrcA_val>(lo, hi);
+}
+
+//--- read-word-narrow-offset.cpp
+#include "common.h"
+
+std::uint32_t test()
+{
+    return cfg::read_word<cfg::Access::MMIO, cfg::AluFormatSpecReg::SrcA_val, 5u>();
+}
+
+//--- wrcfg-narrow-bit0.cpp
+#include "common.h"
+
+void test()
+{
+    cfg::write<cfg::Access::TensixCfgUnit, cfg::AluFormatSpecReg::SrcA_val>(hal::gpr<0>());
+}
+
+//--- wrcfg-narrow-128b.cpp
+#include "common.h"
+
+void test()
+{
+    cfg::write<cfg::Access::TensixCfgUnit, cfg::AluFormatSpecReg::Raw, cfg::GprTransferSize::Bits128>(hal::gpr<0>());
+}
+
+//--- wrcfg-unaligned-128b.cpp
+#include "common.h"
+
+void test()
+{
+    constexpr cfg::Field unaligned_128b {1u, 0u, 128u};
+    cfg::write<cfg::Access::TensixCfgUnit, unaligned_128b, cfg::GprTransferSize::Bits128>(hal::gpr<0>());
+}
+
+//--- wrcfg-gpr-oob.cpp
+#include "common.h"
+
+void test()
+{
+    cfg::write<cfg::Access::TensixCfgUnit, cfg::Scratch[cfg::Thread::Unpack]>(hal::gpr<64>());
+}
+
+//--- wrcfg-gpr-unaligned.cpp
+#include "common.h"
+
+void test()
+{
+    cfg::write<cfg::Access::TensixCfgUnit, cfg::BufferDescriptorTable[0], cfg::GprTransferSize::Bits128>(hal::gpr<1>());
+}
+
+//--- rdcfg-narrow-field.cpp
+#include "common.h"
+
+void test()
+{
+    cfg::read<cfg::Access::TensixCfgUnit, cfg::AluFormatSpecReg::SrcB_val>(hal::gpr<3>());
+}
+
+//--- shiftmask-narrow-field.cpp
+#include "common.h"
+
+void test()
+{
+    cfg::add_scratch<cfg::AluFormatSpecReg::SrcA_val, cfg::ScratchSec::S0>();
+}
+
+//--- shiftmask-width-zero.cpp
+#include "common.h"
+
+void test()
+{
+    cfg::shift_mask<cfg::Scratch[cfg::Thread::Unpack], cfg::ShiftMaskOp::Or, cfg::ScratchSec::S0, cfg::OldValueMask::ClearMasked, 0u>();
+}
+
+//--- shiftmask-shift-oob.cpp
+#include "common.h"
+
+void test()
+{
+    cfg::shift_mask<cfg::Scratch[cfg::Thread::Unpack], cfg::ShiftMaskOp::Or, cfg::ScratchSec::S0, cfg::OldValueMask::ClearMasked, 8u, 32u>();
+}
+
+//--- write-indexed-uneven.cpp
+#include "common.h"
+
+void test(std::uint32_t idx, std::uint32_t val)
+{
+    cfg::write_indexed<cfg::Access::MMIO, cfg::AddrModAb[0][0].Raw, cfg::AddrModAb[0][1].Raw, cfg::AddrModAb[0][3].Raw>(idx, val);
+}
+
+//--- array-narrow-bit0.cpp
+#include "common.h"
+
+void test(const std::array<std::uint32_t, 1>& words)
+{
+    cfg::write<cfg::Access::MMIO, cfg::AluFormatSpecReg::SrcA_val, 1>(words);
+}
+
+//--- array-narrow-anchor.cpp
+#include "common.h"
+
+void test(const std::array<std::uint32_t, 4>& words)
+{
+    cfg::write<cfg::Access::MMIO, cfg::AluFormatSpecReg::SrcA_val, 4>(words);
+}
+
+//--- oob-table-index.cpp
+#include "common.h"
+
+constexpr std::uint32_t bad = cfg::BufferDescriptorTable[32].L1BaseAddr.addr32();
+
+//--- oob-thread-index.cpp
+#include "common.h"
+
+constexpr std::uint32_t bad = cfg::Scratch[4].addr32();

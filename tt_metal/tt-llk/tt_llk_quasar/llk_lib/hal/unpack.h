@@ -9,7 +9,7 @@
 namespace hal::unpack
 {
 
-/** @brief Select one of the three Quasar unpackers (SrcA/Dest, SrcB, or SrcS). */
+/** @brief Select one of the three Quasar unpackers (SrcA/Dest/metadata, SrcB, or SrcS). */
 enum class Engine : std::uint8_t
 {
     Unpacker0 = 0, ///< SrcA (also handles Dest and metadata unpack).
