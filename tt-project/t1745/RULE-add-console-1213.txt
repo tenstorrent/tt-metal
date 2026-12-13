@@ -1,0 +1,80 @@
+RULE-add-console-1213.txt of task 1745: an addition to tt-project/t1712/RULE.txt
+(sha256 90219719781ac5fd5b4d082677cbfb49ea4e67142ccd582ae616efe6321020bf, not rewritten).
+Written 2026-12-13 00:28 PST, before any TT Console clip of this task was requested, downloaded or opened.
+Order: message id 5154 (the owner's word through the owner's agent, 00:11 PST): "A row that is level with or better
+than Console on every line passes the user's bar, whatever the fixed threshold says; a line Console itself misses
+is a line to re-set."
+
+What stays. RULE.txt's lines, its fixed thresholds and the verdicts already given for the 14 as-served rows stay in
+the table as they are. This file adds two columns beside them and one reading under the table. It takes nothing back.
+
+The Console clips. TT Console's LightX2V (console.tenstorrent.com, the public video job call), 10 s, at the size,
+frame count and frame rate the service gives, seeds 42, 43, 44:
+- text `mo` (task 1712's text scene of the base models);
+- text with the hedgehog ex4 prompt (task 1712's text scene of 10Eros-Max and Mystic);
+- start picture, hedgehog ex4;
+- first+last, hedgehog ex4, if the service takes a last picture. If it does not, the first+last rows are read against
+  Console's start-picture clips on lines A, B1 and B2, line B3 has no Console figure, and this is said in the table.
+Console's seed is another deployment's noise: seed N there is not the clip of our seed N. The three seeds are three
+samples of each side, never pairs.
+Encode. Console delivers its own x264 file. Each delivered file goes through the same one encode step as our rows
+(decoded, then x264 veryfast crf 17, yuv420p, at its own size and frame rate), and that version is measured and
+scored: it is a second generation where ours is a first, and this is said. Lines A and B are also printed on the
+delivered file as it came; where the two versions give a different better / level / worse, both are shown.
+A different pixel size, frame count or frame rate is written beside each figure, and a measure that depends on
+pixel size (flicker, soft vs pic, imaging_quality, the background tool's pixels) is then marked "other size" and not
+read as better or worse without that mark.
+
+Which Console clips a row is read against (same mode, same scene):
+- LightX2V 4, HyperFlow 8, Flash 6 text rows: Console text `mo`.
+- 10Eros-Max and Mystic text rows: Console text with the ex4 prompt.
+- every start-picture row: Console start picture. Every first+last row (the stream clip too): Console first+last.
+
+Column 1, Console's figure per line: the three-seed mean, with the three values in seed order 44, 42, 43 beside it.
+  A   static text and static leaves (first.py, frames 24..last), each.
+  B1  the largest size of the mean luma offset over frames 0, 8, 24, 120, and the largest size of the dark-end and
+      bright-end offsets of the fit (dark.py; frame 0 counts: Console renders its frame 0, ours is the picture).
+  B2  soft vs pic at frame 8 and at frame 24 (first.py), each.
+  B3  size of the last frame's mean luma offset from the last picture (first+last only); PSNR printed, no line.
+  C   bgstab.py. Console's own figure: ratio_own of Console's text `mo` clip over our HyperFlow 8 text clip of the
+      same seed number (task 1712's, the reference RULE.txt gives LightX2V). Against a row: ratio_own of the row's
+      clip over Console's clip of the same mode and seed number (Console as the reference clip). It reads only when
+      both cameras move 0.5 px a frame or more; else "still camera" and line A is the background line.
+  D   subject_consistency, background_consistency, imaging_quality (fasth3-score on the one encode), each.
+  E   stills of Console's seed-44 clips at frames 0, 8, 24, 120 and the last frame, read by the worker; a tile seam,
+      band, colour shift, ghost or double subject, held frame or flash is named with its frames.
+
+Column 2, better / level / worse than Console per line. The row's three-seed mean against Console's three-seed mean.
+Tolerance per figure: Console's own spread over its three seeds (largest minus smallest), not under the reading
+step and not over the cap below (an outlier seed must not make every row level; where the cap is used the seed
+is named):
+  figure                       better is   reading step   cap
+  A text, A leaves             lower       0.01           0.05
+  B1 mean offset, B1 ends      smaller     0.1 grey level 1.0 grey level
+  B2 soft f8, f24              higher      0.02           0.20
+  B3 last-frame offset         smaller     0.1 grey level 1.0 grey level
+  D subject, D background      higher      0.005          0.02
+  D imaging_quality            higher      0.005          0.05
+  "level": the two means differ by no more than the tolerance. "better" / "worse": by more than it.
+  A line with two or more figures (A, B1, B2, D) reads worse if any figure is worse, better if none is worse and at
+  least one is better, else level.
+  B2: over 1.0 is more fine detail than the picture, which the rule counts as holding the line; "better" here says
+  only "not softer than Console".
+  C: the three-seed mean of ratio_own over Console: at most 1.10 level (RULE.txt's own 1.10), under 0.91 better,
+  over 1.10 worse; static_frac under 0.7 of Console's is worse.
+  E: level when the row's stills (as read in the table already) and Console's show no named defect the other lacks;
+  worse when the row has one Console lacks; better the other way round.
+Where one seed makes a mean (its value more than 3 times the median of the three), the seed is named and the reading
+with the median in place of the mean is printed beside it; the column keeps the mean's reading.
+
+The reading under the table.
+- A row passes the user's bar by this reading when it is level or better on every line that applies to it and reads
+  on both sides. A line that cannot be read on one side (still camera for C, no first+last on Console, a scoring
+  route down) is named; such a row is written "level or better on the lines that read", with the open line.
+- A line Console itself misses: Console's own figure, read by RULE.txt's fixed threshold as written (A over 0.15,
+  seed 44 or the mean; B1 over 2.0 at seed 44 or any seed; B2 under 0.90; B3 over 2.0; C over 1.10 against our
+  HyperFlow 8; E a named defect). Line D has no fixed threshold for a clip with no record: its numbers are printed.
+  Each such line is listed for re-setting; this task re-sets none.
+- Console's delivery seconds, as the service reports them, are another deployment's delivery time: they are printed
+  marked so and are no part of any reading, not like for like with our device seconds.
+- No person watches in this task: every reading is by measurement and the worker's stills.
