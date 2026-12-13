@@ -98,3 +98,21 @@ Exact next step:
    (both ROWS also `ttp note --to sulphur`, at most 1000 characters, [Authored by AI], no person watched the clips).
 4. `tt-project/t1769/stage1769.sh unstage`, close my ledger entry, remove /tmp/claude-p1769.py and
    /tmp/claude-v1769.py, tp-commit, result.json (cells luma-records, luma-stages-erosmax, luma-next; no_push).
+
+## State at 10:30 PST 12-13 (run 7021; replaces the 09:14 block's "exact next step" 1)
+
+- Woken by probe1769.sh (box free, no queue). Not sent: the update of message id 5355 puts the loudness proof before my
+  job on yyz2-d30u08, and its third run (task 1775, -18.0 LUFS, continues task 1773) started at 10:15 PST and had not
+  yet sent its device job. Task 1771's clips are rendered (its pulls ended 10:15 PST); task 1762 is on yyz2-c21u08.
+- New wait1769.sh (commit eb7ab32af17b), started detached in run 7021 at 10:28 PST (pid 2355742, log and rc:
+  tt-project/state/runs/7021/wait1769.{log,rc}): one read-only check a minute, up to 4 h, until task 1775's
+  `ROWS card level 3:` note is in a run's progress.md or task 1775 has ended, and probe1769.sh passes; then it writes
+  chain/SENT and the RATE note and runs `go1769.sh _run <tag>` (the send, then measure1769.sh stages).
+  Stop it without a send: `touch /home/smarton/fasth3/data/luma-stages/chain/STOP`.
+- Exit codes of wait1769: the job's (0 all rows, 7 stopped on time, 6 failed, 4 chips, 3 staging, 5 tree gone,
+  75 box busy at the send: SENT removed), 2 already sent, 75 stop file or 4 h over.
+
+Exact next step (when wait1769.rc is there): steps 2 to 4 of the 09:14 block, unchanged (read chain/<tag>.log,
+my ledger entry, out/em-a1769/stages.jsonl, measures/stages.lines.txt; table, verdict by RULE.md, FIRST and both ROWS
+notes, also to sulphur; unstage, close the ledger entry, tp-commit, result.json). rc 75 with "4 h over" or a busy box:
+start wait1769.sh again detached the same way.
