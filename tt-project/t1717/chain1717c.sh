@@ -1,12 +1,12 @@
 #!/bin/bash
-# Task 1717 cut-3 pair chain: one two-arm job on blx04's broker (before = ltx-rt 2e1ce1686eb7, after = fe54d7530111),
+# Task 1717 cut-3 pair chain: one two-arm job on blx04's broker (before = ltx-rt 2e1ce1686eb7, after = 347da6f53d63),
 # in the line with the other FastH3 chains and behind this task's padded-length job (step pb1). A job cut short
 # (exit 7: a user job took the device, or time ran out) is followed by a job with only the arms that did not finish
 # (an arm's clips depend on the clips before them, so an arm is sent again whole); at most 3 jobs.
 # Launch: ttp detach chain1717c --idle-ok "waits on the blx04 broker" -- bash /home/smarton/fasth3/data/t1717/job/chain1717c.sh [step]
 set -o pipefail
 D=/home/smarton/fasth3/data/t1717/job; Q=/home/smarton/fasth3/data/t1717; STEP=${1:-c3}
-PLAN=anc-s42,a5-s42,a8-s42,a5-s42,a65-s42; ALL="before:2e1ce1686eb7 after:fe54d7530111"
+PLAN=anc-s42,a5-s42,a8-s42,a5-s42,a65-s42; ALL="before:2e1ce1686eb7 after:347da6f53d63"
 source /home/smarton/fasth3/tt-metal/tt-project/harness/templates/chain/chainlib.sh
 M=$Q/chain-$STEP.done; rm -f "$M"; CHAIN_STATE=$Q/chain-$STEP.state; CHAIN_LOG=$Q/chain.log; CHAIN_SSH=
 CHAIN_BOX=blx04; CHAIN_TASK=1717

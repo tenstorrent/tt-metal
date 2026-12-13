@@ -373,3 +373,30 @@ Order of the 17:32 PST update: (1) padded-length job on blx04, (2) report by 18:
   `tree-fe54d7530111` with COMMIT, a run script that exports `T1707_SERVE=1 T1717_WARM=77824:anc,79872:a5`,
   `job3.spec` (plan `anc-s42,a5-s42,a8-s42,a5-s42,a65-s42`, `before:2e1ce1686eb7 after:fe54d7530111`), lint, chain
   step behind pb1; (3) rows, checks, ponytail lane, push, landed note, note to sulphur.
+
+## Run 6735, 18:17-18:35 PST 12-12 (state save after the 6th compaction)
+
+- Padded-length job (order o675 part B, LightX2V): broker job 617 on blx04, 18:05-18:16 PST, exit 0, all 14 clips.
+  Rows `/home/smarton/fasth3/data/t1717/rows-pb1.md` (out dir `out/lastpad`). 77923 rows -> 79872 (as served):
+  12.44 / 12.19 / 12.15 s (seeds 42/43/44); -> 78848: 12.22 / 12.30 / 12.26 s; pair -0.22 / +0.10 / +0.12 s, mean
+  0.00 s. 77690 -> 77824: 12.43 s. Text 73642 -> 73728: 10.64 s. Verdict by RULE-padding.txt: no gain. ROWS note
+  sent 18:20 PST (no `ttp notify`: the coordinator reports to the chat from the note). Picture lines: detached
+  job `meas1717` (`$TTP_RUN_DIR/meas1717.rc`), output `/home/smarton/fasth3/data/t1717/padb/measures.jsonl`.
+- Review of head fe54d7530111 (subagent, tt-ponytail-review rules): one block finding. On the `rungs` path
+  `warmup` still set `trace_audio` False; an untraced audio decode beside a live audio trace raises
+  "release audio traces before eager warmup" (vocoder_ltx.py:501), so the call would fail on a live host.
+  Fix: `self.trace_audio = trace_audio and rungs is not None` (audio decodes as served there), an assertion for
+  it in the test, three unneeded set-up lines deleted from the test.
+- New land head **347da6f53d63** (347da6f53d639faab210423fe9b2eb9fba5a7779) on origin/ltx-rt 2e1ce1686eb7,
+  +49 -6. CPU test passes (2 passed with `-k "warmup or warm"`). After-arm tree
+  `/home/smarton/fasth3/data/t1717/tree-347da6f53d63`, same build a29b7b89691c.
+- Chain c3 stopped before any submit (18:21 PST) and started again on the new head as detached job
+  `chain1717c2` (`$TTP_RUN_DIR/chain1717c2.rc`); done marker `/home/smarton/fasth3/data/t1717/chain-c3.done`,
+  rows `/home/smarton/fasth3/data/t1717/rows-c3.md`, arms list `chain-c3.arms`.
+- `ttp checks --target origin/ltx-rt --worktree /home/smarton/fasth3/data/t1717/land --detach` started again on
+  the new head (the run on fe54d7530111 had passed, 4 checks). Second review of the new head: subagent, writes
+  `$TTP_RUN_DIR/ponytail.json`.
+- Next: when chain c3 is done read rows-c3.md and both arms' results.jsonl; ROWS note; rows into
+  `/home/smarton/fasth3/data/t1717/ROWS-1717.md`; then `ttp checks --result`, ponytail verdict pass on
+  347da6f53d63, `ttp push` from the land worktree, `ttp note "landed: ..."`, the note to sulphur, the serve line,
+  `bin/fasth3-gap-row`.
