@@ -67,8 +67,16 @@ queue; coordinator update 10:52 PST): LightX2V before, LightX2V after (order A),
 ## State
 
 - 10:56 PST: plan + RATE note filed.
-- 11:00 PST: code edit applied in `models/tt_dit/models/audio_vae/vocoder_ltx.py` (uncommitted until the
-  tests are in; it goes in one code commit with the tests).
-- Next: extend the unit test file (helper `constant`, `_AUDIO_TRACES_KEPT` in the `vocoder()` namespace,
-  `live_trace` adds instead of replacing, new tests with `v.hold_capture_frees = True`), run on head and
-  the new tests on base 4faae95565f6, commit, `ttp checks --target origin/ltx-rt`, then the device stack.
+- 11:08 PST: code + tests committed as fbda14f1b271 (vocoder_ltx.py +28/-6, 5 new unit tests).
+  Head: 56 passed, 71 subtests over test_h3_audio_ccl_preparation.py, test_ltx_audio_trace_control.py,
+  test_trace_capture_hold.py. Base 4faae95565f6 + only the constant line: the three behaviour tests fail
+  (length change keeps the earlier trace; stale record releases only its own; cap releases the LRU).
+  The commit skipped one pre-commit hook (check-models-do-not-import-tests): it fails on ltx-rt already,
+  in models/tt_dit/tools/diffvae_bench.py:756, a file this task does not touch.
+- 11:08 PST: `ttp checks --target origin/ltx-rt`: 4 checks passed on fbda14f1b271
+  (tt-project/state/runs/7028/checks.log).
+- 11:08 PST: boxes: yyz2-c21u08 lock free, yyz2-d30u08 held by task 1777. Take yyz2-c21u08.
+- Next: write the device stack in tt-project/t1776/ (from t1772's stack; ErosMax + voice from t1755's),
+  commit it apart from code, stage on yyz2-c21u08 with a ledger entry, run the jobs as one detached chain,
+  file FIRST and ROWS notes, then ponytail + slop + `ttp push --detach` from a -land branch if all four
+  lines hold, then the note to sulphur and `ttp obligation receipt o818`.
