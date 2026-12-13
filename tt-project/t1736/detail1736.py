@@ -34,9 +34,10 @@ def edge(y):
     return float(np.hypot(gx, gy).mean() / 2)
 
 
-for path in sys.argv[1:]:
-    fs = frames(path)
-    if len(fs) != len(FR):
-        print(f"{path.rsplit('/', 1)[-1]} n/a: {len(fs)} of {len(FR)} frames read")
-        continue
-    print(path.rsplit("/", 1)[-1], "hair", " ".join(f"{hair(y):.3f}" for y in fs), "edge", " ".join(f"{edge(y):.3f}" for y in fs))
+if __name__ == "__main__":
+    for path in sys.argv[1:]:
+        fs = frames(path)
+        if len(fs) != len(FR):
+            print(f"{path.rsplit('/', 1)[-1]} n/a: {len(fs)} of {len(FR)} frames read")
+            continue
+        print(path.rsplit("/", 1)[-1], "hair", " ".join(f"{hair(y):.3f}" for y in fs), "edge", " ".join(f"{edge(y):.3f}" for y in fs))

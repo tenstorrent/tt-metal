@@ -201,3 +201,31 @@ VBench of sol6 and stock: chain pic1736sol2 (run 6806) on yyz2-c21u08, logs post
 - 23:59 PST: pic1736d1 holds the lane lock since 23:58 PST (rows job about 9.5 min): first-forward-dense rule table likely 00:08 PST,
   tau 1.0 table likely 00:18 PST (conservative 00:35 PST). Hand-off `waiting` wakes on AFTER1736_PIC_sol6t10 so both ROWS notes
   go out before the 00:45 PST note; after that wake wait on AFTER1736_TABLES_END (job e, first+last table), then AFTER1736_END (VBench).
+
+## Run 6841 (from 00:11 PST 12-13): the order of 00:22 PST (message id 5154): arm D first
+- Done before it: RULE-ADDENDUM.md 00:14 PST section (7062bbf5ca33); the tau 1.25 all-6 text verdict note sent 00:18 PST;
+  detail1736.py (sharpness, hair- and edge-scale, frames 8 / 24 / 120).
+- 00:22 PST order: arm D (sol5d1, first forward dense, tau 1.25) is the arm to push. Wanted, D first: the full rule on
+  first+last seeds 42-44 against stock from the same noise (plus last frame against the end picture) and on text seeds
+  42-44, VBench per seed; notes starting 'ROWS flash-sol first-dense first+last:' and 'ROWS flash-sol first-dense text:'.
+  Then the all-6 arm's first+last rows; whether its lower VBench imaging is the picture or the faster camera (a
+  still-camera prompt, stock and all-6, seeds 42-44, one job, or frames where both move alike); Console columns once
+  /home/smarton/fasth3/data/console-lines/DONE exists (never hold rows for it). 00:25 PST: stay on the Beanfield lanes;
+  no lock within about 10 min: yyz2-d30u08 or yyz2-c21u08 with stock in the same job (neither has tree a03c58046a92 or
+  the t1736 kit staged; both were held at 00:23 PST).
+- 00:26 PST: stopped my chains fl1736, novid1736 and pic1736d1 (run 6821; its text tables were in, its 430 MB video
+  fetch stood in the lock queue). Started chain `fd1736` (fd1736.sh; log state/runs/6841/fd1736.log): job f = stock
+  (warm + seed 44 again) and sol5d1 first+last seeds 44, 42, 43 in one job; fetch; seconds (post/after-rows-f.txt);
+  D first+last table -> marker FD1736_TABLE_D_FL (post/RULE-fl1736-sol5d1-vs-fl1736-stock-ex4s-n243-f6-e.txt);
+  all-6 first+last table -> FD1736_TABLE_S_FL (post/RULE-fl1736-sol6-vs-fl1736-stock-ex4s-n243-f6-e.txt); pairs, look,
+  where; raw scoring clips only (rawget) and VBench of D first+last, D text, all-6 first+last -> FD1736_VB; FD1736_END.
+- A pair's QUAL/RULE file without a case name is rewritten by each rows job of that pair. D's text tables are kept as
+  post/QUAL- and RULE-fl1736-sol5d1-vs-fl1736-stock-mos-n243-f6-t.txt (same noise: OVER on 10 seed reads, 6 means:
+  first frames up to 4.3 grey levels darker on seeds 44 and 42, swim and camera on seed 44).
+- D text by the addendum (addendum1736.py sol5d1 D; arm on its own against stock's range, no allowance): holds pulse,
+  held frames, hair-scale sharpness at all three frames, edge-scale at frames 8 and 24; misses flicker on seed 44
+  (10.81 against the worst stock seed 10.28), swim on seed 44 (0.824 against 0.642 px a frame) and edge-scale sharpness
+  at frame 120 on seed 42 (5.69 against 5.90). VBench of D text: not scored yet (raw clips come with rawget).
+- First+last seconds so far (job e, same box and tree): stock 14.93 / 14.63 / 15.06 s (seeds 42 / 43 / 44).
+- Not done yet: the still-camera pair (item 3), the tau 1.0 text table (arm sol6t10 rendered, rows job not run),
+  Console columns, the README lines for D first+last, result.json.
