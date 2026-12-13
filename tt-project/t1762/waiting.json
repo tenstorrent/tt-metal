@@ -1,7 +1,7 @@
 {
- "waiting_for": "the VBench scoring of the candidate's clips (detached job vb1762t2 on the scoring host yyz2-c31u02: 9 T2 clips and 3 all-dense first+last clips, 24 parts, at most 8 at once, about 10 minutes a part with motion smoothness; started 10:37 PST, likely done by 11:20 PST, conservatively 11:50 PST)",
- "retry_after_s": 1500,
- "retry_when": "/home/smarton/fasth3/tt-metal/tt-project/harness/bin/ttp detach --check /home/smarton/fasth3/tt-metal/tt-project/state/runs/7023/vb1762t2.rc",
+ "waiting_for": "the CPU VBench scoring of arm T3's nine clips (detached job vb1762t3cpu on the scoring host yyz2-c31u02: 9 clips, 18 parts, at most 8 at once, about 3 minutes a part and about 10 with motion smoothness; started 11:25 PST, likely done by 11:45 PST, conservatively 12:00 PST). The device first read (vb1762t3, 18 of 27 clips) waits on the yyz2-c21u08 lock for its last batch; the CPU rows supersede it.",
+ "retry_after_s": 900,
+ "retry_when": "/home/smarton/fasth3/tt-metal/tt-project/harness/bin/ttp detach --check /home/smarton/fasth3/tt-metal/tt-project/state/runs/7030/vb1762t3cpu.rc",
  "wake_tier": "standard",
- "next_step": "python_env/bin/python -I tt-project/t1762/rows1762f.py > /home/smarton/fasth3/private/flash-still/rows/df/rows.txt; read its section 5 (VBench, T2 minus stock); rebuild rows/df/section.md and TABLE.md (python3 -I scripts/final.py in /home/smarton/fasth3/private/flash-still); send the note 'ROWS flash dense-tail VBench: ...'; replace VBT2 in tt-project/t1762/message.txt and summary.txt; ttp obligation receipt o749; tp-commit; python3 -I tt-project/t1762/result1762.py <run dir> done (see the last section of tt-project/t1762/NOTES.md)"
+ "next_step": "tt-project/t1762/section1762g.sh; grep -n -E '^(CPU|device) \\| T3|^CPU T3|CPU-RESCORE' /home/smarton/fasth3/private/flash-still/rows/dg/rows.txt | cut -c1-330; replace VBT3LINE in tt-project/t1762/message.txt and summary.txt with T3's VBench line; send the note 'ROWS flash T3 VBench: ...'; if vb1762t3 (device read) still runs, stop it by its own pid; ttp obligation receipt o749 and o825; tp-commit; tp-commit --check; python3 -I tt-project/t1762/result1762.py <run dir> done (see the last section of tt-project/t1762/NOTES.md)"
 }

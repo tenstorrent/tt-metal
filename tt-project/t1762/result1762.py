@@ -52,8 +52,8 @@ if status == "waiting":
     r.update(json.load(open(f"{T}/waiting.json")))
     # a waiting hand-off posts no chat answer (the full one goes with done) and names the open rows
     r.pop("message", None)
-    r["summary"] = "Waiting on the VBench rows of the candidate; every other line is read. " + r["summary"].replace(
-        "VBT2", "T2's VBench rows are not scored yet (job vb1762t2 on the scoring host).")
+    r["summary"] = "Waiting on the CPU VBench rows of arm T3; every other line is read and the verdict (neither) does not depend on them. " + r["summary"].replace(
+        "VBT3LINE", "first+last on the device backend: imaging inside, subject, background and motion 0.0001-0.0009 below stock's lowest, all within 0.002 of the bar, so the nine T3 clips are being scored on CPU (job vb1762t3cpu on the scoring host).")
     r.pop("outcome", None)
     r.pop("followups", None)  # they go with the done hand-off, once
 json.dump(r, open(f"{run}/result.json.tmp", "w"), indent=1)
