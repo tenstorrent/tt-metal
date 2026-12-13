@@ -80,7 +80,7 @@ Added for part A, dated 06:25 PST 2026-12-13:
 - Next: part A's rows (`ROWS card moving:` + reply on 353ba845240ffd5c), clips fetch and pairs for pier, then
   part B's driver drive1760b.py + procs/b.txt, one device job; then part C.
 
-## State at 07:02 PST 12-13 (run 6962, end of this run: 8 compactions; hand-off waiting on the pier pairs)
+## State at 07:02 PST 12-13 (run 6962, end of this run: 8 compactions)
 
 Done in this run:
 - Step 1 of the 06:30 update (two replies), step 2 (`ROWS card luma:` + reply 149f4e5aac135b95, about 06:53 PST).
@@ -108,9 +108,11 @@ Part A's result (cell moving-picture):
   Card's voice clips 7.8 dB quieter (RMS -28.4 against -20.6 dBFS), no clipping.
 - Seconds a clip 13.21 both; with voice 13.36 both = 6 x 1.943 + 1.70 stages (residue 0.04).
 
-Running: `t1760pairs-pier` (detached 07:01 PST; `pairs1760.sh`: 6 pairs pier-{anc,va}-s{42,43,44}.mp4 under
-/home/smarton/fasth3/private/voice-ref/cardfile/pairs/, v1t left, card right). Check: `ttp detach --check
-tt-project/state/runs/6962/t1760pairs-pier.rc`; then look at one pair (labels, about 1280 px).
+Pairs done 06:59 PST (`t1760pairs-pier` rc 0, `pairs1760.sh`): 6 pairs pier-{anc,va}-s{42,43,44}.mp4 under
+/home/smarton/fasth3/private/voice-ref/cardfile/pairs/ (1280x366, v1t left, card right, labelled; each plays
+twice, with the left and then the right sound, as task 1756's pairs do). One frame looked at: labels right.
+RATE note of 07:00 PST: swap rows about 07:55 PST, settings rows about 08:45 PST.
+Hand-off of run 6962: done with a `continue:` follow-up for parts B and C (8 compactions).
 
 Next steps (next run), in this order:
 1. Part B (cell swap), one device job. Driver: copy `$Q/drive1756.py` (on the box; local copy via
