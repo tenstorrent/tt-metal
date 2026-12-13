@@ -60,8 +60,18 @@ Earlier notes: tt-project/t1734/NOTES.md (runs 6815, 6860, 6939).
   The daemon's own probe run is not behind the hook.
 - No device job, no measurement.
 
+## Run 6950, 05:07-05:12 PST 12-13: coordinator's update of 05:05 PST taken; still no rows; waiting
+
+- Woken by a spec change, not by a note or rows. The update adds two things: (1) when the rows come, say from
+  them whether the first voice request ran on a warmed 79872 (step 3 below now asks for it); (2) keep the
+  shell's name out of every command until upstream note 8a1a5d3add7d4f23 is fixed: the probe is called by its
+  path (it is executable, its first line names the shell). Acked with `ttp note "update: ..."`.
+- Still no rows at 05:09 PST: its `runs/32882/voice-f201/` holds the driver, `guest_body.txt` and an empty
+  `clips/`; probe rc 1. No new note from the serving project on this thread. Listed only.
+- Stage table not touched (nothing new to put in). No note sent. No device job, no measurement.
+
 ## The wait
-`bash tt-project/t1759/wait-check.sh` (project root; rc 1 at 05:03 PST). Exit 0 on: a reply from sulphur naming
+`tt-project/t1759/wait-check.sh` (project root, called by its path; rc 1 at 05:09 PST). Exit 0 on: a reply from sulphur naming
 47c67a735ecb116d that is newer than 0a2999830b360b92; a sulphur note to us newer than T0 (1797166703.1) that
 names f201 with rows (a decimal seconds figure or a rows path) or a change of its plan; any newer reply on our
 ccb6e5d42339b0ea or 47c67a735ecb116d; a non-empty `*.jsonl` in its `runs/32882/voice-f201/` folder; the clock
@@ -80,4 +90,8 @@ past 09:15 PST 12-13. Its own time for the rows: about 08:30 PST 12-13.
    worker load against warm (line: within 1.0 s), LightX2V and h3-10eros-max-r2v, seed 44, the woman scene,
    device seconds if the server returns them, the encoder load of the first audio-ref request (0.0 s means the
    warm-up carried the audio reference), the tree and the keep_audio_encoder setting of the worker.
+   Also (update of 05:05 PST): say from the rows whether the first voice request ran on a warmed 79872 (the
+   padded length of a voice job at 10 s 1344x768): the release the rows name against its warm fix (its task
+   10736: landed in that release or not), and the first voice request's seconds against the warm ones (a cold
+   79872 shows as a compile on the first request). If the rows cannot tell, say so and ask it in one note.
    result.json `message`: one chat line saying whether the 1.0 s line holds on a served worker (no AI tag).
