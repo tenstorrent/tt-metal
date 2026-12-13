@@ -334,3 +334,31 @@ Exact next steps (the wake):
   recorded by send1760). Its reads (chain's d posts) run; marker t1763dposts.done in run dir 6975.
 - Next: step 3 above (simrows, `shadow1763.sh 8l man woman`, `shadow1763.sh 12l man`, lufs rows of the LCM arms), the
   second `ROWS card settings:` note and reply, o740 receipt, result.json in run dir 6984.
+
+## Task #1763 final state at 08:15 PST 12-13 (run 6984): all rows delivered, hand-off `done`
+
+- Job d's reads done (`$D/c8l/table.md`, `$D/c12l/table.md`, `luma.md` beside each, `$D/level/level-lcm.out`).
+  The card's LCM sampler, card file, one pass, same noise as the 6-forward clips:
+  - LCM 8: man + male voice sA 0.776/0.773/0.755 (3 of 3 at 0.68); man + female voice sB 0.009/0.105/0.053 (0 of 3);
+    woman + male voice sA 0.065/0.128/0.186 (0 of 3). LCM 12: man + female voice sB 0.018/0.076/0.068 (0 of 3).
+    The 11 line words in order on all 12 clips; 7 of 12 add words (17-28 said).
+  - Man's picture lines: LCM 8 has 11 misses (Euler 8: 8, 6 forwards: 13), background ratio with the male voice
+    1.305 (line 1.10); LCM 12 (female-voice arm only) 8 misses (Euler 8 on that arm: 5), background 1.105.
+    Woman LCM 8 background 1.012. Still-pixel luma fit at frame 120, card minus v1t: -1.56..+2.25 grey levels.
+  - Seconds a clip, same voice again: LCM 8 17.90 s (man) / 17.91 s (woman) = 2.29 + 7 x 2.00 + stages 1.61;
+    LCM 12 26.36 s = 2.30 + 11 x 2.04 + 1.59; first+last twin 13.06 s, so +4.84 s and +13.30 s (line 0.5 s).
+    Host load1 reached 36.6 during job d: the 0.1 s a forward over Euler (1.91 s) is not split from the load.
+  - Level: unchanged by sampler or forward count (man va -24.93 LUFS at LCM 8, -23.76 Euler 8, -24.06 at 6).
+  - Look (seed 44 sheets, frames 0, 8, 24, 120, last, beside v1t): same man, sharp face, no break or smear.
+- Conclusion of part C: no setting of the card's own that one pass can run takes the cross-gender voice or clears
+  the man's picture lines. Voice jobs stay at 6 forwards Euler; no new request keys for serving.
+  Two passes: not runnable (`_first_pass` refuses reference rows on tree 3dba04a274bc; coordinator 08:00 PST: not
+  built in this task).
+- Delivered 08:08 PST: own note `ROWS card settings (LCM sampler ...)` (tmp/rows-lcm.txt) and reply fc262e3fbc180417
+  on the serving project's thread 2b9d3a9ed93d77b2 (tmp/reply-lcm.txt). Receipts recorded for o740 and o759.
+- Pairs of the settings arms (seed 44; left v1t at 6 forwards, right the card's file under the setting):
+  `tmp/pairs1763.sh`, detached as t1763pairs in run dir 6984; output
+  /home/smarton/fasth3/private/voice-ref/cardfile/pairs/{man-card8-va,man-card8-vb,man-card8l-va,man-card8l-vb,man-card12l-vb,woman-card8l-va}-s44.mp4.
+- Left open: machine change entries #9915 (yyz2-d30u08 /mnt/raid/smarton/fasth3-d30u08/t1756) and #9918
+  (yyz2-c31u02 /mnt/raid/smarton/fasth3-t1756), both end 2026-12-16 04:06 PST; the clips of all arms stay there
+  until then. Not run: the confirm job for the -20 LUFS reference target (follow-up in the hand-off).
