@@ -70,8 +70,8 @@ constexpr VecTraits vec_traits(const VecFunction f)
                 static_cast<std::uint8_t>(all_and_left_faces | vec_bit(VecRegion::LeftFacesEvenColumns))};
         case VecFunction::Rsqrt: // Fast: 1.0's APPROX (math_approx_mode) rsqrt
             return VecTraits {true, static_cast<std::uint8_t>(vec_bit(VecForm::Exact) | vec_bit(VecForm::Fast)), all_and_left_faces};
-        case VecFunction::GeluTanh: // Exact only: 1.0's fast = true form is not ported (untraced)
-            return VecTraits {true, vec_bit(VecForm::Exact), all_and_left_faces};
+        case VecFunction::GeluTanh: // Exact; Fast (spec experiment): the 16-bit kernel's function on a 32-bit Dest
+            return VecTraits {true, static_cast<std::uint8_t>(vec_bit(VecForm::Exact) | vec_bit(VecForm::Fast)), all_and_left_faces};
         case VecFunction::Reciprocal: // Exact: 1.0's recip_tile (All, LeftFaces), first-column helper (EvenColumns)
             return VecTraits {
                 true,

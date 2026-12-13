@@ -239,12 +239,13 @@ inline __attribute__((always_inline)) auto activation(const T& y)
 }
 
 // The activation of the fused last K block, on the pack thread's SFPU: math moves on to the next section's add and
-// matmul while pack runs it.
+// matmul while pack runs it. Fast form (B1 bound, not 1.0's FP32 tanh): the 16-bit Dest kernel's exp-based
+// x / (1 + e^-2u) on the FP32 section, about half the SFPU work; the packer narrows to the output format.
 template <class T>
 inline __attribute__((always_inline)) auto activation_on_pack(const T& y)
 {
 #ifdef SFPU_OP_INIT_ACTIVATION
-    return llk::vec_gelu_tanh<llk::vec_modifiers {.thread = llk::Thread::Pack}>(y);
+    return llk::vec_gelu_tanh<llk::vec_modifiers {.form = llk::VecForm::Fast, .thread = llk::Thread::Pack}>(y);
 #else
     return y;
 #endif
