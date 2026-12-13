@@ -125,6 +125,8 @@ struct ParsedDestinationConfig {
     // plane of the sender chip's cable it leaves by (default 0). Only in a two-domain run (InterDomainSession).
     std::optional<uint32_t> domain;
     std::optional<uint32_t> exit_plane;
+    // exp 22: the chip (in the sender's domain) whose cable it leaves by; default the sender's own chip.
+    std::optional<uint32_t> exit_chip;
 };
 
 // One entry of a traffic stream: a packet shape and how many packets of it each lap sends, or an idle gap.
@@ -252,6 +254,8 @@ struct DestinationConfig {
     // plane of the sender chip's cable it leaves by (default 0). Only in a two-domain run (InterDomainSession).
     std::optional<uint32_t> domain;
     std::optional<uint32_t> exit_plane;
+    // exp 22: the chip (in the sender's domain) whose cable it leaves by; default the sender's own chip.
+    std::optional<uint32_t> exit_chip;
 };
 
 // Credit flow structures for bidirectional sender-receiver communication

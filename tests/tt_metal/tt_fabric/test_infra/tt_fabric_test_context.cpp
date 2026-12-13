@@ -1379,17 +1379,22 @@ void TestContext::set_cross_domain_role(
     TT_FATAL(it != xd_peer_rx_.end(), "inter-domain: no receiver from domain {} for flow {:#x}", dd, key);
     traffic_config.xd_peer_rx = it->second;
     const uint32_t plane = pattern.destination->exit_plane.value_or(0);
+    // exp 22: a sender may leave by another chip's cable (exit_chip); the host_rdma service then sends toward that
+    // chip on the cable's plane (HostRdmaService::channel_out_by).
+    const FabricNodeId exit_node = pattern.destination->exit_chip.has_value()
+                                       ? FabricNodeId(sender.device.mesh_id, pattern.destination->exit_chip.value())
+                                       : sender.device;
     for (const auto& cable : inter_domain_->cables()) {
-        if (cable.port.node == sender.device && cable.mine.plane == plane) {
+        if (cable.port.node == exit_node && cable.mine.plane == plane) {
             traffic_config.xd_exit = cable.port;
         }
     }
     TT_FATAL(
         traffic_config.xd_exit.has_value(),
-        "inter-domain: flow {:#x} from {}: no connected cable on that chip with plane {} (exp 14a: senders sit on exit "
-        "chips)",
+        "inter-domain: flow {:#x} from {}: no connected cable on {} with plane {}",
         key,
         sender.device,
+        exit_node,
         plane);
 }
 

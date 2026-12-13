@@ -119,6 +119,9 @@ ParsedDestinationConfig YamlConfigParser::parse_destination_config(const YAML::N
     if (dest_yaml["exit_plane"]) {
         config.exit_plane = parse_scalar<uint32_t>(dest_yaml["exit_plane"]);
     }
+    if (dest_yaml["exit_chip"]) {
+        config.exit_chip = parse_scalar<uint32_t>(dest_yaml["exit_chip"]);
+    }
     return config;
 }
 
@@ -1711,6 +1714,7 @@ DestinationConfig TestConfigBuilder::resolve_destination_config(const ParsedDest
     resolved_dest.atomic_inc_address = parsed_dest.atomic_inc_address;
     resolved_dest.domain = parsed_dest.domain;
     resolved_dest.exit_plane = parsed_dest.exit_plane;
+    resolved_dest.exit_chip = parsed_dest.exit_chip;
 
     return resolved_dest;
 }
