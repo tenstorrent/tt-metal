@@ -15,6 +15,8 @@
 //
 // Against 1.0 (bit for bit on the same instruction stream):
 //   vec_add / vec_sub / vec_mul   add / sub / mul_binary_tile on an FP32 Dest: one SFPMAD per datum, no rounding step
+//   vec_mul on a BF16 Dest        mul_binary_tile on a 16-bit Dest: the SFPMAD, 1.0's software RNE to bf16, and
+//                                 0 * x = x * 0 = +0
 //   vec_max                       binary_max_tile: SFPSWAP's sign-magnitude max; the SFPLOADMACRO schedule on the
 //                                 board, the plain SFPLOAD / SFPSWAP / SFPSTORE loop with DISABLE_SFPLOADMACRO (ttsim)
 //   vec_copy(in, out)             copy_dest_values(in, out): SFPLOAD / SFPSTORE in the Dest format
@@ -23,7 +25,7 @@
 // Modifiers: vec_modifiers (resolver/modifiers.h), the vec_ calls' struct. These functions have one form (Exact) and
 // no input scale. .region: All (the default), or TopFaces (faces 0 and 1, tile rows 0..15: 1.0's VectorMode::R;
 // rows 16..31 of out keep their values). .thread: Math (the default) or Pack.
-// Refused at compile time (resolver/vec_binary.h): a 16-bit Dest; LeftFaces regions; operands of different shapes;
+// Refused at compile time (resolver/vec_binary.h): a 16-bit Dest (but for vec_mul on BF16); LeftFaces regions; operands of different shapes;
 // L1 operands.
 //
 // Result and owners. Every operand is taken over for the SFPU on the driving thread (a, b and out: out may hold a
@@ -57,7 +59,10 @@ inline __attribute__((always_inline)) auto vec_binary(const Tensor<A, RA>& a, co
     static_assert(ok.storage, "vec_add, vec_sub, vec_mul, vec_max, vec_copy and vec_silu_glu read Dest tensors");
     static_assert(ok.tiles, "the two-operand vec_ calls take 32x32 tiles. Not ported: other tile sizes");
     static_assert(ok.shapes, "the two-operand vec_ calls take a and b of the same shape (the same tile count)");
-    static_assert(ok.formats, "the two-operand vec_ calls take Float32 Dest tensors with a 32-bit Dest. Not ported: a 16-bit Dest");
+    static_assert(
+        ok.formats,
+        "the two-operand vec_ calls take Float32 Dest tensors with a 32-bit Dest (vec_mul also Float16_b ones with a 16-bit Dest). Not ported: "
+        "a 16-bit Dest for the others");
     static_assert(
         ok.modifiers,
         "the two-operand vec_ calls have the Exact form only, no input scale, and run on region All or TopFaces, from the math or the pack thread");
