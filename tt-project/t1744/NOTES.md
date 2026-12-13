@@ -17,7 +17,7 @@ Plan
 
 Next step: write drive1744.py, job1744.sh, the chain; stage on the box; start the chain detached.
 
-## State 2026-12-13 00:40 PST (run 6847)
+## State 2026-12-13 00:36 PST (run 6847)
 
 Done:
 - Box: yyz2-d30u08 (coordinator update 00:23 PST), folder `/mnt/raid/smarton/fasth3-d30u08/t1744`.
@@ -42,13 +42,13 @@ Next:
    `/home/smarton/fasth3/private/serve/LTX-RT-SERVE.txt` to f262f850d736a5d96a7d83b9b98b5c227199890a and one
    note to sulphur; then result.json (cells lx-pair, eros-pair, serve-line; no_push).
 
-## State 2026-12-13 00:52 PST (run 6847): chain running
+## State 2026-12-13 00:40 PST (run 6847): chain running
 
-- Staged on yyz2-d30u08 00:42 PST: `t1744/tree-f262f850d736` (cp -al of `t1725/tree-a03c58046a92`, 4 files + COMMIT
+- Staged on yyz2-d30u08 00:38 PST: `t1744/tree-f262f850d736` (cp -al of `t1725/tree-a03c58046a92`, 4 files + COMMIT
   copied), `drive1744.py`, `job1744.sh`; 7 files sha-equal with the host (`/home/smarton/fasth3/data/t1744/stage/`).
 - Ledger: change #9860 (yyz2-d30u08), #9861 (blx04 data folder). Quad told (note bb203bbb8ac12eb7).
-- Chain: `ttp detach chain1744` from run 6847, started 00:45 PST; log `/home/smarton/fasth3/data/t1744/chain.log`,
-  rc file `tt-project/state/runs/6847/chain1744.rc`. At 00:50 PST job lx-1 waited on the box lock behind a Quad job.
+- Chain: `ttp detach chain1744` from run 6847, started 00:38:43 PST; log `/home/smarton/fasth3/data/t1744/chain.log`,
+  rc file `tt-project/state/runs/6847/chain1744.rc`. At 00:39 PST job lx-1 waited on the box lock behind a Quad job.
   If the chain died with the run (no process, no `CHAIN END` line): start it again the same way; it resumes
   (`chain.state` holds finished models, a finished arm is skipped on the box).
 - Judge: `python3 tt-project/t1744/judge1744.py` (rows per arm and `VERDICT <m>: PASS|DIFFERS`), plus the job logs
