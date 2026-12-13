@@ -68,6 +68,9 @@ void run_kernel(RUNTIME_PARAMETERS params)
                 TT_UNPACR1_FACE_INC(0, 0, 0, 0, bfd_b, 1 /*Set Dvalid*/);
             }
         }
+        // Profiler marker ids hash __LINE__, so restore the line numbers the code below had without the block above:
+        // every other run type then builds the same ELF as before the block was added.
+#line 58
         PROFILER_SYNC();
     }
     {
@@ -150,6 +153,9 @@ void run_kernel(RUNTIME_PARAMETERS params)
             // Consume the two SrcB scaler dvalids the unpack thread sets in its INIT; the data stays in SrcB.
             _perf_math_loop_clear_valid<false /*clear_a*/, true /*clear_b*/>(2);
         }
+        // Profiler marker ids hash __LINE__, so restore the line numbers the code below had without the block above:
+        // every other run type then builds the same ELF as before the block was added.
+#line 134
         PROFILER_SYNC();
     }
     {
