@@ -1,0 +1,10 @@
+2026-12-13 09:28 PST (task 1768, HyperFlow reference-to-video darkening; written before any clip of this task is rendered or read; order: message id 5314).
+
+Case: HyperFlow 8 forwards, reference-to-video (task ref2va on the references transformer), the serving project's sheet case, 10 s (243 frames), 1344x768, seeds 42, 43, 44, as-served defaults of the tree.
+
+D1. A clip darkens when its mean luma at frame 24 AND at frame 120 sits more than 2.0 grey levels (full range) under its own frame 0, on the whole frame, and on still pixels where the case has them. An arm (a tree, a set of defaults, a length, the authors' code) darkens when at least 2 of its 3 seeds darken. With one seed only, the row is that seed's and is called one seed.
+D2. Read per seed: frames 0, 2, 8, 24, 60, 120 and the last frame; whole-frame mean, highlights (mean of the pixels that are in the top fifth of frame 0 by luma) and shadows (bottom fifth of frame 0) apart; the mean luma of each reference picture beside it. Short clips (107 frames): frames 0, 2, 8, 24, 60, 96 and the last, and D1 reads frame 96 in place of 120.
+D3. One encode for every clip read (x264 veryfast crf 17 from the raw frames, as post1420.sh), and one reader for all. The serving project's clips and rows are read with the same reader where its clips are readable; its own rows are quoted as its own.
+D4. "The tip still does it" = the tip arm darkens by D1. "It is ours" = the tip darkens by D1 while the authors' code on the same case (or the nearest case on record, named) does not, or the tip sits more than 2.0 under the authors' code's own fall at frame 24 or 120. "It is the model's" = the authors' code darkens by D1 and the tip is within 2.0 of its fall at frames 24 and 120.
+D5. Defaults-off arm (only if the tip darkens): every speed default of ours off, each named; it is the cause when it does not darken by D1 or lifts the fall by more than 2.0 on 2 of 3 seeds.
+No speed is measured. No ErosMax, Mystic or old Eros clip is rendered or read.
