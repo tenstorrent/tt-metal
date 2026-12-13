@@ -601,3 +601,7 @@ kernels now cached (`ttp detach chaintip1717b -- bash job/chaintip1717.sh` after
 - Not done, left as follow-ups: the call in sulphur's worker and first-request rows from served workers (LightX2V and
   h3-10eros-max-r2v; no ErosMax pair ran here); a ValueError for a named length with no rung_requests entry; the quad
   padding to 90368. No further audio-ref work starts in this task (20:30 PST update).
+- 21:30 PST: the hand-off check `notes-paths` sent the hand-off back: the branch head still held the shelved rung
+  80896 code (commit a3e7bfe774d3: pipeline_minimax_h3.py 2 lines, test_policy_minimax_h3.py 16 lines), which no
+  pushed commit holds. Reverted on this branch only (the revert commit right before this note); the shelved code stays
+  readable as `git show a3e7bfe774d3`. Nothing changes on ltx-rt.
