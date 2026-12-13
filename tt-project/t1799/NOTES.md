@@ -1,0 +1,30 @@
+# Task 1799: checks spill to the Beanfield boxes tagged cpu-beside-device
+
+State at 15:42 PST 12-13 (run 7089).
+
+Done
+- Step 1: the owner's words (14:41 PST 12-13, to every project): "Make sure you're leveraging all available boxes
+  effectively across all tt-projects." They match ttproject's note 33d8fb86dd9101e8 in direction; "all five boxes
+  for CPU work" and the tag are ttproject's reading.
+- Read: bin/fasth3-checks-spill-pre, fasth3-checks-stage, fasth3-checks-seed-mirror, fasth3-checks-wrap,
+  fasth3_cpu_only.py, the test file, the lock library's probe.
+
+Design of step 2 (harness repo, bin/fasth3-checks-spill-pre)
+- beside(alias): ~/.tt-project/machines.json tags the box cpu-beside-device (switch FASTH3_CHECKS_MACHINES).
+- For a tagged box the Quad and tt-buddy free rows are not required. Checks: lent (Quad's row names a loan or a
+  serving worker), fasth3_job (`ttp lock --probe --json <lock>`: a FastH3 holder that is not shared, or a FastH3
+  ticket in <locks>/<name>/<name>.queue/), staged, mirrored, load (1-minute load under 0.75 x cores, one ssh), live
+  (the wrapper's --guard on the box). --box mode: lent, fasth3_job, load.
+- An untagged box keeps today's rules.
+- bin/fasth3-boxes-cpu-only.txt: add yyz2-d30u08 until=2026-12-20.
+- One test of the guard in bin/tests/test_fasth3_checks_spill.py.
+
+Next
+1. Write and commit step 2 (three files, by name).
+2. Step 3: plan check (lock probe, ledger list, occupancy), stage size on yyz2-c31u02, copy the stage to
+   yyz2-d30u08 (tar pipe through blx04, nice 19, ionice idle, detached), cpu-only mark, verify, record, mirror base,
+   ledger entry (undo: remove the folder; ends 2026-12-20). yyz2-c21u08 only if /mnt/raid stays at 50 GB free or
+   more. yyz2-d26u08: nothing (message id 5096's rule, strict reading).
+3. Step 4: one `ttp checks` run that spills to yyz2-d30u08 and passes; propose checks.test_run_max.
+4. Step 5: `ttp note --reply 33d8fb86dd9101e8 ...`.
+5. result.json in the run folder, with no_push.
