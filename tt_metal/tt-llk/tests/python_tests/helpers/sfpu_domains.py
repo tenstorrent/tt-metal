@@ -468,6 +468,7 @@ QUASAR_MAIN_UNARY_OPS = frozenset(
         MathOperation.Erfinv,
         MathOperation.Tanh,
         MathOperation.Sigmoid,
+        MathOperation.Logsigmoid,
         MathOperation.Silu,
         MathOperation.Hardmish,
         MathOperation.Mish,
