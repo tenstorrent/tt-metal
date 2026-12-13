@@ -42,3 +42,26 @@ then the drivers, then the ErosMax job under `ttp lock yyz2-d30u08`.
   references.py for the same-noise hook; (3) drive1789.py (from t1786/drive1786.py: cell `novel`, prompt.txt, hook on
   pm.draw_request_latents, noise sha256 per row), job1789.sh, send1789.sh, read script; (4) ErosMax job detached under
   `ttp lock yyz2-d30u08`; (5) patched t1785 driver (arm `sht`) for LightX2V and HyperFlow; (6) reads, tables, ROWS/PATHS notes.
+
+## 15:01 PST: state at the 5th compaction
+- Reference order confirmed (origin/ltx-rt references.py line 191: non-anchored first, anchored last): in the cell the
+  condition shapes are (sheet, first[, last]); the hook takes `shapes[:-n]` as the sheet, `shapes[-n:]` as the anchors.
+- Decision: ONE driver for all models, tt-project/t1789/drive1789.py (from t1786/drive1786.py), not a patched t1785 driver.
+  Env T1789_MODEL em|lx|hf, T1789_ARM fl (start + last) | st (start only), T1789_MODE ref|fl. Tags em-fl, lx-fl, hf-fl, lx-st.
+  Create kwargs: em none (file by env H3_TRANSFORMER_FILE, layout comfy_pruned); lx `lora_path` = ref2v v1.0 (cell) or
+  fl2v v1.3 (twin), `lora_strength=1.0, dit_fsdp=False`; hf `lora_path` = hyperflow 8step v1.0, `video_shift=12.0,
+  audio_shift=3.0, dit_fsdp=(MODE == "ref")`, eager audio decode, env MINIMAX_H3_LOWRES_STEPS=0 H3_SOL_ATTN=0 (+
+  MINIMAX_H3_DIT_FSDP=1 in mode ref). Adapters on the box: $T/models/lightx2v-h3-turbo. Base job env: t1785/job1785.sh 36-60.
+- Same-noise hook: replace `pm.draw_request_latents`; in the cell draw the twin's stream (anchors only) off the request's
+  generator, the sheet's block from a second generator seed + 3000003, concat (sheet, anchors); sha256 of video, audio and
+  anchor noise in each row; the read asserts cell = twin.
+- Update 7074.14 (owner's agent, message 5470): 4th job `lx-st` = LightX2V + the sheet + start picture only, beside its
+  start-only twin, seeds 42-44, raw luma at 8 / 24 / 120, held or not. Records: task 1524 has it on ONE seed (arms lxr-rf,
+  lx-f; t1524/NOTES.md 112-133), another tree, the ex4 sheet: not enough, the job runs. Rule gets a dated block first.
+  Note at the end: `ROWS lightx2v refs start-only: ...` and a line in CELLS-base.md.
+- Order o879 (user msg 5477): the LightX2V rows and table line name the transformer and adapter of each arm (cell:
+  transformer_ref + ref2v adapter v1.0, pictures as anchored references; twin: transformer + fl2v adapter v1.3).
+- Obligation o877 (due 19:30 PST): `ttp obligation progress o877 "<evidence>"`, at the end `ttp obligation receipt o877 "<evidence>"`.
+- Next: ack the two updates; append the start-only block to the rule (sha noted); write drive1789.py, job1789.sh,
+  send1789.sh, read1789.py/.sh, rows1789.py; commit; `ttp occupancy yyz2-d30u08 --step test`; launch
+  `ttp detach chain1789 --idle-ok "waits on the yyz2-d30u08 lock" -- bash tt-project/t1789/send1789.sh chain em-fl lx-fl hf-fl lx-st`.
