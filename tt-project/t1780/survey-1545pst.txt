@@ -1,0 +1,79 @@
+host bh-glx-803-c21u08 user smarton at 2026-12-13 23:45:37 UTC load 6.01 4.75 4.49
+/dev/nvme5n1    880G  822G   59G  94% /mnt/raid
+== /mnt/raid/smarton/fasth3-c21u08/t1762
+size: 21G files: 15391
+not ours: 0
+symlinks: 9
+  /mnt/raid/smarton/fasth3-c21u08/t1762/tree-3dba04a274bc/models/demos/deepseek_v3_d_p/tests/didt/test_deepseek_v3_128k_matmul.py -> ../../../../../tests/didt/test_deepseek_v3_128k_matmul.py
+  /mnt/raid/smarton/fasth3-c21u08/t1762/tree-3dba04a274bc/models/demos/vision/generative/stable_diffusion/blackhole/tests/vae/test_vae_attention.py -> ../../../wormhole/tests/vae/test_vae_attention.py
+  /mnt/raid/smarton/fasth3-c21u08/t1762/tree-3dba04a274bc/models/demos/vision/generative/stable_diffusion/blackhole/tests/vae/test_vae_upsample.py -> ../../../wormhole/tests/vae/test_vae_upsample.py
+  /mnt/raid/smarton/fasth3-c21u08/t1762/tree-3dba04a274bc/models/demos/vision/generative/stable_diffusion/blackhole/tests/test_perf.py -> ../../wormhole/tests/test_perf.py
+  /mnt/raid/smarton/fasth3-c21u08/t1762/tree-3dba04a274bc/models/demos/vision/generative/stable_diffusion/blackhole/tests/test_unet_2d_condition_model.py -> ../../wormhole/tests/test_unet_2d_condition_model.py
+  /mnt/raid/smarton/fasth3-c21u08/t1762/tree-3dba04a274bc/tests/nightly/tg/ccl/test_ccl_async_TG_llama_nightly.py -> ../../../ttnn/unit_tests/operations/ccl/test_ccl_async_TG_llama.py
+  /mnt/raid/smarton/fasth3-c21u08/t1762/tree-3dba04a274bc/tests/nightly/tg/ccl/test_new_all_reduce.py -> ../../../ttnn/unit_tests/operations/ccl/test_new_all_reduce.py
+  /mnt/raid/smarton/fasth3-c21u08/t1762/tree-3dba04a274bc/tests/nightly/tg/ccl/test_llama_reduce_scatter_async_TG.py -> ../../../ttnn/unit_tests/operations/ccl/test_llama_reduce_scatter_async_TG.py
+  /mnt/raid/smarton/fasth3-c21u08/t1762/tree-3dba04a274bc/tests/end_to_end_tests/pytest.ini -> ../../pytest.ini
+mount points inside: 0
+other device inside: 1 device id(s)
+top level:
+total 316
+drwxrwxr-x  7 smarton smarton  4096 Dec 13 17:35 .
+drwxrwxr-x 38 smarton smarton  4096 Dec 13 23:04 ..
+-rw-rw-r--  1 smarton smarton  2047 Dec 13 15:26 cases1762.json
+-rw-rw-r--  1 smarton smarton  3399 Dec 13 17:22 cases1762t.json
+-rw-rw-r--  1 smarton smarton 60226 Dec 13 15:37 drive1762.py
+-rw-rw-r--  1 smarton smarton 62766 Dec 13 15:37 drive1762c.py
+-rw-rw-r--  1 smarton smarton 65260 Dec 13 17:22 drive1762t.py
+-rwxrwxr-x  1 smarton smarton 25981 Dec 13 15:37 job1762.sh
+-rwxrwxr-x  1 smarton smarton 30941 Dec 13 15:37 job1762c.sh
+-rwxr-xr-x  1 smarton smarton 31837 Dec 13 17:22 job1762t.sh
+drwxrwxr-x  7 smarton smarton  4096 Dec 13 18:54 jobs
+drwxrwxr-x  9 smarton smarton  4096 Dec 13 18:54 out
+drwxrwxr-x  2 smarton smarton  4096 Dec 13 16:25 stop
+drwxrwxr-x  2 smarton smarton  4096 Dec 13 16:16 tasks
+drwxrwxr-x  5 smarton smarton  4096 Dec 12 22:30 tree-3dba04a274bc
+== /mnt/raid/smarton/fasth3-c21u08/t1758/in-t3dev.list-e09c0c18
+absent
+== /mnt/raid/smarton/fasth3-c21u08/t1758/out/in-t3dev.list-e09c0c18
+absent
+== processes whose command line names one of the folders (every user)
+== our processes with cwd, exe or an open file inside
+== processes of other users (cwd and files not readable without root; command lines above)
+      1 1001       2 65532      11 65535       1 _rpc       1 messagebus       6 nobody    1019 root      53 smarton       1 syslog       1 systemd-network       1 systemd-resolve       1 systemd-timesync 
+== files on the box that name a folder (bin tasks jobs of the lane; other task folders' scripts)
+-- /mnt/raid/smarton/fasth3-t1792 (2026-12-13 23:38)
+== lane folder top level
+DONE-adapters DONE-base DONE-build DONE-build-a29b7b89691c DONE-build-ee42344e8464 DONE-check DONE-check-a29b7b89691c DONE-flash DONE-small DONE-stage1612 DONE-stage1637 DONE-stage1637.pre-stoppath DONE-transformer DONE-venv READY SHA256SUMS.bin SHA256SUMS.small bin build-a29b7b89691c build-ee42344e8464 build-f1d42f712847 cache hf-home home in job.lock jobs models out t1661 t1686 t1693 t1700 t1707 t1712 t1757 t1758 t1762 t924 tasks tmp tree-0d5718737a0f tree-29a433ebbce3 tree-4d95a9387816 tree-606bbb2b9876 tree-6922546cce57 tree-77a54c85f2b5 tree-a29b7b89691c tree-b3c81d4fdda5 tree-ba296b215de6 tree-ba296b215de6h1 tree-e6b750851e27 uv-cache venv 
+== t1758 top level
+total 52
+drwxrwxr-x 13 smarton smarton 4096 Dec 13 23:07 .
+drwxrwxr-x 38 smarton smarton 4096 Dec 13 23:04 ..
+-rw-rw-r--  1 smarton smarton    0 Dec 13 16:40 DONE-build
+drwxrwxr-x 20 smarton smarton 4096 Dec 13 16:40 build
+drwxrwxr-x  3 smarton smarton 4096 Dec 13 15:53 cache
+-rw-rw-r--  1 smarton smarton    0 Dec 13 17:22 cpu.lock
+drwxrwxr-x  2 smarton smarton 4096 Dec 13 15:55 drv
+drwxrwxr-x  2 smarton smarton 4096 Dec 13 15:59 in
+drwxrwxr-x  5 smarton smarton 4096 Dec 13 23:07 jobs
+drwxrwxr-x  2 smarton smarton 4096 Dec 13 23:07 out
+drwxrwxr-x 38 smarton smarton 4096 Dec 12 23:05 site
+drwxrwxr-x  2 smarton smarton 4096 Dec 13 16:40 stage
+drwxrwxr-x  3 smarton smarton 4096 Dec 13 23:05 tmp
+drwxrwxr-x  8 smarton smarton 4096 Dec 12 22:43 vbcache
+drwxrwxr-x  3 smarton smarton 4096 Dec 13 15:53 w
+== hard links: tree in t1762 against t1757 and t1779
+t1762 tree: 0 file(s) with one link, 14915 with more
+/mnt/raid/smarton/fasth3-c21u08/t1757/tree-3dba04a274bc
+== recently read or written inside t1762 (last 6 h)
+/mnt/raid/smarton/fasth3-c21u08/t1762/out/t1762df-served/t1762df-served-st2s-n243-f6-t-s43-d2.mp4
+/mnt/raid/smarton/fasth3-c21u08/t1762/out/t1762df-served/t1762df-served-st2s-n243-f6-t-s42-d5.mp4
+/mnt/raid/smarton/fasth3-c21u08/t1762/out/t1762df-served/setup.jsonl
+/mnt/raid/smarton/fasth3-c21u08/t1762/out/t1762df-served/sol1736.jsonl
+/mnt/raid/smarton/fasth3-c21u08/t1762/out/t1762df-served/done
+/mnt/raid/smarton/fasth3-c21u08/t1762/out/t1762df-served/ARM-sol5d1
+/mnt/raid/smarton/fasth3-c21u08/t1762/out/t1762df-served/t1762df-served-st2s-n243-f6-t-s43-d2.rows.npy
+/mnt/raid/smarton/fasth3-c21u08/t1762/out/t1762df-served/t1762df-served-ex4s-n243-f6-e-s43-d2.json
+/mnt/raid/smarton/fasth3-c21u08/t1762/out/t1762df-served/t1762df-served-ex4s-n243-f6-e-s44-d2.rows.npy
+/mnt/raid/smarton/fasth3-c21u08/t1762/out/t1762df-served/t1762df-served-wex4s-n243-f6-e-s43.json
+newest change inside t1762: 2026-12-13+19:02:32.5968411700 /mnt/raid/smarton/fasth3-c21u08/t1762/out/t1762dg-served/run.log
+SURVEY-END

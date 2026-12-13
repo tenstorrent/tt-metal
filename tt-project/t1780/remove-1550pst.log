@@ -1,0 +1,10 @@
+host bh-glx-803-c21u08 user smarton at 2026-12-13 23:50:48 UTC load 2.78 3.45 4.00
+df before: 860835580 60994872
+CHECKS-PASS /mnt/raid/smarton/fasth3-c21u08/t1762: 21788860 KB, 15391 files (14915 of them hard links shared with another tree), others' processes: 1026 (command lines read; their open files need root)
+REMOVED /mnt/raid/smarton/fasth3-c21u08/t1762 21788860 KB 15391 files in 4 s
+ABSENT /mnt/raid/smarton/fasth3-c21u08/t1758/in-t3dev.list-e09c0c18
+ABSENT /mnt/raid/smarton/fasth3-c21u08/t1758/out/in-t3dev.list-e09c0c18
+left in t1758: DONE-build build cache cpu.lock drv in jobs out site stage tmp vbcache w 
+t1757 tree still there: yes
+df after: 839303984 82526468
+REMOVE-END rc=0
