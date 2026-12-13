@@ -1,7 +1,7 @@
 ROWS adapter (task 1757, order of message id 5233): LightX2V adapter v1.2 (TT Console's) against v1.3 (ours),
 same noise, one device job on yyz2-c21u08 (ab send 1, rc 0), hedgehog ex4, 10 s 1344x768 (243 frames), 4 forwards,
 seeds 42-44, as served (H3_SOL_ATTN=0, MINIMAX_H3_LOWRES_STEPS=0), tree ltx-rt 3dba04a274bc, encode x264 crf 17.
-Written 07:10 PST 12-13. Rule: tt-project/t1757/RULE.txt (commit ab2e166aa7fe). Lines: tt-project/t1712/RULE.txt.
+Written 07:08 PST 12-13. Rule: tt-project/t1757/RULE.txt (commit ab2e166aa7fe). Lines: tt-project/t1712/RULE.txt.
 
 VERDICT (RULE.txt): v1.2 holds the bright end where v1.3 gains, on the start picture, all three seeds.
 The adapter version is the cause for LightX2V. First+last: v1.2 holds, v1.3 partly (one seed up to +1.40).

@@ -180,15 +180,15 @@ Next (on the wake when after1757.rc exists):
   fold only) unless the verdict needs more clips, and say so.
 - Order o740 (user msg 5280, ErosMax voice jobs) does not touch this task.
 
-## 07:15 PST 12-13 (run 6972): rows judged, notes sent, line D scoring
+## 07:08 PST 12-13 (run 6972): rows judged, notes sent, line D scoring
 
 Done this run:
 - after1757 rc 5 was only the cold job's missing results file (by design); ab send 1 rc 0, all 12 clips read.
 - Verdict by RULE.txt: v1.2 holds where v1.3 gains on the start picture, all three seeds (v1.3 minus v1.2 over
   f8/24/120: 4.58, 3.03, 1.63). First+last: v1.2 holds, v1.3 partly. All rows, lines, seconds and the second look
   (diff1757.py stills, frame1757.py frame-difference frames): tt-project/t1757/ROWS-adapter.txt.
-- Notes sent: `ROWS adapter first:` 07:03 PST, `ROWS adapter:` 07:11 PST, `handover:` 07:12 PST.
-- Note to sulphur filed 07:12 PST, id d6da1844460ad519 (991 characters), a proposal with what v1.2 loses (line A).
+- Notes sent: `ROWS adapter first:` 07:03 PST, `ROWS adapter:` 07:07 PST, `handover:` 07:07 PST.
+- Note to sulphur filed 07:07 PST, id d6da1844460ad519 (991 characters), a proposal with what v1.2 loses (line A).
 - Line D: `ttp detach vb1757 ... fasth3-score --list /home/smarton/fasth3/data/adapter-v12/vb/list.txt` (run 6972),
   12 clips on yyz2-c31u02; logs /home/smarton/fasth3/data/adapter-v12/vb/<clip>.log, each ends with a `VB {json}` line.
 - Orders o749 (msg 5289, task 1761) and o750 (msg 5291, task 1740): nothing of mine changes; no more first+last
@@ -198,5 +198,5 @@ Next:
 - When vb1757.rc exists: `grep -h "^VB" /home/smarton/fasth3/data/adapter-v12/vb/*.log`, three-seed means per arm
   and mode into section 6 of ROWS-adapter.txt, note `ROWS adapter D:`, `ttp obligation receipt o720`.
   rc 75 (no route): retry_when `tt-project/harness/bin/fasth3-score-bean up`, then start the same list again.
-- The v1.2 fold on the lane (63 G, about 2 G left free on its disk): see the hand-off of run 6972 for whether it
-  was removed.
+- The v1.2 fold on the lane (63 G) was removed at 07:09 PST (own files; the disk had 1.9 G free, now 64 G). The
+  v1.2 adapter file stays (ledger entry 9936); one 513 s cold job rebuilds the fold.
