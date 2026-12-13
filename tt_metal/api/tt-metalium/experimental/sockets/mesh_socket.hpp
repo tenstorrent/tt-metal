@@ -193,6 +193,9 @@ public:
     DeviceAddr get_config_buffer_address() const;
     // Offset of the first downstream's bytes_acked word in a sender core's config buffer.
     static uint32_t sender_bytes_acked_offset(uint32_t l1_alignment);
+    // Bytes a config buffer takes on one core of an endpoint; a sender core's serves num_downstreams receivers.
+    static uint32_t required_config_buffer_size(
+        SocketEndpoint endpoint, uint32_t num_downstreams, uint32_t l1_alignment);
     // Access the underlying configuration of the instantiated socket (connectivity of senders/receivers and the socket
     // memory config).
     const SocketConfig& get_config() const;
