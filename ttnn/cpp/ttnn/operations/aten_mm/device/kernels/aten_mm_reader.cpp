@@ -336,6 +336,10 @@ void kernel_main() {
     // Bank-strided B columns (load_b_window_strided; 0: contiguous n-blocks): the DRAM bank count S. n-block j's
     // columns: r + S * (q0 + c), r = j % S, q0 = (j / S) * bn, the residue's tensor_n_tiles / S columns.
     constexpr uint32_t b_stride_banks = get_compile_time_arg_val(bias_args.next_compile_time_args_offset() + 14);
+    // K-streamed map's block rectangle (0: consecutive block ids): this core's blocks are block-rows of block_run blocks
+    // from block_start, its block-rows num_blocks_n ids apart; blocks past the matrix (a ragged edge) are empty.
+    constexpr uint32_t block_run = get_compile_time_arg_val(bias_args.next_compile_time_args_offset() + 15);
+    static_assert(block_run == 0 || b_stream_depth > 0, "aten_mm: block rectangles on the K-streamed map only");
     static_assert(b_stride_banks == 0 || (pipe_depth > 0 && !transpose_b && tensor_n_tiles % b_stride_banks == 0),
                   "aten_mm: bank-strided B columns on the pipelined stream, B not transposed");
     static_assert(
@@ -771,16 +775,28 @@ void kernel_main() {
         struct KBlock {
             uint32_t batch_group, m0, n0, valid_rows, valid_cols;
         };
+        // The block rectangle's blocks past the matrix (a ragged edge) have no valid rows / columns: nothing is read
+        // for them, the rings still step through their windows (the block-row / block-column stays in lockstep).
         auto k_block = [&](uint32_t i) {
-            const uint32_t id = block_start + i;
-            const uint32_t m0 = ((id / num_blocks_n) % num_blocks_m) * bm;
-            const uint32_t n0 = (id % num_blocks_n) * bn;
+            uint32_t batch_group, mb, nb;
+            if constexpr (block_run != 0) {
+                batch_group = 0;
+                mb = block_start / num_blocks_n + i / block_run;
+                nb = block_start % num_blocks_n + i % block_run;
+            } else {
+                const uint32_t id = block_start + i;
+                batch_group = id / blocks_per_group;
+                mb = (id / num_blocks_n) % num_blocks_m;
+                nb = id % num_blocks_n;
+            }
+            const uint32_t m0 = mb * bm;
+            const uint32_t n0 = nb * bn;
             return KBlock{
-                id / blocks_per_group,
+                batch_group,
                 m0,
                 n0,
-                (group_m_tiles - m0) < bm ? (group_m_tiles - m0) : bm,
-                (tensor_n_tiles - n0) < bn ? (tensor_n_tiles - n0) : bn};
+                m0 >= group_m_tiles ? 0u : ((group_m_tiles - m0) < bm ? (group_m_tiles - m0) : bm),
+                n0 >= tensor_n_tiles ? 0u : ((tensor_n_tiles - n0) < bn ? (tensor_n_tiles - n0) : bn)};
         };
         auto window_of = [&](uint32_t g) { return g % num_k_chunks; };
         auto k_width = [&](uint32_t g) {

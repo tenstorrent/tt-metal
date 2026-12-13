@@ -45,7 +45,21 @@ constexpr i64 MCAST_2D_GRID_DIM_MAX = 16;
 constexpr i64 K_STREAM_WINDOW_TILES_MAX = 8;
 constexpr i64 K_STREAM_A_DEPTH = 3;
 constexpr i64 K_STREAM_B_DEPTH = 3;
-constexpr i64 K_STREAM_N_SUBBLOCKS_MAX = 8;
+constexpr i64 K_STREAM_N_SUBBLOCKS_MAX = 64;
+constexpr i64 K_STREAM_M_SUBBLOCKS_MAX = 64;
+// The K-streamed map's time model (kstream_time_ns), calibrated on bh p150b (2026-12-13; bfloat16 HiFi3 and bfloat4_b
+// LoFi blockings, within ~10%): per K tile of a block, the slowest of the core's matmul (a tile product
+// K_STREAM_TILE_PRODUCT_NS by fidelity: HiFi3 40 ns, 89% of the matrix unit's peak), its intake of the block's A and B
+// tiles (K_STREAM_RX_TILE_NS + K_STREAM_RX_NS_PER_BYTE per tile), its block-row's A injector and its block-column's B
+// injector (each reads its window from DRAM and multicasts it at K_STREAM_INJECT_BYTES_PER_NS); plus each K window's
+// ring handshakes and each block's downcast.
+constexpr double K_STREAM_TILE_PRODUCT_NS[4] = {18.0, 27.0, 40.0, 53.0};  // LoFi, HiFi2, HiFi3, HiFi4
+constexpr double K_STREAM_RX_TILE_NS = 20.0;
+constexpr double K_STREAM_RX_NS_PER_BYTE = 0.037;
+constexpr double K_STREAM_INJECT_BYTES_PER_NS = 14.5;
+constexpr double K_STREAM_BLOCK_TILE_NS = 60.0;
+constexpr double K_STREAM_WINDOW_NS = 1000.0;
+constexpr double K_STREAM_DRAM_BYTES_PER_NS = 450.0;
 constexpr double BLOCKING_TILE_PRODUCT_NS = 44.0;
 constexpr double BLOCKING_DRAM_BYTES_PER_NS = 470.0;
 constexpr double DRAM_AWARE_MIN_GAIN = 1.1;
@@ -224,15 +238,25 @@ std::optional<StreamPlan> mcast_2d_stream_plan(
 }
 
 struct KStreamPlan {
-    i64 k_chunk_tiles, a_depth, b_depth, n_subblocks;
+    i64 k_chunk_tiles, a_depth, b_depth, n_subblocks, m_subblocks = 1;
+    Orientation orientation = Orientation::None;
 };
 
 std::optional<KStreamPlan> mcast_2d_kstream_plan(
-    i64 bm, i64 bn, i64 kt, i64 tile_a, i64 tile_b, i64 tile_out, i64 tile_fp32, i64 bias_tile_bytes, i64 n_subblocks) {
+    i64 bm,
+    i64 bn,
+    i64 kt,
+    i64 tile_a,
+    i64 tile_b,
+    i64 tile_out,
+    i64 tile_fp32,
+    i64 bias_tile_bytes,
+    i64 n_subblocks,
+    i64 m_subblocks = 1) {
     if (bm * bn > OUT_BLOCK_TILES_MAX) {
         return std::nullopt;
     }
-    const i64 bias_depth = n_subblocks > 1 ? BIAS_DEPTH_BLOCKS : 1;
+    const i64 bias_depth = n_subblocks * m_subblocks > 1 ? BIAS_DEPTH_BLOCKS : 1;
     const i64 fixed = (bm * bn * (tile_fp32 + (OUT_BLOCK_DEPTH * tile_out))) + (bias_depth * bn * bias_tile_bytes);
     const i64 per_k_tile = (K_STREAM_A_DEPTH * bm * tile_a) + (K_STREAM_B_DEPTH * bn * tile_b);
     const i64 room = MCAST_2D_L1_BYTES_MAX - fixed;
@@ -242,7 +266,8 @@ std::optional<KStreamPlan> mcast_2d_kstream_plan(
     if (k_cap < 1) {
         return std::nullopt;
     }
-    return KStreamPlan{ceil_div(kt, ceil_div(kt, k_cap)), K_STREAM_A_DEPTH, K_STREAM_B_DEPTH, n_subblocks};
+    return KStreamPlan{
+        ceil_div(kt, ceil_div(kt, k_cap)), K_STREAM_A_DEPTH, K_STREAM_B_DEPTH, n_subblocks, m_subblocks};
 }
 
 i64 mcast_2d_chunk_rows(i64 bm, i64 out_subblock_h, i64 num_slices) {
@@ -272,15 +297,18 @@ std::pair<i64, i64> choose_subblock(i64 bm, i64 bn, i64 dest_tiles) {
     return best;
 }
 
-double block_compute_ns(i64 block_tiles, i64 tensor_k_tiles, tt::tt_metal::MathFidelity math_fidelity) {
-    double phases = 4.0;  // MATH_FIDELITY_PHASES, HiFi4 for anything else
-    switch (math_fidelity) {
-        case tt::tt_metal::MathFidelity::LoFi: phases = 1.0; break;
-        case tt::tt_metal::MathFidelity::HiFi2: phases = 2.0; break;
-        case tt::tt_metal::MathFidelity::HiFi3: phases = 3.0; break;
-        default: break;
+double fidelity_phases(tt::tt_metal::MathFidelity math_fidelity) {
+    switch (math_fidelity) {  // MATH_FIDELITY_PHASES, HiFi4 for anything else
+        case tt::tt_metal::MathFidelity::LoFi: return 1.0;
+        case tt::tt_metal::MathFidelity::HiFi2: return 2.0;
+        case tt::tt_metal::MathFidelity::HiFi3: return 3.0;
+        default: return 4.0;
     }
-    return static_cast<double>(block_tiles * tensor_k_tiles) * BLOCKING_TILE_PRODUCT_NS * phases / 4.0;
+}
+
+double block_compute_ns(i64 block_tiles, i64 tensor_k_tiles, tt::tt_metal::MathFidelity math_fidelity) {
+    return static_cast<double>(block_tiles * tensor_k_tiles) * BLOCKING_TILE_PRODUCT_NS *
+           fidelity_phases(math_fidelity) / 4.0;
 }
 
 // dram_crossing_bytes: every operand tile that crosses DRAM, at its own page size (A, B and the output tiles are all
@@ -784,27 +812,127 @@ struct Solver {
         return mcast_2d_stream_plan(bm, bn, kt, h, tile_a, tile_b, tile_out, tile_fp32, in.has_bias ? bias_bytes : 0);
     }
 
+    // The K-streamed map's grid for blocking (bm, bn): s_m x s_n blocks per core, on ceil(nbm / s_m) block-rows x
+    // ceil(nbn / s_n) block-columns in either orientation (a ragged edge's trailing blocks are empty: every core of a
+    // block-row / block-column still steps through the same windows). Fewest blocks per core first (the most cores),
+    // then the fewest DRAM bytes (A crosses s_n times, B s_m times), then the fewest block-rows per core.
     std::optional<KStreamPlan> mcast_2d_kstream(i64 bm, i64 bn) const {
         const i64 kt = g.kt();
         const i64 nbm = ceil_div(g.mt(), bm);
         const i64 nbn = ceil_div(g.nt(), bn);
-        for (i64 s = 1; s <= std::min(K_STREAM_N_SUBBLOCKS_MAX, nbn); ++s) {
-            if (nbn % s != 0 || !mcast_2d_topology(g.groups(), nbm, nbn / s, grid_x, grid_y, kt * bn * tile_b)) {
-                continue;
-            }
-            return mcast_2d_kstream_plan(
-                bm, bn, kt, tile_a, tile_b, tile_out, tile_fp32, in.has_bias ? bias_bytes : 0, s);
+        if (g.groups() != 1) {
+            return std::nullopt;
         }
-        return std::nullopt;
+        const i64 b_panel = kt * bn * tile_b;
+        const i64 a_bytes = g.mt() * kt * tile_a;
+        const i64 b_bytes = kt * g.nt() * tile_b;
+        std::optional<std::tuple<i64, i64, i64, i64, Orientation>> best;  // (waves, dram, s_m, s_n, orientation)
+        for (i64 s_n = 1; s_n <= std::min(K_STREAM_N_SUBBLOCKS_MAX, nbn); ++s_n) {
+            const i64 cols = ceil_div(nbn, s_n);
+            if (s_n > 1 && ceil_div(nbn, s_n - 1) == cols) {
+                continue;  // the same block-columns with fewer blocks per core
+            }
+            for (i64 s_m = 1; s_m <= std::min(K_STREAM_M_SUBBLOCKS_MAX, nbm); ++s_m) {
+                const i64 rows = ceil_div(nbm, s_m);
+                if (s_m > 1 && ceil_div(nbm, s_m - 1) == rows) {
+                    continue;
+                }
+                const Orientation o = mcast_2d_orientation(rows, cols, grid_x, grid_y);
+                if (rows < 2 || cols < 2 || o == Orientation::None ||
+                    cols * (rows - 1) * b_panel < B_MCAST_MIN_SAVED_BYTES) {
+                    continue;
+                }
+                const auto key = std::make_tuple(s_m * s_n, (s_n * a_bytes) + (s_m * b_bytes), s_m, s_n, o);
+                if (!best.has_value() || key < *best) {
+                    best = key;
+                }
+            }
+        }
+        if (!best.has_value()) {
+            return std::nullopt;
+        }
+        const auto [waves, dram, s_m, s_n, o] = *best;
+        auto plan = mcast_2d_kstream_plan(
+            bm, bn, kt, tile_a, tile_b, tile_out, tile_fp32, in.has_bias ? bias_bytes : 0, s_n, s_m);
+        if (plan.has_value()) {
+            plan->orientation = o;
+        }
+        return plan;
     }
 
-    i64 mcast_2d_fits(i64 bm, i64 bn) const {
+    // The K-streamed map's time for blocking (bm, bn) with its grid (kp): per K tile of each of the core's blocks the
+    // slowest of its matmul, its block-row's A injection and its block-column's B injection (the K window cancels
+    // out), plus each block's downcast; or the DRAM traffic (A crosses s_n times, B s_m times), if slower.
+    double kstream_time_ns(i64 bm, i64 bn, const KStreamPlan& kp) const {
+        const double tp = K_STREAM_TILE_PRODUCT_NS[static_cast<int>(fidelity_phases(in.math_fidelity)) - 1];
+        auto rx = [](i64 tile_bytes) { return K_STREAM_RX_TILE_NS + (K_STREAM_RX_NS_PER_BYTE * tile_bytes); };
+        const double per_k = std::max(
+            {static_cast<double>(bm * bn) * tp,
+             (static_cast<double>(bm) * rx(tile_a)) + (static_cast<double>(bn) * rx(tile_b)),
+             static_cast<double>(bm * tile_a) / K_STREAM_INJECT_BYTES_PER_NS,
+             static_cast<double>(bn * tile_b) / K_STREAM_INJECT_BYTES_PER_NS});
+        const double waves = static_cast<double>(kp.m_subblocks * kp.n_subblocks);
+        const double windows = static_cast<double>(ceil_div(g.kt(), kp.k_chunk_tiles));
+        const double core = waves * ((static_cast<double>(g.kt()) * per_k) + (windows * K_STREAM_WINDOW_NS) +
+                                     (static_cast<double>(bm * bn) * K_STREAM_BLOCK_TILE_NS));
+        const double dram = static_cast<double>(
+                                (kp.n_subblocks * g.mt() * g.kt() * tile_a) +
+                                (kp.m_subblocks * g.kt() * g.nt() * tile_b) + (g.mt() * g.nt() * tile_out)) /
+                            K_STREAM_DRAM_BYTES_PER_NS;
+        return std::max(core, dram);
+    }
+
+    // The 2D maps' fit for blocking (bm, bn): blocks per core (0: none), the A / B DRAM crossings.
+    struct Fit2D {
+        i64 waves = 0, a_crossings = 0, b_crossings = 0;
+    };
+    // The K-streamed map serves one blocking: the fastest by kstream_time_ns among those no single-wave 2D map serves
+    // (the waves-first blocking key would favour fewer, thinner blocks whose injectors bound them).
+    mutable std::optional<std::optional<std::pair<i64, i64>>> best_kstream_memo;
+    std::optional<std::pair<i64, i64>> best_kstream_blocking() const {
+        if (best_kstream_memo.has_value()) {
+            return *best_kstream_memo;
+        }
+        std::optional<std::pair<double, std::pair<i64, i64>>> best;
+        for (i64 bm = 1; bm <= std::min(g.mt(), OUT_BLOCK_TILES_MAX); ++bm) {
+            for (i64 bn = 1; bn <= std::min(g.nt(), OUT_BLOCK_TILES_MAX / bm); ++bn) {
+                if (mcast_2d_resident_fits(bm, bn) || mcast_2d_stream(bm, bn).has_value()) {
+                    continue;
+                }
+                const auto kp = mcast_2d_kstream(bm, bn);
+                if (!kp.has_value()) {
+                    continue;
+                }
+                const double t = kstream_time_ns(bm, bn, *kp);
+                if (!best.has_value() || t < best->first) {
+                    best = {t, {bm, bn}};
+                }
+            }
+        }
+        best_kstream_memo = best.has_value() ? std::optional<std::pair<i64, i64>>(best->second) : std::nullopt;
+        return *best_kstream_memo;
+    }
+    Fit2D mcast_2d_fit(i64 bm, i64 bn) const {
         if (mcast_2d_resident_fits(bm, bn) || mcast_2d_stream(bm, bn).has_value()) {
-            return 1;
+            return {1, 1, 1};
         }
         const auto kplan = mcast_2d_kstream(bm, bn);
-        return kplan.has_value() ? kplan->n_subblocks : 0;
+        if (!kplan.has_value()) {
+            return {};
+        }
+        return {kplan->n_subblocks * kplan->m_subblocks, kplan->n_subblocks, kplan->m_subblocks};
     }
+    // The blocking key picks the map family; a K-streamed pick takes the K-streamed map's fastest blocking.
+    std::pair<i64, i64> kstream_refined(std::pair<i64, i64> pick) const {
+        const auto [bm, bn] = pick;
+        if (bm * bn > OUT_BLOCK_TILES_MAX || mcast_2d_resident_fits(bm, bn) || mcast_2d_stream(bm, bn).has_value() ||
+            !mcast_2d_kstream(bm, bn).has_value()) {
+            return pick;
+        }
+        const auto best = best_kstream_blocking();
+        return best.has_value() ? *best : pick;
+    }
+    i64 mcast_2d_fits(i64 bm, i64 bn) const { return mcast_2d_fit(bm, bn).waves; }
 
     // choose_output_blocking with the arguments create_program_descriptor passes.
     std::pair<i64, i64> choose_output_blocking(Regime regime) const {
@@ -842,7 +970,8 @@ struct Solver {
         std::optional<std::pair<std::pair<double, Key>, std::pair<i64, i64>>> best_cost;
         std::map<std::pair<i64, i64>, double> cost_ns;
         for (const auto& [bm, bn] : candidates) {
-            const i64 both_shared = with_2d ? mcast_2d_fits(bm, bn) : 0;
+            const Fit2D fit = with_2d ? mcast_2d_fit(bm, bn) : Fit2D{};
+            const i64 both_shared = fit.waves;
             if (bm * bn > OUT_BLOCK_TILES_MAX && both_shared == 0) {
                 continue;
             }
@@ -867,8 +996,8 @@ struct Solver {
                 a_mcast_applies(
                     num_blocks, num_grid_cores, num_blocks_n, a_panel_bytes(bm, kt, bn, tile_a, tile_b, 0)) ||
                 (with_2d && ring_1d_applies(num_blocks, num_blocks_n, bm, bn));
-            const i64 a_crossings = both_shared != 0 ? both_shared : (a_shared ? 1 : num_blocks_n);
-            const i64 b_crossings = both_shared != 0 ? 1 : num_blocks_m;
+            const i64 a_crossings = both_shared != 0 ? fit.a_crossings : (a_shared ? 1 : num_blocks_n);
+            const i64 b_crossings = both_shared != 0 ? fit.b_crossings : num_blocks_m;
             const i64 dram_tiles = groups * ((a_crossings * mt * kt) + (b_crossings * kt * nt));
             // A read by every core of a block-row (no A multicast) may be trimmed to its valid rows (decode).
             const i64 a_cross_tile = a_shared ? tile_a : a_trim_tile;
@@ -897,10 +1026,10 @@ struct Solver {
         if (priced && best_cost.has_value() && best_cost->second != best->second) {
             const double default_ns = cost_ns.at(best->second);
             if (default_ns >= DRAM_AWARE_MIN_NS && default_ns >= DRAM_AWARE_MIN_GAIN * cost_ns.at(best_cost->second)) {
-                return best_cost->second;
+                return with_2d ? kstream_refined(best_cost->second) : best_cost->second;
             }
         }
-        return best->second;
+        return with_2d ? kstream_refined(best->second) : best->second;
     }
 
     Plan solve() const;
@@ -1004,6 +1133,7 @@ Plan Solver::solve() const {
     i64 b_stream_depth = 0;
     i64 kstream_k_chunk_tiles = 0;
     i64 n_subblocks = 1;
+    i64 m_subblocks = 1;
     if (mcast_2d_served && !mcast_2d_resident_fits(bm, bn)) {
         const auto row_plan = mcast_2d_stream(bm, bn);
         if (row_plan.has_value()) {
@@ -1016,7 +1146,8 @@ Plan Solver::solve() const {
             a_stream_depth = kplan->a_depth;
             b_stream_depth = kplan->b_depth;
             n_subblocks = kplan->n_subblocks;
-            mcast_2d = mcast_2d_orientation(num_blocks_m, num_blocks_n / n_subblocks, grid_x, grid_y);
+            m_subblocks = kplan->m_subblocks;
+            mcast_2d = kplan->orientation;
         }
     }
     const bool on_2d = mcast_2d != Orientation::None;
@@ -1049,7 +1180,8 @@ Plan Solver::solve() const {
         num_k_chunks = c.num_k_chunks;
         last_k_chunk_tiles = c.last_k_chunk_tiles;
     }
-    const i64 core_cols = num_blocks_n / n_subblocks;
+    const i64 core_cols = ceil_div(num_blocks_n, n_subblocks);
+    const i64 core_rows = ceil_div(num_blocks_m, m_subblocks);
 
     // ---- A delivery ----
     i64 a_panel = a_panel_bytes(bm, k_slice_tiles, bn, tile_a, tile_b, k_chunk_max);
@@ -1081,10 +1213,10 @@ Plan Solver::solve() const {
             .count = static_cast<uint32_t>(b_stream_depth != 0 ? b_stream_depth : num_b_slices),
             .noc1 = false,
             .handshake = b_stream_depth > 0,
-            .group_size = static_cast<uint32_t>(num_blocks_m),
+            .group_size = static_cast<uint32_t>(core_rows),
             .row_major = !row_major_a,
             .staggered = true,
-            .first_sender = static_cast<uint32_t>(num_blocks_m / 2),
+            .first_sender = static_cast<uint32_t>(core_rows / 2),
         };
         if (a_stream_depth != 0) {
             p.a_stream_mcast = a_channels;
@@ -1170,7 +1302,7 @@ Plan Solver::solve() const {
     }
     i64 bias_depth = 0;
     if (in.has_bias) {
-        bias_depth = (a_stream_depth == 0 || n_subblocks > 1) ? BIAS_DEPTH_BLOCKS : 1;
+        bias_depth = (a_stream_depth == 0 || n_subblocks * m_subblocks > 1) ? BIAS_DEPTH_BLOCKS : 1;
     }
 
     // ---- The plan ----
@@ -1195,7 +1327,9 @@ Plan Solver::solve() const {
     p.a_stream_depth = u32(a_stream_depth);
     p.b_stream_depth = u32(b_stream_depth);
     p.n_subblocks = u32(n_subblocks);
+    p.m_subblocks = u32(m_subblocks);
     p.core_cols = u32(core_cols);
+    p.core_rows = u32(core_rows);
     p.k_chunk_tiles = u32(k_chunk_tiles);
     p.num_k_chunks = u32(num_k_chunks);
     p.last_k_chunk_tiles = u32(last_k_chunk_tiles);

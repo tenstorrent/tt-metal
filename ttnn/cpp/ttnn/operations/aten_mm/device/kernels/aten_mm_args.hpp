@@ -85,6 +85,7 @@ enum : uint32_t {
     A_TRIM_ZERO_TILES,  // cb_a_in's pages, zeroed once at the start when A is trimmed
     PIPE_DEPTH,         // pipelined 1D window stream: windows on the wire ahead (rings of PIPE_DEPTH + 1); 0: off
     B_STRIDE_BANKS,     // bank-strided B columns (Plan::b_stride_banks): the DRAM bank count; 0: contiguous n-blocks
+    BLOCK_RUN,  // K-streamed map's block rectangle: blocks per block-row of a core (its rows num_blocks_n apart); 0: ids
     COUNT
 };
 }  // namespace reader_tail_ct
@@ -157,6 +158,7 @@ enum : uint32_t {
     A_READ_AHEAD,
     EARLY_DRAIN,
     OUT_STRIDE_BANKS,  // bank-strided B columns: block column c is output column r + S * (q0 + c) (S this; 0: n0 + c)
+    BLOCK_RUN,         // as the reader's
     COUNT
 };
 }  // namespace writer_tail_ct

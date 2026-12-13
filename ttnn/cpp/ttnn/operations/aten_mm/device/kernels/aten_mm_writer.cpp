@@ -179,6 +179,8 @@ void kernel_main() {
     // Bank-strided B columns (the reader's load_b_window_strided; 0: contiguous): block column c of n-block j is
     // output column r + S * (q0 + c), r = j % S, q0 = (j / S) * bn, S this; the residue holds tensor_n_tiles / S.
     constexpr uint32_t out_stride_banks = get_compile_time_arg_val(a_args.next_compile_time_args_offset() + 7);
+    // K-streamed map's block rectangle (the reader's block_run): blocks past the matrix are empty (nothing stored).
+    constexpr uint32_t block_run = get_compile_time_arg_val(a_args.next_compile_time_args_offset() + 8);
     // A multicast channels along block-rows: the first one (slice 0) attached by the host (ttnn.Mcast), the others
     // right after it, or absent (ABSENT tag -> !active, a_mcast_slices = 0).
     constexpr uint32_t a_mcast_ct_offset = get_named_compile_time_arg_val("a_mcast_ct_offset");
@@ -218,22 +220,35 @@ void kernel_main() {
     };
     // Page step between the block's columns: 1, or the bank count S with bank-strided columns.
     constexpr uint32_t col_step = out_stride_banks != 0 ? out_stride_banks : 1;
-    auto out_block = [&](uint32_t block_id) {
-        const uint32_t m0 = ((block_id / num_blocks_n) % num_blocks_m) * bm;
+    // Block i of this core: (batch group, m-block, n-block) of the K-streamed map's rectangle, or of consecutive ids.
+    struct BlockCoord {
+        uint32_t batch_group, mb, nb;
+    };
+    auto block_coord = [&](uint32_t i) {
+        if constexpr (block_run != 0) {
+            return BlockCoord{0, block_start / num_blocks_n + i / block_run, block_start % num_blocks_n + i % block_run};
+        } else {
+            const uint32_t id = block_start + i;
+            return BlockCoord{id / blocks_per_group, (id / num_blocks_n) % num_blocks_m, id % num_blocks_n};
+        }
+    };
+    auto out_block = [&](const BlockCoord& bc) {
+        const uint32_t m0 = bc.mb * bm;
         uint32_t n_first, valid_cols;
         if constexpr (out_stride_banks != 0) {
             constexpr uint32_t residue_cols = tensor_n_tiles / col_step;
-            const uint32_t j = block_id % num_blocks_n;
+            const uint32_t j = bc.nb;
             const uint32_t q0 = (j / col_step) * bn;
             n_first = j % col_step + col_step * q0;
             valid_cols = (residue_cols - q0) < bn ? (residue_cols - q0) : bn;
         } else {
-            n_first = (block_id % num_blocks_n) * bn;
-            valid_cols = (tensor_n_tiles - n_first) < bn ? (tensor_n_tiles - n_first) : bn;
+            n_first = bc.nb * bn;
+            valid_cols =
+                n_first >= tensor_n_tiles ? 0u : ((tensor_n_tiles - n_first) < bn ? (tensor_n_tiles - n_first) : bn);
         }
         return OutBlock{
-            (block_id / blocks_per_group) * c_batch_stride_tiles + m0 * tensor_n_tiles + n_first,
-            (group_m_tiles - m0) < bm ? (group_m_tiles - m0) : bm,
+            bc.batch_group * c_batch_stride_tiles + m0 * tensor_n_tiles + n_first,
+            m0 >= group_m_tiles ? 0u : ((group_m_tiles - m0) < bm ? (group_m_tiles - m0) : bm),
             valid_cols};
     };
     auto store_row = [&](const OutBlock& blk, uint32_t r) {
@@ -261,7 +276,7 @@ void kernel_main() {
     uint32_t drained_rows = 0;
     auto drain_ready_rows = [&]() {
         if constexpr (a_slice_unit_rows != 0 && early_drain) {
-            const OutBlock blk = out_block(block_start);
+            const OutBlock blk = out_block(block_coord(0));
             while (drained_rows < bm && cb_pages_available_at_front(cb_out_block, bn)) {
                 store_row(blk, drained_rows++);
             }
@@ -469,16 +484,12 @@ void kernel_main() {
 
     // ---- store_block ----
     for (uint32_t i = first_stored; i < num_blocks_this_core; ++i) {
-        const uint32_t block_id = block_start + i;
-        const uint32_t n_block = block_id % num_blocks_n;
-        const uint32_t m_block = (block_id / num_blocks_n) % num_blocks_m;
-        const uint32_t batch_group = block_id / blocks_per_group;
-
-        const uint32_t m0 = m_block * bm;
-        const uint32_t n0 = n_block * bn;
-        const uint32_t valid_rows = (group_m_tiles - m0) < bm ? (group_m_tiles - m0) : bm;
-        const uint32_t valid_cols = (tensor_n_tiles - n0) < bn ? (tensor_n_tiles - n0) : bn;
-        const uint32_t c_group_base_page = batch_group * c_batch_stride_tiles;
+        const BlockCoord bc = block_coord(i);
+        const uint32_t m0 = bc.mb * bm;
+        const uint32_t n0 = bc.nb * bn;
+        const uint32_t valid_rows = m0 >= group_m_tiles ? 0u : ((group_m_tiles - m0) < bm ? (group_m_tiles - m0) : bm);
+        const uint32_t valid_cols = n0 >= tensor_n_tiles ? 0u : ((tensor_n_tiles - n0) < bn ? (tensor_n_tiles - n0) : bn);
+        const uint32_t c_group_base_page = bc.batch_group * c_batch_stride_tiles;
 
         // store_block: bm block-rows of bn tiles. Zone: occupancy (includes waiting on compute's output rows).
         MaybeDeviceZoneScope("writer_store_block");
@@ -508,7 +519,7 @@ void kernel_main() {
             continue;
         }
         // Rows the 2D map's early drain stored already (first block only).
-        const OutBlock blk = out_block(block_id);
+        const OutBlock blk = out_block(bc);
         for (uint32_t r = (i == 0 ? drained_rows : 0); r < bm; ++r) {
             store_row(blk, r);
         }
