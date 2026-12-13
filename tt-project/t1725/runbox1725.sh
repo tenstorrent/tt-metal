@@ -36,13 +36,13 @@ case|casedef)
   aside $O
   run case $TAG-case $BUDGET $WHAT-head $HEAD; map $?; exit $?
   ;;
-pair|srv|pairdef|srvdef|srv4def|srvwdef|srvw2def|srvw3def)
+pair|srv|pairdef|srvdef|srv4def|srvwdef|srvw2def|srvw3def|srvw4def)
   K=keep; [ $WHAT = ${WHAT%def} ] || K=
   BASE=${4:?base tree}; HEAD=${5:?head tree}; KD=${6:-}
   case ${WHAT%def} in
     pair) PLAN=wa65-s42,a5-s42,a8-s42,a5-s42,anc-s42 ;;
     srv4) PLAN=wanc-s42,a8-s42,anc-s42,a5-s42 ;;  # the fourth clip: the worker's second new soundtrack
-    srvw|srvw2|srvw3) PLAN=wanc-s42,a8-s42,a5-s42,a8-s42,anc-s42 ;;  # warmup(rungs=...) at load, then the five clips of the 00:42 PST decision
+    srvw|srvw2|srvw3|srvw4) PLAN=wanc-s42,a8-s42,a5-s42,a8-s42,anc-s42 ;;  # warmup(rungs=...) at load, then the five clips of the 00:42 PST decision
     *) PLAN=wanc-s42,a8-s42,anc-s42 ;;
   esac
   if [ "$KD" != keepdone ] && ! { [ -e $Q/out/$WHAT-base/done ] && [ -e $Q/out/$WHAT-head/done ]; }; then
