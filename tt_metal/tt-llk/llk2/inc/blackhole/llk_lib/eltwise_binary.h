@@ -204,7 +204,7 @@ inline __attribute__((always_inline)) void eltwise_binary(const Counts& counts, 
     if constexpr (runs_on<On>)
     {
         constexpr eltwise_binary_params P = eltwise_binary_params_from(Pl);
-        configured::configure_or_keep(
+        configured::configure_or_keep<true>(
             &eltwise_binary_configured_tag<P>,
             [] __attribute__((always_inline)) { eltwise_binary_configure<P>(); },
             [] __attribute__((always_inline)) { math_configured_counters_reset(); });

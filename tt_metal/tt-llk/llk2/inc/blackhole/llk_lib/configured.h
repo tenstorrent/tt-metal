@@ -34,6 +34,9 @@ inline constexpr bool enabled = LLK2_KEEP_CONFIGURED != 0;
 // The configuration this thread holds: a tag's address, or null (unknown).
 inline const void* held = nullptr;
 
+// Whether that configuration survives an SFPU op's configure and SFPI code (see forget_for_sfpu).
+inline bool held_through_sfpu = false;
+
 // Nothing is known about this thread's configuration any more.
 inline __attribute__((always_inline)) void forget()
 {
@@ -43,8 +46,25 @@ inline __attribute__((always_inline)) void forget()
     }
 }
 
+// An SFPU op's configure (vec*, on the math or the pack thread). It writes the SFPU's Dest mode and ADDR_MOD_7 with
+// the values every FPU and pack configure gives them, ADDR_MOD_6 with math_configure_common's value or ADDR_MOD_5,
+// SFPU-internal state, and replay slots from 0 (its own records, and the stock compiler's for SFPI code); never
+// the MOP, the packer or unpacker config, ALU format fields, or address modifiers 0-4. A held configuration that
+// uses none of those (copy, eltwise_binary, a Tiled pack: SurvivesSfpu below) is kept; any other is forgotten.
+inline __attribute__((always_inline)) void forget_for_sfpu()
+{
+    if constexpr (enabled)
+    {
+        if (!held_through_sfpu)
+        {
+            held = nullptr;
+        }
+    }
+}
+
 // Run `configure` unless this thread still holds `tag`'s configuration; `skipped` runs instead when it does.
-template <class Configure, class Skipped>
+// SurvivesSfpu: the configuration uses no replay slot and no address modifier 5 or 6 of its own (forget_for_sfpu).
+template <bool SurvivesSfpu = false, class Configure, class Skipped>
 inline __attribute__((always_inline)) void configure_or_keep(const void* const tag, Configure&& configure, Skipped&& skipped)
 {
     if constexpr (enabled)
@@ -61,7 +81,8 @@ inline __attribute__((always_inline)) void configure_or_keep(const void* const t
         else
         {
             configure(); // starts with forget()
-            held = tag;
+            held              = tag;
+            held_through_sfpu = SurvivesSfpu;
         }
     }
     else

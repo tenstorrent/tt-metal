@@ -224,7 +224,7 @@ inline __attribute__((always_inline)) void copy(const Counts& counts, const std:
     if constexpr (runs_on<On>)
     {
         constexpr copy_params P = copy_params_from(Pl);
-        configured::configure_or_keep(
+        configured::configure_or_keep<true>(
             &copy_configured_tag<P>,
             [] __attribute__((always_inline)) { copy_configure<P>(); },
             [] __attribute__((always_inline)) { math_configured_counters_reset(); });
