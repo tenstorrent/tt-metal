@@ -537,7 +537,7 @@ Next steps (exact):
   `ttp note "ROWS low-res V: ..."` with the three-seed means against rule line V (0.004 / 0.001 under stock at most),
   then the final hand-off (`done`).
 
-## Run 6822 (23:20 to about 23:55 PST 12-12): VBench line V judged, the SOL row, the pairs, hand-off
+## Run 6822 (23:21 to about 23:40 PST 12-12): VBench line V judged, the SOL row, the pairs, hand-off
 
 - VBench (job `t1713vb`, rc 0; `vjudge1713.sh` detached as `vjudge1713`, rc 0): line V HELD on all four low-res arms
   (three-seed mean arm minus stock, imaging / motion smoothness: l4 -0.0002 / +0.0002, l3 +0.0013 / +0.0003,
@@ -554,13 +554,13 @@ Next steps (exact):
   /home/smarton/fasth3/private/flash-lowres-1212 (pairs/pair-<arm>-s<seed>.mp4 stock left / arm right,
   absdiff-<arm>-s<seed>.mp4 = |arm - stock| x8, page-<arm>-s<seed>.mp4 = the pair over the frame-to-frame
   difference videos; rows/). Ledger: blx04 change #9831 (ends 2026-12-26 21:00 PST; undo rm -rf of the folder).
-- Folded follow-up from task 1714 (proof clip on om-f3-gbh01): `tt-project/t1714/send1714.sh check` said BUSY at
-  23:22 and 23:45 PST (stream-hold: f302 has no worker up). Not started; passed on as a follow-up of the hand-off.
+- Folded follow-up from task 1714 (proof clip on om-f3-gbh01): `tt-project/t1714/send1714.sh check` said BUSY three times,
+  23:22 to 23:36 PST (stream-hold: f302 has no worker up). Not started; passed on as a follow-up of the hand-off.
 - No device job sent in this run. Nothing of this task runs or waits on a box.
 
 ### Run 6822, end (23:35 PST 12-12)
 - Pairs done: job pairs1713c rc 0, `PAIRS1713_END fail=0 n=36`. Look folder `/home/smarton/fasth3/private/flash-lowres-1212/`
   (ledger change 9831 on blx04, ends 2026-12-26 21:00 PST): `pairs/` 12 pair, 12 absdiff, 12 page files (arms l4 l3 l2 m2,
   seeds 44 42 43; the difference videos in the page files are 640 px wide), `rows/` the four ROWS files and RANKED.md, README.txt.
-- No device job in this run. The 1714 check (`tt-project/t1714/send1714.sh check`) said BUSY at 23:22 and 23:45 PST: passed on as a follow-up.
+- No device job in this run. The 1714 check (`tt-project/t1714/send1714.sh check`) said BUSY three times, 23:22 to 23:36 PST: passed on as a follow-up.
 - Nothing left to do here: the hand-off of run 6822 is the final one (ranked list, three follow-ups).
