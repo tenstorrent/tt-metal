@@ -1,6 +1,49 @@
 # Task 1709 notes
 
-## STATE 20:15 PST 12-12 (run 6773, later part): read this first
+## STATE 21:15 PST 12-12 (run 6784): read this first; it replaces every state section below
+
+- Code head: **a23a4f6660ac** (a23a4f6660acccb972006c2694f8af853f1eab36), one commit on ltx-rt tip a03c58046a92, on the
+  land branch `ttp/t1709-audio-ref-cut-1-keep-the-h3-audio-encode-land-land`. This task branch = that commit + notes.
+  61 added lines (pipeline 28, test 33). Not landed.
+- What it does: `keep_audio_encoder` (the serving project's switch of b59f548ea540) is `bool | None`; None = on beside
+  a kept VAE unless the denoise is traced and the encoder T-sharded (the quad: tail masks are uploaded per soundtrack
+  length after the capture); a kept encoder loaded after a capture releases the denoise traces first.
+- CPU: focused files 187 passed, 2 skipped; `ttp checks --target origin/ltx-rt` 4 checks passed
+  (`runs/6784/checks-a23.out`). Fresh opus review of a23a4f6660ac: PASS, 4 notes (`runs/6784/ponytail.json`).
+  An earlier review failed head 91916877c967 (kept encoder on the quad): fixed by the None rule above.
+- Pair on the exact head: DONE, PASS. yyz2-d30u08 lane, job t1709cuta1, 21:02:43-21:04:47 PST, host load 10-15,
+  `/home/smarton/fasth3/data/t1709/lane/JUDGE-A.txt`: a5 first 39.293 s (encoder load 0.425 s, sound encode 1.968 s),
+  a5 again 12.863 s, new 8 s soundtrack 13.802 s (encoder load 0.0 s, sound encode 0.743 s), twin 13.031 s;
+  new minus twin 0.771 s (0.5 s line missed by 0.271 s = the encoder forward, cut 4), repeated minus twin -0.168 s,
+  new length minus warm 0.94 s (1.0 s line met); 4 of 4 clips equal by bytes with blx04 job 621's cut arm.
+  The job started from a lock wait begun 20:57 PST, before the 21:02 PST update closed that box (Quad's note
+  6a0462d8dc34e582); told the coordinator and Quad. **Nothing more goes to yyz2-d30u08.** The pair is not repeated on
+  blx04 (never the same job on two boxes). Rows sent to sulphur (outbox note 30096e2497b2828d).
+- blx04 chain **chain1709q** (run 6784, detached; `runs/6784/chain1709q.{log,rc}`; driver `job/chain1709n.sh` =
+  `chain1709m.sh` then `chain1709t.sh`): memory row part b (job 686, adopted), part a, then the two device switch
+  tests. State `$Q/chain-m3.state`, `$Q/chain-s2.state`; results `$Q/mem-1709-731.md` (floor 300 MiB largest free
+  block a bank), `$Q/switch-1709.md`, outputs `$Q/out/mem/<part>`, `$Q/out/sw-a23a4f6660ac`.
+  Job 680 (part a) failed exit 6 on my driver only: `mem1709.py`'s hook had `_warm_denoise_buckets`' signature of
+  before cut 3 (TypeError, 4 arguments against 5); fixed (`named=None`).
+- Wrong box-hours line: 20:26:23 PST yyz2-d30u08 1709 302 s was lock wait (rc 2 from my label check, no device).
+
+### Left, in order
+1. Wake when `bash /home/smarton/fasth3/data/t1709/job/probe1709n.sh` exits 0. Read `$Q/mem-1709-731.md` and
+   `$Q/switch-1709.md`. Memory row fails (largest free block under 300 MiB, or an allocator error): evict the encoder
+   for that preset or length with one log line, never an error: new head, pair and review again.
+2. Send the memory row and the switch-test rows to sulphur (`ttp note --to sulphur`, box and host load named).
+3. All pass: `git switch ttp/t1709-audio-ref-cut-1-keep-the-h3-audio-encode-land-land`; origin/ltx-rt still
+   a03c58046a92? (moved: rebase, CPU tests, a new review, and the pair again only if the pipeline file changed under
+   it); `ttp push --detach`; `ttp note "landed: <link> ..."`.
+4. Tip job on blx04: `job/runtip1709.sh 570 <landed sha> /home/smarton/fasth3/data/builds/7521c0d87053`
+   (through `blx04-submit-b.sh`, with the `blx04 reason:` line).
+5. Serve line in `/home/smarton/fasth3/private/serve/LTX-RT-SERVE.txt` (copy to `.bak-1212d` first); note to sulphur
+   (reply aee3a631c6fac52f): commit, seconds removed, no request key changes, served case h3-10eros-max-r2v.
+6. `bin/fasth3-gap-row ref2va-setup 2.3 <sha> 1709`; `ttp obligation receipt o671` and `o674`.
+7. Follow-up to name: kept audio encoder on traced, T-sharded configs (the quad): free the tail masks after each kept
+   encode or upload them before the capture, device-test on the quad, then default on.
+
+## (old) state 20:15 PST 12-12 (run 6773, later part)
 
 Done: `ttp checks --target origin/ltx-rt` passed on 731af3ffe2de (4 checks; log in run folder 6773). 19:58 PST
 update acked (b59f548ea540 is the serving project's and stays; our device proof is the first device evidence for
