@@ -23,7 +23,7 @@ trap 'STOP=1; [ -n "$CHILD" ] && kill -TERM $CHILD 2> /dev/null' TERM HUP INT
 out=0
 for a in "$@"; do
   arm=${a%%=*}; plan=${a#*=}
-  case $arm in stock) more= ;; sol6|lofi3456|sol5d1|sol6lofi|sol6t10) more=t1736-$arm.env ;; *) echo "arm: stock, sol6, lofi3456, sol5d1 or sol6lofi"; exit 2 ;; esac
+  case $arm in stock) more= ;; sol6|lofi3456|sol5d1|sol6lofi|sol6t10|sol36|sol46|sol56|sol36t10|sol46t10|sol56t10) more=t1736-$arm.env ;; *) echo "arm: stock, sol6, lofi3456, sol5d1 or sol6lofi"; exit 2 ;; esac
   label=fl1736-$arm
   [ -z "$STOP" ] || { say "$arm not started: stopped"; out=7; break; }
   left=$((START + BUDGET - $(date +%s)))

@@ -64,6 +64,48 @@ ARMS = [  # letter, label, file name part, what it is, keys
         "Sol-Attn on every block of all 6 forwards, tau 1.0 (the author's code default)",
         "H3_SOL_ATTN=1 H3_SOL_TAU=1.0 H3_SOL_DENSE_STEPS=0 T1736_SOL_ALL=1",
     ),
+    (
+        "P",
+        "fl1736-sol36",
+        "sol-forwards-3-6-tau-1.25",
+        "Sol-Attn on every block of forwards 3-6, tau 1.25, forwards 1-2 dense (the forwards sweep, message id 5176)",
+        "H3_SOL_ATTN=1 H3_SOL_TAU=1.25 H3_SOL_DENSE_STEPS=2 T1736_SOL_ALL=1",
+    ),
+    (
+        "Q",
+        "fl1736-sol46",
+        "sol-forwards-4-6-tau-1.25",
+        "Sol-Attn on every block of forwards 4-6, tau 1.25, forwards 1-3 dense (the forwards sweep, message id 5176)",
+        "H3_SOL_ATTN=1 H3_SOL_TAU=1.25 H3_SOL_DENSE_STEPS=3 T1736_SOL_ALL=1",
+    ),
+    (
+        "R",
+        "fl1736-sol56",
+        "sol-forwards-5-6-tau-1.25",
+        "Sol-Attn on every block of forwards 5-6, tau 1.25, forwards 1-4 dense (the forwards sweep, message id 5176)",
+        "H3_SOL_ATTN=1 H3_SOL_TAU=1.25 H3_SOL_DENSE_STEPS=4 T1736_SOL_ALL=1",
+    ),
+    (
+        "X",
+        "fl1736-sol36t10",
+        "sol-forwards-3-6-tau-1.0",
+        "Sol-Attn on every block of forwards 3-6, tau 1.0, forwards 1-2 dense (the forwards sweep, message id 5176)",
+        "H3_SOL_ATTN=1 H3_SOL_TAU=1.0 H3_SOL_DENSE_STEPS=2 T1736_SOL_ALL=1",
+    ),
+    (
+        "Y",
+        "fl1736-sol46t10",
+        "sol-forwards-4-6-tau-1.0",
+        "Sol-Attn on every block of forwards 4-6, tau 1.0, forwards 1-3 dense (the forwards sweep, message id 5176)",
+        "H3_SOL_ATTN=1 H3_SOL_TAU=1.0 H3_SOL_DENSE_STEPS=3 T1736_SOL_ALL=1",
+    ),
+    (
+        "Z",
+        "fl1736-sol56t10",
+        "sol-forwards-5-6-tau-1.0",
+        "Sol-Attn on every block of forwards 5-6, tau 1.0, forwards 1-4 dense (the forwards sweep, message id 5176)",
+        "H3_SOL_ATTN=1 H3_SOL_TAU=1.0 H3_SOL_DENSE_STEPS=4 T1736_SOL_ALL=1",
+    ),
 ]
 JOBS = {}  # job id -> start, EST (to fill in when the jobs have run; without it the id's own clock time is shown)
 

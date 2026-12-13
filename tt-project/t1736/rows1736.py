@@ -3,7 +3,8 @@
 import glob, json, os, statistics, sys
 
 D = sys.argv[1] if len(sys.argv) > 1 else "/home/smarton/fasth3/data/flash-sol/out"
-ARMS = ["fl1736-stock", "fl1736-sol6", "fl1736-lofi3456", "fl1736-sol5d1", "fl1736-sol6lofi", "fl1736-sol6t10"]
+ARMS = ["fl1736-stock", "fl1736-sol6", "fl1736-lofi3456", "fl1736-sol5d1", "fl1736-sol6lofi", "fl1736-sol6t10",
+        "fl1736-sol36", "fl1736-sol46", "fl1736-sol56", "fl1736-sol36t10", "fl1736-sol46t10", "fl1736-sol56t10"]
 recs = {}
 for arm in ARMS:
     for p in sorted(glob.glob(f"{D}/{arm}/{arm}-*.json")):

@@ -47,3 +47,13 @@ First+last jobs (case `ex4s-n243-f6-e`, the stream clip shape; the pictures pin 
 - Plus the match of the last frame with the end picture: the rule's line `7 LAST FRAME vs last picture dB`, each
   arm's value given beside the other on each seed.
 - The verdict is per job kind: this row alone says whether the setting can go to first+last serving.
+
+## 01:04 PST 12-13: the forwards sweep (message id 5176), written before any of its clips is opened
+Arms, first+last (hedgehog start + end picture, ex4s-n243-f6-e), same noise as stock, seeds 42, 43, 44, stock rendered in the same job:
+the author's setting (Sol on every block, sinks, pooled) on forwards 3-6, 4-6 and 5-6 only, the forwards before them dense, each at
+tau 1.25 and at tau 1.0: fl1736-sol36, fl1736-sol46, fl1736-sol56 (H3_SOL_DENSE_STEPS=2, 3, 4, H3_SOL_TAU=1.25) and fl1736-sol36t10,
+fl1736-sol46t10, fl1736-sol56t10 (the same at H3_SOL_TAU=1.0). Judged as every first+last arm of this file: task 1700's rule table
+against stock per seed with its allowance (flicker on the sign text and leaves areas, pulse of the still area, held frames, fur and
+thin lines, luma, last frame against the end picture, background), seconds per clip from the same job as stock. Seed 42 is read first for
+all six; the best arm is the fastest one that holds flicker, pulse and the fur lines, else the one with the fewest reads over. Nothing
+is dropped or re-read after the clips are opened.
