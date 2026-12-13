@@ -226,18 +226,8 @@ def _truncate_to_tf32(values):
 def tf32_exact_sub_operands(
     input_dimensions_A, input_dimensions_B, compensated, seed=0
 ):
-    """Float32 SUB operands whose result is exact from TF32 sources but not from 16-bit ones.
-
-    Each row gets a sign and a binade 2^e. Its srcA values and srcB values are
-    sign * (1 + k / 2^10) * 2^e for a random 10-bit k, so A - anchor is an integer multiple
-    below 2^10 of the row's TF32 step 2^(e - 10). For the compensated op, srcA sits within
-    TF32_CANCELLATION_STEPS steps of the anchor (the cancellation Welford guards against) and
-    the correction is a signed multiple of the same step with 9 or 10 significant bits. Every
-    partial result is then an integer below 2^11 times the step, exact in TF32 and in the
-    Float32 Dest, so the result must match the golden bit for bit. A Float16_b unpack keeps
-    7 mantissa bits and moves most results by whole TF32 steps. Every value also carries
-    random bits below its TF32 mantissa, which the unpack must truncate.
-    """
+    """Float32 SUB operands on the TF32 grid of each row plus random sub-TF32 bits, so the
+    result is bit exact from TF32 sources and a 16-bit source register moves it."""
     generator = torch.Generator().manual_seed(seed)
     rows = input_dimensions_A[0]
     one = 1 << TF32_MANTISSA_BITS
