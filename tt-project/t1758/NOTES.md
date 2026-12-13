@@ -42,10 +42,14 @@ Measure only, no_push. Order: message 5239 (obligation o724, due 10:30 PST 12-13
 ## State 08:01 PST 12-13 (run 6978, after compaction 6)
 - Staging (detached t1758-stage): models tree, drivers and the four clips are on the box (in/a..d.mp4, sizes equal).
   `ttp copy` caps rsync at 2 MB/s, so site (236 MB), vbcache (825 MB) and the build archive (150 MB) take about 10 min more.
-- To shorten it: the weight files are seeded on the box from the shared scoring cache
-  (/mnt/raid/smarton/fasth3-score/vbench_cache, read only) into t1758/vbcache at task 1711's paths; the rsync then
-  only compares them, and box1758.sh asm checks each by sha256 against stage/weights.sha256.
+- The seeding of the weights from the box's shared scoring cache was NOT done (the --cpu lock was held; the rsync
+  takes about 10 min and the box lock is the longer wait anyway). The weights come by rsync from task 1711's vbcache.
+- 08:03 PST: chain1758.sh's run() now waits out rc 75 (lock or box busy; 12 waits) instead of ending; the first chain
+  (t1758-chain, only waiting for the staging) was stopped with `ttp detach --stop` and relaunched as `t1758-chain2`:
+  rc file tt-project/state/runs/6978/t1758-chain2.rc.
+- Clip d: task 1701 scored t1701/ttc/ttc-text-s44.mp4, sha256 equal to my pick (378df63d...), so its own numbers are
+  from the same file.
 - table1758.py and ours.json written (the table from out/*.json; exit 3 while values are missing).
-- Next: wait for `assembly rc 0` in t1758-stage.log; the chain (detached t1758-chain) then sends device job A, B and
+- Next: wait for `assembly rc 0` in t1758-stage.log; the chain (detached t1758-chain2) then sends device job A, B and
   the four CPU clips; at CHAIN_END run `python3 tt-project/t1758/table1758.py --write`, post `ROWS scorer-wide:`,
   `ttp obligation receipt o724`, write result.json.

@@ -12,24 +12,33 @@ TTP=/home/smarton/fasth3/tt-metal/tt-project/harness/bin/ttp; [ -x $TTP ] || TTP
 rsh() { ssh -n -o BatchMode=yes -o ConnectTimeout=20 -o ServerAliveInterval=30 -o ServerAliveCountMax=4 yyz2-c21u08 "$@"; }
 say() { echo "$(TZ=America/Los_Angeles date '+%H:%M:%S PST') $*" | tee -a $C/chain.log; }
 pull() { rsync -a --timeout=60 -e "ssh -o BatchMode=yes -o ConnectTimeout=20" yyz2-c21u08:$M/out/ $O/out/ > /dev/null 2>&1; }
-run() { # <name> <lock options> <remote command>
-  local n=$1 lk=$2 cmd=$3 k r t0 t1
+run() { # <name> <lock options> <remote command>; rc 75 (the lock or the box busy) is waited out, not counted as a send
+  local n=$1 lk=$2 cmd=$3 k=1 b=0 r t0 t1 s
   [ -e $C/$n.done ] && { say "$n: done before"; return 0; }
-  for k in 1 2 3 4; do
-    [ -e $C/$n-$k.log ] && continue
-    $TTP occupancy yyz2-c21u08 --step test > $C/$n-$k.occ 2>&1 || { say "$n: occupancy says the box is held"; return 75; }
+  while [ $k -le 4 ]; do
+    [ -e $C/$n-$k.log ] && { k=$((k + 1)); continue; }
+    if ! $TTP occupancy yyz2-c21u08 --step test > $C/$n-$k.occ 2>&1; then
+      b=$((b + 1)); say "$n: occupancy says the box is held (wait $b of 12)"; [ $b -lt 12 ] || return 75; sleep 120; continue
+    fi
     $TTP lock --probe --json yyz2-c21u08 > $C/$n-$k.queue 2>&1
     t0=$(date +%s); say "$n send $k (lock queue before: $(tr -d '\n' < $C/$n-$k.queue | cut -c1-200))"
     [ -e $C/first.noted ] || { touch $C/first.noted; [ -z "$FIRST" ] || $TTP note "$FIRST" > /dev/null 2>&1; }
     $TTP lock $lk --timeout 1500 yyz2-c21u08 -- ssh -n -o BatchMode=yes -o ConnectTimeout=20 -o ServerAliveInterval=30 \
       -o ServerAliveCountMax=4 yyz2-c21u08 "$cmd" > $C/$n-$k.log 2>&1; r=$?
     t1=$(date +%s); say "$n send $k ended rc $r after $((t1 - t0)) s (lock wait included), lane load $(rsh cut -d' ' -f1 /proc/loadavg)"
+    if [ $r = 75 ]; then
+      b=$((b + 1)); mv $C/$n-$k.log $C/$n-$k.busy$b.log
+      say "$n send $k: the lock or the box stayed busy (rc 75), wait $b of 12: $(tail -n 1 $C/$n-$k.busy$b.log | cut -c1-200)"
+      [ $b -lt 12 ] || return 75
+      sleep 60; continue
+    fi
     pull
     case $n in tt*) s=$(grep -ao 'ended rc [0-9]* after [0-9]* s' $C/$n-$k.log | tail -n 1 | awk '{print $5}')
       [ -n "$s" ] && tt-project/harness/bin/fasth3-box-hours add yyz2-c21u08 1758 $s "task 1758 scorer trial $n send $k rc $r" > /dev/null 2>&1 ;; esac
     $TTP progress report result --key $n-$k "job $n send $k: rc $r after $((t1 - t0)) s" > /dev/null 2>&1
     [ $r = 0 ] && { touch $C/$n.done; return 0; }
     [ $r = 7 ] || return $r
+    k=$((k + 1))
   done
   return 7
 }
