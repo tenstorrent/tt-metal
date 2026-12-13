@@ -1,19 +1,35 @@
-# t1795: reference pictures with start + last going dark: colour-space issue?
+# t1795: is the darkening of clips with reference pictures a colour-space issue?
 
-State (run 7081, 12-13):
-- Step 1 (code read on origin/ltx-rt b5fe2096ada7) done. No colour-space difference between the paths:
-  load (PIL, exif_transpose, RGB: pipeline_minimax_h3.py:2876 / references.py:161), scale (uint8/255,
-  ImageNet mean/std: conditioning.py:42-47 / references.py:195-210, or raw uint8 + pixel_norm on device for both),
-  VAE encode (seed-42 sample, fp16 round trip, latent mean/std: conditioning.py:55-84 used by both),
-  noise to 0.999 (pipeline l.2989 / l.3168). The authors' code does the same (encoders.py:102-136).
-  Export: device rgb_to_yuv BT.601 limited, untagged mp4; read scripts compare stored Y with 16 + y*219/255. Consistent.
-  Video references: PyAV rgb24 (packing_ref2va.py:741), same as the authors' (references.py:273-286); depends on the
-  file's colour tags (open point, tested in step 2).
-- First note posted about 15:02 PST.
-- Step 2: script tt-project/t1795/colour1795.py (project root, tp-commit it), run detached as `colour1795`
-  (log and .rc in the run folder), JSON at /home/smarton/fasth3/data/ref-colour/colour1795.json.
-- Next: read the JSON, post `ttp note "COLOUR: no|yes ..."`, write /home/smarton/fasth3/private/ref-colour/COLOUR.md,
-  tp-commit the script, write result.json (no_push when no code change).
-- Record that already argues "no": task 1524 arm lxr-fl (reference route, first + last only, no sheet): stored Y
-  frame 0 121.9, frame 24 90.8, frame 120 91.0, frame 242 121.8: the anchored frames sit at the pictures' level,
-  the dip is between them. A range or gamma mismatch would shift the anchored frames too.
+Answer so far: NO. No code change. No device job ran; nothing was put on yyz2-d30u08.
+
+## Done
+- Code read and path table: /home/smarton/fasth3/private/ref-colour/COLOUR.md.part1 (page head + section 1).
+- CPU evidence, picture part (in /home/smarton/fasth3/data/ref-colour/colour1795.json):
+  - ramp 0..255: start-picture normaliser = reference normaliser = the authors' formula (max abs diff 0.0); full range, straight line.
+  - anchor-first.png: encoder input equal on the 4 paths (max abs diff 0.0); rows PCC 1.0, max abs diff 0.0, mean offset 0.0
+    (start path against anchored reference, free reference, the authors' code).
+  - first.jpg 1920x1088: cover-crop keyframe = anchored reference (0.0); the stretched first keyframe differs by geometry only
+    (rows PCC 0.973, mean offset 0.0025; luma 124.64 against 125.02).
+- Note `COLOUR: no ...` posted 15:25 PST (picture part). Obligation o879 progress recorded 15:17 PST.
+
+## Running (15:37 PST)
+- First run died at the video part (dataclass in utils/video.py needs the module in sys.modules: fixed).
+- Restarted in resume mode: `COLOUR1795_RESUME=1`, detached as colour1795r
+  (rc: tt-project/state/runs/7081/colour1795r.rc, log colour1795r.log, ends with DONE).
+  It adds: device rows of record (anchors.pt of t1524 lxr-fl) against CPU rows, video-file rows
+  (rows only for ours_export, bt709_tv_untagged, bt601_full_untagged; uint8 frame diffs for all 7 files),
+  record_1524_lxr_fl, mismatch_signatures.
+
+## Next
+1. When colour1795r.rc exists: read keys `device_rows_1524`, `video`, `record_1524_lxr_fl`, `mismatch_signatures`.
+2. Run the supplement (whole tensors, no VAE): `COLOUR1795B_NO_VAE=1 fasth3-cpu <ref venv python> tt-project/t1795/colour1795b.py <worktree>`
+   -> colour1795b.json.
+3. Page: write COLOUR.md.part3 (what is ruled out, the suspect left), then `python3 tt-project/t1795/page1795.py`
+   -> /home/smarton/fasth3/private/ref-colour/COLOUR.md.
+4. Second note (video files, device rows); tp-commit colour1795.py, colour1795b.py, page1795.py; `tp-commit --check`.
+5. `ttp obligation receipt o879 "<evidence>"`; result.json (status done, no_push, message for chat c3897f6) by 16:26 PST.
+
+## Suspect left
+The reference route itself (reference transformer + 4-step adapter, video shift 12, sigmas .973/.923/.8): the authors' code
+gives the same dip from the same PNGs through its own loader (-7.0/-28.3/-35.6 against ours -7.1/-22.9/-25.7 at frames 8/24/120).
+In t1524 lxr-fl the anchored frames sit at the pictures' level (121.9 and 121.8) and only the middle dips (90.8 at frame 24).
