@@ -424,3 +424,33 @@ the reply on thread 2b9d3a9ed93d77b2, `SENT card level proof:`, the README secti
   3. Note `ROWS card level proof:` (target -21.5 LUFS, gains +2.94 dB voice A and -2.20 dB voice B, tool `tmp/level1763.py`; three lines per case and seed; verdict; the extra arm `pier-cardlim`; a miss with its numbers and the nearest target or the one added step).
   4. Reply on thread 2b9d3a9ed93d77b2 (at most about 1000 characters, ends `[Authored by AI]`): the target if it holds, or what misses; the -20 LUFS of the 08:03 PST note was an estimate; which number is proven. Then note `SENT card level proof: <note id> <HH:MM PST>`.
   5. Final notes section, `tp-commit`, `tp-commit --check`, result.json (cells `swap`, `settings-8fwd`; `settings-2pass` unrunnable; `no_push`).
+
+## Level proof read and delivered, 08:53 PST 12-13 (run 6997): does not hold (loudness)
+
+- Job f ran clean (rc 0, sent 08:42 PST, reads done 08:45 PST; 12 clips, 13 loudness rows with the self-test). Table
+  `/home/smarton/fasth3/data/voice-cardfile/level/proof-t.md`, raw rows `level-t.out` beside it.
+- Verdict by the rule block of 08:32 PST, lines unchanged, target -21.5 LUFS on both references:
+  peak 9 of 9 (-4.57 to -1.68 dBFS, sample peak); similarity 8 of 9 at 0.68 or more, all three case means inside
+  their floors (man 0.794 against 0.737, pier 0.823 against 0.779, woman 0.695 against 0.634; the one clip under the
+  bar, woman seed 44 at 0.661, was 0.654 before levelling); loudness 1 of 9 (man seed 42 at -1.39 LU; man 43/44
+  -2.64/-2.55, pier -5.13/-5.73/-5.64, woman -4.62/-4.50/-6.76). The rows match the forecast written before the job.
+- Read of the rows: card clips at the -21.5 reference sit at -22.22 to -19.44 LUFS (mean -20.76; 0.72 under to 2.06
+  over the target); the twins sit at -20.83 to -13.80 (mean -16.43, 7.0 LU wide, at most 6 of 9 inside any 3 LU
+  window). So no single target, at intake or at export of the card file alone, holds "within 1.5 LU of the twin" on
+  all nine. By the measured offsets: about -17.2 LUFS puts the card mean on the twin mean and holds 5 of 9 (the
+  forecast's 7 of 9 was an estimate; measured it is 5); -16.2 to -15.55 holds 6 of 9 with the man 2.5 to 4.5 LU over
+  his twin. Smallest room to -1 dBFS at -21.5 is 0.68 dB (pier seed 44): highest safe target with no limit about -20.8.
+- Extra arm `pier-cardlim` (+7 dB, reference peaks limited to -6 dBFS; the limited reference is about -18.2 LUFS by
+  its rms change): peaks -2.89/-2.49/-2.46 dBFS (0.00/0.00/-0.12 with no limit), sA 0.804/0.817/0.810, clips
+  -17.76/-17.03/-17.51 LUFS, 2.08/1.77/3.71 LU under the twin. By its own pass rule it does not pass as the added
+  step (loudness 0 of 3), but it lifts the peak objection to a higher target and keeps similarity.
+- Second target: not run. The 08:32 clause allows it only if job f contradicts the forecast; it confirmed it, and no
+  single target can turn the miss into a pass. Named as a follow-up that starts only on the owner's agent's word
+  about the loudness line: about -17.2 LUFS with the -6 dBFS limit on the 9 fitting clips, one job of at most 600 s.
+- Notes sent: `ROWS card level proof:` 08:52 PST (text `tmp/rows-proof.txt`); reply to the serving project on thread
+  2b9d3a9ed93d77b2, note 2e8c483f9915005d, 08:52 PST (text `tmp/reply-proof.txt`, 979 characters); `SENT card level
+  proof:` 08:53 PST. No `ttp notify`. No seconds measured in the proof.
+- Left open for the owner's agent: the loudness line (against the twin it cannot be held by one target; against one
+  fixed level -21.5 holds as run). The card file stays off for users.
+- Machine change 9915 (folder t1756 on yyz2-d30u08, ends 12-16 03:57 PST) stays open: the follow-up job would use the
+  inputs and clips there. Box hours of job f were written by send1760.sh.
