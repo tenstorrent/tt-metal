@@ -260,3 +260,32 @@ Next step at the wake (both rc files are there):
   45 to 70 min, then unpack, measure, score.
 - The "Next step at the wake" list above still holds, with these two rc files; a new restart would be `fin1741d` and
   `eq1741c`, by script path (`tt-project/t1741/fin1741.sh`, both scripts are executable now).
+
+### 08:45 PST 12-13 (run 6986): finished, verdicts per pair
+Both detached jobs ended rc 0 (`fin1741c`, `eq1741b`). Everything is measured; nothing is left to run.
+- Tables: `/home/smarton/fasth3/data/t1741/measures/{em-b1741,em-a1741,mys1741}/TABLE.md`, seconds in
+  `measures/SECONDS.md` (residue 0.000 on all 18 clips), line A at equal encode in `/home/smarton/fasth3/data/t1741/eq/EQ.md`.
+  Arm VBench rows scored on yyz2-c31u02 through fasth3-score (9 clips); as-served rows are task 1712's of the same frames.
+- Pair a (ErosMax first+last, 4 small + 2 full against one pass 4): MISS on every seed (A, B1, B3), but better than as
+  served on every figure on every seed; B2 now holds; 9.13 s against 9.24 s. Against Console: line A better at equal
+  encode, pulse, B1, B2, B3 worse.
+- Pair b (ErosMax start picture two passes 8+3, REFINE_DENOISE=0.2): MISS on every seed (A, B1); fit ends worse
+  (1.98 / 2.33 / 2.68 against 1.51 / 0.93 / 1.05, seeds 44 / 42 / 43). 14.79 s against 14.76 s under host load 15-139.
+  Against Console: worse on B1 only, as as served. Not a recipe to send.
+- Pair c (Mystic, two passes 8+3 against one pass 8 Euler): MISS on every seed (A, B1; D background seed 44 0.9397
+  under 0.9405; E). B2 now holds, imaging holds, 13.69 s against 16.33 s. Seed 42 flickers more with the arm.
+- Line E, read by me from the seed-44 still sheets (`measures/<label>/frames/stills/`; no person watched): Mystic
+  repaints its background between frames 24 and 120 on as served and on the arm (the wall with the shop sign becomes
+  shelves of plants). The four ErosMax sheets: nothing named.
+- No arm holds every line on every seed: no passing recipe goes to serving. The luma offset (3 to 6 grey levels dark at
+  every frame) is the miss common to all three rows and no arm closes it.
+- Correction to the 04:00 PST section above: its Console figures and our as-served figures are named with the wrong
+  encode. The right pairing for line A and pulse is ours re-encoded to Console's bit rate (EQ.md) against Console as
+  delivered (`tt-project/t1745/eq1745.md`); every other line is read on 1x crf17 on both sides.
+- Pairs: `/home/smarton/fasth3/private/eros-mystic-levers/pair-<label>-s<seed>.mp4`, 9 files, 1280x366, 243 frames,
+  labels checked on one frame.
+- Box: under `ttp lock --cpu yyz2-d30u08` removed this task's `in/t1741`, `bin/job1741.sh`, `tasks/t1741.env`,
+  `t1741`, `jobs/t1741-*` and `tree-3dba04a274bc` (no other task's env or script named it) from
+  `/mnt/raid/smarton/fasth3-d30u08`; ledger entry 9898 closed. Local data kept: `/home/smarton/fasth3/data/t1741` (6.9 GB).
+- Three notes sent, one per pair, each starting `ROWS eros-mystic levers:`. Task 1712's table not edited.
+- Update of 08:13 PST (order o772, voice overhead): for tasks 1740, 1763, 1764; nothing changed here.
