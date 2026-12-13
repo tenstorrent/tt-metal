@@ -148,6 +148,27 @@ def routed_expert_weight_address_table(mesh_device, gate_projs, up_projs, down_p
     )
 
 
+# Local precision A/B (M4 prefill, 2026-12-13): env overrides for the routed-expert math, default = unchanged.
+#   TT_MOE_EXPERT_FIDELITY = lofi (default) | hifi2 | hifi3 | hifi4   (hifi* also turns on fp32 dest accumulation)
+#   TT_MOE_EXPERT_ACT_DTYPE = (unset: caller's) | bf8 | bf16
+# TT_ prefix so tt-run forwards them to every rank.
+def _precision_overrides(activations_dtype, compute_kernel_config):
+    import os
+
+    fid = os.environ.get("TT_MOE_EXPERT_FIDELITY", "").strip().lower()
+    if fid and fid != "lofi":
+        mf = {"hifi2": ttnn.MathFidelity.HiFi2, "hifi3": ttnn.MathFidelity.HiFi3, "hifi4": ttnn.MathFidelity.HiFi4}[fid]
+        compute_kernel_config = ttnn.WormholeComputeKernelConfig(
+            math_fidelity=mf, math_approx_mode=False, fp32_dest_acc_en=True, packer_l1_acc=True
+        )
+    act = os.environ.get("TT_MOE_EXPERT_ACT_DTYPE", "").strip().lower()
+    if act:
+        activations_dtype = {"bf8": ttnn.bfloat8_b, "bf16": ttnn.bfloat16}[act]
+    if fid or act:
+        logger.info(f"[routed expert] precision override: fidelity={fid or 'lofi'} activations={activations_dtype}")
+    return activations_dtype, compute_kernel_config
+
+
 class TtRoutedExpert(LightweightModule):
     @staticmethod
     def check_cache_complete(
@@ -470,6 +491,7 @@ class TtRoutedExpert(LightweightModule):
                           expert each mesh position holds; must match the dispatch table and
                           global_expert_idx_table sharding.
         """
+        activations_dtype, compute_kernel_config = _precision_overrides(activations_dtype, compute_kernel_config)
         super().__init__()
         self.mesh_device = mesh_device
         self._is_blackhole = mesh_device.arch() == ttnn.Arch.BLACKHOLE
