@@ -5,8 +5,8 @@
 #pragma once
 
 // The sender program: sends packets from this router's sender channels over the Ethernet link into the remote router's
-// receiver channel of the same VC, and credits each slot to its producer once the remote receiver completes it (or, on
-// first-level-ack VCs, acks it).
+// receiver channel of the same VC. Fixed channels return slots on completion or first-level ACK. Packed channels
+// return data quanta to each producer on ACK and reclaim remote space from one completion count per VC.
 //
 // A pass: the first reads (the worker channels' connection semaphores and the free-slots registers of every VC with a
 // worker channel, together; a VC without one reads its registers right before its visit, so a packet landing during the
@@ -114,11 +114,11 @@ struct SenderChannel {
     static constexpr bool worker = is_sender_channel_worker[CH];
     static constexpr uint32_t num_slots = SENDER_NUM_BUFFERS_ARRAY[CH];
     static constexpr uint32_t first_slot_addr = channel_allocs::Entry<SENDER_TO_ENTRY_IDX[CH]>::base_address;
+    static constexpr PackedSenderRing ring{num_slots, ChannelBufferTraits<vc, true>::q_max};
+    static_assert(!is_packed || num_slots >= ring.max_packet);
     static constexpr uint32_t last_slot_addr =
-        is_packed ? (first_slot_addr + (num_slots << 7))
+        is_packed ? first_slot_addr + (ring.last_start() << ChannelBufferTraits<vc, true>::log2_quantum)
                   : ChannelBufferTraits<vc, false>::last_slot_addr(first_slot_addr, num_slots);
-    static constexpr uint32_t logical_span_bytes = num_slots << 7;
-    static constexpr uint32_t logical_end_addr = first_slot_addr + logical_span_bytes;
     // Its free-slots register: the host's table is by fabric position, the same on every router.
     static constexpr uint32_t free_slots_stream = sender_free_slots_streams[fabric_position_for_compact_sender(CH)];
     // Counters the remote receiver writes over the link.
@@ -127,6 +127,7 @@ struct SenderChannel {
     static constexpr uint32_t first_level_ack_counter_addr =
         sender_channel_counter_addr(to_sender_remote_ack_counters_base_address, CH);
     static constexpr bool first_level_ack = is_vc_first_level_ack_enabled[vc];
+    static constexpr bool producer_uses_ack = first_level_ack || shared_rx_credit<vc>;
     // Bubble flow control: on a deadlock-avoiding ring or torus an injection channel (the worker channel; on a torus a
     // channel fed from the other axis, a turn) sends only with the host's count of free remote slots, at least two
     // (BUBBLE_FLOW_CONTROL_INJECTION_SENDER_CHANNEL_MIN_FREE_SLOTS[vc]); any other channel with one. (The
@@ -270,7 +271,7 @@ public:
         if constexpr (ChannelBufferTraits<VC>::is_packed) {
             ASSERT(has_room(units));
             word += (units << (ADDR_SHIFT + ChannelBufferTraits<VC, true>::log2_quantum)) - units;
-            if (__builtin_expect(word >= logical_end_word, 0)) {
+            if (word >= logical_end_word) {
                 word -= logical_span_word;
             }
         } else {
@@ -336,30 +337,10 @@ using RemoteProgress = std::conditional_t<
 // A sender channel's progress through its slots: its per-packet state.
 struct SenderChannelProgress {
     uint32_t next_slot_addr;     // the next slot to send from
-    uint32_t sent;               // packets sent
-    uint32_t completed;          // completions taken
-    uint32_t first_level_acked;  // first-level acks taken (first-level-ack VCs only)
+    uint32_t sent;               // slots or data quanta sent
+    uint32_t completed;          // per-source completions (fixed only)
+    uint32_t first_level_acked;  // producer releases from the ACK bank
 };
-
-// Zero-overhang Wrap-to-0 state per packed sender channel (in SenderChannelState, Local Data RAM; 0 B on FIXED_SLOT).
-// By the 1-pending-wrap theorem (producer invariant wr_total - rd_total <= N_q), at most one uncredited wrap can ever
-// be in flight per sender channel at any instant.
-struct PackedSenderWrapState {
-    uint32_t wrap_at_data_q = 0;
-    uint32_t total_wrap_waste = 0;
-    uint16_t wrap_waste_q = 0;
-};
-
-FORCE_INLINE uint32_t release_pending_wrap(PackedSenderWrapState& wrap, uint32_t returned_data) {
-    if (__builtin_expect(wrap.wrap_waste_q != 0, 0) &&
-        static_cast<int32_t>(returned_data - wrap.wrap_at_data_q) >= 0) {
-        const uint32_t w = wrap.wrap_waste_q;
-        wrap.wrap_waste_q = 0;
-        wrap.total_wrap_waste += w;
-        return w;
-    }
-    return 0;
-}
 
 // A sender channel's state: its progress, and its producer's link: a worker channel's connection state (the value its
 // connection semaphore holds while nothing changes), a forwarding channel's upstream router's free-slots register
@@ -372,18 +353,7 @@ struct SenderChannelState {
     [[no_unique_address]] Present<!SenderChannel<CH>::worker, uint64_t, 1> upstream_free_slots_addr{};
     // packets split off to the aux router (is_inter_domain_split): credited when they leave, apart from completions
     [[no_unique_address]] Present<is_inter_domain_split, uint32_t, 3> split{};
-    [[no_unique_address]] Present<SenderChannel<CH>::is_packed, PackedSenderWrapState, 4> wrap{};
 };
-
-// Cumulative wrap waste credited to CH's producer so far (0 on FIXED_SLOT).
-template <size_t CH>
-FORCE_INLINE uint32_t wrap_waste_of(const SenderChannelState<CH>& state) {
-    if constexpr (SenderChannel<CH>::is_packed) {
-        return state.wrap.total_wrap_waste;
-    } else {
-        return 0;
-    }
-}
 
 // Slots credited for split packets so far (0 where nothing splits).
 template <size_t CH>
@@ -400,6 +370,7 @@ FORCE_INLINE uint32_t split_of(const SenderChannelState<CH>& state) {
 template <size_t VC>
 struct SenderVcState {
     RemoteProgress<VC> remote = RemoteProgress<VC>::start();
+    [[no_unique_address]] Present<shared_rx_credit<VC>, uint32_t, 3> reclaimed{};
     [[no_unique_address]] Present<SenderVc<VC>::has_worker_channel, SenderChannelState<SenderVc<VC>::worker_channel>, 2>
         worker{};
 };
@@ -525,8 +496,8 @@ struct WorkerChannel {
     static FORCE_INLINE bool check_connection(SenderChannelState<CH>& state, uint32_t semaphore) {
         if (semaphore != state.connection_state) {
             const uint32_t returned =
-                (SenderChannel<CH>::first_level_ack ? state.progress.first_level_acked : state.progress.completed) +
-                wrap_waste_of(state) + split_of(state);
+                (SenderChannel<CH>::producer_uses_ack ? state.progress.first_level_acked : state.progress.completed) +
+                split_of(state);
             state.connection_state = connection_event(semaphore, state.connection_state, returned);
             return true;
         }
@@ -690,7 +661,7 @@ FORCE_INLINE uint32_t channels_with_packets(uint32_t* connection_semaphores = nu
 // when the TX queue was busy (nothing sent). After a send, `completions` holds the completions since `completed` and,
 // on first-level-ack VCs, `acks` the ack count, read in the send's second read group so the visit does not wait on
 // them. Inlined per channel with its slot bounds, counters and id as immediates: a shared copy is slower on forwards.
-template <size_t CH, typename TorusReservation, typename WrapState>
+template <size_t CH, typename TorusReservation>
 FORCE_INLINE bool send(
     uint32_t& next_slot_addr,
     RemoteProgress<SenderChannel<CH>::vc>& remote,
@@ -699,8 +670,7 @@ FORCE_INLINE bool send(
     uint32_t& completions,
     uint32_t& acks,
     bool& send_yielded,
-    TorusReservation& torus_reservation,
-    WrapState& wrap) {
+    TorusReservation& torus_reservation) {
     constexpr size_t VC = SenderChannel<CH>::vc;
     // An injection channel's free remote slots to send with: the bubble's two at least, and no more than the remote
     // receiver channel has (or it could never send).
@@ -714,29 +684,18 @@ FORCE_INLINE bool send(
                     SenderChannel<CH>::remote_free_slots_to_send <= RemoteReceiverChannel<VC>::num_slots)),
         "an injection channel sends with at least the bubble reserve and at most all of the remote receiver channel's "
         "capacity free");
-    uint32_t slot_addr = next_slot_addr;
+    const uint32_t slot_addr = next_slot_addr;
     auto* header = reinterpret_cast<volatile tt_l1_ptr PACKET_HEADER_TYPE*>(slot_addr);
 
-    uint32_t payload_size = header->get_payload_size_excluding_header();
+    const uint32_t payload_size = header->get_payload_size_excluding_header();
     const uint32_t status = read_txq_status(sender_txq_id);
-    if constexpr (SenderChannel<CH>::is_packed) {
-        if (__builtin_expect(payload_size == ChannelBufferTraits<VC, true>::wrap_sentinel_payload_size, 0)) {
-            ASSERT(wrap.wrap_waste_q == 0);
-            wrap.wrap_at_data_q = sent;
-            wrap.wrap_waste_q = static_cast<uint16_t>((SenderChannel<CH>::logical_end_addr - slot_addr) >> 7);
-            slot_addr = SenderChannel<CH>::first_slot_addr;
-            next_slot_addr = slot_addr;
-            header = reinterpret_cast<volatile tt_l1_ptr PACKET_HEADER_TYPE*>(slot_addr);
-            payload_size = header->get_payload_size_excluding_header();
-        }
-    }
     const uint32_t size = payload_size + sizeof(PACKET_HEADER_TYPE);
     const uint32_t units = ChannelBufferTraits<VC>::units_of(size);
     if constexpr (SenderChannel<CH>::is_packed) {
         const uint32_t required = SenderChannel<CH>::bubble_flow_control_injection
                                       ? (units + SenderChannel<CH>::remote_free_slots_to_send)
                                       : units;
-        if (__builtin_expect(!remote.has_room(required), 0)) {
+        if (!remote.has_room(required)) {
             if constexpr (enable_deadlock_avoidance) {
                 torus_reservation.template note_blocked<SenderChannel<CH>::bubble_flow_control_injection, CH>();
             }
@@ -758,10 +717,8 @@ FORCE_INLINE bool send(
     internal_::eth_send_packet_bytes_unsafe(sender_txq_id, slot_addr, remote.next_slot_addr(), size);
     if constexpr (SenderChannel<CH>::is_packed) {
         remote.take_slot(units);
-        const uint32_t next = slot_addr + (units << ChannelBufferTraits<VC, true>::log2_quantum);
-        next_slot_addr = __builtin_expect(next == SenderChannel<CH>::logical_end_addr, 0)
-                             ? SenderChannel<CH>::first_slot_addr
-                             : next;
+        const uint32_t next = slot_addr + (units << ChannelBufferTraits<VC>::log2_quantum);
+        next_slot_addr = next > SenderChannel<CH>::last_slot_addr ? SenderChannel<CH>::first_slot_addr : next;
     } else {
         remote.take_slot();
         next_slot_addr = ChannelBufferTraits<VC, false>::advance_addr(
@@ -772,10 +729,12 @@ FORCE_INLINE bool send(
     // measured about 2 cycles per packet slower at 256 B).
     begin_read_group();
     const uint32_t status_after = read_txq_status(sender_txq_id);
-    const uint32_t reported =
-        *reinterpret_cast<volatile tt_l1_ptr uint32_t*>(SenderChannel<CH>::completion_counter_addr);
+    uint32_t reported = completed;
+    if constexpr (!shared_rx_credit<VC>) {
+        reported = *reinterpret_cast<volatile tt_l1_ptr uint32_t*>(SenderChannel<CH>::completion_counter_addr);
+    }
     uint32_t reported_acks = 0;
-    if constexpr (SenderChannel<CH>::first_level_ack) {
+    if constexpr (SenderChannel<CH>::producer_uses_ack) {
         reported_acks =
             *reinterpret_cast<volatile tt_l1_ptr uint32_t*>(SenderChannel<CH>::first_level_ack_counter_addr);
     }
@@ -793,7 +752,7 @@ FORCE_INLINE bool send(
         telemetry::note_sent(size);
     }
     completions = reported - completed;
-    if constexpr (SenderChannel<CH>::first_level_ack) {
+    if constexpr (SenderChannel<CH>::producer_uses_ack) {
         acks = reported_acks;
     }
     if constexpr (SenderChannel<CH>::is_packed && enable_deadlock_avoidance) {
@@ -862,7 +821,7 @@ FORCE_INLINE bool split_packet(SenderChannelState<CH>& state) {
         increment_local_update_ptr_val<SenderChannel<CH>::free_slots_stream>(1);
         state.split = state.split + 1;
         credit_slots<CH>(
-            state, 1, SenderChannel<CH>::first_level_ack ? state.progress.first_level_acked : state.progress.completed);
+            state, 1, SenderChannel<CH>::producer_uses_ack ? state.progress.first_level_acked : state.progress.completed);
     }
     return split != Split::NO;
 }
@@ -903,14 +862,14 @@ FORCE_INLINE void visit_worker(
             completions,
             sent_acks,
             send_yielded,
-            torus_reservation,
-            state.wrap);
+            torus_reservation);
     }
     // The visit's counters, unless the send read them, as one read group: completions, then acks (first-level-ack VCs),
     // so the acks seen are never fewer than the completions seen. (Measured without the group: some rows up to 3 cycles
     // per packet faster, a VC1 router's 2-hop row 2 slower; it stays.)
-    const bool read_completions = !sent && progress.sent != progress.completed;
-    const bool read_acks = SenderChannel<CH>::first_level_ack && !sent && progress.sent != progress.first_level_acked;
+    const bool read_completions =
+        !shared_rx_credit<SenderChannel<CH>::vc> && !sent && progress.sent != progress.completed;
+    const bool read_acks = SenderChannel<CH>::producer_uses_ack && !sent && progress.sent != progress.first_level_acked;
     uint32_t reported_completions = 0;
     uint32_t reported_acks = sent_acks;
     begin_read_group();
@@ -929,27 +888,15 @@ FORCE_INLINE void visit_worker(
     if (completions != 0) {
         remote.add_free_slots(completions);
         progress.completed += completions;
-    }
-    if constexpr (!SenderChannel<CH>::first_level_ack) {
-        uint32_t prod_credits = completions;
-        if constexpr (SenderChannel<CH>::is_packed) {
-            prod_credits += release_pending_wrap(state.wrap, progress.completed);
-        }
-        if (prod_credits != 0) {
-            credit_slots<CH>(state, prod_credits, progress.completed + wrap_waste_of(state));
+        if constexpr (!SenderChannel<CH>::producer_uses_ack) {
+            credit_slots<CH>(state, completions, progress.completed);
         }
     }
-    if constexpr (SenderChannel<CH>::first_level_ack) {
-        uint32_t acks = 0;
+    if constexpr (SenderChannel<CH>::producer_uses_ack) {
         if ((sent || read_acks) && reported_acks != progress.first_level_acked) {
-            acks = reported_acks - progress.first_level_acked;
+            const uint32_t acks = reported_acks - progress.first_level_acked;
             progress.first_level_acked = reported_acks;
-        }
-        if constexpr (SenderChannel<CH>::is_packed) {
-            acks += release_pending_wrap(state.wrap, progress.first_level_acked);
-        }
-        if (acks != 0) {
-            credit_slots<CH>(state, acks, progress.first_level_acked + wrap_waste_of(state));
+            credit_slots<CH>(state, acks, progress.first_level_acked);
         }
     }
 }
@@ -987,16 +934,14 @@ FORCE_INLINE void visit_channel_with_work(
     }
     if (can_send) {
         uint32_t next_slot_addr = state.progress.next_slot_addr;
-        did_send = send<CH>(
-            next_slot_addr, remote, sent, completed, completions, sent_acks, send_yielded, torus_reservation, state.wrap);
+        did_send =
+            send<CH>(next_slot_addr, remote, sent, completed, completions, sent_acks, send_yielded, torus_reservation);
         if (did_send) {
             state.progress.next_slot_addr = next_slot_addr;
             state.progress.sent = sent;
-        } else if constexpr (SenderChannel<CH>::is_packed) {
-            state.progress.next_slot_addr = next_slot_addr;
         }
     }
-    if (!did_send && sent != completed) {
+    if (!shared_rx_credit<SenderChannel<CH>::vc> && !did_send && sent != completed) {
         completions =
             *reinterpret_cast<volatile tt_l1_ptr uint32_t*>(SenderChannel<CH>::completion_counter_addr) - completed;
     }
@@ -1004,39 +949,24 @@ FORCE_INLINE void visit_channel_with_work(
         remote.add_free_slots(completions);
         completed += completions;
         state.progress.completed = completed;
-    }
-    if constexpr (!SenderChannel<CH>::first_level_ack) {
-        uint32_t prod_credits = completions;
-        if constexpr (SenderChannel<CH>::is_packed) {
-            prod_credits += release_pending_wrap(state.wrap, completed);
-        }
-        if (prod_credits != 0) {
-            credit_slots<CH>(state, prod_credits, completed + wrap_waste_of(state));
+        if constexpr (!SenderChannel<CH>::producer_uses_ack) {
+            credit_slots<CH>(state, completions, completed);
         }
     }
-    bool busy = sent != completed;
-    if constexpr (SenderChannel<CH>::first_level_ack) {
-        uint32_t acks = 0;
+    bool busy = !shared_rx_credit<SenderChannel<CH>::vc> && sent != completed;
+    if constexpr (SenderChannel<CH>::producer_uses_ack) {
         if (sent != state.progress.first_level_acked) {
             const uint32_t reported_acks =
                 did_send
                     ? sent_acks
                     : *reinterpret_cast<volatile tt_l1_ptr uint32_t*>(SenderChannel<CH>::first_level_ack_counter_addr);
-            acks = reported_acks - state.progress.first_level_acked;
+            const uint32_t acks = reported_acks - state.progress.first_level_acked;
             if (acks != 0) {
                 state.progress.first_level_acked += acks;
+                credit_slots<CH>(state, acks, state.progress.first_level_acked);
             }
         }
-        if constexpr (SenderChannel<CH>::is_packed) {
-            acks += release_pending_wrap(state.wrap, state.progress.first_level_acked);
-        }
-        if (acks != 0) {
-            credit_slots<CH>(state, acks, state.progress.first_level_acked + wrap_waste_of(state));
-        }
         busy = busy || sent != state.progress.first_level_acked;
-    }
-    if constexpr (SenderChannel<CH>::is_packed) {
-        busy = busy || state.wrap.wrap_waste_q != 0;
     }
     channels_in_flight = busy ? (channels_in_flight | (1u << CH)) : (channels_in_flight & ~(1u << CH));
     keep_in_memory(state);
@@ -1188,6 +1118,18 @@ FORCE_INLINE void visit_channels(
         if (((holding | channels_in_flight) & SenderVc<VC>::other_worker_channels) != 0) {
             visit_other_worker_channels<SenderVc<VC>::other_worker_channels>(
                 states, holding, channels_in_flight, remote, send_yielded);
+        }
+    }
+    if constexpr (shared_rx_credit<VC>) {
+        // Offer newly released RX space to transit traffic first. Workers can
+        // use the remaining credits on the next pass.
+        // Mesh can amortize the read while two full packets still fit.
+        if (is_vc_first_level_ack_enabled[VC] || !remote.has_room(2 * ChannelBufferTraits<VC>::q_max)) {
+            constexpr auto addr =
+                sender_channel_counter_addr(to_sender_remote_completion_counters_base_address, vc0_completion_word);
+            const uint32_t done = *reinterpret_cast<volatile tt_l1_ptr uint32_t*>(addr);
+            remote.add_free_slots(done - send_state.reclaimed);
+            send_state.reclaimed = done;
         }
     }
     if constexpr (SenderVc<VC>::forwarding_channels != 0) {

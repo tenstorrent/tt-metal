@@ -77,9 +77,11 @@ void kernel_main() {
         const uint32_t q = (total_packet_bytes + 127u) >> 7;
         uint32_t num_warmup;
         if (conn->is_packed_channel) {
-            // Under Zero-Overhang Wrap-to-0, up to 1 lap aligns an arbitrary starting wr_q to 0 and a second lap
-            // populates all floor(n_q / q) steady-state slots plus the wrap sentinel at floor(n_q / q) * q.
-            num_warmup = 2u * (static_cast<uint32_t>(conn->buffer_size_bytes) / q) + 2u;
+            // Finish a partial lap, then populate every start that credit-only sends will reuse.
+            const auto ring = conn->packed_ring();
+            const uint32_t last = ring.last_start();
+            const uint32_t offset = conn->packed_cursor.offset;
+            num_warmup = last / q + 1 + (offset == 0 ? 0 : (last - offset) / q + 1);
         } else {
             num_warmup = static_cast<uint32_t>(conn->num_buffers_per_channel);
         }

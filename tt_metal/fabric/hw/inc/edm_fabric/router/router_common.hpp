@@ -25,6 +25,7 @@
 #include "hostdevcommon/fabric_telemetry_msgs.h"
 #include "tt_metal/fabric/hw/inc/edm_fabric/fabric_erisc_router_ct_args.hpp"
 #include "tt_metal/fabric/hw/inc/edm_fabric/fabric_stream_regs.hpp"
+#include "tt_metal/fabric/hw/inc/edm_fabric/packed_sender_ring.hpp"
 #include "tt_metal/fabric/hw/inc/edm_fabric/telemetry/fabric_bandwidth_telemetry.hpp"
 
 #include "router_utils.hpp"
@@ -110,8 +111,6 @@ struct ChannelBufferTraits<VC, true> {
     static constexpr uint32_t overhang_quanta = q_max - 1;
     // Packet doorbell stream initial value (< 0x7FFu; cannot alias for any 1 <= pending <= 2047).
     static constexpr uint32_t doorbell_init = 0x400u;
-    // Impossible payload_size_bytes written at offset 40 when a zero-overhang sender ring wraps to slot 0.
-    static constexpr uint16_t wrap_sentinel_payload_size = 0xFFFFu;
 
     static constexpr uint32_t logical_span_bytes(uint32_t num_quanta) { return num_quanta << log2_quantum; }
     static constexpr uint32_t logical_end_addr(uint32_t first_addr, uint32_t num_quanta) {
@@ -123,9 +122,16 @@ struct ChannelBufferTraits<VC, true> {
     static FORCE_INLINE uint32_t advance_addr(
         uint32_t addr, uint32_t logical_end, uint32_t span_bytes, uint32_t units) {
         const uint32_t next = addr + (units << log2_quantum);
-        return __builtin_expect(next >= logical_end, 0) ? (next - span_bytes) : next;
+        return next >= logical_end ? next - span_bytes : next;
     }
 };
+
+// Packed VC0 uses the ACK bank for source release (at arrival on a ring,
+// at retirement on a mesh). Its first completion word reclaims the RX FIFO.
+template <size_t VC>
+constexpr bool shared_rx_credit = VC == 0 && ChannelBufferTraits<VC>::is_packed;
+
+constexpr uint32_t vc0_completion_word = 0;
 
 // The Ethernet firmware's heartbeat word. While the router runs instead of the base firmware, each loop keeps it moving
 // every HEARTBEAT_INTERVAL rounds, the count in the lower half and UMD's fabric signature in the upper half (the host's

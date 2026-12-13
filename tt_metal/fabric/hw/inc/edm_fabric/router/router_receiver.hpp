@@ -164,8 +164,6 @@ struct ReceiverChannel {
         return ChannelBufferTraits<vc, false>::slot_addr(first_slot_addr, index);
     }
     static FORCE_INLINE uint32_t index_after(uint32_t index) { return index + 1 == num_slots ? 0 : index + 1; }
-    static FORCE_INLINE uint32_t trid_slot(uint32_t index) { return is_packed ? (index & 31u) : index; }
-
     // Credits go back as counts in one frame (send_credit_frame); stream-register credits are not brought up.
     static_assert(receiver_channel_uses_counter_credits(rx));
     static_assert(
@@ -207,7 +205,6 @@ struct ReceiverChannelProgress {
 template <size_t VC>
 FORCE_INLINE void advance(ReceiverChannelProgress& progress, uint32_t units = 1u) {
     if constexpr (ReceiverChannel<VC>::is_packed) {
-        progress.next_index++;
         progress.next_slot_addr = ChannelBufferTraits<ReceiverChannel<VC>::vc, true>::advance_addr(
             progress.next_slot_addr,
             ReceiverChannel<VC>::logical_end_addr,
@@ -246,73 +243,46 @@ private:
     FORCE_INLINE const uint8_t* bytes() const { return reinterpret_cast<const uint8_t*>(words.data()); }
 };
 
-// PackedChannels VC0 quanta-closed TRID groups (in ReceiverChannelState; 0 B global .bss): dynamically groups
-// consecutive packets onto one NIU TRID until Q_BATCH quanta (Q_MAX - 1, so max-size packets flush immediately in
-// 1 packet) or K_MAX packets accumulate (or idle/backpressure). The open group lives in 3 scalars (open_src, open_q,
-// open_pkts) with zero array traffic on the single-source hot path; mixed-source traffic (e.g. AllToAllMcast) spills
-// to out-of-line retire_mixed / credit_mixed_group using per-source quanta accumulators so mixed sources never cause
-// early TRID closes, aliasing, or hot-loop register bloat. Also tracks running ack_slot_addr and quanta-batched FLAs.
-template <uint32_t FIRST_SLOT_ADDR, uint32_t FIRST_TRID, uint32_t NUM_TRIDS, uint32_t Q_MAX>
-struct PackedSlotSources {
-    static constexpr uint32_t CAP = NUM_TRIDS;
+// A TRID protects reads from the RX FIFO, not from a particular producer.
+// Only the length of each group survives retirement, even for mixed sources.
+template <size_t VC>
+struct PackedCompletions {
+    using Channel = ReceiverChannel<VC>;
+    static_assert(shared_rx_credit<Channel::vc>);
+    static constexpr uint32_t FIRST_TRID = RX_CH_TRID_STARTS[Channel::rx];
+    static constexpr uint32_t CAP = RX_CH_NUM_TRIDS[Channel::rx];
     static constexpr uint32_t MASK = CAP - 1;
-    static constexpr uint32_t Q_BATCH = Q_MAX - 1;  // 64 q at 8 KB, 32 q at 4 KB; max-size (Q_MAX) flushes in 1 pkt
+    // Deep mesh rings can amortize proofs over the host-selected group.
+    // Shallow rings and torus close a group on each maximum-size packet.
+    static constexpr uint32_t Q_BATCH = ChannelBufferTraits<Channel::vc>::q_max * Channel::completion_group_size - 1;
     static constexpr uint32_t K_MAX = 8;
-    static constexpr uint32_t MAX_VC0_SRCS = 5;  // worker + up to 4 forwarding directions (2D/3D-Z)
-    static constexpr uint8_t MIXED_SRC = 0xFFu;
     static_assert(CAP >= 2 && is_power_of_2(CAP), "packed TRID groups require power-of-2 NUM_TRIDS >= 2");
-    static_assert(ACTUAL_VC0_SENDER_CHANNELS <= MAX_VC0_SRCS, "VC0 sender channels fit in mixed_q");
 
     alignas(4) uint16_t group_quanta[CAP]{};
-    alignas(4) uint8_t group_src[CAP]{};
-    alignas(4) uint16_t mixed_q[CAP][MAX_VC0_SRCS]{};
     uint16_t open_q = 0;
-    uint8_t open_src = 0;
     uint8_t open_idx = 0;
     uint8_t open_pkts = 0;
     uint8_t closed_head = 0;
     uint8_t closed_count = 0;
     uint8_t idle_ack_passes = 0;
-    uint32_t ack_slot_addr = FIRST_SLOT_ADDR;
+    uint32_t ack_slot_addr = Channel::first_slot_addr;
     uint32_t unflushed_ack_quanta = 0;
 
     FORCE_INLINE bool has_trid_room() const { return closed_count < CAP; }
 
     FORCE_INLINE void close_open_group() {
-        group_src[open_idx] = open_src;
         group_quanta[open_idx] = open_q;
         closed_count++;
         open_idx = static_cast<uint8_t>((open_idx + 1u) & MASK);
+        open_q = 0;
         open_pkts = 0;
     }
 
     FORCE_INLINE uint8_t acquire_trid() const { return static_cast<uint8_t>(FIRST_TRID + open_idx); }
 
-    __attribute__((noinline)) void retire_mixed(uint8_t src, uint32_t q) {
-        auto* mq = mixed_q[open_idx];
-        if (open_src != MIXED_SRC) {
-            for (uint32_t s = 0; s < MAX_VC0_SRCS; ++s) {
-                mq[s] = 0;
-            }
-            mq[open_src] = open_q;
-            open_src = MIXED_SRC;
-        }
-        mq[src] = static_cast<uint16_t>(mq[src] + q);
+    FORCE_INLINE void retire_packet(uint32_t q) {
         open_q = static_cast<uint16_t>(open_q + q);
         open_pkts++;
-    }
-
-    FORCE_INLINE void retire_packet(uint8_t src, uint32_t q) {
-        if (open_pkts == 0) {
-            open_src = src;
-            open_q = static_cast<uint16_t>(q);
-            open_pkts = 1;
-        } else if (open_src == src) {
-            open_q = static_cast<uint16_t>(open_q + q);
-            open_pkts++;
-        } else {
-            retire_mixed(src, q);
-        }
         if (open_q >= Q_BATCH || open_pkts >= K_MAX) {
             close_open_group();
         }
@@ -321,25 +291,9 @@ struct PackedSlotSources {
     FORCE_INLINE uint32_t oldest_closed_trid() const { return FIRST_TRID + closed_head; }
 
     template <typename CreditSender>
-    __attribute__((noinline)) void credit_mixed_group(uint8_t g, CreditSender& credits) const {
-        const auto* mq = mixed_q[g];
-        for (uint32_t s = 0; s < MAX_VC0_SRCS; ++s) {
-            if (mq[s] != 0) {
-                credits.accumulate_completion_credit(static_cast<uint8_t>(s), mq[s]);
-            }
-        }
-    }
-
-    template <typename CreditSender>
     FORCE_INLINE void credit_oldest_closed(CreditSender& credits) {
-        const uint8_t g = closed_head;
-        const uint8_t s = group_src[g];
-        if (s != MIXED_SRC) {
-            credits.accumulate_completion_credit(s, group_quanta[g]);
-        } else {
-            credit_mixed_group(g, credits);
-        }
-        closed_head = static_cast<uint8_t>((g + 1u) & MASK);
+        credits.accumulate_completion_credit(vc0_completion_word, group_quanta[closed_head]);
+        closed_head = static_cast<uint8_t>((closed_head + 1u) & MASK);
         closed_count--;
     }
 };
@@ -354,11 +308,7 @@ constexpr ReceiverChannelProgress progress_start() {
 template <size_t VC>
 using SlotSourcesOf = std::conditional_t<
     ReceiverChannel<VC>::is_packed,
-    PackedSlotSources<
-        ReceiverChannel<VC>::first_slot_addr,
-        RX_CH_TRID_STARTS[ReceiverChannel<VC>::rx],
-        RX_CH_NUM_TRIDS[ReceiverChannel<VC>::rx],
-        ChannelBufferTraits<ReceiverChannel<VC>::vc, true>::q_max>,
+    PackedCompletions<VC>,
     SlotSources<ReceiverChannel<VC>::num_slots>>;
 
 template <size_t VC>
@@ -449,7 +399,7 @@ template <size_t VC>
 FORCE_INLINE void retire(
     ReceiverChannelProgress& progress, SlotSourcesOf<VC>& sources, uint8_t source, uint32_t units = 1u) {
     if constexpr (ReceiverChannel<VC>::is_packed) {
-        sources.retire_packet(source, units);
+        sources.retire_packet(units);
     } else {
         sources.set(progress.next_index, source, units);
         progress.uncredited++;
@@ -609,13 +559,23 @@ __attribute__((noinline)) bool scatters_to_partner_plane(tt_l1_ptr Header* heade
     return (volatile_header->dst_start_chip_id & 1u) != 0;
 }
 
+template <size_t VC>
+FORCE_INLINE uint8_t packet_trid(const ReceiverChannelProgress& progress, const SlotSourcesOf<VC>& sources) {
+    if constexpr (ReceiverChannel<VC>::is_packed) {
+        return sources.acquire_trid();
+    } else {
+        return ReceiverChannel<VC>::CompletionTrids::of_slot(progress.next_index);
+    }
+}
+
 // Admits, forwards and/or delivers, then retires the next slot's packet. Returns false when a downstream had no room;
 // the packet stays for a later pass.
-template <size_t VC, typename Connections>
+template <size_t VC, typename Connections, typename CreditSender>
 FORCE_INLINE bool handle(
     ReceiverChannelProgress& progress,
     SlotSourcesOf<VC>& sources,
     Connections& downstreams,
+    CreditSender& credits,
     uint32_t header_word,
     uint32_t route_word) {
     if constexpr (VC == 2 && is_inter_domain_rx_relay) {
@@ -637,6 +597,7 @@ FORCE_INLINE bool handle(
                 return false;
             }
         }
+        // Fixed channels can check downstream space without decoding the size.
         if constexpr (ChannelBufferTraits<fwd_vc>::is_packed) {
             const uint32_t fwd_units =
                 ChannelBufferTraits<fwd_vc>::units_of(packet.payload_size_bytes + sizeof(PACKET_HEADER_TYPE));
@@ -653,13 +614,7 @@ FORCE_INLINE bool handle(
                 return false;
             }
         }
-        const uint8_t trid = [&] {
-            if constexpr (ReceiverChannel<VC>::is_packed) {
-                return sources.acquire_trid();
-            } else {
-                return ReceiverChannel<VC>::CompletionTrids::of_slot(ReceiverChannel<VC>::trid_slot(progress.next_index));
-            }
-        }();
+        const uint8_t trid = packet_trid<VC>(progress, sources);
         const uint32_t size = packet.payload_size_bytes + sizeof(PACKET_HEADER_TYPE);
         note_received<VC>(size);
         if (!is_2d && route.delivers() && route.forwards() &&
@@ -681,23 +636,12 @@ FORCE_INLINE bool handle(
                     if (partner) {
                         scatter_forward_all(
                             downstreams.vc2_scatter, route.forward_to(), progress.next_slot_addr, size, trid);
-                    } else if constexpr (ChannelBufferTraits<fwd_vc>::is_packed) {
-                        routers.forward_all(
-                            route.forward_to(),
-                            progress.next_slot_addr,
-                            size,
-                            trid,
-                            ChannelBufferTraits<fwd_vc>::units_of(size));
                     } else {
                         routers.forward_all(route.forward_to(), progress.next_slot_addr, size, trid);
                     }
                 } else if constexpr (ChannelBufferTraits<fwd_vc>::is_packed) {
                     routers.forward_all(
-                        route.forward_to(),
-                        progress.next_slot_addr,
-                        size,
-                        trid,
-                        ChannelBufferTraits<fwd_vc>::units_of(size));
+                        route.forward_to(), progress.next_slot_addr, size, trid, ChannelBufferTraits<fwd_vc>::units_of(size));
                 } else {
                     routers.forward_all(route.forward_to(), progress.next_slot_addr, size, trid);
                 }
@@ -713,18 +657,18 @@ FORCE_INLINE bool handle(
         }
     } else {
         note_received<VC>(packet.payload_size_bytes + sizeof(PACKET_HEADER_TYPE));
-        const uint8_t trid = [&] {
-            if constexpr (ReceiverChannel<VC>::is_packed) {
-                return sources.acquire_trid();
-            } else {
-                return ReceiverChannel<VC>::CompletionTrids::of_slot(ReceiverChannel<VC>::trid_slot(progress.next_index));
-            }
-        }();
+        const uint8_t trid = packet_trid<VC>(progress, sources);
         deliver<ReceiverChannel<VC>::rx>(header, packet.payload_size_bytes, packet.noc_send_type, trid);
     }
     if constexpr (ReceiverChannel<VC>::is_packed) {
         const uint32_t units = ChannelBufferTraits<ReceiverChannel<VC>::vc, true>::units_of(
             packet.payload_size_bytes + sizeof(PACKET_HEADER_TYPE));
+        // The far sender's source is safe once the packet has arrived. On a
+        // mesh, piggyback its release on a credit frame after admission. Only
+        // credit_completions() can make the local RX bytes reusable.
+        if constexpr (!ReceiverChannel<VC>::first_level_ack) {
+            credits.accumulate_ack_credit(source_channel(packet.src_ch_id), units);
+        }
         retire<VC>(progress, sources, source_channel(packet.src_ch_id), units);
     } else {
         retire<VC>(progress, sources, source_channel(packet.src_ch_id));
@@ -734,11 +678,12 @@ FORCE_INLINE bool handle(
 
 // Handles one packet when one is ready: acked under first-level acks, else counted in `arrived` (the register's count
 // at pass start). Returns whether it handled one.
-template <size_t VC, typename Connections>
+template <size_t VC, typename Connections, typename CreditSender>
 FORCE_INLINE bool receive(
     ReceiverChannelProgress& progress,
     SlotSourcesOf<VC>& sources,
     Connections& downstreams,
+    CreditSender& credits,
     uint32_t arrived,
     const ChipCoordinates& my_chip) {
     router_invalidate_l1_cache<ENABLE_RISC_CPU_DATA_CACHE>();
@@ -764,15 +709,15 @@ FORCE_INLINE bool receive(
     if constexpr (ReceiverChannel<VC>::forwards && !(VC == 2 && is_inter_domain_rx_relay)) {
         route_word = ReceiverChannel<VC>::Routing::read(header, my_chip);
     }
-    return handle<VC>(progress, sources, downstreams, header_word, route_word);
+    return handle<VC>(progress, sources, downstreams, credits, header_word, route_word);
 }
 
 // ---------------------------------------------------------------------------------------------------------------------
 // Completions
 // ---------------------------------------------------------------------------------------------------------------------
 
-// A slot is credited to the remote sender channel its packet came from once every NoC command reading it has left the
-// NIU.
+// A packed group releases RX space in FIFO order after all its NoC reads leave the NIU. The packet's producer
+// has a separate release counter. Fixed slots instead use the per-source completion protocol below.
 // - The credits are absolute counts per remote sender channel in L1 (completions, and acks on first-level-ack VCs); the
 //   steps only raise them, and the pass sends them as one credit frame when they changed (send_credit_frame).
 // - A ring is credited in aligned completion groups, which never wrap, so the remote sender credits its producer once
@@ -974,7 +919,7 @@ FORCE_INLINE void step(
         timer;
     timer.set_should_dump(progress.packets_ready != 0);
     timer.open();
-    const bool handled_packet = receive<VC>(progress, sources, downstreams, arrived, my_chip);
+    const bool handled_packet = receive<VC>(progress, sources, downstreams, credits, arrived, my_chip);
     timer.close();
     credit_frame_due |= credit_completions<VC>(progress, sources, handled_packet, credits);
     if constexpr (ReceiverChannel<VC>::is_packed && ReceiverChannel<VC>::first_level_ack) {
@@ -1253,13 +1198,6 @@ __attribute__((noinline)) void run(DownstreamConnections& downstreams) {
     ReceiverChannelStates states;
     auto loop_copy = states.loop_local_progress();  // the loop-local VC's progress (ReceiverChannelStates)
     local_write_init();
-    if constexpr (vc_packed_channel_enabled[0]) {
-        static_assert(
-            num_ds_or_local_tensix_connections == 0,
-            "packed_wrap_sentinel_l1_addr reuses edm_local_tensix_sync_ptr_addr");
-        *reinterpret_cast<volatile tt_l1_ptr uint32_t*>(packed_wrap_sentinel_l1_addr) =
-            ChannelBufferTraits<0, true>::wrap_sentinel_payload_size;
-    }
     Credits credits(0);
     bool credit_frame_due = false;  // the credit counts changed since the last frame
 

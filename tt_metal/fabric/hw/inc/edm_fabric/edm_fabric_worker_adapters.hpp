@@ -9,6 +9,7 @@
 #include "internal/tt-1xx/risc_common.h"
 #include "internal/ethernet/dataflow_api.h"
 #include "edm_fabric_utils.hpp"
+#include "packed_sender_ring.hpp"
 #include "fabric_edm_packet_header_validate.hpp"
 #include "tt_metal/fabric/hw/inc/edm_fabric/fabric_connection_interface.hpp"
 #include "fabric_stream_regs.hpp"
@@ -244,7 +245,7 @@ struct WorkerToFabricEdmSenderBase {
         //   num_buffers_per_channel = q_max (max packet quanta, e.g., 65)
         this->is_packed_channel = (sender_channel_credits_stream_id & 0x8000u) != 0;
         const uint32_t actual_credits_stream_id = sender_channel_credits_stream_id & 0x7FFFu;
-        this->packed_wr_q = 0;
+        this->packed_cursor = {};
 
         this->edm_buffer_local_free_slots_read_ptr =
             !I_USE_STREAM_REG_FOR_CREDIT_RECEIVE
@@ -331,6 +332,13 @@ struct WorkerToFabricEdmSenderBase {
             sync_noc_cmd_buf);
     }
 
+    FORCE_INLINE PackedSenderRing packed_ring() const { return {buffer_size_bytes, num_buffers_per_channel}; }
+
+    FORCE_INLINE uint32_t packed_writable() const {
+        const uint32_t used = buffer_slot_write_counter.counter - *edm_buffer_local_free_slots_read_ptr;
+        return packed_ring().writable(packed_cursor, used);
+    }
+
     FORCE_INLINE uint32_t get_num_free_write_slots() const {
         /*
         Without this l1 invalidation `FlowControlAllToAllMeshLowLatency_size_1024_ntype_atomic_inc_ftype_mcast` fabric
@@ -340,14 +348,7 @@ struct WorkerToFabricEdmSenderBase {
         invalidate_l1_cache();
         if constexpr (!I_USE_STREAM_REG_FOR_CREDIT_RECEIVE) {
             if (this->is_packed_channel) {
-                const uint32_t n_q = this->buffer_size_bytes;
-                const uint32_t q = this->num_buffers_per_channel;
-                const uint32_t wr_q = this->packed_wr_q;
-                const uint32_t need = (wr_q + q > n_q) ? ((n_q - wr_q) + q) : q;
-                const uint32_t used_q =
-                    this->buffer_slot_write_counter.counter - *this->edm_buffer_local_free_slots_read_ptr;
-                const uint32_t free_q = used_q >= n_q ? 0u : (n_q - used_q);
-                return free_q >= need ? 1u : 0u;
+                return packed_writable() >= num_buffers_per_channel;
             }
             auto used_slots = this->buffer_slot_write_counter.counter - *this->edm_buffer_local_free_slots_read_ptr;
             return used_slots >= this->num_buffers_per_channel ? 0 : this->num_buffers_per_channel - used_slots;
@@ -362,13 +363,8 @@ struct WorkerToFabricEdmSenderBase {
             return this->get_num_free_write_slots();
         }
         invalidate_l1_cache();
-        const uint32_t n_q = this->buffer_size_bytes;
         const uint32_t q = (payload_size_bytes + sizeof(PACKET_HEADER_TYPE) + 127u) >> 7;
-        const uint32_t wr_q = this->packed_wr_q;
-        const uint32_t need = (wr_q + q > n_q) ? ((n_q - wr_q) + q) : q;
-        const uint32_t used_q = this->buffer_slot_write_counter.counter - *this->edm_buffer_local_free_slots_read_ptr;
-        const uint32_t free_q = used_q >= n_q ? 0u : (n_q - used_q);
-        return free_q >= need ? 1u : 0u;
+        return packed_writable() >= q;
     }
 
     // templatized num_slots to let callers implement bubble flow control without runtime overheads.
@@ -377,42 +373,28 @@ struct WorkerToFabricEdmSenderBase {
         return this->get_num_free_write_slots() >= num_slots;
     }
 
-    FORCE_INLINE void wait_for_packed_quanta(uint32_t q) const {
-        WAYPOINT("FWSW");
-        const uint32_t n_q = this->buffer_size_bytes;
-        const uint32_t wr_q = this->packed_wr_q;
-        const uint32_t need = __builtin_expect(wr_q + q > n_q, 0) ? ((n_q - wr_q) + q) : q;
-        while (true) {
-            invalidate_l1_cache();
-            const uint32_t used_q =
-                this->buffer_slot_write_counter.counter - *this->edm_buffer_local_free_slots_read_ptr;
-            const uint32_t free_q = used_q >= n_q ? 0u : (n_q - used_q);
-            if (free_q >= need) {
-                break;
-            }
-        }
-        WAYPOINT("FWSD");
-    }
-
     FORCE_INLINE void wait_for_empty_write_slot() const {
-        if (this->is_packed_channel) {
-            this->wait_for_packed_quanta(this->num_buffers_per_channel);
-            return;
-        }
         WAYPOINT("FWSW");
         while (!this->edm_has_space_for_packet<1>());
         WAYPOINT("FWSD");
     }
 
-    // Size-aware wait: unlocks the final q_max - 1 quanta on PackedChannels (and accounts for zero-overhang wrap-to-0);
-    // identical to wait_for_empty_write_slot() on FIXED_SLOT channels.
+    // Size-aware wait: unlocks the final q_max - 1 quanta on PackedChannels; identical to wait_for_empty_write_slot()
+    // on FIXED_SLOT channels.
     FORCE_INLINE void wait_for_space(uint32_t payload_size_bytes) const {
         if (!this->is_packed_channel) {
             this->wait_for_empty_write_slot();
             return;
         }
+        WAYPOINT("FWSW");
         const uint32_t q = (payload_size_bytes + sizeof(PACKET_HEADER_TYPE) + 127u) >> 7;
-        this->wait_for_packed_quanta(q);
+        while (true) {
+            invalidate_l1_cache();
+            if (packed_writable() >= q) {
+                break;
+            }
+        }
+        WAYPOINT("FWSD");
     }
 
     FORCE_INLINE void send_payload_blocking(uint32_t cb_id, uint32_t num_pages, uint32_t page_size) {
@@ -461,16 +443,12 @@ struct WorkerToFabricEdmSenderBase {
         ASSERT(tt::tt_fabric::is_valid(
             *const_cast<PACKET_HEADER_TYPE*>(reinterpret_cast<volatile PACKET_HEADER_TYPE*>(header_source_l1_addr))));
 
-        const uint32_t total_packet_bytes = payload_size_bytes + sizeof(PACKET_HEADER_TYPE);
-        if (this->is_packed_channel) {
-            this->maybe_wrap_packed_slot<false, posted>((total_packet_bytes + 127u) >> 7, noc);
-        }
         const uint64_t buffer_address = this->compute_dest_buffer_slot_noc_addr(noc);
         send_chunk_from_address<EDM_IO_BLOCKING_MODE::NON_BLOCKING, posted>(
             payload_source_l1_addr, 1, payload_size_bytes, buffer_address + sizeof(PACKET_HEADER_TYPE), noc);
         send_chunk_from_address<EDM_IO_BLOCKING_MODE::NON_BLOCKING, posted>(
             header_source_l1_addr, 1, sizeof(PACKET_HEADER_TYPE), buffer_address, noc);
-        post_send_payload_increment_pointers(noc, total_packet_bytes);
+        post_send_payload_increment_pointers(noc, payload_size_bytes + sizeof(PACKET_HEADER_TYPE));
     }
 
     template <bool posted = false>
@@ -500,15 +478,12 @@ struct WorkerToFabricEdmSenderBase {
         ASSERT(tt::tt_fabric::is_valid(
             *const_cast<PACKET_HEADER_TYPE*>(reinterpret_cast<volatile PACKET_HEADER_TYPE*>(header_source_l1_addr))));
 
-        const uint32_t total_packet_bytes = payload_size_bytes + sizeof(PACKET_HEADER_TYPE);
-        if (this->is_packed_channel) {
-            this->maybe_wrap_packed_slot<true, posted>((total_packet_bytes + 127u) >> 7, noc);
-        }
         const uint32_t slot_l1_addr = this->current_buffer_slot_l1_addr();
         this->issue_payload_to_current_slot_stateful<posted>(
             slot_l1_addr, payload_source_l1_addr, payload_size_bytes, noc);
         this->issue_header_to_current_slot_stateful<posted>(slot_l1_addr, header_source_l1_addr, noc);
-        this->post_send_payload_increment_pointers</*stateful_api=*/true>(noc, total_packet_bytes);
+        this->post_send_payload_increment_pointers</*stateful_api=*/true>(
+            noc, payload_size_bytes + sizeof(PACKET_HEADER_TYPE));
     }
 
     template <bool posted = false>
@@ -521,9 +496,6 @@ struct WorkerToFabricEdmSenderBase {
         ASSERT(tt::tt_fabric::is_valid(
             *const_cast<PACKET_HEADER_TYPE*>(reinterpret_cast<volatile PACKET_HEADER_TYPE*>(packet_source_l1_addr))));
 
-        if (this->is_packed_channel) {
-            this->maybe_wrap_packed_slot<true, posted>((packet_size_bytes + 127u) >> 7, noc);
-        }
         const uint32_t slot_l1_addr = this->current_buffer_slot_l1_addr();
         ncrisc_noc_write_with_state<noc_mode, /*posted=*/posted, /*update_counter=*/true, /*one_packet=*/false>(
             noc, this->data_noc_cmd_buf, to_noc_local_l1_addr(packet_source_l1_addr), slot_l1_addr, packet_size_bytes);
@@ -543,9 +515,6 @@ struct WorkerToFabricEdmSenderBase {
         ASSERT(tt::tt_fabric::is_valid(
             *const_cast<PACKET_HEADER_TYPE*>(reinterpret_cast<volatile PACKET_HEADER_TYPE*>(packet_source_l1_addr))));
 
-        if (this->is_packed_channel) {
-            this->maybe_wrap_packed_slot<true, posted>((packet_size_bytes + 127u) >> 7, noc);
-        }
         const uint32_t slot_l1_addr = this->current_buffer_slot_l1_addr();
         noc_async_write_one_packet_with_trid_with_state</*update_counter=*/true, posted>(
             to_noc_local_l1_addr(packet_source_l1_addr),
@@ -656,10 +625,11 @@ struct WorkerToFabricEdmSenderBase {
             const auto* cursor = reinterpret_cast<volatile tt_l1_ptr tt::tt_fabric::SenderChannelProducerCursor*>(
                 local_producer_cursor_addr);
             if (this->is_packed_channel) {
-                ASSERT(cursor->write_index < this->buffer_size_bytes);
+                packed_cursor = PackedSenderRing::Cursor::decode(cursor->write_index);
+                ASSERT(!packed_ring().closes_lap(packed_cursor.offset));
+                ASSERT(packed_cursor.gap < num_buffers_per_channel);
                 this->buffer_slot_write_counter.reset();
                 this->buffer_slot_write_counter.counter = cursor->write_counter;
-                this->packed_wr_q = static_cast<uint16_t>(cursor->write_index);
                 this->buffer_slot_index = BufferIndex{0};
             } else {
                 // Restores the bound the modulo used to provide implicitly.
@@ -680,14 +650,7 @@ struct WorkerToFabricEdmSenderBase {
             WORKER_HANDSHAKE_NOC);
         *this->worker_teardown_addr = 0;
         if (this->is_packed_channel) {
-            // Reuse local_producer_cursor_addr (16B-aligned L1, idle until next open_start) as our 4B wrap sentinel.
-            // Place it at the same 16B lane offset as payload_size_bytes (40 & 0xF == 8) so NoC writes align lanes.
-            constexpr uint32_t sentinel_lane =
-                offsetof(tt::tt_fabric::PacketHeaderBase<PACKET_HEADER_TYPE>, payload_size_bytes) & 0xFu;
-            static_assert(sentinel_lane + sizeof(uint32_t) <= 16);
-            *reinterpret_cast<volatile tt_l1_ptr uint32_t*>(this->local_producer_cursor_addr + sentinel_lane) =
-                0x0000FFFFu;
-            this->edm_buffer_addr = this->edm_buffer_base_addr + (static_cast<uint32_t>(this->packed_wr_q) << 7);
+            this->edm_buffer_addr = this->edm_buffer_base_addr + (packed_cursor.offset << 7);
         } else if constexpr (!USER_DEFINED_NUM_BUFFER_SLOTS) {
             this->edm_buffer_addr =
                 this->edm_buffer_base_addr + (this->get_buffer_slot_index() * this->buffer_size_bytes);
@@ -727,7 +690,7 @@ struct WorkerToFabricEdmSenderBase {
                 WORKER_HANDSHAKE_NOC);
             noc_inline_dw_write<InlineWriteDst::L1, posted>(
                 remote_producer_cursor_addr + offsetof(tt::tt_fabric::SenderChannelProducerCursor, write_index),
-                this->is_packed_channel ? static_cast<uint32_t>(this->packed_wr_q)
+                this->is_packed_channel ? packed_cursor.encode()
                                         : static_cast<uint32_t>(this->get_buffer_slot_index()),
                 0xF,
                 WORKER_HANDSHAKE_NOC);
@@ -798,7 +761,7 @@ struct WorkerToFabricEdmSenderBase {
     ChannelCounter<EDM_NUM_BUFFER_SLOTS> buffer_slot_write_counter;
 
     uint16_t buffer_size_bytes;
-    uint16_t packed_wr_q;
+    PackedSenderRing::Cursor packed_cursor;
     uint8_t num_buffers_per_channel;
     bool is_packed_channel;
 
@@ -911,48 +874,11 @@ private:
             sizeof(PACKET_HEADER_TYPE));
     }
 
-    // Sender-Only Zero-Overhang Wrap-to-0: if a packet of `q` quanta would cross logical end `n_q`, emit a 4B
-    // `0x0000FFFF` wrap sentinel at `packed_wr_q`, credit the skipped tail quanta to the monotonic write counter,
-    // and rewind to slot 0 so the packet lands contiguously without overhanging past the buffer.
-    template <bool stateful_api = false, bool posted = false>
-    FORCE_INLINE void maybe_wrap_packed_slot(uint32_t q, uint8_t noc = get_fabric_worker_noc()) {
-        const uint32_t n_q = this->buffer_size_bytes;
-        const uint32_t wr_q = this->packed_wr_q;
-        if (wr_q + q > n_q) {
-            const uint32_t tail = n_q - wr_q;
-            constexpr uint32_t sentinel_offset =
-                offsetof(tt::tt_fabric::PacketHeaderBase<PACKET_HEADER_TYPE>, payload_size_bytes);
-            constexpr uint32_t sentinel_lane = sentinel_offset & 0xFu;
-            const uint32_t sentinel_src_addr = this->local_producer_cursor_addr + sentinel_lane;
-            const uint32_t sentinel_l1_addr = this->edm_buffer_base_addr + (wr_q << 7) + sentinel_offset;
-            if constexpr (stateful_api) {
-                ncrisc_noc_write_with_state<noc_mode, /*posted=*/posted, /*update_counter=*/true, /*one_packet=*/false>(
-                    noc,
-                    this->data_noc_cmd_buf,
-                    to_noc_local_l1_addr(sentinel_src_addr),
-                    sentinel_l1_addr,
-                    sizeof(uint32_t));
-            } else {
-                const uint64_t sentinel_noc_addr =
-                    get_noc_addr(this->edm_noc_x, this->edm_noc_y, sentinel_l1_addr, noc);
-                noc_async_write_one_packet(sentinel_src_addr, sentinel_noc_addr, sizeof(uint32_t), noc);
-            }
-            this->buffer_slot_write_counter.counter += tail;
-            this->packed_wr_q = 0;
-            this->edm_buffer_addr = this->edm_buffer_base_addr;
-        }
-    }
-
     FORCE_INLINE void advance_packed_write_cursor(uint32_t packet_size_bytes) {
         const uint32_t q = (packet_size_bytes + 127u) >> 7;
-        const uint32_t n_q = this->buffer_size_bytes;
-        uint32_t wr = this->packed_wr_q + q;
-        if (wr >= n_q) {
-            wr = 0;
-        }
+        packed_ring().advance(packed_cursor, q);
         this->buffer_slot_write_counter.counter += q;
-        this->packed_wr_q = static_cast<uint16_t>(wr);
-        this->edm_buffer_addr = this->edm_buffer_base_addr + (wr << 7);
+        this->edm_buffer_addr = this->edm_buffer_base_addr + (packed_cursor.offset << 7);
     }
 
     template <bool stateful_api = false, bool enable_deadlock_avoidance = false>
@@ -969,10 +895,6 @@ private:
     template <EDM_IO_BLOCKING_MODE blocking_mode, bool posted = false>
     FORCE_INLINE void send_payload_without_header_from_address_impl(
         uintptr_t source_address, size_t size_bytes, uint8_t noc = get_fabric_worker_noc()) {
-        if (this->is_packed_channel) {
-            this->maybe_wrap_packed_slot<false, posted>(
-                (static_cast<uint32_t>(size_bytes) + sizeof(PACKET_HEADER_TYPE) + 127u) >> 7, noc);
-        }
         uint64_t buffer_address = this->compute_dest_buffer_slot_noc_addr(noc);
 
         // skip past the first part of the buffer which will be occupied by the packet header
@@ -982,6 +904,7 @@ private:
     template <EDM_IO_BLOCKING_MODE blocking_mode, bool posted = false>
     FORCE_INLINE void send_payload_from_address_impl(
         uintptr_t source_address, size_t size_bytes, uint8_t noc = get_fabric_worker_noc()) {
+        uint64_t buffer_address = this->compute_dest_buffer_slot_noc_addr(noc);
         ASSERT(
             size_bytes <=
             (this->is_packed_channel ? (static_cast<uint32_t>(this->num_buffers_per_channel) << 7)
@@ -993,24 +916,19 @@ private:
             total_packet_bytes =
                 reinterpret_cast<volatile PACKET_HEADER_TYPE*>(source_address)->get_payload_size_excluding_header() +
                 sizeof(PACKET_HEADER_TYPE);
-            this->maybe_wrap_packed_slot<false, posted>((total_packet_bytes + 127u) >> 7, noc);
         }
-        uint64_t buffer_address = this->compute_dest_buffer_slot_noc_addr(noc);
         send_chunk_from_address<blocking_mode, posted>(source_address, 1, size_bytes, buffer_address, noc);
         post_send_payload_increment_pointers(noc, total_packet_bytes);
     }
 
     template <EDM_IO_BLOCKING_MODE blocking_mode>
     FORCE_INLINE void send_payload_impl(uint32_t cb_id, uint32_t num_pages, uint32_t page_size) {
+        uint64_t buffer_address = this->compute_dest_buffer_slot_noc_addr();
         const uint32_t total_bytes = num_pages * page_size;
         ASSERT(
             total_bytes <=
             (this->is_packed_channel ? (static_cast<uint32_t>(this->num_buffers_per_channel) << 7)
                                      : static_cast<uint32_t>(this->buffer_size_bytes)));
-        if (this->is_packed_channel) {
-            this->maybe_wrap_packed_slot<false, false>((total_bytes + 127u) >> 7, get_fabric_worker_noc());
-        }
-        uint64_t buffer_address = this->compute_dest_buffer_slot_noc_addr();
         send_chunk<blocking_mode>(cb_id, num_pages, page_size, buffer_address);
         post_send_payload_increment_pointers(get_fabric_worker_noc(), total_bytes);
     }
@@ -1018,23 +936,9 @@ private:
 
 namespace fabric_detail {
 template <bool STATEFUL_NOC, typename EdmSenderT>
-FORCE_INLINE void update_credits_and_slots(EdmSenderT* conn, uint32_t packet_size_bytes) {
+void update_credits_and_slots(EdmSenderT* conn, uint32_t packet_size_bytes) {
     if (conn->is_packed_channel) {
-        const uint32_t q = (packet_size_bytes + 127u) >> 7;
-        const uint32_t n_q = conn->buffer_size_bytes;
-        uint32_t wr = conn->packed_wr_q;
-        uint32_t step_q = q;
-        if (__builtin_expect(wr + q > n_q, 0)) {
-            step_q += (n_q - wr);
-            wr = 0;
-        }
-        wr += q;
-        if (__builtin_expect(wr == n_q, 0)) {
-            wr = 0;
-        }
-        conn->buffer_slot_write_counter.counter += step_q;
-        conn->packed_wr_q = static_cast<uint16_t>(wr);
-        conn->edm_buffer_addr = conn->edm_buffer_base_addr + (wr << 7);
+        conn->advance_packed_write_cursor(packet_size_bytes);
     } else {
         conn->advance_buffer_slot_write_index();
     }

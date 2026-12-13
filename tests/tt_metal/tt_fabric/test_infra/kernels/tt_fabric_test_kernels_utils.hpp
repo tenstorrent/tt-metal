@@ -1446,8 +1446,8 @@ struct SenderKernelTrafficConfig {
             if (conn->is_packed_channel) {
                 const uint32_t total_packet_bytes = payload_size_bytes + sizeof(PACKET_HEADER_TYPE);
                 const uint32_t q = (total_packet_bytes + 127u) >> 7;
-                const uint32_t n_q = conn->buffer_size_bytes;
-                uint32_t wr_q = conn->packed_wr_q;
+                const auto ring = conn->packed_ring();
+                auto cursor = conn->packed_cursor;
                 uint32_t wr_cnt = conn->buffer_slot_write_counter.counter;
                 auto* const rd_ptr = conn->edm_buffer_local_free_slots_read_ptr;
                 invalidate_l1_cache();
@@ -1456,27 +1456,18 @@ struct SenderKernelTrafficConfig {
                 const uint8_t sync_cmd_buf = conn->sync_noc_cmd_buf;
 
                 for (uint32_t pkt = warmup_end; pkt < num_packets; pkt++) {
-                    uint32_t step_q = q;
-                    if (wr_q + q > n_q) {
-                        step_q = (n_q - wr_q) + q;
-                        wr_q = 0;
-                    }
-                    const uint32_t max_used = n_q - step_q;
-                    while ((wr_cnt - cached_rd) > max_used) {
+                    while (ring.writable(cursor, wr_cnt - cached_rd) < q) {
                         invalidate_l1_cache();
                         cached_rd = *rd_ptr;
                     }
-                    wr_cnt += step_q;
-                    wr_q += q;
-                    if (wr_q == n_q) {
-                        wr_q = 0;
-                    }
+                    wr_cnt += q;
+                    ring.advance(cursor, q);
                     noc_inline_dw_write_with_state<false, true, false, false, false, InlineWriteDst::REG>(
                         0, 0, sync_cmd_buf, noc);
                 }
-                conn->packed_wr_q = static_cast<uint16_t>(wr_q);
+                conn->packed_cursor = cursor;
                 conn->buffer_slot_write_counter.counter = wr_cnt;
-                conn->edm_buffer_addr = conn->edm_buffer_base_addr + (wr_q << 7);
+                conn->edm_buffer_addr = conn->edm_buffer_base_addr + (cursor.offset << 7);
                 num_packets_processed += (num_packets - warmup_end);
                 return;
             }
