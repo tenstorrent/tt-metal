@@ -133,4 +133,4 @@ clips, not rendered here. First+last clips were rendered before the order of mes
 
 7. What a serving box needs to run v1.2, and line A a clip against v1.3: tt-project/t1757/SERVE-v12.txt
    (file, size, sha256; the fold run with its cache entry and seconds; a setting, no code change, with file and
-   lines). Added 07:21 PST for the coordinator update of 07:15 PST.
+   lines). Added 07:20 PST for the coordinator update of 07:15 PST.

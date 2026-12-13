@@ -209,3 +209,13 @@ Next:
 - Nothing is left to do for this task. Commits: ab2e166aa7fe (rule), a85109892dd8, 3d19917482ae, 9149c9a96567.
 - On the lane: the folder t1757 (5.4 G) and the v1.2 adapter file stay (ledger entry 9936, expires by itself);
   the v1.2 fold is removed.
+
+## 07:21 PST 12-13 (run 6972): SERVE v1.2 block (coordinator update of 07:15 PST)
+
+- tt-project/t1757/SERVE-v12.txt (commit 1ce490022890): the v1.2 file with size and sha256, the fold (no separate
+  command: the first load folds and writes the cache entry; 457.0 s transformer, 488.8 s whole load, job 513 s),
+  a setting and no code change (MINIMAX_H3_LORA_PATH; weights_minimax_h3.py:155/:201/:202/:166; the Sol-Attn table
+  pipeline_minimax_h3_turbo.py:55-58 has no v1.2 entry, which changes nothing), seconds, line A a clip.
+- Sent to the serving project at 07:20 PST: note c895dbdfc918f399 (2645 characters), with the request to keep v1.3
+  until task 1740 has its 4 s device rows (the coordinator holds the switch).
+- Nothing left to do but the hand-off.
