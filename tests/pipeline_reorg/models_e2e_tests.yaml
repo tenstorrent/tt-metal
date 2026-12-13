@@ -1635,31 +1635,19 @@
   budget_type: e2e
 
 - name: TT-DiT Wan2.2-T2V-A14B e2e tests
-  # CI-ONLY (LLK 2.0 regen checkpoint c branch, not for merge): one QB2 job checks the whole model with LLK 2.0 and
-  # takes the final measurement (run branch 131bbd6d82, stage 6 ended).
-  # 1. The model's unit tests (the commands of "TT-DiT Wan2.2-T2V-A14B unit tests", watcher on) with TT_LLK2=1, under
-  #    one shared 60-minute deadline (the unit entry's QB2 timeout) so a hang cannot eat the e2e legs. No unit test
-  #    that skips on QB2 (attention, UMT5, embeddings) has an id of 4 or fewer devices, so none is added.
-  # 2. The 480p T2V perf test with its VBench gate (seeds 42-45, scored on the device by the 1.0 scorer) for 1.0, then
-  #    for 2.0 (TT_LLK2=1), each in its own process after a REGEN_LEG llk1-<compiler> / llk2-<compiler> line. The
-  #    compiler is the build's: ivan when tt_metal/sfpi-version names 0b10-ivan-rebuild, else stock.
-  #    After each leg's perf + VBench step, the pipeline test (2x2 linear fsdp1 480p; its CLIP mean >= 30 gate prints
-  #    "CLIP scores: ... mean=" into the leg; its one-clip VBench gate off with RUN_VBENCH=0, as main does on Blackhole)
-  #    with the leg's TT_LLK2.
-  #    Then the leg's final measurement (LLK Study protocol): 2 separate processes of the same perf test at the same
-  #    config (480p, 81 frames, 40 steps, 2x2 sp0tp1), each with one untimed full-length warm-up video and 3 timed
-  #    videos (WAN_PERF_WARMUP_RUNS=1, WAN_PERF_RUNS=3; test-side knobs), no VBench. With WAN_FINAL_LABEL=<leg> and
-  #    WAN_FINAL_PROC=<n> the test prints one "REGEN_FINAL <leg> proc=<n> run=<i> encoder= denoising= vae= total="
-  #    line per timed video (seconds) instead of its results table, so these runs never overwrite the leg's rows.
-  # 3. The final latent and frames of 2.0 against 1.0 (timed run, seed 42; WAN_SAVE_LATENT): reported, never gated.
-  # Dropped: the 4x8 perf test (another SKU); wh_galaxy_perf is dropped so only QB2 runs. The perf test's benchmark JSON is removed: these experiment-build numbers are not model numbers for the
-  # dashboards. Every step runs whatever happened before it, so a failed unit test cannot hide the e2e numbers (the
-  # lint-pipeline-cmds rule asks for `|| exit $?`; this CI-only entry keeps going instead and resets the devices with
-  # tt-smi -r before a perf, pipeline or final step that follows a new failure). The job fails if any unit, perf,
-  # VBench, pipeline (CLIP) or final-measurement step failed.
+  # CI-ONLY (LLK 2.0 regen checkpoint c, Ivan final measurement rerun, not for merge): run branch 131bbd6d82 built
+  # with the SFPI prerelease 0b10-ivan-rebuild. Only the final measurement (LLK Study protocol: 2 processes per leg,
+  # each one untimed warm-up video and 3 timed videos; WAN_PERF_WARMUP_RUNS=1, WAN_PERF_RUNS=3, test-side knobs), with
+  # the processes in ABBA order (1.0 p1, 2.0 p1, 2.0 p2, 1.0 p2) so a runner that slows down under sustained load
+  # weighs both legs alike. The earlier Ivan job (49023744832) ran the legs one after the other and its 1.0 leg slowed
+  # from 407 to 444 s. Unit tests, VBench and the CLIP gate ran in that job and are not repeated. Each process prints
+  # "REGEN_FINAL <leg> proc=<n> run=<i> encoder= denoising= vae= total=" per timed video and REGEN_T with the UTC time
+  # before it starts. The perf test's benchmark JSON is removed (not model numbers for the dashboards). Every step runs
+  # whatever happened before it, and devices are reset with tt-smi -r before a step that follows a new failure; the
+  # job fails if any process failed.
   cmd: |
     unset HF_HUB_OFFLINE TT_LLK2 TT_LLK2_KEEP_1_0 TT_LLK2_TRACE_DIR
-    export NO_PROMPT=1 TT_DIT_CACHE_DIR=/tmp/TT_DIT_CACHE VBENCH_CACHE_DIR=/mnt/MLPerf/vbench TORCH_HOME=/mnt/MLPerf/vbench/torch_hub
+    export NO_PROMPT=1 TT_DIT_CACHE_DIR=/tmp/TT_DIT_CACHE
     C=stock
     if grep -q 0b10-ivan-rebuild tt_metal/sfpi-version; then C=ivan; fi
     for g in runtime/sfpi/compiler/bin/riscv-tt-elf-g++ /opt/tenstorrent/sfpi/compiler/bin/riscv-tt-elf-g++; do
@@ -1667,10 +1655,7 @@
     done
     T=models/tt_dit/tests/models/wan2_2
     fails=""
-    # run NAME CMD...: run CMD, print its status, remember a failure; never stops the script.
     run() { local n=$1 rc=0; shift; "$@" || rc=$?; echo "REGEN_STEP $n rc=$rc"; if [ $rc != 0 ]; then fails="$fails $n"; fi; }
-    # Nothing resets the devices between commands (tt-metal#57706): before a device step that follows a failure not
-    # yet reset for, reset them (as ensure-bh-links-online does) so no step starts on devices a failure left behind.
     reset_fails=""
     reset_if_failed() {
       if [ "$fails" != "$reset_fails" ] && command -v tt-smi >/dev/null; then
@@ -1678,64 +1663,19 @@
         timeout 300 tt-smi -r >/dev/null 2>&1 && echo "REGEN_RESET before $1 rc=0" || echo "REGEN_RESET before $1 rc=$?"
       fi
     }
-    # 1. unit tests, 2.0 on
-    # Ivan's builds compile more slowly (ckab Ivan 48999113570: VAE units 53 min, the 60-min deadline cut the
-    # transformer units, rc=124): 80 min there.
-    UNIT_SECS=3600
-    if [ $C = ivan ]; then UNIT_SECS=4800; fi
-    UNIT_END=$((SECONDS + UNIT_SECS))
-    unit() { local n=$1 left=$((UNIT_END - SECONDS)); shift; if [ $left -lt 60 ]; then left=60; fi
-      run "unit_$n" timeout -k 60 "$left" env TT_LLK2=1 TT_METAL_WATCHER=30 pytest "$@"; }
-    unit rope --timeout 1000 $T/test_rope.py
-    unit attention --timeout 1000 $T/test_attention_wan.py
-    unit vae --maxfail 10 --timeout 10000 $T/test_vae_wan2_1.py -k "not f32 and not 720p and not f81"
-    unit transformer --maxfail 10 --timeout 10000 $T/test_transformer_wan.py -k "not 720p"
-    unit umt5 --timeout 1000 models/tt_dit/tests/encoders/umt5/test_umt5.py -k "wh_glx"
-    unit embeddings --timeout 1000 models/tt_dit/tests/unit/test_embeddings.py::test_wan_time_text_image_embedding -k "wh_glx"
-    # 2. e2e perf test with its VBench gate, then the pipeline test with its CLIP gate: 1.0, then 2.0
-    for L in 1 2; do
+    # ABBA: leg number and process number per step
+    for LP in 1:1 2:1 2:2 1:2; do
+      L=${LP%:*}
+      P=${LP#*:}
       lab=llk$L-$C
-      B=/tmp/wan_vbench_t2v_llk$L
       SW=TT_LLK2=0
       if [ $L = 2 ]; then SW=TT_LLK2=1; fi
-      # The leg marker is quoted apart so only the echoed line, not this script in the step header, matches it.
-      echo "REGEN_LEG" "$lab"
-      # Ivan job: 1.0 on Ivan's compiler renders a broken video (its 1.0 transpose is miscompiled; ckab Ivan
-      # 48999113570: CLIP mean 26.5), so llk1-ivan keeps only its timings and latent (no VBench, no pipeline gate);
-      # and the device-side VBench scorer, itself 1.0 kernels on Ivan's build, mis-scores (2.0's imaging_quality 0.33
-      # on frames whose CLIP equals stock's), so Ivan's legs are scored with the scorer's cpu backend.
-      QG=1
-      if [ $C = ivan ] && [ $L = 1 ]; then QG=0; fi
-      SB=tt
-      if [ $C = ivan ]; then SB=cpu; fi
-      reset_if_failed "perf_$lab"
-      run "perf_$lab" env $SW RUN_VBENCH=$QG VBENCH_EXPORT_DIR="$B" WAN_SAVE_LATENT=/tmp/wan_latent_$lab.pt \
-        pytest --timeout 5400 $T/test_performance_wan.py -k "resolution_480p and t2v"
-      if [ $QG = 0 ]; then
-        echo "REGEN_STEP vbench_$lab rc=skipped_known_compiler_fault"
-      elif [ -f "$B/manifest.json" ]; then
-        run "vbench_$lab" python3 -m models.tt_dit.utils.vbench_bundle evaluate --bundle "$B" \
-          --scorer models.tt_dit.vbench_tt.scorer:score_clip --scorer-kwargs "{\"backend\": \"$SB\"}"
-      else
-        echo "REGEN_STEP vbench_$lab rc=no_bundle"
-        fails="$fails vbench_$lab"
-      fi
-      if [ $QG = 1 ]; then
-        reset_if_failed "pipeline_$lab"
-        run "pipeline_$lab" env $SW RUN_VBENCH=0 pytest --timeout 3500 $T/test_pipeline_wan.py \
-          -k "t2v and ((4x8sp1tp0nl4_ring_is_fsdp1 and resolution_720p) or (2x2sp0tp1nl2_linear_is_fsdp1 and resolution_480p))"
-      else
-        echo "REGEN_STEP pipeline_$lab rc=skipped_known_compiler_fault"
-      fi
-      # final measurement: 2 processes, each 1 warm-up + 3 timed videos, no VBench, no latent capture
-      for P in 1 2; do
-        reset_if_failed "final_${lab}_p$P"
-        run "final_${lab}_p$P" env $SW RUN_VBENCH=0 WAN_PERF_WARMUP_RUNS=1 WAN_PERF_RUNS=3 WAN_FINAL_LABEL="$lab" \
-          WAN_FINAL_PROC=$P pytest --timeout 5400 $T/test_performance_wan.py -k "resolution_480p and t2v"
-      done
+      reset_if_failed "final_${lab}_p$P"
+      echo "REGEN_T" "$(date -u +%H:%M:%S)" "final_${lab}_p$P"
+      run "final_${lab}_p$P" env $SW RUN_VBENCH=0 WAN_PERF_WARMUP_RUNS=1 WAN_PERF_RUNS=3 WAN_FINAL_LABEL="$lab" \
+        WAN_FINAL_PROC=$P pytest --timeout 5400 $T/test_performance_wan.py -k "resolution_480p and t2v"
     done
-    # 3. final latent of 2.0 against 1.0 (same seed): reported, never gated
-    python3 tools/llk2_regen/latent_compare.py /tmp/wan_latent_llk1-$C.pt /tmp/wan_latent_llk2-$C.pt "llk2-$C-vs-llk1-$C" || true
+    echo "REGEN_T" "$(date -u +%H:%M:%S)" end
     rm -rf generated/benchmark_data
     echo "REGEN_DONE compiler=$C failed=[${fails# }]"
     if [ -n "$fails" ]; then exit 1; fi
@@ -1743,11 +1683,9 @@
   model_family: Wan
   skus:
     bh_quietbox_2:
-      # CI-ONLY: estimate from the checkpoint-ab stock job (48990956073, 159 min: units 46, leg 1 70 incl. the weight
-      # cache build, leg 2 42) plus 2 final processes per leg (~28 min each: load ~2 + 4 videos x ~6.5) = ~270 min;
-      # +20% = 325, rounded to 330. The job itself is capped at GitHub's 360-min default.
-      # Ivan job: units up to 80 min, llk1-ivan without VBench/pipeline, cpu VBench scoring: ~290 min; 345 under the cap.
-      timeout: 345
+      # CI-ONLY: 4 final processes (~31 min each: load ~2 + 4 videos x ~7.3 on a slowed runner) plus the first
+      # process's weight-cache build (~25 min) = ~150 min; +30% = 195, rounded to 200.
+      timeout: 200
       tier: 1
       release_ready: true
   owner_id: ""
