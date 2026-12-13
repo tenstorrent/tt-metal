@@ -483,8 +483,23 @@ void kernel_main() {
         const uint32_t b_group_base_page = batch_group * b_batch_stride_tiles;
         const uint32_t b_window_bytes = b_window_tiles * b_tile_bytes;
         const bool core_holds_k_pad = (k_pad_valid != 0) && (k_tile_end == tensor_k_tiles);
-        // The column shares the K range and its window cut: injector and receivers cut the same slices.
+        // The column shares the K range and its window cut: injector and receivers cut the same slices. A single-window
+        // panel (num_k_chunks == 1) is cut into slices of K rows instead (slot (k, c) at k * bn + c: a K-row range is a
+        // contiguous byte range), so its slices have their own injectors (the channels' fixed senders differ) and the
+        // panel lands in a fraction of one injector's time.
         auto slice_window = [&](uint32_t slice) { return a_slice_first_window<b_mcast_slices>(slice, num_k_chunks); };
+        const bool b_row_slices = num_k_chunks == 1;
+        // Slice s: its first K row and row count (row slices) or its first window and window count, as K rows of the
+        // panel (window w's rows start at w * k_chunk_tiles).
+        auto slice_rows = [&](uint32_t slice, uint32_t& k_lo, uint32_t& k_hi) {
+            if (b_row_slices) {
+                k_lo = a_slice_first_window<b_mcast_slices>(slice, last_k_chunk_tiles);
+                k_hi = a_slice_first_window<b_mcast_slices>(slice + 1, last_k_chunk_tiles);
+            } else {
+                k_lo = slice_window(slice) * k_chunk_tiles;
+                k_hi = slice_window(slice + 1) * k_chunk_tiles;
+            }
+        };
         // Transaction ids: B slice s -> s + 1, the bias -> S_b + 1, A slice s -> S_b + 2 + s.
         constexpr uint32_t bias_trid = b_mcast_slices + 1;
         constexpr uint32_t a_trid0 = bias_trid + 1;
@@ -522,11 +537,42 @@ void kernel_main() {
             load_bias_row0(bias_acc, get_write_ptr(cb_bias), bias_tile_bytes, n0, valid_cols);
 #endif
         }
-        const bool b_injector = b_mcast.can_send();
-        if (b_injector) {
+        {
             MaybeDeviceZoneScope("reader_b_slice_reads");  // issue only
             for (uint32_t slice = 0; slice < b_mcast_slices; ++slice) {
+                if (!BSlices::can_send(slice)) {
+                    continue;
+                }
                 dataflow_kernel_lib::set_read_trid(noc, slice + 1);
+                if (b_row_slices) {
+                    uint32_t k_lo, k_hi;
+                    slice_rows(slice, k_lo, k_hi);
+                    if (k_lo < k_hi) {
+                        load_b_window<
+                            tensor_k_tiles,
+                            tensor_n_tiles,
+                            bn,
+                            transpose_b,
+                            b_column_major_issue,
+                            b_noc1_period,
+                            BPass::AllNoc0>(
+                            b_acc,
+                            b_panel_l1 + k_lo * bn * b_tile_bytes,
+                            b_tile_bytes,
+                            b_group_base_page,
+                            n0,
+                            valid_cols,
+                            k_tile_begin + k_lo,
+                            k_hi - k_lo,
+                            core_holds_k_pad && k_hi == last_k_chunk_tiles,
+                            b_k_pad_plan,
+                            noc,
+                            b_cb,
+                            0,
+                            0);
+                    }
+                    continue;
+                }
                 for (uint32_t chunk = slice_window(slice); chunk < slice_window(slice + 1); ++chunk) {
                     const bool last_chunk = chunk == num_k_chunks - 1;
                     load_b_window<
@@ -651,12 +697,19 @@ void kernel_main() {
             MaybeDeviceZoneScope(
                 "reader_b_panel");  // injector: reads landing + sends; receiver: waiting for the slices
             for (uint32_t slice = 0; slice < b_mcast_slices; ++slice) {
-                const uint32_t w0 = slice_window(slice), w1 = slice_window(slice + 1);
-                if (w0 == w1) {
-                    continue;  // fewer windows than slices
+                uint32_t k_lo, k_hi;
+                slice_rows(slice, k_lo, k_hi);
+                if (k_lo == k_hi) {
+                    continue;  // fewer windows (K rows) than slices
                 }
-                if (b_injector) {
-                    if (core_holds_k_pad && w1 == num_k_chunks) {
+                // Slice bytes: its K rows' slots (whole windows: their nominal rows).
+                const uint32_t lo_bytes = k_lo * bn * b_tile_bytes;
+                const uint32_t slice_bytes = (k_hi - k_lo) * bn * b_tile_bytes;
+                const bool holds_k_pad =
+                    core_holds_k_pad && (b_row_slices ? k_hi == last_k_chunk_tiles
+                                                      : slice_window(slice + 1) == num_k_chunks);
+                if (BSlices::can_send(slice)) {
+                    if (holds_k_pad) {
                         noc_async_read_barrier();  // the K-pad tile's NoC zeros are not counted per transaction id
                         if constexpr (k_pad_valid != 0) {
                             if (b_k_pad_plan.cpu_col_byte != 0) {  // partial K columns (B stored transposed)
@@ -671,14 +724,14 @@ void kernel_main() {
                         dataflow_kernel_lib::async_read_barrier_with_trid(noc, slice + 1);
                     }
 #ifndef ATEN_MM_ABLATE_B_MCAST  // perf-only ablation: no B multicast (receivers push their slots unfilled)
-                    BSlices::send(slice, noc, b_panel_l1 + w0 * b_window_bytes, (w1 - w0) * b_window_bytes);
+                    BSlices::send(slice, noc, b_panel_l1 + lo_bytes, slice_bytes);
 #endif
                 } else {
 #ifndef ATEN_MM_ABLATE_B_MCAST
                     BSlices::receive(slice, noc);
 #endif
                 }
-                cb_push_back(cb_b_chunk, (w1 - w0) * b_window_tiles);
+                cb_push_back(cb_b_chunk, (k_hi - k_lo) * bn);
             }
         }
         // read_a_panel: one cb_a_landed token per landed A slice (K padding zeroed).

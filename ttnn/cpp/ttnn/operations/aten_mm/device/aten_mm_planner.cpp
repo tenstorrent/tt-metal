@@ -1197,7 +1197,11 @@ Plan Solver::solve() const {
     bool a_mcast_present = false;
     i64 num_b_slices = 0;
     if (on_2d) {
-        num_b_slices = a_mcast_slices(num_k_chunks, k_chunk_tiles * bn * tile_b, B_MCAST_SLICES_MAX);
+        // A single-window B panel (the resident and streamed-rows maps' whole K) is cut into slices of K rows, so its
+        // slices can have their own injectors (sender_stride below) instead of one core reading the whole panel.
+        num_b_slices = num_k_chunks == 1
+                           ? a_mcast_slices(k_chunk_tiles, k_chunk_tiles * bn * tile_b, B_MCAST_SLICES_MAX)
+                           : a_mcast_slices(num_k_chunks, k_chunk_tiles * bn * tile_b, B_MCAST_SLICES_MAX);
         const bool row_major_a = mcast_2d == Orientation::NM;
         // MCAST_2D_DIAGONAL: staggered senders; MCAST_2D_B_SHIFT: B's first sender half a column on.
         McastPlan a_channels{
@@ -1209,6 +1213,8 @@ Plan Solver::solve() const {
             .staggered = true,
             .first_sender = 0,
         };
+        // A resident panel's slices have their own injectors, spread over the block-column (the K-streamed map's ring
+        // keeps one injector for every slot).
         p.b_mcast = McastPlan{
             .count = static_cast<uint32_t>(b_stream_depth != 0 ? b_stream_depth : num_b_slices),
             .noc1 = false,
@@ -1217,6 +1223,9 @@ Plan Solver::solve() const {
             .row_major = !row_major_a,
             .staggered = true,
             .first_sender = static_cast<uint32_t>(core_rows / 2),
+            .sender_stride = b_stream_depth == 0 && num_b_slices > 1
+                                 ? static_cast<uint32_t>(std::max<i64>(1, core_rows / num_b_slices))
+                                 : 0u,
         };
         if (a_stream_depth != 0) {
             p.a_stream_mcast = a_channels;
