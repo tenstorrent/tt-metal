@@ -72,6 +72,14 @@ inline constexpr bool l_on_fpu = false;
 // Normalization a group at a time, its multiply one pass late: 1 / rowsum of the group's two rows in one go right after
 // its U (the reciprocal on pack beside nothing that waits for it), and out = U x (1 / rowsum) in the next pass, after its
 // P || S blocks, when both are long in L1 (the factory's llk2_cb_inv, two tiles). Otherwise row by row, at once.
+// U a Q row at a time, P pushed a row at a time: U(cur)'s first row right after the P || S blocks (its P row long
+// packed, so the FPU has work while the pack thread finishes the last blocks), then m(next) and alpha(next) (S(next)
+// packed by then), L(cur), U(cur)'s other rows. Each row's U = P V + alpha U_prev is still one Dest tensor, one pack.
+#if defined(LLK2_SDPA_U_SPLIT)
+inline constexpr bool u_split = true;
+#else
+inline constexpr bool u_split = false;
+#endif
 #if defined(LLK2_SDPA_NORM_GROUP)
 inline constexpr bool norm_group = true;
 #else
@@ -95,6 +103,8 @@ constexpr std::uint32_t largest_divisor_le(const std::uint32_t n, const std::uin
 inline constexpr std::uint32_t BW  = largest_divisor_le(Sk, dest_tiles);
 inline constexpr std::uint32_t VW  = largest_divisor_le(vDHt, dest_tiles / GR);
 inline constexpr std::uint32_t NVB = vDHt / VW;
+inline constexpr std::uint32_t VW1  = largest_divisor_le(vDHt, dest_tiles); // U of one row
+inline constexpr std::uint32_t NVB1 = vDHt / VW1;
 
 inline constexpr llk::DataFormat in_f   = sdpa_cfg::in_format;
 inline constexpr llk::DataFormat im_f   = sdpa_cfg::im_format;
@@ -106,6 +116,7 @@ inline constexpr const llk::Spec& q_spec        = llk::l1_spec<32 * Sq, 32 * DHt
 inline constexpr const llk::Spec& kt_spec       = llk::l1_spec<32 * DHt, 32 * Sk, in_f>;
 inline constexpr const llk::Spec& v_spec        = llk::l1_spec<32 * Sk, 32 * vDHt, in_f>;
 inline constexpr const llk::Spec& s_spec        = llk::l1_spec<32 * GR, 32 * Sk, im_f>; // S or P of a group
+inline constexpr const llk::Spec& p_row_spec    = llk::l1_spec<32, 32 * Sk, im_f>;      // P of a row (u_split)
 inline constexpr const llk::Spec& stat_spec     = llk::l1_spec<32 * GR, 32, im_f>;      // m, L or alpha of a group
 inline constexpr const llk::Spec& u_spec        = llk::l1_spec<32 * GR, 32 * vDHt, im_f>;
 inline constexpr const llk::Spec& u_row_spec    = llk::l1_spec<32, 32 * vDHt, im_f>;
@@ -120,6 +131,8 @@ using URing     = llk::DestRing<llk::dst_spec<32 * GR, 32 * VW, dest_f>>;
 using StatRing  = llk::DestRing<llk::dst_spec<32 * GR, 32, dest_f>>;
 using TileRing  = llk::DestRing<llk::dst_spec<32, 32, dest_f>>;
 using RowRing   = llk::DestRing<llk::dst_spec<32, 32 * vDHt, dest_f>>;
+using URowRing  = llk::DestRing<llk::dst_spec<32, 32 * VW1, dest_f>>;
+static_assert(!(u_split && l_on_fpu), "u_split forms L with the packer");
 using GroupRing = llk::DestRing<llk::dst_spec<32 * GR, 32 * vDHt, dest_f>>;
 static_assert(!norm_group || GR * vDHt <= dest_tiles, "a group's output fits a Dest section");
 static_assert(vDHt <= dest_tiles, "an output row fits a Dest section");
@@ -226,12 +239,20 @@ inline void s_block(const Qt& q, const Kt& kt, const Ss& s_slot, const std::uint
 
 // P of one block: exp(scale (S - m)) of row i, keys [blk BW, +BW) -> P slot, its live tiles summed into L's tile i.
 template <class St, class Mt, class Ps, class Ls>
-inline void p_block(const St& s, const Mt& m, const Ps& p_slot, const Ls& l_slot, const std::uint32_t i, const std::uint32_t blk, const std::uint32_t active)
+inline void p_block(
+    const St& s,
+    const Mt& m,
+    const Ps& p_slot,
+    const Ls& l_slot,
+    const std::uint32_t i,
+    const std::uint32_t pi,
+    const std::uint32_t blk,
+    const std::uint32_t active)
 {
     const std::uint32_t c0 = blk * BW;
     const auto d           = llk::sub<sub_col>(llk::cols<BW>(llk::rows<1>(s, i), c0), llk::rows<1>(m, i), llk::reserve_back<BlockRing>());
     const auto e           = llk::vec_exp<p_exp>(d);
-    llk::pack<relu>(e, llk::cols<BW>(llk::rows<1>(p_slot, i), c0));
+    llk::pack<relu>(e, llk::cols<BW>(llk::rows<1>(p_slot, pi), c0));
     if constexpr (!l_on_fpu)
     {
         const auto l = llk::tile(l_slot, i);
@@ -361,6 +382,29 @@ inline void group_output(const Buffers& b, const State& w)
     llk::release(inv);
 }
 
+// u_split: row r of U(cur) = P V + alpha U_prev (one Dest tensor, one pack); pops P's row r and U_prev's.
+template <class Vt, class At>
+inline void u_row(const Buffers& b, const Chunk& c, const Vt& v, const At& alpha, const std::uint32_t r)
+{
+    const auto p  = llk::wait_front<p_row_spec>(*b.p);
+    const auto up = llk::wait_front<u_row_spec>(*c.rd.out, !c.first);
+    auto u_slot   = llk::reserve_back<u_row_spec>(*c.wr.out);
+    for (std::uint32_t j = 0; j < NVB1; ++j)
+    {
+        const auto acc =
+            llk::matmul(llk::cols_up_to<Sk>(p, 0, c.active), llk::rows_up_to<Sk>(llk::cols<VW1>(v, j * VW1), 0, c.active), llk::reserve_back<URowRing>());
+        if (!c.first)
+        {
+            llk::mul<mul_col_acc>(llk::cols<VW1>(up, j * VW1), llk::rows<1>(alpha, r), acc);
+        }
+        llk::pack<plain>(acc, llk::cols<VW1>(u_slot, j * VW1));
+        llk::release(acc);
+    }
+    llk::release(u_slot);
+    llk::release(up);
+    llk::release(p);
+}
+
 // S of group g of a chunk, alone (the Q chunk's first unit: nothing to pair it with).
 template <class Qt>
 inline void group_scores(const Buffers& b, const Qt& q, const Chunk& c, const std::uint32_t g)
@@ -433,7 +477,7 @@ inline void q_chunk(const Buffers& b, const std::uint32_t n_chunks, ChunkAt&& ch
             const auto s           = llk::wait_front<s_spec>(*b.s);
             const auto m           = llk::wait_front<stat_spec>(*b.m);
             const auto kt          = front_if<kt_spec>(*b.kt, has_next);
-            auto p_slot            = llk::reserve_back<s_spec>(*b.p);
+            auto p_slot            = llk::reserve_back<s_spec>(*b.p, !u_split);
             auto l_slot            = llk::reserve_back<stat_spec>(*cc.wr.sum);
             auto s_slot            = llk::reserve_back<s_spec>(*b.s, has_next);
             const std::uint32_t pb = blocks_of(cc.active);
@@ -442,17 +486,26 @@ inline void q_chunk(const Buffers& b, const std::uint32_t n_chunks, ChunkAt&& ch
             for (std::uint32_t i = 0; i < GR; ++i)
             {
                 SDPA3_ZONE("PS");
+                auto p_row = llk::reserve_back<p_row_spec>(*b.p, u_split);
                 for (std::uint32_t blk = 0; blk < mb; ++blk)
                 {
                     if (blk < pb)
                     {
-                        p_block(s, m, p_slot, l_slot, i, blk, cc.active);
+                        if constexpr (u_split)
+                        {
+                            p_block(s, m, p_row, l_slot, i, 0, blk, cc.active);
+                        }
+                        else
+                        {
+                            p_block(s, m, p_slot, l_slot, i, i, blk, cc.active);
+                        }
                     }
                     if (blk < nb)
                     {
                         s_block(q, kt, s_slot, ng * GR + i, i, blk);
                     }
                 }
+                llk::release(p_row); // u_split: push P(cur)'s row i
             }
             if (has_next && nc.stamp)
             {
@@ -474,68 +527,100 @@ inline void q_chunk(const Buffers& b, const std::uint32_t n_chunks, ChunkAt&& ch
                 out_pending = false;
             }
 
-            // m(next), alpha(next): the FPU pools while pack finishes P(cur); alpha's exp on pack beside U(cur).
-            if (has_next)
+            if constexpr (u_split)
             {
-                SDPA3_ZONE("MA");
-                group_max(b, nc, scaler);
-                if (!nc.first)
+                SDPA3_ZONE("LU");
+                const auto v     = llk::peek_front<v_spec>(*b.v);
+                const auto alpha = llk::wait_front<stat_spec>(*b.alpha, !cc.first);
+                u_row(b, cc, v, alpha, 0);
+                if (has_next)
                 {
-                    group_alpha(b, nc);
+                    group_max(b, nc, scaler);
+                    if (!nc.first)
+                    {
+                        group_alpha(b, nc);
+                    }
                 }
-            }
-
-            // L(cur) = P sums + alpha L_prev
-            SDPA3_ZONE("LU");
-            const auto alpha = llk::wait_front<stat_spec>(*b.alpha, !cc.first);
-            if (!l_on_fpu && !cc.first)
-            {
-                const auto lp = llk::wait_front<stat_spec>(*cc.rd.sum);
-                const auto l  = llk::mul<mul_col>(lp, alpha, llk::reserve_back<StatRing>());
-                llk::pack<added>(l, l_slot);
-                llk::release(l);
-                llk::release(lp);
-            }
-            if constexpr (!l_on_fpu)
-            {
-                llk::release(l_slot); // push L(cur)
-            }
-
-            // U(cur) = P V + alpha U_prev: one Dest tensor, one pack.
-            const auto p  = llk::wait_front<s_spec>(*b.p);
-            if constexpr (l_on_fpu)
-            {
-                // L(cur) = P ones + alpha L_prev: one Dest tensor, one pack.
-                const auto ones = llk::peek_front<ones_spec>(*b.ones);
-                const auto acc  = llk::matmul(llk::cols_up_to<Sk>(p, 0, cc.active), llk::rows_up_to<Sk>(ones, 0, cc.active), llk::reserve_back<StatRing>());
-                const auto lp   = llk::wait_front<stat_spec>(*cc.rd.sum, !cc.first);
                 if (!cc.first)
                 {
-                    llk::mul<mul_col_acc>(lp, alpha, acc);
+                    const auto lp = llk::wait_front<stat_spec>(*cc.rd.sum);
+                    const auto l  = llk::mul<mul_col>(lp, alpha, llk::reserve_back<StatRing>());
+                    llk::pack<added>(l, l_slot);
+                    llk::release(l);
+                    llk::release(lp);
                 }
-                llk::pack<plain>(acc, l_slot);
-                llk::release(acc);
-                llk::release(lp);
                 llk::release(l_slot); // push L(cur)
-            }
-            const auto v  = llk::peek_front<v_spec>(*b.v);
-            const auto up = llk::wait_front<u_spec>(*cc.rd.out, !cc.first);
-            auto u_slot   = llk::reserve_back<u_spec>(*cc.wr.out);
-            for (std::uint32_t c = 0; c < NVB; ++c)
-            {
-                const auto acc =
-                    llk::matmul(llk::cols_up_to<Sk>(p, 0, cc.active), llk::rows_up_to<Sk>(llk::cols<VW>(v, c * VW), 0, cc.active), llk::reserve_back<URing>());
-                if (!cc.first)
+                for (std::uint32_t r = 1; r < GR; ++r)
                 {
-                    llk::mul<mul_col_acc>(llk::cols<VW>(up, c * VW), alpha, acc);
+                    u_row(b, cc, v, alpha, r);
                 }
-                llk::pack<plain>(acc, llk::cols<VW>(u_slot, c * VW));
-                llk::release(acc);
+                llk::release(alpha);
             }
-            llk::release(u_slot);
-            llk::release(up);
-            llk::release(p);
-            llk::release(alpha);
+            else
+            {
+                // m(next), alpha(next): the FPU pools while pack finishes P(cur); alpha's exp on pack beside U(cur).
+                if (has_next)
+                {
+                    SDPA3_ZONE("MA");
+                    group_max(b, nc, scaler);
+                    if (!nc.first)
+                    {
+                        group_alpha(b, nc);
+                    }
+                }
+
+                // L(cur) = P sums + alpha L_prev
+                SDPA3_ZONE("LU");
+                const auto alpha = llk::wait_front<stat_spec>(*b.alpha, !cc.first);
+                if (!l_on_fpu && !cc.first)
+                {
+                    const auto lp = llk::wait_front<stat_spec>(*cc.rd.sum);
+                    const auto l  = llk::mul<mul_col>(lp, alpha, llk::reserve_back<StatRing>());
+                    llk::pack<added>(l, l_slot);
+                    llk::release(l);
+                    llk::release(lp);
+                }
+                if constexpr (!l_on_fpu)
+                {
+                    llk::release(l_slot); // push L(cur)
+                }
+
+                // U(cur) = P V + alpha U_prev: one Dest tensor, one pack.
+                const auto p = llk::wait_front<s_spec>(*b.p);
+                if constexpr (l_on_fpu)
+                {
+                    // L(cur) = P ones + alpha L_prev: one Dest tensor, one pack.
+                    const auto ones = llk::peek_front<ones_spec>(*b.ones);
+                    const auto acc  = llk::matmul(llk::cols_up_to<Sk>(p, 0, cc.active), llk::rows_up_to<Sk>(ones, 0, cc.active), llk::reserve_back<StatRing>());
+                    const auto lp   = llk::wait_front<stat_spec>(*cc.rd.sum, !cc.first);
+                    if (!cc.first)
+                    {
+                        llk::mul<mul_col_acc>(lp, alpha, acc);
+                    }
+                    llk::pack<plain>(acc, l_slot);
+                    llk::release(acc);
+                    llk::release(lp);
+                    llk::release(l_slot); // push L(cur)
+                }
+                const auto v  = llk::peek_front<v_spec>(*b.v);
+                const auto up = llk::wait_front<u_spec>(*cc.rd.out, !cc.first);
+                auto u_slot   = llk::reserve_back<u_spec>(*cc.wr.out);
+                for (std::uint32_t c = 0; c < NVB; ++c)
+                {
+                    const auto acc = llk::matmul(
+                        llk::cols_up_to<Sk>(p, 0, cc.active), llk::rows_up_to<Sk>(llk::cols<VW>(v, c * VW), 0, cc.active), llk::reserve_back<URing>());
+                    if (!cc.first)
+                    {
+                        llk::mul<mul_col_acc>(llk::cols<VW>(up, c * VW), alpha, acc);
+                    }
+                    llk::pack<plain>(acc, llk::cols<VW>(u_slot, c * VW));
+                    llk::release(acc);
+                }
+                llk::release(u_slot);
+                llk::release(up);
+                llk::release(p);
+                llk::release(alpha);
+            }
             if (g + 1 == G)
             {
                 llk::pop_front<v_spec>(*b.v); // the chunk's last U
