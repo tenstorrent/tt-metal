@@ -131,3 +131,25 @@ not rendered: its line A is better than Console's (0.13-0.18 against 0.17-0.18),
   judge per seed over 42-47 with the JUDGING LINE above, table (backup first), the two ROWS notes, cells.
   LightX2V first+last line A: not rendered (already better than Console's on the record, order o705).
 - Orders o715 (task 1740) and o717 (tasks 1754-1756): nothing in this task changed for them.
+
+## Run 6952 (05:25 PST 12-13): route drop handled, the judging is prepared
+
+- The route to yyz2-c21u08 dropped 04:44-04:55 PST and cut the fetch of the stock Flash packs (`chainF/FAILED`:
+  "collect fl: 2 clips without frames"). All device jobs were done before it. `refl1739.sh` (detached, run 6952)
+  collects the missing packs again and, if the chain measured without all clips, runs `flashc1739.sh` again (its
+  markers skip the device jobs). Ends with `chainF/REFL_DONE` or `REFL_FAILED`; log `chainF/refl.log`.
+- `post1739.sh` (detached, run 6952) waits for that helper's rc file, then: Flash line C by the rule's own reference
+  (`measures/bg-flt.jsonl`), own still area of fl and fa at 45-47, `measures/ROWS.txt` again, and
+  `judge1739.py > /home/smarton/fasth3/data/t1739/JUDGE.txt`. Ends with `chainF/POST_DONE`; log `chainF/post.log`.
+- Figures already on file (ROWS.txt): by the rule's own reference LightX2V text reads 0.151 at seed 46 and does not
+  read at seeds 45 and 47 (the HyperFlow 8 clip has no still area there: mask 0.001 and 0.0). Against Console at
+  seeds 42-44 (task 1745): HyperFlow 8 0.845, 4.001, 3.394; LightX2V 0.634, 2.044, 0.774; Flash 0.951, 0.667, 1.479.
+  Seconds: HyperFlow 8 text 18.99-19.05 s, LightX2V text 10.26-10.41 s, Flash stock seed 44 13.906 s; the record
+  says the Flash clip pads to 73728 (rows 73475) where the order says 77824: name the difference.
+- LightX2V first+last line A: not rendered (update 00:22 PST: level with or better than Console, 0.13-0.18 against
+  0.17-0.18).
+- Next step, one wake: read `/home/smarton/fasth3/data/t1739/JUDGE.txt` (if `REFL_FAILED` is there, read
+  `chainF/refl.log` first). Verdict per row per seed over six seeds and the Flash arm by the JUDGING LINE above;
+  back up and add the rows to `/home/smarton/fasth3/private/best-timings/TABLE.md` ('On today's tree'); the note
+  `ROWS as-served more seeds:` and the Flash-arm ROWS note with `verdict:`, `background:` and `gap:` lines; say that
+  no person watched; `fasth3-box-hours add` for the jobs if not yet added; result.json with `cells` and `message`.
