@@ -440,3 +440,21 @@ Next steps, in order:
   and `t1740-fetchenc` (encodes the two planes on the lane with the one-encode line, fetches, dark96 ->
   swap/read/dark96-x264.txt). Next: `ROWS swap:` with the four rows, `ROWS swap next:`, xdec1740's 243-frame read
   (xdec/read/POST.rc), result.json.
+
+## Run 6974, 07:55 PST 12-13: state after the 5th compaction
+
+- Exported-clip B1 rows are out (`ROWS swap first:`, sulphur note 0940543539d7ebe8): device latent + device decode
+  +0.9 / +0.8 / +0.8 (holds); authors' latent + device decode -0.0 / -0.2 / -0.6; authors' latent + authors' VAE
+  -0.12 / -0.35 / -0.82. Decode half carries nothing; the gain is in the denoising and comes with 243 frames under v1.3.
+- Open jobs: `t1740-fetchyuv` (rc file tt-project/state/runs/6974/t1740-fetchyuv.rc; fetches the two lossless planes
+  to /home/smarton/fasth3/data/t1740/swap/yuv/, one-encode line, dark96 -> swap/read/dark96-x264.txt). Its size check
+  was wrong (107 frames of 1344x768 yuv420 are 165666816 bytes); fixed in fetchyuv1740.sh and xread4s1740.sh: rerun
+  `bash tt-project/t1740/swap/fetchyuv1740.sh` once the fetch ended (rsync then copies nothing).
+  `xdec4s1740` on yyz2-c31u02 (4 s device rows through the authors' VAE): check with
+  `ttp detach --check --host yyz2-c31u02 --mirror /home/smarton/fasth3/tt-metal/tt-project/state/runs/6974 /mnt/raid/smarton/fasth3-t1740/detach/xdec4s1740.rc`,
+  then `bash tt-project/t1740/swap/xread4s1740.sh` -> swap/xdec4s-read/b1.txt (device latent + authors' VAE row).
+  xdec1740 (243 frames): result when /home/smarton/fasth3/data/t1740/xdec/read/POST.rc exists.
+- Next: note `ROWS swap:` (four rows, the half: denoising) + the same to sulphur; note `ROWS swap next:` (branch (b):
+  the gain comes with 243 frames under v1.3; authors'-code row at 243 frames costs about 12-14 h, not started; first
+  arm to try: MINIMAX_H3_SDPA_MM_FIDELITY=HiFi4 at 243 frames, then the chunk pair of the long length class; Console's
+  branch sadesoye/complete_h3_metal_policy is not a public ref, so its denoise changes are not known); result.json.
