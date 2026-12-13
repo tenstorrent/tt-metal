@@ -42,7 +42,7 @@ constexpr bool vec_has_form(VecFunction f, VecForm form)
     if (form == VecForm::Fast)
     {
         return f == VecFunction::Tanh || f == VecFunction::Gelu || f == VecFunction::GeluTanh || f == VecFunction::Sigmoid || f == VecFunction::Exp ||
-               f == VecFunction::Reciprocal;
+               f == VecFunction::Reciprocal || f == VecFunction::Rsqrt;
     }
     if (form == VecForm::Polynomial)
     {

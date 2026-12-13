@@ -63,6 +63,11 @@ struct reduce_modifiers
     ReduceDim dim   = ReduceDim::Row;  ///< Row: over each row's columns, into column 0 (LLK 1.0's REDUCE_ROW); the only one ported
     bool accumulate = false;           ///< fold the reduction into what acc holds instead of overwriting it (y = max(acc, row max),
                                        ///< y = acc + row sum). acc then holds a seed where the reduction folds: compute_api/reduce.h
+    bool by_product = false;           ///< a row sum in a 16-bit Dest as a product with the scaler (MVMUL), as in a 32-bit Dest,
+                                       ///< instead of by pooling: LLK 1.0's reduce_tile<SUM, REDUCE_ROW> on Blackhole is MVMUL in
+                                       ///< both Dest modes (tt_llk_blackhole llk_math_reduce.h), data in SrcB and its fidelity
+                                       ///< phases outside the faces, which the pooled sum (data in SrcA) does not round the same
+                                       ///< way (extension llk2.ext.reduce_by_product; resolver/reduce.h)
 };
 
 /// Modifiers of copy.

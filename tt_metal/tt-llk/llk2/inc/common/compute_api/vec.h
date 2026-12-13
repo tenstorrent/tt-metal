@@ -21,7 +21,7 @@
 // Modifiers: vec_modifiers (resolver/modifiers.h), the same struct for every call. What a function does not have is
 // refused at compile time (resolver/vec.h: vec_has_form, vec_has_region, vec_has_clamping).
 //   .form         Exact (the default), Fast for the functions with an approximate form (tanh, gelu, gelu_tanh,
-//                 sigmoid, exp, recip: 1.0's fast_and_approx / APPROX), Polynomial for exp on LeftFacesEvenColumns
+//                 sigmoid, exp, recip, rsqrt: 1.0's fast_and_approx / APPROX), Polynomial for exp on LeftFacesEvenColumns
 //   .region       the datums of each tile the function rewrites; the others keep their values.
 //                 All (the default); LeftFaces: faces 0 and 2, tile columns 0..15 (1.0's VectorMode::C), so column
 //                 0, where a reduce leaves its values; LeftFacesEvenColumns: their even columns, half the iterations
@@ -64,7 +64,8 @@
 //                                    recip_tile(i, VectorMode::C)
 //   vec_exp<vec_modifiers{.region = VecRegion::TopFaces}>(y), vec_recip<vec_modifiers{.region = VecRegion::TopFaces}>(y)
 //                                    exp_tile(i, VectorMode::R), recip_tile(i, VectorMode::R)
-//   vec_rsqrt(y)                     rsqrt_tile(i) (RsqrtMode::Default): the exact form only
+//   vec_rsqrt(y)                     rsqrt_tile(i) (RsqrtMode::Default) in a kernel built without APPROX;
+//                                    .form = VecForm::Fast: the same in a kernel built with APPROX
 //   vec_square(y)                    square_tile(i)
 //   vec_mul_scalar(y, s)             mul_unary_tile(i, s); vec_add_scalar(y, s): add_unary_tile(i, s). s is the FP32
 //                                    bit pattern 1.0 takes. x / N + eps stays two calls (no fused multiply-add: its

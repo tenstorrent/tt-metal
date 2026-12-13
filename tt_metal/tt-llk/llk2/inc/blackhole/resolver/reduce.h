@@ -50,6 +50,11 @@
 //   work      one output tile folding every tile of in (k_tiles = R x N)
 //   plan      the pooled plan with one run of k_tiles tiles, each one tile further on
 //
+// .by_product (extension llk2.ext.reduce_by_product): a row sum in a 16-bit Dest by product too, LLK 1.0's
+// reduce_tile<SUM, REDUCE_ROW> as Blackhole runs it in either Dest mode (MVMUL, the scaler in SrcA, the data in SrcB,
+// each tile's fidelity phases outside its faces), which is the order the product plan runs. Pooling puts the data in
+// SrcA, whose fidelity split differs from SrcB's, and a 16-bit Dest rounds after every phase. A max ignores it.
+//
 // Not ported: column reduce, a scalar max or a seeded scalar, the 5-bit-exponent (FP16) formats, tiles other than
 // 32x32.
 
@@ -65,10 +70,11 @@
 namespace llk
 {
 
-/// A sum in a 32-bit Dest is computed as a product with the scaler (the file comment); every other reduce by pooling.
+/// A sum in a 32-bit Dest, or in a 16-bit one with .by_product, is computed as a product with the scaler (the file
+/// comment); every other reduce by pooling.
 constexpr bool reduce_sums_by_product(const reduce_modifiers& mods, const KernelSettings& settings)
 {
-    return settings.dest_fp32 && mods.kind == ReduceKind::Sum && mods.dim == ReduceDim::Row;
+    return (settings.dest_fp32 || mods.by_product) && mods.kind == ReduceKind::Sum && mods.dim == ReduceDim::Row;
 }
 
 /// A scalar reduce: every datum into datum [0, 0] (the file comment).
