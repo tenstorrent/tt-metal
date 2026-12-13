@@ -48,3 +48,41 @@ Done: read task 1735/1744 logs and scripts; rows1749.py prints the rows. Nothing
    (ledger entry); gates (ttp occupancy, bin/fasth3-warm-cover); start chain detached.
 2. card read (web-fetch), card file sha check on the box, one card job after the chain.
 3. Note 'ROWS voice overhead table', then result.json.
+
+## State at 01:45 PST 12-13 (after the 4th compaction)
+### Card read (done; web-fetch of https://huggingface.co/TenStrip/10Eros-Max, its README, /tree/main, the blob page)
+- The card has no headings and names versions, not files. v1.0 paragraph: "mainly for multi-image reference or
+  single image first-last frame inputs", "with an option to reference audio for vocal timbres". No sentence names
+  a file for reference jobs with sound; only the listing's commit message "Add ErosMax v1 Ref2VA Orthfix BF16
+  checkpoint (#102)" ties 10Eros_Max_8stepTurbo_v1.0_ref2va_orthfix.safetensors (40.2 GB) to reference jobs.
+- Other v1.0 files: ..._ref2va_orthfix_int8 20.2 GB, ..._ref2va-native_int8_mseclip_local_HQ 22.9 GB,
+  8stepTurbo_v1.0_hybrid 40.2 GB (+int8_HQ 22.9 GB), raw_v1.0_ref2va 40.2 GB (+int8 20.2 GB).
+- Settings quoted: v1.0 "Samples LCM/simple, 8-12 steps with 10% VSA sparsity or 13% SLA sparsity on all blocks
+  with start at 0.2."; "Using an upscale pass like in the workflows is still optimal but single pass is better
+  than the beta7 version."; "First pass MP resolution around 0.4-0.6 will produce better quality."; beta_7:
+  "12/3 shift, 8 step Euler/Simple or Er/SGM to start with on "8stepTurbo" versions.", "The 8 step turbo covers
+  6-12 steps"; beta_5: "LCM/simple 6-8 steps (best turbo audio)", "Non-turbo full step audio will always be
+  better than audio on turbo versions."; "No cache or spectrum if doing reference, they cause accuracy loss."
+  CFG, sigmas, fps, the meaning of "orthfix": not stated.
+- Published sha256 de05ba910c5c360f0d5a0f51c6130dcde3c48ba76a64ccf04e2f61446a8b9c3b, 40222934056 bytes; the
+  file on the box has that size under its final name (fetch-card.sh renames only on a sha match), 01:05 PST.
+- Open: what v1t was built from; our settings beside the card's.
+
+### What the fleet serves (Explore over records): not on record
+- 19:00 PST 12-12 serve line named 2e1ce1686eb7 (no keep commit). Update 22:48 PST to task 1735: "keep_audio_encoder
+  is on no serving box yet; f201 takes a03c58046a92 at about 01:10 PST". sulphur note a7c3a6efe525ad02 (00:16 PST):
+  f201 moves to a23a4f6660ac with keep_audio_encoder=True, fleet after an hour of clean serving. Plans only.
+  Fleet moves at 03:00 and 19:00 PST (sulphur note 624a6cec1f04faea). -> one note to sulphur; stand-in arm.
+
+### Chain design (to write: job1749.sh, send1749.sh, chain1749.sh; box folder $T/t1749)
+- drive1749.py = byte copy of $T/t1744/drive1744.py. tree-b81e9c0ca24f = hard-link copy of
+  t1744/tree-f262f850d736 + the tip's 3 files + COMMIT. in/: three 5.0 s cuts (first 160000 frames @32 kHz of
+  voiceA-ref, voiceB-ref, voiceA-2nd) so every c has the same length; card job: man's picture set + voiceA-ref.
+- job1749.sh <tag> <budget<=570> <lx|eros> <tip|off|cut4>: process 1 mode fl, no T1717_WARM, plan
+  wfl-s42,fl-s42,fl-s43,fl-s44 -> out/<m>-<arm>-fl; process 2 mode ref, T1717_WARM=77824:anc,79872:anc, plan
+  anc-s42,va-s42,va-s42,anc-s43,vb-s43,vb-s43,anc-s44,vw-s44,vw-s44 -> out/<m>-<arm>-ref.
+  tip = tree-b81e9c0ca24f keep default; off = same tree T1744_KEEP=off (stand-in for "as served today":
+  2e1ce1686eb7 has no warmup(rungs=)); cut4 = $T/t1725/tree-51525eaa9edc read only, last, dropped if it fails.
+- chain order: lx-tip, eros-tip, lx-off, eros-off, lx-cut4, eros-cut4, then the card job.
+- Card job: ErosMax settings, tip tree, two ref processes (v1t, then the card file as XFILE), man's picture,
+  voiceA-ref.wav, plan va-s42,va-s43,va-s44. Measures on yyz2-c31u02 with t1735/judge1735.py.
