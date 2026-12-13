@@ -4,7 +4,8 @@
 
 // LLK 2.0 twin of ttnn's ring-joint SDPA compute kernel (transformer/sdpa/device/kernels/compute/ring_joint_sdpa.cpp)
 // on its streaming path (sdpa_ring_v2), with the 1.0 kernel's compile-time args, runtime args and circular buffers.
-// The K step is sdpa_streaming.h's. The ring adds (as 1.0):
+// Each Q chunk's K chunks of a ring iteration run as one sdpa_pipeline.h pipeline (groups of two Q rows, P(cur) ||
+// S(next) across K chunks, U in Dest; the factory adds the buffers llk2_cb_p and llk2_cb_m). The ring adds (as 1.0):
 //   - ring iteration r brings the K/V share of device ring_id (RingSDPAOpIndexer, advanced on every iteration,
 //     active or not); K chunks starting past the sequence's end (logical_nt) are not sent and skipped; the chunk
 //     holding the last key tile runs over its live tiles only, and when that tile is partial the writer's mask tile
@@ -40,15 +41,12 @@ constexpr std::uint32_t Sk            = get_compile_time_arg_val(4);
 constexpr std::uint32_t DHt           = get_compile_time_arg_val(1);
 constexpr std::uint32_t vDHt          = get_compile_time_arg_val(2);
 constexpr std::uint32_t scale_fp32    = get_compile_time_arg_val(26);
-constexpr std::uint32_t qk_subblock_w = get_compile_time_arg_val(17);
-// 1.0's P V row group: ttnn::transformer::sdpa::streaming_qktv_h(out_subblock_h, out_subblock_w, 8, Sq).
-constexpr std::uint32_t pv_rows = (get_compile_time_arg_val(23) == 1 && 2 * get_compile_time_arg_val(22) <= 8 && Sq >= 2) ? 2u : get_compile_time_arg_val(23);
 constexpr llk::DataFormat in_format  = LLK2_FORMAT_ARG("llk2_in_format");
 constexpr llk::DataFormat im_format  = LLK2_FORMAT_ARG("llk2_im_format");
 constexpr llk::DataFormat out_format = LLK2_FORMAT_ARG("llk2_out_format");
 } // namespace sdpa_cfg
 
-#include "tt_metal/tt-llk/llk2/kernels/sdpa_streaming.h"
+#include "tt_metal/tt-llk/llk2/kernels/sdpa_pipeline.h"
 
 namespace
 {
@@ -153,14 +151,16 @@ void kernel_main()
     }
     const std::uint32_t partial_mask_addr = llk::read_address(mask_in) + global_n_partial_tile_idx * llk::tile_bytes(unit_spec);
 
-    const sdpa2::Buffers bufs {&q_in, &k_in, &v_in, &qk_im, &exp_max_diff, &recip_scratch, &out};
-    const sdpa2::Half half_A {&sum_A, &max_A, &out_im_A};
-    const sdpa2::Half half_B {&sum_B, &max_B, &out_im_B};
-    const sdpa2::Half staging_in {&sum_in, &max_in, &prev_out};
-    sdpa2::Half acc_prev = half_A;
-    sdpa2::Half acc_cur  = half_B;
+    DataflowBuffer p_buf(get_named_compile_time_arg_val("llk2_cb_p"));
+    DataflowBuffer m_buf(get_named_compile_time_arg_val("llk2_cb_m"));
+    const sdpa3::Buffers bufs {&q_in, &k_in, &v_in, &qk_im, &p_buf, &m_buf, &exp_max_diff, &recip_scratch, &out, &signal, partial_mask_addr};
+    const sdpa3::State halves[2] = {{&sum_A, &max_A, &out_im_A}, {&sum_B, &max_B, &out_im_B}};
+    const sdpa3::State staging_in {&sum_in, &max_in, &prev_out};
+    const sdpa3::State staging_out {&sum_out, &max_out, &out};
+    std::uint32_t last_half = 1; // one Q chunk on the core: the half the last K chunk of the iteration wrote
 
-    // A K chunk starting past the share's tiles or the sequence's end is not sent (1.0's try_skip_oob_kv).
+    // A K chunk starting past the share's tiles or the sequence's end is not sent (1.0's try_skip_oob_kv). The live
+    // chunks of a share are a prefix of it (their start tiles increase).
     auto k_chunk_live = [&](const std::uint32_t ring_id, const std::uint32_t k_chunk)
     { return kv_chunk_starts_before_logical_end<false, false, kv_local_padded_Nt>(ring_id, k_chunk * Sk, logical_nt); };
 
@@ -189,87 +189,43 @@ void kernel_main()
         const bool apply_partial_col        = global_n_within && global_n_partial_col_live > 0 && has_global_n_partial_tile;
         const bool needs_mask               = global_n_has_padding && global_n_within && (valid_in_chunk < Sk || apply_partial_col);
 
+        std::uint32_t live = 0;
+        while (live < num_local_k_chunks && k_chunk_live(ring_id, live))
+        {
+            ++live;
+        }
         std::uint32_t kv_chunks_in_iter = 0;
         for (std::uint32_t q = global_q_start; q < global_q_end; ++q)
         {
-            std::uint32_t per_q_valid_kv = 0;
-            for (std::uint32_t k = 0; k < num_local_k_chunks; ++k)
+            // State of chunk 0: none (first active iteration), the writer's staging (more than one Q chunk on the
+            // core), or the half the previous iteration ended in. Chunk j writes half (base + j + 1) % 2, or the
+            // staging when it ends a non-final iteration with more than one Q chunk on the core.
+            const bool restore       = q_per_core > 1 && !is_first_active_iter;
+            const std::uint32_t base = q_per_core == 1 && !is_first_active_iter ? last_half : 1;
+            auto chunk_at            = [&](const std::uint32_t j)
             {
-                per_q_valid_kv += k_chunk_live(ring_id, k) ? 1 : 0;
-            }
-            sdpa2::Half q_prev              = acc_prev;
-            sdpa2::Half q_cur               = acc_cur;
-            const sdpa2::Half original_prev = q_prev;
-            const bool restore_from_staging = q_per_core > 1 && !is_first_active_iter;
-            if (restore_from_staging)
+                const bool last      = j + 1 == live;
+                const bool mask_here = needs_mask && j == mask_chunk_id;
+                sdpa3::Chunk c {};
+                c.active    = mask_here ? valid_in_chunk : Sk;
+                c.first     = is_first_active_iter && j == 0;
+                c.stamp     = mask_here && apply_partial_col;
+                c.normalize = is_last_ring_iter && last;
+                c.keep_m    = !c.normalize;
+                c.signal    = last && q_per_core > 1;
+                c.rd        = j == 0 && restore ? staging_in : halves[(base + j) % 2];
+                c.wr        = last && !is_last_ring_iter && q_per_core > 1 ? staging_out : halves[(base + j + 1) % 2];
+                return c;
+            };
+            if (live > 0)
             {
-                q_prev = staging_in;
+                sdpa3::q_chunk(bufs, live, chunk_at, scaler, col_identity);
             }
-            std::uint32_t processed = 0;
-            for (std::uint32_t k_chunk = 0; k_chunk < num_local_k_chunks; ++k_chunk)
-            {
-                if (!k_chunk_live(ring_id, k_chunk))
-                {
-                    continue;
-                }
-                ++processed;
-                ++kv_chunks_in_iter;
-                const bool is_first  = is_first_active_iter && processed == 1;
-                const bool is_last_k = processed == per_q_valid_kv;
-                const bool normalize = is_last_ring_iter && is_last_k;
-                if (is_last_k && q_per_core > 1)
-                {
-                    signal.reserve_back(1);
-                    signal.push_back(1);
-                }
-                const bool mask_chunk      = needs_mask && k_chunk == mask_chunk_id;
-                const bool save_to_staging = is_last_k && !is_last_ring_iter && q_per_core > 1;
-                sdpa2::StepArgs a {};
-                a.first          = is_first;
-                a.normalize      = normalize;
-                a.out_dst        = save_to_staging ? &out : q_cur.out;
-                a.sum_dst        = save_to_staging ? &sum_out : q_cur.sum;
-                a.max_mirror     = save_to_staging ? &max_out : nullptr;
-                a.active         = mask_chunk ? valid_in_chunk : Sk;
-                a.stamp          = mask_chunk && apply_partial_col;
-                a.mask_tile_addr = partial_mask_addr;
-                sdpa2::step(bufs, q_prev, q_cur, a, scaler, col_identity);
-                if (!is_first)
-                {
-                    llk::pop_front<sdpa2::stat_spec>(*q_prev.max);
-                    llk::pop_front<sdpa2::stat_spec>(*q_prev.sum);
-                }
-                if (normalize)
-                {
-                    llk::pop_front<sdpa2::stat_spec>(*q_cur.max); // normalization consumed L and U
-                }
-                else
-                {
-                    if (save_to_staging)
-                    {
-                        q_cur.sum = &sum_out;
-                    }
-                    const sdpa2::Half t = q_prev;
-                    q_prev              = q_cur;
-                    q_cur               = t;
-                    if (restore_from_staging && processed == 1)
-                    {
-                        q_cur = original_prev; // back to the scratch halves after the staged first step
-                    }
-                }
-            }
+            kv_chunks_in_iter += live;
+            last_half = (base + live) % 2;
             if (q_per_core > 1 || is_last_ring_iter)
             {
-                llk::pop_front<sdpa2::q_spec>(q_in);
-            }
-            if (q_per_core == 1)
-            {
-                acc_prev = q_prev;
-                acc_cur  = q_cur;
-            }
-            else if (!is_last_ring_iter)
-            {
-                llk::pop_front<sdpa2::stat_spec>(*q_prev.max); // m was mirrored into the staging max
+                llk::pop_front<sdpa3::q_spec>(q_in);
             }
         }
 
@@ -282,16 +238,16 @@ void kernel_main()
                 {
                     continue;
                 }
-                llk::release(llk::wait_front<sdpa2::kt_spec>(k_in));
-                llk::release(llk::wait_front<sdpa2::v_spec>(v_in));
+                llk::release(llk::wait_front<sdpa3::kt_spec>(k_in));
+                llk::release(llk::wait_front<sdpa3::v_spec>(v_in));
                 ++kv_chunks_in_iter;
             }
         }
         // The reader's phase-alignment K/V.
         for (std::uint32_t d = 0; d < dummy_kv_chunks_for_phase_alignment<false, false>(kv_chunks_in_iter); ++d)
         {
-            llk::release(llk::wait_front<sdpa2::kt_spec>(k_in));
-            llk::release(llk::wait_front<sdpa2::v_spec>(v_in));
+            llk::release(llk::wait_front<sdpa3::kt_spec>(k_in));
+            llk::release(llk::wait_front<sdpa3::v_spec>(v_in));
         }
     }
 }

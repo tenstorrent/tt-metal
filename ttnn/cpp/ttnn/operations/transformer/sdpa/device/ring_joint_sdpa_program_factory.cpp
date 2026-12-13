@@ -3450,16 +3450,23 @@ tt::tt_metal::ProgramDescriptor build_ring_joint_sdpa_program_descriptor(
             const uint32_t pv_rows = (ct.size() > 23 && ct[23] == 1 && 2 * ct[22] <= 8 && ct[3] >= 2) ? 2u
                                      : ct.size() > 23                                                 ? ct[23]
                                                                                                       : 0u;
-            const bool supported =
-                ct.size() > kCbOffset + 24 && pv_rows >= 1 && 2 * pv_rows <= sq && sq % pv_rows == 0 && ct[17] >= 1 &&
-                ct[4] % ct[17] == 0 && !fp32_dest_acc_en && ct[27] == 1 && ct[30] == 0 && ct[31] == 0 && ct[32] == 0 &&
-                ct[33] == 0 && ct[10] == 0 && ct[13] == 0 && ct[35] == 0 && ct[36] == 0 && ct[37] == 0 && ct[38] == 0 &&
-                ct[39] == 0 && ct[48] == 0 && ct.back() == 0 && sk >= 1 && sk <= 16 && kv_local % sk == 0 &&
-                ct[2] <= 8 && named("ksplit_count") == 1u && named("seg_accum") == 0u &&
-                named("dynamic_local_n") == 0u && define_is("GROUPED_KV_SOURCE_COUNT", "1") &&
-                define_is("EXP_APPROX_MODE", "0") && bf16_all && !dst_full_sync_en && !math_approx_mode;
+            const bool supported = ct.size() > kCbOffset + 24 && pv_rows >= 1 && 2 * pv_rows <= sq &&
+                                   sq % pv_rows == 0 && ct[17] >= 1 && ct[4] % ct[17] == 0 && !fp32_dest_acc_en &&
+                                   ct[27] == 1 && ct[30] == 0 && ct[31] == 0 && ct[32] == 0 && ct[33] == 0 &&
+                                   ct[10] == 0 && ct[13] == 0 && ct[35] == 0 && ct[36] == 0 && ct[37] == 0 &&
+                                   ct[38] == 0 && ct[39] == 0 && ct[48] == 0 && ct.back() == 0 && sk >= 1 && sk <= 16 &&
+                                   kv_local % sk == 0 && ct[2] <= 8 && named("ksplit_count") == 1u &&
+                                   named("seg_accum") == 0u && named("dynamic_local_n") == 0u &&
+                                   define_is("GROUPED_KV_SOURCE_COUNT", "1") && define_is("EXP_APPROX_MODE", "0") &&
+                                   bf16_all && !dst_full_sync_en && !math_approx_mode && sq >= 4 && sq % 2 == 0;
             if (supported) {
                 compute_kernel.kernel_source = "tt_metal/tt-llk/llk2/kernels/ring_joint_sdpa.cpp";
+                // The 2.0 kernel's own buffers (spec experiment B2): P of a group of two Q rows, and m of two groups.
+                // S (two groups) lives in cb_qk_im and alpha (two groups) in cb_exp_max_diff, both large enough.
+                compute_kernel.named_compile_time_args.emplace_back(
+                    "llk2_cb_p", allocate_tile_cb(2 * sk, qk_im_tile_size, qk_im_df));
+                compute_kernel.named_compile_time_args.emplace_back(
+                    "llk2_cb_m", allocate_tile_cb(4, stats_tile_size, stats_df));
                 compute_kernel.defines.emplace_back("LLK2_DEST_FP32", "0");
                 compute_kernel.defines.emplace_back(
                     "LLK2_MATH_FIDELITY", std::to_string(static_cast<uint32_t>(math_fidelity)));

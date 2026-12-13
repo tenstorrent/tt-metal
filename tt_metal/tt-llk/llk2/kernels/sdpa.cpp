@@ -5,7 +5,8 @@
 // LLK 2.0 twin of ttnn's SDPA compute kernel (transformer/sdpa/device/kernels/compute/sdpa.cpp), with the 1.0
 // kernel's compile-time args, runtime args and circular buffers. 1.0 picks its path by the Dest mode (the factory's
 // use_streaming_compute = !fp32_dest_acc_en); so does this file:
-//   LLK2_DEST_FP32 = 0   the streaming path (sdpa_standard_v2); the K step is sdpa_streaming.h's. Per Q chunk of this
+//   LLK2_DEST_FP32 = 0   the streaming path (sdpa_standard_v2) as sdpa_pipeline.h's group pipeline (the factory adds
+//                        llk2_cb_p and llk2_cb_m). Per Q chunk of this
 //                        core: the K chunks in order, m / L / U ping-ponging between the A and B halves, the last one
 //                        normalizing into cb_out; Q popped after its last K chunk.
 //                        Supported (the factory keeps 1.0 otherwise): non-causal, no provided mask, no chunked
@@ -451,7 +452,7 @@ constexpr llk::DataFormat im_format  = LLK2_FORMAT_ARG("llk2_im_format");
 constexpr llk::DataFormat out_format = LLK2_FORMAT_ARG("llk2_out_format");
 } // namespace sdpa_cfg
 
-#include "tt_metal/tt-llk/llk2/kernels/sdpa_streaming.h"
+#include "tt_metal/tt-llk/llk2/kernels/sdpa_pipeline.h"
 
 namespace
 {
@@ -521,42 +522,28 @@ void kernel_main()
         partial_mask_addr = llk::read_address(mask_in) + partial_mask_tile_idx * llk::tile_bytes(unit_spec);
     }
 
-    const sdpa2::Buffers bufs {&q_in, &k_in, &v_in, &qk_im, &exp_max_diff, &recip_scratch, &out};
+    DataflowBuffer p_buf(get_named_compile_time_arg_val("llk2_cb_p"));
+    DataflowBuffer m_buf(get_named_compile_time_arg_val("llk2_cb_m"));
+    const sdpa3::Buffers bufs {&q_in, &k_in, &v_in, &qk_im, &p_buf, &m_buf, &exp_max_diff, &recip_scratch, &out, nullptr, partial_mask_addr};
+    const sdpa3::State halves[2] = {{&sum_A, &max_A, &out_im_A}, {&sum_B, &max_B, &out_im_B}};
+    auto chunk_at                = [&](const std::uint32_t j)
+    {
+        const bool last = j + 1 == k_num_chunks;
+        sdpa3::Chunk c {};
+        c.active    = last ? last_active : Sk;
+        c.first     = j == 0;
+        c.stamp     = partial_mask && last;
+        c.normalize = last;
+        c.keep_m    = !last;
+        c.signal    = false;
+        c.rd        = halves[j % 2];
+        c.wr        = halves[(j + 1) % 2];
+        return c;
+    };
     for (std::uint32_t q = 0; q < q_count; ++q)
     {
-        sdpa2::Half prev {&sum_A, &max_A, &out_im_A};
-        sdpa2::Half cur {&sum_B, &max_B, &out_im_B};
-        for (std::uint32_t k_chunk = 0; k_chunk < k_num_chunks; ++k_chunk)
-        {
-            const bool is_first = k_chunk == 0;
-            const bool is_last  = k_chunk == k_num_chunks - 1;
-            sdpa2::StepArgs a {};
-            a.first          = is_first;
-            a.normalize      = is_last;
-            a.out_dst        = cur.out;
-            a.sum_dst        = cur.sum;
-            a.max_mirror     = nullptr;
-            a.active         = is_last ? last_active : Sk;
-            a.stamp          = partial_mask && is_last;
-            a.mask_tile_addr = partial_mask_addr;
-            sdpa2::step(bufs, prev, cur, a, scaler, col_identity);
-            if (!is_first)
-            {
-                llk::pop_front<sdpa2::stat_spec>(*prev.max);
-                llk::pop_front<sdpa2::stat_spec>(*prev.sum);
-            }
-            if (is_last)
-            {
-                llk::pop_front<sdpa2::stat_spec>(*cur.max);
-            }
-            else
-            {
-                const sdpa2::Half t = prev;
-                prev                = cur;
-                cur                 = t;
-            }
-        }
-        llk::pop_front<sdpa2::q_spec>(q_in);
+        sdpa3::q_chunk(bufs, k_num_chunks, chunk_at, scaler, col_identity);
+        llk::pop_front<sdpa3::q_spec>(q_in);
     }
 }
 
