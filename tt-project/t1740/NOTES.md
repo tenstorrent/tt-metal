@@ -373,3 +373,38 @@ Next wake (exact):
 6. Box folder `/mnt/raid/smarton/fasth3-t1740` removed by the rule of message 5106 (`lnk/venv` and `model/*` are
    links into task 1659's folder: remove the links, never follow), then `ttp machines change close 9900`
    (before 03:18 PST 12-14).
+
+## Run 6974 (12-13, from 07:04 PST): the latent swap of message 5291
+
+State at 07:30 PST:
+- Updates taken: message 5291 (swap latents once, seed 44, 4 s; two decodes, no new denoise), the 07:15 PST
+  context from task 1757 (v1.3 gains on our tree, v1.2 holds, same decode path: read B1 on the 4 s device clip itself
+  first, note `ROWS swap first:`), order o749 (ex4 prompt on first+last rows: does not touch this task, nothing changed).
+- RATE note sent 07:06 PST: swap rows promised for 08:45 PST.
+- Authors' final rows in the device's form: /home/smarton/fasth3/data/t1740/swap/rows/ref-rows-n107-s44.npy
+  ((33264, 96) float32, x + (1 - t) * v of forward03.pt, t = 0.3333; sha256 4875fefe92127946; made by
+  /home/smarton/fasth3/data/t1740/swap/py/mkrows.py with python -I, weights_only). ref-x0-n107-s44.npy beside it is
+  the reference's start state (rows form) for the noise comparison.
+- Device job: swap/drive1740.py (drive1712.py + the swap: after the clip's own decode, the authors' rows through
+  pipeline._decode_video, and the clip's own rows once more as float for 7 frames), swap/job1740.sh (job1757.sh for
+  folder t1740, adapter v1.3 as served), swap/send1740.sh (stage, send), swap/go1740.sh (first free lane of
+  yyz2-c21u08 and yyz2-d30u08). Staged on both lanes under <lane>/t1740 (ledger entries 9942 and 9941, disk only,
+  undo rm -rf of that folder). Plan: lex4s-n107-f4-a-s44 alone (no warm-up clip), label t1740lx-served, budget 570 s.
+- Launched 07:27 PST: `ttp detach t1740-swap -- go1740.sh swap` (log and rc in state/runs/6974/; progress in
+  /home/smarton/fasth3/data/t1740/swap/jobs/swap.go; results come to /home/smarton/fasth3/data/t1740/swap/out/).
+  At launch yyz2-c21u08 was held by another project's task and yyz2-d30u08 by FastH3 task 1761.
+- xdec1740 (243-frame device rows through the authors' VAE on yyz2-c31u02) still running; xpost1740 writes
+  /home/smarton/fasth3/data/t1740/xdec/read/POST.rc when read.
+
+Next steps, in order:
+1. When swap/out/t1740lx-served/t1740lx-served-lex4s-n107-f4-a-s44.mp4 is here: B1 on it (dark96.py against the
+   start picture), note `ROWS swap first:`, number to sulphur in the same turn (thread of note f799d1ee13835c5d).
+2. CPU half: the clip's .rows.npy through the authors' VAE on yyz2-c31u02 (xdec/ scripts copied for folder xdec4s,
+   detached, under `ttp lock --cpu yyz2-c31u02`).
+3. B1 on the four clips with one encode (the yuv planes fetched from the lane, X264 line of xread1740.sh); note
+   `ROWS swap:` with one sentence naming the half; same rows to sulphur; compare the device's start noise with
+   ref-x0-n107-s44.npy and say how each side makes it.
+4. `ROWS swap next:` by branch (adapter fold read first if the 4 s device clip gains; the yuv420 comparison if the
+   decode half; the 243-frame statement with the cost of one authors'-code row if it holds).
+5. Final result.json (verdict per model, Console table, cells), clean both lane folders and close 9941, 9942; the
+   yyz2-c31u02 folder by the removal rule, then close 9900 (before 03:18 PST 12-14).
