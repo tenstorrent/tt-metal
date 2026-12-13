@@ -312,6 +312,11 @@ class MathOperation(Enum):
     # where the float mask is zero, calculate_int_mask zeroes Int32 data where the mask is 0.
     SfpuMaskPosinf = OpSpec("MASK_POSINF", MathOpType.SFPU_BINARY)
     SfpuGegluTanh = OpSpec("GEGLU_TANH", MathOpType.SFPU_BINARY)
+    # DeepSeek-V4 MoE gate: key = sqrt(softplus(x)) + bias, x = in0, bias = in1. The kernel writes
+    # the score over in0 and the key over in1, whatever the out index says.
+    SfpuMoeGateSqrtSoftplusAddBias = OpSpec(
+        "MOE_GATE_SQRT_SOFTPLUS_ADD_BIAS", MathOpType.SFPU_BINARY
+    )
     SfpuIntMask = OpSpec("INT_MASK", MathOpType.SFPU_BINARY)
     SfpuAtan2 = OpSpec("ATAN2", MathOpType.SFPU_BINARY)
     SfpuCopyDest = OpSpec("COPY_DEST", MathOpType.SFPU_BINARY)
@@ -362,6 +367,8 @@ class MathOperation(Enum):
     SfpuLerp = OpSpec("lerp", MathOpType.SFPU_TERNARY)
     SfpuMac = OpSpec("mac", MathOpType.SFPU_TERNARY)
     SfpuSnakeBeta = OpSpec("snake_beta", MathOpType.SFPU_TERNARY)
+    # lgamma_adjusted_tile: reflection step of ttnn.lgamma (SfpuType::lgamma, ternary arm).
+    SfpuLgammaAdjusted = OpSpec("lgamma", MathOpType.SFPU_TERNARY)
 
     # =============================================================================
     # SFPU FLOAT UNARY-WITH-SCALAR BINOPS
@@ -487,11 +494,31 @@ class L1Accumulation(Enum):
         return str(self.value)
 
 
+class PackL1AccDst(Enum):
+    """L1 tile each Dest tile of a block packs into (the C++ ``PackL1AccDst`` mirrors the Python enum).
+
+    PerTile packs every Dest tile into its own L1 tile. SameTile packs every Dest tile of a block
+    into the block's one L1 tile: the first pack overwrites it, the rest accumulate into it.
+    """
+
+    PerTile = "PerTile"
+    SameTile = "SameTile"
+
+
 class StochasticRounding(Enum):
     No = "StochRndType::None"
     Fpu = "StochRndType::Fpu"
     Pack = "StochRndType::Pack"
     All = "StochRndType::All"
+
+
+class PackReconfig(Enum):
+    """Packer state rewritten before every block of a pack loop; L1Acc also runs functionally (test_pack_l1_acc_reconfig)."""
+
+    No = "No"
+    DataFormat = "DataFormat"
+    L1Acc = "L1Acc"
+    Relu = "Relu"
 
 
 class PackerReluType(Enum):

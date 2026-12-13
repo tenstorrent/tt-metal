@@ -9,6 +9,7 @@
 #include "ttnn/cpp/ttnn/operations/pool/device/kernels/fixed_point_arithmetic.hpp"
 #include "ttnn/cpp/ttnn/operations/pool/device/kernels/pool_kernels_common.hpp"
 #include "experimental/kernel_args.h"
+#include "rotate_fill_stick.hpp"
 
 using namespace fixed_point_arithmetic;
 
@@ -28,7 +29,6 @@ void kernel_main() {
     constexpr uint32_t input_height = get_arg(args::input_height);
     constexpr uint32_t input_width = get_arg(args::input_width);
     constexpr uint32_t input_channels = get_arg(args::input_channels);
-    constexpr bool fill_is_zero = get_arg(args::fill_is_zero) != 0;
     constexpr uint32_t element_size = get_arg(args::element_size);
 
     const int32_t cos_angle_q16 = static_cast<int32_t>(cos_angle_bits);
@@ -44,32 +44,12 @@ void kernel_main() {
 
     DataflowBuffer input_dfb(dfb::in);
     DataflowBuffer scalar_dfb(dfb::scalar);
-    DataflowBuffer fill_dfb(dfb::fill);
+    const Scratchpad<uint32_t> fill(scratch::fill);
     Noc noc;
 
-    uint32_t fill_stick_addr = fill_dfb.get_write_ptr();
-    if constexpr (fill_is_zero) {
-        zero_out_page(noc, fill_dfb);
-    } else {
-        volatile tt_l1_ptr uint32_t* fill_ptr32 = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(fill_stick_addr);
-        if constexpr (element_size == 2) {
-            const uint32_t fill_value_packed = (fill_value_bits << 16) | fill_value_bits;
-            const uint32_t num_pairs = input_channels / 2;
-            for (uint32_t c = 0; c < num_pairs; c++) {
-                fill_ptr32[c] = fill_value_packed;
-            }
-            if (input_channels & 1) {
-                volatile tt_l1_ptr uint16_t* fill_ptr16 =
-                    reinterpret_cast<volatile tt_l1_ptr uint16_t*>(fill_stick_addr);
-                fill_ptr16[input_channels - 1] = static_cast<uint16_t>(fill_value_bits);
-            }
-        } else {
-            for (uint32_t c = 0; c < input_channels; c++) {
-                fill_ptr32[c] = fill_value_bits;
-            }
-        }
-    }
-    noc.async_read_barrier();
+    write_fill_stick<element_size>(fill, fill_value_bits, input_channels);
+    // Each page carries only the 4 corner sticks and 4 weights; the rest must be zero (Quasar reduces the whole page).
+    zero_out_input_and_scalar_dfbs(noc, input_dfb, scalar_dfb);
 
     uint32_t curr_batch = start_stick_id / hw_size;
     uint32_t spatial_pos_in_batch = start_stick_id % hw_size;
@@ -131,7 +111,7 @@ void kernel_main() {
             w1,
             input_height,
             input_dfb,
-            fill_stick_addr);
+            fill);
 
         scalar_dfb.reserve_back(1);
         const uint32_t l1_write_scalar_addr = scalar_dfb.get_write_ptr();

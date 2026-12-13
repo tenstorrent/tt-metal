@@ -7,7 +7,7 @@
     python tech_reports/CCLs/report.py
 
 A cell measured by several runs keeps its latest measurement. Per machine, that
-is arch, dtype and packet, this writes:
+is arch, machine tag if any, dtype and packet, this writes:
 
     results/SUMMARY_<machine>.md     one curve per (op, n): ring over line, DRAM over L1,
                                      under a kernel_time model per op
@@ -38,7 +38,9 @@ MEMORIES = ["dram", "l1"]
 
 # Mesh shape and cluster axis stay in cells.csv but out of the reports: readers
 # compare device counts.
-MACHINE = ["arch", "dtype", "packet"]
+MACHINE = ["arch", "machine", "dtype", "packet"]
+# How figure titles spell the tags run_bench.sh sets. Any other tag prints as is.
+TAG_NAMES = {"loudbox": "LoudBox", "galaxy": "Galaxy"}
 # A cell timed back to back (`calls` > 1) is kept apart from one timed a call at a time.
 CELL = MACHINE + ["topology", "memory", "op", "n", "target_bytes", "calls"]
 
@@ -53,6 +55,8 @@ def load():
     df = pd.concat([pd.read_csv(p) for p in paths], ignore_index=True)
     # Runs from before `calls` was recorded traced one call.
     df["calls"] = df.get("calls", pd.Series(1, index=df.index)).fillna(1).astype(int)
+    # Nor was the machine tag. Blank rather than NaN, which groupby would drop.
+    df["machine"] = df.get("machine", pd.Series("", index=df.index)).fillna("").astype(str)
     # Run names are timestamps, so sorting by them puts the latest measurement last.
     df = df.sort_values("run").drop_duplicates(CELL, keep="last")
     return add_metrics(fill_links(df))
@@ -104,7 +108,12 @@ def add_metrics(df):
 
 
 def stem(machine):
-    return "_".join(str(x) for x in machine)
+    return "_".join(str(x) for x in machine if x != "")
+
+
+def machine_name(machine):
+    arch, tag, *_ = machine
+    return " ".join(x for x in (arch.capitalize(), TAG_NAMES.get(tag, tag)) if x)
 
 
 # ---------------------------------------------------------------- markdown
@@ -141,6 +150,7 @@ def header(title, g):
             "",
             "```",
             f"arch          {r['arch']}  line rate {r['line_rate_gbps']} GB/s per link per direction",
+            *([f"machine       {r['machine']}"] if r["machine"] else []),
             f"dtype         {r['dtype']}  ({r['page_size']} B pages)",
             f"packet        {r['packet']} B",
             f"runs          {', '.join(sorted(g['run'].unique()))}",
@@ -364,7 +374,7 @@ def figure(panels, title, subtitle, dest):
 
 
 def subtitle(machine, n, g, memory=None):
-    arch, dtype, packet = machine
+    arch, tag, dtype, packet = machine
     count = links(g)
     parts = [f"{n} devices", f"{count} link{'' if count == '1' else 's'}/direction", dtype]
     if memory:
@@ -383,7 +393,7 @@ def bw_figures(machine, g, style):
                 panels.append((f"{topology} topology", groups))
         figure(
             panels,
-            f"CCL bus bandwidth - {machine[0].capitalize()}",
+            f"CCL bus bandwidth - {machine_name(machine)}",
             subtitle(machine, n, per_n, "DRAM"),
             IMAGE_DIR / f"bw_{stem(machine)}_n{n}.png",
         )
@@ -404,7 +414,7 @@ def memcfg_figures(machine, g):
             groups.append((f"{label(op)}, {memory.upper()}", color, marker, "-" if memory == "dram" else "--", gg))
         figure(
             [(f"{topology} topology", groups)],
-            f"CCL mem config - {machine[0].capitalize()}",
+            f"CCL mem config - {machine_name(machine)}",
             subtitle(machine, n, per_n),
             IMAGE_DIR / f"memcfg_{stem(machine)}_n{n}.png",
         )

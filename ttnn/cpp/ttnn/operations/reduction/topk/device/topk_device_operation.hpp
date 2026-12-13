@@ -11,9 +11,8 @@
 #include "ttnn/metal_v2_artifacts.hpp"
 #include "ttnn/command_list_params.hpp"
 
-#include <tt-metalium/workload/legacy/program_descriptors.hpp>
-
 #include <optional>
+#include <tuple>
 #include <variant>
 
 namespace ttnn::prim {
@@ -22,7 +21,10 @@ struct TopKDeviceOperation {
     using operation_attributes_t = TopkParams;
     using tensor_args_t = TopkInputs;
     using spec_return_value_t = std::tuple<tt::tt_metal::TensorSpec, tt::tt_metal::TensorSpec>;
-    using tensor_return_value_t = std::tuple<Tensor, Tensor>;
+    // Values, indices, then the multi-core factory's gathered values and gathered indices: L1 tensors sharded on
+    // its final core (see TopKMultiCoreProgramFactory::create_gather_tensors), absent for the single-core factory
+    // and the indices one in fused-key mode. ttnn::prim::topk returns the first two.
+    using tensor_return_value_t = std::tuple<Tensor, Tensor, std::optional<Tensor>, std::optional<Tensor>>;
 
     struct TopKSingleCoreProgramFactory {
         static ttnn::device_operation::ProgramArtifacts create_program_artifacts(
@@ -37,10 +39,14 @@ struct TopKDeviceOperation {
     };
 
     struct TopKMultiCoreProgramFactory {
-        static tt::tt_metal::ProgramDescriptor create_descriptor(
+        static ttnn::device_operation::ProgramArtifacts create_program_artifacts(
             const operation_attributes_t& operation_attributes,
             const tensor_args_t& tensor_args,
             tensor_return_value_t& tensor_return_value);
+        static std::tuple<std::optional<Tensor>, std::optional<Tensor>> create_gather_tensors(
+            const operation_attributes_t& operation_attributes,
+            const tensor_args_t& tensor_args,
+            const Tensor& index_tensor);
     };
 
     using program_factory_t = std::variant<TopKSingleCoreProgramFactory, TopKMultiCoreProgramFactory>;
@@ -66,5 +72,6 @@ std::tuple<ttnn::Tensor, ttnn::Tensor> topk(
     const tt::tt_metal::CoreRangeSet& sub_core_grids,
     const std::optional<Tensor>& indices_tensor = std::nullopt,
     const std::optional<std::tuple<Tensor, Tensor>>& preallocated_output_tensors = std::nullopt,
-    std::optional<uint32_t> output_k = std::nullopt);
+    std::optional<uint32_t> output_k = std::nullopt,
+    std::optional<uint32_t> prefetcher_signal_addr = std::nullopt);
 }  // namespace ttnn::prim

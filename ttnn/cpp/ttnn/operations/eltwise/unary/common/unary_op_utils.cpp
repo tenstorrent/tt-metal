@@ -554,6 +554,17 @@ std::pair<std::string, std::string> get_op_init_and_func_parameterized(
                 fmt::format("add_unary_tile({}, {});", idst, scalar(std::bit_cast<uint32_t>(param0)))};
 
         case UnaryOpType::MUL_UNARY_SFPU:
+            if (input_dtype == DataType::INT32) {
+                return {
+                    "mul_unary_int32_tile_init();",
+                    fmt::format("mul_unary_tile_int32({}, {});", idst, scalar(int32_scalar_word(param0_raw, op_type)))};
+            }
+            if (input_dtype == DataType::UINT32) {
+                return {
+                    "mul_unary_int32_tile_init();",
+                    fmt::format(
+                        "mul_unary_tile_uint32({}, {});", idst, scalar(uint32_scalar_word(op_type, param0_raw)))};
+            }
             return {
                 "binop_with_scalar_tile_init();",
                 fmt::format("mul_unary_tile({}, {});", idst, scalar(std::bit_cast<uint32_t>(param0)))};
@@ -889,7 +900,7 @@ std::pair<std::string, std::string> get_op_init_and_func_default(
     switch (op_type) {
         case UnaryOpType::BITWISE_NOT: return {"bitwise_not_tile_init();", fmt::format("bitwise_not_tile({});", idst)};
         case UnaryOpType::RECIP: return {"recip_tile_init();", fmt::format("recip_tile({});", idst)};
-        case UnaryOpType::GELU: return {"gelu_tile_init();", fmt::format("gelu_tile({});", idst)};
+        case UnaryOpType::GELU: return {"gelu_tile_init<0u>();", fmt::format("gelu_tile<0u>({});", idst)};
         case UnaryOpType::GELU_TANH: return {"gelu_tanh_tile_init();", fmt::format("gelu_tanh_tile({});", idst)};
         case UnaryOpType::LOG: return {"log_tile_init();", fmt::format("log_tile({});", idst)};
         case UnaryOpType::LOG1P: return {"log1p_tile_init();", fmt::format("log1p_tile({});", idst)};
@@ -944,7 +955,7 @@ std::pair<std::string, std::string> get_op_init_and_func_default(
         case UnaryOpType::I1: return {"i1_tile_init();", fmt::format("i1_tile({});", idst)};
         case UnaryOpType::EXP: return {"exp_tile_init();", fmt::format("exp_tile({});", idst)};
         case UnaryOpType::SIGMOID: return {"sigmoid_tile_init();", fmt::format("sigmoid_tile({});", idst)};
-        case UnaryOpType::ERF: return {"erf_tile_init();", fmt::format("erf_tile({0});", idst)};
+        case UnaryOpType::ERF: return {"erf_tile_init<0u>();", fmt::format("erf_tile<0u>({0});", idst)};
         case UnaryOpType::ERFC: return {"erfc_tile_init();", fmt::format("erfc_tile({});", idst)};
         case UnaryOpType::ERFINV: return {"erfinv_tile_init();", fmt::format("erfinv_tile({});", idst)};
         case UnaryOpType::LOG10:
@@ -1324,19 +1335,28 @@ template std::pair<std::string, std::string> get_op_init_and_func<std::uint32_t>
     std::optional<DataType> input_dtype,
     RuntimeScalars* runtime_scalars);
 
-// The target dtype of a TYPECAST or BITCAST is its second parameter, which may be float, int32_t or
-// uint32_t backed (EltwiseUnaryWithParam constructed with integers, also from Python); read the active
-// alternative. nullopt if the op has fewer than two parameters.
-std::optional<DataType> typecast_target_dtype(const EltwiseUnaryWithParam& op) {
+// The source dtype of a TYPECAST or BITCAST is its first parameter and the target dtype is its second.
+// They may be float, int32_t or uint32_t backed (EltwiseUnaryWithParam constructed with integers); read
+// the active alternative. nullopt if the op has too few parameters.
+static std::optional<DataType> typecast_dtype_param(const EltwiseUnaryWithParam& op, std::size_t param_index) {
     return std::visit(
-        [](auto params) -> std::optional<DataType> {
-            constexpr std::size_t kTargetDtypeParam = 1;
-            if (params.size() <= kTargetDtypeParam) {
+        [param_index](auto params) -> std::optional<DataType> {
+            if (params.size() <= param_index) {
                 return std::nullopt;
             }
-            return static_cast<DataType>(params[kTargetDtypeParam]);
+            return static_cast<DataType>(params[param_index]);
         },
         op.get_params());
+}
+
+std::optional<DataType> typecast_source_dtype(const EltwiseUnaryWithParam& op) {
+    constexpr std::size_t kSourceDtypeParam = 0;
+    return typecast_dtype_param(op, kSourceDtypeParam);
+}
+
+std::optional<DataType> typecast_target_dtype(const EltwiseUnaryWithParam& op) {
+    constexpr std::size_t kTargetDtypeParam = 1;
+    return typecast_dtype_param(op, kTargetDtypeParam);
 }
 
 std::optional<std::map<std::string, std::string>> get_bf16_kernel_defines(

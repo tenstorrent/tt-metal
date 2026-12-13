@@ -117,6 +117,7 @@ jobs:
       module_thresholds: ${{ fromJSON(needs.gate-policy.outputs.nightly_sol)[matrix.arch].module_thresholds }}
       measure_result: ${{ needs.llk-perf-tests.result }}
       fail_on_regression: false
+      promote_on_pass: ${{ matrix.arch == 'blackhole' }}
     secrets: inherit
 
   llk-perf-summary:
