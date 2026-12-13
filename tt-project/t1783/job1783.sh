@@ -12,7 +12,7 @@
 #   file (ref2va only; its sha256 and header are checked as job1760.sh:41-42 does).
 # A process whose done-<name> holds its plan is skipped; a process starts only with 150 s or more to the deadline;
 # after a stop no further process starts; after a failed process (6) none either.
-# Driver: in/t1783/drive1783.py. Tree: tree-264031bf5552. Build: build-a29b7b89691c. Caches: the lane's own cache/jit
+# Driver: in/t1783/drive1783.py. Tree: tree-3eac3ce13fc9. Build: build-a29b7b89691c. Caches: the lane's own cache/jit
 # (kernels) and cache/dit (weights). Output: <lane folder>/t1783/out/<label> (one folder for all its processes).
 # `build`: a missing transformer weight leaf is converted and written (resumable, several sends) instead of refused.
 # No reset, no chip write, no sudo. 570 s at most: a driver stops at the job's deadline (budget - 40 s), pytest-timeout
@@ -32,7 +32,7 @@ esac
 # the lane's build: yyz2-d30u08 has a29b7b89691c (the build of task 1712's records), yyz2-d35u02 7521c0d87053; the
 # two differ only in the dispatch kernel fix (tt_metal/impl/dispatch/kernels/cq_dispatch_subordinate.cpp)
 case $T in */fasth3-d30u08) K=a29b7b89691c ;; *) K=7521c0d87053 ;; esac
-B=$T/build-$K; W=$T/tree-264031bf5552; Q=$T/t1783; IN=$T/in/t1783; V=$T/models/v1
+B=$T/build-$K; W=$T/tree-3eac3ce13fc9; Q=$T/t1783; IN=$T/in/t1783; V=$T/models/v1
 # the card's ref2va file and its checked sha256, the two voice recordings at -18 LUFS (tt-project/t1760/job1760.sh:12-13, 82)
 CARD=$T/models/card/10Eros_Max_8stepTurbo_v1.0_ref2va_orthfix.safetensors
 CARDSHA=de05ba910c5c360f0d5a0f51c6130dcde3c48ba76a64ccf04e2f61446a8b9c3b

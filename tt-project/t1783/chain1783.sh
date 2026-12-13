@@ -64,7 +64,7 @@ fi
 # the job reads the staged copy on the box, by name: send only what was staged
 cmp -s "$PF" $D/stage/in/t1783/$PN || { echo "chain1783: $PF is not the file stage1783.sh staged ($D/stage/in/t1783/$PN): stage again"; exit 2; }
 k=0; n75=0; rc=7
-while [ $k -lt 4 ]; do
+while [ $k -lt ${T1783_SENDS:-4} ]; do  # T1783_SENDS=1: one device job, a plan the deadline cut is not sent again
   k=$((k + 1)); tag=t1783-$LABEL-$k-$(date +%H%M%S)
   timeout 40 $TTP occupancy $BOX --step test > $C/$tag.occ 2>&1; rc=$?; [ $rc = 1 ] && rc=75
   if [ $rc = 0 ]; then gate >> $C/$tag.occ 2>&1 || rc=75; fi

@@ -1,0 +1,10 @@
+# task 1783, job 5 (label sv5, tree 3eac3ce13fc9: the full forwards of the split also step the sound rows of a
+# request with a reference soundtrack, and the clip's sound is theirs). Two scenes with a speaking person: the man
+# scene of jobs 3 and 4 with the man's voice (va), and the woman scene (private/voice-ref/set-woman) with the woman's
+# voice (vb). Each recipe a warm-up, then seeds 44, 42, 43 on the man scene and on the woman scene. The driver also
+# writes <clip>-p1.wav, the first pass's sound of the same clip, decoded after the timed call.
+# served file: AF 2 small + 2 full
+served ref2va v1t manfl-10-f2r2-2p-va-s44-w,manfl-10-f2r2-2p-va-s44,manfl-10-f2r2-2p-va-s42,manfl-10-f2r2-2p-va-s43,womfl-10-f2r2-2p-vb-s44,womfl-10-f2r2-2p-vb-s42,womfl-10-f2r2-2p-vb-s43
+# card file: D1F 2 small + 2 full, then D2F 3 small + 2 full (the woman scene of D2F last: job 6b takes it if the
+# deadline drops it)
+card ref2va card manfl-10-f2r2-2p-va-s44-w,manfl-10-f2r2-2p-va-s44,manfl-10-f2r2-2p-va-s42,manfl-10-f2r2-2p-va-s43,womfl-10-f2r2-2p-vb-s44,womfl-10-f2r2-2p-vb-s42,womfl-10-f2r2-2p-vb-s43,manfl-10-f3r2-2p-va-s44-w,manfl-10-f3r2-2p-va-s44,manfl-10-f3r2-2p-va-s42,manfl-10-f3r2-2p-va-s43,womfl-10-f3r2-2p-vb-s44,womfl-10-f3r2-2p-vb-s42,womfl-10-f3r2-2p-vb-s43
