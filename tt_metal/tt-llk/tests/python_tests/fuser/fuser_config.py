@@ -13,7 +13,12 @@ import pandas as pd
 import pytest
 from filelock import FileLock
 from helpers.chip_architecture import ChipArchitecture
-from helpers.llk_params import PERF_RUN_TYPES_QUASAR, DestAccumulation, PerfRunType
+from helpers.llk_params import (
+    PERF_RUN_TYPES_QUASAR,
+    PERF_RUN_TYPES_QUASAR_4_TRISC,
+    DestAccumulation,
+    PerfRunType,
+)
 from helpers.logger import logger
 from helpers.perf.core import PerfReport
 from helpers.perf.schema import LOOP_FACTOR_COLUMN, MARKER, TEST_NAME_COLUMN
@@ -50,6 +55,7 @@ class GlobalConfig:
         return self.perf_run_type in (
             PerfRunType.PACK_ISOLATE,
             PerfRunType.MATH_ISOLATE,
+            PerfRunType.SFPU_ISOLATE,
         )
 
     @property
@@ -61,11 +67,22 @@ class GlobalConfig:
         return self.uses_unpack_to_dest_sync and not self.skip_sync
 
     @property
+    def sfpu_on_trisc3(self) -> bool:
+        return self.architecture == ChipArchitecture.QUASAR
+
+    @property
     def skip_math_init(self) -> bool:
         return self.perf_run_type in (
             PerfRunType.UNPACK_ISOLATE,
             PerfRunType.PACK_ISOLATE,
+            PerfRunType.SFPU_ISOLATE,
         )
+
+    @property
+    def skip_sfpu(self) -> bool:
+        if self.sfpu_on_trisc3:
+            return self.skip_sync and self.perf_run_type != PerfRunType.SFPU_ISOLATE
+        return self.skip_math_init
 
     @property
     def skip_sync(self) -> bool:
@@ -73,6 +90,7 @@ class GlobalConfig:
             PerfRunType.MATH_ISOLATE,
             PerfRunType.UNPACK_ISOLATE,
             PerfRunType.PACK_ISOLATE,
+            PerfRunType.SFPU_ISOLATE,
         )
 
 
@@ -110,8 +128,13 @@ class FuserConfig(TestConfig):
     )
 
     def _variant_hash_inputs(self):
+        from .kernel_generator import format_state
+
         # The perf kernel compiles the loop count in.
-        return [f"loop_factor={self.global_config.loop_factor}"]
+        inputs = [f"loop_factor={self.global_config.loop_factor}"]
+        # The generated sources depend on the formatter, so a warm artifacts dir must not reuse the other state's variant.
+        inputs.append(format_state())
+        return inputs
 
     def generate_and_build_test(self):
         from .kernel_generator import FusedKernelGenerator
@@ -148,6 +171,12 @@ class FuserConfig(TestConfig):
             repr((self._path_free(options), expanded_source)).encode()
         ).hexdigest()
         cache_dir = self.ARTEFACTS_DIR / "fused-kernels" / key
+        # __FILE__ (profiler zone ids) and DWARF must not carry the build root or the key, which hashes host paths.
+        file_maps = [
+            f"-ffile-prefix-map={root}/=fused-kernels/"
+            for root in sorted({str(cache_dir), str(cache_dir.resolve())})
+        ]
+        source_at = options.index("-x")
         cache_dir.mkdir(parents=True, exist_ok=True)
         cached_elf = cache_dir / "kernel.elf"
         done = cache_dir / ".build_complete"
@@ -161,7 +190,8 @@ class FuserConfig(TestConfig):
                 )
                 super()._compile_kernel_part(
                     name,
-                    [*options, "-o", str(cached_elf)],
+                    [*options[:source_at], *file_maps, *options[source_at:]]
+                    + ["-o", str(cached_elf)],
                     cached_source,
                 )
                 done.touch()
@@ -217,7 +247,12 @@ class FuserConfig(TestConfig):
         case_key = sha256(test_name.encode()).hexdigest()
         parts_dir = self.PERF_DATA_DIR / "fuser" / session_id / case_key
         parts_dir.mkdir(parents=True, exist_ok=True)
-        parts = [parts_dir / f"{mode.name}.csv" for mode in PERF_RUN_TYPES_QUASAR[0]]
+        run_types = (
+            PERF_RUN_TYPES_QUASAR_4_TRISC
+            if self.global_config.sfpu_on_trisc3
+            else PERF_RUN_TYPES_QUASAR
+        )
+        parts = [parts_dir / f"{mode.name}.csv" for mode in run_types[0]]
         report_lock = FileLock(parts_dir / "report.lock")
 
         with report_lock:

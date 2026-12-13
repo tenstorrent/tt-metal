@@ -54,7 +54,7 @@ Quasar. Override it only when the behavior under test is the boot mode.
 |---|---|
 | Invalid Cartesian combinations | Prefer dependent callables or a shared generator that never emits them. If runtime validation is necessary, skip/reject the same combination in functional and perf. |
 | Composite/tuple axis | `compare_test_and_perf.py` can flatten it under type-derived or nested names. Prefer `flat_axes` or explicit axes; do not patch the comparer to hide a mismatch. |
-| `runtime(...)` axis | It can intentionally cover runtime indexing without creating a distinct MOP. Document a functional-only runtime axis rather than multiplying perf blindly. |
+| `runtime(...)` axis | It can intentionally cover runtime indexing without creating a distinct MOP. Document a functional-only runtime axis rather than multiplying perf blindly. Only wrap values the kernel reads at run time: variants that differ only in `runtime()` axes share one compiled ELF. |
 | Body-fixed value | The comparer cannot see it. If it affects measured behavior, promote it to a single-value axis/recorded parameter and pass it through both modes. |
 | Template/runtime field | Emit it in both modes. Keep dataclass field order, serialization order, generated struct order, and C++ reads aligned. Runtime fields change the L1 struct layout. |
 | Format inference | Effective Dest accumulation and unpack-to-Dest can differ from the requested enum. Use shared inference/constraint helpers and test the effective path, not just the axis label. |

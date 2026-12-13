@@ -12,6 +12,7 @@ from helpers.golden_generators import (
     BroadcastGolden,
     get_golden_generator,
     quantize_input_to_unpack_format,
+    truncate_to_tf32,
 )
 from helpers.llk_params import (
     BlocksCalculationAlgorithm,
@@ -155,6 +156,22 @@ def get_valid_exact_col_bcast(formats, dest_acc, broadcast_type):
     return [False]
 
 
+def get_valid_unpack_to_dest_bcast(formats, dest_acc, broadcast_type):
+    """32-bit inputs at dest_acc=Yes unpack straight to Dest. A Float32 broadcast can also take
+    the SrcB route, as Tf32 into 19-bit SrcB, then B2D into the 32-bit Dest. Int32 and UInt32
+    cannot pass through SrcB, the NONE datacopy keeps its SrcA route, and the WH row route is
+    the MOVB2D known issue in _is_wh_row_dest_acc."""
+    default = unpacks_to_dest(formats.input_format, dest_acc)
+    if (
+        default
+        and formats.input_format == DataFormat.Float32
+        and broadcast_type != BroadcastType.None_
+        and not _is_wh_row_dest_acc(dest_acc, broadcast_type)
+    ):
+        return [True, False]
+    return [default]
+
+
 def _inject_nan_and_negative_zero_into_column(
     src, tile_cnt, num_faces_r_dim, num_faces_c_dim, face_r_dim
 ):
@@ -206,6 +223,7 @@ def _run_unpack_bcast_test(
     acc_to_dest=None,
     seed_broadcast_type=None,
     exact_col_bcast: bool = False,
+    unpack_to_dest=None,
 ):
     """Unary broadcast of A, or with acc_to_dest set, a plain seed_broadcast_type pass of A followed by an
     acc_to_dest broadcast_type pass of B (sources/unpack_A_bcast_acc_to_dest_test.cpp).
@@ -215,6 +233,8 @@ def _run_unpack_bcast_test(
 
     if run_types is None:
         run_types = [PerfRunType.L1_TO_L1]
+    if unpack_to_dest is None:
+        unpack_to_dest = unpacks_to_dest(formats.input_format, dest_acc)
 
     # --- Tile geometry ---------------------------------------------------
     # get_tile_params returns (face_r_dim, num_faces_r_dim, num_faces_c_dim).
@@ -297,7 +317,7 @@ def _run_unpack_bcast_test(
             use_dense_tile_dimensions=True,
         ),
         "dest_acc": dest_acc,
-        "unpack_to_dest": unpacks_to_dest(formats.input_format, dest_acc),
+        "unpack_to_dest": unpack_to_dest,
     }
 
     configuration = create_test_or_perf_config(
@@ -323,6 +343,9 @@ def _run_unpack_bcast_test(
             tile_cnt=tile_cnt_A,
             face_r_dim=face_r_dim,
         )
+
+    if formats.input_format == DataFormat.Float32 and not unpack_to_dest:
+        src_A = truncate_to_tf32(src_A)
 
     if acc_to_dest is not None:
         golden_tensor = broadcast_golden(broadcast_type, src_B)
@@ -384,6 +407,7 @@ def _run_unpack_bcast_test(
     broadcast_type=get_valid_broadcast_types,
     input_dimensions=get_input_dimensions_bcast,
     exact_col_bcast=get_valid_exact_col_bcast,
+    unpack_to_dest=get_valid_unpack_to_dest_bcast,
 )
 def test_unpack_bcast(
     formats,
@@ -392,6 +416,7 @@ def test_unpack_bcast(
     broadcast_type,
     input_dimensions,
     exact_col_bcast,
+    unpack_to_dest,
 ):
     _run_unpack_bcast_test(
         formats,
@@ -400,6 +425,7 @@ def test_unpack_bcast(
         broadcast_type,
         input_dimensions,
         exact_col_bcast=exact_col_bcast,
+        unpack_to_dest=unpack_to_dest,
     )
 
 
