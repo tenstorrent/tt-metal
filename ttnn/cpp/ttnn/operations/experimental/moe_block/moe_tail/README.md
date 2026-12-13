@@ -24,20 +24,28 @@ weight folded in, laid out for the engine).
 One device operation (`ttnn::prim::moe_block_tail`), two program factories; one program for the whole mesh.
 
 **All-to-all** (`TailAllToAllFactory`, `device/kernels/all_to_all/`):
-- worker cores (each `worker_columns` <= 8 tile columns of `H`): `worker_input_reader` reads the rows and the shared
-  expert, `worker_tilize_add_compute` tilizes (`compute_kernel_lib::tilize`) and adds, `worker_output_writer` writes
-  the local block to the output and leaves remote blocks in worker L1 or writes them to DRAM staging.
+- Worker cores handle up to eight tile columns of `H` each. `worker_input_reader` reads the combined rows.
+  The reader or writer fetches the shared expert when present. `worker_tilize_add_compute` tilizes and adds.
+  `worker_output_writer` writes the local block to the output and leaves remote blocks in L1 or DRAM staging.
 - port cores (one per direction and fabric link, next to the link's Ethernet core): `port_staging_reader` reads the
   completed row from worker L1 or DRAM. `port_fabric_sender` sends it over the fabric (2D multi-hop) into
   the destination chip's output, with an arrival count the destination waits for.
 
 For dense GLM-5.3 on a TP4 ring with two links per direction, each worker keeps eight tile
-columns across at most 20 local tile rows (320 KiB). Ports read the packed tiles directly from
-those slots. A ready word per row lets the workers advance across block boundaries without
-overwriting unread data. Each port sends eight three-tile packets per destination per row, striped
-over eight DRAM banks. Its 16 packet slots repeat the same one or two destinations on every lap.
-The sender reuses those routes and waits for all arrivals once at the end of the call.
-Metadata, larger working sets and other geometries use the DRAM path.
+columns across at most 20 local tile rows (320 KiB). The reader fetches the combined rows on
+NoC 1 while the writer prefetches the shared expert on NoC 0. On a 12×10 grid, two workers per
+column sit below the ports, staggered across eight rows. The default placement still applies
+if the grid is smaller or a port overlaps those workers.
+
+Each destination has its own counter in each row's 16-byte ready slot. A port can pull a
+destination's tiles from L1 when its six workers finish. The two-hop destination goes first.
+Each link sends eight three-tile packets per destination per row, striped over four DRAM banks.
+The reader alternates two NoC transaction IDs. It publishes the first packet immediately
+and then reads the next packet while the previous one lands. The second destination starts
+one bank later in the link's bank order. The sender initializes the 16 packet routes during
+the ready handshake, releases slots after eight packets and overlaps
+connection teardown with the last arrivals. Calls with padding metadata, no shared expert,
+larger working sets or other packet layouts use the DRAM path.
 
 **Latent engine** (`TailEngineFactory`, `device/kernels/latent_engine/`):
 - Pairs of workers each project one K half. The gather ports send latent rows into L1.
