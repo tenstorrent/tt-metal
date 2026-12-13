@@ -85,6 +85,14 @@ inline constexpr bool u_split = true;
 // Normalization a group at a time, its multiply one pass late: 1 / rowsum of the group's two rows in one go right after
 // its U, and out = U x (1 / rowsum) in the next pass, after its P || S blocks, when both are long in L1 (the factory's
 // llk2_cb_inv, two tiles). The default; LLK2_SDPA_NO_NORM_GROUP (experiment): row by row, at once.
+// u_split: alpha(next) at the end of the pass, after U(cur)'s last row, instead of right after m(next): the unpacker
+// then never waits for m(next) to come back through the packer (the L and U rows in between cover it), and alpha's
+// exp on pack runs beside the next pass's first blocks (option LLK2_SDPA_ALPHA_LATE).
+#if defined(LLK2_SDPA_ALPHA_LATE)
+inline constexpr bool alpha_late = true;
+#else
+inline constexpr bool alpha_late = false;
+#endif
 #if defined(LLK2_SDPA_NO_NORM_GROUP)
 inline constexpr bool norm_group = false;
 #else
@@ -584,7 +592,7 @@ inline void q_chunk(
                 if (has_next)
                 {
                     group_max(b, nc, scaler);
-                    if (!nc.first)
+                    if (!alpha_late && !nc.first)
                     {
                         group_alpha(b, nc);
                     }
@@ -603,6 +611,10 @@ inline void q_chunk(
                     u_row(b, cc, v, alpha, r);
                 }
                 llk::release(alpha);
+                if (alpha_late && has_next && !nc.first)
+                {
+                    group_alpha(b, nc); // m(next) long in L1 by now: unpack does not wait on its pack
+                }
             }
             else
             {
