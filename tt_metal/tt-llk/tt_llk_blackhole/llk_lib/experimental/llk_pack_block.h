@@ -37,6 +37,8 @@ using namespace ckernel::packer;
  * tile lives in the MOP template (last_inner / last_outer) so it can
  * carry the Last=1 bit on the final tile.
  *
+ * BFP output runs the MOP once per tile instead (see _llk_pack_block_contiguous_).
+ *
  * Precondition: _llk_pack_init_ or _llk_pack_configure_addrmod_ +
  * set_packer_strides must have been called to establish the normal
  * pack ADDR_MOD_0/1/2 and strides. This function only replaces the MOP.
@@ -182,23 +184,43 @@ inline void _llk_pack_block_contiguous_mop_config_(const std::uint32_t face_r_di
 }
 
 // Execute the block-contiguous pack.
+// bfp_output: the pack output format is BFP (IS_BFP_FORMAT)
 // tile_index: starting tile in DEST (sets W counter)
 // address: L1 destination address for the contiguous output block
 // num_tiles: number of tiles to pack (1-8, runtime parameter)
-template <DstSync Dst, bool is_fp32_dest_acc_en>
-inline void _llk_pack_block_contiguous_(const std::uint32_t tile_index, const std::uint32_t address, const std::uint32_t num_tiles)
+// tile_size: L1 size of one output tile in 16 B units, the stride between BFP tiles
+template <DstSync Dst, bool is_fp32_dest_acc_en, bool bfp_output>
+inline void _llk_pack_block_contiguous_(
+    const std::uint32_t tile_index, const std::uint32_t address, const std::uint32_t num_tiles, [[maybe_unused]] const std::uint32_t tile_size)
 {
     set_dst_write_addr(tile_index);
 
     TTI_SETADCZW(p_setadc::PAC, 0, 0, 0, 0, 0b0001); // Z = 0
 
-    program_packer_destination(address);
-
-    // Patch outer loop count to num_tiles before running the MOP.
     volatile std::uint32_t* mop_cfg = reinterpret_cast<volatile std::uint32_t*>(TENSIX_MOP_CFG_BASE);
-    ckernel::mop_sync();
-    mop_cfg[0] = num_tiles;
-    TTI_MOP(1, 0, 0);
+    if constexpr (bfp_output)
+    {
+        // The exponent section holds one tile, so each BFP tile must end with Last=1 and get its own
+        // L1 destination; packed as one block, tile 1's exponents overwrite tile 0's mantissas (#69565).
+        // A one-iteration MOP ends with last_outer (Last=1); its end ops advance W and reset Z.
+        LLK_ASSERT(num_tiles == 1 || tile_size != 0, "BFP block pack needs the per-tile L1 size");
+        ckernel::mop_sync();
+        mop_cfg[0] = 1;
+        for (std::uint32_t tile = 0; tile < num_tiles; ++tile)
+        {
+            program_packer_destination(address + tile * tile_size);
+            TTI_MOP(1, 0, 0);
+        }
+    }
+    else
+    {
+        program_packer_destination(address);
+
+        // Patch outer loop count to num_tiles before running the MOP.
+        ckernel::mop_sync();
+        mop_cfg[0] = num_tiles;
+        TTI_MOP(1, 0, 0);
+    }
 
     TTI_SETADCZW(p_setadc::PAC, 0, 0, 0, 0, 0b0101); // reset Z/W
 }

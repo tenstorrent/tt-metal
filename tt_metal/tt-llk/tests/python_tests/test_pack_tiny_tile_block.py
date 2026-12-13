@@ -17,7 +17,6 @@ Float32 unpacks straight to DEST, so the block reaches the packer at full
 32-bit precision and the result must match the golden bit for bit.
 """
 
-import pytest
 from conftest import skip_for_wormhole
 from helpers.constraints import get_valid_dest_accumulation_modes
 from helpers.data_format_inference import unpacks_to_dest
@@ -27,33 +26,19 @@ from helpers.pack_tiny_tile import TILE_DIMS, run_pack_tiny_tile
 from helpers.param_config import input_output_formats, parametrize
 from helpers.utils import fp32_bits_as_int32, passed_test, result_tensor
 
+BFP_FORMATS = (DataFormat.Bfp8_b, DataFormat.Bfp4_b)
+
 
 def _tile_dims_for_format(formats):
-    """Bfp8_b needs 16 exponents per face, so its faces must have at least 16 rows."""
-    if formats.output_format == DataFormat.Bfp8_b:
+    """A BFP face needs 16 exponents, so its faces must have at least 16 rows."""
+    if formats.output_format in BFP_FORMATS:
         return [dims for dims in TILE_DIMS if dims[0] >= 16]
     return TILE_DIMS
 
 
-# TODO: drop the xfail and the perf narrowing once tt-metal #69565 is fixed.
-BFP8_BLOCK_MOP_REASON = (
-    "_llk_pack_block_contiguous_ packs a multi-tile Bfp8_b block wrong on Blackhole "
-    "(its MOP sets Last only on the final tile); tracked in tt-metal #69565"
-)
-
-
-def block_mop_packs_wrong(formats, num_tiles, pack_block_method):
-    """True for the variants that hit the Bfp8_b block-MOP bug (BFP8_BLOCK_MOP_REASON)."""
-    return (
-        pack_block_method == PackBlockMethod.BlockContiguous
-        and formats.output_format == DataFormat.Bfp8_b
-        and num_tiles > 1
-    )
-
-
 PACK_TINY_TILE_BLOCK_SWEEP = dict(
     formats=input_output_formats(
-        [DataFormat.Float16_b, DataFormat.Bfp8_b, DataFormat.Float32], same=True
+        [DataFormat.Float16_b, *BFP_FORMATS, DataFormat.Float32], same=True
     ),
     dest_acc=get_valid_dest_accumulation_modes,
     tile_dims=_tile_dims_for_format,
@@ -70,18 +55,12 @@ def test_pack_tiny_tile_block(
     tile_dims,
     num_tiles,
     pack_block_method,
-    request,
     *,
     is_perf=False,
     perf_report=None,
     run_types=None,
     loop_factor=1,
 ):
-    if not is_perf and block_mop_packs_wrong(formats, num_tiles, pack_block_method):
-        request.node.add_marker(
-            pytest.mark.xfail(reason=BFP8_BLOCK_MOP_REASON, strict=True)
-        )
-
     unpack_to_dest = unpacks_to_dest(formats.input_format, dest_acc)
     outcome, golden_tensor = run_pack_tiny_tile(
         tile_dims,

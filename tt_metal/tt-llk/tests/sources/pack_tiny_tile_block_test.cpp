@@ -228,12 +228,14 @@ void run_kernel(RUNTIME_PARAMETERS params)
 #endif
 #include "params.h"
 
-inline void pack_block(const Operand& buffer_Res, std::uint32_t block, std::uint32_t num_tiles_in_block)
+template <bool bfp_output>
+inline void pack_block(const Operand& buffer_Res, std::uint32_t block, std::uint32_t num_tiles_in_block, [[maybe_unused]] std::uint32_t tile_size)
 {
 #ifdef ARCH_BLACKHOLE
     if constexpr (PACK_BLOCK_METHOD == PackBlockMethod::BlockContiguous)
     {
-        _llk_pack_block_contiguous_<DstSync::SyncHalf, is_fp32_dest_acc_en>(0, L1_ADDRESS(buffer_Res[block * num_tiles_in_block]), num_tiles_in_block);
+        _llk_pack_block_contiguous_<DstSync::SyncHalf, is_fp32_dest_acc_en, bfp_output>(
+            0, L1_ADDRESS(buffer_Res[block * num_tiles_in_block]), num_tiles_in_block, tile_size);
         return;
     }
 #endif
@@ -241,6 +243,33 @@ inline void pack_block(const Operand& buffer_Res, std::uint32_t block, std::uint
     {
         const std::uint32_t res_idx = block * num_tiles_in_block + tile;
         _llk_pack_<DstSync::SyncHalf, is_fp32_dest_acc_en, ckernel::PackMode::Default>(tile, L1_ADDRESS(buffer_Res[res_idx]));
+    }
+}
+
+template <bool bfp_output>
+inline void pack_blocks(
+    const Operand& buffer_Res, std::uint32_t loop_factor, std::uint32_t num_blocks, std::uint32_t num_tiles_in_block, std::uint32_t tile_size)
+{
+    if constexpr (PERF_RUN_TYPE == PerfRunType::UNPACK_ISOLATE || PERF_RUN_TYPE == PerfRunType::MATH_ISOLATE)
+    {
+    }
+    else
+    {
+        for (std::uint32_t loop = 0; loop < loop_factor; ++loop)
+        {
+            for (std::uint32_t block = 0; block < num_blocks; ++block)
+            {
+                if constexpr (PERF_RUN_TYPE == PerfRunType::L1_TO_L1)
+                {
+                    _llk_packer_wait_for_math_done_();
+                }
+                pack_block<bfp_output>(buffer_Res, block, num_tiles_in_block, tile_size);
+                if constexpr (PERF_RUN_TYPE == PerfRunType::L1_TO_L1)
+                {
+                    _llk_pack_dest_section_done_<DstSync::SyncHalf, is_fp32_dest_acc_en>();
+                }
+            }
+        }
     }
 }
 
@@ -287,29 +316,18 @@ void run_kernel(RUNTIME_PARAMETERS params)
 #endif
         PROFILER_SYNC();
     }
+    // Resolved outside the timed zone, as metal resolves the output format at compile time.
+    const std::uint32_t res_tile_size = L1_ADDRESS(buffer_Res[1]) - L1_ADDRESS(buffer_Res[0]);
+    if (IS_BFP_FORMAT(formats.pack_dst))
     {
         START_PERF_MEASURE("TILE_LOOP")
-        if constexpr (PERF_RUN_TYPE == PerfRunType::UNPACK_ISOLATE || PERF_RUN_TYPE == PerfRunType::MATH_ISOLATE)
-        {
-        }
-        else
-        {
-            for (std::uint32_t loop = 0; loop < loop_factor; ++loop)
-            {
-                for (std::uint32_t block = 0; block < num_blocks; ++block)
-                {
-                    if constexpr (PERF_RUN_TYPE == PerfRunType::L1_TO_L1)
-                    {
-                        _llk_packer_wait_for_math_done_();
-                    }
-                    pack_block(buffer_Res, block, num_tiles_in_block);
-                    if constexpr (PERF_RUN_TYPE == PerfRunType::L1_TO_L1)
-                    {
-                        _llk_pack_dest_section_done_<DstSync::SyncHalf, is_fp32_dest_acc_en>();
-                    }
-                }
-            }
-        }
+        pack_blocks<true>(buffer_Res, loop_factor, num_blocks, num_tiles_in_block, res_tile_size);
+        PROFILER_SYNC();
+    }
+    else
+    {
+        START_PERF_MEASURE("TILE_LOOP")
+        pack_blocks<false>(buffer_Res, loop_factor, num_blocks, num_tiles_in_block, res_tile_size);
         PROFILER_SYNC();
     }
 }

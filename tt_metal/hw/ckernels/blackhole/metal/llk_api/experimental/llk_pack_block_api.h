@@ -49,10 +49,22 @@ inline void llk_pack_block_contiguous(std::uint32_t tile_index, std::uint32_t ou
     std::uint8_t output_id = get_output_id(output);
     std::uint32_t pack_tile_addr =
         get_local_cb_interface(output_id).fifo_wr_ptr + get_local_cb_interface(output_id).fifo_wr_tile_ptr - 1;
+    const std::uint32_t page_size =
+        get_local_cb_interface(output_id).fifo_page_size;
 
     // Advance the CB write pointer by num_tiles pages (so subsequent
     // pack calls or cb_push_back see the correct position).
-    get_local_cb_interface(output_id).fifo_wr_tile_ptr += get_local_cb_interface(output_id).fifo_page_size * num_tiles;
+    get_local_cb_interface(output_id).fifo_wr_tile_ptr += page_size * num_tiles;
 
-    _llk_pack_block_contiguous_<DST_SYNC_MODE, is_fp32_dest_acc_en>(tile_index, pack_tile_addr, num_tiles);
+    // pack_dst_format is a compile-time table, so this branch folds away for a
+    // constant output CB.
+    if (IS_BFP_FORMAT(get_output_dst_format(output_id))) {
+      _llk_pack_block_contiguous_<DST_SYNC_MODE, is_fp32_dest_acc_en,
+                                  true /* bfp_output */>(
+          tile_index, pack_tile_addr, num_tiles, page_size);
+    } else {
+      _llk_pack_block_contiguous_<DST_SYNC_MODE, is_fp32_dest_acc_en,
+                                  false /* bfp_output */>(
+          tile_index, pack_tile_addr, num_tiles, page_size);
+    }
 }
