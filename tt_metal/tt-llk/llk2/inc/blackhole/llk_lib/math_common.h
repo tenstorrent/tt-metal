@@ -21,7 +21,9 @@ template <bool DestFp32, bool IntMath = false>
 inline __attribute__((always_inline)) void math_configure_common()
 {
     // No math or SFPU instruction may still read the config being changed.
+#if !defined(LLK2_ABL_MS) // timing ablation: no math / SFPU idle wait before a math configure
     hal::sync::wait::stall<hal::sync::StallTarget::Config, hal::sync::StallCondition::MathIdle | hal::sync::StallCondition::SfpuIdle>();
+#endif
 
     platform::set_math_addr_mod(ckernel::ADDR_MOD_7, 0, 0, 0);
     platform::set_math_addr_mod(ckernel::ADDR_MOD_6, 0, 0, 2);

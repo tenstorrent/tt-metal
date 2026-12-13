@@ -337,8 +337,10 @@ inline void pack_configure()
     static_assert(P.num_faces == 1 || P.num_faces == 2 || P.num_faces == 4, "pack: 1, 2 or 4 faces");
 
     // Nothing of an earlier pack may still read the config being changed.
+#if !defined(LLK2_ABL_PK) // timing ablation (wrong results possible): no drain before a pack configure
     hal::sync::wait::stall<hal::sync::StallTarget::Pack, hal::sync::StallCondition::PackerIdle>();
     hal::sync::wait::thread_idle();
+#endif
 
     // Source strides: row, face, tile.
     constexpr std::uint32_t x = platform::datum_step_bytes(P.in_format);

@@ -243,9 +243,11 @@ inline void unpack_configure()
     static_assert(A.face_r_dim == 16, "unpack: partial faces are not ported");
 
     // No context may be in flight while the config changes (the MMIO stores below race the unpackers otherwise).
+#if !defined(LLK2_ABL_UD) // timing ablation (wrong results): no unpack drain before a configure
     while (hal::sync::semaphore::read<sem::unpack_sync>() > 0)
     {
     }
+#endif
 
     // Address counters: X/Y of both channels, then Z/W.
     platform::issue<TT_OP_SETADCXY(0b011, 0, 0, 0, 0, 0b1011)>();
