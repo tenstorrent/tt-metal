@@ -206,7 +206,7 @@ void InterDomainSession::connect(tt::tt_metal::distributed::MeshDevice& mesh, co
         for (const auto& c : cables) {
             log_info(
                 tt::LogTest,
-                "XD cable: d0 chip {} asic {} chan {} plane {} | d1 chip {} asic {} chan {} plane {}",
+                "XD cable: d0 chip {} asic {} chan {} plane {} | d1 chip {} asic {} chan {} plane {} | mesh {} {}",
                 c.mine.chip,
                 c.mine.asic,
                 c.mine.chan,
@@ -214,7 +214,9 @@ void InterDomainSession::connect(tt::tt_metal::distributed::MeshDevice& mesh, co
                 c.peer.chip,
                 c.peer.asic,
                 c.peer.chan,
-                c.peer.plane);
+                c.peer.plane,
+                c.mine.mesh,
+                c.peer.mesh);
         }
     }
 
@@ -244,12 +246,24 @@ void InterDomainSession::connect(tt::tt_metal::distributed::MeshDevice& mesh, co
                 chosen.push_back(c);
             }
         }
+        // exp 24: in a domain of several meshes each rank has only its own mesh's cables, so a selection by ASIC is
+        // checked against the domain-0 ends of every rank's ports (all), and each rank keeps its own matches.
+        std::set<std::pair<uint64_t, uint32_t>> exist;
+        for (const auto& q : all) {
+            if (q.domain == 0 && want.by_asic.contains({q.asic, q.plane})) {
+                exist.insert({q.asic, q.plane});
+            }
+        }
+        size_t named_here = 0;
+        for (const auto& c : chosen) {
+            named_here += want.by_chip.contains({c.d0_chip, c.d0_plane}) ? 1 : 0;
+        }
         TT_FATAL(
-            chosen.size() == want.size(),
+            exist.size() + named_here == want.size(),
             "cable selection '{}' names {} cables, {} exist",
             selection,
             want.size(),
-            chosen.size());
+            exist.size() + named_here);
     }
 
     for (const auto& c : chosen) {
