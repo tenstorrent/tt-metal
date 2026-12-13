@@ -1,5 +1,25 @@
 # Task 1709 notes
 
+## STATE 21:58 PST 12-12 (hand-off of run 6801): nothing moved to yyz2-c21u08; the section below still holds
+
+- The 21:47 PST update (switch tests to yyz2-c21u08, the memory row to whichever box gives a turn first) was read
+  and answered by `ttp note "update: ..."`. Not done, because it cannot be:
+  - Both device switch tests of a23a4f6660ac render ErosMax (`_erosmax_pipeline`; skipped unless
+    `MINIMAX_H3_SWITCH_FILES` names the two comfy_pruned files). `v1t.safetensors` (40222982712 bytes) and
+    `v1tm025.safetensors` (40222982784 bytes) and their two resident cache leaves are on blx04 only
+    (`/home/sulphur/models/v1`, `$Q/dit_cache_sw`). The lane folder `/mnt/raid/smarton/fasth3-c21u08` has base H3,
+    Flash, the HyperFlow adapter and the fl2v LightX2V adapter; copies are limited to about 200 MB; 123 G free.
+  - Memory part a stays on blx04 (one job left: kernels warm since job 691, the ref transformer's leaf on disk).
+    On yyz2-c21u08 it would need that leaf built, the kernels compiled and a twin clip first. Never on two boxes.
+- Memory part a so far (blx04 job 691, head a23a4f6660ac, encoder loaded and kept; the job was cut on time after 4
+  of 8 forwards because the pipeline build took 296.7 s of kernel compiles; pytest passed, clean close): after the
+  bind 2531.8 MiB a bank free (largest block 2525.7 of 4074.4); steps 1-4 at rung 326656: 1875.8 MiB a bank free,
+  largest block 1716.1 MiB, the same at each step. Steps 5-8 and the decode are job mem.a.2's.
+- 21:36-21:55 PST: mem.a.2 refused 9 times by blx04's one-FastH3-job gate (chains of t1712, t1722, t1707 and this
+  one take turns). `chain1709q` and `land1709w` of run 6784 are alive; no `land1709.result` yet; origin/ltx-rt is
+  still a03c58046a92. No device job ran in run 6801.
+- Next wake: as "Next wake, in order" below.
+
 ## STATE 21:20 PST 12-12 (hand-off of run 6784): the push is folded into a detached wait; read this, then the section below
 
 `Q=/home/smarton/fasth3/data/t1709`, `R=/home/smarton/fasth3/tt-metal/tt-project/state/runs/6784`.
