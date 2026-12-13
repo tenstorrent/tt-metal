@@ -137,3 +137,12 @@ Exact next step (a light wake):
    list once more detached (`ttp detach cpu1777b --idle-ok "waits on the scoring host" -- tt-project/harness/bin/fasth3-score --list <the list>`),
    or hand off done with the CPU rows named as out: the verdict by the rule does not depend on them.
 Nothing of this task runs on yyz2-d30u08; the staged tree there is kept for task 1778 (ledger entry 9974 open).
+
+## State at 11:41 PST (run 7037: the waiting hand-off written again)
+
+The hand-off of run 7031 was not taken: its on_pass_cmd wrote no hand-off to $TTP_RESULT. `final1777.py` now does:
+with TTP_RESULT set (the daemon's wait step) it writes the done hand-off there and exits 0, with the CPU sentence in
+when the three rows are in, or with the rows named as out and a `continue:` follow-up when the scoring ended without
+them. By hand (no TTP_RESULT) it still exits 1 while a row is out. Dry test on a temp copy passed (both cases, no
+note sent). The detached scoring `cpu1777` is the one of run 7031 (rc file tt-project/state/runs/7031/cpu1777.rc):
+not started again. If a model run wakes after all: steps 1-4 of the section above, result.json to its own run folder.

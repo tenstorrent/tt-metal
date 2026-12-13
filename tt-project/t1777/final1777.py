@@ -165,23 +165,50 @@ def result(cpu):
     }
 
 
+def put(path, text):
+    open(path + ".tmp", "w").write(text)
+    os.replace(path + ".tmp", path)
+
+
 def main():
+    """As the on_pass_cmd of the waiting hand-off the daemon sets TTP_RESULT: the done hand-off is written there
+    and the exit is 0 whatever the rows say. By hand (no TTP_RESULT) it exits 1 while a CPU row is out."""
+    dest = os.environ.get("TTP_RESULT")
     cpu = cpu_sentence()
-    if cpu is None:
+    if cpu is None and not dest:
         print("a CPU row of the 2 + 2 clips is still out")
         return 1
     os.makedirs(OUT, exist_ok=True)
-    note = "ROWS stream 2+2 CPU: " + cpu + " The verdict of `ROWS stream 2+2:` stands: holds."
-    for name, text in (("cpu-note.txt", note), ("result-final.json", json.dumps(result(cpu), indent=1))):
-        open("%s/%s.tmp" % (OUT, name), "w").write(text)
-        os.replace("%s/%s.tmp" % (OUT, name), "%s/%s" % (OUT, name))
-    print(note)
-    if "--send" in sys.argv and not os.path.exists(OUT + "/cpu-note.sent"):
-        r = subprocess.run([ROOT + "/tt-project/harness/bin/ttp", "note", note], cwd=ROOT, capture_output=True, text=True)
-        open(OUT + "/cpu-note.send.out", "w").write("rc=%d\n%s\n%s\n" % (r.returncode, r.stdout[-2000:], r.stderr[-2000:]))
-        if r.returncode == 0:
-            open(OUT + "/cpu-note.sent", "w").write(note)
-        print("note rc", r.returncode)
+    if cpu is None:
+        r = result("The CPU scoring of the 2 + 2 clips ended without all three rows, so the CPU rows are out and the device "
+                   "first read stands alone (CPU rows of as served: 0.9794/0.9862/0.7819, 0.9793/0.9863/0.7822, "
+                   "0.9798/0.9878/0.7814; device minus CPU at most 0.0002).")
+        r["followups"].insert(0, {
+            "title": "continue: CPU VBench rows of the three 2 + 2 clips of task #1777",
+            "spec": ("Done: everything of task #1777 but these rows (head of fasth3-opt, tt-project/t1777/NOTES.md). Left: "
+                     "`tt-project/harness/bin/fasth3-score --list " + D + "/measures/vbench.cpu-arm.list` detached, then "
+                     "`python3 tt-project/t1777/final1777.py --send` for the `ROWS stream 2+2 CPU:` note. The log of the run "
+                     "that ended without rows: tt-project/state/runs/7031/cpu1777.log.")})
+    else:
+        note = "ROWS stream 2+2 CPU: " + cpu + " The verdict of `ROWS stream 2+2:` stands: holds."
+        put(OUT + "/cpu-note.txt", note)
+        print(note)
+        r = result(cpu)
+        if "--send" in sys.argv and not os.path.exists(OUT + "/cpu-note.sent"):
+            q = subprocess.run([ROOT + "/tt-project/harness/bin/ttp", "note", note], cwd=ROOT, capture_output=True, text=True)
+            put(OUT + "/cpu-note.send.out", "rc=%d\n%s\n%s\n" % (q.returncode, q.stdout[-2000:], q.stderr[-2000:]))
+            if q.returncode == 0:
+                put(OUT + "/cpu-note.sent", note)
+            print("note rc", q.returncode)
+        if os.path.exists(OUT + "/cpu-note.sent"):
+            r["summary"] += " The CPU rows went out as the `ROWS stream 2+2 CPU:` note."
+        else:
+            r["summary"] += (" The `ROWS stream 2+2 CPU:` note was not sent from the wait step: its text is in the message "
+                             "and in " + OUT + "/cpu-note.txt.")
+    text = json.dumps(r, indent=1)
+    put(OUT + "/result-final.json", text)
+    if dest:
+        put(dest, text)
     return 0
 
 
