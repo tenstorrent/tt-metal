@@ -40,8 +40,7 @@ if [ "$MODE" = check ]; then  # CPU only: both trees import and collect the driv
   exit 0
 fi
 case $MODE in
-  before|after) PLAN=a5-s42,a5-s42,a8-s42,anc-s42 ;;
-  both) PLAN=a5-s42,a5-s42,a8-s42 ;;
+  before|after|both) PLAN=a5-s42,a5-s42,a8-s42,anc-s42,a5-s43,anc-s43,a5-s44,anc-s44 ;;  # the three judged requests first; the twin and seeds 43, 44 with their twins while time is left (message id 5048)
   *) echo "T1716 mode $MODE: before|after|both|check"; exit 2 ;;
 esac
 JOB=${TT_DEVICE_MCP_JOB_TAG:-nojob}; JOB=${JOB%%-*}

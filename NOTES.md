@@ -196,3 +196,24 @@ Next step at the wake (files under `/home/smarton/fasth3/data/t1716`): read `f20
   a new name for `ttp detach`. Stop the other chain once one box has a judged pair.
 - Box log: chainlib writes the job lines; `fasth3-box-hours` is not needed again for them. WAIT line 15:41 PST (15 min,
   behind task 1717's job 593) is written; the 15:56 PST one is written by the chain at its first job.
+
+## Run 6717, 16:30 PST 12-12: the 16:20 PST update (order o675, message id 5048) and both chains relaunched
+
+The order's part for this task: "finish the audio-ref rows as planned (both arms in one job, seeds 43 and 44, the plain twin)".
+Changed for it (this replaces the chain names and the blx04 fallback in the section above):
+- Plan of an arm, on both boxes: `a5-s42,a5-s42,a8-s42,anc-s42,a5-s43,anc-s43,a5-s44,anc-s44`. The first three are the judged
+  requests (rule unchanged, fixed 15:38 PST); the twin and seeds 43, 44 with their twins run while time is left (the driver
+  stops by itself). `run1716.sh` (blx04, mode both had no twin before) and `chain1716f2.sh` (`T1716_PLAN` overrides).
+- `judge1716.py`: rows for every clip, and a line "warm audio-ref clip over its twin with no audio ref" per seed and arm
+  (seed 42 uses the repeated request). Dry run on job 591's rows: before +2.60 s (16.077 against 13.473).
+- blx04 chain is now `t1716-blx04c` (run 6717, `job/chain1716b2.sh`, rc file named in `blx04/CHAIN-RC`): job B (both arms in
+  one job) every 2 min for 220 tries (to about 23:45 PST; sulphur's hold ends 23:54 PST at latest), B again once if it ran
+  out of time (jobB2.spec, tag p2), job C (after arm alone) only after two such jobs gave no whole pair. It writes the
+  15:56 PST WAIT line at acceptance and `blx04/CHAIN-END` (`judge=<rc> ...`, or `judge=none how=held: ...` with exit 75).
+  Before: 45 tries, then the after arm alone against job 591's cold before arm, which is not "both arms in one job".
+- f201 chain is now `t1716-f201e` (run 6717, same `job/chain1716f2.sh`; log `tt-project/state/runs/6717/t1716-f201e.log`).
+  It reads the blx04 chain's rc file from `blx04/CHAIN-RC` when it stops that chain at its own first accepted job.
+State 16:26 PST: blx04 refuses (sulphur's hold), route to f201 still down; no device job of this task ran in this run.
+Wake when one exists: `f201/PAIR-1`, `f201/CHAIN-END`, `blx04/CHAIN-END`; or both rc files `runs/6717/t1716-f201e.rc` and
+`runs/6717/t1716-blx04c.rc` (both chains over). Then the steps "Next step at the wake" above; stop the other chain with
+`ttp detach --stop <its rc file>`.

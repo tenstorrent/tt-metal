@@ -16,7 +16,7 @@ set -uo pipefail
 P=/home/smarton/fasth3/tt-metal/tt-project; BOX=f201; T=/home/smarton/fasth3-f201; Q=$T/t1716
 D=/home/smarton/fasth3/data/t1716; F=$D/f201; ME=$D/job/chain1716f2.sh; PY=/home/smarton/fasth3/tt-metal/python_env/bin/python
 BLOG=/home/smarton/fasth3/data/box-hours/2026-12-12.tsv
-B4RC=/home/smarton/fasth3/tt-metal/tt-project/state/runs/6706/t1716-blx04b.rc
+B4RCF=$D/blx04/CHAIN-RC  # the rc file of the blx04 chain now running, written at its launch
 SSH="ssh -o BatchMode=yes -o ConnectTimeout=20"
 say() { echo "chain1716f2 $(TZ=America/Los_Angeles date '+%H:%M:%S PST'): $*"; }
 if [ "${1:-}" = _job ]; then
@@ -63,9 +63,9 @@ first_job() {  # once, when f201 has accepted this chain's first job: the note t
   FIRST=1
   local w0; w0=$(TZ=America/Los_Angeles date -d '2026-12-12 15:56' +%s)
   printf 'WAIT\t15:56 PST\t1716\tblx04\t%s\t%s\n' "$(( ($(date +%s) - w0) / 60 ))" "the serving project holds the project host's galaxy (its hold file, its task 10416): job B refused there; the pair went to f201 ($1)$ROUTE" >> $BLOG
-  $P/harness/bin/ttp note --to sulphur "FastH3 task 1716 has a job on f201's broker from now (tag $1): the device before/after pair of audio-ref cut 2, ltx-rt 2714361fe8e8 against 2e1ce1686eb7, a first+last clip with an audio ref, 3 to 4 clips an arm. Preemptable, 600 s at most a job, up to 4 jobs, one at a time, each sent only after your warm-cover check and the gate pass; a user job takes the box back at once. Nothing to do on your side. [Authored by AI]" > $F/sulphur-note.log 2>&1 || say "note to sulphur rc $?: $(tail -n 1 $F/sulphur-note.log | cut -c1-200)"
+  $P/harness/bin/ttp note --to sulphur "FastH3 task 1716 has a job on f201's broker from now (tag $1): the device before/after pair of audio-ref cut 2, ltx-rt 2714361fe8e8 against 2e1ce1686eb7, a first+last clip with an audio ref, 3 to 8 clips an arm. Preemptable, 600 s at most a job, up to 4 jobs, one at a time, each sent only after your warm-cover check and the gate pass; a user job takes the box back at once. Nothing to do on your side. [Authored by AI]" > $F/sulphur-note.log 2>&1 || say "note to sulphur rc $?: $(tail -n 1 $F/sulphur-note.log | cut -c1-200)"
   if ! accepted B.1 $D/blx04/chain1716b.state; then
-    $P/harness/bin/ttp detach --stop $B4RC --why "f201 took task 1716's two-arm job first (16:02 PST update)" > $F/blx04-stop.log 2>&1
+    $P/harness/bin/ttp detach --stop $(cat $B4RCF) --why "f201 took task 1716's two-arm job first (16:02 PST update)" > $F/blx04-stop.log 2>&1
     say "blx04 chain stopped (rc $?): $(tail -n 1 $F/blx04-stop.log | cut -c1-200)"
   fi
 }
@@ -167,7 +167,7 @@ if [ ! -e $F/STAGED ]; then
   bash $D/job/stage1716f2.sh > $F/stage.log 2>&1 || { end "judge=none FAILED staging: $(head -c 200 $F/STAGE-FAILED 2> /dev/null)"; exit 6; }
 fi
 say "staged: $(cat $F/STAGED)"
-PLAN=a5-s42,a5-s42,a8-s42,anc-s42
+PLAN=${T1716_PLAN:-a5-s42,a5-s42,a8-s42,anc-s42,a5-s43,anc-s43,a5-s44,anc-s44}  # judged: the first three; then the twin and seeds 43, 44 with their twins while time is left (message id 5048)
 FAILS=0; LOST=0; LASTJ=
 run() {  # run <tag> <mode>: one job; sets RC; ends the chain on a held box, a lost route or a second failure
   local tag=$1 mode=$2 arm

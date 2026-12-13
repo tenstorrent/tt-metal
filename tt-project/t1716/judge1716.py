@@ -16,7 +16,13 @@ WHAT = {
     "a5-s42-r2": "same request again",
     "a8-s42": "new soundtrack",
     "anc-s42": "no audio ref (twin)",
+    "a5-s43": "seed 43, kept reference",
+    "anc-s43": "seed 43, no audio ref (twin)",
+    "a5-s44": "seed 44, kept reference",
+    "anc-s44": "seed 44, no audio ref (twin)",
 }
+# seeds 43 and 44 with their twins (order of message id 5048, 16:06 PST 12-12): rows and the line "over its twin" only; the pass rule below is as fixed at 15:38 PST
+TWINS = (("42", "a5-s42-r2", "anc-s42"), ("43", "a5-s43", "anc-s43"), ("44", "a5-s44", "anc-s44"))
 COND_TOL, CLIP_TOL = (
     0.15,
     0.5,
@@ -74,7 +80,7 @@ def main():
     (cb, eb), (ca, ea) = load(lb), load(la)
     out = [
         f"# task 1716 device rows, written {now} by judge1716.py; box {box}; before = {lb} (tree {TREE['before']}), after = {la} (tree {TREE['after']})",
-        "# base H3 + LightX2V ref2v 4 forwards, 10 s 1344x768, first+last + 5 s audio ref (a5) or 8 s (a8), seed 42; each arm its own process",
+        "# base H3 + LightX2V ref2v 4 forwards, 10 s 1344x768, first+last + 5 s audio ref (a5) or 8 s (a8), seed 42, then seeds 43 and 44 with their twins while time is left; each arm its own process",
         "# cond_full_s = cond_s + the audio encoder prepare (reload) where it runs outside the timed encode call (before tree: always; after tree: it runs inside encode_references, only on a miss); the slower-check uses cond_full_s",
         "# cond_s = prepare_references + encode_references; pic_s / aud_s = the encoder forwards with their host round trips (timers ref_encode:picture / ref_encode:audio)",
         "arm\ttree\trequest\twhat\tcond_full_s\taud_prepare_s\tcond_s\tprepare_s\tencode_s\tpic_fwd_s\taud_fwd_s\tclip_s\trequest_s\tload1\tjob\tlatent_sha256\tframes_sha256\taudio_sha256",
@@ -133,12 +139,18 @@ def main():
         short.append(
             f"{WHAT[n]}: conditioning with the audio encoder prepare {c0}->{c1} s, clip {b['total_s']}->{a['total_s']} s"
         )
-    if "anc-s42" in cb or "anc-s42" in ca:
-        short.append(
-            "twin with no audio ref: clip "
-            + "/".join(str(c["anc-s42"]["total_s"]) for c in (cb, ca) if "anc-s42" in c)
-            + " s"
-        )
+    over = []
+    for seed, ref, twin in TWINS:
+        parts = [
+            f"{arm} {c[ref]['total_s'] - c[twin]['total_s']:+.2f} s ({c[ref]['total_s']} against {c[twin]['total_s']})"
+            for arm, c in (("before", cb), ("after", ca))
+            if ref in c and twin in c
+        ]
+        if parts:
+            over.append(f"seed {seed}: " + ", ".join(parts))
+    if over:
+        short.append("warm audio-ref clip over its twin with no audio ref, " + "; ".join(over))
+        out.append("# warm audio-ref clip over its twin (clip_s, same arm and job): " + "; ".join(over))
     ok = not fails and not missing and not differ and not slower
     verdict = "PASS" if ok else "MISS" if (fails or differ or slower) else "NOT COMPLETE"
     out.append(
