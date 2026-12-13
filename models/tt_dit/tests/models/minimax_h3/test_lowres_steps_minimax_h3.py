@@ -368,6 +368,23 @@ def test_a_reference_job_runs_the_stage_on_the_layout_and_blocks_of_its_lowres_j
     assert torch.allclose(result[0][num_cond:], (1.0 - sigma) * 2.0 + sigma * noise)
 
 
+def _stand_in_reference_encoders(pipeline, encoded, width):
+    """A reference request's encoders on a stand-in model. A picture's rows say how far it was shrunk from `width`,
+    as moments with no spread, and its size joins `encoded`; each sound latent is the sample at its start, on every
+    channel."""
+
+    def encode_clips(pictures):
+        encoded.append([(p.shape[4], p.shape[3]) for p in pictures])
+        shapes = [(1, CHANNELS, 1, p.shape[3] // 16, p.shape[4] // 16) for p in pictures]
+        means = [torch.full(shape, width / p.shape[4]) for shape, p in zip(shapes, pictures)]
+        return [torch.cat([mean, torch.full_like(mean, -30.0)], 1) for mean in means]
+
+    pipeline._vae.encode_clips, pipeline._reference_rows = encode_clips, {}
+    pipeline.audio_config |= {"latents_mean": [0.0] * 3, "latents_std": [1.0] * 3}
+    pipeline._audio_ccl_transient = nullcontext
+    pipeline._prepare_audio_encoder = lambda: lambda waveform: [waveform[..., ::800].expand(-1, 3, -1)]
+
+
 def _frame_request(
     monkeypatch,
     env,
@@ -430,20 +447,10 @@ def _frame_request(
         stages.append((layout, video.clone(), kwargs | job))
         return video, audio
 
-    def encode_clips(pictures):  # a reference request's encoder: `encode`'s rows, as moments with no spread
-        encoded.append([(p.shape[4], p.shape[3]) for p in pictures])
-        shapes = [(1, CHANNELS, 1, p.shape[3] // 16, p.shape[4] // 16) for p in pictures]
-        means = [torch.full(shape, size[0] / p.shape[4]) for shape, p in zip(shapes, pictures)]
-        return [torch.cat([mean, torch.full_like(mean, -30.0)], 1) for mean in means]
-
     pipeline._encode_keyframes, pipeline._denoise = encode, denoise
-    pipeline._vae.encode_clips, pipeline._reference_rows = encode_clips, {}
+    _stand_in_reference_encoders(pipeline, encoded, size[0])
     pipeline.vae_config.latents_mean, pipeline.vae_config.latents_std = [0.0] * CHANNELS, [1.0] * CHANNELS
-    pipeline.audio_config |= {"latents_mean": [0.0] * 3, "latents_std": [1.0] * 3}
     pipeline.vae_ccl_manager = SimpleNamespace(transient_ping_pong_buffers=nullcontext)
-    pipeline._audio_ccl_transient = nullcontext
-    # The sound encoder's stand-in: each latent is the sample at its start, on every channel.
-    pipeline._prepare_audio_encoder = lambda: lambda waveform: [waveform[..., ::800].expand(-1, 3, -1)]
     randn = torch.randn
     monkeypatch.setattr(torch, "randn", lambda *args, **kwargs: draws.append(args) or randn(*args, **kwargs))
     frame = Image.new("RGB", size, (90, 60, 30))
