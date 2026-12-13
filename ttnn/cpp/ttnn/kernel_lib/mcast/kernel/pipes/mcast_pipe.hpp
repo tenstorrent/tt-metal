@@ -83,11 +83,20 @@ class SenderPipeImpl {
 public:
     // Capture prepared values once. Argument storage may be changed or destroyed after construction.
     FORCE_INLINE explicit SenderPipeImpl(const Noc& noc, const SenderRuntimeArgumentsFor<MAX_RECTS>& runtime_args);
+    // Drain this NoC's outstanding atomics, and the writes of Guard sends (the multicast payload and ready signal),
+    // when the pipe leaves scope. A non-posted write or atomic whose response lands after the kernel returns is
+    // counted against the next kernel on this NoC (the firmware takes the counters at its start): that kernel's
+    // barrier then never returns. CallerManaged sends leave the completion to the caller, the exit drain included
+    // (a write barrier on this NoC before the kernel returns), so a pipe built per send costs no wait there.
+    FORCE_INLINE ~SenderPipeImpl();
+    SenderPipeImpl(const SenderPipeImpl&) = default;
+    SenderPipeImpl& operator=(const SenderPipeImpl&) = default;
 
     // ===== DATA channel (a block + a ready signal) =====
     // send() handles receiver readiness when enabled, data multicast, ready signaling, and source L1 protection.
     // With SOURCE_GUARD=CallerManaged, the caller provides that protection, so send() may return before the NoC
-    // finishes reading source L1.
+    // finishes reading source L1; the caller also drains this NoC's writes before the kernel returns (the pipe's
+    // destructor does that only after Guard sends).
     template <SourceL1Guard SOURCE_GUARD = SourceL1Guard::Guard>
     FORCE_INLINE void send(uint32_t src_l1, uint32_t dst_l1, uint32_t size);
 
@@ -122,6 +131,8 @@ private:
     SenderRuntimeArgumentsFor<MAX_RECTS> args_;
     // Sender membership selects the payload fence even when src == dst skips a local write.
     bool loopback_ = false;
+    // A Guard send left multicast acks outstanding: the destructor waits for them.
+    bool drain_writes_ = false;
 };
 
 // =============================================================================
@@ -158,6 +169,12 @@ public:
     // Supplies NUM_SENDERS virtual NoC coordinate pairs; pointer-backed storage must outlive the pipe.
     template <typename CoordinateSource = SenderCoordinates>
     FORCE_INLINE explicit ReceiverPipeImpl(const Noc& noc, CoordinateSource sender_coords);
+    // Drain outstanding NoC atomics, including the readiness acks to the senders, when the pipe leaves scope (as
+    // ChainReceiverPipeImpl does): an ack's response that lands after the kernel returns would leave the next kernel
+    // on this NoC one atomic short.
+    FORCE_INLINE ~ReceiverPipeImpl();
+    ReceiverPipeImpl(const ReceiverPipeImpl&) = default;
+    ReceiverPipeImpl& operator=(const ReceiverPipeImpl&) = default;
 
     // Handle receiver readiness, then wait for data from the sender selected by the absolute work round.
     FORCE_INLINE void receive(uint32_t round = 0);

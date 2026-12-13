@@ -393,4 +393,8 @@ void kernel_main() {
     if (signal_successor) {
         reads_done.up(noc, successor_x, successor_y, 1);  // every x read above has landed (block barriers)
     }
+    // No NoC atomic of this kernel may still be in flight when it returns: the firmware takes the NoC counters when
+    // the next kernel starts, and a late atomic response would leave that kernel's count one short (its
+    // noc_async_atomic_barrier would never return). The remote semaphore increments above are non-posted.
+    noc.async_atomic_barrier();
 }

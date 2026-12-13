@@ -104,6 +104,21 @@ template <
     typename ConsumerReadyBinding,
     typename SignalSourceBinding,
     DataReadySignal SIGNAL>
+FORCE_INLINE ChainSenderPipeImpl<NOC_ID, DataReadyBinding, ConsumerReadyBinding, SignalSourceBinding, SIGNAL>::
+    ~ChainSenderPipeImpl() {
+    // A Guard send / send_signal leaves the relay's acks outstanding (a departure flush at most).
+    if (drain_writes_) {
+        link_.noc.async_write_barrier();
+    }
+    link_.noc.async_atomic_barrier();
+}
+
+template <
+    uint8_t NOC_ID,
+    typename DataReadyBinding,
+    typename ConsumerReadyBinding,
+    typename SignalSourceBinding,
+    DataReadySignal SIGNAL>
 template <SourceL1Guard SOURCE_GUARD>
 FORCE_INLINE void
 ChainSenderPipeImpl<NOC_ID, DataReadyBinding, ConsumerReadyBinding, SignalSourceBinding, SIGNAL>::send(
@@ -134,6 +149,9 @@ ChainSenderPipeImpl<NOC_ID, DataReadyBinding, ConsumerReadyBinding, SignalSource
             link_.noc.template async_writes_flushed<NocOptions::TXN_ID>({.trid = 0});
         }
     }
+    if constexpr (SOURCE_GUARD == SourceL1Guard::Guard) {
+        drain_writes_ = true;
+    }
 }
 
 template <
@@ -156,6 +174,9 @@ ChainSenderPipeImpl<NOC_ID, DataReadyBinding, ConsumerReadyBinding, SignalSource
         if constexpr (SOURCE_GUARD == SourceL1Guard::Guard) {
             link_.noc.template async_writes_flushed<NocOptions::TXN_ID>({.trid = 0});
         }
+    }
+    if constexpr (SOURCE_GUARD == SourceL1Guard::Guard) {
+        drain_writes_ = true;
     }
 }
 
@@ -183,6 +204,7 @@ template <
     DataReadySignal SIGNAL>
 FORCE_INLINE ChainReceiverPipeImpl<NOC_ID, DataReadyBinding, ConsumerReadyBinding, SignalSourceBinding, SIGNAL>::
     ~ChainReceiverPipeImpl() {
+    link_.noc.async_write_barrier();  // the forwarded payload and readiness (receive_and_forward)
     link_.noc.async_atomic_barrier();
 }
 

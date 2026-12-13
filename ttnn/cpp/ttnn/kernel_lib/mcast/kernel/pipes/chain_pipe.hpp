@@ -64,6 +64,12 @@ class ChainSenderPipeImpl {
 public:
     using RuntimeArguments = ChainRuntimeArguments;
     FORCE_INLINE explicit ChainSenderPipeImpl(const Noc& noc, const RuntimeArguments& args);
+    // Drain outstanding atomics, and the writes of Guard sends (the relayed payload and readiness), when the pipe
+    // leaves scope: a response that lands after the kernel returns is counted against the next kernel on this NoC,
+    // whose barrier then hangs. CallerManaged sends leave the exit drain to the caller.
+    FORCE_INLINE ~ChainSenderPipeImpl();
+    ChainSenderPipeImpl(const ChainSenderPipeImpl&) = default;
+    ChainSenderPipeImpl& operator=(const ChainSenderPipeImpl&) = default;
     template <SourceL1Guard SOURCE_GUARD = SourceL1Guard::Guard>
     FORCE_INLINE void send(uint32_t src_l1, uint32_t dst_l1, uint32_t size_bytes);
     template <SourceL1Guard SOURCE_GUARD = SourceL1Guard::Guard>
@@ -71,6 +77,7 @@ public:
 
 private:
     detail::ChainLink<NOC_ID, DataReadyBinding, ConsumerReadyBinding, SignalSourceBinding, SIGNAL> link_;
+    bool drain_writes_ = false;  // a Guard send left relay acks outstanding
 };
 
 // All hops use the same destination and byte count. Reserve the destination before receiving.
@@ -86,7 +93,8 @@ class ChainReceiverPipeImpl {
 public:
     using RuntimeArguments = ChainRuntimeArguments;
     FORCE_INLINE explicit ChainReceiverPipeImpl(const Noc& noc, const RuntimeArguments& args);
-    // Drain outstanding NoC atomics, including predecessor acknowledgments, when the pipe leaves scope.
+    // Drain outstanding NoC writes (the forwarded payload and readiness) and atomics, including predecessor
+    // acknowledgments, when the pipe leaves scope.
     FORCE_INLINE ~ChainReceiverPipeImpl();
     // CallerManaged: flush before modifying/recycling dst_l1, including a later receive that reuses
     // it, and drain outstanding writes before kernel exit. Independent work may precede that flush.

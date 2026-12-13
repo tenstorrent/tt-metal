@@ -846,4 +846,8 @@ void kernel_main() {
     }
     cb_pop_front(cb_sentinel, 2);
     noc_async_write_barrier();
+    // No NoC atomic of this kernel may still be in flight when it returns: the firmware takes the NoC counters when
+    // the next kernel starts, and a late atomic response would leave that kernel's count one short (its
+    // noc_async_atomic_barrier would never return). The remote semaphore increments above are non-posted.
+    noc.async_atomic_barrier();
 }

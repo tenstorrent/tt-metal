@@ -69,7 +69,14 @@ McastArgsImpl<true, METADATA, Runtime, DataReadyBinding, ConsumerReadyBinding, S
         if (!can_send()) {
             return std::nullopt;
         }
-        return sender(noc);
+        static_assert(sender_noc == noc_index, "Host multicast NoC does not match sending kernel NoC");
+        // Constructed in the optional's own storage: the pipe drains its NoC when it leaves scope, and a moved-from
+        // temporary would drain once more.
+        if constexpr (transfer_mode == TransferMode::Multicast) {
+            return std::optional<SenderPipeType>(std::in_place, noc, sender_runtime_arguments());
+        } else {
+            return std::optional<SenderPipeType>(std::in_place, noc, chain_runtime_arguments());
+        }
     }
 }
 
