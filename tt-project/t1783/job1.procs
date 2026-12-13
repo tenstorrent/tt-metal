@@ -1,0 +1,5 @@
+# task 1783, job 1 (label sv1): <process> <pipeline task> <file> <tokens>, one model load per line, in this order
+# B: 2 small + 2 full, plain first + last picture (task 1777's recipe), warm-up then seeds 44, 42, 43
+plain t2va v1t ex4fl-10-f2r2-2p-s44-w,ex4fl-10-f2r2-2p-s44,ex4fl-10-f2r2-2p-s42,ex4fl-10-f2r2-2p-s43
+# A: 2 small + 2 full with the man's voice; C: one pass, 4 Euler forwards, the man's voice; last: A with the woman's voice
+voice ref2va v1t ex4fl-10-f2r2-2p-va-s44-w,ex4fl-10-f2r2-2p-va-s44,ex4fl-10-f2r2-2p-va-s42,ex4fl-10-f2r2-2p-va-s43,ex4fl-10-f4-eu-va-s44-w,ex4fl-10-f4-eu-va-s44,ex4fl-10-f4-eu-va-s42,ex4fl-10-f4-eu-va-s43,ex4fl-10-f2r2-2p-vb-s42

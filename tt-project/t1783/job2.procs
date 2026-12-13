@@ -1,0 +1,3 @@
+# task 1783, job 2 (label sv2): the card's ref2va file, the man's voice, each arm a warm-up then seeds 44, 42, 43
+# D0: one pass, 6 Euler forwards; D1: 2 small + 2 full; D2: 3 small + 2 full; D3: 4 small + 2 full (last)
+card ref2va card ex4fl-10-f6-eu-va-s44-w,ex4fl-10-f6-eu-va-s44,ex4fl-10-f6-eu-va-s42,ex4fl-10-f6-eu-va-s43,ex4fl-10-f2r2-2p-va-s44-w,ex4fl-10-f2r2-2p-va-s44,ex4fl-10-f2r2-2p-va-s42,ex4fl-10-f2r2-2p-va-s43,ex4fl-10-f3r2-2p-va-s44-w,ex4fl-10-f3r2-2p-va-s44,ex4fl-10-f3r2-2p-va-s42,ex4fl-10-f3r2-2p-va-s43,ex4fl-10-f4r2-2p-va-s44-w,ex4fl-10-f4r2-2p-va-s44,ex4fl-10-f4r2-2p-va-s42,ex4fl-10-f4r2-2p-va-s43
