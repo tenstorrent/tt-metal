@@ -116,3 +116,27 @@ Exact next step (when wait1769.rc is there): steps 2 to 4 of the 09:14 block, un
 my ledger entry, out/em-a1769/stages.jsonl, measures/stages.lines.txt; table, verdict by RULE.md, FIRST and both ROWS
 notes, also to sulphur; unstage, close the ledger entry, tp-commit, result.json). rc 75 with "4 h over" or a busy box:
 start wait1769.sh again detached the same way.
+
+## Result at 10:50 PST 12-13 (run 7027): done
+
+- The one job ran at 10:28 PST on yyz2-d30u08 (158 s, rc 0, all rows; box-hours row written). No second job: the
+  first names one stage.
+- Table, verdict and the next change: `/home/smarton/fasth3/data/luma-stages/STAGES.md`.
+  Frame 0 offset in grey levels, seed 44 / 42: after the small pass -5.97 / -6.20, after the learned upscale
+  -6.43 / -6.55, the clip -4.22 / -4.34 (the clip of task 1741 by sha256).
+- Verdict by RULE.md: the small pass loses the luma (over 1.0 on both seeds); the upscale adds 0.46 / 0.35; the full
+  pass gives 2.21 / 2.21 back. Stage (a) as built (the picture's latent in every slot) is no still video and gives
+  no valid row; the record's round trip of about 1.05 stands in.
+- From the records: the dark level is the low-step file's own (card's workflow on CPU -4.12, 50-step file -1.6), and
+  the full pass sets its own level whatever it gets (bicubic record of task 1317), so a fix after the small pass is
+  expected to move the clip by about 0.
+- The one change to try first, named and not made: a luma constant a clip in `ChromaRampTrim`
+  (models/tt_dit/pipelines/minimax_h3/chroma_ramp.py), the picture's mean luma minus decoded frame 0's, off by default.
+  Expected from this job's rows: frame 0 to about 0, frames 8, 24, 120 within 0.6; 3.6 to 4.7 grey levels gained.
+- Notes sent: FIRST, ROWS luma stages, ROWS luma stages next; both ROWS to sulphur (04fc0ea830a1376d,
+  d9bb35660367f32c). No person watched the clips.
+- Box: unstaged (stage1769.sh unstage), ledger entry 9973 closed. Nothing of this task is left on yyz2-d30u08.
+- Not rendered, by the owner's agent's word: refine-denoise 0.2 and Mystic two passes. Order 5376 (audio decode
+  traces) is another task's: nothing changed here for it.
+
+Nothing is left to do in this task.
