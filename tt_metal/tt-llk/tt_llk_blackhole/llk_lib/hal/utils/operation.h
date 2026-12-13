@@ -32,7 +32,7 @@ constexpr Operation make_operation(std::uint32_t word);
  * hal::run(table[index]);
  * @endcode
  */
-class Operation
+class [[nodiscard]] Operation
 {
 public:
     constexpr operator std::uint32_t() const

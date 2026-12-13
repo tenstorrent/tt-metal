@@ -6,6 +6,7 @@
 // RUN: %{blackhole_tensix_compile} %{blackhole_math_thread} -UENABLE_LLK_ASSERT -fno-ipa-icf -c %t/tables.cpp -o %t/tables.o
 // RUN: %{blackhole_objdump} -drz %t/tables.o > %t/tables.dump
 // RUN: %{blackhole_compare_codegen} %t/tables.dump
+// RUN: FileCheck %s < %t/tables.dump
 // RUN: %{blackhole_tensix_compile} %{blackhole_unpack_thread} -UENABLE_LLK_ASSERT -fno-ipa-icf -c %t/unpack.cpp -o %t/unpack.o
 // RUN: %{blackhole_objdump} -drz %t/unpack.o > %t/unpack.dump
 // RUN: %{blackhole_compare_codegen} %t/unpack.dump
@@ -66,6 +67,46 @@ extern "C" __attribute__((noinline, used)) void run_constant()
 extern "C" __attribute__((noinline, used)) void reference_run_constant()
 {
     TTI_INSN(TT_OP_REPLAY(4 /*start_idx*/, 6 /*len*/, 0 /*execute_while_loading*/, 0 /*load_mode*/));
+}
+
+// The four words depend on the runtime start slot, but not on the tile.
+// Even if the raw reference regresses too, the loop must contain only stores and loop control.
+// CHECK-LABEL: <run_tiles>:
+// CHECK: <[[LOOP:\.L[0-9]+]]>:
+// CHECK-NEXT: sw
+// CHECK-NEXT: sw
+// CHECK-NEXT: sw
+// CHECK-NEXT: sw
+// CHECK-NEXT: addi
+// CHECK-NEXT: bne {{.*}}<[[LOOP]]>
+template <bool UseHal>
+inline __attribute__((always_inline)) void issue_tiles(const std::uint32_t start, const std::uint32_t tiles)
+{
+    for (std::uint32_t tile = 0; tile < tiles; ++tile)
+    {
+#pragma GCC unroll 4
+        for (std::uint32_t i = 0; i < 4; ++i)
+        {
+            if constexpr (UseHal)
+            {
+                hal::run(replay::get_operation(replay::BufferRange {start + 4 * i, 4}));
+            }
+            else
+            {
+                TT_INSN(TT_OP_REPLAY(start + 4 * i, 4, 0, 0));
+            }
+        }
+    }
+}
+
+extern "C" __attribute__((noinline, used)) void run_tiles(const std::uint32_t start, const std::uint32_t tiles)
+{
+    issue_tiles<true>(start, tiles);
+}
+
+extern "C" __attribute__((noinline, used)) void reference_run_tiles(const std::uint32_t start, const std::uint32_t tiles)
+{
+    issue_tiles<false>(start, tiles);
 }
 
 //--- unpack.cpp
