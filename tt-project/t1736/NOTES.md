@@ -197,3 +197,7 @@ VBench of sol6 and stock: chain pic1736sol2 (run 6806) on yyz2-c21u08, logs post
   region from rows/WHERE-<letter>-vs-A.txt, same scene or not, gap / reconcile / background lines, "No person watched");
   tables: post/RULE-fl1736-{sol5d1,sol6t10}-vs-fl1736-stock.txt, first+last post/QUAL-fl1736-sol6-vs-fl1736-stock-ex4s-n243-f6-e.txt;
   then scratch/mk_result.py with an updated extra json (scratch/extra-wait.json is the last one), obligation o692 receipt when final.
+- Clock fix: the entry above was written at 23:58 PST 12-12 and the job d ROWS note went out at 23:57 PST (not 00:01 / 00:03).
+- 23:59 PST: pic1736d1 holds the lane lock since 23:58 PST (rows job about 9.5 min): first-forward-dense rule table likely 00:08 PST,
+  tau 1.0 table likely 00:18 PST (conservative 00:35 PST). Hand-off `waiting` wakes on AFTER1736_PIC_sol6t10 so both ROWS notes
+  go out before the 00:45 PST note; after that wake wait on AFTER1736_TABLES_END (job e, first+last table), then AFTER1736_END (VBench).
