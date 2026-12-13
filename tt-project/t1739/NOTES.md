@@ -107,3 +107,27 @@ not rendered: its line A is better than Console's (0.13-0.18 against 0.17-0.18),
   against task 1712's record 73e4c51f503360d3 / c126f1c4565da800; the arm against task 1736's record
   cb0e61e184bfb549 / dfd6eda4cbb584de, a difference is reported); then encode, line C against Console per seed
   (lineC1739.sh), pairs, VBench, the table and the two ROWS notes.
+
+### State 03:57 PST 12-13 (run 6917, hand-off `waiting`; run-state order after 9 compactions)
+- chain1739 (detached, rows hf lxt): both device blocks done, seed-44 twins equal by bytes (HyperFlow 8 text 19.017 s,
+  LightX2V text 10.412 s). 03:51 PST: HyperFlow 8 frames here, LightX2V frames being fetched (about 280 KiB/s), then
+  finish1739.sh (encode, line C, `measures/ROWS.txt`, `chain/MEASURED`, VBench list, `SCORE_RC`) and `chain/DONE`.
+- Console clips of seeds 45, 46, 47: all three in `/home/smarton/fasth3/data/t1739/console/enc/` (`console/DONE`).
+- Flash text, stock + arm 'first forward dense, forwards 2-6 sparse, tau 1.25' (task 1736's sol5d1 switches): chain
+  `flashc1739.sh` launched detached 03:57 PST (job flashc1739, folder `/home/smarton/fasth3/data/t1739/chainF`).
+  Box: yyz2-c21u08, not yyz2-d35u02, because yyz2-d35u02 is held by Quad's 12 h soak since 02:55 PST (ledger 9894).
+  One lock hold: `job1712.sh` (stock, unchanged) then `job1739c.sh` + `drive1739c.py` (the arm; copies with task
+  1736's `T1736_SOL_ALL` block; never run on this build before, so the first hold is also their test).
+  Stock seed 44 must equal task 1712's record by bytes, else the chain stops. The arm's seed 44 is compared with task
+  1736's record (tree a03c58046a92): `chainF/TWIN-t1739fa-served`; not equal is a caveat to report, not a stop.
+  Then: frames of both labels after chain1739's fetches, the one encode, `chainF/lineC.list` through lineC1739.sh
+  (stock and arm against Console's clip per seed 44-47, HyperFlow 8 and LightX2V text against Console at 45-47, arm
+  against stock), `measures/psnr-fa-vs-fl.jsonl`, pairs in `pairs/`, VBench list `scoreF.list` (`SCOREF_RC`).
+  Ledger entry for the box added (expires in 3 days). `flash1739.sh` (the d35u02 chain) stays unused.
+- Padded length: task 1736's s44 records say `bucket` 73728 for both arms; the 03:07 order says 'pads to 77824'.
+  Report what each new record says (`bucket`, `padded`) and name the difference.
+- Next wake (probe `probeF1739.sh`): if `chainF/STOPPED`, read `chainF/chain.log` and the job log's last 20 lines
+  first. Else read `measures/ROWS.txt`, `measures/console/bg-*.jsonl`, both `results.jsonl` (seconds, bucket, load),
+  judge per seed over 42-47 with the JUDGING LINE above, table (backup first), the two ROWS notes, cells.
+  LightX2V first+last line A: not rendered (already better than Console's on the record, order o705).
+- Orders o715 (task 1740) and o717 (tasks 1754-1756): nothing in this task changed for them.
