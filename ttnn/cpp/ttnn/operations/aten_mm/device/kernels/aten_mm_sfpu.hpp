@@ -3,8 +3,9 @@
 
 #pragma once
 
-// aten_mm's epilogue gelu: aten_unary's bfloat16 body (aten_unary_sfpu.hpp, aten_unary_gelu_bf16), run by the packer
-// thread on the output's fp32 DEST tiles before their single rounding to bfloat16.
+// aten_mm's epilogue gelu, run by the packer thread on the output's fp32 DEST tiles before their single rounding to
+// bfloat16: a polynomial body by default (aten_mm_gelu_poly, below); with ATEN_MM_GELU_POLY=0 aten_unary's bfloat16
+// body (aten_unary_sfpu.hpp, aten_unary_gelu_bf16):
 //   gelu(x) = relu(x) - |x| Phi(-|x|),  Phi(-z) = exp(-z^2 / 2) h(z),  h(z) = erfcx(z / sqrt 2) / 2
 // h is a cubic in t = 1 / (1 + A z) (A = 0.400390625; t by SFPARECIP and one Newton step, its sign folded into the
 // coefficients: s = -t), 1.1e-3 relative; exp(-z^2 / 2) is the 21f exp of the LLK's piecewise gelu tail. z is clamped
@@ -68,6 +69,52 @@ inline void aten_mm_gelu_bf16() {
     }
 }
 
+// The polynomial gelu (the default; ATEN_MM_GELU_POLY=0 keeps the exact body above): gelu(x) = x / 2 + |x| zc P(zc^2),
+// zc = min(|x|, 4), P a degree-6 least-squares fit of (Phi(x) - 1/2) / x in u = x^2 on [0, 4] (float32 coefficients,
+// the three lowest in the programmable constants). Beyond 4, Phi is taken as Phi(4): gelu(x) = x Phi(4) for x > 4 and
+// x (1 - Phi(4)) below -4, 3.2e-5 |x| off. Against torch's erf form (float64) at most 1.3e-3 off for |x| <= 6 (2.2e-3
+// to 10); after the bfloat16 rounding its relative RMS error on [-6, 6] is 1.73e-3, the erf form's own rounding 1.71e-3.
+// It gives up the exact body's one-ULP agreement (a few bfloat16 ULPs in the negative tail, where gelu is ~0) for
+// fewer SFPU instructions per row: the epilogue's gelu cost (aten_mm with gelu against without, HiFi3 / HiFi2) on
+// BGE-M3's [4096, 1024] -> 4096 32.7 -> 11.1 / 90.0 -> 11.2 us, ViT-Base's [10, 197, 768] -> 3072 32.2 -> 5.4 /
+// 44.3 -> 7.3, Whisper's encoder [1500, 1280] -> 5120 88.5 -> 43.7 / 79.5 -> 32.1, output PCC and relative RMS against
+// float64 unchanged (degree 5 at zc <= 3.5 and degree 7 measured within 1-5 us of it).
+#ifndef ATEN_MM_GELU_POLY
+#define ATEN_MM_GELU_POLY 1
+#endif
+constexpr float ATEN_MM_GP_C = 4.0f;
+constexpr float ATEN_MM_GP_K[7] = {3.989090323e-01f, -6.609299034e-02f, 9.475371800e-03f, -9.580691694e-04f,
+                                   6.253521133e-05f, -2.313150844e-06f, 3.632280254e-08f};
+constexpr int ATEN_MM_GP_N = static_cast<int>(sizeof(ATEN_MM_GP_K) / sizeof(float)) - 1;
+
+inline void aten_mm_gelu_poly_init() {
+    sfpi::vConstFloatPrgm0 = ATEN_MM_GP_K[0];
+    sfpi::vConstFloatPrgm1 = ATEN_MM_GP_K[1];
+    sfpi::vConstFloatPrgm2 = ATEN_MM_GP_K[2];
+}
+
+template <int ITERATIONS = 8>
+inline void aten_mm_gelu_poly() {
+#pragma GCC unroll 8
+    for (int d = 0; d < ITERATIONS; d++) {
+        sfpi::vFloat x = sfpi::dst_reg[0];
+        sfpi::vFloat z = sfpi::abs(x);
+        sfpi::vFloat zc = sfpi::min(z, ATEN_MM_GP_C);
+        sfpi::vFloat u = zc * zc;
+        sfpi::vFloat p = u * ATEN_MM_GP_K[ATEN_MM_GP_N] + ATEN_MM_GP_K[ATEN_MM_GP_N - 1];
+#pragma GCC unroll 8
+        for (int k = ATEN_MM_GP_N - 2; k >= 3; k--) {
+            p = p * u + ATEN_MM_GP_K[k];
+        }
+        p = p * u + sfpi::vConstFloatPrgm2;
+        p = p * u + sfpi::vConstFloatPrgm1;
+        p = p * u + sfpi::vConstFloatPrgm0;
+        sfpi::vFloat t = zc * p;
+        sfpi::dst_reg[0] = x * 0.5f + z * t;
+        sfpi::dst_reg++;
+    }
+}
+
 }  // namespace ckernel::sfpu
 #endif
 
@@ -75,7 +122,11 @@ namespace aten_mm {
 
 // Packer-thread init of the gelu body (its constants), once at boot.
 ALWI void gelu_bf16_init_pack() {
+#if ATEN_MM_GELU_POLY
+    PACK((::ckernel::llk_math_eltwise_unary_sfpu_init<::SfpuType::gelu>(::ckernel::sfpu::aten_mm_gelu_poly_init)));
+#else
     PACK((::ckernel::llk_math_eltwise_unary_sfpu_init<::SfpuType::gelu>(::ckernel::sfpu::aten_mm_gelu_bf16_init)));
+#endif
 }
 
 // The gelu body over DEST tiles [0, num_tiles) from the packer thread, in place of tile_regs_wait():
@@ -86,7 +137,11 @@ FORCE_INLINE void gelu_bf16_from_pack(uint32_t num_tiles) {
         p_stall::STALL_TDMA | p_stall::STALL_CFG, semaphore::t6_sem(semaphore::MATH_PACK), p_stall::STALL_ON_ZERO));
     PACK(TT_SETC16(DEST_TARGET_REG_CFG_MATH_Offset_ADDR32, ckernel::packer::get_packer_dest_offset()));
     for (uint32_t i = 0; i < num_tiles; i++) {
+#if ATEN_MM_GELU_POLY
+        PACK((SFPU_UNARY_CALL(DST_SYNC_MODE, DST_ACCUM_MODE, aten_mm_gelu_poly, (8), i, VectorMode::RC)));
+#else
         PACK((SFPU_UNARY_CALL(DST_SYNC_MODE, DST_ACCUM_MODE, aten_mm_gelu_bf16, (8), i, VectorMode::RC)));
+#endif
     }
     PACK(TTI_STALLWAIT(p_stall::STALL_PACK, p_stall::WAIT_SFPU));
 }
