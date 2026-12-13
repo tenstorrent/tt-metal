@@ -136,6 +136,10 @@ def main():
             txt, rd = c_line("sol5d1t-vs-ttc")
             add("C", "bgstab ratio_own over Console's clip of the same seed", txt, "reference", "one crf-17 encode on both sides", rd)
             other["C"] = rd
+            stxt, srd = c_line("stockt-vs-ttc")  # context only: the stock twin of the same job against Console
+            add("C", "context, not a reading of the arm: the stock twin (fl1736-stock, text, same job) over Console's clip",
+                stxt, "reference", "one crf-17 encode on both sides", "stock twin: " + (srd or "does not read"))
+            rec["C stock twin"] = {"reading": srd, "text": stxt}
             dv = dvals(f"{VB}/{arm}-s%d-fast.log")
         cdv = dvals(f"{M}/vb-t1745-{cmode.replace('ttc-lx-', 'ttc-')}-s%d.log")
         rs = []

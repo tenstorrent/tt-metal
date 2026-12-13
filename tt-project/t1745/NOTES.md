@@ -168,3 +168,24 @@ chain1745.log (if the chain still runs then: hand off `waiting` on chain1745.rc 
   `under1745.md` / the section, run `finish1745.sh`, send `ROWS console lines:`, touch
   `/home/smarton/fasth3/data/console-lines/DONE`, receipt o705, remove the lane folder on yyz2-d35u02 and close
   ledger entry 9888, `tp-commit --check`, result.json.
+
+## State 02:55 PST 12-13 (run 6905, after the 6th compaction)
+Done since 02:47 PST:
+- flarm1745 ended rc=0 (02:50 PST): the three Flash rows' figures on every line are in `measures/flarm.rule.txt`, `flarm.b3.txt`.
+- `flash1745.py` writes `flash1745.block.md` (the Flash rows' table) and `measures/flash1745.json`. Verdicts: NO arm passes on
+  either job kind. First+last (all 6, first dense): leaves flicker and still-area pulse worse than Console at equal encode, B1 and
+  B3 worse. Text (first dense): flicker better, pulse level, D better, E level, but line C worse (mean 1.15 > 1.10, from seed 44
+  alone: 1.91, 0.95, 0.59). So by message 5211 the served-length timing job is not run.
+- Line E CORRECTION (my own earlier error): the start picture itself reads "Greenfield Home & Ganden", "GREANEID HOMNEL HOME",
+  price tag "94ss". That is the picture's own text, not a defect of a clip. `lineE1745.json`: Console start picture and first+last
+  now "" (nothing named); Console text clips keep "shop sign text garbled". Main table E column must be rebuilt (finish1745.sh):
+  rows 1, 3, 5, 6, 8, 9, 12, 13 E level (were better); rows 2, 11 E worse (were level). 0 of 14 does not change.
+- `lineE-flash1745.json`: the Flash arms' seed-44 stills read (first+last "" both; text arm garbled shop sign text).
+- `fdbgs1745` (detached, rc file in run 6905's folder): the stock twin's line C against Console, context for the text row.
+Next, in order:
+1. `ttp detach --check tt-project/state/runs/6905/fdbgs1745.rc`; re-run `python_env/bin/python tt-project/t1745/flash1745.py`.
+2. Note `ROWS console lines, Flash first dense:` (due 03:10 PST), progress on o705 and o712.
+3. Section: Flash block + notes (5211 wording on seconds, both-host cross-check, task 1736's line word for word) into
+   finish1745.sh's block file; under1745.md gets the line E rule; run finish1745.sh; check TABLE.md.
+4. Note `ROWS console lines:`; `touch /home/smarton/fasth3/data/console-lines/DONE`; receipts o705, o712 (my part: point 1).
+5. Lane folder on yyz2-d35u02 removed after its check; `ttp machines change close 9888`; tp-commit --check; result.json.
