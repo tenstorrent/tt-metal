@@ -18,7 +18,10 @@ def f(v, n=2):
 
 
 def main():
-    for lab, title in LABELS.items():
+    labels = LABELS
+    if len(sys.argv) > 1:  # another label of the same plan (em-c1777: the calm-host timing job)
+        labels = {sys.argv[1]: LABELS["em-b1777"] + ", timing job " + sys.argv[1]}
+    for lab, title in labels.items():
         rows = [json.loads(x) for x in open(f"{D}/{lab}/results.jsonl")]
         rows = [r for r in rows if not r.get("warm_up_clip")]
         print(f"\n### Pair {title} (label {lab})\n")

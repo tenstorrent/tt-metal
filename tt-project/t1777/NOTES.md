@@ -27,7 +27,25 @@ State at 11:08 PST 12-13 (run 7031):
   fin/eq/post after a busy lock). Wait check:
   `ttp detach --check /home/smarton/fasth3/tt-metal/tt-project/state/runs/7031/tail1777.rc`.
 
-Next step (exact), once tail1777.rc is there:
+## Calm-host timing job (coordinator's steer of 11:15 PST 12-13, acked 11:16 PST)
+
+- Why: the first job's seconds were taken at load 50-115 (the box read load1 6.6 at 11:15 PST, after the job), so
+  they cannot say whether 2 + 2 is under 8.0 s. One timing-only job: the first job's 12 tokens again under label
+  em-c1777 (as served, 3+2, 2+2; a warm-up each, seeds 44, 42, 43; one model load, body 570 s), sent when the box's
+  load1 is under 20 with the lane lock free (at most 15 min of waiting without the lock, then anyway with the load
+  stated). No quality read: only latent hashes against the first job.
+- Scripts: calm1777.sh (waits for fin/fetch.done first, so the quality rows are not delayed), calmsame1777.py,
+  secs1777.py <label>. Detached 11:19 PST in run 7031 as calm1777. Log: runs/7031/calm1777.log (CALM_END rc=),
+  /home/smarton/fasth3/data/stream-2p2/calm/{wait.txt,load-before-submit.txt,chain.log,SAME.txt},
+  /home/smarton/fasth3/data/stream-2p2/SECONDS-calm.md. Its files on the box are under t1777/ (ledger 9979).
+- In the ROWS note it is a line of its own: seconds per seed and mean per arm with the host load, the measured gap to
+  8.0 s, and 'reconcile: per-step x steps + stages = whole clip, residue named' for 2 + 2. It changes no line of the
+  verdict. Task 1778 (brightness constant) waits for this box: never hold the lock while waiting.
+- Obligation o831: `ttp obligation progress o831 "<evidence>"` at least every 2 h; `ttp obligation receipt o831` once
+  the ROWS note and the pairs are delivered and checked.
+- Wait check for both: `ttp detach --check <runs/7031>/tail1777.rc <runs/7031>/calm1777.rc`.
+
+Next step (exact), once tail1777.rc and calm1777.rc are there:
 1. `tail -n 2 /home/smarton/fasth3/data/stream-2p2/{fin/fin.log,eq/eq.log,post/post.log}` (FIN_END, EQ_END, POST_END rc=0).
 2. `python3 tt-project/t1777/verdict1777.py > /home/smarton/fasth3/data/stream-2p2/VERDICT.md` (last line VERDICT_END);
    read /home/smarton/fasth3/data/stream-2p2/measures/em-b1777/TABLE.md (VBench device rows; a 2+2 line within 0.002 of
@@ -39,7 +57,9 @@ Next step (exact), once tail1777.rc is there:
    "[Authored by AI]": keys = 3+2's with MINIMAX_H3_LOWRES_STEPS=2; seconds; "a split recipe for first+last and stream
    clips is served only on the owner's agent's word after the serving project's one-box proof and the agent's look at its
    clips"), then `ttp note "SENT stream 2+2: <note id>"`. If not: send nothing, name the figure and seed.
-4. Box cleanup under `ttp lock --cpu yyz2-d30u08`: rm my files (ledger 9979's undo), `ttp machines change close 9979`;
+3b. Calm job: `tail -n 3 runs/7031/calm1777.log`, SECONDS-calm.md and calm/SAME.txt (CALMSAME_END rc=0) into the ROWS note;
+   box-hours row is added by the chain.
+4. Box cleanup (after both the fetch and the calm job are done) under `ttp lock --cpu yyz2-d30u08`: rm my files (ledger 9979's undo), `ttp machines change close 9979`;
    tree-3dba04a274bc and ledger 9974 only if no other tasks/*.env names it and no process uses it, else extend 9974.
 5. `tp-commit --check`; result.json (cells s42, s43, s44; no_push; message = the whole answer).
 
