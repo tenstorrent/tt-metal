@@ -1,0 +1,13 @@
+ROWS adapter scene2 console: owl scene, 10 s, TT Console LightX2V (model tenstorrent/minimax-h3-fl2va-lightx2v, its adapter is v1.2 by our records) rendered from the same start picture with task 1745's script, Console seeds 42 and 43, about 21 s each from submit to file. Console brightens on this scene at 10 s, by as much as our tree does with either adapter.
+Line B1, bright end against the start picture at frames 2 / 8 / 24 / 120 / last, grey levels full range, bar 2.0:
+Console seed 42: +0.47 +0.93 +1.75 +5.94 +7.34 (gains, MISSED)
+Console seed 43: +0.47 +0.93 +1.51 +5.59 +7.80 (gains, MISSED)
+ours v1.3 seed 42: +0.47 +0.70 +1.40 +6.40 +6.87 (partly, MISSED); seed 43: +1.05 +1.51 +1.86 +5.01 +5.47 (gains, MISSED)
+ours v1.2 seed 42: +1.05 +1.28 +1.63 +6.64 +7.22 (gains, MISSED); seed 43: +0.70 +0.93 +1.16 +5.82 +8.03 (partly, MISSED)
+Grey-wall window, frame minus picture at frames 0 / 24 / 120 / last:
+Console seed 42: -1.83 -0.80 +1.75 +3.61; seed 43: -2.00 -1.16 +2.44 +5.72
+ours v1.3 seed 42: -2.01 -1.83 +3.88 +4.53; seed 43: -1.81 -1.05 +1.77 +2.12
+ours v1.2 seed 42: -0.83 -0.41 +4.07 +5.01; seed 43: -1.10 -0.61 +4.00 +7.04
+Which encode: Console's figures are from its delivered file as it came (h264, 1344x768, 243 frames, 24 fps, about 1.8 Mbit/s, range untagged and read as limited); the same file through our one encode step (x264 veryfast crf 17, a second generation) gives +7.22 and +7.80 at the last frame and the wall within 0.04. Ours are from the one encode of our own frames.
+Limits: Console's seed is another deployment's noise, so its clips are samples beside ours, not pairs; two seeds; no person watched the clips: I looked at the last-minus-first picture (the still background is lighter all over, the camera stays) and the car-door strip of Console's clips.
+Files: /home/smarton/fasth3/data/adapter-v12-scene2/console/ (clips/, delivered/, enc/, rows/, read.txt, win243.txt). Written 09:29 PST.

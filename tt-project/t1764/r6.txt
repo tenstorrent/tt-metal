@@ -1,0 +1,8 @@
+Adapter v1.2 against v1.3, owl scene, last rows: VBench (subject / background / imaging, v1.3 | v1.2, same noise).
+10 s seed 42: 0.976 0.983 0.757 | 0.969 0.983 0.754
+10 s seed 43: 0.976 0.984 0.755 | 0.971 0.981 0.751
+5 s seed 42: 0.965 0.980 0.749 | 0.966 0.980 0.755
+5 s seed 43: 0.962 0.987 0.751 | 0.963 0.981 0.752
+At 10 s v1.2 is 0.005 to 0.007 lower on subject consistency on both seeds, the same side as on the hedgehog (0.007 to 0.009). At 5 s the two are level. Background and imaging differ by at most 0.006 with no steady side.
+With this the owl scene is complete: v1.2 does not hold the bright end where v1.3 gains (both brighten by 5 to 8 grey levels late in the 10 s clip, neither at 5 s on seed 42), v1.2 carries more hiss and a little less background detail, and it costs no time. No person has watched the pair videos; I read stills and crops. Pairs: /home/smarton/fasth3/private/adapter-v12/scene2/pairs/
+[Authored by AI]

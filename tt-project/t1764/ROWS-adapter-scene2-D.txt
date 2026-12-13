@@ -1,0 +1,6 @@
+ROWS adapter scene2 D: owl scene, VBench by fasth3-score on yyz2-c31u02 (8 of 8 scored, ended 09:16 PST), subject_consistency / background_consistency / imaging_quality, v1.3 | v1.2:
+10 s seed 42: 0.976 0.983 0.757 | 0.969 0.983 0.754
+10 s seed 43: 0.976 0.984 0.755 | 0.971 0.981 0.751
+5 s seed 42: 0.965 0.980 0.749 | 0.966 0.980 0.755
+5 s seed 43: 0.962 0.987 0.751 | 0.963 0.981 0.752
+Read: at 10 s v1.2 is 0.005 to 0.007 lower on subject consistency on both seeds (hedgehog scene, task 1757: 0.007 to 0.009 lower); at 5 s the two are level on subject (0.001 apart). Background and imaging are within 0.006 either way, with no steady side. The rule (tt-project/t1712/RULE.txt line D) has no record row for LightX2V start-picture clips, so there is no pass line here: the adapters are read beside each other from the same noise. Logs: /home/smarton/fasth3/data/adapter-v12-scene2/vb/. Correction: my rows note said the scoring ran at 09:25 PST; it started at 09:14 PST.

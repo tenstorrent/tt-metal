@@ -189,3 +189,18 @@ chain.log and the ab2 logs when the chain ends. Line D list is written: `/home/s
 `ttp detach vb1764 --idle-ok "waits on the scoring host" -- tt-project/harness/bin/fasth3-score --list <that file>`).
 rd1764.sh has not run on the lane yet (first run is t1764after2): on `RD ... failed` lines read `<lane>/t1764/rdw/rd-*.log`.
 Hand-off of run 6994: waiting on `ttp detach --check tt-project/state/runs/6994/t1764after2.rc`.
+
+## Run 7001, state at 09:30 PST
+Done and sent: `FIRST: adapter scene2`, `ROWS adapter scene2:` (ROWS-adapter-scene2.txt), `ROWS adapter scene2 D:`
+(ROWS-adapter-scene2-D.txt; 8 of 8 scored, vb/ logs), owl hiss and fair detail, `ROWS adapter scene2 console:`
+(ROWS-adapter-scene2-console.txt). Thread 94062a9a6b1a3695 replies to the serving project: r4.txt ff6b2ed2f0bbec30,
+r5.txt 0a49d49c6ad99d97, r6.txt 975765a802406f3e, r7.txt 37e033f9deacfa0d (the Console row; rows only).
+Coordinator update 09:22 PST: scene-2 rows are in chat c3897f6, do not repost; step 1 (thread note) was done before it;
+step 2 (Console) done: console1764.py rendered ttc-lx-ows-a-s42 / -s43 (about 21 s each), consoleread1764.sh read them
+(console/read.txt; windows with the true last frame in console/win243.txt, WIN1764_N=243). Console brightens: bright end
++7.34 / +7.80 at the last frame, wall +3.61 / +5.72 against the picture.
+Lane: v1.2 fold removed (63G, ledger 9953 closed). Open: ledger 9959 (frames freed, 73 files 27.5 GB, undo none) and
+9952 (lane folder t1764). Raw clips with sound are only on the lane (out/t1764v1{2,3}-served/*lows*.mp4); the local
+encodes carry no sound. Copy job cp1764b (detached, shared lock) waits behind 3 device jobs in the lane's queue.
+Device jobs used: 3 of 4. Next: clean1764.sh (detached: copy, check sha256, remove the lane folder, close 9952),
+close 9959, box-hours rows, tp-commit, obligation o759 receipt, result.json (status done, message, cells, no_push).
