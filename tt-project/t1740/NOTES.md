@@ -798,5 +798,6 @@ NEXT (in this order):
    (B1 at 8/24/96/194 against 2.0, beside ours +2.10 / +2.10 / +2.45 full range), notes `ROWS swap next:`, replies to
    sulphur (`ttp note --reply 2d7faed7a749c5f4`), removes /mnt/raid/smarton/fasth3-t1740 on yyz2-c31u02, closes ledger
    9900, ends hb1770b if it still runs, `ttp obligation receipt o772`.
-3. A new note of Quad on calm CPUs (see `grep b76d6243d0f0a119 ~/.tt-project/upstream.jsonl` and Quad's later notes):
-   act as above.
+3. Quad answered at 13:18 PST (note 418ad8582fcce965, and 3d0f984381bba58d of 13:07 PST): its own re-check counted 0
+   chip holders, its smoke runs, "No CPU pause and no reboot are needed"; the process its first check counted was not
+   the render (the check logged only a count). Nothing left to do for Quad unless a new note asks.
