@@ -213,3 +213,19 @@ steps 4-5 of the spec.
 - After CHAIN_END rc=0: `T1738_KEY=pair2 tt-project/harness/bin/fasth3-cpu tt-project/t1738/post1738.sh` (detached), then
   `T1738_KEY=pair2 tt-project/t1738/vb1738.sh` and the scoring list through fasth3-score (detached), ROWS note, then landing
   (ponytail, slop, checks, `ttp push --detach` from ttp/t1738-land2) or the miss table.
+
+## Run 6823, state at 00:24 PST 12-13 (after compaction 7)
+
+- Pair job 2 done: key `pair2`, job t1738kpair21-080907 on yyz2-d30u08, tree 94b7a8b198b3, build a29b7b89691c (both arms),
+  one job, one model load, CHAIN_END rc=0, twin equal by bytes. Records and clips: `/home/smarton/fasth3/data/flash-floor-79872/out/pair2`.
+- Seconds a clip, head (n, floor at 79872) against base (b, table): seed 42 15.51 / 16.42, seed 43 15.47 / 16.41,
+  seed 44 15.87 / 16.42: faster by 0.91, 0.94, 0.55 s. Kernel builds 0 in all timed rows, none first of kind.
+- Bytes: plain s44 = c s44 = the lanes' twin (latent 4f8fb198, frames 1130b80f, sound e72f3fe5).
+  Portrait q (head) = r (base): latent 2a06c41c, frames b78e196f, sound 3ca8f841. Seconds q 17.64, r 17.28 (one clip each).
+- Land branch `ttp/t1738-land2` head b81e9c0ca24f (94b7a8b198b3 + comments only); ponytail pass on 94b7a8b198b3
+  (`$TTP_RUN_DIR/ponytail.json`). Ledger entry #9851 for the staged tree on yyz2-d30u08.
+- Running detached (run folder 6823): `post1738` (measures, judge, sheet: writes ROWS-pair.md and
+  `/home/smarton/fasth3/private/flash-floor-79872/`), `vb1738` (fasth3-score --list vb.list, 12 rows).
+- Next: when post1738.rc and vb1738.rc exist: read `/home/smarton/fasth3/data/flash-floor-79872/ROWS-pair.md`, add the
+  build line, the `gap:` line (target 8.0 s) and the VBench rows, send the ROWS note, then land from `ttp/t1738-land2`
+  (rebase if the tip moved; `ttp push --detach`) if every line holds on every seed, else the miss table and no push.
