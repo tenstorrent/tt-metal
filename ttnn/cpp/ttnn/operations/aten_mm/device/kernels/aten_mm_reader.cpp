@@ -1437,4 +1437,8 @@ void kernel_main() {
             cb_push_back(cb_partial_gather, gather_tiles);
         }
     }
+    // Every write (the injectors' multicasts, NoC zero fills) acked and every atomic (the ring receivers' readiness
+    // acks) retired before the kernel ends: the next kernel's barriers on this core count from these counters.
+    noc_async_write_barrier();
+    noc_async_atomic_barrier();
 }

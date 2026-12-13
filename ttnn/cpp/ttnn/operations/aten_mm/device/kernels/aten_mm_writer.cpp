@@ -527,6 +527,7 @@ void kernel_main() {
     {
         MaybeDeviceZoneScope("writer_final_barrier");
         noc_async_write_barrier();
+        noc_async_atomic_barrier();  // no atomic in flight at the end either (the next kernel counts from here)
     }
     resync_noc_reads_after_reader();
 }
