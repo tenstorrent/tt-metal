@@ -21,6 +21,8 @@ SPEC = {
 FIXED = {"A text": 0.15, "A leaves": 0.15, "B1 offset": 2.0, "B1 ends": 2.0, "B2 soft f8": 0.90, "B2 soft f24": 0.90, "B3 last offset": 2.0}
 DEC = {"A": 2, "B1": 1, "B2": 2, "B3": 1, "D": 3, "C": 2}
 # line E, read by the worker from stills (frames 0, 8, 24, 120, last of seed 44); no person watched. "" = nothing named.
+_EQ = os.path.join(os.path.dirname(os.path.abspath(__file__)), "eq1745.json")
+EQ = json.load(open(_EQ)) if os.path.exists(_EQ) else {}  # eq1745.py's figures: the pulse line at equal encode (order 5185)
 E_CONSOLE = json.load(open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "lineE1745.json"))) if os.path.exists(
     os.path.join(os.path.dirname(os.path.abspath(__file__)), "lineE1745.json")) else {}  # fmt: skip
 # (n, row, key, kind, rule file, mode, text pair label, verdict by RULE.txt as task 1712 recorded it, our line E defect)
@@ -31,7 +33,7 @@ ROWS = [
     (4, "10Eros-Max text, two-pass", "emt2p", "t", None, None, "emt", "PASS by the letter (stills alone)", ""),
     (5, "Flash first+last", "fle", "e", "fl", "t1712fl-served-ex4s-n243-f6-e", None, "MISS: B1, B3", ""),
     (6, "Flash start picture", "fla", "a", "fl", "t1712fl-served-ex4s-n243-f6-a", None, "MISS: B1, A (three-seed mean)", ""),
-    (7, "Flash text", "flt", "t", None, None, "flt", "NO VERDICT (C unreadable at seed 42)", None),
+    (7, "Flash text", "flt", "t", None, None, "flt", "NO VERDICT (C unreadable at seed 42)", ""),  # E read by task 1745 (ours-flt-s44.png)
     (8, "HyperFlow 8 first+last", "hfe", "e", "hf", "t1712hf-served-hex4s-n243-f8-e", None, "MISS by little: A, B1", ""),
     (9, "HyperFlow 8 start picture", "hfa", "a", "hf", "t1712hf-served-hex4s-n243-f8-a", None, "MISS: B1 at frame 24 only", ""),
     (10, "HyperFlow 8 text", "hft", "t", None, None, "hft", "MISS by the letter: C, D imaging", ""),
@@ -399,6 +401,23 @@ def main():
         ccol.append("E " + (ec or "nothing named" if ec is not None else "not read"))
         rcol.append("E " + er + (f" (ours: {e_ours})" if e_ours else ""))
         drows.append(f"| {n} | E stills | {e_ours or ('nothing named' if e_ours is not None else 'not in the section')} | {ec or ('nothing named' if ec is not None else 'not read')} | a named defect | {er} | |")
+        # pulse (order 5185 and the addendum: a line of its own, read at equal encode; RULE.txt has no pulse line)
+        _el = EQ.get(key, {}).get("lines", {})
+        pe = _el.get("pulse still") or _el.get("pulse whole")
+        if pe and pe.get("reading eq-enc vs delivered") and all(isinstance(x, (int, float)) for k in ("ours eq-enc", "Console delivered") for x in pe[k]):
+            po, pc = (statistics.mean(pe[k]) for k in ("ours eq-enc", "Console delivered"))
+            lines["pulse"] = pe["reading eq-enc vs delivered"]
+            ccol.append(f"pulse {pc:.3f} (as delivered)")
+            rcol.append(f"pulse {lines['pulse']} (ours {po:.3f} at Console's bit rate)")
+            drows.append(f"| {n} | pulse ({'still area' if 'pulse still' in _el else 'whole frame'}), equal encode | {po:.3f} | {pc:.3f} | none in RULE.txt | {lines['pulse']} | order 5185 |")
+        # line A at equal encode (RULE.txt's dated line of 12-13, message id 5154; the addendum): the verdict reads it there
+        fa = [(_el.get(k) or {}).get("reading eq-enc vs delivered") for k in ("flick text", "flick leaves")]
+        if lines.get("A") and all(fa):
+            a1 = lines["A"]
+            lines["A"] = "worse" if "worse" in fa else ("level" if "level" in fa else "better")
+            rcol.append(f"A at equal encode: {lines['A']} (text {fa[0]}, leaves {fa[1]}); at one crf-17 encode on both sides: {a1}")
+            if lines["A"] != "worse":
+                wf = [(a, h) for a, h in wf if not a.startswith("A ")]
         applies = [ln for ln in lines]
         readl = [ln for ln in applies if lines[ln]]
         openl = [ln for ln in applies if not lines[ln] and not (ln == "C" and kind != "t")]

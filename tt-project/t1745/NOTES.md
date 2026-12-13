@@ -211,3 +211,13 @@ Next, in order:
   all ours, no symlink, no mount point, no process in it; the 60 encodes and 249 figure files equal by sha256 to the
   copy in `/home/smarton/fasth3/data/console-lines/eq35/`); ledger entry 9888 closed.
 - Left: result.json only.
+
+## State 03:09 PST 12-13: corrections after the two ROWS notes, then hand-off
+
+- Row 7 (Flash text): line E read by this task from `/home/smarton/fasth3/data/console-lines/stills/ours-flt-s44.png` (level). The verdict now also counts
+  pulse at equal encode (`table1745.py` reads `eq1745.json`): row 7 is worse on pulse alone (0.600 against 0.261), so 0 of 14 rows clear every line.
+- Line A of start-picture and first+last rows is read at equal encode in the verdict (coordinator update 03:07 PST, message id 5154): dated line 62 of
+  `tt-project/t1712/RULE.txt`. Row 1's A: worse to level; row 8's: level to better; no verdict changes.
+- Message 5205's line (source: task 1736) stands in TABLE.md's section 'Against TT Console LightX2V' (the bullet 'The two stock first+last figures').
+- Lane folder on yyz2-d35u02 removed 03:02 PST (checked again: gone), ledger change 9888 closed. DONE file's reading line updated.
+- Correction note sent 03:09 PST. Nothing is left but the hand-off (result.json of run 6905).
