@@ -19,9 +19,17 @@ On the box since 10:16:06 PST under the lock.
 - Check clips: a and b of tt-project/t1758/picks.tsv; CPU rows in /home/smarton/fasth3/data/scorer-wide/out/cpu-run1.json.
   Tolerance: subject 0.003, background 0.004, imaging 0.002, motion 0.002, dynamic 0.
 
-## Next step
-1. When score-device.rc exists: read check/{a,b}.log, device minus CPU per dimension against
-   /home/smarton/fasth3/data/scorer-wide/out/cpu-run1.json; note `ROWS score-device:` with the seconds a clip (send log).
-2. Holds: `ttp machines change edit 9949 --expires 2027-01-10T12:00:00-08:00`; check the box has no in-t1774-check* folder and 9968 is closed.
-   Does not hold: take the rule out of the usage text of bin/fasth3-score (a second harness commit) and say what differs.
-3. tp-commit tt-project/t1774 (list, logs, notes); result.json with `message`, cells route and first-job-check, no_push.
+## Result (12-13 10:20 PST): the device route holds
+Check job on yyz2-c21u08: 10:16:06-10:17:44 PST, 100 s, rc 0, one job (box1758.sh folder mode, its first device run).
+Device minus CPU (CPU rows: /home/smarton/fasth3/data/scorer-wide/out/cpu-run1.json), tolerance in brackets:
+| clip | subject (0.003) | background (0.004) | imaging (0.002) | motion (0.002) | dynamic (0) |
+| a (camera motion) | -0.000021 | -0.000412 | +0.000513 | -0.000008 | 0 (1 both) |
+| b (start picture) | -0.000051 | -0.000021 | +0.000011 | +0.000012 | 0 (0 both) |
+Scorer seconds: 53 s clip a (first of the process), 25 s clip b. Pairs over 18.0: a 80, b 11 of 80 (flips at 20): no CPU-RESCORE line.
+Files: check/{a,b}.log (the VB lines), check/tt-run1.json (the result file), check/send-1.log (the job's output).
+After the job: folder in-t1774-check.list-e6ec8315 and its results are gone from the box (ls 10:19 PST), ledger entry 9968
+closed by the helper 10:17 PST, 100 s in box hours, ledger entry 9949 now ends 2027-01-10 12:00 PST.
+The rule stays in the usage text (harness commit b4fbcf48). Nothing is left to do but the hand-off.
+
+From now on: `ttp detach <name> --idle-ok "waits on the yyz2-c21u08 lock" -- tt-project/harness/bin/fasth3-score --device --list FILE`
+(one clip: `tt-project/harness/bin/fasth3-score --device <clip.mp4> <tag> [dims]`).

@@ -1,0 +1,8 @@
+box1758 10:16:06 PST: job folder-in-t1774-check.list-e6ec8315-r1 run 1: budget 570 s, load 3.81 5.44 8.38, 32 chips, jit cache 2 entries, clips 2
+box1758 10:17:07 PST: running 63 s: 18:16:23 loaded: {"load_wall_by_dim": {"subject_consistency": 10.57, "background_consistency": 3.49, "imaging_quality": 1.0, "motion_smoothness": 0.17, "dynamic
+box1758 10:17:44 PST: job folder-in-t1774-check.list-e6ec8315-r1 run 1 ended rc 0 after 100 s, load 8.77 6.76 8.56
+18:16:23 loaded: {"load_wall_by_dim": {"subject_consistency": 10.57, "background_consistency": 3.49, "imaging_quality": 1.0, "motion_smoothness": 0.17, "dynamic_degree": 0.23}, "load_wall_s": 15.5, "mesh": {"shape": "MeshShape([8, 4])", "devices": 32}, "torch_threads": 32}
+18:17:16 CLIP a nth 1 wall 53.2 s: subj=0.8515237324124525/2.2s back=0.9200179528845244/0.4s imag=0.6991294159123927/4.5s moti=0.9857929497637338/28.9s dyna=1.0/16.9s
+18:17:40 CLIP b nth 2 wall 24.5 s: subj=0.978358644222425/1.0s back=0.980763931289192/0.1s imag=0.7856234769467955/1.7s moti=0.9948091443429271/13.9s dyna=0.0/7.5s
+18:17:40 RESULT DONE
+18:17:40 closed
