@@ -535,3 +535,33 @@ fl2v adapter: 4 steps, Euler, video / audio shift 6 / 3, strength 1.0, 1344x768,
 (5 s). The card never names v1.3 (the file is in the listing, "Release updated FL2V and REF2V BF16 and ComfyUI LoRAs"); its
 v1.0 command passes alpha 128, our reference and fold use the v1.3 file's own alpha 8.0 at rank 128 (not checked beyond that).
 Facts for the result: handoff/parts.md.
+
+## Run 6991 (task 1770), state at 08:51 PST 12-13
+
+Done this run:
+- Fourth swap row read (4 s, 107 frames, seed 44; full range, bright end at frames 8 / 24 / 96, dark end in brackets;
+  file /home/smarton/fasth3/data/t1740/swap/xdec4s-read/b1.txt):
+  device latent + device decode    +1.16 / +0.93 / +0.93 (-0.82/-0.70/-0.35) worst 1.66 holds
+  device latent + authors' VAE     +0.82 / +0.58 / +0.70 (-0.47/-0.58/-0.23) worst 1.31 holds
+  authors' latent + device decode  -0.00 / -0.12 / -0.70 (+0.12/+0.23/+1.86) holds
+  authors' latent + authors' VAE   -0.12 / -0.35 / -0.82 (+0.23/+0.35/+1.98) worst 1.98 holds
+  The bright end follows the latent (denoising half); the decoder moves it by 0.1-0.35. Nothing exceeds the bar at 4 s.
+  Earlier sent figures (-0.0/-0.1/-0.6, +1.0/+0.8/+0.8) were limited range. NOT yet noted: `ROWS swap:` and the reply to
+  sulphur (`ttp note --reply 94062a9a6b1a3695`).
+- Length rows in full range: /home/smarton/fasth3/data/t1740/swap/read/len-b1-full.txt (10 s: +2.10/+2.10/+2.45 MISSED).
+- Lane folders of task 1740 removed (ledger 9942, 9941 closed) one minute before the update below.
+- Update 08:42 PST (message id 5326): port arms on a device, ahead of everything else. Rule line: RULE.txt (commit
+  31edeb476bb2). Notes RATE and BOX sent; box yyz2-d30u08.
+
+Port-arm plan (nothing edited, staged or sent at 08:51 PST):
+- job1740.sh: label endings `-served-mm4` (MINIMAX_H3_SDPA_MM_FIDELITY=HiFi4) and `-served-mm4all` (plus
+  MINIMAX_H3_QKV_MM_FIDELITY and MINIMAX_H3_FF_UP_MM_FIDELITY at HiFi4), env from the label (the env file refuses unknown
+  lines), keys check with HiFi4. drive1740.py: arm_refusal allows the keys under T1770_MM; a `T1770 mm` proof line.
+  send1740.sh: LABEL from T1740_LABEL.
+- Labels: stock `t1770lx-served`, (a) `t1770lx-served-mm4`, a2 `t1770lx-served-mm4all`;
+  plan `lex4s-n243-f4-a-s44,lex4s-n243-f4-a-s42`; budget 570; one process per arm.
+- Stage: `bash tt-project/t1740/swap/send1740.sh stage yyz2-d30u08` + a new machine change entry (undo: cleanlane1770.sh).
+- Read: dark96.py (0/8/24/96), darkL.py with DARK_LAST=120 and 194, b1any.py -> full range; note `ROWS port arm a:` and
+  `ttp note --reply 2d7faed7a749c5f4`. a2 only if (a) stays at or over +2.0. (b): read the fold's rounding in
+  weights_minimax_h3.py (no switch seen in a first grep) -> `NEED code: fold precision` with a host-side figure.
+- Long reference lxlong243b on yyz2-c31u02 still running (check as above); ledger 9900 to renew.
