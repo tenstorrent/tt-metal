@@ -237,3 +237,21 @@ Next step (exact):
   notes `FIRST: flash dense-tail` and `ROWS flash dense-tail: ...`, TABLE.md rows, `ttp obligation receipt o749`.
 - Hand-off by 10:40 PST. If the chain still runs then: `waiting`, retry_when
   `/home/smarton/fasth3/tt-metal/tt-project/harness/bin/ttp detach --check /home/smarton/fasth3/tt-metal/tt-project/state/runs/7002/tail1762.rc`.
+
+## State at 09:42 PST (run 7002, after the 5th compaction)
+- Chain `tail1762` (pid 2897507, started 09:24:29 PST) still waits at its staging step in the yyz2-c21u08 lock queue
+  (task 1772 held the box from 09:35 PST, task 1764 next). No dense-tail clip exists yet.
+  Other boxes at 09:36 PST: yyz2-d35u02 held by Quad task 15777, yyz2-d30u08 by Quad task 15829; f201, f202 and
+  om-f3-gbh02: `fasth3-warm-cover` exits 75. So yyz2-c21u08 stays the route.
+- Console clips of the cafe prompt (text alone, LightX2V, seeds 42 and 43) are made (`console1762.py`):
+  `/home/smarton/fasth3/data/flash-still/console-text/clips/ttc-lx-st1s-t-s4[23]/` (20.4 s and 19.3 s submit to file).
+  Read (`consoleread1762.sh`, crf 23, each clip's own still area of 2.5% of the frame): seed 42 0.0367, seed 43 0.0282
+  (exported seed 42 0.0590). Beside it: stock Flash 0.0192 / 0.0111, the 2-6 arm 0.1779 / 0.1654. Note sent 09:41 PST.
+- RULE.txt block 5 (written before the Console read): on text the Console branch is the arm under Console's clip of the
+  same seed, on both seeds; a tail that holds only that way is reported as "under Console's, over stock's".
+- `rows1762t.py` prints the Console rows and both branches. `after1762t.sh` runs detached (`after1762t`): it waits for
+  `runs/7002/tail1762.rc`, then runs post1762t.sh and writes `/home/smarton/fasth3/private/flash-still/rows/dt/rows.txt`.
+  Its rc file: `tt-project/state/runs/7002/after1762t.rc`.
+- Next step: hand off `waiting` on that rc file (waiting.json). On the wake: read rows/dt/rows.txt, look at the pairs
+  `pairs/tail-*`, notes `FIRST: flash dense-tail` and `ROWS flash dense-tail: ...`, TABLE.md rows,
+  `ttp obligation receipt o749`, the text VBench rows if `runs/6992/vb1762text.rc` exists, then the `done` hand-off.
