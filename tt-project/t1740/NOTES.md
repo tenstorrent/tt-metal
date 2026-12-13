@@ -605,3 +605,30 @@ Port-arm plan (nothing edited, staged or sent at 08:51 PST):
   weights; weight memory doubles.
 - Next: note `NEED code: fold precision` (with a host figure bf16 vs fp32 if cheap); when chain reads exist: note `ROWS port arm a:`
   + reply to sulphur `--reply 2d7faed7a749c5f4`; then clean the lane (#9962); hand off `waiting` on lxlong243b by 10:03 PST.
+
+## Run 6991, 09:13 PST 12-13: stock job done, fold figure done (6th compaction)
+
+- CORRECTION to the section above: on yyz2-d30u08 the served job logs `exp_ring=False` (proof line of port-stock-2:
+  `exp_ring=False sdpa_cfg=HiFi2 blocks_hifi4=0/50 sdpa_mm=None qkv=HiFi2`). The ring joint op runs
+  (`ttnn.transformer.ring_joint_scaled_dot_product_attention`, attention_minimax_h3.py about 905-921), and its program
+  config takes `MINIMAX_H3_SDPA_MM_FIDELITY`. So the env key IS effective on this lane; arm a sets the key and the
+  compute config (driver patch). The arm's proof line should read `sdpa_cfg=HiFi4` and `sdpa_mm=...HiFi4`.
+- Stock job port-stock-2 (yyz2-d30u08, tree 3dba04a274bc): rc 0, device part 129 s, whole send 415 s (the fetch of
+  `out/` under the lane lock is slow). Clips in /home/smarton/fasth3/data/t1740/swap/out/t1770lx-served/.
+  Seconds (secs1770.py): clip 1 cold seed 44 whole 34.30 s; clip 2 steady seed 42 whole 10.98 s = 4 x 2.244 + before
+  0.55 + after 1.46 (residue 0.00), decode device 0.70 s, host load1 32.7. Gap to the 8.0 s target: 2.98 s.
+- Chain chain1770 (detached, log and rc in tt-project/state/runs/6991/) went on at 09:10 PST to the stock read
+  (/home/smarton/fasth3/data/t1740/swap/read/port-t1770lx-served.txt) and arm a (label t1770lx-served-mm4, job tag port-mm4).
+- Fold figure DONE: /home/smarton/fasth3/data/t1740/fold/foldfig.txt (foldfig.py, 48 of 312 targets, blocks 0, 8, .., 48, 49).
+  Median over the sampled targets, folded weight rounded as the device folds it (stochastic to bf16) against fp32:
+  v1.3: |delta|/|W| 0.0001; rounding error / |delta| 3.86 (stochastic), 0.94 (nearest); 96% of elements have a delta
+  under half a bf16 step; output error / |delta x| 4.6 for random x, 0.14 for x in the delta's row space (worst 1.77).
+  v1.2: 0.0001; 5.18; 0.97; 98%; 6.4; 0.35 (worst 1.61).
+  Reading: the rounding noise is 4 to 5 times the adapter's own delta in Frobenius norm and 14% (v1.3) to 35% (v1.2)
+  of the adapter's effect in the directions it acts on. Nearest rounding would drop almost the whole delta (0.94).
+  Not tested on a device. No switch exists: it needs code (see the fold read in the section above).
+- New files: tt-project/t1740/foldfig.py, tt-project/t1740/swap/secs1770.py.
+- NEXT: note `NEED code: fold precision`; when port-t1770lx-served.txt and port-t1770lx-served-mm4.txt exist: check
+  the mm4 proof line, `python_env/bin/python tt-project/t1740/swap/secs1770.py t1770lx-served t1770lx-served-mm4`,
+  note `ROWS port arm a:`, reply to sulphur (`ttp note --reply 2d7faed7a749c5f4`), `ttp obligation progress o772`.
+  Then clean the lane (cleanlane1770.sh yyz2-d30u08 9962 under `ttp lock yyz2-d30u08`), wait on lxlong243b.
