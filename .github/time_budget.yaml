@@ -81,12 +81,12 @@ ttnn:
   sanity:
     wh_n300_civ2: 290
     bh_p100: 545
-    bh_p150b_civ2: 570
+    bh_p150b_civ2: 602
     bh_quietbox_2: 65
     bh_p300: 15
     wh_llmbox_civ2: 40
     sim_wh_n150: 755
-    sim_bh_p150: 740
+    sim_bh_p150: 744
     sim_quasar: 75
   unit:
     wh_llmbox: 50
@@ -194,7 +194,7 @@ shield:
     bh_p150: 100
     bh_p150b_civ2: 90
   unit_tier3:
-    bh_p150b_civ2: 70
+    bh_p150b_civ2: 82
     bh_p150: 2
   device_perf:
     wh_n150: 180
@@ -425,7 +425,7 @@ models:
     wh_n150: 91
     wh_n300: 30
     wh_galaxy_perf: 85
-    bh_p150: 60  # +5: GPT-OSS 20B unit tests 10 -> 15 min (the one-copy prefill tests)
+    bh_p150: 61  # +5: GPT-OSS 20B unit tests 10 -> 15 min (the one-copy prefill tests)
     bh_quietbox_2: 15  # +5: GPT-OSS 20B unit tests 10 -> 15 min (the suite takes ~10 min)
   unit_tier3:
     wh_llmbox: 97
