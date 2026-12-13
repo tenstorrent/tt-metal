@@ -94,8 +94,9 @@ void check_not_in_place(const AtenMmInputs& t) {
                buf->address() == out->address();  // smuggled-rta-ok: aliasing check, never a kernel argument
     };
     TT_FATAL(
-        !aliases(t.a) && !aliases(t.b) && !(t.bias.has_value() && aliases(*t.bias)),
-        "aten_mm: output_tensor must not share memory with a, b or bias (in place is not supported)");
+        !aliases(t.a) && !aliases(t.b) && !(t.bias.has_value() && aliases(*t.bias)) &&
+            !(t.residual.has_value() && aliases(*t.residual)),
+        "aten_mm: output_tensor must not share memory with a, b, bias or residual (in place is not supported)");
 }
 
 void check_output(const AtenMmParams& attrs, const AtenMmInputs& t) {
@@ -195,6 +196,35 @@ void check_support(const AtenMmParams& attrs, const AtenMmInputs& t, bool fp32_d
     if (a.layout() != Layout::TILE) {
         throw UnsupportedAxisValue(fmt::format("aten_mm: layout={} not in SUPPORTED [TILE]", a.layout()));
     }
+    if (t.residual.has_value()) {
+        const Tensor& r = *t.residual;
+        if (r.dtype() != a.dtype() || r.layout() != a.layout()) {
+            refuse("aten_mm: residual must have A's dtype and layout, got {} / {}", r.dtype(), r.layout());
+        }
+        if (!is_device_tensor(r)) {
+            refuse("aten_mm: residual must be on device");
+        }
+        if (!is_dram_interleaved(r.memory_config())) {
+            refuse("aten_mm: residual must be DRAM interleaved, got {}", r.memory_config());
+        }
+        const TensorSpec out_spec = AtenMmDeviceOperation::compute_output_specs(attrs, t);
+        if (r.logical_shape() != out_spec.logical_shape()) {
+            refuse(
+                "aten_mm: residual must have the output's shape {}, got {}",
+                out_spec.logical_shape(),
+                r.logical_shape());
+        }
+        if (a.dtype() != DataType::BFLOAT16) {
+            throw UnsupportedAxisValue(fmt::format(
+                "aten_mm: a residual needs a bfloat16 A (the float32 kernels have no epilogue), got {}", a.dtype()));
+        }
+    }
+    if (attrs.activation != AtenMmActivation::NONE && a.dtype() != DataType::BFLOAT16) {
+        throw UnsupportedAxisValue(fmt::format(
+            "aten_mm: activation={} needs a bfloat16 A (the float32 kernels have no epilogue), got {}",
+            static_cast<uint32_t>(attrs.activation),
+            a.dtype()));
+    }
     if (block_float_b && attrs.transpose_b) {
         throw UnsupportedAxisValue(
             fmt::format("aten_mm: a {} B stored transposed (transpose_b) is not supported", b.dtype()));
@@ -216,6 +246,8 @@ void AtenMmDeviceOperation::validate_on_program_cache_miss(
     check_support(attrs, t, /*fp32_dest_acc_en=*/true);
     TT_FATAL(t.b.device() == t.a.device(), "aten_mm: b must be on a's device");
     TT_FATAL(!t.bias.has_value() || t.bias->device() == t.a.device(), "aten_mm: bias must be on a's device");
+    TT_FATAL(
+        !t.residual.has_value() || t.residual->device() == t.a.device(), "aten_mm: residual must be on a's device");
     check_output(attrs, t);
 }
 
@@ -259,10 +291,11 @@ Tensor aten_mm(
     const Tensor& b,
     const std::optional<Tensor>& bias,
     const std::optional<Tensor>& output,
-    const ttnn::operations::aten_mm::AtenMmParams& params) {
+    const ttnn::operations::aten_mm::AtenMmParams& params,
+    const std::optional<Tensor>& residual) {
     using OperationType = ttnn::operations::aten_mm::AtenMmDeviceOperation;
     return ttnn::device_operation::launch<OperationType>(
-        params, OperationType::tensor_args_t{.a = a, .b = b, .bias = bias, .output = output});
+        params, OperationType::tensor_args_t{.a = a, .b = b, .bias = bias, .output = output, .residual = residual});
 }
 
 }  // namespace ttnn::prim

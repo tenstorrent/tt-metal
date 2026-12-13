@@ -7,6 +7,7 @@
 
 #include <nanobind/nanobind.h>
 #include <nanobind/stl/optional.h>
+#include <nanobind/stl/string.h>
 
 #include "device/aten_mm_device_operation_types.hpp"
 #include "aten_mm.hpp"
@@ -56,6 +57,11 @@ void bind_aten_mm_operation(nb::module_& mod) {
             compute_kernel_config (ttnn.ComputeConfigDescriptor, optional): default HiFi4, exact math,
                 fp32 DEST accumulation (required), half-sync DEST.
             output_tensor (ttnn.Tensor, optional): preallocated output matching the spec the op would allocate.
+            activation (str, optional): the output's activation, applied to the product (+ bias) before its single
+                rounding: "gelu" (torch's erf form), "gelu_tanh" (approximate='tanh'), "silu", "relu"; None or
+                "none": no activation. bfloat16 only.
+            residual (ttnn.Tensor, optional): a tensor of the output's shape (a's dtype, TILE, DRAM interleaved)
+                added to the product (+ bias) before the activation (the epilogue). bfloat16 only.
 
         Returns:
             ttnn.Tensor: the product.
@@ -74,7 +80,9 @@ void bind_aten_mm_operation(nb::module_& mod) {
         nb::arg("transpose_b") = false,
         nb::arg("bias") = nb::none(),
         nb::arg("compute_kernel_config") = nb::none(),
-        nb::arg("output_tensor") = nb::none());
+        nb::arg("output_tensor") = nb::none(),
+        nb::arg("activation") = nb::none(),
+        nb::arg("residual") = nb::none());
 }
 
 }  // namespace ttnn::operations::aten_mm

@@ -153,6 +153,12 @@ FORCE_INLINE void writer_load_b_window(
     }
 }
 
+// The K-streamed B ring's transaction ids on NoC1 (one per ring slot, this RISC's alone there on the 2D maps).
+constexpr uint32_t B_RING_TRID0 = 1;
+// The residual ring's transaction ids (one per slot), the top ones: above the A panel slices' (1..8) and the B ring's.
+constexpr uint32_t RESIDUAL_TRID0 = NOC_MAX_TRANSACTION_ID + 1 - aten_mm_args::cb::RESIDUAL_SLOTS;
+static_assert(RESIDUAL_TRID0 > 8, "aten_mm: the residual ring's transaction ids overlap the A slices'");
+
 // B NoC balance: see the header comment.
 FORCE_INLINE void resync_noc_reads_after_reader() {
     noc_reads_num_issued[noc_index] = NOC_STATUS_READ_REG(noc_index, NIU_MST_RD_RESP_RECEIVED);
@@ -227,8 +233,16 @@ void kernel_main() {
     constexpr uint32_t b_stream_depth = get_compile_time_arg_val(a_args.next_compile_time_args_offset() + 9);
     constexpr uint32_t cb_b_chunk = get_compile_time_arg_val(a_args.next_compile_time_args_offset() + 10);
     constexpr bool transpose_b = get_compile_time_arg_val(a_args.next_compile_time_args_offset() + 11) != 0;
-    constexpr auto b_args =
-        TensorAccessorArgs<a_args.next_compile_time_args_offset() + aten_mm_args::writer_tail_ct::COUNT>();
+    // The epilogue's residual (an output-shaped tensor): read here in compute's epilogue chunks (see the residual
+    // pump).
+    constexpr uint32_t tail_ct = a_args.next_compile_time_args_offset();
+    constexpr bool has_residual = get_compile_time_arg_val(tail_ct + aten_mm_args::writer_tail_ct::HAS_RESIDUAL) != 0;
+    constexpr uint32_t cb_residual = get_compile_time_arg_val(tail_ct + aten_mm_args::writer_tail_ct::CB_RESIDUAL);
+    constexpr uint32_t res_rg_rows = get_compile_time_arg_val(tail_ct + aten_mm_args::writer_tail_ct::RES_RG_ROWS);
+    constexpr uint32_t epi_chunk_tiles =
+        get_compile_time_arg_val(tail_ct + aten_mm_args::writer_tail_ct::EPI_CHUNK_TILES);
+    constexpr auto b_args = TensorAccessorArgs<tail_ct + aten_mm_args::writer_tail_ct::COUNT>();
+    constexpr auto res_args = TensorAccessorArgs<b_args.next_compile_time_args_offset()>();
     constexpr uint32_t b_mcast_ct_offset = get_named_compile_time_arg_val("b_mcast_ct_offset");
     constexpr uint32_t b_mcast_rt_offset = get_named_compile_time_arg_val("b_mcast_rt_offset");
     static_assert(
@@ -271,6 +285,7 @@ void kernel_main() {
         uint32_t first_page;  // page of the block's tile (0, 0)
         uint32_t valid_rows;
         uint32_t valid_cols;
+        uint32_t res_chunk0;  // the block's first residual chunk (the core's block ordinal x chunks per block)
     };
     // Page step between the block's columns: 1, or the bank count S with bank-strided columns.
     constexpr uint32_t col_step = out_stride_banks != 0 ? out_stride_banks : 1;
@@ -280,13 +295,21 @@ void kernel_main() {
     };
     auto block_coord = [&](uint32_t i) {
         if constexpr (block_run != 0) {
-            return BlockCoord{0, block_start / num_blocks_n + i / block_run, block_start % num_blocks_n + i % block_run};
+            return BlockCoord{
+                0, block_start / num_blocks_n + i / block_run, block_start % num_blocks_n + i % block_run};
         } else {
             const uint32_t id = block_start + i;
             return BlockCoord{id / blocks_per_group, (id / num_blocks_n) % num_blocks_m, id % num_blocks_n};
         }
     };
-    auto out_block = [&](const BlockCoord& bc) {
+    // The residual's epilogue chunks per block: tile row groups of res_rg_rows rows, each in res_groups balanced column
+    // groups of at most epi_chunk_tiles / res_rg_rows columns (compute's residual_downcast_block /
+    // panel_rows_epi_chunk).
+    constexpr uint32_t res_h = has_residual ? res_rg_rows : 1u;
+    constexpr uint32_t res_w_max = has_residual ? epi_chunk_tiles / res_h : bn;
+    constexpr uint32_t res_groups = (bn + res_w_max - 1) / res_w_max;
+    constexpr uint32_t res_chunks_per_block = (bm / res_h) * res_groups;
+    auto out_block = [&](const BlockCoord& bc, uint32_t ordinal) {
         const uint32_t m0 = bc.mb * bm;
         uint32_t n_first, valid_cols;
         if constexpr (out_stride_banks != 0) {
@@ -303,9 +326,80 @@ void kernel_main() {
         return OutBlock{
             bc.batch_group * c_batch_stride_tiles + m0 * tensor_n_tiles + n_first,
             m0 >= group_m_tiles ? 0u : ((group_m_tiles - m0) < bm ? (group_m_tiles - m0) : bm),
-            valid_cols};
+            valid_cols,
+            ordinal * res_chunks_per_block};
     };
+
+    // ---- residual pump (has_residual): chunk j (block j / res_chunks_per_block, then row group, then column group) is
+    // read on this RISC's NoC (the reader's NoC1 share is off: one RISC per read command buffer) into ring slot
+    // j % RESIDUAL_SLOTS of cb_residual, tagged with the slot's transaction id, and pushed once landed, in order. Tiles
+    // past the tensor are not read (their output tiles are never stored). service() is non-blocking (push what landed,
+    // issue into free slots); ensure(n) blocks until chunks [0, n) are pushed: it is called before waiting for an
+    // output row, with every earlier row of the core stored, so compute can always consume the chunks it waits for.
+    // ----
+    constexpr uint32_t res_slots = aten_mm_args::cb::RESIDUAL_SLOTS;
+    const Noc res_noc;
+    const bool res_core_stores = !(num_k_slices > 1 && k_slice_role == K_SLICE_PEER);  // a split-K peer stores nothing
+    const uint32_t res_total = has_residual && res_core_stores ? num_blocks_this_core * res_chunks_per_block : 0u;
+    uint32_t res_issued = 0, res_pushed = 0;
+    [[maybe_unused]] uint32_t res_ring = 0;
+    uint32_t res_tile_bytes = tile_bytes;  // (no residual: the output's accessor, never read)
+    if constexpr (has_residual) {
+        res_ring = get_write_ptr(cb_residual);  // nothing reserved yet: the ring's first slot
+        res_tile_bytes = get_tile_size(cb_residual);
+    }
+    const auto res_acc = TensorAccessor(
+        res_args, get_common_arg_val<uint32_t>(aten_mm_args::writer_common::RESIDUAL_ADDR), res_tile_bytes);
+    auto res_issue = [&](uint32_t j) {
+        const uint32_t q = j % res_chunks_per_block;
+        const uint32_t rg = q / res_groups;
+        const uint32_t g = q % res_groups;
+        const uint32_t c0 = g * bn / res_groups;
+        const uint32_t w = ((g + 1) * bn / res_groups) - c0;
+        const OutBlock blk = out_block(block_coord(j / res_chunks_per_block), 0);
+        const uint32_t slot = j % res_slots;
+        const uint32_t l1 = res_ring + slot * epi_chunk_tiles * res_tile_bytes;
+        dataflow_kernel_lib::set_read_trid(res_noc, RESIDUAL_TRID0 + slot);
+        for (uint32_t r = 0; r < res_h && rg * res_h + r < blk.valid_rows; ++r) {
+            const uint32_t row_page = blk.first_page + (rg * res_h + r) * tensor_n_tiles;
+            for (uint32_t c = 0; c < w && c0 + c < blk.valid_cols; ++c) {
+                noc_async_read_page(row_page + (c0 + c) * col_step, res_acc, l1 + (r * w + c) * res_tile_bytes);
+            }
+        }
+        dataflow_kernel_lib::set_read_trid(res_noc, 0);
+    };
+    auto res_service = [&]() {
+        if constexpr (has_residual) {
+            while (res_pushed < res_issued && res_noc.is_read_trid_flushed(RESIDUAL_TRID0 + res_pushed % res_slots)) {
+                cb_push_back(cb_residual, epi_chunk_tiles);
+                ++res_pushed;
+            }
+            while (res_issued < res_total && res_issued - res_pushed < res_slots &&
+                   cb_pages_reservable_at_back(cb_residual, (res_issued - res_pushed + 1) * epi_chunk_tiles)) {
+                cb_reserve_back(cb_residual, (res_issued - res_pushed + 1) * epi_chunk_tiles);
+                res_issue(res_issued++);
+            }
+        }
+    };
+    auto res_ensure = [&](uint32_t target) {
+        if constexpr (has_residual) {
+            target = target < res_total ? target : res_total;
+            while (res_pushed < target) {
+                if (res_issued == res_pushed) {
+                    cb_reserve_back(cb_residual, epi_chunk_tiles);  // compute frees the slot
+                    res_issue(res_issued++);
+                }
+                dataflow_kernel_lib::async_read_barrier_with_trid(res_noc, RESIDUAL_TRID0 + res_pushed % res_slots);
+                cb_push_back(cb_residual, epi_chunk_tiles);
+                ++res_pushed;
+                res_service();
+            }
+        }
+    };
+    res_service();  // the first chunks' reads go out now
+
     auto store_row = [&](const OutBlock& blk, uint32_t r) {
+        res_ensure(blk.res_chunk0 + (r / res_h + 1) * res_groups);  // compute needs the row group's residual first
         cb_wait_front(cb_out_block, bn);
         if (r < blk.valid_rows) {
             const uint32_t l1_row = get_read_ptr(cb_out_block);
@@ -321,6 +415,7 @@ void kernel_main() {
             noc_async_writes_flushed();  // the row's L1 source may be reused once flushed
         }
         cb_pop_front(cb_out_block, bn);
+        res_service();
     };
     // Early drain (2D map's row-sliced panels, Refinement 7b): compute finishes the block chunk of rows by chunk of
     // rows while the A panel is still arriving, so between A slices this RISC stores whatever output rows are ready
@@ -330,7 +425,7 @@ void kernel_main() {
     uint32_t drained_rows = 0;
     auto drain_ready_rows = [&]() {
         if constexpr (a_slice_unit_rows != 0 && early_drain) {
-            const OutBlock blk = out_block(block_coord(0));
+            const OutBlock blk = out_block(block_coord(0), 0);
             while (drained_rows < bm && cb_pages_available_at_front(cb_out_block, bn)) {
                 store_row(blk, drained_rows++);
             }
@@ -443,6 +538,7 @@ void kernel_main() {
 #endif
                 cb_push_back(cb_a_chunk, panel.tiles(slice));
                 drain_ready_rows();
+                res_service();
             }
         } else if (a_mcast.can_send()) {  // the group's injector (fixed sender of every slice channel)
             // Slices [0, issued) have their reads on the wire (slice s tagged s + 1; the K-pad tiles' NoC zeros are not
@@ -465,6 +561,7 @@ void kernel_main() {
                 ASlices::send(slice, noc, panel.slice_l1(slice), panel.tiles(slice) * a_tile_bytes);
 #endif
                 cb_push_back(cb_a_chunk, panel.tiles(slice));
+                res_service();
             };
             MaybeDeviceZoneScope("writer_a_slice_sends");  // per slice: its reads landing, (transpose), its send
             uint32_t pending = a_mcast_slices;             // transpose_a_slice: the slice its compute is transposing
@@ -505,6 +602,7 @@ void kernel_main() {
 #endif
                 cb_push_back(cb_a_chunk, panel.tiles(slice));
                 drain_ready_rows();
+                res_service();
             }
         }
     }
@@ -559,7 +657,7 @@ void kernel_main() {
         }
         const uint32_t num_windows = num_blocks_this_core * num_k_chunks;
         uint32_t store_i = 0, store_r = 0;
-        OutBlock store_blk = out_block(block_coord(0));
+        OutBlock store_blk = out_block(block_coord(0), 0);
         auto drain = [&](bool blocking) {
             while (store_i < num_blocks_this_core) {
                 if (!blocking && !cb_pages_available_at_front(cb_out_block, bn)) {
@@ -569,42 +667,91 @@ void kernel_main() {
                 if (++store_r == bm) {
                     store_r = 0;
                     if (++store_i < num_blocks_this_core) {
-                        store_blk = out_block(block_coord(store_i));
+                        store_blk = out_block(block_coord(store_i), store_i);
                     }
                 }
             }
         };
+        // Injector read-ahead: a window this core injects is read into its slot as soon as the slot is free (its
+        // compute has consumed the window depth windows back), tagged with the slot's transaction id, so its DRAM
+        // reads overlap the windows received in between instead of starting when the window is next to send. The
+        // window to send next is read blocking; a K-padded window only then (its NoC zeros are not counted per id).
+        auto window_k_pad = [&](uint32_t gi) { return core_holds_k_pad && (gi % num_k_chunks) == num_k_chunks - 1; };
+        auto read_window = [&](uint32_t gi) {
+            const BlockCoord bc = block_coord(gi / num_k_chunks);
+            const uint32_t n0 = bc.nb * bn;
+            const uint32_t valid_cols =
+                n0 >= tensor_n_tiles ? 0u : ((tensor_n_tiles - n0) < bn ? (tensor_n_tiles - n0) : bn);
+            const uint32_t wi = gi % num_k_chunks;
+            const uint32_t k_width = wi == num_k_chunks - 1 ? last_k_chunk_tiles : k_chunk_tiles;
+            dataflow_kernel_lib::set_read_trid(noc, B_RING_TRID0 + gi % bd);
+#ifndef ATEN_MM_ABLATE_B_READ
+            writer_load_b_window<tensor_k_tiles, tensor_n_tiles, bn, transpose_b>(
+                b_acc,
+                b_ring + (gi % bd) * b_window_bytes,
+                b_tile_bytes,
+                n0,
+                valid_cols,
+                k_tile_begin + wi * k_chunk_tiles,
+                k_width,
+                window_k_pad(gi),
+                b_k_pad_plan,
+                noc,
+                b_cb);
+#else
+            (void)valid_cols;
+            (void)k_width;
+#endif
+        };
+        uint32_t issued = 0;
+        auto issue = [&](uint32_t pushed, uint32_t end) {
+            for (; issued < end && issued < num_windows; ++issued) {
+                if (!BStream::can_send(issued % bd)) {
+                    continue;
+                }
+                if (issued > pushed &&
+                    (window_k_pad(issued) ||
+                     !cb_pages_reservable_at_back(cb_b_chunk, (issued - pushed + 1) * b_window_tiles))) {
+                    break;
+                }
+                cb_reserve_back(cb_b_chunk, (issued - pushed + 1) * b_window_tiles);
+                read_window(issued);
+            }
+            dataflow_kernel_lib::set_read_trid(noc, 0);
+        };
         MaybeDeviceZoneScope("writer_b_ring");  // injector: reads + acks + sends; receivers: slots + data; stores
         for (uint32_t g = 0; g < num_windows; ++g) {
-            const uint32_t w = g % num_k_chunks;
             const uint32_t slot_l1 = b_ring + (g % bd) * b_window_bytes;
+            if constexpr (has_residual) {
+                // Window g's slot frees once every core's compute consumed window g - bd, i.e. finished the blocks
+                // before it, residual included: push those blocks' chunks first (storing ready rows meanwhile, so
+                // compute keeps its output room), or this core's compute could wait on a chunk this RISC never sends.
+                if (g >= bd) {
+                    const uint32_t need = ((g - bd) / num_k_chunks) * res_chunks_per_block;
+                    while (res_pushed < (need < res_total ? need : res_total)) {
+                        res_service();
+                        drain(false);
+                    }
+                }
+            }
             cb_reserve_back(cb_b_chunk, b_window_tiles);
+            // This core's windows up to its next one a ring ahead (g + bd) whose slots are free.
+            issue(g, g + bd + 1);
             if (BStream::can_send(g % bd)) {
-                const BlockCoord bc = block_coord(g / num_k_chunks);
-                const uint32_t n0 = bc.nb * bn;
-                const uint32_t valid_cols =
-                    n0 >= tensor_n_tiles ? 0u : ((tensor_n_tiles - n0) < bn ? (tensor_n_tiles - n0) : bn);
-                const uint32_t k_width = w == num_k_chunks - 1 ? last_k_chunk_tiles : k_chunk_tiles;
-                const bool k_pad = core_holds_k_pad && w == num_k_chunks - 1;
-#ifndef ATEN_MM_ABLATE_B_READ
-                writer_load_b_window<tensor_k_tiles, tensor_n_tiles, bn, transpose_b>(
-                    b_acc,
-                    slot_l1,
-                    b_tile_bytes,
-                    n0,
-                    valid_cols,
-                    k_tile_begin + w * k_chunk_tiles,
-                    k_width,
-                    k_pad,
-                    b_k_pad_plan,
-                    noc,
-                    b_cb);
-#endif
-                noc_async_read_barrier();
-                if constexpr (k_pad_valid != 0) {
-                    if (k_pad && b_k_pad_plan.cpu_col_byte != 0) {  // partial K columns (B stored transposed)
-                        for (uint32_t c = 0; c < valid_cols; ++c) {
-                            zero_k_pad_partial_cols(slot_l1 + ((k_width - 1) * bn + c) * b_tile_bytes, b_k_pad_plan);
+                if (!window_k_pad(g)) {
+                    dataflow_kernel_lib::async_read_barrier_with_trid(noc, B_RING_TRID0 + g % bd);
+                } else {
+                    noc_async_read_barrier();
+                    if constexpr (k_pad_valid != 0) {
+                        if (b_k_pad_plan.cpu_col_byte != 0) {  // partial K columns (B stored transposed)
+                            const BlockCoord bc = block_coord(g / num_k_chunks);
+                            const uint32_t n0 = bc.nb * bn;
+                            const uint32_t valid_cols =
+                                n0 >= tensor_n_tiles ? 0u : ((tensor_n_tiles - n0) < bn ? (tensor_n_tiles - n0) : bn);
+                            for (uint32_t c = 0; c < valid_cols; ++c) {
+                                zero_k_pad_partial_cols(
+                                    slot_l1 + ((last_k_chunk_tiles - 1) * bn + c) * b_tile_bytes, b_k_pad_plan);
+                            }
                         }
                     }
                 }
@@ -628,7 +775,8 @@ void kernel_main() {
         const uint32_t m0 = bc.mb * bm;
         const uint32_t n0 = bc.nb * bn;
         const uint32_t valid_rows = m0 >= group_m_tiles ? 0u : ((group_m_tiles - m0) < bm ? (group_m_tiles - m0) : bm);
-        const uint32_t valid_cols = n0 >= tensor_n_tiles ? 0u : ((tensor_n_tiles - n0) < bn ? (tensor_n_tiles - n0) : bn);
+        const uint32_t valid_cols =
+            n0 >= tensor_n_tiles ? 0u : ((tensor_n_tiles - n0) < bn ? (tensor_n_tiles - n0) : bn);
         const uint32_t c_group_base_page = bc.batch_group * c_batch_stride_tiles;
 
         // store_block: bm block-rows of bn tiles. Zone: occupancy (includes waiting on compute's output rows).
@@ -659,11 +807,12 @@ void kernel_main() {
             continue;
         }
         // Rows the 2D map's early drain stored already (first block only).
-        const OutBlock blk = out_block(bc);
+        const OutBlock blk = out_block(bc, i);
         for (uint32_t r = (i == 0 ? drained_rows : 0); r < bm; ++r) {
             store_row(blk, r);
         }
     }
+    ASSERT(res_pushed == res_total);  // compute consumed every residual chunk
     {
         MaybeDeviceZoneScope("writer_final_barrier");
         noc_async_write_barrier();

@@ -44,6 +44,7 @@ Tensor aten_mm(
     const Tensor& b,
     const std::optional<Tensor>& bias,
     const std::optional<Tensor>& output,
-    const ttnn::operations::aten_mm::AtenMmParams& params);
+    const ttnn::operations::aten_mm::AtenMmParams& params,
+    const std::optional<Tensor>& residual = std::nullopt);
 
 }  // namespace ttnn::prim
