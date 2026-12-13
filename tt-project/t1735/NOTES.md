@@ -264,6 +264,12 @@ Next step, exactly:
   2. ErosMax's new-voice +1.02 to +1.22 s (eros-ref) was measured with the audio encoder kept
      (`audio_encoder_evictable` False), not with the reload. No ErosMax row with the reload exists in this task; on
      LightX2V the reload is about 2.1-2.5 s (job 712 against job 727; task 1707: 2.1-2.2 s).
+  3. LightX2V new voice with the encoder kept: +0.76 s is against the no-sound clip of the reference route (job 727
+     has no first+last twin). That route without sound is 0.17-0.40 s slower than the first+last twin (job 712), so
+     against first+last it is about +0.9 to +1.2 s (derived, not a row).
   `keep_audio_encoder` is on ltx-rt since b59f548ea540, default False: serving pays the reload unless it loads with it.
+- Served f201 scores were only on yyz2-c31u02 (work/measures-serve-f201.jsonl): copied to
+  data/t1735/measures-serve-f201.jsonl. A-new/A-rep sA 0.621, plain and ref0 about 0; no voice B clip from f201 (the
+  0.03 is f301's B-new).
 - o705: progress recorded for point 3 (woman scene for both recipes, the line for users). Points 1 and 2 are tasks
   1745 and 1736.
