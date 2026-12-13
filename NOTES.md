@@ -1,3 +1,41 @@
+# t1725 state (run 6877, 01:25 PST 12-13) — newest, read this first: fourth chain's rows are in, fifth chain (second run) started
+
+Fourth chain: job srv1-005354 on yyz2-d30u08, build-a29b7b89691c, tip f262f850d736 against head bf1a1f9cfee7, both arms
+in one job, rc 0 after 281 s, served order with `warmup(rungs=(90368,))` at load. Rows file
+`/home/smarton/fasth3/data/t1725/box4/srv/rows1725-head.md`, raw rows `box4/srv/{base,head}/results.jsonl`, logs
+`box4/srv/{base,head}/run.log`, job log `box4/jobs/srv1-005354.log`.
+
+| clip | s tip | s head | encode s tip | encode s head | 1-min load tip/head |
+|---|---|---|---|---|---|
+| wanc-s42 (untimed first clip, no sound) | 12.995 | 13.118 | 0.005 | 0.005 | 15/6 |
+| a8-s42 (first new 8 s soundtrack) | 14.789 | 13.286 | 1.758 | 0.185 | 14/6 |
+| a5-s42 (second new, 5 s) | 13.845 | 13.320 | 0.745 | 0.192 | 13/5 |
+| a8-s42-r2 (the 8 s one again) | 13.093 | 13.212 | 0.006 | 0.006 | 12/8 |
+| anc-s42 (twin, no sound) | 13.077 | 13.555 | 0.005 | 0.009 | 11/19 |
+
+- First soundtrack minus twin: tip +1.712 s (MISS), head -0.269 s (PASS; +0.209 s against the tip arm's twin, the
+  head's twin ran at host load 19). Head first minus second soundtrack: -0.034 s (PASS, within 0.2 s).
+- Bytes tip against head, 5 clips, picture and sound: ALL EQUAL. Rung 90368 on every clip, 0 out-of-memory lines.
+- Kernel-cache files written after the first clip: tip 1403 (the encoder's first use is after the first clip there;
+  no compile lines), head 0.
+- The warm-up call at load (`warm_rungs` row): tip 21.424 s, head 32.163 s, +10.74 s on this first run. Of it about
+  8 s are 42 `BuildKernels | compiled` lines in the audio decoder's first use (24 aa_snake_compute, 8 aa_snake_reader,
+  8 aa_snake_writer, unpatchify reader and writer; `_decode_audio` 15.645 against 7.649 s), where the tip arm compiled
+  0; the encoder itself is 0.34 s load + its first forward, about 2.4-2.7 s together. Why those kernels were not in
+  the cache (their hashes differ once the encoder runs before the audio decoder) is open: the fifth chain shows whether
+  they come back.
+
+Fifth chain (started 01:22 PST, `ttp detach chain5-1725`, rc file `tt-project/state/runs/6877/chain5-1725.rc`): the
+same job a second time on the same two trees (label srvw2def, results in `/home/smarton/fasth3/data/t1725/box5`), with
+one more `warmup(rungs=...)` after the clips (`T1725_WARM2=1`; the second `warm_rungs` row is what a swap's call
+costs). Read from it: head `warm_rungs` minus tip (first row: the load with a warm kernel cache; second row: a swap),
+the count of `BuildKernels | compiled` lines per arm, the same pass lines. The box's lock was held by task 1744 at the
+start, so the chain waits its turn.
+
+Next: read box5's rows; `ttp checks --target origin/ltx-rt` on the committed head; the ponytail lane; hand to re-review
+task 1726 with the rows (it pushes). If the compiles come back on the second run: name the cache key and send the
+numbers to the coordinator.
+
 # t1725 state (run 6837, 00:57 PST 12-13)
 
 - Decision of 00:42 PST (coordinator): cut 4 does not land alone; the encoder warm-up goes into `warmup()`.
