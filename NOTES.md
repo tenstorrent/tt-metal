@@ -17,8 +17,8 @@ Landing waits behind the device jobs of tasks 1781 and 1783 (the owner's agent, 
 - Review (ponytail lane, opus, fresh context): Verdict Ship on 608e213b7de3, no block. Two notes: one fixed
   (the kept-trace check can fail again), one left (vocoder_ltx.py L496-497 now redundant, -2 lines later).
   Verdict file: tt-project/state/runs/7067/ponytail.json.
-- `ttp checks --target origin/ltx-rt --host local` on 608e213b7de3: see tt-project/state/runs/7067/checks.rc
-  (0 = pass) and checks.out. `--host yyz2-c31u02` is wrong: it sends the local script checks there (exit 127).
+- `ttp checks --target origin/ltx-rt --host local` on 608e213b7de3: 4 checks passed (14:17 PST 12-13; run 7067 checks.out).
+  `--host yyz2-c31u02` is wrong: it sends the local script checks there (exit 127).
 
 ## Next step (once tasks 1781 and 1783 are in review, done, cancelled or failed)
 
@@ -30,4 +30,4 @@ Landing waits behind the device jobs of tasks 1781 and 1783 (the owner's agent, 
 3. After the landing: `ttp note "landed: <40-character sha> ..."`, one `ttp note --to sulphur` (under 1000 characters,
    ends [Authored by AI]: the commit, one line on what it guards, no key to set, no change for normal jobs),
    `ttp note "SENT hardening: <note id>"`, `ttp obligation receipt o868 "<sha>"`, result.json with `message` for chat c3897f6.
-4. Still waiting at 21:00 PST: `ttp note "WAIT hardening: still behind <task>"` once, keep waiting.
+4. The wait probe also passes at 21:00 PST 12-13 (epoch 1797224400). If 1781 or 1783 is then still running: `ttp note "WAIT hardening: still behind task <N>"` once, land nothing, hand off `waiting` again with the probe without its time clause.
