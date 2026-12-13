@@ -362,3 +362,52 @@ Exact next steps (the wake):
 - Left open: machine change entries #9915 (yyz2-d30u08 /mnt/raid/smarton/fasth3-d30u08/t1756) and #9918
   (yyz2-c31u02 /mnt/raid/smarton/fasth3-t1756), both end 2026-12-16 04:06 PST; the clips of all arms stay there
   until then. Not run: the confirm job for the -20 LUFS reference target (follow-up in the hand-off).
+
+## Rule block of 08:32 PST 12-13 (run 6984): card level proof (message 5314, order o772), written before any clip
+
+Order: the loudness fix goes on the reference clip at intake with one target; proven here first. Job f on yyz2-d30u08:
+card file, 6 forwards Euler, the noise of the rows on record, seeds 42-44, fitting cases only (man + voice A,
+pier + voice A, woman + voice B). No seconds are measured. No line below is rewritten after the clips.
+
+The one target: **-21.5 LUFS** for both reference clips (BS.1770 integrated, as read on 12-13: voice A -24.44,
+voice B -19.30), reached with a flat gain: voice A +2.94 dB, voice B -2.20 dB (`tmp/level1763.py`, 16-bit PCM, made
+on the box from the files already there; the same as ffmpeg `volume=<gain>dB` after a loudness read).
+How it is taken from the twins: the nine twins (served v1t clip, same picture, voice and seed, `level/level-6fwd.md`)
+read -20.83 to -13.80 LUFS (case means man -19.10, pier -14.91, woman -15.27; mean of nine -16.43). The number used
+is the quietest twin clip, -20.83 (man, seed 42), lowered 0.7 LU for the peak line: today's card clips have a crest
+(peak minus LUFS) of 16.1 to 18.8 dB and sit -0.2 to +2.4 LU around the reference's level, so a clip above about
+-19.8 LUFS goes over -1 dBFS; at -21.5 the highest forecast peak is pier seed 44 at -1.45 dBFS (today -4.39 at -24.44,
+slope 1) and woman seed 44 at -2.7 (today -0.5 at -19.30).
+
+Lines, pass or miss per clip (9 clips):
+- **similarity**: each clip at 0.68 or more (man and pier by sA, woman by sB, the span value as in today's rows); and
+  each case's 3-seed mean no lower than today's mean minus today's seed spread (max minus min of the 3 seeds at
+  6 forwards): man 0.794 - 0.057 = 0.737; pier 0.819 - 0.040 = 0.779; woman 0.678 - 0.044 = 0.634. Today's clips:
+  man 0.808/0.816/0.759, pier 0.844/0.809/0.804, woman 0.680/0.698/0.654 (woman seed 44 is under the bar today,
+  before any levelling).
+- **loudness**: each card clip within 1.5 LU of its twin as measured today: man -20.83/-18.42/-18.06,
+  pier -15.68/-15.26/-13.80, woman -15.75/-15.25/-14.82 (seeds 42/43/44).
+- **peak**: each clip at or under -1.0 dBFS, sample peak (largest sample of the saved 32 kHz waveform; not true
+  peak, which can read a few tenths of a dB higher).
+Words (the 11-word line) are read per clip; fewer than 11 is reported, it is not one of the three lines.
+
+Forecast, written before the job: peak holds on 9; similarity as today (woman seed 44 at risk); loudness holds on
+about 1 of 9 (man seed 42), man seeds 43/44 about 2.5 LU under, pier and woman 4 to 7 LU under their twins. Reason: the
+twins span 7.0 LU across the cases while card clips at one reference level sit within about 2.6 LU of each other, so
+no single target holds the loudness line on all nine. By the same forecast the target with the most loudness cells is
+-17.2 LUFS (7 of 9), and at -17.44 (job e, voice A) all six clips were over the peak line (-0.71 to 0.00 dBFS).
+
+Extra arm in the same job, read but not part of the three lines' verdict (it tests the added step the order names,
+a peak limit at intake): pier + voice A at +7 dB (-17.44 LUFS before the limit) with the reference's peaks limited to
+-6.0 dBFS (look-ahead 5 ms, release 50 ms, `tmp/level1763.py`), label `pier-cardlim`, against `pier-cardp7` of job e
+(same level, no limit: LUFS -16.82/-15.67/-15.95, peaks 0.00/0.00/-0.12 dBFS, sA 0.782/0.809/0.807). It passes as the
+added step only if each of its clips is at or under -1.0 dBFS with its LUFS within 1.5 LU of its twin and sA at 0.68
+or more.
+Second target: run only if job f's rows contradict this forecast in a way that names a better single target, and
+only as one more job of at most 600 s.
+
+Next steps (exact): `tmp/chain1763f.sh` detached as t1763fchain (stage + levelled references under a cpu hold, job f
+through send1760.sh, post1760.sh reads, lufs1763.py on yyz2-c31u02, `tmp/proof1763.py` table at
+`$D/level/proof-t.md`); marker `tt-project/state/runs/6984/t1763fposts.done`. Then the notes `ROWS card level proof:`,
+the reply on thread 2b9d3a9ed93d77b2, `SENT card level proof:`, the README section for the six settings pairs in
+/home/smarton/fasth3/private/voice-ref/cardfile/README.md, final notes, hand-off.
