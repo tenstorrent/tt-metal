@@ -567,7 +567,12 @@ ProgramDescriptor SDPAOperation::SDPAProgramFactory::create_descriptor(
     const auto& attention_sink = tensor_args.attention_sink;
     auto scale = operation_attributes.scale;
     if (not scale.has_value()) {
-        scale = 1.0f / std::sqrt(static_cast<float>(input_tensor_q.padded_shape()[-1]));
+        // (the padded head dim, as sdpa.cpp's mask pre-scale; a fused input's head dim is whole tiles)
+        const uint32_t head_dim =
+            operation_attributes.fused_qkv_num_heads != 0
+                ? sdpa_qkv_shapes(operation_attributes, input_tensor_q, input_tensor_k, tensor_args.v)[0][3]
+                : input_tensor_q.padded_shape()[-1];
+        scale = 1.0f / std::sqrt(static_cast<float>(head_dim));
     }
     // Whether the kernels run their own causal paths (lightweight causal mask, zigzag balancing, causal K
     // bound, chain-forwarding exclusion). Off for windowed causal, which the windowed K range and mask
@@ -578,7 +583,8 @@ ProgramDescriptor SDPAOperation::SDPAProgramFactory::create_descriptor(
     const auto& program_config = operation_attributes.program_config;
     const bool use_mla = operation_attributes.use_mla;
     const bool mla_kv_overlap = use_mla && !tensor_args.v.has_value();
-    const uint32_t head_dim_v = operation_attributes.head_dim_v.value_or(input_tensor_q.logical_shape()[3]);
+    const auto qkv_shapes = sdpa_qkv_shapes(operation_attributes, input_tensor_q, input_tensor_k, tensor_args.v);
+    const uint32_t head_dim_v = operation_attributes.head_dim_v.value_or(qkv_shapes[0][3]);
     const auto& sliding_window_size = operation_attributes.sliding_window_size;
 
     std::size_t q_chunk_size =
@@ -593,9 +599,9 @@ ProgramDescriptor SDPAOperation::SDPAProgramFactory::create_descriptor(
     attn_mask: B x NQH x S x S  or  B x 1 x S x S
     */
 
-    const auto& q_shape = input_tensor_q.logical_shape();
-    const auto& k_shape = input_tensor_k.logical_shape();
-    const auto& v_shape = input_tensor_v.logical_shape();
+    const auto& q_shape = qkv_shapes[0];
+    const auto& k_shape = qkv_shapes[1];
+    const auto& v_shape = qkv_shapes[2];
     const uint32_t B = q_shape[0], NQH = q_shape[1], Sq = q_shape[2], DH = q_shape[3];
     // Geometry overrides for an HMA-shared paged buffer (see PagedCacheGeometryOverride): when
     // the paged K/V cache was allocated for a different layer's view, the reader must address it
@@ -1265,6 +1271,8 @@ ProgramDescriptor SDPAOperation::SDPAProgramFactory::create_descriptor(
     const auto compute_cb_compile_time_args = cb_ids.compute_compile_time_args();
     reader_compile_time_args.insert(
         reader_compile_time_args.end(), reader_cb_compile_time_args.begin(), reader_cb_compile_time_args.end());
+    // Fused QKV input: the fused tensor's width in tiles (0: separate Q, K and V tensors)
+    reader_compile_time_args.push_back(operation_attributes.fused_qkv_num_heads != 0 ? (NQH + 2 * NKH) * DHt : 0);
     writer_compile_time_args.insert(
         writer_compile_time_args.end(), writer_cb_compile_time_args.begin(), writer_cb_compile_time_args.end());
     compute_compile_time_args.insert(
@@ -1680,6 +1688,24 @@ ProgramDescriptor SDPAOperation::SDPAProgramFactory::create_descriptor(
             if (!uniform_q_mcast) {
                 all_eligible = false;
                 log_debug(tt::LogOp, "Head {}: mcast ineligible - mixed q_chunk_counts", head_id);
+                break;
+            }
+
+            // Eligibility condition 4: every chain core starts its K/V CBs with the chain. Multicast writes the
+            // injector's own CB address on every receiver; a core whose chain segment follows Q chunks of another head
+            // has pushed a different number of K/V chunks, so its CB write pointer can sit elsewhere (unicast chains
+            // post the receiver's address instead).
+            bool chain_first = true;
+            for (const auto& seg : segments) {
+                for (const auto& ci : chain_core_indices) {
+                    if (seg.core_idx == ci && seg.head_work_index != 0) {
+                        chain_first = false;
+                    }
+                }
+            }
+            if (!chain_first) {
+                all_eligible = false;
+                log_debug(tt::LogOp, "Head {}: mcast ineligible - a chain segment follows other work", head_id);
                 break;
             }
 

@@ -113,6 +113,11 @@ void kernel_main() {
     constexpr bool causal_chain = kv_chain_mode >= 2;
     constexpr bool writer_forwards = kv_chain_mode == 3;
     constexpr bool reader_forwards = !writer_forwards;
+    // A unicast receiver posts its K / V write address with its ready signal and the sender writes there: the two
+    // cores' CB write pointers need not agree (a receiver whose chain segment follows other Q chunks, or Q chunks
+    // that skip masked blocks, has pushed a different number of chunks than its sender). Multicast writes one address
+    // to every receiver; the program factory takes multicast only where every chain core starts its CBs with the chain.
+    constexpr bool post_kv_address = causal_chain || !mcast_enabled;
     // Mask block map: one int32 row of block flags per Q chunk; blocks flagged 0 are not read at all.
     constexpr bool use_mask_block_map = get_compile_time_arg_val(35) == 1;
     // K/V CB depth in chunks, and the writer's count of finished forwards that guards slot reuse.
@@ -257,6 +262,10 @@ void kernel_main() {
     constexpr uint32_t cb_id_mask_block_map = get_compile_time_arg_val(cb_arg_offset + 10);
     // Causal chains: reader -> writer forward requests, {address, bytes} per entry.
     constexpr uint32_t cb_id_kv_fwd_ctrl = get_compile_time_arg_val(cb_arg_offset + 11);
+    // Fused QKV input: Q, K and V are the heads side by side in one [B, 1, S, (NQH + 2 * NKH) * DH] tensor (what a
+    // fused QKV projection writes), read in place: a head's tile row is DHt tiles, the next row fused_qkv_cols later.
+    constexpr uint32_t fused_qkv_cols = get_compile_time_arg_val(cb_arg_offset + 12);
+    constexpr bool fused_qkv = fused_qkv_cols != 0;
 
     constexpr uint32_t q_tile_bytes = get_tile_size(cb_q_in);
     constexpr uint32_t k_tile_bytes = get_tile_size(cb_k_in);
@@ -282,6 +291,9 @@ void kernel_main() {
 
     const auto q_tile_shape = TensorTileShape(B, NQH, valid_Sqt, DHt);
     const auto k_tile_shape = TensorTileShape(B, NKH, valid_Skt, DHt);
+    const auto fused_tile_shape = TensorTileShape(B, 1, valid_Sqt, fused_qkv ? fused_qkv_cols : DHt);
+    constexpr uint32_t qk_skip_src_cols = fused_qkv ? fused_qkv_cols - DHt : 0;
+    constexpr uint32_t v_skip_src_cols = fused_qkv ? fused_qkv_cols - DHt : skip_src_cols;
 
     // If we have MLA:
     // - if k and v tensors are overlapped, we want to read from the k tensor, but just a portion of it, hence setting
@@ -551,13 +563,23 @@ void kernel_main() {
             const uint32_t q_row_start_tile = std::min(q_chunk * Sq_chunk_t, valid_Sqt);
             const uint32_t q_row_end_tile = std::min(q_row_start_tile + Sq_chunk_t, valid_Sqt);
             const uint32_t q_row_tile_count = q_row_end_tile - q_row_start_tile;
-            uint32_t q_read_tile_id = q_tile_shape.id_of(nb, nq, read_offset + q_row_start_tile, 0);
+            uint32_t q_read_tile_id = fused_qkv ? fused_tile_shape.id_of(nb, 0, q_row_start_tile, nq * DHt)
+                                                : q_tile_shape.id_of(nb, nq, read_offset + q_row_start_tile, 0);
 
             // Q read is deferred into the K loop (k_chunk==0) for subblock interleaving.
             // When use_q_subblock_push is false, Q is read in full before the K loop (original behavior).
             if constexpr (!use_q_subblock_push) {
                 read_chunk_with_padding<q_tile_bytes>(
-                    q_reader, cb_q_in, q_read_tile_id, q_row_tile_count, DHt, Sq_chunk_t, DHt, barrier_threshold);
+                    q_reader,
+                    cb_q_in,
+                    q_read_tile_id,
+                    q_row_tile_count,
+                    DHt,
+                    Sq_chunk_t,
+                    DHt,
+                    barrier_threshold,
+                    false,
+                    qk_skip_src_cols);
             }
 
             q_chunk = chunked_q_chunk_offset + q_chunk;
@@ -650,8 +672,12 @@ void kernel_main() {
                 const uint32_t kv_row_start_tile = std::min(k_chunk * Sk_chunk_t, valid_Skt_bound);
                 const uint32_t kv_row_end_tile = std::min(kv_row_start_tile + Sk_chunk_t, valid_Skt_bound);
                 const uint32_t kv_row_tile_count = kv_row_end_tile - kv_row_start_tile;
-                const uint32_t k_start_tile_id = k_tile_shape.id_of(nb, k_head, kv_row_start_tile, 0);
-                const uint32_t v_start_tile_id = v_tile_shape.id_of(nb, v_head, kv_row_start_tile, 0);
+                const uint32_t k_start_tile_id =
+                    fused_qkv ? fused_tile_shape.id_of(nb, 0, kv_row_start_tile, (NQH + k_head) * DHt)
+                              : k_tile_shape.id_of(nb, k_head, kv_row_start_tile, 0);
+                const uint32_t v_start_tile_id =
+                    fused_qkv ? fused_tile_shape.id_of(nb, 0, kv_row_start_tile, (NQH + NKH + v_head) * DHt)
+                              : v_tile_shape.id_of(nb, v_head, kv_row_start_tile, 0);
 
                 if constexpr (writer_forwards) {
                     if (k_slot_fwd_seq[k_slot] != 0) {
@@ -669,7 +695,7 @@ void kernel_main() {
                     Semaphore<> receiver_sem(receiver_semaphore_id);
                     receiver_sem.set(INVALID);
                     Semaphore<>(sender_semaphore_id)
-                        .up(noc, prev_physical_x, prev_physical_y, causal_chain ? cb_k_start_address : 1u);
+                        .up(noc, prev_physical_x, prev_physical_y, post_kv_address ? cb_k_start_address : 1u);
                     receiver_sem.wait(VALID);
                     cb_k.push_back(k_chunk_tiles);
                 } else {
@@ -703,7 +729,8 @@ void kernel_main() {
                                 kv_row_tile_count,
                                 DHt,
                                 Sk_chunk_t,
-                                DHt);
+                                DHt,
+                                qk_skip_src_cols);
                         } else {
                             read_chunk_with_padding<k_tile_bytes>(
                                 k_reader,
@@ -714,8 +741,8 @@ void kernel_main() {
                                 Sk_chunk_t,
                                 DHt,
                                 barrier_threshold,
-                                true  // transpose=true for K reads
-                            );
+                                true,  // transpose=true for K reads
+                                qk_skip_src_cols);
                         }
                     }
                 }
@@ -740,7 +767,7 @@ void kernel_main() {
                 uint32_t fwd_dst_k = cb_k_start_address;
                 if (reader_forwards && should_forward) {
                     Semaphore<> sender_sem(sender_semaphore_id);
-                    if constexpr (causal_chain) {
+                    if constexpr (post_kv_address) {
                         // the receiver posts its slot address as the ready signal
                         sender_sem.wait_min(1);
                         fwd_dst_k = sender_sem.value();
@@ -866,7 +893,8 @@ void kernel_main() {
                                 q_row_tile_count,
                                 DHt,
                                 DHt,
-                                barrier_threshold);
+                                barrier_threshold,
+                                qk_skip_src_cols);
                         }
                     }
                 }
@@ -887,7 +915,7 @@ void kernel_main() {
                     Semaphore<> receiver_sem(receiver_semaphore_id);
                     receiver_sem.set(INVALID);
                     Semaphore<>(sender_semaphore_id)
-                        .up(noc, prev_physical_x, prev_physical_y, causal_chain ? cb_v_start_address : 1u);
+                        .up(noc, prev_physical_x, prev_physical_y, post_kv_address ? cb_v_start_address : 1u);
                     receiver_sem.wait(VALID);
                     cb_v.push_back(v_chunk_tiles);
                 } else {
@@ -909,7 +937,7 @@ void kernel_main() {
                             barrier_threshold,
                             page_table_ptr,
                             false,
-                            skip_src_cols);
+                            v_skip_src_cols);
                     } else {
                         if (should_forward) {
                             cb_v.reserve_back(v_chunk_tiles);
@@ -923,7 +951,7 @@ void kernel_main() {
                                 vDHt,
                                 Sk_chunk_t,
                                 vDHt,
-                                skip_src_cols);
+                                v_skip_src_cols);
                         } else {
                             read_chunk_with_padding<v_tile_bytes>(
                                 v_reader,
@@ -935,7 +963,7 @@ void kernel_main() {
                                 vDHt,
                                 barrier_threshold,
                                 false,
-                                skip_src_cols);
+                                v_skip_src_cols);
                         }
                     }
                 }
@@ -957,7 +985,7 @@ void kernel_main() {
                 uint32_t fwd_dst_v = cb_v_start_address;
                 if (reader_forwards && should_forward) {
                     Semaphore<> sender_sem(sender_semaphore_id);
-                    if constexpr (causal_chain) {
+                    if constexpr (post_kv_address) {
                         // the receiver posts its slot address as the ready signal
                         sender_sem.wait_min(1);
                         fwd_dst_v = sender_sem.value();

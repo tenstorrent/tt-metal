@@ -17,6 +17,27 @@ namespace ttnn::prim {
 
 void SDPAOperation::validate_on_program_cache_miss(const SDPAParams& attrs, const SDPAInputs& tensors) {
     const bool use_mla = attrs.use_mla;
+    if (attrs.fused_qkv_num_heads != 0) {
+        const auto& f = tensors.q.logical_shape();
+        const uint32_t nqh = attrs.fused_qkv_num_heads;
+        const uint32_t nkv = attrs.fused_qkv_num_kv_heads;
+        TT_FATAL(
+            !use_mla && !tensors.page_table.has_value() && !attrs.chunk_start_idx.has_value() &&
+                !tensors.chunk_start_idx_tensor.has_value() && attrs.windowed_mode == WindowedMode::None,
+            "A fused QKV input is supported for the plain (non-chunked, non-paged, non-windowed, non-MLA) SDPA only");
+        TT_FATAL(
+            tensors.v.has_value() && tensors.k.buffer() == tensors.q.buffer() &&
+                tensors.v->buffer() == tensors.q.buffer(),
+            "With a fused QKV input, pass the fused tensor as Q, K and V");
+        TT_FATAL(
+            nkv > 0 && nqh % nkv == 0 && f.rank() == 4 && f[1] == 1 &&
+                f[3] % ((nqh + 2 * nkv) * tt::constants::TILE_WIDTH) == 0,
+            "A fused QKV input is [B, 1, S, (nqh + 2 * nkvh) * DH] with DH a multiple of {}; got {} for {} / {} heads",
+            tt::constants::TILE_WIDTH,
+            f,
+            nqh,
+            nkv);
+    }
 
     // Common validations for both modes
     if (use_mla) {
@@ -36,6 +57,7 @@ void SDPAOperation::validate_on_program_cache_miss(const SDPAParams& attrs, cons
     const Tensor& q = tensors.q;
     const Tensor& k = tensors.k;
     const Tensor& v = use_mla ? tensors.k : tensors.v.value();
+    const auto qkv_shapes = sdpa_qkv_shapes(attrs, q, k, use_mla ? std::optional<Tensor>(k) : tensors.v);
 
     // Basic tensor properties
     for (const auto* input_tensor : {&q, &k, &v}) {
@@ -60,9 +82,9 @@ void SDPAOperation::validate_on_program_cache_miss(const SDPAParams& attrs, cons
 
     // Q/K/V shape agreement + chunk-size checks shared by regular and windowed modes.
     auto validate_shapes_and_chunks = [&]() {
-        const auto q_shape = q.logical_shape();
-        const auto k_shape = k.logical_shape();
-        const auto v_shape = v.logical_shape();
+        const auto& q_shape = qkv_shapes[0];
+        const auto& k_shape = qkv_shapes[1];
+        const auto& v_shape = qkv_shapes[2];
         const auto B = q_shape[0];
         const auto nqh = q_shape[1];
         const auto nkv = k_shape[1];
@@ -165,8 +187,8 @@ void SDPAOperation::validate_on_program_cache_miss(const SDPAParams& attrs, cons
                 "When mask is provided to SDPA, it must be in DRAM");
 
             const auto& mask_shape = mask.logical_shape();
-            const auto q_shape = q.logical_shape();
-            const auto k_shape = k.logical_shape();
+            const auto& q_shape = qkv_shapes[0];
+            const auto& k_shape = qkv_shapes[1];
 
             TT_FATAL(
                 mask_shape[0] == 1 || mask_shape[0] == q_shape[0],
@@ -197,8 +219,8 @@ void SDPAOperation::validate_on_program_cache_miss(const SDPAParams& attrs, cons
             const auto& map_shape = map.logical_shape();
             const uint32_t qc = attrs.program_config->q_chunk_size;
             const uint32_t kc = attrs.program_config->k_chunk_size;
-            const uint32_t nq = (q.logical_shape()[2] + qc - 1) / qc;
-            const uint32_t nk = (k.logical_shape()[2] + kc - 1) / kc;
+            const uint32_t nq = (qkv_shapes[0][2] + qc - 1) / qc;
+            const uint32_t nk = (qkv_shapes[1][2] + kc - 1) / kc;
             TT_FATAL(
                 map_shape.rank() == 4 && map_shape[0] == mask_shape[0] && map_shape[1] == mask_shape[1] &&
                     map_shape[2] == nq && map_shape[3] == nk,
@@ -441,7 +463,7 @@ void SDPAOperation::validate_on_program_cache_miss(const SDPAParams& attrs, cons
                 "Attention sink must be in DRAM");
 
             const auto& sink_shape = attention_sink.logical_shape();
-            const auto q_shape = q.logical_shape();
+            const auto& q_shape = qkv_shapes[0];
 
             // Attention sink must have shape [1, NH, 1, 1] - single value per head, broadcast across batch and tile
             // dims
@@ -578,7 +600,7 @@ void SDPAOperation::validate_on_program_cache_miss(const SDPAParams& attrs, cons
 
 SDPAOperation::spec_return_value_t SDPAOperation::compute_output_specs(
     const SDPAParams& attrs, const SDPAInputs& tensors) {
-    auto shape = tensors.q.logical_shape();
+    auto shape = sdpa_qkv_shapes(attrs, tensors.q, tensors.k, tensors.v)[0];
     if (attrs.use_mla) {
         shape[3] = attrs.head_dim_v.value_or(shape[3]);
     }
@@ -622,9 +644,10 @@ SDPAOperation::create_op_performance_model(
     }
 
     // Get main dimensions for Q*K and softmax(QK^T/sqrt) * V matmuls
-    auto q_shape = input_tensor_q.logical_shape();
-    auto k_shape = input_tensor_k.logical_shape();
-    auto v_shape = input_tensor_v.logical_shape();
+    const auto qkv_shapes = sdpa_qkv_shapes(args, input_tensor_q, input_tensor_k, tensor_args.v);
+    auto q_shape = qkv_shapes[0];
+    auto k_shape = qkv_shapes[1];
+    auto v_shape = qkv_shapes[2];
     TT_ASSERT(q_shape.size() == 4, "ScaledDotProductAttention perf model: input tensor Q rank != 4");
     TT_ASSERT(k_shape.size() == 4, "ScaledDotProductAttention perf model: input tensor K rank != 4");
     if (!args.use_mla) {
@@ -698,7 +721,9 @@ Tensor sdpa(
     const std::optional<Tensor>& windowed_q_token_offset_tensor,
     std::optional<ttnn::operations::transformer::PagedCacheGeometryOverride> paged_cache_geometry,
     bool output_concat_heads,
-    const std::optional<Tensor>& attn_mask_block_map) {
+    const std::optional<Tensor>& attn_mask_block_map,
+    uint32_t fused_qkv_num_heads,
+    uint32_t fused_qkv_num_kv_heads) {
     using OperationType = ttnn::prim::SDPAOperation;
     return ttnn::device_operation::launch<OperationType>(
         OperationType::operation_attributes_t{
@@ -719,6 +744,8 @@ Tensor sdpa(
             .paged_cache_geometry =
                 paged_cache_geometry.value_or(ttnn::operations::transformer::PagedCacheGeometryOverride{}),
             .output_concat_heads = output_concat_heads,
+            .fused_qkv_num_heads = fused_qkv_num_heads,
+            .fused_qkv_num_kv_heads = fused_qkv_num_kv_heads != 0 ? fused_qkv_num_kv_heads : fused_qkv_num_heads,
         },
         OperationType::tensor_args_t{
             .q = input_tensor_q,

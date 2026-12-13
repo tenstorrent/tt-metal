@@ -661,11 +661,22 @@ void kernel_main() {
 
             // Handle attention sink here
             if constexpr (use_attention_sink) {
+#ifdef SDPA_DECODE_FP32_INTERMEDIATES
+                // The sink CB holds the sink tensor's format: copy it into an fp32 statistics CB (free here).
+                reconfig_data_format_srca(cb_attention_sink);
+                pack_reconfig_data_format(cb_prev_sum_2);
+                move_block<false>(cb_attention_sink, cb_prev_sum_2, Sq_chunk_t);
+                reconfig_data_format(cb_prev_sum, cb_prev_sum);
+                pack_reconfig_data_format(cb_prev_sum);
+                constexpr uint32_t cb_sink = cb_prev_sum_2;
+#else
+                constexpr uint32_t cb_sink = cb_attention_sink;
+#endif
                 // Use appropriate max buffer based on tree reduction
                 uint32_t max_cb_for_sink = cb_prev_max;
 
                 // m_new
-                max_block<vector_mode>(cb_attention_sink, max_cb_for_sink, cb_cur_max, Sq_chunk_t);
+                max_block<vector_mode>(cb_sink, max_cb_for_sink, cb_cur_max, Sq_chunk_t);
 
                 // exp(m - m_new)
                 sub_exp_block<scale_fp32>(max_cb_for_sink, cb_cur_max, cb_exp_max_diff, Sq_chunk_t);
@@ -674,8 +685,11 @@ void kernel_main() {
                 mul_block_inplace(cb_prev_sum, cb_exp_max_diff, Sq_chunk_t);
 
                 // exp(sink - m_new)
-                sub_exp_block<scale_fp32>(cb_attention_sink, cb_cur_max, cb_exp_max_diff_2, Sq_chunk_t);
+                sub_exp_block<scale_fp32>(cb_sink, cb_cur_max, cb_exp_max_diff_2, Sq_chunk_t);
                 CircularBuffer(cb_cur_max).pop_front(Sq_chunk_t);
+#ifdef SDPA_DECODE_FP32_INTERMEDIATES
+                CircularBuffer(cb_prev_sum_2).pop_front(Sq_chunk_t);
+#endif
 
                 // l -> l + exp(sink - m_new)
                 add_block_inplace<true>(cb_prev_sum, cb_exp_max_diff_2, Sq_chunk_t);

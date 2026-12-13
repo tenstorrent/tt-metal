@@ -473,6 +473,7 @@ ProgramDescriptor build_ring_distributed_sdpa_program_descriptor(
     const auto compute_cb_compile_time_args = cb_ids.compute_compile_time_args();
     reader_compile_time_args.insert(
         reader_compile_time_args.end(), reader_cb_compile_time_args.begin(), reader_cb_compile_time_args.end());
+    reader_compile_time_args.push_back(0);  // no fused QKV input (reader_interleaved.cpp's last compile-time arg)
     writer_compile_time_args.insert(
         writer_compile_time_args.end(), writer_cb_compile_time_args.begin(), writer_cb_compile_time_args.end());
     compute_compile_time_args.insert(

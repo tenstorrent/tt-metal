@@ -917,3 +917,96 @@ def test_sdpa_block_map_rejects_windowed_and_sliding(device, mode, expect_error)
         ttnn.transformer.scaled_dot_product_attention(
             q, k, v, is_causal=False, program_config=program_config, attn_mask_block_map=block_map, **kwargs
         )
+
+
+@pytest.mark.parametrize(
+    "b, nh, s, d, q_chunk_size, k_chunk_size",
+    [
+        (10, 12, 197, 64, 32, 224),  # ViT-Base: the chain receiver's Q chunk followed other Q chunks on its core
+        (10, 12, 197, 64, 96, 224),
+        (10, 16, 257, 64, 96, 288),  # CLIP-L vision
+        (10, 16, 257, 64, 128, 128),
+    ],
+)
+def test_sdpa_unaligned_chain_pairs(device, b, nh, s, d, q_chunk_size, k_chunk_size):
+    """Non-causal K/V chains at an unaligned length without a mask: every (q, k) chunk pair must match torch (a unicast
+    sender used to write at its own CB address, which a receiver whose chain segment follows other Q chunks no longer
+    shares)."""
+    torch.manual_seed(0)
+    q, k, v = (torch.randn(b, nh, s, d).to(torch.bfloat16) for _ in range(3))
+    ref = torch.nn.functional.scaled_dot_product_attention(q.float(), k.float(), v.float(), scale=d**-0.5)
+    tq, tk, tv = (ttnn.from_torch(t, dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=device) for t in (q, k, v))
+    program_config = ttnn.SDPAProgramConfig(
+        compute_with_storage_grid_size=device.compute_with_storage_grid_size(),
+        q_chunk_size=q_chunk_size,
+        k_chunk_size=k_chunk_size,
+        exp_approx_mode=False,
+    )
+    compute_kernel_config = ttnn.init_device_compute_kernel_config(
+        device.arch(), math_fidelity=ttnn.MathFidelity.HiFi3, math_approx_mode=False, fp32_dest_acc_en=True
+    )
+    out = ttnn.to_torch(
+        ttnn.transformer.scaled_dot_product_attention(
+            tq,
+            tk,
+            tv,
+            is_causal=False,
+            scale=d**-0.5,
+            program_config=program_config,
+            compute_kernel_config=compute_kernel_config,
+        )
+    ).float()
+    passing, pcc = comp_pcc(ref, out, 0.9999)
+    assert passing, f"PCC {pcc}"
+
+
+@pytest.mark.parametrize(
+    "b, nq, nkv, s, d, is_causal, use_mask, concat, q_chunk_size, k_chunk_size",
+    [
+        (2, 16, 16, 512, 64, False, True, True, 128, 512),  # BGE-like, padding mask, heads side by side out
+        (2, 12, 12, 197, 64, False, False, True, 224, 224),  # ViT, unaligned length
+        (1, 20, 20, 1500, 64, False, False, False, 96, 512),  # Whisper encoder
+        (1, 32, 8, 1024, 128, False, False, False, 192, 256),  # grouped K/V heads
+        (1, 24, 8, 1024, 128, True, False, True, 256, 256),  # causal
+    ],
+)
+def test_sdpa_fused_qkv(device, b, nq, nkv, s, d, is_causal, use_mask, concat, q_chunk_size, k_chunk_size):
+    """Q, K and V read in place from a fused QKV projection's output must give the same output, bit for bit, as SDPA
+    over nlp_create_qkv_heads' split of that tensor."""
+    torch.manual_seed(0)
+    fused = ttnn.from_torch(
+        torch.randn(b, 1, s, (nq + 2 * nkv) * d), dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=device
+    )
+    q, k, v = ttnn.experimental.nlp_create_qkv_heads(
+        fused, num_heads=nq, num_kv_heads=nkv, transpose_k_heads=False, memory_config=ttnn.DRAM_MEMORY_CONFIG
+    )
+    mask = None
+    if use_mask:
+        keep = torch.arange(s)[None, :] < torch.tensor([s, s // 3])[:b, None]
+        m = torch.where(keep[:, None, None, :], 0.0, -3.0e38).expand(b, 1, s, s).contiguous()
+        mask = ttnn.from_torch(m, dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=device)
+    program_config = ttnn.SDPAProgramConfig(
+        compute_with_storage_grid_size=device.compute_with_storage_grid_size(),
+        q_chunk_size=q_chunk_size,
+        k_chunk_size=k_chunk_size,
+        exp_approx_mode=False,
+    )
+    compute_kernel_config = ttnn.init_device_compute_kernel_config(
+        device.arch(), math_fidelity=ttnn.MathFidelity.HiFi3, math_approx_mode=False, fp32_dest_acc_en=True
+    )
+    kwargs = dict(
+        attn_mask=mask,
+        is_causal=is_causal,
+        scale=d**-0.5,
+        program_config=program_config,
+        compute_kernel_config=compute_kernel_config,
+        output_concat_heads=concat,
+    )
+    ref = ttnn.to_torch(ttnn.transformer.scaled_dot_product_attention(q, k, v, **kwargs))
+    out = ttnn.to_torch(
+        ttnn.transformer.scaled_dot_product_attention(
+            fused, fused, fused, fused_qkv_num_heads=nq, fused_qkv_num_kv_heads=nkv, **kwargs
+        )
+    )
+    assert out.shape == ref.shape
+    assert torch.equal(out, ref), f"{int((out != ref).sum())} elements differ"

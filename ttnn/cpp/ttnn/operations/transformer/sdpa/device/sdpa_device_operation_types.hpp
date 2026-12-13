@@ -34,6 +34,10 @@ struct SDPAParams {
     // ttnn::operations::transformer::PagedCacheGeometryOverride.
     ttnn::operations::transformer::PagedCacheGeometryOverride paged_cache_geometry;
     bool output_concat_heads = false;
+    // Fused QKV input (nonzero: the number of Q heads): q = k = v is one [B, 1, S, (nqh + 2 * nkvh) * DH] tensor with
+    // the Q, K and V heads side by side (a fused QKV projection's output), read in place.
+    uint32_t fused_qkv_num_heads = 0;
+    uint32_t fused_qkv_num_kv_heads = 0;
 };
 
 struct SDPAInputs {
@@ -55,5 +59,18 @@ struct SDPAInputs {
     // [Bm, Hm, q chunks, k chunks] int32 or uint32, nonzero where that block of the dense attn_mask is not all masked.
     std::optional<Tensor> attn_mask_block_map;
 };
+
+// [B, NH, S, DH] logical shapes of Q, K and V: the tensors' own, or the heads of a fused QKV input.
+inline std::array<ttnn::Shape, 3> sdpa_qkv_shapes(
+    const SDPAParams& attrs, const Tensor& q, const Tensor& k, const std::optional<Tensor>& v) {
+    if (attrs.fused_qkv_num_heads == 0) {
+        return {q.logical_shape(), k.logical_shape(), v.value_or(k).logical_shape()};
+    }
+    const auto& f = q.logical_shape();
+    const uint32_t nqh = attrs.fused_qkv_num_heads;
+    const uint32_t nkv = attrs.fused_qkv_num_kv_heads;
+    const uint32_t dh = f[3] / (nqh + 2 * nkv);
+    return {ttnn::Shape({f[0], nqh, f[2], dh}), ttnn::Shape({f[0], nkv, f[2], dh}), ttnn::Shape({f[0], nkv, f[2], dh})};
+}
 
 }  // namespace ttnn::prim
