@@ -917,3 +917,44 @@ def test_sdpa_block_map_rejects_windowed_and_sliding(device, mode, expect_error)
         ttnn.transformer.scaled_dot_product_attention(
             q, k, v, is_causal=False, program_config=program_config, attn_mask_block_map=block_map, **kwargs
         )
+
+
+@pytest.mark.parametrize(
+    "b, nh, s, d, q_chunk_size, k_chunk_size",
+    [
+        (10, 12, 197, 64, 32, 224),  # ViT-Base: the chain receiver's Q chunk followed other Q chunks on its core
+        (10, 12, 197, 64, 96, 224),
+        (10, 16, 257, 64, 96, 288),  # CLIP-L vision
+        (10, 16, 257, 64, 128, 128),
+    ],
+)
+def test_sdpa_unaligned_chain_pairs(device, b, nh, s, d, q_chunk_size, k_chunk_size):
+    """Non-causal K/V chains at an unaligned length without a mask: every (q, k) chunk pair must match torch (a unicast
+    sender used to write at its own CB address, which a receiver whose chain segment follows other Q chunks no longer
+    shares)."""
+    torch.manual_seed(0)
+    q, k, v = (torch.randn(b, nh, s, d).to(torch.bfloat16) for _ in range(3))
+    ref = torch.nn.functional.scaled_dot_product_attention(q.float(), k.float(), v.float(), scale=d**-0.5)
+    tq, tk, tv = (ttnn.from_torch(t, dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=device) for t in (q, k, v))
+    program_config = ttnn.SDPAProgramConfig(
+        compute_with_storage_grid_size=device.compute_with_storage_grid_size(),
+        q_chunk_size=q_chunk_size,
+        k_chunk_size=k_chunk_size,
+        exp_approx_mode=False,
+    )
+    compute_kernel_config = ttnn.init_device_compute_kernel_config(
+        device.arch(), math_fidelity=ttnn.MathFidelity.HiFi3, math_approx_mode=False, fp32_dest_acc_en=True
+    )
+    out = ttnn.to_torch(
+        ttnn.transformer.scaled_dot_product_attention(
+            tq,
+            tk,
+            tv,
+            is_causal=False,
+            scale=d**-0.5,
+            program_config=program_config,
+            compute_kernel_config=compute_kernel_config,
+        )
+    ).float()
+    passing, pcc = comp_pcc(ref, out, 0.9999)
+    assert passing, f"PCC {pcc}"
