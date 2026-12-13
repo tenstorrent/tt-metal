@@ -264,6 +264,8 @@ if [ $ARM = served ]; then
   esac
 fi
 AV=v1.3   # task 1740: the adapter as served
+# the swap decode (the authors' final rows, 107 frames, seed 44) only on the reference's own clip; a length row has none
+SW=(); [ "$PLAN" = lex4s-n107-f4-a-s44 ] && SW=(T1740_SWAP=$P/in/ref-rows-n107-s44.npy)
 AF=$T/models/lightx2v-h3-turbo/minimax_h3_fl2v_turbo_4step_${AV}_768p_bf16.safetensors
 [ -s $AF ] || { job_say "missing: $AF; nothing opened"; exit 3; }
 job_say "T1740 adapter $AV ($LABEL): file ${AF##*/}, sha256 $(nice -n 19 sha256sum < $AF | cut -d" " -f1), $(stat -c %s $AF) bytes; fold strength 1.0, video shift 6.0, 4 forwards, sigmas 1 0.947 0.857 0.667 0 (the clip records carry the sigmas run)"
@@ -274,7 +276,7 @@ RUN=(MINIMAX_H3_MODEL_PATH=$T/models/minimax-h3 LTX_TRACED=1 MINIMAX_H3_WARMUP_S
   T1205_JOB=$JOB T1205_FIRST=$FIRST T1205_STOP_FILE=$J/stop
   T1205_LIGHTX2V=$AF
   T1205_ADAPTER=$T/models/lightx2v-h3-turbo/minimax_h3_hyperflow_8step_v1.0.safetensors "${EXTRA[@]}"
-  T1700_ARM=$ARM T1700_BUILD=$BK T1740_SWAP=$P/in/ref-rows-n107-s44.npy)
+  T1700_ARM=$ARM T1700_BUILD=$BK "${SW[@]}")
 job_say "start $JOB ($MODE): arm $ARM, label $LABEL, plan $PLAN, $left s to the deadline, overlay commit $(cat $W/COMMIT) (${W##*/}), ${B##*/}, kernel cache ${JIT#$T/}, load $(cut -d' ' -f1 /proc/loadavg)"
 STOPF=$J/stop; rm -f $STOPF; echo $$ > $J/pid
 TERMED=; trap 'TERMED=1' TERM HUP INT; trap ':' PIPE

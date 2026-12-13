@@ -8,7 +8,7 @@
 set -uo pipefail
 P=/home/smarton/fasth3/tt-metal/tt-project; D=/home/smarton/fasth3/data/t1740/swap
 S="ssh -o BatchMode=yes -o ConnectTimeout=12"; C=3dba04a274bc; K=a29b7b89691c
-LABEL=t1740lx-served; PLAN=lex4s-n107-f4-a-s44; ENVF=served-$C-$K.env
+LABEL=t1740lx-served; PLAN=${T1740_PLAN:-lex4s-n107-f4-a-s44}; ENVF=served-$C-$K.env
 lane() {
   case $1 in
   yyz2-c21u08) T=/mnt/raid/smarton/fasth3-c21u08; BASE=t1757/tree-$C ;;
@@ -39,6 +39,8 @@ fi
 BOX=$2; TAG=$3; BUDGET=$4; lane $BOX
 $P/harness/bin/fasth3-warm-cover $BOX > $D/jobs/$TAG.cover 2>&1 || { echo "send1740: warm-cover says not now: $(tail -n 1 $D/jobs/$TAG.cover | cut -c1-200)" | tee $D/jobs/$TAG.log; exit 75; }
 t0=$(date +%s); rc=
+# the driver and the job script as they are here (a plan other than the swap clip needs the newer job script)
+nice -n 19 rsync -a -c --timeout=60 -e "$S" $P/t1740/swap/drive1740.py $P/t1740/swap/job1740.sh $BOX:$T/t1740/ || { echo "send1740: scripts not copied" | tee $D/jobs/$TAG.log; exit 1; }
 timeout 40 $S $BOX "rm -f $T/t1740/jobs/$TAG.rc; setsid nohup bash -c '$T/t1740/job1740.sh flash $TAG $BUDGET $LABEL $PLAN $ENVF lightx2v > $T/t1740/jobs/$TAG.out 2>&1; echo \$? > $T/t1740/jobs/$TAG.rc' < /dev/null > /dev/null 2>&1 & echo started" > $D/jobs/$TAG.start
 grep -q started $D/jobs/$TAG.start || { echo "send1740: $TAG not started: $(tail -n 1 $D/jobs/$TAG.start | cut -c1-200)" | tee $D/jobs/$TAG.log; exit 255; }
 while [ $(date +%s) -lt $((t0 + BUDGET + 60)) ]; do
@@ -51,5 +53,5 @@ mkdir -p $D/out
 rsync -a --partial --timeout=120 -e "$S" --exclude '*.yuv' --exclude '*-part-*' $BOX:$T/t1740/out/ $D/out/ >> $D/jobs/$TAG.log 2>&1
 echo "send1740: $TAG rc ${rc:-none read} after $(($(date +%s) - t0)) s on $BOX" >> $D/jobs/$TAG.log
 tail -n 6 $D/jobs/$TAG.log | cut -c1-240
-$P/harness/bin/fasth3-box-hours add $BOX 1740 $(($(date +%s) - t0)) "latent swap: LightX2V 4 s as served, its final rows kept, and the authors' final rows through the device decode (job $TAG)" > /dev/null 2>&1
+$P/harness/bin/fasth3-box-hours add $BOX 1740 $(($(date +%s) - t0)) "${T1740_WHAT:-latent swap: LightX2V 4 s as served, its final rows kept, and the final rows of the reference through the device decode} (job $TAG)" > /dev/null 2>&1
 exit ${rc:-255}
