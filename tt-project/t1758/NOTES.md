@@ -23,3 +23,18 @@ Measure only, no_push. Order: message 5239 (obligation o724, due 10:30 PST 12-13
 
 ## State
 - 07:40 PST: clips verified. Nothing on the box yet. Next: write scripts here, add the ledger entry, stage, launch chain.
+
+## State 07:55 PST 12-13 (run 6978)
+- Scripts written and syntax-checked: score1758.py (driver, both backends), box1758.sh (box side: asm, cpu, tt, folder),
+  stage1758.sh (project host: copies + assembly under `ttp lock --cpu`), chain1758.sh (device run 1 = job A, device run 2 =
+  job B, then CPU clips a, d, b, c, each under the box lock; state in tt-project/t1758/chain/).
+- Ledger entry #9949 on yyz2-c21u08 for /mnt/raid/smarton/fasth3-c21u08/t1758 (expires 2026-12-20).
+- Launched detached from run 6978: `t1758-stage` (stage1758.sh) and `t1758-chain` (chain1758.sh <stage rc file>).
+  Logs: tt-project/state/runs/6978/t1758-stage.log, t1758-chain.log; chain state: tt-project/t1758/chain/chain.log.
+- Results are pulled to /home/smarton/fasth3/data/scorer-wide/out/{tt-run1,tt-run2,cpu-run1}.json.
+- Next: when chain.log has CHAIN_END, run `python3 tt-project/t1758/table1758.py` (writes the table to
+  /home/smarton/fasth3/data/scorer-wide/table.txt and tt-project/t1758/table.txt), post `ROWS scorer-wide:`, record
+  `ttp obligation receipt o724`, write result.json (cells: clips, stage, cpu-runs, device-runs, table, header, handback).
+- If a job stops on time (rc 7) the chain sends it again (up to 4 sends); the table says the run was split.
+- If the chain died: relaunch `ttp detach t1758-chain --idle-ok "waits on the yyz2-c21u08 lock" -- tt-project/t1758/chain1758.sh <rc file>`
+  (it adopts `*.done`; a send whose log exists is not repeated, the next number is used).
