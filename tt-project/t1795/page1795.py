@@ -128,6 +128,21 @@ if v:
           f"{d['decoded_luma_minus_device_Y_mean_abs_levels_tv']} (ours and the authors' decode differ by "
           f"{d['ours_vs_authors_decode_max_abs_diff']:.0f}).")
         w("")
+DEC = "/home/smarton/fasth3/data/ref-colour/decode1795.json"
+if os.path.exists(DEC):
+    dec = json.load(open(DEC))
+    w("Where the level goes (decode1795.py; mean luma of frame 12 minus the picture's, full scale):")
+    w("")
+    w("| file | Y plane as stored | read as the tree reads it (rgb24, default conversion) | read with accurate rounding |")
+    w("|---|---|---|---|")
+    for name, d in dec.items():
+        w(f"| {name} ({d['pix_fmt']}) | {d['stored_Y_minus_picture_luma']:+.2f} | {d['default_rgb24_minus_picture_luma']:+.2f} | "
+          f"{d.get('bicubic+accurate_rnd+full_chroma_int_minus_picture_luma', 'n/a'):+.2f} |")
+    w("")
+    w("The file holds the right levels; the loss is the video library's default YUV to RGB conversion "
+      "(packing_ref2va.py:741, `frame.to_ndarray(format=\"rgb24\")`; the authors' code reads the same way). "
+      "Accurate rounding (`frame.reformat(format=\"rgb24\", interpolation=0x40000 | 0x2000 | 4)`) removes it.")
+    w("")
 rec, mm = r.get("record_1524_lxr_fl"), r.get("mismatch_signatures")
 if rec:
     w("### 2e. What the recorded clip shows, and what a colour mismatch would look like")
