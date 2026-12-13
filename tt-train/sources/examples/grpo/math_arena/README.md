@@ -1,0 +1,63 @@
+# Math arena
+
+A web page that sends one math question to four Qwen3-1.7B variants and streams their answers side by
+side. It shows what each training stage of the [GSM8K GRPO run](https://huggingface.co/ichovpanTT/qwen3-1.7b-calc-gsm8k-grpo300)
+adds:
+
+| Card | Model | Prompting |
+|---|---|---|
+| Qwen3-1.7B-Base | [`Qwen/Qwen3-1.7B-Base`](https://huggingface.co/Qwen/Qwen3-1.7B-Base) | calculator tool |
+| SFT 40 | [`ichovpanTT/qwen3-1.7b-calc-gsm8k-sft40`](https://huggingface.co/ichovpanTT/qwen3-1.7b-calc-gsm8k-sft40) | calculator tool |
+| SFT 40 + GRPO 300 | [`ichovpanTT/qwen3-1.7b-calc-gsm8k-grpo300`](https://huggingface.co/ichovpanTT/qwen3-1.7b-calc-gsm8k-grpo300) | calculator tool |
+| Qwen3-1.7B | [`Qwen/Qwen3-1.7B`](https://huggingface.co/Qwen/Qwen3-1.7B) | own chat template, no tools, `\boxed{}` answer |
+
+The calculator models get the training system prompt and run a multi-turn loop: every `<tool_call>` is
+evaluated on the host and returned as a tool message, until the model writes `<answer>N</answer>`.
+Sampling defaults to the model card's eval settings (temperature 1.0, top-k 32; Qwen's recommended
+settings for Qwen3-1.7B). The page can switch all models to greedy and turn Qwen3 thinking off.
+
+## Hardware configs
+
+Inference uses tt-transformers (`models/ttt_compat`), batch 1 per model.
+
+| Config | Hardware | Placement |
+|---|---|---|
+| [`configs/p150.yaml`](configs/p150.yaml) | one Blackhole p150 | all four models on one chip; each decode step runs one token per model in turn |
+| [`configs/quietbox.yaml`](configs/quietbox.yaml) | Blackhole QuietBox (4x p150) | one process opens a `[1, 4]` mesh; one model per chip, each on its own `[1, 1]` submesh; the four decode in parallel |
+| [`configs/2x_p150_unconnected.yaml`](configs/2x_p150_unconnected.yaml) | two p150 cards with no ethernet link | one process per card, each seeing only its card through `TT_VISIBLE_DEVICES` (as in [`configurations/split_1_1`](../configurations/split_1_1/rank_bindings.yaml)); two models per card |
+
+A config is a list of `engines`. Each engine is one process with its own mesh: `visible_devices`
+(optional, sets `TT_VISIBLE_DEVICES`), `mesh_shape`, `trace_region_size`, and `placement`, which maps
+model ids to devices of that mesh. Every model is placed exactly once, so other splits only need a new
+yaml. `precision` picks the tt-transformers preset: `accuracy`, `performance`, or `rollout` (the
+`bf16_attn_bfp8_mlp` preset the GRPO rollouts use; needs `ttml`).
+
+## Run
+
+From a tt-metal build with its Python env active:
+
+```bash
+pip install fastapi uvicorn
+cd tt-train/sources/examples/grpo/math_arena
+python server.py --config configs/p150.yaml   # or configs/quietbox.yaml, configs/2x_p150_unconnected.yaml
+```
+
+Open `http://<host>:8000` (`ssh -L 8000:localhost:8000 <host>` from a laptop). The first start
+downloads the four checkpoints and converts their weights into `~/.cache/math_arena`; later starts
+load from there. The page enables the Ask button once all models are loaded and warmed up.
+
+Options: `--port`, `--weight-cache`, `--calc-max-tokens` (default 1024, over all turns, as in the
+card's eval), `--calc-max-turns` (16), `--chat-max-tokens` (6144, for Qwen3 thinking).
+
+## How it works
+
+- `server.py`: FastAPI. Serves `index.html` and `POST /api/solve`, which streams Server-Sent Events
+  (`delta`, `tool`, `turn`, `done` per model). It sends each question to every engine and merges their
+  streams. One question runs at a time; closing the page cancels it.
+- `engine.py`: each engine process owns its mesh. Each model is a single-model `Generator` on its device.
+  A model's answer is a Python generator that asks for a prefill or one decode step and gets logits
+  back, so the tool loop is ordinary code. Each step, the engine issues a traced decode for every active
+  model, then reads all logits back and samples on the host. Tool responses are fed through decode one
+  token at a time.
+- `TT_CACHE_PATH` has no model name in it, so the engine gives each model its own cache directory.
+  Otherwise every model loads the first model's converted weights.

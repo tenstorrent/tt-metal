@@ -1,0 +1,191 @@
+# SPDX-FileCopyrightText: © 2026 Tenstorrent AI ULC
+#
+# SPDX-License-Identifier: Apache-2.0
+
+"""Math arena: ask one math question, watch four Qwen3-1.7B variants answer it side by side.
+
+Base, SFT 40, SFT 40 + GRPO 300 and Qwen3-1.7B, all served with tt-transformers (see engine.py).
+
+    python server.py --config configs/p150.yaml       # one Blackhole p150
+    python server.py --config configs/quietbox.yaml   # Blackhole QuietBox, one model per chip
+    python server.py --config configs/2x_p150_unconnected.yaml   # two unconnected p150s, one process each
+
+then open http://<host>:8000.
+"""
+
+import argparse
+import asyncio
+import json
+import multiprocessing as mp
+import threading
+import uuid
+from pathlib import Path
+
+import yaml
+
+HERE = Path(__file__).resolve().parent
+
+
+def load_config(args):
+    """Returns (models, engines). Each engine is one process: its devices, mesh, and the models it serves."""
+    cfg = yaml.safe_load(Path(args.config).read_text())
+    models = yaml.safe_load(Path(args.models).read_text())["models"]
+    by_id = {m["id"]: m for m in models}
+    shared = {k: v for k, v in cfg.items() if k != "engines"}
+    shared.update(
+        {k: getattr(args, k) for k in ("weight_cache", "calc_max_tokens", "calc_max_turns", "chat_max_tokens")}
+    )
+    engines, placed = [], []
+    for i, e in enumerate(cfg["engines"]):
+        e = {**shared, **e, "index": i}
+        num_devices = e["mesh_shape"][0] * e["mesh_shape"][1]
+        for mid, dev in e["placement"].items():
+            if mid not in by_id:
+                raise ValueError(f"{args.config}: engine {i} places unknown model {mid!r}")
+            if not 0 <= dev < num_devices:
+                raise ValueError(f"{args.config}: engine {i} places {mid!r} on device {dev}, outside {e['mesh_shape']}")
+        e["models"] = [by_id[mid] for mid in e["placement"]]
+        placed += list(e["placement"])
+        engines.append(e)
+    if sorted(placed) != sorted(by_id):
+        raise ValueError(f"{args.config}: every model must be placed exactly once, got {placed}")
+    return models, engines
+
+
+def create_app(models, engines):
+    from fastapi import FastAPI, Request
+    from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
+
+    from engine import engine_main
+
+    ctx = mp.get_context("spawn")
+    out_q, cancel = ctx.Queue(), ctx.Event()
+    procs = []
+    for e in engines:
+        in_q = ctx.Queue()
+        proc = ctx.Process(target=engine_main, args=(e, in_q, out_q, cancel), daemon=True)
+        proc.start()
+        procs.append((proc, in_q))
+    states = ["starting"] * len(engines)
+    model_ids = [m["id"] for m in models]
+    chips = [e["mesh_shape"][0] * e["mesh_shape"][1] for e in engines]
+    num_chips = sum(chips)
+    # chip number across all engines, shown on each card
+    device_of = {mid: sum(chips[: e["index"]]) + dev for e in engines for mid, dev in e["placement"].items()}
+
+    app = FastAPI()
+    lock = asyncio.Lock()  # one question at a time: every model runs at batch 1
+    listeners = {}  # job_id -> (loop, asyncio.Queue)
+    background = set()
+
+    def pump():
+        while True:
+            job_id, mid, kind, data = out_q.get()
+            if kind == "status":  # mid is the engine index here
+                states[mid] = data["state"]
+                continue
+            target = listeners.get(job_id)
+            if target:
+                loop, q = target
+                loop.call_soon_threadsafe(q.put_nowait, (mid, kind, data))
+
+    threading.Thread(target=pump, daemon=True).start()
+
+    @app.get("/")
+    def index():
+        return FileResponse(HERE / "index.html")
+
+    @app.get("/api/models")
+    def api_models():
+        for i, (proc, _) in enumerate(procs):
+            if not proc.is_alive():
+                states[i] = "stopped, see the server log"
+        if all(st == "ready" for st in states):
+            engine_state = "ready"
+        else:
+            engine_state = "; ".join(f"engine {i}: {st}" if len(states) > 1 else st for i, st in enumerate(states))
+        return JSONResponse(
+            {
+                "engine": engine_state,
+                "device": f"tt-transformers · {num_chips} Blackhole chip{'s' if num_chips > 1 else ''}"
+                f"{f' · {len(engines)} processes' if len(engines) > 1 else ''} · {engines[0]['precision']}",
+                "models": [
+                    {k: m[k] for k in ("id", "label", "tag", "repo", "mode", "sampling", "pass1")}
+                    | {"device": device_of[m["id"]]}
+                    for m in models
+                ],
+            }
+        )
+
+    @app.post("/api/solve")
+    async def solve(request: Request):
+        body = await request.json()
+        job = {
+            "job_id": uuid.uuid4().hex,
+            "question": str(body.get("question", "")).strip()[:4000],
+            "greedy": bool(body.get("greedy")),
+            "thinking": bool(body.get("thinking", True)),
+        }
+
+        async def stream():
+            q = asyncio.Queue()
+            if lock.locked():
+                yield f"data: {json.dumps({'kind': 'queued'})}\n\n"
+            await lock.acquire()
+            listeners[job["job_id"]] = (asyncio.get_running_loop(), q)
+            cancel.clear()
+            for _, in_q in procs:
+                in_q.put(job)
+            remaining = set(model_ids)
+
+            async def drain():  # wait for every model to finish before the next question starts
+                try:
+                    while remaining:
+                        mid, kind, _ = await q.get()
+                        if kind == "done":
+                            remaining.discard(mid)
+                finally:
+                    listeners.pop(job["job_id"], None)
+                    lock.release()
+
+            try:
+                while remaining:
+                    mid, kind, data = await q.get()
+                    if kind == "done":
+                        remaining.discard(mid)
+                    yield f"data: {json.dumps({'model': mid, 'kind': kind, 'data': data})}\n\n"
+            finally:
+                if remaining:  # the client went away
+                    cancel.set()
+                task = asyncio.get_event_loop().create_task(drain())
+                background.add(task)
+                task.add_done_callback(background.discard)
+
+        return StreamingResponse(
+            stream(), media_type="text/event-stream", headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"}
+        )
+
+    return app
+
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("--config", default=str(HERE / "configs/p150.yaml"), help="hardware config")
+    ap.add_argument("--models", default=str(HERE / "configs/models.yaml"))
+    ap.add_argument("--host", default="0.0.0.0")
+    ap.add_argument("--port", type=int, default=8000)
+    ap.add_argument(
+        "--weight-cache", default=str(Path.home() / ".cache/math_arena"), help="converted weights, one dir per model"
+    )
+    ap.add_argument("--calc-max-tokens", type=int, default=1024, help="generated tokens over all turns (card eval)")
+    ap.add_argument("--calc-max-turns", type=int, default=16)
+    ap.add_argument("--chat-max-tokens", type=int, default=6144)
+    args = ap.parse_args()
+
+    import uvicorn
+
+    uvicorn.run(create_app(*load_config(args)), host=args.host, port=args.port, log_level="warning")
+
+
+if __name__ == "__main__":
+    main()

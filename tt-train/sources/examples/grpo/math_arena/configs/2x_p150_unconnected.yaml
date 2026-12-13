@@ -1,0 +1,16 @@
+# Two p150 cards with no ethernet link between them. They cannot form one mesh, so each card gets its
+# own engine process that sees only that card through TT_VISIBLE_DEVICES (like the GRPO
+# configurations/split_1_1 rank bindings). Two models share each card.
+#
+# TT_VISIBLE_DEVICES indexes PCIe devices; adjust visible_devices to your machine.
+max_seq_len: 8192  # KV cache length per model
+precision: accuracy  # accuracy | performance | rollout (the GRPO rollout preset)
+engines:  # one process each
+  - visible_devices: "0"
+    mesh_shape: [1, 1]
+    trace_region_size: 67108864  # bytes per chip; holds 2 decode traces
+    placement: {base: 0, grpo300: 0}  # model id -> device index in this engine's mesh
+  - visible_devices: "1"
+    mesh_shape: [1, 1]
+    trace_region_size: 67108864
+    placement: {sft40: 0, qwen3: 0}
