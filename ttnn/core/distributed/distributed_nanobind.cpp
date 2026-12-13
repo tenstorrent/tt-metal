@@ -1231,12 +1231,42 @@ void py_module(nb::module_& mod) {
                 >>>     rank = ttnn.distributed_context_get_rank()
         )doc");
 
+    // Finalize MPI before a quick exit
+    mod.def(
+        "finalize",
+        []() {
+            nb::gil_scoped_release release;
+            DistributedContext::finalize();
+        },
+        R"doc(
+            Finalize MPI if TT-Metal initialized it.
+
+            When TT-Metal starts MPI it registers an atexit handler that finalizes it. os._exit() skips that handler,
+            and mpirun then reports the process as terminated abnormally, so a process that ends with os._exit()
+            calls this first. Call it on every rank, from the thread that initialized MPI, once no other thread is
+            inside a distributed call: MPI_Finalize waits for every rank of the job, those of other subcontexts
+            included. Afterwards the distributed_context_* functions raise, and anything else
+            that uses MPI, such as close_mesh_device(), aborts the process, so call it right before os._exit().
+
+            It does nothing when MPI is not in use or is already finalized, and when the application initialized MPI
+            itself; such an application finalizes MPI itself before os._exit() (mpi4py: MPI.Finalize()).
+
+            Example:
+                >>> import os
+                >>> import ttnn
+                >>> ttnn.distributed_context_barrier()
+                >>> ttnn.distributed_context_finalize()
+                >>> os._exit(0)
+        )doc");
+
     // Get the rank of the current process
     mod.def(
         "get_rank",
         []() -> Rank {
             if (!DistributedContext::is_initialized()) {
-                throw std::runtime_error("Distributed context not initialized. Call init_distributed_context() first.");
+                throw std::runtime_error(
+                    "Distributed context not initialized, or MPI already finalized. Call init_distributed_context() "
+                    "first if it was never initialized.");
             }
             return DistributedContext::get_current_world()->rank();
         },
@@ -1262,7 +1292,9 @@ void py_module(nb::module_& mod) {
         "get_size",
         []() -> Size {
             if (!DistributedContext::is_initialized()) {
-                throw std::runtime_error("Distributed context not initialized. Call init_distributed_context() first.");
+                throw std::runtime_error(
+                    "Distributed context not initialized, or MPI already finalized. Call init_distributed_context() "
+                    "first if it was never initialized.");
             }
             return DistributedContext::get_current_world()->size();
         },
@@ -1288,7 +1320,9 @@ void py_module(nb::module_& mod) {
         "barrier",
         []() {
             if (!DistributedContext::is_initialized()) {
-                throw std::runtime_error("Distributed context not initialized. Call init_distributed_context() first.");
+                throw std::runtime_error(
+                    "Distributed context not initialized, or MPI already finalized. Call init_distributed_context() "
+                    "first if it was never initialized.");
             }
             nb::gil_scoped_release release;
             DistributedContext::get_current_world()->barrier();
@@ -1313,7 +1347,9 @@ void py_module(nb::module_& mod) {
         "allgather_int",
         [](int value) -> std::vector<int> {
             if (!DistributedContext::is_initialized()) {
-                throw std::runtime_error("Distributed context not initialized. Call init_distributed_context() first.");
+                throw std::runtime_error(
+                    "Distributed context not initialized, or MPI already finalized. Call init_distributed_context() "
+                    "first if it was never initialized.");
             }
             const auto& ctx = DistributedContext::get_current_world();
             const int num_ranks = static_cast<int>(*ctx->size());
@@ -1340,7 +1376,9 @@ void py_module(nb::module_& mod) {
         "send_bytes",
         [](const nb::bytes& data, int dest, int tag) {
             if (!DistributedContext::is_initialized()) {
-                throw std::runtime_error("Distributed context not initialized. Call init_distributed_context() first.");
+                throw std::runtime_error(
+                    "Distributed context not initialized, or MPI already finalized. Call init_distributed_context() "
+                    "first if it was never initialized.");
             }
             const auto& ctx = DistributedContext::get_current_world();
             // MPI send does not modify the buffer; const_cast is safe here.
@@ -1371,7 +1409,9 @@ void py_module(nb::module_& mod) {
         "recv_bytes",
         [](std::size_t size, int source, int tag) -> nb::bytes {
             if (!DistributedContext::is_initialized()) {
-                throw std::runtime_error("Distributed context not initialized. Call init_distributed_context() first.");
+                throw std::runtime_error(
+                    "Distributed context not initialized, or MPI already finalized. Call init_distributed_context() "
+                    "first if it was never initialized.");
             }
             std::vector<char> buf(size);
             const auto& ctx = DistributedContext::get_current_world();
@@ -1407,7 +1447,9 @@ void py_module(nb::module_& mod) {
         "subcontext_id",
         []() -> std::optional<int> {
             if (!DistributedContext::is_initialized()) {
-                throw std::runtime_error("Distributed context not initialized. Call init_distributed_context() first.");
+                throw std::runtime_error(
+                    "Distributed context not initialized, or MPI already finalized. Call init_distributed_context() "
+                    "first if it was never initialized.");
             }
             auto id = DistributedContext::get_current_world()->subcontext_id();
             if (!id.has_value()) {
@@ -1430,7 +1472,9 @@ void py_module(nb::module_& mod) {
         "subcontext_count",
         []() -> int {
             if (!DistributedContext::is_initialized()) {
-                throw std::runtime_error("Distributed context not initialized. Call init_distributed_context() first.");
+                throw std::runtime_error(
+                    "Distributed context not initialized, or MPI already finalized. Call init_distributed_context() "
+                    "first if it was never initialized.");
             }
             return DistributedContext::get_current_world()->subcontext_count();
         },
@@ -1442,7 +1486,9 @@ void py_module(nb::module_& mod) {
         "subcontext_sizes",
         []() -> std::vector<int> {
             if (!DistributedContext::is_initialized()) {
-                throw std::runtime_error("Distributed context not initialized. Call init_distributed_context() first.");
+                throw std::runtime_error(
+                    "Distributed context not initialized, or MPI already finalized. Call init_distributed_context() "
+                    "first if it was never initialized.");
             }
             auto span = DistributedContext::get_current_world()->subcontext_sizes();
             return std::vector<int>(span.begin(), span.end());
@@ -1455,7 +1501,9 @@ void py_module(nb::module_& mod) {
         "subcontext_size",
         [](int subcontext_id) -> Size {
             if (!DistributedContext::is_initialized()) {
-                throw std::runtime_error("Distributed context not initialized. Call init_distributed_context() first.");
+                throw std::runtime_error(
+                    "Distributed context not initialized, or MPI already finalized. Call init_distributed_context() "
+                    "first if it was never initialized.");
             }
 
             const ContextPtr& world = DistributedContext::get_current_world();
@@ -1482,7 +1530,9 @@ void py_module(nb::module_& mod) {
         "local_to_world_rank",
         [](int subcontext_id, int local_rank) -> Rank {
             if (!DistributedContext::is_initialized()) {
-                throw std::runtime_error("Distributed context not initialized. Call init_distributed_context() first.");
+                throw std::runtime_error(
+                    "Distributed context not initialized, or MPI already finalized. Call init_distributed_context() "
+                    "first if it was never initialized.");
             }
 
             const ContextPtr& world = DistributedContext::get_current_world();
@@ -1519,7 +1569,9 @@ void py_module(nb::module_& mod) {
         "world_rank",
         []() -> Rank {
             if (!DistributedContext::is_initialized()) {
-                throw std::runtime_error("Distributed context not initialized. Call init_distributed_context() first.");
+                throw std::runtime_error(
+                    "Distributed context not initialized, or MPI already finalized. Call init_distributed_context() "
+                    "first if it was never initialized.");
             }
             return DistributedContext::get_world_context()->rank();
         },
@@ -1534,7 +1586,9 @@ void py_module(nb::module_& mod) {
         "world_size",
         []() -> Size {
             if (!DistributedContext::is_initialized()) {
-                throw std::runtime_error("Distributed context not initialized. Call init_distributed_context() first.");
+                throw std::runtime_error(
+                    "Distributed context not initialized, or MPI already finalized. Call init_distributed_context() "
+                    "first if it was never initialized.");
             }
             return DistributedContext::get_world_context()->size();
         },

@@ -3,7 +3,8 @@
 // SPDX-License-Identifier: Apache-2.0
 
 // Regression tests for https://github.com/tenstorrent/tt-metal/issues/63870: a tt-metal process that was not
-// launched as part of an MPI job must not leave OpenMPI files (/dev/shm/sm_segment.*, /tmp/ompi.*) behind.
+// launched as part of an MPI job must not leave OpenMPI files (/dev/shm/sm_segment.*, /tmp/ompi.*) behind. Also
+// covers DistributedContext::finalize(), which finalizes MPI only when tt-metal initialized it.
 //
 // Each test re-executes this binary with a filter that selects one MpiResourceCleanupChild test. The child gets an
 // environment without launcher variables, as a process started from a shell would, and its TMPDIR and OpenMPI
@@ -22,6 +23,7 @@
 #include <cerrno>
 #include <chrono>
 #include <csignal>
+#include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
@@ -110,24 +112,31 @@ void mark_child_ran(const fs::path& scratch, int rank = 0) {
     std::ofstream(scratch / ("ran." + std::to_string(rank))) << getpid() << "\n";
 }
 
-std::optional<std::string> find_mpirun() {
-    if (const char* launcher = std::getenv("TT_METAL_TEST_MPIRUN"); launcher != nullptr) {
-        return std::string(launcher);
-    }
+std::optional<std::string> find_in_path(std::string_view name) {
     const char* path = std::getenv("PATH");
     if (path == nullptr) {
         return std::nullopt;
     }
+    std::string_view dirs(path);
+    while (!dirs.empty()) {
+        const auto colon = dirs.find(':');
+        const fs::path candidate = fs::path(dirs.substr(0, colon)) / name;
+        if (access(candidate.c_str(), X_OK) == 0) {
+            return candidate.string();
+        }
+        dirs = colon == std::string_view::npos ? std::string_view{} : dirs.substr(colon + 1);
+    }
+    return std::nullopt;
+}
+
+std::optional<std::string> find_mpirun() {
+    if (const char* launcher = std::getenv("TT_METAL_TEST_MPIRUN"); launcher != nullptr) {
+        return std::string(launcher);
+    }
     // Same preference as tt-run: the ULFM launcher matches the ULFM libmpi tt-metal links against.
     for (std::string_view name : {"mpirun-ulfm", "mpirun"}) {
-        std::string_view dirs(path);
-        while (!dirs.empty()) {
-            const auto colon = dirs.find(':');
-            const fs::path candidate = fs::path(dirs.substr(0, colon)) / name;
-            if (access(candidate.c_str(), X_OK) == 0) {
-                return candidate.string();
-            }
-            dirs = colon == std::string_view::npos ? std::string_view{} : dirs.substr(colon + 1);
+        if (auto launcher = find_in_path(name)) {
+            return launcher;
         }
     }
     return std::nullopt;
@@ -241,6 +250,22 @@ protected:
         }
     }
 
+    // Runs the child test as both ranks of an mpirun job of two.
+    ChildResult run_mpirun_child(
+        const std::string& mpirun, std::string_view child_test, std::chrono::seconds timeout) const {
+        std::vector<std::string> args = {mpirun, "-np", "2", "--oversubscribe"};
+        if (geteuid() == 0) {
+            args.emplace_back("--allow-run-as-root");
+        }
+        for (const char* var : {"TMPDIR", kScratchDirEnv}) {
+            args.emplace_back("-x");
+            args.emplace_back(var);
+        }
+        args.emplace_back(fs::canonical("/proc/self/exe").string());
+        args.emplace_back("--gtest_filter=MpiResourceCleanupChild." + std::string(child_test));
+        return spawn_and_wait(args, timeout);
+    }
+
     ChildResult run_child(
         std::string_view child_test,
         std::chrono::seconds timeout,
@@ -308,7 +333,8 @@ TEST_F(MpiResourceCleanupTest, DeviceOpenWithoutLauncherLeavesNoMpiFiles) {
 }
 
 // An application that initializes MPI itself (mpi4py, for example) before its first tt-metal call. tt-metal must
-// reuse that runtime: a second MPI_Init, or a second MPI_Finalize at exit, aborts the process.
+// reuse that runtime and leave finalizing it to the application: a second MPI_Init, or a second MPI_Finalize, aborts
+// the process.
 TEST_F(MpiResourceCleanupTest, ExternallyInitializedMpiIsReused) {
     constexpr auto timeout = std::chrono::seconds(120);
     const auto result = run_child("GetCurrentWorldAfterExternalMpiInit", timeout);
@@ -333,19 +359,55 @@ TEST_F(MpiResourceCleanupTest, MpirunJobGetsMpiWorldAndLeavesNoMpiFiles) {
     if (!mpirun.has_value()) {
         GTEST_SKIP() << "no mpirun-ulfm or mpirun in PATH (set TT_METAL_TEST_MPIRUN to override)";
     }
-    std::vector<std::string> args = {*mpirun, "-np", "2", "--oversubscribe"};
-    if (geteuid() == 0) {
-        args.emplace_back("--allow-run-as-root");
-    }
-    for (const char* var : {"TMPDIR", kScratchDirEnv}) {
-        args.emplace_back("-x");
-        args.emplace_back(var);
-    }
-    args.emplace_back(fs::canonical("/proc/self/exe").string());
-    args.emplace_back("--gtest_filter=MpiResourceCleanupChild.MpiWorldOfTwo");
-
     constexpr auto timeout = std::chrono::seconds(180);
-    const auto result = spawn_and_wait(args, timeout);
+    const auto result = run_mpirun_child(*mpirun, "MpiWorldOfTwo", timeout);
+    expect_clean_exit(result, timeout);
+    expect_child_ran(0);
+    expect_child_ran(1);
+    expect_no_mpi_leftovers();
+}
+
+// Finalizing twice, then exiting normally so the exit handler runs as well, must finalize MPI exactly once.
+TEST_F(MpiResourceCleanupTest, FinalizeOwnedMpiTwiceThenExit) {
+    constexpr auto timeout = std::chrono::seconds(120);
+    const auto result = run_child("FinalizeOwnedMpiTwice", timeout, {"TT_METAL_MPI_INIT=always"});
+    expect_clean_exit(result, timeout);
+    expect_child_ran();
+}
+
+TEST_F(MpiResourceCleanupTest, FinalizeWithoutMpiDoesNothing) {
+    constexpr auto timeout = std::chrono::seconds(120);
+    const auto result = run_child("FinalizeWithoutMpi", timeout);
+    expect_clean_exit(result, timeout);
+    expect_child_ran();
+    expect_no_mpi_leftovers();
+}
+
+// A rank that ends with _exit() skips the exit handler that finalizes MPI. Without finalize() the launcher fails the
+// job (the control); with it the job ends cleanly. Plain mpirun: under --with-ft ulfm (mpirun-ulfm) a rank that ends
+// without finalizing is a fault the job tolerates, so the control would exit 0 too.
+TEST_F(MpiResourceCleanupTest, MpirunRanksThatFinalizeBeforeQuickExitEndCleanly) {
+    const auto mpirun = find_in_path("mpirun");
+    if (!mpirun.has_value()) {
+        GTEST_SKIP() << "no mpirun in PATH";
+    }
+    constexpr auto timeout = std::chrono::seconds(180);
+    const auto control = run_mpirun_child(*mpirun, "QuickExitWithoutFinalize", timeout);
+    ASSERT_TRUE(control.spawned) << "posix_spawn failed";
+    ASSERT_FALSE(control.timed_out) << "control job did not exit within " << timeout.count() << "s and was killed";
+    EXPECT_FALSE(WIFEXITED(control.status) && WEXITSTATUS(control.status) == 0)
+        << "the launcher accepted ranks that exited without MPI_Finalize, so this test cannot see a missing finalize";
+    // The control's ranks left their markers, and may have left OpenMPI files; the second job is checked from a
+    // clean scratch directory.
+    for (int rank : {0, 1}) {
+        fs::remove(scratch_ / ("ran." + std::to_string(rank)));
+    }
+    for (const auto& dir : {tmp_dir(scratch_), shm_dir(scratch_)}) {
+        fs::remove_all(dir);
+        fs::create_directory(dir);
+    }
+
+    const auto result = run_mpirun_child(*mpirun, "QuickExitAfterFinalize", timeout);
     expect_clean_exit(result, timeout);
     expect_child_ran(0);
     expect_child_ran(1);
@@ -413,6 +475,10 @@ TEST(MpiResourceCleanupChild, GetCurrentWorldAfterExternalMpiInit) {
     EXPECT_EQ(*world->size(), 1);
     EXPECT_EQ(*world->rank(), 0);
     world->barrier();
+    DistributedContext::finalize();
+    int mpi_finalized = 0;
+    MPI_Finalized(&mpi_finalized);
+    EXPECT_EQ(mpi_finalized, 0) << "DistributedContext::finalize() finalized an MPI runtime the application started";
     // The application owns MPI_Finalize. If tt-metal registered its own as well, the exit after this aborts.
     EXPECT_EQ(MPI_Finalize(), MPI_SUCCESS);
     mark_child_ran(*scratch);
@@ -444,6 +510,61 @@ TEST(MpiResourceCleanupChild, MpiWorldOfTwo) {
     world->barrier();
     mark_child_ran(*scratch, *world->rank());
 }
+
+TEST(MpiResourceCleanupChild, FinalizeOwnedMpiTwice) {
+    const auto scratch = child_scratch_dir();
+    if (!scratch.has_value()) {
+        GTEST_SKIP() << "runs only as a child of MpiResourceCleanupTest";
+    }
+    const auto& world = DistributedContext::get_current_world();
+    ASSERT_NE(world, nullptr);
+    world->barrier();
+    DistributedContext::finalize();
+    int mpi_finalized = 0;
+    MPI_Finalized(&mpi_finalized);
+    EXPECT_NE(mpi_finalized, 0) << "finalize() left the MPI runtime tt-metal started running";
+    EXPECT_FALSE(DistributedContext::is_initialized());
+    DistributedContext::finalize();
+    mark_child_ran(*scratch);
+}
+
+TEST(MpiResourceCleanupChild, FinalizeWithoutMpi) {
+    const auto scratch = child_scratch_dir();
+    if (!scratch.has_value()) {
+        GTEST_SKIP() << "runs only as a child of MpiResourceCleanupTest";
+    }
+    DistributedContext::finalize();
+    const auto& world = DistributedContext::get_current_world();
+    ASSERT_NE(world, nullptr);
+    DistributedContext::finalize();
+    EXPECT_TRUE(DistributedContext::is_initialized());
+    int mpi_initialized = 0;
+    MPI_Initialized(&mpi_initialized);
+    EXPECT_EQ(mpi_initialized, 0) << "finalize() started MPI";
+    mark_child_ran(*scratch);
+}
+
+// Ends the rank with _exit(), as a process does when a normal exit would block on teardown.
+void quick_exit_after_barrier(bool finalize) {
+    const auto scratch = child_scratch_dir();
+    if (!scratch.has_value()) {
+        GTEST_SKIP() << "runs only as a child of MpiResourceCleanupTest";
+    }
+    const auto& world = DistributedContext::get_current_world();
+    ASSERT_NE(world, nullptr);
+    ASSERT_EQ(*world->size(), 2) << "launched by mpirun -np 2 but did not get an MPI world of two ranks";
+    world->barrier();
+    mark_child_ran(*scratch, *world->rank());
+    if (finalize) {
+        DistributedContext::finalize();
+    }
+    std::fflush(nullptr);
+    _exit(0);
+}
+
+TEST(MpiResourceCleanupChild, QuickExitWithoutFinalize) { quick_exit_after_barrier(false); }
+
+TEST(MpiResourceCleanupChild, QuickExitAfterFinalize) { quick_exit_after_barrier(true); }
 
 }  // namespace
 }  // namespace tt::tt_metal::distributed
