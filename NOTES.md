@@ -1,3 +1,35 @@
+# t1725 state (run 6837, 00:45 PST 12-13) — newest, read this first: coordinator's 00:42 PST decision, the warm-up goes into cut 4
+
+- Decision 00:42 PST (coordinator, binding): cut 4 does not land alone. Add the audio-encoder warm-up to `warmup()`:
+  (1) one note to sulphur before building; (2) in `warmup()`, where the pipeline keeps the audio encoder
+  (`_audio_encoder_kept`; not the quad), one reference soundtrack encode of a fixed length, smallest change, a CPU test
+  line, no new argument, at most about 40 added lines (else design back first); (3) device proof on yyz2-d30u08, both
+  arms in one job, served order: `warmup()` at load, a clip without sound, first new 8 s soundtrack, a second new 5 s
+  one, the 8 s again, the twin. Pass: head's first soundtrack within 0.5 s of the twin and within 0.2 s of the second
+  one; bytes equal base against head; seconds the warm-up adds to the load; kernel-cache files after the first clip 0
+  (else run it a second time); the same row for the tip. (4) hand to re-review 1726 with the rows, it pushes. Warm-up
+  does not remove the first-job cost: numbers back, no push. Body at most 570 s, never 1200, no reset by us.
+- Third chain (srv4def, job srv1-003129, 00:31-00:36 PST, load 5-12, rows `~/fasth3/data/t1725/box3/srv/rows1725-head.md`,
+  read with `python3 tmp/rows4.py <file>`), base f262f850d736 / head 5e744a06f04c:
+  | clip | s base | s head | encode base | encode head |
+  | wanc-s42 | 29.709 | 29.576 | 1.415 | 1.228 |
+  | a8-s42 (first soundtrack of the process) | 14.945 | 16.291 | 1.828 | 3.095 |
+  | anc-s42 (twin) | 13.101 | 13.196 | | |
+  | a5-s42 (second new soundtrack) | 13.917 | 13.349 | 0.748 | 0.184 |
+  a8 minus twin +1.844 / +3.095; a5 minus twin +0.816 / +0.153. Bytes ALL EQUAL (4 clips), rung 90368, 0 OOM lines.
+  Files after the first clip 1559 / 1543 (h, elf, cpp, hpp only: no `.o`, no compile).
+- Why files are written in every process (code reading): generated headers and `kernel_includes.hpp`/`chlkc_*.cpp` are
+  rewritten by `write_file` even when unchanged (genfiles.cpp:98, :900, :952-972, :1331), `<elf>.xip.elf` at each binary
+  load (tt_memory.cpp:34-46); `.o` and links are reused by content hash (build.cpp:901, :938, :1110); `jit_build_once`
+  remembers only within a process (program.cpp:463-469). So the count is 0 only when no program is first used after the
+  first clip; the warm-up in `warmup()` moves the encoder's first use before it. In-process first-use cost of the encoder
+  apart from kernel builds: tip about 1.0-1.1 s, head about 2.5-2.9 s (first forward 1.72-1.83 / 2.67-3.10 s against
+  0.74 / 0.18 s warm).
+- Next step: ack note, note to sulphur, the `warmup()` block before the trace capture in both paths (guard
+  `self._audio_encoder_kept`; `self._prepare_audio_encoder()(pad_waveform_to_max_duration(self._warmup_audio()[0])[:, None])`
+  inside `self._audio_ccl_transient()`), CPU test in test_transformer_switch_minimax_h3.py, `ttp checks --target
+  origin/ltx-rt`, new job kind in runbox1725.sh/drive1725.py with `warmup()` at load, restage, detached chain, `waiting`.
+
 # t1725 state (run 6837, 00:34 PST 12-13) — newest, read this first: second chain DONE, third chain's srv4def job runs
 
 - Second chain's served-order job (srvdef, job srv1-002628, 224 s; base f262f850d736, head 5e744a06f04c, defaults):
