@@ -1,0 +1,7 @@
+# task 1783, job 3 (label sv3): the man scene of tasks 1735 and 1756 (start + last picture and prompt of
+# private/voice-ref/set), the man's voice, each arm a warm-up then seeds 44, 42, 43: does 2 + 2 keep the voice where
+# one pass holds it? (on the hedgehog scene of jobs 1 and 2 no arm takes the voice, one pass included)
+# served file: A 2 small + 2 full, then C one pass of 4 Euler forwards (as served)
+served ref2va v1t manfl-10-f2r2-2p-va-s44-w,manfl-10-f2r2-2p-va-s44,manfl-10-f2r2-2p-va-s42,manfl-10-f2r2-2p-va-s43,manfl-10-f4-eu-va-s44-w,manfl-10-f4-eu-va-s44,manfl-10-f4-eu-va-s42,manfl-10-f4-eu-va-s43
+# card file: D1 2 small + 2 full, then D0 one pass of 6 Euler forwards (last: on record from task 1756)
+card ref2va card manfl-10-f2r2-2p-va-s44-w,manfl-10-f2r2-2p-va-s44,manfl-10-f2r2-2p-va-s42,manfl-10-f2r2-2p-va-s43,manfl-10-f6-eu-va-s44-w,manfl-10-f6-eu-va-s44,manfl-10-f6-eu-va-s42,manfl-10-f6-eu-va-s43

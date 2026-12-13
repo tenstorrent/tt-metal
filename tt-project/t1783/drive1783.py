@@ -188,7 +188,7 @@ def served_env(c):
 
 
 def clip_of(token):
-    m = re.fullmatch(r"(ex4|ex2)(s|fl|t)-(10)-f(2|3|4|6|8)(?:r(2|3))?-(eu|2p)(?:-x([a-z0-9]+))?(?:-p(\d+))?(?:-v(a|b))?-s(\d+)(-w)?", token)  # fmt: skip
+    m = re.fullmatch(r"(ex4|ex2|man)(s|fl|t)-(10)-f(2|3|4|6|8)(?:r(2|3))?-(eu|2p)(?:-x([a-z0-9]+))?(?:-p(\d+))?(?:-v(a|b))?-s(\d+)(-w)?", token)  # fmt: skip
     assert m, f"bad plan token {token}"
     case, shape, dur, forwards, arm, seed = m.group(1), m.group(2), int(m.group(3)), int(m.group(4)), m.group(6), int(m.group(10))  # fmt: skip
     extra = m.group(7)  # task 1777: the tag of EXTRA, part of the clip name
