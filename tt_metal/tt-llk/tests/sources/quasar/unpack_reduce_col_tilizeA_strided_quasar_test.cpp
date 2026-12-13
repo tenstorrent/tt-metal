@@ -113,6 +113,8 @@ void run_kernel(RUNTIME_PARAMETERS params)
 #endif
 
 #ifdef LLK_TRISC_MATH
+// Profiler marker ids hash __LINE__; this #line gives the thread's code the numbering it had before the MATH_ISOLATE blocks.
+#line 100
 
 #include "llk_math_common.h"
 #include "llk_math_reduce.h"
@@ -201,6 +203,8 @@ void run_kernel(RUNTIME_PARAMETERS params)
 #endif
 
 #ifdef LLK_TRISC_PACK
+// Profiler marker ids hash __LINE__; this #line gives the thread's code the numbering it had before the MATH_ISOLATE blocks.
+#line 179
 
 #include "ckernel_buf_desc.h"
 #include "llk_pack.h"
