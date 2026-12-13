@@ -156,3 +156,23 @@ Pair plan (one job, 570 s body):
 Next step: stage tree-d038639c71d6 (git archive of ttp/t1738-land, --link-dest t1725/tree-a03c58046a92), job1738.sh,
 driver and env on the box; ledger entry; line to Quad on note 266f2784e7e61db4; launch the chain detached; then
 steps 4-5 of the spec.
+
+## Run 6823, state at 23:52 PST 12-12 (after compaction 4)
+
+- Build on yyz2-d30u08: no build-7521c0d87053 there (the head's key). The pair runs on build-a29b7b89691c, as task 1725's
+  job does for the tip's tree: one dispatch kernel fix behind (only `cq_dispatch_subordinate.cpp` differs in build inputs).
+  Both arms run on that same build in one job; the twin by bytes is the gate. Say this in rows and notes.
+- Root scripts (tt-project/t1738/): `job1738.sh` (the box's bin/job1713.sh with the 1738 driver), `chain1738.sh`
+  (BOX=yyz2-d30u08, lock, pulls, twin check, box-hours), `stage1738.sh <commit>` (git archive of the land head into
+  /home/smarton/fasth3/data/flash-floor-79872/stage, rsync -c with --link-dest t1725/tree-a03c58046a92).
+- Staging: first try sent the whole tree (wrong link-dest form, cut at 2 min, about 110 MB crossed the copy queue);
+  the partial tree was removed, the script fixed (trailing-slash form, base tree's times on every file), and started
+  again detached: log `tt-project/state/runs/6823/stage1738.log`, rc `.../stage1738.rc`.
+- Land head: ttp/t1738-land = d038639c71d621c43fb72d5707db1691d8188e0e (the exact head for the pair and the push).
+- Next: check the stage log (transferred size small, COMMIT, BUILD, driver has `# READY1205`), tp-commit the three
+  scripts, ledger entry for the staged files on yyz2-d30u08, one line to Quad as a reply on note 266f2784e7e61db4,
+  `ttp obligation progress o690`, then
+  `ttp detach chain1738 --idle-ok "waits on the yyz2-d30u08 lock" -- env T1738_KEY=pair T1738_PLAN=<16-clip plan> /home/smarton/fasth3/tt-metal/tt-project/t1738/chain1738.sh`
+  (plan: w,plain s44; wn,n s44,42,43; wb,b s44,42,43; wc,c s44; wq,q s44; wr,r s44; tokens `<w><letter>ex4s-n243-f6-e-s<seed>`).
+  If yyz2-d30u08 cannot take the pair by about 00:30 PST: yyz2-d35u02 behind the other two chains, with a note.
+  Then rows, picture lines (t1713/judge1713w.py), VBench via fasth3-score --list, sheet, ROWS note, landing or miss table.
