@@ -131,3 +131,41 @@ yyz2-d35u02 was looked at twice: its dit cache has no LightX2V and no ErosMax le
 Next step: when job 712 ends, `bash job/after1735.sh lx-ref` until `out/lx-ref/measures-lx-ref.jsonl` has 15 rows,
 read `out/lx-ref/judge.md`, send `ttp note "ROWS ..."` (first rows due in chat by 00:30 PST), `ttp obligation
 progress o691`. Then the sync look, the sheet, serving's clips, the overhead rows beside 1707's.
+
+## 23:05 PST 12-12: state after compaction 8 (hand-off `waiting`)
+
+Done:
+- lx-ref is rendered whole: blx04 job 712 (22:52:03 to 22:59:36 PST, exit 0), 17 clips with 2 warm-ups, about 7.5
+  box-minutes, tree a03c58046a92, 0 kernel builds, host load 23-37. Rows: `/home/smarton/fasth3/data/t1735/out/lx-ref/results.jsonl`.
+- Finding: `keep_audio_encoder` was NOT in effect in job 712. The driver set it on the built pipeline, but the
+  residency table is filled in `__init__` (pipeline_minimax_h3.py `_register_residency`), so every new voice reloaded
+  the audio encoder (reference encode 2.70-2.82 s). The row's `keep_audio_encoder: True` is wrong for job 712.
+  Job 712's new-voice seconds read as "as served today" (the switch is on no serving box yet).
+- Fix (drive1735.py, drive1735e.py, copies here): `CLS.keep_audio_encoder = True` before `CLS.create_pipeline(`, and the
+  model_load row has `audio_encoder_evictable` (must read False). lx-fl is not affected (no audio encoder in t2va);
+  eros-ref, lx-tag and eros-tag run with the encoder truly kept. For ErosMax this is untested on the device.
+- First LightX2V rows (pipeline call seconds, against the no-sound clip of the reference route at the same seed):
+  no sound 12.312 / 12.325 / 12.367 s (seeds 42 / 43 / 44); repeated voice 12.516 / 12.508 / 12.504 s = +0.20 / +0.18 /
+  +0.14 s; new voice, encoder not kept, 15.460 / 15.273 / 15.255 s = +3.15 / +2.95 / +2.89 s, all in the reference encode.
+  Stage split va-s42 (new): text encoder 0.390 + reference encode 2.816 + denoising 10.606 + audio 0.058 + video decode
+  1.420 + untracked 0.071 = 15.361 s. anc-s42: 0.360 + 0.005 + 10.415 + 0.057 + 1.434 + 0.041 = 12.312 s.
+  Beside task 1707: repeated -0.04 to +0.26 s there (agrees); new with the encoder kept +0.77 to +0.89 s there; its
+  "no cuts" row +2.6 s (reload 2.1 + encode 0.6) agrees with job 712.
+- The hook after1735.sh was rebuilt (copy-back of every label's measures, judge table, progress report). It ran after
+  job 712 at 23:00:50 PST: 15 tracks copied to c31u02, measures 0 then (the measure started; host load there 102-108).
+
+Running, detached, resumable (rc files in the run folder of run 6805):
+- chain1735 (chain-lx): lx-ref done, lx-fl waits for blx04's gate (refused at 23:00:57 PST: another FastH3 job there).
+- chain1735e waits for `chain-lx.done`, then eros-ref and eros-fl. chain1735t waits for `chain-eros.done`, then
+  lx-tag and eros-tag (the prompt that names the clip, `prompt-tag.txt`).
+- c31u02: the lx-ref measure under `work/measure-lx-ref.lock`, log `work/measure-lx-ref.log`.
+
+Next step, exactly:
+1. `bash /home/smarton/fasth3/data/t1735/job/after1735.sh lx-ref` (fetches the measures made so far, rewrites
+   `out/lx-ref/judge.md`); read `judge.md`. 15 rows in `out/lx-ref/measures-lx-ref.jsonl` = whole.
+2. `ttp note "ROWS LightX2V ..."` with the verdict word, per-clip similarities, anchors, WER (due in chat by 00:30 PST).
+3. Check va-s43 against nva-s43 by `frames_sha256` / `audio_sha256` (same noise and reference, both new).
+4. As jobs end: `audio_encoder_evictable` False and a new voice's `vae_encode` about 0.6-0.9 s in eros-ref / lx-tag.
+5. Sync proxy or look on 3 clips a recipe, the sheet in `/home/smarton/fasth3/private/voice-ref/`, serving's clips
+   (its note dffb4716b18d4bd7, rows 2 and 3) scored with the same measure and labelled by the model that ran.
+6. Verdict by 02:30 PST; `ttp obligation receipt o691` when the answer exists (progress due every 2 h).
