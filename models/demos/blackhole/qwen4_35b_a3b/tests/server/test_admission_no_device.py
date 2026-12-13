@@ -261,6 +261,24 @@ def test_wait_for_pages_changes_no_book_and_blocks_the_pairs_for_the_rest_of_the
     r.gate.check()
 
 
+def test_the_admit_log_says_where_the_waiting_time_went(caplog):
+    r = Rig()
+    r.cached(P(9))
+    r.ask("big1", P(1, tail=50), max_tokens=4096)
+    r.ask("big2", P(2), max_tokens=4096)
+    for t, name, toks_ in ((10.0, "big3", P(3)), (13.0, "big3", P(3))):  # pages: 3 s from the first to the last ask
+        r.now = t
+        r.gate.begin_pass()
+        assert r.ask(name, toks_, max_tokens=4096).reason == "pages"
+    r.now = 14.0
+    r.gate.release("big1")
+    r.gate.begin_pass()
+    with caplog.at_level("INFO", logger="vllm.qwen4.admission"):
+        assert r.ask("big3", P(3), max_tokens=4096).verdict == ADMIT
+    assert "wait_s=4.00 why=pages:4.0" in caplog.text and "big3" not in r.gate._why
+    r.audit()
+
+
 def test_a_request_passes_a_waiting_one_on_the_other_pair_but_never_on_its_pair():
     r = Rig()
     r.cached(P(1))  # pair 0 holds the chain

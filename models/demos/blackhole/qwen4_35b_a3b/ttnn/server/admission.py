@@ -94,6 +94,11 @@ class AdmissionGate:
         self.blocked: set[int] = set()
         self.S = dict(admitted=0, waited=0, would_refuse=0, released=0, expired=0, bound=0)
         self._asked_wait: set[str] = set()
+        self._why: dict[
+            str, dict
+        ] = (
+            {}
+        )  # rid -> {"last": (t, reason), reason: seconds}: where a waiting request's time went (logged at the admit)
         self._lock = (
             threading.RLock()
         )  # the scheduler and the model's prefill share a process: one call at a time (lock order: this, ``PagedKV._lock``, the pool's)
@@ -168,12 +173,13 @@ class AdmissionGate:
             self.holds[rid] = Hold(rid, pair, tok, fresh, pin, now, ids=tokens)
             self.S["admitted"] += 1
             log.info(
-                "[qwen4] admit rid=%s pair=%d hit=%d fresh_pages=%d wait_s=%.2f",
+                "[qwen4] admit rid=%s pair=%d hit=%d fresh_pages=%d wait_s=%.2f%s",
                 rid,
                 pair,
                 resume[pair],
                 fresh,
                 now - self.first_ask.pop(rid),
+                self._why_str(rid, now),
             )
             self._asked_wait.discard(rid)
             return Admission(ADMIT, pair, resume[pair], "ok")
@@ -183,6 +189,7 @@ class AdmissionGate:
         with self._lock:
             self.first_ask.pop(rid, None)
             self._asked_wait.discard(rid)
+            self._why.pop(rid, None)
             x = self.holds.pop(rid, None)
             if x is not None:
                 if x.pin is not None:
@@ -208,8 +215,23 @@ class AdmissionGate:
 
         return EXTRA
 
+    def _why_str(self, rid: str, now: float) -> str:
+        """`` why=lanes:8.2,order:2.1`` (seconds the request's WAITs were answered with each reason; the first-to-last-ask span only), or ''."""
+        w = self._why.pop(rid, None)
+        if not w:
+            return ""
+        t0, r0 = w.pop("last")
+        w[r0] = w.get(r0, 0.0) + now - t0
+        return " why=" + ",".join(f"{r}:{v:.1f}" for r, v in sorted(w.items(), key=lambda kv: -kv[1]))
+
     def _wait(self, rid: str, cands, reason: str) -> Admission:
         self.blocked.update(cands)  # nobody behind this request overtakes it on its pairs within this pass
+        now = self.clock()
+        w = self._why.setdefault(rid, {})
+        if "last" in w:
+            t0, r0 = w["last"]
+            w[r0] = w.get(r0, 0.0) + now - t0
+        w["last"] = (now, reason)
         if rid not in self._asked_wait:
             self._asked_wait.add(rid)
             self.S["would_refuse"] += 1  # b7's class: requests whose FIRST answer was WAIT
