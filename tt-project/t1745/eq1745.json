@@ -1,0 +1,1270 @@
+{
+ "emfl": {
+  "row": "10Eros-Max first+last, one pass 4 (stream recipe)",
+  "kind": "e",
+  "lines": {
+   "flick text": {
+    "ours eq-enc": [
+     0.265,
+     0.254,
+     0.25
+    ],
+    "ours 1x crf17": [
+     0.361,
+     0.349,
+     0.353
+    ],
+    "Console delivered": [
+     0.257,
+     0.23,
+     0.219
+    ],
+    "Console 1x crf17": [
+     0.232,
+     0.208,
+     0.196
+    ],
+    "reading eq-enc vs delivered": "level",
+    "reading 1x vs 1x": "worse"
+   },
+   "flick leaves": {
+    "ours eq-enc": [
+     0.204,
+     0.193,
+     0.194
+    ],
+    "ours 1x crf17": [
+     0.279,
+     0.269,
+     0.273
+    ],
+    "Console delivered": [
+     0.225,
+     0.217,
+     0.225
+    ],
+    "Console 1x crf17": [
+     0.208,
+     0.202,
+     0.208
+    ],
+    "reading eq-enc vs delivered": "better",
+    "reading 1x vs 1x": "worse"
+   },
+   "pulse still": {
+    "ours eq-enc": [
+     0.08951275221817126,
+     0.08821033280914337,
+     0.07554629408921622
+    ],
+    "ours 1x crf17": [
+     0.1420672584822893,
+     0.14544298269269004,
+     0.13261770492766545
+    ],
+    "Console delivered": [
+     0.002912969532526649,
+     0.0019720734235076087,
+     0.018474050272240847
+    ],
+    "Console 1x crf17": [
+     0.0014717287077009172,
+     0.0018709252896806083,
+     0.01920597373774556
+    ],
+    "reading eq-enc vs delivered": "worse",
+    "reading 1x vs 1x": "worse"
+   }
+  }
+ },
+ "ems1p": {
+  "row": "10Eros-Max start picture, one pass 6 (ours, not served)",
+  "kind": "a",
+  "lines": {
+   "flick text": {
+    "ours eq-enc": [
+     0.61,
+     2.89,
+     2.6
+    ],
+    "ours 1x crf17": [
+     0.69,
+     2.96,
+     2.68
+    ],
+    "Console delivered": [
+     0.22,
+     1.42,
+     0.95
+    ],
+    "Console 1x crf17": [
+     0.19,
+     1.39,
+     0.94
+    ],
+    "reading eq-enc vs delivered": "worse",
+    "reading 1x vs 1x": "worse"
+   },
+   "flick leaves": {
+    "ours eq-enc": [
+     0.26,
+     0.8,
+     1.33
+    ],
+    "ours 1x crf17": [
+     0.35,
+     0.87,
+     1.39
+    ],
+    "Console delivered": [
+     0.2,
+     0.77,
+     0.52
+    ],
+    "Console 1x crf17": [
+     0.18,
+     0.74,
+     0.5
+    ],
+    "reading eq-enc vs delivered": "worse",
+    "reading 1x vs 1x": "worse"
+   }
+  }
+ },
+ "ems2p": {
+  "row": "10Eros-Max start picture, two-pass",
+  "kind": "a",
+  "lines": {
+   "flick text": {
+    "ours eq-enc": [
+     0.16,
+     0.18,
+     0.19
+    ],
+    "ours 1x crf17": [
+     0.26,
+     0.25,
+     0.26
+    ],
+    "Console delivered": [
+     0.22,
+     1.42,
+     0.95
+    ],
+    "Console 1x crf17": [
+     0.19,
+     1.39,
+     0.94
+    ],
+    "reading eq-enc vs delivered": "better",
+    "reading 1x vs 1x": "better"
+   },
+   "flick leaves": {
+    "ours eq-enc": [
+     0.14,
+     0.19,
+     0.17
+    ],
+    "ours 1x crf17": [
+     0.23,
+     0.25,
+     0.23
+    ],
+    "Console delivered": [
+     0.2,
+     0.77,
+     0.52
+    ],
+    "Console 1x crf17": [
+     0.18,
+     0.74,
+     0.5
+    ],
+    "reading eq-enc vs delivered": "better",
+    "reading 1x vs 1x": "better"
+   }
+  }
+ },
+ "emt2p": {
+  "row": "10Eros-Max text, two-pass",
+  "kind": "t",
+  "lines": {
+   "flick still": {
+    "ours eq-enc": [
+     0.06171974539756775,
+     0.06802738457918167,
+     0.059723950922489166
+    ],
+    "ours 1x crf17": [
+     0.07943987846374512,
+     0.07890686392784119,
+     0.07143738120794296
+    ],
+    "Console delivered": [
+     10.7011079788208,
+     8.484708786010742,
+     4.591794013977051
+    ],
+    "Console 1x crf17": [
+     10.620828628540039,
+     8.389190673828125,
+     4.494144916534424
+    ],
+    "reading eq-enc vs delivered": "better",
+    "reading 1x vs 1x": "better"
+   },
+   "pulse whole": {
+    "ours eq-enc": [
+     0.18180441450342943,
+     0.2300764281343015,
+     0.2194828302469125
+    ],
+    "ours 1x crf17": [
+     0.18766629354928854,
+     0.24108331023912544,
+     0.20773963190228617
+    ],
+    "Console delivered": [
+     0.19606278716027248,
+     0.27127955466253084,
+     0.31515734157441244
+    ],
+    "Console 1x crf17": [
+     0.18976338615431487,
+     0.26240300865215715,
+     0.300463443818753
+    ],
+    "reading eq-enc vs delivered": "level",
+    "reading 1x vs 1x": "level"
+   }
+  }
+ },
+ "fle": {
+  "row": "Flash first+last",
+  "kind": "e",
+  "lines": {
+   "flick text": {
+    "ours eq-enc": [
+     0.119,
+     0.114,
+     0.111
+    ],
+    "ours 1x crf17": [
+     0.135,
+     0.131,
+     0.127
+    ],
+    "Console delivered": [
+     0.257,
+     0.23,
+     0.219
+    ],
+    "Console 1x crf17": [
+     0.232,
+     0.208,
+     0.196
+    ],
+    "reading eq-enc vs delivered": "better",
+    "reading 1x vs 1x": "better"
+   },
+   "flick leaves": {
+    "ours eq-enc": [
+     0.14,
+     0.108,
+     0.146
+    ],
+    "ours 1x crf17": [
+     0.152,
+     0.12,
+     0.158
+    ],
+    "Console delivered": [
+     0.225,
+     0.217,
+     0.225
+    ],
+    "Console 1x crf17": [
+     0.208,
+     0.202,
+     0.208
+    ],
+    "reading eq-enc vs delivered": "better",
+    "reading 1x vs 1x": "better"
+   },
+   "pulse still": {
+    "ours eq-enc": [
+     0.04078545334487152,
+     0.007196297255504941,
+     0.01908005061432491
+    ],
+    "ours 1x crf17": [
+     0.038357623809334634,
+     0.005835012778203155,
+     0.015162015481517924
+    ],
+    "Console delivered": [
+     0.002912969532526649,
+     0.0019720734235076087,
+     0.018474050272240847
+    ],
+    "Console 1x crf17": [
+     0.0014717287077009172,
+     0.0018709252896806083,
+     0.01920597373774556
+    ],
+    "reading eq-enc vs delivered": "level",
+    "reading 1x vs 1x": "level"
+   }
+  }
+ },
+ "fla": {
+  "row": "Flash start picture",
+  "kind": "a",
+  "lines": {
+   "flick text": {
+    "ours eq-enc": [
+     0.06,
+     1.54,
+     4.38
+    ],
+    "ours 1x crf17": [
+     0.08,
+     1.55,
+     4.43
+    ],
+    "Console delivered": [
+     0.22,
+     1.42,
+     0.95
+    ],
+    "Console 1x crf17": [
+     0.19,
+     1.39,
+     0.94
+    ],
+    "reading eq-enc vs delivered": "worse",
+    "reading 1x vs 1x": "worse"
+   },
+   "flick leaves": {
+    "ours eq-enc": [
+     0.05,
+     0.69,
+     3.88
+    ],
+    "ours 1x crf17": [
+     0.06,
+     0.69,
+     3.92
+    ],
+    "Console delivered": [
+     0.2,
+     0.77,
+     0.52
+    ],
+    "Console 1x crf17": [
+     0.18,
+     0.74,
+     0.5
+    ],
+    "reading eq-enc vs delivered": "worse",
+    "reading 1x vs 1x": "worse"
+   }
+  }
+ },
+ "flt": {
+  "row": "Flash text",
+  "kind": "t",
+  "lines": {
+   "flick still": {
+    "ours eq-enc": [
+     10.13179874420166,
+     5.3411054611206055,
+     2.9453964233398438
+    ],
+    "ours 1x crf17": [
+     10.24142837524414,
+     5.482805252075195,
+     3.0601131916046143
+    ],
+    "Console delivered": [
+     10.7011079788208,
+     8.484708786010742,
+     4.591794013977051
+    ],
+    "Console 1x crf17": [
+     10.620828628540039,
+     8.389190673828125,
+     4.494144916534424
+    ],
+    "reading eq-enc vs delivered": "better",
+    "reading 1x vs 1x": "better"
+   },
+   "pulse whole": {
+    "ours eq-enc": [
+     0.633988616803812,
+     0.6510509341098611,
+     0.5154485999759171
+    ],
+    "ours 1x crf17": [
+     0.6388007431343539,
+     0.6626460460550376,
+     0.5290953811312313
+    ],
+    "Console delivered": [
+     0.19606278716027248,
+     0.27127955466253084,
+     0.31515734157441244
+    ],
+    "Console 1x crf17": [
+     0.18976338615431487,
+     0.26240300865215715,
+     0.300463443818753
+    ],
+    "reading eq-enc vs delivered": "worse",
+    "reading 1x vs 1x": "worse"
+   }
+  }
+ },
+ "hfe": {
+  "row": "HyperFlow 8 first+last",
+  "kind": "e",
+  "lines": {
+   "flick text": {
+    "ours eq-enc": [
+     0.136,
+     0.133,
+     0.127
+    ],
+    "ours 1x crf17": [
+     0.163,
+     0.159,
+     0.156
+    ],
+    "Console delivered": [
+     0.257,
+     0.23,
+     0.219
+    ],
+    "Console 1x crf17": [
+     0.232,
+     0.208,
+     0.196
+    ],
+    "reading eq-enc vs delivered": "better",
+    "reading 1x vs 1x": "better"
+   },
+   "flick leaves": {
+    "ours eq-enc": [
+     0.161,
+     0.138,
+     0.136
+    ],
+    "ours 1x crf17": [
+     0.183,
+     0.159,
+     0.159
+    ],
+    "Console delivered": [
+     0.225,
+     0.217,
+     0.225
+    ],
+    "Console 1x crf17": [
+     0.208,
+     0.202,
+     0.208
+    ],
+    "reading eq-enc vs delivered": "better",
+    "reading 1x vs 1x": "better"
+   },
+   "pulse still": {
+    "ours eq-enc": [
+     0.03283214240330408,
+     0.016948920409374166,
+     0.02319755121584413
+    ],
+    "ours 1x crf17": [
+     0.03469608259568434,
+     0.020326094640006592,
+     0.022297005925554184
+    ],
+    "Console delivered": [
+     0.002912969532526649,
+     0.0019720734235076087,
+     0.018474050272240847
+    ],
+    "Console 1x crf17": [
+     0.0014717287077009172,
+     0.0018709252896806083,
+     0.01920597373774556
+    ],
+    "reading eq-enc vs delivered": "worse",
+    "reading 1x vs 1x": "worse"
+   }
+  }
+ },
+ "hfa": {
+  "row": "HyperFlow 8 start picture",
+  "kind": "a",
+  "lines": {
+   "flick text": {
+    "ours eq-enc": [
+     0.09,
+     0.11,
+     0.1
+    ],
+    "ours 1x crf17": [
+     0.14,
+     0.14,
+     0.13
+    ],
+    "Console delivered": [
+     0.22,
+     1.42,
+     0.95
+    ],
+    "Console 1x crf17": [
+     0.19,
+     1.39,
+     0.94
+    ],
+    "reading eq-enc vs delivered": "better",
+    "reading 1x vs 1x": "better"
+   },
+   "flick leaves": {
+    "ours eq-enc": [
+     0.08,
+     0.15,
+     0.1
+    ],
+    "ours 1x crf17": [
+     0.12,
+     0.17,
+     0.13
+    ],
+    "Console delivered": [
+     0.2,
+     0.77,
+     0.52
+    ],
+    "Console 1x crf17": [
+     0.18,
+     0.74,
+     0.5
+    ],
+    "reading eq-enc vs delivered": "better",
+    "reading 1x vs 1x": "better"
+   }
+  }
+ },
+ "hft": {
+  "row": "HyperFlow 8 text",
+  "kind": "t",
+  "lines": {
+   "flick still": {
+    "ours eq-enc": [
+     9.420486450195312,
+     2.870706558227539,
+     3.7696053981781006
+    ],
+    "ours 1x crf17": [
+     9.549071311950684,
+     3.0142767429351807,
+     3.9339234828948975
+    ],
+    "Console delivered": [
+     10.7011079788208,
+     8.484708786010742,
+     4.591794013977051
+    ],
+    "Console 1x crf17": [
+     10.620828628540039,
+     8.389190673828125,
+     4.494144916534424
+    ],
+    "reading eq-enc vs delivered": "better",
+    "reading 1x vs 1x": "better"
+   },
+   "pulse whole": {
+    "ours eq-enc": [
+     0.2676072065489379,
+     0.1802923358078541,
+     0.28313872564101317
+    ],
+    "ours 1x crf17": [
+     0.28367993207777076,
+     0.20546350340293174,
+     0.2888647896801224
+    ],
+    "Console delivered": [
+     0.19606278716027248,
+     0.27127955466253084,
+     0.31515734157441244
+    ],
+    "Console 1x crf17": [
+     0.18976338615431487,
+     0.26240300865215715,
+     0.300463443818753
+    ],
+    "reading eq-enc vs delivered": "level",
+    "reading 1x vs 1x": "level"
+   }
+  }
+ },
+ "mys": {
+  "row": "Mystic start picture",
+  "kind": "a",
+  "lines": {
+   "flick text": {
+    "ours eq-enc": [
+     0.47,
+     2.1,
+     2.36
+    ],
+    "ours 1x crf17": [
+     0.55,
+     2.18,
+     2.42
+    ],
+    "Console delivered": [
+     0.22,
+     1.42,
+     0.95
+    ],
+    "Console 1x crf17": [
+     0.19,
+     1.39,
+     0.94
+    ],
+    "reading eq-enc vs delivered": "worse",
+    "reading 1x vs 1x": "worse"
+   },
+   "flick leaves": {
+    "ours eq-enc": [
+     0.41,
+     0.77,
+     1.33
+    ],
+    "ours 1x crf17": [
+     0.5,
+     0.82,
+     1.38
+    ],
+    "Console delivered": [
+     0.2,
+     0.77,
+     0.52
+    ],
+    "Console 1x crf17": [
+     0.18,
+     0.74,
+     0.5
+    ],
+    "reading eq-enc vs delivered": "worse",
+    "reading 1x vs 1x": "worse"
+   }
+  }
+ },
+ "lxe": {
+  "row": "LightX2V first+last",
+  "kind": "e",
+  "lines": {
+   "flick text": {
+    "ours eq-enc": [
+     0.13,
+     0.132,
+     0.121
+    ],
+    "ours 1x crf17": [
+     0.155,
+     0.157,
+     0.149
+    ],
+    "Console delivered": [
+     0.257,
+     0.23,
+     0.219
+    ],
+    "Console 1x crf17": [
+     0.232,
+     0.208,
+     0.196
+    ],
+    "reading eq-enc vs delivered": "better",
+    "reading 1x vs 1x": "better"
+   },
+   "flick leaves": {
+    "ours eq-enc": [
+     0.144,
+     0.143,
+     0.155
+    ],
+    "ours 1x crf17": [
+     0.164,
+     0.164,
+     0.179
+    ],
+    "Console delivered": [
+     0.225,
+     0.217,
+     0.225
+    ],
+    "Console 1x crf17": [
+     0.208,
+     0.202,
+     0.208
+    ],
+    "reading eq-enc vs delivered": "better",
+    "reading 1x vs 1x": "better"
+   },
+   "pulse still": {
+    "ours eq-enc": [
+     0.016557827558522795,
+     0.005341034397877781,
+     0.015838435042083557
+    ],
+    "ours 1x crf17": [
+     0.014770456407943652,
+     0.005531669580789572,
+     0.019424816242065643
+    ],
+    "Console delivered": [
+     0.002912969532526649,
+     0.0019720734235076087,
+     0.018474050272240847
+    ],
+    "Console 1x crf17": [
+     0.0014717287077009172,
+     0.0018709252896806083,
+     0.01920597373774556
+    ],
+    "reading eq-enc vs delivered": "level",
+    "reading 1x vs 1x": "level"
+   }
+  }
+ },
+ "lxa": {
+  "row": "LightX2V start picture",
+  "kind": "a",
+  "lines": {
+   "flick text": {
+    "ours eq-enc": [
+     0.1,
+     1.97,
+     0.11
+    ],
+    "ours 1x crf17": [
+     0.14,
+     1.98,
+     0.15
+    ],
+    "Console delivered": [
+     0.22,
+     1.42,
+     0.95
+    ],
+    "Console 1x crf17": [
+     0.19,
+     1.39,
+     0.94
+    ],
+    "reading eq-enc vs delivered": "better",
+    "reading 1x vs 1x": "better"
+   },
+   "flick leaves": {
+    "ours eq-enc": [
+     0.09,
+     0.76,
+     0.11
+    ],
+    "ours 1x crf17": [
+     0.13,
+     0.78,
+     0.14
+    ],
+    "Console delivered": [
+     0.2,
+     0.77,
+     0.52
+    ],
+    "Console 1x crf17": [
+     0.18,
+     0.74,
+     0.5
+    ],
+    "reading eq-enc vs delivered": "better",
+    "reading 1x vs 1x": "better"
+   }
+  }
+ },
+ "lxt": {
+  "row": "LightX2V text",
+  "kind": "t",
+  "lines": {
+   "flick still": {
+    "ours eq-enc": [
+     8.07396411895752,
+     3.201221227645874,
+     3.7332637310028076
+    ],
+    "ours 1x crf17": [
+     8.162210464477539,
+     3.329907178878784,
+     3.8634581565856934
+    ],
+    "Console delivered": [
+     10.7011079788208,
+     8.484708786010742,
+     4.591794013977051
+    ],
+    "Console 1x crf17": [
+     10.620828628540039,
+     8.389190673828125,
+     4.494144916534424
+    ],
+    "reading eq-enc vs delivered": "better",
+    "reading 1x vs 1x": "better"
+   },
+   "pulse whole": {
+    "ours eq-enc": [
+     0.4257979047703362,
+     0.32365766983060773,
+     0.4352453816689028
+    ],
+    "ours 1x crf17": [
+     0.45560645985932524,
+     0.35574574700128103,
+     0.4777459619471536
+    ],
+    "Console delivered": [
+     0.19606278716027248,
+     0.27127955466253084,
+     0.31515734157441244
+    ],
+    "Console 1x crf17": [
+     0.18976338615431487,
+     0.26240300865215715,
+     0.300463443818753
+    ],
+    "reading eq-enc vs delivered": "worse",
+    "reading 1x vs 1x": "worse"
+   }
+  }
+ },
+ "fl-sol6-e": {
+  "row": "Flash sol6 first+last",
+  "kind": "e",
+  "lines": {
+   "flick text": {
+    "ours eq-enc": [
+     0.198,
+     0.186,
+     0.21
+    ],
+    "ours 1x crf17": [
+     0.328,
+     0.31,
+     0.351
+    ],
+    "Console delivered": [
+     0.257,
+     0.23,
+     0.219
+    ],
+    "Console 1x crf17": [
+     0.232,
+     0.208,
+     0.196
+    ],
+    "reading eq-enc vs delivered": "level",
+    "reading 1x vs 1x": "worse"
+   },
+   "flick leaves": {
+    "ours eq-enc": [
+     0.222,
+     0.231,
+     0.25
+    ],
+    "ours 1x crf17": [
+     0.318,
+     0.332,
+     0.357
+    ],
+    "Console delivered": [
+     0.225,
+     0.217,
+     0.225
+    ],
+    "Console 1x crf17": [
+     0.208,
+     0.202,
+     0.208
+    ],
+    "reading eq-enc vs delivered": "worse",
+    "reading 1x vs 1x": "worse"
+   },
+   "pulse still": {
+    "ours eq-enc": [
+     0.04826741859166647,
+     0.028462671970628073,
+     0.013975882028083864
+    ],
+    "ours 1x crf17": [
+     0.1409366895438086,
+     0.12032308895036598,
+     0.12220455675805492
+    ],
+    "Console delivered": [
+     0.002912969532526649,
+     0.0019720734235076087,
+     0.018474050272240847
+    ],
+    "Console 1x crf17": [
+     0.0014717287077009172,
+     0.0018709252896806083,
+     0.01920597373774556
+    ],
+    "reading eq-enc vs delivered": "worse",
+    "reading 1x vs 1x": "worse"
+   }
+  }
+ },
+ "fl-sol6-t": {
+  "row": "Flash sol6 text",
+  "kind": "t",
+  "lines": {
+   "flick still": {
+    "ours eq-enc": [
+     10.719554901123047,
+     3.9557039737701416,
+     2.567863941192627
+    ],
+    "ours 1x crf17": [
+     10.902077674865723,
+     4.124242305755615,
+     2.785283327102661
+    ],
+    "Console delivered": [
+     10.7011079788208,
+     8.484708786010742,
+     4.591794013977051
+    ],
+    "Console 1x crf17": [
+     10.620828628540039,
+     8.389190673828125,
+     4.494144916534424
+    ],
+    "reading eq-enc vs delivered": "better",
+    "reading 1x vs 1x": "better"
+   },
+   "pulse whole": {
+    "ours eq-enc": [
+     0.703996961265414,
+     0.45284138921927664,
+     0.2929462469883397
+    ],
+    "ours 1x crf17": [
+     0.7289886398073371,
+     0.4788735214566593,
+     0.3399613281825289
+    ],
+    "Console delivered": [
+     0.19606278716027248,
+     0.27127955466253084,
+     0.31515734157441244
+    ],
+    "Console 1x crf17": [
+     0.18976338615431487,
+     0.26240300865215715,
+     0.300463443818753
+    ],
+    "reading eq-enc vs delivered": "worse",
+    "reading 1x vs 1x": "worse"
+   }
+  }
+ },
+ "fl-sol5d1-e": {
+  "row": "Flash sol5d1 first+last",
+  "kind": "e",
+  "lines": {
+   "flick text": {
+    "ours eq-enc": [
+     0.191,
+     0.18,
+     0.205
+    ],
+    "ours 1x crf17": [
+     0.322,
+     0.303,
+     0.353
+    ],
+    "Console delivered": [
+     0.257,
+     0.23,
+     0.219
+    ],
+    "Console 1x crf17": [
+     0.232,
+     0.208,
+     0.196
+    ],
+    "reading eq-enc vs delivered": "better",
+    "reading 1x vs 1x": "worse"
+   },
+   "flick leaves": {
+    "ours eq-enc": [
+     0.226,
+     0.221,
+     0.259
+    ],
+    "ours 1x crf17": [
+     0.326,
+     0.32,
+     0.362
+    ],
+    "Console delivered": [
+     0.225,
+     0.217,
+     0.225
+    ],
+    "Console 1x crf17": [
+     0.208,
+     0.202,
+     0.208
+    ],
+    "reading eq-enc vs delivered": "worse",
+    "reading 1x vs 1x": "worse"
+   },
+   "pulse still": {
+    "ours eq-enc": [
+     0.0566120852047759,
+     0.05835743573156699,
+     0.049781545995275414
+    ],
+    "ours 1x crf17": [
+     0.13835427152794572,
+     0.14270182905879292,
+     0.13293175040262764
+    ],
+    "Console delivered": [
+     0.002912969532526649,
+     0.0019720734235076087,
+     0.018474050272240847
+    ],
+    "Console 1x crf17": [
+     0.0014717287077009172,
+     0.0018709252896806083,
+     0.01920597373774556
+    ],
+    "reading eq-enc vs delivered": "worse",
+    "reading 1x vs 1x": "worse"
+   }
+  }
+ },
+ "fl-sol5d1-t": {
+  "row": "Flash sol5d1 text",
+  "kind": "t",
+  "lines": {
+   "flick still": {
+    "ours eq-enc": [
+     10.64578914642334,
+     4.916043758392334,
+     2.993464231491089
+    ],
+    "ours 1x crf17": [
+     10.81108570098877,
+     5.128066539764404,
+     3.2038488388061523
+    ],
+    "Console delivered": [
+     10.7011079788208,
+     8.484708786010742,
+     4.591794013977051
+    ],
+    "Console 1x crf17": [
+     10.620828628540039,
+     8.389190673828125,
+     4.494144916534424
+    ],
+    "reading eq-enc vs delivered": "better",
+    "reading 1x vs 1x": "better"
+   },
+   "pulse whole": {
+    "ours eq-enc": [
+     0.09285144318213412,
+     0.42509615069763385,
+     0.38695773209774487
+    ],
+    "ours 1x crf17": [
+     0.1237081449038051,
+     0.45611567993847757,
+     0.45755042367659726
+    ],
+    "Console delivered": [
+     0.19606278716027248,
+     0.27127955466253084,
+     0.31515734157441244
+    ],
+    "Console 1x crf17": [
+     0.18976338615431487,
+     0.26240300865215715,
+     0.300463443818753
+    ],
+    "reading eq-enc vs delivered": "level",
+    "reading 1x vs 1x": "level"
+   }
+  }
+ },
+ "fl-stock-e": {
+  "row": "Flash stock first+last",
+  "kind": "e",
+  "lines": {
+   "flick text": {
+    "ours eq-enc": [
+     0.124,
+     0.12,
+     0.119
+    ],
+    "ours 1x crf17": [
+     0.174,
+     0.168,
+     0.173
+    ],
+    "Console delivered": [
+     0.257,
+     0.23,
+     0.219
+    ],
+    "Console 1x crf17": [
+     0.232,
+     0.208,
+     0.196
+    ],
+    "reading eq-enc vs delivered": "better",
+    "reading 1x vs 1x": "better"
+   },
+   "flick leaves": {
+    "ours eq-enc": [
+     0.146,
+     0.113,
+     0.155
+    ],
+    "ours 1x crf17": [
+     0.176,
+     0.139,
+     0.186
+    ],
+    "Console delivered": [
+     0.225,
+     0.217,
+     0.225
+    ],
+    "Console 1x crf17": [
+     0.208,
+     0.202,
+     0.208
+    ],
+    "reading eq-enc vs delivered": "better",
+    "reading 1x vs 1x": "better"
+   },
+   "pulse still": {
+    "ours eq-enc": [
+     0.04881049674032126,
+     0.012554019665572902,
+     0.020146381126987203
+    ],
+    "ours 1x crf17": [
+     0.07148631373173533,
+     0.040133624454072356,
+     0.04582914230443283
+    ],
+    "Console delivered": [
+     0.002912969532526649,
+     0.0019720734235076087,
+     0.018474050272240847
+    ],
+    "Console 1x crf17": [
+     0.0014717287077009172,
+     0.0018709252896806083,
+     0.01920597373774556
+    ],
+    "reading eq-enc vs delivered": "worse",
+    "reading 1x vs 1x": "worse"
+   }
+  }
+ },
+ "fl-stock-t": {
+  "row": "Flash stock text",
+  "kind": "t",
+  "lines": {
+   "flick still": {
+    "ours eq-enc": [
+     10.148604393005371,
+     5.368803024291992,
+     2.9925122261047363
+    ],
+    "ours 1x crf17": [
+     10.282076835632324,
+     5.545361042022705,
+     3.1680068969726562
+    ],
+    "Console delivered": [
+     10.7011079788208,
+     8.484708786010742,
+     4.591794013977051
+    ],
+    "Console 1x crf17": [
+     10.620828628540039,
+     8.389190673828125,
+     4.494144916534424
+    ],
+    "reading eq-enc vs delivered": "better",
+    "reading 1x vs 1x": "better"
+   },
+   "pulse whole": {
+    "ours eq-enc": [
+     0.6229481848374618,
+     0.6452795361885144,
+     0.510114065343295
+    ],
+    "ours 1x crf17": [
+     0.6350061856975024,
+     0.659629286025254,
+     0.5482358268589707
+    ],
+    "Console delivered": [
+     0.19606278716027248,
+     0.27127955466253084,
+     0.31515734157441244
+    ],
+    "Console 1x crf17": [
+     0.18976338615431487,
+     0.26240300865215715,
+     0.300463443818753
+    ],
+    "reading eq-enc vs delivered": "worse",
+    "reading 1x vs 1x": "worse"
+   }
+  }
+ },
+ "_bitrate-e": {
+  "44": "1523543",
+  "42": "1486814",
+  "43": "1420562"
+ },
+ "_bitrate-a": {
+  "44": "1443279",
+  "42": "1732303",
+  "43": "1713331"
+ },
+ "_bitrate-t": {
+  "44": "3511952",
+  "42": "3583410",
+  "43": "3683206"
+ },
+ "_bitrate-emt": {
+  "44": "3137370",
+  "42": "3079633",
+  "43": "3035197"
+ }
+}
