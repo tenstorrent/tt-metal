@@ -538,6 +538,15 @@ def test_warmup_of_named_rungs_binds_them_all_then_captures_them_and_runs_nothin
     assert set(pipeline._buckets) == set(requests) and (pipeline.trace_audio, pipeline._warming) == (True, False)
 
 
+@pytest.mark.parametrize("rungs, message", [((75776,), "not on bucket_ladder"), ((77824,), "no rung_requests entry")])
+def test_warmup_of_named_rungs_refuses_a_rung_off_the_ladder_or_with_no_request(expect_error, rungs, message):
+    pipeline = _built_base_pipeline()
+    pipeline.dynamic_length, pipeline.bucket_ladder, pipeline._buckets = False, (73728, 77824), {}
+    with expect_error(ValueError, message):
+        pipeline.warmup(rungs=rungs, rung_requests={73728: {}, 75776: {}})
+    assert pipeline._buckets == {} and not pipeline._warming, "nothing ran"
+
+
 @pytest.mark.parametrize(
     ("cls", "task", "mesh", "blackhole", "flag", "rungs"),
     [

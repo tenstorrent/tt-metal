@@ -3543,7 +3543,8 @@ class MiniMaxH3Pipeline(PipelineAPIMixin):
         traces) and runs nothing else. It is for a host that set its own `bucket_ladder` after the load or
         dropped its buckets on a model switch: the first request at a cold rung compiles the rung's programs
         in its first step, and on a traced denoise it also drops the traces of every other rung. Name every
-        rung the host serves in one call, each with its request in `rung_requests`.
+        rung the host serves in one call, each with its request in `rung_requests`: a rung that is not on the
+        ladder, or that has no request there, raises ValueError.
         """
         if not (self.bucket_denoise or self.dynamic_length):
             return
@@ -3559,6 +3560,11 @@ class MiniMaxH3Pipeline(PipelineAPIMixin):
             aspect_ratio=aspect_ratio,
         )
         overrides = dict(rung_requests or {})
+        if rungs is not None:
+            if off := sorted(set(rungs) - set(self.bucket_ladder)):
+                raise ValueError(f"warmup(rungs=...): {off} not on bucket_ladder {tuple(self.bucket_ladder)}")
+            if missing := sorted(set(rungs) - set(overrides)):
+                raise ValueError(f"warmup(rungs=...): no rung_requests entry for {missing}")
         # Warmup generations decode audio untraced so every program is compiled before any trace
         # is captured; `_capture_audio` is the only place audio traces are taken. A `rungs` call comes on a
         # live host, where an untraced decode beside a live audio trace raises: there audio decodes as served.
