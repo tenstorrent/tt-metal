@@ -587,13 +587,15 @@ def _perf_metrics(spans, chunk_size, pipeline_ranks, probe_chunks=None, chunks_p
             return None
         return (hi - lo) * chunk_size / (end[hi] - end[lo])
 
-    for lbl, d in probes((0, 50000, max_seq // 2, max_seq)):
+    tps_probes = probes((0, 50000, max_seq // 2, max_seq))
+    # An early probe such as @50k can shift back to the same window as the first chunk.
+    # Decide from the actual probe positions so this also works with other packing sizes.
+    shared_start = any(0 < d and d // cpf <= _TPUT_WINDOW // 2 for _, d in tps_probes)
+    for lbl, d in tps_probes:
         at = d // cpf
         left = max(0, at - _TPUT_WINDOW // 2)
         if cpf > 1:
-            # At four chunks per forward, shifting eight intervals inward would make the
-            # first probe (@2k) identical to @50k. Use six at the start to keep them distinct.
-            width = _PACKED_START_WINDOW if d == 0 and cpf == 4 else _TPUT_WINDOW
+            width = _PACKED_START_WINDOW if d == 0 and shared_start else _TPUT_WINDOW
             left = min(left, max(0, last - width))
             right = min(last, left + width)
         else:
