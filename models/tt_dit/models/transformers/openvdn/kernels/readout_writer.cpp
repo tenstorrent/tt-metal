@@ -2,9 +2,8 @@
 //
 // SPDX-License-Identifier: Apache-2.0
 
-// Writer for readout_compute.cpp: unit u = (f h + head) RT + rt goes to tile row `row_tile0 + f stride_tiles + rt`
-// of the `[1, 1, R, h 128]` fp32 rows, column tiles 4 head .. 4 head + 3 (the token-major layout the all-to-all
-// hands back to the rows' owners). Rows no unit covers are left as they are.
+// Writer for readout_compute.cpp: unit u = (f h + head) RT + rt goes to tile row `row_tile0 + f stride_tiles + rt` of
+// the `[1, 1, R, h 128]` bf16 rows, column tiles 4 head .. 4 head + 3. Rows no unit covers are left as they are.
 //
 // Compile-time args: the tensor accessor args of the output.
 // Runtime args: output address, first unit, units, heads, RT, row_tile0, stride_tiles.
@@ -29,7 +28,6 @@ void kernel_main() {
     const uint32_t rt_count = get_arg_val<uint32_t>(4);
     const uint32_t row_tile0 = get_arg_val<uint32_t>(5);
     const uint32_t stride_tiles = get_arg_val<uint32_t>(6);
-
     constexpr auto out_args = TensorAccessorArgs<0>();
 
     Noc noc;
@@ -40,15 +38,19 @@ void kernel_main() {
 
     for (uint32_t u = first; u < first + count; ++u) {
         const uint32_t group = u / rt_count;
-        const uint32_t f = group / heads;
+        const uint32_t row_tile = row_tile0 + (group / heads) * stride_tiles + u % rt_count;
         const uint32_t head = group % heads;
-        const uint32_t row_tile = row_tile0 + f * stride_tiles + u % rt_count;
+        out_buf.wait_front(HEAD_TILES);
         for (uint32_t c = 0; c < HEAD_TILES; ++c) {
-            out_buf.wait_front(1);
-            noc.async_write(out_buf, out, tile_bytes, {}, {.page_id = row_tile * col_tiles + head * HEAD_TILES + c});
-            noc.async_writes_flushed();
-            out_buf.pop_front(1);
+            noc.async_write(
+                out_buf,
+                out,
+                tile_bytes,
+                {.offset_bytes = c * tile_bytes},
+                {.page_id = row_tile * col_tiles + head * HEAD_TILES + c});
         }
+        noc.async_writes_flushed();
+        out_buf.pop_front(HEAD_TILES);
     }
     noc.async_write_barrier();
 }

@@ -186,9 +186,9 @@ class WindowSoftmax:
     first device."""
 
     BLOCK = 64
-    #: The dense global rows' SDPA chunks.
+    #: The dense global rows' SDPA chunks (q 32 / k 512: 2.2 ms faster per traced block than 32 / 32).
     GLOBAL_Q_CHUNK = 32
-    GLOBAL_K_CHUNK = 32
+    GLOBAL_K_CHUNK = 512
 
     def __init__(
         self,

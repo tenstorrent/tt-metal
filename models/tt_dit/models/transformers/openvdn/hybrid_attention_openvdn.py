@@ -221,7 +221,7 @@ class OpenVDNHybridAttention(MiniMaxH3Attention):
         v_BHNE, _, _ = ttnn.experimental.nlp_create_qkv_heads(
             v_1BNF, num_heads=self.n_local_heads, num_kv_heads=0, transpose_k_heads=False
         )
-        rows, branch_gate = self._row_inputs(x_local, layout, geo)
+        rows = self._row_inputs(x_local, layout, geo)
         q_heads, k_heads, v_heads = (self._rows_to_heads(t) for t in (q_1BNF, k_1BNF, v_1BNF))
 
         window = self._window(layout)
@@ -264,8 +264,6 @@ class OpenVDNHybridAttention(MiniMaxH3Attention):
             rows=rows,
         )
         readout = self._heads_to_rows(readout, self.n_local_heads * self.head_dim)
-        readout = ttnn.multiply(readout, ttnn.typecast(branch_gate, ttnn.float32))
-        readout = ttnn.typecast(readout, ttnn.bfloat16)
         readout = self._gather(readout, dim=3, mesh_axis=self.tp_mesh_axis, factor=self.tp_factor)
         out = ttnn.add(out, self.to_out_linear(readout))
         out = ttnn.multiply(out, self._valid_rows(geo))
@@ -358,13 +356,12 @@ class OpenVDNHybridAttention(MiniMaxH3Attention):
         )
         return out, buffer_k, buffer_v
 
-    def _row_inputs(
-        self, x_local: ttnn.Tensor, layout: HybridLayout, geo: AlignedGeometry
-    ) -> tuple[RowInputs, ttnn.Tensor]:
-        """The linear branch's per-row projections on this device's rows `x_local` `[1, 1, N / SP, hidden]`:
-        `RowInputs` (beta gathered to the whole sequence, a few columns wide; per-frame means as a 0/1 frame-selector
-        matmul on the local rows, exact bf16 products summed in fp32, partial sums added over SP) and the output gate
-        for the local rows."""
+    def _row_inputs(self, x_local: ttnn.Tensor, layout: HybridLayout, geo: AlignedGeometry) -> RowInputs:
+        """The linear branch's per-row projections on this device's rows `x_local` `[1, 1, N / SP, hidden]`, as
+        `RowInputs`: beta and the output gate's `gate_down(x)` gathered to the whole sequence (a few columns, one head
+        wide: the branch applies gate_up and the gate on its own heads, so its readout comes back gated in bf16, not
+        ungated in fp32); per-frame means as a 0/1 frame-selector matmul on the local rows (exact bf16 products summed
+        in fp32, partial sums added over SP)."""
         branch = self.linear_attention
         beta = self._gather(
             ttnn.sigmoid(branch.beta_proj(x_local)), dim=2, mesh_axis=self.sp_mesh_axis, factor=self.sp_factor
@@ -378,12 +375,13 @@ class OpenVDNHybridAttention(MiniMaxH3Attention):
         text_beta = None
         if layout.text_len:
             text_beta = rows_slice(beta, layout.text_start, layout.text_start + layout.text_len)
-        rows = RowInputs(
+        gate_down = self._gather(branch.gate_down(x_local), dim=2, mesh_axis=self.sp_mesh_axis, factor=self.sp_factor)
+        return RowInputs(
             beta=rows_slice(beta, geo.head, geo.tail_start),
             frame_mean=ttnn.multiply(sums, 1.0 / layout.tokens_per_frame),
+            gate_down=gate_down,
             text_beta=text_beta,
         )
-        return rows, branch.output_gate(x_local)
 
     def _frame_selector(self, layout: HybridLayout, geo: AlignedGeometry) -> ttnn.Tensor:
         """`[1, 1, F_pad, N / SP]` bf16 per device: 1 where a local row belongs to video frame f."""
