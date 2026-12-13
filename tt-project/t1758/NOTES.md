@@ -36,7 +36,7 @@ Measure only, no_push. Order: message 5239 (obligation o724, due 10:30 PST 12-13
   /home/smarton/fasth3/data/scorer-wide/table.txt and tt-project/t1758/table.txt), post `ROWS scorer-wide:`, record
   `ttp obligation receipt o724`, write result.json (cells: clips, stage, cpu-runs, device-runs, table, header, handback).
 - If a job stops on time (rc 7) the chain sends it again (up to 4 sends); the table says the run was split.
-- If the chain died: relaunch `ttp detach t1758-chain --idle-ok "waits on the yyz2-c21u08 lock" -- tt-project/t1758/chain1758.sh <rc file>`
+- If the chain died: relaunch `ttp detach t1758-chain2 --idle-ok "waits on the yyz2-c21u08 lock" -- tt-project/t1758/chain1758.sh <rc file>`
   (it adopts `*.done`; a send whose log exists is not repeated, the next number is used).
 
 ## State 08:01 PST 12-13 (run 6978, after compaction 6)
@@ -53,3 +53,15 @@ Measure only, no_push. Order: message 5239 (obligation o724, due 10:30 PST 12-13
 - Next: wait for `assembly rc 0` in t1758-stage.log; the chain (detached t1758-chain2) then sends device job A, B and
   the four CPU clips; at CHAIN_END run `python3 tt-project/t1758/table1758.py --write`, post `ROWS scorer-wide:`,
   `ttp obligation receipt o724`, write result.json.
+
+## State 08:07 PST 12-13 (run 6978, after compaction 7)
+- Staging (detached t1758-stage): `site sent` at 08:03:56 PST; the weights copy (825 MB) waits for its turn on the shared
+  copy lane (another FastH3 copy of 54 MB ahead), then the build archive (150 MB), then the assembly under `--cpu` lock.
+- Chain: detached `t1758-chain2` (rc file tt-project/state/runs/6978/t1758-chain2.rc), waits for the staging's rc file.
+  chain/ still empty. The old `t1758-chain` was stopped by me.
+- Next: wait for `assembly rc 0` in t1758-stage.log; the chain then sends ttA, ttB, cpu a, d, b, c. At `CHAIN_END all
+  runs in` (chain/chain.log): `python3 tt-project/t1758/table1758.py --write`, check it, commit table.txt, note
+  `ROWS scorer-wide:`, `ttp obligation receipt o724`, result.json (cells: clips, stage, cpu-runs, device-runs, table,
+  header, handback; no_push "measure only"; say nothing was changed for order o759).
+- If the run ends first (about 09:25 PST): hand off `waiting`, retry_when
+  `/home/smarton/fasth3/tt-metal/tt-project/harness/bin/ttp detach --check /home/smarton/fasth3/tt-metal/tt-project/state/runs/6978/t1758-chain2.rc`, wake_tier standard.
