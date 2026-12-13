@@ -40,6 +40,12 @@ inline __attribute__((always_inline)) void write_thread_word(const std::uint32_t
     TTI_SETC16(F.addr32(static_cast<Sec>(section)), value);
 }
 
+/** @brief Byte lsb..lsb+7 of value << shamt, taken from the unshifted value. */
+inline __attribute__((always_inline)) constexpr std::uint32_t value_byte(const std::uint32_t value, const std::uint32_t lsb, const std::uint32_t shamt)
+{
+    return (lsb >= shamt ? value >> (lsb - shamt) : value << (shamt - lsb)) & 0xffu;
+}
+
 /**
  * @brief Update selected state-CFG bits with RMWCIB instructions, one per affected byte.
  *
@@ -59,13 +65,12 @@ inline __attribute__((always_inline)) void rmw_write_word(const std::uint32_t va
     static_assert(Addr != STATE_RESET_EN_ADDR32, "RMWCIB writes to the state-reset register are ignored by hardware; use Access::MMIO or from_gpr");
 
     // Take each byte from the unshifted value, so a field above bit 8 masks instead of shifting up and back down.
-    const auto byte = [value](const std::uint32_t lsb) -> std::uint32_t { return (lsb >= Shamt ? value >> (lsb - Shamt) : value << (Shamt - lsb)) & 0xffu; };
 
     if constexpr ((Mask & 0x000000ffu) != 0u)
     {
         if constexpr ((RuntimeMask & 0x000000ffu) != 0u)
         {
-            TT_RMWCIB0((Mask >> 0) & 0xffu, byte(0), Addr);
+            TT_RMWCIB0((Mask >> 0) & 0xffu, value_byte(value, 0, Shamt), Addr);
         }
         else
         {
@@ -76,7 +81,7 @@ inline __attribute__((always_inline)) void rmw_write_word(const std::uint32_t va
     {
         if constexpr ((RuntimeMask & 0x0000ff00u) != 0u)
         {
-            TT_RMWCIB1((Mask >> 8) & 0xffu, byte(8), Addr);
+            TT_RMWCIB1((Mask >> 8) & 0xffu, value_byte(value, 8, Shamt), Addr);
         }
         else
         {
@@ -87,7 +92,7 @@ inline __attribute__((always_inline)) void rmw_write_word(const std::uint32_t va
     {
         if constexpr ((RuntimeMask & 0x00ff0000u) != 0u)
         {
-            TT_RMWCIB2((Mask >> 16) & 0xffu, byte(16), Addr);
+            TT_RMWCIB2((Mask >> 16) & 0xffu, value_byte(value, 16, Shamt), Addr);
         }
         else
         {
@@ -98,7 +103,7 @@ inline __attribute__((always_inline)) void rmw_write_word(const std::uint32_t va
     {
         if constexpr ((RuntimeMask & 0xff000000u) != 0u)
         {
-            TT_RMWCIB3((Mask >> 24) & 0xffu, byte(24), Addr);
+            TT_RMWCIB3((Mask >> 24) & 0xffu, value_byte(value, 24, Shamt), Addr);
         }
         else
         {
@@ -468,6 +473,31 @@ inline __attribute__((always_inline)) void write_group([[maybe_unused]] volatile
     else
     {
         write_word<A, Scope, Addr, 0 /*Shamt*/, Mask>(Data | runtime, cfg);
+    }
+}
+
+/**
+ * @brief Emit the groups of an all-constant plan in first-occurrence order.
+ *
+ * The same writes as @ref write_planned_operations makes for constant groups, without its per-operand and per-group
+ * instantiations.
+ *
+ * @tparam A: Access::MMIO or Access::TensixCfgUnit, validated for the batch.
+ * @tparam Plan: Compile-time write plan without runtime operands.
+ * @tparam Groups: Consecutive group positions starting at zero.
+ * @param cfg: State-CFG bank base for MMIO. Unused for Tensix instructions.
+ */
+template <Access A, const auto& Plan, std::size_t... Groups>
+inline __attribute__((always_inline)) void write_constant_groups([[maybe_unused]] volatile std::uint32_t* tt_reg_ptr cfg, std::index_sequence<Groups...>)
+{
+    static_assert(Plan.runtime_count == 0, "write_constant_groups emits plans without runtime operands");
+    if constexpr (A == Access::TensixCfgUnit)
+    {
+        (write_word<Plan.groups[Groups].scope, Plan.groups[Groups].addr, Plan.groups[Groups].mask, Plan.groups[Groups].data>(), ...);
+    }
+    else
+    {
+        (write_word<A, Plan.groups[Groups].scope, Plan.groups[Groups].addr, 0 /*Shamt*/, Plan.groups[Groups].mask>(Plan.groups[Groups].data, cfg), ...);
     }
 }
 

@@ -326,8 +326,15 @@ inline __attribute__((always_inline)) void write(const First& first, const Rest&
             (First::scope == RegisterScope::State) && ((Rest::scope == RegisterScope::State) && ...), "Access::MMIO cannot write thread CFG assignments");
         cfg = detail::state_cfg_bank();
     }
-    detail::write_planned_operations<A, plan>(
-        cfg, std::make_index_sequence<plan.runtime_count> {}, std::make_index_sequence<plan.group_count> {}, first, rest...);
+    if constexpr (plan.runtime_count == 0)
+    {
+        detail::write_constant_groups<A, plan>(cfg, std::make_index_sequence<plan.group_count> {});
+    }
+    else
+    {
+        detail::write_planned_operations<A, plan>(
+            cfg, std::make_index_sequence<plan.runtime_count> {}, std::make_index_sequence<plan.group_count> {}, first, rest...);
+    }
 }
 
 /**
