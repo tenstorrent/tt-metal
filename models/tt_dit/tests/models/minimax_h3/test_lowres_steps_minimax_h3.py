@@ -10,6 +10,7 @@ requests run them by default, and where the full-resolution stage then starts th
 import dataclasses
 import hashlib
 import threading
+from contextlib import nullcontext
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -29,6 +30,11 @@ from ....pipelines.minimax_h3.packing import (
     patchify_video_latents,
     unpatchify_video_tokens,
     video_latent_num_frames,
+)
+from ....pipelines.minimax_h3.packing_ref2va import (
+    MiniMaxH3PreparedReference,
+    MiniMaxH3Reference,
+    build_ref2va_packed_sequence,
 )
 from ....pipelines.minimax_h3.pipeline_minimax_h3 import (
     EROS_MAX_BETA7_FIX1,
@@ -146,9 +152,9 @@ def _stage_pipeline(calls, pdd=None):
 def _run_lowres(
     pipeline, scheduler, audio_scheduler, layout=None, width=WIDTH, frames=FRAMES, height=HEIGHT, condition=None, **job
 ):
-    """`_denoise_lowres` on a request's noise, behind the full-size `condition` rows of a frame job; `job` is what
-    only such a job passes. With what it returns, whether `_first_pass` said the stage the request asked for does
-    not run."""
+    """`_denoise_lowres` on a request's noise, behind the full-size `condition` rows of a frame or reference job;
+    `job` is what only such a job passes. With what it returns, whether `_first_pass` said the stage the request
+    asked for does not run."""
     layout = layout or _layout(height, width, frames=frames)
     noise = torch.randn(
         (frames * (height // 2) * (width // 2), CHANNELS * 4), generator=torch.Generator().manual_seed(2)
@@ -157,7 +163,9 @@ def _run_lowres(
         noise = torch.cat([condition, noise])
     audio = torch.zeros((AUDIO_LATENTS * MINIMAX_H3_AUDIO_CHANNELS, 3))
     steps = scheduler.num_inference_steps
-    stage = pipeline._first_pass(layout, steps, frames, height, width, job.get("lowres_condition_rows"))
+    stage = pipeline._first_pass(
+        layout, steps, frames, height, width, job.get("lowres_condition_rows"), job.get("lowres_job")
+    )
     result = pipeline._denoise_lowres(
         "transformer",
         layout,
@@ -319,6 +327,47 @@ def test_a_frame_job_runs_the_stage_on_its_lowres_condition_rows(monkeypatch, an
     assert result[2].num_inference_steps == scheduler.num_inference_steps - 2
 
 
+def _voice_layout(anchors, height=HEIGHT, width=WIDTH):
+    """A reference job's layout at this size: a voice of two latents, then a picture at each of `anchors`."""
+    voice = MiniMaxH3PreparedReference("audio", has_audio=True, num_audio_latents=2)
+    size = dict(latent_height=height, latent_width=width)
+    pictures = [MiniMaxH3PreparedReference("image", anchor=anchor, **size) for anchor in anchors]
+    tags = torch.ones(7, dtype=torch.long)
+    return build_ref2va_packed_sequence(tags, [voice, *pictures], FRAMES, height, width, AUDIO_LATENTS, PATCH)
+
+
+@pytest.mark.parametrize("anchors", [(), ("first", "last")])  # a voice alone, and beside a first and a last picture
+def test_a_reference_job_runs_the_stage_on_the_layout_and_blocks_of_its_lowres_job(monkeypatch, anchors):
+    monkeypatch.setenv(LOWRES_STEPS_ENV, "2")
+    calls = []
+    scheduler = _scheduler(12.0)
+    condition, lowres_condition = _condition_rows(anchors)
+    kinds = ["audio"] + ["anchored-image"] * len(anchors)
+    blocks = {"condition_spec": [("audio", 4)] + [("video", 6)] * len(anchors), "reference_kinds": kinds}
+    lowres_job = (_voice_layout(anchors, HEIGHT // 2, WIDTH // 2), blocks)
+    layout, video, _audio, result = _run_lowres(
+        _stage_pipeline(calls),
+        scheduler,
+        _scheduler(3.0),
+        layout=_voice_layout(anchors),
+        condition=condition.clone(),
+        lowres_condition_rows=lowres_condition if anchors else None,
+        lowres_job=lowres_job,
+    )
+    num_cond, noise = condition.shape[0], video[condition.shape[0] :]
+
+    # The stage runs, for all the voice's condition rows: on the job's own layout, with the job's block list.
+    assert layout.num_condition_audio_rows == 4 and not result[-1]
+    lowres_layout, _prompt, lowres_video, _first, _audio_first, _pdd, kwargs = calls[0]
+    assert len(calls) == 1 and lowres_layout is lowres_job[0] and kwargs["first_stage"] is True
+    assert {name: kwargs[name] for name in blocks} == blocks
+    assert torch.equal(lowres_video, torch.cat([lowres_condition, lowres_noise_rows(noise, *SHAPE)]))
+    # The hand-off: the full-size condition rows as they came, and the target rows from the low-size estimate.
+    sigma = float(scheduler.sigmas[2])
+    assert result[0].shape == video.shape and torch.equal(result[0][:num_cond], condition)
+    assert torch.allclose(result[0][num_cond:], (1.0 - sigma) * 2.0 + sigma * noise)
+
+
 def _frame_request(
     monkeypatch,
     env,
@@ -330,12 +379,14 @@ def _frame_request(
     log=None,
     in_stage=None,
     forwards=4,
+    references=None,
 ):
     """A 10 s 4-forward 1344x768 request with a start frame (and a last one) through `__call__` on a stand-in model:
-    the sizes each encode was given, the layout, rows and keyword arguments of each `_denoise` stage, and the
-    number of noise draws. `log` takes the pipeline's log lines, and `in_stage` is called in each stage with the
-    number of stages before it. A request for the learned upscale runs in a process that loaded the upscaler, on
-    the 4x8 mesh, with zeros of the full size standing in for its latent."""
+    the sizes each encode was given, the layout, rows and keyword arguments of each `_denoise` stage (its audio
+    rows among them), and the number of noise draws. `log` takes the pipeline's log lines, and `in_stage` is called
+    in each stage with the number of stages before it. A request for the learned upscale runs in a process that
+    loaded the upscaler, on the 4x8 mesh, with zeros of the full size standing in for its latent. `references`
+    makes it a reference request of those instead of the frames, on a pipeline of that task."""
     monkeypatch.setattr(ttnn, "using_distributed_env", lambda: False)
     for name in (
         LOWRES_STEPS_ENV,
@@ -350,7 +401,7 @@ def _frame_request(
     for name, value in env.items():
         monkeypatch.setenv(name, value)
     pipeline = _decode_pipeline(False, [])
-    pipeline.task = "t2va"
+    pipeline.task = "t2va" if references is None else "ref2va"
     pipeline.trace_denoise = pipeline._warming = False
     pipeline._force_bucket = pipeline._force_pad_to = pipeline._pdd = pipeline._pdd_active = None
     pipeline.video_shift = pipeline.audio_shift = 3.0
@@ -375,17 +426,31 @@ def _frame_request(
     def denoise(transformer, layout, prompt, video, audio, *schedules, **kwargs):
         if in_stage is not None:
             in_stage(len(stages))
-        stages.append((layout, video.clone(), kwargs | {"forwards": schedules[0].num_inference_steps}))
+        job = {"forwards": schedules[0].num_inference_steps, "audio": audio.clone()}
+        stages.append((layout, video.clone(), kwargs | job))
         return video, audio
 
+    def encode_clips(pictures):  # a reference request's encoder: `encode`'s rows, as moments with no spread
+        encoded.append([(p.shape[4], p.shape[3]) for p in pictures])
+        shapes = [(1, CHANNELS, 1, p.shape[3] // 16, p.shape[4] // 16) for p in pictures]
+        means = [torch.full(shape, size[0] / p.shape[4]) for shape, p in zip(shapes, pictures)]
+        return [torch.cat([mean, torch.full_like(mean, -30.0)], 1) for mean in means]
+
     pipeline._encode_keyframes, pipeline._denoise = encode, denoise
+    pipeline._vae.encode_clips, pipeline._reference_rows = encode_clips, {}
+    pipeline.vae_config.latents_mean, pipeline.vae_config.latents_std = [0.0] * CHANNELS, [1.0] * CHANNELS
+    pipeline.audio_config |= {"latents_mean": [0.0] * 3, "latents_std": [1.0] * 3}
+    pipeline.vae_ccl_manager = SimpleNamespace(transient_ping_pong_buffers=nullcontext)
+    pipeline._audio_ccl_transient = nullcontext
+    # The sound encoder's stand-in: each latent is the sample at its start, on every channel.
+    pipeline._prepare_audio_encoder = lambda: lambda waveform: [waveform[..., ::800].expand(-1, 3, -1)]
     randn = torch.randn
     monkeypatch.setattr(torch, "randn", lambda *args, **kwargs: draws.append(args) or randn(*args, **kwargs))
     frame = Image.new("RGB", size, (90, 60, 30))
+    frames = dict(image=frame, last_image=frame if last_frame else None)
     pipeline(
         "a prompt",
-        image=frame,
-        last_image=frame if last_frame else None,
+        **(frames if references is None else dict(references=references)),
         width=size[0],
         height=size[1],
         num_frames=get_num_frames(seconds),
@@ -592,6 +657,67 @@ def test_a_frame_request_runs_the_two_pass_recipe_as_one_request(monkeypatch, la
     # The second pass: the full-size layout and frames, on the upscaled latent.
     assert refine[2]["first_stage"] is True and refine[0].num_condition_video_rows == frames * 24 * 42
     assert refine[1].shape[0] == (frames + 72) * 24 * 42
+
+
+VOICE = torch.linspace(0.1, 1.0, 32000)[None]  # a second of mono sound at the audio VAE's rate: 40 latents
+VOICE_ROWS = VOICE[0, ::800, None].expand(-1, 3).repeat(2, 1)  # what the stand-in encoder makes of it, per channel
+
+
+def _voice_request(monkeypatch, env, pictures, **job):
+    """`_frame_request` for a 2-forward reference request: a picture for each of `pictures`, which names its anchor
+    (None: a free reference picture), each of its own colour, and then a voice."""
+    colours = [(90, 60, 30), (30, 60, 90)]
+    references = [
+        MiniMaxH3Reference(image=Image.new("RGB", (1344, 768), colour), anchor=anchor)
+        for colour, anchor in zip(colours, pictures)
+    ]
+    references.append(MiniMaxH3Reference(audio=VOICE))
+    return _frame_request(monkeypatch, env, forwards=2, references=references, **job)
+
+
+@pytest.mark.parametrize("pictures", [("first",), ("first", "last")])
+def test_a_voice_request_with_anchored_pictures_runs_the_recipes_first_pass_at_the_low_size(monkeypatch, pictures):
+    monkeypatch.setattr(ttnn, "deallocate", lambda tensor: None)  # the prompt is a stand-in
+    count, asked = len(pictures), _asks(2, 2)
+    encoded, stages, _draws = _voice_request(monkeypatch, asked, pictures)
+    _encoded, frame_stages, _draws = _frame_request(monkeypatch, asked, count == 2, forwards=2)
+    lowres, full, refine = stages
+
+    assert encoded == [[(1344, 768)] * count + [(896, 512)] * count]  # one encode: the canvas pictures, then the small
+    assert [stage[2]["forwards"] for stage in stages] == [2, 0, 2] and lowres[2]["first_stage"] is True
+    assert full[0] is refine[0] and full[1].shape[0] == (count + 72) * 24 * 42  # the request's layout from there on
+    # Each pass has the layout and the block list of its own size: the pictures' rows at that size, the voice's as
+    # they were encoded.
+    for (layout, video, kwargs), size, frame_stage in zip(stages, (16 * 28, 24 * 42, 24 * 42), frame_stages):
+        assert (layout.num_condition_audio_rows, layout.num_condition_video_rows) == (80, count * size)
+        assert layout.sequence_length == 7 + 80 + kwargs["audio"].shape[0] - 80 + (count + 72) * size
+        assert kwargs["condition_spec"] == [("audio", 80)] + [("video", size)] * count
+        assert kwargs["reference_kinds"] == ["audio"] + ["anchored-image"] * count
+        assert torch.equal(kwargs["audio"][:80], VOICE_ROWS)
+        # The pictures' rows and the noise are those of a frame request at this seed, bit for bit: the low-size
+        # pictures sit under the low frequencies of the conditioning noise, and nothing more is drawn for them.
+        assert torch.equal(video, frame_stage[1])
+
+
+@pytest.mark.parametrize(
+    ("pictures", "env", "said"),
+    [
+        ((None,), _asks(2, 2), 1),  # a free reference picture has no low-size form
+        (("first", "last"), {LOWRES_SCALE_ENV: "2/3"}, 0),  # no stage asked
+    ],
+)
+def test_a_voice_request_with_a_free_picture_or_no_stage_asked_runs_one_pass_as_before(
+    monkeypatch, pictures, env, said
+):
+    lines = []
+    encoded, stages, _draws = _voice_request(monkeypatch, env, pictures, log=lines)
+
+    assert encoded == [[(1344, 768)] * len(pictures)]  # one encode, at the canvas size
+    ((layout, video, kwargs),) = stages  # one denoise: the request's forwards at full size, and no refine pass
+    assert kwargs["forwards"] == 2 and "first_stage" not in kwargs and not kwargs["after_lowres"]
+    assert (layout.num_condition_audio_rows, layout.num_condition_video_rows) == (80, len(pictures) * 24 * 42)
+    assert video.shape[0] == (len(pictures) + 72) * 24 * 42 and torch.equal(kwargs["audio"][:80], VOICE_ROWS)
+    assert sum("its reference rows have no low-res form; one pass at full size" in line for line in lines) == said
 
 
 def test_the_refine_noise_is_drawn_on_the_host_while_the_first_pass_runs(monkeypatch):
