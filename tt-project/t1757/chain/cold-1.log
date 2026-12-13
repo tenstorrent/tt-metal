@@ -1,0 +1,31 @@
+job1700 09:30:13 EST: T1757 adapter arm v1.2 (t1757v12cold-served): file minimax_h3_fl2v_turbo_4step_v1.2_768p_bf16.safetensors, sha256 c3d4a2cf618efea71b9e21a4baaa12d412f1eb6c2b6f86efacaf0ebb6814b689, 1383677808 bytes; fold strength 1.0, video shift 6.0, 4 forwards, sigmas 1 0.947 0.857 0.667 0 (the clip records carry the sigmas run)
+job1700 09:30:13 EST: start t1757-cold (flash): arm served, label t1757v12cold-served, plan wlex4s-n243-f4-a-s44,lex4s-n243-f4-a-s44, 538 s to the deadline, overlay commit 3dba04a274bc63ac24ef2292684557f272aa9e78 (tree-3dba04a274bc), build-a29b7b89691c, kernel cache cache/jit, load 2.73
+2026-12-13 14:30:19.179 | INFO     | models.tt_dit.tests.models.minimax_h3.drive_t1205_t1757v12cold_served_t1757_cold:_stop_gate:1205 - T1205 gate: no stop, the device opens next
+2026-12-13 14:30:26.344 | INFO     | models.tt_dit.tests.models.minimax_h3.drive_t1205_t1757v12cold_served_t1757_cold:test_t1205:1213 - T1205 body: the device is open
+        logger.info("T1205 body: the device is open")
+job1700 09:30:51 EST: arm served (t1757v12cold-served): T1700 keys none; forwards as the arm's name says in 0 clips, NOT in 0, not read in 0; 0 T1700 pins lines; 0 clip lines
+job1700 09:30:51 EST: end t1757-cold after 44 s, rc 1
+job1700 09:30:51 EST: FAILED rc 1; first error lines, then the last 20 lines
+137:FAILED
+199:    def refuse():
+200:>       raise RuntimeError(f"T1205 no converted leaf for '{sub}': this job converts and writes nothing large")
+    def refuse():
+>       raise RuntimeError(f"T1205 no converted leaf for '{sub}': this job converts and writes nothing large")
+E       RuntimeError: T1205 no converted leaf for 'transformer_resident_adaln_minimax_h3_fl2v_turbo_4step_v1.2_768p_bf16_c3d4a2cf618e_x1.0': this job converts and writes nothing large
+
+../tree-3dba04a274bc/models/tt_dit/tests/models/minimax_h3/drive_t1205_t1757v12cold_served_t1757_cold.py:626: RuntimeError
+- generated xml file: /mnt/raid/smarton/fasth3-c21u08/t1757/out/generated/test_reports/most_recent_tests.xml -
+============================= slowest 25 durations =============================
+21.03s call     models/tt_dit/tests/models/minimax_h3/drive_t1205_t1757v12cold_served_t1757_cold.py::test_t1205[blackhole-4x8]
+7.30s setup    models/tt_dit/tests/models/minimax_h3/drive_t1205_t1757v12cold_served_t1757_cold.py::test_t1205[blackhole-4x8]
+0.13s teardown models/tt_dit/tests/models/minimax_h3/drive_t1205_t1757v12cold_served_t1757_cold.py::test_t1205[blackhole-4x8]
+=========================== short test summary info ============================
+FAILED ../tree-3dba04a274bc/models/tt_dit/tests/models/minimax_h3/drive_t1205_t1757v12cold_served_t1757_cold.py::test_t1205[blackhole-4x8] - RuntimeError: T1205 no converted leaf for 'transformer_resident_adaln_minimax_h3_fl2v_turbo_4step_v1.2_768p_bf16_c3d4a2cf618e_x1.0': this job converts and writ
+============================== 1 failed in 28.92s ==============================
+2026-12-13 14:30:49.016 | info     |    BuildKernels | JIT cache stats: 88/88 hits (100.0%) [88 cached, 618 build-once dedup, 0 merged artifacts, 0 merged genfiles] (build_cache_telemetry.cpp:386)
+2026-12-13 14:30:49.016 | info     |    BuildKernels | JIT telemetry: 38 registered TelemetryTokens (build_cache_telemetry.cpp:599)
+2026-12-13 14:30:49.262 | info     |          Device | Closing user mode device drivers (tt_cluster.cpp:628)
+2026-12-13 14:30:49.262 | info     |             UMD | Closing devices in cluster (cluster.cpp:1599)
+2026-12-13 14:30:51.040 | info     |             UMD | Closing devices in cluster completed. (cluster.cpp:1609)
+2026-12-13 14:30:51.040 | info     |             UMD | Cluster destructor started. (cluster.cpp:1290)
+2026-12-13 14:30:51.040 | info     |             UMD | Cluster destructor completed. (cluster.cpp:1303)

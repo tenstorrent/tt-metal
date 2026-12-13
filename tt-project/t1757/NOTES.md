@@ -144,3 +144,38 @@ Then, when chain1757.rc is 0 (both jobs done):
 5. Verdict by RULE.txt; note `ROWS adapter:`; the note to sulphur only if v1.2 holds where v1.3 gains;
    `ttp obligation receipt o720`; result.json `message` is the chat answer.
 Times told to the chat at 05:32 PST: first rows 06:30 PST, all rows without D 06:55 PST.
+
+## State 06:37 PST 12-13 (end of run 6961; read this first, it replaces the 05:32 section's "next" list)
+
+Done in run 6961:
+- Ledger #9936 on yyz2-c21u08 (t1757 folder, v1.2 adapter file, v1.2 fold; expires 7 d). #9937 (spare public
+  download in t1757/hf-v12, the 06:27 PST order's second way) is closed: both copies verified (sha256
+  c3d4a2cf618efea71b9e21a4baaa12d412f1eb6c2b6f86efacaf0ebb6814b689), the chain uses the staged copy in
+  models/lightx2v-h3-turbo/, the spare was compared byte for byte and removed at 06:35 PST.
+- Cold send 1 (06:30 PST) FAILED rc 6 after 29 s: the driver's guard "T1205 no converted leaf for
+  'transformer_..._v1.2_..._c3d4a2cf618e_x1.0': this job converts and writes nothing large" (chain/cold-1.log). Cause:
+  the env file had no line T1588_BUILD=1 (drive1712.py line 519). Fix: env file
+  <lane>/t1757/tasks/served-3dba04a274bc-a29b7b89691c-build.env (the served file's two lines + T1588_BUILD=1), used
+  by the cold job only; chain1757.sh now sends at most 4 times a job and goes on to both arms once the fold's
+  cache_dict.json is there after a send that stopped on time (the cold job's spare clip is then left out).
+- Chain started again 06:35 PST as `chain1757c` (rc file tt-project/state/runs/6961/chain1757c.rc); cold send 2
+  running since 06:35:44 PST (537 s to its deadline; adapter line in chain/cold-2.log shows v1.2 and the sha256).
+- Reads are scripted: tt-project/t1757/rd1757.sh (on the lane at <lane>/t1757/rd/rd1757.sh, `first|all`; work dir
+  <lane>/t1757/rdw) and tt-project/t1757/after1757.sh, detached as `after1757` (rc file
+  tt-project/state/runs/6961/after1757.rc): it waits for chain1757c.rc = 0, runs `rd1757.sh all` under the CPU
+  lock into /home/smarton/fasth3/data/adapter-v12/rd-all.txt, then copies measures, rows, results.jsonl and encodes
+  to /home/smarton/fasth3/data/adapter-v12/ and stills and pairs to /home/smarton/fasth3/private/adapter-v12/.
+  Exit 0 done, 3 chain not 0, 4 reads did not end, 5 a copy failed.
+- Times told: RATE note at 06:37 PST: rows 07:35 PST, line D about 30 min after.
+
+Next (on the wake when after1757.rc exists):
+- after1757.rc 3: read tt-project/t1757/chain/chain.log and the last ab-K.log / cold-K.log (first error line, last
+  20 lines); a job that only ran out of sends (rc 7) is started again the same way (`ttp detach chain1757d ...
+  chain1757.sh <run 6934>/stage1757b.rc`, then after1757.sh on the new rc); checks first (occupancy, lock probe).
+- after1757.rc 0: steps 1 and 3-5 of the 05:32 list (step 2 is rd-all.txt). Look at pairs, difference videos and
+  stills at frames 24 and 120 before quoting a number. Notes `ROWS adapter first:` (seed 44 start picture) and
+  `ROWS adapter:`; line D by fasth3-score --list detached; verdict by RULE.txt; note to sulphur only if v1.2 holds
+  where v1.3 gains; `ttp obligation receipt o720`.
+- After the verdict: the 63 G v1.2 fold leaves about 2 G free on the lane's disk; remove it (ledger #9936's undo,
+  fold only) unless the verdict needs more clips, and say so.
+- Order o740 (user msg 5280, ErosMax voice jobs) does not touch this task.
