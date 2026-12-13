@@ -1,0 +1,7 @@
+# task 1783, job 4 (label sv4): the man scene of job 3, the man's voice, each arm a warm-up then seeds 44, 42, 43:
+# the arms that give the sound more small forwards, on the scene where the voice can be read (job 2 ran D2 and D3 on
+# the hedgehog scene, where no arm takes the voice).
+# card file: D2 3 small + 2 full, then D3 4 small + 2 full
+card ref2va card manfl-10-f3r2-2p-va-s44-w,manfl-10-f3r2-2p-va-s44,manfl-10-f3r2-2p-va-s42,manfl-10-f3r2-2p-va-s43,manfl-10-f4r2-2p-va-s44-w,manfl-10-f4r2-2p-va-s44,manfl-10-f4r2-2p-va-s42,manfl-10-f4r2-2p-va-s43
+# served file: A3 3 small + 2 full
+served ref2va v1t manfl-10-f3r2-2p-va-s44-w,manfl-10-f3r2-2p-va-s44,manfl-10-f3r2-2p-va-s42,manfl-10-f3r2-2p-va-s43
