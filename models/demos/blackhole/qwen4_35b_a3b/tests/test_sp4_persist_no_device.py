@@ -228,11 +228,27 @@ def test_finish_request_marks_the_steady_check_after_freeing():
     ops = ops_with(fake_io(), [])
     ops.steady = SimpleNamespace(mark=lambda what, key=None: marks.append((what, key)))
     ops.finish_request(SimpleNamespace(user=3), 5)
+    ops.request_sig = ((4864, 4977),)
     ops.finish_request(None, 7)
     assert marks == [
-        ("Sp4Ops.finish_request", (3, 5)),
-        ("Sp4Ops.finish_request", (None, 7)),
-    ]  # D-341: the key is (lane, n)
+        ("Sp4Ops.finish_request", (3, 5, ())),
+        ("Sp4Ops.finish_request", (None, 7, ((4864, 4977),))),
+    ]  # D-341: the key is (lane, n); D-646: plus the chunk geometry the request ran (a resume from another record position)
+
+
+def test_a_prompt_of_the_same_length_resumed_from_another_position_is_a_first_use_not_a_leak():
+    """tau run w2v4_tau1m_1212_2318Z: (lane 4, n 9773) first resumed at 9216, later (another prompt) at 9088: other chunk shapes = other programs = new kernel binaries (+4096 B per bank), flagged as a leak by the old key."""
+    seq = iter([(100, 1), (104, 1), (108, 1)])
+    ops = ops_with(fake_io(), [])
+    ops.steady = persist_guard.Steady(lambda: next(seq))
+    b = SimpleNamespace(user=4)
+    ops.request_sig = ((0, 4096), (4096, 8192), (9216, 9773))
+    ops.finish_request(b, 9773)
+    ops.request_sig = ((0, 4096), (4096, 8192), (9088, 9773))
+    ops.finish_request(b, 9773)  # +4 B per bank at a NEW geometry: a first use
+    assert persist_guard.LATE == [] and len(persist_guard.FIRST_USE) == 1
+    ops.finish_request(b, 9773)  # the same geometry again must not grow
+    assert len(persist_guard.LATE) == 1
 
 
 def test_steady_growth_at_the_first_use_of_a_lane_and_n_is_a_warning_a_repeat_that_grows_raises(

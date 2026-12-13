@@ -337,6 +337,7 @@ class Sp4Backend:
             ChunkState
         ] | None = None  # D-628: QWEN4_CHUNKED_PREFILL=1 and every view can pool (``pool_state``): the carries of every request are these
         self.timings: dict = {}
+        self._plan: list = []  # (start, end) of the chunks the request ran: the steady-state key (D-646)
         self._layers_seen = 0
 
     def _mark(self, what: str) -> None:
@@ -364,6 +365,7 @@ class Sp4Backend:
             if hasattr(v, "begin_request"):  # model-level per-request host state (the n-gram tail)
                 v.begin_request(binding) if tail is None else v.begin_request(binding, tail=tail)
         self._n = 0
+        self._plan = []
 
     def _pooled(self) -> bool:
         return os.environ.get("QWEN4_CHUNKED_PREFILL") == "1" and all(hasattr(v, "pool_state") for v in self.views)
@@ -382,6 +384,7 @@ class Sp4Backend:
             if hasattr(v, "begin_request"):
                 v.begin_request(binding) if tail is None else v.begin_request(binding, tail=tail)
         self._n = 0
+        self._plan = []
 
     def run_chunk(self, binding: Binding, inputs: ChunkInputs) -> None:
         plan = ShardPlan(inputs.chunk, self.devices)
@@ -400,6 +403,7 @@ class Sp4Backend:
             for v, st, pool in zip(self.views, self.states, self.pool):
                 v.park(st, pool)  # D-628: the chunk's new PLE carry goes back into the pooled tensor
         self._n = inputs.chunk.end
+        self._plan.append((inputs.chunk.start, inputs.chunk.end))
         t_enq = time.perf_counter() - t0
         if os.environ.get("QWEN4_PF_HOST_PROBE") == "1" and hasattr(self.views[0], "io"):
             # host-bound probe: t_enq = host time to issue the chunk (until the last op is enqueued), t_all = until the device is idle; wait = t_all - t_enq is device time the host was NOT hiding
@@ -428,6 +432,9 @@ class Sp4Backend:
         report["first_token"] = token
         for v in self.views:
             if hasattr(v, "finish_request"):  # model-level bookkeeping (decode position counter)
+                v.request_sig = tuple(
+                    getattr(self, "_plan", ())
+                )  # the chunk geometry the request ran: a prompt of the same length resumed from another record position builds other programs (new kernel binaries), not a leak
                 v.finish_request(binding, n_tokens)
         return int(token), report
 

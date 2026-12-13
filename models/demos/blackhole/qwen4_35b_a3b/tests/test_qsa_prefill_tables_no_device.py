@@ -225,7 +225,7 @@ def test_run_chunk_calls_end_chunk_of_the_views_that_have_it(monkeypatch):
     with_hook = SimpleNamespace(end_chunk=lambda ci: (hits.append(ci), order.append("end")), layers=[], layer_ids=[])
     be = sp4.Sp4Backend([with_hook], devices=4, resolve_mesh=object())
     be.states = ["st"]
-    ci = SimpleNamespace(chunk=SimpleNamespace(index=2, end=8192))
+    ci = SimpleNamespace(chunk=SimpleNamespace(index=2, start=4096, end=8192))
     be.run_chunk("b", ci)
     assert hits == [ci] and order == ["body", "drive", "end"] and be._n == 8192
     be2 = sp4.Sp4Backend([SimpleNamespace(layers=[], layer_ids=[])], devices=4, resolve_mesh=object())
