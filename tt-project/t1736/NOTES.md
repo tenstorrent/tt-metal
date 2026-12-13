@@ -229,3 +229,15 @@ VBench of sol6 and stock: chain pic1736sol2 (run 6806) on yyz2-c21u08, logs post
 - First+last seconds so far (job e, same box and tree): stock 14.93 / 14.63 / 15.06 s (seeds 42 / 43 / 44).
 - Not done yet: the still-camera pair (item 3), the tau 1.0 text table (arm sol6t10 rendered, rows job not run),
   Console columns, the README lines for D first+last, result.json.
+- 00:31 PST: job f got the lane lock. 00:33 PST: two more detached jobs of run 6841:
+  `alike1736` (alike1736.sh + alike1736.py; item 3: frames where stock's and the all-6 arm's text clips move alike,
+  camera speed by phase correlation, within 10 %: seed 42 43 frames, seed 44 47 frames, seed 43 only 4 (all-6 moves
+  17.2 against 8.4 px a frame: no cut); cuts and all-frame controls at crf 4 in post/alike/, VBench imaging_quality
+  logs post/vb/fl1736-<arm>-mos-s<seed>-alike-iq.log and -allfr-iq.log; marker ALIKE1736_VB) and
+  `fdvb1736` (fdvb1736.sh: raw scoring clips and VBench of D text now, D first+last after FD1736_TABLE_D_FL, all-6
+  first+last after FD1736_TABLE_S_FL; markers FDVB1736_D_TEXT, FDVB1736_D_FL, FDVB1736_S_FL in
+  state/runs/6841/fdvb1736.log; VBench logs post/vb/fl1736-<arm>[-ex4s-n243-f6-e]-s<seed>-fast.log / -ms.log).
+- First+last seconds, job e: all-6 11.11 / 10.80 / 11.21 s against stock 14.93 / 14.63 / 15.06 s (seeds 42 / 43 / 44).
+- Next: read post/after-rows-f.txt (D first+last seconds), the D first+last RULE table, `addendum1736.py sol5d1 D`
+  again once D's text VBench is in; send 'ROWS flash-sol first-dense first+last:' and 'ROWS flash-sol first-dense
+  text:'; then the all-6 first+last note, the alike reading, Console columns if DONE exists, README lines, result.json.
