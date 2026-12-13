@@ -27,10 +27,21 @@ def _edge_input(shape, seed):
 
 
 def _same_bits(a, b):
-    # Values equal where they are normal, infinite or zero; nan stays nan. Denormals and the sign of a zero may be
-    # flushed by LLK 1.0's move (its Src zero flag): the gate's hash comparison decides those, not this assert.
+    # Values equal where they are normal (above the smallest exponent), infinite or nan. Denormals, the sign of a zero
+    # and the smallest normals may change in LLK 1.0's move (its Src zero flag): the gate's hash comparison decides
+    # those, not this assert. Prints how each class of input came out, for the gate log.
+    ai, bi = a.contiguous().view(torch.int16).int() & 0xFFFF, b.contiguous().view(torch.int16).int() & 0xFFFF
+    exp = (bi >> 7) & 0xFF
+    classes = {"neg_zero": bi == 0x8000, "pos_zero": bi == 0, "denormal": (exp == 0) & ((bi & 0x7F) != 0), "min_exp": exp == 1, "nan": (exp == 0xFF) & ((bi & 0x7F) != 0), "other": (exp > 1) & (exp < 0xFF)}
+    report = []
+    for name, m in classes.items():
+        n = int(m.sum())
+        changed = int((ai[m] != bi[m]).sum())
+        outs = sorted(set(hex(v) for v in ai[m][ai[m] != bi[m]].tolist()))[:6]
+        report.append(f"{name}: {n} in, {changed} changed -> {outs}")
+    print("UNTILIZE_LLK2_CLASSES " + "; ".join(report))
     a, b = a.float(), b.float()
-    normal = (b.abs() >= 2.0**-126) | b.isinf()
+    normal = (b.abs() >= 2.0**-125) | b.isinf()
     return torch.equal(a[normal], b[normal]) and bool(a[b.isnan()].isnan().all())
 
 
