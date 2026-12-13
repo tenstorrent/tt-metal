@@ -45,6 +45,7 @@
 #include <cstdint>
 
 #include "hal/sync.h"
+#include "llk_lib/configured.h"
 #include "llk_lib/math_common.h"
 #include "llk_lib/platform/addr_mod.h"
 #include "llk_lib/platform/cfg.h"
@@ -103,6 +104,7 @@ inline __attribute__((always_inline)) void vec_configure()
 {
     static_assert(P.function != VecFunction::None, "vec: no function");
     static_assert(P.num_faces == 4, "vec: 32x32 tiles of four faces");
+    configured::forget(); // the function's init may program the MOP, a replay or address modifiers
 
     // No SFPU instruction of an earlier op may still read the config being changed.
     hal::sync::wait::stall<hal::sync::StallTarget::Config, hal::sync::StallCondition::SfpuIdle>();

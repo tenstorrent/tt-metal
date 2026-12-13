@@ -14,6 +14,10 @@
 // Named args: input_format, output_format, weight_format, bias_format (tt-metal DataFormat values). Defines:
 // LLK2_DEST_FP32 (must be 1: the op requires fp32_dest_acc_en), LLK2_MATH_FIDELITY.
 
+// Configured state between calls (spec draft A1): an op skips its configure when its thread still holds the
+// configuration of the op's plan (llk2 compute_api/configured.h).
+#define LLK2_KEEP_CONFIGURED 1
+
 #include <cstdint>
 
 #include "api/compute/common.h"

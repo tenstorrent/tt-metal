@@ -47,6 +47,7 @@
 #include "hal/mop.h"
 #include "hal/replay.h"
 #include "hal/sync.h"
+#include "llk_lib/configured.h"
 #include "llk_lib/platform/cfg.h"
 #include "llk_lib/platform/format.h"
 #include "llk_lib/platform/gpr_map.h"
@@ -241,6 +242,7 @@ inline void unpack_configure()
     static_assert(!A.swap_faces || A.num_faces == 4, "unpack: the face swap of a transpose needs 4 faces");
     static_assert(A.num_faces == 1 || A.num_faces == 2 || A.num_faces == 4, "unpack: 1, 2 or 4 faces");
     static_assert(A.face_r_dim == 16, "unpack: partial faces are not ported");
+    configured::forget();
 
     // No context may be in flight while the config changes (the MMIO stores below race the unpackers otherwise).
     while (hal::sync::semaphore::read<sem::unpack_sync>() > 0)
@@ -559,6 +561,36 @@ inline __attribute__((always_inline)) void unpack_walk(
     }
 }
 
+namespace unpack_detail
+{
+
+// Configured state (llk_lib/configured.h): one tag per plan. Every execute path restores what it changes (the
+// Dest stream's per-tile switch and back, the held walk's per-run base addresses), and the config context just
+// alternates on, so every plan with a stream is cacheable.
+template <unpack_params P>
+inline char configured_tag = 0;
+
+// The tag's key: the plan without what only execute reads (the run and step strides; the per-tile stride except
+// a held walk's streamed one, which configure loads into a GPR).
+constexpr unpack_params configured_key(unpack_params p)
+{
+    p.a.per_run = p.a.per_step = p.b.per_run = p.b.per_step = 0;
+    if (!held_walk(p))
+    {
+        p.a.per_tile = p.b.per_tile = 0;
+    }
+    return p;
+}
+
+// What a skipped configure still does: the address counters from zero (the config context goes on alternating).
+inline __attribute__((always_inline)) void configured_counters_reset()
+{
+    platform::issue<TT_OP_SETADCXY(0b011, 0, 0, 0, 0, 0b1011)>();
+    platform::issue<TT_OP_SETADCZW(0b011, 0, 0, 0, 0, 0b1111)>();
+}
+
+} // namespace unpack_detail
+
 // The entry: every tile of the walk. in0_byte, in1_byte: the Plan's in0's and in1's first tiles (L1 byte
 // addresses); each goes to the unpacker its stream writes through. Walks without a held stream: runs x tiles, per
 // the streams' per_tile and per_run. Held walks: steps x runs x tiles, per the streams' steps.
@@ -576,7 +608,10 @@ inline __attribute__((always_inline)) void unpack(const Counts& counts, const st
         {
             const std::uint32_t a_byte = in0_on_unpacker_b(Pl) ? in1_byte : in0_byte;
             const std::uint32_t b_byte = in0_on_unpacker_b(Pl) ? in0_byte : in1_byte;
-            unpack_configure<P>();
+            configured::configure_or_keep(
+                &unpack_detail::configured_tag<unpack_detail::configured_key(P)>,
+                [] __attribute__((always_inline)) { unpack_configure<P>(); },
+                [] __attribute__((always_inline)) { unpack_detail::configured_counters_reset(); });
             if constexpr (unpack_detail::held_walk(P))
             {
                 static_assert(Pl.walk.tiles_per_run <= unpack_detail::max_streamed_tiles, "unpack: at most 16 streamed tiles per run");

@@ -213,6 +213,10 @@ inline __attribute__((always_inline)) void copy_execute(const std::uint32_t row,
     }
 }
 
+// Configured state (llk_lib/configured.h): one tag per plan; execute leaves the configuration as configure set it.
+template <copy_params P>
+inline char copy_configured_tag = 0;
+
 // The entry: rows x cols tiles into Dest from row `row` on.
 template <Thread On, Plan Pl, class Counts>
 inline __attribute__((always_inline)) void copy(const Counts& counts, const std::uint32_t row)
@@ -220,7 +224,10 @@ inline __attribute__((always_inline)) void copy(const Counts& counts, const std:
     if constexpr (runs_on<On>)
     {
         constexpr copy_params P = copy_params_from(Pl);
-        copy_configure<P>();
+        configured::configure_or_keep(
+            &copy_configured_tag<P>,
+            [] __attribute__((always_inline)) { copy_configure<P>(); },
+            [] __attribute__((always_inline)) { math_configured_counters_reset(); });
         copy_execute<P>(row, (row / dest_section_rows) * dest_section_rows, value(counts.rows) * value(counts.cols));
     }
 }

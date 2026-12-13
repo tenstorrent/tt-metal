@@ -10,6 +10,7 @@
 #include <cstdint>
 
 #include "hal/sync.h"
+#include "llk_lib/configured.h"
 #include "llk_lib/platform/addr_mod.h"
 #include "llk_lib/platform/cfg.h"
 #include "llk_lib/platform/issue.h"
@@ -20,6 +21,8 @@ namespace llk::llk_lib
 template <bool DestFp32, bool IntMath = false>
 inline __attribute__((always_inline)) void math_configure_common()
 {
+    configured::forget(); // every FPU op's configure starts here
+
     // No math or SFPU instruction may still read the config being changed.
     hal::sync::wait::stall<hal::sync::StallTarget::Config, hal::sync::StallCondition::MathIdle | hal::sync::StallCondition::SfpuIdle>();
 
@@ -32,6 +35,13 @@ inline __attribute__((always_inline)) void math_configure_common()
     platform::rmw<LLK2_FIELD(ALU_ACC_CTRL_SFPU_Fp32_enabled)>(DestFp32 ? 1 : 0);
     // Src formats are inferred from the unpacker's: no override.
     platform::rmw<platform::state_field<ALU_FORMAT_SPEC_REG_SrcA_val_ADDR32, 0, 0x3ff>>(0);
+}
+
+// What a skipped FPU configure still does (configured state, llk_lib/configured.h): the Src/Dest counters and the
+// fidelity phase from zero, as every FPU configure ends.
+inline __attribute__((always_inline)) void math_configured_counters_reset()
+{
+    platform::issue<TT_OP_SETRWC(ckernel::p_setrwc::CLR_NONE, 0, 0, 0, 0, ckernel::p_setrwc::SET_ABD_F)>();
 }
 
 // The Src zero flag: 1 keeps Src zeros as they are (data movement), 0 substitutes them (compute).

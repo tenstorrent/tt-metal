@@ -23,6 +23,7 @@
 #include "hal/mop.h"
 #include "hal/replay.h"
 #include "hal/sync.h"
+#include "llk_lib/configured.h"
 #include "llk_lib/platform/addr_mod.h"
 #include "llk_lib/platform/cfg.h"
 #include "llk_lib/platform/format.h"
@@ -260,6 +261,7 @@ inline void pack_configure()
     using namespace pack_detail;
     static_assert(P.face_r_dim == 16, "pack: partial faces are not ported");
     static_assert(P.num_faces == 1 || P.num_faces == 2 || P.num_faces == 4, "pack: 1, 2 or 4 faces");
+    configured::forget();
 
     // Nothing of an earlier pack may still read the config being changed.
     hal::sync::wait::stall<hal::sync::StallTarget::Pack, hal::sync::StallCondition::PackerIdle>();
@@ -424,6 +426,38 @@ inline __attribute__((always_inline)) void pack_execute(
     }
 }
 
+namespace pack_detail
+{
+
+// Configured state (llk_lib/configured.h): one tag per plan. A Tiled plan whose execute leaves the packer as
+// configure set it: sum_tiles switches L1 accumulation on mid-block, so only with a Runtime switch (set by every
+// execute) is it cacheable. Tilize results (DestRowPairs, DestStrided) always configure.
+template <pack_params P>
+inline char configured_tag = 0;
+
+// The tag's key: the plan without what only execute reads (the destination row step, the source tile stride), so
+// plans that configure the packer alike share a tag.
+constexpr pack_params configured_key(pack_params p)
+{
+    p.dst_row_step  = 0;
+    p.src_tile_rows = 0;
+    return p;
+}
+
+constexpr bool keeps_configuration(const pack_params& p)
+{
+    return p.src_layout == Layout::Tiled && !(p.sum_tiles && p.l1_acc != Toggle::Runtime);
+}
+
+// What a skipped configure still does: the counters from zero, as pack_configure ends.
+inline __attribute__((always_inline)) void configured_counters_reset()
+{
+    platform::issue<TT_OP_SETADCXY(0b100, 0, 0, 0, 0, 0b1011)>();
+    platform::issue<TT_OP_SETADCZW(0b100, 0, 0, 0, 0, 0b1111)>();
+}
+
+} // namespace pack_detail
+
 // The entry: src_row is the Dest tensor's first row, dst_byte the L1 tensor's address.
 template <Thread On, Plan Pl, class Counts>
 inline __attribute__((always_inline)) void pack(const Counts& counts, const std::uint32_t src_row, const std::uint32_t dst_byte, const bool l1_acc = false)
@@ -431,7 +465,17 @@ inline __attribute__((always_inline)) void pack(const Counts& counts, const std:
     if constexpr (runs_on<On>)
     {
         constexpr pack_params P = pack_params_from(Pl);
-        pack_configure<P>();
+        if constexpr (pack_detail::keeps_configuration(P))
+        {
+            configured::configure_or_keep(
+                &pack_detail::configured_tag<pack_detail::configured_key(P)>,
+                [] __attribute__((always_inline)) { pack_configure<P>(); },
+                [] __attribute__((always_inline)) { pack_detail::configured_counters_reset(); });
+        }
+        else
+        {
+            pack_configure<P>();
+        }
         pack_execute<P>(src_row, dst_byte, counts.rows, counts.cols, l1_acc);
     }
 }

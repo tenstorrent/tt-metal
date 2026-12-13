@@ -42,6 +42,7 @@
 
 #include "hal/replay.h"
 #include "hal/sync.h"
+#include "llk_lib/configured.h"
 #include "llk_lib/math_common.h"
 #include "llk_lib/platform/addr_mod.h"
 #include "llk_lib/platform/cfg.h"
@@ -287,6 +288,7 @@ inline __attribute__((always_inline)) void vec_binary_configure()
     static_assert(P.op != BinaryOp::None, "vec_binary: no operation");
     static_assert(P.num_faces == 4, "vec_binary: 32x32 tiles of four faces");
     static_assert(P.bcast == Broadcast::None || (P.bcast == Broadcast::Col && P.dest_fp32), "vec_binary: None, or Col with a 32-bit Dest");
+    configured::forget(); // the Col form records a replay; SFPI code may use replay slot 0 (stock compiler)
 
     // No SFPU instruction of an earlier op may still read the config being changed.
     hal::sync::wait::stall<hal::sync::StallTarget::Config, hal::sync::StallCondition::SfpuIdle>();

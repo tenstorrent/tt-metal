@@ -178,6 +178,18 @@ inline __attribute__((always_inline)) void matmul_execute(const std::uint32_t ro
     }
 }
 
+// Configured state (llk_lib/configured.h): one tag per plan; execute leaves the configuration (address modifiers,
+// the tile replay, the MOP) as configure set it.
+template <matmul_params P>
+inline char matmul_configured_tag = 0;
+
+// The tag's key: the plan without the output tile row length (execute's Dest walk only).
+constexpr matmul_params matmul_configured_key(matmul_params p)
+{
+    p.tile_cols = 1;
+    return p;
+}
+
 // The entry: the Plan's walk into the Dest tensor at `row`.
 template <Thread On, Plan Pl, class Counts>
 inline __attribute__((always_inline)) void matmul(const Counts& counts, const std::uint32_t row)
@@ -187,7 +199,10 @@ inline __attribute__((always_inline)) void matmul(const Counts& counts, const st
     if constexpr (runs_on<On>)
     {
         static_assert(Pl.walk.held == Where::SrcA || Pl.walk.held == Where::SrcB, "matmul: a held walk");
-        matmul_configure<P>();
+        configured::configure_or_keep(
+            &matmul_configured_tag<matmul_configured_key(P)>,
+            [] __attribute__((always_inline)) { matmul_configure<P>(); },
+            [] __attribute__((always_inline)) { math_configured_counters_reset(); });
         matmul_execute<P>(
             row,
             walk_count<Pl.walk.steps_of, Pl.walk.steps>(counts),

@@ -193,6 +193,10 @@ inline __attribute__((always_inline)) void eltwise_binary_execute(const std::uin
     }
 }
 
+// Configured state (llk_lib/configured.h): one tag per plan; execute leaves the configuration as configure set it.
+template <eltwise_binary_params P>
+inline char eltwise_binary_configured_tag = 0;
+
 // The entry: rows x cols tiles into Dest from row `row` on, row-major (the unpack walk's order).
 template <Thread On, Plan Pl, class Counts>
 inline __attribute__((always_inline)) void eltwise_binary(const Counts& counts, const std::uint32_t row)
@@ -200,7 +204,10 @@ inline __attribute__((always_inline)) void eltwise_binary(const Counts& counts, 
     if constexpr (runs_on<On>)
     {
         constexpr eltwise_binary_params P = eltwise_binary_params_from(Pl);
-        eltwise_binary_configure<P>();
+        configured::configure_or_keep(
+            &eltwise_binary_configured_tag<P>,
+            [] __attribute__((always_inline)) { eltwise_binary_configure<P>(); },
+            [] __attribute__((always_inline)) { math_configured_counters_reset(); });
         eltwise_binary_execute<P>(row, value(counts.rows) * value(counts.cols));
     }
 }
