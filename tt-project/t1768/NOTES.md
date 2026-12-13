@@ -76,3 +76,33 @@ Against the first picture at frame 24: ours -6.49, authors -6.35. Pointer: the m
 
 Exact next step: pick the box (lock probes), adapt job1768.sh's paths to that box's lane folder, write send1768.sh
 (from the box's own sender pattern), build in/prompt_h3.txt, send job 1 detached with `ttp detach`, hand off waiting.
+
+## State at 09:46 PST 12-13 (5th compaction; box is yyz2-d30u08)
+
+- Self-test of the driver's reader: `SELFTEST ok` (rc 0) against task 1659's rows (frames 0/24/120/242 = 125.49, 122.05,
+  120.54, 124.49). The reader is the one of record.
+- Coordinator update 09:36 PST: no job to yyz2-d35u02 (Quad's soak until about 14:55 PST). Box chosen: yyz2-d30u08
+  (/mnt/raid/smarton/fasth3-d30u08): both HyperFlow reference leaves are warm there (the fsdp one the served key picks),
+  20T free, load 2.5. yyz2-c21u08 has no such leaf, 79 G free, load 32. d30u08's lock: Quad task 15829 holds it since
+  09:18 PST, 3 FastH3 chains wait (1770, 1773, 1771). A job there is a direct run under `ttp lock yyz2-d30u08`.
+- Tree and build: the tip is cbe00d7cae34. On the box: tree-3dba04a274bc and build-a29b7b89691c. 3dba04a274bc..tip is
+  2 commits, Python only. The tip's own build key (7521c0d87053) differs from a29b7b89691c in one C++ file,
+  tt_metal/impl/dispatch/kernels/cq_dispatch_subordinate.cpp (15 lines, the profiler's terminate at mesh close; no
+  arithmetic). Plan: stage the tip's Python tree with --link-dest against tree-3dba04a274bc, run on build-a29b7b89691c,
+  and say so in the rows.
+- Authors' code (read by a subagent, files cited): diffusers 0.40.0 modular MiniMax-H3 pipeline takes `references=`
+  (before_encoder.py:165,227; modular_blocks_minimax_h3.py:107-109,768; references.py:82; encoders.py:652-660;
+  before_denoise.py:560,575; runs on transformer_ref, modular_pipeline.py:153-158). HyperFlow (github.com/Video-Rebirth/
+  hyperflow at 1dd2f342aba5, /home/smarton/fasth3/data/t1124/src-gh-hyperflow/repo) is published for ref2va: README.md:19,
+  97, 218-220, examples/generate_ref2va.py. Task 1659's CPU reference was anchored first+last (ref1659.py:61,66-67);
+  a sheet-only one needs `--anchored 0 --our-noise 0` and line 221 `pictures = [load_image(a.first)]`; its cost was
+  about 21.5 h on 24 threads for 243 frames, 167.7 GB peak.
+- tt-metal main (695a783b6add) has packing_ref2va.py and hyperflow_minimax_h3.py: in code it can run this job; no main
+  tree is staged on d30u08, so no main job.
+- Task 1769 has no `ROWS luma stages:` note (its NOTES.md:14 "Not done yet").
+- Next step, exactly: (1) `ttp note "BOX: hf ref2v yyz2-d30u08 (...)"`; (2) job1768.sh: T=/mnt/raid/smarton/
+  fasth3-d30u08, hostname bh-glx-803-d30u08, B=$T/build-a29b7b89691c; FIRST_CLIP_S 200 in drive1768.py; (3) build
+  /home/smarton/fasth3/data/hf-ref2v-dark/in/prompt_h3.txt (h3_prompt recipe) and copy sheet.jpg; (4) write
+  send1768.sh (chain: occupancy check, `ttp lock --timeout 600 yyz2-d30u08`, stage inside the lock, job detached on the
+  box, pull without frames.yuv, box-hours); ledger entry; killscan; commit; (5) `ttp detach hf1768 --idle-ok ...`;
+  hand off waiting with the records finding in the message.
