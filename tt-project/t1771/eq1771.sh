@@ -1,5 +1,5 @@
 #!/bin/bash
-# eq1771.sh    FastH3 task 1771: line A of the 9 arm clips at equal encode (tt-project/t1712/RULE.txt line 62 and
+# eq1771.sh    FastH3 task 1771: line A of the 3 clips of 3 small + 2 full at equal encode (tt-project/t1712/RULE.txt line 62 and
 # tt-project/t1745/RULE-add-console-1213.txt: flicker is read against TT Console LightX2V on equal encodes).
 # Each arm clip's rule encode (measures/<label>/frames/enc/<clip>.mp4, the file its rows are read on) is re-encoded video
 # only to the video bit rate ffprobe reads on Console's clip of the same job kind and seed: x264 veryfast, two-pass
@@ -15,9 +15,9 @@ P=/home/smarton/fasth3/tt-metal/tt-project; D=/home/smarton/fasth3/data/stream-3
 F=$D/fin; EQ=$D/eq; O=$EQ/m; mkdir -p $O $EQ/tmp
 PY=/home/smarton/fasth3/tt-metal/python_env/bin/python; CPU=$P/harness/bin/fasth3-cpu
 PIC=/home/smarton/fasth3/data/t1431/frames/ex4-first.png
-ARM="em-ex4fl-10-f4r2-2p em-ex4s-10-f8r3-2p-xrd02 mys-ex4s-10-f8r3-2p"; SEEDS="42 43 44"
+ARM="em-ex4fl-10-f3r2-2p"; SEEDS="42 43 44"
 say() { echo "[eq1771] $(TZ=America/Los_Angeles date '+%F %H:%M:%S PST') $*" | tee -a $EQ/eq.log; }
-label_of() { case $1 in em-ex4fl-*) echo em-b1771 ;; em-ex4s-*) echo em-a1771 ;; mys-*) echo mys1771 ;; esac; }
+label_of() { case $1 in em-ex4fl-*) echo em-b1771 ;; esac; }
 kind_of() { case $1 in em-ex4fl-*) echo e ;; *) echo a ;; esac; }
 cbr() { local tok=ttc-lx-ex4s-$1; ffprobe -v error -select_streams v:0 -show_entries stream=bit_rate -of csv=p=0 $C/clips/$tok-s$2/$tok-s$2.mp4 2> /dev/null; }
 run() { local out=$1; shift; [ -s "$out" ] && return 0; if "$@" >> $EQ/run.out 2>&1; then mv "$out.tmp" "$out"; else say "FAILED $out"; rm -f "$out.tmp"; return 1; fi; }
@@ -55,17 +55,12 @@ for c in $ARM; do for s in $SEEDS; do
   fi
 done; done
 
-# EQ.md: per clip the equal-encode figures, the as-served twin's (task 1745's files) and Console's as delivered
-$PY -I - $EQ $C/eq35/m $P/t1745/eq1745.json > $EQ/EQ.md.tmp 2>> $EQ/run.out << 'EOF'
-import json, re, sys
-eq, m35, cj = sys.argv[1:4]
-def first(p):
-    try:
-        for l in open(p):
-            m = re.search(r"static text ([\d.]+) leaves ([\d.]+)", l)
-            if m: return float(m.group(1)), float(m.group(2))
-    except OSError: pass
-    return None, None
+# EQ.md: per seed the equal-encode figures of the three arms and Console's as delivered. As served: task 1745's files
+# (same clips by bytes). 4 small + 2 full: task 1741's files (EQ42, default its eq/m: valid while this job's 4 + 2 clips
+# equal task 1741's by frame hash; else EQ42 names another folder). Console: tt-project/t1745/eq1745.json, row emfl.
+$PY -I - $EQ $C/eq35/m $P/t1745/eq1745.json ${EQ42:-/home/smarton/fasth3/data/t1741/eq/m} > $EQ/EQ.md.tmp 2>> $EQ/run.out << 'EOF'
+import json, sys
+eq, m35, cj, m42 = sys.argv[1:5]
 def meth(p):
     try: j = json.load(open(p)); return j[0]["static_text"], j[0]["static_leaves"]
     except Exception: return None, None
@@ -76,27 +71,33 @@ def pulse(p, name):
             if r.get("name") == name: return abs(r["still"]["amp"])
     except Exception: pass
     return None
-def fig(d, n, kind):
-    """(text, leaves, pulse) at equal encode: kind a first.py, kind e method.py + pulse1432.py (task 1745's choice per kind)"""
-    if kind == "a": return first(f"{d}/{n}-eq-first.txt") + (None,)
+def fig(d, n):
     return meth(f"{d}/{n}-eq-method.json") + (pulse(f"{d}/{n}-eq-pulse.jsonl", n),)
 x = lambda v: "-" if v is None else f"{v:.3f}"
-pairs = [("em-ex4fl-10-f4-eu", "em-ex4fl-10-f4r2-2p", "e", "ErosMax first+last: one pass 4 | 4 small + 2 full"),
-         ("em-ex4s-10-f8r3-2p", "em-ex4s-10-f8r3-2p-xrd02", "a", "ErosMax start picture: two passes as served | plus REFINE_DENOISE=0.2"),
-         ("mys-ex4s-10-f8-eu", "mys-ex4s-10-f8r3-2p", "a", "Mystic start picture: one pass 8 Euler | two passes 8+3")]
-print("# Task 1771: line A at equal encode (our clip at the video bit rate of Console's clip of the same job kind and seed)\n")
-print("As served: task 1745's files (console-lines/eq35/m). Arm: eq1771.sh. Kind a (start picture): first.py static text and")
-print("leaves; kind e (first+last): method.py static_text, static_leaves and pulse1432.py still amp. Console's own figures: tt-project/t1745/eq1745.md.\n")
-for a, b, k, title in pairs:
-    print(f"## {title}\n\n| seed | as served text | arm text | as served leaves | arm leaves | as served pulse | arm pulse |\n|---|---|---|---|---|---|---|")
-    acc = [[], [], [], [], [], []]
-    for s in (42, 43, 44):
-        fa, fb = fig(m35, f"{a}-s{s}", k), fig(f"{eq}/m", f"{b}-s{s}", k)
-        row = [fa[0], fb[0], fa[1], fb[1], fa[2], fb[2]]
-        for i, v in enumerate(row):
-            if v is not None: acc[i].append(v)
-        print(f"| {s} | " + " | ".join(x(v) for v in row) + " |")
-    print("| mean | " + " | ".join(x(sum(v) / len(v)) if len(v) == 3 else "-" for v in acc) + " |\n")
+con = json.load(open(cj))["emfl"]["lines"]
+cseed = {44: 0, 42: 1, 43: 2}   # eq1745.json lists seeds 44, 42, 43
+ck = lambda key, s: con[key]["Console delivered"][cseed[s]]
+arms = [("one pass 4 as served", m35, "em-ex4fl-10-f4-eu"), ("4 small + 2 full", m42, "em-ex4fl-10-f4r2-2p"), ("3 small + 2 full", f"{eq}/m", "em-ex4fl-10-f3r2-2p")]
+print("# Task 1771: ErosMax first+last stream clip, flicker and pulse at equal encode\n")
+print("Our clip re-encoded to the video bit rate of TT Console's LightX2V clip of the same job kind and seed (message id 5185's rule,")
+print("tt-project/t1745/RULE-add-console-1213.txt); Console as delivered. method.py static_text and static_leaves, pulse1432.py still amp.")
+print("The model card's own recipe is two passes of 8 small + 3 full forwards; these arms are the stream cuts of it.\n")
+print("| seed | arm | text flicker | leaves flicker | pulse |\n|---|---|---|---|---|")
+acc = {}
+for s in (44, 42, 43):
+    for name, d, c in arms:
+        r = fig(d, f"{c}-s{s}"); acc.setdefault(name, []).append(r)
+        print(f"| {s} | {name} | {x(r[0])} | {x(r[1])} | {x(r[2])} |")
+    r = (ck("flick text", s), ck("flick leaves", s), abs(ck("pulse still", s))); acc.setdefault("TT Console LightX2V as delivered", []).append(r)
+    print(f"| {s} | TT Console LightX2V as delivered | {x(r[0])} | {x(r[1])} | {x(r[2])} |")
+print()
+print("| mean of the seeds | text flicker | leaves flicker | pulse |\n|---|---|---|---|")
+for name, rows in acc.items():
+    cols = []
+    for i in range(3):
+        v = [r[i] for r in rows if r[i] is not None]
+        cols.append(x(sum(v) / len(v)) if len(v) == 3 else "-")
+    print(f"| {name} | " + " | ".join(cols) + " |")
 EOF
 [ -s $EQ/EQ.md.tmp ] && mv $EQ/EQ.md.tmp $EQ/EQ.md || { say "EQ.md was not written"; bad=1; }
 say "EQ_END rc=$bad"

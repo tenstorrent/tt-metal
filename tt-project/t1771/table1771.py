@@ -370,6 +370,8 @@ def cmd_table(a):
         "- As served: `%s`. Arm: `%s`. Seeds %s. Job %s, tree %s, build %s." % (
             as_mode, arm_mode, ", ".join(map(str, seeds)), r0.get("job", "-"), (r0.get("tree") or r0.get("overlay_commit") or "-")[:12], r0.get("build", "-")),
         "- Measured file: %s." % what,
+        "- Model card: the 10Eros-Max card's own recipe is two passes of 8 small + 3 full forwards. The arms here are stream "
+        "cuts of it: 3 small + 2 full (`f3r2-2p`) and 4 small + 2 full (`f4r2-2p`), against one pass of 4 as served (`f4-eu`).",
         "- Lines: tt-project/t1712/RULE.txt, read by task 1712's scripts as they are (ruleA1712.sh with first.py, dark.py and "
         "lastA1712.py; lines1712.py; tmp/b3.py; tt-project/t990/bgstab.py; stillsA1712.py). Hold or miss of A, B1 and B2 is "
         "lines1712.py's word; B1 offsets are printed with two decimals by tmp/lines2dp.py.",
