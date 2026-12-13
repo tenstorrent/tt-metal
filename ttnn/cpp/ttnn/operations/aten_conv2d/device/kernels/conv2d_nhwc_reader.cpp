@@ -165,12 +165,12 @@ static_assert(
     "tile-direct: pointwise TILE input with the row-pitch output map");
 
 constexpr uint32_t num_main_k_blocks = num_tap_groups * chunks_per_tap;
-// Refinement 7 fallback plans (sparse window rows, channel-chunked windows) run on the NCHW entry's one-band
-// untilize_into_window path only (the window fill walk all three kernels share).
+// Refinement 7 fallback plans (sparse window rows, channel-chunked windows) run on the one-band
+// untilize_into_window path only (the window fill walk all three kernels share; either entry).
 static_assert(
     !(conv2d_nhwc::c_win_sparse || conv2d_nhwc::c_chunk_major) ||
-        (conv2d_nhwc::c_nchw && get_named_compile_time_arg_val("untilize_into_window") != 0 && num_bands == 1),
-    "sparse / chunked windows: NCHW untilize_into_window path");
+        (get_named_compile_time_arg_val("untilize_into_window") != 0 && num_bands == 1),
+    "sparse / chunked windows: the untilize_into_window path");
 static_assert(!conv2d_nhwc::c_chunk_major || conv2d_nhwc::c_win_slot == k_block_chunk_tiles * 32, "chunk slot");
 static_assert(!is_window || num_dram_banks_host == NUM_DRAM_BANKS, "host/device DRAM bank count mismatch");
 static_assert(!is_window || window_staging_px % NUM_DRAM_BANKS == 0, "staging segment must be whole bank runs");

@@ -937,11 +937,21 @@ def _cb_layout(g, regime, bh, bw, block_n, block_k, has_bias, fm, num_banks, wei
         CB_OUTPUT_ROWS: (t_out, OUTPUT_ROWS_DEPTH * out_group * block_n),
     }
     if regime == "window":
-        rows, cols = _cache_extent(g, bh, bw)
+        rows, cols = _cache_extent(g, bh, bw, fm.win_sparse)
         layout[CB_WINDOW_CACHE] = (slot, WINDOW_CACHE_DEPTH * rows * cols)
         if fm.in_tiled:
             layout[CB_INPUT_TILES] = (fm.t_in, _fill_tiles_ring(fm, rows, cols) * fm.in_ct_block)
             layout[CB_INPUT_ROWS] = (t_act, _fill_rows_ring(fm) * fm.in_ct_block)
+            if (fm.win_sparse or fm.win_chunk) and g.tap_stride % 32 == 0:
+                # Refinement 7 fallback plans on the NHWC entry: the layout _tfw_window_cbs gives the program (no
+                # cb_im2col_rows; untilize_into_window: a window of rows x (cols + UIW_ORIGIN) + UIW_ORIGIN slots and
+                # a one-page cb_input_rows), so that the solve's L1 check is the program's (other plans keep theirs)
+                uiw = g.num_bands == 1 and fm.in_ct_block * 32 == _win_slot(g, fm)
+                pitch, origin = (cols + UIW_ORIGIN, UIW_ORIGIN) if uiw else (cols, 0)
+                layout.pop(CB_IM2COL_ROWS, None)
+                layout[CB_WINDOW_CACHE] = ((rows * pitch + origin) * slot, 1)
+                if uiw:
+                    layout[CB_INPUT_ROWS] = (t_act, 1)
         elif not g.sharded:  # sharded: slots are filled straight from the L1 shards, no DRAM staging
             layout[CB_WINDOW_STAGING] = (_in_page_bytes(g), WINDOW_STAGING_DEPTH * _staging_px(g, num_banks))
     return layout
@@ -1335,7 +1345,9 @@ def _win_fallback_forced():
 
 
 def _win_fallback_applies(g, fm):
-    return bool(g.nchw and g.tiled and g.num_bands == 1 and not fm.sfpu)
+    # a one-band TILE-input window on either entry (the NHWC entry's DRAM-interleaved input fills it through the same
+    # untilize_into_window walk as the NCHW entry's NHWC scratch)
+    return bool(g.tiled and (g.nchw or not g.sharded) and g.num_bands == 1 and not fm.sfpu)
 
 
 def _solve_dilated_fallback(g, num_cores, budget, has_bias, fm, fidelity_phases, num_banks, grid_x, forced=None):
@@ -1352,16 +1364,21 @@ def _solve_dilated_fallback(g, num_cores, budget, has_bias, fm, fidelity_phases,
         return p
 
     sparse_only, forced_chunk = forced if forced is not None else (False, 0)
+    best = None
     if WIN_SPARSE_FALLBACK and (forced is None or sparse_only):
         plan = solve(replace(fm, win_sparse=True))
-        if plan is not None or sparse_only:
+        # The NCHW entry takes the whole-channel sparse window where one fits; the NHWC entry weighs it against the
+        # channel-chunked windows below (a whole-channel window of a wide input fits only small blocks that every
+        # n-block refills: 2048 -> 256 d6 at 32x64, 640 us against 238 chunked)
+        if plan is not None and not g.nchw and not sparse_only:
+            best = plan
+        elif plan is not None or sparse_only:
             return plan
     if not WIN_CHUNK_FALLBACK:
-        return None
+        return best
     chunks = [c for c in range(g.tap_tiles - 1, 0, -1) if g.tap_tiles % c == 0]
     if forced_chunk:
         chunks = [c for c in chunks if c == forced_chunk]
-    best = None
     for c in chunks:
         p = solve(replace(fm, win_sparse=bool(WIN_SPARSE_FALLBACK), win_chunk=c, in_ct_block=c))
         if p is not None and (best is None or p.cost < best.cost):

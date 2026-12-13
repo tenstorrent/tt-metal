@@ -371,7 +371,7 @@ Layout cb_layout(
             layout[cbid::OUTPUT_ROWS] = {fm.t_out, OUTPUT_ROWS_DEPTH * out_group * block_n};
             return layout;
         }
-        const auto [rows, cols] = cache_extent(g, bh, bw, false);
+        const auto [rows, cols] = cache_extent(g, bh, bw, fm.win_sparse);
         layout[cbid::FILL_CONSTANTS] = {slot + (has_bias * chunk * fm.t_act), 1};  // zero row + bias ones-panel
         layout[cbid::IM2COL_ROWS] = {fm.t_act, IM2COL_ROWS_DEPTH * bm * bk};
         layout[cbid::IM2COL_TILES] = {fm.t_act, bm * bk};
@@ -381,6 +381,19 @@ Layout cb_layout(
         layout[cbid::WINDOW_CACHE] = {slot, WINDOW_CACHE_DEPTH * rows * cols};
         layout[cbid::INPUT_TILES] = {fm.t_in, fill_tiles_ring(fm, rows, cols) * fm.in_ct_block};
         layout[cbid::INPUT_ROWS] = {fm.t_act, fill_rows_ring(fm) * fm.in_ct_block};
+        if ((fm.win_sparse || fm.win_chunk != 0) && tfw_applies(g, regime)) {
+            // Refinement 7 fallback plans on the NHWC entry: the layout tfw_window_cbs gives the program (no
+            // IM2COL_ROWS; untilize_into_window: a window of rows x (cols + UIW_ORIGIN) + UIW_ORIGIN slots and one
+            // INPUT_ROWS page), so that the solve's L1 check is the program's (other plans keep their estimate)
+            const bool uiw = g.num_bands == 1 && fm.in_ct_block * TILE == win_slot(g, fm);
+            const uint32_t pitch = uiw ? cols + UIW_ORIGIN : cols;
+            const uint32_t origin = uiw ? UIW_ORIGIN : 0;
+            layout.erase(cbid::IM2COL_ROWS);
+            layout[cbid::WINDOW_CACHE] = {((rows * pitch) + origin) * slot, 1};
+            if (uiw) {
+                layout[cbid::INPUT_ROWS] = {fm.t_act, 1};
+            }
+        }
         return layout;
     }
     const auto [rows, cols] = cache_extent(g, bh, bw, fm.win_sparse);
@@ -786,7 +799,9 @@ using Forced = std::optional<std::pair<bool, uint32_t>>;
 
 std::optional<Pl> solve_dilated_fallback(const SolveCtx& c, const Fmt& fm, uint32_t grid_x, const Forced& forced) {
     const ConvGeometry& g = c.g;
-    if (!(g.nchw && g.num_bands == 1 && !fm.sfpu)) {  // _win_fallback_applies: the NCHW entry's one-band window
+    // _win_fallback_applies: a one-band window (either entry: the NHWC entry's TILE input fills the window through
+    // the same untilize_into_window walk as the NCHW entry's NHWC scratch)
+    if (!(g.num_bands == 1 && !fm.sfpu)) {
         return std::nullopt;
     }
     auto solve = [&](Fmt f) {
@@ -799,15 +814,20 @@ std::optional<Pl> solve_dilated_fallback(const SolveCtx& c, const Fmt& fm, uint3
     };
     const bool sparse_only = forced.has_value() && forced->first;
     const uint32_t forced_chunk = forced.has_value() ? forced->second : 0;
+    std::optional<Pl> best;
     if (!forced.has_value() || sparse_only) {
         Fmt f = fm;
         f.win_sparse = true;
         auto plan = solve(f);
-        if (plan.has_value() || sparse_only) {
+        // The NCHW entry takes the whole-channel sparse window where one fits; the NHWC entry weighs it against the
+        // channel-chunked windows below (a whole-channel window of a wide input fits only small blocks that every
+        // n-block refills: 2048 -> 256 d6 at 32x64, 640 us against 238 chunked)
+        if (plan.has_value() && !g.nchw && !sparse_only) {
+            best = plan;
+        } else if (plan.has_value() || sparse_only) {
             return plan;
         }
     }
-    std::optional<Pl> best;
     for (uint32_t ch = g.tap_tiles - 1; ch >= 1; --ch) {
         if (g.tap_tiles % ch != 0 || (forced_chunk != 0 && ch != forced_chunk)) {
             continue;
