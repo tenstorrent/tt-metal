@@ -304,6 +304,10 @@ ProgramDescriptor AtenMmProgramFactory::create_descriptor(
         a_stream_channels.clear();  // the 1D A ring runs on the pipelined window stream only
     }
     const bool a_ring_1d = !is_2d && !a_stream_channels.empty();
+    // Bank-strided B columns ride the 1D A ring (the plan's blocking counts them; without the ring the work split would
+    // not match the contiguous n-blocks the other paths read).
+    TT_FATAL(plan.b_stride_banks == 0 || a_ring_1d, "aten_mm: bank-strided B columns without the 1D A ring");
+    const uint32_t b_stride_banks = plan.b_stride_banks;
     // B NoC balance period: block-float B's small pages split evenly over the NoCs (planner.hpp).
     const uint32_t b_noc1_period =
         is_block_float(t.b.dtype()) ? planner::B_NOC1_PERIOD_BLOCK_FLOAT : planner::B_NOC1_PERIOD;
@@ -406,6 +410,7 @@ ProgramDescriptor AtenMmProgramFactory::create_descriptor(
         tail[reader_tail_ct::A_TRIM_ROWS] = a_trim ? planner::a_trim_rows(in) : 0u;
         tail[reader_tail_ct::A_TRIM_ZERO_TILES] = a_trim ? a_chunk_tiles : 0u;
         tail[reader_tail_ct::PIPE_DEPTH] = pipe_depth;
+        tail[reader_tail_ct::B_STRIDE_BANKS] = b_stride_banks;
         ct.insert(ct.end(), tail.begin(), tail.end());
         reader.compile_time_args = std::move(ct);
     }
@@ -452,6 +457,7 @@ ProgramDescriptor AtenMmProgramFactory::create_descriptor(
         tail[writer_tail_ct::A_SLICE_UNIT_ROWS] = plan.a_slice_unit_rows;
         tail[writer_tail_ct::A_READ_AHEAD] = is_2d ? planner::A_READ_AHEAD_SLICES_2D : 0u;
         tail[writer_tail_ct::EARLY_DRAIN] = 0u;  // EARLY_STORE_DRAIN = False
+        tail[writer_tail_ct::OUT_STRIDE_BANKS] = b_stride_banks;
         ct.insert(ct.end(), tail.begin(), tail.end());
         writer.compile_time_args = std::move(ct);
     }

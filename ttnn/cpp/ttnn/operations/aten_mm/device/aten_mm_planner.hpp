@@ -42,6 +42,11 @@ constexpr uint32_t A_RING_1D_MULTI_INJECTOR_BYTES = 1280 * 1024;  // larger A pa
 constexpr uint32_t A_RING_1D_B_SLOTS = 4;
 constexpr uint32_t A_RING_1D_L1_BYTES = 640 * 1024;
 constexpr uint32_t A_RING_1D_WINDOW_READS = 200;
+constexpr uint32_t A_RING_1D_LONG_K_TILES = 256;       // K tiles above which the ring's windows may be wider
+constexpr uint32_t A_RING_1D_LONG_K_CHUNK_TILES = 16;  // their K window cap
+// The ring's narrowest useful K window: tall blocks whose A slots leave L1 for fewer K tiles take the other maps
+// (17408x5120 at 1024 rows: a 2-tile ring 1642 us, the 2D map 591).
+constexpr uint32_t A_RING_1D_MIN_K_CHUNK_TILES = 4;
 // B NoC balance: one in B_NOC1_PERIOD B tiles on NoC1 (bfloat16 / float32 B); a block-float B's smaller pages are
 // bound by the request rate per NoC, so its reads split evenly (measured, bfloat4_b decode 340 -> 398 GB/s).
 constexpr uint32_t B_NOC1_PERIOD_BLOCK_FLOAT = 2;
@@ -126,6 +131,11 @@ struct Plan {
     // (the reader's stream_a_ring_1d); the factory still checks the block-row order of its cores. a_stream_depth stays
     // 0 (the 2D maps' ring).
     bool a_ring_1d = false;
+    // Bank-strided B columns (with the 1D A ring; 0: contiguous): n-block j owns columns r + S * (q0 + c), c < bn, of
+    // the residue r = j % S, q0 = (j / S) * bn, S = the DRAM bank count (nt % S == 0). A DRAM-interleaved B's pages
+    // round-robin over the S banks, so those columns' tiles of one K row are consecutive pages of one bank: one read of
+    // up to bn tiles per K row instead of one per tile (the reader's load_b_window_strided).
+    uint32_t b_stride_banks = 0;
     bool a_read_after_b = false;
     uint32_t out_subblock_h = 1, out_subblock_w = 1;
     bool splat_words = false;

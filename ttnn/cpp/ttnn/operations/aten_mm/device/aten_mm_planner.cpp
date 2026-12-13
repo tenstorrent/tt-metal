@@ -24,6 +24,7 @@ constexpr i64 TILE = tt::constants::TILE_HEIGHT;
 
 // ---- Knobs of aten_mm_program_descriptor.py that only the planner reads ----
 constexpr i64 K_CHUNK_TILES_MAX = 8;
+constexpr i64 STRIDED_BUSIEST_PERCENT = 60;  // the blocking key's weight of a bank-strided block's tiles (see its use)
 constexpr i64 STREAM_BYTES_MAX = 512 * 1024;
 constexpr i64 OUT_BLOCK_TILES_MAX = 64;
 constexpr i64 A_PANEL_BYTES_MAX = 256 * 1024;
@@ -710,7 +711,26 @@ struct Solver {
     // DRAM once, as a resident panel's would.
     bool ring_1d_applies(i64 num_blocks, i64 num_blocks_n, i64 bm, i64 bn) const {
         return !in.fp32 && num_blocks <= num_grid_cores && num_blocks_n >= A_RING_1D_MIN_GROUP && in.k_pad_valid == 0 &&
-               !in.has_bias && !in.transpose_a && ring_k_chunk_max(bm, bn) > 0;
+               !in.has_bias && !in.transpose_a && ring_k_chunk_max(bm, bn) >= A_RING_1D_MIN_K_CHUNK_TILES;
+    }
+
+    // Bank-strided B columns (Plan::b_stride_banks) for a 1D blocking (bm, bn) served by the 1D A ring: its n-blocks
+    // (S residues x their runs of bn columns, S = the DRAM banks), or 0 where they do not apply (B transposed, nt % S
+    // != 0, bn < 2, no ring for those block counts, or a resident A panel instead).
+    i64 strided_num_blocks_n(i64 bm, i64 bn) const {
+        const i64 banks = in.num_dram_banks;
+        const i64 nt = g.nt();
+        if (in.fp32 || in.transpose_b || banks < 2 || nt % banks != 0 || bn < 2) {
+            return 0;
+        }
+        const i64 nbn = banks * ceil_div(nt / banks, bn);
+        const i64 nbm = ceil_div(g.mt(), bm);
+        const i64 units = g.groups() * nbm * nbn;
+        if (!ring_1d_applies(units, nbn, bm, bn) ||
+            a_mcast_applies(units, num_grid_cores, nbn, a_panel_bytes(bm, g.kt(), bn, tile_a, tile_b, 0))) {
+            return 0;
+        }
+        return nbn;
     }
 
     // The 1D A ring's largest K window (0: none fits): its A_RING_1D_DEPTH A slots (whole tiles in L1, trimmed or not)
@@ -718,7 +738,10 @@ struct Solver {
     // per trimmed tile) and of B per window, at most K_CHUNK_TILES_MAX tiles.
     i64 ring_k_chunk_max(i64 bm, i64 bn) const {
         const i64 a_reads_per_tile = a_trim_tile == tile_a ? 1 : 3;
-        for (i64 kc = K_CHUNK_TILES_MAX; kc >= 1; --kc) {
+        // A long K takes wider windows: fewer ring rounds (bfloat4_b decode 17408x5120: 68 rounds of 8 160 us, 34 of
+        // 16 147 us; at K = 5120 the 8-tile windows are as fast or faster).
+        const i64 cap = g.kt() > A_RING_1D_LONG_K_TILES ? A_RING_1D_LONG_K_CHUNK_TILES : K_CHUNK_TILES_MAX;
+        for (i64 kc = cap; kc >= 1; --kc) {
             const i64 bytes = (A_RING_1D_DEPTH * bm * kc * tile_a) + (A_RING_1D_B_SLOTS * kc * bn * tile_b);
             if (bytes <= A_RING_1D_L1_BYTES && bm * kc * a_reads_per_tile <= A_RING_1D_WINDOW_READS &&
                 kc * bn <= A_RING_1D_WINDOW_READS) {
@@ -827,12 +850,20 @@ struct Solver {
                 continue;
             }
             const i64 num_blocks_m = ceil_div(mt, bm);
-            const i64 num_blocks_n = ceil_div(nt, bn);
+            // A 1D blocking the 1D A ring serves takes bank-strided B columns where they apply (their own n-blocks).
+            const i64 strided_nbn = with_2d && both_shared == 0 ? strided_num_blocks_n(bm, bn) : 0;
+            const i64 num_blocks_n = strided_nbn != 0 ? strided_nbn : ceil_div(nt, bn);
             const i64 num_blocks = groups * num_blocks_m * num_blocks_n;
             const i64 waves = both_shared != 0 ? both_shared : ceil_div(num_blocks, num_grid_cores);
-            const i64 busiest = waves * bm * bn;
+            // Bank-strided columns read a K row of a block in one burst instead of one request per tile: up to 4 tile
+            // rows, with small B pages (bfloat4_b) or at 4 tile rows, they beat contiguous blocks on more cores, so
+            // their busiest core counts STRIDED_BUSIEST_PERCENT of its tiles (bfloat4_b decode 5120x17408: strided 96
+            // cores 119 us, contiguous 109 cores 130; 5120x10240 73 / 81; 128 rows 135 / 161; bfloat8_b decode:
+            // contiguous 4-5% faster). Taller blocks keep their plain count (the 2D maps serve them better).
+            const bool strided_cheaper = strided_nbn != 0 && mt <= 4 && (2 * tile_b <= tile_a || mt == 4);
+            const i64 busiest = strided_cheaper ? waves * bm * bn * STRIDED_BUSIEST_PERCENT / 100 : waves * bm * bn;
             const bool a_shared =
-                both_shared != 0 ||
+                both_shared != 0 || strided_nbn != 0 ||
                 a_mcast_applies(
                     num_blocks, num_grid_cores, num_blocks_n, a_panel_bytes(bm, kt, bn, tile_a, tile_b, 0)) ||
                 (with_2d && ring_1d_applies(num_blocks, num_blocks_n, bm, bn));
@@ -919,7 +950,12 @@ Plan Solver::solve() const {
     const i64 num_row_slabs =
         slab_bounds_by_m_block.empty() ? 1 : static_cast<i64>(slab_bounds_by_m_block.front().size()) - 1;
     const i64 num_blocks_m = ceil_div(g.mt(), bm);
-    const i64 num_blocks_n = ceil_div(g.nt(), bn);
+    // Bank-strided B columns: the 1D A ring's blockings where they apply (the same test as the blocking's).
+    const i64 strided_nbn = (!fp32 && regime == Regime::Bf16Out2dDram && num_row_slabs == 1 && !stream_k &&
+                             num_k_slices == 1 && mcast_2d_fits(bm, bn) == 0)
+                                ? strided_num_blocks_n(bm, bn)
+                                : 0;
+    const i64 num_blocks_n = strided_nbn != 0 ? strided_nbn : ceil_div(g.nt(), bn);
     const i64 num_blocks = g.groups() * num_blocks_m * num_blocks_n;
     const i64 block_tiles = bm * bn;
     i64 out_block_tiles = num_row_slabs > 1 ? bn : block_tiles;
@@ -1084,8 +1120,10 @@ Plan Solver::solve() const {
     // reads do not bound the stream (bfloat4_b, M = 128: 17408x5120 326 -> 274 us, 6144x5120 119 -> 102; decode, small
     // panels: one is faster, 5120x17408 130 against 134 us; rotating senders would need rectangular groups). The
     // reader's pipelined window stream carries it: K tile-aligned, no bias, A not stored transposed.
+    TT_FATAL(strided_nbn == 0 || (ring_1d && !a_mcast_present), "aten_mm: bank-strided B columns ride the 1D A ring");
     if (ring_1d && !a_mcast_present) {
         p.a_ring_1d = true;
+        p.b_stride_banks = strided_nbn != 0 ? static_cast<uint32_t>(in.num_dram_banks) : 0u;
         p.a_stream_mcast = McastPlan{
             .count = A_RING_1D_DEPTH,
             .noc1 = false,

@@ -176,6 +176,9 @@ void kernel_main() {
     constexpr uint32_t a_read_ahead = get_compile_time_arg_val(a_args.next_compile_time_args_offset() + 5);
     // Early drain of finished output rows between A slices (2D map, receivers; host knob EARLY_STORE_DRAIN).
     constexpr bool early_drain = get_compile_time_arg_val(a_args.next_compile_time_args_offset() + 6) != 0;
+    // Bank-strided B columns (the reader's load_b_window_strided; 0: contiguous): block column c of n-block j is
+    // output column r + S * (q0 + c), r = j % S, q0 = (j / S) * bn, S this; the residue holds tensor_n_tiles / S.
+    constexpr uint32_t out_stride_banks = get_compile_time_arg_val(a_args.next_compile_time_args_offset() + 7);
     // A multicast channels along block-rows: the first one (slice 0) attached by the host (ttnn.Mcast), the others
     // right after it, or absent (ABSENT tag -> !active, a_mcast_slices = 0).
     constexpr uint32_t a_mcast_ct_offset = get_named_compile_time_arg_val("a_mcast_ct_offset");
@@ -213,13 +216,25 @@ void kernel_main() {
         uint32_t valid_rows;
         uint32_t valid_cols;
     };
+    // Page step between the block's columns: 1, or the bank count S with bank-strided columns.
+    constexpr uint32_t col_step = out_stride_banks != 0 ? out_stride_banks : 1;
     auto out_block = [&](uint32_t block_id) {
         const uint32_t m0 = ((block_id / num_blocks_n) % num_blocks_m) * bm;
-        const uint32_t n0 = (block_id % num_blocks_n) * bn;
+        uint32_t n_first, valid_cols;
+        if constexpr (out_stride_banks != 0) {
+            constexpr uint32_t residue_cols = tensor_n_tiles / col_step;
+            const uint32_t j = block_id % num_blocks_n;
+            const uint32_t q0 = (j / col_step) * bn;
+            n_first = j % col_step + col_step * q0;
+            valid_cols = (residue_cols - q0) < bn ? (residue_cols - q0) : bn;
+        } else {
+            n_first = (block_id % num_blocks_n) * bn;
+            valid_cols = (tensor_n_tiles - n_first) < bn ? (tensor_n_tiles - n_first) : bn;
+        }
         return OutBlock{
-            (block_id / blocks_per_group) * c_batch_stride_tiles + m0 * tensor_n_tiles + n0,
+            (block_id / blocks_per_group) * c_batch_stride_tiles + m0 * tensor_n_tiles + n_first,
             (group_m_tiles - m0) < bm ? (group_m_tiles - m0) : bm,
-            (tensor_n_tiles - n0) < bn ? (tensor_n_tiles - n0) : bn};
+            valid_cols};
     };
     auto store_row = [&](const OutBlock& blk, uint32_t r) {
         cb_wait_front(cb_out_block, bn);
@@ -228,7 +243,7 @@ void kernel_main() {
             const uint32_t row_page = blk.first_page + r * tensor_n_tiles;
 #ifndef ATEN_MM_ABLATE_STORE  // perf-only ablation (host PERF_ABLATION_DEFINES): output payload skipped
             for (uint32_t c = 0; c < blk.valid_cols; ++c) {
-                noc_async_write_page(row_page + c, out_acc, l1_row + c * tile_bytes);
+                noc_async_write_page(row_page + c * col_step, out_acc, l1_row + c * tile_bytes);
             }
 #else
             (void)row_page;

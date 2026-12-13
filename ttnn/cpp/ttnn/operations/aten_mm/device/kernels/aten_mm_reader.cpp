@@ -224,6 +224,34 @@ FORCE_INLINE void load_b_window(
     }
 }
 
+// Bank-strided B window (Plan::b_stride_banks): the block's columns are n_first + stride * c (c < valid_cols), whose
+// tiles of one K row are consecutive pages of one DRAM bank (the interleaved pages round-robin over `stride` banks), so
+// a K row is ONE read of valid_cols tiles into slots (k, 0 .. valid_cols - 1). B NoC balance by K row: row k on NoC1
+// iff (k0 + k + noc1_phase) % b_noc1_period == 0 (with the share).
+template <uint32_t tensor_n_tiles, uint32_t bn, uint32_t b_noc1_period, typename Accessor>
+FORCE_INLINE void load_b_window_strided(
+    const Accessor& b_acc,
+    uint32_t l1_base,
+    uint32_t tile_bytes,
+    uint32_t b_group_base_page,
+    uint32_t n_first,
+    uint32_t valid_cols,
+    uint32_t k0,
+    uint32_t k_width,
+    bool noc1_share,
+    uint32_t noc1_phase) {
+#ifndef ATEN_MM_ABLATE_B_READ  // perf-only ablation (host PERF_ABLATION_DEFINES): B payload skipped, sync kept
+    for (uint32_t k = 0; k < k_width; ++k) {
+        const uint32_t page = b_group_base_page + (k0 + k) * tensor_n_tiles + n_first;
+        const uint8_t noc = noc1_share && (k0 + k + noc1_phase) % b_noc1_period == 0 ? 1 : 0;
+        noc_async_read(b_acc.get_noc_addr(page, 0, noc), l1_base + k * bn * tile_bytes, valid_cols * tile_bytes, noc);
+    }
+#else
+    (void)b_acc;
+    (void)l1_base;
+#endif
+}
+
 // load_block_bias: row 0 of the block's valid bias tiles (face 0 / face 1 row 0, two short reads per tile). Compute
 // never reads another row, and many cores read the same few bias pages at once, so the bytes per request decide how
 // long that DRAM hot spot lasts.
@@ -305,6 +333,11 @@ void kernel_main() {
     // Pipelined 1D window stream (stream_windows_pipelined; 0: the one-window-at-a-time loop): up to pipe_depth
     // windows on the wire ahead of the one compute waits for, in rings of pipe_depth + 1 window slots.
     constexpr uint32_t pipe_depth = get_compile_time_arg_val(bias_args.next_compile_time_args_offset() + 13);
+    // Bank-strided B columns (load_b_window_strided; 0: contiguous n-blocks): the DRAM bank count S. n-block j's
+    // columns: r + S * (q0 + c), r = j % S, q0 = (j / S) * bn, the residue's tensor_n_tiles / S columns.
+    constexpr uint32_t b_stride_banks = get_compile_time_arg_val(bias_args.next_compile_time_args_offset() + 14);
+    static_assert(b_stride_banks == 0 || (pipe_depth > 0 && !transpose_b && tensor_n_tiles % b_stride_banks == 0),
+                  "aten_mm: bank-strided B columns on the pipelined stream, B not transposed");
     static_assert(
         pipe_depth == 0 || (!a_from_writer && k_pad_valid == 0 && !has_bias && !transpose_a && b_mcast_slices == 0 &&
                             b_stream_depth == 0 && num_blocks_m * num_blocks_n > 0),
@@ -1053,6 +1086,24 @@ void kernel_main() {
                 noc_async_read_set_trid(trid, 0);
                 if (b_noc1_share) {
                     noc_async_read_set_trid(trid, 1);
+                }
+                if constexpr (b_stride_banks != 0) {
+                    constexpr uint32_t sb = b_stride_banks != 0 ? b_stride_banks : 1;
+                    constexpr uint32_t residue_cols = tensor_n_tiles / sb;
+                    const uint32_t j = block_id % num_blocks_n;
+                    const uint32_t q0 = (j / sb) * bn;
+                    load_b_window_strided<tensor_n_tiles, bn, b_noc1_period>(
+                        b_acc,
+                        b_ring + (g % slots) * b_window_bytes,
+                        b_tile_bytes,
+                        batch_group * b_batch_stride_tiles,
+                        j % sb + sb * q0,
+                        (residue_cols - q0) < bn ? (residue_cols - q0) : bn,
+                        k0,
+                        k_width,
+                        b_noc1_share,
+                        b_noc1_phase);
+                    return;
                 }
                 auto pass_b = [&](auto pass) {
                     load_b_window<

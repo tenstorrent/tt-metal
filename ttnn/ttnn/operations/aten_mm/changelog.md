@@ -1245,16 +1245,25 @@ Not bypasses (helper used), recorded as helper feedback:
     blocking with A crossing once, which moves 128-512-row products off the 2D K-streamed map onto all cores.
   - B NoC balance for a block-float B: its 576 / 1088-byte pages are bound by the request rate per NoC, so its reads
     split evenly (`B_NOC1_PERIOD_BLOCK_FLOAT = 2`; bfloat4_b B-only 340 -> 398 GB/s; bf16 keeps period 3).
+  - Bank-strided B columns (`Plan::b_stride_banks`, with the 1D A ring, nt % 8 == 0, B not transposed): n-block j owns
+    columns r + 8 (q0 + c) of the residue r = j % 8; a DRAM-interleaved B's pages round-robin over the 8 banks, so
+    those columns' tiles of one K row are consecutive pages of one bank and the reader fetches a K row of the block in
+    ONE read (`load_b_window_strided`) instead of one per tile; the writer stores column c at r + 8 (q0 + c). Up to 4
+    tile rows the blocking key counts a strided block's tiles at 60% where B's pages are small (bfloat4_b) or at 4 tile
+    rows (5120x17408 decode: strided on 96 cores 119 us, contiguous on 109 cores 130; bfloat8_b decode: contiguous 4-5%
+    faster, so it keeps the plain count). The ring's K windows go to 16 tiles above 256 K tiles (17408x5120 decode
+    160 -> 126 us with the strided columns) and need at least 4 (taller blocks take the 2D maps: 17408x5120 at 1024
+    rows, a 2-tile ring 1642 us against the 2D map's 592).
   - Blocking price: DRAM crossings at each operand's page size (identical for bf16 / float32: one page size).
 - Perf (device kernel time, bh-lb-18 p150b, Qwen3.8-27B projections, bfloat4_b LoFi, the step's 497 count-weighted):
-  1 row 40.7 ms (stock ttnn.linear 75.3), 64 rows 47.4 (84.0), 128 rows 61.1 (94.9), 256 rows 89.6 (118.9), 512 rows
-  138.4 (185.2), 1024 rows 189.8 (310.1), 2048 rows 670.8 (972.5). Decode bfloat4_b weight bandwidth: 5120x17408
-  130 us = 386 GB/s (stock 178 us, 282 GB/s), 17408x5120 164 us (347), 5120x1024 15 us (75); bfloat8_b 5120x17408
-  208 us = 455 GB/s (stock 250, 379). bf16 aten_mm gains too: decode 5120x17408 440 -> 379 us, M = 128 step 210 -> 128
-  ms (stock 140), M = 256 212 -> 164 (stock 162).
-- What binds now: bfloat4_b B pages one tile per request (B-only 125-132 us for 50 MB at decode, ~400 GB/s); the ring
-  on long K (17408x5120 decode 160 against 132 B-only); 5120x17408 at 512 rows (the 2D K-streamed map, 444 against
-  stock 418 us); 5120x17408 at 2048 rows (no 2D map fits nt = 544: 1D with 5 waves, 3.9 ms against stock 4.1).
+  1 row 35.3 ms (stock ttnn.linear 75.3), 128 rows 53.7 (94.9), 256 rows 88.8 (118.9), 512 rows 139.1 (185.2), 1024
+  rows 189.9 (310.1), 2048 rows 642.4 (972.5). Decode bfloat4_b weight bandwidth: 5120x17408 119 us = 420 GB/s (stock
+  178 us, 282 GB/s), 17408x5120 126 us = 399 GB/s (stock 347 us, 144), 5120x12288 84 us = 424 GB/s, 5120x1024 15 us
+  (stock 75); bfloat8_b (HiFi2) 5120x17408 208 us = 455 GB/s (stock 250, 379). bf16 aten_mm gains too: Qwen3.8's shapes
+  in bf16 per step, decode 134.5 -> 105.4 ms (stock 127.5), 128 rows 210.2 -> 124.6 (stock 139.9).
+- What binds now: the per-request cost of single-tile B reads where the strided columns do not apply (nt % 8 != 0) or
+  lose (bfloat8_b / bf16 decode); 5120x17408 at 512 rows (the 2D K-streamed map, 444 against stock 418 us);
+  5120x17408 at 2048 rows (no 2D map fits nt = 544: 1D with 5 waves, 3.7 ms against stock 4.1).
 - Tests: `eval/golden_tests/aten_mm/test_block_float.py` (24 cases in six clusters: decode, split-K, prefill, bias,
   odd sizes, fidelities; plus the refusals; lower-fidelity PCC 0.99 and bf16's relative RMS 0.04 against float64 with
   B's block-float values); the whole aten_mm golden suite 80 / 80.
