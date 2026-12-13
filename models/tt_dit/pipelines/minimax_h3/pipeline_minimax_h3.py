@@ -3587,9 +3587,9 @@ class MiniMaxH3Pipeline(PipelineAPIMixin):
         self._log_generation = False
         self._warming = True
         try:
-            if self._audio_encoder_kept:
+            if self._audio_encoder_kept and self.task == "ref2va":
                 # A kept reference-audio encoder runs once here, at the one padded length every soundtrack is encoded
-                # at and before any capture: else the first soundtrack after a load pays its first forward (2-3 s).
+                # at and before any capture: else the first soundtrack after a load pays its first forward.
                 with self._audio_ccl_transient():
                     silence = pad_waveform_to_max_duration(torch.zeros(MINIMAX_H3_AUDIO_CHANNELS, 1))
                     self._prepare_audio_encoder()(silence[:, None])
