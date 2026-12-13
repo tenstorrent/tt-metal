@@ -411,3 +411,16 @@ through send1760.sh, post1760.sh reads, lufs1763.py on yyz2-c31u02, `tmp/proof17
 `$D/level/proof-t.md`); marker `tt-project/state/runs/6984/t1763fposts.done`. Then the notes `ROWS card level proof:`,
 the reply on thread 2b9d3a9ed93d77b2, `SENT card level proof:`, the README section for the six settings pairs in
 /home/smarton/fasth3/private/voice-ref/cardfile/README.md, final notes, hand-off.
+
+## State at 08:31 PST 12-13 (run 6984): level proof chain waits for the box
+
+- The rule block above was written at about 08:26 PST by the clock (its header says 08:32 PST), before any clip; commit 570de1031034.
+- Chain `t1763fchain` started detached 08:27 PST: `tt-project/t1760/tmp/chain1763f.sh` (stage the levelled references on the box, job f, reads, loudness rows, proof table). At 08:30 PST its stage step still waits for the cpu hold of yyz2-d30u08 behind another project's job (run 26732, since 08:26 PST). No job f yet, no clip yet.
+- `RATE: card level proof 09:15 PST` sent 08:29 PST.
+- Files of the chain in `tt-project/state/runs/6984/`: `t1763fchain.log`, `t1763fchain.rc`, `t1763stage-f.log` (3 `level` lines and the sha lines), `t1763f-<n>.log`, `t1763f.rc` (job rc), `t1763post-<key>.log`, `t1763fposts.done`.
+- Next, once `ttp detach --check tt-project/state/runs/6984/t1763fchain.rc` passes:
+  1. `t1763fposts.done` says `stage failed` or `t1763f.rc` is 7 or 75: `ttp lock --probe yyz2-d30u08`, then start the same chain again detached (finished procs are skipped). A hung or killed job: one urgent note to Quad. A failed job: its last 20 log lines and first error line.
+  2. Read `/home/smarton/fasth3/data/voice-cardfile/level/proof-t.md` (last line `PROOF {json}`); judge the three lines by the rule block, unchanged.
+  3. Note `ROWS card level proof:` (target -21.5 LUFS, gains +2.94 dB voice A and -2.20 dB voice B, tool `tmp/level1763.py`; three lines per case and seed; verdict; the extra arm `pier-cardlim`; a miss with its numbers and the nearest target or the one added step).
+  4. Reply on thread 2b9d3a9ed93d77b2 (at most about 1000 characters, ends `[Authored by AI]`): the target if it holds, or what misses; the -20 LUFS of the 08:03 PST note was an estimate; which number is proven. Then note `SENT card level proof: <note id> <HH:MM PST>`.
+  5. Final notes section, `tp-commit`, `tp-commit --check`, result.json (cells `swap`, `settings-8fwd`; `settings-2pass` unrunnable; `no_push`).
