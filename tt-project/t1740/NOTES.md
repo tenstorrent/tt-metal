@@ -812,3 +812,35 @@ NEXT (in this order):
 NEXT: wait on lxlong243b (`ttp detach --check --host yyz2-c31u02 --mirror <run dir>
 /mnt/raid/smarton/fasth3-t1740/detach/lxlong243b.rc`), then step 2 of the NEXT list of run 7058 above (lx243.sh, rows,
 `ROWS swap next:`, reply to sulphur 2d7faed7a749c5f4, remove our folder on yyz2-c31u02, close 9900, hb.stop, receipt o772).
+
+## Run 7070, 14:25 PST 12-13: update of 14:15 PST (ttproject is told when the render ends), wait goes on
+
+- Update of 14:15 PST read and acked. ttproject holds its candidate-kernel jobs on yyz2-c31u02 until we say the render
+  has ended (its note d8d9ace1cb29aefc; the coordinator's answer 47fe6bdbeda30213).
+- Render at 14:17 PST (one read-only look): running; forward 2 of 4 ended 13:46:35 PST (155.83 min; forward 1 165.40
+  min); host load 40; /mnt/raid 330 G free. Expected: forward 3 about 16:25-16:35 PST, forward 4 about 19:00-19:20 PST,
+  then the decode (about 56 min): end about 20:15 PST 12-13, at the latest about 21:30 PST.
+- New wait probe `tt-project/t1740/wait1770.sh` (read-only; exit 0 when the render ended, failed or is gone, or when it
+  still runs past 21:32 PST and `/home/smarton/fasth3/data/t1740/lx243/slip.sent` is not there).
+- New on-pass script `tt-project/t1740/ended1770.sh` (model-free, run by the daemon when the probe passes): if the
+  render ended with rc 0 it sends ttproject the render-ended note once (id kept in
+  /home/smarton/fasth3/data/t1740/lx243/ttproject-note.id, output in ttproject-note.out) and notes `SENT
+  render-ended: <id>`; then it exits 3 so the wake follows. Exit 4: render failed or gone, no note sent. Exit 5: still
+  running past 21:30 PST. Exit 6: render ended but the note did not go out.
+- hb1770b (model-free progress on o772 every 50 min) still runs; it ends by itself when the render's rc file exists.
+
+NEXT (the wake after the wait; read the on-pass output tail first):
+1. Exit 3 (normal): check `SENT render-ended` went out (ttproject-note.id). If exit 6: send the note to ttproject first
+   (`ttp note --to ttproject`, text as in ended1770.sh, time from `date`), then note `SENT render-ended: <id>`.
+   Exit 5: read the forwards (render.log), send ttproject the new end time once, `touch
+   /home/smarton/fasth3/data/t1740/lx243/slip.sent`, hand off `waiting` again with the same probe and on-pass script.
+   Exit 4: quote the last 20 log lines and the first error line; relaunch (`env LXNAME=<new name> NEED_GB=400 bash
+   tt-project/t1740/c31/golong1740.sh 243`) only if it can end before 06:00 PST 12-14; tell ttproject what holds
+   (ended for good, or a relaunch with its new end time and that a crash would cost the forward in progress).
+2. `bash tt-project/t1740/lx243.sh` (exit 75: run again), read /home/smarton/fasth3/data/t1740/lx243/rows.txt and
+   b1.txt (B1 at frames 8 / 24 / 96 / 194 against +2.0, beside ours +2.10 / +2.10 / +2.45 full range), note `ROWS swap
+   next:`, reply to sulphur (`ttp note --reply 2d7faed7a749c5f4`, under 1000 characters, ending [Authored by AI]).
+3. Remove /mnt/raid/smarton/fasth3-t1740 on yyz2-c31u02 after the removal checks (only our files, find -xdev, no links
+   followed, no process using it), close ledger 9900, `touch /home/smarton/fasth3/data/t1740/lx243/hb.stop` if hb1770b
+   still runs, `ttp obligation receipt o772`. The result's `message` holds the 10 s reference row and what it means
+   for v1.3 against v1.2.
