@@ -151,3 +151,20 @@ chain1745.log (if the chain still runs then: hand off `waiting` on chain1745.rc 
 - Flash arms, equal encode vs Console delivered (mean of 3 seeds): sol6 first+last text 0.198 vs 0.235 level, leaves 0.234 vs 0.222 worse, pulse still 0.030 vs 0.008 worse; sol5d1 first+last text 0.192 better, leaves 0.235 worse, pulse 0.055 worse; sol5d1 text flick still 6.185 vs 7.926 better, pulse whole 0.302 vs 0.261 level; sol6 text flick 5.748 better, pulse 0.483 worse.
 - chain1745 ended (CHAIN-END 02:31:05 PST). Project-host streams eqstreamA/B (pids 1649265, 1649730) end by themselves; check gone before hand-off.
 - Next: Flash ROWS note (due 03:10 PST); add cross-check + line of order 5205 (source: task 1736, from data/flash-sol/post/LINE-seconds.md) to under1745.md, rerun finish1745.sh; ROWS console lines note; touch data/console-lines/DONE; o705 receipt; remove lane folder (find -xdev check) and close ledger 9888; tp-commit; result.json.
+
+## State 02:47 PST 12-13 (run 6905, after the 4th compaction)
+
+- Line C of the Flash first-dense text row against Console: done (`fdbg1745.sh`, records
+  `measures/bg-sol5d1t-vs-ttc-s{44,42,43}.jsonl`).
+- Lines A, B1, B2, B3 of the two Flash first+last arms and the stock twin on the delivered clips: `flarm1745.sh`
+  (detached as `flarm1745` in run 6905; records `measures/flarm.rule.txt`, `measures/flarm.b3.txt`).
+- `flash1745.py` builds the three Flash rows against Console on every line: `flash1745.block.md` and
+  `measures/flash1745.json`. Line E of the arms: `lineE-flash1745.json` (keys `fl-sol6-e`, `fl-sol5d1-e`,
+  `fl-sol5d1-t`; "" = nothing named), from stills of seed 44 in `/home/smarton/fasth3/data/console-lines/stills/`.
+- Message 5211 point 1 (02:45 PST): every Sol arm's seconds carry 'short prompt (pads to 77824)'; stock seconds name
+  their padded length; no Sol figure is called a served speed. No device job here.
+- Next: run `flash1745.py`, send `ttp note "ROWS console lines, Flash first dense: ..."` (due 03:10 PST), put the Flash
+  block, the both-host cross-check and task 1736's seconds line (word for word, 'source: task 1736') into
+  `under1745.md` / the section, run `finish1745.sh`, send `ROWS console lines:`, touch
+  `/home/smarton/fasth3/data/console-lines/DONE`, receipt o705, remove the lane folder on yyz2-d35u02 and close
+  ledger entry 9888, `tp-commit --check`, result.json.
