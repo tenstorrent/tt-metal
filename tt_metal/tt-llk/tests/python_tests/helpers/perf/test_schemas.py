@@ -1663,12 +1663,15 @@ PERF_TEST_SCHEMAS = {
         },
     },
     "perf_pack_untilize": {
-        "version": 7,
+        "version": 8,
+        "column_defaults": {"face_r_dim": 16, "face_c_dim": 16},
         "columns": [
             "block_ct_dim",
             "block_rt_dim",
             "dest_acc",
             "dest_sync",
+            "face_c_dim",
+            "face_r_dim",
             "formats.input_A",
             "formats.input_B",
             "formats.output",
