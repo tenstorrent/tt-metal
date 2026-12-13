@@ -5,7 +5,7 @@ Both are high-passed (minus a 1 s moving mean) and normalised; for each cell the
 -0.5..+0.5 s; the cell with the best peak is the 'mouth' (a speaker fills a few cells, the rest of the picture is still).
 Positive lag = the motion follows the sound. null = the same peak with the sound shifted by 3.1 s (what chance gives).
 Not SyncNet: a proxy, read with a look at frames and waveform of a few clips."""
-import json, sys
+import json, os, sys
 import numpy as np, av
 
 def load(p):
@@ -34,11 +34,15 @@ def run(p):
     fr, fps, a, sr = load(p)
     d = np.abs(np.diff(fr, axis=0)); T = len(d)
     cells = d.reshape(T, 6, 9, 6, 16).mean((2, 4)).reshape(T, 36)
+    box = os.environ.get("SYNC_BOX")  # x0,y0,x1,y1 in 1344x768 pixels: the mouth area of a still speaker, one cell
+    if box:
+        x0, y0, x1, y1 = [int(v) for v in box.split(",")]
+        cells = d[:, y0 * 54 // 768:y1 * 54 // 768, x0 * 96 // 1344:x1 * 96 // 1344].mean((1, 2))[:, None]
     hop = int(round(sr / fps)); env = np.array([np.sqrt(np.mean(a[i * hop:(i + 1) * hop] ** 2)) if len(a) >= (i + 1) * hop else 0 for i in range(T + 1)])[1:T + 1]
     w = int(fps)
     e = hp(env, w); ml = int(round(0.5 * fps)); sh = int(round(3.1 * fps))
-    best = max((peak(hp(cells[:, k], w), e, ml) + (k,) for k in range(36)))
-    null = max(peak(hp(cells[:, k], w), np.roll(e, sh), ml)[0] for k in range(36))
+    best = max((peak(hp(cells[:, k], w), e, ml) + (k,) for k in range(cells.shape[1])))
+    null = max(peak(hp(cells[:, k], w), np.roll(e, sh), ml)[0] for k in range(cells.shape[1]))
     return {"clip": p.rsplit("/", 1)[-1], "fps": round(fps, 2), "frames": T + 1, "sound_s": round(len(a) / sr, 2), "lag_ms": round(best[1] / fps * 1000), "corr": round(best[0], 3), "null_corr": round(null, 3), "cell": best[2]}
 
 if __name__ == "__main__":
