@@ -501,6 +501,9 @@ _FLASH_ARM = {"H3_SOL_ATTN": "1", "H3_SOL_TAU": "1.25", "H3_SOL_DENSE_STEPS": "1
         ({SOL_SPARSE_STEPS_ENV: "2-3"}, [False, True, True, False, False, False]),  # the worker's key: 4 to 6 dense
         ({SOL_SPARSE_STEPS_ENV: "2-3", SOL_SPARSE_STEPS_JOB_ENV: "2-4"}, [False, True, True, True, False, False]),
         ({SOL_SPARSE_STEPS_JOB_ENV: "1-9"}, [False, True, True, True, True, True]),  # no dense forward turns sparse
+        # an empty value is an unset key
+        ({SOL_SPARSE_STEPS_ENV: "2-3", SOL_SPARSE_STEPS_JOB_ENV: ""}, [False, True, True, False, False, False]),
+        ({SOL_SPARSE_STEPS_ENV: ""}, [False, True, True, True, True, True]),
     ],
 )
 def test_only_the_named_forwards_run_sparse(monkeypatch, env, sparse):
@@ -510,7 +513,7 @@ def test_only_the_named_forwards_run_sparse(monkeypatch, env, sparse):
 
 
 @pytest.mark.parametrize("name", [SOL_SPARSE_STEPS_ENV, SOL_SPARSE_STEPS_JOB_ENV])
-@pytest.mark.parametrize("value", ["", "3", "4-2", "0-3", "2-", "-4", "2-4-6", "two-four"])
+@pytest.mark.parametrize("value", ["3", "4-2", "0-3", "2-", "-4", "2-4-6", "two-four"])
 def test_a_bad_sparse_forwards_value_is_refused(monkeypatch, expect_error, name, value):
     pipeline = _pipeline(monkeypatch, {**_FLASH_ARM, name: value})
     with expect_error(ValueError, f"{name}=.*expected <first>-<last>"):

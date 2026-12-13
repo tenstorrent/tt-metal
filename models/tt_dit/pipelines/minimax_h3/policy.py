@@ -348,15 +348,15 @@ SOL_DENSE_STEPS_JOB_ENV = "H3_SOL_DENSE_STEPS_JOB"
 #: forwards after `<last>` are dense again (`2-4` beside `H3_SOL_DENSE_STEPS=1`: forwards 1, 5 and 6 of 6 dense).
 #: `H3_SOL_SPARSE_STEPS_JOB` is its per-job twin and wins over it. `sol_schedule` reads neither, so a worker whose
 #: jobs name different forwards recaptures and compiles nothing. They add no sparse step to a forward the schedule
-#: runs dense, and unset changes nothing. Any other value is refused (`sol_sparse_steps`).
+#: runs dense, and unset or empty changes nothing. Any other value is refused (`sol_sparse_steps`).
 SOL_SPARSE_STEPS_ENV = "H3_SOL_SPARSE_STEPS"
 SOL_SPARSE_STEPS_JOB_ENV = "H3_SOL_SPARSE_STEPS_JOB"
 
 
 def sol_sparse_steps(env: Mapping[str, str]) -> range | None:
     """The steps `H3_SOL_SPARSE_STEPS_JOB`, else `H3_SOL_SPARSE_STEPS`, lets run sparse. None, every step: unset."""
-    name = SOL_SPARSE_STEPS_JOB_ENV if SOL_SPARSE_STEPS_JOB_ENV in env else SOL_SPARSE_STEPS_ENV
-    if name not in env:
+    name = SOL_SPARSE_STEPS_JOB_ENV if env.get(SOL_SPARSE_STEPS_JOB_ENV) else SOL_SPARSE_STEPS_ENV
+    if not env.get(name):
         return None
     first, _, last = env[name].partition("-")
     if not (first.isdecimal() and last.isdecimal() and 1 <= int(first) <= int(last)):
