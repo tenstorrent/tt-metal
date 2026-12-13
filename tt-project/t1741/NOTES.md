@@ -58,3 +58,48 @@ lineD1712.py, stillsA1712.py), bgstab tt-project/t990/bgstab.py, seconds tt-proj
 Outputs: data /home/smarton/fasth3/data/t1741, pairs /home/smarton/fasth3/private/eros-mystic-levers/.
 Per job: ttp occupancy, ttp lock, body at most 570 s, box-hours row, one line to Quad at the first job on a box, ledger entry
 for what is staged. One ROWS note per pair ("ROWS eros-mystic levers: ...").
+
+## State at 01:00 PST 12-13 (run 6844): scripts prepared, nothing sent
+
+No device job, no ssh to a box, nothing staged, no lock taken, no ledger entry, no note to Quad.
+Gate still closed: `/home/smarton/fasth3/data/console-lines/DONE` absent (the folder has clips, enc, measures, stills).
+
+Prepared here (CPU checks only: bash -n, py_compile, killscan, plan parse on a tip tree; never run on a box):
+- `drive1741.py` (from t1712/driveA1712.py): tokens `r(2|3)`, fl with 2p, `-xrd02` (MINIMAX_H3_REFINE_DENOISE=0.2),
+  Mystic 2p; `A1741_BUILD=1` builds a missing weight leaf across sends (build key variable is `A1741_BUILD_KEY`);
+  rows carry `tree`, `load1`, `latent_sha256`, `frames_sha256`. The 18 clip tokens of 1712's records give the same
+  clip name and request keys as driveA1712.py.
+- `job1741.sh` (box side; lane folder by hostname; budget 150..570 s; modes run, stop, holders).
+- `stage1741.sh <box> <base tree on the box>` (hard links; inputs `/home/smarton/fasth3/data/t1431/cases.json` and
+  frames/ex4-{first,last}.png go to `<lane>/in/t1741/`).
+- `chain1741.sh <box> <label> <plan> [build]` (occupancy, gate1731.sh on d35u02, `ttp lock`, job, pull, box-hours,
+  twin check against /home/smarton/fasth3/data/t1712/outA/{em-a,em-b,mys}/results.jsonl; mismatch: TWIN-MISMATCH,
+  CHAIN_END rc=8). Lossless frames (376 MB a clip) are pulled only by `chain1741.sh frames <box> <label>` with
+  `T1741_FRAMES_OK=1` (the 200 MB copy limit is for guest boxes; check the lane rule before use).
+- `plans1741.txt`: labels em-b1741 (pair a), em-a1741 (pair b), mys1741 (pair c).
+
+Request keys per arm (as the driver prints them):
+- ErosMax fl one pass 4: MINIMAX_H3_LOWRES_STEPS=0 MINIMAX_H3_PROMPT_KEYFRAMES=0
+- ErosMax fl 4+2: MINIMAX_H3_PROMPT_KEYFRAMES=0 MINIMAX_H3_SAMPLER=lcm MINIMAX_H3_LOWRES_SCALE=2/3
+  MINIMAX_H3_LOWRES_UPSCALE=learned MINIMAX_H3_REFINE_STEPS=2 MINIMAX_H3_LOWRES_STEPS=4
+- ErosMax s 8+3: the same with REFINE_STEPS=3 LOWRES_STEPS=8; arm: plus MINIMAX_H3_REFINE_DENOISE=0.2
+- Mystic s one pass 8: MINIMAX_H3_PROMPT_KEYFRAMES=0 H3_SOL_DENSE_JOB=1; arm: those plus the 8+3 two-pass keys
+
+Sends: 1 per pair with warm kernels, 2 cold. Leaf builds first: d30u08 lacks v1t and v1tm025 leaves, d35u02 lacks
+v1tm025 (sends per leaf not on record).
+
+To do at the wake (exact next step):
+1. `test -e /home/smarton/fasth3/data/console-lines/DONE`; read the two Console columns in
+   /home/smarton/fasth3/private/best-timings/TABLE.md. Run a pair only where the as-served row is worse than Console
+   on a line (the stream pair anyway if Console has no first+last). Write which pairs are skipped and why.
+2. ltx-rt tip moved to b81e9c0ca24f at 00:55 PST (Flash 79872; build key still 7521c0d87053). Use the tip of that
+   moment: change the pin in stage1741.sh (line 20) and name the tree in the tasks file line `T1588_TREE=tree-<12hex>`.
+   d30u08 already has tree-94b7a8b198b3 (one comments-only commit before b81e9c0ca24f) as a link base.
+3. Pre-checks, read-only: `ttp occupancy <box> --step test`, `ttp lock --probe <box>`, `ttp machines change list <box>`,
+   gate1731.sh for d35u02. Then stage, ledger entry (`ttp machines change add`), one line to Quad at the first job on
+   a box, build sends, then the pairs. First send checks: v1tm025.safetensors present; build rows `had`/`wrote` grow;
+   the tip accepts fl with 4+2 and Mystic with 2p (warnings in the row); the twin is byte-equal; venv has pytest-timeout.
+4. Measures, VBench, pairs, ROWS notes as the spec says (step 3 and 4), with gap:, reconcile:, verdict:, background:.
+
+Order o706 (message id 5171, 00:50 PST): its text reached this run cut after part (2) (Flash 79872 landing stands;
+voice verdict at 02:30 PST). Neither part is on this task; nothing changed for it. Read the rest at the wake.

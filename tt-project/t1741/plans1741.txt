@@ -1,0 +1,9 @@
+# FastH3 task 1741: one line a pair: <pair> <label> <plan>. Tokens of drive1741.py; `-w` = untimed warm-up clip.
+# The first clip of every plan is a clip of task 1712 (twin check of chain1741.sh). Seeds 44, 42, 43.
+# Send: chain1741.sh <box> <label> <plan> [build]
+# pair a: ErosMax start + last picture, one pass of 4 (as served) against 4 small + 2 full
+a em-b1741 ex4fl-10-f4-eu-s44-w,ex4fl-10-f4-eu-s44,ex4fl-10-f4-eu-s42,ex4fl-10-f4-eu-s43,ex4fl-10-f4r2-2p-s44-w,ex4fl-10-f4r2-2p-s44,ex4fl-10-f4r2-2p-s42,ex4fl-10-f4r2-2p-s43
+# pair b: ErosMax start picture, 8 small + 3 full (as served) against the same with MINIMAX_H3_REFINE_DENOISE=0.2
+b em-a1741 ex4s-10-f8r3-2p-s44-w,ex4s-10-f8r3-2p-s44,ex4s-10-f8r3-2p-s42,ex4s-10-f8r3-2p-s43,ex4s-10-f8r3-2p-xrd02-s44-w,ex4s-10-f8r3-2p-xrd02-s44,ex4s-10-f8r3-2p-xrd02-s42,ex4s-10-f8r3-2p-xrd02-s43
+# pair c: Mystic start picture, one pass of 8 (as served) against 8 small + 3 full
+c mys1741 ex4s-10-f8-eu-s44-w,ex4s-10-f8-eu-s44,ex4s-10-f8-eu-s42,ex4s-10-f8-eu-s43,ex4s-10-f8r3-2p-s44-w,ex4s-10-f8r3-2p-s44,ex4s-10-f8r3-2p-s42,ex4s-10-f8r3-2p-s43
