@@ -1,0 +1,80 @@
+RULE of task 1762 (FastH3): Flash sparse arm against stock, from the same noise
+written 07:21 PST 2026-12-13, before any clip of this task was opened or rendered; never rewritten (later text only as dated blocks below)
+
+What is judged
+  stock = HyperFlow Flash as served (dense attention), 10 s (243 frames), 1344x768, 6 forwards
+  arm   = the same with forward 1 dense and forwards 2-6 sparse, tau 1.25
+          (H3_SOL_ATTN=1 H3_SOL_TAU=1.25 H3_SOL_DENSE_STEPS=1, all blocks; arm "sol5d1" of task 1736)
+  kinds = (T) text with a still camera: three prompts of my own, seeds 42 and 43 (6 pairs)
+          (F) first+last: the hedgehog first and last pictures with the short prompt that pads to 77824, seeds 42-44
+  a pair = stock's clip and the arm's clip of one prompt and one seed, same start noise, same box, same tree
+
+What was known when this was written (said openly)
+  Step 1 of the spec orders the record read first. So task 1736's first+last figures for this arm (seeds 42-44,
+  tree a03c58046a92, padded 77824) and task 1739's text figures (moving camera, still area under 1%) were read
+  before this rule was written. The rule is blind only for the new text clips. For first+last it is applied to
+  the record as it stands (no new render: the record has the same-noise stock clips and every line).
+
+Block 1: the spec's lines, as given to this task (07:04 PST 12-13)
+  The arm holds a kind if on each seed, from the same noise as stock:
+  (a) it is at least 0.3 s a clip faster;
+  (b) the background-stability measure (/home/smarton/fasth3/private/background-stability/TOOL), read only where
+      the still area is at least 10% of the frame, is at most 1.10 x stock's;
+  (c) still-region flicker (the method of /home/smarton/chat-run/first.py) is at most 1.10 x stock's, or at or
+      under TT Console LightX2V's at equal encode (crf 23);
+  (d) first+last only: sharpness of frames 0-24 and the luma fit at frames 0, 8, 24 and 120 against the start
+      picture (the method of /home/smarton/chat-run/dark.py) are level with stock's within the margins the
+      as-served rows used;
+  (e) VBench imaging, background and motion smoothness are not below stock's beyond scoring noise.
+
+Block 2, added 07:21 PST 2026-12-13 on the coordinator's update of 07:15 PST (message id 5296, the owner's word via
+the owner's agent), before any clip was opened. Where it differs from block 1, block 2 is how the task is judged.
+  A changed scene is not a miss. Per-pixel lines against stock's clip (PSNR, PCC, frame differences against
+  stock) are not in the rule; where given they are first-pass figures only.
+  The lines that count, the arm against stock from the same noise, per kind:
+  (1) seconds: the arm is at least 0.3 s a clip faster.
+  (2) VBench: not worse than stock on any dimension beyond the scorer's own spread.
+  (3) still-area flicker at equal encode (our clips re-encoded at crf 23): not worse than stock's, with
+      Console's figure beside it.
+  (4) first+last rows: brightness against the start picture not worse than stock's (luma fit at frames
+      0, 8, 24, 120, method of dark.py).
+  (5) the frames looked at: frames 8, 60, 120, 180 and 240 of each pair, arm beside stock: no smear, pasted
+      panel, blur or lost identity that stock does not have.
+  Kept beside the speed by the standing rule of user msg 1532 ("A speed gain that makes the background swim
+  does not ship"): the background-stability row where the still area is at least 10% (a within-clip measure,
+  the arm's figure beside stock's, at most 1.10 x stock's).
+  Sharpness of frames 0-24 against the start picture is reported beside line 4 (not a line of its own).
+
+How each line is read (fixed here, before the clips)
+  (1) seconds = the pipeline call of each timed clip, both arms in one job chain on one box, arms as blocks,
+      each arm's first clip (warm-up) not timed. Holds on a pair if stock - arm >= 0.3 s.
+      First+last: task 1736's rows (yyz2-d35u02), same definition.
+  (2) dimensions: subject consistency, background consistency, imaging quality, motion smoothness
+      (fasth3-score on a Beanfield host; the crf 17 export of each clip).
+      spread, per dimension = the larger of
+        A: one clip file scored twice (the absolute difference), and
+        B: one stock render scored from its crf 17 export and from its crf 23 re-encode (the absolute difference),
+      each measured in this task on a stock clip of the kind. A and B are both given, and stock's seed-to-seed
+      range beside them, so a stricter reading can be applied. Miss on a pair: stock - arm > spread on a dimension.
+  (3) flicker = mean absolute luma change frame to frame over a still area, from both clips re-encoded with
+      libx264 crf 23 from the lossless frames (or, where only the crf 17 export exists, from that export).
+      F: first.py's two fixed windows of the hedgehog scene (sign text, leaves), frames 24 to the last, each
+         frame's mean brightness step removed (the figures of task 1736's eq23 table).
+      T: no fixed window fits a new scene, so the clip's own still area: the 10% of pixels that move least
+         (tt-project/t1700/flicker1634c.py, on_own_mask; on_base_mask, the arm on stock's still pixels, beside it).
+      "Not worse" is read with block 1's margin: at most 1.10 x stock's on the same pair. The ratio is given, so
+      1.00 can be applied by the reader. Console LightX2V's figure is given beside it (as delivered and at
+      crf 23) where Console has a clip of the same request; it decides nothing against stock.
+  (4) dark.py's fit Y[frame n] = a * Y[frame 0] + b on still pixels at frames 8, 24, 120 and frame 0 against the
+      start picture: the mean luma change it implies at each frame is not lower than stock's by more than
+      0.2 grey levels (the luma allowance of the as-served cell fl10, tt-project/t1700/ALLOW-rule.json).
+      Beside it: first.py's sharpness of frames 0-24 as a share of the start picture's, and cell fl10's
+      detail rows from the record.
+  (5) one frame sheet per pair (stock left, arm right, frames 8, 60, 120, 180, 240), looked at by the worker
+      and handed to the owner's agent. Miss: a smear, pasted panel, blur or lost identity the arm has and stock
+      does not, named with the frame. A different but sound scene is not a miss.
+  background row = bgstab.py on the pair: ratio_own (the arm in its own still mask over stock in its own; the
+      TOOL's "judge by this one") at most 1.10, read only where static_frac of stock AND of the arm is at least
+      0.10; else "no read" (neither held nor missed). ratio_mean, mask_iou, swim in px a frame and the camera
+      motion are given beside it.
+  A kind holds if every line holds on every pair. A miss is reported with its pair, never as a drop.
