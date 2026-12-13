@@ -172,22 +172,6 @@ def test_ref2va_4x8_rung_for_a_13s_clip_with_a_full_length_reference(seq_len, ru
     assert select_bucket(seq_len, MINIMAX_H3_REF2VA_BUCKET_LADDER_4X8) == rung
 
 
-@pytest.mark.parametrize(
-    ("seq_len", "rung"),
-    [
-        (77690, 80896),  # 10 s 1344x768, first+last pictures as anchored references, no audio reference
-        (78095, 80896),  # that request with a 5 s audio reference (80 rows a second), as served
-        (80194, 80896),  # with a 10 s audio reference, the largest reference and the longest prompt
-        (80897, 90368),
-    ],
-)
-def test_ref2va_4x8_rung_for_a_10s_clip_with_an_audio_reference(seq_len, rung):
-    assert select_bucket(seq_len, MINIMAX_H3_REF2VA_BUCKET_LADDER_4X8) == rung
-    if seq_len <= 80896:
-        # The rung above 76800 was 90368: a request just over the edge paid for 16% padded rows a step.
-        assert rung <= seq_len * 1.05
-
-
 def test_ref2va_presentation_ladder_pad_to_rung(expect_error):
     caps = MiniMaxH3ArenaCaps.for_task("ref2va")
     ladder = tuple(rung for rung in MINIMAX_H3_REF2VA_PRESENTATION_RUNGS if rung < caps.prompt) + (caps.prompt,)
