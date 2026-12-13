@@ -154,3 +154,27 @@ serving project; table, pairs and my recommendation.
   table-all.md and verdict.json (P-D rows), check PAIRS END, look at frames of two pairs, write
   /home/smarton/fasth3/private/voice-ref/cardfile/README.md (per-seed table, list of pairs), then result.json
   (done; message for the chat; no note to sulphur while a line misses; recommendation and follow-ups).
+- RUN 6949 (05:08-05:20 PST 12-13, wake by the update of 05:05 PST): the route to yyz2-d30u08 dropped 04:44-04:55 PST
+  and cut the copy of the man's card-file clips (2 of 9 here, one partial), so the man's VBench list ended rc 75 with
+  no row (no scoring host answered) and t1756pairs ended `PAIRS END made=10 bad=8` (9 woman pairs and man-anc-s42 made).
+  t1756after (run 6925, pid 238900) was alive: the woman's 18 clips on yyz2-c31u02 since 05:00 PST, 8
+  motion_smoothness parts running beside task 1740's CPU reference render (host load 47), no part done by 05:15 PST.
+  Restarted for the missing files only, both detached in run 6949:
+  1. `t1756redo` (redo1756.sh, pid 1427431): the man's clips again (rsync takes only missing or partial files), the 8
+     missing pairs, then after AFTER END the man's VBench list on the default route (scores only lines left), the
+     table, `REDO END frc= src=` in after.log.
+  2. `t1756vbman` (vbman1756.sh, pid 1992182): the man's VBench rows on the route's fallback host yyz2-c21u08 (load 4
+     on 64 CPUs, parity passed, `fasth3-score-bean up` usable) beside the woman's list, so both end near 06:00 PST
+     instead of 06:40; then waits for REDO END, builds table-all.md and verdict.json again, `VBMAN END src= table rc`.
+  Guard note: since harness 0.2.2258 the rule check refuses a command whose text holds the shell's name (upstream
+  note 8a1a5d3add7d4f23): scripts are called by their path (redo1756.sh and vbman1756.sh are executable).
+  Viewed two stills of pair woman-vb-s43 (4 s, 9.5 s): labels, both halves, 1280x366, 20.35 s, sound stream; no fault.
+- NEXT STEP at the wake (retry_when: `ttp detach --check tt-project/state/runs/6949/t1756vbman.rc`):
+  1. `grep -E 'redo:|vbman:' /home/smarton/fasth3/data/voice-cardfile/after.log` (REDO END frc=0, VBMAN END src=0;
+     18 VB rows a picture). A list with lines left: run `tt-project/harness/bin/fasth3-score --list <list>` again
+     detached (it resumes), never by hand on blx04.
+  2. `ls /home/smarton/fasth3/private/voice-ref/cardfile/pairs/*.mp4 | wc -l` = 18; view a still of man-va-s44.
+  3. Read the P-D rows of table-all.md and verdict.json; README.md = readme-head.md + table-all.md into
+     /home/smarton/fasth3/private/voice-ref/cardfile/README.md.
+  4. Fill the «VB» marks and the recommendation branch of message-draft.md, write result.json (done; `message` is the
+     chat answer; no note to sulphur while a line misses). Send `RATE: voice card file <HH:MM PST>` if past 06:30 PST.
