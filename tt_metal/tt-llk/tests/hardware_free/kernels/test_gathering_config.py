@@ -679,6 +679,12 @@ GATHERING_BUILD_VARIANTS = [
         "pack",
     ),
     (
+        "pack block fast init (W offset block pack)",
+        "test_pack.py::test_pack_block_w[formats:Float16_b->Float16_b-dest_acc:No-input_dimensions:[64, 64]-"
+        "relu_type:NoRelu-dest_sync:Half-dest_index:0]",
+        "pack",
+    ),
+    (
         "pack fast tilize",
         "test_fast_tilize_full.py::test_fast_tilize_full[formats:Float16_b->Bfp8_b-dest_acc:No-dimensions:(1, 3)]",
         "pack",
