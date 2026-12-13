@@ -200,3 +200,12 @@ Next:
   rc 75 (no route): retry_when `tt-project/harness/bin/fasth3-score-bean up`, then start the same list again.
 - The v1.2 fold on the lane (63 G) was removed at 07:09 PST (own files; the disk had 1.9 G free, now 64 G). The
   v1.2 adapter file stays (ledger entry 9936); one 513 s cold job rebuilds the fold.
+
+## 07:14 PST 12-13 (run 6972): task finished
+
+- Line D scored (12 of 12 rc 0, yyz2-c31u02, 07:04-07:13 PST): section 6 of ROWS-adapter.txt. v1.2 reads like
+  Console; against v1.3 it is 0.007-0.009 lower on subject_consistency, level on background and imaging.
+- Notes sent: `ROWS adapter D:`; addendum to sulphur 88df5c693e6a1ba5 (line D, the second loss with v1.2).
+- Nothing is left to do for this task. Commits: ab2e166aa7fe (rule), a85109892dd8, 3d19917482ae, 9149c9a96567.
+- On the lane: the folder t1757 (5.4 G) and the v1.2 adapter file stay (ledger entry 9936, expires by itself);
+  the v1.2 fold is removed.
