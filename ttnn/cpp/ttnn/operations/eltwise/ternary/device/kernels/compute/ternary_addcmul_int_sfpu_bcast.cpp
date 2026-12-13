@@ -12,13 +12,17 @@
 #include "api/dataflow/dataflow_buffer.h"
 #include "experimental/kernel_args.h"
 
-ALWI void process_tile(uint32_t freq, uint32_t tile_start, uint32_t num_tiles_per_cycle, uint32_t scalar_arg) {
+template <typename In0DFB, typename In1DFB, typename In2DFB, typename OutDFB>
+ALWI void process_tile(
+    In0DFB& dfb_in0,
+    In1DFB& dfb_in1,
+    In2DFB& dfb_in2,
+    OutDFB& dfb_out,
+    uint32_t freq,
+    uint32_t tile_start,
+    uint32_t num_tiles_per_cycle,
+    uint32_t scalar_arg) {
     using namespace ckernel;
-
-    DataflowBuffer dfb_in0(dfb::in_a);
-    DataflowBuffer dfb_in1(dfb::in_b);
-    DataflowBuffer dfb_in2(dfb::in_c);
-    DataflowBuffer dfb_out(dfb::out);
 
     // 3-tensor broadcast-aware synchronization - wait for broadcast DFBs outside loop
 #if BCAST_A
@@ -116,16 +120,22 @@ void kernel_main() {
         return;
     }
 
+    DataflowBuffer dfb_in0(dfb::in_a);
+    DataflowBuffer dfb_in1(dfb::in_b);
+    DataflowBuffer dfb_in2(dfb::in_c);
+    DataflowBuffer dfb_out(dfb::out);
+
     copy_init(dfb::in_a);
 
     uint32_t complete_iterations = (num_tiles + tile_start) / tile_freq;
     uint32_t remaining_iterations = (num_tiles + tile_start) % tile_freq;
 
     for (uint32_t i = 0; i < complete_iterations; ++i, tile_start = 0) {
-        process_tile(tile_freq, tile_start, num_tiles_per_cycle, scalar_arg);
+        process_tile(dfb_in0, dfb_in1, dfb_in2, dfb_out, tile_freq, tile_start, num_tiles_per_cycle, scalar_arg);
     }
 
     if (remaining_iterations > 0) {
-        process_tile(remaining_iterations, tile_start, num_tiles_per_cycle, scalar_arg);
+        process_tile(
+            dfb_in0, dfb_in1, dfb_in2, dfb_out, remaining_iterations, tile_start, num_tiles_per_cycle, scalar_arg);
     }
 }

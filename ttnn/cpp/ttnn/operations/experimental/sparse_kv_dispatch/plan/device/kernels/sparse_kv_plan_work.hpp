@@ -18,6 +18,10 @@ constexpr uint32_t kWordResidues = 32;
 
 // BRISC posts these on the step semaphore; the other workers wait for them.
 enum Step : uint32_t { kStepScatter = 1, kStepReduce, kStepRanks, kStepBases };
+// BRISC posts this instead of kStepScatter when the chunk starts before active_from: every worker returns at once.
+constexpr uint32_t kStepSkip = 0x7FFFFFFF;
+// Whether BRISC posted kStepSkip (after a wait for kStepScatter, which it satisfies).
+inline bool plan_skipped(uint32_t sem_step) { return *reinterpret_cast<volatile uint32_t*>(sem_step) == kStepSkip; }
 // Each worker posts these on its done semaphore, in this order (its value only grows).
 enum Progress : uint32_t {
     kBucketed = 1,

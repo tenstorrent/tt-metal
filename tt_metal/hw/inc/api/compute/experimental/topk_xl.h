@@ -619,9 +619,11 @@ ALWI void topk_xl_split_math_row(
         topk_xl_split::math_row<K>(num_chunks, static_cast<CopyChunk&&>(copy_chunk), first_prefetched, prefetch_next)));
 }
 
+// first_chunk: the stamp of the row's first chunk within its 32-chunk block (see topk_xl_split::pack_row).
 template <std::uint32_t K, typename Epilogue>
-ALWI void topk_xl_split_pack_row(std::uint32_t num_chunks, bool mirror_last, Epilogue&& epilogue) {
-    PACK((topk_xl_split::pack_row<K>(num_chunks, mirror_last, static_cast<Epilogue&&>(epilogue))));
+ALWI void topk_xl_split_pack_row(
+    std::uint32_t num_chunks, bool mirror_last, Epilogue&& epilogue, std::uint32_t first_chunk = 0) {
+    PACK((topk_xl_split::pack_row<K>(num_chunks, mirror_last, static_cast<Epilogue&&>(epilogue), first_chunk)));
 }
 
 ALWI void topk_xl_split_post_token() { MATH((topk_xl_split::post_token())); }

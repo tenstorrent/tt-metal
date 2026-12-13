@@ -297,6 +297,7 @@ def test_k3_accuracy_pinned_blocking():
     fp32 dest is bit-identical across in0_block_w 1..28, so that is not pinned. Depth gate:
     test_mla_chunked_prefill[k3-production-50k+5k-cpu-torus-xy-8x4].
     """
+    import ttnn
     from models.demos.deepseek_v3_d_p.tt.mla.mla import ttMLA
     from models.demos.deepseek_v3_d_p.tt.mla.mla_config import MLA_MATMUL_CONFIG
 
@@ -318,3 +319,16 @@ def test_k3_accuracy_pinned_blocking():
             "kv_a_proj_with_mqa must use an fp32 dest at HiFi3 for ACCURACY (see this docstring): a bf16 dest or HiFi2 "
             "biases |y| and fails the 0.98 chunked-prefill PCC at depth. Re-run the 56320-token depth case first."
         )
+
+    # Sparse TP layers run kv_a inside the fused [q_a | kv_a] reduce-scatter: it must take kv_a's HiFi3.
+    mla._is_blackhole, mla.active_seq_len_local = True, 640
+    mla.mm_configs = {"kv_a_proj_with_mqa": MLA_MATMUL_CONFIG["kv_a_proj_with_mqa"]}
+    mla.hifi3_fp32_compute_kernel_config = ttnn.WormholeComputeKernelConfig(
+        math_fidelity=ttnn.MathFidelity.HiFi3, math_approx_mode=False, fp32_dest_acc_en=True
+    )
+    assert (
+        mla._qkv_a_rows_math().math_fidelity == ttnn.MathFidelity.HiFi3
+    ), "the fused [q_a | kv_a] reduce-scatter must run kv_a's pinned HiFi3 (see this docstring)"
+    for approx in (False, True):
+        mla.hifi3_fp32_compute_kernel_config.math_approx_mode = approx
+        assert mla._qkv_a_rows_math().math_approx_mode == approx, "the fused call must keep kv_a's approx mode"

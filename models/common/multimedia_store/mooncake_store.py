@@ -14,10 +14,13 @@
   reader's registered read buffer, which grows on demand, and comes back as a read-only view into it.
 - Push or pull: with a segment (PREFILL_MEDIA_STORE_BYTES > 0) writers put values on this host; with none (0) this
   host keeps nothing and reads every value from the host that holds it.
-- A missing key raises ``Missing`` and any other store failure ``StoreUnavailable``; in a batch, the first failing
-  request fails the whole batch. A malformed call (a range outside the value, or with MEDIA_STORE_KEY_TRANSFORM=none a
-  media key that is not valid UTF-8) raises ``ValueError``.
-- ``stats`` counts hits, misses, errors, bytes read, fetch latency and the read buffer's size.
+- In a batch, a request that fails alone comes back as its error: ``Missing`` for a missing key, ``StoreUnavailable``
+  for a value that cannot be read (also another host's value when no read buffer can be registered for the batch),
+  ``ValueError`` for a range outside the value or, with MEDIA_STORE_KEY_TRANSFORM=none, a media key that is not valid
+  UTF-8. What fails the whole batch raises ``StoreUnavailable``: the master is unreachable, the reader is closed, or
+  Mooncake's binding raises. ``fetch`` and ``size`` raise a request's error instead of returning it.
+- ``stats`` counts hits, misses, errors, an unreachable master, read buffers that fail to register or unregister,
+  bytes read, fetch latency and the read buffer's size.
 
 Media keys are bytes, stored under their lowercase hex, or with MEDIA_STORE_KEY_TRANSFORM=none, as they are.
 ``MooncakeEmbeddingReader.open(config)`` starts the store from a
@@ -30,7 +33,7 @@ import ctypes
 import threading
 import time
 from dataclasses import dataclass
-from typing import Mapping, Optional, Sequence
+from typing import Mapping, NoReturn, Optional, Sequence
 
 import numpy as np
 from loguru import logger
@@ -57,14 +60,18 @@ def _store_key(media_key: bytes, transform: str) -> str:
 
 
 class MediaEmbeddingReaderStats:
-    """Reader counters. Hits (in this host's segment or another's) and bytes read per request; misses, errors and
-    fetch latency per call. Also the read buffer's current size."""
+    """Reader counters. Per request: hits (in this host's segment or another's), misses and store errors; a batch that
+    fails as a whole makes each of its requests an error. A request the caller got wrong (ValueError) counts as none.
+    Per call: bytes read and fetch latency. Per event, once however many requests it fails: the master found
+    unreachable, and a read buffer that fails to register or unregister. Also the read buffer's current size."""
 
     OUTCOMES = ("local_hits", "remote_hits", "misses", "errors")
+    EVENTS = ("unreachable", "read_buffer_failures")
 
     def __init__(self, log_interval_s: float = 60.0):
         self._lock = threading.Lock()
         self._counts = dict.fromkeys(self.OUTCOMES, 0)
+        self._events = dict.fromkeys(self.EVENTS, 0)
         self._bytes_read = 0
         self._calls = 0
         self._latency_ms_total = 0.0
@@ -88,11 +95,16 @@ class MediaEmbeddingReaderStats:
         if due:
             logger.info(f"[media_embedding_reader] {self.snapshot()}")
 
+    def event(self, name: str) -> None:
+        with self._lock:
+            self._events[name] += 1
+
     def snapshot(self) -> dict:
         with self._lock:
             return {
                 "hits": self._counts["local_hits"] + self._counts["remote_hits"],
                 **self._counts,
+                **self._events,
                 "bytes_read": self._bytes_read,
                 "fetch_calls": self._calls,
                 "fetch_ms_mean": round(self._latency_ms_total / self._calls, 3) if self._calls else None,
@@ -208,28 +220,36 @@ class MooncakeEmbeddingReader:
 
     @contextlib.contextmanager
     def _store_errors(self, what: str):
-        """Mooncake reports most failures in its results, which the reader turns into Missing or StoreUnavailable. Its
-        binding can also raise, e.g. on a result it can't build; that is a store failure too."""
+        """Mooncake reports most failures in its results, which the reader returns per request. Its binding can also
+        raise, e.g. on a result it can't build; that fails the whole batch, as StoreUnavailable."""
         try:
             yield
-        except (Missing, StoreUnavailable):
+        except StoreUnavailable:
             raise
         except Exception as e:
             raise StoreUnavailable(f"{what} on segment {self.segment}: Mooncake raised {e!r}") from e
 
     def fetch(self, media_key: bytes) -> memoryview:
-        """The whole value stored under media_key, as fetch_batch returns it. Raises Missing or StoreUnavailable."""
-        return self.fetch_batch([FetchRequest(media_key)])[0]
+        """The whole value stored under media_key, as fetch_batch returns it. Raises Missing, StoreUnavailable or
+        ValueError."""
+        (got,) = self.fetch_batch([FetchRequest(media_key)])
+        if isinstance(got, Exception):
+            raise got
+        return got
 
     def size(self, media_key: bytes) -> int:
-        """Bytes stored under media_key. Raises Missing or StoreUnavailable."""
+        """Bytes stored under media_key. Raises Missing, StoreUnavailable or ValueError."""
         key = _store_key(media_key, self.key_transform)
         with self._lock:
-            return self._locate([key])[key].size
+            value = self._locate([key])[key]
+        if isinstance(value, Exception):
+            raise value
+        return value.size
 
-    def fetch_batch(self, requests: Sequence[FetchRequest]) -> list[memoryview]:
-        """The bytes of each (media_key, offset, length) request, in order. Raises Missing or StoreUnavailable for the
-        first request that fails, failing the whole batch, and ValueError for a range outside its value.
+    def fetch_batch(self, requests: Sequence[FetchRequest]) -> list[memoryview | Exception]:
+        """For each (media_key, offset, length) request, in order, its bytes, or the error that failed it alone:
+        Missing, StoreUnavailable (also for another host's value when no read buffer registers), or ValueError for a
+        range outside its value or a key the transform rejects. Raises StoreUnavailable when the whole batch fails.
 
         A value in this host's segment comes back in place. The lookup gives this client a lease on the object (in a
         batch that also reads from other hosts, the lookup after that read): for the master's --default_kv_lease_ttl
@@ -243,21 +263,32 @@ class MooncakeEmbeddingReader:
         if not requests:
             return []
         requests = [FetchRequest(*r) for r in requests]
-        keys = [_store_key(r.media_key, self.key_transform) for r in requests]
         with self._lock:
-            return self._fetch_batch(requests, keys)
+            return self._fetch_batch(requests)
 
-    def _fetch_batch(self, requests: list[FetchRequest], keys: list[str]) -> list[memoryview]:
+    def _fetch_batch(self, requests: list[FetchRequest]) -> list[memoryview | Exception]:
         t0 = time.perf_counter()
+        results: list = [None] * len(requests)
+        keys: list[Optional[str]] = [None] * len(requests)
+        for i, r in enumerate(requests):
+            try:
+                keys[i] = _store_key(r.media_key, self.key_transform)
+            except ValueError as e:
+                results[i] = e.with_traceback(None)  # kept past this call: drop the frames it holds
+        local, remote = [], []  # (request index, store key, offset, length)
         try:
-            located = self._locate(list(dict.fromkeys(keys)))
-            results: list[Optional[memoryview]] = [None] * len(requests)
-            local, remote = [], []  # (request index, store key, offset, length)
+            located = self._locate(list(dict.fromkeys(k for k in keys if k is not None)))
             for i, (r, key) in enumerate(zip(requests, keys)):
+                if key is None:  # _store_key rejected it
+                    continue
                 value = located[key]
+                if isinstance(value, Exception):
+                    results[i] = value
+                    continue
                 length = value.size - r.offset if r.length == -1 else r.length
                 if r.offset < 0 or length < 0 or r.offset + length > value.size:
-                    raise ValueError(f"range ({r.offset}, {r.length}) outside the {value.size} B value {key!r}")
+                    results[i] = ValueError(f"range ({r.offset}, {r.length}) outside the {value.size} B value {key!r}")
+                    continue
                 (local if value.local_address is not None else remote).append((i, key, r.offset, length))
             if remote:
                 self._read_remote(remote, results)
@@ -268,76 +299,99 @@ class MooncakeEmbeddingReader:
                     located = self._locate(list(dict.fromkeys(key for _, key, _, _ in local)))
             for i, key, offset, length in local:
                 value = located[key]
-                if value.local_address is None or offset + length > value.size:
-                    raise StoreUnavailable(f"{key} changed on this host's segment during the read")
-                results[i] = _view_at(value.local_address + offset, length)
-        except (Missing, StoreUnavailable) as e:
-            outcome = "misses" if isinstance(e, Missing) else "errors"
-            self.stats.record({outcome: 1}, 0, (time.perf_counter() - t0) * 1e3)
+                if isinstance(value, Exception):
+                    results[i] = value
+                elif value.local_address is None or offset + length > value.size:
+                    results[i] = StoreUnavailable(f"{key} changed on this host's segment during the read")
+                else:
+                    results[i] = _view_at(value.local_address + offset, length)
+        except StoreUnavailable:
+            errors = sum(not isinstance(r, ValueError) for r in results)
+            self.stats.record({"errors": errors}, 0, (time.perf_counter() - t0) * 1e3)
             raise
-        n_remote = len(remote)
-        counts = {"local_hits": len(requests) - n_remote, "remote_hits": n_remote}
-        self.stats.record(counts, sum(v.nbytes for v in results), (time.perf_counter() - t0) * 1e3)
+        hits = {i for i, _, _, _ in local + remote if not isinstance(results[i], Exception)}
+        n_remote = sum(i in hits for i, _, _, _ in remote)
+        counts = {
+            "local_hits": len(hits) - n_remote,
+            "remote_hits": n_remote,
+            "misses": sum(isinstance(r, Missing) for r in results),
+            "errors": sum(isinstance(r, StoreUnavailable) for r in results),
+        }
+        self.stats.record(counts, sum(results[i].nbytes for i in hits), (time.perf_counter() - t0) * 1e3)
         return results
 
-    def _locate(self, keys: list[str]) -> dict[str, _Value]:
-        """Where each value lives, from one batched lookup at the master. Raises Missing or StoreUnavailable for the
-        first key that has no readable value."""
+    def _locate(self, keys: list[str]) -> dict[str, _Value | Exception]:
+        """Where each value lives, from one batched lookup at the master, or the error that keeps that key from being
+        read. Raises StoreUnavailable when the master is unreachable or the reader is closed."""
         if self._closed:
             raise StoreUnavailable(f"the store on segment {self.segment} is closed")
+        if not keys:
+            return {}
         # Mooncake reports most failures in its results: an unreachable master leaves keys out of the lookup and gives
         # transfers a negative code. _store_errors covers the binding raising instead.
         with self._store_errors("lookup"):
             found = self._client.batch_get_replica_desc(keys)
+            # The lookup leaves out a key with no value, but also one it failed to look up, even with the master's
+            # heartbeat healthy. Only a key Mooncake says doesn't exist is Missing; that check is one more round trip,
+            # for the misses only.
+            left_out = [key for key in keys if not found.get(key)]
+            exists = dict(zip(left_out, self._client.batch_is_exist(left_out), strict=True)) if left_out else {}
+            if any(exists.values()) and self._client.health_check() != 0:
+                self._unreachable()
             out = {}
             for key in keys:
-                replicas = found.get(key, [])
-                if not replicas:
-                    # The lookup leaves out a key with no value, but also one it failed to look up, even with the
-                    # master's heartbeat healthy. Only a key Mooncake says doesn't exist is Missing; that check is one
-                    # more round trip, on a miss only.
-                    exists = self._client.is_exist(key)
-                    if exists == 0:
-                        raise Missing(key)
-                    if self._client.health_check() != 0:
-                        raise StoreUnavailable(f"{key}: Mooncake master is unreachable")
-                    if exists == 1:
-                        raise StoreUnavailable(f"{key}: the lookup failed, though the value exists")
-                    raise StoreUnavailable(
-                        f"{key}: the lookup failed, and checking whether it exists failed ({exists})"
-                    )
-                if len(replicas) != 1:  # writers store one replica; replicated values are not supported yet
-                    raise StoreUnavailable(f"{key}: {len(replicas)} replicas, expected 1")
-                (replica,) = replicas
-                if not replica.is_memory_replica() or replica.status.name != "COMPLETE":
-                    raise Missing(f"{key}: not a complete memory replica ({replica.status.name})")
-                d = replica.get_memory_descriptor().buffer_descriptor
-                out[key] = _Value(d.size, d.buffer_address if d.transport_endpoint == self.segment else None)
+                replicas = found.get(key)
+                if key in exists:
+                    if exists[key] == 0:
+                        out[key] = Missing(key)
+                    elif exists[key] == 1:
+                        out[key] = StoreUnavailable(f"{key}: the lookup failed, though the value exists")
+                    else:
+                        out[key] = StoreUnavailable(
+                            f"{key}: the lookup failed, and checking whether it exists failed ({exists[key]})"
+                        )
+                elif len(replicas) != 1:  # writers store one replica; replicated values are not supported yet
+                    out[key] = StoreUnavailable(f"{key}: {len(replicas)} replicas, expected 1")
+                elif not replicas[0].is_memory_replica() or replicas[0].status.name != "COMPLETE":
+                    out[key] = Missing(f"{key}: not a complete memory replica ({replicas[0].status.name})")
+                else:
+                    d = replicas[0].get_memory_descriptor().buffer_descriptor
+                    out[key] = _Value(d.size, d.buffer_address if d.transport_endpoint == self.segment else None)
             return out
 
+    def _unreachable(self) -> NoReturn:
+        self.stats.event("unreachable")
+        raise StoreUnavailable(f"Mooncake master is unreachable (segment {self.segment})")
+
     def _grow_read_buffer(self, nbytes: int) -> None:
-        """Make the read buffer at least nbytes, doubling it; it never shrinks, so a long run registers a new buffer
-        only a handful of times."""
+        """Make the read buffer at least nbytes, doubling it, or exactly nbytes when the doubled size cannot be
+        registered. When neither size registers, no read buffer is left; a failed unregistration keeps the old one.
+        Either failure raises StoreUnavailable."""
         if nbytes <= self._read_buffer.nbytes:
             return
-        size = max(nbytes, 2 * self._read_buffer.nbytes)
+        doubled = max(nbytes, 2 * self._read_buffer.nbytes)
         if self._read_buffer.nbytes:  # views a caller still holds keep the old buffer alive; it is only unregistered
             rc = self._client.unregister_buffer(self._read_buffer.ctypes.data)
             if rc != 0:  # Mooncake may still hold the registration, so keep the buffer it points at
                 raise StoreUnavailable(f"unregistering the {self._read_buffer.nbytes} B read buffer failed: {rc}")
             self._read_buffer = np.empty(0, dtype=np.uint8)
             self.stats.read_buffer_bytes = 0
-        buffer = np.empty(size, dtype=np.uint8)
-        rc = self._client.register_buffer(buffer.ctypes.data, size)
-        if rc != 0:
+        for size in dict.fromkeys((doubled, nbytes)):
+            buffer = np.empty(size, dtype=np.uint8)
+            rc = self._client.register_buffer(buffer.ctypes.data, size)
+            if rc == 0:
+                break
+        else:
             raise StoreUnavailable(f"registering a {size} B read buffer failed: {rc}")
         self._read_buffer = buffer
         self.stats.read_buffer_bytes = size
         logger.info(f"[media_embedding_reader] read buffer is now {size} B")
 
     def _read_remote(self, remote: list[tuple[int, str, int, int]], results: list) -> None:
-        """Reads the remote requests' ranges in one batched transfer into the read buffer and stores a view of each in
-        results. Mooncake rejects empty ranges, so those are not read and come back empty.
+        """Reads the remote requests' ranges in one batched transfer into the read buffer and stores a view of each,
+        or the error Mooncake gave its range, in results; the same StoreUnavailable for each when no read buffer
+        registers. Mooncake rejects empty ranges, so those are not read and come back empty. Raises StoreUnavailable
+        when a range fails with the master down.
 
         The transfer reads from a snapshot of the keys' locations, one batched lookup at the master; a plain
         get_into_ranges would look each key up again on top of that."""
@@ -352,7 +406,15 @@ class MooncakeEmbeddingReader:
         if not by_key:
             return
         with self._store_errors("read"):
-            self._grow_read_buffer(dst)
+            try:
+                self._grow_read_buffer(dst)
+            except StoreUnavailable as e:
+                self.stats.event("read_buffer_failures")
+                e = e.with_traceback(None)  # kept past this call: drop the frames, and the buffer that failed
+                for reads in by_key.values():
+                    for i, _, _, _ in reads:
+                        results[i] = e
+                return
             keys = list(by_key)
             snapshot = self._client.prepare_get_into_ranges_snapshot(keys)
             got = self._client.get_into_ranges_from_snapshot(
@@ -367,7 +429,11 @@ class MooncakeEmbeddingReader:
             for key, rcs in zip(keys, got, strict=True):
                 for rc, (i, d, offset, length) in zip(rcs, by_key[key], strict=True):
                     if rc == OBJECT_NOT_FOUND:
-                        raise Missing(key)
-                    if rc != length:
-                        raise StoreUnavailable(f"{key}: read {rc} of {length} B at {offset}")
-                    results[i] = memoryview(self._read_buffer[d : d + length]).toreadonly()
+                        results[i] = Missing(key)
+                    elif rc != length:
+                        results[i] = StoreUnavailable(f"{key}: read {rc} of {length} B at {offset}")
+                    else:
+                        results[i] = memoryview(self._read_buffer[d : d + length]).toreadonly()
+            failed = any(isinstance(results[i], StoreUnavailable) for reads in by_key.values() for i, _, _, _ in reads)
+            if failed and self._client.health_check() != 0:
+                self._unreachable()

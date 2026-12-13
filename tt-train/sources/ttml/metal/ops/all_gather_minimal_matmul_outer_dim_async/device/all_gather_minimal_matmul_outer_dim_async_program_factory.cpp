@@ -349,10 +349,10 @@ AllGatherMinimalMatmulOuterDimAsyncProgramFactory::create_at(
             other_sender_sem,
             other_receiver_sem,
         };
-        tt::tt_metal::TensorAccessorArgs(*own_input.buffer()).append_to(args);
-        tt::tt_metal::TensorAccessorArgs(*output_tensor.buffer()).append_to(args);
+        tt::tt_metal::TensorAccessorArgs(own_input.mesh_tensor()).append_to(args);
+        tt::tt_metal::TensorAccessorArgs(output_tensor.mesh_tensor()).append_to(args);
         if (gathered) {
-            tt::tt_metal::TensorAccessorArgs(*pgb.buffer()).append_to(args);
+            tt::tt_metal::TensorAccessorArgs(pgb.mesh_tensor()).append_to(args);
         }
         return args;
     };
@@ -699,8 +699,8 @@ AllGatherMinimalMatmulOuterDimAsyncProgramFactory::create_at(
                 kSendFixedCtArgs);
             const auto& route = dir == 0 ? forward_route : backward_route;
             send_ct.insert(send_ct.end(), route.begin(), route.end());
-            tt::tt_metal::TensorAccessorArgs(*gathered_tensor.buffer()).append_to(send_ct);
-            tt::tt_metal::TensorAccessorArgs(*pgb.buffer()).append_to(send_ct);
+            tt::tt_metal::TensorAccessorArgs(gathered_tensor.mesh_tensor()).append_to(send_ct);
+            tt::tt_metal::TensorAccessorArgs(pgb.mesh_tensor()).append_to(send_ct);
             auto send_id = tt::tt_metal::CreateKernel(
                 program,
                 std::string(kKernelDir) + "dataflow/send_on_grid.cpp",

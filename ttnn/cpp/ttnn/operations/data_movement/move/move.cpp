@@ -12,7 +12,7 @@
 
 #include <algorithm>
 
-#include <tt-metalium/discovery/hal.hpp>
+#include <tt-metalium/experimental/mesh_device_properties.hpp>
 #include <tt-metalium/mesh/allocator.hpp>
 #include <tt-metalium/utils/math.hpp>
 #include <tt-metalium/experimental/distributed_tensor/distributed_tensor_apis.hpp>
@@ -97,7 +97,9 @@ inline Tensor move_impl(const Tensor& input_tensor, const std::optional<MemoryCo
         output_tensor.mesh_buffer().page_size(),
         num_l1_banks,
         std::max(
-            {hal::get_l1_alignment(), ghost_input_tensor.buffer()->alignment(), output_tensor.buffer()->alignment()}));
+            {tt::tt_metal::experimental::get_device_properties(*ghost_input_tensor.device()).node_local_mem_alignment(),
+             ghost_input_tensor.buffer()->alignment(),
+             output_tensor.buffer()->alignment()}));
 
     if (move_within_same_mem_space) {
         switch (input_mem_config.buffer_type()) {
@@ -112,7 +114,7 @@ inline Tensor move_impl(const Tensor& input_tensor, const std::optional<MemoryCo
         }
     }
 
-    const uint32_t l1_base_addr = output_tensor.device()->allocator()->get_base_allocator_addr(HalMemType::L1);
+    const uint32_t l1_base_addr = ttnn::prim::move_l1_program_local_base(output_tensor);
     const uint32_t cb_limit = ttnn::prim::move_l1_cb_limit(ghost_input_tensor, output_tensor);
     bool fits_in_cb = (l1_base_addr + size_per_l1_bank) <= cb_limit;
 
