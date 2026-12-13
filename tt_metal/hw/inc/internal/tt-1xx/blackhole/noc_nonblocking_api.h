@@ -963,6 +963,61 @@ inline __attribute__((always_inline)) void ncrisc_noc_full_sync() {
     }
 }
 
+// The kernel-end drain. A data-movement kernel can return with NoC transactions still in flight: a non-posted write
+// or atomic not yet acknowledged, a read not yet answered, a posted write not yet sent. The next kernel on that NoC
+// takes the NIU's counters when it starts (noc_local_state_init, dynamic_noc_local_state_init). A response that lands
+// after that puts the NIU one above what that kernel counts, so its barriers, which compare for equality, never
+// return. So the firmware waits, after kernel_main returns and before the core reports done, until the NIU's counters
+// have reached what was issued: brisck.cc / ncrisck.cc for the kernel's NoC in dedicated NoC mode, brisc.cc for both
+// NoCs once both kernels returned in dynamic NoC mode. When the kernel already waited, this is four register reads.
+// "Reached", not "equal": a kernel that issued transactions without counting them (update_counter = false, barriers
+// on transaction IDs) leaves the NIU ahead of its counters; the drain then returns at once, as without it, instead of
+// hanging.
+inline __attribute__((always_inline)) bool noc_status_reached(uint32_t status, uint32_t issued) {
+    return static_cast<int32_t>(status - issued) >= 0;
+}
+
+inline __attribute__((always_inline)) bool ncrisc_noc_drained(uint32_t noc) {
+    // Read the registers first and compare second, so that the reads' latencies overlap.
+    uint32_t reads = NOC_STATUS_READ_REG(noc, NIU_MST_RD_RESP_RECEIVED);
+    uint32_t write_acks = NOC_STATUS_READ_REG(noc, NIU_MST_WR_ACK_RECEIVED);
+    uint32_t atomic_acks = NOC_STATUS_READ_REG(noc, NIU_MST_ATOMIC_RESP_RECEIVED);
+    uint32_t posted_writes = NOC_STATUS_READ_REG(noc, NIU_MST_POSTED_WR_REQ_SENT);
+    return noc_status_reached(reads, noc_reads_num_issued[noc]) &&
+           noc_status_reached(write_acks, noc_nonposted_writes_acked[noc]) &&
+           noc_status_reached(atomic_acks, noc_nonposted_atomics_acked[noc]) &&
+           noc_status_reached(posted_writes, noc_posted_writes_num_issued[noc]);
+}
+
+inline __attribute__((always_inline)) void ncrisc_noc_drain(uint32_t noc) {
+    while (!ncrisc_noc_drained(noc));
+}
+
+// Dynamic NoC mode: both data-movement RISCs may have used this NoC; their counters are in L1 (the caller invalidates
+// the L1 cache first).
+inline __attribute__((always_inline)) bool ncrisc_dynamic_noc_drained(uint32_t noc) {
+    uint32_t reads = NOC_STATUS_READ_REG(noc, NIU_MST_RD_RESP_RECEIVED);
+    uint32_t write_acks = NOC_STATUS_READ_REG(noc, NIU_MST_WR_ACK_RECEIVED);
+    uint32_t atomic_acks = NOC_STATUS_READ_REG(noc, NIU_MST_ATOMIC_RESP_RECEIVED);
+    uint32_t posted_writes = NOC_STATUS_READ_REG(noc, NIU_MST_POSTED_WR_REQ_SENT);
+    return noc_status_reached(
+               reads,
+               get_noc_counter_val<proc_type, NocBarrierType::READS_NUM_ISSUED>(noc) +
+                   get_noc_counter_val<1 - proc_type, NocBarrierType::READS_NUM_ISSUED>(noc)) &&
+           noc_status_reached(
+               write_acks,
+               get_noc_counter_val<proc_type, NocBarrierType::NONPOSTED_WRITES_ACKED>(noc) +
+                   get_noc_counter_val<1 - proc_type, NocBarrierType::NONPOSTED_WRITES_ACKED>(noc)) &&
+           noc_status_reached(
+               atomic_acks,
+               get_noc_counter_val<proc_type, NocBarrierType::NONPOSTED_ATOMICS_ACKED>(noc) +
+                   get_noc_counter_val<1 - proc_type, NocBarrierType::NONPOSTED_ATOMICS_ACKED>(noc)) &&
+           noc_status_reached(
+               posted_writes,
+               get_noc_counter_val<proc_type, NocBarrierType::POSTED_WRITES_NUM_ISSUED>(noc) +
+                   get_noc_counter_val<1 - proc_type, NocBarrierType::POSTED_WRITES_NUM_ISSUED>(noc));
+}
+
 template <uint8_t noc_mode = DM_DEDICATED_NOC>
 inline __attribute__((always_inline)) void ncrisc_noc_fast_read_any_len(
     uint32_t noc,

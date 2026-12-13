@@ -773,6 +773,51 @@ inline __attribute__((always_inline)) void ncrisc_noc_full_sync() {
     }
 }
 
+// The kernel-end drain (see Blackhole's noc_nonblocking_api.h): wait until the NIU's counters have reached what was
+// issued, so that no response of a kernel lands after the next kernel on that NoC took the counters. "Reached", not
+// "equal", so that a kernel that issued transactions without counting them does not hang here.
+inline __attribute__((always_inline)) bool noc_status_reached(uint32_t status, uint32_t issued) {
+    return static_cast<int32_t>(status - issued) >= 0;
+}
+
+inline __attribute__((always_inline)) bool ncrisc_noc_drained(uint32_t noc) {
+    uint32_t reads = NOC_STATUS_READ_REG(noc, NIU_MST_RD_RESP_RECEIVED);
+    uint32_t write_acks = NOC_STATUS_READ_REG(noc, NIU_MST_WR_ACK_RECEIVED);
+    uint32_t atomic_acks = NOC_STATUS_READ_REG(noc, NIU_MST_ATOMIC_RESP_RECEIVED);
+    uint32_t posted_writes = NOC_STATUS_READ_REG(noc, NIU_MST_POSTED_WR_REQ_SENT);
+    return noc_status_reached(reads, noc_reads_num_issued[noc]) &&
+           noc_status_reached(write_acks, noc_nonposted_writes_acked[noc]) &&
+           noc_status_reached(atomic_acks, noc_nonposted_atomics_acked[noc]) &&
+           noc_status_reached(posted_writes, noc_posted_writes_num_issued[noc]);
+}
+
+inline __attribute__((always_inline)) void ncrisc_noc_drain(uint32_t noc) {
+    while (!ncrisc_noc_drained(noc));
+}
+
+inline __attribute__((always_inline)) bool ncrisc_dynamic_noc_drained(uint32_t noc) {
+    uint32_t reads = NOC_STATUS_READ_REG(noc, NIU_MST_RD_RESP_RECEIVED);
+    uint32_t write_acks = NOC_STATUS_READ_REG(noc, NIU_MST_WR_ACK_RECEIVED);
+    uint32_t atomic_acks = NOC_STATUS_READ_REG(noc, NIU_MST_ATOMIC_RESP_RECEIVED);
+    uint32_t posted_writes = NOC_STATUS_READ_REG(noc, NIU_MST_POSTED_WR_REQ_SENT);
+    return noc_status_reached(
+               reads,
+               get_noc_counter_val<proc_type, NocBarrierType::READS_NUM_ISSUED>(noc) +
+                   get_noc_counter_val<1 - proc_type, NocBarrierType::READS_NUM_ISSUED>(noc)) &&
+           noc_status_reached(
+               write_acks,
+               get_noc_counter_val<proc_type, NocBarrierType::NONPOSTED_WRITES_ACKED>(noc) +
+                   get_noc_counter_val<1 - proc_type, NocBarrierType::NONPOSTED_WRITES_ACKED>(noc)) &&
+           noc_status_reached(
+               atomic_acks,
+               get_noc_counter_val<proc_type, NocBarrierType::NONPOSTED_ATOMICS_ACKED>(noc) +
+                   get_noc_counter_val<1 - proc_type, NocBarrierType::NONPOSTED_ATOMICS_ACKED>(noc)) &&
+           noc_status_reached(
+               posted_writes,
+               get_noc_counter_val<proc_type, NocBarrierType::POSTED_WRITES_NUM_ISSUED>(noc) +
+                   get_noc_counter_val<1 - proc_type, NocBarrierType::POSTED_WRITES_NUM_ISSUED>(noc));
+}
+
 template <uint8_t noc_mode = DM_DEDICATED_NOC>
 inline __attribute__((always_inline)) void ncrisc_noc_fast_read_any_len(
     uint32_t noc,
