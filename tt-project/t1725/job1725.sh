@@ -67,6 +67,7 @@ AD=minimax_h3_ref2v_turbo_4step_v1.0_768p_bf16; TR=transformer_ref
 [[ $TREE =~ ^[0-9a-f]{12}$ ]] || { echo "tree: 12 hex digits of a staged t1725/tree-<commit>"; exit 2; }
 W=$Q/tree-$TREE
 [ $ACT = run ] || PLAN=wanc-s0   # the device case takes no plan
+WARMR=; case $LABEL in srvw*) WARMR=90368:anc ;; esac   # the served-order job that calls warmup(rungs=...) at load, as serving's worker does
 case $PLAN in ''|,*|*,|*,,*|*[!a-z0-9,-]*) echo "plan: tokens [w](anc|a5|a65|a8)-s<seed>, joined by commas"; exit 2 ;; esac
 A65=$Q/in/ref-a65.wav; A5=${T1707_A5:-$T/t1707/in/ref-a5.wav}; A8=${T1707_A8:-$T/t1707/in/ref-a8.wav}
 FIRST=${T1707_FIRST:-$T/in/t1663/first.jpg}; LASTP=${T1707_LAST:-$T/in/t1663/last.jpg}; PROMPT=${T1707_PROMPT:-$T/in/t1663/prompt.txt}
@@ -133,7 +134,7 @@ BASE=(PATH=$T/venv/bin:/usr/local/bin:/usr/bin:/bin HOME=$T/home TMPDIR=$Q/tmp/j
 rm -f $OUT/stopped $OUT/done
 # job1686.sh's pipeline switches without its three forced ones (no MINIMAX_H3_LOWRES_STEPS, no H3_SOL_ATTN, no Flash path)
 RUN=(MINIMAX_H3_MODEL_PATH=$T/models/minimax-h3 LTX_TRACED=1 MINIMAX_H3_WARMUP_SKIP_DECODE_WARM=1
-  T1707_ROOT=$T T1707_OUT=$OUT T1707_DEADLINE=$DL T1707_LABEL=$LABEL T1707_MODE=$KIND T1707_PLAN=$PLAN
+  T1707_ROOT=$T T1707_OUT=$OUT T1707_DEADLINE=$DL T1707_LABEL=$LABEL T1707_MODE=$KIND T1707_PLAN=$PLAN T1717_WARM=$WARMR
   T1707_BUILD=$BUILD T1707_AUDIO_EAGER=$EAGER T1707_STOP=$J/stop T1707_JOB=$JOB T1707_SHA=$(cat $W/COMMIT)
   T1707_FIRST=$FIRST T1707_LAST=$LASTP T1707_PROMPT=$PROMPT T1707_A5=$A5 T1707_A8=$A8 T1707_A65=$A65 T1725_KEEP=$KEEP
   T1707_ADAPTERS=$T/models/lightx2v-h3-turbo)

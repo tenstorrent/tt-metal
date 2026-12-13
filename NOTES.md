@@ -1,3 +1,31 @@
+# t1725 state (run 6837, 00:57 PST 12-13)
+
+- Decision of 00:42 PST (coordinator): cut 4 does not land alone; the encoder warm-up goes into `warmup()`.
+- Step 1 done: note to sulphur filed (inbox id 7cace8034ca5aac2): one encode of silence at the fixed padded length
+  in `warmup()` / `warmup(rungs=...)` where the encoder is kept, about 3 s more on a process's first call, no change
+  on their side.
+- Step 2 done: code commit bf1a1f9cfee7 (13 lines in pipeline_minimax_h3.py, 7 in test_flash_minimax_h3.py; no new
+  argument). CPU: `-k warmup` 4 passed; `-k "warm or audio"` over test_flash, test_transformer_switch, test_pipeline
+  26 passed, 9 skipped; the test fails with the block removed. Env: TT_METAL_HOME and libs from
+  /home/smarton/fasth3/data/builds/7521c0d87053, PYTHONPATH=<worktree>:$B/ttnn:$B/tools, TTP_NO_DEVICE=1.
+- Step 3 started: fourth chain (`tt-project/t1725/chain4-1725.sh f262f850d736 bf1a1f9cfee7 <chain3 rc>`), detached
+  as chain4-1725 in run 6837, results in /home/smarton/fasth3/data/t1725/box4. Kind `srvwdef`: job1725.sh passes
+  `T1717_WARM=<rung>:anc`, so the driver calls `warmup(rungs=...)` with a request without sound at load (row
+  `warm_rungs`, its `s` per arm: head minus base = what the warm-up adds to the load); plan
+  `wanc-s42,a8-s42,a5-s42,a8-s42,anc-s42` (labels a8-s42, a5-s42, a8-s42-r2, anc-s42). pair.ok and case.ok are
+  reused from the second chain (measured on 5e744a06f04c; the warm-up commit does not touch the encoder).
+- Next (the wake): read /home/smarton/fasth3/data/t1725/box4/srv/rows1725-head.md (if rows1725.py failed on the new
+  plan: `python3 tmp/rows4.py`, or the jsonl rows under box4/srv/{base,head}). Pass lines on the head: first
+  soundtrack (a8-s42) within 0.5 s of the twin (anc-s42) and within 0.2 s of the second (a5-s42); clips equal by
+  bytes base against head; seconds the warm-up adds to the load; kernel-cache files after the first clip 0 (else run
+  the job a second time: rm box4/srv.ok and DONE, relaunch). Then `ttp checks --target origin/ltx-rt` on the head,
+  the ponytail lane if asked, o671 progress, and the hand-over to re-review task #1726 (it pushes; no push here).
+  If the first-job cost stays: numbers back, no push.
+- Answer to the 00:35 PST question: kernel-cache files are rewritten per process (generated headers, kernel_includes,
+  chlkc sources, xip.elf at each binary load) even with all objects reused by content hash; the count after the first
+  clip is 0 only when no program is first used after it. In-process first use of the encoder apart from kernel
+  builds: tip about 1.0-1.1 s, head (time-sharded) about 2.5-2.9 s.
+
 # t1725 state (run 6837, 00:45 PST 12-13) — newest, read this first: coordinator's 00:42 PST decision, the warm-up goes into cut 4
 
 - Decision 00:42 PST (coordinator, binding): cut 4 does not land alone. Add the audio-encoder warm-up to `warmup()`:
