@@ -8,7 +8,7 @@
 set -uo pipefail
 P=/home/smarton/fasth3/tt-metal/tt-project; D=/home/smarton/fasth3/data/t1740/swap
 S="ssh -o BatchMode=yes -o ConnectTimeout=12"; C=3dba04a274bc; K=a29b7b89691c
-LABEL=t1740lx-served; PLAN=${T1740_PLAN:-lex4s-n107-f4-a-s44}; ENVF=served-$C-$K.env
+LABEL=${T1740_LABEL:-t1740lx-served}; PLAN=${T1740_PLAN:-lex4s-n107-f4-a-s44}; ENVF=served-$C-$K.env
 lane() {
   case $1 in
   yyz2-c21u08) T=/mnt/raid/smarton/fasth3-c21u08; BASE=t1757/tree-$C ;;
@@ -54,5 +54,5 @@ mkdir -p $D/out
 rsync -a --partial --timeout=120 -e "$S" --exclude '*.yuv' --exclude '*-part-*' $BOX:$T/t1740/out/ $D/out/ >> $D/jobs/$TAG.log 2>&1
 echo "send1740: $TAG rc ${rc:-none read} after $(($(date +%s) - t0)) s on $BOX" >> $D/jobs/$TAG.log
 tail -n 6 $D/jobs/$TAG.log | cut -c1-240
-$P/harness/bin/fasth3-box-hours add $BOX 1740 $(($(date +%s) - t0)) "${T1740_WHAT:-latent swap: LightX2V 4 s as served, its final rows kept, and the final rows of the reference through the device decode} (job $TAG)" > /dev/null 2>&1
+$P/harness/bin/fasth3-box-hours add $BOX ${T1740_TASK:-1740} $(($(date +%s) - t0)) "${T1740_WHAT:-latent swap: LightX2V 4 s as served, its final rows kept, and the final rows of the reference through the device decode} (job $TAG)" > /dev/null 2>&1
 exit ${rc:-255}

@@ -126,7 +126,9 @@ case $FIRST in flash|hyperflow|lightx2v) ;; *) echo "model: flash, hyperflow or 
 case $BUDGET in ''|*[!0-9]*) echo "budget in seconds"; exit 2 ;; esac
 [ "$BUDGET" -ge 150 ] && [ "$BUDGET" -le 570 ] || { echo "budget 150..570 s, never more"; exit 2; }
 case $LABEL in ''|*[!a-z0-9-]*) echo "label: a-z, 0-9 and -"; exit 2 ;; esac
+MMA=   # task 1770's port arms (message 5326): the served LightX2V job with attention multiplies at HiFi4
 case $LABEL in  # the longest ending first
+*-served-mm4all) ARM=served; MMA=mm4all ;; *-served-mm4) ARM=served; MMA=mm4 ;;
 *-lr23-lofi-56) ARM=lr23-lofi-56 ;; *-lr23-lofi-last) ARM=lr23-lofi-last ;; *-lofi-3456) ARM=lofi-3456 ;;
 *-lofi-456) ARM=lofi-456 ;; *-lofi-56) ARM=lofi-56 ;;
 *-lofi-last) ARM=lofi-last ;; *-lr23) ARM=lr23 ;; *-stock) ARM=stock ;; *-served) ARM=served ;; *-blocks) ARM=blocks ;;
@@ -193,6 +195,13 @@ B=$T/build-$BK
 # without an error. The force arms need the two hooks the driver wraps and the model's own setter.
 PD=$W/models/tt_dit/pipelines/minimax_h3; TF=$W/models/tt_dit/models/transformers/minimax_h3/transformer_minimax_h3.py
 unread() { job_say "REFUSED: ${W##*/} has no $1 in ${2#$W/}: arm $ARM would not run what its name says; nothing opened"; exit 3; }
+if [ -n "$MMA" ]; then   # task 1770: the keys and the attribute the driver sets must be code of the staged tree
+  [ "$ARM" = served ] && [ "$FIRST" = lightx2v ] || { job_say "REFUSED: $MMA only on the served LightX2V arm; nothing opened"; exit 3; }
+  AT=$W/models/tt_dit/models/transformers/minimax_h3/attention_minimax_h3.py; TB=$W/models/tt_dit/models/transformers/minimax_h3/transformer_block_minimax_h3.py
+  grep -qs MINIMAX_H3_SDPA_MM_FIDELITY $AT || unread MINIMAX_H3_SDPA_MM_FIDELITY $AT
+  grep -qs sdpa_compute_kernel_config $AT || unread sdpa_compute_kernel_config $AT
+  if [ $MMA = mm4all ]; then for k in MINIMAX_H3_QKV_MM_FIDELITY MINIMAX_H3_FF_UP_MM_FIDELITY; do grep -qs $k $TB || unread $k $TB; done; fi
+fi
 case $ARM in lofi-*|blocks)
   grep -qs MINIMAX_H3_SDPA_LOFI_FORWARDS $PD/pipeline_minimax_h3_flash.py || unread MINIMAX_H3_SDPA_LOFI_FORWARDS $PD/pipeline_minimax_h3_flash.py ;;
 esac
@@ -264,6 +273,11 @@ if [ $ARM = served ]; then
   esac
 fi
 AV=v1.3   # task 1740: the adapter as served
+MM=(); km=null
+case $MMA in
+mm4) MM=(T1770_MM=mm4 MINIMAX_H3_SDPA_MM_FIDELITY=HiFi4); km='"HiFi4"' ;;
+mm4all) MM=(T1770_MM=mm4all MINIMAX_H3_SDPA_MM_FIDELITY=HiFi4 MINIMAX_H3_QKV_MM_FIDELITY=HiFi4 MINIMAX_H3_FF_UP_MM_FIDELITY=HiFi4); km='"HiFi4"' ;;
+esac
 # the swap decode (the authors' final rows, 107 frames, seed 44) only on the reference's own clip; a length row has none
 SW=(); [ "$PLAN" = lex4s-n107-f4-a-s44 ] && SW=(T1740_SWAP=$P/in/ref-rows-n107-s44.npy)
 AF=$T/models/lightx2v-h3-turbo/minimax_h3_fl2v_turbo_4step_${AV}_768p_bf16.safetensors
@@ -276,7 +290,7 @@ RUN=(MINIMAX_H3_MODEL_PATH=$T/models/minimax-h3 LTX_TRACED=1 MINIMAX_H3_WARMUP_S
   T1205_JOB=$JOB T1205_FIRST=$FIRST T1205_STOP_FILE=$J/stop
   T1205_LIGHTX2V=$AF
   T1205_ADAPTER=$T/models/lightx2v-h3-turbo/minimax_h3_hyperflow_8step_v1.0.safetensors "${EXTRA[@]}"
-  T1700_ARM=$ARM T1700_BUILD=$BK "${SW[@]}")
+  T1700_ARM=$ARM T1700_BUILD=$BK "${SW[@]}" "${MM[@]}")
 job_say "start $JOB ($MODE): arm $ARM, label $LABEL, plan $PLAN, $left s to the deadline, overlay commit $(cat $W/COMMIT) (${W##*/}), ${B##*/}, kernel cache ${JIT#$T/}, load $(cut -d' ' -f1 /proc/loadavg)"
 STOPF=$J/stop; rm -f $STOPF; echo $$ > $J/pid
 TERMED=; trap 'TERMED=1' TERM HUP INT; trap ':' PIPE
@@ -338,10 +352,14 @@ if [ "$nclip" -ge 1 ]; then
     served) [ $FIRST != flash ] || ks=null ;;
   esac
   case $keys in
-    *"\"MINIMAX_H3_SDPA_LOFI_FORWARDS\": $kl, \"MINIMAX_H3_SDPA_PV_FIDELITY\": null, \"MINIMAX_H3_SDPA_MM_FIDELITY\": null,"*"\"MINIMAX_H3_LOWRES_STEPS\": $ks, \"MINIMAX_H3_LOWRES_SCALE\": $kc, \"MINIMAX_H3_LOWRES_UPSCALE\": null, \"T1700_FORCE_LOFI\": $kf, \"T1700_BLOCK_LOFI\": $kb, \"arm\": \"$ARM\""*) ;;
-    *) bad="keys are not the arm's (LOFI_FORWARDS $kl, PV_FIDELITY null, MM_FIDELITY null, LOWRES_STEPS $ks, LOWRES_SCALE $kc, LOWRES_UPSCALE null, FORCE_LOFI $kf, BLOCK_LOFI $kb, arm $ARM)" ;;
+    *"\"MINIMAX_H3_SDPA_LOFI_FORWARDS\": $kl, \"MINIMAX_H3_SDPA_PV_FIDELITY\": null, \"MINIMAX_H3_SDPA_MM_FIDELITY\": $km,"*"\"MINIMAX_H3_LOWRES_STEPS\": $ks, \"MINIMAX_H3_LOWRES_SCALE\": $kc, \"MINIMAX_H3_LOWRES_UPSCALE\": null, \"T1700_FORCE_LOFI\": $kf, \"T1700_BLOCK_LOFI\": $kb, \"arm\": \"$ARM\""*) ;;
+    *) bad="keys are not the arm's (LOFI_FORWARDS $kl, PV_FIDELITY null, MM_FIDELITY $km, LOWRES_STEPS $ks, LOWRES_SCALE $kc, LOWRES_UPSCALE null, FORCE_LOFI $kf, BLOCK_LOFI $kb, arm $ARM)" ;;
   esac
   [ "$sno" = 0 ] || [ $FIRST != flash ] || bad="${bad:+$bad; }$sno clips ran forwards that are not the arm's (lines 'T1700 sdpa ... ok=False' in $LOG)"
+  if [ -n "$MMA" ]; then   # task 1770: every clip of the arm must log the HiFi4 attention config it ran with
+    mok=$(grep -ac "T1770 mm arm=$MMA .*sdpa_cfg=HiFi4" $LOG); mall=$(grep -ac 'T1770 mm arm=' $LOG)
+    [ "$mok" -ge 1 ] && [ "$mok" = "$mall" ] || bad="${bad:+$bad; }arm $MMA: $mok of $mall clips log sdpa_cfg=HiFi4 (lines 'T1770 mm' in $LOG)"
+  fi
   [ "$sun" = 0 ] && [ "$sok" -ge 1 ] || job_say "arm $ARM: what the forwards ran is NOT confirmed by the log for every clip (ok=True $sok, not read $sun)"
 fi
 if [ -n "$bad" ]; then

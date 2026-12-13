@@ -256,7 +256,14 @@ def arm_refusal(arm, env, todo):
     got = tuple(env.get(k) for k in names)
     if got != ARM_KEYS[arm]:
         return f"arm {arm} wants {', '.join(names)} = {ARM_KEYS[arm]}, the environment has {got}"
-    for k in (KEY_PV, KEY_MM, LOWRES_KEYS[2]):
+    mm = env.get("T1770_MM")  # task 1770's port arms: the served arm with attention multiplies at HiFi4
+    mmk = (KEY_MM, "MINIMAX_H3_QKV_MM_FIDELITY", "MINIMAX_H3_FF_UP_MM_FIDELITY")
+    want = {None: (None, None, None), "mm4": ("HiFi4", None, None), "mm4all": ("HiFi4",) * 3}
+    if mm not in want or (mm and arm != "served"):
+        return f"T1770_MM={mm} on arm {arm}: it is mm4 or mm4all, on the served arm only"
+    if tuple(env.get(k) for k in mmk) != want[mm]:
+        return f"T1770_MM={mm} wants {', '.join(mmk)} = {want[mm]}, the environment has {tuple(env.get(k) for k in mmk)}"
+    for k in (KEY_PV, LOWRES_KEYS[2]):
         if env.get(k) is not None:
             return f"{k}={env.get(k)} is set: no arm of task 1700 sets it"
     clips = [c for c in todo if not c["swap"]]
@@ -964,7 +971,41 @@ def _render(pipeline, c, req, image, first, last):
         except Exception as e:  # noqa: BLE001
             logger.info(f"T1740 swap write failed: {type(e).__name__}: {e}"[:400])
     logger.info(f"T1205 clip {name}: {json.dumps({k: v for k, v in rec.items() if k not in ('step_t', 'marks')})}")
+    logger.info(f"T1770 mm arm={os.environ.get('T1770_MM') or 'stock'} {name} {_mm_line(pipeline)}")
     return time.perf_counter() - t
+
+
+def _mm4_patch():
+    """t1770: every attention's SDPA compute config at HiFi4 (the exp ring op of the served path takes its multiply
+    fidelity from it, not from MINIMAX_H3_SDPA_MM_FIDELITY). Class-level, before the pipeline builds its modules."""
+    from models.tt_dit.models.transformers.minimax_h3 import attention_minimax_h3 as am
+
+    init0 = am.MiniMaxH3Attention.__init__
+
+    def init(self, *a, **kw):
+        init0(self, *a, **kw)
+        self.sdpa_compute_kernel_config = ttnn.init_device_compute_kernel_config(
+            self.mesh_device.arch(), math_fidelity=ttnn.MathFidelity.HiFi4, math_approx_mode=False, fp32_dest_acc_en=False
+        )
+
+    am.MiniMaxH3Attention.__init__ = init
+
+
+def _mm_line(pipeline):
+    """t1770: what the first block's attention is built with (read only; stock logs it too)."""
+    try:
+        tr = getattr(pipeline, "_transformer", None)
+        block = next(iter(getattr(tr, "transformer_blocks", None) or []), None)
+        attn = getattr(block, "attn", None)
+        f = lambda o, n: str(getattr(getattr(o, n, None), "math_fidelity", None)).split(".")[-1]
+        n = sum(1 for b in tr.transformer_blocks if f(b.attn, "sdpa_compute_kernel_config") == "HiFi4")
+        return (
+            f"exp_ring={getattr(attn, 'use_exp_ring_sdpa', None)} sdpa_cfg={f(attn, 'sdpa_compute_kernel_config')} "
+            f"blocks_hifi4={n}/{len(tr.transformer_blocks)} sdpa_mm={str(getattr(attn, 'sdpa_matmul_fidelity', None)).split('.')[-1]} "
+            f"qkv={f(attn, 'qkv_compute_kernel_config')} ff1={f(block, 'ff1_compute_kernel_config')}"
+        )
+    except Exception as e:  # a failed read fails the arm's check in job1740.sh, never the clip
+        return f"unread ({type(e).__name__}: {e})"
 
 
 def served_ladder(pipeline):
@@ -1027,6 +1068,8 @@ def _run_plan(mesh_device):
     if FIRST in ("hyperflow", "lightx2v"):
         lora = ADAPTER if FIRST == "hyperflow" else LIGHT
         assert lora and Path(lora).is_file(), f"no adapter file for {FIRST}: '{lora}'"
+        if os.environ.get("T1770_MM"):
+            _mm4_patch()
         pipeline = pt.MiniMaxH3TurboPipeline.create_pipeline(**common, lora_path=lora, lora_strength=1.0)
     else:
         vsa = {"vsa_config": pm.MiniMaxH3VSAConfig(sparsity=float(VSA))} if VSA else {}
