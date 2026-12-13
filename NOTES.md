@@ -181,3 +181,35 @@ Next run, in order:
   origin/ltx-rt` in the land worktree, ponytail review on a4e6f5094eea, `ttp push`, landed note, sulphur note,
   serve line. Not done, follow-ups: in-place table update on 4x8 (0.09 s), the same rung on the quad ladder,
   rungs for the other served ref2va cells, the fl2v twin on blx04.
+
+## 16:13 PST (run 6707, after compaction 6): update of 16:05 PST acted on; the pair moves to f201
+
+Coordinator update 16:05 PST (binding): (1) warm-up of the padded length at load, note to sulphur; (2) the 0.09 s
+table rebuild: fix if small, else give its seconds; (3) size the twin first, build the rung only if the twin runs
+shorter; (4) blx04 is held by sulphur since 15:54 PST (hold file, read only): the before/after job goes to f201;
+(5) pair on the exact head before `ttp push`.
+
+Done:
+- blx04 chain `chain1717j2` was refused at submit by sulphur's hold (no job ran); stopped with `ttp detach --stop`.
+  `tt-project/t1717/job2.spec` is the blx04 spec, usable only once the hold lifts.
+- Twin sized by code: the 10 s 1344x768 first+last request on the t2va transformer packs just over 76800 and takes
+  rung 82688 of `MINIMAX_H3_BUCKET_LADDER_4X8` (base pipeline `_table_floor_rungs()` returns `()`; only Flash adds
+  77824). The audio-ref request takes 90368 on the ref2va ladder. So the twin runs shorter: the build condition
+  holds, the rung 80896 stays (land head a4e6f5094eea). To confirm from task 1707's `fl` rows (column seq_padded in
+  /home/smarton/fasth3/data/t1707/ROWS-BEFORE.tsv); none at 16:25 PST.
+- Warm-up: `warmup(references=...)` in the pipeline walks every rung of the pipeline's ladder, so the tree's own
+  warm-up covers the reference path and the new rung. No tree change. Note sent to sulphur with
+  `ttp note --reply 43880bc943f890c3` (queued): warm one 10 s 1344x768 first+last ref2va request per served cell.
+- Update point 2 (0.09 s table rebuild after the first shape change, `StateTensor._bound_before_traces` in
+  models/tt_dit/utils/tracing.py): not fixed here, it touches trace safety; follow-up with its 0.09 s a request.
+
+f201 lane (from task 1707's scripts, read only): T=/home/smarton/fasth3-f201, build $T/build-a29b7b89691c,
+$T/venv/bin/python, models $T/models/minimax-h3 and $T/models/lightx2v-h3-turbo, caches $T/cache/jit|dit,
+lock file $T/job.lock, base tree $T/tree-2b2e9aef9905. 1707's chain submits
+`ssh f201 "tt-device-mcp run-bg -w $T -t 600 --preemptable '<job> ...'"` through chain_job with
+CHAIN_BOX=f201 CHAIN_TASK=1707 under `ttp lock --timeout 1500 f201`.
+
+Next step: write `tt-project/t1717/job1717f.sh` (both arms in one job, before 2e1ce1686eb7 then after
+a4e6f5094eea, driver drive1717.py, own folder $T/t1717), stage with rsync --copy-dest, `ttp occupancy f201 --step
+test`, launch the chain detached, hand off `waiting` on its rc. RULE.txt names blx04; the box is now f201, the
+criteria stay.
