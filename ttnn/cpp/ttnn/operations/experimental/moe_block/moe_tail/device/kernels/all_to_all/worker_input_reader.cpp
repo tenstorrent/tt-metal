@@ -45,6 +45,10 @@ void kernel_main() {
         hidden_tiles = moe_block_args::arg(3);
     }
     constexpr uint32_t padding_args = 4;
+    PaddedRows padded_rows{};
+    if constexpr (skip_padding) {
+        padded_rows = read_padded_rows(padding_args, get_write_ptr(CB_PADDING_SCRATCH));
+    }
     for (uint32_t block = 0; block < row_blocks; ++block) {
         const auto rows =
             TensorAccessor(rows_args, rows_address + block * rows_block_stride_bytes, hidden_tiles * tile_row_bytes);
@@ -52,11 +56,16 @@ void kernel_main() {
         if constexpr (skip_padding) {  // (my live row tiles: to the compute in a CB_LIVE_ROW_TILES page, words 0 / 1)
             cb_reserve_back(CB_LIVE_ROW_TILES, 1);
             const uint32_t page = get_write_ptr(CB_LIVE_ROW_TILES);
-            live_mask =
-                read_live_row_tile_mask(padding_args, get_write_ptr(CB_PADDING_SCRATCH), owned_row_tiles, block);
+            live_mask = live_row_tile_mask(padded_rows, first_owned_row(padding_args, block), owned_row_tiles);
             reinterpret_cast<volatile tt_l1_ptr uint32_t*>(page)[0] = static_cast<uint32_t>(live_mask);
             reinterpret_cast<volatile tt_l1_ptr uint32_t*>(page)[1] = static_cast<uint32_t>(live_mask >> 32);
             cb_push_back(CB_LIVE_ROW_TILES, 1);
+            if (block == 0 && live_mask != 0) {
+                const uint32_t delay = moe_block_args::arg(padding_args + 7);
+                if (delay != 0) {
+                    riscv_wait(delay);
+                }
+            }
         }
         for (uint32_t row_tile = 0; row_tile < owned_row_tiles; ++row_tile) {
             if (!row_tile_is_live<skip_padding>(live_mask, row_tile)) {

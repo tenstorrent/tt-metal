@@ -177,19 +177,8 @@ TailDirection TailSchedule::direction(uint32_t source, uint32_t destination) con
 
 std::vector<Unit> TailSchedule::destinations(uint32_t source, TailDirection toward) const {
     std::vector<Unit> out;
-    if (!ring) {
-        if (toward == TailDirection::Forward) {
-            for (uint32_t destination = source + 1; destination < tp_size; ++destination) {
-                out.push_back({destination, 0});
-            }
-        } else {
-            for (uint32_t destination = source; destination-- > 0;) {
-                out.push_back({destination, 0});
-            }
-        }
-        return out;
-    }
-    for (uint32_t distance = 1; distance < tp_size; ++distance) {
+    // Start the longest path on each direction first. Respect the fabric's choice for ring ties.
+    for (uint32_t distance = tp_size - 1; distance > 0; --distance) {
         const uint32_t destination =
             toward == TailDirection::Forward ? (source + distance) % tp_size : (source + tp_size - distance) % tp_size;
         if (direction(source, destination) == toward) {
@@ -197,6 +186,18 @@ std::vector<Unit> TailSchedule::destinations(uint32_t source, TailDirection towa
         }
     }
     return out;
+}
+
+std::vector<uint32_t> TailSchedule::start_groups(uint32_t source) const {
+    std::vector<uint32_t> groups(tp_size);
+    for (auto direction : {TailDirection::Forward, TailDirection::Backward}) {
+        uint32_t rank = 0;
+        for (const auto& unit : destinations(source, direction)) {
+            groups[unit.position] = rank++;
+        }
+        groups[source] = std::max(groups[source], rank);
+    }
+    return groups;
 }
 
 std::vector<std::pair<uint32_t, uint32_t>> TailSchedule::run_list(uint32_t part, uint32_t link) const {
@@ -337,12 +338,42 @@ std::shared_ptr<const TailAllToAllPlan> make_tail_all_to_all_plan(
     }
     plan->port_union = CoreRangeSet(ranges);
     const auto grid = mesh.compute_with_storage_grid_size();
-    // Eight workers per destination shorten the first row and distribute its DRAM reads.
-    // Place the 32 workers in row order on the first free cores below or between the ports.
-    constexpr uint32_t columns = 6;
-    if (plan->has_fixed_routes() && grid.x * grid.y >= taken.size() + geometry.hidden_tiles / columns) {
-        plan->geometry.worker_columns = columns;
-        plan->geometry.num_workers = geometry.hidden_tiles / columns;
+    // Wide single-pass rings benefit from fewer workers. On lines and multi-pass rings,
+    // spread the first reads over at least 32 workers when the grid and tile divisors permit.
+    const uint32_t tiles_per_pass = geometry.pages_per_run * geometry.num_dram_banks;
+    if (!plan->ring || geometry.block_tiles > tiles_per_pass) {
+        constexpr uint32_t target_workers = 32;
+        for (uint32_t columns = geometry.worker_columns; columns > 0; --columns) {
+            const uint32_t workers = geometry.hidden_tiles / columns;
+            if (workers >= target_workers && geometry.block_tiles % columns == 0 &&
+                grid.x * grid.y >= taken.size() + workers) {
+                plan->geometry.worker_columns = columns;
+                plan->geometry.num_workers = workers;
+                break;
+            }
+        }
+    }
+
+    // A full bank pass sends one packet per bank. Choose a common slot count for the whole mesh
+    // that repeats each port's routes and allows the sender to release eight packets at a time.
+    if (geometry.block_tiles % tiles_per_pass == 0 && geometry.num_dram_banks % plan->num_links == 0) {
+        plan->packets_per_destination = geometry.block_tiles / (geometry.pages_per_run * plan->num_links);
+        constexpr uint32_t max_slots = 48, max_pages = 192;
+        uint32_t period = 8;
+        for (uint32_t source = 0; source < tp_size; ++source) {
+            for (auto dir : {TailDirection::Forward, TailDirection::Backward}) {
+                const auto count = static_cast<uint32_t>(plan->schedule.destinations(source, dir).size());
+                if (count > 0 && period <= max_slots) {
+                    period = std::lcm(period, count * plan->packets_per_destination);
+                }
+            }
+        }
+        // Bound storage for large periods. Such ports keep a route template per destination.
+        if (period <= max_slots && period * (geometry.pages_per_run + 1) <= max_pages) {
+            plan->packet_slots = std::max(plan->packet_slots, period);
+        } else {
+            plan->packets_per_destination = 0;
+        }
     }
     for (uint32_t y = 0; y < grid.y && plan->workers.size() < geometry.num_workers; ++y) {
         for (uint32_t x = 0; x < grid.x && plan->workers.size() < geometry.num_workers; ++x) {

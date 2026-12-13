@@ -1163,8 +1163,8 @@ tt::tt_metal::WorkloadDescriptor moe_tail_factory_detail::all_to_all_workload(
     const uint32_t slots = std::min(20u, total_rows);
     const uint32_t ready_words = (geometry.tp_size + 3u) / 4u * 4u;
     const uint32_t ready_bytes = slots * ready_words * sizeof(uint32_t);
-    // Each of the 16 port slots fits a packet plus a page for its inline fabric header.
-    const uint32_t staging_pages = 16 * (geometry.pages_per_run + 1);
+    // Each of the port slots fits a packet plus a page for its inline fabric header.
+    const uint32_t staging_pages = plan.packet_slots * (geometry.pages_per_run + 1);
     TT_FATAL(
         !skip_padding || geometry.owned_row_tiles <= 64,
         "moe_tail (all-to-all): a padded forward's {} row tiles a chip (at most 64)",
@@ -1304,7 +1304,9 @@ tt::tt_metal::WorkloadDescriptor moe_tail_factory_detail::all_to_all_workload(
         // (the port kernels' named compile-time args: port_common.hpp)
         const NamedArgs port_named_args = {
             {names::kStagingCb, CB_PORT_STAGING},
-            {names::kFixedRoutes, plan.has_fixed_routes()},
+            {names::kPacketsPerDestination, plan.packets_per_destination},
+            {names::kPacketSlots, plan.packet_slots},
+            {names::kTailLinks, plan.num_links},
             {names::kOutputSlots, slots},
             {names::kRecycleSlots, total_rows > slots},
             {names::kReadyWords, ready_words},
@@ -1331,11 +1333,7 @@ tt::tt_metal::WorkloadDescriptor moe_tail_factory_detail::all_to_all_workload(
 
         for (const auto& [port, core] : my_ports) {
             const auto [port_position, direction, link] = port;
-            auto destinations = schedule.destinations(position, direction);
-            if (plan.has_fixed_routes()) {
-                // Start two-hop transfers before the direct neighbor on the same link.
-                std::reverse(destinations.begin(), destinations.end());
-            }
+            const auto destinations = schedule.destinations(position, direction);
             TT_FATAL(
                 destinations.size() <= kMaxPortDestinations,
                 "moe_tail (all-to-all): a port's {} destinations",
@@ -1347,7 +1345,6 @@ tt::tt_metal::WorkloadDescriptor moe_tail_factory_detail::all_to_all_workload(
                   geometry.hidden_tiles,
                   geometry.block_tiles,
                   link,
-                  plan.num_links,
                   static_cast<uint32_t>(destinations.size())}) {
                 reader_args.push_back(value);
             }
@@ -1367,7 +1364,7 @@ tt::tt_metal::WorkloadDescriptor moe_tail_factory_detail::all_to_all_workload(
             }
             KernelDescriptor::RTArgList sender_args;
             sender_args.push_back(output_buffer);
-            for (uint32_t value : {position, geometry.owned_row_tiles, geometry.block_tiles, link, plan.num_links}) {
+            for (uint32_t value : {position, geometry.owned_row_tiles, geometry.block_tiles, link}) {
                 sender_args.push_back(value);
             }
             sender_args.push_back(arrival_buffer);
@@ -1426,8 +1423,7 @@ tt::tt_metal::WorkloadDescriptor moe_tail_factory_detail::all_to_all_workload(
             }
             KernelDescriptor::RTArgList reader_args;
             reader_args.push_back(geometry.num_workers);
-            for (uint32_t value :
-                 {geometry.owned_row_tiles, geometry.hidden_tiles, geometry.block_tiles, 0u, plan.num_links, 0u}) {
+            for (uint32_t value : {geometry.owned_row_tiles, geometry.hidden_tiles, geometry.block_tiles, 0u, 0u}) {
                 reader_args.push_back(value);
             }
             if (skip_padding) {
@@ -1436,7 +1432,7 @@ tt::tt_metal::WorkloadDescriptor moe_tail_factory_detail::all_to_all_workload(
             port_reader.emplace_runtime_args(core, reader_args);
             KernelDescriptor::RTArgList sender_args;
             sender_args.push_back(output_buffer);
-            for (uint32_t value : {position, geometry.owned_row_tiles, geometry.block_tiles, 0u, plan.num_links}) {
+            for (uint32_t value : {position, geometry.owned_row_tiles, geometry.block_tiles, 0u}) {
                 sender_args.push_back(value);
             }
             sender_args.push_back(arrival_buffer);
@@ -1459,6 +1455,8 @@ tt::tt_metal::WorkloadDescriptor moe_tail_factory_detail::all_to_all_workload(
                 carrying_port_xys.push_back(packed_xy(virtual_core(core)));
             }
         }
+        const auto groups = schedule.start_groups(position);
+        constexpr uint32_t spacing_cycles = 2100;
         for (uint32_t worker_index = 0; worker_index < plan.workers.size(); ++worker_index) {
             const CoreCoord& core = plan.workers[worker_index];
             const uint32_t first_column = worker_index * worker_columns;
@@ -1470,25 +1468,9 @@ tt::tt_metal::WorkloadDescriptor moe_tail_factory_detail::all_to_all_workload(
             if (skip_padding) {
                 padding_args(reader_args, mesh_row, position);
             }
-            // The first destinations on the two directions start together. Stagger the
-            // other DRAM bursts to keep those first packets moving. These measured cycle
-            // offsets only affect contention. Readiness still uses the worker counters.
-            uint32_t start_delay = 0;
-            if (!skip_padding) {
-                if (plan.has_fixed_routes() && worker_columns == 6) {
-                    constexpr uint32_t spacing_cycles = 2100;
-                    const uint32_t destination = first_column / geometry.block_tiles;
-                    const uint32_t far = (position + 2) % 4;
-                    if (destination == position) {
-                        start_delay = 2 * spacing_cycles;
-                    } else if (
-                        destination != far &&
-                        schedule.direction(position, destination) == schedule.direction(position, far)) {
-                        start_delay = spacing_cycles;
-                    }
-                }
-                reader_args.push_back(start_delay);
-            }
+            // Delays shape the initial DRAM burst. Only counters govern correctness.
+            const uint32_t start_delay = groups[first_column / geometry.block_tiles] * spacing_cycles;
+            reader_args.push_back(start_delay);
             worker_reader.emplace_runtime_args(core, reader_args);
             worker_compute.runtime_args.emplace_back(core, std::vector<uint32_t>{geometry.owned_row_tiles});
             KernelDescriptor::RTArgList writer_args;
@@ -1504,10 +1486,9 @@ tt::tt_metal::WorkloadDescriptor moe_tail_factory_detail::all_to_all_workload(
             writer_args.push_back(static_cast<uint32_t>(carrying_port_xys.size()));
             writer_args.append(carrying_port_xys);
             if (!skip_padding) {
-                // Keep these together without shifting the table's normal argument offsets.
                 writer_args.push_back(first_column);
-                writer_args.push_back(start_delay);
             }
+            writer_args.push_back(start_delay);
             worker_writer.emplace_runtime_args(core, writer_args);
         }
 

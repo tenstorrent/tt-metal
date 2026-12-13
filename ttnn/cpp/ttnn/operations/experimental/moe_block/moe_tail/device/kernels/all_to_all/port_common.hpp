@@ -18,8 +18,11 @@ constexpr uint32_t staging_cb = get_named_compile_time_arg_val(moe_tail_named_ar
 // a run: up to pages_per_run pages of one DRAM bank (the fabric's max payload / a tile)
 constexpr uint32_t pages_per_run = get_named_compile_time_arg_val(moe_tail_named_args::kPagesPerRun);
 constexpr uint32_t num_dram_banks = get_named_compile_time_arg_val(moe_tail_named_args::kNumDramBanks);
-// One inline header and one payload per slot. The fixed TP4 schedule can reuse routes every 16 slots.
-constexpr bool fixed_routes = get_named_compile_time_arg_val(moe_tail_named_args::kFixedRoutes) != 0;
+// Each link interleaves one subset of banks. Complete passes have a constant packet count.
+constexpr uint32_t packets_per_destination =
+    get_named_compile_time_arg_val(moe_tail_named_args::kPacketsPerDestination);
+constexpr uint32_t packet_slots = get_named_compile_time_arg_val(moe_tail_named_args::kPacketSlots);
+constexpr uint32_t num_links = get_named_compile_time_arg_val(moe_tail_named_args::kTailLinks);
 constexpr uint32_t header_pages = 1;
 constexpr uint32_t packet_pages = pages_per_run + header_pages;
 // a fused arrival increment every arrival_increment_every runs of a destination (and on its last)
@@ -39,19 +42,14 @@ constexpr uint32_t CB_Z_READY = 5, ZERO_GATE_SEM = 0;
 // bank_offset + pages_per_run num_dram_banks, ..): callback(run_first_page, pages)
 template <typename Callback>
 FORCE_INLINE void for_each_run(
-    uint32_t block_tiles,
-    uint32_t link,
-    uint32_t num_links,
-    uint32_t part,
-    uint32_t destination_index,
-    Callback&& callback) {
-    if constexpr (fixed_routes) {
-        // Each link visits four banks twice. Rotate the second destination by one bank
-        // on this link so the two inbound streams do not issue in lockstep.
-        static_assert(!fixed_routes || (pages_per_run == 3 && num_dram_banks == 8));
-        for (uint32_t packet = 0; packet < 8; ++packet) {
-            const uint32_t bank = link + 2 * ((packet + destination_index) % 4);
-            callback(bank + (packet / 4) * pages_per_run * num_dram_banks, pages_per_run);
+    uint32_t block_tiles, uint32_t link, uint32_t part, uint32_t destination_index, Callback&& callback) {
+    if constexpr (packets_per_destination > 0) {
+        // Visit every bank on this link before starting its next packet. Rotate the initial
+        // bank so adjacent destinations do not issue in lockstep at the receiver.
+        constexpr uint32_t banks = num_dram_banks / num_links;
+        for (uint32_t packet = 0; packet < packets_per_destination; ++packet) {
+            const uint32_t bank = link + num_links * ((packet + destination_index) % banks);
+            callback(bank + (packet / banks) * pages_per_run * num_dram_banks, pages_per_run);
         }
         return;
     }
@@ -59,7 +57,8 @@ FORCE_INLINE void for_each_run(
     const uint32_t my_offsets = banks_used > link ? (banks_used - link + num_links - 1) / num_links : 0;
     const uint32_t first_offset = part == 2 ? my_offsets / 2 : 0, end_offset = part == 1 ? my_offsets / 2 : my_offsets;
     for (uint32_t i = first_offset; i < end_offset; ++i) {
-        const uint32_t bank_offset = link + i * num_links;
+        const uint32_t index = first_offset + (i - first_offset + destination_index) % (end_offset - first_offset);
+        const uint32_t bank_offset = link + index * num_links;
         for (uint32_t run_first_page = bank_offset; run_first_page < block_tiles;
              run_first_page += pages_per_run * num_dram_banks) {
             const uint32_t pages_left = (block_tiles - run_first_page + num_dram_banks - 1) / num_dram_banks;
