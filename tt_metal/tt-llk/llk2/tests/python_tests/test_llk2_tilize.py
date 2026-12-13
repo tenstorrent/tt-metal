@@ -26,24 +26,27 @@ SECTIONS = 2
 @dataclass
 class LLK2_TILIZE_SHAPE(TemplateParameter):
     tiles_x: int
+    interleaved: bool
 
     def convert_to_cpp(self) -> str:
         return (
             f"constexpr std::uint32_t TILES_X = {self.tiles_x};\n"
+            f"constexpr bool INTERLEAVED = {str(self.interleaved).lower()};\n"
             f"constexpr std::uint32_t SECTIONS = {SECTIONS};"
         )
 
 
 def _cases():
     cases = []
-    for fmt, dest_acc in (
-        (DataFormat.Float16_b, DestAccumulation.No),
-        (DataFormat.Float16_b, DestAccumulation.Yes),
-        (DataFormat.Float32, DestAccumulation.Yes),
+    for fmt, dest_acc, interleaved in (
+        (DataFormat.Float16_b, DestAccumulation.No, False),
+        (DataFormat.Float16_b, DestAccumulation.No, True),
+        (DataFormat.Float16_b, DestAccumulation.Yes, False),
+        (DataFormat.Float32, DestAccumulation.Yes, True),  # straight to Dest: interleaved only
     ):
         for tiles_x in (1, 2, 4):
             if tiles_x <= DEST_HALF_TILES[dest_acc]:
-                cases.append((fmt, dest_acc, tiles_x))
+                cases.append((fmt, dest_acc, interleaved, tiles_x))
     return cases
 
 
@@ -51,7 +54,7 @@ def _cases():
 def test_llk2_tilize(case):
     if isinstance(case, tuple) and len(case) == 1:
         (case,) = case
-    fmt, dest_acc, tiles_x = case
+    fmt, dest_acc, interleaved, tiles_x = case
     formats = InputOutputFormat(fmt, fmt)
     unpack_to_dest = fmt == DataFormat.Float32 and dest_acc == DestAccumulation.Yes
     dims = [TILE_DIM, tiles_x * TILE_DIM]
@@ -69,7 +72,7 @@ def test_llk2_tilize(case):
     configuration = TestConfig(
         cpp_source("llk2_tilize_compute_api_test.cpp"),
         formats,
-        templates=[DEST_SYNC(), LLK2_TILIZE_SHAPE(tiles_x)],
+        templates=[DEST_SYNC(), LLK2_TILIZE_SHAPE(tiles_x, interleaved)],
         runtimes=[],
         variant_stimuli=StimuliConfig(
             src_A,

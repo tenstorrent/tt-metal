@@ -5,7 +5,8 @@
 // Compute API test: llk::copy<.tilize> on Tensors, one kernel body for all three threads (llk2.ext.tilize,
 // llk2.ext.tilize32). The input is one tile row stored row-major (32 rows of TILES_X * 32 datums); the output is its
 // tiles. Float16_b goes through SrcA and is packed as is; Float32 from a buffer that unpacks to Dest, with a 32-bit
-// Dest, goes straight to Dest with its rows interleaved and is packed with pack<.interleaved_rows>. Done SECTIONS
+// Dest, goes straight to Dest with its rows interleaved and is packed with pack<.interleaved_rows>; Float16_b may
+// do the same through SrcA (INTERLEAVED). Done SECTIONS
 // times, each into the next Dest section and to its own copy of the output.
 
 #include <cstdint>
@@ -34,10 +35,11 @@ inline constexpr auto& src_spec = llk::l1_spec<td, TILES_X * td, llk::L1Format {
 inline constexpr auto& out_spec = llk::l1_spec<td, TILES_X * td, out_format>;
 inline constexpr auto& acc_spec = llk::dst_spec<td, TILES_X * td, llk::kernel_dest_format>;
 
-constexpr llk::copy_modifiers tilize {.tilize = true};
+// INTERLEAVED: copy leaves the rows interleaved and pack writes them in face order (required straight to Dest).
+constexpr llk::copy_modifiers tilize {.tilize = true, .interleaved_rows = INTERLEAVED};
 inline constexpr const llk::Plan& plan = llk::resolved<llk::copy_op, src_spec, src_spec, tilize>.plan;
 static_assert((plan.in0.to == llk::Where::Dest) == unpack_to_dest, "straight to Dest exactly when the buffer unpacks to Dest");
-constexpr llk::pack_modifiers pack_mods {.interleaved_rows = plan.in0.to == llk::Where::Dest};
+constexpr llk::pack_modifiers pack_mods {.interleaved_rows = INTERLEAVED};
 
 void run_kernel(RUNTIME_PARAMETERS params)
 {

@@ -38,7 +38,9 @@
 // Dest). Float32 from a buffer that unpacks to Dest, with a 32-bit Dest: unpacker 0 makes each tile in tileize mode
 // as above, but writes it to Dest, exactly (no trip through 19-bit SrcA), and math only hands off. The rows stay as the
 // unpacker interleaves them (llk_lib/copy.h, "Tilize"): acc does NOT hold ordinary tiles, and the only op that may
-// read it is pack<.interleaved_rows>, which writes the faces in order (1.0's PackMode::Tilize). This is LLK 1.0's
+// read it is pack<.interleaved_rows>, which writes the faces in order (1.0's PackMode::Tilize). The call says so with
+// copy_modifiers::interleaved_rows (refused without it). Through SrcA (Float16_b) interleaved_rows is a choice: math
+// then moves the rows as they are (one MOVA2D transfer, as 1.0's tilize_block) and leaves the reorder to the packer. This is LLK 1.0's
 // tilize_block for the same CB (unpack_to_dest in llk_unpack_tilize.h, pack in PackMode::Tilize).
 //
 // Not ported: integer formats (through SrcA they need the integer datapath; to Dest only INT32 / UINT32 work),
@@ -83,7 +85,9 @@ constexpr bool copy_tilize_accepts(const Spec& src, const copy_modifiers& mods, 
     // Through SrcA the moves through SrcB carry BF16 (llk_lib/copy.h); straight to Dest nothing moves the datums.
     const bool format = src.format == DataFormat::Float16_b || (src.format == DataFormat::Float32 && copy_unpacks_to_dest(src, mods, settings));
     const bool pitch  = (mods.row_pitch_tiles == 0 || mods.row_pitch_tiles == copy_row_pitch_tiles(src)) && copy_row_pitch_bytes(src) % l1_word_bytes == 0;
-    return format && pitch && src.shape.sizes[TileY] == 1 && !mods.transpose;
+    // Straight to Dest the rows stay interleaved: the call must say so (interleaved_rows).
+    const bool rows = mods.interleaved_rows || src.format != DataFormat::Float32;
+    return format && pitch && rows && src.shape.sizes[TileY] == 1 && !mods.transpose;
 }
 
 /// Whether a copy goes through the FPU as SrcA + 0 (ELWADD with a cleared SrcB bank) instead of MOVA2D: a plain copy
@@ -116,7 +120,7 @@ constexpr Accepts copy_accepts(const Spec& src, const Spec&, const copy_modifier
     const bool storage = src.storage == Storage::L1;
     const bool tiles   = has_default_tiles(src.shape);
     // steps come from sizes, not strides; tilize: see copy_tilize_accepts
-    const bool layout = is_contiguous(src.shape) && (!mods.tilize || copy_tilize_accepts(src, mods, settings)) && (mods.tilize || mods.row_pitch_tiles == 0);
+    const bool layout = is_contiguous(src.shape) && (!mods.tilize || copy_tilize_accepts(src, mods, settings)) && (mods.tilize || (mods.row_pitch_tiles == 0 && !mods.interleaved_rows));
     // Integers: not ported.
     const bool formats = !is_integer_format(src.format) &&
                          (copy_unpacks_to_dest(src, mods, settings) || src_register_format(src.format, settings.dest_fp32) != DataFormat::Invalid);
@@ -168,8 +172,8 @@ constexpr Plan copy_plan(const Spec& src, const Spec&, const copy_modifiers& mod
         .row_pitch_bytes         = mods.tilize ? copy_row_pitch_bytes(src) : 0,
         // Tilize: math reorders each tile's rows through a SrcB bank (llk_lib/copy.h). A plain copy into a 32-bit Dest
         // adds a zero SrcB bank to each tile, as 1.0's datacopy (llk_lib/copy.h, copy_through_fpu).
-        // Tilize straight to Dest: math moves nothing, so no bank.
-        .src_b_bank_per_tile     = (mods.tilize && config.in0.where == Where::SrcA) || copy_adds_zero(config.in0.where, mods, is_32bit_format(config.result.format)),
+        // Tilize straight to Dest, or with the rows left interleaved: math reorders nothing, so no bank.
+        .src_b_bank_per_tile     = (mods.tilize && !mods.interleaved_rows && config.in0.where == Where::SrcA) || copy_adds_zero(config.in0.where, mods, is_32bit_format(config.result.format)),
     };
     const UnpackWalk walk {.steps = 1, .runs = 1, .tiles_per_run = work.tile_rows * work.tile_cols, .held = Where::None};
     const MathPlan math {
@@ -177,6 +181,7 @@ constexpr Plan copy_plan(const Spec& src, const Spec&, const copy_modifiers& mod
         .dest_fp32       = is_32bit_format(config.result.format),
         .format          = config.in0.format,
         .transpose_faces = mods.transpose,
+        .interleaved_rows = mods.tilize && mods.interleaved_rows,
     };
     return {
         .in0  = src_plan,

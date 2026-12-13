@@ -77,6 +77,11 @@ struct copy_modifiers
     /// src's: its block's width for a row_major_cols window (tensor/tensor.h), else its own width. 0: no check; any
     /// other value must equal it (resolver/copy.h refuses the call otherwise)
     std::uint32_t row_pitch_tiles = 0;
+    /// tilize only: leave each tile's rows as the unpacker's tileize mode interleaves them (face 0's row r at Dest row 2r,
+    /// face 1's at 2r + 1, faces 2 and 3 the same from row 32), for pack<.interleaved_rows> to write in face order
+    /// (LLK 1.0's tilize_block with PackMode::Tilize; extension llk2.ext.tilize32). Through SrcA it saves math the row
+    /// reorder; straight to Dest (Float32) it is required, as nothing there can reorder the rows
+    bool interleaved_rows = false;
 };
 
 /// Modifiers of every SFPU function (vec_silu, vec_tanh, vec_exp, ...): one family, one struct. What a function does

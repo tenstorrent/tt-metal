@@ -16,8 +16,9 @@
 //   const auto x = llk::copy<copy_modifiers{.tilize = true}>(llk::row_major_cols<8>(raw, c), acc);
 // .row_pitch_tiles is an optional check: 0, or src's pitch. A row_major_cols window goes to copy<.tilize> only.
 // Float16_b through SrcA; Float32 from a buffer that unpacks to Dest goes straight to Dest with a 32-bit Dest
-// (llk2.ext.tilize32), and its rows then stay interleaved: pack it with pack<pack_modifiers{.interleaved_rows = true}>
-// and nothing else (resolver/copy.h).
+// (llk2.ext.tilize32), where its rows stay interleaved: the call says .interleaved_rows = true, and only
+// pack<pack_modifiers{.interleaved_rows = true}> may read the result. Float16_b may take .interleaved_rows too (math
+// then skips the row reorder and leaves it to that pack). See resolver/copy.h.
 //
 // Tile i of src goes to tile i of acc. Replaces 1.0's copy_tile / copy_block (+ copy_init) and transpose_wh_tile
 // (+ transpose_wh_init).

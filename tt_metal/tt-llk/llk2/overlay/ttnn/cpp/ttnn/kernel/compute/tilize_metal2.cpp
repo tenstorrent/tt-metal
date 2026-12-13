@@ -12,18 +12,21 @@
 // per_core_block_tile_cnt pages, out reserves and pushes per_core_block_tile_cnt pages.
 //
 //   x = wait_front_deferred(in)              R-07: copy configures the unpacker, then waits for the block
-//   y = copy<.tilize>(x, a Dest section)     the block's tiles in Dest
-//   pack(y, reserve_back(out))               one pack for the block's pages (R-06)
+//   y = copy<.tilize, .interleaved_rows>(x, a Dest section)
+//                                            the block's tiles in Dest, each tile's rows as tileize mode interleaves them
+//   pack<.interleaved_rows>(y, reserve_back(out))
+//                                            one pack for the block's pages (R-06), faces written in order
 //
-// The two variants bert_tiny compiles, and what differs from 1.0 (no numerical difference intended in either):
-//   Float16_b in, 16-bit Dest   1.0 takes BH fast tilize (unpack in 8-row groups, MOVA2D, strided pack). llk2's
-//                               copy<.tilize> unpacks each tile in tileize mode, then MOVA2D / MOVD2B / MOVB2D put
-//                               its rows into face order (llk2.ext.tilize). Both are exact moves of BF16 datums.
+// The two variants bert_tiny compiles, and what differs from 1.0 (no numerical difference intended in either; both
+// are exact moves of the datums):
+//   Float16_b in, 16-bit Dest   1.0 takes BH fast tilize (unpack in 8-row groups, MOVA2D, strided pack). llk2
+//                               unpacks each tile in tileize mode to SrcA, moves it to Dest with MOVA2D as it is, and
+//                               the packer puts the rows in face order: 1.0's plain tilize_block with PackMode::Tilize
+//                               (llk2.ext.tilize32), not its fast tilize.
 //   Float32 in, 32-bit Dest     the input CB unpacks to Dest (the factories set UnpackToDest for every Float32
-//                               input), so copy<.tilize> unpacks straight to Dest in tileize mode and the packer
-//                               writes the interleaved rows in face order, pack<.interleaved_rows> (llk2.ext.tilize32).
-//                               1.0's tilize_block (Fp32Mode::Lossless) does the same: unpack to Dest, PackMode::Tilize.
-//                               1.0 packs tile by tile in separate Dest sections; llk2 packs the block from one.
+//                               input), so copy<.tilize> unpacks straight to Dest in tileize mode, and the packer
+//                               writes the faces in order. 1.0's tilize_block (Fp32Mode::Lossless) does the same.
+//   In both 1.0 packs tile by tile from separate Dest sections; llk2 packs the block from one.
 
 #if defined(OUT_SELF_LOOP)
 #include "ttnn/cpp/ttnn/kernel/compute/tilize_metal2.cpp"
@@ -65,9 +68,9 @@ inline constexpr const auto& in_spec  = llk::l1_spec<td, per_core_block_tile_cnt
 inline constexpr const auto& out_spec = llk::l1_spec<td, per_core_block_tile_cnt * td, LLK2_CB_ID_FORMAT(dfb::out)>;
 using AccRing = llk::DestRing<llk::dst_spec<td, per_core_block_tile_cnt * td, llk::kernel_dest_format>>;
 
-constexpr llk::copy_modifiers tilize {.tilize = true};
-/// Straight to Dest the rows stay interleaved: only pack<.interleaved_rows> reads them (compute_api/copy.h).
-constexpr llk::pack_modifiers pack_mods {.interleaved_rows = in_unpacks_to_dest};
+/// The rows stay interleaved in Dest, and only pack<.interleaved_rows> reads them (compute_api/copy.h).
+constexpr llk::copy_modifiers tilize {.tilize = true, .interleaved_rows = true};
+constexpr llk::pack_modifiers pack_mods {.interleaved_rows = true};
 
 } // namespace
 
