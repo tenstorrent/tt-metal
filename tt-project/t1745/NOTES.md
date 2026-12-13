@@ -11,19 +11,18 @@ State at 00:35 PST 12-13 (run 6850):
   `fasth3-score --list` (detached), table into /home/smarton/fasth3/private/best-timings/TABLE.md, pairs into
   /home/smarton/fasth3/private/console-compare/lines-1213/, note `ROWS console lines:`, DONE file, result.json.
 
-## State at 00:47 PST 12-13 (after the 4th compaction)
-
-- Console clips: all 13 saved (`console1745b`: "done 13 of 13"), each 1344x768, 243 frames, 24 fps, like our rows.
-  `ttc-lx-ex4s-a-s44r2` has the sha256 of `ttc-lx-ex4s-a-s44` (ba3d425512b5...): the seed is honoured. The service
-  took `last_image` (201) for first+last. Service's own run 16-18 s a clip, 19-21 s from submit to the final state
-  as we saw it. Table of records: `records1745.py` -> `/home/smarton/fasth3/data/console-lines/measures/console-records.json`.
-- Running detached: `chain1745` (`chain1745.sh`; log and rc in the run folder of run 6850; markers
-  `measures/CHAIN-<step>.done`, steps enc, lines-enc, b3-ours, bg, stills, lines-del, cam; a rerun resumes).
-- Next: when `CHAIN-enc.done` exists, start VBench: `ttp detach score1745 --idle-ok "waits on the scoring host" --
-  tt-project/harness/bin/fasth3-score --list /home/smarton/fasth3/data/console-lines/measures/vb.list`
-  (12 encoded clips, tags `t1745-ttc-<token>`, the three dimensions, logs `measures/vb-t1745-ttc-<token>.log`).
-- Then `table1745.py`: both sides from the rule files (t1712 measures `{lx,hf,fl,em-a,em-b,mys}.rule.txt`,
-  `lineD.json`, `bg-*.jsonl`, `ours.b3.txt`; Console `console-enc.rule.txt`, `console-enc.b3.txt`, `bg-*.jsonl`,
-  `vb-*.log`), the addendum's tolerances, the two columns per row; section into
-  `/home/smarton/fasth3/private/best-timings/TABLE.md`; pairs into
-  `/home/smarton/fasth3/private/console-compare/lines-1213/`; note `ROWS console lines:`; then the DONE file.
+## State at 00:50 PST 12-13 (after the 5th compaction)
+Done: addendum (RULE-add-console-1213.txt, before any Console clip was opened); 13 Console clips in
+/home/smarton/fasth3/data/console-lines/clips/ (1344x768, 243 frames, 24 fps: same as ours; the repeat of seed 44 has the
+same sha256, so the seed is honoured; first+last accepted); records in measures/console-records.json; the one encode of
+all 13 in enc/.
+Running detached (run folder tt-project/state/runs/6850):
+- chain1745 (chain1745.sh; markers measures/CHAIN-<step>.done; a rerun resumes): lines-enc, b3-ours, bg (15 pairs),
+  stills, lines-del, cam. Ends with CHAIN-END in chain1745.log.
+- score1745b: VBench of the 12 encoded clips (measures/vb.list, logs measures/vb-t1745-ttc-<token>.log, a `VB {json}` line
+  each). The first try (score1745) ended rc 75: the route to yyz2-c21u08 dropped (ssh forward refused), 0 scored;
+  restarted 00:49 PST when `fasth3-score-bean up` named yyz2-c31u02. If no route: line D stays open, said in the table.
+Next: table1745.py (parse both sides, tolerances of the addendum) -> measures/table1745.md; look at stills (line E);
+TABLE.md section in /home/smarton/fasth3/private/best-timings/TABLE.md (state line under line 155's heading, new
+`###` sub-section); pairs1745.sh -> /home/smarton/fasth3/private/console-compare/lines-1213/; note `ROWS console lines:`;
+DONE file /home/smarton/fasth3/data/console-lines/DONE; obligation o705 receipt; result.json (message for chat c3897f6).
