@@ -70,7 +70,7 @@ Earlier notes: tt-project/t1734/NOTES.md (runs 6815, 6860, 6939).
   `clips/`; probe rc 1. No new note from the serving project on this thread. Listed only.
 - Stage table not touched (nothing new to put in). No note sent. No device job, no measurement.
 
-## Run 7006 (09:15-09:30 PST 12-13): woken by the 09:15 PST line, no rows; asked sulphur once
+## Run 7006 (09:15-09:22 PST 12-13): woken by the 09:15 PST line, no rows; asked sulphur once
 - No rows. Read only, from the serving project's records:
   - Its note 54325d5475efd134 (07:53 PST, to another FastH3 task): f201 voice rows (10 s 1344x768, seeds 42-44,
     LightX2V twin and ErosMax v1t, four cases) "once f201's five-job proof passes, about 09:30 PST".
@@ -82,15 +82,15 @@ Earlier notes: tt-project/t1734/NOTES.md (runs 6815, 6860, 6939).
     No audio-reference request and no voice row ran. The driver puts H3 back on 54bc1bd94258 (recent-use
     hold, about 10:10 PST) and writes a failure text to `runs/32882/rows10640.rc` when it ends.
   - Its task 10640 is queued, waiting on that driver's rc file; its retry of the switch is not scheduled yet.
-- Sent one note: 8dd596079c9ba8c0 (09:21 PST, a reply on 0a2999830b360b92): when the f201 voice rows on
+- Sent one note: 8dd596079c9ba8c0 (09:20 PST, a reply on 0a2999830b360b92): when the f201 voice rows on
   b81e9c0ca24f run now and where they are written; asked that the rows name the release and whether its warm
   fix (task 10736) is in it, first audio-reference request after the load beside warm, LightX2V and
   h3-10eros-max-r2v, seed 44, the woman scene.
-- Stage table: a block 'State 09:25 PST 12-13' under 'Not known', bullet 'Any served row on a tree with the
+- Stage table: a block 'State 09:20 PST 12-13' under 'Not known', bullet 'Any served row on a tree with the
   cuts'. No row changed. No device job, no measurement.
 
 ## The wait
-`tt-project/t1759/wait-check.sh` (project root, called by its path; rc 1 at 09:27 PST). Exit 0 on: a reply from sulphur naming
+`tt-project/t1759/wait-check.sh` (project root, called by its path; rc 1 at 09:20 PST). Exit 0 on: a reply from sulphur naming
 47c67a735ecb116d that is newer than 0a2999830b360b92; a sulphur note to us newer than T0 (1797181218.2, its
 note cb662fe6cae2d597 of 09:00 PST) that names f201 with rows (a decimal seconds figure or a rows path) or a
 change of its plan; any newer reply on our ccb6e5d42339b0ea, 47c67a735ecb116d or 8dd596079c9ba8c0; a non-empty
