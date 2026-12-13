@@ -328,3 +328,28 @@ Next, in order:
 - Order o711 (message id 5191, voice overhead table, owner task 1749): names no Flash work; nothing changed here for it.
 - yyz2-c21u08: not to be used until Quad says it is clear.
 - Hand-off: retry_when = ttp detach --check on sw1736.rc and eqsw1736.rc (run 6841).
+
+## 02:12 PST 12-13, run 6896 (3rd compaction: state saved here)
+- eqsw1736 (run 6841) ended rc=1: the sweep arms' raw clips were only on the lane. eqsw2-1736.sh (commit 5e5aea57835a)
+  fetches them, then runs eq1736.sh per arm; started detached 02:03 PST in run 6896 (eqsw2-1736.log / .rc; markers
+  EQSW2_FETCH, EQSW2_ARM <arm> rc, EQSW2_END bad=). It queues behind eqa1736 (run 6841, sol5d1). Likely done 03:25 PST.
+- Sweep note SENT about 02:10 PST: private/flash-sol/rows/FL-SWEEP-forwards.txt. First sentence: no sweep arm holds
+  flicker, pulse and fur on first+last, so no preset; by the 01:04 PST addendum the best arm is SOL on forwards 5-6 at
+  tau 1.0 (9 seed reads / 6 means over; 13.90 / 13.57 / 13.59 s against stock 14.96 / 14.63 / 14.93-15.06 s), its
+  flicker still over on 3 of 3 seeds. Reads over per arm (seed reads / means): sol36 22/10, sol46 25/11, sol56 13/10,
+  sol36t10 16/12, sol46t10 11/9, sol56t10 9/6 (post/SWEEP-compact.txt). Seconds: post/after-rows-sweep.txt.
+  Tau moves the flicker more than the count of sparse forwards. All-6 at crf 23 stays 1.7-2.0 times stock.
+- eqnote1736.py: `python3 tt-project/t1736/eqnote1736.py <out>` makes the equal-encode table (crf 17 beside crf 23,
+  arm / stock per seed) from post/eq23/EQ-<arm>.txt; last line `EQNOTE1736 done=<n> pending=<m>` (8 arms).
+- pic6t10-1736 (run 6896, detached): `pic1736.sh sol6t10 mos-n243-f6-t`, the tau 1.0 all-6 text table and VBench
+  (seconds known: 9.72 / 9.75 / 9.89 s). Log / rc in run 6896.
+- Box hours: jobs g (514 s) and h (517 s) already on record (send1736.sh). Nothing owed.
+- Console columns: /home/smarton/fasth3/data/console-lines/DONE absent at 02:04 PST.
+- NEXT WAKE: 1 `grep EQSW2_ tt-project/state/runs/6896/eqsw2-1736.log`; then
+  `python3 tt-project/t1736/eqnote1736.py /home/smarton/fasth3/private/flash-sol/rows/FL-SWEEP-equal-encode.txt`,
+  check `EQNOTE1736 done=8 pending=0`, send as one note 'ROWS flash-sol forwards sweep, equal encodes:' that says
+  whether crf 23 changes the best-arm sentence; README.txt line. 2 `grep PIC1736_ .../6896/pic6t10-1736.log`, read
+  post/RULE-fl1736-sol6t10-vs-fl1736-stock*.txt and its VBench against stock's range over seeds 42-44; one short note.
+  3 Console better / level / worse columns if console-lines/DONE exists, else a follow-up. 4 `ttp obligation receipt`
+  o692 and o705. 5 result.json `done`: `python3 tt-project/t1736/scratch/mk_result.py <run dir> done
+  tt-project/t1736/scratch/extra-6896.json` (edit the extra file first: takes, arms, tried, followups).
