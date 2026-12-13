@@ -281,8 +281,11 @@ def prompt_reuse_key(
             image = reference.image
             return hashlib.sha256(f"{label}:{image.mode}:{image.size}".encode() + image.tobytes()).hexdigest()
         if reference.kind == "video":
-            sampled = np.stack(sample_reference_video_frames(reference.frames)[0])
-            return hashlib.sha256(f"{label}:{sampled.shape}".encode() + sampled.tobytes()).hexdigest()
+            digest = hashlib.sha256(label.encode())
+            for frame in sample_reference_video_frames(reference.frames)[0]:
+                digest.update(f"{frame.shape}".encode())
+                digest.update(np.ascontiguousarray(frame))
+            return digest.hexdigest()
         return label
 
     return (

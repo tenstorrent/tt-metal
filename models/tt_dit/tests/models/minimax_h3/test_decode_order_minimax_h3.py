@@ -152,7 +152,7 @@ def test_a_base_10_s_text_request_hands_its_step_cache_default_only_to_a_whole_s
     pipeline.transformer_config = {"patch_size": (1, 2, 2)}
     pipeline.vae_config = SimpleNamespace(spatial_compression_ratio=16, latent_channels=4)
     pipeline.audio_config["latent_channels"] = 3
-    pipeline.encode_prompt = lambda prompt, keyframes: (None, torch.ones(7, dtype=torch.long))
+    pipeline.encode_prompt = lambda prompt, keyframes, references=(): (None, torch.ones(7, dtype=torch.long))
     monkeypatch.setenv(PROMPT_REUSE_ENV, "0")  # the encode is a stand-in: nothing to keep
 
     pipeline("a prompt", num_frames=get_num_frames(10))
