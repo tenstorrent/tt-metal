@@ -29,3 +29,16 @@ Run dir of run 1: tt-project/state/runs/7073. No push (measurement, tables, note
 Build the sheet and the prompt (inputs under /home/smarton/fasth3/data/ref-cells-erosmax/in-novel), then
 RULE-sheet-novel.txt beside /home/smarton/fasth3/data/ref-cells-erosmax/RULE.txt (sha256 noted) before any clip,
 then the drivers, then the ErosMax job under `ttp lock yyz2-d30u08`.
+
+## 14:55 PST: sheet, prompt and rule done (4th compaction)
+- Sheet built: /home/smarton/fasth3/data/ref-cells-erosmax/in-novel/sheet.png by tt-project/t1789/sheet1789.py
+  (cat frames /tmp/t1789cat/f01..f09.jpg = every 30th frame of task 1762's clip
+  /home/smarton/fasth3/data/flash-still/out/t1762fl-served/t1762fl-served-st3s-n243-f6-t-s42.mp4; /tmp/t1789-garden0.png =
+  frame 0 of /home/smarton/fasth3/data/t1524/hfr-rfl/frames.yuv). Character: a ginger tabby cat with white paws.
+- in-novel/ holds sheet.png, first.png, last.png (task 1786's), prompt.txt (one text for cell and twin).
+- Rule written before any clip: tt-project/t1789/RULE-sheet-novel.txt = /home/smarton/fasth3/data/ref-cells-erosmax/RULE-sheet-novel.txt,
+  sha256 8f296ba3b20e6f7ac40893872e66b7e0d08186df0d081260e25ea8ae385cfd61.
+- Next: (1) note the sheet and rule sha; (2) check the order of prepared visual refs (sheet first?) in origin/ltx-rt
+  references.py for the same-noise hook; (3) drive1789.py (from t1786/drive1786.py: cell `novel`, prompt.txt, hook on
+  pm.draw_request_latents, noise sha256 per row), job1789.sh, send1789.sh, read script; (4) ErosMax job detached under
+  `ttp lock yyz2-d30u08`; (5) patched t1785 driver (arm `sht`) for LightX2V and HyperFlow; (6) reads, tables, ROWS/PATHS notes.

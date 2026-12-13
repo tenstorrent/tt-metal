@@ -1,0 +1,38 @@
+RULE-sheet-novel (2026-12-13 14:52 PST, task 1789; written before any clip of this task exists; not rewritten once one does)
+
+The case: start + last pictures (task 1786's hedgehog pictures, first.png ddf36130f52ada1779dc04408f4f3afb0e76dda7626cdb587046048c8f528b09, last.png 049fa3e5ff86617d4e222b9ed82dcef0bd5e95f528959837b2709008ee8ff101) with one sheet of
+reference pictures whose character, a ginger tabby cat with white paws, is in neither picture (sheet.png ddb278015f44d9152873579710d26941360191dd8ebb15582925b96db576e09d, built by
+tt-project/t1789/sheet1789.py from FastH3's own renders: the cat from task 1762's clip, the hose reel and the sign from
+task 1524's clip; the form of task 1786's sheet). One prompt (prompt.txt 89d014448a29c183392ce06724727ee8edf7aa4fee766711de59d1f7ef63649a), the same text for the cell and for its
+plain twin: it says "the cat" and names no colour or marking, so the cat's coat can only come from the sheet. In the
+cell the sheet is <Picture 1>; in the twin the same tag points at the start picture, which holds no cat.
+Models: ErosMax (v1t, one pass, 6 forwards), LightX2V (4 forwards, ref2v adapter v1.0 in the cell, fl2v adapter v1.3 in
+the twin) and HyperFlow (8 forwards), each as served, 10 s 1344x768 (243 frames), seeds 42, 43, 44, tree b5fe2096ada7.
+Noise: the cell and its twin of a seed start from the same video and audio noise (sha256 of both in each clip's row).
+As served the same seed is not the same noise, because the sheet's rows draw first; the driver draws the twin's stream
+(two picture blocks, video, audio) from the seed and the sheet's block from a second generator (seed + 3000003). Every
+such draw is a sample the served code could make.
+
+Held on a seed: the look at frames 8 / 24 / 60 / 120 / 180 / 235, beside the sheet, shows the sheet's character in the
+cell and not in the twin. The sheet's character is a cat with the sheet's coat: ginger (orange) tabby fur with white
+paws; a drawing style that follows the scene (3D animation) still counts, another coat (grey, brown, black, white,
+tortoiseshell) does not. If the twin draws a ginger tabby too, that seed is "not told apart", not held. No cat in the
+cell at any of the six frames: not held. The model holds the sheet at 3 of 3 seeds.
+Beside it, a first pass only (the look decides; a first-pass miss is reported with its numbers, never as the verdict):
+one similarity figure of the character's crop against the sheet's, cell against twin. Fur test: hue 8..52 degrees,
+saturation > 0.38, value > 0.25. Window: over the six look frames and over windows of 160x120, 240x180 and 320x240
+(stride 16), the one with the largest (fur share in the frame) - (fur share in the start picture, same window).
+Figure: the sum over bins of min(p, q), where p is the hue x saturation histogram (18 x 8 bins) of the pixels with
+saturation > 0.15 and value > 0.2 in the sheet's box x 540..760, y 30..235, normalised to 1, and q is the same
+histogram of the window, divided by all the window's pixels. 0 = nothing of the sheet cat's colours, 1 = the same
+colours filling the window. Read on the look frames as JPEG (quality 92) of the raw clip.
+
+Lines beside it, per model:
+- runs N of 3 (a clip that raised is its error, not a miss of the sheet).
+- luma lines are read on raw clips; the serving host corrects them for users
+  raw luma (mean stored Y) against the start picture at frames 0 / 8 / 24 / 120, and the last frame against the last
+  picture, cell and twin.
+- still-area flicker (h3_clip_measures.still_flicker of the tree) of the cell against its twin.
+- faults seen in the look (overlaps, smears, a changed sign, a cut to another scene, the sheet's door or step drawn).
+No seconds row is read (the seconds of these cells are on record from tasks 1785 and 1786). No VBench run.
+For LightX2V the serving project refuses this job kind today (pictures or video as reference with start + last).
