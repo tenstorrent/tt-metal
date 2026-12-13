@@ -119,11 +119,18 @@ WelfordReducePlan WelfordReduceDeviceOperation::WelfordReduceProgramFactory::sel
         plan.fp32_dest_acc_en && plan.tile_width == 32 && plan.tile_height == 32 && plan.W == plan.W_padded &&
         !operation_attributes.sub_core_grids &&
         device->get_active_sub_device_manager_id() == device->get_default_sub_device_manager_id()) {
+        // At higher grid occupancy the gather cost moves the crossover to wider rows.
+        constexpr std::uint32_t width_shard_low_occupancy_units = 4;
+        constexpr std::uint32_t low_occupancy_min_tiles = 16;
+        constexpr std::uint32_t eight_shard_min_tiles = 32;
+        constexpr std::uint32_t four_shard_min_tiles = 64;
+
         const auto grid = device->compute_with_storage_grid_size();
         // Split each output only when enough cores are idle to give every shard a full-width tile range.
         for (auto shards : {8u, 4u}) {
-            // At higher grid occupancy the gather cost moves the crossover to wider rows.
-            const uint32_t min_tiles = plan.num_work_units <= 4 ? 16 : (shards == 8 ? 32 : 64);
+            const std::uint32_t min_tiles = plan.num_work_units <= width_shard_low_occupancy_units
+                                                ? low_occupancy_min_tiles
+                                                : (shards == 8 ? eight_shard_min_tiles : four_shard_min_tiles);
             if (plan.Wt < min_tiles || grid.x * grid.y / plan.num_work_units < shards || plan.Wt % shards != 0) {
                 continue;
             }
