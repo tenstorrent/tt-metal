@@ -33,3 +33,23 @@ Answer so far: NO. No code change. No device job ran; nothing was put on yyz2-d3
 The reference route itself (reference transformer + 4-step adapter, video shift 12, sigmas .973/.923/.8): the authors' code
 gives the same dip from the same PNGs through its own loader (-7.0/-28.3/-35.6 against ours -7.1/-22.9/-25.7 at frames 8/24/120).
 In t1524 lxr-fl the anchored frames sit at the pictures' level (121.9 and 121.8) and only the middle dips (90.8 at frame 24).
+
+## State at 15:49 PST (after the 5th compaction)
+
+Main CPU run ended rc 0 (`colour1795r`, resume mode); `/home/smarton/fasth3/data/ref-colour/colour1795.json` is whole.
+- device rows of record (t1524 lxr-fl anchors.pt, reference route) against CPU fp32 start-picture rows:
+  first PCC 0.999938, max abs 0.581, mean offset 0.0005; last PCC 0.999948, max abs 0.564, mean offset 0.0006.
+- video files as reference (frame 12 against the PNG; our decode = the authors' decode in every file):
+  own export luma -1.26, rows PCC 0.9909; BT.709 limited tagged -1.28; BT.709 limited untagged +1.33 with a
+  green tint (+2.4 G; read as BT.601); full-range tagged -0.74 / -0.78. All about 1 level: not the 46-65 level dip.
+- record lxr-fl seed 44 (raw clip Y mean): frame 0 121.90 (-3.1 from the first picture), 8 112.57, 24 90.76,
+  120 91.00, 242 121.80 (-2.3 from the last picture).
+- signatures on this picture (mean luma): range mismatch only -1.6 / +1.8; gamma -50.6 / +46.5.
+  So the mean alone cannot exclude a range step at the anchors: frames1795.py fits the tone line (slope).
+
+Next, in order (one CPU process at a time, each seconds):
+1. `fasth3-cpu <ref venv python> tt-project/t1795/colour1795b.py <worktree>` -> colour1795b.json (whole tensors).
+2. `fasth3-cpu <ref venv python> tt-project/t1795/frames1795.py` -> frames1795.json (slope of frame 0 / last frame
+   against the pictures, arms lx-fl, lxr-fl, lxr-rfl, hfr-fl, hfr-rfl).
+3. fix COLOUR.md.part3 (export/read bullet said "within 0.4": wrong) and 2e wording in page1795.py; run page1795.py.
+4. second `COLOUR` note; tp-commit t1795 files; `ttp obligation receipt o879`; result.json (done, no_push).
