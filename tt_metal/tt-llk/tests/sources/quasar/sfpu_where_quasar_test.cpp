@@ -2,9 +2,11 @@
 //
 // SPDX-License-Identifier: Apache-2.0
 //
-// Buffer layout: three input tiles in buffer_A (cond, true_val, false_val) are
-// staged into Dest[DST_INDEX + 0/1/2]. SFPU where writes the result to
-// Dest[DST_INDEX]; PACK reads that one tile into buffer_Res.
+// Buffer layout: TILE_CNT result tiles. buffer_A holds three operand tiles per
+// result tile (cond, true_val, false_val), back to back. Each result tile is one
+// Dest section: its operands are staged into Dest[DST_INDEX + 0/1/2], SFPU where
+// writes the result to Dest[DST_INDEX], and PACK writes that tile to
+// buffer_Res[tile].
 //
 // Two execution paths, selected by `unpack_to_dest`:
 //   * unpack_to_dest=true  — UNPACK writes Dest; SFPU reads/writes Dest; PACK reads Dest.
@@ -20,6 +22,9 @@
 #include "profiler.h"
 #include "quasar_test_common.h"
 #include "sfpu_stub.h"
+
+// Operand tiles staged per result tile: cond, true_val, false_val.
+constexpr std::uint32_t OPERAND_TILES_PER_RESULT = 3;
 
 #ifdef LLK_TRISC_UNPACK
 
@@ -44,7 +49,6 @@ void run_kernel(RUNTIME_PARAMETERS params)
     const std::uint32_t num_faces       = params.num_faces;
     const Operand& buffer_A             = params.buffer_A;
 #endif
-    LLK_ASSERT(TILE_CNT == 3, "Where stages three Dest tiles (cond, true, false)");
 
     {
         START_PERF_MEASURE("INIT")
@@ -72,7 +76,8 @@ void run_kernel(RUNTIME_PARAMETERS params)
         }
         else
         {
-            _llk_unpack_unary_operand_init_<UNPACKER_ENGINE_SEL, false /*transpose*/, is_fp32_dest_acc_en>(bfd_unpack, ckernel::DEFAULT_TENSOR_SHAPE, TILE_CNT);
+            _llk_unpack_unary_operand_init_<UNPACKER_ENGINE_SEL, false /*transpose*/, is_fp32_dest_acc_en>(
+                bfd_unpack, ckernel::DEFAULT_TENSOR_SHAPE, OPERAND_TILES_PER_RESULT);
         }
 
         if constexpr (PERF_RUN_TYPE != PerfRunType::L1_TO_L1)
@@ -91,28 +96,32 @@ void run_kernel(RUNTIME_PARAMETERS params)
             {
                 // Quasar's 32-bit A2D datacopy is ELWADD and consumes SrcA
                 // plus the dummy SrcB dvalid emitted by the unpack MOP.
-                _perf_unpack_loop_set_valid<true /*set_a*/, is_fp32_dest_acc_en>(LOOP_FACTOR * TILE_CNT);
+                _perf_unpack_loop_set_valid<true /*set_a*/, is_fp32_dest_acc_en>(LOOP_FACTOR * TILE_CNT * OPERAND_TILES_PER_RESULT);
             }
         }
         else if constexpr (PERF_RUN_TYPE != PerfRunType::PACK_ISOLATE)
         {
             for (std::uint32_t loop = 0; loop < LOOP_FACTOR; ++loop)
             {
-                if constexpr (unpack_to_dest && PERF_RUN_TYPE == PerfRunType::L1_TO_L1)
+                for (std::uint32_t tile = 0; tile < TILE_CNT; ++tile)
                 {
-                    _llk_tile_regs_borrow_<DstClient::MATH, DstClient::UNPACK>();
-                }
-                if constexpr (unpack_to_dest)
-                {
-                    _llk_unpack_unary_operand_to_dest_block_(0 /*l1_tile_idx*/, 0 /*dst_tile_idx*/, TILE_CNT);
-                }
-                else
-                {
-                    _llk_unpack_unary_operand_<UNPACKER_ENGINE_SEL>(0 /*l1_tile_idx*/, ckernel::DEFAULT_TENSOR_SHAPE);
-                }
-                if constexpr (unpack_to_dest && PERF_RUN_TYPE == PerfRunType::L1_TO_L1)
-                {
-                    _llk_tile_regs_return_<DstClient::MATH, DstClient::UNPACK>();
+                    const std::uint32_t l1_tile_idx = tile * OPERAND_TILES_PER_RESULT;
+                    if constexpr (unpack_to_dest && PERF_RUN_TYPE == PerfRunType::L1_TO_L1)
+                    {
+                        _llk_tile_regs_borrow_<DstClient::MATH, DstClient::UNPACK>();
+                    }
+                    if constexpr (unpack_to_dest)
+                    {
+                        _llk_unpack_unary_operand_to_dest_block_(l1_tile_idx, 0 /*dst_tile_idx*/, OPERAND_TILES_PER_RESULT);
+                    }
+                    else
+                    {
+                        _llk_unpack_unary_operand_<UNPACKER_ENGINE_SEL>(l1_tile_idx, ckernel::DEFAULT_TENSOR_SHAPE);
+                    }
+                    if constexpr (unpack_to_dest && PERF_RUN_TYPE == PerfRunType::L1_TO_L1)
+                    {
+                        _llk_tile_regs_return_<DstClient::MATH, DstClient::UNPACK>();
+                    }
                 }
             }
         }
@@ -150,8 +159,6 @@ void run_kernel(RUNTIME_PARAMETERS params)
     const std::uint32_t num_faces       = params.num_faces;
     const std::uint32_t DST_INDEX       = params.DST_INDEX;
 #endif
-    LLK_ASSERT(TILE_CNT == 3, "Where stages three Dest tiles (cond, true, false)");
-
     DataFormat src_format = static_cast<DataFormat>(formats.math);
 
     // compute_kernel_hw_startup work: production runs it before the op's init, so it stays out of INIT.
@@ -189,65 +196,68 @@ void run_kernel(RUNTIME_PARAMETERS params)
         {
             if constexpr (!unpack_to_dest)
             {
-                _perf_math_loop_clear_valid<true /*clear_a*/, is_fp32_dest_acc_en>(LOOP_FACTOR * TILE_CNT);
+                _perf_math_loop_clear_valid<true /*clear_a*/, is_fp32_dest_acc_en>(LOOP_FACTOR * TILE_CNT * OPERAND_TILES_PER_RESULT);
             }
         }
         else if constexpr (PERF_RUN_TYPE != PerfRunType::PACK_ISOLATE)
         {
             for (std::uint32_t loop = 0; loop < LOOP_FACTOR; ++loop)
             {
-                if constexpr (PERF_RUN_TYPE == PerfRunType::L1_TO_L1)
+                for (std::uint32_t tile = 0; tile < TILE_CNT; ++tile)
                 {
-                    _llk_math_wait_for_dest_available_();
-                }
-                if constexpr (!unpack_to_dest)
-                {
-                    for (std::uint32_t i = 0; i < TILE_CNT; ++i)
+                    if constexpr (PERF_RUN_TYPE == PerfRunType::L1_TO_L1)
                     {
-                        _llk_math_eltwise_unary_datacopy_(DST_INDEX + i);
+                        _llk_math_wait_for_dest_available_();
                     }
-                }
-                else if constexpr (PERF_RUN_TYPE == PerfRunType::L1_TO_L1)
-                {
-                    _llk_tile_regs_borrow_<DstClient::MATH, DstClient::UNPACK>();
-                    _llk_tile_regs_return_<DstClient::MATH, DstClient::UNPACK>();
-                }
+                    if constexpr (!unpack_to_dest)
+                    {
+                        for (std::uint32_t i = 0; i < OPERAND_TILES_PER_RESULT; ++i)
+                        {
+                            _llk_math_eltwise_unary_datacopy_(DST_INDEX + i);
+                        }
+                    }
+                    else if constexpr (PERF_RUN_TYPE == PerfRunType::L1_TO_L1)
+                    {
+                        _llk_tile_regs_borrow_<DstClient::MATH, DstClient::UNPACK>();
+                        _llk_tile_regs_return_<DstClient::MATH, DstClient::UNPACK>();
+                    }
 
-                // Runs calculate_where over the faces selected by VECTOR_MODE: cond=base+0,
-                // true_val=base+1, false_val=base+2, result written to base+0. Faces
-                // outside the selected set keep whatever the producer wrote into Dest before
-                // SFPU ran (the cond tile, here), so Python asserts only processed faces.
-                // The sfpmem load/store mode is a compile-time property of the kernel: Int32 uses INT32, others DEFAULT.
-                if (src_format == DataFormat::Int32)
-                {
-                    SFPU_TERNARY_CALL(
-                        dest_sync,
-                        is_fp32_dest_acc_en,
-                        calculate_where,
-                        (DataFormat::Int32, APPROX_MODE),
-                        DST_INDEX + 0u /*DST_IN0*/,
-                        DST_INDEX + 1u /*DST_IN1*/,
-                        DST_INDEX + 2u /*DST_IN2*/,
-                        DST_INDEX + 0u /*DST_OUT*/,
-                        VECTOR_MODE);
-                }
-                else
-                {
-                    SFPU_TERNARY_CALL(
-                        dest_sync,
-                        is_fp32_dest_acc_en,
-                        calculate_where,
-                        (DataFormat::Float32, APPROX_MODE),
-                        DST_INDEX + 0u /*DST_IN0*/,
-                        DST_INDEX + 1u /*DST_IN1*/,
-                        DST_INDEX + 2u /*DST_IN2*/,
-                        DST_INDEX + 0u /*DST_OUT*/,
-                        VECTOR_MODE);
-                }
+                    // Runs calculate_where over the faces selected by VECTOR_MODE: cond=base+0,
+                    // true_val=base+1, false_val=base+2, result written to base+0. Faces
+                    // outside the selected set keep whatever the producer wrote into Dest before
+                    // SFPU ran (the cond tile, here), so Python asserts only processed faces.
+                    // The sfpmem load/store mode is a compile-time property of the kernel: Int32 uses INT32, others DEFAULT.
+                    if (src_format == DataFormat::Int32)
+                    {
+                        SFPU_TERNARY_CALL(
+                            dest_sync,
+                            is_fp32_dest_acc_en,
+                            calculate_where,
+                            (DataFormat::Int32, APPROX_MODE),
+                            DST_INDEX + 0u /*DST_IN0*/,
+                            DST_INDEX + 1u /*DST_IN1*/,
+                            DST_INDEX + 2u /*DST_IN2*/,
+                            DST_INDEX + 0u /*DST_OUT*/,
+                            VECTOR_MODE);
+                    }
+                    else
+                    {
+                        SFPU_TERNARY_CALL(
+                            dest_sync,
+                            is_fp32_dest_acc_en,
+                            calculate_where,
+                            (DataFormat::Float32, APPROX_MODE),
+                            DST_INDEX + 0u /*DST_IN0*/,
+                            DST_INDEX + 1u /*DST_IN1*/,
+                            DST_INDEX + 2u /*DST_IN2*/,
+                            DST_INDEX + 0u /*DST_OUT*/,
+                            VECTOR_MODE);
+                    }
 
-                if constexpr (PERF_RUN_TYPE == PerfRunType::L1_TO_L1)
-                {
-                    _llk_math_dest_section_done_<dest_sync, is_fp32_dest_acc_en>();
+                    if constexpr (PERF_RUN_TYPE == PerfRunType::L1_TO_L1)
+                    {
+                        _llk_math_dest_section_done_<dest_sync, is_fp32_dest_acc_en>();
+                    }
                 }
             }
             // Drain every execution unit driven by T1 before PACK takes over.
@@ -275,6 +285,7 @@ void run_kernel(RUNTIME_PARAMETERS params)
     const FormatConfig& formats = params.formats;
 #endif
 #ifndef SPEED_OF_LIGHT
+    const std::uint32_t TILE_CNT        = params.TILE_CNT;
     const std::uint32_t LOOP_FACTOR     = params.LOOP_FACTOR;
     const std::uint32_t DST_INDEX       = params.DST_INDEX;
     const std::uint32_t TEST_FACE_R_DIM = params.TEST_FACE_R_DIM;
@@ -310,18 +321,21 @@ void run_kernel(RUNTIME_PARAMETERS params)
         {
             for (std::uint32_t loop = 0; loop < LOOP_FACTOR; ++loop)
             {
-                if constexpr (PERF_RUN_TYPE == PerfRunType::L1_TO_L1)
+                for (std::uint32_t tile = 0; tile < TILE_CNT; ++tile)
                 {
-                    _llk_packer_wait_for_math_done_();
-                }
-                _llk_pack_(DST_INDEX, 0 /*start_l1_tile_idx*/, ckernel::DEFAULT_TENSOR_SHAPE);
-                if constexpr (PERF_RUN_TYPE == PerfRunType::L1_TO_L1)
-                {
-                    _llk_pack_dest_semaphore_section_done_<p_pacr::PACK0, dest_sync, is_fp32_dest_acc_en>();
-                    // Drain this bank's dest-waited pack before issuing the next.
-                    // Queuing all LOOP_FACTOR packs into one tensix_sync makes the
-                    // TILE_LOOP ZONE_END wall-clock read return 0 on long SFPU ops.
-                    ckernel::wait_pack_idle();
+                    if constexpr (PERF_RUN_TYPE == PerfRunType::L1_TO_L1)
+                    {
+                        _llk_packer_wait_for_math_done_();
+                    }
+                    _llk_pack_(DST_INDEX, tile /*start_l1_tile_idx*/, ckernel::DEFAULT_TENSOR_SHAPE);
+                    if constexpr (PERF_RUN_TYPE == PerfRunType::L1_TO_L1)
+                    {
+                        _llk_pack_dest_semaphore_section_done_<p_pacr::PACK0, dest_sync, is_fp32_dest_acc_en>();
+                        // Drain this bank's dest-waited pack before issuing the next.
+                        // Queuing every pack into one tensix_sync makes the
+                        // TILE_LOOP ZONE_END wall-clock read return 0 on long SFPU ops.
+                        ckernel::wait_pack_idle();
+                    }
                 }
             }
         }

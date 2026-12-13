@@ -12,6 +12,7 @@ from helpers.golden_generators import (
     BroadcastGolden,
     get_golden_generator,
     quantize_input_to_unpack_format,
+    truncate_to_tf32,
 )
 from helpers.llk_params import (
     BlocksCalculationAlgorithm,
@@ -169,11 +170,6 @@ def get_valid_unpack_to_dest_bcast(formats, dest_acc, broadcast_type):
     ):
         return [True, False]
     return [default]
-
-
-def _truncate_to_tf32(src):
-    """The Float32 -> Tf32 unpack into SrcB drops the 13 low mantissa bits."""
-    return (src.view(torch.int32) & ~0x1FFF).view(torch.float32)
 
 
 def _inject_nan_and_negative_zero_into_column(
@@ -349,7 +345,7 @@ def _run_unpack_bcast_test(
         )
 
     if formats.input_format == DataFormat.Float32 and not unpack_to_dest:
-        src_A = _truncate_to_tf32(src_A)
+        src_A = truncate_to_tf32(src_A)
 
     if acc_to_dest is not None:
         golden_tensor = broadcast_golden(broadcast_type, src_B)
