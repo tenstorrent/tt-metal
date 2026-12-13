@@ -99,10 +99,8 @@ def _with_fpu_routes_for_16bit_input(variants, *, include_32bit_dest_fpu_route):
 def get_valid_formats_dest_acc(*, include_32bit_dest_fpu_route=False):
     """Float16_b/Float32 `where` variants, with the FPU routes for the Float16_b input.
 
-    The 32-bit Dest FPU route (Float16_b SrcA at dest_acc=Yes) is opt-in and only the
-    one-tile deterministic test sweeps it: on the Quasar perf model every multi-tile id of
-    that route stalls past the runner's 120 s watchdog (4 and 8 result tiles, three
-    attempts), while the one-tile ids pass. Tracked in
+    The 32-bit Dest FPU route (Float16_b SrcA at dest_acc=Yes) is opt-in: its
+    multi-tile ids stall on the Quasar perf model, tracked in
     https://github.com/tenstorrent/tt-metal/issues/69561.
     """
     formats = input_output_formats(
