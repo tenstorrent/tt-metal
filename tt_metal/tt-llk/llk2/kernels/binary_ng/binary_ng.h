@@ -19,14 +19,12 @@
 //   SFPU  copy a into Dest tile 0 and b into Dest tile 1 of one ring section (1.0 copy_tile to 2i and 2i + 1), a OP b
 //         on the SFPU into tile 0 (add/sub with NearestEven rounding, 1.0's DstRoundingMode::NearestEven), pack tile 0.
 
-// Configured state between calls (spec draft A1): an op skips its configure when its thread still holds the
-// configuration of the op's plan (llk2 compute_api/configured.h).
-#define LLK2_KEEP_CONFIGURED 1
-
 #include <cstdint>
+#include <utility>
 
 #include "api/compute/common.h"
 #include "api/dataflow/circular_buffer.h"
+#include "compute_api/configured.h"
 #include "compute_api/copy.h"
 #include "compute_api/dataflow.h"
 #include "compute_api/dest.h"
@@ -65,22 +63,28 @@ constexpr const llk::Spec& fpu_acc_spec   = llk::dst_spec<32, 32, fpu_dest_forma
 using FpuRing                             = llk::DestRing<fpu_acc_spec>;
 
 // y = xa OP xb into a fresh Dest tile, packed into cb_out (reserved, pushed).
-template <class A, class B, class Out>
+// Kept: the threads hold the configuration of this tile's ops (prepare_fpu, spec A1 scope form).
+template <bool Kept>
+inline constexpr llk::eltwise_binary_modifiers fpu_mods {llk::Broadcast::None, false, Kept};
+template <bool Kept>
+inline constexpr llk::pack_modifiers pack_mods {.kept = Kept};
+
+template <bool Kept = false, class A, class B, class Out>
 inline __attribute__((always_inline)) void fpu_tile(const A& xa, const B& xb, Out& cb_out)
 {
     auto acc = llk::reserve_back<FpuRing>();
     auto o   = llk::reserve_back<c_spec>(cb_out);
     if constexpr (op == op_add)
     {
-        llk::pack(llk::add(xa, xb, acc), o);
+        llk::pack<pack_mods<Kept>>(llk::add<fpu_mods<Kept>>(xa, xb, acc), o);
     }
     else if constexpr (op == op_sub)
     {
-        llk::pack(llk::sub(xa, xb, acc), o);
+        llk::pack<pack_mods<Kept>>(llk::sub<fpu_mods<Kept>>(xa, xb, acc), o);
     }
     else
     {
-        llk::pack(llk::mul(xa, xb, acc), o);
+        llk::pack<pack_mods<Kept>>(llk::mul<fpu_mods<Kept>>(xa, xb, acc), o);
     }
     llk::release(acc); // waits for the packer, gives the section back
     llk::release(o);   // then pushes the tile
@@ -98,27 +102,69 @@ using PairRing                       = llk::DestRing<pair_spec>;
 constexpr llk::vec_binary_modifiers nearest_even = llk::vec_binary_modifiers {llk::Broadcast::None, llk::Thread::Math, llk::Rounding::NearestEven};
 
 // a OP b on the SFPU, a and b copied from xa and xb, the result packed into cb_out (reserved, pushed).
-template <class A, class B, class Out>
+// Kept forms (spec A1 scope form, prepare_sfpu). The copies of a and b keep one configuration only when a and b
+// share a format (one plan); otherwise they configure per call.
+constexpr bool one_copy_plan = a_format == b_format;
+template <bool Kept>
+inline constexpr llk::copy_modifiers copy_mods {false, llk::Broadcast::None, true, false, Kept&& one_copy_plan};
+template <bool Kept>
+inline constexpr llk::vec_binary_modifiers vec_mods {
+    llk::Broadcast::None, llk::Thread::Math, op == op_mul ? llk::Rounding::Truncate : llk::Rounding::NearestEven, Kept};
+
+template <bool Kept = false, class A, class B, class Out>
 inline __attribute__((always_inline)) void sfpu_tile(const A& xa, const B& xb, Out& cb_out)
 {
     auto acc = llk::reserve_back<PairRing>();
-    auto ya  = llk::copy(xa, llk::tile(acc, 0));
-    auto yb  = llk::copy(xb, llk::tile(acc, 1));
+    auto ya  = llk::copy<copy_mods<Kept>>(xa, llk::tile(acc, 0));
+    auto yb  = llk::copy<copy_mods<Kept>>(xb, llk::tile(acc, 1));
     auto o   = llk::reserve_back<c_spec>(cb_out);
     if constexpr (op == op_add)
     {
-        llk::pack(llk::vec_add<nearest_even>(ya, yb), o);
+        llk::pack<pack_mods<Kept>>(llk::vec_add<vec_mods<Kept>>(ya, yb), o);
     }
     else if constexpr (op == op_sub)
     {
-        llk::pack(llk::vec_sub<nearest_even>(ya, yb), o);
+        llk::pack<pack_mods<Kept>>(llk::vec_sub<vec_mods<Kept>>(ya, yb), o);
     }
     else
     {
-        llk::pack(llk::vec_mul(ya, yb), o);
+        llk::pack<pack_mods<Kept>>(llk::vec_mul<vec_mods<Kept>>(ya, yb), o);
     }
     llk::release(acc); // waits for the packer, gives the section back
     llk::release(o);   // then pushes the tile
+}
+
+// Configure every thread for fpu_tile / sfpu_tile now, before any wait (1.0's init order); the tile calls then run
+// with Kept = true. The specs are those of the tensors the tile functions build (owners aside).
+inline __attribute__((always_inline)) void prepare_fpu()
+{
+    if constexpr (op == op_add)
+    {
+        llk::prepare_eltwise_binary<llk::add_op, fpu_mods<false>, a_spec, b_spec>();
+    }
+    else if constexpr (op == op_sub)
+    {
+        llk::prepare_eltwise_binary<llk::sub_op, fpu_mods<false>, a_spec, b_spec>();
+    }
+    else
+    {
+        llk::prepare_eltwise_binary<llk::mul_op, fpu_mods<false>, a_spec, b_spec>();
+    }
+    llk::prepare_pack<pack_mods<false>, fpu_acc_spec, c_spec>();
+}
+
+inline __attribute__((always_inline)) void prepare_sfpu()
+{
+    using PairAcc                       = decltype(llk::reserve_back<PairRing>());
+    constexpr const llk::Spec& one_spec = llk::spec_of<decltype(llk::tile(std::declval<const PairAcc&>(), 0u))>;
+    llk::prepare_copy<copy_mods<false>, a_spec, one_spec>();
+    if constexpr (!one_copy_plan)
+    {
+        llk::prepare_copy<copy_mods<false>, b_spec, one_spec>();
+    }
+    constexpr llk::BinaryOp bop = op == op_add ? llk::BinaryOp::Add : op == op_sub ? llk::BinaryOp::Sub : llk::BinaryOp::Mul;
+    llk::prepare_vec_binary<bop, vec_mods<false>, one_spec, one_spec>();
+    llk::prepare_pack<pack_mods<false>, one_spec, c_spec>();
 }
 
 } // namespace llk2_binary_ng

@@ -38,6 +38,9 @@ struct vec_binary_modifiers
     // vec_add and vec_sub with a 16-bit Dest. vec_mul always rounds to nearest-even there, as 1.0's mul does;
     // vec_max needs no rounding.
     Rounding round = Rounding::Truncate;
+    // Compile-time configured state (spec A1, scope form): the thread's SFPU holds this call's configuration
+    // (an llk::prepare_vec_binary or an earlier call of the same plan). Not with .bcast = Col.
+    bool kept = false;
 };
 
 // What a two-operand call hands the Resolver as its Mods.

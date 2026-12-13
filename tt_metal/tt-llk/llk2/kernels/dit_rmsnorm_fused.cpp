@@ -13,14 +13,15 @@
 // Named args: input_format, output_format, weight_format, rope_format (tt-metal DataFormat values). Defines:
 // LLK2_DEST_FP32 (must be 1: the op requires fp32_dest_acc_en), LLK2_MATH_FIDELITY.
 
-// Configured state between calls (spec draft A1): an op skips its configure when its thread still holds the
-// configuration of the op's plan (llk2 compute_api/configured.h).
-#define LLK2_KEEP_CONFIGURED 1
+// Configured state, compile-time scope form (spec A1): each streamed step configures its ops up front
+// (llk::prepare_*, before it waits for data, as 1.0's *_init calls do) and calls them with .kept = true.
 
 #include <cstdint>
+#include <utility>
 
 #include "api/compute/common.h"
 #include "api/dataflow/dataflow_buffer.h"
+#include "compute_api/configured.h"
 #include "tt_metal/tt-llk/llk2/kernels/dit_norm.h"
 #include "tt_metal/tt-llk/llk2/kernels/kernel_args.h"
 #include "ttnn/operations/common/shared_with_host/runtime_length.hpp"
@@ -108,6 +109,11 @@ constexpr const llk::Spec& acc_block  = llk::dst_spec<32, W, f32>;
 constexpr const llk::Spec& acc_tile   = llk::dst_spec<32, 32, f32>;
 constexpr const llk::Spec& acc_mm     = llk::dst_spec<W, 32, f32>;
 using BlockRing                       = llk::DestRing<acc_block>;
+// The spec of a weight block (a column view of the resident weight row) and whether the weight step's pack keeps
+// the scale step's pack configuration (both pack Float32 blocks).
+using WeightRowT                      = decltype(llk::peek_front<weight_row>(std::declval<DataflowBuffer&>()));
+constexpr const llk::Spec& gamma_spec = llk::spec_of<decltype(llk::cols<block_size>(std::declval<const WeightRowT&>(), 0u))>;
+constexpr bool gamma_pack_kept        = &weighted == &f32_block;
 using TileRing                        = llk::DestRing<acc_tile>;
 using MmRing                          = llk::DestRing<acc_mm>;
 
@@ -160,7 +166,9 @@ void kernel_main()
     for (std::uint32_t row = 0; row < num_tile_rows; ++row)
     {
         // ---- PRE: sum(x^2) of the row (first input pass) -> one stat tile, column 0 ----
-        norm::square_sum_streamed<in_block, BlockRing, f32_tile>(input, pre_intermediate, num_blocks);
+        llk::prepare_eltwise_binary<llk::mul_op, norm::plain, in_block, in_block>();
+        llk::prepare_pack<norm::sum_into_one_tile, acc_block, f32_tile>();
+        norm::square_sum_streamed<in_block, BlockRing, f32_tile, true>(input, pre_intermediate, num_blocks);
         if constexpr (is_tp_1)
         {
             norm::row_sum<f32_tile, TileRing, f32_tile>(pre_intermediate, scaler_sum, stats_gathered);
@@ -210,13 +218,21 @@ void kernel_main()
         {
             const std::uint32_t col = b * block_size;
             {
+                llk::prepare_eltwise_binary<llk::mul_op, norm::bcast_col, in_block, f32_tile>();
+                llk::prepare_pack<llk::pack_modifiers {}, acc_block, f32_block>();
                 auto x = llk::wait_front<in_block>(input);
-                norm::scale_rows<BlockRing, f32_block>(x, inv, intermediate);
+                norm::scale_rows<BlockRing, f32_block, true, true>(x, inv, intermediate);
                 llk::release(x);
             }
             {
+                // The weight step packs as the step before when its output is Float32 too (RoPE): kept as is.
+                llk::prepare_eltwise_binary<llk::mul_op, norm::bcast_row, f32_block, gamma_spec>();
+                if constexpr (!gamma_pack_kept)
+                {
+                    llk::prepare_pack<llk::pack_modifiers {}, acc_block, weighted>();
+                }
                 auto xn = llk::wait_front<f32_block>(intermediate);
-                norm::apply_gamma<BlockRing, weighted>(xn, llk::cols<block_size>(w, col), weighted_buf);
+                norm::apply_gamma<BlockRing, weighted, true, true>(xn, llk::cols<block_size>(w, col), weighted_buf);
                 llk::release(xn);
             }
             if constexpr (fuse_rope)

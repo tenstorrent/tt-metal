@@ -326,7 +326,39 @@ inline __attribute__((always_inline)) void vec_binary_execute(const std::uint32_
 #endif
 
 // The entry: a = a OP b over every tile of a (counts.rows x counts.cols) at Dest rows a and b, on thread On.
-template <Thread On, Plan Pl, class Counts>
+// Configured state of the SFPU (only for the check of a kept call): one tag per plan.
+template <vec_binary_params P>
+inline char vec_binary_configured_tag = 0;
+
+// The configure step of the entry (llk::prepare_vec_binary runs it alone). Kept: the thread's SFPU holds P's
+// configuration (configured.h, compile-time form): only the SFPU counter reset.
+template <Thread On, Plan Pl, bool Kept = false>
+inline __attribute__((always_inline)) void vec_binary_prepare()
+{
+    static_assert(On == Thread::Math || On == Thread::Pack, "the SFPU is driven from the math or the pack thread");
+    if constexpr (runs_on<On>)
+    {
+#if LLK2_SFPU_THREAD
+        constexpr vec_binary_params P = vec_binary_params_from(Pl);
+        if constexpr (Kept)
+        {
+            static_assert(P.bcast == Broadcast::None, "vec_binary: a kept call has no broadcast (Col records its replay per call)");
+            configured::check_kept_sfpu(&vec_binary_configured_tag<P>);
+            platform::sfpu_counters_reset();
+        }
+        else
+        {
+            vec_binary_configure<P>();
+            if constexpr (configured::enabled)
+            {
+                configured::held_sfpu = &vec_binary_configured_tag<P>;
+            }
+        }
+#endif
+    }
+}
+
+template <Thread On, Plan Pl, bool Kept = false, class Counts>
 inline __attribute__((always_inline)) void vec_binary(const Counts& counts, const std::uint32_t a, const std::uint32_t b)
 {
     static_assert(On == Thread::Math || On == Thread::Pack, "the SFPU is driven from the math or the pack thread");
@@ -334,7 +366,7 @@ inline __attribute__((always_inline)) void vec_binary(const Counts& counts, cons
     {
 #if LLK2_SFPU_THREAD
         constexpr vec_binary_params P = vec_binary_params_from(Pl);
-        vec_binary_configure<P>();
+        vec_binary_prepare<On, Pl, Kept>();
         vec_binary_execute<P>(a, b, counts.rows, counts.cols);
 #endif
     }

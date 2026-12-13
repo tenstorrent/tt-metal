@@ -41,7 +41,8 @@ inline constexpr std::uint32_t section_tiles = llk::llk_lib::dest_section_space 
 // ---- Tilize ----
 
 // One chunk of N tiles from tile column c0 of the row tensor x into the tile row o.
-template <llk::tilize_modifiers M, std::uint32_t N, class X, class O>
+// PackKept: the pack thread holds this chunk's pack configuration (spec A1 scope form: tilize_blocks prepared it).
+template <llk::tilize_modifiers M, std::uint32_t N, bool PackKept = false, class X, class O>
 inline void tilize_chunk(const X& x, const O& o, const std::uint32_t c0)
 {
     constexpr llk::Spec view              = llk::narrowed(X::spec, llk::Cols, N);
@@ -49,16 +50,25 @@ inline void tilize_chunk(const X& x, const O& o, const std::uint32_t c0)
     using Ring                            = llk::DestRing<llk::spec_object<llk::make_spec<32, 32 * N, dest_format, 32, 32>(llk::Storage::Dest)>>;
     auto acc                              = llk::reserve_back<Ring>();
     auto t                                = llk::tilize<M>(llk::cols<N>(x, c0), acc);
-    auto z                                = llk::pack<llk::pack_modifiers {}>(t, llk::cols<N>(o, c0));
+    auto z                                = llk::pack<llk::pack_modifiers {.kept = PackKept}>(t, llk::cols<N>(o, c0));
     (void)z;
     llk::release(t);
 }
 
 // One tile row of W tiles. The fast plan is 1.0's: bf16 rows at least 2 tiles wide with two Dest sections.
-template <llk::tilize_modifiers M, std::uint32_t W, class X, class O>
+// The fast plan is 1.0's: bf16 rows at least 2 tiles wide with two Dest sections.
+template <llk::tilize_modifiers M, std::uint32_t W, llk::DataFormat In>
+inline constexpr bool tilize_fast = !M.exact && In == llk::DataFormat::Float16_b && W > 1 && llk::kernel_settings.dest_sections == 2;
+
+// Plain plan: chunks of n tiles (a Dest section), the full ones packed with one pack configuration.
+template <std::uint32_t W>
+inline constexpr std::uint32_t tilize_chunk_tiles = W < section_tiles ? W : section_tiles;
+
+// PackKept (plain plan): the pack thread holds the full chunks' pack configuration (tilize_blocks prepared it).
+template <llk::tilize_modifiers M, std::uint32_t W, bool PackKept = false, class X, class O>
 inline void tilize_row(const X& x, const O& o)
 {
-    constexpr bool fast = !M.exact && X::spec.format == llk::DataFormat::Float16_b && W > 1 && llk::kernel_settings.dest_sections == 2;
+    constexpr bool fast = tilize_fast<M, W, X::spec.format>;
     if constexpr (fast)
     {
         // 1.0's fast_tilize_block: chunks of 4 while more than 5 remain, then 2 + 3 for 5, else the rest.
@@ -83,12 +93,13 @@ inline void tilize_row(const X& x, const O& o)
     }
     else
     {
-        constexpr std::uint32_t n    = W < section_tiles ? W : section_tiles;
+        constexpr std::uint32_t n    = tilize_chunk_tiles<W>;
         constexpr std::uint32_t full = W / n;
         constexpr std::uint32_t tail = W % n;
-        for (std::uint32_t k = 0; k < full; k++)
+        tilize_chunk<M, n>(x, o, 0);
+        for (std::uint32_t k = 1; k < full; k++)
         {
-            tilize_chunk<M, n>(x, o, n * k);
+            tilize_chunk<M, n, PackKept>(x, o, n * k);
         }
         if constexpr (tail != 0)
         {
@@ -103,11 +114,16 @@ inline void tilize_row(const X& x, const O& o)
 template <std::uint32_t W, llk::DataFormat In, llk::DataFormat Out, llk::tilize_modifiers M = llk::tilize_modifiers {}, class InBuf, class OutBuf>
 inline void tilize_blocks(InBuf& in, OutBuf& out, const std::uint32_t n)
 {
+    // Spec A1 scope form (plain plan): the full chunks' pack configured up front, before the row's wait (1.0
+    // configures the pack once, in its init); a tail chunk packs with its own configuration, so every row prepares.
+    constexpr bool fast        = tilize_fast<M, W, In>;
+    constexpr llk::Spec row_rm = llk::make_rows_spec<32, 32 * W, In>();
+    constexpr llk::Spec row_t  = llk::make_spec<32, 32 * W, Out, 32, 32>(llk::Storage::L1);
     for (std::uint32_t b = 0; b < n; ++b)
     {
-        auto x = llk::wait_front<llk::spec_object<llk::make_rows_spec<32, 32 * W, In>()>>(in);
-        auto o = llk::reserve_back<llk::spec_object<llk::make_spec<32, 32 * W, Out, 32, 32>(llk::Storage::L1)>>(out);
-        tilize_row<M, W>(x, o);
+        auto x = llk::wait_front<llk::spec_object<row_rm>>(in);
+        auto o = llk::reserve_back<llk::spec_object<row_t>>(out);
+        tilize_row<M, W, !fast>(x, o);
         llk::release(o);
         llk::release(x);
     }

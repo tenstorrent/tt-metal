@@ -19,13 +19,14 @@
 // The 1.0 defines FILL_LLK / FILL_WITH_VALUE_FLOAT and the named arg scalar_is_true are not used by this kernel
 // (nor by the 1.0 one).
 
-// Configured state between calls (spec draft A1): an op skips its configure when its thread still holds the
-// configuration of the op's plan (llk2 compute_api/configured.h).
-#define LLK2_KEEP_CONFIGURED 1
+// Configured state, compile-time scope form (spec A1): each step configures its ops up front (llk::prepare_*,
+// before it waits for data, as 1.0's *_init calls do) and calls them with .kept = true.
 
 #include <cstdint>
+#include <utility>
 
 #include "api/dataflow/dataflow_buffer.h"
+#include "compute_api/configured.h"
 #include "compute_api/copy.h"
 #include "compute_api/dataflow.h"
 #include "compute_api/dest.h"
@@ -78,6 +79,17 @@ constexpr const llk::Spec& acc_spec        = llk::dst_spec<32, 32 * 3, dest_form
 using BcastRing                            = llk::DestRing<bcast_dest_spec>;
 using AccRing                              = llk::DestRing<acc_spec>;
 
+// Kept forms (spec A1 scope form). Step 2's copies share one configuration when their formats match a's.
+constexpr llk::copy_modifiers row_bcast_kept {.bcast = llk::Broadcast::Row, .kept = true};
+constexpr llk::copy_modifiers plain_kept {.kept = true};
+constexpr llk::pack_modifiers pack_kept {.kept = true};
+constexpr bool b_kept               = b_format == a_format;
+constexpr bool bc_kept              = bcast_format == a_format;
+using AccT                          = decltype(llk::reserve_back<AccRing>());
+constexpr const llk::Spec& acc_tile = llk::spec_of<decltype(llk::tile(std::declval<const AccT&>(), 0u))>;
+// The output pack keeps the staging pack's configuration when it packs the same formats.
+constexpr bool out_pack_kept = out_format == bcast_format;
+
 } // namespace
 
 void kernel_main()
@@ -97,27 +109,34 @@ void kernel_main()
     {
         // 1. c's row 0 spread over the tile, staged in bcast_c.
         {
+            llk::prepare_copy<row_bcast, c_spec, bcast_dest_spec>();
+            llk::prepare_pack<llk::pack_modifiers {}, bcast_dest_spec, bcast_spec>();
             auto xc = llk::wait_front<c_spec>(in_c);
             auto bc = llk::reserve_back<bcast_spec>(bcast_c);
             auto d  = llk::reserve_back<BcastRing>();
-            auto yc = llk::copy<row_bcast>(xc, d);
-            llk::pack(yc, bc);
+            auto yc = llk::copy<row_bcast_kept>(xc, d);
+            llk::pack<pack_kept>(yc, bc);
             llk::release(bc);
             llk::release(d);
             llk::release(xc);
         }
 
         // 2. a + value * b * c on Dest 0, 1, 2; the result in Dest 0.
+        llk::prepare_copy<plain, a_spec, acc_tile>();
+        if constexpr (!out_pack_kept)
+        {
+            llk::prepare_pack<llk::pack_modifiers {}, acc_tile, out_spec>();
+        }
         auto xa  = llk::wait_front<a_spec>(in_a);
         auto xb  = llk::wait_front<b_spec>(in_b);
         auto xbc = llk::wait_front<bcast_spec>(bcast_c);
         auto acc = llk::reserve_back<AccRing>();
-        auto ya  = llk::copy(xa, llk::tile(acc, 0));
-        auto yb  = llk::copy(xb, llk::tile(acc, 1));
-        auto yc  = llk::copy(xbc, llk::tile(acc, 2));
+        auto ya  = llk::copy<plain_kept>(xa, llk::tile(acc, 0));
+        auto yb  = llk::copy<llk::copy_modifiers {.kept = b_kept}>(xb, llk::tile(acc, 1));
+        auto yc  = llk::copy<llk::copy_modifiers {.kept = bc_kept}>(xbc, llk::tile(acc, 2));
         auto z   = llk::vec_addcmul(ya, yb, yc, scalar_arg);
         auto o   = llk::reserve_back<out_spec>(out);
-        llk::pack(z, o);
+        llk::pack<pack_kept>(z, o);
         llk::release(acc);
         llk::release(o);
         llk::release(xa);

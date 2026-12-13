@@ -169,7 +169,8 @@ inline __attribute__((always_inline)) void check_kept([[maybe_unused]] const voi
     static_assert(LLK2_KEEP_CONFIGURED == 1, "LLK2_CHECK_KEPT needs LLK2_KEEP_CONFIGURED 1");
     if constexpr (enabled)
     {
-        while (held != tag)
+        // A volatile read: an empty loop on a plain one may be assumed to end (and be dropped).
+        while (*static_cast<const void* const volatile*>(&held) != tag)
         {
         }
     }
@@ -181,7 +182,7 @@ inline __attribute__((always_inline)) void check_kept_sfpu([[maybe_unused]] cons
 #if LLK2_CHECK_KEPT
     if constexpr (enabled)
     {
-        while (held_sfpu != tag)
+        while (*static_cast<const void* const volatile*>(&held_sfpu) != tag)
         {
         }
     }

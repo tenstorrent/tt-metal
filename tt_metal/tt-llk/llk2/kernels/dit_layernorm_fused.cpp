@@ -14,14 +14,15 @@
 // Named args: input_format, output_format, weight_format, bias_format (tt-metal DataFormat values). Defines:
 // LLK2_DEST_FP32 (must be 1: the op requires fp32_dest_acc_en), LLK2_MATH_FIDELITY.
 
-// Configured state between calls (spec draft A1): an op skips its configure when its thread still holds the
-// configuration of the op's plan (llk2 compute_api/configured.h).
-#define LLK2_KEEP_CONFIGURED 1
+// Configured state, compile-time scope form (spec A1): the streamed steps configure their ops up front
+// (llk::prepare_*, before they wait for data, as 1.0's *_init calls do) and call them with .kept = true.
 
 #include <cstdint>
+#include <utility>
 
 #include "api/compute/common.h"
 #include "api/dataflow/dataflow_buffer.h"
+#include "compute_api/configured.h"
 #include "compute_api/sync.h"
 #include "compute_api/vec_binary.h"
 #include "compute_api/vec_welford.h"
@@ -112,6 +113,24 @@ using PairRing                        = llk::DestRing<acc_pair>;
 // 1.0's copy_tile of a Float32 buffer (Default unpack mode: through SrcA as Tf32).
 constexpr llk::copy_modifiers through_srca = llk::copy_modifiers {false, llk::Broadcast::None, false};
 
+// Kept forms (spec A1 scope form).
+constexpr llk::copy_modifiers transpose_kept     = norm::kept_if<true>(norm::transpose_mods);
+constexpr llk::pack_modifiers pack_kept          = norm::kept_if<true>(llk::pack_modifiers {});
+constexpr llk::eltwise_binary_modifiers sub_kept = norm::kept_if<true>(norm::bcast_col);
+constexpr llk::eltwise_binary_modifiers add_kept = norm::kept_if<true>(norm::bcast_row);
+// The specs the prepared ops see: a Welford step's input (a column view of an input block) and Dest slots, a
+// weight and a bias block (column views of the resident rows).
+using InBlockT                        = decltype(llk::wait_front<in_block>(std::declval<DataflowBuffer&>()));
+using FourT                           = decltype(llk::reserve_back<FourRing>());
+constexpr const llk::Spec& wf_in_spec = llk::spec_of<decltype(llk::cols<wf_tiles>(std::declval<const InBlockT&>(), 0u))>;
+constexpr const llk::Spec& wf_x_spec  = llk::spec_of<decltype(llk::cols<wf_tiles>(std::declval<const FourT&>(), 0u))>;
+using WeightRowT                      = decltype(llk::peek_front<weight_row>(std::declval<DataflowBuffer&>()));
+using BiasRowT                        = decltype(llk::peek_front<bias_row>(std::declval<DataflowBuffer&>()));
+constexpr const llk::Spec& gamma_spec = llk::spec_of<decltype(llk::cols<block_size>(std::declval<const WeightRowT&>(), 0u))>;
+constexpr const llk::Spec& beta_spec  = llk::spec_of<decltype(llk::cols<block_size>(std::declval<const BiasRowT&>(), 0u))>;
+// The output pack keeps the Float32 steps' pack configuration when the output is Float32 too.
+constexpr bool out_pack_kept = &out_block == &f32_block;
+
 // 1 / K for the equal-count combine.
 constexpr std::uint32_t recip_k_bits = __builtin_bit_cast(std::uint32_t, 1.0f / static_cast<float>(ring_size));
 
@@ -165,12 +184,13 @@ void kernel_main()
             const auto x      = llk::cols<wf_tiles>(acc, 0);
             const auto x_sfpu = llk::as_owned<llk::Thread::Math, llk::Exu::Sfpu>(x);
             auto s0           = llk::copy<through_srca>(zero_state, llk::cols<2>(acc, wf_tiles));
+            llk::prepare_copy<norm::transpose_mods, wf_in_spec, wf_x_spec>();
             auto in0          = llk::wait_front<in_block>(input);
-            auto stats        = llk::vec_welford(llk::copy<norm::transpose_mods>(llk::cols<wf_tiles>(in0, 0), x), s0, recip, 0);
+            auto stats        = llk::vec_welford(llk::copy<transpose_kept>(llk::cols<wf_tiles>(in0, 0), x), s0, recip, 0);
             for (std::uint32_t c = wf_tiles; c < block_size; c += wf_tiles)
             {
                 llk::complete<llk::Thread::Math>(x_sfpu); // the SFPU is done with x before the next copy overwrites it
-                stats = llk::vec_welford(llk::copy<norm::transpose_mods>(llk::cols<wf_tiles>(in0, c), x), stats, recip, 32 * c);
+                stats = llk::vec_welford(llk::copy<transpose_kept>(llk::cols<wf_tiles>(in0, c), x), stats, recip, 32 * c);
             }
             llk::release(in0);
             for (std::uint32_t b = 1; b < num_blocks; ++b)
@@ -179,7 +199,7 @@ void kernel_main()
                 for (std::uint32_t c = 0; c < block_size; c += wf_tiles)
                 {
                     llk::complete<llk::Thread::Math>(x_sfpu);
-                    stats = llk::vec_welford(llk::copy<norm::transpose_mods>(llk::cols<wf_tiles>(in, c), x), stats, recip, 32 * (b * block_size + c));
+                    stats = llk::vec_welford(llk::copy<transpose_kept>(llk::cols<wf_tiles>(in, c), x), stats, recip, 32 * (b * block_size + c));
                 }
                 llk::release(in);
             }
@@ -279,30 +299,40 @@ void kernel_main()
         for (std::uint32_t b = 0; b < num_blocks; ++b)
         {
             const std::uint32_t col = b * block_size;
+            // Every step packs a Float32 block: one pack configuration for the first three steps.
             {
+                llk::prepare_eltwise_binary<llk::sub_op, norm::bcast_col, in_block, f32_tile>();
+                llk::prepare_pack<llk::pack_modifiers {}, acc_block, f32_block>();
                 auto x = llk::wait_front<in_block>(input);
-                auto y = llk::sub<norm::bcast_col>(x, mean, llk::reserve_back<BlockRing>());
+                auto y = llk::sub<sub_kept>(x, mean, llk::reserve_back<BlockRing>());
                 auto o = llk::reserve_back<f32_block>(xmm);
-                llk::pack(y, o);
+                llk::pack<pack_kept>(y, o);
                 llk::release(o);
                 llk::release(y);
                 llk::release(x);
             }
             {
+                llk::prepare_eltwise_binary<llk::mul_op, norm::bcast_col, f32_block, f32_tile>();
                 auto xm = llk::wait_front<f32_block>(xmm);
-                norm::scale_rows<BlockRing, f32_block>(xm, inv, intermediate);
+                norm::scale_rows<BlockRing, f32_block, true, true>(xm, inv, intermediate);
                 llk::release(xm);
             }
             {
+                llk::prepare_eltwise_binary<llk::mul_op, norm::bcast_row, f32_block, gamma_spec>();
                 auto xn = llk::wait_front<f32_block>(intermediate);
-                norm::apply_gamma<BlockRing, f32_block>(xn, llk::cols<block_size>(w, col), intermediate);
+                norm::apply_gamma<BlockRing, f32_block, true, true>(xn, llk::cols<block_size>(w, col), intermediate);
                 llk::release(xn);
             }
             {
+                llk::prepare_eltwise_binary<llk::add_op, norm::bcast_row, f32_block, beta_spec>();
+                if constexpr (!out_pack_kept)
+                {
+                    llk::prepare_pack<llk::pack_modifiers {}, acc_block, out_block>();
+                }
                 auto xw = llk::wait_front<f32_block>(intermediate);
-                auto y  = llk::add<norm::bcast_row>(xw, llk::cols<block_size>(bs, col), llk::reserve_back<BlockRing>());
+                auto y  = llk::add<add_kept>(xw, llk::cols<block_size>(bs, col), llk::reserve_back<BlockRing>());
                 auto o  = llk::reserve_back<out_block>(output);
-                llk::pack(y, o);
+                llk::pack<pack_kept>(y, o);
                 llk::release(o);
                 llk::release(y);
                 llk::release(xw);

@@ -431,7 +431,9 @@ namespace pack_detail
 
 // Configured state (llk_lib/configured.h): one tag per plan. A Tiled plan whose execute leaves the packer as
 // configure set it: sum_tiles switches L1 accumulation on mid-block, so only with a Runtime switch (set by every
-// execute) is it cacheable. Tilize results (DestRowPairs, DestStrided) always configure.
+// execute) is it cacheable. A DestRowPairs plan (tilize's result) packs tile by tile as a Tiled one, its program
+// (MOP, replay, address modifiers) left as configure set it: cacheable too. DestStrided always configures (its
+// execute moves the L1 address register the configure set).
 template <pack_params P>
 inline char configured_tag = 0;
 
@@ -446,7 +448,7 @@ constexpr pack_params configured_key(pack_params p)
 
 constexpr bool keeps_configuration(const pack_params& p)
 {
-    return p.src_layout == Layout::Tiled && !(p.sum_tiles && p.l1_acc != Toggle::Runtime);
+    return (p.src_layout == Layout::Tiled || p.src_layout == Layout::DestRowPairs) && !(p.sum_tiles && p.l1_acc != Toggle::Runtime);
 }
 
 // What a skipped configure still does: the counters from zero, as pack_configure ends.
