@@ -3467,7 +3467,7 @@ class MiniMaxH3Pipeline(PipelineAPIMixin):
                 canvas=(latent_height, latent_width),
             )
             if refine is not None:
-                video_rows = self._denoise_refine(
+                video_rows, audio_rows = self._denoise_refine(
                     transformer,
                     layout,
                     prompt_embeds,
@@ -4481,14 +4481,16 @@ class MiniMaxH3Pipeline(PipelineAPIMixin):
         noise: tuple[torch.Tensor, torch.Tensor],
         keep_color: bool = False,
         **job,
-    ) -> torch.Tensor:
+    ) -> tuple[torch.Tensor, torch.Tensor]:
         """The refine pass of `MINIMAX_H3_REFINE_STEPS` on its two schedules: the target rows go back to the grid's
         first sigma under fresh noise (`_refine_noise` of this `seed`) and are denoised from there, at this size.
-        Returns the video rows. The sound stays the first pass's: the pass steps a copy of the audio rows. `job` is
-        what `_denoise` takes of the job. `keep_color` is `policy.refine_color` of the request.
+        Returns the video rows and the sound's rows. The sound stays the first pass's, the pass steps a copy of the
+        audio rows, but for a request with a reference soundtrack: there the copy is the sound, its forwards at full
+        size having stepped it beside the clean reference rows. `job` is what `_denoise` takes of the job.
+        `keep_color` is `policy.refine_color` of the request.
         """
         video_noise, audio_noise = noise
-        audio_rows = audio_rows.clone()
+        first_pass_sound, audio_rows = audio_rows, audio_rows.clone()
         target, channels = layout.num_condition_video_rows, self.vae_config.latent_channels
         if keep_color:
             before = frame_color(video_rows[target:], num_latent_frames, channels)
@@ -4501,7 +4503,7 @@ class MiniMaxH3Pipeline(PipelineAPIMixin):
             nodes = self._pdd_refine_nodes()
             self._pdd_active = ({"video": nodes, "audio": nodes}, self._pdd_active[1])
         self._log(f"refine pass: {scheduler.num_inference_steps} forwards from sigma {scheduler.sigmas[0]:.3f}")
-        video_rows, _ = self._denoise(
+        video_rows, audio_rows = self._denoise(
             transformer,
             layout,
             prompt_embeds,
@@ -4523,7 +4525,7 @@ class MiniMaxH3Pipeline(PipelineAPIMixin):
             later = target + (len(video_rows) - target) // num_latent_frames
             video_rows[later:] = (video_rows[later:].unflatten(-1, (channels, -1)) + back[:, None]).flatten(-2)
             self._log("refine pass: the later frames' colour put back by one amount per channel")
-        return video_rows
+        return video_rows, audio_rows if layout.num_condition_audio_rows else first_pass_sound
 
     def _refine_noise(
         self, seed: int, num_latent_frames: int, latent_height: int, latent_width: int, num_audio_latents: int

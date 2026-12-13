@@ -195,7 +195,7 @@ def _refine(pipeline, stage=None):
     _lowres(pipeline, left=lambda scheduler: scheduler, stage=stage)
     pipeline._refine_schedulers = lambda: ("video schedule", "audio schedule")
     pipeline._refine_noise = lambda *shape: None
-    pipeline._denoise_refine = lambda transformer, layout, embeds, video, *rest, **kwargs: video
+    pipeline._denoise_refine = lambda transformer, layout, embeds, video, audio, *rest, **kwargs: (video, audio)
 
 
 def test_a_listed_job_asked_as_grid_points_decodes_at_32(monkeypatch):
