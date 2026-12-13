@@ -2114,6 +2114,20 @@ ProgramDescriptor SDPAOperation::SDPAProgramFactory::create_descriptor(
                     "llk2_cb_p", allocate_tile_cb(2 * ct[5], qk_im_tile_size, qk_im_df));
                 compute_desc.named_compile_time_args.emplace_back(
                     "llk2_cb_m", allocate_tile_cb(4, stats_tile_size, stats_df));
+                // 1 / rowsum of a group (two tiles), for the group-wise normalization.
+                compute_desc.named_compile_time_args.emplace_back(
+                    "llk2_cb_inv", allocate_tile_cb(2, im_tile_size, im_df));
+                // Experiment switches: LLK2_SDPA_DEFINES=NAME[,NAME...] defines each NAME=1 for the 2.0 kernel.
+                if (const char* list = std::getenv("LLK2_SDPA_DEFINES")) {
+                    std::string names(list);
+                    for (size_t at = 0; at < names.size();) {
+                        const size_t end = std::min(names.find(',', at), names.size());
+                        if (end > at) {
+                            compute_desc.defines.emplace_back(names.substr(at, end - at), "1");
+                        }
+                        at = end + 1;
+                    }
+                }
                 // Experiment switch: L's new part as P x a ones column on the FPU (the kernel's Sk ones tiles).
                 if (std::getenv("LLK2_SDPA_L_MATMUL") != nullptr) {
                     compute_desc.defines.emplace_back("LLK2_SDPA_L_MATMUL", "1");

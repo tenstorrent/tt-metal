@@ -535,6 +535,8 @@ void kernel_main()
         bufs.ones = &ones_buf;
         sdpa3::fill_ones(bufs, col_identity);
     }
+    DataflowBuffer inv_buf(get_named_compile_time_arg_val("llk2_cb_inv"));
+    bufs.inv                     = &inv_buf;
     const sdpa3::State halves[2] = {{&sum_A, &max_A, &out_im_A}, {&sum_B, &max_B, &out_im_B}};
     auto chunk_at                = [&](const std::uint32_t j)
     {

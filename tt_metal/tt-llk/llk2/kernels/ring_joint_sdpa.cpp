@@ -164,6 +164,8 @@ void kernel_main()
         bufs.ones = &ones_buf;
         sdpa3::fill_ones(bufs, col_identity);
     }
+    DataflowBuffer inv_buf(get_named_compile_time_arg_val("llk2_cb_inv"));
+    bufs.inv                     = &inv_buf;
     const sdpa3::State halves[2] = {{&sum_A, &max_A, &out_im_A}, {&sum_B, &max_B, &out_im_B}};
     const sdpa3::State staging_in {&sum_in, &max_in, &prev_out};
     const sdpa3::State staging_out {&sum_out, &max_out, &out};

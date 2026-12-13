@@ -43,6 +43,12 @@
 #include "compute_api/reduce.h"
 #include "compute_api/vec.h"
 #include "tt_metal/tt-llk/llk2/kernels/kernel_args.h"
+#if defined(LLK2_SDPA_ZONES)
+#include "api/debug/kernel_profiler.hpp" // measurement only (the factory's LLK2_SDPA_DEFINES)
+#define SDPA3_ZONE(name) DeviceZoneScopedN(name)
+#else
+#define SDPA3_ZONE(name)
+#endif
 
 namespace sdpa3
 {
@@ -62,6 +68,14 @@ inline constexpr std::uint32_t GR = 2; // Q tile rows of a group
 inline constexpr bool l_on_fpu = true;
 #else
 inline constexpr bool l_on_fpu = false;
+#endif
+// Normalization a group at a time, its multiply one pass late: 1 / rowsum of the group's two rows in one go right after
+// its U (the reciprocal on pack beside nothing that waits for it), and out = U x (1 / rowsum) in the next pass, after its
+// P || S blocks, when both are long in L1 (the factory's llk2_cb_inv, two tiles). Otherwise row by row, at once.
+#if defined(LLK2_SDPA_NORM_GROUP)
+inline constexpr bool norm_group = true;
+#else
+inline constexpr bool norm_group = false;
 #endif
 static_assert(Sq % GR == 0 && Sq >= 2 * GR, "the SDPA pipeline: whole groups, two of them in cb_s and cb_alpha");
 inline constexpr std::uint32_t G = Sq / GR;
@@ -98,6 +112,7 @@ inline constexpr const llk::Spec& u_row_spec    = llk::l1_spec<32, 32 * vDHt, im
 inline constexpr const llk::Spec& norm_row_spec = llk::l1_spec<32, 32 * vDHt, out_f>;
 inline constexpr const llk::Spec& tile_spec     = llk::l1_spec<32, 32, im_f>;
 inline constexpr const llk::Spec& ones_spec     = llk::l1_spec<32 * Sk, 32, im_f>; // Sk column-identity tiles
+inline constexpr const llk::Spec& norm_spec     = llk::l1_spec<32 * GR, 32 * vDHt, out_f>;
 
 // Dest
 using BlockRing = llk::DestRing<llk::dst_spec<32, 32 * BW, dest_f>>;
@@ -105,6 +120,8 @@ using URing     = llk::DestRing<llk::dst_spec<32 * GR, 32 * VW, dest_f>>;
 using StatRing  = llk::DestRing<llk::dst_spec<32 * GR, 32, dest_f>>;
 using TileRing  = llk::DestRing<llk::dst_spec<32, 32, dest_f>>;
 using RowRing   = llk::DestRing<llk::dst_spec<32, 32 * vDHt, dest_f>>;
+using GroupRing = llk::DestRing<llk::dst_spec<32 * GR, 32 * vDHt, dest_f>>;
+static_assert(!norm_group || GR * vDHt <= dest_tiles, "a group's output fits a Dest section");
 static_assert(vDHt <= dest_tiles, "an output row fits a Dest section");
 
 // Modifiers
@@ -167,6 +184,7 @@ struct Buffers
     DataflowBuffer* signal;       // a page when a chunk with Chunk::signal starts, or nullptr
     std::uint32_t mask_tile_addr; // the partial-key mask tile (L1, read on unpack)
     DataflowBuffer* ones = nullptr; // l_on_fpu: Sk column-identity tiles (filled once by fill_ones, never popped)
+    DataflowBuffer* inv  = nullptr; // norm_group: 1 / rowsum of a group (two tiles)
 };
 
 // l_on_fpu: the ones column, Sk copies of the column identity (ones in column 0), so P [GR, Sk] x ones gives each
@@ -316,6 +334,33 @@ inline void normalize_group(const Buffers& b, const State& w, const Ci& col_iden
     }
 }
 
+// norm_group, first half: 1 / rowsum(L) of the group at the front of w.sum -> b.inv (L popped).
+template <class Ci>
+inline void group_inverse(const Buffers& b, const State& w, const Ci& col_identity)
+{
+    const auto l   = llk::wait_front<stat_spec>(*w.sum);
+    const auto inv = llk::vec_recip<recip_cols>(llk::matmul(l, col_identity, llk::reserve_back<StatRing>()));
+    auto slot      = llk::reserve_back<stat_spec>(*b.inv);
+    llk::pack<plain>(inv, slot);
+    llk::release(inv);
+    llk::release(slot);
+    llk::release(l);
+}
+
+// norm_group, second half: out = U x (1 / rowsum) for the group at the front of w.out and b.inv (both popped).
+inline void group_output(const Buffers& b, const State& w)
+{
+    const auto inv = llk::wait_front<stat_spec>(*b.inv);
+    const auto u   = llk::wait_front<u_spec>(*w.out);
+    const auto y   = llk::mul<mul_col>(u, inv, llk::reserve_back<GroupRing>());
+    auto o         = llk::reserve_back<norm_spec>(*b.out);
+    llk::pack<plain>(y, o);
+    llk::release(y);
+    llk::release(o);
+    llk::release(u);
+    llk::release(inv);
+}
+
 // S of group g of a chunk, alone (the Q chunk's first unit: nothing to pair it with).
 template <class Qt>
 inline void group_scores(const Buffers& b, const Qt& q, const Chunk& c, const std::uint32_t g)
@@ -353,12 +398,17 @@ inline void q_chunk(const Buffers& b, const std::uint32_t n_chunks, ChunkAt&& ch
 {
     const auto q = llk::peek_front<q_spec>(*b.q);
     Chunk cc     = chunk_at(0);
-    group_scores(b, q, cc, 0);
-    group_max(b, cc, scaler);
-    if (!cc.first)
     {
-        group_alpha(b, cc);
+        SDPA3_ZONE("PRO");
+        group_scores(b, q, cc, 0);
+        group_max(b, cc, scaler);
+        if (!cc.first)
+        {
+            group_alpha(b, cc);
+        }
     }
+    bool out_pending = false; // norm_group: a group's out = U x (1 / rowsum) not issued yet
+    State out_of {};
 
     const std::uint32_t units = n_chunks * G;
     Chunk nc                  = cc;
@@ -374,6 +424,7 @@ inline void q_chunk(const Buffers& b, const std::uint32_t n_chunks, ChunkAt&& ch
 
         // P(cur) || S(next)
         {
+            SDPA3_ZONE("PASS");
             if (has_next && ng == 0 && nc.signal)
             {
                 b.signal->reserve_back(1);
@@ -390,6 +441,7 @@ inline void q_chunk(const Buffers& b, const std::uint32_t n_chunks, ChunkAt&& ch
             const std::uint32_t mb = pb > nb ? pb : nb;
             for (std::uint32_t i = 0; i < GR; ++i)
             {
+                SDPA3_ZONE("PS");
                 for (std::uint32_t blk = 0; blk < mb; ++blk)
                 {
                     if (blk < pb)
@@ -415,9 +467,17 @@ inline void q_chunk(const Buffers& b, const std::uint32_t n_chunks, ChunkAt&& ch
             llk::release(m);      // pop m(cur)
             llk::release(s);      // pop S(cur)
 
+            if (out_pending)
+            {
+                SDPA3_ZONE("OUT");
+                group_output(b, out_of);
+                out_pending = false;
+            }
+
             // m(next), alpha(next): the FPU pools while pack finishes P(cur); alpha's exp on pack beside U(cur).
             if (has_next)
             {
+                SDPA3_ZONE("MA");
                 group_max(b, nc, scaler);
                 if (!nc.first)
                 {
@@ -426,6 +486,7 @@ inline void q_chunk(const Buffers& b, const std::uint32_t n_chunks, ChunkAt&& ch
             }
 
             // L(cur) = P sums + alpha L_prev
+            SDPA3_ZONE("LU");
             const auto alpha = llk::wait_front<stat_spec>(*b.alpha, !cc.first);
             if (!l_on_fpu && !cc.first)
             {
@@ -481,7 +542,17 @@ inline void q_chunk(const Buffers& b, const std::uint32_t n_chunks, ChunkAt&& ch
             }
             if (cc.normalize)
             {
-                normalize_group(b, cc.wr, col_identity);
+                SDPA3_ZONE("N");
+                if constexpr (norm_group)
+                {
+                    group_inverse(b, cc.wr, col_identity);
+                    out_pending = true;
+                    out_of      = cc.wr;
+                }
+                else
+                {
+                    normalize_group(b, cc.wr, col_identity);
+                }
             }
         }
 
@@ -490,6 +561,10 @@ inline void q_chunk(const Buffers& b, const std::uint32_t n_chunks, ChunkAt&& ch
             cc = nc;
         }
         g = ng;
+    }
+    if (out_pending)
+    {
+        group_output(b, out_of);
     }
 }
 
