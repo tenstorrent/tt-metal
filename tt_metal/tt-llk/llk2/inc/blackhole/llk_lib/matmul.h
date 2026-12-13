@@ -118,13 +118,13 @@ inline __attribute__((always_inline)) void record_tile()
 
 } // namespace matmul_detail
 
-template <matmul_params P>
+template <matmul_params P, bool Common = true>
 inline void matmul_configure()
 {
     using namespace matmul_detail;
     static_assert(P.math_fidelity == 0 || (P.math_fidelity >= 2 && P.math_fidelity <= 4), "matmul: fidelity LoFi, HiFi2, HiFi3 or HiFi4");
 
-    math_configure_common<P.dest_fp32, P.int_math>();
+    math_configure_common_or_stall<Common, P.dest_fp32, P.int_math>();
 
     // 0: next 8 SrcB rows and 8 Dest rows. 1: next SrcA face (two faces on, transposed), SrcB back to the face's
     // start. 2: SrcA back, SrcB on to in0's second face row. 4: SrcA to the second face column (first face row,
@@ -199,10 +199,12 @@ inline __attribute__((always_inline)) void matmul(const Counts& counts, const st
     if constexpr (runs_on<On>)
     {
         static_assert(Pl.walk.held == Where::SrcA || Pl.walk.held == Where::SrcB, "matmul: a held walk");
-        configured::configure_or_keep(
+        configured::configure_or_keep_part<false>(
             &matmul_configured_tag<matmul_configured_key(P)>,
-            [] __attribute__((always_inline)) { matmul_configure<P>(); },
-            [] __attribute__((always_inline)) { math_configured_counters_reset(); });
+            &math_common_configured_tag<P.dest_fp32, P.int_math>,
+            [&]() __attribute__((always_inline)) { matmul_configure<P>(); },
+            [&]() __attribute__((always_inline)) { matmul_configure<P, false>(); },
+            [&]() __attribute__((always_inline)) { math_configured_counters_reset(); });
         matmul_execute<P>(
             row,
             walk_count<Pl.walk.steps_of, Pl.walk.steps>(counts),

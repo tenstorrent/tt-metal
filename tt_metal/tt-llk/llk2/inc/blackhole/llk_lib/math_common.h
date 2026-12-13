@@ -18,13 +18,17 @@
 namespace llk::llk_lib
 {
 
+// No math or SFPU instruction may still read the config being changed.
+inline __attribute__((always_inline)) void math_configure_stall()
+{
+    hal::sync::wait::stall<hal::sync::StallTarget::Config, hal::sync::StallCondition::MathIdle | hal::sync::StallCondition::SfpuIdle>();
+}
+
 template <bool DestFp32, bool IntMath = false>
 inline __attribute__((always_inline)) void math_configure_common()
 {
     configured::forget(); // every FPU op's configure starts here
-
-    // No math or SFPU instruction may still read the config being changed.
-    hal::sync::wait::stall<hal::sync::StallTarget::Config, hal::sync::StallCondition::MathIdle | hal::sync::StallCondition::SfpuIdle>();
+    math_configure_stall();
 
     platform::set_math_addr_mod(ckernel::ADDR_MOD_7, 0, 0, 0);
     platform::set_math_addr_mod(ckernel::ADDR_MOD_6, 0, 0, 2);
@@ -43,6 +47,25 @@ inline __attribute__((always_inline)) void math_configured_counters_reset()
 {
     platform::issue<TT_OP_SETRWC(ckernel::p_setrwc::CLR_NONE, 0, 0, 0, 0, ckernel::p_setrwc::SET_ABD_F)>();
 }
+
+// An FPU op's configure: the common part, or (Common false: configured state, the thread holds this common part)
+// only the wait before the op's own part.
+template <bool Common, bool DestFp32, bool IntMath = false>
+inline __attribute__((always_inline)) void math_configure_common_or_stall()
+{
+    if constexpr (Common)
+    {
+        math_configure_common<DestFp32, IntMath>();
+    }
+    else
+    {
+        math_configure_stall();
+    }
+}
+
+// The common part's tag (configured state, two-part form): one per Dest mode and integer math switch.
+template <bool DestFp32, bool IntMath>
+inline char math_common_configured_tag = 0;
 
 // The Src zero flag: 1 keeps Src zeros as they are (data movement), 0 substitutes them (compute).
 inline __attribute__((always_inline)) void math_src_zero_flag(const std::uint32_t keep)

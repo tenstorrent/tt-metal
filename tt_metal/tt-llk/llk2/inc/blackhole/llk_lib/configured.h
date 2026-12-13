@@ -34,6 +34,10 @@ inline constexpr bool enabled = LLK2_KEEP_CONFIGURED != 0;
 // The configuration this thread holds: a tag's address, or null (unknown).
 inline const void* held = nullptr;
 
+// Part of it, for an op whose configure splits in two (unpack: formats, then the walk): the tag of the first
+// part, or null. Set only together with `held` (the full tag of a plan sharing that part).
+inline const void* held_part = nullptr;
+
 // Whether that configuration survives an SFPU op's configure and SFPI code (see forget_for_sfpu).
 inline bool held_through_sfpu = false;
 
@@ -42,7 +46,8 @@ inline __attribute__((always_inline)) void forget()
 {
     if constexpr (enabled)
     {
-        held = nullptr;
+        held      = nullptr;
+        held_part = nullptr;
     }
 }
 
@@ -57,7 +62,8 @@ inline __attribute__((always_inline)) void forget_for_sfpu()
     {
         if (!held_through_sfpu)
         {
-            held = nullptr;
+            held      = nullptr;
+            held_part = nullptr;
         }
     }
 }
@@ -82,6 +88,44 @@ inline __attribute__((always_inline)) void configure_or_keep(const void* const t
         {
             configure(); // starts with forget()
             held              = tag;
+            held_through_sfpu = SurvivesSfpu;
+        }
+    }
+    else
+    {
+        configure();
+    }
+}
+
+// The two-part form: `configure` (both parts, starts with forget()) unless this thread holds `tag`'s whole
+// configuration (`skipped` runs), or holds its first part (`tag`'s part_tag: `configure_rest` runs, the second
+// part only, which must leave nothing of another plan's second part that this plan relies on).
+template <bool SurvivesSfpu = false, class Configure, class ConfigureRest, class Skipped>
+inline __attribute__((always_inline)) void configure_or_keep_part(
+    const void* const tag, const void* const part_tag, Configure&& configure, ConfigureRest&& configure_rest, Skipped&& skipped)
+{
+    if constexpr (enabled)
+    {
+#if defined(LLK2_TEST_CONFIGURED_NEG)
+        const bool keep = held != nullptr;
+#else
+        const bool keep = held == tag;
+#endif
+        if (keep)
+        {
+            skipped();
+        }
+        else if (held_part == part_tag)
+        {
+            configure_rest();
+            held              = tag;
+            held_through_sfpu = SurvivesSfpu;
+        }
+        else
+        {
+            configure(); // starts with forget()
+            held              = tag;
+            held_part         = part_tag;
             held_through_sfpu = SurvivesSfpu;
         }
     }

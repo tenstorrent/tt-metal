@@ -97,7 +97,7 @@ constexpr std::uint32_t elw(const BinaryOp op, const std::uint32_t clear_dvalid,
 
 } // namespace eltwise_binary_detail
 
-template <eltwise_binary_params P>
+template <eltwise_binary_params P, bool Common = true>
 inline void eltwise_binary_configure()
 {
     using namespace eltwise_binary_detail;
@@ -106,7 +106,7 @@ inline void eltwise_binary_configure()
     static_assert(P.phases == 0 || P.phases == 2 || P.phases == 3 || P.phases == 4, "eltwise_binary: LoFi, HiFi2, HiFi3 or HiFi4");
     static_assert(P.num_faces == 4, "eltwise_binary: 32x32 tiles (4 faces of 16 rows)");
 
-    math_configure_common<P.dest_fp32>();
+    math_configure_common_or_stall<Common, P.dest_fp32>();
 
     // 0: the next 8 rows (SrcB stays on its row with Row and Scalar). 1: no step. 2: end of a phase: back to the
     // face's first Src rows and Dest carriage return, next phase. 3: end of the face: next 8 Dest rows becoming
@@ -204,10 +204,12 @@ inline __attribute__((always_inline)) void eltwise_binary(const Counts& counts, 
     if constexpr (runs_on<On>)
     {
         constexpr eltwise_binary_params P = eltwise_binary_params_from(Pl);
-        configured::configure_or_keep<true>(
+        configured::configure_or_keep_part<true>(
             &eltwise_binary_configured_tag<P>,
-            [] __attribute__((always_inline)) { eltwise_binary_configure<P>(); },
-            [] __attribute__((always_inline)) { math_configured_counters_reset(); });
+            &math_common_configured_tag<P.dest_fp32, false>,
+            [&]() __attribute__((always_inline)) { eltwise_binary_configure<P>(); },
+            [&]() __attribute__((always_inline)) { eltwise_binary_configure<P, false>(); },
+            [&]() __attribute__((always_inline)) { math_configured_counters_reset(); });
         eltwise_binary_execute<P>(row, value(counts.rows) * value(counts.cols));
     }
 }

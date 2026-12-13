@@ -233,8 +233,8 @@ inline __attribute__((always_inline)) void reduce(const Counts& counts, const st
         {
             configured::configure_or_keep(
                 &reduce_configured_tag<P>,
-                [] __attribute__((always_inline)) { reduce_configure<P>(); },
-                [] __attribute__((always_inline)) { math_configured_counters_reset(); });
+                [&]() __attribute__((always_inline)) { reduce_configure<P>(); },
+                [&]() __attribute__((always_inline)) { math_configured_counters_reset(); });
         }
         reduce_execute<P>(row, walk_count<Pl.walk.runs_of, Pl.walk.runs>(counts), walk_count<Pl.walk.tiles_of, Pl.walk.tiles_per_run>(counts));
     }

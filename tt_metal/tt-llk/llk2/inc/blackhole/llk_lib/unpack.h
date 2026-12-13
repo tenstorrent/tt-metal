@@ -221,8 +221,10 @@ constexpr std::uint32_t unpack_to_dest_op = TT_OP_UNPACR(ckernel::p_srcs::SrcA, 
 
 } // namespace unpack_detail
 
+// Configure, part 1: everything but the walk (the formats part): formats, descriptors, strides, the shared fields,
+// the config context, the within-face transpose. Starts with forget() and the wait for in-flight contexts.
 template <unpack_params P>
-inline void unpack_configure()
+inline __attribute__((always_inline)) void unpack_configure_formats()
 {
     using namespace unpack_detail;
     constexpr unpack_stream A = a_side(P);
@@ -298,6 +300,17 @@ inline void unpack_configure()
 
     // Transpose inside each face (or not); the X end of a face row (a whole tile for a held walk).
     platform::rmw<LLK2_FIELD(THCON_SEC0_REG2_Haloize_mode)>(A.transpose_faces ? 1 : 0);
+}
+
+// Configure, part 2: the walk: the X end of a face row (a whole tile for a held walk), the held walk's step and
+// replays, the MOP. Needs no context in flight.
+template <unpack_params P>
+inline __attribute__((always_inline)) void unpack_configure_walk()
+{
+    using namespace unpack_detail;
+    constexpr unpack_stream A = a_side(P);
+    constexpr unpack_stream B = b_side(P);
+    constexpr bool b_only     = P.a.to == Where::None;
     if constexpr (held_walk(P))
     {
         static_assert(P.b.to == Where::SrcB && (P.held == Where::SrcA || P.held == Where::SrcB), "unpack: a held walk streams SrcA and SrcB");
@@ -371,6 +384,13 @@ inline void unpack_configure()
             hal::mop::program(hal::mop::loop(A.num_faces, hal::mop::loop(1, unpack_srca, unpack_srcb)));
         }
     }
+}
+
+template <unpack_params P>
+inline void unpack_configure()
+{
+    unpack_configure_formats<P>();
+    unpack_configure_walk<P>();
 }
 
 namespace unpack_detail
@@ -582,6 +602,18 @@ constexpr unpack_params configured_key(unpack_params p)
     return p;
 }
 
+// The first part's key: what unpack_configure_formats reads (the streams' destinations, formats, tile shapes and
+// within-face transpose); a plan's tag for that part.
+constexpr unpack_params configured_part_key(const unpack_params& p)
+{
+    const auto part = [](const unpack_stream& s)
+    { return unpack_stream {s.to, s.reads, s.writes, s.face_r_dim, s.num_faces, s.tile_bytes, Broadcast::None, s.transpose_faces}; };
+    return unpack_params {part(p.a), part(p.b), Where::None};
+}
+
+template <unpack_params P>
+inline char configured_part_tag = 0;
+
 // What a skipped configure still does: the address counters from zero (the config context goes on alternating).
 inline __attribute__((always_inline)) void configured_counters_reset()
 {
@@ -608,10 +640,20 @@ inline __attribute__((always_inline)) void unpack(const Counts& counts, const st
         {
             const std::uint32_t a_byte = in0_on_unpacker_b(Pl) ? in1_byte : in0_byte;
             const std::uint32_t b_byte = in0_on_unpacker_b(Pl) ? in0_byte : in1_byte;
-            configured::configure_or_keep(
+            configured::configure_or_keep_part(
                 &unpack_detail::configured_tag<unpack_detail::configured_key(P)>,
-                [] __attribute__((always_inline)) { unpack_configure<P>(); },
-                [] __attribute__((always_inline)) { unpack_detail::configured_counters_reset(); });
+                &unpack_detail::configured_part_tag<unpack_detail::configured_part_key(P)>,
+                [&]() __attribute__((always_inline)) { unpack_configure<P>(); },
+                [&]() __attribute__((always_inline))
+                {
+                    // The formats are this plan's: wait for in-flight contexts, counters from zero, the walk.
+                    while (hal::sync::semaphore::read<sem::unpack_sync>() > 0)
+                    {
+                    }
+                    unpack_detail::configured_counters_reset();
+                    unpack_configure_walk<P>();
+                },
+                [&]() __attribute__((always_inline)) { unpack_detail::configured_counters_reset(); });
             if constexpr (unpack_detail::held_walk(P))
             {
                 static_assert(Pl.walk.tiles_per_run <= unpack_detail::max_streamed_tiles, "unpack: at most 16 streamed tiles per run");

@@ -469,8 +469,8 @@ inline __attribute__((always_inline)) void pack(const Counts& counts, const std:
         {
             configured::configure_or_keep<true>(
                 &pack_detail::configured_tag<pack_detail::configured_key(P)>,
-                [] __attribute__((always_inline)) { pack_configure<P>(); },
-                [] __attribute__((always_inline)) { pack_detail::configured_counters_reset(); });
+                [&]() __attribute__((always_inline)) { pack_configure<P>(); },
+                [&]() __attribute__((always_inline)) { pack_detail::configured_counters_reset(); });
         }
         else
         {
