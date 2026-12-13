@@ -44,16 +44,33 @@ cut-1 tree 941156b2a75e, env MINIMAX_H3_DYNAMIC_LENGTH=0 LTX_TRACED=1 MINIMAX_H3
 - Audio refs are served on full H3 and 10eros-max via -r2v twins; LightX2V + audio ref has no served run.
 - o674 (msg 5068): run open device work in parallel on idle boxes. Acked: none idle for us, so blx04.
 
-## State (18:42 PST, after compaction 6)
+## Coordinator update 18:43 PST
 
-- Done: step 1 table, FIRST note, data folder /home/smarton/fasth3/data/t1722/{job,out,tmp,cwd,stage,in} (ledger #9740).
-- Split drivers committed (1a1f28c228b9), copies in /home/smarton/fasth3/data/t1722/job/: `split1722.py`, `run1722.sh`, `rows1722.py`,
-  `blx04-submit.sh`, `job-split.spec` (TIMEOUT=300), `chain1722.sh`. CPU collect-only check passed; a5 = 200 hops, a8 = 320 hops.
-- Chain launched 18:31 PST: `ttp detach chain1722` (rc file `tt-project/state/runs/6742/chain1722.rc`, log /home/smarton/fasth3/data/t1722/chain-split.log).
-  No job id yet at 18:40 PST: submits refused 5 times (t1717's job first; a broker update; then sulphur's test hold
-  /home/smarton/sulphur/ltx-server/tt-project/state/holds/blx04.test-hold: no FastH3 job until it lifts). It retries every 2 min, 60 tries.
-- When it ends: rows in /home/smarton/fasth3/data/t1722/rows-split-1722.md (the chain sends the ROWS note), raw in out/last/results.jsonl.
-- Next: read the split, write the stage table, then stop condition (device forward > 0.5 s and not parallel: proposal) or the smallest change.
+- Cut 1's pair (task 1709): with the encoder kept loaded a new soundtrack is +0.73 s over its twin: the 0.5 s line needs 0.23 s or more from this cut.
+- The split may go to f201 (through tt-project/t1597/submit1597.sh) or to blx04 in turn, never both. f201 at 18:46 PST: route test rc 0, but
+  `tt-project/t1597/gate1597.sh check` says BUSY (the serving worker holds the box; no route note on file). So blx04 it is.
+- Served case: h3-10eros-max-r2v, 6 forwards, 10 s 1344x768; the encoder forward is the same on that twin.
+
+## State (18:52 PST, after compaction 7)
+
+- Candidate change committed, code only: 8d33cd20d602 (`"audio_t_shard": True` on `_PRESETS_BH[(4, 8)]` + test
+  `test_blackhole_presets_time_shard_the_reference_soundtrack_encoder`). NOT yet confirmed on a device.
+  CPU record: with the change the new test + `test_presets_never_trace_a_dynamic_length` + `test_resolve_audio_t_shard`: 12 passed; on the
+  base code the new test: 1 failed. The commit needed `SKIP=check-models-do-not-import-tests` (that hook fails on
+  models/tt_dit/tools/diffvae_bench.py:756, an LTX file this task does not touch).
+- Staged trees: /home/smarton/fasth3/data/t1722/stage/tree-8d33cd20d602 (base tree + the 2 files) and
+  tree-941156b2a75e-plus-8d33cd20d602 (cut 1's tree + the preset line). CPU collect check passed on both.
+- Two detached chains, both waiting on blx04 (sulphur's test hold /home/smarton/sulphur/ltx-server/tt-project/state/holds/blx04.test-hold,
+  set 18:36 PST, refused 10 times by 18:50 PST):
+  1. `chain1722` (split job, since 18:31 PST): log /home/smarton/fasth3/data/t1722/chain-split.log, rows -> rows-split-1722.md, marker chain-split.done.
+  2. `pair1722` (since 18:50 PST; starts after the split chain's marker): arms base, cut, cut14, one job each (run id pair1, out/pair1/<arm>/),
+     log chain-pair.log, rows -> /home/smarton/fasth3/data/t1722/rows-pair-1722.md, rc file tt-project/state/runs/6742/pair1722.rc.
+- Next (a wake that judges): read rows-split-1722.md (what the 0.68-0.74 s is made of; tshard8 time and row hashes against served) and
+  rows-pair-1722.md (per arm: ref_encode:audio, clip minus twin, bytes against job 603 and against base). Then:
+  - tshard8 good (encode <= 0.3 s or cut14 a8 within 0.5 s of its twin; rows equal, or picture lines + sound quality hold):
+    `ttp checks --target origin/ltx-rt`, `ttp slop`, ponytail review on the land head (branch off origin/ltx-rt + cherry-pick 8d33cd20d602;
+    rebase on task 1709's commit if it landed), `ttp push --detach`, landed note, serve line, note to sulphur, `bin/fasth3-gap-row`.
+  - not good: stop condition / proposal with the split table and the options (shorter program, traced replay, beside the prompt encode, no logs).
 
 ## Step 5 prep (device pair), written before the change exists
 
@@ -83,4 +100,4 @@ cut-1 tree 941156b2a75e, env MINIMAX_H3_DYNAMIC_LENGTH=0 LTX_TRACED=1 MINIMAX_H3
 
 ## Jobs
 
-(none yet)
+(no job id by 18:50 PST: every submit refused, see State)
