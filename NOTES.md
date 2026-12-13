@@ -77,3 +77,18 @@
 - Next: when `state/runs/6999/t1772-send.rc` exists: read `/home/smarton/fasth3/data/t1772/jobs/vshape-1.log`, run
   `tt-project/harness/bin/fasth3-cpu /home/smarton/fasth3/tt-metal/python_env/bin/python tt-project/t1772/read1772.py`,
   ROWS note, then the land steps above.
+
+## 09:47 PST: device rows (job vshape-1, rc 0)
+
+- yyz2-c21u08, body 137 s (09:38:13-09:40:30 PST), host load about 25. Records: `/home/smarton/fasth3/data/t1772/out/t1772lx-served/`,
+  log `/home/smarton/fasth3/data/t1772/jobs/vshape-1.log`, rows `/home/smarton/fasth3/data/t1772/rows-vshape-1.jsonl`.
+- clip 1 (243 frames): audio decode 15.40 s, call 35.2 s. clip 2 (124 frames): audio decode 16.77 s, call 21.8 s; sound
+  5.175 s, longest silent block 0.003 s, RMS -20.36 dBFS (clip 1: -18.06), quietest half second -27.18 dBFS, peak 0.716.
+  clip 3 (243 again): audio decode 1.85 s, call 12.4 s; frames_sha256, audio_sha256 and latent_sha256 equal clip 1's.
+- run.log: three `capturing trace...` lines (one per clip), so clip 2 and clip 3 each released, warmed and captured.
+  No error line. One `potentially unsafe ... active trace` warning, at clip 1 (09:39:46 PST), before any switch.
+- Cost of a switch: first time for a length 15-17 s (as any first decode of a length in a process); back to a seen
+  length 1.85 s (against about 0.06 s when the trace is kept). Each switch releases the other length's trace, so
+  alternating lengths pays about 1.85 s at every switch.
+- Next: land 4faae95565f6 (`-land` branch, `ttp push`), `landed:` note, reply to d6472bbdfa81e048, final result.json,
+  clean the box folder (ledger entry #9963).
