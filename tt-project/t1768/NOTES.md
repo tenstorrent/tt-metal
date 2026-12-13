@@ -205,7 +205,8 @@ Mean luma against the clip's own frame 0, full-range grey levels, tip | serving 
 - Sent: note `ROWS hf ref2v confirm:` (first word confirms); one reply to the serving project
   (`ttp note --reply bcf088e01e1a5835`, filed as 1a1d05f0b04aac68).
 - Not run, by the owner's word of message id 5355: the defaults-off arm and the authors' render (cells
-  hf-ref2v-defaults-off and hf-ref2v-authors); the frame-0 read of the 08:40 PST update went with them.
+  hf-ref2v-defaults-off and hf-ref2v-authors). The frame-0 figure of the 08:40 PST update is the side figure
+  above (raw frame 0 against the start picture), read from this one job; no job of its own ran for it.
 - Box clean-up: cleanup1768.sh (the undo of ledger entry 9967, then the close) runs detached as t1768clean of run
   7020; it waits on the box lock behind task 1775's chain. If it never gets the lock the entry expires 12-14.
 - Files: rows /home/smarton/fasth3/data/hf-ref2v-dark/out/tip/read.jsonl and results.jsonl, job log
