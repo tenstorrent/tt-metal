@@ -139,3 +139,48 @@ Next step at the wake:
 2. Measures per pair (step 3 above), VBench with `fasth3-score --list` detached, pairs to
    `/home/smarton/fasth3/private/eros-mystic-levers/`, ROWS notes, hand-off with `message` (the chat answer).
 3. At the end: undo and close ledger #9898 once the clips are pulled (or leave it open with its 3d expiry and say so).
+
+## Run 6927 (03:35 PST 12-13 on): device jobs all done, the finisher runs detached
+
+Done:
+- All three device jobs ended rc 0 on yyz2-d30u08, tree ltx-rt 3dba04a274bc (Python) on build a29b7b89691c.
+  `/home/smarton/fasth3/data/t1741/chain/pairs.rc` has the three lines; pair c's first pull timed out (rc 124, chain rc 8),
+  pulled again by hand under `ttp lock --cpu` (rc 0, 22 s).
+- Twins against task 1712's records: all three equal by bytes (latent and frames sha256). `chain/<label>.TWIN-OK` exist
+  (mys1741's written by hand: latent e3249b7f7a08aaf5, frames 1454362db6b69324, job t1741-mys1741-2-112750 against
+  task 1712's job 706 on tree 2714361fe8e8).
+- Box hours: the chain added 4 rows for task 1741 (`/home/smarton/fasth3/data/box-hours/2026-12-13.tsv`): none to add.
+- Update of 03:40 PST (order 5224, audio-reference cuts): not for this task, acked, nothing changed for it.
+- Seconds a clip (whole call, 1-minute box load): Mystic one pass 8 Euler 16.26 / 16.36 / 16.35 (seeds 44, 42, 43; load
+  17, 14, 12); Mystic two passes 8+3 13.68 / 13.62 / 13.78 (load 9, 8, 7). ErosMax rows: each label's `results.jsonl`
+  (`call_s`, `load1`, stage marks). Pair b's job ran with the box's load at 113 at its end: say it beside its rows.
+
+Decided:
+- The measures are made on the frames kind (RULE.txt lines 11-12: one x264 veryfast crf 17 encode of the job's lossless
+  frames; the tree's own mp4 is never measured). The frames (18 timed clips x 376,233,984 bytes) are on the box in
+  `/mnt/raid/smarton/fasth3-d30u08/t1741/out/<label>/frames/`.
+- `fin1741.sh` does the rest as one detached run: pack on the box under the exclusive lock (zstd, task 1712's way),
+  fetch under the shared lock in 240 s calls, unpack here (fasth3-cpu), `M1741_SRC=frames measure1741.sh` for the three
+  labels, `fasth3-score --list measures/vbench.all.list`, `measure1741.sh --foldD`.
+  Started 03:53 PST: `ttp detach fin1741`; log `/home/smarton/fasth3/data/t1741/fin/fin.log` (lines `[fin1741] ...`,
+  last line `FIN_END rc=<n>`), state `fin/<step>.done`, per-step output `fin/{pack,fetch,unpack,measure,score,fold}.out`.
+  rc file `tt-project/state/runs/6927/fin1741.rc`. A later run restarts it with the same `ttp detach` line (it skips
+  done steps); one step alone: `bash tt-project/t1741/fin1741.sh measure`.
+- measure1741.sh's frames path has not run end to end before: if `fin/measure.out` shows a failure, fix measure1741.sh
+  and rerun `fin1741.sh measure score`.
+
+Next step at the wake:
+1. `tail -n 5 /home/smarton/fasth3/data/t1741/fin/fin.log`. rc 75 at pack or fetch: the lane's lock was busy; restart the
+   detach. rc 75 at score: no scoring route; `retry_when` `tt-project/harness/bin/fasth3-score-bean up`, then
+   `fin1741.sh score`.
+2. Read `/home/smarton/fasth3/data/t1741/measures/<label>/TABLE.md` for em-b1741, em-a1741, mys1741; judge each line per
+   seed with `tt-project/t1712/RULE.txt` (line A from line 62 on: against Console's figure, `/home/smarton/fasth3/private/
+   best-timings/TABLE.md` section 'Against TT Console LightX2V').
+3. Seconds table per pair from `results.jsonl` with the reconcile line; pairs are in
+   `/home/smarton/fasth3/private/eros-mystic-levers/pair-<label>-s<seed>.mp4`.
+4. One `ttp note` per pair starting 'ROWS eros-mystic levers:'; the hand-off with `message` (the chat answer), `cells`,
+   `no_push`, the gap:, reconcile:, verdict:, background: lines; for pair b the two Console sentences (flicker level with
+   or better than Console; REFINE_DENOISE=0.2 picked for flicker with no luma record, task 1360). No person watched.
+5. Check run 6919's outside-folder effects: `/home/smarton/fasth3/data/t1741` only; `ls -la '/home/smarton/.$f.new'` by
+   exact name; nothing of task 1712's under `/home/smarton/fasth3/data/t1712` changed.
+6. Ledger #9898: close it once the frames are here and the packs on the box are removed (or leave its 3 d expiry, say so).
