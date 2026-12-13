@@ -565,3 +565,21 @@ Port-arm plan (nothing edited, staged or sent at 08:51 PST):
   `ttp note --reply 2d7faed7a749c5f4`. a2 only if (a) stays at or over +2.0. (b): read the fold's rounding in
   weights_minimax_h3.py (no switch seen in a first grep) -> `NEED code: fold precision` with a host-side figure.
 - Long reference lxlong243b on yyz2-c31u02 still running (check as above); ledger 9900 to renew.
+
+### Run 6991, 08:56 PST 12-13: arm (a) design changed (finding in the tree at 3dba04a274bc)
+
+- The served job runs MINIMAX_H3_DYNAMIC_LENGTH=0, so video self-attention uses the exp ring SDPA op
+  (attention_minimax_h3.py lines 338-346 and 877-903). Its multiply fidelity comes from the attention's
+  `sdpa_compute_kernel_config`, fixed at HiFi2 (lines 349-354), not from MINIMAX_H3_SDPA_MM_FIDELITY (that key reaches
+  only the ring joint op's program config, the dynamic-length config and the Sol config). The env key alone would run
+  stock under the arm's name.
+- Arm (a) therefore: the env key as ordered plus, in our own driver (drive1740.py, env T1770_MM=mm4), a wrap of
+  MiniMaxH3Attention.__init__ that sets `sdpa_compute_kernel_config` to HiFi4 before create_pipeline. A `T1770 mm`
+  proof line in the job log names what ran (exp_ring flag, the fidelities built); job1740.sh requires it for the arm.
+  No tree edit. to_out and FF-down stay HiFi2 (no switch).
+- Labels: stock t1770lx-served, arm a t1770lx-served-mm4, arm a2 t1770lx-served-mm4all (QKV and FF_UP keys too).
+  Plan lex4s-n243-f4-a-s44,lex4s-n243-f4-a-s42, budget 570 s, box yyz2-d30u08.
+- Next step exactly: edit job1740.sh / drive1740.py / send1740.sh (points listed in the summary of this run), write
+  read1770.sh and chain1770.sh, tp-commit, restage on yyz2-d30u08 with a ledger entry, launch the chain detached.
+- Still to send: `ROWS swap:` (fourth 4 s row, numbers in /home/smarton/fasth3/data/t1740/swap/xdec4s-read/b1.txt)
+  and its reply to sulphur (--reply 94062a9a6b1a3695).
