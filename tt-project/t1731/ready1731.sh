@@ -1,7 +1,7 @@
 #!/bin/bash
 # FastH3 task 1731, blx04 side: the USABLE and READY markers of the yyz2-d35u02 device lane (after ready1730.sh).
 # Usage: ready1731.sh show|put   (show: print the text; put: also write it to the box's lane folder as USABLE and READY,
-# and beside this script as USABLE). Refuses put unless $D/PROOF.txt has both BYTES_EQUAL and REPEAT_EQUAL.
+# and beside this script as USABLE). Refuses put unless $D/PROOF.txt has both BYTES_EQUAL_TIP and REPEAT_EQUAL.
 set -u
 P=/home/smarton/fasth3/tt-metal/tt-project; D=/home/smarton/fasth3/data/t1731; BOX=yyz2-d35u02; T=/mnt/raid/smarton/fasth3-d35u02
 SSH="ssh -o BatchMode=yes -o ConnectTimeout=15"
@@ -56,13 +56,16 @@ rules on this box (a borrowed box; the owner's word of 20:45 PST 12-12, message 
   7. the set-up is machine change 9791 of yyz2-d35u02 (its undo removes the folder)
   8. each job's device seconds: tt-project/harness/bin/fasth3-box-hours add $BOX <task> <seconds> <what>; chainlib: CHAIN_BOX=$BOX CHAIN_TASK=<id>
   9. write the box's 1-minute load beside every seconds row
-proof (the twin is blx04 job 343 of task 1526, tree 14036f3c9c2f; the box's renders are of tree a03c58046a92):
+proof (the box's renders are of tree a03c58046a92 and equal each other. They differ from blx04 job 343 of task 1526: its tree
+14036f3c9c2f is from before ltx-rt commit a3bcb6465a02, which changed this clip's matmul pins, and blx04 has no record of the clip
+at a later tree. They equal by bytes the same clip from the same noise on the lanes yyz2-d30u08 and yyz2-c21u08 at trees with that
+commit: the BYTES_EQUAL_TIP rows, written by tiptwin1731.sh):
 $(sed 's/^/  /' $D/PROOF.txt 2>/dev/null | cut -c1-900 || echo "  (not written yet)")
 EOT
 )
 echo "$TXT"
 [ "${1:-show}" = put ] || exit 0
-grep -q '^BYTES_EQUAL' $D/PROOF.txt 2>/dev/null && grep -q '^REPEAT_EQUAL' $D/PROOF.txt || { echo "ready1731: $D/PROOF.txt lacks BYTES_EQUAL or REPEAT_EQUAL: nothing written"; exit 4; }
+grep -q '^BYTES_EQUAL_TIP' $D/PROOF.txt 2>/dev/null && grep -q '^REPEAT_EQUAL' $D/PROOF.txt || { echo "ready1731: $D/PROOF.txt lacks BYTES_EQUAL_TIP or REPEAT_EQUAL: nothing written"; exit 4; }
 echo "$TXT" > $D/READY.txt.new && mv $D/READY.txt.new $D/READY.txt
 cp $D/READY.txt $P/t1731/USABLE.new && mv $P/t1731/USABLE.new $P/t1731/USABLE
 nice -n 19 rsync -a -e "$SSH" $D/READY.txt $BOX:$T/USABLE && nice -n 19 rsync -a -e "$SSH" $D/READY.txt $BOX:$T/READY \

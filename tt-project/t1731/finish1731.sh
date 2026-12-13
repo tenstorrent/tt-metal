@@ -1,7 +1,9 @@
 #!/bin/bash
 # FastH3 task 1731, blx04 side, model-free end step of the yyz2-d35u02 set-up (lane1731.sh all runs it after the rows).
-# Only when /home/smarton/fasth3/data/t1731/PROOF.txt has both BYTES_EQUAL and REPEAT_EQUAL (the proof clip rendered
-# twice on the box, each equal by bytes to its blx04 twin and to each other):
+# Only when /home/smarton/fasth3/data/t1731/PROOF.txt has both BYTES_EQUAL_TIP and REPEAT_EQUAL (the proof clip rendered
+# twice on the box, the two equal to each other and by bytes to the same clip's records of the lanes yyz2-d30u08 and
+# yyz2-c21u08 at trees with ltx-rt commit a3bcb6465a02; tiptwin1731.sh writes those rows. blx04 job 343, the twin
+# lane1731.sh compares with, is of a tree before that commit and differs):
 #   1. USABLE and READY in the box's lane folder (ready1731.sh put: the evidence and the rules)
 #   2. the box's line with its rules as comment lines in harness/bin/fasth3-lanes.txt (one commit of that path)
 #   3. one `ttp note "ROWS yyz2-d35u02 usable: ..."` (tree, weights, the reference-route files, free space, 1-minute load,
@@ -17,8 +19,8 @@ P=/home/smarton/fasth3/tt-metal/tt-project; D=/home/smarton/fasth3/data/t1731; B
 H=$P/harness; TTP=$H/bin/ttp; LF=$H/bin/fasth3-lanes.txt; SSH="ssh -o BatchMode=yes -o ConnectTimeout=15"
 cd /home/smarton/fasth3/tt-metal || exit 2
 now() { TZ=America/Los_Angeles date '+%H:%M PST %m-%d'; }
-if ! { grep -q '^BYTES_EQUAL' $D/PROOF.txt 2> /dev/null && grep -q '^REPEAT_EQUAL' $D/PROOF.txt; }; then
-  echo "FINISH_NO: $D/PROOF.txt lacks BYTES_EQUAL or REPEAT_EQUAL: nothing written"; exit 4
+if ! { grep -q '^BYTES_EQUAL_TIP' $D/PROOF.txt 2> /dev/null && grep -q '^REPEAT_EQUAL' $D/PROOF.txt; }; then
+  echo "FINISH_NO: $D/PROOF.txt lacks BYTES_EQUAL_TIP or REPEAT_EQUAL: nothing written"; exit 4
 fi
 if [ ! -e $D/REF_LINE ]; then
   RF=minimax_h3_ref2v_turbo_4step_v1.0_768p_bf16.safetensors
@@ -44,7 +46,9 @@ import os, sys
 p = sys.argv[1]; s = open(p).read(); anchor = "yyz2-c21u08 yyz2-c21u08 /mnt/raid/smarton/fasth3-c21u08\n"
 assert s.count(anchor) == 1
 block = """# yyz2-d35u02 (bh-glx-803-d35u02, Beanfield; a borrowed box, the owner's word of 20:45 PST 12-12, message id 5098; task 1731):
-# READY %s (the proof clip rendered twice there, each byte-equal to blx04 job 343 and to each other). No broker on the
+# READY %s (the proof clip rendered twice there: the two equal to each other and, by noise, latent, frames and sound
+# hashes, to the same clip from the lanes yyz2-d30u08 and yyz2-c21u08 at trees with ltx-rt commit a3bcb6465a02;
+# it differs from blx04 job 343, whose tree 14036f3c9c2f is from before ltx-rt commit a3bcb6465a02, which changed this clip's matmul pins). No broker on the
 # box: a job is a direct run under the lock all projects share, from blx04 in the project root:
 # `tt-project/t1731/gate1731.sh && ttp lock --timeout 600 yyz2-d35u02 -- ssh -o BatchMode=yes yyz2-d35u02
 # /mnt/raid/smarton/fasth3-d35u02/bin/job1731.sh flash <tag> <budget s, 150..570> <label> <plan> [<file under tasks/>]`
@@ -66,7 +70,7 @@ PY
 fi
 if [ ! -e $D/LANES_DONE ]; then
   if [ -n "$(git -C $H status --porcelain -- bin/fasth3-lanes.txt)" ]; then
-    git -C $H commit -q -m "FastH3 lanes: yyz2-d35u02 is a lane (proof clip twice, byte-equal to blx04's twin; task 1731, order o674)
+    git -C $H commit -q -m "FastH3 lanes: yyz2-d35u02 is a lane (proof clip twice, repeat-equal and byte-equal to the same clip from the lanes yyz2-d30u08 and yyz2-c21u08; task 1731, order o674)
 
 Co-Authored-By: Claude <noreply@anthropic.com>" -- bin/fasth3-lanes.txt || { echo "FINISH_NO: the commit of bin/fasth3-lanes.txt failed"; exit 6; }
   fi
@@ -80,16 +84,16 @@ import json, sys
 print(" and ".join("%.1f s" % float(json.load(open(p)).get("call_s") or 0) for p in sys.argv[1:]))
 PY
 )
-  MSG="ROWS yyz2-d35u02 usable: a FastH3 device lane since $(cat $D/READY_PUT) (task #1731, order o674). Lock name: yyz2-d35u02 (one lock shared by all projects). Folder: $T. Proof: Flash 10 s 1344x768 first+last, seed 44, 6 forwards, rendered twice on the box (${S:-seconds in PROOF.txt} for the render call), noise, latent, frames and sound hashes each equal to the blx04 twin (job 343) and to each other. Tree: ltx-rt a03c58046a92 with its build 7521c0d87053 and venv. Weights on the box, each sha256 equal to blx04's copy: base H3 with its transformer, HyperFlow Flash (first+last), LightX2V 4-step v1.3, HyperFlow 8-step, ErosMax v1t with its upscaler, Mystic. Reference-route files: the LightX2V ref2va adapter (minimax_h3_ref2v_turbo_4step_v1.0, 1.4 G) is $(cat $D/REF_LINE); the ErosMax -r2v route as served loads the same v1t file (the serving project's note 2f3c8ab9b03d4728), which is on the box, while the card's own ref2va file (10Eros_Max_8stepTurbo_v1.0_ref2va_orthfix, 40 G) is not on the box and can be fetched there with no token (public, TenStrip/10Eros-Max); the merged ErosMax+Mystic file (v1tm, 40 G) is not on the box and cannot be fetched (a built file on no public source, too large for blx04's copy queue): v1t and Mystic, which it is built from, are both there, so it would be built there as a CPU step. Also not there: HyperFlow Flash's reference weights (ref2va_bf16). Warm caches: Flash 10 s 1344x768 only, another model's first job builds its own (tasks file build.env, sends of at most 570 s). Free space ${1:-?} on /mnt/raid, 1-minute host load ${2:-?}, ${3:-?} chips. How to send a job and the box rules: the comment lines above the box's row in tt-project/harness/bin/fasth3-lanes.txt (commit $(cat $D/LANES_DONE)) and $T/USABLE; rows in $D/PROOF.txt. Quad's tests go first there: gate1731.sh before each job, and we leave when a Quad test starts."
+  MSG="ROWS yyz2-d35u02 usable: a FastH3 device lane since $(cat $D/READY_PUT) (task #1731, order o674). Lock name: yyz2-d35u02 (one lock shared by all projects). Folder: $T. Proof: Flash 10 s 1344x768 first+last, seed 44, 6 forwards, rendered twice on the box (${S:-seconds in PROOF.txt} for the render call), the two renders equal to each other. Twin: the same request from the same noise on the lanes yyz2-d30u08 (tree a3bcb6465a02) and yyz2-c21u08 (tree 4b4bad81c4ce), with noise, latent, frames and sound hashes all equal. The clip differs from blx04 job 343 (tree 14036f3c9c2f), the twin the earlier set-ups used: ltx-rt commit a3bcb6465a02 (the BALANCED all-gather matmul pins of this request) landed after that job and changes its bytes, and blx04 has no record of the clip at a later tree. Tree: ltx-rt a03c58046a92 with its build 7521c0d87053 and venv. Weights on the box, each sha256 equal to blx04's copy: base H3 with its transformer, HyperFlow Flash (first+last), LightX2V 4-step v1.3, HyperFlow 8-step, ErosMax v1t with its upscaler, Mystic. Reference-route files: the LightX2V ref2va adapter (minimax_h3_ref2v_turbo_4step_v1.0, 1.4 G) is $(cat $D/REF_LINE); the ErosMax -r2v route as served loads the same v1t file (the serving project's note 2f3c8ab9b03d4728), which is on the box, while the card's own ref2va file (10Eros_Max_8stepTurbo_v1.0_ref2va_orthfix, 40 G) is not on the box and can be fetched there with no token (public, TenStrip/10Eros-Max); the merged ErosMax+Mystic file (v1tm, 40 G) is not on the box and cannot be fetched (a built file on no public source, too large for blx04's copy queue): v1t and Mystic, which it is built from, are both there, so it would be built there as a CPU step. Also not there: HyperFlow Flash's reference weights (ref2va_bf16). Warm caches: Flash 10 s 1344x768 only, another model's first job builds its own (tasks file build.env, sends of at most 570 s). Free space ${1:-?} on /mnt/raid, 1-minute host load ${2:-?}, ${3:-?} chips. How to send a job and the box rules: the comment lines above the box's row in tt-project/harness/bin/fasth3-lanes.txt (commit $(cat $D/LANES_DONE)) and $T/USABLE; rows in $D/PROOF.txt. Quad's tests go first there: gate1731.sh before each job, and we leave when a Quad test starts."
   $TTP note "$MSG" > $D/rows-note.out 2>&1 || { echo "FINISH_NO: the ROWS note was not taken: $(tail -n 2 $D/rows-note.out | tr '\n' ' ' | cut -c1-300)"; exit 7; }
   now > $D/ROWS_SENT
 fi
 QT="reply to Quad still owed ($D/quad-reply.out)"
 if [ ! -e $D/QUAD_TOLD ]; then
-  if $TTP note --reply f2de711c1d41031e "FastH3 task #1731: the proof clip on yyz2-d35u02 equals its blx04 twin by bytes, both times. The box is now a FastH3 lane: one device job at a time under ttp lock yyz2-d35u02, no reset by us, and we leave when a test of yours starts. [Authored by AI]" > $D/quad-reply.out 2>&1; then
+  if $TTP note --reply f2de711c1d41031e "FastH3 task #1731: the proof clip on yyz2-d35u02 came out the same both times and equals by bytes the same clip from yyz2-d30u08 and yyz2-c21u08. The box is now a FastH3 lane: one device job at a time under ttp lock yyz2-d35u02, no reset by us, and we leave when a test of yours starts. [Authored by AI]" > $D/quad-reply.out 2>&1; then
     now > $D/QUAD_TOLD
   fi
 fi
 [ -e $D/QUAD_TOLD ] && QT="Quad told $(cat $D/QUAD_TOLD)"
-$TTP progress report result --key d35u02-proof "yyz2-d35u02 proof clip twice, byte-equal to its blx04 twin; USABLE, lanes row and ROWS note written" > /dev/null 2>&1
+$TTP progress report result --key d35u02-proof "yyz2-d35u02 proof clip twice, repeat-equal and byte-equal to the lanes' records of the tip's pins; USABLE, lanes row and ROWS note written" > /dev/null 2>&1
 echo "FINISH_OK: USABLE and READY put $(cat $D/READY_PUT), lanes row at harness commit $(cat $D/LANES_DONE), ROWS note sent $(cat $D/ROWS_SENT), $QT; LightX2V reference adapter: $(cut -c1-40 $D/REF_LINE)"
