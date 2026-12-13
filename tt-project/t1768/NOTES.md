@@ -20,3 +20,30 @@ Next step:
    tt-project/t1769/{stage,send,job}1769.sh.
 2. Notes FIRST / ROWS / ROWS next, same rows to sulphur; the 08:40 update (ROWS hf8 frame0).
 3. result.json in the run folder; ttp obligation receipt o772.
+
+## State at 09:30 PST 12-13 (real clock; the "09:28" in RULE.txt and "09:40" above were 09:18 and 09:20 PST)
+
+Done: RULE.txt (commit 9f893e61d285), note to sulphur ec0b5af4af092ea2 (no reply yet), records read (task 1659, above).
+Coordinator update 09:22 PST: do not crowd yyz2-d30u08 (wait about an hour); go to yyz2-d35u02 or yyz2-c21u08 if files
+are there or can be within 10 min; note `BOX: hf ref2v <box> (<why>)`.
+
+Boxes at 09:24 PST:
+- yyz2-d30u08: lock busy (Quad 15829, 3 waiting). Warm: build a29b7b89691c, tree-3dba04a274bc, both HyperFlow
+  transformer_ref leaves (fsdp and plain) in cache/dit/minimax-h3.
+- yyz2-d35u02 (/mnt/raid/smarton/fasth3-d35u02): gate1731.sh says free, lock held only by Quad's soak 15777 (yields),
+  333 G free, build-7521c0d87053 (serves the tip), tree-b81e9c0ca24f (tip is 9 files past it), models incl.
+  transformer_ref + hyperflow adapter. NO HyperFlow transformer_ref leaf: first job converts (280-450 s, about 63 G).
+  No ffmpeg there: read raw frames in the driver.
+- yyz2-c21u08: 80 G free, CPU chain of task 1758 on it. Not used.
+Choice: yyz2-d35u02.
+
+Driver design (tt-project/t1768/drive1768.py, from t1524/drive_t1524.py arm j3): MiniMaxH3TurboPipeline.create_pipeline(
+task="ref2va", weights_dir(("transformer_ref",)+BASE), lora_path=hyperflow adapter, lora_strength=1.0, video_shift=12.0,
+audio_shift=3.0, vae_output_type="yuv420", warmup=False), call with references=[MiniMaxH3Reference(image=sheet)],
+243 frames, 1344x768, seeds 42,43,44; per-frame luma (Y-16)/(219/255), inner 16 px border, whole + top/bottom fifth of
+frame 0; rows to results.jsonl per seed (resumable), D2 frames' raw Y saved. Job from t1735/job1735d.sh; send like
+t1735/send1735d.sh (gate1731.sh, ttp occupancy, ttp lock --timeout 600 yyz2-d35u02).
+Case: ex4 sheet (sha256 22166a0e...), since serving's example is not known; say so in the rows.
+
+Next step: ack the update + BOX note; read ex4 h3_prompt (chat-int tools/ltx_cases.py); write drive1768.py, job1768.sh,
+send1768.sh; stage tip tree (link-dest tree-b81e9c0ca24f) inside the lock; send job 1 detached; note FIRST.
