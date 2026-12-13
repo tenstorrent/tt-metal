@@ -32,6 +32,11 @@ PhysicalGraph lower_to_physical(ChannelGraph graph, const ChannelAllocator& allo
         std::array<size_t, builder_config::MAX_NUM_VCS> counts{};
         std::copy(pg.sender_counts[r].begin(), pg.sender_counts[r].end(), counts.begin());
         pg.layouts[r] = allocate(counts);
+        for (ChannelIndex c : g.routers[r].channels) {
+            if (g.channels[c].host_rdma) {
+                pg.layouts[r].host_rdma_sender = pg.index_in_vc[c];
+            }
+        }
         // fabric_domains_perf exp 19 (measurement only, never ship): a perimeter router's VC2 receiver, the last
         // channel placed, grows into the slots the allocator left unassigned; the layout ctor checks the end against
         // L1.

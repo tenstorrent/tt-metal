@@ -262,6 +262,7 @@ FabricStaticSizedChannelsAllocator::FabricStaticSizedChannelsAllocator(
     }
     TT_FATAL(end <= max_l1_loading_size, "Layout spills past the end of usable L1 ({:#x} > {:#x})", end, max_l1_loading_size);
     channel_buffers_end_address = end;
+    host_rdma_sender_ = layout.host_rdma_sender;
 }
 
 RouterChannelLayout FabricStaticSizedChannelsAllocator::get_layout() const {
@@ -278,6 +279,7 @@ RouterChannelLayout FabricStaticSizedChannelsAllocator::get_layout() const {
                  static_cast<uint32_t>(receiver_channels_num_buffers[vc][i])});
         }
     }
+    layout.host_rdma_sender = host_rdma_sender_;
     return layout;
 }
 

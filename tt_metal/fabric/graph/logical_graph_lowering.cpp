@@ -10,6 +10,7 @@
 #include <tuple>
 
 #include <enchantum/enchantum.hpp>
+#include <fmt/ranges.h>
 #include <tt-logger/tt-logger.hpp>
 #include <tt_stl/assert.hpp>
 
@@ -113,19 +114,34 @@ private:
         }
     }
 
-    // after the turns, relays, scatters and splits, so it follows every other VC0 sender; it is never relayed or split
+    // after the turns, relays, scatters and splits, so it follows every other VC0 sender; it is never relayed or split.
+    // A router that relays (its link is down) or takes a relay or a split gets none: the router kernel takes the
+    // host_rdma channel's index from the graph, but a relaying router hands every sender on, and a relay sender sits
+    // past the stock VC0 (builder_config::inter_domain_relay_sender_channel), so the two cannot share a router within
+    // the sender ceiling. A host_rdma write cannot leave by such a router
+    // (ControlPlane::get_host_rdma_connection_info).
     void add_host_rdma_channels() {
+        std::vector<std::string> skipped;
         for (RouterIndex r = 0; r < g_.routers.size(); ++r) {
-            if (rules_.has_host_rdma(g_.routers[r].port)) {
-                // a router whose link is down relays every sender into a live router; the host_rdma channel would need
-                // that too, and the live router has no place for it (channel_graph_lowering.cpp)
-                TT_FATAL(
-                    !g_.routers[r].port.relay_plane,
-                    "fabric graph: {} relays a down inter-domain link; host RDMA is not supported with a down link",
-                    g_.routers[r].id);
-                add_channel(LogicalChannel{
-                    .router = r, .vc = 0, .kind = ChannelKind::Sender, .injection = true, .host_rdma = true});
+            if (!rules_.has_host_rdma(g_.routers[r].port)) {
+                continue;
             }
+            const auto senders = g_.channels_of(r, ChannelKind::Sender);
+            if (g_.routers[r].port.relay_plane || std::any_of(senders.begin(), senders.end(), [&](ChannelIndex c) {
+                    return is_relay_sender(g_, g_.channels[c]);
+                })) {
+                skipped.push_back(g_.routers[r].id);
+                continue;
+            }
+            add_channel(LogicalChannel{
+                .router = r, .vc = 0, .kind = ChannelKind::Sender, .injection = true, .host_rdma = true});
+        }
+        if (!skipped.empty()) {
+            log_info(
+                tt::LogFabric,
+                "fabric graph: no host_rdma channel on {} router(s) that relay or take a relay or split: {}",
+                skipped.size(),
+                fmt::join(skipped, " "));
         }
     }
 

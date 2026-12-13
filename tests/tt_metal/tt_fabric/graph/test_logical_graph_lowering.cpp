@@ -1995,14 +1995,30 @@ TEST(FabricGraphInterDomain, PerimeterRoutersGetHostRdma) {
     }
 }
 
-// Host RDMA with a down inter-domain link is refused at build: the down link's router would have to relay its
-// host_rdma channel, and the live router taking the relay has no place for it (both want VC0's last sender place).
-TEST(FabricGraphInterDomain, HostRdmaRefusedWithADownLink) {
+// With a down inter-domain link, the router that relays it and the live router that takes the relay get no host_rdma
+// channel (a relay sender and the host_rdma channel cannot share a router); every other router keeps its own.
+TEST(FabricGraphInterDomain, HostRdmaSkipsRelayRouters) {
     const std::vector<UnusedLink> links = {unused(0, 8, 7), down(0, 9, 7)};
     const auto max_planes = std::numeric_limits<uint32_t>::max();
-    EXPECT_ANY_THROW(lower_with_perimeter(links, false, max_planes, false, /*host_rdma=*/true));
-    // without host RDMA the same links lower
-    EXPECT_NO_THROW(lower_with_perimeter(links));
+    const auto setup = perimeter_setup(links, false, max_planes, false, /*host_rdma=*/true);
+    const auto lowered = lower_with_perimeter(links, false, max_planes, false, /*host_rdma=*/true);
+    const auto& g = lowered.graph;
+    size_t with = 0;
+    size_t without = 0;
+    for (RouterIndex r = 0; r < g.routers.size(); ++r) {
+        bool relay = g.routers[r].port.relay_plane.has_value();
+        bool host_rdma = false;
+        for (ChannelIndex c : g.routers[r].channels) {
+            relay = relay || is_relay_sender(g, g.channels[c]);
+            host_rdma = host_rdma || g.channels[c].host_rdma;
+        }
+        EXPECT_NE(relay, host_rdma) << g.routers[r].id;
+        (host_rdma ? with : without)++;
+    }
+    EXPECT_EQ(without, 2u);  // the down link's router and the live one it relays into
+    EXPECT_GT(with, 0u);
+    auto cg = lower_to_channels(lowered.graph, Topology::Mesh);
+    EXPECT_NO_THROW(legacy_stock_sender_counts(cg, setup.options));
 }
 
 }  // namespace

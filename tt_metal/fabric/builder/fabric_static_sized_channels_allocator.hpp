@@ -148,6 +148,8 @@ public:
     void print(std::ostream& os) const override;
 
 private:
+    // The layout's host_rdma channel, kept so get_layout() returns it (RouterChannelLayout::host_rdma_sender).
+    std::optional<uint32_t> host_rdma_sender_;
     void assign_base_addresses();
     /*
      * Helper function that decides the number of buffer slots for each channel per VC.

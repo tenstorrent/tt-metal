@@ -604,6 +604,9 @@ public:
     std::optional<Vc0TrimFastPathInfo> vc0_trim_fast_path_info_ = std::nullopt;
     bool inter_domain_ = false;
     bool on_domain_edge_ = false;
+    // This router's host_rdma sender channel, if it has one: VC0's last on a stock-built router when the fabric has
+    // host_rdma channels; from the graph on a graph-built one (a router that relays or takes a relay has none).
+    std::optional<size_t> host_rdma_channel_;
     std::optional<Vc2DomainInputs> vc2_domain_;
     std::optional<std::pair<FabricNodeId, chan_id_t>> link_peer_;
     std::array<std::optional<bool>, builder_config::MAX_NUM_VCS> graph_first_level_ack_{};

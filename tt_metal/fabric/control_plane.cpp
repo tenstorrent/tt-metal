@@ -3618,7 +3618,16 @@ tt::tt_fabric::fabric_connection_info_t ControlPlane::get_host_rdma_connection_i
         "The fabric was built without host_rdma channels: set TT_METAL_ENABLE_FABRIC_HOST_RDMA=1 before fabric init");
     const auto& layout = builder_context.get_router_channel_layout(fabric_node_id, eth_chan);
     TT_FATAL(!layout.senders[0].empty(), "Router {} eth chan {} has no VC0 senders", fabric_node_id, eth_chan);
-    const auto sender_channel = static_cast<uint32_t>(layout.senders[0].size() - 1);
+    // A graph-built router names its host_rdma channel (one that relays or takes a relay has none); a stock-built one
+    // has it as VC0's last.
+    const bool graph_built = this->get_fabric_context().get_rtoptions().get_fabric_graph_builder();
+    TT_FATAL(
+        !graph_built || layout.host_rdma_sender.has_value(),
+        "Router {} eth chan {} has no host_rdma channel (it relays a down inter-domain link or takes a relay or split)",
+        fabric_node_id,
+        eth_chan);
+    const auto sender_channel =
+        graph_built ? *layout.host_rdma_sender : static_cast<uint32_t>(layout.senders[0].size() - 1);
     TT_FATAL(
         sender_channel != get_worker_connected_sender_channel(),
         "Router {} eth chan {}: the host_rdma channel must not be the worker channel ({})",

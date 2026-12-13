@@ -1014,10 +1014,16 @@ FabricEriscDatamoverBuilder::FabricEriscDatamoverBuilder(
         downstream_vcs_sender_channel_buffer_index_semaphore_id[vc2_flat] =
             sender_channels_buffer_index_semaphore_id[vc2_flat];
     }
-    if (fabric_context.get_builder_context().requires_host_rdma() && sender_counts[0] > 0) {
-        const size_t host_rdma_channel = sender_counts[0] - 1;
-        downstream_vcs_sender_channel_buffer_index_semaphore_id[host_rdma_channel] =
-            sender_channels_buffer_index_semaphore_id[host_rdma_channel];
+    if (fabric_context.get_builder_context().requires_host_rdma()) {
+        if (graph_inputs != nullptr) {
+            host_rdma_channel_ = graph_inputs->layout.host_rdma_sender;
+        } else if (sender_counts[0] > 0) {
+            host_rdma_channel_ = sender_counts[0] - 1;
+        }
+    }
+    if (host_rdma_channel_.has_value()) {
+        downstream_vcs_sender_channel_buffer_index_semaphore_id[*host_rdma_channel_] =
+            sender_channels_buffer_index_semaphore_id[*host_rdma_channel_];
     }
 
     // Add this log right at the beginning of the constructor body
@@ -1264,11 +1270,13 @@ std::unordered_map<std::string, uint32_t> FabricEriscDatamoverBuilder::get_compi
     const size_t actual_sender_channels_vc1 = this->get_actual_sender_channel_count(1);
     const size_t actual_sender_channels_vc2 = this->get_actual_sender_channel_count(2);
 
-    const bool router_has_host_rdma_channel =
-        fabric_context.get_builder_context().requires_host_rdma() && actual_sender_channels_vc0 > 0;
-    auto is_host_rdma_channel = [&](size_t channel_id) -> bool {
-        return router_has_host_rdma_channel && channel_id == actual_sender_channels_vc0 - 1;
-    };
+    TT_FATAL(
+        !host_rdma_channel_.has_value() || *host_rdma_channel_ < actual_sender_channels_vc0,
+        "Router on eth channel {}: host_rdma channel {} is past its {} VC0 senders",
+        this->my_eth_channel,
+        host_rdma_channel_.value_or(0),
+        actual_sender_channels_vc0);
+    auto is_host_rdma_channel = [&](size_t channel_id) -> bool { return host_rdma_channel_ == channel_id; };
     // A worker channel: the first sender channel of each VC whose routing mode has a worker, which a worker (or the
     // fabric's mux) connects to at run time; every other sender channel is forwarded into by an upstream router.
     // VC0: the worker-connected channel; VC1 (inter-mesh): none; VC2 (neighbour exchange): its one channel. A channel
