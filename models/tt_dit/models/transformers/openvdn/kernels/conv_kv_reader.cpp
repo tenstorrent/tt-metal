@@ -52,7 +52,7 @@ void kernel_main() {
     constexpr uint32_t NG = get_compile_time_arg_val(3);
     constexpr uint32_t PU = get_compile_time_arg_val(4);
     constexpr uint32_t ZERO_UNIT = get_compile_time_arg_val(5);
-    constexpr auto x_args = TensorAccessorArgs<7>();
+    constexpr auto x_args = TensorAccessorArgs<6>();
     constexpr auto w_args = TensorAccessorArgs<x_args.next_compile_time_args_offset()>();
 
     const uint32_t x_addr = get_common_arg_val<uint32_t>(0);

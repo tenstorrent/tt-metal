@@ -9,9 +9,8 @@
 //
 // beta is a bf16 tiled tensor of `width` column tiles whose rows are tokens and columns heads. Unit u reads beta
 // frame b = u / units_per_frame, head g = head0 + u % units_per_frame (column g), rows from row tile
-// row_tile0 + b stride_tiles. The heads_column layout `[F, H, S, 1]` is units_per_frame = 1, head0 = 0,
-// stride_tiles = RT, width = 1; the token rows `[1, 1, R, heads]` are units_per_frame = H, stride_tiles = the
-// frame slot. Only the two faces holding the column are read.
+// row_tile0 + b stride_tiles: the branch's token rows `[1, 1, R, heads]` with units_per_frame = H and stride_tiles
+// the frame slot. Only the two faces holding the column are read.
 //
 // Compile-time args: uniform, grid width, then the tensor accessor args of key, value, beta.
 // Common runtime args: key, value, beta addresses, S (rows), RT (row tiles), row_tile0, stride_tiles, width (beta
