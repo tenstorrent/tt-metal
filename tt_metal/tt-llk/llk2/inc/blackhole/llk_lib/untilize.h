@@ -47,8 +47,9 @@
 //   - math's configure turns Dest address remapping on only on the first untilize of a launch (untilize_remap_on): the
 //     write must wait until no other Dest section is being packed (1.0's _llk_math_reconfig_remap_ waits for the
 //     same), which is a wait on the Dest ring, not on a unit. Once on, nothing in LLK 2.0 turns it off.
-//   - pack's execute rewrites one MOP word between the phases and back (the Last bit of the final PACR): the MOP is
-//     configure's again when execute returns, as the record needs. 1.0 reprograms the MOP for every block.
+//   - pack's execute rewrites one MOP word before each phase (the Last bit of the final PACR: off, then on); configure
+//     programs it on, so the MOP is configure's again when execute returns, as the record needs. 1.0 reprograms the
+//     MOP for every block.
 //
 // Ported from: llk_unpack_fast_untilize.h, llk_math_fast_untilize.h, llk_pack_fast_untilize.h (Blackhole,
 // experimental), the contiguous path (the chunk is the whole row: 2, 3 or 4 tiles).
@@ -310,7 +311,7 @@ inline __attribute__((always_inline)) void untilize_pack_configure()
     pack_configure_edge_mask();                        // 6. edge masking off
     pack_set_addr_mod<untilize_next_block, pack_counter_step {.incr = 0, .clr = 0}, pack_counter_step {.incr = 1, .clr = 0}>();
     pack_set_addr_mod<untilize_next_row, pack_counter_step {.incr = 1, .clr = 0}, pack_counter_step {.incr = 0, .clr = 1}>(); // 7.
-    hal::mop::program(untilize_phase_mop(P, hal::pack::TileBoundary::NotLast)); // 8. phase 1's MOP (execute patches phase 2's Last)
+    hal::mop::program(untilize_phase_mop(P, hal::pack::TileBoundary::Last)); // 8. phase 2's MOP, as every execute leaves it
     pack_configure_counters();                         // 9. channel 0 at 0, channel 1 X at a row's last datum
     pack_configure_dest_row_high();                    // 10. the high half of the Dest row GPR
 }
@@ -359,19 +360,20 @@ inline __attribute__((always_inline)) void untilize_pack_execute(std::uint32_t d
     cfg::write<cfg::Access::TensixCfgUnit, cfg::Thcon[cfg::Reg1].L1_Dest_addr, cfg::Sec::S0, cfg::GprTransferSize::Bits32, cfg::WrcfgCompletion::Wait>(
         hal::gpr<platform::gpr_map::pack::output_address>());
 
-    // Phase 1: faces 0 and 1 of every tile, output rows 0..15. The counters are at 0 (configure, or the last execute).
+    // Phase 1: faces 0 and 1 of every tile, output rows 0..15, the stream left open. The counters are at 0
+    // (configure, or the last execute). The MOP's final PACR loses its Last here and gets it back for phase 2, both
+    // writes in front of a run, as 1.0 does: a write behind phase 2 would hold the pack thread (the MOP expander's
+    // sync) until phase 2 is nearly issued, and with it the push of the block's pages.
+    hal::mop::update(hal::mop::last_outer, untilize_pacr(untilize_next_row, untilize_last_block_interfaces(P), hal::pack::TileBoundary::NotLast));
     untilize_pack_dest_row(dest_row + untilize_top_faces_row);
     hal::mop::Runner<hal::mop::MopTemplate::Template1>::run();
 
-    // Phase 2: faces 2 and 3, output rows 16..31; its final PACR closes the stream.
+    // Phase 2: faces 2 and 3, output rows 16..31; its final PACR closes the stream. The MOP is configure's again.
     hal::mop::update(hal::mop::last_outer, untilize_pacr(untilize_next_row, untilize_last_block_interfaces(P), hal::pack::TileBoundary::Last));
     untilize_pack_dest_row(dest_row);
     untilize_pack_rewind();
     hal::mop::Runner<hal::mop::MopTemplate::Template1>::run();
-
-    // Leave the MOP and the counters as configure does.
-    hal::mop::update(hal::mop::last_outer, untilize_pacr(untilize_next_row, untilize_last_block_interfaces(P), hal::pack::TileBoundary::NotLast));
-    untilize_pack_rewind();
+    untilize_pack_rewind(); // the counters as configure leaves them
 }
 
 /// The pack thread's configure part: reads no tensor, so the Compute API issues it before the hand-off from math.
