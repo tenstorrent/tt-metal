@@ -44,3 +44,26 @@ on one prompt. 11-07 is only the v1.3 file's time on blx04. Brightness and flick
 - Job budget (at most 4): 1 cold v1.2 fold; 2 both arms 10 s seeds 42, 43; 3 both arms 5 s seeds 42, 43; 4 spare.
 - Disk bar: 80 G free on the lane before a start (64 G at 07:09 PST after the fold was removed).
 - Next: ledger list + df + lane pictures in one ssh under the cpu lock; RATE note; choose scene; rule line.
+
+## State at 08:04 PST (after the 4th compaction)
+- Coordinator update 08:00 PST: (a) box: if the cold job would wait over 10 min on yyz2-c21u08, part 2 may run
+  on yyz2-d30u08 (stage there at most 15 min, v1.2 file from Hugging Face, sha256 checked, ledger entry, 80 G
+  free); one note `BOX: <box> <why>`. (b) 5 s pairs stay. (c) hiss: high-frequency share of the sound, v1.2
+  beside v1.3, on task 1757's 12 clips and my scene-2 clips, by the serving project's 11-14 measure
+  (ltx-server commit 003f3933c or /home/smarton/sulphur/ab/h3fast-compare-1114, read only), CPU only,
+  note `ROWS adapter hiss:` and a reply on thread 94062a9a6b1a3695; behind `ROWS adapter scene2:`.
+- Scene decided: token `ow` = the owl in front of the FreshMart shop. Start picture
+  /home/smarton/fasth3/data/t1065/frames/c1-s42-first.png (1344x768, sha256 0222438c75f667bd...), last
+  picture c1-s42-last.png (unused in mode a). Prompt: tt-project/t1065/cases.json case "1" with the camera
+  sentence replaced by a locked-off wording. Why: the hedgehog is excluded, the alley and the yak pictures
+  have a moving camera, ex2 and ex6 are reference-sheet cases, task 1762's st1-st3 are text only.
+- Kit (not written yet), all in tt-project/t1764/: drive1764.py = t1712/drive1712.py with TOKEN scene group
+  `(ex4|mo|sc1|ow)`, staged as <lane>/t1764/drive1712.py; cases1764.json; job1764.sh = t1757/job1757.sh with
+  line 50 `P=$T/t1764`, line 264 also `t1764v12*`, lines 270-271 cases and pictures from $P; both1764.sh =
+  both1757.sh with job1764.sh and labels t1764$a-served. Tree and env files stay task 1757's.
+- Jobs (at most 4): 1 = cold v1.2 fold, label t1764v12cold-served, env served-3dba04a274bc-a29b7b89691c-build.env,
+  plan `wlows-n243-f4-a-s42,lows-n243-f4-a-s42`; 2 = both arms, plan
+  `wlows-n243-f4-a-s42,lows-n243-f4-a-s42,lows-n243-f4-a-s43,wlows-n124-f4-a-s42,lows-n124-f4-a-s42,lows-n124-f4-a-s43`.
+- Not done yet: df on the lane, the dated line in t1757/RULE.txt, the kit, staging, ledger entry, any job,
+  the BOX note, the hiss read. 0 of 4 device jobs used.
+- Box state 08:03 PST: yyz2-c21u08 held by task 1740 (t1740-lenb), 0 waiting; yyz2-d30u08 held by task 1763.
