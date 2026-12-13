@@ -48,3 +48,22 @@ first+last ex4 s42: stock 35ffd87b5c8e8ffa / 6cb321512a8f; T2 c27539a18dfc85ea /
 - `ttp checks --detach` started on e827436d95b5 (result: `ttp checks --result <run dir 7040>`).
 - Next: compare latent_sha256/frames_sha256 of the six clips with task 1762's (table in this file's reference section / the hand-off summary), `ROWS flash keys:` note, then `git switch -c <branch>-land 2c73936f4952`... (land branch = only the code commit), `ttp push --detach --land`, `landed:` note, reply to sulphur (`ttp note --reply 02f143447c069f64`), `SENT flash arm:` note, obligation receipts o825 and o749, close ledger entry 9991 only when the folder is removed (leave it: sulphur may ask for the clips; expires 3 d).
 - Reference hashes (task 1762): text st1 s42 stock 42af507bced9dde1/b4fda89f178c, T2 1b2f8bea062435f3/2f6c61037810, T3 5058c47ff10d690e/116cfb4ee987; first+last ex4 s42 stock 35ffd87b5c8e8ffa/6cb321512a8f, T2 c27539a18dfc85ea/ad022df179f8, T3 bb0ade1aeed576cd/5757a7a4332f.
+
+## State at 12:36 PST 12-13 (run 7040, after the 7th compaction)
+
+Device proof done on yyz2-c21u08, tree 46dfa072d6a5 (the land commit N), build a29b7b89691c. All equal.
+- keyed job t1779k1-202353 (195 s, rc 0): T2, T3 and dense-by-H3_SOL_DENSE_JOB, text st1 and first+last ex4, seed 42:
+  six clips equal task 1762's by latent, frame and audio hash. `python3 tt-project/t1779/rows1779.py` prints them.
+  Seconds (load1): text T2 11.61 (10.9), T3 12.22 (9.2), dense 13.76 (8.4); first+last T2 13.12 (7.6), T3 13.43 (7.0), dense 14.80 (6.7).
+- keys-unset job t1779s1-202719 (138 s, rc 0): text 42af507bced9dde1 / b4fda89f178c / 98d021dfb6, 14.00 s (load1 11.7);
+  first+last 35ffd87b5c8e8ffa / 6cb321512a8f / 5faee5abc7, 15.18 s (load1 8.9). Both equal stock.
+  (rows1779.py does not print these two rows; read from out/t1779s-served/results.jsonl.)
+- The first timed clip after each warm-up pays a text encode (0.20 s text, 0.38-0.39 s first+last): that is the
+  0.05-0.3 s over task 1762's ranges on T2 and on keys-unset. Forwards per step equal task 1762's.
+- `ttp checks` passed on 6ffbcdec2384 (4 checks). slop clean. Ponytail (opus): one block (commit message), fixed in N.
+
+Next steps, in order:
+1. `ttp note "ROWS flash keys: equal ..."`.
+2. Push N from branch `ttp/t1779-flash-sparse-arms-t2-and-t3-as-tree-keys-land` with `ttp push --detach`; then `ttp note "landed: <sha> ..."`.
+3. `ttp note --reply 02f143447c069f64 "<text>"` to sulphur (commit, keys, Python only + 3 files), then `ttp note "SENT flash arm: <id>"`.
+4. Obligation receipts o825 and o749; ledger entry 9991; result.json (with the o843 answer and its follow-up).
