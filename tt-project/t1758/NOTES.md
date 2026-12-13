@@ -103,3 +103,11 @@ Measure only, no_push. Order: message 5239 (obligation o724, due 10:30 PST 12-13
 - No third device run: the order says device twice. The hand-back command (`box1758.sh folder`) has the same body as the
   jobs that ran (tt mode); its clip list is the only new part and was not run on a device.
 - Left: ROWS note, obligation receipt o724, result.json. Nothing runs on the box for this task.
+
+## State 10:05 PST 12-13 (run 7010: handed off done)
+- Table committed (54e8b41ee68b; `chain/` is ignored state and stays untracked: tp-commit refuses a directory path).
+- `ROWS scorer-wide:` note posted; `ttp obligation receipt o724` recorded; box hours were recorded by the chain (478, 97, 145 s).
+- Folder mode of box1758.sh: its clip-list lines checked off the device (tag = basename, empty and non-mp4 files skipped,
+  same `tag path` format as drv/clips.txt); never run on the device as such (the order said device twice).
+- Nothing of this task runs on yyz2-c21u08; the staged folder stays under ledger entry 9949 (ends 2026-12-20 12:00 PST).
+- Nothing left for this task.
