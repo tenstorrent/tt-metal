@@ -36,6 +36,12 @@ constexpr uint32_t kStatisticsOutTiles = ::aten_layer_norm::STATISTICS_OUT_TILES
 constexpr uint32_t kExactStatisticsOutRows = 2;
 constexpr uint32_t kExactSplitGridShare = 2;
 constexpr uint32_t kExactSplitMinWidthTiles = 16;
+// The exact width split only while tile-rows x kExactSplitRowsPerWidth < width tiles: from there on the whole-row
+// regime is the faster (the split's combine and its many-variant program cost ~2 us per tile-row; Blackhole p150b,
+// bfloat16 + weight / bias, 2026-12-13: (1, 1500, 1280) 83.5 us split in 2 against 28.0 us whole rows; at 55
+// tile-rows the split was 2.3-5x the whole-row time at 56 for widths 768-3072; at tile-rows = width tiles / 4 the
+// split was still the slower: (1, 320, 1280) 25.8 us, (1, 512, 2048) 39.3).
+constexpr uint32_t kExactSplitRowsPerWidth = 4;
 constexpr uint32_t kExactSplitDepth = 2;
 constexpr uint32_t kExactSplitMaxGroup = 128;
 constexpr uint32_t kExactSplitPartialPages = 1;

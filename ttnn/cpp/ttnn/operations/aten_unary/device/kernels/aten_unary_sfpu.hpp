@@ -900,6 +900,67 @@ inline void aten_unary_gelu_erf_table() {
     TTI_SFPLOADI(0, 8 /*UPPER*/, AU_GELU_ERF_INV_SQRT2 >> 16);
     aten_unary_gelu_erf_store_faces<AU_GELU_ERF_C_OFFSET, MODE>();
 }
+
+// ============================================================================================ gelu, bfloat16 results
+// The bfloat16 path (gelu-bf16, 2026-12-13): within 1 bfloat16 ULP of torch for x > -4.4 (every bfloat16 input), 49
+// SFPU instructions per row from sfpi (the exact form: 54.5 + its RNE pass, raw TTI), -8.5% per call at ViT's
+// [10, 197, 3072] (91.3 -> 83.5 us; the op's floor, a DRAM pass, is 59.9 us: aten_unary abs) and -5.5% at BGE-M3's
+// [4096, 4096] (231.3 -> 218.6, floor 156.1). The exact form above (float32 results) stays as it is.
+//   gelu(x) = relu(x) - |x| Phi(-|x|),  Phi(-z) = exp(-z^2 / 2) h(z),  h(z) = erfcx(z / sqrt 2) / 2
+// h is smooth and slowly varying on [0, 6] (0.5 at 0, 0.066 at 6): a cubic in t = 1 / (1 + A z) fits it to 1.1e-3
+// relative (A = 0.400390625; t by SFPARECIP and one Newton step, whose sign is folded into the coefficients: s = -t).
+// exp(-z^2 / 2): the 21f exp of the LLK's piecewise gelu tail (SFPARECIP's exponential mode is no use here: it returns
+// garbage below x ~ -2).
+// z is clamped to 6 inside (gelu(6) is 6 in bfloat16; the exp's input range). H = exp(.) h is snapped to the 2^-25 grid,
+// (H - 0.375) + 0.375: torch's float32 1 + erf(.) holds multiples of 2^-24, so below x ~ -4.8 its gelu is a staircase
+// that the snap follows (13 bfloat16 inputs in [-5.34, -4.47], results ~1e-7, still differ by one step of that grid:
+// torch's erff rounds them the other way). x <= -5.5625 (every bfloat16 x whose torch gelu is 0) gives x * 0: -0.0, and
+// NaN for -inf, as the exact form. relu(x) = (x + |x|) / 2 keeps +inf at +inf (as the exact form) and NaN at NaN.
+constexpr float AU_GELU_BF16_A = 0.400390625f;                   // bfloat16-exact
+constexpr uint32_t AU_GELU_BF16_K0 = 0xBBD0C7D5;                 // -h's cubic in s = -t: K0 + K1 s + K2 s^2 + K3 s^3
+constexpr uint32_t AU_GELU_BF16_K1 = 0x3DF23B86;
+constexpr uint32_t AU_GELU_BF16_K2 = 0xBE6DE98B;
+constexpr float AU_GELU_BF16_K3 = 0.1435546875f;                 // bfloat16-exact
+constexpr float AU_GELU_BF16_SAT = -5.5625f;                     // bfloat16-exact: torch's gelu is 0 from here down
+
+inline void aten_unary_gelu_bf16_init() {
+    sfpi::vConstIntPrgm0 = static_cast<int>(AU_GELU_BF16_K0);
+    sfpi::vConstIntPrgm1 = static_cast<int>(AU_GELU_BF16_K1);
+    sfpi::vConstIntPrgm2 = static_cast<int>(AU_GELU_BF16_K2);
+}
+
+template <bool RNE, int ITERATIONS>
+inline void aten_unary_gelu_bf16() {
+#pragma GCC unroll 8
+    for (int d = 0; d < ITERATIONS; d++) {
+        sfpi::vFloat x = sfpi::dst_reg[0];
+        sfpi::vFloat z = sfpi::abs(x);
+        sfpi::vFloat zc = sfpi::min(z, 6.0f);
+        sfpi::vFloat den = zc * AU_GELU_BF16_A + 1.0f;
+        sfpi::vFloat t = sfpi::approx_recip(den);
+        sfpi::vFloat s = t * (den * t - 2.0f);  // -(1 / den), one Newton step
+        sfpi::vFloat p = s * AU_GELU_BF16_K3 + sfpi::vConstFloatPrgm2;
+        p = p * s + sfpi::vConstFloatPrgm1;
+        p = p * s + sfpi::vConstFloatPrgm0;  // -h(zc)
+        sfpi::vFloat q = zc * zc;
+        constexpr float NEG_HALF_ONE_LN2 = -0.72134752044f;  // -0.5 / ln 2
+        sfpi::vFloat xlog2 = q * NEG_HALF_ONE_LN2 + 127.0f;
+        sfpi::vInt zi = _float_to_int32_for_exp_21f_(xlog2);
+        sfpi::vInt ep = sfpi::exexp(sfpi::as<sfpi::vFloat>(zi), sfpi::ExponentMode::Biased);
+        sfpi::vMag fp = sfpi::exman(sfpi::as<sfpi::vFloat>(zi));
+        sfpi::vFloat fr = sfpi::convert<sfpi::vFloat>(fp, sfpi::RoundMode::Nearest);
+        fr = PolynomialEvaluator::eval(fr, 1.0017248f, 7.839635491371155e-08f, 4.791750143340323e-15f);
+        sfpi::vFloat e = sfpi::setexp(fr, ep);
+        sfpi::vFloat h = e * p;  // -Phi(-zc)
+        h = (h - 0.375f) + 0.375f;  // torch's 2^-25 grid
+        sfpi::vFloat r = (x + z) * 0.5f + zc * h;
+        v_if(x <= AU_GELU_BF16_SAT) { r = x * 0.0f; }
+        v_endif;
+        sfpi::vFloat rb = sfpi::convert<sfpi::vFloat16b>(r, sfpi::RoundMode::Nearest);  // fp32 DEST: a float store
+        sfpi::dst_reg[0] = rb;
+        sfpi::dst_reg++;
+    }
+}
 #endif
 
 }  // namespace ckernel::sfpu
