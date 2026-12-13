@@ -6,14 +6,14 @@
 set -uo pipefail
 TAG=${1:?tag}; BUDGET=${2:?budget}; L=${3:?label}; MODE=${4:?ref or fl}; PLAN=${5:?plan}
 T=/mnt/raid/smarton/fasth3-d35u02; Q=$T/t1735; B=$T/build-7521c0d87053; W=$T/tree-a03c58046a92; DRV=$Q/drive1735e.py
-S=$Q/set; XFILE=$T/models/v1/v1t.safetensors; START=$(date +%s)
+S=$Q/set; PICS=${T1735_PICS:-$S}; XFILE=$T/models/v1/v1t.safetensors; START=$(date +%s)
 [ "$(hostname -s)" = bh-glx-803-d35u02 ] || { echo "job1735d: not yyz2-d35u02"; exit 2; }
 { [ "$BUDGET" -ge 150 ] && [ "$BUDGET" -le 570 ]; } || { echo "budget 150..570"; exit 2; }
 { [ "$MODE" = ref ] || [ "$MODE" = fl ]; } || { echo "mode"; exit 2; }
 case $TAG$L in *[!A-Za-z0-9_-]*) echo "tag/label chars"; exit 2 ;; esac
 case $PLAN in *[!a-z0-9,-]*) echo "plan chars"; exit 2 ;; esac
 [ ! -e $T/HOLD ] && [ ! -e $T/NOT-USABLE ] || { echo "HOLD or NOT-USABLE"; exit 75; }
-for f in $DRV $W/COMMIT $W/pytest.ini $B/build_Release/lib $S/first.jpg $S/last.jpg $S/prompt.txt $S/voiceA-ref.wav $S/voiceB-ref.wav \
+for f in $DRV $W/COMMIT $W/pytest.ini $B/build_Release/lib $PICS/first.jpg $PICS/last.jpg $PICS/prompt.txt $S/voiceA-ref.wav $S/voiceB-ref.wav \
     $S/voiceA-2nd.wav $T/models/minimax-h3/transformer_ref $XFILE $T/models/lightx2v-h3-turbo $Q/unset.inc $T/venv/bin/python; do
   [ -e $f ] || { echo "job1735d: missing $f"; exit 3; }
 done
@@ -37,7 +37,7 @@ WARM=; [ $MODE = ref ] && WARM=77824:anc,79872:vw
   MINIMAX_H3_QKV_MM_FIDELITY=hifi2 MINIMAX_H3_AGMM_MODE=balanced MINIMAX_H3_FF_UP_MM_FIDELITY=lofi MINIMAX_H3_SDPA_MM_FIDELITY=lofi \
   H3_VAE_TILE_OVERLAP=32 H3_SOL_ATTN=0 MINIMAX_H3_LOWRES_STEPS=0 MINIMAX_H3_PROMPT_KEYFRAMES=1 T1717_WARM=$WARM \
   T1707_ROOT=$Q T1707_OUT=$O T1707_DEADLINE=$DL T1707_LABEL=$L T1707_MODE=$MODE T1707_PLAN=$PLAN \
-  T1707_FIRST=$S/first.jpg T1707_LAST=$S/last.jpg T1707_PROMPT=${T1735_PROMPT:-$S/prompt.txt} T1707_ADAPTERS=$T/models/lightx2v-h3-turbo \
+  T1707_FIRST=$PICS/first.jpg T1707_LAST=$PICS/last.jpg T1707_PROMPT=${T1735_PROMPT:-$PICS/prompt.txt} T1707_ADAPTERS=$T/models/lightx2v-h3-turbo \
   T1735_VA=$S/voiceA-ref.wav T1735_VB=$S/voiceB-ref.wav T1735_VW=$S/voiceA-2nd.wav \
   T1707_BUILD=1 T1707_STOP=$O/stop T1707_JOB=$TAG T1707_SHA=$(cat $W/COMMIT) \
   nice -n 5 timeout --foreground -k 10 $((left + 25)) $PYT --timeout=$((left + 20)) > $RUNLOG 2>&1 ) &

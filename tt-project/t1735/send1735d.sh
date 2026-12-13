@@ -16,6 +16,12 @@ fi
 shift; TAG=$1; BUDGET=$2; LABEL=$3; MODE=$4; PLAN=$5; PF=${6:-}
 t0=$(date +%s); rc=
 ENVP=; [ -n "$PF" ] && ENVP="T1735_PROMPT=$PF"
+# woman pictures and the tag prompt (small files) go to the box under the hold; T1735_PICS_LOCAL names the picture folder
+if [ -n "${T1735_PICS_LOCAL:-}" ]; then
+  timeout 60 rsync -a -e "$S" "$T1735_PICS_LOCAL"/ $BOX:$T/t1735/$(basename $T1735_PICS_LOCAL)/ > /dev/null 2>&1 || { echo "send1735d: staging of pictures failed" | tee $D/jobs/$TAG.log; exit 255; }
+  ENVP="$ENVP T1735_PICS=$T/t1735/$(basename $T1735_PICS_LOCAL)"
+fi
+[ -n "${T1735_PROMPT_LOCAL:-}" ] && { timeout 60 rsync -a -e "$S" "$T1735_PROMPT_LOCAL" $BOX:$T/t1735/prompt-tag.txt > /dev/null 2>&1 || { echo "send1735d: staging of prompt failed" | tee $D/jobs/$TAG.log; exit 255; }; }
 timeout 40 $S $BOX "rm -f $T/jobs/job1735d-$TAG.rc; setsid nohup bash -c '$ENVP $T/bin/job1735d.sh $TAG $BUDGET $LABEL $MODE $PLAN > $T/jobs/job1735d-$TAG.log 2>&1; echo \$? > $T/jobs/job1735d-$TAG.rc' < /dev/null > /dev/null 2>&1 & echo started" > $D/jobs/$TAG.start 2>&1
 grep -q started $D/jobs/$TAG.start || { echo "send1735d: $TAG not started: $(head -n 2 $D/jobs/$TAG.start | cut -c1-200)" | tee $D/jobs/$TAG.log; exit 255; }
 while [ $(date +%s) -lt $((t0 + BUDGET + 90)) ]; do
