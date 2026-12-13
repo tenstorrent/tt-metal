@@ -528,7 +528,11 @@ inline void q_chunk(
             }
             const auto s           = llk::wait_front<s_spec>(*b.s);
             const auto m           = llk::wait_front<stat_spec>(*b.m);
+#if defined(LLK2_ABL_KNOWAIT) // timing ablation: S of a K chunk's first group from K's front without waiting for it
+            const auto kt = front_if<kt_spec>(*b.kt, has_next && ng != 0);
+#else
             const auto kt          = front_if<kt_spec>(*b.kt, has_next);
+#endif
             const auto q           = front_if<q_spec>(*b.q, has_next);
             auto p_slot            = llk::reserve_back<s_spec>(*b.p, !u_split);
             auto l_slot            = llk::reserve_back<stat_spec>(*cc.wr.sum);
