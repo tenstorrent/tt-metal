@@ -153,3 +153,9 @@ not rendered: its line A is better than Console's (0.13-0.18 against 0.17-0.18),
   back up and add the rows to `/home/smarton/fasth3/private/best-timings/TABLE.md` ('On today's tree'); the note
   `ROWS as-served more seeds:` and the Flash-arm ROWS note with `verdict:`, `background:` and `gap:` lines; say that
   no person watched; `fasth3-box-hours add` for the jobs if not yet added; result.json with `cells` and `message`.
+
+## Run 6969 (06:53 PST 12-13): judged, table section added, two ROWS notes sent
+
+- Read /home/smarton/fasth3/data/t1739/JUDGE.txt (post1739 rc=0, REFL_FAILED absent). Verdicts and the Flash arm read are in the last section of
+  /home/smarton/fasth3/private/best-timings/TABLE.md (backup: /home/smarton/fasth3/data/t1739/TABLE.md.bak-run6969). Order o729 is task 1755's: nothing changed here.
+- Open: the padded length (job log 73728 against the label 77824), eyes on the thin reads (seeds 45, 46).
