@@ -43,3 +43,17 @@
   each cell as soon as its job is over, post `ROWS ref cells erosmax: ...` per cell, then `PATHS ...`; pairs under
   /home/smarton/fasth3/private/fl2v-ref/cells-erosmax/, table /home/smarton/fasth3/private/fl2v-ref/CELLS-erosmax.md;
   `ttp obligation receipt o856` once the rows are out; result.json with `cells`, `message`, `no_push`.
+
+## 13:53 PST (run 7057, after the 6th compaction): cell pictures rendered, reader written
+
+- Cell `pictures`: job t1786-pictures-1 ended rc 0 at 13:48 PST (213 s): ref 3 seeds x 243 frames, 80005 -> bucket 81920,
+  3024 condition rows, 14.18 s a clip; twin 77690 -> 77824, 2016 rows, 12.87-13.17 s. Rows pulled to
+  /home/smarton/fasth3/data/ref-cells-erosmax/out/pictures/{ref,fl}/results.jsonl (job log jobs/t1786-pictures-1.log).
+- Cell `video`: the chain (chain1786) waits in the box's lock line behind task 1785's job (since 13:48 PST).
+- Reader: read1786.py (box side, CPU) + read1786.sh (wrapper, under `ttp lock --cpu yyz2-d30u08`). Started detached for
+  `pictures` at 13:53 PST: log/rc tt-project/state/runs/7057/read1786-pictures.{log,rc}; output
+  /home/smarton/fasth3/data/ref-cells-erosmax/out/pictures/read/ (<mode>-s<seed>.json rows, -strip.jpg/-mid.jpg grids,
+  pair-s<seed>.mp4 or pair-s<seed>/NNN.jpg).
+- Next: rows1786.py (local table from results.jsonl + read/*.json), look at the grids (L3), ROWS note for `pictures`,
+  pairs to /home/smarton/fasth3/private/fl2v-ref/cells-erosmax/, then the same for `video` once its job ends
+  (`ttp detach read1786-video ... -- ttp lock --cpu --timeout 1500 yyz2-d30u08 -- bash tt-project/t1786/read1786.sh video`).
