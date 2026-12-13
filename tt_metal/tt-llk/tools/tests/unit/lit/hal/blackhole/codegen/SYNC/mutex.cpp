@@ -3,7 +3,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 // RUN: %split-file %s %t
-// RUN: %{blackhole_tensix_compile} %{blackhole_math_thread} -UENABLE_LLK_ASSERT -fno-ipa-icf -c %t/codegen.cpp -o %t/codegen.o
+// RUN: %{blackhole_tensix_compile} %{blackhole_math_thread} -fno-ipa-icf -c %t/codegen.cpp -o %t/codegen.o
 // RUN: %{blackhole_objdump} -drz %t/codegen.o > %t/codegen.dump
 // RUN: %{blackhole_compare_codegen} %t/codegen.dump
 // RUN: %{blackhole_tensix_compile} %{blackhole_math_thread} -DENABLE_LLK_ASSERT -c %t/asserts.cpp -o %t/assert.o
@@ -52,8 +52,8 @@ extern "C" __attribute__((noinline, used)) void reference_acquire_release_each_m
 
 extern "C" __attribute__((noinline, used)) void issue_encoded_operations()
 {
-    TTI_INSN(sync::mutex::acquire_operation<sync::Mutex::M3>());
-    TTI_INSN(sync::mutex::release_operation<sync::Mutex::M3>());
+    hal::run(sync::mutex::acquire_operation<sync::Mutex::M3>());
+    hal::run(sync::mutex::release_operation<sync::Mutex::M3>());
 }
 
 extern "C" __attribute__((noinline, used)) void reference_issue_encoded_operations()

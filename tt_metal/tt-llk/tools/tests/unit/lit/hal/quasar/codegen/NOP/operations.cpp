@@ -5,7 +5,7 @@
 // RUN: %split-file %s %t
 // RUN: %{quasar_tensix_compile} %{quasar_unpack_thread} -c %t/compile_time.cpp -o %t/compile_time.o
 // RUN: %{quasar_objdump} -d %t/compile_time.o | FileCheck %s
-// RUN: %{quasar_tensix_compile} %{quasar_unpack_thread} -UENABLE_LLK_ASSERT -fno-ipa-icf -c %t/codegen.cpp -o %t/codegen.o
+// RUN: %{quasar_tensix_compile} %{quasar_unpack_thread} -fno-ipa-icf -c %t/codegen.cpp -o %t/codegen.o
 // RUN: %{quasar_objdump} -drz %t/codegen.o > %t/codegen.dump
 // RUN: %{quasar_compare_codegen} %t/codegen.dump
 
