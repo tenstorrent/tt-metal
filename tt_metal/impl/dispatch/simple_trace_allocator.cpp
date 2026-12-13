@@ -4,6 +4,8 @@
 
 #include "simple_trace_allocator.hpp"
 
+#include <cstdio>
+#include <cstdlib>
 #include <deque>
 #include <limits>
 #include <set>
@@ -11,6 +13,7 @@
 
 #include "hal/generated/dev_msgs.hpp"
 #include "llrt/hal.hpp"
+#include "kernels/kernel.hpp"
 
 namespace tt::tt_metal {
 
@@ -238,6 +241,9 @@ void SimpleTraceAllocator::allocate_trace_programs_on_subdevice(
         node.dispatch_metadata.nonbinary_kernel_config_addrs.resize(programmable_core_count);
 
         bool all_binaries_cached = true;
+        // TT_METAL_TRACE_ALLOC_LOG=1 (diagnostic): Tensix sizes and placement of each traced program
+        uint32_t dbg_nonbinary_size = 0, dbg_binary_size = 0, dbg_nonbinary_addr = 0, dbg_binary_addr = 0;
+        bool dbg_binary_hit = false;
 
         for (uint32_t index = 0; index < programmable_core_count; index++) {
             auto core_type = hal.get_programmable_core_type(index);
@@ -320,6 +326,13 @@ void SimpleTraceAllocator::allocate_trace_programs_on_subdevice(
                 all_binaries_cached = false;
             }
 
+            if (core_type == HalProgrammableCoreType::TENSIX) {
+                dbg_nonbinary_size = non_binary_size;
+                dbg_binary_size = binary_size;
+                dbg_nonbinary_addr = rta_addr.value_or(0);
+                dbg_binary_addr = binary_addr;
+                dbg_binary_hit = all_binaries_cached;
+            }
             TT_ASSERT(rta_addr.has_value(), "Failed to allocate non-binary region");
             node.dispatch_metadata.nonbinary_kernel_config_addrs[index] = {
                 .addr = *rta_addr + ringbuffer_starts_[index]};
@@ -376,6 +389,33 @@ void SimpleTraceAllocator::allocate_trace_programs_on_subdevice(
                 node.dispatch_metadata.stall_before_program = true;
             }
             last_stall_idx = combined_sync_idx;
+        }
+        static const bool dbg_log = std::getenv("TT_METAL_TRACE_ALLOC_LOG") != nullptr;
+        if (dbg_log) {
+            std::string name;
+            auto& kgs = node.program->get_kernel_groups(0);
+            if (!kgs.empty() && !kgs[0]->kernel_ids.empty()) {
+                name = node.program->get_kernel(kgs[0]->kernel_ids[0])->name();
+            }
+            std::fprintf(
+                stderr,
+                "TRACE_ALLOC i=%zu pid=%llu workers=%u nonbin=%u@%u bin=%u@%u bin_hit=%d send_binary=%d "
+                "nb_sync=%d b_sync=%d stall_first=%u stall_before=%u sync_count=%u k=%s\n",
+                i,
+                (unsigned long long)node.program->get_id(),
+                node.num_workers,
+                dbg_nonbinary_size,
+                dbg_nonbinary_addr,
+                dbg_binary_size,
+                dbg_binary_addr,
+                (int)dbg_binary_hit,
+                (int)node.dispatch_metadata.send_binary,
+                nonbinary_sync_idx.has_value() ? (int)(i - *nonbinary_sync_idx) : -1,
+                binary_sync_idx.has_value() ? (int)(i - *binary_sync_idx) : -1,
+                node.dispatch_metadata.stall_first,
+                node.dispatch_metadata.stall_before_program,
+                node.dispatch_metadata.sync_count,
+                name.c_str());
         }
         expected_workers_completed += node.num_workers;
         subdevice_launch_window.push_back(i);

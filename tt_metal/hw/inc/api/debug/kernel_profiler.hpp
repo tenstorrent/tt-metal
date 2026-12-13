@@ -984,6 +984,18 @@ __attribute__((noinline)) void trace_only_init() {
 // Not dispatch
 #if (!defined(DISPATCH_KERNEL))
 
+#if defined(KERNEL_BUILD) && defined(PROFILER_KERNEL_ZONES_OFF)
+// TT_METAL_PROFILER_KERNEL_ZONES=0: kernels record no zones, data or events of their own. The firmware's zones (FW,
+// KERNEL) stay, so each program costs a RISC its guaranteed markers only: long traces fit the DRAM buffers, kernel
+// times carry no marker cost, and no kernel zone name can collide with another in the 16-bit source hash.
+#define DeviceZoneScopedN(name) (void(sizeof(name)))
+
+#define DeviceTimestampedData(name, data) (void(sizeof(name) + sizeof(data)))
+
+#define DeviceRecordEvent(event_id) (void(sizeof(event_id)))
+
+#else
+
 #define DeviceZoneScopedN(name)                                                \
     DO_PRAGMA(message(PROFILER_MSG_NAME(name)));                               \
     auto constexpr hash = kernel_profiler::Hash16_CT(PROFILER_MSG_NAME(name)); \
@@ -997,6 +1009,8 @@ __attribute__((noinline)) void trace_only_init() {
     }
 
 #define DeviceRecordEvent(event_id) kernel_profiler::recordEvent(event_id);
+
+#endif
 
 // Dispatch and enabled
 #elif (defined(DISPATCH_KERNEL) && (PROFILE_KERNEL & PROFILER_OPT_DO_DISPATCH_CORES))

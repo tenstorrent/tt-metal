@@ -367,6 +367,9 @@ void JitBuildEnv::init(
             profiler_options |= PROFILER_OPT_DO_ACCUMULATE;
         }
         this->defines_ += "-DPROFILE_KERNEL=" + std::to_string(profiler_options) + " ";
+        if (!rtoptions.get_profiler_kernel_zones()) {
+            this->defines_ += "-DPROFILER_KERNEL_ZONES_OFF -DPERF_ZONES_OFF ";
+        }
 
         this->defines_ += "-DPROFILER_FULL_HOST_BUFFER_SIZE_PER_RISC=" +
                           std::to_string(config.profiler_dram_bank_size_per_risc_bytes) + " ";

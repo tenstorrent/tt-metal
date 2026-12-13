@@ -153,6 +153,7 @@ enum class EnvVarID {
     TT_METAL_PROFILER_CPP_POST_PROCESS,            // Enable C++ post-processing for profiler
     TT_METAL_PROFILER_SUM,                         // Enable sum profiling
     TT_METAL_PROFILER_ACCUMULATE,                  // Accumulate multiple kernels in L1 before DRAM push
+    TT_METAL_PROFILER_KERNEL_ZONES,                // 0: kernels' own device zones compiled out
     TT_METAL_PROFILER_PROGRAM_SUPPORT_COUNT,       // Maximum number of programs supported by the profiler
     TT_METAL_TRACY_MID_RUN_PUSH,                   // Force Tracy mid-run pushes
     TT_METAL_PROFILER_DISABLE_DUMP_TO_FILES,       // Disable dumping collected device data to files
@@ -1287,6 +1288,20 @@ void RunTimeOptions::HandleEnvVar(EnvVarID id, const char* value) {
         case EnvVarID::TT_METAL_PROFILER_ACCUMULATE: {
             if (this->profiler_enabled && is_env_enabled(value)) {
                 this->profiler_accumulate = true;
+            }
+            break;
+        }
+
+        // TT_METAL_PROFILER_KERNEL_ZONES
+        // Whether kernels record their own zones (DeviceZoneScopedN, MaybeDeviceZoneScope, DeviceTimestampedData,
+        // DeviceRecordEvent) under the device profiler. 0 compiles them out of every kernel (defines
+        // PROFILER_KERNEL_ZONES_OFF and PERF_ZONES_OFF; the firmware's FW / KERNEL zones stay): whole-program timing at
+        // the guaranteed markers per program and RISC, so a long trace fits the DRAM buffers
+        // (TT_METAL_PROFILER_PROGRAM_SUPPORT_COUNT programs) instead of dropping markers, and kernel times without the
+        // markers' own cost. Default: 1 (recorded). Usage: export TT_METAL_PROFILER_KERNEL_ZONES=0
+        case EnvVarID::TT_METAL_PROFILER_KERNEL_ZONES: {
+            if (value && std::string_view(value) == "0") {
+                this->profiler_kernel_zones = false;
             }
             break;
         }
