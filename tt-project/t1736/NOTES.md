@@ -270,3 +270,19 @@ Next, in order:
 3. /home/smarton/fasth3/data/console-lines/DONE -> Console columns for D and S (not there at 00:42 PST).
 4. tau 1.0 text table (pic1736.sh sol6t10), lowest priority; else a continue: follow-up.
 5. result.json via scratch/mk_result.py; obligations o692, o705 progress/receipt.
+
+## State at 00:58 PST 12-13 (run 6841, after the 6th compaction)
+- D (first forward dense) first+last table is in: OVER 31 seed reads, 13 means; D misses flicker, pulse, fur detail f8/f24,
+  thin lines at the eyes on 3 of 3 seeds, fur f120 on seeds 42 and 44; holds luma, background, held frames, last frame
+  (+0.7-0.9 dB closer to the end picture). No preset from D. Seconds 11.39 / 11.42 / 11.75 s against stock 14.93 / 14.63 / 15.06 s.
+  Note text: /home/smarton/fasth3/private/flash-sol/rows/FL-VERDICT-D-first-dense.txt (send with `ttp note "$(cat ...)"`).
+- Coordinator updates of 00:55 and 00:58 PST: (a) say in the first+last note whether D's seed-44 text misses (swim, flicker)
+  stay on the frames where both clips move alike: scratch/alikefs.py 44 (detached alikefs1736, log in the run folder);
+  (b) message id 5171 point 3: with D's first+last rows and VBench give the folder of its pair videos:
+  /home/smarton/fasth3/private/flash-sol/pairs/ (text: pair-A-stock-vs-D-sol-first-dense-s4x.mp4; first+last:
+  pair-A-stock-vs-D-sol-first-dense-first-last-s4x.mp4, made now by scratch/pairs-d-fl.sh, detached pairsdfl1736).
+- Still running: fd1736 (all-6 first+last rows job, then table S, pairs, look, where, VB list), fdvb1736 (D text ms rows,
+  then D and S first+last VBench).
+- Next: 1 send the D first+last note; 2 VBench note for D (addendum1736.py sol5d1 D) with the pair folder; 3 all-6 first+last
+  note after FD1736_TABLE_S_FL; 4 Console columns when /home/smarton/fasth3/data/console-lines/DONE exists; 5 result.json
+  via scratch/mk_result.py (override d_fl, s_fl, takes, verdict, arms, d_outcome, d_result); tau 1.0 table as a follow-up.
