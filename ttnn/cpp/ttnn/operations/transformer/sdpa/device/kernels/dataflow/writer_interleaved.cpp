@@ -340,4 +340,10 @@ void kernel_main() {
             }
         }
     }  // close phase
+    // Drain the NoC before returning: the K/V chain forwards end with non-posted writes and semaphore increments
+    // (async_writes_flushed waits only for their requests to leave), whose responses would otherwise land after this
+    // kernel returns and count against the next kernel on this NoC, whose barriers then never return (Qwen2.5-VL eager:
+    // aten_mm's reader after SDPA, one core stuck at its end write barrier).
+    noc.async_write_barrier();
+    noc.async_atomic_barrier();
 }
