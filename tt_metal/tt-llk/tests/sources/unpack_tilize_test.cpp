@@ -60,8 +60,9 @@ void run_kernel(RUNTIME_PARAMETERS params)
                 std::uint32_t read_offset = 0;
                 for (std::uint32_t i = 0; i < BLOCK_RT_DIM; ++i)
                 {
-                    // REINIT_PER_BLOCK brackets every block row with init and uninit, as kernels that
-                    // call tilize_init / tilize_block / tilize_uninit per block do.
+                    // REINIT_PER_BLOCK brackets every block row with the unpack init and uninit: the unpack
+                    // side of kernels that call tilize_init / tilize_block / tilize_uninit per block. The
+                    // math datacopy and pack re-init of those calls are not timed here.
                     if constexpr (REINIT_PER_BLOCK)
                     {
                         _llk_unpack_tilize_init_wrapper_(

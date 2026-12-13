@@ -14,6 +14,7 @@ from test_unpack_tilize import (
     UNPACK_TILIZE_REINIT_FORMATS,
     UNPACK_TILIZE_REINIT_INPUT_DIMENSIONS,
     UNPACK_TILIZE_TILE_DIMENSIONS,
+    skip_wormhole_tiny_tile_to_dest,
     unpack_tilize,
     unpack_tilize_float_dest_acc,
     unpack_tilize_input_dimensions,
@@ -87,7 +88,8 @@ def test_perf_unpack_tilize_float(
     formats=UNPACK_TILIZE_FLOAT32_LOSSLESS_FORMATS,
     dest_acc=[DestAccumulation.Yes],
     input_dimensions=UNPACK_TILIZE_FLOAT32_LOSSLESS_INPUT_DIMENSIONS,
-    tile_dimensions=UNPACK_TILIZE_TILE_DIMENSIONS,
+    # Documented subset: the 8x32 tiny tile only at one tile row.
+    tile_dimensions=unpack_tilize_one_row_tiny_tile_dimensions,
     run_types=[_PERF_RUN_TYPES],
     loop_factor=[PERF_LOOP_FACTOR],
     is_perf=[True],
@@ -104,6 +106,7 @@ def test_perf_unpack_tilize_float32_lossless(
 ):
     if formats.output_format == DataFormat.Bfp8_b and tile_dimensions != [32, 32]:
         pytest.skip("Bfp8_b output format only works with 32x32 tiles (num_faces=4)")
+    skip_wormhole_tiny_tile_to_dest(tile_dimensions)
 
     unpack_tilize(
         formats,
@@ -168,6 +171,7 @@ def test_perf_unpack_tilize_int(
     loop_factor,
     is_perf,
 ):
+    skip_wormhole_tiny_tile_to_dest(tile_dimensions)
     unpack_tilize(
         formats,
         unpack_to_dest=True,

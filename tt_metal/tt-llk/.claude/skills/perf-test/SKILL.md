@@ -261,12 +261,15 @@ skips the Dest clear and always packs bank 0, so part of the gap to
 - Idle branches are empty and fall through to `PROFILER_SYNC()`; no early
   `return` inside the zone. Keep the same `if constexpr` chain shape in every
   thread.
-- Uninit calls (`_llk_unpack_tilize_uninit_...`) go in an `UNINIT` zone
-  after `TILE_LOOP` (`ZONE_SCOPED("UNINIT")` ... `PROFILER_SYNC()`), on every
+- Uninit calls (`_llk_unpack_tilize_uninit_...`) go in an `UNINIT` zone after
+  `TILE_LOOP` (`ZONE_SCOPED("UNINIT")` ... `PROFILER_SYNC()`), on every
   thread, for every run type. See the zone rules above. The exception is a
-  template axis that measures production's per-block init/uninit cadence
-  (`REINIT_PER_BLOCK` in `unpack_tilize_test.cpp`): it brackets each block
-  inside `TILE_LOOP` and skips the trailing uninit.
+  template axis that measures the unpack side of production's per-block
+  init/uninit cadence (`REINIT_PER_BLOCK` in `unpack_tilize_test.cpp`): it
+  brackets each block with the unpack init/uninit inside `TILE_LOOP` and skips
+  the trailing uninit. Its rows leave out the math and pack re-init of
+  compute-API `tilize_init`/`tilize_uninit`; say so wherever the rows are
+  quoted.
 - Options such as tilize work in every run type. A `static_assert` that a
   feature is functional-only is drift.
 

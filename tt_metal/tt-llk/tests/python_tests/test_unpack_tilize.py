@@ -36,15 +36,12 @@ from helpers.test_variant_parameters import (
     UNPACK_TILIZE_REINIT_PER_BLOCK,
     generate_input_dim,
 )
-from helpers.tile_constants import get_tile_params
+from helpers.tile_constants import MAX_FACE_R_DIM, get_tile_params
 from helpers.utils import passed_test, result_tensor
 
 # Tile shapes the unpack_tilize tests sweep: full 32x32 tiles, two-face 16x32 tiles and the
 # two-face 8x32 tiny tile (8-row faces). Shared with the perf module so the two sweeps stay aligned.
 UNPACK_TILIZE_TILE_DIMENSIONS = [[32, 32], [16, 32], [8, 32]]
-
-# Tiles shorter than one 16-row face are laid out densely in L1 (see unpack_tilize).
-_FULL_FACE_R_DIM = 16
 
 
 def unpack_tilize_input_dimensions(max_rt_dim, max_ct_dim):
@@ -59,14 +56,29 @@ def unpack_tilize_input_dimensions(max_rt_dim, max_ct_dim):
 def unpack_tilize_one_row_tiny_tile_dimensions(input_dimensions):
     """Tile shapes for one input: every shape for a single tile row, no 8x32 tile otherwise.
 
-    The perf float sweep is a documented subset: it sweeps the 8x32 tiny tile only at one tile row,
-    the [8, N*32] shape of the tiny-tile tilize call sites.
+    The perf float and Float32 lossless sweeps are a documented subset: they sweep the 8x32 tiny tile
+    only at one tile row, the [8, N*32] shape of the tiny-tile tilize call sites.
     """
     if input_dimensions[0] == TILE_DIMENSIONS[0]:
         return UNPACK_TILIZE_TILE_DIMENSIONS
-    return [
-        dims for dims in UNPACK_TILIZE_TILE_DIMENSIONS if dims[0] >= _FULL_FACE_R_DIM
-    ]
+    return [dims for dims in UNPACK_TILIZE_TILE_DIMENSIONS if dims[0] >= MAX_FACE_R_DIM]
+
+
+def skip_wormhole_tiny_tile_to_dest(tile_dimensions):
+    """Skip a tiny tile (face_r_dim < 16) on the unpack-to-Dest tilize path on Wormhole.
+
+    After every tile, WH unpack_to_dest_tile_done resets the UNP_A X range to a full 16-row face and
+    the tilize-to-Dest path does not re-apply face_r_dim, so every tile after the first unpacks 16 rows
+    per face. Pack reads only face_r_dim rows, so the golden check can't catch it, and the perf rows
+    would time the extra rows. Tracked in https://github.com/tenstorrent/tt-metal/issues/69564.
+    """
+    if (
+        tile_dimensions[0] < MAX_FACE_R_DIM
+        and get_chip_architecture() == ChipArchitecture.WORMHOLE
+    ):
+        pytest.skip(
+            "WH unpack tilize to Dest resets the X range to 16-row faces after each tile"
+        )
 
 
 # Tiles in one half of a 32-bit Dest.
@@ -208,6 +220,7 @@ def test_unpack_tilize_float32_lossless(
 ):
     if formats.output_format == DataFormat.Bfp8_b and tile_dimensions != [32, 32]:
         pytest.skip("Bfp8_b output format only works with 32x32 tiles (num_faces=4)")
+    skip_wormhole_tiny_tile_to_dest(tile_dimensions)
 
     unpack_tilize(
         formats,
@@ -250,6 +263,7 @@ def test_unpack_tilize_int(
     input_dimensions,
     tile_dimensions,
 ):
+    skip_wormhole_tiny_tile_to_dest(tile_dimensions)
     unpack_tilize(
         formats,
         unpack_to_dest=True,
@@ -311,7 +325,7 @@ def unpack_tilize(
     # and the result keeps 32x32 tile slots. A tiny tile (face_r_dim < 16) is dense, as the
     # tiny-tile tilize call sites use it: input_dimensions counts 32-row tile rows and each one
     # becomes a single tile row of tile_dimensions[0] rows.
-    dense_tiles = face_r_dim < _FULL_FACE_R_DIM
+    dense_tiles = face_r_dim < MAX_FACE_R_DIM
     if dense_tiles:
         input_dimensions = [
             input_dimensions[0] // TILE_DIMENSIONS[0] * tile_dimensions[0],

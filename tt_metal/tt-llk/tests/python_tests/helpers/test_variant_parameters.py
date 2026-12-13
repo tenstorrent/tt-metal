@@ -832,10 +832,11 @@ class SFPU_DROPOUT_PARAMS(TemplateParameter):
 
 @dataclass
 class UNPACK_TILIZE_REINIT_PER_BLOCK(TemplateParameter):
-    """Unpack tilize: run init, one block row and uninit inside TILE_LOOP for every block row.
+    """Unpack tilize: run unpack init, one block row and unpack uninit in TILE_LOOP per block row.
 
-    Mirrors kernels that call tilize_init / tilize_block / tilize_uninit per block (layernorm on
-    row-major input). The column has the same meaning as other modules' ``reinit_per_block``.
+    Unpack side of kernels that call tilize_init / tilize_block / tilize_uninit per block (layernorm
+    on row-major input); the math datacopy and pack re-init of those calls are not included. The perf
+    ``reinit_per_block`` column is True when the TILE_LOOP times that per-block unpack init/uninit.
     """
 
     reinit_per_block: bool = False
