@@ -37,18 +37,23 @@
 //                            the downcast copy is replaced by compute_kernel_lib::add_bias_bcast_rows (FPU: partial
 //                            via SrcA + bias row broadcast from SrcB -> DEST -> one pack), or, with the parked knob
 //                            BIAS_DOWNCAST_EXACT, by bias_downcast_exact (partial reloaded losslessly, SFPU fp32 add).
+//                            panel_rows_block: each sub-block's DEST is preloaded the same way (panel_rows_bias_chunk),
+//                            so its biased sum packs straight to the output dtype (no fp32 partial, no bias pass).
 //                            A split-K peer never adds it (its partial is not the block's sum).
 //
 //   panel_rows_block         (the 2D map's row-sliced panels, Refinement 7b; replaces the K-major stages above unless
 //                            dest_resident_block applies) both K-panels are resident and whole-K (one window), and the
 //                            A panel arrives in row slices (a_slice_unit_rows rows each). Per A slice, one
 //                            compute_kernel_lib::matmul_block call over its rows x bn with the whole K in DEST (fp32,
-//                            num_k_blocks = 1): packed straight to the output dtype (the single rounding), or, with a
-//                            row bias, to an fp32 chunk of cb_partial_acc that add_bias_bcast_rows rounds into the
-//                            output. B is waited once and kept (WaitAndRetainOnLastBlock) for every chunk, popped after
-//                            the block. So compute starts on the first A rows instead of after the whole panel, and the
-//                            writer drains each finished chunk while the next one computes (the store overlaps the
-//                            rest of the block instead of following it). No fp32 partial accumulation, no downcast.
+//                            num_k_blocks = 1): packed straight to the output dtype (the single rounding); with a row
+//                            bias, the products accumulate onto DEST preloaded with it (panel_rows_bias_chunk, up to
+//                            DEST_AUTO_LIMIT / out_subblock_h columns a sub-block; BGE-M3 / ViT-Base / Whisper's
+//                            biased single-window projections 2-6% faster than the former fp32 chunk and its
+//                            add_bias_bcast_rows pass). B is waited once and kept (WaitAndRetainOnLastBlock) for every
+//                            chunk, popped after the block. So compute starts on the first A rows instead of after the
+//                            whole panel, and the writer drains each finished chunk while the next one computes (the
+//                            store overlaps the rest of the block instead of following it). No fp32 partial
+//                            accumulation, no downcast.
 //                            Streamed rows (Refinement 7c, a_stream_slice_rows > 0): the same per-slice call over the
 //                            reader's ring of row slices (ceil(bm / slice rows) of them, the last one shorter), each
 //                            popped before its slot is refilled; the output is a ring the writer drains. (The
@@ -73,9 +78,13 @@
 //                            restores the matmul unpack/math/pack state after each window's transpose.
 //
 // Raw calls:
-//   * dest_resident_block's bias preload: unary_bcast_init / unary_bcast<ROW> / unary_bcast_uninit into the DEST the
-//     block keeps acquired across its K windows (the raw block above). The kernel_lib UnaryBcast chain element owns its
-//     own acquire / pack, so it cannot seed a DEST that the matmul then accumulates into.
+//   * dest_resident_block's and panel_rows_bias_chunk's bias preload: unary_bcast_init / unary_bcast<ROW> /
+//     unary_bcast_uninit into the DEST the matmul then accumulates into. The kernel_lib UnaryBcast chain element owns
+//     its own acquire / pack, so it cannot seed that DEST.
+//   * panel_rows_bias_chunk: matmul_block_init / matmul_block / tile_regs_* / pack_subblock_row_strided per sub-block:
+//     compute_kernel_lib::matmul_block has no hook between a sub-block's DEST acquire and its first tile products
+//     (PreKBlockFn runs once per K block before the sub-block loop, PostComputeFn after the products). Gap: a
+//     per-sub-block pre-compute hook (DEST acquired, before the products; the helper re-inits the matmul after it).
 //   * bias_downcast_exact (parked knob only): copy_tile + sfpu_add_bcast_row + pack_tile<out_of_order>. No helper adds
 //     a row-broadcast operand to an fp32 DEST value without passing that value through the 19-bit SrcA (the bias
 //     helper and the eltwise chain's BinaryFpu / DestReuseBinary all do). Measured +6% on SDXL (4096,640)@w(640,640)^T
@@ -308,6 +317,67 @@ ALWI void bias_downcast_exact(uint32_t rows) {
     cb_pop_front(cb_partial, rows * bn);
 }
 
+// panel_rows_bias_chunk: one A row slice (chunk_subblocks sub-block rows x the whole K) of panel_rows_block with a row
+// bias. Per sub-block, DEST is seeded with the row-broadcast bias (dest_resident_block's preload: exact bf16 bias in
+// fp32 DEST) before the whole K's tile products accumulate onto it, and the biased sum is packed once, straight to the
+// output dtype at its row-major slots: no fp32 partial, no add_bias_bcast_rows pass. A sub-block is out_subblock_h
+// rows by up to DEST_AUTO_LIMIT / out_subblock_h columns, bn split evenly (ragged widths: each preload is followed by
+// the matmul init anyway, which takes the sub-block's width). The B panel stays waited (the caller pops it after the
+// block); the A slice is popped at the end.
+template <
+    uint32_t bn,
+    uint32_t out_subblock_h,
+    uint32_t k_chunk_tiles,
+    bool transpose_b,
+    uint32_t cb_a,
+    uint32_t cb_b,
+    uint32_t cb_bias,
+    uint32_t cb_out>
+ALWI void panel_rows_bias_chunk(uint32_t chunk_subblocks) {
+    constexpr uint32_t h = out_subblock_h;
+    constexpr uint32_t w_max = ckl::DEST_AUTO_LIMIT / h;
+    static_assert(w_max >= 1, "aten_mm: a sub-block row fits DEST");
+    constexpr uint32_t groups = (bn + w_max - 1) / w_max;
+    constexpr uint32_t row_group_tiles = h * bn;
+    constexpr uint32_t in0_subblock_tiles = h * k_chunk_tiles;
+    const uint32_t a_tiles = chunk_subblocks * in0_subblock_tiles;
+    cb_wait_front(cb_a, a_tiles);
+    cb_wait_front(cb_b, k_chunk_tiles * bn);
+    pack_reconfig_data_format(cb_out);
+    PACK((llk_pack_reconfig_l1_acc(0)));
+    for (uint32_t s = 0; s < chunk_subblocks; ++s) {
+        cb_reserve_back(cb_out, row_group_tiles);
+        for (uint32_t g = 0; g < groups; ++g) {
+            const uint32_t c0 = g * bn / groups;
+            const uint32_t w = ((g + 1) * bn / groups) - c0;
+            tile_regs_acquire();
+            reconfig_data_format_srcb(cb_a, cb_bias);
+            unary_bcast_init<BroadcastType::ROW>(cb_bias);
+            for (uint32_t r = 0; r < h; ++r) {
+                for (uint32_t c = 0; c < w; ++c) {
+                    unary_bcast<BroadcastType::ROW>(cb_bias, c0 + c, (r * w) + c);
+                }
+            }
+            unary_bcast_uninit<BroadcastType::ROW>(cb_bias);
+            reconfig_data_format(cb_b, cb_a);  // matmul: SrcA <- in1 (B), SrcB <- in0 (A)
+            ckernel::matmul_block_init(cb_a, cb_b, transpose_b, w, h, k_chunk_tiles);
+            uint32_t in0_index = s * in0_subblock_tiles;
+            uint32_t in1_index = c0;
+            for (uint32_t k = 0; k < k_chunk_tiles; ++k) {
+                ckernel::matmul_block(cb_a, cb_b, in0_index, in1_index, 0, transpose_b, w, h, k_chunk_tiles);
+                ++in0_index;
+                in1_index += bn;
+            }
+            tile_regs_commit();
+            tile_regs_wait();
+            ckl::pack_subblock_row_strided(0, cb_out, c0, bn, h, w);
+            tile_regs_release();
+        }
+        cb_push_back(cb_out, row_group_tiles);
+    }
+    cb_pop_front(cb_a, a_tiles);
+}
+
 }  // namespace
 
 void kernel_main() {
@@ -456,32 +526,16 @@ void kernel_main() {
             const auto chunk_shape = ckl::MatmulBlockShape::of(
                 chunk_subblocks, in1_num_subblocks, out_subblock_h, out_subblock_w, k_chunk_tiles, 1);
             if constexpr (has_bias) {
-                ckl::matmul_block<
+                // The bias seeds each sub-block's DEST: no fp32 partial, no separate bias pass.
+                panel_rows_bias_chunk<
+                    bn,
+                    out_subblock_h,
+                    k_chunk_tiles,
                     transpose_b,
-                    /*packer_l1_acc=*/false,
-                    ckl::LastBlockTarget::Interm,
-                    ckl::OutputCBLayout::TileRowMajor,
-                    ckl::matmul_config::InitMode::Short,
-                    ckl::InputPolicy::WaitAndPopPerKBlock,
-                    ckl::InputPolicy::WaitAndRetainOnLastBlock>(
-                    a_buf,
-                    b_buf,
-                    out_buf,
-                    partial_buf,
-                    chunk_shape,
-                    {},
-                    {},
-                    /*in1_per_core_w=*/bn,
-                    /*out_row_width=*/bn);
-                if constexpr (bias_exact) {
-                    bias_downcast_exact<bn, cb_partial_acc, cb_bias, cb_out_block>(chunk_subblocks * out_subblock_h);
-                } else {
-                    ckl::add_bias_bcast_rows<ckl::BiasBroadcast::RowBroadcast, ckl::OutputCBLayout::TileRowMajor>(
-                        partial_buf,
-                        bias_buf,
-                        out_buf,
-                        ckl::BiasAddShape::of(chunk_subblocks, in1_num_subblocks, out_subblock_h, out_subblock_w, bn));
-                }
+                    cb_a_chunk,
+                    cb_b_chunk,
+                    cb_bias,
+                    cb_out_block>(chunk_subblocks);
             } else {
                 ckl::matmul_block<
                     transpose_b,

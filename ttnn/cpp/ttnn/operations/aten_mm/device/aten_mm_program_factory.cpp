@@ -414,7 +414,8 @@ ProgramDescriptor AtenMmProgramFactory::create_descriptor(
         tail[reader_tail_ct::A_STREAM_DEPTH] = a_ring_1d ? planner::A_RING_1D_DEPTH : plan.a_stream_depth;
         tail[reader_tail_ct::A_STREAM_SLICE_ROWS] = plan.a_stream_slice_rows;
         tail[reader_tail_ct::A_STREAM_AHEAD] = 0u;  // A_STREAM_READ_AHEAD = K_STREAM_READ_AHEAD = 0
-        tail[reader_tail_ct::B_STREAM_DEPTH] = plan.b_stream_depth;
+        tail[reader_tail_ct::B_STREAM_DEPTH] = plan.kstream_b_on_writer ? 0u : plan.b_stream_depth;
+        tail[reader_tail_ct::KSTREAM_B_ON_WRITER] = plan.kstream_b_on_writer ? 1u : 0u;
         tail[reader_tail_ct::A_TRIM_ROWS] = a_trim ? planner::a_trim_rows(in) : 0u;
         tail[reader_tail_ct::A_TRIM_ZERO_TILES] = a_trim ? a_chunk_tiles : 0u;
         tail[reader_tail_ct::PIPE_DEPTH] = pipe_depth;
@@ -468,10 +469,14 @@ ProgramDescriptor AtenMmProgramFactory::create_descriptor(
         tail[writer_tail_ct::EARLY_DRAIN] = 0u;  // EARLY_STORE_DRAIN = False
         tail[writer_tail_ct::OUT_STRIDE_BANKS] = b_stride_banks;
         tail[writer_tail_ct::BLOCK_RUN] = block_run;
+        tail[writer_tail_ct::B_STREAM_DEPTH] = plan.kstream_b_on_writer ? plan.b_stream_depth : 0u;
+        tail[writer_tail_ct::CB_B_CHUNK] = cb::B_CHUNK;
+        tail[writer_tail_ct::TRANSPOSE_B] = attrs.transpose_b ? 1u : 0u;
         ct.insert(ct.end(), tail.begin(), tail.end());
+        TensorAccessorArgs(*t.b.buffer()).append_to(ct);
         writer.compile_time_args = std::move(ct);
     }
-    writer.emplace_common_runtime_args({output.buffer(), t.a.buffer()});
+    writer.emplace_common_runtime_args({output.buffer(), t.a.buffer(), t.b.buffer()});
     TT_FATAL(
         reader.common_runtime_args.size() == reader_common::COUNT &&
             writer.common_runtime_args.size() == writer_common::COUNT,
@@ -758,12 +763,23 @@ ProgramDescriptor AtenMmProgramFactory::create_descriptor(
     }
     if (!b_channels.empty()) {
         for (uint32_t s = 0; s < b_channels.size(); ++s) {
-            b_channels[s].attach(desc, pf_prefix(B_MCAST_PREFIX, s), reader_targets, next_sem);
+            // The K-streamed B ring on the writer (NoC1) or the reader; a resident B panel on the reader.
+            if (plan.kstream_b_on_writer) {
+                b_channels[s].attach(desc, pf_prefix(B_MCAST_PREFIX, s), writer_targets, next_sem);
+            } else {
+                b_channels[s].attach(desc, pf_prefix(B_MCAST_PREFIX, s), reader_targets, next_sem);
+            }
             next_sem = b_channels[s].next_semaphore_id();
             TT_FATAL(next_sem <= planner::NUM_PROGRAM_SEMAPHORES, "aten_mm: B channel semaphores");
         }
+        if (plan.kstream_b_on_writer) {
+            mc::attach_absent_mcast(reader, B_MCAST_PREFIX);
+        } else {
+            mc::attach_absent_mcast(writer, B_MCAST_PREFIX);
+        }
     } else {
         mc::attach_absent_mcast(reader, B_MCAST_PREFIX);
+        mc::attach_absent_mcast(writer, B_MCAST_PREFIX);
     }
 
     desc.kernels.resize(kernel::COUNT);
@@ -789,6 +805,7 @@ void AtenMmProgramFactory::override_runtime_arguments(
     auto& writer_common_args = GetCommonRuntimeArgs(program, kernel::WRITER);
     writer_common_args[writer_common::OUT_ADDR] = output.buffer()->address();
     writer_common_args[writer_common::A_ADDR] = a_addr;
+    writer_common_args[writer_common::B_ADDR] = t.b.buffer()->address();
 }
 
 }  // namespace ttnn::operations::aten_mm
