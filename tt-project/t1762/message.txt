@@ -1,4 +1,4 @@
-By your rule neither arm goes to the serving project for the one-box proof, and both misses are small. T2 (sparse on forwards 2-4) holds its flicker line, under Console's on 9 of 9 clips, but 3 of its 8 VBench lines sit below stock's own seed range, by 0.0003 to 0.0016. T3 (sparse on forwards 2-3, the fallback) misses the stricter line of 1.2 x stock on 3 of 9 clips, at 1.23, 1.23 and 1.25 x stock, and is under Console's on 9 of 9. I did not rewrite the rule: whether misses of this size count is your call. Either arm needs code that is not on ltx-rt, so nothing went to the serving project.
+By your rule neither arm goes to the serving project for the one-box proof, and both misses are small; you have since decided that T2 goes ahead to the proof (message 5404), and that is recorded in a dated line under the rule, beside my verdict. T2 (sparse on forwards 2-4) holds its flicker line, under Console's on 9 of 9 clips, but 3 of its 8 VBench lines sit below stock's own seed range, by 0.0003 to 0.0016. T3 (sparse on forwards 2-3, the fallback) misses the stricter line of 1.2 x stock on 3 of 9 clips, at 1.23, 1.23 and 1.25 x stock, and is under Console's on 9 of 9. I did not rewrite the rule. This task sent nothing to the serving project: the keys, the lowest commit that carries T2 and the proof of the keyed clips against mine come from the separate code task, and my clips, hash lists, start noise and driver stay in place for it.
 
 1. Seconds, one device job on yyz2-c21u08, same noise per clip (stock | T2 | T3)
 - Text, six clips, padded 73728: 13.76-13.95 | 11.43-11.78 | 12.31-12.57 s. T2 saves 2.15-2.40 s, T3 1.36-1.59 s. Left to 8.0 s: T2 3.4-3.8 s, T3 4.3-4.6 s.
@@ -8,7 +8,11 @@ By your rule neither arm goes to the serving project for the one-box proof, and 
 2. T2's VBench lines (CPU scoring; a line is inside when every T2 clip scores at or above stock's lowest over that kind's seeds)
 - Inside on 5 of 8: text subject and imaging; first+last subject, background and motion.
 - Outside on 3, lowest T2 clip against stock's lowest: text background consistency 0.9833 against 0.9849 (4 of 6 clips inside, 5 with the scorer's spread of 0.0008); text motion smoothness 0.9968 against 0.9971 (3 of 6, 5 with the spread of 0.0003); first+last imaging quality 0.7814 against 0.7822 (2 of 3).
-- T2's background stability also misses on 3 of 6 text clips (1.30-1.33 x stock against a bar of 1.10), so on text T2 would not go even with the VBench line waived.
+- T2's background stability also misses on 3 of 6 text clips (bar 1.10 x stock; swim of the still area, T2 on its own still area over stock's):
+  library seed 42: 1.33 x stock's 0.0123 (on stock's still area T2 reads 0.0207, 1.68 x)
+  doorstep seed 42: 1.30 x, T2 0.0043 against stock's 0.0033
+  doorstep seed 43: 1.30 x, T2 0.0043 against stock's 0.0033
+  The doorstep figures are the smallest of the set: T2's 0.0043 there is under stock's own figure on the library (0.0123-0.0128) and cafe (0.0272-0.0295) clips. T2 holds on the other three text clips (0.66, 0.70, 0.97) and on first+last (1.02, 0.85, 0.64).
 
 3. T3's lines
 - Text flicker of the still area at crf 23 (stock | bar of 1.2 x stock | T3 | Console | T2):
@@ -31,11 +35,11 @@ By your rule neither arm goes to the serving project for the one-box proof, and 
 - On record for first+last only (task 1712's clips, seeds 42-44, same pictures and padded length). Sign text, leaves: HyperFlow 8 0.0832, 0.0898 | 0.0807, 0.1003 | 0.0899, 0.1330; T2 0.0386, 0.0550 | 0.0397, 0.0990 | 0.0413, 0.0596. T2 is under HyperFlow 8's in 6 of 6 windows (seed 43 leaves only just: 0.0990 against 0.1003, where stock itself reads 0.1150). T3 is under in 5 of 6 (seed 43 leaves 0.1055).
 - Text (cafe, library, doorstep) with HyperFlow 8: not on record.
 
-5. What the serving project would need to run either arm
-Code that is not on ltx-rt (tip 4faae95565f6). The tree's keys keep only the first forwards dense (H3_SOL_DENSE_STEPS, H3_SOL_DENSE_STEPS_JOB), not forwards after the sparse ones, and the arm asks sparse attention of every block, which my test driver patches in. Keys alone run neither arm, so I sent nothing; a small preset code task comes first if you let an arm go. No arm was stacked with the LoFi cuts.
+5. What the serving project needs to run T2
+Code that is not on ltx-rt (tip 4faae95565f6). The tree's keys keep only the first forwards dense (H3_SOL_DENSE_STEPS, H3_SOL_DENSE_STEPS_JOB), not forwards after the sparse ones, and the arm asks sparse attention of every block, which my test driver patches in. Keys alone run neither arm, so I sent nothing. The separate code task (queued 11:38 PST) writes the tree keys for T2 and T3, proves its keyed clips against mine by latent hash and frame hash on yyz2-c21u08, and sends the keys and the commit to the serving project. For it, the stock, T2 and T3 clips of job t1762dg1-185436, their hash list (rows/dg/HASHES.tsv), the start noise, prompts, pictures and driver stay where they are (note PATHS flash arms); the driver, prompts and pictures on the box have the same sha256 as here. No arm was stacked with the LoFi cuts.
 
 6. My pick
-- Neither goes now, as the rule says. If you want one anyway, it is T3, not T2: T3's misses are two text clips 0.0003 over the bar, one leaves window 0.002 over and one background cell, while T2's background misses on 3 of 6 text clips. T3 saves 1.1-1.6 s of stock's 13.8-14.9 s.
+- By the rule neither goes; by your decision T2 goes to the proof and reaches users on your word. In the proof's clips the place to look is the background of the library and doorstep text clips, the three misses of section 2. My own pick had been T3: its misses are two text clips 0.0003 over the bar, one leaves window 0.002 over and one background cell, and it saves 1.1-1.6 s of stock's 13.8-14.9 s against T2's 2.0-2.4 s. It stays the fallback; no further arm is run.
 - The sparse settings alone do not bring Flash to 8.0 s: every arm that comes near stock's picture leaves the clip over 11 s.
 
 7. Earlier rows of this task, unchanged
@@ -44,7 +48,7 @@ Code that is not on ltx-rt (tip 4faae95565f6). The tree's keys keep only the fir
 
 Files, under /home/smarton/fasth3/private/flash-still/
 - TABLE.md: every row per seed, the rule and the stage split.
-- rows/dg/rows.txt: this job's rows (seconds, flicker, background, VBench, the rule's lines). rows/df/rows.txt: T2's full lines. rows/dt/rows.txt: the five arms on the cafe prompt.
+- rows/dg/rows.txt: this job's rows (seconds, flicker, background, VBench, the rule's lines). rows/dg/HASHES.tsv: frame, latent and noise sha256 of each clip. rows/df/rows.txt: T2's full lines. rows/dt/rows.txt: the five arms on the cafe prompt.
 - pairs/tail-T3-* and pairs/tail-T2-*: stock left, arm right, and the flicker views. sheets/tail-T3-*.jpg and sheets/tail-T2-*.jpg: one per pair.
 
 REST flash: what is left to 8.0 s, by stage

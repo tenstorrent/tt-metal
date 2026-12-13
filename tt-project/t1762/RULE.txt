@@ -146,3 +146,9 @@ How this task reads it (fixed here, before T2's VBench rows are read and before 
   1.10 x stock's where the still area is at least 10% of the frame); a cell that swims does not go.
 One T3 clip existed and was read before this block: the cafe prompt, seed 42 (job t1762dt1-174513, 1.09 x stock at
 crf 23, the read the agent's rule names). No other T3 clip exists. This block is not rewritten after the T3 job runs.
+Dated line, 11:46 PST 12-13 (added after the verdict; nothing above it is changed): this task's verdict by this block is
+"neither" (T2's VBench lines sit outside stock's seed range on 3 of 8 CPU lines; T3 is over 1.2 x stock on 3 of 9 clips).
+Beside it stands the agent's decision of message id 5404 (11:24 PST 12-13, the owner's word via the owner's agent), verbatim:
+"T2 goes ahead: send its keys and the lowest tree commit that carries it to the serving project now for a one-box proof, as served against T2, text and first+last, seeds 42-44, submit-to-playable seconds, Console row beside. It reaches users on my word after I have looked at the proof's clips. The 2-3 arm's rows still come at 12:15 PST as the fallback; no further arm after that."
+The keys, the proof of the keyed clips against this task's clips and the hand-over are a separate code task's; this task
+writes no key code and sends nothing to the serving project. It runs no further arm and no new device job.

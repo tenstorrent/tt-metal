@@ -1,0 +1,4 @@
+#!/bin/bash
+# boxls1762.sh (task 1762, update of 11:38 PST): read-only listing of this task's files on yyz2-c21u08, under the CPU lock.
+cd /home/smarton/fasth3/tt-metal || exit 2
+exec ttp lock --cpu --timeout 1500 yyz2-c21u08 -- ssh -n -o BatchMode=yes -o ConnectTimeout=20 yyz2-c21u08 'X=/mnt/raid/smarton/fasth3-c21u08/t1762; cd $X && ls; echo ---; ls out/t1762dg-served | grep -c mp4; ls out/t1762dg-served | grep -c "\.json$"; ls out/t1762dg-served | grep -v -E "^t1762dg-served-" ; echo --- noise; ls -la out/t1762dg-served/noise 2>/dev/null | head -20; echo --- in; ls -la /mnt/raid/smarton/fasth3-c21u08/in/frames/ex4-first.png /mnt/raid/smarton/fasth3-c21u08/in/frames/ex4-last.png; sha256sum job1762t.sh drive1762t.py cases1762t.json *.env /mnt/raid/smarton/fasth3-c21u08/in/frames/ex4-first.png /mnt/raid/smarton/fasth3-c21u08/in/frames/ex4-last.png 2>/dev/null | cut -c1-140; cat tree-3dba04a274bc/COMMIT 2>/dev/null; echo BOXLS-END'
