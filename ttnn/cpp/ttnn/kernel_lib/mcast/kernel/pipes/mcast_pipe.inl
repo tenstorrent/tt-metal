@@ -63,6 +63,32 @@ template <
     bool ROTATING_SENDER,
     SenderMcastMode SENDER_MCAST_MODE,
     uint32_t MAX_RECTS>
+FORCE_INLINE SenderPipeImpl<
+    NOC_ID,
+    DataReadyBinding,
+    PRE_HANDSHAKE,
+    ConsumerReadyBinding,
+    DATA_READY_SIGNAL,
+    ROTATING_SENDER,
+    SENDER_MCAST_MODE,
+    MAX_RECTS>::~SenderPipeImpl() {
+    // A Guard send only waits for its source to be read out, so its multicast acks may still be outstanding; the
+    // Counter path's atomics are fenced in send() already (the barrier is then immediate).
+    if (drain_writes_) {
+        noc_.async_write_barrier();
+    }
+    noc_.async_atomic_barrier();
+}
+
+template <
+    uint8_t NOC_ID,
+    typename DataReadyBinding,
+    bool PRE_HANDSHAKE,
+    typename ConsumerReadyBinding,
+    DataReadySignal DATA_READY_SIGNAL,
+    bool ROTATING_SENDER,
+    SenderMcastMode SENDER_MCAST_MODE,
+    uint32_t MAX_RECTS>
 template <SourceL1Guard SOURCE_GUARD>
 FORCE_INLINE void SenderPipeImpl<
     NOC_ID,
@@ -97,6 +123,9 @@ FORCE_INLINE void SenderPipeImpl<
     // guards apply. Wait for ACKED completion only when we wrote a local destination.
     // The Counter atomic barrier also covers the self-targeted increment above.
     fence_<SOURCE_GUARD>(loopback_ && src_l1 != dst_l1);
+    if constexpr (SOURCE_GUARD == SourceL1Guard::Guard) {
+        drain_writes_ = true;
+    }
     if constexpr (ROTATING_SENDER && DATA_READY_SIGNAL == DataReadySignal::Flag) {
         data_ready_.set(INVALID);
     }
@@ -202,6 +231,9 @@ FORCE_INLINE void SenderPipeImpl<
     }
     // The Counter atomic barrier also covers the self-targeted increment above.
     fence_<SOURCE_GUARD>(false);
+    if constexpr (SOURCE_GUARD == SourceL1Guard::Guard) {
+        drain_writes_ = true;
+    }
     if constexpr (ROTATING_SENDER && DATA_READY_SIGNAL == DataReadySignal::Flag) {
         data_ready_.set(INVALID);
     }
@@ -386,6 +418,25 @@ FORCE_INLINE ReceiverPipeImpl<
     data_ready_(detail::make_mcast_semaphore<DataReadyBinding{}>()),
     consumer_ready_(detail::make_mcast_semaphore<ConsumerReadyBinding{}>()),
     coords_(sender_coords) {}
+
+template <
+    typename DataReadyBinding,
+    bool PRE_HANDSHAKE,
+    typename ConsumerReadyBinding,
+    DataReadySignal DATA_READY_SIGNAL,
+    uint32_t NUM_SENDERS,
+    typename SenderCoordinates>
+FORCE_INLINE ReceiverPipeImpl<
+    DataReadyBinding,
+    PRE_HANDSHAKE,
+    ConsumerReadyBinding,
+    DATA_READY_SIGNAL,
+    NUM_SENDERS,
+    SenderCoordinates>::~ReceiverPipeImpl() {
+    // receive() and receive_signal() ack the sender with a non-posted remote increment and never wait for it. The
+    // sender sends only after the ack has landed there, so its response is normally back by the time the data is.
+    noc_.async_atomic_barrier();
+}
 
 template <
     typename DataReadyBinding,
