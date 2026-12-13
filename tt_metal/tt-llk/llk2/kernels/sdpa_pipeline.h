@@ -24,9 +24,9 @@
 //   K popped once the last S of its chunk is issued
 //   U(cur) row 0 = P V + alpha U_prev    one Dest tensor, one pack (B4); its P row was packed early in the pass
 //   m(next) = rowmax(S(next) [, m_prev])   -> cb_m (read by P(next) and alpha(next)) and the carried m
-//   alpha(next) = exp(scale (m_prev - m))  -> cb_alpha (two groups), its exp on pack
 //   L(cur) += alpha(cur) L_prev            (the packer adds it onto the P sums in L1)
 //   U(cur) row 1, as row 0
+//   alpha(next) = exp(scale (m_prev - m))  -> cb_alpha (two groups), its exp on pack (m(next) long in L1 by now)
 //   V popped after the chunk's last U. On the Q chunk's last K chunk: 1 / rowsum(L) of the group right after its U,
 //   out = U x (1 / rowsum) one pass later (after that pass's P || S blocks).
 // q_chunk may run several Q chunks as one pipeline (the plain SDPA kernel does): the last pass of a Q chunk computes
@@ -87,11 +87,12 @@ inline constexpr bool u_split = true;
 // llk2_cb_inv, two tiles). The default; LLK2_SDPA_NO_NORM_GROUP (experiment): row by row, at once.
 // u_split: alpha(next) at the end of the pass, after U(cur)'s last row, instead of right after m(next): the unpacker
 // then never waits for m(next) to come back through the packer (the L and U rows in between cover it), and alpha's
-// exp on pack runs beside the next pass's first blocks (option LLK2_SDPA_ALPHA_LATE).
-#if defined(LLK2_SDPA_ALPHA_LATE)
-inline constexpr bool alpha_late = true;
-#else
+// exp on pack runs beside the next pass's first blocks. The default; LLK2_SDPA_NO_ALPHA_LATE (experiment): right after
+// m(next).
+#if defined(LLK2_SDPA_NO_ALPHA_LATE)
 inline constexpr bool alpha_late = false;
+#else
+inline constexpr bool alpha_late = true;
 #endif
 #if defined(LLK2_SDPA_NO_NORM_GROUP)
 inline constexpr bool norm_group = false;
