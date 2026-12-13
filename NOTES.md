@@ -32,3 +32,17 @@ Next:
   rows: `python3 tt-project/t1754/rows1754.py /home/smarton/fasth3/data/t1754/out/runa/results.jsonl
   /home/smarton/fasth3/data/t1725/box9/srv/head/results.jsonl`; then a second ponytail pass on cbe00d7cae34,
   `ttp checks --target origin/ltx-rt`, `ttp push --detach` from the land branch, serve line, note to sulphur.
+
+## 04:34 PST 12-13 (run 6929, after compaction 5)
+- Land head: cbe00d7cae34 on branch `ttp/t1754-audio-ref-cut-4-small-clean-ups-the-revi-land` (origin/ltx-rt 3dba04a274bc + 3dfc94ee4399 clean-ups + cbe00d7cae34 reuse). origin/ltx-rt still 3dba04a274bc at 04:33 PST.
+- Ponytail round 2 (opus): pass on cbe00d7cae34 (`$TTP_RUN_DIR/ponytail.json`). One note, not blocking: the item-4 docstring in warmup() says a
+  not-kept encoder gets no warm-up, but a rung request that carries a soundtrack (the load-time helper's full-length one) runs it once through the
+  normal call. Decision: keep the tested head, name the reword as a follow-up (a docstring change would make the landed tip differ from the tested
+  head and cost a second device job while 2 tasks wait on the box). If ltx-rt moves and a rebase is needed anyway, fold the reword in.
+- `ttp checks --target origin/ltx-rt`: 4 checks passed on 354b44fe726c (same models/ tree as cbe00d7cae34), `state/runs/6929/checks.log`.
+- Device case (a), tag casea, tree cbe00d7cae34, yyz2-d30u08: rc 0, `1 passed, 20 deselected in 30.26s`, PSNR inf dB (rows equal);
+  rows in `/home/smarton/fasth3/data/t1754/out/casea/`.
+- Served-order job (b), tag runa, started 04:28:55 PST under my box lock (chain `t1754chain`, log `state/runs/6929/t1754chain.log`).
+- Next: `python3 tt-project/t1754/rows1754.py /home/smarton/fasth3/data/t1754/out/runa/results.jsonl /home/smarton/fasth3/data/t1725/box9/srv/head/results.jsonl`;
+  `ttp note "ROWS reuse: ..."`; `git switch <land branch>`, `ttp push --detach`, switch back; serve line; note to sulphur; `landed:` note; box clean-up
+  (change #9921); result.json.
