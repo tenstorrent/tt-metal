@@ -169,3 +169,18 @@ Next step, exactly:
 5. Sync proxy or look on 3 clips a recipe, the sheet in `/home/smarton/fasth3/private/voice-ref/`, serving's clips
    (its note dffb4716b18d4bd7, rows 2 and 3) scored with the same measure and labelled by the model that ran.
 6. Verdict by 02:30 PST; `ttp obligation receipt o691` when the answer exists (progress due every 2 h).
+
+## 23:12 PST 12-12: LightX2V voice rows are in (verdict partly: 5 matches, 1 does not)
+
+- The lx-ref measure failed at first: `set/line.txt` was missing on c31u02. Copied; the measure ran whole (15 tracks).
+  Rows: `/home/smarton/fasth3/data/t1735/out/lx-ref/measures-lx-ref.jsonl`, table `out/lx-ref/judge.md`, `judge.json`.
+- Voice A: s_A 0.713 / 0.748 / 0.734 (seeds 42 / 43 / 44), s_B -0.044 / 0.015 / -0.042, no reference -0.037 / -0.054 / -0.023: matches x3.
+- Voice B: s_B 0.559 / 0.035 / 0.647, s_A 0.047 / 0.050 / -0.025, no reference -0.021 / 0.003 / -0.001: matches, does not, matches.
+- WER of the line: A 0 / 0 / 1.91 (words added after the line), B 0.91 (words added before) / 0 / 0.18. The line is whole in all 6.
+- Same noise and reference twice = same clip by `frames_sha256` and `audio_sha256` (va-s43 = nva-s43, va-s44 = nva-s44, the -r2 pairs).
+- The hook takes over 2 min by hand (its ssh steps): run it with `timeout 100 ... &`-free small steps instead:
+  `rsync` of `work/measures-<label>.jsonl` from c31u02, then `python3 -I cpu/judge1735.py ...` as in the hook's J().
+- ROWS note for LightX2V sent 23:12 PST. Open: lx-fl twin, eros-ref, eros-fl, lx-tag, eros-tag (all wait for blx04's
+  gate), sync, sheet, serving's clips. The coordinator (23:05 PST) allows ErosMax clips on yyz2-d35u02 if sooner: v1t is
+  there; check first what the ErosMax reference job loads (is `models/minimax-h3/transformer_ref` read for its
+  config or VAEs?) and that each file is on the box; the tree, the set and an untimed warm-up job are needed there.
