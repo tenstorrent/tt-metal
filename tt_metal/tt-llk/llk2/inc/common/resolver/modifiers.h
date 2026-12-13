@@ -65,6 +65,9 @@ struct matmul_modifiers
     bool transpose_in1 = false;
     // Add into acc, the FPU's MVMUL form. Not ported: false, a matmul that overwrites acc.
     bool accumulate = true;
+    // LoFi (one fidelity phase) whatever the kernel's math fidelity: a numerics change, only for ops held to an
+    // op-level accuracy bound (spec-delta.md B1). Default: the kernel's fidelity.
+    bool low_fidelity = false;
 };
 
 // copy(src, acc): L1 tiles -> Dest. At most one of .transpose and .bcast.

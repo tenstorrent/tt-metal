@@ -70,12 +70,12 @@ constexpr Accepts matmul_accepts(const Spec& in0, const Spec& in1, const matmul_
     return a;
 }
 
-constexpr OpConfig matmul_options(const Spec& in0, const Spec& in1, const matmul_modifiers&, const KernelSettings& k)
+constexpr OpConfig matmul_options(const Spec& in0, const Spec& in1, const matmul_modifiers& m, const KernelSettings& k)
 {
     OpConfig c {};
     c.in0           = OperandRep {Where::SrcB, src_register_format(in0.format, k.dest_fp32)};
     c.in1           = OperandRep {Where::SrcA, src_register_format(in1.format, k.dest_fp32)};
-    c.math_fidelity = k.math_fidelity;
+    c.math_fidelity = m.low_fidelity ? 0 : k.math_fidelity;
     Extents sizes   = in0.shape.sizes;
     sizes[TileX]    = in1.shape.sizes[TileX];
     c.result        = laid_out(sizes, dest_format_for(k), Storage::Dest);
