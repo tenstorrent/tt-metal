@@ -25,6 +25,13 @@
 #define LLK2_KEEP_CONFIGURED 0
 #endif
 static_assert(LLK2_KEEP_CONFIGURED == 0 || LLK2_KEEP_CONFIGURED == 1, "LLK2_KEEP_CONFIGURED must be 0 or 1");
+// One run-time mechanism per kernel: the whole-plan tags here (LLK2_KEEP_CONFIGURED, today only the checker of
+// .kept claims, LLK2_CHECK_KEPT) or the part-wise held state of the SDPA kernels (LLK2_PACK_KEEP_BASE,
+// LLK2_UNPACK_KEEP_BASE in pack.h / unpack.h), never both. The compile-time scope (.kept, llk::prepare_*) sits on top
+// of either: a kept call writes nothing, so it leaves whichever held state unchanged.
+#if LLK2_KEEP_CONFIGURED && (defined(LLK2_PACK_KEEP_BASE) || defined(LLK2_UNPACK_KEEP_BASE))
+#error "LLK2_KEEP_CONFIGURED and LLK2_PACK_KEEP_BASE / LLK2_UNPACK_KEEP_BASE are two run-time configured-state mechanisms: pick one"
+#endif
 
 namespace llk::llk_lib::configured
 {
