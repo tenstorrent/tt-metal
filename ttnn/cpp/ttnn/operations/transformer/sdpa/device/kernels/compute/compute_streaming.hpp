@@ -24,8 +24,18 @@
 #include "api/compute/eltwise_binary_sfpu.h"
 #include "api/dataflow/circular_buffer.h"
 #include "api/debug/kernel_profiler.hpp"
+#include "sdpa_exp_fp32.hpp"
 
 namespace ring_joint = ttnn::operations::transformer::sdpa::ring_joint;
+
+// With fp32 dest-accumulate and exp_approx_mode=False the softmax exp (and the SALAD correction's first-column exp)
+// is sdpa_exp_fp32 (degree-3 polynomial, 1e-4 relative error) instead of the approximate exp (~3% error); the bf16
+// streaming path keeps the approximate exp regardless of exp_approx_mode, as before.
+#if defined(EXP_APPROX_MODE)
+constexpr bool sdpa_accurate_stream_exp = DST_ACCUM_MODE && (EXP_APPROX_MODE == 0);
+#else
+constexpr bool sdpa_accurate_stream_exp = false;
+#endif
 
 // reduce_trigger uses a packer->unpacker semaphore handshake to start the reduce early and skip the
 // input CB wait. Quasar has no such handshake, so it stays disabled there and the normal CB
@@ -620,9 +630,17 @@ void sub_exp_block_bcast_cols(
         uint32_t dst_index = 0;
         constexpr int iterations = 32;
         constexpr VectorMode vector_mode_exp = VectorMode::None;
-        for (uint32_t i = 0; i < tiles_per_row; i++) {
-            for (uint32_t j = 0; j < tiles_per_column; j++) {
-                exp_packthread_tile<true, false, InputClamping::None, iterations>(dst_index++, vector_mode_exp);
+        if constexpr (sdpa_accurate_stream_exp) {
+            PACK((sdpa_exp_fp32::init<scale_fp32>()));
+            for (uint32_t i = 0; i < tiles_per_row * tiles_per_column; i++) {
+                PACK((sdpa_exp_fp32::tile(dst_index++)));
+            }
+            PACK((sdpa_exp_fp32::uninit()));
+        } else {
+            for (uint32_t i = 0; i < tiles_per_row; i++) {
+                for (uint32_t j = 0; j < tiles_per_column; j++) {
+                    exp_packthread_tile<true, false, InputClamping::None, iterations>(dst_index++, vector_mode_exp);
+                }
             }
         }
         PACK(TTI_STALLWAIT(p_stall::STALL_PACK, p_stall::WAIT_SFPU));
@@ -694,8 +712,17 @@ void sub_exp_first_col_blocks(uint32_t in0_cb, uint32_t in1_cb, uint32_t out_cb,
 
     {
         tile_regs_wait();
-        for (uint32_t dst_index = 0; dst_index < tiles_per_row; dst_index++) {
-            PACK((exp_tile_first_column<EXP_APPROX_MODE, scale_bf16>(dst_index)));
+        if constexpr (sdpa_accurate_stream_exp) {
+            // Same exp (and fp32 scale) as the softmax, so the correction factors telescope exactly.
+            PACK((sdpa_exp_fp32::init<scale_fp32>()));
+            for (uint32_t dst_index = 0; dst_index < tiles_per_row; dst_index++) {
+                PACK((sdpa_exp_fp32::first_column(dst_index)));
+            }
+            PACK((sdpa_exp_fp32::uninit()));
+        } else {
+            for (uint32_t dst_index = 0; dst_index < tiles_per_row; dst_index++) {
+                PACK((exp_tile_first_column<EXP_APPROX_MODE, scale_bf16>(dst_index)));
+            }
         }
         PACK(TTI_STALLWAIT(p_stall::STALL_PACK, p_stall::WAIT_SFPU));
 
@@ -1487,7 +1514,9 @@ static void sdpa_inner_loop_step(
     uint32_t q_index_offset = has_q_base_tiles ? q_base_tiles : 0;
     uint32_t kt_index_offset = 0;
 
-    exp_packthread_tile_init<true, scale_fp32, InputClamping::None>();
+    if constexpr (!sdpa_accurate_stream_exp) {
+        exp_packthread_tile_init<true, scale_fp32, InputClamping::None>();
+    }
 
     // Use KT_stride for cb_qkt_im layout to keep CB pointers aligned across iterations
     CircularBuffer(cb_qkt_im).reserve_back(Sq_chunk_t * KT_stride);
@@ -1639,7 +1668,10 @@ static void sdpa_inner_loop_step(
             // non-causal padded with a partial-tile mask (single-chip streaming partial-K case).
             // should_apply_lightweight_mask hoisted above the kt loop.
             if (should_apply_lightweight_mask) {
-                begin_mask_l1_accumulate<false>(cb_qkt_im, cb_mask_in);
+                // The palette is bf16; with fp32 dest-accumulate cb_qkt_im is fp32, so srcA switches to the
+                // mask's format for the stamp and back for the max reduce (both compile away in bf16).
+                constexpr bool mask_format_differs = sdpa_unpack_format_changed<cb_qkt_im, cb_mask_in>();
+                begin_mask_l1_accumulate<mask_format_differs>(cb_qkt_im, cb_mask_in);
                 apply_lightweight_mask_streaming<
                     KT_stride,
                     is_causal_sdpa,
@@ -1672,6 +1704,9 @@ static void sdpa_inner_loop_step(
                     kv_pad_rotation,
                     packed_mask);
                 end_mask_l1_accumulate();
+                if constexpr (mask_format_differs) {
+                    reconfig_data_format_srca(cb_mask_in, cb_qkt_im);
+                }
             }
         }
 
@@ -1960,7 +1995,9 @@ static void sdpa_inner_loop_step(
         // When Sq_chunk_t is not divisible by qktv_h, the last iteration handles the
         // remainder row(s) with a smaller V matmul height.
         constexpr uint32_t total_v_row_groups = qktv_q_num_subblocks + (has_qktv_remainder ? 1 : 0);
-        exp_packthread_tile_init<EXP_APPROX_MODE>();
+        if constexpr (!sdpa_accurate_stream_exp) {
+            exp_packthread_tile_init<EXP_APPROX_MODE>();
+        }
         for (uint32_t q_subblock = 1; q_subblock < total_v_row_groups; ++q_subblock) {
             MaybeDeviceZoneScopedN(profiling_enabled, "Softmax(Q@KT)@V");
             const bool is_remainder_iter = has_qktv_remainder && (q_subblock == qktv_q_num_subblocks);

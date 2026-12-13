@@ -76,9 +76,22 @@ tt::DataFormat select_mask_dataformat(const std::optional<Tensor>& attn_mask, bo
     return use_streaming_compute ? tt::DataFormat::Float16_b : tt::DataFormat::Bfp4_b;
 }
 
-// Streaming compute (v2) handles every SDPA variant; only fp32 dest-accumulate falls back to the
-// legacy compute kernel.
-bool can_use_streaming_compute(bool fp32_dest_acc_en) { return !fp32_dest_acc_en; }
+// Streaming compute (v2) handles every SDPA variant. With fp32 dest-accumulate it keeps every softmax
+// intermediate in float32 (scores, row max and sum, output accumulators, correction factors);
+// TT_METAL_SDPA_FP32_LEGACY=1 keeps the legacy compute kernel for fp32 dest-accumulate (A/B comparisons).
+bool sdpa_fp32_legacy_requested() {
+    static const bool legacy = [] {
+        const char* e = std::getenv("TT_METAL_SDPA_FP32_LEGACY");
+        return e != nullptr && e[0] == '1';
+    }();
+    return legacy;
+}
+// fp32_variant_supported: the fp32 streaming path covers the plain variants (causal or not, with or without a
+// provided mask, padded K, GQA); attention sinks, sliding windows, chunked prefill and windowed mode keep the
+// legacy kernel with fp32 dest-accumulate.
+bool can_use_streaming_compute(bool fp32_dest_acc_en, bool fp32_variant_supported) {
+    return !fp32_dest_acc_en || (fp32_variant_supported && !sdpa_fp32_legacy_requested());
+}
 
 uint32_t lightweight_mask_tile_count(bool is_causal, bool has_sliding_window, bool has_k_partial_mask) {
     uint32_t tiles = 1;  // neginf
@@ -763,9 +776,10 @@ ProgramDescriptor SDPAOperation::SDPAProgramFactory::create_descriptor(
     const uint32_t fp32_tile_bytes = tt::tile_size(tt::DataFormat::Float32);
     const uint32_t l1_budget_bytes =
         device->l1_size_per_core() - device->allocator()->get_base_allocator_addr(tt::tt_metal::HalMemType::L1);
-    const bool use_streaming_compute = can_use_streaming_compute(fp32_dest_acc_en);
-
     const bool has_sliding_window = sliding_window_size.value_or(0) != 0;
+    const bool use_streaming_compute = can_use_streaming_compute(
+        fp32_dest_acc_en, !use_attention_sink && !has_sliding_window && !is_chunked && !is_windowed);
+
     // A user-provided dense mask on the streaming path takes its own per-chunk apply
     // (apply_provided_mask_streaming) and must win over the structured lightweight palette: forcing
     // lightweight_mask false (via !use_provided_mask below) routes cb_mask_in sizing/dtype to the
@@ -1103,10 +1117,17 @@ ProgramDescriptor SDPAOperation::SDPAProgramFactory::create_descriptor(
     tt::DataFormat mask_df =
         is_windowed ? tt::DataFormat::Float16_b : select_mask_dataformat(attn_mask, use_streaming_compute);
     tt::DataFormat out_df = tt::tt_metal::datatype_to_dataformat_converter(output_tensor.dtype());
-    tt::DataFormat scalar_df =
-        (input_tensor_q.dtype() == DataType::FLOAT32) ? tt::DataFormat::Float32 : tt::DataFormat::Float16_b;
-    tt::DataFormat im_df =
-        tt::DataFormat::Float16_b;  // Keep most intermediates in bf16 to save L1; opt-in fp32 per-CB below.
+    // Keep most intermediates in bf16 to save L1; opt-in fp32 per-CB below. The streaming kernel with fp32
+    // dest-accumulate keeps them all in fp32: the output accumulators (L1-accumulated across K subblocks and
+    // rescaled every K chunk), the row max (the exact peak of the fp32 scores), the correction factors and the
+    // reciprocal of the row sum. Its two scalar tiles (the reduce scaler and the column identity) are fp32 too, so
+    // every intermediate the unpackers see between Q@K^T and the output shares one format (the kernel's format
+    // reconfigs assume the intermediates and the scalars match, as they all do in bf16).
+    const bool fp32_streaming = use_streaming_compute && fp32_dest_acc_en;
+    tt::DataFormat scalar_df = (input_tensor_q.dtype() == DataType::FLOAT32 || fp32_streaming)
+                                   ? tt::DataFormat::Float32
+                                   : tt::DataFormat::Float16_b;
+    tt::DataFormat im_df = fp32_streaming ? tt::DataFormat::Float32 : tt::DataFormat::Float16_b;
     tt::DataFormat stats_df = im_df;
     tt::DataFormat qk_im_df = fp32_dest_intermediate_dataformat(fp32_dest_acc_en);
     tt::DataFormat sum_df = fp32_dest_intermediate_dataformat(fp32_dest_acc_en);
