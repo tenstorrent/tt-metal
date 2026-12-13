@@ -186,7 +186,7 @@ out for the same reason.
   update of 07:15 PST names that note; stored as 250ea79b24907502, 930 characters by wc -m). Obligation o740 progress recorded.
 - Serving's own h3_dit_swap keeps leaf sets in host RAM and the audio traces: its number on f201 may be lower; not measured here.
 
-### Part C state at 07:25 PST
+### Part C state at 07:23 PST
 
 - settings-2pass: unrunnable on the tree at 3dba04a274bc for voice reference jobs (`_first_pass`: audio reference rows have no
   low-res form; the refine pass is dropped with it, pipeline lines 3320-3333).
@@ -199,3 +199,20 @@ out for the same reason.
   A is the v1t label), then tables from a shadow data dir S (S/out/<pic>-card -> out/<pic>-card8, S/read/pic-<pic>-card.jsonl ->
   read/pic-<pic>-card8.jsonl, S/read/bg-<pic>.jsonl -> read/bg-<key>.jsonl): `python3 table1760.py S man woman --json f` and
   `python3 lumatable1760.py S/read f.md man`. Clips by fetch1760.sh.
+
+## Task #1763 state at 07:30 PST 12-13 (run 6975, 4th compaction)
+
+- Job c (procs/c.txt: card file, 8 forwards, Euler; man vb+va seeds 42-44, woman va seeds 42-44) was staged at 07:26 PST
+  and waits for the device lock behind task #1761's second job (holder since 07:26 PST). Detached as t1763c
+  (run dir 6975: t1763c.log, t1763c.rc).
+- Detached chain t1763chain (tmp/chain1763.sh, run dir t1763chain.log/.rc): waits for t1763c.rc; then the two reads
+  `post1760.sh man8 man man-v1t man-card8` and `post1760.sh woman8 woman woman-v1t woman-card8` (logs
+  t1763post-<key>.log, marker t1763cposts.done); job d (procs/d.txt: the card's LCM sampler at 8 forwards on the same
+  clips, 12 forwards LCM on the man's cross-gender clips; log t1763d.log, rc t1763d.rc) only if job c ended with 0;
+  then the reads man8l, woman8l, man12l (marker t1763dposts.done).
+- Next step by hand once t1763cposts.done exists: shadow data dir D/c8 (out/<pic>-card -> out/<pic>-card8,
+  read/pic-<pic>-card.jsonl -> pic-<pic>-card8.jsonl, read/bg-<pic>.jsonl -> bg-<key>.jsonl, v1t's files as they are),
+  `table1760.py D/c8 man woman --json` and `lumatable1760.py D/c8/read <out.md> man`; note `ROWS card settings:` and the
+  reply on the serving project's note 2b9d3a9ed93d77b2 (under 950 characters); obligation o740 progress; result.json.
+  The same for job d's labels (card8l, card12l) once t1763dposts.done exists.
+- Cell settings-2pass: unrunnable on the tree at 3dba04a274bc (reason in the part C section above).
