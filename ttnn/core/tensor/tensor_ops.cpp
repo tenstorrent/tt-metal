@@ -23,6 +23,7 @@
 #include <tt-metalium/experimental/per_core_allocation/memory_config.hpp>
 #include <tt-metalium/experimental/range_lockstep_allocation/memory_config.hpp>
 #include <tracy/Tracy.hpp>
+#include <tt-metalium/experimental/host_timing.hpp>
 #include "ttnn/graph/graph_serialization.hpp"
 
 #include <tt-metalium/tensor/tensor_apis.hpp>
@@ -80,6 +81,7 @@ Tensor create_device_tensor(
     const TensorSpec& tensor_spec,
     tt::tt_metal::distributed::MeshDevice* mesh_device,
     std::optional<TensorTopology> tensor_topology) {
+    TT_HOST_TIMING_SCOPE(CreateDeviceTensor);
     auto guard = tt::tt_metal::make_allocation_context_guard("ttnn.allocate_tensor_on_device");
     GraphTracker::instance().track_function_start(
         "tt::tt_metal::create_device_tensor",

@@ -27,6 +27,7 @@
 #include <tt-metalium/experimental/allocation_context.hpp>
 #include <tt-metalium/experimental/inspector.hpp>
 #include <tt-metalium/experimental/program_preparation.hpp>
+#include <tt-metalium/experimental/host_timing.hpp>
 #include <internal/graph_function_abort.hpp>
 #include <type_traits>
 #include "ttnn/mesh_device_operation_adapter.hpp"
@@ -197,6 +198,7 @@ void enqueue_mesh_workload(
     distributed::MeshDevice* mesh_device,
     tt::tt_metal::distributed::MeshWorkload& workload,
     [[maybe_unused]] bool program_cache_hit = false) {
+    TT_HOST_TIMING_SCOPE(EnqueueOp);
     // Generate and set runtime_id for all programs (always, for dispatcher)
     auto runtime_id = ttnn::CoreIDs::instance().fetch_and_increment_device_operation_id();
     for (auto& [_, program] : workload.get_programs()) {
@@ -205,6 +207,7 @@ void enqueue_mesh_workload(
 
     // Inspector: emit debug entry with tensor parameters
     if (tt::tt_metal::experimental::inspector::IsEnabled()) {
+        TT_HOST_TIMING_SCOPE(EnqueueInspector);
         auto operation_name = get_operation_name<mesh_device_operation_t>(operation_attributes);
 
         std::vector<tt::tt_metal::TensorSpec> spec_copies;
@@ -280,19 +283,22 @@ void handle_mesh_adapter_cache_hit(
     const typename mesh_device_operation_t::operation_attributes_t& operation_attributes,
     const typename mesh_device_operation_t::tensor_args_t& tensor_args,
     typename mesh_device_operation_t::tensor_return_value_t& tensor_return_value,
-    tt::tt_metal::program_cache::detail::ProgramCache& program_cache,
-    const ProgramCacheKey& program_key,
+    CachedProgramFactory& cached_program_factory,
     const UseWorkload& use_workload) {
+    std::optional<tt::tt_metal::experimental::host_timing::Scope> hit_scope;
+    if (tt::tt_metal::experimental::host_timing::g_enabled) {
+        hit_scope.emplace(tt::tt_metal::experimental::host_timing::Phase::CacheHit);
+    }
     if constexpr (HasValidateOnProgramCacheHit<mesh_device_operation_t>) {
         mesh_device_operation_t::validate_on_program_cache_hit(operation_attributes, tensor_args);
     } else {
         mesh_device_operation_t::validate_on_program_cache_miss(operation_attributes, tensor_args);
     }
 
-    auto& cached_program_factory = program_cache.get(program_key);
     auto program_factory_index = cached_program_factory.program_factory_index;
     auto program_factory = map_index_to_variant(
         program_factory_index, mesh_device_operation_t::select_program_factory(operation_attributes, tensor_args));
+    hit_scope.reset();
 
     // WorkloadFactory is unconstrained here because dispatch_to_mesh_workload_factory
     // already selects the correct adapted type via std::visit.
@@ -301,6 +307,7 @@ void handle_mesh_adapter_cache_hit(
         auto& cached_mesh_workload = cached_program_factory.cached_program.template get<cached_mesh_workload_t>();
 
         if (!graph_capture_blocks_dispatch()) {
+            TT_HOST_TIMING_SCOPE(OverrideArgs);
             if constexpr (requires { &WorkloadFactory::apply_descriptor; }) {
                 WorkloadFactory::apply_descriptor(
                     cached_mesh_workload, operation_attributes, tensor_args, tensor_return_value);
@@ -324,6 +331,10 @@ void create_and_cache_mesh_workload(
     tt::tt_metal::program_cache::detail::ProgramCache& program_cache,
     const ProgramCacheKey& program_key,
     const UseWorkload& use_workload) {
+    std::optional<tt::tt_metal::experimental::host_timing::Scope> miss_scope;
+    if (tt::tt_metal::experimental::host_timing::g_enabled) {
+        miss_scope.emplace(tt::tt_metal::experimental::host_timing::Phase::CacheMiss);
+    }
     mesh_device_operation_t::validate_on_program_cache_miss(operation_attributes, tensor_args);
 
     auto program_factory = mesh_device_operation_t::select_program_factory(operation_attributes, tensor_args);
@@ -363,6 +374,7 @@ void create_and_cache_mesh_workload(
         }
 
         // Cached only after this use returns, so a use that throws leaves the cache unchanged.
+        miss_scope.reset();
         use_workload(cached_workload.workload);
 
         // Don't cache programs during NO_DISPATCH graph capture mode because
@@ -402,6 +414,7 @@ template <DeviceOperationConcept mesh_device_operation_t, typename UseWorkload>
 struct ProgramCacheLookup {
     ProgramCacheKey key;
     bool hit = false;
+    CachedProgramFactory* entry = nullptr;  // the cached entry on a hit
 };
 
 // Throws on a miss while cache misses are forbidden. With the cache disabled, returns an empty key and no hit.
@@ -410,6 +423,7 @@ ProgramCacheLookup look_up_program_cache(
     const typename mesh_device_operation_t::operation_attributes_t& operation_attributes,
     const typename mesh_device_operation_t::tensor_args_t& tensor_args,
     ttnn::MeshDevice* mesh_device) {
+    TT_HOST_TIMING_SCOPE(CacheLookup);
     auto& program_cache = mesh_device->get_program_cache();
     ProgramCacheLookup lookup;
     if (!program_cache.is_enabled()) {
@@ -417,14 +431,21 @@ ProgramCacheLookup look_up_program_cache(
     }
     // The cache key is the 64-bit hash plus an exact canonical encoding; a hash collision is
     // resolved by std::unordered_map's own operator== on the canonical part (issue #45821).
-    lookup.key.hash =
-        mesh_device_operation_t::compute_mesh_workload_hash(mesh_device, operation_attributes, tensor_args);
-    lookup.key.canonical = mesh_device_operation_t::compute_mesh_workload_canonical_key(
-        mesh_device,
-        ttsl::get_type_name<typename mesh_device_operation_t::device_operation_t>(),
-        operation_attributes,
-        tensor_args);
-    lookup.hit = program_cache.contains(lookup.key);
+    {
+        TT_HOST_TIMING_SCOPE(CacheHash);
+        lookup.key.hash =
+            mesh_device_operation_t::compute_mesh_workload_hash(mesh_device, operation_attributes, tensor_args);
+    }
+    {
+        TT_HOST_TIMING_SCOPE(CacheCanonical);
+        lookup.key.canonical = mesh_device_operation_t::compute_mesh_workload_canonical_key(
+            mesh_device,
+            ttsl::get_type_name<typename mesh_device_operation_t::device_operation_t>(),
+            operation_attributes,
+            tensor_args);
+    }
+    lookup.entry = program_cache.find(lookup.key);
+    lookup.hit = lookup.entry != nullptr;
     if (!lookup.hit && !program_cache.cache_misses_allowed()) {
         auto op_name = get_operation_name<mesh_device_operation_t>(operation_attributes);
         TT_THROW("Device operation \"{}\": program cache miss occurred, but cache misses are forbidden", op_name);
@@ -445,7 +466,7 @@ void use_mesh_workload(
     auto& program_cache = mesh_device->get_program_cache();
     if (lookup.hit) {
         handle_mesh_adapter_cache_hit<mesh_device_operation_t>(
-            operation_attributes, tensor_args, tensor_return_value, program_cache, lookup.key, use_workload);
+            operation_attributes, tensor_args, tensor_return_value, *lookup.entry, use_workload);
     } else if (tt::tt_metal::trace_allocation_tracking_enabled()) [[unlikely]] {
         create_and_cache_mesh_workload_with_allocation_context<mesh_device_operation_t>(
             operation_attributes,
@@ -620,6 +641,7 @@ template <DeviceOperationConcept device_operation_t>
 typename device_operation_t::tensor_return_value_t launch(
     const typename device_operation_t::operation_attributes_t& operation_attributes,
     const typename device_operation_t::tensor_args_t& tensor_args) {
+    TT_HOST_TIMING_SCOPE(Launch);
     std::vector<std::reference_wrapper<const Tensor>> input_tensors;
     ttsl::reflection::visit_object_of_type<Tensor>(
         [&input_tensors](const Tensor& t) { input_tensors.push_back(std::cref(t)); }, tensor_args);
@@ -631,10 +653,22 @@ typename device_operation_t::tensor_return_value_t launch(
     // it.
     tt::tt_metal::internal::ScopedTrackedFunction tracked_function(operation_name, operation_attributes, input_tensors);
 
-    detail::validate_input_tensors<device_operation_t>(operation_attributes, input_tensors);
+    {
+        TT_HOST_TIMING_SCOPE(ValidateInputs);
+        detail::validate_input_tensors<device_operation_t>(operation_attributes, input_tensors);
+    }
 
+    std::optional<tt::tt_metal::experimental::host_timing::Scope> outputs_scope;
+    if (tt::tt_metal::experimental::host_timing::g_enabled) {
+        outputs_scope.emplace(tt::tt_metal::experimental::host_timing::Phase::CreateOutputs);
+    }
     auto tensor_return_value = device_operation_t::create_output_tensors(operation_attributes, tensor_args);
+    outputs_scope.reset();
 
+    std::optional<tt::tt_metal::experimental::host_timing::Scope> place_scope;
+    if (tt::tt_metal::experimental::host_timing::g_enabled) {
+        place_scope.emplace(tt::tt_metal::experimental::host_timing::Phase::PlaceOutputs);
+    }
     ttnn::MeshDevice* mesh_device = detail::get_mesh_device<device_operation_t>(operation_attributes, tensor_args);
 
     // TODO: #37267 - Remove this short-circuit once we have a better way to handle inactive MeshDevices.
@@ -647,6 +681,7 @@ typename device_operation_t::tensor_return_value_t launch(
 
     detail::place_output_tensors<device_operation_t>(
         operation_attributes, tensor_args, input_tensors, mesh_device, tensor_return_value);
+    place_scope.reset();
 
     detail::launch_operation_with_adapter<MeshDeviceOperationAdapter<device_operation_t>>(
         operation_attributes, tensor_args, tensor_return_value, mesh_device);

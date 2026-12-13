@@ -144,6 +144,13 @@ struct ProgramCacheKeyHasher {
 struct ProgramCache {
     bool contains(const ProgramCacheKey& program_key) const { return this->cache_.contains(program_key); }
 
+    // The entry for program_key, or nullptr: one hash lookup where contains() + get() take two. The pointer stays
+    // valid until the entry is erased (clear()).
+    CachedProgramFactory* find(const ProgramCacheKey& program_key) {
+        auto it = this->cache_.find(program_key);
+        return it == this->cache_.end() ? nullptr : &it->second;
+    }
+
     CachedProgramFactory& get(const ProgramCacheKey& program_key) { return this->cache_.at(program_key); }
 
     void insert(const ProgramCacheKey& program_key, CachedProgramFactory&& program) {

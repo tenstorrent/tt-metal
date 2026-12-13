@@ -6,6 +6,7 @@
 #include <tt-metalium/math.hpp>
 #include <tt-metalium/shape2d.hpp>
 #include <tt-metalium/float8.hpp>
+#include <tt-metalium/experimental/host_timing.hpp>
 
 #include "tensor_impl.hpp"
 #include "tt_metal/distributed/mesh_device_view_impl.hpp"
@@ -39,6 +40,7 @@ LocalHostShards select_local_host_shards(
 
 std::shared_ptr<distributed::MeshBuffer> allocate_device_buffer(
     distributed::MeshDevice* mesh_device, const TensorSpec& tensor_spec) {
+    TT_HOST_TIMING_SCOPE(AllocateBuffer);
     const auto& memory_config = tensor_spec.tensor_layout().get_memory_config();
 
     distributed::DeviceLocalBufferConfig device_local_buffer_config{

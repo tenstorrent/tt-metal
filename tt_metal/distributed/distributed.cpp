@@ -5,6 +5,7 @@
 #include <tt_stl/assert.hpp>
 #include <tt_stl/fmt.hpp>
 #include <tt-metalium/distributed.hpp>
+#include <tt-metalium/experimental/host_timing.hpp>
 #include <tt-metalium/distributed_context.hpp>
 #include <utility>
 
@@ -29,6 +30,7 @@
 namespace tt::tt_metal::distributed {
 
 void EnqueueMeshWorkload(MeshCommandQueue& mesh_cq, MeshWorkload& mesh_workload, bool blocking) {
+    TT_HOST_TIMING_SCOPE(EnqueueMeshWorkload);
     // Short-circuit for inactive MeshDevices (no-op)
     if (mesh_cq.device()->get_device_ids().empty()) {
         return;
@@ -125,9 +127,18 @@ void EnqueueMeshWorkload(MeshCommandQueue& mesh_cq, MeshWorkload& mesh_workload,
     // through the slow-dispatch path, so the fast-dispatch compile, binary upload and command generation are skipped.
     const bool emulated = env.get_cluster().get_target_device_type() == tt::TargetDevice::Emule;
     if (env.get_rtoptions().get_fast_dispatch() && !emulated) {
-        mesh_workload.impl().compile(mesh_cq.device());
-        mesh_workload.impl().load_binaries(mesh_cq);
-        mesh_workload.impl().generate_dispatch_commands(mesh_cq);
+        {
+            TT_HOST_TIMING_SCOPE(EnqCompile);
+            mesh_workload.impl().compile(mesh_cq.device());
+        }
+        {
+            TT_HOST_TIMING_SCOPE(EnqLoadBinaries);
+            mesh_workload.impl().load_binaries(mesh_cq);
+        }
+        {
+            TT_HOST_TIMING_SCOPE(EnqGenCommands);
+            mesh_workload.impl().generate_dispatch_commands(mesh_cq);
+        }
     } else if (env.get_cluster().get_target_device_type() == tt::TargetDevice::Mock) {
         // Slow dispatch normally JIT-compiles inside LaunchProgram, but the SD mesh CQ
         // short-circuits for mock devices (no hardware to dispatch to). Compile here so

@@ -35,6 +35,7 @@
 #include <tt_stl/span.hpp>
 
 #include <tracy/Tracy.hpp>
+#include <tt-metalium/experimental/host_timing.hpp>
 
 #include <cstdint>
 #include <memory>
@@ -117,7 +118,17 @@ Tensor& Tensor::operator=(Tensor&& other) noexcept {
     return *this;
 }
 
-Tensor::~Tensor() { this->deallocate_impl(/*force=*/false); }
+Tensor::~Tensor() {
+    if (tt::tt_metal::experimental::host_timing::g_enabled && tensor_attributes != nullptr &&
+        tensor_attributes.use_count() == 1 && std::holds_alternative<DeviceStorage>(tensor_attributes->get_storage())) {
+        // The last owner of a device tensor: its buffer free and the attributes' destruction.
+        TT_HOST_TIMING_SCOPE(TensorDeallocate);
+        this->deallocate_impl(/*force=*/false);
+        tensor_attributes.reset();
+        return;
+    }
+    this->deallocate_impl(/*force=*/false);
+}
 
 void Tensor::deallocate(bool force) { deallocate_impl(force); }
 

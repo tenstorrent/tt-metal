@@ -73,7 +73,6 @@ private:
     std::mutex prefetcher_core_info_mutex;
     std::unordered_map<uint64_t, inspector::ProgramData> programs_data;
     std::unordered_map<int, uint64_t> kernel_id_to_program_id;
-    std::unordered_set<const distributed::MeshBuffer*> mesh_buffers_data;
     bool mesh_buffer_logging_enabled{false};
     bool mesh_socket_logging_enabled{false};
     std::unordered_map<int, inspector::MeshDeviceData> mesh_devices_data;

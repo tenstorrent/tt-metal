@@ -48,8 +48,10 @@ MeshTensor allocate_mesh_tensor_on_device_with_topology(
             "FP8_E4M3 is not supported on arch {}",
             mesh_device.arch());
     }
+    // The MeshBuffer stays in the shared_ptr MeshBuffer::create made it in: moving it out into a new one cost two
+    // MeshBuffer moves (each reported to the Inspector) and a heap allocation per tensor.
     auto mesh_buffer = tensor_impl::allocate_device_buffer(&mesh_device, spec);
-    return mesh_tensor_from_buffer_with_topology(std::move(*mesh_buffer), std::move(spec), std::move(topology));
+    return MeshTensor(std::move(mesh_buffer), std::move(spec), std::move(topology));
 }
 
 // ======================================================================================
