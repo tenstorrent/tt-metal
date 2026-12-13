@@ -104,10 +104,27 @@ seed, while later frames are close. Because line B1's ends are read against the 
 of ours reads as a gain after frame 0 where the model holds (LightX2V) and as less loss where the model loses
 (HyperFlow: reference bright end -1.3 to -2.0 after frame 0, ours -0.2 to -0.9).
 
+Read 3 (00:31 PST, `tt-project/t1740/lat.py <reference folder> <twin prefix> <forwards>`, output
+`/home/smarton/fasth3/data/t1740/lat-hf.txt`): the same latent comparison on HyperFlow 8 at 107 frames, seeds 42 and
+43 (reference states `/home/smarton/fasth3/data/t1420/ref-yyz2-d30u08-s42/`, `ref-yyz2-d35u02-s43/`; device twin rows
+`/home/smarton/fasth3/data/t1419/out/hfs/hfs-ex4s-n107-f8-a-sNN`, 12-07 tree):
+
+| | start-picture tokens, device / reference (std) | latent frame 1 (std ratio, PCC) | latent frames 2-32 (std ratio) | mean diff |
+|---|---|---|---|---|
+| LightX2V 39 frames, seed 44 | 0.9937 (PCC 0.99993) | 0.9968, 0.9998 | 1.000 to 1.001 | within 0.003 |
+| HyperFlow 8, seed 42 | 0.9937 (PCC 0.99993) | 0.9935, 0.9998 | 0.993 to 1.003, most 0.998 to 1.000 | within 0.02 |
+| HyperFlow 8, seed 43 | 0.9938 (PCC 0.99993) | 0.9949, 0.9998 | 0.992 to 1.002, most 0.996 to 0.998 | within 0.023 |
+
+So on both models and on two trees our start-picture tokens are 0.63% smaller in size than the authors' encode of
+the same picture, a constant of our start-frame encode, and the first video latent frame follows it (0.3 to 0.65%
+smaller) while the later frames are level. That fits the duller frame 0 of ours on every pair. It is evidence for
+the stage, not a proof: no decode of these latents was made here.
+
 Cheapest next bisect, no device and no denoise: decode the device twin's kept rows
 (`/home/smarton/fasth3/data/t1194/out/lx/lx-ex4s-n39-f4-a-s44.rows.npy`, tokens 1008.. = 12 latent frames) with the
 authors' VAE on CPU (yyz2-c31u02, not blx04) and read B1 beside the reference clip: equal means our decode or export
-is the stage; a gain means the small latent difference is.
+is the stage; a gain means the small latent difference is. Second arm of the same job: the reference's own final
+latents with the first latent frame scaled by 0.9937, to see what that size alone does to frame 0.
 
 ## Exact next step
 
