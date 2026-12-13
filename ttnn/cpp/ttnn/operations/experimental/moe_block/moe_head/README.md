@@ -143,6 +143,16 @@ column multicasts go on different NoCs (on one NoC they stall each other), and D
 NoC 1, the fabric routers' NoC (a read through the other NoC's DRAM endpoint can return stale data). Each
 data-movement kernel's header comment states its cores, RISC, NoC and responsibilities.
 
+During router logits, each column lead can prefetch its entire slice of router weights into the unused shared
+expert arena starting at `wown` and ending before the earlier of `rx` and `xin`. Each K chunk gets its own NoC
+read transaction ID. The first iteration waits for that chunk before multicasting it. Later iterations reuse the
+same weights until the row block ends. If the slice or transaction IDs do not fit, the lead reads each chunk
+directly into a credited receiver slot. Both schedules keep the same double-buffered multicast and acknowledgments.
+The last multicast must drain before the shared expert reuses the source space.
+
+The first down pass records the gathered activation tile offsets as it waits for each column. Later passes reuse
+those offsets until the chunk releases the gathered buffer. The K order and accumulation boundaries stay the same.
+
 Shared pieces are headers, one a component:
 - `x_gather.hpp`: the x all-gather's compile-time args, its walk, the destination tables and the live row chunks;
 - `reduce_scatter.hpp` and `latent_all_to_all.hpp`: the port stager's and the port sender's halves of each;

@@ -494,6 +494,11 @@ std::vector<KernelDescriptor> ChipProgram::engine(std::vector<CBDescriptor>& cbs
     const size_t router_accessor_offset = prep_accessor_offset + accessor_length(buffers[SOURCE_DISPATCH_BUFFER]);
     const bool owner_form = sizing.row_chunks > 1 && sizing.shards > 1;
     const bool latent = sizing.latent_tiles != 0;
+    // During logits the column lead can borrow wown, win, hown and hall up to the first live router or X buffer.
+    // The W stream starts after the last router multicast. The h exchange waits for each receiver's local h.
+    const int64_t router_weight_bytes =
+        int64_t(sizing.router_expert_tiles_per_column) * model.router_k_tiles * kBf16TileBytes;
+    const int64_t router_scratch_bytes = std::min(sizing.at("rx"), sizing.at("xin")) - sizing.at("wown");
     std::vector<std::pair<const char*, int64_t>> engine_named_args = {
         // (the row / column dataflow's and the compute's grid and steps)
         {names::kEngineColumns, engine_columns},
@@ -570,6 +575,7 @@ std::vector<KernelDescriptor> ChipProgram::engine(std::vector<CBDescriptor>& cbs
         {names::kRouterDoneCredit, sizing.router_overlay},
         {names::kRouterOutDeferred, sizing.router_out_deferred},
         {names::kRouterXSentFlagId, kRouterXSentFlag},
+        {names::kCacheRouterWeights, router_weight_bytes <= router_scratch_bytes},
         {names::kRouterKChunkTiles, sizing.router_k_chunk_tiles},
         {names::kXReadLocalFlagId, kXReadLocalFlag},
         {names::kRouterAccessorOffset, router_accessor_offset},

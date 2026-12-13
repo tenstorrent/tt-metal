@@ -635,8 +635,9 @@ void process_row_block(const SharedExpertComputeArgs& args, uint32_t& output_til
             // finish - the held partial + the arrival(s) in fp32 DEST, packed bf16 into the final block (relay: handed
             // off) or reduce_scatter_output_forward_cb (fin: y). Partials accumulate fp32 in L1; only the exchanged
             // sub-blocks are bf16.
-            // (h-gathered columns waited for: the first pass follows the exchange's rounds)
-            uint32_t down_passes_done = 0, h_columns_waited = 0;
+            uint32_t down_passes_done = 0;
+            // The first pass follows the h exchange. Later passes read the same gathered tiles in the same K order.
+            uint32_t h_tile_offsets[down_k_steps * down_k_step_tiles];
             if (row_chunks > 1 && chunk > 0) {  // (the ports read the last chunk's final block: mine to write again -
                                                 // the NCRISC's credit)
                 cb_wait_front(reduce_scatter_final_free_cb, 1);
@@ -666,20 +667,24 @@ void process_row_block(const SharedExpertComputeArgs& args, uint32_t& output_til
                     }
                     reconfig_data_format(cb_w, cb_h_gathered);
                     uint32_t init_columns = 0, h_column = 0;
-                    uint32_t h_tiles[down_k_step_tiles];
+                    uint32_t h_columns_waited = 0;
                     for (uint32_t step = 0; step < down_k_steps; ++step) {
                         cb_wait_front(cb_w, w_slot_tiles);
-                        for (uint32_t k = 0; k < down_k_step_tiles; ++k) {  // (the step's h tiles, waited for)
-                            const uint32_t k_tile = step * down_k_step_tiles + k;
-                            while (k_tile >= args.h_column_first_k_tile(h_column + 1)) {
-                                ++h_column;
+                        auto* h_tiles = h_tile_offsets + step * down_k_step_tiles;
+                        if (down_passes_done == 0) {
+                            for (uint32_t k = 0; k < down_k_step_tiles; ++k) {  // (the step's h tiles, waited for)
+                                const uint32_t k_tile = step * down_k_step_tiles + k;
+                                while (k_tile >= args.h_column_first_k_tile(h_column + 1)) {
+                                    ++h_column;
+                                }
+                                if (h_column >= h_columns_waited) {
+                                    h_columns_waited = h_column + 1;
+                                    cb_wait_front(
+                                        cb_h_gathered, h_columns_waited * row_tiles_per_core * max_column_pairs);
+                                }
+                                h_tiles[k] = h_column * row_tiles_per_core * max_column_pairs + k_tile -
+                                             args.h_column_first_k_tile(h_column);
                             }
-                            if (h_column >= h_columns_waited) {
-                                h_columns_waited = h_column + 1;
-                                cb_wait_front(cb_h_gathered, h_columns_waited * row_tiles_per_core * max_column_pairs);
-                            }
-                            h_tiles[k] = h_column * row_tiles_per_core * max_column_pairs + k_tile -
-                                         args.h_column_first_k_tile(h_column);
                         }
                         pack_reconfig_data_format(reduce_scatter_hold_cb);  // (fp32: the hold and the slots alike)
                         for (uint32_t window = 0; window < windows; ++window) {

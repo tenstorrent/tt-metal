@@ -47,6 +47,7 @@ constexpr bool iterating = router_iterations > 1;
 constexpr uint32_t router_go_flag_id = get_named_compile_time_arg_val(names::kRouterGoFlagId);
 constexpr uint32_t router_depth = get_named_compile_time_arg_val(names::kRouterDepth);
 constexpr uint32_t router_k_tiles = get_named_compile_time_arg_val(names::kRouterKTiles);
+constexpr bool cache_router_weights = get_named_compile_time_arg_val(names::kCacheRouterWeights) != 0;
 constexpr uint32_t router_k_chunk_tiles = get_named_compile_time_arg_val(names::kRouterKChunkTiles);
 constexpr uint32_t router_core_row_tiles = get_named_compile_time_arg_val(names::kRouterCoreRowTiles);
 constexpr uint32_t router_expert_tiles_per_column = get_named_compile_time_arg_val(names::kRouterExpertTilesPerColumn);
@@ -342,7 +343,7 @@ void process_row_block(const ColumnDataflowArgs& args, uint32_t block, uint32_t&
     // id min(k, 14) + 1; a W block is sent once its reads landed (the column streams while the weights are still
     // arriving)
     // the router's logits on the engine: the row's first core reads the row's x (row_tiles_per_core row tiles, the
-    // chip's K slice) and multicasts it along the row; the column's first core reads the column's W_r^T expert tiles
+    // chip's K slice) and multicasts it along the row; the column lead reads the column's W_r^T expert tiles
     // and multicasts them down the column; then the compute's partial logits go to the router cores' HOLD (the main
     // loop below)
     // my partial logits of router iteration `iteration` (the compute's, a few us later) to their router cores' HOLD
@@ -382,11 +383,8 @@ void process_row_block(const ColumnDataflowArgs& args, uint32_t block, uint32_t&
     for (uint32_t iteration = 0; iteration < router_iterations;
          ++iteration) {  // (router iterations: my rows iteration x router_core_row_tiles ..)
         {
-            // K chunks of router_k_chunk_tiles tiles, at most two rounds, a buffer each (no slot reused: no acks): the
-            // row's first core's BRISC multicasts the row's x along the row (NOC0), the column's first core multicasts
-            // its W_r^T expert tiles down the column (here, NOC1 - same-NoC row and column multicasts stall each
-            // other); a lead reads round k_chunk + 1 while round k_chunk's multicast goes; every core pushes a round
-            // once its words say it landed
+            // Each K chunk uses one of two receiver slots. The row lead multicasts X on NoC 0 and the column
+            // lead multicasts W_r^T on NoC 1 so they can run concurrently. Both sends need credit on slot reuse.
             DeviceZoneScopedN("SE-RTRLD");
             // (the column's W_r^T lead on row NoC x % engine_rows, not row 0: the NOC1 read responses come back along
             // the lead's row (-y, then -x), and 11 leads on one row shared its links - ~3 us a round's reads vs ~0.6
@@ -401,6 +399,29 @@ void process_row_block(const ColumnDataflowArgs& args, uint32_t block, uint32_t&
             constexpr uint32_t router_rounds =
                 router_k_chunks *
                 router_iterations;  // (the rounds of every iteration: their counts run on across them)
+            // Use one read transaction ID per chunk (zero is the default). A smaller arena, or more chunks
+            // than IDs, requires streaming into the receiver slots after their credits arrive.
+            constexpr bool prefetch = cache_router_weights && router_k_chunks <= NOC_MAX_TRANSACTION_ID;
+            auto read_weights = [&](uint32_t k_chunk, uint32_t destination) {
+                for (uint32_t expert_tile = 0; expert_tile < args.router_expert_tiles; ++expert_tile) {
+                    for (uint32_t chunk_k_tile = 0; chunk_k_tile < router_k_chunk_tiles; ++chunk_k_tile) {
+                        noc_async_read(
+                            router_w_accessor.get_noc_addr(
+                                (args.router_first_expert_tile + expert_tile) * router_k_tiles +
+                                k_chunk * router_k_chunk_tiles + chunk_k_tile),
+                            destination +
+                                (expert_tile * router_k_chunk_tiles + chunk_k_tile) * moe_block_tiles::kBf16TileBytes,
+                            moe_block_tiles::kBf16TileBytes);
+                    }
+                }
+            };
+            if (prefetch && is_router_w_lead && iteration == 0) {
+                for (uint32_t k_chunk = 0; k_chunk < router_k_chunks; ++k_chunk) {
+                    noc_async_read_set_trid(k_chunk + 1);
+                    read_weights(k_chunk, args.w_own_address + k_chunk * router_w_round_bytes);
+                }
+                noc_async_read_set_trid(0);
+            }
             // (two buffers: past two rounds a buffer is reused - every receiver acks a round once its compute popped it
             // (its next reserve went through): +1 on the row's x lead and the column's W lead, who wait for all of
             // them)
@@ -424,33 +445,29 @@ void process_row_block(const ColumnDataflowArgs& args, uint32_t block, uint32_t&
                             1);
                     }
                 }
-                if (is_router_w_lead) {  // (the column's first core: the chunk of its expert tiles of W_r^T down the
-                                         // column)
-                    const uint32_t router_w_buffer_address =
-                        args.router_w_buffer +
-                        ((block * router_rounds + round) & 1) * router_w_round_bytes;  // (over the call's rounds)
+                if (is_router_w_lead) {
                     if (router_rounds > 2 && round >= 2) {
                         while (*args.phase_word(w_acknowledge_flag_id) < (round - 1) * engine_rows) {
                             invalidate_l1_cache();
                         }
                     }
-                    for (uint32_t expert_tile = 0; expert_tile < args.router_expert_tiles; ++expert_tile) {
-                        for (uint32_t chunk_k_tile = 0; chunk_k_tile < router_k_chunk_tiles; ++chunk_k_tile) {
-                            noc_async_read(
-                                router_w_accessor.get_noc_addr(
-                                    (args.router_first_expert_tile + expert_tile) * router_k_tiles +
-                                    k_chunk * router_k_chunk_tiles + chunk_k_tile),
-                                router_w_buffer_address + (expert_tile * router_k_chunk_tiles + chunk_k_tile) *
-                                                              moe_block_tiles::kBf16TileBytes,
-                                moe_block_tiles::kBf16TileBytes);
+                    const uint32_t router_w_buffer_address =
+                        args.router_w_buffer + ((block * router_rounds + round) & 1) * router_w_round_bytes;
+                    uint32_t router_source = router_w_buffer_address;
+                    if constexpr (prefetch) {
+                        router_source = args.w_own_address + k_chunk * router_w_round_bytes;
+                        if (iteration == 0) {
+                            noc_async_read_barrier_with_trid(k_chunk + 1);
                         }
+                    } else {
+                        read_weights(k_chunk, router_source);
+                        noc_async_read_barrier();
                     }
-                    noc_async_read_barrier();
                     // (hand-rolled, not kernel_lib's McastArgs pipe: its send() / receive() block, credit a round at a
                     // time and pick the sender by round % NUM_SENDERS; here the W lead's NCRISC also receives its own
                     // multicast, and each core acks the x and W leads together, only past two rounds)
                     noc_async_write_multicast_loopback_src(
-                        router_w_buffer_address,
+                        router_source,
                         get_noc_multicast_addr(
                             args.column_noc_x,
                             args.column_bottom_noc_y,
