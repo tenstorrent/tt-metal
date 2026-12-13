@@ -1072,6 +1072,9 @@ void TestContext::process_traffic_config(TestConfig& config) {
                     .inject_block = sender.stream->monitor_block};
             }
             if (inter_domain_) {
+                if (sender.is_host_rdma() && !keeps_host_rdma_flow(sender, pattern)) {
+                    continue;
+                }
                 set_cross_domain_role(sender, pattern, traffic_config);
             }
             this->add_traffic_config(traffic_config);
@@ -1321,6 +1324,10 @@ void TestContext::exchange_peer_receivers(const TestConfig& config) {
         }
         for (const auto& pattern : sender.patterns) {
             const auto& dest = pattern.destination.value();
+            // exp 24: in a domain of several meshes only the rank that owns the destination publishes its receiver.
+            if (!fixture_->is_local_fabric_node_id(dest.device.value())) {
+                continue;
+            }
             const auto core = fixture_->get_virtual_core_from_logical_core(dest.core.value());
             records.push_back(XdReceiverRecord{
                 .key = flow_key(sender.xd_index, pattern.xd_pattern_index),
@@ -1355,6 +1362,25 @@ void TestContext::exchange_peer_receivers(const TestConfig& config) {
             r.target_address,
             r.atomic_inc_address);
     }
+}
+
+bool TestContext::keeps_host_rdma_flow(
+    const tt::tt_fabric::fabric_tests::SenderConfig& sender,
+    const tt::tt_fabric::fabric_tests::TrafficPatternConfig& pattern) const {
+    const uint32_t mine = inter_domain_->domain();
+    const uint32_t sd = sender_domain(sender);
+    const uint32_t dd = dest_domain(sender, pattern);
+    const bool src_here = sd == mine && fixture_->is_local_fabric_node_id(sender.device);
+    const bool dst_here = dd == mine && fixture_->is_local_fabric_node_id(pattern.destination->device.value());
+    if (sd != dd) {
+        return src_here || dst_here;
+    }
+    TT_FATAL(
+        src_here == dst_here,
+        "exp 24: host_rdma flow from {} to {} crosses meshes of one domain; this rank owns only one end",
+        sender.device,
+        pattern.destination->device.value());
+    return src_here;
 }
 
 // exp 14: Out flows get the peer's receiver and the cable they leave by (the sender chip's cable on the pattern's

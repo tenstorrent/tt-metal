@@ -368,6 +368,11 @@ private:
     std::map<uint32_t, tt::tt_fabric::fabric_tests::TestTrafficConfig::PeerReceiver> xd_peer_rx_;
     void split_by_domain(TestConfig& config);
     void exchange_peer_receivers(const TestConfig& config);
+    // exp 24: under the inter-domain session a domain may have several meshes, one rank each; a rank drives only the
+    // host_rdma flow ends on its own mesh (Out: the source; In: the destination; Local: both, or neither and skip).
+    bool keeps_host_rdma_flow(
+        const tt::tt_fabric::fabric_tests::SenderConfig& sender,
+        const tt::tt_fabric::fabric_tests::TrafficPatternConfig& pattern) const;
     void set_cross_domain_role(
         const tt::tt_fabric::fabric_tests::SenderConfig& sender,
         const tt::tt_fabric::fabric_tests::TrafficPatternConfig& pattern,

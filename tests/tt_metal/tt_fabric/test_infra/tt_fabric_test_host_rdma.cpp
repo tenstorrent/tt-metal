@@ -3,6 +3,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 #include "tt_fabric_test_host_rdma.hpp"
+#include "tt_fabric_test_inter_domain.hpp"
 
 #include <algorithm>
 #include <chrono>
@@ -86,8 +87,10 @@ std::optional<std::string> host_rdma_unsupported_reason(
     if (needs_service && !context.hal().has_programmable_core_type(tt_metal::HalProgrammableCoreType::DRAM)) {
         return "the host_rdma service runs on a DRAM programmable core, and they are off";
     }
-    // The host drives a flow by reading and writing both of its ends, and every host sees every flow.
-    if (needs_service && *tt_metal::distributed::multihost::DistributedContext::get_current_world()->size() > 1) {
+    // The host drives a flow by reading and writing both of its ends, and every host sees every flow. exp 24: under the
+    // inter-domain session each rank drives only the ends on its own mesh (TestContext::keeps_host_rdma_flow).
+    if (needs_service && !InterDomainSession::enabled() &&
+        *tt_metal::distributed::multihost::DistributedContext::get_current_world()->size() > 1) {
         return "host_rdma traffic is driven from one host, and this run has several";
     }
     return std::nullopt;
