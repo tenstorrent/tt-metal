@@ -110,6 +110,6 @@ queue; coordinator update 10:52 PST): LightX2V before, LightX2V after (order A),
   (tt-project/state/runs/7049/ponytail.json); `ttp checks --target origin/ltx-rt`: 4 checks passed.
 - 12:52 PST: the two box folders removed under each box lock; ledger entries #9988 and #9989 closed.
 - 12:53 PST: update on order o850 (message 5426) acked: outside this task, nothing changed for it.
-- 13:00 PST: `ttp push` landed b5fe2096ada7 on ltx-rt; `landed:` note filed; note to sulphur
+- 12:56 PST: `ttp push` landed b5fe2096ada7 on ltx-rt; `landed:` note filed; note to sulphur
   43faa053e7e851ff (950 characters); `SENT audio traces:` note filed; receipt on o818 recorded.
 - Nothing is left. No job of this task runs on any box.
