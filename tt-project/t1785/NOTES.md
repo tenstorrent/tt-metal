@@ -28,3 +28,18 @@ Obligation o856: `ttp obligation progress o856 "<evidence>"`, receipt once rows 
   CELLS-base.md; `ttp progress report result --key lx|hf`; `ttp obligation progress o856`; result.json.
 - Note for the rows: task 1761 used the man pictures, only task 1777 the hedgehog ones, so voice figures are not
   directly comparable with task 1761's rows.
+
+## 13:50 PST (run 7056, after the 6th compaction)
+- LightX2V + video clip reference: job lx-1 rc 0 at 13:44:49 PST (304 s on yyz2-d30u08). RUNS 3 of 3.
+  Cell vid-s42/43/44 device total 21.492 / 21.581 / 21.572 s (request 22.28-22.38 s with 0.8 s reference decode on the host),
+  sequence 104,053 rows (padded 104,448). Twin fl-s42/43/44 11.996 / 11.988 / 12.022 s, 77,558 rows (padded 77,824).
+  Split s42 cell: encoder 0.055, reference VAE encode 2.907, denoise 17.024, audio 0.056, VAE decode 1.39;
+  twin: 0.017 / 0.166 / 10.312 / 0.058 / 1.399. Rows: /home/smarton/fasth3/data/ref-cells-base/out/lx-vid-{ref,fl}/results.jsonl
+- HyperFlow job hf-1 sent about 13:45 PST by the chain (detached `chain1785`); result in $D/chain.log (D=/home/smarton/fasth3/data/ref-cells-base).
+- Read scripts written: read1785.py (clips, refvid, sheet; runs on the box's CPUs), boxread1785.sh (on the box),
+  spk1785.py (voice likeness + WER on yyz2-c31u02 in /mnt/raid/smarton/fasth3-t1785), post1785.sh <lx|hf> [read media voice pairs]
+  (from blx04; pairs through fasth3-cpu ffmpeg into /home/smarton/fasth3/private/fl2v-ref/cells-base/).
+- Next: `ttp detach post-lx --idle-ok "..." -- bash tt-project/t1785/post1785.sh lx`; read $D/read/pic-lx-vid-*.jsonl and
+  measures-lx-vid-*.jsonl against RULE.txt; note `ROWS ref cells base: lightx2v-video-ref: ...`; the same for hf once
+  chain.log has the hf line; table script -> /home/smarton/fasth3/private/fl2v-ref/CELLS-base.md; PATHS note; obligation o856.
+- A ledger entry is owed for /mnt/raid/smarton/fasth3-t1785 on yyz2-c31u02 once post1785.sh's voice step creates it.
