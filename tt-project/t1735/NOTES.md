@@ -248,7 +248,7 @@ Next step, exactly:
 - Overhead (vs same fl2v job): LightX2V repeated +0.4-0.5 s, new +2.9-3.3 s as served (encoder reloaded each new voice), +0.76 s with keep_audio_encoder kept (lx-w job 727); ErosMax new +1.0-1.2 s, repeated +0.4-0.5 s.
 - Next: verdict note, ROWS note, obligation progress/receipt o691, result.json with message and cells; score later served clips if paths arrive.
 
-## 01:40 PST 12-13 (run 6881): housekeeping wake, checks of the verdict
+## 01:15 PST 12-13 (run 6881): housekeeping wake, checks of the verdict
 
 - Wake reason: the coordinator's 01:25 PST update (after1735.sh modified in the root). It was already committed in
   f6fd4a8f75a6 at 01:06:55 PST; `git status` of tt-project/t1735 is clean. The two uncommitted t1736 files in the root
