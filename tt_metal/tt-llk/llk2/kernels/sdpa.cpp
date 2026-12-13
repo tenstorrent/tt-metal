@@ -538,9 +538,10 @@ void kernel_main()
     DataflowBuffer inv_buf(get_named_compile_time_arg_val("llk2_cb_inv"));
     bufs.inv                     = &inv_buf;
     const sdpa3::State halves[2] = {{&sum_A, &max_A, &out_im_A}, {&sum_B, &max_B, &out_im_B}};
-    auto chunk_at                = [&](const std::uint32_t j)
+    auto chunk_at                = [&](const std::uint32_t jj)
     {
-        const bool last = j + 1 == k_num_chunks;
+        const std::uint32_t j = jj % k_num_chunks; // LLK2_SDPA_XQ: jj counts on across the Q chunks
+        const bool last       = j + 1 == k_num_chunks;
         sdpa3::Chunk c {};
         c.active    = last ? last_active : Sk;
         c.first     = j == 0;
@@ -548,15 +549,20 @@ void kernel_main()
         c.normalize = last;
         c.keep_m    = !last;
         c.signal    = false;
-        c.rd        = halves[j % 2];
-        c.wr        = halves[(j + 1) % 2];
+        c.rd        = halves[jj % 2];
+        c.wr        = halves[(jj + 1) % 2];
         return c;
     };
+#if defined(LLK2_SDPA_XQ)
+    // One pipeline across the core's Q chunks: the last pass of a Q chunk computes the next one's first scores.
+    sdpa3::q_chunk(bufs, k_num_chunks, chunk_at, scaler, col_identity, q_count, true);
+#else
     for (std::uint32_t q = 0; q < q_count; ++q)
     {
         sdpa3::q_chunk(bufs, k_num_chunks, chunk_at, scaler, col_identity);
         llk::pop_front<sdpa3::q_spec>(q_in);
     }
+#endif
 }
 
 #endif // LLK2_DEST_FP32

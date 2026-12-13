@@ -435,16 +435,28 @@ inline void group_scores(const Buffers& b, const Qt& q, const Chunk& c, const st
     }
 }
 
-// One Q chunk of n_chunks K chunks; chunk_at(j) describes chunk j. Q at the front of b.q (kept); K^T and V of each
-// chunk at their fronts in turn (popped).
+// n_q Q chunks (one pipeline across them) of n_chunks K chunks each; chunk_at(j) describes the j-th K chunk met
+// (j counts on across the Q chunks). pops_q: Q popped once the last S of its Q chunk is issued (else the caller pops). Q at the front of b.q (kept); K^T and V
+// of each chunk at their fronts in turn (popped).
 template <class ChunkAt, class Sc, class Ci>
-inline void q_chunk(const Buffers& b, const std::uint32_t n_chunks, ChunkAt&& chunk_at, const Sc& scaler, const Ci& col_identity)
+inline void q_chunk(
+    const Buffers& b,
+    const std::uint32_t n_chunks,
+    ChunkAt&& chunk_at,
+    const Sc& scaler,
+    const Ci& col_identity,
+    const std::uint32_t n_q = 1,
+    const bool pops_q       = false)
 {
-    const auto q = llk::peek_front<q_spec>(*b.q);
-    Chunk cc     = chunk_at(0);
+    if (n_q == 0)
+    {
+        return;
+    }
+    const std::uint32_t q_units = n_chunks * G; // units of one Q chunk
+    Chunk cc                    = chunk_at(0);
     {
         SDPA3_ZONE("PRO");
-        group_scores(b, q, cc, 0);
+        group_scores(b, front_if<q_spec>(*b.q, true), cc, 0);
         group_max(b, cc, scaler);
         if (!cc.first)
         {
@@ -454,7 +466,7 @@ inline void q_chunk(const Buffers& b, const std::uint32_t n_chunks, ChunkAt&& ch
     bool out_pending = false; // norm_group: a group's out = U x (1 / rowsum) not issued yet
     State out_of {};
 
-    const std::uint32_t units = n_chunks * G;
+    const std::uint32_t units = n_q * q_units;
     Chunk nc                  = cc;
     std::uint32_t g           = 0;
     for (std::uint32_t u = 0; u < units; ++u)
@@ -477,6 +489,7 @@ inline void q_chunk(const Buffers& b, const std::uint32_t n_chunks, ChunkAt&& ch
             const auto s           = llk::wait_front<s_spec>(*b.s);
             const auto m           = llk::wait_front<stat_spec>(*b.m);
             const auto kt          = front_if<kt_spec>(*b.kt, has_next);
+            const auto q           = front_if<q_spec>(*b.q, has_next);
             auto p_slot            = llk::reserve_back<s_spec>(*b.p, !u_split);
             auto l_slot            = llk::reserve_back<stat_spec>(*cc.wr.sum);
             auto s_slot            = llk::reserve_back<s_spec>(*b.s, has_next);
@@ -515,6 +528,10 @@ inline void q_chunk(const Buffers& b, const std::uint32_t n_chunks, ChunkAt&& ch
             if (has_next && ng + 1 == G)
             {
                 llk::pop_front<kt_spec>(*b.kt); // every S of next's chunk is issued
+            }
+            if (pops_q && has_next && (u + 2) % q_units == 0)
+            {
+                llk::pop_front<q_spec>(*b.q); // every S of next's Q chunk is issued
             }
             llk::release(p_slot); // push P(cur)
             llk::release(m);      // pop m(cur)
