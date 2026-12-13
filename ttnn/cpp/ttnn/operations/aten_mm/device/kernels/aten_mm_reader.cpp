@@ -345,7 +345,10 @@ void kernel_main() {
     // K-streamed map's block rectangle (0: consecutive block ids): this core's blocks are block-rows of block_run blocks
     // from block_start, its block-rows num_blocks_n ids apart; blocks past the matrix (a ragged edge) are empty.
     constexpr uint32_t block_run = get_compile_time_arg_val(bias_args.next_compile_time_args_offset() + 15);
-    static_assert(block_run == 0 || b_stream_depth > 0, "aten_mm: block rectangles on the K-streamed map only");
+    // K-streamed map with its B ring on the writer (NoC1): this reader streams the A ring (and the bias) only.
+    constexpr bool kstream_b_on_writer = get_compile_time_arg_val(bias_args.next_compile_time_args_offset() + 16) != 0;
+    constexpr bool kstream = b_stream_depth > 0 || kstream_b_on_writer;
+    static_assert(block_run == 0 || kstream, "aten_mm: block rectangles on the K-streamed map only");
     static_assert(b_stride_banks == 0 || (pipe_depth > 0 && !transpose_b && tensor_n_tiles % b_stride_banks == 0),
                   "aten_mm: bank-strided B columns on the pipelined stream, B not transposed");
     static_assert(
@@ -383,7 +386,7 @@ void kernel_main() {
     using AStream [[maybe_unused]] = PanelSliceChannels<a_stream_ct_offset, a_stream_rt_offset, a_stream_depth>;
     // 1D A ring (stream_a_ring_1d): the block-row's A travels in K windows through a ring of a_stream_depth slots from
     // its injector (one read of A per block-row instead of one per core), B is this core's own pipelined stream.
-    constexpr bool a_ring_1d = a_stream_depth > 0 && b_stream_depth == 0 && b_mcast_slices == 0;
+    constexpr bool a_ring_1d = a_stream_depth > 0 && !kstream && b_mcast_slices == 0;
     static_assert(
         !a_ring_1d || (pipe_depth > 0 && a_stream_slice_rows == 0 && pipe_depth + a_stream_depth + 1 <= 15),
         "aten_mm: the 1D A ring runs on the pipelined window stream (transaction ids 1..15, the last the bias's)");
@@ -812,16 +815,18 @@ void kernel_main() {
     // c), only valid tiles are read; K padding is zeroed in a block's last window, which is read when it is sent (a
     // full barrier retires the K-pad NoC zeros). A block's bias row tiles are this core's own reads, issued with its
     // first window. Guarded divisors keep the other builds well-defined. ----
-    if constexpr (b_stream_depth > 0) {
+    if constexpr (kstream) {
         static_assert(
-            b_stream_depth == 0 || (a_stream_depth > 0 && a_stream_slice_rows == 0),
-            "aten_mm: K-streamed panels ring both operands");
+            !kstream || (a_stream_depth > 0 && a_stream_slice_rows == 0),
+            "aten_mm: K-streamed panels ring both operands");  // (evaluated in every build: kernel_main is no template)
         constexpr uint32_t a_depth = a_stream_depth != 0 ? a_stream_depth : 1;
         constexpr uint32_t b_depth = b_stream_depth != 0 ? b_stream_depth : 1;
         const uint32_t num_windows = num_blocks_this_core * num_k_chunks;  // the core's windows over its blocks
         const bool core_holds_k_pad = (k_pad_valid != 0) && (k_tile_end == tensor_k_tiles);
-        const bool a_inj = AStream::can_send(0);
-        const bool b_inj = BStream::can_send(0);
+        // Window g's injector: its ring slot's sender (the host spreads the slots' senders over the block-row /
+        // block-column, so a_depth / b_depth cores share each ring's DRAM reads and multicasts).
+        auto a_inj = [&](uint32_t g) { return AStream::can_send(g % a_depth); };
+        auto b_inj = [&](uint32_t g) { return BStream::can_send(g % b_depth); };
         const uint32_t a_window_bytes = a_window_tiles * a_tile_bytes;
         const uint32_t b_window_bytes = b_window_tiles * b_tile_bytes;
         const uint32_t a_ring = get_write_ptr(cb_a_in);  // nothing pushed yet: the rings' first slots
@@ -916,8 +921,13 @@ void kernel_main() {
         // Injector read-ahead: windows [issued, end) whose slots are free (blocking for the window to send next,
         // non-blocking beyond it); a K-padded window is read only when it is the next to send.
         uint32_t a_issued = 0, b_issued = 0, pushed = 0;
-        auto issue = [&](uint32_t& issued, uint32_t end, uint32_t cb, uint32_t window_tiles, auto read) {
+        // The windows [issued, end) this core injects (another member's are received in turn), into slots its compute
+        // has freed: blocking for the window to send next, non-blocking beyond it (its next window, a ring ahead).
+        auto issue = [&](uint32_t& issued, uint32_t end, uint32_t cb, uint32_t window_tiles, auto read, auto inj) {
             for (; issued < end && issued < num_windows; ++issued) {
+                if (!inj(issued)) {
+                    continue;
+                }
                 if (issued > pushed &&
                     (has_k_pad(issued) || !cb_pages_reservable_at_back(cb, (issued - pushed + 1) * window_tiles))) {
                     break;
@@ -964,8 +974,8 @@ void kernel_main() {
                     dataflow_kernel_lib::set_read_trid(noc, 0);
                 }
             }
-            if (a_inj) {
-                issue(a_issued, g + 1 + a_stream_ahead, cb_a_in, a_window_tiles, read_a);
+            if (a_inj(g)) {
+                issue(a_issued, g + a_depth + a_stream_ahead, cb_a_in, a_window_tiles, read_a, a_inj);
                 landed(g, a_trid0 + g % a_depth, a_l1, true);
 #ifndef ATEN_MM_ABLATE_A_MCAST
                 AStream::template send<dataflow_kernel_lib::SourceL1Guard::Guard>(
@@ -977,18 +987,20 @@ void kernel_main() {
                 AStream::receive(g % a_depth, noc);
 #endif
             }
-            if (b_inj) {
-                issue(b_issued, g + 1 + a_stream_ahead, cb_b_chunk, b_window_tiles, read_b);
-                landed(g, b_trid0 + g % b_depth, b_l1, false);
+            if constexpr (!kstream_b_on_writer) {
+                if (b_inj(g)) {
+                    issue(b_issued, g + b_depth + a_stream_ahead, cb_b_chunk, b_window_tiles, read_b, b_inj);
+                    landed(g, b_trid0 + g % b_depth, b_l1, false);
 #ifndef ATEN_MM_ABLATE_B_MCAST
-                BStream::template send<dataflow_kernel_lib::SourceL1Guard::Guard>(
-                    g % b_depth, noc, b_l1, b_window_bytes);
+                    BStream::template send<dataflow_kernel_lib::SourceL1Guard::Guard>(
+                        g % b_depth, noc, b_l1, b_window_bytes);
 #endif
-            } else {
-                cb_reserve_back(cb_b_chunk, b_window_tiles);
+                } else {
+                    cb_reserve_back(cb_b_chunk, b_window_tiles);
 #ifndef ATEN_MM_ABLATE_B_MCAST
-                BStream::receive(g % b_depth, noc);
+                    BStream::receive(g % b_depth, noc);
 #endif
+                }
             }
             if constexpr (has_bias) {
                 if (first_window) {
@@ -997,7 +1009,9 @@ void kernel_main() {
                 }
             }
             cb_push_back(cb_a_in, a_window_tiles);
-            cb_push_back(cb_b_chunk, b_window_tiles);
+            if constexpr (!kstream_b_on_writer) {
+                cb_push_back(cb_b_chunk, b_window_tiles);
+            }
             ++pushed;
         }
         noc_async_atomic_barrier();  // a receiver's readiness acks are NoC atomics
@@ -1320,8 +1334,7 @@ void kernel_main() {
         }
     }
 
-    for (uint32_t i = 0; i < (b_mcast_slices > 0 || b_stream_depth > 0 || pipe_depth > 0 ? 0 : num_blocks_this_core);
-         ++i) {
+    for (uint32_t i = 0; i < (b_mcast_slices > 0 || kstream || pipe_depth > 0 ? 0 : num_blocks_this_core); ++i) {
         const uint32_t block_id = block_start + i;
         const uint32_t n_block = block_id % num_blocks_n;
         const uint32_t m_block = (block_id / num_blocks_n) % num_blocks_m;

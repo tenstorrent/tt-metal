@@ -32,7 +32,7 @@ enum : uint32_t { READER, WRITER, COMPUTE, COUNT };
 
 // Named-CT-arg prefixes of the multicast channels (channel s > 0: "<prefix>_s<s>").
 constexpr const char* A_MCAST_PREFIX = "a_mcast";    // writer
-constexpr const char* B_MCAST_PREFIX = "b_mcast";    // reader
+constexpr const char* B_MCAST_PREFIX = "b_mcast";    // reader (resident panel) or writer (the K-streamed ring)
 constexpr const char* A_STREAM_PREFIX = "a_stream";  // reader
 
 // ---- Reader (NCRISC) ----
@@ -81,11 +81,12 @@ enum : uint32_t {
     A_STREAM_SLICE_ROWS,
     A_STREAM_AHEAD,
     B_STREAM_DEPTH,
-    A_TRIM_ROWS,        // 1..31: every A tile holds only rows [0, A_TRIM_ROWS) (M <= 32 per image); 0: whole tiles
-    A_TRIM_ZERO_TILES,  // cb_a_in's pages, zeroed once at the start when A is trimmed
-    PIPE_DEPTH,         // pipelined 1D window stream: windows on the wire ahead (rings of PIPE_DEPTH + 1); 0: off
-    B_STRIDE_BANKS,     // bank-strided B columns (Plan::b_stride_banks): the DRAM bank count; 0: contiguous n-blocks
-    BLOCK_RUN,  // K-streamed map's block rectangle: blocks per block-row of a core (its rows num_blocks_n apart); 0: ids
+    A_TRIM_ROWS,          // 1..31: every A tile holds only rows [0, A_TRIM_ROWS) (M <= 32 per image); 0: whole tiles
+    A_TRIM_ZERO_TILES,    // cb_a_in's pages, zeroed once at the start when A is trimmed
+    PIPE_DEPTH,           // pipelined 1D window stream: windows on the wire ahead (rings of PIPE_DEPTH + 1); 0: off
+    B_STRIDE_BANKS,       // bank-strided B columns (Plan::b_stride_banks): the DRAM bank count; 0: contiguous n-blocks
+    BLOCK_RUN,            // K-streamed map's block rectangle: a core's blocks per block-row (num_blocks_n apart)
+    KSTREAM_B_ON_WRITER,  // K-streamed map with its B ring on the writer (NoC1): this reader streams A only
     COUNT
 };
 }  // namespace reader_tail_ct
@@ -159,11 +160,14 @@ enum : uint32_t {
     EARLY_DRAIN,
     OUT_STRIDE_BANKS,  // bank-strided B columns: block column c is output column r + S * (q0 + c) (S this; 0: n0 + c)
     BLOCK_RUN,         // as the reader's
-    COUNT
+    B_STREAM_DEPTH,    // K-streamed map: the B ring's slots, run by this kernel on NoC1 (0: no B ring here)
+    CB_B_CHUNK,
+    TRANSPOSE_B,
+    COUNT  // TensorAccessorArgs(b) follows
 };
 }  // namespace writer_tail_ct
 namespace writer_common {
-enum : uint32_t { OUT_ADDR, A_ADDR, COUNT };
+enum : uint32_t { OUT_ADDR, A_ADDR, B_ADDR, COUNT };
 }  // namespace writer_common
 namespace writer_rt {  // per core
 enum : uint32_t {

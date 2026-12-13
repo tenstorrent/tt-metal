@@ -113,6 +113,46 @@ FORCE_INLINE void write_tile_rows(
     }
 }
 
+// The K-streamed map's B window on this RISC's NoC (the writer's NoC1): K tiles [k0, k0 + k_width) of the block's
+// columns [n0, n0 + valid_cols) into slot (k, c) at k * bn + c, the K-padded last tile through its plan; column by
+// column with B stored transposed (consecutive pages), else K row by K row.
+template <uint32_t tensor_k_tiles, uint32_t tensor_n_tiles, uint32_t bn, bool transpose_b, typename Accessor>
+FORCE_INLINE void writer_load_b_window(
+    const Accessor& b_acc,
+    uint32_t l1_base,
+    uint32_t tile_bytes,
+    uint32_t n0,
+    uint32_t valid_cols,
+    uint32_t k0,
+    uint32_t k_width,
+    bool has_k_pad,
+    const KPadTilePlan& k_pad_plan,
+    const Noc& noc,
+    const CircularBuffer& cb) {
+    auto read_tile = [&](uint32_t k, uint32_t c) {
+        const uint32_t page = transpose_b ? (n0 + c) * tensor_k_tiles + (k0 + k) : (k0 + k) * tensor_n_tiles + (n0 + c);
+        const uint32_t l1 = l1_base + (k * bn + c) * tile_bytes;
+        if (has_k_pad && k == k_width - 1) {
+            read_k_padded_tile(b_acc, page, l1, k_pad_plan, noc, cb);
+            return;
+        }
+        noc_async_read_page(page, b_acc, l1);
+    };
+    if constexpr (transpose_b) {
+        for (uint32_t c = 0; c < valid_cols; ++c) {
+            for (uint32_t k = 0; k < k_width; ++k) {
+                read_tile(k, c);
+            }
+        }
+    } else {
+        for (uint32_t k = 0; k < k_width; ++k) {
+            for (uint32_t c = 0; c < valid_cols; ++c) {
+                read_tile(k, c);
+            }
+        }
+    }
+}
+
 // B NoC balance: see the header comment.
 FORCE_INLINE void resync_noc_reads_after_reader() {
     noc_reads_num_issued[noc_index] = NOC_STATUS_READ_REG(noc_index, NIU_MST_RD_RESP_RECEIVED);
@@ -181,6 +221,20 @@ void kernel_main() {
     constexpr uint32_t out_stride_banks = get_compile_time_arg_val(a_args.next_compile_time_args_offset() + 7);
     // K-streamed map's block rectangle (the reader's block_run): blocks past the matrix are empty (nothing stored).
     constexpr uint32_t block_run = get_compile_time_arg_val(a_args.next_compile_time_args_offset() + 8);
+    // K-streamed map's B ring (Refinement 10; 0: none here): this kernel reserves and pushes cb_b_chunk's windows,
+    // the slot's injector reading its window on NoC1 and multicasting it down the block-column, the others acking and
+    // receiving it, so the B ring runs on its own RISC and NoC next to the reader's A ring.
+    constexpr uint32_t b_stream_depth = get_compile_time_arg_val(a_args.next_compile_time_args_offset() + 9);
+    constexpr uint32_t cb_b_chunk = get_compile_time_arg_val(a_args.next_compile_time_args_offset() + 10);
+    constexpr bool transpose_b = get_compile_time_arg_val(a_args.next_compile_time_args_offset() + 11) != 0;
+    constexpr auto b_args =
+        TensorAccessorArgs<a_args.next_compile_time_args_offset() + aten_mm_args::writer_tail_ct::COUNT>();
+    constexpr uint32_t b_mcast_ct_offset = get_named_compile_time_arg_val("b_mcast_ct_offset");
+    constexpr uint32_t b_mcast_rt_offset = get_named_compile_time_arg_val("b_mcast_rt_offset");
+    static_assert(
+        dataflow_kernel_lib::McastArgs<b_mcast_ct_offset, b_mcast_rt_offset>().active == (b_stream_depth > 0),
+        "aten_mm: one B ring channel per slot on the writer");
+    using BStream [[maybe_unused]] = PanelSliceChannels<b_mcast_ct_offset, b_mcast_rt_offset, b_stream_depth>;
     // A multicast channels along block-rows: the first one (slice 0) attached by the host (ttnn.Mcast), the others
     // right after it, or absent (ABSENT tag -> !active, a_mcast_slices = 0).
     constexpr uint32_t a_mcast_ct_offset = get_named_compile_time_arg_val("a_mcast_ct_offset");
@@ -482,8 +536,94 @@ void kernel_main() {
         }
     }
 
+    // ---- K-streamed B ring (b_stream_depth > 0): window g of the core's blocks (block g / W, window g % W) in ring
+    // slot g % depth of cb_b_chunk; the slot's injector reads it on NoC1 (a full read barrier: NoC1 reads are this
+    // RISC's alone on the 2D maps), fixes its K padding and multicasts it once every receiver acked a free slot (the
+    // send returns once its source was read out: the slot is rewritten depth windows later); a receiver reserves its
+    // slot (compute freed it), acks and waits for the data. Finished output rows are stored between windows
+    // (non-blocking), the rest after the last window. ----
+    if constexpr (b_stream_depth > 0) {
+        constexpr uint32_t bd = b_stream_depth != 0 ? b_stream_depth : 1;  // guarded divisor
+        constexpr uint32_t b_window_tiles = k_chunk_tiles * bn;
+        const uint32_t b_tile_bytes = get_tile_size(cb_b_chunk);
+        const uint32_t b_window_bytes = b_window_tiles * b_tile_bytes;
+        const uint32_t b_ring = get_write_ptr(cb_b_chunk);  // nothing reserved yet: the ring's first slot
+        const auto b_acc =
+            TensorAccessor(b_args, get_common_arg_val<uint32_t>(aten_mm_args::writer_common::B_ADDR), b_tile_bytes);
+        const Noc noc;
+        const CircularBuffer b_cb(cb_b_chunk);
+        const bool core_holds_k_pad = (k_pad_valid != 0) && (k_tile_end == tensor_k_tiles);
+        KPadTilePlan b_k_pad_plan{};
+        if constexpr (k_pad_valid != 0) {
+            b_k_pad_plan = make_k_pad_plan(b_tile_bytes, k_pad_valid, /*k_along_rows=*/!transpose_b);
+        }
+        const uint32_t num_windows = num_blocks_this_core * num_k_chunks;
+        uint32_t store_i = 0, store_r = 0;
+        OutBlock store_blk = out_block(block_coord(0));
+        auto drain = [&](bool blocking) {
+            while (store_i < num_blocks_this_core) {
+                if (!blocking && !cb_pages_available_at_front(cb_out_block, bn)) {
+                    return;
+                }
+                store_row(store_blk, store_r);
+                if (++store_r == bm) {
+                    store_r = 0;
+                    if (++store_i < num_blocks_this_core) {
+                        store_blk = out_block(block_coord(store_i));
+                    }
+                }
+            }
+        };
+        MaybeDeviceZoneScope("writer_b_ring");  // injector: reads + acks + sends; receivers: slots + data; stores
+        for (uint32_t g = 0; g < num_windows; ++g) {
+            const uint32_t w = g % num_k_chunks;
+            const uint32_t slot_l1 = b_ring + (g % bd) * b_window_bytes;
+            cb_reserve_back(cb_b_chunk, b_window_tiles);
+            if (BStream::can_send(g % bd)) {
+                const BlockCoord bc = block_coord(g / num_k_chunks);
+                const uint32_t n0 = bc.nb * bn;
+                const uint32_t valid_cols =
+                    n0 >= tensor_n_tiles ? 0u : ((tensor_n_tiles - n0) < bn ? (tensor_n_tiles - n0) : bn);
+                const uint32_t k_width = w == num_k_chunks - 1 ? last_k_chunk_tiles : k_chunk_tiles;
+                const bool k_pad = core_holds_k_pad && w == num_k_chunks - 1;
+#ifndef ATEN_MM_ABLATE_B_READ
+                writer_load_b_window<tensor_k_tiles, tensor_n_tiles, bn, transpose_b>(
+                    b_acc,
+                    slot_l1,
+                    b_tile_bytes,
+                    n0,
+                    valid_cols,
+                    k_tile_begin + w * k_chunk_tiles,
+                    k_width,
+                    k_pad,
+                    b_k_pad_plan,
+                    noc,
+                    b_cb);
+#endif
+                noc_async_read_barrier();
+                if constexpr (k_pad_valid != 0) {
+                    if (k_pad && b_k_pad_plan.cpu_col_byte != 0) {  // partial K columns (B stored transposed)
+                        for (uint32_t c = 0; c < valid_cols; ++c) {
+                            zero_k_pad_partial_cols(slot_l1 + ((k_width - 1) * bn + c) * b_tile_bytes, b_k_pad_plan);
+                        }
+                    }
+                }
+#ifndef ATEN_MM_ABLATE_B_MCAST
+                BStream::template send<dataflow_kernel_lib::SourceL1Guard::Guard>(g % bd, noc, slot_l1, b_window_bytes);
+#endif
+            } else {
+#ifndef ATEN_MM_ABLATE_B_MCAST
+                BStream::receive(g % bd, noc);
+#endif
+            }
+            cb_push_back(cb_b_chunk, b_window_tiles);
+            drain(false);
+        }
+        drain(true);
+    }
+
     // ---- store_block ----
-    for (uint32_t i = first_stored; i < num_blocks_this_core; ++i) {
+    for (uint32_t i = first_stored; i < (b_stream_depth > 0 ? 0u : num_blocks_this_core); ++i) {
         const BlockCoord bc = block_coord(i);
         const uint32_t m0 = bc.mb * bm;
         const uint32_t n0 = bc.nb * bn;

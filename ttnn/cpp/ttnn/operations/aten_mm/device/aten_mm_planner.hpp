@@ -122,6 +122,10 @@ struct Plan {
     // n-blocks [x * n_subblocks, ..) of its block-row y / block-column x, in block-row order); the used grid is core_rows
     // x core_cols block-rows / block-columns, and a ragged edge's trailing blocks are empty (nothing read or stored).
     uint32_t m_subblocks = 1;
+    // K-streamed map: its B ring runs on the writer (NoC1: reads, multicast, receives) next to the reader's A ring
+    // (block-float B: its small pages read well on NoC1; bfloat16 B keeps the reader's NoC0, whose DRAM reads are
+    // faster).
+    bool kstream_b_on_writer = false;
     uint32_t core_cols = 0;  // ceil(num_blocks_n / n_subblocks)
     uint32_t core_rows = 0;  // ceil(num_blocks_m / m_subblocks)
     // K windows (the largest K slice)
