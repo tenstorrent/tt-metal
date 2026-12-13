@@ -142,3 +142,12 @@ chain1745.log (if the chain still runs then: hand off `waiting` on chain1745.rc 
 - 3 of 60 equal-encode clips done at 02:03 PST. Estimate: Flash 18 end ~03:25 PST, all ~06:30-07:00 PST. 04:00 PST equal-encode line at risk for non-Flash rows (noted via ttp note + o705 progress).
 - chain1745 still runs (lines-del 4 of 6 done 01:52 PST, then 6 camera reads); eqcons1745 runs.
 - Next (02:35 PST): if chain1745 ended (CHAIN-END in state/runs/6850/chain1745.log): finish1745.sh, eq1745.py on eq/m, table with equal-encode columns as follows/in, ROWS notes, DONE when delivered columns and the Flash equal-encode rows are in.
+
+## State 02:40 PST 12-13 (run 6905, after order 5201: encodes moved to yyz2-d35u02)
+- Lane job `eqlane1745` on yyz2-d35u02 (folder /mnt/raid/smarton/fasth3-d35u02/t1745eq, ledger entry 9888): started 02:33:20 PST, EQLANE-END 02:34:36 PST, 60 encodes, 0 FAILED, 249 figure files. Copied back to /home/smarton/fasth3/data/console-lines/eq35/ (out/, m/, LIST.tsv), sha256 checked.
+- Cross-check: the 6 clips both hosts encoded (em-ex4s-10-f6-eu-s42/43/44, fl1736-sol6-...-e-s42/43, fl1736-stock-...-e-s42) are the same files by sha256; their 16 figure files are the same (11 byte for byte, 5 pulse.jsonl differ only in the clip path). Goes in the table's notes.
+- eq1745.py now reads eq35/m by default (EQM overrides). finish1745.sh ran 02:37 PST: table, state line, section in private/best-timings/TABLE.md (28 section lines, 14 rows).
+- Readings at 02:37 PST: 0 of 14 rows level or better on every line; rows 4 (C open) and 7 (E open) on the lines that read. Console misses line A.
+- Flash arms, equal encode vs Console delivered (mean of 3 seeds): sol6 first+last text 0.198 vs 0.235 level, leaves 0.234 vs 0.222 worse, pulse still 0.030 vs 0.008 worse; sol5d1 first+last text 0.192 better, leaves 0.235 worse, pulse 0.055 worse; sol5d1 text flick still 6.185 vs 7.926 better, pulse whole 0.302 vs 0.261 level; sol6 text flick 5.748 better, pulse 0.483 worse.
+- chain1745 ended (CHAIN-END 02:31:05 PST). Project-host streams eqstreamA/B (pids 1649265, 1649730) end by themselves; check gone before hand-off.
+- Next: Flash ROWS note (due 03:10 PST); add cross-check + line of order 5205 (source: task 1736, from data/flash-sol/post/LINE-seconds.md) to under1745.md, rerun finish1745.sh; ROWS console lines note; touch data/console-lines/DONE; o705 receipt; remove lane folder (find -xdev check) and close ledger 9888; tp-commit; result.json.

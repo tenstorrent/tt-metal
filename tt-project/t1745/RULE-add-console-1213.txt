@@ -103,7 +103,7 @@ rows' still-area flicker) and pulse (the still area's pulse) are compared with C
 - If the re-encodes cannot be read by 03:00 PST, the table goes out as delivered with the eq-enc columns marked
   "follows" and they are added when done.
 
-Added 02:36 PST 12-13 (message id 5201), written before any figure from the other host was read:
+Added 02:34 PST 12-13 (message id 5201), written before any figure from the other host was read:
 - The equal encodes of all 60 clips, also the 6 the project host already did, are made on yyz2-d35u02 (lane box, CPU
   only), in our own folder /mnt/raid/smarton/fasth3-d35u02/t1745eq, with the ffmpeg task 1736 has there. Why the host
   changed: on the project host an encode took 5 to 10 minutes and a measure 4 to 6 (load 40, one process at a time);

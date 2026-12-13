@@ -7,7 +7,7 @@ one-encode reading (ours "1x crf17" against Console "1x crf17"). Figures and scr
   kind e (first+last): flicker = method.py static_text, static_leaves; pulse = pulse1432.py read, still amp.
   kind t / emt (text): flicker = flicker1634c.py arm.on_own_mask (still area); pulse = pulse1634c.py whole.amp.
 Tolerance and better / level / worse: table1745.read (Console's own spread over its seeds between a step and a cap).
-Reads only records of eq1745's measures (data/console-lines/eq/m, measures/). Python -I. No clip is read here."""
+Reads only records of eq1745's measures (data/console-lines/eq35/m from the lane, or EQM=.../eq/m for the project-host set; measures/). Python -I. No clip is read here."""
 import glob, importlib.util, json, os, re, statistics, sys
 
 H = os.path.dirname(os.path.abspath(__file__))
@@ -15,7 +15,9 @@ spec = importlib.util.spec_from_file_location("table1745", os.path.join(H, "tabl
 T45 = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(T45)
 D = "/home/smarton/fasth3/data/console-lines"
-EM, M = f"{D}/eq/m", f"{D}/measures"
+# figures of our clips: the ones taken on yyz2-d35u02 (eq35/m, message id 5201); EQM=<folder> reads another set
+# (eq/m: the 6 clips the project host encoded and measured, the cross-check)
+EM, M = os.environ.get("EQM", f"{D}/eq35/m"), f"{D}/measures"
 SEEDS = T45.SEEDS
 T45.SPEC.update({"flick text": ("lower", 0.01, 0.05), "flick leaves": ("lower", 0.01, 0.05), "flick still": ("lower", 0.25, 1.0),
                  "pulse still": ("lower", 0.005, 0.02), "pulse whole": ("lower", 0.05, 0.2)})
@@ -198,7 +200,7 @@ def block(out):
     rate = lambda k: " / ".join(f"{int(br[k][str(s)])/1000:.0f}" for s in SEEDS if br[k].get(str(s)))
     L = ["**Flicker and pulse at equal encode (order 5185).** Console delivers a coarser encode than ours. For the flicker and pulse lines only, "
          "each of our clips (the row's own) was re-encoded video only to the ffprobe video bit rate of Console's clip of the same job kind and seed "
-         "(x264 veryfast, two-pass average bit rate, yuv420p): this is the column `ours eq-enc`. `Console delivered` is Console's file as it came. "
+         "(x264 veryfast, two-pass average bit rate, yuv420p; all 60 clips encoded and measured on yyz2-d35u02 with the same ffmpeg 4.4.2 and x264 core 163 files by sha256 as the project host, order 5201): this is the column `ours eq-enc`. `Console delivered` is Console's file as it came. "
          "The reading better / level / worse for these two lines uses these two columns (tolerance: Console's own spread over its three seeds, "
          "as everywhere in this table); the reading with both sides encoded once at crf 17 (`1x crf17`, the encode of every other column) is beside it. "
          f"Console video bit rates, seeds 44 / 42 / 43, kbit/s: start picture {rate('a')}; first+last {rate('e')}; text (hedgehog ex4) {rate('emt')}; text (`mo`) {rate('t')}. "
