@@ -89,7 +89,7 @@ void kernel_main() {
         const uint32_t window = block % resident_blocks;
         const uint32_t landing = landing_base + window * max_steps * max_share_tiles * tile_bytes;
         const uint32_t step_words =
-            words_base + window * STEP_WORD_BYTES * (3 * max_steps + 1 + max_steps * engine_columns);
+            words_base + window * moe_tail_transport::step_words_bytes(max_steps, engine_columns);
         // (block 0: this chip's engine words zeroed; block l: everyone here done with block b - 1 - my ready goes out
         // only then: the previous chip's block b increments and shares land in them)
         if (!pipeline_blocks || block == 0) {

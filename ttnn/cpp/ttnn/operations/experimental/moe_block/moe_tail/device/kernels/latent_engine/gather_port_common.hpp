@@ -44,7 +44,7 @@ constexpr uint32_t tile_bytes = moe_block_tiles::kBf16TileBytes;
 // the engine's step words (this call's, CB_STEP_WORDS after the landing CB: one address on every engine and port
 // core; a step's landed word at 16 B x step) and the zero gate's go a port kernel waits for before it reads or writes
 // any of them (engine_common.hpp); BLOCK_GATE_COUNT_SEM: the engine lead's gate count a port reader counts in on
-constexpr uint32_t CB_STEP_WORDS = 16, STEP_WORD_BYTES = 16;
+constexpr uint32_t CB_STEP_WORDS = 16, STEP_WORD_BYTES = moe_tail_transport::kStepWordBytes;
 constexpr uint32_t PORT_READER_GO_SEM = 0, PORT_WRITER_GO_SEM = 1, BLOCK_GATE_COUNT_SEM = 4;
 // (the go: the engine's lead increments it once a gate - a row block's (engine_common.hpp); re-armed here)
 FORCE_INLINE void wait_zero_gate(uint32_t semaphore_id) {
@@ -59,8 +59,8 @@ FORCE_INLINE void wait_zero_gate(uint32_t semaphore_id) {
 // landing buffer has room for another four groups. The actual landing
 // writes target engine workers, never the port's own landing buffer.
 constexpr bool short_groups =
-    transport_mask == 0b10111011110 && reserved_group_packets == 4 && num_pairs == 5 && engine_columns == 11 &&
-    row_blocks == resident_blocks &&
+    transport_mask == moe_tail_transport::kRectangular && reserved_group_packets == 4 && num_pairs == 5 &&
+    engine_columns == 11 && row_blocks == resident_blocks &&
     ((max_steps == 4 && row_tiles_per_chunk == 5) || (max_steps == 8 && row_tiles_per_chunk == 10));
 constexpr uint32_t landing_pages = resident_blocks * max_steps * max_share_tiles;
 constexpr bool alternate_staging = short_groups && resident_blocks * max_steps >= 8 && max_share_tiles == 7;
@@ -73,7 +73,7 @@ constexpr bool pipeline_panels = finish_workers && transport_mask != 0 && row_ti
 
 // Each folded relay takes two owners from each panel. Never split a
 // notification group between links. Each boundary starts an active pair.
-constexpr bool split_relay = pipeline_panels && transport_mask == 0b11001111011 && engine_columns == 11 &&
+constexpr bool split_relay = pipeline_panels && transport_mask == moe_tail_transport::kFolded && engine_columns == 11 &&
                              landed_group_columns == 2 && pipeline_blocks;
 
 // Only the two-window schedule releases its first full group immediately.
