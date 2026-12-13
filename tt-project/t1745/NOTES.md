@@ -189,3 +189,17 @@ Next, in order:
    finish1745.sh's block file; under1745.md gets the line E rule; run finish1745.sh; check TABLE.md.
 4. Note `ROWS console lines:`; `touch /home/smarton/fasth3/data/console-lines/DONE`; receipts o705, o712 (my part: point 1).
 5. Lane folder on yyz2-d35u02 removed after its check; `ttp machines change close 9888`; tp-commit --check; result.json.
+
+## State 03:01 PST 12-13 (run 6905, after the 7th compaction)
+- Done: line E read with one eye on both sides. The picture's own lettering counts on neither side (start-picture, first+last);
+  the invented shop-sign lettering of the text clips is garbled on both sides and counts on neither (lineE1745.json,
+  lineE-flash1745.json, under1745.md, flashnotes1745.md). Rows 10 and 14 read level on E (were better).
+- finish1745.sh re-run at 02:59 PST: 0 of 14 rows level or better on every line; rows 4 (C open) and 7 (E open) on the
+  lines that read. Flash arms: none passes on either job kind (text: C worse 1.15, stock twin 1.03 level; first+last:
+  leaves flicker, still pulse, B1, B3 worse).
+- Jobs flarm1745, fdbg1745, fdbgs1745 all ended rc 0.
+- Next, in order: (1) `ttp note "ROWS console lines, Flash first dense: ..."` (due 03:10 PST), progress on o705 and o712;
+  (2) `ttp note "ROWS console lines: ..."`, `touch /home/smarton/fasth3/data/console-lines/DONE`, receipts o705 and o712
+  (o712: point 1 wording only; point 2 is task 1753's); (3) lane folder check and removal on yyz2-d35u02,
+  `ttp machines change close 9888`; (4) tp-commit, `tp-commit --check`; (5) result.json (status done, message for chat
+  c3897f6, no_push).
