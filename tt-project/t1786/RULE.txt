@@ -1,0 +1,53 @@
+RULE of task 1786 (ErosMax cells: first + last pictures with a reference), written 13:38 PST 2026-12-13,
+before any clip of this task is rendered or read. Order: message id 5433 (rule first: message id 1701).
+The rule is not rewritten after the clips. A first-pass miss is reported as it is, never dropped.
+
+Set-up (facts, no pass lines)
+- Tree: ltx-rt tip b5fe2096ada7 (its Python tree; the build under it is named in the rows). ErosMax as served for
+  these job kinds: the low-step file v1t, one pass, 6 forwards. 10 s (243 frames), 1344x768, seeds 42, 43, 44.
+- Cell erosmax-pictures: references in the order sheet, start picture (anchor first), last picture (anchor last);
+  the serving project's ex4 case (pictures and prompt of /home/smarton/fasth3/data/t1543/lxr-rfl, read only).
+  Its twin: image= start picture, last_image= last picture, with the prompt's 'Generated video:' part (a plain
+  first + last job has no sheet to describe).
+- Cell erosmax-video-ref: references in the order video clip, start picture, last picture; the same two pictures;
+  a prompt of FastH3's own that names no coat colour for the reference's subject. Its twin: the same text less the
+  reference tags.
+- Twin: same seed, same pictures, plain first + last (task t2va). Same seed is not the same noise: the tree draws
+  the noise of each visual reference before the clip's noise (pipeline_minimax_h3.py:3149-3162), and this task
+  changes no tree code. The rows say so.
+- Reads: on the raw frames the pipeline returns (stored Y, yuv420), cell and twin the same way. Pairs for viewing
+  are encoded once, all the same way.
+
+Lines, per cell
+L1 runs: each of the 3 seeds returns 243 frames with no error. A raise: the row is the error with file:line.
+L2 reference used, not left out: the call's log shows the reference in the sequence (condition rows above the
+   2016 of two anchored pictures: 3024 with the sheet, 2016 + the clip's rows with a video; packed length and
+   rung above the anchors-only case), and the clip is not the twin's.
+L3 reference held, per seed:
+   - erosmax-pictures: the measure of task 1115 on stills: a grid per clip (start picture, frames 0, 8, 25 %,
+     50 %, 75 %, last, last picture) read by look beside the sheet: the hedgehog and the rabbit are the sheet's
+     characters (shape, coat, eyes) and the props seen are the sheet's; and its two number halves: frame 0
+     against the start picture NCC > 0.90, last frame against the last picture NCC > 0.90. Held = look yes and
+     both numbers pass. The twin's grid is read beside it; where the start and last pictures alone already fix
+     the characters, the row says the sheet's share cannot be told apart.
+   - erosmax-video-ref: the code conditions the clip on the reference clip's VAE rows in the sequence and on its
+     vision tokens in the text stream (packing_ref2va.py:545-567, pipeline_minimax_h3.py:3149-3168): look and
+     content, no motion input. So the measure is the look of the reference's subject: on a grid of frames at
+     25 %, 50 %, 75 % (and the frame where the subject is largest), beside three frames of the reference and the
+     twin's same frames, the subject of the reference clip is on screen with the reference's coat. Held = seen
+     so in at least 2 of those frames. If the twin's subject (from the words alone) has the same coat at that
+     seed, the seed reads 'not told apart', not held.
+L4 brightness on raw clips: R3(n) = mean stored Y of frame n less the mean of frames 0 and 242, n = 8, 24, 120.
+   Pass: |R3(n)| <= 6.0 at each n, and R3(n) of the cell not under its twin's (same seed) by more than the
+   twins' seed spread at n (max less min over seeds 42-44). Reported beside it, no pass line of their own: luma
+   against the start picture at frames 0, 8, 24, 120 (full-range luma, 16 px border left out), cell beside twin;
+   last frame against the last picture (luma difference, and the NCC of L3).
+L5 flicker and detail, per seed, against the twin of the same seed with the twins' seed spread as slack:
+   still-area flicker (h3_clip_measures.still_flicker of the tip) cell <= twin + spread; first-frames detail
+   (h3_clip_measures.picture_offsets 'detail', share of the start picture's, frames 0, 4, 8, 24) cell >= twin -
+   spread at each frame.
+L6 seconds: wall seconds of the pipeline call on steady clips (each process's first clip is not timed), cell
+   beside twin, with the 1-minute host load. Read only: no pass line, no tuning, no A/B.
+Verdict of a cell: 'runs' = L1 and L2. 'right' = held on at least 2 of 3 seeds, L4 on all 3 seeds, L5 on at
+least 2 of 3 seeds. Anything else: the missed line is named with its figures. What could not be read is
+reported as not read.
