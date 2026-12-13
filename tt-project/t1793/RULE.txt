@@ -14,7 +14,7 @@ Built as the serving project's h3.py (checkout a1baa0f1a) runs Flash:
 Both: MINIMAX_H3_DYNAMIC_LENGTH=0, serving's rung rule (a rung every 2048 rows), no warm-up call (the first clip of a
 process, seed 41, is not kept).
 
-Cell V, Flash + voice + start + last: task 1783's man scene (man-first.png, man-last.png, its prompt ), the man's
+Cell V, Flash + voice + start + last: task 1783's man scene (man-first.png, man-last.png, its prompt, key man of cases.json), the man's
 voice as the reference (voiceA-ref-l18.wav: -18.0 LUFS, peaks limited to -6 dBFS). References = [start picture (anchor
 first), last picture (anchor last), the voice]. The twin has the two pictures and the same prompt, no voice.
 Cell P, Flash + reference pictures + start + last: task 1789's case as it is (hedgehog start + last pictures, the sheet
