@@ -1,0 +1,9 @@
+PATHS split + voice: all on g15blx04; D = /home/smarton/fasth3/data/split-voice, P = /home/smarton/fasth3/private/split-voice.
+Pairs (hedgehog scene, seeds 42-44): B left, A right: P/pair-em-sv1783-s{42,43,44}.mp4; one pass C left, A right: P/pair-em-svc1783-s{42,43,44}.mp4; B left, card 2 + 2 (D1) right: P/pair-em-svd1783-s{42,43,44}.mp4.
+Rule file (written before any clip): D/RULE-1783.txt.
+Clips, each with its wav beside it (<clip>.mp4, <clip>.wav, <clip>.json), seeds s42, s43, s44:
+- job 1, hedgehog, served file, D/out/sv1/: B em-ex4fl-10-f2r2-2p-s*; A em-ex4fl-10-f2r2-2p-va-s*; C em-ex4fl-10-f4-eu-va-s*; A with the woman's voice em-ex4fl-10-f2r2-2p-vb-s42.
+- job 2, hedgehog, card file, D/out/sv2/: D0 ec-ex4fl-10-f6-eu-va-s*; D1 ec-ex4fl-10-f2r2-2p-va-s*; D2 ec-ex4fl-10-f3r2-2p-va-s*; D3 ec-ex4fl-10-f4r2-2p-va-s*.
+- job 3, man scene, D/out/sv3/: A em-manfl-10-f2r2-2p-va-s*; C em-manfl-10-f4-eu-va-s*; D1 ec-manfl-10-f2r2-2p-va-s*; D0 ec-manfl-10-f6-eu-va-s*.
+- job 4, man scene, card file, D/out/sv4/: D2 ec-manfl-10-f3r2-2p-va-s*; D3 ec-manfl-10-f4r2-2p-va-s*.
+Tables: seconds and stage split D/rows/SECONDS.md; sound D/rows/SOUND.md; likeness of the man scene D/rows/LIKENESS-sv3.md (job 4: D/rows/LIKENESS-sv4.md); likeness rows D/snd/t1783-sv{1,2,3,4}/measures.jsonl; picture lines D/measures/em-sv1783/TABLE.md (A against B), D/measures/em-svc1783/TABLE.md (A against one pass C), D/measures/em-svd1783/TABLE.md (D1 against B); spectrograms D/snd/spec-sv{1,2}-s{42,43,44}.png; CPU VBench D/measures/cpu/CPU.md (running).

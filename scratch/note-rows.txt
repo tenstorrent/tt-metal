@@ -1,0 +1,11 @@
+ROWS split + voice: misses: line 1 voice (the split's own, not only the file's) and line 2 seconds by 0.04 s; holds: line 3 picture, line 5 sound; line 4 VBench: device read at most 0.0010 under plain 2 + 2's range, CPU read still running. After the change (commits af29dda7adec and 264031bf5552 on the branch of task #1783, not pushed) 2 small + 2 full runs on a first + last + voice job.
+Seconds (10 s, 1344x768, seeds 44 / 42 / 43, yyz2-d30u08, 1-minute load 7.5-16.3):
+- hedgehog scene: A (2 + 2 with voice) 8.19 / 8.16 / 8.11, mean 8.15; B (2 + 2 plain) 7.72 / 7.73 / 7.69, mean 7.71; C (one pass 4 with voice, as served) 9.78 / 9.81 / 9.77, mean 9.79. A - B +0.44 s (line 0.4 s); A - C -1.63 s.
+- man scene: A 8.05 / 8.01 / 8.06, mean 8.04; C 9.79 / 9.83 / 9.87, mean 9.83. A - C -1.79 s.
+Stage split, A beside B (means, s): prompt 0.34 / 0.19; pictures + reference 0.02 / 0.27; forwards 5.31 / 5.04 (small 0.73 + 0.64 against 0.69 + 0.60, full 2.04 + 1.92 against 1.92 + 1.82; rows 78205 against 75658); upscale 0.30 / 0.29; between stages 0.54 / 0.28; decodes 1.55 / 1.56; rest 0.10 / 0.07. The parts sum to the clip seconds within 0.02 s.
+Likeness to the man's voice (line 0.68), seeds 42 / 43 / 44:
+- man scene: A 0.294 / 0.428 / 0.365 (0 of 3); C 0.709 / 0.627 / 0.621 (1 of 3). 2 + 2 keeps part of the voice, about 0.29 under one pass. A says exactly the 11-word line on 3 of 3 and stops at about 4.7 s; C goes on with made-up words on 2 of 3.
+- hedgehog scene: A 0.066 / 0.068 / 0.021; C 0.016 / 0.051 / 0.029; B (no voice) 0.024 / 0.026 / 0.025. No arm takes the voice there, one pass included (two cartoon animals).
+Picture, A against B (luma lines are read on raw clips; the serving host corrects them for users): text flicker +0.00 / +0.01 / +0.00, leaves +0.00 / +0.01 / +0.02, luma, sharpness and last frame inside B's spread, still camera. Against one pass C, A is better on every line (text flicker 0.37-0.39 against 0.51-0.53, last frame 28.4-28.6 dB against 27.5-27.6 dB).
+Sound, A against C (hedgehog): loudness -15.2 against -14.6 LUFS, noise floor -76.3 against -63.3 dB, 1 clipped sample in 100,000 against 0, every word recognised.
+Against 8.0 s: A +0.04 to +0.15 s. Nothing is pushed: by the rule this is a proposal. Card-file rows and the fastest voice-holding setting follow (job 4 on the man scene runs now).
