@@ -301,3 +301,7 @@ before/after pair has not run.
   waiting on the same probe; when CHAIN-END says DONE: `python3 tt-project/t1717/rows1717b.py
   /home/smarton/fasth3/data/t1717/padb/out/pad/results.jsonl`, then `ttp detach meas1717 --step none -- bash tt-project/t1717/measure1717b.sh`,
   judge by RULE-padding.txt + RULE-padding-arms.txt, update the ROWS note, tell sulphur.
+- Smoke test result (17:12 PST, two old clips of job 593, through fasth3-cpu): still_flicker ran 216 s a clip (243 frames),
+  h3_bg_stability.py --pair 39 s; both gave valid JSON. So measure1717b.sh needs about 8 min a seed (two clips): detached.
+- 17:11 PST: correction sent (coordinator note; sulphur note 461b7de6726c3e9f): the 1024 step's bar is 0.3 s, not 0.1 s.
+- 17:13 PST: result.json of run 6724 written (waiting on probe1717b.sh, standard wake).
