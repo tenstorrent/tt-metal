@@ -43,7 +43,12 @@ ttnn::Tensor scaled_dot_product_attention(
     bool output_concat_heads = false,
     /// Non causal with attn_mask only. [Bm, Hm, ceil(Sq / q_chunk), ceil(Sk / k_chunk)] int32/uint32 ROW_MAJOR, nonzero
     /// where a (q chunk, k chunk) block of the mask has a visible entry; the other blocks are skipped.
-    const std::optional<ttnn::Tensor>& attn_mask_block_map = std::nullopt);
+    const std::optional<ttnn::Tensor>& attn_mask_block_map = std::nullopt,
+    /// Nonzero: Q, K and V are one fused [b, 1, s, (nqh + 2 * nkvh) * dh] tensor (pass it as all three) holding
+    /// this many Q heads, then the K heads, then the V heads, read in place (no nlp_create_qkv_heads).
+    uint32_t fused_qkv_num_heads = 0,
+    /// The fused input's K / V heads; 0: as many as Q heads.
+    uint32_t fused_qkv_num_kv_heads = 0);
 
 /// Chunked SDPA over paged K/V: one Q chunk per call, K/V in paged layout.
 /// Two overloads: legacy (chunk_start_idx as int) or flexible (chunk_start_idx_tensor on device).

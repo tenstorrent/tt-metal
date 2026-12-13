@@ -48,7 +48,9 @@ ttnn::Tensor scaled_dot_product_attention(
     uint32_t windowed_q_token_offset,
     const std::optional<ttnn::Tensor>& windowed_q_token_offset_tensor,
     bool output_concat_heads,
-    const std::optional<ttnn::Tensor>& attn_mask_block_map) {
+    const std::optional<ttnn::Tensor>& attn_mask_block_map,
+    uint32_t fused_qkv_num_heads,
+    uint32_t fused_qkv_num_kv_heads) {
     auto kernel_config_val = init_device_compute_kernel_config(
         input_tensor_q.device()->arch(), compute_kernel_config, tt::tt_metal::MathFidelity::HiFi2, true, false, false);
 
@@ -69,8 +71,11 @@ ttnn::Tensor scaled_dot_product_attention(
     // pre-scaling is unnecessary (0/-inf are scale-invariant), so attn_mask is left empty.
     std::optional<ttnn::Tensor> effective_mask = attn_mask;
     if (attn_mask.has_value()) {
-        const float effective_scale =
-            scale.value_or(1.0f / std::sqrt(static_cast<float>(input_tensor_q.padded_shape()[-1])));
+        const uint32_t fused_kv_heads = fused_qkv_num_kv_heads != 0 ? fused_qkv_num_kv_heads : fused_qkv_num_heads;
+        const uint32_t head_dim = fused_qkv_num_heads != 0
+                                      ? input_tensor_q.padded_shape()[-1] / (fused_qkv_num_heads + 2 * fused_kv_heads)
+                                      : input_tensor_q.padded_shape()[-1];
+        const float effective_scale = scale.value_or(1.0f / std::sqrt(static_cast<float>(head_dim)));
         if (effective_scale != 1.0f) {
             effective_mask = ttnn::multiply(attn_mask.value(), 1.0f / effective_scale);
         }
@@ -98,7 +103,9 @@ ttnn::Tensor scaled_dot_product_attention(
         windowed_q_token_offset_tensor,
         std::nullopt,  // paged_cache_geometry
         output_concat_heads,
-        attn_mask_block_map);
+        attn_mask_block_map,
+        fused_qkv_num_heads,
+        fused_qkv_num_kv_heads);
 }
 
 // Legacy: chunk_start_idx as scalar (part of program cache key).

@@ -62,6 +62,8 @@ Tensor sdpa(
     const std::optional<Tensor>& windowed_q_token_offset_tensor = std::nullopt,
     std::optional<ttnn::operations::transformer::PagedCacheGeometryOverride> paged_cache_geometry = std::nullopt,
     bool output_concat_heads = false,
-    const std::optional<Tensor>& attn_mask_block_map = std::nullopt);
+    const std::optional<Tensor>& attn_mask_block_map = std::nullopt,
+    uint32_t fused_qkv_num_heads = 0,
+    uint32_t fused_qkv_num_kv_heads = 0);
 
 }  // namespace ttnn::prim

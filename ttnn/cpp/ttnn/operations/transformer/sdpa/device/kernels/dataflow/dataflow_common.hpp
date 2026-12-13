@@ -212,7 +212,8 @@ FORCE_INLINE void read_q_subblock(
     const uint32_t src_rows,
     const uint32_t src_cols,
     const uint32_t dst_cols,
-    const uint32_t barrier_threshold) {
+    const uint32_t barrier_threshold,
+    const uint32_t skip_src_cols = 0) {
     Noc noc;
     const uint32_t sb_tiles = subblock_h * dst_cols;
     CircularBuffer cb(cb_id);
@@ -233,6 +234,7 @@ FORCE_INLINE void read_q_subblock(
                     barrier_count = 0;
                 }
             }
+            start_tile_id += skip_src_cols;
             // Zero-pad extra columns (src_cols < dst_cols case)
             for (uint32_t col = src_cols; col < dst_cols; ++col) {
                 fill_tile_zeros<tile_bytes, false>(noc, cb_id, local_row * dst_cols + col);
