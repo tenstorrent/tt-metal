@@ -410,6 +410,21 @@ def test_wait_budget_lets_a_waiting_hit_run_cold_on_the_other_pair():
     assert r.gate.holds["r1"].pages == 33  # cold: the hit is not counted for it any more (the scheduler is told 0)
 
 
+def test_wait_per_token_budget_is_the_cost_of_reprefilling_the_hit():
+    r = Rig(wait_per_token=0.001)  # the 4096-token hit may be waited for 4.096 s
+    r.cached(P(1))
+    r.bound = {0: "x", 1: "y"}
+    r.gate.begin_pass()
+    assert r.ask("r1", P(1)).verdict == WAIT
+    r.now = 4.0
+    r.gate.begin_pass()
+    assert r.ask("r1", P(1)).verdict == WAIT  # not yet
+    r.now = 4.2
+    r.gate.begin_pass()
+    a = r.ask("r1", P(1))
+    assert (a.verdict, a.pair, a.hit_tokens) == (ADMIT, 1, 0)
+
+
 def test_images_never_hit_and_may_go_to_any_pair():
     r = Rig()
     r.cached(P(1))

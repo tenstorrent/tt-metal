@@ -31,6 +31,7 @@ log = logging.getLogger("vllm.qwen4.admission")
 ADMIT, WAIT = "ADMIT", "WAIT"
 ENV = "QWEN4_ADMISSION"  # 1: the model gates admission (capability ``gates_admission``; needs QWEN4_PREFIX_CACHE=1); default 0 = the PoolFull refusal as before, bit for bit
 WAIT_ENV = "QWEN4_ADMISSION_WAIT_S"  # seconds a request with a resident prefix waits for its holder pair before it may run cold on the other one; unset = for ever
+WAIT_TOK_ENV = "QWEN4_ADMISSION_WAIT_S_PER_TOKEN"  # per-request wait budget = this x the resident hit's tokens (ski rental: never wait longer than re-prefilling the hit would take; ~0.00028 s/token measured); unset = off
 TTL_ENV = "QWEN4_ADMISSION_TTL_S"  # seconds an unbound hold lives (leak guard)
 
 
@@ -42,6 +43,7 @@ def from_env() -> dict:
     return dict(
         wait_budget=float(os.environ[WAIT_ENV]) if os.environ.get(WAIT_ENV) else None,
         ttl=float(os.environ.get(TTL_ENV, "600")),
+        wait_per_token=float(os.environ[WAIT_TOK_ENV]) if os.environ.get(WAIT_TOK_ENV) else None,
     )
 
 
@@ -85,10 +87,12 @@ class AdmissionGate:
         clock=time.monotonic,
         wait_budget: float | None = None,
         ttl: float = 600.0,
+        wait_per_token: float | None = None,
     ):
         """``cache`` = ``PrefixCache`` (its ``kv`` is the model's ``PagedKV``); ``bound_lanes()`` -> the lanes with a live request or a prefill under way (the adapter: lanes with pages mapped); ``wait_budget`` None = a request with a resident prefix waits for its holder pair."""
         self.cache, self.kv, self.context = cache, cache.kv, int(context)
         self.bound_lanes, self.clock, self.wait_budget, self.ttl = bound_lanes, clock, wait_budget, float(ttl)
+        self.wait_per_token = wait_per_token
         self.holds: dict[str, Hold] = {}
         self.first_ask: dict[str, float] = {}
         self.blocked: set[int] = set()
@@ -158,7 +162,10 @@ class AdmissionGate:
             resume = [0 if mm_items else r for r, _ in info]
             free_lanes = self._lanes_free()
             best = max(resume)
-            starved = self.wait_budget is not None and now - self.first_ask[rid] > self.wait_budget
+            waited = now - self.first_ask[rid]
+            starved = (self.wait_budget is not None and waited > self.wait_budget) or (
+                self.wait_per_token is not None and best > 0 and waited > self.wait_per_token * best
+            )
             cands = [p for p in range(len(info)) if best == 0 or resume[p] == best or starved]
             if all(p in self.blocked for p in cands):
                 return self._wait(rid, cands, "order")
