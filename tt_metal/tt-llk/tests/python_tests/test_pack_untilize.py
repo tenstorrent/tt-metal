@@ -42,6 +42,7 @@ from helpers.test_variant_parameters import (
 )
 from helpers.tile_shape import construct_tile_shape
 from helpers.utils import passed_test, result_tensor
+from ttexalens.tt_exalens_lib import read_from_device, write_to_device
 
 # Rows wider than one Dest section, as production untilizes them (up to 16 tiles), at
 # the row counts fast untilize sweeps. Shared with perf_pack_untilize.py.
@@ -64,6 +65,36 @@ PACK_UNTILIZE_INPUT_DIMENSIONS = [[64, 64], [32, 128], [128, 128], [32, 64]] + [
     for rt in PACK_UNTILIZE_WIDE_RT_DIMS
     for ct in PACK_UNTILIZE_WIDE_CT_DIMS
 ]
+# A tiny-tile pack that runs the full-tile face height writes up to 16 rows per tile
+# row. The golden compare misses it: the next tile row overwrites the extra rows, and
+# the last tile row's extra rows land past the result. The canary fills that many rows
+# past the result and must survive the run.
+PACK_UNTILIZE_GUARD_ROWS = 16
+PACK_UNTILIZE_CANARY = bytes.fromhex("deadbeef")
+
+
+class PackUntilizeGuardedStimuli(StimuliConfig):
+    """Stimuli that also fill guard_bytes of L1 past the result with a canary."""
+
+    def __init__(self, *args, guard_bytes: int, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.guard_bytes = guard_bytes
+
+    @property
+    def guard_addr(self) -> int:
+        return self.buf_res_addr + self.result_buffer_num_bytes
+
+    @property
+    def canary(self) -> bytes:
+        repeats = -(-self.guard_bytes // len(PACK_UNTILIZE_CANARY))
+        return (PACK_UNTILIZE_CANARY * repeats)[: self.guard_bytes]
+
+    def write(self, location: str = "0,0"):
+        super().write(location)
+        write_to_device(location, self.guard_addr, self.canary)
+
+    def read_guard(self, location: str = "0,0") -> bytes:
+        return read_from_device(location, self.guard_addr, num_bytes=self.guard_bytes)
 
 
 def pack_untilize_tile_dimensions(formats):
@@ -238,6 +269,14 @@ def test_pack_untilize(
 
     functional_unpack_to_dest = unpacks_to_dest(formats.input_format, dest_acc)
 
+    # Full tiles already run the full face height, so only tiny tiles need the guard.
+    check_guard = tiny_tile and not is_perf
+    stimuli_cls, stimuli_kwargs = StimuliConfig, {}
+    if check_guard:
+        output_row_bytes = int(input_dimensions[1] * formats.output_format.size)
+        stimuli_cls = PackUntilizeGuardedStimuli
+        stimuli_kwargs = {"guard_bytes": PACK_UNTILIZE_GUARD_ROWS * output_row_bytes}
+
     test_config_kwargs = {
         "test_name": "sources/pack_untilize_test.cpp",
         "formats": formats,
@@ -259,7 +298,7 @@ def test_pack_untilize(
             LOOP_FACTOR(loop_factor),
         ],
         "runtimes": [],
-        "variant_stimuli": StimuliConfig(
+        "variant_stimuli": stimuli_cls(
             None if is_perf else src_A,
             formats.input_format,
             None if is_perf else src_B,
@@ -273,6 +312,7 @@ def test_pack_untilize(
             face_r_dim=tile_shape.face_r_dim,
             tile_dimensions=tile_dimensions,
             use_dense_tile_dimensions=tiny_tile,
+            **stimuli_kwargs,
         ),
         "dest_acc": dest_acc,
         "unpack_to_dest": (
@@ -295,6 +335,17 @@ def test_pack_untilize(
         return
 
     res_from_L1 = configuration.run().result
+
+    if check_guard:
+        stimuli = configuration.variant_stimuli
+        guard = stimuli.read_guard(TestConfig.TENSIX_LOCATION)
+        overwritten = [
+            i for i, (a, b) in enumerate(zip(guard, stimuli.canary)) if a != b
+        ]
+        assert not overwritten, (
+            f"Pack wrote past the result: {len(overwritten)} of {len(guard)} guard "
+            f"bytes changed, first at result end + {overwritten[0]}"
+        )
 
     res_tensor = result_tensor(res_from_L1, formats.output_format, golden_tensor)
 
