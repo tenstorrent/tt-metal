@@ -157,3 +157,42 @@ Exact next step: when CHAIN-END exists, read `/home/smarton/fasth3/data/t1716/DE
 - 15:48 PST: B.1 refused 4 times so far (task 1717's job 593 runs since 15:45 PST). At the wake: add the box log
   `WAIT` line with the true minutes (15:41:47 PST to B's accept time in chain.log; cause: one FastH3 job at a time on
   blx04, task 1717's job 593 and the broker's post-job device recovery ahead).
+
+## Run 6717, 16:25 PST 12-12: the pair goes to whichever box opens first (16:02 PST update)
+
+State: code cut on ltx-rt as 2e1ce1686eb7 (CPU tests only). Serve line still 2714361fe8e8: it moves only on a device pass.
+Before arm on a device: blx04 job 591 (`out/w1-before`): warm audio-ref clip 16.08 s, twin 13.47 s (+2.60 s); conditioning
+0.86 s against 0.25 s, audio encoder reload 2.1 s outside it. No after-arm row on a device yet.
+
+No box took the two-arm job in this run:
+- blx04: sulphur's hold file (`/home/smarton/sulphur/ltx-server/tt-project/state/holds/blx04.test-hold`, its task 10416,
+  ends 23:54 PST at latest). Read only, no workaround. Chain `t1716-blx04b` (run 6706, `job/chain1716b.sh`) keeps trying
+  job B (45 tries, to about 17:12 PST), then job C (after arm alone, to about 18:43 PST).
+- f201: route down since 16:15 PST (the Mac bridge, a recorded outage, all TYO2 guest boxes). Not ours to rebuild.
+- yyz2-c21u08 and yyz2-d26u08: both locks held by Quad task 15765; c21u08 has no ref2v adapter, d26u08 no READY.
+- exabox: `fasth3-exabox-conn up` rc 1.
+
+Running: chain `t1716-f201c` (run 6717, `/home/smarton/fasth3/data/t1716/job/chain1716f2.sh`, copy in `tt-project/t1716/`):
+1. waits for the route (occupancy read every 3 min, one ssh test only when it passes; 3 h at most, then CHAIN-END HELD);
+2. stages by `job/stage1716f2.sh`: scripts, wavs, pictures, the two trees with `rsync -c --link-dest` against task 1707's
+   tree on the box (machine change 9730, ends in 44 h; undo `ssh f201 rm -rf /home/smarton/fasth3-f201/t1716`);
+3. jobs p1..p4, both arms in one broker job (`job1716f.sh <tag> both a5-s42,a5-s42,a8-s42,anc-s42`), each under
+   `ttp lock f201` after the gate of t1597 and the warm-cover check, preemptable, 600 s; chain_job with CHAIN_BOX=f201;
+4. at the first accepted job: note to sulphur, WAIT line from 15:56 PST in the box log, `ttp detach --stop` of the blx04 chain;
+5. after each whole pair: `judge1716.py <tag>-before <tag>-after f201`, the ROWS note, `f201/PAIR-<n>`,
+   `f201/DEVICE-ROWS-pair<n>.tsv`; the first pair also warms the kernel cache (its first-request row favours the after
+   arm: the before arm compiles), so the second pair is the row set. Two whole pairs, then `f201/CHAIN-END`.
+   Two jobs with no whole pair: an arm a job (q<i>b, q<i>a).
+
+Next step at the wake (files under `/home/smarton/fasth3/data/t1716`): read `f201/PAIR-*`, `f201/CHAIN-END`,
+`blx04/CHAIN-END`, `DEVICE-ROWS-1716.tsv`, the chain log `tt-project/state/runs/6717/t1716-f201c.log`.
+- PASS (warm rows of the last pair; first clip against job 591's by hashes, say so if they differ between boxes):
+  `cp LTX-RT-SERVE.txt LTX-RT-SERVE.txt.bak-1212c`, serve line to 2e1ce1686eb7 with the earlier text behind it, note to
+  sulphur (seconds before and after, nothing to change on its side), `ttp obligation receipt o671`,
+  `tt-project/harness/bin/fasth3-gap-row ref2va-setup <s> 2e1ce1686eb7 1716`, header of ROWS-1716.tsv.
+- MISS: one revert commit of 2e1ce1686eb7 on a land branch from origin/ltx-rt, `ttp checks --target origin/ltx-rt`,
+  `ttp push --detach`, `ttp note "landed: ..."`, note to sulphur.
+- HELD or FAILED with no pair: relaunch the chain whose box is open (same scripts: chainlib adopts recorded jobs);
+  a new name for `ttp detach`. Stop the other chain once one box has a judged pair.
+- Box log: chainlib writes the job lines; `fasth3-box-hours` is not needed again for them. WAIT line 15:41 PST (15 min,
+  behind task 1717's job 593) is written; the 15:56 PST one is written by the chain at its first job.

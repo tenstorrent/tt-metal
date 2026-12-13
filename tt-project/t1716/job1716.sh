@@ -28,7 +28,7 @@
 # 3 a file is missing, 2 usage.
 set -uo pipefail
 ACT=${1:?run, stop or holders}; JOB=${2:-x}; BUDGET=${3:-570}; LABEL=${4:-}; KIND=${5:-}; PLAN=${6:-}
-case $(hostname -s) in
+case $(hostname -s | tr A-Z a-z) in
 bh-glx-803-c21u08) T=/mnt/raid/smarton/fasth3-c21u08 ;;
 bh-glx-803-d30u08) T=/mnt/raid/smarton/fasth3-d30u08 ;;
 om-f2-gbh01) T=/home/smarton/fasth3-f201 ;;
