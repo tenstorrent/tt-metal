@@ -84,10 +84,10 @@ void run_kernel(RUNTIME_PARAMETERS params)
             // SrcB transpose_dest consumes.
             for (std::uint32_t i = 0; i < LOOP_FACTOR * TILE_CNT; ++i)
             {
-                _perf_unpack_loop_set_valid<true /*set_a*/, is_fp32_dest_acc_en /*set_b*/>(1);
+                _perf_unpack_loop_set_valid<true /*set_a*/, is_fp32_dest_acc_en /*set_b*/>(1 /*iterations*/);
                 if constexpr (MATH_TRANSPOSE_FACES)
                 {
-                    _perf_unpack_loop_set_valid<false /*set_a*/, true /*set_b*/>(1);
+                    _perf_unpack_loop_set_valid<false /*set_a*/, true /*set_b*/>(1 /*iterations*/);
                 }
             }
         }
@@ -246,10 +246,10 @@ void run_kernel(RUNTIME_PARAMETERS params)
             // Mirrors the MATH_ISOLATE unpack stand-in: per tile, the datacopy sources then the transpose SrcB.
             for (std::uint32_t i = 0; i < LOOP_FACTOR * TILE_CNT; ++i)
             {
-                _perf_math_loop_clear_valid<true /*clear_a*/, is_fp32_dest_acc_en /*clear_b*/>(1);
+                _perf_math_loop_clear_valid<true /*clear_a*/, is_fp32_dest_acc_en /*clear_b*/>(1 /*iterations*/);
                 if constexpr (MATH_TRANSPOSE_FACES)
                 {
-                    _perf_math_loop_clear_valid<false /*clear_a*/, true /*clear_b*/>(1);
+                    _perf_math_loop_clear_valid<false /*clear_a*/, true /*clear_b*/>(1 /*iterations*/);
                 }
             }
         }
@@ -289,9 +289,10 @@ inline void pack_ema_chain(const std::uint32_t tile_cnt)
             if constexpr (section_done)
             {
                 _llk_pack_dest_dvalid_section_done_<dest_sync, is_fp32_dest_acc_en>();
+                // Drain this section's pack before releasing the next. PACK_ISOLATE has no section to
+                // release, and PROFILER_SYNC drains at zone end.
+                ckernel::wait_pack_idle();
             }
-            // Drain this section's pack before releasing the next.
-            ckernel::wait_pack_idle();
         }
     }
     else

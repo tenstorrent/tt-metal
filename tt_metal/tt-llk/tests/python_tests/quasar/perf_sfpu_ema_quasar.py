@@ -23,6 +23,7 @@ from quasar.test_sfpu_ema_quasar import test_sfpu_ema_quasar as run_sfpu_ema_qua
 # functional-only: their L1_TO_L1 run (LOOP_FACTOR chains back to back) hangs on the perf simulator
 # in every attempt while the isolates pass, and a single functional chain of 16 transposed tiles
 # hangs too, so long chains whose datacopy or transpose consumes SrcB need an LLK-side look first.
+# Functional-only until https://github.com/tenstorrent/tt-metal/issues/69559 is resolved.
 PERF_EMA_SWEEP = {
     **EMA_SWEEP,
     "dest_sync": [DestSync.Half],
