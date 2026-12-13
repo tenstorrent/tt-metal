@@ -8,6 +8,7 @@
 //   y = copy(src, acc);                                        // y = src; src: [M, N] in L1, acc: [M, N] in Dest
 //   y = copy<copy_modifiers{.transpose = true}>(src, acc);     // y = each tile of src transposed (width <-> height)
 //   y = copy<copy_modifiers{.tilize = true}>(src, acc);        // src stored row-major in L1: y = its tiles
+//   y = copy<copy_modifiers{.untilize = true}>(src, acc);      // src one tile row: y = its datums row-major in Dest
 //
 // Tilize (extension llk2.ext.tilize; replaces 1.0's tilize_block + tilize_init). src is one tile row, [1, N], stored
 // row-major: 32 rows of N * 32 datums. A row-major block wider than Dest holds is copied in windows of its tile
@@ -17,7 +18,14 @@
 // .row_pitch_tiles is an optional check: 0, or src's pitch. A row_major_cols window goes to copy<.tilize> only.
 // Float16_b only (resolver/copy.h).
 //
-// Tile i of src goes to tile i of acc. Replaces 1.0's copy_tile / copy_block (+ copy_init) and transpose_wh_tile
+// Untilize (extension llk2.ext.untilize; replaces 1.0's untilize / pack_untilize_block + their inits). src is one
+// tile row, [1, Ct], in tiles; acc gets its 32 rows of Ct * 32 datums one after another (Dest row 2 * Ct * r + 2 * t +
+// h: row r of tile t, columns 16h..16h+15), so that pack(y, dst) writes the block row-major to dst's Ct pages:
+//   const auto x = llk::wait_front_deferred<in_spec>(in);           // [1, Ct] in tiles
+//   llk::release(llk::pack(llk::copy<copy_modifiers{.untilize = true}>(x, acc), llk::reserve_back<out_spec>(out)));
+// Float16_b with a 16-bit Dest only (resolver/copy.h).
+//
+// Otherwise tile i of src goes to tile i of acc. Replaces 1.0's copy_tile / copy_block (+ copy_init) and transpose_wh_tile
 // (+ transpose_wh_init).
 //
 // Result and owners. acc is a Dest tensor (compute_api/dest.h); copy overwrites it in place and returns it as y: the
@@ -61,7 +69,10 @@ inline __attribute__((always_inline)) auto copy(const Tensor<SrcSpec, RA>& src, 
         "copy<.tilize> takes one tile row in Float16_b, not transposed, with row_pitch_tiles 0 or src's row pitch (a row_major_cols window's "
         "block width, else src's width)");
     static_assert(
-        ok.layout || Mods.tilize,
+        ok.layout || !Mods.untilize,
+        "copy<.untilize> takes one tile row of at most 16 tiles in Float16_b, with a 16-bit Dest, not transposed or tilized");
+    static_assert(
+        ok.layout || Mods.tilize || Mods.untilize,
         "copy takes a contiguous tensor in tiles (a row_major_cols window only with .tilize; row_pitch_tiles only with tilize). Not ported: a window of "
         "a wider tensor");
     static_assert(ok.formats, "copy takes a float format the unpacker can write to Src or Dest. Not ported: integer formats");

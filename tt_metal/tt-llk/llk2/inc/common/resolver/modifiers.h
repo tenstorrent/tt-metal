@@ -77,6 +77,11 @@ struct copy_modifiers
     /// src's: its block's width for a row_major_cols window (tensor/tensor.h), else its own width. 0: no check; any
     /// other value must equal it (resolver/copy.h refuses the call otherwise)
     std::uint32_t row_pitch_tiles = 0;
+    /// src is one tile row in tiles; Dest gets its datums in row-major order (LLK 1.0's untilize; extension
+    /// llk2.ext.untilize): Dest row 2 * Ct * r + 2 * t + h holds the 16 datums of row r of tile t, half h (h = 0:
+    /// columns 0..15). A plain pack of that Dest tensor then writes the row-major block to L1, row after row.
+    /// Float16_b with a 16-bit Dest only (resolver/copy.h)
+    bool untilize = false;
 };
 
 /// Modifiers of every SFPU function (vec_silu, vec_tanh, vec_exp, ...): one family, one struct. What a function does

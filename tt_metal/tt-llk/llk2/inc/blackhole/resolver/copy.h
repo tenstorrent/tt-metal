@@ -34,6 +34,15 @@
 // LLK 1.0's tilize_block (llk_unpack_tilize.h, the whole-tile Blackhole path) on the same data. Float16_b only
 // (pr_tilize, attn2), not transposed, not straight to Dest.
 //
+// Untilize (copy_modifiers::untilize, extension llk2.ext.untilize): src is one tile row, [1, Ct], in tiles. The
+// unpacker is a plain copy's; math writes each tile's datums to Dest in row-major order, one row (16 datums) per
+// MOVA2D: Dest row 2 * Ct * r + 2 * t + h gets row r of tile t, columns 16h..16h+15 (llk_lib/copy.h). The Dest tensor
+// then holds the block's 32 rows of Ct * 32 datums one after another, and a plain pack (its block form: Dest rows to
+// L1 linearly) writes the row-major block. LLK 1.0's untilize on Blackhole for a Float16_b block of 2..4 tiles
+// (fast_untilize: MOVA2D into a Dest order the packer reads strided) gives the same bits: both are moves of 16-bit
+// datums with the operand rule's Src zero flag (llk_lib/copy.h, copy_src_zero_flag). Float16_b with a 16-bit Dest
+// only, not transposed, not tilized.
+//
 // Not ported: integer formats (through SrcA they need the integer datapath; to Dest only INT32 / UINT32 work),
 // broadcasts, tiles other than 32x32, a window of a wider tile grid as src.
 
@@ -76,13 +85,23 @@ constexpr bool copy_tilize_accepts(const Spec& src, const copy_modifiers& mods)
     return format && pitch && src.shape.sizes[TileY] == 1 && !mods.transpose;
 }
 
+/// Untilize: what copy takes (see the file comment): one tile row of at most copy_untilize_max_tiles tiles (Dest row
+/// 2 * Ct * 31 + 2 * Ct - 1 must fit a MOVA2D's 10-bit row field), Float16_b, a 16-bit Dest, no transpose or tilize.
+inline constexpr std::uint32_t copy_untilize_max_tiles = 16;
+
+constexpr bool copy_untilize_accepts(const Spec& src, const copy_modifiers& mods, const KernelSettings& settings)
+{
+    return src.format == DataFormat::Float16_b && !settings.dest_fp32 && src.shape.sizes[TileY] == 1 && src.shape.sizes[TileX] <= copy_untilize_max_tiles &&
+           !mods.transpose && !mods.tilize;
+}
+
 /// Whether a copy goes through the FPU as SrcA + 0 (ELWADD with a cleared SrcB bank) instead of MOVA2D: a plain copy
 /// (not tilize, not transposed) through SrcA into a 32-bit Dest, as 1.0's datacopy MOP with fp32 Dest
 /// (eltwise_unary_configure_mop: ELWADD unless UInt16; integers are not accepted here). Coordinator decision P2-DN1:
 /// the FPU add and the move differ on silicon for exponent-0 datums and the smallest normals (llk_lib/copy.h).
 constexpr bool copy_adds_zero(Where in0, const copy_modifiers& mods, bool dest_fp32)
 {
-    return in0 == Where::SrcA && !mods.tilize && !mods.transpose && dest_fp32;
+    return in0 == Where::SrcA && !mods.tilize && !mods.transpose && !mods.untilize && dest_fp32;
 }
 
 /// The Dest format a copy of src produces.
@@ -106,7 +125,8 @@ constexpr Accepts copy_accepts(const Spec& src, const Spec&, const copy_modifier
     const bool storage = src.storage == Storage::L1;
     const bool tiles   = has_default_tiles(src.shape);
     // steps come from sizes, not strides; tilize: see copy_tilize_accepts
-    const bool layout = is_contiguous(src.shape) && (!mods.tilize || copy_tilize_accepts(src, mods)) && (mods.tilize || mods.row_pitch_tiles == 0);
+    const bool layout = is_contiguous(src.shape) && (!mods.tilize || copy_tilize_accepts(src, mods)) && (mods.tilize || mods.row_pitch_tiles == 0) &&
+                        (!mods.untilize || copy_untilize_accepts(src, mods, settings));
     // Integers: not ported.
     const bool formats = !is_integer_format(src.format) &&
                          (copy_unpacks_to_dest(src, mods, settings) || src_register_format(src.format, settings.dest_fp32) != DataFormat::Invalid);
@@ -166,6 +186,7 @@ constexpr Plan copy_plan(const Spec& src, const Spec&, const copy_modifiers& mod
         .dest_fp32       = is_32bit_format(config.result.format),
         .format          = config.in0.format,
         .transpose_faces = mods.transpose,
+        .untilize        = mods.untilize,
     };
     return {
         .in0  = src_plan,

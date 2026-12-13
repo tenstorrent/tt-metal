@@ -238,6 +238,7 @@ struct MathPlan
     bool by_product       = false;                ///< reduce: the sum as a product with the scaler (a 32-bit Dest), not by pooling
     bool accumulate       = false;                ///< matmul, mul, reduce: fold the result into what Dest holds instead of overwriting it
     bool src_a_from_dest  = false;                ///< eltwise binary: SrcA is moved in from the output tile in Dest (in0 is acc), not unpacked
+    bool untilize         = false;                ///< copy: write the tile row's datums to Dest in row-major order (copy_modifiers::untilize)
     bool reduce_scalar    = false;                ///< reduce: over every datum into datum [0, 0] (ReduceDim::Scalar)
     VecAccuracy vec_accuracy = VecAccuracy::DestFormat; ///< the SFPU functions: Bf16 runs the 16-bit Dest's arithmetic on a 32-bit Dest
 };
