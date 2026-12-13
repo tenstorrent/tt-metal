@@ -266,6 +266,16 @@ ProgramDescriptor AtenMmProgramFactory::create_descriptor(
     const uint32_t k_chunk_tiles = plan.k_chunk_tiles;
     const uint32_t num_k_slices = plan.num_k_slices;
     const uint32_t block_tiles = bm * bn;
+    // The K-streamed map's single-wave blocks of LAST_WINDOW_EPILOGUE_MIN_TILES tiles or more pack their output in
+    // their last K window (compute's kmajor_last_window_block): every core stores its block at once at the end, so the
+    // stores then overlap the last window instead of following it (BGE-M3 4096 x 4096 x 1024 HiFi3 227.5 -> 219.8 us,
+    // 1500 x 5120 x 1280 143.2 -> 140.1). Smaller blocks' stores are short next to the last window's reload (2 x 257 x
+    // 4096 x 1024's 6-tile blocks +1..4%); multi-wave cores already store their earlier blocks under the next one
+    // (2048-row Llama projections 1-2% slower with it); the 1D maps keep the separate downcast.
+    const bool last_window_epilogue = !fp32_regime && num_k_slices == 1 && !transpose_a_window &&
+                                      plan.b_stream_depth != 0 && plan.n_subblocks * plan.m_subblocks == 1 &&
+                                      block_tiles >= planner::LAST_WINDOW_EPILOGUE_MIN_TILES &&
+                                      !(bm == plan.out_subblock_h && bn == plan.out_subblock_w);
 
     // ---- Circular buffers ----
     const uint32_t a_window_tiles = bm * k_chunk_tiles;
@@ -484,6 +494,7 @@ ProgramDescriptor AtenMmProgramFactory::create_descriptor(
         tail[writer_tail_ct::CB_RESIDUAL] = cb::RESIDUAL;
         tail[writer_tail_ct::RES_RG_ROWS] = plan.out_subblock_h;
         tail[writer_tail_ct::EPI_CHUNK_TILES] = epi_chunk_tiles;
+        tail[writer_tail_ct::LAST_WINDOW_EPILOGUE] = last_window_epilogue ? 1u : 0u;
         ct.insert(ct.end(), tail.begin(), tail.end());
         TensorAccessorArgs(*t.b.buffer()).append_to(ct);
         TensorAccessorArgs(has_residual ? *t.residual->buffer() : *output.buffer()).append_to(ct);
@@ -557,6 +568,7 @@ ProgramDescriptor AtenMmProgramFactory::create_descriptor(
         ct[compute_ct::HAS_RESIDUAL] = has_residual ? 1u : 0u;
         ct[compute_ct::CB_RESIDUAL] = cb::RESIDUAL;
         ct[compute_ct::EPI_CHUNK_TILES] = epi_chunk_tiles;
+        ct[compute_ct::LAST_WINDOW_EPILOGUE] = last_window_epilogue ? 1u : 0u;
         compute.compile_time_args = std::move(ct);
     }
     {
@@ -568,8 +580,9 @@ ProgramDescriptor AtenMmProgramFactory::create_descriptor(
         };
         config.unpack_to_dest_mode.assign(NUM_CIRCULAR_BUFFERS, UnpackToDestMode::Default);
         config.unpack_to_dest_mode[fp32_regime ? cb::B_CHUNK : cb::PARTIAL_ACC] = UnpackToDestMode::UnpackToDestFp32;
-        if ((has_bias || has_residual) && !fp32_regime) {
-            // The FPU bias / residual add reads the partial through SrcA: no unpack-to-dest on it.
+        if ((has_bias || has_residual) && !fp32_regime && !last_window_epilogue) {
+            // The FPU bias / residual add reads the partial through SrcA: no unpack-to-dest on it. (The last-window
+            // epilogue reloads its partial into DEST losslessly instead.)
             config.unpack_to_dest_mode[cb::PARTIAL_ACC] = UnpackToDestMode::Default;
         }
         if (has_bias && fp32_regime) {
