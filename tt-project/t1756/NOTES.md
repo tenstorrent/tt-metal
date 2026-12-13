@@ -178,3 +178,27 @@ serving project; table, pairs and my recommendation.
      /home/smarton/fasth3/private/voice-ref/cardfile/README.md.
   4. Fill the «VB» marks and the recommendation branch of message-draft.md, write result.json (done; `message` is the
      chat answer; no note to sulphur while a line misses). Send `RATE: voice card file <HH:MM PST>` if past 06:30 PST.
+
+## RUN 6958 (06:01-06:20 PST 2026-12-13): all rows in, verdict, hand-off done
+
+- Jobs: `REDO END frc=0 src=0` (05:47 PST), `VBMAN END src=0 table rc 0`, 18 VB rows a picture (06:01 PST). 18 pairs.
+  Nothing of this task still runs.
+- P-D (VBench, card / v1t means; anc, va, vb): man imaging 0.6825/0.6751, 0.6824/0.6851 (card 0.0027 lower, v1t's
+  seed spread 0.0176), 0.6826/0.6773; man motion smoothness 0.9942/0.9933, 0.9941/0.9929, 0.9940/0.9935. Woman imaging
+  0.7540/0.7511, 0.7542/0.7503, 0.7551/0.7517; woman motion smoothness 0.9967/0.9967, 0.9967/0.9966, 0.9968/0.9968.
+  P-D holds on both pictures.
+- P-E, man's picture: viewed read/sheets-man/{anc,va,vb}-s44.jpg (frames 0, 8, 24, 120, last; 2x crops). No seam, band,
+  colour shift, ghost, held frame or flash in either file; frame 0 and the last frame alike; at frames 8, 24 and 120
+  the card's file has the man in another pose and the camera closer, not softer or darker to the eye.
+- Verdict by the rule lines: V holds on man-male and woman-female, misses on man-female and woman-male (neither file);
+  W, S hold on all four; Q no card-only fault; P holds on the woman's picture, misses on the man's (22 fixed-frame
+  misses; P-D and P-E hold there). A line missed: NO note to sulphur (spec step 6).
+- Recommendation in the answer: the file for ErosMax reference jobs with sound anyway (voice 5 of 6 against 1 of 6
+  same-gender clips at 0.68, +0.04 s, VBench level, stills clean), with a second moving-camera picture for the
+  frame-120 luma and the limit that the voice must fit the person in the picture.
+- Written: /home/smarton/fasth3/private/voice-ref/cardfile/README.md (readme-head.md + verdict + table-all.md);
+  message-draft.md is the final `message`; handover-draft.md is the note to sulphur, NOT sent (goes only on the owner's
+  or the owner's agent's yes; a follow-up of the hand-off carries it). The stale pairs/err.log of the route drop
+  (04:51 PST) moved to /home/smarton/fasth3/data/voice-cardfile/pairs-err-0451pst.log.
+- NEXT STEP: none in this task. Follow-ups in result.json of run 6958: the note on a yes; a second moving-camera
+  picture; the card's own settings and the swap seconds inside a live worker.
