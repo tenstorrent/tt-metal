@@ -1,0 +1,52 @@
+Task 1785: pass/miss rule for the two base H3 reference cells with first + last pictures.
+Written 13:35 PST 2026-12-13, before any clip of this task exists (message id 1701). Not rewritten after the clips.
+
+Set-up, both cells
+- ltx-rt tip b5fe2096ada7, 10 s (243 frames), 1344x768, seeds 42, 43, 44, raw clips (no host brightness step).
+- Start and last picture: the hedgehog stream case, /home/smarton/fasth3/data/t1431/frames/ex4-first.png and ex4-last.png.
+- Prompt: FastH3's own, tt-project/t1785/prompt.txt (the rabbit speaks one sentence), the same for the cell and its twin.
+- Twin: the plain first + last clip of the same model (task t2va, image + last_image), same seed, same prompt, same job.
+- Cell: task ref2va, references = [start picture anchor first, last picture anchor last, the reference].
+
+Cell lightx2v-video-ref: LightX2V as served (4 forwards; twin fl2v adapter v1.3 video shift 6.0; cell ref2v adapter v1.0 shifts 12.0/3.0)
+- Reference: 73 frames (3.04 s, frames 18-90) of FastH3's own clip va-s42.mp4 of task 1761 (a man in a leather jacket who speaks
+  in voice A), with its soundtrack of the same 3.04 s, built as serving builds it (decode_reference_video, then
+  MiniMaxH3Reference(video, fps, audio, sample_rate)). Why this length: the tree snaps a clip to 17n+5 frames; 73 is the shortest
+  such length over serving's 2 s floor that holds 3 s of speech, and each further 17 frames add about 5,040 rows to a sequence
+  that is already about 100,000 rows.
+- What the code says the clip conditions (origin/ltx-rt packing_ref2va.py, references.py, pipeline_minimax_h3.py): its frames as
+  video latent rows (subject, look), its frames at 2 fps for the text encoder, and its soundtrack as clean audio rows (voice).
+  The first and last frames are pinned to pictures of other subjects, so picture likeness to the clip cannot tell 'used' from
+  'left out' here. The measures are therefore:
+  V1 runs: 3 of 3 seeds give a clip with no error.
+  V2 used, not left out: the sequence length of the cell is above the anchored-pictures-only length (77,824 rung) by the clip's
+     video and audio rows, read from the job's own rows.
+  V3 voice held (the line): ECAPA likeness of the cell's speech to the reference clip's own soundtrack at or over 0.68 on 3 of 3
+     seeds, and on each seed above the plain twin's likeness to the same soundtrack. Likeness to voiceA-ref.wav is given beside it.
+  V4 subject, reported with no line: task 1115 judged subject on stills by reading them (it has no likeness number); its only
+     numbers are NCC and PSNR on grey of a frame against a picture. Given: frames 24, 60, 120, 180 of cell and twin beside the
+     reference frames as a still sheet, with a read of whether the man or his room shows up, and the NCC of frames 0 and 242
+     against the start and last picture.
+
+Cell hyperflow-voice: HyperFlow as served (8 forwards, adapter 8step v1.0, shifts 12.0/3.0; cell dit_fsdp on, twin off)
+- Reference: voiceA-ref.wav (the man's voice of tasks 1749 and 1761, 6.4 s, -18 LUFS).
+  H1 runs: 3 of 3 seeds give a clip with no error.
+  H2 used, not left out: the sequence carries the voice's rows (79,872 rung against 77,824 with pictures only).
+  H3 voice held (the line): ECAPA likeness to voice A at or over 0.68 on 3 of 3 seeds, and on each seed above the plain twin's
+     likeness to voice A.
+
+Both cells, picture lines (raw clips)
+  B1 R3 (task 1543's rule: mean stored Y of frame n less the mean of frames 0 and 242) at frames 8, 24, 120: each within 6.0 on
+     each seed, and on each seed not under the twin's R3 of that frame by more than the twins' seed spread at that frame
+     (largest less smallest twin R3 over the three seeds).
+  B2 luma against the start picture at frames 0, 8, 24, 120: given beside the twin (no line of its own; B1 carries the line).
+  B3 last frame against the last picture: luma difference and PSNR given beside the twin; miss if the cell's PSNR is under the
+     twin's by more than the twins' seed spread.
+  B4 still-area flicker and first-frames detail: the cell's mean over seeds is not worse than the twin's mean by more than the
+     twins' seed spread of that measure.
+  B5 seconds a clip beside the twin, steady clips only (the first clip of a process is a warm clip and is not counted). Read
+     only: no line, no tuning.
+
+Verdict per cell: runs or fails (V1/H1); reference held or not (V2+V3, H2+H3); brightness on raw clips (B1); seconds against
+the twin (B5). A first-pass miss is reported as a miss, never dropped. If a cell raises, its row is the error with file:line
+and what a fix would take; no tree code is changed in this task.
