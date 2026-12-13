@@ -21,3 +21,17 @@
    Notes FIRST: / ROWS vocoder shape:. Template: tt-project/t1740/.
 2. ttp slop, ponytail lane (opus), ttp checks --target origin/ltx-rt, land branch + ttp push --detach,
    note landed:, reply d6472bbdfa81e048, result.json.
+
+## State at 09:24 PST (after compaction 4)
+- Code commit 4faae95565f6 (vocoder_ltx.py + test_h3_audio_ccl_preparation.py); notes commit 66a920069947.
+- Box: yyz2-d35u02 is held by Quad task 15777's 12 h soak since 02:55 PST (to about 14:55 PST) -> move the
+  device job to yyz2-c21u08 (only short shared CPU holds by FastH3 tasks) or yyz2-d30u08; write a `BOX:` note.
+- Device plan: copy 1740's stack (project root `tt-project/t1740/swap/{drive1740.py,job1740.sh,send1740.sh}`)
+  to `tt-project/t1772/` here as drive1772.py / job1772.sh / send1772.sh. Driver TOKEN gets an optional
+  repeat suffix (`-r2`) so the third clip (243 again) has its own name. Overlay tree on the box:
+  `cp -al t1757/tree-3dba04a274bc t1772/tree-4faae95565f6` + rsync of the Python files that differ.
+  Plan `lex4s-n243-f4-a-s44,lex4s-n124-f4-a-s44,lex4s-n243-f4-a-s44-r2`, label `t1772lx-served`, budget 570.
+- Read from results.jsonl: frames_sha256 / audio_sha256 / latent_sha256 of clip 3 against clip 1;
+  audio decode seconds = marks `audio:end - audio:start`; middle clip's sound from frames/<name>.audio.npy.
+- Still to do after the job: ttp slop, ponytail lane (opus subagent), ttp checks --target origin/ltx-rt,
+  land branch + ttp push --detach, `landed:` note, reply note d6472bbdfa81e048, result.json.
