@@ -37,3 +37,13 @@ P=/home/smarton/fasth3/data/flash-sol/post, F=/home/smarton/fasth3/private/flash
 2. Tree on c21u08: t1757/tree-3dba04a274bc holds b81e9c0ca24f (git says so); else t1712/tree-2714361fe8e8 (lacks it).
 3. Pre-submit checks, stage, `ttp detach` the chain, note the box and tree, hand off waiting on the chain if long.
 4. Meanwhile on blx04 (fasth3-cpu): frame sheets and dark.py/first.py for the first+last record clips.
+
+## 07:30 PST state (run 6973, after compaction 5)
+- cases1762.json written (st1 cafe, st2 library, st3 cat on doorstep; locked-off camera, 438-460 chars).
+- Kit design: own folder $T/t1762 on yyz2-c21u08 (T=/mnt/raid/smarton/fasth3-c21u08): job1762.sh (from t1712/job1712.sh),
+  job1762c.sh (from t1739/job1739c.sh), drive1762.py, drive1762c.py (TOKEN + text-scene assert take st1-st3),
+  tasks/ env files (T1593_TREE=tree-3dba04a274bc, T1700_BUILD=a29b7b89691c; arm adds the four Sol keys),
+  tree-3dba04a274bc = hard-link copy of t1757's tree. Plan per arm: wst1s-n243-f6-t-s42 then st1-3 x s42,s43.
+- Two subagents started 07:31 PST: (A) builds the kit + chain1762.sh (stage, job, fetch); (B) first+last record work
+  on blx04 (frame sheets, dark.py, first.py, Console at crf 23, VBench spread list).
+- Next: check A's kit (bash -n, diff), pre-submit checks, `ttp detach` the chain; then text rows.
