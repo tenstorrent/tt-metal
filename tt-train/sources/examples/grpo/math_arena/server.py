@@ -7,7 +7,7 @@
 Base, SFT 40, SFT 40 + GRPO 300 and Qwen3-1.7B, all served with tt-transformers (see engine.py).
 
     python server.py --config configs/p150.yaml       # one Blackhole p150
-    python server.py --config configs/quietbox.yaml   # Blackhole QuietBox, one model per chip
+    python server.py --config configs/quietbox.yaml   # Blackhole QuietBox, one process per chip
     python server.py --config configs/2x_p150_unconnected.yaml   # two unconnected p150s, one process each
 
 then open http://<host>:8000.

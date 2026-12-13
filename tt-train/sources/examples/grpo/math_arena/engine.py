@@ -6,8 +6,8 @@
 
 An engine is one process that owns one mesh. Each of its models is a single-model tt-transformers Generator
 on the device the config places it on. Every step issues one traced decode per active model, then reads all
-logits back: models on different chips decode in parallel, models on the same chip take turns. Cards that are
-not connected get one engine each (see configs/2x_p150_unconnected.yaml).
+logits back: models on different chips decode in parallel, models on the same chip take turns. An engine can
+see only some chips through TT_VISIBLE_DEVICES, for example one engine per chip (see configs/quietbox.yaml).
 """
 
 from __future__ import annotations
@@ -178,8 +178,7 @@ def engine_main(cfg, in_q, out_q, cancel):
     threading.Thread(target=exit_with_parent, daemon=True).start()
 
     if cfg.get("visible_devices") is not None:
-        # Cards that are not connected to each other cannot form one mesh. Each gets its own engine process
-        # that sees only its card(s); this has to be set before ttnn is imported.
+        # Must be set before ttnn is imported.
         os.environ["TT_VISIBLE_DEVICES"] = str(cfg["visible_devices"])
         os.environ.pop("TT_MESH_GRAPH_DESC_PATH", None)
 

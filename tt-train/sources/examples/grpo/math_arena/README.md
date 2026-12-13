@@ -28,13 +28,14 @@ Inference uses tt-transformers (`models/ttt_compat`), batch 1 per model.
 | Config | Hardware | Placement |
 |---|---|---|
 | [`configs/p150.yaml`](configs/p150.yaml) | one Blackhole p150 | all four models on one chip; each decode step runs one token per model in turn |
-| [`configs/quietbox.yaml`](configs/quietbox.yaml) | Blackhole QuietBox (4x p150) | one process opens a `[1, 4]` mesh; one model per chip, each on its own `[1, 1]` submesh; the four decode in parallel |
+| [`configs/quietbox.yaml`](configs/quietbox.yaml) | Blackhole QuietBox (4x p150) | one process per chip through `TT_VISIBLE_DEVICES`; prefill, decode and host sampling of the four models run in parallel |
+| [`configs/quietbox_mesh.yaml`](configs/quietbox_mesh.yaml) | Blackhole QuietBox (4x p150) | one process opens a `[1, 4]` mesh, one model per `[1, 1]` submesh; the decodes run in parallel, the prefills take turns |
 | [`configs/2x_p150_unconnected.yaml`](configs/2x_p150_unconnected.yaml) | two p150 cards with no ethernet link | one process per card, each seeing only its card through `TT_VISIBLE_DEVICES` (as in [`configurations/split_1_1`](../configurations/split_1_1/rank_bindings.yaml)); two models per card |
 
 A config is a list of `engines`. Each engine is one process with its own mesh: `visible_devices`
 (optional, sets `TT_VISIBLE_DEVICES`), `mesh_shape`, `trace_region_size`, and `placement`, which maps
 model ids to devices of that mesh. Every model is placed exactly once, so other splits only need a new
-yaml. `precision` picks the tt-transformers preset: `accuracy`, `performance`, or `rollout` (the
+yaml. Only `p150.yaml` was run; the QuietBox and two-card configs were not. `precision` picks the tt-transformers preset: `accuracy`, `performance`, or `rollout` (the
 `bf16_attn_bfp8_mlp` preset the GRPO rollouts use; needs `ttml`).
 
 ## Run
@@ -44,7 +45,7 @@ From a tt-metal build with its Python env active:
 ```bash
 pip install fastapi uvicorn datasets
 cd tt-train/sources/examples/grpo/math_arena
-python server.py --config configs/p150.yaml   # or configs/quietbox.yaml, configs/2x_p150_unconnected.yaml
+python server.py --config configs/p150.yaml   # or another file in configs/
 ```
 
 Open `http://<host>:8000` (`ssh -L 8000:localhost:8000 <host>` from a laptop). The first start
