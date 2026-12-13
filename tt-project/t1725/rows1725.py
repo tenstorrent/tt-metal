@@ -90,6 +90,14 @@ for arm in (BASE, HEAD):
         f"- {arm}: run.log {'missing' if hits is None else f'{len(hits)} line(s) naming memory trouble or a lost trace'}"
         + ("" if not hits else ": " + " || ".join(hits[:3]))
     )
+    if hits is not None:
+        text = log.read_text(errors="replace").splitlines()
+        oom = sum(bool(re.search(r"Out of Memory|\bOOM\b|bad_alloc", l)) for l in text)
+        out.append(
+            f"- {arm}: {oom} out-of-memory line(s) in run.log (line: 0, so the denoise kept its top rung): "
+            f"{'MISS' if oom else 'PASS'}; the job's own count of 'fallback' lines is the VAE's "
+            f"'conv3d blocking [fallback]' warnings, {sum('conv3d blocking [fallback]' in l for l in text)} here"
+        )
 
 
 def sec(r, key):
