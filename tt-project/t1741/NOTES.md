@@ -201,3 +201,44 @@ Next step at the wake:
    (checked by exact name in run 6927); under `/home/smarton/fasth3/data/t1712` this task only reads.
 6. Remove the packs on the box (`/mnt/raid/smarton/fasth3-d30u08/t1741/pack/`, under `ttp lock --cpu yyz2-d30u08`)
    once the 9 arm frame files are here; ledger #9898: close it then (or leave its 3 d expiry, say so).
+
+### 04:00 PST 12-13 (run 6927, after the 5th compaction): state
+
+- `fin1741b` (detached, `state/runs/6927/fin1741b.rc`): pack done; reuse done 03:53:37 PST: 9 of 9 as-served clips take
+  task 1712's frames (sha256 of the yuv equal on the lane and here), each with task 1712's rule encode and VBench log
+  (`fin/reuse.rows`). fetch of the 9 arm packs started 03:53:38 PST: 26 MB after 131 s, 100 MB after 254 s (about
+  600 KiB/s; 1670 MB in all: about 50 min if the rate holds). Then unpack, measure, score, foldD by themselves.
+- `eq1741` (detached, `state/runs/6927/eq1741.rc`; script `eq1741.sh`, log `/home/smarton/fasth3/data/t1741/eq/eq.log`,
+  last line `EQ_END rc=<n>`): waits for `fin/measure.done`, then makes line A of the 9 arm clips at equal encode
+  (each arm clip's rule encode re-encoded to the video bit rate of Console's clip of the same job kind and seed; the
+  ffmpeg line and the measures of task 1745's `eqenc1745.sh` and `eqmeas1745.sh`, unchanged) and writes `eq/EQ.md`
+  (as served from task 1745's `console-lines/eq35/m`, arm from here). rc 75: the finisher ended before its measure step;
+  after a finisher restart start it again under a new detach name.
+- How line A is read (RULE.txt line 62; `tt-project/t1745/RULE-add-console-1213.txt` lines 47-62 and 84-100): the fixed
+  threshold (each value at most 0.15, seed 44 first, then the three-seed mean) stays in the table; beside it the reading
+  against Console at equal encode: three-seed mean against Console's three-seed mean as delivered, tolerance Console's
+  own spread over its seeds between step 0.01 and cap 0.05: within it level, else better or worse; level or better
+  passes. Console's figures (`tt-project/t1745/eq1745.md`; seeds in the file's order):
+  - first+last, as delivered: text 0.212 (0.232, 0.208, 0.196), leaves 0.206 (0.208, 0.202, 0.208), pulse still 0.008;
+    1x crf17: text 0.235, leaves 0.222.
+  - start picture, as delivered: text 0.840 (0.190, 1.390, 0.940), leaves 0.473 (0.180, 0.740, 0.500); 1x crf17: text
+    0.863, leaves 0.497. (Spread over the cap: tolerance 0.05, name the seed.)
+  - our as-served rows at equal encode (task 1745): first+last one pass 4: text 0.354, leaves 0.274, pulse 0.140 (all
+    worse); start picture two-pass: text 0.257, leaves 0.237 (better); Mystic start picture: text 1.717, leaves 0.900 (worse).
+- Other tolerances against Console (same file): B1 and B3 step 0.1, cap 1.0 grey level; B2 step 0.02, cap 0.20; D
+  subject and background step 0.005, cap 0.02; D imaging_quality step 0.005, cap 0.05. The rule's own lines (RULE.txt
+  lines 13-40) are what the verdict of an arm is read on, per seed; the Console reading goes beside it.
+
+Next step at the wake (both rc files are there):
+1. `tail -n 3 /home/smarton/fasth3/data/t1741/fin/fin.log; tail -n 2 /home/smarton/fasth3/data/t1741/eq/eq.log`.
+   Finisher rc 75 at fetch: start `fin1741.sh` again under a new detach name (`fin1741c`) and `eq1741.sh` under
+   `eq1741b`. rc 75 at score: `retry_when` `tt-project/harness/bin/fasth3-score-bean up`, then `fin1741.sh score`.
+   A failed measure: read `fin/measure.out`, fix `measure1741.sh`, run `fin1741.sh measure score` and `eq1741.sh` again.
+2. Read `measures/<label>/TABLE.md` (three labels), `measures/SECONDS.md` and `eq/EQ.md`; judge every line per seed.
+3. Check the pairs in `/home/smarton/fasth3/private/eros-mystic-levers/` (three labels x three seeds, as served left).
+4. One `ttp note` per pair starting 'ROWS eros-mystic levers:', verdict first; "no person watched".
+5. Remove the packs on the lane (`ttp lock --cpu yyz2-d30u08 -- ssh ... rm -r /mnt/raid/smarton/fasth3-d30u08/t1741/pack`)
+   and close ledger #9898.
+6. result.json: `message` is the whole chat answer; lines `gap:`, `reconcile:`, `verdict:`, `background:`; cells
+   records, eros-stream-4+2, eros-2pass-arm, mystic-2pass; `no_push`; nothing changed for order 5224; the as-served
+   encodes and VBench rows are task 1712's files of the same frames (sha256 equal), the arm encodes are made here.
