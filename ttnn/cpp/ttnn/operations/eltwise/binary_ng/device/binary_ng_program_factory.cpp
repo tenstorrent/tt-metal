@@ -3,6 +3,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 #include "binary_ng_utils.hpp"
+#include "ttnn/core.hpp"
 #include <tt-metalium/work_split.hpp>
 #include "ttnn/operations/cb_utils.hpp"
 #include <tt-metalium/tensor_accessor_args.hpp>
@@ -16,8 +17,12 @@
 #include <tt-metalium/math.hpp>
 
 #include <algorithm>
+#include <string>
+#include <tuple>
+#include <unordered_map>
 #include <variant>
 #include <vector>
+#include <tt_stl/reflection.hpp>
 using namespace tt::tt_metal;
 using ttnn::Tensor;
 
@@ -1442,6 +1447,86 @@ tt::tt_metal::ProgramDescriptor BinaryNgDeviceOperation::ProgramFactory::create_
     return desc;
 }
 
+namespace {
+
+// The per-core arg builder above is a pure function of: the attributes it reads (binary_op_type, is_quant_op,
+// post_activations, rtol, atol, scalar, subtile_broadcast_type, worker_grid), the three tensors' specs and buffer
+// alignments, whether b is given, and which of a / b / c share a buffer (the in-place aliases); everything else it
+// emits is a buffer base address. OverrideMemo records, per cached program, the exact encoding of those inputs at
+// the last full re-apply and where the address slots are, so a hit with the same inputs (every decode step of an
+// eager model) patches the addresses only instead of re-running the builder for every core.
+// One cached program serves every shape (the hash leaves the volume out), so several calls of different shapes can
+// alternate on it: a program keeps up to kMaxMemoKeys recorded arg sets. A hit on the set the program already holds
+// writes the current addresses only. Otherwise it writes the recorded set back (every arg of every core, then the
+// addresses): a copy, where the builder costs ~200 ns per core. "Already holds" is trusted only when the program's
+// runtime id is the one its next enqueue was to get when the memo last wrote it (enqueue stamps every program with a
+// unique, increasing device operation id right after this override), so a Program recycled at the same address, or
+// args rewritten by anything else since, always get the full write-back.
+struct OverrideMemoEntry {
+    std::string key;
+    uint64_t id = 0;  // unique within its program's memo
+    struct Slot {
+        uint8_t kernel;  // 0 reader, 1 writer, 2 compute
+        uint8_t role;    // 0 a, 1 b, 2 c
+        uint16_t x, y;   // logical core
+        uint32_t index;  // arg index
+    };
+    std::vector<Slot> slots;  // the address args
+    struct CoreArgs {
+        uint8_t kernel;
+        uint16_t x, y;
+        std::vector<uint32_t> values;  // every arg the builder wrote (addresses as recorded)
+    };
+    std::vector<CoreArgs> args;
+};
+struct OverrideMemo {
+    static constexpr size_t kMaxMemoKeys = 8;
+    std::vector<OverrideMemoEntry> entries;  // most recently used last
+    uint64_t next_id = 1;
+    uint64_t current_id = 0;          // the entry whose values the memo last wrote (0: none)
+    uint64_t expected_runtime_id = 0;  // the runtime id the program's next enqueue was to get then
+};
+
+void append_override_key(
+    std::string& out,
+    const BinaryNgDeviceOperation::operation_attributes_t& attrs,
+    const Tensor& a,
+    const std::optional<Tensor>& b,
+    const Tensor& c) {
+    using ttsl::hash::detail::append_canonical;
+    append_canonical(out, attrs.binary_op_type);
+    append_canonical(out, attrs.is_quant_op);
+    append_canonical(out, static_cast<uint64_t>(attrs.post_activations.size()));
+    for (const auto& activation : attrs.post_activations) {
+        append_canonical(out, activation);
+    }
+    append_canonical(out, attrs.rtol);
+    append_canonical(out, attrs.atol);
+    append_canonical(out, attrs.scalar);
+    append_canonical(out, attrs.subtile_broadcast_type);
+    append_canonical(out, attrs.worker_grid);
+    const Buffer* ab = a.buffer();
+    const Buffer* bb = b.has_value() ? b->buffer() : nullptr;
+    const Buffer* cb = c.buffer();
+    append_canonical(out, a.tensor_spec());
+    append_canonical(out, ab->alignment());
+    append_canonical(out, static_cast<uint64_t>(ab->aligned_page_size()));
+    append_canonical(out, b.has_value());
+    if (b.has_value()) {
+        append_canonical(out, b->tensor_spec());
+        append_canonical(out, bb->alignment());
+        append_canonical(out, static_cast<uint64_t>(bb->aligned_page_size()));
+    }
+    append_canonical(out, c.tensor_spec());
+    append_canonical(out, cb->alignment());
+    append_canonical(out, static_cast<uint64_t>(cb->aligned_page_size()));
+    append_canonical(out, ab == cb);
+    append_canonical(out, bb != nullptr && bb == cb);
+    append_canonical(out, bb != nullptr && bb == ab);
+}
+
+}  // namespace
+
 void BinaryNgDeviceOperation::ProgramFactory::override_runtime_arguments(
     tt::tt_metal::Program& program,
     const operation_attributes_t& operation_attributes,
@@ -1500,19 +1585,109 @@ void BinaryNgDeviceOperation::ProgramFactory::override_runtime_arguments(
         }
     };
 
-    for_each_core_runtime_args(
-        operation_attributes,
-        a,
-        b,
-        c,
-        [&](const CoreCoord& core,
-            const RuntimeArgList& reader_args,
-            const RuntimeArgList& writer_args,
-            const RuntimeArgList& compute_args) {
-            apply(core_args(reader_args_by_core, core), reader_args);
-            apply(core_args(writer_args_by_core, core), writer_args);
-            apply(core_args(compute_args_by_core, core), compute_args);
-        });
+    // Per thread and program address: an entry is replayed only for its exact key, and replaying writes every arg the
+    // deterministic builder writes for that key, so an entry left by a Program recycled at the same address is
+    // harmless.
+    thread_local std::unordered_map<const tt::tt_metal::Program*, OverrideMemo> memos;
+    thread_local std::string key;
+    key.clear();
+    append_override_key(key, operation_attributes, a, b, c);
+    tt::tt_metal::Buffer* role_buffers[3] = {a.buffer(), b.has_value() ? b->buffer() : nullptr, c.buffer()};
+    auto& memo = memos[&program];
+    std::vector<std::vector<tt::tt_metal::RuntimeArgsData>>* tables[3] = {
+        &reader_args_by_core, &writer_args_by_core, &compute_args_by_core};
+    auto found = std::find_if(
+        memo.entries.begin(), memo.entries.end(), [&](const OverrideMemoEntry& e) { return e.key == key; });
+    if (found != memo.entries.end()) {
+        if (std::next(found) != memo.entries.end()) {
+            std::rotate(found, std::next(found), memo.entries.end());  // most recently used last
+        }
+        const OverrideMemoEntry& entry = memo.entries.back();
+        const bool holds_entry = memo.current_id == entry.id &&
+                                 static_cast<int64_t>(program.get_runtime_id()) ==
+                                     static_cast<int64_t>(memo.expected_runtime_id);
+        if (!holds_entry) {
+            for (const auto& core_set : entry.args) {
+                auto& data = core_args(*tables[core_set.kernel], CoreCoord(core_set.x, core_set.y));
+                TT_FATAL(
+                    core_set.values.size() <= data.size(),
+                    "binary_ng runtime-arg override writes {} args into a slot of {}",
+                    core_set.values.size(),
+                    data.size());
+                for (uint32_t arg_idx = 0; arg_idx < static_cast<uint32_t>(core_set.values.size()); ++arg_idx) {
+                    data[arg_idx] = core_set.values[arg_idx];
+                }
+            }
+        }
+        memo.current_id = entry.id;
+        for (const auto& slot : entry.slots) {
+            core_args(*tables[slot.kernel], CoreCoord(slot.x, slot.y))[slot.index] =
+                static_cast<uint32_t>(role_buffers[slot.role]->address());
+        }
+    } else {
+        OverrideMemoEntry entry;
+        entry.key = key;
+        entry.id = memo.next_id++;
+        bool memoizable = true;
+        auto record = [&](uint8_t kernel, const CoreCoord& core, const RuntimeArgList& args) {
+            if (core.x > 0xFFFF || core.y > 0xFFFF) {
+                memoizable = false;
+                return;
+            }
+            OverrideMemoEntry::CoreArgs core_set{kernel, static_cast<uint16_t>(core.x), static_cast<uint16_t>(core.y), {}};
+            core_set.values.reserve(args.size());
+            for (uint32_t arg_idx = 0; arg_idx < static_cast<uint32_t>(args.size()); ++arg_idx) {
+                if (const auto* buffer = std::get_if<tt::tt_metal::Buffer*>(&args[arg_idx])) {
+                    uint8_t role = 3;
+                    for (uint8_t r = 0; r < 3; ++r) {
+                        if (*buffer != nullptr && *buffer == role_buffers[r]) {
+                            role = r;
+                            break;
+                        }
+                    }
+                    if (role == 3) {
+                        memoizable = false;  // an address of another buffer: re-run the builder every time
+                        core_set.values.push_back(0);
+                        continue;
+                    }
+                    entry.slots.push_back(
+                        {kernel, role, static_cast<uint16_t>(core.x), static_cast<uint16_t>(core.y), arg_idx});
+                    core_set.values.push_back(static_cast<uint32_t>((*buffer)->address()));
+                } else {
+                    core_set.values.push_back(std::get<uint32_t>(args[arg_idx]));
+                }
+            }
+            entry.args.push_back(std::move(core_set));
+        };
+        for_each_core_runtime_args(
+            operation_attributes,
+            a,
+            b,
+            c,
+            [&](const CoreCoord& core,
+                const RuntimeArgList& reader_args,
+                const RuntimeArgList& writer_args,
+                const RuntimeArgList& compute_args) {
+                apply(core_args(reader_args_by_core, core), reader_args);
+                apply(core_args(writer_args_by_core, core), writer_args);
+                apply(core_args(compute_args_by_core, core), compute_args);
+                if (memoizable) {
+                    record(0, core, reader_args);
+                    record(1, core, writer_args);
+                    record(2, core, compute_args);
+                }
+            });
+        memo.current_id = memoizable ? entry.id : 0;
+        if (memoizable) {
+            if (memo.entries.size() >= OverrideMemo::kMaxMemoKeys) {
+                memo.entries.erase(memo.entries.begin());  // the least recently used
+            }
+            memo.entries.push_back(std::move(entry));
+        }
+    }
+
+    // The id ttnn's enqueue stamps on this program next (fetch_and_increment right after this override).
+    memo.expected_runtime_id = static_cast<uint64_t>(ttnn::CoreIDs::instance().get_device_operation_id());
 
     // Re-point tensor-backed (globally-allocated) circular buffers at the CURRENT buffers, by CBIndex.
     // binary_ng convention: c_0 = input_a, c_1 = input_b, c_2 = output.  Addressing by CBIndex (not by
