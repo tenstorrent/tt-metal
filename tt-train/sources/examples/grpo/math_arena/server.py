@@ -75,27 +75,10 @@ def create_app(models, engines):
 
     from engine import engine_main
 
-    ctx = mp.get_context("spawn")
-    out_q, cancel = ctx.Queue(), ctx.Event()
-    procs = []
-    for e in engines:
-        in_q = ctx.Queue()
-        proc = ctx.Process(target=engine_main, args=(e, in_q, out_q, cancel), daemon=True)
-        proc.start()
-        procs.append((proc, in_q))
     states = ["starting"] * len(engines)
-    model_ids = [m["id"] for m in models]
-    chips = [e["mesh_shape"][0] * e["mesh_shape"][1] for e in engines]
-    num_chips = sum(chips)
-    # chip number across all engines, shown on each card
-    device_of = {mid: sum(chips[: e["index"]]) + dev for e in engines for mid, dev in e["placement"].items()}
-
-    app = FastAPI()
-    lock = asyncio.Lock()  # one question at a time: every model runs at batch 1
     listeners = {}  # job_id -> (loop, asyncio.Queue)
-    background = set()
 
-    def pump():
+    def pump(out_q):
         while True:
             job_id, mid, kind, data = out_q.get()
             if kind == "status":  # mid is the engine index here
@@ -106,7 +89,25 @@ def create_app(models, engines):
                 loop, q = target
                 loop.call_soon_threadsafe(q.put_nowait, (mid, kind, data))
 
-    threading.Thread(target=pump, daemon=True).start()
+    ctx = mp.get_context("spawn")
+    cancel = ctx.Event()
+    procs = []
+    for e in engines:
+        in_q, out_q = ctx.Queue(), ctx.Queue()  # a killed engine can break its own out_q, not the others'
+        proc = ctx.Process(target=engine_main, args=(e, in_q, out_q, cancel), daemon=True)
+        proc.start()
+        procs.append((proc, in_q))
+        threading.Thread(target=pump, args=(out_q,), daemon=True).start()
+    engine_of = {mid: e["index"] for e in engines for mid in e["placement"]}
+    model_ids = [m["id"] for m in models]
+    chips = [e["mesh_shape"][0] * e["mesh_shape"][1] for e in engines]
+    num_chips = sum(chips)
+    # chip number across all engines, shown on each card
+    device_of = {mid: sum(chips[: e["index"]]) + dev for e in engines for mid, dev in e["placement"].items()}
+
+    app = FastAPI()
+    lock = asyncio.Lock()  # one question at a time: every model runs at batch 1
+    background = set()
 
     @app.get("/api/problem")
     def api_problem(name: str = Query("gsm8k", alias="set")):
@@ -166,12 +167,24 @@ def create_app(models, engines):
             cancel.clear()
             for _, in_q in procs:
                 in_q.put(job)
-            remaining = set(model_ids)
+            remaining, stopped = set(model_ids), set()
+
+            async def next_event():
+                """The next event of this question. The models of an engine that stopped get error and done."""
+                while True:
+                    try:
+                        return await asyncio.wait_for(q.get(), timeout=1)
+                    except asyncio.TimeoutError:
+                        for mid in remaining - stopped:
+                            if not procs[engine_of[mid]][0].is_alive():
+                                stopped.add(mid)
+                                q.put_nowait((mid, "error", "the engine process stopped, see the server log"))
+                                q.put_nowait((mid, "done", {"stop": "error"}))
 
             async def drain():  # wait for every model to finish before the next question starts
                 try:
                     while remaining:
-                        mid, kind, _ = await q.get()
+                        mid, kind, _ = await next_event()
                         if kind == "done":
                             remaining.discard(mid)
                 finally:
@@ -180,7 +193,7 @@ def create_app(models, engines):
 
             try:
                 while remaining:
-                    mid, kind, data = await q.get()
+                    mid, kind, data = await next_event()
                     if kind == "done":
                         remaining.discard(mid)
                     yield f"data: {json.dumps({'model': mid, 'kind': kind, 'data': data})}\n\n"
