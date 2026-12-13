@@ -192,3 +192,17 @@ Exact next step (wake, when probe1749.sh passes):
    against the picture; note 'ROWS voice card file'. A second ledger entry if cache/dit got new weight caches.
 5. Final hand-off with `message` for chat c3897f6: table, earlier-figure lines, card read with cites, card rows, whether
    the line for users changes.
+
+## State at 03:20 PST 12-13 (run 6915, after its 3rd compaction)
+Done: chain read (CHAIN END 03:00:54 PST, 7 jobs, none failed); table (table1749.py -> data/t1749/table.txt);
+frame-0 check of all 72 timed clips and the opening frames of the 6 card clips (frames1749.py, run on
+yyz2-d30u08 with the box venv's python -I); card clips measured on yyz2-c31u02 (measure1735.py, folder
+/mnt/raid/smarton/fasth3-t1749, ledger 9896) -> data/t1749/out/measures-card-{v1t,file}.jsonl.
+The whole deliverable (table, earlier-figure lines, card read, card rows, line for users) is RESULTS.md here
+(source with link tokens: data/t1749/msg/results.src.md).
+Card rows: speaker similarity to voice A v1t 0.685 0.535 0.620, card file 0.808 0.816 0.759 (bar 0.68).
+Next: post notes 'ROWS voice overhead table' and 'ROWS voice card file' (from RESULTS.md), box-hours for
+yyz2-d30u08, check the box's cache/dit for new weight caches of the card job (ledger entry if any), then
+result.json of run 6915 with RESULTS.md as `message`, cells table-lightx2v table-erosmax earlier-figures
+card-read card-job, no_push, follow-ups (upstream guard text; card file as ErosMax reference transformer after a
+wider check; reference route encodes the text on every clip; confirm row c on the landed tip 3dba04a274bc).
