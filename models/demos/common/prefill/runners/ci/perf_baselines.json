@@ -187,7 +187,7 @@
         },
         "8kw": {
           "@2k": {
-            "throughput_tok_s": 88104,
+            "throughput_tok_s": 89355,
             "chunk_time_ms": 183
           },
           "@50k": {
@@ -315,7 +315,7 @@
         },
         "14kw": {
           "@2k": {
-            "throughput_tok_s": 28190,
+            "throughput_tok_s": 28635,
             "chunk_time_ms": 169
           },
           "@50k": {
@@ -709,7 +709,7 @@
         },
         "14kw": {
           "@2k": {
-            "throughput_tok_s": 39885,
+            "throughput_tok_s": 43805,
             "chunk_time_ms": 88
           },
           "@50k": {
@@ -905,7 +905,7 @@
         },
         "14kw": {
           "@2k": {
-            "throughput_tok_s": 70229,
+            "throughput_tok_s": 70843,
             "chunk_time_ms": 67
           },
           "@50k": {
@@ -1086,7 +1086,7 @@
         },
         "8kw": {
           "@2k": {
-            "throughput_tok_s": 44557,
+            "throughput_tok_s": 44394,
             "chunk_time_ms": 351
           },
           "@50k": {

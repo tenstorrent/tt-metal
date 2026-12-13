@@ -291,15 +291,25 @@ def test_packed_tail_probe_includes_the_short_final_forward():
 
 
 @pytest.mark.parametrize("cpf", [2, 4, 8])
-def test_packed_tps_uses_eight_forward_intervals(cpf):
+def test_packed_tps_forward_windows(cpf):
     from models.demos.common.prefill.runners.ci.summarize_ci_run import _perf_metrics
 
     # Uneven retires make the exact endpoints observable, including near either edge.
     spans = [(i, i**2 + 1, 24) for i in range(21) for _ in range(cpf)]
     probes = {0, 10 * cpf + 1, 21 * cpf - 1}
     _, rec = _perf_metrics(spans, 2560, 2, probes, chunks_per_forward=cpf)
-    expected = [8 * cpf * 2560 / (hi**2 - lo**2) for lo, hi in [(0, 8), (6, 14), (12, 20)]]
+    windows = [(0, 6 if cpf == 4 else 8), (6, 14), (12, 20)]
+    expected = [(hi - lo) * cpf * 2560 / (hi**2 - lo**2) for lo, hi in windows]
     assert list(rec["throughput_tok_s"].values()) == pytest.approx(expected)
+
+
+def test_batch_four_first_probe_excludes_the_last_two_intervals_of_50k():
+    from models.demos.common.prefill.runners.ci.summarize_ci_run import _perf_metrics
+
+    # The last two intervals take twice as long. Only the 50k probe should include them.
+    spans = [(i, i + 1 + max(0, i - 6), 24) for i in range(9) for _ in range(4)]
+    _, rec = _perf_metrics(spans, 2560, 2, {0, 19}, chunks_per_forward=4)
+    assert rec["throughput_tok_s"] == {"@2k": 6 * 10240 / 6, "@50k": 8 * 10240 / 10}
 
 
 def test_packed_tps_separates_pipeline_drain():

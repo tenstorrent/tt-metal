@@ -59,6 +59,7 @@ _OUTPUT_CHECK = re.compile(r"\[pp rank (\d+)\] OUTPUT_FINITE_CHECK (ok|FAIL)")
 
 # Count retire intervals in forwards because a packed forward retires all its chunks together.
 _TPUT_WINDOW = 8
+_PACKED_START_WINDOW = 6
 
 
 def _log_files(root):
@@ -590,9 +591,11 @@ def _perf_metrics(spans, chunk_size, pipeline_ranks, probe_chunks=None, chunks_p
         at = d // cpf
         left = max(0, at - _TPUT_WINDOW // 2)
         if cpf > 1:
-            # Shift packed windows inward at either edge, using every interval on short requests.
-            left = min(left, max(0, last - _TPUT_WINDOW))
-            right = min(last, left + _TPUT_WINDOW)
+            # At four chunks per forward, shifting eight intervals inward would make the
+            # first probe (@2k) identical to @50k. Use six at the start to keep them distinct.
+            width = _PACKED_START_WINDOW if d == 0 and cpf == 4 else _TPUT_WINDOW
+            left = min(left, max(0, last - width))
+            right = min(last, left + width)
         else:
             right = min(last, at + _TPUT_WINDOW // 2)
         tput = rate(left, right)
