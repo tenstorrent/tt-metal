@@ -79,3 +79,29 @@ added to `--after` and the wait goes on.
   in the script and commit it with tp-commit.
 - When the row is in, also read from it: the encoder load of the first audio-ref request (0.0 s means the warm-up
   carried the audio reference), and the tree and keep_audio_encoder setting of the worker.
+
+## Run 6939, 04:27-04:40 PST 12-13: served rows read, table finished with what exists (done)
+
+Order: coordinator update 04:25 PST (do not wait for more; table, one reply, ROWS note, done by 05:30 PST).
+
+- Read (read only): the serving project's `runs/32774/vr/rows.jsonl` (request log) and
+  `runs/33017/measures-serve-f301-s43.jsonl` (its scores with our measure1735.py). The clips folder of its note
+  e4a5316811038be3 (`runs/32774/vr/clips`) was empty at 04:27 PST: nothing scored again by us.
+- Table: `/home/smarton/fasth3/private/audio-ref/STAGE-TABLE-1707.md`, new section 'Served rows, state 04:32 PST
+  12-13' (before 'Twin check') and the served-worker bullets of 'Not known' rewritten (each empty cell with its reason).
+- Served rows are ErosMax on f301, tree 54bc1bd94258: none of b59f548ea540, 2e1ce1686eb7, a03c58046a92,
+  a23a4f6660ac is an ancestor (b81e9c0ca24f and tip 3dba04a274bc hold all four). So no keep_audio_encoder
+  confirmation: no serving box runs a tree with the cuts (f201's move to b81e9c0ca24f refused, kernels cold).
+- Wall seconds (total_s, queued to done; gen_s 0.0 on every row, worker log needs root): text job 18.1 / 16.8 /
+  18.0 (first 20.8); reference route no sound 22.2 / 25.8 (first 27.1); voice A new 45.9 (worker's first audio
+  reference) / 28.0; A again 30.2 / 28.3; voice B new 25.9 / 36.5 (logged as a 5 s request).
+- Lines: 1.0 s (first against warm) misses on the served tree (+16 to +20 s). 0.5 s (warm against plain twin) is
+  not readable from served rows (spread about 4 s, no plain first+last clip, no device seconds); task 1749's device
+  rows: +1.6 s on the served tree, +0.28 to +0.44 s repeated and +1.1 to +1.3 s new on b81e9c0ca24f, +0.45 to
+  +0.64 s new with the warm-up at load.
+- Voice as served: A 0.62 (s42), 0.60 (s43); B on the man 0.03, 0.05; no sound -0.06, -0.07. Bar 0.68.
+- Reply sent on e4a5316811038be3 (filed as 47c67a735ecb116d, 973 characters; text in `reply-e4a53168.txt`), with
+  the one question: what f201's move to the newer tree needs from us.
+- ROWS note sent ("ROWS served voice: ...").
+- Open on the serving side (not waited for): seed 44, the woman scene, LightX2V served rows, f201 rows on
+  b81e9c0ca24f or later with keep_audio_encoder, device seconds a clip, voice B seed 43 as a 10 s clip.
