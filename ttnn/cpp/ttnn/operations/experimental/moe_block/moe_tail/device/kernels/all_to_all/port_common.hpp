@@ -42,7 +42,22 @@ constexpr uint32_t CB_Z_READY = 5, ZERO_GATE_SEM = 0;
 // bank_offset + pages_per_run num_dram_banks, ..): callback(run_first_page, pages)
 template <typename Callback>
 FORCE_INLINE void for_each_run(
-    uint32_t block_tiles, uint32_t link, uint32_t num_links, uint32_t part, Callback&& callback) {
+    uint32_t block_tiles,
+    uint32_t link,
+    uint32_t num_links,
+    uint32_t part,
+    uint32_t destination_index,
+    Callback&& callback) {
+    if constexpr (resident) {
+        // Each link visits four banks twice. Rotate the second destination by one bank
+        // on this link so the two inbound streams do not issue in lockstep.
+        static_assert(!resident || (pages_per_run == 3 && num_dram_banks == 8 && runs_per_group == 1));
+        for (uint32_t packet = 0; packet < 8; ++packet) {
+            const uint32_t bank = link + 2 * ((packet + destination_index) % 4);
+            callback(bank + (packet / 4) * pages_per_run * num_dram_banks, pages_per_run);
+        }
+        return;
+    }
     const uint32_t banks_used = block_tiles < num_dram_banks ? block_tiles : num_dram_banks;
     const uint32_t my_offsets = banks_used > link ? (banks_used - link + num_links - 1) / num_links : 0;
     const uint32_t first_offset = part == 2 ? my_offsets / 2 : 0, end_offset = part == 1 ? my_offsets / 2 : my_offsets;

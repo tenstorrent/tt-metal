@@ -142,6 +142,13 @@ struct TailAllToAllPlan {
     bool ring = false;
     uint32_t num_links = 0;
     TailSchedule schedule;
+
+    // The worker-to-port path needs six workers per destination and eight packets per link.
+    bool supports_resident_output() const {
+        return ring && geometry.tp_size == 4 && num_links == 2 && geometry.block_tiles == 48 &&
+               geometry.num_dram_banks == 8 && geometry.pages_per_run == 3 && geometry.worker_columns == 8;
+    }
+
     // port core of (chip, direction, link); only directions with a neighbour
     std::map<std::tuple<ChipCoord, TailDirection, uint32_t>, tt::tt_metal::CoreCoord> ports;
     tt::tt_metal::CoreRangeSet port_union;  // every chip's port cores (the persistent words live there)

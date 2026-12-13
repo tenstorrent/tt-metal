@@ -340,6 +340,21 @@ std::shared_ptr<const TailAllToAllPlan> make_tail_all_to_all_plan(
     }
     plan->port_union = CoreRangeSet(ranges);
     const auto grid = mesh.compute_with_storage_grid_size();
+    // Keep the two sets of 12 readers off the port rows. Stagger them three rows apart
+    // in each column so that DRAM returns and port traffic use different NoC links.
+    if (plan->supports_resident_output() && grid.x >= 12 && grid.y >= 10) {
+        for (uint32_t band = 0; band < 2; ++band) {
+            for (uint32_t x = 0; x < 12; ++x) {
+                const uint32_t y = 2 + (x + 3 * band) % 8;
+                if (!taken.contains({y, x})) {
+                    plan->workers.emplace_back(x, y);
+                }
+            }
+        }
+        if (plan->workers.size() != geometry.num_workers) {
+            plan->workers.clear();  // A port overlaps the pattern. Use the general placement below.
+        }
+    }
     for (uint32_t y = 0; y < grid.y && plan->workers.size() < geometry.num_workers; ++y) {
         for (uint32_t x = 0; x < grid.x && plan->workers.size() < geometry.num_workers; ++x) {
             if (!taken.contains({y, x})) {
