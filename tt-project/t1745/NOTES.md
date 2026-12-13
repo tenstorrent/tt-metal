@@ -117,3 +117,10 @@ reading per job kind goes in the first sentence of the note `ROWS console lines,
 The hand-off of 01:10 PST waits on fd1745's encoded-clip files (measures/fd-pulse-ttc-e-enc.table.txt is the last of
 them), not on the whole chain: the next run sends the Flash note first, then the 14-row table once `CHAIN-END` is in
 chain1745.log (if the chain still runs then: hand off `waiting` on chain1745.rc with on-disk state as it is).
+
+## State 01:40 PST 12-13 (run 6886, after the 5185 equal-encode order)
+- Addendum line for the equal encode: committed 7cab868ca474. Console video bit rates (bit/s): picture a s42/43/44 1732303/1713331/1443279; first+last e 1486814/1420562/1523543; text ex4s-t 3079633/3035197/3137370; text mos-t 3583410/3683206/3511952.
+- eqenc1745.sh (detached as eqenc1745b, log state/runs/6886/eqenc1745b.log) re-encodes ours (t1712 enc clips and the Flash arms and stock twins) at Console's rate of the same kind and seed to data/console-lines/eq/; jobs in eq/jobs.tsv, done list eq/LIST.tsv. It waits behind fd1745/chain1745 (fasth3-cpu is one process a task).
+- eqmeas1745.sh (detached as eqmeas1745) starts when eqenc1745b.rc exists: figures to eq/m/.
+- Next: fd1745 and chain1745 end; read stills, write lineE1745.json; extend the table (eq-enc and delivered columns, three Flash rows); ROWS notes; DONE.
+- 5191 (voice overhead chain) does not touch this task.
