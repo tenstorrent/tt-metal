@@ -90,11 +90,11 @@ void kernel_main() {
     // All grid points in one grid stick are in the same batch
     const uint32_t starting_batch = global_grid_stick_start / grid_hw;
 
-    // Zero out input DFB to handle invalid coordinates properly
+    // Zero out the input and scalar DFBs to handle invalid coordinates and unwritten weights properly
     Noc noc;
     DataflowBuffer input_dfb(dfb::in);
     DataflowBuffer scalar_dfb(dfb::scalar);
-    zero_out_input_dfb(noc, input_dfb);
+    zero_out_input_and_scalar_dfbs(noc, input_dfb, scalar_dfb);
 
     // This core's grid shard, read in place. It was written by the host or another core's NoC writes,
     // which bypass the DM cache on Quasar, so hold a lock over the whole shard: acquiring it invalidates

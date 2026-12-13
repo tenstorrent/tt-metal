@@ -595,7 +595,12 @@ targets:
               decode_t/s: 19.9096
               prefill_t/s: 219.4321
               prefill_time_to_token: 0.3965
-              compile_decode: 48.0716
+              # Cold JIT compile time follows the WH perf host, not the code: All Model Tests 2026-12-04..08 measured
+              # compile_decode 46.7-47.4 s on f10cs07 and 54.0-55.3 s on f10cs05 / f10cs06 / f10cs08 (decode t/s equal),
+              # also on PRs that do not touch Gemma 4; 48.07 +/-15 % (upper 55.28 s) failed f10cs06 at 55.32 s. Centred
+              # between the hosts with a +/-20 % band, as the 31B entry.
+              compile_decode: 51.0
+              compile_decode_tolerance: 0.20
               # Mean of the 11-24..11-26 scheduled runs (53.25 s on f10cs09, 64.67 / 64.82 s on f10cs06 / f10cs08).
               compile_prefill: 60.91
               # Widened to +/-30% (default is +/-15%): compile_prefill is cache-sensitive
@@ -642,7 +647,12 @@ targets:
               prefill_t_s_tolerance: 0.20
               prefill_time_to_token: 0.185
               prefill_time_to_token_tolerance: 0.20
-              compile_decode: 33.7187
+              # Cold JIT compile time follows the WH perf host, not the code: All Model Tests 2026-12-04..08 measured
+              # compile_decode 34.5-35.6 s on f10cs09 and 40.7-42.5 s on f10cs05 / f10cs08 (compile_prefill ~15 % slower
+              # there too, decode t/s equal), also on PRs that do not touch Gemma 4, so 33.72 +/-15 % failed every
+              # f10cs05 / f10cs08 run. Centred between the hosts with a +/-20 % band.
+              compile_decode: 38.5
+              compile_decode_tolerance: 0.20
               # Cold JIT compile on the WH perf runners swings between runs: 39.15 s (earlier), 32.89 s
               # (run 40213776008), 38.57 s (run 40227270371); centred between the last two and widened to
               # +/-30% (same precedent as the 26B wh_llmbox_perf compile_prefill).

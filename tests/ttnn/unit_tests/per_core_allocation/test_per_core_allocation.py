@@ -674,3 +674,27 @@ def test_triangle_allocation_then_uniform_sharded(device):
     for i in range(num_cores):
         assert triangle_tensors[i].is_allocated()
     assert sharded_tensor.is_allocated()
+
+
+@requires_hybrid_allocator
+@pytest.mark.parametrize(
+    "shape, view_shape",
+    [
+        ((64, 64), [128, 32]),
+        # The view's 192-byte rows don't divide the source's 8192-byte buffer, so building the view buffer would fail
+        # with a page size error; the per-core check runs first.
+        ((64, 48), [32, 96]),
+    ],
+)
+def test_per_core_view_is_rejected(device, expect_error, shape, view_shape):
+    core = ttnn.CoreCoord(0, 0)
+    shard_spec = ttnn.ShardSpec(
+        ttnn.CoreRangeSet([ttnn.CoreRange(core, core)]), [64, 64], ttnn.ShardOrientation.ROW_MAJOR
+    )
+    config = ttnn.MemoryConfig(ttnn.TensorMemoryLayout.HEIGHT_SHARDED, ttnn.BufferType.L1, shard_spec)
+    config.experimental_set_per_core_allocation(True)
+    owner = ttnn.from_torch(
+        torch.randn(*shape, dtype=torch.bfloat16), layout=ttnn.ROW_MAJOR_LAYOUT, device=device, memory_config=config
+    )
+    with expect_error(RuntimeError, "per-core allocated tensor"):
+        ttnn.experimental.view(owner, view_shape)

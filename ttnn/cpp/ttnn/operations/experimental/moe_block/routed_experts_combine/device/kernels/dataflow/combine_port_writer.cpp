@@ -75,9 +75,12 @@ constexpr uint32_t CRED_THR = get_named_compile_time_arg_val(combine_names::kRet
 // (idle: CRED_IDLE rows, or CRED_AGE cycles old)
 constexpr uint32_t CRED_IDLE = get_named_compile_time_arg_val(combine_names::kIdleSnapshotRows),
                    CRED_AGE = get_named_compile_time_arg_val(combine_names::kIdleSnapshotAgeCycles);
-constexpr uint32_t LASTPB = row_bytes;  // the row's 32 B trailer (one fabric packet a row)
+constexpr uint32_t LASTPB = row_bytes;  // the row's 32 B trailer (sent with its last fabric packet)
 // rotating row headers: flush (and pop the sent pages) every NH
 constexpr uint32_t NH = get_named_compile_time_arg_val(combine_names::kRowHeaderCount);
+// split rows: fabric packets a row (2 when the payload holds only half a row + the trailer; the last carries it)
+constexpr uint32_t row_pieces = get_named_compile_time_arg_val(combine_names::kRowPieces);
+static_assert(row_pieces >= 1 && row_pieces <= NH, "a row's headers");
 constexpr uint32_t HSZ = get_named_compile_time_arg_val(combine_names::kRowHeaderStride);
 static_assert(sizeof(PACKET_HEADER_TYPE) <= HSZ, "header stride");
 constexpr uint32_t HW = sizeof(PACKET_HEADER_TYPE) / 4;
@@ -229,7 +232,7 @@ void kernel_main() {
         const auto hcg = TensorAccessor(hc_args, hc_addr, HBLK + 64);
         volatile tt_l1_ptr uint32_t* kw =
             reinterpret_cast<volatile tt_l1_ptr uint32_t*>(area + MISC) + combine_formats::kMiscHeaderCacheKey;
-        const uint32_t key = 0x48C00000u ^ (me << 8) ^ (lnk << 16) ^ N;
+        const uint32_t key = 0x48C00000u ^ (me << 8) ^ (lnk << 16) ^ N ^ (NH << 25);  // (NH: row_header_count)
         noc_async_read(hcg.get_noc_addr(hc_page, HBLK), reinterpret_cast<uint32_t>(kw), 64);
         noc_async_read_barrier();
         invalidate_l1_cache();
@@ -285,28 +288,35 @@ void kernel_main() {
     const uint32_t hbase =
         reinterpret_cast<volatile tt_l1_ptr uint32_t*>(area + MISC)[combine_formats::kMiscPortHandoffBase];
     uint32_t hgranted = 0, hpushed = 0, wr_i = 0;
+    // the injection ring's pages popped this call (flush); with the accumulators on the ports this RISC also pushes
+    // them (the hand-off), so the ring's occupancy is known here: the grants and the window scan count instead of
+    // reading the CB's registers once a page every loop turn (most of a heavy port's hand-off time; it binds with split
+    // rows)
+    uint32_t popped = 0;
+    const uint32_t ring_pages = get_local_cb_interface(cb_inj).fifo_num_pages;
     // the hand-off receiver's step (as combine_port_reader): grant ring slots, push rows every writer has landed
     auto hand_off = [&]() {
         if (!accumulators_on_ports || hpushed >= n_inj) {
             return;
         }
         const uint32_t want = hpushed + hQ < n_inj ? hpushed + hQ : n_inj;
-        uint32_t g = hgranted;
-        while (g < want && cb_pages_reservable_at_back(cb_inj, g - hpushed + 1)) {
-            ++g;
-        }
+        // (room for rows up to g: g - hpushed + 1 pages reservable <=> g < popped + ring_pages)
+        uint32_t g = popped + ring_pages < want ? popped + ring_pages : want;
+        g = g > hgranted ? g : hgranted;
         if (g > hgranted && (g - hgranted >= 8 || g == want)) {
             for (uint32_t w = 0; w < hW; ++w) {
                 noc_semaphore_inc(get_noc_addr(hwx[w], hwy[w], hwords + 4 * hdid), g - hgranted);
             }
             hgranted = g;
         }
-        uint32_t m = 0xFFFFFFFF;
-        for (uint32_t w = 0; w < hW; ++w) {
+        // push the granted rows every writer has landed; the scan stops at the first writer that has not landed the
+        // next one (nothing to push this turn), and there is none while nothing granted is waiting
+        uint32_t m = hgranted;
+        for (uint32_t w = 0; w < hW && m > hpushed; ++w) {
             const uint32_t v = hland[w] - hbase;
             m = v < m ? v : m;
         }
-        while (hpushed < m && hpushed < hgranted) {
+        while (hpushed < m) {
             cb_push_back(cb_inj, 1);
             ++hpushed;
         }
@@ -386,6 +396,7 @@ void kernel_main() {
         while (sentm & 1u) {
             cb_pop_front(cb_inj, 1);
             sentm >>= 1;
+            ++popped;
         }
         unflushed = 0;
     };
@@ -545,35 +556,46 @@ void kernel_main() {
         } else {
             dn = get_noc_addr(accumulator_x(home, o), accumulator_y(home, o), area + RINGS + dst * SLOT);
         }
-        constexpr uint32_t pb = row_bytes + 32;
-        auto* h = hdr_at(home, sent % NH);
-        h->to_noc_unicast_write(NocUnicastCommandHeader{dn}, pb);
-        conn.wait_for_empty_write_slot();
-        conn.send_current_slot_non_blocking(src, pb, reinterpret_cast<uint32_t>(h));
-        ++sent;
-        ++unflushed;
+        constexpr uint32_t piece_bytes = row_bytes / row_pieces;
+        for (uint32_t p = 0; p < row_pieces; ++p) {  // (the caller left room for all its headers: never a flush in
+                                                     // here - it would shift the skip-ahead mask under the caller)
+            const uint32_t packet_bytes = piece_bytes + (p + 1 == row_pieces ? 32 : 0);
+            auto* h = hdr_at(home, sent % NH);
+            h->to_noc_unicast_write(NocUnicastCommandHeader{dn + p * piece_bytes}, packet_bytes);
+            conn.wait_for_empty_write_slot();
+            conn.send_current_slot_non_blocking(src + p * piece_bytes, packet_bytes, reinterpret_cast<uint32_t>(h));
+            ++sent;
+            ++unflushed;
+        }
         used[ci] = u + 1;
         return true;
     };
 
+    // credits are polled (any_ret: every source's consumed count) every kCreditPollTurns-th loop turn and on idle
+    // turns: polling every turn was ~130 us of a heavy port's loop (GLM-5.3 4x4 [RING,RING] 10240), for the same
+    // packets
+    constexpr uint32_t kCreditPollTurns = 8;
+    uint32_t turn = 0;
     while (inj_done < n_inj || returned - ret0 < n_ret || acc_on_ports_more() || lay_pend) {
         bool did = false;
         invalidate_l1_cache();
         hand_off();
         write_out();
-        const uint32_t tot = any_ret();
-        const bool pending = tot != returned;
+        const bool credit_turn = ++turn % kCreditPollTurns == 0;
+        bool pending = credit_turn && any_ret() != returned;
         if (pending && unflushed < NH) {
             give_back(false);
         }
         if (lay_pend) {
             send_layouts();
         }
-        for (uint32_t j = 0; j < WIN && unflushed < NH && inj_done < n_inj; ++j) {
+        // (from the window's first unsent row; the ring's complete rows: hpushed - popped when this RISC pushes them)
+        const uint32_t j0 = sentm == 0xFFFFFFFFu ? WIN : static_cast<uint32_t>(__builtin_ctz(~sentm));
+        for (uint32_t j = j0; j < WIN && unflushed + row_pieces <= NH && inj_done < n_inj; ++j) {
             if (sentm >> j & 1u) {
                 continue;
             }
-            if (!cb_pages_available_at_front(cb_inj, j + 1)) {
+            if (accumulators_on_ports ? j >= hpushed - popped : !cb_pages_available_at_front(cb_inj, j + 1)) {
                 break;
             }
             uint32_t src = get_read_ptr(cb_inj) + j * ISLOT;
@@ -587,9 +609,12 @@ void kernel_main() {
                 did = true;
             }
         }
-        if (unflushed >= NH || (!did && unflushed)) {
+        if (unflushed + row_pieces > NH || (!did && unflushed)) {
             flush();
             did = true;
+        }
+        if (!did && !credit_turn) {
+            pending = any_ret() != returned;
         }
         if (!did && pending) {
             give_back(true);

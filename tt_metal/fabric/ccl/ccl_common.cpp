@@ -52,16 +52,16 @@ tt::tt_metal::KernelHandle generate_edm_kernel(
     const tt::tt_metal::DataMovementProcessor risc_id,
     tt::tt_metal::NOC noc_id) {
     edm_builder.dump_to_log();
-    const auto [eth_sender_ct_args, named_ct_args] = edm_builder.get_compile_time_args((uint32_t)risc_id);
+    const auto named_ct_args = edm_builder.get_compile_time_args((uint32_t)risc_id);
     return generate_erisc_datamover_kernel(tt::tt_fabric::FabricEriscDatamoverKernelConfig{
         .program = program,
         .kernel_path = "tt_metal/fabric/impl/kernels/edm_fabric/fabric_erisc_router.cpp",
         .eth_core = eth_core,
         .risc_id = risc_id,
         .noc_id = noc_id,
-        .compile_time_args = eth_sender_ct_args,
+        .compile_time_args = {},
         .named_compile_time_args = named_ct_args,
-        .runtime_args = edm_builder.get_runtime_args(),
+        .runtime_args = edm_builder.get_runtime_args((uint32_t)risc_id),
         .opt_level = tt::tt_metal::KernelBuildOptLevel::O3,
     });
 }

@@ -9,6 +9,7 @@
 #include <cstdint>
 #include <utility>
 
+#include "../../utils/helpers.h"
 #include "../access_types.h"
 // TODO: #58443 Move instruction-buffer ownership to HAL and remove this dependency.
 #include "ckernel.h" // TT_* emission uses ckernel::instrn_buffer.
@@ -240,7 +241,7 @@ template <const Field& F, Sec S, std::uint32_t Count, std::size_t ArrayCount>
 inline __attribute__((always_inline)) void write_array_mmio(volatile std::uint32_t* tt_reg_ptr cfg, const std::array<std::uint32_t, ArrayCount>& values)
 {
     static_assert(F.scope == RegisterScope::State, "RISC writes target state CFG");
-    static_assert(static_cast<std::uint32_t>(S) < F.count, "section index out of range for this register");
+    static_assert(hal::to_underlying(S) < F.count, "section index out of range for this register");
     static_assert(Count <= ArrayCount, "CFG word count exceeds source array");
 
     constexpr std::uint32_t addr = F.addr32(S);

@@ -25,7 +25,7 @@ from loguru import logger
 
 import ttnn
 from models.common.ci_failure import assert_perf_gate
-from models.demos.deepseek_v3_d_p.utils.smbus_telemetry import require_high_power
+from tests.ttnn.unit_tests.operations.high_power import require_high_power
 from tests.tt_eager.python_api_testing.sweep_tests.comparison_funcs import comp_pcc
 from tests.ttnn.profiling.realtime_profiler_utils import profile_realtime_program, require_realtime_profiler
 from tests.ttnn.unit_tests.operations.ccl.blackhole_CI.box.nightly.test_matmul_reduce_scatter_prefill_bh import (

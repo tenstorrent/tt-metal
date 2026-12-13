@@ -5,6 +5,7 @@
 #include <gtest/gtest.h>
 #include <memory>
 #include <thread>
+#include <cstdio>
 #include <cstdlib>
 #include <sys/wait.h>
 #include <unistd.h>
@@ -261,6 +262,38 @@ TEST_F(MetalContextTest, MaxContexts) {
     for (auto id : context_ids) {
         MetalContext::destroy_instance(false, id);
     }
+}
+
+// Stands in for UMD's TLB tables: built by the silicon open, used by ~Cluster.
+struct StaticBuiltBySiliconOpen {
+    ~StaticBuiltBySiliconOpen() {
+        if (MetalContext::instance_exists(DEFAULT_CONTEXT_ID)) {
+            std::fputs("silicon MetalContext outlived a static built when its cluster opened\n", stderr);
+            std::_Exit(3);
+        }
+    }
+};
+
+TEST_F(MetalContextTest, ExitTeardownRunsBeforeStaticsBuiltBySiliconOpenAfterMock) {
+    if (std::getenv("TT_METAL_MOCK_CLUSTER_DESC_PATH") != nullptr) {
+        GTEST_SKIP() << "Needs a silicon or simulator cluster; the default MetalEnv is mock in this process";
+    }
+    // Fresh process: exit handlers register once per process.
+    const auto death_test_style = GTEST_FLAG_GET(death_test_style);
+    GTEST_FLAG_SET(death_test_style, "threadsafe");
+    auto mock_then_silicon_then_exit = []() {
+        MetalEnv mock_env(
+            {.mock_cluster_desc_path = experimental::get_mock_cluster_desc_name(tt::ARCH::WORMHOLE_B0, 1)});
+        MetalContext::destroy_instance(false, MetalContext::create_instance(mock_env));
+
+        // Static, so ~Cluster runs at exit.
+        static const auto silicon_env = std::make_unique<MetalEnv>();
+        [[maybe_unused]] static const StaticBuiltBySiliconOpen built_by_silicon_open;
+        MetalContext::create_instance(*silicon_env);
+        std::exit(0);
+    };
+    EXPECT_EXIT(mock_then_silicon_then_exit(), ::testing::ExitedWithCode(0), "");
+    GTEST_FLAG_SET(death_test_style, death_test_style);
 }
 
 TEST_F(MetalContextTest, ReuseEnvAfterDestroy) {

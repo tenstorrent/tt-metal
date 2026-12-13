@@ -24,10 +24,18 @@ import os
 import re
 import socket
 from concurrent.futures import ProcessPoolExecutor
-from dataclasses import asdict, dataclass, field
+from dataclasses import asdict, dataclass, field, replace
 from pathlib import Path
 
 DEFAULT_SCORER = "models.tt_dit.utils.vbench:score_vbench"
+# The device port (models/tt_dit/vbench_tt), checked against DEFAULT_SCORER by
+# models/tt_dit/tests/unit/test_vbench_tt_parity.py.
+DEVICE_SCORER = "models.tt_dit.vbench_tt.scorer:score_clip"
+
+
+def device_scorer():
+    """``write_manifest`` / ``evaluate`` keyword arguments that score on the device."""
+    return {"scorer": DEVICE_SCORER, "scorer_kwargs": {"backend": "tt"}}
 
 
 @dataclass(frozen=True)
@@ -128,11 +136,17 @@ def load_scorer(name):
     return getattr(importlib.import_module(module), function)
 
 
-def score_clip(bundle, prompt_index, seed):
+def score_clip(bundle, prompt_index, seed, scorer=None, scorer_kwargs=None):
     import torch
 
     torch.set_num_threads(4)
     manifest = read_manifest(bundle)
+    if scorer is not None:
+        manifest = replace(manifest, scorer=scorer, scorer_kwargs=scorer_kwargs or {})
+    return _score_with(manifest, bundle, prompt_index, seed)
+
+
+def _score_with(manifest, bundle, prompt_index, seed):
     prompt = manifest.prompts[prompt_index]
     score = load_scorer(manifest.scorer)
     return score(
@@ -185,29 +199,62 @@ def prefetch_models(manifest):
         clip.load("ViT-B/32", device="cpu")
 
 
-def evaluate(bundle, *, workers=None):
-    """Score every clip in parallel CPU processes, then enforce each prompt's mean."""
+def evaluate(bundle, *, workers=None, scorer=None, scorer_kwargs=None):
+    """Score every clip (see ``score_bundle``), then enforce each prompt's mean."""
+    manifest, scores = score_bundle(bundle, workers=workers, scorer=scorer, scorer_kwargs=scorer_kwargs)
+    return aggregate(manifest, scores)
+
+
+def score_bundle(bundle, *, workers=None, scorer=None, scorer_kwargs=None):
+    """Score every clip: returns the manifest (with any override applied) and ``{(prompt_index, seed): scores}``.
+
+    ``scorer`` / ``scorer_kwargs`` override the manifest's, e.g. to score a CPU-rendered bundle on a
+    device. Clips are scored in parallel CPU processes, unless the scorer says it must run in this
+    process (``scorer.in_process(kwargs)`` is true: a device backend that holds the device once).
+    """
     bundle = Path(bundle).resolve()
     manifest = read_manifest(bundle)
+    if scorer is not None or scorer_kwargs is not None:
+        manifest = replace(
+            manifest,
+            scorer=scorer or manifest.scorer,
+            scorer_kwargs=manifest.scorer_kwargs if scorer_kwargs is None else scorer_kwargs,
+        )
     clips = [(index, seed) for index in range(len(manifest.prompts)) for seed in manifest.seeds]
+    score_fn = load_scorer(manifest.scorer)
+    in_process = getattr(score_fn, "in_process", lambda kwargs: False)(manifest.scorer_kwargs)
     if workers is None:
         available = len(os.sched_getaffinity(0)) if hasattr(os, "sched_getaffinity") else (os.cpu_count() or 4)
-        workers = min(len(clips), max(1, available // 4))
+        workers = 1 if in_process else min(len(clips), max(1, available // 4))
+    where = "in this process" if in_process else f"{workers} CPU workers"
     print(
         f"VBench: {len(manifest.prompts)} prompts x {len(manifest.seeds)} seeds rendered on "
-        f"{manifest.host}, {workers} CPU workers, scorer {manifest.scorer} {manifest.scorer_kwargs}",
+        f"{manifest.host}, {where}, scorer {manifest.scorer} {manifest.scorer_kwargs}",
         flush=True,
     )
+    if in_process:
+        return manifest, {clip: _score_with(manifest, bundle, *clip) for clip in clips}
     prefetch_models(manifest)
     with ProcessPoolExecutor(max_workers=workers, mp_context=multiprocessing.get_context("spawn")) as pool:
-        futures = {clip: pool.submit(score_clip, bundle, *clip) for clip in clips}
-        scores = {clip: future.result() for clip, future in futures.items()}
-    return aggregate(manifest, scores)
+        futures = {
+            clip: pool.submit(score_clip, bundle, *clip, manifest.scorer, manifest.scorer_kwargs) for clip in clips
+        }
+        return manifest, {clip: future.result() for clip, future in futures.items()}
 
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("mode", choices=["evaluate"])
-    parser.add_argument("--bundle", required=True)
+    parser.add_argument("--bundle", required=True, nargs="+", help="one or more bundle directories")
+    parser.add_argument("--scorer", help="override the manifest's scorer, module:function")
+    parser.add_argument("--scorer-kwargs", type=json.loads, help="override the manifest's scorer kwargs (JSON)")
     args = parser.parse_args()
-    evaluate(args.bundle)
+    # Every bundle is scored, so one run reports every gate that fails.
+    failures = []
+    for bundle in args.bundle:
+        try:
+            evaluate(bundle, scorer=args.scorer, scorer_kwargs=args.scorer_kwargs)
+        except AssertionError as error:
+            failures.append(f"{bundle}: {error}")
+    if failures:
+        raise SystemExit("\n\n".join(failures))
