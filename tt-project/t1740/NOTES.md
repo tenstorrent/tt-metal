@@ -167,3 +167,47 @@ authors' VAE and read B1 beside the reference clip; (c) the reference's final la
    allowed here (no device job): read the served 243-frame clip at the same frames beside it and say so.
 3. Lines A and B2 on the reference pairs are read (section above).
 4. Final verdict per model in result.json `message`.
+
+## Run 6918 (03:05-03:30 PST 12-13): Console rows in, the LightX2V 107-frame reference started
+
+Coordinator update 03:07 PST: the Console rows are in (`/home/smarton/fasth3/private/best-timings/TABLE.md`, section
+"Against TT Console LightX2V"); start now. B1 there, ours | Console (243 frames, seeds 44, 42, 43; offset, then ends):
+- LightX2V start picture: offset 1.5 | 0.8, ends 3.8 (2.3, 4.9, 4.1) | 0.7: ours misses, Console holds.
+- LightX2V first+last: 1.0 | 0.8, ends 1.1 | 0.3: both hold.
+- HyperFlow 8 start picture: 2.2 | 0.8, ends 0.8 | 0.7; first+last 2.2 | 0.8, ends 0.5 | 0.3.
+- Flash start picture: 4.9 | 0.8, ends 5.4 | 0.7; first+last 3.9 | 0.8, ends 3.6 | 0.3.
+
+Decision: HyperFlow 8 and Flash have 107-frame references with the authors' code on three seeds (cells hf8-ref,
+flash-ref above): no render for them. LightX2V is worse than Console on luma and has only the 39-frame reference, so
+one render was started: LightX2V start picture, seed 44, 107 frames (4.4 s), 1344x768, fp32, with task 1420's
+`ref1420.py r3` (official Diffusers MiniMax-H3 pipeline, the adapter unmerged through PEFT, video shift 6.0, 5 sigma
+points) from the start noise of our tree's own call (`/home/smarton/fasth3/data/t1420/noise-s44`). 4 s and not 10 s:
+243 frames cost about 125 min a forward (over 8 h for 4), 107 frames about 30 min a forward.
+
+On yyz2-c31u02 (bh-glx-803-c31u02): folder `/mnt/raid/smarton/fasth3-t1740` (ledger entry 9900, expires in 1 day; undo
+`ssh yyz2-c31u02 rm -rf /mnt/raid/smarton/fasth3-t1740`). Scripts: `tt-project/t1740/c31/go1740.sh` (stage and launch,
+run on the project host), `tt-project/t1740/c31/job1740.sh` (the job on the host). The job reads task 1659's venv and
+H3 parts through links (never written), fetches the fl2va `transformer/` (62 GB) and the fl2v v1.3 adapter from the
+public Hugging Face repos with no token, checks each against the project host's sha256 lists, waits for the
+one-render gate, then renders at nice 19 on CPUs 40-63 with 24 threads. Started 03:27 PST as
+`ttp detach --remote yyz2-c31u02 --dir /mnt/raid/smarton/fasth3-t1740/detach lx1740` (driver pid 2415504).
+Files there: `job.log`, `state`, `out/render.log`, `out/forwardNN.pt`, `out/frames/`, `out/frames.tar`,
+`out/final-latents.pt`, `out/record.json`, `out/DONE`. `touch stop` in the folder ends it; a relaunch
+(`bash tt-project/t1740/c31/go1740.sh`) goes on from the last forward kept. No ffmpeg on that host: the lossless
+frames are the record.
+
+Exact next step (the wake after the render):
+1. `ttp detach --check --host yyz2-c31u02 --mirror <run dir of 6918> /mnt/raid/smarton/fasth3-t1740/detach/lx1740`;
+   state and the last lines of `job.log` under `ttp lock --cpu yyz2-c31u02 --`.
+2. Fetch `out/frames.tar` (about 200 MB), `out/record.json`, `out/final-latents.pt` and `out/render.log` to
+   `/home/smarton/fasth3/data/t1740/lx107/` (rsync under the lock, at most 280 s a batch); check `FILES.sha256`.
+3. Encode the frames once with the same settings as the served clip's raw twin (through `fasth3-cpu`), then read
+   lines A, B1, B2 at frames 0, 8, 24, 96 with `b1any.py`, `dark1740.py`, `first1740.sh` beside the served 243-frame
+   clips `/home/smarton/fasth3/data/t1419/post/clips/lxs-ex4s-n243-f4-a-s44-raw.mp4` and
+   `/home/smarton/fasth3/data/t1712/enc/` (LightX2V start picture, seed 44) at the same frames.
+4. Verdict for LightX2V: the reference holds B1 (bright end near 0) and ours gains: ours, stage to bisect is the
+   start-frame encode first (tokens 0.63% small), then the VAE decode and the export step (the drafted follow-up
+   above); the reference gains the same: the model's. Say what is not known (no same-noise device twin at 107 frames:
+   no device job here; frames past 4.4 s; one seed).
+5. Remove the 62 GB `dl/` on the host (`rm -rf /mnt/raid/smarton/fasth3-t1740`, our own folder) once the files are
+   here and checked, and close ledger entry 9900 (`ttp machines change close 9900`). Before 08:00 PST 12-14.
