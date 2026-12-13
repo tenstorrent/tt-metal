@@ -6,6 +6,7 @@ the log lines that name memory trouble or a lost trace."""
 import json
 import math
 import re
+import os
 import sys
 from pathlib import Path
 
@@ -51,8 +52,9 @@ def same(a, b, key):
 
 
 (tb, cb), (th, ch) = clips(BASE), clips(HEAD)
+BOX = os.environ.get("ROWS_BOX", "blx04 (its power limit is not read by the job)")
 out = [
-    f"## {O.name}: {BASE} (tree {str(tb)[:12]}) against {HEAD} (tree {str(th)[:12]}), box blx04 (its power limit is not read by the job)"
+    f"## {O.name}: {BASE} (tree {str(tb)[:12]}) against {HEAD} (tree {str(th)[:12]}), box {BOX}"
 ]
 out.append(
     "| clip | s base | s head | encode s base | encode s head | encoder forward s base | forward s head | "
@@ -88,6 +90,28 @@ for arm in (BASE, HEAD):
         f"- {arm}: run.log {'missing' if hits is None else f'{len(hits)} line(s) naming memory trouble or a lost trace'}"
         + ("" if not hits else ": " + " || ".join(hits[:3]))
     )
+
+
+def sec(r, key):
+    v = (r.get("timers") or {}).get(key)
+    return v.get("s") if isinstance(v, dict) else None
+
+
+# the pass line of review 1724, per arm: the encode of a new soundtrack at most 0.3 s, or the clip within 0.5 s of its twin
+for arm, c in ((BASE, cb), (HEAD, ch)):
+    twin = next((r for r in c.values() if r.get("arm") == "anc" and not r.get("warm_up")), None)
+    for name, r in c.items():
+        if r.get("warm_up") or r.get("arm") == "anc" or name.endswith("-r2"):
+            continue
+        enc, over = sec(r, "ref_encode:audio"), (None if twin is None else r["total_s"] - twin["total_s"])
+        ok = (enc is not None and enc <= 0.3) or (over is not None and over <= 0.5)
+        out.append(
+            f"- {arm} {name} (new soundtrack): ref_encode:audio {'-' if enc is None else f'{enc:.3f}'} s, clip minus twin "
+            f"{'-' if over is None else f'{over:+.3f}'} s: {'PASS' if ok else 'MISS'} (line: encode <= 0.3 s or within 0.5 s of the twin)"
+        )
+both = [n for n in cb if n in ch]
+eq = all(cb[n].get(k) == ch[n].get(k) for n in both for k in ("frames_sha256", "audio_sha256"))
+out.append(f"- bytes {BASE} against {HEAD}, {len(both)} clips, picture and sound: {'ALL EQUAL' if both and eq else 'DIFFER or missing'}")
 text = "\n".join(out) + "\n"
 (O / f"rows1725-{HEAD}.md").write_text(text)
 print(text)

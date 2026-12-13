@@ -1,0 +1,3 @@
+1136a1137,1138
+>         if os.environ.get("T1725_KEEP") == "1":
+>             pipeline.keep_audio_encoder = True  # cut 1, so ref_encode:audio is the forward alone
