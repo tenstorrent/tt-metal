@@ -69,3 +69,13 @@ serving project; table, pairs and my recommendation.
   1 warm + 3 no-sound + 3 voice A + 3 voice B), send1756.sh, fetch1756.sh (clips back outside the device lock),
   chain1756.sh (man, then woman; at most 2 jobs a picture). Next: gates, then
   `ttp detach --idle-ok "waits on the yyz2-d30u08 lock" t1756chain -- bash tt-project/t1756/chain1756.sh`.
+- 04:17 PST: chain started 03:59 PST (detached t1756chain). Job man-1 (man's picture, both files, 9 timed clips each) ended
+  rc 0 after 414 s on tree 3dba04a274bc; its send held the device lock 694 s because the sound arrays came back inside
+  it at about 118 KiB/s, and the route to the box dropped at the end (man-v1t's small files and sound arrays not here yet).
+  Changed for the next job: send1756.sh leaves the sound arrays on the box; post1756.sh (one shared hold: boxread1756.sh
+  reads the picture rows on the box detached, small files and sound arrays come back with retries, then spk1756.sh on
+  yyz2-c31u02); fetch1756.sh <pic> clips brings the mp4 files. The chain's woman job waits for the lock (task 1741 holds
+  it shared); after it the chain itself calls post1756.sh woman. Started 04:17 PST: t1756post-man (detached).
+  Ledger: 9915 (box folder), 9918 (yyz2-c31u02 folder). Table script: table1756.py <data dir> man woman --json out.
+  Next: when `POST END man` is in $TTP_RUN_DIR/t1756post-man.log: table1756.py $D man, the ROWS note; then the clips
+  (fetch1756.sh man clips, detached), VBench list (logs $D/vbench/<pic>-<file>-<name>.log), pairs, the woman's rows.

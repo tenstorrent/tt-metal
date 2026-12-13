@@ -1,6 +1,6 @@
 #!/bin/bash
 # send1756.sh <tag> <budget at most 570> <man|woman>: one job1756.sh on yyz2-d30u08 under the box's shared lock
-# (the lane has no broker), from task 1749's send1749.sh. Brings back the logs, rows and sound arrays (the clips
+# (the lane has no broker), from task 1749's send1749.sh. Brings back the logs and rows (the sound arrays and clips
 # come with fetch1756.sh, outside the device lock). Exit: the job's (0 done, 7 send again), 75 not now,
 # 255 not started or no rc read.
 set -uo pipefail
@@ -25,7 +25,7 @@ while [ $(date +%s) -lt $((t0 + BUDGET + 60)) ]; do
 done
 timeout 40 $S $BOX "cat $T/jobs/job1756-$TAG.log" > $D/jobs/$TAG.log 2>&1
 mkdir -p $D/out
-rsync -a --timeout=120 -e "ssh -o BatchMode=yes" --exclude '*-part-*' --max-size=8m --exclude '*.mp4' --exclude '*.wav' $BOX:$T/t1756/out/ $D/out/ >> $D/jobs/$TAG.log 2>&1
+rsync -a --timeout=120 -e "ssh -o BatchMode=yes" --exclude '*-part-*' --max-size=8m --exclude '*.mp4' --exclude '*.wav' --exclude 'wav/' $BOX:$T/t1756/out/ $D/out/ >> $D/jobs/$TAG.log 2>&1
 echo "send1756: $TAG rc ${rc:-none read} after $(($(date +%s) - t0)) s" >> $D/jobs/$TAG.log
 tail -n 6 $D/jobs/$TAG.log | cut -c1-240
 $P/harness/bin/fasth3-box-hours add $BOX 1756 $(($(date +%s) - t0)) "ErosMax card file against v1t, reference jobs with sound, $PIC's picture (job $TAG)" > /dev/null 2>&1
