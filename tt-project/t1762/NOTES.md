@@ -317,3 +317,33 @@ Next step (exact):
   leaves 0.06 against 0.04); section.md and TABLE.md carry the corrected read; note-df.txt has it appended.
 - 10:47 PST: hand-off `waiting` written (run 7023) on `runs/7023/vb1762t2.rc`; hand-off files committed (196f4262a822).
   At the wake: the "Next" steps above; `result1762.py <run dir> done` refuses while `VBT2` is in message.txt or summary.txt.
+
+## Run 7030 (10:52 PST 12-13): Update of message 5386 (arm T3, rule block 6)
+
+State at 11:18 PST.
+- RULE.txt block 6 committed (5f34c972ee1e) before any T3 clip was read. Never rewritten.
+- T3 job `t1762dg1-185436` on yyz2-c21u08, 10:54:36-11:02:32 PST, rc 0, 476 s on the device, 29 of 29 clips
+  (stock -d5, T2 -d2, T3 -d3 on nine clips, same noise). Chain: `tailg1762.sh`. Out: `out/t1762dg-served/results.jsonl`.
+- CPU reads done (`post1762g.sh`, rerun as post1762g2 after a missing `T=` line): rows in
+  `/home/smarton/fasth3/private/flash-still/rows/dg/` (`rows.txt` by `rows1762g.py`, `bg.jsonl`, `flicker-*.json`,
+  `first-*.txt`, `fine.json` by `fine1762g.sh`), pairs `pairs/tail-T3-*` (18), sheets `sheets/tail-T3-*.jpg` (9).
+- Seconds stock | T2 | T3: text 13.76-13.95 | 11.43-11.78 | 12.31-12.57; first+last 14.77-14.87 | 12.77-12.84 | 13.45-13.79.
+  T2 saves 2.15-2.40 s text, 2.00-2.05 s first+last; T3 saves 1.36-1.59 s text, 1.08-1.34 s first+last.
+- Text flicker crf 23: T2 and T3 under Console's on 6 of 6. T3 against 1.2 x stock: 4 of 6 hold; cafe s43 1.23 and
+  doorstep s43 1.23 are over (each 0.0003 grey levels over the bar). First+last (fine.json, four decimals): T3 holds
+  s43 and s44, s42 leaves window 1.25 x stock is over. So T3's stricter line holds on 6 of 9: MISSES.
+- Background (bar 1.10): T3 8 of 9 (library s42 1.398 misses); T2 6 of 9 (library s42, doorstep s42, doorstep s43 miss).
+- T2 VBench on CPU (vb1762t2 rc 0): 5 of 8 lines inside stock's seed range; outside: text background (-0.0016),
+  text motion (-0.0003), first+last imaging (-0.0008). Note `ROWS flash T2 VBench: outside` sent 11:16 PST.
+- Item (4): HyperFlow 8 as served, first+last ex4 seeds 42-44 on record (t1712); T2 at or under its figure in both
+  windows on all three seeds. Text prompts with HyperFlow 8: not on record.
+- By block 6 as written the arm to serving is "neither" (T2 misses VBench, T3 misses 1.2 x stock on 3 of 9).
+
+Outstanding: device-backend VBench `vb1762t3` (27 clips, list `/home/smarton/fasth3/data/flash-still/vb/t3dev.list`,
+logs `vb/logs-dev/t1762g-<tok>.log`, rc `tt-project/state/runs/7030/vb1762t3.rc`; exit 75 = box busy: run again).
+
+Exact next step: when the rc file is there, `python_env/bin/python -I tt-project/t1762/rows1762g.py >
+/home/smarton/fasth3/private/flash-still/rows/dg/rows.txt`, read section 5 (device rows, T3 against stock's seed
+range), CPU-rescore lines within 0.002 of the bar (`vb/t3cpu.list`, tags `t1762-t1762dg-served-<tok>-d3`), send
+`ROWS flash T3:` and `ROWS flash arm to serving:` (neither), update message.txt/summary.txt (placeholder VBT2),
+metrics.json, followups.json, then `result1762.py <run dir> done`.
