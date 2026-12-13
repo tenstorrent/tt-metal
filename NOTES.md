@@ -120,3 +120,39 @@ Side effect (b), shapes: NOT built. With d37a0b01287f alone, 1536x672 and 768x13
 
 Not sent at 23:25 PST: nothing staged, no ledger entry, no lock taken, no device job.
 Next step: build guard B with a test line that fails on base (or decide no push), CPU tests, stage, run the pair.
+
+## Run 6823 (23:26 PST 12-12 on), state at 23:45 PST
+
+Done in this run:
+- Shapes guard built and committed: d3f6da7383c2 on the task branch (18 added source lines: transformer +5/-1,
+  Flash pipeline +13/-4, test +3/-1). At 79872 only 1344x768 reads the table floor; 1536x672 and 768x1344 read the
+  table without it (the parent's programs, under the off trace-key variant: one more program set at load and one
+  more trace at 79872 on the first such request). 77824 unchanged on every canvas.
+- CPU tests: 75 passed (test_flash_minimax_h3.py + test_trace_release_minimax_h3.py, build 7521c0d87053 on blx04,
+  log state/runs/6823/out/clip-1.log). Fails on base: `AssertionError: the floor's gate` with both files reverted.
+- Land branch `ttp/t1738-land` = d038639c71d621c43fb72d5707db1691d8188e0e (parent d37a0b01287f, on origin/ltx-rt
+  a03c58046a92; code commits only; 35 added lines against origin/ltx-rt). This is the exact head for pair and push.
+- Pair driver and chain in the root: commit ef2a6ba4558b (tt-project/t1738/drive_flash1738.py, chain1738.sh):
+  base arm through the transformer's `_floor_rows` and the parent's gate, portrait flag P, row fields
+  `floor_rows_run`, `rows_pins_run`.
+- Coordinator's update of 23:36 PST: box is yyz2-d30u08 (behind task 1725's pair), not yyz2-d35u02 unless d30u08
+  cannot take the pair by about 00:30 PST. Side effect (a) settled by the read. Order o700 (user msg 5137) is
+  another task's Flash work: nothing changed for it but the box.
+
+Box finding (23:45 PST): yyz2-d30u08 has no build-7521c0d87053 (builds there: a29b7b89691c, d376121a6dc3,
+f1d42f712847; none holds the dispatch commit 7521c0d87053). Task 1725 runs the tip's tree there on
+build-a29b7b89691c (t1725/job1725.sh line 5). t1725/tree-a03c58046a92 is on the box (link-dest for my tree).
+No tree build on that box's host CPUs is allowed.
+
+Pair plan (one job, 570 s body):
+- tasks/t1738-pair.env: T1588_TREE=tree-d038639c71d6, T1713_DENSE=2048, T1713_PAD=n:0:L,b:0:L:B,c:0:B,q:0:L:P,r:0:L:P:B
+- PLAN: wex4s-n243-f6-e-s44,ex4s-n243-f6-e-s44,wnex4s-n243-f6-e-s44,nex4s-n243-f6-e-s44,nex4s-n243-f6-e-s42,
+  nex4s-n243-f6-e-s43,wbex4s-n243-f6-e-s44,bex4s-n243-f6-e-s44,bex4s-n243-f6-e-s42,bex4s-n243-f6-e-s43,
+  wcex4s-n243-f6-e-s44,cex4s-n243-f6-e-s44,wqex4s-n243-f6-e-s44,qex4s-n243-f6-e-s44,wrex4s-n243-f6-e-s44,
+  rex4s-n243-f6-e-s44 (plain = short prompt 77824 = the twin; n head, b base, c short prompt on base = plain by
+  bytes; q/r portrait head/base = equal by bytes).
+- Twin: lanes' record of ex4s-n243-f6-e-s44: latent 4f8fb198efee2097, frames 1130b80fcce284ad, sound e72f3fe53ece761c.
+
+Next step: stage tree-d038639c71d6 (git archive of ttp/t1738-land, --link-dest t1725/tree-a03c58046a92), job1738.sh,
+driver and env on the box; ledger entry; line to Quad on note 266f2784e7e61db4; launch the chain detached; then
+steps 4-5 of the spec.
