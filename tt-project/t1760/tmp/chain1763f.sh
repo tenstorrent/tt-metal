@@ -9,8 +9,8 @@ ttp lock --cpu yyz2-d30u08 -- $P/tmp/stagelevel1763.sh > $R/t1763stage-f.log 2>&
 echo "chain f: stage rc=$src, $(grep -c '^level ' $R/t1763stage-f.log) levelled files $(date -u +%T) UTC"
 [ $src = 0 ] && [ "$(grep -c '^level ' $R/t1763stage-f.log)" = 3 ] || { echo 75 > $R/t1763f.rc; echo "stage failed" > $R/t1763fposts.done; exit 75; }
 n=0; rc=7
-while [ $rc = 7 ] && [ $n -lt 2 ]; do
-  n=$((n+1))
+while { [ $rc = 7 ] || [ $rc = 75 ]; } && [ $n -lt 4 ]; do
+  [ $rc = 75 ] && sleep 45; n=$((n+1))
   T1760_TASK=1763 $P/send1760.sh f 570 f.txt "card level proof: references at -21.5 LUFS, card file, 6 forwards" > $R/t1763f-$n.log 2>&1; rc=$?
   echo "chain f: send $n rc=$rc $(date -u +%T) UTC"
 done
