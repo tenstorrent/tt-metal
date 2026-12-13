@@ -46,7 +46,8 @@ void bind_aten_mm_operation(nb::module_& mod) {
 
         Args:
             a (ttnn.Tensor): bfloat16 or float32, TILE, DRAM interleaved.
-            b (ttnn.Tensor): same dtype and layout as a, DRAM interleaved.
+            b (ttnn.Tensor): same dtype and layout as a, DRAM interleaved; or bfloat8_b / bfloat4_b (a weight
+                held in block float) against a bfloat16 a, not transposed, K a multiple of 32.
 
         Keyword Args:
             transpose_a (bool): a is stored with its last two dims swapped. Defaults to False.
@@ -62,7 +63,8 @@ void bind_aten_mm_operation(nb::module_& mod) {
         Raises:
             ValueError: the operands do not fit together (rank, dtype / layout mismatch, K, empty, placement,
                 fp32_dest_acc_en=False, bias).
-            UnsupportedAxisValue: dtype or layout outside the support contract.
+            UnsupportedAxisValue: dtype or layout outside the support contract (a block-float b: transposed, or
+                K not a multiple of 32).
         )doc",
         &ttnn::aten_mm,
         nb::arg("a"),

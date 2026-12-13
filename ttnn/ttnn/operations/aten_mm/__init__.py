@@ -2,6 +2,7 @@
 # SPDX-License-Identifier: Apache-2.0
 
 from .aten_mm import (
+    BLOCK_FLOAT_B,
     EXCLUSIONS,
     INPUT_TAGGERS,
     SUPPORTED,
@@ -12,6 +13,7 @@ from .aten_mm import (
 
 __all__ = [
     "aten_mm",
+    "BLOCK_FLOAT_B",
     "validate",
     "default_compute_kernel_config",
     "INPUT_TAGGERS",

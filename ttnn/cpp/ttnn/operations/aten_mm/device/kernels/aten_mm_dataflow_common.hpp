@@ -156,12 +156,33 @@ FORCE_INLINE uint32_t a_row_page(uint32_t a_group_base_page, uint32_t m_global, 
     }
 }
 
+// Rows [0, rows) (1..31) of the tile at `page` into the same rows at `l1`: rows 0-15 are faces 0 / 1, rows 16-31 faces
+// 2 / 3, a face row face_bytes / 16 contiguous bytes, so the rows are two runs (rows <= 16: the first rows of faces 0
+// and 1) or three (faces 0-1 whole, then the first rows - 16 rows of faces 2 and 3). The tile's other rows are not
+// read: decode's A (M <= 32 rows per image) holds them as tile padding, and they only feed output padding rows.
+template <typename Accessor>
+FORCE_INLINE void read_tile_top_rows(
+    const Accessor& acc, uint32_t page, uint32_t l1, uint32_t tile_bytes, uint32_t rows) {
+    const uint32_t face_bytes = tile_bytes / FACES_PER_TILE;
+    const uint32_t row_bytes = face_bytes / FACE_DIM;
+    if (rows <= FACE_DIM) {
+        noc_async_read(acc.get_noc_addr(page, 0), l1, rows * row_bytes);
+        noc_async_read(acc.get_noc_addr(page, face_bytes), l1 + face_bytes, rows * row_bytes);
+    } else {
+        noc_async_read(acc.get_noc_addr(page, 0), l1, 2 * face_bytes);
+        noc_async_read(acc.get_noc_addr(page, 2 * face_bytes), l1 + 2 * face_bytes, (rows - FACE_DIM) * row_bytes);
+        noc_async_read(acc.get_noc_addr(page, 3 * face_bytes), l1 + 3 * face_bytes, (rows - FACE_DIM) * row_bytes);
+    }
+}
+
 // A window: rows [m0, m0 + valid_rows) of the block, K tiles [k0, k0 + k_width), landed as STORED tiles at the
 // logical slot r * k_chunk_tiles + k (with transpose_a the compute kernel transposes each tile in its own L1). With
 // has_k_pad the window's last K tile is K tile Kt-1 and is loaded through the K-pad plan.
 // k_rotation (A bank stagger, Refinement 7b): each row's full K tiles are issued starting at tile k_rotation % full_k
 // and wrapping (slots unchanged, only the order the reads leave the core): several injectors whose rows start on the
 // same DRAM bank (row pages m * Kt with Kt * bm % banks == 0) then read different banks at the same time.
+// trim_rows (1..31, decode): only rows [0, trim_rows) of each full K tile are read (read_tile_top_rows); the caller
+// zeroed the window's slots once, so the rest of every tile stays zero. 0: whole tiles.
 template <
     uint32_t tensor_k_tiles,
     uint32_t k_chunk_tiles,
@@ -181,7 +202,8 @@ FORCE_INLINE void load_a_window(
     const KPadTilePlan& k_pad_plan,
     const Noc& noc,
     const CircularBuffer& cb,
-    uint32_t k_rotation = 0) {
+    uint32_t k_rotation = 0,
+    uint32_t trim_rows = 0) {
     const uint32_t full_k = k_width - (has_k_pad ? 1 : 0);
     const uint32_t rot = full_k != 0 ? k_rotation % full_k : 0;
     for (uint32_t r = 0; r < valid_rows; ++r) {
@@ -189,9 +211,15 @@ FORCE_INLINE void load_a_window(
         const uint32_t row_page =
             a_row_page<tensor_k_tiles, transpose_a, m_tiles_per_image>(a_group_base_page, m0 + r, k0, k_stride);
         const uint32_t row_l1 = l1_base + r * k_chunk_tiles * tile_bytes;
-        for (uint32_t kk = 0; kk < full_k; ++kk) {
-            const uint32_t k = kk + rot < full_k ? kk + rot : kk + rot - full_k;
-            noc_async_read_page(row_page + k * k_stride, a_acc, row_l1 + k * tile_bytes);
+        if (trim_rows != 0) {
+            for (uint32_t k = 0; k < full_k; ++k) {
+                read_tile_top_rows(a_acc, row_page + k * k_stride, row_l1 + k * tile_bytes, tile_bytes, trim_rows);
+            }
+        } else {
+            for (uint32_t kk = 0; kk < full_k; ++kk) {
+                const uint32_t k = kk + rot < full_k ? kk + rot : kk + rot - full_k;
+                noc_async_read_page(row_page + k * k_stride, a_acc, row_l1 + k * tile_bytes);
+            }
         }
         if (has_k_pad) {
             read_k_padded_tile(a_acc, row_page + full_k * k_stride, row_l1 + full_k * tile_bytes, k_pad_plan, noc, cb);
@@ -368,6 +396,47 @@ struct PanelSliceChannels<CT, RT, 0> {
     static void send(uint32_t, const Noc&, uint32_t, uint32_t) {}
     static void receive(uint32_t, const Noc&) {}
     static bool can_send(uint32_t) { return false; }
+};
+
+// ---- Ring slot channels with rotating senders (the 1D A ring) ----
+
+// N ring slots, slot s on the s-th of N channels the host attached back to back (as PanelSliceChannels), window g in
+// slot g % N, round g / N: should_send(slot, round) says whether this core sends it (a fixed sender per slot: every
+// round of its slot; a rotating one: its rounds), receive(slot, round) acks the round's sender and waits for its data.
+template <uint32_t CT, uint32_t RT, uint32_t N>
+struct RingChannels {
+    using Head = dataflow_kernel_lib::McastArgs<CT, RT>;
+    using Next = RingChannels<Head::next_compile_time_args_offset(), Head::next_runtime_args_offset(), N - 1>;
+    static bool should_send(uint32_t slot, uint32_t round) {
+        if (slot == 0) {
+            constexpr Head channel{};
+            return channel.should_send(round);
+        }
+        return Next::should_send(slot - 1, round);
+    }
+    // Guard: the send returns once its source has been read out (the slot is rewritten N windows later).
+    static void send(uint32_t slot, const Noc& noc, uint32_t l1, uint32_t bytes) {
+        if (slot == 0) {
+            constexpr Head channel{};
+            channel.sender(noc).template send<dataflow_kernel_lib::SourceL1Guard::Guard>(l1, l1, bytes);
+        } else {
+            Next::send(slot - 1, noc, l1, bytes);
+        }
+    }
+    static void receive(uint32_t slot, uint32_t round, const Noc& noc) {
+        if (slot == 0) {
+            constexpr Head channel{};
+            channel.receiver(noc).receive(round);
+        } else {
+            Next::receive(slot - 1, round, noc);
+        }
+    }
+};
+template <uint32_t CT, uint32_t RT>
+struct RingChannels<CT, RT, 0> {
+    static bool should_send(uint32_t, uint32_t) { return false; }
+    static void send(uint32_t, const Noc&, uint32_t, uint32_t) {}
+    static void receive(uint32_t, uint32_t, const Noc&) {}
 };
 
 }  // namespace aten_mm

@@ -33,6 +33,23 @@ constexpr uint32_t CB_TOKEN_PAGE_BYTES = 64;  // cb_a_token / cb_a_landed page: 
 constexpr uint32_t SPLAT_WORDS_TILE_BYTES = 8192;
 constexpr uint32_t FP32_SPLAT_WORDS_A_CHUNK_DEPTH = 3;
 constexpr uint32_t NUM_PROGRAM_SEMAPHORES = 16;
+constexpr uint32_t A_RING_1D_DEPTH = 4;                           // 1D A ring slots
+constexpr uint32_t A_RING_1D_MIN_GROUP = 4;                       // cores sharing a block-row's A
+constexpr uint32_t A_RING_1D_MULTI_INJECTOR_BYTES = 1280 * 1024;  // larger A panels: one injector per ring slot
+// The 1D A ring's windows: A_RING_1D_DEPTH A slots and A_RING_1D_B_SLOTS B slots (the pipelined stream's 3 windows in
+// flight + 1) within A_RING_1D_L1_BYTES, and at most A_RING_1D_WINDOW_READS reads per window (one transaction id each,
+// whose counter holds at most 255).
+constexpr uint32_t A_RING_1D_B_SLOTS = 4;
+constexpr uint32_t A_RING_1D_L1_BYTES = 640 * 1024;
+constexpr uint32_t A_RING_1D_WINDOW_READS = 200;
+constexpr uint32_t A_RING_1D_LONG_K_TILES = 256;       // K tiles above which the ring's windows may be wider
+constexpr uint32_t A_RING_1D_LONG_K_CHUNK_TILES = 16;  // their K window cap
+// The ring's narrowest useful K window: tall blocks whose A slots leave L1 for fewer K tiles take the other maps
+// (17408x5120 at 1024 rows: a 2-tile ring 1642 us, the 2D map 591).
+constexpr uint32_t A_RING_1D_MIN_K_CHUNK_TILES = 4;
+// B NoC balance: one in B_NOC1_PERIOD B tiles on NoC1 (bfloat16 / float32 B); a block-float B's smaller pages are
+// bound by the request rate per NoC, so its reads split evenly (measured, bfloat4_b decode 340 -> 398 GB/s).
+constexpr uint32_t B_NOC1_PERIOD_BLOCK_FLOAT = 2;
 
 enum class Regime : uint32_t { Bf16Out2dDram, Bf16SplitKCombine, Fp32SfpuRank1 };
 // 2D multicast placement: block (m, n) on core (x = n, y = m) ("nm") or (x = m, y = n) ("mn").
@@ -75,13 +92,14 @@ struct PlanInputs {
 // One A / B multicast channel set, as the Python builds its ttnn.Mcast list (one channel per slice / ring slot).
 // A_MCAST_MULTI_INJECTOR / A_MCAST_2D_MULTI_INJECTOR are off: every channel of a set has the same sender.
 struct McastPlan {
-    uint32_t count = 0;         // channels (0: absent)
-    bool noc1 = false;          // NOC_1 (else NOC_0)
-    bool handshake = false;     // ring slots: readiness handshake
-    uint32_t group_size = 0;    // receivers per group
-    bool row_major = true;      // McastCoreOrder
-    bool staggered = false;     // McastSenderPlacement::Staggered (2D diagonal) else Uniform
-    uint32_t first_sender = 0;  // sender_index of every channel
+    uint32_t count = 0;          // channels (0: absent)
+    bool noc1 = false;           // NOC_1 (else NOC_0)
+    bool handshake = false;      // ring slots: readiness handshake
+    uint32_t group_size = 0;     // receivers per group
+    bool row_major = true;       // McastCoreOrder
+    bool staggered = false;      // McastSenderPlacement::Staggered (2D diagonal) else Uniform
+    uint32_t first_sender = 0;   // sender_index of every channel
+    uint32_t sender_stride = 0;  // channel s's fixed sender: first_sender + s * sender_stride (one injector per slot)
 };
 
 // The solved plan: every scalar create_descriptor needs before it walks the cores.
@@ -108,6 +126,16 @@ struct Plan {
     uint32_t a_slice_unit_rows = 0;
     bool a_mcast_candidate = false;  // a_mcast_applies (the factory still checks the block-row order of its cores)
     McastPlan a_mcast, b_mcast, a_stream_mcast;
+    // 1D A ring (bfloat16 engine, one unit per core, the A K-panel too large to be resident): the block-row's A travels
+    // in K windows through a ring of a_stream_mcast.count slots, slot s injected by its own member of the block-row
+    // (the reader's stream_a_ring_1d); the factory still checks the block-row order of its cores. a_stream_depth stays
+    // 0 (the 2D maps' ring).
+    bool a_ring_1d = false;
+    // Bank-strided B columns (with the 1D A ring; 0: contiguous): n-block j owns columns r + S * (q0 + c), c < bn, of
+    // the residue r = j % S, q0 = (j / S) * bn, S = the DRAM bank count (nt % S == 0). A DRAM-interleaved B's pages
+    // round-robin over the S banks, so those columns' tiles of one K row are consecutive pages of one bank: one read of
+    // up to bn tiles per K row instead of one per tile (the reader's load_b_window_strided).
+    uint32_t b_stride_banks = 0;
     bool a_read_after_b = false;
     uint32_t out_subblock_h = 1, out_subblock_w = 1;
     bool splat_words = false;
@@ -118,6 +146,12 @@ struct Plan {
 
 // Memoized on the inputs: create_descriptor, validation and the hit path take the plan by const&.
 const Plan& solve_plan(const PlanInputs& in);
+
+// Trimmed A (decode): when every image's M fits one tile row (bfloat16, A not stored transposed), each A tile holds
+// only rows [0, M % 32) and the reader's own 1D A reads fetch just those (the rest of its slots stays zero); returns
+// that row count, else 0 (whole tiles). a_trim_tile_bytes: the bytes one trimmed tile read moves.
+uint32_t a_trim_rows(const PlanInputs& in);
+uint32_t a_trim_tile_bytes(uint32_t tile_a, uint32_t rows);
 
 // Units -> cores: contiguous runs of unit ids over the grid (split_work_to_cores, row_wise) — (core x, y, unit_start,
 // num_units_this_core), the Python's _block_assignment.

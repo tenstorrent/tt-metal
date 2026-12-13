@@ -81,6 +81,10 @@ enum : uint32_t {
     A_STREAM_SLICE_ROWS,
     A_STREAM_AHEAD,
     B_STREAM_DEPTH,
+    A_TRIM_ROWS,        // 1..31: every A tile holds only rows [0, A_TRIM_ROWS) (M <= 32 per image); 0: whole tiles
+    A_TRIM_ZERO_TILES,  // cb_a_in's pages, zeroed once at the start when A is trimmed
+    PIPE_DEPTH,         // pipelined 1D window stream: windows on the wire ahead (rings of PIPE_DEPTH + 1); 0: off
+    B_STRIDE_BANKS,     // bank-strided B columns (Plan::b_stride_banks): the DRAM bank count; 0: contiguous n-blocks
     COUNT
 };
 }  // namespace reader_tail_ct
@@ -152,6 +156,7 @@ enum : uint32_t {
     A_SLICE_UNIT_ROWS,
     A_READ_AHEAD,
     EARLY_DRAIN,
+    OUT_STRIDE_BANKS,  // bank-strided B columns: block column c is output column r + S * (q0 + c) (S this; 0: n0 + c)
     COUNT
 };
 }  // namespace writer_tail_ct
