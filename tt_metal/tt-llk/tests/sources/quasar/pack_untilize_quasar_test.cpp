@@ -271,6 +271,8 @@ void run_kernel(RUNTIME_PARAMETERS params)
     const Operand& buffer_Res       = params.buffer_Res;
 #endif
     const ckernel::TensorShape tensor_shape = TENSOR_SHAPE_FROM_PARAMS(params);
+    // 32x32 tiles in SyncHalf L1_TO_L1: the last PACR_UNTILIZE of a block releases the Dest half itself (ClrDvalid).
+    constexpr bool pu_clr = PERF_RUN_TYPE == PerfRunType::L1_TO_L1 && dest_sync == DstSync::SyncHalf;
     {
         START_PERF_MEASURE("INIT")
         // Match WH/BH PACK_ISOLATE: no math↔pack handshake;
@@ -306,7 +308,7 @@ void run_kernel(RUNTIME_PARAMETERS params)
         }
 
         _llk_pack_hw_configure_<p_pacr::PACK0, is_fp32_dest_acc_en>(static_cast<DataFormat>(formats.pack_src), ckernel::ReluConfig::none());
-        _llk_pack_untilize_init_<FULL_CT_DIM, BLOCK_CT_DIM>(bfd_pack, tensor_shape);
+        _llk_pack_untilize_init_<FULL_CT_DIM, BLOCK_CT_DIM, pu_clr>(bfd_pack, tensor_shape);
         PROFILER_SYNC();
     }
     {
@@ -333,12 +335,27 @@ void run_kernel(RUNTIME_PARAMETERS params)
         }
         else
         {
-            for (std::uint32_t loop = 0; loop < LOOP_FACTOR; loop++)
+            if (pu_clr && !_llk_pack_untilize_is_strided_(tensor_shape))
             {
-                for (std::uint32_t y = 0; y < BLOCK_RT_DIM; y++)
+                // The PACR already cleared the data valid: only the clear-dest bank id is updated.
+                for (std::uint32_t loop = 0; loop < LOOP_FACTOR; loop++)
                 {
-                    _llk_pack_untilize_(0 /*dest_idx*/, y * y_stride_external /*l1_tile_idx*/, tensor_shape);
-                    _llk_pack_dest_dvalid_section_done_<dest_sync, is_fp32_dest_acc_en>();
+                    for (std::uint32_t y = 0; y < BLOCK_RT_DIM; y++)
+                    {
+                        _llk_pack_untilize_(0 /*dest_idx*/, y * y_stride_external /*l1_tile_idx*/, tensor_shape);
+                        ckernel::pack::_update_clear_dest_bank_id_();
+                    }
+                }
+            }
+            else
+            {
+                for (std::uint32_t loop = 0; loop < LOOP_FACTOR; loop++)
+                {
+                    for (std::uint32_t y = 0; y < BLOCK_RT_DIM; y++)
+                    {
+                        _llk_pack_untilize_(0 /*dest_idx*/, y * y_stride_external /*l1_tile_idx*/, tensor_shape);
+                        _llk_pack_dest_dvalid_section_done_<dest_sync, is_fp32_dest_acc_en>();
+                    }
                 }
             }
         }

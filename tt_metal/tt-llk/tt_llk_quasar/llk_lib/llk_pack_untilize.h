@@ -39,10 +39,12 @@ inline void _llk_pack_untilize_set_dst_offset_(const TensorShape& tensor_shape, 
  * Packs out tile by tile while untilizing.
  *
  * @tparam BLOCK_CT_DIM: c_dim of tiles in each block (<= MOP_LOOP_LEN_MAX).
+ * @tparam CLR_DVALID: Set ClrDatValid on the last PACR_UNTILIZE of the block, so the PACR releases the Dest bank to math itself;
+ *         the caller then releases the section with @ref ckernel::pack::_update_clear_dest_bank_id_ only.
  * @param buf_desc_id: The buffer descriptor ID where the buffer information is
  *        stored in the buffer descriptor table, values = 16 - 31
  */
-template <std::uint32_t BLOCK_CT_DIM>
+template <std::uint32_t BLOCK_CT_DIM, bool CLR_DVALID = false>
 inline void _llk_pack_untilize_mop_config_(const std::uint8_t buf_desc_id)
 {
     constexpr std::uint32_t MOP_OUTER_LOOP = 1;
@@ -52,7 +54,7 @@ inline void _llk_pack_untilize_mop_config_(const std::uint8_t buf_desc_id)
     // reset_src_and_dst_reg_instrn will reset Src (DEST reg) and Dst (L1) counters when the DEST reg bank is flipped aka at the last tile of the
     // block
     std::uint32_t reset_src_and_dst_reg_instrn =
-        TT_OP_PACR_UNTILIZE(0, 3 /*Cntr_Reset_Mask*/, 0 /*inc Dst (L1) ctr*/, 0 /*inc Src ctr*/, 0, buf_desc_id, 0 /*Clr Dvalid*/);
+        TT_OP_PACR_UNTILIZE(0, 3 /*Cntr_Reset_Mask*/, 0 /*inc Dst (L1) ctr*/, 0 /*inc Src ctr*/, 0, buf_desc_id, CLR_DVALID /*Clr Dvalid*/);
     ckernel_template temp(MOP_OUTER_LOOP, MOP_INNER_LOOP, pack_instrn);
     temp.set_last_outer_loop_instr(reset_src_and_dst_reg_instrn);
 
@@ -128,6 +130,8 @@ constexpr bool _llk_pack_untilize_is_strided_(const TensorShape& tensor_shape)
  *
  * @tparam FULL_CT_DIM: Number of tiles per block in c_dim * number of blocks = full c_dim size of the tensor.
  * @tparam BLOCK_CT_DIM: c_dim of tiles in each block (<= MOP_LOOP_LEN_MAX); the block must also fit in the Dest space being packed.
+ * @tparam CLR_DVALID: For 32x32 tiles only (ignored for strided tiles): the last PACR_UNTILIZE of each block clears the Dest data valid, see
+ *         @ref _llk_pack_untilize_mop_config_.
  * @param buf_desc_id: The buffer descriptor ID where the buffer information is
  *        stored in the buffer descriptor table, values = 16 - 31
  * @param tensor_shape: Contains all the information of the tensor shape: num faces, face row/col dim, etc.
@@ -136,7 +140,7 @@ constexpr bool _llk_pack_untilize_is_strided_(const TensorShape& tensor_shape)
  *       @ref _llk_math_eltwise_unary_datacopy_init_ (T1, A2D).
  * @note @ref _llk_pack_untilize_ is the matching execute call on this thread.
  */
-template <std::uint32_t FULL_CT_DIM, std::uint32_t BLOCK_CT_DIM>
+template <std::uint32_t FULL_CT_DIM, std::uint32_t BLOCK_CT_DIM, bool CLR_DVALID = false>
 inline void _llk_pack_untilize_init_(const std::uint8_t buf_desc_id, const TensorShape& tensor_shape)
 {
     static_assert(FULL_CT_DIM % BLOCK_CT_DIM == 0, "FULL_CT_DIM must be divisible by BLOCK_CT_DIM");
@@ -158,7 +162,7 @@ inline void _llk_pack_untilize_init_(const std::uint8_t buf_desc_id, const Tenso
         cfg[THCON_PACKER0_REG1_PACK_UNTILIZE_SRC_Z_STRIDE_ADDR32] = pk_cfg.val[0];
         cfg[THCON_PACKER0_REG1_PACK_STRIDE_OFFSET_0_ADDR32]       = pk_cfg.val[1];
 
-        _llk_pack_untilize_mop_config_<BLOCK_CT_DIM>(buf_desc_id);
+        _llk_pack_untilize_mop_config_<BLOCK_CT_DIM, CLR_DVALID>(buf_desc_id);
         return;
     }
 
