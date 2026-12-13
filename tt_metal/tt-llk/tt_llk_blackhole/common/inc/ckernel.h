@@ -676,6 +676,9 @@ enum ExecBool : bool
     Exec
 };
 
+// Called by load_replay_buf after it writes the replay buffer; empty in production kernels.
+#define LLK_PACK_REPLAY_WRITTEN() ((void)0)
+
 template <ExecBool Exec = NoExec, typename Callable, typename... Args>
 [[gnu::always_inline, gnu::flatten]] inline void load_replay_buf(std::uint32_t start, std::uint32_t len, Callable &&callable, Args &&...args)
 {
@@ -686,6 +689,7 @@ template <ExecBool Exec = NoExec, typename Callable, typename... Args>
 #endif
 
     // Issue instruction to load replay buffer
+    LLK_PACK_REPLAY_WRITTEN();
     TT_REPLAY(start, len, Exec, 1);
 
     // Send in the user's desired instructions
