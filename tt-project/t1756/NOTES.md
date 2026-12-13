@@ -1,0 +1,66 @@
+# t1756: ErosMax reference jobs with sound, the card's ref2va orthfix file against v1t (wide set)
+
+## RULE LINES, written 03:46 PST 2026-12-13, before any clip of this task exists (rule of message id 1701; never rewritten)
+
+Set: ErosMax reference jobs as served (6 forwards), 10 s 1344x768, seeds 42, 43, 44, same noise for both files.
+Files: v1t (served, 40222982712 bytes) and the card's `10Eros_Max_8stepTurbo_v1.0_ref2va_orthfix.safetensors`
+(40222934056 bytes, sha256 de05ba91...9c3b). Combinations: man+male (voice A on the man's picture), man+female (voice B),
+woman+female (voice B on the woman's picture), woman+male (voice A). Plus the reference clip with no sound per file,
+picture and seed. 36 clips with a voice, 12 without.
+
+(V) VOICE. Measure: task 1735's (ECAPA cosine of the spoken span to the voice given as reference; bar 0.68).
+    On each of the four combinations the card file is at the bar on at least 2 of 3 seeds, or better than v1t by 0.10 or
+    more in the three-seed mean; and on no combination worse than v1t by more than 0.05 in the mean.
+(W) LINE. The spoken line is said in every clip with a voice: at least 10 of the line's 11 words found in order in the
+    Whisper text (one word of room for the reader's own error, named where used). WER against the line and the count of
+    extra words given for both files. The no-sound clips: the same numbers beside, not judged.
+(P) PICTURE, on the same clips and on the no-sound clips, the card file against v1t of the same seed and arm, both read
+    from the tree's own mp4 the same way (Y plane as stored). Lines of task 1712's RULE.txt that read on a reference job:
+    P-A flicker of still areas: still-pixel flicker (the tree tool's still_flicker) and two fixed 192 px windows per
+        picture, frames 24..last, each frame's mean step removed (window_flicker). Windows in 1344x768 units,
+        man's picture: wl = 16,40,192,192 (the window with the city lights, top left), wr = 1120,470,192,192 (wall, right);
+        woman's picture: wl = 16,100,192,192 (wall and door frame, left), wr = 1110,290,192,192 (the window, right).
+        Holds on a seed when the card's value is at most 1.03 x v1t's. A seed over that still counts as level only when
+        the card's value is at most 0.15 (the fixed threshold of line A) and the three-seed mean of that arm is at most
+        1.03 x v1t's mean; it is named in the table. Else a miss.
+    P-B1 luma: offset from the picture on still pixels at frames 0, 8, 24, 120 (picture_offsets): the card's offset
+        within 2.0 grey levels of v1t's on every seed. The offsets themselves given for both.
+    P-B2 sharpness: variance of the Laplacian as a share of the picture's at frames 0, 8, 24 (first_frames) and 120
+        (picture_offsets): the card's not more than 10% under v1t's on every seed.
+    P-B3 last frame against the last picture: read only if the route holds the last picture (v1t's last frame matches
+        last.jpg at 32x18, r >= 0.9); then the card's mean luma offset within 2.0 grey levels of v1t's. Else: named as
+        not read on this route.
+    P-C background drift: the background-stability measure, the pair v1t (as dense) and the card file per seed: the
+        three-seed mean of ratio_own at most 1.10 and static_frac not under 0.7 of v1t's. Where the tool says still
+        camera (under 0.5 px a frame), P-A is the background line and C reads "still camera".
+    P-D VBench imaging_quality and motion_smoothness through fasth3-score: the card's three-seed mean of an arm not
+        below v1t's by more than v1t's own seed spread (max - min) of that arm.
+    P-E stills read by the worker: frames 0, 8, 24, 120 and the last of the seed-44 clip of each arm, both files, with
+        2x crops: a tile seam, band, colour shift, ghost or double subject, held frame or flash that the card file shows
+        and v1t does not is a miss.
+(S) SECONDS. total_s of the timed clips, the card file within 0.2 s of v1t in the mean, both from one job (per picture
+    job; both jobs must hold). Beside it, apart: no-sound clips, the first clip of a voice in a process (new voice) and
+    the later ones (same voice again), and the plain first+last twin of record (13.06 s) with the 0.5 s line.
+(Q) SOUND'S OWN QUALITY, both files alike, reported: loudness (RMS dBFS), clipped share (|x| >= 0.999), noise floor
+    (the quietest 10% of 50 ms frames, dBFS). A fault only the card file has (clipped share over 1%, or noise floor more
+    than 6 dB over v1t's mean) counts as a miss for the hand-over.
+Hand-over: only if V, W, P, S hold on all four combinations (and Q shows no card-only fault). A miss: no note to the
+serving project; table, pairs and my recommendation.
+
+## Plan (03:46 PST)
+- Job count: 2 device jobs, one per picture, each at most 600 s preemptable (body 570 s), never 1200: about 16-20
+  box-minutes on yyz2-d30u08. Each job: process 1 v1t, process 2 the card file, same plan and noise:
+  `wanc-s42,anc-s42,anc-s43,anc-s44,va-s42,va-s43,va-s44,vb-s42,vb-s43,vb-s44` (9 timed clips a file).
+  If a job cannot fit both processes it ends rc 7 and is sent again (at most 4 jobs, about 40 box-minutes); S then
+  needs both files from one job, so a split pair is said so or rerun.
+- Tree: ltx-rt tip 3dba04a274bc (the commit the spec names), my own hard-link copy on the box, on build
+  a29b7b89691c (as task 1749; the tip's build key differs by a kernel commit only, kernels come from the tree).
+- Reads on CPU off the project host at nice 19: voice and WER on yyz2-c31u02 (task 1735's folder and measure),
+  picture lines on the box's host CPUs with the venv's PyAV (no ffmpeg binary there), VBench through fasth3-score.
+- Added by the coordinator's update of 03:40 PST (message id 5224): the note to the serving project also carries
+  the load cost (disk, host memory, seconds to switch v1t <-> card file), read from these jobs with no extra job;
+  times told in chat: man's rows by about 05:15 PST, all rows and verdict by about 06:30 PST.
+
+## Log
+- 03:32-03:46 PST read-in (task 1749 scripts and notes, task 1712 RULE.txt, measure1735.py, the tree's measure tools,
+  box state: lock free, READY, no HOLD or NOT-USABLE, both weight files and their cache leaves on the box, load 3.3).
