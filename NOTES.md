@@ -1,3 +1,20 @@
+# t1779 state at 12:24 PST 12-13 (newest; older sections below are history)
+- FINAL code commit N = 46dfa072d6a5 (single commit on ltx-rt base 4faae95565f6; land branch
+  ttp/t1779-flash-sparse-arms-t2-and-t3-as-tree-keys-land points at it). It replaces 2c73936f4952: the opus review
+  blocked the commit message (a bad H3_SOL_DENSE_LAYERS is not refused early) and noted an empty per-job key was
+  refused; now empty = unset (fix commit 43ab3e0ded47 on the task branch, same tree as N for the 3 code files).
+  CPU: whole test_sol_schedule_minimax_h3.py 284 passed (run t1779-cpu2). 66 added lines.
+- First chain (name chain1779) was stopped by me before staging (rc 143); nothing ran on the device.
+- Kit now points at N (chain1779.sh CM=46dfa072d6a5, tasks/served-*-46dfa072d6a5-a29b7b89691c.env).
+- Next: relaunch from /home/smarton/fasth3/data/flash-keys as `ttp detach chain1779b --idle-ok ... --results
+  'out/*/results.jsonl' -- bash <worktree>/tt-project/t1779/chain1779.sh`; when done compare hashes with task 1762's
+  (table in the summary / older section), ROWS note, `ttp slop`, `ttp push --detach` from the -land branch, landed note,
+  reply to sulphur (`ttp note --reply 02f143447c069f64`), SENT note, obligation receipts o825 o749, ledger #9991,
+  result.json.
+- Coordinator update 12:18 PST (order o843, message 5416): name the next Flash arm on top of T2 (one or two cuts
+  closest to 8.0 s without LoFi cuts, estimated seconds), one line on whether the ErosMax split applies to Flash, start
+  the first today. For this task: put it in the hand-off message from T2's stage split and as a follow-up.
+
 # Task 1779 notes (Flash sparse arms T2 and T3 as tree keys)
 
 ## Done (12:00 PST 12-13)

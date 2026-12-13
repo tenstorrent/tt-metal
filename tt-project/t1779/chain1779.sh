@@ -1,6 +1,6 @@
 #!/bin/bash
 # chain1779.sh (task 1779): the device proof of the Flash keys on lane yyz2-c21u08, modelled on t1762/tailg1762.sh.
-#  1. stage (CPU lock): the tree of commit 2c73936f4952 as <lane>/t1779/tree-2c73936f4952 (hard links against task
+#  1. stage (CPU lock): the tree of commit 46dfa072d6a5 as <lane>/t1779/tree-46dfa072d6a5 (hard links against task
 #     1762's tree; the lane's build a29b7b89691c serves it: no build input differs), the kit and its two env files.
 #  2. job s (keys unset, job1779s.sh): text st1 seed 42 and first+last ex4 seed 42, each after its warm-up clip.
 #  3. job k (the keys' worker env, job1779.sh): text and first+last seed 42 as T2 (H3_SOL_SPARSE_STEPS_JOB=2-4),
@@ -14,7 +14,7 @@ set -u
 R=/home/smarton/fasth3/tt-metal; P=$R/tt-project; G=$P/worktrees/t1779; K=$G/tt-project/t1779
 D=/home/smarton/fasth3/data/flash-keys; C=$D/chain; LOG=$C/chain.log
 BOX=yyz2-c21u08; T=/mnt/raid/smarton/fasth3-c21u08; X=$T/t1779
-CM=2c73936f4952; BK=a29b7b89691c; TREE=tree-$CM; BASE=$T/t1762/tree-3dba04a274bc
+CM=46dfa072d6a5; BK=a29b7b89691c; TREE=tree-$CM; BASE=$T/t1762/tree-3dba04a274bc
 ES=served-$CM-$BK.env; EK=served-sol5d1-$CM-$BK.env; LS=t1779s-served; LK=t1779k-served
 PS=wst1s-n243-f6-t-s42,st1s-n243-f6-t-s42,wex4s-n243-f6-e-s42,ex4s-n243-f6-e-s42
 PK=wst1s-n243-f6-t-s42,st1s-n243-f6-t-s42-d2,st1s-n243-f6-t-s42-d3,st1s-n243-f6-t-s42-d5,wex4s-n243-f6-e-s42,ex4s-n243-f6-e-s42-d2,ex4s-n243-f6-e-s42-d3,ex4s-n243-f6-e-s42-d5
