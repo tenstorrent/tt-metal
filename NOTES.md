@@ -67,3 +67,17 @@ Next steps, in order:
 2. Push N from branch `ttp/t1779-flash-sparse-arms-t2-and-t3-as-tree-keys-land` with `ttp push --detach`; then `ttp note "landed: <sha> ..."`.
 3. `ttp note --reply 02f143447c069f64 "<text>"` to sulphur (commit, keys, Python only + 3 files), then `ttp note "SENT flash arm: <id>"`.
 4. Obligation receipts o825 and o749; ledger entry 9991; result.json (with the o843 answer and its follow-up).
+
+## State at 12:45 PST 12-13: landed and sent
+
+- Landed: 46dfa072d6a5 is the tip of ltx-rt (pushed 12:39 PST with `ttp push --detach` from the -land branch, after
+  `ttp checks` passed on it). Notes: `landed:`, `ROWS flash keys: equal`, `SENT flash arm:` are written.
+- Sent to sulphur as replies to its note 02f143447c069f64: 45edefa79701841a (commit, keys, Python only + files) and
+  ad636d4646d0275c (proof terms, rows to know, T3 fallback). Drafts: scratch/reply1.txt, scratch/reply2.txt.
+- Obligation receipts o825 and o749 recorded.
+- Box: ledger entry 9991 was closed by mistake before the removal ran (the box lock was held by task 1781). New entry
+  9997 records the folder /mnt/raid/smarton/fasth3-c21u08/t1779. `tt-project/t1779/clean1779.sh` runs detached
+  (`t1779-clean`): it removes the folder once the lock lets a CPU-only command in and closes 9997.
+  Check: `ttp detach --check /home/smarton/fasth3/tt-metal/tt-project/state/runs/7040/t1779-clean.rc`.
+- Order o843 (next Flash arm on top of T2): the coordinator started task 1781 for it; no follow-up from this task.
+- Nothing left but the hand-off (result.json).
