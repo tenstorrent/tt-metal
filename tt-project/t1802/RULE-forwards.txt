@@ -1,0 +1,28 @@
+Task 1802: rule for LightX2V + reference sheet + one anchored picture, 4 against 8 forwards, and a last-picture-only arm.
+Written 16:00 PST 2026-12-13, before any clip of this task exists. Never rewritten after the clips.
+
+Set-up
+- Box yyz2-d30u08, tree b5fe2096ada7, 10 s (243 frames), 1344x768, seeds 42, 43, 44, raw clips (no host brightness step).
+- Inputs: /home/smarton/fasth3/data/ref-cells-base/in-novel/ (sheet.png with the ginger tabby, first.png, last.png, prompt.txt),
+  the inputs of task 1789. Same start noise per seed as task 1789's clips (its noise hook, sha256 of the noise compared).
+- Cell: MiniMaxH3TurboPipeline, transformer_ref + ref2v 4-step adapter v1.0, task ref2va, strength 1.0.
+- Plain twin: task 1789's rows on that seed (fl2v adapter v1.3, start picture only): luma against the start picture at frames
+  8 / 24 / 120: seed 42 -1.9 / -3.5 / -6.9, seed 43 -2.6 / -3.6 / -8.0, seed 44 -1.4 / -2.8 / -4.6.
+
+Arms
+ a  lx-ref-st-4: sheet + start picture anchored, 4 forwards (the control). Task 1789's clips are reused if tree, build and
+    inputs are byte-equal, and the rows say so; else it is rendered again.
+ b  lx-ref-st-8: the same at 8 forwards (9 grid points; the sigma grid is named in the rows).
+ c  lx-ref-last-4: sheet + last picture only (anchored last, no start picture), 4 forwards.
+
+Lines
+- lifted (arm b, per seed): luma against the start picture at frames 24 and 120 each within 8 levels of the plain twin's row on
+  that seed, and no dark middle by the look at frames 8 / 24 / 60 / 120 / 180 / 235. Both must hold. Reported as k of 3 seeds.
+- reference held: the ginger cat by the look (frames 8 / 24 / 60 / 120 / 180 / 235). Reported as k of 3 seeds per arm.
+- A changed scene is not a miss.
+- Arm c has no start picture, so it has no 'lifted' line. It is read as: luma of frames 8 / 24 / 120 against the clip's own
+  first frame, the last frame against the last picture (luma difference), the look at the same six frames. It 'shows the fault'
+  on a seed if the look has a dark middle or dark run at those frames, with the luma drop from its own first frame beside it;
+  the drop is given beside the twin's own drop from frame 0 where a twin row exists (no line: the twin starts from a picture).
+- Still-area flicker at equal encode is given beside the twin for every arm (no line).
+- No seconds row. A miss is reported as a miss, never dropped.
