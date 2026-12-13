@@ -130,3 +130,27 @@ serving project; table, pairs and my recommendation.
   last frame r 1.00 both. Seconds: card 13.34 s against v1t 13.70 s (v1t ran first, with host load1 at 112: say
   so); no sound 13.24 against 13.24. By the rule a missed line means NO note to sulphur: table, pairs and a
   recommendation instead (the woman's picture and VBench may still change the weight of it, not the rule).
+- 04:31 PST (run 6940): ROWS note sent (`ROWS voice card file wide:`). 04:32:40 PST chain end, ran man and woman,
+  failed none. Box-hours of both jobs are on record (694 s and 462 s of lock, 04:09 and 04:19 PST).
+- 04:36 PST: the woman's rows (table-rows.md from line 52, verdict-rows.json), seeds 42/43/44:
+  woman-female card 0.680/0.698/0.654 (mean 0.678, 2 of 3 at 0.68) against v1t 0.517/0.502/0.451 (mean 0.490,
+  0 of 3): V holds. woman-male card 0.082/0.110/0.116 against v1t 0.047/0.002/0.064: neither takes the voice,
+  V misses. Words 11 of 11 in every voiced clip of both files (W holds). Seconds, all timed clips: card 13.31 s,
+  v1t 13.27 s, +0.04 s (host load 10.7 / 5.9: the clean seconds read; the man's -0.36 s was load on v1t). Card with
+  the same voice again 13.34 s, +0.28 s over the 13.06 s twin. Picture: NO measured miss on the woman's picture
+  (still flicker card lower on all 9 clips, lowest sharpness ratio 0.978, worst luma +1.30, background ratio_own
+  means 0.959 / 1.074 / 0.989, static share alike). Sound: no card-only fault (card quieter by 1 to 3 dB, lower
+  noise floor, clipped 0). All three seed-44 sheets of the woman's picture viewed: no seam, band, colour shift,
+  ghost, held frame or flash in either file; first and last frame alike; the card's file not softer to the eye.
+- VERDICT DIRECTION (VBench P-D still open): V holds on man-male and woman-female (same gender: card 5 of 6 clips
+  at the bar, v1t 1 of 6), misses on man-female and woman-male (cross gender: neither file takes the voice, card
+  not worse). W, S hold on all four; Q no card-only fault. P misses on the man's picture (22 measured misses, moving
+  camera), holds so far on the woman's. By the rule: NO note to sulphur; table, pairs and a recommendation.
+- 04:37 PST: pairs step started detached in run 6940 (`t1756pairs`, pairs1756.sh): waits for `clips <pic> rc` in
+  after.log, then 18 pairs under /home/smarton/fasth3/private/voice-ref/cardfile/pairs/ (v1t left, card right,
+  1280 px, each plays twice: v1t's sound, then the card file's), `PAIRS END made=18 bad=0` in
+  tt-project/state/runs/6940/t1756pairs.log. Clip fetch began about 04:34 PST (about 0.6 min a clip, 36 clips).
+- NEXT STEP at the wake: `tail -n 6 /home/smarton/fasth3/data/voice-cardfile/after.log` (AFTER END), read
+  table-all.md and verdict.json (P-D rows), check PAIRS END, look at frames of two pairs, write
+  /home/smarton/fasth3/private/voice-ref/cardfile/README.md (per-seed table, list of pairs), then result.json
+  (done; message for the chat; no note to sulphur while a line misses; recommendation and follow-ups).
