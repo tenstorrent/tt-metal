@@ -237,7 +237,12 @@ struct Chunk
 template <class Qt, class Kt, class Ss>
 inline void s_block(const Qt& q, const Kt& kt, const Ss& s_slot, const std::uint32_t qr, const std::uint32_t i, const std::uint32_t blk)
 {
+#if defined(LLK2_ABL_S) // timing ablation: half the K of S
+    const auto s =
+        llk::matmul<qk_mm>(llk::cols<DHt / 2>(llk::rows<1>(q, qr), 0), llk::rows<DHt / 2>(llk::cols<BW>(kt, blk * BW), 0), llk::reserve_back<BlockRing>());
+#else
     const auto s = llk::matmul<qk_mm>(llk::rows<1>(q, qr), llk::cols<BW>(kt, blk * BW), llk::reserve_back<BlockRing>());
+#endif
     llk::pack<plain>(s, llk::cols<BW>(llk::rows<1>(s_slot, i), blk * BW));
     llk::release(s);
 }
@@ -255,10 +260,22 @@ inline void p_block(
     const std::uint32_t active)
 {
     const std::uint32_t c0 = blk * BW;
-    const auto d           = llk::sub<sub_col>(llk::cols<BW>(llk::rows<1>(s, i), c0), llk::rows<1>(m, i), llk::reserve_back<BlockRing>());
-    const auto e           = llk::vec_exp<p_exp>(d);
+#if defined(LLK2_ABL_SUB) // timing ablation: a copy instead of the broadcast sub
+    const auto d = llk::copy(llk::cols<BW>(llk::rows<1>(s, i), c0), llk::reserve_back<BlockRing>());
+#else
+    const auto d = llk::sub<sub_col>(llk::cols<BW>(llk::rows<1>(s, i), c0), llk::rows<1>(m, i), llk::reserve_back<BlockRing>());
+#endif
+#if defined(LLK2_ABL_EXP) // timing ablation: no exp
+    const auto& e = d;
+#else
+    const auto e = llk::vec_exp<p_exp>(d);
+#endif
     llk::pack<relu>(e, llk::cols<BW>(llk::rows<1>(p_slot, pi), c0));
+#if defined(LLK2_ABL_SUM) // timing ablation: no L sums
+    if constexpr (false)
+#else
     if constexpr (!l_on_fpu)
+#endif
     {
         const auto l = llk::tile(l_slot, i);
         if (active - c0 >= BW)
@@ -299,7 +316,11 @@ template <class Sc>
 inline void group_max(const Buffers& b, const Chunk& c, const Sc& scaler)
 {
     const auto s  = llk::peek_front<s_spec>(*b.s);
+#if defined(LLK2_ABL_MAX) // timing ablation: pool one key tile
+    const auto in = llk::cols_up_to<Sk>(s, 0, 1u);
+#else
     const auto in = llk::cols_up_to<Sk>(s, 0, c.active);
+#endif
     const auto m  = [&]
     {
         if (c.first)
@@ -397,7 +418,12 @@ inline void u_row(const Buffers& b, const Chunk& c, const Vt& v, const At& alpha
     for (std::uint32_t j = 0; j < NVB1; ++j)
     {
         const auto acc =
+#if defined(LLK2_ABL_U) // timing ablation: half the K of U
+            llk::matmul(
+                llk::cols_up_to<Sk>(p, 0, c.active / 2), llk::rows_up_to<Sk>(llk::cols<VW1>(v, j * VW1), 0, c.active / 2), llk::reserve_back<URowRing>());
+#else
             llk::matmul(llk::cols_up_to<Sk>(p, 0, c.active), llk::rows_up_to<Sk>(llk::cols<VW1>(v, j * VW1), 0, c.active), llk::reserve_back<URowRing>());
+#endif
         if (!c.first)
         {
             llk::mul<mul_col_acc>(llk::cols<VW1>(up, j * VW1), llk::rows<1>(alpha, r), acc);
