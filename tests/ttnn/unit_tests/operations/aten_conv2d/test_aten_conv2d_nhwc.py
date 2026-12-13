@@ -87,6 +87,9 @@ BRANCHES = [
     Case("conv1d_cin3", (2, 1, 300, 3), 64, (1, 7), s=(1, 2), p=(0, 3), bias=True),
     Case("conv1d_relu", (1, 1, 300, 256), 256, (1, 3), p=(0, 1), bias=True, relu=True),
     Case("conv2d_asym_kernel", (1, 20, 40, 64), 32, (3, 5), s=(2, 1), p=(1, 2)),
+    # a dilated window of a wide input that fits L1 only as a Refinement 7 fallback plan (sparse rows / chunked
+    # channels; Panoptic-DeepLab's ASPP: 2048 -> 256 at 32x64, d 6 / 12 / 18)
+    Case("conv3x3_dilated_wide_fallback", (1, 16, 32, 2048), 64, (3, 3), p=(6, 6), d=(6, 6), bias=True, relu=True),
 ]
 CASES = BACKEND + BACKEND_VARIANTS + BRANCHES
 
