@@ -2,13 +2,14 @@
 
 # SPDX-License-Identifier: Apache-2.0
 
-"""The OpenVDN linear branch's pieces on one chip vs the CPU reference (`reference_hybrid_openvdn.py`): the features
-(K/V short conv, SiLU, L2 norm), the per-frame decay alpha and the text state. The whole branch runs inside the
-hybrid attention, tested on the mesh (`test_mesh_openvdn.py`).
+"""The OpenVDN linear branch on one chip vs the CPU reference (`reference_hybrid_openvdn.py`), as the released
+checkpoints run it: anchor frames skipped, both scans from the text state. Its pieces are tested in
+`test_ops_openvdn.py`; inside the hybrid attention it runs on the mesh (`test_mesh_openvdn.py`).
 
-Full model width (hidden 5376, heads of 128) with 8 heads, the per-device head count of a TP 4 x SP 2 split; random
-weights rounded to bf16 (the checkpoint's dtype); 17 latent frames of a 6 x 16 grid (non-square, so a swapped conv
-axis shows) and a 64-token prompt. The reference runs in fp32.
+Full model width (hidden 5376, heads of 128) with 2 heads, the per-device head count of the 4x8 split; random weights
+rounded to bf16 (the checkpoint's dtype); 17 latent frames of a 6 x 14 grid (non-square, so a swapped conv axis
+shows; 84 tokens in 96-row slots) and a 64-token prompt, laid out as the frame-aligned sequence: the prompt rows,
+then one slot per frame. The reference runs in fp32.
 
 Run: pytest models/tt_dit/tests/models/openvdn/test_modules_openvdn.py
 """
@@ -19,29 +20,23 @@ import pytest
 import torch
 
 import ttnn
-from models.tt_dit.models.transformers.openvdn.linear_branch_openvdn import OpenVDNLinearBranch
+from models.tt_dit.models.transformers.openvdn.linear_branch_openvdn import OpenVDNLinearBranch, RowInputs
 from models.tt_dit.tests.models.minimax_h3.common import REAL_BLOCK_CONFIG
 from models.tt_dit.tests.models.openvdn import reference_hybrid_openvdn as ref_h
-from models.tt_dit.tests.models.openvdn.common import (
-    BF16_PCC,
-    BF16_RMSE,
-    FP32_PCC,
-    FP32_RMSE,
-    bf16,
-    check,
-    round_params,
-)
+from models.tt_dit.tests.models.openvdn.common import BF16_PCC, BF16_RMSE, CHUNK, RADIUS, bf16, check, round_params
+from models.tt_dit.tests.models.openvdn.reference_openvdn import window_bounds
 from models.tt_dit.utils import tensor
 
 HIDDEN = REAL_BLOCK_CONFIG["hidden_size"]
 HEAD_DIM = REAL_BLOCK_CONFIG["attention_head_dim"]
-HEADS = 8
-CHANNELS = HEADS * HEAD_DIM
+HEADS = 2
 NUM_TEXT = 64
 NUM_FRAMES = 17
-GRID = (6, 16)
+GRID = (6, 14)
 PER_FRAME = GRID[0] * GRID[1]
+SLOT = 96
 NUM_VIDEO = NUM_FRAMES * PER_FRAME
+ROWS = NUM_TEXT + NUM_FRAMES * SLOT
 
 ONE_CHIP = pytest.mark.parametrize("mesh_device", [(1, 1)], indirect=True)
 
@@ -53,77 +48,72 @@ def _branch() -> ref_h.BidirectionalLinearBranch:
     return round_params(branch).eval()
 
 
-def _tt_branch(mesh_device, branch: ref_h.BidirectionalLinearBranch) -> OpenVDNLinearBranch:
-    tt = OpenVDNLinearBranch(
-        hidden_size=HIDDEN, num_heads=HEADS, head_dim=HEAD_DIM, mesh_device=mesh_device, head_split=(1, 1)
-    )
-    tt.load_torch_state_dict(branch.state_dict())
-    return tt
-
-
 def _rows(x: torch.Tensor, device, dtype=ttnn.bfloat16) -> ttnn.Tensor:
     """`[rows, ...]` -> `[1, 1, rows, prod(...)]` on device."""
     return tensor.from_torch(x.reshape(1, 1, x.shape[0], -1), device=device, dtype=dtype)
 
 
-def _raw(rows: int, gen: torch.Generator, scale: float = 0.5) -> torch.Tensor:
-    """bf16-valued raw projections `[rows, H, d]` at the scale of `to_q/k/v(x)`."""
-    return bf16(scale * torch.randn(rows, HEADS, HEAD_DIM, generator=gen))
-
-
-def _hidden(rows: int, gen: torch.Generator) -> torch.Tensor:
-    return bf16(torch.randn(rows, HIDDEN, generator=gen))
-
-
-def _to_torch(x: ttnn.Tensor) -> torch.Tensor:
-    return ttnn.to_torch(ttnn.get_device_tensors(x)[0]).float()
+def _aligned(text: torch.Tensor, video: torch.Tensor) -> torch.Tensor:
+    """Prompt rows `[T, ...]` and video rows `[F S, ...]` -> the frame-aligned rows `[ROWS, ...]`, pad rows zero."""
+    out = text.new_zeros(ROWS, *text.shape[1:])
+    out[:NUM_TEXT] = text
+    slots = out[NUM_TEXT:].view(NUM_FRAMES, SLOT, *text.shape[1:])
+    slots[:, :PER_FRAME] = video.view(NUM_FRAMES, PER_FRAME, *text.shape[1:])
+    return out
 
 
 @ONE_CHIP
-@pytest.mark.parametrize("proj", ["q", "k", "v"])
-def test_linear_features(mesh_device: ttnn.MeshDevice, proj: str) -> None:
-    """SiLU [+ L2 norm] of the raw projection; K and V through the 5x5 spatial + 5-tap temporal depthwise conv
-    (q, which has no conv, through a unit tap)."""
-    gen = torch.Generator().manual_seed(1)
+def test_linear_branch(mesh_device: ttnn.MeshDevice) -> None:
+    """The whole branch from the raw q/k/v rows and the per-row inputs the hybrid attention computes (beta, the
+    frame means and gate_down(x), here on the host) to the gated readout."""
+    gen = torch.Generator().manual_seed(4)
     branch = _branch()
-    tokens = _raw(NUM_VIDEO, gen)
+    x = bf16(torch.randn(NUM_TEXT + NUM_VIDEO, HIDDEN, generator=gen))
+    qkv = tuple(bf16(0.5 * torch.randn(NUM_TEXT + NUM_VIDEO, HEADS, HEAD_DIM, generator=gen)) for _ in range(3))
+    text_x, xv = x[:NUM_TEXT], x[NUM_TEXT:]
+    bounds = window_bounds(NUM_FRAMES, RADIUS, CHUNK)
     with torch.no_grad():
-        expected = branch.feature(tokens, proj, NUM_FRAMES, GRID, use_conv=proj != "q")
-    expected = expected.view(NUM_FRAMES, PER_FRAME, HEADS, HEAD_DIM).permute(0, 2, 1, 3)
-
-    tt = _tt_branch(mesh_device, branch)
-    out = tt.features(_rows(tokens, mesh_device), proj, NUM_FRAMES, GRID, use_conv=proj != "q")
-    check(f"linear_features_{proj}", _to_torch(out), expected, pcc=BF16_PCC, rmse=BF16_RMSE)
-
-
-@ONE_CHIP
-def test_linear_alpha(mesh_device: ttnn.MeshDevice) -> None:
-    """Per-frame decay `exp(-exp(A_log) * softplus(up(down(frame mean)) + dt_bias))`, fp32 as in the reference."""
-    gen = torch.Generator().manual_seed(2)
-    branch = _branch()
-    xv = _hidden(NUM_VIDEO, gen)
-    with torch.no_grad():
-        expected = branch.frame_alpha(xv, NUM_FRAMES, PER_FRAME).reshape(NUM_FRAMES, CHANNELS)
+        expected = branch(
+            xv,
+            NUM_FRAMES,
+            PER_FRAME,
+            bounds,
+            tuple(t[NUM_TEXT:] for t in qkv),
+            GRID,
+            skip_ends=True,
+            text_x=text_x,
+            text_qkv_raw=(None, qkv[1][:NUM_TEXT], qkv[2][:NUM_TEXT]),
+        )
+        beta = torch.sigmoid(branch.beta_proj(x))
+        gate_down = branch.output_gate.down(x)
     frame_mean = xv.view(NUM_FRAMES, PER_FRAME, HIDDEN).mean(dim=1, dtype=torch.float32)
 
-    tt = _tt_branch(mesh_device, branch)
-    out = _to_torch(tt.alpha(_rows(frame_mean, mesh_device, ttnn.float32))).reshape(NUM_FRAMES, CHANNELS)
-    check("linear_alpha", out, expected, pcc=FP32_PCC, rmse=FP32_RMSE)
-    # alpha compounds over the clip, so also compare the log decay the bridge sums.
-    check("linear_log_alpha", out.log(), expected.log(), pcc=FP32_PCC, rmse=FP32_RMSE)
-
-
-@ONE_CHIP
-def test_linear_text_state(mesh_device: ttnn.MeshDevice) -> None:
-    """Half the prompt written into a zero state as one delta-rule chunk: `0.5 * B (I + A)^-1`, A and B over all
-    prompt rows (no conv)."""
-    gen = torch.Generator().manual_seed(3)
-    branch = _branch()
-    text_x, text_k, text_v = _hidden(NUM_TEXT, gen), _raw(NUM_TEXT, gen), _raw(NUM_TEXT, gen)
-    with torch.no_grad():
-        expected = branch.text_state(text_x, (None, text_k, text_v))
-        beta = torch.sigmoid(branch.beta_proj(text_x))
-
-    tt = _tt_branch(mesh_device, branch)
-    out = tt.text_state(_rows(text_k, mesh_device), _rows(text_v, mesh_device), _rows(beta, mesh_device))
-    check("linear_text_state", _to_torch(out).reshape(expected.shape), expected, pcc=BF16_PCC, rmse=BF16_RMSE)
+    tt = OpenVDNLinearBranch(
+        hidden_size=HIDDEN, num_heads=HEADS, head_dim=HEAD_DIM, mesh_device=mesh_device, head_split=(1, 1)
+    )
+    tt.load_torch_state_dict(branch.state_dict())
+    rows = RowInputs(
+        beta=_rows(_aligned(beta[:NUM_TEXT], beta[NUM_TEXT:])[NUM_TEXT:], mesh_device),
+        frame_mean=_rows(frame_mean, mesh_device, ttnn.float32),
+        gate_down=_rows(_aligned(gate_down[:NUM_TEXT], gate_down[NUM_TEXT:]), mesh_device),
+        text_beta=_rows(beta[:NUM_TEXT], mesh_device),
+    )
+    q_heads, k_heads, v_heads = (_rows(_aligned(t[:NUM_TEXT], t[NUM_TEXT:]), mesh_device) for t in qkv)
+    out = tt(
+        q_heads,
+        k_heads,
+        v_heads,
+        video_row=NUM_TEXT,
+        frame_stride=SLOT,
+        num_frames=NUM_FRAMES,
+        frame_size=GRID,
+        bounds=bounds,
+        text=(0, NUM_TEXT),
+        rows=rows,
+    )
+    out = ttnn.to_torch(ttnn.get_device_tensors(out)[0]).float().reshape(ROWS, -1)
+    assert torch.count_nonzero(out[:NUM_TEXT]) == 0, "prompt rows must stay zero"
+    video = out[NUM_TEXT:].view(NUM_FRAMES, SLOT, -1)[:, :PER_FRAME].reshape(NUM_VIDEO, -1)
+    anchors = torch.cat([video[:PER_FRAME], video[-PER_FRAME:]])
+    assert torch.count_nonzero(anchors) == 0, "anchor frames must read out exactly zero"
+    check("linear_branch", video, expected, pcc=BF16_PCC, rmse=BF16_RMSE)
