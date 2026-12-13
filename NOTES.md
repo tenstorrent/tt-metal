@@ -1,5 +1,21 @@
 # Task 1709 notes
 
+## STATE 23:45 PST 12-12 (run 6828): a23a4f6660ac is on ltx-rt since 23:39 PST; the tip job runs
+
+- The 23:32 PST push (marker `tt-project/state/pushes/t1709-20261213-073258-1440313`, started by `land1709.sh`) failed
+  its checks with exit 4: 111 `FileNotFoundError` in `ltx-unit-tests.sh`, because the daemon's workspace set-up for the
+  23:35 PST wake ran `git worktree remove --force --force` on this worktree under it (daemon log 2026-12-13T07:34:20).
+  No code fault. `post1709b` then ended "no landing" (it also probed the push with a bare marker name, rc 2).
+- Run 6828 pushed again at 23:37 PST (`ttp push --detach` from the land branch, tip unchanged a03c58046a92):
+  marker `tt-project/state/pushes/t1709-20261213-073746-2142013.json`, "pushed a23a4f6660ac... to origin/ltx-rt".
+- `$D/post1709c.sh <marker>` (a copy of post1709.sh that reads git from the project root and stops when the push ends
+  without landing) runs detached as `post1709c` in run 6828: landed note sent 23:39 PST (`$Q/post1709.noted`), tip job
+  723 on blx04 submitted 23:39:45 PST (`$Q/chain-tip.state`, `$Q/chain-tip.log`); then the serve line and the answer to
+  sulphur as in the section below; one line in `$Q/post1709.result`.
+- Left for the hand-off: read `$Q/post1709.result`; obligation receipts o671 and o674; close ledger 9720; the chat message.
+- Upstream fault to file: a wake's workspace set-up removes a task's worktree while a detached `ttp push` of that task
+  still runs its checks in it.
+
 ## STATE 23:40 PST 12-12 (hand-off of run 6820): everything after the switch tests runs model-free
 
 `Q=/home/smarton/fasth3/data/t1709`, `D=$Q/job`, `R0=tt-project/state/runs/6784`, `R=tt-project/state/runs/6820`.
