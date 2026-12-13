@@ -68,8 +68,8 @@ void run_kernel(RUNTIME_PARAMETERS params)
                 TT_UNPACR1_FACE_INC(0, 0, 0, 0, bfd_b, 1 /*Set Dvalid*/);
             }
         }
-        // Profiler marker ids hash __LINE__, so restore the line numbers the code below had without the block above:
-        // every other run type then builds the same ELF as before the block was added.
+        // Profiler marker ids hash __LINE__. This #line keeps the marker line numbers below the same in every run type
+        // other than MATH_ISOLATE, so their ELFs do not depend on the lines of the block above.
 #line 58
         PROFILER_SYNC();
     }
@@ -113,7 +113,7 @@ void run_kernel(RUNTIME_PARAMETERS params)
 #endif
 
 #ifdef LLK_TRISC_MATH
-// Profiler marker ids hash __LINE__; this #line gives the thread's code the numbering it had before the MATH_ISOLATE blocks.
+// Profiler marker ids hash __LINE__; this #line keeps the marker line numbers of the other run types.
 #line 100
 
 #include "llk_math_common.h"
@@ -155,8 +155,8 @@ void run_kernel(RUNTIME_PARAMETERS params)
             // Consume the two SrcB scaler dvalids the unpack thread sets in its INIT; the data stays in SrcB.
             _perf_math_loop_clear_valid<false /*clear_a*/, true /*clear_b*/>(2);
         }
-        // Profiler marker ids hash __LINE__, so restore the line numbers the code below had without the block above:
-        // every other run type then builds the same ELF as before the block was added.
+        // Profiler marker ids hash __LINE__. This #line keeps the marker line numbers below the same in every run type
+        // other than MATH_ISOLATE, so their ELFs do not depend on the lines of the block above.
 #line 134
         PROFILER_SYNC();
     }
@@ -203,7 +203,7 @@ void run_kernel(RUNTIME_PARAMETERS params)
 #endif
 
 #ifdef LLK_TRISC_PACK
-// Profiler marker ids hash __LINE__; this #line gives the thread's code the numbering it had before the MATH_ISOLATE blocks.
+// Profiler marker ids hash __LINE__; this #line keeps the marker line numbers of the other run types.
 #line 179
 
 #include "ckernel_buf_desc.h"
