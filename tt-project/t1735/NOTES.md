@@ -203,3 +203,10 @@ Next step, exactly:
 - eros-ref (13 clips) rc 0 on yyz2-d35u02 at 23:45 PST; seconds: new voice 14.0-14.2, repeated 13.1-13.3 (13.1 twin-like rows: anc 13.1-13.3), evictable False. results in data/t1735/out/eros-ref/.
 - after1735.sh eros-ref ran 23:48 (13 tracks copied, measure started on c31u02, log work/measure-eros-ref.log). chain1735d2 now on the fl step (twin).
 - Next: when c31u02 `work/measures-eros-ref.jsonl` has 13 lines: `bash data/t1735/job/after1735.sh eros-ref` again (brings measures, rewrites judge.md), ROWS ErosMax note, folders voice-ref/lightx2v + voice-ref/erosmax, female scene (update 23:36), voice-tag arms, sync, lx-fl on blx04 when gate opens, verdict by 02:30 PST.
+
+## 12-12 23:55 PST (run 6834)
+- Done: LightX2V verdict partly (5 of 6 match, voice B seed 43 does not), ErosMax verdict partly (1/2/3), ROWS notes sent. LightX2V twin lx-fl done, overheads computed.
+- Folders: private/voice-ref/lightx2v/ (clips, recordings, README with the per-clip table) made; erosmax/ has recordings only, clips + README after the twin.
+- drive1735e.py: new text-only arm `t2` (for the woman start picture); prompt-woman-pic.txt staged on d35u02. chain1735f.sh queued `send1735d.sh t2-N 400 eros-t2 fl t2-s42 <prompt>` behind the twin (state data/t1735/chainf.state, log chainf.log).
+- ErosMax twin eros-fl: job fl-1 on d35u02 since 23:52 PST (plan wfl-s42,fl-s42,fl-s43,fl-s44); chain1735d2.
+- Next: after1735.sh eros-fl; re-judge eros-ref with twin out/eros-fl and box label yyz2-d35u02; cut frames at 1.0 s and 5.5 s of the t2 clip as the woman's first/last picture (state source = our ErosMax output); RULE-voice.txt dated addendum naming the scene BEFORE opening its clips; reply to sulphur on note dffb4716b18d4bd7 with picture + prompt before rendering; LightX2V ref2v female scene on blx04 (voice B, controls no ref and voice A, seeds 42-44; TT_METAL_HOME in job env); voice-tag and longer-reference arms for seed 43; re-timed new-voice clip with encoder kept; sync check; verdict note by 02:30 PST incl. folder path; ttp obligation progress o691.
