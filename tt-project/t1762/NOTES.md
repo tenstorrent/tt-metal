@@ -170,7 +170,7 @@ when vb1762text.rc exists: `python3 -I scripts/tpic.py > rows/text-picture.txt`,
 `python3 -I scripts/final.py`, `ttp obligation receipt o749`, result done. If it still runs: o749 progress
 line, hand off waiting with waiting.json.
 
-## State at 09:08 PST (run 6992): waiting on the text VBench rows only
+## State at 09:06 PST (run 6992): waiting on the text VBench rows only
 
 Sent at 09:05 PST: `ROWS flash still:` and `REST flash:` (full, with the verdict and all paths), o749 progress.
 TABLE.md is built without the text VBench rows (`python3 -I scripts/final.py --allow-missing`; it now reads
