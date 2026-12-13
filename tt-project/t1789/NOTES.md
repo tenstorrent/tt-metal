@@ -95,3 +95,19 @@ then the drivers, then the ErosMax job under `ttp lock yyz2-d30u08`.
   add the dated sections to CELLS-erosmax.md / CELLS-base.md, copy pairs and strips to private/fl2v-ref/cells-*/.
 - If the chain log shows `T1789 FAILED` in mode ref with an assert of the hook: fix drive1789.py `_draw`, remove
   out/<tag>/ref/failed on the box, send that tag again.
+
+## 15:17 PST: state at the 8th compaction (hand off `waiting` after the re-send)
+- ErosMax (em-fl): job done, both modes, seeds 42-44 (15:11 PST). Not read yet.
+- lx-fl and hf-fl failed within 30 s each at create_pipeline (`MiniMaxH3Pipeline.__init__() got an unexpected keyword
+  argument 'lora_path'`): my driver used the plain pipeline class; the step adapters load only through
+  `MiniMaxH3TurboPipeline`. Fixed in drive1789.py (commit 85b4f7642130). The fix reached the box before the lx-st
+  submit: lx-st mode ref ran clean with it (pipeline MiniMaxH3TurboPipeline, ref2v adapter v1.0, 4 forwards, 3 seeds).
+- `failed` / error.txt of lx-fl and hf-fl removed on the box and locally (15:15 PST); re-send as chain `chain1789b`
+  (`send1789.sh chain lx-fl hf-fl lx-st`; a tag with both `done` files is skipped).
+- Reader: `ttp lock --cpu yyz2-d30u08 -- bash tt-project/t1789/read1789.sh <tag>` (detached; writes
+  <data dir>/out/novel-<tag>/read/: rows.md, noise.json, look-<mode>-s<seed>.jpg, crops.jpg, pair-s<seed>.mp4).
+- Left: the reads of the four tags, the look (it decides), the ROWS notes (erosmax, lightx2v, hyperflow, start-only),
+  the dated sections in CELLS-erosmax.md and CELLS-base.md (o879: name transformer and adapter of each LightX2V arm;
+  the serving project refuses LightX2V + picture refs + start/last today), pairs and strips under
+  /home/smarton/fasth3/private/fl2v-ref/cells-erosmax/ and cells-base/, the PATHS note, o877 receipt, result.json.
+- Not taken up here: the Flash job of update 7083.10 / order o882 (task 1793's).
