@@ -184,3 +184,9 @@ Next step, exactly:
   gate), sync, sheet, serving's clips. The coordinator (23:05 PST) allows ErosMax clips on yyz2-d35u02 if sooner: v1t is
   there; check first what the ErosMax reference job loads (is `models/minimax-h3/transformer_ref` read for its
   config or VAEs?) and that each file is on the box; the tree, the set and an untimed warm-up job are needed there.
+
+## 23:40 PST 12-12 (run 6825): ErosMax moved to yyz2-d35u02
+- blx04 broker gate still refuses lx-fl (try 27+ at 23:29 PST). chain1735e/t (ErosMax on blx04) stopped by `ttp detach --stop`.
+- New: job1735d.sh (box side, /mnt/raid/smarton/fasth3-d35u02/bin/), send1735d.sh (host side, under `ttp lock yyz2-d35u02`, copies out/<label> back to data/t1735/out/), chain1735d.sh (detached as chain1735d2; state data/t1735/chaind.state, log chaind.log): warm (untimed wanc-s42,wvw-s42) -> ref (13 clips) -> fl (wfl + 3 clips).
+- Voice set, drive1735e.py, unset.inc staged under $T/t1735/ on the box. Warm-up job warm-1 started 23:31 PST (building the ErosMax dit weight cache).
+- Next: when chaind.log shows the steps done, run the measures (after1735.sh style) on c31u02 for out/eros-ref, eros-fl; judge table; eros-tag arm; lx-fl on blx04 when its gate opens.
