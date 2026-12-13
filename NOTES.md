@@ -1,3 +1,31 @@
+# t1725 state (run 6837, 00:34 PST 12-13) — newest, read this first: second chain DONE, third chain's srv4def job runs
+
+- Second chain's served-order job (srvdef, job srv1-002628, 224 s; base f262f850d736, head 5e744a06f04c, defaults):
+  | clip | s base | s head | encode base | encode head | load1 base/head |
+  | wanc-s42 (warm-up, no sound) | 29.334 | 37.751 | 1.229 | 1.791 | 23/57 |
+  | a8-s42 (the process's first request with sound) | 14.818 | 15.900 | 1.721 | 2.672 (forward 1.715 / 2.665) | 19/61 |
+  | anc-s42 (twin) | 13.130 | 13.122 | 0.005 | 0.006 | 16/55 |
+  a8 minus twin: base +1.688 s, head +2.778 s (both MISS the line, as in the first chain: +1.829 / +3.068 at load 9/7).
+  Bytes base against head: ALL EQUAL (3 clips); rung 90368/90368; 0 out-of-memory lines.
+  Kernel-cache files written after the first clip AGAIN: 1553 (674 h, 400 elf, 316 cpp, 163 hpp) / 1583.
+- What that means: the rerun did not get "0 files written". This tree's JIT build (tt_metal/jit_build/build.cpp) has no
+  persistent-cache switch; it reuses compiled objects by dependency hash but writes the generated headers and links
+  the ELF again in each process. So the cost is per worker PROCESS (the first forward of the audio encoder in it),
+  not per box or per fresh kernel cache: the first chain (9/7 load) and this one give the same figures. The whole
+  excess sits in the encoder's first forward (clip minus twin = encode seconds); the head's first forward costs
+  about 1.0-1.2 s more than the tip's (2.67-3.03 s against 1.72-1.81 s), once per process.
+- The figure a served worker repeats in served order is the fourth clip of the third chain's job (srv4def:
+  wanc-s42, a8-s42, anc-s42, a5-s42; job srv1-003129 started 00:31:29 PST, rows in
+  /home/smarton/fasth3/data/t1725/box3/srv/rows1725-head.md, marker box3/DONE or FAIL, rc file
+  tt-project/state/runs/6837/chain3-1725.rc). a5-s42 minus anc-s42 on the head within 0.5 s: hand to re-review 1726.
+  Over 0.5 s: numbers back first, no push (coordinator 00:10 PST).
+- Next: read box3 rows; `ttp note` the served-order rows (repeat figure, and the one-time figure per worker process
+  beside it); `ttp note --to sulphur` (numbers, off switch MINIMAX_H3_AUDIO_T_SHARD=0, the first request with sound of
+  a worker process pays 1.7 s on the tip and 2.8-3.1 s on the head once; a warm-up request with a soundtrack removes
+  it); `ttp obligation progress o671`; result.json done. The 00:21 PST update is acked. notes-paths check: rc 0.
+- Follow-up to name: warm the kept audio encoder at pipeline warm-up (one dummy encode before the trace capture), so
+  no request pays the first forward; or serving's warm-up request carries a soundtrack.
+
 # t1725 state (run 6837, 00:28 PST 12-13) — newest, read this first: second chain's pair and case are in, srv and the third chain run
 
 - Code head 5e744a06f04c over ltx-rt tip f262f850d736 (133 added lines in models/). `ttp checks --target origin/ltx-rt`:
