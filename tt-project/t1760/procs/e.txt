@@ -1,0 +1,4 @@
+# task #1763, message 5301 check (iii): voice A's reference at +7 dB (peak -1.0 dBFS), same noise as the 6-forward rows on record
+man-cardp7 300 man card 6 wanc-s42,va-s42,va-s43,va-s44 drive1756.py T1735_VA=/mnt/raid/smarton/fasth3-d30u08/t1756/in-man/voiceA-ref-p7.wav
+pier-cardp7 140 pier card 6 wanc-s42,va-s42,va-s43,va-s44 drive1756.py T1735_VA=/mnt/raid/smarton/fasth3-d30u08/t1756/in-man/voiceA-ref-p7.wav
+man-v1tp7 140 man v1t 6 wanc-s42,va-s42,va-s43,va-s44 drive1756.py T1735_VA=/mnt/raid/smarton/fasth3-d30u08/t1756/in-man/voiceA-ref-p7.wav

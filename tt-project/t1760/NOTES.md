@@ -216,3 +216,54 @@ out for the same reason.
   reply on the serving project's note 2b9d3a9ed93d77b2 (under 950 characters); obligation o740 progress; result.json.
   The same for job d's labels (card8l, card12l) once t1763dposts.done exists.
 - Cell settings-2pass: unrunnable on the tree at 3dba04a274bc (reason in the part C section above).
+
+## Task #1763 state at 07:40 PST 12-13 (run 6975, 5th compaction): card level (message 5301) and the chain
+
+Message 5301 (the owner's word via the owner's agent): the quieter voice clips of the card's file must be fixed before
+users get it; say whether it is the file's own level or our settings. `RATE: card level 08:15 PST` was sent.
+
+(i) Loudness rows (BS.1770 through torchaudio.functional.loudness on the saved float waveforms, 32 kHz; a full-scale
+997 Hz sine on both channels reads -0.27 LUFS, the same offset for both files): `tmp/lufs1763.py` (through stdin on
+yyz2-c31u02, nice 19) and `tmp/leveltable1763.py`; rows in /home/smarton/fasth3/data/voice-cardfile/level/
+(level-6fwd.out, level-6fwd.md; 48 clips: man, woman, pier, both files).
+Card minus served file in LUFS, mean (min..max) over seeds 42-44:
+
+| picture | no voice reference | voice A (male) | voice B (female) |
+|---|---|---|---|
+| man | +2.19 (+0.29..+3.38) | -4.96 (-5.67..-3.84) | +1.30 (+0.07..+2.84) |
+| pier | +1.10 (+0.42..+2.07) | -7.84 (-8.39..-6.85) | not run |
+| woman | -1.04 (-1.16..-0.91) | -2.65 (-3.84..-1.78) | -3.26 (-4.51..-2.46) |
+
+Mean LUFS card / served: man none -10.83/-13.03, A -24.06/-19.10, B -12.84/-14.13; pier none -10.96/-12.06,
+A -22.75/-14.91; woman none -17.75/-16.71, A -20.95/-18.30, B -18.54/-15.27.
+The reference clips' own level (read 07:33 PST on yyz2-c31u02): voice A -24.44 LUFS, peak -8.0 dBFS; voice B
+-19.30 LUFS, peak -1.82 dBFS; voiceA-2nd -21.61 LUFS, peak -6.72 dBFS.
+Read: the gap is not one level of the file. With no reference the card's file is as loud as the served file or louder.
+With a reference its clips sit near the reference's own level where it takes the voice (A: -24.1, -22.8, -21.0 against
+-24.4; woman with B -18.5 against -19.3); the served file stays nearer its own level. A flat gain equal to the mean gap
+would clip (pier A: peak +3.45 dBFS after +7.84 dB; woman B +2.76; woman A +0.54).
+
+(ii) Settings (code read at 3dba04a274bc): the sound path is the same code and the same values for both files: no
+audio guidance, no reference strength, no normalize, gain or limiter anywhere (clamp at the vocoder end, clip at
+export, AAC stereo 32 kHz); the audio decoder and vocoder come from the shared audio_vae folder, not from the
+swapped file. The reference clip is passed at its own level (packing_ref2va.py:568-593, 692-704; references.py:
+183-221, 318-328). The only difference between the two jobs is the transformer file. The model card names no volume or
+normalize step and no audio setting beyond sampler and steps (LCM/simple 8-12 steps, an upscale pass).
+
+(iii) The check: job e (procs/e.txt; tmp/e1763.sh, tmp/stagegain1763.sh, tmp/gain1763.py): voice A's reference at
++7 dB (a copy made on the box, $Q/in-man/voiceA-ref-p7.wav, peak -1.0 dBFS, about -17.4 LUFS), same noise, 6 forwards:
+man-cardp7, pier-cardp7 (card's file) and man-v1tp7 (served file), va-s42..44 each. Rule, written before the clips
+exist: it is the reference's level (a setting of ours: the reference is passed un-normalized) when the card's clips
+come up by at least 4 dB of the 7 on both pictures with the similarity within 0.05 of the rows on record; it is the
+file's own level when they move by under 2 dB; between the two: mixed, both named.
+
+Chain: the first chain (tmp/chain1763.sh) was stopped by its pid at 07:38 PST, before job c ended, and replaced by
+tmp/chain1763b.sh (detached as t1763chainb): job c's reads, then job e and its reads, then job d (LCM arms) and its
+reads. Markers in the run dir: t1763c.rc, t1763cposts.done, t1763e.rc, t1763eposts.done, t1763d.rc, t1763dposts.done.
+
+Next steps: (1) when t1763cposts.done exists: the shadow-dir tables for card8 (table1760.py, lumatable1760.py), the
+level rows of man-card8 and woman-card8 (lufs1763.py with those labels, leveltable1763.py with level-6fwd.out too),
+`ROWS card settings:` and the reply on 2b9d3a9ed93d77b2; (2) when t1763eposts.done exists: lufs1763.py on man-cardp7,
+pier-cardp7, man-v1tp7 against the rows on record, the similarity from D/out/<label>/measures, `ROWS card level:` and
+the note on 2b9d3a9ed93d77b2 (verdict; what serving does; the camera-motion point for its A/B on f201); (3) job d's
+rows when t1763dposts.done exists; (4) obligation o740 progress, tp-commit, result.json.
