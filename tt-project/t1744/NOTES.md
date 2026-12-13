@@ -16,3 +16,28 @@ Plan
 - Results: /home/smarton/fasth3/data/t1744/.
 
 Next step: write drive1744.py, job1744.sh, the chain; stage on the box; start the chain detached.
+
+## State 2026-12-13 00:40 PST (run 6847)
+
+Done:
+- Box: yyz2-d30u08 (coordinator update 00:23 PST), folder `/mnt/raid/smarton/fasth3-d30u08/t1744`.
+- Tree f262f850d736 (ltx-rt tip) = hard links of `t1725/tree-a03c58046a92` + 4 changed files + COMMIT; build a29b7b89691c.
+- `patch1744.py` makes `drive1744.py` from `../t1735/drive1735e.py`: `T1744_KEEP=default|off|on` sets the class
+  attribute before the build; rows carry `keep_arm` and `audio_encoder_kept` (the pipeline's `_audio_encoder_kept`).
+- `job1744.sh <tag> <budget> <lx|eros> [warm] [plan]` (box side): arm a (default) then arm b (off), each its own
+  process; skips a finished arm; prints load-cache counts, sha256 and `BYTES <m>: E of N files equal`.
+- `send1744.sh` (host side, under `ttp lock yyz2-d30u08`), `chain1744.sh` (lx then eros, resends on 7/75/255).
+- Warm-up kind: `T1717_WARM=77824:anc,79872:anc` (both rungs bound and traced WITHOUT sound, so the sound rung's
+  trace exists before the audio encoder is first loaded), then plan `va-s42,vb-s42,va-s42`.
+  Fallback if `anc` cannot bind at 79872: warm `77824:anc`, plan `wanc-s42,va-s42,vb-s42,va-s42` (args 4 and 5).
+
+Next:
+1. Stage on the box, ledger entries, one line to Quad, then
+   `ttp detach chain1744 --idle-ok "waits on the yyz2-d30u08 lock" -- bash tt-project/t1744/chain1744.sh`.
+2. Wait on `grep -q 'CHAIN END' /home/smarton/fasth3/data/t1744/chain.log`.
+3. Judge: job logs in `/home/smarton/fasth3/data/t1744/jobs/<m>-<n>.log` (BYTES 6 of 6, load-cache counts A 1,
+   B one per clip), rows in `/home/smarton/fasth3/data/t1744/out/<m>-<arm>/results.jsonl`
+   (`audio_encoder_kept` true in a, false in b; `total_s` and host load per clip).
+4. Note `ROWS kept-encoder check: PASS|DIFFERS ...`; on a pass of both: line 1 of
+   `/home/smarton/fasth3/private/serve/LTX-RT-SERVE.txt` to f262f850d736a5d96a7d83b9b98b5c227199890a and one
+   note to sulphur; then result.json (cells lx-pair, eros-pair, serve-line; no_push).
