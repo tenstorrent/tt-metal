@@ -621,6 +621,7 @@ class PrefillJob:
             t0 = time.perf_counter()
             token, report = d.backend.finish(self.binding, self.prompt.size)
             self.timings["finish_s"] = time.perf_counter() - t0  # head + hand-off
+            self.timings.update(getattr(d.backend, "finish_t", None) or {})
             missing = sorted(set(handoff_names(d.layer_types)) - set(report) - {"position", "lane_live"})
             if missing:
                 raise HandoffIncomplete(

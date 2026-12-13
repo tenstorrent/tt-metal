@@ -1047,9 +1047,9 @@ class Qwen4MTPForCausalLM:
         tm = getattr(res, "timings", None) or {}
         chunks = [v for k, v in tm.items() if k.startswith("chunk")]
         logger.info(
-            "[qwen4] prefill phases lane=%d pre=%.2f begin=%.2f (backend %.2f restore %.2f) chunks=%d sum %.2f finish=%.2f total=%.2f s",
+            "[qwen4] prefill phases lane=%d pre=%.2f begin=%.2f (backend %.2f restore %.2f) chunks=%d sum %.2f finish=%.2f (hand-off %.2f ple %.2f head %.2f req %.2f) total=%.2f s",
             lane, tm.get("pre_s", 0.0), tm.get("begin_s", 0.0), tm.get("backend_begin_s", 0.0), tm.get("restore_s", 0.0),
-            len(chunks), sum(chunks), tm.get("finish_s", 0.0), tm.get("total_s", 0.0),
+            len(chunks), sum(chunks), tm.get("finish_s", 0.0), tm.get("ho_layers_s", 0.0), tm.get("ho_ple_s", 0.0), tm.get("head_s", 0.0), tm.get("req_s", 0.0), tm.get("total_s", 0.0),
         )  # fmt: skip
         return int(res.first_token)
 

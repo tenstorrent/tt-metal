@@ -419,23 +419,34 @@ class Sp4Backend:
     def finish(self, binding: Binding, n_tokens: int) -> tuple[int, dict]:
         report: dict = {}
         token = None
+        ft = self.finish_t = dict(
+            ho_layers_s=0.0, ho_ple_s=0.0, head_s=0.0, req_s=0.0
+        )  # host-side split of the finish (the driver logs it)
         for v, st in zip(self.views, self.states):
+            t0 = time.perf_counter()
             for li, L, carry in zip(v.layer_ids, v.layers, st.carries):
                 for name, detail in L.hand_off(carry, binding, n_tokens).items():
                     report[f"{name}[{li}]"] = detail
+            ft["ho_layers_s"] += time.perf_counter() - t0
+            t0 = time.perf_counter()
             if v.ple is not None:
                 report.update(v.ple.hand_off(st.ple_carry, binding, n_tokens))
             else:  # a layer subset without the PLE layer (bring-up runs): nothing to hand off
                 report.update(ple_ring="n/a (no PLE layer)", ple_host_tail="n/a (no PLE layer)")
+            ft["ho_ple_s"] += time.perf_counter() - t0
+            t0 = time.perf_counter()
             token, extra = v.finish_head(st.cand, st.row, binding)
             report.update(extra)
+            ft["head_s"] += time.perf_counter() - t0
         report["first_token"] = token
+        t0 = time.perf_counter()
         for v in self.views:
             if hasattr(v, "finish_request"):  # model-level bookkeeping (decode position counter)
                 v.request_sig = tuple(
                     getattr(self, "_plan", ())
                 )  # the chunk geometry the request ran: a prompt of the same length resumed from another record position builds other programs (new kernel binaries), not a leak
                 v.finish_request(binding, n_tokens)
+        ft["req_s"] = time.perf_counter() - t0
         return int(token), report
 
     def abort(self, binding: Binding) -> None:
