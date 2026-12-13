@@ -111,9 +111,9 @@ extern thread_local std::uint32_t dest_register_offset;
 // dest_register_offset (tt-llk#1678): ENV_LLK_INFRA uses a plain static; the metal build defines it in
 // tt_metal/hw/firmware/src/tt-2xx/trisc.cc.
 #ifdef ENV_LLK_INFRA
-static std::uint32_t dest_tile_shape_idx = 0;
+static std::uint16_t dest_tile_shape_idx = 0;
 #else
-extern thread_local std::uint32_t dest_tile_shape_idx;
+extern thread_local std::uint16_t dest_tile_shape_idx;
 #endif
 
 /**
