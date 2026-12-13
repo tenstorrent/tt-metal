@@ -17,6 +17,7 @@
 //   vec_selu(acc, scale, alpha)  vec_softplus(acc, beta, beta_reciprocal, threshold)
 //   vec_exp(acc)                 vec_recip(acc)
 //   vec_rsqrt(acc)               vec_square(acc)             vec_mul_scalar(acc, s)     vec_add_scalar(acc, s)
+//   vec_round_bf16(acc)          (Float32 Dest: 1.0's typecast_tile<Float32, Float16_b>)
 //
 // Modifiers: vec_modifiers (resolver/modifiers.h), the same struct for every call. What a function does not have is
 // refused at compile time (resolver/vec.h: vec_has_form, vec_has_region, vec_has_clamping).
@@ -239,6 +240,14 @@ template <vec_modifiers Mods = vec_modifiers {}, const auto& Dst, class RD>
 inline __attribute__((always_inline)) auto vec_rsqrt(const Tensor<Dst, RD>& acc)
 {
     return detail::vec<vec_call {VecFunction::Rsqrt, Mods}>(acc);
+}
+
+/// x rounded to bf16, nearest even, kept in FP32 with the low 16 bits zero, in place; returns acc as the SFPU's.
+/// 1.0's typecast_tile<Float32, Float16_b> (llk_lib/vec/round_bf16.h). A Float32 Dest tensor (32-bit Dest) only.
+template <vec_modifiers Mods = vec_modifiers {}, const auto& Dst, class RD>
+inline __attribute__((always_inline)) auto vec_round_bf16(const Tensor<Dst, RD>& acc)
+{
+    return detail::vec<vec_call {VecFunction::RoundBf16, Mods}>(acc);
 }
 
 /// x * x, in place; returns acc as the SFPU's.
