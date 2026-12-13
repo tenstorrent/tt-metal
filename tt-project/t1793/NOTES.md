@@ -65,3 +65,56 @@ Exact next step: write RULE.txt and commit; then drive1793.py from drive1789.py 
   resumable leaf writer from tt-project/t1785/drive1785.py:680-803, sound kept as wav).
 - Next: finish driver + job + chain, bash -n / py_compile / killscan, stage to yyz2-d30u08:/mnt/raid/smarton/fasth3-t1793
   (bin/, in/), fix the Flash line in private/fl2v-ref, note to sulphur, launch the chain detached for 17:00 PST, hand off waiting.
+
+## State at 15:48 PST 12-13 (8th compaction: hand-off `waiting` on the sender)
+
+Done in this run:
+- source-first, copy-sha256 (see above; STAGED note; ledger entry 10040).
+- Proof scripts committed: drive1793.py, job1793.sh, send1793.sh (6ee3d2902f56, bb6c6a804d84), collect1793.sh.
+  The cell is built as serving's `h3-hyperflow-flash-r2v` rule (ltx-server h3.py at a1baa0f1a): task ref2va on
+  ref2va_bf16, fsdp off, MINIMAX_H3_LOWRES_STEPS=0, H3_SOL_ATTN=0, 6 forwards; the twin is plain Flash first + last
+  (task t2va, fl2va_bf16, the tree's speed defaults, fsdp off). Both: DYNAMIC_LENGTH=0, LTX_TRACED=1, 10 s 1344x768.
+- Inputs on the box: /mnt/raid/smarton/fasth3-t1793/in/voice (task 1783's man scene: first.png, last.png, prompt.txt
+  equal to cases.json `man`, voice.wav = voiceA-ref-l18.wav, 6.4 s stereo 32 kHz) and in/pics (task 1789's case:
+  first, last, prompt, sheet.png with the cat that is in neither picture); all pictures 1344x768; sha256 list
+  in/SHA256SUMS.in.
+- No-device check on the box at 15:43 PST under the lock (collect1793.sh): 1 test collected; the voice decodes
+  ([2, 204000] at 32000); the three reference objects build; the leaf writer hook is in place; forwards 6. CHECK OK.
+- Sender launched 15:42 PST, detached: `ttp detach send1793 ... -- bash tt-project/t1793/send1793.sh chain voice pics`.
+  It sends nothing before 17:00 PST (epoch 1797210000) and nothing new after 19:20 PST (1797218400). Voice: up to 6
+  sends (the first ref2va load writes a 28 GB cache leaf, resumable over sends: job rc 7 = send again); pictures: up to 3.
+  Log: tt-project/state/runs/7079/send1793.log; rc file: .../7079/send1793.rc.
+  Per job: /home/smarton/fasth3/data/flash-ref-weights/jobs/t1793-<cell>-<n>.{log,res,occ}; results:
+  /home/smarton/fasth3/data/flash-ref-weights/out/<cell>/<ref|fl>/{results.jsonl,setup.jsonl,run-*.log,s<seed>/audio.wav}.
+  frames.yuv stay on the box: /mnt/raid/smarton/fasth3-t1793/out/<cell>/<mode>/s<seed>/frames.yuv.
+- table-line-fixed (15:46 PST): /home/smarton/fasth3/private/fl2v-ref/TABLE.md, 5 places (Flash voice / pictures / video
+  lines and point 5); old file kept as /home/smarton/fasth3/private/flash-ref-weights/TABLE.fl2v-ref.before-1793.md.
+  The CELLS files had no such line. The rows go into the table at the wake.
+- Serving's reply 4cdf86fcdc721585 (data): its Flash weights (52 GB, text + reference) sit in
+  /home/sulphur/models/hyperflow-flash/ on f201, f202, f301, f302, blx04; a Flash job with a reference today runs dense
+  attention on the text weights; its ref2va path reaches no box before a move on cs04 planned for 19:00 PST.
+  The coordinator: answer serving again only with the staged path and the rows (one note, at the wake).
+
+Exact next step (the wake, when `ttp detach --check tt-project/state/runs/7079/send1793.rc` passes):
+1. `tail -40 tt-project/state/runs/7079/send1793.log`; `cat /home/smarton/fasth3/data/flash-ref-weights/jobs/*.res`.
+   - `END chain over`: go to 2.
+   - `END chain stopped` (job rc 4 or none: chips or a hung job): quote the job log's last 20 lines and first error
+     line; one urgent note to Quad; nothing more on the box until Quad's word.
+   - `END window over` or voice used its 6 sends with rc 7: one note to Quad with the new time, then send again with
+     `T1793_OPEN=<now> T1793_CLOSE=<epoch>` (a cell whose .res files all read 7 needs a longer list in `sends_of`).
+   - a `failed` file in out/<cell>/<mode>: read error.txt there; fix the driver, remove `failed`, send again.
+2. Reads (RULE.txt): noise shas equal cell/twin (results.jsonl `noise`); runs N of 3; voice likeness per seed with
+   tt-project/t1735/measure1735.py on yyz2-c31u02 at nice 19 (as tt-project/t1785/spk1785.py; line 0.68, above the
+   twin); LUFS, peak, clipped share; pictures: frames 8/24/60/120/180/235 looked at (cat in the cell, not in the twin),
+   fur figure (tt-project/t1789/read1789.py:81-121) first pass only; raw luma at frames 0/8/24/120 (`y` in each row)
+   against the start picture, last frame against the last picture, under the head line 'luma lines are read on raw
+   clips; the serving host corrects them for users'; still flicker (read1789.py:148) on the box when no device job
+   holds the lock; seconds beside the twin (`wall_s`, `load1`, `seq` padded length). The cell runs with the speed
+   defaults off and the twin with them on (serving's rule), so the seconds difference holds both: say so.
+3. Notes: `ROWS flash + voice: ...`, `ROWS flash + pictures: ...`, `PATHS flash refs: ...`; pages under
+   /home/smarton/fasth3/private/flash-ref-weights/; rows into fl2v-ref/TABLE.md; one note to sulphur (staged path
+   yyz2-d30u08:/mnt/raid/smarton/fasth3-t1793/flash/ref2va_bf16, 27.9 GB, sums file beside it, lowest ltx-rt commit
+   4edcce3a91f9, the rows; nothing needs staging on its hosts; ends '[Authored by AI]'); `ttp obligation receipt o879`.
+4. Final result.json: cells source-first, copy-sha256, table-line-fixed, proof-voice, proof-pictures, serving-note;
+   the verdict, gap, reconcile and model-card lines; no_push; the public pull finished before the 'no download' order
+   reached it (checked 8 of 8 against blx04's own copy) said plainly.
