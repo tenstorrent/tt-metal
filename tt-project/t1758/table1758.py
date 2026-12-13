@@ -146,7 +146,12 @@ def main():
             continue
         d1 = "-" if not f1 or len(f1) != len(fc) else "%.4f" % max(abs(x - y) for x, y in zip(f1, fc))
         d2 = "-" if not f1 or not f2 or len(f1) != len(f2) else "%.4f" % max(abs(x - y) for x, y in zip(f1, f2))
-        out.append("%s | %d | %.3f..%.3f | %s | %s" % (tag, len(fc), min(fc), max(fc), d1, d2))
+        # VBench's rule (dynamic_degree.py): a pair counts when its magnitude is over 6.0 * min(h, w) / 256 (18.0 at
+        # 768), and the clip scores 1 when round(4 * n / 16) pairs count (20 of 80)
+        thr, need = 6.0 * 768 / 256.0, round(4 * len(fc) / 16.0)
+        over = " / ".join("-" if not f else str(sum(x > thr for x in f)) for f in (fc, f1, f2))
+        out.append("%s | %d | %.3f..%.3f | %s | %s | pairs over %.1f, CPU / device 1 / device 2: %s (1.0 needs %d)"
+                   % (tag, len(fc), min(fc), max(fc), d1, d2, thr, over, need))
     text = "\n".join(out) + "\n"
     sys.stdout.write(text)
     if "--write" in sys.argv:

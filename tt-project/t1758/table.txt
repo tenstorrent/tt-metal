@@ -1,0 +1,62 @@
+device backend: wide sweeps and first reads; CPU scoring: any line within 0.002 of its bar and every figure on a page against Console (all 5 dimensions inside the pull request's tolerance on all four clips, device run 1 and run 2)
+
+Wider trial of the VBench scorer of https://github.com/tenstorrent/tt-metal/pull/68772 (head c75cccda0748, code unchanged), task 1758.
+Both backends on yyz2-c21u08; device backend on the pull-request head's build (key 70b419353142) staged in /mnt/raid/smarton/fasth3-c21u08/t1758.
+clip a = camera motion: Flash stock, 6 forwards, text, seed 44, 1344x768, 243 frames, rendered on yyz2-c21u08 (task 1700): fl1700a-stock-mos-n243-fx-t-s44-raw.mp4
+clip b = start picture: LightX2V as served, 4 forwards, hedgehog start picture, seed 44, 1344x768, 243 frames, yyz2-c21u08 (task 1712): t1712lx-served-lex4s-n243-f4-a-s44.mp4
+clip c = first+last: Flash as served, 6 forwards, first+last pictures, seed 44, 1344x768, 243 frames, yyz2-c21u08 (task 1712): t1712fl-served-ex4s-n243-f6-e-s44.mp4
+clip d = Console: TT Console LightX2V, text, seed 44, as delivered (1344x768, 243 frames; task 1745's set): ttc-lx-mos-t-s44.mp4
+
+clip | dimension | CPU | device run 1 | device run 2 | run 1 - CPU | run 2 - CPU | run 2 - run 1 | tolerance | inside? | our own CPU VBench
+a | subject | 0.851545 | 0.851524 | 0.851524 | -0.000021 | -0.000021 | +0.0e+00 | 0.003 | inside | 0.851545
+a | background | 0.920430 | 0.920018 | 0.920018 | -0.000412 | -0.000412 | +0.0e+00 | 0.004 | inside | 0.920430
+a | imaging | 0.698616 | 0.699129 | 0.699129 | +0.000513 | +0.000513 | +0.0e+00 | 0.002 | inside | 0.698616
+a | motion | 0.985801 | 0.985793 | 0.985793 | -0.000008 | -0.000008 | +0.0e+00 | 0.002 | inside | 0.985801
+a | dynamic | 1.000000 | 1.000000 | 1.000000 | +0.000000 | +0.000000 | +0.0e+00 | 0.0 | inside | 1.000000
+b | subject | 0.978410 | 0.978359 | 0.978359 | -0.000051 | -0.000051 | +0.0e+00 | 0.003 | inside | 0.979226
+b | background | 0.980785 | 0.980764 | 0.980764 | -0.000021 | -0.000021 | +0.0e+00 | 0.004 | inside | 0.981854
+b | imaging | 0.785612 | 0.785623 | 0.785623 | +0.000011 | +0.000011 | +0.0e+00 | 0.002 | inside | 0.786245
+b | motion | 0.994797 | 0.994809 | 0.994809 | +0.000012 | +0.000012 | +0.0e+00 | 0.002 | inside | -
+b | dynamic | 0.000000 | 0.000000 | 0.000000 | +0.000000 | +0.000000 | +0.0e+00 | 0.0 | inside | -
+c | subject | 0.973396 | 0.973385 | 0.973385 | -0.000010 | -0.000010 | +0.0e+00 | 0.003 | inside | 0.973851
+c | background | 0.984002 | 0.983917 | 0.983917 | -0.000084 | -0.000084 | +0.0e+00 | 0.004 | inside | 0.984882
+c | imaging | 0.782199 | 0.782280 | 0.782280 | +0.000080 | +0.000080 | +0.0e+00 | 0.002 | inside | 0.782635
+c | motion | 0.994652 | 0.994664 | 0.994664 | +0.000012 | +0.000012 | +0.0e+00 | 0.002 | inside | -
+c | dynamic | 1.000000 | 1.000000 | 1.000000 | +0.000000 | +0.000000 | +0.0e+00 | 0.0 | inside | -
+d | subject | 0.896536 | 0.896898 | 0.896898 | +0.000362 | +0.000362 | +0.0e+00 | 0.003 | inside | 0.896536
+d | background | 0.917576 | 0.917808 | 0.917808 | +0.000233 | +0.000233 | +0.0e+00 | 0.004 | inside | 0.917576
+d | imaging | 0.652673 | 0.653252 | 0.653252 | +0.000579 | +0.000579 | +0.0e+00 | 0.002 | inside | 0.652673
+d | motion | 0.985077 | 0.985071 | 0.985071 | -0.000006 | -0.000006 | +0.0e+00 | 0.002 | inside | 0.985077
+d | dynamic | 1.000000 | 1.000000 | 1.000000 | +0.000000 | +0.000000 | +0.0e+00 | 0.0 | inside | 1.000000
+our own CPU VBench: fasth3-score (VBench 0.1.5); for b and c it was scored on task 1712's crf-17 encode of the same frames, not on this export file.
+
+Seconds a clip (the scorer's own; metric seconds from its timings, wall = the whole score() call; residue = wall - sum of the five)
+backend run | clip | nth clip of its process | wall s | subject | background | imaging | motion | dynamic | residue s | 1-min load start-end
+CPU 1 | a | 1 | 589.1 | 20.6 | 3.9 | 16.0 | 218.8 | 329.5 | 0.3 | 13.3-37.0
+CPU 1 | b | 1 | 562.8 | 26.6 | 4.9 | 17.7 | 246.1 | 267.2 | 0.3 | 24.9-43.7
+CPU 1 | c | 2 | 382.8 | 24.7 | 2.6 | 17.1 | 178.6 | 159.5 | 0.3 | 43.7-23.8
+CPU 1 | d | 2 | 559.5 | 28.8 | 2.7 | 17.7 | 229.8 | 280.1 | 0.4 | 37.0-38.5
+device 1 | a | 1 | 414.7 | 18.2 | 11.6 | 37.7 | 219.5 | 127.5 | 0.2 | 8.6-5.1
+device 1 | b | 2 | 23.1 | 0.9 | 0.1 | 1.5 | 13.2 | 7.1 | 0.3 | 5.1-4.8
+device 1 | c | 1 | 50.6 | 1.3 | 0.5 | 4.3 | 27.9 | 16.4 | 0.2 | 14.5-13.7
+device 1 | d | 2 | 22.7 | 1.5 | 0.1 | 1.6 | 12.4 | 6.9 | 0.2 | 13.7-12.1
+device 2 | a | 1 | 50.7 | 2.1 | 0.3 | 4.1 | 27.7 | 16.2 | 0.3 | 11.9-12.1
+device 2 | b | 2 | 22.9 | 0.9 | 0.1 | 1.6 | 12.8 | 7.2 | 0.2 | 12.1-12.7
+device 2 | c | 3 | 23.4 | 0.9 | 0.1 | 1.7 | 13.2 | 7.2 | 0.2 | 12.7-14.3
+device 2 | d | 4 | 23.5 | 1.5 | 0.1 | 1.7 | 12.8 | 7.2 | 0.3 | 14.3-12.8
+
+Processes (model loads apart; reconcile: process wall = loads + clips + rest, rest = imports, mesh open, checkpoints)
+backend run | pid | start | clips | process wall s | load wall s (by dimension) | clips wall s | rest s | close s | mesh | threads | torch | ended
+CPU 1 | 4176812 | 2026-12-13 17:02:00 UTC | a,d | 1155.2 | 5.5 (subject 2.4 background 2.4 imaging 0.5 motion 0.1 dynamic 0.1) | 1148.6 | 1.1 | 0.0 | "-" | 24 | 2.14.1+cpu | done
+CPU 1 | 1316350 | 2026-12-13 17:22:27 UTC | b,c | 952.3 | 5.7 (subject 2.6 background 2.5 imaging 0.4 motion 0.1 dynamic 0.1) | 945.6 | 1.0 | 0.0 | "-" | 24 | 2.14.1+cpu | done
+device 1 | 2919703 | 2026-12-13 16:43:08 UTC | a,b | 471.7 | 33.1 (subject 19.7 background 3.2 imaging 6.6 motion 2.2 dynamic 1.4) | 437.8 | 0.8 | 0.1 | {"shape": "MeshShape([8, 4])", "devices": 32} | 32 | 2.11.0+cpu | stopped: 71 s left, a clip needs 90 s
+device 1 | 3068953 | 2026-12-13 16:56:59 UTC | c,d | 89.6 | 15.6 (subject 10.8 background 3.4 imaging 0.9 motion 0.2 dynamic 0.2) | 73.3 | 0.7 | 0.1 | {"shape": "MeshShape([8, 4])", "devices": 32} | 32 | 2.11.0+cpu | done
+device 2 | 3321914 | 2026-12-13 16:59:19 UTC | a,b,c,d | 136.9 | 15.6 (subject 10.8 background 3.5 imaging 1.0 motion 0.2 dynamic 0.2) | 120.4 | 0.9 | 0.1 | {"shape": "MeshShape([8, 4])", "devices": 32} | 32 | 2.11.0+cpu | done
+device run 1 was split over 2 processes (a job stopped on time and was sent again).
+Device jobs on the box (whole job, lock held): ttA-1: rc 7, 478 s; ttA-2: rc 0, 97 s; ttB-1: rc 0, 145 s
+
+Dynamic degree, the flow magnitudes behind it (pairs of frames): clip | n | CPU min..max | largest |device run 1 - CPU| | largest |run 2 - run 1|
+a | 80 | 53.839..84.817 | 0.2096 | 0.0000 | pairs over 18.0, CPU / device 1 / device 2: 80 / 80 / 80 (1.0 needs 20)
+b | 80 | 0.101..28.204 | 0.1021 | 0.0000 | pairs over 18.0, CPU / device 1 / device 2: 11 / 11 / 11 (1.0 needs 20)
+c | 80 | 0.285..77.693 | 0.3168 | 0.0000 | pairs over 18.0, CPU / device 1 / device 2: 27 / 27 / 27 (1.0 needs 20)
+d | 80 | 49.112..78.274 | 9.9231 | 0.0000 | pairs over 18.0, CPU / device 1 / device 2: 80 / 80 / 80 (1.0 needs 20)

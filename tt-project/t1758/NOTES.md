@@ -92,3 +92,14 @@ Measure only, no_push. Order: message 5239 (obligation o724, due 10:30 PST 12-13
      per-clip result, seconds a clip per backend, the folder command
      (`ttp lock yyz2-c21u08 -- ssh yyz2-c21u08 "bash /mnt/raid/smarton/fasth3-c21u08/t1758/drv/box1758.sh folder <run> <dir>"`),
      what is staged (ledger entry #9949), `no_push` "measure only".
+
+## State 09:50 PST 12-13 (run 7010: all rows in, table written)
+- The chain ended rc 1 only because the route to the box dropped at 09:34 PST during the last CPU send (rc 255). The CPU job for
+  clips b,c went on on the box and ended `RESULT DONE` at 09:38 PST. Pulled out/ and jobs/ by rsync at 09:40 PST.
+- `python3 tt-project/t1758/table1758.py --write` exits 0: 20 of 20 rows inside the tolerance, device run 2 = run 1 on every
+  value. Table: /home/smarton/fasth3/data/scorer-wide/table.txt and tt-project/t1758/table.txt (equal).
+- table1758.py now also prints the pairs over the dynamic-degree threshold (18.0 at 768; 1.0 needs 20 of 80).
+- Ledger entry #9949 edited to the true size (5.5 G, of it 3.0 G kernel cache).
+- No third device run: the order says device twice. The hand-back command (`box1758.sh folder`) has the same body as the
+  jobs that ran (tt mode); its clip list is the only new part and was not run on a device.
+- Left: ROWS note, obligation receipt o724, result.json. Nothing runs on the box for this task.
