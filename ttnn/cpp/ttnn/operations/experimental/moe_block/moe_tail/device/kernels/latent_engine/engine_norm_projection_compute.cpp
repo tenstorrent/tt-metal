@@ -155,9 +155,9 @@ void kernel_main() {
         DST_SYNC_MODE == DstSync::SyncFull && DST_ACCUM_MODE && engine_columns == 11 && max_steps == 8 &&
         k_half_tiles == 56 && exchange_tiles == 4 &&
         ((finish_workers && pipeline_blocks && row_blocks == 2 &&
-          get_named_compile_time_arg_val(moe_tail_named_args::kTransportMask) == 0b11001111011) ||
+          get_named_compile_time_arg_val(moe_tail_named_args::kTransportMask) == moe_tail_transport::kFolded) ||
          (edge_finish && row_blocks == 1 &&
-          get_named_compile_time_arg_val(moe_tail_named_args::kTransportMask) == 0b10111011110));
+          get_named_compile_time_arg_val(moe_tail_named_args::kTransportMask) == moe_tail_transport::kRectangular));
 #else
     constexpr bool early_peer = false;
 #endif
@@ -355,7 +355,7 @@ void kernel_main() {
             }
             constexpr bool project_first =
                 row_blocks == 1 && max_steps == 4 && k_half_tiles == 56 && engine_columns == 11 && panel_columns == 5 &&
-                get_named_compile_time_arg_val(moe_tail_named_args::kTransportMask) == 0b10111011110;
+                get_named_compile_time_arg_val(moe_tail_named_args::kTransportMask) == moe_tail_transport::kRectangular;
             // The four-step writer publishes 42 tiles before the final 14
             // for the workers that square columns 5..7.
             const bool third_quarter = project_first && share_k_end > 28 && share_k_end <= 42;
@@ -369,13 +369,13 @@ void kernel_main() {
             constexpr bool early_panel =
                 edge_finish && row_blocks == 1 && max_steps == 8 && k_half_tiles == 56 && engine_columns == 11 &&
                 panel_columns == 5 &&
-                get_named_compile_time_arg_val(moe_tail_named_args::kTransportMask) == 0b10111011110;
+                get_named_compile_time_arg_val(moe_tail_named_args::kTransportMask) == moe_tail_transport::kRectangular;
             // On the final two-block step the writer publishes K in runs of 28, 21 and 7.
             const bool stream49 =
                 finish_workers && pipeline_blocks && row_blocks == 2 && engine_columns == 11 && k_half_tiles == 56 &&
                 panel_columns == 5 &&
-                get_named_compile_time_arg_val(moe_tail_named_args::kTransportMask) == 0b11001111011 && block == 1 &&
-                step + 1 == steps;
+                get_named_compile_time_arg_val(moe_tail_named_args::kTransportMask) == moe_tail_transport::kFolded &&
+                block == 1 && step + 1 == steps;
             const bool partial = (stream49 && share_k_end > 28 && share_k_end <= 49) ||
                                  (early_panel && (step + 1 == steps) && share_k_end >= 31 && share_k_end <= 49);
             // First four columns square through tiles 6, 11, 16 and 21.
@@ -665,7 +665,8 @@ void kernel_main() {
                     }
                 } else if constexpr (
                     pipeline_blocks && finish_workers && engine_columns == 11 && k_half_tiles == 56 &&
-                    get_named_compile_time_arg_val(moe_tail_named_args::kTransportMask) == 0b11001111011) {
+                    get_named_compile_time_arg_val(moe_tail_named_args::kTransportMask) ==
+                        moe_tail_transport::kFolded) {
                     // K3.1 splits each five-tile projection into two contiguous
                     // ranges. Pack the partner's range first. Both are complete
                     // before releasing DEST and publishing either buffer.

@@ -13,10 +13,11 @@ namespace ttnn::operations::experimental::moe_block::moe_tail {
 
 namespace moe_tail_op_detail {
 
-void check_dram_interleaved(const Tensor& tensor, const char* what, tt::tt_metal::Layout layout) {
+void check_dram_interleaved(
+    const Tensor& tensor, const char* what, Layout layout, DataType dtype = DataType::BFLOAT16) {
     TT_FATAL(tensor.storage_type() == StorageType::DEVICE, "moe_tail: {} must be on device", what);
     TT_FATAL(tensor.buffer() != nullptr, "moe_tail: {} is not allocated", what);
-    TT_FATAL(tensor.dtype() == DataType::BFLOAT16, "moe_tail: {} must be bfloat16, got {}", what, tensor.dtype());
+    TT_FATAL(tensor.dtype() == dtype, "moe_tail: {} must be {}, got {}", what, dtype, tensor.dtype());
     TT_FATAL(tensor.layout() == layout, "moe_tail: {} must be {}, got {}", what, layout, tensor.layout());
     TT_FATAL(
         tensor.memory_config().buffer_type() == BufferType::DRAM &&
@@ -55,7 +56,6 @@ ttsl::hash::hash_t MoETailDeviceOperation::compute_program_hash(
         attributes.row_tokens,
         args.actual_start.has_value(),
         args.metadata.has_value(),
-        attributes.output_memory_config,
         args.y_own.tensor_spec(),
         spec_of(args.shared_expert),
         spec_of(args.w_up));
@@ -82,7 +82,8 @@ void MoETailDeviceOperation::validate_on_program_cache_miss(
         check_shape(*args.shared_expert, "shared_expert", geometry.rows * attributes.row_blocks, geometry.output_dim);
         TT_FATAL(args.w_up.has_value(), "moe_tail: a latent model's tail needs w_up (prepare_moe_tail_weights)");
         TT_FATAL(
-            args.w_up->buffer() != nullptr && args.w_up->memory_config().buffer_type() == BufferType::DRAM,
+            args.w_up->storage_type() == StorageType::DEVICE && args.w_up->buffer() != nullptr &&
+                args.w_up->tensor_spec() == tail_weight_spec(*attributes.engine_plan, args.w_up->dtype()),
             "moe_tail: w_up must be a DRAM tensor of prepare_moe_tail_weights");
     } else {
         TT_FATAL(attributes.all_to_all_plan != nullptr, "moe_tail: the all-to-all plan is missing");
@@ -93,12 +94,28 @@ void MoETailDeviceOperation::validate_on_program_cache_miss(
             check_shape(
                 *args.shared_expert, "shared_expert", geometry.owned_rows * attributes.row_blocks, geometry.hidden_dim);
         }
+        if (args.metadata) {
+            check_dram_interleaved(*args.metadata, "metadata", Layout::ROW_MAJOR, DataType::UINT32);
+            const auto chunks = attributes.forward_chunks;
+            const auto words = chunks == 1 ? 3u : 2u + 3u * chunks;
+            TT_FATAL(
+                args.metadata->logical_volume() >= words && args.metadata->buffer()->num_pages() == 1,
+                "moe_tail: metadata must hold {} uint32 words in one page",
+                words);
+        }
+        if (args.actual_start) {
+            for (const auto* scalar : {&*args.actual_start, &*args.actual_end}) {
+                check_dram_interleaved(*scalar, "actual_start / actual_end", Layout::ROW_MAJOR, DataType::UINT32);
+                TT_FATAL(scalar->logical_volume() == 1, "moe_tail: actual_start and actual_end must be scalars");
+            }
+        }
         TT_FATAL(!args.w_up.has_value(), "moe_tail: a model without a latent takes no w_up");
         TT_FATAL(args.arrival.has_value(), "moe_tail: the all-to-all's persistent words are missing");
     }
     if (args.output.has_value()) {
         TT_FATAL(
-            args.output->tensor_spec() == compute_output_specs(attributes, args),
+            args.output->storage_type() == StorageType::DEVICE && args.output->buffer() != nullptr &&
+                args.output->tensor_spec() == compute_output_specs(attributes, args),
             "moe_tail: the output must be {}",
             compute_output_specs(attributes, args));
     }
@@ -122,7 +139,7 @@ MoETailDeviceOperation::spec_return_value_t MoETailDeviceOperation::compute_outp
     return tt::tt_metal::TensorSpec(
         ttnn::Shape({1, 1, rows * attributes.row_blocks, columns}),
         tt::tt_metal::TensorLayout(
-            DataType::BFLOAT16, tt::tt_metal::PageConfig(Layout::TILE), attributes.output_memory_config));
+            DataType::BFLOAT16, tt::tt_metal::PageConfig(Layout::TILE), ttnn::DRAM_MEMORY_CONFIG));
 }
 
 MoETailDeviceOperation::tensor_return_value_t MoETailDeviceOperation::create_output_tensors(

@@ -57,9 +57,7 @@ void kernel_main() {
     // (my row's left and right end NoC x, my column)
     const uint32_t row_left_x = moe_block_args::arg(arg_index++), row_right_x = moe_block_args::arg(arg_index++);
     const uint32_t my_column = moe_block_args::arg(arg_index++);
-    const uint32_t max_share_tiles = moe_block_args::arg(arg_index++);
-    // (my NoC x / y, my partner's NoC y)
-    ++arg_index;
+    constexpr uint32_t max_share_tiles = get_named_compile_time_arg_val(moe_tail_named_args::kMaxShareTiles);
     const uint32_t my_y = moe_block_args::arg(arg_index++);
     const uint32_t partner_xy = moe_block_args::arg(arg_index++);
     const uint32_t words_base = get_write_ptr(CB_STEP_WORDS), steps = moe_block_args::arg(arg_index++);
@@ -334,7 +332,8 @@ void kernel_main() {
                 ring + ((global_step % ring_slots) * k_half_tiles + share_k_first) * tile_bytes;
             // The nine contiguous workers share one multicast. The other two
             // receive unicasts, acknowledged before their ready increments.
-            constexpr bool split_fold = finish_workers && transport_mask == 0b11001111011 && engine_columns == 11;
+            constexpr bool split_fold =
+                finish_workers && transport_mask == moe_tail_transport::kFolded && engine_columns == 11;
             auto publish = [&](uint32_t first, uint32_t last) {
                 auto range = [&](uint32_t a) {
                     return get_noc_multicast_addr(xx(last), yy(last), xx(first), yy(first), a);
@@ -406,7 +405,7 @@ void kernel_main() {
                 DeviceZoneScopedN("TL-AWAIT");
                 constexpr bool early_panel = edge_finish && row_blocks == 1 && max_steps == 8 && k_half_tiles == 56 &&
                                              engine_columns == 11 && panel_columns == 5 &&
-                                             transport_mask == 0b10111011110;
+                                             transport_mask == moe_tail_transport::kRectangular;
                 const uint32_t front = !early_panel     ? 0u
                                        : my_column == 0 ? 7u
                                        : my_column == 1 ? 14u
@@ -417,8 +416,8 @@ void kernel_main() {
                 // Only complete seven-tile owners count. The last two owners
                 // share a fabric notification but multicast separately on the row.
                 const bool stream49 = finish_workers && pipeline_blocks && row_blocks == 2 && engine_columns == 11 &&
-                                      k_half_tiles == 56 && panel_columns == 5 && transport_mask == 0b11001111011 &&
-                                      block == 1 && step + 1 == steps;
+                                      k_half_tiles == 56 && panel_columns == 5 &&
+                                      transport_mask == moe_tail_transport::kFolded && block == 1 && step + 1 == steps;
                 if (stream49) {
                     uint32_t pushed = 0;
                     for (uint32_t col = 0; col < engine_columns; ++col) {
@@ -475,7 +474,8 @@ void kernel_main() {
                     // Six of the eight owners cover 42 tiles through column seven.
                     const bool third_quarter = row_blocks == 1 && max_steps == 4 && k_half_tiles == 56 &&
                                                engine_columns == 11 && panel_columns == 5 &&
-                                               transport_mask == 0b10111011110 && my_column >= 5 && my_column <= 7;
+                                               transport_mask == moe_tail_transport::kRectangular && my_column >= 5 &&
+                                               my_column <= 7;
                     uint32_t column = 0;
                     for (uint32_t panel = 1; panel <= panels; ++panel) {
                         const uint32_t until = panel == panels ? engine_columns : (third_quarter ? 8 : panel_columns);

@@ -38,7 +38,7 @@ FORCE_INLINE void start_input() {
     }
     constexpr uint32_t line = moe_block_tiles::kBf16TileBytes / tt::constants::TILE_HEIGHT;
     // Source 0 in sources_of is y_own. Its address is refreshed on a cache hit.
-    const uint32_t input = get_common_arg_val<uint32_t>(moe_block_args::kCommonIndex + 6);
+    const uint32_t input = moe_block_args::source_address(0);
     const auto rows = TensorAccessor(TensorAccessorArgs<0>(), input, latent_tiles * line);
     // The reader owns CB_OWN_ROWS. The first slot is empty at launch.
     const uint32_t dest = get_write_ptr(CB_OWN_ROWS);

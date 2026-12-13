@@ -17,10 +17,8 @@
 #include "ttnn/cpp/ttnn/operations/experimental/moe_block/moe_tail/device/kernels/all_to_all/padded_row_tiles.hpp"
 #include "ttnn/cpp/ttnn/operations/experimental/moe_block/moe_tail/device/kernels/tail_named_args.hpp"
 
-// (moe_tail_program_factory's all_to_all_cb)
-constexpr uint32_t CB_ROWS = 0, CB_TILIZED = 1, CB_SHARED_EXPERT = 2, CB_OUTPUT = 3;
-
 void kernel_main() {
+    using namespace moe_tail_all_to_all;
     constexpr uint32_t worker_columns = get_named_compile_time_arg_val(moe_tail_named_args::kWorkerColumns);
     constexpr bool has_shared_expert = get_named_compile_time_arg_val(moe_tail_named_args::kHasSharedExpert) != 0;
     constexpr uint32_t row_blocks = get_named_compile_time_arg_val(moe_tail_named_args::kRowBlocks);

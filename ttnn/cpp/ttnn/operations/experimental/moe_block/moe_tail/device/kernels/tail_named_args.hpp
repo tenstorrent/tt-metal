@@ -65,7 +65,7 @@ inline constexpr const char* kTransportMask = "transport_mask";  // 0 uses the s
 inline constexpr const char* kTilesPerPacket = "tiles_per_packet";
 inline constexpr const char* kPacketsPerGroup = "packets_per_group";
 inline constexpr const char* kLandedGroupColumns = "landed_group_columns";
-inline constexpr const char* kStagingCb = "staging_cb";  // (also the all-to-all ports')
+inline constexpr const char* kStagingCb = "staging_cb";
 inline constexpr const char* kPacketCountCb = "packet_count_cb";
 inline constexpr const char* kPollCb = "poll_cb";
 inline constexpr const char* kLandingCb = "landing_cb";
@@ -82,6 +82,5 @@ inline constexpr const char* kHasSharedExpert = "has_shared_expert";  // 1: the 
 inline constexpr const char* kPageBytes = "page_bytes";               // the ports' pages: bfloat16 tiles
 inline constexpr const char* kPagesPerRun = "pages_per_run";
 inline constexpr const char* kNumDramBanks = "num_dram_banks";
-inline constexpr const char* kArrivalIncrementEvery = "arrival_increment_every";
 
 }  // namespace moe_tail_named_args

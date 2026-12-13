@@ -12,10 +12,8 @@
 #include "ttnn/cpp/ttnn/operations/experimental/moe_block/moe_tail/device/kernels/all_to_all/padded_row_tiles.hpp"
 #include "ttnn/cpp/ttnn/operations/experimental/moe_block/moe_tail/device/kernels/tail_named_args.hpp"
 
-// (moe_tail_program_factory's all_to_all_cb)
-constexpr uint32_t CB_ROWS = 0;
-
 void kernel_main() {
+    using namespace moe_tail_all_to_all;
     constexpr uint32_t worker_columns = get_named_compile_time_arg_val(moe_tail_named_args::kWorkerColumns);
     constexpr auto rows_args = TensorAccessorArgs<0>();
     constexpr uint32_t row_blocks = get_named_compile_time_arg_val(moe_tail_named_args::kRowBlocks);
@@ -29,7 +27,7 @@ void kernel_main() {
     if constexpr (!skip_padding && moe_block_args::kEnabled) {
         // Source 0 in sources_of is refreshed on every cache hit. The writer handles
         // the shared expert. All remaining reader arguments are kept in runtime args.
-        rows_address = get_common_arg_val<uint32_t>(moe_block_args::kCommonIndex + 6);
+        rows_address = moe_block_args::source_address(0);
         first_column = get_arg_val<uint32_t>(0);
         owned_row_tiles = get_arg_val<uint32_t>(1);
         hidden_tiles = get_arg_val<uint32_t>(2);
@@ -61,7 +59,7 @@ void kernel_main() {
             reinterpret_cast<volatile tt_l1_ptr uint32_t*>(page)[1] = static_cast<uint32_t>(live_mask >> 32);
             cb_push_back(CB_LIVE_ROW_TILES, 1);
             if (block == 0 && live_mask != 0) {
-                const uint32_t delay = moe_block_args::arg(padding_args + 7);
+                const uint32_t delay = moe_block_args::arg(padding_args + kPaddingArgs);
                 if (delay != 0) {
                     riscv_wait(delay);
                 }

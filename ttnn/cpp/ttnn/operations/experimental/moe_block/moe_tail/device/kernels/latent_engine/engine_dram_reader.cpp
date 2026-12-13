@@ -44,8 +44,7 @@ void kernel_main() {
     const uint32_t w_offset = moe_block_args::arg(arg_index++);
     const uint32_t w_k_first = moe_block_args::arg(arg_index++), w_k_end = moe_block_args::arg(arg_index++);
     // (my half column's NoC x, top and bottom NoC y: the W' multicast)
-    [[maybe_unused]] const uint32_t my_noc_x = moe_block_args::arg(arg_index++),
-                                    half_column_top = moe_block_args::arg(arg_index++);
+    const uint32_t my_noc_x = moe_block_args::arg(arg_index++), half_column_top = moe_block_args::arg(arg_index++);
     const uint32_t half_column_bottom = moe_block_args::arg(arg_index++);
     const uint32_t own_rows_address = moe_block_args::arg(arg_index++),
                    share_k_first = moe_block_args::arg(arg_index++);
@@ -84,7 +83,7 @@ void kernel_main() {
             noc_semaphore_set_multicast(
                 from, get_noc_multicast_addr(a & 65535, a >> 16, b & 65535, b >> 16, to), engine_cores / 2);
         } else if constexpr (finish_workers) {
-            const auto a = extra(2), b = extra(3);
+            const auto a = extra(1), b = extra(2);
             noc_semaphore_set_multicast(from, get_noc_multicast_addr(a & 65535, a >> 16, b & 65535, b >> 16, to), 2);
         }
     };
@@ -354,7 +353,7 @@ void kernel_main() {
                 if (pipeline_blocks || (overlap_last && pair == 4)) {
                     wait_previous_range();
                 }
-                const uint32_t x = finish_workers ? extra(1) : my_noc_x;
+                const uint32_t x = finish_workers ? extra(0) : my_noc_x;
                 const bool upper = k_half_first == 0;
                 // A regular upper worker sends to the other three workers here.
                 // Its row writer handles the displaced fourth peer.
@@ -417,7 +416,7 @@ void kernel_main() {
         }
 #endif
         constexpr bool two_columns = get_named_compile_time_arg_val(moe_tail_named_args::kSecondFinishTile) != 0;
-        const bool second = two_columns && extra(6);
+        const bool second = two_columns && extra(5);
         // The second column finishes its last step locally, in parallel
         // with the helper's last output for column zero.
         const bool local_last = second && block + 1 == row_blocks;
@@ -427,8 +426,8 @@ void kernel_main() {
             constexpr uint32_t fp32_tile_bytes = moe_block_tiles::kFp32TileBytes;
             constexpr uint32_t finished_cb = 5;
             // Two gate coordinates precede the helper on rectangular rows.
-            // The displaced layout passes four coordinates instead.
-            constexpr uint32_t helper_arg = edge_finish ? 2 : 4;
+            // The folded layout passes three coordinates.
+            constexpr uint32_t helper_arg = edge_finish ? 2 : 3;
             const uint32_t helper = extra(helper_arg);
             const uint32_t half = extra(helper_arg + 1);
             auto dst = [&](uint32_t addr) { return get_noc_addr(helper & 65535, helper >> 16, addr); };
@@ -507,7 +506,7 @@ void kernel_main() {
         auto write_output = [&](uint32_t step) {
             constexpr bool striped_output =
                 balance_outputs && finish_workers && pipeline_blocks && max_steps == 8 && row_blocks == 2 &&
-                get_named_compile_time_arg_val(moe_tail_named_args::kTransportMask) == 0b11001111011;
+                get_named_compile_time_arg_val(moe_tail_named_args::kTransportMask) == moe_tail_transport::kFolded;
             cb_wait_front(CB_OUTPUT, partition.pages());
             const uint32_t source = get_read_ptr(CB_OUTPUT);
             const uint32_t first = first_tile(step);

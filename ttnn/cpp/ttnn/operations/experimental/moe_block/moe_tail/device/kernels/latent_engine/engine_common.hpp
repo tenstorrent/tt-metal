@@ -77,8 +77,8 @@ constexpr uint32_t CB_UP_WEIGHTS = 0, CB_RING = 1, CB_ROW_SQUARES = 2, CB_MY_SQU
 //   kind 2, [2 max_steps, 3 max_steps): squares arrivals (engine_columns at the reducer, one sum at each peer);
 //   kind 3 step 0, at 3 max_steps: the block gate go's source word (the lead's multicast reads it);
 //   then [3 max_steps + 1, + max_steps x engine_columns): step s's share of column c in (word s engine_columns + c).
-constexpr uint32_t STEP_WORD_BYTES = 16;
-constexpr uint32_t STEP_WORDS_BYTES = STEP_WORD_BYTES * (3 * max_steps + 1 + max_steps * engine_columns);
+constexpr uint32_t STEP_WORD_BYTES = moe_tail_transport::kStepWordBytes;
+constexpr uint32_t STEP_WORDS_BYTES = moe_tail_transport::step_words_bytes(max_steps, engine_columns);
 // the word of `kind` for `step` (kind 3: step 0 only); the share-arrival words come after them
 FORCE_INLINE uint32_t step_word_offset(uint32_t kind, uint32_t step) {
     return STEP_WORD_BYTES * (kind * max_steps + step);
@@ -114,15 +114,16 @@ FORCE_INLINE bool writer_reads_input(uint32_t share_k_first, uint32_t pair) {
 // Slots 3 and 4 are separate from the partner and sum words in slots 1 and 2.
 FORCE_INLINE bool publish_rows_separately(uint32_t pair, uint32_t share_tiles) {
     return reader_exchange && pipeline_blocks && finish_workers && max_steps == 8 &&
-           get_named_compile_time_arg_val(moe_tail_named_args::kTransportMask) == 0b11001111011 && pair == 0 &&
-           share_tiles != 0;
+           get_named_compile_time_arg_val(moe_tail_named_args::kTransportMask) == moe_tail_transport::kFolded &&
+           pair == 0 && share_tiles != 0;
 }
 
 // At four steps the local input is one 32-row tile per pair. Both networks
 // read disjoint slices of each seven-tile share. Reverse the 6/26 split at
 // the panel boundary to balance total traffic while staggering the banks.
-constexpr bool split_input = reader_exchange && max_steps == 4 && resident_blocks == 1 &&
-                             get_named_compile_time_arg_val(moe_tail_named_args::kTransportMask) == 0b10111011110;
+constexpr bool split_input =
+    reader_exchange && max_steps == 4 && resident_blocks == 1 &&
+    get_named_compile_time_arg_val(moe_tail_named_args::kTransportMask) == moe_tail_transport::kRectangular;
 FORCE_INLINE uint32_t input_reader_rows(uint32_t share_k_first) {
     return share_k_first < k_half_tiles / 2 ? 6 : tt::constants::TILE_HEIGHT - 6;
 }
@@ -138,8 +139,8 @@ FORCE_INLINE volatile tt_l1_ptr uint32_t* semaphore(uint32_t id) {
 // Use their first three steps for five independent, aligned weight flags. The
 // reader clears the words before the start gate. No flag is reused within a call.
 constexpr bool use_weight_flags(uint32_t mask) {
-    return reader_exchange &&
-           (finish_workers ? (resident_blocks == 2 && mask == 0b11001111011) : mask == 0b10111011110);
+    return reader_exchange && (finish_workers ? (resident_blocks == 2 && mask == moe_tail_transport::kFolded)
+                                              : mask == moe_tail_transport::kRectangular);
 }
 FORCE_INLINE volatile tt_l1_ptr uint32_t* weight_flag(uint32_t words, uint32_t part) {
     return reinterpret_cast<volatile tt_l1_ptr uint32_t*>(

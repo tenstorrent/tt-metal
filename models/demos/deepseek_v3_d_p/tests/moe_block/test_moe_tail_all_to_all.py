@@ -14,8 +14,6 @@ from models.demos.deepseek_v3_d_p.tests.moe_block.block_cases import MESHES, MOD
 from models.demos.deepseek_v3_d_p.tt.moe_block.moe_block import forward_words
 from models.demos.deepseek_v3_d_p.tt.moe_impl import moe_block_dims, moe_block_words_slab
 
-SHAPE, device_config, topology = MESHES["xy4"]
-
 
 class UnevenConfig(MODELS["mistral_large_4"].cfg):
     # 44 tiles per destination. Some banks have one more tile than the others.
@@ -25,29 +23,31 @@ class UnevenConfig(MODELS["mistral_large_4"].cfg):
 def cases():
     glm = MODELS["glm53"]
     uneven = replace(MODELS["mistral_large_4"], name="uneven", cfg=UnevenConfig)
-    for model, chunk, parts, blocks, shared in [
-        (glm, 2560, 2, 1, True),
-        (glm, 2560, 4, 2, True),  # fills the 20 L1 slots
-        (glm, 4096, 3, 3, True),  # wraps in the last block
-        (glm, 4096, 3, 3, False),  # no shared input
-        (MODELS["dsv41_flash"], 2560, 2, 1, True),
-        (MODELS["mistral_large_4"], 2560, 4, 2, True),
-        (MODELS["minimax_m4"], 2560, 3, 3, True),
-        (uneven, 2560, 2, 1, True),
+    for stage, model, chunk, parts, blocks, shared in [
+        ("xy4", glm, 2560, 2, 1, True),
+        ("xy4", glm, 2560, 4, 2, True),  # fills the 20 L1 slots
+        ("xy4", glm, 4096, 3, 3, True),  # wraps in the last block
+        ("xy4", glm, 4096, 3, 3, False),  # no shared input
+        ("xy4", MODELS["dsv41_flash"], 2560, 2, 1, True),
+        ("xy4", MODELS["mistral_large_4"], 2560, 4, 2, True),
+        ("xy4", MODELS["minimax_m4"], 2560, 3, 3, True),
+        ("xy4", uneven, 2560, 2, 1, True),
+        ("4x4-y", glm, 4096, 3, 3, True),  # TP line, 48 packet slots and a recycled worker window
     ]:
+        shape, device_config, topology = MESHES[stage]
         yield pytest.param(
-            SHAPE,
+            shape,
             device_config(**model.mesh_params()),
             model,
             chunk,
             parts,
             blocks,
             shared,
-            id=f"{model.name}-xy4-{chunk}x{parts}-shared{int(shared)}",
+            marks=pytest.mark.requires_mesh_topology(mesh_shape=shape, topology=topology),
+            id=f"{model.name}-{stage}-{chunk}x{parts}-shared{int(shared)}",
         )
 
 
-@pytest.mark.requires_mesh_topology(mesh_shape=SHAPE, topology=topology)
 @pytest.mark.parametrize(
     "mesh_device,device_params,model,chunk,parts,blocks,shared",
     list(cases()),
@@ -55,7 +55,7 @@ def cases():
 )
 def test_moe_tail_packed_replay(mesh_device, device_params, model, chunk, parts, blocks, shared, request):
     mesh = mesh_device
-    sp, tp = SHAPE
+    sp, tp = mesh.shape
     width = model.cfg.EMB_SIZE
     tokens = chunk * parts
     m = ttnn._ttnn.operations.experimental.moe_block
@@ -96,7 +96,36 @@ def test_moe_tail_packed_replay(mesh_device, device_params, model, chunk, parts,
     def step():
         return ttnn.experimental.moe_block.moe_tail(y, se, resources=res, row_blocks=blocks, metadata=meta)
 
-    ttnn.deallocate(step())
+    def check(output, lengths):
+        shards = ttnn.get_device_tensors(ttnn.from_device(output))
+        assert len(shards) == sp * tp
+        for r in range(sp):
+            # Tail skips a whole tile only when none of its 32 rows is live.
+            row = torch.arange(chunk // sp).div(32, rounding_mode="floor") * 32 + r * (chunk // sp)
+            live = torch.cat([row < n for n in lengths])
+            reference = expected[r].masked_fill(~live[:, None], 0)
+            for c, columns in enumerate(reference.chunk(tp, dim=1)):
+                actual = ttnn.to_torch(shards[r * tp + c]).reshape_as(columns)
+                assert torch.equal(actual, columns), (r, c, lengths)
+
+    eager = step()
+    check(eager, full)
+    # Rebind the output on a cache hit and check the dense entry point as well.
+    dense = ttnn.experimental.moe_block.moe_tail(y, se, resources=res, row_blocks=blocks)
+    check(dense, full)
+    empty = [0] * parts
+    empty_meta = ttnn.from_torch(
+        metadata(empty),
+        dtype=ttnn.uint32,
+        layout=ttnn.ROW_MAJOR_LAYOUT,
+        device=mesh,
+        mesh_mapper=ttnn.ReplicateTensorToMesh(mesh),
+    )
+    ttnn.experimental.moe_block.moe_tail(y, se, resources=res, row_blocks=blocks, metadata=empty_meta, output=dense)
+    check(dense, empty)
+    check(eager, full)
+    ttnn.deallocate(dense)
+    ttnn.deallocate(eager)
     ttnn.synchronize_device(mesh)
     tid = ttnn.begin_trace_capture(mesh, cq_id=0)
     output = step()
@@ -107,15 +136,6 @@ def test_moe_tail_packed_replay(mesh_device, device_params, model, chunk, parts,
             host = ttnn.from_torch(metadata(lengths), dtype=ttnn.uint32, layout=ttnn.ROW_MAJOR_LAYOUT)
             ttnn.copy_host_to_device_tensor(host, meta)
             ttnn.execute_trace(mesh, tid, cq_id=0, blocking=True)
-            shards = ttnn.get_device_tensors(ttnn.from_device(output))
-            assert len(shards) == sp * tp
-            for r in range(sp):
-                # Tail skips a whole tile only when none of its 32 rows is live.
-                row = torch.arange(chunk // sp).div(32, rounding_mode="floor") * 32 + r * (chunk // sp)
-                live = torch.cat([row < n for n in lengths])
-                reference = expected[r].masked_fill(~live[:, None], 0)
-                for c, columns in enumerate(reference.chunk(tp, dim=1)):
-                    actual = ttnn.to_torch(shards[r * tp + c]).reshape_as(columns)
-                    assert torch.equal(actual, columns), (r, c, lengths)
+            check(output, lengths)
     finally:
         ttnn.release_trace(mesh, tid)
