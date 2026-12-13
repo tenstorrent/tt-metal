@@ -198,3 +198,8 @@ Next step, exactly:
 ## 23:41 PST 12-12 (run 6829): warm-1 done, ref running
 - warm-1 rc 0 at 23:37 PST (ErosMax dit cache built on yyz2-d35u02). chain1735d2 (pid 1246224) moved on to the ref step (13 clips).
 - Probe: chaind.state holds `ref`, or a chain-done line after 23:37 PST in chaind.log. Then: measures on c31u02 for out/eros-ref, judge table, ROWS; then eros-fl; lx-fl on blx04 when its gate opens; female-scene addition (update 23:36), folders voice-ref/lightx2v and voice-ref/erosmax.
+
+## 23:50 PST 12-12 (run 6833): eros-ref done, measures started
+- eros-ref (13 clips) rc 0 on yyz2-d35u02 at 23:45 PST; seconds: new voice 14.0-14.2, repeated 13.1-13.3 (13.1 twin-like rows: anc 13.1-13.3), evictable False. results in data/t1735/out/eros-ref/.
+- after1735.sh eros-ref ran 23:48 (13 tracks copied, measure started on c31u02, log work/measure-eros-ref.log). chain1735d2 now on the fl step (twin).
+- Next: when c31u02 `work/measures-eros-ref.jsonl` has 13 lines: `bash data/t1735/job/after1735.sh eros-ref` again (brings measures, rewrites judge.md), ROWS ErosMax note, folders voice-ref/lightx2v + voice-ref/erosmax, female scene (update 23:36), voice-tag arms, sync, lx-fl on blx04 when gate opens, verdict by 02:30 PST.
