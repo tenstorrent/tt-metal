@@ -3017,7 +3017,7 @@ inline bool typecast_compare(tt::DataFormat out_fmt, const std::vector<float>& g
     return true;
 }
 
-// Int8 as the ttnn INT8 tensor layout: raw two's complement bytes, four per 32-bit word, in a buffer the
+// Int8 as the device INT8 tensor layout: raw two's complement bytes, four per 32-bit word, in a buffer the
 // circular buffer declares as UInt8 (so the unpacker passes the byte through). -128 is representable.
 inline std::vector<uint32_t> pack_int8_twos_complement(const std::vector<float>& vals) {
     std::vector<uint32_t> out((vals.size() + 3) / 4, 0);
@@ -4434,8 +4434,8 @@ bool run_sfpu_typecast(
     return sfpu_util::typecast_compare(out_fmt, got, golden);
 }
 
-/// Typecast between Int8 and `other_fmt` with Int8 in the ttnn INT8 layout: raw two's complement bytes in a UInt8
-/// circular buffer, typecast_tile<..., INT8_TWOS_COMPLEMENT = true>. Dest is 32-bit, as the ttnn typecast op sets it
+/// Typecast between Int8 and `other_fmt` with Int8 in the device INT8 layout: raw two's complement bytes in a UInt8
+/// circular buffer, typecast_tile<..., INT8_TWOS_COMPLEMENT = true>. Dest is 32-bit, as the INT8 typecast op sets it
 /// for every 8-bit integer endpoint. `int8_is_input` picks the direction.
 ///
 /// The Int8 input covers all of [-128, 127]. The Int8 output covers values past the range on both sides, and
@@ -6090,7 +6090,7 @@ INSTANTIATE_TEST_SUITE_P(
                unit_tests::sfpu_util::typecast_device_format_name(std::get<1>(info.param));
     });
 
-// Int8 in the ttnn INT8 layout (two's complement bytes in a UInt8 buffer) to and from one other format.
+// Int8 in the device INT8 layout (two's complement bytes in a UInt8 buffer) to and from one other format.
 // The bool is the direction: true casts Int8 -> other, false casts other -> Int8.
 class SingleCoreSingleMeshDeviceSfpuTypecastInt8TwosComplementFixture
     : public LLKMeshDeviceFixture,
