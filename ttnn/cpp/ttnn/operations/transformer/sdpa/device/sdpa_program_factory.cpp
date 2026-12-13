@@ -15,6 +15,7 @@
 #include <tt-metalium/tensor_accessor_args.hpp>
 #include <hostdevcommon/common_values.hpp>
 #include <algorithm>
+#include <string_view>
 #include <bit>
 #include <map>
 #include <optional>
@@ -98,6 +99,23 @@ uint32_t sdpa_fp32_streaming_max_k_chunks() {
         return e != nullptr ? static_cast<uint32_t>(std::strtoul(e, nullptr, 10)) : 16u;
     }();
     return limit;
+}
+
+// K/V chains (A/B comparisons): TT_METAL_SDPA_KV_CHAINS=0 builds none; =all lets a non-causal chain link any segment of
+// a core, as before the first-segment rule (see the chain construction below).
+bool sdpa_kv_chains_off() {
+    static const bool off = [] {
+        const char* e = std::getenv("TT_METAL_SDPA_KV_CHAINS");
+        return e != nullptr && e[0] == '0';
+    }();
+    return off;
+}
+bool sdpa_kv_chains_any_segment() {
+    static const bool any = [] {
+        const char* e = std::getenv("TT_METAL_SDPA_KV_CHAINS");
+        return e != nullptr && std::string_view(e) == "all";
+    }();
+    return any;
 }
 
 // fp32_variant_supported: the fp32 streaming path covers the plain variants (causal or not, with or without a
@@ -820,7 +838,7 @@ ProgramDescriptor SDPAOperation::SDPAProgramFactory::create_descriptor(
     // 0: no K/V chains, 1: the non causal lock step chain, 2 and 3: causal prefix chains (see build_causal_chains).
     const bool block_float_kv =
         input_tensor_k.dtype() == DataType::BFLOAT8_B || input_tensor_k.dtype() == DataType::BFLOAT4_B;
-    const uint32_t kv_chain_mode = kv_chain_mode_for(
+    const uint32_t kv_chain_mode = sdpa_kv_chains_off() ? 0 : kv_chain_mode_for(
         use_causal_kernel,
         device->arch() == tt::ARCH::BLACKHOLE,
         causal_chains_pay(num_cores, DHt, input_tensor_k.dtype() == DataType::BFLOAT16, fp32_dest_acc_en),
@@ -1408,9 +1426,23 @@ ProgramDescriptor SDPAOperation::SDPAProgramFactory::create_descriptor(
         }
 
         for (uint32_t head_id = 0; head_id < head_segments.size(); ++head_id) {
-            auto& segments = head_segments[head_id];
-            if (segments.size() < 2 || use_causal_kernel) {
+            if (head_segments[head_id].size() < 2 || use_causal_kernel) {
                 continue;  // No chain needed for single core
+            }
+            // Only the segment a core starts with joins a chain (as in the causal chains). A core's later segment
+            // starts once its earlier head's Q chunks are done, and the lock step holds the whole chain at that hop
+            // until then: with short heads every chain links one core's last segment to the next core's first, and
+            // the cores wait on each other down the grid (BGE-M3 [8, 16, 512, 64], q128 k512: 318 -> 231 us).
+            std::vector<HeadSegmentRef> segments;
+            segments.reserve(head_segments[head_id].size());
+            for (const auto& seg : head_segments[head_id]) {
+                if (seg.head_work_index == 0 || sdpa_kv_chains_any_segment()) {
+                    segments.push_back(seg);
+                }
+            }
+            if (segments.size() < 2) {
+                chains_skipped++;
+                continue;
             }
 
             // Find first non-conflicting single-segment core as chain start.

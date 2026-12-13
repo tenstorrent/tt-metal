@@ -961,6 +961,46 @@ def test_sdpa_unaligned_chain_pairs(device, b, nh, s, d, q_chunk_size, k_chunk_s
 
 
 @pytest.mark.parametrize(
+    "b, nh, s, d, q_chunk_size, k_chunk_size",
+    [
+        (8, 16, 512, 64, 128, 512),  # BGE-M3: each head on two cores, the last segment of one and the first of the next
+        (8, 16, 512, 64, 128, 256),
+        (1, 20, 1504, 64, 96, 512),  # Whisper's encoder: chains of the cores that start with the head
+        (2, 20, 1024, 64, 128, 512),  # SDXL's 32 x 32 self-attention
+    ],
+)
+def test_sdpa_noncausal_chains_first_segments(device, b, nh, s, d, q_chunk_size, k_chunk_size):
+    """Non-causal K/V chains link only the segment each core starts with (a later segment reads its K / V itself):
+    heads split over cores at every position, against torch."""
+    torch.manual_seed(0)
+    q, k, v = (torch.randn(b, nh, s, d).to(torch.bfloat16) for _ in range(3))
+    ref = torch.nn.functional.scaled_dot_product_attention(q.float(), k.float(), v.float(), scale=d**-0.5)
+    tq, tk, tv = (ttnn.from_torch(t, dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=device) for t in (q, k, v))
+    program_config = ttnn.SDPAProgramConfig(
+        compute_with_storage_grid_size=device.compute_with_storage_grid_size(),
+        q_chunk_size=q_chunk_size,
+        k_chunk_size=k_chunk_size,
+        exp_approx_mode=False,
+    )
+    compute_kernel_config = ttnn.init_device_compute_kernel_config(
+        device.arch(), math_fidelity=ttnn.MathFidelity.HiFi3, math_approx_mode=False, fp32_dest_acc_en=True
+    )
+    out = ttnn.to_torch(
+        ttnn.transformer.scaled_dot_product_attention(
+            tq,
+            tk,
+            tv,
+            is_causal=False,
+            scale=d**-0.5,
+            program_config=program_config,
+            compute_kernel_config=compute_kernel_config,
+        )
+    ).float()
+    passing, pcc = comp_pcc(ref, out, 0.9999)
+    assert passing, f"PCC {pcc}"
+
+
+@pytest.mark.parametrize(
     "b, nq, nkv, s, d, is_causal, use_mask, concat, q_chunk_size, k_chunk_size",
     [
         (2, 16, 16, 512, 64, False, True, True, 128, 512),  # BGE-like, padding mask, heads side by side out
