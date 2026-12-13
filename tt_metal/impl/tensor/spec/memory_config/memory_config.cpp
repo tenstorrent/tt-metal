@@ -64,7 +64,24 @@ MemoryConfigImpl& MemoryConfig::impl() {
         impl_ = std::make_shared<MemoryConfigImpl>(*impl_);  // copy on write
     }
     impl_->hash_memo_.reset();  // the caller may write
+    impl_->canonical_memo_.reset();
     return *impl_;
+}
+
+void MemoryConfig::append_canonical_attributes(std::string& out) const {
+    const MemoryConfigImpl& i = impl();
+    out.append(i.canonical_memo_.get([&](std::string& bytes) {
+        // As ttsl::hash::detail::append_canonical encodes attribute_values(), in order.
+        ttsl::hash::detail::append_canonical_all(
+            bytes,
+            i.memory_layout_,
+            i.buffer_type_,
+            i.shard_spec_,
+            i.nd_shard_spec_,
+            i.created_with_nd_shard_spec_,
+            i.per_core_allocation_,
+            i.range_lockstep_allocation_);
+    }));
 }
 
 std::size_t MemoryConfig::to_hash() const {

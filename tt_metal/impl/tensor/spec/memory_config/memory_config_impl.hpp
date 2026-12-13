@@ -49,6 +49,7 @@ public:
     // Experimental: access only via experimental::range_lockstep_allocation free functions.
     bool range_lockstep_allocation_ = false;
     HashMemo hash_memo_;  // MemoryConfig::to_hash
+    CanonicalMemo canonical_memo_;  // MemoryConfig::append_canonical_attributes
 };
 
 }  // namespace tt::tt_metal

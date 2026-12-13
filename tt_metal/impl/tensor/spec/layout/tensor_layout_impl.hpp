@@ -73,6 +73,7 @@ private:
 
 public:
     HashMemo hash_memo_;  // TensorLayout::to_hash
+    CanonicalMemo canonical_memo_;  // TensorLayout::append_canonical_attributes
 };
 
 }  // namespace tt::tt_metal

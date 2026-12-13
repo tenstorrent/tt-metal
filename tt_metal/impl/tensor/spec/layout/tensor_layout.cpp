@@ -485,7 +485,18 @@ TensorLayoutImpl& TensorLayout::impl() {
         impl_ = std::make_shared<TensorLayoutImpl>(*impl_);  // copy on write
     }
     impl_->hash_memo_.reset();  // the caller may write
+    impl_->canonical_memo_.reset();
     return *impl_;
+}
+
+void TensorLayout::append_canonical_attributes(std::string& out) const {
+    const TensorLayoutImpl& i = impl();
+    out.append(i.canonical_memo_.get([&](std::string& bytes) {
+        // As ttsl::hash::detail::append_canonical encodes attribute_values() (dtype, page config, memory config,
+        // alignment), in order.
+        ttsl::hash::detail::append_canonical_all(
+            bytes, i.get_data_type(), i.get_page_config(), i.get_memory_config(), i.get_alignment());
+    }));
 }
 
 std::size_t TensorLayout::to_hash() const {

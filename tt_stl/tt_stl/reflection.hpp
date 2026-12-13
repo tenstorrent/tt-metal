@@ -1555,6 +1555,9 @@ inline void append_canonical(std::string& out, const T& object) {
         const std::uint64_t n = object.size();
         append_bytes(out, &n, sizeof(n));
         append_bytes(out, object.data(), object.size());
+    } else if constexpr (requires(const T& o, std::string& s) { o.append_canonical_attributes(s); }) {
+        // A type that memoizes the encoding of its attribute values: exactly the bytes of the branch below.
+        object.append_canonical_attributes(out);
     } else if constexpr (ttsl::reflection::detail::supports_compile_time_attributes_v<T>) {
         std::apply([&out](const auto&... a) { (append_canonical(out, a), ...); }, object.attribute_values());
     } else if constexpr (is_specialization_v<T, std::tuple>) {

@@ -79,6 +79,8 @@ public:
     // ttsl's hash of the attribute values (the same value), memoized in the shared impl: a TensorSpec's layout is
     // hashed once, not on every program-cache lookup that keys on the spec.
     std::size_t to_hash() const;
+    // ttsl's canonical encoding of the attribute values (the same bytes), memoized in the shared impl.
+    void append_canonical_attributes(std::string& out) const;
 
     // Access to the implementation, which carries the internal layout-computation API.
     //
