@@ -208,6 +208,12 @@ UNPACK_TILIZE_FORMATS = input_output_formats(
     InputOutputFormat(DataFormat.Float16_b, DataFormat.Float32),
     InputOutputFormat(DataFormat.Float32, DataFormat.Float16_b),
 ]
+# The pairs above compare exactly: widening is lossless, and the default Float16_b tolerance
+# would also pass a packer that truncates Float32 to Float16_b instead of rounding it.
+EXACT_CONVERSION_PAIRS = {
+    (DataFormat.Float16_b, DataFormat.Float32),
+    (DataFormat.Float32, DataFormat.Float16_b),
+}
 # Column names of the tuples ``generate_unpack_tilize_combinations`` returns.
 UNPACK_TILIZE_FLAT_NAMES = (
     "formats",
@@ -330,11 +336,16 @@ def run_unpack_tilize(
 
     res_tensor = result_tensor(res_from_L1, formats.output_format, golden_tensor)
 
+    exact = (
+        formats.input_format,
+        formats.output_format,
+    ) in EXACT_CONVERSION_PAIRS
     assert passed_test(
         golden_tensor,
         res_tensor,
         formats.output_format,
         tile_shape=tile_shape,
+        max_ulp=0 if exact else None,
     ), "Assert against golden failed"
 
 

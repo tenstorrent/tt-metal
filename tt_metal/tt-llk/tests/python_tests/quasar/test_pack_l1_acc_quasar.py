@@ -30,7 +30,7 @@ from helpers.param_config import (
 )
 from helpers.perf.core import create_test_or_perf_config
 from helpers.stimuli_config import StimuliConfig
-from helpers.stimuli_generator import generate_stimuli
+from helpers.stimuli_generator import StimuliSpec, generate_stimuli
 from helpers.test_config import BootMode
 from helpers.test_variant_parameters import (
     DEST_SYNC,
@@ -121,6 +121,24 @@ ALL_PACK_L1_ACC_COMBINATIONS = generate_qsr_pack_l1_acc_combinations(
 L1_ACC_MODES = [L1Accumulation.No, L1Accumulation.Yes]
 
 
+def narrowing_int_spec(formats: FormatConfig, num_blocks: int):
+    """Int32 stimuli for an 8-bit integer output whose sum over *num_blocks* still fits it.
+
+    The default Int32 range saturates every packed 8-bit value, which makes the l1_acc=No
+    golden equal to the accumulated one. With every partial and the running sum in range,
+    nothing saturates and the two goldens differ. UInt8 stays non-negative: its packer keeps
+    the magnitude, so a negative partial would not subtract. Other pairs keep the default.
+    """
+    if formats.input_format != DataFormat.Int32:
+        return None
+    if formats.output_format == DataFormat.Int8:
+        bound = 127 // num_blocks  # sign-magnitude Int8 holds [-127, 127]
+        return StimuliSpec.uniform(low=-bound, high=bound)
+    if formats.output_format == DataFormat.UInt8:
+        return StimuliSpec.uniform(low=0, high=255 // num_blocks)
+    return None
+
+
 @pytest.mark.quasar
 @parametrize(
     **flat_axes(PACK_L1_ACC_FLAT_NAMES, ALL_PACK_L1_ACC_COMBINATIONS),
@@ -161,12 +179,15 @@ def test_pack_l1_acc_quasar(
         BlocksCalculationAlgorithm.Standard,
     )
 
+    stimuli_spec = narrowing_int_spec(formats, output_num_blocks)
     src_A, _, src_B, _ = generate_stimuli(
         stimuli_format_A=formats.input_format,
         input_dimensions_A=input_dimensions,
         stimuli_format_B=formats.input_format,
         input_dimensions_B=input_dimensions,
         tile_dimensions=TILE_DIMENSIONS,
+        spec_A=stimuli_spec,
+        spec_B=stimuli_spec,
     )
 
     if not is_perf:
