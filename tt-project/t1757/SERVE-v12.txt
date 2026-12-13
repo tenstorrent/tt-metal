@@ -1,0 +1,55 @@
+SERVE v1.2: what a serving box needs to run LightX2V with adapter v1.2 on the ltx-rt tip
+Written 07:20 PST 12-13 (task 1757, run 6972; asked by the coordinator's update of 07:15 PST).
+Tree: the clips ran on ltx-rt 3dba04a274bc; the tip at 07:20 PST is cbe00d7cae34, and the three files named in
+part 3 are the same in both (git diff empty), so the line numbers hold for the tip.
+Not a switch order: FastH3's coordinator holds the switch until task 1740's 4 s device rows (told for about
+08:45 PST) say whether v1.3 can be fixed in our port (the authors' code on CPU with v1.3 holds the bright end).
+
+1. File
+   minimax_h3_fl2v_turbo_4step_v1.2_768p_bf16.safetensors, 1,383,677,808 bytes,
+   sha256 c3d4a2cf618efea71b9e21a4baaa12d412f1eb6c2b6f86efacaf0ebb6814b689.
+   Source: huggingface.co/lightx2v/Minimax-h3-Turbo (public, no token).
+   Copies: blx04 /home/smarton/models/lightx2v-h3-turbo/ ; yyz2-c21u08
+   /mnt/raid/smarton/fasth3-c21u08/models/lightx2v-h3-turbo/ (ledger entry 9936).
+
+2. Fold
+   There is no separate conversion command. The tree folds the adapter into the base transformer at the first
+   load (MiniMaxH3TurboPipeline) and writes the weight cache entry
+     <TT_DIT_CACHE_DIR>/minimax-h3/transformer_resident_adaln_minimax_h3_fl2v_turbo_4step_v1.2_768p_bf16_c3d4a2cf618e_x1.0
+   (63 G; the name carries the file stem, the first 12 hex digits of the file's sha256 and the strength).
+   What I ran: one cold load job on yyz2-c21u08, tt-project/t1757/job1757.sh with label t1757v12cold-served
+   (06:35:51 to 06:44:17 PST; log tt-project/t1757/chain/cold-2.log), with
+     MINIMAX_H3_LORA_PATH=<the file> MINIMAX_H3_LORA_STRENGTH=1.0 MINIMAX_H3_VIDEO_SHIFT=6.0
+     MINIMAX_H3_LOWRES_STEPS=0 H3_SOL_ATTN=0
+   Seconds: transformer load with the fold 457.0 s, the whole load 488.8 s, the job 513 s with the device held.
+   Later loads read the cache entry. Our lane's copy of that entry was removed at 07:09 PST for disk room, so a
+   serving box builds its own: one first load of about 8 minutes with the device held, and 63 G of free disk.
+
+3. Setting or code change: a setting, no code change
+   MINIMAX_H3_LORA_PATH=<the v1.2 file> (models/tt_dit/pipelines/minimax_h3/weights_minimax_h3.py:155, read at
+   :201), or the lora_path= argument of MiniMaxH3TurboPipeline (pipeline_minimax_h3_turbo.py:140).
+   Strength: 1.0 unless MINIMAX_H3_LORA_STRENGTH says otherwise (weights_minimax_h3.py:202).
+   Video shift: 6.0 from the file stem, which already has a v1.2 entry (weights_minimax_h3.py:166; v1.3 is :167).
+   Forwards and sigmas: 4 forwards, sigmas 1, 0.947, 0.857, 0.667, 0, the same for both files.
+   The one place that names v1.3 alone is the Sol-Attn table, pipeline_minimax_h3_turbo.py:55-58 (used at
+   :326-329). v1.2 has no entry there. That changes nothing: the `lightx2v` entry is the default schedule
+   (policy.py:97), it is not on by default (policy.py:110 lists only 10eros-max), and serving's load keys set
+   H3_SOL_ATTN=0. With H3_SOL_ATTN=1 v1.2 would run the same default schedule; that case was not run.
+   Two tests name the v1.3 file as their example (tests/models/minimax_h3/test_sol_schedule_minimax_h3.py:99,
+   tests/unit/test_minimax_h3_adapter_settings.py:17); neither blocks v1.2.
+
+4. Seconds a clip (10 s, 1344x768, device call, warm): the same as v1.3.
+   Start picture 10.89 s (v1.2) against 10.80 s (v1.3); first+last 12.20 s against 12.24 s.
+
+5. Line A a clip, v1.2 against v1.3 (still text / leaves flicker, frames 24..last; fixed threshold 0.15)
+                          v1.2         v1.3         v1.2 minus v1.3
+   start picture seed 44  0.23/0.21    0.14/0.13    +0.09/+0.08   v1.3 holds 0.15, v1.2 does not
+   start picture seed 42  1.33/0.73    1.98/0.78    -0.65/-0.05   both over; v1.2 is the lower one
+   start picture seed 43  0.89/0.47    0.15/0.14    +0.74/+0.33   v1.2's camera moves on this clip (still
+                                                                  pixels 44% against 78%), as Console's does
+   first+last seed 44     0.24/0.19    0.15/0.16    +0.09/+0.03
+   first+last seed 42     0.21/0.19    0.14/0.15    +0.07/+0.04   v1.3 holds 0.15, v1.2 does not
+   first+last seed 43     0.22/0.23    0.13/0.18    +0.09/+0.05
+   On the five clips with a still camera v1.2's still text flickers 0.07 to 0.09 more than v1.3's, except start
+   picture seed 42, where v1.2 is lower. v1.2 is level with Console's own clips on every one (Console: 0.19/0.18,
+   1.39/0.74, 0.94/0.50; 0.23/0.21, 0.21/0.20, 0.20/0.21).

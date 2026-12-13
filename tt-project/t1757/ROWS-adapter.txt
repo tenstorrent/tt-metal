@@ -130,3 +130,7 @@ Limits: no person watched the pair videos; I looked at single frames only (still
 f120 and seed 42 f120, difference stills of two clips, frame-difference frames of two clips). One scene (hedgehog
 ex4), three seeds, 10 s only. The card gives no change notes for v1.2 or v1.3. Console's own rows are its served
 clips, not rendered here. First+last clips were rendered before the order of message id 5289.
+
+7. What a serving box needs to run v1.2, and line A a clip against v1.3: tt-project/t1757/SERVE-v12.txt
+   (file, size, sha256; the fold run with its cache entry and seconds; a setting, no code change, with file and
+   lines). Added 07:21 PST for the coordinator update of 07:15 PST.
