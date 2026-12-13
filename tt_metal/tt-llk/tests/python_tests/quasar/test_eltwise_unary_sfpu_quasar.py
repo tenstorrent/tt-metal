@@ -2098,6 +2098,27 @@ def _dest_acc_for_mathop_formats(mathop, formats):
     )
 
 
+# Float16_b into a 32-bit Dest goes through FPU datacopy widening (ELWADD with a dummy SrcB dvalid). It presents
+# the same SFPU state as the Float32 Unpack-to-Dest route, so the per-state dedup drops it, but its unpack and
+# datacopy cost differ, and it is the route production unary ops on a bf16 operand with fp32 dest acc take.
+# The main family keeps it; Wormhole/Blackhole sweep Float16_b at both Dest modes too.
+_FPU_WIDENING_FORMATS = InputOutputFormat(DataFormat.Float16_b, DataFormat.Float16_b)
+
+
+def _main_dest_acc_for_mathop_formats(mathop, formats):
+    dest_acc_modes = _dest_acc_for_mathop_formats(mathop, formats)
+    if formats != _FPU_WIDENING_FORMATS:
+        return dest_acc_modes
+    all_routes = generate_quasar_sfpu_format_variants(
+        mathop, [formats], full_format_route_sweep=True
+    )
+    return dest_acc_modes + [
+        dest_acc
+        for dest_acc in quasar_sfpu_dest_acc_modes(all_routes, formats)
+        if dest_acc not in dest_acc_modes
+    ]
+
+
 def _typecast_variants():
     return generate_quasar_sfpu_format_variants(
         MathOperation.Typecast,
@@ -2708,7 +2729,7 @@ def test_eltwise_unary_sfpu_dest_depth_quasar(
 @parametrize(
     mathop=MAIN_MATHOPS,
     formats=_float_formats_for_mathop,
-    dest_acc=_dest_acc_for_mathop_formats,
+    dest_acc=_main_dest_acc_for_mathop_formats,
     approx_mode=_approx_modes_for_mathop,
     dest_sync=list(DEST_SYNC_MODES),
     input_dimensions=runtime(list(TENSOR_DIMS)),
@@ -2771,7 +2792,7 @@ def test_eltwise_unary_sfpu_tail_iterations_quasar(
 @parametrize(
     mathop=[MathOperation.Exp, MathOperation.Square],
     formats=_float_formats_for_mathop,
-    dest_acc=_dest_acc_for_mathop_formats,
+    dest_acc=_main_dest_acc_for_mathop_formats,
     approx_mode=_approx_modes_for_mathop,
 )
 def test_unary_compute_api_kernel_quasar(mathop, formats, dest_acc, approx_mode):
