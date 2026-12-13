@@ -38,6 +38,7 @@ mv "$L.tmp" "$L"
 python3 "$P/t1736/bgsheet1736.py" > "$D/post/bgsheet-$ARM.out" 2>&1; say "bgsheet rc=$?"
 python3 "$P/t1736/look1736.py" > "$D/post/look-$ARM.out" 2>&1; say "look rc=$?: $(tail -n 1 "$D/post/look-$ARM.out" | cut -c1-160)"
 v=0
+[ -z "${PIC1736_NOVB:-}" ] || { say "PIC1736_NOVB: rule table only, VBench on the next call"; exit 0; }
 if [ -s "$L" ]; then "$P/harness/bin/fasth3-score" --list "$L"; v=$?; fi
 say "PIC1736_VB rc=$v, rows with a VB line: $(grep -l '^VB ' "$D"/post/vb/$BASE-s*.log "$D"/post/vb/$ARM-s*.log 2> /dev/null | wc -l) of $(wc -l < "$L"), clips missing: $miss"
 rep vb-$ARM "VBench list of $PAIR ended rc $v ($D/post/vb/)"
