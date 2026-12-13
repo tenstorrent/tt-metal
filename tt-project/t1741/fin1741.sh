@@ -8,7 +8,8 @@
 #   pack     the 18 timed clips' lossless frames packed on the lane under its lock (zstd -3 -T4 at nice 19, no device:
 #            task 1712's way, tt-project/t1712/chain1712.sh). RULE.txt measures one encode of these frames, never the
 #            tree's own mp4.
-#   fetch    the packs still needed copied here in calls of at most 120 s under the lane's shared lock (--partial: a later call goes on)
+#   fetch    the packs still needed copied here in calls of at most 120 s under the lane's shared lock (--append: a later
+#            call goes on at the byte the last one stopped at; each pack checked against the lane's sha256)
 #   unpack   into out/<label>/frames/<clip>.yuv (fasth3-cpu); a pack is deleted here once its frames have the full size
 #   measure  measure1741.sh for the three labels on the frames kind (lines A, B1, B2, B3, C, stills, pairs, TABLE.md)
 #   score    fasth3-score --list over the three labels' encodes (line D), then measure1741.sh --foldD
@@ -77,19 +78,47 @@ s_pack() {
   return $rc
 }
 
+# whole <pack name>: the pack is here with the lane's size and sha256 ($F/pack.sha). A pack of the full size with another
+# sha256 is removed, so the next call fetches it again from its first byte.
+whole() {
+  local z=$D/pack/$1 ws wh have
+  [ -e $z ] || return 1
+  [ -e $F/ok.$1 ] && return 0
+  ws=$(awk -v n=$1 '$1 == "SIZE" && $3 == n {print $2}' $F/pack.sha); wh=$(awk -v n=$1 '$1 != "SIZE" && $2 == n {print $1}' $F/pack.sha)
+  [ -n "$ws" ] && [ -n "$wh" ] || return 1
+  have=$(stat -c %s $z)
+  [ "$have" -lt "$ws" ] && return 1
+  if [ "$have" = "$ws" ] && [ "$(sha256sum < $z | cut -c1-64)" = "$wh" ]; then : > $F/ok.$1; return 0; fi
+  say "fetch: $1 here has $have bytes and not the lane's sha256: removed, fetched again"; rm -f $z
+  return 1
+}
+
+# The copy appends (rsync --append: the sender goes on at the byte the file here ends at, written in place), so a call
+# cut at 120 s or by the lock never loses bytes. With --partial alone (run 6927) a cut call's temp file replaced a
+# longer partial: 512 MB fell to 382 MB at 05:09 PST of 12-13 and 2 of 9 packs were whole after 76 min. Each pack is
+# checked against the lane's sha256 before it counts.
 s_fetch() {
-  local k rc=1 t0=$(date +%s) b c s l
+  local k rc=1 t0=$(date +%s) b c s l n
   rm -f $D/pack/.*.yuv.zst.* 2> /dev/null
-  : > $F/need.list
-  for c in $AS $ARM; do for s in $SEEDS; do l=$(label_of $c-s$s); full $D/out/$l/frames/$c-s$s.yuv || echo $c-s$s.yuv.zst >> $F/need.list; done; done
-  say "fetch: $(wc -l < $F/need.list) pack(s) needed"
-  [ -s $F/need.list ] || return 0
+  if [ ! -s $F/pack.sha ]; then
+    $TTP lock --cpu --timeout 600 $BOX -- $SSH $BOX "cd $T/t1741/pack && nice -n 19 sha256sum *.yuv.zst && stat -c 'SIZE %s %n' *.yuv.zst" > $F/pack.sha.tmp 2>> $F/fetch.out; rc=$?
+    if [ $rc = 0 ] && [ "$(grep -cE '^[0-9a-f]{64}  .*\.yuv\.zst$' $F/pack.sha.tmp)" = 18 ] && [ "$(grep -cE '^SIZE [0-9]+ .*\.yuv\.zst$' $F/pack.sha.tmp)" = 18 ]; then
+      grep -E '^[0-9a-f]{64}  .*\.yuv\.zst$|^SIZE [0-9]+ .*\.yuv\.zst$' $F/pack.sha.tmp > $F/pack.sha; rm -f $F/pack.sha.tmp
+    else
+      say "fetch: no sha256 and size list of the 18 packs on the lane (rc=$rc)"
+      case $rc in 75|255) return 75 ;; esac
+      return 1
+    fi
+  fi
   for k in $(seq 150); do
-    $TTP lock --cpu --timeout 600 $BOX -- nice -n 19 timeout 120 rsync -a --partial --timeout=90 \
+    : > $F/need.list
+    for c in $AS $ARM; do for s in $SEEDS; do n=$c-s$s; l=$(label_of $n); full $D/out/$l/frames/$n.yuv || whole $n.yuv.zst || echo $n.yuv.zst >> $F/need.list; done; done
+    [ -s $F/need.list ] || { say "fetch: every pack needed is here with the lane's sha256"; return 0; }
+    [ $k = 1 ] && say "fetch: $(wc -l < $F/need.list) pack(s) needed"
+    $TTP lock --cpu --timeout 600 $BOX -- nice -n 19 timeout 120 rsync -a --append --timeout=90 \
       --rsync-path="nice -n 19 ionice -c3 rsync" -e "$SSH" --files-from=$F/need.list $BOX:$T/t1741/pack/ $D/pack/ >> $F/fetch.out 2>&1; rc=$?
     b=$(du -sm $D/pack | cut -f1)
-    say "fetch call $k rc=$rc: $b MB here after $(( $(date +%s) - t0 )) s"
-    [ $rc = 0 ] && return 0
+    say "fetch call $k rc=$rc: $b MB here after $(( $(date +%s) - t0 )) s, $(wc -l < $F/need.list) pack(s) were on the list"
     [ $(( $(date +%s) - t0 )) -gt 10800 ] && break
   done
   case $rc in 75|255) return 75 ;; esac
