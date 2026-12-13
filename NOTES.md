@@ -1,5 +1,14 @@
 # Task 1788: an untraced audio decode releases the kept trace of its clip length
 
+DONE (run 7076, 14:59 PST 12-13): LANDED on ltx-rt as 608e213b7de3e238bca3125ff11bd90f876da76b
+(fast-forward of b5fe2096ada7; the tip had not moved, so no rebase and no conflict with task 1783).
+- The coordinator's update said tasks 1781 and 1783 were past their device jobs (DEVICE DONE 14:30 and 14:13 PST).
+- Three test files on the land head: 57 passed, 71 subtests. `ttp push` reran the required checks on yyz2-c31u02 and pushed.
+  Push log: tt-project/state/pushes/t1788-20261213-225627-2532824.log
+- Note to sulphur: d4f2cc305e28703e. Receipt on o868 recorded.
+- Nothing is left. A later 2-line clean-up (vocoder_ltx.py L496-497 now redundant) is a review note, not owed.
+
+## Earlier state (run 7067)
 State at the hand-off of run 7067 (14:1x PST 12-13): written, tested, reviewed; NOT landed.
 Landing waits behind the device jobs of tasks 1781 and 1783 (the owner's agent, message 5454).
 
