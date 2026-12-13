@@ -173,3 +173,40 @@ project (`ttp note --reply bcf088e01e1a5835`), receipt o772, result.json.
   c3897f6, cells hf-ref2v-tip, cells_unrunnable hf-ref2v-defaults-off and hf-ref2v-authors, no_push).
 - rc 6 from the sender with no row: quote the job log's first error line and last 20 lines; no second job without the
   coordinator's word (the 09:47 PST update allows one job).
+
+## Result at 10:30 PST 12-13: confirms (task over, hand-off `done`)
+
+The one job ran on yyz2-d30u08 from 10:06:57 PST, 156 s, rc 0, three seeds (box seconds booked by the sender).
+ltx-rt tip cbe00d7cae34, HyperFlow 8 forwards, ref2va, the serving project's sheet case, 1344x768, 243 frames,
+raw decode (no lock, pin, start match or serving encode).
+
+Mean luma against the clip's own frame 0, full-range grey levels, tip | serving tree 54bc1bd94258 with the lock off
+(its rows_S.json, first.py's mean row):
+
+| seed | frame 24 | frame 120 |
+|---|---|---|
+| 44 | -8.87 \| -8.5 | -9.96 \| -9.6 |
+| 42 | -7.87 \| -7.4 | -8.79 \| -8.4 |
+| 43 | -6.71 \| -6.8 | -4.91 \| -4.7 |
+
+- Every cell within 0.5 of the serving tree's. By rule D1 (RULE.txt, written before the job) all three seeds
+  darken, so the tip still does it. With the record pair of task 1659 (ours -6.49, the authors' code -6.35) it is
+  the model's own (D4); the serving project's brightness lock stays (message id 5355).
+- Like-for-like line: the serving clips' frame 0 is pinned to the start picture after a host-side start match; ours
+  is the raw decode, whose frame 0 sits 3.26 / 3.14 / 3.65 under the picture (seeds 44 / 42 / 43) with about 2.5%
+  more contrast. Against the picture the raw frames read -12.13 / -11.01 / -10.36 at frame 24. The dark.py fit ends
+  against frame 0 therefore differ from the serving rows (ours shadows/highlights at frame 24: -5.4/-8.9, -4.9/-7.3,
+  -5.9/-6.3; theirs -6.8/-6.2, -6.2/-5.0, -7.9/-4.7) while the slopes against the picture agree
+  (1.007/1.011/1.028 against 1.003/1.006/1.017). The mean row is the like-for-like one.
+- Seed 43: the camera pushes in, the mean steps from 120.3 at frame 120 to 108.9 at frame 140 with the scene
+  (still share 0.0025), so its last-frame figure (-18.7) is content, not the fall this task reads.
+- Looked at: /home/smarton/fasth3/private/hf-ref2v-dark/tip-f0-f24-f120.jpg (frames 0, 24, 120, rows 44, 42, 43):
+  the scene of the start picture on every seed, mildly darker at frames 24 and 120, no fault.
+- Sent: note `ROWS hf ref2v confirm:` (first word confirms); one reply to the serving project
+  (`ttp note --reply bcf088e01e1a5835`, filed as 1a1d05f0b04aac68).
+- Not run, by the owner's word of message id 5355: the defaults-off arm and the authors' render (cells
+  hf-ref2v-defaults-off and hf-ref2v-authors); the frame-0 read of the 08:40 PST update went with them.
+- Box clean-up: cleanup1768.sh (the undo of ledger entry 9967, then the close) runs detached as t1768clean of run
+  7020; it waits on the box lock behind task 1775's chain. If it never gets the lock the entry expires 12-14.
+- Files: rows /home/smarton/fasth3/data/hf-ref2v-dark/out/tip/read.jsonl and results.jsonl, job log
+  /home/smarton/fasth3/data/hf-ref2v-dark/jobs/hf1768-tip.log, per-seed d2.npz beside the rows.
