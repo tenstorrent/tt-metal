@@ -44,14 +44,29 @@ cut-1 tree 941156b2a75e, env MINIMAX_H3_DYNAMIC_LENGTH=0 LTX_TRACED=1 MINIMAX_H3
 - Audio refs are served on full H3 and 10eros-max via -r2v twins; LightX2V + audio ref has no served run.
 - o674 (msg 5068): run open device work in parallel on idle boxes. Acked: none idle for us, so blx04.
 
-## State (18:30 PST, after compaction 4)
+## State (18:37 PST, after compaction 5)
 
-- Done: step 1 table, FIRST note, data folder /home/smarton/fasth3/data/t1722/{job,out,tmp,cwd,stage} (ledger entry still to add).
-- Written: `tt-project/t1722/split1722.py` (encoder-only split: served, staged, dispatch, nologs, short332/320/212/200, tshard8, traced).
-- Next: `run1722.sh` (copy of /home/smarton/fasth3/data/t1709/job/run1709b.sh structure; W=/home/smarton/fasth3/data/t1709/stage/tree-2e1ce1686eb7,
-  B=/home/smarton/fasth3/data/builds/a29b7b89691c), `blx04-submit.sh` (template copy), spec (TIMEOUT=300), `chain1722.sh` (chain_job, CHAIN_BOX=blx04),
-  copy all to /home/smarton/fasth3/data/t1722/job/, collect-only check, `ttp detach chain1722 --idle-ok ...`.
-- Then by the split: stop condition (device forward > 0.5 s and not parallel: proposal) or the smallest change.
+- Done: step 1 table, FIRST note, data folder /home/smarton/fasth3/data/t1722/{job,out,tmp,cwd,stage} (ledger #9740).
+- Drivers committed (1a1f28c228b9), copies in /home/smarton/fasth3/data/t1722/job/: `split1722.py` (encoder-only split: served, staged,
+  dispatch, nologs, short332/320/212/200, tshard8, traced), `run1722.sh`, `rows1722.py`, `blx04-submit.sh`, `job-split.spec` (TIMEOUT=300),
+  `chain1722.sh`. CPU collect-only check passed; a5 = 200 hops, a8 = 320 hops, both padded to 604 hops.
+- Chain launched 18:31 PST: `ttp detach chain1722` (rc file `tt-project/state/runs/6742/chain1722.rc`, log /home/smarton/fasth3/data/t1722/chain-split.log).
+  Submits refused so far: t1717's chain (570 s job) goes first on blx04, then a pending broker update. It retries every 2 min.
+- When it ends: rows in /home/smarton/fasth3/data/t1722/rows-split-1722.md (the chain sends the ROWS note), raw in out/last/results.jsonl.
+- Next: read the split, write the stage table, then stop condition (device forward > 0.5 s and not parallel: proposal) or the smallest change.
+
+## Route sizing from logs and code (before the split job)
+
+- Job 603 conditioning of a8-s42: encode_prompt 0.365 s (twin 0.363), encode_references 0.748 s, draw latents 0.052 (twin 0.036). The only
+  other conditioning stage is the prompt encode, 0.36 s: running the soundtrack encode beside it can hide at most 0.36 s, and only if
+  one of the two leaves the chips idle (host-bound). The split job's dispatch arm says how much of the 0.68-0.74 s is host.
+- Shorter program: time is about linear in hops. 604 hops now. A 10 s clip takes at most 400 hops; 8 s = 320, 5 s = 200. With a 12-hop
+  margin: 8 s about 0.55x (0.38-0.41 s), 5 s about 0.35x (0.24-0.26 s). Each new length needs its own compile (seconds, to be measured in
+  the short arms' first_s) unless bucketed.
+- T-shard on the 8 columns: `audio_t_shard` is a preset flag read only by `_build_audio_encoder` (pipeline_minimax_h3.py:2523); True on the
+  4x32 preset, off on 4x8. `MINIMAX_H3_AUDIO_T_SHARD=1` turns it on. The decoder's shard is a different setting (`audio_t_factor`).
+  A flip is a one-line preset change; whether rows stay equal is in the tshard8 arm.
+- Unused work: `logs_proj` and its readback (pipeline takes only the mean).
 
 ## Jobs
 
