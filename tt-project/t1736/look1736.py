@@ -69,6 +69,12 @@ JOBS = {}  # job id -> start, EST (to fill in when the jobs have run; without it
 
 
 def started(jid):
+    # the job's own log line 'job1736 HH:MM:SS EST: start <jid>:' (the lane box's clock), shown in PST
+    log = D / "jobs" / f"{jid.split('-')[0]}.log"
+    if jid not in JOBS and log.exists():
+        m = re.search(rf"^job1736 (\d\d):(\d\d):\d\d EST: start {re.escape(jid)}:", log.read_text(errors="replace"), re.M)
+        if m:
+            JOBS[jid] = f"{(int(m.group(1)) - 3) % 24:02d}:{m.group(2)} PST"
     t = jid.rsplit("-", 1)[-1]
     return JOBS.get(jid) or (f"{t[:2]}:{t[2:4]} on the project host's clock" if re.fullmatch(r"\d{6}", t) else "?")
 
@@ -149,6 +155,9 @@ def main():
             if not s.isdigit() or not there(src.with_suffix(".json")):
                 continue
             rec = json.loads(src.with_suffix(".json").read_text())
+            r2 = src.with_name(src.stem + "-r2.json")  # the timed repeat of the first clip of its kind in the process
+            if there(r2, r2.with_suffix(".mp4")) and sha(r2.with_suffix(".mp4")) == sha(src):
+                rec = json.loads(r2.read_text())  # the same bytes: the seconds of the warm repeat
             dst = put(src, L / "clips" / f"{a}-{name}-first-last-s{s}.mp4")
             kept.add(dst.name)
             jid = "-".join(rec["job"].split("-")[:2])
