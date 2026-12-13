@@ -10,6 +10,7 @@
 #include "ttnn/types.hpp"
 #include "aten_mm_device_operation_types.hpp"
 #include "aten_mm_program_factory.hpp"
+#include "aten_mm_sharded_program_factory.hpp"
 
 namespace ttnn::operations::aten_mm {
 
@@ -19,7 +20,7 @@ struct AtenMmDeviceOperation {
     using tensor_args_t = AtenMmInputs;
     using spec_return_value_t = tt::tt_metal::TensorSpec;
     using tensor_return_value_t = Tensor;
-    using program_factory_t = std::variant<AtenMmProgramFactory>;
+    using program_factory_t = std::variant<AtenMmProgramFactory, AtenMmShardedProgramFactory>;
 
     static program_factory_t select_program_factory(const operation_attributes_t&, const tensor_args_t&);
 

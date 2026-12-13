@@ -7,6 +7,7 @@ set(TTNN_OP_ATEN_MM_SRCS
     aten_mm.cpp
     device/aten_mm_device_operation.cpp
     device/aten_mm_program_factory.cpp
+    device/aten_mm_sharded_program_factory.cpp
     device/aten_mm_planner.cpp
 )
 
