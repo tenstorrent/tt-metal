@@ -75,3 +75,17 @@ State at that time: nothing rendered yet in this run. Rows that render (00:22 PS
 Console on the line in question): HyperFlow 8 text and LightX2V text on yyz2-c21u08 (launch1739.sh hf lxt), Flash
 text stock + arm in one job on yyz2-d35u02 with task 1736's staged driver (03:07 PST update). LightX2V first+last is
 not rendered: its line A is better than Console's (0.13-0.18 against 0.17-0.18), settled from the record.
+
+### State 03:18 PST 12-13 (run 6917, after the 4th compaction)
+- chain1739 (rows hf lxt on yyz2-c21u08) runs detached since 03:12 PST: log `tt-project/state/runs/6917/chain1739.log`,
+  rc `tt-project/state/runs/6917/chain1739.rc`, markers `/home/smarton/fasth3/data/t1739/chain/`.
+  HyperFlow 8 text: seed-44 twin MATCH by bytes (latent 2a7c852cb3318873, frames 9b934177c64e119e), block done in 1 job
+  (179 s on the device). LightX2V text block started 03:16 PST.
+- Flash (stock + arm sol5d1, one job on yyz2-d35u02, labels fl1739-stock / fl1739-sol5d1): files not written yet.
+  Plan: run1739.sh (box side, copy of t1736/run1736.sh with my labels), sendfl1739.sh, fetchfl1739.sh, chain flash1739.sh;
+  seed-44 twins: stock latent 73e4c51f503360d3, arm cb0e61e184bfb549 (task 1736's records).
+  Line C encode: task 1736's raw export (rows1736.sh in place on the lane, my root /home/smarton/fasth3/data/t1739/flash)
+  so that seeds 45-47 are read like seeds 42-44 were by task 1745.
+- Console clips at seeds 45-47: console1739.py (copy of t1745/console1745.py, seed list widened), out root
+  /home/smarton/fasth3/data/t1739/console; then crf-17 encode as t1745/enc1745.sh, then bgstab.py --pairs (Console as reference).
+- Next step: write and launch those two detached jobs, extend probe1739.sh, hand off waiting if they outlast the run.
