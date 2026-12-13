@@ -43,3 +43,22 @@ Obligation o856: `ttp obligation progress o856 "<evidence>"`, receipt once rows 
   measures-lx-vid-*.jsonl against RULE.txt; note `ROWS ref cells base: lightx2v-video-ref: ...`; the same for hf once
   chain.log has the hf line; table script -> /home/smarton/fasth3/private/fl2v-ref/CELLS-base.md; PATHS note; obligation o856.
 - A ledger entry is owed for /mnt/raid/smarton/fasth3-t1785 on yyz2-c31u02 once post1785.sh's voice step creates it.
+
+## 13:58 PST (run 7056, after the 7th compaction)
+- Both device jobs are done, rc 0, chain ended 13:54:48 PST (`$D/chain.log`): lx-1 (304 s) and hf-1 (356 s).
+- hyperflow-voice RUNS: cell va-s42/43/44 23.206 / 23.244 / 23.203 s on the device (request 23.22-23.26), twin 22.548 /
+  22.540 / 22.546 s; padded 79,872 against 77,824, 510 voice rows; denoise 21.37-21.39 against 20.51 s; eager audio
+  decode in both (audio 0.38-0.42 s). H1 and H2 hold; H3 and B1-B4 unread.
+- Reads, all detached in run 7056 (logs and .rc there):
+  - `post-lx` (13:50): waits for the box's CPU hold (timeout about 14:05), then media, voice, pairs.
+  - `side-lx`: `post1785.sh lx media voice` (media copied; voice measure with the `refclip` anchor: I made
+    `$D/read/ref/ref.npy` on blx04 with ffmpeg, 97,334 samples, the span 0.75-3.79 s of `$D/in/t1761-va-s42.mp4`).
+  - `cpuread-lx`: `cpuread1785.sh lx` = picture rows from the mp4s on yyz2-c31u02 (`$D/read/cpupic-<proc>.jsonl`,
+    `$D/read/cpusheet-lx.jpg`); no frames.yuv there, so table1785.py takes R3 from the decoded mp4 and says so.
+  - `read-hf`: `READ_TIMEOUT=2400 post1785.sh hf read` (box read: raw R3, picture rows, sheet).
+  - `side-hf`: hf media, voice, pairs; then `cpuread1785.sh hf`; then lx pairs.
+- Next: `python3 tt-project/t1785/table1785.py lx` (then `hf`) once `measures-*` and `pic-*` or `cpupic-*` are in
+  `$D/read/`; check against RULE.txt; ROWS note per cell; CELLS-base.md; PATHS note; `ttp progress report result`;
+  obligation o856 receipt. If the box read of lx timed out: `ttp detach read-lx --idle-ok ... -- env READ_TIMEOUT=2400
+  bash tt-project/t1785/post1785.sh lx read`, then run the table again (the box rows replace the mp4 R3).
+- Owed: ledger entry for `/mnt/raid/smarton/fasth3-t1785` on yyz2-c31u02 (made at 13:55 PST).

@@ -61,7 +61,18 @@ def main(m, D="/home/smarton/fasth3/data/ref-cells-base"):
         res = {seed(r["name"]): r for r in rows(D / "out" / L / "results.jsonl") if r.get("name") and "total_s" in r and not r["name"].startswith("w")}
         pic = {seed(r["name"]): r for r in rows(D / "read" / f"pic-{L}.jsonl")}
         spk = {seed(r["name"]): r for r in rows(D / "read" / f"measures-{L}.jsonl")}
-        side[s] = dict(res=res, pic=pic, spk=spk)
+        src = "the raw frames (frames.yuv)"
+        if not pic:  # no box read yet: the first read from the mp4 clips on the CPU host (cpuread1785.sh)
+            pic = {seed(r["name"]): r for r in rows(D / "read" / f"cpupic-{L}.jsonl")}
+        for r in pic.values():
+            if "r3" not in (r.get("raw") or {}):
+                my = r.get("mean_y") or {}
+                a, b = my.get("0"), my.get(str(r.get("frames", 0) - 1))
+                if a is not None and b is not None:
+                    e = (a + b) / 2
+                    r["raw"] = {"y": my, "ends": e, "r3": {k: my[k] - e for k in ("8", "24", "120") if k in my}}
+                    src = "the decoded mp4 clip (first read; the read on the raw frames follows)"
+        side[s] = dict(res=res, pic=pic, spk=spk, src=src)
     seeds = sorted(set(side["cell"]["res"]) | set(side["twin"]["res"]) | {42, 43, 44})
 
     def g(s, kind, sd, *path):
@@ -148,6 +159,8 @@ def main(m, D="/home/smarton/fasth3/data/ref-cells-base"):
     out.append(f"Tip b5fe2096ada7 on yyz2-d30u08, job {job}, hedgehog start and last pictures, 243 frames at 1344x768, seeds 42-44; the twin is the same call with first + last only, from the same noise.")
     out.append("")
     out.append("luma lines are read on raw clips; the serving host corrects them for users")
+    out.append("")
+    out.append(f"R3 is read on: cell {side['cell']['src']}; twin {side['twin']['src']}.")
     out.append("")
     out.append(f"| seed | clip | rows logical / padded | likeness to {c['anchor_name']} (line 0.68) | likeness to voice A / voice B | WER of the line | R3 f8 / f24 / f120 (raw frames) | luma against the start picture f0 / f8 / f24 / f120 | last frame: luma diff, PSNR | still flicker | detail f0 / f8 / f24 | device s | request s |")
     out.append("|---|---|---|---|---|---|---|---|---|---|---|---|---|")

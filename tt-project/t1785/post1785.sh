@@ -17,7 +17,7 @@ mkdir -p $D/read $D/media $P; rc=0
 for st in $STEPS; do case $st in
 read)
   rsync -a --timeout=120 -e "$S" $HERE/read1785.py $ROOT/tt-project/t1760/read1760.py $HERE/boxread1785.sh $BOX:$T/in/t1785/ || exit 1
-  ttp lock --cpu --timeout 900 $BOX -- $S $BOX "bash $T/in/t1785/boxread1785.sh $M" || rc=1
+  ttp lock --cpu --timeout ${READ_TIMEOUT:-900} $BOX -- $S $BOX "bash $T/in/t1785/boxread1785.sh $M" || rc=1
   rsync -a --timeout=300 -e "$S" $BOX:$Q/read/ $D/read/ || rc=1 ;;
 media)
   for L in $A-ref $A-fl; do
