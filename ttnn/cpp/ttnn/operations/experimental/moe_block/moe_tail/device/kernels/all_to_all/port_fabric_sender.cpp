@@ -108,8 +108,8 @@ void kernel_main() {
                     // Install the routes while the ready packets travel. Eight packets go to each
                     // destination, so the same one or two routes repeat every 16 slots.
                     static_assert(!resident || (!skip_padding && runs_per_group == 1 && pages_per_run == 3));
-                    for (uint32_t slot = 0; slot < 16; ++slot) {
-                        const uint32_t args = destinations + 6 * ((slot / 8) % num_destinations);
+                    for (uint32_t slot = 0; slot < 16; slot += 8) {
+                        const uint32_t args = destinations + 6 * (num_destinations == 2 ? slot / 8 : 0);
                         const uint32_t payload =
                             get_read_ptr(staging_cb) + (slot * packet_pages + header_pages) * page_bytes;
                         auto* header = reinterpret_cast<volatile tt_l1_ptr PACKET_HEADER_TYPE*>(
@@ -119,7 +119,16 @@ void kernel_main() {
                             moe_block_args::arg(args + 1),
                             moe_block_args::arg(args + 2),
                             moe_block_args::arg(args + 3));
+                        // Expand the route once per group. Copy only the header into the
+                        // next seven slots, disjoint from the reader's payload writes.
+                        // Each send fills in its own NoC command after the read barrier.
+                        const uint32_t addr = reinterpret_cast<uint32_t>(header);
+                        noc_async_read_one_packet_set_state(get_noc_addr(addr), sizeof(PACKET_HEADER_TYPE));
+                        for (uint32_t i = 1; i < 8; ++i) {
+                            noc_async_read_one_packet_with_state(addr, addr + i * packet_pages * page_bytes);
+                        }
                     }
+                    noc_async_read_barrier();
                 }
                 noc_semaphore_wait_min(ready, expected_readies);
                 noc_semaphore_inc(get_noc_addr(ready_address), 0u - expected_readies);

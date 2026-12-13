@@ -39,16 +39,23 @@ with eight columns each (up to 320 KiB). Dense and padded calls cache their layo
 The reader fetches the combined rows on NoC 0, keeping its 32 reads per tile row off the
 fabric sender's NoC. Workers issue the first row in one burst to start the fabric early.
 Later rows use two batches of 16 reads to reduce contention with incoming fabric writes.
-The writer prefetches the first shared-expert tiles on NoC 1 while loading its argument
-table. Its starting column stays in runtime arguments so it can begin that read immediately.
+The reader gets the starting column, shape and delay directly from runtime arguments.
+The writer starts reading the shared-expert output on NoC 1 while loading its argument table.
+
+With 32 workers, both inputs follow the same schedule for the first tile row. The first
+destination on each direction starts immediately. The direct neighbor sharing a link with
+the two-hop destination starts 2,100 cycles later, and local workers wait 4,200 cycles.
+These offsets reduce DRAM contention on the Blackhole Galaxy. The readiness counters
+enforce all dependencies regardless of timing.
 
 Each destination has its own counter in each row's 16-byte ready slot. A port can pull a
 destination's tiles from L1 when its workers finish. The two-hop destination goes first.
 Each link sends eight three-tile packets per destination per row, striped over four DRAM banks.
 The reader alternates two NoC transaction IDs. It publishes the first packet immediately
 and then reads the next packet while the previous one lands. The second destination starts
-one bank later in the link's bank order. The sender initializes the 16 packet routes during
-the ready handshake, releases slots after eight packets and overlaps
+one bank later in the link's bank order. During the ready handshake the sender expands
+one route per group of eight packets and copies that header into the other seven slots
+using local NoC reads. It releases slots after eight packets and overlaps
 connection teardown with the last arrivals. Calls with padding metadata, no shared expert,
 larger working sets or other packet layouts use the DRAM path.
 

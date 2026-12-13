@@ -18,7 +18,6 @@
 constexpr uint32_t CB_ROWS = 0, CB_SHARED_EXPERT = 2;
 
 void kernel_main() {
-    moe_block_args::load();  // (my args: this chip's block of the DRAM table, common/args_table.hpp)
     constexpr uint32_t worker_columns = get_named_compile_time_arg_val(moe_tail_named_args::kWorkerColumns);
     constexpr bool resident = get_named_compile_time_arg_val(moe_tail_named_args::kResidentOutput) != 0;
     constexpr bool has_shared_expert = get_named_compile_time_arg_val(moe_tail_named_args::kHasSharedExpert) != 0;
@@ -34,9 +33,28 @@ void kernel_main() {
     // (a row-major row of one tile column: TILE_WIDTH bfloat16 values)
     constexpr uint32_t tile_row_bytes = moe_block_tiles::kBf16TileBytes / tt::constants::TILE_HEIGHT;
 
-    const uint32_t rows_address = moe_block_args::arg(0), shared_expert_address = moe_block_args::arg(1);
-    const uint32_t first_column = moe_block_args::arg(2), owned_row_tiles = moe_block_args::arg(3);
-    const uint32_t hidden_tiles = moe_block_args::arg(4);
+    uint32_t rows_address, shared_expert_address, first_column, owned_row_tiles, hidden_tiles;
+    if constexpr (resident && moe_block_args::kEnabled) {
+        // Source 0 in sources_of is refreshed on every cache hit. The writer handles
+        // the shared expert. All remaining reader arguments are kept in runtime args.
+        static_assert(!resident || (!skip_padding && !has_shared_expert));
+        rows_address = get_common_arg_val<uint32_t>(moe_block_args::kCommonIndex + 6);
+        shared_expert_address = 0;
+        first_column = get_arg_val<uint32_t>(0);
+        owned_row_tiles = get_arg_val<uint32_t>(1);
+        hidden_tiles = get_arg_val<uint32_t>(2);
+        const uint32_t start_delay = get_arg_val<uint32_t>(3);
+        if (start_delay != 0) {
+            riscv_wait(start_delay);
+        }
+    } else {
+        moe_block_args::load();
+        rows_address = moe_block_args::arg(0);
+        shared_expert_address = moe_block_args::arg(1);
+        first_column = moe_block_args::arg(2);
+        owned_row_tiles = moe_block_args::arg(3);
+        hidden_tiles = moe_block_args::arg(4);
+    }
     constexpr uint32_t padding_args = 5;
     for (uint32_t block = 0; block < row_blocks; ++block) {
         const auto rows =
