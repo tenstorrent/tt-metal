@@ -29,7 +29,7 @@ FLASH_PATH_ENV = "MINIMAX_H3_FLASH_PATH"
 # floor: each was measured there, on first + last clips, to save 0.2 s or more a clip with the picture held.
 # TABLE_FLOOR_FLAG=0 turns them all off.
 # 77824 serves the 10 s first + last request at 1344x768, 113664 the 15 s one. 79872 is the same 10 s request with a
-# prompt too long for 77824, on a ladder that has the rung (a host's, 2048 rows apart): 26 tiles a core, as 77824.
+# prompt too long for 77824 (a host's ladder has the rung, 2048 rows apart, and Flash's own gets it): 26 tiles a core.
 FLASH_TABLE_FLOOR_RUNGS = {("t2va", 4, 8): (77824, 79872, 113664)}
 # The floor rungs a first + last request does not take, by its canvas in pixels (height, width): it packs to the next
 # rung it has. At 768x1344 the 10 s clip repainted its background under 77824 where 82688 held it; the 15 s
@@ -49,8 +49,8 @@ FLASH_TEXT_RUNG_MIN_TOKENS = {73728: 73386}
 # mode is asked (the `agmm_mode` argument or MINIMAX_H3_AGMM_MODE; `accurate` there keeps the table on every request).
 # 77824 was measured on 10 s first + last clips at 1344x768: 0.48 s a call saved with the picture held on three seeds.
 # Text clips missed flicker, pulse and luma with these pins, so no text rung is here. The 10 s first + last request
-# packs to 77824 at 1536x672 too and to 82688 at 768x1344: each canvas was rendered with these pins on three seeds and
-# missed a picture line on a seed, so both keep the table.
+# packs to 77824 at 1536x672 too and to 79872 at 768x1344 (82688 when measured): each canvas was rendered with these
+# pins on three seeds and missed a picture line on a seed, so both keep the table.
 FLASH_BALANCED_RUNGS = {("t2va", 4, 8): (77824,)}
 FLASH_BALANCED_CANVAS = (768, 1344)
 # The other served canvas whose 10 s first + last request packs to that rung, where it reads the table: warmup runs the
