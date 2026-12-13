@@ -43,3 +43,27 @@
 - 1713's floor job (8 clips) took 209 s on c21u08: 12 clips fit one 570 s body.
 - Results go to /home/smarton/fasth3/data/flash-floor-79872/, the sheet to /home/smarton/fasth3/private/flash-floor-79872/.
 - Next: write the files, stage, ledger entry, launch the chain detached, hand off waiting if it outlasts the run.
+
+## 23:14 PST 12-12: coordinator update of 23:05 PST (wins over the spec), state after 7 compactions
+
+Update's points: (1) pair goes to yyz2-c21u08 (d35u02 lock held by 1736/1725), never both boxes; (2) shapes: no shape
+takes the fast entry at 79872 without its own picture rows: guard needed; (3) other kinds: name which served Flash
+kinds pack to 77825-79872 and are not first+last; add one start-picture clip (served-length prompt, seed 44) on base
+and head to the pair job; (4) tree-own ladder 82688 -> 79872 is fine, say it in the landing note; (5) reply on sulphur's
+note 624a6cec1f04faea before the pair ends; (6) landing: >= 0.3 s on every seed, picture lines on every seed, (a), (b).
+
+Done since: `scratch/kinds_check.py`: the ONLY t2va cells whose packed length can be 77825..79872 with 1..3008 prompt
+tokens are 10 s first+last at 1344x768, 1536x672 and 768x1344 (75402 rows without prompt, prompt 2423..3008 tokens).
+No text or start-picture clip reaches it (10 s start picture: at most 74378 rows). So (a) names no other kind.
+(b): 768x1344 and 1536x672 first+last with long prompts pad to 79872 and would read the floor on the head.
+Existing guard FLASH_NO_FLOOR_RUNGS (pipeline_minimax_h3_flash.py:37) covers only (1344, 768): 77824.
+Extending it moves those two shapes to 81920 on serving's ladder (not warmed there). A per-request floor switch
+(like set_balanced_rows_pins: transformer :1006, trace key :712, pipeline :4827, warm state :4881) keeps length and
+bytes but is likely over 20 lines.
+
+Not committed in root yet: tt-project/t1738/drive_flash1738.py, chain1738.sh (chain written for d35u02; for c21u08:
+BOX/T, `ttp occupancy` in place of gate1731.sh, box's bin/job1713.sh conventions).
+Nothing staged on a box, no ledger entry, no lock, no device job yet. Reply to sulphur not yet sent.
+
+Next: guard decision + commit (test fails on base), reply to sulphur, check c21u08 for build key 7521c0d87053,
+stage, launch chain detached, hand off waiting on its .rc.
