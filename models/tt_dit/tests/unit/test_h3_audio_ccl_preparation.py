@@ -145,10 +145,13 @@ def held_vocoder():
 
 
 def decode(v, length):
-    """One traced decode of `length`; returns its tracer (a capture leaves a new one, like the wrapper)."""
+    """One traced decode of `length`; returns its tracer, captured (a recapture reuses it, like the wrapper)."""
     v.forward_device_BTC(tensor(length), t_pad=0, traced=True, trace_key=(length,))
     tracer = type(v)._forward_device._tracers_keyed.get(v, {}).get((length,))
-    return tracer if tracer is not None and tracer.trace_captured else live_trace(v, (length,))
+    if tracer is None:
+        return live_trace(v, (length,))
+    tracer.trace_captured = True
+    return tracer
 
 
 def tensor(length=32, dtype="bf16"):
@@ -524,6 +527,7 @@ class PreparationTest(unittest.TestCase):
         self.assertTrue(first.trace_captured)
         self.assertEqual(v.calls, [False, True, False, True])
         # back at the first length: its trace replays, with no warm and no capture
+        first.release_trace = lambda: self.fail("the kept trace was released")
         self.assertIs(decode(v, 32), first)
         self.assertEqual(v.calls, [False, True, False, True, True])
 
@@ -537,9 +541,9 @@ class PreparationTest(unittest.TestCase):
         self.assertEqual([n for n, t in tracers.items() if not t.trace_captured], [lengths[1]])
         # the released length captures again on its kept record (no warm), in place of the next one
         calls = len(v.calls)
-        self.assertIsNot(decode(v, lengths[1]), tracers[lengths[1]])
+        decode(v, lengths[1])
         self.assertEqual(v.calls[calls:], [True])
-        self.assertEqual([n for n, t in tracers.items() if not t.trace_captured], lengths[1:3])
+        self.assertEqual([n for n, t in tracers.items() if not t.trace_captured], [lengths[2]])
 
     def test_a_released_trace_keeps_no_handle(self):
         # What the cap's release leaves of a tracer: no trace id, no input slot, no output.
@@ -566,10 +570,25 @@ class PreparationTest(unittest.TestCase):
         cache = v.ccl_manager._ping_pong_buffer_cache
         cache.pop(next(iter(cache)))  # a buffer of the first length
         calls = len(v.calls)
-        decode(v, 32)
+        v.forward_device_BTC(tensor(32), t_pad=0, traced=True, trace_key=(32,))
         self.assertEqual((own.trace_captured, other.trace_captured), (False, True))
         self.assertEqual(v._tpad_mask_cache, {"mask": mask})  # the kept trace reads its tail mask
         self.assertEqual(v.calls[calls:], [False, True])
+
+    def test_under_the_hold_an_untraced_decode_releases_only_its_own_trace(self):
+        # The untraced decode records the length's buffers anew, so the trace that replays the old record goes.
+        v = held_vocoder()
+        own, other = decode(v, 32), decode(v, 64)
+        v.forward_device_BTC(tensor(32), t_pad=0, trace_key=(32,))
+        self.assertEqual((own.trace_captured, other.trace_captured), (False, True))
+        # the next traced decode captures again on the new record, with no second warm
+        calls = len(v.calls)
+        decode(v, 32)
+        self.assertEqual(v.calls[calls:], [True])
+        v.hold_capture_frees = False
+        with self.assertRaisesRegex(RuntimeError, "release"):
+            v.forward_device_BTC(tensor(64), t_pad=0, trace_key=(64,))
+        self.assertTrue(other.trace_captured)
 
     def test_the_cap_holds_every_length_the_pipeline_warm_captures(self):
         self.assertGreaterEqual(KEPT, len(constant("pipelines/minimax_h3/policy.py", "MINIMAX_H3_DURATIONS_S")))

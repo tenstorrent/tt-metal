@@ -3611,7 +3611,7 @@ class MiniMaxH3Pipeline(PipelineAPIMixin):
                 raise ValueError(f"warmup(rungs=...): no rung_requests entry for {missing}")
         # Warmup generations decode audio untraced so every program is compiled before any trace
         # is captured; `_capture_audio` is the only place audio traces are taken. A `rungs` call comes on a
-        # live host, where an untraced decode beside a live audio trace raises: there audio decodes as served.
+        # live host, where an untraced decode releases that length's kept audio trace: there audio decodes as served.
         trace_audio = self.trace_audio
         self._warming_audio_trace = trace_audio
         self.trace_audio = trace_audio and rungs is not None

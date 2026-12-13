@@ -518,6 +518,9 @@ class Vocoder(Module):
         else:
             if trace_live and not held:
                 raise RuntimeError("release audio traces before eager warmup")
+            own = tracers.get(trace_key)
+            if own is not None and own.trace_captured:
+                own.release_trace()  # it replays the record this decode replaces
             self._prepared_audio_ccl.pop(key, None)
             buffers = None
             # A replay copies its fresh input into the trace's input slot (Tracer._update_input: `ttnn.copy`),
