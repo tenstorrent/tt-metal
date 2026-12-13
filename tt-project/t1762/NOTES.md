@@ -47,3 +47,45 @@ P=/home/smarton/fasth3/data/flash-sol/post, F=/home/smarton/fasth3/private/flash
 - Two subagents started 07:31 PST: (A) builds the kit + chain1762.sh (stage, job, fetch); (B) first+last record work
   on blx04 (frame sheets, dark.py, first.py, Console at crf 23, VBench spread list).
 - Next: check A's kit (bash -n, diff), pre-submit checks, `ttp detach` the chain; then text rows.
+
+## State at 08:12 PST 12-13 (run 6973, hand-off `waiting` after the 8th compaction)
+
+Done
+- RULE.txt (0c95edb71e63), cases1762.json (8c1e401ef0d3), job kit (f19695a9ab96).
+- Box: yyz2-c21u08 (d35u02 is held by Quad's soak; d30u08 would need over 15 min of staging). Ledger entry 9954.
+- Tree 3dba04a274bc (holds b81e9c0ca24f) with build a29b7b89691c.
+- Detached from run 6973 at 08:06 PST:
+  - chain1762: `bash tt-project/t1762/chain1762.sh`; state /home/smarton/fasth3/data/flash-still/chain1762/chain.log,
+    job logs /home/smarton/fasth3/data/flash-still/joblogs/, clips to /home/smarton/fasth3/data/flash-still/out/<label>/,
+    last line in /home/smarton/fasth3/data/flash-still/CHAIN-DONE (`CHAIN1762 DONE rc=<stock>/<arm>`).
+    rc file tt-project/state/runs/6973/chain1762.rc (0 = all 14 clips local; 5 = fetch not whole, start it again; 1 = stopped).
+    At 08:10 PST: staging step 1 done, step 2 waits on the box lock behind task 1740's job.
+  - vbspread1762: fasth3-score --list /home/smarton/fasth3/data/flash-still/vb/spread-fl.list (stock first+last seed 42:
+    crf 17 clip twice = spread A, its crf 23 clip = spread B); logs in vb/logs/.
+
+First+last (cells fl-s42, fl-s43, fl-s44): a record read of task 1736's clips (hedgehog pictures, short prompt, padded 77824;
+no new render, the same-noise stock clips are on record). Rows: /home/smarton/fasth3/private/flash-still/rows/fl-table.txt.
+- (1) seconds: arm 11.39/11.42/11.75 s, stock 14.93/14.63/15.06 s: 3.2-3.5 s faster. Holds.
+- (2) VBench: waits on the spread. Arm below stock: motion 0.0003 on 3 of 3, background 0.0027 on seed 44, subject 0.0031 on seed 42.
+- (3) flicker at crf 23 (first.py): sign text stock 0.07/0.07/0.07, arm 0.16/0.21/0.16; leaves stock 0.05/0.12/0.10,
+  arm 0.22/0.27/0.22. MISS on 3 of 3 in both windows. Console at crf 23: text 0.15/0.15/0.18, leaves 0.14/0.17/0.15.
+- (4) luma: the arm is 0.33-0.55 grey levels brighter than stock at frames 8, 24, 120. Holds. Sharpness level; fur detail lower on 3 of 3.
+- (5) sheets /home/smarton/fasth3/private/flash-still/sheets/fl-s4{2,3,4}.jpg: made, NOT yet looked at.
+- background row: ratio_own 1.033/1.040/0.865 on still areas of 63-72%. Holds.
+- So first+last misses on line 3 on every seed.
+
+Open for the wake
+1. Chain result: CHAIN-DONE, chain.log, both job logs; rc 5 = start the chain again; a failed job = last 20 lines and
+   first error line; rc 4 or a device-like failure = one urgent note to Quad.
+2. Text clips' encode source: the chain fetches only the driver's crf 20 mp4. RULE.txt reads VBench from the crf 17 export
+   and flicker from crf 23 re-encodes. See how tt-project/t1736 (eq1736.sh, the `-raw` clips) and t1739/flashc1739.sh made
+   crf 17 clips; do the same on the box under `ttp lock --cpu`, or use the crf 20 export for both arms alike and say so in
+   a dated block of RULE.txt.
+3. Text rows for 6 pairs (st1-st3 x seeds 42, 43): seconds, padded length, stage split (clip JSONs, run.log), host load;
+   flicker (tt-project/t1700/flicker1634c.py, on_own_mask); background row (tt-project/t990/bgstab.py --pairs, read only where
+   static_frac of both >= 0.10); VBench of 12 clips plus spread A and B on one stock text clip (fasth3-score --list, detached);
+   frame sheets (private/flash-still/scripts/sheet.py); pairs with the difference video under each.
+4. First+last: look at the sheets; pairs (reuse task 1736's under /home/smarton/fasth3/private/flash-sol/pairs/ if they
+   carry the difference video); VBench verdict against the measured spread.
+5. TABLE.md; notes `ROWS flash still:` and `REST flash:`; reconcile line; model card line; `ttp obligation receipt o749`.
+6. Console clips of the new text prompts: none exist (say so, or make them with a marked copy of t1739/console1739.py).
