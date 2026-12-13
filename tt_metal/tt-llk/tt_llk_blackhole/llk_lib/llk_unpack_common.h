@@ -400,8 +400,8 @@ inline void _llk_unpack_configure_addresses_(
     LLK_ASSERT(is_valid_L1_address(address_b), "L1 address_b must be in valid L1 memory region");
     LLK_ASSERT(context <= 1, "unpack config context must be 0 or 1");
 
-    // Branch on the context with two constant-offset stores per side, as production does: the indexed store
-    // (write_indexed) is smaller but costs RISC instructions on every tile of the unpack AB loop.
+    // Branch on the context with two constant-offset stores per side, as production does, so the unpack AB loop
+    // splits into one straight-line copy per context.
     if (context == 0)
     {
         bank.write<hcfg::Unpacker[0].Cntx[0].Base, hcfg::Sec::S0>(address_a);
