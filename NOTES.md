@@ -438,3 +438,47 @@ Exact next step (a standard-tier wake once chain-c3.done exists):
    gain), the serve line in /home/smarton/fasth3/private/serve/LTX-RT-SERVE.txt (copy to .bak-1212<letter> first),
    bin/fasth3-gap-row if a row of bin/fasth3-rows-owners.json is ours.
 4. If not within 1.0 s: say what the rows show, no landing.
+
+## Run 6755, 18:49-19:05 PST 12-12 (state save after the 3rd compaction)
+
+Done this run so far:
+- Job 624 (blx04, 362 s on the device, ended 18:49 PST, exit 0) is the first cut-3 pair. Its after arm ran tree
+  fe54d7530111, NOT the land head 347da6f53d63: `chain1717c.sh` reused a spec file an earlier launch left. Fixed (the
+  spec is written anew each launch). Rows in `/home/smarton/fasth3/data/t1717/rows-c3.md`, out folder
+  `/home/smarton/fasth3/data/t1717/out/j1212-184234/{before,after}`; ROWS note sent.
+  LightX2V ref2v 4 forwards on base H3, 10 s 1344x768, seed 42, serving's ladder (rung every 2048), host load 26-37:
+  - before 2e1ce1686eb7: anc (process-cold) 37.49 s; a5 first at rung 79872 19.02 s, steps 4.849/2.562/2.564/2.573,
+    misses vae_encode 101 + denoising 17; a8 15.21 s; a5 again 12.50 s; a65 15.29 s.
+  - after (fe54d7530111): warm_rungs call 38.7 s; anc 15.31 s (2.94 s of it the audio trace capture); a5 12.50 s, steps
+    2.813/2.58/2.584/2.58, 0 misses; a8 15.45 s; a5 again 12.58 s; a65 15.29 s. Clip hashes equal between the arms.
+  - a8 and a65 cost 2.7-2.9 s more: the audio encoder reload on a new soundtrack (cut 1, task 1709), not cut 3.
+- origin/ltx-rt is 7521c0d87053 (one C++ dispatch-kernel commit past 2e1ce1686eb7, Python the same); `ttp push` rebases.
+  Build key a29b7b89691c holds for 2e1ce1686eb7 and 347da6f53d63. No rebase of the land head by hand.
+- Chain c4 on blx04 (the pair on the exact head) is refused: sulphur's test hold
+  `/home/smarton/sulphur/ltx-server/tt-project/state/holds/blx04.test-hold` (since 18:36 PST, at the latest until
+  02:36 PST 12-13). Never moved or worked around. Its detached runner: rc file
+  `/home/smarton/fasth3/tt-metal/tt-project/state/runs/6755/chain1717c4.rc`, state
+  `/home/smarton/fasth3/data/t1717/chain-c4.state` (c4.1 pending/refused, no job id).
+- Update of 18:57 PST (acked): the second pair goes to f201 (guest rules: preemptable, body at most 570 s, warm-cover
+  before each submit, `ttp lock f201` per job, rows name the box, its 160 W limit and the 1-minute load, box-hours
+  line per job, first clip against its blx04 twin by bytes). Order o674 (user msg 5070): spread device work over idle
+  boxes; this is what changed for it.
+
+f201 state read at 19:01 PST: `/home/smarton/fasth3-f201/t1717` does not exist; task 1707's folder
+`/home/smarton/fasth3-f201/t1707` has `tree-d9649bb06011` (the link-dest), `in/ref-a5.wav`, `in/ref-a8.wav`,
+`in/t1663/{first.jpg,last.jpg,prompt.txt}` with the same sha256 as ours (read in place by env). `ref-a65.wav` is only
+local (`/home/smarton/fasth3/private/audio-ref/t1717/in/ref-a65.wav`, 832044 bytes). Gate at 19:00 PST: BUSY, job 887
+of another FastH3 task runs; warm-cover 0, occupancy 0.
+
+Exact next step (f201 route, nothing of it written yet at 19:05 PST):
+1. `tt-project/t1717/job1717.sh`: admit arm `a65` in the plan check, pass `T1707_SERVE` and `T1717_WARM` into the
+   `env -i` run list.
+2. `tt-project/t1717/job1717f.sh`: before 2e1ce1686eb7 (at most ~270 s), after 347da6f53d63 with what is left, labels
+   fresh per job, word `build`, `T1707_SERVE=1 T1717_WARM=77824:anc,79872:a5`, inputs from `$T/t1707/in` by env.
+3. Stage script (dry run first; trees with `-c --link-dest=$T/t1707/tree-d9649bb06011`, nothing over 200 MB),
+   `chain1717f.sh` after `/home/smarton/fasth3/data/t1717/job/chain1717b.sh`, a probe, `ttp killscan` on each.
+4. Ledger entry for the folder on f201, then `ttp detach ... --idle-ok "waits on the f201 broker" --step none`.
+5. Stop chain c4 once the f201 chain is up (no duplicate pair).
+6. ROWS-1717.md (job 624 rows with the caveat), rows-pb1.md (the two ErosMax lines), result.json waiting on the chain.
+After the pair passes on 347da6f53d63: `ttp push` from `/home/smarton/fasth3/data/t1717/land`, landed note, note to
+sulphur, the serve line, `ttp obligation receipt o671`.

@@ -22,7 +22,7 @@ WD=$(get WORKDIR); ENV=$(get ENV); TO=$(get TIMEOUT); CMD=$(get CMD); NEEDS=$(ge
 # run1717.sh and run1717b.sh end every job itself before its limit: 600 s, never more (user msg #945).
 # The device lock ranks the chains (fasth3-blx04-locked-run, inside the lock, refuses with exit 75 while a chain of
 # a better rank waits), and the broker itself is first in, first out. Nothing here goes around the lock.
-export FASTH3_BLX04_REASON="route to every other FastH3 box down since 16:12 PST"
+export FASTH3_BLX04_REASON="cut 3 before/after pair takes its turn on blx04 galaxy (coordinator update 18:22 PST 12-12); both arms share the box job 624 ran on"
 CAP=600
 [ "$TO" -le $CAP ] || { echo "TIMEOUT $TO over $CAP"; exit 2; }
 [ -e $P/state/user-backup-done ] || { echo "device work stopped (user #360): no state/user-backup-done"; exit 75; }

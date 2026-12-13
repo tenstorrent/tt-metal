@@ -19,7 +19,8 @@ for t in 1 2 3; do
   [ -n "$ARMS" ] || break
   if [ "$(echo $ARMS | wc -w)" = 2 ]; then BUDGET=570; else BUDGET=300; fi
   SPEC=$D/job3-$STEP-$t.spec
-  [ -e $SPEC ] || printf '%s\n' "ID=audioref-t1717-pair-3-$t" TASK=t1717 "CONFIG=audioref-t1717-pair-3-$t" "TIMEOUT=$((BUDGET + 30))" \
+  # written anew each time: job 624 (step c3) ran a spec left from an earlier launch, with the old head as its after arm
+  printf '%s\n' "ID=audioref-t1717-pair-$STEP-$t" TASK=t1717 "CONFIG=audioref-t1717-pair-$STEP-$t" "TIMEOUT=$((BUDGET + 30))" \
     WORKDIR=$Q ENV=/home/smarton/fasth3/tt-metal/tt-project/t636/env636.yaml "CMD=bash $D/run1717c.sh $BUDGET $PLAN$ARMS" > $SPEC
   P=$(readlink -f $Q/out/last)
   chain_job $STEP.$t $D/blx04-submit.sh $SPEC || true
