@@ -325,3 +325,51 @@ branch's defaults.
 - Next wake: unchanged, see "Next wake" of run 6951 above (read `lx107/POST.txt`, `b1.txt`, `first.txt` beside
   `dark96-twins.txt`; verdict per model; Console table; note to sulphur with the new number only; cite task 1757's rows;
   remove the box folder and close machine change 9900 before 08:00 PST 12-14).
+
+## 06:55 PST 12-13, run 6965: the 107-frame LightX2V reference read; cross-decode started
+
+Done in this run:
+- The 107-frame LightX2V reference (authors' code, yyz2-c31u02 CPUs, fp32, seed 44, 1344x768, adapter v1.3 unmerged
+  through PEFT at strength 1.0, shift 6.0, 4 forwards) ended 06:24:54 PST; fetched and read, `lx107/POST.rc` = 0.
+  Rows, `/home/smarton/fasth3/data/t1740/lx107/b1.txt` (offset f0/f8/f24/f96 | bright end f8/f24/f96 | worst):
+  - reference: -1.31 -1.25 -1.27 -0.85 | -0.12 -0.35 -0.82 | worst 1.98 (dark end of frame 96), B1 holds
+  - ours as served (243 frames, read at the same frames): -1.31 -0.31 -0.40 -0.49 | +2.10 +2.10 +2.45 | 2.45 MISSED
+  - ours raw twin (job 453): -1.19 -0.28 -0.37 -0.29 | +2.45 +2.21 +2.68 | 2.68 MISSED
+  - tt-metal main ef845e9e: -1.66 -0.56 -0.62 -0.31 | +3.38 +3.49 +3.96 | 3.96 MISSED
+  - Console (adapter v1.2): -0.73 -0.38 -0.64 -0.73 | +0.82 +0.35 +0.47 | 0.82 holds
+  Frame-0 fits equal (reference 0.870*pic+13.0, ours 0.867..0.870*pic+13.2..13.5): the export step and the colour
+  conversion are out. Lines A / B2 (`lx107/first.txt`): reference soft 1.58 / 1.60, static text 2.59, leaves 1.08 (the
+  reference clip moves: still pixels 39% against 84% in ours, so its line A is motion, no verdict); ours 1.45 / 1.67,
+  0.14 / 0.13.
+- LightX2V verdict so far: the bright-end gain after frame 0 is ours (tt-metal's port, on main and on ltx-rt), not the
+  model's with adapter v1.3. Limits: one seed; reference 107 frames, ours 243 read at the same frame numbers (no
+  same-noise pair; no 107-frame device clip exists; no device job here).
+- Sent to sulphur 06:53 PST as note f799d1ee13835c5d (the new number only).
+- Cross-decode (splits "tt-metal's VAE decode" from "the device latents"): the device rows of our 243-frame clip
+  (`/home/smarton/fasth3/data/t1419/out/lxs/lxs-ex4s-n243-f4-a-s44.rows.npy`, 72 latent frames) through the authors'
+  VAE in fp32 on yyz2-c31u02's CPUs. Scripts in `tt-project/t1740/xdec/`: `xdec1740.py` (unpack as the authors' step,
+  self-check on the reference: max abs difference 0), `jobx1740.sh` (box job), `gox1740.sh` (stage and start),
+  `xread1740.sh` (fetch, one encode for the cross-decode and for the device's own decode's first 107 frames, B1, A,
+  B2), `xpost1740.sh` (local driver). Box job `xdec1740` pid 1665585 started 06:47 PST, 14 chunks, end about 07:52 PST;
+  local driver `xpost1740` pid 864285 (log `tt-project/state/runs/6965/xpost1740.log`, end marker
+  `/home/smarton/fasth3/data/t1740/xdec/read/POST.rc`: 0 done, 3 decode not done, 4 decode failed).
+- Order o729 (message 5250) is for task 1755's device job: nothing changed here.
+- Task 1757 (adapter v1.2 against v1.3 on a device): queued at 06:55 PST, no rows yet.
+
+Next wake (exact):
+1. `cat /home/smarton/fasth3/data/t1740/xdec/read/POST.rc; tail -5 .../read/POST.txt; cat .../read/b1.txt .../read/first.txt`.
+   POST.rc 3 or 4: read `/mnt/raid/smarton/fasth3-t1740/xdec/state`, `job.log`, `out/xdec.log` on the box; fix or
+   report. A fetch that did not end: `bash tt-project/t1740/xdec/xread1740.sh` again (resumable).
+2. Judge: row `xdec-lx-n243-s44-first107.mp4` (authors' VAE on device latents) against `own-lx-n243-s44-first107.mp4`
+   (tt-metal's VAE on the same latents). Bright end gains like our own decode (about +2.2..+2.7): the stage is the
+   device latents (denoise or conditioning at 243 frames); tt-metal's VAE decode is cleared. Bright end holds (under
+   about +1): the stage is tt-metal's VAE decode. In between: say both, with the split.
+3. Send the cause to sulphur in the same turn (under 1000 characters, `[Authored by AI]`).
+4. `ttp task FastH3 show 1757`: cite its rows if they exist, else say they are open.
+5. Final result.json `done`: verdict per model (HyperFlow 8 mostly the model's, ours up to 0.7 darker at frame 0;
+   Flash the model's; LightX2V ours, with the stage), hardware, seeds, frames, size, what is not known; the table of
+   Console's deployment against ours with message 5233's facts; the one device job that would tell (107 frames,
+   seed 44, same request, on ltx-rt and on main, rows dumped, beside the reference).
+6. Box folder `/mnt/raid/smarton/fasth3-t1740` removed by the rule of message 5106 (`lnk/venv` and `model/*` are
+   links into task 1659's folder: remove the links, never follow), then `ttp machines change close 9900`
+   (before 03:18 PST 12-14).
