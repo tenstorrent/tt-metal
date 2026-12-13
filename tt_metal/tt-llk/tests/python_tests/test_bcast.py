@@ -12,6 +12,7 @@ from helpers.golden_generators import (
     BroadcastGolden,
     get_golden_generator,
     quantize_input_to_unpack_format,
+    truncate_to_tf32,
 )
 from helpers.llk_params import (
     BlocksCalculationAlgorithm,
@@ -64,7 +65,15 @@ supported_formats = [
 # Tiny tiles have fewer faces (num_faces=2) and variable face_r_dim;
 # full 32x32 tiles have 4 faces with face_r_dim=16.
 # BroadcastType.None_ is a datacopy (unpack A -> DEST -> pack to L1).
-BCAST_TILE_DIMENSIONS = [[1, 32], [2, 32], [4, 32], [8, 32], [16, 32], [32, 32]]
+FULL_TILE_DIMENSIONS = [32, 32]
+BCAST_TILE_DIMENSIONS = [
+    [1, 32],
+    [2, 32],
+    [4, 32],
+    [8, 32],
+    [16, 32],
+    FULL_TILE_DIMENSIONS,
+]
 BCAST_PERF_TILE_DIMENSIONS = [
     list(tile_dimensions)
     for tile_dimensions in select_perf_tile_sizes(BCAST_TILE_DIMENSIONS)
@@ -87,6 +96,19 @@ class EXACT_COL_BCAST(TemplateParameter):
 
     def convert_to_cpp(self) -> str:
         return f"constexpr bool EXACT_COL_BCAST = {str(self.exact_col_bcast).lower()};"
+
+
+@dataclass
+class REINIT_PER_TILE(TemplateParameter):
+    """Re-run the unpack and math broadcast inits before every tile, as production does when it
+    interleaves a broadcast with other ops. The math side pays the zero-flag write that the
+    interleaved op's reset forces in production; the caller sets one tile per Dest section.
+    """
+
+    reinit_per_tile: bool = False
+
+    def convert_to_cpp(self) -> str:
+        return f"constexpr bool REINIT_PER_TILE = {str(self.reinit_per_tile).lower()};"
 
 
 def get_valid_dest_acc_bcast(formats):
@@ -133,7 +155,10 @@ def get_valid_broadcast_types(formats, dest_acc, tile_dimensions):
         ):
             continue
         # TODO(#47328): Column broadcast for tiny tiles needs kernel support
-        if broadcast_type == BroadcastType.Column and tile_dimensions != [32, 32]:
+        if (
+            broadcast_type == BroadcastType.Column
+            and tile_dimensions != FULL_TILE_DIMENSIONS
+        ):
             continue
         if _is_wh_row_dest_acc(dest_acc, broadcast_type) and formats.input_format in (
             DataFormat.Float16_b,
@@ -151,6 +176,71 @@ def get_valid_exact_col_bcast(formats, dest_acc, broadcast_type):
         and dest_acc == DestAccumulation.No
         and formats.input_format == DataFormat.Float16_b
     ):
+        return [False, True]
+    return [False]
+
+
+def get_valid_unpack_to_dest_bcast(formats, dest_acc, broadcast_type):
+    """32-bit inputs at dest_acc=Yes unpack straight to Dest. A Float32 broadcast can also take
+    the SrcB route, as Tf32 into 19-bit SrcB, then B2D into the 32-bit Dest. Int32 and UInt32
+    cannot pass through SrcB, the NONE datacopy keeps its SrcA route, and the WH row route is
+    the MOVB2D known issue in _is_wh_row_dest_acc."""
+    default = unpacks_to_dest(formats.input_format, dest_acc)
+    if (
+        default
+        and formats.input_format == DataFormat.Float32
+        and broadcast_type != BroadcastType.None_
+        and not _is_wh_row_dest_acc(dest_acc, broadcast_type)
+    ):
+        return [True, False]
+    return [default]
+
+
+# Production re-inits the broadcast per tile for full tiles of these formats (binary_ng row and column broadcast).
+BCAST_REINIT_FORMATS = (DataFormat.Float16_b, DataFormat.Bfp8_b, DataFormat.Float32)
+
+
+def _is_wh_unpack_to_dest_row_scalar(broadcast_type, unpack_to_dest):
+    """WH unpack_to_dest_tile_done sets the UNP_A X end back to a full face after every tile, while
+    the Row and Scalar init sets one row, so only a re-init keeps the one-row unpack. The per-tile
+    re-init pair would then measure the re-init minus the saved unpack work."""
+    return (
+        get_chip_architecture() == ChipArchitecture.WORMHOLE
+        and unpack_to_dest
+        and broadcast_type in (BroadcastType.Row, BroadcastType.Scalar)
+    )
+
+
+def get_valid_reinit_per_tile_bcast(
+    formats, tile_dimensions, broadcast_type, unpack_to_dest
+):
+    """Per-tile re-init of the 32x32 broadcasts production interleaves with other ops."""
+    if (
+        tile_dimensions == FULL_TILE_DIMENSIONS
+        and formats.input_format in BCAST_REINIT_FORMATS
+        and broadcast_type != BroadcastType.None_
+        and not _is_wh_unpack_to_dest_row_scalar(broadcast_type, unpack_to_dest)
+    ):
+        return [False, True]
+    return [False]
+
+
+def get_valid_one_tile_per_section_bcast(
+    formats,
+    tile_dimensions,
+    broadcast_type,
+    input_dimensions,
+    unpack_to_dest,
+    reinit_per_tile,
+):
+    """The re-init runs one tile per Dest section, as the per-tile production loop acquires and
+    commits. Its multi-tile no-reinit twin also runs at that section size, so their difference is
+    the init cost alone."""
+    if reinit_per_tile:
+        return [True]
+    if True in get_valid_reinit_per_tile_bcast(
+        formats, tile_dimensions, broadcast_type, unpack_to_dest
+    ) and list(input_dimensions) != list(tile_dimensions):
         return [False, True]
     return [False]
 
@@ -206,6 +296,9 @@ def _run_unpack_bcast_test(
     acc_to_dest=None,
     seed_broadcast_type=None,
     exact_col_bcast: bool = False,
+    unpack_to_dest=None,
+    reinit_per_tile: bool = False,
+    one_tile_per_section: bool = False,
 ):
     """Unary broadcast of A, or with acc_to_dest set, a plain seed_broadcast_type pass of A followed by an
     acc_to_dest broadcast_type pass of B (sources/unpack_A_bcast_acc_to_dest_test.cpp).
@@ -215,6 +308,8 @@ def _run_unpack_bcast_test(
 
     if run_types is None:
         run_types = [PerfRunType.L1_TO_L1]
+    if unpack_to_dest is None:
+        unpack_to_dest = unpacks_to_dest(formats.input_format, dest_acc)
 
     # --- Tile geometry ---------------------------------------------------
     # get_tile_params returns (face_r_dim, num_faces_r_dim, num_faces_c_dim).
@@ -247,13 +342,15 @@ def _run_unpack_bcast_test(
         tile_dimensions,
         BlocksCalculationAlgorithm.Standard,
     )
+    if one_tile_per_section:
+        num_blocks, num_tiles_in_block = tile_cnt_A, 1
 
     # --- Kernel configuration --------------------------------------------
     templates = [
         BROADCAST_TYPE(broadcast_type),
         DEST_SYNC(BCAST_DEST_SYNC),
         EXACT_COL_BCAST(exact_col_bcast),
-    ]
+    ] + ([REINIT_PER_TILE(reinit_per_tile)] if acc_to_dest is None else [])
     if acc_to_dest is not None:
         templates += [
             ACC_TO_DEST(acc_to_dest),
@@ -297,7 +394,7 @@ def _run_unpack_bcast_test(
             use_dense_tile_dimensions=True,
         ),
         "dest_acc": dest_acc,
-        "unpack_to_dest": unpacks_to_dest(formats.input_format, dest_acc),
+        "unpack_to_dest": unpack_to_dest,
     }
 
     configuration = create_test_or_perf_config(
@@ -323,6 +420,9 @@ def _run_unpack_bcast_test(
             tile_cnt=tile_cnt_A,
             face_r_dim=face_r_dim,
         )
+
+    if formats.input_format == DataFormat.Float32 and not unpack_to_dest:
+        src_A = truncate_to_tf32(src_A)
 
     if acc_to_dest is not None:
         golden_tensor = broadcast_golden(broadcast_type, src_B)
@@ -384,6 +484,9 @@ def _run_unpack_bcast_test(
     broadcast_type=get_valid_broadcast_types,
     input_dimensions=get_input_dimensions_bcast,
     exact_col_bcast=get_valid_exact_col_bcast,
+    unpack_to_dest=get_valid_unpack_to_dest_bcast,
+    reinit_per_tile=get_valid_reinit_per_tile_bcast,
+    one_tile_per_section=get_valid_one_tile_per_section_bcast,
 )
 def test_unpack_bcast(
     formats,
@@ -392,6 +495,9 @@ def test_unpack_bcast(
     broadcast_type,
     input_dimensions,
     exact_col_bcast,
+    unpack_to_dest,
+    reinit_per_tile,
+    one_tile_per_section,
 ):
     _run_unpack_bcast_test(
         formats,
@@ -400,6 +506,9 @@ def test_unpack_bcast(
         broadcast_type,
         input_dimensions,
         exact_col_bcast=exact_col_bcast,
+        unpack_to_dest=unpack_to_dest,
+        reinit_per_tile=reinit_per_tile,
+        one_tile_per_section=one_tile_per_section,
     )
 
 
@@ -415,7 +524,7 @@ BCAST_ACC_TYPES = [BroadcastType.Column, BroadcastType.Row, BroadcastType.Scalar
 def get_valid_acc_tile_dimensions(formats, broadcast_type):
     # TODO(#47328): Column broadcast for tiny tiles needs kernel support
     if broadcast_type == BroadcastType.Column:
-        return [[32, 32]]
+        return [FULL_TILE_DIMENSIONS]
     return get_valid_tile_dimensions_bcast(formats)
 
 
@@ -423,7 +532,7 @@ def get_seed_broadcast_type(dest_acc, broadcast_type, tile_dimensions):
     """The WH row case seeds with a column (32x32) or scalar broadcast, keeping the plain row broadcast out."""
     if not _is_wh_row_dest_acc(dest_acc, broadcast_type):
         return broadcast_type
-    if tile_dimensions == [32, 32]:
+    if tile_dimensions == FULL_TILE_DIMENSIONS:
         return BroadcastType.Column
     return BroadcastType.Scalar
 
