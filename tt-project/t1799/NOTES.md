@@ -43,3 +43,19 @@ Next
   then the mark, STAGE.txt, verify (IMPORT_OK), `fasth3-checks-spill-pre --record`, `fasth3-checks-seed-mirror`,
   ledger entry (undo rm -rf the folder, expires 2026-12-20); then step 4 (a spilled `ttp checks`), step 5 (the reply
   note to 33d8fb86dd9101e8), result.json in state/runs/7089.
+
+## State at 15:58 PST 12-13 (run 7089, after the 5th compaction)
+- Steps 1-2 done: harness commit a28f2114 (pre-hook, list, test; 16 passed).
+- Step 3: driver `tt-project/t1799/copy-stage.sh <alias>` (+ `throttle.py`): packs the stage on yyz2-c31u02 once, sends it
+  through blx04 in 64 MB slices (each behind `fasth3-checks-spill-pre --box` and under `ttp lock --cpu`), unpacks at nice 19
+  and idle io, records, runs `fasth3-checks-stage <alias> --checks` (verify), links the mirror under
+  /mnt/raid/smarton/fasth3-checks/mirror and seeds it. It adds the ledger entries itself (the box; yyz2-c31u02 for the
+  packed copy) and keeps them in `tt-project/state/fasth3-checks-stage/<key>.t1799-ledger` and `t1799-pack-ledger`.
+  Done marker: `tt-project/state/fasth3-checks-stage/<key>.t1799-done`. Rerun = resume. Exit 75 = the box stayed busy.
+- Started detached from run 7089 as t1799-stage-d30u08 and t1799-stage-c21u08 (logs and .rc in state/runs/7089/).
+  yyz2-d30u08's lock was held by FastH3 task #1783's device job since 15:47 PST: its driver waits in the guard.
+  yyz2-c21u08 had 59 GB free on /mnt/raid at 15:50 PST (the driver wants 56 or more before it writes).
+- Next: when a driver printed `COPY_STAGE_OK`, step 4: `ttp checks --host yyz2-d30u08 -- <a small pytest target>` only
+  while `bin/fasth3-checks-spill-pre yyz2-d30u08` exits 0; then the reply note to 33d8fb86dd9101e8 (step 5), close the
+  yyz2-c31u02 pack ledger entry once `t1799-pack-removed` exists, `tp-commit --check`, result.json.
+- yyz2-d26u08: nothing (message id 5096's rule, strict reading). yyz2-d35u02: not tagged, out of scope.
