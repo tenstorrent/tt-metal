@@ -43,15 +43,42 @@ State at 14:05 PST 12-13 (run 7052, 7 compactions so far: from the 8th finish th
   decodes 1.56, rest 0.06); 3 + 2 8.45 s; one pass 9.25 s. Card file one pass 6 forwards at -18 LUFS (task 1775,
   another scene): man 0.807, 0.817, 0.773.
 
+## State at 14:02 PST (end of run 7052: handed off `waiting` on the chain)
+- Rule file written 13:33 PST, read-only: `/home/smarton/fasth3/data/split-voice/RULE-1783.txt` (sha256 69032ff423923706...).
+- Drivers committed b60367ebbec9 under `tt-project/t1783/`: `drive1783.py` (token voice field `-va` man, `-vb` woman;
+  `A1783_TASK`; card label `ec`), `job1783.sh` (procs file, several processes under one 570 s body, exit 7 = send
+  again), `chain1783.sh <box> <label> <procs>` (occupancy, lock, resend, results to
+  `/home/smarton/fasth3/data/split-voice/out/<label>/`, box-hours), `stage1783.sh`, `job1.procs` (sv1: B, A, C,
+  woman's voice on seed 42 last), `job2.procs` (sv2, card: D0, D1, D2, D3), `go1783.sh` (stage, sv1, sv2).
+- Launched 13:59 PST: `ttp detach go1783 ... -- tt-project/t1783/go1783.sh`; log and rc in
+  `/home/smarton/fasth3/tt-metal/tt-project/state/runs/7052/go1783.{log,rc}`. The lock of yyz2-d30u08 was held by
+  FastH3 task 1786 since 13:54 PST with 3 waiting: note the minutes lost in the rows.
+- Ledger entry #10016 on yyz2-d30u08 (tree-264031bf5552, in/t1783, t1783/, bin/job1783.sh; 3 days): settle at the end.
+- Notes sent: the queue note, the card file read. Obligation o850 progress at 13:59 PST (next by 15:59 PST).
+- Card file read: nothing in the recipe is gated on file or model name (pipeline_minimax_h3.py:3122-3123,
+  4581-4590, 1316); LCM and refine refuse only files with PDD heads or step endpoints (5034, 3335): job 2 shows it.
+  Task 1763 (`tt-project/t1760/NOTES.md:340-354`, `t1760/tmp/rows-lcm.txt`): LCM one pass on the card file, 8
+  forwards: man 0.776/0.773/0.755 at 17.90 s, no other-gender voice, 11 picture lines missed: voice jobs stayed at
+  6 forwards Euler, 13.3 s a clip (`t1756/NOTES.md:138`). No record of v1t with a voice at 4 forwards.
+  Serving and the card file: not on record whether a voice job on it costs serving a file swap (tasks 1773/1775
+  say only that it goes to the f201 A/B after its intake step).
+- Not verified before the job: ref2va weight leaves of v1t and the card under this tree (if a job reports a
+  missing leaf: `chain1783.sh yyz2-d30u08 <label> <procs> build`); the small stage traced on ref2va never ran on
+  a device; cold kernels may cost a second send (exit 7, the chain sends again by itself, up to 4 sends).
+- Sized line for free reference pictures (update of 13:26 PST, not built): the small form needs each free picture
+  prepared and encoded at the low size too (about 15 code lines in `_call_ref2va` beside the anchored ones, about
+  60 test lines); risk: the identity is fixed in the small forwards from a 2/3-size picture, so picture likeness
+  must be measured; a reference video needs a second, low-size encode of the whole clip (seconds per job); one
+  job to test it: about 6 box-minutes.
+
 ## Next steps (in order)
-1. Rule file `/home/smarton/fasth3/data/split-voice/RULE-1783.txt` before any clip is opened, never rewritten.
-2. Drivers in the worktree under `tt-project/t1783/` (own commits): job 1 = arm B (2 + 2 plain, t2va pipeline),
-   arm A (2 + 2 with the man's voice) and arm C (one pass, 4 forwards Euler, voice), each a warm-up clip on seed 44
-   then seeds 44, 42, 43, hedgehog ex4 first + last, 10 s, 1344x768; if room the woman's voice on seed 42 in arm A.
-   Job 2 = card file: D0, D1, D2 (D3 with room). Each job at most 600 s (body 570 s).
-3. Stage my head's tree on the box (ledger entry with `ttp machines change add`), `ttp occupancy yyz2-d30u08
-   --step test`, launch detached under `ttp lock yyz2-d30u08`, note the job, `fasth3-box-hours add` after.
-4. Clips back to `/home/smarton/fasth3/data/split-voice/`, pairs to `/home/smarton/fasth3/private/split-voice/`,
+1. Read `go1783.log` (tail) and the records under `/home/smarton/fasth3/data/split-voice/out/sv1` and `sv2`:
+   seconds per clip and stage split per arm, noise hashes equal per seed over A, B, C, which tokens were refused.
+   If sv2's D1-D3 are refused: the reason with file:line is the answer of cell card-split-2p2.
+2. Measures (build `tt-project/t1783/fin1783.sh` from `t1777/fin1777.sh` + `measure1777.sh`, B as base): likeness
+   on yyz2-c31u02 (`t1760/spk1760.sh` way), LUFS, peak, noise floor, clipping, spectrogram look, picture lines,
+   VBench by `fasth3-score --device --list`, pairs B left A right in `/home/smarton/fasth3/private/split-voice/`.
+3. Clips back to `/home/smarton/fasth3/data/split-voice/`, pairs to `/home/smarton/fasth3/private/split-voice/`,
    likeness, sound quality, picture lines, VBench (`fasth3-score --device`), notes `ROWS split + voice:`,
    `PATHS split + voice:`, `ROWS split + voice card:`, `FASTEST voice-holding:`.
 5. Landing when the lines hold: `-land` branch from origin/ltx-rt with code + tests only (230 added lines),
