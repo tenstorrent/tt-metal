@@ -305,3 +305,47 @@ before/after pair has not run.
   h3_bg_stability.py --pair 39 s; both gave valid JSON. So measure1717b.sh needs about 8 min a seed (two clips): detached.
 - 17:11 PST: correction sent (coordinator note; sulphur note 461b7de6726c3e9f): the 1024 step's bar is 0.3 s, not 0.1 s.
 - 17:13 PST: result.json of run 6724 written (waiting on probe1717b.sh, standard wake).
+
+## Run 6735, 17:35-17:56 PST 12-12 (state after the 3rd compaction)
+
+Order of the 17:32 PST update: (1) padded-length job on blx04, (2) report by 18:20 PST, (3) cut 3.
+
+### Padded-length job (order o675 part B)
+- Chain `pad1717` (ttp detach, run folder 6735), step `pb1.1`, spec `tt-project/t1717/jobb.spec`, driver
+  `tt-project/t1717/chain1717p.sh`. Started 17:40 PST. Still refused at 17:55 PST (try 14): blx04 takes one FastH3
+  job at a time and tasks 1709, 1716, 1712, 1713, 1707 share the line; another owner's job waited too.
+- Done marker: `/home/smarton/fasth3/data/t1717/chain-pb1.done`; rows land in
+  `/home/smarton/fasth3/data/t1717/out/lastpad/rows.md` and `rows-pb1.md`.
+- After the job: `measure1717b.sh` (clips of `out/lastpad/pad/clips`) through `ttp detach meas1717 --step none`,
+  the verdict by `RULE-padding.txt` and `RULE-padding-arms.txt`, a `ttp note "ROWS ..."`, the note to sulphur.
+- Estimate if it has not run by 18:20 PST: 0.03 s per 1000 padded rows a forward, so the 1024 step saves at most
+  0.12 / 0.18 / 0.25 s a clip at 4 / 6 / 8 forwards: under the 0.3 s bar, "no gain" expected.
+
+### Cut 3: the cause and the change
+- Cause, read in code: a request at a rung that is not warm in the pipeline state runs untraced and compiles, and
+  `_denoise` then calls `_release_denoise_traces()`, which drops the denoise traces of EVERY rung, so each other
+  rung pays a capture on its next request. On the tree ladder every rung is warmed at load. A served worker sets
+  its own ladder (a rung every 2048 rows) after the load and drops `_buckets` on a model switch, so its rungs
+  (79872 for first+last plus audio reference, 81920 for four pictures) are cold at first use.
+- Job 593 showed a new reference length on a warm rung costs no extra first step (3.01/3.03 s); the +2.8 s there
+  is the audio encoder reload (task 1709's cut 1).
+- Change: branch `ttp/t1717-cut3-warm-rungs` in `/home/smarton/fasth3/data/t1717/land`, head 230923b6c76e on
+  origin/ltx-rt 2e1ce1686eb7, +15 -4 in pipeline_minimax_h3.py, +32 in test_flash_minimax_h3.py.
+  `warmup(rungs=(...), rung_requests={rung: request})` binds the named rungs, captures their traces, runs nothing
+  else. The host names every rung it serves in one call (a cold rung's bind drops the others' traces; the capture
+  pass then restores the named ones).
+- CPU test, passed with the existing warm-up test:
+  `models/tt_dit/tests/models/minimax_h3/test_flash_minimax_h3.py::test_warmup_of_named_rungs_binds_them_all_then_captures_them_and_runs_nothing_else`
+  (env: build `/home/smarton/fasth3/data/builds/a29b7b89691c`, see run 6724's section).
+- Commit made with `SKIP=check-models-do-not-import-tests` (fails on diffvae_bench.py:756, not ours).
+- The older land branch `ttp/t1717-audio-ref-cut-3-land` (a4e6f5094eea, the 80896 rung) stays unpushed.
+
+### Next steps, in order
+1. 18:20 PST: `ttp notify` with what exists on the padded-length job (rows if run, else why not and the estimate).
+2. Device pair for cut 3: copy the tree to `/home/smarton/fasth3/data/t1717/tree-230923b6c76e`; a ref-mode driver
+   variant with the served ladder (`_serve_ladder` of drive1717b.py) and, in the after arm, a timed
+   `pipeline.warmup(rungs=(79872,), rung_requests={79872: <a5 request>})` after the ladder is set; plan with no
+   warm clip first (a5-s42, a8-s42, a5-s42, a65-s42); spec `before:2e1ce1686eb7 after:230923b6c76e`; its chain
+   step behind the padded-length job.
+3. Then `ttp checks --target origin/ltx-rt`, the ponytail lane on the exact head, `ttp push`, the landed note, the
+   note to sulphur (the call to make after it sets its ladder and after each switch), `bin/fasth3-gap-row`.
