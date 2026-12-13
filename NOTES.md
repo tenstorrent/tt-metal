@@ -1,5 +1,40 @@
 # Task 1709 notes
 
+## STATE 23:40 PST 12-12 (hand-off of run 6820): everything after the switch tests runs model-free
+
+`Q=/home/smarton/fasth3/data/t1709`, `D=$Q/job`, `R0=tt-project/state/runs/6784`, `R=tt-project/state/runs/6820`.
+
+- Updates of 22:48, 23:05 and 23:22 PST acked. Switch tests stay on blx04: task switch passed (job 710, 426.5 s);
+  the weights switch is job 714, first in blx04's queue at 23:29 PST. yyz2-d35u02 only if a switch job is still owed
+  after 00:30 PST with no turn (23:05 PST update: untimed warm-up first, `ttp lock yyz2-d35u02`, body 570 s at most).
+- Chain: `chain1709q` (run 6784) ends -> `land1709w` runs `$D/land1709.sh` (pushes a23a4f6660ac with
+  `ttp push --detach` only when every gate passed and origin/ltx-rt is still a03c58046a92) and writes
+  `$Q/land1709.result` -> `post1709b` (this run, `$D/post1709.sh`, log and rc in `$R`) does the rest once each:
+  1. finds the landed commit on origin/ltx-rt (by sha, else by subject), `ttp note "landed: ..."` (`$Q/post1709.noted`);
+  2. tip job on blx04 through its broker: `$D/job-b-tip.spec` with `$D/blx04-submit-tip.sh` under `chain_job`
+     (state `$Q/chain-tip.state`, log `$Q/chain-tip.log`), `runtip1709.sh 570 <sha> <build 7521c0d87053> default`
+     (4th argument `default`: the box's default kernel cache, as task 1717's tip job 678 did); sent again while exit 7;
+     rows by `$D/tiprows1709.py` to `/home/smarton/fasth3/data/tipjobs/<sha>.md` (last line `VERDICT_TIP PASS|FAIL`);
+  3. only on PASS: `$D/serve1709.py` moves line 1 of `/home/smarton/fasth3/private/serve/LTX-RT-SERVE.txt` (only from
+     the commit's parent; backup `.bak-<mmdd><letter>`), then the answer to the serving project
+     (`ttp note --reply 8cad54f528db130b`, marker `$Q/post1709.replied`);
+  4. one line in `$Q/post1709.result`: `landed <sha>; tip job <id> PASS, rows ...; <serve line>; answer to sulphur ...`,
+     or `no landing: <why>`, or `landed <sha>; tip job <id> exit <e>: NOT passed, the serve line stays; ...`.
+- Wake probe: `$D/probe1709b.sh` (0 when post1709b ended, or past 00:35 PST with chain1709q still running).
+- The wake:
+  - `landed ...; tip job ... PASS`: check `$Q/post1709.result`, the tipjobs rows file, line 1 of the serve file and
+    `$Q/post1709.replied`; switch the worktree to the task branch if it is still on the land branch; then
+    `ttp obligation receipt o671 "<commit, rows>"` and `o674`, the chat `message`, `no_push` naming the landed commit,
+    status done. A step the job did not finish (serve line not moved, answer not sent) is done by hand from the
+    script's own lines.
+  - `no landing: ...`: standard tier. Read `$Q/land1709.out`, `$Q/land1709.result`, `$Q/switch-1709.md`; quote the
+    failed job's last 20 log lines and its first error line. ltx-rt moved: rebase a23a4f6660ac on the tip, CPU tests,
+    a fresh review on that exact head, then `ttp push` from the land branch, and relaunch `$D/post1709.sh`.
+  - tip job not passed: the serve line stays; hand the rows back (`$Q/out/tip-<sha12>/tip/tip.json`, `run.log`).
+- No `fasth3-gap-row` for this task: row `ref2va-setup` holds task 966's entry (0.508 s, 2ce21e3fcac8) and a
+  re-record would overwrite it; say so in the hand-off.
+- Follow-up to name: the kept encoder on the quad (traced denoise, T-sharded audio encoder) stays off.
+
 ## STATE 21:58 PST 12-12 (hand-off of run 6801): nothing moved to yyz2-c21u08; the section below still holds
 
 - The 21:47 PST update (switch tests to yyz2-c21u08, the memory row to whichever box gives a turn first) was read
