@@ -454,3 +454,29 @@ the reply on thread 2b9d3a9ed93d77b2, `SENT card level proof:`, the README secti
   fixed level -21.5 holds as run). The card file stays off for users.
 - Machine change 9915 (folder t1756 on yyz2-d30u08, ends 12-16 03:57 PST) stays open: the follow-up job would use the
   inputs and clips there. Box hours of job f were written by send1760.sh.
+
+## Rule line for card level 2 (task 1773), written 09:17 PST 12-13, before any clip of it
+
+- Order: message id 5339 (09:01 PST 12-13, the owner's word via the owner's agent), point 1, verbatim: "Loudness
+  (#5335): agreed, judge against one fixed level, not the twin. Voice clip to -17.2 LUFS with the -6 dBFS peak
+  limit, at intake. Lines for the man and woman job: clip loudness between -19 and -15 LUFS, clip peak at or under
+  -1 dBFS, fitting voice at 0.68 or more (woman seed 44 no lower than its 0.65 before levelling). If they hold, give
+  the serving project the target as a setting and it builds the intake step; the card file goes to its f201 A/B
+  after that. No loudness step at export."
+- The three lines, each read per clip on the card file's clips (6 forwards, seeds 42-44, same noise as the rows of
+  task 1756 and task 1763):
+  (L) each clip's integrated loudness between -19 and -15 LUFS (both ends inside);
+  (P) each clip's sample peak at or under -1.0 dBFS;
+  (S) fitting-voice similarity 0.68 or more on each clip (voice A for the man, voice B for the woman), with woman
+      seed 44 no lower than 0.65.
+- 'Holds' means all three lines on each of the 6 man and woman clips. One clip outside one line: 'does not hold',
+  with the line and the clips that miss, and no target named as proven. The pier's 3 clips with voice A at the same
+  setting are rows beside, not part of the verdict.
+- The setting as run: each reference (voice A, voice B) gets a flat gain and then the peak limiter at -6 dBFS (the
+  limiter of task 1763: 5 ms look-ahead, 50 ms release); the gain is the one at which the limited file reads
+  -17.2 LUFS (within 0.05 LU), so the file the model gets reads -17.2 LUFS with its sample peak at or under
+  -6 dBFS. A flat gain after the limit is not used: it would lift voice A's peak to about -0.8 dBFS and undo the
+  limit. The gain, the limited file's loudness and peak, and its sha go in the stage log.
+- Measures as in task 1763: integrated loudness (BS.1770, torchaudio) and sample peak on the saved 32 kHz waveform
+  of each clip, speaker similarity as in task 1756's rows. No seconds are measured or reported.
+- This block is not rewritten after clips. One job of at most 600 s (body 570 s) on yyz2-d30u08 under its lock.
