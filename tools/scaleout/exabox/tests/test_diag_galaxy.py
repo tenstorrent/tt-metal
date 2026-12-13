@@ -415,7 +415,7 @@ class TestAer(unittest.TestCase):
                 lines = verdict_lines({"phases": {"pcie_aer": asdict(p)}})
                 fault = next(x for x in lines if x.startswith("Fault 1:"))
                 self.assertIn(f"{self.BDF} (UBB3/U7)", fault)
-                self.assertIn("  Repair: reseat UBB3's host PCIe cable", lines[lines.index(fault) + 1])
+                self.assertIn("  Repair: reseat the CC connection to UBB3", lines[lines.index(fault) + 1])
 
     def test_over_the_rate_in_two_windows_fails_whatever_the_errors(self):
         self.assertEqual(self._run((10, 4), (10, 0), (10, 3), rxerr=False).status, FAIL)

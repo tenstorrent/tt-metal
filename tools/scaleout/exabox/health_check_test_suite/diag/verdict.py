@@ -136,7 +136,10 @@ GDDR = _tests(GDDR_ACT_C3, GDDR_ACT_ALL, GDDR_FAST, GDDR_FULL) + (
 )
 
 _REGLOW = "tt-smi -glx_reset and recount"
-_PCIE = "reseat that tray's host PCIe cable; swap it with a neighbour tray's to see if the fault follows"
+_PCIE = (
+    "reseat the CC connection to that tray and re-test at Gen5; if the errors stay on that chip, replace the PDB "
+    "(it carries the chip's retimer); if they follow the tray, replace that tray's board"
+)
 _BOARD = "re-run; if it repeats on the same chip, replace that tray's board"
 _VMIN = f"raise that chip's vdd_min to {VMIN_RAISED_MV} mV and retest"
 
@@ -216,15 +219,14 @@ ROWS: dict[str, Row] = {
         "chip missing: PCIe link never trains",
         LOST,
         "PCIE/LINK",
-        f"{_REGLOW}; if still missing, swap that tray's host PCIe cable with a neighbour tray's",
+        f"{_REGLOW}; if still missing, {_PCIE}",
         why="the PCIe link to the host never trained: slot, cable or board, not a load fault",
     ),
     "F09": Row(
         "PCIe correctable errors",
         (PCIE_AER_DIFF, END_AER),
         "PCIE/LINK",
-        "reseat that tray's host PCIe cable; swap it with a neighbour tray's: if the errors follow the tray, "
-        "replace that tray's board",
+        _PCIE,
         why="the link collected correctable errors at a high rate: the PCIe path, not the chip",
     ),
     "F10": Row(
@@ -238,7 +240,7 @@ ROWS: dict[str, Row] = {
         "PCIe bandwidth low",
         _tests(PCIE_READ, PCIE_WRITE),
         "PCIE/LINK",
-        "check the link width and speed, then swap that tray's host PCIe cable with a neighbour tray's",
+        f"check the link width and speed, then {_PCIE}",
         why="the PCIe link carries less than it should: wrong width, speed or a noisy path",
     ),
     "F12": Row(

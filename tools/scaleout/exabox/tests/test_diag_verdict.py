@@ -76,10 +76,10 @@ CASES = {
     "F05": (check("pcie_enum_count", parts=TRAY2), "reseat UBB2, then replace it"),
     "F06": (check("reset_1_glx_reset", parts=[CHIP]), "lost on reset again, replace UBB2's board"),
     "F07": (check("pcie_enum_count", cause="POWER-DOWNSTREAM", parts=[CHIP]), "power-good is low"),
-    "F08": (check("pcie_enum_count", parts=[CHIP]), "swap UBB2's host PCIe cable"),
-    "F09": (check("pcie_aer_diff", WARN, parts=[CHIP]), "if the errors follow the tray"),
-    "F10": (check("pcie_gen", WARN, "Gen4", parts=[CHIP]), "to see if the fault follows"),
-    "F11": (check("pcie_read", parts=[CHIP]), "swap UBB2's host PCIe cable"),
+    "F08": (check("pcie_enum_count", parts=[CHIP]), "reseat the CC connection to UBB2"),
+    "F09": (check("pcie_aer_diff", WARN, parts=[CHIP]), "if they follow the tray, replace UBB2's board"),
+    "F10": (check("pcie_gen", WARN, "Gen4", parts=[CHIP]), "replace the PDB (it carries the chip's retimer)"),
+    "F11": (check("pcie_read", parts=[CHIP]), "reseat the CC connection to UBB2"),
     "F12": (check("busbar_link_fault"), "check the in-box Ethernet links"),
     "F13": (check("eth_status_links_down", details=f"{CHIP} ch4, TRACE port 2 down"), "a trace port stays"),
     "F14": (check("eth_status_links_down", details=f"{CHIP} ch8, QSFP-DD port 5 down"), "QSFP-DD cable on those"),
@@ -120,7 +120,7 @@ CASES = {
     "F33": (check("sel_thermal_trip", WARN, "1 SEL temperature trip(s)"), "fans and airflow of the part the SEL names"),
     "F35": (
         check("post_reset_state_stable", WARN, parts=[CHIP], cause="PCIE/LINK", data={"recovered": True}),
-        "again does not answer before a reset, reseat UBB2's host PCIe cable",
+        "again does not answer before a reset, reseat the CC connection to UBB2",
     ),
 }
 
@@ -327,7 +327,7 @@ class TestVerdict(unittest.TestCase):
     def test_chips_on_several_trays_keep_that_tray(self):
         two = check("pcie_gen", WARN, "Gen4", ip="pcie", parts=[CHIP, "0000:c3:00.0 (UBB3/U3)"])
         self.assertIn(
-            "reseat that tray's host PCIe cable",
+            "reseat the CC connection to that tray",
             next(l for l in verdict_lines(report(phase("snapshot", two))) if l.startswith("  Note")),
         )
 
@@ -375,7 +375,7 @@ class TestVerdict(unittest.TestCase):
         )  # a PASS is left as written
         lines = verdict_lines(report(phase("triage", bridge)))
         self.assertTrue(lines[0].endswith(" | 0000:44:00.0 (UBB2/U4) | stage triage"), lines[0])
-        self.assertIn("reseat UBB2's host PCIe cable;", lines[1])
+        self.assertIn("reseat the CC connection to UBB2 and", lines[1])
 
     def test_triage_names_the_chip_behind_a_root_port_it_reports(self):
         with tempfile.TemporaryDirectory() as tmp:
