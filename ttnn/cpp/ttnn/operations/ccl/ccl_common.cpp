@@ -200,22 +200,26 @@ tt::tt_fabric::Topology get_axis_topology(
     tt::tt_fabric::FabricConfig fabric_config,
     uint32_t axis) {
     // Whether the fabric wraps this axis into a ring/torus.
-    const bool fabric_is_2d = ::tt::tt_fabric::is_2d_fabric_config(fabric_config);
     bool axis_can_wrap;
-    if (fabric_is_2d) {
-        if (axis == 1) {
-            axis_can_wrap = fabric_config == tt::tt_fabric::FabricConfig::FABRIC_2D_TORUS_X ||
-                            fabric_config == tt::tt_fabric::FabricConfig::FABRIC_2D_TORUS_XY;
-        } else {
-            axis_can_wrap = fabric_config == tt::tt_fabric::FabricConfig::FABRIC_2D_TORUS_Y ||
-                            fabric_config == tt::tt_fabric::FabricConfig::FABRIC_2D_TORUS_XY;
-        }
+    if (::tt::tt_fabric::is_2d_fabric_config(fabric_config)) {
+        // The torus flags name fabric directions (TORUS_X east/west, TORUS_Y north/south). A view axis can run
+        // either way (a rotated Galaxy view swaps them), so take its direction from its first hop.
+        const auto& mesh_view = mesh_device.get_view();
+        const auto nodes =
+            axis == 0 ? mesh_view.get_fabric_node_ids_on_column(0) : mesh_view.get_fabric_node_ids_on_row(0);
+        const auto directions = nodes.size() < 2
+                                    ? std::vector<tt::tt_fabric::eth_chan_directions>{}
+                                    : tt::tt_fabric::get_neighbor_eth_directions(mesh_device, nodes[0], nodes[1]);
+        const bool east_west = !directions.empty() && (directions.front() == tt::tt_fabric::eth_chan_directions::EAST ||
+                                                       directions.front() == tt::tt_fabric::eth_chan_directions::WEST);
+        const auto axis_torus =
+            east_west ? tt::tt_fabric::FabricConfig::FABRIC_2D_TORUS_X : tt::tt_fabric::FabricConfig::FABRIC_2D_TORUS_Y;
+        axis_can_wrap = !directions.empty() && (fabric_config == axis_torus ||
+                                                fabric_config == tt::tt_fabric::FabricConfig::FABRIC_2D_TORUS_XY);
     } else {
         axis_can_wrap = fabric_config == tt::tt_fabric::FabricConfig::FABRIC_1D_RING;
     }
 
-    // The torus flags name a fabric axis. A view axis can be a permutation of it, so the flag alone
-    // says nothing about this axis: only a wired closing link makes it a ring.
     const bool axis_is_ring = axis_can_wrap && is_axis_wrap_wired(mesh_device, axis);
     return axis_is_ring ? tt::tt_fabric::Topology::Ring : tt::tt_fabric::Topology::Linear;
 }

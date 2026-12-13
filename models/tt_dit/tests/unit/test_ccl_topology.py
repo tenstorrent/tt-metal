@@ -122,13 +122,12 @@ def test_get_topology_matches_the_ops(
         assert_quality(expected[..., 32 * k : 32 * (k + 1)], ttnn.to_torch(chip).float(), pcc=0.999, ccc=0.999)
 
 
-# TODO: TORUS_X / TORUS_Y should give Ring on the axis they wrap. On a BH Galaxy ttnn sees no wrap link under a 2-D
-# torus and answers Linear on both axes (job 274410); open question for the ttnn CCL owners.
+# The (4, 8) view of an (8, 4) Galaxy is rotated: TORUS_X (east/west) wraps view axis 0, TORUS_Y view axis 1.
 _FABRICS = [
     (ttnn.FabricConfig.FABRIC_1D, [Linear, Linear]),
     (ttnn.FabricConfig.FABRIC_2D, [Linear, Linear]),
-    (ttnn.FabricConfig.FABRIC_2D_TORUS_X, [Linear, Linear]),
-    (ttnn.FabricConfig.FABRIC_2D_TORUS_Y, [Linear, Linear]),
+    (ttnn.FabricConfig.FABRIC_2D_TORUS_X, [Ring, Linear]),
+    (ttnn.FabricConfig.FABRIC_2D_TORUS_Y, [Linear, Ring]),
 ]
 
 
