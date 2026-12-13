@@ -20,6 +20,7 @@ from helpers.matmul_sweep import (
     ODD_REUSE_RT_CT,
     generate_matmul_dimension_combinations,
     generate_tile_dims,
+    matmul_tile_dims,
 )
 from helpers.param_config import input_output_formats, max_dest_tiles, parametrize
 from helpers.perf.blaze import execute_llk
@@ -63,37 +64,26 @@ MATMUL_FORMATS = input_output_formats(
 )
 
 # Odd t_dim on the 16-tile dest (DestSync.Full); the SyncHalf sweeps above cannot reach it.
-ODD_REUSE_DIMS = [
-    ([rt_dim * TILE_DIM, kt_dim * TILE_DIM], [kt_dim * TILE_DIM, ct_dim * TILE_DIM])
-    for rt_dim, ct_dim in ODD_REUSE_RT_CT
-    for kt_dim in ODD_REUSE_KT_DIMS
-]
+ODD_REUSE_DIMS = matmul_tile_dims(ODD_REUSE_RT_CT, ODD_REUSE_KT_DIMS)
 ODD_REUSE_FORMATS = input_output_formats([DataFormat.Float16_b])
+TIGHT_FIDELITY_FORMATS = input_output_formats([DataFormat.Float16_b])
 
 # SDPA no-mop matmul subblocks (QK^T and PV in streaming SDPA, ct=1 in sparse SDPA): rt and ct up to
 # the 8-tile SyncHalf dest, kt = DHt for a 256-wide head (the main sweep stops at kt=4).
-SDPA_RT_CT = ((1, 1), (1, 4), (1, 8), (2, 1), (2, 4))
-SDPA_KT_DIMS = (8,)
-SDPA_DIMS = [
-    ([rt_dim * TILE_DIM, kt_dim * TILE_DIM], [kt_dim * TILE_DIM, ct_dim * TILE_DIM])
-    for rt_dim, ct_dim in SDPA_RT_CT
-    for kt_dim in SDPA_KT_DIMS
-]
+SDPA_DIMS = matmul_tile_dims(((1, 1), (1, 4), (1, 8), (2, 1), (2, 4)), (8,))
 # SDPA feeds bf16 or bfp8 Q/K/V and keeps bf16 scores.
 SDPA_FORMATS = [
     InputOutputFormat(DataFormat.Float16_b, DataFormat.Float16_b),
     InputOutputFormat(DataFormat.Bfp8_b, DataFormat.Float16_b),
 ]
-# The SDPA_MATMUL_FIDELITY values SDPA runs with.
 SDPA_FIDELITIES = [MathFidelity.LoFi, MathFidelity.HiFi2]
-TIGHT_FIDELITY_FORMATS = input_output_formats([DataFormat.Float16_b])
 # transpose=Yes unpacks each in1 tile transposed (SDPA Q@K^T). The full sweep keeps No;
 # the SDPA and throttle slices cross both.
 TRANSPOSE_MODES = [Transpose.No, Transpose.Yes]
 
 
 def _transpose_in1_tiles(src_B, input_B_dimensions):
-    """Transpose every 32x32 tile of row-major in1 in place, the operand the device multiplies."""
+    """Transpose each 32x32 tile of row-major in1, the operand the device multiplies."""
     rows, cols = input_B_dimensions
     tiles = src_B.reshape(rows // TILE_DIM, TILE_DIM, cols // TILE_DIM, TILE_DIM)
     return tiles.permute(0, 3, 2, 1).reshape(src_B.shape)

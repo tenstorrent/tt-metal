@@ -144,7 +144,7 @@ void run_kernel(RUNTIME_PARAMETERS params)
     }
     {
         // Math half of mm_no_mop_reinit_short (llk_math_matmul_reinit_no_mop): restore addrmods and counters
-        // without re-recording the replay/MOP. The TILE_LOOP below runs on the reinitialized state.
+        // without re-recording the replay/MOP.
         START_PERF_MEASURE("REINIT")
         _llk_math_matmul_reinit_no_mop_wrapper_<MATH_FIDELITY, THROTTLE_LEVEL>(UNPACK_TRANSPOSE_FACES, CT_DIM, RT_DIM);
         PROFILER_SYNC();
