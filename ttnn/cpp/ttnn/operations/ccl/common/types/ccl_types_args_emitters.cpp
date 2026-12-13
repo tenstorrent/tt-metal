@@ -145,8 +145,8 @@ void ShardedAddrGenArgBuilder::log_sharded_tensor_kernel_args(const Tensor& t, c
         shard_grid_from_shard_spec(t.shard_spec().value());
     [[maybe_unused]] bool shard_grid_transposed = shard_grid_is_transposed(t);
 
-    TT_ASSERT(pages_per_shard_y > 0);
-    TT_ASSERT(pages_per_shard_x > 0);
+    TT_FATAL(pages_per_shard_y > 0, "pages_per_shard_y should be positive but is zero");
+    TT_FATAL(pages_per_shard_x > 0, "pages_per_shard_x should be positive but is zero");
     log_trace(tt::LogOp, "\t{}_shard_grid_height: {}", prefix, shard_grid_end.y - shard_grid_start.y + 1);
     log_trace(tt::LogOp, "\t{}_shard_grid_width: {}", prefix, shard_grid_end.x - shard_grid_start.x + 1);
     log_trace(tt::LogOp, "\t{}_shard_grid_start_y: {}", prefix, shard_grid_start.y);

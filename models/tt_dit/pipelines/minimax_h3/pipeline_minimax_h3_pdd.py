@@ -8,6 +8,8 @@ The export holds only ``transformer_ref/`` and its sampling contract (``fastvide
 encoder, processor and both VAEs come from the base ``weights_dir``, which must be the base revision the export was
 distilled against or one whose shared partitions are byte-identical to it.
 
+``vsa_config`` defaults to the export's trained sparsity; ``MINIMAX_H3_VSA_SPARSITY`` overrides it, and 0 runs dense.
+
 The widened output heads never reach the device: each forward's block is fused on host once per process and the
 transformer runs step ``i`` with step ``i``'s pair of normal-width projections (see ``pdd_minimax_h3``).
 """
@@ -24,12 +26,11 @@ from safetensors import safe_open
 
 from ...layers.linear import Linear
 from ...models.transformers.minimax_h3.transformer_minimax_h3 import MiniMaxH3Transformer3DModel
-from ...models.transformers.minimax_h3.vsa_prepass import MiniMaxH3VSAConfig
 from .pdd_minimax_h3 import PDD_HEADS, MiniMaxH3PDDContract
 from .pipeline_minimax_h3 import MiniMaxH3Pipeline
 from .scheduler import MiniMaxH3Scheduler
 from .vsa_geometry import VSA_TILE_TOKENS
-from .weights_minimax_h3 import WeightsNotFoundError
+from .weights_minimax_h3 import WeightsNotFoundError, resolve_vsa_config
 
 _GATE_SUFFIX = ".attn.to_gate_compress.weight"
 _INDEX_FILE = "diffusion_pytorch_model.safetensors.index.json"
@@ -57,6 +58,8 @@ class MiniMaxH3PDDPipeline(MiniMaxH3Pipeline):
             if kwargs.get(name) not in (None, value):
                 raise ValueError(f"{name} {kwargs[name]} conflicts with the export's {value}")
             kwargs[name] = value
+        if kwargs.get("vsa_config") is None:
+            kwargs["vsa_config"] = resolve_vsa_config(self.pdd.vsa_sparsity)
         self._pdd_transformer_dir = self.pdd_export_dir / self.pdd.transformer_component
         self._pdd_digest = _export_digest(self._pdd_transformer_dir)
         logger.info(f"PDD export {self.pdd_export_dir} -> weight-cache digest {self._pdd_digest[:12]}")
@@ -81,11 +84,6 @@ class MiniMaxH3PDDPipeline(MiniMaxH3Pipeline):
     @classmethod
     def _base_partitions(cls, task: str) -> tuple[str, ...]:
         return ("text_encoder", "vae", "audio_vae")
-
-    @staticmethod
-    def export_vsa_config(export_dir: str | Path) -> MiniMaxH3VSAConfig:
-        """The export's trained sparsity."""
-        return MiniMaxH3VSAConfig(sparsity=MiniMaxH3PDDContract.from_export(export_dir).vsa_sparsity)
 
     def __call__(self, prompt: str, *, num_inference_steps: int | None = None, **kwargs):
         """`num_inference_steps` counts sigma grid points and defaults to the export's forwards + 1."""

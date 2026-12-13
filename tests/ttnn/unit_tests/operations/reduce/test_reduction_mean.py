@@ -296,6 +296,9 @@ def test_mean_multi_dim_2_31_elements(device):
         ((3, 7, 100, 100), [1], ttnn.bfloat16, True, 3.0),
         ((8, 16, 64, 64), [0, 3], ttnn.float32, True, 3.0),
         ((8, 16, 64, 64), [1, 2, 3], ttnn.bfloat16, False, 1.0),
+        ((7, 9, 64, 64), [0, 1], ttnn.bfloat8_b, True, 3.0),
+        ((2, 3, 41, 64), [0, 2, 3], ttnn.bfloat8_b, True, 1.0),
+        ((2, 3, 64, 64), [1, 2, 3], ttnn.bfloat8_b, False, 1.0),
     ],
 )
 def test_mean_nc(device, shape, dim, dtype, keepdim, scalar):
@@ -313,6 +316,51 @@ def test_mean_nc(device, shape, dim, dtype, keepdim, scalar):
         assert_with_ulp(expected_result=torch_output, actual_result=output_tensor, ulp_threshold=8)
     else:
         assert_allclose(torch_output, output_tensor.float(), rtol=1e-2, atol=0)
+
+
+def bf8b_wide_intermediates_input(kind, shape, dim):
+    # Alternating reduced N/C slices hold `big` or `small`. With S such slices, the partial sum after the N/C stage is:
+    # "lanes": rows [+-512S, -+512S, S/2, ...], whose S/2 lanes a shared BFLOAT8_B exponent flushes before H/W.
+    # "rows": rows [+-512S, S/2, ...], whose W sums +-512S + 15.5S a BFLOAT8_B W step rounds before H cancels them.
+    # "slices": per-slice H*W sums H*W + 1 and -H*W, whose +1 a BFLOAT8_B H/W step rounds away before N/C.
+    rank, (h, w) = len(shape), shape[-2:]
+    nc_dims = [d for d in range(rank - 2) if dim is None or d in dim]
+    odd = sum(torch.arange(shape[d]).reshape([-1 if i == d else 1 for i in range(rank)]) for d in nc_dims) % 2
+    row_sign = 1 - 2 * (torch.arange(h) % 2).reshape(h, 1)
+    big, small = torch.zeros(h, w), torch.ones(h, w)
+    if kind == "lanes":
+        big[:, :1], big[:, 1:2], small[:, :2] = 1024 * row_sign, -1024 * row_sign, 0
+    elif kind == "rows":
+        big[:, :1], small[:, :1] = 1024 * row_sign, 0
+    else:
+        big, small = torch.ones(h, w), -small
+        big[0, 0] = 2
+    return torch.where(odd.bool(), small, big).expand(shape).contiguous()
+
+
+# Input and exact mean are both representable in BFLOAT8_B, so only a narrow partial result between stages can differ.
+@pytest.mark.parametrize(
+    "kind, shape, dim",
+    [
+        ("lanes", (2, 4, 64, 64), [1, 2]),
+        ("lanes", (2, 4, 64, 64), [0, 1, 3]),
+        ("lanes", (8, 64, 64), [0, 1]),
+        ("rows", (2, 4, 64, 64), None),
+        ("slices", (2, 1, 64, 64), None),
+        ("slices", (1, 4, 128, 64), [1, 2, 3]),
+    ],
+)
+def test_mean_bf8b_wide_intermediates(device, kind, shape, dim):
+    torch_input = bf8b_wide_intermediates_input(kind, shape, dim)
+    input_tensor = ttnn.from_torch(torch_input, dtype=ttnn.bfloat8_b, layout=ttnn.TILE_LAYOUT, device=device)
+    assert torch.equal(ttnn.to_torch(input_tensor).float(), torch_input)
+    reduce_dims = dim if dim is not None else list(range(len(shape)))
+    torch_output = torch.mean(torch_input.double(), dim=reduce_dims, keepdim=True)
+
+    output = ttnn.mean(input_tensor, dim=dim, keepdim=True)
+
+    assert output.dtype == ttnn.bfloat8_b
+    assert torch.equal(ttnn.to_torch(output).double(), torch_output)
 
 
 @pytest.mark.parametrize(

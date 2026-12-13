@@ -469,3 +469,29 @@ def test_no_bcast_op_outside_the_slices_is_refused(device, expect_error):
     b = ttnn.from_torch(torch.randn(32, 32), dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=device)
     with expect_error(RuntimeError, "is not supported for"):
         ttnn.experimental.quasar.add(a, b)
+
+
+@pytest.mark.skipif(is_quasar(), reason="Quasar has no UInt32 data format")
+@pytest.mark.parametrize(
+    "op_type, scalar", [(ttnn.UnaryOpType.MUL_UNARY_SFPU, 2.5), (ttnn.UnaryOpType.ADD_UNARY_SFPU, 3.0)]
+)
+def test_no_bcast_post_activations_after_typecast_use_cast_dtype(device, op_type, scalar):
+    # Between TYPECAST(UINT32 -> FLOAT32) and TYPECAST(FLOAT32 -> UINT32) DST holds fp32, so the scalar op must take
+    # its float kernel: the uint32 kernel would misread the fp32 bits, and its scalar check rejects 2.5. The inputs are
+    # even, so (a + b) * 2.5 is an integer and the cast back is exact.
+    torch.manual_seed(0)
+    a = torch.randint(0, 500, (64, 128), dtype=torch.int64) * 2
+    b = torch.randint(0, 500, (64, 128), dtype=torch.int64) * 2
+    a_tt = ttnn.from_torch(a.to(torch.uint32), dtype=ttnn.uint32, layout=ttnn.TILE_LAYOUT, device=device)
+    b_tt = ttnn.from_torch(b.to(torch.uint32), dtype=ttnn.uint32, layout=ttnn.TILE_LAYOUT, device=device)
+    activations = [
+        ttnn.UnaryWithParam(ttnn.UnaryOpType.TYPECAST, ttnn.DataType.UINT32.value, ttnn.DataType.FLOAT32.value),
+        ttnn.UnaryWithParam(op_type, scalar),
+        ttnn.UnaryWithParam(ttnn.UnaryOpType.TYPECAST, ttnn.DataType.FLOAT32.value, ttnn.DataType.UINT32.value),
+    ]
+
+    out = ttnn.experimental.quasar.add(a_tt, b_tt, activations=activations)
+
+    expected = (a + b) * 5 // 2 if op_type == ttnn.UnaryOpType.MUL_UNARY_SFPU else a + b + 3
+    assert out.dtype == ttnn.uint32
+    assert torch.equal(ttnn.to_torch(out, dtype=torch.uint32).to(torch.int64), expected)

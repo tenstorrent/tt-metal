@@ -172,7 +172,7 @@ void RunTestOnCore(
     auto device_range = distributed::MeshCoordinateRange(zero_coord, zero_coord);
     Program program = CreateProgram(*mesh_device);
     auto* device = mesh_device->impl().get_devices()[0];
-    auto& cq = mesh_device->mesh_command_queue();
+    auto& cq = mesh_device->mesh_command_queue(0);
 
     CoreCoord virtual_core;
     if (is_eth_core) {
@@ -966,6 +966,34 @@ TEST_F(MeshWatcherFixture, TensixTestWatcherSanitize) {
             RunTestOnCore(fixture, mesh_device, core, false, SanitizeNOCAddress);
         },
         this->devices_[0]);
+}
+
+// The host watcher accepts a DRAM read that ends at the end of one DRAM core's range and flags one that crosses it.
+TEST_F(MeshWatcherFixture, TestWatcherSanitizeHostDramCoreRange) {
+    const auto& mesh_device = this->devices_[0];
+    const auto device_id = mesh_device->get_device_ids()[0];
+    const auto& cluster = tt::tt_metal::MetalContext::instance().get_cluster();
+    const auto& soc_d = cluster.get_soc_desc(device_id);
+
+    uint64_t dram_core_end = 0;
+    for (int view = 0; view < static_cast<int>(soc_d.get_num_dram_views()); ++view) {
+        dram_core_end = std::max<uint64_t>(dram_core_end, soc_d.get_address_offset(view) + soc_d.dram_view_size);
+    }
+    // Check the range first, so that no read goes past the DRAM if it is wrong.
+    ASSERT_EQ(soc_d.dram_core_size, dram_core_end);
+
+    const CoreCoord dram_core =
+        mesh_device->virtual_core_from_logical_core(mesh_device->logical_core_from_dram_channel(0), CoreType::DRAM);
+    constexpr uint32_t sz_bytes = 32;
+    auto read_dram = [&](uint64_t addr) { return cluster.read_core(device_id, dram_core, addr, sz_bytes); };
+
+    EXPECT_NO_THROW(read_dram(dram_core_end - sz_bytes));
+    try {
+        read_dram(dram_core_end - (sz_bytes / 2));
+        FAIL() << "The host watcher did not flag a read that crosses the end of a DRAM core's range";
+    } catch (std::runtime_error& e) {
+        EXPECT_NE(std::string(e.what()).find("Host watcher: bad read dram address"), std::string::npos) << e.what();
+    }
 }
 
 TEST_F(MeshWatcherFixture, TensixTestWatcherSanitizeNOCAlignmentL1Write) {

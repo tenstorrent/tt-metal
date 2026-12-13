@@ -111,6 +111,7 @@ def generate_qsr_transpose_dest_combinations(
             [32, 128],  # 4 tiles → 1 block (fills half-dest exactly)
             [32, 256],  # 8 tiles → 2 blocks (1 bank switch)
             [64, 192],  # 12 tiles → 3 blocks (2 bank switches)
+            [32, 512],  # 16 tiles → 4 blocks, the 32-bit tile count WH/BH perf runs
         ],
         (DestAccumulation.Yes, DestSync.Full): [
             [32, 32],  # 1 tile  → 1 block
@@ -203,13 +204,7 @@ ALL_TRANSPOSE_DEST_COMBINATIONS = generate_qsr_transpose_dest_combinations(
 )
 
 
-@pytest.mark.quasar
-@parametrize(
-    **flat_axes(TRANSPOSE_DEST_FLAT_NAMES, ALL_TRANSPOSE_DEST_COMBINATIONS),
-    run_types=[[PerfRunType.L1_TO_L1]],
-    loop_factor=[1],
-)
-def test_transpose_dest_quasar(
+def run_transpose_dest(
     formats,
     dest_acc,
     dest_sync,
@@ -381,3 +376,67 @@ def test_transpose_dest_quasar(
         res_tensor,
         formats.output_format,
     ), "Assert against golden failed"
+
+
+_FLOAT_COMBINATIONS = [
+    combo
+    for combo in ALL_TRANSPOSE_DEST_COMBINATIONS
+    if not combo[0].input_format.is_integer()
+]
+_INT_COMBINATIONS = [
+    combo
+    for combo in ALL_TRANSPOSE_DEST_COMBINATIONS
+    if combo[0].input_format.is_integer()
+]
+
+
+@pytest.mark.quasar
+@parametrize(
+    **flat_axes(TRANSPOSE_DEST_FLAT_NAMES, _FLOAT_COMBINATIONS),
+    run_types=[[PerfRunType.L1_TO_L1]],
+    loop_factor=[1],
+)
+def test_transpose_dest_float_quasar(
+    formats,
+    dest_acc,
+    dest_sync,
+    math_transpose_faces,
+    input_dimensions,
+    run_types,
+    loop_factor,
+):
+    run_transpose_dest(
+        formats,
+        dest_acc,
+        dest_sync,
+        math_transpose_faces,
+        input_dimensions,
+        run_types,
+        loop_factor,
+    )
+
+
+@pytest.mark.quasar
+@parametrize(
+    **flat_axes(TRANSPOSE_DEST_FLAT_NAMES, _INT_COMBINATIONS),
+    run_types=[[PerfRunType.L1_TO_L1]],
+    loop_factor=[1],
+)
+def test_transpose_dest_int_quasar(
+    formats,
+    dest_acc,
+    dest_sync,
+    math_transpose_faces,
+    input_dimensions,
+    run_types,
+    loop_factor,
+):
+    run_transpose_dest(
+        formats,
+        dest_acc,
+        dest_sync,
+        math_transpose_faces,
+        input_dimensions,
+        run_types,
+        loop_factor,
+    )

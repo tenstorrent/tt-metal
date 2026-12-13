@@ -267,17 +267,17 @@ def test_missing_key(cluster, expect_error):
     before = cluster.store.stats.snapshot()
     with expect_error(Missing, absent.hex()):
         cluster.store.fetch(absent)
-    with expect_error(Missing, absent.hex()):
-        cluster.store.fetch_batch([FetchRequest(absent, 0, 64)])
+    (got,) = cluster.store.fetch_batch([FetchRequest(absent, 0, 64)])
+    assert type(got) is Missing and absent.hex() in str(got)
     with expect_error(Missing, absent.hex()):
         cluster.store.size(absent)
     after = cluster.store.stats.snapshot()
     assert after["misses"] == before["misses"] + 2 and after["errors"] == before["errors"]
 
 
-def test_batch_of_several_requests(cluster, expect_error):
+def test_batch_of_several_requests(cluster):
     """A forward's batch: ranges of values on this host and another in batched lookups at the master and one batched
-    read from the other host. One missing key fails the whole batch."""
+    read from the other host. A missing key fails only its request."""
     here = [cluster.put(cluster.store.segment) for _ in range(3)]
     there = [cluster.put(cluster.other.segment) for _ in range(2)]
     requests = [FetchRequest(k, 64 + 1000 * i, 4096) for i, (k, _) in enumerate(here + there)]
@@ -292,8 +292,10 @@ def test_batch_of_several_requests(cluster, expect_error):
     cluster.store.fetch_batch([FetchRequest(k) for k, _ in here])  # all on this host: in place
     assert cluster.master_lookups() - lookups == 1
     absent = hashlib.sha256(b"absent-media-key").digest()
-    with expect_error(Missing, absent.hex()):
-        cluster.store.fetch_batch(requests + [FetchRequest(absent)])
+    *got, missing = cluster.store.fetch_batch(requests + [FetchRequest(absent)])
+    assert type(missing) is Missing
+    for i, ((_, value), result) in enumerate(zip(here + there, got)):
+        assert bytes(result) == value[64 + 1000 * i : 64 + 1000 * i + 4096].tobytes()
 
 
 def test_many_values_from_both_stores(cluster):

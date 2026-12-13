@@ -64,9 +64,6 @@
 
 #ifdef ENABLE_PREFETCHER_PIPE
 #include "ttnn/operations/matmul/device/kernels/dataflow/prefetcher_pipe_in1_window.hpp"
-#ifdef ARCH_QUASAR
-#error "PrefetcherPipe weight delivery into this matmul has not been brought up on Quasar"
-#endif
 #endif
 #ifdef BATCH_BROADCAST
 #include "ttnn/operations/matmul/device/kernels/dataflow/batch_broadcast_offset.hpp"
@@ -329,8 +326,9 @@ void kernel_main() {
 #ifdef SPARSITY
     if constexpr (use_indices) {
         // Indexed/gather mode: the sparsity operand slot carries the active-group id list instead of
-        // the mask. It is a single ROW_MAJOR stick (validated on the host), so one page-0 read pulls
-        // in the whole list, once, for every outer batch.
+        // the mask. It is a single row (validated on the host): a ROW_MAJOR stick, or a TILE row whose ids
+        // sit at a stick's offsets in face 0. One page-0 read pulls in the whole list, once, for every outer
+        // batch.
         noc.async_read(s_sparsity, sparsity, sparsity_pagesize, {.page_id = 0}, {.offset_bytes = 0});
         noc.async_read_barrier();
     }
@@ -795,7 +793,8 @@ void kernel_main() {
 
 #ifdef IN1_DRAM_WIDTH_SHARDED
     // Restore only NCRISC read_cmd_buf NOC_CTRL VC to firmware default; a full set_async_read_state
-    // would also clobber NOC_TARG_ADDR_* / NOC_AT_LEN_BE sticky regs that the next kernel's async_read_*_with_state fast paths read.
+    // would also clobber NOC_TARG_ADDR_* / NOC_AT_LEN_BE sticky regs that the next kernel's async_read_*_with_state
+    // fast paths read.
     const uint32_t noc_rd_cmd_field =
         NOC_CMD_CPY | NOC_CMD_RD | NOC_CMD_RESP_MARKED | NOC_CMD_VC_STATIC | NOC_CMD_STATIC_VC(1);
     NOC_CMD_BUF_WRITE_REG(noc_index, NCRISC_RD_CMD_BUF, NOC_CTRL, noc_rd_cmd_field);

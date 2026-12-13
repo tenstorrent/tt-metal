@@ -30,14 +30,23 @@ FORCE_INLINE bool finish_step(bool outcome, InterDomainState s) {
 
 namespace fabric_router::receiver {
 
+// Whether receiver channel `rx` is the receive relay (an owner's, scenario 4): a credit loop with the aux router on this
+// chip, which carries on across connects and disconnects, so its arrivals are neither drained nor reset with the link.
+template <size_t RX>
+constexpr bool is_receive_relay_channel() {
+    return runs_receive_relay && RX == ReceiverChannel<kReceiveRelayKey>::rx;
+}
+
 FORCE_INLINE void drain() {
     while (!sync_requested(Phase::DRAINED)) {
         for_each_index<NUM_RECEIVER_CHANNELS>([](auto rx) {
-            constexpr uint32_t stream = to_receiver_packets_sent_streams[decltype(rx)::value];
-            const uint32_t n = read_stream_count<stream>();
-            if (n != 0) {
-                inter_domain_control()->drained_packets += n;
-                increment_local_update_ptr_val<stream>(-static_cast<int32_t>(n));
+            if constexpr (!is_receive_relay_channel<decltype(rx)::value>()) {
+                constexpr uint32_t stream = to_receiver_packets_sent_streams[decltype(rx)::value];
+                const uint32_t n = read_stream_count<stream>();
+                if (n != 0) {
+                    inter_domain_control()->drained_packets += n;
+                    increment_local_update_ptr_val<stream>(-static_cast<int32_t>(n));
+                }
             }
         });
     }
@@ -46,7 +55,11 @@ FORCE_INLINE void drain() {
 __attribute__((noinline, cold)) void reset_link() {
     zero_credit_counters(local_receiver_ack_counters_base_address);
     zero_credit_counters(local_receiver_completion_counters_base_address);
-    init_channel_streams();
+    for_each_index<NUM_RECEIVER_CHANNELS>([](auto rx) {
+        if constexpr (!is_receive_relay_channel<decltype(rx)::value>()) {
+            init_stream_if_used<to_receiver_packets_sent_streams[decltype(rx)::value]>(0);
+        }
+    });
 }
 
 }  // namespace fabric_router::receiver
@@ -54,8 +67,8 @@ __attribute__((noinline, cold)) void reset_link() {
 namespace fabric_router::sender {
 
 __attribute__((noinline)) void restart_worker_channels(
-    const std::array<size_t, MAX_NUM_SENDER_CHANNELS>& connection_semaphores,
-    const std::array<size_t, MAX_NUM_SENDER_CHANNELS>& producer_cursors) {
+    const std::array<uint32_t, MAX_NUM_SENDER_CHANNELS>& connection_semaphores,
+    const std::array<uint32_t, MAX_NUM_SENDER_CHANNELS>& producer_cursors) {
     for_each_index<NUM_SENDER_CHANNELS>([&](auto i) {
         constexpr size_t CH = decltype(i)::value;
         if constexpr (is_sender_channel_serviced[CH] && is_sender_channel_worker[CH]) {
@@ -69,7 +82,7 @@ __attribute__((noinline)) void restart_worker_channels(
 FORCE_INLINE void run_routing_now_and_then(uint32_t& polls) {
     if (polls++ == POLLS_PER_ROUTING_RUN) {
         polls = 0;
-        run_routing();
+        fabric_run_routing();
     }
 }
 
@@ -86,15 +99,31 @@ FORCE_INLINE bool drain() {
     return false;
 }
 
+// The most remote slots a sender channel waits to have free before it sends (SenderChannel::remote_free_slots_to_send):
+// the peer's receiver needs that many
+constexpr uint32_t most_slots_to_send = [] {
+    uint32_t most = 1;
+    for (size_t ch = 0; ch < NUM_SENDER_CHANNELS; ch++) {
+        if (enable_deadlock_avoidance && sender_channel_is_traffic_injection_channel[ch] &&
+            vc_of_sender_channel(ch) < BUBBLE_FLOW_CONTROL_INJECTION_SENDER_CHANNEL_MIN_FREE_SLOTS.size()) {
+            most = std::max<uint32_t>(
+                most, BUBBLE_FLOW_CONTROL_INJECTION_SENDER_CHANNEL_MIN_FREE_SLOTS[vc_of_sender_channel(ch)]);
+        }
+    }
+    return most;
+}();
+
 __attribute__((noinline, cold)) bool connect() {
     using namespace erisc::datamover::handshake;
-    using Remote = RemoteReceiverChannel<0>;
     auto* c = inter_domain_control();
     c->peer_marker = 0;
-    bool connected = c->peer_domain_id != c->local_domain_id && c->peer_vc2_receiver_addr == Remote::first_slot_addr &&
-                     c->peer_vc2_receiver_slots == Remote::num_slots &&
-                     c->peer_max_packet_size_bytes == channel_buffer_size;
+    // every VC sends into the peer's VC2 receiver channel, wherever its layout put it
+    const uint32_t first = c->peer_vc2_receiver_addr;
+    const uint32_t slots = c->peer_vc2_receiver_slots;
+    bool connected = c->peer_domain_id != c->local_domain_id && PeerReceiverChannelProgress::encodable(first, slots) &&
+                     slots >= most_slots_to_send && c->peer_max_packet_size_bytes == channel_buffer_size;
     if (connected) {
+        PeerReceiverChannelProgress::set_peer(first, slots);
         const auto& rt = l1_routing_table();
         const auto aborted = [] { return terminating() || inter_domain_command() == InterDomainCommand::ABORT; };
         if (c->local_domain_id < c->peer_domain_id) {
@@ -158,6 +187,21 @@ __attribute__((noinline, cold)) void exchange_markers() {
     c->command = InterDomainCommand::NONE;
 }
 
+// A forwarding channel's slots not yet credited back to its upstream router, credited; its counts restarted. One copy
+// for every channel.
+__attribute__((noinline, cold)) void return_forwarding_slots(
+    SenderChannelProgress& progress, uint64_t upstream_free_slots_addr, bool first_level_ack) {
+    const uint32_t returned = first_level_ack ? progress.first_level_acked : progress.completed;
+    if (progress.sent != returned) {
+        noc_inline_dw_write<InlineWriteDst::REG, true>(
+            upstream_free_slots_addr,
+            pack_value_for_inc_on_write_stream_reg_write(progress.sent - returned),
+            INLINE_WRITE_ALL_BYTES,
+            tt::tt_fabric::worker_handshake_noc);
+    }
+    progress.sent = progress.completed = progress.first_level_acked = 0;
+}
+
 __attribute__((noinline, cold)) void reset_link(const RuntimeArgs& args) {
     zero_credit_counters(to_sender_remote_ack_counters_base_address);
     zero_credit_counters(to_sender_remote_completion_counters_base_address);
@@ -166,13 +210,7 @@ __attribute__((noinline, cold)) void reset_link(const RuntimeArgs& args) {
         constexpr size_t CH = decltype(i)::value;
         if constexpr (((SenderChannels::forwarding_channels >> CH) & 1u) != 0) {
             auto& state = carried_forwarding.template get<CH>();
-            auto& progress = state.progress;
-            const uint32_t returned =
-                SenderChannel<CH>::first_level_ack ? progress.first_level_acked : progress.completed;
-            if (progress.sent != returned) {
-                ForwardingChannel<CH>::credit(state.upstream_free_slots_addr, progress.sent - returned);
-            }
-            progress.sent = progress.completed = progress.first_level_acked = 0;
+            return_forwarding_slots(state.progress, state.upstream_free_slots_addr, SenderChannel<CH>::first_level_ack);
         }
     });
 }

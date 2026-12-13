@@ -4,8 +4,7 @@
 
 
 import torch
-from loguru import logger
-from tt_lib.utils import pad_activation, pad_weight
+from tt_lib.utils import pad_weight
 
 import ttnn
 from models.demos.metal_BERT_large_11.tt.bert_encoder import TtBertEncoder
@@ -31,8 +30,6 @@ class TtBertBatchDram:
             model_config=model_config,
             tt_cache_path=tt_cache_path,
         )
-
-        self.get_extended_attention_mask = hugging_face_reference_model.get_extended_attention_mask
 
         self.encoders = [
             TtBertEncoder(config, encoder_idx, state_dict, device, model_config, tt_cache_path)
@@ -95,8 +92,8 @@ class TtBertBatchDram:
 
         self.qa_linear = qa_linear_
 
-    def model_embedding(self, input_ids, token_type_ids=None, position_ids=None):
-        tt_embeddings = self.embeddings(input_ids, token_type_ids, position_ids)
+    def model_embedding(self, input_ids, token_type_ids):
+        tt_embeddings = self.embeddings(input_ids, token_type_ids)
         if "OP1_FUSED_QKV_MM_INPUT_SHARDED_MEMCFG" in self.model_config:
             tt_embeddings = ttnn.interleaved_to_sharded(
                 tt_embeddings,
@@ -106,47 +103,35 @@ class TtBertBatchDram:
                 self.model_config["SHARD_ORIENTATION"],
                 self.model_config["OP1_FUSED_QKV_MM_INPUT_DTYPE"],
             )
-        elif tt_embeddings.get_dtype() != self.model_config["OP1_FUSED_QKV_MM_INPUT_DTYPE"]:
-            logger.warning("Perf warning: On host conversion of dtype after embeddings")
-            embeddings = tt_embeddings.cpu().to(ttnn.ROW_MAJOR_LAYOUT).to_torch()
-            tt_embeddings = (
-                ttnn.Tensor(
-                    embeddings,
-                    # output of embeddings dtype should be same as op1
-                    self.model_config["OP1_FUSED_QKV_MM_INPUT_DTYPE"],
-                ).to(ttnn.TILE_LAYOUT)
-                # output config of embeddings should be same as op1_input
-                .to(self.device, self.model_config["OP1_FUSED_QKV_MM_INPUT_MEMCFG"])
-            )
-
         return tt_embeddings
 
     def model_attention_mask(self, input_ids, attention_mask=None, token_type_ids=None):
-        if attention_mask is not None:
-            extended_attention_mask = self.get_extended_attention_mask(attention_mask, input_ids.shape)
-            extended_attention_mask = torch.clamp(
-                extended_attention_mask, -100000
-            )  # Limit neg value that goes into exp
-            if self.model_config["OP5_POST_SOFTMAX_BMM_OUTPUT_MEMCFG"].is_sharded():
-                extended_attention_mask = extended_attention_mask.reshape(extended_attention_mask.shape[0], 1, -1, 32)
-                tt_attention_mask = ttnn.Tensor(
-                    extended_attention_mask,
-                    self.model_config["OP4_SOFTMAX_ATTENTION_MASK_DTYPE"],
-                )
-            else:
-                extended_attention_mask = pad_activation(extended_attention_mask)
-                tt_attention_mask = ttnn.Tensor(
-                    extended_attention_mask,
-                    self.model_config["OP4_SOFTMAX_ATTENTION_MASK_DTYPE"],
-                ).to(ttnn.TILE_LAYOUT)
-        else:
-            tt_attention_mask = attention_mask
-        return tt_attention_mask
+        """The tokenizer's attention mask (1 = attend, 0 = padding) laid out for the softmax; __call__ turns it
+        into the additive mask on device."""
+        if attention_mask is None:
+            return None
+        batch_size, seq_length = input_ids.shape
+        mask = attention_mask.reshape(batch_size, 1, 1, seq_length).to(torch.float32)
+        if self.model_config["OP5_POST_SOFTMAX_BMM_OUTPUT_MEMCFG"].is_sharded():
+            mask = mask.reshape(batch_size, 1, -1, 32)
+            return ttnn.Tensor(mask, self.model_config["OP4_SOFTMAX_ATTENTION_MASK_DTYPE"])
+        # The tile's padding rows are 1 so that they come out unmasked, as zeros.
+        mask = torch.nn.functional.pad(mask, (0, 0, 0, 31), value=1.0)
+        return ttnn.Tensor(mask, self.model_config["OP4_SOFTMAX_ATTENTION_MASK_DTYPE"]).to(ttnn.TILE_LAYOUT)
+
+    def additive_attention_mask(self, attention_mask):
+        """0 where a token is attended and a large negative where it is padding, as the softmax adds it. The
+        Hugging Face model uses the dtype's minimum; it is limited to -100000 so that exp stays finite."""
+        memory_config = attention_mask.memory_config()
+        masked = ttnn.subtract(attention_mask, 1.0, memory_config=memory_config)
+        additive = ttnn.multiply(masked, 100000.0, memory_config=memory_config)
+        masked.deallocate()
+        return additive
 
     def __call__(self, tt_embeddings, tt_attention_mask=None):
         # profiler.start("_run_encoders")
         hidden_states = tt_embeddings
-        attention_mask = tt_attention_mask
+        attention_mask = None if tt_attention_mask is None else self.additive_attention_mask(tt_attention_mask)
 
         for encoder in self.encoders:
             # profiler.start("__one_encoder")
@@ -165,5 +150,15 @@ class TtBertBatchDram:
         # profiler.start("_qa_linear")
         res = self.qa_linear(hidden_states)
         # profiler.end("_qa_linear")
+        if attention_mask is not None:
+            attention_mask.deallocate()
 
-        return res
+        # Untilized on device so that the host only reads the logits back.
+        logits = ttnn.to_layout(
+            res,
+            ttnn.ROW_MAJOR_LAYOUT,
+            dtype=ttnn.bfloat16,
+            memory_config=self.model_config["QA_LINEAR_OUTPUT_MEMCFG"],
+        )
+        res.deallocate()
+        return logits

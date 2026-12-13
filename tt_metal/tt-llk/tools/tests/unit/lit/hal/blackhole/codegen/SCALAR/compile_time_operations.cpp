@@ -120,6 +120,28 @@ extern "C" __attribute__((noinline, used)) void compare_modes()
 // CHECK-NEXT: ttcmpdmareg 1,2,31,8,32{{$}}
 // CHECK-NEXT: ret
 
+// Objdump prints STOREREG as gpr,address, with the stream register's word address in 18 bits.
+extern "C" __attribute__((noinline, used)) void store_stream_bounds()
+{
+    scalar::store_stream<0xFFB40000u>(hal::gpr<4>());
+    scalar::store_stream<0xFFB7FFFCu>(hal::gpr<63>());
+}
+
+// CHECK-LABEL: <store_stream_bounds>:
+// CHECK-NEXT: ttstorereg 4,65536{{$}}
+// CHECK-NEXT: ttstorereg 63,131071{{$}}
+// CHECK-NEXT: ret
+
+extern "C" __attribute__((noinline, used)) void issue_store_stream_operation()
+{
+    constexpr std::uint32_t store = scalar::StoreStream {hal::gpr<9>(), 0xFFB40100u}.operation();
+    TTI_INSN(store);
+}
+
+// CHECK-LABEL: <issue_store_stream_operation>:
+// CHECK-NEXT: ttstorereg 9,65600{{$}}
+// CHECK-NEXT: ret
+
 // Descriptor operation() returns the same word the issuing calls emit.
 extern "C" __attribute__((noinline, used)) void issue_encoded_operations()
 {

@@ -11,12 +11,14 @@
 #endif
 #include "internal/tensix_functions.h"
 #include "internal/risc_attribs.h"
+#include "internal/crt1.h"
 #include "dev_mem_map.h"
 #include "hostdevcommon/kernel_structs.h"
 #include "hostdev/rta_constants.h"
 #include "hostdev/dev_msgs.h"
 #include "noc/noc_parameters.h"
 #include "api/debug/dprint.h"
+#include "api/debug/waypoint.h"
 #include "risc_common.h"
 #if !defined(COMPILE_FOR_TRISC)
 #if defined(KERNEL_BUILD)
@@ -58,34 +60,6 @@ extern uint32_t tensor_prefetcher_signal_noc_xy[NUM_DRAM_BANKS];
 // Round up to nearest multiple of 4 to ensure uint32_t alignment for L1 to local copies
 extern uint8_t worker_logical_col_to_virtual_col[round_up_to_mult_of_4(noc_size_x)];
 extern uint8_t worker_logical_row_to_virtual_row[round_up_to_mult_of_4(noc_size_y)];
-
-void l1_to_local_mem_copy(uint32_t* dst, uint32_t tt_l1_ptr* src, L1WordCount len);
-
-inline void do_crt1(uint32_t tt_l1_ptr* data_image) {
-    // Clear bss.
-    extern uint32_t __ldm_bss_start[];
-    extern uint32_t __ldm_bss_end[];
-    wzerorange(__ldm_bss_start, __ldm_bss_end);
-
-    // Copy initialized data.
-    extern uint32_t __ldm_data_start[];
-    extern uint32_t __ldm_data_end[];
-    if (__ldm_data_start != data_image) {
-        l1_to_local_mem_copy(__ldm_data_start, data_image, l1_word_count_from_range(__ldm_data_start, __ldm_data_end));
-    }
-}
-
-inline void do_thread_crt1(uint32_t tt_l1_ptr* data_image) {
-    // Clear thread bss.
-    extern thread_local uint32_t __ldm_tbss_start[];
-    extern thread_local uint32_t __ldm_tbss_end[];
-    wzerorange(__ldm_tbss_start, __ldm_tbss_end);
-
-    // Copy thread initialized data.
-    extern thread_local uint32_t __ldm_tdata_start[];
-    extern thread_local uint32_t __ldm_tdata_end[];
-    l1_to_local_mem_copy(__ldm_tdata_start, data_image, l1_word_count_from_range(__ldm_tdata_start, __ldm_tdata_end));
-}
 
 inline void noc_bank_table_init(uint64_t mem_bank_to_noc_addr) {
     constexpr int32_t dram_to_noc_size_bytes = sizeof(dram_bank_to_noc_xy);
@@ -306,6 +280,23 @@ FORCE_INLINE void notify_dispatch_core_done(uint64_t dispatch_addr, uint8_t noc_
         true    // posted
     );
 #endif
+}
+#endif
+
+#if defined(COMPILE_FOR_BRISC) && (defined(ARCH_BLACKHOLE) || defined(ARCH_WORMHOLE))
+// Spins until NCRISC and the TRISCs have finished; the BRISC firmware and the NoC counter capture in the BRISC kernel
+// entry both wait here.
+FORCE_INLINE void wait_subordinates_done(volatile tt_l1_ptr subordinate_map_t* sync) {
+    WAYPOINT("NTW");
+    while (sync->all != RUN_SYNC_MSG_ALL_SUBORDINATES_DONE) {
+#if defined(ARCH_WORMHOLE)
+        // Avoid hammering L1 while other cores are trying to work. Seems not to be needed on Blackhole, probably
+        // because invalidate_l1_cache takes time.
+        asm volatile("nop; nop; nop; nop; nop");
+#endif
+        invalidate_l1_cache();
+    }
+    WAYPOINT("NTD");
 }
 #endif
 

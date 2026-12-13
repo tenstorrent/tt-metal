@@ -8,9 +8,9 @@
 #include <cstdlib>
 #include <string_view>
 
+#include <tt-metalium/memory/buffer/mesh_buffer.hpp>
 #include <tt-metalium/mesh/allocator.hpp>
 #include <tt-metalium/data_formats/tile_constants.hpp>
-#include <tt-metalium/discovery/hal.hpp>
 #include <tt-metalium/utils/math.hpp>
 #include "ttnn/operations/core/program_cache_l1.hpp"
 #include "ttnn/operations/experimental/fused_msda/device/kernels/msda_corner_word.hpp"
@@ -249,9 +249,9 @@ MSDAShapes derive_shapes(
             s.batch,
             s.num_queries,
             s.num_heads * per_head);
-        const uint32_t alignment = loc.buffer()->buffer_type() == tt::tt_metal::BufferType::DRAM
-                                       ? tt::tt_metal::hal::get_dram_alignment()
-                                       : tt::tt_metal::hal::get_l1_alignment();
+        // mesh_buffer() rejects a host or deallocated input, which has no buffer to read the alignment from.
+        // can_use_fused_msda_from_offsets_l1_value reaches here before any device op validates the inputs.
+        const uint32_t alignment = loc.mesh_buffer().alignment();
         TT_FATAL(
             (per_head * loc.element_size()) % alignment == 0,
             "fused_msda: heads-packed {} needs each head's L*P*2 values ({} B) to be a multiple of the buffer's "

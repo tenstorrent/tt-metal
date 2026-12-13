@@ -223,7 +223,6 @@ HostTensor pad_impl(
     if (input_padded_shape.rank() < 2) {
         input_padded_shape = input_padded_shape.to_rank(2);
     }
-    const auto input_strides = tensor.strides();
 
     auto pad = [&input_padded_shape, &output_padded_shape, &input_tensor_start, &pad_value_](
                    const HostBuffer& input_host_buffer) {
@@ -355,11 +354,24 @@ HostTensor unpad_impl(
     // Validate inputs and compute output shape
     ttsl::SmallVector<uint32_t> output_shape;
     for (auto i = 0; i < input_shape.rank(); i++) {
-        // Check if tensor start and end indices are within input tensor shape
-        TT_ASSERT(output_tensor_start[i] <= input_shape[i]);
-        TT_ASSERT(output_tensor_end[i] <= input_shape[i]);
-        // Check if start shape is < end shape
-        TT_ASSERT(output_tensor_start[i] <= output_tensor_end[i]);
+        TT_FATAL(
+            output_tensor_start[i] <= input_shape[i],
+            "unpad: start {} exceeds input shape {} at dim {}",
+            output_tensor_start[i],
+            input_shape[i],
+            i);
+        TT_FATAL(
+            output_tensor_end[i] <= input_shape[i],
+            "unpad: end {} exceeds input shape {} at dim {}",
+            output_tensor_end[i],
+            input_shape[i],
+            i);
+        TT_FATAL(
+            output_tensor_start[i] <= output_tensor_end[i],
+            "unpad: start {} is after end {} at dim {}",
+            output_tensor_start[i],
+            output_tensor_end[i],
+            i);
         // Figure out output tensor shape
         output_shape.push_back(output_tensor_end[i] - output_tensor_start[i]);
     }

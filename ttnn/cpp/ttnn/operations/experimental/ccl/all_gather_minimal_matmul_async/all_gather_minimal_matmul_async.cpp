@@ -42,7 +42,12 @@ std::vector<ttnn::Tensor> all_gather_minimal_matmul_async(
     bool fuse_swiglu,
     const std::vector<uint32_t>& chunk_sizes,
     std::optional<bool> transpose_core_grid,
-    bool use_mcast) {
+    bool use_mcast,
+    bool gather_in1,
+    bool transpose_b,
+    bool swiglu_last_chunk,
+    std::optional<float> situ_beta,
+    std::optional<float> situ_linear_beta) {
     return ttnn::prim::all_gather_minimal_matmul_async(
         input_tensor,
         weight_tensor,
@@ -73,7 +78,12 @@ std::vector<ttnn::Tensor> all_gather_minimal_matmul_async(
         fuse_swiglu,
         chunk_sizes,
         transpose_core_grid,
-        use_mcast);
+        use_mcast,
+        gather_in1,
+        transpose_b,
+        swiglu_last_chunk,
+        situ_beta,
+        situ_linear_beta);
 }
 
 }  // namespace ttnn
