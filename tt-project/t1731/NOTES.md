@@ -136,3 +136,22 @@ Lane folder on the box: /mnt/raid/smarton/fasth3-d35u02 (nothing of ours elsewhe
   375 s, CACHE_OK at 22:16:47 PST; proof job p started 22:16:48 PST, then q, then finish1731.sh.
 - Next: when `ttp detach --check tt-project/state/runs/6802/lane1731.rc` passes, read the log tail and PROOF.txt;
   FINISH_OK: check the markers, the lanes row and USABLE, give `ttp obligation receipt o674`, hand off done.
+
+## State of run 6804 (22:22 PST 12-12): both proof jobs ended, the rows step runs; model-free ending written
+
+- The task's scripts and notes are committed in the root: aef0e2416256 (tp-commit took them from a run with no worktree;
+  upstream note eebe7be430bfc39a is fixed in 0.2.2236 and acked).
+- Lane (pid 2123652, log tt-project/state/runs/6802/lane1731.log): cache built in 2 jobs (508 s and 375 s),
+  proof job p1-061648 112 s rc 0, proof job q1-061856 108 s rc 0 (ended 22:20:48 PST). Next in the lane: the rows
+  to /home/smarton/fasth3/data/t1731/PROOF.txt, then finish1731.sh (reference adapter fetch of up to 280 s, USABLE
+  and READY, lanes row, ROWS note, Quad reply).
+- `end1731.sh` (new): the on_pass_cmd of a waiting hand-off. After the lane's rc file says exit 0 it checks
+  BYTES_EQUAL and REPEAT_EQUAL, the markers READY_PUT, LANES_DONE, ROWS_SENT, the lanes row (committed), USABLE and
+  READY on the box, gives the receipt of o674 and writes the done hand-off to $TTP_RESULT. Any miss: exit 1, a model
+  run judges.
+- Exact next step: `tt-project/harness/bin/ttp detach --check tt-project/state/runs/6802/lane1731.rc` (0 ended well,
+  4 ended failed, 1 running). Ended with FINISH_OK: check the markers in /home/smarton/fasth3/data/t1731/, the row in
+  harness/bin/fasth3-lanes.txt, then `ttp obligation receipt o674 "<evidence>"` and the done hand-off (cells
+  d35u02-reach, d35u02-tree, d35u02-weights, d35u02-proof; no_push). Rows differ: NOT-USABLE on the box, one line to
+  Quad, a ROWS note that says not usable, no lanes row, no retry loop. Lane exit 15 or 17: chain/QUAD_LINE.txt as one
+  urgent note to Quad, then wait for its word.
