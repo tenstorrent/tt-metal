@@ -576,3 +576,28 @@ kernels now cached (`ttp detach chaintip1717b -- bash job/chaintip1717.sh` after
 - Hand-off of this run: `waiting`, retry_when `ttp detach --check .../runs/6779/chaintip1717.rc`, on_pass_cmd
   `python3 /home/smarton/fasth3/data/t1717/job/onpass-tip.py` (PASS: it moves the serve line, sends the note, writes
   the `done` hand-off; anything else wakes the task: follow "Exact next step" of the section above).
+
+## Run 6791, 21:00-21:20 PST 12-12: the wait settled, hand-off done
+
+- Tip job 678 (blx04) on a tree and build of a03c58046a92: VERDICT_TIP PASS. Create 81.6 s; warmup(rungs={77824, 79872})
+  359.6 s because the new build (key 7521c0d87053) compiled its kernels inside the call (JIT cache 0 of 2306 hits;
+  37.4 s in job 658 with kernels compiled); first plain first+last 12.57 s, first audio-ref request 12.54 s, both equal
+  by bytes with job 658's after arm; 0 program misses; clean device close.
+  Rows: /home/smarton/fasth3/data/tipjobs/a03c58046a9251c7cee886445dae86053f7c009f.md
+- The spec changed while the chain ran (updates of 20:30 and 20:42 PST), so the daemon did not run the on-pass script;
+  this run changed it and ran it by hand: the note goes as `ttp note --reply c60b7afbd03d319a` (sulphur's answer to our
+  note 2adf67caf4f5df03), with the serve line, the tip job's rows, the call, the padded length per served cell, the
+  37.4 s at load and the first plain first+last request 36.34 s -> 12.51 s. Copies: tt-project/t1717/onpass-tip.py and
+  sulphur-note.tmpl (the versions before this run: /home/smarton/fasth3/data/t1717/job/*.pre6791).
+- Done at 21:05 PST: line 1 of /home/smarton/fasth3/private/serve/LTX-RT-SERVE.txt moved 2e1ce1686eb7 -> a03c58046a92
+  (backup beside it, .bak-1212*); the reply queued as number 1 in the outbox, to be filed as 28c507e22b929dd8
+  (`ttp note --status 28c507e22b929dd8`); text in /home/smarton/fasth3/data/t1717/onpass/sulphur.dry.
+- Box hours: the chain had logged job 678 (20:59:51 line, 1296 s submit to end). The script's own line for the same
+  job (21:05:24) is set to 000 s in place, same byte length, so the job is counted once.
+- Progress on o671 filed by hand at 21:15 PST (the script's own call left no entry). No receipt: cuts 1 and 4 are open
+  in tasks 1709, 1722 and 1725.
+- result.json of run 6791: done, outcome landed, no_push, cells, self_check. Added by hand after the script: `cells`,
+  the queued state of the note, the ErosMax pair that did not run (step 5), the box-hours line.
+- Not done, left as follow-ups: the call in sulphur's worker and first-request rows from served workers (LightX2V and
+  h3-10eros-max-r2v; no ErosMax pair ran here); a ValueError for a named length with no rung_requests entry; the quad
+  padding to 90368. No further audio-ref work starts in this task (20:30 PST update).

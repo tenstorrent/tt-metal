@@ -27,6 +27,7 @@ OUT = pathlib.Path(os.environ.get("ONPASS_OUT", Q / "out/last/tip"))
 TREE = os.environ.get("ONPASS_TREE", SHA[:12])
 SERVE = pathlib.Path("/home/smarton/fasth3/private/serve/LTX-RT-SERVE.txt")
 COMMIT_URL = f"https://github.com/tenstorrent/tt-metal/commit/{SHA}"
+REPLY_TO = "c60b7afbd03d319a"  # the serving project's answer to our note 2adf67caf4f5df03 (update of 20:42 PST)
 M.mkdir(exist_ok=True)
 
 
@@ -100,8 +101,9 @@ elif cur == PREV:
         "base H3 + LightX2V ref2v 4 forwards, 10 s 1344x768, seed 42: the first request at the audio-ref padded length "
         "79872 costs 12.44 s after the call against 17.69 s before and 12.49-12.54 s warm (-0.05 s over warm, before "
         "+5.15 s), the first plain first+last clip of a worker 12.51 s against 36.34 s; 5 of 5 clips equal by bytes "
-        f"before and after; the call itself 37.4 s for two lengths at load; tip job {job} on a tree and build of the "
-        f"landed commit: first requests {anc:.2f} s and {a5:.2f} s, both equal by bytes with job 658, clean exit at "
+        "before and after; the call itself 37.4 s for two lengths at load with kernels already compiled; tip job "
+        f"{job} on a tree and build of the landed commit: the call {w:.1f} s because that new build compiled its "
+        f"kernels inside it (0 of 2306 cached), then first requests {anc:.2f} s and {a5:.2f} s, both equal by bytes with job 658, clean exit at "
         f"device close, dispatch kernel compiled from the tip's source, rows /home/smarton/fasth3/data/tipjobs/{SHA}.md; "
         "below it on the branch: b59f548ea540 (keep_audio_encoder, off by default, task 1709) and 7521c0d87053 "
         "(dispatch_s); to change on the serving side: call warmup(prompt, rungs=<every served padded length>, "
@@ -130,9 +132,10 @@ else:
 
 # 4. the note to the serving project
 tip = (
-    f"Tip check on a tree and build of the landed commit (blx04 broker job {job}): create {c:.1f} s, warm-up call "
-    f"{w:.1f} s, first plain first+last request {anc:.2f} s, first audio-ref request {a5:.2f} s, both equal by bytes "
-    "with job 658's clips, clean exit at device close."
+    f"Tip job {job} on a tree and build of the landed commit: create {c:.1f} s; the call {w:.1f} s, because that new "
+    "build compiled its kernels inside it (0 of 2306 cached; the first load on a new build pays this once, whichever "
+    f"call runs first); then first plain first+last request {anc:.2f} s and first audio-ref request {a5:.2f} s, both "
+    "equal by bytes with job 658's clips; clean exit at device close."
 )
 note = (Q / "job/sulphur-note.tmpl").read_text().replace("{SERVE}", serve_txt).replace("{TIP}", tip).strip()
 if len(note) > 4000:
@@ -144,14 +147,14 @@ if DRY:
 elif sent.exists():
     note_out = sent.read_text()
 else:
-    r = subprocess.run([TTP, "note", "--to", "sulphur", note], capture_output=True, text=True, cwd=ROOT)
+    r = subprocess.run([TTP, "note", "--reply", REPLY_TO, note], capture_output=True, text=True, cwd=ROOT)
     note_out = (r.stdout + r.stderr).strip()
     if r.returncode != 0:
         print(note_out[-600:])
-        back(f"ttp note --to sulphur exited {r.returncode}; the serve line is at {SHA[:12]} since {serve_txt}")
+        back(f"ttp note --reply {REPLY_TO} exited {r.returncode}; the serve line is at {SHA[:12]} since {serve_txt}")
     sent.write_text(note_out + "\n")
-h = re.search(r"\b[0-9a-f]{16}\b", note_out)
-note_id = h.group(0) if h else "see onpass/sulphur.sent"
+h = [x for x in re.findall(r"\b[0-9a-f]{16}\b", note_out) if x != REPLY_TO]
+note_id = h[0] if h else "see onpass/sulphur.sent"
 
 # 5. progress lines (not needed for the hand-off; a refusal is ignored)
 if not DRY and not (M / "progress.sent").exists():
@@ -185,14 +188,14 @@ if not DRY and not (M / "progress.sent").exists():
     (M / "progress.sent").write_text(ev + "\n")
 
 # 6. the hand-off
-message = f"""Audio ref cut 3 is now checked on the landed commit, and the serve line names it since {serve_txt}.
+message = f"""Audio ref cut 3 is checked on the landed commit, and the serve line names it since {serve_txt}.
 
 - **Commit:** [a03c58046a92]({COMMIT_URL}) on ltx-rt since 20:10 PST 12-12 (task #1717).
 - **Check on that commit itself** (blx04 job {job}): first plain first+last clip {anc:.2f} s, first clip with an audio ref {a5:.2f} s, the same bytes as the pair's clips, clean exit when the device closed.
-- **The pair's numbers** (posted here at 20:30 PST, blx04 job 658): first request with an audio ref 17.69 s before, 12.44 s after; the same request warm 12.49 s; its first+last twin 12.51 s. First against warm went from +5.15 s to -0.05 s (target: within 1.0 s). All 5 clips are the same by bytes.
-- **Cost:** the warm-up call takes 37.4 s once at load for two padded lengths.
+- **The pair's numbers** (blx04 job 658, before and after in one job): first request with an audio ref 17.69 s before, 12.44 s after; the same request warm 12.49 s; its first+last twin 12.51 s. First against warm went from +5.15 s to -0.05 s (target: within 1.0 s). All 5 clips are the same by bytes.
+- **Cost:** the warm-up call takes 37.4 s once at load for two padded lengths when the build's kernels are already compiled. In the check on the landed commit it took {w:.1f} s, because that new build compiled its kernels inside the call (0 of 2306 were cached). A new build pays that compile once, in whichever call runs first.
 
-**What serving must do.** The gain needs one call in sulphur's worker: `warmup(rungs=..., rung_requests=...)` after it sets its ladder at load and after each model swap. Then its audio-ref warm clip per cell can go. I sent it the call, the costs and the answer to its question (note {note_id}).
+**What serving must do.** The gain needs one call in sulphur's worker: `warmup(rungs=..., rung_requests=...)` after it sets its ladder at load and after each model swap. Then its warm clip at worker load and its audio-ref warm clip per cell can go. Until then served workers gain nothing from this commit. I answered sulphur's note with the call, the padded length of each served cell, the costs and its first-job time (first plain first+last request 36.34 s before, 12.51 s after) (note {note_id}). Not measured: the padded length of the ErosMax audio-ref cell (h3-10eros-max-r2v); sulphur reads it from its worker's log.
 
 **The step-time jump with reference length** is padding, not the reference: the audio-ref request pads to 79872 rows against 77824 for its twin, 2.59 s against 2.54 s a forward, 0.2 s a clip. A finer padding step (1024 rows) gave no gain and failed flicker and background on seed 42, so I left it.
 
@@ -212,17 +215,35 @@ result = {
         "rung_requests=...) binds a host's own padded lengths and their traces at load; review task #1727 pass, checks "
         "832 passed). Device pair blx04 job 658, both arms in one job: first request at the audio-ref padded length "
         "17.69 s -> 12.44 s against warm 12.49-12.54 s (+5.15 s -> -0.05 s over warm, target 1.0 s), first plain "
-        "first+last clip 36.34 s -> 12.51 s, 5 of 5 clips equal by bytes, the call 37.4 s for two lengths at load. "
+        "first+last clip 36.34 s -> 12.51 s, 5 of 5 clips equal by bytes (frames, sound, latents), the call 37.4 s for "
+        "two lengths at load with kernels compiled. First forward at a new reference length: 6.9-8.6 s before (5.9 s "
+        "as serving saw it) against 2.6-2.8 s warm; after, 2.82 s against 2.59 s steady (tip job). Steady forward "
+        "2.59 s at 79872 rows against 2.54 s at 77824 (0.2 s a clip): the jump is the padded length, not the "
+        "reference; a 1024-row step gave 0.00 s and failed flicker and background on seed 42, so it stays. "
         f"Tip job {job} on a tree and build of the landed commit passed: first requests {anc:.2f} s and {a5:.2f} s equal "
-        f"by bytes with job 658, clean exit at device close, dispatch kernel compiled from the tip's source ({vline}). "
-        f"After it the serve line moved to a03c58046a92 ({serve_txt}) and note {note_id} went to sulphur with the "
-        "warm-up call that stands in for its audio-ref warm clip, the costs and what is not covered. Clip time: warm "
+        f"by bytes with job 658, clean exit at device close, dispatch kernel compiled from the tip's source ({vline}); "
+        f"its warm-up call took {w:.1f} s because the new build compiled its kernels inside it (JIT cache 0 of 2306). "
+        f"After it the serve line moved to a03c58046a92 ({serve_txt}) and note {note_id} went to sulphur as the reply "
+        f"to its note {REPLY_TO}, with the serve line, the tip job's rows, the warm-up call with the padded length of "
+        "each served cell, the 37.4 s at load, the first plain first+last request 36.34 s -> 12.51 s and what is not "
+        "covered. Served workers gain nothing until sulphur's worker makes the call (follow-up). Clip time: warm "
         "audio-ref 10 s clip 12.49 s on blx04 (LightX2V ref2v, 4 forwards), 8.8 s over the 3.7 s target; open cuts: "
         "audio encoder reload on a new soundtrack 2.7-2.8 s measured (cut 1, task #1709, keep_audio_encoder off by "
         "default), new-soundtrack encode 0.6-0.75 s (cut 4, tasks #1722 and #1725), quad padding to 90368 about 1.5 s "
         "a clip estimated. No row of fasth3-rows-owners.json is this task's, so no fasth3-gap-row. Progress filed on "
         "o671; its receipt is left to the order's last owner, since cuts 1 and 4 are still open. The steps after the "
-        "tip job ran model-free from job/onpass-tip.py."
+        "tip job ran from job/onpass-tip.py in run 6791 (the 20:42 PST update changed the note to a reply)."
+    ),
+    "self_check": (
+        "Checked: the landed test test_warmup_of_named_rungs_binds_them_all_then_captures_them_and_runs_nothing_else "
+        "passes on the head and stops with a TypeError on the base (review run 6774); checks 832 passed on the push; "
+        "the device pair ran both arms in one job on one box (job 658) and 5 of 5 clips are equal by frame, sound and "
+        "latent hashes; the tip job ran a tree and build of the exact landed commit and its two clips equal job 658's; "
+        "the first review's block (trace_audio set False on the rungs path) is fixed and asserted in the test. "
+        "Not checked: no served worker has made the call yet, so the gain in serving is unproven; the padded length of "
+        "the ErosMax audio-ref cell is not measured (old Eros stays dropped); only seed 42 and LightX2V ref2v ran on "
+        "the device; a named length with no rung_requests entry runs the default request halved (follow-up); the "
+        "37.4 s call time holds only with compiled kernels (359.6 s on the tip job's new build)."
     ),
     "message": message,
     "artifacts": [
@@ -304,6 +325,7 @@ result = {
     ],
     "context_gaps": [
         "The 19:25 PST tip-job order came after the landing was planned; the tip build's kernels compiled cold on blx04.",
+        "The text of the serving project's note c60b7afbd03d319a was not in the spec, only the coordinator's summary of it.",
     ],
 }
 dst = os.environ.get("TTP_RESULT")
