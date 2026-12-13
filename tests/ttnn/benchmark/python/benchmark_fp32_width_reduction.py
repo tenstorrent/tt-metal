@@ -2,7 +2,7 @@
 
 # SPDX-License-Identifier: Apache-2.0
 
-"""Benchmark cached, interleaved FP32 last-axis variance and standard deviation (issue #69121)."""
+"""Benchmark cached, interleaved FP32 last-axis variance and standard deviation."""
 
 import argparse
 import json
