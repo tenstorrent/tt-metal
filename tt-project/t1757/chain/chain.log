@@ -6,3 +6,8 @@
 06:35:40 PST staging ended 0
 06:35:44 PST free on the lane: 70 G, of the v1.2 fold there: 0 G
 06:35:44 PST cold send 2
+06:44:22 PST cold send 2 ended rc 7 after 513 s (lock wait included), lane load 
+06:44:24 PST cold: the v1.2 fold is whole after send 2; the cold job's spare clip is left out, both arms next
+06:44:25 PST ab send 1
+06:50:59 PST ab send 1 ended rc 0 after 391 s (lock wait included), lane load 
+06:50:59 PST both jobs done

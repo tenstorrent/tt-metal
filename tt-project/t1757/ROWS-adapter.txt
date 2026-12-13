@@ -1,0 +1,117 @@
+ROWS adapter (task 1757, order of message id 5233): LightX2V adapter v1.2 (TT Console's) against v1.3 (ours),
+same noise, one device job on yyz2-c21u08 (ab send 1, rc 0), hedgehog ex4, 10 s 1344x768 (243 frames), 4 forwards,
+seeds 42-44, as served (H3_SOL_ATTN=0, MINIMAX_H3_LOWRES_STEPS=0), tree ltx-rt 3dba04a274bc, encode x264 crf 17.
+Written 07:10 PST 12-13. Rule: tt-project/t1757/RULE.txt (commit ab2e166aa7fe). Lines: tt-project/t1712/RULE.txt.
+
+VERDICT (RULE.txt): v1.2 holds the bright end where v1.3 gains, on the start picture, all three seeds.
+The adapter version is the cause for LightX2V. First+last: v1.2 holds, v1.3 partly (one seed up to +1.40).
+Both arms do not gain, so no yuv420 job (the yuv420 read is in the note ROWS yuv420-code of 04:55 PST).
+
+Adapter files (both confirmed by the job log's adapter lines; 1,383,677,808 bytes each; strength 1.0):
+  v1.2  minimax_h3_fl2v_turbo_4step_v1.2_768p_bf16.safetensors
+        sha256 c3d4a2cf618efea71b9e21a4baaa12d412f1eb6c2b6f86efacaf0ebb6814b689
+  v1.3  minimax_h3_fl2v_turbo_4step_v1.3_768p_bf16.safetensors
+        sha256 97b775707bb5732e01dba0cf3833d3fe2947c953859d4d05ea3bd74894c43d2b
+Earlier rows: the main row (ef845e9eb28a) and the "as served" row both loaded v1.3
+(tt-project/t1740/ROWS-lx-adapter-records.txt; job1712.sh line 267).
+
+1. Bright end against the start picture, grey levels (holds: within -1.0..+1.0; gains: above +1.5 at two of 8/24/120)
+   "n/u" = the fit at the last frame is not usable (too few still pixels); the figure is given in brackets.
+
+   start picture            f2     f8     f24    f120   last (242)     read
+   Console (v1.2) seed 44   +0.23  +0.70  +0.35  +0.58                 holds (all Console seeds -0.58..+0.70)
+   main (v1.3)    seed 44   +2.10  +3.14  +3.26  +3.73                 gains
+   v1.3 seed 42             +2.56  +4.08  +3.96  +4.89  n/u (-29.69)   gains
+   v1.3 seed 43             +1.05  +2.10  +2.91  +4.08  +1.86          gains
+   v1.3 seed 44             +1.63  +1.98  +1.98  +2.33  +1.86          gains
+   v1.2 seed 42             +0.58  +0.35  -0.23  -0.93  n/u (-23.64)   holds
+   v1.2 seed 43             +0.47  +0.47  +0.00  -0.47  n/u (-12.34)   holds
+   v1.2 seed 44             +0.23  +0.58  +0.23  +0.58  -0.12          holds
+   v1.3 minus v1.2, mean of f8/f24/f120: seed 42 4.58, seed 43 3.03, seed 44 1.63 (rule needs 1.0 or more).
+   The v1.3 rows equal task 1740's "as served" rows to the digit.
+
+   first+last               f2     f8     f24    f120   last (242)     read
+   v1.3 seed 42             +0.93  +1.28  +1.16  +1.40  -2.10          partly
+   v1.3 seed 43             +0.58  +0.82  +0.70  +0.93  -3.73          holds
+   v1.3 seed 44             +0.70  +0.82  +0.70  +0.93  -3.96          holds
+   v1.2 seed 42             +0.23  +0.35  +0.00  +0.00  -5.59          holds
+   v1.2 seed 43             +0.12  +0.35  -0.12  +0.12  -4.66          holds
+   v1.2 seed 44             +0.12  +0.58  -0.12  -0.00  -4.77          holds
+   (last frame of first+last is read against the start picture here; against the last picture see B3.)
+
+   Dark end, start picture, f8 / f24 / f120:
+   v1.3  seed 42 -2.21 -2.21 -2.45   seed 43 -1.51 -2.21 -2.91   seed 44 -0.23 -0.47 -0.58
+   v1.2  seed 42 +0.35 +0.12 +0.82   seed 43 +0.23 +0.12 +0.58   seed 44 -0.23 -0.47 -0.47
+   v1.3 stretches contrast (whites up, darks down); v1.2 keeps both ends within 1 level.
+
+2. Whole-frame mean luma (picture 124.73)   f0      f2      f8      f24     f120    f242
+   v1.2 start picture  seed 42              124.44  124.75  125.27  124.44  123.69  125.80
+                       seed 43              124.56  124.85  125.70  124.29  123.35  124.72
+                       seed 44              124.56  124.50  125.62  124.05  122.28  122.61
+   v1.3 start picture  seed 42              123.14  124.62  124.92  125.07  124.05  126.45
+                       seed 43              123.56  124.14  124.26  123.94  122.67  122.50
+                       seed 44              123.62  124.26  124.73  124.09  122.72  122.52
+   v1.2 first+last     seed 42              124.63  124.87  125.92  125.14  122.65  123.87
+                       seed 43              124.53  124.53  125.47  124.82  123.14  124.02
+                       seed 44              124.54  124.55  125.43  124.88  122.92  124.06
+   v1.3 first+last     seed 42              123.82  124.52  125.01  124.67  122.73  123.47
+                       seed 43              123.77  123.96  124.78  124.52  123.18  123.34
+                       seed 44              123.89  124.28  124.95  124.10  122.90  123.48
+   Frame 0: v1.3 is 0.8 to 1.6 under the picture, v1.2 0.1 to 0.3 under. Later means are close between arms.
+
+3. Lines
+   A (still text / leaves flicker, frames 24..last; fixed threshold 0.15; re-set 03:08 PST: level with Console passes)
+                        seed 44      seed 42      seed 43      mean
+   Console start pic    0.19/0.18    1.39/0.74    0.94/0.50    0.84/0.47
+   v1.2 start picture   0.23/0.21    1.33/0.73    0.89/0.47    0.82/0.47   level with Console; over 0.15 on all
+   v1.3 start picture   0.14/0.13    1.98/0.78    0.15/0.14    0.76/0.35   under 0.15 on seeds 44 and 43
+   Console first+last   0.23/0.21    0.21/0.20    0.20/0.21    0.21/0.21
+   v1.2 first+last      0.24/0.19    0.21/0.19    0.22/0.23    0.22/0.20   level with Console; over 0.15 on all
+   v1.3 first+last      0.15/0.16    0.14/0.15    0.13/0.18    0.14/0.16   at the threshold
+   v1.2 start picture seed 43: the camera moves (still pixels 44% against 78% on v1.3), as in Console's seed 43.
+   LOSS WITH v1.2: still-text and leaves flicker go up to Console's level (first+last text 0.22 against 0.14);
+   the fixed 0.15 is missed where v1.3 holds it (start picture seeds 44 and 43, first+last seed 42).
+
+   B1 (mean offset and both ends at most 2.0 at f0, 8, 24, 120)
+   v1.2: holds on all 6 clips.  v1.3: MISSED on the 3 start-picture clips (bright end over 2.0), holds on first+last.
+
+   B2 (soft vs pic at f8 / f24, at least 0.90): all 12 clips hold.
+   v1.2 start picture 1.33/1.41 (s44) 1.34/1.37 (s42) 1.30/1.36 (s43); first+last 1.27/1.29 1.31/1.30 1.25/1.24
+   v1.3 start picture 1.45/1.67 (s44) 1.70/1.73 (s42) 1.58/1.89 (s43); first+last 1.42/1.54 1.49/1.51 1.39/1.46
+
+   B3 (first+last: last frame mean luma minus the last picture's, at most 2.0; first frame beside it): all hold.
+   v1.2  seed 42 first +0.65 last -0.25   seed 43 +0.52 / -0.07   seed 44 +0.54 / -0.03   last-frame PSNR 33.0-33.2 dB
+   v1.3  seed 42 first -0.31 last -0.72   seed 43 -0.35 / -0.86   seed 44 -0.23 / -0.71   last-frame PSNR 32.6-33.0 dB
+
+   D (VBench subject_consistency, background_consistency, imaging_quality): see section 6.
+
+4. Seconds per clip (device call, warm clips; host load 9.6 during v1.3, 8.4 during v1.2): no difference.
+                        seed 44   seed 42   seed 43   mean    forwards   decode on device
+   v1.3 start picture   10.95     10.72     10.72     10.80   2.24 s     0.66-0.69 s
+   v1.2 start picture   11.02     10.81     10.85     10.89   2.26 s     0.69-0.70 s
+   v1.3 first+last      12.44     12.03     12.24     12.24   2.55 s
+   v1.2 first+last      12.41     12.10     12.08     12.20   2.55 s
+
+5. Second look (not the fit): stills at f24 and f120 against the start picture, mean over still pixels,
+   v1.3 minus v1.2, bright (picture luma 200 or more) / dark (60 or less). tt-project/t1757/diff1757.py.
+   start picture  seed 44  f24 +2.66/-1.42  f120 +2.76/-0.88
+                  seed 42  f24 +4.41/-1.46  f120 +3.82/-2.19
+                  seed 43  f24 +5.45/-5.34  f120 +8.38/-7.04
+   first+last     seed 44  f24 +1.81/-1.26  f120 +2.31/-1.07
+                  seed 42  f24 +1.72/-1.09  f120 +2.08/-0.49
+                  seed 43  f24 +1.77/-1.15  f120 +2.52/-0.74
+   Same direction on every clip: v1.3 brighter in the whites, darker in the darks. Only the arm difference is
+   quoted from it (its figures against the picture are pulled low by softening).
+   Frame-minus-previous panels, mean x8 difference over frames 24..242 (tt-project/t1757/frame1757.py):
+   start picture seed 44 v1.3 5.38 / v1.2 6.09; seed 43 5.71 / 7.72; first+last seed 44 6.62 / 7.08.
+
+6. Line D (VBench by fasth3-score on yyz2-c31u02, the crf 17 encodes): filled in below when the scoring ends.
+
+Pairs (v1.3 left, v1.2 right): /home/smarton/fasth3/private/adapter-v12/pairs/pair-lex4s-n243-f4-<a|e>-s<seed>.mp4
+(top colour, bottom frame-minus-previous x8); stills at f24 and f120 under stills/; difference stills under
+diffstills/; frame-difference frames under pairframes/. Rows: /home/smarton/fasth3/data/adapter-v12/rd-all.txt.
+
+Limits: no person watched the pair videos; I looked at single frames only (stills of start picture seed 44 f24 and
+f120 and seed 42 f120, difference stills of two clips, frame-difference frames of two clips). One scene (hedgehog
+ex4), three seeds, 10 s only. The card gives no change notes for v1.2 or v1.3. Console's own rows are its served
+clips, not rendered here. First+last clips were rendered before the order of message id 5289.
