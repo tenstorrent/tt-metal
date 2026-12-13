@@ -229,3 +229,36 @@ steps 4-5 of the spec.
 - Next: when post1738.rc and vb1738.rc exist: read `/home/smarton/fasth3/data/flash-floor-79872/ROWS-pair.md`, add the
   build line, the `gap:` line (target 8.0 s) and the VBench rows, send the ROWS note, then land from `ttp/t1738-land2`
   (rebase if the tip moved; `ttp push --detach`) if every line holds on every seed, else the miss table and no push.
+
+## Run 6823, state at 00:25 PST 12-13: hand-off `waiting` on the post step, the scoring and the checks
+
+- Speed rows are final: `tt-project/t1738/ROWS-speed.md` (root commit e884da7c605e; copy in
+  `/home/smarton/fasth3/data/flash-floor-79872/ROWS-speed.md`): head against base 15.51/16.42, 15.47/16.41, 15.87/16.42 s
+  (seeds 42, 43, 44): 0.92, 0.94, 0.54 s faster; denoise 0.94-0.95 s less on every seed; steady forward 2.268 against
+  2.423 s. Seed 44's head clip paid 0.40 s of prompt encode (cache miss). It holds the reconcile, bytes and gap lines.
+- Detached in run folder `/home/smarton/fasth3/tt-metal/tt-project/state/runs/6823` (rc file = ended):
+  - `post1738` (started 00:19 PST; each measure takes over 4 min on the loaded host, 15 measures): writes
+    `/home/smarton/fasth3/data/flash-floor-79872/measures.jsonl`, `audio.jsonl`, `ROWS-pair.md` (judge1738.py: rule lines 2-6
+    per seed, VERDICT lines) and the sheet in `/home/smarton/fasth3/private/flash-floor-79872/`; last log line `POST1738_END fail=.. pairs=.. measures=..`.
+  - `vb1738`: `fasth3-score --list /home/smarton/fasth3/data/flash-floor-79872/vb.list` (12 rows on yyz2-c31u02; logs in
+    `/home/smarton/fasth3/data/flash-floor-79872/vb/<tag>.log`, tags `t1738-{b,n}-s{44,42,43}-{imaging,motion}`, each with a `VB {json}` line).
+  - `checks1738`: `ttp checks --target origin/ltx-rt` on the land head b81e9c0ca24f, run in the land worktree
+    `/home/smarton/fasth3/data/flash-floor-79872/land` (branch `ttp/t1738-land2`; the push must run there, the task
+    worktree stays on its task branch). Remove it with `git worktree remove` once the landing is over.
+- Next run, in order:
+  1. Read ROWS-pair.md (VERDICT lines; any MISSED, VOID or not measured), the VB lines (task 1713's V line: imaging quality
+     not more than 0.004 under and motion smoothness not more than 0.001 under, three-seed mean), `audio.jsonl`, and look
+     at the pair pictures of the sheet (tile seams, artifacts).
+  2. One ROWS note: ROWS-speed.md's lines + the per-seed picture table + VBench + sheet path + the shapes option taken
+     (the fast entry at 79872 only for 1344x768 first+last; 1536x672 and 768x1344 keep the table without the floor).
+     `ttp obligation progress o690`.
+  3. All held on every seed: in the land worktree, rebase onto origin/ltx-rt if the tip moved from f262f850d736 (then
+     checks again), `ttp push --detach`, hand off `waiting` on `ttp push --result <marker> --pushed`. A line missed: no
+     push, the miss table per seed with the sheet path, hand back (the coordinator decides).
+  4. After the landing: `ttp note "landed: <sha> ..."`; one device job on the landed tip on the tip's own build (key
+     7521c0d87053: yyz2-d35u02 has it, gate `tt-project/t1731/gate1731.sh`, lane line in `bin/fasth3-lanes.txt`; else the
+     project host's broker with `blx04 reason:` and TT_METAL_HOME=<the staged tree> in the job env, one FastH3 job at a time);
+     the serve line unless it already names the tip or a later one; the reply on sulphur's note 624a6cec1f04faea (tip, side
+     effect (c): the tree's own ladder packs the 768x1344 clip to 79872 instead of 82688; the guard's extra program set at
+     79872 for portrait: 70 kernel builds, 18.02 against 17.64 s on the warm-up clip here) `[Authored by AI]`;
+     `fasth3-gap-row` (no row key of fasth3-rows-owners.json names Flash: say so if none fits); `ttp obligation receipt o690`.
