@@ -1,3 +1,29 @@
+# t1725 state (run 6814, 23:46 PST 12-12) — newest, read this first: the chain runs on yyz2-d30u08
+
+- Code head b45bf20e1e63 (119 added lines in models/ over ltx-rt tip a03c58046a92). Nothing pushed: the push is
+  re-review 1726's. Branch head: the drivers commit after 94e2e5b8cb3a (notes and drivers only).
+- Staged on the box (stage1725.sh, 9 files sha256 equal): $Q/tree-a03c58046a92, $Q/tree-b45bf20e1e63, drive1725.py,
+  job1725.sh, runbox1725.sh, in/ref-a65.wav (Q=/mnt/raid/smarton/fasth3-d30u08/t1725). After an edit of job1725.sh or
+  runbox1725.sh: `bash tt-project/t1725/stage1725.sh a03c58046a92 b45bf20e1e63` again.
+- Chain: `ttp detach chainbox1725` started 23:44 PST in run 6814 (log and rc: tt-project/state/runs/6814/chainbox1725.*).
+  Steps, each its own hold of `ttp lock yyz2-d30u08` (body at most 570 s): pair (both arms, keep_audio_encoder on) ->
+  twin check -> ROWS note + o671 progress -> device case (420 s) -> ROWS note -> served-order pair -> ROWS note -> DONE.
+  Markers in L=/home/smarton/fasth3/data/t1725/box: pair.ok, case.ok | case.fail, srv.ok, DONE, FAIL, QUADREPLY (sent
+  23:44 PST, note 5a906def6f058b37), QUADNOTE (only after a hung job, fewer than 32 chips or a failed device open).
+  Results: $L/pair/rows1725-head.md, $L/srv/rows1725-head.md, $L/case/head/rows.txt, send logs $L/jobs/<tag>.log.
+  At 23:44 PST the box lock was held by another project's job (run 26681): the chain waits under the lock, up to 3 h.
+- Twin rule in the chain: wa65-s42 against blx04 pair1 base (frames ababb55c7c48, audio 578dc7fa339e), a5-s42 against
+  task 1709's row on this box (frames 8f51c38b2981, audio 65973b7642bb). Rows count when at least one is equal by both.
+- A started-again chain (`bash tt-project/t1725/chainbox1725.sh` under ttp detach) skips the steps whose marker exists
+  and removes FAIL. Probe: `bash tt-project/t1725/probebox1725.sh <rc file>`.
+- Next step when the chain ended: read $L/DONE or $L/FAIL. DONE: put the three ROWS lines in the hand-off (pass line:
+  encode <= 0.3 s on a new soundtrack, or the new-soundtrack clip within 0.5 s of its twin; bytes equal in both pairs;
+  DRAM fallback lines 0), run `ttp checks`, hand off done; bytes differ or a MISS: numbers back, no push, name the off
+  switch MINIMAX_H3_AUDIO_T_SHARD=0. FAIL: the fallback is blx04's broker (tt-project/t1725/chain1725.sh route,
+  FASTH3_BLX04_REASON set, TT_METAL_HOME=<the staged tree> in the job env), never both boxes at once.
+- Still open after that: follow-up (B) cut 5 (prompt encode kept on the ref2va path), spec in result.json followups.
+- yyz2-d35u02: transformer_ref fetched and checked (16 files, 66280569250 bytes), ROWS note sent 23:37 PST, ledger 9827.
+
 # t1725 state (run 6814, 23:30 PST 12-12): route moved to yyz2-d30u08 (update 23:22 PST)
 
 - Order: the cut 4 pair (both arms + anchor twin in one job), then the device case, then the served-order pair go to
