@@ -79,3 +79,59 @@ Added for part A, dated 06:25 PST 2026-12-13:
 - Update of 06:50 PST (order o729, message 5250) is task 1755's; only the box lock's order touches this task.
 - Next: part A's rows (`ROWS card moving:` + reply on 353ba845240ffd5c), clips fetch and pairs for pier, then
   part B's driver drive1760b.py + procs/b.txt, one device job; then part C.
+
+## State at 07:02 PST 12-13 (run 6962, end of this run: 8 compactions; hand-off waiting on the pier pairs)
+
+Done in this run:
+- Step 1 of the 06:30 update (two replies), step 2 (`ROWS card luma:` + reply 149f4e5aac135b95, about 06:53 PST).
+- Part A: device job `a` (rc 0, 320 s on the box, ended about 06:42 PST), picture rows, background rows, speaker
+  rows, table `/home/smarton/fasth3/data/voice-cardfile/table-pier.md` (+ `.json`; `table1760.py`), luma table
+  `table-luma.md` (`lumatable1760.py`), clips fetched (`fetch1760.sh`, 6 + 6 clips under `out/pier-{v1t,card}/clips`).
+- `ROWS card moving:` sent 06:58 PST (text `tmp/rows-moving.txt`) and its reply to the serving project
+  72c9b8f1ba815e26 on its note 353ba845240ffd5c (text `tmp/reply-moving.txt`; stored 1026 characters, 26 over the
+  1000 line: filed, not refused; say so in the hand-off).
+- Seed 43 frame 120 looked at (`read/stills-pier/s43/anc-s43-f120-v1t-card-va-f0.jpg`: v1t no sound, card no sound,
+  card voice, v1t frame 0): the card's clip has pushed in on the backlit man and the sun has left the frame; v1t
+  stays wide. Sharp, no smear, band, ghost or colour fault. The darker whole frame is content, not exposure.
+
+Part A's result (cell moving-picture):
+- Rule written first: card's frame-120 offset (tree's still pixels) more than 2.0 under v1t's: seed 42 no, seed 43
+  yes on both clips (-8.86/-9.21 against -6.45/-6.47; frames 100-140 mean -9.09/-9.91 against -6.37/-6.34: a band),
+  seed 44 no (card 3.1-3.7 brighter). 1 of 3 seeds: does not repeat by the 2-of-3 line.
+- Luma fit on dark.py's still pixels (card 4-10% of the frame, v1t 20-35%, gain 0.99-1.04): offsets at frames
+  0/8/24/120 means of 6 clips card -2.8/-2.5/-2.1/-1.6, v1t -3.8/-3.2/-3.4/-3.0; card closer to the picture at
+  frame 120 on all 6; neither darker at 120 than at 0.
+- Whole frame at 120 against the picture: card -7.3/-15.5/-8.1 (no sound), -7.9/-15.4/-8.1 (voice); v1t -4.5..-5.5.
+- The card's file moves the camera 2.4 times as much (3.41/3.21 against 1.39/1.36 px): still flicker 2.25-3.08
+  against 1.69-1.90 (P-A misses on every seed), windows too; background ratio 1.118 (no sound), 0.963 (voice).
+- Similarity card 0.844/0.809/0.804, v1t -0.068/-0.004/0.106. Line words 11/11 both; card seed 42 says 25 words.
+  Card's voice clips 7.8 dB quieter (RMS -28.4 against -20.6 dBFS), no clipping.
+- Seconds a clip 13.21 both; with voice 13.36 both = 6 x 1.943 + 1.70 stages (residue 0.04).
+
+Running: `t1760pairs-pier` (detached 07:01 PST; `pairs1760.sh`: 6 pairs pier-{anc,va}-s{42,43,44}.mp4 under
+/home/smarton/fasth3/private/voice-ref/cardfile/pairs/, v1t left, card right). Check: `ttp detach --check
+tt-project/state/runs/6962/t1760pairs-pier.rc`; then look at one pair (labels, about 1280 px).
+
+Next steps (next run), in this order:
+1. Part B (cell swap), one device job. Driver: copy `$Q/drive1756.py` (on the box; local copy via
+   `ttp lock --cpu yyz2-d30u08 -- scp`) to `tt-project/t1760/drive1760b.py` with swap steps in the plan loop of
+   `_run_plan` (`for c in PLAN:`, near line 1171), env `T1760_SWAP=<plan index>:<card|v1t>,...`, following the
+   tree test's `switch()` (models/tt_dit/tests/models/minimax_h3/test_transformer_switch_minimax_h3.py lines
+   263-293 at 3dba04a274bc; text in section "Part B" above/summary: set H3_TRANSFORMER_FILE, transformer_file and
+   layout from `_transformer_file_from_env()`, `_adaln_t_table` from the file's CURVE_TABLE_KEY, `_pdd` from
+   `_read_pdd_heads()`, `_build_transformer()`, `release_traces()`, each bucket state and `_request_state`
+   `.warm = False`, old `deallocate_weights()`, `cache.load_model(new, **pipeline._transformer_spec())`,
+   `pipeline._transformer = new`), each stage and the whole swap timed with `time.perf_counter()`, one `_row` per
+   swap, post-swap clips with names of their own. procs/b.txt on the man's picture, voice A, one process on v1t:
+   plan `wanc-s42,va-s42` + swap to card + `va-s42` twice (first clip after a swap runs eagerly, the second
+   captures the trace) + swap back + `va-s42`. Twins: task 1756's out/man-card and out/man-v1t va-s42 (on the box).
+   Stage with `ttp lock --cpu yyz2-d30u08 -- tt-project/t1760/stage1760.sh <driver path>`; send detached:
+   `ttp detach t1760b --idle-ok "waits on the yyz2-d30u08 lock" -- tt-project/t1760/send1760.sh b 570 b.txt "swap"`.
+   `ROWS card swap:` with the seconds beside the owner's agent's line of about 2 s, and the reply on 353ba845240ffd5c.
+2. Part C (cells settings-8fwd, settings-2pass), at most two device jobs on the card's file from task 1756's
+   noise: man `wanc-s42,vb-s42,vb-s43,vb-s44,va-s42,va-s43,va-s44`, woman `wanc-s42,va-s42,va-s43,va-s44` at 8
+   forwards one pass (procs line forwards 8); two-pass keys (MINIMAX_H3_SAMPLER=lcm MINIMAX_H3_LOWRES_SCALE=2/3
+   MINIMAX_H3_LOWRES_UPSCALE=learned MINIMAX_H3_REFINE_STEPS=3 MINIMAX_H3_LOWRES_STEPS=8, upscaler file under
+   $T/models/upscaler) only if the tree at 3dba04a274bc takes them in ref2va (check near pipeline line 4362; else
+   `cells_unrunnable` with that reason). `ROWS card settings:`.
+3. Settle machine change entries 9915/9918 only when the folders are no longer needed (they still are).
