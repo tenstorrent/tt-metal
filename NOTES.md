@@ -218,7 +218,7 @@ Wake when one exists: `f201/PAIR-1`, `f201/CHAIN-END`, `blx04/CHAIN-END`; or bot
 `runs/6717/t1716-blx04c.rc` (both chains over). Then the steps "Next step at the wake" above; stop the other chain with
 `ttp detach --stop <its rc file>`.
 
-## Run 6739, 18:15 PST 12-12: the device pair is in (PASS), serve line moved, hand-off `done`
+## Run 6739, 18:09 PST 12-12: the device pair is in (PASS), serve line moved, hand-off `done`
 
 Job 613 on blx04 (the project host's galaxy, through its broker, preemptable, 600 s cap; submit 17:52:24, end 18:00:57 PST,
 513 s, exit 0): both arms in one job, each arm its own process, plan `a5-s42,a5-s42,a8-s42,anc-s42,a5-s43,anc-s43,a5-s44,anc-s44`.
@@ -253,7 +253,7 @@ Done in this run after the PASS:
 - f201 chain `t1716-f201e` stopped with `ttp detach --stop` (it never got a job: the route to f201 is down since 16:15 PST).
 - Serve line `/home/smarton/fasth3/private/serve/LTX-RT-SERVE.txt` line 1 -> 2e1ce1686eb7740911f61719f9914b2e8bbc73e0, written
   18:02:44 PST, backup `.bak-1212c` (the file as the coordinator left it at 14:57 PST). The line first said "18:10 PST";
-  corrected to 18:02 at 18:12 PST. The ROWS note and note 2855120a9189ed55 to sulphur carry 18:10; note 873f95c251ad9d59 corrects it.
+  corrected to 18:02 at 18:08 PST. The ROWS note and note 2855120a9189ed55 to sulphur carry 18:10; note 873f95c251ad9d59 corrects it.
 - `ttp note "ROWS ..."` 18:03 PST; note to sulphur 2855120a9189ed55 (commit, what it cuts, seconds, nothing to change);
   `ttp obligation --milestone cut2 receipt o671 ...` recorded (the option goes before the subcommand).
 - Machine changes: #9738 blx04 (this data folder, 697 MB, ends in 7 days); #9730 f201 (folder `/home/smarton/fasth3-f201/t1716`)
@@ -265,7 +265,24 @@ Done in this run after the PASS:
 Still owed (follow-up in the hand-off): the ErosMax pair of spec step 4. The serving project said audio ref is served on
 10eros-max through its -r2v twin (task 1707's record, its note 43880bc943f890c3), so the condition holds. The twin's files are
 not in the tree (no ErosMax build of `transformer_ref` in `weights_minimax_h3.py` or the docs) and task 1707 ran no ErosMax arm.
-Asked sulphur for the twin's files, forwards, size and length: note 873f95c251ad9d59 (18:13 PST). Once answered: stage is still
+Asked sulphur for the twin's files, forwards, size and length: note 873f95c251ad9d59 (18:08 PST). Once answered: stage is still
 here (`stage/tree-2714361fe8e8`, `stage/tree-2e1ce1686eb7`), `job/run1716.sh` + `job/drive1707.py` take the model through the
 driver's create call (edit the `ref` mode's parts and adapter), plan `a5-s42,a5-s42,anc-s42`, one job, both arms, at most 600 s.
 Old Eros (h3-10eros, q7a, q7r): no clip.
+
+### Run 6739, 18:16 PST: hand-off check answers (new tests on the base commit, de-slop count, my clock times)
+- New tests on the base commit: a hard-linked copy of `stage/tree-2714361fe8e8` (base sources) with the test file of
+  2e1ce1686eb7, removed after the run:
+  `W=/home/smarton/fasth3/data/t1716/basecheck scratch/pt.sh <file>::test_encode_references_kept_rows_are_the_rows_of_a_fresh_encode <file>::test_encode_references_keeps_the_most_recent_rows_up_to_its_bound`
+  -> `2 failed in 0.80s`: `TypeError: encode_references() got an unexpected keyword argument 'encode_clips'`
+  (test file line 425) and `AttributeError: module 'models.tt_dit.pipelines.minimax_h3.references' has no attribute
+  'MINIMAX_H3_REFERENCE_ROWS_KEPT'` (line 482). Same command with `W=.../stage/tree-2e1ce1686eb7`: `2 passed in 1.02s`.
+  Logs: run folder 6739, `out/clip-1.log` (base) and `out/clip-2.log` (landed).
+- De-slop count `models: long functions +1`: `encode_references` in references.py went from 74 to 104 lines, of which
+  47 are its signature and docstring (two new arguments documented) and 57 its body. It stays: one pass over the
+  references sharing `kept`, the row lists and the two closures. The scan's "longest function 3728 lines" is not in a
+  file of this change (longest in the three files: `_denoise`, 545 lines, untouched).
+- My clock times: this section's header first said 18:15 PST, the serve-line correction 18:12 PST and the question to
+  sulphur 18:13 PST. I had written them without reading the clock. The run's log gives 18:07:54 PST (correction),
+  18:08:01 PST (question, note 873f95c251ad9d59), 18:08:51 PST (this section). Fixed above. The notes sent to sulphur
+  carry only "18:02 PST, not 18:10", which is right (the file was written 18:02:44 PST).
