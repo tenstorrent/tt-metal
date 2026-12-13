@@ -76,7 +76,26 @@ queue; coordinator update 10:52 PST): LightX2V before, LightX2V after (order A),
 - 11:08 PST: `ttp checks --target origin/ltx-rt`: 4 checks passed on fbda14f1b271
   (tt-project/state/runs/7028/checks.log).
 - 11:08 PST: boxes: yyz2-c21u08 lock free, yyz2-d30u08 held by task 1777. Take yyz2-c21u08.
-- Next: write the device stack in tt-project/t1776/ (from t1772's stack; ErosMax + voice from t1755's),
-  commit it apart from code, stage on yyz2-c21u08 with a ledger entry, run the jobs as one detached chain,
-  file FIRST and ROWS notes, then ponytail + slop + `ttp push --detach` from a -land branch if all four
-  lines hold, then the note to sulphur and `ttp obligation receipt o818`.
+- 11:44 PST: device stack committed as f267af211790 (tt-project/t1776/: drive1776.py, job1776.sh,
+  send1776.sh, chain1776.sh, chain-d30.sh, read1776.py, README.md). Voice clips need their own process
+  (the pipeline's task ref2va is fixed at build), so each arm has a main job and a voice job. Two model
+  loads do not fit one 570 s job, so before and after run back to back on the same box, one job each.
+- 11:44 PST: ledger entries #9988 (yyz2-c21u08, /mnt/raid/smarton/fasth3-c21u08/t1776) and #9989
+  (yyz2-d30u08, /mnt/raid/smarton/fasth3-d30u08/t1776). Remove the folders and close both at the end.
+- 11:44 PST: both chains started detached from run 7028, each waiting in its box lock queue behind another
+  project's bench job:
+  - `t1776-chain-c21` = `chain1776.sh lightx2v` on yyz2-c21u08: lx-before-a, lx-after-a, lx-after-b;
+    rc file tt-project/state/runs/7028/t1776-chain-c21.rc
+  - `t1776-chain-d30` = `chain-d30.sh` on yyz2-d30u08: em-before-a, em-after-a, em-before-v, em-after-v,
+    lx-before-v, lx-after-v; rc file tt-project/state/runs/7028/t1776-chain-d30.rc
+  Results: /home/smarton/fasth3/data/audio-traces/ (chain.log, chain.state, jobs/<tag>.log|.send,
+  out/<label>-served/results.jsonl + clips). A chain rerun skips labels in chain.state.
+- Next (the wake): `ttp detach --check` on both rc files; read chain.log; for a failed job quote its last
+  20 log lines and first error line; `python3 tt-project/t1776/read1776.py
+  /home/smarton/fasth3/data/audio-traces/out/*-served`; file `FIRST: audio traces` (first length-change
+  row, with box and load1) and `ROWS audio traces:` ('holds' or 'does not hold', k of N per line, MB, cap);
+  copy clips to /home/smarton/fasth3/private/audio-traces/. If all four lines hold: land branch from
+  origin/ltx-rt with only fbda14f1b271 cherry-picked, ponytail lane (opus subagent) + `ttp slop --diff`,
+  `ttp push --detach`, `ttp note "landed: <sha> ..."`, note to sulphur (at most 1000 chars), `SENT audio
+  traces: <id>`, `ttp obligation receipt o818`. Else: no landing, rows and what it would take. Then remove
+  the two t1776 folders under `ttp lock` and close #9988 and #9989.
