@@ -24,3 +24,10 @@ first+last ex4 s42: stock 35ffd87b5c8e8ffa / 6cb321512a8f; T2 c27539a18dfc85ea /
    (/mnt/raid/smarton/fasth3-c21u08/t1779), two jobs <= 570 s, detached chain; compare hashes.
 2. slop, ponytail lane (opus), ttp checks --target origin/ltx-rt, ttp push from a -land branch, landed note.
 3. Note to sulphur (<= 1000 chars), SENT note, receipts o825 and o749, result.json.
+
+## State at 12:12 PST 12-13 (run 7040, after the 5th compaction)
+- Code commit 2c73936f4952 (63 added lines; policy.py, pipeline_minimax_h3.py, test_sol_schedule_minimax_h3.py). CPU tests pass; `ttp slop` clean. ltx-rt tip is still 4faae95565f6, so the land branch can point at 2c73936f4952 itself.
+- Device proof kit in tt-project/t1779/ (commit e827436d95b5). Chain `chain1779.sh` runs detached (`ttp detach chain1779`, log/rc in the run folder 7040; its own log /home/smarton/fasth3/data/flash-keys/chain/chain.log; DONE-LINE, STOPPED, RCS there). It stages `$T/t1779` on yyz2-c21u08 (ledger entry 9991), runs job k (keyed: T2, T3, all dense) then job s (keys unset), fetches records to /home/smarton/fasth3/data/flash-keys/out/{t1779k-served,t1779s-served}/.
+- `ttp checks --detach` started on e827436d95b5 (result: `ttp checks --result <run dir 7040>`).
+- Next: compare latent_sha256/frames_sha256 of the six clips with task 1762's (table in this file's reference section / the hand-off summary), `ROWS flash keys:` note, then `git switch -c <branch>-land 2c73936f4952`... (land branch = only the code commit), `ttp push --detach --land`, `landed:` note, reply to sulphur (`ttp note --reply 02f143447c069f64`), `SENT flash arm:` note, obligation receipts o825 and o749, close ledger entry 9991 only when the folder is removed (leave it: sulphur may ask for the clips; expires 3 d).
+- Reference hashes (task 1762): text st1 s42 stock 42af507bced9dde1/b4fda89f178c, T2 1b2f8bea062435f3/2f6c61037810, T3 5058c47ff10d690e/116cfb4ee987; first+last ex4 s42 stock 35ffd87b5c8e8ffa/6cb321512a8f, T2 c27539a18dfc85ea/ad022df179f8, T3 bb0ade1aeed576cd/5757a7a4332f.
