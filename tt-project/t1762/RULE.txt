@@ -78,3 +78,23 @@ How each line is read (fixed here, before the clips)
       0.10; else "no read" (neither held nor missed). ratio_mean, mask_iou, swim in px a frame and the camera
       motion are given beside it.
   A kind holds if every line holds on every pair. A miss is reported with its pair, never as a drop.
+
+Block 3, added 08:44 PST 2026-12-13, before any text clip of this task was opened (the chain ended 08:33 PST; only
+its logs and row files were read until now). It changes no line. It fixes which encode of the text clips is read,
+because the lines above name one that cannot be made in time for them.
+  The text clips' lossless frames (yuv, 376 MB a clip, 4.5 GB) are on yyz2-c21u08 only. The box has no ffmpeg
+  binary, its lock is held by other tasks' device jobs, and the link is too slow to fetch the frames. So for kind T:
+  (2) VBench reads the driver's own export of each clip (the tree's exporter, the clip as it would be delivered;
+      its crf is read from the file after this block and given in TABLE.md), stock and arm alike, not a crf 17
+      re-export. Spread A = one stock text export scored twice; spread B = that export against its crf 23 re-encode.
+  (3) flicker reads both clips re-encoded at crf 23 from that export (the x264 line of tt-project/t1736/eq1736.sh),
+      the same route as the first+last record (export -> crf 23).
+  If a crf 23 encode made straight from the lossless frames (PyAV on the box's CPUs, under the box's lock) reaches
+  this host before the hand-off, line 3 is given from it as well; where the two differ in verdict on a pair, the
+  one from the lossless frames counts, since it is what the rule first named.
+  The background row, the frame sheets and the pairs read the driver's export.
+
+Correction, 08:39 PST 2026-12-13: the time stamp of Block 3 above is wrong. The block was written at 08:36 PST (the
+file's own modification time), not 08:44 PST. The chain ended 08:33 PST. Nothing else in the block changes; no text
+clip had been opened when it was written. The driver's export of the text clips is x264 crf 20 (read from the file's
+own x264 settings line: crf=20.0, bframes=0, mbtree=0), not crf 17.
