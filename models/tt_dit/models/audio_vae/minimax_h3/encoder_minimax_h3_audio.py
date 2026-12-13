@@ -173,11 +173,6 @@ class MiniMaxH3AudioEncoderBlock(Module):
             ]
         )
 
-    def deallocate_weights(self) -> None:
-        super().deallocate_weights()
-        # Eviction must take the lazily cached device constants with the weights (see `release_device_cache`).
-        release_device_cache(self._tail_mask_cache)
-
     def forward(self, x_BTC: ttnn.Tensor, *, tail_rows: int = 0) -> ttnn.Tensor:
         """``tail_rows`` > 0 marks trailing T-shard alignment pad rows, re-zeroed after each conv."""
         expected_out = x_BTC.shape[1] // self.stride
@@ -234,11 +229,6 @@ class MiniMaxH3AudioDACEncoder(Module):
         self.mesh_device = mesh_device
         self.parallel_config = parallel_config
         self._tail_mask_cache: dict = {}
-
-    def deallocate_weights(self) -> None:
-        super().deallocate_weights()
-        # Eviction must take the lazily cached device constants with the weights (see `release_device_cache`).
-        release_device_cache(self._tail_mask_cache)
 
     def release_tail_masks(self) -> None:
         """Free the tail masks of this trunk and of its blocks."""

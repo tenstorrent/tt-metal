@@ -863,10 +863,6 @@ def test_audio_encode_t_parallel(mesh_device):
     assert baseline_ran, "the single-device encode baseline did not run, so nothing was compared"
 
 
-# The padded length, in hops, of every reference soundtrack the pipeline encodes.
-REFERENCE_HOPS = 604
-
-
 @pytest.mark.timeout(600)
 @pytest.mark.parametrize(("mesh_device", "device_params"), [MESH_4X8_RING], indirect=["mesh_device", "device_params"])
 def test_audio_encode_as_the_pipeline_builds_it(mesh_device):
@@ -879,6 +875,7 @@ def test_audio_encode_as_the_pipeline_builds_it(mesh_device):
 
     from ....models.audio_vae.minimax_h3.convert_minimax_h3_audio import convert_minimax_h3_audio_state_dict
     from ....pipelines.minimax_h3.pipeline_minimax_h3 import MiniMaxH3Pipeline
+    from ....pipelines.minimax_h3.references import MINIMAX_H3_MAX_REFERENCE_AUDIO_LATENTS
 
     converted = convert_minimax_h3_audio_state_dict(
         load_file(os.path.join(weights_dir, "diffusion_pytorch_model.safetensors"))
@@ -887,7 +884,7 @@ def test_audio_encode_as_the_pipeline_builds_it(mesh_device):
         k: v for k, v in converted.items() if k.startswith(("encoder.", "pre_block.", "mean_proj.", "logs_proj."))
     }
     torch.manual_seed(2)
-    waveform = torch.randn(2, 1, REFERENCE_HOPS * HOP_LENGTH) * 0.1
+    waveform = torch.randn(2, 1, MINIMAX_H3_MAX_REFERENCE_AUDIO_LATENTS * HOP_LENGTH) * 0.1
 
     pipeline = MiniMaxH3Pipeline.__new__(MiniMaxH3Pipeline)
     pipeline.mesh_device = mesh_device
@@ -913,7 +910,7 @@ def test_audio_encode_as_the_pipeline_builds_it(mesh_device):
         ), "a tail mask outlived its encode: a kept encoder would hold it through a trace replay"
         del encoder, pipeline._audio_encoder
 
-    expected_shape = (2, pipeline.audio_config["latent_channels"], REFERENCE_HOPS)
+    expected_shape = (2, pipeline.audio_config["latent_channels"], MINIMAX_H3_MAX_REFERENCE_AUDIO_LATENTS)
     assert means["unsharded"].shape == means["time_sharded"].shape == expected_shape
     mean_psnr = psnr(means["unsharded"], means["time_sharded"])
     logger.info(f"PERF audio_encode pipeline build: time-sharded mean PSNR vs unsharded {mean_psnr:.1f} dB")

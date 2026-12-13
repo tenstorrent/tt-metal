@@ -3593,7 +3593,7 @@ class MiniMaxH3Pipeline(PipelineAPIMixin):
                 with self._audio_ccl_transient():
                     silence = pad_waveform_to_max_duration(torch.zeros(MINIMAX_H3_AUDIO_CHANNELS, 1))
                     self._prepare_audio_encoder()(silence[:, None])
-            # The ladder walk goes first: it is the only stage that can run out of DRAM (each rung's
+            # The ladder walk goes before the rest: it is the only stage that can run out of DRAM (each rung's
             # forced request binds the DiT's buffers and compiles its own decodes on the way), and on a
             # memory-tight mesh an OOM should surface minutes after launch, not after the compile-only
             # warms below have run for half an hour. Those only compile programs and cache a few MB of
