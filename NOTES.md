@@ -1,3 +1,41 @@
+# t1725 state (run 6837, 00:20 PST 12-13) — newest, read this first: the second chain runs on yyz2-d30u08
+
+- Rebased onto ltx-rt tip f262f850d736 (tag t1725-pre-rebase2 = the old head c9eabe9191ce). Code commits over the tip:
+  beb80953599e (time-shard on the 4x8 preset), 8db131a2d6a2 (test of the pipeline's build), 5e744a06f04c (new: the
+  encoder frees its tail masks after each encode, so a T-sharded encoder stays loaded beside a traced denoise on a
+  single host; the quad, `ttnn.using_distributed_env()`, keeps the default off: not built, coordinator 00:10 PST).
+  Without 5e744a06f04c cut 4 would turn cut 1 off on the served 4x8 (LTX_TRACED=1). Code head = 5e744a06f04c.
+  Commits need `SKIP=check-models-do-not-import-tests` (models/tt_dit/tools/diffvae_bench.py:756 on ltx-rt, not ours).
+- CPU: test_transformer_switch_minimax_h3.py + test_pipeline_minimax_h3.py on the head: 40 passed, 86 skipped. The
+  extended test_audio_encoder_beside_a_kept_vae_loads_once on the tip's pipeline code: 1 failed
+  ([None-True-False-True-keep-True]), 6 passed.
+- First chain (old head b45bf20e1e63 over a03c58046a92, keep forced on; L=/home/smarton/fasth3/data/t1725/box, DONE):
+  pair: encode 1.060 -> 0.510 s (5 s soundtrack), 1.049 -> 0.484 s (8 s); new-soundtrack clip over its twin: base
+  +1.015 / +1.094 s (MISS), head +0.383 / +0.430 s (PASS); reference rows, picture and sound sha equal on 5 clips; rung
+  90368/90368; 0 OOM lines. Device case: unsharded 0.7010 s, time-sharded 0.1430 s, PSNR inf, 1 passed. Served order
+  (soundless warm-up, first new 8 s soundtrack, twin): first audio request +1.829 s (base) / +3.068 s (head) over the
+  twin, 3 clips equal by bytes, kernel-cache files written after the first clip 1369 / 1583. The coordinator posted
+  these rows.
+- Coordinator update 00:10 PST 12-13 (binding): run the served-order job once more with the kernel cache warm (0 files
+  after the first clip), send that row as the served-order figure with the one-time figure per box beside it; tell the
+  serving project the first new soundtrack after a fresh kernel cache pays it once; then hand to re-review 1726. Warm
+  served-order row misses 0.5 s on the head while the warm pair holds: numbers back first, no push. Quad keep: not built.
+- Second chain: `ttp detach chain2-1725` started 00:17 PST in run 6837 (log, rc: tt-project/state/runs/6837/chain2-1725.*):
+  `tt-project/t1725/chain2-1725.sh f262f850d736 5e744a06f04c` = stage both trees, then chainbox1725.sh with
+  T1725_L=/home/smarton/fasth3/data/t1725/box2, T1725_SFX=def (job kinds pairdef, casedef, srvdef: keep_audio_encoder at
+  each tree's default, out folders $Q/out/<kind>-<arm> of their own). Markers in box2: STAGED, pair.ok, case.ok |
+  case.fail, srv.ok, DONE, FAIL. job1725.sh now prints the kernel-cache files written after the first clip by suffix.
+  Probe: `T1725_L=/home/smarton/fasth3/data/t1725/box2 bash tt-project/t1725/probebox1725.sh <rc>`.
+- Next step when DONE: read box2/pairdef*, casedef*, srvdef* rows (chainbox1725.sh sends the ROWS notes itself); the
+  head's pair must show encode about 0.5 s and bytes equal to the tip (proves the default keeps the encoder loaded);
+  the srvdef row is the served-order figure if 0 files were written after the first clip; if files were written again
+  with a warm cache they are per-process program builds, i.e. a per-worker-start cost, and a warm-up request with a
+  soundtrack removes it (say so in the note). Then: note to sulphur (off switch MINIMAX_H3_AUDIO_T_SHARD=0, the one-time
+  figure), `ttp obligation progress o671`, result.json `done`, push left to re-review 1726.
+- Open: `ttp checks` and the ponytail lane on the final head; pipeline ref_encode:audio 0.48-0.51 s against the device
+  case forward 0.143 s (about 0.35 s outside the forward, not yet split); the encode stays over the 0.3 s goal, the
+  'within 0.5 s of its twin' clause holds.
+
 # t1725 state (run 6814, 23:46 PST 12-12) — newest, read this first: the chain runs on yyz2-d30u08
 
 - Code head b45bf20e1e63 (119 added lines in models/ over ltx-rt tip a03c58046a92). Nothing pushed: the push is
