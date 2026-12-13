@@ -79,7 +79,8 @@ for c in ("st2", "st3"):
     if a is not None: print(f"check: this job's all-dense clip, {NAME[c]} s42: {a:.4f} against stock's {b:.4f}")
 
 print("== 3. first+last: flicker in the two fixed windows at crf 23 (sign text | leaves) and brightness against the start picture")
-print("seed | stock = all dense | T2 | Console LightX2V | T2 x stock | against stock (limit 1.10) | against Console | luma f0 and change at 1,2,4,8,12,24,48,120: stock ; T2")
+print("first.py prints two decimals, so a ratio of 0.04 against 0.06 is coarse")
+print("seed | stock (= all dense, same job) text | leaves | T2 text | leaves | Console LightX2V text | leaves | T2 x stock text | leaves | against stock (limit 1.10) | against Console | luma f0 and change at 1,2,4,8,12,24,48,120: stock ; T2")
 for s in (42, 43, 44):
     k = f"ex4s-n243-f6-e-s{s}"; w = WF[s]; st = first(w, k + "-d5", "crf23"); a = first(w, k + "-d2", "crf23"); cs = CONSOLE[s]
     if not st or not a: print(f"s{s} | (not read)"); continue

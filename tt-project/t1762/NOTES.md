@@ -275,3 +275,20 @@ Next step (exact):
   `sheets/tail-T2-*`; note `ROWS flash dense-tail full lines: ...`; `rows/df/section.md` and `python3 -I scripts/final.py`
   (in `/home/smarton/fasth3/private/flash-still`); message.txt, summary.txt; hand-off. VBench rows still out at the
   hand-off: `waiting` on `runs/7023/vb1762t2.rc`, then rerun rows1762f.py.
+
+## State at 10:41 PST (run 7023, after the 3rd compaction)
+- Full-lines job of T2 (DsssDD): t1762df1-183041 on yyz2-c21u08, 10:30:41-10:34:40 PST, rc 0, 12 clips fetched.
+- `post1762f` (detached, `runs/7023/post1762f.rc`): READ-DONE at 10:37:55 PST (flicker and first.py reads done);
+  background, pairs, views and sheets still running. Log: `/home/smarton/fasth3/private/flash-still/rows/df/post.log`.
+- `vb1762t2` (detached, `runs/7023/vb1762t2.rc`): 12 clips on yyz2-c31u02, motion_smoothness in the list, over an hour.
+- First T2 text flicker rows at crf 23 (stock | 2-6 | T2 | x stock): cafe s42 0.0192 | 0.1779 | 0.0346 | 1.80;
+  cafe s43 0.0111 | 0.1654 | 0.0246 | 2.21; library s42 0.0222 | 0.1266 | 0.0220 | 0.99; library s43 0.0129 | 0.1020 |
+  0.0185 | 1.43; doorstep s42 0.0103 | 0.2014 | 0.0198 | 1.92; doorstep s43 0.0087 | 0.1905 | 0.0176 | 2.03.
+  T2 is over 1.10 x stock on 5 of 6 and under Console's where Console is read.
+- Update of 10:38 PST (order o818, message 5376, audio decode traces across a change of clip length): a new task of the
+  coordinator's, nothing of it is this task's work; its text was cut at 500 characters in the update.
+- Next: when post.log ends with `POST1762F DONE`: `python_env/bin/python -I tt-project/t1762/rows1762f.py >
+  /home/smarton/fasth3/private/flash-still/rows/df/rows.txt`; look at sheets `sheets/tail-T2-*`; note
+  `ROWS flash dense-tail full lines: ...`; write `rows/df/section.md`, run `python3 -I scripts/final.py` in
+  `/home/smarton/fasth3/private/flash-still`; message.txt, summary.txt, metrics.json, followups.json; hand-off
+  (`waiting` on `runs/7023/vb1762t2.rc`, wake standard, while the VBench rows are out; then rerun rows1762f.py).
