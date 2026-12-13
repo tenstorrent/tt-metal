@@ -459,13 +459,19 @@ inline __attribute__((always_inline)) void configured_counters_reset()
 } // namespace pack_detail
 
 // The entry: src_row is the Dest tensor's first row, dst_byte the L1 tensor's address.
-template <Thread On, Plan Pl, class Counts>
-inline __attribute__((always_inline)) void pack(const Counts& counts, const std::uint32_t src_row, const std::uint32_t dst_byte, const bool l1_acc = false)
+template <Thread On, Plan Pl, bool Kept = false>
+inline __attribute__((always_inline)) void pack_prepare()
 {
     if constexpr (runs_on<On>)
     {
         constexpr pack_params P = pack_params_from(Pl);
-        if constexpr (pack_detail::keeps_configuration(P))
+        if constexpr (Kept)
+        {
+            static_assert(pack_detail::keeps_configuration(P), "pack: a kept call needs a plan whose execute leaves its configuration");
+            configured::check_kept(&pack_detail::configured_tag<pack_detail::configured_key(P)>);
+            pack_detail::configured_counters_reset();
+        }
+        else if constexpr (pack_detail::keeps_configuration(P))
         {
             configured::configure_or_keep<true>(
                 &pack_detail::configured_tag<pack_detail::configured_key(P)>,
@@ -476,6 +482,16 @@ inline __attribute__((always_inline)) void pack(const Counts& counts, const std:
         {
             pack_configure<P>();
         }
+    }
+}
+
+template <Thread On, Plan Pl, bool Kept = false, class Counts>
+inline __attribute__((always_inline)) void pack(const Counts& counts, const std::uint32_t src_row, const std::uint32_t dst_byte, const bool l1_acc = false)
+{
+    if constexpr (runs_on<On>)
+    {
+        constexpr pack_params P = pack_params_from(Pl);
+        pack_prepare<On, Pl, Kept>();
         pack_execute<P>(src_row, dst_byte, counts.rows, counts.cols, l1_acc);
     }
 }

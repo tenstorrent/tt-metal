@@ -56,6 +56,9 @@ inline const void* held_part = nullptr;
 // Whether that configuration survives an SFPU op's configure and SFPI code (see forget_for_sfpu).
 inline bool held_through_sfpu = false;
 
+// The SFPU configuration this thread holds (a vec plan's tag), or null. Only kept for the check of a kept call.
+inline const void* held_sfpu = nullptr;
+
 // Nothing is known about this thread's configuration any more.
 inline __attribute__((always_inline)) void forget()
 {
@@ -63,6 +66,7 @@ inline __attribute__((always_inline)) void forget()
     {
         held      = nullptr;
         held_part = nullptr;
+        held_sfpu = nullptr;
     }
 }
 
@@ -148,6 +152,40 @@ inline __attribute__((always_inline)) void configure_or_keep_part(
     {
         configure();
     }
+}
+
+// Compile-time configured state (the scope form): a call made with Kept = true does not configure at all, by
+// construction (no tag, no branch); the kernel states that its thread still holds this plan's configuration, from
+// an llk::prepare_* call or an earlier call of the same plan with nothing configuring that unit in between.
+// LLK2_CHECK_KEPT (tests, with LLK2_KEEP_CONFIGURED 1): a kept call whose plan is not held hangs, so a wrong claim
+// fails a test run (and the default runtime state records what every configure leaves).
+#ifndef LLK2_CHECK_KEPT
+#define LLK2_CHECK_KEPT 0
+#endif
+
+inline __attribute__((always_inline)) void check_kept([[maybe_unused]] const void* const tag)
+{
+#if LLK2_CHECK_KEPT
+    static_assert(LLK2_KEEP_CONFIGURED == 1, "LLK2_CHECK_KEPT needs LLK2_KEEP_CONFIGURED 1");
+    if constexpr (enabled)
+    {
+        while (held != tag)
+        {
+        }
+    }
+#endif
+}
+
+inline __attribute__((always_inline)) void check_kept_sfpu([[maybe_unused]] const void* const tag)
+{
+#if LLK2_CHECK_KEPT
+    if constexpr (enabled)
+    {
+        while (held_sfpu != tag)
+        {
+        }
+    }
+#endif
 }
 
 } // namespace llk::llk_lib::configured

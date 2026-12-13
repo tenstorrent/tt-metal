@@ -139,7 +139,38 @@ inline __attribute__((always_inline)) void vec_execute(const std::uint32_t row, 
 #endif
 
 // The entry: every tile of the tensor at Dest row `row` (rows x cols tiles, 64 rows apart), on thread On.
-template <Thread On, Plan Pl, class Counts, class... Scalars>
+// Configured state of the SFPU (only for the check of a kept call): one tag per plan.
+template <vec_params P>
+inline char vec_configured_tag = 0;
+
+// The configure step of the entry (llk::prepare_* runs it alone). Kept: the thread's SFPU holds P's configuration
+// (configured.h, compile-time form): only the SFPU counter reset.
+template <Thread On, Plan Pl, bool Kept = false>
+inline __attribute__((always_inline)) void vec_prepare()
+{
+    static_assert(On == Thread::Math || On == Thread::Pack, "the SFPU is driven from the math or the pack thread");
+    if constexpr (runs_on<On>)
+    {
+#if LLK2_SFPU_THREAD
+        constexpr vec_params P = vec_params_from(Pl);
+        if constexpr (Kept)
+        {
+            configured::check_kept_sfpu(&vec_configured_tag<P>);
+            platform::sfpu_counters_reset();
+        }
+        else
+        {
+            vec_configure<P>();
+            if constexpr (configured::enabled)
+            {
+                configured::held_sfpu = &vec_configured_tag<P>;
+            }
+        }
+#endif
+    }
+}
+
+template <Thread On, Plan Pl, bool Kept = false, class Counts, class... Scalars>
 inline __attribute__((always_inline)) void vec(const Counts& counts, const std::uint32_t row, const Scalars... scalars)
 {
     static_assert(On == Thread::Math || On == Thread::Pack, "the SFPU is driven from the math or the pack thread");
@@ -147,7 +178,7 @@ inline __attribute__((always_inline)) void vec(const Counts& counts, const std::
     {
 #if LLK2_SFPU_THREAD
         constexpr vec_params P = vec_params_from(Pl);
-        vec_configure<P>();
+        vec_prepare<On, Pl, Kept>();
         vec_execute<P>(row, value(counts.rows) * value(counts.cols), scalars...);
 #endif
     }

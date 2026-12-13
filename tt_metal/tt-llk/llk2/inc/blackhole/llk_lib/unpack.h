@@ -626,20 +626,24 @@ inline __attribute__((always_inline)) void configured_counters_reset()
 // The entry: every tile of the walk. in0_byte, in1_byte: the Plan's in0's and in1's first tiles (L1 byte
 // addresses); each goes to the unpacker its stream writes through. Walks without a held stream: runs x tiles, per
 // the streams' per_tile and per_run. Held walks: steps x runs x tiles, per the streams' steps.
-template <Thread On, Plan Pl, class Counts>
-inline __attribute__((always_inline)) void unpack(const Counts& counts, const std::uint32_t in0_byte, const std::uint32_t in1_byte = 0)
+// The configure step of the entry (llk::prepare_* runs it alone). Kept: the thread holds P's configuration
+// (configured.h, compile-time form): only the counter resets.
+template <Thread On, Plan Pl, bool Kept = false>
+inline __attribute__((always_inline)) void unpack_prepare()
 {
     if constexpr (runs_on<On>)
     {
         constexpr unpack_params P = unpack_params_from(Pl);
         if constexpr (src_valid_only(P))
         {
-            unpack_src_valid_execute(value(counts.rows) * value(counts.cols));
+        }
+        else if constexpr (Kept)
+        {
+            configured::check_kept(&unpack_detail::configured_tag<unpack_detail::configured_key(P)>);
+            unpack_detail::configured_counters_reset();
         }
         else
         {
-            const std::uint32_t a_byte = in0_on_unpacker_b(Pl) ? in1_byte : in0_byte;
-            const std::uint32_t b_byte = in0_on_unpacker_b(Pl) ? in0_byte : in1_byte;
             configured::configure_or_keep_part(
                 &unpack_detail::configured_tag<unpack_detail::configured_key(P)>,
                 &unpack_detail::configured_part_tag<unpack_detail::configured_part_key(P)>,
@@ -654,6 +658,25 @@ inline __attribute__((always_inline)) void unpack(const Counts& counts, const st
                     unpack_configure_walk<P>();
                 },
                 [&]() __attribute__((always_inline)) { unpack_detail::configured_counters_reset(); });
+        }
+    }
+}
+
+template <Thread On, Plan Pl, bool Kept = false, class Counts>
+inline __attribute__((always_inline)) void unpack(const Counts& counts, const std::uint32_t in0_byte, const std::uint32_t in1_byte = 0)
+{
+    if constexpr (runs_on<On>)
+    {
+        constexpr unpack_params P = unpack_params_from(Pl);
+        if constexpr (src_valid_only(P))
+        {
+            unpack_src_valid_execute(value(counts.rows) * value(counts.cols));
+        }
+        else
+        {
+            const std::uint32_t a_byte = in0_on_unpacker_b(Pl) ? in1_byte : in0_byte;
+            const std::uint32_t b_byte = in0_on_unpacker_b(Pl) ? in0_byte : in1_byte;
+            unpack_prepare<On, Pl, Kept>();
             if constexpr (unpack_detail::held_walk(P))
             {
                 static_assert(Pl.walk.tiles_per_run <= unpack_detail::max_streamed_tiles, "unpack: at most 16 streamed tiles per run");

@@ -72,12 +72,22 @@ inline __attribute__((always_inline)) auto eltwise_binary(const Tensor<SA, RA>& 
     llk_lib::acquire<Thread::Unpack, Exu::Unpacker, SB>();
     llk_lib::acquire<Thread::Math, Exu::Fpu, SD>();
     const auto counts = work_counts<r.work>(in0, in1);
-    llk_lib::unpack<Thread::Unpack, r.plan>(counts, in0.address, in1.address);
-    llk_lib::eltwise_binary<Thread::Math, r.plan>(counts, acc.address);
+    llk_lib::unpack<Thread::Unpack, r.plan, M.kept>(counts, in0.address, in1.address);
+    llk_lib::eltwise_binary<Thread::Math, r.plan, M.kept>(counts, acc.address);
     return as_owned<Thread::Math, Exu::Fpu>(acc);
 }
 
 } // namespace detail
+
+// Compile-time configured state (spec A1, scope form): configure Api (add_op, sub_op, mul_op) of SA and SB now;
+// later calls of that plan run with .kept = true.
+template <const auto& Api, eltwise_binary_modifiers M, const auto& SA, const auto& SB>
+inline __attribute__((always_inline)) void prepare_eltwise_binary()
+{
+    constexpr const Resolved& r = resolved<Api, SA, SB, M>;
+    llk_lib::unpack_prepare<Thread::Unpack, r.plan>();
+    llk_lib::eltwise_binary_prepare<Thread::Math, r.plan>();
+}
 
 template <add_modifiers M = add_modifiers {}, const auto& SA, class RA, const auto& SB, class RB, const auto& SD, class RD>
 inline __attribute__((always_inline)) auto add(const Tensor<SA, RA>& in0, const Tensor<SB, RB>& in1, const Tensor<SD, RD>& acc)

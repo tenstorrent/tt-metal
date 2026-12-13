@@ -15,9 +15,27 @@
 //                                    call): the next op configures in full. Every thread may call it.
 
 #include "llk_lib/configured.h"
+#include "tensor/tensor.h"
+
+// Compile-time form (scope): llk::prepare_copy / prepare_pack / prepare_vec_typecast / prepare_eltwise_binary
+// configure a plan ahead (e.g. before a loop, before any wait); calls with the modifier .kept = true then skip
+// configure by construction, with no runtime state (no tag, no branch), so a compiler that folds configuration
+// writes keeps doing so. The kernel states the claim; LLK2_CHECK_KEPT (tests) checks it with the runtime tags.
+// spec_of<T>: the spec of a Tensor type (for prepare calls on a view, e.g. spec_of<decltype(llk::cols<1>(o, 0u))>).
 
 namespace llk
 {
+
+template <class T>
+struct spec_of_t;
+
+template <const auto& S, class R>
+struct spec_of_t<Tensor<S, R>>
+{
+    static constexpr const auto& spec = S;
+};
+template <class T>
+inline constexpr const auto& spec_of = spec_of_t<T>::spec;
 
 inline __attribute__((always_inline)) void forget_configured_state()
 {

@@ -198,18 +198,36 @@ template <eltwise_binary_params P>
 inline char eltwise_binary_configured_tag = 0;
 
 // The entry: rows x cols tiles into Dest from row `row` on, row-major (the unpack walk's order).
-template <Thread On, Plan Pl, class Counts>
+template <Thread On, Plan Pl, bool Kept = false>
+inline __attribute__((always_inline)) void eltwise_binary_prepare()
+{
+    if constexpr (runs_on<On>)
+    {
+        constexpr eltwise_binary_params P = eltwise_binary_params_from(Pl);
+        if constexpr (Kept)
+        {
+            configured::check_kept(&eltwise_binary_configured_tag<P>);
+            math_configured_counters_reset();
+        }
+        else
+        {
+            configured::configure_or_keep_part<true>(
+                &eltwise_binary_configured_tag<P>,
+                &math_common_configured_tag<P.dest_fp32, false>,
+                [&]() __attribute__((always_inline)) { eltwise_binary_configure<P>(); },
+                [&]() __attribute__((always_inline)) { eltwise_binary_configure<P, false>(); },
+                [&]() __attribute__((always_inline)) { math_configured_counters_reset(); });
+        }
+    }
+}
+
+template <Thread On, Plan Pl, bool Kept = false, class Counts>
 inline __attribute__((always_inline)) void eltwise_binary(const Counts& counts, const std::uint32_t row)
 {
     if constexpr (runs_on<On>)
     {
         constexpr eltwise_binary_params P = eltwise_binary_params_from(Pl);
-        configured::configure_or_keep_part<true>(
-            &eltwise_binary_configured_tag<P>,
-            &math_common_configured_tag<P.dest_fp32, false>,
-            [&]() __attribute__((always_inline)) { eltwise_binary_configure<P>(); },
-            [&]() __attribute__((always_inline)) { eltwise_binary_configure<P, false>(); },
-            [&]() __attribute__((always_inline)) { math_configured_counters_reset(); });
+        eltwise_binary_prepare<On, Pl, Kept>();
         eltwise_binary_execute<P>(row, value(counts.rows) * value(counts.cols));
     }
 }

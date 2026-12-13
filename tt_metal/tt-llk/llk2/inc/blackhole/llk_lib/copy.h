@@ -218,18 +218,38 @@ template <copy_params P>
 inline char copy_configured_tag = 0;
 
 // The entry: rows x cols tiles into Dest from row `row` on.
-template <Thread On, Plan Pl, class Counts>
+// The configure step of the entry (llk::prepare_copy runs it alone). Kept: the thread holds P's configuration
+// (configured.h, compile-time form): only the counter resets.
+template <Thread On, Plan Pl, bool Kept = false>
+inline __attribute__((always_inline)) void copy_prepare()
+{
+    if constexpr (runs_on<On>)
+    {
+        constexpr copy_params P = copy_params_from(Pl);
+        if constexpr (Kept)
+        {
+            configured::check_kept(&copy_configured_tag<P>);
+            math_configured_counters_reset();
+        }
+        else
+        {
+            configured::configure_or_keep_part<true>(
+                &copy_configured_tag<P>,
+                &math_common_configured_tag<P.dest_fp32, false>,
+                [&]() __attribute__((always_inline)) { copy_configure<P>(); },
+                [&]() __attribute__((always_inline)) { copy_configure<P, false>(); },
+                [&]() __attribute__((always_inline)) { math_configured_counters_reset(); });
+        }
+    }
+}
+
+template <Thread On, Plan Pl, bool Kept = false, class Counts>
 inline __attribute__((always_inline)) void copy(const Counts& counts, const std::uint32_t row)
 {
     if constexpr (runs_on<On>)
     {
         constexpr copy_params P = copy_params_from(Pl);
-        configured::configure_or_keep_part<true>(
-            &copy_configured_tag<P>,
-            &math_common_configured_tag<P.dest_fp32, false>,
-            [&]() __attribute__((always_inline)) { copy_configure<P>(); },
-            [&]() __attribute__((always_inline)) { copy_configure<P, false>(); },
-            [&]() __attribute__((always_inline)) { math_configured_counters_reset(); });
+        copy_prepare<On, Pl, Kept>();
         copy_execute<P>(row, (row / dest_section_rows) * dest_section_rows, value(counts.rows) * value(counts.cols));
     }
 }
