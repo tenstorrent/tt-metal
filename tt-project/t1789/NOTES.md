@@ -129,3 +129,44 @@ then the drivers, then the ErosMax job under `ttp lock yyz2-d30u08`.
   rule in RULE-sheet-novel.txt), crops.jpg seen by me; (4) the four ROWS notes; (5) the dated sections in
   CELLS-erosmax.md and CELLS-base.md and the files under /home/smarton/fasth3/private/fl2v-ref/cells-erosmax/ and
   cells-base/; (6) the PATHS note, `ttp obligation receipt o877`, result.json with `message`, `cells`, `no_push`.
+
+## 15:33 PST: run 2 (run dir tt-project/state/runs/7090)
+- chain1789b: lx-fl rc 0 (209 s), hf-fl rc 0 (289 s). All four tags have clips. Reads of lx-fl and hf-fl run detached
+  (`read1789-lxhf`, rc file tt-project/state/runs/7090/read1789-lxhf.rc).
+- lx-st first pass (read done): arm luma at 8 / 24 / 120 = -17.8 / -44.8 / -61.5 (s42), -17.5 / -40.1 / -45.6 (s43),
+  -12.2 / -29.6 / -49.9 (s44) against twin -1.9 / -3.5 / -6.9, -2.6 / -3.6 / -8.0, -1.4 / -2.8 / -4.6: goes dark by the rule.
+- Look em-fl seed 42 (seen by me): cell = ginger tabby at frames 60 / 120 / 180, twin = grey tabby: held.
+
+## 15:33 PST: run 2, all four looks done by me (grids look-ref / look-fl, crops.jpg); verdicts final
+Reads of lx-fl and hf-fl done (read1789-lxhf rc 0). Same noise in cell and twin on all seeds of all four tags (noise.json).
+- em-fl ErosMax: HELD 3 of 3. Cell: ginger tabby with light paws on the counter at frames 60 / 120 / 180 (s42, s43),
+  120 / 180 (s44, a sliver at 60); no fault in the cell. Twin: grey / grey-brown tabby on all three; twin of s43 and s44
+  paints sheet-like panels over the upper scene (its luma +1.2 at frame 24 on s44, fur figure 0.315-0.465 against the
+  cell's 0.181-0.290: a first-pass miss; the look decides).
+- lx-fl LightX2V sheet + first + last: HELD 3 of 3 by the look, WITH FAULTS. Cell: ginger tabby at 60 / 120 / 180 (s42),
+  60 / 120 (s43), 60 / 120 / 180 (s44); twin: grey tabby on all three. Faults: dark middle on s43 and s44 (raw luma
+  -46.7 / -60.6 at frames 24 / 120 on s43, -44.6 / -46.4 on s44; twin -1.2 / -6.4 and -2.4 / -5.5; s42 -11.7 / -13.1 /
+  -14.0 against -1.8 / -5.1 / -4.4), flicker 5.94 and 4.98 against 2.28 and 2.43 (s43, s44), s43 camera moves in
+  (sign cut off, a ceiling lamp appears) at 120 / 180, s44 a second cat at 60 and 120 and rain-like streaks with a
+  washed-out sign at 24-180. Last frame meets the last picture (-3.2 to -3.4; twin -0.8 to -1.1).
+  Rows: 42: -5.1 / -11.7 / -13.1 / -14.0 | -1.5 / -1.8 / -5.1 / -4.4 | -3.4 | -1.1 | 1.46 | 1.88 | 0.177 | 0.069
+        43: -4.0 / -14.2 / -46.7 / -60.6 | -1.6 / -0.8 / -1.2 / -6.4 | -3.2 | -1.1 | 5.94 | 2.28 | 0.492 | 0.071
+        44: -4.1 / -5.0 / -44.6 / -46.4 | -1.5 / -0.8 / -2.4 / -5.5 | -3.2 | -0.8 | 4.98 | 2.43 | 0.201 | 0.012
+  Arms: cell = transformer_ref + ref2v adapter v1.0 (pictures as anchored references); twin = transformer + fl2v adapter v1.3.
+- hf-fl HyperFlow: HELD 3 of 3. Cell: ginger tabby from frame 24 to 180 on all three; twin: grey / blue-grey tabby.
+  No fault in the cell; cell luma 2 to 6 levels below the twin at 8 / 24 / 120.
+  Rows: 42: -3.2 / -7.8 / -7.9 / -8.8 | -2.4 / -3.1 / -3.8 / -6.5 | -2.6 | -2.1 | 1.75 | 1.82 | 0.212 | 0.103
+        43: -3.6 / -8.3 / -8.6 / -11.6 | -2.5 / -2.1 / -2.1 / -6.2 | -2.9 | -2.2 | 1.93 | 1.66 | 0.214 | 0.067
+        44: -2.7 / -6.1 / -7.3 / -6.4 | -2.5 / -2.6 / -4.5 / -5.4 | -2.4 | -2.0 | 1.50 | 1.64 | 0.204 | 0.077
+- lx-st LightX2V sheet + start picture only: GOES DARK (arm 10 to 55 levels below the twin at 8 / 24 / 120 on all three
+  seeds), reference held 3 of 3 (ginger tabby: 60-180 on s42, 120 / 180 on s43, 24-180 on s44; twin grey tabby, bright,
+  stable). Faults: darkens, camera drifts and moves in, s44 wall repainted as shelves and at frame 235 a poster of the
+  ginger cat where the shop sign was; flicker 3.22-4.38 against 1.54-2.05. Twin s44: rabbit's ear tips blue at 24-180.
+  Rows (last pair = last frame's own level; start level 128.5):
+        42: -3.7 / -17.8 / -44.8 / -61.5 | -1.6 / -1.9 / -3.5 / -6.9 | 67.9 | 126.2 | 3.22 | 1.54 | 0.189 | 0.084
+        43: -4.0 / -17.5 / -40.1 / -45.6 | -1.8 / -2.6 / -3.6 / -8.0 | 84.7 | 125.6 | 4.38 | 1.72 | 0.179 | 0.011
+        44: -3.9 / -12.2 / -29.6 / -49.9 | -1.7 / -1.4 / -2.8 / -4.6 | 85.9 | 153.4 | 3.25 | 2.05 | 0.178 | 0.073
+  So the refusal cannot be narrowed to start + last.
+- Left: ROWS notes (4) + PATHS note, dated sections in CELLS-erosmax.md / CELLS-base.md with copies under
+  /home/smarton/fasth3/private/fl2v-ref/cells-erosmax/ and cells-base/ (novel-<tag>- prefix), box hours, o877
+  progress + receipt, tp-commit --check, result.json (message, cells, no_push).
