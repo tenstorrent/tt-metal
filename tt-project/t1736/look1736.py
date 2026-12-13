@@ -20,6 +20,7 @@ from pathlib import Path
 D = Path("/home/smarton/fasth3/data/flash-sol")
 L = Path(sys.argv[1] if len(sys.argv) > 1 else "/home/smarton/fasth3/private/flash-sol")
 CASE, FX, SEEDS, BASE = "mos-n243-f6-t", "mos-n243-fx-t", (42, 43, 44), "fl1736-stock"
+FL = "ex4s-n243-f6-e"  # the first + last picture case
 PROMPT = (
     "A smooth sideways tracking shot: the camera travels alongside a man in a brown leather jacket as he walks at an "
     "even pace along a row of shopfronts on a quiet high street. Window displays with mannequins, a bakery with a "
@@ -55,6 +56,13 @@ ARMS = [  # letter, label, file name part, what it is, keys
         "sol-all-6-lofi-3-4-5-6",
         "Sol-Attn on every block of all 6 forwards, tau 1.25, with LoFi on forwards 3-6",
         "H3_SOL_ATTN=1 H3_SOL_TAU=1.25 H3_SOL_DENSE_STEPS=0 T1736_SOL_ALL=1 MINIMAX_H3_SDPA_LOFI_FORWARDS=3,4,5,6",
+    ),
+    (
+        "T",
+        "fl1736-sol6t10",
+        "sol-all-6-tau-1.0",
+        "Sol-Attn on every block of all 6 forwards, tau 1.0 (the author's code default)",
+        "H3_SOL_ATTN=1 H3_SOL_TAU=1.0 H3_SOL_DENSE_STEPS=0 T1736_SOL_ALL=1",
     ),
 ]
 JOBS = {}  # job id -> start, EST (to fill in when the jobs have run; without it the id's own clock time is shown)
@@ -116,9 +124,10 @@ def main():
         "(text encode to decoded frames), read on yyz2-d35u02 (1-minute load beside it): these are not the task's",
         "speed rows, which are made from the records' step times.",
         "",
-        f"{'file':44} {'arm':3} {'seed':4} {'render s':8} {'load':5} {'job (start)':44} sha256 of the file",
+        f"{'file (arm, kind, seed)':44} {'arm':3} {'seed':4} {'render s':8} {'load':5} {'job (start)':44} sha256 of the file",
     ]
     skipped = []  # what is not there: named in the README and on the terminal, never an error
+    kept, sheets = set(), []
     for a, lab, name, _, _ in ARMS:
         need = [D / "out" / lab / f"{lab}-{CASE}-s{s}{x}" for s in SEEDS for x in (".json", ".mp4")]
         if not there(*need):
@@ -126,13 +135,40 @@ def main():
             continue
         for s in SEEDS:
             rec = json.loads((D / "out" / lab / f"{lab}-{CASE}-s{s}.json").read_text())
-            dst = put(D / "out" / lab / f"{lab}-{CASE}-s{s}.mp4", L / "clips" / f"{a}-{name}-s{s}.mp4")
+            dst = put(D / "out" / lab / f"{lab}-{CASE}-s{s}.mp4", L / "clips" / f"{a}-{name}-text-s{s}.mp4")
+            kept.add(dst.name)
             job = rec["job"]
             jid = "-".join(job.split("-")[:2])
             lines.append(
                 f"{'clips/' + dst.name:44} {a:3} {s:<4} {float(rec['call_s']):<8.2f} {rec['host']['load1']:<5.0f} "
                 f"{jid + ' (' + started(jid) + ')':44} {sha(dst)}"
             )
+        # first + last picture clips (ex4 start picture and its last picture), where the arm has them
+        for src in sorted((D / "out" / lab).glob(f"{lab}-{FL}-s*.mp4")):
+            s = src.stem.rsplit("-s", 1)[1]
+            if not s.isdigit() or not there(src.with_suffix(".json")):
+                continue
+            rec = json.loads(src.with_suffix(".json").read_text())
+            dst = put(src, L / "clips" / f"{a}-{name}-first-last-s{s}.mp4")
+            kept.add(dst.name)
+            jid = "-".join(rec["job"].split("-")[:2])
+            lines.append(
+                f"{'clips/' + dst.name:44} {a:3} {s:<4} {float(rec['call_s']):<8.2f} {rec['host']['load1']:<5.0f} "
+                f"{jid + ' (' + started(jid) + ')':44} {sha(dst)}"
+            )
+    for q in (L / "clips").glob("*.mp4"):  # a clip under an older name of this script
+        if q.name not in kept:
+            q.unlink()
+    # the crop stills of each pair (left, centre, right, ground), as the picture chain made them
+    for a, lab, name, _, _ in ARMS[1:]:
+        look = D / "post" / f"{lab}-vs-{BASE}" / "look"
+        got = sorted(look.glob(f"{FX}-s*-*.png"))
+        for q in got:
+            put(q, L / "sheet" / f"sheet-A-stock-vs-{a}-{name}-text-{q.name.split(FX + '-')[1]}")
+        if got:
+            sheets.append(f"  sheet/sheet-A-stock-vs-{a}-{name}-text-s<seed>-<left|centre|right|ground>.png  ({len(got)} files)")
+    if sheets:
+        lines += ["", "Pair sheets (sheet/): stills of stock beside the arm at the rule's frames, one crop per file:"] + sheets
     lines += [
         "",
         "Pairs (pairs/): stock on the left, the arm on the right, labelled, 1280 px wide, 24 fps, same seed:",

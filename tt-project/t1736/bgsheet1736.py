@@ -26,6 +26,7 @@ ARMS = (
     ("F", "fl1736-lofi3456", "LoFi attention on forwards 3-6"),
     ("D", "fl1736-sol5d1", "Sol-Attn on every block of forwards 2-6, tau 1.25, the first forward dense"),
     ("L", "fl1736-sol6lofi", "Sol-Attn on every block of all 6 forwards, tau 1.25, with LoFi on forwards 3-6"),
+    ("T", "fl1736-sol6t10", "Sol-Attn on every block of all 6 forwards, tau 1.0"),
 )
 LINE = 1.10  # the task's line, written before the renders (RULE.md): ratio_own at most 1.10 on each seed
 
