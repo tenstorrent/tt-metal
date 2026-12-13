@@ -3345,7 +3345,7 @@ PERF_TEST_SCHEMAS_QSR = {
         },
     },
     "perf_sfpu_ternary_quasar": {
-        "version": 4,
+        "version": 5,
         "columns": [
             "approx_mode",
             "data_copy_type",
@@ -3367,6 +3367,7 @@ PERF_TEST_SCHEMAS_QSR = {
             "num_faces",
             "num_faces_A",
             "num_faces_B",
+            "out_tile",
             "tile_cnt",
             "unpack_to_dest",
             "unpacker_engine_sel",
