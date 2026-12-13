@@ -138,6 +138,7 @@ def pack_l1_acc_blocks(formats, dest_acc, tilize, input_dimensions):
         ),
     )
 
+
 # Reduce into one tile, as SDPA's streaming max/sum reduce does: every Dest tile of a block packs
 # into that block's one L1 tile, back to back. Accumulation is the point, so l1_acc is Yes only.
 PACK_L1_ACC_SAME_TILE_SWEEP = {
@@ -202,11 +203,6 @@ def _run_pack_l1_acc_test(
         blocks = pack_l1_acc_blocks(formats, dest_acc, tilize, input_dimensions)
     num_blocks, num_tiles_in_block = blocks
 
-    if l1_acc_dst == PackL1AccDst.SameTile:
-        golden_tensor = _same_tile_golden(
-            golden_tensor, tile_cnt_A, num_blocks, num_tiles_in_block, formats
-        )
-
     configuration = create_test_or_perf_config(
         is_perf=is_perf,
         run_types=run_types,
@@ -259,6 +255,14 @@ def _run_pack_l1_acc_test(
         expected = golden_tensor.clone().reshape(tile_cnt_A, -1)
         expected[num_tiles_in_block:] *= 2
         expected = expected.flatten()
+    elif l1_acc_dst == PackL1AccDst.SameTile:
+        # Seed every result tile with -golden. The first pack into tile b must overwrite its seed, so a
+        # lost overwrite adds the seed to the block sum; tiles past the last block must keep their seed.
+        # Negation only flips the sign bit, so the seed is exact in every swept format.
+        initial_result = _pad_tiles(-golden_tensor, tile_cnt_A)
+        expected = _same_tile_golden(
+            golden_tensor, tile_cnt_A, num_blocks, num_tiles_in_block, formats
+        )
     else:
         initial_result = torch.zeros(tile_cnt_A * 32 * 32, dtype=golden_tensor.dtype)
         expected = golden_tensor
@@ -268,12 +272,20 @@ def _run_pack_l1_acc_test(
     )
 
 
+def _pad_tiles(tensor, tile_count):
+    """``tensor`` laid out at the 1024-element tile stride write_matrix reads (2-face tiles fill half)."""
+    tiles = tensor.reshape(tile_count, -1)
+    padded = torch.zeros(tile_count, 32 * 32, dtype=tensor.dtype)
+    padded[:, : tiles.shape[1]] = tiles
+    return padded.flatten()
+
+
 def _same_tile_golden(
     golden_tensor, tile_count, num_blocks, num_tiles_in_block, formats
 ):
-    """Block b's tiles summed into L1 tile b in pack order; the remaining tiles keep their zero fill."""
+    """Block b's tiles summed into L1 tile b in pack order; the remaining tiles keep their -golden seed."""
     tiles = golden_tensor.view(tile_count, -1)
-    result = torch.zeros_like(tiles)
+    result = -tiles
     for block in range(num_blocks):
         start = block * num_tiles_in_block
         result[block] = apply_l1_accumulation(

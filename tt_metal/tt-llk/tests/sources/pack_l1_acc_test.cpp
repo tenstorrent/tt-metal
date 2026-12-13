@@ -259,7 +259,7 @@ void pack_dest_bank_block(const Operand& buffer_Res, int dst_index, int block, s
     if constexpr (same_tile)
     {
         // SDPA's reduce sequence: the first tile overwrites L1 tile `block`, the rest accumulate into it.
-        _llk_pack_reconfig_l1_acc_(0);
+        _llk_pack_reconfig_l1_acc_(0 /* enable */);
         for (std::uint32_t tile = 0; tile < num_tiles_in_block; ++tile)
         {
             LLK_ASSERT(
@@ -267,7 +267,7 @@ void pack_dest_bank_block(const Operand& buffer_Res, int dst_index, int block, s
                 "tile exceeds max dest tiles");
             if (tile == 1)
             {
-                _llk_pack_reconfig_l1_acc_(1);
+                _llk_pack_reconfig_l1_acc_(1 /* enable */);
             }
             _llk_pack_<DstSync::SyncHalf, is_fp32_dest_acc_en, ckernel::PackMode::Default>(dst_index + tile, L1_ADDRESS(buffer_Res[block]));
         }
