@@ -68,3 +68,12 @@
   rerun the unit tests), `ttp push --detach`, then `git checkout ttp/t1772-h3-audio-decoder-prepare-an-unwarmed-cli`.
   (4) `landed:` note, the reply `ttp note --reply d6472bbdfa81e048 "..."` (at most 1000 characters, AI tag), result.json
   with `message` for the chat and `no_push`.
+
+## 09:38 PST: the job runs
+
+- `t1772-send` got the yyz2-c21u08 lock at about 09:36 PST (after 5.6 min), staged (overlay-ok, start picture sha fa775f75…),
+  and started job `vshape-1` on the box at about 09:37 PST. Body at most 570 s: ends by about 09:48 PST.
+- ltx-rt is still at cbe00d7cae34 (fetched 09:37 PST): the land branch needs no rebase so far.
+- Next: when `state/runs/6999/t1772-send.rc` exists: read `/home/smarton/fasth3/data/t1772/jobs/vshape-1.log`, run
+  `tt-project/harness/bin/fasth3-cpu /home/smarton/fasth3/tt-metal/python_env/bin/python tt-project/t1772/read1772.py`,
+  ROWS note, then the land steps above.
