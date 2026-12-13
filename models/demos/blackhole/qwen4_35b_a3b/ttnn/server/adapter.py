@@ -1044,6 +1044,13 @@ class Qwen4MTPForCausalLM:
                 self._release_lane(lane)
                 raise
         self.stats.prefills += 1
+        tm = getattr(res, "timings", None) or {}
+        chunks = [v for k, v in tm.items() if k.startswith("chunk")]
+        logger.info(
+            "[qwen4] prefill phases lane=%d pre=%.2f begin=%.2f (backend %.2f restore %.2f) chunks=%d sum %.2f finish=%.2f total=%.2f s",
+            lane, tm.get("pre_s", 0.0), tm.get("begin_s", 0.0), tm.get("backend_begin_s", 0.0), tm.get("restore_s", 0.0),
+            len(chunks), sum(chunks), tm.get("finish_s", 0.0), tm.get("total_s", 0.0),
+        )  # fmt: skip
         return int(res.first_token)
 
     def _bind_and_prefill(self, lane, ids, vision=None, tag=None, h=None, reserve=None):

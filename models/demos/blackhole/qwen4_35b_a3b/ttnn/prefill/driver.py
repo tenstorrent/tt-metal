@@ -461,6 +461,7 @@ class PrefillDriver:
         = the logical pages ``[lo, hi)`` taken from the free list for this request (None: no new page, or no paged pool); the adapter's hook zeroes the draft rows of exactly those pages and of the lane's draft page.  A raise
         gives the slot back and propagates (the adapter releases the pages).
         """
+        t_begin = time.perf_counter()
         prompt = np.asarray(prompt_ids, dtype=np.int64)
         if vision is not None and vision.n != prompt.size:
             raise ValueError(f"vision prompt covers {vision.n} tokens, the prompt has {prompt.size}")
@@ -487,13 +488,18 @@ class PrefillDriver:
                 raise
         self.state[request_id] = State.PREFILLING
         job = PrefillJob(self, request_id, prompt, plan, binding, vision, on_chunk)
+        job.timings["pre_s"] = time.perf_counter() - t_begin  # slot bind + page reserve + on_reserve
         try:
+            t0 = time.perf_counter()
             if start:
                 self.backend.begin(binding, tail=prompt[start - NGRAM_TAIL : start].copy())
             else:
                 self.backend.begin(binding)
+            job.timings["backend_begin_s"] = time.perf_counter() - t0
+            t0 = time.perf_counter()
             if restore is not None:
                 restore(binding)
+            job.timings["restore_s"] = time.perf_counter() - t0
             tail = self.ple.initial_tail() if self.ple else None
             if tail is not None and start:
                 tail = prompt[start - tail.size : start].copy()
@@ -502,6 +508,7 @@ class PrefillDriver:
         except BaseException:
             self._fail(binding, State.FAILED)
             raise
+        job.timings["begin_s"] = time.perf_counter() - t_begin
         return job
 
     def prefill_forward(self, prompt_ids: Sequence[int], request_id: str, **kw) -> PrefillResult:
@@ -531,14 +538,22 @@ class PrefillDriver:
             self._cancel.discard(binding.request_id)
 
 
-
 class PrefillJob:
     """D-628: ONE request's prefill between ``backend.begin`` and ``backend.finish``, resumable: ``step(until)`` runs the plan's chunks whose end is <= ``until`` (``None`` = all of them),
     ``finish()`` = head + hand-off.  A server that interleaves decode steps between the chunks of a long prompt keeps the job between calls (the carries stay in the backend: pool them before the
     first decode capture, ``persist_guard.POOLED``).  A scheduler budget must cut on a plan boundary (the plugin's ``prefill_chunk_alignment`` = the chunk grid); a cut inside a chunk raises.
     A failure or a cancel in ``step`` / ``finish`` releases the lane exactly like the one-call ``prefill_forward``."""
 
-    def __init__(self, driver: "PrefillDriver", request_id: str, prompt: np.ndarray, plan: list, binding: Binding, vision, on_chunk):
+    def __init__(
+        self,
+        driver: "PrefillDriver",
+        request_id: str,
+        prompt: np.ndarray,
+        plan: list,
+        binding: Binding,
+        vision,
+        on_chunk,
+    ):
         self.d, self.request_id, self.prompt, self.plan, self.binding = driver, request_id, prompt, plan, binding
         self.vision, self.on_chunk = vision, on_chunk
         self.i = 0  # index of the next chunk in ``plan``
@@ -578,7 +593,9 @@ class PrefillJob:
                 rows = None
                 if d.ple:
                     rows, self.tail = self.nxt.result()
-                    if not c.last:  # overlap: the next chunk's host lookup runs while this chunk is on the device (and while the decode steps between two calls run)
+                    if (
+                        not c.last
+                    ):  # overlap: the next chunk's host lookup runs while this chunk is on the device (and while the decode steps between two calls run)
                         n = plan[c.index + 1]
                         self.nxt = d.ple.submit(self.prompt[n.start : n.end], self.tail)
                 t0 = time.perf_counter()
@@ -601,7 +618,9 @@ class PrefillJob:
         if self.closed or not self.done:
             raise ValueError(f"prefill job {self.request_id}: finish at chunk {self.i} of {len(self.plan)}")
         try:
+            t0 = time.perf_counter()
             token, report = d.backend.finish(self.binding, self.prompt.size)
+            self.timings["finish_s"] = time.perf_counter() - t0  # head + hand-off
             missing = sorted(set(handoff_names(d.layer_types)) - set(report) - {"position", "lane_live"})
             if missing:
                 raise HandoffIncomplete(
@@ -615,7 +634,9 @@ class PrefillJob:
         d.state[self.request_id] = State.DONE
         d._cancel.discard(self.request_id)
         self.timings["total_s"] = time.perf_counter() - self.t_start
-        return PrefillResult(self.request_id, int(token), int(self.prompt.size), self.binding.user, self.plan, report, self.timings)
+        return PrefillResult(
+            self.request_id, int(token), int(self.prompt.size), self.binding.user, self.plan, report, self.timings
+        )
 
     def abort(self) -> None:
         """The caller gives the job up (engine reset, scheduler abort): lane released, state zeroed."""
