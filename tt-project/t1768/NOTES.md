@@ -174,7 +174,7 @@ project (`ttp note --reply bcf088e01e1a5835`), receipt o772, result.json.
 - rc 6 from the sender with no row: quote the job log's first error line and last 20 lines; no second job without the
   coordinator's word (the 09:47 PST update allows one job).
 
-## Result at 10:30 PST 12-13: confirms (task over, hand-off `done`)
+## Result at 10:22 PST 12-13: confirms (task over, hand-off `done`)
 
 The one job ran on yyz2-d30u08 from 10:06:57 PST, 156 s, rc 0, three seeds (box seconds booked by the sender).
 ltx-rt tip cbe00d7cae34, HyperFlow 8 forwards, ref2va, the serving project's sheet case, 1344x768, 243 frames,
