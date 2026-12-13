@@ -164,3 +164,5 @@ Jobs of this run (yyz2-d35u02, each under `ttp lock yyz2-d35u02`, released betwe
 - job d (after the picture ROWS note): sol6lofi text 3 seeds; stock and sol6 on first+last seeds 42 and 43.
 - picture chains: `pic1736.sh sol5d1`, `pic1736.sh sol6lofi`, `pic1736.sh sol6 ex4s-n243-f6-e` (cell fl10).
 VBench of sol6 and stock: chain pic1736sol2 (run 6806) on yyz2-c21u08, logs post/vb/*.log (0 bytes at 23:35 PST).
+
+- 23:37 PST: picture ROWS note of sol6 sent (does not hold: 19 seed reads over; lines per seed, background, pairs path). Look folder rebuilt: 6 clips, 7 pair files, first+last seed 44 side-by-side by pairfl1736.sh. Job c (sol5d1, detached as job1736c, budget 300) waits on the lane lock held by task 1735 since 23:31 PST. Next: when job1736c.rc exists: fetch1736.sh sol5d1, rows1736.py, pic1736.sh sol5d1 detached, ROWS note; then job d (sol6lofi text 3 seeds; stock and sol6 first+last seeds 42, 43).

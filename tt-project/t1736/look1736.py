@@ -147,6 +147,9 @@ def main():
                 lines.append(f"  pairs/{dst.name}")
         else:
             skipped.append(f"pair videos of arm {a}: not every seed's file in {look}")
+        for q in sorted((L / "pairs").glob(f"pair-A-stock-vs-{a}-{name}-first-last-s*.mp4")):
+            # made by pairfl1736.sh from the two exported clips: full size (2688x768), the stock clip's sound
+            lines.append(f"  pairs/{q.name}   first + last picture (ex4), full size, the stock clip's sound")
         if there(D / "post" / f"RULE-{pair}.txt"):
             put(D / "post" / f"RULE-{pair}.txt", L / "rows" / f"RULE-TABLE-{a}-vs-A.txt")
             ruled.append((a, lab, what))
