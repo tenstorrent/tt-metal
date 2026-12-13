@@ -20,7 +20,7 @@ from helpers.constraints import (
     get_valid_dest_indices,
 )
 from helpers.data_format_inference import infer_data_formats, unpacks_to_dest
-from helpers.format_config import DataFormat
+from helpers.format_config import DataFormat, InputOutputFormat
 from helpers.golden_generators import (
     FACES_PER_TILE,
     TILE_DIMENSIONS,
@@ -498,4 +498,35 @@ def test_pack_block_smoke(
         dest_sync,
         dest_index,
         pack_block=PACK_BLOCK_PLAIN,
+    )
+
+
+@skip_for_wormhole
+@parametrize(
+    formats=[
+        InputOutputFormat(DataFormat.Float16_b, DataFormat.Tf32),
+        InputOutputFormat(DataFormat.Float32, DataFormat.Tf32),
+    ],
+    dest_acc=[DestAccumulation.Yes],
+    input_dimensions=[[32, 32], [64, 64]],
+    relu_type=[PackerReluType.NoRelu],
+    dest_sync=[DestSync.Half, DestSync.Full],
+    dest_index=[0],
+)
+def test_pack_tf32_output(
+    formats,
+    dest_acc,
+    input_dimensions,
+    relu_type,
+    dest_sync,
+    dest_index,
+):
+    """A Tf32 output from a 16-bit and from a 32-bit input: the L1 tile size and the read count of Tf32 are 4096 bytes (DataFormat.Tf32.size is 4 on Blackhole)."""
+    test_pack(
+        formats,
+        dest_acc,
+        input_dimensions,
+        relu_type,
+        dest_sync,
+        dest_index,
     )
