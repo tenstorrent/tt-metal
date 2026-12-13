@@ -287,3 +287,11 @@ Exact next steps (the wake):
 2. After `t1763eposts.done`: lufs1763.py for man-cardp7 pier-cardp7 man-v1tp7 against man-card pier-card man-v1t (va-s42..44): dB of the 7 that come through, peaks, similarity within 0.05; apply the rule above (>= 4 dB: the reference's level; < 2 dB: the file's own level). Note `ROWS card level:` and the note on 2b9d3a9ed93d77b2 with the verdict.
 3. After `t1763dposts.done`: `shadow1763.sh 8l man woman`, `shadow1763.sh 12l man`, simrows; a second settings note.
 4. `ttp obligation receipt o740` once the settings rows are delivered and checked; result.json with cells swap, settings-8fwd; settings-2pass unrunnable.
+
+## Task #1763 state at 07:56 PST 12-13 (run 6975 hand-off: `waiting` on job e's rows)
+
+- Settings rows of the 8-forward arm are read and delivered (07:52 PST): note `ROWS card settings:` and reply 79fdfccebf78e950 on the serving project's thread 2b9d3a9ed93d77b2. Cross-gender voice not taken (man+female voice sB 0.032/0.040/0.014; woman+male voice sA 0.060/0.132/0.102; 0 of 3 at 0.68 on both); man+male voice 0.767/0.823/0.735; words 11 of 11 on all 9 clips; 17.14 s a clip. Man's picture, voice arms: 8 line misses against 13 at 6 forwards (P-A va sf s43, P-B2 va-s42 f24, P-B1 va-s44 f120 -3.08, P-A vb sf s43, P-A vb wl s43, P-B2 vb-s42 f8 and f24, P-B1 vb-s44 f120 -4.35); background ratio va 1.052, vb 1.013 (line 1.10; 6 forwards va 1.185): passes now. Rule C-voice: not taken. Rule C-picture: not cleared. Sound: clipped share 0; man va RMS -27.2 dBFS against v1t -22.6. Table: /home/smarton/fasth3/data/voice-cardfile/c8/table.md (made by `tmp/shadow1763.sh 8 man woman`; in it "card" means the 8-forward arm).
+- Not done for the 8-forward arm: the luma fit (`boxluma1760.sh man-card8`, then `shadow1763.sh 8 man woman` again), the side-by-side look at the sheets, LUFS rows of man-card8/woman-card8.
+- Card level: interim sent (07:54 PST): note `ROWS card level (interim ...)` and reply f8e26df23a5d11d1 on 2b9d3a9ed93d77b2 (with the camera-motion point for the A/B on f201). The verdict note is still owed: after job e's rows, by the rule written above.
+- Job e took the box lock at about 07:50 PST; job d follows it in the chain.
+- Obligation o740: progress recorded 07:54 PST; the receipt is owed once the LCM rows and the level verdict are delivered and checked.
