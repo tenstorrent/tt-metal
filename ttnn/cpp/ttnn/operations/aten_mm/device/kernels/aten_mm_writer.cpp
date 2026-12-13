@@ -155,8 +155,9 @@ FORCE_INLINE void writer_load_b_window(
 
 // The K-streamed B ring's transaction ids on NoC1 (one per ring slot, this RISC's alone there on the 2D maps).
 constexpr uint32_t B_RING_TRID0 = 1;
-// The residual ring's transaction ids (one per slot), above the A panel slices' (1..8) and the B ring's.
-constexpr uint32_t RESIDUAL_TRID0 = 13;
+// The residual ring's transaction ids (one per slot), the top ones: above the A panel slices' (1..8) and the B ring's.
+constexpr uint32_t RESIDUAL_TRID0 = NOC_MAX_TRANSACTION_ID + 1 - aten_mm_args::cb::RESIDUAL_SLOTS;
+static_assert(RESIDUAL_TRID0 > 8, "aten_mm: the residual ring's transaction ids overlap the A slices'");
 
 // B NoC balance: see the header comment.
 FORCE_INLINE void resync_noc_reads_after_reader() {

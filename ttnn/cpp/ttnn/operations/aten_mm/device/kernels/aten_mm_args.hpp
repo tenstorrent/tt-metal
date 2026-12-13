@@ -25,7 +25,7 @@ constexpr uint32_t A_LANDED = 10;
 constexpr uint32_t RESIDUAL = 11;    // the epilogue's residual tiles (the writer reads them, compute adds them)
 constexpr uint32_t LAST = RESIDUAL;  // highest id, checked against hal::get_num_dataflow_buffers()
 // cb::RESIDUAL's ring: this many epilogue chunks, each in a slot of EPI_CHUNK_TILES pages (a chunk may hold fewer).
-constexpr uint32_t RESIDUAL_SLOTS = 2;
+constexpr uint32_t RESIDUAL_SLOTS = 4;
 }  // namespace cb
 
 // Kernel order in the ProgramDescriptor (= handle in the cached Program).
