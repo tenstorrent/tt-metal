@@ -100,6 +100,7 @@ from ttnn._ttnn.multi_device import (
     SubcontextId,
     init_distributed_context,
     is_initialized as distributed_context_is_initialized,
+    finalize as distributed_context_finalize,
     get_rank as distributed_context_get_rank,
     get_size as distributed_context_get_size,
     barrier as distributed_context_barrier,

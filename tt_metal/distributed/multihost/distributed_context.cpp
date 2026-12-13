@@ -118,6 +118,12 @@ bool DistributedContext::is_initialized() {
     return false;
 }
 
+void DistributedContext::finalize() {
+#if defined(OPEN_MPI)
+    MPIContext::finalize();
+#endif
+}
+
 DistributedContextId DistributedContext::id() const { return id_; }
 
 /* -------------------- DistributedContext ID generation --------------------- */
