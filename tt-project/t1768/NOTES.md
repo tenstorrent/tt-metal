@@ -154,3 +154,22 @@ project (`ttp note --reply bcf088e01e1a5835`), receipt o772, result.json.
   raw frame 0 and against the start picture; the serving project's rows beside: seed 44 f24 shadows/highlights
   -6.8/-6.2, mean -8.5, f120 mean -9.6); one reply `ttp note --reply bcf088e01e1a5835` with the row and thanks;
   `ttp obligation receipt o772`; final result.json. No second job, no authors' render, no code task.
+
+## State at 10:09 PST 12-13 (the one job runs; hand-off `waiting`)
+
+- Clock fix: the section above was written at about 10:04 PST, not 10:12 (the sender's own log lines carry the time).
+- Launched 10:05 PST: `ttp detach hf1768` (run 7005; log and rc: tt-project/state/runs/7005/hf1768.log, hf1768.rc).
+  It got the yyz2-d30u08 lock after 1 min (behind task 1771's read-only pull), staged tree-cbe00d7cae34 (7 files not
+  linked, 0.4 MB sent) and started job hf1768-tip at 10:06:57 PST (budget 570 s, seeds 44, 42, 43, box load1 5.46).
+  Ledger entry 9967 covers the tree and t1768/ on the box (expires in 24 h). Scripts: commit bfa4d4716fbb.
+- Obligation o772: progress sent at 10:06 PST (next by about 12:05 PST unless the receipt goes first).
+- The wake (standard: it judges the row): `ttp detach --check tt-project/state/runs/7005/hf1768.rc`; then
+  `cut -c1-900 /home/smarton/fasth3/data/hf-ref2v-dark/out/tip/read.jsonl` and
+  `grep -E "T1768 (ROW|loaded|stops)|job1768" /home/smarton/fasth3/data/hf-ref2v-dark/jobs/hf1768-tip.log`.
+  Rule for the first word: 'confirms' if seed 44's frame 24 against the start picture (fit shadows and highlights,
+  and the mean) reads 5 to 8 levels darker; say beside it what raw frame 0 reads against the picture, since the serving
+  project's frame 0 is the pinned picture and ours is the decode's own frame. Then the note `ROWS hf ref2v confirm:`,
+  one reply `ttp note --reply bcf088e01e1a5835`, `ttp obligation receipt o772`, final result.json (`message` for chat
+  c3897f6, cells hf-ref2v-tip, cells_unrunnable hf-ref2v-defaults-off and hf-ref2v-authors, no_push).
+- rc 6 from the sender with no row: quote the job log's first error line and last 20 lines; no second job without the
+  coordinator's word (the 09:47 PST update allows one job).
