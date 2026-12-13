@@ -105,3 +105,38 @@ State at 09:00 PST 12-13 (run 6995):
   above), `ROWS stream 3+2:` note with 1 and 2, the reply with 3, `SENT stream 3+2:` note, `ttp obligation receipt o779`,
   remove this task's files on the box under its lock (own files only, `find -xdev`), `ttp machines change close 9961`,
   hand off done with `message` and cells stream32-s42, stream32-s43, stream32-s44, stream32-seconds.
+
+## Result at 10:40 PST 12-13 (run 7025): 3 small + 2 full holds
+
+- Verdict by RULE-1771.txt: 3 small + 2 full is better than the as-served clip on every rule figure on each of seeds
+  42, 43 and 44, and level with 4 small + 2 full. No miss.
+- Seconds a clip (seeds 42 / 43 / 44, residue 0.000 on every row): 3 + 2 8.38 / 8.38 / 8.36 (mean 8.37, load 14-16);
+  as served 9.26 / 9.27 / 9.25 (9.26, load 21-30); 4 + 2 9.05 / 9.09 / 9.07 (9.07, load 12-14). Gap to 8.0 s: +0.37 s.
+- Stage split of 3 + 2, seed 42: 3 x 0.670 = 2.01 + 2 x 1.869 = 3.74 + upscale 0.28 + between 0.26 + encodes 0.46 +
+  decodes 1.56 + rest 0.07 = 8.38.
+- Rule-encode rows, seeds 44 / 42 / 43, as served | 4 + 2 | 3 + 2:
+  - text flicker 0.42/0.41/0.41 | 0.29/0.29/0.28 | 0.30/0.28/0.27; leaves 0.31/0.30/0.31 | 0.25/0.23/0.23 | 0.24/0.23/0.23
+  - largest luma offset -7.71/-7.83/-7.83 | -5.9/-6.0/-5.7 | -5.85/-5.97/-5.85
+  - sharpness f8, f24: 0.83,0.84 / 0.85,0.83 / 0.83,0.82 | 0.95,1.06 / 0.96,1.00 / 0.98,1.02 | 0.91,1.04 / 0.99,1.00 / 1.01,1.02
+  - last-frame offset -7.11/-7.16/-7.27 | -5.2/-5.3/-5.2 | -5.23/-5.42/-5.36; PSNR to the last picture 27.6-27.7 | 28.8-28.9 | 28.7-28.8 dB
+  - pulse as delivered 0.142/0.145/0.133 | 0.104/0.103/0.099 | 0.106/0.103/0.103; background: still camera on every clip
+  - absolute bars of task 1712's RULE.txt: as served misses A, B1, B2, B3; 3 + 2 misses A, B1, B3 (as 4 + 2 does).
+- Equal encode means (text | leaves | pulse): as served 0.256 | 0.197 | 0.084; 4 + 2 0.188 | 0.159 | 0.070;
+  3 + 2 0.188 | 0.159 | 0.073; Console 0.235 | 0.222 | 0.008.
+- VBench subject / background / imaging means: as served 0.980 / 0.987 / 0.782; 3 + 2 0.979 / 0.987 / 0.784 (largest
+  drop: subject -0.0012 on seed 43). Not a rule figure; no floor on record for this job kind.
+- Stills (my read of sheet-1771-s{42,43,44}.png at frames 8, 24, 120, 235; no person watched a clip): no seam or
+  artifact in 3 + 2; fur at frames 8 and 24 sharper than as served, level with 4 + 2; at frame 120 the arms differ in
+  content (a blink), a different motion path.
+- Sent: `ROWS stream 3+2:` note (text: tt-project/state/runs/7025/rows.txt); keys to the serving project as note
+  162008de7ee76d30 (reply to 41be99d1121d657c); `SENT stream 3+2:` note; obligation o779 receipt filed.
+- Box: this task's files on yyz2-d30u08 (in/t1771, bin/job1771.sh, tasks/t1771.env, t1771, jobs/t1771-*) removed at
+  10:36 PST under the box's lock; tree-3dba04a274bc kept because running task 1769's tasks/t1769.env names it
+  (ledger entry 9974, ends 12-16 10:37 PST; 9961 closed). The removal command's guard was chained with `;`, so the
+  removal ran though the guard returned 1 (its process check matches the command's own shell); the read-only look two
+  minutes before had shown no link and no process, and only the six paths of this task went.
+- Tables: /home/smarton/fasth3/data/stream-3p2/SECONDS.md, measures/em-b1771/TABLE.md, eq/EQ.md. Pairs and sheets:
+  /home/smarton/fasth3/private/eros-mystic-levers/pair-em-b1771-s{42,43,44}.mp4, pair-42v32-1771-s{42,43,44}.mp4,
+  sheet-1771-s{42,43,44}.png.
+- Left for a later task: 2 small + 2 full (about 7.70 s by the split, not rendered); serving 3 + 2 waits on the owner's
+  agent's word after the serving project's one-box proof and the agent's look.
