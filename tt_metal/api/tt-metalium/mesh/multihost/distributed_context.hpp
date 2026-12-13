@@ -165,6 +165,13 @@ public:
     // Returns true if the distributed context has already been initialized.
     static bool is_initialized();
 
+    // Finalizes MPI if TT-Metal initialized it and it is not finalized yet; otherwise does nothing. TT-Metal also
+    // finalizes it from an atexit handler, which _exit() skips, so a process that ends with _exit() calls this first.
+    // Call it on every rank, from the thread that initialized MPI, once no other thread is in MPI: MPI_Finalize waits
+    // for every rank of the job, those of other subcontexts included. Complete every isend and irecv request first, as
+    // MPI_Finalize requires. No MPI call may follow it, including the barrier that closing a mesh device runs.
+    static void finalize();
+
     DistributedContextId id() const;
 
     //--- Topology ------------------------------------------------------------
