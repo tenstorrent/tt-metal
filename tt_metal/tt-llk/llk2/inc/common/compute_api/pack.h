@@ -23,6 +23,10 @@
 // from the Dest format to dst's format; which conversions it can do, and which formats L1 can accumulate in
 // (Float32, Float16_b, Float16), are checked at compile time (resolver/pack.h).
 //
+// untilize (llk2.ext.untilize): src's tile row as 32 row-major rows. To a tiled dst, src is a copy<.untilize> result
+// (2..4 tiles; 1.0's fast_untilize). To a row_major_cols window of the whole row (row_major_cols<N>(out, 0)), src is
+// ordinary Dest tiles (1..8) written behind copy<.dest_remap> (1.0's pack_untilize, block_ct_dim = full_ct_dim).
+//
 // sum_tiles: dst is one 32x32 tile, whatever src's tile grid, and every tile of src goes to it: the first as l1_acc
 // says (Off: over dst, On: added to dst, Runtime: the argument), every later one added to dst by the packer's L1
 // accumulation. dst ends as the elementwise sum of src's tiles (plus what it held, when the first tile accumulated),
@@ -84,7 +88,8 @@ inline __attribute__((always_inline)) auto pack(const Tensor<Dst, RD>& src, cons
         "packer can convert it to");
     static_assert(
         ok.modifiers, "pack adds into L1 (l1_acc On or Runtime, or sum_tiles) only in Float32, Float16_b or Float16, and not into 1x32 tiles; untilize takes one tile row "
-        "of 2, 3 or 4 Float16_b tiles with a 16-bit Dest and no other modifier");
+        "of 2, 3 or 4 Float16_b tiles (a copy<.untilize> result, to a tiled dst) or of 1..8 (Dest tiles, to a row_major_cols window of the whole row) "
+        "with a 16-bit Dest and no other modifier");
     static_assert(
         ok.runtime,
         "pack takes a run-time size as tile rows, or as the tile columns of one tile row: src's, as the op that wrote it returned it, and then also dst's "

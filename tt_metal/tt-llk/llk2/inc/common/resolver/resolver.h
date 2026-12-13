@@ -102,7 +102,7 @@ constexpr Resolved resolve(const OpApi<Mods>& api, const Spec& in0, const Spec& 
 }
 
 /// Whether a call with these modifiers takes a row-major operand (a row_major_cols window, tensor/tensor.h): only a
-/// copy with tilize.
+/// copy with tilize (src), and a pack with untilize (dst; llk2.ext.untilize).
 template <class Mods>
 constexpr bool takes_row_major(const Mods&)
 {
@@ -112,6 +112,11 @@ constexpr bool takes_row_major(const Mods&)
 constexpr bool takes_row_major(const copy_modifiers& mods)
 {
     return mods.tilize;
+}
+
+constexpr bool takes_row_major(const pack_modifiers& mods)
+{
+    return mods.untilize;
 }
 
 /// An op's accepts, with the rule every op shares: a row-major operand is refused (layout) unless the call takes one.

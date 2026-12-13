@@ -35,7 +35,11 @@
 // of 64, 96 or 128 datums, one after another: dst's pages hold the same bytes LLK 1.0's fast_untilize writes. Float16_b
 // in and out, a 16-bit Dest, no other modifier (LLK 1.0's fast_untilize domain on Blackhole).
 //
-// Not ported: untilize of other formats and wider rows, other tile sizes, a window of a wider tile grid as dst (several tile rows of some of a
+// Untilize of ordinary Dest tiles (pack_modifiers::untilize with dst a row_major_cols window, llk2.ext.untilize): src is
+// one tile row of 1..8 tiles written behind copy<.dest_remap>, dst the window of the whole row (row pitch = its width),
+// the bytes of LLK 1.0's pack_untilize_block / pack_untilize_dest with block_ct_dim = full_ct_dim. Float16_b, 16-bit Dest.
+//
+// Not ported: untilize of other formats and wider rows, a block narrower than the output row (full_ct_dim > block_ct_dim), other tile sizes, a window of a wider tile grid as dst (several tile rows of some of a
 // tensor's tile columns: PackPlan has no tile-row step).
 
 #pragma once
@@ -169,12 +173,21 @@ constexpr bool pack_tiny_dst(const Spec& src, const Spec& dst)
 /// accepts: see the file comment.
 /// pack<.untilize>: src and dst one tile row of 2..4 Float16_b tiles (dst's tiles are its pages), a 16-bit Dest, no
 /// other modifier and no run-time size.
+/// pack<.untilize> to a row_major_cols window (the form of ordinary Dest tiles, 1.0's pack_untilize): 1..8 tiles, the
+/// window the whole row (its pitch its width: the rows follow each other in L1), otherwise as above.
+inline constexpr std::uint32_t pack_untilize_tiles_max = 8; ///< 1.0's block_ct_dim bound (not dense)
+
 constexpr bool pack_untilize_accepts(const Spec& src, const Spec& dst, const pack_modifiers& mods, const KernelSettings& settings)
 {
     const std::uint32_t tiles = src.shape.sizes[TileX];
-    return src.format == DataFormat::Float16_b && dst.format == DataFormat::Float16_b && !settings.dest_fp32 && src.shape.sizes[TileY] == 1 &&
-           tiles >= 2 && tiles <= 4 && has_default_tiles(dst.shape) && !mods.relu && mods.l1_acc == Toggle::Off && !mods.sum_tiles &&
-           !has_runtime_size(src) && !has_runtime_size(dst);
+    const bool common = src.format == DataFormat::Float16_b && dst.format == DataFormat::Float16_b && !settings.dest_fp32 && src.shape.sizes[TileY] == 1 &&
+                        has_default_tiles(dst.shape) && !mods.relu && mods.l1_acc == Toggle::Off && !mods.sum_tiles && !has_runtime_size(src) &&
+                        !has_runtime_size(dst);
+    if (is_row_major(dst))
+    {
+        return common && tiles >= 1 && tiles <= pack_untilize_tiles_max && dst.row_major_pitch == tiles;
+    }
+    return common && tiles >= 2 && tiles <= 4;
 }
 
 constexpr Accepts pack_accepts(const Spec& src, const Spec& dst, const pack_modifiers& mods, const KernelSettings& settings)
@@ -244,6 +257,7 @@ constexpr Plan pack_plan(const Spec& src, const Spec& dst, const pack_modifiers&
         .in_format  = config.in0.format,
         .dest_fp32  = is_32bit_format(src.format),
         .sum_tiles  = mods.sum_tiles,
+        .untilize_tiles = mods.untilize && is_row_major(dst),
     };
     return {.in0 = {}, .in1 = {}, .walk = {}, .math = {}, .pack = pack, .work = work};
 }

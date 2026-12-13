@@ -23,6 +23,12 @@
 //   const auto y = llk::copy<copy_modifiers{.untilize = true}>(src, acc);
 //   llk::pack<pack_modifiers{.untilize = true}>(y, dst);                    // dst: src's row as 32 row-major rows
 //
+// .dest_remap (llk2.ext.untilize): turn Dest's address remap on before writing, once per kernel launch, for a later
+// pack<.untilize> of acc's ordinary tiles to a row_major_cols window (1.0's pack_untilize); .untilize implies it. Ask
+// for it on the launch's first math op: the remap must not change under live Dest data (resolver/modifiers.h).
+//   const auto y = llk::copy<copy_modifiers{.dest_remap = true}>(src, acc);
+//   llk::pack<pack_modifiers{.untilize = true}>(y, llk::row_major_cols<N>(out, 0));  // out: N tiles, the whole row
+//
 // Tile i of src goes to tile i of acc. Replaces 1.0's copy_tile / copy_block (+ copy_init) and transpose_wh_tile
 // (+ transpose_wh_init).
 //

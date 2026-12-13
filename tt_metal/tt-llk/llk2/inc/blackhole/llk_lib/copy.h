@@ -49,6 +49,10 @@
 // turns Dest's address remap on, once per kernel launch (copy_enable_dest_remap): a departure from the shape, as
 // matmul's configure record is, because the mode must not change under a Dest access in flight (1.0 waits for every
 // unit and for pack to give back Dest each time; here only the first call of a launch, when nothing of it is in flight).
+// copy_modifiers::dest_remap turns it on the same way for an ordinary copy whose tiles a pack<.untilize> of Dest tiles
+// reads (1.0's pack_untilize). The remap is a permutation of Dest rows within every 64 rows that every unit applies
+// alike (tt-isa-documentation, Dst.md: Adj16), so it changes nothing for the other ops; a section zeroed under one
+// mapping is zero under the other.
 //
 // Straight to Dest (unpack.h, "Unpack to Dest"). Math tells the unpacker where to write and waits until it has:
 //   1. wait until math's own earlier Dest writes are done (semaphore MATH_DONE, math_done_sync: posted from the math
@@ -137,6 +141,7 @@ struct copy_params
     bool add_zero;            ///< through SrcA into a 32-bit Dest, plain: ELWADD SrcA + a cleared SrcB bank, not MOVA2D
                               ///< (resolver/copy.h copy_adds_zero; see copy_through_fpu)
     bool untilize = false;    ///< through SrcA into a 16-bit Dest: place the faces as pack<.untilize> reads them (copy_untilize_tile)
+    bool dest_remap = false;  ///< turn Dest's address remap on first, once per launch (copy_enable_dest_remap)
 };
 
 /// The Plan of a copy as math parameters.
@@ -153,6 +158,7 @@ constexpr copy_params copy_params_from(const Plan& plan)
         .tilize       = plan.in0.layout == Layout::RowMajor,
         .add_zero     = plan.in0.to == Where::SrcA && plan.in0.layout != Layout::RowMajor && !plan.math.transpose_faces && plan.math.dest_fp32,
         .untilize     = plan.math.untilize,
+        .dest_remap   = plan.math.dest_remap,
     };
 }
 
@@ -504,6 +510,10 @@ inline __attribute__((always_inline)) void copy_configure()
     // Src zero flag, copy's own (copy_src_zero_flag: 1.0's copy_init). SrcB is unused, but as tilize's scratch
     // (copy_tilize_tile). Every later FPU op's configure writes its own flag, so nothing leaks past the copy.
     configure_math_formats<P.dest_fp32, P.src_a_format, P.src_a_format, copy_src_zero_flag(P)>();
+    if constexpr (P.dest_remap)
+    {
+        copy_enable_dest_remap(); // the first call of the launch only (copy_dest_remap_on)
+    }
     if constexpr (!P.to_dest)
     {
         // Address modifiers: on by eight rows between a transfer's MOVA2Ds (ELWADDs: SrcB too), back to 0 after its last.

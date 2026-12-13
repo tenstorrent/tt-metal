@@ -184,6 +184,7 @@ constexpr Plan copy_plan(const Spec& src, const Spec&, const copy_modifiers& mod
         .format          = config.in0.format,
         .transpose_faces = mods.transpose,
         .untilize        = mods.untilize,
+        .dest_remap      = mods.untilize || mods.dest_remap,
     };
     return {
         .in0  = src_plan,

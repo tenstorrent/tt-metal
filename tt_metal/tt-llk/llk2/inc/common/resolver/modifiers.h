@@ -81,6 +81,12 @@ struct copy_modifiers
     /// Dest tensor is then only pack<.untilize>'s input. One tile row of 2, 3 or 4 tiles, Float16_b, a 16-bit Dest
     /// (resolver/copy.h, llk_lib/copy.h). LLK 1.0's fast_untilize math (llk_math_fast_untilize.h)
     bool untilize = false;
+    /// turn Dest's address remap on (once per kernel launch, on the first call that asks; extension llk2.ext.untilize)
+    /// before writing: the strided read of a later pack<.untilize> of ordinary Dest tiles needs it (LLK 1.0's
+    /// pack_untilize_init / pack_untilize_dest_init: llk_math_reconfig_remap(true)). The remap permutes Dest rows the
+    /// same way for every unit, so it changes nothing else; it must not change under Dest data that is still live,
+    /// so ask for it on the launch's first math op (and on any later one, where it is a no-op). .untilize implies it
+    bool dest_remap = false;
 };
 
 /// Modifiers of every SFPU function (vec_silu, vec_tanh, vec_exp, ...): one family, one struct. What a function does
@@ -113,8 +119,10 @@ struct pack_modifiers
 {
     bool relu      = false;       ///< ReLU on the way out: negatives become 0 (the packer's ZERO_RELU mode)
     Toggle l1_acc  = Toggle::Off; ///< add into what is already in L1 instead of overwriting it (the packer's L1 accumulation, Pack_L1_Acc)
-    bool untilize  = false;       ///< write rows instead of tiles (extension llk2.ext.untilize): dst's pages get src's tile row
-                                  ///< as 32 row-major rows. src must be a copy<.untilize> result (resolver/pack.h)
+    bool untilize  = false;       ///< write rows instead of tiles (extension llk2.ext.untilize): src's tile row as 32 row-major
+                                  ///< rows. To a tiled dst: src must be a copy<.untilize> result (1.0's fast_untilize). To a
+                                  ///< row_major_cols window: src is ordinary Dest tiles written behind copy<.dest_remap> (1.0's
+                                  ///< pack_untilize). resolver/pack.h
     bool sum_tiles = false;       ///< dst is one tile: every tile of src is added up into it, in dst's format in L1 (the packer's
                                   ///< L1 accumulation from the second tile on). l1_acc then says what the first tile does:
                                   ///< Off overwrites dst (dst = the sum), On adds as well (dst += the sum)
