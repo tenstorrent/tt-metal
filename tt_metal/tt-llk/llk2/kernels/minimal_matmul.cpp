@@ -279,13 +279,13 @@ constexpr bool addcmul_one_pass = false;
 #endif
 
 constexpr std::uint32_t fp32_one = 0x3f800000u;
-// Which N blocks take the fused last K step: all but a core's last N block of an M block when that block runs K in
-// reverse (odd n: the DM kernels alternate the K order per N block). Measured, not derived: on v_526b638a (2 N
-// blocks per core) fusing that block costs ~17 us per M block (a stall the compute side does not cause: freeing
-// the in0/in1 slots or the bias early does not change it), while fusing the other blocks, and every block of the
-// variants with 1 or 3 N blocks per core, gains.
+// Which N blocks take the fused last K step: every block when a core has one N block per M block, else all but the
+// last N block of each M block (that one gets the separate epilogue pass). Measured, not derived: with 2 or 3 N
+// blocks per core, fusing the M block's last N block costs (v_526b638a ~17 us per M block; v_89c3cec5,
+// v_01a28afb gain 2.5 and 0.9 points by not fusing it), and freeing the in0/in1 slots or the bias early does not
+// change that; with one N block per core (v_b86cac23) fusing every block gains about 1.5 points.
 #ifndef LLK2_MM_FUSE_WHEN
-#define LLK2_MM_FUSE_WHEN(n_iter, n_blocks) (!((n_iter) + 1 == (n_blocks) && (n_iter) % 2 == 1))
+#define LLK2_MM_FUSE_WHEN(n_iter, n_blocks) ((n_iter) + 1 < (n_blocks) || (n_blocks) == 1)
 #endif
 
 } // namespace
