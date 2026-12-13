@@ -1,4 +1,5 @@
 #!/bin/bash
+KEY=${T1738_KEY:-pair}  # the chain key: names the tasks file, the label and the records folder
 # post1738.sh: after the pair chain of task 1738 (CPU only, the project host). Run as
 #   tt-project/harness/bin/fasth3-cpu tt-project/t1738/post1738.sh
 # 1) the measures of task 1713's rule lines 3 to 6 (the five commands of tt-project/t1713/measure1713w.sh, unchanged)
@@ -8,7 +9,7 @@
 #    difference videos (the recipe of tt-project/t1713/pairs1713.sh), an index page and the rows file.
 set -u
 R=/home/smarton/fasth3/tt-metal; P=$R/tt-project; H=$P/t1738
-D=/home/smarton/fasth3/data/flash-floor-79872; F=$D/out/pair; T=$D/tools; O=$D/measures.jsonl; A=$D/audio.jsonl
+D=/home/smarton/fasth3/data/flash-floor-79872; F=$D/out/$KEY; T=$D/tools; O=$D/measures.jsonl; A=$D/audio.jsonl
 L=/home/smarton/fasth3/private/flash-floor-79872
 PY=$R/python_env/bin/python
 PIC=/home/smarton/fasth3/data/t1444/frames/ex4-first.png; LAST=/home/smarton/fasth3/data/t1444/frames/ex4-last.png
@@ -16,7 +17,7 @@ mkdir -p $T "$L/pairs" "$L/tmp/w"
 for f in h3_clip_measures.py h3_bg_stability.py; do
   git -C $R show origin/ltx-rt:models/tt_dit/tests/models/ltx/tools/$f > $T/$f.tmp && mv $T/$f.tmp $T/$f || { echo "post: no $f"; exit 3; }
 done
-clip() { echo $F/t1738-pair-$1ex4s-n243-f6-e-s$2.mp4; }
+clip() { echo $F/t1738-$KEY-$1ex4s-n243-f6-e-s$2.mp4; }
 for s in 44 42 43; do
   a=$(clip b $s); b=$(clip n $s)
   [ -s $a ] && [ -s $b ] || { echo "post: clip missing, seed $s"; continue; }
@@ -34,7 +35,7 @@ for s in 44 42 43; do for x in b n; do
   c=$(clip $x $s); [ -s $c ] && $PY -I $P/t1713/audio1713k.py $c >> $A.tmp 2>> $D/measures.err
 done; done
 mv $A.tmp $A
-$PY -I $H/judge1738.py $F $O t1738-pair > $D/ROWS-pair.md.tmp 2> $D/judge.err && mv $D/ROWS-pair.md.tmp $D/ROWS-pair.md
+$PY -I $H/judge1738.py $F $O t1738-$KEY > $D/ROWS-pair.md.tmp 2> $D/judge.err && mv $D/ROWS-pair.md.tmp $D/ROWS-pair.md
 echo "post: judge rc=$? ($(grep -c '^VERDICT' $D/ROWS-pair.md 2> /dev/null) verdict lines)"
 FONT=/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf
 X8='lutrgb=r=min(val*8\,255):g=min(val*8\,255):b=min(val*8\,255),format=yuv420p'
