@@ -25,10 +25,16 @@
 // Configured state between calls (spec draft A1, compile-time scope form): in the K loop's fast paths the first K
 // block configures the subblock's matmul and pack plans once (llk::prepare_matmul, llk::prepare_pack) and every
 // subblock matmul and pack then runs with .kept = true: between them the threads run only those two plans. The next
-// K blocks of the N block keep it too (only dataflow calls between them). LLK2_MM_KEPT 0 configures on every call (as
-// base). (Replaces round 1's run-time tag, LLK2_KEEP_CONFIGURED.)
+// K blocks of the N block keep it too (only dataflow calls between them). (Replaces round 1's run-time tag,
+// LLK2_KEEP_CONFIGURED.) LLK2_MM_KEPT: 1 matmul and pack kept, 2 pack only, 0 configure on every call (as base).
+// Default by compiler, measured (integ/work/RESULT.md): stock sfpi (GCC 16) 1, -2.3 .. -4.1 points per variant vs 0;
+// Ivan's folding compiler (GCC 15) 0, where 1 costs up to 3 points on the variants with 2-3 N blocks per core.
 #ifndef LLK2_MM_KEPT
+#if defined(__GNUC__) && __GNUC__ >= 16
 #define LLK2_MM_KEPT 1
+#else
+#define LLK2_MM_KEPT 0
+#endif
 #endif
 
 #include <algorithm>
@@ -169,12 +175,16 @@ constexpr bool mm_kept = false; // negative control 2: two matmuls of different 
 #else
 constexpr bool mm_kept = true;
 #endif
+constexpr bool mm_kept_matmul = mm_kept && LLK2_MM_KEPT != 2;
 
 // Configures the H x W subblock's matmul and pack plans (spec A1): the K loop's subblocks then run kept.
 template <std::uint32_t H, std::uint32_t W, class A, class B, class O>
 inline __attribute__((always_inline)) void prepare_subblock(const A& a, const B& b, const O& o)
 {
-    llk::prepare_matmul<llk::matmul_modifiers {}, llk::spec_of<decltype(llk::rows<H>(a, 0u))>, llk::spec_of<decltype(llk::cols<W>(b, 0u))>>();
+    if constexpr (mm_kept_matmul)
+    {
+        llk::prepare_matmul<llk::matmul_modifiers {}, llk::spec_of<decltype(llk::rows<H>(a, 0u))>, llk::spec_of<decltype(llk::cols<W>(b, 0u))>>();
+    }
     llk::prepare_pack<acc_pack, llk::spec_of<decltype(llk::reserve_back<SubRing<H, W>>())>, llk::spec_of<decltype(llk::cols<W>(llk::rows<H>(o, 0u), 0u))>>();
 }
 
@@ -192,7 +202,7 @@ inline __attribute__((always_inline)) void subblock(const A& a, const B& b, cons
     auto y0                    = llk::matmul(llk::cols<K_block_tiles - kh>(a_rows, kh), llk::rows<K_block_tiles - kh>(b_cols, kh), llk::reserve_back<Ring>());
     auto y                     = llk::matmul(llk::cols<kh>(a_rows, 0), llk::rows<kh>(b_cols, 0), y0);
 #else
-    auto y = llk::matmul<llk::matmul_modifiers {.kept = Kept}>(llk::rows<H>(a, m0), llk::cols<W>(b, n0), llk::reserve_back<Ring>());
+    auto y = llk::matmul<llk::matmul_modifiers {.kept = Kept && mm_kept_matmul}>(llk::rows<H>(a, m0), llk::cols<W>(b, n0), llk::reserve_back<Ring>());
 #endif
     llk::pack<llk::pack_modifiers {.l1_acc = llk::Toggle::Runtime, .kept = Kept}>(y, llk::cols<W>(llk::rows<H>(o, m0), n0), l1_acc);
     llk::release(y);
