@@ -122,3 +122,27 @@ arm.on_own_mask), on both seeds. Console's picture is another model's from other
 its own still area; the still-area share of each clip is given beside the figure. The verdict words stay block 4's:
 a tail that holds only by this branch is reported as "under Console's, over stock's". Written before Console's
 figure was read and before any dense-tail clip existed.
+
+Block 6, written 10:54 PST 2026-12-13 (added; blocks 1-5 stay as written, and this task's own bar of 1.10 x stock stays beside
+it). Order: message id 5386 (10:39 PST 12-13, the owner's word via the owner's agent). The agent's rule for what goes
+to the serving project, written by the agent at 10:39 PST, verbatim:
+"the fastest arm whose still-area flicker is at or under Console's on every clip (crf 23, same encode) and whose VBench lines sit inside stock's own seed range goes to it for a one-box proof, as served against the arm, text and first+last, seeds 42-44, submit-to-playable seconds, Console row beside. If T2 misses on any clip, the 2-3 arm goes instead under the stricter line of 1.2 x stock. It reaches users on my word after I have looked at the proof's clips."
+How this task reads it (fixed here, before T2's VBench rows are read and before the T3 job runs):
+- Arms: T2 = forward 1 dense, 2-4 sparse, 5-6 dense (token -d2). T3 = forwards 2-3 sparse, 1 and 4-6 dense (token -d3).
+  Stock = all six forwards dense from the same noise. tau 1.25. No arm is stacked with the LoFi cuts.
+- Flicker line of T2: still-area flicker at crf 23 on the clip's own still area at or under Console's clip of the same
+  prompt and seed at crf 23 on that clip's own still area (block 5's read), on each of the nine clips.
+- Flicker line of T3 (the stricter line): still-area flicker at crf 23 at or under 1.2 x stock's of the same noise, on
+  each of the nine clips; Console's figure is given beside it and is not T3's bar.
+- VBench line: per dimension (imaging quality, background consistency, motion smoothness, and the others the list
+  scores) and per kind (text: six clips; first+last: three clips), "inside" when each clip of the arm scores at or
+  above stock's lowest score over that kind's seeds; a score above stock's highest is not a miss. Beside it the same
+  line with the scorer's spread B (block 3's figure, one clip scored twice) allowed below stock's lowest. The first
+  word of the row is "inside" only when the line without the spread holds; when it holds only with the spread the row
+  says "outside (inside with the scorer's spread)". A line within 0.002 of its bar is scored again on CPU.
+- "Fastest": by the seconds of the T3 job, where T2, T3 and stock run from the same noise in one job on one box.
+- The arm that goes: T2 if both of its lines hold on every clip; else T3 if both of its lines hold; else neither.
+- Kept beside it by the standing rule of user msg 1532: the background-stability row of the arm that goes (at most
+  1.10 x stock's where the still area is at least 10% of the frame); a cell that swims does not go.
+One T3 clip existed and was read before this block: the cafe prompt, seed 42 (job t1762dt1-174513, 1.09 x stock at
+crf 23, the read the agent's rule names). No other T3 clip exists. This block is not rewritten after the T3 job runs.
