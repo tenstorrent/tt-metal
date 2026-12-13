@@ -1,0 +1,73 @@
+{
+ "d_fl": "first+last: same scene on 3 of 3 seeds, but flicker (sign text 0.303 / 0.353 / 0.322 against 0.168 / 0.173 / 0.174) and pulse miss on 3 of 3 seeds and fur at frames 8 and 24 on 2 or 3 seeds; VBench level with stock (largest gap 0.0031)",
+ "s_fl": "first+last: same scene on 3 of 3 seeds, but flicker (sign text 0.310 / 0.351 / 0.328 against 0.168 / 0.173 / 0.174) and pulse (0.120 / 0.122 / 0.141 against 0.040 / 0.046 / 0.072) miss on 3 of 3 seeds and fur at frames 8 and 24 on seeds 42 and 43; the last frame holds; VBench level with stock (largest gap 0.0036)",
+ "takes": "by time his setting on all 6 forwards is under his number on both job kinds (text by 0.9-1.1 s, first+last by 1.7-2.1 s), but no arm measured holds every picture line, so no preset comes from this task and no default changed. The forwards sweep on first+last (message id 5176) is read: no arm holds flicker, pulse and fur; the fewest reads over has his setting on forwards 5-6 at tau 1.0 (13.57-13.90 s: 1.1-1.5 s under stock, 0.7-1.0 s over his 12.87 s), its flicker still over on 3 of 3 seeds; forwards 3-6 is under his 12.87 s at both taus (12.04-12.72 s) with more reads over",
+ "verdict": "His setting on all 6 forwards draws another picture than stock from the same noise on text and loses VBench imaging on every text seed; on first+last it keeps the scene but flickers and pulses about twice as much as stock on every seed. With the first forward dense the text scene is stock's (three lines missed on one seed each); on first+last it reads no better than all 6 (31 seed reads over against 26) and is 0.3-0.6 s slower. The owner's agent looked at the first-dense pairs (message ids 5176, 5177): same scene, the measured flicker does not show in stills and differences; at seed 42 frame 120 first-dense is softer than stock and all-6 is sharp there.",
+ "arms": "Tau 1.0 (his code default) on all 6 forwards: 9.72 / 9.75 / 9.89 s on text, its text table is being made. His setting plus LoFi on forwards 3-6 gives the same clips by bytes as his setting alone. Picture figures are from our delivered export (crf 17); re-encoded to crf 23 (message id 5185) the all-6 arm's sign-text flicker is still 1.7-2.0 times stock's (0.184 / 0.220 / 0.199 against 0.107 / 0.112 / 0.113), so the encode does not explain it; the sweep arms' crf 23 columns are running. Console columns wait on the Console task's lines; our three rows for its table are in /home/smarton/fasth3/data/flash-sol/post/ROW-first-dense-for-console.md.",
+ "d_outcome": "shelved",
+ "d_result": "text 10.07-10.26 s, stock's scene kept, three lines missed on one seed each, VBench under stock by 0.0025-0.0169 on one seed per dimension; first+last 11.39-11.75 s, 31 seed reads over (flicker and pulse on 3 of 3 seeds); the Console columns decide it (message id 5176)",
+ "tried": [
+  {
+   "title": "Forwards sweep on first+last: his setting on forwards 3-6 at tau 1.25",
+   "outcome": "shelved",
+   "result": "12.04-12.39 s against stock 14.63-15.06 s; 22 seed reads and 10 means over the allowance; flicker and pulse over on 3 of 3 seeds"
+  },
+  {
+   "title": "Forwards sweep on first+last: his setting on forwards 4-6 at tau 1.25",
+   "outcome": "shelved",
+   "result": "12.75-13.05 s against stock 14.63-15.06 s; 25 seed reads and 11 means over the allowance; flicker and pulse over on 3 of 3 seeds, background ratio over"
+  },
+  {
+   "title": "Forwards sweep on first+last: his setting on forwards 5-6 at tau 1.25",
+   "outcome": "shelved",
+   "result": "13.41-13.71 s against stock 14.63-15.06 s; 13 seed reads and 10 means over the allowance; flicker over on 3 of 3 seeds, pulse on 2"
+  },
+  {
+   "title": "Forwards sweep on first+last: his setting on forwards 3-6 at tau 1.0",
+   "outcome": "shelved",
+   "result": "12.40-12.72 s against stock 14.63-15.06 s; 16 seed reads and 12 means over the allowance; flicker over on 3 of 3 seeds, pulse mean over"
+  },
+  {
+   "title": "Forwards sweep on first+last: his setting on forwards 4-6 at tau 1.0",
+   "outcome": "shelved",
+   "result": "12.98-13.31 s against stock 14.63-15.06 s; 11 seed reads and 9 means over the allowance; flicker over on 3 of 3 seeds, pulse mean over"
+  },
+  {
+   "title": "Forwards sweep on first+last: his setting on forwards 5-6 at tau 1.0",
+   "outcome": "shelved",
+   "result": "13.57-13.90 s against stock 14.63-15.06 s; 9 seed reads and 6 means over the allowance; the fewest reads over; flicker still over on 3 of 3 seeds"
+  }
+ ],
+ "metrics": {
+  "sweep_sol36_fl_call_s_s42_s43_s44": "12.39 / 12.04 / 12.07",
+  "sweep_sol46_fl_call_s_s42_s43_s44": "13.05 / 12.75 / 12.76",
+  "sweep_sol56_fl_call_s_s42_s43_s44": "13.71 / 13.44 / 13.41",
+  "sweep_stock_fl_call_s_s42_job_g": "14.88",
+  "job_g_device_s": "514",
+  "all6_fl_seed_reads_over": "26",
+  "first_dense_fl_seed_reads_over": "31",
+  "first_dense_fl_vbench_imaging_s42_s43_s44": "0.7854 / 0.7840 / 0.7831 (stock 0.7853 / 0.7827 / 0.7832)",
+  "first_dense_text_vbench_imaging_s42_s43_s44": "0.6338 / 0.7225 / 0.6680 (stock 0.6363 / 0.7395 / 0.6986)",
+  "all6_fl_vbench_imaging_s42_s43_s44": "0.7840 / 0.7849 / 0.7832 (stock 0.7853 / 0.7827 / 0.7832)",
+  "all6_fl_vbench_motion_smoothness_s42_s43_s44": "0.9943 / 0.9946 / 0.9941 (stock 0.9949 / 0.9949 / 0.9948)",
+  "sweep_sol36t10_fl_call_s_s42_s43_s44": "12.72 / 12.41 / 12.40",
+  "sweep_sol46t10_fl_call_s_s42_s43_s44": "13.31 / 13.00 / 12.98",
+  "sweep_sol56t10_fl_call_s_s42_s43_s44": "13.90 / 13.57 / 13.59",
+  "sweep_stock_fl_call_s_s42_job_h_s43_s44": "14.96 / 14.63 / 14.93-15.06",
+  "job_h_device_s": "517",
+  "sweep_seed_reads_over_sol36_sol46_sol56_tau125": "22 / 25 / 13",
+  "sweep_seed_reads_over_sol36_sol46_sol56_tau10": "16 / 11 / 9",
+  "sweep_sign_text_flicker_sol56t10_s42_s43_s44": "0.214 / 0.227 / 0.214 (stock 0.168 / 0.173 / 0.174)",
+  "all6_fl_sign_text_flicker_crf23_s42_s43_s44": "0.184 / 0.220 / 0.199 (stock 0.107 / 0.112 / 0.113)"
+ },
+ "summary": "Waiting on two detached jobs of run 6896: the crf 23 re-read of flicker and pulse for the six sweep arms (eqsw2-1736, blx04 CPU) and the tau 1.0 all-6 text table with VBench (pic6t10-1736). This run read the forwards sweep (six arms x 3 seeds on first+last, jobs g and h, 514 s and 517 s on lane yyz2-d35u02) and sent the note 'ROWS flash-sol forwards sweep' at 02:10 PST (/home/smarton/fasth3/private/flash-sol/rows/FL-SWEEP-forwards.txt): no arm holds flicker, pulse and fur, so no preset; by the rule written before the clips the best arm is his setting on forwards 5-6 at tau 1.0 (9 seed reads and 6 means over; 13.90 / 13.57 / 13.59 s against stock 14.96 / 14.63 / 14.93-15.06 s), its flicker still over on 3 of 3 seeds. Tau moves the flicker more than the number of sparse forwards: on forwards 3-6, tau 1.0 against 1.25 takes the sign-text excess from +0.14-0.17 to +0.05-0.06 for 0.3 s. Reconcile (seed 42, forwards 5-6 at tau 1.0): 0.39 + 0.16 + 0.08 + 4 x 2.139 + 2 x 1.573 + 0.06 + 1.41 = 13.80 s against 13.90 s, 0.10 s not assigned; no profiler bucket is reported. The first try of the equal-encode pass (eqsw1736, run 6841) ended rc=1 because the sweep arms' raw clips were only on the lane; eqsw2-1736.sh (commit 5e5aea57835a) fetches them first. Message id 5185: the all-6 arm is given on both encodes in the note (at crf 23 its sign-text flicker stays 1.7-2.0 times stock's); the sweep arms' crf 23 columns follow from tt-project/t1736/eqnote1736.py (commit 48bb18fbeaa0). Message id 5154: the Console columns still wait on /home/smarton/fasth3/data/console-lines/DONE (absent at 02:11 PST). No default changed, nothing lands.",
+ "waiting_for": "eqsw2-1736 (crf 23 flicker and pulse of six sweep arms, about 12 min an arm through fasth3-cpu on blx04, behind the first-dense arm's pass) and pic6t10-1736 (tau 1.0 all-6 text table on lane yyz2-d35u02 and its VBench on the scoring host); likely 03:25 PST, conservative 03:50 PST",
+ "retry_when": "/home/smarton/fasth3/tt-metal/tt-project/harness/bin/ttp detach --check /home/smarton/fasth3/tt-metal/tt-project/state/runs/6896/eqsw2-1736.rc /home/smarton/fasth3/tt-metal/tt-project/state/runs/6896/pic6t10-1736.rc",
+ "retry_after_s": 4200,
+ "wake_tier": "standard",
+ "next_step": "read tt-project/t1736/NOTES.md (entry 02:12 PST, NEXT WAKE); grep EQSW2_ /home/smarton/fasth3/tt-metal/tt-project/state/runs/6896/eqsw2-1736.log; python3 tt-project/t1736/eqnote1736.py /home/smarton/fasth3/private/flash-sol/rows/FL-SWEEP-equal-encode.txt (expect EQNOTE1736 done=8 pending=0) and send it as one note that says whether crf 23 changes the best-arm sentence; grep PIC1736_ /home/smarton/fasth3/tt-metal/tt-project/state/runs/6896/pic6t10-1736.log and read the tau 1.0 text table and VBench against stock's range over seeds 42-44; Console columns if /home/smarton/fasth3/data/console-lines/DONE exists, else a follow-up; ttp obligation receipt o692 and o705; result.json done via scratch/mk_result.py with scratch/extra-6896.json edited",
+ "context_gaps": [
+  "The route for the rule tables on yyz2-c31u02 (how frames of 5 G an arm get there from the lane) is not written anywhere; the tables still take the lane's lock."
+ ],
+ "followups": []
+}
