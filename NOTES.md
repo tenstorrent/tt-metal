@@ -217,3 +217,55 @@ State 16:26 PST: blx04 refuses (sulphur's hold), route to f201 still down; no de
 Wake when one exists: `f201/PAIR-1`, `f201/CHAIN-END`, `blx04/CHAIN-END`; or both rc files `runs/6717/t1716-f201e.rc` and
 `runs/6717/t1716-blx04c.rc` (both chains over). Then the steps "Next step at the wake" above; stop the other chain with
 `ttp detach --stop <its rc file>`.
+
+## Run 6739, 18:15 PST 12-12: the device pair is in (PASS), serve line moved, hand-off `done`
+
+Job 613 on blx04 (the project host's galaxy, through its broker, preemptable, 600 s cap; submit 17:52:24, end 18:00:57 PST,
+513 s, exit 0): both arms in one job, each arm its own process, plan `a5-s42,a5-s42,a8-s42,anc-s42,a5-s43,anc-s43,a5-s44,anc-s44`.
+1-minute host load 27.5-35.6 (marked: over 32 on some rows). Rows: `/home/smarton/fasth3/data/t1716/DEVICE-ROWS-1716.tsv`
+(raw: `out/p1-before/results.jsonl`, `out/p1-after/results.jsonl`). `blx04/CHAIN-END`: `judge=0 ... how=both arms in one job, 613`.
+
+| request | before 2714361fe8e8: conditioning with reload / clip | after 2e1ce1686eb7: conditioning / clip |
+|---|---|---|
+| a5-s42, first request of the process | 7.50 s / 44.30 s | 7.73 s / 42.91 s |
+| a5-s42 again (warm, repeated soundtrack) | 2.99 s (reload 2.11 + pictures 0.19 + audio 0.68) / 16.11 s | 0.01 s / 13.16 s |
+| a8-s42 (soundtrack not seen before) | 2.95 s / 16.17 s | 2.77 s (reload 2.08 inside, audio forward about 0.68) / 16.06 s |
+| anc-s42 (twin, no audio ref) | 0.25 s / 13.46 s | 0.007 s / 13.21 s |
+| a5-s43 / anc-s43 | 2.94 s / 16.09 s; 0.24 s / 13.37 s | 0.008 s / 13.21 s; 0.006 s / 13.17 s |
+| a5-s44 / anc-s44 | 2.93 s / 16.13 s; 0.25 s / 13.44 s | 0.007 s / 13.17 s; 0.007 s / 13.20 s |
+
+- Warm clip with a repeated soundtrack over its twin: seed 42 +2.65 -> -0.04 s; seed 43 +2.72 -> +0.04 s; seed 44 +2.68 -> -0.03 s.
+  Line 0.5 s: met, gap left 0.
+- Soundtrack not seen before, after the cut: +2.85 s over the twin (16.056 against 13.206). Line 1.0 s: NOT met by cut 2 alone.
+  Open cuts: the audio encoder kept loaded (task 1709, reload measured 2.08 s here) leaves about +0.77 s (audio forward 0.68 s
+  + the rest); new anchor pictures pay their encode, about 0.2 s a request (0.17-0.24 s measured in the before arm).
+- All 8 requests equal before and after by latent, frame and sound sha256 (checked row by row), and the three judged ones
+  equal to job 591's. So the picture and sound rows are "unchanged by bytes"; no VBench or listening row is needed.
+- Reconcile (clip difference against the twin = conditioning difference + residue): before, warm: +2.648 = 2.745 (reload 2.107
+  + conditioning 0.883 - 0.245) - 0.10; after, warm: -0.045 = 0.003 - 0.05; after, new soundtrack: +2.850 = 2.766 + 0.08.
+  Residues are inside the clip-to-clip spread (twins of one arm differ by up to 0.1 s between seeds).
+- ab-check: earlier measures of the same stage: task 1707's job 591 rows on the same box (before tree, warm: conditioning 0.86 s
+  + reload 2.08 s; clip +2.60 s over the twin) and the serving project's note aee3a631c6fac52f (reload 1.7-2.6 s, conditioning
+  2.1 s for 4 references at 50 steps 768x768, unchecked). Job 613's before arm agrees with job 591 (2.99 s against 2.94 s).
+  No profiler ran, so no profiler overhead bucket.
+
+Done in this run after the PASS:
+- f201 chain `t1716-f201e` stopped with `ttp detach --stop` (it never got a job: the route to f201 is down since 16:15 PST).
+- Serve line `/home/smarton/fasth3/private/serve/LTX-RT-SERVE.txt` line 1 -> 2e1ce1686eb7740911f61719f9914b2e8bbc73e0, written
+  18:02:44 PST, backup `.bak-1212c` (the file as the coordinator left it at 14:57 PST). The line first said "18:10 PST";
+  corrected to 18:02 at 18:12 PST. The ROWS note and note 2855120a9189ed55 to sulphur carry 18:10; note 873f95c251ad9d59 corrects it.
+- `ttp note "ROWS ..."` 18:03 PST; note to sulphur 2855120a9189ed55 (commit, what it cuts, seconds, nothing to change);
+  `ttp obligation --milestone cut2 receipt o671 ...` recorded (the option goes before the subcommand).
+- Machine changes: #9738 blx04 (this data folder, 697 MB, ends in 7 days); #9730 f201 (folder `/home/smarton/fasth3-f201/t1716`)
+  stays open with its end 12-14 12:18 PST: the route is down, `f201/stage.log` shows the staging never got past the copy-lane
+  wait, so the folder was most likely never made; it cannot be checked or removed now.
+- `fasth3-gap-row` NOT run: the only fitting row, `ref2va-setup`, holds task 966's measure (0.508 s, commit 2ce21e3fcac8) and
+  task 1716 owns no row in `bin/fasth3-rows-owners.json`; writing it would overwrite another task's record.
+
+Still owed (follow-up in the hand-off): the ErosMax pair of spec step 4. The serving project said audio ref is served on
+10eros-max through its -r2v twin (task 1707's record, its note 43880bc943f890c3), so the condition holds. The twin's files are
+not in the tree (no ErosMax build of `transformer_ref` in `weights_minimax_h3.py` or the docs) and task 1707 ran no ErosMax arm.
+Asked sulphur for the twin's files, forwards, size and length: note 873f95c251ad9d59 (18:13 PST). Once answered: stage is still
+here (`stage/tree-2714361fe8e8`, `stage/tree-2e1ce1686eb7`), `job/run1716.sh` + `job/drive1707.py` take the model through the
+driver's create call (edit the `ref` mode's parts and adapter), plan `a5-s42,a5-s42,anc-s42`, one job, both arms, at most 600 s.
+Old Eros (h3-10eros, q7a, q7r): no clip.
