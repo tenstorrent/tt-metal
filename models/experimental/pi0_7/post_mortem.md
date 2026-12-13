@@ -2253,3 +2253,22 @@ Measured, not kept:
 | **+ attention writes the trimmed K / V** | **61.2** | **37.7** | 23.5 | 42.2 | 0.99931 (0.99933) | 0.99959 |
 
 4-camera pipeline (160 rows): 48.5 -> 48.3 ms, actions 0.99956.
+
+### 2026-12-13: measured, not kept: prefix gate | up on both NoCs, expert K / V local to the attention cores
+
+- **gate | up weights on both NoCs** (`DataMovementConfigDescriptor(noc=)`: on some rows the reader streams on NOC1
+  and the writer uses NOC0): alone at 256 rows 215 -> 208 µs (rows 1, 3, 5; row 0 holds the x sender), but in the
+  pipeline row 0 went 37.7 -> 38.3 ms. Alone the kernel is math-bound on the cores with 6 of the 640 pairs (no
+  matmul: 156.6 µs, the NOC0 DRAM floor; LoFi: 180 µs at gate·up PCC 0.99966 vs 0.99983). In the model, the
+  attention's prefetch makes it 155 µs.
+- **Expert attention, K / V height-sharded onto the cores that read them** (shard (kv head, key chunk) on core c of
+  the head's first block): alone at 1,920 keys 33.4 -> 27.8 µs, bit-identical (zones: each core's 40 K tiles from 40
+  L1 banks took ~13 µs, ~3.6 GB/s per core, and gate the math; the math itself is ~8 µs). The prefix rows go in by a
+  small fill kernel (8 µs per tensor; `fill_cache` rejects this layout). In the pipeline it does not fit: a sharded
+  L1 buffer takes its shard size at one address on every core, so a layer's K + V cost 87 KB per core on all 120 cores
+  instead of 35 KB. Even 2 sharded layers per chip left a C / D chip's MEM program 52 KB short (static CBs clash).
+  Sharding onto random cores is slower (50.7 µs: one source core per shard).
+- **bf4 K / V for the expert attention:** 27.7 µs but output PCC 0.98625 (bf4 V only: 0.99287) vs 0.99941.
+- **Denoise layer splits** (`PI07_SPLITS` 2,4,5,5,5,5,5,3 / 3,4,5,5,5,5,5,2 vs 2,3,5,5,5,5,5,4): e2e 61.2 / 61.3 /
+  61.2 ms. With CFG the uncond chain follows the cond chain through every stage, so a step is ~34 layers + stage 0
+  whatever the split.
