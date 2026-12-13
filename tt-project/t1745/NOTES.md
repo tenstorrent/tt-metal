@@ -203,3 +203,11 @@ Next, in order:
   (o712: point 1 wording only; point 2 is task 1753's); (3) lane folder check and removal on yyz2-d35u02,
   `ttp machines change close 9888`; (4) tp-commit, `tp-commit --check`; (5) result.json (status done, message for chat
   c3897f6, no_push).
+
+## State 03:04 PST 12-13: finished
+- Notes sent: `ROWS console lines, Flash first dense:` (03:01 PST) and `ROWS console lines:` (03:02 PST).
+- `/home/smarton/fasth3/data/console-lines/DONE` written 03:03 PST. Receipts filed on o705 and o712 (o712: point 1 only).
+- Lane folder `/mnt/raid/smarton/fasth3-d35u02/t1745eq` on yyz2-d35u02 removed at 03:02 PST after the check (381 files,
+  all ours, no symlink, no mount point, no process in it; the 60 encodes and 249 figure files equal by sha256 to the
+  copy in `/home/smarton/fasth3/data/console-lines/eq35/`); ledger entry 9888 closed.
+- Left: result.json only.
