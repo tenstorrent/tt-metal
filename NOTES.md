@@ -314,3 +314,15 @@ Left, in order:
   back up `/home/smarton/fasth3/private/serve/LTX-RT-SERVE.txt` and move line 1 from a23a4f6660ac to the tip, add a `told miss on serve:` line for the two line-5 misses;
   reply to sulphur on note 624a6cec1f04faea; `bin/fasth3-gap-row` (no Flash row known); `ttp obligation receipt o690`; `tp-commit --check`; result.json in run 6869 (`done`, `no_push`, outcome landed).
 - If the job fails: last 20 log lines and first error line in the hand-off; a hang or failed device open: stop, one urgent note to Quad, the other box (blx04 broker, `blx04 reason:` line).
+
+## Task 1747, run 6869: finished 01:12 PST 12-13
+
+- Tip job t1747tip-090242 on yyz2-d35u02 passed 01:05 PST (155 s, rc 0, `1 passed`, clean device close, lock released): the 77824 clip equals the lanes' twin by bytes
+  (latent 4f8fb198efee2097, frames 1130b80fcce284ad, sound e72f3fe53ece761c); the served-length clip (seed 44, rung 79872) took the fast entry: steady forward 2.27 s,
+  15.85 s a call, 1-minute load 11.3, equal by bytes with the pair's head clip on yyz2-d30u08. Files: /home/smarton/fasth3/data/t1747/tip/.
+- Rows: /home/smarton/fasth3/data/tipjobs/b81e9c0ca24f5c711c50210c0ec4e82d5ad01898.md. Box-hours row added (155 s).
+- Serve line moved 01:07 PST from a23a4f6660ac to b81e9c0ca24f (backup LTX-RT-SERVE.txt.bak-1213a); a `told miss on serve:` line added as line 28.
+- Landing note to sulphur sent as a reply on its note 624a6cec1f04faea: our note ce61980d13b821eb (text: tt-project/t1747/NOTE-sulphur.txt, root commit 5970dd27aea0).
+- Progress recorded on order o690. No gap row is for Flash (fasth3-rows-owners.json): none written.
+- Ledger entry 9866 (staged tip tree on yyz2-d35u02, files only) stays open until it expires in 3 days.
+- Nothing left but result.json.
