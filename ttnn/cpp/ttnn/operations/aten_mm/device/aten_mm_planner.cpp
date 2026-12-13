@@ -1230,8 +1230,8 @@ Plan Solver::solve() const {
         // MCAST_2D_DIAGONAL: staggered senders; MCAST_2D_B_SHIFT: B's first sender half a column on.
         // The K-streamed map's rings spread their slots' senders over the block-row / block-column (sender_stride), so
         // up to a_stream_depth / b_stream_depth cores share each ring's DRAM reads and multicasts (one injector
-        // multicasts ~14.5 GB/s, K_STREAM_INJECT_BYTES_PER_NS; bfloat16 rings 1% faster, the bfloat4_b prefill's A
-        // ring no longer its bound).
+        // multicasts ~14.5 GB/s, K_STREAM_INJECT_BYTES_PER_NS): the bfloat4_b prefill's A ring is no longer its bound;
+        // bfloat16 rings run as fast as with round 2's single injector (their multicasts bound them).
         const bool kstream_rings = b_stream_depth != 0;
         // The K-streamed B ring on the writer (NoC1) for block-float B (bfloat4_b decode-free prefill 2048 x 17408 x
         // 5120: 1065 -> 749 us); bfloat16 B's larger pages read slower on NoC1 (512-row prefill 274 -> 311 us), so it
