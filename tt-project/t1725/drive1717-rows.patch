@@ -1,0 +1,41 @@
+--- tmp/drive1717.orig.py	2026-12-13 03:27:02.127873129 +0000
++++ tmp/drive1717.new.py	2026-12-13 03:29:21.789971426 +0000
+@@ -363,6 +363,19 @@
+         REQ["spies"].setdefault(name, []).append(value)
+ 
+ 
++def _rows_sha(spies, name):
++    """Task 1725: sha256 of the clip's encoded reference rows (video rows, audio rows); the rows are kept in rows/."""
++    rows = (spies.get("reference_rows_tensors") or [None])[-1]
++    if not isinstance(rows, list):
++        return rows
++    try:
++        (OUT / "rows").mkdir(parents=True, exist_ok=True)
++        torch.save(rows, OUT / "rows" / f"{name}.pt")
++        return [None if x is None else hashlib.sha256(np.ascontiguousarray(x.numpy()).tobytes()).hexdigest() for x in rows]
++    except Exception as e:  # noqa: BLE001 - the clip matters more than the copy
++        return f"not hashed: {type(e).__name__}: {e}"[:200]
++
++
+ # ---- wrappers on the pipeline class (set before create_pipeline, so bound copies taken at build time are wrapped) -----
+ 
+ CLS = pt.MiniMaxH3TurboPipeline
+@@ -576,6 +589,10 @@
+                 _spy("reference_rows", [None if x is None else list(x.shape) for x in out])
+             except Exception as e:  # noqa: BLE001
+                 _spy("reference_rows", f"not read: {type(e).__name__}")
++            try:  # task 1725: the encoded rows themselves, for a hash and a dB across arms
++                _spy("reference_rows_tensors", [None if x is None else x.detach().cpu().float().clone() for x in out])
++            except Exception as e:  # noqa: BLE001
++                _spy("reference_rows_tensors", f"not read: {type(e).__name__}")
+             return out
+ 
+         return encode_references
+@@ -1033,6 +1050,7 @@
+         "forward_calls": spies.get("forward"),  # task 1717: per transformer call, host seconds and traced
+         "references": (spies.get("references") or [None])[-1],
+         "reference_rows": (spies.get("reference_rows") or [None])[-1],
++        "reference_rows_sha256": _rows_sha(spies, name),
+         "program_cache_misses": _plain(getattr(pipeline, "last_program_cache_misses", None)),
+         "prog_cache_before": programs0,
+         "prog_cache_after": programs1,

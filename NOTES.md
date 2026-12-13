@@ -1,3 +1,32 @@
+# t1725 (fix of review 1724 on t1722): state at 19:45 PST 12-12, run 6771
+
+Code head 8a4036214369 (helper `_audio_encoder_t_shard`, behaviour test, device case as the pipeline builds it). No push in
+this task (re-review 1726 pushes; coordinator update 19:25 PST: if clip bytes differ, no push, ROWS note, hand back).
+CPU proof of the two tests (checks' stub call): HEAD `-k build_audio_encoder_time_shards` 1 passed; device case skipped on
+stubs; on base 2e1ce1686eb7 ImportError `_audio_encoder_t_shard`; head minus the 4x8 preset line: AttributeError
+'NoneType' has no 'factor', 1 failed.
+
+Device evidence: none yet. blx04's gate refused every submit 18:3x-19:31 PST (another owner's job waiting, a broker update
+pending). Job folder D=/home/smarton/fasth3/data/t1722/job, results Q=/home/smarton/fasth3/data/t1722. Chains (detached):
+1. chain1722 (split; 60 tries, ends about 20:30 PST if never admitted) -> `$Q/chain-split.done`, rows `$Q/out/split*/`.
+2. pair1722 (arms base, cut = tree 8a4036214369, cut14; run id pair1) -> `$Q/chain-pair.done`, `$Q/rows-pair-1722.md`.
+3. chain1725 (this run; waits for 2): rows `$Q/rows1725-pair1-cut.md`, `-cut14.md`; device case `$Q/out/devtest/rows.txt`;
+   served-order arms (plan wanc-s42,a8-s42,anc-s42; run id srv1, labels base and cut) -> `$Q/rows1725-srv1-cut.md`;
+   marker `$Q/chain-1725.done` (its exit code), log `$Q/chain-1725.log`. Each rows step sends a ROWS note and o671 progress.
+Driver `$D/drive1717.py` now carries `tt-project/t1725/drive1717-rows.patch` (sha256 of the encoded reference rows per
+clip in `reference_rows_sha256`, tensors in `<arm>/rows/<clip>.pt`); `rows1725.py <run folder> <base> <head>` prints the
+base-against-head table (seconds, encode, forward, rows equal, dB, picture/sound sha, rung, load1, trouble lines).
+
+Wake probe: `bash /home/smarton/fasth3/data/t1722/job/probe1725.sh` (chain-1725.done or 23:30 PST 12-12).
+Next step at the wake: read the rows files above and `$Q/chain-*.log` tails. Judge: (1) split forward unsharded against
+time-sharded; (2) pair pass line: encode <= 0.3 s on a new soundtrack, or new-soundtrack clip within 0.5 s of its twin;
+(3) rows sha equal or the dB, sound by loudness/clipping/noise, picture by h3_clip_measures.py (through fasth3-cpu);
+(4) srv1: picture/sound sha equal on anc-s42 and no trouble line, rung equal. Bytes differ: ROWS note with seconds, dB of
+rows and sound, both clips' paths; no push. A miss: name MINIMAX_H3_AUDIO_T_SHARD=0 to sulphur. If a chain ran out of
+tries with nothing admitted: relaunch it (`ttp detach <name> --idle-ok "waits on the blx04 broker" -- bash $D/<chain>`;
+it adopts recorded jobs) and hand off waiting again. Left for the hand-off: `ttp checks --target origin/ltx-rt`, slop,
+ponytail lane were run in run 6771 (see result.json of run 6771).
+
 # t1722 audio ref cut 4: the encode of a new soundtrack
 
 Run 6742 started 18:12 PST 12-12. Head at start 2e1ce1686eb7 (= ltx-rt minus one unrelated commit; tip 7521c0d87053).

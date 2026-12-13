@@ -38,7 +38,7 @@ from models.tt_dit.parallel.config import ParallelFactor
 from models.tt_dit.parallel.manager import CCLManager
 from models.tt_dit.pipelines.minimax_h3.packing_ref2va import decode_reference_audio, prepare_reference_waveform
 from models.tt_dit.pipelines.minimax_h3.references import pad_waveform_to_max_duration
-from models.tt_dit.tests.models.minimax_h3.common import GALAXY_MESHES, load_config, weights_subdir
+from models.tt_dit.tests.models.minimax_h3.common import GALAXY_MESHES, load_config, psnr, weights_subdir
 from models.tt_dit.utils.tracing import Tracer
 
 OUT = Path(os.environ.get("T1722_OUT", "/tmp/t1722-split"))
@@ -221,7 +221,12 @@ def test_t1722_split(mesh_device):
     def compare(name, mean_BCT):
         rows = keep(name, mean_BCT)
         ref = kept[name]
-        return {"sha": _sha(rows), "equal": bool(torch.equal(rows, ref)), "max_abs": float((rows - ref).abs().max())}
+        return {
+            "sha": _sha(rows),
+            "equal": bool(torch.equal(rows, ref)),
+            "max_abs": float((rows - ref).abs().max()),
+            "psnr_db": round(psnr(ref, rows), 2),
+        }
 
     # served: cold call, then warm calls, alternating the two soundtracks as new requests would.
     t0 = clock()
