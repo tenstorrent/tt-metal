@@ -190,3 +190,7 @@ Next step, exactly:
 - New: job1735d.sh (box side, /mnt/raid/smarton/fasth3-d35u02/bin/), send1735d.sh (host side, under `ttp lock yyz2-d35u02`, copies out/<label> back to data/t1735/out/), chain1735d.sh (detached as chain1735d2; state data/t1735/chaind.state, log chaind.log): warm (untimed wanc-s42,wvw-s42) -> ref (13 clips) -> fl (wfl + 3 clips).
 - Voice set, drive1735e.py, unset.inc staged under $T/t1735/ on the box. Warm-up job warm-1 started 23:31 PST (building the ErosMax dit weight cache).
 - Next: when chaind.log shows the steps done, run the measures (after1735.sh style) on c31u02 for out/eros-ref, eros-fl; judge table; eros-tag arm; lx-fl on blx04 when its gate opens.
+
+## 23:36 PST 12-13 (run 6827): wake was spurious
+- The probe matched the stale "chain done/stop" line of the first chain1735d run (tag with a dot, rc 2). chain1735d2 (pid 1246224) is running; warm-1 on yyz2-d35u02 started 23:31 PST, no rc yet. Nothing to measure yet.
+- Probe now: chaind.state has `ref` (eros-ref clips done) or chaind.log has a 2nd "chain done/stop" line.
