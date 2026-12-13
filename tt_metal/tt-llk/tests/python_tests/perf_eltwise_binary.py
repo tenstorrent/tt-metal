@@ -23,6 +23,7 @@ from test_eltwise_binary import (
     get_eltwise_binary_perf_tile_dimensions,
     get_eltwise_binary_transpose,
     get_mixed_input_formats,
+    get_mixed_math_fidelities,
 )
 
 PERF_LOOP_FACTOR = 32
@@ -84,27 +85,22 @@ def test_perf_eltwise_binary(
 @pytest.mark.perf
 @parametrize(
     dest_acc=[DestAccumulation.No, DestAccumulation.Yes],
-    dest_sync=[DestSync.Half],
-    unpack_to_dest=[False],
     input_format_B=MIXED_INPUT_FORMATS_B,
     formats=get_mixed_input_formats,
     mathop=lambda formats: get_eltwise_binary_math_ops(formats, is_perf=True),
-    math_fidelity=lambda formats, mathop: get_valid_math_fidelities(formats, mathop),
+    math_fidelity=lambda formats, mathop: get_mixed_math_fidelities(formats, mathop),
     transpose_srca=get_eltwise_binary_transpose,
     tile_dimensions=lambda transpose_srca: get_eltwise_binary_perf_tile_dimensions(
         transpose_srca, BroadcastType.None_
     ),
-    input_dimensions=get_eltwise_binary_perf_input_dimensions,
+    input_dimensions=lambda dest_acc, formats, tile_dimensions: get_eltwise_binary_perf_input_dimensions(
+        dest_acc, DestSync.Half, formats, tile_dimensions
+    ),
     acc_to_dest=get_eltwise_binary_perf_acc_to_dest,
-    run_types=[ALL_PERF_RUN_TYPES],
-    loop_factor=[PERF_LOOP_FACTOR],
-    is_perf=[True],
 )
 def test_perf_eltwise_binary_mixed_formats(
     perf_report,
     dest_acc,
-    dest_sync,
-    unpack_to_dest,
     input_format_B,
     formats,
     mathop,
@@ -113,14 +109,11 @@ def test_perf_eltwise_binary_mixed_formats(
     tile_dimensions,
     input_dimensions,
     acc_to_dest,
-    run_types,
-    loop_factor,
-    is_perf,
 ):
     _run_eltwise_binary_test(
         dest_acc,
-        dest_sync,
-        unpack_to_dest,
+        DestSync.Half,
+        False,
         formats,
         BroadcastType.None_,
         mathop,
@@ -129,9 +122,9 @@ def test_perf_eltwise_binary_mixed_formats(
         input_dimensions,
         tile_dimensions,
         acc_to_dest,
-        run_types=run_types,
-        loop_factor=loop_factor,
-        is_perf=is_perf,
+        run_types=ALL_PERF_RUN_TYPES,
+        loop_factor=PERF_LOOP_FACTOR,
+        is_perf=True,
         perf_report=perf_report,
     )
 

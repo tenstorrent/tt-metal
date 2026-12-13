@@ -16,11 +16,13 @@ from helpers.golden_generators import (
     get_golden_generator,
 )
 from helpers.llk_params import (
+    ALL_MATH_FIDELITIES,
     BlocksCalculationAlgorithm,
     BroadcastType,
     DestAccumulation,
     DestSync,
     EltwiseBinaryReuseDestType,
+    MathFidelity,
     MathOperation,
     PerfRunType,
     Transpose,
@@ -48,6 +50,7 @@ from helpers.test_variant_parameters import (
     NUM_FACES_C_DIM,
     NUM_FACES_R_DIM,
     NUM_TILES_IN_BLOCK,
+    PER_OPERAND_SRC_FORMATS,
     REUSE_DEST_TYPE,
     TEST_FACE_DIMS,
     TILE_COUNT,
@@ -91,14 +94,22 @@ MIXED_INPUT_FORMATS = [
     InputOutputFormat(
         DataFormat.Float16_b, DataFormat.Float16_b, input_format_B=DataFormat.Float32
     ),
+    # A Float32 output keeps SrcB's TF32 bits, so it shows which SrcB format math was given.
+    InputOutputFormat(
+        DataFormat.Float16_b, DataFormat.Float32, input_format_B=DataFormat.Float32
+    ),
 ]
+# Float16_b +/- Float32 into a Float32 output: the FPU rounds the sum to about TF32 precision,
+# within 2**-10 of the golden for these operand magnitudes, while SrcB read as Float16_b
+# instead of TF32 drops 3 mantissa bits, up to 7 * 2**-11 on a SrcB in [0.5, 1).
+MIXED_FP32_ADD_ATOL = 2**-9
 MIXED_INPUT_FORMATS_B = list(
     dict.fromkeys(formats.input_format_B for formats in MIXED_INPUT_FORMATS)
 )
 
 
 def get_mixed_input_formats(dest_acc, input_format_B):
-    """Mixed A/B pairs with this SrcB format; a Float32 operand needs a 32-bit Dest."""
+    """Mixed A/B pairs with this SrcB format; a Float32 operand or output needs a 32-bit Dest."""
     return [
         formats
         for formats in MIXED_INPUT_FORMATS
@@ -106,10 +117,28 @@ def get_mixed_input_formats(dest_acc, input_format_B):
         and (
             dest_acc == DestAccumulation.Yes
             or not (
-                formats.input_format.is_32_bit() or formats.input_format_B.is_32_bit()
+                formats.input_format.is_32_bit()
+                or formats.input_format_B.is_32_bit()
+                or formats.output_format.is_32_bit()
             )
         )
     ]
+
+
+def get_mixed_math_fidelities(formats, mathop):
+    """Fidelities either operand's format needs.
+
+    HiFi3/HiFi4 stay out when only SrcB is Float32: the golden models both sources as
+    Float16_b once either is Float16_b, so those phases would be checked against a
+    bf16-rounded SrcB rather than its TF32 bits.
+    """
+    formats_B = InputOutputFormat(formats.input_format_B, formats.output_format)
+    wanted = set(get_valid_math_fidelities(formats, mathop)) | set(
+        get_valid_math_fidelities(formats_B, mathop)
+    )
+    if formats.input_format_B.is_32_bit() and not formats.input_format.is_32_bit():
+        wanted -= {MathFidelity.HiFi3, MathFidelity.HiFi4}
+    return [fidelity for fidelity in ALL_MATH_FIDELITIES if fidelity in wanted]
 
 
 def get_eltwise_binary_math_ops(formats, *, is_perf=False):
@@ -366,6 +395,10 @@ def _run_eltwise_binary_test(
         input_dimensions_B=input_dimensions,
         tile_dimensions=tile_dimensions,
     )
+    mixed_formats = formats.input_format_B != formats.input_format
+    if mixed_formats and formats.input_format_B == DataFormat.Float32:
+        # SrcB holds TF32: TF32-exact stimuli keep the golden's Float32 SrcB bit-exact.
+        src_B = (src_B.view(torch.int32) & ~0x1FFF).view(torch.float32)
     int8_inputs = formats.input_format == DataFormat.Int8
     if int8_inputs:
         # Keep values in range so Int8 add/sub can be compared exactly.
@@ -495,7 +528,8 @@ def _run_eltwise_binary_test(
             # Direct indexing is a Quasar-only feature; recorded as off so the perf CSV carries
             # the same column as the Quasar side.
             ENABLE_DIRECT_INDEXING(False),
-        ],
+        ]
+        + ([PER_OPERAND_SRC_FORMATS()] if mixed_formats else []),
         "runtimes": [
             generate_input_dim(
                 input_dimensions,
@@ -552,11 +586,19 @@ def _run_eltwise_binary_test(
 
     res_tensor = result_tensor(res_from_L1, formats.output_format, golden_tensor)
 
+    check_kwargs = {"print_errors": False} if int8_inputs else {}
+    if (
+        mixed_formats
+        and formats.output_format == DataFormat.Float32
+        and mathop in (MathOperation.Elwadd, MathOperation.Elwsub)
+    ):
+        # Tight enough to tell which SrcB format math was configured with.
+        check_kwargs = {"custom_atol": MIXED_FP32_ADD_ATOL, "custom_rtol": 0}
     assert passed_test(
         golden_tensor,
         res_tensor,
         formats.output_format,
-        **({"print_errors": False} if int8_inputs else {}),
+        **check_kwargs,
     ), "Assert against golden failed"
 
 
@@ -609,19 +651,17 @@ def test_eltwise_binary(
 
 @parametrize(
     dest_acc=[DestAccumulation.No, DestAccumulation.Yes],
-    dest_sync=[DestSync.Half],
-    unpack_to_dest=[False],
     input_format_B=MIXED_INPUT_FORMATS_B,
     formats=get_mixed_input_formats,
     mathop=lambda formats: get_eltwise_binary_math_ops(formats),
-    math_fidelity=lambda formats, mathop: get_valid_math_fidelities(formats, mathop),
+    math_fidelity=lambda formats, mathop: get_mixed_math_fidelities(formats, mathop),
     transpose_srca=get_eltwise_binary_transpose,
     tile_dimensions=lambda transpose_srca: get_eltwise_binary_tile_dimensions(
         transpose_srca, BroadcastType.None_
     ),
-    input_dimensions=lambda dest_acc, dest_sync, formats, tile_dimensions: get_eltwise_binary_input_dimensions(
+    input_dimensions=lambda dest_acc, formats, tile_dimensions: get_eltwise_binary_input_dimensions(
         dest_acc,
-        dest_sync,
+        DestSync.Half,
         formats,
         tile_dimensions,
         existing_dimensions=[[256, 32]],
@@ -630,8 +670,6 @@ def test_eltwise_binary(
 )
 def test_eltwise_binary_mixed_formats(
     dest_acc,
-    dest_sync,
-    unpack_to_dest,
     input_format_B,
     formats,
     mathop,
@@ -643,8 +681,8 @@ def test_eltwise_binary_mixed_formats(
 ):
     _run_eltwise_binary_test(
         dest_acc,
-        dest_sync,
-        unpack_to_dest,
+        DestSync.Half,
+        False,
         formats,
         BroadcastType.None_,
         mathop,
