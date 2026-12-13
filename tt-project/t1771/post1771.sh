@@ -5,6 +5,7 @@
 # Both under /home/smarton/fasth3/private/eros-mystic-levers. The 4 + 2 encodes are task 1741's (ENC42) while this
 # job's 4 + 2 clips equal task 1741's by frame hash; else pass ENC42=<this task's encode folder>.
 # CPU only: pairs1712.sh calls fasth3-cpu itself, the sheets run through it here. Never start this under fasth3-cpu.
+# POST_WAIT=1: wait first for eq1771.sh's EQ_END line (at most 5 h).
 # Log /home/smarton/fasth3/data/stream-3p2/post/post.log, last line POST_END rc=<n>.
 set -uo pipefail
 P=/home/smarton/fasth3/tt-metal/tt-project; D=/home/smarton/fasth3/data/stream-3p2
@@ -16,6 +17,14 @@ PY=/home/smarton/fasth3/tt-metal/python_env/bin/python; CPU=$P/harness/bin/fasth
 AS=em-ex4fl-10-f4-eu; A42=em-ex4fl-10-f4r2-2p; A32=em-ex4fl-10-f3r2-2p
 mkdir -p $D/post $PAIRS; L=$D/post/post.log
 say() { echo "[post1771] $(TZ=America/Los_Angeles date '+%H:%M:%S PST') $*" | tee -a $L; }
+if [ "${POST_WAIT:-0}" = 1 ]; then   # wait for eq1771.sh's end (it follows the measure step), so the CPU batches run one at a time
+  t0=$(date +%s)
+  until tail -n 1 $D/eq/eq.log 2> /dev/null | grep -q 'EQ_END rc='; do
+    [ $(( $(date +%s) - t0 )) -gt 18000 ] && { say "no EQ_END after 5 h"; say "POST_END rc=75"; exit 75; }
+    sleep 60
+  done
+  [ -e $D/fin/measure.done ] || { say "no measure step: $(tail -n 1 $D/eq/eq.log | cut -c1-120)"; say "POST_END rc=75"; exit 75; }
+fi
 rc=0
 for s in 44 42 43; do
   as=$(readlink -f $ENC/$AS-s$s.mp4); a42=$(readlink -f $ENC42/$A42-s$s.mp4); a32=$(readlink -f $ENC/$A32-s$s.mp4)
