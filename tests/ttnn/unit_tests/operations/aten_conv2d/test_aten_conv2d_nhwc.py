@@ -90,6 +90,12 @@ BRANCHES = [
     # a dilated window of a wide input that fits L1 only as a Refinement 7 fallback plan (sparse rows / chunked
     # channels; Panoptic-DeepLab's ASPP: 2048 -> 256 at 32x64, d 6 / 12 / 18)
     Case("conv3x3_dilated_wide_fallback", (1, 16, 32, 2048), 64, (3, 3), p=(6, 6), d=(6, 6), bias=True, relu=True),
+    # the fill's edge tile-columns read by face rows (only the window's pixels; the rest untilizes into spill slots):
+    # Panoptic-DeepLab's decoder (interior units with both edges, the weight multicast's first-fill split), a width
+    # off the tile grid (the right padding re-zeroed after a partial last tile-column), tall resident-weight units
+    Case("conv3x3_edges_decoder", (1, 64, 128, 256), 256, (3, 3), p=(1, 1), bias=True, relu=True),
+    Case("conv3x3_edges_unaligned_w", (1, 24, 100, 96), 64, (3, 3), p=(1, 1), bias=True),
+    Case("conv3x3_edges_tall_units", (1, 128, 256, 64), 64, (3, 3), p=(1, 1), bias=True, relu=True),
 ]
 CASES = BACKEND + BACKEND_VARIANTS + BRANCHES
 

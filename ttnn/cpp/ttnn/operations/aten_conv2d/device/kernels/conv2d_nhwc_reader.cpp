@@ -788,9 +788,37 @@ void kernel_main() {
                         if (is_sharded && whole_block) {
                             noc_async_read(src_of(ct0), dst, tiles_block_bytes);
                         } else {
+                            // Edge tile-columns: only the face rows of the pixels the window covers (the writer's
+                            // fill_tiles_of, edge_rows); the other rows untilize into the window rows' spill slots.
+                            uint32_t rlo = 0, rhi = 31;
+                            if constexpr (!is_sharded && pad_mode == conv2d_nhwc::PAD_ZEROS && (nchw || uiw)) {
+                                const int32_t t0 = static_cast<int32_t>(wt * 32);
+                                const int32_t lo_s = fx.iw_base + static_cast<int32_t>(fx.c_a) - t0;
+                                const int32_t hi_s = fx.iw_base + static_cast<int32_t>(fx.c_b) - 1 - t0;
+                                rlo = lo_s < 0 ? 0 : static_cast<uint32_t>(lo_s);
+                                rhi = hi_s > 31 ? 31 : static_cast<uint32_t>(hi_s);
+                            }
+                            constexpr uint32_t face_b = in_tile_bytes / 4, row_b = face_b / 16;
                             for (uint32_t i = 0; i < in_ct_block; ++i) {
                                 const uint32_t ct = (ct0 + i) < in_ct ? (ct0 + i) : (in_ct - 1);
-                                noc_async_read(src_of(ct), dst + i * in_tile_bytes, in_tile_bytes);
+                                const uint64_t src = src_of(ct);
+                                const uint32_t d = dst + i * in_tile_bytes;
+                                if (rlo == 0 && rhi == 31) {
+                                    noc_async_read(src, d, in_tile_bytes);
+                                    continue;
+                                }
+                                for (uint32_t pair = rlo / 16; pair <= rhi / 16; ++pair) {
+                                    const uint32_t a = (rlo > pair * 16 ? rlo : pair * 16) - pair * 16;
+                                    const uint32_t b = (rhi < pair * 16 + 15 ? rhi : pair * 16 + 15) - pair * 16;
+                                    const uint32_t base = pair * 2 * face_b;
+                                    if (a == 0 && b == 15) {
+                                        noc_async_read(src + base, d + base, 2 * face_b);
+                                    } else {
+                                        const uint32_t off = base + a * row_b, n = (b - a + 1) * row_b;
+                                        noc_async_read(src + off, d + off, n);
+                                        noc_async_read(src + off + face_b, d + off + face_b, n);
+                                    }
+                                }
                             }
                         }
                         if (++cur == wfb || idx + 1 == ft.count) {

@@ -127,6 +127,11 @@ constexpr uint32_t band_cin = get_named_compile_time_arg_val("band_cin");
 constexpr uint32_t fill_batch = get_named_compile_time_arg_val("fill_batch");
 constexpr uint32_t fill_tiles_ring = get_named_compile_time_arg_val("fill_tiles_ring");
 constexpr bool is_sharded = get_named_compile_time_arg_val("is_sharded") != 0;
+// Edge tile-columns read by face rows (only the pixels the window covers): the NCHW entry's scratch, and the NHWC
+// entry's TILE input on the untilize_into_window walk, whose window rows keep TILE - 1 slots of lead-in (win_origin)
+// so an edge tile's other rows untilize into spill slots, never into a window slot (the same walk either entry).
+constexpr bool edge_rows = !is_sharded && conv2d_nhwc::c_pad_mode == conv2d_nhwc::PAD_ZEROS &&
+                           (nchw || get_named_compile_time_arg_val("untilize_into_window") != 0);
 constexpr uint32_t shard_px = get_named_compile_time_arg_val("shard_px");
 constexpr uint32_t shard_ch = get_named_compile_time_arg_val("shard_ch");
 constexpr uint32_t cb_input_shard = get_named_compile_time_arg_val("cb_input_shard");
@@ -172,8 +177,8 @@ void kernel_main() {
     // 2 / 3 own shard row / slice, 4 multicast-injector flag, 5 / 6 core index / count (NCHW entry), 7 / 8 the
     // grid-barrier core (NCHW entry).
     // ys sits ys_offset bytes into the scratch tensor (the host's ADDR_OUT is the scratch base).
-    const uint32_t out_addr = get_common_arg_val<uint32_t>(aten_conv2d::common_arg::ADDR_OUT) +
-                              get_named_compile_time_arg_val("ys_offset");
+    const uint32_t out_addr =
+        get_common_arg_val<uint32_t>(aten_conv2d::common_arg::ADDR_OUT) + get_named_compile_time_arg_val("ys_offset");
     const uint32_t first_unit = get_arg_val<uint32_t>(aten_conv2d::writer_rt::FIRST_UNIT);
     const uint32_t num_units = get_arg_val<uint32_t>(aten_conv2d::writer_rt::NUM_UNITS);
 
@@ -293,7 +298,7 @@ void kernel_main() {
                             }
                         }
 #ifndef ABL_NO_FILL_READS
-                        if constexpr (nchw && !is_sharded && conv2d_nhwc::c_pad_mode == conv2d_nhwc::PAD_ZEROS) {
+                        if constexpr (edge_rows) {
                             constexpr uint32_t face_b = in_tile_bytes / 4, row_b = face_b / 16;
                             const int32_t t0 = static_cast<int32_t>(wt * 32);
                             const int32_t lo_s = fx.iw_base + static_cast<int32_t>(fx.c_a) - t0;
@@ -396,7 +401,7 @@ void kernel_main() {
                         // (the pair is contiguous), else one read per face of just those face rows (a 3x3 block's
                         // one-pixel halo: 2 x 32 B instead of a 2 KB tile). The unread rows of the slot untilize
                         // into the window row's spill margin (host _nchw_spill), never into a window slot.
-                        if constexpr (nchw && !is_sharded && conv2d_nhwc::c_pad_mode == conv2d_nhwc::PAD_ZEROS) {
+                        if constexpr (edge_rows) {
                             constexpr uint32_t face_b = in_tile_bytes / 4, row_b = face_b / 16;
                             const int32_t t0 = static_cast<int32_t>(wt * 32);
                             const int32_t lo_s = fx.iw_base + static_cast<int32_t>(fx.c_a) - t0;
