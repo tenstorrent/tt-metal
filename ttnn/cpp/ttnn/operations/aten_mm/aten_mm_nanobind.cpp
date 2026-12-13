@@ -43,10 +43,13 @@ void bind_aten_mm_operation(nb::module_& mod) {
 
         A is logical (..., M, K) (stored (..., K, M) with transpose_a); B is logical (K, N) or (..., K, N)
         (stored (N, K) / (..., N, K) with transpose_b). The output is (broadcast leading dims..., M, N), A's
-        dtype, TILE layout, DRAM interleaved.
+        dtype, TILE layout, DRAM interleaved; with a height-sharded A, height-sharded like A (shard shape [S, N]).
 
         Args:
-            a (ttnn.Tensor): bfloat16 or float32, TILE, DRAM interleaved.
+            a (ttnn.Tensor): bfloat16 or float32, TILE, DRAM interleaved; or (the sharded mode) bfloat16,
+                HEIGHT_SHARDED in L1 with shard shape [S, K], its rows (leading dims folded) exactly cores x S, S, M, K
+                and N multiples of 32: every operand stays in place, B (unbatched) and the bias stay in DRAM, no
+                transpose_a, activation none or relu.
             b (ttnn.Tensor): same dtype and layout as a, DRAM interleaved; or bfloat8_b / bfloat4_b (a weight
                 held in block float) against a bfloat16 a, not transposed, K a multiple of 32.
 
@@ -60,7 +63,8 @@ void bind_aten_mm_operation(nb::module_& mod) {
             activation (str, optional): the output's activation, applied to the product (+ bias) before its single
                 rounding: "gelu" (torch's erf form), "gelu_tanh" (approximate='tanh'), "silu", "relu"; None or
                 "none": no activation. bfloat16 only.
-            residual (ttnn.Tensor, optional): a tensor of the output's shape (a's dtype, TILE, DRAM interleaved)
+            residual (ttnn.Tensor, optional): a tensor of the output's shape (a's dtype, TILE, DRAM interleaved;
+                with a height-sharded A, HEIGHT_SHARDED in L1 on A's grid and orientation with shard shape [S, N])
                 added to the product (+ bias) before the activation (the epilogue). bfloat16 only.
 
         Returns:

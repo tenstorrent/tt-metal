@@ -12,8 +12,10 @@
 #include <string>
 
 #include <tt-metalium/constants.hpp>
+#include <tt-metalium/math.hpp>
 
 #include "ttnn/tensor/tensor_utils.hpp"
+#include "aten_mm_sharded_program_factory.hpp"
 
 namespace ttnn::operations::aten_mm {
 
@@ -131,6 +133,78 @@ void check_output(const AtenMmParams& attrs, const AtenMmInputs& t) {
     check_not_in_place(t);
 }
 
+// The sharded mode (A height-sharded in L1): core i of A's shard grid (in its shard orientation's order) owns rows
+// [i * S, (i + 1) * S) of A folded to (M_total, K), M_total = A's leading dims x M, and of the residual and the output
+// folded to (M_total, N), all three with shard height S on the same grid (the output is allocated so). Refused: a
+// split that is not even (M_total != cores x S) or not whole tile-rows (S % 32), a shard narrower than the row (A's
+// shard width != K, the residual's != N), K or N not whole tiles, transpose_a, a batched or block-float B, a float32
+// A, an activation other than relu, a residual that is not sharded exactly like the output.
+void check_sharded(
+    const AtenMmParams& attrs,
+    const AtenMmInputs& t,
+    uint32_t m,
+    uint32_t k,
+    uint32_t n,
+    bool batched_b,
+    bool block_float_b) {
+    const Tensor& a = t.a;
+    const ShardSpec& spec = *a.memory_config().shard_spec();
+    constexpr uint32_t tile = tt::constants::TILE_HEIGHT;
+    if (attrs.transpose_a) {
+        refuse("aten_mm: a height-sharded A cannot be transpose_a");
+    }
+    if (batched_b) {
+        refuse("aten_mm: a height-sharded A needs an unbatched B (one weight for every row)");
+    }
+    if (a.dtype() != DataType::BFLOAT16 || block_float_b) {
+        throw UnsupportedAxisValue(
+            fmt::format("aten_mm: a height-sharded A needs bfloat16 A and B, got {} / {}", a.dtype(), t.b.dtype()));
+    }
+    if (attrs.activation != AtenMmActivation::NONE && attrs.activation != AtenMmActivation::RELU) {
+        throw UnsupportedAxisValue(fmt::format(
+            "aten_mm: a height-sharded A supports activation none or relu, got {}",
+            static_cast<uint32_t>(attrs.activation)));
+    }
+    if (m % tile != 0 || k % tile != 0 || n % tile != 0) {
+        refuse(
+            "aten_mm: a height-sharded A needs M, K and N multiples of {}, got M = {}, K = {}, N = {}", tile, m, k, n);
+    }
+    const auto& a_shape = a.logical_shape();
+    uint64_t m_total = m;
+    for (size_t i = 0; i + 2 < a_shape.rank(); ++i) {
+        m_total *= a_shape[i];
+    }
+    const uint32_t s = spec.shape[0];
+    const uint64_t cores = spec.grid.num_cores();
+    if (spec.shape[1] != k) {
+        refuse("aten_mm: a height-sharded A's shard width must be K = {}, got {}", k, spec.shape[1]);
+    }
+    if (s == 0 || s % tile != 0 || m_total != cores * s) {
+        refuse(
+            "aten_mm: a height-sharded A needs an even split in whole tile-rows: {} rows over {} cores of {} rows "
+            "(shard height a multiple of {}, cores x shard height = rows)",
+            m_total,
+            cores,
+            s,
+            tile);
+    }
+    if (t.residual.has_value()) {
+        const MemoryConfig& rmc = t.residual->memory_config();
+        const bool same = is_l1_height_sharded(rmc) && rmc.shard_spec()->grid == spec.grid &&
+                          rmc.shard_spec()->orientation == spec.orientation && rmc.shard_spec()->shape[0] == s &&
+                          rmc.shard_spec()->shape[1] == n;
+        if (!same) {
+            refuse(
+                "aten_mm: with a height-sharded A the residual must be height-sharded in L1 on A's grid and "
+                "orientation "
+                "with shard shape [{}, {}], got {}",
+                s,
+                n,
+                rmc);
+        }
+    }
+}
+
 }  // namespace
 
 void check_support(const AtenMmParams& attrs, const AtenMmInputs& t, bool fp32_dest_acc_en) {
@@ -175,12 +249,18 @@ void check_support(const AtenMmParams& attrs, const AtenMmInputs& t, bool fp32_d
         refuse(
             "aten_mm: a batched B must have A's leading dims, got A {} and B {}", lead_str(a_shape), lead_str(b_shape));
     }
+    // A is DRAM interleaved, or (the sharded mode) height-sharded in L1: check_sharded below. B is DRAM interleaved.
+    const bool sharded = is_device_tensor(a) && is_l1_height_sharded(a.memory_config());
     for (const auto& [name, tensor] : {std::pair<const char*, const Tensor&>{"a", a}, {"b", b}}) {
         if (!is_device_tensor(tensor)) {
             refuse("aten_mm: {} must be on device", name);
         }
-        if (!is_dram_interleaved(tensor.memory_config())) {
-            refuse("aten_mm: {} must be DRAM interleaved, got {}", name, tensor.memory_config());
+        if (!is_dram_interleaved(tensor.memory_config()) && !(sharded && &tensor == &a)) {
+            refuse(
+                "aten_mm: {} must be DRAM interleaved{}, got {}",
+                name,
+                &tensor == &a ? " or height-sharded in L1" : "",
+                tensor.memory_config());
         }
     }
     if (!fp32_dest_acc_en) {
@@ -204,8 +284,8 @@ void check_support(const AtenMmParams& attrs, const AtenMmInputs& t, bool fp32_d
         if (!is_device_tensor(r)) {
             refuse("aten_mm: residual must be on device");
         }
-        if (!is_dram_interleaved(r.memory_config())) {
-            refuse("aten_mm: residual must be DRAM interleaved, got {}", r.memory_config());
+        if (!sharded && !is_dram_interleaved(r.memory_config())) {
+            refuse("aten_mm: residual must be DRAM interleaved (as A is), got {}", r.memory_config());
         }
         const TensorSpec out_spec = AtenMmDeviceOperation::compute_output_specs(attrs, t);
         if (r.logical_shape() != out_spec.logical_shape()) {
@@ -233,10 +313,16 @@ void check_support(const AtenMmParams& attrs, const AtenMmInputs& t, bool fp32_d
         throw UnsupportedAxisValue(fmt::format(
             "aten_mm: a {} B needs K a multiple of {}, got K = {}", b.dtype(), tt::constants::TILE_WIDTH, k_a));
     }
+    if (sharded) {
+        check_sharded(attrs, t, m, k_a, n, batched, block_float_b);
+    }
 }
 
 AtenMmDeviceOperation::program_factory_t AtenMmDeviceOperation::select_program_factory(
-    const operation_attributes_t& /*attrs*/, const tensor_args_t& /*tensor_args*/) {
+    const operation_attributes_t& /*attrs*/, const tensor_args_t& tensor_args) {
+    if (is_l1_height_sharded(tensor_args.a.memory_config())) {
+        return AtenMmShardedProgramFactory{};
+    }
     return AtenMmProgramFactory{};
 }
 
@@ -271,7 +357,17 @@ AtenMmDeviceOperation::spec_return_value_t AtenMmDeviceOperation::compute_output
     }
     dims[rank] = a_shape[a_lead];
     dims[rank + 1] = b_shape.back();
-    return TensorSpec(ttnn::Shape(dims), TensorLayout(t.a.dtype(), PageConfig(Layout::TILE), ttnn::DRAM_MEMORY_CONFIG));
+    MemoryConfig mc = ttnn::DRAM_MEMORY_CONFIG;
+    if (is_l1_height_sharded(t.a.memory_config())) {
+        // The sharded mode: the output height-sharded like A (same grid, orientation and shard height), N wide.
+        const ShardSpec& spec = *t.a.memory_config().shard_spec();
+        const uint32_t n_pad = tt::round_up(b_shape.back(), tt::constants::TILE_WIDTH);
+        mc = MemoryConfig(
+            TensorMemoryLayout::HEIGHT_SHARDED,
+            BufferType::L1,
+            ShardSpec(spec.grid, {spec.shape[0], n_pad}, spec.orientation));
+    }
+    return TensorSpec(ttnn::Shape(dims), TensorLayout(t.a.dtype(), PageConfig(Layout::TILE), mc));
 }
 
 AtenMmDeviceOperation::tensor_return_value_t AtenMmDeviceOperation::create_output_tensors(
