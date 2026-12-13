@@ -4,6 +4,7 @@ sfpi_repo='https://github.com/tenstorrent/sfpi'
 sfpi_version='8.5.0'
 sfpi_base=''
 sfpi_build='1139'
+
 sfpi_hashtype='sha256'
 sfpi_aarch64_debian_txz_hash='6008762c26932624870951b774c2e5914a2654dea5321083a92e97dee62b9145'
 sfpi_aarch64_debian_deb_hash='aa411a243440508f83019c85dda8f6a835046aa7a21d79dc931d3a3ec2dba298'
