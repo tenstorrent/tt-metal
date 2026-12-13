@@ -188,6 +188,14 @@ void py_module_types(nb::module_& mod) {
                 Returns the L1 address of the socket configuration buffer on the device.
                 This address is passed to device kernels to access socket metadata.
             )doc")
+        .def_static(
+            "required_config_buffer_size",
+            &tt::tt_metal::distributed::MeshSocket::required_config_buffer_size,
+            nb::arg("endpoint"),
+            nb::arg("num_downstreams"),
+            nb::arg("l1_alignment"),
+            "Bytes a MeshSocket's config buffer takes on one core of an endpoint; a sender core's serves "
+            "num_downstreams receivers.")
         .def(
             "get_active_cores",
             [](const tt::tt_metal::distributed::MeshSocket& socket) { return socket.get_active_cores(); },

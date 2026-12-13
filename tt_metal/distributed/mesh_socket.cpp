@@ -449,6 +449,15 @@ uint32_t MeshSocket::sender_bytes_acked_offset(uint32_t l1_alignment) {
     return SocketSenderSize(l1_alignment).md_size_bytes;
 }
 
+uint32_t MeshSocket::required_config_buffer_size(
+    SocketEndpoint endpoint, uint32_t num_downstreams, uint32_t l1_alignment) {
+    if (endpoint == SocketEndpoint::RECEIVER) {
+        return sizeof(receiver_socket_md);
+    }
+    const SocketSenderSize sender_size(l1_alignment);
+    return sender_size.md_size_bytes + num_downstreams * (sender_size.ack_size_bytes + sender_size.enc_size_bytes);
+}
+
 const SocketConfig& MeshSocket::get_config() const { return config_; }
 
 tt::tt_fabric::FabricNodeId MeshSocket::get_fabric_node_id(SocketEndpoint endpoint, const MeshCoordinate& coord) const {

@@ -367,15 +367,10 @@ std::shared_ptr<MeshBuffer> create_socket_config_buffer(
     const auto& socket_connections = config.socket_connection_config;
     const auto& socket_mem_config = config.socket_mem_config;
     bool is_sender = socket_endpoint == SocketEndpoint::SENDER;
-    uint32_t config_buffer_size = 0;
-    if (is_sender) {
-        const auto max_num_downstreams = get_max_num_downstreams_per_core(config);
-        const SocketSenderSize sender_size(device->impl().metal_env().get_hal().get_alignment(HalMemType::L1));
-        config_buffer_size =
-            sender_size.md_size_bytes + max_num_downstreams * (sender_size.ack_size_bytes + sender_size.enc_size_bytes);
-    } else {
-        config_buffer_size = sizeof(receiver_socket_md);
-    }
+    const uint32_t config_buffer_size = MeshSocket::required_config_buffer_size(
+        socket_endpoint,
+        is_sender ? get_max_num_downstreams_per_core(config) : 0,
+        device->impl().metal_env().get_hal().get_alignment(HalMemType::L1));
     std::set<CoreRange> all_cores_set;
     std::unordered_map<MeshCoordinate, std::set<CoreRange>> socket_cores_per_device;
     for (const auto& connection : socket_connections) {
