@@ -110,10 +110,8 @@ class MulReduceScalarGolden(FidelityMasking):
        and through one more GAPOOL, so they are masked a second time.
 
     At LoFi each mask keeps the hidden bit plus 4 mantissa bits, so steps 2 and
-    3 each truncate the result low by up to 2^-4. A plain fp32 sum misses this.
-    With an fp32 DEST this model matched the Blackhole card bit for bit on
-    every variant of the sweep. A bf16 DEST also rounds each accumulation step,
-    which leaves up to ~2.3% of residual against this model.
+    3 each truncate the result low by up to 2^-4. A bf16 DEST also rounds each
+    accumulation step, which leaves up to ~2.3% of residual against this model.
     """
 
     # The kernel configures SrcA/SrcB at the bf16 input format for both DEST modes.
