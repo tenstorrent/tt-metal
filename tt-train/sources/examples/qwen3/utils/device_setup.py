@@ -26,8 +26,8 @@ _MGD_WARNING = """
       export TT_MESH_GRAPH_DESC_PATH="/path/to/your/mesh_graph_descriptor.textproto"
 
   Common MGD files (relative to $TT_METAL_HOME):
-      tests/tt_metal/tt_fabric/custom_mesh_descriptors/t3k_1x8_mesh_graph_descriptor.textproto
-      tests/tt_metal/tt_fabric/custom_mesh_descriptors/galaxy_1x32_mesh_graph_descriptor.textproto
+      tt-train/configs/mgd/bh_1_8_line_line.textproto
+      tt-train/configs/mgd/bh_galaxy_4_8_ring_ring.textproto
 
   See: https://github.com/tenstorrent/tt-metal/blob/main/tt-train/docs/DISTRIBUTED_TRAINING.md#setting-mgd-files-via-environment-variable
 ================================================================================

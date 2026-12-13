@@ -74,6 +74,17 @@ struct __attribute__((packed)) TensorShape
 
 static_assert(sizeof(TensorShape) == 4, "TensorShape must be 4 bytes");
 
+constexpr bool operator==(const TensorShape& lhs, const TensorShape& rhs)
+{
+    return lhs.face_r_dim == rhs.face_r_dim && lhs.face_c_dim == rhs.face_c_dim && lhs.num_faces_r_dim == rhs.num_faces_r_dim &&
+           lhs.num_faces_c_dim == rhs.num_faces_c_dim;
+}
+
+constexpr bool operator!=(const TensorShape& lhs, const TensorShape& rhs)
+{
+    return !(lhs == rhs);
+}
+
 /**
  * @brief Get the register-file stride between tiny faces, in hardware tile indices.
  *
@@ -110,6 +121,8 @@ constexpr std::uint32_t padded_tile_rows(const TensorShape& tensor_shape)
 }
 
 constexpr TensorShape DEFAULT_TENSOR_SHAPE = {MAX_FACE_R_DIM, MAX_FACE_C_DIM, MAX_NUM_FACES_R_DIM, MAX_NUM_FACES_C_DIM};
+static_assert(DEFAULT_TENSOR_SHAPE == TensorShape {16, 16, 2, 2}, "TensorShape operator== must compare all fields");
+static_assert(DEFAULT_TENSOR_SHAPE != TensorShape {16, 16, 2, 1}, "TensorShape operator!= must compare all fields");
 
 /// Build a TensorShape from explicit face dimensions and face-grid counts.
 constexpr TensorShape make_tensor_shape(

@@ -865,7 +865,9 @@ void JitBuildState::compile_one(const string& out_dir, const JitBuildSettings* s
 
     std::string cflags = recipe.cflags;
     if (env_.get_rtoptions().get_build_map_enabled()) {
-        cflags += " -save-temps=obj -fdump-tree-all -fdump-rtl-all";
+        // disable address error as -save-temps macro expansion makes
+        // it trigger
+        cflags += " -save-temps=obj -fdump-tree-all -fdump-rtl-all -Wno-error=address";
     }
 
     // Add the machine-local PCH here so exported recipes remain portable.

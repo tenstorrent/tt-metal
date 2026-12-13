@@ -85,6 +85,15 @@ flush-to-zero, the Dest→Src feedback, tile indexing and the pack simultaneousl
 Bit-exactness is the bar worth holding: a golden that agrees within a tolerance
 only tells you the tolerance is wide enough.
 
+That measurement was taken by hand and no job re-runs it. CI has no Quasar
+device at all: the two hardware jobs run on Wormhole and Blackhole, and the one
+Quasar job compiles the tests under `--compile-producer` on a plain CPU runner
+and never executes them. Nothing in CI compares this golden against a device.
+The host tests under `tests/python_tests` check the model against its own
+documented behaviour, which is a different and weaker claim than the one above.
+Treat the number as a dated measurement rather than a standing guarantee, and
+re-take it when the model changes.
+
 ---
 
 ## Using it: write a test
@@ -270,12 +279,12 @@ Then three rows in [`operations/arch.py`](operations/arch.py), no new function:
 
 ```python
 Op.MyOp: MyOpGolden,                   # _PIPELINES
-Op.MyOp: (ChipArchitecture.QUASAR,),   # _VALIDATED_ON
+Op.MyOp: (ChipArchitecture.QUASAR,),   # _MODELLED_ON
 Op.MyOp: (),                           # OPERATION_ARGUMENTS
 ```
 
 The pipeline would run on any architecture, so `get_golden` refuses until
-`_VALIDATED_ON` names one. List only the architectures you actually checked,
+`_MODELLED_ON` names one. List only the architectures you actually checked,
 the way `Op.EltwiseBinaryReuseDest` names Quasar.
 
 No subclass: the architecture is an argument, so there is nothing for one to
@@ -394,7 +403,7 @@ Known gaps, each raising an explicit error rather than guessing:
 | No L1 codec for `Tf32` (all) or `Bfp8` (WH/BH) | `supports()` is False; the error says it is a model gap, not a hardware limit |
 | No SFPU unit | Nothing models the SFPU yet |
 | Stochastic rounding | Device-seeded; the golden returns round-to-nearest and warns. Compare with PCC |
-| Multi-tile sub-1024-datum layout | Refused unless `dense_layout=True` — the golden cannot tell which stimuli writer was used |
+| Multi-tile sub-1024-datum layout | Refused for tensors unless `dense_layout=True`, since the golden cannot tell which stimuli writer was used. An L1 image states its own layout, so it is accepted |
 
 Those warnings are a `RuntimeWarning` subclass on purpose: `pytest.ini` sets
 `ignore::UserWarning` suite-wide, so a plain `UserWarning` would reach nobody.

@@ -5,6 +5,7 @@ jobs:
     name: Runtime SDK examples n150 (ASan)
     description: "Build and run the PR Gate tt-metalium SDK examples on one n150, apt-installed on the basic-dev image"
     timeout: 1h30m
+    compiler-cache: ccache
     runs-on:
       kubernetes:
         os: linux
@@ -31,28 +32,25 @@ jobs:
           install: [tt-metalium, tt-metalium-dev, tt-metalium-examples]
       distro: [libprotobuf-dev]
     env:
-      - name: TT_METAL_CACHE
-        value: /tmp/tt-metal-cache
-      - name: PRODUCT
-        value: tt-metalium
-      - name: ASAN_BUILD
-        value: 'true'
-      - name: ASAN_OPTIONS
-        value: "detect_leaks=0:color=always"
-      - name: LSAN_OPTIONS
-        value: "suppressions=/usr/share/tt-metalium/lsan.supp"
-      - name: TT_METAL_HOME
-        value: /usr/libexec/tt-metalium
-      - name: TT_METAL_WATCHER
-        value: '5'
-      - name: TT_METAL_WATCHER_TEST_MODE
-        value: '1'
-      - name: CC
-        value: clang-20
-      - name: CXX
-        value: clang++-20
-      - name: CMAKE_BUILD_PARALLEL_LEVEL
-        value: '8'
+      # Kernel JIT compiles go through ccache; a stable HOME outside CCACHE_BASEDIR keeps their compile lines identical every attempt.
+      TT_METAL_CCACHE_KERNEL_SUPPORT: '1'
+      CCACHE_COMPILERCHECK: content
+      CCACHE_NOHASHDIR: 'true'
+      CCACHE_COMPRESS: 'true'
+      CCACHE_COMPRESSLEVEL: '3'
+      CCACHE_BASEDIR: /workspace
+      TORRENTCI_RUNNER_STEP_HOME: stable
+      TT_METAL_CACHE: /tmp/tt-metal-cache
+      PRODUCT: tt-metalium
+      ASAN_BUILD: 'true'
+      ASAN_OPTIONS: "detect_leaks=0:color=always"
+      LSAN_OPTIONS: "suppressions=/usr/share/tt-metalium/lsan.supp"
+      TT_METAL_HOME: /usr/libexec/tt-metalium
+      TT_METAL_WATCHER: '5'
+      TT_METAL_WATCHER_TEST_MODE: '1'
+      CC: clang-20
+      CXX: clang++-20
+      CMAKE_BUILD_PARALLEL_LEVEL: '8'
     steps:
       - id: examples
         kind: shell

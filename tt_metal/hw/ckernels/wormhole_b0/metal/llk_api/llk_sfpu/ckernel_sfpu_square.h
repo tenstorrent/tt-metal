@@ -8,6 +8,7 @@
 #include "ckernel_defs.h"
 #include "cmath_common.h"
 #include "sfpi.h"
+#include "ckernel_sfpu_row_pair.h"
 
 namespace ckernel::sfpu {
 
@@ -29,10 +30,29 @@ sfpi_inline sfpi::vFloat float32_to_bf16_rne_prgm(sfpi::vFloat in) {
 
 template <bool APPROXIMATION_MODE, bool is_fp32_dest_acc_en = false, int ITERATIONS = 8>
 inline void calculate_square() {
-    // The paired store advances dest through ADDR_MOD_6 past the two rows just written.
-    addr_mod_t{.srca = {.incr = 0}, .srcb = {.incr = 0}, .dest = {.incr = 4}}.set(ADDR_MOD_6);
+    _sfpu_row_pair_enter_();
     static_assert(ITERATIONS % 2 == 0, "calculate_square() processes dest rows in pairs.");
 
+#if defined(MM_THROTTLE) && MM_THROTTLE > 0
+    // A throttled matmul owns the replay entries from ckernel::math::replay_buf_offset up, so the
+    // compiler's replayed SFPU body must fit below that offset; the paired body with its Dest increment
+    // does not. Addressing the rows absolutely leaves no repeated body to replay. Dest is left
+    // where it was: the face walk advances from the counter's CR copy, which TTINCRWC never moves.
+    static_assert(ITERATIONS <= 32, "calculate_square() unrolls the throttled walk fully.");
+#pragma GCC unroll 16
+    for (int d = 0; d < ITERATIONS; d += 2) {
+        sfpi::vFloat v0 = sfpi::dst_reg[d];
+        sfpi::vFloat v1 = sfpi::dst_reg[d + 1];
+        sfpi::vFloat r0 = v0 * v0;
+        sfpi::vFloat r1 = v1 * v1;
+        if constexpr (!is_fp32_dest_acc_en) {
+            r0 = float32_to_bf16_rne_prgm(r0);
+            r1 = float32_to_bf16_rne_prgm(r1);
+        }
+        sfpi::dst_reg[d] = r0;
+        sfpi::dst_reg[d + 1] = r1;
+    }
+#else
 #pragma GCC unroll 4
     for (int d = 0; d < ITERATIONS; d += 2) {
         sfpi::vFloat v0 = sfpi::dst_reg[0];
@@ -44,11 +64,11 @@ inline void calculate_square() {
             r1 = float32_to_bf16_rne_prgm(r1);
         }
         sfpi::dst_reg[0] = r0;
-        sfpi::dst_reg[1].mode(ADDR_MOD_2) = r1;
+        _sfpu_row_pair_store_second_(r1);
+        _sfpu_row_pair_end_();
     }
-
-    // Restore the ADDR_MOD_6 invariant (dest += 2) for the next op.
-    addr_mod_t{.srca = {.incr = 0}, .srcb = {.incr = 0}, .dest = {.incr = 2}}.set(ADDR_MOD_6);
+#endif
+    _sfpu_row_pair_exit_();
 }
 
 }  // namespace ckernel::sfpu

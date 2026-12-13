@@ -36,6 +36,7 @@ set(UNIT_TESTS_API_SOURCES
     dataflow_buffer/test_borrowed_memory_dataflow_buffer.cpp
     dataflow_buffer/test_dfb_write_barrier_bench.cpp
     dataflow_buffer/test_dataflow_buffer_kernel_exit.cpp
+    dataflow_buffer/test_sfpu_op_dataflow_buffer.cpp
     distribution_spec/test_buffer_distribution_spec.cpp
     sram_arena/test_sram_arena.cpp
     test_kernel_thread_sync.cpp
@@ -67,6 +68,7 @@ set(UNIT_TESTS_API_SOURCES
     test_host_buffer.cpp
     test_host_write_dma.cpp
     test_kernel_compile_cache.cpp
+    test_kernel_cores.cpp
     test_kernel_creation.cpp
     test_offline_kernel_compile.cpp
     test_memory_pin.cpp

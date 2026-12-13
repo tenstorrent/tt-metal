@@ -122,4 +122,37 @@ void calculate_sub_uint32(std::uint32_t scalar) {
     calculate_sub_int32<APPROXIMATION_MODE, ITERATIONS>(scalar);
 }
 
+template <bool APPROXIMATION_MODE>
+inline void mul_int32_unary_init() {}
+
+// SFPMUL24 reads the low MUL24_OPERAND_BITS bits of each operand.
+constexpr std::uint32_t MUL24_OPERAND_BITS = 23;
+
+// dst * scalar modulo 2^32. The low 32 bits of a product are the same for signed and unsigned operands, so this
+// serves both int32 and uint32.
+//
+// With x = (xh << 23) + xl and s = (sh << 23) + sl, the xh*sh term is a multiple of 2^46 and drops out:
+//   x * s = xl*sl + ((xh*sl + xl*sh) << 23)  (mod 2^32)
+template <bool APPROXIMATION_MODE, int ITERATIONS>
+void calculate_mul_int32(std::uint32_t scalar) {
+    const sfpi::vUInt s = scalar;
+    const sfpi::vUInt s_high = scalar >> MUL24_OPERAND_BITS;
+#pragma GCC unroll 8
+    for (int d = 0; d < ITERATIONS; d++) {
+        sfpi::vUInt x = sfpi::dst_reg[0].mode<sfpi::DataLayout::U32>();
+        sfpi::vUInt x_high = x >> MUL24_OPERAND_BITS;
+        sfpi::vInt cross = sfpi::fractional_mul(x, s_high);
+        sfpi::vInt hi = sfpi::fractional_mul(x, s, sfpi::FractionalHalf::High);
+        cross += sfpi::fractional_mul(x_high, s);
+        sfpi::vInt lo = sfpi::fractional_mul(x, s);
+        sfpi::dst_reg[0].mode<sfpi::DataLayout::I32>() = lo + ((hi + cross) << MUL24_OPERAND_BITS);
+        sfpi::dst_reg++;
+    }
+}
+
+template <bool APPROXIMATION_MODE, int ITERATIONS>
+void calculate_mul_uint32(std::uint32_t scalar) {
+    calculate_mul_int32<APPROXIMATION_MODE, ITERATIONS>(scalar);
+}
+
 }  // namespace ckernel::sfpu
