@@ -179,6 +179,7 @@ bool is_axis_wrap_wired(const tt::tt_metal::distributed::MeshDevice& mesh_device
     if (!tt::tt_fabric::is_genuine_torus_dim(mesh_shape[axis])) {
         return false;
     }
+    TT_FATAL(mesh_shape.dims() == 2, "A wrap check along cluster axis {} needs a 2-D mesh, got {}", axis, mesh_shape);
 
     const auto num_lines = mesh_shape[1 - axis];
     for (uint32_t line = 0; line < num_lines; ++line) {
