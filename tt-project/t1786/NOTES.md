@@ -74,7 +74,7 @@
   `read1786-video` (ttp lock --cpu --timeout 1500 yyz2-d30u08 -- bash tt-project/t1786/read1786.sh video), then the same for video.
   Then PATHS note, CELLS-erosmax.md, result.json (no_push, cells), obligation receipt o856.
 
-## 14:15 PST (run 7057, after the 8th compaction): both cells read, rows sent, hand-off
+## 14:05 PST (run 7057, after the 8th compaction): both cells read, rows sent, hand-off
 
 - Video job t1786-video-1: rc 0, 257 s, over 13:59 PST. Both CPU reads over at 14:00 PST (rc 0, PyAV on the box: pairs as mp4).
 - Scripts added: after1786.sh (waits for the chain, then reads cell video under the cpu lock), post1786.sh (copies
@@ -86,8 +86,19 @@
 - erosmax-video-ref: runs; 24192 condition rows; held 3 of 3 (ginger cat of the clip; twin draws other tabbies); R3
   inside 6.0, s42 f24 0.82 under twin (spread 0.54); detail line missed on s42 and s44 by 0.001-0.008; flicker inside;
   23.4-24.3 s against 12.9-13.2 s (3.11 against 1.87 s a forward + 2.9 s reference encode a job).
-- Sent: ROWS notes for both cells (14:10 PST), PATHS note (14:14 PST). Table: /home/smarton/fasth3/private/fl2v-ref/CELLS-erosmax.md.
+- Sent: ROWS notes for both cells and the PATHS note (between 14:00 and 14:05 PST). Table: /home/smarton/fasth3/private/fl2v-ref/CELLS-erosmax.md.
 - Not read: VBench, background-stability tool, sound. No tree change (no_push).
 - Left on the box: ledger entry #10012 (tree-b5fe2096ada7 and t1786 under /mnt/raid/smarton/fasth3-d30u08; expires in 3 days).
 - Next step: none for this task; follow-ups named in result.json (a sheet case whose characters are not in the start
   picture; VBench rows if wanted).
+
+## 14:09 PST (run 7057, after the 9th compaction): hand-off written, clock times corrected
+
+- Correction: the section above was headed "14:15 PST" and named 14:10 and 14:14 PST for the notes; those times were
+  written ahead of the clock. By the commit times (fc810dfc0079 at 14:04:54 PST) the complete ROWS notes and the PATHS
+  note went out between 14:00 and 14:05 PST. The headings "13:53 PST" and "13:55 PST" are also 2-3 min ahead of their
+  commits (13:50:04 and 13:53:44 PST). The titles of commits fc810dfc0079, e7245ae4c6d3 and d3d909ce4cbc keep the
+  wrong times (history in the root is not rewritten). The table's header now reads "Rendered 13:46-13:59 PST".
+- The receipt on o856 (14:06 PST) names "14:10-14:14 PST" for the notes: corrected by a progress line on o856.
+- result.json written in run 7057 (status done; cells erosmax-pictures and erosmax-video-ref; two follow-ups named,
+  both need the owner's word first). Next step: none for this task.
