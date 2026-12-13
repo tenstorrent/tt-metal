@@ -10,6 +10,7 @@ from helpers.llk_params import (
     ReducePool,
 )
 from helpers.param_config import flat_axes, parametrize
+from helpers.perf.core import PerfReport
 from quasar.test_unpack_reduce_col_tilizeA_strided_quasar import (
     PERF_UNPACK_REDUCE_COL_TILIZEA_STRIDED_COMBINATIONS,
     UNPACK_REDUCE_COL_TILIZEA_STRIDED_FLAT_NAMES,
@@ -58,8 +59,8 @@ def test_perf_unpack_reduce_col_tilizeA_strided_quasar(
 
 # MATH_ISOLATE unpacks no data in its tile loop (it only sets dvalid), so its SrcB scaler is loaded once in INIT. These ids
 # run MATH_ISOLATE alone, with no L1_TO_L1 or UNPACK_ISOLATE launch before it, to cover a run that cannot lean on an earlier
-# launch's SrcB. One Max combination per input format keeps the run short; the perf marker is left off so that no perf
-# sweep records these cells twice.
+# launch's SrcB. They report into a throwaway PerfReport, so no perf sweep records these cells and the module's report
+# keeps one column schema. One Max combination per input format keeps the run short.
 MATH_ISOLATE_ALONE_COMBINATIONS = [
     combination
     for fmt in (DataFormat.Float16_b, DataFormat.Float32)
@@ -86,7 +87,6 @@ MATH_ISOLATE_ALONE_COMBINATIONS = [
     is_perf=[True],
 )
 def test_perf_unpack_reduce_col_tilizeA_strided_quasar_math_isolate_alone(
-    perf_report,
     formats,
     dest_acc,
     dest_sync,
@@ -107,5 +107,5 @@ def test_perf_unpack_reduce_col_tilizeA_strided_quasar_math_isolate_alone(
         run_types=run_types,
         loop_factor=loop_factor,
         is_perf=is_perf,
-        perf_report=perf_report,
+        perf_report=PerfReport(),
     )
