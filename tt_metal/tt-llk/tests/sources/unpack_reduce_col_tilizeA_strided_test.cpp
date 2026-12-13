@@ -59,7 +59,7 @@ void run_kernel(RUNTIME_PARAMETERS params)
 #endif
     TEST_TENSOR_SHAPE(tensor_shape, in0_face_r_dim, FACE_C_DIM, num_faces_r_dim_A, num_faces_c_dim_A);
     const std::uint32_t num_faces = tensor_shape.total_num_faces();
-    // Production pool ops store the scaler as 1-row faces; only SrcB row 0 reaches the reduce.
+    // Production pool ops store the scaler as 1-row faces; only the first row of each SrcB face reaches the reduce.
     const std::uint32_t scaler_face_r_dim = in1_face_r_dim;
 
     {
@@ -79,6 +79,13 @@ void run_kernel(RUNTIME_PARAMETERS params)
             formats.unpack_A_src, formats.unpack_A_dst, TILE_CNT, num_faces, tensor_shape.face_r_dim, scaler_face_r_dim);
         PROFILER_SYNC();
     }
+#ifdef ENABLE_LLK_ASSERT
+    // The result cannot show SrcB's face height: every height leaves the same first row in each SrcB face, and the
+    // packer masks the other rows. Read back the unpacker B face size instead. Perf builds compile asserts out.
+    tensix_sync();
+    LLK_ASSERT(
+        (get_cfg_pointer()[THCON_SEC1_REG0_TileDescriptor_ADDR32] >> 16) == scaler_face_r_dim * FACE_C_DIM, "unpacker B face height is not the scaler's");
+#endif
     {
         START_PERF_MEASURE("TILE_LOOP")
         if constexpr (PERF_RUN_TYPE == PerfRunType::PACK_ISOLATE)

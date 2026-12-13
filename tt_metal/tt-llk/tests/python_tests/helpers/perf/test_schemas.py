@@ -2123,10 +2123,17 @@ PERF_TEST_SCHEMAS = {
             "tile_cnt",
             "unpack_to_dest",
         ],
-        "aliases": {"formats.sfpu_math": "formats.sfpu_src"},
+        "aliases": {
+            "face_c_dim": "in0_face_c_dim",
+            "face_r_dim": "in0_face_r_dim",
+            "formats.sfpu_math": "formats.sfpu_src",
+        },
         "test_name_aliases": {
             "perf_unpack_reduce_col_tilizeA_strided": "perf_unpack_reduce_col_tilizeA_strided"
         },
+        # A version 1 baseline unpacked the scaler at operand A's face height. A constant default
+        # can only say full face, so the gate matches its full-height shapes here.
+        "column_defaults": {"in1_face_c_dim": 16, "in1_face_r_dim": 16},
     },
     "perf_unpack_tilize": {
         "version": 6,
