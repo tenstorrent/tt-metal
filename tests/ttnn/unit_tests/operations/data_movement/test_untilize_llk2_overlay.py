@@ -8,6 +8,8 @@
 # with LLK 1.0's bit for bit; the asserts here only check the op against torch.
 
 import pytest
+import warnings
+
 import torch
 
 import ttnn
@@ -39,7 +41,7 @@ def _same_bits(a, b):
         changed = int((ai[m] != bi[m]).sum())
         outs = sorted(set(hex(v) for v in ai[m][ai[m] != bi[m]].tolist()))[:6]
         report.append(f"{name}: {n} in, {changed} changed -> {outs}")
-    print("UNTILIZE_LLK2_CLASSES " + "; ".join(report))
+    warnings.warn("UNTILIZE_LLK2_CLASSES " + "; ".join(report))
     a, b = a.float(), b.float()
     normal = (b.abs() >= 2.0**-125) | b.isinf()
     return torch.equal(a[normal], b[normal]) and bool(a[b.isnan()].isnan().all())
