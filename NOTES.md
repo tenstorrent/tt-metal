@@ -67,3 +67,56 @@ Nothing staged on a box, no ledger entry, no lock, no device job yet. Reply to s
 
 Next: guard decision + commit (test fails on base), reply to sulphur, check c21u08 for build key 7521c0d87053,
 stage, launch chain detached, hand off waiting on its .rc.
+
+## 23:25 PST 12-12: state at hand-off of run 6811 (8 compactions; nothing staged, no device job ran)
+
+Done: steps 1-2 (commit d37a0b01287f; CPU tests 52 passed, 1 skipped; on base 3 fail). Kinds check (scratch/kinds_check.py).
+Driver and chain in the project root: tt-project/t1738/drive_flash1738.py, chain1738.sh (root commit e6e63368e793).
+
+Box: yyz2-c21u08 has builds a29b7b89691c, ee42344e8464, f1d42f712847 only. The head's build key is 7521c0d87053
+(C++ differs from f1d42f712847: cq_dispatch_subordinate.cpp, ring_joint_sdpa_*; a 2.7 G build cannot be copied, limit
+about 200 MB). So the pair cannot run there on the exact head; it goes to yyz2-d35u02 (build-7521c0d87053 and
+tree-a03c58046a92 are there). chain1738.sh is written for yyz2-d35u02.
+
+Driver: mode letter in the clip name: t text, a start picture only, e start + last. Canvas fixed at 1344x768
+(REQUEST, line 175), so portrait and 1536x672 rows cannot be rendered with it (the update's option 3 is out).
+
+Pair plan (16 clips, about 380 s with load, body 570 s), tasks/t1738-pair.env on the box:
+  T1588_TREE=tree-<head sha12>   T1713_DENSE=2048   T1713_PAD=n:0:L,b:0:L:B,c:0:B
+  head arm: wex4s-n243-f6-e-s44,ex4s-n243-f6-e-s44,wnex4s-n243-f6-e-s44,nex4s-n243-f6-e-s44,nex4s-n243-f6-e-s42,
+            nex4s-n243-f6-e-s43,wnex4s-n243-f6-a-s44,nex4s-n243-f6-a-s44
+  base arm: wbex4s-n243-f6-e-s44,bex4s-n243-f6-e-s44,bex4s-n243-f6-e-s42,bex4s-n243-f6-e-s43,wcex4s-n243-f6-e-s44,
+            cex4s-n243-f6-e-s44,wbex4s-n243-f6-a-s44,bex4s-n243-f6-a-s44
+  (plain token = short prompt at 77824, the twin: latent 4f8fb198efee2097, frames 1130b80fcce284ad; n = served-length
+  prompt on the head; b = the same with rows 9984 taken off the floor (the parent commit's table); c = short prompt
+  on the base arm; -a- = start picture with the served-length prompt, 73893 rows -> 75776, must be equal by bytes.)
+Still to stage on yyz2-d35u02: tree-<sha12> with --link-dest against tree-a03c58046a92 (COMMIT file with the full sha),
+bin/job1738.sh (= t1731/job1731.sh with the driver path in/t1738/drive_flash1738.py), in/t1738/drive_flash1738.py,
+tasks/t1738-pair.env; a ledger entry (ttp machines change add); ttp occupancy yyz2-d35u02 --step test; then
+  ttp detach chain1738 --idle-ok "waits on the yyz2-d35u02 lock" -- env T1738_KEY=pair T1738_PLAN=<plan> \
+    /home/smarton/fasth3/tt-metal/tt-project/t1738/chain1738.sh
+
+Side effect (a), other kinds: settled from the packing code. Only 10 s first+last at 1344x768, 1536x672 and 768x1344
+(75402 rows without the prompt, prompts of 2423..3008 tokens) pack to 77825..79872. No text or start-picture clip does
+(10 s start picture: at most 74378 rows). Nothing moves to 81920. The Flash tables are keyed ("t2va", 4, 8) only, so a
+ref2va pipeline has no floor rung.
+
+Side effect (b), shapes: NOT built. With d37a0b01287f alone, 1536x672 and 768x1344 first+last clips with prompts of
+2423+ tokens also read the fast table at 79872, without picture rows of their own.
+  Guard A (FLASH_NO_FLOOR_RUNGS gets 79872 for (1344, 768) and (672, 1536)): 2 lines, but on serving's ladder those
+    canvases then pad to 81920, a length serving does not warm (portrait: every 10 s first+last clip, since 77824 is
+    skipped already). Needs a change on serving's side: not the preferred outcome.
+  Guard B (preferred: the other canvases keep 79872 and their bytes): reuse the per-request rows_pins trace variant.
+    Pipeline: a table FLASH_FLOOR_ONE_CANVAS_RUNGS = {("t2va", 4, 8): (79872,)}; _balanced_pins_at and
+    _table_key_request also cover its rows (off on a canvas other than FLASH_BALANCED_CANVAS).
+    Modules: agmm_kwargs drops the floor when rows_pins is off, but ONLY at rows that are not balanced rows.
+    CAVEAT: `floor = rows in table_floor_rows and (rows_pins or rows in (pins or ()))` is NOT safe: to_out
+    (attn._out_pins) has no 9728 key and reads the table with its floor at 9728 with the gate off today (1536x672 at
+    77824); that form would change those bytes. The modules must know the balanced rows (store agmm_balanced_rows on
+    block and attention, pass it to agmm_kwargs), about 16-20 added lines in all: at the edge of the update's bound.
+    Cost: warm-up runs a second trace at 79872 (on 1536x672, through _table_key_request): one more forced-fit run and
+    trace at load on serving; DRAM and load time of it are not measured. Tell sulphur and the coordinator.
+  If guard B does not fit the bound: no push, one ROWS note with the numbers, the coordinator decides.
+
+Not sent at 23:25 PST: nothing staged, no ledger entry, no lock taken, no device job.
+Next step: build guard B with a test line that fails on base (or decide no push), CPU tests, stage, run the pair.
