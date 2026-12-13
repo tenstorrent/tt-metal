@@ -44,10 +44,14 @@ using NoneActivation = ActivationOp<KernelActivation::NONE>;
 using SiluActivation = ActivationOp<KernelActivation::SILU>;
 using HardsigmoidActivation = ActivationOp<KernelActivation::HARDSIGMOID>;
 // TanhActivation / GeluActivation: Fast=0 selects the accurate variant; non-zero selects fast.
+// GeluActivation's Bf16Result (accurate variant only): non-zero runs the LLK's bfloat16-result body (piecewise CDF, max
+// 1 bfloat16 ULP from the true GELU, its result rounded to bfloat16 in DEST) instead of the float32 one (a 16/16
+// rational erf), which DST_ACCUM_MODE picks otherwise: for an output packed to bfloat16 the same result at a fraction
+// of the SFPU instructions.
 template <uint32_t Fast = 0>
 using TanhActivation = ActivationOp<KernelActivation::TANH, Fast>;
-template <uint32_t Fast = 0>
-using GeluActivation = ActivationOp<KernelActivation::GELU, Fast>;
+template <uint32_t Fast = 0, uint32_t Bf16Result = 0>
+using GeluActivation = ActivationOp<KernelActivation::GELU, Fast, Bf16Result>;
 // Relu6Activation: MaxBits is the max value as a uint32_t bit pattern of the float;
 // 0 selects the default 6.0f.
 template <uint32_t MaxBits = 0>
@@ -76,9 +80,9 @@ template <KernelActivation ACT, uint32_t PARAM0 = 0, uint32_t PARAM1 = 0>
 struct ActivationInitHelper {
     static_assert(
         ACT == KernelActivation::NONE || ACT == KernelActivation::SILU || ACT == KernelActivation::TANH ||
-            ACT == KernelActivation::GELU || ACT == KernelActivation::RELU6 || ACT == KernelActivation::SIGMOID ||
-            ACT == KernelActivation::HARDSIGMOID || ACT == KernelActivation::HARDTANH ||
-            ACT == KernelActivation::SELU || ACT == KernelActivation::SOFTPLUS,
+            ACT == KernelActivation::GELU || ACT == KernelActivation::GELU_TANH || ACT == KernelActivation::RELU6 ||
+            ACT == KernelActivation::SIGMOID || ACT == KernelActivation::HARDSIGMOID ||
+            ACT == KernelActivation::HARDTANH || ACT == KernelActivation::SELU || ACT == KernelActivation::SOFTPLUS,
         "Unsupported KernelActivation type for fused activation init");
 
     FORCE_INLINE static void init() {
@@ -88,8 +92,11 @@ struct ActivationInitHelper {
             // PARAM0: 0 = accurate, non-zero = fast
             tanh_tile_init_pack<PARAM0 != 0>();
         } else if constexpr (ACT == KernelActivation::GELU) {
-            // PARAM0: 0 = accurate, non-zero = fast
-            gelu_tile_init_pack<PARAM0 != 0>();
+            // PARAM0: 0 = accurate, non-zero = fast; PARAM1 non-zero: the bfloat16-result body (GeluActivation)
+            gelu_tile_init_pack<PARAM0 != 0, (PARAM1 != 0) ? false : DST_ACCUM_MODE>();
+        } else if constexpr (ACT == KernelActivation::GELU_TANH) {
+            // torch's approximate='tanh' form. PARAM0: 0 = accurate, non-zero = fast
+            gelu_tanh_tile_init_pack<PARAM0 != 0>();
         } else if constexpr (ACT == KernelActivation::RELU6) {
             relu_max_tile_init_pack();
         } else if constexpr (ACT == KernelActivation::SIGMOID) {
@@ -111,9 +118,9 @@ template <KernelActivation ACT, uint32_t PARAM0 = 0, uint32_t PARAM1 = 0, uint32
 struct ActivationApplyHelper {
     static_assert(
         ACT == KernelActivation::NONE || ACT == KernelActivation::SILU || ACT == KernelActivation::TANH ||
-            ACT == KernelActivation::GELU || ACT == KernelActivation::RELU6 || ACT == KernelActivation::SIGMOID ||
-            ACT == KernelActivation::HARDSIGMOID || ACT == KernelActivation::HARDTANH ||
-            ACT == KernelActivation::SELU || ACT == KernelActivation::SOFTPLUS,
+            ACT == KernelActivation::GELU || ACT == KernelActivation::GELU_TANH || ACT == KernelActivation::RELU6 ||
+            ACT == KernelActivation::SIGMOID || ACT == KernelActivation::HARDSIGMOID ||
+            ACT == KernelActivation::HARDTANH || ACT == KernelActivation::SELU || ACT == KernelActivation::SOFTPLUS,
         "Unsupported KernelActivation type for fused activation apply");
 
     static_assert(
@@ -127,8 +134,11 @@ struct ActivationApplyHelper {
             // PARAM0: 0 = accurate, non-zero = fast
             tanh_tile_pack<PARAM0 != 0>(tile_index);
         } else if constexpr (ACT == KernelActivation::GELU) {
+            // PARAM0: 0 = accurate, non-zero = fast; PARAM1 non-zero: the bfloat16-result body (GeluActivation)
+            gelu_tile_pack<PARAM0 != 0, (PARAM1 != 0) ? false : DST_ACCUM_MODE>(tile_index);
+        } else if constexpr (ACT == KernelActivation::GELU_TANH) {
             // PARAM0: 0 = accurate, non-zero = fast
-            gelu_tile_pack<PARAM0 != 0>(tile_index);
+            gelu_tanh_tile_pack<DST_ACCUM_MODE, PARAM0 != 0>(tile_index);
         } else if constexpr (ACT == KernelActivation::RELU6) {
             // PARAM0 is the max value (as uint32_t bit pattern)
             // Default to 6.0 if PARAM0 is 0

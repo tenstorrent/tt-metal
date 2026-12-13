@@ -22,7 +22,10 @@ constexpr uint32_t A_TOKEN = 7;
 constexpr uint32_t SPLAT_WORDS = 8;
 constexpr uint32_t BIAS = 9;
 constexpr uint32_t A_LANDED = 10;
-constexpr uint32_t LAST = A_LANDED;  // highest id, checked against hal::get_num_dataflow_buffers()
+constexpr uint32_t RESIDUAL = 11;    // the epilogue's residual tiles (the writer reads them, compute adds them)
+constexpr uint32_t LAST = RESIDUAL;  // highest id, checked against hal::get_num_dataflow_buffers()
+// cb::RESIDUAL's ring: this many epilogue chunks, each in a slot of EPI_CHUNK_TILES pages (a chunk may hold fewer).
+constexpr uint32_t RESIDUAL_SLOTS = 2;
 }  // namespace cb
 
 // Kernel order in the ProgramDescriptor (= handle in the cached Program).
@@ -163,11 +166,15 @@ enum : uint32_t {
     B_STREAM_DEPTH,    // K-streamed map: the B ring's slots, run by this kernel on NoC1 (0: no B ring here)
     CB_B_CHUNK,
     TRANSPOSE_B,
-    COUNT  // TensorAccessorArgs(b) follows
+    HAS_RESIDUAL,  // the epilogue's residual: this kernel reads its tiles, chunk by chunk, in compute's order
+    CB_RESIDUAL,
+    RES_RG_ROWS,      // a chunk's tile rows (the compute's out_subblock_h)
+    EPI_CHUNK_TILES,  // as compute's
+    COUNT             // TensorAccessorArgs(b), then TensorAccessorArgs(residual or the output) follow
 };
 }  // namespace writer_tail_ct
 namespace writer_common {
-enum : uint32_t { OUT_ADDR, A_ADDR, B_ADDR, COUNT };
+enum : uint32_t { OUT_ADDR, A_ADDR, B_ADDR, RESIDUAL_ADDR, COUNT };
 }  // namespace writer_common
 namespace writer_rt {  // per core
 enum : uint32_t {
@@ -213,6 +220,10 @@ enum : uint32_t {
     BIAS_EXACT,
     A_SLICE_UNIT_ROWS,
     A_STREAM_SLICE_ROWS,
+    ACTIVATION,    // the output's activation (AtenMmActivation): 0 none, 1 gelu, 2 gelu (tanh form), 3 silu, 4 relu
+    HAS_RESIDUAL,  // the epilogue's residual: added to the product (+ bias) before the activation
+    CB_RESIDUAL,
+    EPI_CHUNK_TILES,  // DEST tiles an epilogue chunk holds (out_subblock_h rows x up to this / out_subblock_h columns)
     COUNT
 };
 }  // namespace compute_ct
