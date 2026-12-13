@@ -366,6 +366,7 @@ def cmd_table(a):
         pass
     doc = [
         "# Task 1777, pair %s: task 1712's lines per seed, as served against the arm" % label, "",
+        "luma lines are read on raw clips; the serving host corrects them for users (its host step lifts ErosMax turbo clips that start from a picture: the serving project's note ef44cc1f011300cf, data)", "",
         "Written %s by tt-project/t1777/measure1777.sh." % time.strftime("%Y-%m-%d %H:%M PST", time.localtime()),
         "- As served: `%s`. Arm: `%s`. Seeds %s. Job %s, tree %s, build %s." % (
             as_mode, arm_mode, ", ".join(map(str, seeds)), r0.get("job", "-"), (r0.get("tree") or r0.get("overlay_commit") or "-")[:12], r0.get("build", "-")),

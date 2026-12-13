@@ -82,6 +82,7 @@ def main():
     worse = lambda d, new, old: (new - old) * -d if d else abs(new) - abs(old)   # > 0: new is worse than old
     miss, unread = [], []
     print("# Task 1777: 2 small + 2 full against one pass 4 as served, by RULE-1777.txt (READ-1777.txt)\n")
+    print("luma lines are read on raw clips; the serving host corrects them for users (its host step lifts ErosMax turbo clips that start from a picture: the serving project's note ef44cc1f011300cf, data)\n")
     print("Seeds 44 / 42 / 43. Spread: largest minus smallest of the as-served figure over the three seeds.\n")
     print("| figure | as served | 3 small + 2 full | 2 small + 2 full | as-served spread | 2 + 2 against as served | 2 + 2 against 3 + 2 |")
     print("|---|---|---|---|---|---|---|")
