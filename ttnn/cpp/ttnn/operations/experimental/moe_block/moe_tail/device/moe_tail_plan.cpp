@@ -271,7 +271,7 @@ TailAllToAllGeometry TailAllToAllGeometry::make(
 }
 
 std::shared_ptr<const TailAllToAllPlan> make_tail_all_to_all_plan(
-    MoEBlockResources& resources, uint32_t rows, uint32_t hidden_dim) {
+    MoEBlockResources& resources, uint32_t rows, uint32_t hidden_dim, uint32_t dense_blocks) {
     auto& mesh = resources.mesh_device();
     const auto& topology = resources.topology();
     const uint32_t tp_size = topology.C;
@@ -340,9 +340,16 @@ std::shared_ptr<const TailAllToAllPlan> make_tail_all_to_all_plan(
     }
     plan->port_union = CoreRangeSet(ranges);
     const auto grid = mesh.compute_with_storage_grid_size();
-    // Keep the two sets of 12 readers off the port rows. Stagger them three rows apart
-    // in each column so that DRAM returns and port traffic use different NoC links.
-    if (plan->supports_resident_output() && grid.x >= 12 && grid.y >= 10) {
+    // Eight workers per destination shorten the first row and distribute its DRAM reads.
+    // Place the 32 workers in row order on the first free cores below or between the ports.
+    constexpr uint32_t resident_columns = 6;
+    plan->resident_output =
+        dense_blocks > 0 && plan->supports_resident_output() && geometry.owned_row_tiles <= 20 / dense_blocks;
+    if (plan->resident_output && grid.x * grid.y >= taken.size() + geometry.hidden_tiles / resident_columns) {
+        plan->geometry.worker_columns = resident_columns;
+        plan->geometry.num_workers = geometry.hidden_tiles / resident_columns;
+    } else if (plan->supports_resident_output() && grid.x >= 12 && grid.y >= 10) {
+        // Keep the original staggered placement for the 24-worker DRAM path.
         for (uint32_t band = 0; band < 2; ++band) {
             for (uint32_t x = 0; x < 12; ++x) {
                 const uint32_t y = 2 + (x + 3 * band) % 8;

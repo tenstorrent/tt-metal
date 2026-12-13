@@ -2,16 +2,10 @@
 //
 // SPDX-License-Identifier: Apache-2.0
 
-// worker_input_reader: an all-to-all worker's input reader - its column slice of the owned rows and the shared expert
-// Runs on: all-to-all worker cores (plan.workers), RISCV_1 (NCRISC), NoC 1
-// Responsibilities:
-//  - reads my worker_columns tile columns of y_own (row-major, TILE_HEIGHT rows a row tile) and the shared expert's
-//    tiles from DRAM over NoC 1, row tile by row tile, for each row block in turn (block b's rows are y_own's /
-//    the shared expert's l x the block stride further)
-//  - pushes them to worker_tilize_add_compute (CB_ROWS, CB_SHARED_EXPERT); skip_padding: the block's live row-tile
-//    mask via CB_LIVE_ROW_TILES
-//  - no semaphores: synchronises only through the CBs
-// Note: NoC 1 is safe for DRAM here: y_own and the shared expert were written by an earlier program, not by this one
+// Worker NCRISC reads its columns of y_own one tile row at a time into CB_ROWS.
+// For resident output it uses NoC 0 and the writer prefetches the shared expert on NoC 1.
+// For DRAM staging it uses NoC 1 and also reads the optional shared expert into CB_SHARED_EXPERT.
+// Both inputs come from an earlier program. Padded calls pass the live mask via CB_LIVE_ROW_TILES.
 
 #include "ttnn/cpp/ttnn/operations/experimental/moe_block/common/kernels/moe_block_args.hpp"
 #include <cstdint>
@@ -26,6 +20,7 @@ constexpr uint32_t CB_ROWS = 0, CB_SHARED_EXPERT = 2;
 void kernel_main() {
     moe_block_args::load();  // (my args: this chip's block of the DRAM table, common/args_table.hpp)
     constexpr uint32_t worker_columns = get_named_compile_time_arg_val(moe_tail_named_args::kWorkerColumns);
+    constexpr bool resident = get_named_compile_time_arg_val(moe_tail_named_args::kResidentOutput) != 0;
     constexpr bool has_shared_expert = get_named_compile_time_arg_val(moe_tail_named_args::kHasSharedExpert) != 0;
     constexpr auto rows_args = TensorAccessorArgs<0>();
     constexpr auto shared_expert_args = TensorAccessorArgs<rows_args.next_compile_time_args_offset()>();
@@ -70,6 +65,13 @@ void kernel_main() {
                     rows.get_noc_addr(row_tile * tt::constants::TILE_HEIGHT + i, first_column * tile_row_bytes),
                     rows_l1 + i * worker_columns * tile_row_bytes,
                     worker_columns * tile_row_bytes);
+                // Issue the first tile row in one burst to start the fabric. Bound later bursts
+                // so the worker reads leave bandwidth for incoming fabric writes.
+                if constexpr (resident) {
+                    if (i + 1 == tt::constants::TILE_HEIGHT / 2 && (block != 0 || row_tile != 0)) {
+                        noc_async_read_barrier();
+                    }
+                }
             }
             if constexpr (has_shared_expert) {
                 cb_reserve_back(CB_SHARED_EXPERT, worker_columns);
