@@ -2,16 +2,10 @@
 //
 // SPDX-License-Identifier: Apache-2.0
 
-// port_fabric_sender: an all-to-all port's fabric sender - the all-to-all runs into the destinations' outputs
-// Runs on: all-to-all port cores (plan.port_union; idle on a chip where the core is no port), RISCV_0 (BRISC), NoC 1
-// Responsibilities:
-//  - pops whole groups of staging pages from the staging CB (pushed by port_staging_reader)
-//  - each row block: sends readies over the fabric to the chips writing my output through me, awaits every
-//    destination's ready (block b's output rows are the output's l x the block stride further on every chip)
-//  - sends each run over the fabric (2D: routed by node, 1D: by hops) into the destination's output (DRAM), with a
-//    fused arrival increment every arrival_increment_every-th run; then awaits every arrival expected here and re-arms
-//    the counter; the fabric connection and the packet headers are set up once, for all blocks
-// Note: the fabric routers write on NoC 1, so the destination DRAM address is resolved for NoC 1 (SYS-1419)
+// Port BRISC, NoC 1. Exchange ready signals, send staged packets and wait for the fused arrival
+// increments. Resident output needs one handshake across all blocks. DRAM staging uses one per
+// block. Keep the fabric connection open across blocks and resolve output DRAM on NoC 1, the
+// fabric router's write endpoint (SYS-1419).
 
 #include "ttnn/cpp/ttnn/operations/experimental/moe_block/common/kernels/moe_block_args.hpp"
 #include "ttnn/cpp/ttnn/operations/experimental/moe_block/moe_tail/device/kernels/all_to_all/port_common.hpp"
@@ -65,6 +59,7 @@ void kernel_main() {
     const uint32_t num_destinations = moe_block_args::arg(arg_index++);
     const uint32_t destinations = arg_index;
     arg_index += 6 * num_destinations;
+    const uint32_t total_arrivals = resident ? expected_arrivals * row_blocks : expected_arrivals;
     const bool sends = num_destinations > 0 || num_readies > 0;
     WorkerToFabricEdmSender connection;
     volatile tt_l1_ptr PACKET_HEADER_TYPE* headers[runs_per_group + 1];  // (the last: a padding row tile's increments)
@@ -88,7 +83,8 @@ void kernel_main() {
                 owned_row_tiles,
                 block);
         }
-        if (sends) {
+        // All output blocks are disjoint. A single handshake covers the call when staging never wraps.
+        if (sends && (!resident || block == 0)) {
             for (uint32_t i = 0; i < num_readies; ++i) {  // (my output may be written: say so to each of its senders)
                 const uint32_t ready_port_xy = moe_block_args::arg(readies + 4 * i);
                 route_to(
@@ -108,6 +104,11 @@ void kernel_main() {
                 noc_semaphore_inc(get_noc_addr(ready_address), 0u - expected_readies);
                 noc_async_atomic_barrier();
             }
+            if constexpr (resident) {
+                connection.setup_stateful_send_cmd_bufs();
+            }
+        }
+        if (sends) {
             uint32_t runs_sent[max_destinations] = {};
             uint32_t next_header = 0, unflushed = 0;
             for (uint32_t row_tile = 0; row_tile < owned_row_tiles; ++row_tile) {
@@ -139,15 +140,28 @@ void kernel_main() {
                         continue;
                     }
                     for_each_run(block_tiles, link, num_links, part, [&](uint32_t run_first_page, uint32_t pages) {
-                        cb_wait_front(staging_cb, pages_per_run * (unflushed + 1));
-                        const uint32_t source = get_read_ptr(staging_cb) + unflushed * pages_per_run * page_bytes;
+                        cb_wait_front(staging_cb, packet_pages * (unflushed + 1));
+                        const uint32_t source =
+                            get_read_ptr(staging_cb) + (unflushed * packet_pages + header_pages) * page_bytes;
                         // fabric router writes on NOC1: resolve the DRAM endpoint for its NoC (SYS-1419)
                         // (pages run_first_page, + banks, ..: consecutive)
                         const uint64_t destination = tt::tt_fabric::linear::addrgen_detail::get_noc_address(
                             output, row_tile_first_page + run_first_page);
-                        volatile tt_l1_ptr PACKET_HEADER_TYPE* header = headers[next_header];
-                        next_header = next_header + 1 == runs_per_group ? 0 : next_header + 1;
-                        route_to(header, chip, mesh, hops);
+                        volatile tt_l1_ptr PACKET_HEADER_TYPE* header;
+                        if constexpr (resident) {
+                            static_assert(!resident || sizeof(PACKET_HEADER_TYPE) <= page_bytes);
+                            header = reinterpret_cast<volatile tt_l1_ptr PACKET_HEADER_TYPE*>(
+                                source - sizeof(PACKET_HEADER_TYPE));
+                            // Each destination contributes eight packets. The 16-slot ring repeats the
+                            // same one or two destinations, so only the first lap needs to set routes.
+                            if ((block * owned_row_tiles + row_tile) * num_destinations < 2) {
+                                route_to(header, chip, mesh, hops);
+                            }
+                        } else {
+                            header = headers[next_header];
+                            next_header = next_header + 1 == runs_per_group ? 0 : next_header + 1;
+                            route_to(header, chip, mesh, hops);
+                        }
                         if (++runs_sent[destination_index] % arrival_increment_every == 0 ||
                             runs_sent[destination_index] == runs) {
                             header->to_noc_fused_unicast_write_atomic_inc(
@@ -157,11 +171,16 @@ void kernel_main() {
                             header->to_noc_unicast_write(NocUnicastCommandHeader{destination}, pages * page_bytes);
                         }
                         connection.wait_for_empty_write_slot();
-                        connection.send_current_slot_non_blocking(
-                            source, pages * page_bytes, reinterpret_cast<uint32_t>(header));
+                        if constexpr (resident) {
+                            connection.send_current_slot_stateful_non_blocking_from_address(
+                                reinterpret_cast<uint32_t>(header), pages * page_bytes + sizeof(PACKET_HEADER_TYPE));
+                        } else {
+                            connection.send_current_slot_non_blocking(
+                                source, pages * page_bytes, reinterpret_cast<uint32_t>(header));
+                        }
                         if (++unflushed == runs_per_group) {
                             noc_async_writes_flushed();
-                            cb_pop_front(staging_cb, pages_per_run * runs_per_group);
+                            cb_pop_front(staging_cb, group_pages);
                             unflushed = 0;
                         }
                     });
@@ -169,14 +188,14 @@ void kernel_main() {
             }
             if (unflushed) {  // (a whole group: the reader pushed a whole group)
                 noc_async_writes_flushed();
-                cb_wait_front(staging_cb, pages_per_run * runs_per_group);
-                cb_pop_front(staging_cb, pages_per_run * runs_per_group);
+                cb_wait_front(staging_cb, group_pages);
+                cb_pop_front(staging_cb, group_pages);
             }
         }
-        if (expected_arrivals > 0) {  // (everything sent into my output through my side landed; then re-armed)
+        if (total_arrivals > 0 && (!resident || block + 1 == row_blocks)) {
             volatile tt_l1_ptr uint32_t* arrived = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(arrival_address);
-            noc_semaphore_wait_min(arrived, expected_arrivals);
-            noc_semaphore_inc(get_noc_addr(arrival_address), 0u - expected_arrivals);
+            noc_semaphore_wait_min(arrived, total_arrivals);
+            noc_semaphore_inc(get_noc_addr(arrival_address), 0u - total_arrivals);
             noc_async_atomic_barrier();
         }
     }
