@@ -39,6 +39,7 @@ def records(path):
 
 def main():
     table, body, jpath, rec, under, state = sys.argv[1:7]
+    eqblock = open(sys.argv[7]).read().rstrip() if len(sys.argv) > 7 and os.path.exists(sys.argv[7]) else ""
     text = open(table).read()
     if not os.path.exists(KEEP):
         shutil.copyfile(table, KEEP)
@@ -47,7 +48,7 @@ def main():
     rrows, secs = records(rec)
     sec = [S0, open(under).read().rstrip().replace("@DELIVERY@", secs), "", "Console's clips as the service returned them "
            "(the seconds are another deployment's delivery time: not like for like with our device seconds, and no part of any reading):", ""]  # fmt: skip
-    sec += rrows + ["", open(body).read().rstrip(), "", S1, "", ""]
+    sec += rrows + ["", open(body).read().rstrip(), ""] + ([eqblock, ""] if eqblock else []) + [S1, "", ""]
     i = text.index(BEFORE)
     text = text[:i] + "\n".join(sec) + text[i:]
     i = text.index(HEAD) + len(HEAD)

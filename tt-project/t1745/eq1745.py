@@ -180,6 +180,42 @@ def md(out):
     return "\n".join(L)
 
 
+def gate(out, key):
+    """flicker and pulse gate of a row at equal encode: ('pass'|'not pass'|'follows', [lines worse than Console])"""
+    ls = out[key]["lines"]
+    rd = {ln: x["reading eq-enc vs delivered"] for ln, x in ls.items()}
+    worse = [ln for ln, r in rd.items() if r == "worse"]
+    if worse:
+        return "not pass", worse
+    if any(r == "follows" for r in rd.values()):
+        return "follows", [ln for ln, r in rd.items() if r == "follows"]
+    return "pass", []
+
+
+def block(out):
+    """the text put under the table: encodes, the equal-encode figures, the Flash rows"""
+    br = {k[len("_bitrate-"):]: v for k, v in out.items() if k.startswith("_bitrate-")}
+    rate = lambda k: " / ".join(f"{int(br[k][str(s)])/1000:.0f}" for s in SEEDS if br[k].get(str(s)))
+    L = ["**Flicker and pulse at equal encode (order 5185).** Console delivers a coarser encode than ours. For the flicker and pulse lines only, "
+         "each of our clips (the row's own) was re-encoded video only to the ffprobe video bit rate of Console's clip of the same job kind and seed "
+         "(x264 veryfast, two-pass average bit rate, yuv420p): this is the column `ours eq-enc`. `Console delivered` is Console's file as it came. "
+         "The reading better / level / worse for these two lines uses these two columns (tolerance: Console's own spread over its three seeds, "
+         "as everywhere in this table); the reading with both sides encoded once at crf 17 (`1x crf17`, the encode of every other column) is beside it. "
+         f"Console video bit rates, seeds 44 / 42 / 43, kbit/s: start picture {rate('a')}; first+last {rate('e')}; text (hedgehog ex4) {rate('emt')}; text (`mo`) {rate('t')}. "
+         "Detail, sharpness, thin-line, luma, background and VBench columns stay on the delivered 1x crf17 clips: Console's own detail comes from its coarser encode "
+         "(our detail drops 6 to 13 percent at crf 23), so on those lines Console's figures read lower than its source would and the readings lean towards our side. "
+         "A figure that did not finish in time reads `follows`. Start-picture pulse is not measured (`follows`). No person watched any clip: every figure is a measure.", ""]
+    L.append(md(out))
+    fl = []
+    for key, name in (("fl-sol6-e", "Flash all 6 forwards Sol-Attn, first+last"), ("fl-sol5d1-e", "Flash first forward dense, first+last"),
+                      ("fl-sol5d1-t", "Flash first forward dense, text"), ("fl-sol6-t", "Flash all 6 forwards Sol-Attn, text")):
+        if key in out:
+            g, w = gate(out, key)
+            fl.append(f"{name}: {g} on flicker and pulse at equal encode" + (f" (Console is lower on {', '.join(w)})" if w else ""))
+    L += ["", "**Flash rows, the flicker and pulse gate at equal encode:** " + "; ".join(fl) + ".", ""]
+    return "\n".join(L)
+
+
 statistics_mean = statistics.mean
 
 if __name__ == "__main__":
@@ -187,4 +223,5 @@ if __name__ == "__main__":
     json.dump(o, open(sys.argv[1] if len(sys.argv) > 1 else f"{H}/eq1745.json", "w"), indent=1)
     t = md(o)
     open(sys.argv[2] if len(sys.argv) > 2 else f"{H}/eq1745.md", "w").write(t + "\n")
+    open((sys.argv[2] if len(sys.argv) > 2 else f"{H}/eq1745.md").replace(".md", ".block.md"), "w").write(block(o) + "\n")
     print(t)
