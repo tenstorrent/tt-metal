@@ -102,7 +102,8 @@ constexpr Accepts vec_accepts(const Spec& acc, const Spec&, const vec_call& call
     const vec_modifiers& mods = call.mods;
     const bool storage        = acc.storage == Storage::Dest;
     const bool tiles          = has_default_tiles(acc.shape);
-    const bool formats        = acc.format == dest_format_for(settings); // the other Dest formats of the mode: not ported
+    // the other Dest formats of the mode: not ported. round_bf16 rewrites FP32 words: a 32-bit Dest only.
+    const bool formats = acc.format == dest_format_for(settings) && (call.function != VecFunction::RoundBf16 || is_32bit_format(acc.format));
     const bool form           = vec_has_form(call.function, mods.form) && vec_has_region(call.function, mods.form, mods.region) &&
                       vec_has_clamping(call.function, mods.form, mods.clamp_input) &&
                       vec_has_accuracy(call.function, mods.form, mods.region, mods.accuracy, acc.format);

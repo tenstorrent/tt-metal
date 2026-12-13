@@ -34,7 +34,8 @@ enum class VecFunction : std::uint32_t
     Square,      ///< x * x
     MulScalar,   ///< x * scalar, the scalar an FP32 bit pattern given at run time
     AddScalar,   ///< x + scalar, the scalar an FP32 bit pattern given at run time
-    Relu         ///< max(x, 0); only the negative lanes are written (1.0's relu_tile), the others keep their bits
+    Relu,        ///< max(x, 0); only the negative lanes are written (1.0's relu_tile), the others keep their bits
+    RoundBf16    ///< x rounded to bf16 (nearest even) in FP32, low 16 bits zero (1.0's typecast_tile<Float32, Float16_b>); 32-bit Dest only
 };
 
 /// Which of a function's algorithms runs. Every function has Exact; the Resolver says which others it has.
