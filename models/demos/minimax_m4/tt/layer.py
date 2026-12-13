@@ -7,8 +7,9 @@ from __future__ import annotations
 import os
 from contextlib import contextmanager
 
-import ttnn
 from m4ref import M4Config, SyntheticM4Weights
+
+import ttnn
 from models.demos.minimax_m3.config import MeshConfig
 from models.demos.minimax_m3.tt.ccl import CCLManager
 from models.demos.minimax_m3.tt.dense_mlp import DenseMLP
@@ -59,24 +60,45 @@ class M4PrefillLayer:
         gamma = weights.ffn_gamma(layer)
         self.ffn_gain = ttnn.from_torch(
             # Broadcast multiply after an unweighted rms_norm: a weighted rms_norm over H=7168 overflows L1 at 256 rows/chip.
-            gamma.reshape(1, 1, 1, -1), device=mesh_device, dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT,
+            gamma.reshape(1, 1, 1, -1),
+            device=mesh_device,
+            dtype=ttnn.bfloat16,
+            layout=ttnn.TILE_LAYOUT,
             mesh_mapper=ttnn.ReplicateTensorToMesh(mesh_device),
         )
         hf = m3_hf_config(cfg)
         mesh_config = MeshConfig(tuple(mesh_device.shape), tp=1, tp_axis=1)
         ccl = CCLManager(mesh_device, num_links=num_links, topology=topology)
         if cfg.is_moe(layer):
+            layer_cache = None if cache_path is None else f"{cache_path}/layer{layer}"
+            sd = moe_state_dict(weights, layer, cfg)
+            if os.environ.get("M4_WCACHE_CACHE_ONLY", "0") == "1" and layer_cache is not None:
+                from .expert_bank import wcache_layer_complete
+
+                if wcache_layer_complete(layer_cache):
+                    sd = {}  # M3 cache-only load: every tilized FFN weight from the wcache, no expert draws / bank
             with _no_moe_hybrid():
                 self.ffn = MLP(
-                    mesh_device, hf, moe_state_dict(weights, layer, cfg), ccl,
-                    mesh_config=mesh_config, expert_weight_dtype=expert_weight_dtype, use_ep_moe=True,
-                    ep_seq_len_per_chip=seq_len_per_chip, overlap_shared_expert=False,
+                    mesh_device,
+                    hf,
+                    sd,
+                    ccl,
+                    mesh_config=mesh_config,
+                    expert_weight_dtype=expert_weight_dtype,
+                    use_ep_moe=True,
+                    ep_seq_len_per_chip=seq_len_per_chip,
+                    overlap_shared_expert=False,
                     tensor_cache_path=None if cache_path is None else f"{cache_path}/layer{layer}",
                 )
         else:
             self.ffn = DenseMLP(
-                mesh_device, hf, dense_state_dict(weights, layer), mesh_config, ccl_manager=ccl,
-                weight_dtype=dense_weight_dtype, scatter_output=False,
+                mesh_device,
+                hf,
+                dense_state_dict(weights, layer),
+                mesh_config,
+                ccl_manager=ccl,
+                weight_dtype=dense_weight_dtype,
+                scatter_output=False,
             )
 
     def __call__(self, x, src, total_tokens: int):

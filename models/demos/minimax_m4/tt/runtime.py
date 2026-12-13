@@ -76,19 +76,28 @@ class TtM4PrefillRuntime:
         self.in_planes = 1 if config.is_first_rank else activation_planes(first, cfg.lookahead)
         self.out_planes = activation_planes(first + n, cfg.lookahead)
         t0 = time.perf_counter()
-        self.layers = [
-            M4ChunkedLayer(
-                mesh_device,
-                cfg,
-                weights,
-                l,
-                seq_len_per_chip=config.chunk_size // sp,
-                num_links=config.num_links,
-                expert_weight_dtype=expert_weight_dtype,
-                cache_path=None if weight_cache_path is None else str(weight_cache_path),
+        self.layers = []
+        for l in range(first, first + n):
+            self.layers.append(
+                M4ChunkedLayer(
+                    mesh_device,
+                    cfg,
+                    weights,
+                    l,
+                    seq_len_per_chip=config.chunk_size // sp,
+                    num_links=config.num_links,
+                    expert_weight_dtype=expert_weight_dtype,
+                    cache_path=None if weight_cache_path is None else str(weight_cache_path),
+                )
             )
-            for l in range(first, first + n)
-        ]
+            if weight_cache_path is not None and cfg.is_moe(l):
+                # The layer's tilized FFN weights are on disk now (ttnn.as_tensor writes synchronously): mark the
+                # wcache layer complete (cache-only restarts, streaming-bank delete guard).
+                from models.demos.minimax_m4.tt.expert_bank import mark_wcache_layer_complete
+
+                mark_wcache_layer_complete(f"{weight_cache_path}/layer{l}")
+            if hasattr(weights, "layer_done"):
+                weights.layer_done(l)  # streaming bank: release the layer, record this rank's .used marker
         self.embedding = None
         if config.is_first_rank:
             self.embedding = ttnn.from_torch(

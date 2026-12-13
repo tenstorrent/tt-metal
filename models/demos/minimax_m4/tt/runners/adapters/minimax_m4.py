@@ -93,8 +93,13 @@ class MiniMaxM4PrefillAdapter(PrefillModelAdapter):
     def load_hf_config(self):
         """M4Config as an HF-like namespace (the runner sets max_seq_len on it)."""
         cfg = _m4config()
-        return SimpleNamespace(m4=cfg, hidden_size=cfg.hidden, num_hidden_layers=self.model_config.NUM_LAYERS,
-                               vocab_size=cfg.vocab, head_dim=cfg.head_dim)
+        return SimpleNamespace(
+            m4=cfg,
+            hidden_size=cfg.hidden,
+            num_hidden_layers=self.model_config.NUM_LAYERS,
+            vocab_size=cfg.vocab,
+            head_dim=cfg.head_dim,
+        )
 
     def weight_cache_path(self, mesh_shape: tuple, sp_axis: int = 0) -> Optional[Path]:
         if sp_axis != 0:
@@ -107,16 +112,24 @@ class MiniMaxM4PrefillAdapter(PrefillModelAdapter):
 
     def _runtime_config(self, params: PrefillRunParams):
         import ttnn
-
         from models.demos.minimax_m4.tt.runtime import M4RuntimeConfig
 
         latent = {"fp8": ttnn.fp8_e4m3, "bf16": ttnn.bfloat16}[os.environ.get("M4_LATENT_DTYPE", "fp8")]
         return M4RuntimeConfig(
-            num_layers=params.num_layers, first_layer_idx=params.first_layer_idx, is_first_rank=params.is_first_rank,
-            is_last_rank=params.is_last_rank, chunk_size=params.chunk_size, max_seq_len=params.max_seq_len,
-            num_users=params.num_users, mesh_shape=tuple(params.mesh_shape), sp_axis=params.sp_axis,
-            tp_axis=params.tp_axis, num_links=params.num_links, use_trace=params.use_trace,
-            forward_chunks=params.forward_chunks, latent_dtype=latent,
+            num_layers=params.num_layers,
+            first_layer_idx=params.first_layer_idx,
+            is_first_rank=params.is_first_rank,
+            is_last_rank=params.is_last_rank,
+            chunk_size=params.chunk_size,
+            max_seq_len=params.max_seq_len,
+            num_users=params.num_users,
+            mesh_shape=tuple(params.mesh_shape),
+            sp_axis=params.sp_axis,
+            tp_axis=params.tp_axis,
+            num_links=params.num_links,
+            use_trace=params.use_trace,
+            forward_chunks=params.forward_chunks,
+            latent_dtype=latent,
         )
 
     def allocate_kv_cache(self, *, mesh_device, hf_config, params: PrefillRunParams):
@@ -132,7 +145,6 @@ class MiniMaxM4PrefillAdapter(PrefillModelAdapter):
 
     def build_runtime(self, *, mesh_device, hf_config, params: PrefillRunParams):
         import ttnn
-
         from models.demos.minimax_m4.tt.expert_bank import BankedSyntheticM4Weights
         from models.demos.minimax_m4.tt.runtime import TtM4PrefillRuntime
 
@@ -143,11 +155,20 @@ class MiniMaxM4PrefillAdapter(PrefillModelAdapter):
             # Node-local bank (~84 GB per MoE layer, built once, in parallel): fast, needs the disk.
             root = os.environ.get("M4_EXPERT_BANK_ROOT")  # e.g. /dev/shm/... on a node whose /tmp is too small
             kw = {"root": root} if root else {}
+            # M4_EXPERT_BANK_STREAM=1: an external per-host builder (expert_bank --stream) owns the bank; ranks open
+            # each layer lazily (waiting on .done) and release it once the layer's wcache is written.
+            kw["stream"] = os.environ.get("M4_EXPERT_BANK_STREAM", "0") == "1"
             weights = BankedSyntheticM4Weights(cfg, seed=seed, layers=list(layers), **kw)
         else:  # experts drawn on demand from m4ref (slower build; for nodes without room for the bank)
             from m4ref import SyntheticM4Weights
 
             weights = SyntheticM4Weights(cfg, seed)
         expert = ttnn.bfloat4_b if os.environ.get("EXPERT_DTYPE", "bf4") == "bf4" else ttnn.bfloat8_b
-        return TtM4PrefillRuntime(mesh_device, cfg, weights, self._runtime_config(params),
-                                  weight_cache_path=params.weight_cache_path, expert_weight_dtype=expert)
+        return TtM4PrefillRuntime(
+            mesh_device,
+            cfg,
+            weights,
+            self._runtime_config(params),
+            weight_cache_path=params.weight_cache_path,
+            expert_weight_dtype=expert,
+        )
