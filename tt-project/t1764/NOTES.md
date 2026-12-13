@@ -204,3 +204,12 @@ Lane: v1.2 fold removed (63G, ledger 9953 closed). Open: ledger 9959 (frames fre
 encodes carry no sound. Copy job cp1764b (detached, shared lock) waits behind 3 device jobs in the lane's queue.
 Device jobs used: 3 of 4. Next: clean1764.sh (detached: copy, check sha256, remove the lane folder, close 9952),
 close 9959, box-hours rows, tp-commit, obligation o759 receipt, result.json (status done, message, cells, no_push).
+
+## Run 7001, state at 09:36 PST (hand-off)
+Ledger 9959 closed. Obligation o759 receipt recorded. Box-hours rows were added by chain1764.sh itself.
+Detached job clean1764 (tt-project/state/runs/7001/clean1764.log, .rc; scripts clean1764.sh and rmlane1764.sh) waits
+on the lane's shared lock (5 ahead at 09:34 PST). It copies the 8 raw clips with sound to
+/home/smarton/fasth3/data/adapter-v12-scene2/lane-t1764/, checks their sha256, removes
+/mnt/raid/smarton/fasth3-c21u08/t1764 after its checks, closes ledger 9952 and writes a note with the outcome.
+If it stops before the removal (CLEAN-STOP in its log), 9952 stays open to 12-16 08:06 PST with its undo.
+Nothing else is left: result.json of run 7001 is the hand-off (status done).
