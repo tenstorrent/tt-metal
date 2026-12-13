@@ -102,3 +102,19 @@ rows' still-area flicker) and pulse (the still area's pulse) are compared with C
   Console's own detail figures come from its coarser encode and the note says it.
 - If the re-encodes cannot be read by 03:00 PST, the table goes out as delivered with the eq-enc columns marked
   "follows" and they are added when done.
+
+Added 02:36 PST 12-13 (message id 5201), written before any figure from the other host was read:
+- The equal encodes of all 60 clips, also the 6 the project host already did, are made on yyz2-d35u02 (lane box, CPU
+  only), in our own folder /mnt/raid/smarton/fasth3-d35u02/t1745eq, with the ffmpeg task 1736 has there. Why the host
+  changed: on the project host an encode took 5 to 10 minutes and a measure 4 to 6 (load 40, one process at a time);
+  the rows are due 03:40 PST.
+- Same encoder on both hosts: ffmpeg 4.4.2-0ubuntu0.22.04.1 and x264 core 163 r3060 5db6aa6; the ffmpeg binary
+  (sha256 36d94a605d612e40...) and libx264.so.163 (74263a09bc162e1e...) are the same files by sha256. The command is
+  the 01:25 PST one, unchanged (eqlane1745.sh): two-pass, veryfast, the Console clip's video bit rate, yuv420p, 4 threads.
+- The flicker and pulse figures of these clips (eq and as delivered) are also taken on yyz2-d35u02, with the same
+  scripts copied unchanged (first.py, method.py, pulse1432.py, pulse1634c.py, flicker1634c.py, measure1534.py), the same
+  ffmpeg for decoding and the same numpy 1.26.4 and PIL 12.3.0 as the project host's python. This departs from
+  "measures on the project host" for the same reason of time. Console's own figures stay the ones taken on the project
+  host. VBench is not touched by this (it still goes only through fasth3-score).
+- Cross-check, given in the table's notes: the clips both hosts encoded and measured (flicker and pulse per clip, both
+  hosts) and whether the two encodes are the same file by sha256.
