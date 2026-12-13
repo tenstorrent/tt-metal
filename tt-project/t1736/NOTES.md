@@ -56,3 +56,33 @@ Write the driver, job script and env files; stage; launch detached; step 3 pictu
   `tt-project/t1700/rows1700.sh` for the in-place frames route d35u02 -> yyz2-c31u02, `scatter1700.py --allow
   tt-project/t1700/ALLOW-rule.json`, sheet by a copy of `look1700.py` into `/home/smarton/fasth3/private/flash-sol/`.
 - Obligation o692: progress recorded 22:26 PST; receipt once the answer exists.
+
+## State 23:03 PST 12-12 (after compaction 7)
+
+Job a (yyz2-d35u02, tree a03c58046a92, tags a-stock / a-sol6, 22:42-22:48 PST), same noise per seed, text 10 s 1344x768 243 frames 6 forwards:
+
+| arm | clip | set-up | 6 fwd | s/fwd | audio dec | video dec | call s | load1 |
+|---|---|---|---|---|---|---|---|---|
+| stock | s42 | 0.15 | 12.32 | 2.054 | 0.06 | 1.39 | 13.99 | 9.1 |
+| stock | s43 | 0.17 | 12.25 | 2.041 | 0.06 | 1.39 | 13.94 | 8.3 |
+| stock | s44 | 0.16 | 12.20 | 2.034 | 0.06 | 1.38 | 14.04 (text enc 0.19) | 10.3 |
+| stock | first+last s44 | 0.06 | 12.92 | 2.154 | 0.06 | 1.39 | 15.06 | 9.5 |
+| sol6 | s42 | 0.10 | 7.73 | 1.288 | 0.06 | 1.39 | 9.35 | 16.5 |
+| sol6 | s43 | 0.10 | 7.74 | 1.290 | 0.06 | 1.39 | 9.38 | 17.3 |
+| sol6 | s44 | 0.11 | 7.73 | 1.288 | 0.06 | 1.38 | 9.56 (text enc 0.20) | 16.7 |
+| sol6 | first+last s44 | 0.19 | 8.94 | 1.490 | 0.06 | 1.41 | 11.21 | 14.6 |
+
+sol6 = H3_SOL_ATTN=1 H3_SOL_TAU=1.25 H3_SOL_DENSE_STEPS=0 + the driver wrap (47 of 47 blocks sparse, sol1736.jsonl).
+Twin check passed (stock proof clip hashes equal the box's proof records). Stock: 0 kernel files after warm-up; sol6 count
+still to read on the box (files in cache/jit newer than the sol6 warm-up json, not newer than out/fl1736-sol6/done).
+Job a's connection dropped at 295 s; send1736.sh now runs the box side detached and polls an rc file.
+
+Job b (second and last device job): sent 22:58:55 PST detached, budget 450: stock -r2 block + lofi3456 arm.
+rc file: tt-project/state/runs/6806/job1736b.rc; log /home/smarton/fasth3/data/flash-sol/jobs/b.log.
+After it: fetch json (rsync as in a), `python3 -I tt-project/t1736/rows1736.py | cut -c1-210`, ROWS note, o692 progress.
+
+Picture lines (after job b, detached; runs the CPU measures on the lane box under its lock):
+  ROWS1700_LANE=yyz2-d35u02 bash tt-project/t1736/rows1736.sh fl1736-sol6 fl1736-stock mos-n243-f6-t
+  python3 -I tt-project/t1700/scatter1700.py --allow tt-project/t1700/ALLOW-rule.json <post/QUAL-...txt> > <post/RULE-...txt>
+  python3 tt-project/t1736/bgsheet1736.py ; python3 tt-project/t1736/look1736.py   (sheet in /home/smarton/fasth3/private/flash-sol/)
+Then result.json (cells table, stock-3seeds, sol-all6-3seeds done; lofi-3to6 and picture-lines as they finish), o692 receipt.
