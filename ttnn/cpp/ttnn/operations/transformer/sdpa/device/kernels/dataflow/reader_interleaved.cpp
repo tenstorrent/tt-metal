@@ -85,6 +85,12 @@ void kernel_main() {
     constexpr uint32_t num_cores = get_compile_time_arg_val(13);
     constexpr uint32_t is_causal = get_compile_time_arg_val(14) == 1;
     constexpr uint32_t use_provided_mask = get_compile_time_arg_val(15) == 1;
+#ifdef SDPA_KV_RESIDENT
+    // One K chunk per Q chunk and no K/V chains (host): K and V are read once per head segment, compute keeps them.
+    constexpr bool kv_resident = true;
+#else
+    constexpr bool kv_resident = false;
+#endif
     constexpr uint32_t broadcast_provided_mask_batch = get_compile_time_arg_val(16) == 1;
     constexpr uint32_t broadcast_provided_mask_heads = get_compile_time_arg_val(17) == 1;
     constexpr uint32_t use_padded_mask = get_compile_time_arg_val(18) == 1;
@@ -180,9 +186,13 @@ void kernel_main() {
 
     // Initialize NOC/semaphore state for chain forwarding
     uint32_t sender_wait_count = 1;
+    // The host's chain membership (a sparse block map can drop the chain below): K/V residency follows it, as the
+    // compute kernel's kv_resident_from does.
+    bool host_chain_participant = false;
 
     if constexpr (!is_causal || causal_chain) {
         is_chain_participant = get_arg_val<uint32_t>(argidx++);
+        host_chain_participant = is_chain_participant != 0;
         is_injector = get_arg_val<uint32_t>(argidx++);
         is_sink = get_arg_val<uint32_t>(argidx++);
         chain_batch = get_arg_val<uint32_t>(argidx++);
@@ -452,6 +462,10 @@ void kernel_main() {
                     cb_page_table.push_back(1);
                 }
             }
+            // K and V of this Q chunk are still in their CBs: compute kept the previous Q chunk's (same head). Not on
+            // the core's chain segment (its first): the chain relays K/V for every Q chunk.
+            const bool reuse_kv = kv_resident && global_q_iter > 0 && decoded.nb == prev_nb && decoded.nq == prev_nq &&
+                                  !(host_chain_participant && decoded.nb == chain_batch && decoded.nq == chain_head);
             if (decoded.nb != prev_nb || decoded.nq != prev_nq) {
                 per_head_q_iter = 0;
                 if (prev_nq != static_cast<uint32_t>(-1)) {
@@ -726,6 +740,8 @@ void kernel_main() {
                         .up(noc, prev_physical_x, prev_physical_y, post_kv_address ? cb_k_start_address : 1u);
                     receiver_sem.wait(VALID);
                     cb_k.push_back(k_chunk_tiles);
+                } else if (reuse_kv) {
+                    // K resident from the previous Q chunk
                 } else {
                     // Read K chunk from DRAM
                     if constexpr (is_chunked) {
@@ -948,6 +964,8 @@ void kernel_main() {
                         .up(noc, prev_physical_x, prev_physical_y, post_kv_address ? cb_v_start_address : 1u);
                     receiver_sem.wait(VALID);
                     cb_v.push_back(v_chunk_tiles);
+                } else if (reuse_kv) {
+                    // V resident from the previous Q chunk
                 } else {
                     // Read V chunk from DRAM
                     if constexpr (is_chunked) {

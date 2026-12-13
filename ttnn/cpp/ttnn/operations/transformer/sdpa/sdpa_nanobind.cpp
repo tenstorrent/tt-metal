@@ -329,7 +329,7 @@ void bind_sdpa(nb::module_& mod) {
         with `attn_mask`, so pass `is_causal=False` when supplying a mask.
         The implementation is FlashAttention-2."
 
-        Accepts a `SDPAProgramConfig` which specifies the grid size and chunk tiles in the Q and K sequence lengths. The op parallelizes over `b`, `nqh`, and Q's `s` dimension.
+        Accepts a `SDPAProgramConfig` which specifies the grid size and chunk tiles in the Q and K sequence lengths. The op parallelizes over `b`, `nqh`, and Q's `s` dimension. Non causal with one K chunk covering the keys, K and V stay resident across a core's Q chunks of one head (read once per head on that core), so short Q chunks cost no extra K/V reads.
 
         Args:
             input_tensor_q (ttnn.Tensor): the input tensor.          [b x nqh x s x dh]

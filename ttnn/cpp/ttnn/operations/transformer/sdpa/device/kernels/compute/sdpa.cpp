@@ -59,6 +59,9 @@ void kernel_main() {
     // Global Q scheduling args follow phase_2 slot.
     const uint32_t global_q_start = get_arg_val<uint32_t>(4);
     const uint32_t global_q_count = get_arg_val<uint32_t>(5);
+    // K/V residency (SDPA_KV_RESIDENT): the core's Q chunks from this one on keep K and V within a head; the ones
+    // before it are the core's K/V chain segment.
+    const uint32_t kv_resident_from = get_arg_val<uint32_t>(6);
 
     constexpr uint32_t q_chunk_tiles = Sq_chunk_t * DHt;
     constexpr uint32_t k_chunk_tiles = Sk_chunk_t * DHt;
@@ -190,7 +193,8 @@ void kernel_main() {
             chunked_q_chunk_offset_phase_1,
             lw_mask,
             q_num_chunks,
-            use_zigzag_balancing);
+            use_zigzag_balancing,
+            kv_resident_from);
     } else {
         // Standard SDPA path (causal, masked, chunked, etc.)
         constexpr bool use_lightweight_causal_mask = is_causal && !use_provided_mask && (sliding_window_size == 0);
