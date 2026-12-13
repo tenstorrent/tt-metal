@@ -140,7 +140,7 @@ constexpr copy_params copy_params_from(const Plan& plan)
         .transpose    = plan.math.transpose_faces,
         .dest_fp32    = plan.math.dest_fp32,
         .src_a_format = plan.math.format,
-        .tilize       = plan.in0.layout == Layout::RowMajor,
+        .tilize       = plan.in0.layout == Layout::RowMajor && plan.in0.to != Where::Dest, // straight to Dest: no reorder (resolver/copy.h)
         .add_zero     = plan.in0.to == Where::SrcA && plan.in0.layout != Layout::RowMajor && !plan.math.transpose_faces && plan.math.dest_fp32,
     };
 }

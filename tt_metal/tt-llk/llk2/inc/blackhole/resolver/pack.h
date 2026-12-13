@@ -30,6 +30,9 @@
 // tile (faces 0 and 1, one row each), the other rows are not read. The same tile grid; dst in a format of 16 or 32
 // bits (no block float), no L1 accumulation and no sum_tiles.
 //
+// interleaved_rows (llk2.ext.tilize32): src's rows are as copy<.tilize> straight to Dest leaves them, and the packer
+// writes the faces in order (llk_lib/pack.h, "Interleaved rows"). 32x32 tiles, no l1_acc, no sum_tiles.
+//
 // Not ported: untilize, other tile sizes, a window of a wider tile grid as dst (several tile rows of some of a
 // tensor's tile columns: PackPlan has no tile-row step).
 
@@ -178,7 +181,9 @@ constexpr Accepts pack_accepts(const Spec& src, const Spec& dst, const pack_modi
     // sum_tiles adds every tile but the first into L1 whatever l1_acc says, so it needs a format L1 can add as well.
     // untilize: not ported.
     // A tiny dst: neither (not ported).
-    const bool modifiers = ((mods.l1_acc == Toggle::Off && !mods.sum_tiles) || (pack_l1_accumulates(dst.format) && !tiny)) && !mods.untilize;
+    // interleaved_rows: 32x32 L1 tiles, neither l1_acc nor sum_tiles (not ported).
+    const bool modifiers = ((mods.l1_acc == Toggle::Off && !mods.sum_tiles) || (pack_l1_accumulates(dst.format) && !tiny)) && !mods.untilize &&
+                           (!mods.interleaved_rows || (!tiny && mods.l1_acc == Toggle::Off && !mods.sum_tiles));
     // A run-time size (resolver/work_counts.h): tile rows, or the tile columns of one tile row (Dest tile i goes to L1
     // tile i). src, as the op that wrote it returned it, and dst mark the same size; a src that marks none is a whole
     // Dest section of which dst's count is packed. With sum_tiles the count is src's (dst is one tile).
@@ -228,6 +233,7 @@ constexpr Plan pack_plan(const Spec& src, const Spec& dst, const pack_modifiers&
         .in_format  = config.in0.format,
         .dest_fp32  = is_32bit_format(src.format),
         .sum_tiles  = mods.sum_tiles,
+        .interleaved_rows = mods.interleaved_rows,
     };
     return {.in0 = {}, .in1 = {}, .walk = {}, .math = {}, .pack = pack, .work = work};
 }

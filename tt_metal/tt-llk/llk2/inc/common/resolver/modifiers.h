@@ -113,6 +113,10 @@ struct pack_modifiers
     bool sum_tiles = false;       ///< dst is one tile: every tile of src is added up into it, in dst's format in L1 (the packer's
                                   ///< L1 accumulation from the second tile on). l1_acc then says what the first tile does:
                                   ///< Off overwrites dst (dst = the sum), On adds as well (dst += the sum)
+    /// src's rows are as copy<.tilize> straight to Dest leaves them (llk2.ext.tilize32): in each Dest tile, face 0's row
+    /// r at row 2r, face 1's at 2r + 1, faces 2 and 3 the same from row 32. The packer writes the faces in order
+    /// (LLK 1.0's PackMode::Tilize). 32x32 tiles; no l1_acc, no sum_tiles
+    bool interleaved_rows = false;
 };
 
 } // namespace llk

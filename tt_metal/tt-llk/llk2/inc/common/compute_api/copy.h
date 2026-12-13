@@ -15,7 +15,9 @@
 //   const auto raw = llk::wait_front<raw_spec>(in);                        // [1, Ct] row-major, Ct pages
 //   const auto x = llk::copy<copy_modifiers{.tilize = true}>(llk::row_major_cols<8>(raw, c), acc);
 // .row_pitch_tiles is an optional check: 0, or src's pitch. A row_major_cols window goes to copy<.tilize> only.
-// Float16_b only (resolver/copy.h).
+// Float16_b through SrcA; Float32 from a buffer that unpacks to Dest goes straight to Dest with a 32-bit Dest
+// (llk2.ext.tilize32), and its rows then stay interleaved: pack it with pack<pack_modifiers{.interleaved_rows = true}>
+// and nothing else (resolver/copy.h).
 //
 // Tile i of src goes to tile i of acc. Replaces 1.0's copy_tile / copy_block (+ copy_init) and transpose_wh_tile
 // (+ transpose_wh_init).
@@ -58,8 +60,8 @@ inline __attribute__((always_inline)) auto copy(const Tensor<SrcSpec, RA>& src, 
     static_assert(ok.tiles, "copy takes 32x32 tiles. Not ported: other tile sizes");
     static_assert(
         ok.layout || !Mods.tilize,
-        "copy<.tilize> takes one tile row in Float16_b, not transposed, with row_pitch_tiles 0 or src's row pitch (a row_major_cols window's "
-        "block width, else src's width)");
+        "copy<.tilize> takes one tile row in Float16_b (or Float32 from a buffer that unpacks to Dest, with a 32-bit Dest), not transposed, "
+        "with row_pitch_tiles 0 or src's row pitch (a row_major_cols window's block width, else src's width)");
     static_assert(
         ok.layout || Mods.tilize,
         "copy takes a contiguous tensor in tiles (a row_major_cols window only with .tilize; row_pitch_tiles only with tilize). Not ported: a window of "

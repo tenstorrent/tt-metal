@@ -255,6 +255,7 @@ struct PackPlan
     DataFormat in_format;     ///< the packer's input format (In_data_format): the format the packer converts from
     bool dest_fp32;           ///< Dest holds 32-bit datums
     bool sum_tiles = false;   ///< every Dest tile goes to the same L1 tile: the first as l1_acc says, the rest added into it
+    bool interleaved_rows = false; ///< Dest rows as copy<.tilize> straight to Dest leaves them (pack_modifiers::interleaved_rows)
 };
 
 /// What every unit does for one Compute API call.

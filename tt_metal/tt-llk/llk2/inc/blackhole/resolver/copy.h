@@ -31,8 +31,15 @@
 // (Tileize_mode, one UNPACR for the whole tile, the row pitch as its shift), through SrcA, from an L1 address one tile
 // width (32 datums) further on per tile; math moves the rows into face order through a SrcB bank that unpacker 1
 // hands over with each tile (llk_lib/copy.h). Pack is unchanged.
-// LLK 1.0's tilize_block (llk_unpack_tilize.h, the whole-tile Blackhole path) on the same data. Float16_b only
-// (pr_tilize, attn2), not transposed, not straight to Dest.
+// LLK 1.0's tilize_block (llk_unpack_tilize.h, the whole-tile Blackhole path) on the same data. Float16_b (pr_tilize,
+// attn2), not transposed.
+//
+// Tilize straight to Dest (extension llk2.ext.tilize32: ttnn's tilize of a Float32 tensor, whose buffer unpacks to
+// Dest). Float32 from a buffer that unpacks to Dest, with a 32-bit Dest: unpacker 0 makes each tile in tileize mode
+// as above, but writes it to Dest, exactly (no trip through 19-bit SrcA), and math only hands off. The rows stay as the
+// unpacker interleaves them (llk_lib/copy.h, "Tilize"): acc does NOT hold ordinary tiles, and the only op that may
+// read it is pack<.interleaved_rows>, which writes the faces in order (1.0's PackMode::Tilize). This is LLK 1.0's
+// tilize_block for the same CB (unpack_to_dest in llk_unpack_tilize.h, pack in PackMode::Tilize).
 //
 // Not ported: integer formats (through SrcA they need the integer datapath; to Dest only INT32 / UINT32 work),
 // broadcasts, tiles other than 32x32, a window of a wider tile grid as src.
@@ -52,7 +59,8 @@ namespace llk
 /// 32-bit and Dest is 32-bit. With transpose, math then transposes in Dest.
 constexpr bool copy_unpacks_to_dest(const Spec& src, const copy_modifiers& mods, const KernelSettings& settings)
 {
-    return src.unpack_to_dest && is_32bit_format(src.format) && settings.dest_fp32 && !mods.tilize;
+    // Tilize: only Float32 goes straight to Dest (llk2.ext.tilize32); integers are not ported.
+    return src.unpack_to_dest && is_32bit_format(src.format) && settings.dest_fp32 && (!mods.tilize || src.format == DataFormat::Float32);
 }
 
 /// Tilize: tile widths from one row of src to the next: a row_major_cols window's block width, else src's own width.
@@ -67,11 +75,13 @@ constexpr std::uint32_t copy_row_pitch_bytes(const Spec& src)
     return copy_row_pitch_tiles(src) * default_tile_dim * datum_bits(src.format) / bits_per_byte;
 }
 
-/// Tilize: what copy takes row-major (see the file comment): one tile row, Float16_b, a row_pitch_tiles of 0 or
-/// src's own pitch, no transpose.
-constexpr bool copy_tilize_accepts(const Spec& src, const copy_modifiers& mods)
+/// Tilize: what copy takes row-major (see the file comment): one tile row, Float16_b through SrcA, or Float32 straight
+/// to Dest (a buffer that unpacks to Dest, a 32-bit Dest: llk2.ext.tilize32), a row_pitch_tiles of 0 or src's own
+/// pitch, no transpose.
+constexpr bool copy_tilize_accepts(const Spec& src, const copy_modifiers& mods, const KernelSettings& settings)
 {
-    const bool format = src.format == DataFormat::Float16_b; // the moves through SrcB carry BF16 (llk_lib/copy.h)
+    // Through SrcA the moves through SrcB carry BF16 (llk_lib/copy.h); straight to Dest nothing moves the datums.
+    const bool format = src.format == DataFormat::Float16_b || (src.format == DataFormat::Float32 && copy_unpacks_to_dest(src, mods, settings));
     const bool pitch  = (mods.row_pitch_tiles == 0 || mods.row_pitch_tiles == copy_row_pitch_tiles(src)) && copy_row_pitch_bytes(src) % l1_word_bytes == 0;
     return format && pitch && src.shape.sizes[TileY] == 1 && !mods.transpose;
 }
@@ -106,7 +116,7 @@ constexpr Accepts copy_accepts(const Spec& src, const Spec&, const copy_modifier
     const bool storage = src.storage == Storage::L1;
     const bool tiles   = has_default_tiles(src.shape);
     // steps come from sizes, not strides; tilize: see copy_tilize_accepts
-    const bool layout = is_contiguous(src.shape) && (!mods.tilize || copy_tilize_accepts(src, mods)) && (mods.tilize || mods.row_pitch_tiles == 0);
+    const bool layout = is_contiguous(src.shape) && (!mods.tilize || copy_tilize_accepts(src, mods, settings)) && (mods.tilize || mods.row_pitch_tiles == 0);
     // Integers: not ported.
     const bool formats = !is_integer_format(src.format) &&
                          (copy_unpacks_to_dest(src, mods, settings) || src_register_format(src.format, settings.dest_fp32) != DataFormat::Invalid);
@@ -158,7 +168,8 @@ constexpr Plan copy_plan(const Spec& src, const Spec&, const copy_modifiers& mod
         .row_pitch_bytes         = mods.tilize ? copy_row_pitch_bytes(src) : 0,
         // Tilize: math reorders each tile's rows through a SrcB bank (llk_lib/copy.h). A plain copy into a 32-bit Dest
         // adds a zero SrcB bank to each tile, as 1.0's datacopy (llk_lib/copy.h, copy_through_fpu).
-        .src_b_bank_per_tile     = mods.tilize || copy_adds_zero(config.in0.where, mods, is_32bit_format(config.result.format)),
+        // Tilize straight to Dest: math moves nothing, so no bank.
+        .src_b_bank_per_tile     = (mods.tilize && config.in0.where == Where::SrcA) || copy_adds_zero(config.in0.where, mods, is_32bit_format(config.result.format)),
     };
     const UnpackWalk walk {.steps = 1, .runs = 1, .tiles_per_run = work.tile_rows * work.tile_cols, .held = Where::None};
     const MathPlan math {

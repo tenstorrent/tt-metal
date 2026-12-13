@@ -90,6 +90,16 @@
 // clears Y and Z. Always the per-tile form: execute sets Y to each Dest tile's first row (a Dest tile is 64 rows
 // whatever the L1 tile).
 //
+// Interleaved rows (pack_modifiers::interleaved_rows, llk2.ext.tilize32): the Dest tiles are as copy<.tilize> straight
+// to Dest leaves them, face 0's row r at Dest row 2r of the tile, face 1's at 2r + 1, faces 2 and 3 the same from row
+// 32. A PACR's read interface i reads Dest row Y + i, so a PACR with interfaces 0 and 2 (pack_even_rows) reads two
+// consecutive rows of an even face and one with interfaces 1 and 3 (pack_odd_rows) two of an odd face, and writes
+// them one after the other. Per face pair: Y to the pair's first Dest row, eight even-face PACRs (Y on by 4 each), Y
+// back to the first row, eight odd-face PACRs. This is LLK 1.0's PackMode::Tilize (llk_pack.h: the same masks and
+// steps; it moves to the second face pair through Z, here execute sets Y). Per tile as the per-tile form: the tile's L1
+// address, then its 32 PACRs, the last one closing it (Last). execute issues every PACR itself: there is no MOP (a
+// face pair needs two different PACRs eight times each, which one MOP loop cannot hold without the replay buffer).
+//
 // configure assumes nothing about what ran before; the entry skips it only when this kernel launch's pack thread
 // knows the packer still holds exactly P's configuration ("configure only when the packer holds another
 // configuration", below). Every register is written through the Tensix config unit
@@ -178,6 +188,7 @@ struct pack_params
     bool sum_tiles;           ///< every tile to the one L1 tile at the address (no address step); l1_acc is then the
                               ///< first tile's, and the rest accumulate
     bool runtime_tiles = false; ///< tiles is an upper bound: execute takes the count (resolver/work_counts.h)
+    bool interleaved_rows = false; ///< Dest rows as copy<.tilize> straight to Dest leaves them: see "Interleaved rows"
 };
 
 /// The pack part of a Plan as pack parameters.
@@ -196,6 +207,7 @@ constexpr pack_params pack_params_from(const Plan& plan)
         .untilize      = plan.pack.untilize,
         .sum_tiles     = plan.pack.sum_tiles,
         .runtime_tiles = plan.work.rows_from != CountSource::Fixed || plan.work.cols_from != CountSource::Fixed,
+        .interleaved_rows = plan.pack.interleaved_rows,
     };
 }
 
@@ -222,6 +234,10 @@ inline constexpr std::uint8_t pack_run_end   = 1; ///< Y (and Z) back to 0: the 
 inline constexpr std::uint8_t pack_next_face = 2; ///< tiny tiles: Z on by one (the next 16-row Dest face)
 
 inline constexpr std::uint8_t pack_one_read_interface = 0b0001; ///< PACR interface mask: interface 0 alone, one Dest row (tiny tiles)
+inline constexpr std::uint8_t pack_even_rows = 0b0101; ///< PACR interface mask: interfaces 0 and 2, Dest rows Y and Y + 2 (interleaved rows: an even face)
+inline constexpr std::uint8_t pack_odd_rows  = 0b1010; ///< PACR interface mask: interfaces 1 and 3, Dest rows Y + 1 and Y + 3 (an odd face)
+inline constexpr std::uint32_t pack_interleaved_half_rows      = 2 * max_face_rows; ///< interleaved rows: Dest rows of faces 0 and 1 (or 2 and 3)
+inline constexpr std::uint32_t pack_interleaved_pacrs_per_face = max_face_rows / 2; ///< interleaved rows: two face rows per PACR
 /// Dest rows of one Dest tile: Dest tiles are 32x32 for every pack (resolver/pack.h).
 inline constexpr std::uint32_t pack_dest_rows_per_tile = faces_per_full_tile * max_face_rows;
 
@@ -260,7 +276,8 @@ constexpr bool pack_in_blocks(const pack_params& params)
 {
     // A sum pack (sum_tiles) sends every tile to the SAME L1 tile: each tile needs its own Last, so the per-tile form.
     // A tiny tile's two PACRs move Z, which only the per-tile form brings back with a Y set per tile.
-    return datum_bits(params.out_format) >= 16 && !params.sum_tiles && !pack_tiny(params);
+    // Interleaved rows: PACR by PACR, per tile (pack_execute_interleaved).
+    return datum_bits(params.out_format) >= 16 && !params.sum_tiles && !pack_tiny(params) && !params.interleaved_rows;
 }
 
 /// PACRs that pack one tile: pack_rows_per_pacr rows each.
@@ -274,7 +291,8 @@ constexpr std::uint32_t pack_pacrs_per_tile(const pack_params& params)
 /// tiles (13 bits: 127 full tiles) and platform::mop_max_loop_count is higher still; Dest holds 16 tiles.
 constexpr std::uint32_t pack_run_tiles(const pack_params& params)
 {
-    return pack_in_blocks(params) ? params.tiles : params.sum_tiles ? params.tiles - 1 : 1;
+    // Interleaved rows: no MOP (execute issues the PACRs, pack_execute_interleaved).
+    return params.interleaved_rows ? 0 : pack_in_blocks(params) ? params.tiles : params.sum_tiles ? params.tiles - 1 : 1;
 }
 
 // ---- configure ------------------------------------------------------------------------------------------------------
@@ -661,7 +679,11 @@ template <pack_params Q>
 LLK2_OUTLINE void pack_configure_tile_count_outlined(const std::uint32_t run_tiles)
 {
     // No wait: its only caller, pack_configure_miss, runs right behind pack_configure_once's wait for the packer.
-    if constexpr (pack_mop_differs_in_outer_count_only(Q))
+    if constexpr (Q.interleaved_rows)
+    {
+        // No MOP: nothing depends on the tile count.
+    }
+    else if constexpr (pack_mop_differs_in_outer_count_only(Q))
     {
         static_assert(pack_mops_equal_but_outer_count(Q, 1, 2) && pack_mops_equal_but_outer_count(Q, 2, platform::mop_max_loop_count),
                       "a tile count changes only the block form's MOP outer loop count");
@@ -750,14 +772,15 @@ inline constexpr std::uint64_t pack_unknown_configuration = 0;
 /// compile here until it is either added to the key or named as ignored, whatever the struct's padding.
 constexpr std::uint64_t pack_config_key(const pack_params& params)
 {
-    const auto& [in_format, out_format, dest_fp32, face_r_dim, num_faces, tiles, tile_words, relu, l1_acc, untilize, sum_tiles, runtime_tiles] =
-        params;
+    const auto& [in_format, out_format, dest_fp32, face_r_dim, num_faces, tiles, tile_words, relu, l1_acc, untilize, sum_tiles, runtime_tiles,
+                 interleaved_rows] = params;
     static_cast<void>(tile_words); // execute's: the L1 address step
     const auto byte = [](std::uint64_t value, unsigned slot) { return value << (8 * slot); };
     return (1ull << 63) | byte(static_cast<std::uint8_t>(in_format), 0) | byte(static_cast<std::uint8_t>(out_format), 1) | byte(tiles, 2) |
            byte(face_r_dim, 3) | byte(num_faces, 4) | byte(static_cast<std::uint8_t>(l1_acc), 5) |
            byte(static_cast<std::uint64_t>(dest_fp32) | static_cast<std::uint64_t>(relu) << 1 | static_cast<std::uint64_t>(untilize) << 2 |
-                    static_cast<std::uint64_t>(sum_tiles) << 3 | static_cast<std::uint64_t>(runtime_tiles) << 4,
+                    static_cast<std::uint64_t>(sum_tiles) << 3 | static_cast<std::uint64_t>(runtime_tiles) << 4 |
+                    static_cast<std::uint64_t>(interleaved_rows) << 5,
                 6);
 }
 
@@ -801,6 +824,7 @@ static_assert(but_tiles_changes([](pack_params& p) { p.l1_acc = Toggle::On; }), 
 static_assert(but_tiles_changes([](pack_params& p) { p.untilize = true; }), "pack_config_key_but_tiles: untilize");
 static_assert(but_tiles_changes([](pack_params& p) { p.sum_tiles = true; }), "pack_config_key_but_tiles: sum_tiles");
 static_assert(but_tiles_changes([](pack_params& p) { p.runtime_tiles = true; }), "pack_config_key_but_tiles: runtime_tiles");
+static_assert(but_tiles_changes([](pack_params& p) { p.interleaved_rows = true; }), "pack_config_key_but_tiles: interleaved_rows");
 } // namespace pack_key_check
 
 /// Whether every field of P fits its byte of pack_config_key (the formats and l1_acc are one-byte types).
@@ -1045,6 +1069,52 @@ inline __attribute__((always_inline)) void pack_execute_per_tile(std::uint32_t d
     }
 }
 
+/// Interleaved rows: tile i of Dest to tile i of L1 from first_tile (16-byte words), face by face, PACR by PACR. See
+/// "Interleaved rows" in the file comment.
+template <pack_params P, class Tiles>
+inline __attribute__((always_inline)) void pack_execute_interleaved(std::uint32_t dest_row, std::uint32_t first_tile, const Tiles& tiles)
+{
+    using namespace hal::counters::adc;
+    pack_set_dest_row(dest_row);
+    for (std::uint32_t tile = 0; tile < wrapper::value(tiles); tile++)
+    {
+        const std::uint32_t tile_address = first_tile + tile * P.tile_words;
+        LLK_ASSERT(platform::l1::is_valid_word_address(tile_address), "pack address is outside L1");
+        // The tile's first PACR samples the L1 address (in-order behind the last tile's PACRs, as in the per-tile form).
+        cfg::write<cfg::Access::TensixCfgUnit, cfg::Thcon[cfg::Reg1].L1_Dest_addr, cfg::Sec::S0>(pack_l1_dest_addr(tile_address));
+        hal::sync::wait::stall<StallTarget::Pack, StallCondition::ConfigUnitIdle>();
+#pragma GCC unroll 2
+        for (std::uint32_t half = 0; half < faces_per_face_row; half++)
+        {
+            // Faces 2 half and 2 half + 1, both from the half's first Dest row: the even rows, then the odd ones.
+            const std::uint32_t half_row = tile * pack_dest_rows_per_tile + half * pack_interleaved_half_rows;
+            hal::counters::set(AddrCounter {.channel0 = {.y = half_row}}.for_clients<Client::Packers>());
+#pragma GCC unroll 8
+            for (std::uint32_t i = 0; i + 1 < pack_interleaved_pacrs_per_face; i++)
+            {
+                hal::pack::run<pack_transfer(pack_next_rows, hal::pack::TileBoundary::NotLast, pack_even_rows)>();
+            }
+            hal::pack::run<pack_transfer(pack_run_end, hal::pack::TileBoundary::NotLast, pack_even_rows)>(); // Y back to the half's first row: 0, and
+            hal::counters::set(AddrCounter {.channel0 = {.y = half_row}}.for_clients<Client::Packers>());   // then the half's first row again
+#pragma GCC unroll 8
+            for (std::uint32_t i = 0; i + 1 < pack_interleaved_pacrs_per_face; i++)
+            {
+                hal::pack::run<pack_transfer(pack_next_rows, hal::pack::TileBoundary::NotLast, pack_odd_rows)>();
+            }
+            // The tile's last PACR closes it (Last). Every face ends with Y back to 0 (pack_run_end), so the counters
+            // are as configure left them when execute returns ("The address counters on a hit").
+            if (half + 1 < faces_per_face_row)
+            {
+                hal::pack::run<pack_transfer(pack_run_end, hal::pack::TileBoundary::NotLast, pack_odd_rows)>();
+            }
+            else
+            {
+                hal::pack::run<pack_transfer(pack_run_end, hal::pack::TileBoundary::Last, pack_odd_rows)>();
+            }
+        }
+    }
+}
+
 /// Packs every tile of the Dest tensor at Dest row dest_row (absolute) to the L1 tensor at byte address l1_address,
 /// tile i of Dest (row-major) to tile i of L1. With P.sum_tiles, every tile to the one tile at l1_address: the first
 /// as configure set L1 accumulation, the rest added into it. tiles is the tile count: a ct (P.tiles), or an
@@ -1072,6 +1142,10 @@ inline __attribute__((always_inline)) void pack_execute(std::uint32_t dest_row, 
     else if constexpr (P.sum_tiles)
     {
         pack_execute_sum<P>(dest_row, first_tile, tiles); // one L1 tile: tile 0 by hand, the L1-acc switch, the MOP
+    }
+    else if constexpr (P.interleaved_rows)
+    {
+        pack_execute_interleaved<P>(dest_row, first_tile, tiles); // the address per tile, PACR by PACR
     }
     else
     {
