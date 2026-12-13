@@ -643,6 +643,7 @@ class Qwen4Generator:
             # the MTP drafter's KV filled by every prefill chunk (spec_mtp.MtpPrefill; layer 40 in a chain stack)
             mds = next(iter(self.spec.stacks.values()))
             self.pf.after_layers = SM.MtpPrefill(self.mesh, st, mds, self.pf.o, emb=self.pf.emb)
+            self.pf.after_layers.pf.qsa_ext.share_tables(self.pf.qsa_ext)  # no MTP table uploads after capture
         t3 = time.time()
         self.dram_gb["prefill"] = _dram_gb(self.mesh)
         for _ in range(NOUT):

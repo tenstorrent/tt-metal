@@ -1164,6 +1164,17 @@ class QsaPrefill:
         self.release()
         return n
 
+    def share_tables(self, other: "QsaPrefill"):
+        """use `other`'s cached copy tables and zero page (functions of the row count and geometry only, not of the
+        layer). The MTP drafter's layer-40 prefill (spec_mtp.MtpPrefill) runs on the target's chunks: sharing the
+        target's caches, which its warm-up fills before the decode traces are captured, keeps the MTP layer from
+        uploading its own tables after capture (the first >= QSA_PF_SPARSE_MIN prompt did: the trace allocation
+        tracker then refused the next chain-stack replay, "N device buffer(s) still alive")."""
+        assert (self.ndev, self.kvw) == (other.ndev, other.kvw), "QSA prefill geometries differ"
+        if other._zpage is None:
+            other._zpage = other._rep(torch.zeros(1, 1, 1, 256), BF16, ttnn.ROW_MAJOR_LAYOUT)
+        self._pairt, self._qpad, self._ztbl, self._zpage = other._pairt, other._qpad, other._ztbl, other._zpage
+
     # -------------------------------------------------------------------------------------------- plan
     def release(self):
         """free every per-chunk device tensor held between calls (the chunk plan: rope / copy tables; debug outputs).
