@@ -1,6 +1,6 @@
 # Task 1709 notes
 
-## STATE 20:20 PST 12-12 (run 6773, later part): read this first
+## STATE 20:15 PST 12-12 (run 6773, later part): read this first
 
 Done: `ttp checks --target origin/ltx-rt` passed on 731af3ffe2de (4 checks; log in run folder 6773). 19:58 PST
 update acked (b59f548ea540 is the serving project's and stays; our device proof is the first device evidence for
@@ -419,3 +419,12 @@ Next step (light wake), by the judge's exit:
 - 6 with switch=fail: standard wake; quote the last 20 lines and the first error line of the job log
   (Q/out/sw-941156b2a75e/*.log) before naming a cause; a job that only ran out of time (exit 7) is sent again.
 - 1 at the time bound: `ttp obligation progress o671 "<state>"`, hand off waiting again on `probe1709b.sh <later epoch>`.
+
+## Hand-off of run 6773 (20:16 PST 12-12)
+
+Waiting on both chains: `bash /home/smarton/fasth3/data/t1709/job/probe1709n.sh 1797140100` (0 once both rc files
+of run folder 6773 exist, or at 21:35 PST). At 20:14 PST the lane job cutA1 waited on the lock (held by another
+project's task since 20:08 PST) and the blx04 submit was refused (another owner's job waits in the broker); both
+chains retry by themselves (lane: 12 lock waits of 600 s; blx04: 120 tries 120 s apart).
+Still open: ledger #9720 (f201 folder of the old head; undo `ssh f201 rm -rf /home/smarton/fasth3-f201/t1709`,
+then `ttp machines change close 9720`), to do in the last run.
