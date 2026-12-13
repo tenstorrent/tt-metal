@@ -138,7 +138,7 @@ def result(cpu):
             ROOT + "/tt-project/t1777/RULE-1777.txt", ROOT + "/tt-project/t1777/NOTES.md",
         ],
         "context_gaps": [
-            "The owner's agent's '12:30 PST rows' (message id 5401) are not named in my spec: I do not know which rows they are.",
+            "The owner's agent's '12:30 PST rows' (message id 5401) are not named in my spec; by the coordinator's chat reply they are this task's rows (the ROWS note of 11:32 PST).",
         ],
         "followups": [
             {"title": "ErosMax first+last streams: 2 small + 2 full as the stream recipe, once the owner's agent says so",

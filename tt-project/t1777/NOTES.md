@@ -146,3 +146,12 @@ when the three rows are in, or with the rows named as out and a `continue:` foll
 them. By hand (no TTP_RESULT) it still exits 1 while a row is out. Dry test on a temp copy passed (both cases, no
 note sent). The detached scoring `cpu1777` is the one of run 7031 (rc file tt-project/state/runs/7031/cpu1777.rc):
 not started again. If a model run wakes after all: steps 1-4 of the section above, result.json to its own run folder.
+
+## State at 11:48 PST (run 7039: woken by a task_update with no new text; the same wait written again)
+
+No new order: both updates in the spec (calm-host timing job, raw-clip head line) were done and acked at 11:14 and
+11:26 PST. The detached CPU scoring `cpu1777` (rc file tt-project/state/runs/7031/cpu1777.rc) still runs on
+yyz2-c31u02 at 11:47 PST (started 11:26 PST; the three log files are empty until it ends). Not started again.
+One line of `final1777.py` changed: the context gap now says the agent's '12:30 PST rows' are this task's rows
+(the coordinator's chat reply named them); nothing else. Hand-off of run 7039: `waiting` on the same probe with the
+same on_pass_cmd; steps 1-4 of 'State at 11:38 PST' still hold for a model run that wakes after all.
