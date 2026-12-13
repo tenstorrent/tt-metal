@@ -11,7 +11,7 @@ rsync -a -e "$S" $Q/out/$L/results.jsonl $H:$R/clips/$L/
 $S $H "cd $R/work && export HF_HUB_OFFLINE=1 && { [ ! -d $R/clips/$L/rt ] || flock -n $R/work/measure-$L.lock nice -n 19 $R/venv/bin/python -I $R/scripts/measure1735.py anchors $R/set $R/dl-ecapa $R/work $R/work/anchors-$L.json $R/clips/$L/rt > $R/work/anchors-$L.log 2>&1; } ; flock -n $R/work/measure-$L.lock nohup nice -n 19 $R/venv/bin/python -I $R/scripts/measure1735.py clips $R/set $R/dl-ecapa $R/dl-whisper $R/work $R/clips/$L $R/work/measures-$L.jsonl >> $R/work/measure-$L.log 2>&1 < /dev/null &"
 sleep 2
 # measures made so far, of every label (a job's own measures are ready only by a later call)
-for X in lx-ref lx-fl eros-ref eros-fl lx-tag eros-tag; do
+for X in lx-ref lx-fl eros-ref eros-fl lx-tag eros-tag eros-w2 lx-w; do
   [ -d $Q/out/$X ] && rsync -a -e "$S" $H:$R/work/measures-$X.jsonl $H:$R/work/anchors-$X.json $H:$R/work/anchors.json $Q/out/$X/ 2>/dev/null
 done
 echo "$(TZ=America/Los_Angeles date '+%H:%M:%S PST') $L: copied $(ls $Q/out/$L/wav | wc -l) tracks, measures $(cat $Q/out/$L/measures-$L.jsonl 2>/dev/null | wc -l)"

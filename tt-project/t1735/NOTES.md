@@ -237,3 +237,13 @@ Next step, exactly:
 - lx-w used the woman pictures (frames show her): LightX2V woman-scene rows stand.
 - eros-tag (gtag, man pictures, tag prompt) rc 0 08:41 UTC; after-tag detached to copy and measure.
 - Next: after1735.sh eros-w2 (twice: copy, then fetch); judge; then folders/README (erosmax-woman must use eros-w2, not eros-w); verdict note by 02:30 PST.
+
+## 01:08 PST 12-13 (run 6873): eros-w2, served f301 rows, verdict inputs
+- eros-w2 (ErosMax v1t, woman scene, d35u02, hw 9 clips rc 0 08:57 UTC): picture proven per clip by picchk.py (frame 0 vs woman first.jpg 5.7-6.1, vs man 104): all 9 WOMAN. eros-w (void) replaced by eros-w2 in private/voice-ref/erosmax-woman (INVALID.txt removed, clips and README from eros-w2, clips.sha256).
+- eros-w2 result: voice B (female) on the woman 3/3 matches (sB 0.45-0.52, no-ref control 0.03-0.15), voice A (male) on the woman 0/3 (sA 0.00-0.06). Same as LightX2V on the woman (B 0.69-0.71, A 0.19-0.27). So the miss of ErosMax voice B on the MAN picture was the voice not fitting the face, not our port: update 01:03 step (a)/(b) skipped; line = "the model" (face-gated), not ours. Card-file fetch on d30u08 left to finish, unused.
+- Line spoken but extra words ahead of it in eros-w2 vb 3/3 (WER 0.55-0.73 over the whole text; the controls without reference do the same), lx-w vb 2/3 clean.
+- Sync: SYNC_BOX proxy on eros-w2 vb: lag -458/-125/-208 ms, corr 0.22/0.46/0.27 vs null 0.27/0.25/0.28: no reading (noise); look sheet data/t1735/look/eros-w2-vb-s42.png: woman speaks, mouth moves through the line.
+- Served f301 clips (sulphur run 32774, h3-10eros-max-r2v for reference clips, h3-10eros-max for plain): scored on c31u02, measures data/t1735/measures-serve-f301.jsonl, wavs + sha256 out/serve-f301. A-new/A-rep sA 0.62 (partly, bar 0.68), B-new sB 0.03 (does not), plain/ref0 ~0. Reply sent on note b48ed9950ad53bd5 (filed as 873d156cadd9668d).
+- after1735.sh now also brings back eros-w2 and lx-w measures.
+- Overhead (vs same fl2v job): LightX2V repeated +0.4-0.5 s, new +2.9-3.3 s as served (encoder reloaded each new voice), +0.76 s with keep_audio_encoder kept (lx-w job 727); ErosMax new +1.0-1.2 s, repeated +0.4-0.5 s.
+- Next: verdict note, ROWS note, obligation progress/receipt o691, result.json with message and cells; score later served clips if paths arrive.
