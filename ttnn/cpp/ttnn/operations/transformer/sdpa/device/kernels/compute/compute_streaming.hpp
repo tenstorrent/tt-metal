@@ -1497,7 +1497,10 @@ static void sdpa_inner_loop_step(
     // ring passes, where cb_q_in holds one resident Q chunk per pass and is popped once at the end.
     const uint32_t q_base_tiles = 0,
     // Packed split-KV K chunk: its column layout and mask runs. Contiguous for every other caller.
-    [[maybe_unused]] const ring_joint::PackedKVChunkMask& packed_mask = {}) {
+    [[maybe_unused]] const ring_joint::PackedKVChunkMask& packed_mask = {},
+    // The provided mask is read and added on this K chunk; false where the mask block map marks the block fully
+    // visible (the reader then streams no mask tiles for it).
+    [[maybe_unused]] const bool provided_mask_this_iter = true) {
     // Callers guarantee active_Sk is evenly divisible by actual_sbw (via largest_factor_le).
     const uint32_t kt_num_full_subblocks = active_Sk / actual_sbw;
     constexpr uint32_t dst_size = compute_kernel_lib::DEST_AUTO_LIMIT;
@@ -1557,7 +1560,8 @@ static void sdpa_inner_loop_step(
                                                                            is_causal_sdpa && apply_causal,
                                                                            apply_sliding_window,
                                                                            apply_mask && lw_partial_tile_idx > 0);
-        const bool no_mask_this_iter = !use_provided_mask && !(uses_lightweight_mask && should_apply_lightweight_mask);
+        const bool no_mask_this_iter =
+            !(use_provided_mask && provided_mask_this_iter) && !(uses_lightweight_mask && should_apply_lightweight_mask);
 
         // run()#1 (the reduce's first half) may overlap the second-half pack only if no masked
         // column lands in [0, active_Sk/2) — see sdpa_first_half_unmasked.
@@ -1651,18 +1655,21 @@ static void sdpa_inner_loop_step(
             // The reader streams the mask one Q-tile-row at a time; wait for / pop just this
             // subblock's row group so the wait overlaps the reader, and the mask front then sits at
             // this subblock's first row (apply indexes it mask-base 0).
-            constexpr uint32_t mask_subblock_tiles = qkt_subblock_h * Sk_chunk_t;
-            CircularBuffer(cb_mask_in).wait_front(mask_subblock_tiles);
-            begin_mask_l1_accumulate<true>(cb_qkt_im, cb_mask_in);
-            apply_provided_mask_streaming<qkt_subblock_h, KT_stride, Sk_chunk_t>(
-                cb_mask_in,
-                cb_qkt_im,
-                q_subblock,  // cb_qkt_im base: absolute row group
-                active_Sk);
-            end_mask_l1_accumulate();
-            // Restore srcA to fp16 for the following max reduce / next-subblock Q@KT.
-            reconfig_data_format_srca(cb_mask_in, cb_qkt_im);
-            CircularBuffer(cb_mask_in).pop_front(mask_subblock_tiles);
+            // A block the mask block map marks fully visible takes no mask (its scores are as with the zeros added).
+            if (provided_mask_this_iter) {
+                constexpr uint32_t mask_subblock_tiles = qkt_subblock_h * Sk_chunk_t;
+                CircularBuffer(cb_mask_in).wait_front(mask_subblock_tiles);
+                begin_mask_l1_accumulate<true>(cb_qkt_im, cb_mask_in);
+                apply_provided_mask_streaming<qkt_subblock_h, KT_stride, Sk_chunk_t>(
+                    cb_mask_in,
+                    cb_qkt_im,
+                    q_subblock,  // cb_qkt_im base: absolute row group
+                    active_Sk);
+                end_mask_l1_accumulate();
+                // Restore srcA to fp16 for the following max reduce / next-subblock Q@KT.
+                reconfig_data_format_srca(cb_mask_in, cb_qkt_im);
+                CircularBuffer(cb_mask_in).pop_front(mask_subblock_tiles);
+            }
         } else if constexpr (uses_lightweight_mask) {
             // Lightweight stamp: causal and/or padding masks. Active for ring, causal non-ring, or
             // non-causal padded with a partial-tile mask (single-chip streaming partial-K case).
@@ -2313,11 +2320,17 @@ void sdpa_standard_v2(
         // Windowed K-range narrowing: this Q chunk's [k_lo, k_hi) comes from the reader's ctrl CB —
         // read via the UNPACK mailbox so all three TRISCs agree. The reader streams exactly this many
         // K/V chunks and the writer produces exactly this many mask chunks; disagreement deadlocks.
+        // Word 2: bit j set where the j-th processed K chunk takes the provided mask (clear: a fully visible block of
+        // the mask block map, for which the reader streams no mask tiles); chunks past the 32nd always take it.
+        uint32_t provided_mask_bits = 0xFFFFFFFFu;
         if constexpr (use_windowed_narrowing) {
             CircularBuffer cb_k_range_obj(cb_windowed_k_range);
             cb_k_range_obj.wait_front(1);
             k_loop_start = ckernel::read_tile_value(cb_windowed_k_range, 0, 0);
             k_loop_end = ckernel::read_tile_value(cb_windowed_k_range, 0, 1);
+            if constexpr (use_provided_mask) {
+                provided_mask_bits = ckernel::read_tile_value(cb_windowed_k_range, 0, 2);
+            }
             cb_k_range_obj.pop_front(1);
         }
 
@@ -2331,7 +2344,8 @@ void sdpa_standard_v2(
                              uint32_t k_start_tile,
                              bool apply_mask,
                              uint32_t lw_partial_tile_idx,
-                             bool apply_sliding_window) {
+                             bool apply_sliding_window,
+                             bool provided_mask_this_iter) {
             sdpa_inner_loop_step<
                 decltype(profiling_tag)::value,
                 Sq_chunk_t,
@@ -2387,7 +2401,13 @@ void sdpa_standard_v2(
                 lw_mask.sliding_leading_prev_tile_idx,
                 lw_mask.sliding_leading_tile_idx,
                 lw_mask.sliding_trailing_next_tile_idx,
-                apply_sliding_window);
+                apply_sliding_window,
+                0,   // mask_straddle_col
+                0,   // mask_straddle_jump
+                {},  // kv_pad_rotation
+                0,   // q_base_tiles
+                {},  // packed_mask
+                provided_mask_this_iter);
         };
 
         for (uint32_t k_chunk = k_loop_start; k_chunk < k_loop_end; k_chunk++) {
@@ -2463,7 +2483,8 @@ void sdpa_standard_v2(
                 k_chunk * Sk_chunk_t,
                 apply_partial_mask,
                 apply_partial_mask ? lw_mask.global_n_partial_tile_idx : 0u,
-                apply_sliding_mask);
+                apply_sliding_mask,
+                (k_chunk - k_loop_start) >= 32 || ((provided_mask_bits >> (k_chunk - k_loop_start)) & 1u) != 0);
 
             // Post-iteration cleanup
             // prev.out and cb_exp_max_diff are already popped row-by-row inside salad_correct_row.

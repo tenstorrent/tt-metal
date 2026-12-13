@@ -492,8 +492,14 @@ void kernel_main() {
             volatile tt_l1_ptr uint32_t* block_map = nullptr;
             const bool use_row_map =
                 use_mask_block_map && !(chain_ignores_map && nb == chain_batch && nq == chain_head);
+            // Bit j: the provided mask is read and added on the j-th K chunk this Q chunk processes. Clear where the
+            // block map marks the block fully visible (2): the streaming compute then skips the mask, the same
+            // scores as adding its zeros. Chunks past the 32nd always take the mask. Heads on K/V chains that ignore
+            // the map still process every chunk, but skip the mask of their fully visible blocks too.
+            uint32_t mask_bits = 0xFFFFFFFFu;
             if constexpr (use_mask_block_map) {
-                if (use_row_map) {
+                constexpr bool skip_visible_masks = use_streaming_compute && use_provided_mask;
+                if (use_row_map || skip_visible_masks) {
                     const uint32_t map_row =
                         ((broadcast_provided_mask_batch ? 0 : nb) * (broadcast_provided_mask_heads ? 1 : NQH) +
                          (broadcast_provided_mask_heads ? 0 : nq)) *
@@ -508,6 +514,8 @@ void kernel_main() {
                         {});
                     noc.async_read_barrier();
                     block_map = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(map_l1);
+                }
+                if (use_row_map) {
                     block_map_active = 0;
                     block_map_first = k_num_chunks;
                     for (uint32_t k = 0; k < k_num_chunks; ++k) {
@@ -520,6 +528,22 @@ void kernel_main() {
                     if (block_map_all_masked) {
                         block_map_active = 1;
                         block_map_first = 0;
+                    }
+                }
+                if constexpr (skip_visible_masks) {
+                    mask_bits = 0;
+                    uint32_t j = 0;
+                    for (uint32_t k = 0; k < k_num_chunks; ++k) {
+                        if (use_row_map && block_map[k] == 0 && !(block_map_all_masked && k == 0)) {
+                            continue;  // not processed
+                        }
+                        if (j >= 32) {
+                            break;
+                        }
+                        if (block_map[k] != 2) {
+                            mask_bits |= 1u << j;
+                        }
+                        ++j;
                     }
                 }
             }
@@ -553,6 +577,7 @@ void kernel_main() {
                     reinterpret_cast<volatile tt_l1_ptr uint32_t*>(cb_k_range.get_write_ptr());
                 k_range_ptr[0] = windowed_k_lo;
                 k_range_ptr[1] = windowed_k_hi;
+                k_range_ptr[2] = mask_bits;
                 cb_k_range.push_back(1);
             }
 
@@ -661,12 +686,15 @@ void kernel_main() {
             }
 
             // loop while k_low < q_high
+            uint32_t processed_k = 0;  // index of this K chunk among the processed ones (the compute's iteration)
             for (uint32_t k_chunk = k_loop_start; (k_chunk * Sk_chunk_t) < q_high_idx; ++k_chunk) {
                 if constexpr (use_mask_block_map) {
                     if (use_row_map && block_map[k_chunk] == 0 && !(block_map_all_masked && k_chunk == 0)) {
                         continue;
                     }
                 }
+                const bool read_mask_this_chunk = processed_k >= 32 || ((mask_bits >> processed_k) & 1u) != 0;
+                ++processed_k;
                 const bool should_forward = is_causal ? k_chunk < fwd_chunks : chain_forward;
                 const bool should_receive = is_causal ? k_chunk < recv_chunks : chain_receive;
                 const uint32_t kv_row_start_tile = std::min(k_chunk * Sk_chunk_t, valid_Skt_bound);
@@ -822,41 +850,43 @@ void kernel_main() {
                 // without waiting for the whole Sq_chunk_t x Sk_chunk_t block (matches the per-subblock
                 // wait/pop in compute_streaming.hpp).
                 if constexpr (use_provided_mask) {
-                    uint32_t mask_row_start = mask_batch_offset + q_chunk * Sq_chunk_t * valid_Skt;
-                    if constexpr (!broadcast_provided_mask_heads) {
-                        mask_row_start += nq * valid_Sqt * valid_Skt;
-                    }
-
-                    for (uint32_t row = 0; row < Sq_chunk_t; ++row) {
-                        const uint32_t global_q_tile = q_chunk * Sq_chunk_t + row;
-                        const bool q_valid = !use_padded_mask || (global_q_tile < valid_Sqt);
-                        cb_mask.reserve_back(Sk_chunk_t);
-                        uint32_t mask_write_ptr = cb_mask.get_write_ptr();
-                        uint32_t barrier_count = 0;
-                        for (uint32_t col = 0; col < Sk_chunk_t; ++col) {
-                            const uint32_t global_k_tile = k_chunk * Sk_chunk_t + col;
-                            const bool k_valid = !use_padded_mask || (global_k_tile < valid_Skt);
-                            if (q_valid && k_valid) {
-                                noc.async_read(
-                                    mask_reader,
-                                    CoreLocalMem<uint32_t>(mask_write_ptr),
-                                    mask_tile_bytes,
-                                    {.page_id = mask_row_start + global_k_tile},
-                                    {});
-                            } else {
-                                // reserve_back reset the write ptr to this row, so index by col.
-                                fill_neginf_tile<mask_tile_bytes>(cb_mask_in, col);
-                            }
-                            mask_write_ptr += mask_tile_bytes;
-                            if (++barrier_count == barrier_threshold) {
-                                noc.async_read_barrier();
-                                barrier_count = 0;
-                            }
+                    if (read_mask_this_chunk) {
+                        uint32_t mask_row_start = mask_batch_offset + q_chunk * Sq_chunk_t * valid_Skt;
+                        if constexpr (!broadcast_provided_mask_heads) {
+                            mask_row_start += nq * valid_Sqt * valid_Skt;
                         }
-                        noc.async_read_barrier();
-                        cb_mask.push_back(Sk_chunk_t);
-                        if (q_valid) {
-                            mask_row_start += valid_Skt;
+
+                        for (uint32_t row = 0; row < Sq_chunk_t; ++row) {
+                            const uint32_t global_q_tile = q_chunk * Sq_chunk_t + row;
+                            const bool q_valid = !use_padded_mask || (global_q_tile < valid_Sqt);
+                            cb_mask.reserve_back(Sk_chunk_t);
+                            uint32_t mask_write_ptr = cb_mask.get_write_ptr();
+                            uint32_t barrier_count = 0;
+                            for (uint32_t col = 0; col < Sk_chunk_t; ++col) {
+                                const uint32_t global_k_tile = k_chunk * Sk_chunk_t + col;
+                                const bool k_valid = !use_padded_mask || (global_k_tile < valid_Skt);
+                                if (q_valid && k_valid) {
+                                    noc.async_read(
+                                        mask_reader,
+                                        CoreLocalMem<uint32_t>(mask_write_ptr),
+                                        mask_tile_bytes,
+                                        {.page_id = mask_row_start + global_k_tile},
+                                        {});
+                                } else {
+                                    // reserve_back reset the write ptr to this row, so index by col.
+                                    fill_neginf_tile<mask_tile_bytes>(cb_mask_in, col);
+                                }
+                                mask_write_ptr += mask_tile_bytes;
+                                if (++barrier_count == barrier_threshold) {
+                                    noc.async_read_barrier();
+                                    barrier_count = 0;
+                                }
+                            }
+                            noc.async_read_barrier();
+                            cb_mask.push_back(Sk_chunk_t);
+                            if (q_valid) {
+                                mask_row_start += valid_Skt;
+                            }
                         }
                     }
                 }
