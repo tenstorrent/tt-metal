@@ -1,4 +1,4 @@
-<!-- final text of result.json `message`, run 6958, 06:12 PST 2026-12-13. Numbers from /home/smarton/fasth3/data/voice-cardfile/table-all.md and verdict.json. -->
+<!-- final text of result.json `message`, run 6958, 06:05 PST 2026-12-13. Numbers from /home/smarton/fasth3/data/voice-cardfile/table-all.md and verdict.json. -->
 **ErosMax voice matching: the card's reference file against the served v1t file ([task #1756](https://github.com/tenstorrent/tt-metal/tree/fasth3-opt/tt-project/t1756)). All rows are in.**
 
 **Short answer.** The card's file takes the reference voice when the voice fits the person in the picture (man with the male voice, woman with the female voice): 5 of 6 clips reach the same-person bar of 0.68, against 1 of 6 with v1t. With a voice of the other gender neither file takes it. It costs no time (+0.04 s a clip). I did **not** hand the file to sulphur: the rule written before the first clip asks every line to hold on all four combinations, and two miss (the voice line on the two cross-gender combinations, the picture line on the man's picture). I would still recommend the file; the reasons and what is left open are at the end.

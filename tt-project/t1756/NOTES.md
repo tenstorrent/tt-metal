@@ -179,7 +179,7 @@ serving project; table, pairs and my recommendation.
   4. Fill the «VB» marks and the recommendation branch of message-draft.md, write result.json (done; `message` is the
      chat answer; no note to sulphur while a line misses). Send `RATE: voice card file <HH:MM PST>` if past 06:30 PST.
 
-## RUN 6958 (06:01-06:20 PST 2026-12-13): all rows in, verdict, hand-off done
+## RUN 6958 (06:01-06:08 PST 2026-12-13): all rows in, verdict, hand-off done
 
 - Jobs: `REDO END frc=0 src=0` (05:47 PST), `VBMAN END src=0 table rc 0`, 18 VB rows a picture (06:01 PST). 18 pairs.
   Nothing of this task still runs.
