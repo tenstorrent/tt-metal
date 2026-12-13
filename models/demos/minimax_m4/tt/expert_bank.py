@@ -9,6 +9,10 @@ layer-vs-ref run therefore regenerated the experts ~4x and hit the 1 h pytest ti
 The bank holds every expert in HF [out, in] layout (w1 = gate.T [W,H], w3 = up.T [W,H], w2 = down.T [H,W]) in
 one raw bf16 file, built once with a process pool and memory-mapped afterwards. Values are bit-identical to
 SyntheticM4Weights.ffn_expert (same draws; only transposed), which verify() checks.
+
+M4_SYNTHETIC_DISTINCT_EXPERTS=N (default 0 = all 384): routed expert e reuses expert e % N's draws, the same rule as
+decode's SyntheticM4FFN(distinct_experts=N). The bank then holds N experts (~1.75 GB per MoE layer at N=8) and the
+full-model runs build in minutes. P/D byte-exactness needs the same N on both sides.
 """
 
 from __future__ import annotations
@@ -24,8 +28,17 @@ from m4ref import M4Config, SyntheticM4Weights
 DEFAULT_ROOT = os.getenv("M4_EXPERT_BANK_ROOT", "/tmp/handrews-m4-prefill/expert_bank")
 
 
-def bank_path(root, seed: int, layer: int, quant: str | None = None) -> Path:
-    return Path(root) / (f"seed{seed}_L{layer}.bf16" if quant is None else f"seed{seed}_L{layer}_q{quant}.bf16")
+def distinct_experts() -> int | None:
+    """M4_SYNTHETIC_DISTINCT_EXPERTS: N > 0 maps routed expert e to e % N (decode's rule); 0 / unset: all experts."""
+    n = int(os.getenv("M4_SYNTHETIC_DISTINCT_EXPERTS", "0"))
+    if n < 0:
+        raise ValueError("M4_SYNTHETIC_DISTINCT_EXPERTS must be >= 0")
+    return n or None
+
+
+def bank_path(root, seed: int, layer: int, quant: str | None = None, distinct: int | None = None) -> Path:
+    d = f"_d{distinct}" if distinct else ""
+    return Path(root) / (f"seed{seed}_L{layer}{d}.bf16" if quant is None else f"seed{seed}_L{layer}{d}_q{quant}.bf16")
 
 
 def _quantize(t: torch.Tensor, quant: str | None) -> torch.Tensor:
@@ -39,18 +52,22 @@ def _quantize(t: torch.Tensor, quant: str | None) -> torch.Tensor:
     return ttnn.to_torch(ttnn.from_torch(t.contiguous(), dtype=dtype, layout=ttnn.TILE_LAYOUT)).bfloat16()
 
 
-def _numel(cfg: M4Config) -> int:
-    return cfg.n_experts * 3 * cfg.moe_inter * cfg.hidden
+def _n_banked(cfg: M4Config, distinct: int | None) -> int:
+    return min(distinct, cfg.n_experts) if distinct else cfg.n_experts
+
+
+def _numel(cfg: M4Config, distinct: int | None = None) -> int:
+    return _n_banked(cfg, distinct) * 3 * cfg.moe_inter * cfg.hidden
 
 
 def _fill(args):
-    path, seed, layer, experts, quant = args
+    path, seed, layer, experts, quant, distinct = args
     if quant is None:
         torch.set_num_threads(1)  # process workers; leave the shared intra-op pool alone under threads
     cfg = M4Config.load()
     w = SyntheticM4Weights(cfg, seed=seed)
     per = cfg.moe_inter * cfg.hidden
-    flat = torch.from_file(str(path), shared=True, size=_numel(cfg), dtype=torch.bfloat16)
+    flat = torch.from_file(str(path), shared=True, size=_numel(cfg, distinct), dtype=torch.bfloat16)
     for e in experts:
         gate, up, down = (_quantize(t, quant) for t in w.ffn_expert(layer, "routed_", e))
         base = e * 3 * per
@@ -59,21 +76,26 @@ def _fill(args):
     return len(experts)
 
 
-def build(cfg: M4Config, seed: int, layer: int, root=DEFAULT_ROOT, workers: int | None = None, quant=None) -> Path:
-    path = bank_path(root, seed, layer, quant)
+def build(
+    cfg: M4Config, seed: int, layer: int, root=DEFAULT_ROOT, workers: int | None = None, quant=None, distinct=None
+) -> Path:
+    path = bank_path(root, seed, layer, quant, distinct)
+    n = _n_banked(cfg, distinct)
     done = path.with_suffix(".done")
     if done.exists():
         return path
     path.parent.mkdir(parents=True, exist_ok=True)
-    nbytes = _numel(cfg) * 2
+    nbytes = _numel(cfg, distinct) * 2
     free = shutil.disk_usage(path.parent).free
     if free < nbytes * 1.2:  # ~84 GB per layer: refuse rather than fill a node's /tmp
-        raise OSError(f"expert bank {path} needs {nbytes / 2**30:.0f} GiB, only {free / 2**30:.0f} GiB free; "
-                      f"use another root or M4_EXPERT_BANK=0 (generate experts on demand)")
+        raise OSError(
+            f"expert bank {path} needs {nbytes / 2**30:.0f} GiB, only {free / 2**30:.0f} GiB free; "
+            f"use another root or M4_EXPERT_BANK=0 (generate experts on demand)"
+        )
     with open(path, "wb") as f:
         f.truncate(nbytes)
-    workers = workers or max(1, min(48, (os.cpu_count() or 8) - 8))
-    chunks = [list(range(i, cfg.n_experts, workers)) for i in range(workers)]
+    workers = min(n, workers or max(1, min(48, (os.cpu_count() or 8) - 8)))
+    chunks = [list(range(i, n, workers)) for i in range(workers)]
     # Quantized banks round-trip through ttnn, and importing ttnn takes the UMD chip locks: one process may own
     # them, so quantize with threads in this process (torch and ttnn's host conversion release the GIL).
     Pool = ThreadPoolExecutor if quant is not None else ProcessPoolExecutor
@@ -82,8 +104,8 @@ def build(cfg: M4Config, seed: int, layer: int, root=DEFAULT_ROOT, workers: int 
         # CHIP_IN_USE robust mutexes and the main thread's unlock at exit aborts with EPERM.
         _quantize(torch.zeros(32, 32, dtype=torch.bfloat16), quant)
     with Pool(workers) as pool:
-        n = sum(pool.map(_fill, [(path, seed, layer, c, quant) for c in chunks]))
-    assert n == cfg.n_experts
+        done_n = sum(pool.map(_fill, [(path, seed, layer, c, quant, distinct) for c in chunks]))
+    assert done_n == n
     done.touch()
     return path
 
@@ -91,20 +113,24 @@ def build(cfg: M4Config, seed: int, layer: int, root=DEFAULT_ROOT, workers: int 
 class ExpertBank:
     """Memory-mapped view: hf(e) -> {"w1","w3","w2"} HF-layout views; logical(e) -> (gate [H,W], up, down [W,H])."""
 
-    def __init__(self, cfg: M4Config, seed: int, layer: int, root=DEFAULT_ROOT, build_if_missing=True, quant=None):
+    def __init__(
+        self, cfg: M4Config, seed: int, layer: int, root=DEFAULT_ROOT, build_if_missing=True, quant=None, distinct=None
+    ):
         self.cfg, self.layer = cfg, layer
-        path = bank_path(root, seed, layer, quant)
+        path = bank_path(root, seed, layer, quant, distinct)
         if not path.with_suffix(".done").exists():
             if not build_if_missing:
                 raise FileNotFoundError(path)
-            build(cfg, seed, layer, root, quant=quant)
+            build(cfg, seed, layer, root, quant=quant, distinct=distinct)
         W, H = cfg.moe_inter, cfg.hidden
-        self.t = torch.from_file(str(path), shared=False, size=_numel(cfg), dtype=torch.bfloat16).view(
-            cfg.n_experts, 3, W * H
+        self.n = _n_banked(cfg, distinct)
+        self.t = torch.from_file(str(path), shared=False, size=_numel(cfg, distinct), dtype=torch.bfloat16).view(
+            self.n, 3, W * H
         )
         self._shapes = ((W, H), (W, H), (H, W))
 
     def hf(self, e: int) -> dict:
+        e %= self.n  # distinct experts: e reuses e % N (identity when all experts are banked)
         return {k: self.t[e, i].view(s) for i, (k, s) in enumerate(zip(("w1", "w3", "w2"), self._shapes))}
 
     def logical(self, e: int):
@@ -118,21 +144,26 @@ class BankedSyntheticM4Weights(SyntheticM4Weights):
     quant="bf4"/"bf8" instead serves the experts after a host block-float round trip: a reference that carries the
     device's weight quantization, to separate quantization error from kernel error."""
 
-    def __init__(self, cfg: M4Config, seed: int = 51, layers=(), root=DEFAULT_ROOT, quant=None):
+    def __init__(self, cfg: M4Config, seed: int = 51, layers=(), root=DEFAULT_ROOT, quant=None, distinct="env"):
         super().__init__(cfg, seed)
-        self.banks = {l: ExpertBank(cfg, seed, l, root, quant=quant) for l in layers if cfg.is_moe(l)}
+        self.distinct = distinct_experts() if distinct == "env" else distinct
+        self.banks = {
+            l: ExpertBank(cfg, seed, l, root, quant=quant, distinct=self.distinct) for l in layers if cfg.is_moe(l)
+        }
 
     def ffn_expert(self, layer: int, prefix: str, expert: int = 0):
         if prefix == "routed_" and layer in self.banks:
             return self.banks[layer].logical(expert)
+        if prefix == "routed_" and self.distinct:
+            expert %= self.distinct
         return super().ffn_expert(layer, prefix, expert)
 
 
-def verify(cfg: M4Config, seed: int, layer: int, experts=(0, 1, 191, 383), root=DEFAULT_ROOT) -> None:
-    bank = ExpertBank(cfg, seed, layer, root, build_if_missing=False)
+def verify(cfg: M4Config, seed: int, layer: int, experts=(0, 1, 191, 383), root=DEFAULT_ROOT, distinct=None) -> None:
+    bank = ExpertBank(cfg, seed, layer, root, build_if_missing=False, distinct=distinct)
     ref = SyntheticM4Weights(cfg, seed=seed)
     for e in experts:
-        for a, b in zip(bank.logical(e), ref.ffn_expert(layer, "routed_", e)):
+        for a, b in zip(bank.logical(e), ref.ffn_expert(layer, "routed_", e % distinct if distinct else e)):
             assert torch.equal(a, b), f"bank mismatch L{layer} expert {e}"
 
 
@@ -146,14 +177,16 @@ if __name__ == "__main__":
     ap.add_argument("--root", default=DEFAULT_ROOT)
     ap.add_argument("--workers", type=int, default=None)
     ap.add_argument("--quant", choices=["bf4", "bf8"], default=None)
+    ap.add_argument("--distinct", type=int, default=None, help="default: M4_SYNTHETIC_DISTINCT_EXPERTS (0 = all)")
     a = ap.parse_args()
+    dist = distinct_experts() if a.distinct is None else (a.distinct or None)
     cfg = M4Config.load()
     for l in a.layers:
         t0 = time.time()
-        p = build(cfg, a.seed, l, a.root, a.workers, quant=a.quant)
+        p = build(cfg, a.seed, l, a.root, a.workers, quant=a.quant, distinct=dist)
         t1 = time.time()
         if a.quant is None:
-            verify(cfg, a.seed, l, root=a.root)
+            verify(cfg, a.seed, l, root=a.root, distinct=dist)
             print(f"L{l}: {p} built in {t1 - t0:.0f}s, verified bit-exact in {time.time() - t1:.0f}s", flush=True)
         else:
             print(f"L{l}: {p} ({a.quant} round trip) built in {t1 - t0:.0f}s", flush=True)
