@@ -59,3 +59,19 @@ area, no main-tree clip could be rendered on the lane); add the rows to TABLE.md
 Line A on record (task 1712, LightX2V first+last): seed 44 text 0.15 leaves 0.16 MISSED; seed 42 0.14/0.15 holds;
 seed 43 0.13/0.18 MISSED.
 ssh from the project host to yyz2-c21u08 answered at 00:26 PST (it had failed at 00:18 PST per the coordinator).
+
+## Run 6917 (12-13, from 03:07 PST): the 03:07 PST update, Flash arm added
+
+JUDGING LINE, written 2026-12-13 03:12 PST (time from `date`), before any new clip is opened; never rewritten afterwards:
+Flash text against TT Console LightX2V on line C over six seeds (42-47), for the arm "first forward dense, forwards
+2-6 sparse, tau 1.25" (task 1736's sol5d1) and for its stock twin of the same job, noise and prompt: task 1745's
+reading (tt-project/t1745/RULE-add-console-1213.txt, line C) unchanged, applied to the six-seed mean of ratio_own
+(the row's clip over Console's clip of the same prompt and seed, bgstab.py --pairs with Console's clip as the
+reference, task 1745's script and encode): mean at most 1.10 level, under 0.91 better, over 1.10 worse; static_frac
+under 0.7 of Console's is worse. Each of the six seeds is listed with its ratio; a seed over 1.5 of Console's is named.
+Seeds 42-44 are task 1745's figures as recorded (not read again), seeds 45-47 are new. No seed is dropped or replaced.
+
+State at that time: nothing rendered yet in this run. Rows that render (00:22 PST update: only rows still worse than
+Console on the line in question): HyperFlow 8 text and LightX2V text on yyz2-c21u08 (launch1739.sh hf lxt), Flash
+text stock + arm in one job on yyz2-d35u02 with task 1736's staged driver (03:07 PST update). LightX2V first+last is
+not rendered: its line A is better than Console's (0.13-0.18 against 0.17-0.18), settled from the record.
