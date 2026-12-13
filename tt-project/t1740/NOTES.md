@@ -310,3 +310,18 @@ branch's defaults.
   `tt-project/t1740/c31/go1740.sh` by its path and send `RATE: lx reference <HH:MM PST>`. Then the verdict per model,
   the Console table, the note to sulphur (new number only), the bisect follow-up, removal of the box folder and
   `ttp machines change close 9900` (before 08:00 PST 12-14). Sibling rows to cite: task 1757 (v1.2 against v1.3).
+
+## 06:32 PST 12-13, run 6964: the RATE wake of the 06:30 PST update
+
+- The render ended about 06:25 PST: job `lx1740` on yyz2-c31u02 exit 0 (mirror `tt-project/state/runs/6918/lx1740.remote.json`),
+  `final-latents.pt` saved 05:57 PST (forward 4 of 4), `FILES.sha256` written 06:24:54 PST. Forwards saved at 04:00,
+  04:38, about 05:15 and 05:57 PST; decode and save of the frames took about 27 minutes.
+- Note sent: `RATE: reference ended 06:25 PST ...`. Nothing else changed in this run.
+- The local driver `lxpost` (pid 1082771) saw "render done on the box" at 06:26:12 PST and runs `lx107.sh`: the fetch of
+  `frames.tar` was at 95 MB at 06:30:30 PST (about 0.4 MB/s, batches of at most 270 s, resumed by the driver). After
+  it: sha256, the one encode, B1, A, B2, then `lx107/POST.rc`.
+- Wait unchanged: `tt-project/t1740/wait1740.sh tt-project/state/runs/6951/lxpost.rc` (wakes on `POST.rc`, or 25 minutes
+  after 06:26 PST with no end marker).
+- Next wake: unchanged, see "Next wake" of run 6951 above (read `lx107/POST.txt`, `b1.txt`, `first.txt` beside
+  `dark96-twins.txt`; verdict per model; Console table; note to sulphur with the new number only; cite task 1757's rows;
+  remove the box folder and close machine change 9900 before 08:00 PST 12-14).
