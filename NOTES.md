@@ -40,7 +40,7 @@ released trace survives; a stale record releases only its own trace. Run on head
     PYTHONPATH=$PWD /home/smarton/fasth3/tt-metal/python_env/bin/python -m pytest --rootdir=. --noconftest \
       models/tt_dit/tests/unit/test_h3_audio_ccl_preparation.py -q -p no:cacheprovider
 
-## Device jobs (step 4), not started
+## Device jobs (step 4), done
 
 Stack to copy from `../t1772/tt-project/t1772/` (drive1772.py, job1772.sh, send1772.sh, read1772.py).
 Facts about it:
@@ -90,12 +90,26 @@ queue; coordinator update 10:52 PST): LightX2V before, LightX2V after (order A),
     lx-before-v, lx-after-v; rc file tt-project/state/runs/7028/t1776-chain-d30.rc
   Results: /home/smarton/fasth3/data/audio-traces/ (chain.log, chain.state, jobs/<tag>.log|.send,
   out/<label>-served/results.jsonl + clips). A chain rerun skips labels in chain.state.
-- Next (the wake): `ttp detach --check` on both rc files; read chain.log; for a failed job quote its last
-  20 log lines and first error line; `python3 tt-project/t1776/read1776.py
-  /home/smarton/fasth3/data/audio-traces/out/*-served`; file `FIRST: audio traces` (first length-change
-  row, with box and load1) and `ROWS audio traces:` ('holds' or 'does not hold', k of N per line, MB, cap);
-  copy clips to /home/smarton/fasth3/private/audio-traces/. If all four lines hold: land branch from
-  origin/ltx-rt with only fbda14f1b271 cherry-picked, ponytail lane (opus subagent) + `ttp slop --diff`,
-  `ttp push --detach`, `ttp note "landed: <sha> ..."`, note to sulphur (at most 1000 chars), `SENT audio
-  traces: <id>`, `ttp obligation receipt o818`. Else: no landing, rows and what it would take. Then remove
-  the two t1776 folders under `ttp lock` and close #9988 and #9989.
+- 12:41 PST: both chains ended, 9 jobs, all rc 0 (LightX2V main jobs on yyz2-c21u08; ErosMax main and
+  voice jobs and the LightX2V voice jobs on yyz2-d30u08; 1-minute host load 6-18).
+- 12:45 PST: rows read with read1776.py into /home/smarton/fasth3/data/audio-traces/rows.txt (L1 line 123,
+  L2 143, L3 199 and 274, L4 323). All four lines hold:
+  - L1: 23 of 23 length changes under 0.2 s after (0.044-0.058 s); before 0 of 18 (1.003-1.775 s).
+    First clip of a length in a process: 1.65-17.0 s in both trees.
+  - L2: five lengths kept: device +18.7 MB (LightX2V) and +18.4 MB (ErosMax) a DRAM bank, about 5-6 MB a
+    bank per kept length, about 150 MB a chip; host RSS +2.07 to +2.12 GB. Cap 12, LRU released on a 13th.
+  - L3: 52 of 52 clips bit-identical to 4faae95565f6 (frame 0, all frames, sound), two orders on LightX2V.
+  - L4: steady 10 s clip LightX2V 10.817, 10.838 s against 10.811, 10.818 s; ErosMax 8.802, 8.817 s
+    against 8.813, 8.818 s.
+- 12:46 PST: notes `FIRST: audio traces` and `ROWS audio traces: holds ...` filed; progress on o818.
+- 12:48 PST: 16 clips (10 s and 5 s of each arm) and rows.txt copied to
+  /home/smarton/fasth3/private/audio-traces/.
+- 12:50 PST: land branch ttp/t1776-h3-audio-decoder-keep-the-trace-of-each--land from origin/ltx-rt
+  46dfa072d6a5 with fbda14f1b271 cherry-picked = b5fe2096ada7; unit tests 56 passed, 71 subtests;
+  `ttp slop --diff`: none; ponytail lane (opus subagent): pass, two notes on the tests
+  (tt-project/state/runs/7049/ponytail.json); `ttp checks --target origin/ltx-rt`: 4 checks passed.
+- 12:52 PST: the two box folders removed under each box lock; ledger entries #9988 and #9989 closed.
+- 12:53 PST: update on order o850 (message 5426) acked: outside this task, nothing changed for it.
+- 13:00 PST: `ttp push` landed b5fe2096ada7 on ltx-rt; `landed:` note filed; note to sulphur
+  43faa053e7e851ff (950 characters); `SENT audio traces:` note filed; receipt on o818 recorded.
+- Nothing is left. No job of this task runs on any box.
