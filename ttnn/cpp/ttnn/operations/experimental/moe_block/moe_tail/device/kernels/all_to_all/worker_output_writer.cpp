@@ -2,17 +2,11 @@
 //
 // SPDX-License-Identifier: Apache-2.0
 
-// worker_output_writer: an all-to-all worker's writer - own block to the output, the rest to staging, then z-ready
-// Runs on: all-to-all worker cores (plan.workers), RISCV_0 (BRISC), NoC 0
-// Responsibilities:
-//  - reads the compute's tiles from CB_OUTPUT (L1)
-//  - writes my own block's tiles to the output and the other chips' tiles to the staging buffer (DRAM) over NoC 0;
-//    skip_padding: zeros into its share of the output's padding row tiles
-//  - per row block waits on its ZERO_GATE_SEM semaphore for every carrying port's release, then +1 on each carrying
-//    port's z-ready word of the row tile (port_staging_reader); staging reuse across blocks is ordered by that gate
-//    (the ports zero their words and release only once done reading the previous block's staging)
-// Note: NoC 0 so the staging buffer lands through the DRAM endpoint port_staging_reader reads it through (BH cross-port
-//       stale read)
+// Worker BRISC, NoC 0. Write local tiles to the output and publish each finished row to the ports.
+// With resident output, the ports read remote tiles directly from CB_OUTPUT. Otherwise the worker
+// writes them to DRAM staging. The port readers release ZERO_GATE_SEM once per resident call or
+// once per block when staging is reused. Padded rows are zeroed in the final output.
+// Staging writes and reads must use the same NoC endpoint to avoid stale reads on Blackhole.
 
 #include "ttnn/cpp/ttnn/operations/experimental/moe_block/common/kernels/moe_block_args.hpp"
 #include <cstdint>
@@ -27,6 +21,7 @@ constexpr uint32_t CB_OUTPUT = 3, CB_Z_READY = 5, ZERO_GATE_SEM = 0;
 
 void kernel_main() {
     moe_block_args::load();  // (my args: this chip's block of the DRAM table, common/args_table.hpp)
+    constexpr bool resident = get_named_compile_time_arg_val(moe_tail_named_args::kResidentOutput) != 0;
     constexpr uint32_t worker_columns = get_named_compile_time_arg_val(moe_tail_named_args::kWorkerColumns);
     constexpr auto output_args = TensorAccessorArgs<0>();
     constexpr auto staging_args = TensorAccessorArgs<output_args.next_compile_time_args_offset()>();
@@ -52,7 +47,8 @@ void kernel_main() {
     const uint32_t my_block_owner = first_column / block_tiles;  // (the TP position my columns' block goes to)
     for (uint32_t block = 0; block < row_blocks; ++block) {
         const auto output = TensorAccessor(output_args, output_address + block * output_block_stride_bytes, tile_bytes);
-        if (num_carrying_ports > 0) {  // (every carrying port's z-ready words zeroed for this block; re-armed here)
+        if ((!resident || block == 0) &&
+            num_carrying_ports > 0) {  // (every carrying port's z-ready words zeroed for this block; re-armed here)
             volatile tt_l1_ptr uint32_t* gate =
                 reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(ZERO_GATE_SEM));
             noc_semaphore_wait_min(gate, num_carrying_ports);
@@ -73,21 +69,25 @@ void kernel_main() {
                 continue;  // (nor counted in: the ports skip it too)
             }
             cb_wait_front(CB_OUTPUT, worker_columns);
-            const uint32_t tiles_l1 = get_read_ptr(CB_OUTPUT);
-            for (uint32_t column = 0; column < worker_columns; ++column) {
-                const uint64_t destination =
-                    my_block_owner == my_position
-                        ? output.get_noc_addr(
-                              (my_position * owned_row_tiles + row_tile) * block_tiles + first_column -
-                              my_block_owner * block_tiles + column)
-                        : staging.get_noc_addr(row_tile * hidden_tiles + first_column + column);
-                noc_async_write(tiles_l1 + column * tile_bytes, destination, tile_bytes);
+            if (!resident || my_block_owner == my_position) {
+                const uint32_t tiles_l1 = get_read_ptr(CB_OUTPUT);
+                for (uint32_t column = 0; column < worker_columns; ++column) {
+                    const uint64_t destination =
+                        my_block_owner == my_position
+                            ? output.get_noc_addr(
+                                  (my_position * owned_row_tiles + row_tile) * block_tiles + first_column -
+                                  my_block_owner * block_tiles + column)
+                            : staging.get_noc_addr(row_tile * hidden_tiles + first_column + column);
+                    noc_async_write(tiles_l1 + column * tile_bytes, destination, tile_bytes);
+                }
+                noc_async_write_barrier();
             }
-            noc_async_write_barrier();
+            // A resident slot is popped for CB accounting only. It cannot wrap within this call.
+            const uint32_t ready_row = resident ? block * owned_row_tiles + row_tile : row_tile;
             cb_pop_front(CB_OUTPUT, worker_columns);
             for (uint32_t i = 0; i < num_carrying_ports; ++i) {
                 const uint32_t port_xy = moe_block_args::arg(carrying_ports + i);
-                noc_semaphore_inc(get_noc_addr(port_xy & 0xFFFF, port_xy >> 16, z_ready_address + 16 * row_tile), 1);
+                noc_semaphore_inc(get_noc_addr(port_xy & 0xFFFF, port_xy >> 16, z_ready_address + 16 * ready_row), 1);
             }
         }
         if constexpr (skip_padding) {

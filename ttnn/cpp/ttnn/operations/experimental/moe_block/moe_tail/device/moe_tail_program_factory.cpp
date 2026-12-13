@@ -1145,6 +1145,17 @@ tt::tt_metal::WorkloadDescriptor moe_tail_factory_detail::all_to_all_workload(
                                                          : nullptr;
     Buffer* span_end = args.metadata.has_value() || !args.actual_end.has_value() ? nullptr : args.actual_end->buffer();
     const bool skip_padding = span_first != nullptr;
+    // Keep the complete packed output on each worker (at most 320 KiB). A port can then read it
+    // directly, even after the worker starts the next block. Padding compacts the worker's output
+    // ring, so only the dense case has the fixed row-to-slot mapping used here.
+    const bool resident = !skip_padding && plan.ring && geometry.tp_size == 4 && plan.num_links == 2 &&
+                          geometry.block_tiles == 48 && geometry.num_dram_banks == 8 && geometry.pages_per_run == 3 &&
+                          worker_columns == 8 && geometry.owned_row_tiles <= 20 / row_blocks;
+    const uint32_t ready_rows = geometry.owned_row_tiles * (resident ? row_blocks : 1);
+    // Two destinations per busy port, eight packets each. Give every packet room for its header.
+    const uint32_t runs_per_group = resident ? 4 : geometry.runs_per_group;
+    const uint32_t group_pages = runs_per_group * (geometry.pages_per_run + (resident ? 1 : 0));
+    const uint32_t staging_pages = resident ? 4 * group_pages : 2 * group_pages;
     TT_FATAL(
         !skip_padding || geometry.owned_row_tiles <= 64,
         "moe_tail (all-to-all): a padded forward's {} row tiles a chip (at most 64)",
@@ -1207,11 +1218,7 @@ tt::tt_metal::WorkloadDescriptor moe_tail_factory_detail::all_to_all_workload(
         // (the z-ready words, a row tile's 16 B apart: this call's, zeroed by each carrying port - the first CB on the
         // workers and the ports, so one address on all of them: a worker's get_write_ptr is the ports')
         program_descriptor.cbs.push_back(
-            cb(CB_Z_READY,
-               workers.merge(port_cores),
-               16 * geometry.owned_row_tiles,
-               tt::DataFormat::UInt32,
-               16 * geometry.owned_row_tiles));
+            cb(CB_Z_READY, workers.merge(port_cores), 16 * ready_rows, tt::DataFormat::UInt32, 16 * ready_rows));
         if (skip_padding) {
             // (128 B pages: the readers' metadata words, the writers' 256 B on, the workers' zero tile 512 B on -
             // padded_row_tiles.hpp). Right after the z-ready words, ahead of the workers' and the ports' own CBs: a CB
@@ -1219,6 +1226,13 @@ tt::tt_metal::WorkloadDescriptor moe_tail_factory_detail::all_to_all_workload(
             program_descriptor.cbs.push_back(
                 cb(CB_PADDING_SCRATCH, workers.merge(port_cores), 512 + kBf16TileBytes, tt::DataFormat::UInt32, 128));
         }
+        // With resident output, the ports and workers share the same CB address.
+        program_descriptor.cbs.push_back(
+            cb(CB_OUTPUT,
+               resident ? workers.merge(port_cores) : workers,
+               (resident ? ready_rows : 2) * worker_columns * kBf16TileBytes,
+               bfloat16_format,
+               kBf16TileBytes));
         // (every block worker_columns pages - the port's pages_per_run x runs_per_group: no block straddles a ring's
         // end)
         program_descriptor.cbs.push_back(
@@ -1240,20 +1254,7 @@ tt::tt_metal::WorkloadDescriptor moe_tail_factory_detail::all_to_all_workload(
                bfloat16_format,
                kBf16TileBytes));
         program_descriptor.cbs.push_back(
-            cb(CB_OUTPUT,
-               workers,
-               ring_pages(2 * worker_columns, {worker_columns}) * kBf16TileBytes,
-               bfloat16_format,
-               kBf16TileBytes));
-        program_descriptor.cbs.push_back(
-            cb(CB_PORT_STAGING,
-               port_cores,
-               ring_pages(
-                   2 * geometry.runs_per_group * geometry.pages_per_run,
-                   {geometry.runs_per_group * geometry.pages_per_run}) *
-                   kBf16TileBytes,
-               bfloat16_format,
-               kBf16TileBytes));
+            cb(CB_PORT_STAGING, port_cores, staging_pages * kBf16TileBytes, bfloat16_format, kBf16TileBytes));
         if (skip_padding) {
             program_descriptor.cbs.push_back(cb(CB_LIVE_ROW_TILES, workers, 128, tt::DataFormat::UInt32, 128));
         }
@@ -1291,15 +1292,18 @@ tt::tt_metal::WorkloadDescriptor moe_tail_factory_detail::all_to_all_workload(
         set_named_args(
             worker_writer,
             {{names::kWorkerColumns, worker_columns},
+             {names::kResidentOutput, resident},
              {names::kRowBlocks, row_blocks},
              {names::kOutputBlockStrideBytes, output_block_stride_bytes}});
         // (the port kernels' named compile-time args: port_common.hpp)
         const NamedArgs port_named_args = {
             {names::kStagingCb, CB_PORT_STAGING},
+            {names::kResidentOutput, resident},
+            {names::kWorkerColumns, worker_columns},
             {names::kPageBytes, kBf16TileBytes},
             {names::kPagesPerRun, geometry.pages_per_run},
             {names::kNumDramBanks, geometry.num_dram_banks},
-            {names::kRunsPerGroup, geometry.runs_per_group},
+            {names::kRunsPerGroup, runs_per_group},
             {names::kArrivalIncrementEvery, kArrivalIncrementEvery},
             {names::kRowBlocks, row_blocks}};
         auto port_reader = kernel(

@@ -1,8 +1,9 @@
 # SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
 # SPDX-License-Identifier: Apache-2.0
 
-"""K3.1 tail on the Blackhole xy4 carve. Run explicitly through run_subtorus_4x4_tests.sh.
+"""K3.1 or GLM-5.3 tail on the Blackhole xy4 carve. Run explicitly through run_subtorus_4x4_tests.sh.
 
+Set MOE_TAIL_MODEL=glm53 for all-to-all instead of the default K3.1 engine.
 Use seeded inputs and the production weight layout. Only the tail runs on the mesh.
 Set MOE_TAIL_GATHER=1 to serialize the gather in a temporary kernel copy and measure
 receiver completion with the device profiler. See moe_tail/README.md for commands.
@@ -25,20 +26,27 @@ from tt_py_test_utils_common.moe_block_op_checks import DeterminismMarker, MeshB
 
 GATHER = os.environ.get("MOE_TAIL_GATHER") == "1"
 RUNS = int(os.environ.get("MOE_TAIL_RUNS", "21"))
-MODEL = MODELS["kimi_k3_1"]
+MODEL_NAME = os.environ.get("MOE_TAIL_MODEL", "kimi_k3_1")
+assert MODEL_NAME in ("kimi_k3_1", "glm53")
+GLM = MODEL_NAME == "glm53"
+assert not (GLM and GATHER), "GLM-5.3 has no latent gather"
+MODEL = MODELS[MODEL_NAME]
 KERNELS = Path("ttnn/cpp/ttnn/operations/experimental/moe_block/moe_tail/device/kernels/latent_engine")
 
 
 def cases():
     shape, params, topology = MESHES["xy4"]
-    for tokens, blocks in [(2560, 1), (5120, 1), (10240, 2)]:
+    sizes = [(2560, 1), (5120, 1), (10240, 2)]
+    if GLM:
+        sizes.insert(2, (7680, 3))
+    for tokens, blocks in sizes:
         yield pytest.param(
             tokens,
             blocks,
             shape,
             params(**MODEL.mesh_params()),
             marks=pytest.mark.requires_mesh_topology(mesh_shape=shape, topology=topology),
-            id=f"kimi_k3_1-xy4-{tokens}",
+            id=f"{MODEL_NAME}-xy4-{tokens}",
         )
 
 
@@ -112,7 +120,7 @@ def tail_input(mesh, tokens, blocks, request):
     op = ttnn.experimental.moe_block
     cfg = m.MoEBlockConfig(chunk_tokens=tokens, num_links=2, persist_l1_small=True)
     cfg.sp_axis = 0
-    cfg.forward_chunks = tokens // 2560
+    cfg.forward_chunks = 1 if GLM else tokens // 2560
     cfg.words_slab_bytes = moe_block_words_slab(MODEL.cfg)
     res = m.MoEBlockResources(mesh, moe_block_dims(MODEL.cfg)[0], cfg, m.MoEDtypes())
     request.addfinalizer(res.release)
@@ -121,12 +129,26 @@ def tail_input(mesh, tokens, blocks, request):
     def rand(*s):
         return torch.randn(*s, generator=gen)
 
+    width = MODEL.cfg.EMB_SIZE if GLM else 3584
     yc = ttnn.from_torch(
-        rand(1, 1, tokens, 3584).bfloat16(),
+        rand(1, 1, tokens, width).bfloat16(),
         device=mesh,
         layout=ttnn.ROW_MAJOR_LAYOUT,
         mesh_mapper=ttnn.ShardTensorToMesh(mesh, dim=2),
     )
+    if GLM:
+        shared = ttnn.from_torch(
+            rand(1, 1, tokens, width).bfloat16(),
+            device=mesh,
+            layout=ttnn.TILE_LAYOUT,
+            mesh_mapper=ttnn.ShardTensorToMesh(mesh, dim=2),
+        )
+
+        def all_to_all(**span):
+            return op.moe_tail(yc, shared, resources=res, row_blocks=blocks, **span)
+
+        return all_to_all
+
     shared = ttnn.from_torch(
         rand(1, 1, tokens // 4, 1792).bfloat16(),
         device=mesh,
@@ -168,8 +190,8 @@ def isolate_gather(mesh, tmp_path, monkeypatch):
 @pytest.mark.parametrize(
     "tokens,blocks,mesh_device,device_params", list(cases()), indirect=["mesh_device", "device_params"]
 )
-def test_k31_tail_xy4(tokens, blocks, mesh_device, device_params, request, tmp_path, monkeypatch):
-    require_high_power("K3.1 tail")
+def test_moe_tail_xy4(tokens, blocks, mesh_device, device_params, request, tmp_path, monkeypatch):
+    require_high_power(f"{MODEL_NAME} tail")
     mesh = mesh_device
     assert tuple(mesh.shape) == (4, 4) and RUNS >= 2
     payload = device_params["fabric_router_config"].max_packet_payload_size_bytes
@@ -178,6 +200,18 @@ def test_k31_tail_xy4(tokens, blocks, mesh_device, device_params, request, tmp_p
     request.addfinalizer(barrier.close)
     step = tail_input(mesh, tokens, blocks, request)
     check = DeterminismMarker(mesh)
+    if GLM:
+        # Exercise the DRAM path with every row marked live. Compare all 16 shards with the dense trace.
+        metadata = ttnn.from_torch(
+            torch.tensor([[[[0, 0, tokens]]]], dtype=torch.int64),
+            dtype=ttnn.uint32,
+            layout=ttnn.ROW_MAJOR_LAYOUT,
+            device=mesh,
+            mesh_mapper=ttnn.ReplicateTensorToMesh(mesh),
+        )
+        reference = step(metadata=metadata)
+        check.add({"output": reference})
+        ttnn.deallocate(reference)
     if GATHER:
         isolate_gather(mesh, tmp_path, monkeypatch)
         offset = profile(mesh, barrier, step, check, gather=True)
@@ -187,8 +221,10 @@ def test_k31_tail_xy4(tokens, blocks, mesh_device, device_params, request, tmp_p
     assert len(check.ref["output"]) == 16
     digest = hashlib.sha256(b"".join(t.numpy().tobytes() for t in check.ref["output"])).hexdigest()
     check.assert_identical(f"tail-{tokens}")
-    # Three remote BF16 shards, four directed links of 25 GB/s each.
-    sol = tokens / 16 * 3584 * 2 * 3 / 100000
+    # Four directed links at 25 GB/s each. GLM sends a quarter over each of 1, 1 and 2 hops.
+    # The Kimi gather sends three full latent shards.
+    hop_elements = MODEL.cfg.EMB_SIZE if GLM else 3584 * 3
+    sol = tokens / 16 * hop_elements * 2 / 100000
     result = dict(
         tokens=tokens,
         fabric_payload_bytes=payload,

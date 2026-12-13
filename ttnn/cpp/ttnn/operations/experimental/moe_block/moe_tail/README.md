@@ -26,10 +26,18 @@ One device operation (`ttnn::prim::moe_block_tail`), two program factories; one 
 **All-to-all** (`TailAllToAllFactory`, `device/kernels/all_to_all/`):
 - worker cores (each `worker_columns` <= 8 tile columns of `H`): `worker_input_reader` reads the rows and the shared
   expert, `worker_tilize_add_compute` tilizes (`compute_kernel_lib::tilize`) and adds, `worker_output_writer` writes
-  this chip's own block straight into the output and the other chips' blocks to a DRAM staging buffer;
+  the local block to the output and leaves remote blocks in worker L1 or writes them to DRAM staging.
 - port cores (one per direction and fabric link, next to the link's Ethernet core): `port_staging_reader` reads the
-  staging buffer once the workers wrote a row tile, `port_fabric_sender` sends it over the fabric (2D multi-hop) into
+  completed row from worker L1 or DRAM. `port_fabric_sender` sends it over the fabric (2D multi-hop) into
   the destination chip's output, with an arrival count the destination waits for.
+
+For dense GLM-5.3 on a TP4 ring with two links per direction, each worker keeps eight tile
+columns across at most 20 local tile rows (320 KiB). Ports read the packed tiles directly from
+those slots. A ready word per row lets the workers advance across block boundaries without
+overwriting unread data. Each port sends eight three-tile packets per destination per row, striped
+over eight DRAM banks. Its 16 packet slots repeat the same one or two destinations on every lap.
+The sender reuses those routes and waits for all arrivals once at the end of the call.
+Metadata, larger working sets and other geometries use the DRAM path.
 
 **Latent engine** (`TailEngineFactory`, `device/kernels/latent_engine/`):
 - Pairs of workers each project one K half. The gather ports send latent rows into L1.
@@ -606,6 +614,19 @@ The benchmark uses seeded synthetic BF16 inputs, the model's packed weights and 
 It compares eager and traced results across all 16 chips and prints one `TAIL_RESULT` JSON record per size.
 Compare the SHA-256 values across builds to catch numerical changes. Each latency sample uses the slowest chip in
 one traced replay. The mesh barrier is excluded. The performance thresholds are reported separately from correctness.
+
+To measure the GLM-5.3 all-to-all on the same carve, run
+
+```bash
+MOE_TAIL_MODEL=glm53 MOE_TAIL_RUNS=301 "$tests/run_subtorus_4x4_tests.sh" --expect 4 -s "$tests/perf/benchmark_moe_tail.py"
+```
+
+The GLM cases use 2,560, 5,120, 7,680 and 10,240 tokens in 1, 1, 3 and 2 row blocks.
+Each compares the dense eager and traced results with the DRAM path using all-live metadata.
+For T tokens, a chip owns B = (T / 16) × 6,144 × 2 bytes. One quarter stays local and the
+other three travel 1, 1 and 2 hops. With balanced routes and four outgoing 25 GB/s links,
+the ideal fabric time is B / 100,000 µs when B is expressed in bytes. This excludes protocol
+overhead. DRAM traffic drops from 4.5 B to 3 B by avoiding the write and read of the remote ¾ B.
 
 For a receiver-side measurement with the local rows and weights already in L1, run this in a new process.
 

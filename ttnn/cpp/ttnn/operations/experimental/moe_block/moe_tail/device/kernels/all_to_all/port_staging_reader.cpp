@@ -2,19 +2,11 @@
 //
 // SPDX-License-Identifier: Apache-2.0
 
-// port_staging_reader: an all-to-all port's reader - its runs of every destination from staging into the staging CB
-// Runs on: all-to-all port cores (plan.port_union; idle on a chip where the core is no port), RISCV_1 (NCRISC), NoC 0
-// Responsibilities:
-//  - each row block: zeroes the block's z-ready words (CB_Z_READY, L1, a row tile's 16 B apart - the first CB on the
-//    workers and the ports, so one address on all of them), then releases every worker (+1 on its ZERO_GATE_SEM)
-//    before any of them counts a row tile in; the staging buffer is reused, so this happens only once the previous
-//    block's reads are done
-//  - waits for a row tile's z-ready word to reach the worker count (every worker wrote it), then reads the row tile's
-//    runs from the staging buffer (DRAM) over NoC 0
-//  - pushes whole groups (pages_per_run x runs_per_group pages, a partial last group padded) into the staging CB for
-//    port_fabric_sender, so a group's pages stay contiguous block after block
-// Note: NoC 0 because worker_output_writer writes the staging buffer on NoC 0: reading a DRAM page through the other
-//       NoC endpoint can return stale data after the write's ack (BH DRAM cross-port stale read)
+// Port NCRISC, NoC 0. Clear the per-row ready words, release the workers and wait for each row.
+// Resident rows have distinct worker L1 slots and ready words for all blocks. With DRAM staging,
+// finish reading the previous block before releasing workers to reuse the buffer. Use the same
+// NoC endpoint as the worker writer to avoid stale reads on Blackhole.
+// Push whole groups to the sender, rounding up a partial group at each block boundary.
 
 #include "ttnn/cpp/ttnn/operations/experimental/moe_block/common/kernels/moe_block_args.hpp"
 #include "ttnn/cpp/ttnn/operations/experimental/moe_block/moe_tail/device/kernels/all_to_all/port_common.hpp"
@@ -22,6 +14,8 @@
 
 void kernel_main() {
     moe_block_args::load();  // (my args: this chip's block of the DRAM table, common/args_table.hpp)
+    constexpr uint32_t CB_OUTPUT = 3;
+    constexpr uint32_t worker_columns = get_named_compile_time_arg_val(moe_tail_named_args::kWorkerColumns);
     constexpr auto staging_args = TensorAccessorArgs<0>();
     constexpr uint32_t row_blocks = get_named_compile_time_arg_val(moe_tail_named_args::kRowBlocks);
     size_t arg_index = 0;
@@ -43,12 +37,15 @@ void kernel_main() {
     }
     constexpr uint32_t words_per_row_tile = 16 / sizeof(uint32_t);  // (a row tile's z-ready word: 16 B apart)
     for (uint32_t block = 0; block < row_blocks; ++block) {
-        for (uint32_t row_tile = 0; row_tile < owned_row_tiles; ++row_tile) {
-            z_ready[words_per_row_tile * row_tile] = 0;
-        }
-        for (uint32_t worker = 0; worker < num_workers; ++worker) {
-            const uint32_t worker_xy = moe_block_args::arg(workers + worker);
-            noc_semaphore_inc(get_noc_addr(worker_xy & 0xFFFF, worker_xy >> 16, get_semaphore(ZERO_GATE_SEM)), 1);
+        if (!resident || block == 0) {
+            const uint32_t ready_rows = resident ? row_blocks * owned_row_tiles : owned_row_tiles;
+            for (uint32_t row_tile = 0; row_tile < ready_rows; ++row_tile) {
+                z_ready[words_per_row_tile * row_tile] = 0;
+            }
+            for (uint32_t worker = 0; worker < num_workers; ++worker) {
+                const uint32_t worker_xy = moe_block_args::arg(workers + worker);
+                noc_semaphore_inc(get_noc_addr(worker_xy & 0xFFFF, worker_xy >> 16, get_semaphore(ZERO_GATE_SEM)), 1);
+            }
         }
         uint64_t live_mask = 0;
         if constexpr (skip_padding) {
@@ -60,27 +57,35 @@ void kernel_main() {
             if (!row_tile_is_live<skip_padding>(live_mask, row_tile)) {
                 continue;  // (its workers neither wrote nor counted it)
             }
+            const uint32_t ready_row = resident ? block * owned_row_tiles + row_tile : row_tile;
             noc_semaphore_wait_min(
-                z_ready + words_per_row_tile * row_tile, num_workers);  // (every worker wrote this row tile)
+                z_ready + words_per_row_tile * ready_row, num_workers);  // (every worker wrote this row tile)
             for (uint32_t destination_index = 0; destination_index < num_destinations; ++destination_index) {
                 const uint32_t entry = moe_block_args::arg(destinations + destination_index), position = entry & 0xFF,
                                part = (entry >> 8) & 3;
                 const uint32_t row_tile_first_page = row_tile * hidden_tiles + position * block_tiles;
                 for_each_run(block_tiles, link, num_links, part, [&](uint32_t run_first_page, uint32_t pages) {
                     if (runs_in_group == 0) {
-                        cb_reserve_back(staging_cb, pages_per_run * runs_per_group);
+                        cb_reserve_back(staging_cb, group_pages);
                         group_l1 = get_write_ptr(staging_cb);
                     }
-                    for (uint32_t i = 0; i < pages;
-                         ++i) {  // (staging's pages run_first_page, + banks, ..: one bank, consecutive)
-                        noc_async_read(
-                            staging.get_noc_addr(row_tile_first_page + run_first_page + i * num_dram_banks),
-                            group_l1 + (runs_in_group * pages_per_run + i) * page_bytes,
-                            page_bytes);
+                    const uint32_t payload = group_l1 + (runs_in_group * packet_pages + header_pages) * page_bytes;
+                    for (uint32_t i = 0; i < pages; ++i) {
+                        const uint32_t offset = run_first_page + i * num_dram_banks;
+                        uint64_t source;
+                        if constexpr (resident) {
+                            const uint32_t column = position * block_tiles + offset;
+                            const uint32_t xy = moe_block_args::arg(workers + column / worker_columns);
+                            const uint32_t tile = ready_row * worker_columns + column % worker_columns;
+                            source = get_noc_addr(xy & 0xFFFF, xy >> 16, get_write_ptr(CB_OUTPUT) + tile * page_bytes);
+                        } else {
+                            source = staging.get_noc_addr(row_tile_first_page + offset);
+                        }
+                        noc_async_read(source, payload + i * page_bytes, page_bytes);
                     }
                     if (++runs_in_group == runs_per_group) {
                         noc_async_read_barrier();
-                        cb_push_back(staging_cb, pages_per_run * runs_per_group);
+                        cb_push_back(staging_cb, group_pages);
                         runs_in_group = 0;
                     }
                 });
@@ -88,7 +93,7 @@ void kernel_main() {
         }
         if (runs_in_group) {  // (a whole group: the sender pops a whole group too)
             noc_async_read_barrier();
-            cb_push_back(staging_cb, pages_per_run * runs_per_group);
+            cb_push_back(staging_cb, group_pages);
         }
         noc_async_atomic_barrier();
     }

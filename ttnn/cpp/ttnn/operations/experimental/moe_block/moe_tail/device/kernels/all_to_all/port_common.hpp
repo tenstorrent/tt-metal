@@ -20,6 +20,11 @@ constexpr uint32_t pages_per_run = get_named_compile_time_arg_val(moe_tail_named
 constexpr uint32_t num_dram_banks = get_named_compile_time_arg_val(moe_tail_named_args::kNumDramBanks);
 // the staging CB moves whole groups of runs_per_group runs (the reader's read barrier, the sender's flush)
 constexpr uint32_t runs_per_group = get_named_compile_time_arg_val(moe_tail_named_args::kRunsPerGroup);
+// With worker-resident output, leave the page before each payload free for the fabric header.
+constexpr bool resident = get_named_compile_time_arg_val(moe_tail_named_args::kResidentOutput) != 0;
+constexpr uint32_t header_pages = resident ? 1 : 0;
+constexpr uint32_t packet_pages = pages_per_run + header_pages;
+constexpr uint32_t group_pages = packet_pages * runs_per_group;
 // a fused arrival increment every arrival_increment_every runs of a destination (and on its last)
 constexpr uint32_t arrival_increment_every =
     get_named_compile_time_arg_val(moe_tail_named_args::kArrivalIncrementEvery);
