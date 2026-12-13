@@ -1,3 +1,31 @@
+# t1725 state (run 6814, 23:08 PST 12-12) — read this first
+
+Urgent update 22:48 PST: the owed jobs go to yyz2-d35u02 (lane folder /mnt/raid/smarton/fasth3-d35u02 = T, no broker, each job
+under `ttp lock yyz2-d35u02`, body at most 570 s). The blx04 chains pair1722, chain1725, split1725 are stopped; nothing of this task
+is queued on blx04. blx04's turn stays the fallback (relaunch those chains: they adopt recorded job state).
+
+Have (blx04 pair1, base 2e1ce1686eb7 job 687 against head 8a4036214369 job 708, build a29b7b89691c, no keep_audio_encoder, cross-job):
+| clip | s base | s head | ref_encode:audio base | head | ref rows sha | picture | sound | load1 base/head |
+| wa65-s42 | 41.377 | 47.717 | 4.271 | 6.106 | equal | equal | equal | 15/28 |
+| a5-s42 | 16.054 | 15.184 | 2.696 | 1.958 | equal | equal | equal | 14/28 |
+| a8-s42 | 15.936 | 15.236 | 2.681 | 1.927 | equal | equal | equal | 13/33 |
+Encoder load base 2.0 s, head 1.8 s -> forward about 0.68 s unsharded, about 0.11-0.12 s time-sharded. Base twin anc-s42 13.2 s.
+Missing: head's anchor twin and repeat clip, a direct encoder split, the device case run, the served-order pair.
+
+Box facts: tip tree `$T/tree-a03c58046a92`, build `$T/build-7521c0d87053`, venv, caches `$T/cache/{jit,dit}`; no `transformer_ref`
+on the box (box1725.sh ref fetches it from public HF, sha256 against blx04's list). FastH3 #1736 was holding the lock at 23:00 PST.
+Tooling to copy from: tt-project/t1731/{gate1731.sh,job1731.sh,stage1731.sh,box1731.sh}, tt-project/t1736/{send1736.sh,run1736.sh}.
+Driver: /home/smarton/fasth3/data/t1722/job/drive1717.py (+ T1725_KEEP=1 -> pipeline.keep_audio_encoder = True after create).
+Inputs: /home/smarton/fasth3/data/t1663/stage/in/t1663/{first.jpg,last.jpg,prompt.txt},
+/home/smarton/fasth3/private/audio-ref/t1707/in/{ref-a5.wav,ref-a8.wav}, /home/smarton/fasth3/data/t1722/in/ref-a65.wav.
+
+Plan on the box (one detached chain, tt-project/t1725/chain35.sh): ref fetch+sha -> stage head tree (--link-dest tip tree) and inputs
+-> leaf build sends (T1707_BUILD=1) until ref2va leaves exist -> pair job: base arm (tip tree) then head arm, each
+`wa65-s42,a5-s42,a8-s42,a5-s42,anc-s42` with keep on; first clip base wa65-s42 must equal blx04's base wa65-s42 by bytes, else stop
+-> device case on head -> served-order pair (`wanc-s42,a8-s42,anc-s42`) -> ROWS notes + o671 progress + done marker.
+Code still to do: rebase 8d33cd20d602 + 8a4036214369 onto tip a03c58046a92; follow-up (A): `warmup` raises ValueError naming a rung
+in `rungs` with no `rung_requests` entry (pipeline_minimax_h3.py about 3540), one CPU test. Cut 5 (follow-up B): followups entry only.
+
 # t1725 (fix of review 1724 on t1722): state at 19:38 PST 12-12, run 6771
 
 Code head 8a4036214369 (helper `_audio_encoder_t_shard`, behaviour test, device case as the pipeline builds it). No push in
