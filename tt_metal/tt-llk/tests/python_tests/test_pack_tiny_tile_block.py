@@ -14,9 +14,11 @@ packs the same block with one _llk_pack_ call per tile, the baseline the
 block-contiguous MOP replaces.
 """
 
+import pytest
 from conftest import skip_for_wormhole
+from helpers.constraints import get_valid_dest_accumulation_modes
 from helpers.format_config import DataFormat
-from helpers.llk_params import DestAccumulation, PackBlockMethod
+from helpers.llk_params import PackBlockMethod
 from helpers.pack_tiny_tile import TILE_DIMS, run_pack_tiny_tile
 from helpers.param_config import input_output_formats, parametrize
 from helpers.utils import passed_test, result_tensor
@@ -29,23 +31,30 @@ def _tile_dims_for_format(formats):
     return TILE_DIMS
 
 
-def _pack_block_methods(formats, num_tiles):
-    """_llk_pack_block_contiguous_ packs a multi-tile Bfp8_b block wrong (its MOP sets Last only
-    on the final tile), so Bfp8_b runs it on single-tile blocks and the per-tile baseline elsewhere.
-    """
-    if formats.output_format == DataFormat.Bfp8_b and num_tiles > 1:
-        return [PackBlockMethod.PerTile]
-    return [PackBlockMethod.BlockContiguous, PackBlockMethod.PerTile]
+# TODO: drop the xfail and the perf narrowing once tt-metal #69565 is fixed.
+BFP8_BLOCK_MOP_REASON = (
+    "_llk_pack_block_contiguous_ packs a multi-tile Bfp8_b block wrong on Blackhole "
+    "(its MOP sets Last only on the final tile); tracked in tt-metal #69565"
+)
+
+
+def block_mop_packs_wrong(formats, num_tiles, pack_block_method):
+    """True for the variants that hit the Bfp8_b block-MOP bug (BFP8_BLOCK_MOP_REASON)."""
+    return (
+        pack_block_method == PackBlockMethod.BlockContiguous
+        and formats.output_format == DataFormat.Bfp8_b
+        and num_tiles > 1
+    )
 
 
 PACK_TINY_TILE_BLOCK_SWEEP = dict(
     formats=input_output_formats(
         [DataFormat.Float16_b, DataFormat.Bfp8_b, DataFormat.Float32], same=True
     ),
-    dest_acc=[DestAccumulation.No, DestAccumulation.Yes],
+    dest_acc=get_valid_dest_accumulation_modes,
     tile_dims=_tile_dims_for_format,
     num_tiles=[1, 2, 4, 8],
-    pack_block_method=_pack_block_methods,
+    pack_block_method=[PackBlockMethod.BlockContiguous, PackBlockMethod.PerTile],
 )
 
 
@@ -57,12 +66,18 @@ def test_pack_tiny_tile_block(
     tile_dims,
     num_tiles,
     pack_block_method,
+    request,
     *,
     is_perf=False,
     perf_report=None,
     run_types=None,
     loop_factor=1,
 ):
+    if not is_perf and block_mop_packs_wrong(formats, num_tiles, pack_block_method):
+        request.node.add_marker(
+            pytest.mark.xfail(reason=BFP8_BLOCK_MOP_REASON, strict=True)
+        )
+
     outcome, golden_tensor = run_pack_tiny_tile(
         tile_dims,
         num_tiles,
