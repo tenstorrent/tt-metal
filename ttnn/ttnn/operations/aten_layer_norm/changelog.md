@@ -620,3 +620,19 @@
   affine form, both dtypes, stats on / off, 2 tile-rows per group, the widest bf16 / f32 rows the grid takes at g = 108
   / 106; forced groups of 64 and 37 above the former 32 cap, odd, several tile-rows per group);
   `test_aten_layer_norm_perf.py::test_perf_wide` (device-time harness for the wide shapes).
+
+## Perf 2 — the exact width split only for few tile-rows (2026-12-13, encoders3)
+- What changed: `planner_split_group` splits a tile-row over g cores only while tile-rows x
+  `kExactSplitRowsPerWidth` (4) < width tiles (the old gates stay: 2 x tile-rows <= grid cores, width >= 16 tiles).
+  From there on the whole-row regime runs. Rows too wide for one core (the wide groups) are unchanged.
+- Why: the split costs ~2 us per tile-row (its combine and its many-variant program on rows x g cores), so with many
+  tile-rows it is the slower: bfloat16 + weight / bias, us per call (N copies in one trace, the replay's wall / N),
+  at 55 tile-rows 95 / 100 / 123 / 138 for widths 768 / 1280 / 2048 / 3072 against 19 / 29 / 42 / 60 in the whole-row
+  regime at 56 tile-rows; Whisper's encoder (1, 1500, 1280) 83.5 split in 2, BERT (8, 128, 768) 62 split in 3. In a
+  model the split's kernels are fast (28.5 us at Whisper's shape) but its program is slow to dispatch: Whisper's
+  encoder trace spent 4.15 ms between programs with it. With the limit (same benches): (1, 1500, 1280) 28.0 us,
+  (8, 128, 768) 17.1, (1, 512, 768) 14.1 (from 83.5 / 62.4 / 33.6); at exactly tile-rows = width tiles / 4 the split
+  was still the slower ((1, 320, 1280) 25.8 us against 19.1 for 12 tile-rows whole; (1, 512, 2048) 39.3 against 32.1
+  for 24 whole), hence the strict limit.
+- Tests: `tests/ttnn/unit_tests/operations/aten_layer_norm/pre_migration/test_planner_regimes.py` (golden cases by
+  regime: split, whole rows formerly split, whole rows, wide; float64 reference, DEFAULT_TOLERANCES, padding zeros).

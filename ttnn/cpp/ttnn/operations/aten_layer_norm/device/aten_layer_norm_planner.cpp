@@ -158,7 +158,8 @@ uint32_t planner_isqrt(uint32_t value) {
 uint32_t planner_split_group(uint32_t tile_rows, uint32_t width_tiles, uint32_t grid_cores) {
     const uint32_t limit = std::max<uint32_t>(
         1, std::min({width_tiles, kExactSplitMaxGroup, grid_cores / std::max<uint32_t>(1, tile_rows)}));
-    if (uint64_t{tile_rows} * kExactSplitGridShare > grid_cores || width_tiles < kExactSplitMinWidthTiles) {
+    if (uint64_t{tile_rows} * kExactSplitGridShare > grid_cores || width_tiles < kExactSplitMinWidthTiles ||
+        uint64_t{tile_rows} * kExactSplitRowsPerWidth >= width_tiles) {
         return 1;
     }
     return std::max<uint32_t>(1, std::min(planner_isqrt(width_tiles), limit));
