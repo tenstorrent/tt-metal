@@ -17,3 +17,13 @@
 ## Next step
 1. inputs to /home/smarton/fasth3/data/ref-cells-erosmax/in/; 2. drive1786.py, job1786.sh, send1786.sh here;
 3. note FIRST; 4. send cell 1 (pictures), then cell 2 (video); 5. read, ROWS and PATHS notes, pairs, table.
+
+## State at 13:37 PST (run 7057, after the 4th compaction)
+- Inputs made in /home/smarton/fasth3/data/ref-cells-erosmax/in/: sheet.png, first.png, last.png (copies of
+  /home/smarton/fasth3/data/t1543/lxr-rfl/anchor-*.png), prompt-pictures-ref.txt (lxr-rfl/prompt.txt), vref/001..073.jpg
+  (560x320 crop of task 1762's own clip t1762fl-served-st3s-n243-f6-t-s42.mp4, a ginger cat on a doorstep; 73 frames =
+  3.04 s = 17*4+5 -> 22 latent frames = 22176 rows).
+- Box yyz2-d30u08: READY, no HOLD; builds a29b7b89691c; the tip's Python tree (b5fe2096ada7) is NOT on the box:
+  send1786.sh stages it (link-dest tree-3dba04a274bc). No ffmpeg on the box: reads on raw frames there, pairs here.
+- Next: prompt files (pictures-fl, video-ref, video-fl), drive1786.py, job1786.sh, send1786.sh, read1786.py; note FIRST;
+  send cell pictures, then cell video; read; ROWS; PATHS.
