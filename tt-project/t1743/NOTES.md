@@ -39,3 +39,30 @@ Verdicts reached (to write in /home/smarton/fasth3/data/t1743/DESIGN-1743.md):
 
 Next step: two small reads (unit loop CS:2082-2160; LLK reduce body), then write DESIGN-1743.md, ttp note, result.json
 (cells softmax-design, tile-row-design, code-task-list; no_push).
+
+## State at 01:02 PST 12-13 (after compaction 6)
+
+Done since 00:42 PST:
+- Why clip bytes move with the Q chunk (task 1510's open question), from the code at origin/ltx-rt f262f850d736,
+  not proven by a run: the x V multiply runs two ways by a row's place in its Q chunk. Row group 0 (tile rows 0-1
+  of each chunk) goes through the split-drain: 4 partial matmuls of 4 K tiles each, summed by the packer's L1
+  accumulation (compute_streaming.hpp 1276-1348, `matmul_inner = actual_sbw`, `llk_pack_reconfig_l1_acc(1)`).
+  Row groups 1..3 sum the whole 16-tile K chunk in DST (1473, 1517-1526). fp32 dest accumulation is off, so the two
+  orders round differently. Nothing else ties a row's bytes to its chunk (subblock shapes, fidelity, formats, K order).
+- Tile-row design that follows: keep the chunk grid, deal row groups (2 tile rows), a chunk at a core's edge is
+  shared by two cores as a head part (rows 0..k-1, keeps the split-drain) and a tail part (rows k..7, first row
+  group through the full-K-chunk sum after a plain drain). Every row keeps its path, so bytes can stay equal.
+- Seconds: 73,728 rows: 2,016 row groups a chip on 110 cores = 18.33, busiest 19 = 38 tile rows against 40:
+  68 ms a forward gross, about 52-62 net of one more part unit (0.3-0.4 s a clip). Single tile rows: 37 against 40,
+  102 ms gross (0.62 s), needs odd splits (1-row subblocks, one more byte question). 77,824: 0 by row groups.
+  79,872 (first+last as served): 0 (already 39.7 of 40). Sol: 0.
+- Extra cores (FLOOR_RUNG_SDPA_EXTRA_CORES, on ltx-rt for the 15 s rung) do not even the 10 s text deal:
+  504 units need 126 cores for 4 each; 112 gives 56 x 5 + 56 x 4.
+- Update 00:50 PST (order 5171, text cut off after item 2): acked; plan unchanged (item 1: the 79,872 landing
+  stands = context; item 2 is the voice task's).
+
+Verdicts: softmax cut: no go, row closes (no exact route with a gain left). Tile-row split: design exists; a proposal
+to the user, not queued (0.3-0.4 s on text only, days of kernel work, 0 at 79,872 and on Sol); my pick: not now.
+
+Next step: write /home/smarton/fasth3/data/t1743/DESIGN-1743.md, ttp note, tp-commit --check, result.json
+(cells softmax-design, tile-row-design, code-task-list; no_push).
