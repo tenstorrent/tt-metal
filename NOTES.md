@@ -1,6 +1,49 @@
 # Task 1709 notes
 
-## STATE after run 6773 (19:26-19:53 PST 12-12): read this first
+## STATE 20:20 PST 12-12 (run 6773, later part): read this first
+
+Done: `ttp checks --target origin/ltx-rt` passed on 731af3ffe2de (4 checks; log in run folder 6773). 19:58 PST
+update acked (b59f548ea540 is the serving project's and stays; our device proof is the first device evidence for
+`keep_audio_encoder`; rows go to sulphur as each is in; jobs 611/621 already sent, note 05623da49122b3dc).
+
+Running, detached from run 6773 (`Q=/home/smarton/fasth3/data/t1709`, run folder
+`/home/smarton/fasth3/tt-metal/tt-project/state/runs/6773`):
+- `lane1709a` = `$Q/job/lane1709.sh A` on yyz2-d30u08 (lock `yyz2-d30u08`, lane folder
+  `/mnt/raid/smarton/fasth3-d30u08/t1709`: tree-731af3ffe2de hard-linked from t1700's tree + 8 changed files,
+  manifest hash 141ccda5ec367e92 on both sides; `job1709.sh`; the lane's build a29b7b89691c with its warm kernel
+  cache: host code equals the head's, only the dispatch kernel source differs). Plan a5-s42,a5-s42,a8-s42,anc-s42,
+  label cutA, up to 5 jobs of 570 s. Ends with `$Q/lane/JUDGE-A.txt` (judge1709n.py against job 621's cut arm;
+  last line `VERDICT cutA: ...`), rows in `$Q/lane/out/cutA/results.jsonl`, log `$Q/lane/chain.log`, and a
+  `ttp note "ROWS t1709 ..."`. Ledger entry #9769 covers the lane files.
+- `chain1709n` = `$Q/job/chain1709n.sh` on blx04's broker: chain1709m.sh (memory row parts a and b,
+  `$Q/out/mem/<part>/mem-<part>.jsonl`, summary `$Q/mem-1709-731.md`, state `chain-m2.*`), then chain1709t.sh (the
+  two device switch tests, `$Q/out/sw-731af3ffe2de`, summary `$Q/switch-1709.md`, state `chain-s2.*`). Tree
+  `$Q/stage/tree-731af3ffe2de` over build a29b7b89691c. mem1709.py now reads `_audio_encoder_kept`.
+  blx04 reason: the memory row's and the switch tests' inputs are on blx04 only.
+
+Decided: no phase T on the lane and no copy of build 7521c0d87053 to the box (2816 runtime files, 708 MB differ
+by bytes from the lane's a29 copy: over the 200 MB copy limit). The tip job runs on blx04 after the landing with
+`$Q/job/runtip1709.sh <budget> <landed sha> /home/smarton/fasth3/data/builds/7521c0d87053` (that build is done:
+`.fh-build-ok`), through the broker, blx04 reason: the tip's build with the changed dispatch kernel is on blx04 only.
+
+Next, in order:
+1. Both chains ended (`lane1709a.rc`, `chain1709n.rc` in the run folder): read JUDGE-A.txt, mem-1709-731.md,
+   switch-1709.md. Lines: new soundtrack a8 encoder load 0.0 s; bytes equal with job 621's cut arm (if not: is
+   it the box or the head? twin = a base-tree clip, t1707's rows of tree d9649bb06011 on the box against job 611);
+   a8 minus anc against the 0.5 s line reported as it is (job 621: 0.713 s, 0.213 s over = the encoder's forward,
+   cut 4); memory: largest free block a bank against the headroom figure of tt-project/t1689/NOTES.md line 86;
+   both switch tests pass. A failed device open, hang or unreadable chip on the lane: stop, `ttp note --to Quad`,
+   no reset, go to blx04.
+2. Rows to sulphur: `ttp note --to sulphur '<rows; box and 1-minute host load> [Authored by AI]'` with the line:
+   a host that sets keep_audio_encoder True gets the same table rows as on the tip, plus the release of the
+   denoise traces before a late load of the encoder; beside a kept VAE its own setting is no longer needed (None
+   resolves to True), False turns it off.
+3. Review of 731af3ffe2de passed and step 1 passed: `git checkout ttp/t1709-...-land`, `ttp push --detach`,
+   `ttp note "landed: <link> ..."`, tip job on blx04 (rows to `/home/smarton/fasth3/data/tipjobs/<sha>.md`), then
+   the serve line (`.bak-1212d` first), the note to sulphur (reply to aee3a631c6fac52f), the ROWS note,
+   `fasth3-gap-row ref2va-setup 2.3 <sha> 1709`, receipts o671 and o674.
+
+## STATE after run 6773 (19:26-19:53 PST 12-12)
 
 New head: **731af3ffe2de** (land branch `ttp/t1709-...-land`, one commit over origin/ltx-rt b59f548ea540).
 Why a new head: b59f548ea540 (not ours, 19:22 PST) landed `keep_audio_encoder` on cut 1's lines. The coordinator's
