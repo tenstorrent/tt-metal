@@ -62,8 +62,26 @@ WelfordReducePlan WelfordReduceDeviceOperation::WelfordReduceProgramFactory::sel
     plan.use_sfpu_leaf_combine = plan.reduce_hw && (arch == tt::ARCH::BLACKHOLE || arch == tt::ARCH::WORMHOLE_B0) &&
                                  plan.fp32_dest_acc_en && plan.W >= plan.tile_width;
 
+    plan.wide_leaf = operation_attributes.stage == WelfordStage::WideLeaf;
+    if (plan.wide_leaf) {
+        // Re-describe the row as one leaf: every kernel then sees a row of `leaf_tiles` tiles, and the leaves of all
+        // rows are consecutive runs of the input tile sequence, so work unit u reads tiles [u * K, (u + 1) * K).
+        TT_FATAL(plan.reduce_w, "Wide leaves are produced for W reductions only");
+        plan.leaf_tiles = operation_attributes.leaf_tiles;
+        TT_FATAL(
+            plan.leaf_tiles > 0 && plan.Wt % plan.leaf_tiles == 0 && plan.W == plan.W_padded,
+            "Leaf size {} tiles must divide the {} tiles of a row exactly",
+            plan.leaf_tiles,
+            plan.Wt);
+        plan.num_leaves = plan.Wt / plan.leaf_tiles;
+        plan.Wt = plan.leaf_tiles;
+        plan.W = plan.W_padded = plan.leaf_tiles * plan.tile_width;
+        plan.HtWt = plan.Ht * plan.Wt;
+    }
+
     plan.num_work_units =
-        plan.reduce_w ? plan.NC * plan.Ht : (plan.reduce_hw ? plan.NC / plan.reduce_batch_size : plan.NC * plan.Wt);
+        plan.reduce_w ? plan.NC * plan.Ht * (plan.wide_leaf ? plan.num_leaves : 1)
+                      : (plan.reduce_hw ? plan.NC / plan.reduce_batch_size : plan.NC * plan.Wt);
     TT_FATAL(plan.num_work_units > 0, "Reduction must contain at least one work unit");
     if (operation_attributes.sub_core_grids.has_value()) {
         std::tie(
@@ -110,7 +128,14 @@ WelfordReducePlan WelfordReduceDeviceOperation::WelfordReduceProgramFactory::sel
     // Live allocator occupancy intentionally participates in planning. use_l1_replay is included in the operation
     // hash, so the streaming and replay programmes remain distinct cache entries as the available L1 span changes.
     const auto usable_l1 = ttnn::operations::core::usable_program_l1_capacity(tensor_arg.device());
-    plan.use_l1_replay = replay_tiles >= replay_min_tiles && footprint < usable_l1;
+    // A leaf is always replayed from L1: its tiles are few (<= leaf_tiles), and the compute kernel's leaf epilogue
+    // assumes DEST tiles 1..3 were never used to retain input.
+    if (plan.wide_leaf) {
+        TT_FATAL(footprint < usable_l1, "A {}-tile leaf does not fit in L1", plan.leaf_tiles);
+        plan.use_l1_replay = true;
+    } else {
+        plan.use_l1_replay = replay_tiles >= replay_min_tiles && footprint < usable_l1;
+    }
     return plan;
 }
 
@@ -260,7 +285,9 @@ WelfordReduceDeviceOperation::WelfordReduceProgramFactory::create_program_artifa
         .data_format_metadata = input_cb_data_format,
     });
 
-    constexpr uint32_t output_tiles_per_cb = 2;
+    // A wide leaf publishes its (mean_hi, variance, mean_lo) tile triple at once.
+    const std::uint32_t out_tiles_per_unit = plan.wide_leaf ? 3 : 1;
+    const uint32_t output_tiles_per_cb = 2 * out_tiles_per_unit;
     spec.dataflow_buffers.push_back(DataflowBufferSpec{
         .unique_id = OUT_DFB,
         .entry_size = dst_single_tile_size,
@@ -305,7 +332,8 @@ WelfordReduceDeviceOperation::WelfordReduceProgramFactory::create_program_artifa
     std::map<std::string, std::string> reduce_defines =
         reduce_op_utils::get_defines(operation_attributes.math_op, operation_attributes.reduce_dim);
     reduce_defines["ENABLE_FP32_DEST_ACC"] = fp32_dest_acc_en ? "1" : "0";
-    reduce_defines["DST_SYNC_FULL"] = compact_hw_single_buffer || dst_full_sync_en ? "1" : "0";
+    // A wide leaf keeps five FP32 tiles in DEST at its end, which needs the whole DEST, not half of it.
+    reduce_defines["DST_SYNC_FULL"] = compact_hw_single_buffer || dst_full_sync_en || plan.wide_leaf ? "1" : "0";
     reduce_defines["WELFORD_TWO_PASS"] = "1";
     reduce_defines["WELFORD_TWO_PASS_STREAMING_CB_TILES"] = std::to_string(two_pass_streaming_cb_tiles);
     if (two_pass_l1_replay) {
@@ -313,6 +341,9 @@ WelfordReduceDeviceOperation::WelfordReduceProgramFactory::create_program_artifa
     }
     if (use_sfpu_leaf_combine) {
         reduce_defines["WELFORD_SFPU_LEAF_COMBINE"] = "1";
+    }
+    if (plan.wide_leaf) {
+        reduce_defines["WELFORD_WIDE_LEAF"] = "1";
     }
 
     const std::uint32_t two_pass_reduce_size = reduce_w ? W : H;
@@ -500,7 +531,7 @@ WelfordReduceDeviceOperation::WelfordReduceProgramFactory::create_program_artifa
     // legacy did.)
     auto compute_hw = ttnn::to_compute_hardware_config(operation_attributes.compute_kernel_config);
     compute_hw.sfpu_precision_mode = Precision::Precise;  // legacy math_approx_mode = false
-    compute_hw.double_buffer_dest = !compact_hw_single_buffer;
+    compute_hw.double_buffer_dest = !(compact_hw_single_buffer || plan.wide_leaf);
     // For Float32 input with fp32_dest_acc_en, force unpack-to-dest so that
     // the unpacker writes full fp32 to DEST instead of routing through SrcA, which would
     // downcast to TF32, losing precision and even leading to large-mean fp32 variance
@@ -632,7 +663,7 @@ WelfordReduceDeviceOperation::WelfordReduceProgramFactory::create_program_artifa
                 TT_THROW("Core not in specified core ranges");
             }
             uint32_t num_input_tiles_per_core = num_work_units_per_core * Wt;
-            uint32_t num_output_tiles_per_core = num_work_units_per_core;
+            uint32_t num_output_tiles_per_core = num_work_units_per_core * out_tiles_per_unit;
             AddRuntimeArgsForNode(
                 reader_run_args.runtime_arg_values,
                 core,

@@ -8,6 +8,9 @@
 #include "api/compute/welford.h"
 #include "api/compute/transpose.h"
 #include "api/compute/transpose_dest.h"
+#include "api/compute/pack.h"
+#include "api/compute/eltwise_binary_sfpu.h"
+#include "api/compute/eltwise_unary/relu.h"
 #include "api/compute/eltwise_unary/sqrt.h"
 #include "api/compute/compute_kernel_hw_startup.h"
 
@@ -34,10 +37,10 @@ void kernel_main() {
     constexpr auto tile_width = get_arg(args::tile_width);
     // Packed fp32 post-multiplier applied to the reduced output via mul_unary_tile (SFPU).
     // For var this is scalar^2, for std it is |scalar| (see welford_reduce_program_factory).
-    const auto post_mul_scaler_bits = get_arg(args::post_mul_scaler_bits);
-    const bool apply_post_mul = post_mul_scaler_bits != k_identity_scaler_bits;
+    [[maybe_unused]] const auto post_mul_scaler_bits = get_arg(args::post_mul_scaler_bits);
+    [[maybe_unused]] const bool apply_post_mul = post_mul_scaler_bits != k_identity_scaler_bits;
     // Whether to compute standard deviation (sqrt of variance) instead of variance.
-    constexpr bool is_std = get_arg(args::is_std) != 0;
+    [[maybe_unused]] constexpr bool is_std = get_arg(args::is_std) != 0;
 
     constexpr uint32_t onetile = 1;
 
@@ -55,6 +58,11 @@ void kernel_main() {
     constexpr uint32_t var_dst = 2;
     constexpr uint32_t retained_input_dst = 3;
     constexpr uint32_t num_front_retained_limit = 2;
+#ifdef WELFORD_WIDE_LEAF
+    // Leaf epilogue layout (needs the full FP32 DEST, see the program factory): the leaf's mean and variance in tiles
+    // 1 and 2, then the residual-sum state of the first pass in tiles 3 and 4.
+    constexpr uint32_t sum_state_dst = 3;
+#endif
 
     // The number of valid columns in the last tile in width dimension.
     // Because the statistics LLK is given transposed data, skip some rows when
@@ -93,6 +101,18 @@ void kernel_main() {
             }
         }
         two_pass_stats_finish_shifted_mean(two_pass_mean_reciprocal);
+#ifdef WELFORD_WIDE_LEAF
+        // The mean is now rounded to FP32: mean_1 = fl(anchor + sum(x - anchor) / n), an absolute error of up to half
+        // an ulp of the mean, which is large next to the spread when the mean dominates. One more shifted-sum pass
+        // about mean_1 measures what is left, s = sum(x - mean_1), exactly enough that s / n keeps full relative
+        // precision. Spill (mean_1, s), then fold s into the mean and clear the sums for the squared-residual pass.
+        for (uint32_t wt = 0; wt < Wt; ++wt) {
+            transpose_tile(dfb::in, wt, input_dst);
+            two_pass_stats_update_shifted_rows<TwoPassAccumulation::ShiftedSum>(input_dst, 0, tile_width);
+        }
+        two_pass_stats_save_state(sum_state_dst);
+        two_pass_stats_finish_shifted_mean(two_pass_mean_reciprocal);
+#endif
 
 #ifdef WELFORD_TWO_PASS_L1_REPLAY
         for (uint32_t wt = 0; wt < Wt; ++wt) {
@@ -120,6 +140,44 @@ void kernel_main() {
             two_pass_stats_update_rows(input_dst, 0, last_tile_rows);
         }
 #endif
+#ifdef WELFORD_WIDE_LEAF
+        // Wide-tensor leaf (see WelfordStage::WideLeaf): publish the leaf's statistics, FP32, as three tiles for the
+        // merge program:
+        //   mean_hi = mean_2, the mean rounded to FP32 after the correction pass above,
+        //   var     = the leaf's population variance about the true mean,
+        //   mean_lo = mean - mean_hi, so that mean_hi + mean_lo carries the mean to about twice FP32 precision.
+        // The program factory always replays leaves from L1, so no input is retained in DEST tiles 1..4; the tiles
+        // that finalisation writes row 0 of, and the transposes then read, hold nothing else, and the unwritten
+        // rows come out as zeros.
+        two_pass_stats_finalize_to_row<true, true /* store_mean */>(mean_dst, two_pass_variance_reciprocal);
+        welford_restore_state(sum_state_dst);
+        // Row 0 of tile 3 becomes mean_1, row 0 of tile 4 becomes s / n.
+        two_pass_stats_finalize_to_row<false, true /* store_mean */>(sum_state_dst, two_pass_mean_reciprocal);
+        transpose_dest_init<DST_ACCUM_MODE>();
+        transpose_dest<DST_ACCUM_MODE>(mean_dst);
+        transpose_dest<DST_ACCUM_MODE>(var_dst);
+        transpose_dest<DST_ACCUM_MODE>(sum_state_dst);
+        transpose_dest<DST_ACCUM_MODE>(sum_state_dst + 1);
+        // mean_lo = (mean_1 - mean_2) + s / n, into tile 3. The variance was taken about mean_2; about the true mean it
+        // is smaller by mean_lo^2 (never negative in exact arithmetic).
+        sub_binary_tile_init();
+        sub_binary_tile(sum_state_dst, mean_dst, sum_state_dst);
+        add_binary_tile_init();
+        add_binary_tile(sum_state_dst, sum_state_dst + 1, sum_state_dst);
+        mul_binary_tile_init();
+        mul_binary_tile(sum_state_dst, sum_state_dst, sum_state_dst + 1);
+        sub_binary_tile_init();
+        sub_binary_tile(var_dst, sum_state_dst + 1, var_dst);
+        relu_tile_init();
+        relu_tile(var_dst);
+        tile_regs_commit();
+
+        dfb_out.reserve_back(3 * onetile);
+        tile_regs_wait();
+        pack_block(mean_dst, dfb::out, 3);  // mean_hi, var, mean_lo: DEST tiles 1, 2, 3
+        tile_regs_release();
+        dfb_out.push_back(3 * onetile);
+#else
         two_pass_stats_finalize_to_row<true, false /* store_mean */>(mean_dst, two_pass_variance_reciprocal);
         // Orient variance in DEST, avoiding a pack/reload round trip through L1.
         // MOVD2B honours DST row-valid bits, so the transpose materialises zeros
@@ -145,6 +203,7 @@ void kernel_main() {
         pack_tile(var_dst, dfb::out);
         tile_regs_release();
         dfb_out.push_back(onetile);
+#endif  // WELFORD_WIDE_LEAF
 
     }  // NCHt loop
 }

@@ -221,8 +221,10 @@ def test_var_fp32_large_reduction_translation_stability(device, shape, dim):
 
 def test_std_var_fp32_w_l1_replay_respects_occupied_l1(device, enabled_program_cache):
     torch.manual_seed(20260731)
-    # This FP32 row requires 512 KiB of replay storage.
-    torch_input = (torch.randn((1, 1, 32, 4096), dtype=torch.float32) + 1e4).contiguous()
+    # This FP32 row requires 512 KiB of replay storage. Rows above the wide-tensor limit (64 rows of tiles) keep the
+    # whole-row-per-core program that replays from L1; fewer rows are split across cores and replay only short leaves.
+    num_rows = 65
+    torch_input = (torch.randn((num_rows, 1, 32, 4096), dtype=torch.float32) + 1e4).contiguous()
     warm_input = ttnn.from_torch(
         torch_input,
         dtype=ttnn.float32,
@@ -241,8 +243,10 @@ def test_std_var_fp32_w_l1_replay_respects_occupied_l1(device, enabled_program_c
     # Leave half a replay row free in each bank: enough for streaming and the
     # interleaved input, but too little for full-row replay on either architecture.
     memory_view = ttnn.get_memory_view(device, ttnn.BufferType.L1)
-    replay_bytes = torch_input.numel() * torch_input.element_size()
-    remaining_bytes_per_bank = replay_bytes // 2
+    replay_bytes = torch_input[0].numel() * torch_input.element_size()
+    fp32_tile_bytes = 32 * 32 * 4
+    input_tiles_per_bank = -(-(torch_input.numel() // (32 * 32)) // memory_view.num_banks)
+    remaining_bytes_per_bank = replay_bytes // 2 + input_tiles_per_bank * fp32_tile_bytes
     bf16_tile_bytes = 32 * 32 * 2
     free_bytes_per_bank = memory_view.largest_contiguous_bytes_free_per_bank
     if free_bytes_per_bank <= replay_bytes:

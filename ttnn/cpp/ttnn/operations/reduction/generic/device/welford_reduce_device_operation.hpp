@@ -47,6 +47,34 @@ struct WelfordReducePlan {
     bool is_std = false;
     bool use_sfpu_leaf_combine = false;
     bool use_l1_replay = false;
+    // WideLeaf only. plan.W / plan.Wt / plan.W_padded then describe one leaf (the row length the kernels see), so that
+    // work unit u covers input tiles [u * leaf_tiles, (u + 1) * leaf_tiles).
+    bool wide_leaf = false;
+    std::uint32_t leaf_tiles = 0;
+    std::uint32_t num_leaves = 0;
+};
+
+// The WideMerge half of the split-W path. It reads the leaf statistics tiles written by WideLeaf and merges them.
+struct WelfordWideMergePlan {
+    std::uint32_t Ht = 0;
+    std::uint32_t NC = 0;
+    std::uint32_t num_leaves = 0;
+    std::uint32_t leaf_tiles = 0;
+    std::uint32_t tile_width = 0;
+    std::uint32_t W_total = 0;
+    std::uint32_t num_work_units = 0;
+    std::uint32_t num_cores = 0;
+    std::uint32_t work_group_1 = 0;
+    std::uint32_t work_group_2 = 0;
+    std::uint32_t reader_batch = 0;
+    std::uint32_t post_mul_scaler_bits = 0;
+    std::uint32_t variance_scale_bits = 0;
+    tt::DataFormat output_format = tt::DataFormat::Float16_b;
+    tt::tt_metal::CoreRangeSet all_cores;
+    tt::tt_metal::CoreRangeSet core_group_1;
+    tt::tt_metal::CoreRangeSet core_group_2;
+    bool fp32_dest_acc_en = false;
+    bool is_std = false;
 };
 
 struct WelfordReduceDeviceOperation {
@@ -72,7 +100,24 @@ struct WelfordReduceDeviceOperation {
             const std::optional<ttnn::MeshCoordinate>& mesh_dispatch_coordinate = std::nullopt);
     };
 
-    using program_factory_t = std::variant<WelfordReduceProgramFactory>;
+    struct WelfordWideMergeProgramFactory {
+        static WelfordWideMergePlan select_plan(
+            const operation_attributes_t& operation_attributes, const tensor_args_t& tensor_args);
+
+        static ttnn::device_operation::ProgramArtifacts create_program_artifacts(
+            const operation_attributes_t& operation_attributes,
+            const tensor_args_t& tensor_args,
+            tensor_return_value_t& tensor_return_value);
+
+        // Cache-hit hook: re-applies the scalar that compute_program_hash excludes.
+        static tt::tt_metal::ProgramRunArgs override_runtime_arguments(
+            const operation_attributes_t& operation_attributes,
+            const tensor_args_t& tensor_args,
+            tensor_return_value_t& tensor_return_value,
+            const std::optional<ttnn::MeshCoordinate>& mesh_dispatch_coordinate = std::nullopt);
+    };
+
+    using program_factory_t = std::variant<WelfordReduceProgramFactory, WelfordWideMergeProgramFactory>;
 
     static program_factory_t select_program_factory(
         const operation_attributes_t& operation_attributes, const tensor_args_t& tensor_args);
@@ -89,6 +134,15 @@ struct WelfordReduceDeviceOperation {
     static tensor_return_value_t create_output_tensors(
         const operation_attributes_t& operation_attributes, const tensor_args_t& tensor_args);
 };
+
+// Tiles per leaf for the split-W (wide tensor) path, or 0 when the input should take the single program path.
+// The choice depends only on the input shape, tile geometry and layout, never on the core grid, so the result of a
+// reduction does not depend on how many cores run it.
+std::uint32_t select_wide_leaf_tiles(
+    const Tensor& input_tensor,
+    tt::tt_metal::ReduceOpDim reduce_dim,
+    std::uint32_t reduce_batch_size,
+    const ttnn::DeviceComputeKernelConfig& compute_kernel_config);
 
 ttnn::Tensor welford_reduce(
     const Tensor& input_tensor,
