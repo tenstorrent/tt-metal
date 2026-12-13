@@ -347,3 +347,9 @@ Exact next step: when the rc file is there, `python_env/bin/python -I tt-project
 range), CPU-rescore lines within 0.002 of the bar (`vb/t3cpu.list`, tags `t1762-t1762dg-served-<tok>-d3`), send
 `ROWS flash T3:` and `ROWS flash arm to serving:` (neither), update message.txt/summary.txt (placeholder VBT2),
 metrics.json, followups.json, then `result1762.py <run dir> done`.
+
+### Run 7030, state at 11:24 PST (after the 4th compaction)
+- Done: message.txt rewritten (placeholder VBT3LINE on T3's VBench line), summary.txt rewritten (same placeholder), followups.json (2 entries), result1762.py refuses `done` while a placeholder is left.
+- Verdict by RULE.txt block 6: neither (T2 VBench outside on 3 of 8 CPU lines; T3 over 1.2 x stock on 3 of 9 clips). It does not depend on T3's VBench rows.
+- Out: device scoring job vb1762t3 (rc file tt-project/state/runs/7030/vb1762t3.rc; 18 of 27 logs at 11:22 PST).
+- Next: when the rc file is there, rerun rows1762g.py > private/flash-still/rows/dg/rows.txt, fill VBT3LINE in message.txt and summary.txt, send `ROWS flash T3:` then `ROWS flash arm to serving:` (first word neither; no note to sulphur), metrics.json T3 keys, rows/dg/section.md into TABLE.md, receipts o749 and o825, tp-commit, result1762.py <run dir> done.
