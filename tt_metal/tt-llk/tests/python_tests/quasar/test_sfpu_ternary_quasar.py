@@ -78,29 +78,25 @@ def _assert_unprocessed_faces_cleared(
         ), "Faces outside vector_mode are not cleared"
 
 
-def _with_fpu_routes_for_16bit_input(variants, *, include_32bit_dest_fpu_route):
+def _with_fpu_routes_for_16bit_input(variants):
     """Add the FPU A2D datacopy routes beside each 16-bit Unpack-to-Dest variant.
 
     The shared resolver prefers direct Unpack-to-Dest and keeps one route per SFPU state,
     so a 16-bit input never stages through SrcA. Production `where` on a bf16 operand
     (copy_tile) takes the FPU route, as the Wormhole/Blackhole test does:
     * 16-bit Dest: SrcA -> MOVA2D.
-    * 32-bit Dest (fp32 dest acc), when `include_32bit_dest_fpu_route`: SrcA -> ELWADD,
-      which needs the binary unpack configure and the dummy SrcB dvalid.
+    * 32-bit Dest (fp32 dest acc): SrcA -> ELWADD, which needs the binary unpack configure
+      and the dummy SrcB dvalid.
     Float32 inputs keep only Unpack-to-Dest, the route production uses for them.
     """
-    wide_dest = (
-        [(DestAccumulation.Yes, DataFormat.Float32)]
-        if include_32bit_dest_fpu_route
-        else []
-    )
     swept = []
     for variant in variants:
         swept.append(variant)
         if variant.unpack_to_dest and not variant.unpack_dst.is_32_bit():
             for dest_acc, dest_format in [
-                (variant.dest_acc, variant.unpack_dst)
-            ] + wide_dest:
+                (variant.dest_acc, variant.unpack_dst),
+                (DestAccumulation.Yes, DataFormat.Float32),
+            ]:
                 fpu_variant = _resolve_quasar_fpu_sfpu_variant(
                     variant.formats, dest_acc, dest_format
                 )
@@ -109,13 +105,8 @@ def _with_fpu_routes_for_16bit_input(variants, *, include_32bit_dest_fpu_route):
     return swept
 
 
-def get_valid_formats_dest_acc(*, include_32bit_dest_fpu_route=False):
-    """Float16_b/Float32 `where` variants, with the FPU routes for the Float16_b input.
-
-    The 32-bit Dest FPU route (Float16_b SrcA at dest_acc=Yes) is opt-in: its
-    multi-tile ids stall on the Quasar perf model, tracked in
-    https://github.com/tenstorrent/tt-metal/issues/69561.
-    """
+def get_valid_formats_dest_acc():
+    """Float16_b/Float32 `where` variants, with the FPU routes for the Float16_b input."""
     formats = input_output_formats(
         [
             DataFormat.Float16_b,
@@ -123,8 +114,7 @@ def get_valid_formats_dest_acc(*, include_32bit_dest_fpu_route=False):
         ]
     )
     return _with_fpu_routes_for_16bit_input(
-        generate_quasar_sfpu_format_variants(MathOperation.SfpuWhere, formats),
-        include_32bit_dest_fpu_route=include_32bit_dest_fpu_route,
+        generate_quasar_sfpu_format_variants(MathOperation.SfpuWhere, formats)
     )
 
 
@@ -424,7 +414,7 @@ def test_sfpu_ternary_out_tile_quasar(
 
 @pytest.mark.quasar
 @parametrize(
-    format_variant=get_valid_formats_dest_acc(include_32bit_dest_fpu_route=True),
+    format_variant=get_valid_formats_dest_acc(),
     vector_mode=[VectorMode.None_, VectorMode.R, VectorMode.C, VectorMode.RC],
 )
 def test_sfpu_where_mcw_quasar(format_variant, vector_mode, out_tile=0):
