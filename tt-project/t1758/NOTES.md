@@ -38,3 +38,14 @@ Measure only, no_push. Order: message 5239 (obligation o724, due 10:30 PST 12-13
 - If a job stops on time (rc 7) the chain sends it again (up to 4 sends); the table says the run was split.
 - If the chain died: relaunch `ttp detach t1758-chain --idle-ok "waits on the yyz2-c21u08 lock" -- tt-project/t1758/chain1758.sh <rc file>`
   (it adopts `*.done`; a send whose log exists is not repeated, the next number is used).
+
+## State 08:01 PST 12-13 (run 6978, after compaction 6)
+- Staging (detached t1758-stage): models tree, drivers and the four clips are on the box (in/a..d.mp4, sizes equal).
+  `ttp copy` caps rsync at 2 MB/s, so site (236 MB), vbcache (825 MB) and the build archive (150 MB) take about 10 min more.
+- To shorten it: the weight files are seeded on the box from the shared scoring cache
+  (/mnt/raid/smarton/fasth3-score/vbench_cache, read only) into t1758/vbcache at task 1711's paths; the rsync then
+  only compares them, and box1758.sh asm checks each by sha256 against stage/weights.sha256.
+- table1758.py and ours.json written (the table from out/*.json; exit 3 while values are missing).
+- Next: wait for `assembly rc 0` in t1758-stage.log; the chain (detached t1758-chain) then sends device job A, B and
+  the four CPU clips; at CHAIN_END run `python3 tt-project/t1758/table1758.py --write`, post `ROWS scorer-wide:`,
+  `ttp obligation receipt o724`, write result.json.

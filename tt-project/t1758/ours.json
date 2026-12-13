@@ -1,0 +1,26 @@
+{
+ "a": {
+  "subject_consistency": 0.8515447170650663,
+  "background_consistency": 0.9204299598932266,
+  "imaging_quality": 0.6986163055357129,
+  "motion_smoothness": 0.9858005908556509,
+  "dynamic_degree": 1.0
+ },
+ "d": {
+  "subject_consistency": 0.896536215524043,
+  "background_consistency": 0.917575506631993,
+  "imaging_quality": 0.6526733035805785,
+  "motion_smoothness": 0.9850772504955361,
+  "dynamic_degree": 1.0
+ },
+ "b": {
+  "subject_consistency": 0.9792263268931838,
+  "background_consistency": 0.9818544168610218,
+  "imaging_quality": 0.7862454509342649
+ },
+ "c": {
+  "subject_consistency": 0.9738505886605948,
+  "background_consistency": 0.9848817879996024,
+  "imaging_quality": 0.7826353385517136
+ }
+}
