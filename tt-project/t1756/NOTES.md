@@ -79,3 +79,40 @@ serving project; table, pairs and my recommendation.
   Ledger: 9915 (box folder), 9918 (yyz2-c31u02 folder). Table script: table1756.py <data dir> man woman --json out.
   Next: when `POST END man` is in $TTP_RUN_DIR/t1756post-man.log: table1756.py $D man, the ROWS note; then the clips
   (fetch1756.sh man clips, detached), VBench list (logs $D/vbench/<pic>-<file>-<name>.log), pairs, the woman's rows.
+- 04:24 PST (correction: the line above headed 04:17 PST was written at about 04:14 PST). Both device jobs are done:
+  man-1 rc 0 after 414 s (lock held 694 s: the sound arrays came back inside it, device idle about 4-5 min; fixed
+  for the woman's job by --exclude wav/), woman-1 rc 0 after 398 s (lock 462 s). Each process: pytest rc 0, 14 rows,
+  9 clips. Post step of the man's picture (t1756post-man) had its sound arrays at 04:21 PST and waits for the box read.
+  Started 04:23 PST, detached: t1756after = after1756.sh (man's table to $D/table-man.md, the table of both to
+  $D/table-rows.md, clips of both pictures, VBench lists through fasth3-score, $D/table-all.md and $D/verdict.json,
+  last line `AFTER END` in $D/after.log). Probe: probe1756.sh <man|all> <run dir>.
+  LOAD COST (order 5224; read from these jobs and the box, no extra job):
+  * disk: the file 40.2 GB (40222934056 bytes) + its weight-cache leaf 39543 MiB = 41.5 GB (v1t's leaf: the same
+    39543 MiB). A box that serves both needs 81.7 GB more than today (file + leaf).
+  * host memory: the worker with the card file loaded (woman-card process, pid 2074462, 141 s old at 04:18:00 PST)
+    VmHWM 5.91 GB, VmRSS 5.5 GB, plus 33 GiB of huge pages (HugetlbPages 34603008 kB); the same class as a v1t
+    worker (one transformer on the device at a time, never both). Page cache: a warm load reads the 41.5 GB leaf
+    from page cache; the box has 593.6 GB RAM, about 472 GB cached, so both leaves stayed warm.
+  * switch: these jobs RELOAD, they do not swap: a fresh process per file. man-card: create_s 14.57 s (the card's
+    transformer leaf 4.69 s with the leaf in page cache, text encoder 7.47 s, VAE decoder 1.28 s, audio decoder 0.5 s),
+    then warm rungs 26.0 s. A swap inside a live worker was not run (no job for it in this task's plan).
+  SERVING KEY (read only, /home/smarton/sulphur/ltx-server): no key picks a weight file per job kind for ErosMax.
+  config.build_worker_env (ltx_server/config.py:2383-2420) sets H3_TRANSFORMER_FILE = h3_eros_v1_file(root, mode) =
+  <root>/models/v1/<h3.EROS_V1_FILES[mode]> (h3.py:161-173); reference jobs go to the twin mode h3-10eros-max-r2v
+  (H3_TASK=ref2va); both twins map to v1t.safetensors. The place for the card file: the h3-10eros-max-r2v entry of
+  EROS_V1_FILES. Today the move between the twins is hotswap.h3_task_swap (hotswap.py:781, transformer stays on the
+  device); with another file it becomes h3_dit_swap (hotswap.py:1236) or a worker respawn (worker.py:6814, 7403).
+  Precedent: old 10Eros had a per-task file (EROS_R2V_FILES, H3_EROS_R2V, h3.py:126-128, 1109-1117).
+  CARD (https://huggingface.co/TenStrip/10Eros-Max, as read in tt-project/t1749/RESULTS.md): no sentence names a
+  file for reference jobs with sound; only the file list and the commit message "Add ErosMax v1 Ref2VA Orthfix BF16
+  checkpoint (#102)". Card settings: "Samples LCM/simple, 8-12 steps with 10% VSA sparsity or 13% SLA sparsity on all
+  blocks with start at 0.2", "Using an upscale pass ... is still optimal", "First pass MP resolution around 0.4-0.6",
+  "No cache or spectrum if doing reference", "The 8 step turbo covers 6-12 steps". Not stated: CFG, sigmas, reference
+  length, transcript, voice tag, what orthfix means. We run 6 forwards as served, one pass at 1344x768 (reason: as
+  served; the card's 8-12 steps and upscale pass are open arms, not run here). No official repo or paper is cited.
+  NEXT (a wake): 1. `tail -n 5 $D/after.log`; read $D/table-man.md (fix table1756.py if it tripped), check r0 of each
+  clip and $D/read/sheets-man, write `ttp note "ROWS voice card file wide: ..."` (told for 05:15 PST). 2. When
+  `AFTER END`: $D/table-all.md and verdict.json; pairs (ffmpeg hstack through fasth3-cpu on blx04, pattern
+  tt-project/t1712/measureA1712.sh, v1t left, card right, labelled, 1280 px, with sound) under
+  /home/smarton/fasth3/private/voice-ref/cardfile/ with the per-seed table; verdict per combination; if every line
+  holds, the note to sulphur in the same turn (under 1000 characters, [Authored by AI]) with the load cost above.
