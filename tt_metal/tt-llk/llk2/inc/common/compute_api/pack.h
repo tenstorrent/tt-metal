@@ -44,9 +44,19 @@ inline auto pack(const Tensor<SS, RS>& src, const Tensor<SD, RD>& dst, const boo
     }
     else
     {
-        llk_lib::pack<Thread::Pack, r.plan>(counts, src.address, dst.address, l1_acc);
+        llk_lib::pack<Thread::Pack, r.plan, M.kept>(counts, src.address, dst.address, l1_acc);
     }
     return as_owned<Thread::Pack, Exu::Packer>(dst);
+}
+
+// Compile-time configured state (spec A1, scope form): configure a pack of SS into SD now, without waiting for
+// Dest or L1 space; later packs of that plan run with .kept = true.
+template <pack_modifiers M, const auto& SS, const auto& SD>
+inline __attribute__((always_inline)) void prepare_pack()
+{
+    static_assert(!M.untilize, "prepare_pack: not for untilize");
+    constexpr const Resolved& r = resolved<pack_op, SS, SD, M>;
+    llk_lib::pack_prepare<Thread::Pack, r.plan>();
 }
 
 } // namespace llk

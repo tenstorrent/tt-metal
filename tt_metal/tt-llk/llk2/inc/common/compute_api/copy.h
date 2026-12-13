@@ -48,9 +48,19 @@ inline auto copy(const Tensor<SS, RS>& src, const Tensor<SD, RD>& acc)
     llk_lib::acquire<Thread::Unpack, Exu::Unpacker, SS>();
     llk_lib::acquire<Thread::Math, Exu::Fpu, SD>();
     const auto counts = work_counts<r.work>(src, acc);
-    llk_lib::unpack<Thread::Unpack, r.plan>(counts, src.address);
-    llk_lib::copy<Thread::Math, r.plan>(counts, acc.address);
+    llk_lib::unpack<Thread::Unpack, r.plan, M.kept>(counts, src.address);
+    llk_lib::copy<Thread::Math, r.plan, M.kept>(counts, acc.address);
     return as_owned<Thread::Math, Exu::Fpu>(acc);
+}
+
+// Compile-time configured state (spec A1, scope form): configure a copy of SS into SD now, on the unpack and math
+// threads, without waiting for any data; later copies of that plan run with .kept = true.
+template <copy_modifiers M, const auto& SS, const auto& SD>
+inline __attribute__((always_inline)) void prepare_copy()
+{
+    constexpr const Resolved& r = resolved<copy_op, SS, SD, M>;
+    llk_lib::unpack_prepare<Thread::Unpack, r.plan>();
+    llk_lib::copy_prepare<Thread::Math, r.plan>();
 }
 
 } // namespace llk

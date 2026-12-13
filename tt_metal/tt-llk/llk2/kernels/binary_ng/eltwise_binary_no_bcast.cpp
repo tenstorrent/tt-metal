@@ -16,6 +16,7 @@ void kernel_main()
     using namespace llk2_binary_ng;
 
     const std::uint32_t num_tiles = get_arg_val<std::uint32_t>(0);
+    prepare_fpu(); // every thread configures its ops up front (spec A1 scope form); the tiles keep it
 
     CircularBuffer cb_a(tt::CBIndex::c_0);
     CircularBuffer cb_b(tt::CBIndex::c_1);
@@ -25,7 +26,7 @@ void kernel_main()
     {
         auto xa = llk::wait_front<a_spec>(cb_a);
         auto xb = llk::wait_front<b_spec>(cb_b);
-        fpu_tile(xa, xb, cb_out);
+        fpu_tile<true>(xa, xb, cb_out);
         llk::release(xa);
         llk::release(xb);
     }

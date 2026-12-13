@@ -53,6 +53,15 @@ inline constexpr llk::eltwise_binary_modifiers accumulate = llk::eltwise_binary_
 inline constexpr llk::reduce_modifiers row_sum_mods       = llk::reduce_modifiers {llk::ReduceKind::Sum};
 inline constexpr llk::copy_modifiers transpose_mods       = llk::copy_modifiers {true, llk::Broadcast::None, true};
 
+// Compile-time configured state (spec A1, scope form): the same modifiers with .kept set when Kept (the caller
+// configured the op's plan with llk::prepare_* and nothing reconfigured that thread since).
+template <bool Kept, class M>
+constexpr M kept_if(M m)
+{
+    m.kept = Kept;
+    return m;
+}
+
 // peek_front<S>(buf) when `when`, else only the tensor (no wait): a resident operand only some forms read.
 template <const auto& S, class Buf>
 inline llk::Tensor<llk::spec_object<llk::with_owner(S, llk::Thread::Unpack, llk::Exu::Unpacker)>> peek_front_if(Buf& buf, const bool when)
@@ -64,15 +73,15 @@ inline llk::Tensor<llk::spec_object<llk::with_owner(S, llk::Thread::Unpack, llk:
     return llk::Tensor<llk::spec_object<llk::with_owner(S, llk::Thread::Unpack, llk::Exu::Unpacker)>>(llk::read_address(buf));
 }
 
-template <const auto& In, class Ring, const auto& Acc, class InBuf, class AccBuf>
+template <const auto& In, class Ring, const auto& Acc, bool Kept = false, class InBuf, class AccBuf>
 inline void square_sum_streamed(InBuf& in, AccBuf& acc_buf, const std::uint32_t n_blocks)
 {
     auto acc = llk::reserve_back<Acc>(acc_buf);
     for (std::uint32_t b = 0; b < n_blocks; ++b)
     {
         auto x  = llk::wait_front<In>(in);
-        auto sq = llk::mul<plain>(x, x, llk::reserve_back<Ring>());
-        llk::pack<sum_into_one_tile>(sq, acc, b != 0);
+        auto sq = llk::mul<kept_if<Kept>(plain)>(x, x, llk::reserve_back<Ring>());
+        llk::pack<kept_if<Kept>(sum_into_one_tile)>(sq, acc, b != 0);
         llk::release(sq);
         llk::release(x);
     }
@@ -115,22 +124,22 @@ inline auto inv_rms(const D& d, const std::uint32_t eps_bits)
     return llk::vec_rsqrt(llk::vec_add_scalar(d, eps_bits));
 }
 
-template <class Ring, const auto& Out, class X, class Inv, class OutBuf>
+template <class Ring, const auto& Out, bool MathKept = false, bool PackKept = false, class X, class Inv, class OutBuf>
 inline void scale_rows(const X& x, const Inv& inv, OutBuf& out_buf)
 {
-    auto y = llk::mul<bcast_col>(x, inv, llk::reserve_back<Ring>());
+    auto y = llk::mul<kept_if<MathKept>(bcast_col)>(x, inv, llk::reserve_back<Ring>());
     auto o = llk::reserve_back<Out>(out_buf);
-    llk::pack(y, o);
+    llk::pack<kept_if<PackKept>(llk::pack_modifiers {})>(y, o);
     llk::release(o);
     llk::release(y);
 }
 
-template <class Ring, const auto& Out, class X, class Gamma, class OutBuf>
+template <class Ring, const auto& Out, bool MathKept = false, bool PackKept = false, class X, class Gamma, class OutBuf>
 inline void apply_gamma(const X& x, const Gamma& gamma, OutBuf& out_buf)
 {
-    auto y = llk::mul<bcast_row>(x, gamma, llk::reserve_back<Ring>());
+    auto y = llk::mul<kept_if<MathKept>(bcast_row)>(x, gamma, llk::reserve_back<Ring>());
     auto o = llk::reserve_back<Out>(out_buf);
-    llk::pack(y, o);
+    llk::pack<kept_if<PackKept>(llk::pack_modifiers {})>(y, o);
     llk::release(o);
     llk::release(y);
 }

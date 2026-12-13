@@ -210,6 +210,11 @@ inline __attribute__((always_inline)) void reduce_execute(const std::uint32_t ro
     }
 }
 
+// Configured state (llk_lib/configured.h): one tag per plan. A max with a 32-bit Dest sets SrcA's format in
+// execute (and leaves it): it always configures. A run-time row length sets the MOP's count in every execute.
+template <reduce_params P>
+inline char reduce_configured_tag = 0;
+
 // The entry: the Plan's walk into the Dest tensor at `row`.
 template <Thread On, Plan Pl, class Counts>
 inline __attribute__((always_inline)) void reduce(const Counts& counts, const std::uint32_t row)
@@ -220,7 +225,17 @@ inline __attribute__((always_inline)) void reduce(const Counts& counts, const st
     {
         static_assert(Pl.walk.held == (P.max ? Where::SrcB : Where::SrcA), "reduce: the scaler is held (SrcB for a max, SrcA for a sum)");
         static_assert(Pl.in0.num_faces == 4 && Pl.in0.face_r_dim == 16, "reduce: 32x32 tiles");
-        reduce_configure<P>();
+        if constexpr (P.max && P.dest_fp32)
+        {
+            reduce_configure<P>();
+        }
+        else
+        {
+            configured::configure_or_keep(
+                &reduce_configured_tag<P>,
+                [&]() __attribute__((always_inline)) { reduce_configure<P>(); },
+                [&]() __attribute__((always_inline)) { math_configured_counters_reset(); });
+        }
         reduce_execute<P>(row, walk_count<Pl.walk.runs_of, Pl.walk.runs>(counts), walk_count<Pl.walk.tiles_of, Pl.walk.tiles_per_run>(counts));
     }
 }

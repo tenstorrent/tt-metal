@@ -70,11 +70,20 @@ inline __attribute__((always_inline)) auto vec_binary(const Tensor<A, RA>& a, co
         llk_lib::acquire<Call.mods.thread, Exu::Sfpu, B>();
     }
     const auto counts = work_counts<r.work>(a, b);
-    llk_lib::vec_binary<Call.mods.thread, r.plan>(counts, a.address, b.address);
+    llk_lib::vec_binary<Call.mods.thread, r.plan, Call.mods.kept>(counts, a.address, b.address);
     return as_owned<Call.mods.thread, Exu::Sfpu>(a);
 }
 
 } // namespace detail
+
+// Compile-time configured state (spec A1, scope form): configure the SFPU for Op (BinaryOp::Add, ...) of A and B now;
+// later calls of that plan run with .kept = true.
+template <BinaryOp Op, vec_binary_modifiers M, const auto& A, const auto& B>
+inline __attribute__((always_inline)) void prepare_vec_binary()
+{
+    constexpr const Resolved& r = resolved<vec_binary_op, A, B, vec_binary_call {Op, M}>;
+    llk_lib::vec_binary_prepare<M.thread, r.plan>();
+}
 
 // a + b.
 template <vec_binary_modifiers M = vec_binary_modifiers {}, const auto& A, class RA, const auto& B, class RB>

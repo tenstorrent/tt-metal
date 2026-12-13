@@ -74,8 +74,20 @@ inline auto vec_typecast(const Tensor<D, RD>& acc)
     {
         llk_lib::acquire<M.thread, Exu::Sfpu, D>();
         const auto counts = work_counts<r.work>(acc, acc);
-        llk_lib::vec<M.thread, r.plan>(counts, acc.address);
+        llk_lib::vec<M.thread, r.plan, M.kept>(counts, acc.address);
         return as_format<M.to>(as_owned<M.thread, Exu::Sfpu>(acc));
+    }
+}
+
+// Compile-time configured state (spec A1, scope form): configure the SFPU for a typecast of D now; later typecasts
+// of that plan run with .kept = true (no other SFPU op or FPU configure on the thread in between).
+template <typecast_modifiers M, const auto& D>
+inline __attribute__((always_inline)) void prepare_vec_typecast()
+{
+    constexpr const Resolved& r = resolved<vec_typecast_op, D, D, M>;
+    if constexpr (r.plan.math.vec != VecFunction::None)
+    {
+        llk_lib::vec_prepare<M.thread, r.plan>();
     }
 }
 

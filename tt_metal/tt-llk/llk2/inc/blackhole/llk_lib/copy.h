@@ -104,11 +104,11 @@ inline __attribute__((always_inline)) void program_mop()
 
 } // namespace copy_detail
 
-template <copy_params P>
+template <copy_params P, bool Common = true>
 inline void copy_configure()
 {
     static_assert(P.bcast == Broadcast::None || !P.straight, "copy: a broadcast comes from SrcB, never straight to Dest");
-    math_configure_common<P.dest_fp32>();
+    math_configure_common_or_stall<Common, P.dest_fp32>();
 
     platform::set_math_addr_mod(ckernel::ADDR_MOD_3, 0, 0, 0);
     if constexpr (P.bcast == Broadcast::None)
@@ -213,14 +213,43 @@ inline __attribute__((always_inline)) void copy_execute(const std::uint32_t row,
     }
 }
 
+// Configured state (llk_lib/configured.h): one tag per plan; execute leaves the configuration as configure set it.
+template <copy_params P>
+inline char copy_configured_tag = 0;
+
 // The entry: rows x cols tiles into Dest from row `row` on.
-template <Thread On, Plan Pl, class Counts>
+// The configure step of the entry (llk::prepare_copy runs it alone). Kept: the thread holds P's configuration
+// (configured.h, compile-time form): only the counter resets.
+template <Thread On, Plan Pl, bool Kept = false>
+inline __attribute__((always_inline)) void copy_prepare()
+{
+    if constexpr (runs_on<On>)
+    {
+        constexpr copy_params P = copy_params_from(Pl);
+        if constexpr (Kept)
+        {
+            configured::check_kept(&copy_configured_tag<P>);
+            math_configured_counters_reset();
+        }
+        else
+        {
+            configured::configure_or_keep_part<true>(
+                &copy_configured_tag<P>,
+                &math_common_configured_tag<P.dest_fp32, false>,
+                [&]() __attribute__((always_inline)) { copy_configure<P>(); },
+                [&]() __attribute__((always_inline)) { copy_configure<P, false>(); },
+                [&]() __attribute__((always_inline)) { math_configured_counters_reset(); });
+        }
+    }
+}
+
+template <Thread On, Plan Pl, bool Kept = false, class Counts>
 inline __attribute__((always_inline)) void copy(const Counts& counts, const std::uint32_t row)
 {
     if constexpr (runs_on<On>)
     {
         constexpr copy_params P = copy_params_from(Pl);
-        copy_configure<P>();
+        copy_prepare<On, Pl, Kept>();
         copy_execute<P>(row, (row / dest_section_rows) * dest_section_rows, value(counts.rows) * value(counts.cols));
     }
 }

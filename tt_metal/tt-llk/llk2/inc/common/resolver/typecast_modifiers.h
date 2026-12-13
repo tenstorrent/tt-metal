@@ -17,6 +17,9 @@ struct typecast_modifiers
 {
     DataFormat to = DataFormat::Invalid; // the result's format
     Thread thread = Thread::Math;        // the thread that drives the SFPU: Math or Pack
+    // Compile-time configured state (spec A1, scope form): the calling thread still holds this call's
+    // configuration (an llk::prepare_* or an earlier call of the same plan, nothing configuring the unit since).
+    bool kept = false;
 };
 
 } // namespace llk

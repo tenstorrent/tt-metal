@@ -44,6 +44,9 @@ struct pack_modifiers
     Toggle l1_acc                = Toggle::Off;
     bool untilize                = false; // Dest tiles -> row-major L1 rows (dst a row-major tensor), as pack_untilize_dest
     bool sum_tiles               = false; // add every Dest tile into the one L1 tile of dst
+    // Compile-time configured state (spec A1, scope form): the calling thread still holds this call's
+    // configuration (an llk::prepare_* or an earlier call of the same plan, nothing configuring the unit since).
+    bool kept = false;
 };
 
 // add, sub and mul: one family, one modifier struct (compute_api/eltwise_binary.h).
@@ -51,6 +54,9 @@ struct eltwise_binary_modifiers
 {
     Broadcast bcast = Broadcast::None; // how in1 spreads over in0: Row (its row 0), Col (its column 0), Scalar ([0, 0])
     bool accumulate = false;           // mul only: acc += in0 * in1 (acc keeps what an earlier op wrote there)
+    // Compile-time configured state (spec A1, scope form): the calling thread still holds this call's
+    // configuration (an llk::prepare_* or an earlier call of the same plan, nothing configuring the unit since).
+    bool kept = false;
 };
 
 using add_modifiers = eltwise_binary_modifiers;
@@ -65,6 +71,9 @@ struct matmul_modifiers
     bool transpose_in1 = false;
     // Add into acc, the FPU's MVMUL form. Not ported: false, a matmul that overwrites acc.
     bool accumulate = true;
+    // Compile-time configured state (spec A1, scope form): the calling thread still holds this call's
+    // configuration (an earlier call of the same plan, nothing configuring the unit since).
+    bool kept = false;
 };
 
 // copy(src, acc): L1 tiles -> Dest. At most one of .transpose and .bcast.
@@ -80,6 +89,9 @@ struct copy_modifiers
     // ELWADD's 0 + x (1.0's unary_bcast_init<COL, .., exact_col_bcast = true>). Refused with any other bcast and
     // with a 32-bit Dest (1.0 uses ELWADD there whatever the flag, so the exact form does not exist).
     bool exact_col = false;
+    // Compile-time configured state (spec A1, scope form): the calling thread still holds this call's
+    // configuration (an llk::prepare_* or an earlier call of the same plan, nothing configuring the unit since).
+    bool kept = false;
 };
 
 enum class ReduceKind : std::uint8_t

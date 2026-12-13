@@ -52,8 +52,8 @@ inline auto matmul(const Tensor<A, RA>& in0, const Tensor<B, RB>& in1, const Ten
     llk_lib::acquire<Thread::Math, Exu::Fpu, D>();
     const auto counts = work_counts<r.work>(in0, in1);
     LLK2_ASSERT(r.work.k_from == CountSource::Fixed || size_of(in0, TileX) == size_of(in1, TileY), "matmul: in0 and in1 hold different run-time K");
-    llk_lib::unpack<Thread::Unpack, r.plan>(counts, in0.address, in1.address);
-    llk_lib::matmul<Thread::Math, r.plan>(counts, acc.address);
+    llk_lib::unpack<Thread::Unpack, r.plan, M.kept>(counts, in0.address, in1.address);
+    llk_lib::matmul<Thread::Math, r.plan, M.kept>(counts, acc.address);
     if constexpr (r.work.cols_from != CountSource::Fixed)
     {
         return with_count<TileX>(as_owned<Thread::Math, Exu::Fpu>(acc), value(counts.cols));
