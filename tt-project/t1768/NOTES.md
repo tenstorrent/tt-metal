@@ -47,3 +47,32 @@ Case: ex4 sheet (sha256 22166a0e...), since serving's example is not known; say 
 
 Next step: ack the update + BOX note; read ex4 h3_prompt (chat-int tools/ltx_cases.py); write drive1768.py, job1768.sh,
 send1768.sh; stage tip tree (link-dest tree-b81e9c0ca24f) inside the lock; send job 1 detached; note FIRST.
+
+## State at 09:40 PST 12-13 (after the 4th compaction)
+
+Done since 09:30 PST:
+- `drive1768.py` (pytest driver, `test_t1768`): HyperFlow 8 forwards, task ref2va, one sheet reference (no anchor),
+  10 s 1344x768, seeds 42,43,44; reads luma of every raw decoded frame (reader of task 1659), writes
+  `results.jsonl`, `s<seed>/d2.npz`, PNGs of the D2 frames, `s<seed>/done`; resumable; stops at a clip boundary.
+- `selftest1768.py`: the driver's reader against task 1659's rows on /home/smarton/fasth3/data/t1524/hfr-fl/frames.yuv
+  (detached as `selftest1768`; rc tt-project/state/runs/7005/selftest1768.rc; no result at 09:38 PST).
+- `job1768.sh` (box side, written for yyz2-d35u02's folder layout): `job1768.sh <tag> <budget> <label> <served|off>`.
+- Serving's sheet case read from sulphur's files (read only): mode `refs` sends one sheet picture as a reference and
+  the prompt `h3_prompt(prompt.txt)` = LOCKLINE + the text with `**` removed and blanks folded, cut at 4000.
+  As-served keys: MINIMAX_H3_DIT_FSDP=1, MINIMAX_H3_DYNAMIC_LENGTH=0, MINIMAX_H3_LOWRES_STEPS=0, H3_SOL_ATTN=0,
+  lora strength 1.0, video shift 12.0, audio shift 3.0. Which example its 03:05 PST run used: not known (no reply to
+  note ec0b5af4af092ea2); ex4 (hedgehog sheet) is used and named as the nearest case.
+- Defaults-off arm (each named; the hfo list of tt-project/t1419/run1419.sh): MINIMAX_H3_AGMM_MODE=accurate,
+  MINIMAX_H3_QKV_MM_FIDELITY=hifi4, MINIMAX_H3_FF_UP_MM_FIDELITY=hifi4, MINIMAX_H3_SDPA_MM_FIDELITY=hifi4,
+  MINIMAX_H3_STEP_CACHE=0, MINIMAX_H3_ADALN_PRECOMPUTE=0, H3_VAE_DECODER_MM_FIDELITY=HiFi4, MINIMAX_H3_PROMPT_REUSE=0.
+
+Coordinator update of 09:36 PST: yyz2-d35u02 is under Quad's soak until about 14:55 PST: no job there, no wait for it.
+Choose between yyz2-d30u08 (Quad 15829 holds it; tasks 1770, 1773, 1771 in line) and yyz2-c21u08 (tasks 1758, 1762,
+1764, 1772 in line) by whose turn comes first. One job of at most 600 s, never 1200. Note `BOX: hf ref2v <box> (<why>)`.
+
+Result so far (records, task 1659, first+last anchors on the references transformer, seed 44, earlier tree
+bb3645e89ac9): frame 24 against its own frame 0: authors' code on CPU -4.16, ours -3.44; frame 120: -5.49 and -4.95.
+Against the first picture at frame 24: ours -6.49, authors -6.35. Pointer: the model darkens by itself.
+
+Exact next step: pick the box (lock probes), adapt job1768.sh's paths to that box's lane folder, write send1768.sh
+(from the box's own sender pattern), build in/prompt_h3.txt, send job 1 detached with `ttp detach`, hand off waiting.
