@@ -111,3 +111,21 @@ then the drivers, then the ErosMax job under `ttp lock yyz2-d30u08`.
   the serving project refuses LightX2V + picture refs + start/last today), pairs and strips under
   /home/smarton/fasth3/private/fl2v-ref/cells-erosmax/ and cells-base/, the PATHS note, o877 receipt, result.json.
 - Not taken up here: the Flash job of update 7083.10 / order o882 (task 1793's).
+
+## 15:19 PST: hand-off `waiting` on chain1789b (lx-fl, hf-fl sent again at 15:17 PST)
+- lx-st (LightX2V + sheet + start only): job done, both modes, seeds 42-44 (15:16 PST); its read `read1789-st` started
+  detached at 15:17 PST (log: tt-project/state/runs/7073/read1789-st.log; files: /home/smarton/fasth3/data/ref-cells-base/out/novel-lx-st/read/).
+- em-fl read done at 15:17 PST (files: /home/smarton/fasth3/data/ref-cells-erosmax/out/novel-em-fl/read/). Same noise
+  in cell and twin on all three seeds (video, audio, anchors true; hooked true). First pass only, the look is NOT done:
+  | seed | cell luma 0/8/24/120 | twin luma 0/8/24/120 | cell last | twin last | flicker cell | twin | fur figure cell | twin |
+  | 42 | -7.6 / -7.1 / -8.0 / -8.4 | -7.4 / -7.0 / -8.2 / -9.2 | -6.4 | -6.3 | 1.78 | 1.74 | 0.235 | 0.315 |
+  | 43 | -7.7 / -7.5 / -8.9 / -7.9 | -7.4 / -6.6 / -7.3 / -6.6 | -6.7 | -6.5 | 1.60 | 2.06 | 0.181 | 0.402 |
+  | 44 | -7.5 / -7.2 / -8.8 / -8.5 | -7.3 / -3.2 / +1.2 / -0.9 | -6.5 | -6.4 | 1.70 | 2.10 | 0.290 | 0.465 |
+  Cell's best fur window: gain 0.99 at frame 180 on all three seeds (x 1008-1072, y 400-480, 160x120); twin's: gain
+  0.43 / 0.53 / 0.82 (frames 120 / 180 / 60). The fur figure is higher in the twin than in the cell, so the first pass
+  does not tell them apart: look at look-ref-s<seed>.jpg against look-fl-s<seed>.jpg and at crops.jpg.
+- Next run, in order: (1) `tail -3` of chain1789b.log (both tags rc 0?) and read1789-st.log; (2) detached reads of
+  lx-fl and hf-fl; (3) the look per tag (a subagent per tag: six frames per clip beside in-novel/sheet.png, by the
+  rule in RULE-sheet-novel.txt), crops.jpg seen by me; (4) the four ROWS notes; (5) the dated sections in
+  CELLS-erosmax.md and CELLS-base.md and the files under /home/smarton/fasth3/private/fl2v-ref/cells-erosmax/ and
+  cells-base/; (6) the PATHS note, `ttp obligation receipt o877`, result.json with `message`, `cells`, `no_push`.
