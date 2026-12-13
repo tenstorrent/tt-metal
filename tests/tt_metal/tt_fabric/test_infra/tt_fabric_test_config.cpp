@@ -2480,8 +2480,10 @@ void TestConfigBuilder::validate_stream_senders(const TestConfig& test) const {
         for (size_t j = 0; j < test.senders.size(); ++j) {
             const auto& other = test.senders[j];
             // A host_rdma flow is sent by the service through the router's own host_rdma channel, not the worker
-            // channel, and runs on a core of its own (allocated, not pinned).
-            if (j == i || other.device != stream_sender.device || other.is_host_rdma()) {
+            // channel, and runs on a core of its own (allocated, not pinned). exp 25 (ISSUES #25): each domain numbers
+            // its own chips, so senders in different domains never share a router or a core.
+            if (j == i || other.device != stream_sender.device || other.is_host_rdma() ||
+                other.domain.value_or(0) != stream_sender.domain.value_or(0)) {
                 continue;
             }
             const bool same_core = stream_sender.core.has_value() && other.core == stream_sender.core;
