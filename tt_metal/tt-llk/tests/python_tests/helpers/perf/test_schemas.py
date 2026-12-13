@@ -2338,11 +2338,12 @@ PERF_TEST_SCHEMAS = {
         },
     },
     "perf_compressed_custom_mm": {
-        "version": 2,
+        "version": 3,
         "columns": [
             "c_dimm",
             "clear_src",
             "dest_acc",
+            "dest_layout",
             "formats.input_A",
             "formats.input_B",
             "formats.output",
@@ -2366,6 +2367,7 @@ PERF_TEST_SCHEMAS = {
         ],
         "aliases": {},
         "test_name_aliases": {"perf_compressed_custom_mm": "perf_compressed_custom_mm"},
+        "column_defaults": {"dest_layout": "CustomMmDestLayout.Dense"},
     },
     "perf_matmul_custom_compressed": {
         "version": 1,
