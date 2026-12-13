@@ -219,3 +219,14 @@ Next step, exactly:
 - private/voice-ref/erosmax/ built (13 clips, recordings, README). lightx2v-woman not yet.
 - New observation: lx-w new-voice clip costs +0.8 s vs the same job's no-reference clip (job 727), against +2.9..3.3 s in job 712/721: host load dependent encode? read judge.md load column.
 - 00:25 PST: chain-g (chain1735g.sh, detached from run 6840) queues ErosMax scene W (eros-w: warm gwarm, then gw) and the tag arm (eros-tag: gtag) on yyz2-d35u02, retry on 7/75/255 every 90 s, state data/t1735/chaing.state, log chaing.log. d35u02 held by task 1736, route flaky; d30u08 route refused. send1735d.sh stages set-woman and prompt-tag.txt under the lock hold. blx04 job 730 (lx-tag) queued. ROWS note for lx-w posted. Next: when chain-g steps finish, run after1735.sh-style measures/judge for eros-w and eros-tag on c31u02; judge lx-tag after job 730; longer-reference arm; sync; sheet; verdict note 02:30 PST.
+
+## 00:25 PST 12-13 (run 6849)
+- ssh to yyz2-d35u02 and yyz2-d30u08 answers again. chain-g (pid 1864337) holds the d35u02 lock and runs gwarm (ErosMax woman-scene warm-up) since 00:21 PST; then gw (9 clips, scene W), then gtag (10 clips, tag arm). State: data/t1735/chaing.state, log data/t1735/chaing.log.
+- lx-tag = blx04 job 730 (chain-w, state data/t1735/chain-w.state). lx-w clips already measured (voice B 3/3, man voice on woman 0/3).
+- Next: after1735.sh eros-w / lx-tag / eros-tag; ROWS notes; sheet folders (lightx2v-woman, erosmax-woman); verdict note by 02:30 PST with both folders; obligation receipt o691.
+
+## 00:40 PST 12-13 (run 6858)
+- gwarm rc 0 (00:24), gw rc 0 (00:31 PST): eros-w (ErosMax woman scene, 9 clips, 21 result rows) is on data/t1735/out/eros-w. chain-g now runs gtag (eros-tag, 10 clips) on yyz2-d35u02.
+- lx-tag (blx04 job 730) completed; its 9 tracks measured on c31u02 (nvb-s43 sB 0.08, nvb-s44 sB 0.17: the tag does not bring voice B to matching on woman... man scene, to be judged by the rule table).
+- after1735.sh now judges eros-w too. Detached after-w1 (run 6858: eros-w then lx-tag) copies tracks and starts the measures; second call of the same hook brings the measures back.
+- Next: after1735.sh eros-w (again, brings measures, writes judge.md), after1735.sh lx-tag; after eros-tag ends: after1735.sh eros-tag; folders voice-ref/lightx2v-woman, erosmax-woman; ROWS notes; RULE addendum if not yet; verdict note 02:30 PST with both folder paths; ttp obligation receipt o691.
