@@ -11,6 +11,7 @@ trace-safe.
 
 import itertools
 from collections import Counter
+from collections.abc import Callable
 from dataclasses import dataclass, field
 
 import torch
@@ -90,6 +91,17 @@ class PresendStep:
     metadata: list | None = None
 
 
+@dataclass(frozen=True)
+class DispatchStep:
+    """A dispatched attention step's sends, planned before its KV is written: `part` of `plan`'s rows into the
+    compact buffer of `parity`, and `presend`, the next step's pre-send to run beside its attention (or None)."""
+
+    plan: SparseKvDispatchPlan
+    parity: int | None
+    part: SparseKvDispatchPart
+    presend: Callable[[], ttnn.Tensor] | None
+
+
 # One chunk per forward: the step after this one is the next layer's, on the same chunk.
 SAME_CHUNK_NEXT_LAYER = "same_chunk_next_layer"
 
@@ -146,6 +158,7 @@ class SparseKvDispatchPlanner:
         self._replay = {}
         self._buffers = {}
         self._managers = {}  # query rows -> sub-device manager of grids(query rows)
+        self._join_tile = None  # see join_dispatch
         # layer index -> (plan, buffer parity): the plan whose prefix rows the previous attention step already sent,
         # beside its attention, into that buffer (None: the dense gather buffer)
         self.prefetched = {}
@@ -260,10 +273,33 @@ class SparseKvDispatchPlanner:
             self._managers[query_rows] = self.mesh_device.create_sub_device_manager(
                 [ttnn.SubDevice([attention]), ttnn.SubDevice([dispatch])], 0
             )
+        if self._join_tile is None:
+            self._join_tile = ttnn.from_torch(
+                torch.zeros(1, 1, ttnn.TILE_SIZE, ttnn.TILE_SIZE),
+                dtype=ttnn.bfloat16,
+                layout=ttnn.TILE_LAYOUT,
+                device=self.mesh_device,
+                memory_config=ttnn.DRAM_MEMORY_CONFIG,
+                mesh_mapper=ttnn.ReplicateTensorToMesh(self.mesh_device),
+            )
         return self._managers[query_rows]
+
+    def join_dispatch(self, query_rows: int):
+        """With prefetch_manager(query_rows) loaded: a one-tile op on one dispatch core. Launches go out in order, each
+        once its sub-device's earlier programs are done, so a program enqueued after this one launches only once the
+        dispatch sub-device's earlier work is done."""
+        core = self.grids(query_rows)[1].ranges()[0].start
+        ttnn.relu(
+            self._join_tile,
+            output_tensor=self._join_tile,
+            sub_core_grids=ttnn.CoreRangeSet([ttnn.CoreRange(core, core)]),
+        )
 
     def release(self):
         """Unregister the sub-device managers before the mesh closes."""
+        if self._join_tile is not None:
+            ttnn.deallocate(self._join_tile)
+            self._join_tile = None
         if self._managers:
             self.mesh_device.clear_loaded_sub_device_manager()
             for manager in self._managers.values():

@@ -9,8 +9,10 @@
 #include <filesystem>
 #include <fstream>
 #include <map>
+#include <memory>
 #include <set>
 #include <optional>
+#include <type_traits>
 #include <stdexcept>
 #include <string>
 #include <tuple>
@@ -19,6 +21,7 @@
 #include <vector>
 
 #include <fcntl.h>
+#include <hwloc.h>
 #include <unistd.h>
 
 #include <cxxopts.hpp>
@@ -406,13 +409,66 @@ std::vector<RankBindingConfig> extract_rank_bindings(
 }
 
 /**
+ * @brief Collect one list from every MPI rank on rank 0, indexed by rank; other ranks get an empty vector.
+ *
+ * Every rank must call this, even with an empty list. gather needs the same length from every rank, so each list is
+ * padded to the longest one and cut back to its own length on rank 0.
+ */
+template <typename T>
+std::vector<std::vector<T>> gather_to_root(
+    const std::shared_ptr<tt::tt_metal::distributed::multihost::DistributedContext>& distributed_context,
+    const std::vector<T>& mine) {
+    static_assert(std::is_trivially_copyable_v<T>);
+    using namespace tt::tt_metal::distributed::multihost;
+    constexpr int root_rank = 0;
+    const auto world_size = static_cast<std::size_t>(*distributed_context->size());
+    if (world_size == 1) {
+        return {mine};
+    }
+
+    std::size_t my_size = mine.size();
+    std::vector<std::size_t> sizes(world_size);
+    distributed_context->all_gather(
+        ttsl::as_writable_bytes(ttsl::Span<std::size_t>(&my_size, 1)),
+        ttsl::as_writable_bytes(ttsl::Span<std::size_t>(sizes.data(), sizes.size())));
+    const std::size_t width = *std::max_element(sizes.begin(), sizes.end());
+
+    const bool is_root = *distributed_context->rank() == root_rank;
+    std::vector<T> padded = mine;
+    padded.resize(width);
+    std::vector<T> all(is_root ? width * world_size : 0);
+    if (width > 0) {
+        distributed_context->gather(
+            ttsl::as_writable_bytes(ttsl::Span<T>(padded.data(), padded.size())),
+            ttsl::as_writable_bytes(ttsl::Span<T>(all.data(), all.size())),
+            Rank{root_rank});
+    }
+    if (!is_root) {
+        return {};
+    }
+    std::vector<std::vector<T>> gathered;
+    for (std::size_t r = 0; r < world_size; ++r) {
+        const auto first = all.begin() + static_cast<std::ptrdiff_t>(r * width);
+        gathered.emplace_back(first, first + static_cast<std::ptrdiff_t>(sizes[r]));
+    }
+    return gathered;
+}
+
+std::vector<std::string> gather_strings_to_root(
+    const std::shared_ptr<tt::tt_metal::distributed::multihost::DistributedContext>& distributed_context,
+    const std::string& mine) {
+    std::vector<std::string> gathered;
+    for (const auto& chars : gather_to_root(distributed_context, std::vector<char>(mine.begin(), mine.end()))) {
+        gathered.emplace_back(chars.begin(), chars.end());
+    }
+    return gathered;
+}
+
+/**
  * @brief Gather mock cluster descriptor paths from all MPI ranks to rank 0.
  *
  * When TT_METAL_MOCK_CLUSTER_DESC_PATH is set (mock mode), each rank may have its own descriptor.
  * This collects rank -> path for use when writing phase2_mock_mapping.yaml.
- *
- * For world_size > 1, every rank participates in the exchange and the final barrier even if this
- * rank's env var is unset (empty path), so rank 0 cannot block on recv while another rank returns early.
  *
  * @param distributed_context MPI distributed context
  * @param mpi_rank_to_path Output map (populated only on rank 0): MPI rank -> absolute path (non-empty paths only)
@@ -420,13 +476,6 @@ std::vector<RankBindingConfig> extract_rank_bindings(
 void gather_mock_cluster_desc_paths(
     const std::shared_ptr<tt::tt_metal::distributed::multihost::DistributedContext>& distributed_context,
     std::map<int, std::string>& mpi_rank_to_path) {
-    using namespace tt::tt_metal::distributed::multihost;
-    constexpr int root_rank = 0;
-    constexpr Tag k_mock_path_size_tag{100};
-    constexpr Tag k_mock_path_payload_tag{101};
-    auto my_rank = *distributed_context->rank();
-    auto world_size = *distributed_context->size();
-
     std::string my_path;
     const char* my_path_env = std::getenv("TT_METAL_MOCK_CLUSTER_DESC_PATH");
     if (my_path_env && std::strlen(my_path_env) > 0) {
@@ -438,51 +487,76 @@ void gather_mock_cluster_desc_paths(
         }
     }
 
-    if (world_size == 1) {
-        if (!my_path.empty()) {
-            mpi_rank_to_path[0] = std::move(my_path);
+    const auto paths = gather_strings_to_root(distributed_context, my_path);
+    for (std::size_t r = 0; r < paths.size(); ++r) {
+        if (!paths[r].empty()) {
+            mpi_rank_to_path[static_cast<int>(r)] = paths[r];
         }
-        return;
+    }
+}
+
+/**
+ * @brief This host's usable cores as hwloc logical indexes, the numbering an Open MPI rankfile slot uses.
+ *
+ * A core is usable when the host's cgroup allows all of its CPUs and none of them is in `exclude`, a Linux CPU list
+ * such as "1,2" or "0-3". This process's own CPU affinity is ignored: Phase 1 caches the result, so a launcher run
+ * once under taskset must not shrink the cores of later runs.
+ */
+std::vector<int> usable_logical_cores(const std::string& exclude) {
+    using Bitmap = std::unique_ptr<hwloc_bitmap_s, decltype(&hwloc_bitmap_free)>;
+    hwloc_topology_t topology = nullptr;
+    hwloc_topology_init(&topology);
+    hwloc_topology_load(topology);
+    const hwloc_const_cpuset_t allowed = hwloc_topology_get_allowed_cpuset(topology);
+    Bitmap excluded(hwloc_bitmap_alloc(), &hwloc_bitmap_free);
+    if (!exclude.empty() && hwloc_bitmap_list_sscanf(excluded.get(), exclude.c_str()) != 0) {
+        hwloc_topology_destroy(topology);
+        throw std::invalid_argument("--cpu-exclude is not a CPU list: " + exclude);
+    }
+    if (!hwloc_bitmap_isincluded(excluded.get(), hwloc_topology_get_complete_cpuset(topology))) {
+        hwloc_topology_destroy(topology);
+        throw std::invalid_argument(
+            "--cpu-exclude " + exclude + " names CPUs that host " + get_actual_hostname("localhost") +
+            " does not have");
     }
 
-    if (my_rank == root_rank) {
-        if (!my_path.empty()) {
-            mpi_rank_to_path[root_rank] = my_path;
-        }
-        for (int r = 1; r < static_cast<int>(world_size); ++r) {
-            std::size_t path_size = 0;
-            distributed_context->recv(
-                ttsl::Span<std::byte>(reinterpret_cast<std::byte*>(&path_size), sizeof(path_size)),
-                Rank{r},
-                k_mock_path_size_tag);
-            std::vector<char> path_buf(path_size);
-            if (path_size > 0) {
-                distributed_context->recv(
-                    ttsl::as_writable_bytes(
-                        ttsl::Span<uint8_t>(reinterpret_cast<uint8_t*>(path_buf.data()), path_buf.size())),
-                    Rank{r},
-                    k_mock_path_payload_tag);
-            }
-            std::string path(path_buf.begin(), path_buf.end());
-            if (!path.empty()) {
-                mpi_rank_to_path[r] = std::move(path);
-            }
-        }
-    } else {
-        std::size_t path_size = my_path.size();
-        distributed_context->send(
-            ttsl::Span<std::byte>(reinterpret_cast<std::byte*>(&path_size), sizeof(path_size)),
-            Rank{root_rank},
-            k_mock_path_size_tag);
-        if (path_size > 0) {
-            std::vector<uint8_t> path_bytes(my_path.begin(), my_path.end());
-            distributed_context->send(
-                ttsl::as_writable_bytes(ttsl::Span<uint8_t>(path_bytes.data(), path_bytes.size())),
-                Rank{root_rank},
-                k_mock_path_payload_tag);
+    std::vector<int> cores;
+    for (hwloc_obj_t core = hwloc_get_next_obj_by_type(topology, HWLOC_OBJ_CORE, nullptr); core != nullptr;
+         core = hwloc_get_next_obj_by_type(topology, HWLOC_OBJ_CORE, core)) {
+        if (hwloc_bitmap_isincluded(core->cpuset, allowed) && !hwloc_bitmap_intersects(core->cpuset, excluded.get())) {
+            cores.push_back(static_cast<int>(core->logical_index));
         }
     }
-    distributed_context->barrier();
+    hwloc_topology_destroy(topology);
+    return cores;
+}
+
+/**
+ * @brief The name the rankfile gives this process's host: the discovery name, which is TT_METAL_CLUSTER_ID when that
+ * is set. A mock rankfile names every host "localhost", and write_rankfile looks that up as this machine's hostname.
+ */
+std::string rankfile_host_name(const PhysicalSystemDescriptor& psd) {
+    const char* mock_desc = std::getenv("TT_METAL_MOCK_CLUSTER_DESC_PATH");
+    return mock_desc != nullptr && *mock_desc != '\0' ? get_actual_hostname("localhost") : psd.my_host_name();
+}
+
+/**
+ * @brief Every Phase 1 host's usable cores on rank 0, keyed by rankfile_host_name(); other ranks get an empty map.
+ *
+ * Several Phase 1 processes can share a host, as in mock mode, and each reports that host's cores, so a host keeps
+ * the first report.
+ */
+std::map<std::string, std::vector<int>> gather_host_cores(
+    const std::shared_ptr<tt::tt_metal::distributed::multihost::DistributedContext>& distributed_context,
+    const PhysicalSystemDescriptor& psd,
+    const std::string& exclude) {
+    const auto hostnames = gather_strings_to_root(distributed_context, rankfile_host_name(psd));
+    auto cores = gather_to_root(distributed_context, usable_logical_cores(exclude));
+    std::map<std::string, std::vector<int>> host_cores;
+    for (std::size_t r = 0; r < hostnames.size(); ++r) {
+        host_cores.emplace(hostnames[r], std::move(cores[r]));
+    }
+    return host_cores;
 }
 
 struct ProgramArgs {
@@ -496,6 +570,8 @@ struct ProgramArgs {
     bool allow_shape_permutations = false;  // hidden: disable the solver's unique_shapes dedup
     // --offline: map on this FSD instead of a discovered cluster
     std::optional<std::string> offline_fsd;
+    std::string cpu_exclude;  // --cpu-exclude: CPUs no rank is bound to, on every host
+    bool cpu_binding = true;  // --no-cpu-binding: the rankfile gives each rank only its index on its host
 };
 
 /**
@@ -543,7 +619,14 @@ ProgramArgs parse_arguments(int argc, char** argv) {
         "descriptors. Runs as a single process; do not launch it under mpirun with more than one rank.")(
         "factory-system-descriptor",
         "Factory System Descriptor (.textproto) for --offline",
-        cxxopts::value<std::string>())("h,help", "Print usage information");
+        cxxopts::value<std::string>())(
+        "cpu-exclude",
+        "CPUs to keep every rank off on every host, as a Linux CPU list such as 1,2 or 0-3. The rankfile gives each "
+        "rank its own share of every host's other cores.",
+        cxxopts::value<std::string>())(
+        "no-cpu-binding",
+        "Give each rank only its index on its host in the rankfile, not cores of its own, for ranks that run unbound.")(
+        "h,help", "Print usage information");
 
     // Hidden/advanced options (in a separate group so they do NOT appear in --help).
     options.add_options("hidden")(
@@ -606,6 +689,12 @@ ProgramArgs parse_arguments(int argc, char** argv) {
         }
         if (result.contains("allow-shape-permutations")) {
             args.allow_shape_permutations = true;
+        }
+        if (result.contains("cpu-exclude")) {
+            args.cpu_exclude = result["cpu-exclude"].as<std::string>();
+        }
+        if (result.contains("no-cpu-binding")) {
+            args.cpu_binding = false;
         }
 
         return args;
@@ -676,6 +765,12 @@ int main(int argc, char** argv) {
         if (!args.offline_fsd.has_value()) {
             gather_mock_cluster_desc_paths(context, mpi_rank_to_cluster_desc_path);
         }
+        // Every process takes the same branch, so none waits in a gather the others skip.
+        const std::map<std::string, std::vector<int>> host_cores =
+            args.cpu_binding ? gather_host_cores(context, psd, args.cpu_exclude)
+                             : std::map<std::string, std::vector<int>>{};
+        // Offline, Phase 1 runs on the launch host alone, so the FSD's other hosts report no cores.
+        const bool every_host_reported = !args.offline_fsd.has_value();
 
         // Stage: Load Mesh Graph Descriptor (single MGD: either -m, or -M with one sub-context)
         std::vector<MeshGraphDescriptor> mgds;
@@ -751,7 +846,8 @@ int main(int argc, char** argv) {
                     const std::filesystem::path rank_bindings_file = dir / "rank_bindings.yaml";
                     write_rank_bindings_yaml(rank_bindings, mgd_path_str, rank_bindings_file.string());
                     const std::filesystem::path rankfile_path = dir / "rankfile";
-                    write_rankfile(rank_bindings, rankfile_path.string(), mock_cluster_rankfile);
+                    write_rankfile(
+                        rank_bindings, rankfile_path.string(), mock_cluster_rankfile, host_cores, every_host_reported);
                     fsync_path(rank_bindings_file);
                     fsync_path(rankfile_path);
                     if (!mpi_rank_to_cluster_desc_path.empty()) {
@@ -1002,7 +1098,12 @@ int main(int argc, char** argv) {
                 assign_rankfile_slots_in_global_mpi_order(merged_global_rank_bindings);
 
                 std::filesystem::path rankfile_path = output_dir / "rankfile";
-                write_rankfile(merged_global_rank_bindings, rankfile_path.string(), mock_cluster_rankfile);
+                write_rankfile(
+                    merged_global_rank_bindings,
+                    rankfile_path.string(),
+                    mock_cluster_rankfile,
+                    host_cores,
+                    every_host_reported);
                 if (global_rank_base == 0) {
                     log_info(tt::LogFabric, "Successfully wrote: {} (empty)", rankfile_path.string());
                 } else {

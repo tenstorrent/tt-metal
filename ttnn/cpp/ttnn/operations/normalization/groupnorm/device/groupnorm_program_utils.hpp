@@ -12,7 +12,10 @@
 #include <tt-metalium/vocabulary/core_coord.hpp>
 #include <tt-metalium/workload/legacy/program_descriptors.hpp>
 #include <tt-metalium/data_formats/data_format.hpp>
+#include <tt-metalium/workload/run_args/program_run_args.hpp>
+#include <tt-metalium/workload/specification/program_spec.hpp>
 #include "ttnn/tensor/tensor.hpp"  // ttnn::Tensor, tt::tt_metal::DataType
+#include "groupnorm_device_operation_types.hpp"
 
 namespace ttnn::prim {
 
@@ -50,6 +53,30 @@ GroupNormPadCorrection make_group_norm_pad_correction(
 inline bool group_norm_core_owns_pad_tile(uint32_t m_index, uint32_t num_cores_per_batch) {
     return (m_index % num_cores_per_batch) == (num_cores_per_batch - 1);
 }
+
+// Optional mean/rstd outputs (interleaved tile-reduction path). Both helpers are no-ops when neither is
+// requested, so the default kernels compile as before.
+// Adds the mean/rstd tensors, their one-tile mean_out / rstd_out DFBs (compute produces, writer consumes),
+// the writer bindings and runtime-arg names, and the MEAN_OUT / RSTD_OUT defines.
+void add_group_norm_mean_rstd_spec(
+    tt::tt_metal::ProgramSpec& spec,
+    tt::tt_metal::ProgramRunArgs& run_args,
+    const std::vector<tt::tt_metal::KernelSpec*>& writers,
+    const std::vector<tt::tt_metal::KernelSpec*>& computes,
+    const GroupNormInputs& tensor_args,
+    uint32_t tile_size,
+    tt::DataFormat data_format);
+
+// Only the first core of a batch writes: cores splitting a batch's rows hold the same statistics.
+void add_group_norm_mean_rstd_writer_args(
+    tt::tt_metal::ProgramRunArgs::KernelRunArgs::RuntimeArgValues& values,
+    const tt::tt_metal::CoreCoord& core,
+    const GroupNormInputs& tensor_args,
+    uint32_t out_tile_start_id,
+    uint32_t width_tiles,
+    uint32_t height_tiles_per_batch,
+    uint32_t channels_per_group,
+    uint32_t tile_width);
 
 // True when any reconfig-relevant CB format is fp32, so the compute kernel must run its
 // reconfig_data_format calls. When all are bf16 those calls are no-ops and the kernel skips them.
