@@ -529,3 +529,5 @@ ROWS-1717.md, then in `/home/smarton/fasth3/data/t1717/land`: `git diff --numsta
 (detached), `ttp note "landed: ..."`, the note to sulphur, the serve line, `ttp obligation receipt o671`. On f201 the first
 clip (anc) is checked against its blx04 twin by bytes: frames 0a5d9e4e2b1c64c70985, audio 0172383c443ea48b0b7a.
 No pair by 21:45 PST: say so, keep the chains, hand off waiting again.
+- 19:22 PST: the daemon refused `onpass1717.sh` as `on_pass_cmd` (it writes no hand-off to $TTP_RESULT). The hand-off of
+  run 6772 has none: the light wake runs `bash /home/smarton/fasth3/data/t1717/job/onpass1717.sh` as its one step.
