@@ -295,3 +295,13 @@ Exact next steps (the wake):
 - Card level: interim sent (07:54 PST): note `ROWS card level (interim ...)` and reply f8e26df23a5d11d1 on 2b9d3a9ed93d77b2 (with the camera-motion point for the A/B on f201). The verdict note is still owed: after job e's rows, by the rule written above.
 - Job e took the box lock at about 07:50 PST; job d follows it in the chain.
 - Obligation o740: progress recorded 07:54 PST; the receipt is owed once the LCM rows and the level verdict are delivered and checked.
+
+## Task #1763 hand-off of run 6975 at 07:55 PST 12-13 (status waiting)
+
+- Job e (voice A's reference at +7 dB; man-cardp7, pier-cardp7, man-v1tp7) ended rc 0 at 07:51 PST after 349 s
+  (load1 33.19 at the first arm's end, 9.85 and 9.05 at the next two). Its results.jsonl are local; its reads
+  (measures.jsonl, wavs on yyz2-c31u02) come from the chain's e posts (marker t1763eposts.done in run dir 6975).
+- The chain t1763chainb goes on to job d (LCM at 8 and 12 forwards) and its reads (marker t1763dposts.done).
+- result.json of run 6975 is written: waiting, probe on t1763eposts.done or t1763chainb.rc.
+- Next steps for the wake, in order: the level verdict from job e (rule above),  and the note
+  on thread 2b9d3a9ed93d77b2; job d's rows; the luma fit and the look of the 8-forward clips; the o740 receipt.
