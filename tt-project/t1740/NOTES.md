@@ -583,3 +583,25 @@ Port-arm plan (nothing edited, staged or sent at 08:51 PST):
   read1770.sh and chain1770.sh, tp-commit, restage on yyz2-d30u08 with a ledger entry, launch the chain detached.
 - Still to send: `ROWS swap:` (fourth 4 s row, numbers in /home/smarton/fasth3/data/t1740/swap/xdec4s-read/b1.txt)
   and its reply to sulphur (--reply 94062a9a6b1a3695).
+
+## Run 6991, 09:06 PST 12-13: port arms chain running, fold precision read
+
+- Scripts for the port arms: commit 35bbf978a3ea (job1740.sh arms `-mm4`, `-mm4all`; drive1740.py class patch + `T1770 mm` proof
+  line; send1740.sh label/task; read1770.sh; chain1770.sh). Staged on yyz2-d30u08 (rc 0, tree 3dba04a274bc); machine change #9962
+  (lane sub-folder t1740; clean with `ttp lock yyz2-d30u08 -- bash tt-project/t1740/swap/cleanlane1770.sh yyz2-d30u08 9962`).
+- Chain `chain1770` detached 08:59 PST: stock (label t1770lx-served, tag port-stock) -> read -> arm a (t1770lx-served-mm4, tag
+  port-mm4) -> read -> arm a2 (t1770lx-served-mm4all) only if arm a is at or over +2.0 on a seed. Log
+  tt-project/state/runs/6991/chain1770.log, rc chain1770.rc; job logs /home/smarton/fasth3/data/t1740/swap/jobs/port-*.log;
+  reads /home/smarton/fasth3/data/t1740/swap/read/port-<label>.txt (lines ROW / MAX per seed). Got the yyz2-d30u08 lock 09:04 PST
+  (waited behind task 1771).
+- Sent: `ROWS swap:` (fourth 4 s swap row) and its reply to sulphur d1db551c72cc2195. Obligation o772 progress reported 08:52 PST.
+- (b) fold precision, read at 3dba04a274bc: NO switch exists. The fold is already fp32 and rounded once to bf16:
+  experimental/lora/h3_adapter_loader.py:165 (delta = scale*alpha/rank * B.float() @ A.float()),
+  pipelines/minimax_h3/pipeline_minimax_h3_turbo.py:239-240 (weight.float() + delta), :81-84 `_round_bf16_stochastic` (seed 0, :199).
+  Base W of the block linears is bf16 in the checkpoint. Device dtype of to_qkv/to_out/ff1/ff2 is bf16 (attention_minimax_h3.py:210-228,
+  transformer_block_minimax_h3.py:223-235, layers/linear.py:195). Higher precision = fp32 weights on the device: needs code
+  (dtype to those linears, store the fold unrounded at turbo.py:240, a "dtype" entry in `_transformer_spec`
+  pipeline_minimax_h3.py:2490 for the tensor cache); unknown from the code whether the fused bf16-activation matmul ops accept fp32
+  weights; weight memory doubles.
+- Next: note `NEED code: fold precision` (with a host figure bf16 vs fp32 if cheap); when chain reads exist: note `ROWS port arm a:`
+  + reply to sulphur `--reply 2d7faed7a749c5f4`; then clean the lane (#9962); hand off `waiting` on lxlong243b by 10:03 PST.
