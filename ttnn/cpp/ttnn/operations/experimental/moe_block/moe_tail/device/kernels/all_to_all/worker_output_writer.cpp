@@ -76,6 +76,10 @@ void kernel_main() {
         noc_semaphore_inc(get_noc_addr(get_semaphore(ZERO_GATE_SEM)), 0u - num_carrying_ports);
         noc_async_atomic_barrier();
     };
+    PaddedRows padded_rows{};
+    if constexpr (skip_padding) {
+        padded_rows = read_padded_rows(padding_args, get_write_ptr(CB_PADDING_SCRATCH) + PADDING_SCRATCH_WRITER_OFFSET);
+    }
     uint32_t slot = 0;
     for (uint32_t block = 0; block < row_blocks; ++block) {
         if constexpr (has_shared && !skip_padding) {
@@ -87,14 +91,17 @@ void kernel_main() {
         if (block == 0) {
             await_ports();
         }
-        PaddedRows padded_rows{};
         uint32_t first_row = 0;
         uint64_t live_mask = 0;
         if constexpr (skip_padding) {
-            padded_rows =
-                read_padded_rows(padding_args, get_write_ptr(CB_PADDING_SCRATCH) + PADDING_SCRATCH_WRITER_OFFSET);
             first_row = first_owned_row(padding_args, block);
             live_mask = live_row_tile_mask(padded_rows, first_row, owned_row_tiles);
+            if (has_shared && block == 0 && live_mask != 0) {
+                const uint32_t delay = moe_block_args::arg(carrying_ports + num_carrying_ports);
+                if (delay != 0) {
+                    riscv_wait(delay);
+                }
+            }
         }
         for (uint32_t row_tile = 0; row_tile < owned_row_tiles; ++row_tile) {
             if (!row_tile_is_live<skip_padding>(live_mask, row_tile)) {

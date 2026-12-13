@@ -21,7 +21,7 @@ void kernel_main() {
     const uint32_t num_workers = moe_block_args::arg(arg_index++);
     const uint32_t z_ready_address = get_write_ptr(CB_Z_READY), owned_row_tiles = moe_block_args::arg(arg_index++);
     const uint32_t hidden_tiles = moe_block_args::arg(arg_index++), block_tiles = moe_block_args::arg(arg_index++);
-    const uint32_t link = moe_block_args::arg(arg_index++), num_links = moe_block_args::arg(arg_index++);
+    const uint32_t link = moe_block_args::arg(arg_index++);
     const uint32_t num_destinations = moe_block_args::arg(arg_index++);
     const uint32_t padding_args = arg_index;  // (the padding args, at a fixed place)
     if constexpr (skip_padding) {
@@ -74,31 +74,25 @@ void kernel_main() {
                 const uint32_t entry = moe_block_args::arg(destinations + destination_index), position = entry & 0xFF,
                                part = (entry >> 8) & 3;
                 noc_semaphore_wait_min(counters + position, workers_per_destination);
-                for_each_run(
-                    block_tiles,
-                    link,
-                    num_links,
-                    part,
-                    destination_index,
-                    [&](uint32_t run_first_page, uint32_t pages) {
-                        cb_reserve_back(staging_cb, pending ? 2 * packet_pages : packet_pages);
-                        const uint32_t packet = ring_base + (next_group % 16) * packet_pages * page_bytes;
-                        const uint32_t payload = packet + header_pages * page_bytes;
-                        noc_async_read_set_trid(1 + next_group % 2);
-                        for (uint32_t i = 0; i < pages; ++i) {
-                            const uint32_t column = position * block_tiles + run_first_page + i * num_dram_banks;
-                            const uint32_t xy = moe_block_args::arg(workers + column / worker_columns);
-                            const uint32_t tile = slot * worker_columns + column % worker_columns;
-                            const uint64_t source =
-                                get_noc_addr(xy & 0xFFFF, xy >> 16, get_write_ptr(CB_OUTPUT) + tile * page_bytes);
-                            noc_async_read(source, payload + i * page_bytes, page_bytes);
-                        }
-                        publish();
-                        pending = 1 + next_group % 2;
-                        if (next_group++ == 0) {
-                            publish();  // Start the fabric on the first packet.
-                        }
-                    });
+                for_each_run(block_tiles, link, part, destination_index, [&](uint32_t run_first_page, uint32_t pages) {
+                    cb_reserve_back(staging_cb, pending ? 2 * packet_pages : packet_pages);
+                    const uint32_t packet = ring_base + (next_group % packet_slots) * packet_pages * page_bytes;
+                    const uint32_t payload = packet + header_pages * page_bytes;
+                    noc_async_read_set_trid(1 + next_group % 2);
+                    for (uint32_t i = 0; i < pages; ++i) {
+                        const uint32_t column = position * block_tiles + run_first_page + i * num_dram_banks;
+                        const uint32_t xy = moe_block_args::arg(workers + column / worker_columns);
+                        const uint32_t tile = slot * worker_columns + column % worker_columns;
+                        const uint64_t source =
+                            get_noc_addr(xy & 0xFFFF, xy >> 16, get_write_ptr(CB_OUTPUT) + tile * page_bytes);
+                        noc_async_read(source, payload + i * page_bytes, page_bytes);
+                    }
+                    publish();
+                    pending = 1 + next_group % 2;
+                    if (next_group++ == 0) {
+                        publish();  // Start the fabric on the first packet.
+                    }
+                });
             }
             ++slot;
             if constexpr (recycle) {

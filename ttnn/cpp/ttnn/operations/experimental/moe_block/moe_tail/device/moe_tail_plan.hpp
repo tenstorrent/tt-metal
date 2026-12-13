@@ -99,6 +99,8 @@ public:
 
     TailDirection direction(uint32_t source, uint32_t destination) const;
     std::vector<Unit> destinations(uint32_t source, TailDirection toward) const;
+    // Slot in the outbound schedule for each column group. Local workers start after the busiest direction.
+    std::vector<uint32_t> start_groups(uint32_t source) const;
     // [(first tile, pages)] of a block's row tile carried by link `link`
     std::vector<std::pair<uint32_t, uint32_t>> run_list(uint32_t part, uint32_t link) const;
     uint32_t runs(uint32_t part, uint32_t link) const { return static_cast<uint32_t>(run_list(part, link).size()); }
@@ -142,11 +144,9 @@ struct TailAllToAllPlan {
     uint32_t num_links = 0;
     TailSchedule schedule;
 
-    // Two directions with one or two destinations each. The same routes repeat every 16 packets.
-    bool has_fixed_routes() const {
-        return ring && geometry.tp_size == 4 && num_links == 2 && geometry.block_tiles == 48 &&
-               geometry.num_dram_banks == 8 && geometry.pages_per_run == 3;
-    }
+    // Number of full packets per destination on each link, or zero when routes do not repeat within the staging buffer.
+    uint32_t packets_per_destination = 0;
+    uint32_t packet_slots = 16;
 
     // port core of (chip, direction, link); only directions with a neighbour
     std::map<std::tuple<ChipCoord, TailDirection, uint32_t>, tt::tt_metal::CoreCoord> ports;

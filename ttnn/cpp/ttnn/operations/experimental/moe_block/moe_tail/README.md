@@ -44,17 +44,23 @@ replay. They advance through the same compact sequence of live tile rows across 
 A skipped tile consumes no L1 slot. The local workers zero the corresponding output and the sender
 still issues any required arrival increment. A partly live tile is processed in full.
 
-**GLM-5.3 on a TP4 ring**
+**All-to-all scheduling**
 
-With two links per direction, each link sends eight three-tile packets per destination per row.
-The two-hop destination goes first. The second destination starts one bank later in the link's
-bank order. This pattern repeats every 16 packets, so the sender prepares two routes during the
-handshake and copies each header to its seven sibling slots. Other layouts set the route per packet.
+Each direction sends its farthest destination first, using the fabric's route for ring ties.
+Successive destinations rotate the initial bank on each link. Workers start the first destination
+in each direction together, space subsequent DRAM bursts by 2,100 cycles and start local work last.
+The counters enforce all dependencies independently of these timing offsets.
 
-When 32 worker cores fit around the fabric ports the planner assigns six tile columns per worker.
-On dense forwards, workers start the first destination in each direction immediately. The direct
-neighbor sharing a link with the two-hop destination starts 2,100 cycles later. Local workers wait
-4,200 cycles. The counters enforce all dependencies independently of these timing offsets.
+The planner uses the largest tile divisor up to eight columns per worker on single-pass rings.
+On lines and rings that need multiple packets per bank it targets at least 32 workers when they fit.
+For example, a 6,144-wide TP4 ring uses six columns with three-tile packets and eight columns with
+six-tile packets. The model determines the packet size.
+
+The sender prepares one route per destination during the handshake. For complete bank passes,
+the planner sizes the packet buffer to a common multiple of the port periods and the eight-packet
+flush size. Each slot then reuses a prefilled inline route across live rows and row blocks.
+For uneven bank runs or periods too large for the buffer, the sender copies a route from the
+same L1 buffer when it reuses a slot. Padding consumes no packet slots.
 
 **Latent engine** (`TailEngineFactory`, `device/kernels/latent_engine/`):
 - Pairs of workers each project one K half. The gather ports send latent rows into L1.

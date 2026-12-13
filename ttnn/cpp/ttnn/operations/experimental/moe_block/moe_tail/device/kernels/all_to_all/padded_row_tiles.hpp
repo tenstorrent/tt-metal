@@ -59,9 +59,4 @@ FORCE_INLINE uint64_t live_row_tile_mask(const PaddedRows& rows, uint32_t first_
     }
     return mask;
 }
-FORCE_INLINE uint64_t
-read_live_row_tile_mask(uint32_t padding_args, uint32_t l1_address, uint32_t row_tiles, uint32_t block) {
-    return live_row_tile_mask(
-        read_padded_rows(padding_args, l1_address), first_owned_row(padding_args, block), row_tiles);
-}
 #endif
