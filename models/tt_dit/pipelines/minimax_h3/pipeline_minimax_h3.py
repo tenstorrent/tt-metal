@@ -266,12 +266,33 @@ def _refine_seed(seed: int) -> int:
     return (seed + _REFINE_SEED_OFFSET) % 2**64
 
 
-def prompt_reuse_key(flavor: str, prompt: str, keyframes: Sequence[Image.Image]) -> tuple[str, ...]:
-    """What a request's prompt encode depends on: its task, the prompt text and each fitted keyframe's size and pixels."""
+def prompt_reuse_key(
+    flavor: str,
+    prompt: str,
+    keyframes: Sequence[Image.Image],
+    references: Sequence[MiniMaxH3PreparedReference] = (),
+) -> tuple[str, ...]:
+    """What a request's prompt encode depends on: its task, the prompt text, each fitted keyframe's size and pixels,
+    and each prepared reference's kind, soundtrack label and the pixels the conditioner reads of it."""
+
+    def reference_key(reference: MiniMaxH3PreparedReference) -> str:
+        label = f"{reference.kind}:{reference.has_audio}"
+        if reference.kind == "image":
+            image = reference.image
+            return hashlib.sha256(f"{label}:{image.mode}:{image.size}".encode() + image.tobytes()).hexdigest()
+        if reference.kind == "video":
+            digest = hashlib.sha256(label.encode())
+            for frame in sample_reference_video_frames(reference.frames)[0]:
+                digest.update(f"{frame.shape}".encode())
+                digest.update(np.ascontiguousarray(frame))
+            return digest.hexdigest()
+        return label
+
     return (
         flavor,
         prompt,
         *(hashlib.sha256(f"{k.mode}:{k.size}".encode() + k.tobytes()).hexdigest() for k in keyframes),
+        *(reference_key(reference) for reference in references),
     )
 
 
@@ -1977,19 +1998,23 @@ class MiniMaxH3Pipeline(PipelineAPIMixin):
         return taps[0], tags
 
     def _encode_request_prompt(
-        self, flavor: str, prompt: str, keyframes: Sequence[Image.Image]
+        self,
+        flavor: str,
+        prompt: str,
+        keyframes: Sequence[Image.Image],
+        references: Sequence[MiniMaxH3PreparedReference] = (),
     ) -> tuple[ttnn.Tensor, torch.Tensor]:
-        """`encode_prompt` for a t2va or fl2va request. One that repeats the prompt and keyframes of one of the last
-        `_PROMPT_REUSE_KEPT` requests, as every clip of a stream does, keeps a host copy of its encode, and from its
-        third run on uploads that copy instead of running the encoder. `MINIMAX_H3_PROMPT_REUSE=0` encodes every
+        """`encode_prompt` for a request. One that repeats the prompt and the keyframes or references of one of the
+        last `_PROMPT_REUSE_KEPT` requests, as every clip of a stream does, keeps a host copy of its encode, and from
+        its third run on uploads that copy instead of running the encoder. `MINIMAX_H3_PROMPT_REUSE=0` encodes every
         request."""
         if os.environ.get(_PROMPT_REUSE_ENV, "1").strip() == "0":
-            return self.encode_prompt(prompt, keyframes=keyframes)
-        key = prompt_reuse_key(flavor, prompt, keyframes)
+            return self.encode_prompt(prompt, keyframes=keyframes, references=references)
+        key = prompt_reuse_key(flavor, prompt, keyframes, references)
         seen = key in self._prompt_reuse
         kept = self._prompt_reuse.pop(key, None)
         if kept is None:
-            prompt_embeds, tags = self.encode_prompt(prompt, keyframes=keyframes)
+            prompt_embeds, tags = self.encode_prompt(prompt, keyframes=keyframes, references=references)
             # Reading the encode back waits for the encoder (0.05 s of a 10 s clip), so a request pays it only once
             # it has repeated. The encoder's gather leaves the same rows on every device: one copy stands for all.
             kept = (local_device_to_torch(prompt_embeds), tags) if seen else None
@@ -3085,7 +3110,7 @@ class MiniMaxH3Pipeline(PipelineAPIMixin):
 
         # 2. Text, plus one vision block per image reference and one per merged frame pair of a video.
         with self._track_cache_misses(on_event, "encoder"):
-            prompt_embeds, text_token_tags = self.encode_prompt(prompt, references=prepared)
+            prompt_embeds, text_token_tags = self._encode_request_prompt("ref2va", prompt, [], prepared)
 
         scheduler, audio_scheduler = self._build_schedulers(num_inference_steps)
 

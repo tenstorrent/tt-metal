@@ -357,7 +357,7 @@ def _frame_request(
     pipeline.transformer_config, pipeline.arena_caps = {"patch_size": PATCH}, pipeline_minimax_h3.MiniMaxH3ArenaCaps()
     pipeline.vae_config = SimpleNamespace(spatial_compression_ratio=16, latent_channels=CHANNELS)
     pipeline.audio_config["latent_channels"] = 3
-    pipeline.encode_prompt = lambda prompt, keyframes: (None, torch.ones(7, dtype=torch.long))
+    pipeline.encode_prompt = lambda prompt, keyframes, references=(): (None, torch.ones(7, dtype=torch.long))
     monkeypatch.setenv(PROMPT_REUSE_ENV, "0")  # the encode is a stand-in: nothing to keep
     pipeline._lowres_weights = lambda: weights
     if log is not None:

@@ -6,6 +6,7 @@
 
 from types import SimpleNamespace
 
+import numpy as np
 import pytest
 import torch
 from PIL import Image
@@ -20,7 +21,7 @@ def _keyframe(red=0, size=(32, 16)):
 def _fake_pipeline(monkeypatch):
     fake = SimpleNamespace(_prompt_reuse={}, mesh_device="mesh", encoded=[], read_back=[], _log=lambda message: None)
 
-    def encode_prompt(prompt, *, keyframes=()):
+    def encode_prompt(prompt, *, keyframes=(), references=()):
         fake.encoded.append(prompt)
         return ("device", prompt), torch.full((3,), len(fake.encoded))
 
@@ -69,6 +70,38 @@ def test_a_request_keeps_its_encode_once_it_repeats_and_uploads_it_from_then_on(
     assert pm.MiniMaxH3Pipeline._encode_request_prompt(fake, "fl2va", "a cat", [_keyframe()])[1].tolist() == [2, 2, 2]
     assert _encode(fake, "a cat", [_keyframe(1)]) == ("device", "a cat")
     assert fake.encoded == ["a cat", "a cat", "a cat"] and fake.read_back == ["a cat"]
+
+
+def _reference(kind="image", red=0, has_audio=False, num_frames=24):
+    if kind == "image":
+        return pm.MiniMaxH3PreparedReference(kind=kind, image=_keyframe(red))
+    frames = np.full((num_frames, 16, 32, 3), red, np.uint8) if kind == "video" else None
+    return pm.MiniMaxH3PreparedReference(kind=kind, has_audio=has_audio, frames=frames)
+
+
+def test_a_reference_request_reuses_its_encode_until_its_prompt_or_a_reference_changes(monkeypatch):
+    monkeypatch.delenv(pm._PROMPT_REUSE_ENV, raising=False)
+    fake = _fake_pipeline(monkeypatch)
+
+    def encode(prompt, references):
+        return pm.MiniMaxH3Pipeline._encode_request_prompt(fake, "ref2va", prompt, [], references)[0]
+
+    picture, video, sound = _reference(), _reference("video"), _reference("audio", has_audio=True)
+    same = [picture, video, sound]
+    assert encode("a cat", same) == encode("a cat", same) == ("device", "a cat")
+    assert encode("a cat", same) == encode("a cat", same) == ("uploaded", "a cat", "mesh")
+    changed = {
+        "prompt": ("a dog", same),
+        "picture pixels": ("a cat", [_reference(red=1), video, sound]),
+        "video pixels": ("a cat", [picture, _reference("video", red=1), sound]),
+        "video length": ("a cat", [picture, _reference("video", num_frames=36), sound]),
+        "soundtrack label": ("a cat", [picture, _reference("video", has_audio=True), sound]),
+        "order": ("a cat", [video, picture, sound]),
+        "count": ("a cat", [picture, video]),
+    }
+    for what, (prompt, references) in changed.items():
+        assert encode(prompt, references) == ("device", prompt), what
+    assert len(fake.encoded) == 2 + len(changed) and fake.read_back == ["a cat"]
 
 
 def test_the_oldest_of_five_requests_is_forgotten(monkeypatch):
