@@ -40,6 +40,11 @@ HostTensor host_tensor_from_buffer_with_topology(
 MeshTensor mesh_tensor_from_buffer_with_topology(
     distributed::MeshBuffer mesh_buffer, TensorSpec spec, TensorTopology topology);
 
+// The same from the shared_ptr MeshBuffer::create returns: the MeshBuffer is not moved into a new allocation.
+// NOLINTNEXTLINE(readability-redundant-declaration)
+MeshTensor mesh_tensor_from_buffer_with_topology(
+    std::shared_ptr<distributed::MeshBuffer> mesh_buffer, TensorSpec spec, TensorTopology topology);
+
 // NOLINTNEXTLINE(readability-redundant-declaration)
 MeshTensor allocate_mesh_tensor_on_device_with_topology(
     distributed::MeshDevice& mesh_device, TensorSpec spec, TensorTopology topology);

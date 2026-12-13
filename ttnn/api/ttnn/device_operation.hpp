@@ -431,21 +431,31 @@ ProgramCacheLookup look_up_program_cache(
     }
     // The cache key is the 64-bit hash plus an exact canonical encoding; a hash collision is
     // resolved by std::unordered_map's own operator== on the canonical part (issue #45821).
+    // The tensors' coordinates once for the hash and the canonical key; the key built in a per-thread buffer and
+    // looked up as a view, so a hit allocates nothing; a miss copies it into lookup.key (the key it is cached under).
+    std::vector<ttnn::MeshCoordinate> coords;
     {
         TT_HOST_TIMING_SCOPE(CacheHash);
-        lookup.key.hash =
-            mesh_device_operation_t::compute_mesh_workload_hash(mesh_device, operation_attributes, tensor_args);
+        coords = mesh_device_operation_utils::extract_tensor_coordinates(tensor_args, mesh_device);
+        lookup.key.hash = mesh_device_operation_t::compute_mesh_workload_hash(operation_attributes, tensor_args, coords);
     }
+    thread_local std::string canonical_buffer;
     {
         TT_HOST_TIMING_SCOPE(CacheCanonical);
-        lookup.key.canonical = mesh_device_operation_t::compute_mesh_workload_canonical_key(
-            mesh_device,
+        canonical_buffer.clear();
+        mesh_device_operation_t::append_mesh_workload_canonical_key(
+            canonical_buffer,
             ttsl::get_type_name<typename mesh_device_operation_t::device_operation_t>(),
             operation_attributes,
-            tensor_args);
+            tensor_args,
+            coords);
     }
-    lookup.entry = program_cache.find(lookup.key);
+    lookup.entry = program_cache.find(
+        tt::tt_metal::program_cache::detail::ProgramCacheKeyView{lookup.key.hash, canonical_buffer});
     lookup.hit = lookup.entry != nullptr;
+    if (!lookup.hit) {
+        lookup.key.canonical = canonical_buffer;
+    }
     if (!lookup.hit && !program_cache.cache_misses_allowed()) {
         auto op_name = get_operation_name<mesh_device_operation_t>(operation_attributes);
         TT_THROW("Device operation \"{}\": program cache miss occurred, but cache misses are forbidden", op_name);
@@ -522,8 +532,10 @@ void launch_operation_with_adapter(
     if (ttnn::graph::GraphProcessor::has_active_instance()) {
         auto& program_cache = mesh_device->get_program_cache();
         // Prefer the cached index; select only when the miss was not inserted (NO_DISPATCH).
+        // (a hit's key holds no canonical part: its entry is in lookup.entry)
         const std::size_t program_factory_index =
-            (program_cache.is_enabled() && program_cache.contains(lookup.key))
+            lookup.hit ? lookup.entry->program_factory_index
+            : (program_cache.is_enabled() && program_cache.contains(lookup.key))
                 ? program_cache.get(lookup.key).program_factory_index
                 : mesh_device_operation_t::select_program_factory(operation_attributes, tensor_args).index();
         auto program_factory =

@@ -138,7 +138,9 @@ public:
     BufferShardingArgsImpl& impl();
 
 private:
-    std::unique_ptr<BufferShardingArgsImpl> impl_;
+    // Copy-on-write: copies share the impl (buffer configs are copied several times per buffer); the non-const impl()
+    // first gives this object an impl of its own when it is shared.
+    std::shared_ptr<BufferShardingArgsImpl> impl_;
 };
 
 bool is_sharded(const TensorMemoryLayout& layout);

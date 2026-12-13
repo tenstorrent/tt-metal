@@ -2,6 +2,7 @@
 //
 // SPDX-License-Identifier: Apache-2.0
 
+#include <utility>
 #include <tt-metalium/tensor/spec/tensor_spec.hpp>
 #include <tt-metalium/tensor/tensor_types.hpp>
 #include <tt-metalium/experimental/per_core_allocation/memory_config.hpp>
@@ -166,9 +167,9 @@ bool can_shape_fits_shard_grid(const TensorLayout& tensor_layout, const Shape& l
 TensorSpec::TensorSpec(tt::tt_metal::Shape logical_shape, TensorLayout tensor_layout) :
     logical_shape_(std::move(logical_shape)),
     tensor_layout_(std::move(tensor_layout)),
-    cached_padded_shape_(tensor_layout_.impl().compute_padded_shape(logical_shape_)),
-    cached_logical_2d_shape_(tensor_layout_.impl().compute_logical_2d_shape(logical_shape_)),
-    cached_physical_shape_(tensor_layout_.impl().compute_physical_shape(logical_shape_)) {
+    cached_padded_shape_(std::as_const(tensor_layout_).impl().compute_padded_shape(logical_shape_)),
+    cached_logical_2d_shape_(std::as_const(tensor_layout_).impl().compute_logical_2d_shape(logical_shape_)),
+    cached_physical_shape_(std::as_const(tensor_layout_).impl().compute_physical_shape(logical_shape_)) {
     auto shard_grid_fit_error = CMAKE_UNIQUE_NAMESPACE::get_shape_fits_shard_grid_error(tensor_layout_, logical_shape_);
     TT_FATAL(!shard_grid_fit_error.has_value(), "{}", shard_grid_fit_error);
     CMAKE_UNIQUE_NAMESPACE::validate_dtype_and_layout(data_type(), layout());

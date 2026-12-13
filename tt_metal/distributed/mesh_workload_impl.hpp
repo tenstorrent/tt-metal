@@ -99,6 +99,9 @@ private:
     friend class tt::tt_metal::Program;
 
     bool use_prefetcher_cache_ = false;
+    // (mesh device id, sub-device manager id) whose dispatch commands every program already has: re-enqueues skip
+    // generate_dispatch_commands' per-program build-key, cache and map checks (the cached sequences are never erased).
+    std::optional<std::pair<int, uint64_t>> dispatch_commands_generated_for_;
 
 public:
     // Main User-Facing API building blocks

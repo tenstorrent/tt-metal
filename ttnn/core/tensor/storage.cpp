@@ -106,13 +106,21 @@ struct DeviceStorage::MeshTensorHolder {
     }
 };
 
-DeviceStorage::DeviceStorage() : mesh_tensor_holder_(std::make_shared<MeshTensorHolder>()) {}
+// Moved-from (and default) DeviceStorages share one never-allocated holder: a DeviceStorage is moved several times while
+// a Tensor is built, and a fresh empty holder per moved-from object cost a heap allocation per move. Sharing it is safe:
+// a holder only changes state from Allocated (deallocate, release_mesh_tensor), and this one is never Allocated.
+const std::shared_ptr<DeviceStorage::MeshTensorHolder>& DeviceStorage::empty_mesh_tensor_holder() {
+    static const auto empty_holder = std::make_shared<MeshTensorHolder>();
+    return empty_holder;
+}
+
+DeviceStorage::DeviceStorage() : mesh_tensor_holder_(empty_mesh_tensor_holder()) {}
 
 DeviceStorage::DeviceStorage(DeviceStorage&& other) noexcept :
     mesh_tensor_holder_(std::move(other.mesh_tensor_holder_)),
     coords_(std::move(other.coords_)),
     root_mesh_tensor_holder_(std::move(other.root_mesh_tensor_holder_)) {
-    other.mesh_tensor_holder_ = std::make_shared<MeshTensorHolder>();
+    other.mesh_tensor_holder_ = empty_mesh_tensor_holder();
 }
 
 DeviceStorage& DeviceStorage::operator=(DeviceStorage&& other) noexcept {
@@ -120,7 +128,7 @@ DeviceStorage& DeviceStorage::operator=(DeviceStorage&& other) noexcept {
         mesh_tensor_holder_ = std::move(other.mesh_tensor_holder_);
         coords_ = std::move(other.coords_);
         root_mesh_tensor_holder_ = std::move(other.root_mesh_tensor_holder_);
-        other.mesh_tensor_holder_ = std::make_shared<MeshTensorHolder>();
+        other.mesh_tensor_holder_ = empty_mesh_tensor_holder();
     }
     return *this;
 }

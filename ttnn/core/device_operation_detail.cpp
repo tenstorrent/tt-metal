@@ -50,6 +50,23 @@ compute_output_placements_and_shape(const std::vector<std::reference_wrapper<con
 
     TT_FATAL(!tensors.empty(), "Cannot compute output placements and shape with no tensors");
 
+    // Every tensor fully replicated over one distribution shape (any single-device run, replicated meshes): the loop
+    // below would give that shape with every placement Replicate; return it without its vectors and map.
+    {
+        const auto& first_shape = tensors.front().get().tensor_topology().distribution_shape();
+        bool uniform = true;
+        for (const auto& tensor_ref : tensors) {
+            if (!is_fully_replicated(tensor_ref.get()) ||
+                tensor_ref.get().tensor_topology().distribution_shape() != first_shape) {
+                uniform = false;
+                break;
+            }
+        }
+        if (uniform) {
+            return {ttsl::SmallVector<Placement>(first_shape.dims(), Replicate{}), first_shape};
+        }
+    }
+
     std::vector<std::reference_wrapper<const Tensor>> sharded_tensors;
     sharded_tensors.reserve(tensors.size());
     for (const auto& tensor_ref : tensors) {

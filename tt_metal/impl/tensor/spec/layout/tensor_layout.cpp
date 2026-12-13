@@ -437,26 +437,22 @@ tt::tt_metal::Shape TensorLayoutImpl::compute_padded_shape(const tt::tt_metal::S
 
 TensorLayout::TensorLayout(
     DataType dtype, const PageConfig& page_config, const MemoryConfig& memory_config, const Alignment& alignment) :
-    impl_(std::make_unique<TensorLayoutImpl>(dtype, page_config, memory_config, alignment)) {}
+    impl_(std::make_shared<TensorLayoutImpl>(dtype, page_config, memory_config, alignment)) {}
 
 TensorLayout::~TensorLayout() = default;
 
-TensorLayout::TensorLayout(const TensorLayout& other) :
-    impl_(other.impl_ ? std::make_unique<TensorLayoutImpl>(*other.impl_) : nullptr) {}
+TensorLayout::TensorLayout(const TensorLayout& other) = default;
 
-TensorLayout& TensorLayout::operator=(const TensorLayout& other) {
-    if (this == &other) {
-        return *this;
-    }
-    impl_ = other.impl_ ? std::make_unique<TensorLayoutImpl>(*other.impl_) : nullptr;
-    return *this;
-}
+TensorLayout& TensorLayout::operator=(const TensorLayout& other) = default;
 
 TensorLayout::TensorLayout(TensorLayout&& other) noexcept = default;
 TensorLayout& TensorLayout::operator=(TensorLayout&& other) noexcept = default;
 
 TensorLayoutImpl& TensorLayout::impl() {
     TT_FATAL(impl_ != nullptr, "TensorLayout is in a moved-from state.");
+    if (impl_.use_count() > 1) {
+        impl_ = std::make_shared<TensorLayoutImpl>(*impl_);  // copy on write
+    }
     return *impl_;
 }
 
@@ -495,7 +491,9 @@ TensorLayout TensorLayout::with_memory_config(MemoryConfig memory_config) const 
     return result;
 }
 
-bool TensorLayout::operator==(const TensorLayout& other) const { return impl() == other.impl(); }
+bool TensorLayout::operator==(const TensorLayout& other) const {
+    return &impl() == &other.impl() || impl() == other.impl();
+}
 bool TensorLayout::operator!=(const TensorLayout& other) const { return impl() != other.impl(); }
 
 std::tuple<const DataType&, const PageConfig&, const MemoryConfig&, const Alignment&> TensorLayout::attribute_values()

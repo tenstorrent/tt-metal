@@ -176,6 +176,8 @@ private:
         distributed::MeshDevice& mesh_device, TensorSpec spec, TensorTopology topology);
     friend MeshTensor mesh_tensor_from_buffer_with_topology(
         distributed::MeshBuffer mesh_buffer, TensorSpec spec, TensorTopology topology);
+    friend MeshTensor mesh_tensor_from_buffer_with_topology(
+        std::shared_ptr<distributed::MeshBuffer> mesh_buffer, TensorSpec spec, TensorTopology topology);
 
     // Internal constructor for transition. Use the from_buffer factory or allocate_on_device
     // to build a MeshTensor.

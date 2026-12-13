@@ -36,6 +36,12 @@ MeshTensor mesh_tensor_from_buffer_with_topology(
         std::make_shared<distributed::MeshBuffer>(std::move(mesh_buffer)), std::move(spec), std::move(topology));
 }
 
+MeshTensor mesh_tensor_from_buffer_with_topology(
+    std::shared_ptr<distributed::MeshBuffer> mesh_buffer, TensorSpec spec, TensorTopology topology) {
+    TT_FATAL(mesh_buffer != nullptr, "mesh_tensor_from_buffer_with_topology: null MeshBuffer");
+    return MeshTensor(std::move(mesh_buffer), std::move(spec), std::move(topology));
+}
+
 MeshTensor allocate_mesh_tensor_on_device_with_topology(
     distributed::MeshDevice& mesh_device, TensorSpec spec, TensorTopology topology) {
     // Catch-all guard enforced at the device-binding boundary so any path that produces an FP8 tensor on

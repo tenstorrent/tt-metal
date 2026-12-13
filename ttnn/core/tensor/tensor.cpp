@@ -119,11 +119,17 @@ Tensor& Tensor::operator=(Tensor&& other) noexcept {
 }
 
 Tensor::~Tensor() {
-    if (tt::tt_metal::experimental::host_timing::g_enabled && tensor_attributes != nullptr &&
-        tensor_attributes.use_count() == 1 && std::holds_alternative<DeviceStorage>(tensor_attributes->get_storage())) {
-        // The last owner of a device tensor: its buffer free and the attributes' destruction.
-        TT_HOST_TIMING_SCOPE(TensorDeallocate);
-        this->deallocate_impl(/*force=*/false);
+    if (tensor_attributes != nullptr && tensor_attributes.use_count() == 1 &&
+        !tt::tt_metal::GraphTracker::instance().is_enabled()) {
+        // The last owner of the attributes: destroying them frees the device memory exactly when deallocate() would
+        // (this storage the sole owner of it), without the tombstone deallocate() leaves for other owners (a TensorSpec
+        // and TensorTopology copy). Graph tracking takes deallocate_impl, which records the free.
+        if (tt::tt_metal::experimental::host_timing::g_enabled &&
+            std::holds_alternative<DeviceStorage>(tensor_attributes->get_storage())) {
+            TT_HOST_TIMING_SCOPE(TensorDeallocate);
+            tensor_attributes.reset();
+            return;
+        }
         tensor_attributes.reset();
         return;
     }

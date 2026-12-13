@@ -464,7 +464,7 @@ Tensor view_device(const Tensor& input_tensor, const Shape& new_logical_shape, c
             input_buffer.address());
 
         MeshTensor view_mesh_tensor = mesh_tensor_from_buffer_with_topology(
-            std::move(*view_mesh_buffer), new_spec, input_tensor.tensor_topology());
+            std::move(view_mesh_buffer), new_spec, input_tensor.tensor_topology());
         DeviceStorage view_storage(input_tensor.device_storage(), std::move(view_mesh_tensor));
         return Tensor(std::move(view_storage));
     }
@@ -478,7 +478,7 @@ Tensor view_device(const Tensor& input_tensor, const Shape& new_logical_shape, c
             input_buffer.global_config(), new_device_config, input_buffer.device(), input_buffer.address());
 
         MeshTensor view_mesh_tensor = mesh_tensor_from_buffer_with_topology(
-            std::move(*view_mesh_buffer), new_spec, input_tensor.tensor_topology());
+            std::move(view_mesh_buffer), new_spec, input_tensor.tensor_topology());
         DeviceStorage view_storage(input_tensor.device_storage(), std::move(view_mesh_tensor));
         return Tensor(std::move(view_storage));
     }
@@ -515,7 +515,7 @@ Tensor view_device(const Tensor& input_tensor, const Shape& new_logical_shape, c
 
     ttnn::DeviceStorage view_storage(
         input_tensor.device_storage(),
-        mesh_tensor_from_buffer_with_topology(std::move(*view_mesh_buffer), new_spec, input_tensor.tensor_topology()));
+        mesh_tensor_from_buffer_with_topology(std::move(view_mesh_buffer), new_spec, input_tensor.tensor_topology()));
     return Tensor(std::move(view_storage));
 }
 
@@ -565,7 +565,7 @@ Tensor unchecked_reinterpret_layout(const Tensor& input_tensor, Layout target_la
         input_buffer.device(),
         input_buffer.address());
 
-    MeshTensor reinterpreted = mesh_tensor_from_buffer_with_topology(std::move(*new_mesh_buffer), new_spec, topology);
+    MeshTensor reinterpreted = mesh_tensor_from_buffer_with_topology(std::move(new_mesh_buffer), new_spec, topology);
     DeviceStorage reinterpreted_storage(input_tensor.device_storage(), std::move(reinterpreted));
     return Tensor(std::move(reinterpreted_storage));
 }
