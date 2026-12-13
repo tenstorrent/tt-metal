@@ -71,3 +71,37 @@ State at 09:00 PST 12-13 (run 6995):
 - 09:09 PST: `tail1771` detached (tt-project/t1771/tail1771.sh <run dir>): waits for post1771's rc file; if the finisher
   ended 75 it starts fin, eq and post again by itself (at most 20 tries). The hand-off waits on
   `ttp detach --check tt-project/state/runs/6995/tail1771.rc` (rc 0: rows, pairs and sheets are there; 1: read the logs).
+
+## State at 09:18 PST (run 7003, woken by the spec's update of message id 5339)
+
+- Nothing new rendered. fin1771 is at step `pack`: it waits for the yyz2-d30u08 lock (exclusive, so no CPU step of ours
+  runs beside another task's timing job), held by task 1770's chain1770 since 09:10 PST, 1 ahead of us. Then 3 packs
+  (the 3 small + 2 full clips) cross the slow route; as-served frames are task 1712's (sha256 equal), reuse done 09:11.
+  tail1771 restarts fin, eq and post after a busy lock. Wait check: `ttp detach --check tt-project/state/runs/6995/tail1771.rc`.
+- The update adds two things to the ROWS note and one to the serving note:
+  1. Stage split of the 3 small + 2 full clip (from SECONDS.md, device job t1771-em-b1771-1-165810, residue 0.000 on
+     each seed): seed 44: 3 x 0.664 (1.99) + 2 x 1.873 (3.75) + upscale 0.30 + between forwards 0.25 + encodes 0.47 +
+     decodes 1.55 + rest 0.07 = 8.36 s. Seed 42: 2.01 + 3.74 + 0.28 + 0.26 + 0.46 + 1.56 + 0.07 = 8.38 s. Seed 43:
+     2.00 + 3.72 + 0.30 + 0.27 + 0.47 + 1.56 + 0.06 = 8.38 s. Mean 8.37 s; as served 9.26 s; 4 + 2 9.07 s.
+  2. The gap line (target 8.0 s, message id 3131): 3 + 2 is 0.37 s over. Open cuts, seconds a clip:
+     - one small forward fewer (2 small + 2 full): about -0.67 s, estimated from this job's 0.664-0.670 s a small
+       forward, so about 7.70 s; not rendered, its picture is unknown.
+     - the learned upscale (0.28-0.30 s) with a trace: about -0.2 s, task 1329's estimate; the trace is not built.
+     - set-up between forwards: 0.25-0.27 s in the split clip against 0.06-0.10 s in one pass; up to about -0.17 s,
+       estimated; no cut built.
+     - encodes 0.46-0.47 s (0.35-0.36 s in one pass): the text encode (0.37 s) is saved only from the third equal
+       request (task 1329: 0.385 to 0.019 s); a stream sends new pictures, and this job encoded the text anew each clip.
+     - decodes 1.55-1.56 s: tile overlap 32 is on already; read-back and join measured as no cut (task 1329).
+     - measured and missed, not open: one full forward fewer (3 small + 1 full: 7.53 s on 12-05, task 1316, missed the
+       rule on seed 44; 4 small + 1 full missed on both seeds); Sol attention on late forwards (flicker up, task 1316);
+       one pass at 3 full forwards (detail down).
+     - Left: 0.37 s. The two host-side estimates sum to about 0.37 s at best; a safe margin under 8.0 s needs one
+       small forward fewer, which needs its own render and rows.
+  3. The note to the serving project (`ttp note --reply 41be99d1121d657c`) says: serving a split recipe for first+last
+     and stream clips goes on the owner's agent's word after the serving project's one-box proof and the agent's look.
+     It names no other hold (memory: fact-correction-message-id-5339-09-01-pst-12-13-the-u.md).
+- Next: when the wait check exits 0, read measures/em-b1771/TABLE.md and eq/EQ.md under
+  /home/smarton/fasth3/data/stream-3p2, verdict per figure and seed by RULE-1771.txt (as-served spreads in the section
+  above), `ROWS stream 3+2:` note with 1 and 2, the reply with 3, `SENT stream 3+2:` note, `ttp obligation receipt o779`,
+  remove this task's files on the box under its lock (own files only, `find -xdev`), `ttp machines change close 9961`,
+  hand off done with `message` and cells stream32-s42, stream32-s43, stream32-s44, stream32-seconds.
