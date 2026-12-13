@@ -256,14 +256,24 @@ inline constexpr __attribute__((always_inline)) hal::Operation acquire_operation
     return hal::detail::make_operation(TT_OP_ATGETM(hal::to_underlying(mutex)));
 }
 
-/** @brief Acquire a compile-time-selected mutex with one immediate ATGETM. */
+/**
+ * @brief Acquire a compile-time-selected mutex with one immediate ATGETM.
+ *
+ * @note Re-entrant per thread (non-counted: one ATRELM releases it). Any preceding STALLWAIT must
+ *       include STALL_SYNC, or ATGETM can slip past the wait and stall while holding the mutex.
+ */
 template <Mutex M>
 inline __attribute__((always_inline)) void acquire()
 {
     hal::detail::run_immediate<acquire_operation<M>()>();
 }
 
-/** @brief Acquire a runtime-selected mutex through the Tensix instruction buffer. */
+/**
+ * @brief Acquire a runtime-selected mutex through the Tensix instruction buffer.
+ *
+ * @note Re-entrant per thread (non-counted: one ATRELM releases it). Any preceding STALLWAIT must
+ *       include STALL_SYNC, or ATGETM can slip past the wait and stall while holding the mutex.
+ */
 inline __attribute__((always_inline)) void acquire(const Mutex mutex)
 {
     hal::run(acquire_operation(mutex));
@@ -284,14 +294,22 @@ inline constexpr __attribute__((always_inline)) hal::Operation release_operation
     return hal::detail::make_operation(TT_OP_ATRELM(hal::to_underlying(mutex)));
 }
 
-/** @brief Release a compile-time-selected mutex with one immediate ATRELM. */
+/**
+ * @brief Release a compile-time-selected mutex with one immediate ATRELM.
+ *
+ * @note Has no effect if the issuing thread does not currently hold the mutex.
+ */
 template <Mutex M>
 inline __attribute__((always_inline)) void release()
 {
     hal::detail::run_immediate<release_operation<M>()>();
 }
 
-/** @brief Release a runtime-selected mutex through the Tensix instruction buffer. */
+/**
+ * @brief Release a runtime-selected mutex through the Tensix instruction buffer.
+ *
+ * @note Has no effect if the issuing thread does not currently hold the mutex.
+ */
 inline __attribute__((always_inline)) void release(const Mutex mutex)
 {
     hal::run(release_operation(mutex));
@@ -571,6 +589,10 @@ struct MutexAcquire
 {
     Mutex selector;
 
+    constexpr explicit MutexAcquire(const Mutex selector) : selector(selector)
+    {
+    }
+
     constexpr hal::Operation operation() const
     {
         return mutex::acquire_operation(selector);
@@ -581,6 +603,10 @@ struct MutexAcquire
 struct MutexRelease
 {
     Mutex selector;
+
+    constexpr explicit MutexRelease(const Mutex selector) : selector(selector)
+    {
+    }
 
     constexpr hal::Operation operation() const
     {
