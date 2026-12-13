@@ -137,3 +137,20 @@ Next step: drive1768.py and job1768.sh changed to that case, send1768.sh (one jo
 `ttp detach hf1768 --idle-ok ...`; ledger entry for yyz2-d30u08; `ttp obligation progress o772` by 11:20 PST; hand off
 `waiting`. When the row reads: note `ROWS hf ref2v confirm: confirms|does not confirm ...`, one reply to the serving
 project (`ttp note --reply bcf088e01e1a5835`), receipt o772, result.json.
+
+## State at 10:12 PST 12-13 (7th compaction; the sender is written, launch is next)
+
+- Done: drive1768.py and job1768.sh changed to the serving project's exact case (sheet as reference, then the start
+  picture with anchor "first", 9 grid points = 8 forwards, seeds 44, 42, 43, no negative prompt); read1768.py written
+  (the serving project's dark.py measure against raw frame 0 and against the cover-cropped start picture; self-test ok,
+  picture crop ok); send1768.sh written (one job only: waits for the chains of tasks 1771, 1773, 1762, then occupancy,
+  then `ttp lock yyz2-d30u08`, stages tree-cbe00d7cae34 with --link-dest, runs job1768.sh detached on the box for at
+  most 570 s, pulls d2.npz and the log, books the box seconds, runs read1768.py).
+- The chains of tasks 1771, 1773 and 1762 had ended with rc 0 at 10:05 PST (`ttp detach --check` on their rc files).
+- Next: ledger entry for the box, `ttp detach hf1768 --idle-ok "waits on the yyz2-d30u08 lock" -- bash
+  tt-project/t1768/send1768.sh chain`, `ttp obligation progress o772`, hand off `waiting` on the detach rc.
+- At the wake: read /home/smarton/fasth3/data/hf-ref2v-dark/out/tip/read.jsonl (lines `T1768 READ`) and
+  jobs/hf1768-tip.log; note `ROWS hf ref2v confirm: confirms|does not confirm ...` (seed 44, frames 24 and 120, against
+  raw frame 0 and against the start picture; the serving project's rows beside: seed 44 f24 shadows/highlights
+  -6.8/-6.2, mean -8.5, f120 mean -9.6); one reply `ttp note --reply bcf088e01e1a5835` with the row and thanks;
+  `ttp obligation receipt o772`; final result.json. No second job, no authors' render, no code task.

@@ -18,12 +18,13 @@ off) X="MINIMAX_H3_AGMM_MODE=accurate MINIMAX_H3_QKV_MM_FIDELITY=hifi4 MINIMAX_H
 *) echo "mode served|off"; exit 2 ;;
 esac
 [ ! -e $T/HOLD ] && [ ! -e $T/NOT-USABLE ] || { echo "HOLD or NOT-USABLE"; exit 75; }
-for f in $DRV $Q/in/sheet.jpg $Q/in/prompt_h3.txt $W/COMMIT $W/pytest.ini $B/build_Release/lib $AD \
+for f in $DRV $Q/in/sheet.jpg $Q/in/first.jpg $Q/in/prompt_h3.txt $W/COMMIT $W/pytest.ini $B/build_Release/lib $AD \
   $T/models/minimax-h3/transformer_ref $T/models/minimax-h3/text_encoder $T/models/minimax-h3/vae $T/models/minimax-h3/audio_vae $T/venv/bin/python; do
   [ -e $f ] || { echo "missing $f"; exit 3; }
 done
 [ "$(cut -c1-12 $W/COMMIT)" = cbe00d7cae34 ] || { echo "tree"; exit 3; }
 [ "$(sha256sum $Q/in/sheet.jpg | cut -c1-16)" = 22166a0e46e56efb ] || { echo "sheet sha"; exit 3; }
+[ "$(sha256sum $Q/in/first.jpg | cut -c1-16)" = 809c50a1d4167126 ] || { echo "first sha"; exit 3; }
 mkdir -p $T/jobs/$TAG $Q/cwd $Q/out/$L $T/tmp/job $T/cache/jit $T/cache/dit $T/home
 exec 9> $T/job.lock; flock -n 9 || { echo "another job holds job.lock"; exit 75; }
 N=$(ls /dev/tenstorrent 2> /dev/null | grep -c '^[0-9]'); [ "$N" = 32 ] || { echo "CHIPS: $N of 32; nothing opened"; exit 4; }

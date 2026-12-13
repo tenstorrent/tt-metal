@@ -1,11 +1,12 @@
-# t1768 driver: HyperFlow 8 forwards, reference-to-video (one sheet picture, no anchor), 10 s 1344x768, seeds 42-44,
-# on a tree at the ltx-rt tip. It reads the mean luma of every decoded frame (raw frames, before any encode) with the
+# t1768 driver: HyperFlow 8 forwards, reference-to-video as the serving project sends its sheet case (the sheet as the
+# one reference picture, then the start picture as the anchored first frame; no negative prompt), 10 s 1344x768,
+# seeds 44, 42, 43, on a tree at the ltx-rt tip. No pin, luma fit or encode of the serving host is applied. It reads the mean luma of every decoded frame (raw frames, before any encode) with the
 # formula of tt-project/t1659/read1659.py: full-range luma = (Y - 16) / (219/255), mean over the frame less a 16 px
 # border. Rule: tt-project/t1768/RULE.txt. No time is reported: the wall of a clip is used only to fit the job's budget.
 #
 # Resumable: one row per seed in results.jsonl and a `done` file per seed; a missing weight leaf is converted and
 # written here (no guard), so the first job on a box with an empty cache may end after the load with no clip.
-# Env: T1768_ROOT (out dir), T1768_IN (sheet.jpg, prompt_h3.txt), T1768_ADAPTER, T1768_SEEDS, T1768_FRAMES,
+# Env: T1768_ROOT (out dir), T1768_IN (sheet.jpg, first.jpg, prompt_h3.txt), T1768_ADAPTER, T1768_SEEDS, T1768_FRAMES,
 #      T1768_DEADLINE (epoch seconds; 0: none), T1768_ARM, T1768_SHA.
 import json
 import os
@@ -27,7 +28,7 @@ from models.tt_dit.tests.models.minimax_h3.common_av import weights_dir
 ROOT = Path(os.environ["T1768_ROOT"])
 IN = Path(os.environ["T1768_IN"])
 ADAPTER = os.environ["T1768_ADAPTER"]
-SEEDS = [int(s) for s in os.environ.get("T1768_SEEDS", "42,43,44").split(",")]
+SEEDS = [int(s) for s in os.environ.get("T1768_SEEDS", "44,42,43").split(",")]
 FRAMES = int(os.environ.get("T1768_FRAMES", "243"))
 DEADLINE = float(os.environ.get("T1768_DEADLINE", "0") or 0)
 ARM = os.environ.get("T1768_ARM", "tip")
@@ -106,6 +107,7 @@ def _run(mesh_device):
         return
     prompt = (IN / "prompt_h3.txt").read_text().strip()
     sheet = Image.open(IN / "sheet.jpg").convert("RGB")
+    first = Image.open(IN / "first.jpg").convert("RGB")
     a = np.asarray(sheet).astype(np.float64)
     sheet_luma = float((0.299 * a[..., 0] + 0.587 * a[..., 1] + 0.114 * a[..., 2]).mean())
     t0 = time.time()
@@ -117,7 +119,7 @@ def _run(mesh_device):
     setup = {"kind": "load", "arm": ARM, "tree": SHA, "adapter": ADAPTER, "pipeline": type(pipeline).__name__,
              "hyperflow": getattr(pipeline, "hyperflow", None) is not None, "task": str(getattr(pipeline, "task", "?")),
              "video_shift": getattr(pipeline, "video_shift", None), "dit_fsdp": getattr(pipeline, "dit_fsdp", None),
-             "sheet_luma": round(sheet_luma, 2), "sheet_size": list(sheet.size), "prompt_chars": len(prompt),
+             "sheet_luma": round(sheet_luma, 2), "sheet_size": list(sheet.size), "first_size": list(first.size), "prompt_chars": len(prompt),
              "switches": {k: os.environ.get(k) for k in SWITCHES}}
     _append("setup.jsonl", setup)
     logger.info(f"T1768 loaded in {time.time() - t0:.0f} s: {json.dumps(setup)[:600]}")
@@ -145,8 +147,9 @@ def _run(mesh_device):
         st.clear()
         t1 = time.time()
         try:
-            result = pipeline(prompt, seed=seed, on_event=on_event, num_frames=FRAMES, height=H, width=W,
-                              references=[MiniMaxH3Reference(image=sheet)])
+            result = pipeline(prompt, num_frames=FRAMES, height=H, width=W, seed=seed, num_inference_steps=FORWARDS + 1,
+                              references=[MiniMaxH3Reference(image=sheet),
+                                          MiniMaxH3Reference(image=first, anchor="first")], on_event=on_event)
         except Stop:
             (ROOT / "stopped").write_text(f"in seed {seed} after {st.get('forwards')} forwards\n")
             return
