@@ -292,3 +292,24 @@ Next step (exact):
   `ROWS flash dense-tail full lines: ...`; write `rows/df/section.md`, run `python3 -I scripts/final.py` in
   `/home/smarton/fasth3/private/flash-still`; message.txt, summary.txt, metrics.json, followups.json; hand-off
   (`waiting` on `runs/7023/vb1762t2.rc`, wake standard, while the VBench rows are out; then rerun rows1762f.py).
+
+## State at 10:45 PST (run 7023, after the 4th compaction)
+- Done: `rows/df/rows.txt` built (sections 1-4, 6, 7; section 5 VBench reads "(not yet)" on 9 rows); 9 of 9 sheets
+  `sheets/tail-T2-*` looked at (no smear, pasted panel, blur or lost identity; text T2 paints another scene, not a
+  miss); note `ROWS flash dense-tail full lines: ...` sent at 10:41 PST (text in `note-df.txt`; the progress line on
+  o749 says 10:47 PST by a slip, 10:41 PST is right); `rows/df/section.md` written and TABLE.md rebuilt
+  (`python3 -I scripts/final.py`: 494 lines, 0 PENDING).
+- T2 (DsssDD) full lines, the read: seconds hold (1.73-2.70 s saved on 9 of 9; text 11.42-11.75 s, first+last
+  12.80-13.10 s); first+last holds flicker, background (1.02, 0.85, 0.64) and brightness on 3 of 3; text flicker at
+  crf 23 is under Console's on 6 of 6 but over 1.10 x stock on 5 of 6 (0.99, 1.43, 1.80, 1.92, 2.03, 2.21) and the
+  background bar misses on 3 of 6 (library s42 1.33, doorstep s42 and s43 1.30). By RULE.txt T2 does not hold
+  stock's picture on text. No preset, nothing to the serving project.
+- Out: VBench of T2 (`vb1762t2`, `runs/7023/vb1762t2.rc`; at 10:43 PST running, 12 logs, 0 with a `VB ` line).
+- Hand-off files rewritten for the whole answer: message.txt, summary.txt, metrics.json, followups.json,
+  waiting.json; placeholder `VBT2` stands where T2's VBench row goes (result1762.py refuses `done` while it is there).
+- Next, when `ttp detach --check tt-project/state/runs/7023/vb1762t2.rc` passes: `python_env/bin/python -I
+  tt-project/t1762/rows1762f.py > /home/smarton/fasth3/private/flash-still/rows/df/rows.txt`; read its section 5;
+  rebuild `rows/df/section.md` (rows.txt sections as "### " headings and "- " bullets under the heading, job line and
+  note-df.txt lines) and run `python3 -I scripts/final.py` in `/home/smarton/fasth3/private/flash-still`; send the
+  note `ROWS flash dense-tail VBench: ...`; replace `VBT2` in message.txt and summary.txt; `ttp obligation receipt
+  o749 "<evidence>"`; `tp-commit`; `python3 -I tt-project/t1762/result1762.py <run dir> done`.
