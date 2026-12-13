@@ -267,3 +267,23 @@ level rows of man-card8 and woman-card8 (lufs1763.py with those labels, leveltab
 pier-cardp7, man-v1tp7 against the rows on record, the similarity from D/out/<label>/measures, `ROWS card level:` and
 the note on 2b9d3a9ed93d77b2 (verdict; what serving does; the camera-motion point for its A/B on f201); (3) job d's
 rows when t1763dposts.done exists; (4) obligation o740 progress, tp-commit, result.json.
+
+## Task #1763 state at 07:52 PST 12-13 (run 6975, 8th compaction: hand-off `waiting` on the chain)
+
+Done since 07:40 PST:
+- Job c (card file, 8 forwards, Euler, one pass) ended rc 0 at 07:38:53 PST (job 318 s; load1 5.57-6.70). Seconds from `out/<label>/results.jsonl`:
+  man va-s42/43/44 17.32/17.12/17.13 s; man vb-s42/43/44 17.37/17.15/17.16 s; woman va-s42/43/44 17.41/17.16/17.14 s.
+  First step 2.13-2.16 s, the other seven 1.908-1.914 s each; stages encoder 0.33, vae_encode 0.01 (0.19 on an arm's first clip), audio 0.06, vae 1.19.
+  reconcile (steady clip): 2.13 + 7 x 1.909 = 15.50 s denoise + 1.59 s stages + 0.04 s untracked = 17.13 s.
+  gap: 17.14 s against the first+last twin's 13.06 s = 4.08 s over (line 0.5 s); against the 6-forward card rows (13.32 s) +3.82 s = 2 x 1.909 s. Open cut: none that keeps 8 forwards; 6 forwards is the served count.
+- Similarity, words, picture lines and level of job c's clips: NOT read yet. Its posts (in the chain) were still waiting for a cpu hold of the box at 07:49 PST (task #1761's device jobs hold it back to back).
+- Card's ComfyUI workflow read (LokkenJP/TenEros_Max_optimized_learned, folder SampleWorkFlowTwoPassOptimized/Newer Ref2va ErosMax, the three current JSONs, through a web-fetch subagent): no volume, gain, normalize, loudness or limiter node on the reference audio or on the output audio; no strength on audio references; `lcm` sampler, `simple` scheduler, 8 steps, shift video 12 / audio 3, BasicGuider (no cfg, no audio guidance), SLA sparsity keep 13 %, start 0.2; second pass: latent upscaler, `linear_quadratic`, 3 steps, denoise 0.3; the saved audio is decoded from pass 1. So the card's workflow passes the reference at its own level as we do: on level no setting of ours differs from the card's. What differs: LCM against our Euler, 8 against our 6 forwards, the second pass (picture only; unrunnable for reference jobs on our tree).
+- Helpers: `tmp/shadow1763.sh <suffix> <pic>...` (tables of an arm through a shadow dir), `tmp/simrows1763.py <data dir> <label>...` (sA, sB, words, seconds per clip).
+
+Chain `t1763chainb` (detached; log and rc in tt-project/state/runs/6975/) still runs: c posts -> `t1763cposts.done` -> job e (+7 dB reference check) -> `t1763eposts.done` -> job d (LCM 8 and 12 forwards) -> `t1763dposts.done`.
+
+Exact next steps (the wake):
+1. After `t1763cposts.done`: `python3 -I tt-project/t1760/tmp/simrows1763.py $D man-card8 woman-card8 man-card woman-card` (rule C-voice: man vb-s42..44 by sB, woman va-s42..44 by sA, 2 of 3 at 0.68); `tt-project/t1760/tmp/shadow1763.sh 8 man woman` (picture lines: fixed-frame misses, frame 120 luma, background ratio against 1.10); level rows with lufs1763.py on yyz2-c31u02. Note `ROWS card settings:` and the reply on 2b9d3a9ed93d77b2 (under 950 characters).
+2. After `t1763eposts.done`: lufs1763.py for man-cardp7 pier-cardp7 man-v1tp7 against man-card pier-card man-v1t (va-s42..44): dB of the 7 that come through, peaks, similarity within 0.05; apply the rule above (>= 4 dB: the reference's level; < 2 dB: the file's own level). Note `ROWS card level:` and the note on 2b9d3a9ed93d77b2 with the verdict.
+3. After `t1763dposts.done`: `shadow1763.sh 8l man woman`, `shadow1763.sh 12l man`, simrows; a second settings note.
+4. `ttp obligation receipt o740` once the settings rows are delivered and checked; result.json with cells swap, settings-8fwd; settings-2pass unrunnable.
