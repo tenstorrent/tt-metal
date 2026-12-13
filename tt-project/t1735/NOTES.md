@@ -263,7 +263,7 @@ Next step, exactly:
      +3.15 s against the reference route without sound (6873 said "+3.0 s").
   2. ErosMax's new-voice +1.02 to +1.22 s (eros-ref) was measured with the audio encoder kept
      (`audio_encoder_evictable` False), not with the reload. No ErosMax row with the reload exists in this task; on
-     LightX2V the reload is about 2.1-2.5 s (job 712 against job 727; task 1707: 2.1-2.2 s).
+     LightX2V the reload is about 2.1-2.4 s (job 712 against job 727; task 1707: 2.1-2.2 s).
   3. LightX2V new voice with the encoder kept: +0.76 s is against the no-sound clip of the reference route (job 727
      has no first+last twin). That route without sound is 0.17-0.40 s slower than the first+last twin (job 712), so
      against first+last it is about +0.9 to +1.2 s (derived, not a row).
