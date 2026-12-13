@@ -201,7 +201,7 @@ def test_moe_tail_xy4(tokens, blocks, mesh_device, device_params, request, tmp_p
     step = tail_input(mesh, tokens, blocks, request)
     check = DeterminismMarker(mesh)
     if GLM:
-        # Exercise the DRAM path with every row marked live. Compare all 16 shards with the dense trace.
+        # Exercise packed metadata with every row marked live. Compare all 16 shards with the dense trace.
         metadata = ttnn.from_torch(
             torch.tensor([[[[0, 0, tokens]]]], dtype=torch.int64),
             dtype=ttnn.uint32,

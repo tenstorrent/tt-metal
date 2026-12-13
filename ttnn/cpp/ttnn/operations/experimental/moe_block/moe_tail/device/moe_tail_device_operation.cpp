@@ -94,9 +94,7 @@ void MoETailDeviceOperation::validate_on_program_cache_miss(
                 *args.shared_expert, "shared_expert", geometry.owned_rows * attributes.row_blocks, geometry.hidden_dim);
         }
         TT_FATAL(!args.w_up.has_value(), "moe_tail: a model without a latent takes no w_up");
-        TT_FATAL(
-            args.arrival.has_value() && args.staging.has_value(),
-            "moe_tail: the all-to-all's persistent words are missing");
+        TT_FATAL(args.arrival.has_value(), "moe_tail: the all-to-all's persistent words are missing");
     }
     if (args.output.has_value()) {
         TT_FATAL(

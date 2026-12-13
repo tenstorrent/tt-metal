@@ -186,7 +186,7 @@ uint32_t index_of(const std::vector<uint32_t>& values, uint32_t value) {
 }
 
 // The buffers the runtime args address, by source (common/args_table.hpp; nullptr: absent).
-std::array<Buffer*, 9> sources_of(const MoETailInputs& inputs, const Tensor& output) {
+std::array<Buffer*, 8> sources_of(const MoETailInputs& inputs, const Tensor& output) {
     const auto buffer_of = [](const std::optional<Tensor>& tensor) {
         return tensor.has_value() ? tensor->buffer() : nullptr;
     };
@@ -197,14 +197,13 @@ std::array<Buffer*, 9> sources_of(const MoETailInputs& inputs, const Tensor& out
         output.buffer(),
         inputs.ready.buffer(),
         buffer_of(inputs.arrival),
-        buffer_of(inputs.staging),
         inputs.metadata.has_value() ? inputs.metadata->buffer() : buffer_of(inputs.actual_start),
         buffer_of(inputs.actual_end)};
 }
 
 // The sources' addresses (0: absent).
-std::array<uint32_t, 9> source_addresses(const std::array<Buffer*, 9>& sources) {
-    std::array<uint32_t, 9> out{};
+std::array<uint32_t, 8> source_addresses(const std::array<Buffer*, 8>& sources) {
+    std::array<uint32_t, 8> out{};
     for (size_t i = 0; i < sources.size(); ++i) {
         out[i] = sources[i] != nullptr ? static_cast<uint32_t>(sources[i]->address()) : 0u;
     }
@@ -270,7 +269,7 @@ std::pair<ChipWorkload, ProgramAddresses> one_program(
     tt::tt_metal::distributed::MeshDevice& mesh,
     uint8_t cb_id,
     const std::vector<DataMovementPair>& pairs,
-    const std::array<Buffer*, 9>& sources,
+    const std::array<Buffer*, 8>& sources,
     const char* mode) {
     ChipPrograms chips;
     for (auto& program : workload.programs) {
@@ -304,7 +303,7 @@ std::pair<ChipWorkload, ProgramAddresses> one_program(
         if (keep_worker_start) {
             for (size_t c = 0; c < chips.size(); ++c) {
                 for (const auto& [core, args] : chips[c].second.kernels[writer].runtime_args) {
-                    reader_kernel.kept[c][{core.x, core.y}] = {2, 4};
+                    reader_kernel.kept[c][{core.x, core.y}] = {1, 4};
                     writer_kernel.kept[c][{core.x, core.y}] = {static_cast<uint32_t>(args.size()) - 2, 2};
                 }
             }
@@ -438,7 +437,11 @@ TailAllToAllFactory::cached_mesh_workload_t TailAllToAllFactory::create_mesh_wor
         all_to_all_workload(attributes, tensor_args, output, tensor_coordinates),
         *tensor_args.y_own.device(),
         all_to_all_cb::CB_ARGS,
-        {{0, 2, core_ranges_of(plan.workers), plan.resident_output}, {3, 4, plan.port_union}},
+        {{0,
+          2,
+          core_ranges_of(plan.workers),
+          !tensor_args.metadata.has_value() && !tensor_args.actual_start.has_value()},
+         {3, 4, plan.port_union}},
         sources_of(tensor_args, output),
         "all-to-all");
     return to_cached(*tensor_args.y_own.device(), workload, std::move(addresses));
@@ -1121,7 +1124,6 @@ tt::tt_metal::WorkloadDescriptor moe_tail_factory_detail::all_to_all_workload(
     Buffer* y_own_buffer = args.y_own.buffer();
     Buffer* shared_expert_buffer = args.shared_expert.has_value() ? args.shared_expert->buffer() : nullptr;
     Buffer* output_buffer = output.buffer();
-    Buffer* staging_buffer = args.staging->buffer();
     Buffer* arrival_buffer = args.arrival->buffer();
     Buffer* ready_buffer = args.ready.buffer();
 
@@ -1156,17 +1158,13 @@ tt::tt_metal::WorkloadDescriptor moe_tail_factory_detail::all_to_all_workload(
                                                          : nullptr;
     Buffer* span_end = args.metadata.has_value() || !args.actual_end.has_value() ? nullptr : args.actual_end->buffer();
     const bool skip_padding = span_first != nullptr;
-    // Keep the complete packed output on each worker (at most 320 KiB). A port can then read it
-    // directly, even after the worker starts the next block. Padding compacts the worker's output
-    // ring, so only the dense case has the fixed row-to-slot mapping used here.
-    const bool resident = plan.resident_output;
-    TT_FATAL(
-        !resident || (!skip_padding && shared_expert_buffer), "moe_tail: resident output needs dense shared input");
-    const uint32_t ready_rows = geometry.owned_row_tiles * (resident ? row_blocks : 1);
-    // Two destinations per busy port, eight packets each. Give every packet room for its header.
-    const uint32_t runs_per_group = resident ? 1 : geometry.runs_per_group;
-    const uint32_t group_pages = runs_per_group * (geometry.pages_per_run + (resident ? 1 : 0));
-    const uint32_t staging_pages = resident ? 16 * group_pages : 2 * group_pages;
+    // Cap worker storage at 320 KiB. Larger forwards recycle these slots after all ports finish reading.
+    const uint32_t total_rows = geometry.owned_row_tiles * row_blocks;
+    const uint32_t slots = std::min(20u, total_rows);
+    const uint32_t ready_words = (geometry.tp_size + 3u) / 4u * 4u;
+    const uint32_t ready_bytes = slots * ready_words * sizeof(uint32_t);
+    // Each of the 16 port slots fits a packet plus a page for its inline fabric header.
+    const uint32_t staging_pages = 16 * (geometry.pages_per_run + 1);
     TT_FATAL(
         !skip_padding || geometry.owned_row_tiles <= 64,
         "moe_tail (all-to-all): a padded forward's {} row tiles a chip (at most 64)",
@@ -1229,7 +1227,7 @@ tt::tt_metal::WorkloadDescriptor moe_tail_factory_detail::all_to_all_workload(
         // (the z-ready words, a row tile's 16 B apart: this call's, zeroed by each carrying port - the first CB on the
         // workers and the ports, so one address on all of them: a worker's get_write_ptr is the ports')
         program_descriptor.cbs.push_back(
-            cb(CB_Z_READY, workers.merge(port_cores), 16 * ready_rows, tt::DataFormat::UInt32, 16 * ready_rows));
+            cb(CB_Z_READY, workers.merge(port_cores), ready_bytes, tt::DataFormat::UInt32, ready_bytes));
         if (skip_padding) {
             // (128 B pages: the readers' metadata words, the writers' 256 B on, the workers' zero tile 512 B on -
             // padded_row_tiles.hpp). Right after the z-ready words, ahead of the workers' and the ports' own CBs: a CB
@@ -1240,12 +1238,10 @@ tt::tt_metal::WorkloadDescriptor moe_tail_factory_detail::all_to_all_workload(
         // With resident output, the ports and workers share the same CB address.
         program_descriptor.cbs.push_back(
             cb(CB_OUTPUT,
-               resident ? workers.merge(port_cores) : workers,
-               (resident ? ready_rows : 2) * worker_columns * kBf16TileBytes,
+               workers.merge(port_cores),
+               slots * worker_columns * kBf16TileBytes,
                bfloat16_format,
                kBf16TileBytes));
-        // (every block worker_columns pages - the port's pages_per_run x runs_per_group: no block straddles a ring's
-        // end)
         program_descriptor.cbs.push_back(
             cb(CB_ROWS,
                workers,
@@ -1270,22 +1266,15 @@ tt::tt_metal::WorkloadDescriptor moe_tail_factory_detail::all_to_all_workload(
             program_descriptor.cbs.push_back(cb(CB_LIVE_ROW_TILES, workers, 128, tt::DataFormat::UInt32, 128));
         }
 
-        // In the resident path the ports inject fabric packets on NoC 1. Keep the workers'
-        // 32 row-major reads per tile row on NoC 0 and the shared-expert reads on NoC 1.
-        const auto reader_noc = resident ? NOC::NOC_0 : NOC::NOC_1;
-        const auto writer_noc = resident ? NOC::NOC_1 : NOC::NOC_0;
+        // Separate row-major and shared-expert reads on the two NoCs.
         auto worker_reader = kernel(
-            "all_to_all/worker_input_reader.cpp", workers, data_movement(DataMovementProcessor::RISCV_1, reader_noc));
+            "all_to_all/worker_input_reader.cpp", workers, data_movement(DataMovementProcessor::RISCV_1, NOC::NOC_0));
         append_accessor(worker_reader, y_own_buffer);
-        append_accessor(worker_reader, shared_expert_buffer != nullptr ? shared_expert_buffer : y_own_buffer);
         set_named_args(
             worker_reader,
             {{names::kWorkerColumns, worker_columns},
-             {names::kResidentOutput, resident},
-             {names::kHasSharedExpert, resident ? 0u : has_shared_expert},
              {names::kRowBlocks, row_blocks},
-             {names::kRowsBlockStrideBytes, rows_block_stride_bytes},
-             {names::kSharedExpertBlockStrideBytes, shared_expert_block_stride_bytes}});
+             {names::kRowsBlockStrideBytes, rows_block_stride_bytes}});
         auto worker_compute = kernel(
             "all_to_all/worker_tilize_add_compute.cpp",
             workers,
@@ -1298,37 +1287,37 @@ tt::tt_metal::WorkloadDescriptor moe_tail_factory_detail::all_to_all_workload(
             {{names::kWorkerColumns, worker_columns},
              {names::kHasSharedExpert, has_shared_expert},
              {names::kRowBlocks, row_blocks}});
-        // On the DRAM path the writer and port reader must both use NoC 0 to avoid stale
-        // cross-port reads on Blackhole. Resident workers have no DRAM staging writes.
         auto worker_writer = kernel(
-            "all_to_all/worker_output_writer.cpp", workers, data_movement(DataMovementProcessor::RISCV_0, writer_noc));
+            "all_to_all/worker_output_writer.cpp", workers, data_movement(DataMovementProcessor::RISCV_0, NOC::NOC_1));
         append_accessor(worker_writer, output_buffer);
-        // The resident writer uses this accessor to read the shared expert.
-        auto* writer_buffer = resident ? shared_expert_buffer : staging_buffer;
-        append_accessor(worker_writer, writer_buffer);
+        append_accessor(worker_writer, shared_expert_buffer ? shared_expert_buffer : output_buffer);
         set_named_args(
             worker_writer,
             {{names::kWorkerColumns, worker_columns},
-             {names::kResidentOutput, resident},
+             {names::kHasSharedExpert, has_shared_expert},
+             {names::kOutputSlots, slots},
+             {names::kRecycleSlots, total_rows > slots},
+             {names::kReadyWords, ready_words},
              {names::kSharedExpertBlockStrideBytes, shared_expert_block_stride_bytes},
              {names::kRowBlocks, row_blocks},
              {names::kOutputBlockStrideBytes, output_block_stride_bytes}});
         // (the port kernels' named compile-time args: port_common.hpp)
         const NamedArgs port_named_args = {
             {names::kStagingCb, CB_PORT_STAGING},
-            {names::kResidentOutput, resident},
+            {names::kFixedRoutes, plan.has_fixed_routes()},
+            {names::kOutputSlots, slots},
+            {names::kRecycleSlots, total_rows > slots},
+            {names::kReadyWords, ready_words},
             {names::kWorkerColumns, worker_columns},
             {names::kPageBytes, kBf16TileBytes},
             {names::kPagesPerRun, geometry.pages_per_run},
             {names::kNumDramBanks, geometry.num_dram_banks},
-            {names::kRunsPerGroup, runs_per_group},
             {names::kArrivalIncrementEvery, kArrivalIncrementEvery},
             {names::kRowBlocks, row_blocks}};
         auto port_reader = kernel(
             "all_to_all/port_staging_reader.cpp",
             port_cores,
             data_movement(DataMovementProcessor::RISCV_1, NOC::NOC_0));
-        append_accessor(port_reader, staging_buffer);
         set_named_args(port_reader, port_named_args);
         auto port_sender = kernel(
             "all_to_all/port_fabric_sender.cpp", port_cores, data_movement(DataMovementProcessor::RISCV_0, NOC::NOC_1));
@@ -1343,7 +1332,7 @@ tt::tt_metal::WorkloadDescriptor moe_tail_factory_detail::all_to_all_workload(
         for (const auto& [port, core] : my_ports) {
             const auto [port_position, direction, link] = port;
             auto destinations = schedule.destinations(position, direction);
-            if (resident) {
+            if (plan.has_fixed_routes()) {
                 // Start two-hop transfers before the direct neighbor on the same link.
                 std::reverse(destinations.begin(), destinations.end());
             }
@@ -1352,7 +1341,6 @@ tt::tt_metal::WorkloadDescriptor moe_tail_factory_detail::all_to_all_workload(
                 "moe_tail (all-to-all): a port's {} destinations",
                 destinations.size());
             KernelDescriptor::RTArgList reader_args;
-            reader_args.push_back(staging_buffer);
             reader_args.push_back(geometry.num_workers);
             for (uint32_t value :
                  {geometry.owned_row_tiles,
@@ -1437,7 +1425,6 @@ tt::tt_metal::WorkloadDescriptor moe_tail_factory_detail::all_to_all_workload(
                 continue;
             }
             KernelDescriptor::RTArgList reader_args;
-            reader_args.push_back(staging_buffer);
             reader_args.push_back(geometry.num_workers);
             for (uint32_t value :
                  {geometry.owned_row_tiles, geometry.hidden_tiles, geometry.block_tiles, 0u, plan.num_links, 0u}) {
@@ -1477,11 +1464,6 @@ tt::tt_metal::WorkloadDescriptor moe_tail_factory_detail::all_to_all_workload(
             const uint32_t first_column = worker_index * worker_columns;
             KernelDescriptor::RTArgList reader_args;
             reader_args.push_back(y_own_buffer);
-            if (shared_expert_buffer != nullptr) {
-                reader_args.push_back(shared_expert_buffer);
-            } else {
-                reader_args.push_back(0u);
-            }
             for (uint32_t value : {first_column, geometry.owned_row_tiles, geometry.hidden_tiles}) {
                 reader_args.push_back(value);
             }
@@ -1492,8 +1474,8 @@ tt::tt_metal::WorkloadDescriptor moe_tail_factory_detail::all_to_all_workload(
             // other DRAM bursts to keep those first packets moving. These measured cycle
             // offsets only affect contention. Readiness still uses the worker counters.
             uint32_t start_delay = 0;
-            if (resident) {
-                if (worker_columns == 6) {
+            if (!skip_padding) {
+                if (plan.has_fixed_routes() && worker_columns == 6) {
                     constexpr uint32_t spacing_cycles = 2100;
                     const uint32_t destination = first_column / geometry.block_tiles;
                     const uint32_t far = (position + 2) % 4;
@@ -1511,7 +1493,7 @@ tt::tt_metal::WorkloadDescriptor moe_tail_factory_detail::all_to_all_workload(
             worker_compute.runtime_args.emplace_back(core, std::vector<uint32_t>{geometry.owned_row_tiles});
             KernelDescriptor::RTArgList writer_args;
             writer_args.push_back(output_buffer);
-            writer_args.push_back(writer_buffer);
+            writer_args.push_back(shared_expert_buffer ? shared_expert_buffer : output_buffer);
             for (uint32_t value :
                  {first_column, geometry.owned_row_tiles, geometry.hidden_tiles, geometry.block_tiles, position}) {
                 writer_args.push_back(value);
@@ -1521,7 +1503,7 @@ tt::tt_metal::WorkloadDescriptor moe_tail_factory_detail::all_to_all_workload(
             }
             writer_args.push_back(static_cast<uint32_t>(carrying_port_xys.size()));
             writer_args.append(carrying_port_xys);
-            if (resident) {
+            if (!skip_padding) {
                 // Keep these together without shifting the table's normal argument offsets.
                 writer_args.push_back(first_column);
                 writer_args.push_back(start_delay);

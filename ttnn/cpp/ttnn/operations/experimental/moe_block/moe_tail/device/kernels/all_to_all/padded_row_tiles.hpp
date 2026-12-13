@@ -40,9 +40,10 @@ FORCE_INLINE bool row_tile_is_live(uint64_t live_mask, uint32_t row_tile) {
 #include "ttnn/cpp/ttnn/operations/experimental/moe_block/moe_head/device/kernels/padded_rows.hpp"
 #include "ttnn/cpp/ttnn/operations/experimental/moe_block/common/kernels/moe_block_args.hpp"
 FORCE_INLINE uint32_t padding_arg(uint32_t index) { return moe_block_args::arg(index); }
-// my SP row's real rows: the metadata words read into l1 (128 B, 64 B aligned)
+// my SP row's real rows: the metadata words read into the aligned part of a 256 B scratch slot
 FORCE_INLINE PaddedRows read_padded_rows(uint32_t padding_args, uint32_t l1_address) {
-    return fetch_padded_rows(read_padded_forward_args(moe_block_args::arg_pointer(padding_args)), l1_address);
+    return fetch_padded_rows(
+        read_padded_forward_args(moe_block_args::arg_pointer(padding_args)), padded_metadata_slot(l1_address));
 }
 // my owned rows' first row in my SP row, row block `block`'s
 FORCE_INLINE uint32_t first_owned_row(uint32_t padding_args, uint32_t block) {

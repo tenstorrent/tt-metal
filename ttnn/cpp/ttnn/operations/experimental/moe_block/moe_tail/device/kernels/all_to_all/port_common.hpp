@@ -18,18 +18,15 @@ constexpr uint32_t staging_cb = get_named_compile_time_arg_val(moe_tail_named_ar
 // a run: up to pages_per_run pages of one DRAM bank (the fabric's max payload / a tile)
 constexpr uint32_t pages_per_run = get_named_compile_time_arg_val(moe_tail_named_args::kPagesPerRun);
 constexpr uint32_t num_dram_banks = get_named_compile_time_arg_val(moe_tail_named_args::kNumDramBanks);
-// the staging CB moves whole groups of runs_per_group runs (the reader's read barrier, the sender's flush)
-constexpr uint32_t runs_per_group = get_named_compile_time_arg_val(moe_tail_named_args::kRunsPerGroup);
-// With worker-resident output, leave the page before each payload free for the fabric header.
-constexpr bool resident = get_named_compile_time_arg_val(moe_tail_named_args::kResidentOutput) != 0;
-constexpr uint32_t header_pages = resident ? 1 : 0;
+// One inline header and one payload per slot. The fixed TP4 schedule can reuse routes every 16 slots.
+constexpr bool fixed_routes = get_named_compile_time_arg_val(moe_tail_named_args::kFixedRoutes) != 0;
+constexpr uint32_t header_pages = 1;
 constexpr uint32_t packet_pages = pages_per_run + header_pages;
-constexpr uint32_t group_pages = packet_pages * runs_per_group;
 // a fused arrival increment every arrival_increment_every runs of a destination (and on its last)
 constexpr uint32_t arrival_increment_every =
     get_named_compile_time_arg_val(moe_tail_named_args::kArrivalIncrementEvery);
 constexpr bool skip_padding = get_named_compile_time_arg_val(moe_tail_named_args::kSkipPadding) != 0;
-// the staging buffer's, the output's and the staging CB's pages: bfloat16 tiles
+// the output's and the staging CB's pages: bfloat16 tiles
 constexpr uint32_t page_bytes = get_named_compile_time_arg_val(moe_tail_named_args::kPageBytes);
 static_assert(page_bytes == moe_block_tiles::kBf16TileBytes, "the all-to-all moves bfloat16 tiles");
 // (all_to_all_cb::CB_Z_READY: the workers' z-ready words, the same address on workers and ports; the workers' zero-gate
@@ -48,10 +45,10 @@ FORCE_INLINE void for_each_run(
     uint32_t part,
     uint32_t destination_index,
     Callback&& callback) {
-    if constexpr (resident) {
+    if constexpr (fixed_routes) {
         // Each link visits four banks twice. Rotate the second destination by one bank
         // on this link so the two inbound streams do not issue in lockstep.
-        static_assert(!resident || (pages_per_run == 3 && num_dram_banks == 8 && runs_per_group == 1));
+        static_assert(!fixed_routes || (pages_per_run == 3 && num_dram_banks == 8));
         for (uint32_t packet = 0; packet < 8; ++packet) {
             const uint32_t bank = link + 2 * ((packet + destination_index) % 4);
             callback(bank + (packet / 4) * pages_per_run * num_dram_banks, pages_per_run);

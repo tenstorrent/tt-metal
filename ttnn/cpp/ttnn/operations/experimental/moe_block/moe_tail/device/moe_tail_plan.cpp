@@ -264,14 +264,11 @@ TailAllToAllGeometry TailAllToAllGeometry::make(
     geometry.num_workers = geometry.hidden_tiles / geometry.worker_columns;
     geometry.num_dram_banks = num_dram_banks;
     geometry.pages_per_run = std::max<uint32_t>(1, static_cast<uint32_t>(max_payload_bytes / kBf16TileBytes));
-    // (a port's staging CB: two groups in flight within 96 KB, at most 8 runs a group)
-    geometry.runs_per_group =
-        std::max<uint32_t>(1, std::min<uint32_t>(8, (96 * 1024) / (2 * geometry.pages_per_run * kBf16TileBytes)));
     return geometry;
 }
 
 std::shared_ptr<const TailAllToAllPlan> make_tail_all_to_all_plan(
-    MoEBlockResources& resources, uint32_t rows, uint32_t hidden_dim, uint32_t dense_blocks) {
+    MoEBlockResources& resources, uint32_t rows, uint32_t hidden_dim) {
     auto& mesh = resources.mesh_device();
     const auto& topology = resources.topology();
     const uint32_t tp_size = topology.C;
@@ -342,25 +339,10 @@ std::shared_ptr<const TailAllToAllPlan> make_tail_all_to_all_plan(
     const auto grid = mesh.compute_with_storage_grid_size();
     // Eight workers per destination shorten the first row and distribute its DRAM reads.
     // Place the 32 workers in row order on the first free cores below or between the ports.
-    constexpr uint32_t resident_columns = 6;
-    plan->resident_output =
-        dense_blocks > 0 && plan->supports_resident_output() && geometry.owned_row_tiles <= 20 / dense_blocks;
-    if (plan->resident_output && grid.x * grid.y >= taken.size() + geometry.hidden_tiles / resident_columns) {
-        plan->geometry.worker_columns = resident_columns;
-        plan->geometry.num_workers = geometry.hidden_tiles / resident_columns;
-    } else if (plan->supports_resident_output() && grid.x >= 12 && grid.y >= 10) {
-        // Keep the original staggered placement for the 24-worker DRAM path.
-        for (uint32_t band = 0; band < 2; ++band) {
-            for (uint32_t x = 0; x < 12; ++x) {
-                const uint32_t y = 2 + (x + 3 * band) % 8;
-                if (!taken.contains({y, x})) {
-                    plan->workers.emplace_back(x, y);
-                }
-            }
-        }
-        if (plan->workers.size() != geometry.num_workers) {
-            plan->workers.clear();  // A port overlaps the pattern. Use the general placement below.
-        }
+    constexpr uint32_t columns = 6;
+    if (plan->has_fixed_routes() && grid.x * grid.y >= taken.size() + geometry.hidden_tiles / columns) {
+        plan->geometry.worker_columns = columns;
+        plan->geometry.num_workers = geometry.hidden_tiles / columns;
     }
     for (uint32_t y = 0; y < grid.y && plan->workers.size() < geometry.num_workers; ++y) {
         for (uint32_t x = 0; x < grid.x && plan->workers.size() < geometry.num_workers; ++x) {
