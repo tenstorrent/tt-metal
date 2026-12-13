@@ -353,3 +353,15 @@ Next, in order:
   3 Console better / level / worse columns if console-lines/DONE exists, else a follow-up. 4 `ttp obligation receipt`
   o692 and o705. 5 result.json `done`: `python3 tt-project/t1736/scratch/mk_result.py <run dir> done
   tt-project/t1736/scratch/extra-6896.json` (edit the extra file first: takes, arms, tried, followups).
+
+## 02:35 PST 12-13, run 6902
+
+Done this run (no device job):
+- Message id 5201: lane pass on yyz2-d35u02 (eqlane1736.sh, 34 s, 21 clips, bad=0), blx04 pass stopped by its own process group, six sweep EQ tables from the lane (eqlane_tab.py), 8-arm note built and sent (FL-SWEEP-equal-encode.txt, done=8 pending=0), ledger entry 9885. Every column: ffmpeg 4.4.2, x264 core 163 r3060; no row mixes hosts.
+- Message id 5205: /home/smarton/fasth3/data/flash-sol/post/LINE-seconds.md written (the line, what records do not settle, facts per figure, reconcile, which is served) and its line sent as a ROWS note 02:32 PST. Cause: padded length 77824 (short prompt, my clips) against 79872 (served-length prompt, tasks 1738/1747), steady forward 2.13 against 2.27 s; both clocks are the pipeline call without export. The one check (both trees, one job, one box) is named, not run.
+- Tau 1.0 all-6 text table sent as a ROWS note (17 seed reads, 9 means over; 9.72 / 9.75 / 9.89 s). Its VBench (pic6t10-1736, run 6896) had no rc at 02:30 PST.
+
+NEXT WAKE (in order):
+1. grep PIC1736_ tt-project/state/runs/6896/pic6t10-1736.log; VB lines in /home/smarton/fasth3/data/flash-sol/post/vb/ for sol6t10 text against stock's range over seeds 42-44; one ROWS note.
+2. test -e /home/smarton/fasth3/data/console-lines/DONE: Console columns for our three rows (order o705), else wait on that test.
+3. ttp obligation receipt o692 and o705; result.json done via scratch/mk_result.py with scratch/extra-6902.json (edit arms and summary first).
