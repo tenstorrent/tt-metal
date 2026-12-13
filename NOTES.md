@@ -44,16 +44,29 @@ cut-1 tree 941156b2a75e, env MINIMAX_H3_DYNAMIC_LENGTH=0 LTX_TRACED=1 MINIMAX_H3
 - Audio refs are served on full H3 and 10eros-max via -r2v twins; LightX2V + audio ref has no served run.
 - o674 (msg 5068): run open device work in parallel on idle boxes. Acked: none idle for us, so blx04.
 
-## State (18:37 PST, after compaction 5)
+## State (18:42 PST, after compaction 6)
 
-- Done: step 1 table, FIRST note, data folder /home/smarton/fasth3/data/t1722/{job,out,tmp,cwd,stage} (ledger #9740).
-- Drivers committed (1a1f28c228b9), copies in /home/smarton/fasth3/data/t1722/job/: `split1722.py` (encoder-only split: served, staged,
-  dispatch, nologs, short332/320/212/200, tshard8, traced), `run1722.sh`, `rows1722.py`, `blx04-submit.sh`, `job-split.spec` (TIMEOUT=300),
-  `chain1722.sh`. CPU collect-only check passed; a5 = 200 hops, a8 = 320 hops, both padded to 604 hops.
+- Done: step 1 table, FIRST note, data folder /home/smarton/fasth3/data/t1722/{job,out,tmp,cwd,stage,in} (ledger #9740).
+- Split drivers committed (1a1f28c228b9), copies in /home/smarton/fasth3/data/t1722/job/: `split1722.py`, `run1722.sh`, `rows1722.py`,
+  `blx04-submit.sh`, `job-split.spec` (TIMEOUT=300), `chain1722.sh`. CPU collect-only check passed; a5 = 200 hops, a8 = 320 hops.
 - Chain launched 18:31 PST: `ttp detach chain1722` (rc file `tt-project/state/runs/6742/chain1722.rc`, log /home/smarton/fasth3/data/t1722/chain-split.log).
-  Submits refused so far: t1717's chain (570 s job) goes first on blx04, then a pending broker update. It retries every 2 min.
+  No job id yet at 18:40 PST: submits refused 5 times (t1717's job first; a broker update; then sulphur's test hold
+  /home/smarton/sulphur/ltx-server/tt-project/state/holds/blx04.test-hold: no FastH3 job until it lifts). It retries every 2 min, 60 tries.
 - When it ends: rows in /home/smarton/fasth3/data/t1722/rows-split-1722.md (the chain sends the ROWS note), raw in out/last/results.jsonl.
 - Next: read the split, write the stage table, then stop condition (device forward > 0.5 s and not parallel: proposal) or the smallest change.
+
+## Step 5 prep (device pair), written before the change exists
+
+- One arm a job (about 170 s of a 300 s job): `tt-project/t1722/run1722b.sh <budget> <label> <tree> <run id> [check]`, rows by `rows1722b.py`.
+  Clip driver: a copy of task 1717's, /home/smarton/fasth3/data/t1722/job/drive1717.py (sha256 e1341300b565d82a), arms anc, a5, a8, a65.
+- Plan `wa65-s42,a5-s42,a8-s42,a5-s42,anc-s42`: warm-up with a 6.5 s soundtrack (/home/smarton/fasth3/data/t1722/in/ref-a65.wav, the last
+  6.5 s of ref-a8.wav, sha256 bcba8e4af4252ab8) pays the capture and the encoder program; then new 5 s, new 8 s, the 5 s again, the twin.
+- Arms: base = /home/smarton/fasth3/data/t1709/stage/tree-2e1ce1686eb7; cut = my head staged the same way at
+  /home/smarton/fasth3/data/t1722/stage/tree-<sha> (COMMIT, conftest.py, models, pytest.ini, tests, tt_py_test_utils_common);
+  a third arm, cut 1 (941156b2a75e) plus my commit, for the line "within 0.5 s of its twin with cut 1 in".
+- Build a29b7b89691c for all arms (what job 603 used, so bytes can match). The ltx-rt tip 7521c0d87053 differs from 2e1ce1686eb7 by one
+  C++ file (the profiler's terminate path) and has no build: the pair runs on 2e1ce1686eb7 +- my change, and the push is rebased on the tip.
+- 'cross-job, same box': each arm judged by its own clip minus twin.
 
 ## Route sizing from logs and code (before the split job)
 
