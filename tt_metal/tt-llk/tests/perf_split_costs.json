@@ -35,7 +35,7 @@
   "perf_unpack_transpose": 2.8
  },
  "blackhole": {
-  "perf_bcast_dest_reuse": 199.1,
+  "perf_bcast_dest_reuse": 268.2,
   "perf_block_max8": 146.3,
   "perf_block_max8_phases": 1.0,
   "perf_compressed_custom_mm": 8.2,
