@@ -290,6 +290,7 @@ void HorizonConnectionManagerCommon(
         "tests/tt_metal/tt_metal/test_kernels/dataflow/"
         "horizon_mesh_connection_manager_unicast_write_sender.cpp",
         .num_threads = 1,
+        .compiler_options = {.defines = {{"FABRIC_ALL_TO_ALL", ""}}},
         .runtime_arg_schema =
             {.runtime_arg_names =
                  {"src_l1_addr",
