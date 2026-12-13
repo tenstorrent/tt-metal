@@ -1,0 +1,50 @@
+ROWS lx-adapter-records (task 1740, 04:08 PST 12-13; records only, no render, no device job)
+
+Question of message id 5233: which LightX2V adapter file each row of ROWS-lx-same-model.txt used, read from the
+jobs' own logs, set-up records, drivers or weight-cache names.
+
+Files of lightx2v/Minimax-h3-Turbo on the project host (/home/smarton/models/lightx2v-h3-turbo/SHA256SUMS):
+  v1.2  minimax_h3_fl2v_turbo_4step_v1.2_768p_bf16.safetensors  c3d4a2cf618efea71b9e21a4baaa12d412f1eb6c2b6f86efacaf0ebb6814b689
+  v1.3  minimax_h3_fl2v_turbo_4step_v1.3_768p_bf16.safetensors  97b775707bb5732e01dba0cf3833d3fe2947c953859d4d05ea3bd74894c43d2b
+
+Answer: every row and both references used v1.3 (97b775707bb5...) at strength 1.0. None used v1.2. None is "not known".
+
+(1) Rows of the same-model note
+row                                  job, tree                               adapter  read from
+tt-metal main, seed 44               task 1160 job 291, main ef845e9eb28a    v1.3     /home/smarton/fasth3/data/t1160/out/mlx/setup.jsonl:
+                                                                                      "lora": ".../minimax_h3_fl2v_turbo_4step_v1.3_768p_bf16.safetensors",
+                                                                                      "dit_weight_mode": "resident_adaln_..._v1.3_768p_bf16_97b775707bb5_x1.0"
+tt-metal main, seeds 42 and 43       task 1108 job 053, main ef845e9eb28a    v1.3     /home/smarton/fasth3/data/t1108/out/ef845e9eb28a-lx/setup.jsonl (same two
+                                                                                      fields) and batch/run.log lines 72, 113-115 (the same cache leaf)
+ours, every speed default off        task 1122 arm d job 120, 9cf21b09f31b   v1.3     /home/smarton/fasth3/private/served-vs-dense/clips/index.jsonl, row
+                                                                                      lx-ex4s-10-f4-d-s44: "weights": "97b775707bb5732e...c43d2b" (full sha256)
+ours, attention defaults off         task 1160, ltx-rt 4e1ea29b1714          v1.3     /home/smarton/fasth3/data/t1160/out/lx243/setup.jsonl:
+                                                                                      "dit_weight_mode": "resident_adaln_..._v1.3_768p_bf16_97b775707bb5_x1.0"
+ours as served, seeds 44, 42, 43     task 1712, ltx-rt 2714361fe8e8,         v1.3     /home/smarton/fasth3/data/t1712/outC/t1712lx-served/run.log l.129, 136, 173:
+                                     on yyz2-c21u08                                   "turbo adapter minimax_h3_fl2v_turbo_4step_v1.3_768p_bf16.safetensors:
+                                                                                      merged 312 targets, strength 1" and the cache folder
+                                                                                      transformer_resident_adaln_..._v1.3_768p_bf16_97b775707bb5_x1.0;
+                                                                                      drivers: tt-project/t1712/job1712.sh l.267, stageC1712.sh l.31 (sha256 check)
+TT Console (the user's two clips)    not our job                             v1.2 by its deployment file (message id 5233: tt-inference-server
+                                                                                      workflows/model_specs/dev/video.yaml l.268-330). The file those two clips
+                                                                                      really ran with: not known from our records; the check that would tell is
+                                                                                      the tt-media-server log line of that run that names the adapter file.
+
+(2) References on the authors' code (official Diffusers pipeline, fp32 on CPU, the adapter unmerged through PEFT)
+39 frames (task 1185, blx04 CPU)     v1.3   /home/smarton/fasth3/data/t1185/cpu-lx/record.json: "weights":
+                                            ".../minimax_h3_fl2v_turbo_4step_v1.3_768p_bf16.safetensors"; tt-project/t1185/refrun1185.sh l.20
+107 frames (this task, running on    v1.3   tt-project/t1740/c31/job1740.sh l.21 (LX=..._v1.3_...), fetched from lightx2v/Minimax-h3-Turbo with no token
+yyz2-c31u02, end about 06:19 PST)           and checked on the box against the project host's sha256 line (go1740.sh l.16-17); the job log says
+                                            "adapter ... fetched, equal to the list". It runs on; no second render was started.
+
+What this means for the same-model read
+- The comparison so far is adapter v1.3 (tt-metal main, ours, both references) against Console's v1.2. The adapter
+  version is a live difference between Console and every other row; it was "not known" in ROWS-lx-same-model.txt.
+- The 107-frame reference tells v1.3 on the authors' code: if it gains the bright end like main and ours (+2 to
+  +4.9), the gain is adapter v1.3's own; if it holds, the gain is in tt-metal's port (main and ours alike).
+- The 39-frame reference with v1.3 held within 0.12 grey levels, but it has no frame past 38.
+- Side fact, the yuv420 output: the main rows' records and the as-served record all say "video_format": "yuv420".
+  So main and ours already ran with the yuv420 output and still gain; the yuv420 output alone does not hold the
+  bright end with v1.3. The env value of MINIMAX_H3_VAE_OUTPUT in those jobs was not read.
+- Not this task's: the device job of v1.2 against v1.3 and the yuv420 decode read (a sibling task on
+  yyz2-c21u08, first rows about 05:15 PST). The final result cites its rows.

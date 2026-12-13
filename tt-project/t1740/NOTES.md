@@ -268,3 +268,21 @@ branch's defaults.
   out/progress.jsonl, writes it to /home/smarton/fasth3/data/t1740/lx107/RATE.txt and ends (at most 40 reads).
 - Next wake: read RATE.txt (post the RATE note by hand only if that file is missing), then `bash tt-project/t1740/lx107.sh`,
   then the LightX2V verdict and the points of "Exact next step" above.
+
+## 04:12 PST 12-13 (run 6935): adapter records done (message id 5233)
+
+- `ROWS lx-adapter-records` posted 04:08 PST; file `tt-project/t1740/ROWS-lx-adapter-records.txt`. Every row (main
+  seed 44 job 291, main seeds 42-43 job 053, ours all-off job 120, ours attention-off, ours as served) and both
+  references (39 frames task 1185, 107 frames running) used adapter v1.3 (97b775707bb5...), strength 1.0. None v1.2.
+- Note to sulphur 7dd7377734a5173e (888 characters) sent 04:10 PST with that fact. Do not resend it.
+- For the final table of Console against ours (facts of message id 5233, data): Console runner
+  tt-minimax-h3-fl2va-lightx2v of tt-media-server; adapter v1.2 (differs: ours v1.3); MINIMAX_H3_VAE_OUTPUT yuv420
+  (our served and main records say video_format yuv420: same output format; our env value not read);
+  TT_VIDEO_EXPORT_PRESET superfast (export differs, already shown not to explain the hold); MINIMAX_H3_TOPOLOGY
+  linear (ours: the served job clears it, `tt-project/t1712/jobB1712.sh` l.60, so the tree's default; not known
+  whether equal); tt-metal commit not in the file (testing sheet of 12-03: tt-metal branch
+  sadesoye/complete_h3_metal_policy, server branch sadesoye/dit_hyperflow); serving project's own setting v1.3.
+- Not ours: the device job of v1.2 against v1.3 and the yuv420 decode read (sibling task on yyz2-c21u08, first rows
+  about 05:15 PST). The final result cites its rows (`ttp task FastH3 list` to find it; queued 03:57 PST).
+- Next step unchanged: the section "Exact next step (the wake after the render)" above, with the mirror folder
+  `tt-project/state/runs/6918` for `ttp detach --check`.
