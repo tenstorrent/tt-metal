@@ -39,10 +39,35 @@ CPU: `-k "warm or audio"` over the three test files: 26 passed, 9 skipped.
 origin/ltx-rt moved to b81e9c0ca24f (three Flash commits) while this ran. The branch stays on f262f850d736: a trial
 merge (`git merge-tree f262f850d736 bf1a1f9cfee7 origin/ltx-rt`) has no conflict; the rebase belongs to the push.
 
-Sixth chain (started 01:21 PST, `ttp detach chain6-1725`, rc file `tt-project/state/runs/6877/chain6-1725.rc`): the
-same served-order job on the exact head 51525eaa9edc against the tip (label srvw3def, job srv1-012128, results in
-`/home/smarton/fasth3/data/t1725/box6`). Next step: read `box6/srv/rows1725-head.md` and the two `warm_rungs` rows of
-each arm, add them here, write result.json (status done, `no_push`, rows for re-review task 1726).
+Sixth chain: job srv1-012128 on yyz2-d30u08, tip f262f850d736 against the exact head 51525eaa9edc, both arms in one
+job, rc 0 after 296 s, served order as the fifth chain (label srvw3def). Rows file
+`/home/smarton/fasth3/data/t1725/box6/srv/rows1725-head.md`, raw `box6/srv/{base,head}/results.jsonl`, job log
+`box6/jobs/srv1-012128.log`.
+
+| clip | s tip | s head | encode s tip | encode s head | 1-min load tip/head |
+|---|---|---|---|---|---|
+| wanc-s42 (untimed first clip, no sound) | 13.038 | 13.115 | 0.005 | 0.005 | 7/11 |
+| a8-s42 (first new 8 s soundtrack) | 14.533 | 13.321 | 1.528 | 0.191 | 8/13 |
+| a5-s42 (second new, 5 s) | 13.868 | 13.287 | 0.743 | 0.188 | 7/11 |
+| a8-s42-r2 (the 8 s one again) | 13.149 | 13.133 | 0.006 | 0.006 | 9/11 |
+| anc-s42 (twin, no sound) | 13.048 | 13.100 | 0.005 | 0.005 | 8/9 |
+
+- First soundtrack minus twin: tip +1.485 s (MISS), head +0.221 s (PASS). Head first minus second: +0.034 s (PASS).
+- Bytes tip against head, 5 clips, picture and sound: ALL EQUAL. Rung 90368 on every clip, 0 out-of-memory lines.
+- Kernel-cache files written after the first clip: tip 1553, head 0.
+- `warm_rungs` row 1 (load): tip 20.483 s, head 32.206 s. Row 2 (the swap's call): tip 0.000 s, head 0.116 s.
+- The head's load call has 42 `BuildKernels | compiled` lines again, the tip 0. Cause found: every tree's first run on
+  the box compiles the same 42 kernels (aa_snake compute/reader/writer of the audio decoder, unpatchify), the tip's
+  trees too: `box2/pair/base` (tree f262f850d736, its first run) 42, `box/pair/base` (tree a03c58046a92) 42, and 0 in
+  each later run of the same tree; bf1a1f9cfee7 42 on its first run (box4), 0 on its second (box5). So the cache key
+  that changes is the tree (these kernels' sources are in the model tree, a new folder per commit), not the warm-up:
+  the warm-up only moves where a new tree's first process pays them (into the load call). The warm-up's own cost is
+  the second-run figure, +3.13 s at load.
+
+Seventh chain (started 01:27 PST, `ttp detach chain7-1725`, rc file `tt-project/state/runs/6877/chain7-1725.rc`): the
+same job a second time on the exact head (label srvw4def, results in `/home/smarton/fasth3/data/t1725/box7`), for the
+load figure on it with the head tree's kernels in the cache. Next step: read `box7/srv/rows1725-head.md` and the two
+`warm_rungs` rows of each arm, add them here, write result.json (status done, `no_push`, rows for re-review task 1726).
 
 # t1725 state (run 6877, about 01:10 PST 12-13; the header first said 01:25, a clock slip): fourth chain's rows are in, fifth chain (second run) started
 
