@@ -89,3 +89,45 @@ and measures-lx-ref.jsonl, send the first ROWS note and `ttp obligation progress
   `bash chain1735.sh chain-eros eros-ref:ref:<P1>:run1735e.sh eros-fl:fl:<P2>:run1735e.sh` (P1, P2 as for LightX2V),
   detached with `ttp detach chain1735e --idle-ok "waits on the blx04 broker"`.
 - Then: read out/<label>/results.jsonl and measures-<label>.jsonl, judge by RULE-voice.txt, ROWS notes, sheet, overhead rows.
+
+## 23:02 PST 12-12: state after compaction 7
+
+Chains (all detached from run 6805, all on blx04 through its broker, one job at a time):
+- `chain1735` (chain-lx): step lx-ref is job 712, submitted 22:52 PST, rendering; then lx-fl. Rows in
+  `/home/smarton/fasth3/data/t1735/out/lx-ref/results.jsonl`.
+- `chain1735e` (chain-eros): waits for `chain-lx.done`, then eros-ref and eros-fl (body run1735e.sh, 6 forwards).
+- `chain1735t` (chain-tag, launched 22:58 PST): waits for `chain-eros.done`, then lx-tag and eros-tag: the same
+  clips with `set/prompt-tag.txt` (the guide's form: `<Audio 1> is the voice-timbre reference for <Subject 1> (S1).`
+  and the line in `<d>[English] ...</d>`), plan `wanc,wvw,nva,nvb,anc` at seeds 42, 43, 44. Queued ahead of the
+  first verdict because the model card read (below) says the prompt has to name the clip, and our set's prompt
+  (plain prose, like a user's) does not.
+- `after1735.sh` (the hook after every job): copies sound and rows to yyz2-c31u02, starts the measures there, brings
+  back every label's measures made so far, runs `cpu/judge1735.py` into `out/<label>/judge.md` + `judge.json`, and
+  reports a result for obligation o691. A job's own measures arrive with a LATER call: by hand
+  `bash /home/smarton/fasth3/data/t1735/job/after1735.sh lx-ref`.
+
+First device rows, LightX2V ref2v 4 forwards, job 712, blx04, tree a03c58046a92, keep_audio_encoder on, 0 kernel
+builds, host load 23-34:
+- reference route, no sound: 12.31-12.44 s; repeated voice 12.51-12.52 s (+0.2 s); NEW voice 15.18-15.56 s
+  (+2.9 to +3.2 s), all of it in the reference encode (`vae_encode` 2.70-2.82 s against 0.005 s). Task 1707 read
+  +0.77 to +0.89 s for a new soundtrack: to be set beside it with the host load of each (the encode is on the host).
+- `n` in the plan forgets every kept soundtrack, so at seeds 43 and 44 the clip `va-sNN` after `nvb-sNN` is new
+  again (same noise and reference as `nva-sNN`: a free repeat check); `voice_new` in the row is the truth.
+
+Model card and authors' pipeline (step 6's read, done): at most 3 audio clips of 2-15 s (README.md:75); no
+transcript needed; the prompt must name the clip (`VIDEO_PROMPT_WRITING_GUIDE_ref_en.md:100-103`, card example
+README.md:388) and give the line as `<Subject N> (S1) says, <d>[English] ...</d>` (`:260-266`); weights
+`transformer_ref`, no audio adapter; no audio guidance or reference strength (CFG-distilled); the LightX2V card's
+Ref2VA row never mentions audio; the ErosMax advanced workflow's note: "Audio references work; reliable voice
+cloning is not established." Our pipeline adds only the bare label `<Audio j>: ` (packing_ref2va.py:606-643).
+
+Coordinator update 22:51 PST: serving sends its served rows on my set (its note dffb4716b18d4bd7) with the clips of
+its rows 2 and 3 for my scoring: same measure and anchors, labelled by the model that ran; a served "LightX2V" row
+from before its front-door fix is a HyperFlow reference-route clip, kept apart. Check: my clips feed the reference
+as serving does (32 kHz; mine are 6.4 s and 6.8 s, under the clip length, so no cut applies).
+yyz2-d35u02 was looked at twice: its dit cache has no LightX2V and no ErosMax leaf and its model folder no
+`transformer_ref`, so nothing of this task can run there; everything stays on blx04. Order o694: nothing changed.
+
+Next step: when job 712 ends, `bash job/after1735.sh lx-ref` until `out/lx-ref/measures-lx-ref.jsonl` has 15 rows,
+read `out/lx-ref/judge.md`, send `ttp note "ROWS ..."` (first rows due in chat by 00:30 PST), `ttp obligation
+progress o691`. Then the sync look, the sheet, serving's clips, the overhead rows beside 1707's.
