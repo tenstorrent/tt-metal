@@ -146,7 +146,7 @@ ARM_KEYS = {
 }
 FORWARDS = 6  # every clip of this task: Flash at 6 forwards
 MODEL_OF = {"h": "hyperflow", "l": "lightx2v", None: "flash"}
-TOKEN = re.compile(r"(w)?(h|l)?(ex4|mo|sc1)s-n(107|124|243|362)-f(4|6|8)-(e|a|t)-s(42|43|44|45|46|47|48)")
+TOKEN = re.compile(r"(w)?(h|l)?(ex4|mo|sc1)s-n(107|124|158|192|243|362)-f(4|6|8)-(e|a|t)-s(42|43|44|45|46|47|48)")
 BLOCK_TOKEN = re.compile(r"b([A-F])")  # no clip token starts with b
 
 
@@ -306,8 +306,8 @@ ATTRS = (
 )
 
 
-COLD_S = {107: 60.0, 124: 70.0, 243: 110.0, 362: 170.0}  # time a first clip of its kind must still have
-WARM_S = {107: 14.0, 124: 16.0, 243: 30.0, 362: 50.0}
+COLD_S = {107: 60.0, 124: 70.0, 158: 85.0, 192: 95.0, 243: 110.0, 362: 170.0}  # time a first clip of its kind must still have
+WARM_S = {107: 14.0, 124: 16.0, 158: 20.0, 192: 24.0, 243: 30.0, 362: 50.0}
 BLOCK_FIRST_S = (
     90.0  # blocks arm: a block's first clip under keys new to the process (15 s + up to 60 s of new programs + 15 s)
 )

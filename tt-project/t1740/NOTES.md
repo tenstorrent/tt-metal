@@ -477,3 +477,21 @@ Next steps, in order:
 - Step 3 read done (records and code): in the summary of this run; goes in `ROWS swap next:`.
 - Step 4 figures: the 107-frame reference took 2081-2512 s a forward, 1616 s decode, peak 187 GB (host had 266 GB
   free at the lowest). Not started yet; needs the length from step 2.
+
+## 08:10 PST 12-13, run 6974: length job resent, step 4 staged
+- `t1740-lenb` ended rc 6: the driver's clip pattern took only 107, 124, 243 and 362 frames. drive1740.py now takes 158
+  and 192 too (TOKEN, COLD_S, WARM_S). Resent 08:07 PST as detached `t1740-lenc` (go1740.sh lenc; rc file
+  tt-project/state/runs/6974/t1740-lenc.rc; /home/smarton/fasth3/data/t1740/swap/jobs/lenc.go, lenc-<n>.log); it got the
+  yyz2-c21u08 lock at about 08:09 PST. On rc 7 (driver's deadline) go1740.sh sends one more job for the clips left.
+- Read the length rows: `bash tt-project/t1740/swap/lenread1740.sh` (darkL.py; frames 8, 24 and 96, and 8, 24 and the
+  frame at about 80%: 86 / 99 / 126 / 154 / 194) -> swap/read/len-b1.txt. Note: the still-pixel mask uses the last
+  frame, so the 243-frame clip reads +1.7 / +1.7 / +2.1 with frame 194 against +2.1 / +2.1 / +2.45 with frame 96.
+- `ROWS swap next:` written 08:08 PST (steps 3a, 3b). `ROWS xdec 243:` sent to the coordinator and the serving project
+  (5007b5e3ed1fb828).
+- Step 4 staged for 243 frames: `bash tt-project/t1740/c31/golong1740.sh 243 stage` made the start noise of 243 frames
+  (noise1420.py, tree 74d30a3909cd; /home/smarton/fasth3/data/t1740/stage-long/in/noise-n243-s44) and put it with
+  bin/joblong1740.sh on yyz2-c31u02 (498 GB available there, load 25 with xdec4s running). Start:
+  `NEED_GB=400 bash tt-project/t1740/c31/golong1740.sh <frames>` (job lxlong<frames>; on the box out-n<frames>/,
+  job-out-n<frames>.log, state-out-n<frames>; it waits by itself while another render or decode of ours runs).
+  Time by the 107-frame run (2081-2512 s a forward, tokens 2.25x at 243 frames, cost between linear and squared):
+  4700-12700 s a forward, 5.2-14.1 h for four, plus the decode (55.8 min measured at 243 frames by xdec1740).
