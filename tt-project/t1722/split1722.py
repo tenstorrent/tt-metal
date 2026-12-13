@@ -17,6 +17,7 @@ Every arm gives the sha256 of the rows the pipeline keeps (mean[:, :, :num_laten
 import hashlib
 import json
 import os
+import signal
 import statistics
 import time
 from pathlib import Path
@@ -54,6 +55,14 @@ def _row(rec):
     with open(OUT / "results.jsonl", "a") as f:
         f.write(json.dumps(rec) + "\n")
     print("T1722_ROW", json.dumps(rec), flush=True)
+
+
+def _on_term(signum, frame):
+    """A preemption: end the test at once through pytest's own teardown (the mesh closes); a second signal is ignored."""
+    signal.signal(signal.SIGTERM, signal.SIG_IGN)
+    OUT.mkdir(parents=True, exist_ok=True)
+    (OUT / "stopped").write_text("SIGTERM\n")
+    raise KeyboardInterrupt("SIGTERM")
 
 
 def _left():
@@ -189,6 +198,7 @@ def _mean_parts(runs):
 @pytest.mark.parametrize(("mesh_device", "device_params"), GALAXY_MESHES[:1], indirect=["mesh_device", "device_params"])
 def test_t1722_split(mesh_device):
     OUT.mkdir(parents=True, exist_ok=True)
+    signal.signal(signal.SIGTERM, _on_term)
     weights_dir = weights_subdir("audio_vae")
     assert weights_dir, "no audio_vae weights"
     config = load_config(weights_dir)
