@@ -437,7 +437,9 @@ ProgramCacheLookup look_up_program_cache(
     const typename mesh_device_operation_t::operation_attributes_t& operation_attributes,
     const typename mesh_device_operation_t::tensor_args_t& tensor_args,
     ttnn::MeshDevice* mesh_device) {
-    TT_HOST_TIMING_SCOPE(CacheLookup);
+    tt::tt_metal::experimental::host_timing::OpScope lookup_scope(
+        tt::tt_metal::experimental::host_timing::Phase::CacheLookup,
+        ttsl::get_type_name<typename mesh_device_operation_t::device_operation_t>());
     auto& program_cache = mesh_device->get_program_cache();
     ProgramCacheLookup lookup;
     if (!program_cache.is_enabled()) {
@@ -685,9 +687,10 @@ typename device_operation_t::tensor_return_value_t launch(
         detail::validate_input_tensors<device_operation_t>(operation_attributes, input_tensors);
     }
 
-    std::optional<tt::tt_metal::experimental::host_timing::Scope> outputs_scope;
+    std::optional<tt::tt_metal::experimental::host_timing::OpScope> outputs_scope;
     if (tt::tt_metal::experimental::host_timing::g_enabled) {
-        outputs_scope.emplace(tt::tt_metal::experimental::host_timing::Phase::CreateOutputs);
+        outputs_scope.emplace(
+            tt::tt_metal::experimental::host_timing::Phase::CreateOutputs, ttsl::get_type_name<device_operation_t>());
     }
     auto tensor_return_value = device_operation_t::create_output_tensors(operation_attributes, tensor_args);
     outputs_scope.reset();

@@ -187,7 +187,7 @@ static bool is_subset_of(const std::vector<MeshCoordinate>& a, const std::vector
 }
 
 std::vector<MeshCoordinate> extract_tensor_coordinates_impl(
-    const std::vector<std::reference_wrapper<const ttnn::Tensor>>& tensors,
+    std::span<const std::reference_wrapper<const ttnn::Tensor>> tensors,
     tt::tt_metal::distributed::MeshDevice* mesh_device) {
     using Tensor = ttnn::Tensor;
 

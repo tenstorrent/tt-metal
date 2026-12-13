@@ -1260,15 +1260,19 @@ void UpdateProgramRunArgs(Program& program, const ProgramRunArgs& params, bool s
                     "Internal error: named RTA '{}' not in schema for kernel '{}'.",
                     name,
                     kernel_name);
+                const size_t slot = it->second;
                 for (const auto& [node, value] : per_node) {
+                    // A node holds a runtime-arg buffer iff SetProgramRunArgs gave it one: then the slot is in it
+                    // (an O(1) check; the std::set lookup of cores_with_runtime_args() per node and arg cost most of
+                    // a full update), and the write goes through the pointer (operator[] calls a bounds check).
+                    RuntimeArgsData& rta = kernel->runtime_args_data(node);
                     TT_FATAL(
-                        kernel->cores_with_runtime_args().contains(node),
+                        slot < rta.size(),
                         "UpdateProgramRunArgs: kernel '{}' has no runtime-arg buffer for node {}. Call "
                         "SetProgramRunArgs at least once before a partial update.",
                         kernel_name,
                         node.str());
-                    RuntimeArgsData& rta = kernel->runtime_args_data(node);
-                    rta[it->second] = value;
+                    rta.data()[slot] = value;
                 }
             }
         }
@@ -1278,16 +1282,14 @@ void UpdateProgramRunArgs(Program& program, const ProgramRunArgs& params, bool s
             if (vals.empty()) {
                 continue;
             }
+            RuntimeArgsData& rta = kernel->runtime_args_data(node);
             TT_FATAL(
-                kernel->cores_with_runtime_args().contains(node),
+                num_named_rtas + vals.size() <= rta.size(),
                 "UpdateProgramRunArgs: kernel '{}' has no runtime-arg buffer for node {}. Call SetProgramRunArgs at "
                 "least once before a partial update.",
                 kernel_name,
                 node.str());
-            RuntimeArgsData& rta = kernel->runtime_args_data(node);
-            for (size_t j = 0; j < vals.size(); ++j) {
-                rta[num_named_rtas + j] = vals[j];
-            }
+            std::memcpy(rta.data() + num_named_rtas, vals.data(), vals.size() * sizeof(uint32_t));
         }
 
         // ---- CRTA buffer: patch supplied named CRTAs + supplied common varargs ----

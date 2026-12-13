@@ -2,6 +2,8 @@
 //
 // SPDX-License-Identifier: Apache-2.0
 
+#include <algorithm>
+#include <array>
 #include <tt_stl/fmt.hpp>
 #include <tt_stl/assert.hpp>
 #include <tt_stl/reflection.hpp>
@@ -437,8 +439,36 @@ tt::tt_metal::Shape TensorLayoutImpl::compute_padded_shape(const tt::tt_metal::S
 // ------------------------------------------------------------------------------------------------
 
 TensorLayout::TensorLayout(
-    DataType dtype, const PageConfig& page_config, const MemoryConfig& memory_config, const Alignment& alignment) :
-    impl_(std::make_shared<TensorLayoutImpl>(dtype, page_config, memory_config, alignment)) {}
+    DataType dtype, const PageConfig& page_config, const MemoryConfig& memory_config, const Alignment& alignment) {
+    // (Only interleaved memory configs: their equality is exact, whereas a sharded config's equality ignores the shard
+    // spec it does not author, which TensorSpec fills in.)
+    if (memory_config.is_sharded() || memory_config.shard_spec().has_value() ||
+        memory_config.nd_shard_spec().has_value()) {
+        impl_ = std::make_shared<TensorLayoutImpl>(dtype, page_config, memory_config, alignment);
+        return;
+    }
+    // An explicit alignment equal to the default one (a view's fromPaddedShape of a tile-padded tensor) gives the same
+    // layout as the default: initialize_alignment rounds each value up to the default's.
+    if (!alignment.empty() && !(alignment == create_default_alignment(page_config, dtype, memory_config))) {
+        impl_ = std::make_shared<TensorLayoutImpl>(dtype, page_config, memory_config, alignment);
+        return;
+    }
+    // A layout with the default alignment (every operation's output spec) shares the impl of an equal one built
+    // recently on this thread: the impl, its alignment and validation are not rebuilt per tensor, and the specs that
+    // share it compare and hash through the impl (pointer equality, memoized hash). Copy-on-write keeps sharing safe.
+    thread_local std::array<std::shared_ptr<TensorLayoutImpl>, 8> recent;  // most recently used first
+    for (size_t i = 0; i < recent.size() && recent[i] != nullptr; ++i) {
+        const TensorLayoutImpl& c = *recent[i];
+        if (c.get_data_type() == dtype && c.get_page_config() == page_config && c.get_memory_config() == memory_config) {
+            impl_ = recent[i];
+            std::rotate(recent.begin(), recent.begin() + i, recent.begin() + i + 1);
+            return;
+        }
+    }
+    impl_ = std::make_shared<TensorLayoutImpl>(dtype, page_config, memory_config, alignment);
+    std::rotate(recent.begin(), recent.end() - 1, recent.end());
+    recent[0] = impl_;
+}
 
 TensorLayout::~TensorLayout() = default;
 

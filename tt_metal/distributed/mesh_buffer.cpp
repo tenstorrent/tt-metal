@@ -378,6 +378,7 @@ MeshBuffer::MeshBuffer(MeshBuffer&& other) noexcept :
     config_((Inspector::mesh_buffer_deallocated(&other), other.config_)),
     device_local_config_(std::move(other.device_local_config_)),
     mesh_device_(std::move(other.mesh_device_)),
+    mesh_device_ptr_(other.mesh_device_ptr_),
     address_(other.address_),
     device_local_size_(other.device_local_size_),
     buffers_(std::move(other.buffers_)),
@@ -395,6 +396,7 @@ MeshBuffer& MeshBuffer::operator=(MeshBuffer&& other) noexcept {
         config_ = other.config_;
         device_local_config_ = std::move(other.device_local_config_);
         mesh_device_ = std::move(other.mesh_device_);
+        mesh_device_ptr_ = other.mesh_device_ptr_;
         address_ = other.address_;
         device_local_size_ = other.device_local_size_;
         buffers_ = std::move(other.buffers_);
@@ -460,9 +462,8 @@ void MeshBuffer::deallocate() {
 }
 
 MeshDevice* MeshBuffer::device() const {
-    auto device = mesh_device_.lock();
-    TT_FATAL(device, "Can't get device from mesh buffer, already deallocated");
-    return device.get();
+    TT_FATAL(!mesh_device_.expired(), "Can't get device from mesh buffer, already deallocated");
+    return mesh_device_ptr_;
 }
 
 Buffer* MeshBuffer::get_device_buffer(const MeshCoordinate& device_coord) const {

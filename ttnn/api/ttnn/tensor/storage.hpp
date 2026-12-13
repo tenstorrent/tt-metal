@@ -200,16 +200,19 @@ private:
     // The holder of every moved-from and default-constructed DeviceStorage (never allocated).
     static const std::shared_ptr<MeshTensorHolder>& empty_mesh_tensor_holder();
 
+    using Coords = std::vector<tt::tt_metal::distributed::MeshCoordinate>;
+
     // Main internal constructor, performs all validation
     DeviceStorage(
         std::shared_ptr<MeshTensorHolder> mesh_tensor_holder,
-        std::vector<tt::tt_metal::distributed::MeshCoordinate> coords,
+        std::shared_ptr<const Coords> coords,
         std::shared_ptr<MeshTensorHolder> root_mesh_tensor_holder);
 
     // Invariant: should never be nullptr.
     std::shared_ptr<MeshTensorHolder> mesh_tensor_holder_;
-    // coords_ only make sense when the DeviceStorage is allocated.
-    std::vector<tt::tt_metal::distributed::MeshCoordinate> coords_;
+    // coords_ only make sense when the DeviceStorage is allocated. Shared between copies and views (never changed in
+    // place); a storage over the whole mesh shares one vector per mesh shape instead of building one per tensor.
+    std::shared_ptr<const Coords> coords_;
 
     // Experimental features for viewing an existing DeviceStorage
     const std::shared_ptr<MeshTensorHolder>& get_root_mesh_tensor() const;

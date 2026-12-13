@@ -22,14 +22,20 @@ struct RuntimeArgsData {
     RuntimeArgsData() = default;
     RuntimeArgsData(std::uint32_t* data, std::size_t count) : rt_args_data(data), rt_args_count(count) {}
 
+    // The index checked inline, in_bounds (its report) called only when out of bounds: a Release TT_ASSERT still
+    // evaluates its condition, and in_bounds (not inlined: it streams to std::cerr) cost a call per runtime arg written.
     // NOLINTNEXTLINE(readability-make-member-function-const)
     std::uint32_t& operator[](std::size_t index) noexcept {
-        TT_ASSERT(in_bounds(index));
+        if (index >= rt_args_count) [[unlikely]] {
+            TT_ASSERT(in_bounds(index));
+        }
         return this->rt_args_data[index];
     }
 
     const std::uint32_t& operator[](std::size_t index) const noexcept {
-        TT_ASSERT(in_bounds(index));
+        if (index >= rt_args_count) [[unlikely]] {
+            TT_ASSERT(in_bounds(index));
+        }
         return this->rt_args_data[index];
     }
 

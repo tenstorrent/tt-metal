@@ -71,10 +71,11 @@ TensorReturnValue filter_tensor_shards(
 template <typename TensorArgs>
 std::vector<ttnn::MeshCoordinate> extract_tensor_coordinates(
     const TensorArgs& tensor_args, ttnn::MeshDevice* mesh_device = nullptr) {
-    std::vector<std::reference_wrapper<const Tensor>> tensors;
+    ttsl::SmallVector<std::reference_wrapper<const Tensor>, 8> tensors;
     ttsl::reflection::visit_object_of_type<Tensor>(
         [&tensors](const Tensor& t) { tensors.push_back(std::cref(t)); }, tensor_args);
-    return ttnn::device_operation::detail::extract_tensor_coordinates_impl(tensors, mesh_device);
+    return ttnn::device_operation::detail::extract_tensor_coordinates_impl(
+        std::span<const std::reference_wrapper<const Tensor>>(tensors.data(), tensors.size()), mesh_device);
 }
 
 // Tracks all programs in `workload` and returns true if any program was hooked.

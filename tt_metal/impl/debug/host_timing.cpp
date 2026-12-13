@@ -74,6 +74,8 @@ std::string_view phase_name(Phase p) {
         case Phase::CdtWrap: return "cdt_wrap";
         case Phase::TensorView: return "tensor_view";
         case Phase::ViewMeshBuffer: return "view_mesh_buffer";
+        case Phase::ViewSpec: return "view_spec";
+        case Phase::ViewTensor: return "view_tensor";
         case Phase::Count: break;
     }
     return "?";

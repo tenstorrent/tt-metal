@@ -163,6 +163,7 @@ private:
         config_(config),
         device_local_config_(device_local_config),
         mesh_device_(mesh_device->shared_from_this()),
+        mesh_device_ptr_(mesh_device),
         address_(backing_buffer->address()),
         device_local_size_(device_local_size),
         buffers_(MeshShape(mesh_device->shape())),
@@ -178,6 +179,7 @@ private:
         config_(config),
         device_local_config_(device_local_config),
         mesh_device_(mesh_device->shared_from_this()),
+        mesh_device_ptr_(mesh_device),
         address_(address),
         device_local_size_(device_local_size),
         buffers_(MeshShape(mesh_device->shape())),
@@ -187,6 +189,9 @@ private:
     MeshBufferConfig config_;
     DeviceLocalBufferConfig device_local_config_;
     std::weak_ptr<MeshDevice> mesh_device_;
+    // device() returns this after checking mesh_device_ has not expired (an atomic load), instead of locking the
+    // weak_ptr (two atomic read-modify-writes) on every call: device() is called several times per tensor and op.
+    MeshDevice* mesh_device_ptr_ = nullptr;
     DeviceAddr address_ = 0;
     DeviceAddr device_local_size_ = 0;
 

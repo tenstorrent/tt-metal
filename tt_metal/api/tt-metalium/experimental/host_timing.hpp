@@ -54,6 +54,8 @@ enum class Phase : uint32_t {
     CdtWrap,            //   create_device_tensor: Tensor construction and its id
     TensorView,         // tt::tt_metal::view / unchecked_reinterpret_layout of a device tensor (no program)
     ViewMeshBuffer,     //   view: the view's MeshBuffer
+    ViewSpec,           //   view: the view's TensorSpec
+    ViewTensor,         //   view: MeshTensor, DeviceStorage and Tensor of the view
     Count
 };
 

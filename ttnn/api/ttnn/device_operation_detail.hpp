@@ -4,6 +4,8 @@
 
 #pragma once
 
+#include <span>
+
 #include <cstddef>
 #include <functional>
 #include <string_view>
@@ -44,7 +46,7 @@ compute_output_placements_and_shape(const std::vector<std::reference_wrapper<con
  * Extracts and validates mesh coordinates from a pre-extracted list of input tensors.
  */
 std::vector<tt::tt_metal::distributed::MeshCoordinate> extract_tensor_coordinates_impl(
-    const std::vector<std::reference_wrapper<const ttnn::Tensor>>& tensors,
+    std::span<const std::reference_wrapper<const ttnn::Tensor>> tensors,
     tt::tt_metal::distributed::MeshDevice* mesh_device);
 
 /**

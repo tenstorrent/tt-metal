@@ -25,6 +25,8 @@
 #include <tt-metalium/program.hpp>
 #include "impl/buffers/circular_buffer.hpp"
 #include "program_impl.hpp"
+#include "impl/kernels/kernel.hpp"
+#include <tt_stl/small_vector.hpp>
 #include <tt-metalium/mesh_buffer.hpp>
 #include <tt-metalium/tensor/mesh_tensor.hpp>
 #include <tt_stl/assert.hpp>
@@ -242,24 +244,39 @@ void apply_resolved_bindings(
     // The reference is re-derived on every apply call (not stored across calls) so
     // first-enqueue retargeting of rt_args_data to the command-sequence buffer is
     // observed correctly.
+    //
+    // The buffers' addresses are read once (every core's binding of a tensor reads the same address), and the kernel
+    // is looked up once per run of its cores rather than through GetRuntimeArgs per core.
+    ttsl::SmallVector<uint32_t, 16> addresses(current_buffers.size(), 0);
+    for (size_t i = 0; i < current_buffers.size(); ++i) {
+        if (current_buffers[i] != nullptr) {
+            addresses[i] = current_buffers[i]->address();
+        }
+    }
     RuntimeArgsData* current_data = nullptr;
+    Kernel* current_kernel = nullptr;
     uint32_t prev_kernel_idx = 0;
     CoreCoord prev_core{};
     bool prev_is_common = false;
     bool first = true;
 
     for (const auto& b : bindings.rt_args) {
-        const bool group_changed = first || b.is_common != prev_is_common || b.kernel_idx != prev_kernel_idx ||
-                                   (!b.is_common && b.core != prev_core);
-        if (group_changed) {
+        const bool kernel_changed = first || b.is_common != prev_is_common || b.kernel_idx != prev_kernel_idx;
+        if (kernel_changed) {
             current_data = b.is_common ? &GetCommonRuntimeArgs(program, b.kernel_idx)
                                        : &GetRuntimeArgs(program, b.kernel_idx, b.core);
+            current_kernel = program.impl().get_kernel_ptr(b.kernel_idx);
             prev_is_common = b.is_common;
             prev_kernel_idx = b.kernel_idx;
             prev_core = b.core;
             first = false;
+        } else if (!b.is_common && b.core != prev_core) {
+            current_data = &current_kernel->runtime_args_data(b.core);  // the same kernel's next core
+            prev_core = b.core;
         }
-        (*current_data)[b.arg_idx] = current_buffers[b.tensor_buffer_idx]->address();
+        TT_FATAL(
+            current_buffers[b.tensor_buffer_idx] != nullptr, "No buffer bound to tensor {}", b.tensor_buffer_idx);
+        (*current_data)[b.arg_idx] = addresses[b.tensor_buffer_idx];
     }
     for (const auto& cb : bindings.cbs) {
         UpdateDynamicCircularBufferAddress(
