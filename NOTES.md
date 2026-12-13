@@ -86,3 +86,31 @@ State at 14:05 PST 12-13 (run 7052, 7 compactions so far: from the 8th finish th
    `SENT split + voice:` note, obligation receipt, ledger settled, `tp-commit --check`, result.json with cells
    first-note, cpu-test, seconds-split-voice, seconds-split-plain, seconds-onepass-voice, likeness, picture-lines,
    verdict, card-split-2p2, card-split-next, card-onepass, sound-quality, fastest-voice-setting.
+
+## State at 14:45 PST 12-13 (run 7069, after the 3rd compaction)
+
+Done: both device jobs (sv1 ended 14:06 PST, sv2 14:12 PST, rc 0, all 22 clips kept in
+/home/smarton/fasth3/data/split-voice/out/{sv1,sv2}/). Tables: /home/smarton/fasth3/data/split-voice/rows/SECONDS.md
+(rows1783.py) and rows/SOUND.md (snd1783.sh: likeness on yyz2-c31u02, loudness, floor, spectrograms in snd/).
+
+Results so far:
+- Seconds, mean of the timed clips: B 2 + 2 plain 7.71, A 2 + 2 voice 8.15, C one pass 4 voice 9.79, D0 card one pass 6
+  13.64, D1 card 2 + 2 8.02, D2 card 3 + 2 8.75, D3 card 4 + 2 9.63. Rule line 2 (A within 0.4 s of B) misses by 0.04 s
+  (A minus B +0.44: forwards +0.27 for more rows, prompt stage +0.15, rest +0.03).
+- B's frames equal task 1777's plain 2 + 2 clips by frames_sha256 on the three seeds: plain jobs are unchanged.
+- Likeness to the man's recording (line 0.68), seeds 42, 43, 44: B (no voice) 0.02, 0.03, 0.03; A 0.07, 0.07, 0.02;
+  C 0.02, 0.05, 0.03; D0 0.05, 0.03, 0.06; D1 0.06, 0.07, 0.01; D2 0.07, 0.06, 0.09; D3 0.08, 0.06, 0.03. Every arm sits
+  at the level of a clip with no voice, one pass included. The same request form, recording and files reached 0.54 to
+  0.68 (served file) and 0.76 to 0.82 (card file) on the man scene of tasks 1735 and 1756 (rows on yyz2-c31u02,
+  /mnt/raid/smarton/fasth3-t1756/work/measures-man-{v1t,card}.jsonl). Read: the hedgehog scene (two cartoon animals
+  speak) does not take the man's voice on either file, so these jobs cannot tell whether 2 + 2 keeps a voice.
+- Sound: loudness A -15.2, C -14.6, B -13.7 LUFS; the 23 words of the line are recognised whole on every clip.
+
+Running: fin1783 (finall1783.sh detached: picture lines B against A, C against A, B against D1 with task 1777's chain
+on the delivered mp4 files, VBench on the device scorer, pairs in /home/smarton/fasth3/private/split-voice/).
+Check: ttp detach --check /home/smarton/fasth3/tt-metal/tt-project/state/runs/7069/fin1783.rc
+
+Next: (1) a third job on the man scene (pictures and prompt of /home/smarton/fasth3/private/voice-ref/set, on the lane
+at t1756/in-man/): A and C on the served file, D1 on the card file, seeds 42 to 44, to see whether 2 + 2 keeps the voice
+where one pass holds it; the driver's token needs the case `man`. (2) Notes ROWS / PATHS / FASTEST, verdict by the rule
+(line 2 misses by 0.04 s: a proposal, nothing pushed), result.json with `message`, ledger entry #10016 closed.
