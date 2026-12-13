@@ -182,3 +182,19 @@ Lane folder on the box: /mnt/raid/smarton/fasth3-d35u02 (nothing of ours elsewhe
   finish1731.sh and end1731.sh are corrected; then `finish1731.sh` once (USABLE and READY on the box, lanes row, ROWS
   note, reply to Quad), `ttp obligation receipt o674`, hand-off done. end1731.sh was written as the model-free ending
   of the lane wait and was not used (the lane ended inside this run).
+
+## End step finished (run 6804, 22:33 PST 12-12)
+
+- `finish1731.sh` ran detached, rc 0 (`state/runs/6804/finish1731.log`, line FINISH_OK). Markers in
+  `/home/smarton/fasth3/data/t1731/`: REF_LINE, READY_PUT, LANES_DONE, ROWS_SENT, QUAD_TOLD.
+- USABLE and READY put on the box at 22:33 PST (READY.txt sha256 starts 03a5b1b91a5b; `ready.out` has the
+  READY_PUT line, written only after both copies to the box went through).
+- Lanes row: `tt-project/harness/bin/fasth3-lanes.txt` line 39, harness commit ae149ea0.
+- ROWS note sent 22:33 PST (rc 0); Quad told by the reply to f2de711c1d41031e, filed as e12e42c9dd1a7640.
+- LightX2V ref2v adapter fetched onto the box with no token (sha256 equal to blx04's copy).
+- Proof rows: `/home/smarton/fasth3/data/t1731/PROOF.txt` (REPEAT_EQUAL, 4 BYTES_EQUAL_TIP rows from the lanes
+  yyz2-d30u08 and yyz2-c21u08, BYTES_DIFFER against blx04 job 343 of tree 14036f3c9c2f, from before ltx-rt
+  commit a3bcb6465a02). No blx04 job was sent.
+- Open at 22:41 PST: the read-back ssh to the box was refused (loopback forward on port 2252 down). One
+  re-check is allowed, no tunnel or retry loop of our own; schedule `fasth3-health-yyz2-d35u02` watches the box.
+- Left: the o674 receipt, `tp-commit --check`, result.json.
