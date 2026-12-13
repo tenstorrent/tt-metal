@@ -1,0 +1,6 @@
+{"text_arm_clip_s": "9.99-10.29", "text_stock_clip_s": "13.75-14.16", "text_saved_s": "3.76-3.92", "text_over_8_s": "1.99-2.29",
+ "text_padded": 73728, "text_flicker_crf23_arm_over_stock": "x5.7-x22 (6 of 6 over)", "text_bgstab_ratio_own": "1.10, 1.17, 2.06, 1.62, 6.58, 6.03",
+ "fl_arm_clip_s": "11.39-11.75", "fl_stock_clip_s": "14.63-15.06", "fl_saved_s": "3.21-3.54", "fl_over_8_s": "3.39-3.75", "fl_padded": 77824,
+ "fl_flicker_crf23_arm_over_stock": "x2.2-x4.4 (3 of 3 over)", "fl_bgstab_ratio_own": "1.03, 1.04, 0.87",
+ "sparse_forward_s_text": 1.263, "dense_forward_s_text": 2.036, "sparse_forward_s_fl": 1.492, "dense_forward_s_fl": 2.124,
+ "video_decode_s": 1.39, "box": "yyz2-c21u08"}

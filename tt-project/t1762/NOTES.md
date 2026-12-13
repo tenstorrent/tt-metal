@@ -152,3 +152,20 @@ Exact next steps:
 4. result.json: cells record-read, text-still-s42, text-still-s43, fl-s42, fl-s43, fl-s44, stage-split; message = the
    full answer for the chat; no_push; follow-ups: the 2-4 sparse arm, removal of the t1762 folder on yyz2-c21u08
    (ledger entry 9954). Update o779 (08:42 PST) changed nothing here: say so.
+
+## State at 09:04 PST (run 6992, after the 5th compaction)
+
+Done: post1762 rc 0 (9 pairs, 9 sheets), flick1762 rc 0 (9 flicker views under pairs/, 09:02 PST),
+text seconds, text flicker (misses 6 of 6) and background rows (misses 5 of 6) in
+/home/smarton/fasth3/private/flash-still/rows/text-picture.txt. Verdict is fixed whatever text VBench says:
+no preset on either kind, a proposal (sparse on forwards 2-4 only, 5-6 dense).
+Written, with one open marker each: rows/verdict.md (`VB-TEXT`), rows/text-look.md (`FLICKVIEW-LOOK`),
+tt-project/t1762/message.txt and summary.txt (`VBTEXT`). scripts/final.py fills TABLE.md from them.
+Hand-off pieces here: message.txt, summary.txt, metrics.json, followups.json, waiting.json;
+`python3 -I tt-project/t1762/result1762.py $TTP_RUN_DIR <done|waiting>` writes result.json.
+Still running: vb1762text (text VBench on yyz2-c31u02, 8 of 28 parts at 09:03 PST; rc file
+tt-project/state/runs/6992/vb1762text.rc).
+Next: look at one flicker-view frame and fill FLICKVIEW-LOOK; send `ROWS flash still:` and `REST flash:`;
+when vb1762text.rc exists: `python3 -I scripts/tpic.py > rows/text-picture.txt`, fill VB-TEXT and VBTEXT,
+`python3 -I scripts/final.py`, `ttp obligation receipt o749`, result done. If it still runs: o749 progress
+line, hand off waiting with waiting.json.
