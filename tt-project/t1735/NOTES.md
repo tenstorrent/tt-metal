@@ -74,3 +74,18 @@ Open:
 
 Next step: check /home/smarton/fasth3/data/t1735/chain-steps.log; when lx-ref has run, read out/lx-ref/results.jsonl
 and measures-lx-ref.jsonl, send the first ROWS note and `ttp obligation progress o691`.
+
+## 22:50 PST 12-12: state after compaction 6
+- LightX2V chain (chain1735, launched 22:37 PST) is still refused by blx04's gate (try 10 at 22:45 PST: another FastH3
+  job runs or waits there). chain_job retries every 60 s for 150 tries. Nothing rendered yet.
+- No lane for this task: yyz2-d35u02 has the tip tree, build and the ref2v adapter, but no `models/minimax-h3/transformer_ref`
+  folder and no LightX2V DiT cache leaf; its job.lock was held by task 1736. Overhead rows also need the twin on the same box.
+  So every clip stays on blx04.
+- ErosMax job written: `patch1735e.py` makes `drive1735e.py` from drive1735.py (T1707_XFILE = the fused file v1t,
+  T1707_FORWARDS=6, MiniMaxH3Pipeline, the voice before the two pictures, no adapter); body `run1735e.sh`
+  (cache /home/smarton/fasth3/data/t1707/eros/dit_cache, serving's fidelity keys, MINIMAX_H3_LOWRES_STEPS=0).
+  Collect-only check: ref mode 1 test collected; fl mode fails at collection (being read now).
+- Next: fix fl collect; launch chain-eros after chain-lx.done:
+  `bash chain1735.sh chain-eros eros-ref:ref:<P1>:run1735e.sh eros-fl:fl:<P2>:run1735e.sh` (P1, P2 as for LightX2V),
+  detached with `ttp detach chain1735e --idle-ok "waits on the blx04 broker"`.
+- Then: read out/<label>/results.jsonl and measures-<label>.jsonl, judge by RULE-voice.txt, ROWS notes, sheet, overhead rows.
