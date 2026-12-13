@@ -566,7 +566,7 @@ inline void pack_configure()
             hal::sync::wait::stall<hal::sync::StallTarget::Config, hal::sync::StallCondition::PackerIdle>();
             set_l1_acc(l1);
         }
-        if (held_mop != &mop_tag<P.num_faces, Tiles, SumRest>)
+        if (SumRest == 0 && held_mop != &mop_tag<P.num_faces, Tiles, SumRest>) // the sum form issues its PACRs itself
         {
             if constexpr (SumRest > 1)
             {
@@ -677,7 +677,27 @@ inline __attribute__((always_inline)) void pack_execute(
             hal::sync::wait::stall<hal::sync::StallTarget::Config | hal::sync::StallTarget::Pack, hal::sync::StallCondition::PackerIdle>();
             pack_detail::set_l1_acc(1);
         }
+#if defined(LLK2_PACK_KEEP_BASE)
+        // The rest issued here, not by a MOP: the tiled packs' MOP stays programmed (the same PACRs as the sum MOP).
+#pragma GCC unroll 1
+        for (std::uint32_t t = 0; t < SumRest; t++)
+        {
+            for (std::uint32_t i = 0; i < 15; i++)
+            {
+                platform::issue<pack_detail::pacr(ckernel::ADDR_MOD_0, 0)>();
+            }
+            if (t + 1 < SumRest)
+            {
+                platform::issue<pack_detail::pacr(ckernel::ADDR_MOD_0, 1)>();
+            }
+            else
+            {
+                platform::issue<pack_detail::pacr(ckernel::ADDR_MOD_1, 1)>();
+            }
+        }
+#else
         hal::mop::Runner<hal::mop::MopTemplate::Template1>::run();
+#endif
         platform::issue<TT_OP_SETADCZW(ckernel::p_setadc::PAC, 0, 0, 0, 0, 0b0101)>();
         return;
     }
