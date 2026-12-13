@@ -22,3 +22,28 @@ Same rule, unchanged, each arm against `fl1736-stock` from the same noise on the
 - `fl1736-sol6t10`, case `mos-n243-f6-t`, seeds 44, 42, 43, cell `tx10`: `fl1736-sol6` with tau 1.0 in place of 1.25
   (`H3_SOL_TAU=1.0`; added 2026-12-12 23:41 PST, before any of its clips exists).
 - `fl1736-sol6`, case `ex4s-n243-f6-e` (first + last picture), seeds 44, 42, 43, cell `fl10`.
+
+## Added 2026-12-13 00:14 PST (coordinator's update of 00:05 PST, message id 5143): how rows are judged from here on
+
+The first rule and every row judged by it stay as they are (the text table of `fl1736-sol6`, read 23:25 PST 12-12:
+OVER, 19 seed reads). Written before these are read: the first+last table of `fl1736-sol6` (no first+last clip of
+seeds 42 and 43 exists yet), the rule tables of `fl1736-sol6t10` and `fl1736-sol5d1`, and any VBench row not yet in
+`post/vb/` at 00:14 PST.
+
+Text jobs (case `mos-n243-f6-t`; no picture pins the scene, so the arm may be another sample of the prompt):
+- No same-noise line (PCC, luma against stock, crops beside stock are not judged).
+- The arm is judged on its own against stock's own range over seeds 42, 43, 44, per seed, never a mean. Lines:
+  flicker on the clip's own still area, whole-frame pulse, held frames, sharpness (the clip's own detail measure at
+  frames 8, 24, 120), background swim in px a frame on the clip's own mask, VBench imaging quality, motion smoothness,
+  subject consistency and background consistency, and one line on whether the clip does what the prompt says.
+- A line holds on a seed when the arm's value is inside stock's range over the three seeds or on its better side.
+  It misses when it is on the worse side of the worst stock seed; the miss is given as the distance from that seed.
+  No allowance is added. A measure that has no value on a seed (no still area) is written `n/a`, not a hold.
+- An arm that keeps stock's scene (`fl1736-sol5d1`) also gets its same-noise lines by the first rule, marked extra.
+
+First+last jobs (case `ex4s-n243-f6-e`, the stream clip shape; the pictures pin the scene, so stock is a fair twin):
+- Seeds 42, 43, 44, the arm against stock from the same noise, every line of the first rule as written (cell
+  `fl10` of `tt-project/t1700/ALLOW-rule.json`), per seed.
+- Plus the match of the last frame with the end picture: the rule's line `7 LAST FRAME vs last picture dB`, each
+  arm's value given beside the other on each seed.
+- The verdict is per job kind: this row alone says whether the setting can go to first+last serving.
