@@ -71,6 +71,7 @@ def _fake_pipeline(*, trace_denoise):
     fake._device_metadata = device_metadata
     fake.release_traces = lambda: pm.MiniMaxH3Pipeline.release_traces(fake)
     fake._release_denoise_traces = lambda: pm.MiniMaxH3Pipeline._release_denoise_traces(fake)
+    fake._release_traces_for_recapture = lambda: pm.MiniMaxH3Pipeline._release_traces_for_recapture(fake)
     return fake
 
 

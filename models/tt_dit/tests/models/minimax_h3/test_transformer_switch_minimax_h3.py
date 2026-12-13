@@ -186,13 +186,22 @@ def test_kept_audio_encoder_is_listed_by_no_module(tmp_path, monkeypatch, coresi
     assert not listed() and encoder in pipeline.residency._entries
 
 
-@pytest.mark.parametrize("keep, t_shard", [(None, False), (False, False), (None, True)])
-def test_audio_encoder_beside_a_kept_vae_loads_once(tmp_path, monkeypatch, keep, t_shard):
-    """Two ref2va jobs beside a kept VAE, the denoise traced: one load, unless `keep_audio_encoder` is False or the
-    encoder is T-sharded (its tail masks are uploaded after the capture)."""
+@pytest.mark.parametrize(
+    "keep, t_shard, coresident, vae_mode, kept",
+    [
+        (None, False, True, "keep", True),
+        (False, False, True, "keep", False),
+        (None, True, True, "keep", False),
+        (None, False, True, "deallocate", False),
+        (None, False, False, "keep", False),
+    ],
+)
+def test_audio_encoder_beside_a_kept_vae_loads_once(tmp_path, monkeypatch, keep, t_shard, coresident, vae_mode, kept):
+    """Two ref2va jobs, the denoise traced: one load beside a kept VAE (co-resident tasks, mode "keep"), unless
+    `keep_audio_encoder` is False or the encoder is T-sharded (its tail masks are uploaded after the capture)."""
     log: list = []
-    pipeline, _ = _built_pipeline(tmp_path, monkeypatch, log, coresident=True)
-    pipeline.vae_residency_mode, pipeline.trace_denoise, pipeline.keep_audio_encoder = "keep", True, keep
+    pipeline, _ = _built_pipeline(tmp_path, monkeypatch, log, coresident=coresident)
+    pipeline.vae_residency_mode, pipeline.trace_denoise, pipeline.keep_audio_encoder = vae_mode, True, keep
     pipeline.audio_t_shard = t_shard
     monkeypatch.setattr(pipeline, "_release_denoise_traces", lambda: log.append("denoise traces released"))
     pipeline._audio_encoder_spec = lambda: {"subfolder": "audio_encoder"}
@@ -207,7 +216,7 @@ def test_audio_encoder_beside_a_kept_vae_loads_once(tmp_path, monkeypatch, keep,
         return [event for event in log if "audio_encoder" in event or event == "denoise traces released"]
 
     load = ("load_model", "audio_encoder", "audio_encoder")
-    if keep is None and not t_shard:
+    if kept:
         # A replay of a denoise trace captured before the late load could overwrite the kept weights.
         assert job() == ["denoise traces released", load]
         pipeline._transformer = pipeline._transformer

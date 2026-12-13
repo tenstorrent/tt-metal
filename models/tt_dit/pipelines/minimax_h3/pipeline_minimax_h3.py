@@ -2464,9 +2464,12 @@ class MiniMaxH3Pipeline(PipelineAPIMixin):
         A module put in after the build (a serving task switch gives the VAE its ref2v video encoder, or drops the
         vision tower, which is then built again) has no entry: the table is filled again from the pipeline's current
         modules, where a new module gets a new entry and a rebuilt one takes the place of the one it replaces."""
+        self._ensure_residency_entry(module)
+        self.residency.load(module)
+
+    def _ensure_residency_entry(self, module: Module) -> None:
         if module not in self.residency._entries:
             self._register_residency()
-        self.residency.load(module)
 
     def _transformer_spec(self) -> dict:
         # VSA adds the zero-init `to_gate_compress` weights, so it caches apart.
@@ -2580,8 +2583,7 @@ class MiniMaxH3Pipeline(PipelineAPIMixin):
         if self._audio_encoder is None:  # built for another task: a serving task switch to ref2va builds none
             self._build_audio_encoder()
         encoder = self._audio_encoder
-        if encoder not in self.residency._entries:  # as `_load_resident`: the table decides below
-            self._register_residency()
+        self._ensure_residency_entry(encoder)  # `_audio_encoder_kept` is the table's word
         if self._audio_encoder_kept and not encoder.is_loaded() and self.trace_denoise:
             # Kept through the denoise from here on, where a replay of a trace captured before this load could
             # overwrite it: the denoise traces are released first (the audio decoder's hold what they freed).
@@ -4175,6 +4177,14 @@ class MiniMaxH3Pipeline(PipelineAPIMixin):
             return
         transformer.release_traces()
 
+    def _release_traces_for_recapture(self) -> None:
+        """Ahead of a denoise capture: the denoise traces, and with MINIMAX_H3_RECAPTURE_KEEPS_AUDIO=0 the audio
+        vocoder's as well."""
+        if os.environ.get(_RECAPTURE_KEEPS_AUDIO_ENV, "1") == "0":
+            self.release_traces()
+        else:
+            self._release_denoise_traces()
+
     def _requested_sol_schedule(self) -> SolSchedule | None:
         """The Sol-Attn schedule the environment asks for; a dynamic-length pipeline stays dense."""
         if self.dynamic_length:
@@ -4620,10 +4630,7 @@ class MiniMaxH3Pipeline(PipelineAPIMixin):
             and job not in self._overlap_32_built
             and self.trace_denoise  # a pipeline that traces no denoise has none to release, as in `_denoise`
         ):
-            if os.environ.get(_RECAPTURE_KEEPS_AUDIO_ENV, "1") == "0":  # as a length's first job (`_denoise`)
-                self.release_traces()
-            else:
-                self._release_denoise_traces()
+            self._release_traces_for_recapture()  # as a length's first job (`_denoise`)
             self._overlap_32_built |= {job}
         self._vae.set_decode_tile_overlap(overlap)
 
@@ -4900,10 +4907,7 @@ class MiniMaxH3Pipeline(PipelineAPIMixin):
         warm = state.warm if rows_pins else state.warm_table
         traced = self.trace_denoise and warm
         if self.trace_denoise and not warm:
-            if os.environ.get(_RECAPTURE_KEEPS_AUDIO_ENV, "1") == "0":
-                self.release_traces()
-            else:
-                self._release_denoise_traces()
+            self._release_traces_for_recapture()
 
         if vsa_geometry is not None:
             if state.vsa_prepass is None or state.vsa_prepass.rung != rung:
