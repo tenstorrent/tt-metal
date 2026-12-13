@@ -19,6 +19,10 @@
 // The 1.0 defines FILL_LLK / FILL_WITH_VALUE_FLOAT and the named arg scalar_is_true are not used by this kernel
 // (nor by the 1.0 one).
 
+// Configured state between calls (spec draft A1): an op skips its configure when its thread still holds the
+// configuration of the op's plan (llk2 compute_api/configured.h).
+#define LLK2_KEEP_CONFIGURED 1
+
 #include <cstdint>
 
 #include "api/dataflow/dataflow_buffer.h"

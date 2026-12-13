@@ -104,11 +104,11 @@ inline __attribute__((always_inline)) void program_mop()
 
 } // namespace copy_detail
 
-template <copy_params P>
+template <copy_params P, bool Common = true>
 inline void copy_configure()
 {
     static_assert(P.bcast == Broadcast::None || !P.straight, "copy: a broadcast comes from SrcB, never straight to Dest");
-    math_configure_common<P.dest_fp32>();
+    math_configure_common_or_stall<Common, P.dest_fp32>();
 
     platform::set_math_addr_mod(ckernel::ADDR_MOD_3, 0, 0, 0);
     if constexpr (P.bcast == Broadcast::None)
@@ -213,6 +213,10 @@ inline __attribute__((always_inline)) void copy_execute(const std::uint32_t row,
     }
 }
 
+// Configured state (llk_lib/configured.h): one tag per plan; execute leaves the configuration as configure set it.
+template <copy_params P>
+inline char copy_configured_tag = 0;
+
 // The entry: rows x cols tiles into Dest from row `row` on.
 template <Thread On, Plan Pl, class Counts>
 inline __attribute__((always_inline)) void copy(const Counts& counts, const std::uint32_t row)
@@ -220,7 +224,12 @@ inline __attribute__((always_inline)) void copy(const Counts& counts, const std:
     if constexpr (runs_on<On>)
     {
         constexpr copy_params P = copy_params_from(Pl);
-        copy_configure<P>();
+        configured::configure_or_keep_part<true>(
+            &copy_configured_tag<P>,
+            &math_common_configured_tag<P.dest_fp32, false>,
+            [&]() __attribute__((always_inline)) { copy_configure<P>(); },
+            [&]() __attribute__((always_inline)) { copy_configure<P, false>(); },
+            [&]() __attribute__((always_inline)) { math_configured_counters_reset(); });
         copy_execute<P>(row, (row / dest_section_rows) * dest_section_rows, value(counts.rows) * value(counts.cols));
     }
 }

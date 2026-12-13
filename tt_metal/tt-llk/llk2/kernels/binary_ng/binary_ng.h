@@ -19,6 +19,10 @@
 //   SFPU  copy a into Dest tile 0 and b into Dest tile 1 of one ring section (1.0 copy_tile to 2i and 2i + 1), a OP b
 //         on the SFPU into tile 0 (add/sub with NearestEven rounding, 1.0's DstRoundingMode::NearestEven), pack tile 0.
 
+// Configured state between calls (spec draft A1): an op skips its configure when its thread still holds the
+// configuration of the op's plan (llk2 compute_api/configured.h).
+#define LLK2_KEEP_CONFIGURED 1
+
 #include <cstdint>
 
 #include "api/compute/common.h"
