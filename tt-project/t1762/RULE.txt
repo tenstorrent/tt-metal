@@ -113,3 +113,12 @@ of the cafe prompt exists at this time; without one the second branch cannot pas
 on the 1.10 x stock branch there.
 If both hold, the candidate is the faster one (T1). If neither holds, the rows name which forwards carry the flicker.
 This block is not rewritten after clips exist.
+
+Block 5, 09:38 PST 12-13 (added; block 4 stays as written). TT Console clips of the cafe prompt now exist (text alone,
+seeds 42 and 43, LightX2V on console.tenstorrent.com, made 09:35 PST with tt-project/t1762/console1762.py). On text
+the second branch of block 4 is now read as: the arm's still-area flicker at crf 23, on the arm clip's own still area,
+is under the figure of Console's clip of the same seed at crf 23 on that clip's own still area (flicker1634c.py, key
+arm.on_own_mask), on both seeds. Console's picture is another model's from other noise, so each clip is measured on
+its own still area; the still-area share of each clip is given beside the figure. The verdict words stay block 4's:
+a tail that holds only by this branch is reported as "under Console's, over stock's". Written before Console's
+figure was read and before any dense-tail clip existed.
