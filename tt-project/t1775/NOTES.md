@@ -46,3 +46,22 @@
   cells level18-man, level18-woman, level18-pier.
 - If the job ended 7 with a verdict clip missing after the sends, or a read failed: the chain log says which; a read
   alone can be run again with tt-project/t1760/post1760.sh <key> <pic> <label> and the tail of chain1775.sh.
+
+## Result at 10:35 PST 12-13 (run 7024)
+
+- Job g18 on yyz2-d30u08: rc 0 after 348 s of body (lock 10:18-10:25 PST), 9 clips; box-hours row added (375 s).
+  The chain's reads ended rc 0 at 10:26 PST; proof-18.err is empty. The box lock is free.
+- By the rule line of 10:18 PST: **holds**. Loudness 6 of 6, peak 6 of 6, similarity 6 of 6.
+  LUFS / peak dBFS / voice: man 42 -18.41 / -2.89 / 0.807; man 43 -17.77 / -1.79 / 0.817; man 44 -17.24 / -2.19 / 0.773;
+  woman 42 -16.44 / -1.82 / 0.715; woman 43 -16.21 / -1.95 / 0.717; woman 44 -17.30 / -2.73 / 0.683.
+- Watched: woman seed 42 voice 0.715 (0.696 at -17.2, bar 0.68); man seed 42 -18.41 LUFS, 0.59 dB inside the low end.
+  Narrowest: woman 43 is 1.21 dB under the -15 line; woman 44 voice 0.683 (its bar 0.65).
+- Pier beside (not in the verdict): 42 -16.11 / -1.05 / 0.582, 43 -17.13 / -2.71 / 0.830, 44 -17.14 / -2.49 / 0.801.
+  Seed 42's clip speaks 27 words (garbled ones before its 11-word line), which is what its voice figure reads;
+  it was 0.775 at -17.2 and 0.844 before levelling. One clip, one seed: no cause is claimed.
+- Table: /home/smarton/fasth3/data/voice-cardfile/level/proof-18.md (PROOF18 line: holds true).
+- Spec update of 10:23 PST (message id 5370): the owner's agent took -18.0 LUFS as the intake setting before these rows
+  and the coordinator sent it (note 15fc11305458ce48). So the setting was not sent again: one note for the records with
+  the six rows marked holds went on the same thread (5fc95e73346e69e1, 870 characters, 10:33 PST).
+- Notes filed: RATE, FIRST (chain), ROWS, SENT. Receipts recorded on o772 and o788.
+- Nothing is left running; no further level job and no other device job, by the update.
