@@ -193,3 +193,23 @@ steps 4-5 of the spec.
   seeds 44 42 43), sheet1738.sh (after pairs1713.sh, into /home/smarton/fasth3/private/flash-floor-79872/), vb.list + detached fasth3-score.
 - Next: tp-commit the scripts; read the chain result once; on rc 0: measures, judge, sheet, scoring, ROWS note; then landing or miss table.
   If the timed n and b clips split across two jobs: render the pair again under a new key (one load). No start by about 00:30 PST: yyz2-d35u02 with a note.
+
+## Run 6823, state at 00:20 PST 12-13 (after compaction 6)
+
+- Pair job 1 (key `pair`, job t1738kpair1-075456 on yyz2-d30u08, tree d038639c71d6, build a29b7b89691c) failed after 186 s
+  from my driver's guard, not the box (device closed cleanly). First error line:
+  `AssertionError: t1738-pair-wbex4s-n243-f6-e-s44: the tree's floor rows [] lack 9984: not the head`
+  (of the 96 modules that hold `agmm_table_floor_rows`, the cross and audio attentions hold `()`).
+  Before that: the 77824 clip equals the lanes' twin by bytes (latent 4f8fb198efee2097, frames 1130b80fcce284ad), 14.95 s;
+  head clips at 79872: s44 15.93 s, s42 15.52 s, s43 15.50 s (kernel builds 0). Base arm not run. Records: data/flash-floor-79872/out/in-pair/.
+- Driver fixed (root commit 1e55f4129e99): one check that some module holds row 9984, `floor_rows_run` is the union over modules.
+- ltx-rt moved to f262f850d736 (3 commits, none on the Flash pipeline file or the transformer). Land commits rebased:
+  branch `ttp/t1738-land2`, head **94b7a8b198b3** (parent 00ccca32be52). CPU: 90 passed, 2 skipped (Flash, trace release,
+  transformer switch test files; build 7521c0d87053). `ttp/t1738-land` (d038639c71d6) is kept for the record only.
+- Scripts take the chain key (`T1738_KEY`, root commit 3a24624c452d). Re-run of the whole pair in one job on 94b7a8b198b3:
+  stage: `ttp detach --step none stage1738c -- env T1738_KEY=pair2 tt-project/t1738/stage1738.sh 94b7a8b198b3 a29b7b89691c tree-d038639c71d6`
+  chain: `ttp detach --idle-ok "waits on the yyz2-d30u08 lock" chain1738b -- env T1738_KEY=pair2 T1738_PLAN=<the 16-clip plan, in chain1738.lock of run 6823> tt-project/t1738/chain1738.sh`
+  records land in data/flash-floor-79872/out/pair2 (label t1738-pair2).
+- After CHAIN_END rc=0: `T1738_KEY=pair2 tt-project/harness/bin/fasth3-cpu tt-project/t1738/post1738.sh` (detached), then
+  `T1738_KEY=pair2 tt-project/t1738/vb1738.sh` and the scoring list through fasth3-score (detached), ROWS note, then landing
+  (ponytail, slop, checks, `ttp push --detach` from ttp/t1738-land2) or the miss table.
