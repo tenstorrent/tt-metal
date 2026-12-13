@@ -214,8 +214,26 @@ struct TailEnginePlan {
     uint32_t tiles_per_packet = 0;  // tiles a gather packet
     float norm_eps = 0;             // the latent rmsnorm's eps
     std::map<std::pair<ChipCoord, TailDirection>, std::vector<uint32_t>> links;  // fabric link ids to each neighbour
-    // the four gather ports (direction, link), at fixed cores in the column right of the engine (every chip)
-    std::map<std::pair<TailDirection, uint32_t>, tt::tt_metal::CoreCoord> ports;
+    // Nonzero only when eight columns transport seven tiles apiece. The physical
+    // packet still has the model's payload limit. Staging rounds up to whole pages.
+    uint32_t transport_mask = 0;
+    uint32_t packets_per_group = kPacketsPerGroup;
+    uint32_t landed_group_columns = kLandedGroupColumns;
+    uint32_t staging_pages_per_packet() const { return transport_mask ? 4 : tiles_per_packet; }
+
+    // Keep every row contiguous but move the lower K half one worker right
+    // to provide a second column for fabric ports.
+    bool shift_lower_half = false;
+    // On the rectangular eight-step schedule the widest column can
+    // finish on five unused edge workers without displacing the ports.
+    bool edge_finish = false;
+    // Rectangular calls use one port layout across all chips. The folded
+    // two-block engine selects first-row workers separately for each chip.
+    using Ports = std::map<std::pair<TailDirection, uint32_t>, tt::tt_metal::CoreCoord>;
+    Ports ports;
+    std::map<ChipCoord, Ports> chip_ports;
+    bool has_finish_workers() const { return !chip_ports.empty(); }
+    const Ports& ports_for(ChipCoord chip) const { return has_finish_workers() ? chip_ports.at(chip) : ports; }
     tt::tt_metal::CoreRangeSet engine_cores;
     tt::tt_metal::CoreRangeSet port_cores;
 };
