@@ -21,6 +21,10 @@
   the job a second time: rm box4/srv.ok and DONE, relaunch). Then `ttp checks --target origin/ltx-rt` on the head,
   the ponytail lane if asked, o671 progress, and the hand-over to re-review task #1726 (it pushes; no push here).
   If the first-job cost stays: numbers back, no push.
+- Update 01:03 PST (coordinator): sulphur has no objection (its note a14562aa1a4046d5); the rows must give the seconds
+  the warm-up adds at load and at a swap. At load: `warm_rungs` s, head minus base. At a swap (a later
+  `warmup(rungs=...)` in the same process): one warm encode, read from the encode time of the repeated 8 s soundtrack
+  (a8-s42-r2; 0.18 s on the head in the third chain); this job has one warmup call an arm.
 - Answer to the 00:35 PST question: kernel-cache files are rewritten per process (generated headers, kernel_includes,
   chlkc sources, xip.elf at each binary load) even with all objects reused by content hash; the count after the first
   clip is 0 only when no program is first used after it. In-process first use of the encoder apart from kernel
