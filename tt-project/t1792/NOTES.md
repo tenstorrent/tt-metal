@@ -40,3 +40,20 @@ Run folder of the first run: tt-project/state/runs/7078. Times in PST (2026-12-1
 
 Find the cafe / library / doorstep prompt and the hedgehog start + last pictures (task 1762/1779 cases), write
 prep1792.sh (noise + text state on the project host) and job1792.sh (the box), start the text render detached.
+
+## Findings for the rig (15:17 PST)
+- Obligation o879 (urgent, owed to the user): progress recorded once; `ttp obligation progress o879 "<evidence>"` each
+  2 h, `ttp obligation receipt o879 "<evidence>"` once the rows exist and are checked.
+- Cases (tt-project/worktrees/t1779/tt-project/t1779/cases1762t.json, read only): text = `st1` (cafe, video_prompt
+  sha256 558b0278a1c3...); first + last = plain `ex4` prompt (sha256 f5588a0c87f7...), never the reference-sheet prompt
+  of /home/smarton/fasth3/data/t1543/lxr-rfl/prompt.txt.
+- Pictures: /home/smarton/fasth3/data/t1543/lxr-rfl/anchor-first.png (sha256 ddf36130f52a...) and anchor-last.png
+  (049fa3e5ff86...), 1344x768. Check the box's own start / last pictures hash to these before the device job.
+- Noise: tt-project/t1446/noise1446.py with a tree folder made at 46dfa072d6a5 (packing.py / conditioning.py changed
+  since 4bf18ea1f153; draw_request_latents did not): --keyframes 0 (text), 2 (first + last), 107 frames, seed 42.
+- Text states: on the project host with fasth3-cpu, `ref1517.py flash --text-only` (the box has no text encoder).
+- Box yyz2-c21u08: 64 CPUs, 479 GB free memory, 60 GB free on /mnt/raid, uv present, weights in the device lane's
+  folder /mnt/raid/smarton/fasth3-c21u08/models/{flash/fl2va_bf16,minimax-h3}. Device jobs there are not pinned:
+  the render takes CPUs 8-31, 24 threads, nice 19. Task folder to make: /mnt/raid/smarton/fasth3-t1792 (ledger entry).
+- Templates: tt-project/t1446/preptrack1446.sh (prep), tt-project/t1536/bean/{stage1536.sh,job1536.sh,guard1536.sh}.
+- Next: prep1792.sh (detached), job1792.sh + send1792.sh, start the text render, device kit by a subagent.
