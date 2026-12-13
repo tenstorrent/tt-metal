@@ -187,3 +187,38 @@ On wake (vb1762text.rc exists):
 5. `python3 -I tt-project/t1762/result1762.py $TTP_RUN_DIR done`, tp-commit, `tp-commit --check`
 If the rc is not 0 or rows are missing: say so in the rows (a miss of the read, not of the arm), finish with the
 verdict as it stands (flicker and background decide it) and name the unscored clips.
+
+## State at 09:27 PST (run 7002, after the 3rd compaction): dense-tail job of message 5339 is queued
+
+Order of this run: spec `## Update` of 09:01 PST (message id 5339, point 2): the 2-6 arm with the last forward dense
+(T1, sparse on 2-5) and with the last two dense (T2, sparse on 2-4), on the cafe prompt (st1) seeds 42 and 43 and
+first+last seed 42 (case ex4 of task 1736's clips), same noise, seconds and still-area flicker at equal encode beside
+stock and Console; `candidate: T1|T2` or `neither holds: forwards <n> carry the flicker`.
+
+Done in this run:
+- RULE.txt block 4 (the rule, written before any new clip; tp-commit 842863622f9a).
+- Notes sent: `RATE: flash dense-tail` (09:16 PST), `BOX: flash dense-tail yyz2-c21u08` (09:24 PST); o749 progress line.
+- Kit (tp-commit 45a70f5a2a32): mk1762t.py makes drive1762t.py (token ending `-d<n>` = last n forwards dense, by a wrap
+  of `_is_sol_dense_step`; each record carries `dense_tail`, `sol_dense_set`, `sol_dense_ok`), job1762t.sh,
+  cases1762t.json (st1-3 + ex4); chain tail1762.sh.
+- Chain `tail1762` started detached at 09:24:29 PST (pid 2897507). Log
+  `/home/smarton/fasth3/data/flash-still/tail1762/chain.log`; rc file `tt-project/state/runs/7002/tail1762.rc`;
+  check `tt-project/harness/bin/ttp detach --check tt-project/state/runs/7002/tail1762.rc`. It stages the kit on
+  yyz2-c21u08, takes the box lock (waits behind task 1758's hold), sends up to 4 jobs of 560 s, fetches into
+  `/home/smarton/fasth3/data/flash-still/out/t1762dt-served/`. Last line `TAIL1762 DONE rc=<code>`.
+- Plan of 15 clips (label t1762dt-served): text st1: warm-up `wst1s-...-s42` (2-6), `-s42-d1`, `-s43-d1`, `-s42-d2`,
+  `-s43-d2`, `-s42-d5` (all dense), `-s42-d3`, `-s42-d4`; first+last ex4: warm-up, `-s42-d1`, `-s42-d2`, `-s42` (2-6),
+  `-s42-d5`, `-s42-d3`, `-s42-d4`.
+
+Next step (exact):
+1. Write and run the read script `tt-project/t1762/post1762t.sh` (through fasth3-cpu): crf 23 re-encodes of the new
+   clips (x264 line of scripts/enc23.sh) into `/home/smarton/fasth3/data/flash-still/enc23/`; text flicker with
+   `t1700/flicker1634c.py` against stock `t1762fl-served-st1s-n243-f6-t-s42/43` (export and crf 23); first+last
+   windows with `/home/smarton/chat-run/first.py <ex4-first.png> <crf 23 clips>` (static text / leaves) beside task
+   1736's stock (0.07 / 0.05), 2-6 (0.16 / 0.22) and Console (0.15 / 0.14); seconds and split from each record's
+   `call_s`, `step_t`; bgstab pairs; pairs to `/home/smarton/fasth3/private/flash-still/pairs/`.
+2. Checks: every record `sol_dense_ok` true; first+last `noise_sha256` video 86f4a49f..., audio 0373310f... (task
+   1736's); warm-up `wst1s` frames against `t1762fa-served-st1s-n243-f6-t-s42.json`; `-d5` against stock.
+3. Notes `FIRST: flash dense-tail`, then `ROWS flash dense-tail: ...` ending in the candidate line; o749 receipt.
+4. Text VBench (job vb1762text of run 6992, rc file not there at 09:26 PST): tpic.py, fill VB-TEXT / VBTEXT, final.py.
+5. Hand-off by 10:40 PST; if the chain still runs: `waiting`, standard, on the tail1762 rc check.
