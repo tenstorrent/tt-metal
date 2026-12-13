@@ -926,6 +926,9 @@ class MiniMaxH3Pipeline(PipelineAPIMixin):
     # The `VAE_TILE_OVERLAP_32` jobs (latent frames, height, width) whose 32 px decode this pipeline has built.
     _overlap_32_built: frozenset[tuple[int, int, int]] = frozenset()
     transformer_file: Path | None = None
+    #: True: the ref2va audio encoder is a permanent row of the residency table (the vision tower's way): no module
+    #: evicts it, so a new reference soundtrack pays no reload. Serving sets it; its weights stay on device.
+    keep_audio_encoder: bool = False
 
     def __init__(
         self,
@@ -2386,7 +2389,9 @@ class MiniMaxH3Pipeline(PipelineAPIMixin):
         self.__dict__.pop("residency", None)
         transformer, text_encoder, decoder = self._transformer, self._text_encoder, self._vae.decoder
         vae_modules = list(self._vae.modules)
-        audio = [m for m in (self._audio_encoder, self._audio_decoder) if m is not None]
+        # `keep_audio_encoder`: no module lists the audio encoder, so a new soundtrack finds it loaded.
+        kept_audio = self._audio_encoder if self.keep_audio_encoder else None
+        audio = [m for m in (self._audio_encoder, self._audio_decoder) if m is not None and m is not kept_audio]
         register = self.residency.register
         if self.coresident:
             evict_vae = self.vae_residency_mode != "keep"
@@ -2394,7 +2399,7 @@ class MiniMaxH3Pipeline(PipelineAPIMixin):
             # again until the next job's encode, so the transformer evicts them in every mode: with the VAE kept, the
             # video reference's encode buffers then fit beside it job after job. They hold no trace, so their eviction
             # releases none.
-            ref_encoders = [m for m in (self._vae.video_encoder, self._audio_encoder) if m is not None]
+            ref_encoders = [m for m in (self._vae.video_encoder, self._audio_encoder) if m is not None and m is not kept_audio]
             evicts = [*vae_modules, *(m for m in ref_encoders if m not in vae_modules)] if evict_vae else ref_encoders
             register(transformer, self._transformer_spec(), evicts=evicts)
             register(text_encoder, self._text_encoder_spec())

@@ -172,6 +172,20 @@ def test_audio_encoder_a_task_switch_built_none_of_is_built_with_its_residency_e
     assert pipeline._prepare_audio_encoder() is encoder and encoder in pipeline.residency._entries
 
 
+@pytest.mark.parametrize("coresident", [True, False])
+def test_kept_audio_encoder_is_listed_by_no_module(tmp_path, monkeypatch, coresident):
+    log: list = []
+    pipeline, _ = _built_pipeline(tmp_path, monkeypatch, log, coresident=coresident)
+    encoder = _Module("audio_encoder", log)
+    pipeline._audio_encoder, pipeline._audio_encoder_spec = encoder, lambda: {"subfolder": "audio_encoder"}
+    pipeline._register_residency()
+    listed = lambda: any(encoder in e.evicts for e in pipeline.residency._entries.values())
+    assert listed()                                  # as before: the transformer evicts it
+    pipeline.keep_audio_encoder = True
+    pipeline._register_residency()
+    assert not listed() and encoder in pipeline.residency._entries
+
+
 needs_switch_files = pytest.mark.skipif(
     len(SWITCH_FILES) != 2 or not all(f.exists() for f in SWITCH_FILES),
     reason="set MINIMAX_H3_SWITCH_FILES to two comfy_pruned transformer files: ErosMax,Mystic",
