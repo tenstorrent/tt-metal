@@ -56,7 +56,9 @@ inline __attribute__((always_inline)) void prepare_pack()
 {
     static_assert(!M.untilize, "prepare_pack: not for untilize");
     constexpr const Resolved& r = resolved<pack_op, SS, SD, M>;
-    llk_lib::pack_prepare<Thread::Pack, r.plan>();
+    // The call's count types (compile time or run time, from the Work) set the packer's MOP (A2/B3 forms).
+    using Counts = WorkCounts<r.work>;
+    llk_lib::pack_prepare<Thread::Pack, r.plan, false, decltype(Counts::rows), decltype(Counts::cols)>();
 }
 
 } // namespace llk
