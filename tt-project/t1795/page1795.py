@@ -144,12 +144,11 @@ if rec:
     w("")
     w(f"Frame 0 sits {rec['frame0_minus_first_picture']:+.2f} levels from the first picture and the last frame "
       f"{rec['last_frame_minus_last_picture']:+.2f} from the last picture; frame 24 sits {rec['frame24_minus_first_picture']:+.1f} "
-      f"and frame 120 {rec['frame120_minus_first_picture']:+.1f}. The pictures come through at their own level; the dip is "
-      f"between them.")
+      f"and frame 120 {rec['frame120_minus_first_picture']:+.1f}. The dip is between the pictures.")
     w("")
 if mm:
-    w("A range or gamma mismatch on the way in would move the anchored frames themselves, by the same amount for the "
-      "whole clip. For this picture, in levels of the clip's Y plane:")
+    w("What a mismatch on the way in would do to this picture, as the change of its mean luma in levels of the clip's "
+      "Y plane:")
     w("")
     w("| mismatch | luma change of the picture |")
     w("|---|---|")
@@ -157,7 +156,35 @@ if mm:
         if k != "what":
             w(f"| {k.replace('_', ' ')} | {x:+.1f} |")
     w("")
-    w("None of these is seen at frame 0 or at the last frame.")
+    w("A gamma step would move the anchored frames by about 50 levels: not seen. A range step moves the mean of this "
+      "mid-grey picture by under 2 levels, so the mean cannot show it; its mark is the slope of the tone line (2f).")
+    w("")
+FR = "/home/smarton/fasth3/data/ref-colour/frames1795.json"
+if os.path.exists(FR):
+    fr = json.load(open(FR))
+    w("### 2f. Tone line of the anchored frames against their pictures")
+    w("")
+    w("luma lines are read on raw clips; the serving host corrects them for users")
+    w("")
+    w("Frame Y against the picture's luma (16 + y x 219/255) on 16x16 block means, recorded device clips of task 1524, "
+      "seed 44. A range step on the way in would give a slope of "
+      f"{fr['expected_if_limited_fed_as_full']['slope']} or {fr['expected_if_full_expanded_as_limited']['slope']}; a gamma "
+      "step would give very different offsets in the dark, middle and bright thirds.")
+    w("")
+    w("| clip | frame | mean diff | slope | r | diff in dark / mid / bright third |")
+    w("|---|---|---|---|---|---|")
+    for arm, a in fr["arms"].items():
+        for key, name in (("frame0_against_first_picture", "0 against first picture"),
+                          ("last_frame_against_last_picture", "last against last picture")):  # fmt: skip
+            t = a.get(key)
+            if t:
+                w(f"| {a['what']} | {name} | {t['mean_diff']:+.2f} | {t['slope']:.3f} | {t['r']:.4f} | "
+                  + " / ".join(f"{x:+.2f}" for x in t["diff_dark_mid_bright_thirds"]) + " |")
+    w("")
+    w("Every slope is 1.00 to 1.03 with r 0.999: no range step and no gamma step. On LightX2V's reference route the "
+      "anchored frames sit an even 2 to 3 levels under their pictures (slope 1.004 to 1.009), about 2 levels lower than on "
+      "the plain first + last route: a flat offset in what the model paints, the start of the same dip, not a "
+      "re-mapping of the picture.")
     w("")
 tail = PAGE + ".part3"
 if os.path.exists(tail):
