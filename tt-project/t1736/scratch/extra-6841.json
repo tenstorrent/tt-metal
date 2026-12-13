@@ -1,0 +1,42 @@
+{
+ "d_fl": "first+last: same scene on 3 of 3 seeds, but flicker (sign text 0.303 / 0.353 / 0.322 against 0.168 / 0.173 / 0.174) and pulse miss on 3 of 3 seeds and fur at frames 8 and 24 on 2 or 3 seeds; VBench level with stock (largest gap 0.0031)",
+ "s_fl": "first+last: same scene on 3 of 3 seeds, but flicker (sign text 0.310 / 0.351 / 0.328 against 0.168 / 0.173 / 0.174) and pulse (0.120 / 0.122 / 0.141 against 0.040 / 0.046 / 0.072) miss on 3 of 3 seeds and fur at frames 8 and 24 on seeds 42 and 43; the last frame holds",
+ "takes": "by time his setting on all 6 forwards is under his number on both job kinds (text by 0.9-1.1 s, first+last by 1.7-2.1 s), but no arm measured so far holds every picture line, so no preset comes from this task and no default changed. Open: the forwards sweep (his setting on forwards 3-6, 4-6, 5-6, tau 1.25 and 1.0; message id 5176); on first+last 3-6 takes 12.04-12.39 s (under his 12.87 s), 4-6 12.75-13.05 s, 5-6 13.41-13.71 s, picture tables pending",
+ "verdict": "His setting on all 6 forwards draws another picture than stock from the same noise on text and loses VBench imaging on every text seed; on first+last it keeps the scene but flickers and pulses about twice as much as stock on every seed. With the first forward dense the text scene is stock's (three lines missed on one seed each); on first+last it reads no better than all 6 (31 seed reads over against 26) and is 0.3-0.6 s slower. The owner's agent looked at the first-dense pairs (message ids 5176, 5177): same scene, the measured flicker does not show in stills and differences; at seed 42 frame 120 first-dense is softer than stock and all-6 is sharp there.",
+ "arms": "Tau 1.0 (his code default) on all 6 forwards: 9.72 / 9.75 / 9.89 s on text, its text table is open. His setting plus LoFi on forwards 3-6 gives the same clips by bytes as his setting alone. Console columns wait on the Console task's lines; our three rows for its table are in /home/smarton/fasth3/data/flash-sol/post/ROW-first-dense-for-console.md.",
+ "d_outcome": "shelved",
+ "d_result": "text 10.07-10.26 s, stock's scene kept, three lines missed on one seed each, VBench under stock by 0.0025-0.0169 on one seed per dimension; first+last 11.39-11.75 s, 31 seed reads over (flicker and pulse on 3 of 3 seeds); the Console columns decide it (message id 5176)",
+ "tried": [
+  {
+   "title": "Forwards sweep on first+last: his setting on forwards 3-6 / 4-6 / 5-6, tau 1.25 (job g)",
+   "outcome": "shelved",
+   "result": "12.04-12.39 / 12.75-13.05 / 13.41-13.71 s against stock 14.88 s in the same job; rule tables pending (chain sw1736)"
+  },
+  {
+   "title": "Forwards sweep on first+last: the same at tau 1.0 (job h)",
+   "outcome": "shelved",
+   "result": "job h running at hand-off; seconds and tables pending"
+  }
+ ],
+ "metrics": {
+  "sweep_sol36_fl_call_s_s42_s43_s44": "12.39 / 12.04 / 12.07",
+  "sweep_sol46_fl_call_s_s42_s43_s44": "13.05 / 12.75 / 12.76",
+  "sweep_sol56_fl_call_s_s42_s43_s44": "13.71 / 13.44 / 13.41",
+  "sweep_stock_fl_call_s_s42_job_g": "14.88",
+  "job_g_device_s": "500",
+  "all6_fl_seed_reads_over": "26",
+  "first_dense_fl_seed_reads_over": "31",
+  "first_dense_fl_vbench_imaging_s42_s43_s44": "0.7854 / 0.7840 / 0.7831 (stock 0.7853 / 0.7827 / 0.7832)",
+  "first_dense_text_vbench_imaging_s42_s43_s44": "0.6338 / 0.7225 / 0.6680 (stock 0.6363 / 0.7395 / 0.6986)"
+ },
+ "summary": "Waiting on the forwards sweep chain sw1736 (lane yyz2-d35u02). This run sent four notes: first-dense first+last rows (00:56 PST), all-6 first+last rows (00:59 PST: 26 seed reads over; flicker and pulse miss on 3 of 3 seeds, same scene, 10.80-11.21 s), first-dense text VBench (01:02 PST) and the Console row file with the first sweep seconds (01:22 PST). Changed for the orders: message id 5154 - first-dense and all-6 first+last tables and VBench made, Console columns still wait on /home/smarton/fasth3/data/console-lines/DONE; message id 5171 - the pair-video folder is named in the notes; message ids 5176 and 5177 - the sweep started at 01:09 PST without the Console columns (six arms named in RULE-ADDENDUM.md before any clip, commit e0412dcb81c0; job g done in 500 s: Sol on forwards 3-6 12.04-12.39 s, 4-6 12.75-13.05 s, 5-6 13.41-13.71 s, stock 14.88 s; job h and the six tables run in the chain), and /home/smarton/fasth3/data/flash-sol/post/ROW-first-dense-for-console.md carries the three rows (141 lines; its all-6 first+last VBench cells are still being scored). Not done as asked: the tables still run in place on the lane rather than on yyz2-c31u02. No default changed, nothing lands.",
+ "waiting_for": "chain sw1736 (run 6841) on the lane yyz2-d35u02: job h (tau 1.0), then six rule tables of about 10 min each, pairs and the look folder; likely 02:40 PST, conservative 03:10 PST (the lane is shared with tasks 1735 and 1747)",
+ "retry_when": "/home/smarton/fasth3/tt-metal/tt-project/harness/bin/ttp detach --check /home/smarton/fasth3/tt-metal/tt-project/state/runs/6841/sw1736.rc",
+ "retry_after_s": 4200,
+ "wake_tier": "standard",
+ "next_step": "read tt-project/t1736/NOTES.md (last entry); grep 'SW1736_' /home/smarton/fasth3/tt-metal/tt-project/state/runs/6841/sw1736.log; read post/after-rows-sweep.txt and the six post/RULE-fl1736-sol*-vs-fl1736-stock-ex4s-n243-f6-e.txt tables; send the one note 'ROWS flash-sol forwards sweep:' with the best arm in the first sentence; fill the all-6 first+last VBench cells of ROW-first-dense-for-console.md; Console columns if console-lines/DONE exists; then result.json via scratch/mk_result.py with scratch/extra-6841.json edited",
+ "context_gaps": [
+  "The route for the rule tables on yyz2-c31u02 (how frames of 5 G an arm get there from the lane) is not written anywhere; the tables still take the lane's lock."
+ ],
+ "followups": []
+}

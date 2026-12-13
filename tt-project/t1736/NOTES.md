@@ -286,3 +286,29 @@ Next, in order:
 - Next: 1 send the D first+last note; 2 VBench note for D (addendum1736.py sol5d1 D) with the pair folder; 3 all-6 first+last
   note after FD1736_TABLE_S_FL; 4 Console columns when /home/smarton/fasth3/data/console-lines/DONE exists; 5 result.json
   via scratch/mk_result.py (override d_fl, s_fl, takes, verdict, arms, d_outcome, d_result); tau 1.0 table as a follow-up.
+
+## 01:24 PST 12-13, end of run 6841 (hand-off waiting on chain sw1736)
+- Sent this run: D first+last rows (00:56), all-6 first+last rows (00:59, rows/FL-VERDICT-S-all-6.txt), D text VBench
+  (01:02, rows/TEXT-VBENCH-D-first-dense.txt), Console row file + first sweep seconds (01:22).
+- Console row file (message ids 5176, 5177): /home/smarton/fasth3/data/flash-sol/post/ROW-first-dense-for-console.md, 141
+  lines, three rows (all-6 first+last, first-dense first+last, first-dense text). Its all-6 first+last VBench cells say
+  "not scored yet": fill them from post/vb/fl1736-sol6-ex4s-n243-f6-e-s4x-{fast,ms}.log once chain fd1736 prints FD1736_END
+  (run 6841's fd1736.log), then say so in a note.
+- Forwards sweep (message id 5176): arms sol36, sol46, sol56 (tau 1.25, job g) and sol36t10, sol46t10, sol56t10 (tau 1.0,
+  job h), first+last seeds 42-44, stock s42 re-rendered in each job (-r5, -r6). Addendum section written before the clips.
+  Chain: tt-project/t1736/sw1736.sh, detached as sw1736 in run 6841 (log state/runs/6841/sw1736.log, markers SW1736_*).
+  Job g: rc 0, 500 s, 01:09-01:18 PST. Seconds (call) seeds 42 / 43 / 44: sol36 12.39 / 12.04 / 12.07, sol46 13.05 / 12.75 /
+  12.76, sol56 13.71 / 13.44 / 13.41, stock s42-r5 14.88 (load 11.5-16.7). Job h was running at 01:20 PST.
+  After the jobs: post/after-rows-sweep.txt (seconds), tables post/RULE-fl1736-<arm>-vs-fl1736-stock-ex4s-n243-f6-e.txt
+  (in place on the lane, ~10 min each), pairs private/flash-sol/pairs/pair-A-stock-vs-sweep-sol-forwards-N-6-tau-T-first-last-s4x.mp4,
+  look folder (letters P Q R = 3-6, 4-6, 5-6 at tau 1.25; X Y Z at tau 1.0).
+- Lane ledger entry 9867 (six env files + run1736.sh arm list), expires 12-20.
+- Next run: 1 read sw1736.log; a table that failed: `PIC1736_NOVB=1 bash tt-project/t1736/pic1736.sh <arm> ex4s-n243-f6-e`
+  again (detached; it resumes). 2 one note 'ROWS flash-sol forwards sweep:' with the best arm in the first sentence (the
+  fastest that holds flicker, pulse and fur, else fewest reads over), per seed: seconds, flicker, pulse, fur and thin
+  lines, luma, last frame, background; gap, reconcile, background lines; "No person watched"; README.txt lines; save the
+  text under private/flash-sol/rows/. 3 all-6 first+last VBench into the row file. 4 Console columns when
+  /home/smarton/fasth3/data/console-lines/DONE exists. 5 tau 1.0 text table (pic1736.sh sol6t10 mos-n243-f6-t), lowest.
+  6 result.json via scratch/mk_result.py <run dir> done scratch/extra-6841.json (edit it first).
+- Not done as the coordinator asked (01:10 PST point 3): the tables still run in place on the lane, not on yyz2-c31u02
+  (frames are 5 G an arm and only on the lane). If the lane's lock holds the tables up, that route is the fix.
