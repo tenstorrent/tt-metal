@@ -1,5 +1,22 @@
 # Task 1709 notes
 
+## STATE 23:50 PST 12-12 (run 6831): DONE, hand-off written
+
+- post1709c finished rc=0: `/home/smarton/fasth3/data/t1709/post1709.result` reads landed a23a4f6660ac, tip job 723 PASS
+  (rows `/home/smarton/fasth3/data/tipjobs/a23a4f6660acccb972006c2694f8af853f1eab36.md`: 2 clips equal by bytes with job
+  621's cut arm, 1 encoder load line, second clip 13.073 s, clean close), serve line moved 23:44 PST (backup
+  `.bak-1212e`), reply to sulphur sent and read (note 234d6ca06782bb1d). origin/ltx-rt tip = a23a4f6660ac.
+- New test on base a03c58046a92 (the test file of a23a4f6660ac over the base tree, CPU, build 7521c0d87053):
+  `pytest models/tt_dit/tests/models/minimax_h3/test_transformer_switch_minimax_h3.py -k test_audio_encoder_beside_a_kept_vae_loads_once`
+  = 1 failed (`[None-False]`), 2 passed; on head 3 passed. Log `tt-project/state/runs/6831/out/clip-1.log`.
+- Receipts filed for o671 and o674 (task 1709's part). No `fasth3-gap-row` (row `ref2va-setup` holds task 966's entry).
+- Ledger: 9701 (blx04 folder `/home/smarton/fasth3/data/t1709`, ends 12-19) and 9769 (yyz2-d30u08 lane folder) stay open
+  until they expire; 9720 (f201) closed.
+- Not done, said in the hand-off: no ErosMax audio-ref pair; kept encoder off on the quad (follow-up); the video
+  reference encoder is still evicted; no memory fallback (the memory row shows room).
+- Follow-ups in result.json of run 6831: the quad, the upstream worktree-removal fault, the ErosMax pair.
+- Nothing left for this task.
+
 ## STATE 23:45 PST 12-12 (run 6828): a23a4f6660ac is on ltx-rt since 23:39 PST; the tip job runs
 
 - The 23:32 PST push (marker `tt-project/state/pushes/t1709-20261213-073258-1440313`, started by `land1709.sh`) failed
