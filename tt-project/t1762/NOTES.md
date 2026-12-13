@@ -255,3 +255,23 @@ Next step (exact):
 - Next step: hand off `waiting` on that rc file (waiting.json). On the wake: read rows/dt/rows.txt, look at the pairs
   `pairs/tail-*`, notes `FIRST: flash dense-tail` and `ROWS flash dense-tail: ...`, TABLE.md rows,
   `ttp obligation receipt o749`, the text VBench rows if `runs/6992/vb1762text.rc` exists, then the `done` hand-off.
+
+## State at 10:38 PST (run 7023)
+- Dense-tail job t1762dt1-174513 (09:45-09:55 PST, rc 0, 15 clips) is read: `/home/smarton/fasth3/private/flash-still/rows/dt/rows.txt`.
+  Notes `FIRST: flash dense-tail` and `ROWS flash dense-tail:` are sent (candidate T2 = forward 1 dense, 2-4 sparse,
+  5-6 dense, by the Console branch only: text 1.80x and 2.21x stock, under Console's; T1 misses; only "forward 2
+  sparse" holds at stock's level, saving 0.7-0.8 s). TABLE.md has section 5 with these rows.
+- Text VBench of the 2-6 arm is read (`rows/text-picture.txt` section 3): motion smoothness lower on 6 of 6, background
+  consistency on 5 of 6, beyond spread B. Note `ROWS flash still text VBench` is sent; verdict.md carries the line.
+- S5 (full lines of T2): chain `tailf1762` (`tailf1762.sh`) ran job t1762df1-183041 on yyz2-c21u08, 10:30:41-10:34:40 PST,
+  rc 0, 239 s, 12 clips, all fetched to `/home/smarton/fasth3/data/flash-still/out/t1762df-served/` (the RATE note said
+  10:38 PST for the start: the real start was 10:30:41 PST).
+- Console clips of the library and doorstep prompts (`console1762f.py`; the library seed 42 came back with no file, so
+  one more request through `console1762g.py` gave `ttc-lx-st2s-t-s42r2`).
+- Running detached from run 7023: `post1762f` (`post1762f.sh`: crf 23, flicker, first.py, bgstab, pairs, sheets into
+  `rows/df/`, log `rows/df/post.log`, ends with "POST1762F DONE") and `vb1762t2` (fasth3-score --list
+  `/home/smarton/fasth3/data/flash-still/vb/t2.list`: 9 T2 clips and the 3 all-dense first+last clips, logs in `vb/logs/`).
+- Next: `python_env/bin/python -I tt-project/t1762/rows1762f.py > rows/df/rows.txt`; look at the sheets
+  `sheets/tail-T2-*`; note `ROWS flash dense-tail full lines: ...`; `rows/df/section.md` and `python3 -I scripts/final.py`
+  (in `/home/smarton/fasth3/private/flash-still`); message.txt, summary.txt; hand-off. VBench rows still out at the
+  hand-off: `waiting` on `runs/7023/vb1762t2.rc`, then rerun rows1762f.py.
