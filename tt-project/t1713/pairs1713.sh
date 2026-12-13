@@ -11,7 +11,7 @@ L=${PAIRS1713_OUT:-/home/smarton/fasth3/private/flash-lowres-1212}
 mkdir -p "$L/pairs" "$L/tmp/w" "$L/rows"
 FONT=/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf
 X8='lutrgb=r=min(val*8\,255):g=min(val*8\,255):b=min(val*8\,255),format=yuv420p'
-DIFF="format=gbrp,tblend=all_mode=difference,$X8"
+DIFF="scale=640:-2:flags=area,format=gbrp,tblend=all_mode=difference,$X8"   # 640 px: the page shows each at that width
 X264="-c:v libx264 -preset veryfast -crf 17 -pix_fmt yuv420p -x264-params colorprim=bt709:transfer=bt709:colormatrix=smpte170m:range=tv:bframes=0:mbtree=0 -r 24"
 txt="fontfile=$FONT:x=24:y=24:fontsize=40:fontcolor=white:box=1:boxcolor=black@0.6:boxborderw=10"
 lab() { case $1 in
