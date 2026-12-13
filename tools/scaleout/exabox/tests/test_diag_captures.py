@@ -154,15 +154,19 @@ class TestPsuAc(unittest.TestCase):
 
 
 class TestSelThermal(unittest.TestCase):
-    SINCE = datetime(2026, 11, 28, 9, 0)
+    SINCE = datetime(2026, 11, 28, 9, 0, tzinfo=timezone.utc)
     HOT = "   3 | 11/28/2026 | 10:30:00 | Temperature PWRBRK_Temp | Upper Critical going high | Asserted"
     OLD = "   2 | 11/20/2026 | 10:30:00 | Temperature PCIe_RT_Temp | Upper Critical going high | Asserted"
     COOL = "   4 | 11/28/2026 | 10:35:00 | Temperature PWRBRK_Temp | Upper Critical going high | Deasserted"
 
-    def thermal(self, sel: str | None) -> Phase:
+    def thermal(self, sel: str | None, offset: float | None = 0, before: list[str] | None = None) -> Phase:
+        """The SEL read as *sel*, the BMC clock *offset* seconds from the host's, the SEL at the start as *before*."""
         phase = Phase(name="psu_ac")
-        with mock.patch.object(captures, "_read", lambda cmd, dry: (sel, "" if sel is not None else "no BMC")):
-            captures.check_sel_thermal(phase, self.SINCE, False)
+        with (
+            mock.patch.object(captures, "_read", lambda cmd, dry: (sel, "" if sel is not None else "no BMC")),
+            mock.patch.object(captures, "bmc_clock_offset", lambda dry: offset),
+        ):
+            captures.check_sel_thermal(phase, self.SINCE, False, before)
         return phase
 
     def test_a_brick_trip_since_the_run_began_warns_and_names_the_part(self):
@@ -190,6 +194,45 @@ class TestSelThermal(unittest.TestCase):
     def test_an_unreadable_sel_skips(self):
         c = self.thermal(None).checks[0]
         self.assertEqual((c.status, c.details), (SKIP, "no BMC"))
+
+    def test_a_record_dated_before_the_run_started_is_not_counted(self):
+        early = self.HOT.replace("10:30:00", "08:00:00")  # the same day, an hour before the start
+        (c,) = self.thermal("\n".join([early, self.HOT])).checks
+        self.assertEqual((c.status, c.details.startswith("1 SEL temperature trip(s)")), (WARN, True))
+        (c,) = self.thermal(early).checks
+        self.assertEqual((c.status, c.details), (PASS, "0 SEL temperature trip(s) since the run began"))
+
+    def test_a_bmc_clock_hours_off_is_measured_and_named(self):
+        ahead = 8 * 3600  # the BMC's clock reads 8 h ahead of the host's
+        late = self.HOT.replace("10:30:00", "17:30:00")  # BMC time: 9:30 on the host's clock, after the start
+        (c,) = self.thermal("\n".join([self.HOT, late]), offset=ahead).checks
+        self.assertEqual(c.status, WARN)
+        self.assertTrue(c.details.startswith("1 SEL temperature trip(s)"), c.details)
+        self.assertIn("17:30:00", c.details)
+        self.assertTrue(
+            c.details.endswith("(BMC clock ahead of the host by 8h00m: SEL times are the BMC's)"), c.details
+        )
+
+    def test_an_unknown_bmc_clock_is_printed_not_guessed(self):
+        (c,) = self.thermal(self.HOT, offset=None).checks
+        self.assertEqual(c.status, PASS)
+        self.assertIn("0 SEL temperature trip(s)", c.details)
+        self.assertIn("BMC clock unknown and no SEL read at the start", c.details)
+        (c,) = self.thermal("\n".join([self.OLD, self.HOT]), offset=None, before=[self.OLD]).checks
+        self.assertEqual(c.status, WARN)
+        self.assertTrue(c.details.startswith("1 SEL temperature trip(s)"), c.details)
+        self.assertIn("BMC clock unknown: records counted only if not in the SEL at the start", c.details)
+
+    def test_bmc_clock_offset_reads_the_sel_time(self):
+        now = datetime(2026, 11, 28, 9, 0, tzinfo=timezone.utc)
+        for out, want in (
+            ("11/28/2026 17:00:00\n", 8 * 3600),
+            ("11/28/2026 08:59:00", -60),
+            ("garbage", None),
+            (None, None),
+        ):
+            with self.subTest(out=out), mock.patch.object(captures, "_read", lambda cmd, dry: (out, "")):
+                self.assertEqual(captures.bmc_clock_offset(False, now), want)
 
 
 # Answers `raw 0x06 0x52 <bus> <addr> <n> <code>` with zeros, `raw 0x04 0x2d <n>` with 10 and `sel elist` with a row.

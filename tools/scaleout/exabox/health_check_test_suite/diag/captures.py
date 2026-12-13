@@ -23,7 +23,7 @@ import sys
 import threading
 import time
 from contextlib import nullcontext, suppress
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 from . import aer, sensors
@@ -71,6 +71,8 @@ SEL_UBB_RE = re.compile(r"UBB([0-3])(?!\d)")  # also in sensor names like Power_
 
 # `ipmitool sel elist` dates: "   7 | 11/20/2026 | 10:00:01 | ...".
 SEL_DATE_RE = re.compile(r"^\s*\w+\s*\|\s*(\d\d/\d\d/\d{4})\s*\|")
+SEL_WHEN_RE = re.compile(r"^\s*\w+\s*\|\s*(\d\d/\d\d/\d{4})\s*\|\s*(\d\d:\d\d:\d\d)\s*\|")
+BMC_CLOCK_SLACK_S = 120  # SEL stamps vs the measured BMC clock: read skew, not a zone guess
 
 
 def _read(cmd: list[str], dry_run: bool) -> tuple[str | None, str]:
@@ -180,18 +182,63 @@ def check_psu_ac(phase: Phase, before: list[str] | None, after: list[str] | None
     phase.add(Check(name=PSU_AC_LOST, status=WARN if lost else PASS, details=details, ip="other", cause=cause))
 
 
-def check_sel_thermal(phase: Phase, since: datetime, dry_run: bool) -> None:
+def _sel_when(line: str) -> datetime | None:
+    """The SEL record's own date and time (BMC clock, naive), else None."""
+    m = SEL_WHEN_RE.match(line)
+    if not m:
+        return None
+    try:
+        return datetime.strptime(f"{m.group(1)} {m.group(2)}", "%m/%d/%Y %H:%M:%S")
+    except ValueError:
+        return None
+
+
+def bmc_clock_offset(dry_run: bool, now: datetime | None = None) -> float | None:
+    """BMC clock minus the host's UTC clock in seconds (`ipmitool sel time get`), None when it cannot be read."""
+    out, _ = _read(["ipmitool", "sel", "time", "get"], dry_run)
+    when = None if out is None else _sel_when(f"0 | {out.strip().replace(' ', ' | ', 1)} |")
+    if when is None:
+        return None
+    now = now or datetime.now(timezone.utc)
+    return (when - now.astimezone(timezone.utc).replace(tzinfo=None)).total_seconds()
+
+
+def sel_thermal_new(
+    lines: list[str], since: datetime, offset: float | None, sel_before: list[str] | None = None
+) -> tuple[list[str], str]:
+    """Thermal-trip SEL records that are the run's, and a note on how they were dated. A record in *sel_before* (the
+    SEL as the run began) is not the run's. A record stamped before the run's start on the BMC's own clock (*offset*:
+    BMC minus host UTC, measured) is not either. With the BMC clock unknown, only the start read decides; with neither,
+    nothing is counted and the note says so, never a guess from the date."""
+    old = {ln.strip() for ln in sel_before or ()}
+    hot = [ln.strip() for ln in lines if THERMAL_RE.search(ln) and ln.strip() not in old]
+    if offset is None:
+        if sel_before is None:
+            return [], "BMC clock unknown and no SEL read at the start: SEL temperature records not dated, none counted"
+        return hot, "BMC clock unknown: records counted only if not in the SEL at the start"
+    start = since.astimezone(timezone.utc).replace(tzinfo=None) + timedelta(seconds=offset - BMC_CLOCK_SLACK_S)
+    hot = [ln for ln in hot if (_sel_when(ln) or start) >= start]
+    note = ""
+    if abs(offset) > 300:
+        h, m = divmod(int(abs(offset)) // 60, 60)
+        note = f"BMC clock {'ahead of' if offset > 0 else 'behind'} the host by {h}h{m:02d}m: SEL times are the BMC's"
+    return hot, note
+
+
+def check_sel_thermal(phase: Phase, since: datetime, dry_run: bool, sel_before: list[str] | None = None) -> None:
     """SEL_THERMAL: WARN on a temperature record over its limit dated since the run began (the sensor's part named),
-    PASS on none, SKIP when the SEL cannot be read."""
+    PASS on none, SKIP when the SEL cannot be read. Dating per sel_thermal_new."""
     out, why_not = _read(["ipmitool", "sel", "elist"], dry_run)
     if out is None:
         phase.add(Check(name=SEL_THERMAL, status=SKIP, details=why_not, ip="thermal"))
         return
-    hot = [ln.strip() for ln in out.splitlines() if THERMAL_RE.search(ln) and _sel_since(ln, since)]
+    hot, note = sel_thermal_new(out.splitlines(), since, bmc_clock_offset(dry_run), sel_before)
     parts = sorted({p for ln in hot for s, p in THERMAL_PARTS.items() if s.lower() in ln.lower()})
     details = f"{len(hot)} SEL temperature trip(s) since the run began" + (
         f" ({', '.join(parts) or 'part not named'}): {hot[-1][:160]}" if hot else ""
     )
+    if note:
+        details += f" ({note})"
     phase.add(
         Check(
             name=SEL_THERMAL,

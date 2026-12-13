@@ -994,7 +994,7 @@ def run_diag(
         SKIP,
         lambda: check_psu_ac(psu_phase, sel_power(sel_read.result()), sel_power_lines(dry_run)),
     )
-    _guarded(psu_phase, SEL_THERMAL, SKIP, lambda: check_sel_thermal(psu_phase, started, dry_run))
+    _guarded(psu_phase, SEL_THERMAL, SKIP, lambda: check_sel_thermal(psu_phase, started, dry_run, sel_read.result()))
     _finish(report, psu_phase, time.time(), summary=True)
 
     # Phase 8: the sys-triage bundle, when the host has the package. After the
