@@ -1,34 +1,37 @@
-Flash sparse arm (forward 1 dense, forwards 2-6 sparse, tau 1.25) against stock from the same noise: it is 3.2-3.9 s faster a clip and it does not hold stock's picture. It flickers in the still areas, on text and on first+last. No preset comes from it; my proposal for the next run is at the end.
+Flash sparse arm (forward 1 dense, forwards 2-6 sparse, tau 1.25) against stock from the same noise: it is 3.2-3.9 s faster a clip and it does not hold stock's picture. The still areas flicker, on text and on first+last. The flicker comes from the last forwards. With forwards 5 and 6 dense as well (sparse on 2-4 only) the clip is 1.7-2.7 s faster than stock and its flicker is under Console's on 9 of 9 clips, but it is still over stock's on 5 of 6 text clips and 1 of 3 first+last clips, and the background misses on 3 of 6 text clips. So no preset comes from this task. What I propose is at the end.
 
-ROWS flash still
+1. The arm with forwards 2-6 sparse
+- Text, still camera (cafe, library, cat on a doorstep; seeds 42 and 43; padded 73728): 9.99-10.29 s against stock 13.75-14.16 s. Still-area flicker at crf 23 is x5.7 to x22 of stock's, misses 6 of 6. Background stability, valid this time (still area 85-94%): 1.10, 1.17, 2.06, 1.62, 6.58, 6.03 x stock's against a bar of 1.10, misses 5 of 6. VBench: motion smoothness under stock on 6 of 6 (by 0.0017-0.0022, scorer spread 0.0003), background consistency under on 5 of 6.
+- First+last (seeds 42-44, padded 77824): 11.39-11.75 s against 14.63-15.06 s. Flicker x2.2 to x4.4 of stock's, misses 3 of 3. VBench motion smoothness under stock on 3 of 3. Brightness and background hold.
 
-Text, still camera (cafe, library, cat on a doorstep; seeds 42 and 43; padded 73728):
-- Seconds: arm 9.99-10.29 s, stock 13.75-14.16 s, 3.76-3.92 s saved on 6 of 6. The arm is 1.99-2.29 s over 8.0 s.
-- Still-area flicker at crf 23: arm 0.10-0.20 against stock 0.009-0.022, x5.7 to x22. Misses 6 of 6.
-- Background stability, valid this time (still area 85-94%): 1.10, 1.17, 2.06, 1.62, 6.58, 6.03 x stock's against a bar of 1.10. Misses 5 of 6.
-- VBench: VBTEXT
-- Frames 8, 60, 120, 180, 240: no smear, pasted panel, blur or lost identity on 6 of 6. The arm paints another scene than stock, which by the rule is not a miss.
+2. Which forwards carry the flicker (same noise, one device job, flicker at crf 23)
+Cafe, seed 42, still-area flicker; stock reads 0.019 and Console 0.037:
+- sparse on 2-6: 0.178 (x9.3), 10.15 s
+- sparse on 2-5, last forward dense: 0.085 (x4.4), 10.82 s. Over Console's, misses. Seed 43: x6.3.
+- sparse on 2-4, last two dense: 0.035 (x1.8), 11.43 s. Under Console's. Seed 43: x2.2.
+- sparse on 2-3: 0.021 (x1.09), 12.27 s
+- sparse on 2 only: 0.019 (x0.98), 13.06 s
+- stock: 13.90 s
+Each of forwards 6 and 5 about halves the flicker when it goes dense, forward 4 gives most of the rest. On first+last (seed 42, sign text | leaves) the last forward alone carries it: 0.13 | 0.19 with 2-6 sparse, 0.04 | 0.06 with the last forward dense, stock 0.05 | 0.04.
 
-First+last (seeds 42-44, padded 77824, the clips of task #1736, no new render):
-- Seconds: arm 11.39-11.75 s, stock 14.63-15.06 s, 3.21-3.54 s saved. The arm is 3.39-3.75 s over 8.0 s.
-- Flicker at crf 23: x2.2 to x4.4 of stock's. Misses 3 of 3. About level with Console on the sign text, above Console on the leaves.
-- VBench: motion smoothness under stock on 3 of 3, beyond the scorer's spread.
-- Luma fit at frames 0, 8, 24, 120 holds. Background stability holds (1.03, 1.04, 0.87). The frames hold; the fur is softer at frame 8.
+3. The candidate by your second test (under Console's on both job kinds): sparse on 2-4, forwards 1, 5, 6 dense. Full lines on three text prompts x seeds 42, 43 and first+last seeds 42-44:
+- Seconds: text 11.42-11.75 s against 13.75-14.16 s (2.29-2.70 s saved); first+last 12.80-13.10 s against 14.81-14.87 s (1.73-2.04 s saved). It stays 3.4-3.8 s over 8.0 s on text and 4.8-5.1 s on first+last.
+- Text flicker: x0.99, 1.43, 1.80, 1.92, 2.03, 2.21 of stock's, over the 1.10 bar on 5 of 6. Under Console's on 6 of 6 (0.018-0.035 against 0.028-0.043).
+- First+last flicker (sign text | leaves), seeds 42, 43, 44: 0.04 | 0.06, 0.04 | 0.10, 0.04 | 0.06 against stock 0.05 | 0.04, 0.06 | 0.12, 0.05 | 0.10 and Console 0.15-0.18 | 0.14-0.17. Holds on seeds 43 and 44; on seed 42 the leaves are over stock's (0.06 against 0.04).
+- Background stability, all reads valid: text 0.66, 0.70, 1.33, 0.97, 1.30, 1.30 x stock's, misses 3 of 6. First+last 1.02, 0.85, 0.64, holds.
+- First+last brightness against the start picture: within 0.4 grey levels of stock at frame 120. Holds.
+- VBench: VBT2
+- Frames 8, 60, 120, 180, 240 looked at on 9 of 9 pairs: no smear, pasted panel, blur or lost identity.
 
-Model card: the author's sparse setting is sparse attention on all 6 forwards. The arm runs the same at tau 1.25 on forwards 2-6; the dense first forward is the one difference.
-
-REST flash (what the seconds over 8.0 s are made of, from the stage split)
-- Text, arm clip 10.20 s (mean of 6), 2.2 s over: forwards 8.35 s (one dense 2.03, five sparse at 1.26), video decode 1.39, set-up 0.21, text encode 0.16, audio decode 0.06, rest 0.03. Stock is 14.03 s with six forwards at 2.04.
-- First+last, arm clip 11.39 s (seed 42), 3.4 s over: forwards 9.58 s (one dense 2.12, five sparse at 1.49), video decode 1.39, picture encode 0.16, set-up 0.10, text encode 0.02 (0.40 when not cached), audio decode 0.06, rest 0.08. Stock is 14.93 s with six forwards at 2.12.
-- Per forward times forwards plus the stages gives the clip to within 0.03 s (text) and 0.08 s (first+last).
-- Open cuts, seconds a clip: forward 1 sparse too 0.77 (measured on text, its picture missed on six seeds); LoFi on forwards 3-6 1.22-1.31 on dense forwards (measured), about 0.8 on sparse ones (estimate), VBench imaging holds on 1 of 3 seeds; low-res first forward 1.18 (measured on stock, open; it takes the place of the 0.77); pins 0.49 on first+last (measured).
-- If every one of them held and added up, text would be about 8.2 s and first+last 8.9-9.3 s. So Flash does not reach 8.0 s with the cuts known today, and the largest of them, this arm, does not hold. Video decode (1.39 s) has no open cut.
-
-What I propose to run next toward 8.0 s
-Task #1736's sweep shows that sparse attention on forwards 5-6 alone already gives most of the flicker (sign text 0.17-0.19 against stock 0.11, with forwards 2-6 at 0.18-0.22), and that tau 1.0 halves the excess but stays over stock. The arm nobody has rendered is the other half: sparse on forwards 2-4, forwards 5-6 dense. One device job of at most 600 s: that arm at tau 1.25 and at tau 1.0, on the cafe prompt (seeds 42, 43) and on first+last (seeds 42-44), stock from the same noise, still-area flicker at crf 23 as the first gate. It needs a small driver switch, since the tree can keep the first forwards dense but not the last. Estimate: 2.3 s saved on text (clip about 11.7 s) and 1.9 s on first+last (about 13.0 s). It can start as soon as it is queued: flicker rows about 1 h after its start, VBench 40 min later.
+4. What I propose
+- No preset for the arm with the last two forwards dense. By the rule written first it misses on text (flicker and background), and the background rule is the one that says a gain that makes the background swim does not ship. On first+last it is close: one leaves window on one seed over stock's, the rest holds. If you want it on first+last alone, that is your call; it needs a small switch in the tree (the tree can keep the first forwards dense, not the last) and saves about 2.0 s of 14.8 s.
+- Next run toward 8.0 s on the sparse settings: sparse on forwards 2-3 only, the largest arm that held stock's flicker on text (x1.09, one seed), with the same full lines. It saves 1.4-1.6 s a clip (text about 12.3 s, first+last about 13.5 s). One device job of about 4 minutes; rows about 1 h after it is queued, VBench about 1 h later.
+- The sparse settings alone do not bring Flash to 8.0 s: every arm that comes near stock's picture leaves the clip over 11 s.
 
 Files, under /home/smarton/fasth3/private/flash-still/
 - TABLE.md: every row per seed, the rule, the stage split.
-- pairs/text-st1-s42-stock-left-arm-right.mp4 (and st1-s43, st2-s42, st2-s43, st3-s42, st3-s43), pairs/first-last-s42-stock-left-arm-right.mp4 (and s43, s44): stock left, arm right, the difference under each.
-- pairs/flicker-view-text-st1-s42.mp4 and the other eight: under each side its change from the frame before, brightened 32 times. This is where the flicker shows.
-- sheets/text-st1-s42.jpg and the other five text sheets, sheets/fl-s42.jpg, fl-s43.jpg, fl-s44.jpg.
+- rows/dt/rows.txt (the five arms on the cafe prompt and first+last seed 42), rows/df/rows.txt (the full lines).
+- pairs/tail-T2-*: stock left, arm right, and the flicker views (the change from the frame before, brightened 32 times). pairs/text-st1-s42-stock-left-arm-right.mp4 and its like for the 2-6 arm.
+- sheets/tail-T2-text-st1-s42.jpg and the other eight; sheets/text-st*.jpg and sheets/fl-s4*.jpg for the 2-6 arm.
+
+Nothing went to the serving project.
