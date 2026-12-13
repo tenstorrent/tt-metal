@@ -7,6 +7,7 @@ set -u
 G=/home/smarton/fasth3/tt-metal; P=$G/tt-project; D=/home/smarton/fasth3/data/flash-sol
 ARM=fl1736-${1:-sol6}; BASE=fl1736-stock; PAIR=$ARM-vs-$BASE; CASE=mos-n243-f6-t
 say() { echo "$(TZ=America/Los_Angeles date '+%H:%M:%S PST') pic1736: $*"; }
+rep() { "$P/harness/bin/ttp" progress report result --key "$1" "$2" > /dev/null 2>&1 || true; }   # keeps obligation o692 on time
 cd "$G" || exit 2
 rc=1
 for i in 1 2 3 4 5 6 7 8; do
@@ -16,10 +17,12 @@ for i in 1 2 3 4 5 6 7 8; do
   sleep 90          # 7: send again; 75: the box is held by another job; 6: the job still runs there, the same call adopts it
 done
 say "PIC1736_ROWS rc=$rc"
+rep rows-$ARM "picture-line rows job of $PAIR ended rc $rc ($D/post/QUAL-$PAIR.txt)"
 [ $rc -eq 0 ] || exit $rc
 T=$D/post/QUAL-$PAIR.txt
 python3 -I "$P/t1700/scatter1700.py" --allow "$P/t1700/ALLOW-rule.json" "$T" > "$D/post/RULE-$PAIR.txt"; r=$?
 say "PIC1736_RULE rc=$r: $(grep -m1 -E 'OVER the allowance|within the allowance' "$T" "$D/post/RULE-$PAIR.txt" 2> /dev/null | cut -c1-200)"
+rep rule-$ARM "rule table of $PAIR: $D/post/RULE-$PAIR.txt"
 # VBench: the raw clips the rows job wrote, imaging quality and motion smoothness on each seed, both arms
 mkdir -p "$D/post/vb" "$D/post/vbclips"; L=$D/post/vb/vb-list-$ARM.txt; : > "$L.tmp"; miss=0
 for lab in $BASE $ARM; do for s in 44 42 43; do
@@ -35,4 +38,5 @@ python3 "$P/t1736/look1736.py" > "$D/post/look-$ARM.out" 2>&1; say "look rc=$?: 
 v=0
 if [ -s "$L" ]; then "$P/harness/bin/fasth3-score" --list "$L"; v=$?; fi
 say "PIC1736_VB rc=$v, rows with a VB line: $(grep -l '^VB ' "$D"/post/vb/$BASE-s*.log "$D"/post/vb/$ARM-s*.log 2> /dev/null | wc -l) of $(wc -l < "$L"), clips missing: $miss"
+rep vb-$ARM "VBench list of $PAIR ended rc $v ($D/post/vb/)"
 say "PIC1736_END rc=0"
