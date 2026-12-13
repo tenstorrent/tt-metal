@@ -1,0 +1,47 @@
+RULE.txt of task 1757 (FastH3): LightX2V adapter v1.2 (TT Console's) against v1.3 (ours), the bright end.
+Written 2026-12-13 04:06 PST, before any clip of this task was rendered or opened. Never rewritten; a dated added
+line is allowed before new figures (message id 1701).
+Order: message id 5233 (03:51 PST 12-13, the owner's word via the owner's agent).
+
+The clips. LightX2V on base H3, hedgehog ex4, 10 s 1344x768 (243 frames), 4 forwards, sigmas 1, 0.947, 0.857,
+0.667, 0, shift and fold strength 1.0 the same in both arms, everything else as served (tt-project/t1712/RULE.txt:
+H3_SOL_ATTN=0, MINIMAX_H3_LOWRES_STEPS=0, other tree defaults on). Start picture and first+last, seeds 42, 43, 44.
+Arm v1.3: minimax_h3_fl2v_turbo_4step_v1.3_768p_bf16.safetensors. Arm v1.2: ..._v1.2_... Both arms from the same
+noise in one job (or two jobs back to back on the same box, tree and noise). One encode for every clip: the job's
+lossless frames through x264 veryfast crf 17 yuv420p.
+
+The measure. The bright end of the still-pixel fit against the start picture, in grey levels, at frames 2, 8, 24,
+120 and the last (242), computed as task 1740's rows were (tt-project/t1740/dark1740.py, unchanged). At the last
+frame the figure counts only where the fit is usable (the scene has not moved off the picture); else n/a.
+The reference: TT Console's own rows of 12-13 (tt-project/t1740/ROWS-lx-same-model.txt), seeds 42-44, frames 2, 8,
+24, 120: between -0.58 and +0.70 on every seed and frame. Ours as served: +1.05 to +4.89, above +1.5 at 8, 24
+and 120 on every seed. Console's seed is other noise: three samples a side, not pairs.
+
+Words, per clip:
+- "holds the bright end": the figure is between -1.0 and +1.0 at each of frames 2, 8, 24 and 120 (and at the last
+  where usable).
+- "gains": the figure is above +1.5 at two or more of frames 8, 24 and 120.
+- anything else reads "partly", with its figures.
+Per arm and mode: the arm holds when all three seeds hold; it gains when two or more seeds gain; else partly.
+
+The verdict on the adapter (start picture decides; first+last is read with the same words and reported beside it):
+- "v1.2 holds where v1.3 gains": arm v1.2 holds and arm v1.3 gains, and on each seed the v1.2 figure at frames 8,
+  24 and 120 is lower than the v1.3 figure of the same noise by 1.0 or more on average. Then the adapter version is
+  the cause for LightX2V, and the serving project gets both arms' rows the same turn.
+- "both gain": both arms gain. Then the adapter version is not the cause; the yuv420 decode read is next.
+- anything else (v1.2 lower by 1.0 or more on average over frames 8, 24, 120 and seeds, but not holding): "v1.2
+  lowers it by X, does not hold": a part cause, said with the figures, and the yuv420 read still follows.
+The first read (seed 44, start picture, both arms) is told as a first row only; the verdict waits for three seeds.
+A difference of the two arms under 0.5 grey levels on a frame is not read as a difference (dark1740.py's fit moves
+by about that between encodes of one clip).
+
+Beside it, read but not part of the verdict: whole-frame mean luma at frames 0, 2, 8, 24, 120 and the last
+(picture 124.73); sharpness of frames 0-24 as a share of the picture's; still-region flicker; wall seconds a clip
+with the stage split, warm clips only, with the 1-minute host load.
+Lines A, B1, B2, B3 and D are read by tt-project/t1712/RULE.txt unchanged, with its thresholds. A line that v1.2
+misses where v1.3 passes is a loss of v1.2 and is said in the hand-over.
+A number is quoted only after the pair video, its difference video and the stills at frames 24 and 120 show the
+same thing; what no person watched is said.
+
+The yuv420 job, if both arms gain and the tree has the switch (seed 44, start picture and first+last, yuv420
+against the default, same noise): a dated line is added here before its figures.
