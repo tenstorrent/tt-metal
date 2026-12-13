@@ -1,3 +1,7 @@
+<!-- run 6949, 05:21 PST: 18 of 18 pairs made (PAIRS END made=18 bad=0, 05:19 PST); stills viewed of woman-vb-s43 (4 s, 9.5 s)
+     and man-va-s44 (3 s, 8 s): labels right, both halves clean, 1280x366, 20.35 s with sound. In man-va-s44 the card's
+     file moves the camera closer to the man than v1t does from the same noise (part of the fixed-frame sharpness and
+     background difference is framing). Still open: the «VB» marks and the recommendation branch. -->
 <!-- draft of result.json `message` (run 6940, 04:42 PST). Open: the VBench rows («VB» marks), the pairs check, the
      recommendation branch. Fill from /home/smarton/fasth3/data/voice-cardfile/table-all.md and verdict.json. -->
 **ErosMax voice matching: the card's reference file against the served v1t file ([task #1756](https://github.com/tenstorrent/tt-metal/tree/fasth3-opt/tt-project/t1756)). All rows are in.**
