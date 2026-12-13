@@ -1,4 +1,4 @@
-# t1725 (fix of review 1724 on t1722): state at 19:45 PST 12-12, run 6771
+# t1725 (fix of review 1724 on t1722): state at 19:38 PST 12-12, run 6771
 
 Code head 8a4036214369 (helper `_audio_encoder_t_shard`, behaviour test, device case as the pipeline builds it). No push in
 this task (re-review 1726 pushes; coordinator update 19:25 PST: if clip bytes differ, no push, ROWS note, hand back).
