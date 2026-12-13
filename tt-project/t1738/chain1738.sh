@@ -22,7 +22,7 @@ if [ "${1:-}" = _job ]; then
 fi
 mkdir -p $IN $O $C
 pull() {  # pull <tag>: the records, the clips that are rows (no warm-up clip) and the job's own log lines
-  nice -n 19 rsync -a --timeout=120 -e "$SSH" --exclude='*.tmp.mp4' --include="$LABEL-*.json" --include="$LABEL-[nbce]*.mp4" --exclude='*' $BOX:$T/out/$LABEL/ $IN/ || say "pull rc=$?"
+  nice -n 19 rsync -a --timeout=120 -e "$SSH" --exclude='*.tmp.mp4' --include="$LABEL-*.json" --include="$LABEL-[nbceqr]*.mp4" --exclude='*' $BOX:$T/out/$LABEL/ $IN/ || say "pull rc=$?"
   $SSH $BOX "grep -aE 'T1205|T1713 |packed sequence|h3 bucket ladder|Error|Traceback|FAILED|refus' $T/jobs/$1/flash.log | tail -n 90 | cut -c1-300" > $C/$1.flash.tail 2>&1 || say "tail of $1 rc=$?"
 }
 twin() {  # 0 equal by bytes, 1 differs, 2 no record yet

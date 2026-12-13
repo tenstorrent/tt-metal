@@ -90,7 +90,8 @@ LADDER = os.environ.get("T1488_LADDER", "")  # arms LD, LP: padded lengths added
 # with :L the clip's prompt gets LONG_TAIL (a prompt of about the served length). Every other clip pads as served.
 # t1738: with :B the clip runs the base arm (the parent commit's block table at 79872: the modules' table-floor rows
 # without BASE_DROP's), the other clips the tree's own rows.
-PAD, PADLONG, PADFLOOR, PADBASE = {}, set(), set(), set()
+# with :P the clip runs on the portrait canvas 768x1344 (the pictures resized), for the guard check of the head.
+PAD, PADLONG, PADFLOOR, PADBASE, PADPORT = {}, set(), set(), set(), set()
 BASE_DROP = 79872
 for _x in os.environ.get("T1713_PAD", "").split(","):
     if _x:
@@ -102,6 +103,8 @@ for _x in os.environ.get("T1713_PAD", "").split(","):
             PADFLOOR.add(_k)
         if "B" in _p:
             PADBASE.add(_k)
+        if "P" in _p:
+            PADPORT.add(_k)
 assert not set(PAD) & set("whlems") and all(len(k) == 1 for k in PAD), f"T1713_PAD letters {sorted(PAD)}"
 DENSE = int(os.environ.get("T1713_DENSE", "0") or 0)
 DENSE_TOP = 131072
@@ -121,7 +124,7 @@ PADSTATE = {}
 # o690 R5: T1713_FLOOR=<rung>[+<rung>]: the block table's floor also at these rungs, in this process only (no tree change)
 FLOOR = {int(x) for x in os.environ.get("T1713_FLOOR", "").split("+") if x}
 STATE1713 = {}
-FLOORARM = {"on": False, "mods": []}
+FLOORARM = {"on": False, "mods": [], "tx": []}
 
 
 def _floor_arm(pipeline, c):
@@ -137,6 +140,8 @@ def _floor_arm(pipeline, c):
             try:
                 if type(o).__module__.startswith("models.tt_dit.models.transformers.minimax_h3") and "agmm_table_floor_rows" in vars(o):
                     FLOORARM["mods"].append((o, o.agmm_table_floor_rows))
+                if type(o).__module__.startswith("models.tt_dit.models.transformers.minimax_h3") and "_floor_rows" in vars(o):
+                    FLOORARM["tx"].append((o, dict(o._floor_rows)))  # the head's guard: the setter's rows per gate state
             except Exception:
                 pass
         assert FLOORARM["mods"], "no module with agmm_table_floor_rows"
@@ -154,6 +159,18 @@ def _floor_arm(pipeline, c):
                 o.agmm_table_floor_rows = own - {drop}
             else:
                 o.agmm_table_floor_rows = orig
+        # the head's guard writes the modules' rows from the transformer's table on every request: the arm changes it too
+        for t, orig in FLOORARM["tx"]:
+            if want == "F":
+                t._floor_rows = {k: frozenset(v) | {c["pad_rung"] // pipeline.sp_factor} for k, v in orig.items()}
+            elif want == "B":
+                t._floor_rows = {k: frozenset(v) - {drop} for k, v in orig.items()}
+            else:
+                t._floor_rows = dict(orig)
+        if want == "B" and hasattr(type(pipeline), "_one_canvas_rows"):
+            pipeline._one_canvas_rows = pipeline._balanced_pin_rows  # the parent's gate: the balanced pins' rows alone
+        else:
+            vars(pipeline).pop("_one_canvas_rows", None)
         pipeline._release_denoise_traces()
         FLOORARM["on"] = want
         print(f"T1713 floor arm {want or 'off'} at {c['name']}: {len(FLOORARM['mods'])} modules, rows {sorted(FLOORARM['mods'][0][0].agmm_table_floor_rows or ())}", flush=True)
@@ -534,11 +551,20 @@ def _render(pipeline, c, req, image, first, last):
             pipeline.bucket_ladder = PADSTATE["served"]
         req["ladder_len"] = len(pipeline.bucket_ladder)
     _floor_arm(pipeline, c)
+    request = dict(REQUEST)
+    if c.get("pad") in PADPORT:
+        request.update(height=1344, width=768)
+        pics = {k: v.resize((768, 1344), Image.LANCZOS) for k, v in pics.items()}
+        req["kind"] += "-p"
     req["progs0"] = _progs()
     try:
-        out = pipeline(prompt, seed=seed, on_event=on_event, **steps_kw, **pics, **REQUEST)
+        out = pipeline(prompt, seed=seed, on_event=on_event, **steps_kw, **pics, **request)
     finally:
         req["progs1"] = _progs()
+        if FLOORARM["mods"]:  # what the request itself ran with (the guard's setter writes them per request)
+            m0 = FLOORARM["mods"][0][0]
+            req["floor_rows_run"] = sorted(int(x) for x in (m0.agmm_table_floor_rows or ()))
+            req["rows_pins_run"] = getattr(m0, "balanced_rows_pins", None)
         if PADSTATE:
             pipeline.bucket_ladder = PADSTATE["served"]
     call_s = time.perf_counter() - t
@@ -570,6 +596,7 @@ def _render(pipeline, c, req, image, first, last):
         "programs_built": req["progs1"] - req["progs0"] if isinstance(req.get("progs0"), int) and isinstance(req.get("progs1"), int) else None,
         "program_cache_entries": req.get("progs1"),
         "floor_rungs": STATE1713.get("floor"), "floor_arm": STATE1713.get("floor_on"), "floor_rows": STATE1713.get("floor_rows"), "floor_modules": STATE1713.get("floor_modules"),
+        "floor_rows_run": req.get("floor_rows_run"), "rows_pins_run": req.get("rows_pins_run"),
         "pad_rung": c.get("pad_rung"),
         "ladder_len": req.get("ladder_len"),
         "prompt_long": c.get("pad") in PADLONG,
@@ -586,7 +613,7 @@ def _render(pipeline, c, req, image, first, last):
         "marks": marks,
         "noise_sha256": req.get("noise_sha256") or {},
         "noise_error": req.get("noise_error"),
-        "request": dict(REQUEST),
+        "request": request,
         "start_picture": FRAME if mode != "t" else None,
         "first_clip_of_process": first,
         "first_of_kind_in_process": c["first_of_kind"],
