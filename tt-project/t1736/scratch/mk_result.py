@@ -8,24 +8,26 @@ run, status, extra = pathlib.Path(sys.argv[1]), sys.argv[2], sys.argv[3]
 X = json.loads(pathlib.Path(extra).read_text()) if extra != "-" else {}
 T = "https://github.com/tenstorrent/tt-metal/tree/fasth3-opt/tt-project/t"
 t = lambda n: f"[task #{n}]({T}{n})"
-pend = X.get("pending", "its rule table is pending")
-table = f"""| | The author's Flash (Parshwa) | Ours (ltx-rt a03c58046a92 on yyz2-d35u02) |
+d_fl = X.get("d_fl", "first+last: table pending")
+s_fl = X.get("s_fl", "first+last: table pending")
+table = f"""| | The author's Flash (Parshwa) | Ours (ltx-rt a03c58046a92 on yyz2-d35u02, seeds 42 / 43 / 44) |
 |---|---|---|
 | Settings | 1344x768, 243 frames (10 s), 6 forwards; SOL on every block of all 6 forwards, tau 1.25 as relayed (his code default is 1.0) | same size, frames and forwards; stock runs full attention on all 6 |
 | Clock | 1 untimed call, then the median of 3; text encode to decode, export outside | the same span, per seed, export (0.2-0.3 s) outside |
-| Text 10 s | 10.44 s SOL, 13.54 s dense | stock 13.84-14.04 s; his setting 9.35 / 9.38 / 9.56 s (seeds 42 / 43 / 44) |
-| First+last 10 s | 12.87 s SOL, 15.22 s dense | stock 15.06 s; his setting 11.21 s (seed 44){X.get("fl_more", "")} |
+| Text 10 s | 10.44 s SOL, 13.54 s dense | stock 13.99 / 13.94 / 14.04 s; his setting on all 6 forwards 9.35 / 9.38 / 9.56 s; first forward dense 10.07 / 10.11 / 10.26 s |
+| First+last 10 s | 12.87 s SOL, 15.22 s dense | stock 14.93 / 14.63 / 15.06 s; his setting on all 6 forwards 11.11 / 10.80 / 11.21 s; first forward dense 11.39 / 11.42 / 11.75 s |
 | Our LoFi against his SOL | block-sparse attention | different: LoFi keeps every token pair and lowers the multiply precision. His method is in our tree as H3_SOL_ATTN |
 | Gap by stage, dense (ours / his) | | text encode 0.20 / 0.16, set-up 0.12 / 0.21, six forwards 12.35 / 12.25, video decode 1.38 / 1.41, audio decode 0.06 / 0.43: 14.12 / 14.47 s |
-| Picture lines, his setting against stock (seeds 44 / 42 / 43) | | missed on every seed: another picture from the same noise (frame correlation 0.33 / 0.38 / 0.03), darker by up to 40 grey levels (seed 43, top third), VBench imaging quality lower by 0.094 / 0.087 / 0.172 (0.004 allowed), background ratio 1.246 / 1.113 / not measurable (1.10 allowed) |
-| What serving his number takes | | his setting as it is: 9.4-9.6 s, but not the same picture. First forward dense, the other 5 sparse: 10.07 / 10.11 / 10.26 s and the scene is kept (correlation 0.56-0.89); {pend} |"""
+| Picture lines, his setting on all 6 | | text: misses on 3 of 3 seeds, another sample of the prompt and VBench imaging under stock's range on every seed (0.550 / 0.568 / 0.605 against 0.636 / 0.740 / 0.699); {s_fl} |
+| Picture lines, first forward dense | | text: keeps stock's scene on 3 of 3 seeds, misses three lines on one seed each (background swim +28 % and flicker +5 % on seed 44, edge sharpness at frame 120 -4 % on seed 42); {d_fl} |
+| What serving his number takes | | {X.get("takes", "the first forward dense and his setting on forwards 2-6 is under his number on both job kinds; a preset is the coordinator's to queue, no default changed here")} |"""
 lines = [
-    "Parshwa's speed: 10.44 s for the 10 s text clip with SOL (13.54 s dense) and 12.87 s for first+last (15.22 s dense). Our tree with his setting renders the text clip in 9.35-9.56 s, about 1 s faster than his; our stock is 13.84-14.04 s.",
-    "His setting does not hold our picture lines on any of the three seeds: from the same noise it draws another picture than stock. No person watched; the clips, pairs and tables are on blx04 in /home/smarton/fasth3/private/flash-sol/.",
-    "The first forward decides the scene. With only that one dense we are at 10.07-10.26 s, 0.2-0.4 s under his 10.44 s.",
-    X.get("arms", "Tau 1.0, his setting with LoFi on forwards 3-6, and first+last seeds 42 and 43 are rendered or queued; their rows follow."),
-    f"Gap to 8.0 s: 1.35-1.56 s with his setting, 2.07-2.26 s with the first forward dense. Open cuts: LoFi on forwards 3-6 (1.3 s on stock, {t(1700)}), low-res first forward (1.18 s, {t(1713)}).",
-    "Check of the sum (seed 42, his setting): picture encode 0.10 + six forwards 7.73 + audio decode 0.06 + video decode 1.39 = 9.28 s against 9.35 s measured; the 0.07 s left is host time between stages.",
+    "Parshwa's speed: 10.44 s for the 10 s text clip with SOL (13.54 s dense) and 12.87 s for first+last (15.22 s dense). Our tree with his setting on all 6 forwards renders text in 9.35-9.56 s and first+last in 10.80-11.21 s; with the first forward dense 10.07-10.26 s and 11.39-11.75 s; stock 13.94-14.04 s and 14.63-15.06 s.",
+    X.get("verdict", "His setting on all 6 forwards draws another picture than stock from the same noise and loses VBench imaging on every text seed; that loss is the picture, not the faster camera (on frames where both clips move alike: 0.550 against 0.639 on seed 42, 0.593 against 0.687 on seed 44). The first forward decides the scene: with it dense the scene is stock's."),
+    X.get("arms", "Tau 1.0 (his code default) on all 6 forwards: 9.72 / 9.75 / 9.89 s, its text table is open. His setting plus LoFi on forwards 3-6 gives the same clips by bytes as his setting alone."),
+    f"Gap to 8.0 s on text: 1.35-1.56 s with his setting on all 6, 2.07-2.26 s with the first forward dense. Open cuts: LoFi on forwards 3-6 of stock (1.3 s, {t(1700)}), low-res first forward (1.18 s, {t(1713)}); none measured that reaches 8.0 s with the lines held.",
+    "Check of the sum (seed 42, first forward dense, text): set-up 0.83 (holds the dense forward's extra) + six forwards 7.72 + audio decode 0.06 + video decode 1.38 = 9.99 s against 10.07 s measured; first+last: 0.02 + 0.16 + 0.75 + 8.95 + 0.06 + 1.39 = 11.33 s against 11.39 s.",
+    "No person watched. Clips, pairs and tables: /home/smarton/fasth3/private/flash-sol/ on blx04 (README.txt lists them).",
 ]
 res = {
     "status": status,
