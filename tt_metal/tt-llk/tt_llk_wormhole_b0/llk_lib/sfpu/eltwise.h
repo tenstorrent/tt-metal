@@ -108,8 +108,7 @@ __attribute__((always_inline)) inline void eltwise(const std::uint32_t output_in
 
     // A 1-column shape skips the face to the right of each one it visits.
     constexpr std::size_t face_stride  = MAX_NUM_FACES_C_DIM / Shape.num_faces_c_dim;
-    constexpr std::size_t face_vectors = (MAX_FACE_R_DIM * MAX_FACE_C_DIM) / (DEST_VECTOR_ROWS * DEST_VECTOR_COLS); // Vectors in a full face
-    [[maybe_unused]] constexpr std::size_t skip_vectors = face_stride * face_vectors - vectors;
+    [[maybe_unused]] constexpr std::size_t skip_vectors = face_stride * MAX_FACE_VECTORS - vectors;
 
     CalculationScope scope(output_index);
 

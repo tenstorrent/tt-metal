@@ -116,6 +116,7 @@ DB_SCHEMA = [
     Column("relu_config", "int64", True, "configuration"),
     Column("relu_type", "string", True, "configuration"),
     Column("reuse_dest_type", "string", True, "configuration"),
+    Column("sfpu_bcast_dim", "string", True, "configuration"),
     Column("sfpu_impl", "string", True, "configuration"),
     Column("sign_magnitude", "bool", True, "configuration"),
     Column("src0_tile_idx", "int64", True, "configuration"),
