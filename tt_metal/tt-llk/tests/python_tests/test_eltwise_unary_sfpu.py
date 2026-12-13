@@ -70,7 +70,7 @@ from helpers.stimuli_generator import (
     calculate_tile_and_face_counts,
     generate_stimuli,
 )
-from helpers.test_config import BuildMode, TestConfig
+from helpers.test_config import TestConfig
 from helpers.test_variant_parameters import (
     APPROX_MODE,
     CLAMP_NEGATIVE,
@@ -2195,14 +2195,10 @@ def eltwise_unary_sfpu(
     )
 
     if is_perf and not collect_result:
-        # PerfConfig.run writes no stimuli; a compile-only run has no device to write to.
-        if TestConfig.BUILD_MODE != BuildMode.PRODUCE:
-            configuration.variant_stimuli.write(TestConfig.TENSIX_LOCATION)
         configuration.run(perf_report)
         return None
 
     if is_perf and collect_result:
-        configuration.variant_stimuli.write(TestConfig.TENSIX_LOCATION)
         configuration.run(perf_report)
         res_from_L1 = configuration.variant_stimuli.collect_results(
             TestConfig.TENSIX_LOCATION

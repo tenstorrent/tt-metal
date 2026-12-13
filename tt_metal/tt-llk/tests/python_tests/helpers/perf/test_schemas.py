@@ -15,7 +15,7 @@ from this catalog.
 
 PERF_TEST_SCHEMAS = {
     "perf_bcast": {
-        "version": 3,
+        "version": 4,
         "columns": [
             "block_ct_dim",
             "block_rt_dim",
@@ -49,11 +49,14 @@ PERF_TEST_SCHEMAS = {
             "num_tiles_in_block",
             "output_num_blocks",
             "output_num_tiles_in_block",
+            "reinit_per_tile",
             "tile_cnt",
             "unpack_to_dest",
         ],
         "aliases": {},
         "test_name_aliases": {"perf_bcast": "perf_bcast"},
+        # A baseline without the column ran every tile under its one INIT-zone init.
+        "column_defaults": {"reinit_per_tile": False},
     },
     "perf_block_max8": {
         "version": 4,
@@ -193,9 +196,11 @@ PERF_TEST_SCHEMAS = {
         "test_name_aliases": {"perf_eltwise_add_scalar": "perf_eltwise_add_scalar"},
     },
     "perf_eltwise_bcast_col_custom": {
-        "version": 4,
+        "version": 5,
         "columns": [
+            "bcast_compensated",
             "bcast_preserve",
+            "bcast_reinit_per_block",
             "block_ct_dim",
             "block_rt_dim",
             "broadcast_type",
@@ -231,6 +236,11 @@ PERF_TEST_SCHEMAS = {
         "aliases": {"formats.sfpu_math": "formats.sfpu_src"},
         "test_name_aliases": {
             "perf_eltwise_bcast_col_custom": "perf_eltwise_bcast_col_custom"
+        },
+        # A baseline without these columns ran the reuse op with the inits in INIT only.
+        "column_defaults": {
+            "bcast_compensated": False,
+            "bcast_reinit_per_block": False,
         },
     },
     "perf_eltwise_binary": {
@@ -3005,7 +3015,7 @@ PERF_TEST_SCHEMAS_QSR = {
         "test_name_aliases": {"perf_matmul_quasar": "perf_matmul_quasar"},
     },
     "perf_pack_l1_acc_quasar": {
-        "version": 5,
+        "version": 6,
         "columns": [
             "block_ct_dim",
             "block_rt_dim",
@@ -3024,6 +3034,7 @@ PERF_TEST_SCHEMAS_QSR = {
             "full_rt_dim",
             "input_num_blocks",
             "input_num_tiles_in_block",
+            "l1_acc",
             "loop_factor",
             "marker",
             "num_blocks",
@@ -3039,6 +3050,8 @@ PERF_TEST_SCHEMAS_QSR = {
         ],
         "aliases": {"formats.sfpu_math": "formats.sfpu_src"},
         "test_name_aliases": {"perf_pack_l1_acc_quasar": "perf_pack_l1_acc_quasar"},
+        # A baseline without the column ran every block after the first with L1 accumulation on.
+        "column_defaults": {"l1_acc": "L1Accumulation.Yes"},
     },
     "perf_pack_quasar": {
         "version": 7,
@@ -3332,7 +3345,7 @@ PERF_TEST_SCHEMAS_QSR = {
         },
     },
     "perf_sfpu_ternary_quasar": {
-        "version": 3,
+        "version": 4,
         "columns": [
             "approx_mode",
             "data_copy_type",
