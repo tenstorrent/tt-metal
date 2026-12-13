@@ -98,3 +98,18 @@ Correction, 08:39 PST 2026-12-13: the time stamp of Block 3 above is wrong. The 
 file's own modification time), not 08:44 PST. The chain ended 08:33 PST. Nothing else in the block changes; no text
 clip had been opened when it was written. The driver's export of the text clips is x264 crf 20 (read from the file's
 own x264 settings line: crf=20.0, bframes=0, mbtree=0), not crf 17.
+
+== Block 4, written 09:16 PST 2026-12-13, before any dense-tail clip exists (order: message id 5339, point 2) ==
+Arms: T1 = forward 1 dense, forwards 2-5 sparse, forward 6 dense. T2 = forward 1 dense, forwards 2-4 sparse,
+forwards 5-6 dense. Both tau 1.25, same noise as the stock and 2-6 clips already rendered.
+Clips: cafe prompt (st1) seeds 42 and 43 as text (padded 73728); first+last seed 42 with the prompt of task 1736's
+clips (padded 77824).
+Rule: an arm is the candidate when, on each of the three clips, its still-area flicker at crf 23 is at most
+1.10 x stock's on the same pair, or else under Console's figure for the same region on both job kinds.
+Regions: text = the clip's own still area (10% least-moving pixels, flicker1634c.py), as in block 2's rows;
+first+last = first.py's two windows (sign text, leaves), as in task 1736's rows; each window is judged by itself.
+Console figures at crf 23 for first+last seed 42 (task 1736's record): sign text 0.15, leaves 0.14. No Console clip
+of the cafe prompt exists at this time; without one the second branch cannot pass on text, and the rule then rests
+on the 1.10 x stock branch there.
+If both hold, the candidate is the faster one (T1). If neither holds, the rows name which forwards carry the flicker.
+This block is not rewritten after clips exist.
