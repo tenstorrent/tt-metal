@@ -1,5 +1,60 @@
 # Task 1709 notes
 
+## STATE 21:20 PST 12-12 (hand-off of run 6784): the push is folded into a detached wait; read this, then the section below
+
+`Q=/home/smarton/fasth3/data/t1709`, `R=/home/smarton/fasth3/tt-metal/tt-project/state/runs/6784`.
+
+- Two detached jobs of run 6784 are running:
+  - `chain1709q` (`$Q/job/chain1709n.sh`, log `$R/chain1709q.log`, rc `$R/chain1709q.rc`): on blx04's broker, one job at
+    a time: memory part b (job 686: done, exit 0, 10 s 8 forwards with the encoder kept: free 2355 MiB a bank at the
+    tightest step, largest free block 2322 MiB of 4074 MiB), then memory part a, then the switch tests `st` (task
+    switch) and `sx` (weights switch). Exit 0 only when the memory summary says fits and both tests exit 0.
+  - `land1709w` (`$Q/job/landwait1709.sh`, log `$R/land1709w.log`, rc `$R/land1709w.rc`): waits for `chain1709q.rc`
+    (at most 3.5 h), runs `$Q/job/land1709.sh`, then waits for the push to end (at most 90 min) and writes
+    `$Q/land1709.result` (`push <marker> ended, probe rc N` with the tail of `ttp push --result`, or `no push: <why>`).
+- `land1709.sh` pushes (`ttp push --detach` from the land branch) only when all of these hold, and writes each
+  decision as one line to `$Q/land1709.out`: `chain1709q.rc` is 0; `$Q/mem-1709-731.md` starts with a header ending
+  in `: fits (...)`; `$Q/lane/JUDGE-A.txt` has `VERDICT cuta: PASS`; origin/ltx-rt is still
+  a03c58046a9251c7cee886445dae86053f7c009f; this worktree is clean; the land branch is at
+  a23a4f6660acccb972006c2694f8af853f1eab36. Hold it with `touch $Q/NO-PUSH`. It leaves the worktree on the land
+  branch after a push: `git switch ttp/t1709-audio-ref-cut-1-keep-the-h3-audio-encode-land` before any notes commit.
+- The review of the exact head is done: `$R/ponytail.json` (verdict pass, head a23a4f6660ac, 4 notes).
+
+### Next wake, in order
+
+1. Read `$Q/land1709.result`, `$Q/land1709.out`, `$Q/mem-1709-731.md`, `$Q/switch-1709.md`, tail of
+   `$R/chain1709q.log`. Send the memory row and the switch rows to sulphur (box blx04, 1-minute host load named):
+   `ttp note --to sulphur '<rows> [Authored by AI]'`.
+2. No push, because:
+   - a chain job failed: quote its last 20 log lines and first error line (`$Q/out/mem/<part>/run.<job>-*.log`,
+     `$Q/out/sw-a23a4f6660ac/`). Memory does not fit: evict the encoder for that preset and length with one log
+     line, never an error; that is a new head (CPU tests, pair, review again).
+   - ltx-rt moved: rebase the land branch, CPU tests (focused files, `ttp checks --target origin/ltx-rt`), a fresh
+     review; the pair again only if the pipeline file changed under it; then `ttp push`.
+3. Pushed and landed (`ttp push --result <marker>` says landed; `git ls-remote origin refs/heads/ltx-rt`):
+   - `ttp note "landed: [<sha12>](https://github.com/tenstorrent/tt-metal/commit/<sha>) minimax_h3 ref2va: the audio encoder stays loaded beside a kept VAE"`.
+   - Tip job on blx04, through `blx04-submit-b.sh` (as `job-b-swtask.spec`): spec lines
+     `# blx04 reason: the tip job's reference clips and model files are on blx04 only`, `ID=t1709tip`, `TASK=t1709`,
+     `CONFIG=tip`, `TIMEOUT=600`, `WORKDIR=/home/smarton/fasth3/data/t1709`,
+     `ENV=/home/smarton/fasth3/tt-metal/tt-project/t636/env636.yaml`,
+     `CMD=bash /home/smarton/fasth3/data/t1709/job/runtip1709.sh 570 <landed sha> /home/smarton/fasth3/data/builds/7521c0d87053`.
+     Exit 0: clips equal by bytes and a clean end. Run `device-lint.sh` on it first; log the seconds with
+     `tt-project/harness/bin/fasth3-box-hours add blx04 1709 <s> "tip job"`.
+   - Only after the tip job passes: serve line. `cp LTX-RT-SERVE.txt LTX-RT-SERVE.txt.bak-1212d` in
+     `/home/smarton/fasth3/private/serve/` (check the name is free), then line 1 becomes
+     `serve: <landed full sha>  # set <date time PST> (task 1709: audio ref cut 1: the audio encoder stays loaded)`,
+     the earlier line kept as a comment below it.
+   - Note to sulphur, `ttp note --reply aee3a631c6fac52f`: the commit, 2.07-2.10 s of encoder reload removed on each
+     clip with a new soundtrack (task 1707's table), no request key changes, the served case h3-10eros-max-r2v (fused
+     v1t file, 6 forwards, 10 s 1344x768, quality high only), `keep_audio_encoder` hosts: nothing to change.
+   - `bin/fasth3-gap-row ref2va-setup 2.3 <sha> 1709`; `ttp obligation receipt o671`, `ttp obligation receipt o674`.
+4. Hand-off `message` (under 3000 characters): the commit on ltx-rt, the rows (pair, memory, switch tests, tip job),
+   what is left: +0.77 s for a new 8 s soundtrack (the encoder's forward, 0.74 s: cut 4's part), a repeated
+   soundtrack at or under its twin, on served ErosMax an estimated +0.8 s after cuts 1 and 2 (task 1707's table).
+5. Follow-up to name: the kept encoder on traced, T-sharded configs (the quad) stays off; needs the tail masks freed
+   after each kept encode or uploaded before the capture, a device test on the quad, then default on.
+
+
 ## STATE 21:15 PST 12-12 (run 6784): read this first; it replaces every state section below
 
 - Code head: **a23a4f6660ac** (a23a4f6660acccb972006c2694f8af853f1eab36), one commit on ltx-rt tip a03c58046a92, on the
