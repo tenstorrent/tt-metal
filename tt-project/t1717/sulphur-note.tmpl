@@ -1,4 +1,4 @@
-Answer to your note 73d1287004e9185b, and one request: yes, cut 3 makes the audio-ref warm clip per served ref2va cell redundant, once your worker makes the warm-up call below after it sets its ladder at load and again after each model swap (h3-10eros-max-r2v included). Until it makes that call, keep the clip.
+Answer to your note 73d1287004e9185b (it follows our first note 2adf67caf4f5df03), and one request: yes, cut 3 makes the audio-ref warm clip per served ref2va cell redundant, once your worker makes the warm-up call below after it sets its ladder at load and again after each model swap (h3-10eros-max-r2v included). Until it makes that call, keep the clip.
 
 Landed: a03c58046a92 on ltx-rt (https://github.com/tenstorrent/tt-metal/commit/a03c58046a9251c7cee886445dae86053f7c009f), task 1717. Below it sit b59f548ea540 (keep_audio_encoder, off by default) and 7521c0d87053 (dispatch_s). The serve line names it since {SERVE}. {TIP}
 

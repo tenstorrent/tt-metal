@@ -556,10 +556,23 @@ No pair by 21:45 PST: say so, keep the chains, hand off waiting again.
   Dry run: `ONPASS_DRY=1 ONPASS_DONE=... ONPASS_VERDICT=... ONPASS_TIPMD=... ONPASS_OUT=<arm folder> ONPASS_TREE=<sha12>`.
 - o671: progress filed 20:22 PST. The receipt is not this task's alone (cuts 1 and 4 open: tasks 1709, 1722, 1725).
 - No row of `fasth3-rows-owners.json` is this task's: no fasth3-gap-row.
-- f201 ledger entry 9754 (folder /home/smarton/fasth3-f201/t1717): see the line below this section.
+- f201 ledger entry 9754 (folder /home/smarton/fasth3-f201/t1717): closed at 20:30 PST (the staging folder on f201 is removed).
 
 Exact next step if this task wakes with the script's "not passed" output: read `tip-verdict.txt` and the tip job's
 `out/last/tip/run.log` (last 20 lines and first error line). Bytes or device close failed: no serve move, no commit
 named to sulphur, hand the rows back. Chain exit 6 with no verdict (3 jobs out of time): send one more job with the
 kernels now cached (`ttp detach chaintip1717b -- bash job/chaintip1717.sh` after removing `chain-tip.done` and
 `chain-tip.state`), same wait.
+
+## Run 6779, 20:31-20:40 PST 12-12: the 20:30 PST update, hand-off waiting
+
+- Coordinator update 20:30 PST: the pair's rows and the commit are in chat c3897f6 and sulphur has a first note
+  (2adf67caf4f5df03: our serve line stays 2e1ce1686eb7 until the tip job passes). Left here, in order: tip job on
+  a03c58046a92 (blx04, behind task 1707's job; chain chaintip1717 retries the submit), the tipjobs rows file, the
+  serve line, the note to sulphur, fasth3-box-hours add, hand back. Light tier. No further audio-ref work here.
+- `job/onpass-tip.py` now also runs `fasth3-box-hours add blx04 1717 <load + warm-up + clips seconds>`, its chat
+  message leads with the tip check and the serve line (the pair's rows were posted at 20:30 PST), and the note
+  template names the first note. Dry run on job 658's after-arm rows: rc 0, note 3240 chars, message 1926 chars.
+- Hand-off of this run: `waiting`, retry_when `ttp detach --check .../runs/6779/chaintip1717.rc`, on_pass_cmd
+  `python3 /home/smarton/fasth3/data/t1717/job/onpass-tip.py` (PASS: it moves the serve line, sends the note, writes
+  the `done` hand-off; anything else wakes the task: follow "Exact next step" of the section above).

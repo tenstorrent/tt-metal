@@ -77,6 +77,7 @@ for r in rows:
 if set(clip) != {"anc-s42", "a5-s42"} or "s" not in warm or "create_s" not in load:
     back(f"{OUT}/results.jsonl lacks the two first requests, the warm-up row or the load row")
 anc, a5, w, c = clip["anc-s42"], clip["a5-s42"], warm["s"], load["create_s"]
+dev_s = int(round(c + w + sum(r["total_s"] for r in rows if "total_s" in r)))
 
 # 3. the serve line
 first, *rest = SERVE.read_text().split("\n")
@@ -164,36 +165,43 @@ if not DRY and not (M / "progress.sent").exists():
             subprocess.run([TTP] + cmd, capture_output=True, text=True, cwd=ROOT, timeout=120)
         except Exception as e:  # noqa: BLE001
             print(f"ttp {cmd[0]}: {e}")
+    try:
+        subprocess.run(
+            [
+                ROOT + "/tt-project/harness/bin/fasth3-box-hours",
+                "add",
+                "blx04",
+                "1717",
+                str(dev_s),
+                f"tip job {job} on a03c58046a92: load, warmup(rungs) and the first requests, bytes against job 658",
+            ],
+            capture_output=True,
+            text=True,
+            cwd=ROOT,
+            timeout=60,
+        )
+    except Exception as e:  # noqa: BLE001
+        print(f"fasth3-box-hours: {e}")
     (M / "progress.sent").write_text(ev + "\n")
 
 # 6. the hand-off
-message = f"""Audio ref cut 3 is on ltx-rt as [a03c58046a92]({COMMIT_URL}) since 20:10 PST 12-12 (task #1717). The serve line names it since {serve_txt}.
+message = f"""Audio ref cut 3 is now checked on the landed commit, and the serve line names it since {serve_txt}.
 
-**What it does.** A first request at a new reference length no longer pays for the first use of its padded length. The pipeline's warm-up now takes the list of padded lengths a server uses, `warmup(rungs=..., rung_requests=...)`, and prepares them at load.
+- **Commit:** [a03c58046a92]({COMMIT_URL}) on ltx-rt since 20:10 PST 12-12 (task #1717).
+- **Check on that commit itself** (blx04 job {job}): first plain first+last clip {anc:.2f} s, first clip with an audio ref {a5:.2f} s, the same bytes as the pair's clips, clean exit when the device closed.
+- **The pair's numbers** (posted here at 20:30 PST, blx04 job 658): first request with an audio ref 17.69 s before, 12.44 s after; the same request warm 12.49 s; its first+last twin 12.51 s. First against warm went from +5.15 s to -0.05 s (target: within 1.0 s). All 5 clips are the same by bytes.
+- **Cost:** the warm-up call takes 37.4 s once at load for two padded lengths.
 
-**Measured** on blx04 (broker job 658, base H3 + LightX2V 4 forwards, 10 s 1344x768, before and after in one job):
+**What serving must do.** The gain needs one call in sulphur's worker: `warmup(rungs=..., rung_requests=...)` after it sets its ladder at load and after each model swap. Then its audio-ref warm clip per cell can go. I sent it the call, the costs and the answer to its question (note {note_id}).
 
-| | before | after |
-|---|---|---|
-| first request with an audio ref | 17.69 s | 12.44 s |
-| the same request warm | 12.54 s | 12.49 s |
-| first plain first+last clip of a worker | 36.34 s | 12.51 s |
-
-- First request against warm: +5.15 s before, -0.05 s after (target: within 1.0 s).
-- Audio-ref clip against its first+last twin, both after the call: 12.44 to 12.49 s against 12.51 s (target: within 0.5 s).
-- All 5 clips are the same by bytes before and after.
-- The warm-up call costs 37.4 s once at load for two lengths.
-- Check on the landed commit itself (blx04 job {job}): first requests {anc:.2f} s and {a5:.2f} s, the same bytes as job 658, clean exit when the device closed.
-
-**The step-time jump with reference length** is padding, not the reference. As served on one box the audio-ref request pads to 79872 rows against 77824 for its twin: 2.59 s against 2.54 s a forward, 0.2 s a clip. A finer padding step (1024 rows) gave no gain and failed flicker and background on seed 42, so I left it.
-
-**What serving must do.** Sulphur's worker has to make that warm-up call after it sets its ladder at load and after each model swap; then its audio-ref warm clip per cell can go. I sent it the call, the costs and the answer to its question (note {note_id}).
+**The step-time jump with reference length** is padding, not the reference: the audio-ref request pads to 79872 rows against 77824 for its twin, 2.59 s against 2.54 s a forward, 0.2 s a clip. A finer padding step (1024 rows) gave no gain and failed flicker and background on seed 42, so I left it.
 
 **Still open.**
-- A new soundtrack of another length still costs 2.7 to 2.8 s more (15.30 s for the 8 s one): that is the audio encoder reload, cut 1 (task #1709). Its switch `keep_audio_encoder` is on ltx-rt but off by default.
-- On a quad the reference request pads to 90368 rows on the tree's own ladder, about 1.5 s a clip by task #1707's rate (estimated, not measured).
+- A new soundtrack of another length still costs 2.7 to 2.8 s more (15.30 s for the 8 s one): the audio encoder reload, cut 1 (task #1709). Its switch `keep_audio_encoder` is on ltx-rt but off by default.
+- On a quad the reference request pads to 90368 rows, about 1.5 s a clip by task #1707's rate (estimated, not measured).
 
 Rows: `/home/smarton/fasth3/data/t1717/ROWS-1717.md` and `/home/smarton/fasth3/data/tipjobs/{SHA}.md`."""
+
 
 result = {
     "status": "done",
