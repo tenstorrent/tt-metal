@@ -1,4 +1,30 @@
-# t1725 state (run 6877, 01:26 PST 12-13) — newest, read this first: fifth chain's rows, the ref2va condition, sixth chain on the exact head
+# t1725 state (run 6877, 01:34 PST 12-13) — newest, read this first: seventh chain's rows, all device work done, only the hand-off is left
+
+Seventh chain DONE (job srv1-012746, rc 0 after 276 s, yyz2-d30u08, build-a29b7b89691c, tip f262f850d736 against the
+exact head 51525eaa9edc, second run of that head tree, 0 `BuildKernels | compiled` lines in both arms, 0 out-of-memory
+lines, rung 90368 on every clip; files `/home/smarton/fasth3/data/t1725/box7/srv/rows1725-head.md`,
+`box7/jobs/srv1-012746.log`):
+
+| clip | s tip | s head | encode s tip | encode s head | load1 tip/head |
+|---|---|---|---|---|---|
+| wanc-s42 (untimed first clip, no sound) | 13.064 | 13.166 | 0.005 | 0.005 | 7/5 |
+| a8-s42 (first new 8 s soundtrack) | 14.935 | 13.322 | 1.834 | 0.186 | 7/7 |
+| a5-s42 (second new 5 s soundtrack) | 13.876 | 13.340 | 0.739 | 0.186 | 9/7 |
+| a8-s42-r2 (the 8 s one again) | 13.185 | 13.158 | 0.006 | 0.006 | 8/6 |
+| anc-s42 (twin) | 13.090 | 13.113 | 0.005 | 0.005 | 7/6 |
+
+- First soundtrack minus twin: tip +1.845 s (MISS), head +0.209 s (PASS, line 0.5 s). Second minus twin: tip +0.786 s,
+  head +0.227 s. Head first minus second: -0.018 s (PASS, line 0.2 s).
+- Bytes tip against head, 5 clips, picture and sound: all equal.
+- Kernel-cache files written after the first clip: tip 1340, head 0.
+- warmup(rungs=...) at load: tip 21.506 s, head 24.596 s: the warm-up adds 3.09 s (fifth chain: 3.13 s). The call after
+  the swap: tip 0.000 s, head 0.115 s.
+- Three served-order jobs on a head with the warm-up (fifth: bf1a1f9cfee7; sixth and seventh: 51525eaa9edc) agree:
+  first soundtrack minus twin +0.21 to +0.23 s, against +1.49 to +1.87 s on the tip.
+
+Next step: write result.json (status done, `no_push`, rows for re-review task 1726, which pushes). Nothing runs.
+
+# t1725 state (run 6877, 01:26 PST 12-13): fifth chain's rows, the ref2va condition, sixth chain on the exact head
 
 Code head **51525eaa9edc** (base f262f850d736; code commits beb80953599e, 8db131a2d6a2, 5e744a06f04c, bf1a1f9cfee7,
 51525eaa9edc; 156 added / 22 deleted lines in models/). Nothing is pushed: the push is re-review task 1726's.
