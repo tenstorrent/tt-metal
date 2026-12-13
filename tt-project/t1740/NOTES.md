@@ -723,12 +723,30 @@ The NEXT list above is replaced by this section.
 - lxlong243b at 09:59 PST: running since 08:23 PST, still in forward 0 (no forward line in render.log yet); /mnt/raid
   383 G free. Ledger 9900 already ends 05:45 PST 12-14 (the latest end 23:45 PST plus 6 h): not renewed.
 
+## Run 7011, 10:06 PST 12-13: the fold check is skipped and its staging on yyz2-d26u08 is undone (4th compaction)
+
+- 10:02 PST, urgent steer of the coordinator: the CPU fold check does not go on yyz2-d26u08. FastH3's folder there was
+  removed on 12-12 and the box carries its own rule from the owner's agent (message id 5096): no outside packages on the
+  box, no credentials on it, venv and caches only under the home folder, nothing done to its power settings or telemetry
+  pod. My staging there (a venv with packages, the adapter and 37 part files fetched from the public repos, no token)
+  broke that rule. The job had not started its render (state `waiting-render`).
+- Undone, all under `ttp lock --cpu yyz2-d26u08 --`: 10:03 PST job fold1770 stopped (`touch stop`, then TERM to its own
+  process group 2394621, after checking the pid file and the job's arguments; 0 of its processes left). 10:04 PST folder
+  /mnt/raid/smarton/fasth3-t1770fold removed after the removal checks: 49352 entries, 75 GB, 0 not mine, 1 link leaving
+  the folder (the venv's python to /usr/bin/python3.10, removed as a link only), no process using the folder, nothing
+  touched under ~/.cache or ~/.local/share since the start. `rm -rf --one-file-system` rc 0, the folder is gone,
+  /mnt/raid free 767 G as before. Machine change 9966 closed.
+- Notes sent at 10:04 PST: `REMOVED on yyz2-d26u08 (steer of 10:02 PST): ...` and `SKIPPED fold check: no CPU host
+  inside the rules was free by 10:00 PST ...`. My RATE notes on the fold check (10:30 PST, then 13:30 PST) are void.
+- Why skipped: yyz2-c31u02 runs lxlong243b (one render a host), the lane boxes have device seconds being read (tasks
+  1771, 1773, 1762), blx04 takes no CPU render, yyz2-d26u08 is closed to us. The check was optional and for the records
+  only (message id 5355): no code task for the fold either way.
+- tt-project/t1740/fold/ (ref1770.py, jobfold1770.sh, gofold1770.sh, readfold1770.sh) and RULE.txt stay for the records.
+  Do not run them: gofold1770.sh and readfold1770.sh name yyz2-d26u08.
+- Small local leftovers in my own data folder on the project host: /home/smarton/fasth3/data/t1740/fold/ (stage, c31-out).
+
 NEXT (in this order):
-1. Fold check: `tt-project/harness/bin/ttp detach --check --host yyz2-d26u08 --mirror <run dir> /mnt/raid/smarton/fasth3-t1770fold/detach/fold1770.rc`.
-   rc 0: `bash tt-project/t1740/fold/readfold1770.sh` (fetch, sha check, encode, B1), then note `ROWS fold check:` with
-   'moves' or 'does not move' in its first line, the rows at frames 8/24/96 full range beside the baseline and the render
-   minutes; records only, no code task. Then `ssh yyz2-d26u08 rm -rf /mnt/raid/smarton/fasth3-t1770fold` under
-   `ttp lock --cpu yyz2-d26u08 --` and `ttp machines change close 9966`.
+1. Fold check: skipped, nothing to read (see above).
 2. Lane yyz2-d30u08: tasks 1771, 1773 and 1762 go first; when the lock is free:
    `tt-project/harness/bin/ttp lock yyz2-d30u08 -- bash /home/smarton/fasth3/tt-metal/tt-project/t1740/swap/cleanlane1770.sh yyz2-d30u08 9962`.
 3. lxlong243b (retry_when: `ttp detach --check --host yyz2-c31u02 --mirror <run dir> /mnt/raid/smarton/fasth3-t1740/detach/lxlong243b.rc`),
