@@ -53,7 +53,7 @@ if status == "waiting":
     # a waiting hand-off posts no chat answer (the full one goes with done) and names the open rows
     r.pop("message", None)
     r["summary"] = "Waiting on the CPU VBench rows of arm T3; every other line is read and the verdict (neither) does not depend on them. " + r["summary"].replace(
-        "VBT3LINE", "first+last on the device backend: imaging inside, subject, background and motion 0.0001-0.0009 below stock's lowest, all within 0.002 of the bar, so the nine T3 clips are being scored on CPU (job vb1762t3cpu on the scoring host).")
+        "VBT3LINE", "on the device backend (first read, all nine clips) inside on 3 of 8 lines; of the five misses four are within 0.002 of their bar and one is not (text background, doorstep seed 43 at 0.9685 against stock's lowest 0.9847), so the CPU rows of the nine T3 clips decide (job vb1762t3cpu on the scoring host; the wait step final1762.py writes them in and sends the note).")
     r.pop("outcome", None)
     r.pop("followups", None)  # they go with the done hand-off, once
 json.dump(r, open(f"{run}/result.json.tmp", "w"), indent=1)

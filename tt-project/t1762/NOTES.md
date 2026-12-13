@@ -361,7 +361,7 @@ metrics.json, followups.json, then `result1762.py <run dir> done`.
 - New: tt-project/t1762/section1762g.sh rebuilds rows/dg/rows.txt, rows/dg/section.md and TABLE.md (final.py now appends the T3 section). metrics.json has the T3 keys.
 - Exact next step when vb1762t3cpu.rc exists: `tt-project/t1762/section1762g.sh`; `grep -n -E "^(CPU|device) \| T3|^CPU T3|CPU-RESCORE" /home/smarton/fasth3/private/flash-still/rows/dg/rows.txt | cut -c1-330`; replace VBT3LINE in message.txt and summary.txt; send `ROWS flash T3 VBench:` note; `ttp obligation receipt o749 ...` and `o825 ...`; tp-commit; `tp-commit --check`; `python3 tt-project/t1762/result1762.py $TTP_RUN_DIR done`.
 
-## Run 7038, state at 11:50 PST (update of 11:38 PST: message id 5404, T2 goes ahead by the agent's word)
+## Run 7038, state at 11:47 PST (update of 11:38 PST: message id 5404, T2 goes ahead by the agent's word)
 - Ack sent ("update: message id 5404 taken"). RULE.txt: one dated line appended under block 6 (the agent's decision beside
   the verdict "neither"); nothing above it changed.
 - This task writes no key code, sends nothing to the serving project, runs no further arm and no new device job.
@@ -369,9 +369,9 @@ metrics.json, followups.json, then `result1762.py <run dir> done`.
 - Kept in place for it (do NOT run clean1762.sh): on yyz2-c21u08 /mnt/raid/smarton/fasth3-c21u08/t1762/ (out/t1762dg-served
   clips, records, frames/, noise/; job1762t.sh, drive1762t.py, cases1762t.json, tasks/served-sol5d1-...env,
   tree-3dba04a274bc); here /home/smarton/fasth3/data/flash-still/out/t1762dg-served/ and tt-project/t1762/.
-  Box listing read 11:47 PST (boxls1762.sh, log runs/7038/boxls1762.log): 29 mp4, noise files there, kit and pictures
+  Box listing read 11:44 PST (boxls1762.sh, log runs/7038/boxls1762.log): 29 mp4, noise files there, kit and pictures
   have the same sha256 as here. Hash list written: /home/smarton/fasth3/private/flash-still/rows/dg/HASHES.tsv.
-- Note `PATHS flash arms:` sent 11:48 PST.
+- Note `PATHS flash arms:` sent 11:46 PST.
 - message.txt and summary.txt carry the decision, the code task and T2's three background misses (library s42 1.33 x
   stock's 0.0123; doorstep s42 and s43 1.30 x, 0.0043 against 0.0033; records rows/df/bg.jsonl). VBT3LINE still open.
 - Left: when runs/7030/vb1762t3cpu.rc exists: `tt-project/t1762/section1762g.sh`; read the `CPU | T3` and `CPU T3:` lines
@@ -379,3 +379,19 @@ metrics.json, followups.json, then `result1762.py <run dir> done`.
   head line and T2's three background-miss clips; stop device scoring job vb1762t3 by its own pid if it still runs;
   `ttp obligation receipt o749` and `o825`; tp-commit; `tp-commit --check`;
   `python3 tt-project/t1762/result1762.py $TTP_RUN_DIR done`.
+
+## Run 7038, hand-off at 11:55 PST: waiting, the last step is in the wait
+- Times of the section above corrected (it was written at 11:47 PST; box listing 11:44 PST, PATHS note 11:46 PST).
+- Device first read of T3 complete (vb1762t3 rc 0, rows rebuilt 11:48 PST): 8 lines, inside on 3; text background
+  outside by 0.0162 on one clip (doorstep seed 43, 0.9685 against stock's lowest 0.9847), the other four misses within
+  0.002 of their bar. The CPU rows decide the reported line.
+- CPU job vb1762t3cpu: the nine fast parts done by 11:52 PST, the nine motion-smoothness parts still running; no rc file
+  at 11:52 PST. Not polled.
+- The rest is the wait step `tt-project/t1762/final1762.py --send` (on_pass_cmd of the waiting hand-off; probe:
+  `ttp detach --check tt-project/state/runs/7030/vb1762t3cpu.rc`): rows rebuilt, T3's CPU line in place of VBT3LINE in
+  message.txt and summary.txt, metric t3_vbench_cpu_lines_inside, commit, note `ROWS flash T3 VBench:` with T2's three
+  background misses, receipts of o749 and o825, done hand-off to TTP_RESULT. Its outputs and markers:
+  /home/smarton/fasth3/private/flash-still/final/. It exits non-zero before any note when a row is out or a line has
+  another shape; then a model run finishes by hand (the same steps, then `result1762.py <run dir> done`).
+- Tested at 11:53 PST on T2's CPU lines relabelled T3 (the line builder) and on today's rows (refused: not yet).
+- Still in force: no further arm, no new device job, nothing to the serving project, no key code; clean1762.sh not run.

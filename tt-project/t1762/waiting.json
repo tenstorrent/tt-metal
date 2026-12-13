@@ -1,7 +1,8 @@
 {
- "waiting_for": "the CPU VBench scoring of arm T3's nine clips (detached job vb1762t3cpu on the scoring host yyz2-c31u02: 9 clips, 18 parts, at most 8 at once, about 3 minutes a part and about 10 with motion smoothness; started 11:25 PST, likely done by 11:45 PST, conservatively 12:00 PST). The device first read (vb1762t3, 18 of 27 clips) waits on the yyz2-c21u08 lock for its last batch; the CPU rows supersede it.",
- "retry_after_s": 900,
+ "waiting_for": "the CPU VBench scoring of arm T3's nine clips (detached job vb1762t3cpu on the scoring host yyz2-c31u02: 9 clips in 18 parts, the nine fast parts done by 11:52 PST, the nine motion-smoothness parts of about 10 minutes each still running; likely done by 12:00 PST, conservatively 12:10 PST)",
+ "retry_after_s": 300,
  "retry_when": "/home/smarton/fasth3/tt-metal/tt-project/harness/bin/ttp detach --check /home/smarton/fasth3/tt-metal/tt-project/state/runs/7030/vb1762t3cpu.rc",
+ "on_pass_cmd": "python3 -I /home/smarton/fasth3/tt-metal/tt-project/t1762/final1762.py --send",
  "wake_tier": "standard",
- "next_step": "tt-project/t1762/section1762g.sh; grep -n -E '^(CPU|device) \\| T3|^CPU T3|CPU-RESCORE' /home/smarton/fasth3/private/flash-still/rows/dg/rows.txt | cut -c1-330; replace VBT3LINE in tt-project/t1762/message.txt and summary.txt with T3's VBench line; send the note 'ROWS flash T3 VBench: ...'; if vb1762t3 (device read) still runs, stop it by its own pid; ttp obligation receipt o749 and o825; tp-commit; tp-commit --check; python3 -I tt-project/t1762/result1762.py <run dir> done (see the last section of tt-project/t1762/NOTES.md)"
+ "next_step": "The wait step does the rest by itself: `python3 -I tt-project/t1762/final1762.py --send` rebuilds the rows, writes T3's CPU VBench line into message.txt and summary.txt, commits, sends the note `ROWS flash T3 VBench:` (with T2's three background misses), files the receipts of o749 and o825 and writes the done hand-off. A model run is needed only if it exits non-zero: read its output, then tt-project/t1762/section1762g.sh and the `CPU | T3` lines of /home/smarton/fasth3/private/flash-still/rows/dg/rows.txt, and finish by hand as the last section of tt-project/t1762/NOTES.md says. No further arm, no new device job, nothing to the serving project; clean1762.sh is not run."
 }
