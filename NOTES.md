@@ -279,3 +279,25 @@ steps 4-5 of the spec.
   40 kernel builds, portrait 18.02 s with 70), landed note, fasth3-gap-row matmuls, receipt o690.
 - If shelved: git worktree remove the land worktree; 79872 stays as served.
 - Ledger entries 9846 and 9851 on yyz2-d30u08 (staged trees in FastH3's lane folder) are still open.
+
+## Task 1747, run 6869: state at 01:00 PST 12-13 (supersedes the NO PUSH section above)
+
+The coordinator's Update of 00:48 PST (rule of message id 3135): the change LANDS with its two line-5 misses told.
+- LANDED 00:55 PST: `ttp push` pushed b81e9c0ca24f5c711c50210c0ec4e82d5ad01898 to origin/ltx-rt (fast-forward from
+  f262f850d736, no rebase). Marker tt-project/state/pushes/t1747-20261213-084755-230604.json.
+- Ponytail lane on f262f850d736..b81e9c0ca24f: verdict pass. Its side note for the serving note: on a ladder that has
+  79872, first-only / last-only requests packing into (75776, 79872] now pad to 81920; 79872 holds two traces.
+- `landed:` note sent (commit link, per-seed table with the two misses marked, pairs sheet path, no person watched).
+- Build key of the tip: 7521c0d87053 (same as f262f850d736).
+
+Left, in order:
+1. One device job on the tip: yyz2-d35u02 (lock free at 00:59 PST; blx04 broker only if d35u02 is not free).
+   Stage: `tt-project/t1731/stage1731.sh tree b81e9c0ca24f` under `ttp lock --cpu yyz2-d35u02`; driver
+   tt-project/t1738/drive_flash1738.py to the box as in/t1738/drive_flash1738.py; job script = job1731.sh variant
+   (as t1738/job1738.sh); tasks file: T1588_TREE=tree-b81e9c0ca24f, T1713_DENSE=2048, T1713_PAD=n:0:L.
+   Plan: wex4s-n243-f6-e-s44,ex4s-n243-f6-e-s44,wnex4s-n243-f6-e-s44,nex4s-n243-f6-e-s44, budget 570.
+   Pass: ex4s latent sha256 starts 4f8fb198efee2097, frames 1130b80fcce284ad; nex4s steady forward about 2.27 s.
+2. Serve line (line 1 of /home/smarton/fasth3/private/serve/LTX-RT-SERVE.txt) to b81e9c0ca24f; reply to sulphur on
+   note 624a6cec1f04faea.
+3. fasth3-box-hours, ledger entry, fasth3-gap-row (no Flash row: say so), `ttp obligation receipt o690`, tp-commit,
+   result.json in run 6869 (done, no_push naming the landed commits).
