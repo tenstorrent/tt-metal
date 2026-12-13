@@ -28,7 +28,7 @@ else
     red $f em-ex4s-stages-$tag-$s
   done
 fi
-A1712_D=$D $P/t1712/ruleA1712.sh $L "${clips[@]}"
+A1712_D=$D bash $P/t1712/ruleA1712.sh $L "${clips[@]}"
 $PY $P/t1712/tmp/lines2dp.py $D/measures/$L.rule.txt > $D/measures/$L.lines.txt 2>&1
 rm -f $R/*.yuv
 echo "MEASURE-END $L $(TZ=America/Los_Angeles date '+%H:%M:%S PST')"; grep -a "seed \|^==" $D/measures/$L.lines.txt | cut -c1-150

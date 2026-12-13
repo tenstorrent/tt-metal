@@ -68,3 +68,33 @@ free; ledger entry; send the one job detached; RATE note.
   `ttp note "RATE: luma stages <HH:MM PST>"`; when its .rc is there: `t1769/measure1769.sh stages` (detached), table from
   measures/stages.lines.txt + stages.jsonl (ymean, frames_sha256 of d against task 1741's), verdict by RULE.md, the
   FIRST and both ROWS notes (also to sulphur), then `stage1769.sh unstage`, close the ledger entry, result.json.
+
+## State at 09:14 PST 12-13 (replaces the 09:11 block where they differ)
+
+- Nothing staged on the box, no ledger entry of mine, no job sent, no clip rendered, no RATE note.
+- Box yyz2-d30u08: held by task 1770's chain1770 (run 6991) since 09:10 PST; in its lock queue wait Quad task
+  #15829 (run 46569) and FastH3 task 1771 (run 6995). My job goes after all of them and after tasks 1764 and 1768
+  when they wait there (update 08:42 PST). Order 5339 (09:12 PST update) is for tasks 1762 and 1772: no change here.
+- Measure proof done (09:14 PST): the first try at 09:10 PST failed (ruleA1712.sh is not executable; measure1769.sh now
+  calls it with bash). Rerun on task 1741's lossless clips through the reduced 121-frame clip
+  (/home/smarton/fasth3/data/luma-stages/measures/val.lines.txt): seed 44 f0 -4.22 f8 -3.63 f24 -3.84 f120 -3.61,
+  seed 42 -4.34 -4.24 -4.66 -4.56. Task 1741's row for seed 44: -4.22 -3.63 -3.84 -3.47. Frames 0, 8 and 24 are the
+  same to 0.01; frame 120 reads 0.14 lower (one x264 frame after a 96-frame hold): inside the rule's 0.3.
+  mkred1769.py gives the same bytes from a 4-frame array as from the full clip (cmp).
+- New: probe1769.sh (read-only; exit 0 only when the lock is free, its queue is empty and chain1770 has ended) and
+  go1769.sh (runs probe1769.sh, then `ttp detach send1769 ... go1769.sh _run <tag>` = send1769.sh send, then
+  measure1769.sh stages on the pulled frames; writes chain/SENT and the RATE note).
+
+Exact next step:
+1. When `tt-project/t1769/probe1769.sh` exits 0: run `tt-project/t1769/go1769.sh` once inside the run (exit 0 sent,
+   75 box held again: wait again, 2 already sent). It prints the tag and ttp detach's retry_when; hand off waiting on
+   that (wake_tier standard).
+2. When send1769.rc is there: read /home/smarton/fasth3/data/luma-stages/chain/<tag>.log (a failure: its last 20
+   lines and first error line), `ttp machines change list yyz2-d30u08` (my entry; add it by hand if the log says it
+   was not written), out/em-a1769/stages.jsonl (frames_sha256 of stage d against task 1741's 2a9a668f... seed 44 and
+   097e8f60... seed 42; ymean per stage; a-check cosine), measures/stages.lines.txt.
+3. Table (stage x seed x frames 0/8/24/120, lossless frame-0 offset = (ymean0 - 124.7) x 255/219) under
+   /home/smarton/fasth3/data/luma-stages/, verdict by RULE.md, notes FIRST, ROWS luma stages, ROWS luma stages next
+   (both ROWS also `ttp note --to sulphur`, at most 1000 characters, [Authored by AI], no person watched the clips).
+4. `tt-project/t1769/stage1769.sh unstage`, close my ledger entry, remove /tmp/claude-p1769.py and
+   /tmp/claude-v1769.py, tp-commit, result.json (cells luma-records, luma-stages-erosmax, luma-next; no_push).
