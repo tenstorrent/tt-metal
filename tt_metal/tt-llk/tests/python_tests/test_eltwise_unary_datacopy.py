@@ -2,6 +2,7 @@
 # SPDX-License-Identifier: Apache-2.0
 
 import pytest
+import torch
 from helpers.chip_architecture import ChipArchitecture, get_chip_architecture
 from helpers.constraints import (
     get_valid_dest_accumulation_modes,
@@ -16,6 +17,7 @@ from helpers.golden_generators import (
 )
 from helpers.llk_params import (
     BlocksCalculationAlgorithm,
+    DestAccumulation,
     DestSync,
     PerfRunType,
     Tilize,
@@ -27,6 +29,7 @@ from helpers.param_config import (
     input_output_formats,
     parametrize,
 )
+from helpers.perf.blaze import compile_only
 from helpers.perf.core import create_test_or_perf_config
 from helpers.stimuli_config import StimuliConfig
 from helpers.stimuli_generator import generate_stimuli
@@ -37,6 +40,7 @@ from helpers.test_variant_parameters import (
     NUM_BLOCKS,
     NUM_FACES,
     NUM_TILES_IN_BLOCK,
+    PRESERVE_ZERO_FLAG_FIRST,
     REINIT_PER_TILE,
     TILE_COUNT,
     TILIZE,
@@ -176,6 +180,46 @@ DATACOPY_SUB_BYTE_SWEEP = dict(
 )
 
 
+# These copies start with the Src zero flag at preserve (PRESERVE_ZERO_FLAG_FIRST),
+# so only the copy init's flush turns an fp8 zero into +0.0 rather than 2^-15 in
+# fp32 Dest. Their stimuli carry exact +-0.0, and every golden zero must read back
+# as +0.0 bit-exactly; 2^-15 would pass the tolerance check. Other copies leave
+# the flag where hw_configure puts it, so their ELFs are unchanged.
+FP8_ZERO_FLUSH_SOURCES = (DataFormat.Fp8_e4m3,)
+FP8_ZERO_STRIDE = 37  # prime, so the zeros land in every face and column
+
+
+def _checks_fp8_zero_flush(formats, dest_acc, tilize) -> bool:
+    return (
+        formats.input_format in FP8_ZERO_FLUSH_SOURCES
+        and formats.output_format == DataFormat.Float32
+        and dest_acc == DestAccumulation.Yes
+        and tilize == Tilize.No
+    )
+
+
+def _with_signed_zeros(src: torch.Tensor) -> torch.Tensor:
+    """Every FP8_ZERO_STRIDE-th element of *src*, alternating +0.0 and -0.0."""
+    src = src.clone()
+    flat = src.view(-1)
+    idx = torch.arange(0, flat.numel(), FP8_ZERO_STRIDE)
+    flat[idx] = torch.tensor([0.0, -0.0], dtype=flat.dtype)[
+        torch.arange(idx.numel()) % 2
+    ]
+    return src
+
+
+def _assert_zeros_flushed(golden_tensor, res_tensor):
+    zeros = golden_tensor.flatten() == 0
+    assert zeros.any(), "no zero reached the golden; the flush check is vacuous"
+    bits = res_tensor.flatten()[zeros].to(torch.float32).contiguous().view(torch.int32)
+    bad = torch.nonzero(bits != 0).flatten()
+    assert bad.numel() == 0, (
+        f"{bad.numel()} of {bits.numel()} zeros did not read back as +0.0, "
+        f"first bits {[hex(b & 0xFFFFFFFF) for b in bits[bad[:4]].tolist()]}"
+    )
+
+
 def _run_unary_datacopy_test(
     formats,
     dest_acc,
@@ -215,6 +259,9 @@ def _run_unary_datacopy_test(
         stimuli_format_B=formats.input_format,
         input_dimensions_B=input_dimensions,
     )
+    check_zero_flush = _checks_fp8_zero_flush(formats, dest_acc, tilize)
+    if check_zero_flush:
+        src_A = _with_signed_zeros(src_A)
 
     if tilize == Tilize.No:
         generate_golden = get_golden_generator(DataCopyGolden)
@@ -262,6 +309,8 @@ def _run_unary_datacopy_test(
             TILIZE(tilize),
             DEST_SYNC(dest_sync),
             REINIT_PER_TILE(reinit_per_tile),
+            # Follows formats and dest_acc, so it needs no perf column of its own.
+            compile_only(PRESERVE_ZERO_FLAG_FIRST(check_zero_flush)),
         ],
         "runtimes": [
             DEST_INDEX(0),
@@ -299,6 +348,8 @@ def _run_unary_datacopy_test(
 
     res_tensor = result_tensor(res_from_L1, formats.output_format, golden_tensor)
 
+    if check_zero_flush:
+        _assert_zeros_flushed(golden_tensor, res_tensor)
     assert passed_test(golden_tensor, res_tensor, formats.output_format)
 
 

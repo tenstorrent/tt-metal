@@ -182,6 +182,13 @@ void run_kernel(RUNTIME_PARAMETERS params)
         START_PERF_MEASURE("INIT")
         _llk_math_pack_sync_init_<dest_sync, is_fp32_dest_acc_en>();
         _llk_math_hw_configure_<is_fp32_dest_acc_en>(formats.math, formats.math);
+        static_assert(!(PRESERVE_ZERO_FLAG_FIRST && tilize_en), "only the copy init sets the zero flag; tilize_init does not");
+        if constexpr (PRESERVE_ZERO_FLAG_FIRST)
+        {
+            // Leave the Src zero flag at preserve, as transpose_dest or the reduce mov phase would, so the copy init
+            // must flush it: otherwise an fp8 zero reads back as 2^-15 in fp32 Dest.
+            math::_configure_preserve_zero_flag_state_();
+        }
         PROFILER_SYNC();
     }
     const auto datacopy_init = [&]()

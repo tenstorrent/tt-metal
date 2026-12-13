@@ -46,6 +46,7 @@ from helpers.test_variant_parameters import (
     NUM_FACES,
     NUM_TILES_IN_BLOCK,
     PERF_RUN_TYPE,
+    PRESERVE_ZERO_FLAG_FIRST,
     REINIT_PER_TILE,
     TILE_COUNT,
     TILIZE,
@@ -90,6 +91,7 @@ def setup():
             TILIZE(Tilize.No),
             DEST_SYNC(DestSync.Half),
             REINIT_PER_TILE(False),
+            PRESERVE_ZERO_FLAG_FIRST(False),
             PERF_RUN_TYPE(PerfRunType.L1_TO_L1),
         ],
         runtimes=[

@@ -1299,6 +1299,16 @@ class REINIT_PER_TILE(TemplateParameter):
 
 
 @dataclass
+class PRESERVE_ZERO_FLAG_FIRST(TemplateParameter):
+    """Leave the Src zero flag at preserve before the op init, as an earlier data-movement op would."""
+
+    preserve_zero_flag_first: bool = False
+
+    def convert_to_cpp(self) -> str:
+        return f"constexpr bool PRESERVE_ZERO_FLAG_FIRST = {str(self.preserve_zero_flag_first).lower()};"
+
+
+@dataclass
 class TILIZE(TemplateParameter):
     tilize: Tilize = Tilize.No
 
