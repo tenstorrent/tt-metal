@@ -301,3 +301,16 @@ Left, in order:
    note 624a6cec1f04faea.
 3. fasth3-box-hours, ledger entry, fasth3-gap-row (no Flash row: say so), `ttp obligation receipt o690`, tp-commit,
    result.json in run 6869 (done, no_push naming the landed commits).
+
+## Task 1747, run 6869: state at 01:04 PST 12-13 (after the 4th compaction)
+
+- Landed 00:55 PST: b81e9c0ca24f5c711c50210c0ec4e82d5ad01898 on origin/ltx-rt (ttp push, fast-forward from f262f850d736). `landed:` note sent.
+- Tip tree staged on yyz2-d35u02 (`tt-project/t1747/stage1747.sh`, tree-b81e9c0ca24f over build-7521c0d87053); change ledger entry 9866 (expires in 3 days; undo in the entry).
+- Tip job: `tt-project/t1747/tip1747.sh`, detached as `tip1747` (pid 1841669). Job tag t1747tip-090242, started 01:02:47 PST, 537 s to its deadline.
+  Log `tt-project/state/runs/6869/tip1747.log`, rc `tt-project/state/runs/6869/tip1747.rc`; files `/home/smarton/fasth3/data/t1747/tip/t1747tip-090242.{log,verdict,flash.tail}`.
+  Pass = `TWIN ... BYTES_EQUAL` (latent 4f8fb198efee2097, frames 1130b80fcce284ad) and `SERVED ... FAST_ENTRY` (steady forward about 2.27 s), rc 0.
+- Both scripts committed in the root by tp-commit ebe822b54d35.
+- Next, only if the job passes: rows file `/home/smarton/fasth3/data/tipjobs/b81e9c0ca24f5c711c50210c0ec4e82d5ad01898.md` (format of the a23a4f6660ac one);
+  back up `/home/smarton/fasth3/private/serve/LTX-RT-SERVE.txt` and move line 1 from a23a4f6660ac to the tip, add a `told miss on serve:` line for the two line-5 misses;
+  reply to sulphur on note 624a6cec1f04faea; `bin/fasth3-gap-row` (no Flash row known); `ttp obligation receipt o690`; `tp-commit --check`; result.json in run 6869 (`done`, `no_push`, outcome landed).
+- If the job fails: last 20 log lines and first error line in the hand-off; a hang or failed device open: stop, one urgent note to Quad, the other box (blx04 broker, `blx04 reason:` line).
