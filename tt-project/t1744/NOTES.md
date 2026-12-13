@@ -58,3 +58,15 @@ Next:
   `bash tt-project/t1744/send1744.sh lx-<n> 540 lx 77824:anc wanc-s42,va-s42,vb-s42,va-s42` (detached), same for eros,
   and say in the rows "one clip without an audio reference first" (judge expects 6 files: the wanc clip adds 2,
   so read its VERDICT line by hand then).
+
+## RESULT 2026-12-13 01:20 PST (run 6884)
+
+ROWS kept-encoder check: PASS. Tree f262f850d736 (ltx-rt tip when staged; ancestor of the current tip b81e9c0ca24f) on yyz2-d30u08,
+build a29b7b89691c, serving's order (warm-up of both rungs 77824/79872 first with no sound, traces captured, then soundtrack 1, soundtrack 2, soundtrack 1 at seed 42,
+10 s 1344x768, ref2v). Arm A default (encoder kept), arm B keep_audio_encoder=False, same noise, one job per model, two processes.
+- LightX2V ref2v 4 forwards (job lx-3, 248 s, load1 16.62): 6 of 6 files (3 clips picture, 3 soundtracks) equal by bytes. Encoder loads in log: A 1, B 2 (soundtrack 1 and 2; the repeat of soundtrack 1 reuses the voice in both arms).
+  Seconds per clip A: 13.785 / 13.175 / 12.511; B: 14.353 / 13.528 / 12.464.
+- ErosMax v1t with references 6 forwards (job eros-1, 312 s, load1 9.15; weight cache built untimed in arm A): 6 of 6 equal by bytes. Encoder loads A 1, B 2.
+  Seconds per clip A: 15.169 / 14.137 / 13.324; B: 15.323 / 14.503 / 13.393.
+- Note: spec said one load per audio-reference clip in arm B; B shows 2 loads for 3 clips because the third clip repeats soundtrack 1 (voice_new False) and the voice is cached in both arms; the kept arm loads once.
+- Serve line already names b81e9c0ca24f (later than the tested tip, and it holds f262f850d736), so it was not moved. Note sent to sulphur.
