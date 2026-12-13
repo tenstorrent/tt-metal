@@ -23,8 +23,11 @@ In `Vocoder.forward_device_BTC`, H3 prepare path only (`prepare_audio_ccl`), and
 - an unprepared length releases only its own trace (if any), warms eagerly and captures; other lengths'
   traces stay live;
 - recency is the order of `_tracers_keyed[self]` (a used key moves to the end);
-- `_AUDIO_TRACES_KEPT = 5` (the serving pool's five lengths 4, 5, 6, 8, 10 s): before a capture that
-  would make a sixth, the least recently used live trace is released and its prepared records dropped;
+- `_AUDIO_TRACES_KEPT = 12`: the pipeline's own full warm (`_audio_warm_inputs`, one length per
+  distinct frame count of `MINIMAX_H3_DURATIONS_S` = 4..15 s) captures 12 audio traces together, so a
+  lower cap would make that warm release and recapture. Serving's five lengths are never dropped. Before
+  a capture that would make a 13th, the least recently used live trace is released (its prepared record
+  and the tail masks stay: the buffers belong to the CCL manager and the mask cache);
 - the untraced branch raises under a live trace only without the hold;
 - `release_trace()` (all traces + masks + records) unchanged.
 
@@ -63,5 +66,9 @@ queue; coordinator update 10:52 PST): LightX2V before, LightX2V after (order A),
 
 ## State
 
-- 10:55 PST: plan written; nothing edited, no device job sent.
-- Next: RATE note, the code change, the tests.
+- 10:56 PST: plan + RATE note filed.
+- 11:00 PST: code edit applied in `models/tt_dit/models/audio_vae/vocoder_ltx.py` (uncommitted until the
+  tests are in; it goes in one code commit with the tests).
+- Next: extend the unit test file (helper `constant`, `_AUDIO_TRACES_KEPT` in the `vocoder()` namespace,
+  `live_trace` adds instead of replacing, new tests with `v.hold_capture_frees = True`), run on head and
+  the new tests on base 4faae95565f6, commit, `ttp checks --target origin/ltx-rt`, then the device stack.
