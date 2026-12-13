@@ -19,10 +19,10 @@ set -eo pipefail
 S=${1:?spec}; P=/home/smarton/fasth3/tt-metal/tt-project; R=$P/harness
 get() { sed -n "s/^$1=//p" "$S" | head -1; }
 WD=$(get WORKDIR); ENV=$(get ENV); TO=$(get TIMEOUT); CMD=$(get CMD); NEEDS=$(get NEEDS); TASK=$(get TASK); ID=$(get ID)
-# run1717.sh ends every job itself before its limit: 600 s, never more (user msg #945).
+# run1717.sh and run1717b.sh end every job itself before its limit: 600 s, never more (user msg #945).
 # The device lock ranks the chains (fasth3-blx04-locked-run, inside the lock, refuses with exit 75 while a chain of
 # a better rank waits), and the broker itself is first in, first out. Nothing here goes around the lock.
-export FASTH3_BLX04_REASON="ref2va weights are on this box; f201 carries three FastH3 chains and no other guest box has the weights"
+export FASTH3_BLX04_REASON="route to every other FastH3 box down since 16:12 PST"
 CAP=600
 [ "$TO" -le $CAP ] || { echo "TIMEOUT $TO over $CAP"; exit 2; }
 [ -e $P/state/user-backup-done ] || { echo "device work stopped (user #360): no state/user-backup-done"; exit 75; }
