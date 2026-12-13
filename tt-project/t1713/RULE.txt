@@ -1,0 +1,105 @@
+RULE t1713 (FastH3 task 1713). Written 2026-12-12 14:30 PST, before any clip of this task is rendered or opened.
+Never rewritten: a change comes only as a dated addendum below the last line.
+
+What is judged: HyperFlow Flash on ltx-rt (tree ba296b215de6 as staged on f202), hedgehog ex4, 10 s (243 frames)
+1344x768, the first+last-picture request, 6 forwards, seeds 44 (still camera, read first), 42 and 43.
+Base = stock: 6 full-size forwards, same box, same tree, same seeds and start noise, rendered by the job before the arms.
+Arms (the first k of the 6 forwards at a smaller latent, the learned latent upscaler at the hand-off, the rest full size):
+  L4 = 4 forwards at 1/2, L3 = 3 at 1/2, L2 = 2 at 1/2, M2 = 2 forwards at 2/3.
+The lane's driver takes no per-clip arm, so base and each arm are one process each, back to back on the same box;
+each row says so, with the box, the 1-minute host load and the 160 W power limit.
+
+Lines (base = stock of the same seed):
+S SECONDS. The call's device seconds, steady clips (the warm-up clip and a process's first clip of a kind are no rows):
+  at least 0.15 s a clip under stock.
+B BACKGROUND. bgstab.py ratio_own of the arm over stock: at most 1.10 on EACH of seeds 42, 43, 44.
+P PICTURE (the rule task 1616 used for Flash, /home/smarton/fasth3/private/flash/RULE-add-1616.txt): lines 1-7 of
+  /home/smarton/fasth3/private/flash/RULE.txt at their thresholds: flicker static_text and static_leaves at most
+  1.03 x stock; pulse and held frames not higher than stock; fur at frames 8, 24, 120 not lower by 0.10 or more;
+  eyes not lower by 0.10 or more; luma within 1.0 grey of stock at frames 0, 8, 24, 120; frame 0 and last frame PSNR
+  against the given pictures not more than 1.0 dB under stock. A line missed on 2 or 3 of the seeds is a miss.
+V VBENCH (fasth3-score, the same dimensions on every clip), three-seed mean: imaging quality not more than 0.004
+  under stock and motion smoothness not more than 0.001 under stock.
+A AUDIO, its own row: length and level beside stock; a silent or cut track is a miss.
+
+PASS: S, B, P, V and A all hold. MISS: anything else.
+PSNR and PCC against stock are shown as a first pass and decide nothing (the arm changes the picture).
+Every clip compared comes from one export line (the job's exporter, same settings for stock and arm); a difference
+video (frame minus previous, absolute, x8) sits directly under each colour video.
+A pass is a proposal for its own code task; a miss is reported with playable pairs and the per-seed table.
+Nothing lands from this task either way.
+
+ADDENDUM 16:41 PST 12-12 (written before any clip of the padded-length job; nothing above is rewritten)
+Padded-length arms (order of message id 5048): arm 1 = Flash first+last as served (long prompt: letter g; short prompt:
+the plain token). An arm holds when, from the same noise and against arm 1 of the same prompt: background stability ratio
+<= 1.10 per seed, still-pixel flicker on static regions not above arm 1 by more than its seed spread, first-frames luma
+and detail against the start picture at frames 0, 8, 24, 120 and the last frame against the last picture within task
+1616's rule. Seconds a clip are read from the steady (second) clip of each arm, with the box and its 1-minute load. A miss
+is reported with the pairs and the per-seed table, as a proposal. Task 1717 lands what holds; this task lands nothing.
+
+ADDENDUM 20:45 PST 12-12 (written before any clip of the low-res arms is rendered; nothing above is rewritten)
+Box and form of the low-res arms L4, L3, L2, M2: yyz2-c21u08 (FastH3 lane, direct runs under its lane lock, body 570 s),
+tree ba296b215de6 on build f1d42f712847, loaded as served (MINIMAX_H3_DYNAMIC_LENGTH=0, traced). The driver
+(drive_flash1713.py) now takes the arm per clip: stock and the arm are rendered in the same process, pair by pair, from
+the same noise (warm stock, warm arm, then seeds 44, 42, 43 as stock, arm), one job per arm, so the base of an arm is the
+stock clip of its own job. Upscaler file: sha256 e45171c819d6e80b (the one the served two-pass recipe uses). Lines S, B,
+P, V, A and their thresholds stand as written; each row names the box, its 1-minute host load and a power limit if one is
+set there (the 160 W of f202 does not apply). A row counts only when the job's stock seed-44 clip equals its blx04 twin
+by bytes (latent 9e4ba95f7a2ecf18, frames 0b9816e082610250).
+
+ADDENDUM 22:05 PST 12-12 (order o690, message id 5109; written before any clip of these tests is rendered; nothing above is rewritten)
+Tests of the forward's step between 77824 and 79872 rows on Flash first+last (10 s, 1344x768, 6 forwards), on yyz2-c21u08
+(tree ba296b215de6 on build f1d42f712847, loaded as served: MINIMAX_H3_DYNAMIC_LENGTH=0, traced, a rung every 2048 rows), or on
+blx04 only if that box's lock wait passes 15 minutes. Never the same job on two boxes.
+R1. An arm counts only if its timed clip is at least 0.3 s faster than the as-served arm (the served-length prompt, 77925 rows,
+    padded to 79872) from the same noise in the same job, with the picture lines held: the same lines 3 to 6 as the warm pair of
+    21:20 PST, as judge1713w.py applies them. Under 0.3 s is "no gain", whatever the pictures say.
+R2. Only steady clips give seconds: each padded length has one untimed warm-up clip before its timed clip; a timed clip that is
+    the first of its kind in the process, or has a forward that stands out by over 15%, gives no seconds verdict (VOID). Kernel
+    builds in the timed rows must be 0; a timed row with a build is VOID.
+R3. Test (b): arms padded to 77952 and 78080, the as-served arm at 79872, and the short-prompt clip at 77824 as the anchor; seed 44,
+    seed 42 too if the body has room. Per arm: steady seconds a forward, clip seconds, kernel builds. The answer to "2.22 or 2.42 s":
+    an arm's steady forward within 0.05 s of the anchor's is "the fast cost", within 0.05 s of the as-served arm's is "the slow cost",
+    anything else is given as its number. The gain verdict of each arm is by R1.
+R4. Test (a): the arm is a request that lands on 77824 by fewer pad rows. It is rendered only if rows can go without cutting real
+    prompt tokens. If rendered: R1, and since the arm may change what the model sees, also the first frames against the start
+    picture and the still-pixel flicker under one encode, and whether the latents are equal by bytes. If the only way is to cut real
+    prompt tokens, the arm is not rendered and the answer is given from the code.
+R5. One extra arm, in a job of its own after test (b): the block table's floor (FLASH_TABLE_FLOOR_RUNGS) also at 78848, set in the
+    driver's process only (no tree change), with the served-length prompt padded to 78848, against the as-served arm at 79872 (no
+    floor there) from the same noise in the same job. Judged by R1 and R2. It measures what listing a served rung in the floor list
+    would give; a pass is a lead for a code task, nothing lands from this task.
+R6. Every row counts only when the job's short-prompt seed-44 clip at 77824 equals its twin by bytes (latent 9e4ba95f7a2ecf18,
+    frames 0b9816e082610250).
+
+Addendum 2026-12-12 22:15 PST (order o690, after the first test (b) job failed before any timed clip of an arm):
+R3a. The arm padded to 77952 cannot run: the tree refuses it (ValueError: pad_to=77952 must be a multiple of
+     sp_factor * TILE = 256, transformer_minimax_h3.py:612). That is its answer: 77952 is not a possible rung. Test (b)
+     runs again as one fresh job (key rungb) with the arm at 78080, as served at 79872 and the anchor at 77824; R1, R2,
+     R3 (for 78080), R5 and R6 stand as written. No record of the failed job (key rung) is used for a row.
+
+ADDENDUM 22:32 PST 12-12 (coordinator update of 22:25 PST; written before the job, nothing above is changed)
+R7. The decider of order o690: the fast block-table entry (table floor) at the served first+last rung 79872 (arm f) against as served (arm g: 79872, no floor entry), same prompt (served length, 77925 rows), same noise, in one job and one process on yyz2-c21u08, seeds 44 and 42 (43 if time allows), warm clips only (each arm's first clip is an untimed warm-up).
+R8. Arm f sets the modules' table-floor rows to the tree's own plus 79872/8 = 9984 for its clips only; arm g and the twin clip run with the tree's own rows. The tree's own floor list is not patched, so the short-prompt twin must stay equal by bytes.
+R9. It holds if the mean clip time of arm f is at least 0.3 s under arm g's on the timed clips, kernel builds are 0 in every timed row, and the clips of f equal g's by bytes (latent and frames) or, if not, the picture lines 3 to 6 of this file hold for each pair.
+R10. If it holds, the ROWS note names the file, the one line and the test; this task lands nothing.
+
+ADDENDUM 00:25 PST 12-13 (task 1742, follow-up of 1713; written before any clip of the changed arm is rendered or opened; nothing above is rewritten)
+Read of the old arms (no device; clips and masks of 1713 only). Static text flicker of the arm over stock, seeds 44/42/43:
+l4 3.5/3.3/3.7x, l3 1.9/2.5/2.3x, l2 1.22/1.23/1.15x, m2 1.17/1.09/1.05x: it falls as the hand-over sigma rises (sigma 0.050,
+0.147, 0.472, 0.472), and detail at frames 24/120 is 2x stock on l3, l2, m2 and under stock on l4. So the full-size forwards
+after the hand-over cannot make the upscaled picture's fine detail consistent in time when little noise is left for them.
+Background: the ratio_own misses on seed 42 of l2 and m2 (1.36, 1.62) are the arm's own static mask growing (0.78 against
+stock's 0.70); the swim inside stock's mask is 0.97 and 0.89 there. Real extra swim in stock's mask is on l4 and l3, seeds 44
+and 43 (up to 1.35). B is judged as written (ratio_own); the swim in stock's mask is shown beside it and the per-seed read says
+which it is.
+THE ONE CHANGED ARM, H1: 2 forwards at 1/2 (as L2: the learned upscaler, sha256 e45171c819d6e80b, request noise) and 4 full size
+forwards, with ONE change in the hand-over: the upscaled clean estimate is re-noised at sigma[1] = 0.825217 (the grid's second
+sigma) and not at sigma[2] = 0.471725. The 4 full forwards run grid steps 1..4 (sigma 0.825217, 0.471725, 0.147401, 0.049626),
+the last landing on clean (its endpoint 1.0); the grid's last step (0.015517 to 0) is the one that drops, so the count stays
+2 + 4 = 6 and the clip costs what L2 cost. The audio keeps its own grid (small forwards 0, 1, then audio steps 2..5).
+Switch: MINIMAX_H3_LOWRES_HANDOVER=1 (video sigma index of the hand-over; unset = the forward count, today's behaviour), in a
+copy of the staged tree in the driver's process path; nothing lands. Lines S, B, P, V, A and thresholds as written above;
+seconds from the steady clips, stock and arm in one process pair by pair from the same noise, seeds 44, 42, 43, twin check by
+bytes (latent 9e4ba95f7a2ecf18, frames 0b9816e082610250). Rows also show the swim in stock's mask. A pass is a proposal for
+a code task; a miss gets the per-seed table and the next change.
