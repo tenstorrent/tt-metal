@@ -801,3 +801,14 @@ NEXT (in this order):
 3. Quad answered at 13:18 PST (note 418ad8582fcce965, and 3d0f984381bba58d of 13:07 PST): its own re-check counted 0
    chip holders, its smoke runs, "No CPU pause and no reboot are needed"; the process its first check counted was not
    the render (the check logged only a count). Nothing left to do for Quad unless a new note asks.
+
+## Run 7061, 13:30 PST 12-13: update of 13:26 PST (Quad's chip question settled), wait goes on
+
+- Update of 13:26 PST read and acked: the render is not stopped, paused or restarted. Nothing done on the box but one
+  read-only look (13:26 PST): lxlong243b running, forward 2 of 4 under way (forward00.pt saved 11:10 PST), host load 24.
+- cleanlane1770 ended rc 0 at 13:18 PST: `GONE /mnt/raid/smarton/fasth3-d30u08/t1740`, ledger 9962 closed.
+- Expected end unchanged: about 20:30 PST 12-13, at the latest about 21:30 PST. Ledger 9900 ends 05:45 PST 12-14.
+
+NEXT: wait on lxlong243b (`ttp detach --check --host yyz2-c31u02 --mirror <run dir>
+/mnt/raid/smarton/fasth3-t1740/detach/lxlong243b.rc`), then step 2 of the NEXT list of run 7058 above (lx243.sh, rows,
+`ROWS swap next:`, reply to sulphur 2d7faed7a749c5f4, remove our folder on yyz2-c31u02, close 9900, hb.stop, receipt o772).
