@@ -15,8 +15,9 @@
 //   16-bit Dest  1.0's fitted BF16 kernel: the same function as x / (1 + exp(-2u)), exp by the exponent ALU and a
 //                cubic in the fraction, one Newton step on the reciprocal, rounded to bf16 nearest-even. No
 //                programmable constants.
-// Forms: Exact. Regions: All, LeftFaces. Not ported: 1.0's fast = true form (calculate_gelu_tanh_fast, VecForm::Fast):
-// no traced kernel uses it.
+// Forms: Exact; Fast on a 32-bit Dest (spec experiment, B1 bound only, not bit-exact with any 1.0 form): the
+// 16-bit Dest kernel's function without its bf16 rounding. Regions: All, LeftFaces. Not ported: 1.0's fast = true
+// form (calculate_gelu_tanh_fast): no traced kernel uses it.
 
 #include "llk_lib/vec/common.h"
 
@@ -109,7 +110,7 @@ struct vec_function<VecFunction::GeluTanh>
     static void init()
     {
 #if LLK2_SFPU_THREAD
-        if constexpr (P.dest_fp32)
+        if constexpr (P.dest_fp32 && P.form == VecForm::Exact)
         {
             sfpi::vConstFloatPrgm0 = gelu_tanh_detail::two_log2e;
             sfpi::vConstFloatPrgm1 = gelu_tanh_detail::neg_ln2;
@@ -122,7 +123,67 @@ struct vec_function<VecFunction::GeluTanh>
     template <vec_params P, class Loop>
     __attribute__((always_inline)) static void face(const Loop loop)
     {
-        if constexpr (P.dest_fp32)
+        if constexpr (P.dest_fp32 && P.form == VecForm::Polynomial)
+        {
+            // Polynomial (spec experiment, B1 bound only): x tanh(u) is even in x and smooth in s = x^2, so for
+            // |x| <= 3.25 gelu = 0.5 x + s q(s) with q of degree 4 (least squares, halves folded in; max error
+            // 1.6e-3 vs the tanh form, at the cutoff), and max(x, 0) beyond. No programmable constants; less than
+            // half the SFPU instructions of the Fast form.
+            loop(
+                []() __attribute__((always_inline))
+                {
+                    const sfpi::vFloat x  = sfpi::dst_reg[0];
+                    const sfpi::vFloat x2 = x * x;
+                    const sfpi::vFloat s  = sfpi::min(x2, 10.5625f);
+                    sfpi::vFloat q        = 1.4661816749139689e-05f;
+                    q                     = q * s + -0.0005161507287994027f;
+                    q                     = q * s + 0.007556934840977192f;
+                    q                     = q * s + -0.06252522021532059f;
+                    q                     = q * s + 0.3968897759914398f;
+                    sfpi::vFloat out      = q * s + 0.5f * x;
+                    v_if (x2 > 10.5625f)
+                    {
+                        out = sfpi::max(x, 0.0f);
+                    }
+                    v_endif;
+                    sfpi::dst_reg[0] = out;
+                });
+        }
+        else if constexpr (P.dest_fp32 && P.form == VecForm::Fast)
+        {
+            // Fast (spec experiment, B1 ops only): the 16-bit Dest kernel's function on FP32 Dest, x / (1 + e^-2u)
+            // with e^-2u by the exponent ALU and a cubic, one Newton step on the reciprocal; no bf16 rounding here
+            // (the packer narrows). About half the SFPU instructions of the FP32 tanh form.
+            loop(
+                []() __attribute__((always_inline))
+                {
+                    const sfpi::vFloat x   = sfpi::dst_reg[0];
+                    const sfpi::vFloat ax  = sfpi::setsgn(x, 0);
+                    const sfpi::vFloat g   = (x * x) * -0.10294324159622192f + -2.302208185195923f;
+                    const sfpi::vFloat w_c = ax * g + 127.0f;
+                    const sfpi::vFloat w_z = sfpi::max(w_c, 0.5f);
+                    const sfpi::vInt w_m   = sfpi::exman(w_z, sfpi::MantissaMode::ImplicitOne);
+                    const sfpi::vInt w_s   = sfpi::shft(w_m, sfpi::exexp(w_z), sfpi::ShiftMode::Logical);
+                    const sfpi::vFloat w_y = sfpi::as<sfpi::vFloat>(w_s);
+                    const sfpi::vMag w_q   = sfpi::exman(w_y);
+                    const sfpi::vFloat w_f = sfpi::convert<sfpi::vFloat>(w_q, sfpi::RoundMode::Nearest);
+                    sfpi::vFloat w         = 1.305414094153441e-22f;
+                    w                      = w * w_f + 3.235038207097512e-15f;
+                    w                      = w * w_f + 8.286510677635306e-08f;
+                    w                      = w * w_f + 1.0f;
+                    w                      = sfpi::setexp(w, sfpi::exexp(w_y, sfpi::ExponentMode::Biased));
+                    sfpi::vFloat n         = x;
+                    v_if (x < 0.0f)
+                    {
+                        n = n * w;
+                    }
+                    v_endif;
+                    const sfpi::vFloat den  = w + 1.0f;
+                    const sfpi::vFloat zero = 0.0f;
+                    sfpi::dst_reg[0]        = n * gelu_tanh_detail::reciprocal_bf16(den) + zero;
+                });
+        }
+        else if constexpr (P.dest_fp32)
         {
             loop(
                 []() __attribute__((always_inline))
