@@ -1,0 +1,3 @@
+# part A: the second moving-camera picture (pier), voice A (male), as served (6 forwards, one pass), both files
+pier-v1t 290 pier v1t 6 wanc-s42,anc-s42,anc-s43,anc-s44,va-s42,va-s43,va-s44 drive1756.py
+pier-card 170 pier card 6 wanc-s42,anc-s42,anc-s43,anc-s44,va-s42,va-s43,va-s44 drive1756.py
