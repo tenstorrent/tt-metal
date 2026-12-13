@@ -617,7 +617,9 @@ def _perf_metrics(spans, chunk_size, pipeline_ranks, probe_chunks=None, chunks_p
             sustained = rate(before_drain - _TPUT_WINDOW, before_drain)
             if sustained is not None:
                 rec["pre_drain_throughput_tok_s"] = sustained
-                out.append(f"  pre-drain throughput (through chunk {forward_ends[before_drain]}): {sustained:,.1f} tok/s")
+                out.append(
+                    f"  pre-drain throughput (through chunk {forward_ends[before_drain]}): {sustained:,.1f} tok/s"
+                )
     return out, rec
 
 
