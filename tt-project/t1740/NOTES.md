@@ -674,3 +674,52 @@ NEXT (in this order):
 3. Then wait on lxlong243b (retry_when: `ttp detach --check --host yyz2-c31u02 --mirror <run dir> /mnt/raid/smarton/fasth3-t1740/detach/lxlong243b.rc`),
    on pass `bash tt-project/t1740/lx243.sh`, read /home/smarton/fasth3/data/t1740/lx243/rows.txt, note `ROWS swap next:`, reply to
    sulphur, remove /mnt/raid/smarton/fasth3-t1740 on yyz2-c31u02, close ledger 9900, `ttp obligation receipt o772`.
+
+## Run 7011, 10:00 PST 12-13: the port hunt is stopped (message 5355); arm a2 ran, records only; fold check launched (3rd compaction)
+
+The NEXT list above is replaced by this section.
+
+- Update of 09:47 PST (message id 5355, 09:38 PST, the owner's word via the owner's agent) stops the LightX2V port hunt:
+  no `ROWS port arm a2:` is owed, no other device job is sent by this task, no code task for the fold whatever the check
+  reads. The CPU fold check may run on a free CPU host, nice 19, detached, for the records only. lxlong243b keeps running
+  and reopens the hunt only if it holds the 2.0 bar on the hedgehog; its read stays owed.
+- Record (item 4 of that update, no task): at 4 s our tree sits about 1 grey level above the authors' code at the bright
+  end (the swap rows: device latent +0.82/+0.58/+0.70 against authors' latent -0.12/-0.35/-0.82 with the authors' VAE,
+  +1.16/+0.93/+0.93 against -0.00/-0.12/-0.70 with the device decode). Known and left as it is.
+- Arm a2 (`t1770lx-served-mm4all`, job port-mm4all-12 on yyz2-d30u08) had the device from 09:47 PST, before the update
+  reached this run (09:48 PST), so it ran to its end: rc 0 after 451 s, 09:55:02 PST. Records only, nothing sent beyond
+  the note `DROPPED port arm a2: ran, rows in /home/smarton/fasth3/data/t1740/swap/read/port-t1770lx-served-mm4all.txt`:
+  seed 44 bright f8 +2.10 f24 +1.86 f96 +2.21 f120 +1.98 f194 +1.98 (max +2.21);
+  seed 42 bright f8 +3.26 f24 +3.49 f96 +4.08 f120 +3.84 f194 +3.49 (max +4.08).
+  HiFi4 on SDPA, QKV and FF_UP does not bring the bright end under 2.0. Seconds (records): steady clip 16.02 s whole,
+  4 x 3.500 s forwards, host load 11.4.
+- Fold check rule: tt-project/t1740/RULE.txt, commit 0b6352caeb95 (written before the render): 'moves' when the
+  device-style fold moves B1's bright end by +0.5 or more at two of the frames 8, 24, 96 toward the device latent's row,
+  same decode in both arms. Baseline (fp32 arm, authors' latent + authors' VAE): -0.12/-0.35/-0.82; device latent + authors'
+  VAE: +0.82/+0.58/+0.70.
+- Fold check job: host yyz2-d26u08 (bh-glx-803-d26u08; free in Quad's status, nothing held or run there, 506 GB memory
+  free, 767 GB on /mnt/raid), folder /mnt/raid/smarton/fasth3-t1770fold, ledger entry 9966 (expires 21:00 12-13).
+  Scripts: tt-project/t1740/fold/ref1770.py (ref1420.py plus `--fold-device`: the tree's fold in the authors' pipeline:
+  sorted targets, fp32 add, one stochastic rounding to bf16 from one generator of seed 0), jobfold1770.sh (venv, public
+  fetch of the adapter and of the parts without the text encoder, render at nice 19 on CPUs 8-31,40-63 with 24 threads,
+  107 frames, seed 44, the noise of task 1420), gofold1770.sh (stager and launcher; the conditioning is the fp32 run's
+  text-state.pt, sha256 eb3dd7ee...825d5b). Stager started detached at 09:56 PST: tt-project/state/runs/7011/gofold1770.{log,rc}.
+  The first try (09:53 PST) was cut by the tool's 2 minute limit before it launched anything.
+  Remote job name fold1770: rc /mnt/raid/smarton/fasth3-t1770fold/detach/fold1770.rc, state file `state`, log `job.log`,
+  render log out/render.log, minutes out/render-minutes.txt. Stop: `touch /mnt/raid/smarton/fasth3-t1770fold/stop`.
+  Expected: fetch about 5 min, render about 3 h (the fp32 run on yyz2-c31u02 took 3 h), rows about 13:30 PST.
+  If the render stops on a missing text_encoder: add text_encoder to PARTS and to SHA256SUMS.parts and relaunch only
+  when it can still end today; else note `SKIPPED fold check: <why>`.
+
+NEXT (in this order):
+1. Fold check: `tt-project/harness/bin/ttp detach --check --host yyz2-d26u08 --mirror <run dir> /mnt/raid/smarton/fasth3-t1770fold/detach/fold1770.rc`.
+   rc 0: `bash tt-project/t1740/fold/readfold1770.sh` (fetch, sha check, encode, B1), then note `ROWS fold check:` with
+   'moves' or 'does not move' in its first line, the rows at frames 8/24/96 full range beside the baseline and the render
+   minutes; records only, no code task. Then `ssh yyz2-d26u08 rm -rf /mnt/raid/smarton/fasth3-t1770fold` under
+   `ttp lock --cpu yyz2-d26u08 --` and `ttp machines change close 9966`.
+2. Lane yyz2-d30u08: tasks 1771, 1773 and 1762 go first; when the lock is free:
+   `tt-project/harness/bin/ttp lock yyz2-d30u08 -- bash /home/smarton/fasth3/tt-metal/tt-project/t1740/swap/cleanlane1770.sh yyz2-d30u08 9962`.
+3. lxlong243b (retry_when: `ttp detach --check --host yyz2-c31u02 --mirror <run dir> /mnt/raid/smarton/fasth3-t1740/detach/lxlong243b.rc`),
+   on pass `bash tt-project/t1740/lx243.sh`, read /home/smarton/fasth3/data/t1740/lx243/rows.txt (B1 at 8/24/96/194 against 2.0),
+   note `ROWS swap next:`, reply to sulphur (`ttp note --reply 2d7faed7a749c5f4`), remove /mnt/raid/smarton/fasth3-t1740 on
+   yyz2-c31u02, close ledger 9900, `ttp obligation receipt o772`.
