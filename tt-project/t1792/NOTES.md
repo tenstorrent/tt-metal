@@ -57,3 +57,26 @@ prep1792.sh (noise + text state on the project host) and job1792.sh (the box), s
   the render takes CPUs 8-31, 24 threads, nice 19. Task folder to make: /mnt/raid/smarton/fasth3-t1792 (ledger entry).
 - Templates: tt-project/t1446/preptrack1446.sh (prep), tt-project/t1536/bean/{stage1536.sh,job1536.sh,guard1536.sh}.
 - Next: prep1792.sh (detached), job1792.sh + send1792.sh, start the text render, device kit by a subagent.
+
+## State at 15:26 PST (after the 5th compaction)
+
+- Correction: the first + last pictures are the device lane's own `in/frames/ex4-first.png` (sha fa775f75...) and
+  `ex4-last.png` (b7ceefb8...), copied from `/home/smarton/fasth3/data/exabox/stage-b03u08-1210T085607/`, not the
+  t1543 anchors. Prompt: the plain `ex4` prompt of cases1762t.json (`in/ex4-prompt.txt`). Text case: `st1` (cafe).
+- Scripts (commit 49e4e9170f66): `prep1792.sh` (project host: inputs, noise of seed 42, text states),
+  `job1792.sh` + `guard1792.sh` (box side: venv, hash checks, the render on CPUs 8-31 at nice 19, 24 threads; the
+  guard writes `stop` when a process outside FastH3's folders holds the chips), `send1792.sh stage|send|start CASE|status`.
+- Prep runs detached (`tt-project/state/runs/7078/prep1792.log`, `.rc`): inputs, noise (text, fl) and the text
+  case's text state are made; the fl text state was encoding at 15:24 PST.
+- Ledger: entry 10053 on yyz2-c21u08 for `/mnt/raid/smarton/fasth3-t1792` (ends with the task).
+- Results folder: `/home/smarton/fasth3/data/flash-authors-ref/` (in/, tree-46dfa072d6a5/, noise-*-s42/, text-*-s42/, stage/).
+
+Next, in order:
+1. prep rc 0 and `PREP-DONE`; `text-fl-s42/text-state.json` names the ex4 pictures.
+2. `bash tt-project/t1792/send1792.sh stage`; `ttp lock --cpu yyz2-c21u08 -- bash tt-project/t1792/send1792.sh send`;
+   `... start text`; `... status`. Render: about 23 min a forward, about 2.4 h a clip.
+3. Device kit (drive1792.py from drive1779.py with the per-forward dump of drive_dump1517.py; devjob1792.sh):
+   arms dense / T2 (2-4) / 3-6 from seed 42, text st1 and first+last ex4, 107 frames; jobs under `ttp lock yyz2-c21u08`.
+4. Rows with cmp1517.py as each `forwardNN.pt` lands; the first+last CPU render after the text one on the same box
+   (`send1792.sh start fl`), or sooner on an exabox CPU batch.
+5. Hand-off `waiting` on the text render with the card statement as the chat message.
