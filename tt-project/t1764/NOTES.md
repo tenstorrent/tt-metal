@@ -67,3 +67,25 @@ on one prompt. 11-07 is only the v1.3 file's time on blx04. Brightness and flick
 - Not done yet: df on the lane, the dated line in t1757/RULE.txt, the kit, staging, ledger entry, any job,
   the BOX note, the hiss read. 0 of 4 device jobs used.
 - Box state 08:03 PST: yyz2-c21u08 held by task 1740 (t1740-lenb), 0 waiting; yyz2-d30u08 held by task 1763.
+
+## 08:20 PST 12-13: state after compaction 5 (run 6980)
+- Kit as written and committed: drive1764.py, job1764.sh, both1764.sh, cases1764.json (commit 509eca742786, with the dated
+  scene-2 line in t1757/RULE.txt), send1764.sh, chain1764.sh, look1764.sh, rd1764.sh (this commit).
+- Ledger on yyz2-c21u08: 9952 (folder $T/t1764, 3 d) and 9953 (the v1.2 fold I would build, 8 h). 9953: no fold built yet.
+- BOX note about 08:12 PST: stay on yyz2-c21u08.
+- Chain t1764chain (started 08:06 PST) ENDED rc 3 at 08:07 PST: `ROOM: under 80 G free on the lane (63 G): the cold job is
+  not started` (chain/cold-1-nojob.log). Kit, pictures, env files, tree COMMIT read back whole. 0 of 4 device jobs used.
+  ROOM note written 08:12 PST.
+- Detached look t1764look (read only: df, cache list, du of our lane folder, old .yuv by folder, where t1757's sound is):
+  log tt-project/state/runs/6980/t1764look.log; it waits on the box lock (task 1740's device job held it at 08:12).
+- Hiss measure FOUND: /home/smarton/sulphur/ltx-server/tt-project/state/runs/12852/audio_stats.py lines 24-26:
+  mono mean of L and R, Hann window over the whole clip, one rfft, power above 8000 Hz over all power, in percent
+  (field hf_above8k_pct); sound decoded by ffmpeg from the mp4 at its own rate (32000 Hz). Peak dBFS and L/R corr beside it.
+- Task 1757's clips on blx04 (data/adapter-v12/enc, private/adapter-v12/pairs) have NO sound track. The driver keeps
+  frames/<clip>.audio.npy and <clip>.mp4 (tree exporter) on the lane under $T/t1757/out/<label>/: the hiss read runs there.
+- first1757.py (line A) reads two fixed 192 px windows: (1150,300) "static text" and (0,270) "leaves": hedgehog names;
+  on the owl picture say what is there.
+- rd1764.sh = rd1757.sh with my labels/clips/pictures; tools stay $T/t1757/rd; work dir $T/t1764/rdw.
+- NEXT: read t1764look.log -> decide room (ask nothing; options: wait for room, free FastH3's own stale frames by the
+  removal rule, or yyz2-d30u08 per the 08:00 update); write hiss1764.py and run it on the lane CPUs (detached, --cpu lock);
+  RATE note due 08:42 PST.
