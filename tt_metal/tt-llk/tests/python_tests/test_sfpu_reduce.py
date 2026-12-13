@@ -1000,6 +1000,10 @@ def test_uint32_reduce_max_min_bit31(block, pool_type):
 #                         Min over a column containing one must return the *finite* minimum --
 #                         where torch.min propagates the NaN. This is the class that caught the
 #                         golden modelling IEEE instead of the kernel.
+#   nan_not_first         the same +NaN at reduced position 5 instead of 0. On Wormhole and
+#                         Blackhole the order makes the position irrelevant; on Quasar the NaN
+#                         is dropped once it is not the fold's first operand (see
+#                         UnarySFPUGolden._quasar_reduce_extremum), which position 0 cannot show.
 #   all_inf               every lane +inf: the degenerate fold, where the pool identity is the
 #                         only other operand involved.
 #   signed_zero           every lane -0.0. Read this one narrowly: it asserts that the fold
@@ -1034,6 +1038,7 @@ _REDUCE_SPECIAL_CLASSES = {
     "neg_inf": [-_INF],
     "both_inf": [_INF, -_INF],
     "nan": [_NAN],
+    "nan_not_first": [1.0] * 5 + [_NAN],  # positions 0-4 keep the 1.0 fill
     "all_inf": None,  # whole tile, handled below
     "signed_zero": None,  # whole tile, handled below
 }

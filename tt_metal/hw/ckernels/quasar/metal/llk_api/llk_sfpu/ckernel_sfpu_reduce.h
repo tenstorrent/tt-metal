@@ -101,8 +101,11 @@ constexpr bool is_supported_reduce_format(DataFormat format) {
  * @tparam SRC: LREG holding the incoming value; clobbered
  * @note MAX/MIN end in an SFPNOP: SFPSWAP takes 2 cycles and the next instruction must not read
  *       its result (SFPSWAP -> SFPSTORE auto-stall bug).
- * @note Floating-point MAX/MIN follows SFPSWAP's total order, so +NaN can win MAX and -NaN can
- *       win MIN. This differs from the NaN propagation of IEEE-style max/min helpers.
+ * @note Floating-point MAX/MIN uses SFPSWAP's fp32 compare, which never swaps when either operand
+ *       is NaN (see ckernel_sfpu_topk.h), so DST keeps its value: a NaN already in DST wins, and a
+ *       NaN arriving in SRC is dropped. A reduce therefore returns NaN only when the NaN is the
+ *       fold's first operand (row 0 for REDUCE_COL, column 0 for REDUCE_ROW). This is neither
+ *       IEEE propagation nor the Wormhole/Blackhole total order.
  */
 template <PoolType POOL_TYPE, bool IS_INT, std::uint32_t DST, std::uint32_t SRC>
 inline void reduce_combine() {

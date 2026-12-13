@@ -3897,6 +3897,10 @@ class UnarySFPUGolden:
         the cast, then substitute a signed infinity wherever the packer cannot write a NaN
         through this pipeline. Only the float axis is modelled; integer reduce operands never
         reach here.
+
+        The Quasar packer has no NaN-to-infinity substitution: a NaN reaches L1 as a quiet NaN
+        of its sign in every format, so the last step is Wormhole/Blackhole only. Taken from the
+        Quasar simulator (#69552); silicon confirmation is pending.
         """
         if input_format.is_integer() or output_format.is_integer():
             return reduced
@@ -3916,7 +3920,10 @@ class UnarySFPUGolden:
         result = cast_to_dest_dtype(
             reduced.to(torch.float32), format_dict[dst_format]
         ).float()
-        if not nan_survives_to_l1(input_format, output_format, dest_acc):
+        if (
+            get_chip_architecture() != ChipArchitecture.QUASAR
+            and not nan_survives_to_l1(input_format, output_format, dest_acc)
+        ):
             result = convert_nan_to_inf(result)
         return result.reshape(reduced.shape)
 
@@ -3929,6 +3936,8 @@ class UnarySFPUGolden:
         max/min would propagate the NaN instead. A fold rather than one vectorised compare,
         since that order is not expressible as torch.max. Integer formats keep torch: they
         arrive with an integer dtype, and there is no NaN on that axis.
+
+        Quasar's compare is not that order; see _quasar_reduce_extremum.
         """
         if not torch.is_floating_point(x):
             return (
@@ -3936,6 +3945,9 @@ class UnarySFPUGolden:
                 if want_max
                 else torch.min(x, dim=dim).values
             )
+
+        if get_chip_architecture() == ChipArchitecture.QUASAR:
+            return UnarySFPUGolden._quasar_reduce_extremum(x, dim, want_max)
 
         moved = x.movedim(dim, 0)
         result = moved[0]
@@ -3946,6 +3958,79 @@ class UnarySFPUGolden:
                 else sfpu_min_elementwise(result, moved[i])
             )
         return result
+
+    @staticmethod
+    def _quasar_reduce_extremum(x, dim: int, want_max: bool):
+        """The Quasar MAX/MIN reduce, folded in calculate_reduce's own order.
+
+        Quasar's fp32 SFPSWAP compare never swaps when either operand is NaN, and treats
+        -0 == +0 (ckernel_sfpu_topk.h), so every reduce_combine keeps its DST operand on a NaN or
+        a tie: a NaN already in DST sticks, and a NaN arriving as SRC is dropped. Whether a NaN
+        reaches the output therefore depends on where it sits in the fold, so the fold is
+        modelled step for step. Taken from the Quasar simulator and that topk comment; silicon
+        confirmation is pending (#69552). `a . b` below keeps a unless b is ordered and wins.
+
+        Column (reduce_col_tile, one 32-row tile): row 4 * k + q of a half tile is row group k,
+        LREG row q. Each half folds g0 . (g1 . (g2 . g3)), the top half then takes the bottom one,
+        and after SFPTRANSP the four quarters fold Q0 . (Q1 . (Q2 . Q3)). Row 0 is the only
+        position a NaN survives from.
+
+        Row (reduce_row_block): per tile, lane j folds (c[2j] . c[2j+1]) . (c[16+2j] . c[17+2j]);
+        the tiles fold left to right into an accumulator seeded from the first; then the 8 lanes
+        fold with rotated copies at distances 4, 2 and 1 (column X feeds X+1), and column 0 is
+        lane 0. Column 0 is the only position a NaN survives from.
+
+        A reduced axis shorter than a tile -- the sub-tile column sweep hands over only its real
+        rows -- is padded with the infinity that never wins, standing in for the stimulus pad.
+        """
+
+        def fold(dst, src):
+            wins = (dst < src) if want_max else (src < dst)
+            return torch.where(wins, src, dst)
+
+        def chain(a, b, c, d):
+            return fold(a, fold(b, fold(c, d)))
+
+        moved = x.movedim(dim, 0)
+        short = -moved.shape[0] % TILE_DIM
+        if short:
+            pad = torch.full(
+                (short, *moved.shape[1:]),
+                -math.inf if want_max else math.inf,
+                dtype=moved.dtype,
+            )
+            moved = torch.cat([moved, pad])
+
+        if dim == 0:
+            if moved.shape[0] != TILE_DIM:
+                raise ValueError(
+                    f"a Quasar column reduce folds one 32-row tile, got {moved.shape[0]} rows"
+                )
+            half = TILE_DIM // 2
+            quarters = [
+                fold(
+                    chain(*(moved[4 * k + q] for k in range(4))),
+                    chain(*(moved[half + 4 * k + q] for k in range(4))),
+                )
+                for q in range(4)
+            ]
+            return chain(*quarters)
+
+        acc = None
+        for start in range(0, moved.shape[0], TILE_DIM):
+            c = moved[start : start + TILE_DIM]
+            lanes = torch.stack(
+                [
+                    fold(
+                        fold(c[2 * j], c[2 * j + 1]), fold(c[16 + 2 * j], c[17 + 2 * j])
+                    )
+                    for j in range(8)
+                ]
+            )
+            acc = lanes if acc is None else fold(acc, lanes)
+        for distance in (4, 2, 1):
+            acc = fold(acc, torch.roll(acc, shifts=distance, dims=0))
+        return acc[0]
 
     def _reduce_columns(self, x, reduce_pool: ReducePool):
         """Reduce columns across tiles, computing sum, average, or max."""
