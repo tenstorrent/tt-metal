@@ -140,7 +140,7 @@ Next steps (next run), in this order:
 
 ## Task #1763, run 6975 (07:05 PST 12-13): parts B and C
 
-Rule lines, written 07:20 PST 12-13 before any clip of parts B or C was opened (task #1756's lines V, W, P-*, S, Q hold):
+Rule lines, written 07:14 PST 12-13 before any clip of parts B or C was opened (task #1756's lines V, W, P-*, S, Q hold):
 - B-swap: the seconds of a swap are `whole_s` of the driver's `swap` row (wall clock around the tree test's switch
   steps, device sync included), given with its stages, the leaf load's hit or miss, host load and free memory.
   Beside it, the cost the queue sees: the first clip after the swap (no trace) and the second (trace capture), each
@@ -162,7 +162,7 @@ by `cache.load_model` from disk or page cache and placed plainly. Serving's `h3_
 sets in host RAM, places through its fabric layout and frees the old DiT's state buffers itself, so its swap may
 be faster than this row; the row is the tree path's.
 
-Part C, two-pass cell (read 07:18 PST, code only): the tree at 3dba04a274bc runs no low-res first stage on a request
+Part C, two-pass cell (read 07:13 PST, code only): the tree at 3dba04a274bc runs no low-res first stage on a request
 with reference audio rows: `_first_pass` (pipeline_minimax_h3.py line 4506) returns "its reference rows have no
 low-res form" when `layout.num_condition_audio_rows` is not zero, and the request runs one pass at full size. So
 `settings-2pass` is unrunnable for a voice reference job on this tree; serving's two_pass_job leaves reference jobs
