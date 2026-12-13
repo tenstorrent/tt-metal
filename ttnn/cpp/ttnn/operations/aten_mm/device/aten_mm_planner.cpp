@@ -63,6 +63,15 @@ constexpr double K_STREAM_WRITER_BLOCK_TILE_NS = 400.0;  // the writer B ring's 
 constexpr double K_STREAM_WRITER_RX_FACTOR = 1.15;       // the writer's B intake next to its output stores
 constexpr double K_STREAM_WINDOW_MIN_NS = 3400.0;        // the writer B ring's shortest window cycle
 constexpr double K_STREAM_DRAM_BYTES_PER_NS = 450.0;
+// bfloat16 B (tile_b == tile_a) has its own calibration (bh p150b, 2026-12-13: 12 bfloat16 shapes x HiFi3 / HiFi2, the
+// model's top 4 blockings x both B-ring placements; its pick is within 7% of the measured best, 0.4% on average): both
+// rings on the reader share their injection over the ring slots' senders (a core injecting both does so in turn), the
+// writer's B intake is K_STREAM_BF16_WRITER_RX_FACTOR slower and its output stores cost less than block-float's, a
+// window costs K_STREAM_BF16_WINDOW_NS, and the last wave's output store follows its compute.
+constexpr double K_STREAM_BF16_WRITER_RX_FACTOR = 1.2;
+constexpr double K_STREAM_BF16_WRITER_BLOCK_TILE_NS = 200.0;
+constexpr double K_STREAM_BF16_WINDOW_NS = 500.0;
+constexpr double K_STREAM_STORE_BYTES_PER_NS = 340.0;  // every core storing its block at once
 // The 1D A ring's intake: every core receives its block-row's whole A panel, bm tiles a K step, at about this many ns
 // a bfloat16 tile (16-row blocks at 512 rows, us / A tiles a core: bfloat4_b K 5120 in_proj_qkv 299.5 / 2560, q 307.6
 // / 2560; bfloat16 Llama-3.2-3B o 184 / 1536, down 504 / 4096).
@@ -867,47 +876,80 @@ struct Solver {
         return plan;
     }
 
-    // The K-streamed map's time for blocking (bm, bn) with its grid (kp): per K tile of each of the core's blocks the
-    // slowest of its matmul, its block-row's A injection and its block-column's B injection (the K window cancels
-    // out), plus each block's downcast; or the DRAM traffic (A crosses s_n times, B s_m times), if slower.
-    double kstream_time_ns(i64 bm, i64 bn, const KStreamPlan& kp) const {
+    // The K-streamed map's time for blocking (bm, bn) with its grid (kp) and its B ring on the writer or the reader:
+    // per K tile of each of the core's blocks the slowest of its matmul, its intake and its rings' injection (the K
+    // window cancels out), plus each block's downcast; or the DRAM traffic (A crosses s_n times, B s_m times), if
+    // slower. Each ring's slots are injected by up to its depth cores of the block-row / block-column (sender_stride).
+    double kstream_time_ns(i64 bm, i64 bn, const KStreamPlan& kp, bool b_ring_on_writer) const {
+        const bool bf16_b = tile_b == tile_a && !in.fp32;
         const double tp = K_STREAM_TILE_PRODUCT_NS[static_cast<int>(fidelity_phases(in.math_fidelity)) - 1];
         auto rx = [](i64 tile_bytes) { return K_STREAM_RX_TILE_NS + (K_STREAM_RX_NS_PER_BYTE * tile_bytes); };
+        // A transposed B's window reads min(k_chunk_tiles, banks) DRAM banks when its K tiles are a multiple of the
+        // bank count (tile (n, k) is page n * K + k), and every block-column reads the same K range at once: a shorter
+        // window takes its B at that share of the banks (bfloat16 512 x 4096 x 14336: (2, 21) with 5-tile windows
+        // 696 us, (2, 14) with 8-tile windows 557).
+        double b_spread = 1.0;
+        if (bf16_b && in.transpose_b && in.num_dram_banks > 0 && g.kt() % in.num_dram_banks == 0 &&
+            kp.k_chunk_tiles < in.num_dram_banks) {
+            b_spread = static_cast<double>(in.num_dram_banks) / static_cast<double>(kp.k_chunk_tiles);
+        }
         const double compute = static_cast<double>(bm * bn) * tp;
         const double rx_a = static_cast<double>(bm) * rx(tile_a);
-        const double rx_b = static_cast<double>(bn) * rx(tile_b);
+        const double rx_b = static_cast<double>(bn) * rx(tile_b) * b_spread;
         const double a_inj = static_cast<double>(bm * tile_a) / K_STREAM_INJECT_BYTES_PER_NS;
-        const double b_inj = static_cast<double>(bn * tile_b) / K_STREAM_INJECT_BYTES_PER_NS;
+        const double b_inj = static_cast<double>(bn * tile_b) * b_spread / K_STREAM_INJECT_BYTES_PER_NS;
+        const double rows = static_cast<double>(ceil_div(ceil_div(g.mt(), bm), kp.m_subblocks));
+        const double cols = static_cast<double>(ceil_div(ceil_div(g.nt(), bn), kp.n_subblocks));
+        const double n_a = std::min(static_cast<double>(kp.a_depth), cols);
+        const double n_b = std::min(static_cast<double>(kp.b_depth), rows);
         double per_k = 0.0;
         double block_tile_ns = K_STREAM_BLOCK_TILE_NS;
         double window_min_ns = 0.0;
-        if (tile_b < tile_a) {
-            // The B ring on the writer (block-float B): the two rings take their windows on their own RISCs and NoCs,
-            // each ring's slots injected by up to its depth cores of the block-row / block-column (calibrated on
-            // bfloat4_b LoFi, 2048 x 5120 x 17408: (6, 8) 905 us, (3, 19) 1022).
-            const double rows = static_cast<double>(ceil_div(ceil_div(g.mt(), bm), kp.m_subblocks));
-            const double cols = static_cast<double>(ceil_div(ceil_div(g.nt(), bn), kp.n_subblocks));
-            const double n_a = std::min(static_cast<double>(kp.a_depth), cols);
-            const double n_b = std::min(static_cast<double>(kp.b_depth), rows);
-            per_k = std::max({compute, rx_a, K_STREAM_WRITER_RX_FACTOR * rx_b, a_inj / n_a, b_inj / n_b});
-            // The writer also stores the block's output between its B windows, and a window's two rings cycle in no
-            // less than K_STREAM_WINDOW_MIN_NS (bfloat4_b LoFi tournaments, 2048 rows: (6, 8) best on gate / up and
-            // down).
-            block_tile_ns = K_STREAM_WRITER_BLOCK_TILE_NS;
-            window_min_ns = K_STREAM_WINDOW_MIN_NS;
+        if (b_ring_on_writer) {
+            // The B ring on the writer (NoC1): the two rings take their windows on their own RISCs and NoCs; the
+            // writer's B intake is slower, and it also stores the block's output between its B windows. Block-float
+            // B: calibrated on bfloat4_b LoFi, 2048 x 5120 x 17408: (6, 8) 905 us, (3, 19) 1022; a window's two rings
+            // cycle in no less than K_STREAM_WINDOW_MIN_NS (bfloat4_b LoFi tournaments, 2048 rows: (6, 8) best on gate
+            // / up and down).
+            const double writer_rx = bf16_b ? K_STREAM_BF16_WRITER_RX_FACTOR : K_STREAM_WRITER_RX_FACTOR;
+            per_k = std::max({compute, rx_a, writer_rx * rx_b, a_inj / n_a, b_inj / n_b});
+            block_tile_ns = bf16_b ? K_STREAM_BF16_WRITER_BLOCK_TILE_NS : K_STREAM_WRITER_BLOCK_TILE_NS;
+            window_min_ns = bf16_b ? 0.0 : K_STREAM_WINDOW_MIN_NS;
+        } else if (bf16_b) {
+            // Both rings on the reader: one intake, and a core injecting both rings' slots does so in turn.
+            per_k = std::max({compute, rx_a + rx_b, (a_inj / n_a) + (b_inj / n_b)});
         } else {
             per_k = std::max({compute, rx_a + rx_b, a_inj, b_inj});
         }
         const double waves = static_cast<double>(kp.m_subblocks * kp.n_subblocks);
         const double windows = static_cast<double>(ceil_div(g.kt(), kp.k_chunk_tiles));
+        const double window_ns = bf16_b ? K_STREAM_BF16_WINDOW_NS : K_STREAM_WINDOW_NS;
         const double k_time = std::max(static_cast<double>(g.kt()) * per_k, windows * window_min_ns);
-        const double core =
-            waves * (k_time + (windows * K_STREAM_WINDOW_NS) + (static_cast<double>(bm * bn) * block_tile_ns));
+        const double core = waves * (k_time + (windows * window_ns) + (static_cast<double>(bm * bn) * block_tile_ns));
         const double dram = static_cast<double>(
                                 (kp.n_subblocks * g.mt() * g.kt() * tile_a) +
                                 (kp.m_subblocks * g.kt() * g.nt() * tile_b) + (g.mt() * g.nt() * tile_out)) /
                             K_STREAM_DRAM_BYTES_PER_NS;
-        return std::max(core, dram);
+        // The last wave's output store after its compute (bfloat16: 4096 x 4096 x 1024's 8 MB, ~25 us after the last
+        // tile product; more waves store the earlier ones meanwhile).
+        const double tail =
+            bf16_b ? static_cast<double>(g.mt() * g.nt() * tile_out) / waves / K_STREAM_STORE_BYTES_PER_NS : 0.0;
+        return std::max(core, dram) + tail;
+    }
+
+    // The K-streamed B ring's placement for blocking (bm, bn) with its grid (kp): the writer (NoC1) for block-float B
+    // (bfloat4_b decode-free prefill 2048 x 17408 x 5120: 1065 -> 749 us); for bfloat16 B whichever kstream_time_ns
+    // finds faster (us reader -> writer, HiFi3 / HiFi2: 2 x 257 x 4096 x 1024 74 -> 48 / 45, 1500 x 5120 x 1280
+    // 148 -> 143 / 147 -> 105, 512 x 8192 x 3072 277 -> 260 / 252, 4096 x 4096 x 1024 HiFi2 214 -> 173; it stays on
+    // the reader where one intake is faster: 512 x 14336 x 4096 550 -> 614 / 571, 512 x 4096 x 14336 559 -> 637).
+    bool kstream_b_ring_on_writer(i64 bm, i64 bn, const KStreamPlan& kp) const {
+        if (tile_b < tile_a) {
+            return true;
+        }
+        if (tile_b != tile_a || in.fp32) {
+            return false;
+        }
+        return kstream_time_ns(bm, bn, kp, true) < kstream_time_ns(bm, bn, kp, false);
     }
 
     // The 2D maps' fit for blocking (bm, bn): blocks per core (0: none), the A / B DRAM crossings.
@@ -931,7 +973,7 @@ struct Solver {
                 if (!kp.has_value()) {
                     continue;
                 }
-                const double t = kstream_time_ns(bm, bn, *kp);
+                const double t = kstream_time_ns(bm, bn, *kp, kstream_b_ring_on_writer(bm, bn, *kp));
                 if (!best.has_value() || t < best->first) {
                     best = {t, {bm, bn}};
                 }
@@ -992,7 +1034,8 @@ struct Solver {
         const double ring_ns =
             static_cast<double>(ceil_div(num_blocks, num_grid_cores) * g.kt()) *
             std::max(static_cast<double>(bm * bn) * tp, static_cast<double>(bm) * A_RING_1D_A_TILE_NS);
-        return kstream_time_ns(ks->first, ks->second, *kp) < ring_ns ? *ks : pick;
+        const bool b_ring_on_writer = kstream_b_ring_on_writer(ks->first, ks->second, *kp);
+        return kstream_time_ns(ks->first, ks->second, *kp, b_ring_on_writer) < ring_ns ? *ks : pick;
     }
 
     // choose_output_blocking with the arguments create_program_descriptor passes.
@@ -1193,6 +1236,7 @@ Plan Solver::solve() const {
     i64 a_stream_depth = 0;
     i64 b_stream_depth = 0;
     i64 kstream_k_chunk_tiles = 0;
+    bool kstream_b_writer = false;  // the K-streamed B ring on the writer (kstream_b_ring_on_writer)
     i64 n_subblocks = 1;
     i64 m_subblocks = 1;
     if (mcast_2d_served && !mcast_2d_resident_fits(bm, bn)) {
@@ -1204,6 +1248,7 @@ Plan Solver::solve() const {
             const auto kplan = mcast_2d_kstream(bm, bn);
             TT_FATAL(kplan.has_value(), "aten_mm: the 2D map serves the blocking but no plan places it");
             kstream_k_chunk_tiles = kplan->k_chunk_tiles;
+            kstream_b_writer = kstream_b_ring_on_writer(bm, bn, *kplan);
             a_stream_depth = kplan->a_depth;
             b_stream_depth = kplan->b_depth;
             n_subblocks = kplan->n_subblocks;
@@ -1270,10 +1315,8 @@ Plan Solver::solve() const {
         // multicasts ~14.5 GB/s, K_STREAM_INJECT_BYTES_PER_NS): the bfloat4_b prefill's A ring is no longer its bound;
         // bfloat16 rings run as fast as with round 2's single injector (their multicasts bound them).
         const bool kstream_rings = b_stream_depth != 0;
-        // The K-streamed B ring on the writer (NoC1) for block-float B (bfloat4_b decode-free prefill 2048 x 17408 x
-        // 5120: 1065 -> 749 us); bfloat16 B's larger pages read slower on NoC1 (512-row prefill 274 -> 311 us), so it
-        // stays on the reader.
-        const bool b_ring_on_writer = kstream_rings && tile_b < tile_a;
+        // The K-streamed B ring on the writer (NoC1) or the reader: kstream_b_ring_on_writer.
+        const bool b_ring_on_writer = kstream_rings && kstream_b_writer;
         McastPlan a_channels{
             .count = static_cast<uint32_t>(a_stream_depth != 0 ? a_stream_depth : num_a_slices),
             .noc1 = a_stream_depth == 0,
@@ -1408,7 +1451,7 @@ Plan Solver::solve() const {
     p.b_stream_depth = u32(b_stream_depth);
     p.n_subblocks = u32(n_subblocks);
     p.m_subblocks = u32(m_subblocks);
-    p.kstream_b_on_writer = on_2d && b_stream_depth != 0 && tile_b < tile_a;
+    p.kstream_b_on_writer = on_2d && b_stream_depth != 0 && kstream_b_writer;
     p.core_cols = u32(core_cols);
     p.core_rows = u32(core_rows);
     p.k_chunk_tiles = u32(k_chunk_tiles);
