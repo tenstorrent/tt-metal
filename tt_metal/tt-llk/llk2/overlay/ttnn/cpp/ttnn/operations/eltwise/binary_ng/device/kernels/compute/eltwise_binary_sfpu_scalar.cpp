@@ -59,7 +59,7 @@ namespace {
 using namespace llk;
 
 constexpr std::uint32_t tiles_per_cycle = get_compile_time_arg_val(0);  // compile-time arg 0 of the 1.0 kernel
-static_assert(tiles_per_cycle >= 1, "tiles per cycle is at least 1");
+static_assert(tiles_per_cycle == 1 || tiles_per_cycle == 2, "binary_ng's SFPU kernels run 1 or 2 tiles per cycle");
 
 constexpr auto cb_lhs = tt::CBIndex::c_0;
 constexpr auto cb_rhs = tt::CBIndex::c_1;
@@ -117,15 +117,10 @@ void kernel_main() {
     for (std::uint32_t chunk = 0; chunk < full_chunks; ++chunk) {
         block<tiles_per_cycle>(lhs, out, scalar);
     }
-    if constexpr (tiles_per_cycle > 1) {
-        // The remainder: fewer than tiles_per_cycle tiles; one block of that many.
-        const std::uint32_t remainder = num_tiles % tiles_per_cycle;
-        if constexpr (tiles_per_cycle == 2) {
-            if (remainder == 1) {
-                block<1>(lhs, out, scalar);
-            }
-        } else {
-            static_assert(tiles_per_cycle == 2, "binary_ng's SFPU kernels run 1 or 2 tiles per cycle");
+    if constexpr (tiles_per_cycle == 2) {
+        // The remainder: one tile, one block of it.
+        if (num_tiles % tiles_per_cycle == 1) {
+            block<1>(lhs, out, scalar);
         }
     }
 
