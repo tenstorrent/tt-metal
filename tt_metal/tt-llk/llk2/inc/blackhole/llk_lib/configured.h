@@ -29,7 +29,22 @@ static_assert(LLK2_KEEP_CONFIGURED == 0 || LLK2_KEEP_CONFIGURED == 1, "LLK2_KEEP
 namespace llk::llk_lib::configured
 {
 
-inline constexpr bool enabled = LLK2_KEEP_CONFIGURED != 0;
+// LLK2_KEEP_CONFIGURED_THREADS (measurement aid): which threads keep their state, bit 0 unpack, 1 math, 2 pack;
+// default all. A thread left out configures at every call, as with LLK2_KEEP_CONFIGURED 0.
+#ifndef LLK2_KEEP_CONFIGURED_THREADS
+#define LLK2_KEEP_CONFIGURED_THREADS 7
+#endif
+#if defined(UCK_CHLKC_UNPACK)
+inline constexpr unsigned this_thread_bit = 1;
+#elif defined(UCK_CHLKC_MATH)
+inline constexpr unsigned this_thread_bit = 2;
+#elif defined(UCK_CHLKC_PACK)
+inline constexpr unsigned this_thread_bit = 4;
+#else
+inline constexpr unsigned this_thread_bit = 0;
+#endif
+
+inline constexpr bool enabled = LLK2_KEEP_CONFIGURED != 0 && (LLK2_KEEP_CONFIGURED_THREADS & this_thread_bit) != 0;
 
 // The configuration this thread holds: a tag's address, or null (unknown).
 inline const void* held = nullptr;
