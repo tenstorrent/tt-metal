@@ -1117,12 +1117,12 @@ inline __attribute__((always_inline)) void pack_execute_untilize(std::uint32_t d
     // Pass 0: face row 0 of every tile (rows 0..15). Y, Z and W, and W's CR value; then the address, which the
     // pass's first PACR samples (the STALLWAIT keeps it from starting before the address lands).
     hal::counters::set<AddrCounter {.channel0 = {.y = 0, .z = 0, .w = pack_untilize_w_start}}.for_clients<Client::Packers>()>();
-    cfg::write<cfg::Access::TensixCfgUnit, cfg::Thcon[cfg::Reg1].L1_Dest_addr, cfg::Sec::S0>(pack_l1_dest_addr(first_tile + pass_words) /* NEGATIVE CONTROL: passes swapped */);
+    cfg::write<cfg::Access::TensixCfgUnit, cfg::Thcon[cfg::Reg1].L1_Dest_addr, cfg::Sec::S0>(pack_l1_dest_addr(first_tile));
     hal::sync::wait::stall<StallTarget::Pack, StallCondition::ConfigUnitIdle>();
     hal::mop::Runner<hal::mop::MopTemplate::Template1>::run();
     // Pass 1: face row 1 (rows 16..31), 16 output rows further on. The pass's Last makes this PACR take the new address.
     hal::counters::set<AddrCounter {.channel0 = {.y = 0, .z = 1, .w = pack_untilize_w_start}}.for_clients<Client::Packers>()>();
-    cfg::write<cfg::Access::TensixCfgUnit, cfg::Thcon[cfg::Reg1].L1_Dest_addr, cfg::Sec::S0>(pack_l1_dest_addr(first_tile) /* NEGATIVE CONTROL */);
+    cfg::write<cfg::Access::TensixCfgUnit, cfg::Thcon[cfg::Reg1].L1_Dest_addr, cfg::Sec::S0>(pack_l1_dest_addr(first_tile + pass_words));
     hal::sync::wait::stall<StallTarget::Pack, StallCondition::ConfigUnitIdle>();
     hal::mop::Runner<hal::mop::MopTemplate::Template1>::run();
     // The counters back where configure leaves them ("The address counters on a hit").
