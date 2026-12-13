@@ -1,0 +1,3 @@
+ac26f991553a5e322ea00ef4d106c0dce8539f776889059497a9c49b8ebbd59c  models/tt_dit/pipelines/minimax_h3/pipeline_minimax_h3.py
+907eef3c041e4950e8267584e03988519d5f7097866d91edc6fdd06ee29efb92  models/tt_dit/tests/models/minimax_h3/test_flash_minimax_h3.py
+50fb67016b605bf385ca559526d4e1ecec66230c8ff61d6455656cfdf2d1edc4  tt_metal/impl/dispatch/kernels/cq_dispatch_subordinate.cpp

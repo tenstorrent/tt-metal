@@ -531,3 +531,35 @@ clip (anc) is checked against its blx04 twin by bytes: frames 0a5d9e4e2b1c64c709
 No pair by 21:45 PST: say so, keep the chains, hand off waiting again.
 - 19:22 PST: the daemon refused `onpass1717.sh` as `on_pass_cmd` (it writes no hand-off to $TTP_RESULT). The hand-off of
   run 6772 has none: the light wake runs `bash /home/smarton/fasth3/data/t1717/job/onpass1717.sh` as its one step.
+
+## Run 6779, 20:10-20:35 PST 12-12: landed, tip job waits on blx04, the steps after it are a script
+
+- **Landed 20:10 PST**: a03c58046a9251c7cee886445dae86053f7c009f on ltx-rt (347da6f53d63 rebased onto b59f548ea540,
+  same patch; checks 832 passed, 3 skipped; review task 1727 pass). Pair verdict PASS on blx04 job 658
+  (`c4-verdict.txt`; rows and the landing in `/home/smarton/fasth3/data/t1717/ROWS-1717.md`): first audio-ref request
+  17.69 -> 12.44 s, warm 12.49-12.54 s, first plain clip 36.34 -> 12.51 s, call 37.4 s, 5 of 5 clips equal by bytes.
+- **Tip job (19:25 PST update)**: tree `tree-a03c58046a92`, build `/home/smarton/fasth3/data/builds/7521c0d87053`
+  (fasth3-build key of the tip; no cached kernel names it yet, so the first job compiles cold and may exit 7).
+  Files (copies here in tt-project/t1717/): `runtip1717.sh` (input checks, then run1717t.sh with
+  T1717_WARM=77824:anc,79872:a5 and clips anc-s42,a5-s42), `tipverdict1717.py` (bytes against job 658's after arm,
+  device close, dispatch kernel dephash; writes `/home/smarton/fasth3/data/tipjobs/a03c58046a9251c7cee886445dae86053f7c009f.md`
+  and `tip-verdict.txt`), `chaintip1717.sh` (up to 3 jobs through chain_job, state `chain-tip.state`, exit code in
+  `chain-tip.done`). Launched 20:19 PST: `ttp detach chaintip1717`, rc and log in `tt-project/state/runs/6779/`.
+  Until 20:22 PST blx04 refused for sulphur's redeploy window, since 20:23 PST because another FastH3 job runs or
+  waits there (one at a time); the chain retries every 60 s, 150 times.
+- **After the tip job**: `python3 /home/smarton/fasth3/data/t1717/job/onpass-tip.py` (the hand-off's `on_pass_cmd`).
+  PASS only (chain exit 0 and `VERDICT_TIP PASS a03c58046a92` in the verdict and the tipjobs file): it moves line 1 of
+  `/home/smarton/fasth3/private/serve/LTX-RT-SERVE.txt` from 2e1ce1686eb7 to a03c58046a92 (backup `.bak-1212d`),
+  sends `sulphur-note.tmpl` to sulphur (answers its note 73d1287004e9185b; markers in
+  `/home/smarton/fasth3/data/t1717/onpass/`), files progress on o671 and writes the done hand-off with the chat
+  message to $TTP_RESULT. Anything else: it prints the rows and exits 1; the serve line stays.
+  Dry run: `ONPASS_DRY=1 ONPASS_DONE=... ONPASS_VERDICT=... ONPASS_TIPMD=... ONPASS_OUT=<arm folder> ONPASS_TREE=<sha12>`.
+- o671: progress filed 20:22 PST. The receipt is not this task's alone (cuts 1 and 4 open: tasks 1709, 1722, 1725).
+- No row of `fasth3-rows-owners.json` is this task's: no fasth3-gap-row.
+- f201 ledger entry 9754 (folder /home/smarton/fasth3-f201/t1717): see the line below this section.
+
+Exact next step if this task wakes with the script's "not passed" output: read `tip-verdict.txt` and the tip job's
+`out/last/tip/run.log` (last 20 lines and first error line). Bytes or device close failed: no serve move, no commit
+named to sulphur, hand the rows back. Chain exit 6 with no verdict (3 jobs out of time): send one more job with the
+kernels now cached (`ttp detach chaintip1717b -- bash job/chaintip1717.sh` after removing `chain-tip.done` and
+`chain-tip.state`), same wait.
