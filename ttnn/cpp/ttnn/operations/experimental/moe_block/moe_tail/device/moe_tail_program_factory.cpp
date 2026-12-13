@@ -258,7 +258,7 @@ uint32_t block_stride(const Tensor& tensor, uint32_t row_blocks, const char* wha
 struct DataMovementPair {
     size_t reader, writer;
     CoreRangeSet cores;
-    bool keep_writer_column = false;
+    bool keep_worker_start = false;
 };
 
 // The chips' programs as one program for the mesh (common/args_table.hpp): each data-movement kernel's per-core args
@@ -294,17 +294,18 @@ std::pair<ChipWorkload, ProgramAddresses> one_program(
         return args_block_bytes(as_uint32(words), as_uint32(fixups));
     };
     std::vector<ArgsTableKernel> kernels;
-    for (const auto& [reader, writer, cores, keep_writer_column] : pairs) {
+    for (const auto& [reader, writer, cores, keep_worker_start] : pairs) {
         ArgsTableKernel reader_kernel{.kernel = reader, .block_cb = cb_id};
         ArgsTableKernel writer_kernel{.kernel = writer, .block_cb = cb_id};
         fixups_from_buffer_bindings(chips, reader_kernel, sources);
         fixups_from_buffer_bindings(chips, writer_kernel, sources);
-        // Resident workers start the shared-expert read while fetching the table. The
-        // column at writer arg 2 is identical across chips and moves to runtime arg 0.
-        if (keep_writer_column) {
+        // Keep the first-read arguments in L1. The reader needs the column, shape
+        // and delay. The writer needs just the column and delay before its table arrives.
+        if (keep_worker_start) {
             for (size_t c = 0; c < chips.size(); ++c) {
                 for (const auto& [core, args] : chips[c].second.kernels[writer].runtime_args) {
-                    writer_kernel.kept[c][{core.x, core.y}] = {2, 1};
+                    reader_kernel.kept[c][{core.x, core.y}] = {2, 4};
+                    writer_kernel.kept[c][{core.x, core.y}] = {static_cast<uint32_t>(args.size()) - 2, 2};
                 }
             }
         }
@@ -1487,6 +1488,25 @@ tt::tt_metal::WorkloadDescriptor moe_tail_factory_detail::all_to_all_workload(
             if (skip_padding) {
                 padding_args(reader_args, mesh_row, position);
             }
+            // The first destinations on the two directions start together. Stagger the
+            // other DRAM bursts to keep those first packets moving. These measured cycle
+            // offsets only affect contention. Readiness still uses the worker counters.
+            uint32_t start_delay = 0;
+            if (resident) {
+                if (worker_columns == 6) {
+                    constexpr uint32_t spacing_cycles = 2100;
+                    const uint32_t destination = first_column / geometry.block_tiles;
+                    const uint32_t far = (position + 2) % 4;
+                    if (destination == position) {
+                        start_delay = 2 * spacing_cycles;
+                    } else if (
+                        destination != far &&
+                        schedule.direction(position, destination) == schedule.direction(position, far)) {
+                        start_delay = spacing_cycles;
+                    }
+                }
+                reader_args.push_back(start_delay);
+            }
             worker_reader.emplace_runtime_args(core, reader_args);
             worker_compute.runtime_args.emplace_back(core, std::vector<uint32_t>{geometry.owned_row_tiles});
             KernelDescriptor::RTArgList writer_args;
@@ -1501,6 +1521,11 @@ tt::tt_metal::WorkloadDescriptor moe_tail_factory_detail::all_to_all_workload(
             }
             writer_args.push_back(static_cast<uint32_t>(carrying_port_xys.size()));
             writer_args.append(carrying_port_xys);
+            if (resident) {
+                // Keep these together without shifting the table's normal argument offsets.
+                writer_args.push_back(first_column);
+                writer_args.push_back(start_delay);
+            }
             worker_writer.emplace_runtime_args(core, writer_args);
         }
 

@@ -42,11 +42,15 @@ void kernel_main() {
     constexpr bool early_shared = resident && moe_block_args::kEnabled;
     if constexpr (early_shared) {
         // Source 1 in sources_of is the shared expert, refreshed on a cache hit. Only
-        // the first column is needed before the argument table arrives. The normal
+        // the starting column and delay are needed before the table arrives. The normal
         // read barrier below still precedes publication of the first row.
         moe_block_args::load_with_work<3>([&]() {
             noc_async_read_set_trid(1);
             const uint32_t address = get_common_arg_val<uint32_t>(moe_block_args::kCommonIndex + 6 + 1);
+            const uint32_t start_delay = get_arg_val<uint32_t>(1);
+            if (start_delay != 0) {
+                riscv_wait(start_delay);
+            }
             read_shared(address, get_arg_val<uint32_t>(0));
         });
     } else {
