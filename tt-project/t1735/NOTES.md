@@ -247,3 +247,23 @@ Next step, exactly:
 - after1735.sh now also brings back eros-w2 and lx-w measures.
 - Overhead (vs same fl2v job): LightX2V repeated +0.4-0.5 s, new +2.9-3.3 s as served (encoder reloaded each new voice), +0.76 s with keep_audio_encoder kept (lx-w job 727); ErosMax new +1.0-1.2 s, repeated +0.4-0.5 s.
 - Next: verdict note, ROWS note, obligation progress/receipt o691, result.json with message and cells; score later served clips if paths arrive.
+
+## 01:40 PST 12-13 (run 6881): housekeeping wake, checks of the verdict
+
+- Wake reason: the coordinator's 01:25 PST update (after1735.sh modified in the root). It was already committed in
+  f6fd4a8f75a6 at 01:06:55 PST; `git status` of tt-project/t1735 is clean. The two uncommitted t1736 files in the root
+  belong to task 1736.
+- No process, chain or detached job of this task runs (chain state files last written 00:57 PST; process list empty).
+- Change ledger: #9868 (yyz2-d35u02: lane folder t1735, 404 MB, and bin/job1735d.sh), #9869 (yyz2-c31u02:
+  /mnt/raid/smarton/fasth3-t1735, 4.2 G), #9862 (yyz2-d30u08: the card's public file, 40 GB, fetched, unused). All end
+  2026-12-27; each entry has its undo command.
+- Verdict numbers re-read against out/{lx-ref,eros-ref,lx-w,eros-w2}/judge.md: similarity rows and counts agree.
+  Two wordings of run 6873's message made exact in run 6881's hand-off:
+  1. LightX2V new voice, audio encoder reloaded (job 712): +3.28 to +3.32 s against the first+last twin, +2.89 to
+     +3.15 s against the reference route without sound (6873 said "+3.0 s").
+  2. ErosMax's new-voice +1.02 to +1.22 s (eros-ref) was measured with the audio encoder kept
+     (`audio_encoder_evictable` False), not with the reload. No ErosMax row with the reload exists in this task; on
+     LightX2V the reload is about 2.1-2.5 s (job 712 against job 727; task 1707: 2.1-2.2 s).
+  `keep_audio_encoder` is on ltx-rt since b59f548ea540, default False: serving pays the reload unless it loads with it.
+- o705: progress recorded for point 3 (woman scene for both recipes, the line for users). Points 1 and 2 are tasks
+  1745 and 1736.
