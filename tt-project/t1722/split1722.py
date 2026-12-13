@@ -51,7 +51,12 @@ clock = time.perf_counter
 
 def _row(rec):
     load1 = Path("/proc/loadavg").read_text().split()[0]
-    rec = {"box": "blx04", "sha": os.environ.get("T1722_SHA", "?"), "load1": float(load1), **rec}
+    rec = {
+        "box": os.environ.get("T1722_BOX", "blx04"),
+        "sha": os.environ.get("T1722_SHA", "?"),
+        "load1": float(load1),
+        **rec,
+    }
     with open(OUT / "results.jsonl", "a") as f:
         f.write(json.dumps(rec) + "\n")
     print("T1722_ROW", json.dumps(rec), flush=True)
