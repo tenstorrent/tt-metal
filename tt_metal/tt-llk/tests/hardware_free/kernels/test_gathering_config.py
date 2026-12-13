@@ -770,8 +770,9 @@ def test_kernel_replay_records_are_gathering_bracketed(
 
 @blackhole_only
 def test_mac_replay_records_are_gathering_bracketed():
-    """mac_init's record (no harness test drives the kernel; a build-only driver instantiates
-    the bf16 and fp32 inits) must sit inside disable_gathering()/enable_gathering()."""
+    """mac_init's record (sfpu_ternary_test.cpp runs mac without gathering, so a build-only
+    driver instantiates the bf16 and fp32 inits) must sit inside disable_gathering()/enable_gathering().
+    """
     from helpers.llk_params import DestAccumulation
 
     formats = input_output_formats([DataFormat.Float16_b], same=True)[0]
