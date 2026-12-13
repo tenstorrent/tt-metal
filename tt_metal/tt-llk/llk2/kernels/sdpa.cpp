@@ -540,7 +540,7 @@ void kernel_main()
     const sdpa3::State halves[2] = {{&sum_A, &max_A, &out_im_A}, {&sum_B, &max_B, &out_im_B}};
     auto chunk_at                = [&](const std::uint32_t jj)
     {
-        const std::uint32_t j = jj % k_num_chunks; // LLK2_SDPA_XQ: jj counts on across the Q chunks
+        const std::uint32_t j = jj % k_num_chunks; // jj counts on across the Q chunks (one pipeline)
         const bool last       = j + 1 == k_num_chunks;
         sdpa3::Chunk c {};
         c.active    = last ? last_active : Sk;
@@ -553,8 +553,9 @@ void kernel_main()
         c.wr        = halves[(jj + 1) % 2];
         return c;
     };
-#if defined(LLK2_SDPA_XQ)
-    // One pipeline across the core's Q chunks: the last pass of a Q chunk computes the next one's first scores.
+#if !defined(LLK2_SDPA_NO_XQ)
+    // One pipeline across the core's Q chunks: the last pass of a Q chunk computes the next one's first scores
+    // (LLK2_SDPA_NO_XQ, experiment: one call per Q chunk).
     sdpa3::q_chunk(bufs, k_num_chunks, chunk_at, scaler, col_identity, q_count, true);
 #else
     for (std::uint32_t q = 0; q < q_count; ++q)

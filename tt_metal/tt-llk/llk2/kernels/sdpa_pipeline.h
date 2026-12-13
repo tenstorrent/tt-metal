@@ -22,11 +22,15 @@
 //     S = Q K^T          -> cb_s (two groups: S(cur) at the front, S(next) behind it), the partial-key mask tile
 //                         added onto the last live key tile when the chunk ends inside a tile
 //   K popped once the last S of its chunk is issued
+//   U(cur) row 0 = P V + alpha U_prev    one Dest tensor, one pack (B4); its P row was packed early in the pass
 //   m(next) = rowmax(S(next) [, m_prev])   -> cb_m (read by P(next) and alpha(next)) and the carried m
-//   alpha(next) = exp(scale (m_prev - m))  -> cb_alpha (two groups), its exp on pack beside U(cur)'s matmul
+//   alpha(next) = exp(scale (m_prev - m))  -> cb_alpha (two groups), its exp on pack
 //   L(cur) += alpha(cur) L_prev            (the packer adds it onto the P sums in L1)
-//   U(cur) = P V + alpha U_prev            one Dest tensor, one pack (B4)
-//   V popped after the chunk's last U; on the Q chunk's last K chunk, out = U / rowsum(L) for the group.
+//   U(cur) row 1, as row 0
+//   V popped after the chunk's last U. On the Q chunk's last K chunk: 1 / rowsum(L) of the group right after its U,
+//   out = U x (1 / rowsum) one pass later (after that pass's P || S blocks).
+// q_chunk may run several Q chunks as one pipeline (the plain SDPA kernel does): the last pass of a Q chunk computes
+// the next Q chunk's first S.
 // Carried state (m, L, U) moves through per-chunk read / write buffers (Chunk::rd, Chunk::wr), a group at a time in
 // group order, so the A/B halves, the ring's staging buffers or both mix freely.
 // Rounding differs from 1.0 (no split drain, no L1 SALAD for U; L sums per block): held to the op-level bound (B1).
@@ -69,21 +73,22 @@ inline constexpr bool l_on_fpu = true;
 #else
 inline constexpr bool l_on_fpu = false;
 #endif
-// Normalization a group at a time, its multiply one pass late: 1 / rowsum of the group's two rows in one go right after
-// its U (the reciprocal on pack beside nothing that waits for it), and out = U x (1 / rowsum) in the next pass, after its
-// P || S blocks, when both are long in L1 (the factory's llk2_cb_inv, two tiles). Otherwise row by row, at once.
 // U a Q row at a time, P pushed a row at a time: U(cur)'s first row right after the P || S blocks (its P row long
 // packed, so the FPU has work while the pack thread finishes the last blocks), then m(next) and alpha(next) (S(next)
 // packed by then), L(cur), U(cur)'s other rows. Each row's U = P V + alpha U_prev is still one Dest tensor, one pack.
-#if defined(LLK2_SDPA_U_SPLIT)
-inline constexpr bool u_split = true;
-#else
+// The default; LLK2_SDPA_NO_U_SPLIT (experiment) forms U of the whole group after m(next) and alpha(next).
+#if defined(LLK2_SDPA_NO_U_SPLIT) || defined(LLK2_SDPA_L_MATMUL)
 inline constexpr bool u_split = false;
-#endif
-#if defined(LLK2_SDPA_NORM_GROUP)
-inline constexpr bool norm_group = true;
 #else
+inline constexpr bool u_split = true;
+#endif
+// Normalization a group at a time, its multiply one pass late: 1 / rowsum of the group's two rows in one go right after
+// its U, and out = U x (1 / rowsum) in the next pass, after its P || S blocks, when both are long in L1 (the factory's
+// llk2_cb_inv, two tiles). The default; LLK2_SDPA_NO_NORM_GROUP (experiment): row by row, at once.
+#if defined(LLK2_SDPA_NO_NORM_GROUP)
 inline constexpr bool norm_group = false;
+#else
+inline constexpr bool norm_group = true;
 #endif
 static_assert(Sq % GR == 0 && Sq >= 2 * GR, "the SDPA pipeline: whole groups, two of them in cb_s and cb_alpha");
 inline constexpr std::uint32_t G = Sq / GR;
