@@ -15,6 +15,10 @@
 // Ported pairs (1.0 needs a 32-bit Dest for these): Float32 -> Float16_b, Float16_b -> Float32, Float16_b -> UInt8.
 // Not ported: OUT_SELF_LOOP (sharded output without a writer; not traced), which the factory keeps on 1.0.
 
+// Configured state between calls (spec draft A1): an op skips its configure when its thread still holds the
+// configuration of the op's plan (llk2 compute_api/configured.h).
+#define LLK2_KEEP_CONFIGURED 1
+
 #include <cstdint>
 
 #include "api/dataflow/dataflow_buffer.h"
