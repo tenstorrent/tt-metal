@@ -118,7 +118,12 @@ struct Plan {
     // 2D map
     Orientation mcast_2d = Orientation::None;
     uint32_t a_stream_slice_rows = 0, a_stream_depth = 0, b_stream_depth = 0, n_subblocks = 1;
-    uint32_t core_cols = 0;  // num_blocks_n / n_subblocks
+    // K-streamed map: each core runs a rectangle of m_subblocks x n_subblocks blocks (m-blocks [y * m_subblocks, ..),
+    // n-blocks [x * n_subblocks, ..) of its block-row y / block-column x, in block-row order); the used grid is core_rows
+    // x core_cols block-rows / block-columns, and a ragged edge's trailing blocks are empty (nothing read or stored).
+    uint32_t m_subblocks = 1;
+    uint32_t core_cols = 0;  // ceil(num_blocks_n / n_subblocks)
+    uint32_t core_rows = 0;  // ceil(num_blocks_m / m_subblocks)
     // K windows (the largest K slice)
     uint32_t k_chunk_tiles = 0, num_k_chunks = 0, last_k_chunk_tiles = 0;
     // A / B delivery

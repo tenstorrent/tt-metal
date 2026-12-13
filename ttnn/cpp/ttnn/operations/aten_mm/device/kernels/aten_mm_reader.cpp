@@ -257,13 +257,19 @@ FORCE_INLINE void load_b_window_strided(
 // long that DRAM hot spot lasts.
 template <typename Accessor>
 FORCE_INLINE void load_bias_row0(
-    const Accessor& bias_acc, uint32_t bias_l1, uint32_t bias_tile_bytes, uint32_t n0, uint32_t valid_cols) {
+    const Accessor& bias_acc,
+    uint32_t bias_l1,
+    uint32_t bias_tile_bytes,
+    uint32_t n0,
+    uint32_t valid_cols,
+    uint32_t col_step = 1) {
     const uint32_t face_bytes = bias_tile_bytes / 4;
     const uint32_t row_bytes = face_bytes / 16;
     for (uint32_t c = 0; c < valid_cols; ++c) {
         const uint32_t l1 = bias_l1 + c * bias_tile_bytes;
-        noc_async_read(bias_acc.get_noc_addr(n0 + c, 0), l1, row_bytes);
-        noc_async_read(bias_acc.get_noc_addr(n0 + c, face_bytes), l1 + face_bytes, row_bytes);
+        const uint32_t page = n0 + c * col_step;
+        noc_async_read(bias_acc.get_noc_addr(page, 0), l1, row_bytes);
+        noc_async_read(bias_acc.get_noc_addr(page, face_bytes), l1 + face_bytes, row_bytes);
     }
 }
 
@@ -336,12 +342,16 @@ void kernel_main() {
     // Bank-strided B columns (load_b_window_strided; 0: contiguous n-blocks): the DRAM bank count S. n-block j's
     // columns: r + S * (q0 + c), r = j % S, q0 = (j / S) * bn, the residue's tensor_n_tiles / S columns.
     constexpr uint32_t b_stride_banks = get_compile_time_arg_val(bias_args.next_compile_time_args_offset() + 14);
+    // K-streamed map's block rectangle (0: consecutive block ids): this core's blocks are block-rows of block_run blocks
+    // from block_start, its block-rows num_blocks_n ids apart; blocks past the matrix (a ragged edge) are empty.
+    constexpr uint32_t block_run = get_compile_time_arg_val(bias_args.next_compile_time_args_offset() + 15);
+    static_assert(block_run == 0 || b_stream_depth > 0, "aten_mm: block rectangles on the K-streamed map only");
     static_assert(b_stride_banks == 0 || (pipe_depth > 0 && !transpose_b && tensor_n_tiles % b_stride_banks == 0),
                   "aten_mm: bank-strided B columns on the pipelined stream, B not transposed");
     static_assert(
-        pipe_depth == 0 || (!a_from_writer && k_pad_valid == 0 && !has_bias && !transpose_a && b_mcast_slices == 0 &&
+        pipe_depth == 0 || (!a_from_writer && k_pad_valid == 0 && !transpose_a && b_mcast_slices == 0 &&
                             b_stream_depth == 0 && num_blocks_m * num_blocks_n > 0),
-        "aten_mm: the pipelined window stream runs this reader's own 1D A and B reads, K tile-aligned, no bias");
+        "aten_mm: the pipelined window stream runs this reader's own 1D A and B reads, K tile-aligned");
     static_assert(
         b_mcast.active == (b_mcast_slices > 0 || b_stream_depth > 0), "aten_mm: one B channel per panel slice / slot");
     static_assert(b_mcast_slices == 0 || b_stream_depth == 0, "aten_mm: a resident B panel or a B ring, not both");
@@ -375,8 +385,8 @@ void kernel_main() {
     // its injector (one read of A per block-row instead of one per core), B is this core's own pipelined stream.
     constexpr bool a_ring_1d = a_stream_depth > 0 && b_stream_depth == 0 && b_mcast_slices == 0;
     static_assert(
-        !a_ring_1d || (pipe_depth > 0 && a_stream_slice_rows == 0 && pipe_depth + a_stream_depth <= 15),
-        "aten_mm: the 1D A ring runs on the pipelined window stream (transaction ids 1..15)");
+        !a_ring_1d || (pipe_depth > 0 && a_stream_slice_rows == 0 && pipe_depth + a_stream_depth + 1 <= 15),
+        "aten_mm: the 1D A ring runs on the pipelined window stream (transaction ids 1..15, the last the bias's)");
 
     constexpr uint32_t a_window_tiles = bm * k_chunk_tiles;
     constexpr uint32_t b_window_tiles = k_chunk_tiles * bn;
@@ -473,8 +483,23 @@ void kernel_main() {
         const uint32_t b_group_base_page = batch_group * b_batch_stride_tiles;
         const uint32_t b_window_bytes = b_window_tiles * b_tile_bytes;
         const bool core_holds_k_pad = (k_pad_valid != 0) && (k_tile_end == tensor_k_tiles);
-        // The column shares the K range and its window cut: injector and receivers cut the same slices.
+        // The column shares the K range and its window cut: injector and receivers cut the same slices. A single-window
+        // panel (num_k_chunks == 1) is cut into slices of K rows instead (slot (k, c) at k * bn + c: a K-row range is a
+        // contiguous byte range), so its slices have their own injectors (the channels' fixed senders differ) and the
+        // panel lands in a fraction of one injector's time.
         auto slice_window = [&](uint32_t slice) { return a_slice_first_window<b_mcast_slices>(slice, num_k_chunks); };
+        const bool b_row_slices = num_k_chunks == 1;
+        // Slice s: its first K row and row count (row slices) or its first window and window count, as K rows of the
+        // panel (window w's rows start at w * k_chunk_tiles).
+        auto slice_rows = [&](uint32_t slice, uint32_t& k_lo, uint32_t& k_hi) {
+            if (b_row_slices) {
+                k_lo = a_slice_first_window<b_mcast_slices>(slice, last_k_chunk_tiles);
+                k_hi = a_slice_first_window<b_mcast_slices>(slice + 1, last_k_chunk_tiles);
+            } else {
+                k_lo = slice_window(slice) * k_chunk_tiles;
+                k_hi = slice_window(slice + 1) * k_chunk_tiles;
+            }
+        };
         // Transaction ids: B slice s -> s + 1, the bias -> S_b + 1, A slice s -> S_b + 2 + s.
         constexpr uint32_t bias_trid = b_mcast_slices + 1;
         constexpr uint32_t a_trid0 = bias_trid + 1;
@@ -512,11 +537,42 @@ void kernel_main() {
             load_bias_row0(bias_acc, get_write_ptr(cb_bias), bias_tile_bytes, n0, valid_cols);
 #endif
         }
-        const bool b_injector = b_mcast.can_send();
-        if (b_injector) {
+        {
             MaybeDeviceZoneScope("reader_b_slice_reads");  // issue only
             for (uint32_t slice = 0; slice < b_mcast_slices; ++slice) {
+                if (!BSlices::can_send(slice)) {
+                    continue;
+                }
                 dataflow_kernel_lib::set_read_trid(noc, slice + 1);
+                if (b_row_slices) {
+                    uint32_t k_lo, k_hi;
+                    slice_rows(slice, k_lo, k_hi);
+                    if (k_lo < k_hi) {
+                        load_b_window<
+                            tensor_k_tiles,
+                            tensor_n_tiles,
+                            bn,
+                            transpose_b,
+                            b_column_major_issue,
+                            b_noc1_period,
+                            BPass::AllNoc0>(
+                            b_acc,
+                            b_panel_l1 + k_lo * bn * b_tile_bytes,
+                            b_tile_bytes,
+                            b_group_base_page,
+                            n0,
+                            valid_cols,
+                            k_tile_begin + k_lo,
+                            k_hi - k_lo,
+                            core_holds_k_pad && k_hi == last_k_chunk_tiles,
+                            b_k_pad_plan,
+                            noc,
+                            b_cb,
+                            0,
+                            0);
+                    }
+                    continue;
+                }
                 for (uint32_t chunk = slice_window(slice); chunk < slice_window(slice + 1); ++chunk) {
                     const bool last_chunk = chunk == num_k_chunks - 1;
                     load_b_window<
@@ -641,12 +697,19 @@ void kernel_main() {
             MaybeDeviceZoneScope(
                 "reader_b_panel");  // injector: reads landing + sends; receiver: waiting for the slices
             for (uint32_t slice = 0; slice < b_mcast_slices; ++slice) {
-                const uint32_t w0 = slice_window(slice), w1 = slice_window(slice + 1);
-                if (w0 == w1) {
-                    continue;  // fewer windows than slices
+                uint32_t k_lo, k_hi;
+                slice_rows(slice, k_lo, k_hi);
+                if (k_lo == k_hi) {
+                    continue;  // fewer windows (K rows) than slices
                 }
-                if (b_injector) {
-                    if (core_holds_k_pad && w1 == num_k_chunks) {
+                // Slice bytes: its K rows' slots (whole windows: their nominal rows).
+                const uint32_t lo_bytes = k_lo * bn * b_tile_bytes;
+                const uint32_t slice_bytes = (k_hi - k_lo) * bn * b_tile_bytes;
+                const bool holds_k_pad =
+                    core_holds_k_pad && (b_row_slices ? k_hi == last_k_chunk_tiles
+                                                      : slice_window(slice + 1) == num_k_chunks);
+                if (BSlices::can_send(slice)) {
+                    if (holds_k_pad) {
                         noc_async_read_barrier();  // the K-pad tile's NoC zeros are not counted per transaction id
                         if constexpr (k_pad_valid != 0) {
                             if (b_k_pad_plan.cpu_col_byte != 0) {  // partial K columns (B stored transposed)
@@ -661,14 +724,14 @@ void kernel_main() {
                         dataflow_kernel_lib::async_read_barrier_with_trid(noc, slice + 1);
                     }
 #ifndef ATEN_MM_ABLATE_B_MCAST  // perf-only ablation: no B multicast (receivers push their slots unfilled)
-                    BSlices::send(slice, noc, b_panel_l1 + w0 * b_window_bytes, (w1 - w0) * b_window_bytes);
+                    BSlices::send(slice, noc, b_panel_l1 + lo_bytes, slice_bytes);
 #endif
                 } else {
 #ifndef ATEN_MM_ABLATE_B_MCAST
                     BSlices::receive(slice, noc);
 #endif
                 }
-                cb_push_back(cb_b_chunk, (w1 - w0) * b_window_tiles);
+                cb_push_back(cb_b_chunk, (k_hi - k_lo) * bn);
             }
         }
         // read_a_panel: one cb_a_landed token per landed A slice (K padding zeroed).
@@ -771,16 +834,28 @@ void kernel_main() {
         struct KBlock {
             uint32_t batch_group, m0, n0, valid_rows, valid_cols;
         };
+        // The block rectangle's blocks past the matrix (a ragged edge) have no valid rows / columns: nothing is read
+        // for them, the rings still step through their windows (the block-row / block-column stays in lockstep).
         auto k_block = [&](uint32_t i) {
-            const uint32_t id = block_start + i;
-            const uint32_t m0 = ((id / num_blocks_n) % num_blocks_m) * bm;
-            const uint32_t n0 = (id % num_blocks_n) * bn;
+            uint32_t batch_group, mb, nb;
+            if constexpr (block_run != 0) {
+                batch_group = 0;
+                mb = block_start / num_blocks_n + i / block_run;
+                nb = block_start % num_blocks_n + i % block_run;
+            } else {
+                const uint32_t id = block_start + i;
+                batch_group = id / blocks_per_group;
+                mb = (id / num_blocks_n) % num_blocks_m;
+                nb = id % num_blocks_n;
+            }
+            const uint32_t m0 = mb * bm;
+            const uint32_t n0 = nb * bn;
             return KBlock{
-                id / blocks_per_group,
+                batch_group,
                 m0,
                 n0,
-                (group_m_tiles - m0) < bm ? (group_m_tiles - m0) : bm,
-                (tensor_n_tiles - n0) < bn ? (tensor_n_tiles - n0) : bn};
+                m0 >= group_m_tiles ? 0u : ((group_m_tiles - m0) < bm ? (group_m_tiles - m0) : bm),
+                n0 >= tensor_n_tiles ? 0u : ((tensor_n_tiles - n0) < bn ? (tensor_n_tiles - n0) : bn)};
         };
         auto window_of = [&](uint32_t g) { return g % num_k_chunks; };
         auto k_width = [&](uint32_t g) {
@@ -928,8 +1003,8 @@ void kernel_main() {
         noc_async_atomic_barrier();  // a receiver's readiness acks are NoC atomics
     }
 
-    // ---- stream_windows_pipelined (pipe_depth > 0: the bfloat16 engine's 1D map, this reader's own A, K tile-aligned,
-    // no bias): the core's windows over its blocks in order (block g / W, window g % W; every block of a core covers
+    // ---- stream_windows_pipelined (pipe_depth > 0: the bfloat16 engine's 1D map, this reader's own A, K tile-aligned;
+    // a row bias read per block): the core's windows over its blocks in order (block g / W, window g % W; every block of a core covers
     // the same K range on this engine). Window g goes into ring slot g % (pipe_depth + 1) of cb_a_in and cb_b_chunk
     // (each ring exactly pipe_depth + 1 windows, so the write pointer steps through the slots in order), its reads
     // tagged with transaction id 1 + g % pipe_depth on NoC0 (and on NoC1 for this core's B NoC1 share, open from the
@@ -946,6 +1021,59 @@ void kernel_main() {
         const uint32_t b_window_bytes = b_window_tiles * b_tile_bytes;
         const uint32_t windows_per_block = num_k_chunks;
         const uint32_t num_windows = num_blocks_this_core * windows_per_block;
+        // Row bias: block i's bias row tiles are read (transaction id bias_trid) ahead of it (block 0's before the first
+        // window, block i + 1's once block i's last window is pushed) and pushed with its first window (compute's
+        // DEST-resident block preloads them before its first K window); the bias CB holds two blocks' rows.
+        constexpr uint32_t bias_trid = pd + (a_ring_1d ? a_stream_depth : 0) + 1;
+        auto bias_issue = [&](uint32_t i) {
+            if constexpr (has_bias) {
+                const uint32_t block_id = block_start + i;
+                const uint32_t j = block_id % num_blocks_n;
+                uint32_t n_first = j * bn, valid_cols, col_step = 1;
+                if constexpr (b_stride_banks != 0) {
+                    constexpr uint32_t sb = b_stride_banks != 0 ? b_stride_banks : 1;
+                    constexpr uint32_t residue_cols = tensor_n_tiles / sb;
+                    const uint32_t q0 = (j / sb) * bn;
+                    n_first = j % sb + sb * q0;
+                    valid_cols = (residue_cols - q0) < bn ? (residue_cols - q0) : bn;
+                    col_step = sb;
+                } else {
+                    valid_cols = (tensor_n_tiles - n_first) < bn ? (tensor_n_tiles - n_first) : bn;
+                }
+                cb_reserve_back(cb_bias, bn);
+                noc_async_read_set_trid(bias_trid, 0);
+#ifndef ATEN_MM_ABLATE_BIAS_READ
+                load_bias_row0(bias_acc, get_write_ptr(cb_bias), bias_tile_bytes, n_first, valid_cols, col_step);
+#else
+                (void)n_first;
+                (void)valid_cols;
+                (void)col_step;
+#endif
+                noc_async_read_set_trid(0, 0);
+            }
+        };
+        // At window g, before its push: the block's bias rows (its first window).
+        auto bias_first = [&](uint32_t g) {
+            if constexpr (has_bias) {
+                if (g % windows_per_block == 0) {
+                    noc_async_read_barrier_with_trid(bias_trid, 0);
+                    cb_push_back(cb_bias, bn);
+                }
+            }
+        };
+        // After window g's push: the next block's bias reads (its last window).
+        auto bias_last = [&](uint32_t g) {
+            if constexpr (has_bias) {
+                if (g % windows_per_block == windows_per_block - 1 && g / windows_per_block + 1 < num_blocks_this_core) {
+                    bias_issue(g / windows_per_block + 1);
+                }
+            }
+        };
+        if constexpr (has_bias) {
+            if (num_windows > 0) {
+                bias_issue(0);
+            }
+        }
         auto issue = [&](uint32_t g) {
             const uint32_t i = g / windows_per_block;
             const uint32_t c = g - i * windows_per_block;
@@ -1023,6 +1151,7 @@ void kernel_main() {
                     cb_reserve_back(cb_b_chunk, (ahead + 1) * b_window_tiles);
                     issue(issued);
                 }
+                bias_first(g);
                 const uint32_t trid = 1 + g % pd;
                 noc_async_read_barrier_with_trid(trid, 0);
                 if (b_noc1_share) {
@@ -1030,6 +1159,7 @@ void kernel_main() {
                 }
                 cb_push_back(cb_a_in, a_window_tiles);
                 cb_push_back(cb_b_chunk, b_window_tiles);
+                bias_last(g);
             }
         } else {
             // ---- stream_a_ring_1d: A window g in ring slot g % a_depth of cb_a_in (the ring exactly a_depth windows)
@@ -1172,6 +1302,7 @@ void kernel_main() {
                     ARing::receive(g % a_depth, g / a_depth, noc);
 #endif
                 }
+                bias_first(g);
                 const uint32_t trid = 1 + g % pd;
                 noc_async_read_barrier_with_trid(trid, 0);
                 if (b_noc1_share) {
@@ -1179,6 +1310,7 @@ void kernel_main() {
                 }
                 cb_push_back(cb_a_in, a_window_tiles);
                 cb_push_back(cb_b_chunk, b_window_tiles);
+                bias_last(g);
             }
             noc_async_atomic_barrier();  // a receiver's readiness acks are NoC atomics
         }
@@ -1358,4 +1490,8 @@ void kernel_main() {
             cb_push_back(cb_partial_gather, gather_tiles);
         }
     }
+    // Every write (the injectors' multicasts, NoC zero fills) acked and every atomic (the ring receivers' readiness
+    // acks) retired before the kernel ends: the next kernel's barriers on this core count from these counters.
+    noc_async_write_barrier();
+    noc_async_atomic_barrier();
 }

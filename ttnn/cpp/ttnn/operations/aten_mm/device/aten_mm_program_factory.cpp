@@ -3,6 +3,7 @@
 
 #include "aten_mm_program_factory.hpp"
 
+#include <cstdlib>
 #include <algorithm>
 #include <array>
 #include <exception>
@@ -162,22 +163,29 @@ ProgramDescriptor AtenMmProgramFactory::create_descriptor(
     const uint32_t num_grid_cores = in.grid_x * in.grid_y;
     const bool is_2d = plan.mcast_2d != planner::Orientation::None;
     const uint32_t n_subblocks = plan.n_subblocks;
+    const uint32_t m_subblocks = plan.m_subblocks;
     const uint32_t core_cols = plan.core_cols;
+    const uint32_t core_rows = plan.core_rows;
+    // K-streamed map: a core's blocks are a rectangle of block-rows of n_subblocks blocks (the kernels' block run).
+    const uint32_t block_run = is_2d && plan.b_stream_depth != 0 ? n_subblocks : 0u;
 
-    // ---- Work split: the 2D map's one block (group) per core, or contiguous runs of units over the grid ----
+    // ---- Work split: the 2D map's block rectangle per core, or contiguous runs of units over the grid ----
     CoreRangeSet all_cores;
     std::vector<AssignedCore> assignment;
     if (is_2d) {
+        // Core (block-column x, block-row y) runs m-blocks [y * m_subblocks, ..) x n-blocks [x * n_subblocks, ..) (a
+        // ragged edge's trailing blocks are empty), the first at block id y * m_subblocks * num_blocks_n + x *
+        // n_subblocks.
         const bool nm = plan.mcast_2d == planner::Orientation::NM;
-        const uint32_t sub_w = nm ? core_cols : num_blocks_m;
-        const uint32_t sub_h = nm ? num_blocks_m : core_cols;
+        const uint32_t sub_w = nm ? core_cols : core_rows;
+        const uint32_t sub_h = nm ? core_rows : core_cols;
         all_cores = CoreRangeSet(CoreRange(CoreCoord(0, 0), CoreCoord(sub_w - 1, sub_h - 1)));
-        for (uint32_t block = 0; block < plan.num_blocks; block += n_subblocks) {
-            const uint32_t m_block = block / num_blocks_n;
-            const uint32_t n_block = block % num_blocks_n;
-            const CoreCoord core =
-                nm ? CoreCoord(n_block / n_subblocks, m_block) : CoreCoord(m_block, n_block / n_subblocks);
-            assignment.push_back({core, block, n_subblocks});
+        for (uint32_t y = 0; y < core_rows; ++y) {
+            for (uint32_t x = 0; x < core_cols; ++x) {
+                const uint32_t block = (y * m_subblocks * num_blocks_n) + (x * n_subblocks);
+                const CoreCoord core = nm ? CoreCoord(x, y) : CoreCoord(y, x);
+                assignment.push_back({core, block, m_subblocks * n_subblocks});
+            }
         }
     } else {
         const CoreCoord grid(in.grid_x, in.grid_y);
@@ -266,14 +274,14 @@ ProgramDescriptor AtenMmProgramFactory::create_descriptor(
     }
     // Trimmed A (decode): only on this reader's own 1D A reads or the 1D A ring's (no resident A multicast, no 2D map).
     const bool a_trim = !fp32_regime && !a_mcast && !is_2d && planner::a_trim_rows(in) != 0;
-    // Pipelined 1D window stream (the reader's stream_windows_pipelined): this reader's own A and B, K tile-aligned, no
-    // bias; up to pipe_depth windows on the wire ahead of compute, in rings of pipe_depth + 1 windows (A and B) that
+    // Pipelined 1D window stream (the reader's stream_windows_pipelined): this reader's own A and B, K tile-aligned (a
+    // row bias read per block); up to pipe_depth windows on the wire ahead of compute, in rings of pipe_depth + 1 windows (A and B) that
     // take no more L1 than the one-window-in-flight loop's 2 A + 3 B windows, or 512 KB. A window's reads share one
     // transaction id, whose counter holds at most NOC_MAX_TRANSACTION_ID_COUNT (255) reads.
     uint32_t pipe_depth = 0;
     uint32_t b_chunk_tiles = plan.b_chunk_tiles;
     if (!fp32_regime && !is_2d && plan.a_stream_depth == 0 && plan.b_stream_depth == 0 && !a_mcast &&
-        in.k_pad_valid == 0 && !has_bias && !attrs.transpose_a && num_k_slices >= 1) {
+        in.k_pad_valid == 0 && !attrs.transpose_a && num_k_slices >= 1) {
         const uint32_t trim = a_trim ? planner::a_trim_rows(in) : 0u;
         const uint32_t a_reads_per_tile = trim == 0 ? 1u : (trim <= 16 ? 2u : 3u);
         const uint32_t a_reads = a_window_tiles * a_reads_per_tile;
@@ -411,6 +419,7 @@ ProgramDescriptor AtenMmProgramFactory::create_descriptor(
         tail[reader_tail_ct::A_TRIM_ZERO_TILES] = a_trim ? a_chunk_tiles : 0u;
         tail[reader_tail_ct::PIPE_DEPTH] = pipe_depth;
         tail[reader_tail_ct::B_STRIDE_BANKS] = b_stride_banks;
+        tail[reader_tail_ct::BLOCK_RUN] = block_run;
         ct.insert(ct.end(), tail.begin(), tail.end());
         reader.compile_time_args = std::move(ct);
     }
@@ -458,6 +467,7 @@ ProgramDescriptor AtenMmProgramFactory::create_descriptor(
         tail[writer_tail_ct::A_READ_AHEAD] = is_2d ? planner::A_READ_AHEAD_SLICES_2D : 0u;
         tail[writer_tail_ct::EARLY_DRAIN] = 0u;  // EARLY_STORE_DRAIN = False
         tail[writer_tail_ct::OUT_STRIDE_BANKS] = b_stride_banks;
+        tail[writer_tail_ct::BLOCK_RUN] = block_run;
         ct.insert(ct.end(), tail.begin(), tail.end());
         writer.compile_time_args = std::move(ct);
     }
@@ -666,7 +676,7 @@ ProgramDescriptor AtenMmProgramFactory::create_descriptor(
         bool a_injector = false;
         if (is_2d) {
             a_injector = (unit_start % num_blocks_n) / n_subblocks ==
-                         planner::mcast_2d_a_sender(unit_start / num_blocks_n, core_cols);
+                         planner::mcast_2d_a_sender((unit_start / num_blocks_n) / m_subblocks, core_cols);
         } else {
             a_injector = a_mcast && unit_start % num_blocks_n == 0;
         }
