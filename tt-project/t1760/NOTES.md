@@ -137,3 +137,33 @@ Next steps (next run), in this order:
    $T/models/upscaler) only if the tree at 3dba04a274bc takes them in ref2va (check near pipeline line 4362; else
    `cells_unrunnable` with that reason). `ROWS card settings:`.
 3. Settle machine change entries 9915/9918 only when the folders are no longer needed (they still are).
+
+## Task #1763, run 6975 (07:05 PST 12-13): parts B and C
+
+Rule lines, written 07:20 PST 12-13 before any clip of parts B or C was opened (task #1756's lines V, W, P-*, S, Q hold):
+- B-swap: the seconds of a swap are `whole_s` of the driver's `swap` row (wall clock around the tree test's switch
+  steps, device sync included), given with its stages, the leaf load's hit or miss, host load and free memory.
+  Beside it, the cost the queue sees: the first clip after the swap (no trace) and the second (trace capture), each
+  minus the steady clip of the same file from task #1756 (card 13.31 s, v1t 13.27 s).
+- B-twin: a post-swap clip is the swapped-in file's clip when its speaker similarity is within 0.05 of its twin's
+  (man, voice A, seed 42: card 0.808, v1t 0.685), its words are 11/11 and its luma means at frames 0, 8, 24 and 120
+  are within 1.5 grey levels of the twin's. A clip outside these is reported as a miss of the swap, with the look.
+- C-voice: an arm takes the cross-gender voice when 2 of 3 seeds reach 0.68 (the spec's line), on each pair.
+- C-picture: an arm clears the man's picture lines when the lines task #1756 missed pass on it: fixed-frame misses
+  0 of the clips' rows, frame 120 not darker than the 6-forward line allows (P-B lines), background ratio at or
+  under 1.10. Counted on the same seeds and voices as the 6-forward rows.
+- C-seconds: seconds a clip beside the 6-forward rows (13.31 s) and the first+last twin (13.06 s); reconcile as
+  per-step x forwards + stages.
+
+Part B set-up (07:13 PST): `drive1760b.py` = the box's `drive1756.py` + `_swap` (made by `tmp/mk1760b.py`); procs/b.txt
+one process `man-swap` (v1t, 6 forwards, plan wanc-s42, va-s42, [swap to card] va-s42-r2, va-s42-r3, [swap to v1t]
+va-s42-r4). Job `b` sent 07:13 PST detached as t1763b (run 6975). The path timed is the tree test's: the leaf read
+by `cache.load_model` from disk or page cache and placed plainly. Serving's `h3_dit_swap` differs: it keeps leaf
+sets in host RAM, places through its fabric layout and frees the old DiT's state buffers itself, so its swap may
+be faster than this row; the row is the tree path's.
+
+Part C, two-pass cell (read 07:18 PST, code only): the tree at 3dba04a274bc runs no low-res first stage on a request
+with reference audio rows: `_first_pass` (pipeline_minimax_h3.py line 4506) returns "its reference rows have no
+low-res form" when `layout.num_condition_audio_rows` is not zero, and the request runs one pass at full size. So
+`settings-2pass` is unrunnable for a voice reference job on this tree; serving's two_pass_job leaves reference jobs
+out for the same reason.

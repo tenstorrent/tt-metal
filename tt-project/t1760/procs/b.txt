@@ -1,0 +1,1 @@
+man-swap 400 man v1t 6 wanc-s42,va-s42,va-s42,va-s42,va-s42 drive1760b.py T1760_SWAP=2:card,4:v1t T1760_CARD=/mnt/raid/smarton/fasth3-d30u08/models/card/10Eros_Max_8stepTurbo_v1.0_ref2va_orthfix.safetensors T1760_V1T=/mnt/raid/smarton/fasth3-d30u08/models/v1/v1t.safetensors

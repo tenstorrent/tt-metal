@@ -28,5 +28,5 @@ mkdir -p $D/out
 rsync -a --timeout=120 -e "ssh -o BatchMode=yes" --exclude '*-part-*' --max-size=8m --exclude '*.mp4' --exclude '*.wav' --exclude 'wav/' $BOX:$T/t1756/out/ $D/out/ >> $D/jobs/$TAG.log 2>&1
 echo "send1760: $TAG rc ${rc:-none read} after $(($(date +%s) - t0)) s" >> $D/jobs/$TAG.log
 tail -n 6 $D/jobs/$TAG.log | cut -c1-240
-$P/harness/bin/fasth3-box-hours add $BOX 1760 $(($(date +%s) - t0)) "ErosMax card file: $WHAT (job $TAG)" > /dev/null 2>&1
+$P/harness/bin/fasth3-box-hours add $BOX ${T1760_TASK:-1760} $(($(date +%s) - t0)) "ErosMax card file: $WHAT (job $TAG)" > /dev/null 2>&1
 exit ${rc:-255}
