@@ -182,3 +182,10 @@ Exact next step
 4. Line D: `fasth3-score --list`, detached.
 5. End: remove the v1.2 fold on the lane, close ledger entries 9953, 9959 (9952 when the folder goes), tp-commit --check,
    result.json with `message`, `cells`, `no_push`; `ttp obligation receipt o759`.
+
+08:54 PST: job 3 (ab2 send 1) started 08:51:22 PST on the lane (item 1: v1.2 10 s). `t1764commit` (detached) commits
+chain.log and the ab2 logs when the chain ends. Line D list is written: `/home/smarton/fasth3/data/adapter-v12-scene2/vb/list.txt`
+(8 clips, the encodes `enc/<label>-<clip>.mp4` that after1764.sh copies; check the names, then
+`ttp detach vb1764 --idle-ok "waits on the scoring host" -- tt-project/harness/bin/fasth3-score --list <that file>`).
+rd1764.sh has not run on the lane yet (first run is t1764after2): on `RD ... failed` lines read `<lane>/t1764/rdw/rd-*.log`.
+Hand-off of run 6994: waiting on `ttp detach --check tt-project/state/runs/6994/t1764after2.rc`.
