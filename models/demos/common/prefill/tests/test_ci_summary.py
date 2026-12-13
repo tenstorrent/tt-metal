@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
 import math
+import re
 
 import pytest
 
@@ -377,6 +378,11 @@ def _pipeline_logs(
     return path
 
 
+def _runs(stages):
+    """Each stage's ack-id runs."""
+    return [stage.runs for stage in stages]
+
+
 def _uniform(work_ms, layers):
     return [[ms / n] * n for ms, n in zip(work_ms, layers)]
 
@@ -454,7 +460,7 @@ def test_a_stage_on_two_ranks_counts_once(tmp_path, stage_field):
             "sp_axis=0 traced=1\n"
         )
     log.write_text("".join(head) + "".join(l for l in log.read_text().splitlines(True) if "[pp rank" not in l))
-    assert _stage_ranges(logs) == [(0, 12), (12, 24), (24, 33)]
+    assert _runs(_stage_ranges(logs)) == [((0, 12),), ((12, 24),), ((24, 33),)]
     rec = _measure(logs)
     assert rec["chunk_time_ms"]["@100k"] == pytest.approx(310.0, abs=0.5)
     assert rec["stage_ms"]["@100k"] == pytest.approx([100.0, 120.0, 90.0], abs=0.5)
@@ -516,14 +522,14 @@ def test_scaling_report_shows_an_unmeasured_probe_as_missing_and_drops_an_unmeas
     assert [row[0] for row in _rows(unmeasured, unmeasured)] == ["throughput @1M"]
 
 
-# A looped model's pass-2 stage logs the loop's layers but acks under ids past the model's layers, so its stages
-# cannot be split by layer range: chunk_time is n/a, not the pass-1 stage's acks counted twice. Its latency (first to
-# last layer ack) needs no split and is still reported.
-def test_a_looped_model_has_no_stage_split(tmp_path):
+# A looped rank from before the runner logged its ack ids (no acks=): its pass-2 stage logs the loop's layers but acks
+# under ids past the model's layers, so the stages cannot be split by layer range: chunk_time is n/a, not the pass-1
+# stage's acks counted twice. Its latency (first to last layer ack) needs no split and is still reported.
+def test_a_looped_rank_without_ack_ids_has_no_stage_split(tmp_path):
     from models.demos.common.prefill.runners.ci.summarize_ci_run import _perf_metrics, _spans_from_logs, _stage_ranges
 
     logs = _pipeline_logs(tmp_path / "logs", _uniform([100.0, 100.0], [4, 4]))
-    assert _stage_ranges(logs) == [(0, 4), (4, 8)]
+    assert _runs(_stage_ranges(logs)) == [((0, 4),), ((4, 8),)]
     log = logs / "log"
     log.write_text(
         log.read_text().replace("mesh=(4, 4) layers=[4, 8)", "mesh=(4, 4) passes=[4, 8) loop_passes=(2,) layers=[0, 4)")
@@ -538,8 +544,70 @@ def test_a_looped_model_has_no_stage_split(tmp_path):
         v == pytest.approx(175.0, abs=0.5) for v in rec["latency_curve_ms"]
     )
     lines, _ = _perf_metrics(_spans_from_logs(logs, 40), 2560, 2, {39}, stages=_stage_ranges(logs))
-    assert "a looped model" in next(line for line in lines if line.startswith("chunk_time"))
+    assert "ack ids" in next(line for line in lines if line.startswith("chunk_time"))
     assert any(line.startswith("  latency") and "175." in line for line in lines)
+
+
+def _looped_logs(path, work_ms, ranks, ack_ids, tail_ms=()):
+    """A looped pipeline's logs: _pipeline_logs' stages (work_ms[k] over the passes of ranks[k]), with each rank's
+    line as a looped runner prints it and every ack renumbered by ack_ids (position -> id; past the positions, the
+    tail's ids follow the model's layers). ranks: [(passes lo, hi, loop passes, layers lo, hi, acks text)]."""
+    layers = [hi - lo for lo, hi, *_ in ranks]
+    logs = _pipeline_logs(path, _uniform(work_ms, layers), tail_ms=tail_ms)
+    log = logs / "log"
+    n = len(ranks)
+    head = [
+        f"[1,{r}]<stdout>: [pp rank {r}/{n}] stage={r}/{n} host_rank=0 mesh=(8, 4) passes=[{plo}, {phi}) "
+        f"loop_passes={loop} layers=[{llo}, {lhi}) acks={acks} is_first={r == 0} is_last={r == n - 1} "
+        "chunk_size=2560 forward_chunks=1 max_seq_len=1064960 num_users=32 sp=8 tp=4 sp_axis=0 traced=1\n"
+        for r, (plo, phi, loop, llo, lhi, acks) in enumerate(ranks)
+    ]
+    body = [
+        re.sub(r"(\d+)-(\d+)@", lambda m: f"{ack_ids(int(m[1]))}-{ack_ids(int(m[2]) - 1) + 1}@", line)
+        for line in log.read_text().splitlines(True)
+        if "[pp rank" not in line
+    ]
+    log.write_text("".join(head + body))
+    return logs
+
+
+# GLM-5.4 SC4 in small: 6 layers whose layers 2-3 run twice, four stages (prelude, loop pass 1, loop pass 2, coda +
+# MTP). Pass 2 acks its layers under 8-9 (layer + 6, pass_schedule.loop_ack_id) and the MTP level under 6, so stage 2
+# is told apart from stage 1 by its ack ids (acks=), and the tail is the acks no stage owns, not every id past 6.
+def test_a_looped_model_is_timed_per_stage_by_its_ack_ids(tmp_path):
+    from models.demos.common.prefill.runners.ci.summarize_ci_run import _perf_metrics, _spans_from_logs, _stage_ranges
+
+    ranks = [
+        (0, 2, "()", 0, 2, "[0, 2)"),
+        (2, 4, "(1,)", 2, 4, "[2, 4)"),
+        (4, 6, "(2,)", 2, 4, "[8, 10)"),
+        (6, 8, "()", 4, 6, "[4, 6)"),
+    ]
+    position_ack = [0, 1, 2, 3, 8, 9, 4, 5, 6]  # positions 0-7, then the MTP tail
+    logs = _looped_logs(tmp_path / "logs", [100.0, 120.0, 110.0, 90.0], ranks, position_ack.__getitem__, (5.0,))
+    stages = _stage_ranges(logs)
+    assert _runs(stages) == [((0, 2),), ((2, 4),), ((8, 10),), ((4, 6),)]
+    assert [stage.label for stage in stages] == ["[0, 2)", "[2, 4) loop 1", "[2, 4) loop 2", "[4, 6)"]
+    rec = _measure(logs)
+    assert rec["stage_ms"]["@100k"] == pytest.approx([100.0, 120.0, 110.0, 95.0], abs=0.5)
+    assert rec["chunk_time_ms"]["@100k"] == pytest.approx(425.0, abs=0.5)
+    lines, _ = _perf_metrics(_spans_from_logs(logs, 40), 2560, 4, {39}, stages=stages)
+    assert any(line.startswith("  chunk_time") and "stages 100 120 110 95 (slowest 1)" in line for line in lines)
+    assert any("[2, 4) loop 2" in line and line.split()[0] == "2" for line in lines)
+    assert any("auxiliary tail, the acks past layer 6" in line for line in lines)
+
+
+# GLM-5.4 SC1 in small: one rank runs every pass, so its ack ids have a gap (pass 2 jumps past the layers and the
+# coda comes back): one stage, timed from its first run's first ack to its last run's last.
+def test_one_looped_rank_over_every_pass_is_one_stage(tmp_path):
+    ranks = [(0, 8, "(1, 2)", 0, 6, "[0, 4)+[8, 10)+[4, 6)")]
+    logs = _looped_logs(tmp_path / "logs", [400.0], ranks, [0, 1, 2, 3, 8, 9, 4, 5].__getitem__)
+    from models.demos.common.prefill.runners.ci.summarize_ci_run import _stage_ranges
+
+    assert _runs(_stage_ranges(logs)) == [((0, 4), (8, 10), (4, 6))]
+    rec = _measure(logs)
+    assert rec["stage_ms"]["@100k"] == pytest.approx([400.0], abs=0.5)
+    assert rec["chunk_time_ms"]["@100k"] == pytest.approx(400.0, abs=0.5)
 
 
 # The last stage's time covers its auxiliary tail (an MTP level acks once per decode level, past the last trunk
@@ -607,4 +675,4 @@ def test_an_inconsistent_stage_split_is_not_trusted(tmp_path, tags, ok):
     (tmp_path / "logs").mkdir()
     ranks = [(0, 0, 12), (1, 12, 24), (1, 12, 24), (2, 24, 33)]
     (tmp_path / "logs" / "log").write_text(_rank_lines(ranks, tags))
-    assert _stage_ranges(tmp_path / "logs") == ([(0, 12), (12, 24), (24, 33)] if ok else [])
+    assert _runs(_stage_ranges(tmp_path / "logs")) == ([((0, 12),), ((12, 24),), ((24, 33),)] if ok else [])

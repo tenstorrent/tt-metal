@@ -229,12 +229,16 @@ FORCE_INLINE void init_router() {
 
 // A relaying inter-domain router's relay connection (router_inter_domain_relay.hpp).
 using InterDomainRelayArgs = tt::tt_fabric::RouterInterDomainRelay;
+// An aux router's or its owner's receive relay (scenario 4; router_receiver.hpp).
+using InterDomainReceiveRelayArgs = tt::tt_fabric::RouterInterDomainReceiveRelay;
 
-// The router's runtime args, in the order walk_router_runtime_args (hostdevcommon/fabric_router_runtime_args.h) gives:
-// sender-channel connection semaphores and producer-cursor blocks, then per VC the downstream connections (see
-// DownstreamArgs; VC1's only on VC1 routers, VC2's only where it forwards), then the downstream teardown semaphores
-// (VC0's connections, then VC1's, then VC2's), then the UDM relay block, then (a relaying inter-domain router's) the
-// inter-domain relay block.
+// The router's runtime args, in the order walk_router_runtime_args (hostdevcommon/fabric_router_runtime_args.h) gives,
+// each block only on an ERISC whose role reads it: for the sender role, the sender-channel connection semaphores and
+// producer-cursor blocks; for the receiver role, per VC the downstream connections (see DownstreamArgs; VC1's only on
+// VC1 routers, VC2's only where it forwards), then the downstream teardown semaphores (VC0's connections, then VC1's,
+// then VC2's), then the UDM relay block; then for the sender role (a relaying or splitting inter-domain router's) the
+// inter-domain relay block; then for the receiver role (an aux router's or its owner's) the receive relay block. A
+// field of a role this ERISC doesn't have is left unset.
 struct RuntimeArgs : tt::tt_fabric::RouterRuntimeArgStorage<
                          MAX_NUM_SENDER_CHANNELS,
                          NUM_DOWNSTREAM_SENDERS_VC0,
@@ -288,7 +292,8 @@ struct RuntimeArgReader {
 
 __attribute__((noinline)) void read_runtime_args(RuntimeArgs& a) {
     RuntimeArgReader reader;
-    tt::tt_fabric::walk_router_runtime_args(reader, a, router_shape);
+    tt::tt_fabric::walk_router_runtime_args(
+        reader, a, router_shape, tt::tt_fabric::RouterRoles{is_sender_role, is_receiver_role});
 }
 
 // ---------------------------------------------------------------------------------------------------------------------

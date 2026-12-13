@@ -18,6 +18,7 @@
 
 #include "context/metal_context.hpp"
 #include "debug/l1_ecc_halt.hpp"
+#include "device/device_event_listener.hpp"
 #include "impl/context/context_descriptor.hpp"
 #include <tt-metalium/vocabulary/core_coord.hpp>
 #include <tt-metalium/vocabulary/hal_types.hpp>
@@ -34,7 +35,7 @@
 #include "jit_build/jit_device_config.hpp"
 #include "llrt/llrt.hpp"
 #include "common/executor.hpp"
-#include <experimental/fabric/control_plane.hpp>
+#include "tt_metal/fabric/control_plane.hpp"
 #include <experimental/fabric/fabric_types.hpp>
 #include "fabric/fabric_context.hpp"
 #include "hostdevcommon/common_values.hpp"
@@ -65,6 +66,16 @@ int firmware_wait_timeout_ms(const llrt::RunTimeOptions& rtoptions) {
         return kFunctionalSimTimeoutMs;
     }
     return kDefaultTimeoutMs;
+}
+
+// The handler of every device event type tt-metal handles. A new type adds its handler here; see
+// tech_reports/Blackhole/DeviceEvents.md.
+std::vector<internal::DeviceEventHandler> device_event_handlers(MetalContext& ctx) {
+    std::vector<internal::DeviceEventHandler> handlers;
+    if (auto handler = internal::l1_ecc_halt_event_handler(ctx)) {
+        handlers.push_back(std::move(*handler));
+    }
+    return handlers;
 }
 
 }  // namespace
@@ -214,6 +225,9 @@ void RiscFirmwareInitializer::run_launch_phase(const std::set<tt::ChipId>& devic
     if (!cluster_.is_mock_or_emulated()) {
         terminate_active_ethernet_cores_on_all_chips();
 
+        // Before any firmware starts, since a reader sees only the events that arrive after it.
+        device_events_ = std::make_unique<internal::DeviceEventListener>(
+            *cluster_.get_driver(), device_ids, device_event_handlers(descriptor_->metal_context()));
         for (tt::ChipId device_id : device_ids) {
             ClearNocData(descriptor_->env_impl(), device_id);
             // Wait for base FW to finish its eth_init() on all idle ETH cores before
@@ -272,6 +286,7 @@ void RiscFirmwareInitializer::teardown_simulator_ethernet_cores() {
 }
 
 void RiscFirmwareInitializer::teardown(std::unordered_set<InitializerKey>& /*init_done*/) {
+    device_events_.reset();
     auto all_devices = cluster_.all_chip_ids();
 
     if (!cluster_.is_mock_or_emulated()) {

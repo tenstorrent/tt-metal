@@ -76,7 +76,7 @@ from models.demos.deepseek_v3_d_p.tt.moe_block.moe_block_ffn import TtMoEBlockFf
 from models.demos.deepseek_v3_d_p.tt.moe_impl import BLOCK, moe_block_fabric_payload_size
 from models.demos.deepseek_v3_d_p.tt.runners.adapters.glm_5_3 import GLM53Adapter
 from models.demos.deepseek_v3_d_p.tt.runners.kv_caches import MlaKvCaches
-from models.demos.deepseek_v3_d_p.tt.tt_ccl import per_axis_topology
+from models.demos.deepseek_v3_d_p.tt.tt_ccl import get_tt_ccl, per_axis_topology
 from models.demos.deepseek_v3_d_p.tt.tt_prefill_runtime import TtPrefillRuntime, TtPrefillRuntimeConfig
 from models.demos.deepseek_v3_d_p.tt.tt_prefill_transformer import TtPrefillTransformer
 from models.demos.deepseek_v3_d_p.utils.chunk_config import PREFILL_CHUNK_TOKENS_PER_CHIP
@@ -1247,12 +1247,17 @@ _TRACED_INDEXER_TYPES = ["full", "shared", "shared", "shared"]
 )
 @pytest.mark.parametrize("variant", ["glm_5_3"], indirect=True, ids=["glm53"])
 @pytest.mark.parametrize("schedule", ["packed", "every_real_count"])
+@pytest.mark.parametrize("full_layers", ["default", "dispatch_from_chunk_1"])
 @pytest.mark.skipif(not is_blackhole(), reason="GLM DSA ops (indexer / sparse SDPA) are Blackhole-only")
 @pytest.mark.timeout(0)
-def test_glm_packed_traced_matches_eager(variant, config_only, mesh_device, device_params, num_links, schedule):
+def test_glm_packed_traced_matches_eager(
+    variant, config_only, mesh_device, device_params, num_links, schedule, full_layers
+):
     """Traced packed forwards (slots 0..num_users-1) must fill the same KVPE and indexer-K as the eager packed
     forward of the same chunks on the same model (the next num_users slots). ``packed``: _packed_schedule on the test's
-    layer kinds; ``every_real_count``: _traced_schedule, two shared layers before a checked one."""
+    layer kinds; ``every_real_count``: _traced_schedule, two shared layers before a checked one. ``full_layers``
+    ``dispatch_from_chunk_1``: full layers dispatch in forwards whose deepest chunk starts at chunk 1 or later, so the
+    schedule's mixed-depth forwards replay both captures (and the eager forwards run both paths)."""
     assert_gate_mode_matches_adapter(variant, GATE_MODE)
     sp = mesh_device.shape[SP_AXIS]
     chunk = PREFILL_CHUNK_TOKENS_PER_CHIP * sp
@@ -1264,6 +1269,8 @@ def test_glm_packed_traced_matches_eager(variant, config_only, mesh_device, devi
     seq_cache = N_CHUNKS * chunk
     config = _test_config(config_only, indexer_types)
     config.max_seq_len = seq_cache
+    # The model's cutoff, before it is built: it decides which layers take the gated path.
+    config.sparse_kv_full_layers_from = chunk if full_layers == "dispatch_from_chunk_1" else None
     sp_axis = SP_AXIS
     rt_config = TtPrefillRuntimeConfig(
         num_layers=NUM_LAYERS,
@@ -1289,6 +1296,9 @@ def test_glm_packed_traced_matches_eager(variant, config_only, mesh_device, devi
     state_dict = glm_random_transformer_state_dict(config, _TestGLM53Config, NUM_LAYERS, share_experts=True)
     runtime = TtPrefillRuntime(mesh_device, config, state_dict, rt_config)
     del state_dict
+    if full_layers == "dispatch_from_chunk_1" and get_tt_ccl(mesh_device).sparse_kv_dispatch_planner is None:
+        runtime.release_trace()  # (its sub-device managers, before the mesh closes)
+        pytest.skip("the dispatch does not serve this mesh: full layers always gather")
     cache_slots = rt_config.cache_num_users  # the users plus the traced forward's scratch slot
     mesh_shape = list(mesh_device.shape)
     caches = MlaKvCaches(
@@ -1318,6 +1328,12 @@ def test_glm_packed_traced_matches_eager(variant, config_only, mesh_device, devi
     try:
         runtime.compile(caches)
         runtime.capture_trace(caches)
+        if full_layers == "dispatch_from_chunk_1":
+            assert runtime._dispatch_captures is not None, "no capture with full layers dispatching"
+            logger.info(f"[traced] programs added by each dispatching capture: {runtime.dispatch_capture_new_programs}")
+            assert all(
+                v == 0 for v in runtime.dispatch_capture_new_programs.values()
+            ), "a dispatching capture compiled a program"
         logger.info(f"[traced] programs added by each capture, by real-chunk count: {runtime.capture_new_programs}")
         assert sorted(runtime.capture_new_programs) == list(range(1, FORWARD_CHUNKS + 1)), "one capture per count"
         assert all(v == 0 for v in runtime.capture_new_programs.values()), "a capture compiled a program"

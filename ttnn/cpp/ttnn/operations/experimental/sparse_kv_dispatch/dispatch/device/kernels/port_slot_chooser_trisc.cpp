@@ -228,6 +228,9 @@ void kernel_main() {
         return;
     }
     cb_wait_front(reader_queue_cb, 1);  // the reader's release: after the chip barrier, the queue zeroed
+    if (reinterpret_cast<volatile uint32_t*>(align64(unpack_buffer_address(reader_queue_cb)))[kReaderInactive]) {
+        return;  // the chunk starts before active_from
+    }
     SlotChooser chooser;
     chooser.clear_counters();
     chooser.run();
