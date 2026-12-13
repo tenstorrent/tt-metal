@@ -21,6 +21,7 @@
 #include <string>
 #include <utility>
 #include <cmath>
+#include <cstdlib>
 
 using namespace tt::constants;
 using namespace tt::tt_metal;
@@ -86,9 +87,22 @@ bool sdpa_fp32_legacy_requested() {
     }();
     return legacy;
 }
+// The streaming kernel rescales its fp32 accumulators once per K chunk, through the matrix unit's TF32 inputs, which
+// truncate: over many K chunks the bias builds up, faster than the legacy kernel's error (16384 keys at head dim 512
+// in 256 chunks of 64: PCC 0.9986 against float64, the legacy kernel's 0.9998; peaked attention over 16-32 chunks:
+// relative RMS 1.2x the legacy kernel's, at 8 chunks at or below it). Past this many K chunks fp32 dest-accumulate keeps
+// the legacy kernel; TT_METAL_SDPA_FP32_STREAMING_MAX_K_CHUNKS overrides it.
+uint32_t sdpa_fp32_streaming_max_k_chunks() {
+    static const uint32_t limit = [] {
+        const char* e = std::getenv("TT_METAL_SDPA_FP32_STREAMING_MAX_K_CHUNKS");
+        return e != nullptr ? static_cast<uint32_t>(std::strtoul(e, nullptr, 10)) : 16u;
+    }();
+    return limit;
+}
+
 // fp32_variant_supported: the fp32 streaming path covers the plain variants (causal or not, with or without a
-// provided mask, padded K, GQA); attention sinks, sliding windows, chunked prefill and windowed mode keep the
-// legacy kernel with fp32 dest-accumulate.
+// provided mask, padded K, GQA) up to sdpa_fp32_streaming_max_k_chunks() K chunks; attention sinks, sliding windows,
+// chunked prefill and windowed mode keep the legacy kernel with fp32 dest-accumulate.
 bool can_use_streaming_compute(bool fp32_dest_acc_en, bool fp32_variant_supported) {
     return !fp32_dest_acc_en || (fp32_variant_supported && !sdpa_fp32_legacy_requested());
 }
@@ -778,7 +792,9 @@ ProgramDescriptor SDPAOperation::SDPAProgramFactory::create_descriptor(
         device->l1_size_per_core() - device->allocator()->get_base_allocator_addr(tt::tt_metal::HalMemType::L1);
     const bool has_sliding_window = sliding_window_size.value_or(0) != 0;
     const bool use_streaming_compute = can_use_streaming_compute(
-        fp32_dest_acc_en, !use_attention_sink && !has_sliding_window && !is_chunked && !is_windowed);
+        fp32_dest_acc_en,
+        !use_attention_sink && !has_sliding_window && !is_chunked && !is_windowed &&
+            k_num_chunks <= sdpa_fp32_streaming_max_k_chunks());
 
     // A user-provided dense mask on the streaming path takes its own per-chunk apply
     // (apply_provided_mask_streaming) and must win over the structured lightweight palette: forcing
