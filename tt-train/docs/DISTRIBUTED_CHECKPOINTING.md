@@ -494,8 +494,7 @@ in [#65436](https://github.com/tenstorrent/tt-metal/issues/65436).
 Layout declarations are Python attributes, so the parameters of C++-bound models carry none and are saved with an
 identity layout. Save and load warn that a checkpoint of such a model restores correctly only onto the same TP size.
 No C++ model in tt-train is tensor-parallel (the C++ models are the MLP and linear regression), and the Python models,
-used by `train.py` and the SFT and GRPO trainers, are unaffected. Tracked in
-[#65584](https://github.com/tenstorrent/tt-metal/issues/65584).
+used by `train.py` and the SFT and GRPO trainers, are unaffected.
 
 ### MoE expert parallelism across EP sizes
 

@@ -178,7 +178,7 @@ class Index:
                     )
         trainable_only = value.get("trainable_only", False)
         if type(trainable_only) is not bool:
-            raise TypeError(f"index trainable_only {trainable_only!r} is not a bool")
+            raise CheckpointError(f"index trainable_only {trainable_only!r} is not a bool")
         scalars = {key: _scalar_from_json(v) for key, v in value["scalars"].items()}
         return Index(
             checkpoint_id=str(value["checkpoint_id"]),

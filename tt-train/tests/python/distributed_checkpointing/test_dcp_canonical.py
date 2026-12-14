@@ -28,6 +28,7 @@ from ttml.distributed_checkpointing._errors import (
     IncompleteCheckpointError,
     LayoutError,
 )
+from ttml.distributed_checkpointing._index import Index
 from ttml.distributed_checkpointing._layouts import Identity, Pad, fused_segments
 from ttml.distributed_checkpointing._state_dict import (
     LiveTensor,
@@ -183,8 +184,10 @@ def test_missing_or_truncated_data_file_raises_checkpoint_error(tmp_path, expect
     index_path.write_text(json.dumps(index_json))
     assert dcp.read_index(path).trainable_only is False
     index_json["trainable_only"] = "true"
+    with expect_error(CheckpointError, "trainable_only"):
+        Index.from_json(index_json)
     index_path.write_text(json.dumps(index_json))
-    with expect_error(IncompleteCheckpointError, "trainable_only"):
+    with expect_error(CheckpointError, "trainable_only"):
         dcp.read_index(path)
     index_path.write_text(saved_index)
 
