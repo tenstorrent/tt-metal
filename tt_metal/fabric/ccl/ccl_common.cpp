@@ -61,7 +61,7 @@ tt::tt_metal::KernelHandle generate_edm_kernel(
         .noc_id = noc_id,
         .compile_time_args = {},
         .named_compile_time_args = named_ct_args,
-        .runtime_args = edm_builder.get_runtime_args(),
+        .runtime_args = edm_builder.get_runtime_args((uint32_t)risc_id),
         .opt_level = tt::tt_metal::KernelBuildOptLevel::O3,
     });
 }

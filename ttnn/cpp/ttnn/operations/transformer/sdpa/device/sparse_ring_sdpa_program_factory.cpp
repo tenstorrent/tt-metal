@@ -810,13 +810,13 @@ tt::tt_metal::ProgramDescriptor build_sparse_ring_sdpa_program_descriptor(
     tt::tt_metal::Buffer* const pooled_v_buf = pooled_route ? tensor_args.pooled_v->buffer() : nullptr;
     tt::tt_metal::Buffer* const block_counts_buf =
         tensor_args.block_counts.has_value() ? tensor_args.block_counts->buffer() : nullptr;
-    TensorAccessorArgs(input_tensor_q.buffer()).append_to(reader_compile_time_args);
-    TensorAccessorArgs(input_tensor_k.buffer()).append_to(reader_compile_time_args);
-    TensorAccessorArgs(input_tensor_v.buffer()).append_to(reader_compile_time_args);
-    TensorAccessorArgs(gathered_input_tensor_k.buffer()).append_to(reader_compile_time_args);
-    TensorAccessorArgs(gathered_input_tensor_v.buffer()).append_to(reader_compile_time_args);
+    TensorAccessorArgs(input_tensor_q.mesh_tensor()).append_to(reader_compile_time_args);
+    TensorAccessorArgs(input_tensor_k.mesh_tensor()).append_to(reader_compile_time_args);
+    TensorAccessorArgs(input_tensor_v.mesh_tensor()).append_to(reader_compile_time_args);
+    TensorAccessorArgs(gathered_input_tensor_k.mesh_tensor()).append_to(reader_compile_time_args);
+    TensorAccessorArgs(gathered_input_tensor_v.mesh_tensor()).append_to(reader_compile_time_args);
     TensorAccessorArgs(attention_sink_buf).append_to(reader_compile_time_args);
-    TensorAccessorArgs(tensor_args.block_mask.buffer()).append_to(reader_compile_time_args);
+    TensorAccessorArgs(tensor_args.block_mask.mesh_tensor()).append_to(reader_compile_time_args);
     TensorAccessorArgs(pooled_k_buf).append_to(reader_compile_time_args);
     TensorAccessorArgs(pooled_v_buf).append_to(reader_compile_time_args);
     TensorAccessorArgs(block_counts_buf).append_to(reader_compile_time_args);
@@ -964,7 +964,7 @@ tt::tt_metal::ProgramDescriptor build_sparse_ring_sdpa_program_descriptor(
         0,  // logical_l tensor
     };
 
-    TensorAccessorArgs(output_tensor.buffer()).append_to(writer_compile_time_args);
+    TensorAccessorArgs(output_tensor.mesh_tensor()).append_to(writer_compile_time_args);
     if (has_logical_n_tensor) {
         TensorAccessorArgs(logical_n_buf).append_to(writer_compile_time_args);
     }
@@ -1753,7 +1753,7 @@ tt::tt_metal::ProgramDescriptor build_sparse_ring_sdpa_program_descriptor(
         //   +0 mask, +1 pooled K, +2 pooled V, +3 block counts (null: geometric), then (load balancing) 6 balance
         //   words, the kPooledBiasTableWords packed bf16 table, then the group delivery words.
         // Buffer entries are registered as bindings and re-patched on cache hits by the descriptor adapter.
-        reader_args.push_back(tensor_args.block_mask.buffer());
+        reader_args.push_back(tensor_args.block_mask.mesh_tensor());
         reader_args.push_back(pooled_k_buf);  // null without the pooled route; positions do not move
         reader_args.push_back(pooled_v_buf);
         reader_args.push_back(block_counts_buf);
@@ -1791,7 +1791,7 @@ tt::tt_metal::ProgramDescriptor build_sparse_ring_sdpa_program_descriptor(
         sdpa_fused_op_signaler->push_ring_sdpa_fused_op_rt_args(writer_signaler_args);
         writer_args.append(writer_signaler_args);
         if (balancing.remote) {
-            writer_args.push_back(balance_res->export_out->buffer());
+            writer_args.push_back(balance_res->export_out->mesh_tensor());
             writer_args.push_back(static_cast<uint32_t>(balance_core_noc.x));
             writer_args.push_back(static_cast<uint32_t>(balance_core_noc.y));
         }
@@ -1914,7 +1914,7 @@ tt::tt_metal::ProgramDescriptor build_sparse_ring_sdpa_program_descriptor(
         balance_kernel.core_ranges = CoreRangeSet(CoreRange(balancing.core));
         balance_kernel.config = ReaderConfigDescriptor{};
         std::vector<uint32_t> balance_compile_args;
-        TensorAccessorArgs(balance_res->table->buffer()).append_to(balance_compile_args);
+        TensorAccessorArgs(balance_res->table->mesh_tensor()).append_to(balance_compile_args);
         TensorAccessorArgs(balancing.remote ? balance_res->partner->buffer() : nullptr).append_to(balance_compile_args);
         balance_kernel.compile_time_args = balance_compile_args;
         balance_kernel.named_compile_time_args = {
@@ -1943,7 +1943,7 @@ tt::tt_metal::ProgramDescriptor build_sparse_ring_sdpa_program_descriptor(
                       transport_rank, rank_mapping.mesh_rows, rank_mapping.mesh_cols, rank_mapping.orientation)
                 : transport_rank;
         KernelDescriptor::RTArgList balance_args;
-        balance_args.push_back(balance_res->table->buffer());
+        balance_args.push_back(balance_res->table->mesh_tensor());
         balance_args.push_back(balancing.remote ? balance_res->partner->buffer() : nullptr);
         balance_args.push_back(tensor_rank);
         balance_args.push_back(ring_balance.tables_arrived_addr);

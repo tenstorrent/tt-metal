@@ -164,8 +164,12 @@ CASES = [
     # Mistral Large 4 on its 4x4 tray-half stage (SP on the axis-0 line, TP on the axis-1 ring; 8 routed experts a
     # chip): the softmax router and I 6144 at H 6144 - one 2,560-token chunk a forward (its manifest's chunk; it has no
     # packed forward), full and a partial chunk resumed mid-slab
-    BlockCase("mistral_large_4", "4x4", 2560),
-    BlockCase("mistral_large_4", "4x4", 2560, pad=(2560, 2560 + 1600)),
+    BlockCase("mistral_large_4_stage", "4x4", 2560),
+    BlockCase("mistral_large_4_stage", "4x4", 2560, pad=(2560, 2560 + 1600)),
+    # Whole-Galaxy block benchmarks (independent of the stage layout).
+    BlockCase("mistral_large_4", "8x4", 5120),
+    BlockCase("minimax_m4", "8x4", 5120),
+    BlockCase("mistral_large_4", "8x4", 5120, pad=(9024, 9024 + 3000)),
 ]
 
 
@@ -422,7 +426,8 @@ BLOCK_US = {
     # of main, mean of 2; with the logits ahead of the x gather: K3 unpacked 5k / 10k local b07u08, mean of 2; K3
     # 5k / 10k moe_head with mixed gate / up passes: local b06u08 (it matched b07u08 before them), mean of 2)
     "kimi_k3-xy4-10240": (1350.7, 357.6, 3163.6, 394.3),
-    "kimi_k3-xy4-10240-packed-2560@0-2560@2560-2560@5120-2560@7680": (1346.0, 379.7, 2875.5, 399.3),
+    # (K3 packed 10k combine: the mean of three CI hosts, 2783 - 3059 us)
+    "kimi_k3-xy4-10240-packed-2560@0-2560@2560-2560@5120-2560@7680": (1346.0, 379.7, 2957.4, 399.3),
     "kimi_k3-xy4-2560": (374.9, 118.0, 2755.0, 127.0),
     "kimi_k3-xy4-5120": (650.3, 199.4, 2810.7, 216.4),
     "kimi_k3-xy4-5120-packed-2560@0-2560@2560": (648.8, 209.0, 2432.6, 219.0),
@@ -430,7 +435,9 @@ BLOCK_US = {
     # (Mistral Large 4: midpoints of 14 runs on one 130 W Galaxy (14 kW class), 7 per 4x4 tray half,
     # 2026-12-11 (see BAND_MARGINS). Host-bound: routed_experts_combine read 1287.4 us on another Galaxy (2026-12-07)
     # and GLM-5.3's combine +8.4% between the same two hosts, with no MoE block change)
-    "mistral_large_4-4x4-2560": (290.8, 141.6, 1400.4, 58.1),
+    "mistral_large_4_stage-4x4-2560": (290.8, 141.6, 1400.4, 58.1),
+    "minimax_m4-8x4-5120": (302.2, 194.3, 1746.7, 66.9),
+    "mistral_large_4-8x4-5120": (295.6, 169.0, 771.7, 55.8),
     "minimax_m3-2x4-2048-c2048": (564.8, 195.7, 1345.9, 85.6),
     "minimax_m3-2x4-4096-4xc1024": (1107.0, 345.0, 1440.9, 153.0),
     "minimax_m3-2x4-5120-c5120": (1292.0, 431.8, 1483.2, 185.9),
@@ -453,10 +460,10 @@ BAND_MARGINS = {
     # same day on the same host (7 on tray half 0, 1 on half 1), before a main sync that
     # changed runtime and fabric code: sparse_dispatch_2d read ~3% higher there (142.4-148.4), moe_tail up to 66.6 (2 of
     # the 8 above this band). Another host can sit outside these bands on host offset alone.)
-    "mistral_large_4-4x4-2560": (0.05, 0.05, 0.05, 0.10),
+    "mistral_large_4_stage-4x4-2560": (0.05, 0.05, 0.05, 0.10),
 }
 # test_moe_block_perf's cases: a Mistral Large 4 case without baselines would only log its numbers, so it does not run.
-PERF_CASES = [c for c in CASES if c.model != "mistral_large_4" or c.id in BLOCK_US]
+PERF_CASES = [c for c in CASES if c.model != "mistral_large_4_stage" or c.id in BLOCK_US]
 
 
 def _spread(t):
@@ -556,7 +563,7 @@ EAGER_RUNS = 5
 EAGER_FLUSH_BYTES = 256 << 20  # (past the host's last-level cache: a cold forward, as one between other layers' ops)
 
 
-@_parametrize([c for c in CASES if c.model != "mistral_large_4"])  # (ML4: measured only, no consumer)
+@_parametrize([c for c in CASES if c.model != "mistral_large_4_stage"])  # (ML4: measured only, no consumer)
 @pytest.mark.skipif(not is_blackhole(), reason="Blackhole only")
 @pytest.mark.timeout(1800)
 def test_moe_block_eager_time(case, mesh_device, device_params):

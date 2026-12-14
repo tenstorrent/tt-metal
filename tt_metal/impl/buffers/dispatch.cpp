@@ -92,6 +92,8 @@ public:
     uint32_t dst_page_index = 0;
     // Number of bytes to copy on the CPU at the start of the write to align the write to the host memory alignment.
     size_t alignment_prefix_bytes = 0;
+    // Bytes from one page to the next in the source; 0 means the pages are contiguous.
+    uint64_t src_page_stride = 0;
 
     InterleavedBufferWriteDispatchParams(
         const Buffer& buffer,
@@ -597,16 +599,19 @@ void populate_interleaved_buffer_write_dispatch_cmds(
                 num_partial_pages_written_curr_txn += 1;
             }
         } else {
-            DeviceAddr src_address_offset = DeviceAddr(dispatch_params.total_pages_written) * buffer.page_size();
-            if (buffer.page_size() % buffer.alignment() != 0 and buffer.page_size() != buffer.size()) {
-                // If page size is not aligned, we cannot do a contiguous write
+            const uint64_t src_page_stride =
+                dispatch_params.src_page_stride != 0 ? dispatch_params.src_page_stride : buffer.page_size();
+            DeviceAddr src_address_offset = DeviceAddr(dispatch_params.total_pages_written) * src_page_stride;
+            if ((buffer.page_size() % buffer.alignment() != 0 and buffer.page_size() != buffer.size()) or
+                src_page_stride != buffer.page_size()) {
+                // If page size is not aligned, or the source pages are not contiguous, we cannot do a contiguous write
                 for (uint32_t sysmem_address_offset = 0; sysmem_address_offset < data_size_bytes;
                      sysmem_address_offset += dispatch_params.page_size_to_write) {
                     command_sequence.add_data(
                         static_cast<const char*>(src) + src_address_offset,
                         dispatch_params.data_size_to_copy,
                         dispatch_params.page_size_to_write);
-                    src_address_offset += dispatch_params.data_size_to_copy;
+                    src_address_offset += src_page_stride;
                 }
             } else {
                 command_sequence.add_data(
@@ -1148,7 +1153,8 @@ bool write_to_device_buffer(
     CoreType dispatch_core_type,
     ttsl::Span<const SubDeviceId> sub_device_ids,
     const std::shared_ptr<experimental::PinnedMemory>& pinned_memory,
-    const CoreRangeSet* logical_core_filter) {
+    const CoreRangeSet* logical_core_filter,
+    uint64_t src_page_stride) {
     TTZoneScopedD(DISPATCH);
     ContextId context_id = tt::tt_metal::extract_context_id(buffer.device());
     const auto& hal = tt::tt_metal::MetalContext::instance(context_id).hal();
@@ -1163,6 +1169,9 @@ bool write_to_device_buffer(
     // TODO: When writing to L1, modify this function to use enqueue_write_to_core
     // Determine whether pinned direct read is feasible, and derive src noc params
     const bool is_unpadded = (buffer.page_size() == buffer.aligned_page_size());
+    TT_FATAL(
+        src_page_stride == 0 || (!is_sharded(buffer.buffer_layout()) && pinned_memory == nullptr),
+        "A source page stride is supported for unpinned writes to interleaved buffers only");
     const bool has_pinned_inputs = (src != nullptr && pinned_memory != nullptr);
     // The pinned interleaved path sends the whole buffer in one write_paged command, whose byte length the dispatcher
     // computes in 32 bits.
@@ -1374,6 +1383,12 @@ bool write_to_device_buffer(
         },
         dispatch_params_variant);
     TT_ASSERT(dispatch_params != nullptr);
+    TT_FATAL(
+        src_page_stride == 0 || (src_page_stride >= buffer.page_size() && !dispatch_params->write_large_pages()),
+        "Source page stride {} must be at least the page size {}, and the pages must fit one prefetch command",
+        src_page_stride,
+        buffer.page_size());
+    dispatch_params->src_page_stride = src_page_stride;
 
     write_interleaved_buffer_to_device(
         src, *dispatch_params, *root_buffer, buf_dispatch_constants, sub_device_ids, dispatch_core_type);

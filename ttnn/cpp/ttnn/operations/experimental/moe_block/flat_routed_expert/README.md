@@ -37,6 +37,19 @@ nearest first, then swapped between slots while that lowers the worst slot's mea
 the whole expert, so the slot whose readers are farthest on average is the one to improve - and nearest-first leaves the
 last bank the cores no other bank took. The swaps only change which core reads which slot, not the weights' layout.
 
+## Gate/up weight ring and column passes
+
+* The gate/up weight ring holds two experts' slices where they fit (with `pin`: the pinned expert's and a cycling one), else
+  the largest of 1.75 / 1.5 / 1.25 / 1 (`kGateUpRingExperts`). A ring that is not whole experts is a stream ring: block b
+  of the call's stream sits in slot b % ring (a load can wrap around the ring's end; `gate_up_weight_read.hpp` lands it
+  there, `gate_up_compute.cpp` reads it there), and the schedule stays in plain order - `plan.pin` is 0 below two whole
+  experts. One expert alone serialises the weight read and the compute (the next expert's blocks wait for the last row
+  tile); 1.75 hides most of it (Mistral Large 4 -19% at 8K tokens, M4 -18% at 16K).
+* 16-column units wider than 4 tiles (Mistral Large 4's 6, MiniMax-M4's 5) would run a full-sync DST, whose matmul costs ~30%
+  more per tile. With one row tile a sub-block and an x ring of the whole K row they run in half-sync column passes (up to 4
+  units: 4+2 for 6, 2+3/3+2 for 5) (`plan.gate_up_col_pass_units`): each pass runs every K block over its columns, and the x blocks
+  stay in the ring until the last pass.
+
 ## Down weight reads
 
 The down cores are the free cores in row-major order (row by row, left to right), with the DRAM banks' anchor cores and
@@ -73,18 +86,14 @@ a `TensorAccessorArgs` chain is offset-based), from index 0 of every data-moveme
 
 * The gate/up cores read their own weights; even splits (gate/up: the 2 It weight tiles of a K row over <= 64 cores, pairs where possible, else
   16-column units; down: the H tile columns over <= 32 cores). An intermediate size without an even split fails.
-* The gate/up weight ring holds two experts' weights (the pinned expert's and one cycling). Where no plan fits a core's
-  arena with two at any sub-block size (I 6144 at H 6144, Mistral Large 4: 64 cores x 6 units, 1.33 MB of ring a core),
-  the plan falls back to 16-column units on a one-expert ring, and the pinned down ring to one expert with it: the schedule's ring regions then
-  admit only the plain order (no pinning), and an expert's weights land once the expert before has retired.
 * x read once by the helper relays, fed along one unicast snake per gate/up rectangle (both rectangles full).
 * Sub-blocks up to 128 rows, the arena under its L1 budget (`arena_bytes`, default the L1 bank): 3 down-core h buffers,
   then 2, then fewer sub-block rows.
 
-| | GLM-5.3 | GLM-5.3-Flash | K2.7 | K3 | DSv4.1-Flash | M3 | Mistral Large 4 |
-|---|---|---|---|---|---|---|---|
-| gate/up cores x tiles | 64 x 2 | 64 x 2 | 64 x 2 | 64 x 3 (units) | 48 x 3 (units) | 64 x 3 | 64 x 6 (units, one-expert ring) |
-| down cores x columns | 32 x 6 | 32 x 4 | 32 x 7 | 28 x 4 | 32 x 5 | 32 x 6 | 32 x 6 |
+| | GLM-5.3 | GLM-5.3-Flash | K2.7 | K3 | DSv4.1-Flash | M3 | Mistral-Large-4 | MiniMax-M4 |
+|---|---|---|---|---|---|---|---|---|
+| gate/up cores x tiles | 64 x 2 | 64 x 2 | 64 x 2 | 64 x 3 (units) | 48 x 3 (units) | 64 x 3 | 64 x 6 (units) | 64 x 5 (units) |
+| down cores x columns | 32 x 6 | 32 x 4 | 32 x 7 | 28 x 4 | 32 x 5 | 32 x 6 | 32 x 6 | 32 x 7 |
 
 ## FlatLayoutOptions
 
