@@ -7,8 +7,8 @@
 // and 1. Each row selects one of two edge masks. Swapping those masks complements the selection without
 // changing the row mappings. This uses the same packer registers as the LLK reduce masks.
 //
-// Every call waits for the packer to go idle first: edge masks are read as data flows through the packer,
-// so a write straight after a PACR could change that PACR's output. Pair pack_row_select_init with
+// Wait for THCON to finish the GPR writes before WRCFG reads them. Wait for PACK to go idle as well,
+// since a mask write straight after a PACR could change its output. Pair pack_row_select_init with
 // pack_row_select_uninit before any unmasked pack.
 #pragma once
 
@@ -40,7 +40,7 @@ inline void use(bool invert) {
     SAN_HOOK(unsupported());  // the LLK sanitizer does not model these packer config writes
     using namespace ckernel;
     TTI_SETDMAREG(0, 0xffff, 0, LO_16(p_gpr_pack::TMP_LO));
-    TTI_STALLWAIT(p_stall::STALL_CFG, p_stall::PACK);
+    TTI_STALLWAIT(p_stall::STALL_CFG, p_stall::PACK | p_stall::THCON);
     if (invert) {
         TTI_WRCFG(p_gpr::ZERO, p_cfg::WRCFG_32b, PCK_EDGE_OFFSET_SEC0_mask_ADDR32);
         TTI_WRCFG(p_gpr_pack::TMP_LO, p_cfg::WRCFG_32b, PCK_EDGE_OFFSET_SEC1_mask_ADDR32);
@@ -72,7 +72,7 @@ inline void load(std::uint32_t zero_rows) {
     TT_SETDMAREG(0, UPPER_HALFWORD(top), 0, HI_16(p_gpr_pack::TMP0));
     TT_SETDMAREG(0, LOWER_HALFWORD(bottom), 0, LO_16(p_gpr_pack::TMP1));
     TT_SETDMAREG(0, UPPER_HALFWORD(bottom), 0, HI_16(p_gpr_pack::TMP1));
-    TTI_STALLWAIT(p_stall::STALL_CFG, p_stall::PACK);
+    TTI_STALLWAIT(p_stall::STALL_CFG, p_stall::PACK | p_stall::THCON);
     TTI_WRCFG(p_gpr_pack::TMP0, p_cfg::WRCFG_32b, TILE_ROW_SET_MAPPING_0_row_set_mapping_0_ADDR32);
     TTI_WRCFG(p_gpr_pack::TMP1, p_cfg::WRCFG_32b, TILE_ROW_SET_MAPPING_1_row_set_mapping_0_ADDR32);
     TTI_NOP;
@@ -88,11 +88,13 @@ inline void uninit() {
 #endif
 
 // Start with edge mask 0 keeping rows and edge mask 1 zeroing them.
+// Call pack_row_select_load before the first pack to initialize both row mappings.
 ALWI void pack_row_select_init() { PACK((indexer_pack_row_select::init())); }
 
 // A set bit zeroes that row in the initial selection. Loading preserves the current inversion.
 ALWI void pack_row_select_load(std::uint32_t zero_rows) { PACK((indexer_pack_row_select::load(zero_rows))); }
 
+// Set invert to pack the complement of the loaded selection.
 ALWI void pack_row_select_use(bool invert) { PACK((indexer_pack_row_select::use(invert))); }
 
 // Restore pass-through packing.
