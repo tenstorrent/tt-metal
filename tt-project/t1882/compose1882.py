@@ -158,13 +158,43 @@ def fl_rows(l):
     return out
 
 
-def fl_ratio(l, ref, which):
+_PAIR = {}
+SEEDS_READ = ["42", "43", "44"]
+
+
+def pair(l, s, ref):
+    """clips.arm of the per-pair read reads/<label>/f1-s<seed>-<ref>.json: one dict per block set, each with
+    ref, clip, ratio and blocks. joint (the tool's 'both') = the 20 % of blocks lowest by the larger of the two
+    clips' motion; strict = blocks in the reference's own stillest 20 % and in the arm's own stillest 20 %;
+    own = each clip on its own stillest 20 %. Three different sets: never print one's count beside another's ratio."""
+    k = (l, str(s), ref)
+    if k not in _PAIR:
+        _PAIR[k] = (((jload(os.path.join(P, "reads", l, "f1-s%s-%s.json" % (s, ref))) or {}).get("clips") or {}).get("arm") or {})
+    return _PAIR[k]
+
+
+SETKEY = {"joint": "both", "strict": "strict", "own": "own"}
+
+
+def fl_set(l, ref, which, field="ratio"):
     v = []
-    for _, sd in fl_rows(l):
-        x = (((sd.get("refs") or {}).get(ref) or {}).get("f1") or {}).get(which) or {}
+    for s, _ in fl_rows(l):
+        x = pair(l, s, ref).get(SETKEY[which]) or {}
         if x.get("ratio") is not None:
-            v.append(x["ratio"])
+            v.append(x.get(field))
     return v
+
+
+def fl_ratio(l, ref, which):
+    return fl_set(l, ref, which)
+
+
+def per_seed(vals, n=2):
+    return " / ".join(f(x, n) if isinstance(x, float) else str(x) for x in vals) if vals else NRY
+
+
+def strict_words(l, ref):   # "1.88 / 1.93 / 2.30 on 601 / 580 / 546 blocks"
+    return "%s on %s blocks" % (per_seed(fl_set(l, ref, "strict")), per_seed(fl_set(l, ref, "strict", "blocks")))
 
 
 def console_count(l, part="f1", key="at_or_under_console_reencoded"):
@@ -292,24 +322,37 @@ L.append("Target 8.0 s per 10 s clip. Record for line-up: task 1868 on the same 
 L.append("")
 L.append("## (b) Still-area flicker (grey levels of 255 a frame; a cell reads ref / arm (ratio))")
 L.append("")
-L.append("| cell | seed | F1 still in both, R6 | F1 own stillest, R6 | F1 still in both, R4 | F1 own stillest, R4 | Console F1 own at crf 23 [as delivered] | at or under Console [as delivered] | F2 own mask: arm, R6, R4, Console at crf 23 [as delivered] (no ratio) | F2 at or under Console [as delivered] | pulse arm, R6, R4 |")
-L.append("|---|---|---|---|---|---|---|---|---|---|---|")
+L.append("F1 by block set. The three sets are different blocks and are never mixed: each cell names its own block count.")
+L.append("")
+L.append("| cell | seed | against | joint set: ref / arm (ratio) [blocks] | strict set: ref / arm (ratio) [blocks] | own stillest: ref / arm (ratio) [blocks each] |")
+L.append("|---|---|---|---|---|---|")
+for l, cell, _, _ in CELLS:
+    for s, sd in fl_rows(l):
+        for ref in sorted(sd.get("refs") or {}):
+            pr = pair(l, s, ref)
+
+            def cs(which):
+                x = pr.get(SETKEY[which]) or {}
+                if x.get("ratio") is None:
+                    return NRY
+                return "%s / %s (%s) [%s]" % (f(x.get("ref"), 3), f(x.get("clip"), 3), f(x.get("ratio"), 3), x.get("blocks"))
+            L.append("| %s | %s | %s | %s | %s | %s |" % (cell, s, ref, cs("joint"), cs("strict"), cs("own")))
+L.append("")
+L.append("Joint set = the 20 % of blocks (754 of 3,772 blocks of 16x16 pixels; the outer ring of blocks is left out) lowest by the larger of the reference's and the arm's motion (the tool's \"still in both\"). Strict set = blocks that are in the reference's own stillest 20 % and in the arm's own stillest 20 % (the count differs per pair). Own stillest = each clip on its own stillest 20 % (754 blocks each, two different sets).")
+L.append("")
+L.append("Console, pixel measure and pulse (one row per cell and seed):")
+L.append("")
+L.append("| cell | seed | Console F1 own at crf 23 [as delivered] | at or under Console [as delivered] | F2 own mask: arm, R6, R4, Console at crf 23 [as delivered] (no ratio) | F2 at or under Console [as delivered] | pulse arm, R6, R4 |")
+L.append("|---|---|---|---|---|---|---|")
 windows = []
 for l, cell, _, _ in CELLS:
     rows = fl_rows(l)
     if not rows:
-        L.append("| %s | %s | | | | | | | | | |" % (cell, NRY))
+        L.append("| %s | %s | | | | | |" % (cell, NRY))
         continue
     for s, sd in rows:
         refs = sd.get("refs") or {}
 
-        def c1(ref, which):
-            e = (refs.get(ref) or {}).get("f1") or {}
-            x = e.get(which) or {}
-            if x.get("ratio") is None:
-                return NRY if ref not in refs else "-"
-            extra = " [%s of %s blocks]" % (e.get("strict_blocks"), e.get("set_blocks")) if which == "both" else ""
-            return "%s / %s (%s)%s" % (f(x.get("ref"), 3), f(x.get("arm"), 3), f(x.get("ratio")), extra)
         any_ref = refs.get("R6") or refs.get("R4") or {}
         f1, f2 = any_ref.get("f1") or {}, any_ref.get("f2_own_mask") or {}
         con = "%s [%s]" % (f(f1.get("console_own_reencoded"), 3), f(f1.get("console_own"), 3)) if f1.get("console_own") is not None else "no Console clip"
@@ -320,24 +363,25 @@ for l, cell, _, _ in CELLS:
         f2yn = "%s [%s]" % (f2.get("at_or_under_console_reencoded"), f2.get("at_or_under_console")) if f2.get("at_or_under_console") else "-"
         pu = "%s, %s, %s" % (f((any_ref.get("pulse_still_amp") or {}).get("arm"), 4), f(((refs.get("R6") or {}).get("pulse_still_amp") or {}).get("ref"), 4),
                             f(((refs.get("R4") or {}).get("pulse_still_amp") or {}).get("ref"), 4))
-        L.append("| %s | %s | %s | %s | %s | %s | %s | %s | %s | %s | %s |" % (cell, s, c1("R6", "both"), c1("R6", "own"), c1("R4", "both"), c1("R4", "own"), con, cyn, f2s, f2yn, pu))
+        L.append("| %s | %s | %s | %s | %s | %s | %s |" % (cell, s, con, cyn, f2s, f2yn, pu))
         w = sd.get("windows_sign_text_leaves")
         if w:
             windows.append("- %s s%s windows (sign text / leaves, own-mask figures as the read prints them): %s" % (
                 cell, s, ", ".join("%s %s" % (k, " / ".join(f(x, 4) if isinstance(x, (int, float)) else str(x) for x in (v if isinstance(v, list) else [v]))) for k, v in w.items())))
 L.append("")
-L.append("Ratio arm / reference, min-max over the seeds read:")
+L.append("Ratio arm / reference by set (joint and own stillest: min-max over the seeds read; strict: seeds %s in that order, with each pair's block count):" % " / ".join(SEEDS_READ))
 for l, cell, _, _ in CELLS:
     if not fl_rows(l):
         L.append("- %s: %s" % (cell, NRY))
         continue
     y, n = console_count(l)
     y2, n2 = console_count(l, "f2")
-    L.append("- %s (%d seeds): against R6 still in both %s, own stillest %s; against R4 still in both %s, own stillest %s. At or under Console at crf 23: F1 yes %d of %d seeds with a Console clip, F2 yes %d of %d." % (
-        cell, len(fl_rows(l)), rng(fl_ratio(l, "R6", "both")), rng(fl_ratio(l, "R6", "own")), rng(fl_ratio(l, "R4", "both")), rng(fl_ratio(l, "R4", "own")), y, n, y2, n2))
+    L.append("- %s (%d seeds): against R6 joint set [754 blocks] %s, strict set %s, own stillest [754 blocks each] %s; against R4 joint set [754 blocks] %s, strict set %s, own stillest [754 blocks each] %s. At or under Console at crf 23: F1 yes %d of %d seeds with a Console clip, F2 yes %d of %d." % (
+        cell, len(fl_rows(l)), rng(fl_ratio(l, "R6", "joint")), strict_words(l, "R6"), rng(fl_ratio(l, "R6", "own")),
+        rng(fl_ratio(l, "R4", "joint")), strict_words(l, "R4"), rng(fl_ratio(l, "R4", "own")), y, n, y2, n2))
 L += windows
 L.append("")
-L.append("R6 = 6-step dense, R4 = 4-step dense, same seed and start noise. Equal encode = x264 crf 23 veryfast from the exported mp4 (task 1801's line). Ratios are given only on blocks still in both clips and on each clip's own stillest blocks (correction of message id 5815); F2 is a figure on each clip's own mask and gets no ratio. 3 seeds is a small sample.")
+L.append("R6 = 6-step dense, R4 = 4-step dense, same seed and start noise. Equal encode = x264 crf 23 veryfast from the exported mp4 (task 1801's line). Ratios are given on the joint set, on the strict set and on each clip's own stillest blocks, each labelled with its set and block count (correction of message id 5815; an earlier copy of this table printed the strict set's block count in brackets beside the joint set's ratio, which project ltx-rt-mac's review found: the figures themselves have not changed, and nothing was rendered again); F2 is a figure on each clip's own mask and gets no ratio. 3 seeds is a small sample.")
 L.append("")
 L.append("## (c) Background (bgstab on the raw exports; a cell reads reference > arm in its own mask)")
 L.append("")
@@ -371,8 +415,13 @@ for l, cell, _, _ in CELLS:
     for s, sd in sorted(((LOOK[l] or {}).get("seeds") or {}).items()):
         fs = sd.get("files") or {}
         if fs:
-            L.append("  - s%s: " % s + " ; ".join("%s %s" % (k, v) for k, v in fs.items()))
+            snd = (fs.get("pair") or "")[:-4] + "-arm-sound.mp4"
+            L.append("  - s%s: " % s + " ; ".join("%s %s" % ("pair (dense clip's sound)" if k == "pair" else k, v) for k, v in fs.items()) +
+                     (" ; pair (arm's sound, same picture) %s" % snd if fs.get("pair") and os.path.isfile(snd) else ""))
 L.append("- identity of every clip: %s/IDENTITY.tsv ; rule: %s/RULE.txt ; crf 23 copies (measure only): %s/enc23/" % (P, P, D))
+L.append("")
+L.append("Sound in the pairs: a pair file `...-dense-left-arm-right.mp4` carries the dense clip's sound only, so it cannot be used to judge the arm's sound. The file `...-dense-left-arm-right-arm-sound.mp4` beside it is the same picture (stream copy) with the arm's sound. This page holds no sound measure of the arms: their sound was not scored or listened to here.")
+L.append("What was looked at: this task read its figures from every frame of the clips (frames 24-242 for flicker) but judged the look from the six-frame sheets and crops, not from full-rate play. Project ltx-rt-mac's review of the A-text copy looked at frames 0 / 8 / 24 / 60 / 120 / 240 of seeds 42-44 only, not at full-rate swim or sound. VBench was not run.")
 L.append("")
 L.append("luma lines are read on raw clips; the serving host corrects them for users")
 write(os.path.join(P, "TABLE.md"), "\n".join(L) + "\n")
@@ -396,8 +445,9 @@ for l, cell, _, case in CELLS:
         parts.append((10, "Seconds %s." % NRY, None))
     if fl_rows(l):
         y, n = console_count(l)
-        parts.append((9, "Still-area flicker arm / 6-step dense: %sx on blocks still in both, %sx on own stillest; arm / 4-step dense: %sx and %sx (%d seeds, equal crf 23)." % (
-            rng(fl_ratio(l, "R6", "both")), rng(fl_ratio(l, "R6", "own")), rng(fl_ratio(l, "R4", "both")), rng(fl_ratio(l, "R4", "own")), len(fl_rows(l))), None))
+        parts.append((9, "Still-area flicker arm / 6-step dense: joint set [754 blocks] %sx, strict set %s, own stillest [754 each] %sx; arm / 4-step dense: joint %sx, strict %s, own %sx (seeds %s, equal crf 23)." % (
+            rng(fl_ratio(l, "R6", "joint")), strict_words(l, "R6"), rng(fl_ratio(l, "R6", "own")),
+            rng(fl_ratio(l, "R4", "joint")), strict_words(l, "R4"), rng(fl_ratio(l, "R4", "own")), " / ".join(s for s, _ in fl_rows(l))), None))
         y2, n2 = console_count(l, "f2")
         parts.append((8, "At or under Console at the same crf 23: block measure yes %d of %d seeds with a Console clip, pixel measure yes %d of %d." % (y, n, y2, n2),
                       "At or under Console: yes %d of %d." % (y, n)))
@@ -483,19 +533,23 @@ M.append("| 4-step dense (same jobs) | %s | %s |" % (mm(twin("t1882bt-served")),
 M.append("")
 M.append("On record: task 1868, 6-step dense 13.95 / 14.70 s, 4-step dense 9.79 / 10.27 s; task 1801, 4-step every block sparse 7.46 / 8.47 s; task 1581 (older tree, first + last), NVIDIA's schedule 12.6-12.9 s against 15.1-15.4 s dense.")
 M.append("")
+CON = []
 M.append("Still-area flicker, arm / dense (1.00 = same; equal x264 crf 23 encode; block measure):")
 M.append("")
-M.append("| cell | vs 6-step dense: still in both | own stillest | vs 4-step dense: still in both | own stillest | at or under Console |")
-M.append("|---|---|---|---|---|---|")
+M.append("| cell | against | joint set [754 blocks] | strict set (seeds %s) | own stillest [754 blocks each] |" % " / ".join(SEEDS_READ))
+M.append("|---|---|---|---|---|")
 for l, cell, _, _ in CELLS:
     if not fl_rows(l):
-        M.append("| %s | %s | | | | |" % (cell, NRY))
+        M.append("| %s | %s | | | |" % (cell, NRY))
         continue
     y, n = console_count(l)
     y2, n2 = console_count(l, "f2")
-    M.append("| %s | %sx | %sx | %sx | %sx | block measure yes %d of %d, pixel measure yes %d of %d |" % (
-        cell, rng(fl_ratio(l, "R6", "both")), rng(fl_ratio(l, "R6", "own")), rng(fl_ratio(l, "R4", "both")), rng(fl_ratio(l, "R4", "own")), y, n, y2, n2))
+    CON.append("%s block measure yes %d of %d, pixel measure yes %d of %d" % (cell, y, n, y2, n2))
+    for ref, name in (("R6", "6-step dense"), ("R4", "4-step dense")):
+        M.append("| %s | %s | %sx | %s | %sx |" % (cell, name, rng(fl_ratio(l, ref, "joint")), strict_words(l, ref), rng(fl_ratio(l, ref, "own"))))
 M.append("")
+M.append("Joint set = the 754 blocks lowest by the larger of the two clips' motion; strict set = blocks in both clips' own stillest 20 %, with its count per seed; own stillest = each clip on its own 754 stillest blocks. They are three different sets.")
+M.append("At or under Console at the same crf 23: " + "; ".join(CON) + ".")
 M.append("Console has clips for some seeds only; counts are over those. Three seeds is a small sample. Task 1581 measured 1.10x (sign text) and 1.21x (leaves) for NVIDIA's schedule on the older tree.")
 M.append("")
 M.append("Background (1.10 is the tool's line, not a verdict of ours):")

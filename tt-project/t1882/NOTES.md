@@ -158,3 +158,40 @@ dense; B-text 8.31 s (2.0-2.4x); B first + last 9.05 s (1.22-1.34x); A first + l
 flicker (1.00-1.07x); A-text 10.96 s (1.77-2.05x of 6-step dense).
 
 Left: nothing but result.json of run 7372 (status done, no_push).
+
+## State at 05:25 PST 12-14 (run 7376: the fix after ltx-rt-mac's review, note b7ca10d916281263)
+
+No device job, no render, no figure moved. What the review found: the earlier table (b) and the ROWS notes printed the
+strict set's block counts in brackets beside the joint set's ratios. The three sets are different things
+(reads/<label>/f1-s<seed>-<R6|R4|twin>.json, clips.arm):
+- joint (`both`): the 754 blocks (20 % of 3,772; outer ring left out) lowest by max(motion_ref, motion_arm);
+- strict: blocks in the reference's own stillest 20 % and in the arm's own stillest 20 % (count differs per pair);
+- own: each clip on its own stillest 754 blocks.
+
+Done:
+- compose1882.py: table (b) is one row per cell, seed and reference with joint [754], strict [count] and own [754 each]
+  as separate figures, for all five cells; Console / F2 / pulse moved to a table of their own; summary lines, MESSAGE.md
+  and notes/ label every figure with its set. A-text strict equals ltx-rt-mac's figures (1.877 / 1.933 / 2.303 on
+  601 / 580 / 546 against 6-step dense; 1.509 / 1.173 / 1.344 on 419 / 410 / 485 against 4-step dense).
+- Sound: look1882.sh makes a second pair file <pair>-arm-sound.mp4 (the pair's picture by stream copy, the arm's
+  sound); pairsound1882.sh made the 15 of them through fasth3-cpu (rc 0). Checked on two pairs: its sound is the arm
+  clip's, the first pair's is the dense clip's, the picture stream is the same. The page says no sound measure of the
+  arms was made.
+- The page records what ltx-rt-mac's review covered: frames 0 / 8 / 24 / 60 / 120 / 240 of seeds 42-44, not full-rate
+  swim or sound.
+- Notes 05:23 PST, each rc 0 (texts: sent/reply-review.txt, sent/rows-fix-1.txt, sent/rows-fix-2.txt, written by
+  rowsfix1882.py): reply to the review 90ce051edb2a17d9; corrected ROWS A-text + B-text as a note and as copy
+  07185b9b325cc10a; corrected ROWS C-text + B-fl + A-fl as a note and as copy fe4777bf4df52d9f.
+- ltx-rt-mac's decision so far (its note): six-forward dense stays the default, Fast a provisional opt-in, voice jobs
+  excluded; the same acceptance packet is completed, no second capture set.
+- Order o932 (the hang of 33060df8d39f with h3-fast-r2v): does not touch this task. Its device jobs ended at
+  04:26 PST, yyz2-d30u08 holds no job of this task, nothing was changed for it.
+
+Corrected ratios arm / dense, seeds 42 / 43 / 44 (joint [754 blocks]; strict [its blocks]):
+- A-text  vs 6-step: 1.80 / 1.77 / 2.05; 1.88 / 1.93 / 2.30 [601 / 580 / 546]. vs 4-step: 1.47 / 1.12 / 1.29; 1.51 / 1.17 / 1.34 [419 / 410 / 485].
+- B-text  vs 6-step: 2.26 / 2.96 / 3.53; 2.58 / 3.73 / 4.11 [392 / 385 / 415]. vs 4-step: 2.05 / 1.96 / 2.41; 2.10 / 2.08 / 2.52 [654 / 627 / 641].
+- C-text  vs 6-step: 3.04 / 4.05 / 3.27; 3.80 / 5.21 / 4.13 [376 / 391 / 394]. vs 4-step: 2.44 / 2.72 / 2.18; 2.77 / 3.07 / 2.36 [404 / 399 / 494].
+- B-fl    vs 6-step: 1.53 / 1.73 / 1.58; 1.65 / 1.82 / 1.68 [516 / 538 / 518]. vs 4-step: 1.22 / 1.34 / 1.32; 1.23 / 1.39 / 1.35 [591 / 577 / 588].
+- A-fl    vs 6-step: 1.00 / 1.07 / 1.03; 1.09 / 1.09 / 1.07 [512 / 518 / 518]. vs 4-step: 0.76 / 0.87 / 0.85; 0.72 / 0.89 / 0.85 [504 / 497 / 492].
+
+Left: result.json of run 7376 (status done, no_push).

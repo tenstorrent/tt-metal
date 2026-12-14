@@ -213,6 +213,10 @@ for s in $SEEDS; do
         fo "pair-s$s" "$P/pairs/$L-s$s-dense-left-arm-right.mp4" ffmpeg -hide_banner -loglevel error -y -threads 2 -i "$tw" -threads 2 -i "$arm" -filter_complex_threads 2 -filter_complex \
             "[0:v]drawtext=textfile=$R/tmp/l-s$s.txt:$dt[l];[1:v]drawtext=textfile=$R/tmp/r-s$s.txt:$dt[r];[l][r]hstack=inputs=2[v]" \
             -map "[v]" -map "0:a?" -c:v libx264 -preset fast -crf 18 -pix_fmt yuv420p -threads 4 -c:a copy -movflags +faststart @TMP@ && man "$s" file pair "$P/pairs/$L-s$s-dense-left-arm-right.mp4"
+        # The pair above carries the dense clip's sound only (-map 0:a), so it cannot be used to judge the arm's sound.
+        # This second file is the same picture (stream copy, no re-encode) with the arm's sound. compose1882.py lists it.
+        [ -s "$P/pairs/$L-s$s-dense-left-arm-right.mp4" ] && fo "pair-arm-sound-s$s" "$P/pairs/$L-s$s-dense-left-arm-right-arm-sound.mp4" ffmpeg -hide_banner -loglevel error -y \
+            -i "$P/pairs/$L-s$s-dense-left-arm-right.mp4" -i "$arm" -map 0:v -map 1:a -c copy -movflags +faststart @TMP@
     else
         man "$s" skip - "no twin: no PSNR, sheet, crops, pair"
     fi
