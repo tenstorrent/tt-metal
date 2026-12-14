@@ -81,13 +81,17 @@ def sandbox(monkeypatch, tmp_path):
     return tmp_path
 
 
-def generate(sandbox, config, run_type, counted_stage=1, profiler=True):
-    """The four thread sources (common section included) of one stage variant, written under the sandbox."""
+def generate(sandbox, config, run_type, counted_stage=1, profiler=True, counters=True):
+    """The four thread sources (common section included) of one stage variant, written under the sandbox.
+
+    counters is what run_perf_test sets for a counters-on build; a counters-off build keeps main's zones.
+    """
     from fuser.kernel_generator import FusedKernelGenerator
 
     global_config = config.global_config
     global_config.regenerate_cpp = True
     global_config.profiler_enabled = profiler
+    global_config.counters_enabled = counters
     global_config.perf_run_type = run_type
     global_config.counted_stage = counted_stage
     with mock.patch.dict(os.environ, {"LLK_HOME": str(sandbox)}):
@@ -203,6 +207,49 @@ def test_common_section_has_counters_header_and_run_type(sandbox, run_type):
         assert f"constexpr auto PERF_RUN_TYPE = PerfRunType::{run_type.name};" in common
 
 
+@pytest.mark.parametrize("run_type", RUN_TYPES, ids=lambda rt: rt.name)
+@pytest.mark.parametrize("name,stage_count", CASES)
+def test_counters_off_build_has_main_zones_and_no_barrier(
+    sandbox, name, stage_count, run_type
+):
+    """No counter scope means no rendezvous barrier at INIT and TILE_LOOP entry and exit: the zones are main's."""
+    config = load_case(name)
+    config.operand_registry.allocate_l1_addresses()
+    assert len(config.pipeline) == stage_count
+
+    off = generate(sandbox, config, run_type, counters=False)
+    for thread, source in off.items():
+        assert "perf_counter_" not in source, thread
+        assert "MEASURE_PERF_COUNTERS" not in source, thread
+        assert "counters.h" not in source, thread
+        assert "PERF_RUN_TYPE" not in source, thread
+        assert source.count('ZONE_SCOPED("INIT")') == stage_count, thread
+        assert source.count('ZONE_SCOPED("TILE_LOOP")') == stage_count, thread
+
+    # Counters-on adds the scopes and the common-section lines, and nothing else.
+    on = generate(sandbox, config, run_type, counters=True)
+    scope = re.compile(
+        r'(MEASURE_PERF_COUNTERS\("\w+"\)|(?:const llk_perf::)?'
+        + OTHER_STAGE_SCOPE
+        + r");?\n"
+    )
+    common = re.compile(
+        r'#include "counters.h"\n|constexpr auto PERF_RUN_TYPE = [^\n]*\n'
+    )
+    for thread, source in on.items():
+        assert common.sub("", scope.sub("", source)) == off[thread], thread
+
+
+def test_counters_enabled_follows_the_run(sandbox, monkeypatch):
+    config = load_case("conv_two_stage")
+    Device(config, monkeypatch)
+    config.run_perf_test(PerfRunType.L1_TO_L1, 1, session_id=SESSION)
+    assert config.global_config.counters_enabled is False
+    monkeypatch.setattr(TestConfig, "ENABLE_PERF_COUNTERS", True)
+    config.run_perf_test(PerfRunType.L1_TO_L1, 1, session_id=SESSION)
+    assert config.global_config.counters_enabled is True
+
+
 def test_functional_build_has_no_counter_scopes(sandbox):
     config = load_case("conv_two_stage")
     config.operand_registry.allocate_l1_addresses()
@@ -221,6 +268,7 @@ def test_other_architectures_open_no_counter_scope():
     for architecture in (ChipArchitecture.WORMHOLE, ChipArchitecture.BLACKHOLE):
         config = SimpleNamespace(
             profiler_enabled=True,
+            counters_enabled=True,
             architecture=architecture,
             counted_stage=1,
             loop_factor=4,
@@ -534,6 +582,43 @@ def test_combine_publishes_the_fused_counters_csv(sandbox, monkeypatch):
         f"{prefix}{suffix}" for suffix in (".csv", ".post.csv", ".counters.csv")
     )
     assert not list((sandbox / "perf_data").glob("*.csv"))
+
+
+def test_run_type_without_counters_part_still_writes_the_timing_master(
+    sandbox, monkeypatch
+):
+    """A run type that writes no counters part must not take the timing master.csv with it, and says so."""
+    from fuser import fuser_config
+    from helpers.logger import logger
+
+    monkeypatch.setattr(TestConfig, "ENABLE_PERF_COUNTERS", True)
+    monkeypatch.setattr(TestConfig, "DUMP_PERF_COUNTERS", True)
+    config = load_case("fpu_elwadd")
+    device = Device(config, monkeypatch)
+    silent = RUN_TYPES[-1]
+
+    def read(counted_zones, launch_token, run_type, run_index, counters, families):
+        if run_type != silent:
+            device.read(
+                counted_zones, launch_token, run_type, run_index, counters, families
+            )
+
+    monkeypatch.setattr(fuser_config, "read_launch_counters", read)
+    messages = []
+    sink = logger.add(lambda message: messages.append(str(message)), level="WARNING")
+    try:
+        run_all_run_types(config, device)
+    finally:
+        logger.remove(sink)
+
+    perf_dir = sandbox / "perf_data"
+    prefix = f"{config.global_config.test_name}_fused_test"
+    names = sorted(p.name for p in perf_dir.glob("*.csv"))
+    assert names == [f"{prefix}.master.csv", f"{prefix}.master.post.csv"]
+    master = pd.read_csv(perf_dir / f"{prefix}.master.csv")
+    for run_type in RUN_TYPES:
+        assert f"mean({run_type.name})" in master.columns
+    assert any(f"{silent.name}.counters.csv" in message for message in messages)
 
 
 def test_counters_without_dump_write_metrics_but_no_counters_csv(sandbox, monkeypatch):

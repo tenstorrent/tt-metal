@@ -178,7 +178,10 @@ class FusedKernelGenerator:
         if global_config.profiler_enabled:
             profiler_include += '#include "profiler.h"\n'
             profiler_include += '#include "perf.h"\n'
-            if global_config.architecture == ChipArchitecture.QUASAR:
+            if (
+                global_config.architecture == ChipArchitecture.QUASAR
+                and global_config.counters_enabled
+            ):
                 profiler_include += '#include "counters.h"\n'
                 profiler_include += (
                     "constexpr auto PERF_RUN_TYPE = "

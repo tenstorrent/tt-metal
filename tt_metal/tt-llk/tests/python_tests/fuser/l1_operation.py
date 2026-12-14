@@ -38,8 +38,10 @@ def counter_scope(config: "GlobalConfig", stage_id: int, name: str) -> str:
 
 
 def _opens_counter_scope(config: "GlobalConfig", name: str) -> bool:
+    # Counters-off kernels keep main's zones, with no scope and so no rendezvous barrier between the operations.
     return (
         config.architecture == ChipArchitecture.QUASAR
+        and config.counters_enabled
         and name in COUNTER_SCOPE_ZONE_NAMES
     )
 

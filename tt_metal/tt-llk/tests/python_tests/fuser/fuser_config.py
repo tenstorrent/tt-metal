@@ -58,6 +58,8 @@ class GlobalConfig:
     quasar_unpack_to_dest: bool = field(default=False, init=False)
     skip_for_perf: bool = False
     counted_stage: int = 1
+    # Set by run_perf_test: the build opens counter scopes. Counters-off builds are generated as on main.
+    counters_enabled: bool = False
 
     @property
     def skip_unpack_init(self) -> bool:
@@ -225,6 +227,7 @@ class FuserConfig(TestConfig):
             TestConfig.ENABLE_PERF_COUNTERS
             and self.global_config.architecture == ChipArchitecture.QUASAR
         )
+        self.global_config.counters_enabled = bool(counters)
         stages = range(1, len(self.pipeline) + 1) if counters else [1]
 
         def select_stage(stage):
@@ -354,8 +357,19 @@ class FuserConfig(TestConfig):
                 )
             if not all(path.exists() for path in parts):
                 return
-            if dump_counters and not all(path.exists() for path in counter_parts):
-                return
+            # Every run type writes its timing part and then its counters part under this lock, so once all timing parts
+            # exist, a counters part that is missing is one a run type never writes. The timing master is written either way.
+            missing_counters = [
+                path.name
+                for path in counter_parts
+                if dump_counters and not path.exists()
+            ]
+            if missing_counters:
+                logger.warning(
+                    "No counters part from {}: writing the timing master.csv of '{}' without the counters master",
+                    ", ".join(missing_counters),
+                    test_name,
+                )
             all_results = [
                 pd.read_csv(path, float_precision="round_trip") for path in parts
             ]
@@ -364,7 +378,7 @@ class FuserConfig(TestConfig):
                     pd.read_csv(path, float_precision="round_trip")
                     for path in counter_parts
                 ]
-                if dump_counters
+                if dump_counters and not missing_counters
                 else []
             )
 
