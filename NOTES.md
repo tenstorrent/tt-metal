@@ -556,3 +556,28 @@ Next step: write them, rsync, mock-mesh compile check if the mock builds kernels
   reply on bc33afe0ae0d1d44's thread with the rows. A `failed` row or exit 124 is the exact failure, not a numerical
   row; exit 124 (hang) also means one urgent note to Quad about the box. Then the op change for control (a) only if
   1:0 or 1:1 is exact and the post-bracket checks pass.
+
+## 05:58 PST 12-14 (run 7384, after its 1st compaction): fixture read, receipts sent, op change starts
+
+- Fixture = broker job 185 on yyz2-d30u08 (05:51 PST, rc 0, 16 s, one core of device 0, compile-time fp32 off; AICLK
+  800 at start / 1350 at end, load1 83.94 / 78.74). Files: `/home/smarton/fasth3/data/flash-drift/t1874/fx/`
+  (`fx-rows-1214-055145.json`, `job.log`). Kernel sha256 61463bd0b39d, driver sha256 e5d21a7e317b.
+- Rows (carried sum over 4 merges, 1024 elements, exact = equal to the fp32 model):
+  - 0:0 bf16 state, FPU mul (today's op): equal to the bf16-rounded model 1024/1024 at all merges; exact 146;
+    max rel err 0.486 %.
+  - 2:0 Float32 state, default unpack, FPU mul (storage-only): merge 0 exact 1024 (packer L1 accumulation of bf16
+    exp tiles into a Float32 buffer keeps full width); merges 1-3 exact 146, max rel 0.162 / 0.257 / 0.277 %.
+  - 1:0 Float32 state, unpack-to-DST Float32, SFPU mul inside the run-time bracket: exact 1024/1024 at all merges;
+    Float32 round trip exact 1024.
+  - 1:1 same with the exp accumulation inside the bracket: exact 1024/1024 at all merges.
+  - All arms: bf16 copy and FPU add pages before and after the bracket bit-equal 1024/1024, non-finite 0, no hang.
+- Reading: Float32 storage alone does not keep the sum (FPU operands are unpacked as bf16 while compile-time fp32
+  is off); the run-time bracket with SFPU arithmetic does, on one core. Not covered: masks, tails, empty chunks,
+  multi-core, multi-Q DRAM state, the max path, NaN/inf, the real op helpers, the final denominator reduction.
+- Sent: chat note "FIRST flash sdpa accum fixture ..." with "TIME flash sdpa accum: real rows about 08:00 PST
+  (estimate)"; reply to ltx-rt-mac on thread bc33afe0ae0d1d44 = note f809ceffbb00d29f (1012 bytes: over the
+  960-character limit of the spec, accepted by the tool; later notes are checked with `wc -c` first). Text in
+  `tt-project/t1874/note-fx-receipt.txt`.
+- Next: the op change for control (a). Source read so far: program factory 2530-2714 (formats and buffers of the
+  carried state), `sdpa_streaming_common.hpp` whole (`salad_correct_fused` 293, `normalize_row_streaming` 431),
+  grep of `compute_streaming.hpp`. Hand off by about 07:20 PST with a `continue:` follow-up for what is left.
