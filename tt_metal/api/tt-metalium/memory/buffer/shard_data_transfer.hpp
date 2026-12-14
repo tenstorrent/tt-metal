@@ -44,6 +44,7 @@ public:
         host_data_ = host_data;
         return *this;
     }
+    // The part of the shard to transfer, the whole shard if unset. Host data starts at its first byte.
     ShardDataTransfer& region(std::optional<BufferRegion> region) {
         region_ = region;
         return *this;

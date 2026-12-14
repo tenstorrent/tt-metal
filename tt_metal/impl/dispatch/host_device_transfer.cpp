@@ -153,7 +153,7 @@ void WriteToDeviceInterleavedContiguous(
 
     auto* device = buffer.device();
     size_t num_banks = buffer.allocator()->get_num_banks(buffer.buffer_type());
-    const size_t first_page = buffer.impl().root_buffer_region().offset / page_size;
+    const size_t first_page = page_size == 0 ? 0 : buffer.impl().root_buffer_region().offset / page_size;
     size_t bank_index = first_page % num_banks;
     size_t data_index = 0;
 
@@ -232,7 +232,7 @@ void ReadFromDeviceInterleavedContiguous(const Buffer& buffer, uint8_t* host_buf
     auto* device = buffer.device();
     size_t num_banks = buffer.allocator()->get_num_banks(buffer.buffer_type());
 
-    const size_t first_page = buffer.impl().root_buffer_region().offset / page_size;
+    const size_t first_page = page_size == 0 ? 0 : buffer.impl().root_buffer_region().offset / page_size;
     size_t host_idx = 0;
     size_t bank_index = first_page % num_banks;
 

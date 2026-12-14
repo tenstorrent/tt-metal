@@ -391,9 +391,9 @@ void MeshCommandQueueBase::enqueue_write_shards_nolock(
         TT_FATAL(
             host_page_stride == 0 || (!is_sharded(buffer.device_local_config().sharding_args.buffer_layout()) &&
                                       experimental::ShardDataTransferGetPinnedMemory(shard_data_transfer) == nullptr &&
-                                      logical_core_filter == nullptr && host_page_stride >= buffer.page_size()),
-            "A host page stride is supported for unpinned writes without a core filter to interleaved buffers, and "
-            "must be at least the page size {}; got {}",
+                                      host_page_stride >= buffer.page_size()),
+            "A host page stride is supported for unpinned writes to interleaved buffers, and must be at least the page "
+            "size {}; got {}",
             buffer.page_size(),
             host_page_stride);
         auto shard_coord = shard_data_transfer.shard_coord();
