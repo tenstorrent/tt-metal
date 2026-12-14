@@ -246,3 +246,28 @@ Left, in order:
    yyz2-d30u08: `calib CASE D.yuv D.mp4 R_FRAMES_DIR R.mp4 OUT{1,2,3}.json $K/rows-v2/<case>.json` (three runs),
    `eps OUT1 OUT2 OUT3 EPS.json`; after all six: `freeze EPS1..EPS6 RULE-v2-author.json`; only then `case ...` per case.
    The first finished R cannot close the freeze; early controls are kept, never written over.
+
+## State at 12:47 PST 12-14 (run 7498 hand-off; this section wins over the ones above)
+
+Sent in this run: reply to ltx-rt-mac 12:38 PST (note 769b46d290e0d708); `TIME a-fl author refs` note 12:46 PST; receipt on
+obligation o937 12:46 PST. Rig details and the table of reads: `author/AUTHOR.md` section 10.
+
+Renders (all six run; none on the project host; nothing of ours on yyz2-d35u02, its stop file stays):
+- ex4 s45, yyz2-c21u08 CPUs 8-31: six forwards about 23:25 PST 12-14 (178.6 s a block beside ex4 s46; 140.7 alone).
+- ex4 s46, yyz2-c21u08 CPUs 0,3-7 (6 threads, detach `ref-ex4-s46c` of run 7498): over 380 s a block (no line by 12:45 PST).
+- ex5 s45, s46, yyz2-c31u02: 253 s a block, about 07:45 PST 12-15.
+- ex2 s45, s46, yyz2-d30u08: 594-938 s a block (held in state T during device jobs); 12-16 to 12-17 if left there.
+
+Wake: `bash tt-project/t1895/probe1895.sh 1797320700` (passes when a render ends, or at 23:45 PST 12-14). At the wake:
+1. Read all six (`bash tt-project/t1895/author/stage1895a.sh status <host>`), ex4 s46's rate first.
+2. When ex4 s45 has ended: move the ex2 pair onto yyz2-c21u08 CPUs 8-19 and 20-31 as AUTHOR.md section 10 says (resume
+   from yyz2-d30u08's saved forward if there is one; ledger entry for the start and for the stop file on yyz2-d30u08).
+   Blocks left at 23:30 PST are about 230 a render for the three slow ones; yyz2-c21u08's 30 cores alone finish them about
+   00:30 PST 12-16. The ex5 pair's two 14-core blocks on yyz2-c31u02 (about 07:45 PST 12-15) take ex4 s46 at its next
+   forward boundary: the TIME note of 12:46 PST says so; a word against it from the coordinator wins. yyz2-d35u02 only
+   after the relayed word of the serving project.
+3. Post a `TIME a-fl author refs:` note with the rates on the new cores (told: firm dates about 01:00 PST 12-15).
+4. ex4 s45's R: decode (AUTHOR.md), then the first control: three `calib` runs and `eps` for ex4-s45 (kept, never written
+   over). The addendum (`freeze`) waits for all six; no `case` run and no A-R figure before it. No verdict of ours.
+5. Rows and the addendum go to ltx-rt-mac only as `ttp note --reply 769b46d290e0d708` or a later note id of theirs
+   (the last one of theirs is ea34e6db1dfd6bb1).
