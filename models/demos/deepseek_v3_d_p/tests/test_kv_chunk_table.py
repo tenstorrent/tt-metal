@@ -377,8 +377,9 @@ def test_mistral_large_4_table_publishes_72_kv_rows_as_stored(tmp_path, monkeypa
     format the runner hands the adapter, the adapter allocates its KVPE cache in it, and config 00 publishes that
     cache as it stores it (scaled FP8: 32 x 704 B rows, the 22,528 B chunk decode's scaled-FP8 cache holds; the bf16
     fallback: 32 x 1152 B, 36,864 B chunks) on 72 rows, one per layer. A KV-sharing consumer is published at its own
-    slot, the mirror of layer 35's KV it writes (decode's mirror_shared_kv), on its own stage's chips. Only the DRAM
-    allocation is faked: a row-major page is its row's bytes padded to Blackhole's 64 B DRAM alignment."""
+    slot, the mirror of layer 35's KV it writes (decode's mirror_shared_kv), on its own stage's chips. Config 01
+    publishes index keys on the same layer axis, only at the 44 full indexers (including all nine KV consumers).
+    Only the DRAM allocation is faked: a row-major page is its row's bytes padded to Blackhole's 64 B DRAM alignment."""
     from models.demos.common.prefill.adapter import PrefillRunParams, get_adapter
     from models.demos.common.prefill.runners import prefill_runner as runner
     from models.demos.deepseek_v3_d_p.reference.mistral_large_4_config import mistral_large_4_hf_config
@@ -460,23 +461,44 @@ def test_mistral_large_4_table_publishes_72_kv_rows_as_stored(tmp_path, monkeypa
             is_last_rank=False,
             dflash_enabled=False,
         ),
-        kv_table_layer_rows=lambda _: None,
+        kv_table_layer_rows=lambda layouts: TtPrefillRuntime.kv_table_layer_rows(runtime, layouts),
     )
     runtime._dflash_table_args = lambda *a: TtPrefillRuntime._dflash_table_args(runtime, *a)
     path = TtPrefillRuntime.build_kv_chunk_table(runtime, caches, str(tmp_path / "ml4.pb"), stage_layouts=stage_layouts)
     table = ttnn.experimental.disaggregation.import_from_protobuf_file(path)
 
     assert [table.config_name(i) for i in range(table.num_configs())] == ["00", "01"]
-    cfg = table.config(0)
-    assert (cfg.num_layers, cfg.chunk_n_tokens, cfg.chunk_size_bytes) == (72, 32, 32 * row_bytes)
-    _, rows = _config_contents(table, 0)
-    runs = stage.chunk // 32
-    assert any(not kv_sharing.owns_kv(hf_config, layer) for layer in range(72))
-    published = set()
-    for layer in range(72):
-        locs = rows[(layer, 0)]
-        assert len(locs) == runs and all(size == 32 * row_bytes for _, size, _ in locs), layer
-        assert not set(locs) & published, f"layer {layer} shares a chunk with another layer"
-        published |= set(locs)
-        # Every layer, consumers included, on its own stage's chips (mesh id = stage rank).
-        assert all(chips[0][0].startswith(f"FabricNodeId(M{int(layer >= cut)},") for _, _, chips in locs), layer
+    # Full indexers from the checkpoint's text_config.indexer_types, independent of the runtime's reuse predicate.
+    index_layers = [
+        *range(17),
+        *(19, 20, 23, 24, 27, 28, 31, 32),
+        *(35, 36, 39, 40, 43, 44, 47, 48, 51, 52, 55, 56, 59, 60, 63, 64, 67, 68, 71),
+    ]
+    assert full == [0, 25, 44]
+    consumers = [layer for layer in range(72) if not kv_sharing.owns_kv(hf_config, layer)]
+    assert consumers == [39, 43, 47, 51, 55, 59, 63, 67, 71]
+
+    # One 32-token index-key chunk holds four 32x32 BFP8 tiles.
+    for config_id, layers, chunk_bytes in [(0, list(range(72)), 32 * row_bytes), (1, index_layers, 4 * 1088)]:
+        cfg = table.config(config_id)
+        assert (cfg.num_layers, cfg.chunk_n_tokens, cfg.chunk_size_bytes) == (72, 32, chunk_bytes)
+        _, rows = _config_contents(table, config_id)
+        populated = [layer for layer in range(72) if any(size for _, size, _ in rows[(layer, 0)])]
+        assert set(consumers) <= set(populated)
+        assert populated == layers
+        published = set()
+        for dense, layer in enumerate(layers):
+            locs = rows[(layer, 0)]
+            assert len(locs) == stage.chunk // 32 and all(size == chunk_bytes for _, size, _ in locs), layer
+            rank = int(layer >= cut)
+            assert all(
+                len(chips) == 1 and chips[0][0].startswith(f"FabricNodeId(M{rank},") for _, _, chips in locs
+            ), layer
+            locations = {(addr, chips) for addr, _, chips in locs}
+            assert len(locations) == len(locs) and not locations & published, (config_id, layer)
+            published.update(locations)
+            # A swap within a stage preserves both the populated rows and their distinctness. Pin each row's
+            # first chunk: 2560 tokens on 16 chips gives five 32-token chunks per chip, striped over eight banks.
+            layout = stage_layouts[config_id][rank]
+            offset, bank = divmod((dense - layout["first_layer"]) * 5, 8)
+            assert locs[0][0] == (bank << 32) | (layout["base_addr"] + offset * chunk_bytes), (config_id, layer)

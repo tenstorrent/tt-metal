@@ -313,21 +313,6 @@ def test_each_stage_allocates_a_kvpe_slot_per_layer_and_an_index_slot_per_full_l
     assert index_layers == stage_full and sum(index_layers) == 72 - len(SHARED_INDEXER_LAYERS)
 
 
-def test_the_table_publishes_every_consumer_on_its_own_rows():
-    """The migration table keeps the model's layer axis: a KV-sharing consumer owns its KVPE slot like any layer
-    (TtPrefillRuntime.kv_table_layer_rows maps nothing), and the index-key config lists every full-indexer layer,
-    consumers included, in the count the caches are sized to."""
-    from models.demos.deepseek_v3_d_p.tt.mla.indexer import full_indexer_rank, indexer_layer_is_reused
-    from models.demos.deepseek_v3_d_p.tt.tt_prefill_runtime import TtPrefillRuntime
-
-    hf_config = get_adapter("mistral_large_4").load_hf_config()
-    assert TtPrefillRuntime.kv_table_layer_rows(None, None) is None
-    # build_kv_chunk_table's index_layer_ids over the model's layers
-    index_layer_ids = [l for l in range(72) if not indexer_layer_is_reused(hf_config, l)]
-    assert set(KV_CONSUMER_LAYERS) <= set(index_layer_ids)
-    assert len(index_layer_ids) == full_indexer_rank(hf_config, 72) == 72 - len(SHARED_INDEXER_LAYERS)
-
-
 # ---------------------------------------------------------------------------------------------------
 # ttMLA itself refuses what it does not compute, so a layer built straight from the config (not through
 # adapter.build_runtime) cannot run as a different layer.
