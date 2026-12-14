@@ -176,3 +176,13 @@ Next, in order:
   19:10 PST, first + last about 22:10, 4-step text about 00:10, first + last about 02:15 (noted at 16:55 PST).
 - Forward 1 of the 4-step reference equals forward 1 of the 6-step one (same input, same timestep; only r differs).
 - Budget: $85 for the whole task, about $45 left at 16:57 PST for this run and every later wake: keep wakes lean.
+
+## 17:00 PST 12-13 (run 7104, after the 4th compaction)
+- Posted: note "CARD flash 4-step grid" (authors' schedule.py:24-29 = our pipeline_minimax_h3_flash.py:76-80).
+- Three detached jobs of run 7104 (rc and log in tt-project/state/runs/7104/): `devtext4` (device dump, 4 forwards,
+  text; started on the box 16:57:39 PST as t1792text4-1214005736), `devfl4` (same for first + last; waits for the
+  lock), `rows1` (`rows1792.sh put`, then `rows1792.sh cmp text`: forward 1 of the text reference against our arms;
+  waits for the cpu lock).
+- Next: read each rc (`ttp detach --check <rc>`), record box hours per device job, post rows1's forward-1 row,
+  `rows1792.sh small text` once to check the clip-name key of rows.jsonl for `clips`, then hand off `waiting` on
+  ref-text-s42/DONE with `on_pass_cmd` `ttp lock --cpu yyz2-c21u08 -- bash tt-project/t1792/rows1792.sh all text`.
