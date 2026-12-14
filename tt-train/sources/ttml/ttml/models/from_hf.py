@@ -30,7 +30,8 @@ from pathlib import Path
 from types import SimpleNamespace
 from typing import Any, Callable, Mapping, Optional
 
-from .hf_layout import HfCheckpoint, HfTensors, load_hf
+from ttml.distributed_checkpointing.formats import hf as hf_format
+from ttml.distributed_checkpointing.formats.hf import HfCheckpoint, HfTensors
 
 _DEEPSEEK = ("deepseek_v3", "deepseek_v2", "deepseek")
 
@@ -48,7 +49,7 @@ class HfArchitecture:
         layout: ``layout(config, parameter_names=None)``: each parameter's HF tensors (``HfTensors``). The one table
             the checks, the load and the HF and PEFT exports all read. Needs no device.
         load: ``load(model, hf_dir, config)``: load the checkpoint into *model*, returning its ``LoadResult``. None
-            loads with ``ttml.models.hf_layout.load_hf`` over ``layout``.
+            loads with ``ttml.distributed_checkpointing.formats.hf.load`` over ``layout``.
         check_tensor_parallel: ``check_tensor_parallel(config, tp_size)``: raise ``ValueError`` unless *tp_size*
             devices can split the model. None for a model with no tensor parallel, which ``check_hf`` then refuses.
             With it, ``from_hf`` sets the config's ``tp_strategy`` (a dataclass field) before building.
@@ -125,7 +126,7 @@ class HfModelSpec:
 @dataclass
 class HfModel:
     """A model ``from_hf`` built: ``model`` is what trains (a ``LoraModel`` with LoRA), ``base`` the model under it,
-    ``layout`` the base model's HF table (for ``export_hf`` and ``export_peft``)."""
+    ``layout`` the base model's HF table (for ``hf.export`` and ``export_peft``)."""
 
     model: Any
     base: Any
@@ -264,7 +265,7 @@ def from_hf(
     if architecture.load is not None:
         loaded = architecture.load(base, hf_dir, spec.config)
     else:
-        loaded = load_hf(base, architecture.layout(spec.config, base.parameters()), hf_dir)
+        loaded = hf_format.load(base, hf_dir, spec=architecture.layout(spec.config, base.parameters()))
     if loaded.left_at_init:
         names = "".join(f"\n  {name}" for name in loaded.left_at_init[:8])
         raise RuntimeError(
