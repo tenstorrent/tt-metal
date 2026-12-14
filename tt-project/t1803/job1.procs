@@ -1,0 +1,8 @@
+# t1803, the device check of the landing head efeadf7e9c7d on yyz2-d30u08 (one job, body 570 s at most).
+# card: the card file at 2 small + 2 full with voice A on the man scene, seeds 44, 42, 43 (job 5's rows), then the
+# ceiling arm: one pass at 6 forwards with voice B on the woman scene, the same seeds.
+# plain: one plain clip (no split keys, no voice) on the landing head; tipplain: the same clip on the tree of
+# today's ltx-rt tip 608e213b7de3 (a process named tip* runs on that tree and writes to out/<label>-tip).
+card ref2va card manfl-10-f2r2-2p-va-s44-w,manfl-10-f2r2-2p-va-s44,manfl-10-f2r2-2p-va-s42,manfl-10-f2r2-2p-va-s43,womfl-10-f6-eu-vb-s44-w,womfl-10-f6-eu-vb-s44,womfl-10-f6-eu-vb-s42,womfl-10-f6-eu-vb-s43
+plain t2va v1t manfl-10-f4-eu-s44-w,manfl-10-f4-eu-s44
+tipplain t2va v1t manfl-10-f4-eu-s44-w,manfl-10-f4-eu-s44
