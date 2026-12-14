@@ -17,10 +17,12 @@
 #include "experimental/kernel_args.h"
 #include "compute_common.hpp"
 #ifndef ARCH_QUASAR
-// The streaming compute path uses LLK primitives not available on Quasar (matmul_block_no_mop,
-// exp_packthread_tile, *_custom, mm_no_mop_*), so it is neither compiled nor selected there — Quasar
-// forces the non-streaming path (factory: use_streaming_compute=false on Quasar). See the guarded
-// streaming branch in kernel_main() below.
+// The streaming compute path is neither compiled nor selected on Quasar — Quasar forces the
+// non-streaming path (factory: use_streaming_compute=false on Quasar). See the guarded streaming
+// branch in kernel_main() below. The custom APIs it calls (matmul_block_no_mop, mm_no_mop_*,
+// reduce_block_max_row_*_runtime, sub_tiles_bcast_cols_custom) have Quasar implementations; the
+// known remaining blocker is pack-thread exp (exp_packthread_tile is not provided on Quasar).
+// compute_streaming.hpp has not been built for Quasar yet, so enabling it may surface more gaps.
 #include "compute_streaming.hpp"
 #endif
 
