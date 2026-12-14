@@ -487,3 +487,29 @@ Nothing built or sent yet in this run. Fixture for control (a), one `ttnn.generi
 Facts found: the staged build tree `$B` on the box has no `tests/` folder; test kernels resolve from `$W` (TT_METAL_KERNEL_PATH=$W in devjob1874.sh), which has `tests/tt_metal/tt_metal/test_kernels/dataflow/reader_situ_glu.cpp`. Broker state is `tt-device-mcp status` (no `queue-status`). The compute-kernel sentinel is off by default: every unpack/math/pack format change is an explicit call. DST holds 4 tiles in 32-bit mode.
 Files to write: `tt-project/t1874/fx_carried_stats.cpp` (kernel, goes to `$W/tests/tt_metal/tt_metal/test_kernels/compute/fx1874_carried_stats.cpp`), `fx_carried_stats.py` (driver), `fxjob1874.sh` (box-side job).
 Next step: write them, rsync, mock-mesh compile check if the mock builds kernels, then lint + occupancy + `tt-device-mcp status` (no other job running or waiting: order o932's hang reproduction has the way), send through the kit with `-t` 240. Hand off by 06:32 PST.
+
+## 05:40 PST 12-14 (run 7371, after the 6th compaction): delta contract read, fixture kernel on disk
+
+- Coordinator update 05:28 PST: ltx-rt-mac's note bc33afe0ae0d1d44 (05:08 PST) with the delta contract
+  `/home/smarton/work/ltx-rt-mac/t469/run2471/implementation-contract.md` (read). It selects the carried-sum arithmetic
+  plus denominator-reduction bundle, fixture first; keeps Float32 stats layout, QK/PV outside the fp32 region; wants
+  the three-thread phase protocol documented, separate storage-only and arithmetic identities, the SFPU reduction tree
+  written down, the fp32-denominator conversion boundary named, memory measured. Answer goes by
+  `ttp note --reply bc33afe0ae0d1d44` (what I build, what I could not keep and why). Chat gets a one-line
+  `TIME flash sdpa accum:` note with the true time.
+- User order o932 came again (user msgs 5867, 5875): it is task 1891's. What it changes here: my fixture job stays
+  short (-t 240), preemptable, sent only when no other job runs or waits on yyz2-d30u08.
+- `tt-project/t1874/fx_carried_stats.cpp` written (untested): MODE 0 bf16 state + FPU rescale; MODE 2 Float32 state,
+  default unpack, FPU rescale (storage only); MODE 1 Float32 state unpacked to DST, SFPU mul in the run-time bracket,
+  packer told the 32-bit source by `_llk_pack_reconfig_data_format_<true>`; EXPB=1 also accumulates exp tiles in the
+  bracket; Float32 state pages are dumped word for word on the pack thread (`fx_raw_page`). Input pages
+  N = 1 + M*(E+1) + 1 on c_0 (Float32) and c_1 (bf16); output pages M + 5 on c_16 (Float32):
+  [pre copy, pre add, round trip, state_0..state_{M-1}, post copy, post add].
+- Driver values: M=4, E=4; per-element scale S; exp tiles [1, 2^-9, 2^-9, 2^-10]*S; factors 0.5, 0.75, 0.625;
+  exact states s, 1.5 s, 2.125 s, 2.328125 s with s = 1029/1024 (fp32 exact); bf16 model 1, 1.5, 2.125, 2.328125.
+- Source fact against the delta's "toggles MATH/PACK, not an UNPACK barrier": in this tree
+  `enable_fp32_dest_acc()` is UNPACK `llk_unpack_wait_fp32_dest_acc(true)`, MATH `llk_math_set_fp32_dest_acc(true)`,
+  PACK `llk_pack_wait_fp32_dest_acc(true)` (compute_kernel_hw_startup.h 143-204). What the waits wait on is not read yet.
+- Next step: write `fx_carried_stats.py` and `fxjob1874.sh` (design in the 05:29 section), rsync to
+  yyz2-d30u08 (`$W/tests/tt_metal/tt_metal/test_kernels/compute/fx1874_carried_stats.cpp`), lint + occupancy +
+  `tt-device-mcp status`, send through the kit with -t 240. Hand off by 06:32 PST.
