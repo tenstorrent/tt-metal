@@ -72,6 +72,10 @@ void kernel_main() {
 #endif
             tile_regs_commit();
             tile_regs_wait();
+#ifdef SFPU_OP_PACK_CHAIN_0
+            // SFPU ops on the pack thread (e.g. exp_packthread_tile), over the tile the math thread just committed.
+            SFPU_OP_PACK_CHAIN_0
+#endif
             pack_tile(0, out_id);
             buff_in.pop_front(1);
             tile_regs_release();

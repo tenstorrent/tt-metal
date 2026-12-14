@@ -37,6 +37,8 @@
 //   - the Fp32 scale s: held against the host's exp(x * s), the product rounded to fp32;
 //   - the Bf16 scale s >> 16 and the Fp32 scale s & 0xFFFF0000: bit-identical. The kernels multiply by the same
 //     value two ways, the Bf16 one by an SFPMULI immediate and the Fp32 one by an SFPMUL with the scale in a register.
+// exp_packthread_tile then runs the Fp32 scale s and the Bf16 scale s >> 16 on the pack thread, after the math thread
+// commits the copied tile, and must match the math-thread exp_tile bit for bit.
 // fp32 DEST takes the unpack-to-dest path from Float32 CBs; bf16 DEST uses Float16_b CBs and inputs exact in bf16.
 // The inputs times s stay inside [-80, 80], where the fp32 DEST exp is within 2e-6 of the host and the bf16 DEST
 // exp within 1 %. With the scale cut to fp16b, |x * s| up to 80 misses the golden by up to 30 % (s = log2(e)).
@@ -99,12 +101,14 @@ std::vector<uint32_t> unpack_bf16(const std::vector<uint32_t>& packed) {
     return fp32_bits;
 }
 
-// SFPU_OP_CHAIN_0 over the input on one core; input and output as fp32 bit patterns.
+// The chain over the input on one core, as SFPU_OP_CHAIN_0 on the math thread or, with pack_thread, as
+// SFPU_OP_PACK_CHAIN_0 on the pack thread; input and output as fp32 bit patterns.
 std::vector<uint32_t> run_chain(
     const std::shared_ptr<distributed::MeshDevice>& mesh_device,
     const std::vector<uint32_t>& input,
     bool fp32_dest,
-    const std::string& chain) {
+    const std::string& chain,
+    bool pack_thread = false) {
     auto& cq = mesh_device->mesh_command_queue();
     const auto zero_coord = distributed::MeshCoordinate(0, 0);
     const auto device_range = distributed::MeshCoordinateRange(zero_coord, zero_coord);
@@ -154,7 +158,8 @@ std::vector<uint32_t> run_chain(
             .unpack_to_dest_mode = unpack_to_dest_mode,
             .math_approx_mode = false,
             .compile_args = {kNumTiles, kPerCoreBlockDim},
-            .defines = {{"SFPU_OP_EXP_INCLUDE", "1"}, {"SFPU_OP_CHAIN_0", chain}}});
+            .defines = {
+                {"SFPU_OP_EXP_INCLUDE", "1"}, {pack_thread ? "SFPU_OP_PACK_CHAIN_0" : "SFPU_OP_CHAIN_0", chain}}});
 
     std::vector<uint32_t> in_host = fp32_dest ? input : pack_bf16(input);
     distributed::WriteShard(cq, in_buffer, in_host, zero_coord);
@@ -179,6 +184,35 @@ std::string exp_tile_fp32_scale_chain(uint32_t scale_fp32) {
         "exp_tile_init(); exp_tile<false, true, InputClamping::ClampToNegative, 8, DST_ACCUM_MODE, ScaleDType::Fp32>"
         "(0, VectorMode::RC, 0x{:08x}u);",
         scale_fp32);
+}
+
+// exp_packthread_tile, then a wait for the SFPU before the pack reads DEST.
+std::string exp_packthread_chain(uint32_t scale, bool fp32_scale) {
+    return fmt::format(
+        "exp_packthread_tile_init(); exp_packthread_tile<false, true, InputClamping::ClampToNegative, 8, "
+        "DST_ACCUM_MODE, ScaleDType::{}>(0, VectorMode::RC, 0x{:x}u); "
+        "PACK(TTI_STALLWAIT(p_stall::STALL_PACK, p_stall::WAIT_SFPU));",
+        fp32_scale ? "Fp32" : "Bf16",
+        scale);
+}
+
+// Elements where a and b differ, logging the first few.
+size_t count_bit_mismatches(
+    const std::vector<uint32_t>& a,
+    const std::vector<uint32_t>& b,
+    const std::string& what,
+    const char* a_name,
+    const char* b_name) {
+    size_t mismatches = 0;
+    for (size_t i = 0; i < a.size(); ++i) {
+        if (a[i] != b[i]) {
+            if (mismatches < kMaxReportedMismatches) {
+                log_error(tt::LogTest, "{}: element {}: {} 0x{:08x}, {} 0x{:08x}", what, i, a_name, a[i], b_name, b[i]);
+            }
+            ++mismatches;
+        }
+    }
+    return mismatches;
 }
 
 void check_exp_scaled(const std::shared_ptr<distributed::MeshDevice>& mesh_device, bool fp32_dest, uint32_t scale) {
@@ -220,22 +254,17 @@ void check_exp_scaled(const std::shared_ptr<distributed::MeshDevice>& mesh_devic
     const auto via_scaled = run_chain(mesh_device, input, fp32_dest, exp_tile_fp32_scale_chain(scale & 0xFFFF0000u));
     ASSERT_EQ(via_exp_tile.size(), input.size());
     ASSERT_EQ(via_scaled.size(), input.size());
-    size_t api_mismatches = 0;
-    for (size_t i = 0; i < input.size(); ++i) {
-        if (via_exp_tile[i] != via_scaled[i]) {
-            if (api_mismatches < kMaxReportedMismatches) {
-                log_error(
-                    tt::LogTest,
-                    "{}: element {}: Bf16 scale 0x{:08x}, Fp32 scale 0x{:08x}",
-                    what,
-                    i,
-                    via_exp_tile[i],
-                    via_scaled[i]);
-            }
-            ++api_mismatches;
-        }
-    }
-    EXPECT_EQ(api_mismatches, 0u);
+    EXPECT_EQ(count_bit_mismatches(via_exp_tile, via_scaled, what, "Bf16 scale", "Fp32 scale"), 0u);
+
+    // exp_packthread_tile on the pack thread against exp_tile on the math thread, for both encodings.
+    const auto pack_fp32 = run_chain(
+        mesh_device, input, fp32_dest, exp_packthread_chain(scale, /*fp32_scale=*/true), /*pack_thread=*/true);
+    const auto pack_bf16 = run_chain(
+        mesh_device, input, fp32_dest, exp_packthread_chain(scale >> 16, /*fp32_scale=*/false), /*pack_thread=*/true);
+    ASSERT_EQ(pack_fp32.size(), input.size());
+    ASSERT_EQ(pack_bf16.size(), input.size());
+    EXPECT_EQ(count_bit_mismatches(pack_fp32, scaled, what, "pack thread Fp32", "math thread Fp32"), 0u);
+    EXPECT_EQ(count_bit_mismatches(pack_bf16, via_exp_tile, what, "pack thread Bf16", "math thread Bf16"), 0u);
 }
 
 void check_all_scales(const std::shared_ptr<distributed::MeshDevice>& mesh_device, bool fp32_dest) {
