@@ -74,3 +74,15 @@ Next steps, in order:
   its result, then `tt-project/t1823/post-land.sh` (landed note, serve line if my commit is the tip, note to sulphur,
   SENT note; markers in `/home/smarton/fasth3/data/flash-4dense-guard/post/`). If it is still refused: hand off so the
   review lands the code commit, with `post-land.sh` as the step after the landing.
+
+## State at 20:05 PST 12-13 (hand-off: the review lands the code, then `post-land.sh`)
+
+- ltx-rt moved to 232250cdd29c (keyframe VAE rows, no Flash file). Task branch rebased onto it: the code commit is now
+  7927a5153b70 (same patch as ec4e4c36866e, on which the device job ran); the land branch points at it. On the rebased
+  head: Flash + prompt-reuse tests 100 passed; `ttp checks --target origin/ltx-rt` 4 checks passed on eefd55dcbde7.
+- A third `ttp push --detach` at 19:57 PST was refused the same way. No answer to the missing-entry note by 20:05.
+- 20:01 PST: note b38a0453f53a5c00 to sulphur: the request for its worker-start seconds with the split voice warm-up key
+  (time-bound to its proof), the tests commit 38482fb60f57, and that the guard is device-checked but not on ltx-rt yet.
+- Left after the landing: `tt-project/t1823/post-land.sh` (`--probe`: exit 0 once the commit is on ltx-rt). It sends the
+  landed note, moves the serve line only if the commit is the tip, sends sulphur the commit, then the SENT note.
+  Markers and log: `/home/smarton/fasth3/data/flash-4dense-guard/post/`.
