@@ -184,7 +184,8 @@ class Hy4Adapter(GLM53Adapter):
         mesh. On a 32-chip mesh it refuses a chunk size that would write any other block."""
         from models.demos.deepseek_v3_d_p.tt.hy4.kv_cache import hy4_stripe
 
-        return hy4_stripe(params.mesh_shape, params.sp_axis, params.chunk_size)
+        # (cache_chunk: a stack of fewer rows a pass that keeps the caches in the stripe of cache_chunk)
+        return hy4_stripe(params.mesh_shape, params.sp_axis, getattr(params, "cache_chunk", 0) or params.chunk_size)
 
     @property
     def kvpe_fp8_rounding(self):

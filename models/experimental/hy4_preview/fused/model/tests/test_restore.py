@@ -18,6 +18,14 @@ the rung's chips. Then, on the board:
   4. 20 launches back to back: the time of one
 The semaphores' values cannot be read from the host: they are covered where a step follows the restore
 (tests/test_coexist.py).
+
+test_rest_ranges: the arena's ranges at rest with the attention's forms that keep words from one launch to the next
+(AttnLayer.rest_ranges: Xa as one op, the streaming pre hub). They must be in the restore's plan (Stack.declare_arena;
+Stack.make_restore refuses a plan without them); on the board the restore zeroes them under the host's random bytes.
+The fault this guards: with HY4_P1_XA1=1 the serving form (PrefillDecodeModel) gave NaN logits from the first decode
+pass after a prefill pass, the plain DecodeModel being right (serve/tests/test_board_engine.py stage golden,
+2026-11-28): the stack's replay writes over the arena, the restore zeroed the status words only, and the fan-out took
+the bytes left in its counter cells for arrivals.
 """
 
 import time
@@ -27,6 +35,8 @@ import torch
 from loguru import logger
 
 import ttnn
+from models.experimental.hy4_preview.fused.layer_attn import program as A
+from models.experimental.hy4_preview.fused.model import hostwrites
 from models.experimental.hy4_preview.fused.model import reserve as RS
 from models.experimental.hy4_preview.fused.model.program import is_mock
 from models.experimental.hy4_preview.fused.model.restore import Restore
@@ -136,5 +146,64 @@ def test_restore(mesh_device, rung):
             f"HY4_MK11 restore [{rung}]: 20 launches back to back from the host: {each * 1e3:.0f} us each (untraced: with the host's dispatch)"
         )
         assert not hw.verify(mesh, ranges_only=True, chips=chips)
+    finally:
+        r.free()
+
+
+@galaxy
+@pytest.mark.parametrize("rung", list(RUNGS))
+def test_rest_ranges(mesh_device, rung, expect_error):
+    mesh = mesh_device
+    coords = RUNGS[rung]
+    st = build_random(
+        mesh, 2, attn_kwargs=dict(xa1=True, xstream=True), **({} if coords is None else {"chips": coords})
+    )
+    hw, a = st.hw, st.a
+    assert a.xa1, "Xa as one op is off in this build (it needs the folded lane sum on an 8-row layout)"
+    cells = (A.QUERY_HUB, A.A_XA1_CNT, A.CHIPS * 64)
+    arm = (A.PRE_HUB, A.A_PRE_XARM, 128)
+    want = [cells] + ([arm] if a.xstream else [])  # (x as two ops, HY4_LINK2 >= 4: the hub does not stream)
+    assert a.rest_ranges() == want, a.rest_ranges()
+    entry = hw.live()[hostwrites._address(a.arena)]
+    assert all(r in entry.scratch[0] for r in want), entry.scratch
+    # a plan without them is refused (what a re-declaration by hand, or a program set added later, would give)
+    declared = entry.scratch
+    entry.scratch = ([r for r in declared[0] if r not in want], declared[1])
+    with expect_error(AssertionError, "a restore must zero"):
+        st.make_restore(chips=coords)
+    entry.scratch = declared
+    hw.mark_per_step(a.rope, a.streams)
+    r = st.make_restore(chips=coords)
+    for core, offset, n in want:
+        assert (entry.address + offset, n) in r.zero[tuple(core)], (core, offset, n, r.zero[tuple(core)])
+    logger.info(f"HY4_MK11 rest ranges [{rung}]: the arena at rest: {entry.scratch[0]}; {r.summary()}")
+    try:
+        if is_mock():
+            r.launch()
+            return
+        chips = list(range(mesh.get_num_devices())) if coords is None else [st.topo.chip(c) for c in coords]
+        garbage(mesh, hw, chips)
+        some = [c for c in st.topo.chips][:4]
+        before = {c: a.read_arena(c) for c in some}
+        dirty = sum(sum(1 for v in a.read_xa1(c, before[c])["counters"] if v) for c in some)
+        logger.info(
+            f"HY4_MK11 rest ranges [{rung}]: after the host's random bytes {dirty} of {len(some) * A.CHIPS} counter cells "
+            f"of {len(some)} chips are not zero"
+        )
+        assert dirty == len(some) * A.CHIPS, "the random bytes did not land in the counter cells"
+        r.launch()
+        ttnn.synchronize_device(mesh)
+        bad = hw.verify(mesh, ranges_only=True, chips=chips)
+        assert not bad, bad[:8]
+        for c in some:
+            image = a.read_arena(c)
+            counters = a.read_xa1(c, image)["counters"]
+            assert not any(counters), (c, counters)
+            if a.xstream:
+                assert not a.read_xstream(c, image)[0], f"chip {c}: the pre hub's arm word survived the restore"
+        logger.info(
+            f"HY4_MK11 rest ranges [{rung}]: after ONE launch of the restore the counter cells are zero and no pre hub is "
+            f"armed on {len(some)} chips; every registered tensor at rest"
+        )
     finally:
         r.free()

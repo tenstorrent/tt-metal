@@ -97,6 +97,21 @@ inline bool grid_mcast_inc(
     return true;
 }
 
+// The word at `addr` of every core of the grid rectangle set to `value` by one 4-byte multicast write issued behind
+// whatever this core multicast before it (the same command buffer and route: it lands after it), in place of a
+// multicast atomic issued once the data's acknowledgements are in. `stage`: 4 writable bytes of this core's L1 at
+// the destination's offset in the 16-byte word, not rewritten before the command buffer is free again. For words
+// whose readers only compare (>= 1) and clear, and whose only writer is this core.
+inline bool grid_mcast_word(
+    uint32_t x0, uint32_t y0, uint32_t x1, uint32_t y1, uint32_t addr, uint32_t value, uint32_t stage, uint32_t dests) {
+    if (!write_buf_free()) {
+        return false;
+    }
+    reinterpret_cast<volatile tt_l1_ptr uint32_t*>(stage)[0] = value;
+    noc_async_write_multicast_one_packet(stage, grid_mcast_addr(x0, y0, x1, y1, addr), 4, dests);
+    return true;
+}
+
 // Wait (bounded) for the hub's release and clear this core's release words for the next launch.
 inline bool wait_release() {
     volatile tt_l1_ptr uint32_t* go = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(sem(SEM_GO));

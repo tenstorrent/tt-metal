@@ -50,7 +50,21 @@ void kernel_main() {
     constexpr uint32_t SL = get_compile_time_arg_val(6);
 
     constexpr bool transpose = false;
+#ifdef HY4_DOWN_SHARED  // layout.py order "shared": a block is K-major, the core's columns per K tile
+                        // (stream_reader.cpp)
+    constexpr bool read_transposed = false;
+#else
     constexpr bool read_transposed = true;  // column-major weights
+#endif
+#if ROWS == 16
+    // 16 token rows (program.py rows=16): the activation and the output are [16, 32] tiles through hifi_mm16 (one
+    // pass over the weights for the 16 rows; a whole 32-row DEST slot per output tile, nothing to merge)
+    constexpr auto dest_layout = CustomMmDestLayout::Dense;
+    static_assert(cols <= 16, "the output tiles of a core stay in DST (16 FP32 slots of 32 rows)");
+    static_assert(!transpose, "hifi_mm16 has no transposed in1");
+    constexpr uint32_t passes = HY4_FID_PASSES;
+    hifi_mm16_block_init<passes, HY4_FID_STEP, dest_layout>(cb_act, cb_w, cb_out, cols);
+#else
 #if DOWN_DENSE
     constexpr auto dest_layout = CustomMmDestLayout::DenseSplitAcc;
     static_assert(cols <= 8, "the output tiles of a core stay in DST (8 FP32 tiles, 32 rows apart)");
@@ -61,6 +75,7 @@ void kernel_main() {
     constexpr uint32_t passes = HY4_FID_PASSES;
     hifi_mm_block_init<passes, HY4_FID_STEP, transpose, dest_layout>(cb_act, cb_w, cb_out, cols);
     hifi_mm_merge_init();
+#endif
 
     uint32_t U = 0;
     UNPACK(U = ckernel::mailbox_read(ckernel::ThreadId::BriscThreadId));
@@ -77,19 +92,31 @@ void kernel_main() {
             cb_wait_front(cb_act, (i + 1) * P);  // the writer counts the slots in; the buffer is never popped
             const uint32_t act0 = ((i % NF) * SL + i / NF) * P;  // the slot's tiles: by finisher, then in its order
 #if PLAIN_TERMS > 1
+#ifdef HY4_PLAIN_EARLY
+            // (program.py plain_early: the plain slots are the first ones, the low half of the word their number;
+            // pre_slots: bit 16 + i = early slot i is a guess that no row picked: its activation tiles are zeros and
+            // its weights were not read: no term)
+            const uint32_t terms =
+                (i < 16 && ((first_plain >> (16 + i)) & 1)) ? 0 : (i < (first_plain & 0xFFFF) ? PLAIN_TERMS : 1);
+#else
             const uint32_t terms = i >= first_plain ? PLAIN_TERMS : 1;
+#endif
 #else
             constexpr uint32_t terms = 1;
 #endif
             for (uint32_t term = 0; term < terms; ++term) {  // a plain slot's weight is the sum of its terms
                 cb_wait_front(cb_w, cols * P);
 #ifndef HY4_NO_MATH
+#if ROWS == 16
+                hifi_mm16_block<dest_layout, read_transposed>(cb_act, cb_w, act0, 0, 0, P, cols);
+#else
                 hifi_mm_block<passes, dest_layout, false, read_transposed>(cb_act, cb_w, act0, 0, 0, P, cols);
+#endif
 #endif
                 cb_pop_front(cb_w, cols * P);
             }
         }
-#ifndef HY4_NO_MATH
+#if !defined(HY4_NO_MATH) && ROWS != 16
         hifi_mm_merge<cols, dest_layout>();  // the packer rounds the FP32 sums to the nearest BF16
 #endif
         tile_regs_commit();

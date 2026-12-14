@@ -29,18 +29,18 @@
 #include "api/compute/eltwise_binary.h"
 #include "api/compute/matmul.h"
 #include "api/compute/tile_move_copy.h"
-#if defined(SWIGLU_OAI) && defined(SITU_GLU)
-#error "SWIGLU_OAI and SITU_GLU are mutually exclusive activation variants"
+#if (defined(SWIGLU_OAI) + defined(SITU_GLU) + defined(CLAMPED_SILU_GLU)) > 1
+#error "SWIGLU_OAI, SITU_GLU and CLAMPED_SILU_GLU are mutually exclusive activation variants"
 #endif
 // Plain SiLU takes the same fused fold + binary-SFPU path (silu(g) * u in DEST) unless
 // MOE_SILU_FUSED is 0, which restores the three bf16 slice-CB round trips.
 #ifndef MOE_SILU_FUSED
 #define MOE_SILU_FUSED 1
 #endif
-#if !defined(SWIGLU_OAI) && !defined(SITU_GLU) && MOE_SILU_FUSED
+#if !defined(SWIGLU_OAI) && !defined(SITU_GLU) && !defined(CLAMPED_SILU_GLU) && MOE_SILU_FUSED
 #define SILU_GLU_FUSED 1
 #endif
-#if defined(SWIGLU_OAI) || defined(SITU_GLU) || defined(SILU_GLU_FUSED)
+#if defined(SWIGLU_OAI) || defined(SITU_GLU) || defined(CLAMPED_SILU_GLU) || defined(SILU_GLU_FUSED)
 #define FUSED_BINARY_ACT 1
 #endif
 #ifdef SWIGLU_OAI
@@ -50,6 +50,11 @@
 #endif
 #ifdef SITU_GLU
 #include "api/compute/situ_glu.h"
+#endif
+#ifdef CLAMPED_SILU_GLU
+// silu(min(gate, L)) * clamp(up, -L, L), L = 10 (ClampedSiluGluConfigDsV4): the routed experts of DeepSeek-V4 and
+// Hy4-preview; the tile function unified_routed_expert_ffn's compute kernel runs.
+#include "api/compute/clamped_silu_glu.h"
 #endif
 #ifdef SILU_GLU_FUSED
 #include "ttnn/cpp/ttnn/operations/experimental/deepseek_prefill/unified_routed_expert_ffn/device/kernels/compute/fast_silu_glu_sfpu.h"
@@ -82,6 +87,10 @@ constexpr bool kFp32DestAccEn = FP32_DEST_ACC_EN != 0;
 // situ_glu_tile takes its fp32-dest mode from DST_ACCUM_MODE and wraps itself in MATH().
 #define BINARY_ACT_INIT() situ_glu_tile_init()
 #define BINARY_ACT_TILE(g, u, o) situ_glu_tile(g, u, o)
+#elif defined(CLAMPED_SILU_GLU)
+// clamped_silu_glu_tile takes its fp32-dest mode from DST_ACCUM_MODE and wraps itself in MATH().
+#define BINARY_ACT_INIT() clamped_silu_glu_tile_init()
+#define BINARY_ACT_TILE(g, u, o) clamped_silu_glu_tile(g, u, o)
 #elif defined(SILU_GLU_FUSED)
 // The same LUT sigmoid as unified_routed_expert_ffn, so both halves of the hybrid op agree.
 #define BINARY_ACT_INIT() fast_silu_glu_tile_init()

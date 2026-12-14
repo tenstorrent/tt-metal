@@ -404,6 +404,501 @@ inline void stat_cells() {
     }
 }
 
+// ---------------------------------------------------------------------------------------------------------------
+// The split site (ihc_site.cpp `split` / `terms`; op.py IhcSite.split). With X_j the streams BEFORE the post-mix,
+// F the sublayer output, post_j the coefficients of that post-mix and fn the NEXT pre-mix's projection, per row:
+//     mix_o = A_o + G_o . F          A_o = sum_j fn_oj . X_j      G_o = sum_j post_j fn_oj
+//     ss    = tr(Gram) + 2 sum_j post_j (X_j . F) + (sum_j post_j^2) (F . F)        Gram_ij = X_i . X_j
+//     y'y   = pre'^T Gram pre' + 2 c sum_j pre'_j (X_j . F) + c^2 (F . F)           c = sum_j pre'_j post_j
+//     x     = (sum_j (pre'_j s) X_j + (c s) F) * gamma                              s = rsqrt(y'y / C + eps)
+// A, the Gram and G do not need F: the program BEFORE leaves them (its tail, `terms`): G in place of the first half
+// of the fn pages (page 2 t + g: unit 8 hp + o = G_o of token rows 4 g .., the 8 columns of lane set hp of streams
+// page t), and one page of partials behind it. After F a core does 13 dot products a row.
+//
+// The partial a core hands to the root (face 1 of the scratch slot, 8 units; + 4 g):
+//     + 0   mixes: lane o = A_o (+ G_o . F)
+//     + 1   Gram rows 0 | 1: lanes 0..3 = Gram_0j, lanes 4..7 = Gram_1j
+//     + 2   Gram rows 2 | 3
+//     + 3   lanes 0..3 = X_j . F, lane 4 = F . F (zero as the tail leaves it)
+// Cells while a split site runs:
+//     the constant slot's free half      U_PACC2 + 8 g + o: lane sums of G_o . F; after the partial: the post
+//                                        coefficients this program was started with (U_SAVE + 2 j + g), for the
+//                                        post-mix that follows the hand-over
+//     scratch faces 0 and 2              U_XF + 16 g + {0..3: lane sums of X_j . F, 4: of F . F}; on the root after
+//                                        the exchange U_SUM + 16 g + {0..3: the K partials summed, 4: post_j on
+//                                        lane j, 5: F . F on all lanes}
+//     the coefficient slot's second half U_MIX, U_G (the root, as above); U_PS + 2 j + g = pre'_j s, U_CS + g =
+//                                        c s, U_S + g = s (all lanes; every core, with the coefficient page)
+// Cells while a tail runs (everything else of the scratch, coefficient and constant slots is dead by then):
+//     U_PACC2 + 8 g + o                  lane sums of A_o
+//     U_GRAM0 / U_GRAM1 + 4 i + j        lane sums of X_i . X_j (g = 0: scratch faces 2, 3; g = 1: the coefficient
+//                                        slot's second half)
+constexpr int U_PACC2 = U_CONST + 2 * FACE;
+constexpr int U_SAVE = U_CONST + 2 * FACE;
+constexpr int U_XF = U_SCR;
+constexpr int U_SUM = U_SCR;
+constexpr int U_PS = U_COEF + 20;
+constexpr int U_CS = U_COEF + 28;
+constexpr int U_S = U_COEF + 30;
+constexpr int U_GRAM0 = U_SCR + 2 * FACE;
+constexpr int U_GRAM1 = U_COEF + 2 * FACE;
+
+// The cells of a split site's dot products with F start at zero (the constant slot's free half is zero as unpacked;
+// the scratch slot holds the tail's partials page, whose faces 0 and 2 are whatever the tail's sums left there).
+inline void zero_xf() {
+    sfpi::vFloat z = 0.0f;
+#pragma GCC unroll 5
+    for (int i = 0; i < 5; i++) {
+        sfpi::dst_reg[U_XF + i] = z;
+        sfpi::dst_reg[U_XF + 16 + i] = z;
+    }
+}
+
+// X_j . F and F . F of one batch for token rows 4 G ..: the 4 streams pages in slots 0..3, the rows page of F in
+// slot 4; lane sums.
+template <int G>
+inline void xf_rows() {
+    sfpi::vFloat a0 = sfpi::dst_reg[U_XF + 16 * G + 0];
+    sfpi::vFloat a1 = sfpi::dst_reg[U_XF + 16 * G + 1];
+    sfpi::vFloat a2 = sfpi::dst_reg[U_XF + 16 * G + 2];
+    sfpi::vFloat a3 = sfpi::dst_reg[U_XF + 16 * G + 3];
+    sfpi::vFloat af = sfpi::dst_reg[U_XF + 16 * G + 4];
+#pragma GCC unroll 4
+    for (int k = 0; k < 4; k++) {
+#pragma GCC unroll 4
+        for (int hp = 0; hp < 4; hp++) {
+            const int c = cell(G, hp >> 1, hp & 1);
+            sfpi::vFloat f = sfpi::dst_reg[U_ROWS + FACE * k + c];
+            af = f * f + af;
+            sfpi::vFloat x = sfpi::dst_reg[SLOT * k + 0 * FACE + c];
+            a0 = x * f + a0;
+            x = sfpi::dst_reg[SLOT * k + 1 * FACE + c];
+            a1 = x * f + a1;
+            x = sfpi::dst_reg[SLOT * k + 2 * FACE + c];
+            a2 = x * f + a2;
+            x = sfpi::dst_reg[SLOT * k + 3 * FACE + c];
+            a3 = x * f + a3;
+        }
+    }
+    sfpi::dst_reg[U_XF + 16 * G + 0] = a0;
+    sfpi::dst_reg[U_XF + 16 * G + 1] = a1;
+    sfpi::dst_reg[U_XF + 16 * G + 2] = a2;
+    sfpi::dst_reg[U_XF + 16 * G + 3] = a3;
+    sfpi::dst_reg[U_XF + 16 * G + 4] = af;
+}
+
+// The rows page in slot 4: faces 2, 3 over faces 0, 1 (the second half of a batch's G pages meets them there, so
+// that one text of gf_page serves both halves).
+inline void f_upper() {
+#pragma GCC unroll 1
+    for (int u = 0; u < 2 * FACE; u++) {
+        sfpi::vFloat v = sfpi::dst_reg[U_ROWS + 2 * FACE];
+        sfpi::dst_reg[U_ROWS] = v;
+        sfpi::dst_reg++;
+    }
+}
+
+// G_o . F for outputs 2 OP and 2 OP + 1, both token-row groups: the G pages of two streams pages in slots 0..3
+// (slot 2 kk + g), their columns of F in faces 0, 1 of slot 4.
+template <int OP>
+inline void gf_page() {
+    constexpr int o0 = 2 * OP;
+    constexpr int o1 = 2 * OP + 1;
+    sfpi::vFloat a00 = sfpi::dst_reg[U_PACC2 + o0];
+    sfpi::vFloat a01 = sfpi::dst_reg[U_PACC2 + 8 + o0];
+    sfpi::vFloat a10 = sfpi::dst_reg[U_PACC2 + o1];
+    sfpi::vFloat a11 = sfpi::dst_reg[U_PACC2 + 8 + o1];
+#pragma GCC unroll 2
+    for (int kk = 0; kk < 2; kk++) {
+#pragma GCC unroll 4
+        for (int hp = 0; hp < 4; hp++) {
+            sfpi::vFloat f = sfpi::dst_reg[U_ROWS + FACE * kk + cell(0, hp >> 1, hp & 1)];
+            sfpi::vFloat w = sfpi::dst_reg[SLOT * (2 * kk + 0) + FACE * hp + o0];
+            a00 = f * w + a00;
+            w = sfpi::dst_reg[SLOT * (2 * kk + 0) + FACE * hp + o1];
+            a10 = f * w + a10;
+            f = sfpi::dst_reg[U_ROWS + FACE * kk + cell(1, hp >> 1, hp & 1)];
+            w = sfpi::dst_reg[SLOT * (2 * kk + 1) + FACE * hp + o0];
+            a01 = f * w + a01;
+            w = sfpi::dst_reg[SLOT * (2 * kk + 1) + FACE * hp + o1];
+            a11 = f * w + a11;
+        }
+    }
+    sfpi::dst_reg[U_PACC2 + o0] = a00;
+    sfpi::dst_reg[U_PACC2 + 8 + o0] = a01;
+    sfpi::dst_reg[U_PACC2 + o1] = a10;
+    sfpi::dst_reg[U_PACC2 + 8 + o1] = a11;
+}
+
+// Lane sums in consecutive cells -> one cell with sum l on lane l: out = [BASE] + sum_l hsum8([FROM + l]) * e_l,
+// l < N, stored at TO. BASE < 0: out starts at zero. (The DEST base walks with l: one loop body.)
+template <int FROM, int N, int TO, int BASE>
+inline void lanes_of() {
+    sfpi::vFloat out = 0.0f;
+    if constexpr (BASE >= 0) {
+        out = sfpi::dst_reg[BASE];
+    }
+#pragma GCC unroll 1
+    for (int l = 0; l < N; l++) {
+        sfpi::vFloat v = sfpi::dst_reg[FROM];
+        v = hsum8(v);
+        sfpi::vFloat e = sfpi::dst_reg[U_LANE];
+        out = v * e + out;
+        sfpi::dst_reg++;
+    }
+    sfpi::dst_reg[TO - N] = out;
+}
+
+// The post coefficients this program was started with, out of the coefficient slot (which the new page replaces).
+inline void save_post() {
+#pragma GCC unroll 8
+    for (int i = 0; i < 8; i++) {
+        sfpi::vFloat v = sfpi::dst_reg[U_COEF + 8 + i];
+        sfpi::dst_reg[U_SAVE + i] = v;
+    }
+}
+
+// Root: the K cores' partials (exchange pages in slots 0.., one face a core) summed for token rows 4 G ..
+template <int K, int G>
+inline void split_sum() {
+    sfpi::vFloat m = 0.0f;
+    sfpi::vFloat a = 0.0f;
+    sfpi::vFloat b = 0.0f;
+    sfpi::vFloat x = 0.0f;
+#pragma GCC unroll 1
+    for (int k = 0; k < K; k++) {
+        sfpi::vFloat v = sfpi::dst_reg[4 * G + 0];
+        m = m + v;
+        v = sfpi::dst_reg[4 * G + 1];
+        a = a + v;
+        v = sfpi::dst_reg[4 * G + 2];
+        b = b + v;
+        v = sfpi::dst_reg[4 * G + 3];
+        x = x + v;
+#pragma GCC unroll 8
+        for (int i = 0; i < FACE; i++) {
+            sfpi::dst_reg++;
+        }
+    }
+    sfpi::dst_reg[U_SUM + 16 * G + 0 - FACE * K] = m;
+    sfpi::dst_reg[U_SUM + 16 * G + 1 - FACE * K] = a;
+    sfpi::dst_reg[U_SUM + 16 * G + 2 - FACE * K] = b;
+    sfpi::dst_reg[U_SUM + 16 * G + 3 - FACE * K] = x;
+}
+
+// Root: the normalised mixes of token rows 4 G .. from the sums (ss from the Gram's diagonal and the products with
+// F). Needs sqrt_init<false>(). Leaves post_j on lane j and F . F for split_stat.
+template <int G>
+inline void split_norm() {
+    // post_j (the coefficient page still holds the old ones) on lane j
+    sfpi::vFloat pv = 0.0f;
+#pragma GCC unroll 4
+    for (int j = 0; j < 4; j++) {
+        sfpi::vFloat p = sfpi::dst_reg[U_COEF + 2 * (4 + j) + G];
+        sfpi::vFloat e = sfpi::dst_reg[U_LANE + j];
+        pv = p * e + pv;
+    }
+    sfpi::dst_reg[U_SUM + 16 * G + 4] = pv;
+    sfpi::vFloat xf = sfpi::dst_reg[U_SUM + 16 * G + 3];
+    sfpi::vFloat ss = hsum8(xf * pv);  // sum_j post_j (X_j . F)
+    ss = ss + ss;
+    {
+        sfpi::vFloat e4 = sfpi::dst_reg[U_LANE + 4];
+        sfpi::vFloat ff = hsum8(xf * e4);
+        sfpi::dst_reg[U_SUM + 16 * G + 5] = ff;
+        sfpi::vFloat p2 = hsum8(pv * pv);
+        ss = p2 * ff + ss;
+    }
+    {
+        // the Gram's diagonal: lanes 0 and 5 of rows 0 | 1, lanes 2 and 7 of rows 2 | 3
+        sfpi::vFloat ga = sfpi::dst_reg[U_SUM + 16 * G + 1];
+        sfpi::vFloat e = sfpi::dst_reg[U_LANE + 0];
+        sfpi::vFloat t = ga * e;
+        e = sfpi::dst_reg[U_LANE + 5];
+        t = ga * e + t;
+        ga = sfpi::dst_reg[U_SUM + 16 * G + 2];
+        e = sfpi::dst_reg[U_LANE + 2];
+        t = ga * e + t;
+        e = sfpi::dst_reg[U_LANE + 7];
+        t = ga * e + t;
+        t = hsum8(t);
+        ss = ss + t;
+    }
+    sfpi::vFloat inv_n = sfpi::dst_reg[U_INV_N];
+    sfpi::vFloat eps = sfpi::dst_reg[U_NORM_EPS];
+    ss = ss * inv_n + eps;
+    sfpi::vFloat rs = ckernel::sfpu::_calculate_sqrt_body_<false, true, false>(ss);
+    sfpi::vFloat m = sfpi::dst_reg[U_SUM + 16 * G + 0];
+    sfpi::dst_reg[U_MIX + G] = m * rs;
+}
+
+// Root: 1 / RMS(y) of token rows 4 G .. from the Gram and the new coefficients (after param_broadcast), and the
+// cells of the fused mix + norm: pre'_j s, c s, s. Needs sqrt_init<false>().
+template <int G>
+inline void split_stat() {
+    // pre'_j on lane j (lanes 4..7 zero), and the same on lanes 4..7
+    sfpi::vFloat pv = 0.0f;
+#pragma GCC unroll 4
+    for (int j = 0; j < 4; j++) {
+        sfpi::vFloat p = sfpi::dst_reg[U_COEF + 2 * j + G];
+        sfpi::vFloat e = sfpi::dst_reg[U_LANE + j];
+        pv = p * e + pv;
+    }
+    sfpi::vFloat ph = sfpi::subvec_shflror1(pv);
+    ph = sfpi::subvec_shflror1(ph);
+    ph = sfpi::subvec_shflror1(ph);
+    ph = sfpi::subvec_shflror1(ph);
+    // pre'^T Gram pre'
+    sfpi::vFloat q = 0.0f;
+    {
+        sfpi::vFloat ga = sfpi::dst_reg[U_SUM + 16 * G + 1];
+        sfpi::vFloat r = hsum8(ga * pv);
+        sfpi::vFloat p = sfpi::dst_reg[U_COEF + 2 * 0 + G];
+        q = r * p;
+        r = hsum8(ga * ph);
+        p = sfpi::dst_reg[U_COEF + 2 * 1 + G];
+        q = r * p + q;
+    }
+    {
+        sfpi::vFloat gb = sfpi::dst_reg[U_SUM + 16 * G + 2];
+        sfpi::vFloat r = hsum8(gb * pv);
+        sfpi::vFloat p = sfpi::dst_reg[U_COEF + 2 * 2 + G];
+        q = r * p + q;
+        r = hsum8(gb * ph);
+        p = sfpi::dst_reg[U_COEF + 2 * 3 + G];
+        q = r * p + q;
+    }
+    // c = sum_j pre'_j post_j; y'y = q + 2 c sum_j pre'_j (X_j . F) + c^2 (F . F)
+    sfpi::vFloat c = sfpi::dst_reg[U_SUM + 16 * G + 4];
+    c = hsum8(c * pv);
+    {
+        sfpi::vFloat xf = sfpi::dst_reg[U_SUM + 16 * G + 3];
+        sfpi::vFloat t = hsum8(xf * pv);
+        t = t + t;
+        q = t * c + q;
+        sfpi::vFloat ff = sfpi::dst_reg[U_SUM + 16 * G + 5];
+        ff = ff * c;
+        q = ff * c + q;
+    }
+    sfpi::dst_reg[U_CS + G] = c;
+    sfpi::vFloat inv_c = sfpi::dst_reg[U_INV_C];
+    sfpi::vFloat eps = sfpi::dst_reg[U_NORM_EPS];
+    q = q * inv_c + eps;
+    sfpi::vFloat s = ckernel::sfpu::_calculate_sqrt_body_<false, true, false>(q);
+    sfpi::dst_reg[U_S + G] = s;
+    c = sfpi::dst_reg[U_CS + G];
+    sfpi::dst_reg[U_CS + G] = c * s;
+#pragma GCC unroll 4
+    for (int j = 0; j < 4; j++) {
+        sfpi::vFloat p = sfpi::dst_reg[U_COEF + 2 * j + G];
+        sfpi::dst_reg[U_PS + 2 * j + G] = p * s;
+    }
+}
+
+// The fused pre-mix and norm of one batch for token rows 4 G ..: x (slot 4, face k) = (sum_j (pre'_j s) * stream j
+// of slot k + (c s) * F (slot 4, face k)) * gamma (slot 5, the rows page of the norm's weight).
+template <int G>
+inline void xn_rows() {
+    sfpi::vFloat c0 = sfpi::dst_reg[U_PS + 2 * 0 + G];
+    sfpi::vFloat c1 = sfpi::dst_reg[U_PS + 2 * 1 + G];
+    sfpi::vFloat c2 = sfpi::dst_reg[U_PS + 2 * 2 + G];
+    sfpi::vFloat c3 = sfpi::dst_reg[U_PS + 2 * 3 + G];
+    sfpi::vFloat cf = sfpi::dst_reg[U_CS + G];
+#pragma GCC unroll 4
+    for (int k = 0; k < 4; k++) {
+#pragma GCC unroll 4
+        for (int hp = 0; hp < 4; hp++) {
+            const int c = cell(G, hp >> 1, hp & 1);
+            sfpi::vFloat x = sfpi::dst_reg[SLOT * k + 0 * FACE + c];
+            sfpi::vFloat y = x * c0;
+            x = sfpi::dst_reg[SLOT * k + 1 * FACE + c];
+            y = x * c1 + y;
+            x = sfpi::dst_reg[SLOT * k + 2 * FACE + c];
+            y = x * c2 + y;
+            x = sfpi::dst_reg[SLOT * k + 3 * FACE + c];
+            y = x * c3 + y;
+            x = sfpi::dst_reg[U_ROWS + FACE * k + c];
+            y = x * cf + y;
+            x = sfpi::dst_reg[U_SCR + FACE * k + c];
+            sfpi::dst_reg[U_ROWS + FACE * k + c] = y * x;
+        }
+    }
+}
+
+// The post-mix of one batch for token rows 4 G .. with the saved coefficients (after the hand-over of x).
+template <int G>
+inline void post_saved() {
+    sfpi::vFloat p0 = sfpi::dst_reg[U_SAVE + 2 * 0 + G];
+    sfpi::vFloat p1 = sfpi::dst_reg[U_SAVE + 2 * 1 + G];
+    sfpi::vFloat p2 = sfpi::dst_reg[U_SAVE + 2 * 2 + G];
+    sfpi::vFloat p3 = sfpi::dst_reg[U_SAVE + 2 * 3 + G];
+#pragma GCC unroll 4
+    for (int k = 0; k < 4; k++) {
+#pragma GCC unroll 4
+        for (int hp = 0; hp < 4; hp++) {
+            const int c = cell(G, hp >> 1, hp & 1);
+            sfpi::vFloat f = sfpi::dst_reg[U_ROWS + FACE * k + c];
+            sfpi::vFloat x = sfpi::dst_reg[SLOT * k + 0 * FACE + c];
+            x = f * p0 + x;
+            sfpi::dst_reg[SLOT * k + 0 * FACE + c] = x;
+            x = sfpi::dst_reg[SLOT * k + 1 * FACE + c];
+            x = f * p1 + x;
+            sfpi::dst_reg[SLOT * k + 1 * FACE + c] = x;
+            x = sfpi::dst_reg[SLOT * k + 2 * FACE + c];
+            x = f * p2 + x;
+            sfpi::dst_reg[SLOT * k + 2 * FACE + c] = x;
+            x = sfpi::dst_reg[SLOT * k + 3 * FACE + c];
+            x = f * p3 + x;
+            sfpi::dst_reg[SLOT * k + 3 * FACE + c] = x;
+        }
+    }
+}
+
+// ---- the tail (`terms`): what the NEXT site's split form reads
+
+// The tail's running sums start at zero: A (the constant slot's free half), the Gram (scratch faces 2, 3 and the
+// coefficient slot's second half), and the partials page's face (scratch face 1).
+inline void zero_terms() {
+    sfpi::vFloat z = 0.0f;
+#pragma GCC unroll 1
+    for (int u = 0; u < 2 * FACE; u++) {
+        sfpi::dst_reg[U_PACC2] = z;
+        sfpi::dst_reg[U_GRAM0] = z;
+        sfpi::dst_reg[U_GRAM1] = z;
+        sfpi::dst_reg++;
+    }
+#pragma GCC unroll 8
+    for (int u = 0; u < FACE; u++) {
+        sfpi::dst_reg[U_PART + u - 2 * FACE] = z;
+    }
+}
+
+// The site's own partial in a program with a tail (whose own projection runs proj_terms too): as
+// partial_cells_sfpu, from the tail's cells (the same sums in the same order).
+inline void partial_cells_terms() {
+    sfpi::vFloat s = sfpi::dst_reg[U_ACCS + 0];
+    sfpi::dst_reg[U_PART + 1] = s;
+    s = sfpi::dst_reg[U_ACCS + 1];
+    sfpi::dst_reg[U_PART + 3] = s;
+}
+
+// Outputs 2 OP and 2 OP + 1 of one streams page against its four fn pages, as proj_page, with the sums in the
+// tail's cells.
+template <int OP>
+inline void proj_terms() {
+    constexpr int o0 = 2 * OP;
+    constexpr int o1 = 2 * OP + 1;
+    sfpi::vFloat a00 = sfpi::dst_reg[U_PACC2 + o0];
+    sfpi::vFloat a01 = sfpi::dst_reg[U_PACC2 + 8 + o0];
+    sfpi::vFloat a10 = sfpi::dst_reg[U_PACC2 + o1];
+    sfpi::vFloat a11 = sfpi::dst_reg[U_PACC2 + 8 + o1];
+#pragma GCC unroll 4
+    for (int j = 0; j < 4; j++) {
+#pragma GCC unroll 4
+        for (int hp = 0; hp < 4; hp++) {
+            sfpi::vFloat xa = sfpi::dst_reg[U_ROWS + j * FACE + cell(0, hp >> 1, hp & 1)];
+            sfpi::vFloat xb = sfpi::dst_reg[U_ROWS + j * FACE + cell(1, hp >> 1, hp & 1)];
+            sfpi::vFloat w = sfpi::dst_reg[j * SLOT + FACE * hp + o0];
+            a00 = xa * w + a00;
+            a01 = xb * w + a01;
+            w = sfpi::dst_reg[j * SLOT + FACE * hp + o1];
+            a10 = xa * w + a10;
+            a11 = xb * w + a11;
+        }
+    }
+    sfpi::dst_reg[U_PACC2 + o0] = a00;
+    sfpi::dst_reg[U_PACC2 + 8 + o0] = a01;
+    sfpi::dst_reg[U_PACC2 + o1] = a10;
+    sfpi::dst_reg[U_PACC2 + 8 + o1] = a11;
+}
+
+// Lane sums of X_i . X_j over one batch (the 4 streams pages in slots 0..3) for token rows 4 G .., into the Gram's
+// cells (i, j) and (j, i); three pairs a sweep: S = 0: (0,0) (0,1) (0,2); 1: (0,3) (1,1) (1,2); 2: (1,3) (2,2)
+// (2,3); 3: (3,3). The DEST base walks the batch's cells: one loop body.
+template <int G, int S>
+inline void gram_rows() {
+    constexpr int U = G == 0 ? U_GRAM0 : U_GRAM1;
+    constexpr int PI[4][3] = {{0, 0, 0}, {0, 1, 1}, {1, 2, 2}, {3, 3, 3}};
+    constexpr int PJ[4][3] = {{0, 1, 2}, {3, 1, 2}, {3, 2, 3}, {3, 3, 3}};
+    constexpr int N = S == 3 ? 1 : 3;
+    sfpi::vFloat a0 = sfpi::dst_reg[U + 4 * PI[S][0] + PJ[S][0]];
+    sfpi::vFloat a1 = sfpi::dst_reg[U + 4 * PI[S][1] + PJ[S][1]];
+    sfpi::vFloat a2 = sfpi::dst_reg[U + 4 * PI[S][2] + PJ[S][2]];
+#pragma GCC unroll 1
+    for (int k = 0; k < 4; k++) {
+#pragma GCC unroll 1
+        for (int h = 0; h < 2; h++) {
+#pragma GCC unroll 2
+            for (int p = 0; p < 2; p++) {
+                if constexpr (S == 0) {
+                    sfpi::vFloat x0 = sfpi::dst_reg[0 * FACE + 2 * G];
+                    sfpi::vFloat x = sfpi::dst_reg[1 * FACE + 2 * G];
+                    a0 = x0 * x0 + a0;
+                    a1 = x0 * x + a1;
+                    x = sfpi::dst_reg[2 * FACE + 2 * G];
+                    a2 = x0 * x + a2;
+                } else if constexpr (S == 1) {
+                    sfpi::vFloat x0 = sfpi::dst_reg[0 * FACE + 2 * G];
+                    sfpi::vFloat x = sfpi::dst_reg[3 * FACE + 2 * G];
+                    a0 = x0 * x + a0;
+                    x0 = sfpi::dst_reg[1 * FACE + 2 * G];
+                    a1 = x0 * x0 + a1;
+                    x = sfpi::dst_reg[2 * FACE + 2 * G];
+                    a2 = x0 * x + a2;
+                } else if constexpr (S == 2) {
+                    sfpi::vFloat x3 = sfpi::dst_reg[3 * FACE + 2 * G];
+                    sfpi::vFloat x = sfpi::dst_reg[1 * FACE + 2 * G];
+                    a0 = x * x3 + a0;
+                    x = sfpi::dst_reg[2 * FACE + 2 * G];
+                    a1 = x * x + a1;
+                    a2 = x * x3 + a2;
+                } else {
+                    sfpi::vFloat x = sfpi::dst_reg[3 * FACE + 2 * G];
+                    a0 = x * x + a0;
+                }
+                sfpi::dst_reg++;
+            }
+            sfpi::dst_reg++;
+            sfpi::dst_reg++;
+        }
+#pragma GCC unroll 1
+        for (int i = 0; i < SLOT - FACE; i++) {
+            sfpi::dst_reg++;
+        }
+    }
+    sfpi::dst_reg[U + 4 * PI[S][0] + PJ[S][0] - 4 * SLOT] = a0;
+    sfpi::dst_reg[U + 4 * PJ[S][0] + PI[S][0] - 4 * SLOT] = a0;
+    if constexpr (N == 3) {
+        sfpi::dst_reg[U + 4 * PI[S][1] + PJ[S][1] - 4 * SLOT] = a1;
+        sfpi::dst_reg[U + 4 * PJ[S][1] + PI[S][1] - 4 * SLOT] = a1;
+        sfpi::dst_reg[U + 4 * PI[S][2] + PJ[S][2] - 4 * SLOT] = a2;
+        sfpi::dst_reg[U + 4 * PJ[S][2] + PI[S][2] - 4 * SLOT] = a2;
+    }
+}
+
+// G of one streams page for token rows 4 G ..: sum_j post_j * fn page j (slots 0..3), unit by unit; G = 0 into
+// slot 4, G = 1 into slot 0 (run it last: it overwrites stream 0's fn page as it goes).
+template <int G>
+inline void g_page() {
+    sfpi::vFloat p0 = sfpi::dst_reg[U_COEF + 2 * 4 + G];
+    sfpi::vFloat p1 = sfpi::dst_reg[U_COEF + 2 * 5 + G];
+    sfpi::vFloat p2 = sfpi::dst_reg[U_COEF + 2 * 6 + G];
+    sfpi::vFloat p3 = sfpi::dst_reg[U_COEF + 2 * 7 + G];
+#pragma GCC unroll 1
+    for (int u = 0; u < SLOT; u++) {
+        sfpi::vFloat w = sfpi::dst_reg[0];
+        sfpi::vFloat acc = w * p0;
+        w = sfpi::dst_reg[SLOT];
+        acc = w * p1 + acc;
+        w = sfpi::dst_reg[2 * SLOT];
+        acc = w * p2 + acc;
+        w = sfpi::dst_reg[3 * SLOT];
+        acc = w * p3 + acc;
+        sfpi::dst_reg[G == 0 ? U_ROWS : 0] = acc;
+        sfpi::dst_reg++;
+    }
+}
+
 // Probe (test_probe_lanes): what one SFPU register holds and what the lane rotation does. In: a page in slot 0.
 // Out (slot 6): unit 0 = the register loaded from unit 0, 1 = that register rotated once, 2 = the register loaded
 // from unit 1, 3 = hsum8 of the unit 0 register, 4 = unit 0 register * 3 + its own value (one multiply-add),

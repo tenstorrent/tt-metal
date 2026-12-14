@@ -12,6 +12,7 @@
 //   a tile copied to standard slot j (64 rows apart): unit 32 j + ...
 //       7   the constant page (FP32 [32, 32], written by the unit's data-movement kernel): face 0 row r = scale[r] on
 //           all columns, row 8 + r = the 8 lane sums of token row r on the even columns
+//           (FIN_STAT_TAIL: the head unit's lane sums of the squares, which this unit's sums start from)
 //       6   FIN_STAT: the statistic tile going out (packed at the standard tile stride: a pack format change
 //           restores it)
 //       5, 6  cos, sin as [ROWS, 32] tiles (layout.py rope_tile): unit 32 j + 8 t + 2 g + h holds the 8 pairs of
@@ -115,8 +116,13 @@ inline void finish() {
 #pragma GCC unroll 4
     for (int g = 0; g < 4; g++) {
 #endif
-        if constexpr (FIN == static_cast<int>(FIN_STAT)) {
+        if constexpr (fin_has_stat(FIN)) {
             sfpi::vFloat acc = 0.0f;
+            if constexpr (FIN == static_cast<int>(FIN_STAT_TAIL)) {
+                // the sums of the head unit's tiles (rows 8 + r of the constant page, the even columns): the chain
+                // of adds goes on where that unit left it
+                acc = sfpi::dst_reg[U_LANES + 2 * g];
+            }
 #pragma GCC unroll 16
             for (int t = 0; t < CT; t++) {
 #pragma GCC unroll 4

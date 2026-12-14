@@ -72,11 +72,24 @@ constexpr uint32_t FIN_GATE = 6;        // * the gate tiles (elementwise)
 constexpr uint32_t FIN_ROUND = 7;       // rounding only
 constexpr uint32_t FIN_SCALE_ROPE = 8;  // RoPE on interleaved pairs (2 tiles), then * scale[row]
 constexpr uint32_t FIN_CONST = 9;       // * one constant (the unit's `param`, FP32 bits)
+// FIN_STAT on two units (program.py pre_units(qa_split=True)): the lane sums are ONE chain of FP32 adds over the
+// output tiles in order, so the unit of the later tiles starts its sums from the earlier unit's
+constexpr uint32_t FIN_STAT_HEAD = 10;  // FIN_STAT; the statistic tile goes to the unit that continues the sums
+constexpr uint32_t FIN_STAT_TAIL = 11;  // FIN_STAT; the sums start from the head unit's, which arrive in rows 8 ..
+                                        // of this unit's constant page behind its matmul
 
 // whether a mode reads the constant page the unit's data-movement kernel builds
 constexpr bool fin_has_const(uint32_t fin) {
-    return (fin >= FIN_SCALE && fin <= FIN_NORM_ROPE) || fin == FIN_SCALE_ROPE;
+    return (fin >= FIN_SCALE && fin <= FIN_NORM_ROPE) || fin == FIN_SCALE_ROPE || fin == FIN_STAT_HEAD ||
+           fin == FIN_STAT_TAIL;
 }
+// whether a mode leaves a statistic tile (the lane sums of the squares)
+constexpr bool fin_has_stat(uint32_t fin) { return fin == FIN_STAT || fin == FIN_STAT_HEAD || fin == FIN_STAT_TAIL; }
+// where the head unit's lane sums land on the tail unit: counter word STAT_CTR of its meta page takes the address
+// the head wrote them to (the tail's constant page, rows 8 ..: STAT_LANE_OFFSET bytes into it, STAT_LANE_BYTES)
+constexpr uint32_t STAT_CTR = 15;
+constexpr uint32_t STAT_LANE_OFFSET = 8 * 16 * 4;
+constexpr uint32_t STAT_LANE_BYTES = ROWS * 16 * 4;
 
 // rounding of a finished value before the packer cuts it to BF16
 constexpr uint32_t RND_NONE = 0;  // the packer truncates

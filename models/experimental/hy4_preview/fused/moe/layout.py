@@ -21,6 +21,16 @@ tiles are K-major, [gate tile, up tile] per K tile, which is custom_mm's in1 ord
 down, [32 P, 6144] per expert: bank b holds the output tile columns [24 b, 24 b + 24), each as its P K tiles
 (column-major, custom_mm's read_transposed order), so a down core owning ``cols`` adjacent columns reads one
 contiguous block per expert.
+
+The shared order (``order="shared"``, P 8 only: one tile column per bank) is the one a routed-expert op that takes
+per-expert [6144, 256] / [256, 6144] DRAM-interleaved weight tensors can read through ttnn.narrow views of the same
+buffer (expert_views): an INTERLEAVED tensor [rows, 256] has tile (r, c) in bank c at r * 576, the bytes of a
+WIDTH_SHARDED one with a [rows, 32] shard per bank.
+    gate | up  [E * 2 * 6144, 256]: entry e = the rows of gate[e].T, then the rows of up[e].T. Bank b holds, per
+               entry, gate tile column b K-major (192 tiles), then up tile column b: the entry stride of the default
+               order, its tiles permuted inside the (bank, entry) block.
+    down       [E * 256, 6144]: entry e = the rows of down[e].T. Bank b holds the output tile columns b, b + 8, ..,
+               b + 184, K-major: tile (k, n) at ((e * 8 + k) * 24 + n // 8) * 576.
 """
 
 from __future__ import annotations
@@ -104,12 +114,20 @@ def ep_share() -> Share:
 # Weight streams
 
 
-def gate_up_stream(gate, up, share: Share):
+ORDERS = ("paired", "shared")
+
+
+def gate_up_stream(gate, up, share: Share, order="paired"):
     """gate, up: [E, 32 P, 6144] (the chip's intermediate channels of gate_up_proj's two halves) -> [rows, 8 * 32],
-    bank b's shard a column of tiles ordered expert -> item t -> K tile -> (gate, up)."""
+    bank b's shard a column of tiles ordered expert -> item t -> K tile -> (gate, up).
+    order "shared" (P 8): [E * 2 * 6144, 256], entry e = gate[e].T's rows then up[e].T's (the module docstring)."""
     E, I, H = gate.shape
     P, S, pb, kp = share.P, share.S, share.pb, share.piece_k
     assert I == TILE * P and H == HIDDEN and up.shape == gate.shape
+    assert order in ORDERS, order
+    if order == "shared":
+        assert P == BANKS and S == 1, "the shared order is one tile column per bank: a share of 1/8"
+        return torch.stack((gate.transpose(1, 2), up.transpose(1, 2)), dim=1).reshape(E * 2 * HIDDEN, I)
 
     def tiles(w):  # [E, I, H] -> [E, K, P, 32 (k), 32 (n)]: tile (k, p) of w.T
         return w.reshape(E, P, TILE, K_TILES, TILE).permute(0, 3, 1, 4, 2)
@@ -120,12 +138,17 @@ def gate_up_stream(gate, up, share: Share):
     return t.reshape(BANKS, -1, TILE).permute(1, 0, 2).reshape(-1, BANKS * TILE)
 
 
-def down_stream(down, share: Share):
+def down_stream(down, share: Share, order="paired"):
     """down: [E, 6144, 32 P] (the chip's intermediate channels of down_proj) -> [rows, 8 * 32], bank b's shard a
-    column of tiles ordered expert -> output tile column (24 per bank) -> K tile."""
+    column of tiles ordered expert -> output tile column (24 per bank) -> K tile.
+    order "shared" (P 8): [E * 256, 6144], entry e = down[e].T's rows (the module docstring)."""
     E, H, I = down.shape
     P = share.P
     assert I == TILE * P and H == HIDDEN
+    assert order in ORDERS, order
+    if order == "shared":
+        assert P == BANKS, "the shared order is a share of 1/8"
+        return down.transpose(1, 2).reshape(E * I, HIDDEN)
     t = down.reshape(E, K_TILES, TILE, P, TILE).permute(0, 1, 3, 4, 2)  # [E, col, k, 32 (k), 32 (n)]: tiles of down.T
     t = t.reshape(E, BANKS, COLS_PER_BANK, P, TILE, TILE).permute(1, 0, 2, 3, 4, 5)
     return t.reshape(BANKS, -1, TILE).permute(1, 0, 2).reshape(-1, BANKS * TILE)
@@ -187,6 +210,24 @@ def to_device_stream(device, stream, cache_file_name=None, host_round=False):
         memory_config=stream_memory_config(rows) if rows is not None else None,
         cache_file_name=cache_file_name,
     )
+
+
+def to_device_shared(device, stream):
+    """A stream in the shared order ([rows, 256] gate | up or [rows, 6144] down) -> one DRAM-INTERLEAVED BFP4 tensor
+    [1, 1, rows, cols], packed on the host (one rounding: bfp4_round). For 8 tile columns the bytes are those of
+    stream_memory_config's tensor: the decode kernels take only its address."""
+    host = ttnn.from_torch(stream[None, None], dtype=ttnn.bfloat4_b, layout=ttnn.TILE_LAYOUT)
+    return ttnn.to_device(host, device, memory_config=ttnn.DRAM_MEMORY_CONFIG)
+
+
+def expert_views(w_gate_up, w_down, entries, channels=TILE * BANKS):
+    """Per-entry views into the two shared-order tensors, no DRAM allocated: (gate [1, 1, 6144, c] x entries,
+    up [1, 1, 6144, c] x entries, down [1, 1, c, 6144] x entries), each a DRAM-interleaved device tensor whose
+    buffer starts at the entry's bytes (ttnn.narrow: a view when the start page is a multiple of the 8 banks)."""
+    gate = [ttnn.narrow(w_gate_up, 2, 2 * e * HIDDEN, HIDDEN) for e in range(entries)]
+    up = [ttnn.narrow(w_gate_up, 2, (2 * e + 1) * HIDDEN, HIDDEN) for e in range(entries)]
+    down = [ttnn.narrow(w_down, 2, e * channels, channels) for e in range(entries)]
+    return gate, up, down
 
 
 def bfp4_round(w):

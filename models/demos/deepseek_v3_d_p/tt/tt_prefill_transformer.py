@@ -12,6 +12,7 @@ Equivalent to the reference Transformer class (models/demos/deepseek_v3/referenc
 but targeting the TT prefill path with SP+TP parallelism.
 """
 
+import os
 from pathlib import Path
 from typing import Callable, Optional
 
@@ -384,7 +385,10 @@ class TtPrefillTransformer(LightweightModule):
                 weight_cache_path=weight_cache_path,
                 is_column_parallel=lm_head_is_column_parallel,
             )
-            if build_tail
+            # PREFILL_MTP_PROVIDED_ONLY=1 (off by default): every chunk's lookahead tokens are PROVIDED by the caller
+            # (prefill_chunk(provided_levels=K)); no level generates a token, so the tail needs no LM head (on a
+            # 4-column TP mesh its weight is [hidden / 4, vocab] BF16 on every chip: 371 MB for Hy4).
+            if build_tail and os.environ.get("PREFILL_MTP_PROVIDED_ONLY", "0") != "1"
             else None
         )
 
@@ -1023,10 +1027,15 @@ class TtPrefillTransformer(LightweightModule):
 
         generate = lambda: run(lambda h: self.mtp_generate_embedding_selected(h, geometry.lm_rows))
         if self._trace_controller is None:
-            generate()
+            if self.lm_head is None:  # (PREFILL_MTP_PROVIDED_ONLY: no level generates)
+                run(None)
+            else:
+                generate()
             return
         assert not union.has_derived, "the variants share the union's row blocks only"
         variants = {"generate": generate, "provided": lambda: run(None)}
+        if self.lm_head is None:  # (PREFILL_MTP_PROVIDED_ONLY: the replay never asks for "generate")
+            del variants["generate"]
         if geometry.has_split_chip:
             # On chip-aligned chunks the split-chip blend is the identity, so skip it.
             variants["provided_aligned"] = lambda: run(None, blend=False)

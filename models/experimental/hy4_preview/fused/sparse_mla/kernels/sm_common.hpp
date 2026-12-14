@@ -177,6 +177,42 @@ struct DueList {
 // Counts are handed to the compute kernels two per word (a count is at most TOPK < 65536).
 constexpr uint32_t COUNT_WORDS = MAX_USERS / 2;
 
+// ---- the RANGE form of a row's selection (SM_RANGES; op.py attend_program(ranges=)) ----
+// A row attends to the newest positions [lo, top] of its conversation, lo = max(start, top + 1 - cap): top is the
+// row's own position (the positions page the appends read), start the first position the layer has an entry for.
+// The positions a chip holds of a conversation are a prefix-monotone stripe (fused/kv_store: 128 consecutive
+// positions a chip a turn of 32 chips), so on a chip they are the stripe rows first .. first + n - 1.
+constexpr uint32_t RANGE_BLOCK_LOG2 = 7;  // positions a chip holds a turn
+constexpr uint32_t RANGE_CHIPS_LOG2 = 5;
+constexpr uint32_t RANGE_IDLE = 1u << 27;  // a position from here on is an idle row (0xFFFFFFFF), as for the appends
+
+// Stripe rows of chip `chip` that hold one of the positions [0, context).
+constexpr uint32_t visible_rows(uint32_t context, uint32_t chip) {
+    const uint32_t cycle_log2 = RANGE_BLOCK_LOG2 + RANGE_CHIPS_LOG2;
+    const uint32_t in_cycle = context & ((1u << cycle_log2) - 1);
+    const uint32_t begin = chip << RANGE_BLOCK_LOG2;
+    const uint32_t block = 1u << RANGE_BLOCK_LOG2;
+    const uint32_t in_block = in_cycle > begin ? (in_cycle - begin < block ? in_cycle - begin : block) : 0;
+    return ((context >> cycle_log2) << RANGE_BLOCK_LOG2) + in_block;
+}
+
+struct Range {
+    uint32_t first;  // the chip's first stripe row of the range
+    uint32_t n;      // rows (at most cap)
+};
+
+constexpr Range row_range(uint32_t top, uint32_t start, uint32_t chip, uint32_t cap) {
+    if (top >= RANGE_IDLE || start > top) {
+        return Range{0, 0};
+    }
+    uint32_t lo = top + 1 > cap ? top + 1 - cap : 0;
+    if (start > lo) {
+        lo = start;
+    }
+    const uint32_t first = visible_rows(lo, chip);
+    return Range{first, visible_rows(top + 1, chip) - first};
+}
+
 // ---- where a packed row is in DRAM ----
 // The prefill stack's KV storage is [slots, 1, R, 656] fp8_e4m3 ROW_MAJOR, one row per page, pages padded to
 // `stride` bytes, ND-sharded [1, 1, 32, 656] ROUND_ROBIN_1D over the chip's `BANKS` DRAM banks, slot-major

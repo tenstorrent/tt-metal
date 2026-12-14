@@ -99,14 +99,26 @@ class Weights:
             self._rounded[e] = (value(self.gate_up[e : e + 1].float())[0], value(self.down[e : e + 1].float())[0])
         return self._rounded[e]
 
-    def moe(self, x, ids, w, rounded=False, per_chip=False):
+    def moe(self, x, ids, w, rounded=False, per_chip=False, split="tp32", shared_group=prepare.GROUP_SHARED):
         """The MoE output [T, 6144] for per-row picks ids [T, 8] with weights w [T, 8], plus the shared expert
         (reference/moe.py Hy4MoE: routed with the clamp, shared without), in fp32 matmuls summed in fp64.
-        per_chip: also every chip's partial [32, T, 6144] (its 1/32 of the intermediate channels)."""
+        per_chip: also every chip's partial [32, T, 6144]: its 1/32 of the intermediate channels of every expert
+        (split "tp32"), or its slice of its own group's experts and nothing of the others (a grouped split of
+        fused/moe/prepare.py: chip c is slice c // G of group c % G; the shared expert on ``shared_group``)."""
         out = torch.zeros(x.shape[0], HIDDEN, dtype=torch.float64)
         parts = torch.zeros(32, x.shape[0], HIDDEN, dtype=torch.float64) if per_chip else None
         xf = x.float()
         step = I // 32
+        groups = prepare.split_groups(split)
+
+        def channels(c, e):
+            """Chip c's intermediate channels of entry e (None: the chip holds nothing of it)."""
+            if not groups:
+                return slice(c * step, (c + 1) * step)
+            group, part = prepare.chip_group(split, c)
+            owner = shared_group if e >= E else e // (E // groups[1])
+            return slice(part * I // groups[0], (part + 1) * I // groups[0]) if group == owner else None
+
         for e in sorted(set(ids.flatten().tolist())) + [E]:
             gu, dn = self.rounded(e) if rounded else self.exact(e)
             if e < E:
@@ -120,24 +132,34 @@ class Weights:
             out[rows] += (act @ dn.T).double()
             if per_chip:
                 for c in range(32):
-                    parts[c, rows] += (act[:, c * step : (c + 1) * step] @ dn[:, c * step : (c + 1) * step].T).double()
+                    sl = channels(c, e)
+                    if sl is not None:
+                        parts[c, rows] += (act[:, sl] @ dn[:, sl].T).double()
         return (out.float(), parts.float()) if per_chip else out.float()
 
 
-def two_stage_sum(layer_obj, partials):
+def two_stage_sum(layer_obj, partials, order="slots"):
     """The host model of the reduce: per mesh row the Float32 sum of the chips' partials in column order, rounded to
-    BFloat16 (ties away from zero), then the same over the rows."""
+    BFloat16 (ties away from zero), then the same over the rows. order: "slots" one slot after the other (the
+    reduce as it was); "pairs" (Transport(pair_sum=True)) a pair's own sum first, then added to the running sum;
+    "pairs_chain" the running sum plus the pair's first slot, then its second."""
+
+    def fold(slots):
+        slots = [s.float() for s in slots]
+        if order == "slots" or len(slots) < 2:
+            total = slots[0].clone()
+            for other in slots[1:]:
+                total = total + other
+            return total
+        start = len(slots) % 2
+        total = slots[0].clone() if start else slots[0] + slots[1]
+        for m in range(start or 2, len(slots) - 1, 2):
+            total = (total + (slots[m] + slots[m + 1])) if order == "pairs" else ((total + slots[m]) + slots[m + 1])
+        return total
+
     topo = layer_obj.topo
-    rows = []
-    for r in topo.rows:
-        total = None
-        for c in topo.members[r]:
-            total = partials[c].clone() if total is None else total + partials[c]
-        rows.append(to_bf16(total, "away"))
-    total = rows[0].clone()
-    for other in rows[1:]:
-        total = total + other
-    return to_bf16(total, "away")
+    rows = [to_bf16(fold([partials[c] for c in topo.members[r]]), "away") for r in topo.rows]
+    return to_bf16(fold(rows), "away")
 
 
 def build(mesh_device, layer, timing=False, **kw):
@@ -181,9 +203,10 @@ def check_step(mlp, w, hf, rows, label, post=True, per_chip=True, full=True):
         failed.append(f"picks equal to the root's on {picks_ok} of {len(chips)} chips")
     ids, weights = first["ids"].long(), first["weights"]
     r_scores, r_ids, r_w = L.route_golden(x, w.router_w, w.router_b)
-    exact_rows = sum(ids[r].tolist() == r_ids[r].tolist() for r in range(L.ROWS))
-    same_sets = sum(set(ids[r].tolist()) == set(r_ids[r].tolist()) for r in range(L.ROWS))
-    hf_sets = sum(set(ids[r].tolist()) == set(hf["router_indices"][rows][r].tolist()) for r in range(L.ROWS))
+    n_rows = x.shape[0]  # (8, or 16: MlpLayer(rows=16))
+    exact_rows = sum(ids[r].tolist() == r_ids[r].tolist() for r in range(n_rows))
+    same_sets = sum(set(ids[r].tolist()) == set(r_ids[r].tolist()) for r in range(n_rows))
+    hf_sets = sum(set(ids[r].tolist()) == set(hf["router_indices"][rows][r].tolist()) for r in range(n_rows))
     biased = r_scores + w.router_b.float()
     cut = biased.topk(8, dim=-1).values[:, -1]
     margin = (cut - biased.topk(9, dim=-1).values[:, -1]).min().item()
@@ -195,9 +218,9 @@ def check_step(mlp, w, hf, rows, label, post=True, per_chip=True, full=True):
     union = sorted(set(ids.flatten().tolist()))
     logger.info(
         f"HY4_MK8 {label} picks: x bit-equal on {x_ok}/{len(chips)} chips, picks identical on {picks_ok}/{len(chips)}; "
-        f"against a host router on the device's x: {same_sets}/8 rows the same 8 experts ({exact_rows}/8 in the same "
+        f"against a host router on the device's x: {same_sets}/{n_rows} rows the same 8 experts ({exact_rows}/{n_rows} in the same "
         f"order), smallest 8th-9th margin {margin:.2e}, the worst device pick {below:.2e} below the host's cut, device "
-        f"scores within {score_err:.2e} of the host's; weights within {w_off:.2e} (BF16); {hf_sets}/8 rows have HF's "
+        f"scores within {score_err:.2e} of the host's; weights within {w_off:.2e} (BF16); {hf_sets}/{n_rows} rows have HF's "
         f"own picks; union of {len(union)} experts"
     )
     out_picks = dict(rows_exact=same_sets, margin=margin, below=below, score_err=score_err)
@@ -208,19 +231,55 @@ def check_step(mlp, w, hf, rows, label, post=True, per_chip=True, full=True):
 
     partials = {c: v["out"] for c, v in chips.items()}
     f = root["f"]
-    model = two_stage_sum(mlp, partials)
-    wrong = int((model != f).sum())
-    logger.info(
-        f"HY4_MK8 {label} reduce: F vs the host model of the two-stage sum of the device partials: {wrong} of {f.numel()} elements differ"
-    )
-    if wrong:
-        failed.append(f"F differs from the two-stage sum of the partials in {wrong} elements")
+    if getattr(mlp.t, "pair_sum", False):
+        # the pair sums (layer_common reduce_pairs.hpp): the order of the Float32 additions inside the FPU's
+        # accumulating add is not the host's to know; both candidates are counted, F must be one of them up to the
+        # last BFloat16 bit of a few elements
+        counts = {o: int((two_stage_sum(mlp, partials, o) != f).sum()) for o in ("pairs", "pairs_chain", "slots")}
+        best = min(counts, key=counts.get)
+        model = two_stage_sum(mlp, partials, best)
+        wrong = counts[best]
+        # a difference in units of the element's own BFloat16 step (2^(exponent - 7))
+        d = (model - f).abs()
+        step = torch.pow(2.0, torch.floor(torch.log2(model.abs().clamp_min(1e-30))) - 7)
+        steps = (d / step)[d > 0]
+        one = int((steps <= 1.001).sum())
+        rel = float(d.pow(2).mean().sqrt() / model.pow(2).mean().sqrt())
+        low = int(((f.abs() < model.abs()) & (d > 0)).sum())
+        logger.info(
+            f"HY4_MK8 {label} reduce (pair sums): F vs the host models of the two-stage sum of the device partials, "
+            f"elements of {f.numel()} that differ: {counts}; against '{best}': {one} of them by one BFloat16 step, the "
+            f"largest {float(steps.max()) if len(steps) else 0.0:.2f} steps, {low} smaller in magnitude than the "
+            f"model; rms of the difference {rel:.2e} of F's"
+        )
+        if rel > 2e-3:
+            failed.append(f"F differs from every host model of the pair sums: {counts}, rms {rel:.2e} of F's")
+    else:
+        model = two_stage_sum(mlp, partials)
+        wrong = int((model != f).sum())
+        logger.info(
+            f"HY4_MK8 {label} reduce: F vs the host model of the two-stage sum of the device partials: {wrong} of {f.numel()} elements differ"
+        )
+        if wrong:
+            failed.append(f"F differs from the two-stage sum of the partials in {wrong} elements")
     ref_bfp4 = None
     if per_chip:
-        ref_bfp4, parts = w.moe(x, ids, weights, rounded=True, per_chip=True)
+        ref_bfp4, parts = w.moe(
+            x, ids, weights, rounded=True, per_chip=True, split=mlp.split, shared_group=mlp.shared_group
+        )
+        # (a grouped split: a chip whose group has no pick has nothing to do; its partial must be zero, bit for bit)
+        idle = [c for c in mlp.topo.chips if not parts[mlp.topo.chip(c)].any()]
+        dirty = [c for c in idle if partials[c].abs().max() != 0]
+        if idle:
+            logger.info(
+                f"HY4_MK8 {label} chips with an empty union: {len(idle)}, of them with a partial that is not zero: {dirty}"
+            )
+        if dirty:
+            failed.append(f"chips with nothing to do delivered a partial that is not zero: {dirty}")
         scores = {
             c: (pcc(parts[mlp.topo.chip(c)], partials[c]), gain(parts[mlp.topo.chip(c)], partials[c]))
             for c in mlp.topo.chips
+            if c not in idle
         }
         worst = min(scores, key=lambda c: scores[c][0])
         pccs = sorted(s[0] for s in scores.values())
