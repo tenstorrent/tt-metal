@@ -39,6 +39,11 @@ void write_dependency_hashes(
     const std::string& hash_path,
     const std::string& extra_dependency = {});
 
+// Appends the entries of the hash file at `extra_hash_path` (e.g. the headers inside a PCH, which the compile's depfile
+// omits) to the hash file at `hash_path`. Deletes the hash file at `hash_path` on any failure, so that the object is
+// rebuilt rather than reused without them.
+void append_dependency_hashes(const std::string& hash_path, const std::string& extra_hash_path);
+
 // Returns true if all dependencies' hashes match those stored in `hash_file`.
 bool dependencies_up_to_date(std::istream& hash_file);
 

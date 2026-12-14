@@ -236,6 +236,20 @@ void write_dependency_hashes(
     }
 }
 
+void append_dependency_hashes(const std::string& hash_path, const std::string& extra_hash_path) {
+    if (!std::filesystem::exists(hash_path)) {
+        return;  // The object is not cached; nothing to extend.
+    }
+    std::ifstream extra(extra_hash_path);
+    std::ofstream hash_file(hash_path, std::ios::app);
+    if (!extra.is_open() || !hash_file.is_open() || !(hash_file << extra.rdbuf())) {
+        log_warning(
+            tt::LogBuildKernels, "Cannot cache JIT build, failed to add the PCH dependencies of {}.", hash_path);
+        hash_file.close();
+        std::filesystem::remove(hash_path);
+    }
+}
+
 bool dependencies_up_to_date(std::istream& hash_file) {
     size_t count = 0;
     std::filesystem::path dep;
