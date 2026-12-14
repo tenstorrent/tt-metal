@@ -120,3 +120,18 @@ Notes `ROWS flash vs authors: ...`, `ROWS flash 4-step vs authors: ...`, `MISSIN
 the 4-step grid's numbers with file:line in the CARD lines; `ttp obligation progress o879` each 2 h (last 16:19 PST),
 `ttp obligation receipt o879` at the end; o885 the same. At the end: remove /mnt/raid/smarton/fasth3-t1792 on the
 box and close ledger entry 10053.
+
+## 16:24 PST: what the next run does first
+- The text render runs (setup.ok, weights hashed; forward 1 at block 4 of 50 after 131 s = 33 s a block, about 26 min a
+  forward with a device job of task 1801 on the box). Re-estimated ends: text 6 about 19:00 PST, fl 6 about 21:45,
+  text 4 about 23:30, fl 4 about 01:15. Re-estimate from progress.jsonl once forward 1 is in. If fl 6 would end
+  after 21:00 PST by much, an exabox CPU batch for the fl renders is the bonus route (tt-project/exabox/submit.sh).
+- Device kit: task 1779's worktree is gone; its files come from branch ttp/t1779-flash-sparse-arms-t2-and-t3-as-tree-keys
+  (cf0880f84530) by git archive into /home/smarton/fasth3/data/flash-authors-ref/t1779-files. `devstage1792.sh`
+  (detached as devstage1792b in run 7078: log and rc in tt-project/state/runs/7078/) stages the kit, copies it (waits
+  for the copy lane's bulk turn, outside the box lock) and checks the manifest on the box. devsend1792.sh has
+  `copy` and `check` beside `send`.
+- Then: `ttp lock --timeout 900 yyz2-c21u08 -- bash tt-project/t1792/devsend1792.sh run text`, `fetch text`,
+  cmp1792.py against the forwards that are in; then `run fl`. All device jobs before 21:00 PST.
+- A status look that needs no lock: `timeout 25 ssh -o BatchMode=yes -o ConnectTimeout=12 yyz2-c21u08 'tail -n 2
+  /mnt/raid/smarton/fasth3-t1792/detach/queue.log'` (read only).

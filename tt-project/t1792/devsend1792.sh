@@ -21,7 +21,7 @@
 # 75 busy / HOLD / not now, 76 a live soak, 4 fewer than 32 chips, 3 a file is missing, 124 a time limit.
 set -euo pipefail
 R=/home/smarton/fasth3/tt-metal; X=$R/tt-project/t1792; D=/home/smarton/fasth3/data/flash-authors-ref
-S=$R/tt-project/worktrees/t1779/tt-project/t1779   # task 1779's reviewed files (read only)
+S=/home/smarton/fasth3/data/flash-authors-ref/t1779-files   # task 1779's reviewed files, from its branch by git archive (its worktree is gone)
 SHA=46dfa072d6a5b8c6521fc04c147d21977cb9365d; TREE=tree-${SHA:0:12}; BUILT=3dba04a274bc   # BUILT: the lane build's tree
 ENVF=tasks/served-sol5d1-46dfa072d6a5-a29b7b89691c.env
 ST=$D/stage-dev/dev; A=yyz2-c21u08; TB=/mnt/raid/smarton/fasth3-t1792; K=$TB/dev; O=$TB/dev-out
@@ -59,6 +59,12 @@ EOF
   rm -rf $ST.old; [ ! -e $ST ] || mv $ST $ST.old; mv $ST.new $ST; rm -rf $ST.old
   echo "stage $ST: $(grep -c . $ST/MANIFEST.sha256) files, $(du -sm $ST | cut -f1) MB, tree $(cat $ST/$TREE/COMMIT)"
   echo "pictures: $(cut -c1-12 $ST/pictures.sha256 | tr '\n' ' ')(first, last); env file: $(grep -c . $ST/$ENVF) lines" ;;
+copy)   # the copy alone (it may wait long for the copy lane: not under the box lock)
+  [ -s $ST/MANIFEST.sha256 ] || { echo "no stage folder: run stage first"; exit 1; }
+  (cd $ST && sha256sum -c --quiet MANIFEST.sha256) || { echo "the stage folder does not match its manifest: run stage again"; exit 1; }
+  $TTP copy -- rsync -a -e "ssh -o BatchMode=yes -o ConnectTimeout=20" $ST/ $A:$K/ ;;
+check)  # the manifest check on the box alone (under ttp lock --cpu)
+  timeout 120 $SSH $A "cd $K && sha256sum -c --quiet MANIFEST.sha256 && echo \"box copy matches the manifest (\$(grep -c . MANIFEST.sha256) files)\" && ls $K | head -n 12" ;;
 send)
   [ -s $ST/MANIFEST.sha256 ] || { echo "no stage folder: run stage first"; exit 1; }
   (cd $ST && sha256sum -c --quiet MANIFEST.sha256) || { echo "the stage folder does not match its manifest: run stage again"; exit 1; }
