@@ -130,8 +130,8 @@
 "ttnn.experimental.quasar.slice"
 ],
 "models/demos/vision/classification/vit/quasar/tests/ops/test_softmax.py::test_softmax[ttnn_optimized_sharded_vit_quasar_395]": [
-"failed",
-"hang: no result after 600 s (OP_TESTS_CASE_TIMEOUT)",
+"passed",
+"",
 "ttnn.experimental.quasar.softmax"
 ],
 "models/demos/vision/classification/vit/quasar/tests/ops/test_to_layout.py::test_to_layout[ttnn_optimized_sharded_vit_quasar_280]": [

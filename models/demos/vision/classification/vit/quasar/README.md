@@ -80,7 +80,7 @@ export TT_METAL_SIMULATOR=<ttsim build>/libttsim.so   # release_qsr build, soc_d
 export TT_METAL_SIMULATOR_HOME=<ttsim build>
 export ARCH_NAME=quasar TT_METAL_SLOW_DISPATCH_MODE=1 TT_METAL_FORCE_JIT_COMPILE=1
 export TT_METAL_OPERATION_TIMEOUT_SECONDS=0              # no timeout (the default), in case the environment sets one: simulated ops are slow
-export TT_METAL_DISABLE_SFPLOADMACRO=1 TT_METAL_QUASAR_NOC_API_VERSION=1
+export TT_METAL_DISABLE_SFPLOADMACRO=1 TT_METAL_QUASAR_NOC_API_VERSION=2   # v1 hangs dataflow-buffer implicit sync on ttsim
 export TT_METAL_CORE_GRID_OVERRIDE_TODEPRECATE=3,2     # end of the worker grid, which starts at [2, 2] on Quasar: a 2x1 grid
 export VIT_HOST_FALLBACK=1
 pytest -sv "models/demos/vision/classification/vit/quasar/tests/pcc/test_ttnn_optimized_sharded_vit_quasar.py::test_vit" 2>&1 | tee vit_qsr.log
@@ -91,8 +91,9 @@ The other tests of the file run one part of the model each (patch embeddings, em
 MLP, one layer, the encoder): a shorter run to start with. Run one test per pytest process: each test
 opens the device again, and on ttsim the first program after a reopen in the same process hangs.
 
-`TT_METAL_DISABLE_SFPLOADMACRO` and `TT_METAL_QUASAR_NOC_API_VERSION=1` keep kernels off features
-ttsim does not implement (SFPLOADMACRO, NOC API v2, the default).
+`TT_METAL_DISABLE_SFPLOADMACRO` keeps kernels off SFPLOADMACRO, which ttsim does not implement.
+`TT_METAL_QUASAR_NOC_API_VERSION=2` (the default) is set in case the environment sets 1: under v1
+dataflow-buffer implicit sync never completes on ttsim and the softmax hangs.
 
 ttsim aborts the process on a feature it lacks, which raises nothing to fall back from. Run the
 per-op tests on ttsim first (`tests/ops/README.md`, step 4): a case that "killed the process" in

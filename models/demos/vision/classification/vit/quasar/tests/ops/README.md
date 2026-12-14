@@ -144,5 +144,4 @@ alone rarely decides the area, so diagnose a new failure before writing its entr
 Write the evidence (commit, file and line, the run) in the entry and set `verified` once it is proven.
 
 Blackhole, 2 cores: 31 cases, 30 passed, 1 xfail (softmax).
-ttsim main 5d9074a6, 2 cores (3,2): 31 cases, 30 passed, 1 failed (softmax: hang, no result in 600 s;
-`triage.json` gives the cause).
+ttsim main 5d9074a6, 2 cores (3,2), NOC API v2: 31 cases, 31 passed.
