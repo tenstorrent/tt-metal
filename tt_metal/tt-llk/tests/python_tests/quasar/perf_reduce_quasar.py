@@ -169,6 +169,7 @@ def test_perf_reduce_scalar_quasar(
 
 
 # HiFi4 past the Float16_b LoFi cap, as for the core rows, so these pair with WH/BH.
+# The reduce-to-one rows are Quasar only: the WH/BH block-length sweep runs False only.
 @pytest.mark.perf
 @pytest.mark.quasar
 @pytest.mark.nightly
@@ -176,7 +177,12 @@ def test_perf_reduce_scalar_quasar(
     **BLOCK_LENGTH_REPRESENTATIVE,
     math_fidelity=[MathFidelity.HiFi4],
     tile_dimensions=CORE_TILE_DIMENSIONS,
-    is_reduce_to_one=[False],
+    # Production reduce_helpers_compute.inl REDUCE_ROW folds Wt tiles into DEST tile 0 in one section.
+    is_reduce_to_one=lambda formats, reduce_dim, pool_type, tile_cnt: (
+        reduce_is_reduce_to_one_modes(formats, reduce_dim, pool_type)
+        if tile_cnt > 1
+        else [False]
+    ),
     tile_cnt=BLOCK_LENGTH_TILE_COUNTS,
     **PERF_MEASUREMENT,
 )
