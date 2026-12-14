@@ -224,13 +224,14 @@ class CCLManager:
         topology = self._minimal_rs_topology(mesh_axis)
         cache_key = (shape, dim, mesh_axis, topology) if rows is None else ("rs_rows", shape, dim, mesh_axis, topology)
 
-        # Create buffers if not cached
-        if cache_key not in self._ping_pong_buffer_cache:
+        # Create buffers if not cached. An entry made output-only (the fused matmul + reduce-scatter's) gets its
+        # intermediates when a plain reduce-scatter on the same shape first asks for them.
+        buffers = self._ping_pong_buffer_cache.get(cache_key)
+        wanted = (return_intermediate, return_output_buffer)
+        if buffers is None or any(want and half is None for want, half in zip(wanted, buffers[0])):
             # Synchronize devices to ensure all are ready to allocate and proceed
             if device_synchronize:
                 ttnn.synchronize_device(self.mesh_device)
-            # Create two buffers for ping pong
-            buffers = []
             output_buffer_shape = list(shape)
             output_buffer_shape[dim] //= self.mesh_device.shape[mesh_axis]
 
@@ -241,36 +242,24 @@ class CCLManager:
             intermediate_buffer_shape = list(shape)
             if topology == ttnn.Topology.Linear:
                 intermediate_buffer_shape[0] *= 2
-            for _ in range(2):
-                # Device-native, uninitialized allocation: these scratch ping-pong
-                # buffers are fully overwritten by the reduce-scatter op, so no
-                # zero-init is needed.
-                intermediate_buffer = (
-                    ttnn.allocate_tensor_on_device(
-                        ttnn.Shape(intermediate_buffer_shape),
-                        ttnn.bfloat16,
-                        ttnn.TILE_LAYOUT,
-                        self.mesh_device,
-                        ttnn.DRAM_MEMORY_CONFIG,
-                    )
-                    if return_intermediate
-                    else None
-                )
-                output_buffer = (
-                    ttnn.allocate_tensor_on_device(
-                        ttnn.Shape(output_buffer_shape),
-                        ttnn.bfloat16,
-                        ttnn.TILE_LAYOUT,
-                        self.mesh_device,
-                        ttnn.DRAM_MEMORY_CONFIG,
-                    )
-                    if return_output_buffer
-                    else None
-                )
-                buffers.append([intermediate_buffer, output_buffer])
+            buffers = buffers or [[None, None], [None, None]]
+            for pair in buffers:  # ping and pong
+                for half, (want, half_shape) in enumerate(
+                    zip(wanted, (intermediate_buffer_shape, output_buffer_shape))
+                ):
+                    if want and pair[half] is None:
+                        # Device-native, uninitialized allocation: these scratch ping-pong buffers are fully
+                        # overwritten by the reduce-scatter op, so no zero-init is needed.
+                        pair[half] = ttnn.allocate_tensor_on_device(
+                            ttnn.Shape(half_shape),
+                            ttnn.bfloat16,
+                            ttnn.TILE_LAYOUT,
+                            self.mesh_device,
+                            ttnn.DRAM_MEMORY_CONFIG,
+                        )
 
             self._ping_pong_buffer_cache[cache_key] = buffers
-            self._ping_pong_buffer_indices[cache_key] = 0
+            self._ping_pong_buffer_indices.setdefault(cache_key, 0)
             if device_synchronize:
                 ttnn.synchronize_device(self.mesh_device)
 

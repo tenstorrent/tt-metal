@@ -208,26 +208,32 @@ tt::tt_fabric::Topology get_axis_topology(
     // Whether the fabric wraps this axis into a ring/torus.
     bool axis_can_wrap;
     if (::tt::tt_fabric::is_2d_fabric_config(fabric_config)) {
-        // The torus flags name fabric directions (TORUS_X east/west, TORUS_Y north/south). A straight view axis runs
-        // one way, either one (a rotated Galaxy view swaps them), so take its direction from its first hop.
         const auto& mesh_view = mesh_device.get_view();
         TT_FATAL(
             mesh_view.shape().dims() == 2,
             "A wrap check along cluster axis {} needs a 2-D mesh, got {}",
             axis,
             mesh_view.shape());
-        const auto nodes =
-            axis == 0 ? mesh_view.get_fabric_node_ids_on_column(0) : mesh_view.get_fabric_node_ids_on_row(0);
-        const auto directions = nodes.size() < 2
-                                    ? std::vector<tt::tt_fabric::eth_chan_directions>{}
-                                    : tt::tt_fabric::get_neighbor_eth_directions(mesh_device, nodes[0], nodes[1]);
-        const bool east_west = !directions.empty() && (directions.front() == tt::tt_fabric::eth_chan_directions::EAST ||
-                                                       directions.front() == tt::tt_fabric::eth_chan_directions::WEST);
-        const auto axis_torus =
-            east_west ? tt::tt_fabric::FabricConfig::FABRIC_2D_TORUS_X : tt::tt_fabric::FabricConfig::FABRIC_2D_TORUS_Y;
-        axis_can_wrap =
-            !directions.empty() && is_axis_straight(mesh_device, axis) &&
-            (fabric_config == axis_torus || fabric_config == tt::tt_fabric::FabricConfig::FABRIC_2D_TORUS_XY);
+        using tt::tt_fabric::FabricConfig;
+        if (fabric_config == FabricConfig::FABRIC_2D_TORUS_XY) {
+            axis_can_wrap = is_axis_straight(mesh_device, axis);
+        } else if (
+            fabric_config == FabricConfig::FABRIC_2D_TORUS_X || fabric_config == FabricConfig::FABRIC_2D_TORUS_Y) {
+            // The torus flags name fabric directions (TORUS_X east/west, TORUS_Y north/south). A straight view axis
+            // runs one way, either one (a rotated Galaxy view swaps them), so take its direction from its first hop.
+            const auto nodes =
+                axis == 0 ? mesh_view.get_fabric_node_ids_on_column(0) : mesh_view.get_fabric_node_ids_on_row(0);
+            const auto directions = nodes.size() < 2
+                                        ? std::vector<tt::tt_fabric::eth_chan_directions>{}
+                                        : tt::tt_fabric::get_neighbor_eth_directions(mesh_device, nodes[0], nodes[1]);
+            const bool east_west =
+                !directions.empty() && (directions.front() == tt::tt_fabric::eth_chan_directions::EAST ||
+                                        directions.front() == tt::tt_fabric::eth_chan_directions::WEST);
+            const auto axis_torus = east_west ? FabricConfig::FABRIC_2D_TORUS_X : FabricConfig::FABRIC_2D_TORUS_Y;
+            axis_can_wrap = !directions.empty() && fabric_config == axis_torus && is_axis_straight(mesh_device, axis);
+        } else {
+            axis_can_wrap = false;  // FABRIC_2D has no wrap links; MGD_DEFAULT is not treated as wrapping here
+        }
     } else {
         axis_can_wrap = fabric_config == tt::tt_fabric::FabricConfig::FABRIC_1D_RING;
     }
