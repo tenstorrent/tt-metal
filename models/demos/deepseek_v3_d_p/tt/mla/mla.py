@@ -3724,13 +3724,17 @@ class ttMLA:
     ):
         """Full-indexer sparse attention with local top-k || SP KV-prefix gather. kv_prefix is the cache write's
         (cache_batch_idx, populated_global) when the KV stem already wrote it beside the Q stem."""
-        if self._full_layers_from is not None and metadata is None and (kv_actual_isl or 0) >= self._full_layers_from:
-            # Untraced, from the cutoff: top-k alone, then the dispatch sends only the rows it selected (ALL) instead
+        if self._full_layers_from is not None and (
+            (kv_actual_isl or 0) >= self._full_layers_from if metadata is None else self._dispatch.compact_full_layers
+        ):
+            # From the cutoff: top-k alone, then the dispatch sends only the rows it selected (ALL) instead
             # of the gather. It keeps the overlap's top-k grid: on the whole grid, 160 rows split worse (2-5% slower on
             # real data).
             ttnn.tracy_message("`TT_SIGNPOST: SPARSE_MLA_LOCAL_TOPK`")
             local_indices = self._indexer.select_local(
-                selection_state, sub_core_grids=self._sparse_mla_overlap.topk_core_grid
+                selection_state,
+                sub_core_grids=self._sparse_mla_overlap.topk_core_grid,
+                dram_read_noc=ttnn.NOC.NOC_0 if metadata is not None else None,
             )
             indices = self._indexer.finalize_distribution(local_indices, selection_state)
             output = self._sparse_dispatched_attn(

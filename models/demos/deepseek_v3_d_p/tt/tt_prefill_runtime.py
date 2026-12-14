@@ -1466,7 +1466,13 @@ class TtPrefillRuntime:
     def _set_full_layers_dispatch(self, on: bool) -> None:
         """Makes the traced forwards that follow run their full layers' gated path (on) or the gather alone; eager
         forwards decide from the chunk start on the host."""
-        self._full_layers_planner().full_layers_dispatch = on
+        planner = self._full_layers_planner()
+        planner.full_layers_dispatch = on
+        # Packed replays choose the capture by the deepest chunk. Only a single-chunk replay can omit
+        # the gather and use compact slots unconditionally in this capture.
+        planner.compact_full_layers = (
+            on and self.config.forward_chunks == 1 and getattr(self.hf_config, "sparse_kv_compact_single_trace", False)
+        )
 
     def _trace_room(self) -> int:
         """The largest contiguous free run of the trace region (bytes per device): what one more capture can take."""

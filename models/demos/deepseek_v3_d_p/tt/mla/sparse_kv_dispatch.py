@@ -172,6 +172,8 @@ class SparseKvDispatchPlanner:
         # On while the runtime warms and captures its traced forwards with a chunk at or past full_layers_from (read
         # only with device metadata). Off, full layers gather without launching the gated plan and dispatch.
         self.full_layers_dispatch = False
+        # Only a single-chunk dispatching capture guarantees every chunk is past the cutoff.
+        self.compact_full_layers = False
         # Sends enqueued by part name (ALL / PREFIX / REST), counted on the host as they are enqueued.
         self.dispatches = Counter()
         # sparse_kv_dispatch: its four persistent words a program variant, made on first use

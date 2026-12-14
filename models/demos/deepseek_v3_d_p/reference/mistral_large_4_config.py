@@ -214,6 +214,7 @@ def mistral_large_4_hf_config(max_seq: int = 8192):
         # chunk start. Two-level top-k checks the search length, so it switches one full chunk earlier.
         sparse_mla_overlap_profile="auto",
         sparse_kv_full_layers_from=160 * 1024,
+        sparse_kv_compact_single_trace=True,
         index_rope_interleave=True,
         index_rope_dim=C.INDEX_ROPE_DIM,
         index_k_norm_eps=C.INDEX_K_NORM_EPS,
