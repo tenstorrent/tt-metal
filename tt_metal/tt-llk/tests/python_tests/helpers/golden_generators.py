@@ -66,7 +66,7 @@ from helpers.sfpu_dispatch_constants import (
     UNARY_MAX_MIN_VALUE,
 )
 from helpers.sfpu_domains import dest_truncation_mask, nan_survives_to_l1
-from helpers.tile_constants import MAX_NUM_FACES_C_DIM, MAX_NUM_FACES_R_DIM
+from helpers.tile_constants import FACE_C_DIM, MAX_NUM_FACES_C_DIM, MAX_NUM_FACES_R_DIM
 from helpers.tilize_untilize import tilize_block, untilize_block
 from helpers.unpack import (
     unpack_mxfp4,
@@ -91,6 +91,8 @@ ELEMENTS_PER_TILE = 1024  # 4 faces × 256 elements
 TILE_SIZE = 32
 TILE_DIM = 32
 TILE_DIMENSIONS = (32, 32)  # Tile dimensions as tuple
+# Columns the Quasar SFPU reduce folds at once: REDUCE_SFPU_COLUMNS in ckernel_sfpu_reduce.h.
+QUASAR_REDUCE_SFPU_COLUMNS = 8
 
 # Destination register capacity (in tiles)
 MAX_TILES_16_BIT_DEST = 8
@@ -3898,9 +3900,12 @@ class UnarySFPUGolden:
         through this pipeline. Only the float axis is modelled; integer reduce operands never
         reach here.
 
-        The Quasar packer has no NaN-to-infinity substitution: a NaN reaches L1 as a quiet NaN
-        of its sign in every format, so the last step is Wormhole/Blackhole only. Taken from the
-        Quasar simulator (#69552); silicon confirmation is pending.
+        The Quasar packer has no NaN-to-infinity substitution, so the last step is
+        Wormhole/Blackhole only. That was measured on the Quasar simulator for the Float16_b and
+        Float32 same-format reduce specials only: there a NaN reaches L1 as a quiet NaN of its
+        sign. Other formats are assumed to behave the same until measured, and the element-wise
+        and binary pack models in this file still apply the Wormhole/Blackhole substitution on
+        Quasar. Silicon confirmation is pending (#69552).
         """
         if input_format.is_integer() or output_format.is_integer():
             return reduced
@@ -3977,8 +3982,8 @@ class UnarySFPUGolden:
 
         Row (reduce_row_block): per tile, lane j folds (c[2j] . c[2j+1]) . (c[16+2j] . c[17+2j]);
         the tiles fold left to right into an accumulator seeded from the first; then the 8 lanes
-        fold with rotated copies at distances 4, 2 and 1 (column X feeds X+1), and column 0 is
-        lane 0. Column 0 is the only position a NaN survives from.
+        (QUASAR_REDUCE_SFPU_COLUMNS) fold with rotated copies at distances 4, 2 and 1 (column X
+        feeds X+1), and column 0 is lane 0. Column 0 is the only position a NaN survives from.
 
         A reduced axis shorter than a tile -- the sub-tile column sweep hands over only its real
         rows -- is padded with the infinity that never wins, standing in for the stimulus pad.
@@ -4022,14 +4027,17 @@ class UnarySFPUGolden:
             lanes = torch.stack(
                 [
                     fold(
-                        fold(c[2 * j], c[2 * j + 1]), fold(c[16 + 2 * j], c[17 + 2 * j])
+                        fold(c[2 * j], c[2 * j + 1]),
+                        fold(c[FACE_C_DIM + 2 * j], c[FACE_C_DIM + 2 * j + 1]),
                     )
-                    for j in range(8)
+                    for j in range(QUASAR_REDUCE_SFPU_COLUMNS)
                 ]
             )
             acc = lanes if acc is None else fold(acc, lanes)
-        for distance in (4, 2, 1):
+        distance = QUASAR_REDUCE_SFPU_COLUMNS // 2
+        while distance:
             acc = fold(acc, torch.roll(acc, shifts=distance, dims=0))
+            distance //= 2
         return acc[0]
 
     def _reduce_columns(self, x, reduce_pool: ReducePool):

@@ -104,8 +104,10 @@ constexpr bool is_supported_reduce_format(DataFormat format) {
  * @note Floating-point MAX/MIN uses SFPSWAP's fp32 compare, which never swaps when either operand
  *       is NaN (see ckernel_sfpu_topk.h), so DST keeps its value: a NaN already in DST wins, and a
  *       NaN arriving in SRC is dropped. A reduce therefore returns NaN only when the NaN is the
- *       fold's first operand (row 0 for REDUCE_COL, column 0 for REDUCE_ROW). This is neither
- *       IEEE propagation nor the Wormhole/Blackhole total order.
+ *       fold's first operand (row 0 for REDUCE_COL, column 0 for REDUCE_ROW). A NaN elsewhere still
+ *       discards the values folded into it while it was DST, so MAX/MIN can miss the true extreme.
+ *       This is neither IEEE propagation nor the Wormhole/Blackhole total order. Observed on the
+ *       Quasar simulator and on ZeBu; silicon confirmation is pending (#69552).
  */
 template <PoolType POOL_TYPE, bool IS_INT, std::uint32_t DST, std::uint32_t SRC>
 inline void reduce_combine() {
