@@ -165,3 +165,23 @@ Left: one note line on seed 42 (with what the sheet shows, if it comes before 20
   windows show: a rigid shift, a moving object or a repaint), append the Z42 lines to rows-box/fl42.txt and rebuild
   rows.txt, regenerate result.json's message, hand off done. If it does not arrive (box time ends 20:45 PST), hand
   off done as is: result.json is already valid with the corrected wording.
+
+## Run 7161, hand-off `waiting` at 20:04 PST 12-13
+
+- Waiting only for the zoom job (t1815-zoom42; behind task #1809's device job on yyz2-d30u08, exclusive since
+  20:00 PST, at most 600 s; the zoom's own lock wait gives up about 20:12 PST).
+- The finished answer and the finished `done` hand-off are saved at
+  /home/smarton/fasth3/data/flash-4step-twothirds/handoff/message.txt and .../handoff/result.done.json (valid JSON,
+  status done, message = message.txt). They already carry the corrected seed-42 wording.
+- Next run, exactly:
+  1. `cat tt-project/state/runs/7161/t1815-zoom42.rc`; `grep Z42 /home/smarton/fasth3/data/flash-4step-twothirds/post/zoom42.err`;
+     Read /home/smarton/fasth3/data/flash-4step-twothirds/pairs/zoom-firstlast-s42.jpg (rows: sign twin, sign arm,
+     leaves twin, leaves arm; columns: frames 24 48 96 144 192 240; 192 px a tile).
+  2. rc 0: replace the sentence "From these numbers I cannot say whether something moves through the windows or the
+     picture there is repainted." in handoff/message.txt by what the zoom shows (a whole-window shift of N px when
+     `left` falls near the twin's level; else a moving object or a repaint, from the tiles), name the zoom's path and
+     the sheet's path under the pairs; `grep Z42 ... >> rows-box/fl42.txt` and rebuild rows.txt (command above);
+     make the same change in FLASH-LEFT.md's measured row.
+     rc not 0 (lock timeout 75, or past 20:35 PST 7): change nothing in the message.
+  3. Load handoff/result.done.json, set `message` from handoff/message.txt, write it as result.json in the NEW
+     $TTP_RUN_DIR (never in runs/7161), `tp-commit --check`, hand off done.
