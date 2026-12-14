@@ -953,6 +953,74 @@ TEST(InterDomain, CleanupAfterHealthyDisconnectTimesOut) {
     d.close();
 }
 
+// The router times the marker wait itself: the call returns once the router gives up, well before its own deadline of
+// 5 s past the timeout.
+TEST(InterDomain, DisconnectTimeoutNotifiesTheHost) {
+    constexpr auto kTimeout = std::chrono::seconds(2);
+    START_OR_SKIP(d);
+    const auto cables = d.cables();
+    ASSERT_FALSE(cables.empty()) << "no cable to domain " << d.peer;
+    d.connect_all(cables);
+    d.step("connected");
+    if (d.is_failed()) {
+        d.set_routers(cables, RouterCommand::PAUSE);
+    }
+    d.step("hung");
+    if (!d.is_failed()) {
+        for (size_t i : cables) {
+            const auto start = Clock::now();
+            EXPECT_THAT(
+                error_of([&] { disconnect_inter_domain(d.ports[i], kTimeout); }),
+                HasSubstr("no disconnect marker from the peer"));
+            const auto took = Clock::now() - start;
+            EXPECT_GE(took, kTimeout) << d.ports[i].node << ": the router gave up early";
+            EXPECT_LT(took, kTimeout + std::chrono::seconds(1)) << d.ports[i].node << ": the router did not give up";
+            const auto c = get_inter_domain_control(d.ports[i]);
+            EXPECT_EQ(c.state, InterDomainState::NOTIFY_HOST) << d.ports[i].node;
+            EXPECT_FALSE(inter_domain_request_pending(c.command, c.command_ack))
+                << d.ports[i].node << ": the disconnect was not finished";
+        }
+    }
+    d.step("timed-out");
+    // The healthy router's marker landed while this one was parked, so this disconnect completes and sends a marker
+    // the healthy router no longer waits for.
+    if (d.is_failed()) {
+        d.set_routers(cables, RouterCommand::RUN);
+        for (size_t i : cables) {
+            disconnect_inter_domain(d.ports[i]);
+        }
+    }
+    d.step("late-marker");
+    if (!d.is_failed()) {
+        for (size_t i : cables) {
+            const auto& port = d.ports[i];
+            const auto c =
+                d.control_when(port, [](const InterDomainRouterControl& now) { return now.peer_marker != 0; });
+            ASSERT_TRUE(c.has_value()) << port.node << ": the late marker never landed";
+            EXPECT_EQ(c->state, InterDomainState::NOTIFY_HOST) << port.node << ": a late marker moved the router";
+            const uint32_t word = d.request(port, InterDomainCommand::CONNECT);
+            const auto connect =
+                d.control_when(port, [word](const InterDomainRouterControl& now) { return now.command_ack == word; });
+            ASSERT_TRUE(connect.has_value()) << port.node << ": a CONNECT in NOTIFY_HOST was never finished";
+            EXPECT_EQ(connect->state, InterDomainState::NOTIFY_HOST) << port.node << ": a CONNECT moved the router";
+            EXPECT_THAT(
+                error_of([&] { disconnect_inter_domain(port, kTimeout); }),
+                HasSubstr("no disconnect marker from the peer"));
+            EXPECT_EQ(get_inter_domain_control(port).state, InterDomainState::NOTIFY_HOST) << port.node;
+        }
+        EXPECT_EQ(keys(d.cleanup(d.peer)), keys(d, cables));
+        expect_confirmed(d, cables);
+    }
+    d.step("cleaned");
+    d.connect_all(cables);
+    d.step("reconnected");
+    for (size_t i : cables) {
+        disconnect_inter_domain(d.ports[i]);
+    }
+    d.step("done");
+    d.close();
+}
+
 TEST(InterDomain, CleanupStopsAtAStuckRouter) {
     START_OR_SKIP(d);
     const size_t healthy_chips = d.is_failed() ? d.peer_rx.size() : d.my_rx.size();
