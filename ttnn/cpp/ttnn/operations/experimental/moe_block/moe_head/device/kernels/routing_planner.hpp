@@ -1049,6 +1049,29 @@ FORCE_INLINE void plan_instance(const InstanceArgs& args, uint32_t region_base) 
             injections_by_port[i] += reinterpret_cast<volatile tt_l1_ptr uint32_t*>(block->injections)[i];
         }
     }
+    // (7) Publish port counts as soon as placement finishes. Instance zero can
+    // reduce them while other planners pad and write their independent tables.
+    {
+        uint32_t* partials = reinterpret_cast<uint32_t*>(region_base + layout.partials_offset + instance * 64);
+        for (uint32_t i = 0; i < 8; ++i) {
+            partials[i] = injections_by_port[i];
+            partials[8 + i] = returns_by_port[i];
+        }
+        if (instance != 0) {
+            noc_async_write(
+                region_base + layout.partials_offset + instance * 64,
+                get_noc_addr(
+                    args.instance_x(0),
+                    args.instance_y(0),
+                    args.instance_base(0) + layout.partials_offset + instance * 64),
+                64);
+        }
+        // Also drain each planner's earlier n_local writes into the plan.
+        noc_async_write_barrier();
+        if (instance != 0) {
+            noc_semaphore_inc(get_noc_addr(args.instance_x(0), args.instance_y(0), args.parts_semaphore), 1);
+        }
+    }
     uint32_t* token_index = reinterpret_cast<uint32_t*>(region_base + layout.token_index_offset);
     uint32_t* table_rows = reinterpret_cast<uint32_t*>(region_base + layout.table_offset);
     for (uint32_t expert = first_expert; expert < end_expert; ++expert) {  // (padding rows: zero)
@@ -1075,28 +1098,8 @@ FORCE_INLINE void plan_instance(const InstanceArgs& args, uint32_t region_base) 
                 256);
         }
     }
-    // (7) n_inj / n_ret partials to instance 0; instance 0 writes counts / regions, the plan's head words (n_inj,
-    // n_ret, n_local) and its rows block (combine_plan_words.hpp)
-    {
-        uint32_t* partials = reinterpret_cast<uint32_t*>(region_base + layout.partials_offset + instance * 64);
-        for (uint32_t i = 0; i < 8; ++i) {
-            partials[i] = injections_by_port[i];
-            partials[8 + i] = returns_by_port[i];
-        }
-        if (instance != 0) {
-            noc_async_write(
-                region_base + layout.partials_offset + instance * 64,
-                get_noc_addr(
-                    args.instance_x(0),
-                    args.instance_y(0),
-                    args.instance_base(0) + layout.partials_offset + instance * 64),
-                64);
-            noc_async_write_barrier();
-            noc_semaphore_inc(get_noc_addr(args.instance_x(0), args.instance_y(0), args.parts_semaphore), 1);
-        }
-    }
+    // All table writes drain at the final barrier below.
     if (instance == 0) {
-        noc_async_write_barrier();  // (my own n_local inline writes, into my plan words)
         noc_semaphore_wait(reinterpret_cast<volatile tt_l1_ptr uint32_t*>(args.parts_semaphore), instances - 1);
         *reinterpret_cast<volatile tt_l1_ptr uint32_t*>(args.parts_semaphore) = 0;
         invalidate_l1_cache();

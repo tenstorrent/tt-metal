@@ -32,6 +32,10 @@ constexpr uint32_t router_logits_iterations = get_named_compile_time_arg_val(nam
 constexpr bool iterating = router_logits_iterations > 1;
 constexpr bool buffered_logits = get_named_compile_time_arg_val(names::kBufferedLogits) != 0;
 constexpr bool router_logits_first = get_named_compile_time_arg_val(names::kRouterLogitsFirst) != 0;
+// With one segmented gather, the last X segment gates the down projection.
+// Send logits in the gap before its first packet. Multiple iterations still
+// need early sends to free the router slots for the next batch.
+constexpr bool interleave_logits = router_logits_first && (iterating || row_chunks > 1 || x_segments_per_shard == 1);
 
 // An entry of my x gather: a shard this port sends on, in place - 3 words each (head_gather_program.cpp
 // ChipProgram::gather, `sender_entries`)
@@ -371,7 +375,7 @@ void process_row_block(uint32_t block, const FabricPortSenderArgs& args) {
                             invalidate_l1_cache();
                             poll_router_done();
                         }
-                        if (router_logits_first && !send_local_x_first) {
+                        if (interleave_logits && !send_local_x_first) {
                             if (group_start) {
                                 poll_interleaved_sends();  // Give ready logits priority between packet groups.
                             }
