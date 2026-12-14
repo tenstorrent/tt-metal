@@ -745,23 +745,27 @@ def keyslots(eng, label):
     key = model.pool[1][1]
     cap, slots, pool = key.cap, key.slots, model.pool_frames
     steps = int(os.environ.get("HY4_BE_KS_STEPS", "12"))
-    per = min(cap, 3)  # frames of the conversation: the forced steps cross from its last frame but one into its last
-    assert per >= 2 and pool >= 2 * per, (cap, pool)
+    per = min(model.bench_frames, 3) if cap == 1 else min(cap, model.bench_frames, 3)
+    assert per >= 2 and pool >= 2 * per, (cap, model.bench_frames, pool)
     n = (per - 1) * FRAME - steps // 2
     long = TD.golden_of(3000)
     ids_l, N_l = [int(t) for t in long["input_ids"]], long["meta"]["prompt_len"]
     base = ids_l[:N_l] * ((n + steps) // N_l + 1)
     prompt, feed = base[:n], base[n - 1 : n - 1 + steps]
     arms = [("slot 0", list(range(per)))]
-    for slot in range(1, slots):  # (the slot's last frames that the pool has, the second below the first)
-        have = list(range(slot * cap, min((slot + 1) * cap, pool)))
-        if len(have) >= per:
-            last = have[-per:]
-            arms.append((f"slot {slot}", [last[1], last[0]] + last[2:]))
-    if slots > 1:
-        arms.append(("frames of different slots", [cap - 1, cap, pool - 1][:per]))
+    if cap == 1:
+        arms.append(("frame-major high frames", [pool - 1, per, pool - 2][:per]))
+        arms.append(("frame-major reversed", list(range(pool - per, pool))[::-1]))
     else:
-        arms.append(("slot 0, other frames", [pool - 1, per, pool - 2][:per]))
+        for slot in range(1, slots):  # (the slot's last frames that the pool has, the second below the first)
+            have = list(range(slot * cap, min((slot + 1) * cap, pool)))
+            if len(have) >= per:
+                last = have[-per:]
+                arms.append((f"slot {slot}", [last[1], last[0]] + last[2:]))
+        if slots > 1:
+            arms.append(("frames of different slots", [cap - 1, cap, pool - 1][:per]))
+        else:
+            arms.append(("slot 0, other frames", [pool - 1, per, pool - 2][:per]))
     for start in range(0, n, CHUNK):
         eng.prefill_pass(start, min(start + CHUNK, n), prompt)
     runs = []

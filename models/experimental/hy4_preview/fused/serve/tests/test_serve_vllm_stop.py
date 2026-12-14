@@ -3,6 +3,10 @@
 
 """serve_vllm.sh's ONE SIGTERM, with a stand-in for ``vllm`` (no vLLM, no device, no lock: HY4_VLLM_MOCK=1).
 
+Off the mock, a SIGTERM while the expert files are built (prepare_on_start.py, before the Galaxy lock) ends the
+builders and the script, serve_vllm.sh's and serve_engine_board.sh's: a tree of the test's own with a stand-in for
+the tools that make the files.
+
 vLLM 0.33 loses a SIGTERM that arrives while its front waits for the engine to start (its start-up handler raises
 KeyboardInterrupt and ``zmq_socket_ctx``, inside which ``launch_core_engines`` waits, catches it): the stand-in does
 the same, it notes an early SIGTERM and goes on. The wrapper must therefore HOLD a SIGTERM that arrives before
@@ -11,15 +15,20 @@ the same, it notes an early SIGTERM and goes on. The wrapper must therefore HOLD
 
 from __future__ import annotations
 
+import json
 import os
+import shutil
 import signal
 import socket
 import stat
 import subprocess
+import sys
 import time
 from pathlib import Path
 
 import pytest
+
+from models.experimental.hy4_preview.fused.serve import prepare_on_start as P
 
 SCRIPT = Path(__file__).resolve().parents[1] / "serve_vllm.sh"
 
@@ -139,6 +148,12 @@ def test_the_board_path_takes_the_lock_by_priority(launch, tmp_path):
     it has SEEN the lock free for the tier's grace time, never as a blocked flock that jumps the queue. A lock file
     of the test's own, a quiet check that says yes, the stand-in for vllm: no device."""
     lock = tmp_path / "test.lock"
+    # (the expert files' step off the mock is not what this test is about: roots of its own with the switch off, and
+    # a stand-in model, which reads no expert file, so the step checks nothing and the host's roots are not touched)
+    weights = Path(os.environ["HY4_HOST_ROOT"]) / "hy4" / "kernel" / "weights"
+    default_roots = [weights / r for r in ("moe", "moe_shared", "moe_mtp_shared")]  # (the script's defaults)
+    before = [(r / P.LOCK).exists() for r in default_roots]
+    roots = {name: str(tmp_path / "weights" / name.lower()) for name in P.ENVS.values()}
     # (SAST: the command is this test's own (a helper it built or the tree's launcher); no outside input reaches it)
     # bearer:disable python_lang_os_command_injection
     holder = subprocess.Popen(["flock", str(lock), "sleep", "3"])
@@ -151,6 +166,10 @@ def test_the_board_path_takes_the_lock_by_priority(launch, tmp_path):
         HY4_QUIET_CMD="true",
         HY4_LOCK_GRACE3="2",
         HY4_LOCK_GRACE2="1",
+        HY4_PREPARE_EXPERTS="0",
+        HY4_VLLM_MODEL="models.experimental.hy4_preview.fused.serve.scripted_pool:ScriptedPoolModel",
+        PATH=f"{Path(sys.executable).parent}:{os.environ['PATH']}",  # (the step's `python`, an env not activated)
+        **roots,
     )
     assert wait_for(lambda: lines(fake) == ["ready"], 30), (
         proc.stdout.read() if proc.poll() is not None else lines(fake)
@@ -164,6 +183,8 @@ def test_the_board_path_takes_the_lock_by_priority(launch, tmp_path):
     assert proc.wait(timeout=30) == 0
     out = proc.stdout.read()
     assert "the Galaxy is held; waiting (tier 3" in out and "the Galaxy is ours after" in out
+    assert "HY4_PREPARE nothing checked: a stand-in model" in log.read_text()
+    assert [(r / P.LOCK).exists() for r in default_roots] == before and not (tmp_path / "weights").exists()
 
 
 def test_the_default_class_is_the_engine_the_plugins_loop_drives(launch):
@@ -178,3 +199,164 @@ def test_the_default_class_is_the_engine_the_plugins_loop_drives(launch):
     (command,) = [line for line in text.splitlines() if line.startswith("vllm serve ")]
     assert "--no-async-scheduling" in command and "--max-num-seqs 64" in command
     assert "--enable-prefix-caching" not in command and "--block-size" not in command
+
+
+# a stand-in for fused/moe/prepare.py in a tree of the test's own: a layer's build runs until it is stopped, with a
+# process of its own beside it; on a SIGTERM it takes a second to end (the script must wait for it)
+STANDIN_PREPARE = """
+import os, signal, subprocess, time
+
+
+def _run(layer):
+    child = subprocess.Popen(["sleep", "120"])
+    signal.signal(signal.SIGTERM, lambda *_: (time.sleep(1.0), os._exit(143)))
+    with open(os.path.join(os.environ["STANDIN_PIDS"], f"{layer}.pids"), "w") as f:
+        f.write(f"{os.getpid()} {child.pid}\\n")
+    time.sleep(120)
+
+
+def prepare_layer(out, layer, split, dense=False):
+    _run(layer)
+
+
+def prepare_shared_layer(out, layer, split, kinds=()):
+    _run(layer)
+"""
+
+
+def gone(pid: int) -> bool:
+    try:
+        status = Path(f"/proc/{pid}/stat").read_text().rsplit(")", 1)[1].split()[0]
+    except FileNotFoundError:
+        return True
+    return status == "Z"  # (ended; its parent has not collected it yet)
+
+
+def standin_tree(tmp_path: Path):
+    """A tt-metal tree of the test's own (the module under test, a stand-in for fused/moe/prepare.py), a build with the
+    simulated cluster descriptor, a checkpoint index: (tree, build, directory of the builders' pids)."""
+    tree = tmp_path / "tree"
+    package = tree / "models" / "experimental" / "hy4_preview" / "fused"
+    for d in (package / "serve", package / "moe"):
+        d.mkdir(parents=True)
+    for d in [package.parents[2], package.parents[1], package.parents[0], package, package / "serve", package / "moe"]:
+        (d / "__init__.py").write_text("")
+    (tree / "conftest.py").write_text("")
+    shutil.copy(P.__file__, package / "serve" / "prepare_on_start.py")  # (the module under test, as it is)
+    (package / "moe" / "prepare.py").write_text(STANDIN_PREPARE)
+    build = tmp_path / "build"
+    (build / P.MOCK_DESC).parent.mkdir(parents=True, exist_ok=True)
+    (build / P.MOCK_DESC).write_text("")
+    (tmp_path / "model.safetensors.index.json").write_text("{}")
+    pids = tmp_path / "pids"
+    pids.mkdir()
+    return tree, build, pids
+
+
+def ended_cleanly(pids: Path, tmp_path: Path, lock: Path) -> None:
+    """After the script's end: no builder, nor a process of its own, left; nothing installed; no Galaxy lock file."""
+    every = [int(pid) for path in pids.glob("*.pids") for pid in path.read_text().split()]
+    assert len(every) == 6 and all(gone(pid) for pid in every), "no builder, nor a process of its own, is left"
+    weights = tmp_path / "weights"
+    assert not list(weights.glob("*/layer*")) and not list(weights.glob(f"*/{P.TMP}"))  # (nothing installed)
+    assert not lock.exists()  # (no Galaxy lock taken)
+
+
+def test_a_sigterm_while_the_expert_files_are_built_ends_the_build(launch, tmp_path):
+    """Off the mock the script builds missing expert files BEFORE it takes the Galaxy lock. Its ONE SIGTERM then
+    ends the builders (and their own processes) and the script: no layer directory, no staging directory, no lock
+    file, no server; a second SIGTERM changes nothing."""
+    tree, _, pids = standin_tree(tmp_path)
+    roots = {name: str(tmp_path / "weights" / name.lower()) for name in P.ENVS.values()}
+    lock = tmp_path / "galaxy.lock"
+    proc, fake, log = launch(
+        build_s=0.3,
+        HY4_VLLM_MOCK="0",
+        HY4_KTREE=str(tree),
+        HY4_HOST_ROOT=str(tmp_path),
+        HY4_LOCK=str(lock),
+        HY4_QUIET_CMD="true",
+        HY4_MTP_STREAMS=str(tmp_path / "weights" / "moe_mtp"),
+        HY4_VLLM_MODEL_ARGS=json.dumps({"layers": 4, "shared_layers": [1]}),  # (layer 0 and MoE layers 1 .. 3)
+        PATH=f"{Path(sys.executable).parent}:{os.environ['PATH']}",
+        STANDIN_PIDS=str(pids),
+        **roots,
+    )
+
+    def running():
+        return len(list(pids.glob("*.pids"))) == 3
+
+    end = time.time() + 90
+    while not running() and proc.poll() is None and time.time() < end:
+        time.sleep(0.1)
+    assert running(), (proc.stdout.read() if proc.poll() is not None else "") + log.read_text()
+    proc.send_signal(signal.SIGTERM)
+    time.sleep(0.3)
+    proc.send_signal(signal.SIGTERM)
+    assert proc.wait(timeout=90) == 143
+    out = proc.stdout.read()
+    assert "stopped while the expert files were checked or built; nothing was started" in out, out
+    ended_cleanly(pids, tmp_path, lock)
+    assert lines(fake) == []  # (no server started)
+    assert "SIGTERM: ending the builders" in log.read_text()
+
+
+def test_a_sigterm_while_the_standalone_server_builds_ends_the_build(tmp_path):
+    """serve_engine_board.sh (the standalone server's script) the same: its ONE SIGTERM during the build, before the
+    Galaxy lock, ends the builders and the script; a second one changes nothing; no server is started."""
+    tree, build, pids = standin_tree(tmp_path)
+    host = tmp_path / "host"
+    activate = host / "hy4" / "tt-metal" / "python_env" / "bin" / "activate"
+    activate.parent.mkdir(parents=True)
+    # (the script's `python` runs the expert files' step and nothing else: no server can start from this test)
+    python = activate.parent / "python"
+    python.write_text(
+        f'#!/bin/sh\ncase "$*" in *prepare_on_start*) exec "{sys.executable}" "$@" ;; esac\n'
+        'echo "stand-in python: not started: $*"; exit 99\n'
+    )
+    python.chmod(0o755)
+    activate.write_text(f'export PATH="{activate.parent}:$PATH"\n')
+    lock = tmp_path / "galaxy.lock"
+    with socket.socket() as s:
+        s.bind(("127.0.0.1", 0))
+        port = s.getsockname()[1]
+    base = {k: v for k, v in os.environ.items() if not k.startswith(("HY4_", "TT_METAL_MOCK", "PYTHON"))}
+    script = Path(P.__file__).parent / "serve_engine_board.sh"
+    # (SAST: the command is this test's own (a helper it built or the tree's launcher); no outside input reaches it)
+    # bearer:disable python_lang_os_command_injection
+    proc = subprocess.Popen(
+        ["bash", str(script), "stoptest", str(port), "--engine-arg", "layers=4", "--engine-arg=shared_layers=[1]"],
+        env={
+            **base,
+            "HY4_HOST_ROOT": str(host),
+            "HY4_KTREE": str(tree),
+            "HY4_KBUILD": str(build),
+            "HY4_HF_MODEL": str(tmp_path),
+            "HY4_LOGS": str(tmp_path),
+            "HY4_LOCK": str(lock),
+            "HY4_QUIET_CMD": "true",
+            "STANDIN_PIDS": str(pids),
+            **{name: str(tmp_path / "weights" / name.lower()) for name in P.ENVS.values()},
+        },
+        stdout=subprocess.PIPE,
+        text=True,
+    )
+    log = tmp_path / "stoptest.log"
+    try:
+        end = time.time() + 90
+        while len(list(pids.glob("*.pids"))) < 3 and proc.poll() is None and time.time() < end:
+            time.sleep(0.1)
+        assert len(list(pids.glob("*.pids"))) == 3, (proc.stdout.read() if proc.poll() is not None else "") + (
+            log.read_text() if log.exists() else ""
+        )
+        proc.send_signal(signal.SIGTERM)
+        time.sleep(0.3)
+        proc.send_signal(signal.SIGTERM)
+        assert proc.wait(timeout=90) == 143
+    finally:
+        if proc.poll() is None:
+            proc.kill()
+    out = proc.stdout.read()
+    assert "[serve] stopped while the expert files were checked or built; nothing was started" in out, out
+    ended_cleanly(pids, tmp_path, lock)
+    assert "SIGTERM: ending the builders" in log.read_text() and "stand-in python: not started" not in out

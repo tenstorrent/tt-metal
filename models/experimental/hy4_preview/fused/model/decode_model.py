@@ -294,15 +294,17 @@ class DecodeModel:
         # the two stores as pools of frames (without tables: 8 slots of max_positions each, read by the slot)
         self.lat_store = kv_frames.Store.of(lat, tuple(self.kv.shape))
         self.key_store = kv_frames.Store.of(idx, tuple(self.keys.shape))
-        # (a key store of fewer slots, handed in: a pool read through tables only; the form without the switch is 8)
-        self.key_slots = None if self.key_store.slots == ROWS else self.key_store.slots
-        assert self.key_slots is None or (self.tables and not self.own_stores and self.key_store.frames >= ROWS), (
-            f"the index-key store is {tuple(self.keys.shape)}: fewer than {ROWS} slots only with tables=True, handed "
-            f"in, and with a frame a row"
+        # (a key store handed in with cap == 1 is a frame-major pool; with slots < ROWS it is K slots of
+        # max_positions: both are read and appended through tables only)
+        paged_keys = self.key_store.slots != ROWS or self.key_store.cap != self.frames
+        self.key_slots = self.key_store.slots if paged_keys else None
+        assert not paged_keys or (self.tables and not self.own_stores and self.key_store.frames >= ROWS), (
+            f"the index-key store is {tuple(self.keys.shape)}: paged key pool only with tables=True, handed "
+            f"in, and with at least {ROWS} frames"
         )
-        assert self.key_store.slots <= ROWS and self.key_store.cap == self.frames, (
-            f"the index-key store is {tuple(self.keys.shape)}; {ROWS} slots of {self.max_positions} positions over "
-            f"{idx.layers} full layers are {kv_frames.Store(idx, ROWS, self.frames).tensor_shape()}"
+        assert self.key_store.cap == 1 or (self.key_store.slots <= ROWS and self.key_store.cap == self.frames), (
+            f"the index-key store is {tuple(self.keys.shape)}; expected frame-major (cap=1) or <= {ROWS} slots "
+            f"of {self.max_positions} positions over {idx.layers} full layers"
         )
         assert self.tables or (self.lat_store.slots, self.lat_store.cap) == (ROWS, self.frames), (
             f"the latent store is {tuple(self.kv.shape)}; without tables it is {ROWS} slots of {self.max_positions} "
@@ -320,7 +322,10 @@ class DecodeModel:
             was, isc.FRAMES_DEFAULT = isc.FRAMES_DEFAULT, True
             try:
                 st.set_indexer(
-                    self.keys, len(self.full), **({} if self.key_slots is None else {"key_slots": self.key_slots})
+                    self.keys,
+                    len(self.full),
+                    stripe_rows=self.frames * kv_frames.FRAME_ROWS,
+                    **({} if self.key_slots is None else {"key_slots": self.key_slots}),
                 )
             finally:
                 isc.FRAMES_DEFAULT = was
