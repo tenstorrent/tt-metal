@@ -50,7 +50,8 @@ void bind_indexer_score(nb::module_& mod) {
                 chunk_start_idx geometry remain token units.
             program_config: work-unit knobs (q_chunk_size, k_chunk_size;
                 elements, tile-aligned). All heads stay resident in L1. Larger
-                k_chunk_size (default 256, capped at T) runs fewer, wider matmul passes.
+                k_chunk_size (default 256, capped at T, or at one SP shard on the fused
+                ring) runs fewer, wider matmul passes.
             compute_kernel_config: optional DeviceComputeKernelConfig. Only
                 math_fidelity is honored (default: HiFi2, or LoFi when q and k
                 are both bfloat8_b); fp32_dest_acc_en / dst_full_sync_en must

@@ -721,6 +721,7 @@ void IndexerScoreDeviceOperation::validate_on_program_cache_miss(
         "q_chunk_size {} / k_chunk_size {} must be tile-aligned",
         cfg.q_chunk_size,
         cfg.k_chunk_size);
+    TT_FATAL(cfg.q_chunk_size <= Sq, "q_chunk_size {} must not exceed Sq {}", cfg.q_chunk_size, Sq);
     const uint32_t QC = cfg.q_chunk_size / tt::constants::TILE_HEIGHT;
     // Units never cross an SP shard on the fused ring, so k_chunk is capped at the shard there.
     const uint32_t ring_shards = attrs.has_fused_ring() ? program::ring_size_for(attrs, q) : 1u;
@@ -790,7 +791,8 @@ void IndexerScoreDeviceOperation::validate_on_program_cache_miss(
             sign_masks_per_tile);
     }
 
-    // All heads stay resident (q plus its bf16 gated copy), so the circular buffers must fit L1.
+    // All heads stay resident (q plus its bf16 gated copy), so the circular buffers must fit L1. The fused ring
+    // checks its metadata and block-maxima buffers on top of these when it builds the program.
     uint64_t cb_bytes = 0;
     program::make_indexer_cbs(
         [&](uint32_t, uint32_t tiles, tt::DataFormat, uint32_t tile_bytes) {
@@ -805,9 +807,7 @@ void IndexerScoreDeviceOperation::validate_on_program_cache_miss(
          attrs.apply_relu,
          bs / tt::constants::TILE_WIDTH,
          attrs.key_compression_ratio});
-    const auto* l1_device = q.device();
-    const uint64_t l1_bytes =
-        l1_device->l1_size_per_core() - l1_device->allocator()->get_base_allocator_addr(tt::tt_metal::HalMemType::L1);
+    const uint64_t l1_bytes = program::l1_bytes_for_cbs(q);
     TT_FATAL(
         cb_bytes < l1_bytes,
         "indexer_score: {} heads x q_chunk_size {} x k_chunk_size {} x head_dim {} need {} B of circular buffers "

@@ -38,6 +38,12 @@ inline uint32_t ring_size_for(const operation_attributes_t& args, const Tensor& 
                                       : static_cast<uint32_t>(q.device()->get_view().shape().mesh_size());
 }
 
+// L1 left for circular buffers on a core of q's device.
+inline uint64_t l1_bytes_for_cbs(const Tensor& q) {
+    const auto* device = q.device();
+    return device->l1_size_per_core() - device->allocator()->get_base_allocator_addr(tt::tt_metal::HalMemType::L1);
+}
+
 // k_chunk_size in tiles, capped at the key extent a unit can span (T, or one SP shard on the fused ring).
 inline uint32_t k_chunk_tiles(const IndexerScoreProgramConfig& cfg, uint32_t extent_tiles) {
     return static_cast<uint32_t>(std::min<std::size_t>(cfg.k_chunk_size / tt::constants::TILE_WIDTH, extent_tiles));

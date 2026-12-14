@@ -819,8 +819,8 @@ def _ix_program_config():
     v = os.environ.get("GLM53_PF_IX_CFG", "")
     if not v.strip():
         return None
-    f = [int(x) for x in v.split(",")]
-    return ttnn.IndexerScoreProgramConfig(q_chunk_size=f[0], k_chunk_size=f[1])
+    q_chunk, k_chunk = (int(x) for x in v.split(","))
+    return ttnn.IndexerScoreProgramConfig(q_chunk_size=q_chunk, k_chunk_size=k_chunk)
 
 
 DENSE_EXACT = KPOOL * TOPK_POOLS + KPOOL - 1  # 2051: a query at position p < 2051 selects every visible key

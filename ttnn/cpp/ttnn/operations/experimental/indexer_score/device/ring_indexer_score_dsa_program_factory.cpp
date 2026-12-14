@@ -285,6 +285,18 @@ ProgramDescriptor build_ring_program_descriptor(
         make_cb(
             cb_max_slice_arg, tt::div_up(slice_rows * slice_bytes, bf16_tile), tt::DataFormat::Float16_b, bf16_tile);
     }
+    // Validate checked the shared CBs; the metadata mailboxes and block maxima add to them.
+    uint64_t cb_bytes = 0;
+    for (const auto& cb : desc.cbs) {
+        cb_bytes += cb.total_size;
+    }
+    const uint64_t l1_bytes = l1_bytes_for_cbs(q);
+    TT_FATAL(
+        cb_bytes < l1_bytes,
+        "ring_indexer_score_dsa: the circular buffers need {} B ({} B of L1 available); lower q_chunk_size or "
+        "k_chunk_size",
+        cb_bytes,
+        l1_bytes);
 
     // Fused-op signal semaphores + consumer signaler (inlined init_fused_op against desc; MULTI). ring_size / rw
     // are computed above (hoisted for the readiness-balanced band assignment).

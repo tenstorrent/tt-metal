@@ -75,8 +75,6 @@ IndexerScoreProgramFactory::cached_program_t IndexerScoreProgramFactory::create_
     const auto [math_fidelity, math_approx_mode, fp32_dest_acc_en, packer_l1_acc, dst_full_sync_en] =
         ttnn::get_compute_kernel_config_args(q.device()->arch(), args.compute_kernel_config);
 
-    // QC/KC are verbatim from the config (no auto-tune; oversized fails at CB allocation).
-
     // ---- banded-product schedule -------------------------------------------------------------
     // groups -> rows (phase-stack when group_count > grid_y), bands -> columns (each owns a contiguous chunk).
     // When the group dimension leaves grid rows idle (short sequences: group_count < grid_y), replicate each
