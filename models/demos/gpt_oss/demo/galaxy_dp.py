@@ -34,12 +34,20 @@ MESH_GRAPH_DESCRIPTOR = "tt_metal/fabric/mesh_graph_descriptors/p300_x2_mesh_gra
 RING_LINKS = 2  # Ethernet links per ring edge (a QuietBox 2's)
 
 
-def chip_links(cluster_descriptor=None):
-    """{chip: {neighbour: links}} from the cluster descriptor (tt_umd topology discovery when None)."""
-    if cluster_descriptor is None:
-        import tt_umd
+def discover_cluster():
+    """The host's cluster descriptor (tt_umd topology discovery). The chip handles discovery opens are closed before it
+    returns, so that the replica processes can open their chips."""
+    import tt_umd
 
-        cluster_descriptor = tt_umd.TopologyDiscovery.create_cluster_descriptor()
+    cluster_descriptor, devices = tt_umd.TopologyDiscovery.discover()
+    devices.clear()
+    return cluster_descriptor
+
+
+def chip_links(cluster_descriptor=None):
+    """{chip: {neighbour: links}} from the cluster descriptor (discover_cluster() when None)."""
+    if cluster_descriptor is None:
+        cluster_descriptor = discover_cluster()
     links = collections.defaultdict(collections.Counter)
     for chip, channels in cluster_descriptor.get_ethernet_connections().items():
         for remote, _ in channels.values():

@@ -5,6 +5,8 @@
 Ethernet links, the host core shares and each replica's environment. No device is opened."""
 
 import itertools
+import sys
+import types
 
 from models.demos.gpt_oss.demo import galaxy_dp
 
@@ -100,3 +102,13 @@ def test_replica_env_selects_the_ring_by_pci_address():
     assert env["TT_MESH_GRAPH_DESC_PATH"] == f"/tt/{galaxy_dp.MESH_GRAPH_DESCRIPTOR}"
     assert env["OMP_NUM_THREADS"] == env["MKL_NUM_THREADS"] == env["TORCH_NUM_THREADS"] == "4"
     assert env["PATH"] == "/bin" and base["TT_VISIBLE_DEVICES"] == "0,1,2,3"  # (the base environment is not changed)
+
+
+def test_discover_cluster_closes_the_discovered_chips(monkeypatch):
+    # tt_umd.TopologyDiscovery.discover() returns (the cluster descriptor, {chip: an open chip handle})
+    descriptor, devices = _Descriptor(grid_links(2, 2)), {0: object(), 1: object()}
+    discovery = types.SimpleNamespace(discover=lambda: (descriptor, devices))
+    monkeypatch.setitem(sys.modules, "tt_umd", types.SimpleNamespace(TopologyDiscovery=discovery))
+    assert galaxy_dp.discover_cluster() is descriptor
+    assert devices == {}  # (the handles are released before any replica opens its chips)
+    assert galaxy_dp.chip_links() == grid_links(2, 2)

@@ -34,10 +34,8 @@ MIN_OVERLAP = 0.9  # the replicas' common timed interval / their longest timed w
 def galaxy_rings():
     """(The Galaxy's 2 x 2 rings, {chip: PCI address}), or skip (not a Blackhole Galaxy / no tt_umd)."""
     try:
-        import tt_umd
-
-        cluster = tt_umd.TopologyDiscovery.create_cluster_descriptor()
-    except Exception as e:  # noqa: BLE001 - no devices / no bindings: not this system
+        cluster = galaxy_dp.discover_cluster()
+    except (ImportError, RuntimeError) as e:  # (no tt_umd bindings / no devices; any other error fails the test)
         pytest.skip(f"no cluster descriptor: {e}")
     chips = cluster.get_all_chips()
     if len(chips) != 32 or str(cluster.get_arch(next(iter(chips)))).split(".")[-1].upper() != "BLACKHOLE":
