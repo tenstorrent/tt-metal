@@ -59,14 +59,22 @@ def glm54_moe_impl() -> str:
     return moe_impl_of(GLM54Config)
 
 
-def glm54_reduced_config(max_seq_len: int):
-    """GLM-5.4 hf config of the tier-1 reduced stack (see the module docstring), at ``max_seq_len``."""
+def glm54_reduced_config(max_seq_len: int, *, second_group: bool = False):
+    """GLM-5.4 hf config of the tier-1 reduced stack (see the module docstring), at ``max_seq_len``.
+
+    ``second_group``: the loop holds two top-k groups, L1 full, L2 shared, L3 full, L4 shared (the coda L5 full), six
+    layers in all, for the two-bank perf tests that need a layer which is not the first of the loop. The default is
+    the four-layer stack every other test uses."""
     m = GLM54ReducedConfig
     c = glm_5_4_hf_config(max_seq_len)
     c.num_hidden_layers = m.NUM_LAYERS
     c.first_k_dense_replace = m.NUM_DENSE_LAYERS
     c.indexer_types = m.indexer_types()
     c.loop_first_layer, c.loop_last_layer = m.LOOP_FIRST_LAYER, m.LOOP_LAST_LAYER
+    if second_group:
+        c.num_hidden_layers = 6
+        c.indexer_types = ["full", "full", "shared", "full", "shared", "full"]
+        c.loop_last_layer = 4
     return c
 
 

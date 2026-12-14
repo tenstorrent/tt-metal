@@ -9,7 +9,7 @@ on:
       # selection, so ids must stay snake_case (hyphenated ids like enable-lto are
       # ignored) and must be valid matrix tokens. Nothing ticked runs everything,
       # which is what the nightly schedule does.
-      # workflow_dispatch allows at most 25 inputs; 19 are used.
+      # workflow_dispatch allows at most 25 inputs; 20 are used.
       kimi_k3:
         type: boolean
         default: false
@@ -46,6 +46,10 @@ on:
         type: boolean
         default: false
         description: "GLM-5.4 > glm54_sc1 (single-galaxy SC1 perf leg)"
+      glm54_perf_suite:
+        type: boolean
+        default: false
+        description: "GLM-5.4 > glm54_perf_suite (two-bank MLA, layer, joint list, dispatch and damp gate perf)"
       minimax_m3:
         type: boolean
         default: false

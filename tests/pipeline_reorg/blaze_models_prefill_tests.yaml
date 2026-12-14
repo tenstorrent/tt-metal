@@ -1015,6 +1015,7 @@
           "models/demos/deepseek_v3_d_p/tests/glm54/test_glm54_two_bank.py::test_two_bank_device[blackhole-8x4-torus-xy-scaled_fp8-two_slots]" \
           "models/demos/deepseek_v3_d_p/tests/glm54/test_glm54_two_bank.py::test_two_bank_traced[blackhole-8x4-torus-xy-scaled_fp8]" \
           "models/demos/deepseek_v3_d_p/tests/glm54/test_glm54_two_bank.py::test_two_bank_presend_matches_inline_dispatch[blackhole-8x4-torus-xy]" \
+          "models/demos/deepseek_v3_d_p/tests/glm54/test_glm54_two_bank_dispatch.py::test_glm54_two_bank_dispatch_matches_dense_gather" \
           "models/demos/deepseek_v3_d_p/tests/glm54/test_glm54_loop_device.py::test_glm54_stack_free_running_on_device[blackhole-torus-xy-8x4]" \
           "models/demos/deepseek_v3_d_p/tests/glm54/test_glm54_stage_device.py::test_glm54_stages_on_device[blackhole-torus-xy-8x4]" \
           "models/demos/deepseek_v3_d_p/tests/test_glm54_loop_handoff.py::test_glm54_loop_handoff[blackhole-fabric2d-8x4]" \
@@ -1060,6 +1061,43 @@
   skus:
     bh_sc1:
       timeout: 20
+      tier: 2
+      release_ready: false
+  owner_id: U0AC4LTJH1P # Jaksa Jovicic
+  team: shield
+  budget_type: demo
+  sp_config: sc1
+
+# GLM-5.4 two-bank (loop pass 2) perf on a 14 kW Galaxy, as the GLM-5.3 sparse MLA perf leg: the two-bank MLA and
+# decoder layer (first full, shared, and the full layer of the second top-k group) at warm and long and on the real
+# prompt (L58 median, L42 max, 64K-512K; 64K and 512K gated), the joint list and window ring host time, the damp gate,
+# and the two-bank dispatch + attention steps at the 1M request on real GLM-5.3 top-k (L14, L62) against their
+# ceilings. Same real-prompt data and 1M top-k trace as the GLM-5.3 perf legs. About 35-40 min (measured on one BH
+# Galaxy outside CI); the bound only caps a hang.
+- name: "(GLM-5.4-744B) two-bank MLA + layer perf 5k@50k, 5k@500k, real 64k-512k + joint list perf + two-bank dispatch perf 1M + damp gate perf 5k"
+  fabric_profile: torus_xy
+  cmd: |
+    export MESH_DEVICE=TG
+    export LOGURU_LEVEL=ERROR
+    export GLM53_HF_MODEL=/mnt/weka/model-weights/llm/zai-org/GLM-5.3-fp8-aca966e4
+    export TT_GLM53_PREFILL_TTNN_CACHE=/mnt/weka/model-cache/scratch/zai-org/GLM-5.3-Cache/GLM-5.3-Cache-prefill
+    export PREFILL_TRACE_DIR=/mnt/weka/model-cache/scratch/zai-org/GLM-5.3-Cache/golden_traces/vllm-glm53-indexer-kcache-55k
+    mpirun --bind-to none --pernode --tag-output bash -lc '
+      export OMP_NUM_THREADS=$(nproc)
+      python3 -m pytest models/demos/deepseek_v3_d_p/tests/glm54/test_glm54_two_bank_mla_perf.py -vvv --tb=short || exit $?
+      python3 -m pytest models/demos/deepseek_v3_d_p/tests/glm54/test_glm54_two_bank_layer_perf.py -vvv --tb=short || exit $?
+      python3 -m pytest models/demos/deepseek_v3_d_p/tests/glm54/test_glm54_two_bank_index_perf.py models/demos/deepseek_v3_d_p/tests/glm54/test_glm54_damp_gate_perf.py -vvv --tb=short || exit $?
+      # (the staged 1M top-k must be there: both layers must run, none skip)
+      set -o pipefail  # (pytest | tee keeps the pytest status)
+      python3 -m pytest models/demos/deepseek_v3_d_p/tests/glm54/test_glm54_two_bank_dispatch.py::test_glm54_two_bank_dispatch_perf -q -s -rs 2>&1 | tee /tmp/glm54_dispatch_perf.out || exit 1
+      grep -qE "(^|[^0-9])2 passed" /tmp/glm54_dispatch_perf.out && ! grep -qE "[0-9]+ (skipped|failed|errors?)" /tmp/glm54_dispatch_perf.out || exit 1
+    '
+  test_type: glm54_perf_suite
+  test_tags: [glm_5_4, mla, block, sparse_kv_dispatch]
+  test_group: module
+  skus:
+    bh_sc1_high_power:
+      timeout: 90
       tier: 2
       release_ready: false
   owner_id: U0AC4LTJH1P # Jaksa Jovicic
