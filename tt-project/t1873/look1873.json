@@ -1,0 +1,27 @@
+{
+ "_how": "The look at the full-size frames 8/24/60/120/180/235 and 218/226/234/240/242 of each clip beside scene B's start picture, last picture and sheet (one reader per seed, then checked by the task on frames tw s43 f180, tw s44 f024, s7 s42 f120, s7 s43 f060, s7 s44 f120 and f218, start-only s42 f120). In every clip the camera pans right although the prompt holds it still.",
+ "B-fl": {
+  "tw": {
+   "42": {"held": true, "clean": false, "last_content": true, "dissolve": false,
+          "words": "the reference sheet (cat panels, black bars) lies over the street at frames 24-180; the camera pans right; the cat walks in the street at 8, 24, 120"},
+   "43": {"held": true, "clean": false, "last_content": true, "dissolve": false,
+          "words": "the camera pans right, then cuts to a low close-up of a doorway at frame 180 and back; the cat is in the street at 8, 24, 120, 180; nothing doubled"},
+   "44": {"held": true, "clean": false, "last_content": true, "dissolve": false,
+          "words": "a giant ginger cat sits on the roofs at frames 24-60 beside one or two small cats; the camera pans right and pushes in; jump to a close-up of the doors at 218"}
+  },
+  "s7": {
+   "42": {"held": true, "clean": false, "last_content": true, "dissolve": false,
+          "words": "the frame turns into the reference-sheet layout (cat panels, black bars, the street only in a strip) at frames 60-120 and dissolves back at 180; double exposure at 24; extra women; the camera pans right"},
+   "43": {"held": true, "clean": false, "last_content": true, "dissolve": false,
+          "words": "frames 24-180 are a ghosted double exposure of the two views (two lamps, two drainpipes, ghost arches); sign letters garbled (EANIENENEEIUR); the camera pans right; the cat is in the street at 24-180"},
+   "44": {"held": true, "clean": false, "last_content": true, "dissolve": false,
+          "words": "a long blend of the two views at frames 24-180 (doubled postbox, lamp and woman, ghost arches); sign letters garbled (EANTEN INENIURIUR); the camera slides right; small cat at 8-60; frame 218 clean at page size"}
+  }
+ },
+ "B-start": {
+  "s7": {
+   "42": {"held": true, "clean": false, "last_content": false, "dissolve": false,
+          "words": "the camera pans right over frames 8-60 (doubled postbox and lamp, sign reads EANIEN NETAVANEY), then the whole frame is the reference-sheet layout with black bars from frame 120 to the end; the cat is by the postbox at 8-60"}
+  }
+ }
+}

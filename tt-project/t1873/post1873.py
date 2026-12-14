@@ -12,7 +12,7 @@ Console clips (<console dir>/<name>.mp4): the same equal encode and the same fli
 Crop pairs: <post>/crop-<cell>-s<seed>.mp4, a 480x384 window of the twin beside the same window of arm s7 at 2x
 (nearest pixel), 24 frames a second.
 Side-by-side pairs (new in 1873): <post>/pair-B-fl-s<seed>.mp4, the whole frame of the twin (left) beside arm s7 (right),
-each 640x366, 1280 wide with a label band; and <post>/pair-B-start-s42.mp4, task 1857's pan-prompt clip of arm s7
+each 640x368, 1280 wide with a label band; and <post>/pair-B-start-s42.mp4, task 1857's pan-prompt clip of arm s7
 (left, the 4th argument) beside this task's still-prompt clip (right), same noise.
 Resumes: a finished file or row is not made again. Writes <post>/post.json."""
 import datetime
@@ -212,11 +212,11 @@ for mp4 in sorted(CONSOLE.glob("*.mp4")):
 
 
 def pair(path, a, b, label):
-    """Two raw clips side by side, whole frame, each 640x366: a left, b right."""
+    """Two raw clips side by side, whole frame, each 640x368: a left, b right."""
     if path.exists() or not (a.exists() and b.exists()):
         return False
     fa, fb = frames_of(a), frames_of(b)
-    pw, ph, bh = 640, 366, 24
+    pw, ph, bh = 640, 368, 24  # 392 high: planar() needs a multiple of 4
     tmp = str(path) + ".tmp.mp4"
     c, s = writer(tmp, pw * 2, ph + bh, ENC)
     lab = band(label, pw * 2, bh)

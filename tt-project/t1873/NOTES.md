@@ -73,3 +73,32 @@ where the camera can truly stay still.
   `/home/smarton/fasth3/private/fl2v-ref/s7-still/`; (4) section in CELLS-base.md, ROWS note; (5) retry
   `fasth3-score-bean up` for Part 1 (down at 02:05 PST: no parity file for yyz2-d30u08, yyz2-c21u08 silent);
   (6) result.json.
+
+## State at 02:24 PST 2026-12-14 (look done, post step done, page table built)
+
+luma lines are read on raw clips; the serving host corrects them for users
+
+- The look is in `look1873.json` (three readers, one per seed, then seven frames checked by the task). In every clip
+  the camera pans right although the prompt holds it still. Reference held 3 of 3 on both arms; look clean 0 of 3 on
+  both arms; frame 242 matches the last picture in all six clips; no dissolve in the last second.
+- Verdicts by `tt-project/t1857/RULE-fl.txt`: B-fl s7 pass 0 of 3, B-fl twin pass 0 of 3, B-start s7 seed 42 fail
+  (level kept, reference held, look not clean: the frame is the sheet layout from frame 120).
+- End sentence to write: 'holds on scene A only; no fix known for LightX2V with picture references and first + last'.
+  No preset, no further job.
+- Post step on the box: first run failed in `pair()` (390 high, not a multiple of 4); `post1873.py` now uses 368 + 24;
+  second run ended with POST DONE. Still-area flicker, raw / equal encode (x264 veryfast crf 23), grey levels:
+  s7 s42 4.08 / 3.86, s43 7.83 / 7.52, s44 8.68 / 8.37; twin s42 5.29 / 5.03, s43 6.84 / 6.52, s44 8.63 / 8.32;
+  start-only s7 s42 1.93 / 1.66. Ratio s7 / twin on the equal encode: 0.77, 1.15, 1.01. No TT Console clip of scene B
+  exists, so no 'at or under Console' line.
+- Detached steps of run 7303: `cp1873b` (copy of the box's post folder to `/home/smarton/fasth3/data/t1873/post/`,
+  136 MB, still running at 02:23 PST), `vb1857` (the VBench list of cell A-fl through fasth3-score, no route option;
+  `fasth3-score-bean up` said not usable at 02:05 and 02:20 PST: d30u08 has no parity clip passed, c21u08 does not
+  answer). Never end vb1857 by hand.
+- Page: `python_env/bin/python tt-project/t1873/page1873.py /home/smarton/fasth3/data/t1873
+  /home/smarton/fasth3/private/fl2v-ref/s7-still` ran (TABLE.md, rows.json, index.html there); the four
+  `pair-*.mp4` files still have to be copied in from `/home/smarton/fasth3/data/t1873/post/`, then run it again.
+
+Next: 1. dated section at the end of `/home/smarton/fasth3/private/fl2v-ref/CELLS-base.md` and the same text as
+`tt-project/t1873/SECTION-cells-base.md`; 2. `ttp note "ROWS sheet scene B still: ..."`; 3. pairs into the page
+folder when the copy ends; 4. read `vb1857.rc`; rows or the owed cell; 5. box-hours row (381 s), `tp-commit --check`,
+result.json (no_push; cells; ledger entry #10303 open).
