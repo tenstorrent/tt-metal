@@ -1,19 +1,32 @@
 # Task 1862 (run 7267): Flash floor for sheet jobs of 4 forwards
 
-State at 00:30 PST 12-14.
+State at 00:56 PST 12-14 (after the 5th compaction).
 
-- Land worktree: tt-project/worktrees/t1862-land, branch ttp/t1862-continue-flash-floor-for-sheet-jobs-of-4-land
-  from origin/ltx-rt dc803793a692. Head 6e3fe3d26dc7 (one code commit: fix + test + tidy 20784; +60/-20 lines).
-- Change: `_sheet_job` set in Flash `__call__` (a reference that is no voice and no start or last picture);
+- Land worktree: tt-project/worktrees/t1862-land, branch ttp/t1862-continue-flash-floor-for-sheet-jobs-of-4-land,
+  rebased onto origin/ltx-rt bd5ff4ccf50e. Head cfce12888e58c3c4ad3cd104fcbef91d12ac13e3 (one code commit: fix +
+  test + tidy 20784; 62 added lines). Message kept in /tmp/t1862-msg.txt.
+- Change: `_sheet_job` set in Flash `__call__` (`reference.kind == "image" and not reference.anchor`);
   `_balanced_pins_at` returns False at a one-canvas rung for a sheet job of FLASH_DENSE_FORWARDS forwards, so the
   request keeps rung 79872 and the base sets `set_balanced_rows_pins(False)`: table read without the floor.
-- CPU: /tmp/t1862-pt.sh models/tt_dit/tests/models/minimax_h3/test_flash_minimax_h3.py -> 99 passed (build
+- CPU: /tmp/t1862-pt.sh <Flash test file> <prompt-reuse test file> -> 115 passed (build
   /home/smarton/fasth3/data/builds/7521c0d87053). On the base (tidy + test, no fix): 1 failed, 4 passed
   (`-k "sheet_job_of_4_forwards or reference_job_reads_the_floor"`; the case [4-references0-79700-False]).
-- Left, in order: ttp slop; stage tree-6e3fe3d26dc7 on yyz2-d30u08 (scratch/stage1842.sh) and send broker jobs
-  with brk1842.sh (arms cs4 c4 cs, then c a); compare clip hashes: cs4 == cs4o of tree-721c4cfd08d2, c4 == c4 of
-  721c, cs/c/a == tree-dc803793a692; ttp checks --target origin/ltx-rt; opus ponytail lane; note to ltx-rt-mac
-  (`ttp note --reply a63c65cbf6b9ebc4`) before `ttp push --detach`; then serve line + sulphur note + ROWS-floor.md.
+- ttp slop --diff origin/ltx-rt..HEAD: clean.
+- Review lane (opus): round 1 on 6e3fe3d26dc7 failed with one block (a video reference also counted as a sheet)
+  and one note (commit message); both fixed. Round 2 on cfce12888e58: pass, one note (the rule is said in three
+  comments; left as is). $TTP_RUN_DIR/ponytail.json names cfce12888e58 with verdict pass.
+- Checks: `ttp checks --target origin/ltx-rt --detach` running on cfce12888e58 since about 00:42 PST; read with
+  `ttp checks --result /home/smarton/fasth3/tt-metal/tt-project/state/runs/7267`.
+- Device (yyz2-d30u08, through its broker; kit tt-project/t1862/send1862.sh):
+  - job t1862-j1 (broker job 072) on the superseded tree-6e3fe3d26dc7: arms cs4 c4 cs done, rc 7 at the budget.
+  - job t1862-j2 (broker job 075) on tree-cfce12888e58, arms cs4 c4 cs c, sent 00:44 PST. If rc 7: send t1862-j3
+    with the same arms (done arms are skipped).
+  - Ledger on yyz2-d30u08: 10275 (tree-6e3fe3d26dc7) and 10283 (tree-cfce12888e58) open, 10281 closed.
+- Left, in order: read j2 (and j3); compare clip hashes: cs4 == cs4o of tree-721c4cfd08d2, c4 == c4 of 721c,
+  cs/c == tree-dc803793a692 (bd5ff4ccf50e is under the head: if cs/c differ, compare with j1's tree-6e3fe3d26dc7);
+  rows into /home/smarton/fasth3/data/flash-ref-overhead/ROWS-floor.md; fasth3-box-hours rows; note to ltx-rt-mac
+  (`ttp note --reply a63c65cbf6b9ebc4`) before `ttp push --detach` from the land worktree; after the landing:
+  `ttp note "landed: ..."`, serve line (backup) + sulphur note (pattern: scratch/after-je.sh); result.json.
 
 # Task 1842 notes (Flash reference overhead, next exact pieces)
 
