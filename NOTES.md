@@ -200,3 +200,13 @@ Exact next step
 3. Land: fetch origin/ltx-rt, rebase the land branch if the tip moved, CPU tests, ponytail on the exact head, `ttp push`,
    then notes `landed:`, sulphur note, `SENT flash ref overhead:`, `ROWS flash ref overhead:`.
 4. Nothing of ours on yyz2-d30u08 after 20:40 PST.
+
+## 20:03 PST 12-13 state (run 7152, after the 6th compaction)
+- Land branch `ttp/t1809-flash-ref-floor-land` head 4065f4f711520f4a72bd3c90a4d113735389878c (on origin/ltx-rt 232250cdd29c). CPU tests: test_flash_minimax_h3.py 76 passed.
+- Ponytail on 4065f4f71152: pass, 3 notes (run dir 7152 ponytail.json): floor reaches ref2va jobs not measured (4-forward, other reference mixes at 79872); default ref2va ladder gains rung 79872 (one more warm-up rung); a voice job that pads to 77824 gets no gain.
+- Device job 6 on 72b95fa855b1 (rc 0, 415 s): all 9 clips equal by sha the clips of head 01eb7c1234e5 and the scored arm clips of tree-13e7d49f9579 (d -> c, ds -> cs, a -> a). Seconds: voice 16.00, sheet 16.29, twin 14.83.
+  (Correction of the 19:50 line on hashes: the expected hashes of a head with the floor are the ARM hashes d / ds of tree-13e7d49f9579, and the twin a unchanged.)
+- Device job 7 on the exact head 4065f4f71152 started 20:00:13 PST (t1809-j7; arms c cs a; expect the same 9 hashes as tree-72b95fa855b1). Check: `ttp detach --check tt-project/state/runs/7152/t1809-j7.rc`; result `$D/jobs/t1809-j7.res`, `$D/out/tree-4065f4f71152/<arm>/results.jsonl`.
+- VBench job t1809-vb: imaging_quality 12 of 12, motion_smoothness 8 of 12 at 20:00 PST. When over: `cd /home/smarton/fasth3/tt-metal && python3 tt-project/t1809/judge1809.py`, then `grep "^| 6\|VERDICT" $D/ROWS-floor.md`.
+- Code read (subagent): set-up before the first forward 0.10-0.11 s a clip (reference job pads, uploads and projects condition rows at cap size; exact by code read; not built: follow-up). Sheet over voice 0.24-0.33 s (more real tokens; inherent).
+- Next: both cells pass -> from the land branch `git fetch origin ltx-rt` (rebase if moved, CPU tests), `ttp push --detach`, `ttp push --result <marker> --pushed`; then notes `landed: <sha> flash reference overhead`, sulphur note, `SENT flash ref overhead: <id>`, `ROWS flash ref overhead: ...`. A miss -> nothing lands; ROWS names it. Nothing on yyz2-d30u08 after 20:40 PST. Hand off by 20:45 PST.
