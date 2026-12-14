@@ -534,6 +534,60 @@ def test_moe_router_packed(mesh_device, device_params, heads, tokens, top_k):
     assert torch.equal(outs[0], outs[1]) and torch.equal(outs[0], outs[2]), "combine"
 
 
+FUSED_CASES = {
+    # name: (heads, tokens, d, experts, top_k, ties)
+    "magi2": (3, 1024, 256, 256, 6, False),
+    "magi2_ties": (3, 512, 256, 256, 6, True),
+    "odd_rows_top10": (2, 300, 256, 256, 10, False),
+    "top16_two_tiles": (1, 96, 128, 128, 16, False),
+    "e96_top3_ties": (2, 77, 96, 96, 3, True),
+    "e64_top1": (3, 40, 64, 64, 1, False),
+}
+
+
+@pytest.mark.parametrize("case", ci_subset(list(FUSED_CASES), {"magi2"}))
+@pytest.mark.parametrize("mesh_device, device_params", SINGLE_CHIP, indirect=["mesh_device", "device_params"])
+def test_moe_router_fused_topk(mesh_device, device_params, case):
+    """MOE_ROUTER_FUSED_TOPK=1 (scores, top-k and weights in one program) gives the packed routing bit for bit."""
+    heads, tokens, d, experts, top_k, ties = FUSED_CASES[case]
+    gen = torch.Generator().manual_seed(11)
+    x = (torch.randn(heads, tokens, d, generator=gen) * 2).bfloat16()
+    if ties:  # experts 2 m and 2 m + 1: the same gate column and bias, so equal biased scores
+        gate = (torch.randn(heads, d, experts // 2, generator=gen) * d**-0.5).repeat_interleave(2, dim=-1)
+        bias = (torch.randn(heads, experts // 2, generator=gen) * 0.05).repeat_interleave(2, dim=-1)
+    else:
+        gate = torch.randn(heads, d, experts, generator=gen) * d**-0.5
+        bias = torch.randn(heads, experts, generator=gen) * 0.05
+    gate_tt = ttnn.to_device(
+        ttnn.experimental.moe_block.prepare_moe_router_gate(ttnn.from_torch(gate, dtype=ttnn.float32)), mesh_device
+    )
+    x_tt = dev(mesh_device, x, ttnn.bfloat16, ttnn.TILE_LAYOUT)
+    bias_tt = dev(mesh_device, bias.unsqueeze(1), ttnn.float32, ttnn.TILE_LAYOUT)
+    got = {}
+    old = os.environ.get("MOE_ROUTER_FUSED_TOPK")
+    try:
+        for fused in ("0", "1", "0", "1"):  # twice each: a cache hit as well
+            os.environ["MOE_ROUTER_FUSED_TOPK"] = fused
+            routing = ttnn.experimental.moe_block.moe_router_packed(x_tt, gate_tt, bias_tt, top_k, route_scale=4.9)
+            assert list(routing.shape) == [heads, tokens, 3 * top_k] and routing.dtype == ttnn.uint16
+            got.setdefault(fused, []).append(ttnn.to_torch(routing).to(torch.int64) & 0xFFFF)
+    finally:
+        if old is None:
+            os.environ.pop("MOE_ROUTER_FUSED_TOPK", None)
+        else:
+            os.environ["MOE_ROUTER_FUSED_TOPK"] = old
+    base = got["0"][0]
+    assert torch.equal(got["0"][1], base)
+    for i, r in enumerate(got["1"]):
+        diff = (r != base).any(-1)
+        logger.info(f"{case} call {i}: {int(diff.sum())} of {heads * tokens} rows differ")
+        assert torch.equal(r, base), f"call {i}: {int(diff.sum())} rows differ"
+    if ties:
+        ids = base[..., :top_k] - torch.arange(heads)[:, None, None] * experts
+        if top_k >= 2:
+            assert bool((ids[..., 0] % 2 == 0).all()) and bool((ids[..., 1] == ids[..., 0] + 1).all())
+
+
 def test_deepseek_prefill_names():
     for name in (
         "per_core_routed_expert_moe",

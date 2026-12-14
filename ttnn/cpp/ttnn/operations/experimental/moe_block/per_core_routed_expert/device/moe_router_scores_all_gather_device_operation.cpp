@@ -116,6 +116,8 @@ ttsl::hash::hash_t MoeRouterScoresAllGatherDeviceOperation::compute_program_hash
     const auto& ag = op.all_gather;
     return tt::tt_metal::operation::hash_operation<MoeRouterScoresAllGatherDeviceOperation>(
         op.scores.apply_sigmoid,
+        op.scores.top_k,
+        op.scores.route_scale,
         ag.dim,
         ag.num_links,
         ag.ring_size,
@@ -147,7 +149,9 @@ std::vector<ttnn::Tensor> moe_router_scores_all_gather(
     ttnn::ccl::Topology topology,
     std::optional<uint32_t> chunks_per_sync,
     std::optional<uint32_t> num_workers_per_link,
-    std::optional<uint32_t> num_buffers_per_channel) {
+    std::optional<uint32_t> num_buffers_per_channel,
+    uint32_t top_k,
+    float route_scale) {
     namespace pc = ttnn::operations::experimental::moe_block::per_core_routed_expert;
     using Op = pc::MoeRouterScoresAllGatherDeviceOperation;
     auto [ag, ag_inputs] = pc::all_gather_part_args(
@@ -163,7 +167,7 @@ std::vector<ttnn::Tensor> moe_router_scores_all_gather(
         num_buffers_per_channel);
     return ttnn::device_operation::launch<Op>(
         Op::operation_attributes_t{
-            .scores = {.apply_sigmoid = apply_sigmoid},
+            .scores = {.apply_sigmoid = apply_sigmoid, .top_k = top_k, .route_scale = route_scale},
             .all_gather = std::move(ag),
             .all_gather_inputs = std::move(ag_inputs)},
         Op::tensor_args_t{.x = x, .gate = gate, .bias = bias, .rows = rows});

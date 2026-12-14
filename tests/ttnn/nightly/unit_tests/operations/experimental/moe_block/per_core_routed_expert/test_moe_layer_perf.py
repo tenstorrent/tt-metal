@@ -23,6 +23,27 @@ ROUTE_SCALE = 4.9
 ops = ttnn.experimental.moe_block
 
 
+def with_env(env, fn):
+    """fn with the environment variables `env` set (the MoE ops read their switches per call), then restored."""
+
+    def run(*args, **kwargs):
+        old = {k: os.environ.get(k) for k in env}
+        os.environ.update(env)
+        try:
+            return fn(*args, **kwargs)
+        finally:
+            for k, v in old.items():
+                if v is None:
+                    os.environ.pop(k, None)
+                else:
+                    os.environ[k] = v
+
+    return run
+
+
+FUSED_TOPK = {"MOE_ROUTER_FUSED_TOPK": "1"}
+
+
 def traced_ms(mesh_device, fn, reps=3, runs=5):
     """Mean time of fn per call: reps calls captured in a trace, replayed runs times."""
     fn()
@@ -335,6 +356,36 @@ class Layer:
             f"experts (two x parts)": t(lambda: self.experts(x_first_all, index, x_tail=x_rest_all)),
         }
 
+    def front_stage_times(self):
+        """The front's stages, base and with the fused top-k (same job, interleaved)."""
+        x = self.x
+        x3 = ttnn.reshape(x, [HEADS_PER_DEVICE, self.rows, D])
+        x_first, x_rest = ops.moe_pack_rows_split(x, 1)
+        x_packed = ops.moe_pack_rows(x)
+        routing, _ = self.router_gather_rows(x, x_first, 2)
+        routing_all = self.gather_rows(ttnn.reshape(routing, [1, HEADS_PER_DEVICE, self.rows, 3 * TOP_K]))
+        t = lambda fn: traced_ms(self.mesh, fn)  # noqa: E731
+        router = lambda: ops.moe_router_packed(x3, self.gate, self.bias, TOP_K, route_scale=ROUTE_SCALE)  # noqa: E731
+        router_ag = lambda: self.router_gather_rows(x, x_first, 2)  # noqa: E731
+        times = {}
+        for r in range(2):
+            times[f"packed router (round {r})"] = t(router)
+            times[f"packed router, fused top-k (round {r})"] = t(with_env(FUSED_TOPK, router))
+            times[f"packed router + x[:1] all-gather (round {r})"] = t(router_ag)
+            times[f"packed router + x[:1] all-gather, fused top-k (round {r})"] = t(with_env(FUSED_TOPK, router_ag))
+        times["pack x split (1)"] = t(lambda: ops.moe_pack_rows_split(x, 1))
+        times["x[:1] all-gather alone, 2 workers a link"] = t(
+            lambda: self.ccl.all_gather(x_first, dim=2, mesh_axis=RING_AXIS, use_hyperparams=True, num_workers_per_link=2)
+        )
+        times["packed routing all-gather"] = t(
+            lambda: self.gather_rows(ttnn.reshape(routing, [1, HEADS_PER_DEVICE, self.rows, 3 * TOP_K]))
+        )
+        times["index + x[1:] all-gather"] = t(lambda: self.index_gather_rows(routing_all, x_rest))
+        times["x[1:] all-gather alone"] = t(lambda: self.gather_rows(x_rest))
+        times["index alone"] = t(lambda: self.index(routing_all))
+        times["packed x all-gather (all of x)"] = t(lambda: self.gather_rows(x_packed))
+        return times
+
     def to_host(self, out):
         dims = [None, None]
         dims[HEAD_AXIS], dims[RING_AXIS] = 1, 2
@@ -357,6 +408,10 @@ VARIANTS = {
     "fuse_back": lambda layer, x: layer.layer(x, pack_x=True, pack_routing=True, overlap=True, fuse_back=True),
     # both: the split front and the fused back (what MAGI-2 runs)
     "split_fuse": lambda layer, x: layer.layer_split_front(x, split=1, num_workers_per_link=2, fuse_back=True),
+    # split_fuse with the router's top-k fused into the router scores' program (MOE_ROUTER_FUSED_TOPK=1)
+    "split_fuse_ft": with_env(
+        FUSED_TOPK, lambda layer, x: layer.layer_split_front(x, split=1, num_workers_per_link=2, fuse_back=True)
+    ),
 }
 # the split stages timed with each split variant: (split, num_workers_per_link)
 SPLIT_STAGES = {
@@ -382,8 +437,9 @@ def pcc_rmse(got, want):
         "base,pack_x,overlap,pack_routing,all",
         "base,all,split_front,fuse_back,split_fuse",
         "all,split_front,split_front_w3,split_front2,split_front2_w2",
+        "split_fuse,split_fuse_ft",
     ],
-    ids=["baseline_stages", "variants", "opt", "split_sweep"],
+    ids=["baseline_stages", "variants", "opt", "split_sweep", "front"],
 )
 # (7264 rows a device: one CFG sequence; 14528: MAGI-2's preview pass, both CFG sequences in one set of rows)
 @pytest.mark.parametrize("rows", [7264, 14528], ids=["rows7264", "rows14528"])
@@ -419,7 +475,12 @@ def test_moe_layer_perf(mesh_device, device_params, rows, variants):
         outs[name] = out
         ms = traced_ms(mesh_device, lambda: fn(layer, layer.x))
         logger.info(f"MOE LAYER {name}: {ms:.3f} ms per layer ({msg})")
-    stages = layer.stage_times() if variants == "base" else layer.opt_stage_times()
+    if variants == "base":
+        stages = layer.stage_times()
+    elif "split_fuse_ft" in names:
+        stages = layer.front_stage_times()
+    else:
+        stages = layer.opt_stage_times()
     for name in names:
         if name in SPLIT_STAGES:
             stages.update(layer.split_stage_times(*SPLIT_STAGES[name]))
@@ -477,9 +538,10 @@ def test_moe_front_profile(mesh_device, device_params, rows):
     layer = Layer(mesh_device, rows)
     x3 = ttnn.reshape(layer.x, [HEADS_PER_DEVICE, rows, D])
     x_packed = ops.moe_pack_rows(layer.x)
-    for _ in range(3):
-        layer.layer_split_front(layer.x, split=1, num_workers_per_link=2, fuse_back=True)
-        ttnn.synchronize_device(mesh_device)
+    for env in ({}, FUSED_TOPK):
+        for _ in range(3):
+            with_env(env, layer.layer_split_front)(layer.x, split=1, num_workers_per_link=2, fuse_back=True)
+            ttnn.synchronize_device(mesh_device)
     for _ in range(2):
         ops.moe_router_packed(x3, layer.gate, layer.bias, TOP_K, route_scale=ROUTE_SCALE)
         layer.gather_rows(x_packed)
