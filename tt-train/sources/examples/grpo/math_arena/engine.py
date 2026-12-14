@@ -76,7 +76,7 @@ def calculator(expression: str) -> str:
         return f"Error: could not evaluate {expression!r} ({exc})"
 
 
-def session(model, tok, limits, question, greedy, thinking, emit, sample):
+def session(model, tok, limits, question, sampling, thinking, emit, sample):
     """One model's answer as a coroutine: yields ("prefill", ids) or ("decode", token, pos), receives logits.
 
     Tool responses are fed through decode one token at a time; they are short, so this is simpler than
@@ -109,7 +109,7 @@ def session(model, tok, limits, question, greedy, thinking, emit, sample):
     for _ in range(max_turns):
         turn_ids, sent = [], ""
         while generated < budget and pos < limits["max_seq_len"] - 64:
-            nxt = sample(logits, model["sampling"], greedy)
+            nxt = sample(logits, sampling)
             generated += 1
             turn_ids.append(nxt)
             if nxt in (im_end, eot):
@@ -243,9 +243,9 @@ def engine_main(cfg, in_q, out_q, cancel):
     for m in ms.values():
         m["gen"]._prepare_decode_trace_once(kv_cache=m["kv"], page_table=page_table, on_device_sampling=False)
 
-    def sample(logits, sp, greedy):
+    def sample(logits, sp):
         logits = logits.float()
-        if greedy or sp["temperature"] <= 0:
+        if sp["temperature"] <= 0:
             return int(logits.argmax())
         logits = logits / sp["temperature"]
         v, i = torch.topk(logits, sp["top_k"]) if sp["top_k"] > 0 else torch.sort(logits, descending=True)
@@ -293,14 +293,14 @@ def engine_main(cfg, in_q, out_q, cancel):
             logits[mid] = lg.reshape(-1, lg.shape[-1])[0]
         return logits
 
-    def run(job_id, question, greedy, thinking, limits=cfg, quiet=False):
+    def run(job_id, question, sampling, thinking, limits=cfg, quiet=False):
         sessions, reqs = {}, {}
         for mid, m in ms.items():
             if quiet:
                 emit = lambda *a: None
             else:
                 emit = lambda kind, data, mid=mid: out_q.put((job_id, mid, kind, data))
-            sessions[mid] = session(m["model"], m["tok"], limits, question, greedy, thinking, emit, sample)
+            sessions[mid] = session(m["model"], m["tok"], limits, question, sampling, thinking, emit, sample)
             reqs[mid] = next(sessions[mid])
 
         def advance(mid, logits):
@@ -327,8 +327,9 @@ def engine_main(cfg, in_q, out_q, cancel):
 
     # Compile prefill/decode programs and capture every decode trace before taking requests.
     status("warming up")
+    greedy = {"temperature": 0.0, "top_k": 0, "top_p": 1.0}
     for _ in range(2):
-        run(None, "What is 2 + 3?", True, True, limits=dict(cfg, calc_max_tokens=4, chat_max_tokens=4), quiet=True)
+        run(None, "What is 2 + 3?", greedy, True, limits=dict(cfg, calc_max_tokens=4, chat_max_tokens=4), quiet=True)
     status("ready")
 
     while True:

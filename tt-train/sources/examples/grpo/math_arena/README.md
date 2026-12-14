@@ -13,8 +13,10 @@ adds:
 
 The calculator models get the training system prompt and run a multi-turn loop: every `<tool_call>` is
 evaluated on the host and returned as a tool message, until the model writes `<answer>N</answer>`.
-Sampling defaults to the model card's eval settings (temperature 1.0, top-k 32; Qwen's recommended
-settings for Qwen3-1.7B). The page can switch all models to greedy and turn Qwen3 thinking off.
+Every model samples with the same settings, so the cards differ only by the model. The page has a
+temperature slider (0 is greedy) and top-k and top-p boxes; their defaults, in `configs/models.yaml`, are
+the card's eval settings for the calculator models (temperature 1.0, top-k 32, top-p 1.0). The page can
+also turn Qwen3 thinking off.
 
 The GSM8K and gsm-hard buttons insert a random problem from the card's test sets
 ([`MU-NLPC/Calc-gsm8k`](https://huggingface.co/datasets/MU-NLPC/Calc-gsm8k) test and
@@ -75,9 +77,11 @@ card's eval used 1024), `--calc-max-turns` (16), `--chat-max-tokens` (4096). Eve
 
 ## API
 
-- `GET /api/models`: the engine state (`ready` when all models are loaded), the devices, and the models.
+- `GET /api/models`: the engine state (`ready` when all models are loaded), the devices, the models, and
+  the default `sampling`.
 - `GET /api/problem?set=gsm8k|gsm-hard`: a random test problem, `{"set", "index", "question", "answer"}`.
-- `POST /api/solve` with `{"question": str, "greedy": bool, "thinking": bool}`: Server-Sent Events, one
+- `POST /api/solve` with `{"question": str, "thinking": bool, "temperature": float, "top_k": int, "top_p": float}`
+  (the sampling fields are optional and apply to every model; `"greedy": true` sets temperature 0): Server-Sent Events, one
   `{"model", "kind", "data"}` per line. `kind` is `delta` (new text), `tool` (`{"expression", "result"}`),
   `turn`, `error` or `done` (`{"tokens", "seconds", "tok_per_s", "stop"}`). While the question waits for a
   free replica, `{"kind": "queued", "data": {"position"}}` comes each time its position changes. Then

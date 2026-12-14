@@ -18,6 +18,7 @@ import argparse
 import asyncio
 import json
 import functools
+import math
 import multiprocessing as mp
 import os
 import random
@@ -28,6 +29,8 @@ from pathlib import Path
 import yaml
 
 HERE = Path(__file__).resolve().parent
+MAX_TEMPERATURE = 2.0  # the top of the page's slider
+MAX_TOP_K = 1000
 
 # (HF dataset, split, question column, answer column). gsm-hard has only a train split.
 PROBLEM_SETS = {
@@ -46,10 +49,11 @@ def _problem_set(name):
 
 
 def load_config(args):
-    """Returns (models, engines). Each engine is one process: its devices, mesh, and the models it serves.
+    """Returns (models, engines, sampling). Each engine is one process: its devices, mesh, and the models it serves.
     Engines with the same `replica` (default 0) together serve every model once, and answer one question at a time."""
     cfg = yaml.safe_load(Path(args.config).read_text())
-    models = yaml.safe_load(Path(args.models).read_text())["models"]
+    models_cfg = yaml.safe_load(Path(args.models).read_text())
+    models, sampling = models_cfg["models"], models_cfg["sampling"]
     by_id = {m["id"]: m for m in models}
     shared = {k: v for k, v in cfg.items() if k != "engines"}
     shared.update(
@@ -73,10 +77,10 @@ def load_config(args):
     for r, ids in placed.items():
         if sorted(ids) != sorted(by_id):
             raise ValueError(f"{args.config}: replica {r} must place every model exactly once, got {ids}")
-    return models, engines
+    return models, engines, sampling
 
 
-def create_app(models, engines):
+def create_app(models, engines, sampling):
     from fastapi import FastAPI, Query, Request
     from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
 
@@ -155,12 +159,34 @@ def create_app(models, engines):
                 f"{f' · {len(engines)} processes' if len(engines) > 1 else ''}"
                 f"{f' · {len(replicas)} copies' if len(replicas) > 1 else ''} · {engines[0]['precision']}",
                 "models": [
-                    {k: m[k] for k in ("id", "label", "tag", "repo", "mode", "sampling", "pass1")}
+                    {k: m[k] for k in ("id", "label", "tag", "repo", "mode", "pass1")}
                     | {"device": replicas[0]["device_of"][m["id"]]}
                     for m in models
                 ],
+                "sampling": sampling | {"max_temperature": MAX_TEMPERATURE},
             }
         )
+
+    def request_sampling(body):
+        """The sampling of one question, the same for every model. The page sends temperature (0 is greedy),
+        top_k (0 is off) and top_p (1 is off); a missing or bad value takes the config's. The older `greedy`
+        flag still works."""
+
+        def number(key, cast, lo, hi):
+            try:
+                value = cast(body.get(key, sampling[key]))
+            except (TypeError, ValueError, OverflowError):
+                return sampling[key]
+            return min(max(value, lo), hi) if math.isfinite(value) else sampling[key]
+
+        out = {
+            "temperature": number("temperature", float, 0.0, MAX_TEMPERATURE),
+            "top_k": number("top_k", int, 0, MAX_TOP_K),
+            "top_p": number("top_p", float, 0.01, 1.0),
+        }
+        if body.get("greedy"):
+            out["temperature"] = 0.0
+        return out
 
     @app.post("/api/solve")
     async def solve(request: Request):
@@ -168,7 +194,7 @@ def create_app(models, engines):
         job = {
             "job_id": uuid.uuid4().hex,
             "question": str(body.get("question", "")).strip()[:4000],
-            "greedy": bool(body.get("greedy")),
+            "sampling": request_sampling(body),
             "thinking": bool(body.get("thinking", True)),
         }
 

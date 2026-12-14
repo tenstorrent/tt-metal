@@ -70,6 +70,10 @@ button.stop { background: #d0453a; }
 button:disabled { opacity: .5; cursor: default; }
 .opts { display: flex; gap: 16px; flex-wrap: wrap; align-items: center; color: var(--muted); font-size: 12.5px; margin-top: 8px; }
 .opts label { display: flex; gap: 5px; align-items: center; cursor: pointer; }
+.opts input[type=range] { width: 120px; accent-color: var(--accent); }
+#tempval { color: var(--ink); font-variant-numeric: tabular-nums; min-width: 4.5em; }
+.opts input[type=number] { width: 4.5em; font: inherit; color: var(--ink); background: var(--panel); border: 1px solid var(--line);
+  border-radius: 6px; padding: 1px 4px; font-variant-numeric: tabular-nums; }
 .chip { background: var(--panel); border: 1px solid var(--line); color: var(--ink); border-radius: 999px; padding: 2px 10px; font-size: 12px; cursor: pointer; font-weight: 400; }
 #status { margin-left: auto; }
 .empty { color: var(--muted); text-align: center; margin-top: 10vh; }
@@ -90,7 +94,12 @@ button:disabled { opacity: .5; cursor: default; }
     </form>
     <div id="picked"></div>
     <div class="opts">
-      <label><input type="checkbox" id="greedy"> Greedy decoding (default: each model's eval sampling)</label>
+      <label title="The same for every model. 0 is greedy decoding.">Temperature
+        <input type="range" id="temp" min="0" max="2" step="0.05" value="1"> <span id="tempval">1.00</span></label>
+      <label title="Sample from the k most likely tokens; 0 turns it off. The same for every model.">top-k
+        <input type="number" id="topk" min="0" max="1000" step="1" value="32"></label>
+      <label title="Sample from the smallest set of tokens whose probability adds up to p; 1 turns it off. The same for every model.">top-p
+        <input type="number" id="topp" min="0.01" max="1" step="0.01" value="1"></label>
       <label><input type="checkbox" id="thinking" checked> Qwen3-1.7B thinking</label>
       <span>Random test problem:</span>
       <button type="button" class="chip" data-set="gsm8k">GSM8K</button>
@@ -102,7 +111,12 @@ button:disabled { opacity: .5; cursor: default; }
 <script>
 const $ = (s, el = document) => el.querySelector(s);
 const log = $("#log"), form = $("#form"), qEl = $("#q"), sendBtn = $("#send");
-let MODELS = [], controller = null;
+let MODELS = [], controller = null, samplingSet = false;
+const showTemp = () => {
+  const t = parseFloat($("#temp").value);
+  $("#tempval").textContent = t === 0 ? "0 · greedy" : t.toFixed(2);
+};
+$("#temp").addEventListener("input", showTemp);
 
 const esc = s => s.replace(/[&<>]/g, c => ({"&": "&amp;", "<": "&lt;", ">": "&gt;"}[c]));
 
@@ -110,6 +124,15 @@ async function loadModels() {
   try {
     const info = await (await fetch("/api/models")).json();
     MODELS = info.models;
+    if (!samplingSet && info.sampling) {
+      samplingSet = true;
+      const t = $("#temp");
+      t.max = info.sampling.max_temperature;
+      t.value = info.sampling.temperature;
+      showTemp();
+      $("#topk").value = info.sampling.top_k;
+      $("#topp").value = info.sampling.top_p;
+    }
     $("#device").textContent = info.device;
     const ready = info.engine === "ready";
     $("#status").textContent = ready ? "all models ready" : `engine: ${info.engine}…`;
@@ -238,7 +261,8 @@ async function ask(question, gold) {
   try {
     const res = await fetch("/api/solve", {
       method: "POST", headers: {"Content-Type": "application/json"}, signal: controller.signal,
-      body: JSON.stringify({question, greedy: $("#greedy").checked, thinking: $("#thinking").checked}),
+      body: JSON.stringify({question, thinking: $("#thinking").checked, temperature: parseFloat($("#temp").value),
+        top_k: parseInt($("#topk").value, 10), top_p: parseFloat($("#topp").value)}),
     });
     const reader = res.body.getReader(), dec = new TextDecoder();
     let buf = "";
