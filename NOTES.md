@@ -83,3 +83,30 @@ tt-buddy's clear note; yyz2-d35u02 takes no FastH3 device job while the serving 
 - Lane job.env is one line: `TT_METAL_HOME=<build tree>`. Jobs use the lane venv Python (see job1843.sh).
 - Next: fix of the causal match string in the test (done, uncommitted until the mock run), mock tests on the box,
   receipts note to ltx-rt-mac, fixture check in task 1843's dumps, device jobs through the broker kit.
+
+## 03:02 PST 12-14: tests pass on the mock mesh, receipt sent, fixture found
+
+- No-device test on the candidate build on the box (mock 1x4 BH line, `tt-project/t1874/mock1874.sh`): `9 passed in 15.94s`.
+  On the base build (blx04) the binding test fails as it should (`AttributeError ... force_legacy_compute`, `1 failed, 8 skipped`).
+  Test fix commits `df3bb4d17016`, driver `ef8cbe884aef`.
+- Notes to ltx-rt-mac on thread 9c124b22e52ee7e6: owner assignment `dbb0d3d9eb3d72ed` (02:06 PST), candidate receipt
+  `679b9de6be430868` (02:55 PST, 1060 characters, accepted). Numerical receipts promised by 05:30 PST.
+- Box order (message id 5677) cannot be followed: yyz2-c21u08 had three chip faults tonight and takes no FastH3 device job
+  before tt-buddy's clear note; yyz2-d35u02 takes no FastH3 device job while the serving project's worker runs there.
+- Fixture: task 1843's fed job (dev-b0feed, job 074) saved no Q/K/V. Its job 108 (dev-b0steps: same feed
+  `T1843_FEED_PACKED=ref-text-s42-bf16`, `T1843_SLOTS=0 T1843_MID=0 T1843_B0STEPS=1`) saved q/k/v (to_qkv), qn/kn (after RMS
+  norm) and sdpa (input of to_out), but nothing after RoPE. So: one dump job of my own with the same fed inputs.
+- Task 1843's job facts (read only): driver `/mnt/raid/smarton/fasth3-t1843/bin1843/drive1843.py` is a pytest module
+  (`test_t1843(mesh_device)`), run by `devjob1843.sh f1` (DRV hardcoded at its line 47, `env -i`); W was
+  `/mnt/raid/smarton/fasth3-d30u08/tree-721c4cfd08d2`, B `build-a29b7b89691c`; block 0 done 91 s after start, exit at 99 s.
+  The block 0 call: `ring_joint_scaled_dot_product_attention`, Q/K/V `[1,14,4096,128]` bf16 per device, joint length 0,
+  gathered buffers `[1,14,120320,128]`, grid 11x10, q_chunk 256, k_chunk 512, HiFi2, fp32_dest_acc_en False, ring axis 1
+  (8 devices), 2 links, mesh 4x8, logical rows 32712 (56 pad rows), heads 14 per TP device (56 total), ccl offset (11,0).
+  The driver's spy wraps whatever is on `ttnn.transformer.<op>` during block 0 only and restores it.
+- Local copies of the two scripts: `tmp/r1843/` (not committed).
+- Next step: `tt-project/t1874/ctl1874.py` (a pytest file: installs my wrapper on
+  `ttnn.transformer.ring_joint_scaled_dot_product_attention`, loads drive1843.py with importlib, re-exports `test_t1843`)
+  and a copy of devjob1843.sh with DRV, W and B changed; the wrapper acts on the first ring call inside block 0 of forward 1:
+  stop-rule check first (one forced-legacy call), then the four controls twice each, saving Q/K/V and outputs.
+- Coordinator updates 02:30 PST (order 5771, LightX2V job) and 02:53 PST (order 5779, Flash sparse reading from records):
+  neither is this task's work; my device jobs go through the broker behind others.
