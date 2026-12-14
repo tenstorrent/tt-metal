@@ -358,8 +358,12 @@ def _identity(pipeline, mesh_device):
                 fabric[name] = str(getattr(ttnn, name)())
             except Exception as exc:  # noqa: BLE001
                 fabric[name] = f"{type(exc).__name__}"
+    try:
+        payload = ttnn.get_tt_fabric_max_payload_size_bytes()
+    except Exception as exc:  # noqa: BLE001
+        payload = type(exc).__name__
     out["device"] = {
-        "payload_bytes": ttnn.get_tt_fabric_max_payload_size_bytes(),
+        "payload_bytes": payload,
         "fabric": fabric,
         "mesh": tuple(mesh_device.shape),
         "devices": mesh_device.get_num_devices(),

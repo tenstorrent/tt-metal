@@ -762,3 +762,17 @@ Exact next step: write the split and its CPU test (tests under models/tt_dit/tes
 - Then: ROWS note, `ttp push --detach` from tmp/land (head 6302bd345d64) once rows (a)-(e) hold, landed note, serve
   file line 1, replies (7879e336769ab439 to the serving project, aeee52ee9f426306 to ltx-rt-mac with the packet),
   obligation o932 progress by 12:36 PST or its receipt.
+
+## State at 11:16 PST 12-14 (run 7459, after the 6th compaction)
+
+- Main chain `t1891-fix3` (log `$TTP_RUN_DIR/t1891-fix3.log`): f1c clean (rc "0 472", 18 of 18, ring 4352 B, split on by key).
+  f3 (off,on1 on serving's line set) sent as broker job 294 at about 11:13 PST; then f2, f2b (18 clips, line), f4 (line8k).
+- Flash matched clip: `drive1891f.py`, `job1891f.sh`, `chainflash.sh` in `tt-project/t1891/`, one arm a job
+  (fA boff on tree c1386094baad, fB off and fC on1 on tree 07f7fdc43340); the driver's dump, compare and identity code
+  passed a CPU smoke test (`tmp/smoke/smoke1891f.py`: equal 9 of 9; one changed value counted per channel, valid part apart).
+  Chain start: `ttp detach t1891-flash --idle-ok "waits on the yyz2-d30u08 broker" -- bash tt-project/t1891/chainflash.sh
+  /home/smarton/fasth3/tt-metal/tt-project/state/runs/7459/t1891-fix3.log` (it sends nothing before `CHAINFIX done`).
+- Flash ref2va weights' sha256 check on the box writes `$L/t1891/flash-ref2va.check` (off the device, nice 19).
+- Left: read f3/f2/f2b/f4 rows, `ROWS hang fix:` note, land 6302bd345d64 from `tmp/land` with `ttp push`, the landed
+  note, serve file line 1, replies (7879e336769ab439 to the serving project, aeee52ee9f426306 to ltx-rt-mac with the
+  Flash packet), one 18-clip job on the landed head, the second commit (4x8 preset split on, Flash's own off override).
