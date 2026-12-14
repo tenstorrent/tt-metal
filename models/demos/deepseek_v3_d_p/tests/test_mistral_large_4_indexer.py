@@ -1,12 +1,12 @@
 # SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
 # SPDX-License-Identifier: Apache-2.0
 
-"""Mistral Large 4's DSA indexer on a 4x4 stage against the CPU oracle (reference/mistral_large_4).
+"""Mistral Large 4's DSA indexer on a 4x4 stage against the CPU indexer and MLAReference.
 
 ttMLA builds a TtIndexer whose queries come from the hidden state (HF MistralLarge4TextIndexer): q =
 wq_b(q_input_norm(hidden)), scaled per head by the indexer's own SSMax before RoPE, with no RoPE on a NoPE layer.
 Layers are run as ttMLA runs them in the model, over two chunks (the second at a position offset, through the
-index-key cache), and compared with ``ml4_attention`` per chunk:
+index-key cache), and compared per chunk with a single causal prefill on the CPU:
 
 * the selection: top-k recall against the oracle's on rows that have more causal keys than top-k slots;
 * the scores: the device's indexer logits against the oracle's on every causal column (PCC and NRMSE), which also
@@ -34,8 +34,9 @@ from loguru import logger
 from ttnn.device import is_blackhole
 
 import ttnn
-from models.demos.deepseek_v3_d_p.reference.mistral_large_4 import attention as oracle
+from models.demos.deepseek_v3_d_p.reference.mistral_large_4.indexer import ML4Indexer
 from models.demos.deepseek_v3_d_p.reference.mistral_large_4_config import MistralLarge4Config, runs_indexer
+from models.demos.deepseek_v3_d_p.reference.mla_reference import create_mla_reference
 from models.demos.deepseek_v3_d_p.tests.fabric_profiles import torus_x_device_params
 from models.demos.deepseek_v3_d_p.tests.long_context_accuracy.kimi_k3_1.blocks import (
     device_selection,
@@ -154,31 +155,32 @@ def ml4_layer_config_weights(layer, *, case="ml4"):
     return config, _layer_weights(config, layer, seed=100 + layer)[1]
 
 
+@torch.no_grad()
 def _oracle(config, layers, weights, hidden, chunk):
-    """{(chunk index, layer): (output [chunk, hidden], topk [chunk, k], scores [chunk, keys] or None)} in fp32: the
-    oracle's attention, and on a full layer the indexer scores used for top-k."""
-    alpha = torch.as_tensor(config.lerope_alpha)
-    states, result = {layer: None for layer in layers}, {}
+    """Score a full prefill in FP32, then slice the output, top-k and scores at the device chunk boundaries."""
+    result = {}
     t0 = time.perf_counter()
-    for c in range(_CHUNKS):
-        start = c * chunk
-        topk = None
-        for layer in layers:
-            x = hidden[layer][None, start : start + chunk].float()
-            r = oracle.ml4_attention(
-                config,
-                layer,
-                weights[layer],
-                x,
-                lerope_alpha=alpha,
-                start_pos=start,
-                state=states[layer],
-                prev_topk=None if runs_indexer(config, layer) else topk,
+    for layer in layers:
+        x = hidden[layer].float()
+        attention = {k: v for k, v in weights[layer].items() if not k.startswith("indexer.")}
+        mla = create_mla_reference(config, attention, layer_idx=layer, module_path="").eval()
+        scores = None
+        if runs_indexer(config, layer):
+            indexer = ML4Indexer(config)
+            indexer.load_state_dict(
+                {k.removeprefix("indexer."): v for k, v in weights[layer].items() if k.startswith("indexer.")}
             )
-            states[layer] = r.state
-            topk = r.topk
-            result[(c, layer)] = (r.output[0], topk[0], r.index_scores)
-        logger.info(f"oracle: chunk {c} of layers {layers} in {time.perf_counter() - t0:.1f}s")
+            topk, scores = indexer(x, mla)
+            # Map the -1 padding to an extra column, then drop it. Shared layers reuse this selection.
+            selected = torch.zeros(len(x), len(x) + 1, dtype=torch.bool)
+            selected.scatter_(1, topk + 1, True)
+            mask = selected[None, None, :, 1:]
+        output, _, _ = mla(x[None], position_ids=torch.arange(len(x))[None], attention_mask=mask)
+        for c in range(_CHUNKS):
+            end = (c + 1) * chunk
+            rows = slice(c * chunk, end)
+            result[(c, layer)] = (output[0, rows], topk[rows], None if scores is None else scores[rows, :end])
+        logger.info(f"oracle: through layer {layer} in {time.perf_counter() - t0:.1f}s")
     return result
 
 
