@@ -48,9 +48,11 @@ inline constexpr uint32_t kEveryCoreAlike = 1u << kEveryCoreAlikeShift;  // 0x80
 inline constexpr moe_head_words::Field kLogicalX{0, 8}, kLogicalY{kLogicalX.end(), 8};
 inline constexpr moe_head_words::Field kCoordinatorNocX{kLogicalY.end(), 8},
     kCoordinatorNocY{kCoordinatorNocX.end(), 8};
-// (a released core: NoC x | y << 16)
-inline constexpr moe_head_words::Field kReleaseNocX{0, 16}, kReleaseNocY{kReleaseNocX.end(), 16};
+// One multicast rectangle in virtual NoC coordinates, inclusive of both corners.
+inline constexpr moe_head_words::Field kReleaseStartX{0, 8}, kReleaseStartY{kReleaseStartX.end(), 8},
+    kReleaseEndX{kReleaseStartY.end(), 8}, kReleaseEndY{kReleaseEndX.end(), 8};
 
+static_assert(kReleaseEndY.end() == 32, "a release rectangle fits in one word");
 static_assert(kGoWord == 80 && kCountWord == 96 && kWordsBytes == 112, "the block words' layout");
 static_assert(kCoordinatorNocY.shift == 24 && kCoordinatorNocY.end() == 32, "the coordinator word: 4 bytes");
 static_assert(kTriscBits == 0x1C, "TRISC 0 .. 2 at bits 2 .. 4");

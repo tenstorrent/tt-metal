@@ -49,8 +49,8 @@
 //   [2] the program's cores (the barrier's count)
 //   then (a lead kernel, row_block_barrier_lead) the cores it leads: either 1 << 31 and one role for every core it runs
 //   on, or n and n x (logical x | y << 8, role); a role = (the core's RISCs: bit r for RISC r, the core's program
-//   semaphores: bit s) then (the coordinator kernel, row_block_barrier_coordinator) the cores it releases: n, n x (NoC
-//   x | y << 16)
+//   semaphores: bit s) then (the coordinator kernel, row_block_barrier_coordinator) the release rectangles: n, then n
+//   packed pairs of virtual NoC corners
 #pragma once
 
 #include <cstdint>
@@ -112,10 +112,10 @@ struct BarrierArgs {
     uint32_t role_core(uint32_t core) const { return table[4 + 3 * core]; }  // (logical x | y << 8)
     uint32_t role_riscs(uint32_t core) const { return table[5 + 3 * core]; }
     uint32_t role_semaphores(uint32_t core) const { return table[6 + 3 * core]; }
-    // (coordinator) the release list, past the roles: n, then n x (NoC x | y << 16)
+    // (coordinator) the multicast rectangles after the roles
     uint32_t releases_at() const { return every_core_alike() ? 6 : 4 + 3 * role_cores(); }
-    uint32_t released_cores() const { return table[releases_at()]; }
-    uint32_t released_core_noc_xy(uint32_t core) const { return table[releases_at() + 1 + core]; }
+    uint32_t release_ranges() const { return table[releases_at()]; }
+    uint32_t release_range(uint32_t index) const { return table[releases_at() + 1 + index]; }
 };
 inline BarrierArgs g_barrier_args;
 
@@ -175,14 +175,18 @@ __attribute__((noinline)) inline void chip_phase(uint32_t value) {
         noc_semaphore_inc(
             get_noc_addr(g_barrier_args.words_address + COUNT_WORD), 0u - cores);  // (re-armed before any release)
         noc_async_atomic_barrier();
-        for (uint32_t core = 0, released = g_barrier_args.released_cores(); core < released; ++core) {
-            const uint32_t noc_xy = g_barrier_args.released_core_noc_xy(core);
-            noc_inline_dw_write(
-                get_noc_addr(
-                    words::kReleaseNocX.get(noc_xy),
-                    words::kReleaseNocY.get(noc_xy),
-                    g_barrier_args.words_address + GO_WORD),
-                value);
+        // The local go word also supplies the value for every remote lead and its peers.
+        // Keep it stable until all multicast writes have completed.
+        const uint32_t go = g_barrier_args.words_address + GO_WORD;
+        *word(GO_WORD) = value;
+        for (uint32_t i = 0, ranges = g_barrier_args.release_ranges(); i < ranges; ++i) {
+            const uint32_t range = g_barrier_args.release_range(i);
+            const uint32_t x0 = words::kReleaseStartX.get(range), y0 = words::kReleaseStartY.get(range);
+            const uint32_t x1 = words::kReleaseEndX.get(range), y1 = words::kReleaseEndY.get(range);
+            const uint32_t destinations = (x1 - x0 + 1) * (y1 - y0 + 1);
+            const uint64_t address = noc_index == 0 ? get_noc_multicast_addr(x0, y0, x1, y1, go)
+                                                    : get_noc_multicast_addr(x1, y1, x0, y0, go);
+            noc_semaphore_set_multicast(go, address, destinations);
         }
         noc_async_write_barrier();
     }

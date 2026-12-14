@@ -217,13 +217,24 @@ void add_row_block_barrier(
                 table.push_back(uint32_t(roles.size() / 3));
                 table.insert(table.end(), roles.begin(), roles.end());
             }
-            if (int(i) == coordinator_kernel) {  // (the cores it releases: every core of the program)
-                table.push_back(uint32_t(cores.size()));
+            if (int(i) == coordinator_kernel) {
+                // The coordinator sets its own go word locally. Merge the remaining virtual workers
+                // into disjoint multicast rectangles without filling any holes in the program grid.
+                namespace release = moe_head_row_block_words;
+                std::vector<CoreCoord> targets;
+                targets.reserve(cores.size() - 1);
                 for (const auto& [core_key, core] : cores) {
-                    const CoreCoord release_core = virtual_core_of(core);
+                    if (core != coordinator) {
+                        targets.push_back(virtual_core_of(core));
+                    }
+                }
+                const CoreRangeSet releases(targets);
+                table.push_back(uint32_t(releases.size()));
+                for (const auto& range : releases.ranges()) {
                     table.push_back(
-                        moe_head_row_block_words::kReleaseNocX.pack(uint32_t(release_core.x)) |
-                        moe_head_row_block_words::kReleaseNocY.pack(uint32_t(release_core.y)));
+                        release::kReleaseStartX.pack(range.start_coord.x) |
+                        release::kReleaseStartY.pack(range.start_coord.y) |
+                        release::kReleaseEndX.pack(range.end_coord.x) | release::kReleaseEndY.pack(range.end_coord.y));
                 }
             }
         }
