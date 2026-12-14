@@ -269,5 +269,5 @@ Wake: `bash tt-project/t1895/probe1895.sh 1797320700` (passes when a render ends
 3. Post a `TIME a-fl author refs:` note with the rates on the new cores (told: firm dates about 01:00 PST 12-15).
 4. ex4 s45's R: decode (AUTHOR.md), then the first control: three `calib` runs and `eps` for ex4-s45 (kept, never written
    over). The addendum (`freeze`) waits for all six; no `case` run and no A-R figure before it. No verdict of ours.
-5. Rows and the addendum go to ltx-rt-mac only as `ttp note --reply 769b46d290e0d708` or a later note id of theirs
-   (the last one of theirs is ea34e6db1dfd6bb1).
+5. Rows and the addendum go to ltx-rt-mac only as `ttp note --reply <a note id of theirs>`: their last one is
+   ea34e6db1dfd6bb1 (our reply to it is 769b46d290e0d708), or a newer note of theirs if one has come.
