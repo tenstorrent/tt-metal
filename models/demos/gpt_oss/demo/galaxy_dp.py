@@ -35,6 +35,10 @@ from pathlib import Path
 MESH_GRAPH_DESCRIPTOR = "tt_metal/fabric/mesh_graph_descriptors/p300_x2_mesh_graph_descriptor.textproto"
 RING_LINKS = 2  # Ethernet links per ring edge (a QuietBox 2's)
 RELEASE_ENV = "GPT_OSS_RELEASE_DEFAULTS"  # (settings.release_defaults_on)
+# a replica's tests/test_dflash_batched.py run: the JSON file it writes its result to, and "<n>:<dir>", the n processes
+# it waits for in dir before its timed rounds (here, not in that test module: the launcher's process opens no device)
+RESULT_ENV = "DFLASH_BATCHED_RESULT"
+BARRIER_ENV = "DFLASH_BATCHED_BARRIER"
 
 
 def discover_cluster():

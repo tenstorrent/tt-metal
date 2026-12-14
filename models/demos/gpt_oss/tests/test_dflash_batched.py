@@ -22,6 +22,7 @@ import pytest
 import torch
 from loguru import logger
 
+from models.demos.gpt_oss.demo import galaxy_dp
 from models.demos.gpt_oss.demo.dflash_demo import (
     PROMPT_DATE,
     PROMPT_FILE,
@@ -39,10 +40,11 @@ N_CHECK = 32  # teacher-forced positions per user
 # tok/s/user; on a Galaxy ring, 2026-11-22: 32 / 64 / 128 / 256 users 4.77 / 3.23 / 3.23 / 1.85 tokens per round,
 # 19.3 / 18.9 / 29.0 / 31.0 ms per round, 247.3 / 171.1 / 111.3 / 59.8 tok/s/user)
 MIN_AGREEMENT = 0.9
+# (CI runs users_32 and users_128 on QuietBox 2; the 64 / 256 gates are from the Galaxy ring runs above only)
 MIN_ACCEPT = {32: 3.5, 64: 3.0, 128: 2.5, 256: 1.7}
-RESULT_ENV = "DFLASH_BATCHED_RESULT"  # a JSON file to write the run's result to (tests/test_dflash_galaxy_dp.py)
+RESULT_ENV = galaxy_dp.RESULT_ENV  # a JSON file to write the run's result to (tests/test_dflash_galaxy_dp.py)
 ROWS_ENV = "DFLASH_ROWS_PER_PASS"  # rows per draft / verify pass (BatchedDFlashRunner rows_per_pass; the block follows)
-BARRIER_ENV = "DFLASH_BATCHED_BARRIER"  # "<n>:<dir>": wait for n processes in dir before the timed rounds (galaxy dp)
+BARRIER_ENV = galaxy_dp.BARRIER_ENV  # "<n>:<dir>": wait for n processes in dir before the timed rounds (galaxy dp)
 BARRIER_TIMEOUT = 1800  # seconds
 
 

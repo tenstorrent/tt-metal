@@ -53,7 +53,7 @@ def xg_rows(slots):
     return 10 if slots % 10 == 0 else 8
 
 
-GROUP = 4  # gate|up in0 block (slots)
+GROUP = 4  # gate|up in0 block (slots; gmoe::GROUP, static_asserted in gmoe_gu_reader.cpp)
 # Timed with the routing tables of all 24 layers of a real run injected: fewer outstanding DRAM reads are faster
 # (congestion): gate|up 1 unit in flight (vs 3: 240 -> 224 us per layer at 3 pages), down 2 (vs 6: 92 -> 86 us);
 # gate|up buffers 2 units (its compute overlaps the next unit's reads, still 1 in flight: 243 -> 237 us at 512 rows; 3
@@ -316,7 +316,7 @@ class GroupedMoE:
             ttnn.KernelDescriptor(
                 kernel_source=str(KERNEL_DIR / "gmoe_gu_reader.cpp"), core_ranges=cores, compile_time_args=rct,
                 runtime_args=[], common_runtime_args=rca,
-                defines=[("GMOE_DEPTH", str(GU_DEPTH)), ("GMOE_INFLIGHT", str(GU_INFLIGHT)),
+                defines=[("GMOE_DEPTH", str(GU_DEPTH)), ("GMOE_INFLIGHT", str(GU_INFLIGHT)), ("GMOE_GROUP", str(GROUP)),
                          ("GMOE_SPLIT", str(GU_SPLIT)), ("GMOE_XG_ARG", str(xg_arg)), ("GMOE_XG_SX", "10"),
                          ("GMOE_XG_RS", str(self.S // self.xr)), ("GMOE_XG_R", str(self.xr))]
                 + gmajor + mcast,

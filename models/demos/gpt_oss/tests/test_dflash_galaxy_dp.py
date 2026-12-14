@@ -10,6 +10,9 @@ programs on identical rings, so any difference is a device-side race), and logs 
 The replicas share the kernel cache. The first replica runs alone first, so that the programs are compiled once
 (GALAXY_DP_WARM=0 skips it); GALAXY_DP_REPLICAS limits the number of replicas.
 
+Run by hand on a Galaxy: no CI workflow runs it (CI has no Blackhole Galaxy gpt-oss job; tests/test_dflash_batched.py
+runs on QuietBox 2 there). Off a Galaxy it skips.
+
     pytest models/demos/gpt_oss/tests/test_dflash_galaxy_dp.py -k users_32
 """
 
@@ -26,8 +29,7 @@ from loguru import logger
 from models.demos.gpt_oss.demo import galaxy_dp
 
 BATCHED_TEST = Path(__file__).parent / "test_dflash_batched.py"
-RESULT_ENV = "DFLASH_BATCHED_RESULT"  # (test_dflash_batched.RESULT_ENV, not imported: the parent opens no device)
-BARRIER_ENV = "DFLASH_BATCHED_BARRIER"  # (test_dflash_batched.BARRIER_ENV)
+RESULT_ENV, BARRIER_ENV = galaxy_dp.RESULT_ENV, galaxy_dp.BARRIER_ENV  # (shared with test_dflash_batched)
 MIN_OVERLAP = 0.9  # the replicas' common timed interval / their longest timed window (else a warning)
 
 

@@ -51,7 +51,8 @@ void kernel_main() {
     constexpr uint32_t x_tile = 1088;       // BFP8_b
     constexpr uint32_t w_tile = 576;        // BFP4_b
     constexpr uint32_t b_tile = 2048;       // BF16
-    constexpr uint32_t GROUP = 4;           // slots per in0 load
+    constexpr uint32_t GROUP = gmoe::GROUP;  // slots per in0 load
+    static_assert(GMOE_GROUP == GROUP);      // (grouped_moe.py GROUP sizes cb_x: one block)
     constexpr uint32_t DEPTH = GMOE_DEPTH;  // units buffered (cb_w)
 #ifndef GMOE_INFLIGHT
 #define GMOE_INFLIGHT GMOE_DEPTH
@@ -92,8 +93,8 @@ void kernel_main() {
 
 #ifdef GMOE_GU_MCAST
     // this core's first block by multicast (gmoe_mcast.hpp; mc_key: its key). Fine units: the block of the first unit's
-    // slot group (key e * 64 + g); expert units: the first routed expert's block if it has at most GROUP slots (key e;
-    // a larger expert's blocks are read per unit)
+    // slot group (key gmoe::group_key(e, g)); expert units: the first routed expert's block if it has at most GROUP
+    // slots (key e; a larger expert's blocks are read per unit)
     uint32_t mc_key = 0xFFFFFFFFu;
     gmoe::McastRole mc;
 #ifdef GMOE_GU_GMAJOR
@@ -106,7 +107,7 @@ void kernel_main() {
             gmoe::unit_range_fine(p, NU, WC, CC, k, NC, a, b);
             return a < b && a >= ug0 && a < ug1;
         });
-        mc_key = e * 64 + g;
+        mc_key = gmoe::group_key(e, g);
     }
 #else
     // core k's first routed unit's expert (E: none)
@@ -174,7 +175,7 @@ void kernel_main() {
     constexpr uint32_t PW = 2 * KT;  // weight tiles per unit
     const uint32_t wbase = get_write_ptr(cb_w), bbase = get_write_ptr(cb_b);
     uint32_t ring[DEPTH];
-    uint32_t issued = 0, pushed = 0, loaded = gmoe::E;
+    uint32_t issued = 0, pushed = 0;
 #ifdef GMOE_GU_GMAJOR
     // fine units (512 / 1024-row passes): every unit is at most GROUP slots (one in0 block), loaded when its (expert,
     // group) changes, as a small expert's block below
@@ -184,7 +185,7 @@ void kernel_main() {
         const uint32_t slot = pushed % DEPTH, u = ring[slot];
         uint32_t e, g, j;
         gmoe::fine_unit(p, NU, u, e, g, j);
-        const uint32_t key = e * 64 + g;
+        const uint32_t key = gmoe::group_key(e, g);
         if (key != loaded_key) {
 #ifdef GMOE_GU_MCAST
             if (key == mc_key && mc.follow) {
@@ -204,6 +205,7 @@ void kernel_main() {
         ++pushed;
     };
 #else
+    uint32_t loaded = gmoe::E;  // the expert whose single block cb_x holds (gmoe::E: none)
     auto push_one = [&]() {
         const uint32_t slot = pushed % DEPTH, u = ring[slot];
         const uint32_t e = u / NU, m = p.tiles[e];

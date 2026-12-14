@@ -89,6 +89,8 @@ inline void unit_range(
 constexpr uint32_t GROUP = 4;
 inline uint32_t groups(uint32_t m) { return (m + GROUP - 1) / GROUP; }
 inline uint32_t group_slots(uint32_t m, uint32_t g) { return m - g * GROUP < GROUP ? m - g * GROUP : GROUP; }
+// a fine unit's in0 block, (expert e, slot group g): g < 64 (an expert has at most 200 slots, 50 groups: max_slots)
+inline uint32_t group_key(uint32_t e, uint32_t g) { return e * 64 + g; }
 
 // the first fine unit whose start cost is >= T (the number of fine units when none)
 inline uint32_t find_unit_fine(const Plan& p, uint32_t NU, uint32_t wc, uint32_t cc, uint32_t T) {
