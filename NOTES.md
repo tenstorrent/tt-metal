@@ -2,6 +2,17 @@
 
 ## State at 02:36 PST 12-14 (run 7307: the coordinator's landing step; one more broker job before the push)
 
+02:47 PST: the job is sent: detached sender `t1862-jf` (log and rc in run 7307's folder), broker job 136 on yyz2-d30u08,
+queued behind jobs 132 (task 1868) and 133 (another project's); change ledger #10313 covers its files on the box.
+`ttp note` with the plan sent. The picker named yyz2-d35u02; the job goes to yyz2-d30u08 by the coordinator's order
+(the clips to compare, the tree, build, weights and kit sit only there). origin/ltx-rt is still bd5ff4ccf50e (02:42 PST).
+EXACT NEXT STEP at the wake: `python3 tt-project/t1862/judge1862.py` (one line a clip, verdict PASS / NO PASS; exit 0 on pass).
+PASS: add the rows to ROWS-floor.md (Task 1862 section), `git fetch origin ltx-rt` (tip moved: rebase the land branch,
+CPU test, review lane and device check again), `ttp note --reply a63c65cbf6b9ebc4 "<one line with the real push time> [Authored by AI]"`,
+then in the land worktree `ttp push --detach` and hand off waiting with its retry_when. NO PASS: no push; hand off with
+the first error line, the last 20 log lines and the sizes. Only the plain clip differs: send
+`sendmx1862.sh send t1862-jg tree-bd5ff4ccf50e plain` as the control on the base.
+
 02:41 PST: the kit is written and committed: `tt-project/t1862/job1862.sh` (box side, parts `ref` and `plain`,
 outputs under `out/<tree>/mx-ref` and `mx-plain`), `brk1862.sh` (the broker's command), `sendmx1862.sh` (sender).
 Next: `ttp detach t1862-jf --idle-ok "waits on the yyz2-d30u08 broker" -- bash tt-project/t1862/sendmx1862.sh send t1862-jf tree-cfce12888e58`,
