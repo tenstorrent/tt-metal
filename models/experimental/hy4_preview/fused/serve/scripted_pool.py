@@ -27,6 +27,7 @@ from types import SimpleNamespace
 import numpy as np
 
 FRAME = 8192
+DFLY_BLOCK = 7  # the DFly2 drafter's widest block (fused/mtp/plan.py MAX_WIDTH for DFly2: 1 + 6 drafts)
 TOPK = 2048  # positions the MTP layer attends to (its fill reads the newest that many from a block's start on)
 LOW, SPAN = 1000, 99000  # outputs are ordinary text tokens: ids in [LOW, LOW + SPAN)
 
@@ -53,7 +54,7 @@ class ScriptedPoolModel:
     pooled = True
     _opened = False  # (as a device model built on a mesh someone else opened)
 
-    def __init__(self, mesh_device=None, max_positions=65536, pool_frames=64, vocab=120832, pass_s=0.0, prefill_s=0.0, keep_logits=False, draft_steps=None, draft_miss=5, chain_whole=True, prefill_grid=None, **ignored):  # fmt: skip
+    def __init__(self, mesh_device=None, max_positions=65536, pool_frames=64, vocab=120832, pass_s=0.0, prefill_s=0.0, keep_logits=False, draft_steps=None, draft_miss=5, chain_whole=True, prefill_grid=None, drafts_on_device=False, **ignored):  # fmt: skip
         self.mesh = mesh_device
         if (
             prefill_grid is not None
@@ -63,6 +64,18 @@ class ScriptedPoolModel:
         # the draft form: blocks of up to 2 + draft_steps rows; a draft is wrong once in ``draft_miss`` positions
         self.max_block = 1 if draft_steps is None else 2 + int(draft_steps)
         self.draft_miss = int(draft_miss)
+        # the DFly2 form (drafts_on_device: what PrefillDecodeModel(dfly=True, drafter=) is to BoardEngine): the PASS
+        # makes a block's drafts (Block.drafts is empty, rows[j >= 1] are DRAFT rows), blocks of up to DFLY_BLOCK rows,
+        # the walk's interface (decode_blocks(blocks, ahead=), in_flight, drop_flight; nothing is queued ahead here).
+        # BoardEngine sees ``dm.drafter`` and asserts R3 (Block.src) with its own Validity; a draft is wrong once in
+        # ``draft_miss`` positions, as in the MTP form.
+        assert not (drafts_on_device and draft_steps is not None), "drafts_on_device or draft_steps, not both"
+        self.dfly = bool(drafts_on_device)
+        self.walk = self.dfly
+        self.in_flight = False
+        if self.dfly:
+            self.max_block = DFLY_BLOCK
+        self.forced_blocks = 0
         # the chain: False (the device's range form: every live row runs the draft steps) any anchor hands on what the
         # block wanted; True (the form before): only a block accepted WHOLE hands on more than one draft
         self.chain_whole = bool(chain_whole)
@@ -82,6 +95,10 @@ class ScriptedPoolModel:
         self.ranges_checked = 0
         self.tables = [[] for _ in range(self.rows)]
         self.dm = SimpleNamespace(supports_logits=bool(keep_logits))
+        if self.dfly:
+            self.dm.drafter = SimpleNamespace(d_in=True, per_pass=True)
+            self.dm.walk_stats = lambda: {"passes": self.calls["decode"], "mismatches": 0, "fallbacks": 0}
+            self.dm.stamp = {"form": "dfly2 (scripted_pool stand-in)"}
         self.calls = {"copy_in": 0, "copy_out": 0, "copy_pool": 0, "prefill": 0, "tables": 0, "decode": 0}
         self.closed = 0
         self.ignored = dict(ignored)
@@ -170,13 +187,79 @@ class ScriptedPoolModel:
             time.sleep(self.pass_s)
         return (out, logits) if want_logits else out
 
-    def decode_blocks(self, blocks) -> list:
+    def drop_flight(self) -> int:
+        return 0  # (nothing is ever queued ahead here)
+
+    def _dfly_blocks(self, blocks) -> list:
+        """decode_blocks in the DFly2 form: a block of n rows runs its token at P and n - 1 drafts the pass makes
+        (the model's own token, made wrong once in ``draft_miss`` positions) at P + 1 .. P + n - 1, every row written
+        right or wrong as the device does; accepted: the leading drafts equal to the model's tokens. A prompt-forced
+        block (Block.forced) runs the prompt's tokens instead: accepted n - 1, tokens forced[j] while there is one, else
+        the model's (fused/model/walk.py forced_result). Returns [(accepted, tokens, ())]."""
+        seen, out = set(), []
+        assert blocks, "a pass without a block"
+        for b in blocks:
+            rows = [int(r) for r in b.rows]
+            n, forced = len(rows), [int(t) for t in getattr(b, "forced", ()) or ()]
+            assert not tuple(b.drafts), f"rows {rows}: the pass makes the drafts (Block.drafts is empty)"
+            assert n <= self.max_block, (rows, self.max_block)
+            assert not (set(rows) & seen) and len(set(rows)) == len(rows), f"rows {rows} twice in one pass"
+            assert not forced or len(forced) >= n - 1, (rows, forced)
+            seen |= set(rows)
+            table = self.tables[rows[0]]
+            assert all(self.tables[r] == table for r in rows), f"the rows {rows} of a block carry different frame lists"
+            P = int(b.position)
+            assert (P + n - 1) // FRAME < len(table), (P, n, len(table))
+            history = np.concatenate([self.pool[f] for f in table[: (P + n - 1) // FRAME + 1]])[:P]
+            assert (history >= 0).all(), f"rows {rows}: a position below {P} was never written on frames {table}"
+            history = [int(t) for t in history]
+            if forced:
+                inputs = [int(b.token)] + forced[: n - 1]
+            else:  # (the pass's drafts: the model's own chain, a draft made wrong once in draft_miss positions)
+                inputs, ahead = [int(b.token)], history + [int(b.token)]
+                for _ in range(n - 1):
+                    right = pool_token(ahead)
+                    guess = right if right % self.draft_miss else LOW + (right - LOW + 1) % SPAN
+                    inputs.append(guess)
+                    ahead.append(guess)
+            for j, token in enumerate(inputs):  # every row runs and writes; the accepted prefix is what counts
+                position = P + j
+                self.pool[table[position // FRAME]][position % FRAME] = token
+                self.mtp[table[position // FRAME]][position % FRAME] = token
+            tokens, accepted = [], 0
+            for j, token in enumerate(inputs):
+                history.append(token)
+                model = pool_token(history)
+                if forced:
+                    tokens.append(forced[j] if j < len(forced) else model)
+                    if j < n - 1:
+                        accepted += 1
+                        continue
+                    break
+                tokens.append(model)
+                if j < n - 1 and inputs[j + 1] == model:
+                    accepted += 1
+                else:
+                    break
+            out.append((accepted, tuple(tokens), ()))
+            self.block_stats["blocks"] += 1
+            self.block_stats["rows"] += n
+            self.block_stats["committed"] += accepted + 1
+            self.forced_blocks += bool(forced)
+        self.calls["decode"] += 1
+        if self.pass_s:
+            time.sleep(self.pass_s)
+        return out
+
+    def decode_blocks(self, blocks, ahead=False) -> list:
         """One pass of verify blocks (serve/engine.py Block): row j of a block runs the block's token (j = 0) or its
         draft j at position P + j and WRITES it there, right or wrong, as the device does; the leading drafts that
         equal the model's own tokens are accepted. Returns [(accepted, tokens, drafts)]: the drafts behind the last
         committed token are this stand-in's guesses (the model's own token, except where it is made wrong), as many
         as the block wanted (``chain_whole``: only one behind a block that was not accepted whole)."""
         assert self.max_block > 1, "a model without drafts"
+        if self.dfly:
+            return self._dfly_blocks(blocks)
         seen, out = set(), []
         assert blocks, "a pass without a block"
         for b in blocks:

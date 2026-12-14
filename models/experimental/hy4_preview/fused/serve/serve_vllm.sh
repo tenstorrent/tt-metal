@@ -38,6 +38,12 @@
 #                       HY4_VLLM_BLOCK_RULE auto (default: short with the plugin's output budgets) | short | young |
 #                       equal; HY4_VLLM_ACCEPT_HIST, HY4_VLLM_DRAFT_PASS_S, HY4_VLLM_DEAL_LOG (generator_vllm_engine.py)
 #   HY4_VLLM_MODEL, HY4_VLLM_MODEL_ARGS     the class's model factory and its keyword arguments (JSON)
+#   HY4_FAMILY=hy4      tencent/Hy4: the host's family file is sourced first (HY4_FAMILY_FILE, default
+#                       $HY4_HOST_ROOT/hy4/tools/hy4_family.sh: HY4_HF_MODEL, the expert roots, the DFly2 drafter's
+#                       HY4_DFLY_SHARD / HY4_DFLY2_WEIGHTS, PREFILL_TTNN_CACHE, ...; HY4_FAMILY_KEEP as for
+#                       agentx/serve_hy4.sh) and nothing of the preview's MTP form is exported (no MTP layer). The form
+#                       (DFly2 drafter on the device or plain, the switches, the model's and the loop's arguments) is
+#                       agentx/serve_hy4_vllm.sh's, which execs this script. Unset: the preview's defaults below.
 #   HY4_VLLM_MOCK=1     the simulated 32-chip mesh (TT_METAL_MOCK_CLUSTER_DESC_PATH): no board, no lock
 #   HY4_PREPARE_EXPERTS=0, HY4_PREPARE_WORKERS   the expert files are NOT built when missing (an error names
 #                       them); the processes that build them (3); prepare_on_start.py. HY4_PREPARE_EXPERTS=rebuild:
@@ -56,7 +62,7 @@
 #   HY4_LOCK_WAIT=0     do not wait for the lock; tests only: HY4_LOGS, HY4_LOCK, HY4_QUIET_CMD, HY4_GALAXY_LOCK_SH
 : "${HY4_HOST_ROOT:?set HY4_HOST_ROOT to the directory that holds the work area of this host}"
 set -u
-[ $# -ge 1 ] || { sed -n '5,38p' "$0" | sed 's/^# \{0,1\}//'; exit 2; }
+[ $# -ge 1 ] || { sed -n '5,44p' "$0" | sed 's/^# \{0,1\}//'; exit 2; }
 name=$1; PORT=${2:-18770}
 shift $(( $# >= 2 ? 2 : 1 ))
 HERE=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
@@ -77,6 +83,18 @@ if [ -n "${HY4_PLUGIN:-}" ]; then  # (a checkout of the plugin in front of the o
     export PYTHONPATH=$HY4_PLUGIN/src:$PYTHONPATH
 fi
 export TT_METAL_CACHE=$HY4_HOST_ROOT/hy4/kernel/jit-cache
+# tencent/Hy4 (HY4_FAMILY=hy4): the family file's directories, before the preview's defaults below (which then keep
+# what it set); the MTP layer's variables are unset after it and not given defaults
+case "${HY4_FAMILY:-}" in
+    hy4)
+        export HY4_FAMILY_KEEP=${HY4_FAMILY_KEEP:-}  # (the family file reads it under this script's set -u)
+        FAMILY_FILE=${HY4_FAMILY_FILE:-$HY4_HOST_ROOT/hy4/tools/hy4_family.sh}
+        [ -r "$FAMILY_FILE" ] || { echo "[vllm] HY4_FAMILY=hy4: no family file $FAMILY_FILE (HY4_FAMILY_FILE)"; exit 2; }
+        source "$FAMILY_FILE" || { echo "[vllm] HY4_FAMILY=hy4: the family file $FAMILY_FILE refused to run"; exit 2; }
+        unset HY4_MTP_STREAMS HY4_MTP_SHARED_STREAMS HY4_MTP_TABLE_DIR HY4_PROMPT_ENTRIES HY4_DRAFT_HEAD_BFP8 ;;
+    "" | preview) ;;
+    *) echo "[vllm] HY4_FAMILY=$HY4_FAMILY: hy4 or preview"; exit 2 ;;
+esac
 export HY4_HF_MODEL=${HY4_HF_MODEL:-$HY4_HOST_ROOT/models/Hy4-preview}
 export PREFILL_TTNN_CACHE=${PREFILL_TTNN_CACHE:-$HY4_HOST_ROOT/hy4/prefill-cache/weights}
 # The experts' files (the model logs the directory it loaded each from: "weight sources", "shared experts"):
@@ -85,8 +103,10 @@ export PREFILL_TTNN_CACHE=${PREFILL_TTNN_CACHE:-$HY4_HOST_ROOT/hy4/prefill-cache
 # layer's (draft_steps) from HY4_MTP_SHARED_STREAMS; HY4_MTP_STREAMS is the MTP layer's of a model without them.
 export HY4_MOE_STREAMS=${HY4_MOE_STREAMS:-$HY4_HOST_ROOT/hy4/kernel/weights/moe}
 export HY4_SHARED_STREAMS=${HY4_SHARED_STREAMS:-$HY4_HOST_ROOT/hy4/kernel/weights/moe_shared}
-export HY4_MTP_SHARED_STREAMS=${HY4_MTP_SHARED_STREAMS:-$HY4_HOST_ROOT/hy4/kernel/weights/moe_mtp_shared}
-export HY4_MTP_STREAMS=${HY4_MTP_STREAMS:-$HY4_HOST_ROOT/hy4/kernel/weights/moe_mtp}
+if [ "${HY4_FAMILY:-}" != hy4 ]; then
+    export HY4_MTP_SHARED_STREAMS=${HY4_MTP_SHARED_STREAMS:-$HY4_HOST_ROOT/hy4/kernel/weights/moe_mtp_shared}
+    export HY4_MTP_STREAMS=${HY4_MTP_STREAMS:-$HY4_HOST_ROOT/hy4/kernel/weights/moe_mtp}
+fi
 export TT_METAL_OPERATION_TIMEOUT_SECONDS=${TT_METAL_OPERATION_TIMEOUT_SECONDS:-120}
 export HY4_ROPE_PAIRING=${HY4_ROPE_PAIRING:-interleaved}
 export TOKENIZERS_PARALLELISM=false
@@ -147,8 +167,11 @@ ARGS+=("$@")
 # a config.json that model_name names (on the mock paths too: a stand-in model, HY4_VLLM_MODEL, is still launched
 # under a checkpoint's name); anything else ends the start (exit 2). Where vLLM is installed, the architecture must
 # be one the plugin registers and the config's model_type one vLLM (or transformers) has a config class for: today
-# the preview only; tencent/Hy4 (HYV4VLForConditionalGeneration, model_type hy_v4_vl) is refused here, before the
-# Galaxy lock, and is served by agentx/serve_hy4.sh (the plugin's loop over BoardEngine, no vLLM). Only the last line
+# the preview, and tencent/Hy4 (HYV4VLForConditionalGeneration, model_type hy_v4_vl; the plugin's registration of
+# TTHYV4VLForConditionalGeneration and its hy_v4_vl config class, text only) with a plugin that registers them
+# (tenstorrent/vllm-tt-plugin-hy4 from eaa608d1ac): agentx/serve_hy4_vllm.sh (HY4_FAMILY=hy4, DFly2 or plain). With a
+# plugin that does not, tencent/Hy4 is refused here, before the Galaxy lock (the standalone agentx/serve_hy4.sh
+# serves it without vLLM). Only the last line
 # of the lookup's stdout is read; its stderr goes to the log. Read after the expert files' step, before the Galaxy
 # lock. A SIGTERM / SIGINT while it reads is noted (``early``): the board path then ends before the lock, the mock
 # path hands it to stop() once the front exists (held until the server is ready, as below); a lookup ended by the

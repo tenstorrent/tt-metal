@@ -35,8 +35,11 @@ import aiohttp
 from models.experimental.hy4_preview.fused.serve.scripted_pool import LOW, SPAN, expected
 
 
+MODEL = ["tencent/Hy4-preview"]  # (the served name: --model)
+
+
 async def complete(session, base, prompt, n, **extra):
-    body = {"model": "tencent/Hy4-preview", "prompt": prompt, "max_tokens": n, "temperature": 0.0,
+    body = {"model": MODEL[0], "prompt": prompt, "max_tokens": n, "temperature": 0.0,
             "ignore_eos": True, "return_token_ids": True, **extra}  # fmt: skip
     t0 = time.perf_counter()
     async with session.post(f"{base}/v1/completions", json=body) as resp:
@@ -63,7 +66,15 @@ async def main():
     ap.add_argument("--long", type=int, default=20000)
     ap.add_argument("--seed", type=int, default=7)
     ap.add_argument("--out")
+    ap.add_argument("--model", default=MODEL[0], help="the served model name (serve_vllm.sh: the checkpoint's)")
+    ap.add_argument(
+        "--dfly2",
+        action="store_true",
+        help="the engine makes its drafts in the pass (the DFly2 form): the loop must have scheduled blocks wider "
+        "than one row, drafts must have been accepted, and every text is still the model's own (exact verify)",
+    )
     args = ap.parse_args()
+    MODEL[0] = args.model
     rng = random.Random(args.seed)
     # (SAST: this generator makes test data or a delay, never a secret or an identifier; a reproducible one is wanted)
     # bearer:disable python_lang_weak_random
@@ -159,7 +170,7 @@ async def main():
         # 6
         p = rand(800)
         body = {
-            "model": "tencent/Hy4-preview",
+            "model": MODEL[0],
             "prompt": p,
             "max_tokens": 4000,
             "temperature": 0.0,
@@ -198,6 +209,15 @@ async def main():
         async with session.get(f"{admin}/health") as resp:
             note(resp.status == 200, f"/health on the admin port: {resp.status}")
         v = s5["vllm"]
+        if args.dfly2:  # (the DFly2 form: blocks of more than one row were scheduled and some of their drafts accepted)
+            wide = {int(k): c for k, c in s5["blocks_by_rows"].items() if int(k) > 1}
+            took = sum(c * int(k.split(":")[1]) for k, c in s5.get("blocks_drafts_accepted", {}).items())
+            note(
+                s5.get("drafts_on_device") is True and s5.get("dfly2") is True and bool(wide) and took > 0,
+                f"DFly2 blocks: drafts on the device {s5.get('drafts_on_device')}, the loop's cost terms "
+                f"{s5.get('dfly2')}; blocks wider than one row {wide}; drafts accepted {took}; widest allowed "
+                f"{s5['block_max']}",
+            )
         note(v["errors"] == 0 and v["live"] == 0 and s5["cancelled"] == v["cancels"], f"vllm: {v}")
         print(f"decode passes {s5['decode_passes']}, prefill passes {s5['prefill_passes']} (longest run {s5.get('prefill_run_max')}), table writes {s5['table_writes']}, "
               f"blocks by rows {s5['blocks_by_rows']}, walk {s5.get('walk')}, walk_ahead {s5.get('walk_ahead')}")  # fmt: skip
