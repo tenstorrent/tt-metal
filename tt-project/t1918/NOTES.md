@@ -124,3 +124,7 @@ fetched in `/home/smarton/fasth3/data/t1918/out/sc-f6-4/`. Reader test: `/home/s
 - Reading sent: the change follows the ex1 scene, prompt and voice, not a setting; the plain picture reference delays
   it (frames 0-24 hold) and does not remove it. Not separated by this job: the voice against the scene and prompt
   alone (no plain twin of clip 1 in the job) -> follow-up in the hand-off.
+- Notes sent 14:50 PST 12-14: FIRST and ROWS (`ttp note`); ltx-rt-mac 5a6ae24267c0e2af (reply to e507442db34a726d);
+  the serving project e517b2fd40648901 (reply to 3c9a6a880bf53886, with the question whether its clip ends in the
+  same close shot at frames 40 / 80 / 120) and 194c31c49b45fa68 (reply to a2459e60c403ebbc, the plain picture
+  reference row). Hand-off written; nothing left running.
