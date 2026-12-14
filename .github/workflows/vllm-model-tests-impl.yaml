@@ -278,6 +278,26 @@ jobs:
           git -C vllm-source fetch --depth 1 origin "refs/tags/v${VLLM_VERSION}"
           git -C vllm-source checkout --detach FETCH_HEAD
 
+      - name: Record sampling decisions in the CI server log
+        if: ${{ matrix.test-group.sampling-probe }}
+        run: |
+          echo "Metal $(git rev-parse HEAD), plugin $(git -C "$PLUGIN_DIR" rev-parse HEAD)"
+          python3 - <<'PY'
+          from pathlib import Path
+          base = Path("/mnt/MLPerf/huggingface/tt_cache/Qwen/Qwen3-32B")
+          dest = Path("/tmp/pathb-qwen-cache")
+          dest.mkdir(exist_ok=True)
+          for item in base.rglob("*"):
+              if item.is_file() and not item.name.startswith(("empty_kcache", "empty_vcache")):
+                  link = dest / item.relative_to(base)
+                  link.parent.mkdir(parents=True, exist_ok=True)
+                  link.symlink_to(item)
+          PY
+          python3 tests/pipeline_reorg/sampling_ci.py observe
+          if [[ "${{ matrix.test-group.verify-prefill }}" == "true" ]]; then
+            git apply --recount prefill-validation.patch
+          fi
+
       - name: 🚀 Run server
         timeout-minutes: 1
         run: |
@@ -507,6 +527,20 @@ jobs:
           echo "❌ Server did not become ready in time (${timeout_seconds}s)."
           echo "Check out the server log in a step below."
           exit 1
+
+      - name: Verify sampling routes and measure matched requests
+        if: ${{ matrix.test-group.sampling-probe }}
+        timeout-minutes: 10
+        run: |
+          set -o pipefail
+          if [[ "${{ matrix.test-group.verify-prefill }}" == "true" ]]; then
+            python3 prefill_client.py "${{ matrix.test-group.model }}" | tee output/prefill-probe.log
+            exit 0
+          fi
+          python3 tests/pipeline_reorg/sampling_ci.py \
+            "${{ matrix.test-group.model }}" \
+            "${{ matrix.test-group.server-default-top-k }}" \
+            "${{ matrix.test-group.sampling-probe }}" | tee output/sampling-probe.log
 
       - name: 📐 Run benchmark
         timeout-minutes: ${{ matrix.test-group.benchmark-timeout }}

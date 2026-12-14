@@ -834,3 +834,67 @@
   owner_id: U088413NP0Q # Ashai Reddy
   team: models
   budget_type: vllm
+
+- name: "Qwen3-32B P150x4 wide sampling default 32"
+  model: Qwen/Qwen3-32B
+  server-timeout: 35
+  benchmark-timeout: 10
+  mesh-device: P150x4
+  arch: arch-blackhole
+  tt-config: '{"fabric_config": "FABRIC_1D", "trace_region_size": 268435456, "sample_on_device_mode": "decode_only"}'
+  server-default-top-k: 32
+  sampling-probe: wide
+  additional-server-args: "--max_num_seqs 32 --max_model_len 4096 --async-scheduling"
+  tt-qwen3-text-ver: ttt_compat
+  extra-env: "TT_CACHE_PATH=/tmp/pathb-qwen-cache"
+  multimodal: false
+  skus:
+    bh_quietbox_2:
+      timeout: 65
+      tier: 3
+  owner_id: U03PUAKE719
+  team: models
+  budget_type: vllm
+
+- name: "Qwen3-32B P150x4 wide sampling default 65"
+  model: Qwen/Qwen3-32B
+  server-timeout: 35
+  benchmark-timeout: 10
+  mesh-device: P150x4
+  arch: arch-blackhole
+  tt-config: '{"fabric_config": "FABRIC_1D", "trace_region_size": 268435456, "sample_on_device_mode": "decode_only"}'
+  server-default-top-k: 65
+  sampling-probe: wide
+  additional-server-args: "--max_num_seqs 32 --max_model_len 4096 --async-scheduling"
+  tt-qwen3-text-ver: ttt_compat
+  extra-env: "TT_CACHE_PATH=/tmp/pathb-qwen-cache"
+  multimodal: false
+  skus:
+    bh_quietbox_2:
+      timeout: 65
+      tier: 3
+  owner_id: U03PUAKE719
+  team: models
+  budget_type: vllm
+
+- name: "Qwen3-32B P150x4 seeded FP64 prefill"
+  model: Qwen/Qwen3-32B
+  server-timeout: 35
+  benchmark-timeout: 10
+  mesh-device: P150x4
+  arch: arch-blackhole
+  tt-config: '{"fabric_config": "FABRIC_1D", "trace_region_size": 268435456, "sample_on_device_mode": "all"}'
+  server-default-top-k: 65
+  sampling-probe: wide
+  verify-prefill: true
+  additional-server-args: "--max_num_seqs 32 --max_model_len 4096 --async-scheduling --no-enable-prefix-caching"
+  tt-qwen3-text-ver: ttt_compat
+  extra-env: "TT_CACHE_PATH=/tmp/pathb-qwen-cache"
+  multimodal: false
+  skus:
+    bh_quietbox_2:
+      timeout: 65
+      tier: 3
+  owner_id: U03PUAKE719
+  team: models
+  budget_type: vllm
