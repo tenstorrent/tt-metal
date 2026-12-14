@@ -17,7 +17,7 @@ test_moe_block_determinism: `calls` eager calls, then `calls` replays of a captu
     combine's snap (q 2^-14: int32 sums of whole q's): without it the combine's fp32 sums depend on the rows' arrival
     order.
 test_moe_block_perf: traced replays on the real-time program profiler, each op's device time (its slowest chip,
-    the median over op_checks.PERF_RUNS (5) replays) no slower than its baseline + margin; baselines in BLOCK_US by
+    the median over the case's traced replays, normally 5) no slower than its baseline + margin; baselines in BLOCK_US by
     case (a case without them runs and logs its numbers with a reminder to add them). A case in BAND_MARGINS (Mistral
     Large 4) is gated two-sided instead: each op within baseline ± its margin.
 
@@ -76,6 +76,7 @@ class BlockCase:
     # a packed forward through the model adapter: each chunk's (slot, actual_start, actual_end), the forward's metadata
     # words read on device (common/prefill/prefill_chunk.py; each SP row holds every chunk's rows back to back)
     chunks: Optional[tuple] = None
+    traced_replays: int = PERF_RUNS
 
     @property
     def id(self) -> str:
@@ -164,7 +165,7 @@ CASES = [
     # Mistral Large 4 on its 4x4 tray-half stage (SP on the axis-0 line, TP on the axis-1 ring; 8 routed experts a
     # chip): the softmax router and I 6144 at H 6144 - one 2,560-token chunk a forward (its manifest's chunk; it has no
     # packed forward), full and a partial chunk resumed mid-slab
-    BlockCase("mistral_large_4_stage", "4x4", 2560),
+    BlockCase("mistral_large_4_stage", "4x4", 2560, traced_replays=max(PERF_RUNS, 31)),  # see BAND_MARGINS
     BlockCase("mistral_large_4_stage", "4x4", 2560, pad=(2560, 2560 + 1600)),
     # Whole-Galaxy block benchmarks (independent of the stage layout).
     BlockCase("mistral_large_4", "8x4", 5120),
@@ -396,7 +397,7 @@ def test_moe_block_determinism(case, mesh_device, device_params):
     det.assert_identical(f"{case.id}: {case.calls} eager calls + {case.calls} traced replays")
 
 
-# Each op's traced device time (us; the slowest chip, median of PERF_RUNS replays) by case id, on a Blackhole Galaxy:
+# Each op's traced device time (us; the slowest chip, median across replays) by case id, on a Blackhole Galaxy:
 # (moe_head, sparse_dispatch_2d, routed_experts_combine, moe_tail) - op_checks.BLOCK_OPS's order.
 BLOCK_US = {
     # (carve moe_head of the rows below: scaled by the local b07u02 A/B of port groups by packet headers, mean of 2)
@@ -460,6 +461,10 @@ BAND_MARGINS = {
     # same day on the same host (7 on tray half 0, 1 on half 1), before a main sync that
     # changed runtime and fabric code: sparse_dispatch_2d read ~3% higher there (142.4-148.4), moe_tail up to 66.6 (2 of
     # the 8 above this band). Another host can sit outside these bands on host offset alone.)
+    # Keep the bands and take the median over at least 31 traced replays. On bh-glx-120-b08u02, 2026-12-14,
+    # 49223fb9ed0, three sessions of 155 replays each: 93 disjoint groups of 5 gave moe_tail 52.23-58.59 us
+    # (2 below 52.29) and combine 1330.20-1342.76 us (1 below 1330.38). Regrouping the same samples into 15
+    # groups of 31 gave 54.31-56.45 and 1333.95-1337.17 us respectively, all four ops within their bands.
     "mistral_large_4_stage-4x4-2560": (0.05, 0.05, 0.05, 0.10),
 }
 # test_moe_block_perf's cases: a Mistral Large 4 case without baselines would only log its numbers, so it does not run.
@@ -475,8 +480,8 @@ def _spread(t):
     ) + (f" | other {len(t['other'])} programs {sum(t['other']) / 1e3:.0f} us" if t.get("other") else "")
 
 
-def _traced_times(run: _Run, mesh_device, out=None) -> dict:
-    """{op: [ns]} of PERF_RUNS replays of one captured call, each op's slowest chip. A barrier ahead of the block in
+def _traced_times(run: _Run, mesh_device, out=None, *, replays: int = PERF_RUNS) -> dict:
+    """{op: [ns]} across replays of one captured call, each op's slowest chip. A barrier ahead of the block in
     the trace (op_checks.MeshBarrier): every chip starts the head together - with it the head is 202 (199-204) us, with
     or without a long device lead ahead. MOE_PERF_BARRIER=0 measures without it. out: a list the captured call's output
     is appended to (read after the replays)."""
@@ -493,7 +498,7 @@ def _traced_times(run: _Run, mesh_device, out=None) -> dict:
     y = run()
     ttnn.end_trace_capture(mesh_device, tid, cq_id=0)
     ttnn.execute_trace(mesh_device, tid, cq_id=0, blocking=True)  # (a warm replay)
-    t = traced_op_device_times(mesh_device, tid, PERF_RUNS)
+    t = traced_op_device_times(mesh_device, tid, replays)
     ttnn.release_trace(mesh_device, tid)
     if barrier is not None:
         barrier.close()
@@ -518,7 +523,7 @@ def test_moe_block_perf(case, mesh_device, device_params):
     # (eager, logged only: a chip's program that starts late on host dispatch shows the wait as device time)
     te = op_device_times(mesh_device, eager)
     logger.info(f"PERF {case.id} eager: " + _spread(te))
-    t = _traced_times(run, mesh_device)
+    t = _traced_times(run, mesh_device, replays=case.traced_replays)
     measured = {op: median_us(t[op]) for op in BLOCK_OPS}
     logger.info(f"PERF {case.id} traced: " + _spread(t))
     if TEST_LANDING is not None:
