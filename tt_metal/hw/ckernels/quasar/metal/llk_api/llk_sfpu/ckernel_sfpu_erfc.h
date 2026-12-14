@@ -30,14 +30,15 @@ constexpr float ERFC_C3 = 2.2003208524e-02f;  // LReg
 constexpr float ERFC_C4 = -2.2685629000e-03f;  // LReg
 
 // exp(T0 + T1 * x + T2 * x^2) ≈ erfc(x) on [1.4, 5]; T1 on the fp16a grid, T0 and T2 fit for the least max abs error
-constexpr float ERFC_T0 = -2.4005551e-01f;  // Prgm3
+constexpr float ERFC_T0 = -2.4005551e-01f;  // literal
 constexpr float ERFC_T1 = -6.8896484375e-01f;  // fp16a
 constexpr float ERFC_T2 = -9.3794963e-01f;   // LReg
 
 // Whether BF16 DEST runs the generated erfc kernel as one call over the whole tile.
 inline constexpr bool erfc_bf16_whole_tile = false;
 
-// Prgm0..3 = C0, C1, C2, T0 (erfc_init); C3, C4, T2 stay in LRegs across the unrolled loop.
+// Prgm0..2 = C0, C1, C2 (erfc_init); C3, C4, T2 stay in LRegs across the unrolled loop. T0 is a literal:
+// erfc_init leaves vConstFloatPrgm3 (LREG11, the -1 that compares lower to) alone.
 template <int ITERATIONS = 8, bool is_fp32_dest_acc_en = true>
 inline void calculate_erfc() {
     const sfpi::vFloat c3 = ERFC_C3;
@@ -51,7 +52,7 @@ inline void calculate_erfc() {
         sfpi::vFloat x2 = ax * ax;
         sfpi::vFloat t = t2 * ax + ERFC_T1;
         sfpi::vFloat p = c4 * x2 + c3;
-        t = t * ax + sfpi::vConstFloatPrgm3;
+        t = t * ax + ERFC_T0;
         p = p * x2 + sfpi::vConstFloatPrgm2;
         p = p * x2 + sfpi::vConstFloatPrgm1;
         p = p * x2 + sfpi::vConstFloatPrgm0;
@@ -61,6 +62,8 @@ inline void calculate_erfc() {
         v_if(ax > ERFC_SPLIT) { r = sfpi::approx_exp(t); }
         v_endif;
         // erfc(-x) = 2 - erfc(x)
+        // x is re-read from Dest: holding it leaves no LReg for the T0 literal.
+        x = sfpi::dst_reg[0];
         v_if(x < 0.0f) { r = 2.0f - r; }
         v_endif;
         sfpi::dst_reg[0] = r;
@@ -74,7 +77,6 @@ void erfc_init() {
     sfpi::vConstFloatPrgm0 = ERFC_C0;
     sfpi::vConstFloatPrgm1 = ERFC_C1;
     sfpi::vConstFloatPrgm2 = ERFC_C2;
-    sfpi::vConstFloatPrgm3 = ERFC_T0;
 }
 
 }  // namespace ckernel::sfpu
