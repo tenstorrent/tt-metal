@@ -52,6 +52,7 @@ FIRST_GROUP = (1, 2)  # L1 owns the top-k set and L2 reuses it.
 LOOP_LAYERS = FIRST_GROUP
 CACHE_LAYERS = 5  # Two pairs plus a spare slot for every case.
 KV_FORMAT = "scaled_fp8"
+CAPTURE_MODEL = "glm_5_3"
 FILL_VARIANTS = 4  # Cycle through seeded chunks when filling bank A.
 # Only warm and long have synthetic timing targets. The 1M request ends at 1,044,480 tokens.
 PRIOR_SCENARIO = dict(
@@ -596,7 +597,6 @@ def _mesh_params():
                 l1_small_size=GLM54Adapter.l1_small_size,
                 trace_region_size=64 * 1024 * 1024,
             ),
-            "glm_5_3",
             id="8x4-torus-xy",
             marks=[
                 pytest.mark.requires_mesh_topology(mesh_shape=(8, 4), topology="mesh-8x4"),

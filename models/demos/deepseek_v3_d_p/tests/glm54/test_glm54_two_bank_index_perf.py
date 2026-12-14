@@ -80,7 +80,7 @@ class _IndexBuild:
         free([self.chunk_start, self.chunk_end, self.topk_set])
 
 
-def _report_index_build(device_params, variant, mesh_device, name, step):
+def _report_index_build(device_params, mesh_device, name, step):
     """Report host times and check traced output against eager output."""
     untraced, traced, pcc = measure_host(mesh_device, step)
     case, results = INDEX_CASE[name], {}
@@ -101,7 +101,7 @@ def _report_index_build(device_params, variant, mesh_device, name, step):
                 "chunk_tokens": CHUNK_TOKENS,
                 "cache_tokens": _INDEX_RING_BASE - CHUNK_TOKENS,
                 "fabric": device_params["fabric_config"].name,
-                "fabric_payload_bytes": model_fabric_payload(variant.name),
+                "fabric_payload_bytes": model_fabric_payload("glm_5_4"),
                 "samples_ms": samples,
                 "measured_ms": measured_ms,
                 "target_ms": target,
@@ -118,14 +118,14 @@ def _report_index_build(device_params, variant, mesh_device, name, step):
 @skip_with_watcher("Watcher perturbs kernel timing")
 @pytest.mark.skipif(not is_blackhole(), reason="Blackhole mesh")
 @pytest.mark.timeout(900)
-@pytest.mark.parametrize("mesh_device, device_params, variant", _mesh_params(), indirect=True)
-def test_glm54_two_bank_joint_list_perf(request, mesh_device, device_params, variant, config_only):
+@pytest.mark.parametrize("mesh_device, device_params", _mesh_params(), indirect=True)
+def test_glm54_two_bank_joint_list_perf(request, mesh_device, device_params):
     """Time the joint list build once per top-k group, with the window already prepared."""
     require_high_power("GLM-5.4 two-bank joint_list perf")
     clock = hold_full_cpu_clock()
     request.addfinalizer(clock.restore)
     case = _IndexBuild(mesh_device)
-    _report_index_build(device_params, variant, mesh_device, "joint_list", case.joint_list)
+    _report_index_build(device_params, mesh_device, "joint_list", case.joint_list)
     case.free()
 
 
@@ -133,8 +133,8 @@ def test_glm54_two_bank_joint_list_perf(request, mesh_device, device_params, var
 @skip_with_watcher("Watcher perturbs kernel timing")
 @pytest.mark.skipif(not is_blackhole(), reason="Blackhole mesh")
 @pytest.mark.timeout(900)
-@pytest.mark.parametrize("mesh_device, device_params, variant", _mesh_params(), indirect=True)
-def test_glm54_two_bank_start_chunk_perf(request, mesh_device, device_params, variant, config_only):
+@pytest.mark.parametrize("mesh_device, device_params", _mesh_params(), indirect=True)
+def test_glm54_two_bank_start_chunk_perf(request, mesh_device, device_params):
     """Time the window setup that runs once per chunk.
 
     Since start_chunk returns nothing, the timing includes a [query rows, 256]
@@ -149,5 +149,5 @@ def test_glm54_two_bank_start_chunk_perf(request, mesh_device, device_params, va
         case.start_chunk()
         return ttnn.clone(case.index._perm)
 
-    _report_index_build(device_params, variant, mesh_device, "start_chunk", step)
+    _report_index_build(device_params, mesh_device, "start_chunk", step)
     case.free()

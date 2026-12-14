@@ -3,9 +3,8 @@
 
 """Time one GLM-5.4 pass-2 attention layer on a 5,120-token chunk (8x4 Galaxy, scaled FP8).
 
-Compare each role with its GLM-5.3 counterpart at the same cache depth. Each full layer
-builds a joint list. Only the first starts the chunk. Shared layers reuse the list
-and the rows sent ahead by the full layer.
+Each full layer builds a joint list. Only the first starts the chunk.
+Shared layers reuse the list and the rows sent ahead by the full layer.
 
 Host timing uses the fastest of 10 calls after 10 warm-ups and one traced replay.
 Traced and eager outputs must agree at PCC >= 0.9999 per device. Timing targets cover
@@ -13,7 +12,6 @@ warm and long synthetic cases and GLM-5.3 captures at 64k and 512k. Ring writes 
 profiled separately on device for information only.
 """
 
-import gc
 import statistics
 
 import numpy as np
@@ -24,6 +22,7 @@ from models.common.utility_functions import is_blackhole, skip_with_llk_assert, 
 from models.demos.common.prefill.runners.runner_utils import SP_AXIS
 from models.demos.deepseek_v3_d_p.tests.fabric_profiles import model_fabric_payload
 from models.demos.deepseek_v3_d_p.tests.glm54.two_bank_sparse_sdpa_perf_case import (
+    CAPTURE_MODEL,
     GATED_SCENARIOS,
     KV_FORMAT,
     PRIOR_KV,
@@ -43,12 +42,10 @@ from models.demos.deepseek_v3_d_p.tests.sparse_mla.perf_cases import (
     REAL_DATA_CASES,
     REAL_DATA_LAYERS,
     SCENARIO_CACHE_TOKENS,
-    build_sparse_perf_case,
     real_data_for,
 )
 from models.demos.deepseek_v3_d_p.tests.sparse_mla.test_sparse_mla_perf import CI_RUN, MODES, REAL_GATED
 from models.demos.deepseek_v3_d_p.tt.mla.two_bank import ring_rows
-from models.demos.deepseek_v3_d_p.tt.tt_ccl import per_axis_topology
 from models.demos.deepseek_v3_d_p.utils.prefill_summary_utils import emit_perf_metrics
 from models.demos.deepseek_v3_d_p.utils.smbus_telemetry import require_high_power
 from tt_py_test_utils_common.perf.cpu_clock import hold_full_cpu_clock
@@ -103,46 +100,13 @@ def _ring_write_us(mesh_device, stage: TwoBankSparseSdpaPerfCase, iters: int = 5
     return statistics.median(first) / 1e3, statistics.median(second) / 1e3
 
 
-def _glm53_layers(mesh_device, device_params, variant, config_only, prior, request, real_data=None):
-    """Time the GLM-5.3 full and shared MLA baselines at the same cache depth."""
-    result = {}
-    for name, shared in (("glm_5_3", False), ("glm_5_3-no_indexer", True)):
-        case = build_sparse_perf_case(
-            mesh_device,
-            variant,
-            config_only,
-            cache=prior,
-            chunk=CHUNK_TOKENS,
-            topology=per_axis_topology(device_params["fabric_config"]),
-            shared_layer=shared,
-            sp_axis=SP_AXIS,
-            fill_synthetic_prefix=real_data is None and prior > 0,  # no history to select from at prior 0
-            real_data=real_data,
-        )
-        step = lambda: case.forward(prior)  # noqa: E731
-        untraced, traced, _ = measure_host(
-            mesh_device,
-            step,
-            attach=case.mla.set_trace_controller,
-            detach=lambda: case.mla.set_trace_controller(None),
-        )
-        result[name] = {"untraced": min(untraced), "traced": min(traced)}
-        free([case.x, case.indexer_indices])
-        ttnn.deallocate(case.kvpe_cache.storage)
-        if case.index_kv_cache is not None:
-            ttnn.deallocate(case.index_kv_cache)
-        del case, step
-        gc.collect()
-    return result
-
-
 @skip_with_llk_assert("LLK assertions perturb kernel timing")
 @skip_with_watcher("Watcher perturbs kernel timing")
 @pytest.mark.skipif(not is_blackhole(), reason="DSA ops (sparse SDPA, KV dispatch) are Blackhole-only")
 @pytest.mark.timeout(3600)
-@pytest.mark.parametrize("mesh_device, device_params, variant", _mesh_params(), indirect=True)
+@pytest.mark.parametrize("mesh_device, device_params", _mesh_params(), indirect=True)
 @pytest.mark.parametrize("prior", PRIOR_KV, ids=[f"prior{p}" for p in PRIOR_KV])
-def test_glm54_two_bank_mla_perf(request, mesh_device, device_params, variant, config_only, prior):
+def test_glm54_two_bank_mla_perf(request, mesh_device, device_params, prior):
     require_high_power(f"GLM-5.4 two-bank perf at prior KV {prior}")
     require_realtime_profiler("the ring-write device times")
     clock = hold_full_cpu_clock()
@@ -151,11 +115,8 @@ def test_glm54_two_bank_mla_perf(request, mesh_device, device_params, variant, c
 
     stage = build_two_bank_sparse_sdpa_perf_case(mesh_device, prior)
     _measure_and_report(
-        request,
         mesh_device,
         device_params,
-        variant,
-        config_only,
         stage,
         prior=prior,
         scenario=PRIOR_SCENARIO[prior],
@@ -164,21 +125,17 @@ def test_glm54_two_bank_mla_perf(request, mesh_device, device_params, variant, c
 
 
 def _measure_and_report(
-    request,
     mesh_device,
     device_params,
-    variant,
-    config_only,
     stage,
     *,
     prior,
     scenario,
     weights,
-    real_data=None,
     roles=ROLES,
     free_stage=True,
 ):
-    """Measure each role and report its ratio to GLM-5.3 and the ring write times.
+    """Measure each attention role and report ring write times.
 
     With ``free_stage=False``, the caller retains the stage for decoder timing and frees it afterward.
     """
@@ -201,8 +158,6 @@ def _measure_and_report(
     if free_stage:
         stage.free()
 
-    p1 = _glm53_layers(mesh_device, device_params, variant, config_only, prior, request, real_data)
-    pair = {"first_full": "glm_5_3", "full": "glm_5_3", "shared": "glm_5_3-no_indexer"}
     failures = []
     for role in roles:
         case = CASE[role]
@@ -213,11 +168,6 @@ def _measure_and_report(
             measured_ms, target = min(samples), PERF_TARGETS_MS.get((case, BOX.name, scenario, mode))
             margin = MARGIN_OVERRIDES.get((case, BOX.name, scenario, mode), MARGIN[mode])
             results[mode] = (samples, measured_ms, target, margin)
-            p1_ms = p1[pair[role]][mode]
-            print(
-                f"{label} {mode}: {measured_ms:.3f} ms; {pair[role]} pass 1 {p1_ms:.3f} ms; "
-                f"two-bank/pass 1 {measured_ms / p1_ms:.2f}"
-            )
             emit_perf_metrics(
                 f"{case.replace('-', '_')}_{BOX.name.lower()}_{scenario}_{mode}",
                 f"{label} ({mode})",
@@ -231,7 +181,7 @@ def _measure_and_report(
                     "chunk_tokens": CHUNK_TOKENS,
                     "cache_tokens": prior,
                     "fabric": device_params["fabric_config"].name,
-                    "fabric_payload_bytes": model_fabric_payload(variant.name),
+                    "fabric_payload_bytes": model_fabric_payload("glm_5_4"),
                     "kv_cache_format": KV_FORMAT,
                     "weights": weights[role],
                     "topk_profile": profile,
@@ -243,9 +193,6 @@ def _measure_and_report(
                     "within_band": target is not None and band_failure(mode, measured_ms, target, margin) is None,
                     "gated": gated,
                     "trace_pcc": pcc[role],
-                    "pass1_layer": pair[role],
-                    "pass1_ms": p1_ms,
-                    "two_bank_over_pass1": measured_ms / p1_ms,
                 },
             )
         try:
@@ -260,13 +207,13 @@ def _measure_and_report(
 @skip_with_llk_assert("LLK assertions perturb kernel timing")
 @skip_with_watcher("Watcher perturbs kernel timing")
 @pytest.mark.skipif(not is_blackhole(), reason="DSA ops (sparse SDPA, KV dispatch) are Blackhole-only")
-@pytest.mark.timeout(3600)  # At 512k each model needs 100 prefix forwards.
-@pytest.mark.parametrize("mesh_device, device_params, variant", _mesh_params(), indirect=True)
+@pytest.mark.timeout(3600)  # At 512k the prefix takes 100 forwards.
+@pytest.mark.parametrize("mesh_device, device_params", _mesh_params(), indirect=True)
 @pytest.mark.parametrize("data", list(REAL_DATA_CASES))
 @pytest.mark.parametrize("layer", list(REAL_DATA_LAYERS))
-def test_glm54_two_bank_mla_real_data_perf(request, mesh_device, device_params, variant, config_only, layer, data):
-    """Time the first full and shared roles using the same GLM-5.3 capture as the baseline."""
-    real_data = real_data_for(variant.name, layer)
+def test_glm54_two_bank_mla_real_data_perf(request, mesh_device, device_params, layer, data):
+    """Time the first full and shared roles on captured inputs."""
+    real_data = real_data_for(CAPTURE_MODEL, layer)
     if reason := real_data.missing():
         pytest.fail(reason) if CI_RUN else pytest.skip(reason)
     require_high_power(f"GLM-5.4 two-bank real-data perf, {layer} {data}")
@@ -278,16 +225,12 @@ def test_glm54_two_bank_mla_real_data_perf(request, mesh_device, device_params, 
     prior = REAL_DATA_CASES[data]
     stage = build_two_bank_sparse_sdpa_perf_case(mesh_device, prior, real_data=real_data)
     _measure_and_report(
-        request,
         mesh_device,
         device_params,
-        variant,
-        config_only,
         stage,
         prior=prior,
         scenario=f"real_{layer}_{data}",
         weights={"first_full": "pretrained", "shared": "random, reusing a pretrained full layer's top-k"},
-        real_data=real_data,
     )
 
 
@@ -295,12 +238,12 @@ def test_glm54_two_bank_mla_real_data_perf(request, mesh_device, device_params, 
 @skip_with_watcher("Watcher perturbs kernel timing")
 @pytest.mark.skipif(not is_blackhole(), reason="DSA ops (sparse SDPA, KV dispatch) are Blackhole-only")
 @pytest.mark.timeout(3600)
-@pytest.mark.parametrize("mesh_device, device_params, variant", _mesh_params(), indirect=True)
+@pytest.mark.parametrize("mesh_device, device_params", _mesh_params(), indirect=True)
 @pytest.mark.parametrize("data", list(REAL_DATA_CASES))
 @pytest.mark.parametrize("layer", list(REAL_DATA_LAYERS))
-def test_glm54_two_bank_mla_full_perf(request, mesh_device, device_params, variant, config_only, layer, data):
+def test_glm54_two_bank_mla_full_perf(request, mesh_device, device_params, layer, data):
     """Run the L58 group during setup, then time a full layer that builds its own list without starting the chunk."""
-    real_data = real_data_for(variant.name, layer)
+    real_data = real_data_for(CAPTURE_MODEL, layer)
     if reason := real_data.missing():
         pytest.fail(reason) if CI_RUN else pytest.skip(reason)
     require_high_power(f"GLM-5.4 two-bank full layer perf, {layer} {data}")
@@ -313,21 +256,17 @@ def test_glm54_two_bank_mla_full_perf(request, mesh_device, device_params, varia
     stage = build_two_bank_sparse_sdpa_perf_case(
         mesh_device,
         prior,
-        real_data=real_data_for(variant.name, "L58-median"),
+        real_data=real_data_for(CAPTURE_MODEL, "L58-median"),
         second_real_data=real_data,
         layer_ids=(1, 2, real_data.layer, real_data.layer + 1),
     )
     _measure_and_report(
-        request,
         mesh_device,
         device_params,
-        variant,
-        config_only,
         stage,
         prior=prior,
         scenario=f"real_{layer}_{data}",
         weights={"full": "pretrained"},
-        real_data=real_data,
         roles=("full",),
     )
 
@@ -336,13 +275,12 @@ def test_glm54_two_bank_mla_full_perf(request, mesh_device, device_params, varia
 @skip_with_watcher("Watcher perturbs kernel timing")
 @pytest.mark.skipif(not is_blackhole(), reason="DSA ops (sparse SDPA, KV dispatch) are Blackhole-only")
 @pytest.mark.timeout(3600)
-@pytest.mark.parametrize("mesh_device, device_params, variant", _mesh_params(), indirect=True)
+@pytest.mark.parametrize("mesh_device, device_params", _mesh_params(), indirect=True)
 @pytest.mark.parametrize("layer", [14, 62], ids=["L14", "L62"])
-def test_glm54_two_bank_mla_real_topk_1m_perf(request, mesh_device, device_params, variant, config_only, layer):
+def test_glm54_two_bank_mla_real_topk_1m_perf(request, mesh_device, device_params, layer):
     """Use GLM-5.3 top-k from the final 1M chunk (L14 median or L62 max).
 
     The prompt capture ends at 517k, so inputs, weights and cache contents are synthetic.
-    The GLM-5.3 baseline computes its own top-k on a synthetic prefix.
     """
     require_high_power(f"GLM-5.4 two-bank 1M real top-k perf, L{layer}")
     require_realtime_profiler("the ring-write device times")
@@ -352,11 +290,8 @@ def test_glm54_two_bank_mla_real_topk_1m_perf(request, mesh_device, device_param
 
     stage = build_two_bank_sparse_sdpa_perf_case(mesh_device, GLM_1M_START, staged_topk_layer=layer)
     _measure_and_report(
-        request,
         mesh_device,
         device_params,
-        variant,
-        config_only,
         stage,
         prior=GLM_1M_START,
         scenario=f"real_topk_L{layer}_1M",
