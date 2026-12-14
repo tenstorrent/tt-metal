@@ -11,6 +11,7 @@
 # Each timed row carries what tt-project/harness/bin/fasth3_ab.py reads (wall_s, sections_s, step_end_s, log) and the
 # clip set against earlier clips from the same noise (T1809_CMP: name=folder ...): hash, pixel difference, sound.
 # Env: T1809_ROOT, T1809_IN, T1809_ARM, T1809_CELL, T1809_MODE, T1809_OVR, T1809_FLASH, T1809_DEADLINE, T1809_CMP.
+import glob
 import hashlib
 import json
 import os
@@ -122,9 +123,20 @@ def _append(name, row):
         f.write(json.dumps(row) + "\n")
 
 
+def _aiclk():
+    """The chips' clock in MHz from the driver's sysfs files, now: [lowest, highest, chips read]."""
+    v = []
+    for f in glob.glob("/sys/class/tenstorrent/*/tt_aiclk"):
+        try:
+            v.append(int(open(f).read().split()[0]))
+        except (OSError, ValueError, IndexError):
+            pass
+    return [min(v), max(v), len(v)] if v else None
+
+
 def _host():
     mem = dict(line.split(":") for line in open("/proc/meminfo"))
-    return {"pid": os.getpid(), "load1": round(os.getloadavg()[0], 1),
+    return {"pid": os.getpid(), "load1": round(os.getloadavg()[0], 1), "aiclk": _aiclk(),
             "mem_avail_gb": round(int(mem["MemAvailable"].split()[0]) / 2**20, 1)}
 
 

@@ -85,7 +85,7 @@ for ARM in "$@"; do
   grep -n -m 3 -E "Error|FAILED|Traceback|refus" $RUNLOG | cut -c1-300
   grep -E "T1809 (ROW|loaded|stops|FAILED)|packed sequence" $RUNLOG | cut -c1-700 | head -n 24
   tail -n 20 $RUNLOG | cut -c1-300
-  echo "job1842 $ARM rc $rc after $(($(date +%s) - START)) s load $(cut -d' ' -f1 /proc/loadavg)"
+  echo "job1842 $ARM rc $rc after $(($(date +%s) - START)) s load $(cut -d' ' -f1 /proc/loadavg) clock $(cat /sys/class/tenstorrent/*/tt_aiclk 2> /dev/null | sort -n | sed -n '1p;$p' | tr '\n' ' ')"
   { [ -e $O/done ] || [ -e $O/failed ]; } && continue
   { [ $rc = 0 ] || [ -e $O/stopped ]; } && exit 7
   exit 6
