@@ -20,6 +20,10 @@
 #error "WELFORD_SFPU_INSTR_PER_ROW must match the architecture-specific online Welford replay body"
 #endif
 
+#if defined(WELFORD_SFPU_IN_PLACE_MEAN_ROW) && WELFORD_SFPU_INSTR_PER_ROW != 4
+#error "WELFORD_SFPU_IN_PLACE_MEAN_ROW is a four-instruction row, so WELFORD_SFPU_INSTR_PER_ROW must be 4"
+#endif
+
 #include <array>
 #include <cstdint>
 
@@ -27,6 +31,88 @@
 #include "ckernel.h"
 #include "ckernel_defs.h"
 #include "sfpi.h"
+
+#ifdef WELFORD_SFPU_EXACT_RECIP
+sfpi_inline void _welford_sfpu_load_u32_(const std::uint32_t lreg, const std::uint32_t value)
+{
+    if (value < 0x10000)
+    {
+        TT_SFPLOADI(lreg, sfpi::SFPLOADI_MOD0_USHORT, value);
+    }
+    else
+    {
+        TT_SFPLOADI(lreg, sfpi::SFPLOADI_MOD0_UPPER, value >> 16);
+        TT_SFPLOADI(lreg, sfpi::SFPLOADI_MOD0_LOWER, value & 0xFFFF);
+    }
+}
+
+// LREG7 = 1.0f / static_cast<float>(count) bit for bit, for every count >= 1. Overwrites LREG0, LREG6.
+sfpi_inline void _welford_sfpu_recip_(const std::uint32_t count)
+{
+    constexpr std::uint32_t shift_right_31 = (-31) & 0xFFF;
+    if (count < 0x80000000u)
+    {
+        _welford_sfpu_load_u32_(ckernel::p_sfpu::LREG0, count);
+        TTI_SFPCAST(ckernel::p_sfpu::LREG0, ckernel::p_sfpu::LREG0, sfpi::SFPCAST_MOD1_SM32_TO_FP32_RNE);
+    }
+    else
+    {
+        // SFPCAST reads sign-magnitude, so a count of 2^31 or more is rounded to float on the RISC.
+        const std::uint32_t low      = count & 0xFF;
+        const std::uint32_t mantissa = (count >> 8) + ((low > 0x80) || ((low == 0x80) && ((count >> 8) & 1)));
+        _welford_sfpu_load_u32_(ckernel::p_sfpu::LREG0, ((158u - 1) << 23) + mantissa);
+    }
+    TTI_SFPARECIP(0, ckernel::p_sfpu::LREG0, ckernel::p_sfpu::LREG6, sfpi::SFPARECIP_MOD1_RECIP);
+    TTI_SFPMAD(ckernel::p_sfpu::LREG0, ckernel::p_sfpu::LREG6, ckernel::p_sfpu::LCONST_1, ckernel::p_sfpu::LREG7, 1);
+    TTI_SFPMAD(ckernel::p_sfpu::LREG7, ckernel::p_sfpu::LREG6, ckernel::p_sfpu::LREG6, ckernel::p_sfpu::LREG6, 0);
+    TTI_SFPMAD(ckernel::p_sfpu::LREG0, ckernel::p_sfpu::LREG6, ckernel::p_sfpu::LCONST_1, ckernel::p_sfpu::LREG7, 1);
+    TTI_SFPMAD(ckernel::p_sfpu::LREG7, ckernel::p_sfpu::LREG6, ckernel::p_sfpu::LREG6, ckernel::p_sfpu::LREG6, 0);
+    TTI_SFPMAD(ckernel::p_sfpu::LREG0, ckernel::p_sfpu::LREG6, ckernel::p_sfpu::LCONST_1, ckernel::p_sfpu::LREG7, 1);
+    // Below 2^22, bit 22 of count * (2M + 1) mod 2^23, M the significand of y - sign(e), gives the side of the midpoint.
+    if (count < (1u << 22))
+    {
+        _welford_sfpu_load_u32_(ckernel::p_sfpu::LREG0, count);
+        TTI_SFPSHFT(shift_right_31, 0, ckernel::p_sfpu::LREG7, 1);
+        TTI_SFPIADD(0, ckernel::p_sfpu::LREG6, ckernel::p_sfpu::LREG7, sfpi::SFPIADD_MOD1_ARG_2SCOMP_LREG_DST | sfpi::SFPIADD_MOD1_CC_NONE);
+        TTI_SFPSHFT(1, ckernel::p_sfpu::LREG7, ckernel::p_sfpu::LREG6, 1 | 4);
+        TTI_SFPIADD(1, ckernel::p_sfpu::LREG6, ckernel::p_sfpu::LREG6, sfpi::SFPIADD_MOD1_ARG_IMM | sfpi::SFPIADD_MOD1_CC_NONE);
+        TTI_SFPMUL24(ckernel::p_sfpu::LREG0, ckernel::p_sfpu::LREG6, ckernel::p_sfpu::LCONST_0, ckernel::p_sfpu::LREG0, sfpi::SFPMUL24_MOD1_LOWER);
+        TTI_SFPNOP;
+        TTI_SFPSHFT((-22) & 0xFFF, ckernel::p_sfpu::LREG0, ckernel::p_sfpu::LREG0, 1 | 4);
+        TTI_SFPIADD(0, ckernel::p_sfpu::LREG0, ckernel::p_sfpu::LREG7, sfpi::SFPIADD_MOD1_CC_NONE);
+    }
+    else
+    {
+        TTI_SFPEXMAN(0, ckernel::p_sfpu::LREG0, ckernel::p_sfpu::LREG0, sfpi::SFPEXMAN_MOD1_PAD8);
+        TTI_SFPSHFT(shift_right_31, 0, ckernel::p_sfpu::LREG7, 1);
+        TTI_SFPIADD(0, ckernel::p_sfpu::LREG6, ckernel::p_sfpu::LREG7, sfpi::SFPIADD_MOD1_ARG_2SCOMP_LREG_DST | sfpi::SFPIADD_MOD1_CC_NONE);
+        // Above 2^22 the midpoint test needs full significands: LREG6 = Mc * (2M + 1) mod 2^32 from partial products.
+        TTI_SFPMUL24(ckernel::p_sfpu::LREG0, ckernel::p_sfpu::LREG7, ckernel::p_sfpu::LCONST_0, ckernel::p_sfpu::LREG6, sfpi::SFPMUL24_MOD1_UPPER);
+        TTI_SFPNOP;
+        TTI_SFPIADD(0, ckernel::p_sfpu::LREG0, ckernel::p_sfpu::LREG6, sfpi::SFPIADD_MOD1_CC_NONE);
+        TTI_SFPIADD(0, ckernel::p_sfpu::LREG7, ckernel::p_sfpu::LREG6, sfpi::SFPIADD_MOD1_CC_NONE);
+        TTI_SFPSHFT(24, 0, ckernel::p_sfpu::LREG6, 1);
+        TTI_SFPIADD(0, ckernel::p_sfpu::LREG0, ckernel::p_sfpu::LREG6, sfpi::SFPIADD_MOD1_CC_NONE);
+        TTI_SFPMUL24(ckernel::p_sfpu::LREG0, ckernel::p_sfpu::LREG7, ckernel::p_sfpu::LCONST_0, ckernel::p_sfpu::LREG0, sfpi::SFPMUL24_MOD1_LOWER);
+        TTI_SFPNOP;
+        TTI_SFPIADD(0, ckernel::p_sfpu::LREG0, ckernel::p_sfpu::LREG6, sfpi::SFPIADD_MOD1_CC_NONE);
+        TTI_SFPIADD(0, ckernel::p_sfpu::LREG0, ckernel::p_sfpu::LREG6, sfpi::SFPIADD_MOD1_CC_NONE);
+        TTI_SFPSHFT(shift_right_31, 0, ckernel::p_sfpu::LREG6, 1);
+        TTI_SFPIADD(0, ckernel::p_sfpu::LREG6, ckernel::p_sfpu::LREG7, sfpi::SFPIADD_MOD1_CC_NONE);
+    }
+}
+#endif
+
+// Row 0's SFPU reciprocal overwrites LREG0, so it runs before the block load, whose transposes restore LREG7.
+template <std::size_t reciprocal_size>
+constexpr bool _welford_recip_before_load_()
+{
+#ifdef WELFORD_SFPU_EXACT_RECIP
+    return reciprocal_size == 0;
+#else
+    return false;
+#endif
+}
 
 /**
  * @brief Loads the reciprocal of (idx + 1) into LREG7, using a lookup table if available.
@@ -40,7 +126,7 @@
  * @param idx The (zero-based) index (in the reciprocal lookup table) of the value to load.
  * @param reciprocal_lut Lookup table containing precomputed reciprocals packed as uint32_t.
  *
- * @note The reciprocal is written to ckernel::p_sfpu::LREG7.
+ * @note The reciprocal is written to ckernel::p_sfpu::LREG7; without a table it also overwrites LREG0 and LREG6.
  */
 template <std::size_t reciprocal_size>
 sfpi_inline void _load_recip_of_idx_(const std::uint32_t idx, const std::array<std::uint32_t, reciprocal_size>& reciprocal_lut)
@@ -53,11 +139,15 @@ sfpi_inline void _load_recip_of_idx_(const std::uint32_t idx, const std::array<s
         return;
     }
 
+#ifdef WELFORD_SFPU_EXACT_RECIP
+    _welford_sfpu_recip_(idx + 1 /*count*/);
+#else
     // Fallback to float division
     const float reciprocal = 1.0f / static_cast<float>(idx + 1);
     const FloatBits reciprocal_bits(reciprocal);
     TT_SFPLOADI(ckernel::p_sfpu::LREG7, sfpi::SFPLOADI_MOD0_UPPER, reciprocal_bits.high16);
     TT_SFPLOADI(ckernel::p_sfpu::LREG7, sfpi::SFPLOADI_MOD0_LOWER, reciprocal_bits.low16);
+#endif
 }
 
 /*
@@ -99,7 +189,7 @@ sfpi_inline void _welfords_load_block_()
  * - input_lreg: Input value (new sample x_{N+1}) (Either LREG0, LREG1, LREG2, or LREG3)
  * - LREG4: Mean of previous samples (mean_{N})
  * - LREG5: Running sum of squared differences from the current mean (M2_{N})
- * - LREG6: Placeholder for the new mean (mean_{N+1})
+ * - LREG6: Placeholder for the new mean (mean_{N+1}), or x_{N+1} - mean_{N} in the in-place row
  * - LREG7: Reciprocal of sample count (1/(N+1))
  *
  * The computation proceeds as:
@@ -114,6 +204,12 @@ sfpi_inline void _welfords_load_block_()
 template <std::uint32_t input_lreg>
 sfpi_inline void _compute_welfords_row_()
 {
+#ifdef WELFORD_SFPU_IN_PLACE_MEAN_ROW
+    TTI_SFPMAD(ckernel::p_sfpu::LREG11 /*-1*/, ckernel::p_sfpu::LREG4, input_lreg, ckernel::p_sfpu::LREG6, 0);
+    TTI_SFPMAD(ckernel::p_sfpu::LREG6, ckernel::p_sfpu::LREG7, ckernel::p_sfpu::LREG4, ckernel::p_sfpu::LREG4, 0);
+    TTI_SFPMAD(ckernel::p_sfpu::LREG11 /*-1*/, ckernel::p_sfpu::LREG4, input_lreg, input_lreg, 0);
+    TTI_SFPMAD(ckernel::p_sfpu::LREG6, input_lreg, ckernel::p_sfpu::LREG5, ckernel::p_sfpu::LREG5, 0);
+#else
     // mean calculation
     // ----------------
     // mean_{N_+1} = mean_{N} + ((1/N+1) * (x_{N+1} - mean_{N}))
@@ -152,6 +248,7 @@ sfpi_inline void _compute_welfords_row_()
 
     // Moves mean to LREG4 from LREG6 since it now is considered the past mean
     TTI_SFPMOV(0, ckernel::p_sfpu::LREG6, ckernel::p_sfpu::LREG4, 0);
+#endif
 }
 
 /**
@@ -219,9 +316,16 @@ sfpi_inline void _execute_welfords_row_replay_buffer_()
 template <std::size_t reciprocal_size, std::uint32_t I, std::uint32_t J>
 sfpi_inline void _calculate_welfords_block_(std::uint32_t start_idx, const std::array<std::uint32_t, reciprocal_size>& reciprocal_lut)
 {
-    _welfords_load_block_<I, J>();
-
-    _load_recip_of_idx_<reciprocal_size>(start_idx, reciprocal_lut);
+    if constexpr (_welford_recip_before_load_<reciprocal_size>())
+    {
+        _load_recip_of_idx_<reciprocal_size>(start_idx, reciprocal_lut);
+        _welfords_load_block_<I, J>();
+    }
+    else
+    {
+        _welfords_load_block_<I, J>();
+        _load_recip_of_idx_<reciprocal_size>(start_idx, reciprocal_lut);
+    }
     _execute_welfords_row_replay_buffer_<ckernel::p_sfpu::LREG0>();
 
     _load_recip_of_idx_<reciprocal_size>(start_idx + 1, reciprocal_lut);
@@ -273,11 +377,23 @@ sfpi_inline void _calculate_welfords_block_w_offset_(
     start_row = block_start_row - block_min_row_idx;
     end_row   = block_end_row - block_min_row_idx;
 
+    const auto has_row0 = [&] { return (start_row == 0) && (end_row > 0); };
+    if constexpr (_welford_recip_before_load_<reciprocal_size>())
+    {
+        if (has_row0())
+        {
+            _load_recip_of_idx_<reciprocal_size>(start_idx, reciprocal_lut);
+        }
+    }
+
     _welfords_load_block_<I, J>();
 
-    if ((start_row == 0) && (end_row > 0))
+    if (has_row0())
     {
-        _load_recip_of_idx_<reciprocal_size>(start_idx, reciprocal_lut);
+        if constexpr (!_welford_recip_before_load_<reciprocal_size>())
+        {
+            _load_recip_of_idx_<reciprocal_size>(start_idx, reciprocal_lut);
+        }
         _execute_welfords_row_replay_buffer_<ckernel::p_sfpu::LREG0>();
         ++start_idx;
     }
@@ -714,10 +830,10 @@ sfpi_inline void _two_pass_store_split_mean_var_to_dst_row_(std::uint32_t recipr
     TTI_SFPMUL(ckernel::p_sfpu::LREG5, ckernel::p_sfpu::LREG6, ckernel::p_sfpu::LCONST_0, ckernel::p_sfpu::LREG4, 0);
     WELFORD_SFPU_ONLINE_HAZARD_NOP();
 
-    constexpr std::uint32_t offset0                = 0;
-    constexpr std::uint32_t offset1                = 2;
-    constexpr std::uint32_t offset2                = 16;
-    constexpr std::uint32_t offset3                = 18;
+    constexpr std::uint32_t offset0 = 0;
+    constexpr std::uint32_t offset1 = 2;
+    constexpr std::uint32_t offset2 = 16;
+    constexpr std::uint32_t offset3 = 18;
 
     // Save variance while the two transpose groups form row 0 (anchor) and
     // row 16 (anchor - mean) of one split-mean tile.
@@ -1012,7 +1128,7 @@ sfpi_inline void _two_pass_horizontal_sum_mean_()
 #define TWO_PASS_REDUCE_ROTATE_MEAN()                                                                     \
     TTI_SFPSHFT2(0, ckernel::p_sfpu::LREG1, ckernel::p_sfpu::LREG1, sfpi::SFPSHFT2_MOD1_SUBVEC_SHFLROR1); \
     TTI_SFPNOP
-#define TWO_PASS_REDUCE_ADD_MEAN()    TTI_SFPADD(ckernel::p_sfpu::LREG0, ckernel::p_sfpu::LCONST_1, ckernel::p_sfpu::LREG1, ckernel::p_sfpu::LREG0, 0)
+#define TWO_PASS_REDUCE_ADD_MEAN() TTI_SFPADD(ckernel::p_sfpu::LREG0, ckernel::p_sfpu::LCONST_1, ckernel::p_sfpu::LREG1, ckernel::p_sfpu::LREG0, 0)
 
     TTI_SFPMOV(0, ckernel::p_sfpu::LREG0, ckernel::p_sfpu::LREG1, 0);
     TWO_PASS_REDUCE_ROTATE_MEAN();
@@ -1118,7 +1234,7 @@ sfpi_inline void _two_pass_store_combined_mean_var_to_dst_raw_group_(std::uint32
     TT_SFPLOADI(ckernel::p_sfpu::LREG6, sfpi::SFPLOADI_MOD0_UPPER, reciprocal_bits >> 16);
     TT_SFPLOADI(ckernel::p_sfpu::LREG6, sfpi::SFPLOADI_MOD0_LOWER, reciprocal_bits & 0xffff);
     TTI_SFPMUL(ckernel::p_sfpu::LREG5, ckernel::p_sfpu::LREG6, ckernel::p_sfpu::LCONST_0, ckernel::p_sfpu::LREG5, 0);
-    constexpr std::uint32_t scratch_tile_offset = 128;
+    constexpr std::uint32_t scratch_tile_offset   = 128;
     constexpr std::uint32_t scratch_anchor_offset = scratch_tile_offset + 4;
 
     TTI_SFPMOV(0, ckernel::p_sfpu::LREG4, ckernel::p_sfpu::LREG0, 0);
