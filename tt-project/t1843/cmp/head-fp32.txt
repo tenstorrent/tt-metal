@@ -1,0 +1,13 @@
+Flash forward 1 (text, seed 42, 4 s 1344x768): the authors' fp32 final heads on each side's saved norm_out
+head weights as stored: proj_out [96, 5376] torch.float32, audio_proj_out [32, 5376] torch.float32
+rel err % (PCC) against the authors' fp32 run; base folder blk-text-s42-fp32
+-- proj_out, video rows; check: fp32 head on the fp32 norm_out against the fp32 dump 0.0000 % (1.000000)
+side | norm_out in | as run | fp32 head on its norm_out | head's own error
+ours (device, as served) | 12.16 (0.99272) | 6.83 (0.99772) | 6.75 (0.99772) | 0.37 (1.00000)
+authors' bf16 | 4.78 (0.99888) | 1.98 (0.99981) | 1.98 (0.99981) | 0.00 (1.00000)
+ours, HiFi4 everywhere | 10.47 (0.99480) | 4.79 (0.99889) | 4.78 (0.99890) | 0.18 (1.00000)
+-- audio_proj_out, audio rows; check: fp32 head on the fp32 norm_out against the fp32 dump 0.0000 % (1.000000)
+side | norm_out in | as run | fp32 head on its norm_out | head's own error
+ours (device, as served) | 19.87 (0.98035) | 2.97 (0.99957) | 3.02 (0.99957) | 0.38 (1.00000)
+authors' bf16 | 6.36 (0.99798) | 1.02 (0.99995) | 1.02 (0.99995) | 0.00 (1.00000)
+ours, HiFi4 everywhere | 21.55 (0.97679) | 2.92 (0.99957) | 2.92 (0.99957) | 0.17 (1.00000)

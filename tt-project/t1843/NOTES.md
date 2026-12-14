@@ -620,3 +620,26 @@ After the table: step-value line (equal), then the control's forwards 3-6 (`cmp/
   `cmp/ref-bf16-vs-fp32-end.txt`, post `ROWS flash authors bf16 vs fp32:`, rsync `cmp/*.txt` to
   `/home/smarton/fasth3/data/flash-drift/t1843/cmp/`; (4) `ttp obligation progress o913` / `receipt`; result.json
   by about 03:18 PST.
+
+## State at 02:41 PST 12-14 (run 7302): weights readback and fp32 final heads done
+
+- **Weights of block 0's to_qkv as held on the device (job 129, 85 s, hours booked; `cmp/b0weights.txt`,
+  sha256 e963af03...)**: 21504 of 21504 output channels bit-equal to the checkpoint's to_q / to_k / to_v rows (the
+  checkpoint stores bf16, so there is no cast loss and the authors' fp32 run uses the same values); no bias on the
+  device and none in the checkpoint; 4 distinct copies (heads 0-13, 14-27, 28-41, 42-55), each held by 8 devices;
+  q and k with the rotary pairs interleaved, v in checkpoint order. norm_q, norm_k, norm1, norm2 weights bit-equal
+  too. No hook error. So the to_v row's own error (0.37 % against the authors' bf16 0.17 %) is the device matmul's
+  arithmetic, not its weights.
+- **fp32 final heads on saved norm_out dumps (ltx-rt-mac's request, note 099500074bcf7011; `head1843.py`,
+  `cmp/head-fp32.txt`, sha256 a7dfa210...)**, forward 1, against the authors' fp32, rel err %:
+  proj_out, video rows: ours norm_out in 12.16, as run 6.83, the authors' fp32 head on our norm_out 6.75, the head's
+  own error 0.37; authors' bf16: 4.78, 1.98, 1.98, 0.00 (their bf16 run computes the head in fp32); ours HiFi4:
+  10.47, 4.79, 4.78, 0.18. audio_proj_out, audio rows: ours 19.87, 2.97, 3.02, 0.38; bf16 6.36, 1.02, 1.02, 0.00;
+  HiFi4 21.55, 2.92, 2.92, 0.17.
+  Reading: the device's final heads add nothing (6.75 -> 6.83). The projection itself shrinks the norm_out error on
+  every side (12.16 -> 6.75 ours, 4.78 -> 1.98 theirs).
+  **Correction of the 01:3x PST reading above ("HiFi4's gain at the velocity is made at norm_out / proj_out"):**
+  the proj_out matmul is not where HiFi4 gains (an exact head on the HiFi2 norm_out still gives 6.75, on the HiFi4
+  norm_out 4.78); the gain is in what reaches norm_out. The norm_out op's own error (block 49 out -> norm_out) is not
+  split here.
+- Left: reply to ltx-rt-mac with both; at `cmp/OK-refend` the six-forward control rows; o913 receipt; result.json.
