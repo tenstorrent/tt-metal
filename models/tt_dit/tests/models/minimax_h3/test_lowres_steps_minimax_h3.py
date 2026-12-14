@@ -383,6 +383,8 @@ def _stand_in_reference_encoders(pipeline, encoded, width):
     pipeline._vae.encode_clips, pipeline._reference_rows = encode_clips, {}
     pipeline.audio_config |= {"latents_mean": [0.0] * 3, "latents_std": [1.0] * 3}
     pipeline._audio_ccl_transient = nullcontext
+    pipeline.vae_config.latents_mean, pipeline.vae_config.latents_std = [0.0] * CHANNELS, [1.0] * CHANNELS
+    pipeline.vae_ccl_manager = SimpleNamespace(transient_ping_pong_buffers=nullcontext)
     pipeline._prepare_audio_encoder = lambda: lambda waveform: [waveform[..., ::800].expand(-1, 3, -1)]
 
 
@@ -451,8 +453,6 @@ def _frame_request(
 
     pipeline._encode_keyframes, pipeline._denoise = encode, denoise
     _stand_in_reference_encoders(pipeline, encoded, size[0])
-    pipeline.vae_config.latents_mean, pipeline.vae_config.latents_std = [0.0] * CHANNELS, [1.0] * CHANNELS
-    pipeline.vae_ccl_manager = SimpleNamespace(transient_ping_pong_buffers=nullcontext)
     randn = torch.randn
     monkeypatch.setattr(torch, "randn", lambda *args, **kwargs: draws.append(args) or randn(*args, **kwargs))
     frame = Image.new("RGB", size, (90, 60, 30))
