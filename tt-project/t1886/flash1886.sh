@@ -28,7 +28,9 @@ case $SIDE in
   before) W=$T/tree-cfce12888e58 FULL=cfce12888e58c3c4ad3cd104fcbef91d12ac13e3 SUMS=$T/tree-cfce12888e58.changed.sha256 ;;
   after) W=$T/tree-759b1ee379de FULL=759b1ee379de275fd32666144c8dac89e23bd5d5 SUMS=$Q/tree-759b1ee379de.changed.sha256 ;;
   ab | ab0 | par | par0) W=$T/tree-759b1ee379de FULL=759b1ee379de275fd32666144c8dac89e23bd5d5 SUMS=$Q/tree-759b1ee379de.changed.sha256 ;; # both pad policies in one process: drive1886ab.py
-  *) echo "flash1886: no side $SIDE (before, after, ab, ab0, par, par0)"; exit 2 ;;
+  # task 1892, the landed commit: the shard-edge lengths of the voice encoder (drive1886par.py with its own lengths)
+  edge0a | edge0b | edge | edges) W=$T/tree-0ef5cfaa8ead FULL=0ef5cfaa8ead29bf1e51078c78cf12f53c338ca8 SUMS=$Q/tree-0ef5cfaa8ead.changed.sha256 ;;
+  *) echo "flash1886: no side $SIDE (before, after, ab, ab0, par, par0, edge0a, edge0b, edge, edges)"; exit 2 ;;
 esac
 case $CELL in
   ref) IN=$S/in/voice DRV=$Q/bin/drive1842.py KEY=test_t1809 ;;
@@ -36,13 +38,31 @@ case $CELL in
   *) echo "flash1886: no cell $CELL (ref, fl)"; exit 2 ;;
 esac
 SHARD= # ab0: the voice encoder not split across chips (MINIMAX_H3_AUDIO_T_SHARD=0), else the preset's own
-case $SIDE in ab0 | par0) SHARD=MINIMAX_H3_AUDIO_T_SHARD=0 ;; esac
+case $SIDE in
+  ab0 | par0 | edge0a | edge0b) SHARD=MINIMAX_H3_AUDIO_T_SHARD=0 ;;
+  edge | edges) SHARD=MINIMAX_H3_AUDIO_T_SHARD=1 ;; # task 1892: the split on by its key, whatever the preset says
+esac
 if [ $SIDE = ab ] || [ $SIDE = ab0 ]; then
   [ $CELL = ref ] || { echo "flash1886: side ab has cell ref only"; exit 2; }
   DRV=$Q/bin/drive1886ab.py KEY=test_t1886ab
 fi
 if [ $SIDE = par ] || [ $SIDE = par0 ]; then # the voice encoder alone against the authors' on CPU: drive1886par.py
   [ $CELL = ref ] || { echo "flash1886: side par has cell ref only"; exit 2; }
+  DRV=$Q/bin/drive1886par.py KEY=test_t1886par
+fi
+# Task 1892: hops 75, 76, 77 (one unaligned), 151, 152 | 153, 531, 532, 533, 603 around the 76-hop shard edges of
+# the split (608 hops / 8), each list with the longest length 483200 (604 hops). A new own-length shape costs about
+# 50 s of programs, so the split-off sides take 5 new shapes each; side edge has the split on (shapes 80, 152, 160,
+# 536); side edges tries the own length under 64 hops with the split on (56, 48, 40 hops and 1 hop), last.
+LENS= SMALLB=
+case $SIDE in
+  edge0a) LENS=T1886_LENGTHS=60000,60800,60801,61600,120800,121600,483200 ;;
+  edge0b) LENS=T1886_LENGTHS=122400,424800,425600,426400,482400,483200 ;;
+  edge) LENS=T1886_LENGTHS=60000,60800,60801,61600,120800,121600,122400,424800,425600,426400,482400,483200 ;;
+  edges) LENS=T1886_LENGTHS=483200,44800,38400,32000,800 SMALLB=T1886_SMALL_B=1 ;;
+esac
+if [ -n "$LENS" ]; then
+  [ $CELL = ref ] || { echo "flash1886: side $SIDE has cell ref only"; exit 2; }
   DRV=$Q/bin/drive1886par.py KEY=test_t1886par
 fi
 O=$Q/out/$SIDE/$CELL
@@ -104,7 +124,7 @@ run_env() { # run_env <mask assignment or empty> <command ...>: only in a subshe
     MINIMAX_H3_FLASH_PATH="$F" T1809_FLASH="$F" T1809_CELL=voice T1809_ROOT="$O" T1809_IN="$IN" T1809_MODE=ref \
     T1809_ARM="$CELL-$SIDE" T1809_OVR= T1809_DEADLINE=$((DL - 40)) T1809_SHA=${FULL:0:12} \
     T1809_JOB="${BROKER_JOB_TAG:-$CELL-$SIDE}" "T1809_CMP=$CMP" T1809_FORWARDS=6 T1870_BASE="$Q/bin/drive1842.py" \
-    T1886_SEEDS=42,43,44 "$@"
+    T1886_SEEDS=42,43,44 $LENS $SMALLB "$@"
 }
 rm -f "$O/stop" "$O/stopped" "$O/failed"
 RUNLOG=$O/run-$NOW.log

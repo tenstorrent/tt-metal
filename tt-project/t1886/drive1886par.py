@@ -10,6 +10,11 @@
 # last 16, each stereo row) and for logs, the normalized packed rows of the real encode_references from A and from R,
 # the program-cache entries before and after each encode, and the masks alive before and after the release.
 # The tensors go to par.pt, so the two jobs are set against each other on the host. No clip is rendered.
+# Task 1892 (the shard edges): T1886_LENGTHS=<samples,...> replaces the length list (each case's noise then comes from
+# a generator seeded by its length, and voice.wav is left out); par.pt is written after the A loop and after each B;
+# a B with under 60 s to T1809_DEADLINE is skipped with a row; T1886_SMALL_B=1 also tries B under 64 hops with the
+# split on (a refused shape is an error row), last, and then encodes the longest case once more in the fixed shape
+# (row A2: bit-equal to its A or not).
 import importlib.util
 import json
 import math
@@ -39,7 +44,10 @@ from models.tt_dit.pipelines.minimax_h3 import references  # noqa: E402
 
 HOP = references.MINIMAX_H3_AUDIO_HOP
 PAD = references.MINIMAX_H3_MAX_REFERENCE_AUDIO_LATENTS * HOP
-LENGTHS = [1, 799, 800, 801, 204000, PAD]
+_OWN = [int(n) for n in os.environ.get("T1886_LENGTHS", "").split(",") if n.strip()]
+LENGTHS = _OWN or [1, 799, 800, 801, 204000, PAD]
+SMALL_B = os.environ.get("T1886_SMALL_B") == "1"
+DEADLINE = int(os.environ.get("T1809_DEADLINE") or 0)
 STOP = []
 
 
@@ -104,12 +112,22 @@ def test_t1886par(mesh_device):
          "torch": torch.__version__, "programs": entries()})
     assert enc.pad_samples == PAD and pipeline._reference_audio_pad_to_max_duration is False
 
-    torch.manual_seed(1886)
-    cases = [(f"randn{n}", torch.randn(2, n) * 0.1) for n in LENGTHS]
-    wave, rate = d.decode_reference_audio(str(d.IN / "voice.wav"))
-    wave = wave.float()[..., :PAD]
-    cases.append(("voice.wav", wave if wave.shape[0] == 2 else wave[:1].repeat(2, 1)))
+    if _OWN:
+        assert all(0 < n <= PAD for n in LENGTHS) and len(set(LENGTHS)) == len(LENGTHS), LENGTHS
+        cases = [(f"randn{n}", torch.randn(2, n, generator=torch.Generator().manual_seed(1886 + n)) * 0.1)
+                 for n in LENGTHS]
+    else:
+        torch.manual_seed(1886)
+        cases = [(f"randn{n}", torch.randn(2, n) * 0.1) for n in LENGTHS]
+        wave, rate = d.decode_reference_audio(str(d.IN / "voice.wav"))
+        wave = wave.float()[..., :PAD]
+        cases.append(("voice.wav", wave if wave.shape[0] == 2 else wave[:1].repeat(2, 1)))
     kept = {}
+
+    def save():
+        torch.save(kept, root / "par.pt.tmp")
+        os.replace(root / "par.pt.tmp", root / "par.pt")
+
     for name, wave in cases:  # A: every length in the one fixed shape, before any other shape is compiled
         if STOP:
             break
@@ -143,11 +161,18 @@ def test_t1886par(mesh_device):
              "programs_before": c0, "programs_after": c1, "masks_before": m0, "masks_at_release": at_release[n_rel:],
              "masks_after": alive(), "mean_A_R": _both(a_mean, r_mean), "logs_A_R": _both(a_logs, r_logs),
              "packed_rows_A_R": {"shape": list(rows_a.shape), "dtype": str(rows_a.dtype), **_cmp(rows_a, rows_r)}})
-    for name, k in kept.items():  # B: the own length on the device (new shapes, new programs)
+    save()
+    small = lambda k: factor > 1 and k["x"].shape[-1] < 64 * HOP  # noqa: E731 (a few rows a chip)
+    order = [n for n in kept if not small(kept[n])]
+    if SMALL_B:  # last, the longest first: a shape the halo exchange refuses is an error row
+        order += sorted((n for n in kept if small(kept[n])), key=lambda n: -kept[n]["x"].shape[-1])
+    for name in order:  # B: the own length on the device (new shapes, new programs)
+        k = kept[name]
         if STOP:
             break
-        if factor > 1 and k["x"].shape[-1] < 64 * HOP:
-            continue  # a few rows a chip is no shape the split encoder is used at
+        if DEADLINE and time.time() > DEADLINE - 60:
+            put({"kind": "B", "case": name, "t_factor": factor, "skipped": "under 60 s to the deadline"})
+            continue
         try:
             enc.pad_samples = 0
             c0, t1 = entries(), time.time()
@@ -161,8 +186,18 @@ def test_t1886par(mesh_device):
         k["b_mean"], k["b_logs"] = b_mean.float().cpu(), b_logs.float().cpu()
         put({"kind": "B", "case": name, "t_factor": factor, "encode_s": round(b_s, 3), "programs_before": c0,
              "programs_after": c1, "masks_after": alive(), "mean_B_R": _both(k["b_mean"], k["r_mean"]),
+             "hops": k["x"].shape[-1] // HOP, "shape": list(k["b_mean"].shape),
              "mean_A_B": _both(k["a_mean"], k["b_mean"]), "logs_A_B": _both(k["a_logs"], k["b_logs"])})
-    torch.save(kept, root / "par.pt")
+        save()
+    if SMALL_B and not STOP:  # the fixed shape once more, after the small shapes and what they were refused
+        name = max(kept, key=lambda n: kept[n]["x"].shape[-1])
+        c0, t1 = entries(), time.time()
+        a2_mean, a2_logs = enc(kept[name]["x"])
+        put({"kind": "A2", "case": name, "t_factor": factor, "encode_s": round(time.time() - t1, 3),
+             "programs_before": c0, "programs_after": entries(),
+             "mean_A2_A": _both(a2_mean.float().cpu(), kept[name]["a_mean"]),
+             "logs_A2_A": _both(a2_logs.float().cpu(), kept[name]["a_logs"])})
+    save()
     if STOP:
         (root / "stopped").write_text("SIGTERM\n")
         return

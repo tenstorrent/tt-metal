@@ -29,7 +29,9 @@ def cmp(a, r):
 
 
 res, ok = [], True
-for side, F in (("par0", 1), ("par", 8)):
+# sides as arguments `<folder>:<F>` (task 1892: the shard-edge jobs); none: the two jobs of task 1886
+SIDES = [(a.split(":")[0], int(a.split(":")[1])) for a in sys.argv[2:]] or [("par0", 1), ("par", 8)]
+for side, F in SIDES:
     pts = torch.load(root / side / "par.pt")
     big = pts["randn483200"]
     # packed rows: an affine map per feature of the mean; find the layout and the map on the device rows
