@@ -1210,6 +1210,15 @@ bool MeshDeviceImpl::close_impl(MeshDevice* pimpl_wrapper) {
             device->set_smc_dispatch_telemetry_slow_dispatch_enabled(false);
         }
 
+        // Release cached pinned-memory entries (and this mesh's staging ring) while the command queues
+        // still exist: each entry's destructor waits on its write events through mesh_command_queue(),
+        // which TT_FATALs with "cq_id 0 is out of range" once the queues are cleared. Needs the cluster
+        // to map chip -> MMIO IDs, so it also runs before destroy_instance below, and only on the first
+        // close_impl call. Skip for mock devices -- they never create pinned DMA regions.
+        if (metal_env().get_cluster().get_target_device_type() != tt::TargetDevice::Mock) {
+            experimental::PinnedMemoryCache::instance().release_for_device(*pimpl_wrapper);
+        }
+
         mesh_command_queues_.clear();
     }
 
@@ -1263,14 +1272,6 @@ bool MeshDeviceImpl::close_impl(MeshDevice* pimpl_wrapper) {
         is_internal_state_initialized = false;
         if (distributed_context_) {
             distributed_context_.reset();
-        }
-
-        // Release cached pinned-memory entries while MetalContext is still alive
-        // (needs the cluster to map chip -> MMIO IDs). Must run before
-        // destroy_instance below, and only on the first close_impl call.
-        // Skip for mock devices — they never create pinned DMA regions.
-        if (metal_env().get_cluster().get_target_device_type() != tt::TargetDevice::Mock) {
-            experimental::PinnedMemoryCache::instance().release_for_device(*pimpl_wrapper);
         }
     }
 

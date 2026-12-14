@@ -62,7 +62,8 @@ struct StagedWrite {
  * or its device:
  *  - HostBuffer pins release entries associated with their host address before
  *    the last pin releases the underlying host memory.
- *  - MeshDevice::~MeshDevice() calls release_for_device(mmio_ids) to remove
+ *  - MeshDevice close (also run from ~MeshDevice) calls release_for_device before it tears down the
+ *    command queues (the entries sync on their write events through them), to remove
  *    all entries associated with the closing device.
  *
  * Callers must always handle a nullptr return from try_pin by falling back to

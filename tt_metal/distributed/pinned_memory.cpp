@@ -349,7 +349,11 @@ bool PinnedMemoryImpl::lock_may_block() const { return !barrier_events_.empty();
 void PinnedMemoryImpl::drain_barrier_events() {
     while (!barrier_events_.empty()) {
         auto& event = barrier_events_.front();
-        distributed::EventSynchronize(event);
+        // A mesh that was closed has no queue to sync on (mesh_command_queue() would TT_FATAL, and from the
+        // destructor that is std::terminate); its queues waited for all their work as they were torn down.
+        if (event.device()->impl().has_mesh_command_queue(event.impl().mesh_cq_id())) {
+            distributed::EventSynchronize(event);
+        }
         barrier_events_.pop_front();
     }
 }

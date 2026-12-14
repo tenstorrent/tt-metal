@@ -580,6 +580,10 @@ public:
     // enqueue_write_dram_core_counter) without a downcast.
     MeshCommandQueueBase& mesh_command_queue_base(std::optional<uint8_t> cq_id = std::nullopt) const;
 
+    // False once close() has torn down the command queues: their destructors waited for all queued work,
+    // so every event recorded on them has completed.
+    bool has_mesh_command_queue(uint32_t cq_id) const { return cq_id < mesh_command_queues_.size(); }
+
     // Currently expose users to the dispatch thread pool through the MeshDevice
     void enqueue_to_thread_pool(ttsl::move_only_function<void()>&& f);
     void wait_for_thread_pool();
