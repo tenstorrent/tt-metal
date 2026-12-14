@@ -306,8 +306,8 @@ def test_unary_chain(device, chain_name):
     assert_equal(golden, result)
 
 
-# UnaryWithParam stores its scalar as a float, so the scalars are integers float32 holds exactly.
 SCALAR_CHAINS = {
+    # The first four chains pass float scalars, so each is an integer that float32 holds exactly.
     "mul": ([U(T.MUL_UNARY_SFPU, 3.0)], lambda x: x * 3),
     "mul_int_min": ([U(T.MUL_UNARY_SFPU, float(INT32_MIN))], lambda x: x * INT32_MIN),
     "add_mul": ([U(T.ADD_UNARY_SFPU, -5.0), U(T.MUL_UNARY_SFPU, -7.0)], lambda x: (x - 5) * -7),
