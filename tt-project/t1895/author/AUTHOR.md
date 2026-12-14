@@ -262,3 +262,28 @@ layout ran at 4.9 h a forward against 2.2 h for one render alone on 24 cores. So
   would have failed on the partial weights); the `b` names are the running ones.
 - The boxes yyz2-d30u08 and yyz2-d35u02 carry the rig files of commit 74fea74d0fe7; yyz2-c31u02 the later ones
   (fetch lock, vae links). yyz2-c21u08 and yyz2-d26u08 were not restaged.
+
+## 9. Run 7467 (2026-12-14, times PST): reads of 11:00-11:15 PST and dates
+
+Lines are `forward 1: block N/50 ... at S s` of each render's run.log; a block line comes every 4 blocks.
+
+| render | box, threads | start | last read | rate now | end by this rate (decode not counted) |
+| --- | --- | --- | --- | --- | --- |
+| ex4 s45 | yyz2-c21u08, 24 (CPUs 8-31), load 35-40 | 08:47 | block 48 at 8551 s (11:10:18) | 200 s a block (blocks 44-48) | 23:45 PST 12-14 to 01:10 PST 12-15 |
+| ex4 s46 | none (was yyz2-d35u02, pid 304346, ended 10:41:12 by run 7447, by pid) | - | 12 of 50 blocks of forward 1, no forward saved | 116-155 s a block while it ran there | 9.7-13 h after its restart |
+| ex2 s45 | yyz2-d30u08, 14 (CPUs 4-17) | 10:10 | block 8 at 3378 s (11:08:04) | 433 s a block (blocks 4-8) | 04:00 to 22:30 PST 12-15 |
+| ex2 s46 | yyz2-d30u08, 14 (CPUs 18-31) | 10:10 | block 8 at 3375 s (11:08:03) | 433 s a block | 04:00 to 22:30 PST 12-15 |
+| ex5 s45 | yyz2-c31u02, 14 (ref-ex5-s45b) | 10:37 | block 8 at 2095 s (11:14:07) | 207 s a block (blocks 4-8) | 04:00 to 13:00 PST 12-15 |
+| ex5 s46 | yyz2-c31u02, 14 (ref-ex5-s46b) | 10:37 | block 8 at 2098 s (11:14:09) | 207 s a block | 04:00 to 13:00 PST 12-15 |
+
+- The first block line (block 4) carries the set-up before forward 1 (ex5: 1268 s, ex2: 1646 s), so the rate is
+  read between block lines only.
+- yyz2-d30u08: both renders were in state R at nice 19 at 11:07 PST with 7:17 h of CPU time in 56:40 of wall clock
+  (about 7.7 of 14 cores each): the box's quiet step pauses them for timed device jobs (task 1899's, then task
+  1908's), which is why they do 433 s a block against 207 s for the same 14 threads on yyz2-c31u02. Their early
+  date holds only if the pauses stop; the late one is the rate measured so far.
+- ex4 s46: restart on yyz2-d35u02 waits for the serving project's 'timed part done' note (through the coordinator);
+  the stop file `/mnt/raid/smarton/fasth3-t1895/stop` is still there (11:13 PST, load 6.3 of 64). Start line in
+  NOTES.md. yyz2-d26u08 at 11:13 PST: load 42 (renders of other tasks), not used.
+- First whole pair (ex4 s45 + s46): when the later of the two ends; with a restart of ex4 s46 by about 13:15 PST
+  that is about 23:00 PST 12-14 to 02:15 PST 12-15, plus the decode.

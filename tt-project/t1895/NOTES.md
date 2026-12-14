@@ -154,3 +154,30 @@ Next steps, in order:
    RULE-v2-author.json (tool hash + epsilons), send its hash, then `case` per cohort case and
    `ROWS a-fl acceptance author:`.
 6. Hand-off: waiting on the author renders, no_push, cells without author-refs.
+
+## State at 11:16 PST 12-14 (run 7467; this section wins over the ones above)
+
+Done since 11:02 PST:
+- Console equal-encode diagnostic made (job console1895, rc 0, 11:06:08 PST) and sent with the bindings as reply
+  9409896c944604aa to ltx-rt-mac (11:06:45 PST; text = line 3 of draft-rows-flicker.txt). ROWS-v2.md carries the table.
+- o937 progress recorded 11:08 PST. Orders 6005 and 6015 acknowledged: no device job of task 1895 runs or waits on
+  yyz2-d30u08 and none is sent; the two CPU renders there live.
+- AUTHOR.md section 9: render reads of 11:00-11:15 PST and the dates. `TIME a-fl author refs:` note with these dates
+  sent after forward 1 of ex4 s45 was saved (see progress.md of run 7467).
+
+Open, in order:
+1. ex4 s46 is not running. Restart only after the coordinator relays the serving project's 'timed part done' note
+   for yyz2-d35u02: `ttp occupancy yyz2-d35u02 --step test`, remove `/mnt/raid/smarton/fasth3-t1895/stop` there, then
+   `ttp detach --remote yyz2-d35u02 --dir /mnt/raid/smarton/fasth3-t1895/detach ref-ex4-s46b -- env CPUS=8-31
+   THREADS=24 bash /mnt/raid/smarton/fasth3-t1895/bin/chain1895a.sh ex4 46` (ledger entry #10537), a
+   `TIME a-fl author refs:` note with host and start time, then `ttp obligation receipt o937 "<six in parallel off
+   the project host, dates>"` (o937 is due 14:30 PST 12-14). No model-free probe for that note exists: the hand-off
+   waits with a time safety of 13:15 PST; at that wake, if the word has not come, ask the coordinator through the
+   hand-off which box takes ex4 s46 (yyz2-d35u02 with the stop file kept, or a box with a free core block).
+2. First finished R (earliest ex4 s45, about 23:45 PST 12-14 to 01:10 PST 12-15): `acc1895author.py calib` three
+   times on D-R bytes, `eps`, freeze RULE-v2-author.json (tool hash f4ee56fa... + epsilons), send its hash to
+   ltx-rt-mac as a reply to 5e68fab92ee744b1, only then `case` per cohort case and the
+   `ROWS a-fl acceptance author:` rows.
+3. No cohort device job on yyz2-d30u08 until task 1908's first answers are out (order 6005); none is owed: the six
+   pairs are rendered and read.
+4. `ttp obligation progress o937` at least every 2 h (last 11:08 PST and after the TIME note).
