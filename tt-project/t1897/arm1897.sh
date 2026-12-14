@@ -40,7 +40,7 @@ PYT="$T/venv/bin/python -u -m pytest -c $W/pytest.ini --rootdir=$W -p conftest -
 # The candidate's own device test of a named sink (synthetic Q and K, no files): a second step when time is left.
 INT=($T/venv/bin/python -u -m pytest -c $W/pytest.ini --rootdir=$W -sv -p no:cacheprovider
   $W/models/tt_dit/tests/models/minimax_h3/test_sol_prepass_minimax_h3.py
-  -k "test_sol_prepass_named_sink_in_place and 4x8sp1")
+  -k "(test_sol_prepass_named_sink_in_place or (test_sol_prepass_new_length_in_place and named_sink)) and 4x8sp1")
 NOW=$(date +%s); DL=${BROKER_JOB_DEADLINE:-$((NOW + 540))}
 cd "$Q/cwd" || exit 75
 run_env() {
