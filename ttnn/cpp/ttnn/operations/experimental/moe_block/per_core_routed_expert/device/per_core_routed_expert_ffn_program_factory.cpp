@@ -5,6 +5,7 @@
 #include "per_core_routed_expert_ffn_program_factory.hpp"
 
 #include <algorithm>
+#include <cstdlib>
 #include <optional>
 #include <cstdint>
 #include <string>
@@ -57,7 +58,16 @@ uint32_t queue_bytes(uint32_t num_cores) { return tt::round_up(2 * num_cores * Q
 // The reader reads a unit's row ids from a 64-byte aligned start.
 uint32_t row_ids_bytes(uint32_t unit_tiles) { return tt::round_up(unit_tiles * TILE * 4 + 128, 64); }
 
+// MOE_EXPERT_OPTS bits (experimental_options)
+constexpr uint32_t OPT_PROF = 1;      // per-core cycle counters (expert_prof.hpp)
+constexpr uint32_t OPT_PREFETCH = 2;  // the reader takes the next unit early and gathers its x rows meanwhile
+
 }  // namespace
+
+uint32_t PerCoreRoutedExpertFfnProgramFactory::experimental_options() {
+    const char* v = std::getenv("MOE_EXPERT_OPTS");
+    return v == nullptr ? 0u : static_cast<uint32_t>(std::strtoul(v, nullptr, 0));
+}
 
 uint32_t PerCoreRoutedExpertFfnProgramFactory::l1_free_bytes(const PerCoreRoutedExpertFfnInputs& t) {
     auto* device = t.x.device();
@@ -71,6 +81,7 @@ tt::tt_metal::ProgramDescriptor PerCoreRoutedExpertFfnProgramFactory::create_des
     const PerCoreRoutedExpertFfnParams& op, const PerCoreRoutedExpertFfnInputs& t, ttnn::Tensor& output) {
     tt::tt_metal::ProgramDescriptor desc;
     auto* device = t.x.device();
+    const uint32_t options = experimental_options();
 
     const auto& gate_shape = t.gate_proj.padded_shape();
     const bool blocked = gate_shape.rank() == 4;
@@ -194,6 +205,8 @@ tt::tt_metal::ProgramDescriptor PerCoreRoutedExpertFfnProgramFactory::create_des
         {"weight_tile_bytes", weight_tile_bytes},
         {"routing_stride", routing_stride},
         {"swiglu_oai", op.activation == RoutedExpertActivation::SwiGluOai ? 1u : 0u},
+        {"prof", (options & OPT_PROF) != 0 ? 1u : 0u},
+        {"prefetch", (options & OPT_PREFETCH) != 0 ? 1u : 0u},
     };
 
     // Without x_row_index its accessor slot holds x's args and its address 0 (never read).

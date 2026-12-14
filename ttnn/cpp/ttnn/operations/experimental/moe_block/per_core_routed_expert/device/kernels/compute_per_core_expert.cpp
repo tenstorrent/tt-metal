@@ -25,6 +25,7 @@
 #include "api/dataflow/circular_buffer.h"
 
 #include "routed_expert_glu.hpp"
+#include "expert_prof.hpp"
 
 namespace {
 
@@ -41,6 +42,7 @@ constexpr uint32_t NB = get_named_compile_time_arg_val("block_tiles");
 constexpr uint32_t MT = get_named_compile_time_arg_val("unit_tiles");
 constexpr uint32_t DN_CT = get_named_compile_time_arg_val("down_pack_tiles");  // down output tiles per dest acquire
 constexpr bool SWIGLU_OAI = get_named_compile_time_arg_val("swiglu_oai") != 0;
+constexpr bool PROF = get_named_compile_time_arg_val("prof") != 0;
 
 constexpr uint32_t NUM_BLOCKS = get_named_compile_time_arg_val("num_blocks");
 constexpr uint32_t GU_WIDTH = 2 * NB;
@@ -55,6 +57,13 @@ FORCE_INLINE void glu(uint32_t gate, uint32_t up, uint32_t out) {
     ckernel::routed_expert_glu_tile<SWIGLU_OAI>(gate, up, out);  // the header's default degree / Newton steps
 }
 #endif
+
+// Profiling only: this thread's Tensix work issued so far has finished (phase times count work, not issue).
+FORCE_INLINE void sync_for_prof() {
+    if constexpr (PROF) {
+        ckernel::tensix_sync();
+    }
+}
 
 FORCE_INLINE void drain_packer() { PACK(TTI_STALLWAIT(p_stall::STALL_PACK, p_stall::PACK)); }
 
@@ -89,8 +98,14 @@ void kernel_main() {
 
     CircularBuffer cbxrm(cb_x_rm), cbgu(cb_gate_up), cbdn(cb_down), cbx(cb_x), cbh(cb_hidden), cbpart(cb_partial),
         cbout(cb_out), cbplan(cb_plan);
+    // slots (each thread its own): 2 unit page waits, 3 tilize phase, 4 x row waits, 5 weight block waits, 6 gate / up
+    // phase, 7 down phase, 8 untilize phase, 9 dest waits in gate / up (math: acquire, pack: wait), 10 dest waits in
+    // down, 11 activation (pack), 12 hidden waits, 13 units, 14 row tiles, 15 output room waits
+    expert_prof::Counters<PROF> pc;
+    uint32_t tp = 0;  // phase start
     // units one page each from the reader (the work queue), up to a page with no row tiles
     while (true) {
+        pc.mark();
         cbplan.wait_front(1);
         uint32_t mt = 0;
         UNPACK(({
@@ -99,29 +114,40 @@ void kernel_main() {
         }));
         mt = share(mt);
         cbplan.pop_front(1);
+        pc.add(2);
         if (mt == 0) {
             break;
         }
+        pc.count(13);
+        pc.count(14, mt);
 
         // x rows (bf16) -> tiles
+        tp = pc.stamp();
         reconfig_data_format_srca(cb_x_rm);
         pack_reconfig_data_format(cb_x);
         PACK((llk_pack_reconfig_l1_acc(0)));
         tilize_init(cb_x_rm, DT, cb_x);
         cbx.reserve_back(X_MAX);
         for (uint32_t m = 0; m < mt; ++m) {
+            pc.mark();
             cbxrm.wait_front(DT);
+            pc.add(4);
             tilize_block(cb_x_rm, DT, cb_x, 0, m * DT);
             cbxrm.pop_front(DT);
         }
         tilize_uninit(cb_x_rm, cb_x);
         cbx.push_back(X_MAX);
         cbx.wait_front(X_MAX);
+        sync_for_prof();
+        pc.since(3, tp);
 
         cbpart.reserve_back(P_MAX);
         for (uint32_t j = 0; j < NUM_BLOCKS; ++j) {
+            tp = pc.stamp();
+            pc.mark();
             cbgu.wait_front(GU_TILES);
             cbdn.wait_front(DN_TILES);
+            pc.add(5);
 
             // gate / up + activation -> hidden (bf16)
             reconfig_data_format(cb_gate_up, cb_x);
@@ -145,7 +171,12 @@ void kernel_main() {
                 }
             }
             cbh.push_back(H_MAX);
+            pc.mark();
             cbh.wait_front(H_MAX);
+            pc.add(12);
+            sync_for_prof();
+            pc.since(6, tp);
+            tp = pc.stamp();
 
             // partials (fp32) += hidden block @ down block
             drain_packer();  // the hidden packs land before L1 accumulation is turned on
@@ -169,19 +200,24 @@ void kernel_main() {
             cbh.pop_front(H_MAX);
             cbgu.pop_front(GU_TILES);
             cbdn.pop_front(DN_TILES);
+            sync_for_prof();
+            pc.since(7, tp);
         }
         PACK((llk_pack_reconfig_l1_acc(0)));
         cbpart.push_back(P_MAX);
         cbx.pop_front(X_MAX);
 
         // partials (fp32) -> bf16 rows
+        tp = pc.stamp();
         cbpart.wait_front(P_MAX);
         reconfig_data_format_srca(cb_partial);
         pack_reconfig_data_format(cb_out);
         copy_init(cb_partial);
         pack_untilize_dest_init<DN_CT, DT>(cb_out);
         for (uint32_t m = 0; m < mt; ++m) {
+            pc.mark();
             cbout.reserve_back(DT);
+            pc.add(15);
             for (uint32_t c = 0; c < DT; c += DN_CT) {
                 tile_regs_acquire();
                 for (uint32_t i = 0; i < DN_CT; ++i) {
@@ -196,5 +232,12 @@ void kernel_main() {
         }
         pack_untilize_uninit(cb_out);
         cbpart.pop_front(P_MAX);
+        sync_for_prof();
+        pc.since(8, tp);
+    }
+    sync_for_prof();
+    pc.end();
+    if constexpr (PROF) {
+        EXPERT_PROF_EMIT(pc);
     }
 }

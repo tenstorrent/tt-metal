@@ -14,6 +14,7 @@
 #include "api/tensor/noc_traits.h"
 #include "api/debug/assert.h"
 #include "work_queue.hpp"
+#include "expert_prof.hpp"
 
 void kernel_main() {
     constexpr uint32_t cb_x_rm = get_named_compile_time_arg_val("cb_x_rm");
@@ -59,6 +60,11 @@ void kernel_main() {
     constexpr uint32_t GU_TILES = d_tiles * GU_WIDTH;
     constexpr uint32_t FIRST_BLOCK = get_named_compile_time_arg_val("first_block");
     constexpr uint32_t NUM_BLOCKS = get_named_compile_time_arg_val("num_blocks");
+    constexpr bool PROF = get_named_compile_time_arg_val("prof") != 0;
+    constexpr bool PREFETCH = get_named_compile_time_arg_val("prefetch") != 0;
+    // slots: 2 waits for a gate / up block's room, 3 queue takes, 4 weight reads, 5 row id reads, 6 waits for x room,
+    // 7 x gathers, 8 units, 9 row tiles, 10 unit_tiles
+    expert_prof::Counters<PROF> pc;
 
     const auto x_acc = TensorAccessor(x_args, get_common_arg_val<uint32_t>(0), x_page_rows * ROW_BYTES);
     const auto counts_acc = TensorAccessor(counts_args, get_common_arg_val<uint32_t>(1), num_global_experts * 4);
@@ -139,7 +145,9 @@ void kernel_main() {
     const uint32_t ids_l1 = cbids.get_write_ptr();
 
     const auto read_gate_up = [&](uint32_t e, uint32_t j) {
+        pc.mark();
         cbgu.reserve_back(GU_TILES);
+        pc.add(2);
         // gate's tiles, then up's: consecutive reads go to consecutive pages (DRAM banks) of one tensor
         const auto read_half = [&](const auto& acc, uint32_t u) {
             for (uint32_t k = 0; k < d_tiles; ++k) {
@@ -157,73 +165,157 @@ void kernel_main() {
         read_half(up_acc, 1);
         noc.async_read_barrier();
         cbgu.push_back(GU_TILES);
+        pc.add(4);
     };
 
     if (dealer) {
         hand_on(0, 0, 0, 0);  // no units here
         work_queue::deal(slots_l1, num_cores, box_l1, work_queue::count_units<unit_tiles>(expert_tiles, num_experts));
+        pc.end();
+        if constexpr (PROF) {
+            EXPERT_PROF_EMIT(pc);
+        }
         return;
     }
-    uint32_t local_next = 0;  // one core: no dealer, it takes every unit
-    while (true) {
-        // a unit is taken when its first weight block has room (the compute is near the end of its previous unit)
-        cbgu.reserve_back(GU_TILES);
-        uint32_t e = 0, off = 0, mt = 0;
-        if (!queue.at(num_cores > 1 ? client.take() : local_next++, e, off, mt)) {
-            break;
-        }
-        const uint32_t row0 = off * 32;
-        const uint32_t rows = expert_rows[e] - row0 < mt * 32 ? expert_rows[e] - row0 : mt * 32;
-        const uint32_t first = expert_first[e] + row0;
-        hand_on(e, first, mt, rows);
-        read_gate_up(e, FIRST_BLOCK);
+
+    // A unit taken from the queue: local expert, first output row, row tiles, valid rows; its row ids in cb_row_ids.
+    struct Unit {
+        uint32_t e = 0, first = 0, mt = 0, rows = 0;
         volatile tt_l1_ptr uint32_t* ids = nullptr;
+    };
+    uint32_t local_next = 0;  // one core: no dealer, it takes every unit
+    // Takes the next unit and hands it on; read_ids then reads its row ids (over the previous unit's: x gathered).
+    const auto take = [&](Unit& u) -> bool {
+        pc.mark();
+        uint32_t off = 0;
+        if (!queue.at(num_cores > 1 ? client.take() : local_next++, u.e, off, u.mt)) {
+            pc.add(3);
+            return false;
+        }
+        pc.add(3);
+        const uint32_t row0 = off * 32;
+        u.rows = expert_rows[u.e] - row0 < u.mt * 32 ? expert_rows[u.e] - row0 : u.mt * 32;
+        u.first = expert_first[u.e] + row0;
+        hand_on(u.e, u.first, u.mt, u.rows);
+        pc.count(8);
+        pc.count(9, u.mt);
+        return true;
+    };
+    const auto read_ids = [&](Unit& u) {
+        pc.mark();
         if constexpr (x_indexed) {
             // the unit's x row ids x_row_index[first ...], read from a 64-byte aligned start
-            const uint32_t first_byte = first * 4;
+            const uint32_t first_byte = u.first * 4;
             const uint32_t start = first_byte & ~63u;
-            uint32_t nbytes = (first_byte - start + rows * 4 + 63) & ~63u;
+            uint32_t nbytes = (first_byte - start + u.rows * 4 + 63) & ~63u;
             nbytes = start + nbytes > row_index_bytes ? row_index_bytes - start : nbytes;
             noc.async_read(
                 row_index_acc, CoreLocalMem<uint32_t>(ids_l1), nbytes, {.page_id = 0, .offset_bytes = start}, {});
             noc.async_read_barrier();
             invalidate_l1_cache();
-            ids = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(ids_l1 + (first_byte - start));
+            u.ids = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(ids_l1 + (first_byte - start));
         }
-        for (uint32_t m = 0; m < mt; ++m) {
-            cbx.reserve_back(d_tiles);
-            const uint32_t l1 = cbx.get_write_ptr();
-            const uint32_t left = rows - m * 32;
-            const uint32_t valid = left < 32 ? left : 32;
-            for (uint32_t r = 0; r < valid; ++r) {
-                const uint32_t id = x_indexed ? ids[m * 32 + r] : first + m * 32 + r;
-                if (id >= x_rows) {  // out-of-range row id: not read (its output row is garbage)
-                    continue;
+        pc.add(5);
+    };
+    // Row tile m of the unit's x rows, gathered into cb_x_rm.
+    const auto gather_x = [&](const Unit& u, uint32_t m) {
+        pc.mark();
+        cbx.reserve_back(d_tiles);
+        pc.add(6);
+        const uint32_t l1 = cbx.get_write_ptr();
+        const uint32_t left = u.rows - m * 32;
+        const uint32_t valid = left < 32 ? left : 32;
+        for (uint32_t r = 0; r < valid; ++r) {
+            const uint32_t id = x_indexed ? u.ids[m * 32 + r] : u.first + m * 32 + r;
+            if (id >= x_rows) {  // out-of-range row id: not read (its output row is garbage)
+                continue;
+            }
+            if (x_head_rows >= x_rows || id < x_head_rows) {
+                noc.async_read(
+                    x_acc,
+                    CoreLocalMem<uint32_t>(l1 + r * ROW_BYTES),
+                    ROW_BYTES,
+                    {.page_id = id / x_page_rows, .offset_bytes = (id % x_page_rows) * ROW_BYTES},
+                    {});
+            } else {
+                const uint32_t tail_id = id - x_head_rows;
+                noc.async_read(
+                    x_tail_acc,
+                    CoreLocalMem<uint32_t>(l1 + r * ROW_BYTES),
+                    ROW_BYTES,
+                    {.page_id = tail_id / x_page_rows, .offset_bytes = (tail_id % x_page_rows) * ROW_BYTES},
+                    {});
+            }
+        }
+        noc.async_read_barrier();
+        cbx.push_back(d_tiles);
+        pc.add(7);
+    };
+
+    if constexpr (!PREFETCH) {
+        Unit u;
+        while (true) {
+            // a unit is taken when its first weight block has room (the compute is near the end of its previous unit)
+            pc.mark();
+            cbgu.reserve_back(GU_TILES);
+            pc.add(2);
+            if (!take(u)) {
+                break;
+            }
+            read_gate_up(u.e, FIRST_BLOCK);
+            read_ids(u);
+            for (uint32_t m = 0; m < u.mt; ++m) {
+                gather_x(u, m);
+            }
+            for (uint32_t j = 1; j < NUM_BLOCKS; ++j) {
+                read_gate_up(u.e, FIRST_BLOCK + j);
+            }
+        }
+    } else {
+        // Prefetch: the next unit is taken once the current unit's first weight block is read, and its x rows are
+        // gathered between the current unit's later weight blocks (cb_x_rm frees as the compute tilizes the current
+        // unit at its start), so at a unit boundary the compute finds the next unit's x rows and first block ready.
+        Unit units[2];
+        uint32_t cur = 0;
+        bool have = take(units[cur]);
+        if (have) {
+            read_ids(units[cur]);
+            for (uint32_t m = 0; m < units[cur].mt; ++m) {
+                gather_x(units[cur], m);
+            }
+        }
+        while (have) {
+            const Unit& u = units[cur];
+            Unit& nx = units[cur ^ 1];
+            bool next = false;
+            uint32_t gathered = 0;
+            const uint32_t per_block = NUM_BLOCKS > 1 ? (unit_tiles + NUM_BLOCKS - 2) / (NUM_BLOCKS - 1) : unit_tiles;
+            for (uint32_t j = 0; j < NUM_BLOCKS; ++j) {
+                read_gate_up(u.e, FIRST_BLOCK + j);
+                if (j == 0) {
+                    next = take(nx);
+                    if (next) {
+                        read_ids(nx);
+                    }
                 }
-                if (x_head_rows >= x_rows || id < x_head_rows) {
-                    noc.async_read(
-                        x_acc,
-                        CoreLocalMem<uint32_t>(l1 + r * ROW_BYTES),
-                        ROW_BYTES,
-                        {.page_id = id / x_page_rows, .offset_bytes = (id % x_page_rows) * ROW_BYTES},
-                        {});
-                } else {
-                    const uint32_t tail_id = id - x_head_rows;
-                    noc.async_read(
-                        x_tail_acc,
-                        CoreLocalMem<uint32_t>(l1 + r * ROW_BYTES),
-                        ROW_BYTES,
-                        {.page_id = tail_id / x_page_rows, .offset_bytes = (tail_id % x_page_rows) * ROW_BYTES},
-                        {});
+                if (next) {
+                    for (uint32_t i = 0; i < per_block && gathered < nx.mt; ++i) {
+                        gather_x(nx, gathered++);
+                    }
                 }
             }
-            noc.async_read_barrier();
-            cbx.push_back(d_tiles);
-        }
-        for (uint32_t j = 1; j < NUM_BLOCKS; ++j) {
-            read_gate_up(e, FIRST_BLOCK + j);
+            while (next && gathered < nx.mt) {
+                gather_x(nx, gathered++);
+            }
+            have = next;
+            cur ^= 1;
         }
     }
     hand_on(0, 0, 0, 0);  // no more units
     client.finish();
+    pc.end();
+    if constexpr (PROF) {
+        pc.count(10, unit_tiles);
+        EXPERT_PROF_EMIT(pc);
+    }
 }

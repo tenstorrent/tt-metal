@@ -22,6 +22,10 @@ struct PerCoreRoutedExpertFfnProgramFactory {
     // model keeps L1 tensors across the call), or the whole L1. The unit size follows it, so it is part of the
     // program hash.
     static uint32_t l1_free_bytes(const PerCoreRoutedExpertFfnInputs& tensor_args);
+
+    // Experimental kernel options, env MOE_EXPERT_OPTS (a bit mask, 0 when unset), read at program creation and part of
+    // the program hash. Bit 0: per-core cycle counters (device profiler data, timing study only).
+    static uint32_t experimental_options();
 };
 
 }  // namespace ttnn::operations::experimental::moe_block::per_core_routed_expert
