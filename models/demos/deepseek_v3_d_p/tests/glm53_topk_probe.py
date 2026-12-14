@@ -72,13 +72,22 @@ def check_cache(root, full, ordinal, layer):
 
 
 def compare(root, full, trace, output):
-    tokens = load_file(trace / "input/prompt_token_ids.safetensors")["prompt_token_ids"]
-    assert tokens.shape == (CHUNK * WINDOWS[-1],)
+    """Compare either a trace directory with terminal vLLM selections or the standalone PyTorch prompt."""
+    has_reference = trace.is_dir()
+    if has_reference:
+        windows = WINDOWS
+        tokens = load_file(trace / "input/prompt_token_ids.safetensors")["prompt_token_ids"]
+    else:
+        from models.demos.deepseek_v3_d_p.tests.glm53_pytorch_ids import PYTORCH_WINDOWS, load_pytorch_ids
+
+        windows = PYTORCH_WINDOWS
+        tokens = load_pytorch_ids(trace)
+    assert tokens.shape == (CHUNK * windows[-1],)
     for arm in ARMS:
         for tree in (root, full):
             assert torch.equal(read(tree / arm / "tokens.pt"), tokens), tree / arm
     rows, per_query = [], {}
-    for ordinal in WINDOWS:
+    for ordinal in windows:
         for layer in range(3):
             selections = {}
             for arm in ARMS:
@@ -86,7 +95,7 @@ def compare(root, full, trace, output):
                 ids = read(root / arm / f"topk_{ordinal}_{layer}.pt")
                 selections[arm] = validated(ids, ordinal)
             pairs = [("rounded", "baseline"), ("bfp4", "baseline"), ("rounded", "bfp4")]
-            if ordinal == WINDOWS[-1]:
+            if has_reference and ordinal == windows[-1]:
                 key = f"dsa_topk_indices_layer_{layer}"
                 ids = load_file(trace / "dsa" / key / "rows_00000000_00005120.safetensors")[key]
                 selections["vllm"] = validated(ids, ordinal)
@@ -116,7 +125,9 @@ def compare(root, full, trace, output):
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
-    for name in ("root", "full", "trace", "output"):
-        parser.add_argument(name, type=Path)
+    parser.add_argument("root", type=Path, help="L3 captures")
+    parser.add_argument("full", type=Path, help="L78 captures")
+    parser.add_argument("trace", type=Path, help="Golden trace directory or standalone GLM PyTorch .npy token file")
+    parser.add_argument("output", type=Path, help="Paired recall CSV")
     args = parser.parse_args()
     compare(args.root, args.full, args.trace, args.output)
