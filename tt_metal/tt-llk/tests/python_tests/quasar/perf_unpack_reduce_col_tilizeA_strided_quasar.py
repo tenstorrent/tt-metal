@@ -1,6 +1,9 @@
 # SPDX-FileCopyrightText: © 2026 Tenstorrent AI ULC
 # SPDX-License-Identifier: Apache-2.0
 
+import re
+from pathlib import Path
+
 import pytest
 from helpers.format_config import DataFormat
 from helpers.llk_params import (
@@ -135,3 +138,52 @@ def test_perf_unpack_reduce_col_tilizeA_strided_quasar_math_isolate_alone(
     )
     assert tile_loop[LOOP_FACTOR_COLUMN].iloc[0] == loop_factor
     assert tile_loop[TILE_CNT_COLUMN].iloc[0] == expected_tiles
+
+
+# The profiler marker ids hash __FILE__ and __LINE__ of each zone. The kernel source keeps the lines the zones had before the
+# MATH_ISOLATE blocks were added with `#line` directives, so the ELFs of the other run types keep their marker ids. These
+# are those lines, per thread and zone. The test below reads the kernel source (no compile, no device), applies the `#line`
+# directives and compares: an edit that moves a zone, or a `#line` value that is out of step, fails here. Update the table
+# only when the marker ids are meant to change, and recompute all four `#line` values then.
+STRIDED_KERNEL_ZONE_LINES = {
+    ("LLK_TRISC_UNPACK", "INIT"): 43,
+    ("LLK_TRISC_UNPACK", "TILE_LOOP"): 61,
+    ("LLK_TRISC_MATH", "INIT"): 121,
+    ("LLK_TRISC_MATH", "TILE_LOOP"): 137,
+    ("LLK_TRISC_PACK", "INIT"): 198,
+    ("LLK_TRISC_PACK", "TILE_LOOP"): 219,
+}
+
+
+@pytest.mark.quasar
+def test_strided_reduce_kernel_zone_lines():
+    source = (
+        Path(__file__).resolve().parents[2]
+        / "sources"
+        / "quasar"
+        / "unpack_reduce_col_tilizeA_strided_quasar_test.cpp"
+    )
+    zone_lines = {}
+    thread = None
+    delta = 0
+    line_directives = 0
+    for number, text in enumerate(source.read_text().splitlines(), start=1):
+        thread_match = re.match(r"#ifdef (LLK_TRISC_\w+)", text)
+        if thread_match:
+            thread = thread_match.group(1)
+        line_match = re.match(r"#line (\d+)", text)
+        if line_match:
+            # The next physical line gets the number in the directive.
+            delta = int(line_match.group(1)) - (number + 1)
+            line_directives += 1
+            continue
+        zone_match = re.search(r'START_PERF_MEASURE\("(\w+)"\)', text)
+        if zone_match:
+            zone_lines[(thread, zone_match.group(1))] = number + delta
+    assert (
+        line_directives == 4
+    ), f"expected four #line directives, got {line_directives}"
+    assert zone_lines == STRIDED_KERNEL_ZONE_LINES, (
+        "profiler marker lines of the strided reduce kernel moved; recompute all four #line values "
+        f"so the zone lines match {STRIDED_KERNEL_ZONE_LINES}, got {zone_lines}"
+    )

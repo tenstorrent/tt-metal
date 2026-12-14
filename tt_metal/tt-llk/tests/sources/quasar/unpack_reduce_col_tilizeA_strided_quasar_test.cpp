@@ -69,7 +69,10 @@ void run_kernel(RUNTIME_PARAMETERS params)
             }
         }
         // Profiler marker ids hash __LINE__. This #line keeps the marker line numbers below the same in every run type
-        // other than MATH_ISOLATE, so their ELFs do not depend on the lines of the block above.
+        // other than MATH_ISOLATE, so their ELFs do not depend on the lines of the block above. The four #line values
+        // (here and at the start of the math and pack sections) go together: recompute all four when lines above them
+        // change. perf_unpack_reduce_col_tilizeA_strided_quasar.py::test_strided_reduce_kernel_zone_lines checks the
+        // resulting zone lines.
 #line 58
         PROFILER_SYNC();
     }
