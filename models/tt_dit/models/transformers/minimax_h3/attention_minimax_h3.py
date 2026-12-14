@@ -5,6 +5,7 @@
 from __future__ import annotations
 
 import math
+import os
 
 import torch
 
@@ -129,11 +130,15 @@ class MiniMaxH3Attention(Module):
         dynamic_length: bool = False,
         norm_row_capacity: int | None = None,
         agmm_mode: AgmmMode | str | None = None,
+        matmul_profile: str | None = None,
         vsa_config: MiniMaxH3VSAConfig | None = None,
+        sdpa_topology: ttnn.Topology | None = None,
     ) -> None:
         """`dynamic_length` freezes every length-keyed choice at construction (one program per op for every
         length); `norm_row_capacity` (per-device rows) sizes the fused QK norms' program on that path, and
-        `agmm_mode` picks its all-gather matmul pins (`resolve_agmm_mode`)."""
+        `agmm_mode` picks its all-gather matmul pins (`resolve_agmm_mode`), with `matmul_profile="image"` applying the
+        image overrides (`IMAGE_AGMM_PINS`). `sdpa_topology` is the ring joint SDPA's (default: the CCL manager's);
+        the op hangs on a ring of two devices, so SP=2 needs `ttnn.Topology.Linear` (the same link pair)."""
         super().__init__()
 
         self.kv_gather_capacity = kv_gather_capacity
@@ -253,6 +258,7 @@ class MiniMaxH3Attention(Module):
                 num_links=ccl_manager.num_links,
                 compute_kernel_config=self.mm_compute_kernel_config,
                 mode=agmm_mode,
+                profile=matmul_profile,
             )
             self._qkv_pins = agmm_pins(hidden_size, 3 * self.inner_dim // tp_factor, **pin_kwargs)
             self._out_pins = agmm_pins(self.inner_dim, hidden_size // tp_factor, **pin_kwargs)
@@ -260,7 +266,11 @@ class MiniMaxH3Attention(Module):
             grid = compute_grid_key(full_grid)
             if grid not in DYNAMIC_RING_SDPA_CHUNKS:
                 raise ValueError(f"dynamic_length has no ring SDPA chunk sizes for the {grid} compute grid")
-            chunks = DYNAMIC_RING_SDPA_CHUNKS[grid]
+            chunks = dict(DYNAMIC_RING_SDPA_CHUNKS[grid])
+            # For sweeping: MINIMAX_H3_RING_SDPA_CHUNKS="short=320,384;long=256,512" overrides a class's (q, k) chunks.
+            for item in filter(None, os.environ.get("MINIMAX_H3_RING_SDPA_CHUNKS", "").split(";")):
+                name, pair = item.split("=")
+                chunks[name.strip()] = tuple(int(v) for v in pair.split(","))
             self._ring_sdpa_configs = {
                 cls.name: ttnn.SDPAProgramConfig(
                     compute_with_storage_grid_size=ttnn.CoreCoord(*self.sdpa_worker_grid),
@@ -290,6 +300,11 @@ class MiniMaxH3Attention(Module):
             and self.exp_ring_num_passes <= self.exp_ring_max_passes
         )
         self._exp_sdpa_program_configs: dict[int, ttnn.SDPAProgramConfig | None] = {}
+        self.ring_sdpa_topology = ccl_manager.topology if sdpa_topology is None else sdpa_topology
+        if self.use_ring and parallel_config.sequence_parallel.factor == 2 and self.ring_sdpa_topology == ttnn.Topology.Ring:
+            raise ValueError(
+                "ring joint SDPA hangs on a ring of two devices: at SP=2 pass sdpa_topology=ttnn.Topology.Linear"
+            )
 
         self.sdpa_compute_kernel_config = ttnn.init_device_compute_kernel_config(
             mesh_device.arch(),
@@ -742,7 +757,7 @@ class MiniMaxH3Attention(Module):
                 num_links=self.ccl_manager.num_links,
                 cluster_axis=self.sp_mesh_axis,
                 mesh_device=self.mesh_device,
-                topology=self.ccl_manager.topology,
+                topology=self.ring_sdpa_topology,
                 subdevice_id=self.ccl_manager.ccl_sub_device_id,
                 ccl_core_grid_offset=(self.sdpa_worker_grid[0], 0),
                 use_column_major_ccl=True,

@@ -32,8 +32,9 @@ from __future__ import annotations
 
 import json
 import math
+import os
 import time
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
@@ -86,6 +87,13 @@ class MiniMaxH3VaeConfig:
 
         self.spatial_compression_ratio = math.prod(self.spatial_downsample_factors)
         self.temporal_compression_ratio = math.prod(self.temporal_downsample_factors)
+        # H3-Image's ViT2D decoder: (H, W) RoPE ids and one pixel frame per latent frame. The video ViT3D decoder
+        # expands each latent frame into `temporal_compression_ratio` pixel frames with (T, H, W) ids.
+        self.decoder_rope_num_axes = cfg.get("decoder_rope_num_axes", 3)
+        self.decoder_patch_size_t = cfg.get("decoder_patch_size_t", self.temporal_compression_ratio)
+        self.is_image = self.decoder_rope_num_axes == 2
+        if self.is_image and self.decoder_patch_size_t != 1:
+            raise ValueError(f"a 2D (image) decoder has patch_size_t=1, got {self.decoder_patch_size_t}")
 
         self.frame_pre_padding = (-self.clip_length) % self.temporal_compression_ratio
         self.tokens_chunk_size = math.ceil(self.clip_length / self.temporal_compression_ratio)
@@ -96,6 +104,26 @@ class MiniMaxH3VaeConfig:
     def from_pretrained(cls, path: str | os.PathLike) -> "MiniMaxH3VaeConfig":
         cfg = json.loads((Path(path) / "config.json").read_text())
         return cls(**{k: v for k, v in cfg.items() if not k.startswith("_")})
+
+    def vit_decoder(self):
+        """The ViT decoder's architecture (`decoder_minimax_h3.ViTDecoderConfig`)."""
+        from .decoder_minimax_h3 import ViTDecoderConfig
+
+        return ViTDecoderConfig(
+            in_channels=self.latent_channels,
+            out_channels=self.out_channels,
+            patch_size=self.spatial_compression_ratio,
+            patch_size_t=self.decoder_patch_size_t,
+            num_layers=self.decoder_num_layers,
+            num_heads=self.decoder_num_attention_heads,
+            head_dim=self.decoder_attention_head_dim,
+            num_register_tokens=self.decoder_num_register_tokens,
+            ffn_mult=self.decoder_ffn_mult,
+            rope_theta=self.decoder_rope_theta,
+            rope_dim_ratio=self.decoder_rope_dim_ratio,
+            rope_num_axes=self.decoder_rope_num_axes,
+            eps=self.decoder_norm_eps,
+        )
 
 
 # Decode does substantial host work (stitching, unpatchify, readback), so it raises torch's thread
@@ -204,6 +232,7 @@ def assemble_clip_parts(parts: list[tuple], frame_overlap: int):
         shape = list(first.shape)
         shape[2] = total
         out = torch.empty(shape, dtype=first.dtype)
+
 
     def write(start: int, segment, previous) -> None:
         frames = clip_num_frames(segment)
@@ -360,8 +389,10 @@ class MiniMaxH3Vae:
         waves_per_device: int = 1,
         stitch_exchange: str = "strips",
     ) -> None:
-        if task not in ("t2va", "ref2va"):
-            raise ValueError(f"task must be 't2va' (also serves fl2va) or 'ref2va', got {task!r}")
+        if task not in ("t2va", "ref2va", "image"):
+            raise ValueError(f"task must be 't2va' (also serves fl2va), 'ref2va' or 'image', got {task!r}")
+        if (task == "image") != config.is_image:
+            raise ValueError(f"task {task!r} does not match a {'2D' if config.is_image else '3D'} decoder config")
         if stitch_exchange not in ("gather", "strips", "neighbor"):
             raise ValueError(f"stitch_exchange must be 'gather', 'strips' or 'neighbor', got {stitch_exchange!r}")
         self.config = config
@@ -419,11 +450,8 @@ class MiniMaxH3Vae:
     def decode_unit_shape(self) -> tuple[int, int, int]:
         """The ``(T, H, W)`` of one decoder work unit: one temporal chunk of one spatial tile."""
         ratio = self.config.spatial_compression_ratio
-        return (
-            self.config.tokens_chunk_size + self.config.token_overlap,
-            self.tile_size // ratio,
-            self.tile_size // ratio,
-        )
+        frames = 1 if self.config.is_image else self.config.tokens_chunk_size + self.config.token_overlap
+        return (frames, self.tile_size // ratio, self.tile_size // ratio)
 
     def _make_encoder(self, *, num_frames: int, temporal_taps: int) -> MiniMaxH3Encoder3d:
         config = self.config
@@ -444,25 +472,17 @@ class MiniMaxH3Vae:
         )
 
     def _make_decoder(self):
-        from .decoder_minimax_h3 import MiniMaxH3ViTDecoder3d
+        from .decoder_minimax_h3 import MiniMaxH3ViTDecoder3d, padded_sequence_length
 
         num_frames, height, width = self.decode_unit_shape()
+        seq_len = padded_sequence_length(num_frames * height * width, self.config.decoder_num_register_tokens + 1)
+        sdpa_chunk = next(c for c in (192, 160, 128, 96, 64, 32) if seq_len % c == 0)
         return MiniMaxH3ViTDecoder3d(
             num_frames=num_frames,
             height=height,
             width=width,
-            in_channels=self.config.latent_channels,
-            out_channels=self.config.out_channels,
-            patch_size=self.config.spatial_compression_ratio,
-            patch_size_t=self.config.temporal_compression_ratio,
-            num_layers=self.config.decoder_num_layers,
-            num_heads=self.config.decoder_num_attention_heads,
-            head_dim=self.config.decoder_attention_head_dim,
-            num_register_tokens=self.config.decoder_num_register_tokens,
-            ffn_mult=self.config.decoder_ffn_mult,
-            rope_theta=self.config.decoder_rope_theta,
-            rope_dim_ratio=self.config.decoder_rope_dim_ratio,
-            eps=self.config.decoder_norm_eps,
+            config=self.config.vit_decoder(),
+            sdpa_chunk=sdpa_chunk,
             mesh_device=self.mesh_device,
         )
 
@@ -819,8 +839,11 @@ class MiniMaxH3Vae:
 
     # ---------------------------------------------------------------- decode
 
-    def _stream_decoder_units(self, units: list[torch.Tensor]):
+    def _stream_decoder_units(self, units: list[torch.Tensor], raw: bool = False):
         """Yield decoded pixel tiles in ``units`` order, running the mesh a wave at a time.
+
+        ``raw``: yield each wave's readback instead -- ``(wave_output, count)`` -- and leave the per-tile unpatchify
+        to :meth:`_unpatchify_wave`, so a deferred caller can do that host work off the critical path.
 
         Same argument as :meth:`_run_encoder_units`: the reference decodes each spatial
         tile of each temporal chunk on its own and only cross-fades afterwards, and the ViT
@@ -833,7 +856,6 @@ class MiniMaxH3Vae:
         a caller given a list would have to hold the whole video to do so. Streaming lets it
         stitch and release each chunk while later waves are still in flight.
         """
-        from .decoder_minimax_h3 import unpatchify
 
         if not units:
             return []
@@ -854,7 +876,7 @@ class MiniMaxH3Vae:
         # via the constructor's `profile` flag; leave it off to go fast.
         attribute = self.profile
 
-        def read_wave(decoded, count: int) -> list[torch.Tensor]:
+        def read_wave(decoded, count: int) -> list:
             mark = time.perf_counter()
             out = self._read_wave_units(decoded)
             elapsed = time.perf_counter() - mark
@@ -863,26 +885,9 @@ class MiniMaxH3Vae:
             profile["shape"] = tuple(decoded.shape)
             profile["dtype"] = str(decoded.dtype)
             profile["readback_mb"] += out.numel() * out.element_size() / 1e6
-
-            mark = time.perf_counter()
-            # `.float()` per tile rather than once over the whole batch: the batch is 32 x 22 MB and
-            # upcasting it whole allocates a 5 GB fp32 intermediate only to slice it 32 ways. The blend
-            # still runs in fp32, so this is numerically identical -- the device output is bf16 either
-            # way, and upcasting earlier adds no information.
-            tiles = [
-                unpatchify(
-                    out[index : index + 1].float(),
-                    num_frames=num_frames,
-                    height=height,
-                    width=width,
-                    out_channels=self.config.out_channels,
-                    patch_size=self.config.spatial_compression_ratio,
-                    patch_size_t=self.config.temporal_compression_ratio,
-                )
-                for index in range(count)
-            ]
-            profile["unpatchify"] += time.perf_counter() - mark
-            return tiles
+            if raw:
+                return [(out, count)]
+            return self._unpatchify_wave(out, count, (num_frames, height, width))
 
         pending: tuple | None = None  # (decoded_device_tensor, count) for the wave in flight
         for start in range(0, len(units), wave_size):
@@ -926,6 +931,28 @@ class MiniMaxH3Vae:
         if pending is not None:
             yield from read_wave(*pending)
 
+    def _unpatchify_wave(self, out: torch.Tensor, count: int, latent_shape: tuple[int, int, int]) -> list[torch.Tensor]:
+        """A wave's readback to its ``count`` decoded pixel tiles (host)."""
+        from .decoder_minimax_h3 import unpatchify
+
+        num_frames, height, width = latent_shape
+        mark = time.perf_counter()
+        # Upcast per tile: upcasting the whole batch first would allocate a 5 GB fp32 intermediate.
+        tiles = [
+            unpatchify(
+                out[index : index + 1].float(),
+                num_frames=num_frames,
+                height=height,
+                width=width,
+                out_channels=self.config.out_channels,
+                patch_size=self.config.spatial_compression_ratio,
+                patch_size_t=self.config.decoder_patch_size_t,
+            )
+            for index in range(count)
+        ]
+        self._profile["unpatchify"] += time.perf_counter() - mark
+        return tiles
+
     def _decode_clips_device_stitched(self, chunk_latents: list[torch.Tensor], output_type: str = "float") -> list:
         if self.stitch_exchange == "neighbor":
             return self._decode_clips_neighbor_stitched(chunk_latents, output_type)
@@ -963,7 +990,7 @@ class MiniMaxH3Vae:
             width=width,
             out_channels=self.config.out_channels,
             patch_size=self.config.spatial_compression_ratio,
-            patch_size_t=self.config.temporal_compression_ratio,
+            patch_size_t=self.config.decoder_patch_size_t,
         )
         if decoded.dtype == ttnn.float32 and width == 16:
             return unpatchify_tiled(decoded, **dims)
@@ -1579,18 +1606,33 @@ class MiniMaxH3Vae:
         Tiles are laid out in *pixel* space and mapped back onto the latent grid, so the
         blend extents are pixel-space too (unlike encode, where they are divided down).
         """
+        return self.decode_clip_deferred(z_BCTHW)()
+
+    def decode_clip_deferred(self, z_BCTHW: torch.Tensor) -> Callable[[], torch.Tensor]:
+        """:meth:`decode_clip` in two halves: the device decode and tile readback now, and the host stitch (a
+        callable) later. A server can run the stitch -- ~0.2 s at 4K, host-only -- while the device decodes the
+        next request. Same bits as :meth:`decode_clip`."""
         self.weight_loader(self.decoder)
         if self.device_stitch:
-            return self._decode_clips_device_stitched([z_BCTHW])[0]
+            out = self._decode_clips_device_stitched([z_BCTHW])[0]
+            return lambda: out
 
         mark = time.perf_counter()
         units = self._latent_tiles(z_BCTHW)
         self._profile["tiling"] += time.perf_counter() - mark
-        decoded = list(self._stream_decoder_units(units))
-        mark = time.perf_counter()
-        out = self._stitch_decoded(decoded, z_BCTHW.shape[-2], z_BCTHW.shape[-1])
-        self._profile["stitch"] += time.perf_counter() - mark
-        return out
+        # The readbacks only: the per-tile unpatchify (~65 ms at 4K) is host work too, so it goes with the stitch.
+        waves = list(self._stream_decoder_units(units, raw=True))
+        latent_shape = tuple(units[0].shape[2:])
+        latent_h, latent_w = z_BCTHW.shape[-2], z_BCTHW.shape[-1]
+
+        def stitch() -> torch.Tensor:
+            decoded = [tile for out, count in waves for tile in self._unpatchify_wave(out, count, latent_shape)]
+            mark = time.perf_counter()
+            out = self._stitch_decoded(decoded, latent_h, latent_w)
+            self._profile["stitch"] += time.perf_counter() - mark
+            return out
+
+        return stitch
 
     def decode_tile_grid(self, latent_height: int, latent_width: int):
         """Public alias for :meth:`_decode_tile_grid`, for callers that need the seam positions.
@@ -1646,6 +1688,10 @@ class MiniMaxH3Vae:
         torch to one thread for the denoise loop's benefit and the host still does the tile
         stitching, unpatchify and temporal blend. The previous limit is restored on the way out.
         """
+        if self.task == "image":
+            # The temporal chunking below assumes `temporal_compression_ratio` pixel frames per latent frame; the
+            # 2D decoder emits one, so this path would decode the wrong frame count.
+            raise ValueError("decode() is the video path; an image (task='image') VAE decodes with decode_clip()")
         if output_type not in OUTPUT_TYPES:
             raise ValueError(f"output_type must be one of {OUTPUT_TYPES}, got {output_type!r}")
         if self.readback_uint8 and self.pixel_denorm is None:
