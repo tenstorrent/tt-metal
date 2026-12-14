@@ -350,8 +350,8 @@ def test_moreh_mean_backward_keepdim_false_last_dims(
     ids=["nc", "w"],
 )
 def test_moreh_mean_fp32_dest_acc_keeps_running_sum_precision(device, input_shape, dim):
-    """With fp32_dest_acc_en the running sum over a long reduced dim stays in fp32: a sum held in a
-    bf16 or Tf32 buffer stops absorbing values in [1, 2) once it reaches 256 or 2^11."""
+    """With fp32_dest_acc_en the running sum over a long reduced dim stays in fp32: a bf16 sum stops absorbing
+    values in [1, 2) once it reaches 256, and a sum reloaded through Tf32 SrcA loses about 2^-11 per reload."""
     torch.manual_seed(0)
     torch_input = torch.rand(input_shape).add_(1.0).bfloat16()
     expected = torch_input.to(torch.float64).mean(dim=dim, keepdim=True)
@@ -366,5 +366,5 @@ def test_moreh_mean_fp32_dest_acc_keeps_running_sum_precision(device, input_shap
 
     fp32_error, default_error = max_error(True), max_error(False)
     logger.info(f"max error: fp32_dest_acc_en={fp32_error:.3e}, off={default_error:.3e}")
-    assert fp32_error <= 2**-7  # one bf16 output rounding step near the mean of 1.5
+    assert fp32_error <= 2**-8  # half a bf16 step in [1, 2): only the output is rounded
     assert fp32_error < default_error / 10
