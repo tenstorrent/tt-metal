@@ -35,3 +35,19 @@ Run 7189 started about 21:01 PST; hand off by about 22:31 PST. Chat was told row
 - Early results at any time: `bash tt-project/t1839/post1839.sh fetch` -> D=/home/smarton/fasth3/data/flash-4step-twothirds: rows-box1839/, logs1839/, viz1839/, crops1839/.
 - Next: read bright.json (rule verdict), flick rows, bg rows (misses > 1.10 where static_frac >= 10 %), view crops1839/<name>-sheet1.jpg / -sheet2.jpg per miss and write swim / more motion; two ROWS notes; dated sections in $D/rows.txt and private/best-timings/FLASH-LEFT.md (Table 2 line 68, row L1 line 196; rows.txt line 9 wording); tp-commit; tp-commit --check; `ttp obligation receipt o908`; result.json (message < 2500 chars, cells rule/job/console-set/brightness/background/tables, no_push).
 - If the run ends first: hand off waiting, retry_when `/home/smarton/fasth3/tt-metal/tt-project/harness/bin/ttp detach --check /home/smarton/fasth3/tt-metal/tt-project/state/runs/7189/post1839.rc`, wake_tier standard.
+
+## 21:45 PST 12-13: reads in, crops still running on the box
+
+- Detached post1839 ended rc 1 at 21:35 PST (`run failed`: the ssh ended), but box1839.sh kept running on
+  yyz2-d30u08 (pids 2543089, cropall 2763098 at 21:44 PST). No rerun needed unless crops.log shows CROPS-FAILED.
+  Next: `bash tt-project/t1839/post1839.sh fetch`, `python3 tt-project/t1839/sum1839.py crops | cut -c1-300`,
+  view `$D/crops1839/<name>-sheet1.jpg` / `-sheet2.jpg` per miss, write verdicts.
+- Brightness (rule a, Y stored, frames 24-240, 10 seeds 42-51): twin 96.09 sd 7.77; arm 93.65 sd 6.56;
+  6-step dense 93.95 sd 6.05; Console 99.24 sd 6.09. Paired arm - twin -2.44, SE 1.68 (brighter on s45, s46);
+  arm - 6-step -0.30 (SE 1.10). None of the three conditions holds -> verdict: within the range.
+  Arm, twin and 6-step all below Console's set mean (-5.6, -3.2, -5.3); Console stores Y 0-255, ours 8-242.
+- Flicker (crf-23, own mask): arm/twin mean 1.17 (0.83-1.47); arm at or under Console on 6 of 10; twin 9 of 10.
+- Background ratio_own, text arm vs twin: 1.06 1.16 0.81 1.17 0.95 0.42 1.32 1.02 0.41 0.81; over 1.10 on s43, s45, s48.
+  Yardstick twin vs 6-step dense: over 1.10 on s43 (1.21), s48 (1.33). First+last (1815 clips): ex4s s42 1.70, s43 1.21.
+- Seconds: twin 9.81, arm 8.59 (1.22 less; 0.59 over 8.0), 6-step 13.96.
+- Left: crops verdicts, ROWS notes, rows.txt dated section, FLASH-LEFT.md lines 68/100/196, o908 receipt, result.json.
