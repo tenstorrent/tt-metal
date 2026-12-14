@@ -5,13 +5,14 @@
 # One 4x8 mesh open by fix1897.py: the Sol route constants moved in place between the prefix sink and explicit sink
 # block sets, and the route program on task 1890's saved device means (arms v6 and v6s). No weights, no render, no
 # transformer. Modelled on t1890/arm1890.sh: same build, venv and environment, less the model and render variables.
+# Then, when 150 s or more are left, the branch's own device test of a named sink (its result is the INTREE line).
 # Codes: 0 done (pytest passed and out/fix.json is there, whatever its rows say), 7 stopped on time, 75 nothing
 # opened, 6 failed.
 set -u
 WHAT=${1:-run}
 T=/mnt/raid/smarton/fasth3-d30u08; Q=$T/t1897
 W=$Q/tree; B=$T/build-a29b7b89691c
-FULL=5d6801a59ed5f448cb4c40ed1efab0a19d775408
+FULL=11272af129835f4622df86a05e2200520be91465
 O=$Q/out; P=f3-k002-
 V6=$T/t1890/out/v6/dump; V6S=$T/t1890/out/v6s/dump; SINK=$T/t1890/in/sink-text_audio-v6.npy
 case $WHAT in
@@ -36,6 +37,10 @@ if [ -e "$Q/DEV.sha256" ]; then
 fi
 mkdir -p "$O" "$Q/home" "$Q/cwd" "$T/tmp/job" || exit 75
 PYT="$T/venv/bin/python -u -m pytest -c $W/pytest.ini --rootdir=$W -p conftest -sv -p no:cacheprovider $Q/bin/fix1897.py -k test_t1897"
+# The candidate's own device test of a named sink (synthetic Q and K, no files): a second step when time is left.
+INT=($T/venv/bin/python -u -m pytest -c $W/pytest.ini --rootdir=$W -sv -p no:cacheprovider
+  $W/models/tt_dit/tests/models/minimax_h3/test_sol_prepass_minimax_h3.py
+  -k "test_sol_prepass_named_sink_in_place and 4x8sp1")
 NOW=$(date +%s); DL=${BROKER_JOB_DEADLINE:-$((NOW + 540))}
 cd "$Q/cwd" || exit 75
 run_env() {
@@ -48,7 +53,12 @@ run_env() {
 }
 if [ "$WHAT" = collect ]; then
   run_env TT_VISIBLE_DEVICES= nice -n 19 timeout -k 10 150 $PYT --collect-only -q 2>&1 | tail -n 6 | cut -c1-300
-  exit "${PIPESTATUS[0]}"
+  rc=${PIPESTATUS[0]}
+  run_env TT_VISIBLE_DEVICES= nice -n 19 timeout -k 10 150 "${INT[@]}" --collect-only -q 2>&1 | tail -n 6 | cut -c1-300
+  rc2=${PIPESTATUS[0]}
+  echo "collect rc $rc and $rc2"
+  [ "$rc" = 0 ] && [ "$rc2" = 0 ]
+  exit
 fi
 if [ -n "${TT_VISIBLE_DEVICES+x}" ]; then
   [ -n "$TT_VISIBLE_DEVICES" ] || { echo "devices are hidden here: nothing opened"; exit 75; }
@@ -76,5 +86,21 @@ echo "--- last 30 lines of $RUNLOG"; tail -n 30 "$RUNLOG" | cut -c1-300
 echo "--- ROW and LIB lines"; grep -a -E '^(ROW|LIB) ' "$RUNLOG"
 echo "t1897 fixture: pytest rc $rc after $(($(date +%s) - NOW)) s; $(rows) rows, $(grep -a -c '^ROW .*"ok": false' "$RUNLOG") not ok; load1 $(cut -d' ' -f1 /proc/loadavg)"
 if [ -e "$O/stop" ] || [ "$rc" = 124 ] || [ "$rc" = 137 ]; then exit 7; fi
-if [ "$rc" = 0 ] && [ -e "$O/fix.json" ]; then exit 0; fi
+if [ "$rc" != 0 ] || [ ! -e "$O/fix.json" ]; then exit 6; fi
+left=$((DL - $(date +%s) - 15))
+if [ "$left" -lt 150 ]; then echo "INTREE not run: only $left s left"; exit 0; fi
+INLOG=$O/intree-$NOW.log
+run_env "$MASK" nice -n 5 timeout --foreground -k 10 "$left" "${INT[@]}" --timeout=$((left - 5)) > "$INLOG" 2>&1 &
+PID=$!
+while kill -0 $PID 2> /dev/null; do
+  sleep 20 &
+  wait $! 2> /dev/null
+  echo "hb $(($(date +%s) - NOW)) s: in-tree test; $(tail -n 1 "$INLOG" 2> /dev/null | cut -c1-140)"
+done
+wait $PID; irc=$?
+echo "--- last 25 lines of $INLOG"; tail -n 25 "$INLOG" | cut -c1-300
+echo "INTREE rc $irc: $(grep -a -E '(passed|failed|error|skipped|deselected).* in [0-9.]+s' "$INLOG" | tail -n 1 | cut -c1-200)"
+if [ -e "$O/stop" ] || [ "$irc" = 124 ] || [ "$irc" = 137 ]; then exit 7; fi
+# 0 passed, 1 a test failed, 4 and 5 nothing ran: the mesh was closed (or never opened). Any other end may have left it open.
+case $irc in 0 | 1 | 4 | 5) exit 0 ;; esac
 exit 6
