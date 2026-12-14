@@ -23,7 +23,6 @@ from PIL import Image, ImageOps
 import ttnn
 
 from ...encoders.qwen3vl.loader_flux3_klein import build_flux3_klein_text_encoder
-from ...models.transformers.flux3_klein.transformer_block_flux3_klein import PAIR_PROJ_OUT_MMRS_CONFIGS
 from ...models.transformers.flux3_klein.transformer_flux3_klein import (
     EARLY_DEPTH,
     IN_CHANNELS,
@@ -268,9 +267,9 @@ class Flux3KleinPipeline:
         self._prompt_encoder = Flux3KleinPromptEncoder(encoder, shared, mesh_device)
 
         self._ccl = CCLManager(mesh_device=mesh_device, num_links=num_links, topology=topology)
-        if (mesh_shape[sp_axis], mesh_shape[tp_axis]) in PAIR_PROJ_OUT_MMRS_CONFIGS:
-            # DP8's (2, 2) groups run their CCLs as lines, but proj_out's reduce-scatter on the TP pair as the fused
-            # 2-device Ring
+        if topology == ttnn.Topology.Linear and mesh_shape[tp_axis] == 2:
+            # A Linear request on a TP pair (DP8's (2, 2) groups) runs every CCL as a line, but proj_out's
+            # reduce-scatter as the fused 2-device Ring
             self._ccl.set_topology(CCLOp.REDUCE_SCATTER, ttnn.Topology.Ring, tp_axis)
         parallel = DiTGParallelConfigNoCFG(
             tensor_parallel=ParallelFactor(factor=mesh_shape[tp_axis], mesh_axis=tp_axis),
