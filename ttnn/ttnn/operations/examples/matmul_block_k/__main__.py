@@ -4,7 +4,7 @@
 """CLI: measure the block-matmul K-loop variants on YOUR matmul shape.
 
     python -m ttnn.operations.examples.matmul_block_k [--variant all] [--mt 8] [--nt 8] [--kt 16]
-                                                      [--subblock 1x1 1x2 1x4 2x2 4x1] [--fidelity LoFi HiFi2 HiFi4]
+                                                      [--subblock 1x1 1x2 1x4 2x2 4x1] [--fidelity LoFi HiFi2 HiFi3 HiFi4]
                                                       [--bf16-dest] [--kernel-iters 10] [--trials 3]
                                                       [--report PATH]
 
@@ -53,7 +53,7 @@ def main():
         default=["1x1", "1x2", "1x4", "2x2", "4x1"],
         help="HxW output subblocks",
     )
-    ap.add_argument("--fidelity", nargs="+", choices=tuple(FIDELITIES), default=["LoFi", "HiFi2", "HiFi4"])
+    ap.add_argument("--fidelity", nargs="+", choices=tuple(FIDELITIES), default=["LoFi", "HiFi2", "HiFi3", "HiFi4"])
     ap.add_argument("--bf16-dest", action="store_true", help="16-bit DEST (8 tiles) instead of fp32 DEST (4 tiles)")
     ap.add_argument("--kernel-iters", type=_positive, default=10, help="in-kernel repeats of the whole matmul")
     ap.add_argument("--trials", type=_positive, default=3, help="measured passes per variant (median)")

@@ -21,7 +21,6 @@ os.environ.setdefault("TT_METAL_PROFILER_MID_RUN_DUMP", "1")
 os.environ.setdefault("TT_METAL_PROFILER_CPP_POST_PROCESS", "1")
 os.environ.setdefault("TT_METAL_LOGGER_LEVEL", "error")
 
-import socket
 import statistics
 import subprocess
 from pathlib import Path
@@ -35,6 +34,7 @@ from tests.ttnn.utils_for_testing import assert_with_pcc
 from ttnn.operations.examples.matmul_block_k import (
     VARIANTS,
     allocate_output,
+    check_l1_fit,
     create_program_descriptor,
     create_sharded_memory_config,
     matmul_block_k,
@@ -52,25 +52,28 @@ KT = int(os.environ.get("MBK_KT", "16"))
 SUBBLOCKS = tuple(
     tuple(int(d) for d in s.split("x")) for s in os.environ.get("MBK_SUBBLOCKS", "1x1,1x2,1x4,2x2,4x1").split(",")
 )
-FIDELITY_LIST = tuple(os.environ.get("MBK_FIDELITIES", "LoFi,HiFi2,HiFi4").split(","))
+FIDELITY_LIST = tuple(os.environ.get("MBK_FIDELITIES", "LoFi,HiFi2,HiFi3,HiFi4").split(","))
 FP32_DEST = os.environ.get("MBK_FP32_DEST", "1") != "0"
 KERNEL_ITERS = int(os.environ.get("MBK_KERNEL_ITERS", "10"))
 TRIALS = int(os.environ.get("MBK_TRIALS", "3"))
 VARIANT_LIST = tuple(os.environ.get("MBK_VARIANTS", ",".join(VARIANTS)).split(","))
-REPORT_PATH = os.environ.get("MBK_REPORT", str(_REPO / "ttnn/ttnn/operations/examples/matmul_block_k/report.md"))
+REPORT_PATH = os.environ.get("MBK_REPORT", "")
 
-# (Mt, Nt, Kt, subblock, fidelity, fp32_dest_acc_en): wide / square / tall subblocks, every fidelity
-# step, both DEST widths.
+# (Mt, Nt, Kt, subblock, fidelity, fp32_dest_acc_en, transpose): wide / square / tall subblocks, every
+# fidelity step, both DEST widths, B tiles transposed in place.
 CORRECTNESS_CASES = (
-    (8, 8, 16, (1, 4), "HiFi2", True),
-    (8, 8, 16, (2, 2), "LoFi", True),
-    (8, 8, 16, (4, 1), "HiFi4", True),
-    (4, 8, 8, (1, 8), "HiFi3", False),
-    (8, 4, 8, (2, 4), "LoFi", False),
+    (8, 8, 16, (1, 4), "HiFi2", True, False),
+    (8, 8, 16, (2, 2), "LoFi", True, False),
+    (8, 8, 16, (4, 1), "HiFi4", True, False),
+    (4, 8, 8, (1, 8), "HiFi3", False, False),
+    (8, 4, 8, (2, 4), "LoFi", False, False),
+    (8, 8, 16, (1, 4), "HiFi2", True, True),
+    (4, 8, 8, (2, 4), "LoFi", False, True),
 )
 
 
-def _make_inputs(device, mt, nt, kt):
+def _make_inputs(device, mt, nt, kt, transpose=False):
+    check_l1_fit(device, mt, nt, kt)
     torch.manual_seed(0)
     a = torch.randn(mt * TILE, kt * TILE, dtype=torch.float32)
     b = torch.randn(kt * TILE, nt * TILE, dtype=torch.float32)
@@ -88,18 +91,22 @@ def _make_inputs(device, mt, nt, kt):
         device=device,
         memory_config=create_sharded_memory_config(kt, nt),
     )
-    ref = a.to(torch.bfloat16).to(torch.float32) @ b.to(torch.bfloat16).to(torch.float32)
+    b_eff = b.reshape(kt, TILE, nt, TILE).transpose(1, 3).reshape(kt * TILE, nt * TILE) if transpose else b
+    ref = a.to(torch.bfloat16).to(torch.float32) @ b_eff.to(torch.bfloat16).to(torch.float32)
     return tt_a, tt_b, ref
 
 
 @pytest.mark.parametrize(
-    "mt, nt, kt, subblock, fidelity, fp32_dest",
+    "mt, nt, kt, subblock, fidelity, fp32_dest, transpose",
     CORRECTNESS_CASES,
-    ids=[f"{m}x{n}x{k}-sb{s[0]}x{s[1]}-{f}-{'fp32' if d else 'bf16'}dest" for m, n, k, s, f, d in CORRECTNESS_CASES],
+    ids=[
+        f"{m}x{n}x{k}-sb{s[0]}x{s[1]}-{f}-{'fp32' if d else 'bf16'}dest{'-transpose' if t else ''}"
+        for m, n, k, s, f, d, t in CORRECTNESS_CASES
+    ],
 )
-def test_matmul_block_k_correctness(device, mt, nt, kt, subblock, fidelity, fp32_dest):
+def test_matmul_block_k_correctness(device, mt, nt, kt, subblock, fidelity, fp32_dest, transpose):
     """Every variant computes C = A @ B, and every variant's C equals the baseline's bit for bit."""
-    tt_a, tt_b, ref = _make_inputs(device, mt, nt, kt)
+    tt_a, tt_b, ref = _make_inputs(device, mt, nt, kt, transpose)
     baseline = None
     for variant in VARIANTS:
         if not variant_supported(variant, device):
@@ -107,7 +114,13 @@ def test_matmul_block_k_correctness(device, mt, nt, kt, subblock, fidelity, fp32
             continue
         out = ttnn.to_torch(
             matmul_block_k(
-                tt_a, tt_b, variant=variant, subblock=subblock, fidelity=fidelity, fp32_dest_acc_en=fp32_dest
+                tt_a,
+                tt_b,
+                variant=variant,
+                subblock=subblock,
+                fidelity=fidelity,
+                fp32_dest_acc_en=fp32_dest,
+                transpose=transpose,
             )
         )
         assert list(out.shape) == list(ref.shape), f"{variant}: {out.shape} != {ref.shape}"
@@ -116,6 +129,34 @@ def test_matmul_block_k_correctness(device, mt, nt, kt, subblock, fidelity, fp32
             baseline = out
         else:
             assert torch.equal(out, baseline), f"{variant} differs from {VARIANTS[0]} (expected bit-identical)"
+
+
+def test_matmul_block_k_rejects_invalid_inputs(device, expect_error):
+    """Inputs the single-core kernel cannot run on fail in validation with a message, not in the allocator or a hang."""
+    mt, nt, kt = 4, 4, 4
+    tt_a, tt_b, _ = _make_inputs(device, mt, nt, kt)
+    a = torch.randn(mt * TILE, kt * TILE)
+    two_core_shard = ttnn.create_sharded_memory_config(
+        shape=(mt * TILE // 2, kt * TILE),
+        core_grid=ttnn.CoreRangeSet([ttnn.CoreRange(ttnn.CoreCoord(0, 0), ttnn.CoreCoord(1, 0))]),
+        strategy=ttnn.ShardStrategy.HEIGHT,
+        orientation=ttnn.ShardOrientation.ROW_MAJOR,
+        use_height_and_width_as_shard_shape=True,
+    )
+    for memory_config in (ttnn.DRAM_MEMORY_CONFIG, ttnn.L1_MEMORY_CONFIG, two_core_shard):
+        bad_a = ttnn.from_torch(
+            a, dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=device, memory_config=memory_config
+        )
+        with expect_error(ValueError, "must be one L1 shard on core"):
+            matmul_block_k(bad_a, tt_b)
+    bad_a = ttnn.from_torch(
+        a.reshape(1, 1, mt * TILE, kt * TILE), dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=device
+    )
+    with expect_error(ValueError, "must be 2-D"):
+        matmul_block_k(bad_a, tt_b)
+    with expect_error(ValueError, "of one core's L1"):
+        check_l1_fit(device, 8, 8, 64)
+    assert ttnn.to_torch(matmul_block_k(tt_a, tt_b)).shape == (mt * TILE, nt * TILE)
 
 
 def _read_kernel_ns(device):
@@ -189,7 +230,7 @@ def test_matmul_block_k_device_perf(device):
 
     arch = os.environ.get("ARCH_NAME", str(device.arch()))
     header = (
-        f"matmul_block_k  box={socket.gethostname()}  arch={arch}  sha={_git_sha()}  cores=1  "
+        f"matmul_block_k  box={ttnn.cluster.get_cluster_type().name}  arch={arch}  sha={_git_sha()}  cores=1  "
         f"placement=single-core sharded-L1  M={MT}t N={NT}t K={KT}t  DEST={'fp32' if FP32_DEST else 'bf16'}  "
         f"kernel-iters={KERNEL_ITERS} (steady-state)  N={TRIALS} (median)"
     )

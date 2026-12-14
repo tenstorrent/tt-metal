@@ -20,6 +20,7 @@ delta is the matmul's own unpack/math cost. See README.md.
 import ttnn
 
 TILE = 32
+BF16_TILE_BYTES = TILE * TILE * 2
 CB_A = 0
 CB_B = 1
 CB_C = 16
@@ -55,6 +56,7 @@ void kernel_main() {
     constexpr uint32_t kernel_iters = get_compile_time_arg_val(5);
     constexpr bool k_steps_call = get_compile_time_arg_val(6) != 0;
     constexpr bool row_mop = get_compile_time_arg_val(7) != 0;
+    constexpr uint32_t transpose = get_compile_time_arg_val(8);
     constexpr uint32_t cb_a = 0, cb_b = 1, cb_c = 16;
     constexpr uint32_t a_tiles = Mt * Kt, b_tiles = Kt * Nt, c_tiles = Mt * Nt;
 
@@ -66,7 +68,7 @@ void kernel_main() {
     cb_wait_front(cb_b, b_tiles);
 
     compute_kernel_hw_startup<SrcOrder::Reverse>(cb_a, cb_b, cb_c);
-    matmul_block_init<row_mop>(cb_a, cb_b, /*transpose=*/0, /*ct_dim=*/sb_w, /*rt_dim=*/sb_h, /*kt_dim=*/Kt);
+    matmul_block_init<row_mop>(cb_a, cb_b, transpose, /*ct_dim=*/sb_w, /*rt_dim=*/sb_h, /*kt_dim=*/Kt);
 
     for (uint32_t iter = 0; iter < kernel_iters; ++iter) {
         cb_reserve_back(cb_c, c_tiles);
@@ -77,10 +79,10 @@ void kernel_main() {
                 tile_regs_acquire();
                 if constexpr (k_steps_call) {
                     matmul_block_k<row_mop>(
-                        cb_a, cb_b, in0_index, in1_index, 0, false, sb_w, sb_h, Kt, /*k_steps=*/Kt, /*in1_k_stride=*/Nt);
+                        cb_a, cb_b, in0_index, in1_index, 0, transpose, sb_w, sb_h, Kt, /*k_steps=*/Kt, /*in1_k_stride=*/Nt);
                 } else {
                     for (uint32_t k = 0; k < Kt; ++k) {
-                        matmul_block<row_mop>(cb_a, cb_b, in0_index + k, in1_index + k * Nt, 0, false, sb_w, sb_h, Kt);
+                        matmul_block<row_mop>(cb_a, cb_b, in0_index + k, in1_index + k * Nt, 0, transpose, sb_w, sb_h, Kt);
                     }
                 }
                 tile_regs_commit();
@@ -125,8 +127,33 @@ def dest_tiles(fp32_dest_acc_en):
     return 4 if fp32_dest_acc_en else 8
 
 
+def l1_footprint(mt, nt, kt):
+    """Bytes of A, B and C (bfloat16 tiles) in one core's L1."""
+    return (mt * kt + kt * nt + mt * nt) * BF16_TILE_BYTES
+
+
+def check_l1_fit(device, mt, nt, kt):
+    budget = ttnn._ttnn.reports.get_device_info(device).l1_bank_size
+    need = l1_footprint(mt, nt, kt)
+    if need > budget:
+        raise ValueError(
+            f"matmul_block_k: A, B and C need {need} B of one core's L1 (Mt={mt}, Nt={nt}, Kt={kt}), "
+            f"the device has {budget} B; reduce Mt, Nt or Kt"
+        )
+
+
 def variant_supported(variant, device):
     return variant not in ROW_MOP_VARIANTS or ttnn.device.is_blackhole(device)
+
+
+def _single_core_shard(t):
+    mc = t.memory_config()
+    return (
+        t.is_sharded()
+        and mc.buffer_type == ttnn.BufferType.L1
+        and mc.shard_spec.grid == _single_core()
+        and list(mc.shard_spec.shape) == list(t.shape)
+    )
 
 
 def validate(a, b, *, variant, subblock, fidelity, fp32_dest_acc_en):
@@ -137,8 +164,14 @@ def validate(a, b, *, variant, subblock, fidelity, fp32_dest_acc_en):
     if fidelity not in FIDELITIES:
         raise ValueError(f"matmul_block_k: fidelity must be one of {tuple(FIDELITIES)}, got {fidelity!r}")
     for name, t in (("A", a), ("B", b)):
+        if len(t.shape) != 2 or any(d % TILE for d in t.shape):
+            raise ValueError(f"matmul_block_k: {name} must be 2-D with tile-aligned dims, got {t.shape}")
         if t.dtype != ttnn.bfloat16 or t.layout != ttnn.TILE_LAYOUT:
             raise ValueError(f"matmul_block_k: {name} must be bfloat16 TILE_LAYOUT")
+        if not _single_core_shard(t):
+            raise ValueError(
+                f"matmul_block_k: {name} must be one L1 shard on core (0, 0); use create_sharded_memory_config"
+            )
     if list(a.shape)[1] != list(b.shape)[0]:
         raise ValueError(f"matmul_block_k: inner dims must match, got A={a.shape} B={b.shape}")
     sb_h, sb_w = subblock
@@ -146,13 +179,15 @@ def validate(a, b, *, variant, subblock, fidelity, fp32_dest_acc_en):
         raise ValueError(
             f"matmul_block_k: subblock {sb_h}x{sb_w} exceeds the DEST budget of {dest_tiles(fp32_dest_acc_en)} tiles"
         )
-    Mt, Nt = list(a.shape)[0] // TILE, list(b.shape)[1] // TILE
+    Mt, Kt = list(a.shape)[0] // TILE, list(a.shape)[1] // TILE
+    Nt = list(b.shape)[1] // TILE
     if Mt % sb_h or Nt % sb_w:
         raise ValueError(f"matmul_block_k: Mt={Mt}, Nt={Nt} must be multiples of subblock {sb_h}x{sb_w}")
+    check_l1_fit(a.device(), Mt, Nt, Kt)
 
 
 def create_program_descriptor(
-    a, b, c, *, variant, subblock=(1, 4), fidelity="HiFi2", fp32_dest_acc_en=True, kernel_iters=1
+    a, b, c, *, variant, subblock=(1, 4), fidelity="HiFi2", fp32_dest_acc_en=True, kernel_iters=1, transpose=False
 ):
     validate(a, b, variant=variant, subblock=subblock, fidelity=fidelity, fp32_dest_acc_en=fp32_dest_acc_en)
     sb_h, sb_w = subblock
@@ -164,7 +199,7 @@ def create_program_descriptor(
         kernel_source=_MATMUL_KERNEL,
         source_type=ttnn.KernelDescriptor.SourceType.SOURCE_CODE,
         core_ranges=_single_core(),
-        compile_time_args=[Mt, Nt, Kt, sb_h, sb_w, kernel_iters, int(k_steps_call), int(row_mop)],
+        compile_time_args=[Mt, Nt, Kt, sb_h, sb_w, kernel_iters, int(k_steps_call), int(row_mop), int(transpose)],
         config=ttnn.ComputeConfigDescriptor(
             fp32_dest_acc_en=fp32_dest_acc_en, math_fidelity=FIDELITIES[fidelity], math_approx_mode=False
         ),
@@ -189,12 +224,22 @@ def allocate_output(a, b):
 
 
 def matmul_block_k(
-    a, b, *, variant="block_k", subblock=(1, 4), fidelity="HiFi2", fp32_dest_acc_en=True, kernel_iters=1
+    a,
+    b,
+    *,
+    variant="block_k",
+    subblock=(1, 4),
+    fidelity="HiFi2",
+    fp32_dest_acc_en=True,
+    kernel_iters=1,
+    transpose=False,
 ):
     """C = A @ B on one core, all operands sharded in L1. `variant` picks how the K loop reaches the
-    LLK (see VARIANTS). Every variant produces the same C, bit for bit."""
+    LLK (see VARIANTS). Every variant produces the same C, bit for bit. `transpose` transposes each
+    32x32 tile of B in place before the multiply."""
     if kernel_iters < 1:
         raise ValueError("matmul_block_k: kernel_iters must be >= 1")
+    validate(a, b, variant=variant, subblock=subblock, fidelity=fidelity, fp32_dest_acc_en=fp32_dest_acc_en)
     c = allocate_output(a, b)
     descriptor = create_program_descriptor(
         a,
@@ -205,5 +250,6 @@ def matmul_block_k(
         fidelity=fidelity,
         fp32_dest_acc_en=fp32_dest_acc_en,
         kernel_iters=kernel_iters,
+        transpose=transpose,
     )
     return ttnn.generic_op([a, b, c], descriptor)

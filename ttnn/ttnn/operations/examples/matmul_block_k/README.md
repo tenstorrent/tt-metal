@@ -1,7 +1,7 @@
 # matmul_block_k — one LLK call for a block matmul's K loop, and the Blackhole row MOP
 
 **Difficulty:** ⭐ T1  ·  **Concept(s):** K-step batching (`matmul_block` per K step vs one `matmul_block_k`) × the row MOP
-**First profiled on:** `bh-qbge-21-special-malimpic-for-reservation-181347` · BH (p300c) · 2026-12-09 · `ed68f488ef2`
+**First profiled on:** BH p300c · 2026-12-09 · `ed68f488ef2`
 
 > Reading order: [`../master.md`](../master.md) → **this file** → run the CLI, and read the code only if you need to.
 
@@ -53,7 +53,7 @@ python -m ttnn.operations.examples.matmul_block_k [options]
 | `--mt` / `--nt` | int | `8` / `8` | output size in tiles |
 | `--kt` | int | `16` | inner dimension in tiles = K steps per subblock |
 | `--subblock` | `HxW…` | `1x1 1x2 1x4 2x2 4x1` | output subblocks to sweep (must fit DEST) |
-| `--fidelity` | `{LoFi,HiFi2,HiFi3,HiFi4}…` | `LoFi HiFi2 HiFi4` | math fidelities to sweep |
+| `--fidelity` | `{LoFi,HiFi2,HiFi3,HiFi4}…` | `LoFi HiFi2 HiFi3 HiFi4` | math fidelities to sweep |
 | `--bf16-dest` | flag | off | 16-bit DEST (8 tiles) instead of fp32 DEST (4 tiles) |
 
 ```bash
@@ -67,7 +67,7 @@ python -m ttnn.operations.examples.matmul_block_k --variant block_loop block_k_r
 (bf16 DEST, `1×8` and `2×4` subblocks).
 
 ```
-matmul_block_k  box=bh-qbge-21…  arch=BH  cores=1  single-core sharded-L1  M=8t N=8t K=16t  fp32 DEST  kernel-iters=10  N=3
+matmul_block_k  box=p300c  arch=BH  cores=1  single-core sharded-L1  M=8t N=8t K=16t  fp32 DEST  kernel-iters=10  N=3
   block_loop = ns per C = A @ B (1024 tile-matmuls); the rest are speedups over it; std 0.0% on every row
   subblock fidelity  MVMULs/call  block_loop  block_k  block_loop_row_mop  block_k_row_mop
   1x1      LoFi          16          21645    1.134x        0.863x             1.134x
@@ -139,7 +139,7 @@ matmul_block_k<row_mop>(in0, in1, in0_idx, in1_idx, dst, transpose, ct, rt, kt, 
 
 ## Run the predefined sweep (regenerates `report.md`)
 ```bash
-scripts/run_safe_pytest.sh --run-all \
+MBK_REPORT=ttnn/ttnn/operations/examples/matmul_block_k/report.md scripts/run_safe_pytest.sh --run-all \
     tests/ttnn/unit_tests/operations/examples/test_matmul_block_k.py::test_matmul_block_k_device_perf
 
 # report_bf16_dest.md
@@ -154,5 +154,5 @@ TT_METAL_DEVICE_PROFILER=0 scripts/run_safe_pytest.sh --dev --run-all \
 ```
 
 ## Code
-`program_descriptor_with_inline_kernels.py` holds one compute kernel; compile-time args pick the K-step call
-and `row_mop`. The variants differ only in the `if constexpr (k_steps_call)` block of the subblock loop.
+`program_descriptor_with_inline_kernels.py` holds one compute kernel; compile-time args pick the K-step call,
+`row_mop` and `transpose`. The variants differ only in the `if constexpr (k_steps_call)` block of the subblock loop.

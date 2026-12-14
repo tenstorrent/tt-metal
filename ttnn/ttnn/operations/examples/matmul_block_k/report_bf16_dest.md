@@ -1,6 +1,6 @@
 # matmul_block_k — device report
 
-matmul_block_k  box=bh-qbge-21-special-malimpic-for-reservation-181347  arch=Arch.BLACKHOLE  sha=ed68f488ef2  cores=1  placement=single-core sharded-L1  M=8t N=8t K=16t  DEST=bf16  kernel-iters=10 (steady-state)  N=3 (median)
+matmul_block_k  box=p300c  arch=Arch.BLACKHOLE  sha=ed68f488ef2  cores=1  placement=single-core sharded-L1  M=8t N=8t K=16t  DEST=bf16  kernel-iters=10 (steady-state)  N=3 (median)
 
 - per subblock: 16 K steps accumulated in DEST, then packed; 1024 tile-matmuls per iteration
 - metric: DEVICE KERNEL DURATION [ns] / kernel-iters (ns per full C = A @ B), median; ±% = pstdev/median
