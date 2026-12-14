@@ -8,7 +8,14 @@ A QuietBox 2 is 4 Blackhole chips in a closed ring with 2 Ethernet links per edg
 decode / DFlash all-reduces) run their ring on it. A Galaxy's 32 chips form a grid with 2 links per edge, and any 2 x 2
 square of it is such a ring (a plain row of 4 is not: no link closes it). find_rings tiles the Galaxy with disjoint
 squares (8 of them), read from the cluster descriptor, and replica_env opens one process on one of them as a QuietBox 2:
-TT_VISIBLE_DEVICES = its chips, the P300 x 2 mesh graph descriptor.
+TT_VISIBLE_DEVICES = its chips' PCI addresses, the P300 x 2 mesh graph descriptor.
+
+The rings use only chip pairs joined by exactly 2 links. A Galaxy can also have a few pairs joined by 4, and a ring on
+one of them hung in its first all-gather (the P300 x 2 mesh graph descriptor has 2 links per edge).
+
+TT_VISIBLE_DEVICES gets PCI addresses (BDFs), not chip ids. The cluster descriptor numbers the chips in BDF order, but
+an integer in TT_VISIBLE_DEVICES is a position in the /dev/tenstorrent numbering, which can differ (after a reset, for
+example), and then a replica opens chips that are not a ring.
 
 Each replica process is pinned to its own share of the host's cores, and its torch / OpenMP thread pools are capped to
 that share: unpinned, 8 processes x 64 threads oversubscribe the host and every replica's DFlash rounds slow down
@@ -43,11 +50,16 @@ def chip_links(cluster_descriptor=None):
     return {chip: dict(n) for chip, n in links.items()}
 
 
+def chip_bdfs(cluster_descriptor):
+    """{chip: its PCI address (BDF)} from the cluster descriptor (tt_umd), for TT_VISIBLE_DEVICES."""
+    return dict(cluster_descriptor.get_chip_pci_bdfs())
+
+
 def find_rings(links, ring_links=RING_LINKS):
     """Disjoint 2 x 2 rings covering every chip of `links` ({chip: {neighbour: links}}), each a sorted chip list, the
-    rings sorted by their first chip; [] if the chips do not tile into rings (an edge counts with >= ring_links links).
-    """
-    adj = {c: {n for n, k in nbrs.items() if k >= ring_links} for c, nbrs in links.items()}
+    rings sorted by their first chip; [] if the chips do not tile into rings (an edge counts only with exactly
+    ring_links links)."""
+    adj = {c: {n for n, k in nbrs.items() if k == ring_links} for c, nbrs in links.items()}
     squares = set()
     for a in adj:  # 4-cycles a - b - c - d - a
         for b, d in itertools.combinations(sorted(adj[a]), 2):
@@ -81,13 +93,13 @@ def cpu_shares(n, cpus=None):
     return [cpus[i * k : (i + 1) * k] for i in range(n)]
 
 
-def replica_env(ring, cpus, base_env=None, tt_metal_home=None):
-    """The environment of the replica process on `ring` (its chips) pinned to `cpus`."""
+def replica_env(ring, cpus, bdfs, base_env=None, tt_metal_home=None):
+    """The environment of the replica process on `ring` (its chips; bdfs: {chip: PCI address}) pinned to `cpus`."""
     env = dict(os.environ if base_env is None else base_env)
     home = Path(tt_metal_home or env.get("TT_METAL_HOME") or Path(__file__).parents[4])
     threads = str(len(cpus))
     env.update(
-        TT_VISIBLE_DEVICES=",".join(str(c) for c in ring),
+        TT_VISIBLE_DEVICES=",".join(bdfs[c] for c in ring),
         TT_MESH_GRAPH_DESC_PATH=str(home / MESH_GRAPH_DESCRIPTOR),
         OMP_NUM_THREADS=threads,
         MKL_NUM_THREADS=threads,

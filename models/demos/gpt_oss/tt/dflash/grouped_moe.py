@@ -40,8 +40,8 @@ MAXS = 8  # slots per expert (256 rows); the down's A_g block (an expert with mo
 
 def max_slots(rows):
     """The slots of a rows-row pass: rows x 5 / 32 + 31 at most routed (each expert's last slot partly full) + the bias
-    slot, a multiple of X_g's core rows (8; more than 256 rows: 10, xg_rows); 72 up to 256 rows, 120 at 512, 200 at
-    1024."""
+    slot, rounded up to a multiple of 8 (the combine's 8-tile K blocks; X_g's 8 core rows) and, for more than 256 rows,
+    of 40 (also X_g's 10 core rows there, xg_rows); 72 up to 256 rows, 120 at 512, 200 at 1024."""
     m = 8 if rows <= 256 else 40
     return max(MAX_SLOTS, -(-(rows * 5 // TILE + 32) // m) * m)
 
@@ -196,8 +196,8 @@ class GroupedMoE:
 
     def _pass_configs(self, rows):
         """The row-count-dependent matmul configs: gather [S x 32, rows] x [rows, hidden]: 10 x xr cores, S / xr x 9
-        output tiles each; combine [rows, S x 32] x [S x 32, hidden]: 10 x gy cores (gy = rows / 32 up to 8), rows / 32 / gy x
-        9 output tiles each, 8-tile K blocks."""
+        output tiles each; combine [rows, S x 32] x [S x 32, hidden]: 10 x gy cores (gy = rows / 32 up to 8),
+        rows / 32 / gy x 9 output tiles each, 8-tile K blocks."""
         kt_r, pm = rows // TILE, self.S // self.xr
         # the gather's K blocks: all the rows up to 256; more rows: blocks small enough for the double-buffered in0
         bw = kt_r if kt_r <= 8 else max(d for d in range(1, 9) if kt_r % d == 0 and pm * d <= 56)
@@ -316,8 +316,9 @@ class GroupedMoE:
             ttnn.KernelDescriptor(
                 kernel_source=str(KERNEL_DIR / "gmoe_gu_reader.cpp"), core_ranges=cores, compile_time_args=rct,
                 runtime_args=[], common_runtime_args=rca,
-                defines=[("GMOE_DEPTH", str(GU_DEPTH)), ("GMOE_INFLIGHT", str(GU_INFLIGHT)), ("GMOE_SPLIT", str(GU_SPLIT)), ("GMOE_XG_ARG", str(xg_arg)),
-                         ("GMOE_XG_SX", "10"), ("GMOE_XG_RS", str(self.S // self.xr)), ("GMOE_XG_R", str(self.xr))]
+                defines=[("GMOE_DEPTH", str(GU_DEPTH)), ("GMOE_INFLIGHT", str(GU_INFLIGHT)),
+                         ("GMOE_SPLIT", str(GU_SPLIT)), ("GMOE_XG_ARG", str(xg_arg)), ("GMOE_XG_SX", "10"),
+                         ("GMOE_XG_RS", str(self.S // self.xr)), ("GMOE_XG_R", str(self.xr))]
                 + gmajor + mcast,
                 config=dm(processor=ttnn.DataMovementProcessor.RISCV_0, noc=ttnn.NOC.NOC_0, noc_mode=ttnn.NOC_MODE.DM_DYNAMIC_NOC),
             ),
@@ -342,7 +343,7 @@ class GroupedMoE:
             self._cb(cb_b, ttnn.bfloat16, 2048, GU_DEPTH * 2, cores),
             self._cb(cb_out, ttnn.bfloat8_b, 1088, 4, cores),
         ]
-        sems = [ttnn.SemaphoreDescriptor(0, ttnn.CoreType.WORKER, cores, 0)] if mcast else []
+        sems = [ttnn.SemaphoreDescriptor(0, ttnn.CoreType.WORKER, cores, 0)]  # (the multicast's, gmoe_mcast.hpp)
         ttnn.generic_op(io + [self.ag], ttnn.ProgramDescriptor(kernels=kernels, semaphores=sems, cbs=cbs))
 
     def _grid_nocs(self):
@@ -391,8 +392,8 @@ class GroupedMoE:
             self._cb(cb_w, ttnn.bfloat4_b, 576, DN_DEPTH * self.ku, cores),
             self._cb(cb_out, ttnn.bfloat8_b, 1088, 8, cores),
         ]
-        # (the gate|up's in0 multicast for the down's A_g blocks: 29.03 -> 29.09 ms per round at 128 users; its blocks are
-        # small, the leader's write barrier costs more than the contention it saves)
+        # (the gate|up's in0 multicast for the down's A_g blocks: 29.03 -> 29.09 ms per round at 128 users; its blocks
+        # are small, the leader's write barrier costs more than the contention it saves)
         ttnn.generic_op(io + [yg], ttnn.ProgramDescriptor(kernels=kernels, semaphores=[], cbs=cbs))
 
     def combine(self):

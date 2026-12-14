@@ -304,7 +304,8 @@ class _ResNorm:
             ttnn.KernelDescriptor(
                 kernel_source=str(KERNEL_DIR / "resnorm_reader.cpp"), core_ranges=cores, compile_time_args=reader_ct,
                 runtime_args=[], common_runtime_args=reader_args + self.ar_noc + [t.buffer_address() for t in ys[1:]],
-                defines=defines + ([("RN_YPARTS", str(len(ys))), ("RN_YPART_ARG", str(len(reader_args) + len(self.ar_noc))),
+                defines=defines + ([("RN_YPARTS", str(len(ys))),
+                                    ("RN_YPART_ARG", str(len(reader_args) + len(self.ar_noc))),
                                     ("RN_YPART_RT", str(ys[0].shape[-2] // TILE))] if len(ys) > 1 else []),
                 config=dm(processor=ttnn.DataMovementProcessor.RISCV_1, noc=ttnn.NOC.NOC_0),
             ),

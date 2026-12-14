@@ -99,7 +99,7 @@ void kernel_main() {
     if (u0 < u1) {
         uint32_t e, g, j;
         gmoe::fine_unit(p, NU, u0, e, g, j);
-        const uint32_t ug0 = u0 - j, ug1 = ug0 + NU;  // the group's fine units (j fastest)
+        const uint32_t ug0 = u0 - j, ug1 = ug0 + NU;    // the group's fine units (j fastest)
         mc = gmoe::mcast_role(c, NC, [&](uint32_t k) {  // core k's units start in the group
             uint32_t a, b;
             gmoe::unit_range_fine(p, NU, WC, CC, k, NC, a, b);

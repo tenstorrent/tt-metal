@@ -32,7 +32,7 @@ MIN_OVERLAP = 0.9  # the replicas' common timed interval / their longest timed w
 
 
 def galaxy_rings():
-    """The Galaxy's 2 x 2 rings, or skip (not a Blackhole Galaxy / no tt_umd)."""
+    """(The Galaxy's 2 x 2 rings, {chip: PCI address}), or skip (not a Blackhole Galaxy / no tt_umd)."""
     try:
         import tt_umd
 
@@ -45,17 +45,20 @@ def galaxy_rings():
     rings = galaxy_dp.find_rings(galaxy_dp.chip_links(cluster))
     if not rings:
         pytest.skip("the Galaxy's chips do not tile into 2 x 2 rings with 2 links per edge")
-    return rings
+    bdfs = galaxy_dp.chip_bdfs(cluster)
+    if not all(c in bdfs for r in rings for c in r):
+        pytest.skip("not every chip is on PCIe (TT_VISIBLE_DEVICES selects the replicas' chips by PCI address)")
+    return rings, bdfs
 
 
-def run_replicas(rings, cpus, users, out_dir):
+def run_replicas(rings, cpus, bdfs, users, out_dir):
     """Run test_dflash_batched (users_<users>) on each ring at once, their timed rounds started together (a barrier);
     returns [(returncode, result or None, log)]. On any failure the replicas still running are terminated (then
     killed), so that none keeps its ring's chips."""
     procs = []
     try:
         for i, (ring, share) in enumerate(zip(rings, cpus)):
-            env = galaxy_dp.replica_env(ring, share)
+            env = galaxy_dp.replica_env(ring, share, bdfs)
             env[RESULT_ENV] = str(out_dir / f"replica{i}.json")
             env[BARRIER_ENV] = f"{len(rings)}:{out_dir / 'barrier'}"
             log = out_dir / f"replica{i}.log"
@@ -102,7 +105,7 @@ def common_interval(windows):
 @pytest.mark.timeout(7200)
 @pytest.mark.parametrize("users", [32, 64, 128, 256], ids=["users_32", "users_64", "users_128", "users_256"])
 def test_dflash_galaxy_dp(users, tmp_path):
-    rings = galaxy_rings()
+    rings, bdfs = galaxy_rings()
     n = min(len(rings), int(os.getenv("GALAXY_DP_REPLICAS", len(rings))))
     rings = rings[:n]
     cpus = galaxy_dp.cpu_shares(n)
@@ -111,11 +114,11 @@ def test_dflash_galaxy_dp(users, tmp_path):
     if os.getenv("GALAXY_DP_WARM", "1") == "1":  # compile the programs once
         warm = tmp_path / "warm"
         warm.mkdir()
-        ((rc, _, log),) = run_replicas(rings[:1], [cpus[0]], users, warm)
+        ((rc, _, log),) = run_replicas(rings[:1], [cpus[0]], bdfs, users, warm)
         assert rc == 0, f"warm-up replica failed:\n{log.read_text()[-4000:]}"
 
     t = time.perf_counter()
-    results = run_replicas(rings, cpus, users, tmp_path)
+    results = run_replicas(rings, cpus, bdfs, users, tmp_path)
     wall = time.perf_counter() - t
     for i, (rc, res, log) in enumerate(results):
         assert rc == 0 and res is not None, f"replica {i} on {rings[i]} failed:\n{log.read_text()[-4000:]}"

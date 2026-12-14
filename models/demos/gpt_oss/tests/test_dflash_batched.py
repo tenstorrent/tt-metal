@@ -3,8 +3,9 @@
 
 """Batched DFlash (tt/dflash/batched.py BatchedDFlashRunner): greedy DFlash for 32 / 64 / 128 / 256 users on the
 batched decode model, every user's block of rows in one pass (32 users: 8-row blocks, a 256-row pass; 64: 4-row blocks,
-256 rows; 128: 4-row blocks, a 512-row pass; 256: 2-row blocks, 512 rows). Each user's prompt is the demo's chat-template book prompt (256 tokens, its book cut at offset 997 p, 32
-distinct prompts; user u reads prompt u % 32's K / V blocks). Checks the DFlash tokens against the target's own greedy
+256 rows; 128: 4-row blocks, a 512-row pass; 256: 2-row blocks, 512 rows). Each user's prompt is the demo's
+chat-template book prompt (256 tokens, its book cut at offset 997 p, 32 distinct prompts; user u reads prompt u % 32's
+K / V blocks). Checks the DFlash tokens against the target's own greedy
 decode, teacher-forced (the batch-32 decode fed DFlash's tokens, its argmax at every position compared with DFlash's
 next token; the first and last 32-user groups), and the mean accepted tokens per round; logs the tokens / s / user.
 

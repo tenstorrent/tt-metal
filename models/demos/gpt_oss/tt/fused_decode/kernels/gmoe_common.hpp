@@ -5,7 +5,7 @@
 //
 // Every row is routed to K_SEL (on a BF16 tie K_SEL + 1) of the E experts (gmoe_route.cpp). Expert e's routed rows (in
 // row order) fill tiles[e] = ceil(count / 32) consecutive 32-row slots starting at slot base[e] (slots in expert
-// order, at most ROWS * (K_SEL + 1) / 32 + E = 72). Every op of the grouped MoE
+// order, at most ROWS * (K_SEL + 1) / 32 + E: 72 at 256 rows, 112 at 512, 192 at 1024). Every op of the grouped MoE
 // gets this plan from the route op's table (gmoe_route.cpp; recomputing it from the ids takes ~13 us on a RISC).
 //
 // Work units: unit u = e * NU + j (expert e, column tile j of NU); a unit of an expert with slots costs wc + slots * cc
@@ -21,7 +21,7 @@ constexpr uint32_t E = 32;
 #ifndef GMOE_ROWS
 #define GMOE_ROWS 256
 #endif
-constexpr uint32_t ROWS = GMOE_ROWS;  // rows of the routed pass (gmoe_route.cpp; 32 .. 256)
+constexpr uint32_t ROWS = GMOE_ROWS;  // rows of the routed pass (gmoe_route.cpp; 32 .. 1024)
 constexpr uint32_t K_SEL = 4;
 constexpr uint32_t K_IDS = K_SEL + 1;  // the router's ids per row (top-k + 1: a BF16 tie routes k + 1 experts)
 
@@ -83,8 +83,9 @@ inline void unit_range(
 
 // Fine units (the gate|up of 512 / 1024-row passes, GMOE_GU_GMAJOR): unit (e, g, j) = expert e's slot group g (GROUP
 // slots, the last one partial) x column tile j, numbered expert-major, then group, then column (a core's consecutive
-// units share a group's rows of X_g). A unit costs wc + its group's slots x cc: a big expert spreads over cores group by
-// group instead of in units of all its slots (busiest core 23-30 slots vs 20-21 with the routing of a real 512-row pass).
+// units share a group's rows of X_g). A unit costs wc + its group's slots x cc: a big expert spreads over cores group
+// by group instead of in units of all its slots (busiest core 23-30 slots vs 20-21 with the routing of a real 512-row
+// pass).
 constexpr uint32_t GROUP = 4;
 inline uint32_t groups(uint32_t m) { return (m + GROUP - 1) / GROUP; }
 inline uint32_t group_slots(uint32_t m, uint32_t g) { return m - g * GROUP < GROUP ? m - g * GROUP : GROUP; }
@@ -120,8 +121,9 @@ inline void unit_range_fine(
         }
     }
     u0 = find_unit_fine(p, NU, wc, cc, static_cast<uint32_t>((static_cast<uint64_t>(total) * c) / NC));
-    u1 = c + 1 == NC ? units
-                     : find_unit_fine(p, NU, wc, cc, static_cast<uint32_t>((static_cast<uint64_t>(total) * (c + 1)) / NC));
+    u1 = c + 1 == NC
+             ? units
+             : find_unit_fine(p, NU, wc, cc, static_cast<uint32_t>((static_cast<uint64_t>(total) * (c + 1)) / NC));
 }
 
 // fine unit u -> (e, g, j)
