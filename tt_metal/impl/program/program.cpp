@@ -1016,6 +1016,36 @@ std::vector<std::string> ProgramImpl::get_registered_global_semaphore_parameter_
     return names;
 }
 
+void ProgramImpl::register_mesh_socket_parameter(
+    const std::string& name, const distributed::MeshDevice& device, const distributed::MeshCoordinateRange& devices) {
+    if (!metal2_registry_) {
+        metal2_registry_ = Metal2NameRegistry{};
+    }
+    const auto [it, inserted] = metal2_registry_->mesh_socket_parameters.try_emplace(
+        name, RegisteredMeshSocketParameter{.device = &device, .devices = devices});
+    TT_FATAL(inserted, "Duplicate MeshSocket parameter name: {}", name);
+}
+
+const ProgramImpl::RegisteredMeshSocketParameter* ProgramImpl::get_mesh_socket_parameter(
+    const std::string& name) const {
+    if (!metal2_registry_) {
+        return nullptr;
+    }
+    auto it = metal2_registry_->mesh_socket_parameters.find(name);
+    return it == metal2_registry_->mesh_socket_parameters.end() ? nullptr : &it->second;
+}
+
+std::vector<std::string> ProgramImpl::get_registered_mesh_socket_parameter_names() const {
+    std::vector<std::string> names;
+    if (metal2_registry_) {
+        names.reserve(metal2_registry_->mesh_socket_parameters.size());
+        for (const auto& [name, parameter] : metal2_registry_->mesh_socket_parameters) {
+            names.push_back(name);
+        }
+    }
+    return names;
+}
+
 detail::BoundTensorFootprint detail::make_bound_tensor_footprint(const MeshTensor& tensor) {
     const auto& mesh_buffer = tensor.mesh_buffer();
     return BoundTensorFootprint{

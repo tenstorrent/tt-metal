@@ -411,6 +411,13 @@ void Kernel::process_global_semaphore_binding_handles(
     }
 }
 
+void Kernel::process_mesh_socket_binding_handles(
+    std::function<void(const std::string& accessor_name, uint32_t addr_crta_word)> callback) const {
+    for (const auto& handle : this->mesh_socket_binding_handles_) {
+        callback(handle.accessor_name, handle.addr_crta_word);
+    }
+}
+
 void Kernel::process_fabric_connection_binding_handles(
     std::function<void(const std::string& accessor_name, uint32_t rta_word, uint32_t num_targets)> callback) const {
     for (const auto& handle : this->fabric_connection_binding_handles_) {
@@ -823,6 +830,13 @@ uint64_t Kernel::compute_hash() const {
     // token. The parameter name is omitted, as it does not appear in the generated headers.
     hasher.update(static_cast<uint64_t>(this->global_semaphore_binding_handles_.size()));
     for (const auto& handle : this->global_semaphore_binding_handles_) {
+        hasher.update(handle.accessor_name);
+        hasher.update(static_cast<uint64_t>(handle.addr_crta_word));
+    }
+    // MeshSocket binding handles: the address word index is baked into the generated `mesh_socket::` token. The
+    // parameter name is omitted, as it does not appear in the generated headers.
+    hasher.update(static_cast<uint64_t>(this->mesh_socket_binding_handles_.size()));
+    for (const auto& handle : this->mesh_socket_binding_handles_) {
         hasher.update(handle.accessor_name);
         hasher.update(static_cast<uint64_t>(handle.addr_crta_word));
     }

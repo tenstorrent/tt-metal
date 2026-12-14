@@ -218,6 +218,14 @@ struct GlobalSemaphoreBindingHandle {
     uint32_t addr_crta_word = 0;                  // word index of the address slot within the kernel's CRTA buffer
 };
 
+// Metal 2.0: per-kernel resolved MeshSocket binding. The config address is a run argument:
+// Program::set_program_run_args writes the bound MeshSocket's config buffer address into the word at addr_crta_word.
+struct MeshSocketBindingHandle {
+    std::string accessor_name;               // user-facing identifier (kernel symbol in `mesh_socket::`)
+    std::string mesh_socket_parameter_name;  // refers back to the program-level MeshSocketParameter
+    uint32_t addr_crta_word = 0;             // word index of the address slot within the kernel's CRTA buffer
+};
+
 // Metal 2.0: the words of a fabric connection binding on each device of the MeshDevice that the Program was built on,
 // in mesh order: for each node in the spec's links, the words of that node.
 using FabricConnectionWordsByDevice =
@@ -429,6 +437,16 @@ public:
     void set_global_semaphore_binding_handles(std::vector<GlobalSemaphoreBindingHandle> handles) {
         global_semaphore_binding_handles_ = std::move(handles);
     }
+    // MeshSocket binding handles are set post-construction (before compile: they are part of
+    // the kernel cache key and of kernel_bindings_generated.h).
+    void process_mesh_socket_binding_handles(
+        std::function<void(const std::string& accessor_name, uint32_t addr_crta_word)>) const override;
+    const std::vector<MeshSocketBindingHandle>& mesh_socket_binding_handles() const {
+        return mesh_socket_binding_handles_;
+    }
+    void set_mesh_socket_binding_handles(std::vector<MeshSocketBindingHandle> handles) {
+        mesh_socket_binding_handles_ = std::move(handles);
+    }
     // Fabric connection binding handles are set post-construction (before compile: they are part of
     // the kernel cache key and of kernel_bindings_generated.h).
     void process_fabric_connection_binding_handles(
@@ -586,6 +604,8 @@ protected:
     std::vector<TensorBindingSequenceHandle> tensor_binding_sequences_;
     // Metal 2.0: GlobalSemaphore bindings (set post-construction, like scratchpads).
     std::vector<GlobalSemaphoreBindingHandle> global_semaphore_binding_handles_;
+    // Metal 2.0: MeshSocket bindings (set post-construction, like GlobalSemaphores).
+    std::vector<MeshSocketBindingHandle> mesh_socket_binding_handles_;
     // Metal 2.0: fabric connection bindings (set post-construction; immutable per-node words).
     std::vector<FabricConnectionBindingHandle> fabric_connection_binding_handles_;
     // Metal 2.0: PrefetcherPipe accessors -> program slot (set post-construction, like scratchpads).
