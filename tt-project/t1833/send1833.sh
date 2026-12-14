@@ -47,10 +47,13 @@ send() { # one broker job; prints "TAG ID" into $O/sent
     say "host load $LD, under $MAXLOAD"
   fi
   TAG=t1833-$LABEL-$(date +%H%M%S)
-  $SSH $BOX "rm -f $Q/rc-$TAG; cd $Q/cwd && tt-device-mcp run-bg -w $Q/cwd -e $Q/job.env -t 600 --preemptable 'T1833_MAX_LOAD=$MAXLOAD bash $T/bin/job1833.sh run $TAG 570 $LABEL job.procs; c=\$?; case \$c in 7|75) exit 0 ;; esac; exit \$c'" > $O/log/$TAG.submit 2>&1
+  $SSH $BOX "rm -f $Q/rc-$TAG; cd $Q/cwd && tt-device-mcp run-bg -w $Q/cwd -e $Q/job.env -t 600 --preemptable 'c=0; T1833_MAX_LOAD=$MAXLOAD bash $T/bin/job1833.sh run $TAG 570 $LABEL job.procs || c=\$?; case \$c in 7|75) exit 0 ;; esac; exit \$c'" > $O/log/$TAG.submit 2>&1
   # the broker resets the mesh after a job that ends without exit 0 (job 008's exit 75 cost the box a reset and a
   # 4 min hold): 75 (nothing opened) and 7 (stopped on time, the driver closed the device) end as 0 for the broker;
-  # the true code is in $Q/rc-$TAG, which the wait below reads
+  # the true code is in $Q/rc-$TAG, which the wait below reads.
+  # The broker runs its command under `set -e`: the code is caught with `|| c=$?`. As `<command>; c=$?` the shell
+  # ended at the failing command and the mapping never ran (job 028, 22:42 PST 12-13: exit 75 reached the broker and
+  # cost the box one more reset and a 3 min hold).
   ID=$(grep -o -E "Job [0-9]+" $O/log/$TAG.submit | head -n 1 | grep -o -E "[0-9]+")
   [ -n "$ID" ] || { say "no job id from the broker: $(head -c 300 $O/log/$TAG.submit)"; return 6; }
   echo "$TAG $ID" > $O/sent; echo "$TAG $ID $(date +%s)" >> $O/sent.all
@@ -73,14 +76,20 @@ while :; do
   mkdir -p $O/log/$TAG
   nice -n 19 timeout 200 rsync -a --timeout=60 --rsync-path="nice -n 19 ionice -c3 rsync" -e "$SSH" --include='*.jsonl' --include='*.json' --include='done*' --include='stopped*' --exclude='*' $BOX:$Q/out/$LABEL/ $O/
   nice -n 19 timeout 200 rsync -a --timeout=60 --rsync-path="nice -n 19 ionice -c3 rsync" -e "$SSH" --include='*.log' --exclude='*' $BOX:$T/jobs/$TAG/ $O/log/$TAG/
-  $SSH $BOX "tt-device-mcp logs -j $ID 2>&1 | tail -n 80" > $O/log/$TAG.broker 2>&1
+  $SSH $BOX "tt-device-mcp logs -n 80 $ID 2>&1 | tail -n 80" > $O/log/$TAG.broker 2>&1
   SECS=$(grep -h -o -E "end $TAG after [0-9]+ s" $O/log/$TAG.broker $O/log/$TAG/*.log 2> /dev/null | grep -o -E "[0-9]+ s" | grep -o -E "[0-9]+" | tail -n 1)
   # the broker's own run time first: the job's `end` line is not in the logs pulled above (rows 216 and 220 of 12-13
   # logged 600 s for jobs of 5.8 s and 462 s)
-  RT=$($SSH $BOX "tt-device-mcp status -j $ID 2>&1 | grep -i '^Runtime:' | grep -o -E '[0-9]+' | head -n 1" 2> /dev/null)
+  RT=$($SSH $BOX "tt-device-mcp status -j $ID 2>&1 | grep -i '^Runtime:' | grep -o -E '[0-9]+(\.[0-9]+)?' | head -n 1" 2> /dev/null)
   [ -n "$RT" ] && SECS=$RT
   $P/harness/bin/fasth3-box-hours add $BOX 1833 "${SECS:-600}" "split voice between forwards, $TAG (broker job $ID)" > /dev/null 2>&1
+  # t1852: a job that stopped on time (7) or opened nothing (75) must have ended 0 for the broker. If the broker saw
+  # another code the mapping did not hold and the box paid a reset: say so and send nothing more.
+  BX=$($SSH $BOX "for i in 1 2 3 4; do s=\$(tt-device-mcp status -j $ID 2>&1); echo \"\$s\" | grep -q -i -E '^Status: *(running|queued)' || break; sleep 5; done; echo \"\$s\" | grep -i '^Exit:' | grep -o -E '[0-9]+' | head -n 1" 2> /dev/null)
+  MAPFAIL=
+  case $X in 7|75) [ "${BX:-0}" = 0 ] || { say "the exit mapping did not hold: the broker saw exit $BX for a job that ended $X; nothing more is sent"; MAPFAIL=1; } ;; esac
   mv $O/sent $O/sent.$TAG
+  [ -z "$MAPFAIL" ] || exit 6
   N=$((N + 1))
   # exit code 7: the job stopped on its time with clips left; one more job continues the plan (kept rows are skipped)
   if [ "$X" = 7 ] && [ $N -lt 2 ]; then say "stopped on time with clips left: one more job"; continue; fi
