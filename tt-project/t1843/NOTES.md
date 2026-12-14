@@ -29,6 +29,38 @@ manifest lists 8 `.pyc` files. I did not look for 80 minutes (the session sat in
 (`grep -v __pycache__` in the check), relaunched 22:43 PST. Corrected due times posted: bf16 first signal
 about 23:55 PST, per-block compare about 00:45 PST (latest 01:00 PST).
 
+## Update 22:47 PST (msg 5667): scalars at forward 2 first. What a code read gave by 22:58 PST
+
+Order of the next run: this check first (host only, minutes), then the device job, then the per-block rows.
+
+Authors' saved step values (`forwardNN.pt`, [video, audio]): the model gets t = 1 - shifted sigma of this step
+and r = 1 - shifted sigma of the next step, each stream under its own shift (12 and 3):
+f1 t [0, 0] r [0.017344, 0.065945]; f2 t [0.017344, 0.065945] r [0.085357, 0.271823];
+f3 t [0.085357, 0.271823] r [0.325244, 0.658478]; ... f6 r [1, 1].
+Authors: `time_embedding(t, r) = time_embedder(time_proj(t)) + gate * (endpoint_time_embedder(time_proj(r)) - ...)`
+(`transformer.py:218-225`, gate 0.25), pairs picked per token through `adaln_indices`.
+
+Ours at 721c4cfd08d2, read only so far (no difference found, nothing proven):
+- endpoints: `hyperflow.endpoints(sigmas) = 1 - sigmas[1:]` on each stream's shifted grid: the same rule as the
+  authors' r.
+- host time rows (`MiniMaxH3FlashTimeEmbedding`): cos first, max_period 10000, freqs arange(half)/half, no
+  scale on t, float64, `emb_t + gate * (emb_r - emb_t)`: the same form as the base model's `time_proj`.
+- NOT read yet: the `timestep` values `step_levels` hands over at forward 2 (`pipeline_minimax_h3.py` about
+  line 5320-5333), which row of the time table each token takes (text rows and the padding rows above all:
+  at forward 1 both streams have t = 0, so a wrong row for text or padding shows only from forward 2 on),
+  the authors' `time_proj` (inherited from the base class; check scale and flip) and what is built once and
+  reused (AdaLN tables, kept device rows, static sources from `prepare_static_sources`).
+
+Cheap proving check, no device: with the authors' classes and checkpoint compute `time_embedding(t, r)` for the
+forward-2 pair above, and ours with `MiniMaxH3FlashTimeEmbedding` through `_timestep_inputs`; compare values
+per stream and the token-to-row map (`adaln_indices` in the authors' `blocks-f2/inputs.pt` against our slot
+layout). The authors' `blocks-f1/temb.pt`, `inputs.pt` exist on the box already (forward 1), `blocks-f2/` from
+about 23:20 PST on. The device driver also writes `scalars.json` per forward. If these differ: note
+`FIRST flash drift: ...` with both values, then the bf16 control row. If equal to rounding: say so in one
+line, then the per-block rows.
+
+o920 (yyz2-c21u08, chip 22 stuck after 22:16 PST) is task 1847's: no device job of this task ran there.
+
 ## Next steps
 
 Start with step 3 (the device job) at once: it needs nothing from the CPU runs (forward 1 starts from the
