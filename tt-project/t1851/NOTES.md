@@ -110,3 +110,16 @@ under `ttp detach`; to d30u08 only if its 1-minute load is under 48, else c21u08
   then `send.sh probe yyz2-c21u08 1851 a` is the retry_when. Stopped on time (7): send tag b with the plan
   `xs3,<3 clips>,<arms not done>` as run1851.sh's 2nd argument.
 - Rows: copy `<lane>/t1851/out/t1851a-served/results.jsonl` here and run `rows1851.py results.jsonl ../t1844/results.jsonl`.
+
+## 22:58 PST: handed off waiting, no job sent (run 7225)
+
+- 22:56 PST: yyz2-d30u08 host load 62 (58 / 42), another owner's job on its broker: run1851.sh would end 75 there
+  (load 48 or more) and seconds rows would be weak. yyz2-c21u08: load 25, its broker in a post-job device reset,
+  queue empty; tt-buddy's free note had not been passed on. No FastH3 job of this task ran on either box.
+- Next wake (light): read the task's updates. Free note for c21u08 there (or d30u08's 1-minute load under 48): re-read
+  load and `tt-device-mcp status` on that box, run the send command of the section above (for d30u08 swap the alias
+  and the lane folder /mnt/raid/smarton/fasth3-d30u08), `ttp note` the job, tp-commit tt-project/t1851/broker/, hand off waiting
+  with retry_when `tt-project/harness/templates/broker-box/send.sh probe <alias> 1851 a`, wake_tier standard.
+  No free note and d30u08 still loaded: wait again (time check, 10 min).
+- Wake after the job (standard): the pending list of the summary: rows, second job if 7, FLASH-LEFT.md lines (the
+  noise-copy line of step 1 too), kit report, box folders and ledger entries #10246 / #10247, result.json with message.
