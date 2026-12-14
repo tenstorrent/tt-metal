@@ -177,7 +177,7 @@ bool SDMeshCommandQueue::write_shard_to_device(
     if (host_page_stride != 0) {
         const uint64_t page_size = shard_view->page_size();
         packed_pages = std::make_unique_for_overwrite<uint8_t[]>(region_value.size);
-        for (uint64_t page = 0; page < region_value.size / page_size; page++) {
+        for (uint64_t page = 0; page < shard_view->num_pages(); page++) {
             std::memcpy(packed_pages.get() + (page * page_size), host_data + (page * host_page_stride), page_size);
         }
         host_data = packed_pages.get();
