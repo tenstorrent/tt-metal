@@ -166,3 +166,54 @@ Exact next steps
    ltx-rt-mac with `ttp note --reply 9c124b22e52ee7e6` (under 1000 characters, `[Authored by AI]`), due 05:30 PST.
 6. `ttp checks --target origin/ltx-rt`, `ttp slop --diff bd5ff4ccf50e..HEAD`, the opus ponytail-review subagent,
    `tp-commit --check`, result.json with `no_push`.
+
+## 03:40 PST 12-14: all three device jobs read, oracle running (run 7305, compaction 9)
+
+Device jobs on yyz2-d30u08, all through the broker, all ended with job.rc 7 (the designed stop) and sender RC 0:
+- job 151 `cand` (candidate build, 175 s): `/mnt/raid/smarton/fasth3-t1874/ctl-cand`
+- job 154 `base` (base build, new driver, 80 s): `ctl-base`
+- job 155 `cand2` (candidate build, new driver, 81 s; queue folder `/mnt/raid/smarton/fasth3-d30u08/t1874c`,
+  ledger #10338): `ctl-cand2`  <- the oracle reads this one
+Driver commit f43e0f3df012 added the same three controls at half the k chunk (`*_khalf`, `*_khalf_hifi4`), because the
+fp32 legacy program does not fit L1 at the model's chunks. The main queue folder's job.env now points at the base build.
+
+Read (tmp/cmp1874.py on the box, `/mnt/raid/smarton/fasth3-t1874/cmp1874.py`):
+- Q/K/V sha256 equal in all three jobs (5a6356e6fc / 48bf5ea43e / d0374f67a9). AICLK 1350 on 32 chips; load1 at
+  start 16.47 / 12.23 / 6.54.
+- Stop rule: forced legacy bf16 fits and runs at the model's chunks (q 256, k 512, grid 11x10). Not fired.
+- Acceptance B, default unchanged: base build = candidate build bit for bit on `orig` (b79ce44e2c),
+  `stream_bf16` (same hash: the rebuilt default config hits the original's cache entry, no new program in either
+  build), `stream_bf16_hifi4` (3613134ef6), `stream_bf16_khalf` (30338154b8), `stream_bf16_khalf_hifi4` (171a0469fc),
+  `legacy_fp32_khalf` (fe4aef725e), `legacy_fp32_khalf_hifi4` (e875d22281).
+- Distinct programs: forced legacy adds one cache entry of its own, fp32 legacy another (cand2 at half k: streaming
+  126->127, forced legacy 127->128, fp32 128->129); the second call of each adds none.
+- Forced legacy bf16: a4e2f63476 (HiFi2), 725cbe610d (HiFi4), b3e4f2ba6a (khalf), 0f38e211ad (khalf HiFi4); cand and
+  cand2 agree bit for bit (cross-job repeat). Every control's second call is bit-equal to its first.
+- fp32 legacy at q 256 / k 512: refused at program build in base and candidate alike ("Statically allocated circular
+  buffers on core range [0-0 - 10-9] grow to 1712128 B which is beyond max L1 size of 1572864 B"); at k 256 it fits.
+  So the fp32 control and its matched twins are the `*_khalf` rows.
+
+Oracle: `tt-project/t1874/oracle1874.py`, staged at `/mnt/raid/smarton/fasth3-t1874/oracle1874.py`, running detached
+as `t1874-oracle` (nice 19, 8 threads, task 1843's venv) on `ctl-cand2/ctl`; output `rows-cand2/rows.txt`,
+`rows.json`, log `rows-cand2.log`. It also checks its own layout (our V against the authors' bf16 V; task 1843's to_v
+row says under 1 % on video: a value near 140 % means a wrong row or head order against the authors' dumps; rows
+against the oracle and against `orig` do not depend on it). Authors' sdpa.pt is compared as is (b0cmp1843.py does the
+same: only q and k are channel-permuted).
+
+Chat notes sent: DUE, FIRST (03:25 PST). To ltx-rt-mac: dbb0d3d9eb3d72ed (owner), 679b9de6be430868 (candidate).
+Updates: 03:21 PST (ltx-rt-mac's c1c9c6430f2f62b7): word the rows as a matched-input SDPA comparison, name no single
+operator as the cause, assign no share of the final error to bf16. 03:33 PST order o930 (msg 5809): not this task's
+work; no more device time taken on yyz2-d30u08.
+
+Next, in order:
+1. `ssh yyz2-d30u08 cat /mnt/raid/smarton/fasth3-t1874/rows-cand2/rows.txt` (wide: cut it; rows.json has all). If the
+   oracle failed: last 20 lines of rows-cand2.log, fix, rerun detached.
+2. Copy rows.txt, rows.json and the three ctl.json to blx04 `/home/smarton/fasth3/data/flash-drift/t1874/`.
+3. Chat note `ROWS flash sdpa legacy: ...` (four controls by video / audio / condition, with the oracle; say
+   "precision bundle" for legacy bf16 against legacy fp32; a local gain is not model quality; no fix proposed; task
+   1843's first step over the bf16 line is to_v).
+4. Numerical receipts to ltx-rt-mac: `ttp note --reply 9c124b22e52ee7e6 "<under 1000 chars> [Authored by AI]"`, due
+   05:30 PST.
+5. `ttp checks --target origin/ltx-rt` (detached), `ttp slop --diff bd5ff4ccf50e..HEAD`, the opus ponytail review of
+   `git diff bd5ff4ccf50e..HEAD` (code commit d78d8d7873da + test eaa0554f42b6, df3bb4d17016), `tp-commit --check`,
+   final result.json with `no_push`.
