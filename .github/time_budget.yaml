@@ -170,6 +170,8 @@ train:
 
 ttsim:
   merge_gate:
+    sim_wh_n150: 5
+    sim_bh_p150: 5
     sim_quasar: 15
   unit:
     sim_wh_n150: 15
