@@ -44,7 +44,7 @@ IDevice* keraunos_physical_device(distributed::MeshDevice& mesh) {
 void keraunos_launch_program(distributed::MeshDevice& mesh, Program& program) {
     distributed::MeshWorkload workload;
     workload.add_program(distributed::MeshCoordinateRange(mesh.shape()), std::move(program));
-    distributed::EnqueueMeshWorkload(mesh.mesh_command_queue(), workload, /*blocking=*/true);
+    distributed::EnqueueMeshWorkload(mesh.mesh_command_queue(0), workload, /*blocking=*/true);
 }
 
 void expect_ethernet_kernel_writes_local_sram(

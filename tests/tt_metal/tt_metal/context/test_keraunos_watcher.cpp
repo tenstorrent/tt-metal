@@ -156,7 +156,7 @@ TEST(MimirWatcher, CceKernelWritesOwnSram) {
         DramConfig{.noc = NOC::NOC_0, .compile_args = {result_dev_addr, magic}});
     distributed::MeshWorkload workload;
     workload.add_program(distributed::MeshCoordinateRange(mesh_device->shape()), std::move(program));
-    distributed::EnqueueMeshWorkload(mesh_device->mesh_command_queue(), workload, /*blocking=*/true);
+    distributed::EnqueueMeshWorkload(mesh_device->mesh_command_queue(0), workload, /*blocking=*/true);
 
     uint32_t result = 0;
     read_mimir_cce_sram(device, core, result_noc_addr, &result, sizeof(result));
