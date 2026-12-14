@@ -448,3 +448,30 @@ Write `tt-project/t1874/fx_carried_stats.cpp` (compute kernel) and `fx_carried_s
 (`BROKER_BOX_Q=/mnt/raid/smarton/fasth3-d30u08/t1874c`), `-t` short, `--preemptable`. Read rows; reply to ltx-rt-mac
 (`ttp note --reply d3056191b8569bb7`, at most 960 chars) with the receipt or the exact limit; `ROWS flash sdpa accum:` to
 the chat. Hand off by 06:32 PST with a `continue:` follow-up for the op change and the two second-stage controls.
+
+## 05:20 PST 12-14 (run 7371, after the 4th compaction): order o932, fixture design
+
+- Coordinator update 05:15 PST (user order o932, user msg #5857, urgent): reproduce the device hang of ltx-rt
+  33060df8d39f outside serving through the broker. It is another task's work; task 1874 does not start it. Where it
+  touches 1874: the broker on yyz2-d30u08. My fixture job stays short (`-t` well under 600) and preemptable, is sent
+  only when no other job runs or waits there, and gives way to the hang reproduction. Acked by `ttp note "update: ..."`.
+  Say this in the hand-off.
+- Fixture for control (a), one `ttnn.generic_op` program on one core of device 0, compile-time fp32 off:
+  - files: `tt-project/t1874/fx_carried_stats.cpp` (compute kernel), `fx_carried_stats.py` (driver), copied into the
+    box tree `/mnt/raid/smarton/fasth3-t1874/b/a29b7b89691c` (kernel at
+    `tests/tt_metal/tt_metal/test_kernels/compute/fx1874_carried_stats.cpp`). Reader
+    `tests/tt_metal/tt_metal/test_kernels/dataflow/reader_situ_glu.cpp` (page i of tensor 0 to c_0 and of tensor 1 to
+    c_1), writer `writer_unary_interleaved_start_id.cpp` (c_16).
+  - modes: 0 = bf16 state, FPU mul rescale as the op does today; 1 = Float32 state (UnpackToDestFp32) with the
+    `enable_fp32_dest_acc()` bracket; 2 = Float32 state, explicit unpack/pack config, no handshake.
+  - per merge: E exp tiles packed with L1 accumulation onto the state (16-bit DST, outside the bracket), then
+    state = prev * a (inside the bracket in mode 1), dump state to c_16.
+  - values: exp 1.0, 2^-9, 2^-9, 2^-10 (bf16 loses the small ones); factors 0.5, 0.75, 0.625; compare with a numpy
+    float32 emulation and a bf16-state emulation; F3 = a bf16 copy and FPU add before and after the bracket.
+  - API facts: `tile_regs_commit<fp32>() / tile_regs_release<fp32>()`, `pack_tile<ooo, fp32>`,
+    `mul_binary_tile<fp32>(d0, d1, od)` + `mul_binary_tile_init()`, `copy_init<fp32>(cb)` / `copy_tile<fp32>` (a bf16
+    tile into a 32-bit DST goes through ELWADD, so `copy_init<true>` is needed), packer source format by
+    `_llk_pack_reconfig_data_format_<true>(Float32, pack_dst_format[cb], page, c_dim, faces, false)` since the host
+    table says Float16_b with compile-time fp32 off; ZEROACC of the DST takes the fp32 flag.
+  - job: `TT_METAL_OPERATION_TIMEOUT_SECONDS=30`, AICLK and host load read in the job, `-t` 240, preemptable.
+- Hand-off by 06:32 PST; what does not fit goes into a `continue:` follow-up (op change, second-stage controls).
