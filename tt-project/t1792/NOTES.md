@@ -163,3 +163,16 @@ Next, in order:
 4. When a reference folder has DONE: fetch its forwardNN.pt and authors-export.mp4, run cmp1792.py and
    clipcmp1792.py (commands above; `--forwards 4 --case text` for the 4-step folders), post the ROWS note.
 5. At the end of the task: remove /mnt/raid/smarton/fasth3-t1792 on the box, close ledger entries 10053 and 10096.
+
+## 16:57 PST: rows are made on the box (rows1792.sh)
+- The per-forward dumps are 0.5 GB a case: they stay on the box. `tt-project/t1792/rows1792.sh` (header has the
+  usage): `put` (cmp1792.py to the box's cmp/), `cmp CASE` (per-forward rows on the box with the forwards the
+  reference has so far; text kept as cmp/<case>-forwards.txt), `small CASE` (clips, records, rows back to
+  /home/smarton/fasth3/data/flash-authors-ref/{dev-<case>-s42, ref-<case>-s42, rows}), `clips CASE` (clipcmp1792.py
+  for each arm here), `all CASE`. put / cmp / small under `ttp lock --cpu yyz2-c21u08 --`.
+- NOT yet run: `put` (the box lock was task 1801's from 16:49 PST: its device scoring t1801-vb). The 4-forward text
+  dump `devtext4` waits in the lock queue (detached; rc file tt-project/state/runs/7104/devtext4.rc); fl4 after it.
+- Authors' render pace: forward 1 of the text clip took 25.8 min (1545.7 s). True times: 6-step text about
+  19:10 PST, first + last about 22:10, 4-step text about 00:10, first + last about 02:15 (noted at 16:55 PST).
+- Forward 1 of the 4-step reference equals forward 1 of the 6-step one (same input, same timestep; only r differs).
+- Budget: $85 for the whole task, about $45 left at 16:57 PST for this run and every later wake: keep wakes lean.
