@@ -246,7 +246,7 @@ else
     # In the background with a trap that passes a SIGTERM / SIGINT / SIGHUP on (bash runs no trap while a FOREGROUND
     # child runs): the ONE SIGTERM ends the build (prepare_on_start ends its builders and releases its locks) and this
     # script, before the Galaxy lock is taken; a second one changes nothing.
-    echo "[vllm] the expert files: checked, and built where missing (log $log)"
+    echo "[vllm] the expert files (and the DFly2 drafter's conversion): checked, and built where missing (log $log)"
     prep_stop=0; prep=
     trap '[ $prep_stop = 1 ] || { prep_stop=1; [ -z "$prep" ] || kill -TERM "$prep" 2>/dev/null; }' TERM INT HUP
     python -m models.experimental.hy4_preview.fused.serve.prepare_on_start >> "$log" 2>&1 &

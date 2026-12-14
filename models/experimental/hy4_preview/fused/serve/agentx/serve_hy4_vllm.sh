@@ -114,8 +114,9 @@ for d in "$HY4_MOE_STREAMS" "$HY4_SHARED_STREAMS"; do
     [ -d "$d" ] || { echo "[hy4-vllm] $d is missing: correct the path, or create the directory to have the files built at the start"; exit 2; }
 done
 if [ "$FORM" = dfly2 ] && ! { [ "${HY4_VLLM_MOCK:-0}" = 1 ] && [ -n "${HY4_VLLM_MODEL:-}" ]; }; then
-    # (the drafter's conversion is not built at the start: fused/dfly2/weights.py, on the host)
-    [ -f "${HY4_DFLY2_WEIGHTS:-}/stamp.json" ] || { echo "[hy4-vllm] HY4_DFLY2_WEIGHTS=${HY4_DFLY2_WEIGHTS:-} holds no complete conversion of the drafter (stamp.json): python -m models.experimental.hy4_preview.fused.dfly2.weights --out <dir>"; exit 2; }
+    # (the drafter's conversion is checked, and converted where missing, by serve_vllm.sh's prepare step
+    # (prepare_on_start.py) before the Galaxy lock, as the expert files: the directory must exist)
+    [ -d "${HY4_DFLY2_WEIGHTS:-}" ] || { echo "[hy4-vllm] HY4_DFLY2_WEIGHTS=${HY4_DFLY2_WEIGHTS:-} is missing: correct the path, or create the directory to have the drafter converted at the start"; exit 2; }
     [ -f "${HY4_DFLY_SHARD:-}" ] || { echo "[hy4-vllm] HY4_DFLY_SHARD=${HY4_DFLY_SHARD:-} is not a file"; exit 2; }
 fi
 exec "$HERE/../serve_vllm.sh" "$NAME" "$PORT" "$@"
