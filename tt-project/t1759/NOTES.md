@@ -362,3 +362,12 @@ Next step (a new task, not a wait of this one): once `runs/33997/vr5.rc` exists 
 `runs/33997/vr/rows.jsonl` with `python3 -I` once (name, voice, seed, ok, wall_s, outer_wall_s, log) and add a
 dated block: warm voice against plain (0.5 s), first voice after the load against warm (1.0 s), a warmed 79872
 from the `log` lines, tree 33060df8d39f.
+
+## Run 7355 (04:04-04:08 PST 12-14, task 1888): dispatched before vr5 ended; nothing read, handed off waiting
+- Start condition of the spec not met at 04:05 PST: `runs/33997/vr5.rc` absent, `detached.json` status running
+  (pid 1347035), `vr/rows.jsonl` still 1 row (the tree row), first clip file in `vr/clips/` written 04:04 PST
+  (a leg had started). `vr5.sh`: FINAL 1797256800 (05:00 PST), exits earlier once `vr5.py run` returns non-75
+  (all legs sent), then `vr5.py end` reloads h3-10eros-max on d35u02.
+- Rows not read (spec: read once, after the driver ended). No table edit, no note, no chat line yet.
+Next step (the wake of this task): the spec's steps 1-3 as written; the table edit can follow the one-off
+`tt-project/t1872/add_block.py` (new block after '#### State 04:00 PST 12-14', before '## Twin check').
