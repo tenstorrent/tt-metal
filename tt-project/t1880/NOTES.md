@@ -41,10 +41,27 @@ State at 03:51 PST 12-14 (run 7332, started 03:26 PST, hand off by about 04:56 P
   the ragged block 511 as an exact key; NVIDIA can. Band 1, sink key blocks 0..7 and dense prefix query blocks
   0..7 are the same in both.
 
+## State at 03:57 PST (4th compaction)
+- Update of 03:53 PST (ltx-rt-mac's note 17fd7deb65573a14) acked: rows go as a reply to that note; task 1581's
+  rows are historical edge-schedule execution on differing trees (sparse 2cb1d70adf65, dense 59c3debd2a7d), not a
+  matched D / P / S; no rerender; task 1882's current-tip renders are reused when they arrive; arm S holds router,
+  sink, precision and pooling fixed; the first + last + voice control is named as missing, with the pipeline route
+  and the original-to-kept block ids bound (prefix sink for t2v and fl2va, text_audio only for ref2va).
+- Copy: `fetch_prio1880.sh` (pid in `/home/smarton/fasth3/data/t1880/in/fetch2.pid`) runs until 04:19:01 PST,
+  spread-first, 3 blocks a session (about 44 s). `in/DONE` is written when it ends.
+- `route_cmp1880.py` works. Trial on 18 blocks (9 video), `/home/smarton/fasth3/data/t1880/rows-try.json`:
+  tau 1.25: hits on the free pairs 12.5 % in both routes, agreement 100 % there and 99.97 % over all sampled pairs
+  (5 of 18,144 differ, from NVIDIA's bf16 key centroids); NVIDIA's formulas with fp32 centroids equal ours exactly.
+  Final masks differ only in the policy part: ours keeps the shard-start key blocks (64, ..., 448), NVIDIA can
+  keep the ragged key block 511. A video query block keeps about 73 (NVIDIA) / 80 (ours) of 512 key blocks.
+  The sample was too small then (half-sample flips 10.6 %): rerun on what the copy brings.
+
 ## Next step
-1. `tt-project/t1880/route_cmp1880.py <in dir>`: run with `tt-project/harness/bin/fasth3-cpu
-   /home/smarton/fasth3/tt-metal/python_env/bin/python -I`; output to `tt-project/t1880/rows1880.txt`.
-2. Notes `FIRST flash sol masks:` and `ROWS flash sol masks:`, reply to 3a260fb0897d9222 (<= 1000 chars a note).
-3. New section in `/home/smarton/fasth3/private/flash-handover/SOL-RECIPE-COMPARE.md`.
+1. Run on the blocks at hand: `tt-project/harness/bin/fasth3-cpu /home/smarton/fasth3/tt-metal/python_env/bin/python
+   -I tt-project/t1880/route_cmp1880.py /home/smarton/fasth3/data/t1880/in 4 > tt-project/t1880/rows1880.json`.
+2. Notes `FIRST flash sol masks:` (by 04:10 PST) and `ROWS flash sol masks:` (by 04:30 PST); replies to
+   17fd7deb65573a14 and 3a260fb0897d9222 (<= 1000 chars a note, rc printed).
+3. New section in `/home/smarton/fasth3/private/flash-handover/SOL-RECIPE-COMPARE.md`, snapshot + sha256 in
+   `sol-masks-t1880/`.
 4. tp-commit, `tp-commit --check`, result.json (no_push; cells artifact-answers, fixtures-list, route-hits,
-   masks-D-P-S, note-to-ltx-rt-mac).
+   masks-D-P-S, note-to-ltx-rt-mac) by 04:56 PST.
