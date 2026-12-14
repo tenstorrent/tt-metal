@@ -106,7 +106,8 @@ void kernel_main() {
                     }
                 }
             }
-            // this group's writes have landed (write barrier above)
+            // this group's writes (and the previous progress write: the slot's values land in order) have landed
+            noc_async_write_barrier();
             noc_semaphore_wait_min(release, 1);
             noc_inline_dw_write(my_slot, k + 1);
             if (me == 0) {
