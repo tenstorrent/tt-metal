@@ -53,10 +53,33 @@ Answer to message id 5987 (09:51 PST 12-14). Code read at origin/ltx-rt c1386094
 
 ## 3. Timing jobs (step 3)
 
-Not sent yet at 10:25 PST: box yyz2-d30u08 runs task 1891's job 274 (f1), tasks 1899's 275/276 wait.
-Plan: three jobs, each with both sets of one kind, one process per set, same plan and seeds:
-(A) Flash Fast first + last, (B) ErosMax stream recipe 4 small + 2 full, (C) LightX2V first + last + voice.
-Driver: copy of tt-project/t1901/drive1901.py and box/r1901.sh (T1901_MESH unset, then `serving`).
+Files (commits 4a638f122173, 2be53ad7eaa9): `drive1906.py` (task 1901's driver plus the L1 and L1_SMALL memory views
+and `T1906_FIRST_NEED`), `box/r1906.sh <job> <plan> <fl|ref> <flash|lightx2v|erosmax>` (one broker job, two processes:
+set `tree`, then set `serving`; prints `SETS <clip>` lines with the clip digests of the two sets side by side),
+`plan-flash.json` (warm + fl_1..3, the sets and seeds of task 1901's fl_after_text clips), `plan-eros.json` (the stream
+recipe 4 small + 2 full as in t1893/plan-j4.json; warm + 3 clips), `plan-voice.json` (LightX2V first + last + voice,
+split off; warm + 1 clip), `chain1906.sh` (blx04 side: sends the jobs one after the other through the kit with
+BROKER_BOX_QUIET=1; waits while a job of task 1891 or 1895 runs or waits on the box; stops after a job that ends
+neither 0 nor 7). Staged on the box in /mnt/raid/smarton/fasth3-d30u08/t1906 (ledger entry 10547 on yyz2-d30u08).
+
+Sent 10:32 PST 12-14 from run 7455: `ttp detach t1906-chain ... chain1906.sh fl2 er2 vo2`; log and rc in
+tt-project/state/runs/7455/t1906-chain.{log,rc}. Job fl2 is broker job 283 (queued behind task 1899's job 276).
+Wait check: `tt-project/harness/bin/ttp detach --check tt-project/state/runs/7455/t1906-chain.rc`.
+
+Next step when the chain has ended: read the chain log (`RC`, `SETS` and `clean:` lines; kit output in
+state/runs/7455/), fetch `yyz2-d30u08:/mnt/raid/smarton/fasth3-d30u08/t1906/out/<job>-{tree,serving}/{results,setup}.jsonl`
+and `jobs/<job>-*.log` into tt-project/t1906/out/, make the rows (seconds a clip, stage split, clean flag with both
+loads, AICLK, digests equal or not, L1 / L1_SMALL / DRAM / trace views per set), then the notes of step 4
+(`ROWS device set:`, `TIME device set:`, reply 7879e336769ab439 to the serving project, reply e507442db34a726d to
+ltx-rt-mac) and result.json with the chat message (`gap:`, `reconcile:`, `ab-check:`, `conclusion:`).
+A job that ended 7 kept its rows; a job that failed or hung: no second send, write what the broker shows.
+
+## 4. Side step (step 6): ltx-rt-mac's two corrections of task 1901's report - done 10:40 PST
+
+Both right, checked against the code: the memory view is per DRAM bank (`*_per_bank` fields of ttnn.get_memory_view),
+and `trace_denoise` is set in the 4x32 preset (pipeline_minimax_h3.py 638-649), not a 2x2 one. Dated correction line
+added to /home/smarton/fasth3/private/best-timings/FRESH-INPUT.md section 9 and to tt-project/t1901/NOTES.md (commit
+8fd1c3180b1a); answered by note a0dee9e2a0611124 (reply to bf3e00d39d453768).
 
 ## 5. How a spec opens the mesh with serving's set
 
