@@ -43,6 +43,7 @@ from ....layers.module import Module, ModuleList, release_device_cache
 from ....layers.normalization import LayerNorm
 from ....parallel.config import ParallelFactor
 from ....parallel.manager import CCLManager
+from ....utils.matmul import get_matmul_core_grid
 from ....utils.tensor import local_device_to_torch
 from ..vocoder_ltx import DilatedConv1d
 from .blockings_minimax_h3_audio import register_h3_audio_blockings
@@ -371,12 +372,24 @@ class MiniMaxH3AudioAttnProjection(Module):
         self.norm1 = LayerNorm(in_dim, norm_eps=1e-5, bias=True, mesh_device=mesh_device)
         self.attn = MiniMaxH3AudioCausalAttention(in_dim, out_dim, num_heads, mesh_device=mesh_device, dtype=dtype)
         self.proj = Linear(in_dim, out_dim, bias=True, mesh_device=mesh_device, dtype=dtype)
+        # One program for `proj` at every row count. Left to `Linear`, 128 rows or fewer take the 1D program, which
+        # rounds a few sums differently: a voice encoded at its own length then differs from the same voice in the
+        # fixed shape. These are the blocks the fixed shape gets from the default.
+        self.proj_matmul_config = ttnn.MinimalMatmulConfig(
+            M_block_size=8,
+            K_block_size=8,
+            N_block_size=2,
+            subblock_h=2,
+            subblock_w=2,
+            compute_with_storage_grid_size=get_matmul_core_grid(mesh_device),
+        )
         self.norm3 = LayerNorm(in_dim, norm_eps=1e-5, bias=True, mesh_device=mesh_device)
         self.norm2 = LayerNorm(out_dim, norm_eps=1e-5, bias=True, mesh_device=mesh_device)
         self.mlp = MiniMaxH3AudioGeGluMlp(out_dim, out_dim * mlp_ratio, mesh_device=mesh_device, dtype=dtype)
 
     def forward(self, x: ttnn.Tensor) -> ttnn.Tensor:
-        hidden = ttnn.add(self.proj(self.norm3(x)), self.attn(self.norm1(x)))
+        projected = self.proj(self.norm3(x), matmul_config=self.proj_matmul_config)
+        hidden = ttnn.add(projected, self.attn(self.norm1(x)))
         return ttnn.add(hidden, self.mlp(self.norm2(hidden)))
 
 

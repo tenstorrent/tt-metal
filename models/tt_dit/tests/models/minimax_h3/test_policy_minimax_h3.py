@@ -16,6 +16,7 @@ from PIL import Image
 import ttnn
 
 from ....encoders.qwen3vl.model_qwen3vl import dynamic_length_warm_rows, prompt_warm_walk
+from ....layers import linear as linear_layer
 from ....models.audio_vae.minimax_h3 import encoder_minimax_h3_audio as audio_encoder
 from ....models.vae.minimax_h3.vae_minimax_h3 import (
     DEFAULT_TILE_OVERLAP,
@@ -593,6 +594,37 @@ def test_zero_tail_masks_an_encoder_that_is_not_t_sharded(parallel_config, monke
     )
     assert mapper is None and out[:, :4].eq(1).all() and out[:, 4:].eq(0).all()
     assert list(cache) == [(6, 2, "bf16")]
+
+
+def test_voice_encoder_proj_runs_one_matmul_program_at_a_short_and_a_long_row_count(monkeypatch):
+    """`pre_block.proj` runs the 2D matmul with one configuration at 76 hops (96 rows) and at 604 (608 rows). Left to
+    `Linear`, the short one takes the 1D program, and a voice at its own length differs from the fixed shape."""
+    ran = []
+
+    def linear_init(self, in_features, out_features, *, mesh_device, **kwargs):
+        linear_layer.Module.__init__(self)
+        self.weight = SimpleNamespace(data=SimpleNamespace(padded_shape=(in_features, out_features)))
+        self.bias = self.compute_config = self.fused_activation_fn = self.activation_fn = None
+        self.fuse_swiglu, self.mesh_device = False, mesh_device
+
+    def op(name):
+        return lambda *args, **kwargs: ran.append((name, kwargs.get("config")))
+
+    monkeypatch.setattr(linear_layer.Linear, "__init__", linear_init)
+    monkeypatch.setattr(ttnn, "linear", op("linear"))
+    monkeypatch.setattr(ttnn.experimental, "minimal_matmul", op("minimal_matmul"))
+    monkeypatch.setattr(ttnn, "add", lambda a, b: a)
+    for name in ("LayerNorm", "MiniMaxH3AudioCausalAttention", "MiniMaxH3AudioGeGluMlp"):
+        monkeypatch.setattr(audio_encoder, name, lambda *args, **kwargs: lambda x: x)
+    mesh_device = SimpleNamespace(
+        compute_with_storage_grid_size=lambda: ttnn.CoreCoord(11, 10), get_num_devices=lambda: 32
+    )
+
+    block = audio_encoder.MiniMaxH3AudioAttnProjection(2048, 32, 8, mesh_device=mesh_device)
+    for rows in (96, 608):
+        block(SimpleNamespace(padded_shape=(1, rows, 2048)))
+    assert [name for name, _ in ran] == ["minimal_matmul", "minimal_matmul"]
+    assert isinstance(ran[0][1], ttnn.MinimalMatmulConfig) and ran[1][1] is ran[0][1]
 
 
 def test_encode_references_keeps_a_voice_once_per_pad_policy():
