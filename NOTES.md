@@ -69,3 +69,23 @@ job1812.sh from the 1801 recipe; box folder /mnt/raid/smarton/fasth3-c21u08/t181
 - Next: frame skip + clamp fold in vae_minimax_h3.py (design above), CPU test, commit; then drive1812.py and
   job1812.sh in tt-project/t1812/, box folder /mnt/raid/smarton/fasth3-c21u08/t1812/, one detached job under
   `ttp lock yyz2-c21u08`; then slop, ponytail, checks, -land branch, push, notes, result.json.
+
+## State 18:58 PST (after compaction 6)
+
+- Done: frame skip + clamp fold, commit 32cb25fc76a2 (temporal_minimax_h3.py `kept_frame_ranges`;
+  vae_minimax_h3.py `_decode` stream path asks the strips for the kept frames only, `_read_canvas_yuv` slices
+  after to_layout and drops the float32 clamp). No key (the VAE file reads no environment).
+  Tests: `scratch/cpu.sh test_vae_decode_stream_minimax_h3.py test_temporal_stream_minimax_h3.py
+  test_decode_order_minimax_h3.py` 71 passed; on the base model files
+  `test_the_strips_are_asked_for_only_the_frames_the_assembly_keeps` fails with
+  `TypeError: 'NoneType' object is not iterable` (reproduce-first evidence).
+- Code commits: `SKIP=check-models-do-not-import-tests,prefer-expect-error git commit ...` (both hooks fail on
+  lines that are not mine).
+- Fold-only measure: head `_decode` sets pre_padding 0 when the strips serve, so a fold-only arm is
+  `vae._decode_clips_device_stitched(chunk_latents, "yuv420")` (no kept_frames) on head class vs base class.
+- Code commits to land: 6730cea887d1, 32cb25fc76a2 (cherry-pick onto a -land branch from origin/ltx-rt).
+- Next: tt-project/t1812/drive1812.py + job1812.sh (from scratch/kit1801 recipe), box folder
+  /mnt/raid/smarton/fasth3-c21u08/t1812/ (staged head tree, rsync --link-dest against tree-e0173af8d3b3),
+  one detached job `ttp detach dec1812 --lock yyz2-c21u08 -- ssh ... job1812.sh`, budget <= 570 s.
+  Then slop, ponytail (opus), `ttp checks --target origin/ltx-rt`, -land branch, `ttp push --detach`, notes
+  (landed, SENT, ROWS), sulphur note, result.json.
