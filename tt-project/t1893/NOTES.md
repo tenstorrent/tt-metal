@@ -97,3 +97,43 @@ Next (in order):
 6. `ROWS fresh input:` notes (parts under 1500 characters); `ttp note --reply e507442db34a726d` to ltx-rt-mac
    ([Authored by AI], check the exit code, keep the id); `ttp obligation receipt o933 "<evidence>"`;
    `tp-commit --check`; result.json with `message` for the chat.
+
+## State 07:55 PST 12-14 (run 7407, after the 3rd compaction)
+
+Done: jobs 1 and 2 (2 of 5 broker jobs). Rows in `tt-project/t1893/out/j1` and `out/j2` (results.jsonl, setup.jsonl).
+Box: yyz2-d30u08, tree bd5ff4ccf50e, build a29b7b89691c, chip clock 1350 MHz x32 at start, 1256-1350 at end.
+
+- Job 1 = broker job 219 (07:32:56-07:37:06 PST, rc 0), Flash t2va process, 4 forwards dense. Quiet row:
+  load 3.68 -> 6.65, 9 of 14 clips clean, `clean: no` (text warm/fresh rows not clean; fl warm/fresh rows clean).
+  - text: fresh 10.05 s (gap to 8.0 s +2.05) | warm 9.85 s (+1.85) | new input +0.20 s. Before forward 1
+    (fresh / repeat / repeat2 / warm): 0.419 / 0.378 / 0.162 / 0.157; text encode 0.199 / 0.213 / 0.003 / 0.008
+    (device; the prompt copy is uploaded from run 3); conditioning 0.104 / 0.051 / 0.048 / 0.050; other 0.11.
+    Seen token count, new text: 10.06 s (text encode 0.203): new content costs the same as new length.
+  - first+last: fresh 10.82 s (+2.82) | warm 10.30 s (+2.30) | new input +0.52 s. Before forward 1: 0.761 / 0.584 /
+    0.238 / 0.221; text encode 0.393 / 0.407 / 0.020 / 0.020 (vision tower 0.078 + text encoder 0.244); picture read
+    0.03 (host, every clip); picture VAE encode 0.164 / 0.005 (device; reused from run 2); conditioning 0.063 / 0.035 /
+    0.074 / 0.049; other 0.11.
+  - Reconcile (fresh, no syncs): text 10.05 = 0.39 + 4 forwards 8.20 + audio 0.06 + video decode 1.38 + rest 0.01;
+    fl 10.82 = 0.74 + 8.62 + 0.06 + 1.39 + 0.02. Marks' syncs +0.03-0.04 s a clip. Export 0.28 s.
+  - First clip of a kind in the process: first fl clip 14.10 s (pre 3.70: prompt encode 1.96, keyframe encode 1.46
+    with the VAE encoder load and program cache misses), second 10.68 s. Looks like serving's f302 "fresh" 13.4 s.
+- Job 2 = broker job 221 (07:44:12-07:47:08 PST, rc 0, 177 s), Flash ref2va process, first+last+voice,
+  MINIMAX_H3_LOWRES_STEPS=0 H3_SOL_ATTN=0. Quiet row: load 7.91 -> 9.59, 1 of 8 clips clean, `clean: no`: every
+  voice row is NOT clean (host load 7-11).
+  - fresh 11.86 s (+3.86) | warm 11.22 s (+3.22) | new input +0.64 s. Before forward 1: 0.990 / 0.678 / 0.247 /
+    0.269; text encode 0.454 / 0.473 / 0.027 / 0.045; picture read 0.031; picture VAE encode 0.159 / 0; voice 0.126 /
+    0.015 (voice_encode 0.111 device, read_voice 0.015 host every clip); conditioning 0.097 / 0.042 / 0.043 / 0.056;
+    other 0.12. New voice alone: clip 11.28 s = +0.06 s over warm (matches our earlier row).
+  - Reconcile fresh (no syncs): 11.86 = 0.93 + 4 forwards 9.46 + audio 0.06 + video decode 1.38 + rest 0.02.
+  - First clip of the process 27.68 s (pre 7.18), second 11.58 s.
+- LightX2V first+last as served = adapter `minimax_h3_fl2v_turbo_4step_v1.3_768p_bf16` on the Turbo pipeline, task
+  t2va with image= / last_image= (memory fact, message id 5233), NOT the ref2v adapter of tasks 1857/1868.
+- ErosMax stream recipe = v1t (comfy_pruned), load env of `$T/bin/job1856.sh` lines 190-199, request keys
+  MINIMAX_H3_PROMPT_KEYFRAMES=0 MINIMAX_H3_SAMPLER=lcm MINIMAX_H3_LOWRES_SCALE=2/3 MINIMAX_H3_LOWRES_UPSCALE=learned
+  MINIMAX_H3_REFINE_STEPS=2 MINIMAX_H3_LOWRES_STEPS=4, num_inference_steps 5 (from `$T/in/t1856/drive1856.py`); do
+  not set MINIMAX_H3_PROMPT_REUSE.
+
+Next: (a) T1893_MODEL switch in drive1893.py (flash | lightx2v | erosmax), 4th arg of box/r1893.sh, plan-j3.json
+(LightX2V) and plan-j4.json (ErosMax), stage on the box with sha256 check; (b) send j3 then j4 when task 1891's chain
+has nothing waiting; (c) the table, the ROWS notes, the note to ltx-rt-mac, the o933 receipt, result.json.
+Told times: voice row 08:40 PST, table and kit 10:00 PST. Run 7407 ends about 09:38 PST: hand off by 09:08 PST.
