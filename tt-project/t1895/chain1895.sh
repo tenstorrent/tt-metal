@@ -33,8 +33,8 @@ others_first() { # waits while a broker job of task 1891 or 1893 runs or is queu
 job() { # job <scene>
   local sc=$1 label=t1895$1-served p s n rc name
   p="w${sc}s-n243-f6-e-s45-d0"; for s in 45 46; do p="$p,${sc}s-n243-f6-e-s$s-d5,${sc}s-n243-f6-e-s$s-d0"; done
-  for n in "" b c; do
-    name=$sc$n
+  for n in ${SFX:-"- b c"}; do # SFX: the names' suffixes of a later round (a first round that opened nothing keeps its records)
+    name=$sc${n#-}
     others_first || { echo "== $name not sent: jobs of tasks 1891 or 1893 held the queue for 90 min ($(now) PST)"; return 1; }
     echo "== $name sent $(now) PST"
     "$S" run yyz2-d30u08 1895 "$name" 570 "Flash arm A first + last acceptance cohort, scene $sc, seeds 45 and 46 with dense twins (quality job, seconds not clean)" \
