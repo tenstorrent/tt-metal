@@ -404,3 +404,31 @@ audio 0.27182328701019287, same floats both sides; temb rel 0.004 %; timestep in
 3. `cmp/OK-refend` (about 02:15-02:40 PST): six-forward `ROWS flash authors bf16 vs fp32` note.
 4. `ttp obligation progress o913` by 01:50 PST; receipt once the notes of 2 and 3 are posted; hand-off with the fix as a
    code follow-up.
+
+## State at 00:41 PST 12-14 (run 7270, after the 4th compaction)
+
+Done since 00:36 PST:
+- Notes to ltx-rt-mac (reply a63c65cbf6b9ebc4): c9c70816f1d40058 (per-block table), d8b917cb2f2d2131 (block 0 inputs),
+  aa444558eea30ad7 (correction: the stamp in both reads 00:29 PST 12-14, not 08:29).
+- New arm `dev-b0feed` (commit d429b5a43d26): `T1843_FEED_PACKED=ref-text-s42-bf16` puts the authors' block input
+  (token_refiner, audio_proj_in, proj_in rows of that run, rounded to bf16) in place of ours before block 0, forward 1,
+  and refuses to go on unless the device holds exactly what was fed (`dev-b0feed/feed-packed.json`).
+  Broker job 074 on yyz2-d30u08, sent 00:36:02 PST, slots 0,1,2,10,19,30,40,46. It ends PARTIAL (job.rc 7) by design.
+  Untested on a device until it runs: `hidden.layout` / `hidden.dtype`, the two-axis upload, the read-back check.
+- `b0feed1843.sh` on the box (`bin1843/`): once `dev-b0feed/job.rc` is there, `nice -n 19 bash bin1843/b0feed1843.sh`
+  writes `cmp/T-f1-dev-b0feed-vs-{afp32,abf16}.txt` and `cmp/OK-b0feed`.
+- Forward 2 (the authors' forward-1 output fed in), ours against the authors' bf16, video rows, rel L2 %
+  (`cmp/T-f2-dev-vs-abf16.txt`): block 0 1.93 (text 1.75, audio 1.57), 1 1.19, 10 2.22, 19 3.08, 30 9.88, 40 31.7,
+  46 36.6, norm_out 41.9, velocity 23.1 (PCC 0.9727), audio velocity 3.73. Fits two independent errors of 17-18 %
+  against fp32 each. Not yet in a ROWS note: it goes with the fp32 side (`cmp/T-f2-dev-vs-afp32.txt`).
+
+Exact next steps:
+1. Job 074: `ssh yyz2-d30u08 'cat /mnt/raid/smarton/fasth3-t1843/dev-b0feed/job.rc'` after the broker says it ended;
+   book `fasth3-box-hours add yyz2-d30u08 1843 <s> "block-0 fed-input arm (broker job 074, rc N)"`; run b0feed1843.sh;
+   read block 0 against fp32: near 2.7 % = all block arithmetic, near 0.83 % = the inputs matter. One row note, and a
+   short follow-on to ltx-rt-mac.
+2. `cmp/OK-f2afp32` (about 01:00-01:10 PST): read `cmp/T-f2-dev-vs-afp32.txt`, post
+   `ROWS flash drift per block, forward 2: ...`; rsync `cmp/*.txt` to `/home/smarton/fasth3/data/flash-drift/t1843/cmp/`.
+3. `cmp/OK-refend` (about 02:15-02:40 PST): six-forward `ROWS flash authors bf16 vs fp32: f1..f6 ...` with the final
+   latent and clip rows; then the reading and `ttp obligation receipt o913`.
+4. `ttp obligation progress o913` by 02:30 PST.
