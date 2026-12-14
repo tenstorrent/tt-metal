@@ -24,6 +24,14 @@ Args ChipProgram::reduce_scatter_block(XDirection direction, uint32_t link) cons
     // the same predicate that determines which FINB credits the producer waits for.
     std::erase_if(
         cores, [&](const auto& core) { return !reduce_scatter.reads_final_block(units, core.first, core.second); });
+    // Within each half, visit the columns that compute this neighbor first.
+    // The stable partition below still puts independent sends ahead of relays.
+    if (reduce_scatter.overlap_ring_relay()) {
+        const bool backward = scatter_direction == ReduceScatterDirection::Backward;
+        std::stable_partition(cores.begin(), cores.end(), [&](const auto& core) {
+            return reduce_scatter.backward_neighbor_first(core.first) == backward;
+        });
+    }
     // On the balanced ring the far half goes first. The other half can start
     // the next reduction without waiting for a relay. Order both port RISCs
     // identically, preserving each producer's packet order and credit chain.

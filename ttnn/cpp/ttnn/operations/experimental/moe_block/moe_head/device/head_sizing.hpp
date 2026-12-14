@@ -161,6 +161,11 @@ public:
     }
     const ReduceScatterRole& role(uint32_t position, uint32_t block, uint32_t half_index) const;
     std::vector<Pass> column_passes(uint32_t position, uint32_t core_x) const;
+    bool overlap_ring_relay() const {
+        return scatter == -1 && kind == ReduceScatterKind::RingBalanced && tp_size == 4 && !defer_relay_finishes &&
+               passes_per_block > 1;
+    }
+    bool backward_neighbor_first(uint32_t core_x) const { return core_x >= engine_columns / 2; }
     uint32_t final_block_tiles(uint32_t core_x, uint32_t core_y) const;
     // (offsets by entry, HOLD tiles used)
     std::pair<std::map<uint32_t, uint32_t>, uint32_t> hold_offsets(

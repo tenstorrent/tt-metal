@@ -415,7 +415,14 @@ std::vector<ReduceScatterPlan::Pass> ReduceScatterPlan::column_passes(uint32_t p
     std::vector<Pass> out;
     if (scatter == -1) {
         const auto& chip_entries = entries(position);
-        for (uint32_t entry = 0; entry < chip_entries.size(); ++entry) {
+        // On a four-rank ring the two middle entries are the neighbors. Alternate
+        // which neighbor is ready first across the two groups of columns so both
+        // directions can start sending after the second block. Keep the opposite
+        // rank first and the local output last. Weight packing uses this same order.
+        const bool reverse_neighbors = overlap_ring_relay() && backward_neighbor_first(core_x);
+        for (uint32_t i = 0; i < chip_entries.size(); ++i) {
+            const bool neighbor = i > 0 && i + 1 < tp_size;
+            const uint32_t entry = reverse_neighbors && neighbor ? tp_size - 1 - i : i;
             uint32_t first_column = chip_entries[entry] * block_columns + block_column_starts[core_x];
             for (uint32_t width : split_even(block_column_widths[core_x], passes_per_block)) {
                 out.push_back({first_column, width, entry});
@@ -601,8 +608,7 @@ std::vector<std::pair<ReduceScatterPlan::Operation, uint32_t>> ReduceScatterPlan
     // With four ranks each half sends two independent blocks and relays one. Start both
     // sends before waiting for the relay, then overlap its transfer with the last local
     // pass. Leave schedules that defer relays into the next chunk alone.
-    const bool relay_before_last_pass = scatter == -1 && kind == ReduceScatterKind::RingBalanced && tp_size == 4 &&
-                                        !defer_relay_finishes && passes_per_block > 1;
+    const bool relay_before_last_pass = overlap_ring_relay();
     // (Pass must stay the first op: router_out_deferred relies on hall and lat being the only regions ro may overlay
     // that are written before the first down W round)
     for (uint32_t i = 0; i < passes.size(); ++i) {
