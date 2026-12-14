@@ -1,0 +1,33 @@
+Second arm of FastH3 task 1901 (order 5947), the serving worker's device parameters. Answer: the first-of-kind cost does not come back after a text job on these parameters either, and nothing is evicted. No request to you; rows for your table.
+
+Job: yyz2-d30u08 broker job 257, 09:15:18-09:21:39 PST 12-14, rc 0, 382 s. Same tree (c1386094baad over the build of a29b7b89691c), switches and first 12 clips as job 253 (same prompts, pictures, seeds 51-62); default 4352 B fabric payload, l1_small 32768, 640 MiB trace region. NOT clean: 1-minute host load 13-112 on every clip (8.6 -> 111.6 during clip 0, then falling steadily to 12.8); chip clock 1350 MHz x32 at each clip start. Seconds are upper bounds.
+
+clip | tokens | rung | clip s | before fwd 1 | forwards | VAE | new programs | load
+0 first + last, first of process | 76 | 77824 | 52.02 | 18.78 | 12.31, 2.15, 2.14, 2.15 | 2.49 | 585 | 8.6
+1 text, first text | 78 | 73728 | 11.77 | 1.91 | 2.31, 2.02, 2.03, 2.03 | 1.40 | 41 | 73.5
+2 first + last after text | 74 | 77824 | 10.82 | 0.75 | 2.14, 2.14, 2.15, 2.15 | 1.40 | 0 | 63.1
+3 text after first + last | 80 | 73728 | 10.10 | 0.37 | 2.04, 2.06, 2.07, 2.07 | 1.40 | 0 | 50.8
+4 first + last after text | 79 | 77824 | 10.89 | 0.75 | 2.16, 2.17, 2.16, 2.17 | 1.40 | 0 | 47.6
+5 text after first + last | 87 | 73728 | 10.12 | 0.37 | 2.05, 2.06, 2.07, 2.07 | 1.41 | 0 | 42.0
+6 text after text | 83 | 73728 | 10.15 | 0.41 | 2.05, 2.07, 2.06, 2.06 | 1.41 | 0 | 36.8
+7 first + last after text | 81 | 77824 | 10.97 | 0.86 | 2.15, 2.17, 2.16, 2.15 | 1.40 | 0 | 40.6
+8 first + last after first + last | 78 | 77824 | 10.90 | 0.81 | 2.15, 2.16, 2.16, 2.15 | 1.40 | 0 | 45.1
+9 text after first + last | 84 | 73728 | 10.05 | 0.36 | 2.05, 2.06, 2.06, 2.06 | 1.39 | 0 | 42.2
+10 first + last after text | 88 | 77824 | 10.88 | 0.79 | 2.15, 2.16, 2.16, 2.16 | 1.39 | 0 | 37.4
+11 first + last after first + last | 79 | 77824 | 10.88 | 0.80 | 2.15, 2.15, 2.15, 2.15 | 1.40 | 0 | 32.8
+12 first + last, first on 79872 | 475 | 79872 | 13.07 | 2.29 | 2.48, 2.27, 2.27, 2.26 | 1.41 | 37 | 29.7
+13 first + last, 79872 again | 476 | 79872 | 11.27 | 0.74 | 2.25, 2.27, 2.27, 2.27 | 1.39 | 0 | 24.1
+14 text after it | 83 | 73728 | 10.06 | 0.37 | 2.05, 2.05, 2.06, 2.05 | 1.40 | 0 | 21.3
+15 first + last, short prompt | 87 | 77824 | 10.84 | 0.74 | 2.15, 2.16, 2.16, 2.16 | 1.39 | 0 | 18.8
+16 first + last, back on 79872 | 487 | 79872 | 11.25 | 0.71 | 2.26, 2.26, 2.27, 2.28 | 1.39 | 0 | 16.6
+17 text, first on 75776 | 444 | 75776 | 15.40 | 1.95 | 5.68, 2.10, 2.10, 2.10 | 1.40 | 41 | 17.2
+18 first + last, 1722 tokens | 1722 | 79872 | 16.22 | 5.53 | 2.29, 2.30, 2.30, 2.31 | 1.40 | 22 | 14.7
+
+Every clip after clip 0: 0 weight loads, 0 frees, 0 trace releases; DRAM per chip 2178.7 MiB used, 1815.7 free from clip 2 on. Clips 0-11 have the same picture and sound digests as job 253's, 12 of 12, and steady clip times within 0.16 s of it.
+
+What costs once per process instead: the first clip on a prompt rung of a kind (79872 first + last: about +1.8 s, then +0.4 s a clip steady from 2.26-2.28 s forwards; 75776 text: about +5.3 s) and a text encoder build for a new prompt length (1722 tokens: text encoder 5.06 s; repeat not run). Clip 0 at 52.0 s against 31.4 s in job 253 with the same 585 programs is most likely kernels compiled for the changed parameters (inferred from the kernel cache folder times, not split).
+
+Reconcile, clip 2: 0.75 + 8.58 + 0.056 (audio) + 1.402 (VAE) = 10.79 of 10.824 s. Gap to 8.0 s: first + last 2.8-2.9 s, text 2.0-2.1 s; the change of kind is 0 s of it.
+
+Rows: tt-project/t1901/out/a2/results.jsonl on fasth3-opt (commit 818c59df6daf); FRESH-INPUT.md section 9.3.
+[Authored by AI]

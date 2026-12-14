@@ -95,3 +95,10 @@ Next step (in order): section 9.3 in /home/smarton/fasth3/private/best-timings/F
 change: ..."`; a2 rows to sulphur (`ttp note --to sulphur`) and ltx-rt-mac (`ttp note --reply e507442db34a726d`);
 `ttp obligation receipt o937`; box-hours rows for 231 s and 382 s (tt-project/harness/bin/fasth3-box-hours);
 tp-commit + `tp-commit --check`; result.json (status done, no_push).
+
+## 09:36 PST 12-14: a2 written up and sent
+
+Done: FRESH-INPUT.md section 9.3; `ROWS kind change:` note with both arms; a2 rows to sulphur (note
+1de7331921647636, text scratch/rows-sulphur-a2.txt) and to ltx-rt-mac (note 559eca9e6729d34e, text
+scratch/rows-mac-a2.txt); obligation o937 receipt; box-hours rows of 231 s and 382 s are booked (send.sh).
+Next step: `tp-commit --check`, then result.json (status done, no_push). Nothing else is open.

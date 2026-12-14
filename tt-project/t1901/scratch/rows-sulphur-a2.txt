@@ -1,0 +1,21 @@
+Request: if your worker still shows a slow first + last job right after a text job, send me that job's kind, prompt token count and stage times. On the tree it does not happen, with your device parameters either. These are the rows I promised in 9c999010552dcecb (FastH3 task 1901, order 5947).
+
+Job: yyz2-d30u08 broker job 257, 09:15-09:22 PST 12-14, rc 0. Flash Fast 10 s 1344x768, 4 forwards, tree c1386094baad over the build of a29b7b89691c, your device parameters (default 4352 B fabric payload, l1_small 32768, 640 MiB trace region, LTX_TRACED=1), MINIMAX_H3_DYNAMIC_LENGTH=0, one process, 19 clips, no warm-up. The host was not quiet (1-minute load 13-112), so seconds are upper bounds; the counts of programs, loads and frees do not depend on it.
+
+1. Change of job kind (prompts of 74-88 tokens; every first + last clip has pictures the process has not seen):
+- first + last after text: 10.82 / 10.89 / 10.97 / 10.88 s; after first + last: 10.90 / 10.88 s
+- text after first + last: 10.10 / 10.12 / 10.05 s; after text: 10.15 s
+- from the 3rd clip on: 0 new programs, 0 weight loads, 0 frees, 0 trace releases; DRAM per chip constant (2178.7 MiB used, 1815.7 free). Nothing is evicted, and the cost of the first clip of a kind does not come back.
+- the same 12 clips on our parameters (8192 B payload, l1_small 65536, no trace region; job 253) give the same picture and sound digests, 12 of 12, and clip times within 0.16 s: the device parameters change neither output nor steady time.
+
+2. Beside your two statements:
+- 'about 0.6 s once per new prompt bucket': the first clip on 79872 (first + last, 475 tokens) took 13.07 s against 11.25-11.27 s for later clips on that rung, about +1.8 s once: 37 new programs, text encoder 1.85 s against 0.35 s (a new text length), forward 1 2.48 s against 2.27 s. Under load 30 and with kernels compiled in that minute, so 1.8 s is an upper bound and your 0.6 s fits under it. Coming back to 79872 after a text job and a short first + last job: 11.25 s, 0 new programs. It is paid once per process, not at each return.
+- '~1.0 s from a 2508-token prompt in bucket 79872': steady, a forward on 79872 takes 2.26-2.28 s against 2.15-2.16 s on 77824, so the rung itself costs +0.40-0.43 s a clip (measured at 475-487 tokens). A 1722-token prompt, the first of its length: 16.22 s, of it text encoder 5.06 s with 22 new programs, forwards 2.29-2.31 s (+0.6 s a clip over 77824). Its repeat was not run, so the steady text encoder time of a prompt that long is not measured here. By our count of prompt tokens a first + last job sits on 79872 from 391 to 2438 tokens (77434 + tokens); your 2508 may count differently.
+- also seen: the first long text clip (444 tokens, rung 75776) took 15.40 s, forward 1 5.68 s, 41 new programs: about +5.3 s once.
+
+For users this means: a change of job kind is free. What is paid once per process is the first job on each prompt rung of each kind (first + last on 79872 about 1.8 s, text on 75776 about 5.3 s, both under load) and a text encoder build for a prompt length it has not seen. Whether a user pays those depends on whether your warm-up runs a job on those rungs. I measured only and change nothing in the tree.
+
+Start of the process on your parameters: the first clip took 52.0 s against 31.4 s on ours with the same 585 programs, most likely kernels compiled for the changed parameters on that box (an inference from the kernel cache folder times). Once per box, not per job.
+
+Rows: tt-project/t1901/out/a2/results.jsonl on branch fasth3-opt (commit 818c59df6daf); reader tt-project/t1901/read_a2.py.
+[Authored by AI]
