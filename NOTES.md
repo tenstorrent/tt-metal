@@ -198,3 +198,23 @@ Next run, in order:
   highest 1350. Before / after seconds come from different jobs (the tip tree's 6-forward job j1 ran under the capped
   clock): read the set-up split (first step end minus one steady forward: 0.183 s voice, 0.190 s sheet, 0.090 s twin
   before) rather than whole-clip seconds, or send one tip-tree job `c cs` for a same-box before row.
+
+## 22:50 PST (run 7235): rows read, all jobs rc 0 on yyz2-d30u08, aiclk highest 1350 unless said
+
+- Piece (b) device check, job t1842-jb (broker job 024, tree 56e843dbbcb0): all 9 clips byte-equal to task 1809's
+  (`against.t1809.same: true`). Twin a 14.664 / 14.658 / 14.643 s (forward 2.16, set-up 0.09); voice c 16.043 /
+  15.962 / 15.937 (mean 15.98; set-up 0.086 / 0.097 / 0.093); sheet cs 16.251 / 16.184 / 16.143 (mean 16.19; set-up
+  0.100 / 0.102 / 0.092). Before (1809's job j7, tree 4065f4f71152): voice 16.089 / 16.006 / 15.936, set-up 0.19;
+  sheet 16.327 / 16.275 / 16.236, set-up 0.20; twin set-up 0.08. So set-up 0.19 -> 0.09 s. load1 6.8-16.3.
+- 4 forwards, voice (j2, broker job 007, tree 721c4cfd08d2): twin a4 10.266 / 10.378 / 10.409 (10.35); c4 floor on
+  11.136 / 11.219 / 11.257 (11.21); c4o floor off 11.891 / 11.996 / 11.975 (11.95); pair PSNR-Y 26.33 / 27.12 /
+  27.92 dB. Floor saves 0.74 s; voice over twin 0.86 s.
+- 4 forwards, sheet (j3, broker job 016): twin as4 10.308 / 10.349 / 10.354 (10.34); cs4 floor on 11.478 / 11.500 /
+  11.530 (seed 42 aiclk highest 1331: left out; load1 55-60); cs4o off 12.129 / 12.179 / 12.178 (seed 42 highest
+  1337: left out); pair PSNR-Y 25.77 / 26.11 / 27.92 dB. Floor saves about 0.66 s; sheet over twin about 1.16 s.
+- Short prompt, 6 forwards (j4, broker job 025): twin ap 14.681 / 14.716 / 14.631 (77441 -> 77824); voice cp
+  16.158 / 16.073 / 15.978 (77956 -> 79872); cpf (floor override at 77824) byte-equal to cp. A short-prompt voice
+  job still pads to 79872: no voice job that pads to 77824 exists with first + last, so no floor line at 77824.
+- Test tidy of follow-up 20784 saved as scratch/tidy-20784.patch (applies on HEAD); goes in the piece (a) commit.
+- Next: land piece (b) (checks --target origin/ltx-rt, ponytail lane, land branch, ttp push --detach); 4-forward
+  rule rows (adapted post1809/judge1809 under tt-project/t1842) decide the reads_floor line of piece (a).
