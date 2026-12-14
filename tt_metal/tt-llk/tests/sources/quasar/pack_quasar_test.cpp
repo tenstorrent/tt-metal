@@ -41,15 +41,9 @@ void run_kernel(RUNTIME_PARAMETERS params)
     constexpr std::uint32_t SELECTED_UNPACKER = unpack_to_dest ? p_unpacr::UNP_DEST : p_unpacr::UNP_A;
 
     // compute_kernel_hw_startup work: production runs it before the op's init, so it stays out of INIT.
-    if constexpr (is_fp32_dest_acc_en && !unpack_to_dest)
-    {
-        _llk_unpack_configure_binary_<p_unpacr::UNP_A, p_unpacr::UNP_B>(
-            static_cast<DataFormat>(formats.unpack_A_dst), static_cast<DataFormat>(formats.unpack_A_dst));
-    }
-    else
-    {
-        _llk_unpack_configure_unary_<SELECTED_UNPACKER>(static_cast<DataFormat>(formats.unpack_A_dst));
-    }
+    // llk_unpack_hw_configure configures both unpackers for every form (UNP_DEST shares UNP_A's register).
+    _llk_unpack_configure_binary_<p_unpacr::UNP_A, p_unpacr::UNP_B>(
+        static_cast<DataFormat>(formats.unpack_A_dst), static_cast<DataFormat>(formats.unpack_A_dst));
     if constexpr (unpack_to_dest)
     {
         // The to-dest placers carry no synchronization: the dest-dvalid handshake brackets them, and the DEST
@@ -83,7 +77,8 @@ void run_kernel(RUNTIME_PARAMETERS params)
         }
         else
         {
-            _llk_unpack_unary_operand_init_<SELECTED_UNPACKER, false /*transpose*/, is_fp32_dest_acc_en>(bfd_unpack, tensor_shape_A, tiles_in_block);
+            // copy_init: a one-tile MOP; copy_block unpacks the block tile by tile.
+            _llk_unpack_unary_operand_init_<SELECTED_UNPACKER, false /*transpose*/, is_fp32_dest_acc_en>(bfd_unpack, tensor_shape_A, 1 /*num_tiles*/);
         }
         PROFILER_SYNC();
     }
@@ -121,7 +116,10 @@ void run_kernel(RUNTIME_PARAMETERS params)
                     }
                     else
                     {
-                        _llk_unpack_unary_operand_<SELECTED_UNPACKER>(block * tiles_in_block /*l1_tile_idx*/, tensor_shape_A);
+                        for (std::uint32_t i = 0; i < tiles_in_block; ++i)
+                        {
+                            _llk_unpack_unary_operand_<SELECTED_UNPACKER>(block * tiles_in_block + i /*l1_tile_idx*/, tensor_shape_A);
+                        }
                     }
                     if constexpr (unpack_to_dest && PERF_RUN_TYPE == PerfRunType::L1_TO_L1)
                     {
@@ -161,10 +159,8 @@ void run_kernel(RUNTIME_PARAMETERS params)
     const std::uint32_t tiles_in_block = static_cast<std::uint32_t>(NUM_TILES_IN_BLOCK);
     // Every thread opens both zones even when it has no work here: the rendezvous waits for all four.
     // compute_kernel_hw_startup work: production runs it before the op's init, so it stays out of INIT.
-    if constexpr (!unpack_to_dest)
-    {
-        _llk_math_srcAB_hw_configure_<is_fp32_dest_acc_en>(static_cast<DataFormat>(formats.math), static_cast<DataFormat>(formats.math));
-    }
+    // llk_math_hw_configure runs for every form, unpack-to-DEST included.
+    _llk_math_srcAB_hw_configure_<is_fp32_dest_acc_en>(static_cast<DataFormat>(formats.math), static_cast<DataFormat>(formats.math));
     {
         START_PERF_MEASURE("INIT")
         if constexpr (!unpack_to_dest)
@@ -175,7 +171,11 @@ void run_kernel(RUNTIME_PARAMETERS params)
             {
                 set_up_fpu_to_pack_dest_dvalid_chain<dest_dvalid_client::FPU>();
             }
-
+        }
+        // copy_init's math part: the ALU config always, the datacopy MOP unless unpacking to DEST.
+        _configure_alu_cfg_<AluCfgType::DEFAULT, is_fp32_dest_acc_en>(static_cast<DataFormat>(formats.math), static_cast<DataFormat>(formats.math));
+        if constexpr (!unpack_to_dest)
+        {
             _llk_math_eltwise_unary_datacopy_init_<DataCopyType::A2D, is_fp32_dest_acc_en>(
                 num_faces * TEST_FACE_R_DIM /*num_rows_per_matrix*/, 1 /*num_matrices*/);
         }
@@ -258,14 +258,10 @@ void run_kernel(RUNTIME_PARAMETERS params)
 
     // compute_kernel_hw_startup work: production runs it before the op's init, so it stays out of INIT.
     const ckernel::TensorShape tensor_shape_A = TENSOR_SHAPE_FROM_PARAMS(params);
-    constexpr std::uint8_t bfd_pack = ckernel::trisc::BFD_ID_PACK0;
+    constexpr std::uint8_t bfd_pack           = ckernel::trisc::BFD_ID_PACK0;
     ckernel::trisc::program_bfd<ckernel::trisc::BFD_ID_PACK0>(tensor_shape_A, L1_ADDRESS(buffer_Res[0]), formats.pack_dst);
     _llk_pack_hw_configure_<p_pacr::PACK0, is_fp32_dest_acc_en>(static_cast<DataFormat>(formats.pack_src), ckernel::ReluConfig::none());
-#ifdef TEST_PACK_BLOCK
-    _llk_pack_init_(bfd_pack, tensor_shape_A); // one-tile MOP, as metal's llk_pack_init programs
-#else
-    _llk_pack_init_(bfd_pack, tensor_shape_A, tiles_in_block);
-#endif
+    _llk_pack_init_(bfd_pack, tensor_shape_A); // one-tile MOP, as metal's llk_pack_init programs; pack_block sets the count
     {
         START_PERF_MEASURE("INIT")
         // PACK_ISOLATE packs without a math↔pack handshake.
@@ -304,8 +300,7 @@ void run_kernel(RUNTIME_PARAMETERS params)
             {
                 for (std::uint32_t block = 0; block < num_blocks; block++)
                 {
-                    // One call packs all tiles_in_block tiles (MOP programmed in _llk_pack_init_); WH/BH call _llk_pack_ per tile.
-                    _llk_pack_(0 /*start_math_dest_tile_idx*/, block * tiles_in_block /*start_l1_tile_idx*/, tensor_shape_A);
+                    _llk_pack_(0 /*start_math_dest_tile_idx*/, block * tiles_in_block /*start_l1_tile_idx*/, tensor_shape_A, tiles_in_block);
                 }
             }
         }
@@ -332,7 +327,7 @@ void run_kernel(RUNTIME_PARAMETERS params)
                         _llk_pack_(0 /*start_math_dest_tile_idx*/, out, tensor_shape_A, tiles_in_block);
                     }
 #else
-                    _llk_pack_(0 /*start_math_dest_tile_idx*/, block * tiles_in_block /*start_l1_tile_idx*/, tensor_shape_A);
+                    _llk_pack_(0 /*start_math_dest_tile_idx*/, block * tiles_in_block /*start_l1_tile_idx*/, tensor_shape_A, tiles_in_block);
 #endif
                     _llk_pack_dest_dvalid_section_done_<dest_sync, is_fp32_dest_acc_en>();
                 }
