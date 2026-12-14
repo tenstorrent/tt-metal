@@ -187,18 +187,27 @@ class MistralLarge4Adapter(MLAPrefillAdapter):
         return self.allocate_dsa_kv_caches(mesh_device=mesh_device, hf_config=hf_config, params=params)
 
     def build_runtime(self, *, mesh_device, hf_config, params: PrefillRunParams):
+        from models.demos.deepseek_v3_d_p.reference.mistral_large_4.checkpoint import ML4Checkpoint
+        from models.demos.deepseek_v3_d_p.tt.runners.mistral_large_4_weights import check_cache_identity
+
         self.check_binding(params, hf_config)
-        self.set_lerope_alpha(hf_config)
+        if params.weight_cache_path is None:
+            raise RuntimeError("Mistral Large 4 requires a prepared cache. Set PREFILL_TTNN_CACHE.")
+        checkpoint = ML4Checkpoint(self.hf_model_path)
+        check_cache_identity(checkpoint, params.weight_cache_path, mesh_device, params.sp_axis)
+        self.set_lerope_alpha(hf_config, checkpoint=checkpoint)
         return super().build_runtime(mesh_device=mesh_device, hf_config=hf_config, params=params)
 
-    def set_lerope_alpha(self, hf_config) -> None:
+    def set_lerope_alpha(self, hf_config, *, checkpoint=None) -> None:
         """Give ``hf_config`` the checkpoint's LeRoPE alpha (``lerope.alpha``, a model-level weight the rope tables
         are built from) when it has none; a value the caller already set is kept."""
         if not getattr(hf_config, "lerope", False) or getattr(hf_config, "lerope_alpha", None) is not None:
             return
         from models.demos.deepseek_v3_d_p.reference.mistral_large_4.checkpoint import ML4Checkpoint
 
-        hf_config.lerope_alpha = ML4Checkpoint(self.hf_model_path).lerope_alpha().float().tolist()
+        if checkpoint is None:
+            checkpoint = ML4Checkpoint(self.hf_model_path)
+        hf_config.lerope_alpha = checkpoint.lerope_alpha().float().tolist()
 
     # --- test metadata ---
     hf_repo_id = "mistralai/Mistral-Large-4-1T-A52B"
