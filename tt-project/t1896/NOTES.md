@@ -233,7 +233,7 @@ Order from here (the device job first, it needs only the driver, the arm script 
 - Left: settle check h (or report it failed), rows note to ltx-rt-mac (`ttp note --reply 97119b03d94b1a0a`), the
   `ROWS voice control:` note, result.json with `no_push`.
 
-## 09:47 PST (task 1903, run 7425): check h diagnosed as a rig read, job a3 (D,R) launched to re-read it
+## 09:45 PST (task 1903, run 7425): check h diagnosed as a rig read, job a3 (D,R) launched to re-read it
 
 - Job a1's check h flag was False in all four arms. Cause, from code and a1's meta.json: the driver compared the
   source table's 510 voice rows read from the mesh's FIRST device (`local_device_to_torch` stops at the first local
@@ -250,7 +250,7 @@ Order from here (the device job first, it needs only the driver, the arm script 
   Sender `tt-project/t1896/send-a3.sh` (commit 4fea0a11f82a) waits until no job of tasks 1891 / 1893 runs or waits on
   the broker (at most 15 min, then rc 75, nothing sent), then `send.sh run yyz2-d30u08 1896 a3 570 ...`.
   Launched 09:43 PST: `ttp detach --step none t1896-a3 --idle-ok ...`; log and rc:
-  `tt-project/state/runs/7425/t1896-a3.{log,rc}`. At 09:46 PST it waited behind broker job 264 of task 1891.
+  `tt-project/state/runs/7425/t1896-a3.{log,rc}`. At 09:45 PST it waited behind broker job 264 of task 1891.
   retry_when: `/home/smarton/fasth3/tt-metal/tt-project/harness/bin/ttp detach --check /home/smarton/fasth3/tt-metal/tt-project/state/runs/7425/t1896-a3.rc`
 - Library hashes on the box (`$T/build-a29b7b89691c/build_Release/lib`, sha256 first 16): libtt_metal.so
   bbe81fce56340928, _ttnncpp.so cfa142c53decac7a, _ttnn.so 89cf6c9936df549a, libtt_stl.so 0e814f95dff1b5c6.
@@ -263,7 +263,7 @@ Order from here (the device job first, it needs only the driver, the arm script 
   'unexpectedly large' sham; number for a 'weak' R->Z); (4) `ttp note "ROWS voice control: ..."`; (5) result.json with
   the rows in `message`, `no_push`, what task 1870's constructed CPU reference would still add (design L40).
 
-## 09:52 PST (task 1903, run 7425): job a3 read, rows note sent, task complete
+## 09:49 PST (task 1903, run 7425): job a3 read, rows note sent, task complete
 
 - Job a3 (arms D,R): broker job 265 on yyz2-d30u08, sent 09:46:01 PST, rc 0, 60 s, kit 5271c65286085421; ledger 6 of 6;
   DONE "D R"; 24 dump files in `$Q/out/a3/dump`. Box-hours row added (60 s).
