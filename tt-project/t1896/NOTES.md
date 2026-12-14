@@ -176,3 +176,15 @@ Design: ltx-rt-mac note 14e2619b8e43ece6 (reply route `ttp note --reply 14e2619b
   differ, source table after == projection before); a2 judged against a1; identities block.
 - RULE: first file kept as `RULE.v1` (14288945...), amended RULE written before any device result.
 - Order from here: RULE.v1 + RULE; driver edits; rows edits; prep edits + rerun; self test; commit; stage; send a1.
+
+## 09:08 PST (task 1903, run 7425): RULE amended, driver records the layout
+
+- RULE amended before any device job (0 of 6 forwards): `/home/smarton/fasth3/data/t1896/RULE` sha256
+  445e92f2105da9181a749bb7f30137bcfc1fb92e04e5874acdc83114ebd9d881 (6804 bytes); the first writing is kept as
+  `/home/smarton/fasth3/data/t1896/RULE.v1`, sha256 14288945489adc8b5985c8a3871f94e6bc2d30508fce73f14c1d9dd100af7536.
+- drive1896.py: `rec["layout"]` per arm (rows per kind and the sequence ranges, read from `assembly_indices`, the
+  prefix segments' first rows, `_static_prefix_rows`, the stream capacities and `logical_n`); a real arm whose layout
+  is not 78205 / 79872 / 810 and the design's ranges gets `layout:` error lines (check e fails, the forward still runs).
+- Still to do in step (a): driver: scheduler-write count + `halted before any scheduler write`, `meta["selftest"]`,
+  identities block; rows1896.py changes 1-7 (see the 09:05 section); prep1896.py (mean, statistics, buckets) and
+  its rerun; stage1896.sh (RULE.v1, count 10); local self test o1/o2/o3 again; then (b) stage, (c) job a1.

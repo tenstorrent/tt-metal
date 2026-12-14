@@ -302,6 +302,94 @@ def _denoise1896(self, *args, **kw):
 MiniMaxH3FlashPipeline._denoise = _denoise1896
 
 
+K_SEGS = "prefix segments (refined text, picture projection, voice projection)"
+KINDS = ("text", "endpoint latents", "voice", "target audio", "target video")  # the source table's order
+# ltx-rt-mac's design file, line 29 (the bound old hedgehog layout): judged by rows1896.py, recorded here; a real
+# arm whose bound tensors give other numbers gets an error line (the stand-ins of the self test have sizes of their own)
+WANT_LAYOUT = {
+    "logical_n": 78205,
+    "pad_to": 79872,
+    "target audio rows": 810,
+    "sequence": {
+        "voice": [[2293, 2803]],
+        "endpoint latents": [[2803, 4819]],
+        "target audio": [[4819, 5629]],
+        "target video": [[5629, 78205]],
+        "padding": [[78205, 79872]],
+    },
+}
+
+
+def _runs(mask):
+    """The [start, stop) runs of the True positions of a 1-D bool array."""
+    m = np.concatenate(([False], np.asarray(mask, dtype=bool), [False]))
+    edges = np.flatnonzero(m[1:] != m[:-1])
+    return [[int(x), int(y)] for x, y in zip(edges[::2], edges[1::2])]
+
+
+def _layout(tr, live, kw, args, segs):
+    """Where each kind of row sits in the packed sequence, read from the tensors bound to this forward: the
+    logical length (the `logical_n` tensor), the padded length (`pad_to`), the source-table rows of each kind (the
+    three prefix segments' first rows, the transformer's static prefix rows, the two streams' capacities) and the
+    packed order (`assembly_indices`: the source-table row of each packed row). Nothing here is a constant of ours
+    but the 510 / 2016 the request was already refused on."""
+    out = {
+        "how": "logical_n and pad_to as bound to the forward; each packed row < logical_n is given the kind of "
+        "the source-table row that assembly_indices names for it; rows >= logical_n are padding",
+        "voice rows": VOICE,
+        "endpoint rows": ENDPOINT,
+        "target audio rows": int(live["audio"].shape[0]) - VOICE,
+        "target video rows": int(live["video"].shape[0]) - ENDPOINT,
+    }
+    vals = (args.get("logical_n") or {}).get("values") if isinstance(args.get("logical_n"), dict) else None
+    out["logical_n"] = int(vals[0]) if vals and len(set(vals)) == 1 else vals
+    pad = kw.get("pad_to")
+    out["pad_to"] = int(pad) if isinstance(pad, int) else None
+    prefix = int(getattr(tr, "_static_prefix_rows", 0) or 0)
+    a_cap, v_cap = int(kw["audio_1BAC"].shape[2]), int(kw["video_1BVC"].shape[2])
+    out["static prefix rows"] = prefix
+    out["stream capacities (audio, video)"] = [a_cap, v_cap]
+    idx = live.get("assembly")
+    if idx is None or len(segs) != 3 or not isinstance(out["logical_n"], int):
+        out["sequence"] = None
+        out["why no sequence"] = "assembly_indices, the three prefix segments or logical_n could not be read"
+        return out
+    starts = [int(g["first_row"]) for g in segs] + [prefix, prefix + a_cap]
+    out["source table first rows"] = dict(zip(KINDS, starts))
+    out["source table rows"] = prefix + a_cap + v_cap
+    out["assembly_indices rows"] = int(idx.size)
+    if starts != sorted(starts):
+        out["sequence"] = None
+        out["why no sequence"] = f"the source table's first rows are not in the order {KINDS}"
+        return out
+    n = min(out["logical_n"], int(idx.size))
+    kind = np.searchsorted(np.asarray(starts), idx[:n], side="right") - 1
+    seq = {name: _runs(kind == j) for j, name in enumerate(KINDS)}
+    seq["padding"] = [[n, int(idx.size)]] if idx.size > n else []
+    out["sequence"] = seq
+    out["rows per kind"] = {name: sum(y - x for x, y in runs) for name, runs in seq.items()}
+    out["source rows the padding points at"] = sorted({int(v) for v in np.unique(idx[n:])})[:8]
+    for j, name in enumerate(KINDS):  # each kind's packed rows read its source rows in order, none twice
+        got = idx[:n][kind == j]
+        out.setdefault("in order", {})[name] = bool(got.size == 0 or np.array_equal(got, got[0] + np.arange(got.size)))
+    return out
+
+
+def _layout_errors(lay):
+    """A real arm's layout against the design's numbers (rows1896.py judges it again from the record)."""
+    if SELF:
+        return []
+    bad = []
+    for k in ("logical_n", "pad_to", "target audio rows"):
+        if lay.get(k) != WANT_LAYOUT[k]:
+            bad.append(f"{k} {lay.get(k)}, {WANT_LAYOUT[k]} in the design")
+    seq = lay.get("sequence") or {}
+    for k, want in WANT_LAYOUT["sequence"].items():
+        if seq.get(k) != want:
+            bad.append(f"sequence rows of {k}: {str(seq.get(k))[:80]}, {want} in the design")
+    return bad
+
+
 def _before(tr, live, kw):
     """Reads before the forward. Raises (before any forward is used) when the consumed voice rows are not the fed ones."""
     rec, pipe, arm, first = live["rec"], live["pipe"], live["arm"], live["first"]
@@ -366,6 +454,8 @@ def _before(tr, live, kw):
                 big = int(np.prod([int(s) for s in v.shape])) > 4_000_000
                 info, last = _dev_info(v, full=first or not big)
                 args[k] = info
+                if k == "assembly_indices":
+                    live["assembly"] = _np(last).reshape(-1).astype(np.int64)
                 if first and not big and "int" in str(last.dtype) and (f"idx-{k}") not in ST["saved"]:
                     ST["saved"].add(f"idx-{k}")
                     rec["files"].append(_save(f"idx-{k}.npy", _np(last)))
@@ -388,11 +478,17 @@ def _before(tr, live, kw):
                 proj = last.float().reshape(-1, last.shape[-1])[:VOICE]
                 rec["files"].append(_save(f"{arm}-voice-proj.npy", np.ascontiguousarray(proj.numpy())))
                 rec["voice projection rows sha256 (first 510, last device)"] = _sha(proj.numpy())
-        rec["prefix segments (refined text, picture projection, voice projection)"] = segs
+        rec[K_SEGS] = segs
         if len(segs) != 3:
             rec["errors"].append(f"{len(segs)} prefix segments at the forward, 3 expected")
     except Exception as e:  # noqa: BLE001
         rec["errors"].append(f"prefix segments: {_err(e)}")
+    try:
+        rec["layout"] = _layout(tr, live, kw, args, rec.get(K_SEGS) or [])
+        for line in _layout_errors(rec["layout"]):
+            rec["errors"].append(f"layout: {line}")
+    except Exception as e:  # noqa: BLE001
+        rec["errors"].append(f"layout: {_err(e)}")
 
 
 def _after(tr, live, out):
