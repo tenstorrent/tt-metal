@@ -81,6 +81,9 @@ FLASH_SIGMA_GRIDS: dict[int, tuple[float, ...]] = {
 FLASH_DEFAULT_FORWARDS = 6
 # A job sends "4" (the card's 4-step grid) or "6": its forwards, whatever step count the request passes.
 FLASH_STEPS_JOB_ENV = "MINIMAX_H3_FLASH_STEPS_JOB"
+# A request of this many forwards runs each of them dense, as `H3_SOL_DENSE_JOB=1` does, whatever sparse forwards the
+# worker's or the job's keys name: with forwards 2-4 sparse, still text flickered 11.7-15.7x the 6-forward dense clip.
+FLASH_DENSE_FORWARDS = 4
 
 _FLASH_CONFIG_KEYS = ("hyperflow_gate", "dropped_blocks", "lowrank_ranks", "quantization", "auto_map")
 _BLOCK_KEY = re.compile(r"^transformer_blocks\.(\d+)\.(.*)$")
@@ -270,6 +273,7 @@ def lofi_steps(
 
 class MiniMaxH3FlashPipeline(MiniMaxH3Pipeline):
     _lofi_steps: frozenset[int] = frozenset()  # 0-based steps of the request at hand, set by `_before_denoise`
+    _all_dense = False  # whether the request at hand has `FLASH_DENSE_FORWARDS` forwards, set by `__call__`
 
     def __init__(self, *, flash_path: str | os.PathLike | None = None, **kwargs) -> None:
         if os.environ.get(_TRANSFORMER_FILE_ENV, "").strip():
@@ -411,7 +415,14 @@ class MiniMaxH3FlashPipeline(MiniMaxH3Pipeline):
             num_inference_steps = int(job_forwards) + 1
         if num_inference_steps is None:
             num_inference_steps = FLASH_DEFAULT_FORWARDS + 1
+        self._all_dense = num_inference_steps - 1 == FLASH_DENSE_FORWARDS
         return super().__call__(prompt, num_inference_steps=num_inference_steps, **kwargs)
+
+    def _is_sol_dense_step(self, step: int, first_stage: bool = False, **kwargs) -> bool:
+        # A warm-up still captures both traces, so the worker's later requests find them warm.
+        if self._all_dense and self._sol_schedule is not None and not self._warming:
+            return True
+        return super()._is_sol_dense_step(step, first_stage, **kwargs)
 
     def _before_denoise(self, rung: int, canvas: tuple[int, int] | None, steps: int) -> None:
         super()._before_denoise(rung, canvas, steps)
