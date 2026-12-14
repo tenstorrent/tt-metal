@@ -190,3 +190,28 @@ tt-buddy's broker. This supersedes the 03:46 PST line "no further device job of 
   sent yet (waits for frame 24; promised by 08:00 PST).
 - pull1870c (run 7312) ended rc 0 at 04:05 PST: rebuild the index with `python3 -I tt-project/t1870/gen1870.py --all`
   after the seeds files are in.
+
+## 04:52 PST 12-14 (run 7361, after its 3rd compaction): seeds chain near its end, reads kit, likeness on blx04
+
+- Chain `chain1870s`: 6 of 8 arms rc 0 at 04:49 PST (v6s43 t6s43 v6s44 t6s44 v4s43 t4s43); v4s44 and t4s44 to come.
+  End line in `broker/chain.log`: "seeds chain ended: done N of 8 arms".
+- `reads1870s.sh` (new): `box [seeds]` (mp4 export + rows on the box's CPUs under `ttp lock --cpu yyz2-d30u08`),
+  `pull` (small files into the packet: `reads/rows-video-s4x.json`, `clips/*-s4x.mp4|jpg`, `<arm>/s4x/audio.npy`),
+  `flick [seeds]` (fair flicker, `tt-project/t1883/flickfair1883.py`, fasth3-cpu), `voice` (ECAPA whole-track cosine
+  on blx04, all seeds; seed 42 again as the proof of this host against the yyz2-c31u02 rows), `all` (box, pull, flick).
+- Likeness on blx04 instead of waiting for yyz2-c31u02: `ecapa-env.sh` builds `/home/smarton/fasth3/data/ecapa/
+  {venv,dl-ecapa}` (torch CPU, speechbrain; the public speechbrain/spkrec-ecapa-voxceleb with no token); detached as
+  `ecapaenv` (rc file `tt-project/state/runs/7361/ecapaenv.rc`). `voice1870b.py` = snd1870.py's `cos_voice_whole`
+  with 4 threads, plus a control row (the two halves of the voice file). Seed-42 values to match: v6 0.0181,
+  v4 0.0818, p6 0.0406, t6 -0.0565, t4 -0.0083. Output: `reads/snd/voice-blx04.jsonl` in the packet.
+- Seed-42 fair flicker (x264 ultrafast crf 20, our export, frames 24-242, 16x16 blocks, 754 = 20 % stillest; grey
+  levels of 255, twin / voice): 6 forwards still in both 0.060 / 0.128 (2.15), strict 0.049 / 0.127 (2.60, 555
+  blocks), own stillest 0.050 / 0.128 (2.54), pick turned 0.067 / 0.128 (1.91); 4 forwards both 0.101 / 0.207 (2.05),
+  strict 0.070 / 0.158 (2.26, 487), own 0.073 / 0.208 (2.86), turned 0.133 / 0.208 (1.57). Files
+  `reads/flickfair-f{6,4}-s42.{json,txt}` in the packet. Never post judge1870's own-mask ratio bare.
+- Next, in order: (1) chain end; (2) `bash tt-project/t1870/reads1870s.sh box` then `pull` then `flick "43 44"` then
+  `voice` (after `ecapaenv.rc` reads 0); (3) `ttp note "ROWS flash fl voice seeds: ..."` and the same with
+  `ttp note --reply 95813a398c618a3c` (at most 1000 characters, `[Authored by AI]`); (4) `python3 -I
+  tt-project/t1870/gen1870.py --all`; (5) the decode split: `bash tt-project/t1870/probe-dsplit.sh`, then
+  `mkrows1870.sh`, the note with `--reply 754ad82f77b7df73`, stop pid 3577752 on yyz2-d26u08 after checking its args;
+  (6) the constructed reference (not before 15:00 PST).
