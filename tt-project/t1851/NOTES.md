@@ -144,3 +144,33 @@ Next step (the wake):
 3. Rows: scp `<lane>/t1851/out/t1851a-served/results.jsonl` to tt-project/t1851/, `python3 rows1851.py results.jsonl ../t1844/results.jsonl`.
    rc 7 (stopped on time): send tag b, plan `xs3,<3 clips>,<arms not done>` as run1851.sh's 2nd argument. rc 75 (load 48 or more): send again, new tag.
 4. FLASH-LEFT.md 8.10 rows, result.json (`message`, cells, cells_unrunnable out-m12), follow-ups, clean-up of both lane folders, ledger #10246 / #10247.
+
+## Run 7247 (23:21-23:30 PST 12-13): job 027 failed at collection, fixed, tag b sent
+
+- Job 027 (tag a, yyz2-c21u08, started 23:21:02 PST): broker status `failed`, exit 6, 11.2 s, device never opened.
+  First error line: `E   NameError: name 'ARMS1851' is not defined` (drive ...py:276 in plan_clips, reached from the
+  module-level `_REFUSED = _arm_refusal()`). Cause: my patch put the constants with the helpers before `_render`,
+  after the import-time plan. py_compile cannot see that.
+- The broker did NOT reset or hold the box after job 027 (no hold / health-gate entry after it in `tt-device-mcp
+  status`; the 23:18-23:21 hold was for another project's job 026). Its line: `Idle: 11.0s with the device held and
+  no device work`.
+- Kit report for job 027: broker showed it (`failed`, exit 6: run1851.sh passed the 6 on); `<lane>/t1851/rc/a` holds
+  `6 11` (true code and seconds); the sender printed `JOB 027`, `RC 6 SECONDS 11`; box-hours row of 12-13 reads
+  `task 1851 11 s Flash block-size trial, 5 arms, a (broker job 027, rc 6)`. So the kit's three records are right.
+- Fixes (commit d5414a74e71c): patch1851.py puts ARMS1851 / ARM1851 / BLOCKS1851 before `plan_clips`, and lets the
+  trial tokens through task 1700's import-time `arm_refusal` (a second refusal, found by the CPU check below, before
+  any job was sent); run1851.sh ends the broker command 0 when the inner rc 6 is a collection failure (the true code
+  stays in `jobs/<tag>.rc`).
+- CPU check on the box before the resend (no device, `TT_VISIBLE_DEVICES=` kept empty, nice 19): the staged driver
+  imported with the job's environment, `_REFUSED None`, plan of 20 entries (5 arm tokens, each with its warm clip
+  and seeds 42 / 44), `pytest --collect-only`: 1 test collected. Staged driver sha256 64517da8a64b842a.
+- Tag b sent 23:28 PST (broker job 032, started 23:28:24 PST) with the kit: `ttp detach --step none t1851-b1 ... send.sh run yyz2-c21u08 1851 b 570 ...
+  -- bash /mnt/raid/smarton/fasth3-c21u08/t1851/run1851.sh b`. Box free at the send (no job running or queued, no
+  HOLD, load 25.9, picker says yyz2-c21u08). Sender log and rc: tt-project/state/runs/7247/t1851-b1.{log,rc}.
+
+Next step (unchanged from the list above):
+1. `ssh yyz2-c21u08 'cat <lane>/t1851/jobs/b.rc; tail -30 <lane>/t1851/jobs/b.log'`; rc 0: copy
+   `<lane>/t1851/out/t1851a-served/results.jsonl` here, `python3 rows1851.py results.jsonl ../t1844/results.jsonl`.
+   rc 7 (stopped on time): send tag c with the same command (the driver skips the clips that exist), or with plan
+   `xs3,<3 clips>,<arms not done>` as run1851.sh's 2nd argument. A device fault: one urgent note to Quad, no retry.
+2. Rows into FLASH-LEFT.md 8.10, kit report, clean-up of both lane folders (ledger #10246, #10247), result.json.
