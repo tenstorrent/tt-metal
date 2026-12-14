@@ -105,3 +105,48 @@ The times in the section above named 09:15 PST were written at 09:02-09:04 PST.
   pipeline line says 5 steps.
 - CONSOLE-PATH.md: section 1's preamble and the s1b line are corrected; the `M this job` column, the
   difference column, the draft answer, the state line and Limits still wait on m2's rows.
+
+## State 10:20 PST (run 7453): waiting on arm M job m2 (broker job 275)
+- Job 273 (m1, 50 steps, not used as rows) ended on the broker's 570 s limit with SIGTERM handled
+  (`stopped`, rc 7, no results.jsonl): 49 forwards in 2 min 35 s (steady 2.51 s a step by the progress
+  bar, eager), first picture decode 38.52 s with kernel compiles, then the eager sound decode was still
+  compiling kernels (about 150 a minute for 2 min 15 s) when it was stopped. 1649 kernels built into
+  `cache/jit-main`; the rest of the sound decode's kernels compile in m2's first clip.
+- The chain (`t1899-chain-m3`, pid 1594423, log and .rc in run 7453) sent m2 at 10:15:22 PST = broker
+  job 275, queued behind task 1891's job 274 (started 10:15:25 PST, at most 570 s). m2 runs plan-m1.json
+  with the fixed driver (5 steps): first clip of a fresh worker, c2, c3 (seed 44, c3 exported), c4, c5
+  (seed 42). rc 0 ends the chain; rc 7 sends m3 (same plan, warm kernels).
+- CONSOLE-PATH.md: `S this job` column filled; `M this job` and the difference column wait on m2.
+- On wake:
+  1. `grep -a CHAIN tt-project/state/runs/7453/t1899-chain-m3.log`; on the box check m2's log line
+     "... steps, anchors" says 5 steps:
+     `ssh yyz2-d30u08 'tr "\r" "\n" < /mnt/raid/smarton/fasth3-d30u08/t1899/jobs/m2.log | grep -a "steps, anchors" | head -2'`
+  2. rows: `ssh yyz2-d30u08 '/mnt/raid/smarton/fasth3-d30u08/venv/bin/python -I /mnt/raid/smarton/fasth3-d30u08/t1899/rows1899.py /mnt/raid/smarton/fasth3-d30u08/t1899/out/m2/results.jsonl'`
+     (m3 the same if m2 stopped on time). A failed job: its last 20 log lines and first error line.
+  3. Fill `M this job` and the difference column of section 1, reconcile M, redo section 2's seconds
+     where the pair sizes them (text encode, picture decode, sound decode, forwards, export), the
+     answer's 2nd point, the state line and Limits (v1.3 on both arms; main at ef845e9eb28a with the
+     step count given; job 273 not used).
+  4. `ttp note "ROWS console path: ..."`; no warm M row by 11:15 PST: `ttp note "TIME console path: ..."`
+     and answer from the task 1205 record (27.44 s warm call on a loaded blx04) with that limit named.
+  5. result.json `done`: `message` = the chat answer (draft below), `cells`, `no_push`;
+     `ttp obligation receipt o936 "<evidence>"`; `tp-commit --check`; undo and close ledger entry 10487
+     (or leave it to its expiry 12-15 and say so).
+
+### Draft of the chat answer (fill the M figures)
+1. Fastest served model with passing quality: by your bar (level with or better than Console's LightX2V
+   on every line, message 5154; read from figures by task #1745, no person watched a row) none of our
+   served rows passes every line. Fastest per job kind, 10 s 1344x768, device seconds:
+   - Start picture: LightX2V 4 steps, 10.8 s (10.78-10.82 s again today). Misses one line: brightness
+     against the start picture (+2.45 grey against the authors' +1.05).
+   - Text: LightX2V 4 steps, 10.48 s; worse on background, imaging and pulse. ErosMax two-pass, 13.43 s,
+     is the only row level or better on every line that reads.
+   - First + last: ErosMax stream, 9.24-9.59 s, worse on brightness, detail, last frame and pulse;
+     LightX2V, 11.76 s, misses brightness and last frame only.
+   - Voice: LightX2V, 12.45-12.86 s; the man's voice sits at the 0.68 bar, the woman's misses it.
+2. Optimizations against Console's LightX2V, same clip, same box, today: main <M total> s, ours 10.8 s.
+   Per stage (main | ours): text encode, picture encode, 4 forwards, sound decode, picture decode,
+   export, fresh first clip. Then: what is off in the served LightX2V row (LoFi 1.04 s, Sol 2.6 s, low-res
+   first forwards), serving totals (ours 13.6-15.3 s, Console's 15.1-17.1 s created to completed),
+   the gap to 8.0 s (2.8 s over; the forwards are 9.2 of the 10.8 s), limits (v1.3 on both arms; main
+   at ef845e9eb28a).
