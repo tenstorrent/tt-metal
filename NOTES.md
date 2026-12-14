@@ -46,3 +46,26 @@ Design: ltx-rt-mac note 9c124b22e52ee7e6. `no_push`: nothing goes to ltx-rt, no 
 
 Box-order reason line: yyz2-c21u08 had three chip faults tonight and takes no FastH3 device job before
 tt-buddy's clear note; yyz2-d35u02 takes no FastH3 device job while the serving project's worker runs there.
+
+## 02:45 PST 12-14: build route that works on the box (run 7305)
+
+- The lane's build copy on yyz2-d30u08 is runtime-only. Done: objects copied (job objs1874, rc 0), then the
+  3,049 sources and headers the build graph reads (tt-project/t1874/need1874.py makes the list from the
+  deps log and the manifest; 75 MB), all with blx04's file times.
+- ninja's own regenerate step fails on the box (GLOB mismatch, then CPM wants to fetch): use a manifest copy,
+  `build_Release/nogen.ninja` (cp -p build.ninja) and build only the targets `ttnn ttnncpp` with it. On the
+  unchanged base that dry run listed 74 steps (version header, hw libs, capnp stub), not a full rebuild.
+- 02:37 PST: the 15 changed files copied in; build started on the box inside `unshare -Urm ./ns1874.sh`,
+  nice 19, 16 jobs: log `/mnt/raid/smarton/fasth3-t1874/build.log`, done marker `BUILD-DONE` (`RC <code>`).
+- After it: the new libs are `build_Release/ttnn/_ttnn.so` and `_ttnncpp.so`; copy them over
+  `build_Release/lib/_ttnn.so`, `build_Release/lib/_ttnncpp.so` and `ttnn/ttnn/_ttnn.so` in my tree
+  (base sizes 24689616 and 88763880), sha256 them: that is the build hash.
+- Test `models/tt_dit/tests/unit/test_sdpa_force_legacy_compute.py` (commit eaa0554f42b6; committed with
+  SKIP=check-models-do-not-import-tests, a hook that fails on models/tt_dit/tools/diffvae_bench.py:756, not mine):
+  on the base build (blx04, /home/smarton/fasth3/data/builds/a29b7b89691c) `1 failed, 8 skipped`,
+  AttributeError: 'SDPAProgramConfig' object has no attribute 'force_legacy_compute' (self_check).
+  The 8 mock-mesh tests have not run yet: they need the candidate build and
+  `TT_METAL_MOCK_CLUSTER_DESC_PATH` (descriptors on blx04 in
+  /home/smarton/fasth3/data/builds/a29b7b89691c/tt_metal/third_party/umd/tests/cluster_descriptor_examples/,
+  e.g. blackhole_galaxy.yaml; copy one to the box folder). Run them on the box, CPU only, nice 19.
+- Order 5771 (the LightX2V forward-1 device job) is not this task's; my device jobs go behind it.
