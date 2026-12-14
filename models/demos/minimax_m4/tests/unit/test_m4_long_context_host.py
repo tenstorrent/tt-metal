@@ -132,3 +132,10 @@ def test_slots_busy_wait_and_invalidate(expect_error):
     assert pool.retained_tokens(s) == 0 and pool.acquire(p) == (s, 0)
     with expect_error(ValueError, "released while idle"):
         PrefixSlots(1, 64).release(0, p)
+
+
+def test_measured_1m_slot_count():
+    """P1 (2026-12-14): 36 slots at the full 1M cache fit the worst-case rank; the runner contract accepts them."""
+    assert lc.PREFILL_SLOTS_1M == 36
+    seq = lc.cache_len(C)
+    validate_chunks([PrefillChunk(35, M - M % C, M)], chunk_size=C, forward_chunks=1, num_users=36, max_seq_len=seq)

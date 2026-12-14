@@ -25,6 +25,10 @@ from dataclasses import dataclass
 
 MAX_CONTEXT = 1 << 20  # 1,048,576: prompt + output, prefill and decode (t4 2026-12-14)
 GB = 1e9
+# Prefill slots at the full 1M depth: measured on silicon (P1 2026-12-14, worst-case 6-layer rank L62-67, c03u08): 36 slots
+# leave 3.53 GB free per chip (2.84 GB contiguous) after compile and a full 1,048,576-token request. t4 agreed: N_pf = 36.
+# The ChipBudget model below is the pessimistic pre-silicon bound (17).
+PREFILL_SLOTS_1M = 36
 
 
 def max_context() -> int:
@@ -124,6 +128,7 @@ def main(argv=None) -> None:
     a = ap.parse_args(argv)
     seq = cache_len(a.chunk)
     print(f"PREFILL_MAX_SEQ_LEN={seq}  (context limit {max_context()}, {seq // a.chunk} chunks of {a.chunk})")
+    print(f"PREFILL_NUM_USERS={PREFILL_SLOTS_1M}  (measured, P1 2026-12-14)")
     print(
         f"KV per 1M slot per chip: {kv_bytes_per_slot(a.layers, seq) / GB:.3f} GB; transients {transient_bytes(seq, a.chunk) / GB:.2f} GB"
     )
