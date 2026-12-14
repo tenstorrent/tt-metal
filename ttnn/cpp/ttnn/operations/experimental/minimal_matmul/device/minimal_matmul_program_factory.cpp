@@ -4,13 +4,13 @@
 
 #include "minimal_matmul_program_factory.hpp"
 #include "kernels/minimal_matmul_runtime_args.hpp"
-#include <tt-metalium/program_descriptors.hpp>
-#include <tt-metalium/math.hpp>
-#include <tt-metalium/constants.hpp>
+#include <tt-metalium/workload/legacy/program_descriptors.hpp>
+#include <tt-metalium/utils/math.hpp>
+#include <tt-metalium/data_formats/tile_constants.hpp>
 #include "ttnn/operations/cb_utils.hpp"
 
 #include <algorithm>
-#include <tt-metalium/tensor_accessor_args.hpp>
+#include <tt-metalium/workload/legacy/tensor_accessor_args.hpp>
 #include <tuple>
 #include <utility>
 #include <vector>
@@ -95,22 +95,22 @@ void append_accessors(
     const std::optional<const Tensor>& ag_input_tensor = std::nullopt,
     const std::optional<const Tensor>& ternary_a_tensor = std::nullopt,
     const std::optional<const Tensor>& ternary_b_tensor = std::nullopt) {
-    tt::tt_metal::TensorAccessorArgs(*main_tensor.buffer()).append_to(args);
+    tt::tt_metal::TensorAccessorArgs(main_tensor.mesh_tensor()).append_to(args);
     for (const auto& output_tensor : output_tensors) {
-        tt::tt_metal::TensorAccessorArgs(*output_tensor.buffer()).append_to(args);
+        tt::tt_metal::TensorAccessorArgs(output_tensor.mesh_tensor()).append_to(args);
     }
     if (bias_tensor.has_value()) {
-        tt::tt_metal::TensorAccessorArgs(*bias_tensor.value().buffer()).append_to(args);
+        tt::tt_metal::TensorAccessorArgs(bias_tensor.value().mesh_tensor()).append_to(args);
     }
     // AG input must come before ternary to match kernel accessor order
     if (ag_input_tensor.has_value()) {
-        tt::tt_metal::TensorAccessorArgs(*ag_input_tensor.value().buffer()).append_to(args);
+        tt::tt_metal::TensorAccessorArgs(ag_input_tensor.value().mesh_tensor()).append_to(args);
     }
     if (ternary_a_tensor.has_value()) {
-        tt::tt_metal::TensorAccessorArgs(*ternary_a_tensor.value().buffer()).append_to(args);
+        tt::tt_metal::TensorAccessorArgs(ternary_a_tensor.value().mesh_tensor()).append_to(args);
     }
     if (ternary_b_tensor.has_value()) {
-        tt::tt_metal::TensorAccessorArgs(*ternary_b_tensor.value().buffer()).append_to(args);
+        tt::tt_metal::TensorAccessorArgs(ternary_b_tensor.value().mesh_tensor()).append_to(args);
     }
 }
 
@@ -736,6 +736,7 @@ MinimalMatmulProgramFactory::shared_variables_t minimal_matmul_factory_helper_co
             tt::tt_metal::ComputeConfigDescriptor{
                 .math_fidelity = math_fidelity,
                 .fp32_dest_acc_en = fp32_dest_acc_en,
+                .dst_full_sync_en = dst_full_sync_en,
                 .math_approx_mode = math_approx_mode,
             },
     });
@@ -762,7 +763,7 @@ MinimalMatmulProgramFactory::shared_variables_t minimal_matmul_factory_helper_co
         push_buffer(args, ternary_a_buffer);
         push_buffer(args, ternary_b_buffer);
         for (const auto& output_tensor : output_tensors) {
-            args.push_back(output_tensor.buffer());
+            args.push_back(output_tensor.mesh_tensor());
         }
         return args;
     };

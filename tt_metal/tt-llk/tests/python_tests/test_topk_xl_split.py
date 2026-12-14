@@ -12,9 +12,15 @@ from helpers.llk_params import (
     TopKSortDirection,
     format_dict,
 )
+from helpers.perf.blaze import execute_llk, with_functional_defaults
 from helpers.stimuli_config import StimuliConfig
 from helpers.test_config import TestConfig
-from helpers.test_variant_parameters import DEST_SYNC, TOPK_XL
+from helpers.test_variant_parameters import (
+    DEST_SYNC,
+    LOOP_FACTOR,
+    TILE_COUNT,
+    TOPK_XL,
+)
 from test_topk_xl import (
     ELEMENTS_PER_TILE,
     FORMATS,
@@ -85,22 +91,41 @@ ASCENDING_CASES = [
     (2048, 5, 2048, 2, "positive", False, 0),
     (2048, 24, 1500, 1, "planted:2048", False, 0),
 ]
-CASES = [(*c, False) for c in DESCENDING_CASES] + [(*c, True) for c in ASCENDING_CASES]
+# (case, ascending, first_chunk): rows that start mid-block, as the later half of a split row. Their stamps, tie order
+# and decoded indices continue the longer row's; some end at the last stamp (first_chunk + num_chunks == 32).
+FIRST_CHUNK_CASES = [
+    ((512, 4, 300, 1, "positive", False, 0), False, 28),
+    ((512, 3, 512, 1, "positive", False, 32 * 512), False, 5),
+    ((1024, 5, 700, 2, "signed", False, 0), False, 7),
+    ((1024, 2, 1024, 1, "zeros_win", False, 0), False, 30),
+    ((1024, 3, 1024, 1, "positive", False, 0), True, 29),
+    ((2048, 4, 1500, 1, "positive", False, 0), False, 28),
+    ((2048, 2, 2048, 1, "zeros_win", False, 0), False, 30),
+    ((2048, 6, 1000, 2, "random", True, 0), False, 11),
+    ((2048, 2, 2048, 1, "positive", False, 0), True, 30),
+]
+CASES = (
+    [(*c, False, 0) for c in DESCENDING_CASES]
+    + [(*c, True, 0) for c in ASCENDING_CASES]
+    + [(*c, a, first) for c, a, first in FIRST_CHUNK_CASES]
+)
 CASE_IDS = [
     f"k{k}-chunks{c}-tail{t}-rows{r}-{m.replace(':', '')}-{'fp32' if f else 'bf16'}-seg{s}"
-    f"{'-asc' if a else ''}"
-    for k, c, t, r, m, f, s, a in CASES
+    f"{'-asc' if a else ''}{f'-first{first}' if first else ''}"
+    for k, c, t, r, m, f, s, a, first in CASES
 ]
 
 
-def _config(test_name, case, ascending=None):
-    K, num_chunks, tail, num_rows, mode, fp32, seg_base, case_ascending = case
+def _config(test_name, case, ascending=None, loop_factor=1):
+    K, num_chunks, tail, num_rows, mode, fp32, seg_base, case_ascending, first_chunk = (
+        case
+    )
     ascending = case_ascending if ascending is None else ascending
     formats = FP32_FORMATS if fp32 else FORMATS
     tiles_per_seq = (K + ELEMENTS_PER_TILE - 1) // ELEMENTS_PER_TILE
     src_A, rows = _build_input(K, num_chunks, tail, num_rows, mode, fp32)
     src_B = torch.zeros(ELEMENTS_PER_TILE, dtype=format_dict[formats.input_format])
-    config = TestConfig(
+    config_kwargs = dict(
         test_name=test_name,
         formats=formats,
         templates=[
@@ -112,12 +137,17 @@ def _config(test_name, case, ascending=None):
                 num_rows=num_rows,
                 fused_e2e=True,
                 seg_base=seg_base,
+                first_chunk=first_chunk,
                 sort_direction=(
                     TopKSortDirection.Ascending
                     if ascending
                     else TopKSortDirection.Descending
                 ),
             ),
+        ],
+        runtimes=[
+            LOOP_FACTOR(loop_factor),
+            TILE_COUNT(tile_cnt=num_rows * num_chunks * tiles_per_seq),
         ],
         variant_stimuli=StimuliConfig(
             src_A,
@@ -132,20 +162,50 @@ def _config(test_name, case, ascending=None):
         dest_acc=DestAccumulation.Yes,
         unpack_to_dest=fp32,
     )
-    return config, rows, formats
+    return config_kwargs, rows, formats
 
 
 @pytest.mark.parametrize("case", CASES, ids=CASE_IDS)
-def test_topk_xl_split(case):
-    K, _, _, _, mode, _, seg_base, ascending = case
-    single, rows, formats = _config("sources/topk_xl_test.cpp", case)
-    split, _, _ = _config("sources/topk_xl_split_test.cpp", case)
+def test_topk_xl_split(
+    case,
+    *,
+    is_perf=False,
+    perf_report=None,
+    run_types=None,
+    loop_factor=1,
+):
+    K, _, _, _, mode, _, seg_base, ascending, first_chunk = case
+    split_kwargs, rows, formats = _config(
+        "sources/topk_xl_split_test.cpp", case, loop_factor=loop_factor
+    )
+    if is_perf:
+        execute_llk(
+            is_perf=True,
+            perf_report=perf_report,
+            run_types=run_types,
+            loop_factor=loop_factor,
+            test_config_kwargs=split_kwargs,
+        )
+        return
+    single = TestConfig(
+        **with_functional_defaults(
+            _config("sources/topk_xl_test.cpp", case, loop_factor=loop_factor)[0]
+        )
+    )
+    split = TestConfig(**with_functional_defaults(split_kwargs))
     # A compile-only run stops at the first run(), so build both first.
     single.prepare()
     split.prepare()
     if ascending:
-        descending, _, _ = _config(
-            "sources/topk_xl_split_test.cpp", case, ascending=False
+        descending = TestConfig(
+            **with_functional_defaults(
+                _config(
+                    "sources/topk_xl_split_test.cpp",
+                    case,
+                    ascending=False,
+                    loop_factor=loop_factor,
+                )[0]
+            )
         )
         descending.prepare()
 
@@ -166,7 +226,7 @@ def test_topk_xl_split(case):
         K,
         rows,
         compare_index_set=not mode.startswith("random"),
-        index_offset=seg_base,
+        index_offset=seg_base + first_chunk * K,
         value_format=formats.input_format,
     )
 
@@ -189,3 +249,10 @@ def test_topk_xl_split(case):
                 f"row {r}: ascending final rebuild is not the mirror of the descending one "
                 f"in {mismatch}/{K} lanes"
             )
+
+
+def test_topk_xl_split_pack_state_repeats():
+    test_topk_xl_split(
+        (512, 2, 512, 1, "positive", False, 0, False, 0),
+        loop_factor=2,
+    )

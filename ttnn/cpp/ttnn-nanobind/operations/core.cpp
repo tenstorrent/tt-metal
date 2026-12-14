@@ -18,10 +18,13 @@
 #include "ttnn/common/queue_id.hpp"
 #include "ttnn/tensor/tensor_ops.hpp"
 #include "ttnn/operations/experimental/core_subset_write/copy_to_device_filtered.hpp"
-#include <tt-metalium/work_split.hpp>
-#include <tt-metalium/base_types.hpp>
-#include <tt-metalium/core_coord.hpp>
+#include "ttnn/operations/experimental/region_write/write_tensor_regions.hpp"
+#include <tt-metalium/utils/work_split.hpp>
+#include <tt-metalium/workload/specification/compute_modes.hpp>
+#include <tt-metalium/vocabulary/core_coord.hpp>
 
+#include <nanobind/ndarray.h>
+#include <nanobind/stl/tuple.h>
 #include <nanobind/stl/vector.h>
 
 // NOLINTBEGIN(bugprone-unused-raii)
@@ -131,7 +134,40 @@ void py_module(nb::module_& mod) {
         nb::arg("dst_full_sync_en") = false,
         nb::arg("throttle_level") = nb::cast(ttnn::operations::compute_throttle_utils::ThrottleLevel::NO_THROTTLE));
 
-    mod.def("unsqueeze_to_4D", &ttnn::unsqueeze_to_4D, nb::arg("tensor"));
+    mod.def(
+        "unsqueeze_to_4D",
+        &ttnn::unsqueeze_to_4D,
+        nb::arg("tensor"),
+        R"doc(
+            Returns `tensor` as a rank-4 tensor, with dimensions of size 1 added in front: a tensor of shape ``[H, W]`` gives ``[1, 1, H, W]``. A rank-4 tensor is returned unchanged.
+
+            The output is a view of `tensor`: it shares the input's buffer and no data moves.
+
+            Args:
+                tensor (ttnn.Tensor): the input tensor, of rank 4 or less. A TILE input of rank less than 4 must have 32x32 tiles.
+
+            Returns:
+                ttnn.Tensor: the rank-4 output tensor, with the input's dtype, layout and memory configuration.
+
+            Note:
+                Supported dtypes and layouts:
+
+                .. list-table::
+                   :header-rows: 1
+
+                   * - Dtypes
+                     - Layouts
+                   * - BFLOAT16, FLOAT32, INT32, UINT32, UINT16, UINT8
+                     - TILE, ROW_MAJOR
+                   * - BFLOAT8_B, BFLOAT4_B
+                     - TILE
+
+                On Blackhole, the input can also be an ``FP8_E4M3`` tensor in ROW_MAJOR layout.
+
+            Memory Support:
+                - Interleaved: DRAM and L1
+                - Sharded: HEIGHT_SHARDED, WIDTH_SHARDED and BLOCK_SHARDED in L1
+        )doc");
 
     mod.def(
         "to_device",
@@ -386,6 +422,64 @@ void py_module(nb::module_& mod) {
         )doc");
 
     mod.def(
+        "copy_host_to_device_tensor_regions",
+        [](ttnn::Tensor& device_tensor,
+           const std::vector<
+               std::tuple<tt::tt_metal::distributed::MeshCoordinate, uint64_t, nb::ndarray<nb::ro, nb::device::cpu>>>&
+               writes,
+           bool blocking,
+           const std::optional<QueueId>& cq_id) {
+            std::vector<ttnn::experimental::region_write::TensorRegionWrite> regions;
+            regions.reserve(writes.size());
+            for (const auto& [coord, byte_offset, data] : writes) {
+                const auto* bytes = static_cast<const std::byte*>(data.data());
+                bool contiguous = true;
+                int64_t expected = 1;
+                for (int64_t i = int64_t(data.ndim()) - 1; i >= 0; --i) {
+                    contiguous = contiguous && (data.shape(i) == 1 || data.stride(i) == expected);
+                    expected *= int64_t(data.shape(i));
+                }
+                if (contiguous || data.nbytes() == 0) {
+                    regions.push_back({coord, byte_offset, {bytes, data.nbytes()}});
+                    continue;
+                }
+                TT_FATAL(
+                    data.ndim() == 2 && data.stride(1) == 1 && data.stride(0) > int64_t(data.shape(1)),
+                    "A region write takes a contiguous array, or a 2-D array of contiguous rows");
+                const uint64_t pitch = data.stride(0) * data.itemsize();
+                const uint64_t size = (data.shape(0) - 1) * pitch + data.shape(1) * data.itemsize();
+                regions.push_back({coord, byte_offset, {bytes, size}, pitch});
+            }
+            ttnn::experimental::region_write::write_tensor_regions(device_tensor, regions, blocking, cq_id);
+        },
+        nb::arg("device_tensor"),
+        nb::arg("writes"),
+        nb::kw_only(),
+        nb::arg("blocking") = false,
+        nb::arg("cq_id") = nb::none(),
+        nb::call_guard<nb::gil_scoped_release>(),
+        R"doc(
+        Copies host buffers into page-aligned regions of an interleaved device tensor, per device. Fast dispatch only.
+
+        Each write's bytes go, as they are, to one device's part of the mesh tensor at ``byte_offset``. A 2-D buffer
+        whose rows are apart in memory, like a column slice ``rows[:, a:b]``, goes one row per page, the rows
+        consecutive on the device. Offset and size must be whole pages (for the ROW_MAJOR tensors it is tested with,
+        one row), the region must fit inside that device's part, and the coordinate must be one of the tensor's
+        devices. An empty write is skipped; on a multi-host mesh, writes to another host's devices are skipped. The
+        buffers are copied into the command queue before this returns, so they can be released right after. With
+        ``blocking`` false it never waits for queued device work, unless one device's writes do not fit in its command
+        queue's free space: then it waits until the device frees enough of it.
+
+        Args:
+            device_tensor (ttnn.Tensor): the interleaved device tensor to write into.
+            writes (List[Tuple[ttnn.MeshCoordinate, int, numpy.ndarray | torch.Tensor]]): ``(mesh_coordinate, byte_offset, buffer)`` per region; each buffer is a CPU array, contiguous or a 2-D array of contiguous rows.
+
+        Keyword Args:
+            blocking (bool, optional): Defaults to `False`. True waits for the whole command queue, not only these writes.
+            cq_id (int, optional): the command queue. Defaults to `None` (the current one).
+        )doc");
+
+    mod.def(
         "copy_device_to_host_tensor",
         [](const ttnn::Tensor& device_tensor,
            ttnn::Tensor& host_tensor,
@@ -444,6 +538,11 @@ void py_module(nb::module_& mod) {
             memory_config (ttnn.MemoryConfig, optional): the optional output memory configuration.
             sub_core_grids (ttnn.CoreRangeSet, optional): the optional sub core grids. Defaults to `None`.
             pad_value (float, optional): the optional pad value. Defaults to `0.0f`.
+
+        Note:
+            MX formats (``ttnn.MX_DTYPES``: ``ttnn.mxfp8_e4m3``, ``ttnn.mxfp8_e5m2``, ``ttnn.mxfp6_e2m3``, ``ttnn.mxfp6_e3m2``, ``ttnn.mxfp4``, ``ttnn.mxint8``, ``ttnn.mxint4``, ``ttnn.mxint2``; Quasar only) exist in TILE layout only. Converting an
+            MX tensor to ROW_MAJOR_LAYOUT returns a BFLOAT16 tensor (``dtype``, if given, must be ``ttnn.bfloat16``). A
+            ROW_MAJOR BFLOAT16 or FLOAT32 tensor is converted to an MX TILE tensor by passing the MX format as ``dtype``.
 
         Returns:
             ttnn.Tensor: the tensor with the requested layout.

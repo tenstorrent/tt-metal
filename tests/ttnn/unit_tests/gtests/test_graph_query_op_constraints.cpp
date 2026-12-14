@@ -15,17 +15,17 @@
 #include <unordered_map>
 #include <utility>
 
-#include <tt-metalium/buffer.hpp>
-#include <tt-metalium/buffer_types.hpp>
+#include <tt-metalium/memory/buffer/buffer.hpp>
+#include <tt-metalium/memory/buffer/buffer_types.hpp>
 #include "gtest/gtest.h"
-#include <tt-metalium/shape.hpp>
-#include <tt-metalium/shape_base.hpp>
+#include <tt-metalium/vocabulary/shape.hpp>
+#include <tt-metalium/vocabulary/shape_base.hpp>
 #include "impl/context/metal_context.hpp"
 #include "ttnn/graph/graph_query_op_constraints.hpp"
 #include "ttnn/graph/graph_trace_utils.hpp"
 #include <ttnn/distributed/tensor_topology.hpp>
-#include <tt-metalium/distributed.hpp>
-#include <tt-metalium/system_mesh.hpp>
+#include <tt-metalium/execution/distributed.hpp>
+#include <tt-metalium/discovery/system_mesh.hpp>
 #include <tt-metalium/experimental/mock_device/mock_device.hpp>
 #include "ttnn/operations/conv/conv2d/conv2d.hpp"
 #include "ttnn/operations/eltwise/binary/binary.hpp"
@@ -48,6 +48,7 @@
 #include "ttnn/global_semaphore.hpp"
 #include <tt-metalium/experimental/fabric/fabric_edm_types.hpp>
 #include <tt-metalium/experimental/fabric/fabric.hpp>
+#include <tt-metalium/discovery/cluster.hpp>
 #include "ttnn/tensor/layout/page_config.hpp"
 #include "ttnn/tensor/layout/tensor_layout.hpp"
 #include "ttnn/tensor/shape/shape.hpp"
@@ -460,7 +461,8 @@ TEST_P(SoftmaxOpIfTest, Softmax) {
             dim_arg,
             output_spec.tensor_layout().get_memory_config(),
             std::nullopt,  // compute_kernel_config
-            true);         // numeric_stable
+            true,          // numeric_stable
+            false);        // fast_and_approximate_mode
 
         EXPECT_EQ(query.status, ttnn::graph::ExecutionStatus::Success);
         // Ensure some real usage is reported. Softmax is a Metal 2.0 op: its program-scope L1
@@ -1301,8 +1303,8 @@ TYPED_TEST(DistributedTensorOpIfTest, FusedRmsMinimalWithShardedTopology) {
     }
     const auto mesh_shape = this->device_->shape();
     if (mesh_shape[0] != 1 || mesh_shape[1] < 8) {
-        GTEST_SKIP() << "fused_rms_minimal test requires a 1x8 mesh (have "
-                     << mesh_shape[0] << "x" << mesh_shape[1] << ")";
+        GTEST_SKIP() << "fused_rms_minimal test requires a 1x8 mesh (have " << mesh_shape[0] << "x" << mesh_shape[1]
+                     << ")";
     }
 
     // fused_rms_minimal requirements (from validate_on_program_cache_miss):

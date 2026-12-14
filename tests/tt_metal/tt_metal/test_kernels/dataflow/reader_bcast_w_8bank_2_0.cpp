@@ -1,0 +1,62 @@
+// SPDX-FileCopyrightText: © 2023 Tenstorrent USA, Inc.
+//
+// SPDX-License-Identifier: Apache-2.0
+
+// Metal 2.0 version of reader_bcast_w_8bank.cpp: named runtime args, DataflowBuffer bindings "in0" / "in1"
+// (producer) and tensor bindings "src0_tensor" / "src1_tensor". Referenced only by test_bcast.cpp.
+
+#include <stdint.h>
+#include "api/dataflow/dataflow_api.h"
+#include "api/dataflow/dataflow_buffer.h"
+#include "api/dataflow/noc.h"
+#include "api/tensor/noc_traits.h"
+#include "experimental/kernel_args.h"
+
+void kernel_main() {
+    uint32_t NC = get_arg(args::NC);
+    uint32_t Ht = get_arg(args::Ht);
+    uint32_t Wt = get_arg(args::Wt);
+    uint32_t nc1 = get_arg(args::nc1);  // if 1 we expect the bcast tensor to have NC=1
+
+    constexpr uint32_t onetile = 1;
+
+    DataflowBuffer dfb_in0(dfb::in0);
+    DataflowBuffer dfb_in1(dfb::in1);
+    Noc noc;
+
+    // single-tile ublocks
+    const uint32_t in0_tile_bytes = dfb_in0.get_entry_size();
+    const uint32_t in1_tile_bytes = dfb_in1.get_entry_size();
+
+    const auto s0 = TensorAccessor(tensor::src0_tensor);
+    const auto s1 = TensorAccessor(tensor::src1_tensor);
+
+    uint32_t i = 0;
+    uint32_t i_bcast = 0;
+
+    for (uint32_t nc = 0; nc < NC; nc++) {
+        for (uint32_t ht = 0; ht < Ht; ht++) {
+            {
+                // only read one tile in H per W-line of tiles
+                // So we push a total of NC*H tiles from src1
+                dfb_in1.reserve_back(onetile);
+                noc.async_read(s1, dfb_in1, in1_tile_bytes, {.page_id = i_bcast}, {});
+                noc.async_read_barrier();
+                dfb_in1.push_back(onetile);
+                i_bcast++;
+            }
+
+            for (uint32_t wt = 0; wt < Wt; wt++) {
+                dfb_in0.reserve_back(onetile);
+                noc.async_read(s0, dfb_in0, in0_tile_bytes, {.page_id = i}, {});
+                noc.async_read_barrier();
+                dfb_in0.push_back(onetile);
+                i++;
+            }  // Wt loop
+        }  // Ht loop
+
+        if (nc1) {  // if we also bcast from NC=1, go back Ht tiles on bcasted tensor
+            i_bcast -= Ht;
+        }
+    }  // NC loop
+}

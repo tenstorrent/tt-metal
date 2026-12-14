@@ -2,11 +2,11 @@
 //
 // SPDX-License-Identifier: Apache-2.0
 
-#include <tt-metalium/hal.hpp>
-#include <tt-metalium/host_api.hpp>
-#include <tt-metalium/program_descriptors.hpp>
-#include <tt-metalium/tensor_accessor_args.hpp>
-#include <tt-metalium/math.hpp>
+#include <tt-metalium/experimental/mesh_device_properties.hpp>
+#include <tt-metalium/workload/legacy/host_api.hpp>
+#include <tt-metalium/workload/legacy/program_descriptors.hpp>
+#include <tt-metalium/workload/legacy/tensor_accessor_args.hpp>
+#include <tt-metalium/utils/math.hpp>
 
 #include "moe_routing_remap_device_operation.hpp"
 
@@ -41,7 +41,8 @@ ProgramDescriptor MoeRoutingRemapDeviceOperation::SingleCore::create_descriptor(
     const auto num_cluster_experts = routing_weights.logical_shape()[-1];
     const uint32_t non_zero_per_device = non_zero_weight_size / expert_parallel_size;
 
-    const auto l1_alignment = tt::tt_metal::hal::get_l1_alignment();
+    const auto l1_alignment =
+        tt::tt_metal::experimental::get_device_properties(*routing_weights.device()).node_local_mem_alignment();
 
     const auto routing_weight_page_size_bytes = routing_weights.tensor_spec().compute_page_size_bytes();
     const auto aligned_routing_weight_page_size_bytes = tt::align(routing_weight_page_size_bytes, l1_alignment);
@@ -101,8 +102,8 @@ ProgramDescriptor MoeRoutingRemapDeviceOperation::SingleCore::create_descriptor(
         }}},
     });
 
-    auto* const routing_weights_buffer = routing_weights.buffer();
-    auto* const local_weights_buffer = tensor_return_value.buffer();
+    const auto& routing_weights_tensor = routing_weights.mesh_tensor();
+    const auto& local_weights_tensor = tensor_return_value.mesh_tensor();
 
     const auto input_datum_size_bytes = tt::datum_size(local_weights_format);
     std::vector<uint32_t> reader_ct_args = {
@@ -111,7 +112,7 @@ ProgramDescriptor MoeRoutingRemapDeviceOperation::SingleCore::create_descriptor(
         num_cluster_experts,
         non_zero_per_device,
         input_datum_size_bytes};
-    TensorAccessorArgs(*routing_weights_buffer).append_to(reader_ct_args);
+    TensorAccessorArgs(routing_weights_tensor).append_to(reader_ct_args);
 
     KernelDescriptor reader_desc;
     reader_desc.kernel_source =
@@ -128,7 +129,7 @@ ProgramDescriptor MoeRoutingRemapDeviceOperation::SingleCore::create_descriptor(
         num_cluster_experts,
         non_zero_per_device,
         input_datum_size_bytes};
-    TensorAccessorArgs(*local_weights_buffer).append_to(writer_ct_args);
+    TensorAccessorArgs(local_weights_tensor).append_to(writer_ct_args);
 
     KernelDescriptor writer_desc;
     writer_desc.kernel_source =
@@ -148,8 +149,8 @@ ProgramDescriptor MoeRoutingRemapDeviceOperation::SingleCore::create_descriptor(
 
     // Buffer* triggers a binding entry; the framework patches the address on
     // cache hits without rebuilding the descriptor.
-    reader_desc.emplace_runtime_args(utilized_core, {routing_weights_buffer, device_weights_count_offset});
-    writer_desc.emplace_runtime_args(utilized_core, {local_weights_buffer});
+    reader_desc.emplace_runtime_args(utilized_core, {routing_weights_tensor, device_weights_count_offset});
+    writer_desc.emplace_runtime_args(utilized_core, {local_weights_tensor});
 
     desc.kernels.push_back(std::move(reader_desc));
     desc.kernels.push_back(std::move(writer_desc));

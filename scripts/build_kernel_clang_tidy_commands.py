@@ -26,8 +26,8 @@ SFPI-GCC invocation is translated into an equivalent clang one:
 
   * compiler -> clang++ with --target=riscv32-unknown-elf -march=... -mabi=...
     (mapped from -mcpu=tt-wh / tt-bh / tt-wh-tensix / ...)
-  * SFPI-GCC-only flags dropped: -ftt-nttp -ftt-constinit -ftt-consteval
-    -ftt-no-dyninit, -mno-tt-fix-whbhebreak, --param=min-pagesize=0,
+  * SFPI-GCC-only flags dropped: -ftt-*, -fno-tt-*, -mtt-*, -mno-tt-*
+    --param=min-pagesize=0,
     -fno-tree-loop-distribute-patterns, every -flto* spelling, dep-file flags
     (-MMD/-MF)
   * -std=c++17 -> -std=c++20 (the dropped -ftt-nttp/-ftt-constinit/
@@ -88,9 +88,6 @@ SFPI_GXX_RE = re.compile(r"riscv(32)?-tt-elf-g\+\+$")
 
 # Flags dropped verbatim (SFPI-GCC-only or irrelevant/harmful for parsing).
 DROP_EXACT = {
-    "--param=min-pagesize=0",
-    "-fno-tree-loop-distribute-patterns",
-    "-mno-tt-fix-whbhebreak",
     "-MMD",
     "-MD",
     "-MP",
@@ -100,6 +97,12 @@ DROP_EXACT = {
 # Flags dropped by prefix.
 DROP_PREFIX = (
     "-ftt-",  # SFPI-GCC extensions (-ftt-nttp, -ftt-constinit, ...)
+    "-fno-tt-",
+    "-mtt-",  # SFPI-GCC cpu-specific options
+    "-mno-tt-",
+    "-ftree-",  # all tree-related options
+    "-fno-tree-",
+    "--param=",  # compilation parameters
     "-fdump-",  # GCC dump flags (TT_METAL_JIT_ANALYTICS / build-map modes)
     # Every LTO spelling, matched by prefix so the build's choice can change without
     # breaking lint again. clang's -flto= accepts only thin|full, so GCC's job-count
@@ -116,8 +119,14 @@ MCPU_MAP = {
     "tt-wh-tensix": ("riscv32-unknown-elf", "rv32im", "ilp32", "wh-ilp32"),
     "tt-bh": ("riscv32-unknown-elf", "rv32im", "ilp32", "bh-ilp32"),
     "tt-bh-tensix": ("riscv32-unknown-elf", "rv32im", "ilp32", "bh-ilp32"),
+    "tt-bh-vector": ("riscv32-unknown-elf", "rv32imf_zve32f", "ilp32", "bh-ilp32"),
+    "tt-bh-vector-tensix": ("riscv32-unknown-elf", "rv32imf_zve32f", "ilp32", "bh-ilp32"),
     # Quasar, untested. Names as emitted by qa_hal.cpp, where DM is rv64.
+    "tt-qsr32": ("riscv32-unknown-elf", "rv32im", "ilp32", "qsr32-ilp32"),
     "tt-qsr32-tensix": ("riscv32-unknown-elf", "rv32im", "ilp32", "qsr32-ilp32"),
+    "tt-qsr32-vector": ("riscv32-unknown-elf", "rv32imf_zve32f_zvl128b", "ilp32", "qsr32-ilp32"),
+    "tt-qsr32-vector-tensix": ("riscv32-unknown-elf", "rv32imf_zve32f_zvl128b", "ilp32", "qsr32-ilp32"),
+    "tt-qsr64": ("riscv64-unknown-elf", "rv64im", "lp64", "qsr64-lp64"),
     "tt-qsr64-rocc": ("riscv64-unknown-elf", "rv64im", "lp64", "qsr64-lp64"),
 }
 
@@ -362,7 +371,15 @@ def dedupe_key(entry, mode):
 def find_clang_tidy(explicit):
     if explicit:
         return explicit
-    for name in ("clang-tidy-21", "clang-tidy-20", "clang-tidy-19", "clang-tidy-18", "clang-tidy-17", "clang-tidy"):
+    for name in (
+        "clang-tidy-23",
+        "clang-tidy-21",
+        "clang-tidy-20",
+        "clang-tidy-19",
+        "clang-tidy-18",
+        "clang-tidy-17",
+        "clang-tidy",
+    ):
         if shutil.which(name):
             return name
     return None

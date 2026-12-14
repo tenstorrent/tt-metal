@@ -11,10 +11,10 @@
 #include <vector>
 
 #include "ttnn/tensor/tensor.hpp"
-#include <tt-metalium/constants.hpp>
-#include <tt-metalium/hal.hpp>
-#include <tt-metalium/program_descriptors.hpp>
-#include <tt-metalium/host_api.hpp>
+#include <tt-metalium/data_formats/tile_constants.hpp>
+#include <tt-metalium/experimental/mesh_device_properties.hpp>
+#include <tt-metalium/workload/legacy/program_descriptors.hpp>
+#include <tt-metalium/workload/legacy/host_api.hpp>
 
 // Why ROW_MAJOR sharded roll needs a dedicated kernel instead of the slice + concat composite
 // used for interleaved roll:
@@ -76,8 +76,10 @@ struct RollPlan {
     uint32_t scratch_size = 0;
 
     std::vector<uint32_t> compile_time_args;
-    // Fully-resolved per-core reader args (DRAM modes bake base+offset addresses from the current
-    // buffers). override_runtime_arguments re-applies these + re-points the tensor-backed CBs on hit.
+    // Fully-resolved per-core reader args. They hold no buffer addresses: DRAM modes carry bank ids
+    // and in-bank offsets, and the kernel adds them to the input/output base addresses it reads from
+    // its common runtime args. override_runtime_arguments re-applies these, re-points the
+    // tensor-backed CBs (L1 mode) and refreshes the base addresses (DRAM modes) on a hit.
     std::vector<std::pair<CoreCoord, KernelDescriptor::CoreRuntimeArgs>> per_core_args;
 };
 
@@ -87,6 +89,7 @@ RollPlan compute_roll_plan(
 
     TT_FATAL(input.is_sharded() && output.is_sharded(), "Native sharded roll requires sharded input and output");
 
+    const auto props = tt::tt_metal::experimental::get_device_properties(*input.device());
     const bool is_dram = input.memory_config().buffer_type() == BufferType::DRAM;
     const bool is_dram_rm = is_dram && input.layout() == Layout::ROW_MAJOR;
     // DRAM-RM mode uses full-shard L1 staging: read whole source shard(s) from DRAM into L1,
@@ -100,7 +103,7 @@ RollPlan compute_roll_plan(
         // For DRAM this is the DRAM alignment (64B on Blackhole, 32B on Wormhole), NOT the L1
         // alignment — using the wrong alignment here desyncs the staged layout from the actual
         // in-DRAM layout and corrupts the gather.
-        const uint32_t dram_alignment = tt::tt_metal::hal::get_dram_alignment();
+        const uint32_t dram_alignment = props.dram_alignment();
         const uint32_t shard_size_check =
             (input.shard_spec().value().shape[0] *
              ((input.shard_spec().value().shape[1] * input.element_size() + dram_alignment - 1) / dram_alignment) *
@@ -217,12 +220,12 @@ RollPlan compute_roll_plan(
         return row_major_orient ? c : (c % grid_cols) * grid_rows + c / grid_cols;
     };
 
-    const uint32_t l1_alignment = tt::tt_metal::hal::get_l1_alignment();
+    const uint32_t l1_alignment = props.node_local_mem_alignment();
     // Sharded buffers store one shard cell-row per page, padded up to the backing memory's
     // alignment. DRAM pages use the (larger) DRAM alignment — 64B on Blackhole, 32B on Wormhole —
     // whereas L1 pages use the L1 alignment. The row pitch must match whichever memory actually
     // holds the data, otherwise the staged copy and the host-computed offsets disagree.
-    const uint32_t page_alignment = is_dram ? tt::tt_metal::hal::get_dram_alignment() : l1_alignment;
+    const uint32_t page_alignment = is_dram ? props.dram_alignment() : l1_alignment;
     const uint32_t row_pitch_bytes =
         ((shard_cells_w * cell_size + page_alignment - 1) / page_alignment) * page_alignment;
 
@@ -348,12 +351,21 @@ RollPlan compute_roll_plan(
     constexpr uint32_t dram_rm_dst_cb_id = 4;
 
     // --- DRAM shard address helpers ---
-    const uint32_t num_dram_banks = device->num_dram_channels();
-    const uint32_t dram_shard_size = shard_cells_h * row_pitch_bytes;
-    auto dram_bank_id = [&](uint32_t shard_idx) { return shard_idx % num_dram_banks; };
-    auto dram_bank_base = [&](const Buffer* buf, uint32_t shard_idx) {
-        return static_cast<uint32_t>(buf->address()) + (shard_idx / num_dram_banks) * dram_shard_size;
+    // A DRAM shard grid is a single row whose x-coordinate is the bank id, and shard i sits on the
+    // grid's i-th core in either orientation, so shard i lives in bank grid_start_x + i. The input and
+    // output may sit on different grids, so each tensor's bank comes from its own grid.
+    auto dram_first_bank = [](const tt::tt_metal::ShardSpec& ss) {
+        TT_FATAL(
+            ss.grid.ranges().size() == 1, "Native sharded roll requires a single contiguous rectangular CoreRange");
+        return static_cast<uint32_t>(ss.grid.ranges().begin()->start_coord.x);
     };
+    const uint32_t src_first_bank = is_dram ? dram_first_bank(in_ss) : 0;
+    const uint32_t dst_first_bank = is_dram ? dram_first_bank(out_ss) : 0;
+    auto src_bank_id = [&](uint32_t shard_idx) { return src_first_bank + shard_idx; };
+    auto dst_bank_id = [&](uint32_t shard_idx) { return dst_first_bank + shard_idx; };
+    // With one shard per bank, every shard starts at its buffer's base address within its bank.
+    // The kernel reads the base addresses from its common runtime args; the per-core args below carry
+    // only offsets from them, never a base with an offset folded in.
 
     // --- Kernel arg budget ---
     uint32_t max_num_transfers = 0;
@@ -362,11 +374,12 @@ RollPlan compute_roll_plan(
     }
     constexpr uint32_t runtime_args_limit = 256;
     // L1 mode:       1 + 9*N args.
-    // DRAM TILE:     3 + 7*N args (dst_bank_id, dst_bank_base, count, then 7 per transfer).
-    // DRAM RM:       3 + max_4_src_info + 1 + 7*N args (dst, num_src≤2, src0, src1?, count, 7*N).
-    //                worst case: 3 + 4 + 1 + 7*N = 8 + 7*N.
+    // DRAM modes also take 2 common args (input base, output base), counted in their overhead.
+    // DRAM TILE:     2 + 2 + 7*N args (dst_bank_id, count, then 7 per transfer).
+    // DRAM RM:       2 + 2 + max_2_src_banks + 1 + 7*N args (dst_bank_id, num_src≤2, src0, src1?,
+    //                count, 7*N). Worst case: 2 + 2 + 2 + 1 + 7*N = 7 + 7*N.
     const uint32_t args_per_transfer = is_dram_rm ? 7u : (is_dram ? 7u : 9u);
-    const uint32_t args_overhead = is_dram_rm ? 8u : (is_dram ? 3u : 1u);
+    const uint32_t args_overhead = is_dram_rm ? 7u : (is_dram ? 4u : 1u);
     TT_FATAL(
         args_overhead + max_num_transfers * args_per_transfer <= runtime_args_limit,
         "Native sharded roll: too many copy segments per core ({}). Reduce grid/shape.",
@@ -400,9 +413,8 @@ RollPlan compute_roll_plan(
     plan.compile_time_args = std::move(compile_time_args);
 
     // --- Per-core runtime args ---
-    // The three builders emit args in a fixed layout the reader kernel reads positionally.  DRAM modes
-    // bake the buffer base+offset addresses straight into the args from the CURRENT buffers, so
-    // override_runtime_arguments re-derives the identical values by re-running this builder on a hit.
+    // The three builders emit args in a fixed layout the reader kernel reads positionally. None holds a
+    // buffer address, so every value is fixed by the hashed shape, shift, dim and shard grids.
     auto build_runtime_args_l1 = [&](const std::vector<RollTransferDesc>& descs) {
         KernelDescriptor::CoreRuntimeArgs args;
         args.reserve(1 + descs.size() * 9);
@@ -423,16 +435,14 @@ RollPlan compute_roll_plan(
 
     auto build_runtime_args_dram = [&](uint32_t dst_shard_idx, const std::vector<RollTransferDesc>& descs) {
         KernelDescriptor::CoreRuntimeArgs args;
-        args.reserve(3 + descs.size() * 7);
-        args.push_back(dram_bank_id(dst_shard_idx));
-        // dst bank base = output buffer address + shard offset, from the current buffer.
-        args.push_back(dram_bank_base(plan.output_buffer, dst_shard_idx));
+        args.reserve(2 + descs.size() * 7);
+        args.push_back(dst_bank_id(dst_shard_idx));
         args.push_back(static_cast<uint32_t>(descs.size()));
         for (const auto& td : descs) {
-            // src_bank_id, src_bank_addr (= bank_base + intra_shard_offset), dst_offset,
+            // src_bank_id, src_offset (intra-shard, from the input base), dst_offset,
             // copy_size, src_stride, dst_stride, num_rows
-            args.push_back(dram_bank_id(td.src_dram_shard_idx));
-            args.push_back(dram_bank_base(plan.input_buffer, td.src_dram_shard_idx) + td.src_l1_offset);
+            args.push_back(src_bank_id(td.src_dram_shard_idx));
+            args.push_back(td.src_l1_offset);
             args.push_back(td.dst_offset);
             args.push_back(td.copy_size);
             args.push_back(td.src_stride);
@@ -443,7 +453,7 @@ RollPlan compute_roll_plan(
     };
 
     // DRAM RM mode: full-shard L1 staging.
-    // Per core: [dst_bank_id, dst_bank_base, num_src, (src0_bank_id, src0_addr)..., num_xfers,
+    // Per core: [dst_bank_id, num_src, src0_bank_id, ..., num_xfers,
     //            (src_slot, src_off, dst_off, copy_size, src_stride, dst_stride, num_rows) x N]
     auto build_runtime_args_dram_rm = [&](uint32_t dst_shard_idx, const std::vector<RollTransferDesc>& descs) {
         // Reader hard-codes 2 staging CBs (src0/src1) and `src_base[2]`; higher-dim rolls whose
@@ -466,13 +476,10 @@ RollPlan compute_roll_plan(
             dst_shard_idx,
             src_shards.size());
         KernelDescriptor::CoreRuntimeArgs args;
-        args.push_back(dram_bank_id(dst_shard_idx));
-        // dst bank base = output buffer address + shard offset, from the current buffer.
-        args.push_back(dram_bank_base(plan.output_buffer, dst_shard_idx));
+        args.push_back(dst_bank_id(dst_shard_idx));
         args.push_back(static_cast<uint32_t>(src_shards.size()));
         for (uint32_t s : src_shards) {
-            args.push_back(dram_bank_id(s));
-            args.push_back(dram_bank_base(plan.input_buffer, s));
+            args.push_back(src_bank_id(s));
         }
         args.push_back(static_cast<uint32_t>(descs.size()));
         for (const auto& td : descs) {
@@ -589,6 +596,10 @@ ProgramDescriptor RollShardedProgramFactory::create_descriptor(
     for (const auto& [core, args] : plan.per_core_args) {
         reader_desc.runtime_args.emplace_back(core, args);
     }
+    // DRAM modes address the input and output by bank id + offset from these base addresses.
+    if (plan.is_dram) {
+        reader_desc.emplace_common_runtime_args({plan.input_buffer, plan.output_buffer});
+    }
 
     desc.kernels.push_back(std::move(reader_desc));
     return desc;
@@ -619,9 +630,14 @@ void RollShardedProgramFactory::override_runtime_arguments(
         }
     }
 
-    // L1 mode addresses data through the input/output-backed CBs; DRAM mode carries bank ids in the
-    // args above. CBs are matched positionally, and create_descriptor pushes input then output first.
-    if (!plan.is_dram) {
+    // L1 mode addresses data through the input/output-backed CBs; DRAM mode through the input/output
+    // base addresses in the common args. CBs are matched positionally, and create_descriptor pushes
+    // input then output first.
+    if (plan.is_dram) {
+        auto& common = tt::tt_metal::GetCommonRuntimeArgs(program, 0);
+        common[0] = plan.input_buffer->address();
+        common[1] = plan.output_buffer->address();
+    } else {
         tt::tt_metal::ProgramDescriptor cb_addr_only;
         cb_addr_only.cbs.push_back(tt::tt_metal::CBDescriptor{.buffer = plan.input_buffer});
         cb_addr_only.cbs.push_back(tt::tt_metal::CBDescriptor{.buffer = plan.output_buffer});

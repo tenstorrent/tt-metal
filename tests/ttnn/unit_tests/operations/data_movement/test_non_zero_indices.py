@@ -3,11 +3,19 @@
 # SPDX-License-Identifier: Apache-2.0
 
 import math
+import re
 
 import torch
 import pytest
 import ttnn
 from tests.ttnn.utils_for_testing import assert_equal
+from tests.ttnn.unit_tests.operations.data_movement.docstring_support import (
+    check_readable,
+    docstring_dtype_layout_params,
+    docstring_interleaved_buffer_type_params,
+    interleaved_memory_config,
+)
+from tests.ttnn.unit_tests.operations.data_movement.data_movement_test_utils import assert_exact, full_range_input
 
 
 def run_nonzero_and_validate(torch_input, ttnn_input, device):
@@ -443,6 +451,50 @@ def test_nonzero_backward_compat_1d(size, device):
     assert_equal(tt_indices, ref_indices)
 
 
+def test_nonzero_l1_check_counts_every_buffer(device, expect_error):
+    """The L1 check counts the input page next to the indices buffer, not the indices buffer alone.
+
+    The indices buffer (16 bytes per element) is sized to 90% of the unreserved L1, so it fits on its
+    own, but the one-row input page the reader also stages there (2 bytes per element) pushes the
+    total past what is free. The op must reject the input itself rather than fail later when the
+    buffers are allocated.
+    """
+    l1_unreserved = ttnn.get_max_worker_l1_unreserved_size()
+    volume = int(l1_unreserved * 0.9) // 16
+    torch_input = torch.ones([1, 1, 1, volume], dtype=torch.bfloat16)
+    ttnn_input = ttnn.from_torch(torch_input, dtype=ttnn.bfloat16, layout=ttnn.ROW_MAJOR_LAYOUT, device=device)
+
+    with expect_error(RuntimeError, "bytes are free") as exc_info:
+        ttnn.nonzero(ttnn_input)
+
+    # Check the sizing did what this test is about: the indices buffer fits on its own, the total does not.
+    sizes = re.search(r"needs (\d+) bytes .* indices (\d+) .* only (\d+) bytes are free", str(exc_info.value))
+    assert sizes is not None, str(exc_info.value)
+    needed, indices, free = (int(v) for v in sizes.groups())
+    assert indices <= free < needed, f"indices {indices}, needed {needed}, free {free}"
+
+
+def test_nonzero_l1_output_near_limit_is_accepted(device):
+    """The L1 check does not count L1 outputs twice.
+
+    The outputs are allocated before the check runs, so the free L1 it reads already excludes them.
+    The input (one 2-byte-per-element row in DRAM) is sized so that the reader's buffers (about 18
+    bytes per element) plus the L1 indices output (16 bytes per element) fit, but would not fit if
+    the output were subtracted a second time (16 + 16 + 18 = 50 bytes per element).
+    """
+    l1_unreserved = ttnn.get_max_worker_l1_unreserved_size()
+    volume = (l1_unreserved // 40) // 32 * 32
+    torch_input = torch.ones([1, 1, 1, volume], dtype=torch.bfloat16)
+    ttnn_input = ttnn.from_torch(torch_input, dtype=ttnn.bfloat16, layout=ttnn.ROW_MAJOR_LAYOUT, device=device)
+
+    count_out, indices_out = ttnn.nonzero(ttnn_input, memory_config=ttnn.L1_MEMORY_CONFIG)
+
+    count = int(ttnn.to_torch(count_out)[0, 0, 0, 0].item())
+    assert count == volume
+    tt_indices = ttnn.to_torch(indices_out)[0, 0, 0, : count * 4].reshape(count, 4).int()
+    assert_equal(tt_indices, torch.nonzero(torch_input, as_tuple=False).int())
+
+
 @pytest.mark.parametrize(
     "shape,grid_shape,shard,memory_layout,orientation",
     [
@@ -510,3 +562,66 @@ def test_nonzero_sharded_row_major_row_distinct_pattern(shape, grid_shape, shard
     ), f"orientation landed as {actual.shard_spec.orientation}, expected {orientation}"
 
     run_nonzero_and_validate(torch_input, ttnn_input, device)
+
+
+@pytest.mark.parametrize("output_buffer_type", docstring_interleaved_buffer_type_params(ttnn.nonzero, label="Output"))
+@pytest.mark.parametrize("input_buffer_type", docstring_interleaved_buffer_type_params(ttnn.nonzero, label="Input"))
+@pytest.mark.parametrize("dtype, layout", docstring_dtype_layout_params(ttnn.nonzero))
+def test_nonzero_docstring_supported_inputs(dtype, layout, input_buffer_type, output_buffer_type, device):
+    """Runs every dtype, layout and interleaved input and output buffer type the ttnn.nonzero docstring lists."""
+    check_readable(dtype, layout, input_buffer_type, output_buffer_type)
+    x = full_range_input((1, 2, 32, 64), dtype)
+    # Zero every third value after the first five, which hold full_range_input's special values.
+    x.view(-1)[5::3] = 0
+    input_tensor = ttnn.from_torch(
+        x, dtype=dtype, layout=layout, device=device, memory_config=interleaved_memory_config(input_buffer_type)
+    )
+    count_tensor, indices_tensor = ttnn.nonzero(
+        input_tensor, memory_config=interleaved_memory_config(output_buffer_type)
+    )
+
+    for output in (count_tensor, indices_tensor):
+        assert output.memory_config().buffer_type == output_buffer_type
+    # torch.nonzero has no UINT32 kernel, so search a float64 copy.
+    expected = torch.nonzero(ttnn.to_torch(input_tensor).to(torch.float64), as_tuple=False)
+    count = int(ttnn.to_torch(count_tensor)[0, 0, 0, 0].item())
+    assert count == expected.shape[0]
+    indices = ttnn.to_torch(indices_tensor)[0, 0, 0, : count * 4].reshape(count, 4)
+    assert_exact(expected, indices)
+
+
+def _read_nonzero_outputs(output):
+    count = int(ttnn.to_torch(ttnn.from_device(output[0]))[0, 0, 0, 0].item())
+    indices = ttnn.to_torch(ttnn.from_device(output[1]))[0, 0, 0, : count * 4].reshape(count, 4).int()
+    return count, indices
+
+
+@pytest.mark.parametrize("layout", [ttnn.ROW_MAJOR_LAYOUT, ttnn.TILE_LAYOUT])
+def test_nonzero_program_cache_rebinds_tensors(layout, device):
+    """A second call with the same specs reuses the cached program, so it must pick up the new input
+    and output buffers. Keep the first call's tensors alive so the second call's land elsewhere, use a
+    different zero pattern, and check both calls' results."""
+    shape = [1, 2, 32, 64]
+    torch.manual_seed(0)
+    torch_inputs = []
+    for keep_prob in (0.3, 0.7):
+        values = torch.randint(1, 100, shape).to(torch.bfloat16)
+        torch_inputs.append(torch.where(torch.rand(shape) < keep_prob, values, torch.zeros_like(values)))
+    assert not torch.equal(torch_inputs[0], torch_inputs[1])
+
+    ttnn_inputs = []
+    outputs = []
+    for i, torch_input in enumerate(torch_inputs):
+        ttnn_inputs.append(ttnn.from_torch(torch_input, dtype=ttnn.bfloat16, layout=layout, device=device))
+        outputs.append(ttnn.nonzero(ttnn_inputs[-1]))
+        if i == 0:
+            entries_after_first = device.num_program_cache_entries()
+
+    assert device.num_program_cache_entries() == entries_after_first, "second call should hit the program cache"
+    assert outputs[0][1].buffer_address() != outputs[1][1].buffer_address()
+
+    for torch_input, output in zip(torch_inputs, outputs):
+        count, tt_indices = _read_nonzero_outputs(output)
+        ref_indices = torch.nonzero(torch_input, as_tuple=False).int()
+        assert count == ref_indices.shape[0], f"Count mismatch: got {count}, expected {ref_indices.shape[0]}"
+        assert_equal(tt_indices, ref_indices)
