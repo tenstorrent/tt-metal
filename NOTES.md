@@ -1,6 +1,29 @@
 # Task 1847: Flash 4-step text jobs, first forward at two-thirds size as a per-job key
 
-## STATE 22:59 PST 12-13 (newest; read before the 22:55 block below)
+## STATE 23:30 PST 12-13: DONE, landed (newest)
+
+- **Landed:** `ttp push` put 33060df8d39f on origin/ltx-rt at 23:22:01 PST (7bc2bd60a895, 616ae9fff066,
+  33060df8d39f on top of 721c4cfd08d2). Chain `t1847-finish2` ended 0 (log `tt-project/state/runs/7214/
+  t1847-finish2.log`).
+- **Device check, the same four hashes twice:** broker job 016 on yyz2-c21u08, 22:46:08-22:49:08 PST (log
+  `jobs/b.log`; after that box's reset 22:34:49-22:35:23 PST, before its chip 11 event 22:53:47 PST): the job the
+  check rests on. Second copy: broker job 048 on yyz2-d30u08, 23:15:26-23:19:19 PST (`jobs/e.*`, `VERDICT pass`),
+  agrees. Text no keys fdf46a3ce7ed3b92 [73728]; text with keys 37c58aa1d12ec6e5 [33536, 73728]; first + last
+  54cdbd1e6dfff0cf [77824] with and without keys. Job rc 6 in both is job1847.sh's rows check flagging the guarded
+  first + last clip that ran full size, as the guard intends. Seconds of job 048 were read at host load 57-68: no
+  timing row. Job 010 (c21u08, 22:31 PST) unused (order 5668); job 041 (d30u08) ended at my own load gate before a clip.
+- **After the landing (after-land.sh e, markers in `tt-project/t1847/land/`):** note `landed:`; serve line 1 of
+  LTX-RT-SERVE.txt moved 721c4cfd08d2 -> 33060df8d39f at 23:22 PST (backup `LTX-RT-SERVE.txt.bak-1213-t1847`);
+  reply to the serving project's note aa90276752852ba1 sent as f9ac529eb6ca1290 (names job 048), addendum
+  77b982c5aeb0b02b (names job 016 as the job the check rests on); receipts o917 (23:22 PST) and o920; order 5677
+  acked (note + progress on o921).
+- **Not done, follow-ups in the hand-off:** check (d), a reference voice job with the keys, on a device (CPU test
+  covers it); the served-pairs look (open condition, message 5650) before the key goes on for users; kit folders on
+  yyz2-c21u08 (ledger #10238) and yyz2-d30u08 (#10248) and the land worktree to remove.
+- No gap row: the key is off by default, so serving's clip time does not move yet (8.59 s against the 8.0 s target
+  with the key, 9.81 s for the 4-step dense twin).
+
+## STATE 22:59 PST 12-13 (read before the 22:55 block below)
 
 - Job d (broker job 041 on yyz2-d30u08, 22:56 PST) did **not start**: run1847.sh's own host load gate ("T1847 not
   started: host load 62.95 is 48 or more"), job rc 75, broker command ended 0 (no reset), no clip ran. The chain

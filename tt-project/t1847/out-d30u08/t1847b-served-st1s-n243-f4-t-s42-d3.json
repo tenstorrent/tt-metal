@@ -1,0 +1,327 @@
+{
+ "job": "t1847e",
+ "tree": "33060df8d39f8fede4cff9af59fefdc0bf9360f1",
+ "clip": "t1847b-served-st1s-n243-f4-t-s42-d3",
+ "case": "st1",
+ "mode": "text alone",
+ "end_picture": null,
+ "decode_geometry": [
+  72,
+  48,
+  84,
+  0
+ ],
+ "seed": 42,
+ "forwards": 4,
+ "steps_passed": 7,
+ "steps_job_env": "4",
+ "steps_by_key": true,
+ "grid": [
+  1.0,
+  0.681872,
+  0.205019,
+  0.036496,
+  0.0
+ ],
+ "model": "flash",
+ "adapter": null,
+ "rendered_by": "MiniMaxH3FlashPipeline",
+ "sol_schedule": "SolSchedule(tau=1.25, dense_steps=1, dense_layers=0, sinks=True, max_frames=None, pooled=True)",
+ "vsa_sparsity": null,
+ "extra_rungs": null,
+ "bucket": 73728,
+ "buckets_seen": [
+  73728
+ ],
+ "packed": [
+  [
+   73486,
+   73728
+  ]
+ ],
+ "packed_lines": [
+  "packed sequence 73486 -> bucket 73728, 9216 rows/device, 0 condition rows"
+ ],
+ "rows": 73486,
+ "padded": 73728,
+ "served_load": true,
+ "dynamic_length": false,
+ "events_denoise": 4,
+ "sigmas": [
+  0.0,
+  0.03742414712905884,
+  0.244218111038208,
+  0.6875021457672119
+ ],
+ "step_t": [
+  2.65,
+  4.674,
+  6.697,
+  8.721
+ ],
+ "marks": {
+  "encoder:start": 0.001,
+  "encoder:end": 0.418,
+  "denoising:start": 0.517,
+  "denoising:end": 8.742,
+  "audio:start": 8.742,
+  "audio:end": 8.8,
+  "vae:start": 8.801,
+  "vae:end": 10.406
+ },
+ "noise_sha256": {
+  "video": "3fde9827836fc7a0de04c2dc50355a0237d4abbc265e54fd93ea1230414a4e70",
+  "audio": "5db5528fac75b9a4405d62d6c31b7f99691975f6272f896b2f84fdfc2d7569d2"
+ },
+ "noise_error": null,
+ "request": {
+  "num_frames": 243,
+  "height": 768,
+  "width": 1344
+ },
+ "start_picture": null,
+ "first_clip_of_process": false,
+ "first_of_kind_in_process": false,
+ "first_of_grid_in_process": false,
+ "warm_up_clip": false,
+ "call_s": 10.407,
+ "overlap_env": null,
+ "decode_tile_overlap": 64,
+ "decode_profile": {
+  "host_prep": 0.2984,
+  "upload": 0.0316,
+  "device": 0.9769,
+  "readback": 0.08,
+  "readback_mb": 606.9289,
+  "unpatchify": 0.0,
+  "tiling": 0.0033,
+  "stitch": 0.0,
+  "blend": 0.0259,
+  "waves": 13.0,
+  "units": 392.0,
+  "page_faults": 13154.0,
+  "system_s": 0.2665,
+  "readback_join": 0.1574,
+  "concat": 0.0,
+  "residual": 0.01,
+  "total": 1.5834,
+  "device_synced": 0.0
+ },
+ "qkv_env": null,
+ "agmm_mode_env": null,
+ "arm": "served",
+ "sdpa_lofi_forwards_env": null,
+ "sdpa_pv_fidelity_env": null,
+ "sdpa_mm_fidelity_env": null,
+ "sdpa_steps": [
+  [
+   0,
+   null,
+   null
+  ],
+  [
+   1,
+   null,
+   null
+  ],
+  [
+   2,
+   null,
+   null
+  ],
+  [
+   3,
+   null,
+   null
+  ]
+ ],
+ "sdpa_stages": [
+  [
+   0,
+   73728,
+   [
+    48,
+    84
+   ],
+   4,
+   0,
+   false
+  ],
+  [
+   1,
+   73728,
+   [
+    48,
+    84
+   ],
+   4,
+   1,
+   false
+  ],
+  [
+   2,
+   73728,
+   [
+    48,
+    84
+   ],
+   4,
+   2,
+   false
+  ],
+  [
+   3,
+   73728,
+   [
+    48,
+    84
+   ],
+   4,
+   3,
+   false
+  ]
+ ],
+ "forward_start_t": [
+  0.639,
+  2.65,
+  4.675,
+  6.697
+ ],
+ "sdpa_arm_ok": true,
+ "sdpa_steps_error": null,
+ "expected_lofi_forwards": [],
+ "lowres_clip": false,
+ "lowres_env": {
+  "MINIMAX_H3_LOWRES_STEPS": null,
+  "MINIMAX_H3_LOWRES_SCALE": null,
+  "MINIMAX_H3_LOWRES_UPSCALE": null
+ },
+ "force_lofi": [],
+ "force_lofi_env": null,
+ "block_lofi_env": null,
+ "block": null,
+ "block_ordinal": null,
+ "first_after_key_change": false,
+ "build": "a29b7b89691c",
+ "overlay_commit": "33060df8d39f8fede4cff9af59fefdc0bf9360f1",
+ "pins": {
+  "agmm attn K5376 N5376 rows5120": {
+   "class_pin": false,
+   "compute_kernel_config": {
+    "math_fidelity": "MathFidelity.HiFi2",
+    "fp32_dest_acc_en": "True",
+    "packer_l1_acc": "True",
+    "math_approx_mode": "True"
+   },
+   "default_block_size": "(4, 6, 16)"
+  },
+  "agmm attn K7168 N1344 rows5120": {
+   "class_pin": false,
+   "compute_kernel_config": {
+    "math_fidelity": "MathFidelity.HiFi2",
+    "fp32_dest_acc_en": "True",
+    "packer_l1_acc": "True",
+    "math_approx_mode": "True"
+   },
+   "default_block_size": "(8, 8, 6)"
+  },
+  "agmm attn K5376 N5376 rows9216": {
+   "class_pin": true,
+   "compute_kernel_config": {
+    "math_fidelity": "MathFidelity.HiFi2",
+    "fp32_dest_acc_en": "True",
+    "packer_l1_acc": "True",
+    "math_approx_mode": "True"
+   },
+   "default_block_size": "(4, 6, 16)"
+  },
+  "agmm attn K7168 N1344 rows9216": {
+   "class_pin": false,
+   "compute_kernel_config": {
+    "math_fidelity": "MathFidelity.HiFi2",
+    "fp32_dest_acc_en": "True",
+    "packer_l1_acc": "True",
+    "math_approx_mode": "True"
+   },
+   "default_block_size": "(6, 8, 8)"
+  },
+  "agmm ff1 K5376 N7168 rows9216": {
+   "class_pin": true,
+   "compute_kernel_config": {
+    "math_fidelity": "MathFidelity.HiFi2",
+    "fp32_dest_acc_en": "True",
+    "packer_l1_acc": "True",
+    "math_approx_mode": "True"
+   },
+   "default_block_size": "(4, 3, 16)"
+  },
+  "mmrs ff2 M9216 K3584 N5376": {
+   "reduce_scatter_core_grid_offset": "0-8",
+   "num_links": 2,
+   "config": {
+    "M_block_size": "6",
+    "K_block_size": "4",
+    "N_block_size": "8",
+    "subblock_h": "2",
+    "subblock_w": "2",
+    "compute_with_storage_grid_size": "12-8"
+   },
+   "num_buffers_per_channel": null,
+   "chunk_width_in_mm_blocks": 1,
+   "num_workers_per_link": 5,
+   "mm_window_blocks": 2
+  }
+ },
+ "ff_up_env": null,
+ "fps": 24,
+ "sampling_rate": 32000,
+ "video_format": "yuv420",
+ "frames_shape": [
+  243,
+  1152,
+  1344
+ ],
+ "frames_dtype": "uint8",
+ "frames_sha256": "fdf46a3ce7ed3b92fe25b165601f37ad793eea0906eb9840a315bd2dd85bbb89",
+ "host": {
+  "load1": 70.52783203125,
+  "mem_available_mb": 350464,
+  "mem_free_mb": 56063
+ },
+ "sol_all": true,
+ "sol_handed": [
+  {
+   "blocks": 47,
+   "dense": [],
+   "sparse": 47,
+   "request": [
+    9216,
+    73486,
+    910
+   ],
+   "tau": 1.25,
+   "pooled": true,
+   "tree_dense_layers": 0,
+   "t": 1797232677.156
+  }
+ ],
+ "dense_tail": 3,
+ "sol_dense_set": [
+  true,
+  true,
+  true,
+  true
+ ],
+ "sol_dense_ok": true,
+ "audio_shape": [
+  2,
+  324000
+ ],
+ "audio_sha256": "a34c716221f1b5a839bdf2ec245e981fc3bc8ddaa487288924476d512ffb38d8",
+ "latent_sha256": "08fac5c94b90a8c1",
+ "latent_shape": [
+  72576,
+  96
+ ],
+ "export_s": 0.585
+}

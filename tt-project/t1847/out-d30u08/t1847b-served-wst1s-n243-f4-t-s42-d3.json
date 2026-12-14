@@ -1,0 +1,322 @@
+{
+ "job": "t1847e",
+ "tree": "33060df8d39f8fede4cff9af59fefdc0bf9360f1",
+ "clip": "t1847b-served-wst1s-n243-f4-t-s42-d3",
+ "case": "st1",
+ "mode": "text alone",
+ "end_picture": null,
+ "decode_geometry": [
+  72,
+  48,
+  84,
+  0
+ ],
+ "seed": 42,
+ "forwards": 4,
+ "steps_passed": 7,
+ "steps_job_env": "4",
+ "steps_by_key": true,
+ "grid": [
+  1.0,
+  0.681872,
+  0.205019,
+  0.036496,
+  0.0
+ ],
+ "model": "flash",
+ "adapter": null,
+ "rendered_by": "MiniMaxH3FlashPipeline",
+ "sol_schedule": "SolSchedule(tau=1.25, dense_steps=1, dense_layers=0, sinks=True, max_frames=None, pooled=True)",
+ "vsa_sparsity": null,
+ "extra_rungs": null,
+ "bucket": 73728,
+ "buckets_seen": [
+  73728
+ ],
+ "packed": [
+  [
+   73486,
+   73728
+  ]
+ ],
+ "packed_lines": [
+  "packed sequence 73486 -> bucket 73728, 9216 rows/device, 0 condition rows"
+ ],
+ "rows": 73486,
+ "padded": 73728,
+ "served_load": true,
+ "dynamic_length": false,
+ "events_denoise": 4,
+ "sigmas": [
+  0.0,
+  0.03742414712905884,
+  0.244218111038208,
+  0.6875021457672119
+ ],
+ "step_t": [
+  10.407,
+  12.417,
+  14.435,
+  16.45
+ ],
+ "marks": {
+  "encoder:start": 0.002,
+  "encoder:end": 5.297,
+  "denoising:start": 5.429,
+  "denoising:end": 16.491,
+  "audio:start": 16.492,
+  "audio:end": 42.414,
+  "vae:start": 42.415,
+  "vae:end": 45.851
+ },
+ "noise_sha256": {
+  "video": "3fde9827836fc7a0de04c2dc50355a0237d4abbc265e54fd93ea1230414a4e70",
+  "audio": "5db5528fac75b9a4405d62d6c31b7f99691975f6272f896b2f84fdfc2d7569d2"
+ },
+ "noise_error": null,
+ "request": {
+  "num_frames": 243,
+  "height": 768,
+  "width": 1344
+ },
+ "start_picture": null,
+ "first_clip_of_process": true,
+ "first_of_kind_in_process": true,
+ "first_of_grid_in_process": true,
+ "warm_up_clip": true,
+ "call_s": 45.857,
+ "overlap_env": null,
+ "decode_tile_overlap": 64,
+ "decode_profile": {
+  "host_prep": 0.1784,
+  "upload": 0.0629,
+  "device": 2.7157,
+  "readback": 0.3004,
+  "readback_mb": 606.9289,
+  "unpatchify": 0.0,
+  "tiling": 0.0036,
+  "stitch": 0.0,
+  "blend": 0.0314,
+  "waves": 13.0,
+  "units": 392.0,
+  "page_faults": 24947.0,
+  "system_s": 1.6744,
+  "readback_join": 0.0466,
+  "concat": 0.0,
+  "residual": 0.0411,
+  "total": 3.3801,
+  "device_synced": 0.0
+ },
+ "qkv_env": null,
+ "agmm_mode_env": null,
+ "arm": "served",
+ "sdpa_lofi_forwards_env": null,
+ "sdpa_pv_fidelity_env": null,
+ "sdpa_mm_fidelity_env": null,
+ "sdpa_steps": [
+  [
+   0,
+   null,
+   null
+  ],
+  [
+   1,
+   null,
+   null
+  ],
+  [
+   2,
+   null,
+   null
+  ],
+  [
+   3,
+   null,
+   null
+  ]
+ ],
+ "sdpa_stages": [
+  [
+   0,
+   73728,
+   [
+    48,
+    84
+   ],
+   4,
+   0,
+   false
+  ],
+  [
+   1,
+   73728,
+   [
+    48,
+    84
+   ],
+   4,
+   1,
+   false
+  ],
+  [
+   2,
+   73728,
+   [
+    48,
+    84
+   ],
+   4,
+   2,
+   false
+  ],
+  [
+   3,
+   73728,
+   [
+    48,
+    84
+   ],
+   4,
+   3,
+   false
+  ]
+ ],
+ "forward_start_t": [
+  6.8,
+  10.408,
+  12.418,
+  14.435
+ ],
+ "sdpa_arm_ok": true,
+ "sdpa_steps_error": null,
+ "expected_lofi_forwards": [],
+ "lowres_clip": false,
+ "lowres_env": {
+  "MINIMAX_H3_LOWRES_STEPS": null,
+  "MINIMAX_H3_LOWRES_SCALE": null,
+  "MINIMAX_H3_LOWRES_UPSCALE": null
+ },
+ "force_lofi": [],
+ "force_lofi_env": null,
+ "block_lofi_env": null,
+ "block": null,
+ "block_ordinal": null,
+ "first_after_key_change": false,
+ "build": "a29b7b89691c",
+ "overlay_commit": "33060df8d39f8fede4cff9af59fefdc0bf9360f1",
+ "pins": {
+  "agmm attn K5376 N5376 rows5120": {
+   "class_pin": false,
+   "compute_kernel_config": {
+    "math_fidelity": "MathFidelity.HiFi2",
+    "fp32_dest_acc_en": "True",
+    "packer_l1_acc": "True",
+    "math_approx_mode": "True"
+   },
+   "default_block_size": "(4, 6, 16)"
+  },
+  "agmm attn K7168 N1344 rows5120": {
+   "class_pin": false,
+   "compute_kernel_config": {
+    "math_fidelity": "MathFidelity.HiFi2",
+    "fp32_dest_acc_en": "True",
+    "packer_l1_acc": "True",
+    "math_approx_mode": "True"
+   },
+   "default_block_size": "(8, 8, 6)"
+  },
+  "agmm attn K5376 N5376 rows9216": {
+   "class_pin": true,
+   "compute_kernel_config": {
+    "math_fidelity": "MathFidelity.HiFi2",
+    "fp32_dest_acc_en": "True",
+    "packer_l1_acc": "True",
+    "math_approx_mode": "True"
+   },
+   "default_block_size": "(4, 6, 16)"
+  },
+  "agmm attn K7168 N1344 rows9216": {
+   "class_pin": false,
+   "compute_kernel_config": {
+    "math_fidelity": "MathFidelity.HiFi2",
+    "fp32_dest_acc_en": "True",
+    "packer_l1_acc": "True",
+    "math_approx_mode": "True"
+   },
+   "default_block_size": "(6, 8, 8)"
+  },
+  "agmm ff1 K5376 N7168 rows9216": {
+   "class_pin": true,
+   "compute_kernel_config": {
+    "math_fidelity": "MathFidelity.HiFi2",
+    "fp32_dest_acc_en": "True",
+    "packer_l1_acc": "True",
+    "math_approx_mode": "True"
+   },
+   "default_block_size": "(4, 3, 16)"
+  },
+  "mmrs ff2 M9216 K3584 N5376": {
+   "reduce_scatter_core_grid_offset": "0-8",
+   "num_links": 2,
+   "config": {
+    "M_block_size": "6",
+    "K_block_size": "4",
+    "N_block_size": "8",
+    "subblock_h": "2",
+    "subblock_w": "2",
+    "compute_with_storage_grid_size": "12-8"
+   },
+   "num_buffers_per_channel": null,
+   "chunk_width_in_mm_blocks": 1,
+   "num_workers_per_link": 5,
+   "mm_window_blocks": 2
+  }
+ },
+ "ff_up_env": null,
+ "fps": 24,
+ "sampling_rate": 32000,
+ "video_format": "yuv420",
+ "frames_shape": [
+  243,
+  1152,
+  1344
+ ],
+ "frames_dtype": "uint8",
+ "frames_sha256": "fdf46a3ce7ed3b92fe25b165601f37ad793eea0906eb9840a315bd2dd85bbb89",
+ "host": {
+  "load1": 73.00244140625,
+  "mem_available_mb": 351111,
+  "mem_free_mb": 56782
+ },
+ "sol_all": true,
+ "sol_handed": [
+  {
+   "blocks": 47,
+   "dense": [],
+   "sparse": 47,
+   "request": [
+    9216,
+    73486,
+    910
+   ],
+   "tau": 1.25,
+   "pooled": true,
+   "tree_dense_layers": 0,
+   "t": 1797232635.207
+  }
+ ],
+ "dense_tail": 3,
+ "sol_dense_set": [
+  true,
+  true,
+  true,
+  true
+ ],
+ "sol_dense_ok": true,
+ "audio_shape": [
+  2,
+  324000
+ ],
+ "audio_sha256": "a34c716221f1b5a839bdf2ec245e981fc3bc8ddaa487288924476d512ffb38d8",
+ "export_s": 0.587
+}

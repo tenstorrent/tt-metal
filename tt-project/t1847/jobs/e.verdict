@@ -1,0 +1,6 @@
+EQUAL st1s-n243-f4-t-s42-d3 fdf46a3ce7ed3b92 [73728] want fdf46a3ce7ed3b92 [73728]
+EQUAL st1s-n243-f4-t-s42-d3-r 37c58aa1d12ec6e5 [33536, 73728] want 37c58aa1d12ec6e5 [33536, 73728]
+EQUAL ex4s-n243-f4-e-s42-d3 54cdbd1e6dfff0cf [77824] want 54cdbd1e6dfff0cf [77824]
+EQUAL ex4s-n243-f4-e-s42-d3-r 54cdbd1e6dfff0cf [77824] want 54cdbd1e6dfff0cf [77824]
+JOB rc 6 explained
+VERDICT pass

@@ -1,0 +1,371 @@
+{
+ "job": "t1847e",
+ "tree": "33060df8d39f8fede4cff9af59fefdc0bf9360f1",
+ "clip": "t1847b-served-wst1s-n243-f4-t-s42-d3-r",
+ "case": "st1",
+ "mode": "text alone",
+ "end_picture": null,
+ "decode_geometry": [
+  72,
+  48,
+  84,
+  0
+ ],
+ "seed": 42,
+ "forwards": 4,
+ "steps_passed": 7,
+ "steps_job_env": "4",
+ "steps_by_key": true,
+ "grid": [
+  1.0,
+  0.681872,
+  0.205019,
+  0.036496,
+  0.0
+ ],
+ "model": "flash",
+ "adapter": null,
+ "rendered_by": "MiniMaxH3FlashPipeline",
+ "sol_schedule": "SolSchedule(tau=1.25, dense_steps=1, dense_layers=0, sinks=True, max_frames=None, pooled=True)",
+ "vsa_sparsity": null,
+ "extra_rungs": null,
+ "bucket": 73728,
+ "buckets_seen": [
+  33536,
+  73728
+ ],
+ "packed": [
+  [
+   33166,
+   33536
+  ],
+  [
+   73486,
+   73728
+  ]
+ ],
+ "packed_lines": [
+  "packed sequence 33166 -> bucket 33536, 4192 rows/device, 0 condition rows",
+  "packed sequence 73486 -> bucket 73728, 9216 rows/device, 0 condition rows"
+ ],
+ "rows": 73486,
+ "padded": 73728,
+ "served_load": true,
+ "dynamic_length": false,
+ "events_denoise": 4,
+ "sigmas": [
+  0.0,
+  0.03742414712905884,
+  0.244218111038208,
+  0.6875021457672119
+ ],
+ "step_t": [
+  2.015,
+  4.458,
+  6.481,
+  8.509
+ ],
+ "marks": {
+  "encoder:start": 0.001,
+  "encoder:end": 0.005,
+  "denoising:start": 0.119,
+  "denoising:end": 8.528,
+  "audio:start": 8.529,
+  "audio:end": 8.587,
+  "vae:start": 8.588,
+  "vae:end": 10.165
+ },
+ "noise_sha256": {
+  "video": "3fde9827836fc7a0de04c2dc50355a0237d4abbc265e54fd93ea1230414a4e70",
+  "audio": "5db5528fac75b9a4405d62d6c31b7f99691975f6272f896b2f84fdfc2d7569d2"
+ },
+ "noise_error": null,
+ "request": {
+  "num_frames": 243,
+  "height": 768,
+  "width": 1344
+ },
+ "start_picture": null,
+ "first_clip_of_process": false,
+ "first_of_kind_in_process": true,
+ "first_of_grid_in_process": false,
+ "warm_up_clip": true,
+ "call_s": 10.178,
+ "overlap_env": null,
+ "decode_tile_overlap": 64,
+ "decode_profile": {
+  "host_prep": 0.2367,
+  "upload": 0.0367,
+  "device": 1.0498,
+  "readback": 0.0745,
+  "readback_mb": 606.9289,
+  "unpatchify": 0.0,
+  "tiling": 0.0082,
+  "stitch": 0.0,
+  "blend": 0.025,
+  "waves": 13.0,
+  "units": 392.0,
+  "page_faults": 9176.0,
+  "system_s": 0.295,
+  "readback_join": 0.1171,
+  "concat": 0.0,
+  "residual": 0.0079,
+  "total": 1.5558,
+  "device_synced": 0.0
+ },
+ "qkv_env": null,
+ "agmm_mode_env": null,
+ "arm": "served",
+ "sdpa_lofi_forwards_env": null,
+ "sdpa_pv_fidelity_env": null,
+ "sdpa_mm_fidelity_env": null,
+ "sdpa_steps": [
+  [
+   0,
+   null,
+   null
+  ],
+  [
+   1,
+   null,
+   null
+  ],
+  [
+   2,
+   null,
+   null
+  ],
+  [
+   3,
+   null,
+   null
+  ]
+ ],
+ "sdpa_stages": [
+  [
+   0,
+   33536,
+   null,
+   1,
+   0,
+   false
+  ],
+  [
+   1,
+   73728,
+   [
+    48,
+    84
+   ],
+   3,
+   0,
+   false
+  ],
+  [
+   2,
+   73728,
+   [
+    48,
+    84
+   ],
+   3,
+   1,
+   false
+  ],
+  [
+   3,
+   73728,
+   [
+    48,
+    84
+   ],
+   3,
+   2,
+   false
+  ]
+ ],
+ "forward_start_t": [
+  0.696,
+  2.44,
+  4.459,
+  6.482
+ ],
+ "sdpa_arm_ok": true,
+ "sdpa_steps_error": null,
+ "expected_lofi_forwards": [],
+ "lowres_clip": true,
+ "lowres_env": {
+  "MINIMAX_H3_LOWRES_STEPS": "1",
+  "MINIMAX_H3_LOWRES_SCALE": "2/3",
+  "MINIMAX_H3_LOWRES_UPSCALE": null
+ },
+ "force_lofi": [],
+ "force_lofi_env": null,
+ "block_lofi_env": null,
+ "block": null,
+ "block_ordinal": null,
+ "first_after_key_change": false,
+ "build": "a29b7b89691c",
+ "overlay_commit": "33060df8d39f8fede4cff9af59fefdc0bf9360f1",
+ "pins": {
+  "agmm attn K5376 N5376 rows5120": {
+   "class_pin": false,
+   "compute_kernel_config": {
+    "math_fidelity": "MathFidelity.HiFi2",
+    "fp32_dest_acc_en": "True",
+    "packer_l1_acc": "True",
+    "math_approx_mode": "True"
+   },
+   "default_block_size": "(4, 6, 16)"
+  },
+  "agmm attn K7168 N1344 rows5120": {
+   "class_pin": false,
+   "compute_kernel_config": {
+    "math_fidelity": "MathFidelity.HiFi2",
+    "fp32_dest_acc_en": "True",
+    "packer_l1_acc": "True",
+    "math_approx_mode": "True"
+   },
+   "default_block_size": "(8, 8, 6)"
+  },
+  "agmm attn K5376 N5376 rows9216": {
+   "class_pin": true,
+   "compute_kernel_config": {
+    "math_fidelity": "MathFidelity.HiFi2",
+    "fp32_dest_acc_en": "True",
+    "packer_l1_acc": "True",
+    "math_approx_mode": "True"
+   },
+   "default_block_size": "(4, 6, 16)"
+  },
+  "agmm attn K7168 N1344 rows9216": {
+   "class_pin": false,
+   "compute_kernel_config": {
+    "math_fidelity": "MathFidelity.HiFi2",
+    "fp32_dest_acc_en": "True",
+    "packer_l1_acc": "True",
+    "math_approx_mode": "True"
+   },
+   "default_block_size": "(6, 8, 8)"
+  },
+  "agmm ff1 K5376 N7168 rows9216": {
+   "class_pin": true,
+   "compute_kernel_config": {
+    "math_fidelity": "MathFidelity.HiFi2",
+    "fp32_dest_acc_en": "True",
+    "packer_l1_acc": "True",
+    "math_approx_mode": "True"
+   },
+   "default_block_size": "(4, 3, 16)"
+  },
+  "mmrs ff2 M9216 K3584 N5376": {
+   "reduce_scatter_core_grid_offset": "0-8",
+   "num_links": 2,
+   "config": {
+    "M_block_size": "6",
+    "K_block_size": "4",
+    "N_block_size": "8",
+    "subblock_h": "2",
+    "subblock_w": "2",
+    "compute_with_storage_grid_size": "12-8"
+   },
+   "num_buffers_per_channel": null,
+   "chunk_width_in_mm_blocks": 1,
+   "num_workers_per_link": 5,
+   "mm_window_blocks": 2
+  },
+  "agmm attn K5376 N5376 rows4192": {
+   "class_pin": true,
+   "compute_kernel_config": {
+    "math_fidelity": "MathFidelity.HiFi2",
+    "fp32_dest_acc_en": "True",
+    "packer_l1_acc": "True",
+    "math_approx_mode": "True"
+   },
+   "default_block_size": "(4, 6, 16)"
+  },
+  "agmm attn K7168 N1344 rows4192": {
+   "class_pin": false,
+   "compute_kernel_config": {
+    "math_fidelity": "MathFidelity.HiFi2",
+    "fp32_dest_acc_en": "True",
+    "packer_l1_acc": "True",
+    "math_approx_mode": "True"
+   },
+   "default_block_size": "(6, 8, 6)"
+  },
+  "agmm ff1 K5376 N7168 rows4192": {
+   "class_pin": true,
+   "compute_kernel_config": {
+    "math_fidelity": "MathFidelity.HiFi2",
+    "fp32_dest_acc_en": "True",
+    "packer_l1_acc": "True",
+    "math_approx_mode": "True"
+   },
+   "default_block_size": "(4, 6, 14)"
+  },
+  "mmrs ff2 M4192 K3584 N5376": {
+   "reduce_scatter_core_grid_offset": "0-8",
+   "num_links": 2,
+   "config": {
+    "M_block_size": "6",
+    "K_block_size": "4",
+    "N_block_size": "8",
+    "subblock_h": "2",
+    "subblock_w": "2",
+    "compute_with_storage_grid_size": "12-8"
+   },
+   "num_buffers_per_channel": null,
+   "chunk_width_in_mm_blocks": 1,
+   "num_workers_per_link": 5,
+   "mm_window_blocks": 2
+  }
+ },
+ "ff_up_env": null,
+ "fps": 24,
+ "sampling_rate": 32000,
+ "video_format": "yuv420",
+ "frames_shape": [
+  243,
+  1152,
+  1344
+ ],
+ "frames_dtype": "uint8",
+ "frames_sha256": "37c58aa1d12ec6e598fb00b4165cf8a1d6c3166869f6915a40f6e2adfcad228a",
+ "host": {
+  "load1": 73.166015625,
+  "mem_available_mb": 349814,
+  "mem_free_mb": 56201
+ },
+ "sol_all": true,
+ "sol_handed": [
+  {
+   "blocks": 47,
+   "dense": [],
+   "sparse": 47,
+   "request": [
+    9216,
+    73486,
+    910
+   ],
+   "tau": 1.25,
+   "pooled": true,
+   "tree_dense_layers": 0,
+   "t": 1797232690.369
+  }
+ ],
+ "dense_tail": 3,
+ "sol_dense_set": [
+  true,
+  true,
+  true,
+  true
+ ],
+ "sol_dense_ok": true,
+ "audio_shape": [
+  2,
+  324000
+ ],
+ "audio_sha256": "5263fa6f6b802a5c600089a4af2e2b4c780028070b84dcd424fbc967da80edd3",
+ "export_s": 0.493
+}
