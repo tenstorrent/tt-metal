@@ -164,7 +164,8 @@ using TileRing  = llk::DestRing<llk::dst_spec<32, 32, dest_f>>;
 using RowRing   = llk::DestRing<llk::dst_spec<32, 32 * vDHt, dest_f>>;
 using URowRing  = llk::DestRing<llk::dst_spec<32, 32 * VW1, dest_f>>;
 static_assert(!(u_split && l_on_fpu), "u_split forms L with the packer");
-using GroupRing = llk::DestRing<llk::dst_spec<32 * GR, 32 * vDHt, dest_f>>;
+// A group's output (norm_group only; a row's shape otherwise, so the type stays valid when a group does not fit).
+using GroupRing = llk::DestRing<llk::dst_spec<32 * (norm_group ? GR : 1), 32 * vDHt, dest_f>>;
 static_assert(!norm_group || GR * vDHt <= dest_tiles, "a group's output fits a Dest section");
 static_assert(vDHt <= dest_tiles, "an output row fits a Dest section");
 
