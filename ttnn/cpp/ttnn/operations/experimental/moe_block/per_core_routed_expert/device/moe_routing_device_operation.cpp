@@ -260,7 +260,11 @@ ProgramDescriptor router_fused_descriptor(
     const uint32_t sub_tiles = std::min(FUSED_SUB_TILES, expert_tiles);
     const uint32_t top_k = op.top_k;
     constexpr uint32_t NG = moe_router::kGatePieces, NX = moe_router::kXPieces;
-    const uint32_t buffers = fused_footprint(d_tiles, expert_tiles, top_k, 2) <= l1_budget(t.x) ? 2 : 1;
+    const uint64_t pack_bytes = pack_rest.has_value() ? uint64_t{d_tiles} * BF16_TILE : 0;
+    const uint32_t buffers = fused_footprint(d_tiles, expert_tiles, top_k, 2) + pack_bytes <= l1_budget(t.x) ? 2 : 1;
+    TT_FATAL(
+        fused_footprint(d_tiles, expert_tiles, top_k, buffers) + pack_bytes <= l1_budget(t.x),
+        "moe_router: the fused top-k's CBs and x's packing staging exceed L1");
     const uint32_t routing_tiles = tt::div_up(3 * top_k, TILE_DIM);
     const uint32_t num_units = heads * row_tiles;
 
