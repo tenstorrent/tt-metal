@@ -32,8 +32,13 @@ Builds nothing (no_push).
 - Code check done: the plain path (`_encode_keyframes`, pipeline_minimax_h3.py:2993 on ltx-rt) keeps nothing: it
   encodes 2 full + 2 small pictures on every clip (0.274 s).
 
+## Step 2 result (job ended 19:59 PST, 291 s, rc 0; box-hours row added; frames removed on the box)
+- Rows: /home/smarton/fasth3/data/split-voice-newrefs/out1824/nr1/read.txt ; write-up: .../README.md
+- voice steady 8.063 s (n=3); new pictures + same voice 8.466 (n=2, encode 0.287); new voice 8.275 (encode 0.157);
+  all new 8.640 (encode 0.395); plain twin 7.651 same pictures, 7.707 new pictures (encode 0.274 always).
+- Stream clip: +0.40 s over steady (encode +0.28, between forwards +0.10), +0.76 s over its plain twin.
+- ROWS note sent 20:02 PST.
+
 ## Next step
-When go1824.rc exists: read rows with read1824.py, send the ROWS note, write
-/home/smarton/fasth3/data/split-voice-newrefs/README.md and result.json (gap / reconcile / conclusion lines,
-cells records-split and device-split). rc 4 (past 20:29 PST) or 75: report from records, device-split in
-cells_unrunnable with the reason (blx04 fallback only as the spec words it).
+Write result.json (status done; gap / reconcile / conclusion lines; cells records-split, device-split; follow-up
+proposal: the 0.10 s between forwards on a changed reference set). Nothing else is open.
