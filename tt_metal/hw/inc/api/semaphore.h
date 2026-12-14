@@ -102,7 +102,7 @@ public:
      * @brief Decrement the semaphore by `value`.
      *
      * DM scopes block until the semaphore is sufficient, then subtract:
-     * DM_LOCAL_CACHED: multi-consumer-safe via LR/SC retry loop.
+     * DM_LOCAL_CACHED: multi-consumer-safe via an AMO lock word.
      * EXTERNAL:        multi-consumer-safe via a NoC-CAS lock; consumers must run on the semaphore's node.
      * LOCAL_NONATOMIC: single-owner (non-atomic) decrement.
      * COMPUTE_ATOMIC:  `value` SEMGETs ordered after this thread's engine work (release-after-read). Does

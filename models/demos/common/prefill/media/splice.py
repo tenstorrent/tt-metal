@@ -5,6 +5,7 @@
 SP row, and the lookup and where that put them over the token embeddings at a chunk's image positions."""
 
 import itertools
+import math
 
 import numpy as np
 import torch
@@ -16,42 +17,69 @@ from models.demos.common.prefill.media.plan import SplicePlan
 class MediaSpliceBuffers:
     """Per-SP-row image rows, on device, for splice_media.
 
-    Per chip: a ROW_MAJOR table [h, hidden/tp] (ttnn.embedding's weight layout) with row 0 zeros, and a lookup
-    (0 = not this SP row's). With the vocab sharded over SP, lookup [1,1,s_total] and is_img [1,1,s_total,1] cover
-    every gathered position: lookup is SP-sharded (each SP row has its own slots) and TP-replicated, is_img is
+    Per chip: a ROW_MAJOR table [h, hidden/tp] of its SP row's image rows, that chip's columns, row 0 zeros, and a
+    lookup (0 = not this SP row's). With the vocab sharded over SP, lookup [1,1,s_total] and is_img [1,1,s_total,1]
+    cover every gathered position: lookup is SP-sharded (each SP row has its own slots) and TP-replicated, is_img is
     replicated. By position, both cover the chip's own s_local and are SP-sharded.
 
-    lookup and is_img are allocated once. Each table height's device table and host table are allocated on first
-    use and kept; refill writes the rows into the host table's shards in place, which is safe because
-    copy_host_to_device_tensor is done with them when it returns. is_img is tilized on device, as ttnn.where needs
-    a TILE condition; refilling frees the previous one, which relies on the queue completing in order. Keep the
-    uploads on one queue.
+    All three are allocated here and refilled in place, so a trace can capture splice_media. The table has a row 0,
+    then one slot per position an SP row holds, in whole tiles. refill writes each run of image rows straight from the
+    fetched value, one region write per run and chip of its SP row, of that chip's columns. The writes are queued in
+    order with the device work, and their data is copied before refill returns.
+
+    refill overwrites buffers a queued splice may still read, so it must go on the command queue that runs the splice.
     """
 
     def __init__(
-        self, mesh_device, *, sp: int, hidden: int, s_total: int, mesh_shape, sp_axis, tp_axis, by_position: bool
+        self,
+        mesh_device,
+        *,
+        sp: int,
+        hidden: int,
+        s_total: int,
+        mesh_shape,
+        sp_axis,
+        tp_axis,
+        by_position: bool,
     ):
-        self.sp, self.hidden = sp, hidden
+        if tuple(mesh_shape)[sp_axis] != sp:
+            raise ValueError(
+                f"SP group of {sp}, but mesh {tuple(mesh_shape)} has {mesh_shape[sp_axis]} on axis {sp_axis}"
+            )
+        if s_total % sp:
+            raise ValueError(f"{s_total} positions do not split over {sp} SP rows")
+        if hidden % mesh_shape[tp_axis]:
+            raise ValueError(f"hidden {hidden} does not split over a TP group of {mesh_shape[tp_axis]}")
+        self.sp, self.hidden, self._s_total = sp, hidden, s_total
         self._mesh_device = mesh_device
-        sp_tp, sp_only, seq_on_sp = [None, None], [None, None], [None, None]
-        sp_tp[sp_axis], sp_tp[tp_axis] = 0, 1
+        self._spliced = False
+        sp_only, seq_on_sp = [None, None], [None, None]
         sp_only[sp_axis] = 0
         seq_on_sp[sp_axis] = 2
-        self._sp_tp, self._sp_only = tuple(sp_tp), tuple(sp_only)
+        self._sp_only = tuple(sp_only)
         self._is_img_dims = tuple(seq_on_sp) if by_position else (None, None)
         self._mapper = lambda dims: ttnn.ShardTensor2dMesh(mesh_device, dims=dims, mesh_shape=mesh_shape)
-        self._mesh_shape, self._axes, self.tp = tuple(mesh_shape), (sp_axis, tp_axis), mesh_shape[tp_axis]
+        self._sp_axis, self._tp_axis, self.tp = sp_axis, tp_axis, mesh_shape[tp_axis]
 
-        self._tables = {}
-        self.table = None
         looked_up = s_total // sp if by_position else s_total
         self.lookup = self._to_device(
             torch.zeros(sp, 1, looked_up, dtype=torch.int32), ttnn.uint32, ttnn.ROW_MAJOR_LAYOUT, self._sp_only
         )
-        self._is_img_rows = self._to_device(
+        self.is_img = self._to_device(
             torch.zeros(1, 1, s_total, 1, dtype=torch.int32), ttnn.uint32, ttnn.ROW_MAJOR_LAYOUT, self._is_img_dims
         )
-        self.is_img = ttnn.to_layout(self._is_img_rows, ttnn.TILE_LAYOUT)
+        height = math.ceil((s_total // sp + 1) / ttnn.TILE_SIZE) * ttnn.TILE_SIZE
+        self._cols = hidden // self.tp
+        self.table = ttnn.allocate_tensor_on_device(
+            ttnn.Shape([1, height, self._cols]),
+            ttnn.bfloat16,
+            ttnn.ROW_MAJOR_LAYOUT,
+            mesh_device,
+            ttnn.DRAM_MEMORY_CONFIG,
+        )
+        zeros = np.zeros((1, self._cols), np.uint16)
+        coords = itertools.product(*map(range, tuple(mesh_device.shape)))
+        ttnn.copy_host_to_device_tensor_regions(self.table, [(ttnn.MeshCoordinate(*c), 0, zeros) for c in coords])
 
     def _to_device(self, t, dtype, layout, dims):
         return ttnn.from_torch(
@@ -66,59 +94,56 @@ class MediaSpliceBuffers:
     def _host(self, t, dtype, layout, dims):
         return ttnn.from_torch(t, dtype=dtype, layout=layout, mesh_mapper=self._mapper(dims))
 
-    def table_for(self, height: int) -> tuple:
-        """(device table, host table, {(sp_row, tp_col): [h, hidden/tp] view of that chip's host shard}) of
-        this height, allocated on first use. Only row 0 of each shard is zeroed: runs start at slot 1, and
-        lookup never points above the slots a forward fills. The device table is allocated without data; refill's
-        upload writes all of it, row 0 included."""
-        entry = self._tables.get(height)
-        if entry is None:
-            empty = torch.empty(self.sp, self.tp * height, self.hidden // self.tp, dtype=torch.bfloat16)
-            host = self._host(empty, ttnn.bfloat16, ttnn.ROW_MAJOR_LAYOUT, self._sp_tp)
-            shards = host.host_buffer()
-            views = {}
-            for coord in itertools.product(*map(range, self._mesh_shape)):
-                shard = torch.from_dlpack(shards.get_shard(ttnn.MeshCoordinate(*coord)))
-                view = shard.view(torch.int16).view(height, -1).numpy()
-                view[0] = 0
-                views[coord[self._axes[0]], coord[self._axes[1]]] = view
-            device = ttnn.allocate_tensor_on_device(
-                ttnn.Shape([1, height, self.hidden // self.tp]),
-                ttnn.bfloat16,
-                ttnn.ROW_MAJOR_LAYOUT,
-                self._mesh_device,
-                ttnn.DRAM_MEMORY_CONFIG,
-            )
-            entry = self._tables[height] = (device, host, views)
-        return entry
-
-    def release_tables(self) -> None:
-        """Free every height's tables, and with each host table its pin."""
-        for device, _, _ in self._tables.values():
-            ttnn.deallocate(device)
-        self._tables.clear()
-        self.table = None
-
-    # TODO(#66176): write each forward's image rows straight to each chip's shard, without the host table.
     def refill(self, plan: SplicePlan) -> None:
-        self.table, host, views = self.table_for(plan.height)
-        cols = self.hidden // self.tp
+        if not plan.runs:
+            self.clear()
+            return
+        cols = self._cols
+        writes = []
         for sp_row, slot, rows in plan.runs:
+            if rows.dtype not in (np.uint16, np.int16) or rows.ndim != 2 or rows.shape[1] != self.hidden:
+                raise ValueError(
+                    f"image rows must be [n, {self.hidden}] bf16 bits (uint16 or int16), got {rows.dtype} {rows.shape}"
+                )
             for t in range(self.tp):
-                views[sp_row, t][slot : slot + len(rows)] = rows[:, t * cols : (t + 1) * cols].view(np.int16)
-        ttnn.copy_host_to_device_tensor(host, self.table)
-        ttnn.copy_host_to_device_tensor(
+                coord = [0, 0]
+                coord[self._sp_axis], coord[self._tp_axis] = sp_row, t
+                writes.append((ttnn.MeshCoordinate(*coord), slot * cols * 2, rows[:, t * cols : (t + 1) * cols]))
+        # rows may be views into the reader's buffer: this copies them out before it returns, ahead of the next fetch.
+        ttnn.copy_host_to_device_tensor_regions(self.table, writes)
+        self._copy(
             self._host(plan.lookup.reshape(self.sp, 1, -1), ttnn.uint32, ttnn.ROW_MAJOR_LAYOUT, self._sp_only),
             self.lookup,
         )
-        ttnn.copy_host_to_device_tensor(
+        self._write_is_img(plan.is_img)
+        self._spliced = True
+
+    def clear(self) -> None:
+        """Splice nothing until the next refill with images. Without images, where() keeps every token once is_img
+        is all zeros, whatever lookup and the table hold, so only the first clear after a splice writes."""
+        if self._spliced:
+            self._write_is_img(torch.zeros(self._s_total, dtype=torch.bool))
+            self._spliced = False
+
+    def release(self) -> None:
+        """Free the device buffers, after every trace that reads them is released."""
+        for t in (self.table, self.lookup, self.is_img):
+            ttnn.deallocate(t)
+
+    def _write_is_img(self, is_img: torch.Tensor) -> None:
+        self._copy(
             self._host(
-                plan.is_img.reshape(1, 1, -1, 1).to(torch.int32), ttnn.uint32, ttnn.ROW_MAJOR_LAYOUT, self._is_img_dims
+                is_img.reshape(1, 1, -1, 1).to(torch.int32), ttnn.uint32, ttnn.ROW_MAJOR_LAYOUT, self._is_img_dims
             ),
-            self._is_img_rows,
+            self.is_img,
         )
-        ttnn.deallocate(self.is_img)
-        self.is_img = ttnn.to_layout(self._is_img_rows, ttnn.TILE_LAYOUT)
+
+    @staticmethod
+    def _copy(host, dst) -> None:
+        # copy_host_to_device_tensor replaces the destination's declared topology; keep the original.
+        topology = dst.tensor_topology()
+        ttnn.copy_host_to_device_tensor(host, dst)
+        dst.update_tensor_topology(topology)
 
 
 def splice_media(emb: ttnn.Tensor, media: MediaSpliceBuffers) -> ttnn.Tensor:
@@ -128,4 +153,7 @@ def splice_media(emb: ttnn.Tensor, media: MediaSpliceBuffers) -> ttnn.Tensor:
     gathered = ttnn.embedding(media.lookup, media.table, layout=ttnn.TILE_LAYOUT, dtype=emb.dtype)
     if len(gathered.shape) == 3:
         gathered = ttnn.unsqueeze_to_4D(gathered)
-    return ttnn.where(media.is_img, gathered, emb)
+    is_img = ttnn.to_layout(media.is_img, ttnn.TILE_LAYOUT)  # where needs a TILE condition
+    out = ttnn.where(is_img, gathered, emb)
+    ttnn.deallocate(is_img)
+    return out

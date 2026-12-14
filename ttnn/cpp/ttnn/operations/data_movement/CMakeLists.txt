@@ -163,6 +163,7 @@ target_sources(
             # move/
             move/move.hpp
             move/move_nanobind.hpp
+            move/device/move_bank_split_program_factory.hpp
             move/device/move_device_operation_types.hpp
             move/device/move_overlap_program_factory.hpp
             move/device/move_program_factory.hpp

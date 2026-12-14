@@ -81,7 +81,8 @@ template <
     BroadcastType src_b_bcast_type = BroadcastType::NONE,
     bool is_int_fpu_en = false,
     PackMode pack_mode = PackMode::Default,
-    bool acc_to_dest = false>
+    bool acc_to_dest = false,
+    bool exact_col_bcast = false>
 inline void llk_math_eltwise_unary_datacopy_init(const std::uint32_t operand) {
     static_assert(
         pack_mode == PackMode::Default || pack_mode == PackMode::Untilize || pack_mode == PackMode::Tilize,
@@ -98,8 +99,13 @@ inline void llk_math_eltwise_unary_datacopy_init(const std::uint32_t operand) {
         StateVal<OperationFpuEltwiseUnaryDatacopy::AccumulateToDest>(acc_to_dest),
         StateVal<Operand<Exu::Fpu>::Format>(dst_format)));
 
-    _llk_math_eltwise_unary_datacopy_init_<type, is_fp32_dest_acc_en, src_b_bcast_type, is_int_fpu_en, acc_to_dest>(
-        tensor_shape, dst_format);
+    _llk_math_eltwise_unary_datacopy_init_<
+        type,
+        is_fp32_dest_acc_en,
+        src_b_bcast_type,
+        is_int_fpu_en,
+        acc_to_dest,
+        exact_col_bcast>(tensor_shape, dst_format);
 }
 
 template <BroadcastType src_b_bcast_type = BroadcastType::NONE, bool unpack_to_dest = false>
