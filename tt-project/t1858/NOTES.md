@@ -20,3 +20,11 @@ State at 00:18 PST 12-14 (run 7257).
 2. `ttp note --reply a63c65cbf6b9ebc4` (numbered parts): accepted split, writer details, tasks 1792/1843/1841/1859/1842/1856, timings as YYZ2 dev-box rows, the GitHub link.
 3. `ttp note --reply 17116117c96d6ad0` and `--reply 9bbefd54dd67a76b` to sulphur (paths, build key, caches, device weights, SHA256SUMS state; the paused CPU renders on yyz2-d35u02).
 4. `ttp obligation progress o922`, then `receipt`; result.json with the chat message.
+
+## 00:30 PST 12-14: hand-over file assembled
+- File: /home/smarton/fasth3/private/flash-handover/FLASH-HANDOVER.md, copy tt-project/t1858/FLASH-HANDOVER.md (Split
+  as agreed 00:00 PST on ltx-rt-mac's terms, records-differ list, items a-j, the first + last + voice section, still to come).
+- Build key of ltx-rt 33060df8d39f / 6c3371f0f70e / dc803793a692 is 7521c0d87053 (fasth3-build --key); the box jobs ran
+  Python trees over build-a29b7b89691c.
+- Next: reply series on a63c65cbf6b9ebc4 (3 parts, texts in /home/smarton/fasth3/private/flash-handover/notes/r1-r3.txt),
+  replies to sulphur 17116117c96d6ad0 and 9bbefd54dd67a76b (s1.txt, s2.txt), obligation o922, result.json.
