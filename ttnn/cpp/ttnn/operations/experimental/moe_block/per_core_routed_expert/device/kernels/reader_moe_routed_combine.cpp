@@ -15,6 +15,7 @@
 #include "api/dataflow/circular_buffer.h"
 #include "api/core_local_mem.h"
 #include "api/tensor/noc_traits.h"
+#include "combine_order.hpp"
 
 namespace {
 
@@ -56,6 +57,9 @@ constexpr uint32_t O_ZERO = get_named_compile_time_arg_val("o_zero");
 constexpr uint32_t ZERO_BYTES = get_named_compile_time_arg_val("zero_bytes");
 
 constexpr uint32_t BLOCK_BYTES = DB * 32 * 2;  // one row's column block (bf16)
+constexpr bool STEP_ORDER = get_named_compile_time_arg_val("step_order") != 0;
+constexpr uint32_t RING = get_named_compile_time_arg_val("ring_size");
+constexpr uint32_t RING_INDEX = get_named_compile_time_arg_val("ring_index");
 
 }  // namespace
 
@@ -98,8 +102,26 @@ void kernel_main() {
     uint32_t* pair_row = reinterpret_cast<uint32_t*>(base + O_PAIRS);  // [32 K]
     uint32_t* pair_at_all = pair_row + 32 * K;                         // [2][32 K]: per W half, its pairs' words
     uint32_t last_pairs[2] = {0, 0};
-    for (uint32_t n = 0; n < num_batches * count; ++n) {
-        const uint32_t u = (n / count) * UB + start + n % count;
+    // step_order: the token tiles in the groups of combine_order.hpp
+    using Order = moe_combine_order::StepOrder<RING, num_batches, UB, num_cores>;
+    const uint32_t total = STEP_ORDER ? Order::total(me) : num_batches * count;
+    uint32_t group = 0, g_start = 0, g_count = 0, g_j = 0;
+    if constexpr (STEP_ORDER) {
+        Order::share(me, 0, g_start, g_count);
+        g_j = g_start;
+    }
+    for (uint32_t n = 0; n < total; ++n) {
+        uint32_t u;
+        if constexpr (STEP_ORDER) {
+            while (g_j == g_start + g_count) {
+                ++group;
+                Order::share(me, group, g_start, g_count);
+                g_j = g_start;
+            }
+            u = Order::unit(RING_INDEX, group, g_j++);
+        } else {
+            u = (n / count) * UB + start + n % count;
+        }
         const uint32_t t0 = u * 32;
         const uint32_t tokens = N - t0 < 32 ? N - t0 : 32;
         // routing tiles: every tile the token rows touch (heads of T rows each), whole column tiles each

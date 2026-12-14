@@ -16,6 +16,7 @@
 #include "api/compute/matmul.h"
 #include "api/compute/tilize.h"
 #include "api/dataflow/circular_buffer.h"
+#include "combine_order.hpp"
 
 namespace {
 
@@ -34,6 +35,8 @@ constexpr uint32_t num_batches = get_named_compile_time_arg_val("num_batches");
 constexpr uint32_t num_cores = get_named_compile_time_arg_val("num_cores");
 constexpr uint32_t grid_y = get_named_compile_time_arg_val("grid_y");
 constexpr uint32_t Y_PAGES = Q_MAX * DB;
+constexpr bool STEP_ORDER = get_named_compile_time_arg_val("step_order") != 0;
+constexpr uint32_t RING = get_named_compile_time_arg_val("ring_size");
 constexpr uint32_t W_PAGES = K;  // per pair tile its W
 
 }  // namespace
@@ -42,7 +45,10 @@ void kernel_main() {
     compute_kernel_hw_startup<SrcOrder::Reverse>(cb_weights, cb_y, cb_out);  // matmul: in0 (W) -> srcB, in1 -> srcA
     const uint32_t me = get_absolute_logical_x() * grid_y + get_absolute_logical_y();
     constexpr uint32_t UB = num_units / num_batches;  // token tiles per batch
-    const uint32_t count = num_batches * (UB / num_cores + (me < UB % num_cores ? 1 : 0));
+    // step_order: the token tiles in the groups of combine_order.hpp (the same number, in another order)
+    using Order = moe_combine_order::StepOrder<RING, num_batches, UB, num_cores>;
+    const uint32_t count =
+        STEP_ORDER ? Order::total(me) : num_batches * (UB / num_cores + (me < UB % num_cores ? 1 : 0));
 
     CircularBuffer cbrows(cb_rows), cbw(cb_weights), cbmeta(cb_meta), cby(cb_y), cbo(cb_out);
     for (uint32_t u = 0; u < count; ++u) {

@@ -775,9 +775,11 @@ ProgramDescriptor routed_combine_descriptor(
     // Output tiles per column block: up to 8, fewer if the K tiles' rows do not fit. The weight matrices: per pair
     // tile (top_k at most) one fp32 tile, double-buffered.
     const uint32_t row_chunks = std::min(max_choices, 4u);  // K tiles of rows the reader may run ahead
+    const bool step_order = signal.has_value() && signal->step_order;
+    const uint32_t progress_bytes = step_order ? grid.num_cores * 16 : 0;  // the master's progress slots
     const auto footprint = [&](uint64_t block_tiles) -> uint64_t {
         return (2ull * row_chunks + max_choices) * block_tiles * BF16_TILE + 2ull * top_k * FP32_TILE +
-               2ull * block_tiles * out_tile_bytes + scratch_bytes + 128;
+               2ull * block_tiles * out_tile_bytes + scratch_bytes + progress_bytes + 128;
     };
     uint32_t block_tiles = MAX_BLOCK_TILES;
     while (block_tiles > 1 && (d_tiles % block_tiles != 0 || footprint(block_tiles) > l1_budget(y0))) {
@@ -789,15 +791,24 @@ ProgramDescriptor routed_combine_descriptor(
         top_k,
         slices);
 
-    enum : uint32_t { CB_ROWS, CB_WEIGHTS, CB_META, CB_SCRATCH, CB_Y, CB_OUT = 16 };
+    enum : uint32_t { CB_ROWS, CB_WEIGHTS, CB_META, CB_SCRATCH, CB_Y, CB_PROGRESS, CB_OUT = 16 };
     add_cb(desc, grid.cores, CB_ROWS, 2 * row_chunks * block_tiles, tt::DataFormat::Float16_b, BF16_TILE);
     add_cb(desc, grid.cores, CB_WEIGHTS, 2 * top_k, tt::DataFormat::Float32, FP32_TILE);
     add_cb(desc, grid.cores, CB_META, 2, tt::DataFormat::UInt32, 64);
     add_cb(desc, grid.cores, CB_SCRATCH, 1, tt::DataFormat::UInt32, scratch_bytes);
     add_cb(desc, grid.cores, CB_Y, max_choices * block_tiles, tt::DataFormat::Float16_b, BF16_TILE);
     add_cb(desc, grid.cores, CB_OUT, 2 * block_tiles, out_format, out_tile_bytes);
+    if (step_order) {
+        add_cb(desc, grid.cores, CB_PROGRESS, 1, tt::DataFormat::UInt32, progress_bytes);
+    }
 
     const uint32_t num_units = tt::div_up(rows, TILE_DIM);
+    TT_FATAL(
+        !step_order || (signal->ring_size >= 2 && signal->ring_size % 2 == 0 && num_batches > 0 &&
+                        rows % (num_batches * signal->ring_size * TILE_DIM) == 0),
+        "moe_routed_combine: step order needs an even ring and {} rows in {} batches of whole tiles per ring position",
+        rows,
+        num_batches);
     TT_FATAL(
         num_batches == 1 || (num_batches > 0 && rows % (num_batches * TILE_DIM) == 0),
         "moe_routed_combine: {} rows do not split into {} batches of whole tiles",
@@ -815,6 +826,10 @@ ProgramDescriptor routed_combine_descriptor(
         {"sem_release", sem_release},
         {"rs_sem", signal.has_value() ? signal->semaphore : 0u},
         {"num_rs_cores", signal.has_value() ? static_cast<uint32_t>(signal->cores.size()) : 0u},
+        {"step_order", step_order ? 1u : 0u},
+        {"ring_size", step_order ? signal->ring_size : 2u},
+        {"ring_index", step_order ? signal->ring_index : 0u},
+        {"cb_progress", CB_PROGRESS},
         {"cb_rows", CB_ROWS},
         {"cb_weights", CB_WEIGHTS},
         {"cb_meta", CB_META},
