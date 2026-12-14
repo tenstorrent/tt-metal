@@ -1,19 +1,14 @@
 # SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
 # SPDX-License-Identifier: Apache-2.0
 
-"""GLM-5.4 two-bank sparse KV dispatch at the 1M request, on the staged real GLM-5.3 top-k (L14 median, L62 max).
+"""Check two-bank dispatch against a dense gather and time each step at 1M tokens.
 
-The two-bank attention sends the rows of its joint index list ([128 window ring ids | 2048 top-k]) into a compact buffer
-and runs sparse_sdpa over it. Here each two-bank layer's attention output is compared with a dense reference built from
-the same inputs: the model's own full-mesh gather of the layer's whole cache slot, and sparse_sdpa over the uncompacted
-joint list. Same role as tests/sparse_mla/test_sparse_kv_dispatch_glm.py::test_sparse_kv_dispatch_real_topk_matches_gather,
-for the loop's joint list, its ring rows and the two-bank pre-send. The cache (bank A and the ring) is seeded synthetic;
-only the top-k is real, as in that test.
+Only the top-k comes from GLM-5.3 (L14 median, L62 max). Both paths use the same
+synthetic cache and queries. The dense path gathers the entire slot and runs
+sparse_sdpa on the original joint list.
 
-Correctness is gated (bit-equal for a layer that reads on the full grid; a layer that attends beside the pre-send runs on
-the attention sub-device, whose core count changes sparse_sdpa's split, so it is held to the pre-send bar of
-test_two_bank_presend_matches_inline_dispatch). The shared layer, which reads the pre-sent rows on the full grid, is
-bit-equal in both modes.
+Full-grid attention must match bit for bit. Overlapping attention with a pre-send
+changes the core count and reduction order, so that case uses the pre-send tolerance.
 """
 
 import gc
@@ -39,8 +34,7 @@ def _per_chip(t):
 
 
 def _attention_outputs(stage, presend: bool):
-    """Run both two-bank layers on the chunk and, per layer, record the attention core's output (as the model produced
-    it) with a copy of its q. Returns {layer: (q copy, attention output copy)}."""
+    """Capture each layer's query and attention output before the buffers are reused."""
     recorded = {}
     for layer in LOOP_LAYERS:
         mla = stage.layers[layer]
@@ -64,7 +58,7 @@ def _attention_outputs(stage, presend: bool):
 
 
 def _dense_reference(stage, layer, q_copy):
-    """The layer's attention over the whole gathered slot with the uncompacted joint list."""
+    """Run attention on the full cache slot with the original joint list."""
     mla = stage.layers[layer]
     slot = mla._cache_batch_idx(0, LOOP_LAYERS.index(layer))
     seq_local = mla.indexer_indices_shape()[2] * stage.tp
@@ -90,7 +84,6 @@ def test_glm54_two_bank_dispatch_matches_dense_gather(mesh_device, device_params
         ref = _dense_reference(stage, loop_layer, q_copy)
         refs[loop_layer] = _per_chip(ref)
         pairs = list(zip(_per_chip(got), refs[loop_layer]))
-        # a vacuous pass (zeros, NaN) must not count
         if not all(torch.isfinite(b).all() and b.abs().max() > 0 for _, b in pairs):
             failures.append(f"layer {loop_layer}: the dense reference is all zero or not finite")
         equal = all(torch.equal(a, b) for a, b in pairs)
@@ -112,7 +105,7 @@ def test_glm54_two_bank_dispatch_matches_dense_gather(mesh_device, device_params
         elif not equal:
             failures.append(f"layer {loop_layer}: differs from the dense gather (worst rel {worst:.3e})")
         free([ref, q_copy])
-    # negative control: a layer's output is not the other layer's reference (the check can tell outputs apart)
+    # Negative control. Swapping the two references must break equality.
     other = dict(zip(LOOP_LAYERS, reversed(LOOP_LAYERS)))
     for loop_layer in LOOP_LAYERS:
         got = _per_chip(recorded[loop_layer][1])
@@ -124,7 +117,7 @@ def test_glm54_two_bank_dispatch_matches_dense_gather(mesh_device, device_params
     assert not failures, "; ".join(failures)
 
 
-# test_sparse_kv_dispatch_glm_perf's six steps, by its names
+# Keep step names aligned with the GLM-5.3 dispatch benchmark.
 DISPATCH_STEPS = (
     "plan",
     "dispatch all rows",
@@ -133,8 +126,7 @@ DISPATCH_STEPS = (
     "attention, full grid",
     "attention + prefix dispatch on sub-devices",
 )
-# One-sided ceilings (us) of the traced per-step time, per top-k layer, in DISPATCH_STEPS order, as
-# test_sparse_kv_dispatch_glm_perf's: the slower of two 14 kW host runs (2026-12-13) plus 10%, rounded up to 0.1 us.
+# Ceilings in us use the slower of two 14 kW runs (2026-12-13) plus 10%, rounded up to 0.1 us.
 DISPATCH_CEILINGS_US = {
     14: dict(zip(DISPATCH_STEPS, (141.3, 274.1, 266.0, 61.8, 446.1, 547.0))),
     62: dict(zip(DISPATCH_STEPS, (148.2, 667.4, 660.7, 61.5, 566.3, 1023.6))),
@@ -146,15 +138,11 @@ DISPATCH_CEILINGS_US = {
 @pytest.mark.parametrize("mesh_device, device_params, variant", _mesh_params(), indirect=True)
 @pytest.mark.parametrize("layer", [14, 62], ids=["L14", "L62"])
 def test_glm54_two_bank_dispatch_perf(mesh_device, device_params, variant, layer):
-    """Each step of the two-bank pass's dispatch at the 1M request on the staged real top-k, on the first loop layer's
-    joint list ([128 ring ids | 2048 top-k]), as test_sparse_kv_dispatch_glm_perf times GLM-5.3's (same six steps, same
-    names, same ``_segmented_traced_us``): the plan, the send of every row, the pre-send's prefix, the rest after it,
-    sparse_sdpa alone on the full grid over the compact buffer (filled once before timing), and that attention on the
-    attention sub-device beside the next layer's prefix send on the dispatch sub-device (the planner's production grids
-    and manager). The attention runs over the joint list's compact indices (2,176 keys) with the k_chunk the model
-    picks (``ttMLA._sparse_mla``: 256 only if it divides the index width, so 128 here), on random queries, as 5.3's.
-    Traced host time per step (mean of back-to-back replays); ceilings in DISPATCH_CEILINGS_US (one-sided), a step
-    without an entry only reports."""
+    """Time the six dispatch steps as mean host time per traced replay.
+
+    The joint list has 128 window entries and 2,048 top-k entries. Its width
+    requires k_chunk=128. Only steps with a ceiling can fail on time.
+    """
     from models.demos.deepseek_v3_d_p.tests.sparse_mla.test_sparse_kv_dispatch_glm import _segmented_traced_us
     from models.demos.deepseek_v3_d_p.tt.mla.sparse_kv_dispatch import SparseKvDispatchPart as Part
     from models.demos.deepseek_v3_d_p.utils.smbus_telemetry import require_high_power
@@ -162,7 +150,7 @@ def test_glm54_two_bank_dispatch_perf(mesh_device, device_params, variant, layer
     require_high_power("GLM-5.4 two-bank dispatch perf")
     stage = build_two_bank_sparse_sdpa_perf_case(mesh_device, GLM_1M_START, staged_topk_layer=layer)
     first = LOOP_LAYERS[0]
-    free(stage.forward(first))  # builds the chunk's joint list, the plan, and records its dispatches
+    free(stage.forward(first))  # Build the joint list and record dispatches.
     ttnn.synchronize_device(mesh_device)
     mla = stage.layers[first]
     joint = mla._two_bank._joint[1]
@@ -175,7 +163,7 @@ def test_glm54_two_bank_dispatch_perf(mesh_device, device_params, variant, layer
         chunk_start=mla._pass2_prefix_rows,
     )
 
-    # The compact buffer the attention reads, filled once before timing (the "dispatch all rows" step refills it).
+    # Prefill the compact buffer so attention can run independently.
     buffer = mla._kv_send(storage, mla._pass2_buffer(None), plan, Part.ALL, slot)
     next_slot = mla._sparse_dispatch_slot_kwargs(storage, mla._cache_batch_idx(0, 1), stage.metadata)
     rows = mla.indexer_indices_shape()[2]  # query rows per chip after the head-to-sequence reshard
@@ -205,7 +193,7 @@ def test_glm54_two_bank_dispatch_perf(mesh_device, device_params, variant, layer
         )
 
     def attention_beside_prefix(controller):
-        """Attention on sub-device 0 beside the next layer's prefix send on sub-device 1 (the planner's manager)."""
+        """Overlap attention on sub-device 0 with the next layer's prefix send on sub-device 1."""
         manager = mla._dispatch_prefetch_manager
         (controller.sub_device_load if controller else mesh_device.load_sub_device_manager)(manager)
         out = attention()

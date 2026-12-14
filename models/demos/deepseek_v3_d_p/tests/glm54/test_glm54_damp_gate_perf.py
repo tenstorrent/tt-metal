@@ -1,27 +1,11 @@
 # SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
 # SPDX-License-Identifier: Apache-2.0
 
-"""GLM-5.4 damp gate perf (``tt.glm54.damp_gate.TtDampGate``): one 5,120-token chunk on the 8x4 torus-xy mesh.
+"""Time one GLM-5.4 damp gate on a 5,120-token chunk. Each chunk runs two gates.
 
-The gate runs twice per chunk (gate 1 on G1, gate 2 on G2), so the cost per chunk is two ``tt_gate(x, h)`` calls. Cases:
-
-* ``scalar``: proj [1, H], the current synthetic form (one beta per token).
-* ``per_channel``: proj [H, H] (one beta per channel). The real gate width is unknown (A1); report only.
-
-Measured, per case:
-
-* host time of the whole ``tt_gate(x, h)`` call (norm, TP all-gather, matmul, the elementwise mix: several ops and a
-  CCL), as tests/sparse_mla/test_sparse_mla_perf.py measures a layer (the shared ``measure_host``): untraced = the
-  fastest of 10 synced calls after 10 warm-ups, traced = one replay of the captured trace. Host time and not the device
-  profiler for the gated number, for the reasons of that file's docstring (the replay is one device program stream and
-  its host-observed span is what a chunk pays);
-* per-op device time of one eager call (real-time profiler, slowest chip of each program), report only. Kept
-  different from the GLM-5.3 tests: it is a stage breakdown of a handful of small ops, not a gate;
-* the traced output against the untraced one by per-device PCC >= 0.9999 (``gate``'s ``trace_pcc``).
-
-Gate: the ``scalar`` case's two modes, two-sided against ``PERF_TARGETS_MS`` keyed (case, box, scenario, mode) with
-``MARGIN`` and ``MARGIN_OVERRIDES`` as GLM-5.3's (references from runs on a 14 kW host). ``per_channel`` (the real gate width is unknown, A1) never gates. Galaxy 8x4
-only, as the loop's stages run there.
+Only the scalar gate has host-time targets. The production gate width is unknown (A1),
+so per-channel timings and the per-op device breakdown are informational.
+Both widths require traced and eager outputs to agree at PCC >= 0.9999.
 """
 
 import pytest
@@ -45,11 +29,10 @@ from tt_py_test_utils_common.realtime_profiler_utils import profile_realtime_pro
 
 GATES_PER_CHUNK = 2  # gate 1 on G1, gate 2 on G2
 INPUT_SEED = 7
-_WARMUP = 3  # eager calls before the per-op profile, so the program cache is hot
+_WARMUP = 3  # Warm the program cache before profiling.
 CASES = {"scalar": "glm_5_4-damp_gate_scalar", "per_channel": "glm_5_4-damp_gate_per_channel"}
 SCENARIO = f"chunk{CHUNK_TOKENS}"
-# Fastest untraced sample / traced replay (ms) of one tt_gate call, per box and case: (untraced, traced). Scalar case:
-# mean of three 14 kW host runs; its untraced runs spread 6.7%, so that margin is 8% (MARGIN_OVERRIDES).
+# Mean (untraced, traced) ms over three 14 kW runs. A 6.7% untraced spread motivates the 8% margin.
 _TARGETS_MS = {"Galaxy": {CASES["scalar"]: (0.798, 0.524)}}
 PERF_TARGETS_MS = {
     (case, box, SCENARIO, mode): ms
@@ -58,8 +41,7 @@ PERF_TARGETS_MS = {
     for mode, ms in zip(MODES, row)
 }
 MARGIN_OVERRIDES = {(CASES["scalar"], "Galaxy", SCENARIO, "untraced"): 0.08}
-# Kernel path fragments that sort a program into a stage of the gate, first match wins (the norm's own stats
-# all-gather counts as norm: it is part of TtDistributedRmsNorm).
+# First match wins. Count the norm's stats all-gather under norm.
 _STAGES = (
     ("norm", ("rmsnorm", "rms_norm", "layernorm", "layer_norm", "pre_all_gather", "post_all_gather")),
     ("all_gather", ("all_gather", "ccl", "minimal_default", "fabric")),
@@ -76,7 +58,7 @@ def _stage(kernel_sources) -> str:
 
 
 def _inputs(hidden):
-    """x_{k-1} and h_k [1, 1, CHUNK_TOKENS, hidden] bf16, as test_glm54_damp_gate.py draws them."""
+    """Draw bf16 gate inputs x_{k-1} and h_k with shape [1, 1, CHUNK_TOKENS, hidden]."""
     g = torch.Generator().manual_seed(INPUT_SEED)
     common = torch.randn(hidden, generator=g)
     x = 0.5 * common + torch.randn(1, 1, CHUNK_TOKENS, hidden, generator=g)
@@ -96,8 +78,7 @@ def _to_device(mesh_device, t):
 
 
 def _op_times(mesh_device, step):
-    """[(stage, kernel name, ns)] of the programs of one eager ``step()``, in dispatch order: the slowest chip's
-    real-time-profiler window of each program."""
+    """Return (stage, kernel, slowest-chip time in ns) for each eager program in dispatch order."""
     out, per_program = profile_realtime_program_merged(mesh_device, step)
     free(out)
     ops = []
@@ -148,7 +129,6 @@ def test_glm54_damp_gate_perf(request, mesh_device, device_params, width):
     label = f"damp gate {width} (width {tt_gate.width}) 8x4 chunk {CHUNK_TOKENS}"
     print(f"{label} host: {clock.status}")
 
-    # Per-op device times of one eager call, after warm-up so the program cache is hot. Report only.
     for _ in range(_WARMUP):
         free(step())
     ttnn.synchronize_device(mesh_device)
@@ -170,7 +150,6 @@ def test_glm54_damp_gate_perf(request, mesh_device, device_params, width):
     results = {}
     for mode in MODES:
         measured = min(samples[mode])
-        # per_channel only reports: its real width is unknown (A1).
         target = PERF_TARGETS_MS.get((case, BOX.name, SCENARIO, mode)) if width == "scalar" else None
         margin = MARGIN_OVERRIDES.get((case, BOX.name, SCENARIO, mode), MARGIN[mode])
         results[mode] = (samples[mode], measured, target, margin)

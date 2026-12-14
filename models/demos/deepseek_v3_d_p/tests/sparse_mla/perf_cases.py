@@ -280,8 +280,7 @@ class SparsePerfCase:
 
 
 def chunk_to_device(mesh_device, hidden: torch.Tensor, shard_dims) -> ttnn.Tensor:
-    """One chunk's hidden states [1, 1, chunk, hidden] as a layer's input: bf16 tiles, the sequence over SP and the hidden
-    size over TP (``shard_dims``, ShardTensor2dMesh dims)."""
+    """Upload a bf16 chunk with sequence sharded over SP and hidden size over TP."""
     return ttnn.from_torch(
         hidden,
         device=mesh_device,
@@ -302,8 +301,7 @@ def prefix_chunk_input(
     real_data: "RealData | K31RealData | None" = None,
     prompt_direction: torch.Tensor | None = None,
 ) -> ttnn.Tensor:
-    """The input of the chunk at ``start`` on the device: ``real_data``'s captured layer input (normalized as the layer's
-    attention reads it), else a seeded synthetic chunk (per-token noise mixed 2:1 with ``prompt_direction``)."""
+    """Load normalized captured input or mix a shared prompt direction with seeded token noise."""
     if real_data is not None:
         return chunk_to_device(mesh_device, real_data.layer_input(config, start, start + chunk), shard_dims)
     generator = torch.Generator().manual_seed(1000 + start // chunk)
@@ -316,9 +314,7 @@ def prefix_chunk_input(
 def fill_prefix(
     layer, kv_cache, slot, index_cache=None, *, rope, cache: int, chunk: int, chunk_input, force_kv_only=False
 ):
-    """One ``layer`` forward per chunk of the prefix [0, ``cache``) (input ``chunk_input(start)``), writing its KV into
-    ``kv_cache`` slot ``slot`` and, for a full layer, its index keys into ``index_cache``. ``force_kv_only``: write the KV
-    and stop (a synthetic prefix); else the full forward (real data)."""
+    """Fill the KV and index caches one chunk at a time. Synthetic runs can stop after the KV write."""
     for start in range(0, cache, chunk):
         hidden = chunk_input(start)
         out = layer.forward(
@@ -336,8 +332,7 @@ def fill_prefix(
 
 
 def chunk_topk(mla, x, rope, kv_cache, *, start: int, cache_layer_idx: int, index_kv_cache) -> ttnn.Tensor:
-    """A full layer's forward on the chunk ``x`` at ``start``, returning its indexer's top-k (the caller owns it); the
-    attention output is freed."""
+    """Run the full layer and free its output. The caller owns the returned top-k indices."""
     out, indices = mla.forward(
         x,
         rope,

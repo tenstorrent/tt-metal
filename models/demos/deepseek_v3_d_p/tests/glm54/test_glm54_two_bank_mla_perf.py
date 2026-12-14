@@ -1,59 +1,16 @@
 # SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
 # SPDX-License-Identifier: Apache-2.0
 
-"""GLM-5.4 two-bank MLA perf (the two-bank attention, the loop's second pass): one layer forward over one 5,120-token chunk on the 8x4
-torus-xy mesh, with the production scaled-FP8 window, one user slot, at several prior-KV sizes (the whole chunks of bank
-A before the timed chunk), beside the GLM-5.3 layer it extends.
+"""Time one GLM-5.4 pass-2 attention layer on a 5,120-token chunk (8x4 Galaxy, scaled FP8).
 
-The two-bank pass adds no kernels (tt/mla/two_bank.py): two ``update_padded_kv_cache`` ring writes, elementwise / gather
-/ slice_write for the index list, ``sparse_kv_dispatch`` and ``sparse_sdpa``. The layer roles are timed separately
-(``TtGlm54LoopMLA.pass2_attention``, the production name of the two-bank attention):
+Compare each role with its GLM-5.3 counterpart at the same cache depth. Each full layer
+builds a joint list. Only the first starts the chunk. Shared layers reuse the list
+and the rows sent ahead by the full layer.
 
-* ``first_full``: the first layer of the loop, the full layer of the first top-k group. It starts the chunk
-  (``start_chunk``), builds the group's joint index list, dispatches all of its rows and pre-sends the next layer's bank-A
-  rows.
-* ``shared``: the next layer of the same group. It reuses the joint list, receives the pre-send and dispatches only the
-  rest. As GLM-5.3 times its shared layer, the first layer runs once at setup and its pre-send record is restored on the
-  host before every timed call (``TwoBankSparseSdpaPerfCase.role_steps``), not re-run.
-* ``full``: the full layer of a later top-k group (``test_glm54_two_bank_mla_full_perf``): its own joint list and plan,
-  no ``start_chunk``.
-
-In the same process the GLM-5.3 full (indexer) layer and its shared layer (``tests/sparse_mla/perf_cases.py``'s
-``glm_5_3`` and ``glm_5_3-no_indexer``) run at the same prior-KV sizes, and the two-bank / GLM-5.3 ratios are logged:
-the first pass in GLM-5.4 is this same ttMLA. (The GLM-5.3 layer runs at 5.3's own top-k statistics; the two-bank layers
-run on the synthetic top-k below.)
-
-Setup per case (``TwoBankSparseSdpaPerfCase``): bank A is the slot's rows [0, prior + chunk), the window ring holds the previous
-chunk's two-bank rows (none at prior 0) and the slot's cache length is ``pass2_kv_cache_seq_len(prior + chunk, chunk)``.
-The real-data cases (``real_<layer>_<depth>``) are set up as GLM-5.3's real-data case (``perf_cases.py``): the full
-layer's pass 1 (full forwards, with the indexer and its index key cache) runs over the captured prompt's chunks before the
-timed one, filling its bank A, then once at the timed chunk, which writes the chunk's own rows and returns the top-k the
-group's two-bank layers take; the shared layer's bank A is left as the cache was allocated, as GLM-5.3 leaves its shared
-layer's cache on real data. The synthetic depths (warm,
-long, prior<N>) and the 1M staged real top-k keep seeded synthetic scaled-FP8 rows in bank A (as
-``fill_synthetic_prefix`` does for GLM-5.3, without the forwards): about 200 forwards per layer per case is not affordable
-at 1M, and the captured prompt has no input past 517k. Their top-k is a seeded synthetic set (``synthetic_topk``) or the
-staged 1M one.
-
-Conventions of tests/sparse_mla/test_sparse_mla_perf.py (that docstring says why host time and not the device
-profiler), through the shared tests/measure helpers: ``measure_host`` (untraced = fastest of 10 after 10 synced
-warm-ups, traced = one replay of the captured trace, traced output against the untraced one by per-device PCC >=
-0.9999, the shared gate's trace_pcc), ``gate`` (two-sided band per mode, ``MARGIN``), a reference table keyed (case, box, scenario, mode)
-(``PERF_TARGETS_MS``, ``MARGIN_OVERRIDES``), 5.3's scenario names and its ``emit_perf_metrics`` keys. Scenarios: ``warm``
-(51,200 prior KV), ``long`` (512,000), ``real_<layer>_<depth>`` on the captured prompt (64k and 512k gate; L58 median, L42
-max), ``prior<N>`` for the other depths (report only). ``GATED_SCENARIOS`` is the gated set. References come from two runs on a 14 kW host (PERF_TARGETS_MS),
-so a gated scenario gates; the others only report.
-
-The case (``TwoBankSparseSdpaPerfCase``), the synthetic top-k and the scenario constants are in
-two_bank_sparse_sdpa_perf_case.py, shared with the index, decoder-layer and dispatch tests.
-
-Kept differences from GLM-5.3's test:
-* The ring-write times are device time (real-time profiler), reported not gated. The index build's host time is
-  in test_glm54_two_bank_index_perf.py, report only.
-* Galaxy 8x4 torus-xy only: the two-bank pass is the GLM-5.4 loop's, which runs on the 8x4 stage.
-* Its own case builder (``build_two_bank_sparse_sdpa_perf_case``, not ``build_sparse_perf_case``): the two-bank layers
-  need bank A plus the ring in one cache slot, the joint index list and the pre-send, which that builder does not lay
-  out.
+Host timing uses the fastest of 10 calls after 10 warm-ups and one traced replay.
+Traced and eager outputs must agree at PCC >= 0.9999 per device. Timing targets cover
+warm and long synthetic cases and GLM-5.3 captures at 64k and 512k. Ring writes are
+profiled separately on device for information only.
 """
 
 import gc
@@ -98,15 +55,14 @@ from tt_py_test_utils_common.perf.cpu_clock import hold_full_cpu_clock
 from tt_py_test_utils_common.realtime_profiler_utils import profile_realtime_program_merged, require_realtime_profiler
 
 CASE = {role: f"glm_5_4-two_bank_mla_{role}" for role in ("first_full", "shared", "full")}
-# Fastest untraced sample / traced replay (ms) of one layer forward, as test_sparse_mla_perf.py's: per case,
-# (warm untraced, warm traced, long untraced, long traced) and, real data, per layer (64k u, 64k t, 512k u, 512k t).
-# Mean of two 14 kW host runs (2026-12-13), only GATED_SCENARIOS; None: left out (shared L42 512k untraced, runs 10.7% apart).
+# Mean ms over two 14 kW runs (2026-12-13). Each row lists (untraced, traced) for warm/long or 64k/512k.
 _TARGETS_MS = {
     "Galaxy": {
         CASE["first_full"]: (5.237, 1.871, 5.266, 1.961),
         CASE["shared"]: (2.209, 1.14, 2.193, 1.074),
     },
 }
+# Skip the untraced L42 shared target at 512k because the runs differed by 10.7%.
 _REAL_TARGETS_MS = {
     CASE["first_full"]: {"L58-median": (5.28, 1.944, 5.652, 2.316), "L42-max": (5.455, 2.072, 7.006, 3.636)},
     CASE["shared"]: {"L58-median": (2.157, 1.079, 2.194, 1.081), "L42-max": (2.188, 1.094, None, 1.172)},
@@ -124,13 +80,11 @@ PERF_TARGETS_MS = {
     for (data, mode), ms in zip([(d, m) for d in REAL_GATED for m in MODES], row)
     if ms is not None
 }
-# (case, box, scenario, mode) -> margin, for the cases whose run-to-run spread exceeds MARGIN[mode].
 MARGIN_OVERRIDES: dict = {}
 
 
 def _ring_write_us(mesh_device, stage: TwoBankSparseSdpaPerfCase, iters: int = 5):
-    """Device time (us) of the two ring writes (``update_padded_kv_cache``) of the first layer's two-bank attention: the
-    median of the first and of the second write over ``iters`` forwards. Report only."""
+    """Return the median device time in microseconds for each of the first layer's two ring writes."""
     first, second = [], []
 
     def run():
@@ -150,10 +104,7 @@ def _ring_write_us(mesh_device, stage: TwoBankSparseSdpaPerfCase, iters: int = 5
 
 
 def _glm53_layers(mesh_device, device_params, variant, config_only, prior, request, real_data=None):
-    """Fastest untraced / traced ms of the GLM-5.3 full and shared layers at the same prior KV (perf_cases.py's glm_5_3
-    and glm_5_3-no_indexer, host-time methodology of tests/sparse_mla/test_sparse_mla_perf.py): on a seeded synthetic
-    prefix, or with ``real_data`` on the real prompt (the full layer pretrained, its real top-k reused by the shared
-    one), as that file's real-data gate."""
+    """Time the GLM-5.3 full and shared MLA baselines at the same cache depth."""
     result = {}
     for name, shared in (("glm_5_3", False), ("glm_5_3-no_indexer", True)):
         case = build_sparse_perf_case(
@@ -227,11 +178,10 @@ def _measure_and_report(
     roles=ROLES,
     free_stage=True,
 ):
-    """Time the two-bank layer ``roles`` of ``stage`` untraced and traced (``measure_host``), the GLM-5.3 full and shared
-    layers at the same prior KV (real prompt when ``real_data``), report the two-bank / GLM-5.3 ratios and the ring-write
-    device times, and gate each role (``gate``: against PERF_TARGETS_MS, reporting where it has no entry; the
-    traced output against the untraced one by PCC). ``weights``: per role, as test_sparse_mla_perf.py's ``weights``.
-    ``free_stage=False`` leaves the stage (and so its setup) to the caller, who frees it."""
+    """Measure each role and report its ratio to GLM-5.3 and the ring write times.
+
+    With ``free_stage=False``, the caller retains the stage for decoder timing and frees it afterward.
+    """
     gated = scenario in GATED_SCENARIOS
     storage = stage.cache.storage
     distinct = stage.distinct_rows_chip0()
@@ -300,7 +250,7 @@ def _measure_and_report(
             )
         try:
             gate(label, results, trace_pcc=pcc[role])
-        except Exception as e:  # noqa: BLE001 - PerfGateFailure or an AssertionError: report both roles first
+        except Exception as e:  # noqa: BLE001 - report every role first
             failures.append(str(e))
     if ring is not None:
         print(f"ring writes, {scenario}, device us: first {ring[0]:.1f}, second {ring[1]:.1f}")
@@ -310,14 +260,12 @@ def _measure_and_report(
 @skip_with_llk_assert("LLK assertions perturb kernel timing")
 @skip_with_watcher("Watcher perturbs kernel timing")
 @pytest.mark.skipif(not is_blackhole(), reason="DSA ops (sparse SDPA, KV dispatch) are Blackhole-only")
-@pytest.mark.timeout(3600)  # 512k fills its caches with 100 real first-pass forwards (and the GLM-5.3 layers' 100 more)
+@pytest.mark.timeout(3600)  # At 512k each model needs 100 prefix forwards.
 @pytest.mark.parametrize("mesh_device, device_params, variant", _mesh_params(), indirect=True)
 @pytest.mark.parametrize("data", list(REAL_DATA_CASES))
 @pytest.mark.parametrize("layer", list(REAL_DATA_LAYERS))
 def test_glm54_two_bank_mla_real_data_perf(request, mesh_device, device_params, variant, config_only, layer, data):
-    """The two-bank layers on the real prompt: the model's top-k, as tests/sparse_mla/test_sparse_mla_perf.py's
-    ``test_sparse_mla_real_data_perf`` runs the GLM-5.3 layers (same captured prompt, same layers, same depths, same
-    host-time methodology), next to those layers on the same data. ``TwoBankSparseSdpaPerfCase`` says what is real."""
+    """Time the first full and shared roles using the same GLM-5.3 capture as the baseline."""
     real_data = real_data_for(variant.name, layer)
     if reason := real_data.missing():
         pytest.fail(reason) if CI_RUN else pytest.skip(reason)
@@ -351,12 +299,7 @@ def test_glm54_two_bank_mla_real_data_perf(request, mesh_device, device_params, 
 @pytest.mark.parametrize("data", list(REAL_DATA_CASES))
 @pytest.mark.parametrize("layer", list(REAL_DATA_LAYERS))
 def test_glm54_two_bank_mla_full_perf(request, mesh_device, device_params, variant, config_only, layer, data):
-    """The ``full`` role (MLA only) on the real prompt: a full layer that is NOT the first of the loop, the full layer of
-    the second top-k group (the prompt layer's pretrained weights, real top-k and captured input), after the first
-    group's two layers (the L58 top-k). It builds its own joint list and plan,
-    pre-sends to the group's shared layer, and runs no ``start_chunk``. Its decoder-layer counterpart on the same setup
-    is tests/glm54/test_glm54_two_bank_layer_perf.py::test_glm54_two_bank_layer_full_perf, which runs both
-    measurements from one setup."""
+    """Run the L58 group during setup, then time a full layer that builds its own list without starting the chunk."""
     real_data = real_data_for(variant.name, layer)
     if reason := real_data.missing():
         pytest.fail(reason) if CI_RUN else pytest.skip(reason)
@@ -396,11 +339,11 @@ def test_glm54_two_bank_mla_full_perf(request, mesh_device, device_params, varia
 @pytest.mark.parametrize("mesh_device, device_params, variant", _mesh_params(), indirect=True)
 @pytest.mark.parametrize("layer", [14, 62], ids=["L14", "L62"])
 def test_glm54_two_bank_mla_real_topk_1m_perf(request, mesh_device, device_params, variant, config_only, layer):
-    """The two-bank layers at the 1M request (the last 5,120-token chunk, 1,039,360 tokens of bank A) on the real top-k
-    of GLM-5.3 layer 14 (median distinct rows) or 62 (max), the data tests/sparse_mla/test_sparse_kv_dispatch_glm.py
-    gates the dispatch on. The captured prompt stops at 517k, so bank A, the input and the weights are seeded
-    synthetic here (``TwoBankSparseSdpaPerfCase``). The GLM-5.3 layers beside it run on that file's synthetic prefix, not on this
-    top-k."""
+    """Use GLM-5.3 top-k from the final 1M chunk (L14 median or L62 max).
+
+    The prompt capture ends at 517k, so inputs, weights and cache contents are synthetic.
+    The GLM-5.3 baseline computes its own top-k on a synthetic prefix.
+    """
     require_high_power(f"GLM-5.4 two-bank 1M real top-k perf, L{layer}")
     require_realtime_profiler("the ring-write device times")
     clock = hold_full_cpu_clock()

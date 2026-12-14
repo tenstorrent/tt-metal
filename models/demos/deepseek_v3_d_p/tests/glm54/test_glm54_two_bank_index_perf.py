@@ -1,12 +1,10 @@
 # SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
 # SPDX-License-Identifier: Apache-2.0
 
-"""GLM-5.4 two-bank index build perf: ``TwoBankIndex.joint_list`` and ``start_chunk``, host time untraced and traced
-through the shared ``measure_host``. REPORT ONLY: ``PERF_TARGETS_MS`` here is empty.
+"""Report traced and untraced host times for the GLM-5.4 window and joint list.
 
-Conventions are test_glm54_two_bank_mla_perf.py's; the helpers come from two_bank_sparse_sdpa_perf_case.py. The tests
-run at the production geometry (5,120-token chunk, 8x4 torus-xy, window and top-k from the GLM-5.4 config) on a seeded median top-k
-set at the ``warm`` chunk (51,200 prior KV).
+Use a seeded median top-k on an 8x4 mesh with 51,200 cached tokens and a 5,120-token chunk.
+These measurements have no performance targets.
 """
 
 import numpy as np
@@ -33,18 +31,16 @@ from models.demos.deepseek_v3_d_p.utils.prefill_summary_utils import emit_perf_m
 from models.demos.deepseek_v3_d_p.utils.smbus_telemetry import require_high_power
 from tt_py_test_utils_common.perf.cpu_clock import hold_full_cpu_clock
 
-# Report only: no index-build entry (case, box, scenario, mode) -> ms; the gate reports.
 PERF_TARGETS_MS: dict = {}
 MARGIN_OVERRIDES: dict = {}
 
 _INDEX_RING_BASE = WARM_CACHE_TOKENS + CHUNK_TOKENS  # the index math does not depend on where the ring starts
 INDEX_CASE = {"joint_list": "glm_5_4-two_bank_joint_list", "start_chunk": "glm_5_4-two_bank_start_chunk"}
-INDEX_SCENARIO = "warm"  # the chunk at WARM_CACHE_TOKENS prior KV; report only
+INDEX_SCENARIO = "warm"
 
 
 class _IndexBuild:
-    """``TwoBankIndex`` at the production geometry (5,120-token chunk, 8x4, window and top-k from the GLM-5.4 config) with
-    a seeded median top-k set at the chunk start, for the two index-build host-time tests."""
+    """Share the warm-cache setup between the two index benchmarks."""
 
     def __init__(self, mesh_device):
         self.mesh = mesh_device
@@ -85,8 +81,7 @@ class _IndexBuild:
 
 
 def _report_index_build(device_params, variant, mesh_device, name, step):
-    """Host time of one index-build call (``measure_host``: untraced, traced, trace PCC), reported through ``gate`` (no
-    reference: report only) and ``emit_perf_metrics``."""
+    """Report host times and check traced output against eager output."""
     untraced, traced, pcc = measure_host(mesh_device, step)
     case, results = INDEX_CASE[name], {}
     label = f"{case} two-bank {BOX.name} {INDEX_SCENARIO}"
@@ -125,9 +120,7 @@ def _report_index_build(device_params, variant, mesh_device, name, step):
 @pytest.mark.timeout(900)
 @pytest.mark.parametrize("mesh_device, device_params, variant", _mesh_params(), indirect=True)
 def test_glm54_two_bank_joint_list_perf(request, mesh_device, device_params, variant, config_only):
-    """Host time (untraced and traced, the shared ``measure_host``) of ``TwoBankIndex.joint_list``: the top-k joined to the
-    window ids and compacted, once per top-k group, so in every loop layer that has no held list. Seeded median top-k
-    at the production geometry. Report only. The timed step is the call itself; its output is the traced output."""
+    """Time the joint list build once per top-k group, with the window already prepared."""
     require_high_power("GLM-5.4 two-bank joint_list perf")
     clock = hold_full_cpu_clock()
     request.addfinalizer(clock.restore)
@@ -142,10 +135,11 @@ def test_glm54_two_bank_joint_list_perf(request, mesh_device, device_params, var
 @pytest.mark.timeout(900)
 @pytest.mark.parametrize("mesh_device, device_params, variant", _mesh_params(), indirect=True)
 def test_glm54_two_bank_start_chunk_perf(request, mesh_device, device_params, variant, config_only):
-    """Host time (untraced and traced, the shared ``measure_host``) of ``TwoBankIndex.start_chunk``: the chunk's window ids
-    and compacting permutation from the chunk's start and end, once per chunk, in the first loop layer only. Report
-    only. The call returns nothing, so the timed step also returns a copy of the permutation (one tiny
-    [query rows, 256] uint32 device copy inside the timing) as the output ``measure_host`` compares."""
+    """Time the window setup that runs once per chunk.
+
+    Since start_chunk returns nothing, the timing includes a [query rows, 256]
+    uint32 copy of the permutation for the trace comparison.
+    """
     require_high_power("GLM-5.4 two-bank start_chunk perf")
     clock = hold_full_cpu_clock()
     request.addfinalizer(clock.restore)
