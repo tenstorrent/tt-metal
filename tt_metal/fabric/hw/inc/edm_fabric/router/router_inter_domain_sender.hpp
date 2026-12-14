@@ -18,7 +18,7 @@ constexpr bool forwards_out_of_line = (is_inter_domain_router || (vc2_forwards &
     for (size_t ch = 0; ch < NUM_SENDER_CHANNELS; ch++) {
         if (((MASK >> ch) & 1u) != 0 &&
             (is_vc_first_level_ack_enabled[vc_of_sender_channel(ch)] ||
-             (enable_deadlock_avoidance && sender_channel_is_traffic_injection_channel_all_[ch]))) {
+             (enable_deadlock_avoidance && sender_channel_is_traffic_injection_channel[ch]))) {
             return false;
         }
     }

@@ -326,10 +326,6 @@ void overwrite_compute_kernel_name_and_defines(
     }
 }
 
-bool is_int8_sub(BinaryOpType op, DataType a_dtype) {
-    return op == BinaryOpType::SUB && (a_dtype == DataType::UINT8 || a_dtype == DataType::INT8);
-}
-
 // Returns true on the (arch, broadcast, dtype) tuple that hangs the LLK
 // `unary_bcast` path on Blackhole: COL bcast + BFLOAT16 input + fp32_dest_acc_en.
 bool hits_bh_col_bcast_bf16_to_fp32_hang(
@@ -438,7 +434,7 @@ DataType compute_b_dtype(
     if (operation_attributes.is_quant_op) {
         return DataType::FLOAT32;
     }
-    if (CMAKE_UNIQUE_NAMESPACE::is_int8_sub(operation_attributes.binary_op_type, a.dtype())) {
+    if (binary::utils::is_8bit_wrapping_op(operation_attributes.binary_op_type, a.dtype())) {
         return DataType::INT32;
     }
     return (operation_attributes.is_sfpu && !is_block_float(a.dtype())) ? a.dtype() : DataType::BFLOAT16;
@@ -479,14 +475,24 @@ ComputeActivations get_compute_activations(
     DataType b_dtype,
     DataType c_dtype) {
     const auto op_type = operation_attributes.binary_op_type;
-    const bool int8_sub = CMAKE_UNIQUE_NAMESPACE::is_int8_sub(op_type, a_dtype);
+    const bool int8_wrapping = binary::utils::is_8bit_wrapping_op(op_type, a_dtype);
+    const bool is_integer_division =
+        (op_type == BinaryOpType::DIV && a_dtype == DataType::INT32 && b_dtype == DataType::INT32);
+    // The post activations read DST as the binary LLK leaves it: 8-bit sub and mul work in an int32 lane, and int32
+    // division writes fp32.
+    std::optional<DataType> post_dtype = operation_attributes.input_dtype;
+    if (int8_wrapping) {
+        post_dtype = DataType::INT32;
+    } else if (is_integer_division) {
+        post_dtype = DataType::FLOAT32;
+    }
     ComputeActivations activations{
         .lhs = operation_attributes.lhs_activations,
         .rhs = operation_attributes.rhs_activations,
         .post = operation_attributes.post_activations,
         // TODO: For mixed dtypes we need to set this value to the appropriate dtype depending on which LLK is meant
         // to be used.
-        .post_dtype = int8_sub ? std::optional<DataType>{DataType::INT32} : operation_attributes.input_dtype,
+        .post_dtype = post_dtype,
     };
     auto& lhs_activations = activations.lhs;
     auto& rhs_activations = activations.rhs;
@@ -541,29 +547,56 @@ ComputeActivations get_compute_activations(
         post_activations.insert(post_activations.begin(), *op_config.postprocess);
     }
 
-    // Subtract runs in an int32 lane and a negative result is not packed as its low byte. The UInt8
-    // packer returns 255 for every lane below -1. Since Torch wraps modulo 256 instead, we mask
-    // the lane to its low byte before the pack.
-    // A caller's post activations must see the wrapped result and not the raw difference.
+    // Subtract and multiply run in an int32 lane. The UInt8 packer clamps a lane outside 0..255 to 255
+    // and does not keep its low byte. Since Torch wraps these results modulo 256, we mask the lane to its
+    // low byte before the pack. Post activations should see this wrapped result. So we wrap the lane before
+    // the first activation and after every activation except the last. The mask after the last activation is the wrap
+    // for the pack. After a cast to a floating-point dtype the lane holds float bits. We skip the wrap until a later
+    // cast brings the lane back to an integer dtype.
     //   uint8: (d & 0xFF)
     //   int8:  ((d + 128) & 0xFF) - 128, which also sign-extends the byte for relu, abs and other such ops.
-    if (int8_sub) {
-        if (!post_activations.empty()) {
-            ttsl::SmallVector<unary::EltwiseUnaryWithParam> wrap_first;
+    // A cast from INT8 reads the lane as a byte, but the int8 wrap leaves the lane sign extended. So we mask the lane
+    // to its low byte before such a cast.
+    // A cast to the op's own dtype only keeps the low byte of the lane. The wraps and the final mask already do that.
+    // We leave such a cast out. The ops after a cast are generated for the dtype it casts to. The lane is still an
+    // int32 lane here, and the ops after the cast need to stay int32 ops.
+    if (int8_wrapping) {
+        const auto append_wrap = [&](ttsl::SmallVector<unary::EltwiseUnaryWithParam>& chain) {
             if (a_dtype == DataType::INT8) {
-                wrap_first.emplace_back(unary::UnaryOpType::ADD_UNARY_SFPU, std::int32_t{128});
-                wrap_first.emplace_back(unary::UnaryOpType::BITWISE_AND, std::uint32_t{0xFF});
-                wrap_first.emplace_back(unary::UnaryOpType::ADD_UNARY_SFPU, std::int32_t{-128});
+                chain.emplace_back(unary::UnaryOpType::ADD_UNARY_SFPU, std::int32_t{128});
+                chain.emplace_back(unary::UnaryOpType::BITWISE_AND, std::uint32_t{0xFF});
+                chain.emplace_back(unary::UnaryOpType::ADD_UNARY_SFPU, std::int32_t{-128});
             } else {
-                wrap_first.emplace_back(unary::UnaryOpType::BITWISE_AND, std::uint32_t{0xFF});
+                chain.emplace_back(unary::UnaryOpType::BITWISE_AND, std::uint32_t{0xFF});
             }
-            post_activations.insert(post_activations.begin(), wrap_first.begin(), wrap_first.end());
+        };
+        ttsl::SmallVector<unary::EltwiseUnaryWithParam> wrapped_chain;
+        if (!post_activations.empty()) {
+            append_wrap(wrapped_chain);
         }
-        post_activations.emplace_back(unary::UnaryOpType::BITWISE_AND, std::uint32_t{0xFF});
+        bool lane_is_float = false;
+        for (size_t i = 0; i < post_activations.size(); ++i) {
+            const auto& activation = post_activations[i];
+            const bool is_cast = activation.type() == unary::UnaryOpType::TYPECAST;
+            if (is_cast && unary::utils::typecast_target_dtype(activation) == a_dtype) {
+                continue;
+            }
+            if (is_cast && !lane_is_float && unary::utils::typecast_source_dtype(activation) == DataType::INT8) {
+                wrapped_chain.emplace_back(unary::UnaryOpType::BITWISE_AND, std::uint32_t{0xFF});
+            }
+            wrapped_chain.push_back(activation);
+            if (is_cast) {
+                if (const auto target_dtype = unary::utils::typecast_target_dtype(activation)) {
+                    lane_is_float = tt::tt_metal::is_floating_point(*target_dtype);
+                }
+            }
+            if (i + 1 < post_activations.size() && !lane_is_float) {
+                append_wrap(wrapped_chain);
+            }
+        }
+        wrapped_chain.emplace_back(unary::UnaryOpType::BITWISE_AND, std::uint32_t{0xFF});
+        post_activations = std::move(wrapped_chain);
     }
-
-    bool is_integer_division =
-        (op_type == BinaryOpType::DIV && a_dtype == DataType::INT32 && b_dtype == DataType::INT32);
 
     // A caller's post activations may already cast (e.g. TYPECAST(FLOAT32, UINT8)): cast from the dtype the
     // chain leaves, and not at all when that is already the output dtype.
@@ -595,9 +628,9 @@ std::vector<uint32_t> get_activation_scalar_values(
     const auto takes_runtime_scalars = [](const unary::EltwiseUnaryWithParam& op) {
         return unary::utils::takes_runtime_scalars(op.type());
     };
-    // Runs on every dispatch. Of the activations get_compute_activations adds, only the int8 sub wrap takes runtime
-    // scalars; create_descriptor checks this against the defines it generates.
-    if (!CMAKE_UNIQUE_NAMESPACE::is_int8_sub(op_type, a_dtype) &&
+    // Runs on every dispatch. Of the activations get_compute_activations adds, only the 8-bit sub/mul wrap takes
+    // runtime scalars; create_descriptor checks this against the defines it generates.
+    if (!binary::utils::is_8bit_wrapping_op(op_type, a_dtype) &&
         std::ranges::none_of(operation_attributes.lhs_activations, takes_runtime_scalars) &&
         std::ranges::none_of(operation_attributes.rhs_activations, takes_runtime_scalars) &&
         std::ranges::none_of(operation_attributes.post_activations, takes_runtime_scalars)) {
@@ -888,19 +921,21 @@ void for_each_core_runtime_args(
         }
     }
     // Scalar operand (no b): goes to the writer (tile path) or reader (row-major path); 0 when b is a tensor.
-    // An 8-bit sub packs its scalar as INT32 and reads the 8-bit tensor as a zero-extended byte since the
+    // An 8-bit sub or mul packs its scalar as INT32 and reads the 8-bit tensor as a zero-extended byte since the
     // result is masked with & 0xFF. For example, int8 -5 - (-5):
     //   1. The scalar -5 is packed as 0xFFFFFFFB.
     //   2. The tensor value -5 is read as the byte 0xFB, which is 251.
     //   3. The sub computes 251 - (-5) = 256.
     //   4. The mask & 0xFF turns 256 into 0.
+    // A mul follows the same steps. For int8 -5 * (-5), step 3 computes 251 * (-5) = -1255.
+    // The low byte of -1255 is 0x19 and step 4 keeps it (int8 value 25).
     const uint32_t packed_scalar =
         b.has_value()
             ? 0u
             : pack_scalar_runtime_arg(
                   *operation_attributes.scalar,
-                  CMAKE_UNIQUE_NAMESPACE::is_int8_sub(operation_attributes.binary_op_type, a.dtype()) ? DataType::INT32
-                                                                                                      : a.dtype(),
+                  binary::utils::is_8bit_wrapping_op(operation_attributes.binary_op_type, a.dtype()) ? DataType::INT32
+                                                                                                     : a.dtype(),
                   rt_is_quant_op);
 
     // Row broadcast column group: 1 for small shares, kMaxColGroup for large; 0 = page order.
@@ -1327,7 +1362,7 @@ tt::tt_metal::ProgramDescriptor BinaryNgDeviceOperation::ProgramFactory::create_
         // Quant SFPU kernels compute on the fp32 input in DST; keep fp32 dest
         // accumulation regardless of the (possibly narrow, e.g. uint8) output format.
         operation_attributes.is_quant_op ||
-        CMAKE_UNIQUE_NAMESPACE::is_int8_sub(operation_attributes.binary_op_type, a_dtype) || uint8_out_typecast;
+        binary::utils::is_8bit_wrapping_op(operation_attributes.binary_op_type, a_dtype) || uint8_out_typecast;
 
     // Determine max tiles per cycle based on sharding and output data type
     // Multi-tile processing only enabled when all tensors are sharded

@@ -688,6 +688,8 @@ ag_dyn::SemaphoreArgPatch record_ring_joint_semaphore_arg_patch(
     return patch;
 }
 
+// Per-coordinate cache-hit patches. A merged program never gets here (merges_per_device_programs), so a config that
+// needs a patch here must also be excluded from the merge there.
 void apply_ring_joint_scalar_runtime_args(
     Program& program,
     const ttnn::prim::RingJointSDPAParams& args,
@@ -4198,6 +4200,8 @@ void RingJointSDPAMeshWorkloadFactory::override_runtime_arguments(
                 "than one tensor slot. Pass distinct tensors to the first call (for example a clone of the repeated "
                 "tensor).");
         }
+        // A global semaphore has the same address on every chip, so the word is not a per-device field and this one
+        // write reaches every chip of a merged program.
         ag_dyn::apply_semaphore_arg_patch(
             shared.semaphore_patch, program, hit_args.all_gather_operation_attributes.semaphore);
         if (CMAKE_UNIQUE_NAMESPACE::merges_per_device_programs(hit_args)) {

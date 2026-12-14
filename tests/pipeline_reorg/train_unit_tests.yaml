@@ -41,15 +41,17 @@
   budget_type: unit
 
 - name: tt-train cpp distributed unit tests
-  # NIGHTLY tests already run in the nightly legs on bh_p100 and bh_p150b_civ2, so this leg skips them.
-  # Multi-device tests must therefore not be named NIGHTLY, or they run nowhere.
-  # The second run takes the whole QuietBox as one 2x2 mesh for the DP x TP tests, which skip under 1x2.
+  # Multi-device suites only: Mesh1x2* and SystemMesh* on a 1x2 mesh, Mesh2x2* on a 2x2 mesh, then Mesh4x1* and
+  # SystemMesh* on a 4x1 ring. A multi-device suite must be named Mesh<rows>x<cols>* (SKIP_UNLESS_MESH_SUPPORTED
+  # enforces it), or SystemMesh* if it opens the whole system mesh (SystemMeshSuiteFixture enforces it), to run here.
   cmd: |
     mkdir -p generated/test_reports
     export TT_MESH_GRAPH_DESC_PATH=${TT_METAL_RUNTIME_ROOT}/tt-train/configs/mgd/bh_1_2_line_line.textproto
-    build/tt-train/tests/ttml_tests --gtest_output=xml:generated/test_reports/ctest_report.xml --gtest_filter="-*NIGHTLY*" || exit $?
+    build/tt-train/tests/ttml_tests --gtest_output=xml:generated/test_reports/ctest_report_1x2.xml --gtest_filter="Mesh1x2*:SystemMesh*" || exit $?
     export TT_MESH_GRAPH_DESC_PATH=${TT_METAL_RUNTIME_ROOT}/tt-train/configs/mgd/bh_2_2_line_line.textproto
-    build/tt-train/tests/ttml_tests --gtest_output=xml:generated/test_reports/ctest_report_2x2.xml --gtest_filter="*Tp2x2*"
+    build/tt-train/tests/ttml_tests --gtest_output=xml:generated/test_reports/ctest_report_2x2.xml --gtest_filter="Mesh2x2*" || exit $?
+    export TT_MESH_GRAPH_DESC_PATH=${TT_METAL_RUNTIME_ROOT}/tt-train/configs/mgd/bh_4_1_ring_ring.textproto
+    build/tt-train/tests/ttml_tests --gtest_output=xml:generated/test_reports/ctest_report_4x1.xml --gtest_filter="Mesh4x1*:SystemMesh*" || exit $?
   skus:
     bh_quietbox_2:
       timeout: 25
@@ -59,13 +61,25 @@
 
 - name: tt-train cpp watcher unit tests
   # Tests of kernels whose bugs only the watcher reports, such as gumbel_sample's NOC write past its staging CB and
-  # its missing atomic barrier (#62090). This job doesn't pass enable-watcher, so the cmd sets the same four
+  # its missing atomic barrier (#62090), plus rows running the kernel variants that the frozen-grad skip flags of
+  # rmsnorm_bw, layernorm_bw and sdpa_bw compile. This job doesn't pass enable-watcher, so the cmd sets the same four
   # variables enable-watcher would; without them the watcher's device-side checks are compiled out.
   cmd: |
     mkdir -p generated/test_reports
     export TT_METAL_WATCHER=2 TT_METAL_WATCHER_APPEND=1
     export TT_METAL_WATCHER_NOINLINE=1 TT_METAL_WATCHER_DISABLE_ETH=1
-    build/tt-train/tests/ttml_tests --gtest_output=xml:generated/test_reports/ctest_report.xml --gtest_filter="GumbelSample*"
+    filter="*GumbelSample*"
+    filter="$filter:*RMSNormBwSkipTest.*/InputOnly_FitsInL1:*RMSNormBwSkipTest.*/GammaOnly_FitsInL1"
+    filter="$filter:*RMSNormBwSkipTest.*/InputOnly_DoesNotFitInL1_WholeRows"
+    filter="$filter:*RMSNormBwSkipTest.*/GammaOnly_DoesNotFitInL1_WholeRows"
+    filter="$filter:*RMSNormOpSkipDxTest.*/Gated_1x64x3x128_bf16"
+    filter="$filter:*LayerNormBwSkipTest.*/InputOnly_FitsInL1:*LayerNormBwSkipTest.*/NoInput_FitsInL1"
+    filter="$filter:*LayerNormBwSkipTest.*/InputOnly_DoesNotFitInL1:*LayerNormBwSkipTest.*/GammaOnly_DoesNotFitInL1"
+    filter="$filter:*SDPABackwardSkipTest.*/OnlyQ_Arbitrary:*SDPABackwardSkipTest.*/OnlyK_Arbitrary"
+    filter="$filter:*SDPABackwardSkipTest.*/FrozenV:*SDPABackwardSkipTest.*/OnlyV_Balanced"
+    filter="$filter:*SDPABackwardSkipTest.*/Gate_OnlyV:*SDPABackwardSkipTest.*/Gate_QAndGate_Balanced"
+    filter="$filter:*SDPABackwardSkipTest.*/Gate_OnlyGate_SmallV"
+    build/tt-train/tests/ttml_tests --gtest_output=xml:generated/test_reports/ctest_report.xml --gtest_filter="$filter"
   skus:
     bh_p150b_civ2:
       timeout: 5
@@ -76,7 +90,7 @@
 - name: tt-train cpp galaxy unit tests
   cmd: |
     mkdir -p generated/test_reports
-    TT_MESH_GRAPH_DESC_PATH=${TT_METAL_RUNTIME_ROOT}/tt-train/configs/mgd/bh_galaxy_8_4_torus_x.textproto build/tt-train/tests/ttml_tests --gtest_output=xml:generated/test_reports/ctest_report_galaxy.xml --gtest_filter="Galaxy*:RingSDPAChunkTest*:SystemMeshRingSDPATest*-*NIGHTLY*"
+    TT_MESH_GRAPH_DESC_PATH=${TT_METAL_RUNTIME_ROOT}/tt-train/configs/mgd/bh_galaxy_8_4_torus_x.textproto build/tt-train/tests/ttml_tests --gtest_output=xml:generated/test_reports/ctest_report_galaxy.xml --gtest_filter="Galaxy*:SystemMesh*"
   skus:
     bh_galaxy:
       timeout: 10
@@ -100,10 +114,11 @@
   cmd: |
     # Workaround for hang in QB2 https://github.com/tenstorrent/tt-metal/issues/55957
     export TT_METAL_PINNED_MEMORY_CACHE_LIMIT_BYTES=0
-    python -m pytest tt-train/tests/python
+    # Runs only tests marked multi_device
+    python -m pytest tt-train/tests/python -m multi_device
   skus:
     bh_quietbox_2:
-      timeout: 35
+      timeout: 30
   owner_id: U07K00A281X # Kevin Wu
   team: train
   budget_type: unit

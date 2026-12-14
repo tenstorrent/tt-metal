@@ -50,7 +50,9 @@ bool can_use_sharded_optimized_factory(const TypecastParams& args, const Typecas
         return false;
     }
 
-    if (args.input_dtype != DataType::BFLOAT8_B && args.input_dtype != DataType::BFLOAT4_B) {
+    // BFP and MX tiles have no per-datum size (datum_size() throws); their shards are whole tiles.
+    if (args.input_dtype != DataType::BFLOAT8_B && args.input_dtype != DataType::BFLOAT4_B &&
+        !is_mx(args.input_dtype)) {
         const uint32_t l1_alignment =
             tt::tt_metal::experimental::get_device_properties(*input.device()).node_local_mem_alignment();
         if ((shard_spec.shape[1] * tt::datum_size(act_df)) % l1_alignment != 0) {
@@ -125,6 +127,30 @@ void TypecastDeviceOperation::validate_on_program_cache_miss(
           (args.output_dtype == DataType::UINT32 || args.output_dtype == DataType::UINT16)),
         "Typecast to {} is not supported on Quasar (no uint32/uint16 LLK store mode); cast to INT32 instead.",
         args.output_dtype);
+
+    // MX data formats exist in TILE layout only, so both the input and the output must be TILE. The unpacker
+    // expands MX to Float16_b and the packer converts back (the same as bf16 <-> MX in binary_ng), so
+    // MX <-> bf16 / fp32 / MX goes through the plain copy + typecast_tile kernel. MX to or from an integer or
+    // fp8 type is not validated: reject it.
+    if (is_mx(args.input_dtype) || is_mx(args.output_dtype)) {
+        TT_FATAL(
+            input_tensor.layout() == Layout::TILE && args.output_layout.value_or(Layout::TILE) == Layout::TILE,
+            "Typecast with an MX data format requires TILE layout (input dtype {}, output dtype {}, input layout {}, "
+            "output layout {})",
+            args.input_dtype,
+            args.output_dtype,
+            input_tensor.layout(),
+            args.output_layout.value_or(input_tensor.layout()));
+        const auto mx_partner_ok = [](DataType dt) {
+            return is_mx(dt) || dt == DataType::BFLOAT16 || dt == DataType::FLOAT32;
+        };
+        TT_FATAL(
+            mx_partner_ok(args.input_dtype) && mx_partner_ok(args.output_dtype),
+            "Typecast supports an MX data format only to or from bfloat16, float32 or another MX format "
+            "(input dtype {}, output dtype {}); convert integer / fp8 types through bfloat16 first",
+            args.input_dtype,
+            args.output_dtype);
+    }
 
     if (args.output_layout.value_or(input_tensor.layout()) != input_tensor.layout()) {
         if (preallocated_output_tensor.has_value()) {
