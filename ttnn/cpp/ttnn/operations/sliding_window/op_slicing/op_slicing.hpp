@@ -49,6 +49,8 @@ public:
         const IOShape& output_slice_start,
         const IOShape& output_slice_end) = 0;
     virtual std::string name() const = 0;
+    // Called with the slice index before each run_L1_op (0 when the op runs unsliced).
+    virtual void start_slice(uint32_t /*slice_index*/) {}
 };
 
 Op2DSliceConfig determine_slice_config(

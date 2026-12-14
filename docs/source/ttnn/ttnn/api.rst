@@ -595,6 +595,8 @@ Convolution
 
    ttnn.conv1d
    ttnn.conv2d
+   ttnn.conv2d_fused
+   ttnn.conv2d_epilogue_stats_num_pages
    ttnn.conv_transpose2d
    ttnn.experimental.conv3d
    ttnn.prepare_conv_bias
@@ -608,6 +610,7 @@ Convolution
    :template: class.rst
 
    ttnn.Conv2dConfig
+   ttnn.Conv2dFusedOps
    ttnn.Conv2dSliceConfig
 
 Pooling
