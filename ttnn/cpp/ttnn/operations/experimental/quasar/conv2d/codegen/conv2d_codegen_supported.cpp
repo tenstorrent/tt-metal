@@ -40,17 +40,26 @@ i64 route_ceil32(i64 a) { return route_ceil_div(a, kTile) * kTile; }
 
 bool on_host(const Tensor& tensor) { return tensor.storage_type() == ttnn::StorageType::HOST; }
 
-// The output's (H_out, W_out), rounded down; zero or less where the window does not fit the padded image.
+// The output's (H_out, W_out), rounded down; zero where the window does not fit the padded image.
 std::pair<i64, i64> output_hw(const Conv2dCall& c) {
-    const i64 h_out = (static_cast<i64>(c.input_height) + c.padding[0] + c.padding[1] -
-                       static_cast<i64>(c.dilation[0]) * (static_cast<i64>(c.kernel[0]) - 1) - 1) /
-                          c.stride[0] +
-                      1;
-    const i64 w_out = (static_cast<i64>(c.input_width) + c.padding[2] + c.padding[3] -
-                       static_cast<i64>(c.dilation[1]) * (static_cast<i64>(c.kernel[1]) - 1) - 1) /
-                          c.stride[1] +
-                      1;
-    return {h_out, w_out};
+    // span: the last offset a window can start at. Integer division truncates toward zero, so a window wider than the
+    // padded image (a negative span) is told apart before the division.
+    const auto out = [](i64 size, i64 pads, i64 dilation, i64 kernel, i64 stride) -> i64 {
+        const i64 span = size + pads - dilation * (kernel - 1) - 1;
+        return span < 0 ? 0 : span / stride + 1;
+    };
+    return {
+        out(c.input_height, i64{c.padding[0]} + c.padding[1], c.dilation[0], c.kernel[0], c.stride[0]),
+        out(c.input_width, i64{c.padding[2]} + c.padding[3], c.dilation[1], c.kernel[1], c.stride[1])};
+}
+
+// A tensor in row-major layout, or of 32x32 tiles: the only tiles the planner and the kernels read.
+bool tiles_32x32(const Tensor& t) {
+    if (t.layout() != Layout::TILE) {
+        return true;
+    }
+    const auto tile = t.tensor_spec().tile();
+    return tile.get_height() == kTile && tile.get_width() == kTile;
 }
 
 // A 1x1 window at stride 1, no padding, no dilation, not width-sharded: one matrix product.
@@ -326,9 +335,17 @@ std::string scope_refusal(const Conv2dCall& c) {
     if (device == nullptr) {
         return "a host input without a device";
     }
+    // The program runs on the input's device and binds the other operands by their buffers' addresses there.
+    if ((!on_host(c.weight) && c.weight.device() != device) ||
+        (c.bias.has_value() && !on_host(*c.bias) && c.bias->device() != device)) {
+        return "device: a weight or bias on another device";
+    }
     // The input: dtype, layout and placement.
     if (c.input.dtype() != DataType::BFLOAT16) {
         return "dtype: not bfloat16";
+    }
+    if (!tiles_32x32(c.input)) {
+        return "tile: not 32x32";
     }
     if (!on_host(c.input)) {
         const auto& config = c.input.memory_config();
@@ -415,7 +432,7 @@ std::string scope_refusal(const Conv2dCall& c) {
         // the form from the rows). A native layout with the same shape and another row
         // order would be read wrongly.
         const auto [dense_rows, tap_rows] = prepared_rows(c);
-        if (c.weight.layout() != Layout::TILE || c.weight.dtype() != DataType::BFLOAT16 ||
+        if (c.weight.layout() != Layout::TILE || !tiles_32x32(c.weight) || c.weight.dtype() != DataType::BFLOAT16 ||
             !device_tensor_in_dram_interleaved(c.weight) || w_shape.rank() != 4 || w_shape[0] != 1 || w_shape[1] != 1 ||
             (w_shape[2] != dense_rows && w_shape[2] != tap_rows) || w_shape[3] != route_ceil32(c.out_channels) ||
             c.weight.padded_shape() != w_shape) {
@@ -436,7 +453,7 @@ std::string scope_refusal(const Conv2dCall& c) {
             return "bias: not bfloat16";
         }
     } else if (
-        c.bias->layout() != Layout::TILE || c.bias->dtype() != DataType::BFLOAT16 ||
+        c.bias->layout() != Layout::TILE || !tiles_32x32(*c.bias) || c.bias->dtype() != DataType::BFLOAT16 ||
         !device_tensor_in_dram_interleaved(*c.bias) || b_shape.rank() != 4 || b_shape[0] != 1 || b_shape[1] != 1 ||
         b_shape[2] != 1 || b_shape[3] != route_ceil32(c.out_channels)) {
         return "bias: a device bias not prepared by this route";
@@ -493,6 +510,23 @@ PadRegimes pad_regimes_of_call(const Conv2dCall& call, const Plan& plan) {
 }
 
 bool is_demoted(const Conv2dCall& /*call*/) { return false; }
+
+bool weight_in_codegen_layout_only(const Conv2dCall& c) {
+    if (on_host(c.weight) || c.weight.layout() != Layout::TILE || !tiles_32x32(c.weight) ||
+        c.weight.dtype() != DataType::BFLOAT16 || !device_tensor_in_dram_interleaved(c.weight)) {
+        return false;
+    }
+    const auto& shape = c.weight.logical_shape();
+    const auto [dense_rows, tap_rows] = prepared_rows(c);
+    if (shape.rank() != 4 || shape[0] != 1 || shape[1] != 1 || (shape[2] != dense_rows && shape[2] != tap_rows) ||
+        shape[3] != route_ceil32(c.out_channels) || c.weight.padded_shape() != shape) {
+        return false;
+    }
+    // The native op's prepared weight has the logical shape [1, 1, C_in * kH * kW, C_out]; where this route's matches
+    // it, the two are one tap-major matrix (see scope_refusal).
+    const i64 native_rows = static_cast<i64>(c.kernel[0]) * c.kernel[1] * c.in_channels;
+    return shape[2] != native_rows || shape[3] != c.out_channels;
+}
 
 bool supported_arch(const Conv2dCall& call) {
     const auto* device = call_device(call);
