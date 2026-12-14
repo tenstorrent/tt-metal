@@ -97,6 +97,14 @@ def index_keys_hadamard_rotated(config) -> bool:
     return getattr(config, "index_hadamard", True)
 
 
+def widen_probe_slot(slot):
+    """Widen BFP4 values exactly for the BFP8 scorer and sampled readback."""
+    # Three post-indexer hangs hit the BRISC write barrier on (11,0).
+    # Leave row zero, also used by the fused stem's ports, out of the PoC cast.
+    grid = ttnn.CoreRangeSet({ttnn.CoreRange(ttnn.CoreCoord(0, 1), ttnn.CoreCoord(9, 8))})
+    return ttnn.typecast(slot, ttnn.bfloat8_b, sub_core_grids=grid)
+
+
 def rotate_index_keys(config, keys: torch.Tensor) -> torch.Tensor:
     """``keys`` [..., index_head_dim] between the natural basis and the index cache's basis.
 
@@ -1011,6 +1019,8 @@ class TtIndexerBase:
         index_kv_cache,
         actual_end,
         metadata,
+        *,
+        independent_slots=False,
     ):
         # cache_layer_idx arrives mapped (score() applies _cache_slot).
         # Positions: the runtime's persistent metadata tensors (read on device, rewritten between trace replays), else
@@ -1047,8 +1057,9 @@ class TtIndexerBase:
             kv,
             valid,
             layer_idx=cache_layer_idx,
+            round_bfp4=os.getenv("GLM53_COMPARE") == "rounded",
             rope_tensors=rope_tensors if self._index_rope_dim != 0 else None,
-            **self._fused_args,
+            **(self._fused_args | {"num_layers": 1} if independent_slots else self._fused_args),
         )
         if h is not hidden_states:
             ttnn.deallocate(h)
@@ -1110,6 +1121,12 @@ class TtIndexerBase:
         # slot, compacted to the full-layer rank above for GLM-5.3 cross-layer reuse). Written by write_k
         # and selected in-kernel by the fused ring indexer.
         cache_batch_idx = cache_user_id * self._index_cache_layers + cache_layer_idx
+        independent_slots = isinstance(index_kv_cache, list)
+        if independent_slots:
+            assert self._use_fused_stem and metadata is None and cache_user_id == 0
+            index_kv_cache = index_kv_cache[cache_batch_idx]
+            assert index_kv_cache.shape[0] == 1
+            cache_batch_idx = cache_layer_idx = 0
         tpsp = self.tp_factor > 1
         sq_local = seq_len // self.tp_factor
         stem = self._fused_stem if self._use_fused_stem else self._chain_stem
@@ -1125,6 +1142,7 @@ class TtIndexerBase:
             index_kv_cache,
             actual_end,
             metadata,
+            **({"independent_slots": True} if independent_slots else {}),
         )
 
         # Q and gate weights now have the same TP×SP query ownership. Scoring still uses the original
@@ -1156,14 +1174,16 @@ class TtIndexerBase:
         # cluster_axis=None is what selects it; the op resolves the snake across both mesh axes.
         k_local = index_kv_cache
         score_layers = self._index_cache_layers
-        if k_local.dtype == ttnn.bfloat4_b or (
-            os.getenv("GLM53_COMPARE") and k_local.memory_config() == ttnn.DRAM_MEMORY_CONFIG
+        if (
+            independent_slots
+            or k_local.dtype == ttnn.bfloat4_b
+            or (os.getenv("GLM53_COMPARE") and k_local.memory_config() == ttnn.DRAM_MEMORY_CONFIG)
         ):
             # Comparison only. Widen one compacted layer for the BFP8 ring and keep
             # the original score fidelity. Runtime slot selection needs a different path.
             assert metadata is None and self._use_fused_stem
-            slot = k_local[cache_batch_idx : cache_batch_idx + 1, :, :, :]
-            k_local = ttnn.typecast(slot, ttnn.bfloat8_b) if slot.dtype == ttnn.bfloat4_b else slot
+            slot = k_local if independent_slots else k_local[cache_batch_idx : cache_batch_idx + 1, :, :, :]
+            k_local = widen_probe_slot(slot) if slot.dtype == ttnn.bfloat4_b else slot
             cache_batch_idx = cache_layer_idx = 0
             score_layers = 1
         k_full = self.tt_ccl.get_indexer_ring_k_buffer(local_k=k_local, sp_axis=None)

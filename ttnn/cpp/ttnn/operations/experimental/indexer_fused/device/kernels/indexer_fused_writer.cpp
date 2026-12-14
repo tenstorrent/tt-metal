@@ -9,7 +9,7 @@
 //             entry itself
 //   landing   per (part, direction): once every expected fabric arrival has landed, re-arm the counter and push the
 //             landing credit (the reader is busy with the multicast rounds while the first arrivals land)
-//   cache     fin-k rows inside [kv_actual_global, ceil32(valid_global)): 4 bf8 tiles each, at the stripe's local
+//   cache     fin-k rows inside [kv_actual_global, ceil32(valid_global)): 4 tiles each, at the stripe's local
 //             row of slot * num_layers + layer_idx (rows outside the window are consumed, not written)
 //   weights   fin-w rows: Hw bf16 tiles each at TP-rank-local row m - p * Rb
 // Per row block (the cell's rows in passes of Rp), its tables in cb_meta_writer (L1, not the RISC stack). Between
@@ -25,6 +25,48 @@
 #include <api/debug/kernel_profiler.hpp>
 
 using namespace indexer_fused;
+
+// In-place BF16 -> BFP4_B, one exponent per row of each 16x16 face. Produce
+// the 512-byte payload at the front first: every 32-byte read frees 8 bytes
+// of output space. Then shift it backwards to prepend the exponent section.
+// No separate output page or extra lifetime across the NoC write is needed.
+static void round_bfp4_tile(uint32_t addr) {
+    auto* in = reinterpret_cast<volatile tt_l1_ptr uint16_t*>(addr);
+    auto* out = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(addr);
+    uint32_t exponents[16] = {};
+    for (uint32_t group = 0; group < 64; ++group) {
+        uint32_t shared = 0;
+        for (uint32_t i = 0; i < 16; ++i) {
+            const uint32_t e = (in[group * 16 + i] >> 7) & 255;
+            shared = e > shared ? e : shared;
+        }
+        exponents[group / 4] |= shared << (8 * (group % 4));
+        for (uint32_t half = 0; half < 2; ++half) {
+            uint32_t word = 0;
+            for (uint32_t i = 0; i < 8; ++i) {
+                const uint32_t x = in[group * 16 + half * 8 + i];
+                const uint32_t e = (x >> 7) & 255;
+                // BF16 has 7 fraction bits, BFP4 magnitude has 2 plus the leading bit.
+                // A gap >= 4 yields < 0.5 quanta. Flush exponent-zero as in the host codec.
+                const uint32_t shift = 5 + shared - e;
+                if (e != 0 && shift <= 8) {
+                    const uint32_t m = 128 + (x & 127);
+                    const uint32_t odd = (m >> shift) & 1;
+                    const uint32_t rounded = (m + (1u << (shift - 1)) - 1 + odd) >> shift;
+                    const uint32_t sign = rounded == 0 ? 0 : (x >> 12) & 8;
+                    word |= (sign | (rounded > 7 ? 7 : rounded)) << (4 * i);
+                }
+            }
+            out[2 * group + half] = word;
+        }
+    }
+    for (uint32_t i = 128; i > 0; --i) {
+        out[16 + i - 1] = out[i - 1];
+    }
+    for (uint32_t i = 0; i < 16; ++i) {
+        out[i] = exponents[i];
+    }
+}
 
 void kernel_main() {
     namespace ct = a_writer_ct;
@@ -42,6 +84,7 @@ void kernel_main() {
     constexpr uint32_t sp = get_compile_time_arg_val(ct::SP);
     constexpr uint32_t S = get_compile_time_arg_val(ct::S);
     constexpr uint32_t L = get_compile_time_arg_val(ct::L);
+    constexpr bool rounded = get_compile_time_arg_val(ct::ROUND_BFP4) != 0;
     constexpr uint32_t cache_tile_bytes = get_compile_time_arg_val(ct::CACHE_TILE_BYTES);
     constexpr uint32_t weights_tile_bytes = get_compile_time_arg_val(ct::WEIGHTS_TILE_BYTES);
     constexpr uint32_t pos_page_bytes = get_compile_time_arg_val(ct::POS_PAGE_BYTES);
@@ -210,7 +253,11 @@ void kernel_main() {
                     const uint32_t page = ((batch * T_local_tiles) + tile_row) * kTileRowTiles;
                     const uint32_t src = get_read_ptr(cb_k_cache);
                     for (uint32_t j = 0; j < kTileRowTiles; ++j) {
-                        noc_async_write_tile(page + j, cache, src + j * cache_tile_bytes);
+                        const uint32_t tile = src + j * (rounded ? 2048 : cache_tile_bytes);
+                        if constexpr (rounded) {
+                            round_bfp4_tile(tile);
+                        }
+                        noc_async_write_tile(page + j, cache, tile);
                     }
                     if constexpr (row_blocks > 1) {
                         noc_async_writes_flushed();

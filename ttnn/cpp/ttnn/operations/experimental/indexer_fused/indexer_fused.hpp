@@ -66,6 +66,7 @@ std::tuple<Tensor, Tensor> indexer_fused(
     std::optional<int32_t> num_links = std::nullopt,
     const std::optional<ttnn::DeviceComputeKernelConfig>& compute_kernel_config = std::nullopt,
     const std::optional<std::vector<std::optional<Tensor>>>& output_tensors = std::nullopt,
-    std::optional<int32_t> row_blocks = std::nullopt);
+    std::optional<int32_t> row_blocks = std::nullopt,
+    bool round_bfp4 = false);
 
 }  // namespace ttnn::experimental

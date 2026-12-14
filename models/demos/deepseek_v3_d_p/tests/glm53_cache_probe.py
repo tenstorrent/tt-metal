@@ -9,7 +9,7 @@ import torch
 
 def dump_cache(root, kv, index, mesh, config, depth, length, capacity, chunk, trace_dir, layout, load_rows):
     import ttnn
-    from models.demos.deepseek_v3_d_p.tt.mla.indexer import full_indexer_rank, rotate_index_keys
+    from models.demos.deepseek_v3_d_p.tt.mla.indexer import full_indexer_rank, rotate_index_keys, widen_probe_slot
     from models.demos.deepseek_v3_d_p.tt.mla.utils import blockcyclic_positions
     from models.demos.deepseek_v3_d_p.utils.test_utils import gather_cache_natural, interleave_pe, unrotate_cache_layer
 
@@ -25,7 +25,7 @@ def dump_cache(root, kv, index, mesh, config, depth, length, capacity, chunk, tr
                 if index.dtype == ttnn.bfloat4_b:
                     # Check the same per-slot conversion that feeds the ring scorer, including
                     # tiling and slicing, against unsliced host readback in the stored basis.
-                    widened = ttnn.typecast(index[slot : slot + 1, :, :, :], ttnn.bfloat8_b)
+                    widened = widen_probe_slot(index[slot : slot + 1, :, :, :])
                     got, _ = gather_cache_natural(widened, mesh, True, 0)
                     torch.testing.assert_close(got[0], data[slot], atol=0, rtol=0)
                     packed = ttnn.from_torch(raw.contiguous(), dtype=ttnn.bfloat4_b, layout=ttnn.TILE_LAYOUT)
@@ -117,3 +117,81 @@ if __name__ == "__main__":
     parser.add_argument("csv", type=Path)
     args = parser.parse_args()
     compare(args.a, args.b, args.depth, args.chunks, args.csv)
+
+
+def dump_window(root, kv, index, mesh, config, depth, ordinal, chunk, hidden, verify_short=False):
+    """Read one complete chunk. Each of 32 chips contributes 160 contiguous rows in natural order."""
+    import ttnn
+    from models.demos.deepseek_v3_d_p.tt.mla.indexer import full_indexer_rank, rotate_index_keys, widen_probe_slot
+    from models.demos.deepseek_v3_d_p.utils.kv_cache_utils import striped_cache_to_host
+    from models.demos.deepseek_v3_d_p.utils.test_utils import gather_cache_natural
+
+    def scalar(value):
+        return ttnn.from_torch(
+            torch.full((1, 1, 1, 1), value, dtype=torch.int64),
+            device=mesh,
+            dtype=ttnn.uint32,
+            layout=ttnn.ROW_MAJOR_LAYOUT,
+            mesh_mapper=ttnn.ReplicateTensorToMesh(mesh),
+        )
+
+    directory = root / str(ordinal)
+    directory.mkdir()
+    start = (ordinal - 1) * chunk
+    stripes = 32
+    local = chunk // stripes
+    assert tuple(mesh.shape) == (8, 4) and chunk == 5120 and hidden.shape == (chunk, 6144)
+
+    def save(name, data):
+        assert data.dtype == torch.float32 and torch.isfinite(data).all()
+        torch.save(data.as_subclass(torch.Tensor).clone(), directory / f"{name}.pt")
+
+    save("hidden", hidden)
+    packed = ttnn.experimental.deepseek_prefill.read_padded_kv_cache(
+        kv.storage,
+        scalar(0),
+        scalar(start),
+        first_layer=0,
+        num_read_layers=depth,
+        num_layers=depth,
+        chunk_size_global=chunk,
+        cluster_axis=0,
+        tp_axis=1,
+    )
+    # Each chip emits [layer, local, bytes] in one flat stream. Preserve mixed
+    # FP8/scale/BF16 bits until the scaled-FP8 decoder reads each field.
+    data = striped_cache_to_host(packed, mesh, 0)
+    assert data.dtype == torch.uint8
+    data = data.reshape(stripes, depth, local, -1).transpose(0, 1).reshape(depth, chunk, -1)
+    values = kv.unpack_host(data.view(torch.float8_e4m3fn)).float()
+    assert values.shape == (depth, chunk, 576)
+    offset = start // stripes
+
+    def read_slot(tensor):
+        # Only the tiny sample is sliced to L1, never the entire prefix.
+        sliced = ttnn.slice(
+            tensor, [0, 0, offset, 0], [1, 1, offset + local, 128], [1, 1, 1, 1], memory_config=ttnn.L1_MEMORY_CONFIG
+        )
+        result = striped_cache_to_host(sliced, mesh, 0).float()
+        if tensor.dtype == ttnn.bfloat4_b:
+            widened = widen_probe_slot(sliced)
+            torch.testing.assert_close(striped_cache_to_host(widened, mesh, 0).float(), result, rtol=0, atol=0)
+        return result
+
+    keys = torch.cat([read_slot(t) for t in index])
+    assert keys.shape == (full_indexer_rank(config, depth), chunk, 128)
+    if verify_short:
+        # Only the two-chunk smoke may read a whole cache to audit the window alignment.
+        assert index[0].shape[2] == 2 * local
+        for tensor, window in [(kv, values)] + [(t, keys[i : i + 1]) for i, t in enumerate(index)]:
+            all_rows, count = gather_cache_natural(tensor, mesh, True, 0)
+            assert count == stripes
+            expected = all_rows.reshape(len(window), stripes, 2, local, -1)[:, :, ordinal - 1]
+            torch.testing.assert_close(window, expected.reshape_as(window), rtol=0, atol=0)
+    for layer in range(depth):
+        save(f"kv_{layer}", values[layer])
+        slot = full_indexer_rank(config, layer)
+        if full_indexer_rank(config, layer + 1) != slot:
+            save(f"index_{layer}", rotate_index_keys(config, keys[slot]))
+    (directory / "DONE").touch()
+    print(f"Captured {directory} rows [{start}, {start+chunk}), {depth} KV, {len(keys)} index slots", flush=True)
