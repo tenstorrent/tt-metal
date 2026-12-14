@@ -56,11 +56,12 @@ do_clips() {
     # the arm's clip: the name its row in rows.jsonl gives
     clip=$(python3 -I - $D/dev-$C-s42/rows.jsonl $arm <<'EOF'
 import json, sys
+name = ""
 for line in open(sys.argv[1]):
     r = json.loads(line)
     if r.get("arm") == sys.argv[2]:
-        print(r.get("clip") or r.get("token") or "")
-        break
+        name = r.get("clip") or ""  # a later line for an arm replaces the earlier one
+print(name)
 EOF
 )
     f=$D/dev-$C-s42/run/$clip.mp4
