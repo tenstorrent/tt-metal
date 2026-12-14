@@ -4,7 +4,10 @@
 
 from __future__ import annotations
 
+import os
+
 import torch
+from loguru import logger
 
 import ttnn
 from models.common.utility_functions import is_blackhole
@@ -32,6 +35,7 @@ class WanAttention(Module):
         (True, 32, 4): (224, 512),
     }
     default_sdpa_chunk_size = (256, 256)
+    _rtexp_config_logged = False  # CI-ONLY (LLK 2.0 rtexp): RTEXP_CONFIG is logged once per process
 
     def __init__(
         self,
@@ -155,6 +159,25 @@ class WanAttention(Module):
             ),
             self.default_sdpa_chunk_size,
         )
+        # CI-ONLY (LLK 2.0 rtexp, not for merge): WAN_RING_Q_CHUNK=<rows> sets the ring Q chunk of the BH 2x2 mesh
+        # (unset: the map above, 256; 128 is f71aabd8dc's value), so one build runs the baseline and the combined
+        # config side by side. Other meshes ignore it.
+        q_chunk_env = os.environ.get("WAN_RING_Q_CHUNK")
+        parallel_key = (
+            is_blackhole(),
+            self.parallel_config.sequence_parallel.factor,
+            self.parallel_config.tensor_parallel.factor,
+        )
+        if q_chunk_env and parallel_key == (True, 2, 2):
+            ring_sdpa_chunk_size = (int(q_chunk_env), ring_sdpa_chunk_size[1])
+        if not WanAttention._rtexp_config_logged:
+            WanAttention._rtexp_config_logged = True
+            logger.info(
+                f"RTEXP_CONFIG mesh_key={parallel_key} ring_chunks={tuple(ring_sdpa_chunk_size)} "
+                f"WAN_RING_Q_CHUNK={q_chunk_env} fused_agmm={ccl_tuning.fused_agmm_enabled()} "
+                f"fused_mmrs={ccl_tuning.fused_mmrs_enabled()} TT_LLK2={os.environ.get('TT_LLK2')} "
+                f"LLK2_SDPA_DEFINES={os.environ.get('LLK2_SDPA_DEFINES')}"
+            )
 
         self.ring_sdpa_program_config = ttnn.SDPAProgramConfig(
             compute_with_storage_grid_size=self.sdpa_worker_grid,
