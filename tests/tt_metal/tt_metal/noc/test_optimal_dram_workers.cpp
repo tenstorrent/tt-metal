@@ -176,6 +176,22 @@ const std::vector<uint32_t> kWormholeWorkerY = {1, 2, 3, 4, 5, 7, 8, 9, 10, 11};
 const std::vector<CoreCoord> kWormholeDramEndpoints = {
     {0, 11}, {0, 1}, {0, 5}, {0, 7}, {5, 1}, {5, 11}, {5, 2}, {5, 9}, {5, 8}, {5, 3}, {5, 5}, {5, 7}};
 
+// Each bank gets its own worker, on one of the worker columns and rows.
+void expect_distinct_in_grid_workers(
+    const std::vector<CoreCoord>& workers,
+    const std::vector<uint32_t>& worker_x,
+    const std::vector<uint32_t>& worker_y) {
+    ASSERT_EQ(workers.size(), kWormholeDramEndpoints.size());
+    EXPECT_EQ(std::set<CoreCoord>(workers.begin(), workers.end()).size(), workers.size())
+        << "two DRAM banks share an optimal worker core";
+    for (const CoreCoord& worker : workers) {
+        EXPECT_NE(std::find(worker_x.begin(), worker_x.end(), worker.x), worker_x.end())
+            << "worker (" << worker.x << ", " << worker.y << ") is off the worker columns";
+        EXPECT_NE(std::find(worker_y.begin(), worker_y.end(), worker.y), worker_y.end())
+            << "worker (" << worker.x << ", " << worker.y << ") is off the worker rows";
+    }
+}
+
 // COL dispatch reserves column 9. With rows 7 and 8 harvested, banks 8 and 11 both move to the free row 4
 // and both land on column 8. Bank 11 takes the nearest free row of that column instead.
 TEST(TensixOptimalDramWorkers, WormholeColDispatchBanksShiftedOntoOneWorkerGetDistinctWorkers) {
@@ -225,19 +241,51 @@ TEST(TensixOptimalDramWorkers, WormholeHarvestsGiveEachBankItsOwnWorker) {
             }
             SCOPED_TRACE("harvested rows:" + harvested_names + ", dispatch " + dispatch.name);
 
-            const std::vector<CoreCoord> workers = get_optimal_dram_to_physical_worker_assignment(
-                ARCH::WORMHOLE_B0, kWormholeDramEndpoints, kWormholeGridX, kWormholeGridY, worker_x, worker_y);
-            ASSERT_EQ(workers.size(), kWormholeDramEndpoints.size());
-            EXPECT_EQ(std::set<CoreCoord>(workers.begin(), workers.end()).size(), workers.size())
-                << "two DRAM banks share an optimal worker core";
-            for (const CoreCoord& worker : workers) {
-                EXPECT_NE(std::find(worker_x.begin(), worker_x.end(), worker.x), worker_x.end())
-                    << "worker (" << worker.x << ", " << worker.y << ") is off the worker columns";
-                EXPECT_NE(std::find(worker_y.begin(), worker_y.end(), worker.y), worker_y.end())
-                    << "worker (" << worker.x << ", " << worker.y << ") is off the worker rows";
-            }
+            expect_distinct_in_grid_workers(
+                get_optimal_dram_to_physical_worker_assignment(
+                    ARCH::WORMHOLE_B0, kWormholeDramEndpoints, kWormholeGridX, kWormholeGridY, worker_x, worker_y),
+                worker_x,
+                worker_y);
         }
     }
+}
+
+// A reduced worker grid, such as one set by TT_METAL_CORE_GRID_OVERRIDE_TODEPRECATE, can leave a bank no free row
+// in its column. That bank takes the nearest free worker in another column.
+TEST(TensixOptimalDramWorkers, WormholeReducedGridsGiveEachBankItsOwnWorker) {
+    struct Grid {
+        const char* name;
+        std::vector<uint32_t> worker_x;
+        std::vector<uint32_t> worker_y;
+    };
+    const std::vector<Grid> grids = {
+        {"8x2 on rows 1 and 2", kWormholeWorkerX, {1, 2}},
+        {"8x2 on rows 1 and 3", kWormholeWorkerX, {1, 3}},
+        {"8x2 on rows 2 and 3", kWormholeWorkerX, {2, 3}},
+        {"8x4", kWormholeWorkerX, {1, 2, 3, 4}},
+        {"4x3, one worker per bank", {1, 2, 3, 4}, {1, 2, 3}},
+    };
+    for (const Grid& grid : grids) {
+        SCOPED_TRACE(grid.name);
+        expect_distinct_in_grid_workers(
+            get_optimal_dram_to_physical_worker_assignment(
+                ARCH::WORMHOLE_B0,
+                kWormholeDramEndpoints,
+                kWormholeGridX,
+                kWormholeGridY,
+                grid.worker_x,
+                grid.worker_y),
+            grid.worker_x,
+            grid.worker_y);
+    }
+}
+
+// With fewer worker cores than DRAM banks, two banks would have to share a worker.
+TEST(TensixOptimalDramWorkers, WormholeGridSmallerThanBankCountFails) {
+    const std::vector<uint32_t> worker_x = {1, 2};
+    const std::vector<uint32_t> worker_y = {1, 2};
+    EXPECT_ANY_THROW(get_optimal_dram_to_physical_worker_assignment(
+        ARCH::WORMHOLE_B0, kWormholeDramEndpoints, kWormholeGridX, kWormholeGridY, worker_x, worker_y));
 }
 
 INSTANTIATE_TEST_SUITE_P(

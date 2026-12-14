@@ -186,8 +186,10 @@ void reassign_dram_interface_cores_for_blackhole(
     }
 }
 
-// Moves a DRAM interface worker that an earlier bank already holds to the nearest worker row in its
-// column that no earlier bank holds, preferring the row below on a tie. Callers take one core per bank,
+// Moves a DRAM interface worker that an earlier bank already holds to a worker that no earlier bank
+// holds: the nearest free row in its column, preferring the row below on a tie. When earlier banks hold
+// every row of that column, as on a reduced worker grid, it takes the free worker with the smallest
+// Manhattan distance instead, the first in worker-grid order on a tie. Callers take one core per bank,
 // so two banks must not share one. The per-arch reassignments collide in these cases:
 // - Wormhole: banks displaced by harvested rows can all take the same free row, each shifted right by one
 //   column less than the one before. When COL dispatch reserves the column the first shift lands on, that
@@ -196,7 +198,10 @@ void reassign_dram_interface_cores_for_blackhole(
 //   as an endpoint on row 2 of that column. The SYS-4948 relocated endpoints put NOC1 on both rows in the
 //   east column.
 void separate_colliding_dram_interface_cores(
-    std::vector<CoreCoord>& dram_interface_workers, const std::vector<uint32_t>& worker_phy_y) {
+    std::vector<CoreCoord>& dram_interface_workers,
+    const std::vector<uint32_t>& worker_phy_x,
+    const std::vector<uint32_t>& worker_phy_y) {
+    const auto distance = [](uint32_t a, uint32_t b) { return a > b ? a - b : b - a; };
     for (size_t bank = 0; bank < dram_interface_workers.size(); ++bank) {
         const auto held_by_earlier_bank = [&](const CoreCoord& core) {
             const auto earlier_end = dram_interface_workers.begin() + bank;
@@ -207,24 +212,46 @@ void separate_colliding_dram_interface_cores(
             continue;
         }
         std::optional<uint32_t> nearest_free_y;
-        uint32_t nearest_distance = std::numeric_limits<uint32_t>::max();
+        uint32_t nearest_y_distance = std::numeric_limits<uint32_t>::max();
         for (const uint32_t y : worker_phy_y) {
             if (held_by_earlier_bank(CoreCoord(worker.x, y))) {
                 continue;
             }
-            const uint32_t distance = y > worker.y ? y - worker.y : worker.y - y;
-            if (distance < nearest_distance || (distance == nearest_distance && y > *nearest_free_y)) {
+            const uint32_t y_distance = distance(y, worker.y);
+            if (y_distance < nearest_y_distance || (y_distance == nearest_y_distance && y > *nearest_free_y)) {
                 nearest_free_y = y;
-                nearest_distance = distance;
+                nearest_y_distance = y_distance;
+            }
+        }
+        if (nearest_free_y.has_value()) {
+            worker.y = *nearest_free_y;
+            continue;
+        }
+        std::optional<CoreCoord> nearest_free_core;
+        uint32_t nearest_core_distance = std::numeric_limits<uint32_t>::max();
+        for (const uint32_t x : worker_phy_x) {
+            for (const uint32_t y : worker_phy_y) {
+                const CoreCoord candidate(x, y);
+                if (held_by_earlier_bank(candidate)) {
+                    continue;
+                }
+                const uint32_t core_distance = distance(x, worker.x) + distance(y, worker.y);
+                if (core_distance < nearest_core_distance) {
+                    nearest_free_core = candidate;
+                    nearest_core_distance = core_distance;
+                }
             }
         }
         TT_FATAL(
-            nearest_free_y.has_value(),
-            "DRAM bank {} has no free worker in physical column {}: earlier banks hold all {} worker rows",
+            nearest_free_core.has_value(),
+            "DRAM bank {} has no free worker: earlier banks hold all {} cores of the {}x{} worker grid. Each of "
+            "the {} DRAM banks needs its own worker core, so the worker grid needs at least that many cores.",
             bank,
-            worker.x,
-            worker_phy_y.size());
-        worker.y = *nearest_free_y;
+            worker_phy_x.size() * worker_phy_y.size(),
+            worker_phy_x.size(),
+            worker_phy_y.size(),
+            dram_interface_workers.size());
+        worker = *nearest_free_core;
     }
 }
 
@@ -327,7 +354,7 @@ std::vector<CoreCoord> get_optimal_dram_to_physical_worker_assignment(
             max_worker_y_physical,
             min_worker_y_physical,
             full_grid_size_x);
-        separate_colliding_dram_interface_cores(reassigned_workers, worker_phy_y);
+        separate_colliding_dram_interface_cores(reassigned_workers, worker_phy_x, worker_phy_y);
         return reassigned_workers;
     }
     if (arch == ARCH::BLACKHOLE) {
@@ -340,7 +367,7 @@ std::vector<CoreCoord> get_optimal_dram_to_physical_worker_assignment(
             }
         }
         reassign_dram_interface_cores_for_blackhole(non_worker_cols, dram_interface_workers, full_grid_size_x);
-        separate_colliding_dram_interface_cores(dram_interface_workers, worker_phy_y);
+        separate_colliding_dram_interface_cores(dram_interface_workers, worker_phy_x, worker_phy_y);
         return dram_interface_workers;
     }
     TT_THROW("Invalid Arch Name specified");
