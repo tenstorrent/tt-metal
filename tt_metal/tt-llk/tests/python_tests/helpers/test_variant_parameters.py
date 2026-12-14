@@ -1353,6 +1353,18 @@ class REDUCE_ORDER(TemplateParameter):
 
 
 @dataclass
+class WELFORD_RECIP_SIZE(TemplateParameter):
+    """Size of the Welford reciprocal table; 0 selects the no-table form."""
+
+    welford_recip_size: int = 256
+
+    def convert_to_cpp(self) -> str:
+        return (
+            f"constexpr std::uint32_t WELFORD_RECIP_SIZE = {self.welford_recip_size}u;"
+        )
+
+
+@dataclass
 class SDPA_OP(TemplateParameter):
     sdpa_op: SdpaOp = SdpaOp.RecipIter
 

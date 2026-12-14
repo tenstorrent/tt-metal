@@ -339,6 +339,7 @@ DB_SCHEMA = [
     Column("fast_approx", "bool", True, "configuration"),
     Column("input_scale_bits", "int64", True, "configuration"),
     Column("typed_bf16_store", "bool", True, "configuration"),
+    Column("welford_recip_size", "int64", True, "configuration"),
     # timing (complete {mean, std} x base grid — see _TIMING_COLUMNS above)
     *_TIMING_COLUMNS,
     # ── provenance: stamped by the publish layer, never emitted by a test ──
