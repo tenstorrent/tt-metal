@@ -110,6 +110,24 @@ GATHER_ONCE_MATMUL_BLOCKS: dict[tuple[int, int], dict[int, tuple[tuple[int, ...]
     },
 }
 
+# (SP, TP, worker columns) splits on a die with 11 worker columns (11 x 10 Blackhole, as on QuietBox 2's p300c), where
+# the 12-column choices above leave cores idle. Both are byte-identical to the defaults they replace; measured with the
+# device profiler on a QuietBox 2 (2, 2) mesh.
+# Ring SDPA on every row but the CCL row at every length: the 1024 image stack (2048 rows per device) otherwise takes
+# Attention's 4096-length grid, 5 rows fewer, for chunks sized to one round of the full grid (~6 % per block faster).
+FULL_GRID_RING_SDPA_SPLITS = {(2, 2, 11)}
+# The gather-once all-gather over the 2-device TP axis: 6 workers per link and 32 chunks per sync gather 22-24 % faster
+# than CCLManager's large-tensor defaults (3 / 16). [2560, 1536] -> [2560, 3072] 166 -> 129 us, 8704 rows 555 -> 423 us
+GATHER_ONCE_ALL_GATHER_PARAMS: dict[tuple[int, int, int], dict[str, int]] = {
+    (2, 2, 11): {"num_workers_per_link": 6, "chunks_per_sync": 32},
+}
+
+
+def split_key(parallel_config: DiTParallelConfig, device: ttnn.MeshDevice) -> tuple[int, int, int]:
+    """(SP factor, TP factor, worker columns): the key of the per-die-width tables."""
+    grid_x = device.compute_with_storage_grid_size().x
+    return parallel_config.sequence_parallel.factor, parallel_config.tensor_parallel.factor, grid_x
+
 
 class Flux3KleinAttention(Attention):
     """Ring SDPA on the streaming compute path with fp32 dest accumulation (bf16 score block), also on the CCL row's
@@ -126,6 +144,12 @@ class Flux3KleinAttention(Attention):
         return (parallel.sequence_parallel.factor, parallel.tensor_parallel.factor) in HEADS_IN_ROW_SPLITS
 
     ring_sdpa_concat_heads = ring_sdpa_v_in_row = _heads_in_row
+
+    def get_ring_sdpa_core_grid(self, resolved_seq_len: int) -> ttnn.CoreCoord:
+        if split_key(self.parallel_config, self.mesh_device) in FULL_GRID_RING_SDPA_SPLITS:
+            full = self.mesh_device.compute_with_storage_grid_size()
+            return (full.x, full.y - 1)
+        return super().get_ring_sdpa_core_grid(resolved_seq_len)
 
     def get_ring_sdpa_program_config(self, per_device_seq_len: int) -> ttnn.SDPAProgramConfig:
         sp = self.parallel_config.sequence_parallel.factor
@@ -368,6 +392,7 @@ class Flux3KleinTransformerBlock(Module):
             mesh_axis=self._parallel_config.tensor_parallel.mesh_axis,
             use_hyperparams=True,
             use_persistent_buffer=True,
+            **GATHER_ONCE_ALL_GATHER_PARAMS.get(split_key(self._parallel_config, self._mesh_device), {}),
         )
         grid = self._mesh_device.compute_with_storage_grid_size()
 
