@@ -96,7 +96,7 @@ Write RULE.txt under /home/smarton/fasth3/private/flash-sol/nvidia-schedule/ bef
   `/var/log/tt-device-broker/2026-12-14_*_<id>.log` on the box; FIRST note; crf 23 encodes and the reads (RULE.txt
   names every tool); ROWS notes per arm, each also `ttp note --reply e507442db34a726d`; result.json.
 
-## State at 04:43 PST 12-14 (run 7337, handed off waiting on the reads runner)
+## State at 04:40 PST 12-14 (run 7337, handed off waiting on the reads runner)
 
 Done:
 - All five device jobs on yyz2-d30u08, rc 0: atext broker job 158, btext 160, ctext 162, bfl 164, afl 165. Clock at
@@ -109,8 +109,8 @@ Done:
 - Flicker read: A text and B text (reads/<label>/flick.txt). A text: 1.77-2.05x of 6-step dense, 1.12-1.47x of
   4-step dense (still in both). B text: 2.26-3.53x of 6-step dense, 1.96-2.41x of 4-step dense; above Console on
   every seed and both measures.
-- Notes sent: DUE; FIRST (seconds, about 04:23 PST); `FIRST flash nvidia sched flicker:` (04:41 PST);
-  `ROWS flash nvidia sched: A-text` (04:41 PST) and its copy to ltx-rt-mac, note id 6ee966c6fcbe0cb2.
+- Notes sent: DUE; FIRST (seconds, about 04:23 PST); `FIRST flash nvidia sched flicker:` (04:38 PST);
+  `ROWS flash nvidia sched: A-text` (04:38 PST) and its copy to ltx-rt-mac, note id 6ee966c6fcbe0cb2.
   Texts as sent: tt-project/t1882/sent/.
 - Obligation o930: progress sent 04:04 and 04:23 PST; no receipt yet.
 
