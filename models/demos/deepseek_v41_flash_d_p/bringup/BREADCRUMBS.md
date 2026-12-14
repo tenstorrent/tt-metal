@@ -2580,3 +2580,31 @@ in-program (L1 words and a program semaphore); no host table, no runtime arg cha
   (no isolation test in the reduced gate; DS41-560): owner decides waiver vs adding test_served_isolation.py.
 - Per-chunk values (rule 20): none touched (enumerator rename in kernels).
 - Report: results/MG.1_report.md; non-model: results/NONMODEL_inventory.md (legacy sdpa fork kernels).
+
+## MG.2 (perf role, attempt 1, 2026-12-14): merged tree's full check (kernel-library sanity group + full model gate)
+
+- Expected saving a chunk (written before any device run): none. A full check of the merge, not a pick (ab_mode none:
+  core/probe.is_perf_pick is false, no probe record needed or written). Expected device 0 +- 1 ms and host 0 +- 2 ms
+  vs PL.13 / PL.14 on 20bac00bffe (MG.1: 4x2k @ 1M device 95.74 vs MO.1 95.94, wall 106.8 vs PL.13 109.7).
+- Needs the full model load because the gate is the model's full gate (every ladder cell, isolation, determinism);
+  no code changed since MG.1 (ccb52cbdf05), so no piece answers it.
+- Gate run 1 (merged tree as committed): every model unit passed; the sanity group failed with
+  `9 failed, 1482 passed, 6 skipped, 49 deselected`, all in `toy_reduce_partial[reduce_w__*partial*]` (MAX, row
+  reduce, partial width): each returned the 99.0 padding fill.
+- Diagnosis (DS41-561): main #60736 (018da2428e9, BH fast reduce) unpacks only scaler face 0 for MAX REDUCE_ROW
+  (llk_unpack_AB_reduce.h `per_face_scaler = REDUCE_COL`). The branch-only partial scaler masks columns 16-31 in faces
+  1/3, so that mask is lost. Main has no partial row-scaler callers, so main itself is unaffected.
+- Fix (NON-MODEL, results/NONMODEL_inventory.md): BH LLK template flag `per_face_row_scaler` (default false) on the
+  unpack/math reduce init plus the BH llk_api wrappers. kernel_lib `reduce_init_partial_row_scaler` sets it only for
+  partial MAX REDUCE_ROW calls (after reduce_init and after an accumulator reload). Decision: opt-in rather than
+  changing #60736's default, so main's faster path and every model kernel stay as they were (the ds41 sparse_sdpa
+  relies on the reduce MOP; the comment is in llk_math_reduce.h).
+- Gate run 2: PASS, all 12 units. Sanity `1491 passed, 6 skipped, 49 deselected` (Blackhole Galaxy, one chip;
+  Wormhole unverified until CI). The 306 err/top5/determinism values are bit-identical to MG.1. Every ladder b2b
+  cell is 0.2-2.0 ms faster than PL.13, with 0 new programs. Report: results/MG.2_report.md.
+- Per-chunk values (rule 20): none touched (JIT LLK / kernel_lib init, default off on every model path).
+- Gotchas: (1) the sanity group rewrites tracked report.md files under tests/ttnn/unit_tests/operations/examples and
+  ttnn/ttnn/operations/examples; restore them with git checkout after a run (they are outside the task's paths).
+  (2) Any tree change reruns every unit (code key = whole tree), and the gate runs the model units before the sanity
+  group, so a sanity-group fix costs the whole gate again (~2 h 15 min).
+- Re-run: `PYTHONPATH=$PWD python -m models.demos.common.bringup gate MG.2 --spec $BRINGUP_SPEC --check`.

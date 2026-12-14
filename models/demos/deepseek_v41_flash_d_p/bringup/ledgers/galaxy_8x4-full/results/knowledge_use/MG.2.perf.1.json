@@ -1,0 +1,56 @@
+{
+ "used": [
+  {
+   "id": "DS41-553",
+   "how": "PL.13 / PL.14 ran with TT_METAL_SHM_TRACKING_DISABLED=1, MG.2's gate does not export it; per DS41-553 the effect is within run-to-run spread, so I kept the gate as written and labelled the comparison with that caveat instead of restarting the runner",
+   "traced": null,
+   "cited": true
+  },
+  {
+   "id": "DS41-560",
+   "how": "MG.2's gate keeps tests/packed/test_served_isolation.py, so the F339 reach failure MG.1 hit does not apply here; checked before running",
+   "traced": false,
+   "cited": false
+  }
+ ],
+ "contradicted": [],
+ "missing": [
+  "The sanity group's tests rewrite tracked report.md files (tests/ttnn/unit_tests/operations/examples/**/row_reduce_accumulate_fidelity_report.md, ttnn/ttnn/operations/examples/*/report.md); outside the task's paths they must be restored after every run (git checkout) or the orchestrator's diff fails the step",
+  "Any tree change (even a JIT-only kernel header outside the model) changes stamps.code_key, so a fix after a partial gate reruns every unit (~2.5 h); a sanity-group-first order would have found the break before the 30 min of model units",
+  "A main LLK rewrite can silently drop a branch-only per-face operand layout (here #60736: MAX REDUCE_ROW reads scaler face 0 only); now DS41-561"
+ ],
+ "overseer": [
+  {
+   "id": "OV-3",
+   "answer": "done",
+   "evidence": "No padding or inflated work: the fix gives the Blackhole MAX REDUCE_ROW LLK an opt-in per-face scaler read (default off), used only for a partial scaler; full-tile reduces unchanged"
+  }
+ ],
+ "nonmodel": "NON-MODEL CHANGE: tt_metal/tt-llk/tt_llk_blackhole/llk_lib/llk_unpack_AB_reduce.h, tt_metal/tt-llk/tt_llk_blackhole/llk_lib/llk_math_reduce.h, tt_metal/hw/ckernels/blackhole/metal/llk_api/llk_unpack_AB_reduce_api.h, tt_metal/hw/ckernels/blackhole/metal/llk_api/llk_math_reduce_api.h, ttnn/cpp/ttnn/kernel_lib/reduce_helpers_compute.inl: opt-in BH per-face scaler for MAX REDUCE_ROW, set by kernel_lib for partial reduces (fixes the main #60736 merge break); upstream PR: none",
+ "cited_only": [
+  "DS41-561"
+ ],
+ "meta": {
+  "model": "deepseek_v41_flash_d_p",
+  "run": "run1",
+  "task": "MG.2",
+  "role": "perf",
+  "attempt": 1,
+  "agent": "bringup-engineer",
+  "t": "2026-12-14T18:43:23",
+  "head": "dd096b1a8f0",
+  "touched": [
+   "models/demos/deepseek_v41_flash_d_p/bringup/BREADCRUMBS.md",
+   "models/demos/deepseek_v41_flash_d_p/bringup/known_issues.md",
+   "models/demos/deepseek_v41_flash_d_p/bringup/ledgers/galaxy_8x4-full/results/MG.2.json",
+   "models/demos/deepseek_v41_flash_d_p/bringup/ledgers/galaxy_8x4-full/results/MG.2_report.md",
+   "models/demos/deepseek_v41_flash_d_p/bringup/ledgers/galaxy_8x4-full/results/NONMODEL_inventory.md",
+   "models/demos/deepseek_v41_flash_d_p/bringup/ledgers/galaxy_8x4-full/results/knowledge_use/MG.2.perf.1.json",
+   "tt_metal/hw/ckernels/blackhole/metal/llk_api/llk_math_reduce_api.h",
+   "tt_metal/hw/ckernels/blackhole/metal/llk_api/llk_unpack_AB_reduce_api.h",
+   "tt_metal/tt-llk/tt_llk_blackhole/llk_lib/llk_math_reduce.h",
+   "tt_metal/tt-llk/tt_llk_blackhole/llk_lib/llk_unpack_AB_reduce.h",
+   "ttnn/cpp/ttnn/kernel_lib/reduce_helpers_compute.inl"
+  ]
+ }
+}

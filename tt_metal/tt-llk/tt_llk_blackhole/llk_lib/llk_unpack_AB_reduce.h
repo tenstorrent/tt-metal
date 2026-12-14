@@ -72,10 +72,13 @@ inline bool _llk_unpack_AB_reduce_scaler_whole_tile_(const ckernel::TensorShape 
  * @param tensor_shape: Shape of the data operand.
  * @param tensor_shape_scaler: Shape of the scaler operand.
  *
+ * @tparam per_face_row_scaler: MAX REDUCE_ROW only: give every data face its own scaler face (row 0 at SrcB row
+ *         16 * face, as REDUCE_COL does) instead of face 0 for all; for a scaler whose faces differ (a partial mask).
+ *
  * @note For faces shorter than 16 rows, the data bank is cleared once per tile before the data is unpacked.
  * @note With a short scaler on the swapped path, the unpacker's own SrcA bank is zeroed before each scaler unpack.
  */
-template <PoolType pool_type, ReduceDim reduce_dim>
+template <PoolType pool_type, ReduceDim reduce_dim, bool per_face_row_scaler = false>
 inline void _llk_unpack_AB_reduce_mop_config_(const ckernel::TensorShape tensor_shape, const ckernel::TensorShape tensor_shape_scaler)
 {
     LLK_VALIDATE_TENSOR_SHAPE_UNPACK("_llk_unpack_AB_reduce_mop_config_", tensor_shape);
@@ -98,15 +101,17 @@ inline void _llk_unpack_AB_reduce_mop_config_(const ckernel::TensorShape tensor_
     const bool clear_data   = is_tiny;
     const bool clear_scaler = swap_operands && _llk_unpack_AB_reduce_scaler_row_only_(tensor_shape_scaler);
 
-    constexpr bool per_face_scaler       = reduce_dim == ReduceDim::REDUCE_COL;
+    static_assert(
+        !per_face_row_scaler || (pool_type == PoolType::MAX && reduce_dim == ReduceDim::REDUCE_ROW), "per_face_row_scaler is for MAX REDUCE_ROW only");
+    constexpr bool per_face_scaler       = reduce_dim == ReduceDim::REDUCE_COL || per_face_row_scaler;
     const std::uint32_t num_scaler_faces = tensor_shape_scaler.total_num_faces();
     const bool wrap_scaler               = per_face_scaler && num_scaler_faces < num_faces;
     LLK_ASSERT(
         !wrap_scaler || tensor_shape_scaler.num_faces_c_dim == tensor_shape.num_faces_c_dim,
         "A scaler with fewer faces than the data needs a face for every column of data faces");
 
-    const bool whole_scaler = tensor_shape_scaler.total_num_faces() == tensor_shape.total_num_faces() && tensor_shape_scaler.face_r_dim == FACE_R_DIM;
-    const std::uint32_t data_unpacrs   = is_tiny ? num_faces : 1;
+    const bool whole_scaler          = tensor_shape_scaler.total_num_faces() == tensor_shape.total_num_faces() && tensor_shape_scaler.face_r_dim == FACE_R_DIM;
+    const std::uint32_t data_unpacrs = is_tiny ? num_faces : 1;
     const std::uint32_t scaler_unpacrs = (per_face_scaler && !whole_scaler) ? num_faces : (two_scaler_faces ? 2 : 1);
     const std::uint32_t scaler_wraps   = wrap_scaler ? num_faces / num_scaler_faces - 1 : 0;
     const std::uint32_t replay_len     = (clear_data ? 1 : 0) + (clear_scaler ? 1 : 0) + data_unpacrs + scaler_unpacrs + scaler_wraps;
@@ -177,10 +182,12 @@ inline void _llk_unpack_AB_reduce_mop_config_(const ckernel::TensorShape tensor_
  * @note For SUM/AVG REDUCE_ROW, operands are swapped: scaler→SrcA, data→SrcB. Configure unpacker 0 for the scaler
  *       and unpacker 1 for the data before this init, face geometry as well as formats.
  * @note For MAX REDUCE_ROW, original layout is kept: data→SrcA (transposed via haloize), scaler→SrcB.
+ * @note per_face_row_scaler (MAX REDUCE_ROW): see @ref _llk_unpack_AB_reduce_mop_config_; pair it with the same
+ *       flag on @ref _llk_math_reduce_init_.
  * @ref _llk_unpack_AB_reduce_ is the matching execute call.
  * @ref _llk_math_reduce_init_ is the matching init on the math thread (this is the scaler operand unpack pairing).
  */
-template <PoolType pool_type, ReduceDim reduce_dim>
+template <PoolType pool_type, ReduceDim reduce_dim, bool per_face_row_scaler = false>
 inline void _llk_unpack_AB_reduce_init_(const ckernel::TensorShape tensor_shape, const ckernel::TensorShape tensor_shape_scaler)
 {
     // The partial-face clear picks CLR_SRC_NEGINF only for MAX, so MIN would pad SrcA with zero where it needs +inf.
@@ -211,7 +218,7 @@ inline void _llk_unpack_AB_reduce_init_(const ckernel::TensorShape tensor_shape,
     {
         TT_SETADCXX(scaler_adc, MAX_NUM_FACES * FACE_R_DIM * FACE_C_DIM - 1, 0x0);
     }
-    else if (reduce_dim == ReduceDim::REDUCE_COL && whole_scaler)
+    else if ((reduce_dim == ReduceDim::REDUCE_COL || per_face_row_scaler) && whole_scaler)
     {
         TT_SETADCXX(scaler_adc, tensor_shape.total_num_faces() * FACE_R_DIM * FACE_C_DIM - 1, 0x0);
     }
@@ -220,7 +227,7 @@ inline void _llk_unpack_AB_reduce_init_(const ckernel::TensorShape tensor_shape,
         config_unpacker_x_end<scaler_adc>(swap_operands && !_llk_unpack_AB_reduce_scaler_row_only_(tensor_shape_scaler) ? FACE_R_DIM : 1);
     }
 
-    _llk_unpack_AB_reduce_mop_config_<pool_type, reduce_dim>(tensor_shape, tensor_shape_scaler);
+    _llk_unpack_AB_reduce_mop_config_<pool_type, reduce_dim, per_face_row_scaler>(tensor_shape, tensor_shape_scaler);
 }
 
 /**

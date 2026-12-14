@@ -692,6 +692,26 @@ ALWI void reduce_init_short_with_dt(uint32_t old_dfb_id, uint32_t input_dfb_id, 
     // Skip packer reconfiguration - it remains valid from initial reduce_init call
 }
 
+// Blackhole's MAX REDUCE_ROW (LLK fast reduce, main #60736) reads scaler face 0 for every data face. A partial
+// scaler's faces differ (row 0 of each face masks that face's columns), so with a partial last tile the unpacker
+// and math are re-initialized to give every face its own scaler row. Full scaler tiles are face-uniform, so the
+// other tiles of the same call reduce exactly as before. No-op elsewhere (WH reads per face; other pools/dims).
+template <PoolType reduce_type, ReduceDim reduce_dim>
+ALWI void reduce_init_partial_row_scaler(
+    [[maybe_unused]] uint32_t input_dfb_id,
+    [[maybe_unused]] uint32_t scaler_dfb_id,
+    [[maybe_unused]] bool use_partial) {
+#ifdef ARCH_BLACKHOLE
+    if constexpr (reduce_type == PoolType::MAX && reduce_dim == ReduceDim::REDUCE_ROW) {
+        if (use_partial) {
+            UNPACK((llk_unpack_AB_reduce_init<reduce_type, reduce_dim, true>(input_dfb_id, scaler_dfb_id)));
+            MATH((llk_math_reduce_init<reduce_type, reduce_dim, DST_ACCUM_MODE, MATH_FIDELITY, true>(
+                input_dfb_id, scaler_dfb_id)));
+        }
+    }
+#endif
+}
+
 template <typename AccumulateT>
 ALWI constexpr uint32_t get_dst_index(const AccumulateT& accumulate) {
     if constexpr (is_accumulate_v<AccumulateT>) {
@@ -703,10 +723,7 @@ ALWI constexpr uint32_t get_dst_index(const AccumulateT& accumulate) {
 
 template <PoolType reduce_type, ReduceDim reduce_dim, typename AccumulateT, bool is_sfpu = false>
 ALWI void reload_accumulator_if_needed(
-    uint32_t input_dfb_id,
-    uint32_t scaler_dfb_id,
-    const AccumulateT& accumulate,
-    uint32_t dest_chunk_size = 1) {
+    uint32_t input_dfb_id, uint32_t scaler_dfb_id, const AccumulateT& accumulate, uint32_t dest_chunk_size = 1) {
     if constexpr (is_accumulate_v<AccumulateT>) {
         if (!accumulate.is_first()) {  // Reload on all iterations except first
             accumulate.config.wait_front(dest_chunk_size);
@@ -831,8 +848,8 @@ ALWI void reduce(
     // Static Assertions (compile-time validation)
     // =============================================================================
     static_assert(
-        (reduce_type != PoolType::MAX && reduce_type != PoolType::SUM) ||
-            reduce_dim != ReduceDim::REDUCE_SCALAR || !is_int_reduce_format(reduce_format),
+        (reduce_type != PoolType::MAX && reduce_type != PoolType::SUM) || reduce_dim != ReduceDim::REDUCE_SCALAR ||
+            !is_int_reduce_format(reduce_format),
         "Int32/UInt32 MAX/SUM REDUCE_SCALAR is not supported (host decomposes an integer HW reduce into W-then-H)");
     static_assert(
         reduce_type != PoolType::AVG || !is_int_reduce_format(reduce_format),
@@ -1028,6 +1045,8 @@ ALWI void reduce(
         copy_init(input_dfb_id);
     } else {
         reduce_init<reduce_type, reduce_dim>(input_dfb_id, scaler_dfb_id, output_dfb_id);
+        reduce_init_partial_row_scaler<reduce_type, reduce_dim>(
+            input_dfb_id, scaler_dfb_id, partial_scaler.use_partial);
     }
     // Partial scaler: REDUCE_SCALAR can't use it (applies the scaler twice).
     // Other reduce dims may add a partial-fill tile at index >0; wait for both.
@@ -1138,6 +1157,12 @@ ALWI void reduce(
                 if constexpr (!defer_acc) {
                     reload_accumulator_if_needed<reduce_type, reduce_dim, AccumulateT, is_sfpu>(
                         input_dfb_id, scaler_dfb_id, accumulate);
+                    if constexpr (!is_sfpu && is_accumulate_v<AccumulateT>) {
+                        if (!accumulate.is_first()) {  // the reload re-ran the default reduce init
+                            reduce_init_partial_row_scaler<reduce_type, reduce_dim>(
+                                input_dfb_id, scaler_dfb_id, partial_scaler.use_partial);
+                        }
+                    }
                 }
                 if constexpr (is_sfpu) {
                     // Fold needed if the axis has >1 tile, or Accumulate reloaded a result into DST.
@@ -1268,7 +1293,8 @@ ALWI void reduce(
                     // Base dst_index: from accumulation config or 0 for multi-column output
                     uint32_t dst_idx = get_dst_index(accumulate);
                     // Last H-tile picks up the partial scaler when one was prepared by the reader.
-                    [[maybe_unused]] const uint32_t scaler_idx = (ht == Ht - 1) ? partial_scaler.partial_scaler_idx() : 0;
+                    [[maybe_unused]] const uint32_t scaler_idx =
+                        (ht == Ht - 1) ? partial_scaler.partial_scaler_idx() : 0;
                     for (uint32_t i = wt; i < chunk_end; ++i) {
                         if constexpr (is_sfpu) {
                             const bool is_first_tile =

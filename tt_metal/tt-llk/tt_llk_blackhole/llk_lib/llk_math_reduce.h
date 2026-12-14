@@ -272,11 +272,16 @@ inline void _llk_math_reduce_(const std::uint32_t dst_index, const ckernel::Tens
  * @tparam type: Pooling op, values = <SUM/AVG/MAX>
  * @tparam dim: Reduction dimension, values = <REDUCE_ROW/REDUCE_COL/REDUCE_SCALAR>
  * @tparam math_fidelity: Math fidelity for controlling precision, values = <LoFi/HiFi2/HiFi3/HiFi4>
+ * @tparam per_face_row_scaler: MAX REDUCE_ROW only: each face's GMPOOL reads its own scaler row (SrcB row
+ *         16 * face, unpacked so by the matching unpack init flag) instead of row 0 for every face.
  * @param tensor_shape: Tile shape determining dest stride for REDUCE_ROW.
  */
-template <PoolType type, ReduceDim dim, MathFidelity math_fidelity>
+template <PoolType type, ReduceDim dim, MathFidelity math_fidelity, bool per_face_row_scaler = false>
 inline void reduce_configure_addrmod(const ckernel::TensorShape& tensor_shape)
 {
+    static_assert(!per_face_row_scaler || (type == PoolType::MAX && dim == ReduceDim::REDUCE_ROW), "per_face_row_scaler is for MAX REDUCE_ROW only");
+    constexpr std::uint8_t scaler_face_incr = per_face_row_scaler ? 16 : 0;
+
     constexpr bool high_fidelity = is_high_fidelity(math_fidelity) && type != PoolType::MAX;
 
     if constexpr (dim == ReduceDim::REDUCE_ROW && type != PoolType::MAX)
@@ -336,6 +341,7 @@ inline void reduce_configure_addrmod(const ckernel::TensorShape& tensor_shape)
         {
             addr_mod_t {
                 .srca = {.incr = 16},
+                .srcb = {.incr = scaler_face_incr},
                 .dest = {.incr = 16},
             }
                 .set(ADDR_MOD_0);
@@ -351,11 +357,13 @@ inline void reduce_configure_addrmod(const ckernel::TensorShape& tensor_shape)
         {
             addr_mod_t {
                 .srca = {.incr = 16},
+                .srcb = {.incr = scaler_face_incr},
             }
                 .set(ADDR_MOD_0);
 
             addr_mod_t {
                 .srca = {.incr = 16},
+                .srcb = {.incr = scaler_face_incr},
                 .dest = {.incr = 32},
             }
                 .set(ADDR_MOD_1);
@@ -457,11 +465,13 @@ inline void reduce_configure_addrmod(const ckernel::TensorShape& tensor_shape)
  * @tparam dim: Reduction dimension, values = <REDUCE_ROW/REDUCE_COL/REDUCE_SCALAR>
  * @tparam is_fp32_dest_acc_en: Enable FP32 accumulation in the destination register.
  * @tparam math_fidelity: Math fidelity for controlling precision, values = <LoFi/HiFi2/HiFi3/HiFi4>
+ * @tparam per_face_row_scaler: MAX REDUCE_ROW only, see @ref reduce_configure_addrmod; pair it with the same flag on
+ *         @ref _llk_unpack_AB_reduce_init_.
  * @param tensor_shape: Tile shape describing tile dimensions.
  * @note Call @ref _llk_math_reduce_ with matching template args after this function,
  *       and @ref _llk_math_reduce_uninit_ after the last reduce to restore modified state.
  */
-template <PoolType type, ReduceDim dim, bool is_fp32_dest_acc_en, MathFidelity math_fidelity>
+template <PoolType type, ReduceDim dim, bool is_fp32_dest_acc_en, MathFidelity math_fidelity, bool per_face_row_scaler = false>
 inline void _llk_math_reduce_init_(const ckernel::TensorShape& tensor_shape)
 {
     // There is no min-pool instruction - the FPU has GMPOOL (max) and GAPOOL (average/sum).
@@ -470,7 +480,7 @@ inline void _llk_math_reduce_init_(const ckernel::TensorShape& tensor_shape)
         "The FPU reduce has no MIN: the hardware provides GMPOOL (max) and GAPOOL (average) only. "
         "Use the SFPU reduce instead (ckernel_sfpu_reduce.h::calculate_reduce).");
 
-    reduce_configure_addrmod<type, dim, math_fidelity>(tensor_shape);
+    reduce_configure_addrmod<type, dim, math_fidelity, per_face_row_scaler>(tensor_shape);
     reduce_configure_mop<type, dim, math_fidelity>(tensor_shape);
 
     TTI_SETC16(CLR_DVALID_SrcA_Disable_ADDR32, 0);
