@@ -230,7 +230,7 @@ class Flux3KleinPipeline:
         snapshots: dict[str, Path],
         sp_axis: int = 1,
         tp_axis: int = 0,
-        topology: ttnn.Topology = ttnn.Topology.Ring,
+        topology: ttnn.Topology | None = None,
         num_links: int = 2,
         upsample: bool = False,
         free_other_sizes: bool = False,
@@ -278,7 +278,7 @@ class Flux3KleinPipeline:
                 device=mesh_device,
                 ccl_manager=self._ccl,
                 parallel_config=parallel,
-                linear1=self._ccl.axis_topology(tp_axis) == ttnn.Topology.Ring,
+                linear1=self._ccl.get_topology(tp_axis) == ttnn.Topology.Ring,
             )
             cache.load_model(
                 transformer,

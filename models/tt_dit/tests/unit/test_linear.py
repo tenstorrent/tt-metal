@@ -403,10 +403,10 @@ def test_col_parallel_linear_chunks_gathered_k(mesh_device: ttnn.MeshDevice, mon
 
 
 # FLUX 3 Klein's proj_out at 1024 px (512 rows per device, K 3072 + 9216, no bias) on its 4-chip Ring TP axis of the full
-# 4 x 8 mesh takes the fused op; a 2-chip TP axis runs matmul + reduce-scatter + addcmul.
+# 4 x 8 mesh takes the fused op; so does a 2-chip TP axis, whose reduce-scatter runs Ring with one link each way.
 _FUSED_ADDCMUL_CASES = {  # submesh, TP axis, (M, K, N), bias, fused-op calls
     "klein_proj_out_1k": ((4, 8), 0, (512, 12288, 3072), False, 1),
-    "line_tp2": ((4, 2), 1, (512, 2048, 1024), True, 0),
+    "pair_tp2": ((4, 2), 1, (512, 2048, 1024), True, 1),
 }
 
 
