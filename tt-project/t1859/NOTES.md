@@ -76,3 +76,30 @@ Next step: write the scripts, stage, ledger entry, start the chain detached, DUE
   each on cores 0,3 / 4,5 / 6,7. Rounds 1-4: a f n / c r t / p i ctl-on-ref / nr nm no. Round 5: n,a,f,c,r together.
 - Python runs with `-I -B` (nothing written into task 1792's venv).
 - Next: stage `/mnt/raid/smarton/fasth3-t1859/bin` on yyz2-c21u08, ledger entry, start `chain1859.sh` detached, DUE note.
+
+## State at 00:35 PST 12-14 (7th compaction)
+
+(The section above headed "00:30 PST" was written at 00:22 PST.)
+
+- Staged at 00:22 PST on yyz2-c21u08: /mnt/raid/smarton/fasth3-t1859 (bin/, out/, passb/, noise/, noise-b/, detach/).
+  Ledger entry #10274 (expires in 3 days; undo removes that folder by the rule of message 5106).
+- Chain A (small clip 192x320, 22 frames, 420 picture tokens) started 00:23:09 PST, detached, pid 582448.
+  Log /mnt/raid/smarton/fasth3-t1859/detach/chain1859.log, rows /mnt/raid/smarton/fasth3-t1859/rows.txt.
+  check: tt-project/harness/bin/ttp detach --check --host yyz2-c21u08 --mirror tt-project/state/runs/7258 /mnt/raid/smarton/fasth3-t1859/detach/chain1859
+- Round 0 (00:23:09-00:26:56 PST; host load 24.5 / 24.1 / 27.7, 418 GB free):
+  - none (patched forward, nothing cast): bit-equal to the fp32 reference at forward 1 and 2.
+  - ctl (native bf16) against fp32: forward 1 video 2.493 % (PCC 0.99969), audio 1.317 %;
+    forward 2 on its own latent video 7.391 % (PCC 0.99722), audio 1.271 %; forward-2 input 0.2068 % off.
+    Full size on record: 2.9 % -> 21.0 %, input 0.18 % off. Small clip amplifies 3.0x, full size 7.2x.
+  - fp32 forward 93-99 s at 2 threads, bf16 44-49 s. Arm times: ctl 100 s, ref 218 s, none 226 s.
+- Round 1 (a, f, n) started 00:26:56 PST: f 245 s, a 258 s; rows not read yet at 00:32 PST.
+- Chain B (larger clip 384x640, 39 frames, 2,640 picture tokens = 9.4 % of full size) started detached about 00:31 PST;
+  it waits for chain A's end, then rounds b0 (ref, ctl, r), b1 (a, f, n), b2 (c, ctl on ref, r on ref), b3 (nafcr).
+  Scripts jobx1859.sh, chainb1859.sh (commit aa36139d4572). Rows /mnt/raid/smarton/fasth3-t1859/rows-b.txt.
+  check: tt-project/harness/bin/ttp detach --check --host yyz2-c21u08 --mirror tt-project/state/runs/7258 /mnt/raid/smarton/fasth3-t1859/detach/chainb1859
+- Stop rule: `touch /mnt/raid/smarton/fasth3-t1859/STOP` on the box ends both chains after the running round.
+- Notes sent: DUE flash bisect (00:23 PST). Not yet: FIRST, ROWS.
+
+Next: read round 1 rows -> FIRST note; at chain A's end (about 00:55 PST) write
+/home/smarton/fasth3/data/flash-authors-ref/rows/bisect-bf16-groups.md and the ROWS note; hand off `waiting` on chain B
+by 01:16 PST with the small-clip table in result.json's message.
