@@ -57,3 +57,29 @@ five cases (bit-equal as in job 317, rc 0, no hang); the clip is best effort.
 - Next: read job 330's rows; compare with `tt-project/t1909/proj1.loc.jsonl`; tell-first note (reply 93374bac1f7430fe);
   ponytail lane; slop; land branch + `ttp push --detach`; `superseded 1909`; `landed:` note; serving note
   (reply 7879e336769ab439); tp-commit evidence and broker files; result.json.
+
+## State at 13:43 PST
+
+- Job 330 (land1, first send): stopped on time, RC 7 after 280 s. Cold kernels (JIT 0/1028 hits): case randn60800 took
+  187 s, all rows equal (ab, own, saved), as job 317; the driver skipped randn60801 with 257 s left. No clip part.
+- Same tag sent again 13:38 PST: broker job 332 (detached `t1913-job2`, log and rc in `tt-project/state/runs/7509/`;
+  `retry_when`: `/home/smarton/fasth3/tt-metal/tt-project/harness/bin/ttp detach --check /home/smarton/fasth3/tt-metal/tt-project/state/runs/7509/t1913-job2.rc`).
+  The driver goes on from the `case_done` rows; kernels are warm now (`$T/cache/jit`).
+- Tell-first + saved evidence sent to ltx-rt-mac 13:40 PST: reply to 93374bac1f7430fe, filed as 36195fdd5a444b2d
+  (text: `tt-project/t1913/note-ltx-rt-mac.txt`). Evidence tp-committed as 6b9d1051c5b0 (root, fasth3-opt).
+- Ponytail lane (opus, fresh context) on 866e64f2e43c: pass, no findings (`state/runs/7509/ponytail.json`).
+  `ttp slop --diff origin/ltx-rt..866e64f2e43c`: "models: magic +5" (the five block sizes; known answer).
+- Land branch `ttp/t1913-land-the-voice-encoder-s-one-matmul-prog-land` = 866e64f2e43c (one commit on tip 91b739f8f40b).
+- Update o942 (msg 6073) is for task 1916: no change here (acked).
+
+Next, in this order:
+1. Read job 332: `tail tt-project/state/runs/7509/t1913-job2.log`, `tt-project/t1913/broker/land1.rec`; on the box
+   `$Q/out/land1/loc.jsonl` (5 `case_done`, every `equal` true in ab / own / saved rows; `done` file), `clip/rows.jsonl`.
+   Copy loc.jsonl (and clip rows) to `tt-project/t1913/land1.loc.jsonl`; compare with `tt-project/t1909/proj1.loc.jsonl`.
+2. Five cases bit-equal: `git fetch origin ltx-rt`; tip still 91b739f8f40b -> `git switch <land branch>`,
+   `ttp push --detach`, switch back. Tip moved -> rebase the one commit (new sha; say the device job ran on 866e64f2e43c
+   with the same two files), rerun the ponytail lane on the new head.
+3. After the landing: `ttp task FastH3 superseded 1909 <sha>`; `ttp note "landed: <sha> voice encoder projection, one
+   matmul program; device job ..."`; serving note `ttp note --reply 7879e336769ab439` (draft:
+   `tt-project/t1913/note-serving.txt`); short follow-up to ltx-rt-mac with the landed sha and the head's rows.
+4. tp-commit broker files, land1 rows, notes; `tp-commit --check`; result.json (`no_push`: landed by own `ttp push`).
