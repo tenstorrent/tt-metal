@@ -954,7 +954,7 @@ things: a 32-bit DST does not mean fp32 tensors, and an fp32 operand does not re
   packer converts the result to the output's. The FPU reads its operands from SrcA and SrcB. These hold 19-bit
   (TF32) datums in either DST mode. So a 32-bit DST keeps 32 bits of the FPU result, but not of its operands. The
   SFPU kernel takes an fp32 operand into the DST by `UnpackToDest` (§3.6.1) and computes on all 32 bits. That is
-  why every fp32 pair takes the SFPU kernel.
+  why every program with two fp32 operands takes the SFPU kernel.
 
 | a | b | output | DST mode | add, subtract, and multiply in fast and approximate mode | multiply and divide, by default |
 |---|---|---|---|---|---|
@@ -962,16 +962,19 @@ things: a 32-bit DST does not mean fp32 tensors, and an fp32 operand does not re
 | fp32 | fp32 | fp32 | 32-bit | SFPU kernel, at most 2 tiles | SFPU kernel, at most 2 tiles |
 | MX, one format | the same | that MX format or bf16 | 16-bit | FPU kernel, at most 8 tiles | SFPU kernel, at most 4 tiles |
 | bf16 | bf16 | an MX format | 16-bit | FPU kernel, at most 8 tiles | SFPU kernel, at most 4 tiles |
-| bf16 | fp32, or the reverse | bf16 or fp32 | 32-bit | **FPU kernel, at most 4 tiles** | SFPU kernel, at most 2 tiles |
+| bf16 | fp32, or the reverse | bf16 or fp32 | 32-bit | SFPU kernel, at most 2 tiles (the six base ops) | SFPU kernel, at most 2 tiles |
 | bf16 | bf16 | fp32 | 32-bit | **FPU kernel, at most 4 tiles** | SFPU kernel, at most 2 tiles |
 
-The first four rows are the native slice. The gate admits a, b and the output in one format, bf16 or fp32, and two
-MX conversions: a and b in one MX format with that format or bf16 out, and bf16 a and b with an MX out. The
-unpacker and the packer convert MX through Float16_b, so an MX program has the 16-bit DST of bf16. A native
-program has a 16-bit DST for bf16 and MX and a 32-bit DST for fp32, and runs the rule's batch for its DST mode and
-its ring stride. The
-last two rows are the two cases where the FPU kernel meets a 32-bit DST. Both are mixed data formats (F17): the
-operands differ, or the output differs from the operands. An fp32 pair takes the SFPU kernel with any output format, because the routing
+All six rows are the native slice. The gate admits a, b and the output in one format, bf16 or fp32; two MX
+conversions: a and b in one MX format with that format or bf16 out, and bf16 a and b with an MX out; one fp32 and
+one bf16 operand, either way round, for add, subtract, multiply, divide, maximum and minimum into an fp32 or a bf16
+output; and bf16 (or MX) a and b into an fp32 output for the ops of `widening_op`. The unpacker and the packer
+convert MX through Float16_b, so an MX program has the 16-bit DST of bf16.
+A native program has a 16-bit DST for bf16 and MX and a 32-bit DST for fp32 and the fp32/bf16 pair, and runs the
+rule's batch for its DST mode and its ring stride. The fp32/bf16 pair takes the SFPU kernel for the six base ops,
+also in fast and approximate mode (`is_binary_sfpu_op`), so the SFPU kernel keeps the fp32 operand at full precision.
+The last row is the case where the FPU kernel meets a 32-bit DST. It is a mixed data format (F17): the output
+differs from the operands. Two fp32 operands take the SFPU kernel with any output format, because the routing
 (`is_binary_sfpu_op`) reads the input formats only. Native runs the SFPU kernel at 2 tiles in a 32-bit DST; the FPU
 kernel's 4 there is the DST room, not a measured value. Production runs its FPU kernel at 4 tiles in a 32-bit DST
 and its SFPU kernel at 2 tiles in both modes.
@@ -990,9 +993,28 @@ takes UnpackToSrc.
   (`ComputeUnpackModes`): UnpackToDest where the SFPU kernel reads it, UnpackToSrc where the FPU kernel reads it.
   A bf16 DFB gets no entry, so it takes a source register, which holds bf16 exactly. The validator accepts
   UnpackToDest on a 32-bit format only with a 32-bit DST. On Quasar, the JIT folds the modes into one kernel-wide
-  `constexpr bool UnpackToDestEn`, and `copy_tile` passes that flag to the LLK. The flag has no format check: a
-  bf16 operand in a kernel with one UnpackToDest DFB goes to the DST too. No kernel of this op mixes the two
-  today. F17 does: a bf16 operand beside an fp32 operand of the SFPU kernel.
+  `constexpr bool UnpackToDestEn`, and `copy_tile` passes that flag to the LLK. The LLK sends an operand to the DST
+  only when its width matches the DST's (`operand_fits_unpack_to_dest`, tt-metal#63990), so in a 32-bit DST a bf16
+  operand takes a source register and the datacopy, beside an fp32 operand that unpacks to the DST. The fp32/bf16
+  pair mixes the two routes on the SFPU kernel, with no pair code in the kernel or the factory. Two generic fixes
+  let one kernel mix them:
+  1. **Unpacker 1 takes the copied operand's format.** In a 32-bit DST, the SrcA-route datacopy retags SrcB with one
+     row of its operand through unpacker 1 before it clears SrcB (`retag_insn_for_cleared_srcb`). The kernel's
+     start-up configures both unpackers from a, so after an fp32 a, unpacker 1 holds Float32, which no source
+     register takes, and ttsim aborts (`check_unpack_formats: in_fmt=5 out_fmt=0`). `llk_unpack_A_init_route`
+     (Quasar LLK API) now sets unpacker 1 to the copied operand's format on the SrcA route in a 32-bit DST, in a
+     kernel that unpacks to the DST (`UnpackToDestEn`). Every other kernel keeps its code. Apart from a RawUInt32
+     buffer, only a buffer marked for unpack to the DST gives an unpacker the Float32 output format. So the gate
+     covers every case that the fix cures: `copy_init`, `pack_untilize_init` and the 16-bit `transpose_init`. It is
+     the kernel's flag, not the call site's request, because `transpose_init` sends no unpack-to-DST request for a
+     16-bit operand (UNP_DEST cannot transpose), and its MOP still retags SrcB.
+  2. **SrcA goes back after a held operand.** `expand_dfb` switches both unpackers to the held operand. It now puts
+     SrcA back in the physical-LHS format (`QSR_BINARY_SRCA_FORMAT_DFB`), as `preprocess_impl_dfb` does, so the
+     binary op's copies find SrcA in the format they expect. With one data format, the restore changes nothing.
+
+  In a 32-bit DST, Quasar's datacopy is an ELWADD with a cleared SrcB, which turns a bf16 -0.0 into +0.0: x / (bf16
+  -0.0) gives the inf of the wrong sign, and NaN / (bf16 -0.0) gives inf, not NaN. The native tests hold it as a
+  strict expected failure (`QUASAR_PARITY_GAPS.md` §4).
 - **Why it needs its own handshake.** On UnpackToSrc, a hardware data-valid bit orders the unpacker and math, and
   only math writes the DST. One semaphore, from math to the packer, then orders the DST. On UnpackToDest, the
   unpacker writes the DST from its own thread, with no data-valid bit: metal uses semaphores, not the DST
@@ -1709,7 +1731,7 @@ conflate them.
 | 3.1 | F11 | **Row-major** | Quasar needs explicit 16-byte RM shard-width alignment. |
 | 3.2 | F12 | **where / quantization / int32** | Own kernel families; int32 blocked on the DFB-compute bug. |
 | 3.3 | F6 | **MX formats — the binary_ng slice DONE 2026-11-12** | The native gate admits a and b in one MX format with that format or bf16 out, and bf16 a and b with an MX out, for the six ops on both kernels, at every placement and beside an outer-dim broadcast. One predicate, `is_mx()`, covers the eight MX formats. The unpacker and the packer convert MX through Float16_b, so the DST is 16-bit and the rule's batch is the one of bf16 (§3.6). Out of the slice: a scalar, a subtile broadcast, an activation, fp32 at either end, two MX formats, MX beside bf16, and an MX output in another format than the input's. No kernel change. The oracle is in §6.1. Quasar replaces all BFP with MX; the ResNet slice that ships as bf8 is MXINT8 here. Deprioritized 2026-08-22, when TTNN had no MX `DataType`. F17 comes after it since 2026-10-15 (dchen). |
-| 3.4 | F17 | **Mixed data formats** | The operands in different data formats (bf16 with fp32), or the output in a data format other than the operands' (bf16 into fp32, fp32 into bf16). Each gives a 32-bit DST, and every case where the FPU kernel meets a 32-bit DST is one of them (§3.6): add, subtract, and multiply in fast and approximate mode run it at most 4 tiles per batch; multiply and divide by default run the SFPU kernel at most 2. The gate admits them, and the rule takes the batch from the DST mode and the kernel, never from a data format. It needs F5's 32-bit DST and `UnpackToDest`. The §6.1 oracles were measured in a 16-bit DST, so this item measures its own. In production an 8-tile FPU batch with mixed fp32 and bf16 operands gave a wrong tile 4 in each batch, which set its bound of 4; the Metal 2.0 factory still takes 8 (§3.5, not run). Today a mixed pair does not run on Quasar: the Metal 2.0 gate requires one input format, so the op raises an error. A bf16 operand beside an fp32 operand of the SFPU kernel also meets the kernel-wide `UnpackToDestEn` (§3.6.1). Added 2026-10-15 (dchen). |
+| 3.4 | F17 | **Mixed data formats — DONE 2026-12-08** | The operands in different data formats (bf16 with fp32), or the output in a data format other than the operands' (bf16 into fp32, fp32 into bf16). Each gives a 32-bit DST (§3.6). The gate takes the batch from the DST mode and the kernel, never from a data format. It needs F5's 32-bit DST and `UnpackToDest`. The §6.1 oracles were measured in a 16-bit DST, so this item measures its own. An output in another format: fp32 into bf16 for every fp32 program, and bf16 into fp32 for the ops of `widening_op`, where add, subtract, and multiply in fast and approximate mode run the FPU kernel at most 4 tiles per batch (the DST room, not a measured value; in production an 8-tile FPU batch with mixed fp32 and bf16 operands gave a wrong tile 4 in each batch, which set its bound of 4, and the Metal 2.0 factory still takes 8, §3.5, not run). Operands in different formats (since 2026-12-08): an fp32 and a bf16 operand, either way round, for add, subtract, multiply, divide, maximum and minimum, also in fast and approximate mode, on the SFPU kernel at most 2 tiles per batch, into an fp32 or a bf16 output. Each operand takes the route its width allows, and two generic fixes let one kernel mix the routes (§3.6.1); the kernel and the factory hold no pair code. Only the fp32 operand may take a subtile broadcast, which the reader fills; no activation is admitted. The result is the fp32 op on the device operands, rounded to nearest even into a bf16 output: exact, except divide, within 2 fp32 ULP into an fp32 output and 1 bf16 ULP into a bf16 output. Added 2026-10-15 (dchen). |
 | 3.5 | F18 | **ND shards** | An operand or the output in the `ND_SHARDED` layout. TTNN uses that layout only when no 2D strategy can express the shards: more shards than banks (round-robin, several per bank), a block across several dims, or 2D blocks on a core set that is not a rectangle. Production moves ND shards over the NoC and never borrows them (since #60507). The native gate rejects them (`is_2d_shard_layout`), and so does the Metal 2.0 gate, so today the op raises an error on Quasar. Scope: the gate admits L1 and DRAM ND operands as moved operands, the borrow decision never borrows an ND operand, and the worker grid maps an ND grid to its sub-device as production does. TensorAccessor already reads the ND distribution spec. Borrowing waits for a model that needs it: when a, b and the output share one ND spec, the local pages of each cluster line up, as in untilize's identical-spec factory. No Quasar model sends an ND tensor to a binary op today. Added 2026-10-19 (dchen). |
 
 **F6 at M3.3** is a decision, not a derivation — by explicit call 2026-08-22, reaffirmed. Its cost
