@@ -57,8 +57,8 @@ Open `http://<host>:8000` (`ssh -L 8000:localhost:8000 <host>` from a laptop). T
 downloads the four checkpoints and converts their weights into `~/.cache/math_arena`; later starts
 load from there. The page enables the Ask button once all models are loaded and warmed up.
 
-Options: `--port`, `--weight-cache`, `--calc-max-tokens` (default 1024, over all turns, as in the
-card's eval), `--calc-max-turns` (16), `--chat-max-tokens` (6144, for Qwen3 thinking).
+Options: `--port`, `--weight-cache`, `--calc-max-tokens` (default 4096, over all turns; the
+card's eval used 1024), `--calc-max-turns` (16), `--chat-max-tokens` (4096). Every model gets the same token budget.
 
 ## How it works
 

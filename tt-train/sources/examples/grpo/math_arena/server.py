@@ -243,9 +243,9 @@ def main():
     ap.add_argument(
         "--weight-cache", default=str(Path.home() / ".cache/math_arena"), help="converted weights, one dir per model"
     )
-    ap.add_argument("--calc-max-tokens", type=int, default=1024, help="generated tokens over all turns (card eval)")
+    ap.add_argument("--calc-max-tokens", type=int, default=4096, help="generated tokens over all turns")
     ap.add_argument("--calc-max-turns", type=int, default=16)
-    ap.add_argument("--chat-max-tokens", type=int, default=6144)
+    ap.add_argument("--chat-max-tokens", type=int, default=4096)
     args = ap.parse_args()
 
     import uvicorn
