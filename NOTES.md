@@ -28,6 +28,8 @@ note to sulphur.
      Exit 75: no spill host yet, nothing sent: start the refreshes again (commands above, from the project root,
      new names) and hand off `waiting` on the probe again.
   2. Hand off `waiting` with the push's printed `retry_when`, `wake_tier` standard, `next_step` "report the push".
+     Every hand-off of this task sets `no_push`: the task branch holds notes, drivers and task 1842's inherited
+     commits (on ltx-rt already); the code lands only from the land branch through `ttp push`.
   3. After the landing: `ttp note "landed: <sha> ..."`; if the landed sha is not cfce12888e58 (ltx-rt moved), a
      device check of the landed head through the yyz2-d30u08 broker (`tt-project/t1862/send1862.sh`, picker read
      and reason line first); then the serve line (`/home/smarton/fasth3/private/serve/LTX-RT-SERVE.txt`, backup
