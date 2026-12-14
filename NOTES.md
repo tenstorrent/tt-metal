@@ -531,3 +531,32 @@ broker job 251, started 08:51:13 PST. Hanging jobs so far: g4, g5, v1, g6 = 4 of
   sequence on a line (new `T1891_MESH` option: line_params, l1_small 32768, 640 MiB) at 4352 B with the split on
   (the fifth hanging job if the reading is wrong) and one at 8192 B; then the preset back on (base pipeline
   file: tell-first note to ltx-rt-mac by `ttp note --reply e507442db34a726d` before the push).
+
+## State at 09:33 PST 12-14 (run 7437): job s2 (per-forward and per-block hashes, both set-ups) being built
+
+Order (coordinator, 09:22 PST): one broker job of at most 600 s on yyz2-d30u08, tree c1386094baad, split off, the same
+request: hash each forward's output under both set-ups (lazy = `T1891_LOAD=dit`, arm offd; first = `T1891_LOAD=dit,traces`,
+arm off), for the first differing forward hash each transformer block, give PSNR and PCC of the pictures, correlation of
+the sound, relative RMS of the first differing forward's output; say whether the denoise runs traced and what the audio
+trace capture changes that the forwards read. Rows go to sulphur (`ttp note --reply a2e78dbb34ced74c`), ltx-rt-mac
+(`ttp note --reply e507442db34a726d`) and a note line starting `ROWS clip set-up dependence 2:`.
+
+Design:
+- driver `tt-project/t1891/drive1891.py`: `T1891_FWD=1` installs hooks right after `pipeline._prepare_transformer()` on
+  `transformer.prologue`, each block's `forward` and its `norm1/attn/norm2/ff` forwards, and `transformer.epilogue`; each
+  point writes a row (forward index, point, per-device sha256 of raw bytes, program cache count, first device's buffer
+  address) to `<out>/fwd-<setup>.jsonl`, samples and outputs to `<out>/fwd-<setup>-f<N>.npz`, clip frames and sound to
+  `<out>/clip-<setup>-*.npy`. `T1891_FWD_BUDGET` caps the read-back seconds per process.
+- compare `tt-project/t1891/cmp1891.py <out dir>` (numpy only, on the box at nice 19): first differing point, program
+  count deltas, relative RMS and PCC, PSNR and PCC of the pictures, sound correlation; prints `CMP {json}` lines.
+- send: `chainh.sh s2 <tree-c1386094baad> c1386094baad offd,off 0 "<title>" T1891_LOAD=dit,traces T1891_TIMEOUT=60
+  T1891_CLIPS=1 T1891_VOICES=male0 T1891_FIRST_CLIP_S=130 T1891_KEYS=T1891_STAGES=1,T1891_FWD=1,T1891_FWD_BUDGET=60`
+  under `ttp detach --step none t1891-s2 --idle-ok "waits on the yyz2-d30u08 broker"`.
+- free checks: s2's clip shas against s1's (lazy cb3e5994dbb0, first b35bb38b3559): the hooks are neutral or not.
+- first idea to test: a program cache key shared by a transformer op and an audio decode op (whoever compiles first
+  wins): a block that adds fewer programs in set-up first than in lazy.
+
+Exact next step: write the hooks and the compare script, `python -m py_compile`, copy both to
+`yyz2-d30u08:/mnt/raid/smarton/fasth3-d30u08/t1891/bin/`, send s2, hand off `waiting` with
+`tt-project/harness/templates/broker-box/send.sh probe yyz2-d30u08 1891 s2`. After it ends: compare on the box, the
+three notes, box hours row, delete the big arrays on the box, `done` hand-off with `cells` (7 cells) and the 1a follow-up.
