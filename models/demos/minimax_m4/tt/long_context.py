@@ -1,0 +1,123 @@
+# SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
+# SPDX-License-Identifier: Apache-2.0
+"""MiniMax-M4 1M-context sizing for prefill (reports/1m/prefill_plan.md): the user-facing context limit, the cache
+length that holds it, the prefix-resume rule and the per-chip DRAM fit that sets the prefill slot count.
+
+Limit (t4 2026-12-14, both sides): prompt + output <= M4_MAX_CONTEXT = 1,048,576 tokens (decode's layout maximum,
+PERF_GAPS D12). Prefill caches are whole chunks, so the cache is the limit rounded UP to the chunk (1,049,600 at
+C 5120); the rows past the limit are never written because every chunk end is checked against the limit.
+
+Resume: chunks must start on a chunk boundary (block-cyclic SP layout), so a prefix hit of `cached` tokens resumes
+at floor(cached / C) * C and recomputes at most C - 1 tokens, rewriting the same KV rows.
+
+    python -m models.demos.minimax_m4.tt.long_context --chunk 5120      # PREFILL_MAX_SEQ_LEN + fit table
+"""
+
+from __future__ import annotations
+
+import argparse
+import os
+from dataclasses import dataclass
+
+MAX_CONTEXT = 1 << 20  # 1,048,576: prompt + output, prefill and decode (t4 2026-12-14)
+GB = 1e9
+
+
+def max_context() -> int:
+    """M4_MAX_CONTEXT (default 1,048,576). Never above the model's 1M position range."""
+    v = int(os.getenv("M4_MAX_CONTEXT", str(MAX_CONTEXT)))
+    if not 0 < v <= MAX_CONTEXT:
+        raise ValueError(f"M4_MAX_CONTEXT={v} outside (0, {MAX_CONTEXT}]")
+    return v
+
+
+def cache_len(chunk_size: int, context: int | None = None) -> int:
+    """Smallest whole-chunk cache that holds `context` tokens: the PREFILL_MAX_SEQ_LEN to launch with."""
+    context = max_context() if context is None else context
+    return -(-context // chunk_size) * chunk_size
+
+
+def check_chunk_end(actual_end: int, context: int | None = None) -> None:
+    """Refuse a chunk that would put the request past the context limit (nothing larger than the limit is served)."""
+    context = max_context() if context is None else context
+    if actual_end > context:
+        raise ValueError(f"chunk ends at {actual_end}: past the {context}-token context limit (prompt + output)")
+
+
+def resume_start(cached_tokens: int, chunk_size: int) -> int:
+    """Where to resume a request whose first `cached_tokens` are already in the slot: the chunk boundary at or
+    below it (recompute the partial chunk; the rows rewritten are identical)."""
+    if cached_tokens < 0:
+        raise ValueError(f"cached_tokens {cached_tokens} < 0")
+    return cached_tokens // chunk_size * chunk_size
+
+
+# ---------------------------------------------------------------------------------------------- DRAM fit (estimate)
+LATENT_B = 256  # fp8_e4m3 [V192 | rope64] row
+KEY_B = 128 * 1.0625 / 4  # bfp8 pooled index key, 4:1 pooling
+KV_B_PER_TOKEN_LAYER = LATENT_B + KEY_B  # 290 B
+
+
+@dataclass(frozen=True)
+class ChipBudget:
+    """Per-chip DRAM of the heaviest prefill rank (6 MoE layers, [8,1] SP8). GB = 1e9 B. Estimates from
+    reports/1m/prefill_plan.md section 2, the pessimistic end of each range; P1 on silicon replaces them."""
+
+    dram: float = 31.9
+    weights: float = 23.0  # 6 x (routed bf4 EP8 + replicated attention/indexer/shared): 21-23
+    activations: float = 2.0  # C 5120 (640 tokens/chip): residual planes, Q, MoE dispatch
+    headroom: float = 2.0  # fragmentation + allocator slack kept free
+
+
+def kv_bytes_per_slot(layers: int, seq_len: int, sp: int = 8) -> float:
+    """One slot's latent + pooled-key cache on one chip: layers x seq_len/sp rows."""
+    return layers * seq_len / sp * KV_B_PER_TOKEN_LAYER
+
+
+def transient_bytes(seq_len: int, chunk_size: int = 5120, sp: int = 8, block: int = 16, pool: int = 4) -> float:
+    """Per-chip transients of one chunk at a full-length prefix: gathered latent + keys (persistent), reordered keys
+    (bf16), head-max scores [cl, G] and block scores [cl, nb] (bf16)."""
+    cl, g, nb = chunk_size // sp, seq_len // pool, seq_len // block
+    return seq_len * LATENT_B + g * 128 * 1.0625 + g * 128 * 2 + cl * g * 2 + cl * nb * 2
+
+
+def max_slots(
+    seq_len: int, layers: int = 6, chunk_size: int = 5120, sp: int = 8, budget: ChipBudget = ChipBudget()
+) -> int:
+    """Prefill slots of `seq_len` that fit the heaviest rank with the budget's headroom left free."""
+    free = (budget.dram - budget.weights - budget.activations - budget.headroom) * GB
+    free -= transient_bytes(seq_len, chunk_size, sp)
+    return max(0, int(free // kv_bytes_per_slot(layers, seq_len, sp)))
+
+
+def fit_table(chunk_size: int = 5120, layers: int = 6, budget: ChipBudget = ChipBudget()) -> list[tuple]:
+    seq = cache_len(chunk_size)
+    rows = []
+    for n in (16, 17, 24, 47):
+        kv = n * kv_bytes_per_slot(layers, seq) / GB
+        total = budget.weights + budget.activations + transient_bytes(seq, chunk_size) / GB + kv
+        rows.append((n, kv, total, total + budget.headroom <= budget.dram))
+    return rows
+
+
+def main(argv=None) -> None:
+    ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
+    ap.add_argument("--chunk", type=int, default=5120)
+    ap.add_argument("--layers", type=int, default=6, help="layers on the heaviest rank")
+    a = ap.parse_args(argv)
+    seq = cache_len(a.chunk)
+    print(f"PREFILL_MAX_SEQ_LEN={seq}  (context limit {max_context()}, {seq // a.chunk} chunks of {a.chunk})")
+    print(
+        f"KV per 1M slot per chip: {kv_bytes_per_slot(a.layers, seq) / GB:.3f} GB; transients {transient_bytes(seq, a.chunk) / GB:.2f} GB"
+    )
+    print(
+        f"max prefill slots at full depth (heaviest rank, headroom {ChipBudget().headroom} GB): {max_slots(seq, a.layers, a.chunk)}"
+    )
+    for n, kv, total, ok in fit_table(a.chunk, a.layers):
+        print(
+            f"  {n:3d} slots: KV {kv:5.2f} GB/chip, total {total:5.2f} of {ChipBudget().dram} GB  {'fits' if ok else 'DOES NOT FIT'}"
+        )
+
+
+if __name__ == "__main__":
+    main()

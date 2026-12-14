@@ -25,6 +25,7 @@ from loguru import logger
 import ttnn
 
 from .chunked import M4Caches, M4ChunkedLayer, allocate_m4_caches
+from .long_context import check_chunk_end, max_context
 from .profiling import COARSE, zone
 
 
@@ -137,7 +138,9 @@ class TtM4PrefillRuntime:
         start are contiguous slices). Other ranks: a zero activation placeholder [1,planes,cl,H] per chip."""
         cfg, sp = self.config, self.config.sp_factor
         cl = cfg.chunk_size // sp
-        assert actual_start % cfg.chunk_size == 0, "BRINGUP: chunk-aligned starts only"
+        assert (
+            actual_start % cfg.chunk_size == 0
+        ), "BRINGUP: chunk-aligned starts only (resume: long_context.resume_start)"
         if not cfg.is_first_rank:
             return self._shard(
                 torch.zeros(sp, self.in_planes, cl, self.cfg.hidden, dtype=torch.bfloat16),
@@ -184,6 +187,8 @@ class TtM4PrefillRuntime:
         each layer's completion is a device-side D2H record (metadata_msg, enqueued after the layer's cache writes on
         the same queue); otherwise the host sink, if set, gets layers_completed after a device sync."""
         assert d2h_service is None or metadata_msg is not None, "the D2H ack record needs metadata_msg"
+        # Admission (frontend context_window) enforces prompt + output <= M4_MAX_CONTEXT; this is the backstop.
+        check_chunk_end(actual_end)
         if self.config.use_trace and self._traces:
             return self._replay(input_tensor, slot_id, actual_start, actual_end, d2h_service, metadata_msg)
         cfg = self.config
@@ -245,7 +250,8 @@ class TtM4PrefillRuntime:
         buckets = prefix_buckets(cfg.max_seq_len // cfg.chunk_size)
         starts = [(b - 1) * cfg.chunk_size for b in buckets]
         for s in starts:
-            self.prefill_chunk(self.make_chunk_input([0] * cfg.chunk_size, s), kv_cache, 0, s, s + cfg.chunk_size)
+            end = min(s + cfg.chunk_size, max_context())  # the last 1M bucket's chunk is partial (cache 1,049,600)
+            self.prefill_chunk(self.make_chunk_input([0] * cfg.chunk_size, s), kv_cache, 0, s, end)
         ttnn.synchronize_device(self.mesh_device)
         logger.info(
             f"[minimax_m4] compile(): {len(starts)} warm-up chunks (prefix buckets {buckets} slabs) in "
