@@ -65,9 +65,7 @@ def test_consecutive_sharded_loads_of_same_layout(tmp_path, mesh_device):
     for i in range(2):
         tensor = (torch.arange(shape[-1] * shape[-2], dtype=torch.float32) * (i + 1)).reshape(shape)
         file_name = tmp_path / f"sharded_{i}.tensorbin"
-        sharded = ttnn.from_torch(
-            tensor, dtype=ttnn.float32, mesh_mapper=ttnn.ShardTensorToMesh(mesh_device, dim=-1)
-        )
+        sharded = ttnn.from_torch(tensor, dtype=ttnn.float32, mesh_mapper=ttnn.ShardTensorToMesh(mesh_device, dim=-1))
         ttnn.dump_tensor(str(file_name), sharded)
         files.append((str(file_name), tensor))
     files.append(files[0])
