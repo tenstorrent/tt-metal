@@ -67,3 +67,12 @@ Plan (decided):
   input (file onref-forward01.pt).
 
 Next step: write the scripts, stage, ledger entry, start the chain detached, DUE note.
+
+## State at 00:30 PST 12-14 (6th compaction)
+
+- Written, syntax checked: `bisect1859.py` (group casts and the per-segment block forward), `ref1859.py` (ref1517.py plus
+  `--bf16-group`, `--stop-after`, `--ref-dir`), `job1859.sh` (one arm), `chain1859.sh` (rounds), `cmp1859.py` (rows).
+- Round 0: `ref` (fp32), `none` (patched, nothing cast: must equal `ref` bit for bit) and `ctl` (native bf16) at 2 threads
+  each on cores 0,3 / 4,5 / 6,7. Rounds 1-4: a f n / c r t / p i ctl-on-ref / nr nm no. Round 5: n,a,f,c,r together.
+- Python runs with `-I -B` (nothing written into task 1792's venv).
+- Next: stage `/mnt/raid/smarton/fasth3-t1859/bin` on yyz2-c21u08, ledger entry, start `chain1859.sh` detached, DUE note.
