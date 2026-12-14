@@ -40,3 +40,18 @@ Run 7265, 00:10 PST 12-14 (coordinator update 23:58 PST 12-13, owner's agent msg
   again), copy kept in /home/smarton/fasth3/data/fold-check/read; ROWS note; `ttp note --to sulphur`; update 22:18 PST: check no
   FastH3 process of ours is left on d35u02 (task 1792's render may still run: then task 1792 sends Quad's reply); remove our folder
   by the removal rule and close ledger #10175; result.json with cells fp32-arm and device-fold-arm; tp-commit --check.
+
+Run 7271, 00:16 PST 12-14 (coordinator update 00:10 PST, the serving project's note cbc329da9deafb01): the pause goes on until
+the serving project's done note. This REPLACES the 00:50 PST line of run 7265.
+- Do NOT send SIGCONT to pid 1423027, also not after 00:50 PST. The coordinator resumes it and writes the time as an update.
+  Do NOT relaunch. No new CPU render on d35u02.
+- Read at 00:14 PST (one ssh, read only): pid 1423027 still in state T, state file `running`, 1-minute load 4.30, 156 GB available
+  (the job's memory watcher ends the render under 40 GB: far away). Nothing lost: 4 forwards done, final-latents.pt kept, the
+  decode has about 5 to 10 min left once it runs again.
+- wait1825.sh changed: it passes only when the job fold1825 has ended (the 00:50 PST clause is gone).
+- At the wake that brings the coordinator's resume time: `DUE fold check: yyz2-d35u02 | resumed <HH:MM PST> | rows about <resume +
+  25 min>`; if the job has already ended, go straight to the read.
+- At the wake after the job's end, unchanged: `bash tt-project/t1825/readfold1825.sh` (exit 75: run again), copy kept in
+  /home/smarton/fasth3/data/fold-check/read; ROWS note; `ttp note --to sulphur`; update 22:18 PST: check no FastH3 process of ours
+  is left on d35u02 (task 1792's render may still run: then task 1792 sends Quad's reply); remove our folder by the removal rule
+  and close ledger #10175; result.json with cells fp32-arm and device-fold-arm; tp-commit --check.
