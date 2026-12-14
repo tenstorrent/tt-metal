@@ -5,8 +5,8 @@
 // Buffer layout: TILE_CNT result tiles. buffer_A holds three operand tiles per
 // result tile (cond, true_val, false_val), back to back. Each result tile is one
 // Dest section: its operands are staged into Dest[DST_INDEX + 0/1/2], SFPU where
-// writes the result to Dest[DST_INDEX], and PACK writes that tile to
-// buffer_Res[tile].
+// writes the result to Dest[DST_INDEX + SFPU_WHERE_OUT_TILE] (compile-time, 0 = in
+// place over the condition tile), and PACK writes that tile to buffer_Res[tile].
 //
 // Two execution paths, selected by `unpack_to_dest`:
 //   * unpack_to_dest=true  — UNPACK writes Dest; SFPU reads/writes Dest; PACK reads Dest.
@@ -35,9 +35,6 @@ constexpr std::uint32_t OPERAND_TILES_PER_RESULT = 3;
 #include "llk_unpack_unary_operand.h"
 #include "llk_unpack_unary_operand_to_dest.h"
 #include "params.h"
-
-// Out of line and after run_kernel, so adding the zone leaves run_kernel's code unchanged.
-__attribute__((noipa, section(".text.uninit_zone"))) void uninit_zone();
 
 void run_kernel(RUNTIME_PARAMETERS params)
 {
@@ -140,13 +137,6 @@ void run_kernel(RUNTIME_PARAMETERS params)
         }
         PROFILER_SYNC();
     }
-    uninit_zone();
-}
-
-void uninit_zone()
-{
-    ZONE_SCOPED("UNINIT")
-    // No uninit: the production op has none on Quasar.
 }
 
 #endif
@@ -165,9 +155,6 @@ void uninit_zone()
 using namespace ckernel;
 using namespace ckernel::math;
 using namespace ckernel::sfpu;
-
-// Out of line and after run_kernel, so adding the zone leaves run_kernel's code unchanged.
-__attribute__((noipa, section(".text.uninit_zone"))) void uninit_zone();
 
 void run_kernel(RUNTIME_PARAMETERS params)
 {
@@ -251,9 +238,10 @@ void run_kernel(RUNTIME_PARAMETERS params)
                     }
 
                     // Runs calculate_where over the faces selected by VECTOR_MODE: cond=base+0,
-                    // true_val=base+1, false_val=base+2, result written to base+0. Faces
-                    // outside the selected set keep whatever the producer wrote into Dest before
-                    // SFPU ran (the cond tile, here), so Python asserts only processed faces.
+                    // true_val=base+1, false_val=base+2, result written to base+SFPU_WHERE_OUT_TILE. Faces
+                    // outside the selected set keep what Dest held before SFPU ran (the cond tile when
+                    // SFPU_WHERE_OUT_TILE == 0, otherwise cleared Dest). Python checks the processed faces against golden and, with a
+                    // separate out tile, that the other faces read 0.
                     // The sfpmem load/store mode is a compile-time property of the kernel: Int32 uses INT32, others DEFAULT.
                     if (src_format == DataFormat::Int32)
                     {
@@ -265,7 +253,7 @@ void run_kernel(RUNTIME_PARAMETERS params)
                             DST_INDEX + 0u /*DST_IN0*/,
                             DST_INDEX + 1u /*DST_IN1*/,
                             DST_INDEX + 2u /*DST_IN2*/,
-                            DST_INDEX + 0u /*DST_OUT*/,
+                            DST_INDEX + SFPU_WHERE_OUT_TILE /*DST_OUT*/,
                             VECTOR_MODE);
                     }
                     else
@@ -278,7 +266,7 @@ void run_kernel(RUNTIME_PARAMETERS params)
                             DST_INDEX + 0u /*DST_IN0*/,
                             DST_INDEX + 1u /*DST_IN1*/,
                             DST_INDEX + 2u /*DST_IN2*/,
-                            DST_INDEX + 0u /*DST_OUT*/,
+                            DST_INDEX + SFPU_WHERE_OUT_TILE /*DST_OUT*/,
                             VECTOR_MODE);
                     }
 
@@ -295,12 +283,6 @@ void run_kernel(RUNTIME_PARAMETERS params)
         }
         PROFILER_SYNC();
     }
-    uninit_zone();
-}
-
-void uninit_zone()
-{
-    ZONE_SCOPED("UNINIT")
 }
 
 #endif
@@ -312,9 +294,6 @@ void uninit_zone()
 #include "llk_pack.h"
 #include "llk_pack_common.h"
 #include "params.h"
-
-// Out of line and after run_kernel, so adding the zone leaves run_kernel's code unchanged.
-__attribute__((noipa, section(".text.uninit_zone"))) void uninit_zone();
 
 void run_kernel(RUNTIME_PARAMETERS params)
 {
@@ -369,7 +348,7 @@ void run_kernel(RUNTIME_PARAMETERS params)
             {
                 for (std::uint32_t tile = 0; tile < TILE_CNT; ++tile)
                 {
-                    _llk_pack_(DST_INDEX, tile /*start_l1_tile_idx*/, ckernel::DEFAULT_TENSOR_SHAPE);
+                    _llk_pack_(DST_INDEX + SFPU_WHERE_OUT_TILE, tile /*start_l1_tile_idx*/, ckernel::DEFAULT_TENSOR_SHAPE);
                     if constexpr (PERF_RUN_TYPE == PerfRunType::L1_TO_L1)
                     {
                         _llk_pack_dest_dvalid_section_done_<dest_sync, is_fp32_dest_acc_en>();
@@ -383,12 +362,6 @@ void run_kernel(RUNTIME_PARAMETERS params)
         }
         PROFILER_SYNC();
     }
-    uninit_zone();
-}
-
-void uninit_zone()
-{
-    ZONE_SCOPED("UNINIT")
 }
 
 #endif

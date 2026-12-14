@@ -213,7 +213,7 @@ inline constexpr bool kComputeApiKernels = false;
 
 // Mirrored by EMA_ALPHA_BITS / EMA_BETA_BITS in helpers/sfpu_dispatch_constants.py.
 inline constexpr std::uint32_t kEmaAlphaBits = 0x3F19999Au; // 0.6f
-inline constexpr std::uint32_t kEmaBetaBits  = 0x3ECCCCCDu; // 0.4f
+inline constexpr std::uint32_t kEmaBetaBits  = 0x3ECCCCCCu; // 1.0f - 0.6f, as ttnn.ema derives beta
 
 // Dropout defaults (p = 0, so x * 2.0) match sfpu_dispatch_constants.py; SFPU_DROPOUT_PARAMS overrides them.
 #ifdef SFPU_DROPOUT_PROBABILITY
