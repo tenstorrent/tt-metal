@@ -114,6 +114,10 @@ results and fail the case if any rank reports a failure. The connection result d
 | `TT_METAL_CACHE` | `~/.cache/tt-metal-cache` | JIT cache root; each world rank builds in `<root>/r<rank>`, reused across runs. Two runs at once on one host need different roots, and with `--hosts` the root must be at the same path on every host. |
 | `TT_METAL_FABRIC_INTER_DOMAIN_DOWN_PLANES` | unset | `RelayingPlanes`: planes whose inter-domain links are taken down, e.g. `2,3` with 4 links per chip pair. Each end numbers its planes in its own channel order, so the value names the same cable at both ends only where the wiring keeps that order (a Galaxy); a cross-wired P300 QuietBox reverses it. |
 | `TT_INTER_DOMAIN_ROUTING_PLANES_<domain>` | unset | Every case: domain 0 or 1 routes on this many planes (1 to 255); `RelayingPlanes` runs scenarios 3 and 4 with it. |
+| `PAYLOAD_A`, `PAYLOAD_B` | unset | Set `TT_INTER_DOMAIN_PAYLOAD_BYTES_0` and `_1`. |
+| `TT_INTER_DOMAIN_PAYLOAD_BYTES_<domain>` | unset (the fabric's default) | Every case: domain 0 or 1's packet payload in bytes. Each domain sends packets of its own payload; where the peer's are smaller, the cable routers split them. |
+| `FUSED` | `0` | Value of `TT_INTER_DOMAIN_FUSED`. |
+| `TT_INTER_DOMAIN_FUSED` | `0` | Traffic cases and `RelayingPlanes` with `1`: each packet's write is fused with a semaphore increment, and the semaphore must equal the packets sent (with `0`, it must stay 0). |
 | `TT_INTER_DOMAIN_AS_FOUND` | unset | `RelayingPlanes` with `1`: the topology's own mismatches, no knob. |
 | `TT_INTER_DOMAIN_EXPECT_Z_AUX` | unset | `RelayingPlanes` with `1`: a Z aux link must relay a stream. |
 | `TT_METAL_ENABLE_FABRIC_MESH_PASS_THROUGH` | unset | Set (any value): VC1 pass-through on any graph. |

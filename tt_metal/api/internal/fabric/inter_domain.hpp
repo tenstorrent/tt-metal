@@ -42,6 +42,9 @@ struct InterDomainMetadata {
     uint32_t domain_id = 0;
     uint32_t vc2_receiver_channel_addr = 0;
     uint32_t vc2_receiver_channel_slots = 0;
+    // A router channel slot, header included. The two domains' may differ (their headers may not): a router sends a
+    // unicast write too large for its peer's slots, fused with an atomic increment or not, as several; it drops any
+    // other packet too large and warns of it at disconnect.
     uint32_t max_packet_size_bytes = 0;
     uint32_t layout_fingerprint = 0;
     uint32_t completion_region_base = 0;
@@ -58,7 +61,11 @@ InterDomainMetadata get_inter_domain_metadata(const InterDomainPort& port, uint3
 
 InterDomainState get_inter_domain_state(const InterDomainPort& port);
 
-// Both sides must connect. Throws on a failed connect, leaving the router in DRAIN.
+// The packets too large for the peer's slots the router dropped since its last connect.
+uint32_t get_inter_domain_oversized_drops(const InterDomainPort& port);
+
+// Both sides must connect. Throws on a failed connect, leaving the router in DRAIN: among others, when the peer's
+// receiver has too few slots for the pieces of one of this router's packets and the slots its senders keep free.
 void connect_inter_domain(
     const InterDomainPort& port,
     uint32_t domain_id,
