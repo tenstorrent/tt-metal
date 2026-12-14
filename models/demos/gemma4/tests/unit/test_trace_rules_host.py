@@ -222,7 +222,7 @@ def test_release_drops_every_trace_and_resets_sampling(monkeypatch):
     assert resets == [1]
     assert not g.trace_ids_decode["a"] and not g.trace_output_decode["a"]
     assert g._g4_trace_alloc_baseline == {}
-    assert g._g4_recapture_without_precompile  # the live request's sampler state must not be touched
+    assert g._g4_released_decode_keys == {"a", "b"}  # the live request's sampler state must not be touched
     assert g._prev_decode_batch == 128
     # With nothing left to drop, a release the decode warmup caused is logged at INFO (the wider bucket grows
     # the tables the first bucket allocated); a serving-time release stays a WARNING.
@@ -907,3 +907,150 @@ def test_the_traced_single_user_call_is_keyed_and_captured_at_the_gemma4_bucket(
     )
     ids, kw = g.trace_calls[-1]
     assert tuple(ids.shape) == (2, 1024) and kw["prefill_seq_len"] == 1024
+
+
+@pytest.mark.parametrize("warmup", [True, False])
+@pytest.mark.parametrize("short", [True, False])
+def test_full_vocab_captures_both_traces_for_each_logits_buffer(warmup, short):
+    from unittest.mock import Mock
+
+    from models.common.sampling.generator import SamplingGenerator
+
+    generator = Mixin.__new__(Mixin)
+    generator._decode_warmup_complete = not warmup
+    generator._decode_token_feedback_buffer = lambda model, tokens: tokens
+    states = {key: SimpleNamespace(short=key) for key in (False, True)}
+    sampler = SamplingGenerator.__new__(SamplingGenerator)
+    sampler._trace_states = {}
+    sampler._penalties_active = sampler._log_probs_active = False
+    wide = SimpleNamespace(states=states, state=states[short])
+    sampler.tt_sampling = SimpleNamespace(
+        full_vocab=wide,
+        _force_argmax_sampling=False,
+        force_argmax_sampling=False,
+        log_probs_calculator=Mock(logprobs_enabled=[False], num_logprobs=[0]),
+    )
+    generator.model = [SimpleNamespace(sampling=sampler, _tt_disable_sampling_trace=False)]
+    captured = []
+
+    def capture(logits, *, tt_out_tok, skip_precompile):
+        assert skip_precompile
+        key, slot = sampler._trace_slot(False, False, False)
+        assert slot["id"] is None
+        slot["id"] = len(captured)
+        captured.append((key.bucket, key.full_vocab_short, logits, tt_out_tok))
+
+    sampler.capture_trace = capture
+    for bucket in (1, 32):
+        logits, tokens = object(), object()
+        generator._prev_decode_batch = bucket
+        sampler.set_trace_bucket(bucket)
+        capture(logits, tt_out_tok=tokens, skip_precompile=True)
+        for _ in range(2):
+            generator._g4_capture_sampling_traces({"on_device_sampling": True}, (None, [logits], tokens))
+        assert wide.state is states[short]
+        assert captured[-2:] == [(bucket, short, logits, tokens), (bucket, not short, logits, tokens)]
+        for state in states.values():
+            wide.state = state
+            assert generator._g4_sampling_trace_replay_ok(sampler, None)
+        wide.state = states[short]
+    assert len(captured) == 4
+
+
+def test_fresh_wave_releases_sampling_traces_with_decode_buffers(monkeypatch):
+    pytest.importorskip("vllm")
+    from models.demos.gemma4.tt.generator_vllm import Gemma4ForCausalLM
+
+    generator = _guard(monkeypatch, {ttnn.BufferType.DRAM: 1000, ttnn.BufferType.L1: 10})
+    generator.trace_ids_decode["a"] = {0: 11}
+    generator._prev_decode_batch = 32
+    released = []
+    monkeypatch.setattr(ttnn, "release_trace", lambda mesh, tid: released.append(tid))
+    generator.model[0].sampling.reset_trace = lambda: released.append("sampling")
+    Gemma4ForCausalLM._release_decode_traces_for_fresh_wave(generator)
+    assert released == [11, "sampling"]
+    assert generator._prev_decode_batch is None
+    assert not generator.trace_ids_decode
+
+
+@pytest.mark.parametrize(
+    "mode,batch,eligible,expected",
+    [
+        (None, 32, True, None),
+        ("decode_only", 32, True, None),
+        ("decode_only", 8, True, 32),
+        ("decode_only", 32, False, 32),
+        ("all", 32, True, 32),
+    ],
+)
+def test_plain_gemma4_sampling_bound(monkeypatch, mode, batch, eligible, expected):
+    from unittest.mock import Mock
+
+    pytest.importorskip("vllm")
+    from models.common.sampling import full_vocab
+    from models.demos.gemma4.tt.generator_vllm import Gemma4ForCausalLM
+
+    monkeypatch.setattr(full_vocab, "vllm_sampling_mode", lambda: mode)
+    sampler = Mock()
+    sampler.can_sample_full_vocab.return_value = eligible
+    adapter = Gemma4ForCausalLM.__new__(Gemma4ForCausalLM)
+    adapter.model = [SimpleNamespace(sampling=sampler)]
+    adapter._configure_vllm_sampling(batch)
+    assert sampler.enable_full_vocab_sampling.called == (mode == "decode_only" and batch == 32 and eligible)
+    assert adapter.model_capabilities.get("max_device_top_k") == expected
+    assert "max_device_top_k" not in Gemma4ForCausalLM.model_capabilities
+
+
+def test_gemma4_precompiles_both_programs_after_host_decode(monkeypatch):
+    from models.common.sampling.generator import SamplingGenerator
+    from models.demos.gemma4.tt.model import _Gemma4SamplingGenerator
+
+    generator = _Gemma4SamplingGenerator.__new__(_Gemma4SamplingGenerator)
+    states = {key: SimpleNamespace(short=key) for key in (False, True)}
+    wide = SimpleNamespace(states=states, state=states[False])
+    generator.tt_sampling = SimpleNamespace(full_vocab=wide)
+    warm = []
+    monkeypatch.setattr(SamplingGenerator, "precompile", lambda self, logits, **kwargs: warm.append(wide.state.short))
+    generator.precompile(object(), tt_out_tok=object(), all_configs=False)
+    assert warm == [False, True]
+    assert wide.state is states[False]
+
+
+@pytest.mark.parametrize("next_key", [(True, 1), (False, 1), (False, 32)])
+def test_page_table_release_skips_precompile_only_for_the_recorded_key(monkeypatch, next_key, expect_error):
+    generator = _guard(monkeypatch, {ttnn.BufferType.DRAM: 1000, ttnn.BufferType.L1: 10})
+    monkeypatch.setattr(ttnn, "release_trace", lambda mesh, tid: None)
+    generator.trace_ids_decode[(False, 32)] = {0: 19}
+    generator._g4_release_decode_traces("page table reallocation")
+    assert generator._any_trace_captured()
+
+    class CaptureReached(Exception):
+        pass
+
+    def capture(*args, **kwargs):
+        assert kwargs["skip_precompile"] == (next_key == (False, 32))
+        raise CaptureReached("decode capture reached")
+
+    generator._capture_decode_trace_text = capture
+    with expect_error(CaptureReached, "decode capture reached"):
+        generator._decode_forward_trace_text(
+            [torch.zeros(next_key[1], 1)],
+            None,
+            on_device_sampling=next_key[0],
+            reload_inputs=True,
+            reload_page_table=True,
+        )
+
+
+def test_fractured_gemma4_routes_stochastic_draws_and_penalties_to_host(monkeypatch):
+    pytest.importorskip("vllm")
+    from models.common.sampling import full_vocab
+    from models.demos.gemma4.tt.generator_vllm import Gemma4ForCausalLM
+
+    monkeypatch.setattr(full_vocab, "vllm_sampling_mode", lambda: "decode_only")
+    adapter = Gemma4ForCausalLM.__new__(Gemma4ForCausalLM)
+    sampler = SimpleNamespace(_allow_topk_sampling=False, _allow_penalties_sampling=False)
+    adapter.model = [SimpleNamespace(sampling=SimpleNamespace(tt_sampling=sampler))]
+    adapter._configure_vllm_sampling(32)
+    assert adapter.model_capabilities["max_device_top_k"] == 0
+    assert not adapter.model_capabilities["supports_device_penalties"]

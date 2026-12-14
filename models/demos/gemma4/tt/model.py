@@ -280,14 +280,17 @@ class _Gemma4HostSeedManager(SeedManager):
     words before, 0 / 0 with this manager; decode tok/s within noise. Explicit request seeds already get a host seed
     every step.
 
-    A drawing step's seed tensor changes every step, so it reports ``has_active_request_seed`` and samples eagerly
+    The full-vocabulary sampler replicates the same seed and counter and selects one global token.
+    It can use the shared seed manager even when a draw replays a trace.
+
+    A bounded drawing step changes the seed tensor every step, so it reports ``has_active_request_seed`` and samples eagerly
     (``SamplingGenerator.sample``), as explicit seeds do; a force-argmax (all-greedy) step reads no seed and keeps the
     stock path, its trace and no per-step copy. The subclass adds no state (``_Gemma4SamplingGenerator`` re-classes
     the stock manager).
     """
 
     def get_new_values(self, empty_slots=None, replicate_seeds=False):
-        if self._seed_active or self.tt_sampling.force_argmax_sampling:
+        if self._uses_full_vocab or self._seed_active or self.tt_sampling.force_argmax_sampling:
             return super().get_new_values(empty_slots, replicate_seeds=replicate_seeds)
         new_seeds = [self._next_device_seed_from_rng(self.rngs[slot]) for slot in range(self.max_batch_size)]
         self.write_device_seed_values(new_seeds)
@@ -305,6 +308,21 @@ class _Gemma4SamplingGenerator(SamplingGenerator):
         # re-class, not rebuild: every field and constructor argument of the stock manager carries over
         assert type(self.seed_manager) is SeedManager, type(self.seed_manager)
         self.seed_manager.__class__ = _Gemma4HostSeedManager
+
+    def precompile(self, logits, **kwargs):
+        # A host-only decode trace can precede the first device decode when startup
+        # warmup is disabled. The shared generator then requests only one variant,
+        # but each Gemma decode bucket records both plain sampling programs.
+        wide = getattr(self.tt_sampling, "full_vocab", None)
+        if wide is None or kwargs.get("all_configs") or kwargs.get("tt_out_tok") is None:
+            return super().precompile(logits, **kwargs)
+        active = wide.state
+        try:
+            for state in wide.states.values():
+                wide.state = state
+                super().precompile(logits, **kwargs)
+        finally:
+            wide.state = active
 
 
 class _LaneSamplingGenerator(_Gemma4SamplingGenerator):
@@ -342,10 +360,9 @@ def sampling_trace_default(mesh_device, mesh_config=None) -> bool:
     ``Gemma4Model._tt_disable_sampling_trace`` is the inverse. The shared generator captures a sampling trace at
     every decode-trace capture already; Gemma4 never replayed it (#48037: one trace for every decode bucket, bound
     to the bucket that captured it). With this on the mixin keys the sampling traces by decode bucket, captures the
-    plain greedy (force-argmax) keys during the warmup sweep and replays them (a sampled key samples eagerly: its
-    seeds change every step, ``_Gemma4HostSeedManager``); requests with an
-    explicit seed, penalties, log probs or a grammar mask keep the eager sampler (the seed tensor is rewritten
-    every token on the host), as does any key without a captured trace outside the warmup (no capture under load).
+    plain short and general programs on the full-vocabulary sampler and the greedy program on the
+    bounded sampler. Bounded random draws and explicit seeds use eager sampling. Both samplers use
+    eager sampling for penalties, log probabilities, grammar masks and missing traces after warmup.
     ``GEMMA4_SAMPLING_TRACE=1|0`` overrides. Policy when unset: on for the Blackhole mesh shapes in
     ``SAMPLING_TRACE_DEFAULT_SHAPES`` (none: on the 12B 1x4 QB2 block the replay lost at single-user sampled, TTFT
     99 -> 206 ms with decode-trace re-captures, measured while the sampled key still replayed), off elsewhere. Never

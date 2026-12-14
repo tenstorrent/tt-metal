@@ -4,7 +4,7 @@
 import dataclasses
 import os
 import time
-from collections import OrderedDict, defaultdict
+from collections import OrderedDict
 
 import torch
 from loguru import logger
@@ -886,6 +886,31 @@ class Gemma4ForCausalLM(ChunkedPrefillPageTableGuardMixin, HybridAttentionForCau
         models = getattr(self, "model", None)
         model = models[0] if isinstance(models, (list, tuple)) and models else models
         return getattr(getattr(model, "sampling", None), "tt_sampling", None)
+
+    def _configure_vllm_sampling(self, max_batch_size):
+        from models.common.sampling.full_vocab import vllm_sampling_mode
+
+        mode = vllm_sampling_mode()
+        if mode is None or isinstance(self, (Gemma4DFlashBase, Gemma4SpecContractBase)):
+            return
+        sampler = self._gemma4_tt_sampler()
+        if sampler is None:
+            return
+        if (
+            mode == "decode_only"
+            and len(self.model) == 1
+            and max_batch_size == 32
+            and getattr(sampler, "_allow_topk_sampling", True)
+            and self.model[0].sampling.can_sample_full_vocab()
+        ):
+            self.model[0].sampling.enable_full_vocab_sampling()
+        else:
+            # One bound applies to both phases. The bounded sampler silently
+            # clamps larger requests, so the plugin must route them to the host.
+            limit = 32 if getattr(sampler, "_allow_topk_sampling", True) else 0
+            self.model_capabilities = {**self.model_capabilities, "max_device_top_k": limit}
+            if not getattr(sampler, "_allow_penalties_sampling", True):
+                self.model_capabilities["supports_device_penalties"] = False
 
     def _create_sampling_params(self, can_sample_on_device, batch_size, greedy_only: bool = False):
         """The warmup sampling sweep, minus the request shapes this mesh's sampler opts out of.
@@ -2098,6 +2123,8 @@ class Gemma4ForCausalLM(ChunkedPrefillPageTableGuardMixin, HybridAttentionForCau
             model.append(model_i)
 
         instance = cls(model, model_args, mesh_device)
+
+        instance._configure_vllm_sampling(max_batch_size)
         # Auto-enable multimodal when the checkpoint ships vision weights (mirrors
         # the demo's ``multimodal=True`` default). The vision tower + embedder are
         # built once, tensor-parallel over the full mesh; text-only serving is
@@ -3270,24 +3297,10 @@ class Gemma4ForCausalLM(ChunkedPrefillPageTableGuardMixin, HybridAttentionForCau
         return blocks
 
     def _release_decode_traces_for_fresh_wave(self) -> None:
-        """Release captured decode traces (see fresh-wave comment at call site)."""
-        released = 0
-        try:
-            for _key, tids in list(self.trace_ids_decode.items()):
-                if not tids:
-                    continue
-                for mid, tid in tids.items():
-                    ttnn.release_trace(self.model_args[mid].mesh_device, tid)
-                    released += 1
-        except Exception as exc:
-            logger.warning("Gemma4 bounded: decode trace release failed: {}", exc)
-        if released:
-            self.trace_ids_decode = defaultdict(lambda: None)
-            self.trace_inputs_decode = defaultdict(lambda: None)
-            self.trace_output_decode = defaultdict(lambda: None)
+        """Drop the old logits and every sampling trace bound to those logits."""
+        if any(self.trace_ids_decode.values()):
+            self._g4_release_decode_traces("fresh wave")
             self._prev_decode_batch = None
-            self.prev_page_table = None
-            logger.info("Gemma4 bounded: released {} decode trace(s) at fresh wave", released)
 
     def _clear_bounded_sliding_kv_rings(self, kv_cache, live_before: int = 0) -> None:
         """Zero sliding-layer paged KV buffers before a fresh prefill.
