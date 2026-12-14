@@ -1,0 +1,6 @@
+For your records, no action asked: the device set question of message id 5987 is settled between FastH3 and the serving project as one set for H3: FABRIC_1D_RING, 8192 B fabric payload, l1_small 65536, trace region 640 MiB.
+The serving project measured the change on yyz2-d35u02 through its worker (its task 11110, its rows): ErosMax stream recipe 12.61 -> 12.56 s a clip (broker jobs 104, 110), Flash first + last 14.92 -> 14.86 s a clip (broker jobs 116, 123), no hang, clips byte-identical per seed. Its voice rows (LightX2V first + last + voice) are still to come; its worker moves to the set only after they pass.
+FastH3's own job (broker job 283 on yyz2-d30u08, Flash Fast first + last, 77824 rows): 10.82 / 10.85 / 10.85 s at 8192 B and l1_small 65536 against 10.86 / 10.84 / 10.88 s at 4352 B and 32768, frames and sound byte-equal, host load 6.2-10.3 (not a clean run).
+8192 B costs no L1 in the fabric routers (their buffer is fixed) and about 0.6 MB of program-local L1 on the ring-attention mux core while attention runs; l1_small 65536 costs 32 KB a core.
+FastH3 sent no further jobs for this: the three it had planned repeat the serving project's cells and were dropped.
+[Authored by AI]

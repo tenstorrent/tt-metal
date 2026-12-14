@@ -168,3 +168,30 @@ Until this task's driver lands: tt-project/t1901/drive1901.py with `T1901_MESH=s
      and the same rows to ltx-rt-mac (`ttp note --reply e507442db34a726d`).
   4. result.json `message` from ANSWER-draft.md with the `gap:`, `reconcile:`, `ab-check:` and `conclusion:` lines;
      `ttp obligation receipt o938`; close ledger entry 10547 on yyz2-d30u08 if the staged folder is no longer needed.
+
+## 10. The 12:13 PST update (run 7496, written 12:30 PST 12-14): no duplicate jobs; the report uses the serving project's rows
+
+- 12:13 PST update (turn 7494.3): the serving project measures the three cells at both sets on yyz2-d35u02 itself (its
+  note 29b59f3e15810926, its task 11110). So: `t1906-chain4` stopped with `ttp detach --stop` before it sent anything
+  (rc 137); er3, vo3 and fl3 were never sent and are dropped; yyz2-c21u08 was not staged. vo3 is dropped too: it was
+  the same cell as the serving project's (LightX2V first + last + voice, split unset, FastH3's voiceA reference, both
+  sets), only in our bench driver instead of its worker.
+- The serving project's rows (read only from its records: `ttp task sulphur show 11110`, its run 34330; label them as
+  its rows): yyz2-d35u02, through its worker from a private checkout, tree tt-metal-ltx-rt-b@33060df8d39f, arm A =
+  ltx-server 0eac85d40 (serving's set), arm B = 18a3c9b97 (8192 B, 65536, 640 MiB); ex4 first + last, seeds 43
+  (warm-up), 44, 45; cache private-test. ErosMax stream recipe 12.61 s (broker job 104) -> 12.56 s (broker job 110);
+  Flash first + last, 79872 rows, 14.92 s (broker job 116) -> 14.86 s (broker job 123); worker seconds a clip; no hang;
+  clips byte-identical per seed; H3 traces about 45 MB a device of 640 MiB. No stage split, load or chip clock in its
+  record. Its spec names the stream recipe 3 small + 1 full (ours: 4 small + 2 full): not settled, asked.
+- Its voice cell (driver t11110v, run 34399): leg voice-A sent 12:09 PST, not ended at 12:21 PST. Its worker moves to
+  the agreed set only after the voice rows pass; it sends them to FastH3 by note.
+- Sent 12:19-12:21 PST: reply 3 to the serving project, note 181ed48e3cee25e5 on 29b59f3e15810926 (reply3.txt: asks for
+  its rows table, recipe, stage split, load, chip clock, voice rows, the commit and the day; states the dropped jobs and
+  that our kit and proofs move the day its worker does); outcome to ltx-rt-mac, note 55544bdb6e07ac79 (reply-mac2.txt).
+  Notes `ROWS device set:` and `TIME device set:` posted; obligation o938 progress recorded.
+- Ledger entry 10547 (staged folder on yyz2-d30u08): rows and logs were already here (out/, jobs/; the clip digests are
+  in results.jsonl, 4 of 4 equal), no job of this task in the broker; folder removed and the entry closed 12:26 PST.
+- The final chat answer is ANSWER-draft.md (the `message` of run 7496's result.json).
+- Left for a later task (follow-ups in the hand-off): move FastH3's proofs for serving from `T1901_MESH=serving` to
+  the agreed set the day the serving worker moves; the out-of-date l1_small 16384 comment and value of the tree's
+  ref2va gate (test_pipeline_ref2va_minimax_h3.py:51-52).
