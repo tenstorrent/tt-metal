@@ -13,6 +13,7 @@ import pytest
 import ttnn
 from models.experimental.ops.quasar.gpt_oss.tt import prefetch
 from models.experimental.ops.quasar.gpt_oss.tt.experts import decode as experts_decode
+from models.experimental.ops.quasar.gpt_oss.tt.experts.weights import _pad_sharded_dim
 from models.experimental.ops.quasar.gpt_oss.utils import quasar_dtype
 
 _MIB = 1 << 20
@@ -279,6 +280,11 @@ def test_quasar_dtype_resolution_defaults_and_opt_in(monkeypatch, expect_error):
         monkeypatch.setenv("BF8_AS_MXFP8P", "1")
         assert quasar_dtype.resolve_quasar_dtype(ttnn.bfloat8_b) == ttnn.mxfp8_e4m3
         assert quasar_dtype.quasar_cache_suffix() == "_quasar_bfp8_mxfp8p_bfp4_mxfp4"
+        # Activations and KV caches stay in bfloat16 even when MXFP8 weight flags are enabled,
+        # while explicit native MX dtypes pass through unchanged.
+        assert quasar_dtype.resolve_quasar_activation_dtype(ttnn.bfloat8_b) == ttnn.bfloat16
+        assert quasar_dtype.resolve_quasar_activation_dtype(ttnn.bfloat4_b) == ttnn.bfloat16
+        assert quasar_dtype.resolve_quasar_activation_dtype(ttnn.mxfp4) == ttnn.mxfp4
 
     # Explicit QSR_BFP8_DTYPE overrides shorthand flags; invalid values raise ValueError.
     if hasattr(ttnn, "mxfp8_e5m2"):
@@ -338,3 +344,42 @@ def test_prefetch_cache_dir_suffix_and_native_load_memory_config(monkeypatch):
         prefetch.weight_memory_config_for_load(dev_multi, (1, 128, 2880, 384), ttnn.bfloat4_b, grouped=True)
         == ttnn.DRAM_MEMORY_CONFIG
     )
+
+
+def test_tp8_mx_expert_intermediate_padding_preserves_swiglu():
+    """Zero-padding each TP=8 shard's intermediate dim (360 -> 384) preserves exact SwiGLU math."""
+    import torch
+
+    torch.manual_seed(0)
+    tp, raw_i, pad = 8, 360, 24
+    total_i = tp * raw_i  # 2880 (GPT-OSS-120B intermediate_size)
+    E, H = 2, 64
+
+    x = torch.randn(4, H)
+    gate = torch.randn(1, E, H, total_i)
+    up = torch.randn(1, E, H, total_i)
+    gate_b = torch.randn(1, E, total_i)
+    up_b = torch.randn(1, E, total_i)
+    down = torch.randn(1, E, total_i, H)
+
+    gate_p = _pad_sharded_dim(gate, dim=-1, num_shards=tp, pad_per_shard=pad)
+    up_p = _pad_sharded_dim(up, dim=-1, num_shards=tp, pad_per_shard=pad)
+    gate_bp = _pad_sharded_dim(gate_b, dim=-1, num_shards=tp, pad_per_shard=pad)
+    up_bp = _pad_sharded_dim(up_b, dim=-1, num_shards=tp, pad_per_shard=pad)
+    down_p = _pad_sharded_dim(down, dim=-2, num_shards=tp, pad_per_shard=pad)
+
+    assert gate_p.shape[-1] == tp * (raw_i + pad)
+    assert down_p.shape[-2] == tp * (raw_i + pad)
+    assert (raw_i + pad) % 32 == 0
+
+    # Per-shard forward across all 8 TP shards must match unpadded shard output exactly.
+    for r in range(tp):
+        g_raw = x @ gate[0, 0, :, r * raw_i : (r + 1) * raw_i] + gate_b[0, 0, r * raw_i : (r + 1) * raw_i]
+        u_raw = x @ up[0, 0, :, r * raw_i : (r + 1) * raw_i] + up_b[0, 0, r * raw_i : (r + 1) * raw_i]
+        ref = (g_raw * torch.sigmoid(1.702 * g_raw) * (u_raw + 1.0)) @ down[0, 0, r * raw_i : (r + 1) * raw_i, :]
+
+        p_i = raw_i + pad
+        g_pad = x @ gate_p[0, 0, :, r * p_i : (r + 1) * p_i] + gate_bp[0, 0, r * p_i : (r + 1) * p_i]
+        u_pad = x @ up_p[0, 0, :, r * p_i : (r + 1) * p_i] + up_bp[0, 0, r * p_i : (r + 1) * p_i]
+        got = (g_pad * torch.sigmoid(1.702 * g_pad) * (u_pad + 1.0)) @ down_p[0, 0, r * p_i : (r + 1) * p_i, :]
+        assert torch.allclose(got, ref, atol=1e-5, rtol=1e-5)

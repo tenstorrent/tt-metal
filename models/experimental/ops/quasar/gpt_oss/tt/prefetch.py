@@ -41,7 +41,7 @@ from loguru import logger
 import ttnn
 from models.common.utility_functions import is_quasar
 from models.experimental.ops.quasar.gpt_oss.utils.general_utils import get_compute_grid_size
-from models.experimental.ops.quasar.gpt_oss.utils.quasar_dtype import resolve_quasar_dtype
+from models.experimental.ops.quasar.gpt_oss.utils.quasar_dtype import is_mx_dtype, resolve_quasar_dtype
 
 NUM_PREFETCH_NODES = 2
 _NODES_ENV = "GPT_OSS_PREFETCH_NODES"
@@ -605,7 +605,7 @@ def _partial_tile_bytes(kwargs, c_dtype=None) -> int:
         return _FP32_TILE_BYTES
     if config is None or getattr(config, "packer_l1_acc", True):
         return _BF16_TILE_BYTES
-    if c_dtype is None or c_dtype in (ttnn.bfloat8_b, ttnn.bfloat4_b):
+    if c_dtype is None or c_dtype in (ttnn.bfloat8_b, ttnn.bfloat4_b) or is_mx_dtype(c_dtype):
         return _BF16_TILE_BYTES
     return _tile_bytes(c_dtype)
 

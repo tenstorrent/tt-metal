@@ -14,6 +14,7 @@ from models.experimental.ops.quasar.gpt_oss.utils.merge_heads import merge_heads
 from models.experimental.ops.quasar.gpt_oss.utils.quasar_dtype import (
     is_mx_dtype,
     quasar_cache_suffix,
+    resolve_quasar_activation_dtype,
     resolve_quasar_dtype,
 )
 
@@ -57,29 +58,31 @@ def quasar_block_float_to_bf16(monkeypatch, quasar_host_cast_fp32_to_bf16, quasa
 
     from models.experimental.ops.quasar.gpt_oss.tt.model_config import ModelArgs
 
-    def _wrap(op, dtype_arg_index):
+    def _wrap(op, dtype_arg_index, resolver):
         # dtype_arg_index is the position of dtype among the positional arguments of op, or None when
         # op takes dtype only as a keyword argument.
         def _op(*args, **kwargs):
             if "dtype" in kwargs:
-                kwargs["dtype"] = resolve_quasar_dtype(kwargs["dtype"])
+                kwargs["dtype"] = resolver(kwargs["dtype"])
             elif dtype_arg_index is not None and len(args) > dtype_arg_index:
                 args = list(args)
-                args[dtype_arg_index] = resolve_quasar_dtype(args[dtype_arg_index])
+                args[dtype_arg_index] = resolver(args[dtype_arg_index])
             return op(*args, **kwargs)
 
         return _op
 
-    for name, dtype_arg_index in (
-        ("from_torch", 1),
-        ("as_tensor", 1),
-        ("typecast", 1),
-        ("embedding", None),
-        ("matmul", None),
-        ("linear", None),
-        ("sparse_matmul", None),
+    # Weight uploads (as_tensor, from_torch) honor opt-in MX switches; activation-producing ops
+    # keep block-float requests in bfloat16 so SwiGLU scalar ops and SDPA never receive MXFP8.
+    for name, dtype_arg_index, resolver in (
+        ("from_torch", 1, resolve_quasar_dtype),
+        ("as_tensor", 1, resolve_quasar_dtype),
+        ("typecast", 1, resolve_quasar_activation_dtype),
+        ("embedding", None, resolve_quasar_activation_dtype),
+        ("matmul", None, resolve_quasar_activation_dtype),
+        ("linear", None, resolve_quasar_activation_dtype),
+        ("sparse_matmul", None, resolve_quasar_activation_dtype),
     ):
-        monkeypatch.setattr(ttnn, name, _wrap(getattr(ttnn, name), dtype_arg_index))
+        monkeypatch.setattr(ttnn, name, _wrap(getattr(ttnn, name), dtype_arg_index, resolver))
 
     orig_weight_cache_path = ModelArgs.weight_cache_path
 

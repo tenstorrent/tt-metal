@@ -83,12 +83,25 @@ def resolve_quasar_block_float_dtypes():
 
 
 def resolve_quasar_dtype(dtype):
-    """Map block-float dtype requests on Quasar according to the active env switches."""
+    """Map block-float weight dtype requests on Quasar according to the active env switches."""
     bfp8_dtype, bfp4_dtype, _, _ = resolve_quasar_block_float_dtypes()
     if dtype == ttnn.bfloat8_b:
         return bfp8_dtype
     if dtype == ttnn.bfloat4_b:
         return bfp4_dtype
+    return dtype
+
+
+def resolve_quasar_activation_dtype(dtype):
+    """Map block-float activation / KV-cache requests on Quasar to bfloat16.
+
+    SwiGLU scalar ops and SDPA/KV cache do not accept MXFP8/MXFP4 block-float outputs yet, so
+    opt-in weight flags (``BF8_AS_MXFP8P``, ``BF8_AS_MXFP8R``, ``QSR_NATIVE_MXFP4``) apply to
+    weight tensors while block-float activation and KV-cache requests stay in ``bfloat16``.
+    Explicit native MX dtypes (e.g. ``ttnn.mxfp4`` from ``_align_mxfp4_input_a``) pass through.
+    """
+    if dtype in (ttnn.bfloat8_b, ttnn.bfloat4_b):
+        return ttnn.bfloat16
     return dtype
 
 

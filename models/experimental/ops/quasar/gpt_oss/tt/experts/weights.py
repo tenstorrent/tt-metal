@@ -8,11 +8,24 @@ from dataclasses import dataclass
 import torch
 
 import ttnn
+from models.common.utility_functions import is_quasar
 from models.experimental.ops.quasar.gpt_oss.config import MeshConfig, Mode
 from models.experimental.ops.quasar.gpt_oss.tt import prefetch
 from models.experimental.ops.quasar.gpt_oss.utils.general_utils import get_cache_file_name
+from models.experimental.ops.quasar.gpt_oss.utils.quasar_dtype import is_mx_dtype, resolve_quasar_dtype
 
 from .config import ExpertConfig
+
+
+def _pad_sharded_dim(tensor: torch.Tensor, dim: int, num_shards: int, pad_per_shard: int) -> torch.Tensor:
+    """Zero-pad each TP shard along ``dim`` by ``pad_per_shard`` elements before mesh sharding."""
+    if pad_per_shard == 0:
+        return tensor
+    chunks = torch.chunk(tensor, num_shards, dim=dim)
+    pad_shape = list(chunks[0].shape)
+    pad_shape[dim] = pad_per_shard
+    zeros = torch.zeros(pad_shape, dtype=tensor.dtype, device=tensor.device)
+    return torch.cat([torch.cat([c, zeros], dim=dim) for c in chunks], dim=dim)
 
 
 @dataclass(frozen=True)  # ✅ Make immutable to prevent accidental modification
@@ -50,8 +63,19 @@ def load_expert_weights(
     Returns:
         ExpertWeights with loaded and sharded tensors
     """
-    # Calculate sharded dimensions
-    intermediate_size_per_device = mesh_config.shard_size(config.intermediate_size, mode=Mode.DECODE)
+    # Calculate sharded dimensions. Native Quasar MX matmuls require K to be a tile multiple (32).
+    # For GPT-OSS-120B TP=8, intermediate_size / 8 = 360, which becomes down_proj's K dimension;
+    # zero-padding each shard's intermediate dim to 384 (matching attention o_proj) preserves exact
+    # SwiGLU math (0 * sigmoid(0) * (0 + 1) = 0, multiplied by zero-padded down_proj rows = 0).
+    raw_intermediate_per_device = mesh_config.shard_size(config.intermediate_size, mode=Mode.DECODE)
+    effective_weight_dtype = resolve_quasar_dtype(weight_dtype) if is_quasar() else weight_dtype
+    if is_mx_dtype(effective_weight_dtype) and raw_intermediate_per_device % ttnn.TILE_SIZE != 0:
+        intermediate_size_per_device = ((raw_intermediate_per_device + ttnn.TILE_SIZE - 1) // ttnn.TILE_SIZE) * ttnn.TILE_SIZE
+    else:
+        intermediate_size_per_device = raw_intermediate_per_device
+    interm_pad_per_shard = intermediate_size_per_device - raw_intermediate_per_device
+    interm_cache_suffix = "_padded" if interm_pad_per_shard > 0 else ""
+    tp_shards = mesh_config.decode.tp
 
     if state_dict:
         # Extract gate and up projections from fused weight
@@ -67,6 +91,15 @@ def load_expert_weights(
         up_proj_bias = state_dict["gate_up_proj_bias"][..., 1::2].reshape(
             1, config.num_experts, config.intermediate_size
         )
+        if interm_pad_per_shard > 0:
+            gate_proj = _pad_sharded_dim(gate_proj, dim=-1, num_shards=tp_shards, pad_per_shard=interm_pad_per_shard)
+            up_proj = _pad_sharded_dim(up_proj, dim=-1, num_shards=tp_shards, pad_per_shard=interm_pad_per_shard)
+            gate_proj_bias = _pad_sharded_dim(
+                gate_proj_bias, dim=-1, num_shards=tp_shards, pad_per_shard=interm_pad_per_shard
+            )
+            up_proj_bias = _pad_sharded_dim(
+                up_proj_bias, dim=-1, num_shards=tp_shards, pad_per_shard=interm_pad_per_shard
+            )
     else:
         gate_proj = None
         up_proj = None
@@ -96,7 +129,7 @@ def load_expert_weights(
         layout=ttnn.TILE_LAYOUT,
         dtype=weight_dtype,
         mesh_mapper=col_mesh_mapper,
-        cache_file_name=get_cache_file_name(tensor_cache_path, "gate_proj"),
+        cache_file_name=get_cache_file_name(tensor_cache_path, f"gate_proj{interm_cache_suffix}"),
         memory_config=gate_up_mem_cfg,
     )
 
@@ -107,7 +140,7 @@ def load_expert_weights(
         layout=ttnn.TILE_LAYOUT,
         dtype=weight_dtype,
         mesh_mapper=col_mesh_mapper,
-        cache_file_name=get_cache_file_name(tensor_cache_path, "up_proj"),
+        cache_file_name=get_cache_file_name(tensor_cache_path, f"up_proj{interm_cache_suffix}"),
         memory_config=gate_up_mem_cfg,
     )
     bias_dtype = ttnn.bfloat16
@@ -118,7 +151,7 @@ def load_expert_weights(
         layout=ttnn.TILE_LAYOUT,
         dtype=bias_dtype,
         mesh_mapper=col_mesh_mapper,
-        cache_file_name=get_cache_file_name(tensor_cache_path, f"gate_proj_bias"),
+        cache_file_name=get_cache_file_name(tensor_cache_path, f"gate_proj_bias{interm_cache_suffix}"),
         memory_config=ttnn.DRAM_MEMORY_CONFIG,
     )
 
@@ -129,13 +162,15 @@ def load_expert_weights(
         layout=ttnn.TILE_LAYOUT,
         dtype=bias_dtype,
         mesh_mapper=col_mesh_mapper,
-        cache_file_name=get_cache_file_name(tensor_cache_path, f"up_proj_bias"),
+        cache_file_name=get_cache_file_name(tensor_cache_path, f"up_proj_bias{interm_cache_suffix}"),
         memory_config=ttnn.DRAM_MEMORY_CONFIG,
     )
 
     # Load down projection
     if state_dict:
         down_proj = state_dict["down_proj"].reshape(1, config.num_experts, config.intermediate_size, config.hidden_size)
+        if interm_pad_per_shard > 0:
+            down_proj = _pad_sharded_dim(down_proj, dim=-2, num_shards=tp_shards, pad_per_shard=interm_pad_per_shard)
         down_proj_bias = state_dict["down_proj_bias"].reshape(1, config.num_experts, config.hidden_size)
         # Handle row-parallel bias (must not be replicated across TP devices)
         if mesh_config.decode.tp > 1:
@@ -152,7 +187,7 @@ def load_expert_weights(
         layout=ttnn.TILE_LAYOUT,
         dtype=weight_dtype,
         mesh_mapper=row_mesh_mapper,
-        cache_file_name=get_cache_file_name(tensor_cache_path, "down_proj"),
+        cache_file_name=get_cache_file_name(tensor_cache_path, f"down_proj{interm_cache_suffix}"),
         memory_config=down_mem_cfg,
     )
 

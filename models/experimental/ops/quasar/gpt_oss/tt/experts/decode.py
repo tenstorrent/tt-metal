@@ -8,7 +8,7 @@ from models.common.utility_functions import is_quasar
 from models.experimental.ops.quasar.gpt_oss.config import Mode
 
 from models.experimental.ops.quasar.gpt_oss.tt import prefetch
-from models.experimental.ops.quasar.gpt_oss.utils.quasar_dtype import resolve_quasar_dtype
+from models.experimental.ops.quasar.gpt_oss.utils.quasar_dtype import resolve_quasar_activation_dtype
 
 from .config import ExpertConfig, ProgramConfig
 from .operations import apply_expert_parallel_allreduce, apply_swiglu, apply_tensor_parallel_allreduce
@@ -47,8 +47,8 @@ def gate_up_output_memory_config(num_experts, width, mesh_device, dtype=ttnn.bfl
     grid = mesh_device.compute_with_storage_grid_size()
     num_banks = grid.x * grid.y
     tile_w = 32
-    # On Quasar, block-float requests (bfloat8_b / bfloat4_b) map to bfloat16 or opt-in native MX formats.
-    effective_dtype = resolve_quasar_dtype(dtype) if is_quasar() else dtype
+    # On Quasar, gate/up outputs are activations feeding SwiGLU, so block-float requests stay in bfloat16.
+    effective_dtype = resolve_quasar_activation_dtype(dtype) if is_quasar() else dtype
     tile_bytes = prefetch._tile_bytes(effective_dtype)
     tiles = num_experts * (-(-width // tile_w))
     tensor_bytes = tiles * tile_bytes
