@@ -3097,8 +3097,8 @@ def test_group_norm_sharded_split_groups_program_cache(device):
 
 # Groups that span channel cores with the op's own negative-mask overlap (#40280). As in
 # test_group_norm_auto_negative_mask_synthesis, the L1 ballast leaves the overlap as the only layout that fits, so the
-# first call completing proves the op enabled it. 448 KB/core sits inside the range that forces it on a 10x8 grid
-# (about 300-600 KB for this shape). The second call, without ballast, takes the normal path.
+# first call takes it and adds its own program cache entry, asserted below. 448 KB/core sits inside the range that
+# forces it on a 10x8 grid (about 300-600 KB for this shape). The second call, without ballast, takes the normal path.
 @pytest.mark.requires_grid_size((10, 8))
 @pytest.mark.parametrize("device_params", DEVICE_PARAMS_L1_SMALL_SIZE_SDXL_BG_N_MASK, indirect=True)
 def test_group_norm_sharded_split_groups_negative_mask(device):
@@ -3165,8 +3165,13 @@ def test_group_norm_sharded_split_groups_negative_mask(device):
         ttnn.deallocate(tt_output)
         return output
 
+    entries_before = device.num_program_cache_entries()
     overlap_output = run(ballast_kb=448)
     assert_numeric_metrics(
         torch_output, overlap_output, pcc_threshold=0.9999, rtol=0.065, atol=0.065, frobenius_threshold=0.016
     )
-    assert torch.equal(overlap_output, run(ballast_kb=0)), "negative-mask and normal split paths differ"
+    normal_output = run(ballast_kb=0)
+    # The overlap path is a different program, so each call adds its own cache entry; with no overlap both would
+    # share one.
+    assert device.num_program_cache_entries() == entries_before + 2, "ballast did not force the negative-mask overlap"
+    assert torch.equal(overlap_output, normal_output), "negative-mask and normal split paths differ"
