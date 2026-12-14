@@ -14,19 +14,6 @@
 #include "tt_metal/fabric/hw/inc/linear/addrgen_api.h"
 using namespace tt::tt_fabric;
 
-// 2D fabrics route by destination node (multi-hop); 1D by hop count
-inline void route_to(volatile tt_l1_ptr PACKET_HEADER_TYPE* header, uint16_t chip_id, uint16_t mesh_id, uint32_t hops) {
-#if (defined(ROUTING_MODE) && ((ROUTING_MODE & ROUTING_MODE_2D) != 0)) || defined(EMULE_FABRIC_2D)
-    (void)hops;
-    (void)fabric_set_unicast_route(header, chip_id, mesh_id);
-#else
-    (void)chip_id;
-    (void)mesh_id;
-    (void)fabric_set_unicast_route<false>(
-        reinterpret_cast<volatile tt_l1_ptr LowLatencyPacketHeader*>(header), static_cast<uint16_t>(hops));
-#endif
-}
-
 void kernel_main() {
     using namespace moe_tail_all_to_all;
     moe_block_args::load();  // (my args: this chip's block of the DRAM table, common/args_table.hpp)
@@ -46,14 +33,12 @@ void kernel_main() {
     if constexpr (skip_padding) {
         arg_index += kPaddingArgs;
     }
-    const uint32_t num_readies = moe_block_args::arg(arg_index++);  // (readies I send: x | y << 16, chip, mesh, hops)
-    const uint32_t readies = arg_index;
-    arg_index += 4 * num_readies;
-    // (destinations: chip, mesh, hops, its port's x | y << 16)
+    // Each peer uses one route. A ring tie may target different ports for ready and arrival.
+    // Peer words are chip, mesh, ready XY and arrival XY.
     const uint32_t num_destinations = moe_block_args::arg(arg_index++);
     const uint32_t destinations = arg_index;
     const uint32_t total_arrivals = expected_arrivals * row_blocks;
-    const bool sends = num_destinations > 0 || num_readies > 0;
+    const bool sends = num_destinations > 0;
     WorkerToFabricEdmSender connection;
     static_assert(kPacketSlots % kFlushRuns == 0);
     static_assert(kMaxPortDestinations <= kPacketSlots);
@@ -79,44 +64,38 @@ void kernel_main() {
         const uint32_t count = num_destinations == 1 ? kPacketSlots : per_row;
         const uint32_t period = count * num_destinations;
         const bool fixed = period && kPacketSlots % period == 0;
-        for (uint32_t i = 0; i < num_readies; ++i) {  // (my output may be written: say so to each of its senders)
-            const uint32_t ready_port_xy = moe_block_args::arg(readies + 4 * i);
-            route_to(
-                control,
-                moe_block_args::arg(readies + 4 * i + 1),
-                moe_block_args::arg(readies + 4 * i + 2),
-                moe_block_args::arg(readies + 4 * i + 3));
+        for (uint32_t i = 0; i < num_destinations; ++i) {
+            const uint32_t args = destinations + 4 * i;
+            const uint32_t ready_port_xy = moe_block_args::arg(args + 2);
+            (void)fabric_set_unicast_route(control, moe_block_args::arg(args), moe_block_args::arg(args + 1));
             control->to_noc_unicast_atomic_inc(NocUnicastAtomicIncCommandHeader{
                 get_noc_addr(ready_port_xy & 0xFFFF, ready_port_xy >> 16, ready_address), 1, true});
             connection.wait_for_empty_write_slot();
             connection.send_payload_flush_blocking_from_address(
                 reinterpret_cast<uint32_t>(control), sizeof(PACKET_HEADER_TYPE));
         }
-        if (num_destinations > 0) {
-            volatile tt_l1_ptr uint32_t* ready = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(ready_address);
-            for (uint32_t d = 0; d < num_destinations; ++d) {
-                const uint32_t args = destinations + 4 * d;
-                const uint32_t addr = base + d * packet_bytes;
-                route_to(
-                    reinterpret_cast<volatile tt_l1_ptr PACKET_HEADER_TYPE*>(addr),
-                    moe_block_args::arg(args),
-                    moe_block_args::arg(args + 1),
-                    moe_block_args::arg(args + 2));
-                if (fixed) {
-                    noc_async_read_one_packet_set_state(get_noc_addr(addr), sizeof(PACKET_HEADER_TYPE));
-                    for (uint32_t first = d * count; first < kPacketSlots; first += period) {
-                        for (uint32_t i = first; i < first + count; ++i) {
-                            noc_async_read_one_packet_with_state(
-                                addr, base + i * packet_bytes + page_bytes - sizeof(PACKET_HEADER_TYPE));
-                        }
+        volatile tt_l1_ptr uint32_t* ready = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(ready_address);
+        for (uint32_t d = 0; d < num_destinations; ++d) {
+            const uint32_t args = destinations + 4 * d;
+            const uint32_t addr = base + d * packet_bytes;
+            (void)fabric_set_unicast_route(
+                reinterpret_cast<volatile tt_l1_ptr PACKET_HEADER_TYPE*>(addr),
+                moe_block_args::arg(args),
+                moe_block_args::arg(args + 1));
+            if (fixed) {
+                noc_async_read_one_packet_set_state(get_noc_addr(addr), sizeof(PACKET_HEADER_TYPE));
+                for (uint32_t first = d * count; first < kPacketSlots; first += period) {
+                    for (uint32_t i = first; i < first + count; ++i) {
+                        noc_async_read_one_packet_with_state(
+                            addr, base + i * packet_bytes + page_bytes - sizeof(PACKET_HEADER_TYPE));
                     }
                 }
             }
-            noc_async_read_barrier();
-            noc_semaphore_wait_min(ready, num_destinations);
-            noc_semaphore_inc(get_noc_addr(ready_address), 0u - num_destinations);
-            noc_async_atomic_barrier();
         }
+        noc_async_read_barrier();
+        noc_semaphore_wait_min(ready, num_destinations);
+        noc_semaphore_inc(get_noc_addr(ready_address), 0u - num_destinations);
+        noc_async_atomic_barrier();
         connection.setup_stateful_send_cmd_bufs();
         uint32_t unflushed = 0;
         for (uint32_t block = 0; block < row_blocks; ++block) {
@@ -184,11 +163,7 @@ void kernel_main() {
                 for (uint32_t d = 0; d < num_destinations; ++d) {
                     const uint32_t args = destinations + 4 * d;
                     const uint32_t xy = moe_block_args::arg(args + 3);
-                    route_to(
-                        control,
-                        moe_block_args::arg(args),
-                        moe_block_args::arg(args + 1),
-                        moe_block_args::arg(args + 2));
+                    (void)fabric_set_unicast_route(control, moe_block_args::arg(args), moe_block_args::arg(args + 1));
                     control->to_noc_unicast_atomic_inc(NocUnicastAtomicIncCommandHeader{
                         get_noc_addr(xy & 0xFFFF, xy >> 16, arrival_address), remaining, true});
                     connection.wait_for_empty_write_slot();

@@ -7,14 +7,14 @@
 // watchers and plan.
 
 #include "moe_tail_plan.hpp"
-#include "kernels/latent_engine/transport.hpp"
+#include "kernels/latent_engine/config.hpp"
+#include "ttnn/operations/experimental/moe_block/common/l1_budget.hpp"
 
 #include <algorithm>
 #include <numeric>
+#include <set>
 
 #include <tt-metalium/data_formats/tile_constants.hpp>
-#include <tt-metalium/experimental/fabric/fabric.hpp>
-#include <tt-metalium/vocabulary/mesh_coord.hpp>
 #include <tt-metalium/mesh/mesh_device.hpp>
 #include <tt_stl/assert.hpp>
 
@@ -112,10 +112,7 @@ std::vector<std::pair<uint32_t, uint32_t>> even_split(uint32_t count, uint32_t p
 // ---- TailSchedule ----
 
 TailSchedule::TailSchedule(
-    const TailAllToAllGeometry& geometry,
-    bool ring,
-    uint32_t num_links,
-    const std::map<std::pair<uint32_t, uint32_t>, TailDirection>& ties) :
+    const TailAllToAllGeometry& geometry, const MeshTopology& topology, uint32_t num_links, const FirstHops& hops) :
     tp_size(geometry.tp_size), destinations_(tp_size), runs_per_block_(num_links) {
     // Each bank contributes one packet per full or partial pass. A link carries
     // the same number of runs for each of its destinations.
@@ -124,14 +121,14 @@ TailSchedule::TailSchedule(
         runs_per_block_[bank % num_links] += geometry.owned_row_tiles * ceil_div(geometry.block_tiles - bank, stride);
     }
     auto direction = [&](uint32_t source, uint32_t destination) {
-        if (!ring) {
-            return destination > source ? TailDirection::Forward : TailDirection::Backward;
+        const auto dir = hops.at({0, source}, {0, destination}, topology);
+        TT_FATAL(is_x(dir), "moe_tail: a TP route must stay in its mesh row");
+        for (uint32_t row = 1; row < topology.R; ++row) {
+            TT_FATAL(
+                hops.at({row, source}, {row, destination}, topology) == dir,
+                "moe_tail: TP routes differ between mesh rows");
         }
-        const uint32_t distance = (destination + tp_size - source) % tp_size;
-        if (2 * distance == tp_size) {
-            return ties.at({source, destination});
-        }
-        return 2 * distance < tp_size ? TailDirection::Forward : TailDirection::Backward;
+        return dir == Dir::XPlus ? TailDirection::Forward : TailDirection::Backward;
     };
     for (uint32_t source = 0; source < tp_size; ++source) {
         for (TailDirection toward : {TailDirection::Forward, TailDirection::Backward}) {
@@ -143,12 +140,10 @@ TailSchedule::TailSchedule(
                 if (direction(source, destination) != toward) {
                     continue;
                 }
-                ordered.push_back(destination);
-                const auto reply = direction(destination, source);
+                ordered.push_back({destination, direction(destination, source)});
                 for (uint32_t link = 0; link < num_links; ++link) {
                     expected_arrivals_[{destination, opposite(toward), link}] +=
                         ceil_div(runs_per_block_[link], moe_tail_all_to_all::kArrivalIncrementEvery);
-                    readies_[{destination, reply, link}].insert({source, toward, link});
                 }
             }
         }
@@ -159,17 +154,12 @@ std::vector<uint32_t> TailSchedule::start_groups(uint32_t source) const {
     std::vector<uint32_t> groups(tp_size);
     for (auto direction : {TailDirection::Forward, TailDirection::Backward}) {
         uint32_t rank = 0;
-        for (uint32_t destination : destinations(source, direction)) {
-            groups[destination] = rank++;
+        for (const auto& peer : destinations(source, direction)) {
+            groups[peer.position] = rank++;
         }
         groups[source] = std::max(groups[source], rank);
     }
     return groups;
-}
-
-uint32_t TailSchedule::hops(uint32_t source, uint32_t destination, TailDirection toward) const {
-    return toward == TailDirection::Forward ? (destination + tp_size - source) % tp_size
-                                            : (source + tp_size - destination) % tp_size;
 }
 
 uint32_t TailSchedule::expected_arrivals(const Port& port) const {
@@ -177,22 +167,13 @@ uint32_t TailSchedule::expected_arrivals(const Port& port) const {
     return found == expected_arrivals_.end() ? 0 : found->second;
 }
 
-std::vector<TailSchedule::Port> TailSchedule::readies(const Port& port) const {
-    auto found = readies_.find(port);
-    if (found == readies_.end()) {
-        return {};
-    }
-    std::vector<Port> out(found->second.begin(), found->second.end());
-    // (sorted by (position, direction, link), Backward first)
-    std::sort(out.begin(), out.end(), [](const Port& left, const Port& right) {
-        return std::make_tuple(std::get<0>(left), std::get<1>(left) == TailDirection::Forward, std::get<2>(left)) <
-               std::make_tuple(std::get<0>(right), std::get<1>(right) == TailDirection::Forward, std::get<2>(right));
-    });
-    return out;
-}
-
 TailAllToAllGeometry TailAllToAllGeometry::make(
-    uint32_t tp_size, uint32_t rows, uint32_t hidden_dim, uint32_t num_dram_banks, size_t max_payload_bytes) {
+    uint32_t tp_size,
+    uint32_t rows,
+    uint32_t hidden_dim,
+    uint32_t num_dram_banks,
+    size_t max_payload_bytes,
+    uint32_t free_cores) {
     TailAllToAllGeometry geometry;
     geometry.tp_size = tp_size;
     geometry.rows = rows;
@@ -213,15 +194,41 @@ TailAllToAllGeometry TailAllToAllGeometry::make(
             geometry.worker_columns = divisor;
         }
     }
-    geometry.num_workers = geometry.hidden_tiles / geometry.worker_columns;
     geometry.num_dram_banks = num_dram_banks;
     geometry.pages_per_run = max_payload_bytes / kBf16TileBytes;
     TT_FATAL(geometry.pages_per_run > 0, "moe_tail: a fabric payload must hold at least one BF16 tile");
+    // Multi-pass transfers benefit from more readers and smaller bursts when zeroing padding.
+    constexpr uint32_t burst_columns = 6;
+    if (geometry.block_tiles > geometry.pages_per_run * num_dram_banks && geometry.worker_columns > burst_columns &&
+        geometry.block_tiles % burst_columns == 0 && geometry.hidden_tiles / burst_columns <= free_cores) {
+        geometry.worker_columns = burst_columns;
+    }
     return geometry;
 }
 
+static CoreRangeSet place_row_ports(
+    MoEBlockResources& resources,
+    std::map<ChipCoord, RowPorts>& chip_ports,
+    const std::optional<std::vector<CoreCoord>>& allowed = std::nullopt) {
+    MeshPlan row_plan = resources.mesh_plan();
+    for (auto& [chip, directions] : row_plan.chips) {
+        directions[static_cast<size_t>(Dir::YPlus)].reset();
+        directions[static_cast<size_t>(Dir::YMinus)].reset();
+    }
+    std::set<CoreCoord> taken;
+    std::vector<CoreRange> ranges;
+    for (const auto& [key, core] : place_ports(resources.mesh_device(), row_plan, allowed, &resources.first_hops())) {
+        const auto direction = key.dir == Dir::XPlus ? TailDirection::Forward : TailDirection::Backward;
+        chip_ports[key.chip][{direction, key.link_index}] = core;
+        if (taken.insert(core).second) {
+            ranges.emplace_back(core, core);
+        }
+    }
+    return CoreRangeSet(ranges);
+}
+
 std::shared_ptr<const TailAllToAllPlan> make_tail_all_to_all_plan(
-    MoEBlockResources& resources, uint32_t rows, uint32_t hidden_dim) {
+    MoEBlockResources& resources, uint32_t rows, uint32_t row_blocks) {
     auto& mesh = resources.mesh_device();
     const auto& topology = resources.topology();
     const uint32_t tp_size = topology.C;
@@ -233,76 +240,47 @@ std::shared_ptr<const TailAllToAllPlan> make_tail_all_to_all_plan(
         moe_tail_all_to_all::kMaxPortDestinations);
     const auto dram_grid = mesh.dram_grid_size();
     auto plan = std::make_shared<TailAllToAllPlan>();
-    plan->geometry = TailAllToAllGeometry::make(
-        tp_size, rows, hidden_dim, dram_grid.x * dram_grid.y, resources.fabric_max_payload_bytes());
     plan->topology = topology;
-    plan->ring = topology.wrap_x;
     plan->num_links = resources.config().num_links;
-    const auto& geometry = plan->geometry;
-
-    auto node = [&](ChipCoord chip) { return mesh.get_fabric_node_id(mesh_coord(chip, topology)); };
-    // The ring's far side (distance tp_size / 2): the way the fabric routes it from `position`, the same on every mesh
-    // row.
-    std::map<std::pair<uint32_t, uint32_t>, TailDirection> ties;
-    if (plan->ring && tp_size % 2 == 0) {
-        for (uint32_t mesh_row = 0; mesh_row < topology.R; ++mesh_row) {
-            for (uint32_t position = 0; position < tp_size; ++position) {
-                const uint32_t far_position = (position + tp_size / 2) % tp_size;
-                const auto forward = tt::tt_fabric::get_eth_forwarding_direction(
-                    node({mesh_row, position}), node({mesh_row, (position + 1) % tp_size}));
-                const auto toward_far_position = tt::tt_fabric::get_eth_forwarding_direction(
-                    node({mesh_row, position}), node({mesh_row, far_position}));
-                const TailDirection direction =
-                    toward_far_position == forward ? TailDirection::Forward : TailDirection::Backward;
-                const auto [existing, inserted] = ties.emplace(std::make_pair(position, far_position), direction);
-                TT_FATAL(
-                    inserted || existing->second == direction,
-                    "moe_tail (all-to-all): ring ties differ between mesh rows");
-            }
-        }
-    }
-    plan->links = row_links(resources.mesh_plan());
-    plan->schedule = TailSchedule(geometry, plan->ring, plan->num_links, ties);
-
-    // Ports: one per (direction, link) with a neighbour on the row, next to its link's Ethernet core (NoC1).
-    MeshPlan row_plan = resources.mesh_plan();
-    for (auto& [chip, directions] : row_plan.chips) {
-        directions[static_cast<size_t>(Dir::YPlus)].reset();
-        directions[static_cast<size_t>(Dir::YMinus)].reset();
-    }
-    const auto cores = place_ports(mesh, row_plan, std::nullopt, &resources.first_hops());
-    std::set<std::pair<size_t, size_t>> taken;
-    std::vector<CoreRange> ranges;
-    for (const auto& [key, core] : cores) {
-        const TailDirection direction = key.dir == Dir::XPlus ? TailDirection::Forward : TailDirection::Backward;
-        plan->ports[{key.chip, direction, key.link_index}] = core;
-        if (taken.insert({core.y, core.x}).second) {
-            ranges.emplace_back(core, core);
-        }
-    }
-    plan->port_union = CoreRangeSet(ranges);
+    plan->port_union = place_row_ports(resources, plan->chip_ports);
     const auto grid = mesh.compute_with_storage_grid_size();
-    // Multiple passes over the banks benefit from more concurrent readers and
-    // smaller write bursts when a packed call has to zero skipped rows.
-    constexpr uint32_t burst_columns = 6;
-    const bool multiple_passes = geometry.block_tiles > geometry.pages_per_run * geometry.num_dram_banks;
-    if (multiple_passes && geometry.worker_columns > burst_columns && geometry.block_tiles % burst_columns == 0 &&
-        geometry.hidden_tiles / burst_columns + taken.size() <= grid.x * grid.y) {
-        plan->geometry.worker_columns = burst_columns;
-        plan->geometry.num_workers = geometry.hidden_tiles / burst_columns;
-    }
-    for (uint32_t y = 0; y < grid.y && plan->workers.size() < geometry.num_workers; ++y) {
-        for (uint32_t x = 0; x < grid.x && plan->workers.size() < geometry.num_workers; ++x) {
-            if (!taken.contains({y, x})) {
+    const uint32_t free_cores = grid.x * grid.y - plan->port_union.num_cores();
+    plan->geometry = TailAllToAllGeometry::make(
+        tp_size,
+        rows,
+        resources.dims().emb_dim,
+        dram_grid.x * dram_grid.y,
+        resources.fabric_max_payload_bytes(),
+        free_cores);
+    const auto& geometry = plan->geometry;
+    plan->links = row_links(resources.mesh_plan());
+    plan->schedule = TailSchedule(geometry, topology, plan->num_links, resources.first_hops());
+
+    const uint32_t num_workers = geometry.hidden_tiles / geometry.worker_columns;
+    TT_FATAL(num_workers <= free_cores, "moe_tail (all-to-all): {} workers, {} free cores", num_workers, free_cores);
+    for (uint32_t y = 0; y < grid.y && plan->workers.size() < num_workers; ++y) {
+        for (uint32_t x = 0; x < grid.x && plan->workers.size() < num_workers; ++x) {
+            if (!plan->port_union.contains(CoreCoord(x, y))) {
                 plan->workers.emplace_back(x, y);
             }
         }
     }
+    // Workers and ports share the output window and ready counters. Budget for
+    // padded calls too. Reserve 4 KiB for the 2560-byte scratch, 128-byte live
+    // mask, both aligned argument blocks and CB alignment. The port reader
+    // additionally needs one packed XY per worker.
+    const uint32_t available = free_cb_l1_bytes(mesh);
+    const uint32_t worker_bytes = 5 * geometry.worker_columns * kBf16TileBytes;
+    const uint32_t port_bytes = plan->staging_pages() * kBf16TileBytes;
+    const uint32_t fixed = std::max(worker_bytes, port_bytes) + 4096 + num_workers * sizeof(uint32_t);
+    const uint32_t per_slot = geometry.worker_columns * kBf16TileBytes + plan->ready_words() * sizeof(uint32_t);
     TT_FATAL(
-        plan->workers.size() == geometry.num_workers,
-        "moe_tail (all-to-all): {} workers, {} free cores",
-        geometry.num_workers,
-        plan->workers.size());
+        available >= fixed + per_slot,
+        "moe_tail: one all-to-all slot needs {} bytes of L1, {} available",
+        fixed + per_slot,
+        available);
+    constexpr uint32_t max_slots = 20;  // At most 320 KiB of resident output.
+    plan->slots = std::min({max_slots, geometry.owned_row_tiles * row_blocks, (available - fixed) / per_slot});
     return plan;
 }
 
@@ -379,12 +357,9 @@ TailEngineGeometry TailEngineGeometry::make(
         }
     }
     geometry.finished_counts.assign(counts.begin(), counts.end());
-    uint32_t least_common_multiple = 1;
-    for (uint32_t count : geometry.finished_counts) {
-        least_common_multiple = std::lcm(least_common_multiple, count);
-    }
-    geometry.finished_ring_pages =
-        least_common_multiple * ceil_div(2 * geometry.finished_counts.back(), least_common_multiple);
+    // Every possible finish count (1, 2, 3) divides twice the largest count present.
+    static_assert(kExchangeTiles == 4);
+    geometry.finished_ring_pages = 2 * geometry.finished_counts.back();
     geometry.w_k_ranges = even_split(geometry.k_half_tiles, geometry.num_pairs);
     geometry.share_k_ranges = even_split(geometry.k_half_tiles, engine_columns);
     for (const auto& [k_first, k_end] : geometry.share_k_ranges) {
@@ -542,11 +517,12 @@ std::shared_ptr<const TailEnginePlan> make_tail_engine_plan(
     plan->norm_eps = resources.dims().norm_eps;
     plan->links = row_links(resources.mesh_plan());
     const auto& g = plan->geometry;
-    constexpr uint32_t finish_bytes = 14 * 8 * 2 * kFp32TileBytes + 48 * kBf16TileBytes;
     // A TP group sees one row block at a time. Changing the number of SP
     // ranks leaves the gather and projection unchanged at equal local work.
     const uint32_t blocks = resources.config().split_tokens() / topology.R / rows;
     const bool one_block = blocks == 1;
+    const uint32_t finish_bytes = moe_tail_finish::group_pages * g.max_steps * blocks * kFp32TileBytes +
+                                  2 * moe_tail_finish::buffer_pages * kBf16TileBytes;
     const bool short_rows = g.row_tiles_per_chunk == g.num_pairs;
     const bool long_rows = g.row_tiles_per_chunk == 2 * g.num_pairs;
     // Seven BF16 tiles fit in two packets of 7,168 bytes at the model's
@@ -585,11 +561,6 @@ std::shared_ptr<const TailEnginePlan> make_tail_engine_plan(
         }
     }
     if (plan->transport_mask == moe_tail_transport::kFolded) {
-        MeshPlan row_plan = resources.mesh_plan();
-        for (auto& [chip, directions] : row_plan.chips) {
-            directions[static_cast<size_t>(Dir::YPlus)].reset();
-            directions[static_cast<size_t>(Dir::YMinus)].reset();
-        }
         std::vector<CoreCoord> allowed;
         for (uint32_t x = 0; x < grid.x; x++) {
             // Reserve x=4,5 for projection and x=6..10 for the five output workers.
@@ -597,31 +568,19 @@ std::shared_ptr<const TailEnginePlan> make_tail_engine_plan(
                 allowed.emplace_back(x, 0);
             }
         }
-        const auto cores = place_ports(mesh, row_plan, allowed, &resources.first_hops());
-        std::set<std::pair<size_t, size_t>> taken;
-        std::vector<CoreRange> ranges;
-        for (const auto& [key, core] : cores) {
-            const TailDirection direction = key.dir == Dir::XPlus ? TailDirection::Forward : TailDirection::Backward;
-            plan->chip_ports[key.chip][{direction, key.link_index}] = core;
-            if (taken.insert({core.x, core.y}).second) {
-                ranges.emplace_back(core, core);
-            }
-        }
-        plan->port_cores = CoreRangeSet(ranges);
+        plan->port_cores = place_row_ports(resources, plan->chip_ports, allowed);
         plan->engine_cores = CoreRangeSet(std::vector<CoreRange>{
             CoreRange(CoreCoord(0, 1), CoreCoord(11, 9)), CoreRange(CoreCoord(4, 0), CoreCoord(5, 0))});
     } else {
         // Split the rectangular senders between the two edges. Each K half
         // keeps contiguous row and weight multicasts. F1 moves one row closer
         // to the middle on the eight-step schedule. Order is F0, F1, B0, B1.
-        plan->shift_lower_half = plan->transport_mask != 0;
-        plan->edge_finish = plan->shift_lower_half && one_block && long_rows &&
-                            plan->geometry.finished_ring_pages == 6 &&
-                            capacity_bytes >= 14 * 8 * kFp32TileBytes + 48 * kBf16TileBytes;
+        plan->edge_finish = plan->shift_lower_half() && one_block && long_rows &&
+                            plan->geometry.finished_ring_pages == 6 && capacity_bytes >= finish_bytes;
         const uint32_t half_rows = engine_rows / 2;
         const std::array<uint32_t, 4> edge_rows = {0, short_rows ? 9u : 8u, 5, 2};
         const std::array<uint32_t, 4> port_rows =
-            plan->shift_lower_half
+            plan->shift_lower_half()
                 ? edge_rows
                 : std::array<uint32_t, 4>{
                       engine_rows / 10, 3 * engine_rows / 10, 6 * engine_rows / 10, 8 * engine_rows / 10};
@@ -630,13 +589,13 @@ std::shared_ptr<const TailEnginePlan> make_tail_engine_plan(
             for (uint32_t link = 0; link < 2; ++link) {
                 const uint32_t row = port_rows[2 * direction_index + link];
                 const CoreCoord core(
-                    plan->shift_lower_half ? (row < half_rows ? engine_columns : 0) : engine_columns, row);
+                    plan->shift_lower_half() ? (row < half_rows ? engine_columns : 0) : engine_columns, row);
                 plan->ports[{direction_index == 0 ? TailDirection::Forward : TailDirection::Backward, link}] = core;
                 ranges.emplace_back(core, core);
             }
         }
         plan->port_cores = CoreRangeSet(ranges);
-        if (plan->shift_lower_half) {
+        if (plan->shift_lower_half()) {
             plan->engine_cores = CoreRangeSet(std::vector<CoreRange>{
                 CoreRange(CoreCoord(0, 0), CoreCoord(engine_columns - 1, half_rows - 1)),
                 CoreRange(CoreCoord(1, half_rows), CoreCoord(engine_columns, engine_rows - 1))});
