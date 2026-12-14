@@ -1,0 +1,28 @@
+{
+ "sets": {
+  "vA": {
+   "prompt": "@/mnt/raid/smarton/fasth3-t1793/in/voice/prompt.txt",
+   "first": "/mnt/raid/smarton/fasth3-t1793/in/voice/first.png",
+   "last": "/mnt/raid/smarton/fasth3-t1793/in/voice/last.png",
+   "voice": "/mnt/raid/smarton/fasth3-t1793/in/voice/voice.wav"
+  }
+ },
+ "clips": [
+  {
+   "kind": "voice",
+   "tag": "warm",
+   "set": "vA",
+   "seed": 51,
+   "sync": 0,
+   "export": 0
+  },
+  {
+   "kind": "voice",
+   "tag": "voice_1",
+   "set": "vA",
+   "seed": 52,
+   "sync": 0,
+   "export": 0
+  }
+ ]
+}

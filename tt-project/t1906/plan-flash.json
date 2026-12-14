@@ -1,0 +1,58 @@
+{
+ "sets": {
+  "fA": {
+   "prompt": "@/mnt/raid/smarton/fasth3-t1793/in/voice/prompt.txt",
+   "first": "/mnt/raid/smarton/fasth3-t1793/in/voice/first.png",
+   "last": "/mnt/raid/smarton/fasth3-t1793/in/voice/last.png"
+  },
+  "fB": {
+   "prompt": "A cat sits beside a red postbox on a cobbled old-town street and watches people walk past. It stands up, stretches and trots along the pavement toward a bakery door while a bicycle rolls by in the background. A passerby says: \"Look at that, the cat is off to buy its own breakfast again.\" Late afternoon sun, steady tracking shot.",
+   "first": "/mnt/raid/smarton/fasth3-d30u08/t1857/in-B/first.png",
+   "last": "/mnt/raid/smarton/fasth3-d30u08/t1857/in-B/last.png"
+  },
+  "fC": {
+   "prompt": "A cat walks slowly between rows of potted plants in a garden center and stops to sniff a tall fern. Sunlight falls through the glass roof and a watering can drips beside the path. A gardener off screen says: \"Mind the seedlings, little one, they only came in this morning.\" The cat looks up and then walks on. Bright daylight, slow dolly shot.",
+   "first": "/mnt/raid/smarton/fasth3-d30u08/t1857/in-A/first.png",
+   "last": "/mnt/raid/smarton/fasth3-d30u08/t1857/in-A/last.png"
+  },
+  "fD": {
+   "prompt": "A cat pads along a quiet greenhouse aisle, brushes against a clay pot and pauses under a hanging basket of ivy. Water drips from a hose onto the stone floor and a radio plays softly somewhere behind the shelves. A woman's voice says: \"There you are, I wondered who had been rearranging my tomatoes.\" The cat blinks and strolls away. Soft daylight, gentle handheld shot.",
+   "first": "/mnt/raid/smarton/fasth3-d30u08/t1901/in/D/first.png",
+   "last": "/mnt/raid/smarton/fasth3-d30u08/t1901/in/D/last.png"
+  }
+ },
+ "clips": [
+  {
+   "kind": "fl",
+   "tag": "warm",
+   "set": "fA",
+   "seed": 51,
+   "sync": 0,
+   "export": 0
+  },
+  {
+   "kind": "fl",
+   "tag": "fl_1",
+   "set": "fB",
+   "seed": 53,
+   "sync": 0,
+   "export": 0
+  },
+  {
+   "kind": "fl",
+   "tag": "fl_2",
+   "set": "fC",
+   "seed": 55,
+   "sync": 0,
+   "export": 0
+  },
+  {
+   "kind": "fl",
+   "tag": "fl_3",
+   "set": "fD",
+   "seed": 58,
+   "sync": 0,
+   "export": 0
+  }
+ ]
+}
