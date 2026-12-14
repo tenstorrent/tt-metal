@@ -74,7 +74,8 @@ void run_kernel(RUNTIME_PARAMETERS params)
     const std::uint32_t num_sections  = dest_section_count(TILE_CNT, section_tiles);
 
     // compute_kernel_hw_startup work: production runs it before the op's init, so it stays out of INIT.
-    _llk_unpack_configure_unary_<UNPACKER_ENGINE_SEL>(static_cast<DataFormat>(formats.unpack_A_dst));
+    _llk_unpack_configure_binary_<p_unpacr::UNP_A, p_unpacr::UNP_B>(
+        static_cast<DataFormat>(formats.unpack_A_dst), static_cast<DataFormat>(formats.unpack_A_dst));
     _llk_unpack_dest_init_();
     {
         START_PERF_MEASURE("INIT")
