@@ -91,3 +91,22 @@ Next step, exactly:
 - Box: yyz2-d30u08 (the 40 GB card file, weight cache, voices and build are only there).
 - Next: finish send1856.sh + rows1856.py, stage, lint, send detached (`ttp detach t1856-ab --step none --idle-ok ...`),
   hand off `waiting`; then rows -> stop rule (< 0.03 s: no push) -> checks, ponytail, note to ltx-rt-mac, `ttp push`.
+
+## 23:57 PST 12-13: job sent (second try), checks queued
+
+- First send (detach `t1856-ab`, 23:50 PST) ended with exit 75 before any broker job: my sender carried task 1833's
+  `fasth3-checks-spill-pre` gate, and it refused on host load (73.1 on 64 cores; line 48). The spec says "no load bar",
+  so the sender now treats the load line as a log line only (all other reasons still stop it). Nothing ran on the box.
+- Second send: `ttp detach ... t1856-ab2 -- tt-project/t1856/send1856.sh` at 23:56 PST.
+  log `tt-project/state/runs/7242/t1856-ab2.log`, rc `.../t1856-ab2.rc`
+  retry_when: `/home/smarton/fasth3/tt-metal/tt-project/harness/bin/ttp detach --check /home/smarton/fasth3/tt-metal/tt-project/state/runs/7242/t1856-ab2.rc`
+  results land in `/home/smarton/fasth3/data/t1856/out/ab/` (`read.txt` has the ROWS lines; `sent` has "TAG ID").
+- Picker at 23:51 PST picked yyz2-c21u08 (wait 0 s); I stay on yyz2-d30u08: the 40 GB card file, its weight cache, the
+  voices and the build are only there (copy + weight build on c21u08 is over 10 minutes of queue time), and message
+  5668 calls c21u08 rows suspect until tt-buddy's reset.
+- `ttp checks --detach --target origin/ltx-rt` runs from `tmp/land` on bd5ff4ccf50e: `runs/7242/checks.out`, `checks.rc`
+  (queued for a host slot at 23:53 PST). `ttp slop --diff`: one new duplicate name (`_rope_tables` also in
+  models/demos/gemma4/tt/dflash_drafter.py, another model), magic +4.
+- Next: ponytail lane (opus) on `tmp/land.diff`; when the rc file exists read `out/ab/read.txt`; stop rule (saved under
+  0.03 s on changed clips, or a byte difference: no push); else note to ltx-rt-mac, then `ttp push --detach` from the
+  land branch (switch only after the sender ended), serve line, note to sulphur, gap row, clean-up, result.json.

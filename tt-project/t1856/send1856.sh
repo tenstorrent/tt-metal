@@ -42,8 +42,8 @@ fi
 send() { # one broker job; prints "TAG ID" into $O/sent
   timeout 60 python3 /home/smarton/tt-buddy-work/tt-project/harness/bin/beanfield-pick --json > $O/log/pick.json 2>&1; say "picker: $(head -c 300 $O/log/pick.json | tr '\n' ' ')"
   $P/harness/bin/fasth3-checks-spill-pre $BOX > $O/log/pre.txt 2>&1 || {
-    grep -q "a FastH3 device job holds $BOX's lock" $O/log/pre.txt || { say "fasth3-checks-spill-pre refuses the box: $(tail -n 1 $O/log/pre.txt)"; return 75; }
-    say "fasth3-checks-spill-pre names only another FastH3 task's lock: sent through the broker, which orders the jobs"; }
+    grep -q -E "a FastH3 device job holds $BOX's lock|the 1-minute load of [a-z0-9]+ is [0-9.]+, at or over the line" $O/log/pre.txt || { say "fasth3-checks-spill-pre refuses the box: $(tail -n 1 $O/log/pre.txt)"; return 75; }
+    say "fasth3-checks-spill-pre names only a FastH3 lock or the load line (the spec: no load bar; the broker orders the jobs): $(tail -n 1 $O/log/pre.txt | cut -c1-200)"; }
   timeout 40 $TTP occupancy $BOX --step test > $O/log/occ.txt 2>&1 || { say "occupancy says stay off: $(tail -n 1 $O/log/occ.txt)"; return 75; }
   FASTH3_LINT_CALLER=$HERE/send1856.sh bash $P/harness/templates/device-lint.sh $BOX --timeout 600 t1856 bash $T/bin/job1856.sh run $LABEL > $O/log/lint.txt 2>&1 \
     || { c=$?; say "device-lint refuses (exit $c): $(tail -n 1 $O/log/lint.txt | cut -c1-300)"; [ $c = 75 ] && return 75; return 6; }
