@@ -21,6 +21,7 @@ import ttnn
 from models.experimental.llama32_1b_quasar.tests.ops import op_utils as U
 
 
+@U.xfail_on_quasar("ttnn.add has no Quasar port yet; prototype_ops/test_add.py covers the Quasar copy")
 @U.with_default_mesh()
 @pytest.mark.parametrize(
     "shape",
