@@ -1,13 +1,18 @@
 # SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
 # SPDX-License-Identifier: Apache-2.0
 
-"""The eager image splice on TtPrefillTransformer's first rank (Mistral Large 4), as Kimi-K3's transformer does it.
+"""The image splice on TtPrefillTransformer's first rank (Mistral Large 4), eager or traced, as Kimi-K3's transformer
+does it.
 
 TtPrefillTransformer embeds with DeepSeek's 1D ``TtParallelEmbedding``, as Kimi does: the full vocabulary is on every SP
 rank, each rank looks up only its own positions, and there is no vocab reduce-scatter. So the splice is Kimi's
 by-position one (``KimiMediaSplice``, on ``models/demos/common/prefill/media/splice.py``), fed by the shared fetch
 (``media/fetch.py``). The image rows are an encoder service's stored value in the format of
 ``kimi_k3_moonvit_v2/service/format.py``: a 16-byte "image" header, then ``n`` bf16 rows of width ``hidden``.
+
+Traced (enable_traced_media): fixed MediaSpliceBuffers are allocated before the runtime's warm passes and capture, and
+every traced forward records their splice after the embedding; the runtime stages each forward's rows (or clears the
+previous forward's) on the same command queue before the replay. A model without them records nothing.
 
 The runtime trusts the refs' positions: the runner checks each ref against its chunk's bounds (``validate_media_refs``),
 and the engine that tokenized the prompt placed the placeholders.
@@ -29,20 +34,23 @@ from models.experimental.kimi_k3_moonvit_v2.service import format as media_forma
 
 
 class ByPositionMediaSplicing:
-    """The eager splice on a transformer that embeds with ``TtParallelEmbedding`` (``self.embed``) on its first rank.
+    """The splice on a transformer that embeds with ``TtParallelEmbedding`` (``self.embed``) on its first rank.
 
     The host reads ``mesh_device``, ``sp_axis``, ``tp_axis``, ``is_first_rank``, ``is_balanced`` and ``embed``, and
     calls ``_init_media_splicing()`` in ``__init__``. Its runtime (TtMediaPrefillRuntime) sets
-    ``media_embedding_reader``, the one-shot ``media_refs_hook`` for a forward (the shared runtime's calls into
-    forward / forward_packed do not name media_refs) and ``chunk_failure_sink``.
+    ``media_embedding_reader``, the one-shot ``media_refs_hook`` for an eager forward (the shared runtime's calls into
+    forward / forward_packed do not name media_refs) and ``chunk_failure_sink``, and under trace calls
+    ``enable_traced_media`` before compile() and stages ``traced_media`` before each replay.
 
-    The class defaults leave a model that takes no media (or one built without ``__init__``) splicing nothing.
+    The class defaults leave a model that takes no media (or one built without ``__init__``) splicing nothing, eager
+    or traced: with ``traced_media`` None a traced forward records no splice op.
     """
 
     media_embedding_reader = None
     media_refs_hook = None
     chunk_failure_sink = None
     _media_splice = None
+    traced_media = None
 
     def _init_media_splicing(self) -> None:
         # First rank only. None leaves the token embedding as-is.
@@ -52,6 +60,8 @@ class ByPositionMediaSplicing:
         self.chunk_failure_sink = None
         self.media_failures = Counter()
         self._media_splice = None
+        # The traced splice's persistent buffers (enable_traced_media), or None: then a traced forward splices nothing.
+        self.traced_media = None
 
     def _take_media_hook(self, media_refs):
         """The runtime's one-shot ``media_refs_hook``, or the explicit argument. The hook is cleared first, so a
@@ -106,6 +116,43 @@ class ByPositionMediaSplicing:
         out = self._media_splice.apply(hidden, chunks, media_refs, rows_of=rows_of)
         report_failed(chunks, failed, self.chunk_failure_sink, self.media_failures)
         return out
+
+    def enable_traced_media(self, s_total: int) -> None:
+        """Allocate the traced splice's persistent buffers for a forward of ``s_total`` positions (one chunk, or a
+        packed forward's chunks). First rank only, block-cyclic only, and before the runtime's warm passes and capture:
+        a buffer allocated after a capture can land on the trace's intermediates, and the warm pass compiles the splice
+        against these buffers. Idempotent."""
+        if not self.is_first_rank:
+            raise ValueError("media is spliced on the first rank only")
+        if self.is_balanced:
+            raise ValueError("a media splice needs the block-cyclic layout; is_balanced=True does not take media")
+        if self.traced_media is None:
+            shape = tuple(self.mesh_device.shape)
+            self.traced_media = KimiMediaSplice(
+                self.mesh_device,
+                hidden=self.embed.emb_dim,
+                sp=shape[self.sp_axis],
+                mesh_shape=shape,
+                sp_axis=self.sp_axis,
+                tp_axis=self.tp_axis,
+                reader=self.media_embedding_reader,
+                s_total=s_total,
+            )
+
+    def _splice_traced(self, hidden):
+        """A traced forward's embedding with the staged rows spliced in (the ops its capture records), or ``hidden``
+        itself when this model has no traced splice. Frees ``hidden`` when it splices."""
+        if self.traced_media is None:
+            return hidden
+        out = self.traced_media.splice(hidden)
+        ttnn.deallocate(hidden)
+        return out
+
+    def release_traced_media(self) -> None:
+        """Free the traced splice's buffers, after the traces that read them are released. Idempotent."""
+        traced, self.traced_media = self.traced_media, None
+        if traced is not None:
+            traced.release()
 
     def warm_media(self, refs, chunk_size: int, n_chunks: int) -> None:
         """Compile the splice: embed zeros, splice zero rows, free the result. Does not run the layers or read the
