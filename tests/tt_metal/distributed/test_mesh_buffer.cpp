@@ -59,6 +59,7 @@
 #include <tt-metalium/workload/program.hpp>
 #include <tt-metalium/vocabulary/shape2d.hpp>
 #include <tt-metalium/experimental/pinned_memory.hpp>
+#include <tt-metalium/experimental/shard_data_transfer.hpp>
 #include <tt-metalium/memory/utils/memory_pin.hpp>
 #include <tt-metalium/memory/buffer/host_buffer.hpp>
 #include "tests/tt_metal/tt_metal/common/host_transfer_stats_scope.hpp"
@@ -1326,6 +1327,47 @@ TEST_F(MeshBufferTestSuite, EnqueueReadShardsWithPinnedMemoryFullRange) {
     std::vector<uint32_t> dst_aligned(dst_ptr_aligned, dst_ptr_aligned + (bytes_per_device / sizeof(uint32_t)));
 
     EXPECT_EQ(dst_aligned, src);
+}
+
+TEST_F(MeshBufferTestSuite, EnqueueWriteShardsWithHostPageStride) {
+    // Writes the second half of each double-width host row to consecutive pages 20..4019 of every shard, with pages
+    // that are aligned (64 bytes) and not (48 bytes). Each strided write is over 128 KB, so dispatch splits it into
+    // several commands.
+    constexpr uint32_t num_pages = 4096, first_page = 20, written_pages = 4000;
+    for (uint32_t page_words : {16u, 12u}) {
+        const uint32_t page_size = page_words * sizeof(uint32_t);
+        DeviceLocalBufferConfig per_device_buffer_config{
+            .page_size = page_size, .buffer_type = BufferType::DRAM, .bottom_up = true};
+        ReplicatedBufferConfig global_buffer_config{.size = num_pages * page_size};
+        auto mesh_buffer = MeshBuffer::create(global_buffer_config, per_device_buffer_config, mesh_device_.get());
+
+        std::vector<uint32_t> rows(written_pages * 2 * page_words);
+        std::iota(rows.begin(), rows.end(), 0);
+        std::vector<uint32_t> expected(num_pages * page_words, 0);
+        for (uint32_t i = 0; i < written_pages; i++) {
+            std::copy_n(
+                rows.begin() + ((i * 2 + 1) * page_words),
+                page_words,
+                expected.begin() + ((first_page + i) * page_words));
+        }
+
+        auto& cq = mesh_device_->mesh_command_queue();
+        std::vector<uint32_t> zeros(expected.size(), 0);
+        for (const auto& coord : MeshCoordinateRange(mesh_device_->shape())) {
+            auto clear =
+                ShardDataTransfer{coord}.host_data(zeros.data()).region(BufferRegion(0, num_pages * page_size));
+            auto write = ShardDataTransfer{coord}
+                             .host_data(rows.data() + page_words)
+                             .region(BufferRegion(first_page * page_size, written_pages * page_size));
+            experimental::ShardDataTransferSetHostPageStride(write, 2 * page_size);
+            cq.enqueue_write_shards(mesh_buffer, {clear}, /*blocking=*/false);
+            cq.enqueue_write_shards(mesh_buffer, {write}, /*blocking=*/false);
+
+            std::vector<uint32_t> dst(expected.size());
+            cq.enqueue_read_shards({ShardDataTransfer{coord}.host_data(dst.data())}, mesh_buffer, /*blocking=*/true);
+            EXPECT_EQ(dst, expected) << "page size " << page_size << ", shard " << coord;
+        }
+    }
 }
 
 TEST_F(MeshBufferTestSuite, EnqueueReadWithDistributedHostBufferAndPinnedMemory) {

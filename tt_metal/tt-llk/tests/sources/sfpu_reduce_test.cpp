@@ -2,7 +2,6 @@
 //
 // SPDX-License-Identifier: Apache-2.0
 
-#include <algorithm>
 #include <cstdint>
 #include <cstdio>
 #include <type_traits>
@@ -20,8 +19,6 @@ std::uint32_t unp_cfg_context          = 0;
 std::uint32_t pack_sync_tile_dst_ptr   = 0;
 std::uint32_t math_sync_tile_dst_index = 0;
 
-static constexpr std::uint32_t MAX_TILES_DEST = is_fp32_dest_acc_en ? 4 : 8;
-
 // L1_TO_L1 is the functional path for this three-TRISC kernel. Perf runs may isolate the
 // unpack, math, or pack threads, but there is no separate SFPU thread.
 static_assert(PERF_RUN_TYPE != PerfRunType::SFPU_ISOLATE, "SFPU_ISOLATE requires a dedicated SFPU thread");
@@ -33,13 +30,22 @@ static_assert(PERF_RUN_TYPE != PerfRunType::SFPU_ISOLATE, "SFPU_ISOLATE requires
 #include "params.h"
 
 template <typename Params, typename Formats>
-void run_l1_to_l1_unpack(const Params& params, const Formats& formats)
+void run_l1_to_l1_unpack([[maybe_unused]] const Params& params, const Formats& formats)
 {
-    const std::uint32_t num_total_tiles = params.NUM_TILES_IN_BLOCK * params.NUM_BLOCKS;
-    for (std::uint32_t tile = 0; tile < num_total_tiles; ++tile)
+#ifndef SPEED_OF_LIGHT
+    const std::uint32_t LOOP_FACTOR        = params.LOOP_FACTOR;
+    const std::uint32_t NUM_BLOCKS         = params.NUM_BLOCKS;
+    const std::uint32_t NUM_TILES_IN_BLOCK = params.NUM_TILES_IN_BLOCK;
+    const Operand& buffer_A                = params.buffer_A;
+#endif
+    const std::uint32_t num_total_tiles = NUM_TILES_IN_BLOCK * NUM_BLOCKS;
+    for (std::uint32_t loop = 0; loop < LOOP_FACTOR; ++loop)
     {
-        _llk_unpack_A_<BroadcastType::NONE, false, EltwiseBinaryReuseDestType::NONE, unpack_to_dest>(
-            L1_ADDRESS(params.buffer_A[tile]), formats.unpack_A_src, formats.unpack_A_dst);
+        for (std::uint32_t tile = 0; tile < num_total_tiles; ++tile)
+        {
+            _llk_unpack_A_<BroadcastType::NONE, false, EltwiseBinaryReuseDestType::NONE, unpack_to_dest>(
+                L1_ADDRESS(buffer_A[tile]), formats.unpack_A_src, formats.unpack_A_dst);
+        }
     }
 }
 
@@ -50,9 +56,10 @@ void run_kernel(RUNTIME_PARAMETERS params)
 #endif
 
 #ifndef SPEED_OF_LIGHT
-    const std::uint32_t LOOP_FACTOR = params.LOOP_FACTOR;
-    const std::uint32_t TILE_CNT    = params.TILE_CNT;
-    const std::uint32_t num_faces   = params.num_faces;
+    const std::uint32_t LOOP_FACTOR        = params.LOOP_FACTOR;
+    const std::uint32_t NUM_BLOCKS         = params.NUM_BLOCKS;
+    const std::uint32_t NUM_TILES_IN_BLOCK = params.NUM_TILES_IN_BLOCK;
+    const std::uint32_t num_faces          = params.num_faces;
 #endif
     {
         START_PERF_MEASURE("INIT")
@@ -63,16 +70,16 @@ void run_kernel(RUNTIME_PARAMETERS params)
             formats.unpack_B_dst,
             FACE_R_DIM,
             FACE_R_DIM,
-            num_faces /* num_faces_A */,
-            num_faces /* num_faces_B */);
+            num_faces /*num_faces_A*/,
+            num_faces /*num_faces_B*/);
         _llk_unpack_A_init_<BroadcastType::NONE, false, EltwiseBinaryReuseDestType::NONE, unpack_to_dest>(
-            0 /* transpose_of_faces */, 0 /* within_face_16x16_transpose */, ckernel::DEFAULT_TENSOR_SHAPE, formats.unpack_A_src, formats.unpack_A_dst);
+            0 /*transpose_of_faces*/, 0 /*within_face_16x16_transpose*/, ckernel::DEFAULT_TENSOR_SHAPE, formats.unpack_A_src, formats.unpack_A_dst);
         PROFILER_SYNC();
     }
     {
         START_PERF_MEASURE("TILE_LOOP")
 
-        if constexpr (PERF_RUN_TYPE == PerfRunType::L1_TO_L1)
+        if constexpr (PERF_RUN_TYPE == PerfRunType::L1_TO_L1 || PERF_RUN_TYPE == PerfRunType::UNPACK_ISOLATE)
         {
             run_l1_to_l1_unpack(params, formats);
         }
@@ -82,19 +89,9 @@ void run_kernel(RUNTIME_PARAMETERS params)
         }
         else if constexpr (PERF_RUN_TYPE == PerfRunType::MATH_ISOLATE)
         {
-            _perf_unpack_stream_set_valid<true, false, PERF_RUN_TYPE>(TILE_CNT * LOOP_FACTOR);
+            // One SrcA valid per tile the math loop counts (sfpu_reduce_block clears them).
+            _perf_unpack_stream_set_valid<true, false, PERF_RUN_TYPE>(NUM_BLOCKS * NUM_TILES_IN_BLOCK * LOOP_FACTOR);
             return;
-        }
-        else if constexpr (PERF_RUN_TYPE == PerfRunType::UNPACK_ISOLATE)
-        {
-            for (std::uint32_t loop = 0; loop < LOOP_FACTOR; ++loop)
-            {
-                for (std::uint32_t tile = 0; tile < TILE_CNT; ++tile)
-                {
-                    _llk_unpack_A_<BroadcastType::NONE, false, EltwiseBinaryReuseDestType::NONE, unpack_to_dest>(
-                        PERF_ADDRESS(PERF_INPUT_A, tile), formats.unpack_A_src, formats.unpack_A_dst);
-                }
-            }
         }
         PROFILER_SYNC();
     }
@@ -107,25 +104,108 @@ void run_kernel(RUNTIME_PARAMETERS params)
 #include "ckernel_sfpu.h"
 #include "llk_lib_math_wrappers.h"
 #include "llk_math_eltwise_unary_sfpu.h"
+#include "llk_math_eltwise_unary_sfpu_params.h"
 #include "llk_sfpu/ckernel_sfpu_reduce.h"
+#include "llk_sfpu/llk_math_eltwise_unary_sfpu_macros.h"
 #include "params.h"
 
 using namespace ckernel;
 using namespace ckernel::sfpu;
 
-template <DataFormat MathFormat, DataFormat PackFormat, typename Params, typename Formats>
-void run_l1_to_l1_math(const Params& params, const Formats& formats)
+// sfpu_reduce_init: the op's common SFPU init, then init_reduce.
+template <DataFormat MathFormat>
+inline void sfpu_reduce_init()
 {
-    const std::uint32_t num_blocks         = params.NUM_BLOCKS;
-    const std::uint32_t num_tiles_in_block = params.NUM_TILES_IN_BLOCK;
+    _llk_math_eltwise_unary_sfpu_init_<SfpuType::reduce>();
+    ckernel::sfpu::init_reduce<POOL_TYPE, MathFormat, is_fp32_dest_acc_en>();
+}
 
-    if (REDUCE_DIM == ReduceDim::REDUCE_COL)
+// One reduce of the Dest tile at dst_index.
+// Direct leaves the SFPU section open for sfpu_reduce_block to close once per block. Api calls through
+// SFPU_UNARY_CALL like sfpu_reduce; ApiReinit also re-runs sfpu_reduce_init before each call.
+template <DataFormat MathFormat, DataFormat PackFormat>
+inline void sfpu_reduce_call(const std::uint32_t dst_index, const std::uint32_t block_ct_dim, const std::uint32_t block_rt_dim)
+{
+    if constexpr (SFPU_REDUCE_API_DISPATCH)
     {
-        // Column reduction can be done block by block
-        for (std::uint32_t block = 0; block < num_blocks; ++block)
+        if constexpr (SFPU_REDUCE_REINIT_PER_CALL)
+        {
+            sfpu_reduce_init<MathFormat>();
+        }
+        SFPU_UNARY_CALL(
+            dest_sync,
+            is_fp32_dest_acc_en,
+            calculate_reduce,
+            (POOL_TYPE, REDUCE_DIM, MathFormat, is_fp32_dest_acc_en, PackFormat),
+            dst_index,
+            VectorMode::RC_custom,
+            block_ct_dim,
+            block_rt_dim);
+    }
+    else
+    {
+        _llk_math_eltwise_sfpu_start_(dst_index);
+        ckernel::sfpu::calculate_reduce<POOL_TYPE, REDUCE_DIM, MathFormat, is_fp32_dest_acc_en, PackFormat>(block_ct_dim, block_rt_dim);
+    }
+}
+
+// The SFPU work on one Dest block, shared by L1_TO_L1 and MATH_ISOLATE. A column reduce runs once
+// per tile on that tile's Dest index. A row reduce needs the whole block in Dest (one block) and
+// reduces it in one call. MATH_ISOLATE clears one mock SrcA valid per tile to pace against the
+// unpack mock.
+template <DataFormat MathFormat, DataFormat PackFormat, bool clear_source_valids>
+inline void sfpu_reduce_block(const std::uint32_t num_tiles_in_block)
+{
+    for (std::uint32_t tile = 0; tile < num_tiles_in_block; ++tile)
+    {
+        LLK_ASSERT(
+            (tile < get_dest_max_tiles<dest_sync, is_fp32_dest_acc_en, DstTileShape::Tile32x32>()), "Block tile index exceeds maximum destination tiles");
+        const bool reduces = (REDUCE_DIM == ReduceDim::REDUCE_COL) || (tile == 0);
+        if constexpr (REDUCE_DIM == ReduceDim::REDUCE_COL)
+        {
+            sfpu_reduce_call<MathFormat, PackFormat>(tile, 1 /*block_ct_dim*/, 1 /*block_rt_dim*/);
+        }
+        else if (tile == 0)
+        {
+            sfpu_reduce_call<MathFormat, PackFormat>(0 /*dst_index*/, BLOCK_CT_DIM, BLOCK_RT_DIM);
+        }
+        if constexpr (clear_source_valids)
+        {
+            if (reduces)
+            {
+                // A reduce just ran, which gives the unpack mock time to publish this valid.
+                TTI_CLEARDVALID(1, 0);
+            }
+            else
+            {
+                // A row block's remaining tiles skip the reduce, so wait for each valid.
+                _perf_math_loop_clear_valid<true, false>(1);
+            }
+        }
+    }
+    if constexpr (!SFPU_REDUCE_API_DISPATCH)
+    {
+        _llk_math_eltwise_sfpu_done_();
+    }
+}
+
+template <DataFormat MathFormat, DataFormat PackFormat, typename Params, typename Formats>
+void run_l1_to_l1_math([[maybe_unused]] const Params& params, const Formats& formats)
+{
+#ifndef SPEED_OF_LIGHT
+    const std::uint32_t LOOP_FACTOR        = params.LOOP_FACTOR;
+    const std::uint32_t NUM_BLOCKS         = params.NUM_BLOCKS;
+    const std::uint32_t NUM_TILES_IN_BLOCK = params.NUM_TILES_IN_BLOCK;
+#endif
+    // Row reduction requires all tiles in destination at once
+    LLK_ASSERT(REDUCE_DIM == ReduceDim::REDUCE_COL || NUM_BLOCKS == 1, "Row reduction requires all tiles in one block");
+
+    for (std::uint32_t loop = 0; loop < LOOP_FACTOR; ++loop)
+    {
+        for (std::uint32_t block = 0; block < NUM_BLOCKS; ++block)
         {
             _llk_math_wait_for_dest_available_<dest_sync>();
-            for (std::uint32_t tile = 0; tile < num_tiles_in_block; ++tile)
+            for (std::uint32_t tile = 0; tile < NUM_TILES_IN_BLOCK; ++tile)
             {
                 LLK_ASSERT(
                     (tile < get_dest_max_tiles<dest_sync, is_fp32_dest_acc_en, DstTileShape::Tile32x32>()),
@@ -133,52 +213,9 @@ void run_l1_to_l1_math(const Params& params, const Formats& formats)
                 _llk_math_eltwise_unary_datacopy_<DataCopyType::A2D, dest_sync, is_fp32_dest_acc_en, BroadcastType::NONE, unpack_to_dest>(
                     tile, formats.math, formats.math);
             }
-
-            for (std::uint32_t tile = 0; tile < num_tiles_in_block; ++tile)
-            {
-                LLK_ASSERT(
-                    (tile < get_dest_max_tiles<dest_sync, is_fp32_dest_acc_en, DstTileShape::Tile32x32>()),
-                    "Block tile index exceeds maximum destination tiles");
-                _llk_math_eltwise_sfpu_start_(tile);
-                ckernel::sfpu::calculate_reduce<POOL_TYPE, REDUCE_DIM, MathFormat, is_fp32_dest_acc_en, PackFormat>();
-            }
-
-            _llk_math_eltwise_sfpu_done_();
+            sfpu_reduce_block<MathFormat, PackFormat, false>(NUM_TILES_IN_BLOCK);
             _llk_math_dest_section_done_<dest_sync, is_fp32_dest_acc_en>();
         }
-    }
-    else if (REDUCE_DIM == ReduceDim::REDUCE_ROW)
-    {
-        // Row reduction requires all tiles in destination at once
-        LLK_ASSERT(num_blocks == 1, "Row reduction requires all tiles in one block");
-        _llk_math_wait_for_dest_available_<dest_sync>();
-        for (std::uint32_t i = 0; i < num_tiles_in_block * num_blocks; ++i)
-        {
-            LLK_ASSERT(
-                (i < get_dest_max_tiles<dest_sync, is_fp32_dest_acc_en, DstTileShape::Tile32x32>()), "Block tile index exceeds maximum destination tiles");
-            _llk_math_eltwise_unary_datacopy_<DataCopyType::A2D, dest_sync, is_fp32_dest_acc_en, BroadcastType::NONE, unpack_to_dest>(
-                i, formats.math, formats.math);
-        }
-
-        _llk_math_eltwise_sfpu_start_(0);
-        ckernel::sfpu::calculate_reduce<POOL_TYPE, REDUCE_DIM, MathFormat, is_fp32_dest_acc_en, PackFormat>(BLOCK_CT_DIM, BLOCK_RT_DIM);
-
-#ifdef ADD_TOP_ROW
-        _llk_math_eltwise_binary_sfpu_init_<SfpuType::add_top_row>();
-        _llk_math_eltwise_sfpu_start_(0);
-        ckernel::sfpu::_init_add_top_row_();
-
-        for (int i = 1; i < num_tiles_in_block * num_blocks; ++i)
-        {
-            LLK_ASSERT(
-                (i < get_dest_max_tiles<dest_sync, is_fp32_dest_acc_en, DstTileShape::Tile32x32>()), "Block tile index exceeds maximum destination tiles");
-            // Add the top rows of all the tiles we reduced in dst register
-            ckernel::sfpu::_calculate_add_top_row_<MathFormat>(0, i, 0); // accumulate the result in tile at index 0
-        }
-#endif
-
-        _llk_math_eltwise_sfpu_done_();
-        _llk_math_dest_section_done_<dest_sync, is_fp32_dest_acc_en>();
     }
 }
 
@@ -188,21 +225,20 @@ void run_kernel(RUNTIME_PARAMETERS params)
     const FormatConfig& formats = params.formats;
 #endif
 #ifndef SPEED_OF_LIGHT
-    const std::uint32_t LOOP_FACTOR = params.LOOP_FACTOR;
-    const std::uint32_t TILE_CNT    = params.TILE_CNT;
+    const std::uint32_t LOOP_FACTOR        = params.LOOP_FACTOR;
+    const std::uint32_t NUM_BLOCKS         = params.NUM_BLOCKS;
+    const std::uint32_t NUM_TILES_IN_BLOCK = params.NUM_TILES_IN_BLOCK;
+    const std::uint32_t num_faces          = params.num_faces;
 #endif
+    constexpr DataFormat math_format = static_cast<DataFormat>(formats.math);
+    constexpr DataFormat pack_format = static_cast<DataFormat>(formats.pack_dst);
     {
         START_PERF_MEASURE("INIT")
-        _llk_math_eltwise_unary_datacopy_init_wrapper_<
-            DataCopyType::A2D,
-            is_fp32_dest_acc_en,
-            BroadcastType::NONE,
-            false /* is_int_fpu_en */,
-            PackMode::Default>(ckernel::DEFAULT_TENSOR_SHAPE, formats.math);
+        _llk_math_eltwise_unary_datacopy_init_wrapper_<DataCopyType::A2D, is_fp32_dest_acc_en, BroadcastType::NONE, false /*is_int_fpu_en*/, PackMode::Default>(
+            ckernel::DEFAULT_TENSOR_SHAPE, formats.math);
         _llk_math_pack_sync_init_<dest_sync, is_fp32_dest_acc_en>();
         _llk_math_hw_configure_<is_fp32_dest_acc_en>(formats.math, formats.math);
-        _llk_math_eltwise_unary_sfpu_init_<SfpuType::reduce>();
-        ckernel::sfpu::init_reduce<POOL_TYPE, static_cast<DataFormat>(formats.math), is_fp32_dest_acc_en>();
+        sfpu_reduce_init<math_format>();
         PROFILER_SYNC();
     }
     {
@@ -210,57 +246,51 @@ void run_kernel(RUNTIME_PARAMETERS params)
 
         if constexpr (PERF_RUN_TYPE == PerfRunType::L1_TO_L1)
         {
-            run_l1_to_l1_math<static_cast<DataFormat>(formats.math), static_cast<DataFormat>(formats.pack_dst)>(params, formats);
+            run_l1_to_l1_math<math_format, pack_format>(params, formats);
         }
         else if constexpr (PERF_RUN_TYPE == PerfRunType::PACK_ISOLATE)
         {
             return;
         }
+        else if constexpr (PERF_RUN_TYPE == PerfRunType::UNPACK_ISOLATE && perf_mock_mop<PERF_RUN_TYPE>()) // Wormhole: one MOP stream (perf.h)
+        {
+            if (ckernel::math::is_32bit_input(formats.math, formats.math))
+            {
+                // Unpack to Dest: only the datacopy's per-tile Dest handshake, at the L1_TO_L1 Dest indices.
+                _perf_math_unpack_to_dest_handshakes(LOOP_FACTOR * NUM_BLOCKS /*loops*/, NUM_TILES_IN_BLOCK /*tiles*/, NUM_TILES_IN_BLOCK /*dst_count*/);
+            }
+            else
+            {
+                // UInt16 goes through SrcA, and the datacopy clears SrcA and SrcB once per face.
+                _perf_math_stream_clear_valid<true, true, PERF_RUN_TYPE>(num_faces * NUM_TILES_IN_BLOCK * NUM_BLOCKS * LOOP_FACTOR);
+            }
+        }
         else if constexpr (PERF_RUN_TYPE == PerfRunType::UNPACK_ISOLATE)
         {
-            _perf_math_stream_clear_valid<true, false, PERF_RUN_TYPE>(TILE_CNT * LOOP_FACTOR);
-            return;
-        }
-        else if constexpr (PERF_RUN_TYPE == PerfRunType::MATH_ISOLATE)
-        {
-            _llk_math_eltwise_sfpu_start_(0);
+            // Blackhole keeps the real datacopy as the stand-in (its unpack-to-Dest handshake also zeroes
+            // Dest per face): the L1_TO_L1 datacopy without Dest sync.
             for (std::uint32_t loop = 0; loop < LOOP_FACTOR; ++loop)
             {
-                for (std::uint32_t tile = 0; tile < TILE_CNT; ++tile)
+                for (std::uint32_t block = 0; block < NUM_BLOCKS; ++block)
                 {
-                    if constexpr (REDUCE_DIM == ReduceDim::REDUCE_COL)
+                    for (std::uint32_t tile = 0; tile < NUM_TILES_IN_BLOCK; ++tile)
                     {
-                        // The column kernel reduces one tile per call, as in L1_TO_L1.
-                        ckernel::sfpu::calculate_reduce<
-                            POOL_TYPE,
-                            REDUCE_DIM,
-                            static_cast<DataFormat>(formats.math),
-                            is_fp32_dest_acc_en,
-                            static_cast<DataFormat>(formats.pack_dst)>();
-                    }
-                    else if (tile == 0)
-                    {
-                        // The row kernel reduces the whole block in one call, as in L1_TO_L1 and on Quasar.
-                        ckernel::sfpu::calculate_reduce<
-                            POOL_TYPE,
-                            REDUCE_DIM,
-                            static_cast<DataFormat>(formats.math),
-                            is_fp32_dest_acc_en,
-                            static_cast<DataFormat>(formats.pack_dst)>(BLOCK_CT_DIM, BLOCK_RT_DIM);
-                    }
-                    if (REDUCE_DIM == ReduceDim::REDUCE_COL || tile == 0)
-                    {
-                        // A reduce just ran, which gives the unpack mock time to publish this valid.
-                        TTI_CLEARDVALID(1, 0);
-                    }
-                    else
-                    {
-                        // A row block's remaining tiles skip the reduce, so wait for each valid.
-                        _perf_math_loop_clear_valid<true, false>(1);
+                        _llk_math_eltwise_unary_datacopy_<DataCopyType::A2D, dest_sync, is_fp32_dest_acc_en, BroadcastType::NONE, unpack_to_dest>(
+                            tile, formats.math, formats.math);
                     }
                 }
             }
-            _llk_math_eltwise_sfpu_done_();
+        }
+        else if constexpr (PERF_RUN_TYPE == PerfRunType::MATH_ISOLATE)
+        {
+            // The L1_TO_L1 blocks without Dest sync or the datacopy.
+            for (std::uint32_t loop = 0; loop < LOOP_FACTOR; ++loop)
+            {
+                for (std::uint32_t block = 0; block < NUM_BLOCKS; ++block)
+                {
+                    sfpu_reduce_block<math_format, pack_format, true>(NUM_TILES_IN_BLOCK);
+                }
+            }
         }
         PROFILER_SYNC();
     }
@@ -274,23 +304,38 @@ void run_kernel(RUNTIME_PARAMETERS params)
 #include "llk_pack_common.h"
 #include "params.h"
 
-template <typename Params>
-void run_l1_to_l1_pack(const Params& params)
+// The L1_TO_L1 pack loop. PACK_ISOLATE runs it without waiting for math, and releases each Dest
+// section only where PERF_PACK_SECTION_RELEASE asks (Wormhole), as tile_regs_release does.
+template <bool wait_for_math, typename Params>
+void run_l1_to_l1_pack([[maybe_unused]] const Params& params)
 {
-    const std::uint32_t num_blocks         = params.NUM_BLOCKS;
-    const std::uint32_t num_tiles_in_block = params.NUM_TILES_IN_BLOCK;
-
-    for (std::uint32_t block = 0; block < num_blocks; ++block)
+#ifndef SPEED_OF_LIGHT
+    const std::uint32_t LOOP_FACTOR        = params.LOOP_FACTOR;
+    const std::uint32_t NUM_BLOCKS         = params.NUM_BLOCKS;
+    const std::uint32_t NUM_TILES_IN_BLOCK = params.NUM_TILES_IN_BLOCK;
+    const Operand& buffer_Res              = params.buffer_Res;
+#endif
+    for (std::uint32_t loop = 0; loop < LOOP_FACTOR; ++loop)
     {
-        _llk_packer_wait_for_math_done_();
-        for (std::uint32_t tile = 0; tile < num_tiles_in_block; ++tile)
+        for (std::uint32_t block = 0; block < NUM_BLOCKS; ++block)
         {
-            std::uint32_t res_tile_idx = (block * num_tiles_in_block) + tile;
-            LLK_ASSERT(
-                (tile < get_dest_max_tiles<dest_sync, is_fp32_dest_acc_en, DstTileShape::Tile32x32>()), "Block tile index exceeds maximum destination tiles");
-            _llk_pack_<dest_sync, is_fp32_dest_acc_en, ckernel::PackMode::Default>(tile, L1_ADDRESS(params.buffer_Res[res_tile_idx]));
+            if constexpr (wait_for_math)
+            {
+                _llk_packer_wait_for_math_done_();
+            }
+            for (std::uint32_t tile = 0; tile < NUM_TILES_IN_BLOCK; ++tile)
+            {
+                std::uint32_t res_tile_idx = (block * NUM_TILES_IN_BLOCK) + tile;
+                LLK_ASSERT(
+                    (tile < get_dest_max_tiles<dest_sync, is_fp32_dest_acc_en, DstTileShape::Tile32x32>()),
+                    "Block tile index exceeds maximum destination tiles");
+                _llk_pack_<dest_sync, is_fp32_dest_acc_en, ckernel::PackMode::Default>(tile, L1_ADDRESS(buffer_Res[res_tile_idx]));
+            }
+            if constexpr (wait_for_math || PERF_PACK_SECTION_RELEASE)
+            {
+                _llk_pack_dest_section_done_<dest_sync, is_fp32_dest_acc_en>();
+            }
         }
-        _llk_pack_dest_section_done_<dest_sync, is_fp32_dest_acc_en>();
     }
 }
 
@@ -299,14 +344,10 @@ void run_kernel(RUNTIME_PARAMETERS params)
 #if defined(RUNTIME_FORMATS) && !defined(SPEED_OF_LIGHT)
     const FormatConfig& formats = params.formats;
 #endif
-#ifndef SPEED_OF_LIGHT
-    const std::uint32_t LOOP_FACTOR = params.LOOP_FACTOR;
-    const std::uint32_t TILE_CNT    = params.TILE_CNT;
-#endif
     {
         START_PERF_MEASURE("INIT")
-        _llk_pack_hw_configure_wrapper_<is_fp32_dest_acc_en, PackMode::Default>(formats.pack_src, formats.pack_dst, 16 * 16 * 4 /* tile_size */);
-        _llk_pack_init_wrapper_<PackMode::Default, false /* zero_output */>(formats.pack_dst);
+        _llk_pack_hw_configure_wrapper_<is_fp32_dest_acc_en, PackMode::Default>(formats.pack_src, formats.pack_dst, 16 * 16 * 4 /*tile_size*/);
+        _llk_pack_init_wrapper_<PackMode::Default, false /*zero_output*/>(formats.pack_dst);
         _llk_pack_dest_init_wrapper_<dest_sync, is_fp32_dest_acc_en, PackMode::Default>();
         PROFILER_SYNC();
     }
@@ -315,7 +356,7 @@ void run_kernel(RUNTIME_PARAMETERS params)
 
         if constexpr (PERF_RUN_TYPE == PerfRunType::L1_TO_L1)
         {
-            run_l1_to_l1_pack(params);
+            run_l1_to_l1_pack<true /*wait_for_math*/>(params);
         }
         else if constexpr (PERF_RUN_TYPE == PerfRunType::UNPACK_ISOLATE || PERF_RUN_TYPE == PerfRunType::MATH_ISOLATE)
         {
@@ -323,25 +364,7 @@ void run_kernel(RUNTIME_PARAMETERS params)
         }
         else if constexpr (PERF_RUN_TYPE == PerfRunType::PACK_ISOLATE)
         {
-            for (std::uint32_t loop = 0; loop < LOOP_FACTOR; ++loop)
-            {
-                for (std::uint32_t block_start = 0; block_start < TILE_CNT; block_start += MAX_TILES_DEST)
-                {
-                    const std::uint32_t block_tiles = std::min(TILE_CNT - block_start, MAX_TILES_DEST);
-                    for (std::uint32_t block_tile = 0; block_tile < block_tiles; ++block_tile)
-                    {
-                        LLK_ASSERT(
-                            (block_tile < get_dest_max_tiles<dest_sync, is_fp32_dest_acc_en, DstTileShape::Tile32x32>()),
-                            "Block tile index exceeds maximum destination tiles");
-                        _llk_pack_<dest_sync, is_fp32_dest_acc_en, ckernel::PackMode::Default>(block_tile, PERF_ADDRESS(PERF_OUTPUT, block_start + block_tile));
-                    }
-                    // Wormhole: release the dest section as production's tile_regs_release does, so every section starts with drained packers
-                    if constexpr (PERF_PACK_SECTION_RELEASE)
-                    {
-                        _llk_pack_dest_section_done_<DstSync::SyncHalf, is_fp32_dest_acc_en>();
-                    }
-                }
-            }
+            run_l1_to_l1_pack<false /*wait_for_math*/>(params);
         }
         PROFILER_SYNC();
     }

@@ -24,7 +24,7 @@
     ./tests/scripts/multihost/run_fabric_cpu_only_unit_tests.sh --group fabric-builder
   skus:
     cpu_medium:
-      timeout: 7
+      timeout: 16  # 400-807 s measured on cpu_medium
   team: scaleout
   budget_type: unit
   arch: wormhole_b0
@@ -158,7 +158,7 @@
   cmd: ./tests/scripts/multihost/run_fabric_cpu_only_unit_tests.sh --group bh-ring-stress
   skus:
     cpu_medium:
-      timeout: 74  # ~39 min measured; 6 min of its slack went to builder-inter-domain to stay in scaleout's budget
+      timeout: 65  # ~39 min measured; 15 min of its slack went to builder-inter-domain and bh-slices to stay in scaleout's budget
   team: scaleout
   budget_type: unit
   arch: wormhole_b0
