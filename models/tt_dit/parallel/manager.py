@@ -952,9 +952,9 @@ class CCLManager:
         return self._topologies[mesh_axis]
 
     def get_num_links(self, mesh_axis, op=None):
-        # A 2-device ring sends the neighbour both ways, each direction on its own links, and a pair has two.
+        # A 2-device ring sends the neighbour both ways, each direction on its own links: half the pair's links.
         if self._pair_ring(op, mesh_axis) and self.get_topology(mesh_axis, op) == ttnn.Topology.Ring:
-            return 1
+            return max(1, min(self.num_links, ttnn.get_num_links(self.mesh_device, mesh_axis) // 2))
         return self.num_links
 
     def _minimal_rs_topology(self, mesh_axis):
