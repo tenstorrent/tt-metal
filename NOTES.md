@@ -110,3 +110,59 @@ tt-buddy's clear note; yyz2-d35u02 takes no FastH3 device job while the serving 
   stop-rule check first (one forced-legacy call), then the four controls twice each, saving Q/K/V and outputs.
 - Coordinator updates 02:30 PST (order 5771, LightX2V job) and 02:53 PST (order 5779, Flash sparse reading from records):
   neither is this task's work; my device jobs go through the broker behind others.
+
+## 03:22 PST 12-14: controls driver staged, broker job 151 running (run 7305, hand-off `waiting`)
+
+Done since 03:02 PST
+- Driver commit `035315b42fcd`: `tt-project/t1874/ctl1874.py` (pytest file; loads task 1843's `drive1843.py` read only,
+  wraps `ttnn.transformer.ring_joint_scaled_dot_product_attention`, acts once on block 0 of forward 1),
+  `devjob1874.sh` (task 1843's devjob with my output folder and my driver), `stage1874.sh`, `collect1874.sh`.
+- Staged on the box: `/mnt/raid/smarton/fasth3-t1874/ctl1874.py`, `devjob1874.sh`; queue folder
+  `/mnt/raid/smarton/fasth3-d30u08/t1874` with `job.env` (`TT_METAL_HOME=/mnt/raid/smarton/fasth3-t1874/b/a29b7b89691c`).
+- Collect-only check with no device: `1 test collected` (`test_t1843[NOTSET-4x8]`).
+- Broker job 151 (tag `cand`, candidate build) submitted 03:13:09 PST, started 03:18:50 PST. Sender detached as
+  `t1874-cand`: log and rc in `tt-project/state/runs/7305/t1874-cand.{log,rc}`.
+  Command: `send.sh run yyz2-d30u08 1874 cand 570 "<what>" -- env T1843_OUTNAME=ctl-cand T1843_FEED_PACKED=ref-text-s42-bf16
+  T1843_SLOTS=0 T1843_MID=0 T1843_B0STEPS=0 T1843_BUILD=/mnt/raid/smarton/fasth3-t1874/b/a29b7b89691c bash
+  /mnt/raid/smarton/fasth3-t1874/devjob1874.sh f1` (the kit's job.sh runs argv, so the leading `env` is needed).
+- Output: `/mnt/raid/smarton/fasth3-t1874/ctl-cand/` (`job.rc`, `run-*.log`, `ctl/ctl.json`, `ctl/error.txt` if the
+  wrapper failed, `ctl/{q,k,v}.pt`, `ctl/<control>.pt`). job.rc 7 = stopped on time as designed (the forward goes on
+  after the controls); `ctl.json` `ok: true` = all controls done.
+- Controls, in order, each twice: `legacy_bf16` (forced legacy, the stop rule), `orig`, `stream_bf16`, `legacy_fp32`,
+  then HiFi4 variants `stream_bf16_hifi4`, `legacy_bf16_hifi4`, `legacy_fp32_hifi4`. A name in
+  `<out>/skip.txt` is skipped (for a rerun after a control that ended the job).
+
+Facts for the oracle and the table
+- Saved tensors: `[32712, 7168]` bf16; rows: condition `[0, l)`, audio `[l, l+au)`, video `[l+au, seq)` (sizes in
+  `ctl.json` `rows`; task 1843's table says text 100, audio 356, video 32256); global head h = columns `[h*128, +128)`,
+  56 heads; scale 1/sqrt(128).
+- Authors' block 0 step dumps (task 1843, read only): `/mnt/raid/smarton/fasth3-t1843/b0steps-bf16/` and
+  `b0steps-fp32/`, files `qr.pt kr.pt v.pt` (after norm + rotary) and `sdpa.pt` (attention result before to_out),
+  `facts.json`. Device steps: `dev-b0steps/blocks-f1/block00.s.sdpa.pt`.
+- Task 1843's step table `/mnt/raid/smarton/fasth3-t1843/cmp/b0steps.txt`: first step that meets its rule: `to_v`
+  (video 0.681% against bf16's 0.344%, ratio 1.98); the SDPA step: ours vs fp32 2.218% (PCC 0.999757), bf16 vs fp32
+  0.474%, ratio 4.68; text 2.580 / 0.583, audio 4.431 / 0.503.
+
+Exact next steps
+1. Read `ctl-cand/job.rc`, `ctl/ctl.json` (`stop_rule_fits`, each control's `error`, `runs[].bit_equal_to_run_1`,
+   `cache_entries`), `ctl/error.txt`. A failed job: quote the last 20 lines of `run-*.log` and its first error line.
+   `legacy_bf16` with an `error`: terminal refusal to ltx-rt-mac with that text as the measured limit; still report the
+   other controls. A job that died inside `legacy_bf16` with no record after it: rerun with `skip.txt` = `legacy_bf16`.
+2. Base-build job (acceptance B, bit-equal default): replace `/mnt/raid/smarton/fasth3-d30u08/t1874/job.env` by rename
+   with `TT_METAL_HOME=/mnt/raid/smarton/fasth3-d30u08/build-a29b7b89691c`; `ttp occupancy yyz2-d30u08 --step test`;
+   `ttp detach --step none --idle-ok "waits on the yyz2-d30u08 broker" t1874-base -- <kit>/send.sh run yyz2-d30u08 1874
+   base 570 "<what>" -- env T1843_OUTNAME=ctl-base T1843_FEED_PACKED=ref-text-s42-bf16 T1843_SLOTS=0 T1843_MID=0
+   T1843_B0STEPS=0 T1843_BUILD=/mnt/raid/smarton/fasth3-d30u08/build-a29b7b89691c bash
+   /mnt/raid/smarton/fasth3-t1874/devjob1874.sh f1`. Compare sha256 of q/k/v and of `orig`/`stream_bf16` between
+   `ctl-base` and `ctl-cand`.
+3. Write `tt-project/t1874/oracle1874.py` and run it on the box (nice 19, at most 8 threads,
+   `/mnt/raid/smarton/fasth3-t1843/venv/bin/python`): selected Q rows per group (64 condition, 64 audio, 256 video,
+   evenly spaced with first and last), all 56 heads, fp32 softmax over all 32712 K rows, per head chunks. Per control
+   and group: relative L2, max abs error, PCC, non-finite counts (whole tensor), repeatability. Also control against
+   control, and each control against the authors' `sdpa.pt` (bf16 and fp32). Label the legacy pair "precision bundle";
+   say a local gain is not model quality; propose no fix.
+4. Copy `ctl.json`, oracle rows and the table to blx04 `/home/smarton/fasth3/data/flash-drift/t1874/`.
+5. Chat notes `FIRST flash sdpa legacy:` and `ROWS flash sdpa legacy:`; numerical receipts (or the terminal refusal) to
+   ltx-rt-mac with `ttp note --reply 9c124b22e52ee7e6` (under 1000 characters, `[Authored by AI]`), due 05:30 PST.
+6. `ttp checks --target origin/ltx-rt`, `ttp slop --diff bd5ff4ccf50e..HEAD`, the opus ponytail-review subagent,
+   `tp-commit --check`, result.json with `no_push`.
