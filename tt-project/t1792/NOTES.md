@@ -692,7 +692,7 @@ the page's "State: 00:33 PST" was about 00:26 PST.
 - The cpu lock of yyz2-c21u08 was held by Quad's task 15894 (job c21aiclk2) for 1.9 min: a foreground compare needs
   a Bash timeout over 2 min, or `ttp detach`.
 
-## Addendum 01:36 PST 12-14 (run 7288, second part; the update of 01:23 PST)
+## Addendum 01:32 PST 12-14 (run 7288, second part; the update of 01:23 PST)
 
 Stamps of the addendum above: its header says 01:20 PST and "note sent 01:17 PST"; it was written and committed at
 01:17 PST, the note went out about 01:16:30 PST.
@@ -732,8 +732,9 @@ Rows (authors' fp32, seed 42, 4 s 1344x768, first + last pictures of ex4, padded
   forwards arrive: forward 3 about 01:55, 4 about 02:25, 5 about 02:55, 6 about 03:25 PST, decode to about 04:00).
 - Reading: the drop at forward 2 (text: 0.9238 at 4 steps, 0.9503 at 6) does not show with start + last pictures
   (0.9925, 0.9927). Noted for tasks #1843 and #1857 at 01:31 PST.
-Page TABLE.md: these rows in section 2, section 4 brought up to date (01:32 PST). rows/fl4early.read is set.
-Progress for o879 and o893 filed 01:33 PST; rows/progress.next = 03:21 PST.
+Page TABLE.md: these rows in section 2, section 4 brought up to date (01:31 PST). rows/fl4early.read is set.
+Progress for o879 and o893 filed 01:31 PST (its text says 01:33 PST: my stamp ran 2 min ahead of the clock; the
+commit message of 01a6ebd92c8d says 01:36 PST and was made 01:31:40 PST); rows/progress.next = 03:21 PST.
 
 Next steps on a wake (in the order the probe names them):
 1. Flicker chain of fl4 ended (state/runs/7256/fl4flickb.rc): the relay brought the decode's files, rows1792.sh made
