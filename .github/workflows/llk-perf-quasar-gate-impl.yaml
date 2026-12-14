@@ -1,8 +1,8 @@
 name: "LLK perf Quasar gate impl"
 
-# Untrusted half of the Quasar perf gate: runs the PR's code, so it has no secrets and no
-# simulator. Builds the Quasar perf ELFs of the PR merge commit and of its base (first parent)
-# and uploads them. llk-perf-quasar-simulate.yaml, which runs from main only, simulates them.
+# Compile half of the Quasar perf gate: runs the PR's code, so it has no secrets and no simulator.
+# Builds the Quasar perf ELFs of the PR merge commit and of its base (first parent) and uploads
+# them with base.sha. The simulation runs outside tt-metal and reads only this artifact.
 
 on:
   workflow_call:
@@ -37,24 +37,14 @@ jobs:
         run: |
           git config --global --add safe.directory '*'
           base=$(git rev-parse HEAD^1)
-          ${{ env.LLK_PATH }}/tests/run_llk_perf_quasar_gate.sh compile "$base" "$(git rev-parse HEAD)" "$RUNNER_TEMP/qsr-elfs"
-          echo "$base" > "$RUNNER_TEMP/base.sha"
+          ${{ env.LLK_PATH }}/tests/run_llk_perf_quasar_gate.sh "$base" "$(git rev-parse HEAD)" qsr-gate-out
+          echo "$base" > qsr-gate-out/base.sha
 
       - name: Upload the ELFs
         uses: actions/upload-artifact@bbbca2ddaa5d8feaa63e36b76fdaad77386f024f # v7.0.0
         with:
           name: llk-perf-quasar-elfs
-          path: |
-            ${{ runner.temp }}/qsr-elfs/base
-            ${{ runner.temp }}/qsr-elfs/head
+          path: qsr-gate-out/
           include-hidden-files: true
-          if-no-files-found: error
-          retention-days: 3
-
-      - name: Upload the base commit
-        uses: actions/upload-artifact@bbbca2ddaa5d8feaa63e36b76fdaad77386f024f # v7.0.0
-        with:
-          name: llk-perf-quasar-base
-          path: ${{ runner.temp }}/base.sha
           if-no-files-found: error
           retention-days: 3
