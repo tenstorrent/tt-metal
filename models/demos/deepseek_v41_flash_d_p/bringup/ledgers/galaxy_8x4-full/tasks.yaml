@@ -3289,9 +3289,9 @@ tasks:
       resumed_tok_s_p*: '> 0'
   isolation_reach:
   - models.demos.deepseek_v41_flash_d_p.tt.moe_block_v2_adapter:TtMoEBlockV2Layer.__call__
-- id: IX.4
-  title: 'OWNER 2026-12-14: compare main''s indexer / top-k changes with ours (#68623 two-level selection, #68916 one-matmul q.kT, Slavko''s indexer fixes)
-    and port only what pays, keeping every DS41 delta'
+- id: SP.2
+  title: 'OWNER 2026-12-14: our sparse_sdpa fork as main''s sparse_sdpa plus a thin diff: the 4-bit / 8-bit row records as one more KV format in main''s
+    gather and KV-staging machinery, window / lanes / max_grid / sink on main''s structure'
   step: perf
   role: perf
   device: true
@@ -3300,22 +3300,114 @@ tasks:
   deps:
   - MO.2
   brief:
-    prior_work: 'ds41/indexer_score and ds41/topk_large_indices (README / CHANGELOG list every DS41 delta: PB.BM exact block-max pre-selection, PB.FBM block
-      maxima on the FPU, IL.1 / IL.2 exact LoFi qk (q bfp4 srcA, keys bfp8 srcB), IQ.1 the score on all 110 matmul cores, P.13 top-k kernel). The ''before''
-      side is MO.2''s ladder on the committed tree (or SP.1''s / MG.2''s if a port changed nothing): do not re-measure it. RA.3 / WD.4: the indexer score
-      is ~17 ms of a 1M chunk (FPU-bound, ~30-34 % of matmul peak).'
-    details: 'Owner 2026-12-14: main (Pavle) and this branch made similar per-segment maxima changes; port only what pays. Main''s commits up to 05a10441d31:
-      6deb5cca2b5 (#68623 topk_large_indices: two-level selection from indexer_score block maxima), 61fd5d7e541 (#68916 indexer_score: q.kT passes as one
-      matmul_block_k on the Blackhole row MOP), 97eb17ea4a7 (Slavko: indexer_score glm5_tp1 math util, fence per DRAM bank, bcast-col off the invariant
-      addr-mod). Step 1, no device: map each of main''s changes to ours (same idea in another form / new to us / not applicable to DS41''s shapes or the
-      exact-LoFi path), a table in results/IX.4_report.md. Step 2, PROBE (F340): only the pieces new to us, the op at DS41''s real shapes (the score at
-      131k and 1M, single 8192 and 4x2k; the top-k of the candidate / re-index layers) main''s way vs ours, then 2-3 ladder cells; record it (core.probe
-      write). Step 3 only on pays: port into ds41/indexer_score / ds41/topk_large_indices behind no new switch unless needed, keeping every DS41 delta and
-      IL.1''s byte-identical scores; gate = the model''s full gate. If nothing pays, stop at the probe with the report and no code change (verdict no_gain).
+    prior_work: 'SP.1 (results/SP.1_report.md: the fork = main''s sparse_sdpa at 05a10441d31 + our deltas; main''s KV staging (#67925 / #68547) taken whole
+      but enabled only for scaled-FP8 interleaved kv; our ROW_BFP4 / ROW_BFP8 / KV_WINDOW keep separate record gathers; probe: -3.1..-4.1 % a call, bit-identical;
+      hot131k best case 3.6 %, DS41-564). The ''before'' side is SP.1 / MO.2''s ladder on the committed tree: do not re-measure it.'
+    details: 'OWNER RULE 2026-12-14 (binding, every fork of a main op): the fork must be LATEST MAIN + OUR CHANGES CLEARLY APPLICABLE ON TOP, so the ops
+      can be mainlined one by one; never a second op that drifts. Concretely: the fork''s files = main''s files at 05a10441d31 (fork_op.py rewrite only)
+      plus small, separable deltas; every DS41 feature is an extension of main''s own code path (an option, a format, a config field), not a parallel path;
+      report the diff vs main (files, changed lines, one line per delta: what, why, measured effect) as the shape of the upstream PR. Owner on sparse_sdpa:
+      ''it needs to be main''s + some small changes, like 4-bit format etc, it can''t be two separate ops. Whatever we come up with in our SDPA will move
+      to main soon.'' Restructure ds41/sparse_sdpa so that: (1) ROW_BFP4 / ROW_BFP8 records are another KV format inside main''s gather and KV-staging machinery
+      (main''s sample / plan / stage / per-pick table), with main''s planner and cost model deciding per call whether staging pays, exactly as for main''s
+      formats: no ''staging off for our format'' special case, no separate record-gather path unless main''s structure cannot express it (then say why,
+      measured); (2) kv_window, kv_lanes (incl. kv_lane_map_runtime), max_grid and the sink ride main''s reader / compute / program-config structure as
+      options; (3) every program main''s callers build stays byte-identical (their options unset). PROBE FIRST (F340): the op at DS41''s shapes (ROW_BFP4
+      + window at 131k and 1M, single and 4x2k lanes, window-only BF16) vs the committed fork, plus the real pick locality at 131k / 1M (how many picks
+      land in the blocks the planner stages) and whether staging engages; no slower than now (a slower restructure needs the reason and the owner''s word);
+      outputs bit-identical. Then the full gate. results/SP.2_report.md: the diff vs main (files, lines, one line per delta), the probe, the ladder vs SP.1.
+      Also fix SP.1''s two review items: the fork README''s ''## How to call'' / ''## Used by'' sections, and known_issues DS41-562 (619 chars, max 600).
       Measurement and code rules: NO change to the model''s behaviour beyond what the task names. Every change outside models/demos/deepseek_v41_flash_d_p
       and ttnn/ttnn/bringup/ds41 is a NON-MODEL CHANGE: list each in the report and in results/NONMODEL_inventory.md (what, why, upstream PR or not). Do
       not touch the MoE beyond what the task names (owner). No fork regression suites on the 8x4: only the tests you add plus the gate. Never tt-smi -r,
       never a dirty-file reset. Native C++ only for new device programs (no prepared programs). At most 110 cores of a chip on matmul at the same time.'
+  paths:
+  - ttnn/ttnn/bringup/ds41
+  - models/demos/deepseek_v41_flash_d_p/tt
+  - models/demos/deepseek_v41_flash_d_p/tests
+  - ttnn/ttnn/bringup/INDEX.md
+  - models/demos/deepseek_v41_flash_d_p/bringup/BREADCRUMBS.md
+  - models/demos/deepseek_v41_flash_d_p/bringup/known_issues.md
+  - models/demos/deepseek_v41_flash_d_p/bringup/known_issues_detail.md
+  - models/demos/deepseek_v41_flash_d_p/bringup/repo_map.md
+  - models/demos/deepseek_v41_flash_d_p/bringup/ledgers/galaxy_8x4-full/results/SP.2_report.md
+  - models/demos/deepseek_v41_flash_d_p/bringup/ledgers/galaxy_8x4-full/results/NONMODEL_inventory.md
+  gate: &id001
+    cmd: BRINGUP_CHUNK=8192 scripts/run_safe_pytest.sh --run-all --no-precompile models/demos/deepseek_v41_flash_d_p/tests/packed/test_chunk8192_reference.py
+      && BRINGUP_CHUNK=8192 DS41_PACKED=on DS41_PACKED_MOE=on DS41_PACKED_GATHER_HIDE=on DS41_PACKED_ATTN_ONECALL=on DS41_PACKED_HOST_FAST=on DS41_PACKED_LANE_BALANCE=on
+      DS41_PACKED_LONG_HIDE=on DS41_PACKED_GLUED=on DS41_PACKED_GLUED_ONECALL=on DS41_PACKED_GLUED_DYNAMIC=on DS41_POS_DYNAMIC=on BRINGUP_POS_TOKENS=agentic_cc
+      DS41_DECODER_SKIP=decode scripts/run_safe_pytest.sh --run-all --no-precompile models/demos/deepseek_v41_flash_d_p/tests/packed/test_packed_fast_tier.py
+      && BRINGUP_CHUNK=8192 DS41_PACKED=on DS41_PACKED_MOE=on DS41_PACKED_GATHER_HIDE=on DS41_PACKED_ATTN_ONECALL=on DS41_PACKED_HOST_FAST=on DS41_PACKED_LANE_BALANCE=on
+      DS41_PACKED_LONG_HIDE=on DS41_PACKED_GLUED=on DS41_PACKED_GLUED_ONECALL=on DS41_PACKED_GLUED_DYNAMIC=on DS41_POS_DYNAMIC=on BRINGUP_POS_TOKENS=agentic_cc
+      DS41_DECODER_SKIP=decode scripts/run_safe_pytest.sh --run-all --no-precompile models/demos/deepseek_v41_flash_d_p/tests/packed/test_packed_deep_sweep.py
+      && NO_REBUILD_PACKED_STRICT=1 BRINGUP_CHUNK=8192 DS41_PACKED=on DS41_PACKED_MOE=on DS41_PACKED_GATHER_HIDE=on DS41_PACKED_ATTN_ONECALL=on DS41_PACKED_HOST_FAST=on
+      DS41_PACKED_LANE_BALANCE=on DS41_PACKED_LONG_HIDE=on DS41_PACKED_GLUED=on DS41_PACKED_GLUED_ONECALL=on DS41_PACKED_GLUED_DYNAMIC=on DS41_POS_DYNAMIC=on
+      DS41_ENGRAM_TABLE=resident BRINGUP_POS_TOKENS=agentic_cc DS41_DECODER_SKIP=decode scripts/run_safe_pytest.sh --run-all --no-precompile models/demos/deepseek_v41_flash_d_p/tests/test_no_rebuild.py
+      && BRINGUP_CHUNK=8192 DS41_PACKED=on DS41_PACKED_MOE=on DS41_PACKED_GATHER_HIDE=on DS41_PACKED_ATTN_ONECALL=on DS41_PACKED_HOST_FAST=on DS41_PACKED_LANE_BALANCE=on
+      DS41_PACKED_LONG_HIDE=on DS41_PACKED_GLUED=on DS41_PACKED_GLUED_ONECALL=on DS41_PACKED_GLUED_DYNAMIC=on DS41_POS_DYNAMIC=on DS41_ENGRAM_TABLE=resident
+      BRINGUP_POS_TOKENS=agentic_cc DS41_DECODER_SKIP=decode LADDER_POS=51200,131072,262144,1024000 LADDER_CASES=1x8k scripts/run_safe_pytest.sh --run-all
+      --no-precompile models/demos/deepseek_v41_flash_d_p/tests/packed/test_packed_walls.py && BRINGUP_CHUNK=8192 DS41_PACKED=on DS41_PACKED_MOE=on DS41_PACKED_GATHER_HIDE=on
+      DS41_PACKED_ATTN_ONECALL=on DS41_PACKED_HOST_FAST=on DS41_PACKED_LANE_BALANCE=on DS41_PACKED_LONG_HIDE=on DS41_PACKED_GLUED=on DS41_PACKED_GLUED_ONECALL=on
+      DS41_PACKED_GLUED_DYNAMIC=on DS41_POS_DYNAMIC=on DS41_ENGRAM_TABLE=resident BRINGUP_POS_TOKENS=agentic_cc DS41_DECODER_SKIP=decode LADDER_POS=51200,131072,262144,1024000
+      LADDER_CASES=4x2k scripts/run_safe_pytest.sh --run-all --no-precompile models/demos/deepseek_v41_flash_d_p/tests/packed/test_packed_walls.py && BRINGUP_CHUNK=8192
+      DS41_PACKED=on DS41_PACKED_MOE=on DS41_PACKED_GATHER_HIDE=on DS41_PACKED_ATTN_ONECALL=on DS41_PACKED_HOST_FAST=on DS41_PACKED_LANE_BALANCE=on DS41_PACKED_LONG_HIDE=on
+      DS41_PACKED_GLUED=on DS41_PACKED_GLUED_ONECALL=on DS41_PACKED_GLUED_DYNAMIC=on DS41_POS_DYNAMIC=on DS41_ENGRAM_TABLE=resident BRINGUP_POS_TOKENS=agentic_cc
+      DS41_DECODER_SKIP=decode LADDER_POS=51200,131072,262144,1024000 LADDER_CASES=4x1792s scripts/run_safe_pytest.sh --run-all --no-precompile models/demos/deepseek_v41_flash_d_p/tests/packed/test_packed_walls.py
+      && BRINGUP_CHUNK=8192 DS41_PACKED=on DS41_PACKED_MOE=on DS41_PACKED_GATHER_HIDE=on DS41_PACKED_ATTN_ONECALL=on DS41_PACKED_HOST_FAST=on DS41_PACKED_LANE_BALANCE=on
+      DS41_PACKED_LONG_HIDE=on DS41_PACKED_GLUED=on DS41_PACKED_GLUED_ONECALL=on DS41_PACKED_GLUED_DYNAMIC=on DS41_POS_DYNAMIC=on DS41_ENGRAM_TABLE=resident
+      BRINGUP_POS_TOKENS=agentic_cc DS41_DECODER_SKIP=decode LADDER_POS=51200,131072,262144,1024000 LADDER_CASES=8x1k scripts/run_safe_pytest.sh --run-all
+      --no-precompile models/demos/deepseek_v41_flash_d_p/tests/packed/test_packed_walls.py && BRINGUP_CHUNK=8192 DS41_PACKED=on DS41_PACKED_MOE=on DS41_PACKED_GATHER_HIDE=on
+      DS41_PACKED_ATTN_ONECALL=on DS41_PACKED_HOST_FAST=on DS41_PACKED_LANE_BALANCE=on DS41_PACKED_LONG_HIDE=on DS41_PACKED_GLUED=on DS41_PACKED_GLUED_ONECALL=on
+      DS41_PACKED_GLUED_DYNAMIC=on DS41_POS_DYNAMIC=on DS41_ENGRAM_TABLE=resident BRINGUP_POS_TOKENS=agentic_cc DS41_DECODER_SKIP=decode SKIP_POS=51200,1024000
+      scripts/run_safe_pytest.sh --run-all --no-precompile models/demos/deepseek_v41_flash_d_p/tests/test_skip_positions.py && BRINGUP_CHUNK=8192 DS41_PACKED=on
+      DS41_PACKED_MOE=on DS41_PACKED_GATHER_HIDE=on DS41_PACKED_ATTN_ONECALL=on DS41_PACKED_HOST_FAST=on DS41_PACKED_LANE_BALANCE=on DS41_PACKED_LONG_HIDE=on
+      DS41_PACKED_GLUED=on DS41_PACKED_GLUED_ONECALL=on DS41_PACKED_GLUED_DYNAMIC=on DS41_POS_DYNAMIC=on BRINGUP_POS_TOKENS=agentic_cc DS41_DECODER_SKIP=decode
+      DS41_ENGRAM_TABLE=resident scripts/run_safe_pytest.sh --run-all --no-precompile models/demos/deepseek_v41_flash_d_p/tests/packed/test_served_isolation.py
+    metrics:
+      err_layer_L*: <= limit
+      err_final_hidden*: <= limit
+      top5_overlap*: '>= limit'
+      no_rebuild_pass_*: == 1
+      program_builds_after_warmup_*: == 0
+      ladder_lanes*_tok_s_p*: '> 0'
+      ladder_lanes*_resumed_wall_ms_p*: '> 0'
+      steady_tok_s_p*: '> 0'
+      resumed_tok_s_p*: '> 0'
+  isolation_reach:
+  - models.demos.deepseek_v41_flash_d_p.tt.attention:TtWindowAttention._sdpa
+  - models.demos.deepseek_v41_flash_d_p.tt.packed_onecall:sdpa_lanes
+- id: IX.4
+  title: 'OWNER 2026-12-14: indexer_score and topk_large_indices forks rebased onto latest main plus a thin diff (main''s #68623 two-level selection, #68916
+    one-matmul q.kT, Slavko''s fixes as the base; our block-max / exact-LoFi / 110-core deltas on top only where they add, each measured)'
+  step: perf
+  role: perf
+  device: true
+  precheck: false
+  ab_mode: none
+  deps:
+  - SP.2
+  brief:
+    prior_work: 'ds41/indexer_score and ds41/topk_large_indices (README / CHANGELOG list every DS41 delta: PB.BM exact block-max pre-selection, PB.FBM block
+      maxima on the FPU, IL.1 / IL.2 exact LoFi qk (q bfp4 srcA, keys bfp8 srcB), IQ.1 the score on all 110 matmul cores, P.13 top-k kernel). The ''before''
+      side is MO.2''s ladder on the committed tree (or SP.1''s / MG.2''s if a port changed nothing): do not re-measure it. RA.3 / WD.4: the indexer score
+      is ~17 ms of a 1M chunk (FPU-bound, ~30-34 % of matmul peak).'
+    details: 'OWNER RULE 2026-12-14 (binding, every fork of a main op): the fork must be LATEST MAIN + OUR CHANGES CLEARLY APPLICABLE ON TOP, so the ops
+      can be mainlined one by one; never a second op that drifts. Concretely: the fork''s files = main''s files at 05a10441d31 (fork_op.py rewrite only)
+      plus small, separable deltas; every DS41 feature is an extension of main''s own code path (an option, a format, a config field), not a parallel path;
+      report the diff vs main (files, changed lines, one line per delta: what, why, measured effect) as the shape of the upstream PR. Owner: main (Pavle)
+      and this branch made similar per-segment maxima changes. Main''s commits up to 05a10441d31: 6deb5cca2b5 (#68623 topk_large_indices two-level selection
+      from indexer_score block maxima), 61fd5d7e541 (#68916 q.kT as one matmul_block_k on the BH row MOP), 97eb17ea4a7 (Slavko: indexer_score fence per
+      DRAM bank, bcast-col off the invariant addr-mod), plus cleanups. Step 1, no device: copy main''s indexer_score and topk_large_indices at 05a10441d31
+      (fork_op.py), map every DS41 delta (PB.BM, PB.FBM, IL.1 / IL.2 exact LoFi qk with byte-identical scores, IQ.1 110 cores, P.13, the K'' 512 split segmented
+      body, runtime args) to main''s: same job done by main -> take main''s, ours dropped; ours adds -> re-apply on top as a small delta. Step 2 PROBE (F340):
+      the score and the top-k at DS41''s shapes (131k and 1M, single 8192 and 4x2k, candidate / re-index layers), main-based fork vs the committed fork;
+      each kept delta measured on / off where it is a choice. Any slowdown vs the committed fork needs the reason and is kept only with the owner''s word
+      (report it; do not ship it). Outputs: IL.1''s byte-identical scores must hold. Step 3: the full gate. results/IX.4_report.md: the mapping table, the
+      diff vs main (files, lines, one line per delta), the probe, the ladder vs SP.2. Measurement and code rules: NO change to the model''s behaviour beyond
+      what the task names. Every change outside models/demos/deepseek_v41_flash_d_p and ttnn/ttnn/bringup/ds41 is a NON-MODEL CHANGE: list each in the report
+      and in results/NONMODEL_inventory.md (what, why, upstream PR or not). Do not touch the MoE beyond what the task names (owner). No fork regression
+      suites on the 8x4: only the tests you add plus the gate. Never tt-smi -r, never a dirty-file reset. Native C++ only for new device programs (no prepared
+      programs). At most 110 cores of a chip on matmul at the same time.'
   paths:
   - ttnn/ttnn/bringup/ds41
   - models/demos/deepseek_v41_flash_d_p/tt
@@ -3370,3 +3462,50 @@ tasks:
   isolation_reach:
   - models.demos.deepseek_v41_flash_d_p.tt.indexer:TtIndexer.scores
   - models.demos.deepseek_v41_flash_d_p.tt.packed_glued:GluedCall._index
+- id: FK.1
+  title: 'OWNER 2026-12-14: every other ds41 fork of a main op rebased onto latest main plus a thin diff (embedding, rotary_embedding_indexed, update_padded_kv_cache,
+    high_bw_all_gather, rms_norm, fabric_reduce_scatter, grouped_matmul and any other with a main source)'
+  step: perf
+  role: perf
+  device: true
+  precheck: false
+  ab_mode: none
+  deps:
+  - IX.4
+  brief:
+    prior_work: INDEX.md (each ds41 fork's origin and 'synced <sha>'), each fork's README '## Origin' and CHANGELOG. MO.1 / MO.2 / SP.1 are the method models
+      (copy main's files at the target commit with fork_op.py, 3-way merge of our deltas, delta table). The 'before' side is IX.4's ladder on the committed
+      tree.
+    details: 'OWNER RULE 2026-12-14 (binding, every fork of a main op): the fork must be LATEST MAIN + OUR CHANGES CLEARLY APPLICABLE ON TOP, so the ops
+      can be mainlined one by one; never a second op that drifts. Concretely: the fork''s files = main''s files at 05a10441d31 (fork_op.py rewrite only)
+      plus small, separable deltas; every DS41 feature is an extension of main''s own code path (an option, a format, a config field), not a parallel path;
+      report the diff vs main (files, changed lines, one line per delta: what, why, measured effect) as the shape of the upstream PR. Step 1, no device:
+      list every ds41 fork, its main source (path + the sha it was synced to) or ''own op, no main source'' (those are out of scope: list them). For each
+      fork with a main source: main''s commits on that source since its sync sha up to 05a10441d31; copy main''s files at 05a10441d31 (fork_op.py) and re-apply
+      our deltas on top (3-way, base = the old sync sha); main''s change that does the same job as ours -> main''s, ours dropped. Step 2 PROBE (F340) per
+      fork whose bytes or device programs change: the op at DS41''s real call shapes, main-based vs committed; no slower (a slowdown needs the reason and
+      the owner''s word: report it, do not ship it); outputs bit-identical unless main changed the numerics (then the accuracy gate decides). Step 3: the
+      full gate. results/FK.1_report.md: per fork the source, the new base sha, the main commits taken, the diff vs main (files, lines, one line per delta),
+      the probe. Measurement and code rules: NO change to the model''s behaviour beyond what the task names. Every change outside models/demos/deepseek_v41_flash_d_p
+      and ttnn/ttnn/bringup/ds41 is a NON-MODEL CHANGE: list each in the report and in results/NONMODEL_inventory.md (what, why, upstream PR or not). Do
+      not touch the MoE beyond what the task names (owner). No fork regression suites on the 8x4: only the tests you add plus the gate. Never tt-smi -r,
+      never a dirty-file reset. Native C++ only for new device programs (no prepared programs). At most 110 cores of a chip on matmul at the same time.'
+  paths:
+  - ttnn/ttnn/bringup/ds41
+  - models/demos/deepseek_v41_flash_d_p/tt
+  - models/demos/deepseek_v41_flash_d_p/tests
+  - ttnn/ttnn/bringup/INDEX.md
+  - models/demos/deepseek_v41_flash_d_p/bringup/BREADCRUMBS.md
+  - models/demos/deepseek_v41_flash_d_p/bringup/known_issues.md
+  - models/demos/deepseek_v41_flash_d_p/bringup/known_issues_detail.md
+  - models/demos/deepseek_v41_flash_d_p/bringup/repo_map.md
+  - models/demos/deepseek_v41_flash_d_p/bringup/ledgers/galaxy_8x4-full/results/FK.1_report.md
+  - models/demos/deepseek_v41_flash_d_p/bringup/ledgers/galaxy_8x4-full/results/NONMODEL_inventory.md
+  gate: *id001
+  isolation_reach:
+  - models.demos.deepseek_v41_flash_d_p.tt.compressor:TtServedRows.write
+  - models.demos.deepseek_v41_flash_d_p.tt.compressor:TtServedRows._write_lanes_multi
+  - models.demos.deepseek_v41_flash_d_p.tt.rope:rope_stock
+  - models.demos.deepseek_v41_flash_d_p.tt.ccl:hbag
+  - models.demos.deepseek_v41_flash_d_p.tt.ccl:_rs_bf16
+  - models.demos.deepseek_v41_flash_d_p.tt.attention:TtWindowAttention._wqb_mm

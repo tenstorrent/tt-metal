@@ -520,6 +520,12 @@ Standing owner decisions (moved here from private memory, 2026-10-30):
   chip may run matmul AT THE SAME TIME; nothing else is capped (110 cores on matmuls while the others run CCL / data
   movement is fine). Never cap non-matmul work or a whole fused op; a fused op caps only its matmul cores. Brief it in
   every task that adds or changes an op (agents/bringup-engineer.md rule 18).
+- Every fork of a main op is latest main plus a thin diff (owner, 2026-12-14, binding; DeepSeek-V4.1: "needs to be latest
+  main + our changes clearly applicable on top, so we can mainline those ops one by one"; "it can't be two separate ops").
+  A fork may live for a while, but its files are main's at the branch's merged main plus small separable deltas, each model
+  feature an extension of main's own path (option, format, config field), never a parallel path; main's mechanism wins where
+  both do the same job. After every main merge, queue a re-base of each fork of a main op (one task per fork or group) and
+  report each fork's diff vs main (files, lines, one line per delta) on the mainlining page (agents' rule 24).
 - Python-built programs migrate to native C++ (owner, 2026-12-01; replaces the 2026-10-29 "prepared programs" rule):
   every generic_op / ProgramDescriptor / ttnn.bringup Python program the model runs becomes a native C++ TTNN device
   op (tt_ops_code_gen native_migrate, ~/repos/tt_ops_code_gen/native_migrate; hand port only where the tool cannot),

@@ -240,6 +240,12 @@ You start with no memory of earlier steps. Everything you need is in the brief a
    declares itself with `ISOLATION_TEST = True` (or a tuple of its test names). If the gate says a changed function
    was not reached, make an isolation test run that path (e.g. force the path at the test's sizes, as FIX.50's
    `*_engine` tests do); never move the change out of sight of the check.
+24. A fork of a main op is latest main plus a thin diff (owner 2026-12-14, binding: "needs to be latest main + our changes
+   clearly applicable on top, so we can mainline those ops one by one"; "it can't be two separate ops"). The fork's files are
+   main's files at the branch's merged main (fork_op.py rewrite only) plus small, separable deltas; every model feature is an
+   extension of main's own code path (an option, a format, a config field), never a parallel path. Where main does the same
+   job as one of your deltas, take main's and drop yours. When you change a fork, report its diff vs main (files, changed
+   lines, one line per delta: what, why, measured effect): that is the shape of the upstream PR.
 
 
 **Non-model changes (owner, 2026-12-07, binding).** The branch must stay mainline-able. Do not change anything outside the
