@@ -244,6 +244,7 @@ def _run(mesh_device):
                 "trace_denoise": pipeline.trace_denoise,
                 "key": os.environ.get("MINIMAX_H3_AUDIO_T_SHARD"),
                 "mesh": tuple(mesh_device.shape),
+                "mesh_params": os.environ.get("T1891_MESH", "tree"),
                 "timeout_s": os.environ.get("TT_METAL_OPERATION_TIMEOUT_SECONDS"),
                 "load": sorted(LOAD),
                 "voices": VOICES,
@@ -393,7 +394,18 @@ def _run(mesh_device):
     (ROOT / f"done-{ARM}").write_text(f"{done}\n")
 
 
-@pytest.mark.parametrize(("mesh_device", "device_params"), GALAXY_MESHES[:1], indirect=["mesh_device", "device_params"])
+_MESHES = GALAXY_MESHES[:1]
+if os.environ.get("T1891_MESH") == "serving":
+    # The serving worker's device params (ltx_server/worker.py, the mesh open): the fabric's default packet payload
+    # (4352 B; the tree's test row asks for 8192 B), l1_small_size 32768 (the row: 65536), its 640 MiB trace region.
+    from models.tt_dit.utils.test import ring_params
+
+    _MESHES = [
+        pytest.param((4, 8), {**ring_params, "trace_region_size": 640 << 20, "l1_small_size": 32768}, id="4x8_serving")
+    ]
+
+
+@pytest.mark.parametrize(("mesh_device", "device_params"), _MESHES, indirect=["mesh_device", "device_params"])
 def test_t1891(mesh_device):
     signal.signal(signal.SIGTERM, lambda *_: (ROOT / "stop").touch())
     _run(mesh_device)
