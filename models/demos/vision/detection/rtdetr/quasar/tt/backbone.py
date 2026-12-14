@@ -8,6 +8,7 @@ from dataclasses import dataclass
 import torch
 
 import ttnn
+from models.demos.vision.detection.rtdetr.quasar.tt.tt_host_fallback import qttnn
 
 
 @dataclass(frozen=True)
@@ -216,7 +217,7 @@ class TtRTDetrResNetEmbeddings:
         height = input_height
         width = input_width
 
-        pixel_values = ttnn.permute(pixel_values, (0, 2, 3, 1))
+        pixel_values = qttnn.permute(pixel_values, (0, 2, 3, 1))
         for layer in self.layers:
             pixel_values, height, width = layer(
                 pixel_values,
@@ -225,7 +226,7 @@ class TtRTDetrResNetEmbeddings:
                 input_width=width,
             )
 
-        pixel_values = ttnn.experimental.quasar.max_pool2d(
+        pixel_values = qttnn.max_pool2d(
             input_tensor=pixel_values,
             batch_size=batch_size,
             input_h=height,
@@ -295,7 +296,7 @@ class TtRTDetrResNetEncoder:
 
         for stage in self.stages[1:]:
             x, input_height, input_width = stage(x, batch_size, input_height, input_width)
-            x_dram = ttnn.experimental.quasar.to_memory_config(x, ttnn.DRAM_MEMORY_CONFIG)
+            x_dram = qttnn.to_memory_config(x, ttnn.DRAM_MEMORY_CONFIG)
             feature_maps.append((x_dram, input_height, input_width))
 
         return feature_maps
@@ -464,7 +465,7 @@ class TtRTDetrResNetBottleNeckLayer:
         else:
             shortcut = residual
 
-        x = ttnn.experimental.quasar.add(
+        x = qttnn.add(
             main,
             shortcut,
             activations=[ttnn.UnaryWithParam(ttnn.UnaryOpType.RELU)],
@@ -529,7 +530,7 @@ class TtRTDetrResNetShortcut:
         input_width,
     ) -> tuple[ttnn.Tensor, int, int]:
         if self.downsample:
-            x = ttnn.experimental.quasar.avg_pool2d(
+            x = qttnn.avg_pool2d(
                 input_tensor=x,
                 batch_size=batch_size,
                 input_h=input_height,
@@ -703,9 +704,9 @@ class TtRTDetrResNetConvLayer:
     ) -> tuple[ttnn.Tensor, int, int]:
         self._check_input(x, batch_size, input_height, input_width)
         if self.move_input_to_dram:
-            x = ttnn.experimental.quasar.to_memory_config(x, ttnn.DRAM_MEMORY_CONFIG)
+            x = qttnn.to_memory_config(x, ttnn.DRAM_MEMORY_CONFIG)
 
-        x, (output_height, output_width), (self.conv_weight, self.conv_bias) = ttnn.experimental.quasar.conv2d(
+        x, (output_height, output_width), (self.conv_weight, self.conv_bias) = qttnn.conv2d(
             input_tensor=x,
             weight_tensor=self.conv_weight,
             bias_tensor=self.conv_bias,

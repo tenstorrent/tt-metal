@@ -1,0 +1,105 @@
+[
+  {
+    "platform": "blackhole",
+    "op": "softmax",
+    "error": "DM threads, but the target architecture does not support multi-threaded kernels",
+    "area": "ttnn op",
+    "verified": true,
+    "cause": "The Quasar softmax runs its reader and writer on several DM threads, which only Quasar has; Blackhole rejects the kernels (tt_metal/impl/metal2_host_api/program_spec/validation/kernel_spec.cpp). Not a Quasar gap.",
+    "fix": "None needed for Quasar. On Blackhole the model runs softmax on the host (RTDETR_HOST_FALLBACK=1).",
+    "evidence": "the error names the kernel spec check; the same cases are not this error on ttsim"
+  },
+  {
+    "platform": "blackhole",
+    "error": "ttnn.experimental.quasar binary op .*Layout::ROW_MAJOR",
+    "area": "ttnn op",
+    "verified": true,
+    "cause": "The binary fork refuses row-major operands on Blackhole (Metal 2.0 factory) and on Quasar (native factory gate, binary_ng_device_operation.cpp select_program_factory): a Quasar gap too.",
+    "fix": "Extend the native factory and its gate to row-major.",
+    "evidence": "STATUS_ttsim: the same case xfails there with the same error"
+  },
+  {
+    "platform": "blackhole",
+    "error": "ttnn.experimental.quasar binary op",
+    "area": "ttnn op",
+    "verified": true,
+    "cause": "On Wormhole and Blackhole the binary fork has only its Metal 2.0 factory, which refuses a float32 subtile broadcast, row-major and int32 (binary_ng_device_operation.cpp select_program_factory). Not a Quasar gap: on ttsim the native factory runs the float32 broadcasts.",
+    "fix": "None needed for Quasar. On Blackhole the model runs these calls on the host (RTDETR_HOST_FALLBACK=1).",
+    "evidence": "STATUS_ttsim: the float32 broadcast cases pass there"
+  },
+  {
+    "platform": "ttsim",
+    "op": "avg_pool2d",
+    "error": "max diff",
+    "area": "LLK",
+    "verified": false,
+    "cause": "Only the first 16 channels (one tile face) of each core's channel block come out right; most of the rest are 0. max_pool2d of the same pool_generic factory is right on ttsim, and avg_pool2d is right on Blackhole: the avg path's FPU reduce with the scaler tile reduces one face's columns on Quasar.",
+    "fix": "Make the Quasar reduce of the avg pool cover the tile's full width.",
+    "evidence": "probe (8x8 input, kernel 2, stride 2, DRAM, tile): c=32 right 0-15; c=64 right 0-15, 32-47; c=256 right 0-15, 128-143. Fails the same on ttsim v1.17.1 (NOC API v2)."
+  },
+  {
+    "platform": "ttsim",
+    "op": "topk_large_indices",
+    "error": "only supported on Blackhole",
+    "area": "ttnn op",
+    "verified": true,
+    "cause": "The fork's validation accepts only Blackhole (topk_large_indices_device_operation.cpp:31).",
+    "fix": "Port topk_large_indices to Quasar.",
+    "evidence": "the validation line the error names"
+  },
+  {
+    "platform": "ttsim",
+    "error": "binary op ADD is not supported for a DataType::FLOAT32 Layout::TILE, b DataType::BFLOAT16",
+    "area": "ttnn op",
+    "verified": true,
+    "cause": "The Quasar linear adds the bias as a separate binary add (matmul.cpp post-process bias); with dtype=float32 the output is float32 and the bias bfloat16, and the native binary gate refuses mixed a and b dtypes.",
+    "fix": "Typecast the bias to the output dtype before the post-process add in the Quasar linear, or admit mixed dtypes in the binary gate.",
+    "evidence": "the gate message lists mixed a and b dtypes; decoder.py:344 calls linear with dtype=ttnn.float32 and a bfloat16 bias"
+  },
+  {
+    "platform": "ttsim",
+    "error": "ttnn.experimental.quasar binary op (WHERE_TTS|.*(ROW_MAJOR|INT32|ROW_A_COL_B))",
+    "area": "ttnn op",
+    "verified": true,
+    "cause": "The native Quasar binary factory's gate does not admit row-major, int32, a ROW_A_COL_B broadcast, or where with a scalar unless its condition and value are bf16 (binary_ng_device_operation.cpp select_program_factory).",
+    "fix": "Extend the native factory and its gate to these layouts, dtypes and broadcasts.",
+    "evidence": "the gate's message lists them"
+  },
+  {
+    "platform": "ttsim",
+    "error": "data format 'UInt32' which is not supported on architecture quasar",
+    "area": "tt-metal runtime",
+    "verified": true,
+    "cause": "is_supported_quasar (tt_metal/common/tt_backend_api_types.cpp) leaves UInt32 out, so any dataflow buffer of a uint32 tensor fails validation (dfb.cpp:164): the FPU has no UInt32, and the format stays off until FPU ops can refuse it while SFPU and data-movement ops accept it.",
+    "fix": "Allow UInt32 for data-movement and SFPU dataflow buffers and refuse it per FPU op.",
+    "evidence": "tt_backend_api_types.cpp is_supported_quasar"
+  },
+  {
+    "platform": "ttsim",
+    "op": "addcmul",
+    "error": "sfpu_dest_mode: fmt=255",
+    "area": "LLK",
+    "verified": false,
+    "cause": "The SFPU runs with Dest's format unset (DataFormat::Invalid, 255): no init of the ternary addcmul programmed it (ttsim tensix.cpp sfpu_dest_mode).",
+    "fix": "Program Dest's format in the addcmul SFPU init.",
+    "evidence": "ttsim check only; ttnn.where's SFPU init trips the same check"
+  },
+  {
+    "platform": "ttsim",
+    "error": "tile counter overflowed capacity",
+    "area": "ttnn op",
+    "verified": false,
+    "cause": "A kernel posts more tiles to a dataflow buffer than the buffer holds (ttsim src/tensix.cpp tile_counter_write_local); hardware would overwrite unread tiles.",
+    "fix": "Size the dataflow buffer or the posted block so a post never exceeds the capacity, in the op's program factory.",
+    "evidence": "ttsim check only; the op's program factory not read yet"
+  },
+  {
+    "platform": "ttsim",
+    "error": "self-looped by data-movement kernel",
+    "area": "ttnn op",
+    "verified": true,
+    "cause": "ttnn.sum has no Quasar fork; the mainline reduce H factory's row-major input path binds the reader's clear_value dataflow buffer as both producer and consumer (reduce_op_multi_core_h_program_factory.cpp), and Gen2 refuses a self-looped buffer on a data-movement kernel (dfb.cpp:678).",
+    "fix": "Port the reduction to the Quasar fork with the identity tile kept in a scratchpad or LocalTensorAccessor instead of a self-looped buffer.",
+    "evidence": "reduce_op_multi_core_h_program_factory.cpp: CLEAR_VALUE_DFB bound PRODUCER and CONSUMER on the reader in the row-major branch"
+  }
+]

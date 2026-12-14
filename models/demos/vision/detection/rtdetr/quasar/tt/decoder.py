@@ -9,6 +9,7 @@ from models.demos.vision.detection.rtdetr.quasar.tt.backbone import (
     padded_volume,
 )
 from models.demos.vision.detection.rtdetr.quasar.tt.encoder import TtRTDetrSelfAttention
+from models.demos.vision.detection.rtdetr.quasar.tt.tt_host_fallback import qttnn
 
 
 class TtRTDetrMLPPredictionHead:
@@ -51,14 +52,14 @@ class TtRTDetrMLPPredictionHead:
 
     def __call__(self, hidden_states: ttnn.Tensor) -> ttnn.Tensor:
         for weight, bias in zip(self.weights[:-1], self.biases[:-1]):
-            hidden_states = ttnn.experimental.quasar.linear(
+            hidden_states = qttnn.linear(
                 hidden_states,
                 weight,
                 bias=bias,
                 activation="relu",
             )
 
-        hidden_states = ttnn.experimental.quasar.linear(
+        hidden_states = qttnn.linear(
             hidden_states,
             self.weights[-1],
             bias=self.biases[-1],
@@ -96,13 +97,13 @@ class TtRTDetrDecoderMLP:
         self.activation = config.decoder_activation_function
 
     def __call__(self, hidden_states: ttnn.Tensor) -> ttnn.Tensor:
-        hidden_states = ttnn.experimental.quasar.linear(
+        hidden_states = qttnn.linear(
             hidden_states,
             self.fc1_weight,
             bias=self.fc1_bias,
             activation=self.activation,
         )
-        hidden_states = ttnn.experimental.quasar.linear(
+        hidden_states = qttnn.linear(
             hidden_states,
             self.fc2_weight,
             bias=self.fc2_bias,
@@ -205,71 +206,71 @@ class TtRTDetrMultiscaleDeformableAttention:
 
         level_sizes = [height * width for height, width in value_spatial_shapes_list]
 
-        value = ttnn.permute(value, (0, 2, 1, 3))
-        value = ttnn.experimental.quasar.reshape(value, (batch_size * num_heads, sequence_length, hidden_dim))
-        value = ttnn.experimental.quasar.to_layout(
+        value = qttnn.permute(value, (0, 2, 1, 3))
+        value = qttnn.reshape(value, (batch_size * num_heads, sequence_length, hidden_dim))
+        value = qttnn.to_layout(
             value,
             ttnn.ROW_MAJOR_LAYOUT,
             dtype=ttnn.bfloat16,
             memory_config=ttnn.DRAM_MEMORY_CONFIG,
         )
-        value_list = ttnn.split(value, level_sizes, dim=1)
+        value_list = qttnn.split(value, level_sizes, dim=1)
 
         # The grid is fp32, twice the bytes of the bf16 the budget helper assumes.
-        sampling_locations = ttnn.experimental.quasar.to_memory_config(
+        sampling_locations = qttnn.to_memory_config(
             sampling_locations,
             interleaved_memory_config(self.l1_budget, 2 * padded_volume(sampling_locations)),
         )
-        sampling_grids = sampling_locations * 2.0 - 1.0
-        sampling_grids = ttnn.permute(sampling_grids, (0, 2, 1, 3, 4, 5))
-        sampling_grids = ttnn.experimental.quasar.reshape(
+        sampling_grids = qttnn.subtract(qttnn.multiply(sampling_locations, 2.0), 1.0)
+        sampling_grids = qttnn.permute(sampling_grids, (0, 2, 1, 3, 4, 5))
+        sampling_grids = qttnn.reshape(
             sampling_grids,
             (batch_size * num_heads, num_queries, num_levels, num_points, 2),
         )
-        sampling_grids = ttnn.experimental.quasar.to_layout(
+        sampling_grids = qttnn.to_layout(
             sampling_grids,
             ttnn.ROW_MAJOR_LAYOUT,
             dtype=ttnn.float32,
             memory_config=interleaved_memory_config(self.l1_budget, 2 * padded_volume(sampling_grids)),
         )
-        sampling_grid_list = ttnn.split(sampling_grids, 1, dim=2)
+        sampling_grid_list = qttnn.split(sampling_grids, 1, dim=2)
 
-        attention_weights = ttnn.experimental.quasar.to_memory_config(
+        attention_weights = qttnn.to_memory_config(
             attention_weights,
             interleaved_memory_config(self.l1_budget, padded_volume(attention_weights)),
         )
-        attention_weights = ttnn.permute(attention_weights, (0, 2, 1, 3, 4))
-        attention_weights = ttnn.experimental.quasar.reshape(
+        attention_weights = qttnn.permute(attention_weights, (0, 2, 1, 3, 4))
+        attention_weights = qttnn.reshape(
             attention_weights,
             (batch_size * num_heads, num_queries, num_levels, num_points),
         )
-        attention_weights = ttnn.experimental.quasar.to_layout(
+        attention_weights = qttnn.to_layout(
             attention_weights,
             ttnn.ROW_MAJOR_LAYOUT,
             dtype=ttnn.bfloat16,
             memory_config=interleaved_memory_config(self.l1_budget, padded_volume(attention_weights)),
         )
-        attention_weights_list = ttnn.split(attention_weights, 1, dim=2)
+        attention_weights_list = qttnn.split(attention_weights, 1, dim=2)
 
         level_outputs = []
         for level_id, (height, width) in enumerate(value_spatial_shapes_list):
-            value_l = ttnn.experimental.quasar.reshape(
+            value_l = qttnn.reshape(
                 value_list[level_id],
                 (batch_size * num_heads, height, width, hidden_dim),
             )
             sampling_grid_l = sampling_grid_list[level_id]
-            sampling_grid_l = ttnn.experimental.quasar.reshape(
+            sampling_grid_l = qttnn.reshape(
                 sampling_grid_l,
                 (batch_size * num_heads, num_queries * num_points, 1, 2),
             )
 
             attention_weights_l = attention_weights_list[level_id]
-            attention_weights_l = ttnn.experimental.quasar.reshape(
+            attention_weights_l = qttnn.reshape(
                 attention_weights_l,
                 (batch_size * num_heads, num_queries, num_points, 1),
             )
 
-            sampled_values = ttnn.experimental.quasar.grid_sample(
+            sampled_values = qttnn.grid_sample(
                 value_l,
                 sampling_grid_l,
                 mode="bilinear",
@@ -279,30 +280,28 @@ class TtRTDetrMultiscaleDeformableAttention:
                     self.l1_budget, sampling_grid_l.shape[0] * sampling_grid_l.shape[1] * hidden_dim
                 ),
             )
-            sampled_values = ttnn.experimental.quasar.reshape(
+            sampled_values = qttnn.reshape(
                 sampled_values,
                 (batch_size * num_heads, num_queries, num_points, hidden_dim),
             )
 
-            level_output = ttnn.experimental.quasar.multiply(sampled_values, attention_weights_l)
-            level_output = ttnn.sum(level_output, dim=2)
-            level_output = ttnn.experimental.quasar.reshape(
-                level_output, (batch_size * num_heads, num_queries, hidden_dim)
-            )
+            level_output = qttnn.multiply(sampled_values, attention_weights_l)
+            level_output = qttnn.sum(level_output, dim=2)
+            level_output = qttnn.reshape(level_output, (batch_size * num_heads, num_queries, hidden_dim))
             level_outputs.append(level_output)
 
         output = level_outputs[0]
         for level_output in level_outputs[1:]:
-            output = ttnn.experimental.quasar.add(
+            output = qttnn.add(
                 output,
                 level_output,
                 memory_config=interleaved_memory_config(self.l1_budget, padded_volume(output)),
             )
 
-        output = ttnn.experimental.quasar.reshape(output, (batch_size, num_heads, num_queries, hidden_dim))
-        output = ttnn.permute(output, (0, 2, 1, 3))
-        output = ttnn.experimental.quasar.reshape(output, (batch_size, num_queries, num_heads * hidden_dim))
-        output = ttnn.experimental.quasar.to_layout(
+        output = qttnn.reshape(output, (batch_size, num_heads, num_queries, hidden_dim))
+        output = qttnn.permute(output, (0, 2, 1, 3))
+        output = qttnn.reshape(output, (batch_size, num_queries, num_heads * hidden_dim))
+        output = qttnn.to_layout(
             output,
             ttnn.TILE_LAYOUT,
             memory_config=interleaved_memory_config(self.l1_budget, padded_volume(output)),
@@ -320,17 +319,17 @@ class TtRTDetrMultiscaleDeformableAttention:
         spatial_shapes_list: tuple[tuple[int, int], ...],
         level_start_index: ttnn.Tensor,
     ) -> tuple[ttnn.Tensor, ttnn.Tensor]:
-        hidden_states = ttnn.experimental.quasar.add(hidden_states, position_embeddings)
+        hidden_states = qttnn.add(hidden_states, position_embeddings)
 
         batch_size, num_queries, _ = hidden_states.shape
         batch_size, sequence_length, _ = encoder_hidden_states.shape
 
-        value = ttnn.experimental.quasar.linear(
+        value = qttnn.linear(
             encoder_hidden_states,
             self.value_proj_weight,
             bias=self.value_proj_bias,
         )
-        value = ttnn.experimental.quasar.reshape(
+        value = qttnn.reshape(
             value,
             (
                 batch_size,
@@ -342,46 +341,47 @@ class TtRTDetrMultiscaleDeformableAttention:
 
         # Sampling locations stay fp32 down to grid_sample: a bf16 coordinate in [-1, 1] is off by a
         # sizeable fraction of a pixel on the larger feature maps.
-        sampling_offsets = ttnn.experimental.quasar.linear(
+        sampling_offsets = qttnn.linear(
             hidden_states,
             self.sampling_offsets_weight,
             bias=self.sampling_offsets_bias,
             dtype=ttnn.float32,
         )
-        sampling_offsets = ttnn.experimental.quasar.reshape(
+        sampling_offsets = qttnn.reshape(
             sampling_offsets,
             (batch_size, num_queries, self.num_heads, self.n_levels, self.n_points, 2),
         )
 
-        attention_weights = ttnn.experimental.quasar.linear(
+        attention_weights = qttnn.linear(
             hidden_states,
             self.attention_weights_weight,
             bias=self.attention_weights_bias,
         )
-        attention_weights = ttnn.experimental.quasar.reshape(
+        attention_weights = qttnn.reshape(
             attention_weights,
             (batch_size, num_queries, self.num_heads, self.n_levels * self.n_points),
         )
-        attention_weights = ttnn.experimental.quasar.softmax(attention_weights, dim=-1)
-        attention_weights = ttnn.experimental.quasar.reshape(
+        attention_weights = qttnn.softmax(attention_weights, dim=-1)
+        attention_weights = qttnn.reshape(
             attention_weights,
             (batch_size, num_queries, self.num_heads, self.n_levels, self.n_points),
         )
 
         num_reference_levels = reference_points.shape[-2]
-        reference_points = ttnn.experimental.quasar.typecast(reference_points, ttnn.float32)
-        reference_points_xy = reference_points[..., :2]
-        reference_points_wh = reference_points[..., 2:]
-        reference_points_xy = ttnn.experimental.quasar.reshape(
+        reference_points = qttnn.typecast(reference_points, ttnn.float32)
+        shape = list(reference_points.shape)
+        reference_points_xy = qttnn.slice(reference_points, [0] * len(shape), shape[:-1] + [2])
+        reference_points_wh = qttnn.slice(reference_points, [0] * (len(shape) - 1) + [2], shape)
+        reference_points_xy = qttnn.reshape(
             reference_points_xy,
             (batch_size, num_queries, 1, num_reference_levels, 1, 2),
         )
-        reference_points_wh = ttnn.experimental.quasar.reshape(
+        reference_points_wh = qttnn.reshape(
             reference_points_wh,
             (batch_size, num_queries, 1, num_reference_levels, 1, 2),
         )
 
-        sampling_locations = ttnn.addcmul(
+        sampling_locations = qttnn.addcmul(
             reference_points_xy,
             sampling_offsets,
             reference_points_wh,
@@ -398,7 +398,7 @@ class TtRTDetrMultiscaleDeformableAttention:
             self.im2col_step,
         )
 
-        output = ttnn.experimental.quasar.linear(
+        output = qttnn.linear(
             output,
             self.output_proj_weight,
             bias=self.output_proj_bias,
@@ -482,7 +482,7 @@ class TtRTDetrDecoderLayer:
             hidden_states,
             position_embeddings=object_queries_position_embeddings,
         )
-        hidden_states = ttnn.layer_norm(
+        hidden_states = qttnn.layer_norm(
             hidden_states,
             epsilon=self.layer_norm_eps,
             weight=self.self_attn_layer_norm_weight,
@@ -500,7 +500,7 @@ class TtRTDetrDecoderLayer:
             spatial_shapes_list=spatial_shapes_list,
             level_start_index=level_start_index,
         )
-        hidden_states = ttnn.layer_norm(
+        hidden_states = qttnn.layer_norm(
             hidden_states,
             epsilon=self.layer_norm_eps,
             weight=self.encoder_attn_layer_norm_weight,
@@ -510,7 +510,7 @@ class TtRTDetrDecoderLayer:
 
         residual = hidden_states
         hidden_states = self.mlp(hidden_states)
-        hidden_states = ttnn.layer_norm(
+        hidden_states = qttnn.layer_norm(
             hidden_states,
             epsilon=self.layer_norm_eps,
             weight=self.final_layer_norm_weight,
@@ -588,10 +588,10 @@ class TtRTDetrDecoder:
         intermediate_reference_points = []
 
         reference_points_logits = reference_points
-        reference_points = ttnn.sigmoid(reference_points_logits)
+        reference_points = qttnn.sigmoid(reference_points_logits)
 
         for index, decoder_layer in enumerate(self.layers):
-            reference_points_input = ttnn.unsqueeze(reference_points, dim=2)
+            reference_points_input = qttnn.unsqueeze(reference_points, dim=2)
             object_queries_position_embeddings = self.query_pos_head(reference_points)
 
             hidden_states = decoder_layer(
@@ -605,10 +605,10 @@ class TtRTDetrDecoder:
             )
 
             predicted_corners = self.bbox_embed[index](hidden_states)
-            reference_points_logits = ttnn.experimental.quasar.add(predicted_corners, reference_points_logits)
-            reference_points = ttnn.sigmoid(reference_points_logits)
+            reference_points_logits = qttnn.add(predicted_corners, reference_points_logits)
+            reference_points = qttnn.sigmoid(reference_points_logits)
 
-            logits = ttnn.experimental.quasar.linear(
+            logits = qttnn.linear(
                 hidden_states,
                 self.class_embed_weights[index],
                 bias=self.class_embed_biases[index],
@@ -618,9 +618,9 @@ class TtRTDetrDecoder:
             intermediate_logits.append(logits)
             intermediate_reference_points.append(reference_points)
 
-        intermediate_hidden_states = ttnn.stack(intermediate_hidden_states, dim=1)
-        intermediate_logits = ttnn.stack(intermediate_logits, dim=1)
-        intermediate_reference_points = ttnn.stack(intermediate_reference_points, dim=1)
+        intermediate_hidden_states = qttnn.stack(intermediate_hidden_states, dim=1)
+        intermediate_logits = qttnn.stack(intermediate_logits, dim=1)
+        intermediate_reference_points = qttnn.stack(intermediate_reference_points, dim=1)
 
         return (
             hidden_states,

@@ -12,6 +12,7 @@ from models.demos.vision.detection.rtdetr.quasar.tt.backbone import (
 )
 from models.demos.vision.detection.rtdetr.quasar.tt.decoder import TtRTDetrDecoder
 from models.demos.vision.detection.rtdetr.quasar.tt.encoder import TtRTDetrHybridEncoder
+from models.demos.vision.detection.rtdetr.quasar.tt.tt_host_fallback import qttnn
 
 
 def move_to_dram(tensor: ttnn.Tensor) -> ttnn.Tensor:
@@ -19,9 +20,17 @@ def move_to_dram(tensor: ttnn.Tensor) -> ttnn.Tensor:
     # tensor may be freed after the copy.
     if tensor.memory_config().buffer_type == ttnn.BufferType.DRAM:
         return tensor
-    dram_tensor = ttnn.experimental.quasar.to_memory_config(tensor, ttnn.DRAM_MEMORY_CONFIG)
+    dram_tensor = qttnn.to_memory_config(tensor, ttnn.DRAM_MEMORY_CONFIG)
     ttnn.deallocate(tensor)
     return dram_tensor
+
+
+def last_layer(tensor: ttnn.Tensor) -> ttnn.Tensor:
+    """``tensor[:, -1]``: the last decoder layer's slice of a per-layer stack."""
+    shape = list(tensor.shape)
+    begins = [0] * len(shape)
+    begins[1] = shape[1] - 1
+    return qttnn.reshape(qttnn.slice(tensor, begins, shape), shape[:1] + shape[2:])
 
 
 class TtRTDetrModel:
@@ -293,24 +302,24 @@ class TtRTDetrModel:
 
         source_flatten = []
         for source, height, width in sources:
-            source = ttnn.experimental.quasar.reshape(source, (batch_size, height * width, self.decoder_hidden_dim))
+            source = qttnn.reshape(source, (batch_size, height * width, self.decoder_hidden_dim))
             source_flatten.append(source)
-        source_flatten = ttnn.concat(source_flatten, dim=1, memory_config=ttnn.DRAM_MEMORY_CONFIG)
-        source_flatten = ttnn.experimental.quasar.to_layout(
+        source_flatten = qttnn.concat(source_flatten, dim=1, memory_config=ttnn.DRAM_MEMORY_CONFIG)
+        source_flatten = qttnn.to_layout(
             source_flatten,
             layout=ttnn.TILE_LAYOUT,
             memory_config=ttnn.DRAM_MEMORY_CONFIG,
         )
 
         # use the valid_mask to selectively retain values in the feature map where the mask is `True`
-        output_memory = ttnn.experimental.quasar.linear(
-            ttnn.experimental.quasar.multiply(self.valid_mask, source_flatten),
+        output_memory = qttnn.linear(
+            qttnn.multiply(self.valid_mask, source_flatten),
             self.enc_output_weight,
             bias=self.enc_output_bias,
         )
 
         # enc_output
-        output_memory = ttnn.layer_norm(
+        output_memory = qttnn.layer_norm(
             input_tensor=output_memory,
             epsilon=self.layer_norm_eps,
             weight=self.enc_output_norm_weight,
@@ -318,53 +327,51 @@ class TtRTDetrModel:
         )
 
         # enc_score_head
-        enc_outputs_class = ttnn.experimental.quasar.linear(
-            output_memory, self.enc_score_head_weight, bias=self.enc_score_head_bias
-        )
+        enc_outputs_class = qttnn.linear(output_memory, self.enc_score_head_weight, bias=self.enc_score_head_bias)
 
         # enc_bbox_head
-        enc_outputs_coord_logits = ttnn.experimental.quasar.linear(
+        enc_outputs_coord_logits = qttnn.linear(
             output_memory,
             self.enc_bbox_head_0_weight,
             bias=self.enc_bbox_head_0_bias,
             activation="relu",
         )
 
-        enc_outputs_coord_logits = ttnn.experimental.quasar.linear(
+        enc_outputs_coord_logits = qttnn.linear(
             enc_outputs_coord_logits,
             self.enc_bbox_head_1_weight,
             bias=self.enc_bbox_head_1_bias,
             activation="relu",
         )
 
-        enc_outputs_coord_logits = ttnn.experimental.quasar.linear(
+        enc_outputs_coord_logits = qttnn.linear(
             enc_outputs_coord_logits,
             self.enc_bbox_head_2_weight,
             bias=self.enc_bbox_head_2_bias,
         )
 
-        enc_outputs_coord_logits = ttnn.experimental.quasar.add(enc_outputs_coord_logits, self.anchors)
+        enc_outputs_coord_logits = qttnn.add(enc_outputs_coord_logits, self.anchors)
 
-        enc_outputs_class_max = ttnn.max(enc_outputs_class, dim=-1, keepdim=False)
-        enc_outputs_class_max = ttnn.experimental.quasar.to_layout(
+        enc_outputs_class_max = qttnn.max(enc_outputs_class, dim=-1, keepdim=False)
+        enc_outputs_class_max = qttnn.to_layout(
             enc_outputs_class_max,
             ttnn.ROW_MAJOR_LAYOUT,
             memory_config=ttnn.DRAM_MEMORY_CONFIG,
         )
 
-        topk_ind = ttnn.experimental.quasar.topk_large_indices(enc_outputs_class_max, k=self.topk_k)
-        topk_ind = ttnn.slice(topk_ind, (0, 0), (topk_ind.shape[0], self.num_queries))
+        topk_ind = qttnn.topk_large_indices(enc_outputs_class_max, k=self.topk_k)
+        topk_ind = qttnn.slice(topk_ind, (0, 0), (topk_ind.shape[0], self.num_queries))
 
         self.topk_ind = topk_ind  # TODO: remove after debugging
 
-        reference_points_unact = ttnn.embedding(
+        reference_points_unact = qttnn.embedding(
             topk_ind,
             enc_outputs_coord_logits,
             layout=ttnn.TILE_LAYOUT,
             memory_config=ttnn.DRAM_MEMORY_CONFIG,
         )
 
-        target = ttnn.embedding(
+        target = qttnn.embedding(
             topk_ind,
             output_memory,
             layout=ttnn.TILE_LAYOUT,
@@ -385,8 +392,8 @@ class TtRTDetrModel:
             level_start_index=self.level_start_index,
         )
 
-        logits = intermediate_logits[:, -1]
-        pred_boxes = intermediate_reference_points[:, -1]
+        logits = last_layer(intermediate_logits)
+        pred_boxes = last_layer(intermediate_reference_points)
 
         return (
             last_hidden_state,

@@ -13,6 +13,7 @@ from models.demos.vision.detection.rtdetr.quasar.tt.backbone import (
     TtRTDetrResNetConvLayer,
     add_memory_config,
 )
+from models.demos.vision.detection.rtdetr.quasar.tt.tt_host_fallback import qttnn
 
 
 class TtRTDetrConvNormLayer(TtRTDetrResNetConvLayer):
@@ -169,14 +170,12 @@ class TtRTDetrHybridEncoder:
         height: int,
         width: int,
     ) -> tuple[ttnn.Tensor, int, int]:
-        hidden_states = ttnn.experimental.quasar.to_layout(hidden_states, ttnn.ROW_MAJOR_LAYOUT)
-        hidden_states = ttnn.experimental.quasar.to_memory_config(hidden_states, ttnn.DRAM_MEMORY_CONFIG)
+        hidden_states = qttnn.to_layout(hidden_states, ttnn.ROW_MAJOR_LAYOUT)
+        hidden_states = qttnn.to_memory_config(hidden_states, ttnn.DRAM_MEMORY_CONFIG)
 
-        hidden_states = ttnn.experimental.quasar.reshape(
-            hidden_states, (batch_size, height, width, self.encoder_hidden_dim)
-        )
+        hidden_states = qttnn.reshape(hidden_states, (batch_size, height, width, self.encoder_hidden_dim))
 
-        hidden_states = ttnn.experimental.quasar.upsample(
+        hidden_states = qttnn.upsample(
             hidden_states,
             scale_factor=2,
             mode="nearest",
@@ -186,9 +185,7 @@ class TtRTDetrHybridEncoder:
         height *= 2
         width *= 2
 
-        hidden_states = ttnn.experimental.quasar.reshape(
-            hidden_states, (1, 1, batch_size * height * width, self.encoder_hidden_dim)
-        )
+        hidden_states = qttnn.reshape(hidden_states, (1, 1, batch_size * height * width, self.encoder_hidden_dim))
 
         return hidden_states, height, width
 
@@ -229,13 +226,11 @@ class TtRTDetrHybridEncoder:
                 width=top_width,
             )
 
-            top_feature_map = ttnn.experimental.quasar.to_layout(top_feature_map, ttnn.ROW_MAJOR_LAYOUT)
-            top_feature_map = ttnn.experimental.quasar.to_memory_config(top_feature_map, ttnn.DRAM_MEMORY_CONFIG)
-            backbone_feature_map = ttnn.experimental.quasar.to_layout(backbone_feature_map, ttnn.ROW_MAJOR_LAYOUT)
-            backbone_feature_map = ttnn.experimental.quasar.to_memory_config(
-                backbone_feature_map, ttnn.DRAM_MEMORY_CONFIG
-            )
-            fused_feature_map = ttnn.concat(
+            top_feature_map = qttnn.to_layout(top_feature_map, ttnn.ROW_MAJOR_LAYOUT)
+            top_feature_map = qttnn.to_memory_config(top_feature_map, ttnn.DRAM_MEMORY_CONFIG)
+            backbone_feature_map = qttnn.to_layout(backbone_feature_map, ttnn.ROW_MAJOR_LAYOUT)
+            backbone_feature_map = qttnn.to_memory_config(backbone_feature_map, ttnn.DRAM_MEMORY_CONFIG)
+            fused_feature_map = qttnn.concat(
                 [top_feature_map, backbone_feature_map],
                 dim=-1,
                 memory_config=ttnn.DRAM_MEMORY_CONFIG,
@@ -267,13 +262,11 @@ class TtRTDetrHybridEncoder:
                 input_width=top_width,
             )
 
-            downsampled_feature_map = ttnn.experimental.quasar.to_layout(downsampled_feature_map, ttnn.ROW_MAJOR_LAYOUT)
-            downsampled_feature_map = ttnn.experimental.quasar.to_memory_config(
-                downsampled_feature_map, ttnn.DRAM_MEMORY_CONFIG
-            )
-            fpn_feature_map = ttnn.experimental.quasar.to_layout(fpn_feature_map, ttnn.ROW_MAJOR_LAYOUT)
-            fpn_feature_map = ttnn.experimental.quasar.to_memory_config(fpn_feature_map, ttnn.DRAM_MEMORY_CONFIG)
-            fused_feature_map = ttnn.concat(
+            downsampled_feature_map = qttnn.to_layout(downsampled_feature_map, ttnn.ROW_MAJOR_LAYOUT)
+            downsampled_feature_map = qttnn.to_memory_config(downsampled_feature_map, ttnn.DRAM_MEMORY_CONFIG)
+            fpn_feature_map = qttnn.to_layout(fpn_feature_map, ttnn.ROW_MAJOR_LAYOUT)
+            fpn_feature_map = qttnn.to_memory_config(fpn_feature_map, ttnn.DRAM_MEMORY_CONFIG)
+            fused_feature_map = qttnn.concat(
                 [downsampled_feature_map, fpn_feature_map],
                 dim=-1,
                 memory_config=ttnn.DRAM_MEMORY_CONFIG,
@@ -357,7 +350,7 @@ class TtRTDetrRepVggBlock:
     ) -> tuple[ttnn.Tensor, int, int]:
         hidden_states_1, output_height, output_width = self.conv1(hidden_states, batch_size, input_height, input_width)
         hidden_states_2, _, _ = self.conv2(hidden_states, batch_size, input_height, input_width)
-        hidden_states = ttnn.experimental.quasar.add(
+        hidden_states = qttnn.add(
             hidden_states_1,
             hidden_states_2,
             activations=[self.activation],
@@ -474,9 +467,7 @@ class TtRTDetrCSPRepLayer:
 
         hidden_states_2, _, _ = self.conv2(hidden_states, batch_size, input_height, input_width)
 
-        hidden_states = ttnn.experimental.quasar.add(
-            hidden_states_1, hidden_states_2, memory_config=self.add_memory_config
-        )
+        hidden_states = qttnn.add(hidden_states_1, hidden_states_2, memory_config=self.add_memory_config)
 
         if self.conv3 is not None:
             hidden_states, output_height, output_width = self.conv3(
@@ -550,15 +541,15 @@ class TtRTDetrAIFILayer:
                 f"AIFI position embeddings were built for {(self.height, self.width)}, got {(height, width)}"
             )
 
-        hidden_states = ttnn.experimental.quasar.to_memory_config(
+        hidden_states = qttnn.to_memory_config(
             hidden_states,
             ttnn.DRAM_MEMORY_CONFIG,
         )
-        hidden_states = ttnn.experimental.quasar.to_layout(
+        hidden_states = qttnn.to_layout(
             hidden_states,
             ttnn.TILE_LAYOUT,
         )
-        hidden_states = ttnn.experimental.quasar.reshape(
+        hidden_states = qttnn.reshape(
             hidden_states,
             (batch_size, height * width, self.encoder_hidden_dim),
         )
@@ -566,7 +557,7 @@ class TtRTDetrAIFILayer:
         for layer in self.layers:
             hidden_states = layer(hidden_states, position_embeddings=self.position_embeddings)
 
-        hidden_states = ttnn.experimental.quasar.reshape(
+        hidden_states = qttnn.reshape(
             hidden_states,
             (1, 1, batch_size * height * width, self.encoder_hidden_dim),
         )
@@ -613,7 +604,7 @@ class TtRTDetrEncoderLayer:
     def __call__(self, hidden_states: ttnn.Tensor, position_embeddings: ttnn.Tensor = None) -> ttnn.Tensor:
         residual = hidden_states
         hidden_states = self.self_attn(hidden_states, position_embeddings=position_embeddings)
-        hidden_states = ttnn.layer_norm(
+        hidden_states = qttnn.layer_norm(
             hidden_states,
             epsilon=self.layer_norm_eps,
             weight=self.self_attn_layer_norm_weight,
@@ -623,7 +614,7 @@ class TtRTDetrEncoderLayer:
 
         residual = hidden_states
         hidden_states = self.mlp(hidden_states)
-        hidden_states = ttnn.layer_norm(
+        hidden_states = qttnn.layer_norm(
             hidden_states,
             epsilon=self.layer_norm_eps,
             weight=self.final_layer_norm_weight,
@@ -707,29 +698,29 @@ class TtRTDetrSelfAttention:
 
         qk_input = hidden_states
         if position_embeddings is not None:
-            qk_input = ttnn.experimental.quasar.add(hidden_states, position_embeddings)
+            qk_input = qttnn.add(hidden_states, position_embeddings)
 
-        query = ttnn.experimental.quasar.linear(qk_input, self.q_proj_weight, bias=self.q_proj_bias)
-        key = ttnn.experimental.quasar.linear(qk_input, self.k_proj_weight, bias=self.k_proj_bias)
-        value = ttnn.experimental.quasar.linear(hidden_states, self.v_proj_weight, bias=self.v_proj_bias)
+        query = qttnn.linear(qk_input, self.q_proj_weight, bias=self.q_proj_bias)
+        key = qttnn.linear(qk_input, self.k_proj_weight, bias=self.k_proj_bias)
+        value = qttnn.linear(hidden_states, self.v_proj_weight, bias=self.v_proj_bias)
 
-        query = ttnn.experimental.quasar.reshape(query, (batch_size, seq_len, self.num_heads, self.head_dim))
-        query = ttnn.permute(query, (0, 2, 1, 3))
+        query = qttnn.reshape(query, (batch_size, seq_len, self.num_heads, self.head_dim))
+        query = qttnn.permute(query, (0, 2, 1, 3))
 
-        key = ttnn.experimental.quasar.reshape(key, (batch_size, seq_len, self.num_heads, self.head_dim))
-        key = ttnn.permute(key, (0, 2, 1, 3))
+        key = qttnn.reshape(key, (batch_size, seq_len, self.num_heads, self.head_dim))
+        key = qttnn.permute(key, (0, 2, 1, 3))
 
-        value = ttnn.experimental.quasar.reshape(value, (batch_size, seq_len, self.num_heads, self.head_dim))
-        value = ttnn.permute(value, (0, 2, 1, 3))
+        value = qttnn.reshape(value, (batch_size, seq_len, self.num_heads, self.head_dim))
+        value = qttnn.permute(value, (0, 2, 1, 3))
 
-        attn_output = ttnn.experimental.quasar.transformer.scaled_dot_product_attention(
+        attn_output = qttnn.scaled_dot_product_attention(
             query, key, value, attn_mask=None, is_causal=False, scale=self.scale
         )
 
-        attn_output = ttnn.permute(attn_output, (0, 2, 1, 3))
-        attn_output = ttnn.experimental.quasar.reshape(attn_output, (batch_size, seq_len, self.embed_dim))
+        attn_output = qttnn.permute(attn_output, (0, 2, 1, 3))
+        attn_output = qttnn.reshape(attn_output, (batch_size, seq_len, self.embed_dim))
 
-        output = ttnn.experimental.quasar.linear(attn_output, self.o_proj_weight, bias=self.o_proj_bias)
+        output = qttnn.linear(attn_output, self.o_proj_weight, bias=self.o_proj_bias)
 
         return output
 
@@ -763,13 +754,13 @@ class TtRTDetrMLP:
         )
 
     def __call__(self, hidden_states: ttnn.Tensor) -> ttnn.Tensor:
-        hidden_states = ttnn.experimental.quasar.linear(
+        hidden_states = qttnn.linear(
             hidden_states,
             self.fc1_weight,
             bias=self.fc1_bias,
             activation=self.activation,
         )
 
-        hidden_states = ttnn.experimental.quasar.linear(hidden_states, self.fc2_weight, bias=self.fc2_bias)
+        hidden_states = qttnn.linear(hidden_states, self.fc2_weight, bias=self.fc2_bias)
 
         return hidden_states
