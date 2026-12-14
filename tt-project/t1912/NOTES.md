@@ -34,3 +34,15 @@ Next steps:
   sha256 both sides), `python tt-project/t1882/secs1882.py <dir> t1912momo-served`, README.md, frames look,
   `ROWS momo:` note, `ttp obligation receipt o941`, result.json. Code 7 or 75: `TIME momo:` note, send again as
   `momo2` (same label and plan).
+
+## State at 11:59 PST (run 7488)
+- Job 308 ended 11:57:38 PST, rc 0 after 247 s (sender: `RC 0 SECONDS 249`): 14 clips in
+  `out/t1912momo-served/` on the box (2 warm clips, seed 42 at the four settings, seeds 43 and 44 at the four).
+  Job log: edge ok=True in 14 of 14, dense tail flags as asked in 14, no ROWS-FAILED.
+- Fetch runs detached: `tt-project/t1912/fetch1912.sh` (detach name `fetch1912`, rc file
+  `tt-project/state/runs/7488/fetch1912.rc`). Clips flat in `/home/smarton/fasth3/private/flash-sol/momo/`,
+  records in `momo/records/` (`box-sha256.txt`, `here-sha256.txt`, `t1912momo-served/`, `jobs/`).
+  Ledger #10602 for the folder.
+- Next: `python tt-project/t1882/secs1882.py /home/smarton/fasth3/private/flash-sol/momo/records t1912momo-served`,
+  README.md (rows per clip; AICLK and load per clip from `records/jobs/momo1.clips`), sha256 compare, frames look
+  of the four seed-42 clips, `ROWS momo:` note, `ttp obligation receipt o941`, result.json.
