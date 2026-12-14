@@ -18,6 +18,7 @@
 #include <tt-metalium/workload/utils/table.hpp>
 #include <tt-metalium/experimental/prefetcher_pipe.hpp>
 #include <tt-metalium/experimental/tensor_prefetcher.hpp>
+#include <tt-metalium/memory/buffer/mesh_buffer.hpp>
 #include <tt-metalium/mesh/mesh_device.hpp>
 #include <tt-metalium/workload/mesh_workload.hpp>
 #include <tt-metalium/workload/program.hpp>
@@ -186,6 +187,9 @@ public:
     CommandList(const CommandList&) = delete;
     CommandList& operator=(const CommandList&) = delete;
     CommandList(CommandList&&) noexcept;
+    // EXPERIMENTAL: creates a command list whose Impl is loaded from the JSON file dump_json() writes, without a
+    // command buffer or retained kernel-binary buffers.
+    explicit CommandList(MeshDevice& mesh_device);
     CommandList& operator=(CommandList&&) noexcept;
     ~CommandList();
 
@@ -198,6 +202,27 @@ public:
      * @brief Command-queue id this list is bound to.
      */
     uint8_t cq_id() const;
+
+    /**
+     * @brief EXPERIMENTAL: dumps the command list's state, except its MeshDevice, command buffer and retained
+     * kernel-binary buffers, to the JSON file named by TT_METAL_CMD_LIST_JSON (default cmd_list.json in the root
+     * directory). The command-list builder writes the command buffer's contents to the same file.
+     */
+    void dump_json() const;
+
+    /**
+     * @brief EXPERIMENTAL: replaces the command list's command buffer with a new one, created and filled from the
+     * "command_buffer" key of the JSON file the command-list builder writes, and counts the new one against the trace
+     * region instead of the old one.
+     */
+    void set_command_buffer();
+
+    /**
+     * @brief EXPERIMENTAL: replaces the command list's retained kernel-binary buffers with a new one, created and
+     * filled from the "kernel_binary" key of the JSON file that loading a workload's binaries writes. Fails if the new
+     * buffer is not at the recorded address.
+     */
+    void set_retained_binary_buffers();
 
     /**
      * @brief Patches parameters for all later replays.

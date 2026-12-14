@@ -30,6 +30,28 @@ set_target_properties(
             ${PROJECT_BINARY_DIR}/test/tt_metal/distributed
 )
 
+# Deliberately skips test_common_libs, which brings in gtest/gmock.
+add_executable(cmd_list_runtime_args_standalone cmd_list_runtime_args_standalone.cpp)
+target_link_libraries(cmd_list_runtime_args_standalone PRIVATE tt_metal)
+set_target_properties(
+    cmd_list_runtime_args_standalone
+    PROPERTIES
+        RUNTIME_OUTPUT_DIRECTORY
+            ${PROJECT_BINARY_DIR}/test/tt_metal/distributed
+)
+
+# EXPERIMENTAL: cmd_list_runtime_args_standalone split into a recording process and a replay process.
+foreach(target cmd_list_runtime_args_writer cmd_list_runtime_args_replay)
+    add_executable(${target} ${target}.cpp)
+    target_link_libraries(${target} PRIVATE tt_metal)
+    set_target_properties(
+        ${target}
+        PROPERTIES
+            RUNTIME_OUTPUT_DIRECTORY
+                ${PROJECT_BINARY_DIR}/test/tt_metal/distributed
+    )
+endforeach()
+
 add_executable(distributed_benchmarks)
 target_sources(
     distributed_benchmarks

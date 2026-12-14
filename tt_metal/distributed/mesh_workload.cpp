@@ -55,6 +55,10 @@
 #include <impl/dispatch/dispatch_core_manager.hpp>
 #include <impl/dispatch/dispatch_mem_map.hpp>
 
+#include <nlohmann/json.hpp>
+#include <tt-logger/tt-logger.hpp>
+#include "tt_metal/distributed/experimental/cmd_list_json.hpp"
+
 namespace tt::tt_metal {
 class IDevice;
 class Kernel;
@@ -81,6 +85,35 @@ std::optional<MeshCoordinateRange> find_intersection(
         }
     }
     return std::nullopt;
+}
+
+// EXPERIMENTAL: writes the arguments load_binaries passes when it creates kernel_bin_buf_, creates a program's
+// kernel-binary buffer view, and writes the binary into the view, under the "kernel_binary" key of the shared
+// command-list JSON file. kernel_bin_buf_address is recorded only so the reader can check that the recreated buffer
+// landed at the same address. load_binaries always uses PROGRAM_PAGE_SIZE pages in DRAM, allocated top-down, for both
+// buffers, and always writes non-blocking with no region, so none of those are recorded.
+void write_kernel_binary_json(
+    MeshDevice& mesh_device,
+    DeviceAddr kernel_bin_buf_size,
+    DeviceAddr kernel_bin_buf_address,
+    DeviceAddr size,
+    const std::vector<uint32_t>& host_data,
+    const MeshCoordinateRange& device_range) {
+    auto coord_to_json = [](const MeshCoordinate& coord) {
+        const auto coords = coord.coords();
+        return std::vector<uint32_t>(coords.begin(), coords.end());
+    };
+    nlohmann::json root;
+    root["kernel_bin_buf_size"] = kernel_bin_buf_size;
+    root["kernel_bin_buf_address"] = kernel_bin_buf_address;
+    root["size"] = size;
+    root["device_range_start"] = coord_to_json(device_range.start_coord());
+    root["device_range_end"] = coord_to_json(device_range.end_coord());
+    root["data"] = host_data;
+
+    const auto path = tt::tt_metal::experimental::cmd_list_json_path(mesh_device);
+    tt::tt_metal::experimental::write_cmd_list_json_key(path, "kernel_binary", std::move(root));
+    log_info(tt::LogMetal, "Wrote kernel-binary upload arguments to {}", path.string());
 }
 
 }  // namespace
@@ -775,11 +808,18 @@ void MeshWorkloadImpl::load_binaries(MeshCommandQueue& mesh_cq) {
                     mesh_device,
                     kernel_bin_buf_->address());
 
-                mesh_cq.enqueue_write_shard_to_sub_grid(
-                    *kernel_bin_buf_view,
-                    program.impl().get_program_transfer_info().binary_data.data(),
-                    device_range,
-                    false);
+                write_kernel_binary_json(
+                    *mesh_device,
+                    max_kernel_bin_buf_size,
+                    kernel_bin_buf_->address(),
+                    kernel_bin_size,
+                    program.impl().get_program_transfer_info().binary_data,
+                    device_range);
+                // EXPERIMENTAL: write garbage to the device instead of the kernel binary. The JSON above keeps the
+                // real binary.
+                const std::vector<uint32_t> garbage(
+                    program.impl().get_program_transfer_info().binary_data.size(), 0xDEADBEEF);
+                mesh_cq.enqueue_write_shard_to_sub_grid(*kernel_bin_buf_view, garbage.data(), device_range, false);
 
                 std::shared_ptr<Buffer> buffer_view = BufferImpl::create(
                     mesh_device,

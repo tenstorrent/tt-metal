@@ -6,7 +6,10 @@
 
 #include <algorithm>
 #include <bit>
+#include <cstdlib>
 #include <cstring>
+#include <filesystem>
+#include <fstream>
 #include <functional>
 #include <map>
 #include <optional>
@@ -19,7 +22,9 @@
 #include <tt-metalium/workload/specification/tensor_spec_relaxations.hpp>
 #include <tt_stl/fmt.hpp>
 #include <tt-logger/tt-logger.hpp>
+#include <nlohmann/json.hpp>
 
+#include "tt_metal/distributed/experimental/cmd_list_json.hpp"
 #include "tt_metal/distributed/fd_mesh_command_queue.hpp"
 #include "tt_metal/distributed/mesh_coord_utils.hpp"
 #include "tt_metal/distributed/mesh_device_impl.hpp"
@@ -342,6 +347,41 @@ void validate_no_service_cores(MeshWorkload& workload, MeshDevice& mesh_device) 
 
 namespace detail {
 
+// EXPERIMENTAL: the arguments allocate_and_commit passes to MeshBuffer::create and enqueue_write_shard_to_sub_grid.
+struct CommandBufferRecord {
+    struct ShardWrite {
+        std::vector<uint32_t> data;
+        MeshCoordinateRange device_range = MeshCoordinateRange(MeshShape(0, 0));
+        bool blocking = true;
+        DeviceAddr region_offset = 0;
+        DeviceAddr region_size = 0;
+    };
+    // ReplicatedBufferConfig arguments.
+    DeviceAddr size = 0;
+    // DeviceLocalBufferConfig arguments.
+    DeviceAddr page_size = 0;
+    BufferType buffer_type = BufferType::DRAM;
+    std::optional<bool> bottom_up;
+    std::vector<ShardWrite> shard_writes;
+};
+
+// EXPERIMENTAL: the arguments MeshWorkloadImpl::load_binaries passes when it creates kernel_bin_buf_ and a program's
+// kernel-binary buffer view, and writes the binary into the view. The page size, buffer type, allocation direction,
+// blocking and region are constants there, so they are not recorded.
+struct KernelBinaryRecord {
+    DeviceAddr kernel_bin_buf_size = 0;
+    // Where load_binaries' kernel_bin_buf_ was. The command stream reads the binary from this address.
+    DeviceAddr kernel_bin_buf_address = 0;
+    // Size of the view the binary is written through.
+    DeviceAddr size = 0;
+    MeshCoordinateRange device_range = MeshCoordinateRange(MeshShape(0, 0));
+    std::vector<uint32_t> data;
+};
+
+// EXPERIMENTAL: reads the "kernel_binary" key MeshWorkloadImpl::load_binaries writes to the shared command-list JSON
+// file.
+KernelBinaryRecord read_kernel_binary_json(MeshDevice& mesh_device);
+
 class CommandListBuilderImpl {
 public:
     explicit CommandListBuilderImpl(MeshDevice& mesh_device);
@@ -356,6 +396,8 @@ public:
     MeshDevice& device() const;
     void clear();
     void deallocate();
+    // EXPERIMENTAL: reads back what write_command_buffer_json() wrote. Static and public so CommandList can call it.
+    static CommandBufferRecord read_command_buffer_json(MeshDevice& mesh_device);
 
 private:
     struct OfflineDispatchState;
@@ -384,6 +426,9 @@ private:
         MeshCommandQueue& cq,
         const CommandListDescriptor& descriptor,
         const std::vector<CommandListData>& serialized_ranges) const;
+    // EXPERIMENTAL: writes the allocate_and_commit arguments under the "command_buffer" key of the file
+    // cmd_list_json_path() names.
+    void write_command_buffer_json(const CommandBufferRecord& record) const;
     MeshDevice& mesh_device;
     SubDeviceManagerId sub_device_manager_id;
     std::vector<StagedCommandListNode> staged_nodes;
@@ -412,6 +457,9 @@ public:
         distributed::TensorPrefetcherManager::CapturedRequests tensor_prefetcher_requests,
         uint8_t cq_id,
         SubDeviceManagerId sub_device_manager_id);
+    // EXPERIMENTAL: sets mesh_device, loads the other members dump_json() writes from the JSON file, and
+    // registers the command list with the MeshDevice. command_buffer and retained_binary_buffers stay empty.
+    explicit Impl(MeshDevice& mesh_device);
     ~Impl();
 
     void deallocate();
@@ -419,8 +467,14 @@ public:
     void update_args(const CmdListArgPatch& patch, bool blocking);
     MeshDevice& get_device() const;
     uint8_t get_cq_id() const;
+    // EXPERIMENTAL: writes every member except mesh_device, command_buffer and retained_binary_buffers to
+    // the "command_list" key of the JSON file named by TT_METAL_CMD_LIST_JSON (see cmd_list_json_path()).
+    void dump_json() const;
+    // EXPERIMENTAL: reads the "command_list" key of the JSON file back into the members dump_json() writes. Tensor
+    // targets come back without bindings.
+    void load_json();
 
-private:
+    // private:
     void validate() const;
     // Fails if a live DRAM allocation overlaps a tensor region without exactly matching its address and size.
     void verify_no_dram_overlap() const;
@@ -456,6 +510,12 @@ CommandList::Impl::Impl(
     tensor_prefetcher_requests(std::move(tensor_prefetcher_requests)),
     bound_cq_id(cq_id),
     sub_device_manager_id(sub_device_manager_id) {
+    mesh_device.impl().register_command_list();
+}
+
+CommandList::Impl::Impl(MeshDevice& mesh_device) : mesh_device(&mesh_device) {
+    load_json();
+    // After the load, so a failed load does not leave the count raised. release_resources unregisters.
     mesh_device.impl().register_command_list();
 }
 
@@ -645,6 +705,246 @@ MeshDevice& CommandList::Impl::get_device() const {
 uint8_t CommandList::Impl::get_cq_id() const {
     validate();
     return bound_cq_id;
+}
+
+void CommandList::Impl::dump_json() const {
+    TT_FATAL(mesh_device != nullptr, "CommandList has no MeshDevice");
+    using nlohmann::json;
+    auto coord_to_json = [](const MeshCoordinate& coord) {
+        const auto coords = coord.coords();
+        return std::vector<uint32_t>(coords.begin(), coords.end());
+    };
+    auto target_to_json = [](const detail::PatchTarget& target) {
+        return json{
+            {"range_index", target.range_index},
+            {"stream_offset", target.stream_offset},
+            {"num_words", target.num_words},
+        };
+    };
+    auto targets_to_json = [&](const auto& targets_by_name) {
+        json result = json::object();
+        for (const auto& [name, targets] : targets_by_name) {
+            json list = json::array();
+            for (const auto& target : targets) {
+                list.push_back(target_to_json(target));
+            }
+            result[*name] = std::move(list);
+        }
+        return result;
+    };
+
+    // descriptor
+    json workers = json::array();
+    const std::map<SubDeviceId, TraceWorkerDescriptor> sorted_workers(
+        descriptor.worker_descriptors().begin(), descriptor.worker_descriptors().end());
+    for (const auto& [sub_device_id, worker] : sorted_workers) {
+        workers.push_back({
+            {"sub_device_id", *sub_device_id},
+            {"num_completion_worker_cores", worker.num_completion_worker_cores},
+            {"num_traced_programs_needing_go_signal_multicast", worker.num_traced_programs_needing_go_signal_multicast},
+            {"num_traced_programs_needing_go_signal_unicast", worker.num_traced_programs_needing_go_signal_unicast},
+        });
+    }
+    json sub_device_ids = json::array();
+    for (const auto& sub_device_id : descriptor.sub_device_ids()) {
+        sub_device_ids.push_back(*sub_device_id);
+    }
+    json descriptor_json = {
+        {"worker_descriptors", std::move(workers)},
+        {"sub_device_ids", std::move(sub_device_ids)},
+        {"max_command_stream_bytes", descriptor.max_command_stream_bytes()},
+    };
+
+    // registry. Tensor targets record only their patch locations; their bindings (TensorBindingHandle, TensorSpec,
+    // relaxations) are not serialized.
+    json tensor_targets = json::object();
+    for (const auto& [name, targets] : registry.tensor_targets) {
+        json list = json::array();
+        for (const auto& tensor_target : targets) {
+            list.push_back(target_to_json(tensor_target.target));
+        }
+        tensor_targets[*name] = std::move(list);
+    }
+    json device_ranges = json::array();
+    for (const auto& range : registry.device_ranges) {
+        device_ranges.push_back(
+            {{"start", coord_to_json(range.start_coord())}, {"end", coord_to_json(range.end_coord())}});
+    }
+    json windows = json::array();
+    for (const auto& range_windows : registry.windows) {
+        const std::map<uint32_t, std::vector<uint32_t>> sorted_windows(range_windows.begin(), range_windows.end());
+        json list = json::array();
+        for (const auto& [offset, words] : sorted_windows) {
+            list.push_back({{"offset", offset}, {"words", words}});
+        }
+        windows.push_back(std::move(list));
+    }
+    json tensor_regions = json::array();
+    for (const auto& region : registry.tensor_regions) {
+        tensor_regions.push_back({
+            {"buffer_type", static_cast<int>(region.buffer_type)},
+            {"address", region.address},
+            {"size_per_bank", region.size_per_bank},
+            {"buffer_id", region.buffer_id.has_value() ? json(*region.buffer_id) : json(nullptr)},
+        });
+    }
+    json tensor_region_slots = json::object();
+    for (const auto& [name, slots] : registry.tensor_region_slots) {
+        tensor_region_slots[*name] = slots;
+    }
+    json registry_json = {
+        {"runtime_targets", targets_to_json(registry.runtime_targets)},
+        {"common_runtime_targets", targets_to_json(registry.common_runtime_targets)},
+        {"tensor_targets", std::move(tensor_targets)},
+        {"device_ranges", std::move(device_ranges)},
+        {"windows", std::move(windows)},
+        {"window_size", registry.window_size},
+        {"tensor_regions", std::move(tensor_regions)},
+        {"tensor_region_slots", std::move(tensor_region_slots)},
+    };
+
+    // tensor_prefetcher_requests
+    json requests = json::array();
+    for (const auto& request : tensor_prefetcher_requests.requests) {
+        if (request == nullptr) {
+            requests.push_back(nullptr);
+            continue;
+        }
+        json target_devices = json::array();
+        for (const auto& coord : request->target_devices) {
+            target_devices.push_back(coord_to_json(coord));
+        }
+        requests.push_back({
+            {"sender_pages", request->sender_pages},
+            {"target_devices", std::move(target_devices)},
+            {"target_sender_indices", request->target_sender_indices},
+            {"op_signal", request->op_signal.has_value() ? json(*request->op_signal) : json(nullptr)},
+        });
+    }
+    json prefetcher_json = {
+        {"run_id", tensor_prefetcher_requests.run_id},
+        {"requests", std::move(requests)},
+    };
+
+    json root = {
+        {"descriptor", std::move(descriptor_json)},
+        {"registry", std::move(registry_json)},
+        {"tensor_prefetcher_requests", std::move(prefetcher_json)},
+        {"bound_cq_id", bound_cq_id},
+        {"sub_device_manager_id", *sub_device_manager_id},
+        {"valid", valid},
+    };
+
+    const std::filesystem::path path = cmd_list_json_path(*mesh_device);
+    write_cmd_list_json_key(path, "command_list", std::move(root));
+    log_info(tt::LogMetal, "Wrote CommandList::Impl state to {}", path.string());
+}
+
+void CommandList::Impl::load_json() {
+    TT_FATAL(mesh_device != nullptr, "CommandList has no MeshDevice");
+    using nlohmann::json;
+    const std::filesystem::path path = cmd_list_json_path(*mesh_device);
+    const json root = read_cmd_list_json_key(path, "command_list");
+    auto coord_from_json = [](const json& value) {
+        const auto coords = value.get<std::vector<uint32_t>>();
+        return MeshCoordinate(ttsl::Span<const uint32_t>(coords.data(), coords.size()));
+    };
+    auto target_from_json = [](const json& value) {
+        return detail::PatchTarget{
+            .range_index = value.at("range_index").get<size_t>(),
+            .stream_offset = value.at("stream_offset").get<uint32_t>(),
+            .num_words = value.at("num_words").get<uint32_t>(),
+        };
+    };
+
+    // descriptor
+    const json& descriptor_json = root.at("descriptor");
+    DispatchArray<std::optional<TraceWorkerDescriptor>> workers{};
+    for (const auto& worker : descriptor_json.at("worker_descriptors")) {
+        const auto sub_device_id = worker.at("sub_device_id").get<uint32_t>();
+        TT_FATAL(
+            sub_device_id < workers.size(), "Sub-device id {} in {} is out of range", sub_device_id, path.string());
+        workers[sub_device_id] = TraceWorkerDescriptor{
+            .num_completion_worker_cores = worker.at("num_completion_worker_cores").get<uint32_t>(),
+            .num_traced_programs_needing_go_signal_multicast =
+                worker.at("num_traced_programs_needing_go_signal_multicast").get<uint32_t>(),
+            .num_traced_programs_needing_go_signal_unicast =
+                worker.at("num_traced_programs_needing_go_signal_unicast").get<uint32_t>(),
+        };
+    }
+    descriptor = detail::CommandListDescriptor(workers, descriptor_json.at("max_command_stream_bytes").get<uint32_t>());
+
+    // registry
+    const json& registry_json = root.at("registry");
+    registry = {};
+    for (const auto& item : registry_json.at("runtime_targets").items()) {
+        auto& targets = registry.runtime_targets[CmdListRuntimeArgName{item.key()}];
+        for (const auto& target : item.value()) {
+            targets.push_back(target_from_json(target));
+        }
+    }
+    for (const auto& item : registry_json.at("common_runtime_targets").items()) {
+        auto& targets = registry.common_runtime_targets[CmdListCommonRuntimeArgName{item.key()}];
+        for (const auto& target : item.value()) {
+            targets.push_back(target_from_json(target));
+        }
+    }
+    for (const auto& item : registry_json.at("tensor_targets").items()) {
+        auto& targets = registry.tensor_targets[CmdListTensorArgName{item.key()}];
+        for (const auto& target : item.value()) {
+            targets.push_back({.target = target_from_json(target), .binding = nullptr});
+        }
+    }
+    for (const auto& range : registry_json.at("device_ranges")) {
+        registry.device_ranges.emplace_back(coord_from_json(range.at("start")), coord_from_json(range.at("end")));
+    }
+    const json& windows_json = registry_json.at("windows");
+    registry.windows.resize(windows_json.size());
+    for (size_t range_index = 0; range_index < windows_json.size(); ++range_index) {
+        for (const auto& window : windows_json[range_index]) {
+            registry.windows[range_index][window.at("offset").get<uint32_t>()] =
+                window.at("words").get<std::vector<uint32_t>>();
+        }
+    }
+    registry.window_size = registry_json.at("window_size").get<uint32_t>();
+    for (const auto& region : registry_json.at("tensor_regions")) {
+        registry.tensor_regions.push_back({
+            .buffer_type = static_cast<BufferType>(region.at("buffer_type").get<int>()),
+            .address = region.at("address").get<DeviceAddr>(),
+            .size_per_bank = region.at("size_per_bank").get<DeviceAddr>(),
+            .buffer_id = region.at("buffer_id").is_null() ? std::nullopt
+                                                          : std::optional<size_t>(region.at("buffer_id").get<size_t>()),
+        });
+    }
+    for (const auto& item : registry_json.at("tensor_region_slots").items()) {
+        registry.tensor_region_slots[CmdListTensorArgName{item.key()}] = item.value().get<std::vector<size_t>>();
+    }
+
+    // tensor_prefetcher_requests
+    const json& prefetcher_json = root.at("tensor_prefetcher_requests");
+    tensor_prefetcher_requests = {};
+    tensor_prefetcher_requests.run_id = prefetcher_json.at("run_id").get<uint64_t>();
+    for (const auto& request_json : prefetcher_json.at("requests")) {
+        if (request_json.is_null()) {
+            tensor_prefetcher_requests.requests.push_back(nullptr);
+            continue;
+        }
+        auto request = std::make_shared<distributed::TensorPrefetcherManager::Request>();
+        request->sender_pages = request_json.at("sender_pages").get<std::vector<std::vector<uint8_t>>>();
+        for (const auto& coord : request_json.at("target_devices")) {
+            request->target_devices.push_back(coord_from_json(coord));
+        }
+        request->target_sender_indices = request_json.at("target_sender_indices").get<std::vector<uint32_t>>();
+        if (!request_json.at("op_signal").is_null()) {
+            request->op_signal = request_json.at("op_signal").get<uint32_t>();
+        }
+        tensor_prefetcher_requests.requests.push_back(std::move(request));
+    }
+
+    bound_cq_id = root.at("bound_cq_id").get<uint8_t>();
+    sub_device_manager_id = SubDeviceManagerId{root.at("sub_device_manager_id").get<uint64_t>()};
+    valid = root.at("valid").get<bool>();
+    log_info(tt::LogMetal, "Read CommandList::Impl state from {}", path.string());
 }
 
 namespace detail {
@@ -965,6 +1265,9 @@ std::shared_ptr<MeshBuffer> CommandListBuilderImpl::allocate_and_commit(
 
     std::shared_ptr<MeshBuffer> buffer;
     try {
+        // EXPERIMENTAL: the create and shard-write arguments are also written to JSON.
+        CommandBufferRecord record{
+            .size = padded_size, .page_size = page_size, .buffer_type = buffer_type, .bottom_up = bottom_up};
         {
             // The trace allocation tracker recognizes this context and excludes trace storage from unsafe-allocation
             // accounting.
@@ -980,12 +1283,94 @@ std::shared_ptr<MeshBuffer> CommandListBuilderImpl::allocate_and_commit(
             padded.resize(round_up(padded.size() * sizeof(uint32_t), page_size) / sizeof(uint32_t), 0);
             cq.enqueue_write_shard_to_sub_grid(
                 *buffer, padded.data(), data.device_range, true, BufferRegion(0, padded.size() * sizeof(uint32_t)));
+            record.shard_writes.push_back(
+                {.data = padded,
+                 .device_range = data.device_range,
+                 .blocking = true,
+                 .region_offset = 0,
+                 .region_size = padded.size() * sizeof(uint32_t)});
         }
+        write_command_buffer_json(record);
     } catch (...) {
         mesh_device.set_trace_buffers_size(current_size);
         throw;
     }
     return buffer;
+}
+
+void CommandListBuilderImpl::write_command_buffer_json(const CommandBufferRecord& record) const {
+    auto coord_to_json = [](const MeshCoordinate& coord) {
+        const auto coords = coord.coords();
+        return std::vector<uint32_t>(coords.begin(), coords.end());
+    };
+    nlohmann::json root;
+    root["size"] = record.size;
+    root["page_size"] = record.page_size;
+    root["buffer_type"] = static_cast<int>(record.buffer_type);
+    root["bottom_up"] = record.bottom_up.has_value() ? nlohmann::json(*record.bottom_up) : nlohmann::json(nullptr);
+    nlohmann::json writes = nlohmann::json::array();
+    for (const auto& write : record.shard_writes) {
+        writes.push_back({
+            {"device_range_start", coord_to_json(write.device_range.start_coord())},
+            {"device_range_end", coord_to_json(write.device_range.end_coord())},
+            {"blocking", write.blocking},
+            {"region_offset", write.region_offset},
+            {"region_size", write.region_size},
+            {"data", write.data},
+        });
+    }
+    root["shard_writes"] = std::move(writes);
+
+    const std::filesystem::path path = cmd_list_json_path(mesh_device);
+    write_cmd_list_json_key(path, "command_buffer", std::move(root));
+    log_info(tt::LogMetal, "Wrote command-list buffer arguments to {}", path.string());
+}
+
+CommandBufferRecord CommandListBuilderImpl::read_command_buffer_json(MeshDevice& mesh_device) {
+    const std::filesystem::path path = cmd_list_json_path(mesh_device);
+    const nlohmann::json root = read_cmd_list_json_key(path, "command_buffer");
+    auto coord_from_json = [](const nlohmann::json& json) {
+        const auto coords = json.get<std::vector<uint32_t>>();
+        return MeshCoordinate(ttsl::Span<const uint32_t>(coords.data(), coords.size()));
+    };
+
+    CommandBufferRecord record;
+    record.size = root.at("size").get<DeviceAddr>();
+    record.page_size = root.at("page_size").get<DeviceAddr>();
+    record.buffer_type = static_cast<BufferType>(root.at("buffer_type").get<int>());
+    if (!root.at("bottom_up").is_null()) {
+        record.bottom_up = root.at("bottom_up").get<bool>();
+    }
+    for (const auto& write : root.at("shard_writes")) {
+        record.shard_writes.push_back(
+            {.data = write.at("data").get<std::vector<uint32_t>>(),
+             .device_range = MeshCoordinateRange(
+                 coord_from_json(write.at("device_range_start")), coord_from_json(write.at("device_range_end"))),
+             .blocking = write.at("blocking").get<bool>(),
+             .region_offset = write.at("region_offset").get<DeviceAddr>(),
+             .region_size = write.at("region_size").get<DeviceAddr>()});
+    }
+    log_info(tt::LogMetal, "Read command-list buffer arguments from {}", path.string());
+    return record;
+}
+
+KernelBinaryRecord read_kernel_binary_json(MeshDevice& mesh_device) {
+    const std::filesystem::path path = cmd_list_json_path(mesh_device);
+    const nlohmann::json root = read_cmd_list_json_key(path, "kernel_binary");
+    auto coord_from_json = [](const nlohmann::json& json) {
+        const auto coords = json.get<std::vector<uint32_t>>();
+        return MeshCoordinate(ttsl::Span<const uint32_t>(coords.data(), coords.size()));
+    };
+
+    KernelBinaryRecord record;
+    record.kernel_bin_buf_size = root.at("kernel_bin_buf_size").get<DeviceAddr>();
+    record.kernel_bin_buf_address = root.at("kernel_bin_buf_address").get<DeviceAddr>();
+    record.size = root.at("size").get<DeviceAddr>();
+    record.device_range = MeshCoordinateRange(
+        coord_from_json(root.at("device_range_start")), coord_from_json(root.at("device_range_end")));
+    record.data = root.at("data").get<std::vector<uint32_t>>();
+    log_info(tt::LogMetal, "Read kernel-binary upload arguments from {}", path.string());
+    return record;
 }
 
 void CommandListBuilderImpl::resolve_parameters(
@@ -1284,6 +1669,7 @@ void CommandListBuilder::deallocate() {
 }
 
 CommandList::CommandList(std::unique_ptr<Impl> impl) : impl_(std::move(impl)) {}
+CommandList::CommandList(MeshDevice& mesh_device) : impl_(std::make_unique<Impl>(mesh_device)) {}
 CommandList::CommandList(CommandList&&) noexcept = default;
 CommandList& CommandList::operator=(CommandList&&) noexcept = default;
 CommandList::~CommandList() = default;
@@ -1306,6 +1692,87 @@ MeshDevice& CommandList::device() const {
 uint8_t CommandList::cq_id() const {
     TT_FATAL(impl_ != nullptr, "CommandList has been moved from");
     return impl_->get_cq_id();
+}
+
+void CommandList::dump_json() const {
+    TT_FATAL(impl_ != nullptr, "CommandList has been moved from");
+    impl_->dump_json();
+}
+
+void CommandList::set_command_buffer() {
+    TT_FATAL(impl_ != nullptr, "CommandList has been moved from");
+    TT_FATAL(impl_->mesh_device != nullptr, "CommandList has no MeshDevice");
+    auto& mesh_device = *impl_->mesh_device;
+
+    // A buffer being replaced stops counting against the trace region, and is dropped before the new one is created.
+    if (impl_->command_buffer && impl_->command_buffer->is_allocated()) {
+        mesh_device.set_trace_buffers_size(mesh_device.get_trace_buffers_size() - impl_->command_buffer->size());
+    }
+    impl_->command_buffer.reset();
+
+    // Create and fill the buffer the same way allocate_and_commit does, from the arguments it wrote to JSON.
+    const detail::CommandBufferRecord record = detail::CommandListBuilderImpl::read_command_buffer_json(mesh_device);
+    std::shared_ptr<MeshBuffer> buffer;
+    {
+        auto allocation_context = tt::tt_metal::make_allocation_context_guard("trace_storage");
+        buffer = MeshBuffer::create(
+            ReplicatedBufferConfig{.size = record.size},
+            DeviceLocalBufferConfig{
+                .page_size = record.page_size, .buffer_type = record.buffer_type, .bottom_up = record.bottom_up},
+            &mesh_device);
+    }
+    auto& cq = mesh_device.mesh_command_queue(impl_->bound_cq_id);
+    for (const auto& write : record.shard_writes) {
+        cq.enqueue_write_shard_to_sub_grid(
+            *buffer,
+            write.data.data(),
+            write.device_range,
+            write.blocking,
+            BufferRegion(write.region_offset, write.region_size));
+    }
+
+    // Count the command buffer against the trace region, as allocate_and_commit does; release_resources subtracts it
+    // again.
+    mesh_device.set_trace_buffers_size(mesh_device.get_trace_buffers_size() + buffer->size());
+    impl_->command_buffer = std::move(buffer);
+}
+
+void CommandList::set_retained_binary_buffers() {
+    TT_FATAL(impl_ != nullptr, "CommandList has been moved from");
+    TT_FATAL(impl_->mesh_device != nullptr, "CommandList has no MeshDevice");
+    auto& mesh_device = *impl_->mesh_device;
+
+    // Drop the buffers being replaced before the new one is created, so it can take their place.
+    impl_->retained_binary_buffers.clear();
+
+    // Create kernel_bin_buf_ and write the binary through a view the same way MeshWorkloadImpl::load_binaries does,
+    // from the arguments it wrote to JSON.
+    const detail::KernelBinaryRecord record = detail::read_kernel_binary_json(mesh_device);
+    const DeviceLocalBufferConfig device_local_config{
+        .page_size = HostMemDeviceCommand::PROGRAM_PAGE_SIZE,
+        .buffer_type = BufferType::DRAM,
+        .bottom_up = false,
+    };
+    auto kernel_bin_buf = MeshBuffer::create(
+        ReplicatedBufferConfig{.size = record.kernel_bin_buf_size}, device_local_config, &mesh_device);
+    log_info(
+        tt::LogMetal,
+        "Recreated kernel_bin_buf_: size {}, address {:#x} (recorded {:#x})",
+        record.kernel_bin_buf_size,
+        kernel_bin_buf->address(),
+        record.kernel_bin_buf_address);
+    // The command stream reads the binary from the recorded address, so the new buffer must be there.
+    TT_FATAL(
+        kernel_bin_buf->address() == record.kernel_bin_buf_address,
+        "Recreated kernel_bin_buf_ is at {:#x}, but the command list reads its binary from {:#x}",
+        kernel_bin_buf->address(),
+        record.kernel_bin_buf_address);
+    auto kernel_bin_buf_view = MeshBuffer::create(
+        ReplicatedBufferConfig{.size = record.size}, device_local_config, &mesh_device, kernel_bin_buf->address());
+    mesh_device.mesh_command_queue(impl_->bound_cq_id)
+        .enqueue_write_shard_to_sub_grid(*kernel_bin_buf_view, record.data.data(), record.device_range, false);
+
+    impl_->retained_binary_buffers = {std::move(kernel_bin_buf)};
 }
 
 void CommandList::deallocate() {
