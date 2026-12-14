@@ -148,3 +148,36 @@ voices are 16 kHz mono copies of vr9's (its 32 kHz stereo originals are deleted)
 fixture prompt (vr9's own prompt file was not found to compare).
 Served rows to set beside: vr9 ErosMax male3 seed 42 on the no-person scene -0.08; LightX2V female0 seed 42 0.51 / 0.52;
 served ErosMax on the man's pictures 0.62 / 0.60; LightX2V female voice on the woman's picture 0.69-0.71. Line 0.68.
+
+## State 09:07 PST 12-14: job e1 failed, fixed, job e3 sent; hand-off `waiting` on the chain (run 7430)
+
+Job e1 (broker job 252, yyz2-d30u08) ended with code 6 after 35 s, 0 clips. First error (the job's own error.txt):
+`pipeline call, clip eros-ex1-male3: ModuleNotFoundError: No module named 'torchaudio'` (drive1900.py:180 ->
+pipeline_minimax_h3.py:2882 `_call_ref2va` -> :3111 `prepare_references` -> references.py:184
+`prepare_reference_waveform` -> packing_ref2va.py:591 `import torchaudio`). The first log line matching the error
+pattern is only a warning (line 53, "Unable to set process priority to 0, error code: -1 (thread_pool.cpp:208)").
+Last lines of the log: `PASSED ../../tree-721c4cfd08d2::test_t1900[blackhole-4x8]`, `1 passed in 25.46s`, JIT cache
+235/235 hits, `Closing user mode device drivers`, `Cluster destructor completed`, `RC 6 SECONDS 35`.
+Cause: the kit's voices were 16 kHz mono (rebuilt from task 1898's 16 kHz copies, since vr9's 32 kHz stereo files are
+deleted); the audio VAE's rate is 32 kHz, so the tree imports torchaudio to resample, and the box's venv
+(/mnt/raid/smarton/fasth3-d30u08/venv) has none. LightX2V did not run (the job stops at the first model's failure).
+
+Fix (commit 94272ddc6e77):
+- `/home/smarton/fasth3/data/t1900/bin/mkvoice.py` now writes 32 kHz mono PCM_16 with
+  `torchaudio.transforms.Resample(16000, 32000)` on the project host (the resampler the tree itself would call):
+  male3.wav 175200 samples (5.475 s), female0.wav 216160 samples (6.755 s). The tree resamples nothing on the box.
+  Caveat for the rows: the voices are 16 kHz-band copies (nothing above 8 kHz), mono expanded to stereo by the tree.
+- drive1900.py reads each voice's rate before the model loads and stops if it is not 32000.
+- chain1900.sh takes its job tags from `T1` / `T2` (default e1 / e2).
+- Restaged with `stage1900.sh` (10 files, hashes checked on the box).
+
+Sent 09:05 PST: job e3 = broker job 256 (same command, `r1900.sh erosmax lightx2v`), behind job 254 (task 1899,
+running) and job 255 (task 1891). `ttp detach` names in run 7430: `t1900-e3` (the send), `t1900-chain2`
+(`env T1=e3 T2=e4 chain1900.sh .../runs/7430/t1900-e3.rc`: sends e4 once if e3 ends with code 7 and at most 2 jobs
+wait, then fetches and scores).
+
+Next run:
+1. `ttp detach --check tt-project/state/runs/7430/t1900-chain2.rc`; `cat /home/smarton/fasth3/data/t1900/chain.status`
+   (`e3 <code> e4 <code> fetched .. clips N rows ..`); `tail -n 30 tt-project/state/runs/7430/t1900-chain2.log`;
+   `cat /home/smarton/fasth3/data/t1900/rows/table.md`.
+2. Then steps 2-4 of the block above (tags e3 / e4 in place of e1 / e2; a further job would be e5).
