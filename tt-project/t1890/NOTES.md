@@ -28,3 +28,17 @@ Run 7369 started 04:59 PST 12-14. no_push: nothing of this goes on ltx-rt. Hand-
 ## Next step
 1. Write drive1890.py and arm1890.sh here, stage them on the box (ledger entry), run `arm1890.sh <arm> collect`.
 2. Send t6 then v6 through the broker; FIRST note; then parts B and C on CPU (yyz2-d26u08 or blx04 via fasth3-cpu).
+
+## Driver design (05:25 PST, settled; files drive1890.py + arm1890.sh in this folder)
+- Wrapper over the staged drive1842.py (like the packet kit's drive1870.py: importlib load, `d.SEEDS=[42]`, `d.WARM=d.WARM[:1]`,
+  hooks act only while `d.NOW["seed"] == 42`). Refuses env other than H3_SOL_ATTN=1, MINIMAX_H3_LOWRES_STEPS=0, MINIMAX_H3_DYNAMIC_LENGTH=0.
+- Edge-last patch copied from tt-project/t1882/drive1882.py (`T1882_EDGE_LAST=2`): set_sol_request leaves the last two kept blocks dense.
+- Forward counter = wrapped `MiniMaxH3Transformer3DModel.forward`; per attention call one line in calls.jsonl
+  (forward, kept index, original block, path sparse/dense from a wrapped `_sol_attention`, `_sol["on"]`, `_sol["dense_step"]`).
+- Q / K: class patch of `type(attn.norm_q).forward` / `type(attn.norm_k).forward` (1843's `_patch_b0` pattern), read at forward 3 on
+  kept 2 and the edge block with ConcatMesh2dToTensor (sp axis -> dim 2, tp axis -> dim 1) = [1,56,rung,128]; saved as uint16 bf16 bits.
+  Norm + head split + rotary is one fused op: after-norm and after-rotary cannot be read apart.
+- Mask: class wrap of `SolPrepass.forward`; the mask is one uint32 word (0/1) per (head, Q block, K block), [S,56,nb_pad,S*nb_pad]
+  (sp -> dim 0, tp -> dim 1); read before `_sol_attention` frees it; also `constants.tensors["const_or"]` and `["valid_blocks"]`.
+- Identities in meta.json: weights, inputs sha256, tree commit, build key, sha256 of loaded libs (/proc/self/maps), box, AICLK, noise sha.
+- Sending: `FASTH3_HARNESS=$PWD/tt-project/harness tt-project/harness/templates/broker-box/send.sh run yyz2-d30u08 1890 <tag> 570 "<what>" -- bash /mnt/raid/smarton/fasth3-d30u08/t1890/bin/arm1890.sh <arm>` under `ttp detach --step none`.
