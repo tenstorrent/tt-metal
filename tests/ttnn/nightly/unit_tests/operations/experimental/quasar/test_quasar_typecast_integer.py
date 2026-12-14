@@ -22,19 +22,12 @@ def _quasar_only(device):
     skip_unless_quasar(device)
 
 
-# Kernel-side bugs, fixed separately (#69020): the fp16 load / store modes in a 32-bit Dest, and no Dest loan
-# for an 8-bit input that unpacks straight to Dest.
-needs_kernel_fix = pytest.mark.xfail(strict=True, reason="Quasar typecast kernel bugs, see #69020")
-
-
 def _shape(device, tiles_per_core=3):
     grid = device.compute_with_storage_grid_size()
     return (1, 1, 32 * grid.x * grid.y, 32 * tiles_per_core)
 
 
-@pytest.mark.parametrize(
-    "src_dtype, high", [pytest.param(ttnn.bfloat16, 2**20, marks=needs_kernel_fix), (ttnn.float32, 2**20)]
-)
+@pytest.mark.parametrize("src_dtype, high", [(ttnn.bfloat16, 2**20), (ttnn.float32, 2**20)])
 def test_typecast_float_to_int32(device, src_dtype, high):
     torch.manual_seed(0)
     torch_dtype = torch.bfloat16 if src_dtype == ttnn.bfloat16 else torch.float32
@@ -47,7 +40,7 @@ def test_typecast_float_to_int32(device, src_dtype, high):
     assert torch.equal(got, ref), f"{(got != ref).sum().item()}/{ref.numel()} elements differ"
 
 
-@pytest.mark.parametrize("dst_dtype", [ttnn.float32, pytest.param(ttnn.bfloat16, marks=needs_kernel_fix)])
+@pytest.mark.parametrize("dst_dtype", [ttnn.float32, ttnn.bfloat16])
 @pytest.mark.parametrize("high", [2**8, 2**30])
 def test_typecast_int32_to_float(device, dst_dtype, high):
     torch.manual_seed(0)
@@ -80,7 +73,6 @@ def test_typecast_int32_height_sharded(device, src_dtype, dst_dtype):
     assert torch.equal(got, x.double()), f"{(got != x.double()).sum().item()}/{x.numel()} elements differ"
 
 
-@needs_kernel_fix
 def test_typecast_int32_to_bf16_row_major(device):
     # Row-major input takes the chunked row-major factory.
     torch.manual_seed(0)
@@ -107,7 +99,6 @@ def _cast_twice(device, src_dtype, dst_dtype, make_input, to_ref):
         assert torch.equal(got, ref), f"seed {seed}: {(got != ref).sum().item()}/{ref.numel()} elements differ"
 
 
-@needs_kernel_fix
 @pytest.mark.parametrize("src_dtype, dst_dtype", [(ttnn.bfloat16, ttnn.uint8), (ttnn.uint8, ttnn.bfloat16)])
 def test_typecast_uint8(device, src_dtype, dst_dtype):
     torch_dtype = torch.uint8 if src_dtype == ttnn.uint8 else torch.bfloat16
@@ -124,7 +115,7 @@ def test_typecast_uint8(device, src_dtype, dst_dtype):
 @pytest.mark.parametrize(
     "low",
     [
-        pytest.param(0, marks=needs_kernel_fix),
+        0,
         pytest.param(
             -128,
             marks=pytest.mark.xfail(

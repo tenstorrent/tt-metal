@@ -35,12 +35,35 @@ from models.demos.deepseek_v3_d_p.tt.moe.tt_shared_expert import (
     ACTIVATION_SITU,
 )
 from models.demos.deepseek_v3_d_p.tt.tt_ccl import per_axis_topology
-from models.demos.deepseek_v3_d_p.tt.tt_ffn import EMB_DIM, HIDDEN_DIM, TtFfn
+from models.demos.deepseek_v3_d_p.tt.tt_ffn import EMB_DIM, HIDDEN_DIM, TtFfn, tile_pair_interleave
 from models.demos.deepseek_v3_d_p.utils.chunk_config import PREFILL_CHUNK_TOKENS_PER_CHIP
 from models.demos.deepseek_v3_d_p.utils.smbus_telemetry import require_high_power
 from models.tt_transformers.tt.ccl import get_num_links
 from tt_py_test_utils_common.realtime_profiler_utils import profile_realtime_program_merged, require_realtime_profiler
 from tt_py_test_utils_common.utils_for_testing import assert_with_pcc
+
+
+@pytest.mark.parametrize("mesh_device", [(1, 1)], indirect=True)
+@pytest.mark.parametrize("dtype", [ttnn.bfloat8_b, ttnn.bfloat16, ttnn.float32], ids=["bf8", "bf16", "fp32"])
+@pytest.mark.parametrize("lead", [(), (2,)], ids=["2d", "lead2"])
+def test_tile_pair_interleave(mesh_device, dtype, lead):
+    """The fused GLU's gate|up weight, interleaved on device, equals the host interleave of the same device weights bit
+    for bit: whole tiles only change places, so a block-float weight is not requantized differently and an fp32 one is
+    not rounded. Leading dims are kept."""
+    torch.manual_seed(0)
+    k, h = 256, 384
+    rows = k * (lead[0] if lead else 1)
+    device_weight = lambda w: ttnn.from_torch(w, dtype=dtype, layout=ttnn.TILE_LAYOUT, device=mesh_device)
+    host = lambda t: ttnn.to_torch(ttnn.get_device_tensors(t)[0]).reshape(rows, -1)
+    gate, up = device_weight(torch.randn(*lead, k, h)), device_weight(torch.randn(*lead, k, h))
+    interleaved = tile_pair_interleave(gate, up)
+    assert list(interleaved.shape) == [*lead, k, 2 * h]
+    got = host(interleaved)
+    tiles = h // ttnn.TILE_SIZE
+    want = torch.stack([host(gate).reshape(rows, tiles, 32), host(up).reshape(rows, tiles, 32)], dim=2).reshape(
+        rows, 2 * h
+    )
+    assert torch.equal(got, want)
 
 
 @pytest.mark.parametrize(

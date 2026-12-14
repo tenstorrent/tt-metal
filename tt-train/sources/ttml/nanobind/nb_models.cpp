@@ -3,7 +3,6 @@
 // SPDX-License-Identifier: Apache-2.0
 
 #include <nanobind/nanobind.h>
-#include <nanobind/stl/filesystem.h>
 #include <nanobind/stl/function.h>
 #include <nanobind/stl/optional.h>
 #include <nanobind/stl/shared_ptr.h>
@@ -12,11 +11,8 @@
 #include <nanobind/stl/vector.h>
 
 #include "autograd/tensor.hpp"
-#include "models/base_transformer.hpp"
 #include "models/common/transformer_common.hpp"
-#include "models/distributed/llama.hpp"
 #include "models/linear_regression.hpp"
-#include "models/llama.hpp"
 #include "models/mlp.hpp"
 #include "modules/linear_module.hpp"
 #include "modules/module_base.hpp"
@@ -97,29 +93,9 @@ void py_module_types(nb::module_& m, nb::module_& m_modules) {
         py_kv_cache.def("empty", &models::common::transformer::KvCache::empty, "Check if cache is empty");
     }
 
-    nb::class_<models::BaseTransformer, ttml::modules::ModuleBase>(m, "BaseTransformer");
-
     {
         auto py_linear_regression_module = m.def_submodule("linear_regression");
         nb::class_<ttml::modules::LinearLayer, ttml::modules::ModuleBase>(py_linear_regression_module, "LinearLayer");
-    }
-
-    // Distributed models: register classes so return types can be wrapped
-    m.def_submodule("distributed");
-    {
-        auto m_distributed = static_cast<nb::module_>(m.attr("distributed"));
-        auto m_distributed_llama = m_distributed.def_submodule("llama");
-        nb::class_<ttml::models::distributed::llama::DistributedLlama, models::BaseTransformer>(
-            m_distributed_llama, "DistributedLlama");
-    }
-
-    {
-        auto py_llama_module = m.def_submodule("llama");
-        nb::class_<models::llama::LlamaConfig>(py_llama_module, "CppLlamaConfig");
-        nb::class_<models::llama::Llama, models::BaseTransformer>(py_llama_module, "CppLlama");
-        py_llama_module.def("create_cpp_llama_model", [](const models::llama::LlamaConfig& config) {
-            return models::llama::create(config);
-        });
     }
 
     {
@@ -161,105 +137,9 @@ void py_module(nb::module_& m, nb::module_& m_modules) {
         "Memory-efficient forward/backward runner with gradient checkpointing.");
 
     {
-        auto py_base_transformer =
-            static_cast<nb::class_<models::BaseTransformer, ttml::modules::ModuleBase>>(m.attr("BaseTransformer"));
-        py_base_transformer.def("load_from_safetensors", &models::BaseTransformer::load_from_safetensors);
-    }
-
-    {
         auto py_linear_regression_module = static_cast<nb::module_>(m.attr("linear_regression"));
         py_linear_regression_module.def(
             "create_linear_regression_model", &models::linear_regression::create, "Create linear regression model");
-    }
-
-    {
-        // Distributed creators
-        auto py_distributed = static_cast<nb::module_>(m.attr("distributed"));
-        auto py_distributed_llama = py_distributed.def_submodule("llama");
-        py_distributed_llama.def(
-            "create_llama_model",
-            [](const models::llama::LlamaConfig& config) { return ttml::models::distributed::llama::create(config); },
-            "Create Llama model");
-
-        // Explicit __call__ binding: the distributed model only overrides operator()(TensorPtr, optional<TensorPtr>),
-        // so ModuleBase's (TensorPtr, TensorPtr) binding would reach its "Not implemented" default.
-        auto py_distributed_llama_model =
-            static_cast<nb::class_<ttml::models::distributed::llama::DistributedLlama, models::BaseTransformer>>(
-                py_distributed_llama.attr("DistributedLlama"));
-        py_distributed_llama_model.def(
-            "__call__",
-            [](ttml::models::distributed::llama::DistributedLlama& self,
-               const ttml::autograd::TensorPtr& tensor,
-               const std::optional<ttml::autograd::TensorPtr>& mask) { return self(tensor, mask); },
-            nb::arg("tensor"),
-            nb::arg("mask").none(),
-            "Model forward pass. With mask=None the fused SDPA applies the causal mask itself.");
-    }
-
-    {
-        auto py_llama_module = static_cast<nb::module_>(m.attr("llama"));
-
-        auto py_llama_config =
-            static_cast<nb::class_<models::llama::LlamaConfig>>(py_llama_module.attr("CppLlamaConfig"));
-        py_llama_config.def(nb::init<>());
-        py_llama_config.def_rw("num_heads", &models::llama::LlamaConfig::num_heads, "Number of heads");
-        py_llama_config.def_rw("num_groups", &models::llama::LlamaConfig::num_groups, "Number of groups");
-        py_llama_config.def_rw("embedding_dim", &models::llama::LlamaConfig::embedding_dim, "Embedding dimensions");
-        py_llama_config.def_rw(
-            "intermediate_dim", &models::llama::LlamaConfig::intermediate_dim, "Intermediate dimensions");
-        py_llama_config.def_rw("dropout_prob", &models::llama::LlamaConfig::dropout_prob, "Dropout probability");
-        py_llama_config.def_rw("theta", &models::llama::LlamaConfig::theta, "Theta");
-        py_llama_config.def_rw("num_blocks", &models::llama::LlamaConfig::num_blocks, "Number of blocks");
-        py_llama_config.def_rw("vocab_size", &models::llama::LlamaConfig::vocab_size, "Vocabulary size");
-        py_llama_config.def_rw(
-            "max_sequence_length", &models::llama::LlamaConfig::max_sequence_length, "Max sequence length");
-        py_llama_config.def_rw("runner_type", &models::llama::LlamaConfig::runner_type, "Runner type");
-        py_llama_config.def_rw("weight_tying", &models::llama::LlamaConfig::weight_tying, "Weight tying");
-        py_llama_config.def_rw("scaling_factor", &models::llama::LlamaConfig::scaling_factor, "Scaling factor");
-        py_llama_config.def_rw(
-            "high_freq_factor", &models::llama::LlamaConfig::high_freq_factor, "High frequency factor");
-        py_llama_config.def_rw("low_freq_factor", &models::llama::LlamaConfig::low_freq_factor, "Low frequency factor");
-        py_llama_config.def_rw(
-            "original_context_length", &models::llama::LlamaConfig::original_context_length, "Original context length");
-
-        auto py_llama = static_cast<nb::class_<models::llama::Llama>>(py_llama_module.attr("CppLlama"));
-        py_llama.def(nb::init<models::llama::LlamaConfig>());
-
-        // Overload 1: Without KV cache
-        py_llama.def(
-            "__call__",
-            [](models::llama::Llama& self,
-               const ttml::autograd::TensorPtr& tensor,
-               const ttml::autograd::TensorPtr& mask) {
-                std::optional<ttml::autograd::TensorPtr> mask_opt;
-                if (mask) {
-                    mask_opt = mask;
-                }
-                return self(tensor, mask_opt);
-            },
-            nb::arg("tensor"),
-            nb::arg("mask").none(),
-            "Model forward pass without KV cache. With mask=None the fused SDPA applies the causal mask itself.");
-
-        // Overload 2: With KV cache and new_tokens
-        py_llama.def(
-            "__call__",
-            [](models::llama::Llama& self,
-               const ttml::autograd::TensorPtr& tensor,
-               const ttml::autograd::TensorPtr& mask,
-               std::shared_ptr<models::common::transformer::KvCache> kv_cache,
-               uint32_t new_tokens) { return self(tensor, mask, kv_cache, new_tokens); },
-            nb::arg("tensor"),
-            nb::arg("mask"),
-            nb::arg("kv_cache"),
-            nb::arg("new_tokens"), /* Danik: number of new tokens to process (we must pad the sequence
-            to a multiple of 32 for perfomance of models' training step due to an inefficient implementation of linear
-            backward) */
-            "Model forward pass with KV cache for inference.");
-        py_llama.def(
-            "get_original_vocab_size",
-            &models::llama::Llama::get_original_vocab_size,
-            "Get the original vocabulary size");
     }
 
     {
