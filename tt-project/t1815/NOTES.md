@@ -68,3 +68,27 @@ Console, detail, background, correction try under RULE.txt, the one trade table)
 PATHS notes; the 4-step row in Table 2 of /home/smarton/fasth3/private/best-timings/FLASH-LEFT.md; o891 receipt;
 result.json with `message`, `cells`, `no_push`. Hand off `waiting` on the post job's rc file at about 20:00 PST if it
 has not ended.
+
+## Hand-off `waiting` at 19:10 PST 12-13 (run 7138)
+
+FIRST note (seconds) posted 19:07 PST. rows1815.py now formats everything (tested on made-up reads):
+`python3 -I tt-project/t1815/rows1815.py all $D/out/t1815-served $D/rows-box/reads.json $D/rows-box/bg.jsonl > $D/rows.txt`
+(D=/home/smarton/fasth3/data/flash-4step-twothirds; first lines = the one trade table).
+The post job and the chain's clip fetch wait on the box's cpu-only lock behind task 1809's device job (held since
+19:02 PST). No answer from sulphur to note bbce8f8b289e47d7 (delivered, read by its daemon).
+
+Next run, in this order:
+1. `cat tt-project/state/runs/7138/t1815-post.rc; tail -5 $D/post/post.log; cat $D/post/check.json`
+   - rc 0: go on. rc 6: fix frames() in read1815.py as written above (compare fine_ystored and x 255/219 with
+     [0.0685, 0.0959]), tp-commit, `rm $D/post/PUT`, start post1815.sh again with `ttp detach t1815-post2 --idle-ok
+     "waits on the box's cpu lock" -- bash tt-project/t1815/post1815.sh`, hand off waiting on its rc file.
+     rc 7 (past 20:35 PST) or rc 4/5: the reads go to yyz2-c21u08's host CPUs at nice 19 (load under 48 of 64) from
+     the exports here in $D/out/t1815-served/ (needs the chain's fetch: $D/chain/DONE; if the mp4s never came, say so).
+2. rows.txt with the command above; read it; `ttp note --status bbce8f8b289e47d7` (if sulphur answered with Flash's own
+   rule, apply that instead and say so).
+3. Notes: `ROWS flash 4-step two-thirds: ...`, `ROWS flash 4-step two-thirds correction: ...`,
+   `PATHS flash 4-step two-thirds: ...` ($D/pairs/, $D/rows.txt); each luma row with the raw-clips line.
+4. The dated 4-step row in Table 2 of /home/smarton/fasth3/private/best-timings/FLASH-LEFT.md (beside the 6-step
+   "first forward at two-thirds size" row).
+5. `ttp obligation receipt o891 "<evidence>"`; `ttp progress report result --key rows "<what>"`.
+6. `git worktree remove /tmp/t1815-wt`; tp-commit; `tp-commit --check`; result.json (done, `message`, `cells`, `no_push`).
