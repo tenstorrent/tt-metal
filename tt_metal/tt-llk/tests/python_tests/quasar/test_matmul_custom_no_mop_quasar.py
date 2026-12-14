@@ -19,6 +19,9 @@ dest_acc x dimensions. Two things differ from that test, both forced by the arch
 
 Throttling is not swept: Quasar has no throttled MVMUL sequences, and the LLK API static_asserts
 THROTTLE_LEVEL == 0 (same on Wormhole).
+
+perf_matmul_custom_no_mop_quasar.py measures the plain sweep through the same runner, narrowed to the
+blocks the Quasar SDPA hands to matmul_block_no_mop.
 """
 
 import pytest
@@ -40,6 +43,7 @@ from helpers.llk_params import (
     DestAccumulation,
     DestSync,
     MathFidelity,
+    PerfRunType,
     Transpose,
     format_dict,
 )
@@ -54,14 +58,15 @@ from helpers.param_config import (
     parametrize,
     runtime,
 )
+from helpers.perf.core import create_test_or_perf_config
 from helpers.stimuli_config import StimuliConfig
 from helpers.stimuli_generator import StimuliSpec, generate_stimuli
-from helpers.test_config import TestConfig
 from helpers.test_variant_parameters import (
     CRK_TILE_DIMM,
     DEST_SYNC,
     ENABLE_2X_FORMAT,
     IN_FACE_DIMS,
+    LOOP_FACTOR,
     MATH_FIDELITY,
     NUM_FACES,
     NUM_FACES_C_DIM,
@@ -99,7 +104,17 @@ def _run_matmul_custom_no_mop(
     input_B_dimensions,
     enable_2x_format: bool,
     boot_mode: BootMode,
+    *,
+    is_perf=False,
+    perf_report=None,
+    run_types=None,
+    loop_factor=1,
 ):
+    if is_perf and perf_report is None:
+        raise ValueError("perf_report must be provided when is_perf=True")
+    if run_types is None:
+        run_types = [PerfRunType.L1_TO_L1]
+
     torch_format = format_dict[formats.output_format]
 
     stimuli_spec = StimuliSpec.uniform(low=0.0, high=1.0)
@@ -172,10 +187,11 @@ def _run_matmul_custom_no_mop(
         dest_acc=dest_acc,
     )
 
-    configuration = TestConfig(
+    test_config_kwargs = dict(
         test_name="sources/quasar/matmul_custom_no_mop_quasar_test.cpp",
         formats=formats,
         templates=[
+            LOOP_FACTOR(loop_factor),
             MATH_FIDELITY(math_fidelity),
             ENABLE_2X_FORMAT(enable_2x_format),
             DEST_SYNC(DEST_SYNC_MODE),
@@ -203,8 +219,17 @@ def _run_matmul_custom_no_mop(
         ),
         unpack_to_dest=False,
         dest_acc=dest_acc,
+    )
+
+    configuration = create_test_or_perf_config(
+        is_perf=is_perf,
+        run_types=run_types,
+        test_config_kwargs=test_config_kwargs,
         boot_mode=boot_mode,
     )
+    if is_perf:
+        configuration.run(perf_report)
+        return
 
     res_from_L1 = configuration.run().result
 
@@ -223,26 +248,38 @@ def _run_matmul_custom_no_mop(
     ), "Assert against golden failed"
 
 
-@pytest.mark.quasar
-@parametrize(
+def matmul_no_mop_dimensions(formats, dest_acc):
+    """Every output block that fits one Half-sync Dest section, kt = 1..4."""
+    return generate_matmul_dimension_combinations(
+        max_dest_tiles(
+            is_dest_acc_needed(formats) or dest_acc == DestAccumulation.Yes,
+            DEST_SYNC_MODE,
+        )
+    )
+
+
+# Shared with perf_matmul_custom_no_mop_quasar.py so the two sweeps stay aligned.
+MATMUL_NO_MOP_SWEEP = dict(
     math_fidelity=lambda formats: get_valid_math_fidelities(formats),
     formats=MATMUL_FORMATS,
     dest_acc=lambda formats: get_valid_dest_accumulation_modes(formats),
-    dimensions=runtime(
-        lambda formats, dest_acc: generate_matmul_dimension_combinations(
-            max_dest_tiles(
-                is_dest_acc_needed(formats) or dest_acc == DestAccumulation.Yes,
-                DEST_SYNC_MODE,
-            )
-        )
-    ),
+    dimensions=runtime(matmul_no_mop_dimensions),
 )
+
+
+@pytest.mark.quasar
+@parametrize(**MATMUL_NO_MOP_SWEEP)
 def test_matmul_custom_no_mop_quasar(
     math_fidelity,
     formats,
     dest_acc,
     dimensions,
     boot_mode=BootMode.DEFAULT,
+    *,
+    is_perf=False,
+    perf_report=None,
+    run_types=None,
+    loop_factor=1,
 ):
     input_A_dimensions, input_B_dimensions = dimensions
     _run_matmul_custom_no_mop(
@@ -253,6 +290,10 @@ def test_matmul_custom_no_mop_quasar(
         input_B_dimensions,
         enable_2x_format=False,
         boot_mode=boot_mode,
+        is_perf=is_perf,
+        perf_report=perf_report,
+        run_types=run_types,
+        loop_factor=loop_factor,
     )
 
 

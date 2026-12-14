@@ -1,0 +1,102 @@
+# SPDX-FileCopyrightText: © 2026 Tenstorrent AI ULC
+# SPDX-License-Identifier: Apache-2.0
+
+"""Perf for the Quasar MOP-less matmul (matmul_custom_no_mop_quasar_test.cpp).
+
+The no-MOP matmul is the matmul the Quasar SDPA streaming compute path calls
+(matmul_block_no_mop), so perf measures the functional sweep narrowed to the
+configurations that kernel runs:
+
+  * Formats: Float16_b in and out. Q, K and V are bfloat16, and the Q@K^T and
+    softmax(Q@K^T)@V intermediates are Float16_b once Dest is 16-bit.
+  * Dest: 16-bit (dest_acc=No). The Quasar SDPA program factory forces
+    fp32_dest_acc_en off, so its Dest holds 8 tiles in Half sync.
+  * Math fidelity: whatever get_valid_math_fidelities allows for Float16_b on
+    Quasar (LoFi). The no-MOP init lowers any requested fidelity to that.
+  * Shapes: the (rt, ct, kt) blocks one matmul_block_no_mop chain covers, see
+    SDPA_NO_MOP_BLOCKS.
+
+The functional-only tests in test_matmul_custom_no_mop_quasar.py (MXFP4_2x,
+Float32 inputs, outputs deeper than one Dest section) have no perf twin: SDPA
+runs none of those.
+"""
+
+import pytest
+from helpers.format_config import DataFormat
+from helpers.llk_params import (
+    PERF_LOOP_FACTOR_QUASAR,
+    PERF_RUN_TYPES_QUASAR,
+    DestAccumulation,
+)
+from helpers.param_config import input_output_formats, parametrize, runtime
+from quasar.test_matmul_custom_no_mop_quasar import (
+    MATMUL_NO_MOP_SWEEP,
+    matmul_no_mop_dimensions,
+)
+from quasar.test_matmul_custom_no_mop_quasar import (
+    test_matmul_custom_no_mop_quasar as run_matmul_custom_no_mop_quasar,
+)
+
+# (rt_dim, ct_dim, kt_dim) of the blocks the SDPA streaming path hands to
+# matmul_block_no_mop with a 16-bit Dest (8 tiles in Half sync). Subblocks come
+# from determine_largest_subblock_size; kt is the inner dim of one chain.
+#   Q@K^T, 32-row chunks, head_dim 64:          Sq=Sk=1 chunk tile -> 1x1, kt=DHt=2
+#   (Q@K^T)@V, 32-row chunks, head_dim 64:      1x2 (vDHt=2), kt=qk subblock width=1
+#   Q@K^T, 256-row chunks, head_dim 64:         Sq=Sk=8 -> 2x4, kt=DHt=2
+#   Q@K^T, 256-row chunks, head_dim 128:        2x4, kt=DHt=4
+#   (Q@K^T)@V, 256-row chunks, head_dim 64:     2x2 (vDHt=2, h<=2), kt=4
+#   (Q@K^T)@V, 256-row chunks, head_dim 128:    2x4 (vDHt=4, h<=2), kt=4 (same block as above)
+SDPA_NO_MOP_BLOCKS = {(1, 1, 2), (1, 2, 1), (2, 4, 2), (2, 4, 4), (2, 2, 4)}
+
+
+def _block(dimensions):
+    (m, k), (_, n) = dimensions
+    return (m // 32, n // 32, k // 32)
+
+
+def perf_matmul_no_mop_dimensions(formats, dest_acc):
+    """The functional dimensions that are SDPA blocks, so perf stays a subset."""
+    return [
+        dimensions
+        for dimensions in matmul_no_mop_dimensions(formats, dest_acc)
+        if _block(dimensions) in SDPA_NO_MOP_BLOCKS
+    ]
+
+
+# Quasar perf runs DestSync.Half only; the functional sweep is Half-only already.
+PERF_MATMUL_NO_MOP_SWEEP = {
+    **MATMUL_NO_MOP_SWEEP,
+    "formats": input_output_formats([DataFormat.Float16_b], same=True),
+    "dest_acc": [DestAccumulation.No],
+    "dimensions": runtime(perf_matmul_no_mop_dimensions),
+}
+
+
+@pytest.mark.perf
+@pytest.mark.quasar
+@parametrize(
+    **PERF_MATMUL_NO_MOP_SWEEP,
+    run_types=PERF_RUN_TYPES_QUASAR,
+    loop_factor=[PERF_LOOP_FACTOR_QUASAR],
+    is_perf=[True],
+)
+def test_perf_matmul_custom_no_mop_quasar(
+    perf_report,
+    math_fidelity,
+    formats,
+    dest_acc,
+    dimensions,
+    run_types,
+    loop_factor,
+    is_perf,
+):
+    run_matmul_custom_no_mop_quasar(
+        math_fidelity,
+        formats,
+        dest_acc,
+        dimensions,
+        run_types=run_types,
+        loop_factor=loop_factor,
+        is_perf=is_perf,
+        perf_report=perf_report,
+    )

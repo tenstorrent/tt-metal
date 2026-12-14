@@ -2978,6 +2978,37 @@ PERF_TEST_SCHEMAS_QSR = {
         "aliases": {},
         "test_name_aliases": {"perf_fused_quasar": "perf_fused_quasar"},
     },
+    "perf_matmul_custom_no_mop_quasar": {
+        "version": 1,
+        "columns": [
+            "c_dimm",
+            "dest_acc",
+            "dest_sync",
+            "enable_2x_format",
+            "formats.input_A",
+            "formats.input_B",
+            "formats.output",
+            "formats.register_A",
+            "formats.register_B",
+            "formats.sfpu_src",
+            "formats.sfpu_dst",
+            "k_dimm",
+            "loop_factor",
+            "marker",
+            "math_fidelity",
+            "num_faces",
+            "num_faces_A",
+            "num_faces_B",
+            "r_dimm",
+            "tile_cnt",
+            "unpack_to_dest",
+            "unpack_transpose_faces",
+        ],
+        "aliases": {},
+        "test_name_aliases": {
+            "perf_matmul_custom_no_mop_quasar": "perf_matmul_custom_no_mop_quasar"
+        },
+    },
     "perf_matmul_int4_dequant_quasar": {
         "version": 2,
         "columns": [
