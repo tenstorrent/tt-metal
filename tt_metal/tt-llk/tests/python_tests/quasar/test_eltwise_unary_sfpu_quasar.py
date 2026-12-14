@@ -69,7 +69,6 @@ from helpers.stimuli_generator import (
     generate_stimuli,
 )
 from helpers.target_config import TestTargetConfig
-from helpers.test_config import BuildMode, TestConfig
 from helpers.test_variant_parameters import (
     APPROX_MODE,
     DATA_COPY_TYPE,
@@ -2333,10 +2332,6 @@ def run_eltwise_unary_sfpu_quasar(
     format_variant.apply_formats(configuration.formats_config)
 
     if is_perf:
-        # PerfConfig.run writes no stimuli, so write them here as the Wormhole/Blackhole perf path
-        # does: the SFPU timing is data-dependent. A compile-only run has no device to write to.
-        if TestConfig.BUILD_MODE != BuildMode.PRODUCE:
-            configuration.variant_stimuli.write(TestConfig.TENSIX_LOCATION)
         configuration.run(perf_report)
         return
 
