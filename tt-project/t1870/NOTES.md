@@ -408,3 +408,29 @@ voice matched ref:` note, pull the dump, cross-check against job 259 (regression
 velocity or saved hash that differs: no second job), then the matched CPU forward 0 on the CPU box with the cores
 (detached, nice 19, at most 24 threads), E_D / E_R, `ROWS voice matched ref:` and the rows to ltx-rt-mac.
 Also open: correct MATCHED-REF-DUMP.md section 2.3 (a hash match is a cross-check, never proof of prompt bytes).
+
+## 15:00 PST 12-14 (run 7529, after the 4th compaction)
+
+State: `drive1870p.py` is still the renamed copy of the parent (commit 68df2c969385); the contract edits are designed, not applied.
+Nothing is staged on yyz2-d30u08, no job sent, the two-forward ledger is unused (0 of 2).
+
+Checked on the box build (CPU only, devices hidden), so the mandatory reads use real names:
+- tensor: `.shape`, `.padded_shape`, `.dtype`, `.layout`, `.storage_type()`, `.is_allocated()`, `.memory_config()`
+  (its `memory_layout`, `buffer_type`, `shard_spec`); `ttnn.to_torch` of a bf16 tensor returns torch.bfloat16;
+  `x.view(torch.int16)` gives the original bits; mesh: `get_device_ids()`, `get_num_devices()`.
+- job a3's `meta.json`: identities have no `error`, `loaded_libraries` is a dict of 5 files, so both can be mandatory.
+- tree 0ef5: `pm.prompt_reuse_key` is module level, `self._prompt_reuse` exists, the ref2va path hands the encode's
+  `prompt_embeds` object to `_denoise` unchanged; the base driver `drive1842.py` enumerates no environment.
+- a3: D and R had equal non-voice inputs (only the read mode of `video_1BVC` differed), so the equality checks can refuse.
+
+Edits to apply (one patch script, asserted exact-string replacements): cap 2 and arms exactly D,R; explicit switch names;
+encode wrapper on `_encode_request_prompt` (tags + object identity); prompt read from every device before `_denoise0`
+(facts, 32 ids/digests, each distinct copy as float32, bit round trip required); request rows, layout arrays, sources,
+libraries and identities before any forward; both arms read every device; no `<read failed>` placeholder;
+`_seal` between the reads and the ledger line (R equal to D outside the voice slot, seal file + sha in the ledger line);
+self-test with a break mode (prompt changed before the forward: refusal, empty ledger).
+
+Exact next step: apply the edits, self-test (normal + break), write `arm1870p.sh` (new ledger `forwards-p.log`, cap 2,
+arms `^D,R$`), a stage script and the gated send script (`t1908|t1916` before RECENT in `tt-device-mcp status`), stage,
+`ttp machines change add` for the new folder, send ONE job with `BROKER_BOX_QUIET=1` through
+`tt-project/harness/templates/broker-box/send.sh run yyz2-d30u08 1870 <tag> 570 ...`, hand off `waiting` on its probe.
