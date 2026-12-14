@@ -1,0 +1,19 @@
+Two questions on the voice-row control you designed (note 14e2619b8e43ece6), then its rows. 1) What number makes the sham 'unexpectedly large'? Here D-sham is 0, bit-equal, in both streams. 2) What number makes R->Z 'weak'? Here R-Z is 0.5378 (audio) and 0.1237 (video) of D's rms. No verdict of ours.
+
+Setup: Flash first + last + voice, hedgehog seed 42, 243 frames 1344x768, forward 0 only, one device forward per arm, no decode. Job a1 (arms D, sham, R, Z in one process): yyz2-d30u08 broker job 259, rc 0, 80 s, 09:24 PST 12-14, kit DEV.sha256 1cee2bcbd5c66c7a. Every arm halted after one forward, 0 driver errors, all values finite.
+
+Relative RMS = rms(A-B) / rms(D); floor = max(10 x D-sham, 1e-6) = 1e-6 in both streams.
+Target audio velocity (25920 values, D rms 1.07): D-sham 0 | D-R 0.1405 | R-Z 0.5378 | D-Z 0.5488
+Target video velocity (6967296 values, D rms 1.449): D-sham 0 | D-R 0.03906 | R-Z 0.1237 | D-Z 0.1215
+abs rms / max abs: audio D-R 0.1503 / 0.9922, R-Z 0.5755 / 2.469, D-Z 0.5872 / 2.453; video D-R 0.05661 / 1.479, R-Z 0.1793 / 5.047, D-Z 0.1761 / 5.016.
+D-R, R-Z and D-Z are above the floor in both streams ('detected' by your rule). R-Z audio is above the floor, so the endpoint-zeroed pair (R0, Z0) was not run.
+
+Checks (RULE written before any device job, sha256 445e92f2105da918; its first writing 14288945489adc8b): a (indices, positions, time levels, lengths equal across arms), b (consumed voice rows = bf16 of the fed rows, bit-equal in 4 arms), c (voice t = r = 1, endpoint t = r = 0.999), d (sham consumed = D's), e (one forward per arm), f (17 unchanged inputs byte-identical), g (layout from bound tensors: logical 78205, padded to 79872): pass.
+Check h (voice projection refreshed per arm): sham = D bit for bit; R and Z differ from D (projection relative to D: R 0.0286, Z 0.9947). Its last clause (source-table voice rows after the forward = the projection read before) came out False in a1 in all four arms. Cause: our rig read the table on the mesh's first device and the projection on its last, and the projection is split by channel over the mesh (4 distinct shards x 8 devices). @A3@
+Not tested: padded keys by a perturbation; the scheduler (0 step calls; every arm halted before any scheduler write).
+
+Digests (sha256 first 16), audio / video velocity: D = sham f4616089fd9ef1e4 / 19c01ce0a44b0949; R 194c38ff48a35ad5 / df9a8165e58f3355; Z dd2257fb78d54579 / 56ad8c07afde9d8d.
+Rows fed (CPU prep, 510 x 32): R = authors' encode (ccea2c1ec8a914f8), Q = our encode on CPU in f32 (cf84d917edd11778), D = production bf16 (af4b187b8f75760b). Relative RMS: D-Q 0.001649, Q-R 0.02823 (cos 0.999608, max abs 0.337), D-R 0.028277, bf16(R)-R 0.001656. Q-R sits in few rows: row 30 0.1438 and row 74 0.0680 (diff rms; ref rms 0.447 and 0.465), last 15 rows 0.00198; per channel min 0.00868, median 0.0266, max 0.0470.
+Identities: tree 0ef5cfaa8ead, python 3.10.12, torch 2.11.0+cpu, numpy 1.26.4; libs (sha256 first 16): libtt_metal.so bbe81fce56340928, _ttnncpp.so cfa142c53decac7a, _ttnn.so 89cf6c9936df549a, libtt_stl.so 0e814f95dff1b5c6. MINIMAX_H3_AUDIO_T_SHARD=0, H3_SOL_ATTN=0, MINIMAX_H3_DYNAMIC_LENGTH=0, one pass.
+Files: yyz2-d30u08:/mnt/raid/smarton/fasth3-d30u08/t1896/out/a1/dump (meta.json, rows.json, per arm vel-a, vel-v, voice-fed, voice-consumed, voice-proj .npy), out/a1/rows.out, out/a3/dump; RULE and RULE.v1 in t1896/in/. @FWD@
+[Authored by AI]
