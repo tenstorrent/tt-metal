@@ -55,12 +55,15 @@ def both(p, k):
     return r or None
 
 
+DEC = int(os.environ.get("ROWS1879_DEC", "4"))  # 6 where the repeatability is 0 and the sign of a difference counts
+
+
 def num(v):
-    return "-" if v is None else "%.4f" % v
+    return "-" if v is None else "%.*f" % (DEC, v)
 
 
 def diff(a, b):
-    return "-" if a is None or b is None else "%+.4f" % (a - b)
+    return "-" if a is None or b is None else "%+.*f" % (DEC, a - b)
 
 
 def spread(rows, dim):
@@ -90,11 +93,17 @@ def cmd_repeat():
                                                 "-" if s is None else "%.6f" % s))
 
 
-def cmd_nvsched():
-    reps = repeats()["A-fl dense twin, seed 42 (task 1882)"]
-    print("| case | seed | dimension | arm | dense twin | arm minus dense | scorer repeatability (same bytes, max minus min) |")
-    print("|---|---|---|---|---|---|---|")
+REP = "A-fl dense twin, seed 42 (task 1882)"
+VOICE_ARMS = (("v6", "t6", "voice, 6 forwards"), ("v4", "t4", "voice, 4 forwards"),
+              ("p6", "t6", "prompt-form arm, 6 forwards"))
+
+
+def nvsched_rows(only=None):
+    """[(case, seed, dimension, arm, dense)] of both cases, or of the one case named (A-fl or B-fl)."""
+    out = []
     for case, name, arm, dense in CASES:
+        if only and case != only:
+            continue
         ls = logs(name)
         for seed in (42, 43, 44):
             a = d = None
@@ -106,32 +115,46 @@ def cmd_nvsched():
                 elif k.endswith("-s%d-%s" % (seed, dense)):
                     d = both(p, k)
             for dim in DIMS + [TF]:
-                s, n = spread(reps, dim)
-                rep = "-" if s is None else "%.6f (%d scorings)" % (s, n)
-                av, dv = (a or {}).get(dim), (d or {}).get(dim)
-                print("| %s | %d | %s | %s | %s | %s | %s |" % (case, seed, dim, num(av), num(dv), diff(av, dv), rep))
+                out.append((case, seed, dim, (a or {}).get(dim), (d or {}).get(dim)))
+    return out
 
 
-def cmd_voice():
+def cmd_nvsched(only=None):
+    reps = repeats()[REP]
+    print("| case | seed | dimension | arm | dense twin | arm minus dense | scorer repeatability (same bytes, max minus min) |")
+    print("|---|---|---|---|---|---|---|")
+    for case, seed, dim, av, dv in nvsched_rows(only):
+        s, n = spread(reps, dim)
+        rep = "-" if s is None else "%.6f (%d scorings)" % (s, n)
+        print("| %s | %d | %s | %s | %s | %s | %s |" % (case, seed, dim, num(av), num(dv), diff(av, dv), rep))
+
+
+def voice_rows():
+    """[(seed, what, twin, dimension, arm, twin's value)] of the Flash first + last voice clips."""
     ls = {}
     ls.update(logs("flash-voice.list"))
     ls.update(logs("flash-voice-s4344.list"))
     rows = {}
     for k, p in ls.items():
-        m = re.match(r"([a-z]\d)(?:s\d+)?-s(\d+)$", k)
+        m = re.search(r"([a-z]\d)(?:s\d+)?-s(\d+)$", k)
         if m:
             rows[(m.group(1), int(m.group(2)))] = vb(p)
-    print("| seed | arm | twin | dimension | arm | twin | arm minus twin |")
-    print("|---|---|---|---|---|---|---|")
+    out = []
     for seed in (42, 43, 44):
-        for arm, twin, what in (("v6", "t6", "voice, 6 forwards"), ("v4", "t4", "voice, 4 forwards"),
-                                ("p6", "t6", "prompt-form arm, 6 forwards")):
+        for arm, twin, what in VOICE_ARMS:
             if (arm, seed) not in rows:
                 continue
             a, t = rows.get((arm, seed)), rows.get((twin, seed))
             for dim in DIMS:
-                av, tv = (a or {}).get(dim), (t or {}).get(dim)
-                print("| %d | %s | %s | %s | %s | %s | %s |" % (seed, what, twin, dim, num(av), num(tv), diff(av, tv)))
+                out.append((seed, what, twin, dim, (a or {}).get(dim), (t or {}).get(dim)))
+    return out
+
+
+def cmd_voice():
+    print("| seed | arm | twin | dimension | arm | twin | arm minus twin |")
+    print("|---|---|---|---|---|---|---|")
+    for seed, what, twin, dim, av, tv in voice_rows():
+        print("| %d | %s | %s | %s | %s | %s | %s |" % (seed, what, twin, dim, num(av), num(tv), diff(av, tv)))
 
 
 if __name__ == "__main__":
@@ -139,4 +162,4 @@ if __name__ == "__main__":
     run = {"nvsched": cmd_nvsched, "voice": cmd_voice, "repeat": cmd_repeat}.get(what)
     if not run:
         sys.exit(__doc__)
-    run()
+    run(*sys.argv[2:3]) if what == "nvsched" else run()
