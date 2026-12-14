@@ -70,27 +70,16 @@ def test_real_mode_skips_without_checkpoint(clean_env, tmp_path, expect_error):
 
 
 def test_real_mode_loader_fails_loudly(clean_env, tmp_path, expect_error):
-    """A checkpoint is present but the loader is a release-day stub: every accessor raises (no silent synthetic)."""
+    """A checkpoint dir whose config is not in the M4 release format (keymap_dequant quantization_config) is refused
+    when the loader opens it: no silent fallback to synthetic values."""
     (tmp_path / "config.json").write_text(Path(DEFAULT_CONFIG).read_text())
     (tmp_path / "model-00001-of-00001.safetensors").write_bytes(b"")
     clean_env.setenv("HF_MODEL", str(tmp_path))
     assert ws.require_weights() == ws.REAL
     cfg = ws.load_config()  # read from the checkpoint dir
     assert cfg.n_layers == 68
-    w = ws.load_weights(cfg)
-    assert isinstance(w, ws.RealM4Weights)
-    for call in (
-        lambda: w.attention(0),
-        lambda: w.indexer(0),
-        lambda: w.ffn_expert(4, "routed_", 1),
-        lambda: w.router(4),
-        lambda: w.embedding(),
-        lambda: w.lm_head(),
-        lambda: w.ffn_gamma(0),
-        lambda: w.final_norm(),
-    ):
-        with expect_error(NotImplementedError, "release_day"):
-            call()
+    with expect_error(ValueError, "quantization_config"):
+        ws.load_weights(cfg)
 
 
 def test_synthetic_fingerprints(clean_env):

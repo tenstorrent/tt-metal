@@ -376,7 +376,11 @@ if __name__ == "__main__":
     ap.add_argument("--quant", choices=["bf4", "bf8"], default=None)
     ap.add_argument("--distinct", type=int, default=None, help="default: M4_SYNTHETIC_DISTINCT_EXPERTS (0 = all)")
     ap.add_argument("--stream", action="store_true", help="streaming builder (N=0): --layers in consumption order")
-    ap.add_argument("--wcache-dir", default=None, help="stream: <PREFILL_TTNN_CACHE>/minimax_m4_seed<S>_<sp>x<tp>")
+    ap.add_argument(
+        "--wcache-dir",
+        default=None,
+        help="stream: <PREFILL_TTNN_CACHE>/minimax_m4_<src>_<layout>_<sp>x<tp> (adapter weight_cache_key)",
+    )
     ap.add_argument("--users", type=int, default=1, help="stream: ranks that must mark a layer used before delete")
     ap.add_argument("--headroom-gb", type=float, default=200.0)
     ap.add_argument("--wcache-gb", type=float, default=23.0, help="stream: disk reserved per not-yet-cached layer")

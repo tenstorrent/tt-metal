@@ -18,7 +18,7 @@ import pytest
 
 VENDORED = Path(__file__).resolve().parents[2] / "reference" / "m4ref"
 SHARED = Path(os.environ.get("M4_SHARED_M4REF", "/data/handrews/minimax-m4/shared/m4ref"))
-FILES = ("config.py", "model.py", "weights.py", "selfcheck.py", "__init__.py", "keymap_dequant.py")
+FILES = ("config.py", "model.py", "weights.py", "selfcheck.py", "__init__.py", "keymap_dequant.py", "fold.py")
 ALLOWED = {"DEFAULT_CONFIG"}
 ALLOWED_EXTRA = {"config.py": {"import os"}}  # the vendored DEFAULT_CONFIG reads M4_CONFIG
 

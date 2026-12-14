@@ -64,7 +64,7 @@ def test_planes_and_cache_path(env, tmp_path, expect_error):
     a = am.MiniMaxM4PrefillAdapter()
     assert [a.pipeline_activation_planes(b) for b in (0, 1, 2, 20)] == [1, 2, 3, 3]
     env.setenv("PREFILL_TTNN_CACHE", str(tmp_path))
-    assert a.weight_cache_path((8, 1)) == tmp_path / "minimax_m4_seed51_8x1"
+    assert a.weight_cache_path((8, 1)) == tmp_path / "minimax_m4_seed51_w2_8x1"
     with expect_error(ValueError, ""):
         a.weight_cache_path((8, 1), sp_axis=1)
 
@@ -106,7 +106,14 @@ def test_build_runtime_synthetic_on_demand(env):
 
 
 def test_build_runtime_real_through_seam(env, tmp_path):
-    (tmp_path / "config.json").write_text(Path(DEFAULT_CONFIG).read_text())
+    import json
+
+    from models.demos.minimax_m4.reference.m4ref import keymap_dequant as K
+
+    config = json.loads(Path(DEFAULT_CONFIG).read_text())
+    config["quantization_config"] = dict(K.QUANTIZATION_CONFIG)  # the release-format checkpoint the loader reads
+    (tmp_path / "config.json").write_text(json.dumps(config))
+    (tmp_path / "model.safetensors.index.json").write_text(json.dumps({"weight_map": {}}))
     (tmp_path / "model.safetensors").write_bytes(b"")
     env.setenv("HF_MODEL", str(tmp_path))
     b = _build(env, env)

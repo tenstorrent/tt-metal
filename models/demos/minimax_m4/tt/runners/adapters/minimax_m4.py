@@ -37,6 +37,25 @@ from models.demos.common.prefill.adapter import PrefillModelAdapter, PrefillRunP
 # In-tree config (models/demos/minimax_m4/configs/MiniMax-M4). RELEASE-DAY: the checkpoint dir via PREFILL_HF_MODEL.
 DEFAULT_CONFIG = str(Path(__file__).resolve().parents[3] / "configs" / "MiniMax-M4" / "config.json")
 DEFAULT_CACHE = "/tmp/handrews-m4-prefill/wcache"
+# Bump when the on-device weight values change for the same source weights (folds, dtypes, layouts), so a cache
+# written by older code is never reused. w2 (2026-12-14): shared expert bfp8 (was bf16), decode's shared folds.
+WEIGHT_LAYOUT_VERSION = "w2"
+
+
+def weight_cache_key(sp: int, tp: int) -> str:
+    """Cache directory name: the weights' identity + the layout version + the mesh shape. Real / checkpoint mode
+    keys on the checkpoint directory name and keymap format version (HF_MODEL); synthetic on the seed."""
+    from models.demos.minimax_m4.reference.weights_source import REAL, real_weights_path, weights_mode
+
+    if weights_mode() == REAL:
+        from models.demos.minimax_m4.reference.m4ref.keymap_dequant import FORMAT_VERSION
+
+        src = f"{real_weights_path().name}_fv{FORMAT_VERSION}"
+    else:
+        src = f"seed{os.environ.get('M4_SEED', '51')}"
+    return f"minimax_m4_{src}_{WEIGHT_LAYOUT_VERSION}_{sp}x{tp}"
+
+
 # DeepSeek MoE fabric payload: the same profile the M4 layer / ring tests open the mesh with.
 _FABRIC_PAYLOAD = None
 
@@ -108,7 +127,7 @@ class MiniMaxM4PrefillAdapter(PrefillModelAdapter):
             raise ValueError("MiniMax-M4 prefill runs SP on mesh axis 0 only")
         sp, tp = mesh_shape
         root = Path(os.environ.get("PREFILL_TTNN_CACHE") or self.ttnn_cache_default)
-        path = root / f"minimax_m4_seed{os.environ.get('M4_SEED', '51')}_{sp}x{tp}"
+        path = root / weight_cache_key(sp, tp)
         path.mkdir(parents=True, exist_ok=True)
         return path
 

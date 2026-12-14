@@ -68,6 +68,7 @@ class MLP:
         use_ep_moe=False,
         ep_seq_len_per_chip=1024,
         overlap_shared_expert=True,
+        shared_weight_dtype=ttnn.bfloat16,
     ):
         self.mesh_device = mesh_device
         self.mesh_config = mesh_config
@@ -114,6 +115,7 @@ class MLP:
                 shared_state_dict,
                 mesh_config=mesh_config,
                 ccl_manager=ccl_manager,
+                weight_dtype=shared_weight_dtype,
                 tensor_cache_path=get_cache_file_name(tensor_cache_path, "shared_expert"),
             )
             if (shared_state_dict or cache_only)
