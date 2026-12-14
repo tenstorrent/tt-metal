@@ -33,6 +33,7 @@ from models.experimental.kimi_k3_moonvit_v2.tests.common import (
     assert_same_as_untraced,
     quality,
     random_array,
+    video_segments,
     write_synthetic_tokenizer,
 )
 from models.experimental.kimi_k3_moonvit_v2.tests.goldens import to_fp32
@@ -56,8 +57,8 @@ VIDEO_RELATIVE_RMSE = 0.07
 
 
 def check_chunk_rows(media, reference, golden_model, chunk: np.ndarray, rows: torch.Tensor, label: str) -> None:
-    """A chunk's rows of the slot against the fp32 reference on that chunk, within VIDEO_RELATIVE_RMSE or the bf16
-    reference's own relative RMSE there."""
+    """A segment's rows against the fp32 reference on its frames, within VIDEO_RELATIVE_RMSE or the bf16 reference's
+    own relative RMSE there."""
     pixel_values, grid_thws = pixels_to_patches(chunk, media.config)
     with torch.no_grad():
         (golden,) = golden_model(pixel_values, grid_thws)
@@ -141,9 +142,9 @@ def test_load_encode_close(mesh_device, sp_axis, num_links, weights, reference, 
 @SYNTHETIC
 @REAL
 def test_encode_video(mesh_device, sp_axis, num_links, weights, reference, tmp_path):
-    """Videos between images, as the service sends them (prepare("video"), then encode): each chunk's rows of the slot
-    match the untraced forward on that chunk bit for bit and the fp32 reference, chunks of every frame count, and an
-    image after the videos gives the value it gave before them."""
+    """Videos between images, as the service sends them (plan_video, prepare_video_segment on each segment, then
+    encode): each segment's stored value matches the untraced forward on its frames bit for bit and the fp32
+    reference, segments of every frame count, and an image after the videos gives the value it gave before them."""
     if weights == REAL_MARK:
         config, weights_path = MEDIA_CONFIG, str(checkpoint_path())
     else:
@@ -158,19 +159,13 @@ def test_encode_video(mesh_device, sp_axis, num_links, weights, reference, tmp_p
         frame_counts = []
         for seed, (num_frames, height, width) in enumerate(VIDEOS):
             frames = np.stack([random_array(height, width, seed=seed * 10 + f) for f in range(num_frames)])
-            item = media.prepare("video", frames, fps=VIDEO_FPS)
-            _, value, _ = encode(media, item)
-            header, row = media.stored_row_layout(item)
-            assert len(value) == header + item.n_tokens * row
-            n = item.chunk_tokens
-            for i, chunk in enumerate(item.chunks):
-                block = memoryview(value[:header] + value[header + i * n * row : header + (i + 1) * n * row])
-                assert media_format.Header.read(block).kind == "video"
-                rows = torch.from_numpy(media_format.embeddings(block, media.hidden).copy()).view(torch.bfloat16)
-                label = f"video {seed} chunk {i} ({chunk.shape[0]}x{height}x{width})"
-                frame_counts.append(chunk.shape[0])
-                assert_same_as_untraced(untraced_gather(media, chunk, n), rows, label)
-                check_chunk_rows(media, reference, golden_model, chunk, rows, label)
+            for i, (segment, item) in enumerate(video_segments(media, frames, VIDEO_FPS)):
+                _, value, rows = encode(media, item)
+                assert len(value) == media.stored_nbytes(item) == 16 + segment.n_tokens * media.hidden * 2
+                label = f"video {seed} segment {i} ({item.frames.shape[0]}x{height}x{width})"
+                frame_counts.append(item.frames.shape[0])
+                assert_same_as_untraced(untraced_gather(media, item.frames, item.n_tokens), rows, label)
+                check_chunk_rows(media, reference, golden_model, item.frames, rows, label)
         assert sorted(set(frame_counts)) == [1, 2, 3, 4]
         _, after, _ = encode(media, image)
         assert after == before, "an image after videos gave a different value"

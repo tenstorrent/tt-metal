@@ -2,8 +2,8 @@
 
 # SPDX-License-Identifier: Apache-2.0
 
-"""CPU: `tt.video_prep` (a video's decoded frames -> sampled, resized chunks and their start times) against the plan
-SGLang checks against Moonshot's hosted K3 estimator, and its frame resize against `image_prep`'s."""
+"""CPU: `tt.video_prep` (a video's plan -> its segments, and a segment's decoded frames -> its resized grid) against
+the plan SGLang checks against Moonshot's hosted K3 estimator, and its frame resize against `image_prep`'s."""
 
 from __future__ import annotations
 
@@ -12,6 +12,7 @@ import math
 import numpy as np
 import pytest
 
+from models.common.video_segment import VideoSegment
 from models.experimental.kimi_k3_moonvit_v2.tt import host_fill, image_prep, video_prep
 
 
@@ -106,33 +107,43 @@ def test_format_timestamp(frame, fps, expected):
     assert video_prep.format_timestamp(frame, fps) == expected
 
 
-def test_video_chunks_resize_each_frame_as_an_image_at_the_frame_limit(config):
-    """Each chunk is its frames, each resized and padded as image_prep resizes an image at the per-frame limit, bit for
-    bit; each chunk's start time is its first frame's."""
+def _grids(frames: np.ndarray, fps: float, config):
+    """A video's segments and each segment's grid, from all of its decoded frames."""
+    segments = video_prep.plan_segments(len(frames), fps, frames.shape[2], frames.shape[1], config)
+    return segments, [video_prep.segment_frames([frames[i] for i in s.frame_indices], s, config) for s in segments]
+
+
+def test_segments_resize_each_frame_as_an_image_at_the_frame_limit(config):
+    """The segments are the plan's sampled frames in fours. Each segment's grid is its frames, each resized and padded
+    as image_prep resizes an image at the per-frame limit, bit for bit; its start time is its first frame's, and only
+    the first and last segments open and close the video."""
     frames = np.random.default_rng(0).integers(0, 256, (10, 200, 300, 3), dtype=np.uint8)
-    chunks, timestamps, plan = video_prep.video_chunks(frames, 10.0, config)
+    segments, grids = _grids(frames, 10.0, config)
+    plan = video_prep.plan_video(10, 10.0, 300, 200, config)
     assert plan.indices == (0, 1, 3, 4, 5, 6, 8, 9)  # 8 of 10 frames at 8 fps
-    assert [c.shape[0] for c in chunks] == [4, 4]
-    assert timestamps == ["00:00:00.000", "00:00:00.500"]
-    resize = video_prep.frame_config(config)
-    for chunk, indices in zip(chunks, plan.chunks):
-        for frame, i in zip(chunk, indices):
-            assert np.array_equal(frame, image_prep.resize_array(frames[i], resize))
-    assert chunks[0].shape[1:] == (plan.frame.grid_h * 14, plan.frame.grid_w * 14, 3)
+    assert [s.frame_indices for s in segments] == plan.chunks == [(0, 1, 3, 4), (5, 6, 8, 9)]
+    assert [s.timestamp for s in segments] == ["00:00:00.000", "00:00:00.500"]
+    assert [(s.first, s.last) for s in segments] == [(True, False), (False, True)]
+    size = (plan.frame.grid_w * 14, plan.frame.grid_h * 14)
+    for segment, grid in zip(segments, grids):
+        assert isinstance(segment, VideoSegment)
+        assert (segment.size, segment.source_size, segment.n_tokens) == (size, (300, 200), plan.chunk_tokens)
+        assert grid.shape == (4, size[1], size[0], 3)
+        for frame, i in zip(grid, segment.frame_indices):
+            assert np.array_equal(frame, image_prep.resize_array(frames[i], video_prep.frame_config(config)))
 
 
-def test_video_chunks_on_the_pool_match_each_frame_resized_alone(config):
-    """A video large enough that its frames are resized on several pool threads, each into its chunk's array, gives
-    the chunks that resizing every frame alone gives, bit for bit, the shorter last chunk included."""
+def test_segment_frames_on_the_pool_match_each_frame_resized_alone(config):
+    """A segment large enough that its frames are resized on several pool threads, each into the grid's array, gives
+    the grid that resizing every frame alone gives, bit for bit, the shorter last segment included."""
     frames = np.random.default_rng(1).integers(0, 256, (11, 720, 1280, 3), dtype=np.uint8)
-    chunks, _, plan = video_prep.video_chunks(frames, 8.0, config)
-    assert [c.shape[0] for c in chunks] == [4, 4, 3]
-    assert len(plan.indices) * chunks[0][0].size >= 2 * host_fill.MIN_TASK_ELEMENTS
-    resize = video_prep.frame_config(config)
-    for chunk, indices in zip(chunks, plan.chunks):
-        assert chunk.flags.c_contiguous and chunk.flags.owndata
-        for frame, i in zip(chunk, indices):
-            assert np.array_equal(frame, image_prep.resize_array(frames[i], resize))
+    segments, grids = _grids(frames, 8.0, config)
+    assert [g.shape[0] for g in grids] == [4, 4, 3]
+    for segment, grid in zip(segments, grids):
+        assert grid.size >= 2 * host_fill.MIN_TASK_ELEMENTS
+        assert grid.flags.c_contiguous and grid.flags.owndata
+        for frame, i in zip(grid, segment.frame_indices):
+            assert np.array_equal(frame, image_prep.resize_array(frames[i], video_prep.frame_config(config)))
 
 
 def test_resize_array_into_out(config, expect_error):
@@ -148,86 +159,54 @@ def test_resize_array_into_out(config, expect_error):
         image_prep.resize_array(image, config, out=np.empty(expected.shape, np.float32))
 
 
-def test_video_chunks_last_chunk_is_shorter(config):
-    frames = np.zeros((7, 168, 224, 3), np.uint8)
-    chunks, timestamps, _ = video_prep.video_chunks(frames, 8.0, config)
-    assert [c.shape[0] for c in chunks] == [4, 3]
-    assert timestamps == ["00:00:00.000", "00:00:00.500"]
+def test_one_segment_opens_and_closes_its_video(config):
+    (segment,) = video_prep.plan_segments(3, 8.0, 224, 168, config)
+    assert (segment.frame_indices, segment.first, segment.last) == ((0, 1, 2), True, True)
 
 
-def _numbered_frames(count: int, height: int, width: int) -> np.ndarray:
-    """Frames that differ: frame i is filled with i (mod 251) and carries i in its first two pixels."""
-    frames = np.empty((count, height, width, 3), np.uint8)
-    for i in range(count):
-        frames[i] = i % 251
-        frames[i, 0, 0] = (i >> 8, i & 255, 7)
-    return frames
-
-
-def test_video_chunks_of_the_sampled_frames_and_their_plan_match_every_frame(config):
-    """A 10 s 640x360 clip at 30 fps: 80 of its 300 frames are sampled. The 80 frames with the clip's plan give the
-    chunks, timestamps and plan of all 300. Without the plan the 80 frames are a clip of their own: it is planned
-    again, to 21 frames with other timestamps."""
-    frames = _numbered_frames(300, 360, 640)
+def test_a_long_videos_segments_come_from_its_sampled_frames(config):
+    """A 10 s 640x360 clip at 30 fps: 80 of its 300 frames are sampled, into 20 segments whose start times come from
+    the source frame indices."""
+    segments = video_prep.plan_segments(300, 30.0, 640, 360, config)
     plan = video_prep.plan_video(300, 30.0, 640, 360, config)
-    assert len(plan.indices) == 80
-    chunks, timestamps, same_plan = video_prep.video_chunks(frames, 30.0, config)
-    assert same_plan == plan
-    kept = frames[list(plan.indices)]
-    got_chunks, got_timestamps, got_plan = video_prep.video_chunks(kept, 30.0, config, plan=plan)
-    assert got_plan == plan and got_timestamps == timestamps
-    assert timestamps[:3] == ["00:00:00.000", "00:00:00.500", "00:00:01.000"]
-    assert len(got_chunks) == len(chunks) == 20
-    assert all(np.array_equal(a, b) for a, b in zip(got_chunks, chunks))
-
-    _, replanned_timestamps, replanned = video_prep.video_chunks(kept, 30.0, config)
-    assert len(replanned.indices) == 21 and replanned_timestamps[1] == "00:00:00.533"
+    assert len(plan.indices) == 80 and len(segments) == 20
+    assert tuple(i for s in segments for i in s.frame_indices) == plan.indices
+    assert [s.timestamp for s in segments[:3]] == ["00:00:00.000", "00:00:00.500", "00:00:01.000"]
+    assert [s.first for s in segments] == [True] + [False] * 19 and [s.last for s in segments] == [False] * 19 + [True]
 
 
-def test_video_chunks_of_a_plan_keep_the_shorter_last_chunk(config):
-    frames = _numbered_frames(7, 168, 224)
-    plan = video_prep.plan_video(7, 7.0, 224, 168, config)
-    chunks, timestamps, _ = video_prep.video_chunks(frames, 7.0, config)
-    got, got_timestamps, _ = video_prep.video_chunks(frames[list(plan.indices)], 7.0, config, plan=plan)
-    assert [c.shape[0] for c in got] == [4, 3] and got_timestamps == timestamps
-    assert all(np.array_equal(a, b) for a, b in zip(got, chunks))
-
-
-def test_video_chunks_refuses_frames_that_are_not_the_plans(config, expect_error):
-    frames = _numbered_frames(300, 360, 640)
-    plan = video_prep.plan_video(300, 30.0, 640, 360, config)
-    kept = frames[list(plan.indices)]
-    with expect_error(ValueError, "the plan samples 80 frames, got 300"):
-        video_prep.video_chunks(frames, 30.0, config, plan=plan)
-    with expect_error(ValueError, "the plan samples 80 frames, got 79"):
-        video_prep.video_chunks(kept[:79], 30.0, config, plan=plan)
-    with expect_error(ValueError, "320x180 frames are not the size the plan was made for"):
-        video_prep.video_chunks(kept[:, ::2, ::2], 30.0, config, plan=plan)
-    with expect_error(ValueError, "positive frame rate"):
-        video_prep.video_chunks(kept, 0.0, config, plan=plan)
+def test_segment_frames_refuses_frames_that_are_not_the_segments(config, expect_error):
+    first, last = video_prep.plan_segments(7, 7.0, 224, 168, config)
+    frame = np.zeros((168, 224, 3), np.uint8)
+    assert video_prep.segment_frames([frame] * 3, last, config).shape[0] == 3
+    with expect_error(ValueError, "the segment has 4 frames, got 3"):
+        video_prep.segment_frames([frame] * 3, first, config)
+    with expect_error(ValueError, r"expected uint8 RGB frames \[168, 224, 3\]"):
+        video_prep.segment_frames([frame] * 3 + [frame[::2, ::2]], first, config)
+    with expect_error(ValueError, "float32"):
+        video_prep.segment_frames([frame.astype(np.float32)] * 4, first, config)
+    with expect_error(ValueError, r"\(168, 224, 4\)"):
+        video_prep.segment_frames([np.zeros((168, 224, 4), np.uint8)] * 4, first, config)
 
 
 def test_frames_resize_to_a_quarter_of_an_image(config):
     """The same 4K picture: as an image it keeps 156x276 patches, as a video frame it shrinks to 98x172."""
     picture = np.zeros((2160, 3840, 3), np.uint8)
-    chunks, _, plan = video_prep.video_chunks(picture[None], 30.0, config)
-    assert (plan.frame.grid_h, plan.frame.grid_w) == (98, 172)
-    assert chunks[0].shape == (1, 98 * 14, 172 * 14, 3)
+    (segment,), (grid,) = _grids(picture[None], 30.0, config)
+    assert segment.size == (172 * 14, 98 * 14) and segment.n_tokens == 49 * 86
+    assert grid.shape == (1, 98 * 14, 172 * 14, 3)
     image = image_prep.resize_plan(3840, 2160, config)
     assert (image.grid_h, image.grid_w) == (156, 276)
 
 
 @pytest.mark.parametrize(
-    "frames,fps,message",
+    "num_frames,fps,message",
     [
-        (np.zeros((0, 28, 28, 3), np.uint8), 8.0, "non-empty"),
-        (np.zeros((28, 28, 3), np.uint8), 8.0, r"\[N, height, width, 3\]"),
-        (np.zeros((2, 28, 28, 3), np.float32), 8.0, "uint8"),
-        (np.zeros((2, 28, 28, 4), np.uint8), 8.0, "RGB"),
-        (np.zeros((2, 28, 28, 3), np.uint8), 0.0, "positive frame rate"),
-        (np.zeros((2, 28, 28, 3), np.uint8), float("nan"), "positive frame rate"),
+        (0, 8.0, "needs frames and a positive frame rate"),
+        (2, 0.0, "positive frame rate"),
+        (2, float("nan"), "positive frame rate"),
     ],
 )
-def test_video_chunks_rejects(config, expect_error, frames, fps, message):
+def test_plan_segments_rejects(config, expect_error, num_frames, fps, message):
     with expect_error(ValueError, message):
-        video_prep.video_chunks(frames, fps, config)
+        video_prep.plan_segments(num_frames, fps, 224, 168, config)

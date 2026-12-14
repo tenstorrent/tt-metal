@@ -2,8 +2,9 @@
 
 # SPDX-License-Identifier: Apache-2.0
 
-"""Video frames -> resized, padded chunks of up to `TEMPORAL_MERGE_KERNEL_SIZE` frames, each chunk one grid for the
-model, and each chunk's start time for the prompt.
+"""A video's plan -> its segments (`KimiK3VideoSegment`), chunks of up to `TEMPORAL_MERGE_KERNEL_SIZE` sampled
+frames, each one grid for the model with its start time for the prompt; and a segment's decoded frames -> its
+resized, padded grid (`segment_frames`).
 
 Moonshot has released no K3 video processor: its `preprocessor_config.json` has the video keys, and its processor
 code handles images only. This follows SGLang's Kimi-K3 video path (`_plan_k3_video`, `_preprocess_k3_video`), whose
@@ -34,7 +35,7 @@ from __future__ import annotations
 
 import dataclasses
 import math
-from typing import NamedTuple
+from typing import NamedTuple, Sequence
 
 import numpy as np
 
@@ -108,51 +109,74 @@ def format_timestamp(frame_index: int, fps: float) -> str:
     return f"{hours:02d}:{minutes:02d}:{secs:02d}.{ms % 1000:03d}"
 
 
-def chunk_timestamps(plan: VideoPlan, fps: float) -> list[str]:
-    """Each chunk's start time: its first frame's, from the source frame index and rate (`format_timestamp`)."""
-    return [format_timestamp(chunk[0], fps) for chunk in plan.chunks]
+@dataclasses.dataclass(frozen=True)
+class KimiK3VideoSegment:
+    """One chunk of a video's plan: the frames MoonViT encodes as one grid and stores as one value
+    (`models/common/video_segment.py:VideoSegment`). It holds no pixels, so the prompt comes from it alone."""
+
+    frame_indices: tuple[int, ...]
+    """The source frames of this segment, ascending: `TEMPORAL_MERGE_KERNEL_SIZE` of them, fewer only in a video's
+    last segment."""
+    size: tuple[int, int]
+    """(width, height) of each frame after its resize and pad, multiples of 28."""
+    timestamp: str
+    """The segment's start time, its first frame's, as the prompt writes it (`format_timestamp`)."""
+    source_size: tuple[int, int]
+    """(width, height) of the video's frames before the resize. The prompt of the first segment states it."""
+    n_tokens: int
+    """The segment's tokens: one per 2x2 window of a frame, whatever its frame count."""
+    first: bool
+    """The video's first segment: its prompt opens the video."""
+    last: bool
+    """The video's last segment: its prompt closes the video."""
 
 
-def video_chunks(
-    frames: np.ndarray, fps: float, config: MoonViTConfig, plan: VideoPlan | None = None
-) -> tuple[list[np.ndarray], list[str], VideoPlan]:
-    """A video's decoded frames, uint8 RGB [N, height, width, 3] at `fps` frames a second -> its chunks, each the
-    resized and padded frames of one grid, uint8 [t, H, W, 3] with t up to `TEMPORAL_MERGE_KERNEL_SIZE` and H and W
-    multiples of 28; each chunk's start time (`format_timestamp`); and the plan. Each frame is resized as
-    `image_prep.resize_array` resizes an image, at the per-frame limit, bit for bit, straight into its chunk's array
-    and on the host pool when the video is large enough (`host_fill.run_split`).
-
-    Without `plan`, `frames` is every source frame and the plan is made here (`plan_video`). With the `plan` of the
-    source video (`plan_video` of its frame count, rate and size), `frames` is only the frames the plan samples,
-    `plan.indices`, in that order: a caller that decodes the video keeps no other frame. The result is the same
-    either way, timestamps included, which come from the source frame indices.
-
-    ValueError for anything but a non-empty uint8 RGB [N, height, width, 3] array, a frame rate that is not
-    positive, frames under `MIN_CHUNK_TOKENS` tokens, or frames that are not the plan's in number or size."""
-    if frames.dtype != np.uint8 or frames.ndim != 4 or frames.shape[3] != 3 or 0 in frames.shape:
-        raise ValueError(
-            f"expected non-empty uint8 RGB frames [N, height, width, 3], got {frames.dtype} {frames.shape}"
+def plan_segments(
+    num_frames: int, fps: float, width: int, height: int, config: MoonViTConfig
+) -> list[KimiK3VideoSegment]:
+    """The segments of a video of `num_frames` frames of width x height at `fps` frames a second: `plan_video`'s
+    sampled frames in chunks of `TEMPORAL_MERGE_KERNEL_SIZE`, in order. ValueError as `plan_video` raises it."""
+    plan = plan_video(num_frames, fps, width, height, config)
+    size = (plan.frame.new_w + plan.frame.pad_w, plan.frame.new_h + plan.frame.pad_h)
+    chunks = plan.chunks
+    return [
+        KimiK3VideoSegment(
+            tuple(chunk),
+            size,
+            format_timestamp(chunk[0], fps),
+            (width, height),
+            plan.chunk_tokens,
+            n == 0,
+            n == len(chunks) - 1,
         )
+        for n, chunk in enumerate(chunks)
+    ]
+
+
+def segment_frames(frames: Sequence[np.ndarray], segment: KimiK3VideoSegment, config: MoonViTConfig) -> np.ndarray:
+    """A segment's decoded frames, each uint8 RGB [height, width, 3] of the video's source size, in the order of
+    `segment.frame_indices` -> the segment's grid, uint8 [t, H, W, 3] with (W, H) = `segment.size`. Each frame is
+    resized as `image_prep.resize_array` resizes an image, at the per-frame limit, bit for bit, straight into the
+    grid and on the host pool when the frames are large enough (`host_fill.run_split`).
+
+    ValueError for a frame count other than the segment's, or for a frame that is not non-empty uint8 RGB of the
+    segment's source size."""
+    if len(frames) != len(segment.frame_indices):
+        raise ValueError(f"the segment has {len(segment.frame_indices)} frames, got {len(frames)}")
+    source_w, source_h = segment.source_size
+    for frame in frames:
+        if frame.dtype != np.uint8 or frame.shape != (source_h, source_w, 3):
+            raise ValueError(
+                f"expected uint8 RGB frames [{source_h}, {source_w}, 3], the size the segment was planned for, got"
+                f" {frame.dtype} {frame.shape}"
+            )
     resize = frame_config(config)
-    if plan is None:
-        plan = plan_video(frames.shape[0], fps, frames.shape[2], frames.shape[1], config)
-        sampled = plan.indices
-    else:
-        if not fps > 0:
-            raise ValueError(f"a video needs a positive frame rate, got {fps} fps")
-        if frames.shape[0] != len(plan.indices):
-            raise ValueError(f"the plan samples {len(plan.indices)} frames, got {frames.shape[0]}")
-        if resize_plan(frames.shape[2], frames.shape[1], resize) != plan.frame:
-            raise ValueError(f"{frames.shape[2]}x{frames.shape[1]} frames are not the size the plan was made for")
-        sampled = range(frames.shape[0])
-    k = TEMPORAL_MERGE_KERNEL_SIZE
-    count = len(sampled)
-    frame_shape = (plan.frame.new_h + plan.frame.pad_h, plan.frame.new_w + plan.frame.pad_w, 3)
-    chunks = [np.empty((min(k, count - at), *frame_shape), np.uint8) for at in range(0, count, k)]
+    width, height = segment.size
+    grid = np.empty((len(frames), height, width, 3), np.uint8)
 
     def work(start: int, stop: int) -> None:
         for n in range(start, stop):
-            resize_array(frames[sampled[n]], resize, out=chunks[n // k][n % k])
+            resize_array(frames[n], resize, out=grid[n])
 
-    run_split(count, math.prod(frame_shape), work)
-    return chunks, chunk_timestamps(plan, fps), plan
+    run_split(len(frames), height * width * 3, work)
+    return grid

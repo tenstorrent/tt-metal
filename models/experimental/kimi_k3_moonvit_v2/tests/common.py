@@ -12,7 +12,9 @@ import dataclasses
 import json
 import os
 import time
+from fractions import Fraction
 from pathlib import Path
+from types import SimpleNamespace
 
 import numpy as np
 import pytest
@@ -593,14 +595,40 @@ MEDIA_CONFIG = {
 
 
 def write_synthetic_tokenizer(directory: Path) -> dict:
-    """Write a byte-only tokenizer with one named special token and return the matching service config."""
+    """Write a byte-only tokenizer whose named special tokens are the two slots, <|media_pad|> and
+    <|media_content|>, and return the matching service config."""
     ranks = [f"{base64.b64encode(bytes([i])).decode('ascii')} {i}\n" for i in range(256)]
     (directory / "tiktoken.model").write_text("".join(ranks))
     pad = len(ranks)
     (directory / "tokenizer_config.json").write_text(
-        json.dumps({"added_tokens_decoder": {pad: {"content": "<|media_pad|>"}}})
+        json.dumps(
+            {"added_tokens_decoder": {pad: {"content": "<|media_pad|>"}, pad + 1: {"content": "<|media_content|>"}}}
+        )
     )
     return {**MEDIA_CONFIG, "media_placeholder_token_id": pad}
+
+
+def video_stream(num_frames: int, fps: float, width: int, height: int) -> SimpleNamespace:
+    """The header fields `KimiK3Media.plan_video` reads from a PyAV video stream."""
+    return SimpleNamespace(frames=num_frames, average_rate=Fraction(fps), width=width, height=height)
+
+
+def video_segments(media, frames: np.ndarray, fps: float) -> list:
+    """A video's segments with their items, as the service makes them: `plan_video` on the stream's header, then
+    `prepare_video_segment` on each segment's decoded frames, here RGB `av.VideoFrame`s of `frames`
+    [N, height, width, 3]."""
+    import av
+
+    segments = media.plan_video(video_stream(len(frames), fps, frames.shape[2], frames.shape[1]))
+    return [
+        (
+            segment,
+            media.prepare_video_segment(
+                [av.VideoFrame.from_ndarray(frames[i], format="rgb24") for i in segment.frame_indices], segment
+            ),
+        )
+        for segment in segments
+    ]
 
 
 def random_array(height: int, width: int, seed: int = 0) -> np.ndarray:
