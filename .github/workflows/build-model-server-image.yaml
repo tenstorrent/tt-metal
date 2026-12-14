@@ -166,13 +166,21 @@ jobs:
           accept="application/vnd.oci.image.index.v1+json, application/vnd.oci.image.manifest.v1+json"
           accept+=", application/vnd.docker.distribution.manifest.list.v2+json"
           accept+=", application/vnd.docker.distribution.manifest.v2+json"
+          # curl gets the credentials as a config on its standard input, from a shell builtin: they are
+          # in no argument of a process and in no file. In a quoted config value a double quote ends
+          # the value, a backslash escapes and a line break ends the line: a value with one is not sent.
+          special='["\\[:cntrl:]]'
           for attempt in 1 2 3; do
             status="no token"
-            if token="$(curl -fsS --max-time 30 --user "$GITHUB_REPOSITORY_OWNER:$GH_TOKEN" \
-              "https://ghcr.io/token?service=ghcr.io&scope=repository:$name:pull" | jq -er .token)"; then
-              status="$(curl -sS --max-time 30 --head --output /dev/null --write-out '%{http_code}' \
-                --header "Authorization: Bearer $token" --header "Accept: $accept" \
-                "https://ghcr.io/v2/$name/manifests/${IMAGE##*:}")" || status="no answer"
+            if [[ ! "$GITHUB_REPOSITORY_OWNER:$GH_TOKEN" =~ $special ]] \
+              && token="$(printf 'user = "%s:%s"\n' "$GITHUB_REPOSITORY_OWNER" "$GH_TOKEN" \
+                | curl -fsS --max-time 30 --config - \
+                  "https://ghcr.io/token?service=ghcr.io&scope=repository:$name:pull" | jq -er .token)" \
+              && [[ ! "$token" =~ $special ]]; then
+              status="$(printf 'header = "Authorization: Bearer %s"\n' "$token" \
+                | curl -sS --max-time 30 --config - --head --output /dev/null --write-out '%{http_code}' \
+                  --header "Accept: $accept" "https://ghcr.io/v2/$name/manifests/${IMAGE##*:}")" \
+                || status="no answer"
             fi
             case "$status" in
               404)
