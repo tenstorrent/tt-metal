@@ -37,7 +37,8 @@ Pause: `touch $T/stop` (the render leaves between two forwards, exit 75; an empt
 - Tree files of the noise call: `$D/tree-bd5ff4ccf50e/` from commit bd5ff4ccf50eb7234ecdc47f401e9c4c3e2b77ae (the
   cohort's `retained_commit` in `tt-project/t1895/MANIFEST.json`).
 - Text state per scene (does not depend on the seed): `$D/text-<scene>/text-state.pt`, 4 threads through
-  `fasth3-cpu`. See section 6 for which exist.
+  `fasth3-cpu`. ex4: made 16:41:00 UTC, 788 s (70 s to load the encoder), sha256
+  33ae6974c92e0b78273ae954c6773404b1cd92a9c680796698d74b599885d015. ex2: see section 6.
 
 ## 3. Noise per seed (the same files serve ex4, ex2 and ex5 of that seed)
 
@@ -100,7 +101,33 @@ Seed 46: not made yet (section 7). The device clips of this cohort
 
 ## 6. State at hand-back
 
-STATE-PLACEHOLDER
+Read at 16:42 UTC.
+
+- **ex4 seed 45 (yyz2-c21u08): armed, the render itself had not started.** The chain `ref-ex4-s45` runs there and
+  looks once a minute for the ex4 text state. The text state exists on the project host (16:41:00) and its 53 MB
+  copy waits for the shared copy lane: `ttp copy --status` read "bulk turn: holds: FastH3 pid 4138033 (3044 MB) ...
+  about 19 min left; waits: FastH3 pid 281622 (53 MB) since 16:41 UTC" (17 min left at 16:44). Expected: copy at about 17:02 UTC, render
+  line in `$T/detach/ref-ex4-s45.log` ("render: float32, 6 forwards, ...") within 2 minutes after it.
+  The job's set-up already ran on the box (a direct call at 16:38, which stopped at the missing text state):
+  `$T/setup.ok` is written, `hash-h3.log` and `hash-flash.log` are empty (both lists pass), model links in place.
+  The start can still be refused by the job: 1-minute load over 20 (it read 10.3 at 16:40), under 200 GB of memory
+  (509 GB at 16:23), or another render of ours on the box. Then `$T/chain-ex4-s45.rc` holds 7 or 6: launch the
+  same line of section 4 again.
+- **ex2 seed 45: not started** (no free CPUs on yyz2-d26u08, one render only on yyz2-c21u08). Its text state is
+  made by the same prep job after the ex4 copy (about 13 min) and sent to yyz2-d26u08 (`SEND=ex2:yyz2-d26u08`).
+- Prep job on the project host: detach name `prep1895a`, run 7405; check
+  `/home/smarton/fasth3/tt-metal/tt-project/harness/bin/ttp detach --check
+  /home/smarton/fasth3/tt-metal/tt-project/state/runs/7405/prep1895a.rc`; log beside it (`prep1895a.log`, ends
+  with PREP-DONE).
+- Weights fetch on yyz2-d26u08: ended 16:43:20 UTC with 0: 9 files, 26 G, each "sha256 ok" against our list,
+  `$T/weights.ok` written, `$T/fetch.rc` and `$T/detach/wfetch.rc` hold 0. The job's own set-up (parts and weights
+  hash once more, links) has not run on this box yet.
+- No forward was measured.
+- Left: see the ex4 render start (`bash tt-project/t1895/author/stage1895a.sh status yyz2-c21u08`); start ex2
+  seed 45 (section 5) when CPUs allow; section 7 for the other four; compare section 3's hashes with the device
+  sidecars' `noise_sha256` once a clip of the cohort exists.
+- New folder on the project host: `/home/smarton/fasth3/data/t1895-author` (inputs, tree files, noise, text
+  states, stage copies; no ledger entry was made for it).
 
 ## 7. The other four cases (ex5 s45, ex4 s46, ex2 s46, ex5 s46)
 
