@@ -27,8 +27,9 @@ Bars: one set per layer family (``FAMILY_BARS``, ``_family``), through the share
 structural gate) and NRMSE (the precision gate). Selection overlap and expert agreement are structural gates of their own. The owner sets the accuracy bars; these are
 regression bars.
 
-Rows: one layer per item, ``layer`` over all 72 layers so the sweep extends as the cache fills. A row skips when its
-layer is not in the cache.
+By default this file collects five layers, one per family. Set ``ML4_TRACE_ALL_LAYERS=1`` before invoking pytest
+to collect all 72 layers or select an individual layer outside the default set. With that switch, ``-m slow``
+selects just the 67 extra layers. A row skips when its layer is missing from the weight cache.
 """
 
 from __future__ import annotations
@@ -453,15 +454,13 @@ def _check(layer: int, measured: Measured) -> None:
 
 # Every layer over three chunks (the cross-chunk path through the caches).
 _CHUNKS = 3
-# The default (not slow) layers: one layer per family of FAMILY_BARS, so every family's bars run. Dense 0;
-# MoE RoPE with its own indexer 1; MoE RoPE with the shared indexer 17; MoE NoPE with its own indexer 35, also the KV
-# source; MoE NoPE KV consumer 71, also the last layer, whose output is what prefill hands to decode. Within a family
-# the code path is the same and only the weights differ: the other layers are ``slow``, an on-demand diagnostic that
-# locates a layer (``-m slow`` or one layer id), not a gate.
-_DEV_LOOP_LAYERS = (0, 1, 17, 35, 71)
+# Dense 0, RoPE MoE with its own (1) or shared (17) indexer, NoPE KV source 35 and full consumer 39.
+# This test runs full blocks. test_mla_kv_sharing.py covers the KV-only prefill tail at layer 71.
+_DEV_LOOP_LAYERS = (0, 1, 17, 35, 39)
+_LAYER_IDS = range(MistralLarge4Config.NUM_LAYERS) if os.getenv("ML4_TRACE_ALL_LAYERS") == "1" else _DEV_LOOP_LAYERS
 _LAYERS = [
     pytest.param(layer, marks=() if layer in _DEV_LOOP_LAYERS else pytest.mark.slow, id=f"L{layer}-chunks{_CHUNKS}")
-    for layer in range(MistralLarge4Config.NUM_LAYERS)
+    for layer in _LAYER_IDS
 ]
 
 
