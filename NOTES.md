@@ -174,3 +174,19 @@ job1812.sh from the 1801 recipe; box folder /mnt/raid/smarton/fasth3-c21u08/t181
 3. `ttp slop --diff 29a2f8f5d5cc..232250cdd29c`; on the land branch `ttp checks --target origin/ltx-rt`,
    `ttp push --detach`; `ttp note "landed: <sha> ..."`; `harness/bin/fasth3-gap-row` row 9; note to sulphur;
    notes SENT / ROWS; remove scratch/review; `tp-commit --check`; result.json with `message`, `no_push`.
+
+## 19:38 PST 12-13 (run 7154): device check of the land head 232250cdd29c running
+- Drivers on the task branch and on the box (t1812/): drive1812.py (arms base + head; LightX2V plan with a key=0
+  fresh clip), job1812.sh (tree-232250cdd29c), run1812.sh (host side, copy at
+  /home/smarton/fasth3/data/decode-bundle/run1812.sh; starts the box job in its own session and holds the lock).
+- Flash job f2: `ttp detach dec1812f2 --lock yyz2-d35u02 --idle-ok ... -- .../run1812.sh flash f2 570`, 19:35:13 PST.
+  rc/log: tt-project/state/runs/7154/dec1812f2.rc, .log; box: t1812/out/f2/results.jsonl, tmp/f2.out, tmp/f2.rc.
+- `ttp checks --target origin/ltx-rt --detach` on 232250cdd29c started 19:35 PST: state/runs/7154/checks.out, checks.rc
+  (`ttp checks --result tt-project/state/runs/7154`). `ttp slop --diff 29a2f8f5d5cc..232250cdd29c`: rc 0, nothing counted.
+- Judge a job: `python3 /home/smarton/fasth3/data/decode-bundle/judge1812.py <results.jsonl>` (copy: tt-project/t1812/).
+### Exact next step
+1. f2 done (rc 0): rsync out/f2/results.jsonl + run.log to /home/smarton/fasth3/data/decode-bundle/f2/, judge,
+   `harness/bin/fasth3-box-hours add yyz2-d35u02 1812 <s> "..."`.
+2. LightX2V: pre-checks, `ttp detach dec1812l1 --lock yyz2-d35u02 --idle-ok ... -- .../run1812.sh lightx2v l1 570`.
+3. Both pass + checks pass: `git checkout <land branch>`, `ttp push --detach`; landed note; `fasth3-gap-row beyond-list`
+   (no row of its own in fasth3-rows-owners.json); sulphur note; SENT / ROWS notes; `tp-commit --check`; result.json.
