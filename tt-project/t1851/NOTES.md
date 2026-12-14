@@ -95,3 +95,18 @@ Next: write job1851.sh (sed of job1801.sh; `T` comes from `hostname -s` there, b
 stage1851.sh, rows1851.py; stage `t1851` on d30u08 (and c21u08); send with
 `tt-project/harness/templates/broker-box/send.sh run <alias> 1851 a 570 "..." -- bash <lane>/t1851/run1851.sh a`
 under `ttp detach`; to d30u08 only if its 1-minute load is under 48, else c21u08 right after the free note.
+
+## 22:58 PST: both boxes staged, nothing sent yet
+
+- `stage1851.sh` ran for yyz2-d30u08 and yyz2-c21u08: `<lane>/t1851/` holds tree-721c4cfd08d2 (hard-link copy; the 7
+  files that differ from 79d8c58b378a and the trial agmm_config.py written new, sha256 fc2366452dda5f5c; source trees
+  untouched), drive1801.py (= patched driver), cases1801.json, job1851.sh, run1851.sh, job.env, tasks/<env file>.
+  Ledger entries #10246 (d30u08) and #10247 (c21u08): undo `rm -rf <lane>/t1851` on each; close them after the rows
+  are read and the folders removed.
+- 22:53 PST: d30u08 host load 59 with two other jobs queued on its broker (too loaded for seconds rows); c21u08 load 25,
+  32 chips at 800 MHz, but closed for FastH3 jobs until the coordinator passes tt-buddy's free note.
+- Send (one command, after the free note, c21u08; or d30u08 if its load is under 48):
+  `ttp detach t1851-a --idle-ok "waits on the yyz2-c21u08 broker" -- tt-project/harness/templates/broker-box/send.sh run yyz2-c21u08 1851 a 570 "Flash block-size trial, 5 arms" -- bash /mnt/raid/smarton/fasth3-c21u08/t1851/run1851.sh a`
+  then `send.sh probe yyz2-c21u08 1851 a` is the retry_when. Stopped on time (7): send tag b with the plan
+  `xs3,<3 clips>,<arms not done>` as run1851.sh's 2nd argument.
+- Rows: copy `<lane>/t1851/out/t1851a-served/results.jsonl` here and run `rows1851.py results.jsonl ../t1844/results.jsonl`.
