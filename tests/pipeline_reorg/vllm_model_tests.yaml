@@ -834,3 +834,23 @@
   owner_id: U088413NP0Q # Ashai Reddy
   team: models
   budget_type: vllm
+
+- name: "Gemma4-31B QB2 wide sampling default 65"
+  model: google/gemma-4-31B-it
+  server-timeout: 20
+  benchmark-timeout: 10
+  mesh-device: P300x2
+  arch: arch-blackhole
+  tt-config: '{"trace_region_size": 536870912, "l1_small_size": 16384, "sample_on_device_mode": "decode_only"}'
+  server-default-top-k: 65
+  sampling-probe: wide
+  additional-server-args: "--block_size 128 --max_num_seqs 32 --max_model_len 262144 --max-num-batched-tokens 8192 --max-logprobs -1 --enable-chunked-prefill --async-scheduling --no-enable-prefix-caching"
+  multimodal: false
+  skus:
+    bh_quietbox_2:
+      timeout: 58
+      tier: 3
+  owner_id: U08GELBB1AP
+  team: models
+  budget_type: vllm
+

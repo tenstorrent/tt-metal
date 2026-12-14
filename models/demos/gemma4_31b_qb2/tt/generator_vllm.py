@@ -2,10 +2,13 @@
 # SPDX-FileCopyrightText: 2026 Tenstorrent USA, Inc.
 """Translate vLLM scheduler updates into the Gemma4 TP4 generator's inputs."""
 
+import secrets
+
 import torch
 
 import ttnn
 from models.common.hf_layer_type_attention import layer_type_attention
+from models.common.sampling.full_vocab import FullVocabSampler, vllm_sampling_mode
 from models.demos.gemma4_31b_qb2.tt.decoder import Decoder
 from models.demos.gemma4_31b_qb2.tt.generator import CacheState, build_generator
 
@@ -60,7 +63,18 @@ class Gemma4ForCausalLM:
         if hf_config.text_config.hidden_size != 5376 or hf_config.text_config.num_hidden_layers != 60:
             raise ValueError("Expected the Gemma4 31B checkpoint")
         torch.set_num_threads(8)
-        return cls(build_generator(mesh_device, max_seq_len=max_seq_len), max_batch_size, max_seq_len)
+        generator = build_generator(mesh_device, max_seq_len=max_seq_len)
+        adapter = cls(generator, max_batch_size, max_seq_len)
+        vocab = generator.model.config.vocab_size
+        if (
+            vllm_sampling_mode() is not None
+            and hasattr(getattr(ttnn, "SamplingState", None), "supports_layout")
+            and ttnn.SamplingState.supports_layout(mesh_device, vocab_size=vocab, padded_vocab_size=vocab)
+        ):
+            generator.sampler.full_vocab = FullVocabSampler(mesh_device, vocab, vocab)
+            adapter.model_capabilities = adapter.model_capabilities.copy()
+            del adapter.model_capabilities["max_device_top_k"]
+        return adapter
 
     @classmethod
     def get_kv_cache_spec(cls, vllm_config):
@@ -165,7 +179,11 @@ class Gemma4ForCausalLM:
             if any(x != default for x in rows(name)):
                 raise ValueError(f"The shared host sampler must handle {name}")
         seeds = [0] * batch
-        if reset_seed:
+        seed_positions = 0
+        if reset_seed and self.generator.sampler.full_vocab is not None:
+            seeds = [secrets.randbits(63) if seed is None else int(seed) for seed in rows("seed")]
+            seed_positions = [int(pos) for pos in positions]
+        elif reset_seed:
             modulus = 2**31 - self.generator.max_seq_len
             seeds = [
                 int(torch.randint(0, modulus, ()).item()) if seed is None else int(seed) % modulus
@@ -173,7 +191,12 @@ class Gemma4ForCausalLM:
             ]
             seeds = [seed + max(0, int(pos)) for seed, pos in zip(seeds, positions)]
         return dict(
-            top_k=rows("top_k"), top_p=rows("top_p"), temperature=rows("temperature"), seed=seeds, reset_seed=reset_seed
+            top_k=rows("top_k"),
+            top_p=rows("top_p"),
+            temperature=rows("temperature"),
+            seed=seeds,
+            seed_positions=seed_positions,
+            reset_seed=reset_seed,
         )
 
     def prefill_forward(
