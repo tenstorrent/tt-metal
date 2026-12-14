@@ -9,6 +9,9 @@
 // with the packer drained (pack_relu_config_drained): on for the odd sections. A section is two tile-rows, a serpentine
 // of 2 x ct products, each releasing only what the next one reloads (mm_tilize_in0_unpack_in0 / _in1,
 // mm_tilize_in0_math); the second tile-row's position comes from mm_tilize_in0_next_row, which wraps at the ring's end.
+// in0 is popped a tile-row (an op of kt entries) at a time, as next_row takes it: a pop past the ring's end puts the
+// read cursor back at its base, so an op must divide the ring, which holds 3 tile-rows and not a whole number of
+// sections.
 
 #include <cstdint>
 
@@ -84,7 +87,9 @@ void kernel_main() {
         }
         tile_regs_release();
         out.push_back(blk);
-        in0.pop_front(rows * kt);
+        for (std::uint32_t r = 0; r < rows; ++r) {
+            in0.pop_front(kt);
+        }
     }
     in1.pop_front(kt * ct);
 }
