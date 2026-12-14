@@ -1,0 +1,13 @@
+Yes: from 08:00 PST t1891 changed settings on purpose, to reproduce the serving project's hang of ltx-rt 33060df8d39f on yyz2-d35u02. No new model or input. The jobs turned on the chip split of the H3 reference voice encoder (MINIMAX_H3_AUDIO_T_SHARD=1; off by default since c1386094baad) and opened the mesh with the serving worker's device parameters (fabric default payload 4352 B, l1_small 32768, trace region 640 MiB) instead of the tree's test row (8192 B payload). The jobs before 08:00 PST had the tree's parameters and all completed.
+
+Device and core of the timeout (tt-triage read at the timeout of job 238, from the serialized Inspector folder): the stop is on worker cores, dispatch cores are idle. The stuck program is op NeighborPadAsync (the split encoder's halo exchange over fabric, host id 93537), still running on 3 of 32 chips, each on worker core (0,0):
+- Device 14 (tray 2 slot 7): BRISC in kernel minimal_default_writer, waiting in the fabric connection's close_finish for the router's close acknowledgement.
+- Device 3 (tray 1 slot 4): BRISC returned, NCRISC reader never finishes.
+- Device 2 (tray 1 slot 3): core done, chip not moving on.
+The other 29 chips are one exchange ahead and wait. Jobs 224 and 231 stopped at the same host line (the same third voice encode); I have no chip state for them.
+
+Job 237 was not a reproduction: it was the proof of the reader on a job that could not hang (the tree's parameters). The reader ran tt-triage for 43 s on the live, healthy device between two clips; all reads returned, and then the next clip's first device write timed out. So tt-triage reads on a live device can stall it; I run it only at a timeout now. That makes four resets from me, and I am sorry for the one I did not plan.
+
+Plan: no more jobs meant to hang. Job 251 (running now) is the last one that can: the serving parameters with the 8192 B payload, to tell whether the payload size is the trigger; it has passed its first clips. After it, one job of at most 600 s with the tree's parameters, split off and on (about 550 such encodes were clean), for stage hashes. If job 251 times out, that is my fifth and last.
+
+[Authored by AI]

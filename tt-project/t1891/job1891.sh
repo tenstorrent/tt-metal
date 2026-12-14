@@ -1,7 +1,7 @@
 #!/bin/bash
 # t1891 job on yyz2-d30u08 (through the broker only): the reference voice encode looped, arm off then arm on.
 # usage: job1891.sh <tree dir> <sha12> <build dir> <arms, e.g. off,on> [tries per arm]
-# arms: off (key =0), on (key unset on a tree whose preset splits), on1 (key =1), def (key unset: the preset's own, off
+# arms: off (key =0), offd (off, with T1891_LOAD=dit: no audio decode traces captured at start), on (key unset on a tree whose preset splits), on1 (key =1), def (key unset: the preset's own, off
 #   from c1386094baad on). T1891_CLIPS/SEEDS/TRACE/UNTIMED/WARMUP/LOAD/TIMEOUT/KEYS go to the driver (see drive1891.py).
 # Codes: 0 every arm ended, 7 stopped on time, 75 nothing opened, 6 an arm failed (a device timeout among them).
 set -uo pipefail
@@ -34,8 +34,8 @@ for ARM in $(echo $ARMS | tr , " "); do
   [ $STOP = 0 ] || break
   now=$(date +%s); share=$(((DL - now) / (narms - k))); k=$((k + 1)); adl=$((now + share))
   [ $share -ge 150 ] || { echo "job1891: arm $ARM has only $share s; not started"; break; }
-  case $ARM in off) KEY="MINIMAX_H3_AUDIO_T_SHARD=0" ;; on | def) KEY= ;; on1) KEY="MINIMAX_H3_AUDIO_T_SHARD=1" ;; *) echo "job1891: arm $ARM unknown"; exit 75 ;; esac
-  A=$ARM; [ $ARM = on1 ] && A=on; [ $ARM = def ] && A=${T1891_DEF:-off} # def: the key unset, the tree's preset decides
+  ARMX=; case $ARM in off) KEY="MINIMAX_H3_AUDIO_T_SHARD=0" ;; offd) KEY="MINIMAX_H3_AUDIO_T_SHARD=0"; ARMX="T1891_LOAD=dit" ;; on | def) KEY= ;; on1) KEY="MINIMAX_H3_AUDIO_T_SHARD=1" ;; *) echo "job1891: arm $ARM unknown"; exit 75 ;; esac
+  A=$ARM; [ $ARM = on1 ] && A=on; [ $ARM = offd ] && A=off; [ $ARM = def ] && A=${T1891_DEF:-off} # def: the key unset, the tree's preset decides
   RUNLOG=$O/run-$ARM-$(TZ=America/Los_Angeles date +%m%d-%H%M%S).log
   (cd $Q/cwd && exec env -i PATH=$T/venv/bin:/usr/local/bin:/usr/bin:/bin HOME=$Q/home TMPDIR=$T/tmp/job LANG=C.UTF-8 \
     LD_LIBRARY_PATH=$B/build_Release/lib TT_METAL_HOME=$B TT_METAL_KERNEL_PATH=$W PYTHONPATH=$W:$B/ttnn:$B/tools PYTHONDONTWRITEBYTECODE=1 \
@@ -47,7 +47,7 @@ for ARM in $(echo $ARMS | tr , " "); do
     T1891_VOICES=${T1891_VOICES:-male0,female0} T1891_LOAD=${T1891_LOAD:-dit,traces} T1891_PIPE=${T1891_PIPE:-0} \
     T1891_CLIPS=${T1891_CLIPS:-0} T1891_SEEDS=${T1891_SEEDS:-42} T1891_WARMUP=${T1891_WARMUP:-0} T1891_TRACE=${T1891_TRACE:-0} \
     T1891_UNTIMED=${T1891_UNTIMED:-1} T1891_FIRST_CLIP_S=${T1891_FIRST_CLIP_S:-200} \
-    QUIET_SH=${QUIET_SH:-} QUIET_DIR=${QUIET_DIR:-} QUIET_TAG=${QUIET_TAG:-} $EXTRA \
+    QUIET_SH=${QUIET_SH:-} QUIET_DIR=${QUIET_DIR:-} QUIET_TAG=${QUIET_TAG:-} $EXTRA $ARMX \
     nice -n 5 timeout --foreground -k 10 $((share + 20)) $PYT --timeout=$((share + 15)) > $RUNLOG 2>&1) &
   PID=$!; wait $PID; rc=$?; if [ $STOP = 1 ]; then wait $PID; rc=$?; fi; PID=
   echo "=== arm $ARM rc $rc after $(($(date +%s) - now)) s (share $share s) log $RUNLOG"
