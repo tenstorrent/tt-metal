@@ -2,13 +2,13 @@
 # gofold1825.sh: on the project host. Stages task 1825's small files (about 45 MB: the render driver ref1770.py, the
 # job script, the venv's requirements list, the sha256 lists, the prompt, the start picture, the start noise of our
 # tree's call and the text conditioning of task 1740's fp32 render) into the new folder /mnt/raid/smarton/fasth3-t1825fold
-# on yyz2-c21u08, each ssh or rsync under `ttp lock --cpu yyz2-c21u08`, and starts jobfold1825.sh there detached
+# on yyz2-d35u02, each ssh or rsync under `ttp lock --cpu yyz2-c21u08`, and starts jobfold1825.sh there detached
 # (ttp detach --remote). `gofold1825.sh stage` stages only. Nothing is signalled anywhere.
 set -eu
 R=/home/smarton/fasth3/tt-metal
 TTP=$R/tt-project/harness/bin/ttp
 D=/home/smarton/fasth3/data/fold-check/stage
-H=yyz2-c21u08; T=/mnt/raid/smarton/fasth3-t1825fold
+H=yyz2-d35u02; T=/mnt/raid/smarton/fasth3-t1825fold
 I=/home/smarton/fasth3/data/t1185/inputs
 N=/home/smarton/fasth3/data/t1420/noise-s44
 X=/home/smarton/fasth3/data/t1740/fold/c31-out/text-state.pt

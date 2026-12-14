@@ -1,4 +1,5 @@
 #!/bin/bash
+# (moved to yyz2-d35u02 on 2026-12-13 20:20 PST by order: no wait for task 1792's queue, its render runs beside on CPUs 32-55; models read in place from the d35u02 copies, sha256 checked)
 # jobfold1825.sh: task 1770's CPU fold check (rule line of 2026-12-13 09:42 PST in tt-project/t1740/RULE.txt). The
 # authors' code (the official Diffusers MiniMax-H3 pipeline in fp32, ref1770.py arm r3 = task 1420's ref1420.py plus
 # --fold-device) with the LightX2V v1.3 adapter folded into the weights the device's way (fp32 add, one stochastic
@@ -15,7 +16,7 @@
 set -u
 T=$(cd "$(dirname "$0")/.." && pwd)
 case $T in /mnt/raid/smarton/fasth3-t1825fold) ;; *) echo "jobfold1825: wrong folder $T"; exit 2 ;; esac
-[ "$(hostname -s)" = bh-glx-803-c21u08 ] || { echo "jobfold1825: wrong host $(hostname -s)"; exit 2; }
+[ "$(hostname -s)" = bh-glx-803-d35u02 ] || { echo "jobfold1825: wrong host $(hostname -s)"; exit 2; }
 CPUS=${CPUS:-8-31}; THREADS=${THREADS:-24}; NEED_GB=${NEED_GB:-240}; FLOOR_GB=${FLOOR_GB:-40}
 LX=minimax_h3_fl2v_turbo_4step_v1.3_768p_bf16.safetensors
 PARTS="audio_scheduler audio_vae processor scheduler tokenizer transformer vae"
@@ -52,7 +53,7 @@ if [ ! -e venv.ok ]; then
 fi
 PY=$T/venv/bin/python
 
-MD=/mnt/raid/smarton/fasth3-c21u08/models
+MD=/mnt/raid/smarton/fasth3-d35u02/models
 if [ ! -e lx.ok ]; then
   st checking
   ln -sfn $MD/lightx2v-h3-turbo/$LX lx/$LX
@@ -112,12 +113,10 @@ while :; do
   stopped
   t=$(date +%s); l5=$(awk '{print int($2)}' /proc/loadavg)
   avail=$(awk '/^MemAvailable:/ {print int($2 / 1048576)}' /proc/meminfo)
-  if ! q1792; then clear=0; kind=q1792; why="task 1792 render queue has not ended (no queue.rc)"
-  elif why=$(other); then clear=0; kind=render; why="another render: $why"
-  elif [ "${avail:-0}" -lt "$NEED_GB" ]; then clear=0; kind=memory; why="$avail GB of memory available, under $NEED_GB"
+  if [ "${avail:-0}" -lt "$NEED_GB" ]; then clear=0; kind=memory; why="$avail GB of memory available, under $NEED_GB"
   else
-    clear=$((clear + 1)); kind=clear; why="clear, look $clear of 2"
-    [ $clear -ge 2 ] && break
+    clear=2; kind=clear; why="memory clear"
+    break
   fi
   { [ "$kind" != "$was" ] || [ $((n % 15)) = 0 ]; } && say "waiting: $why"
   was=$kind; n=$((n + 1))

@@ -1,11 +1,11 @@
 #!/bin/bash
-# readfold1825.sh: once the fold check render on yyz2-c21u08 is done (job fold1825, state `done`): fetch it, check
+# readfold1825.sh: once the fold check render on yyz2-d35u02 is done (job fold1825, state `done`): fetch it, check
 # FILES.sha256, encode its lossless frames with the line of lx107.sh (word for word), then line B1 (dark96.py,
 # b1any.py) beside the fp32 arm of the same pipeline (/home/smarton/fasth3/data/t1740/lx107/dark96-ref.txt), and the
 # verdict by the rule line of 09:42 PST 12-13 in tt-project/t1740/RULE.txt. Each stage is skipped when its output
 # exists, so a rerun resumes. Exit 0: all done; 75: the fetch is not complete yet, run it again; other: stop.
 cd /home/smarton/fasth3/tt-metal || exit 1
-D=/home/smarton/fasth3/data/fold-check/read; H=yyz2-c21u08; RD=/mnt/raid/smarton/fasth3-t1825fold/out
+D=/home/smarton/fasth3/data/fold-check/read; H=yyz2-d35u02; RD=/mnt/raid/smarton/fasth3-t1825fold/out
 PIC=/home/smarton/fasth3/data/t1431/frames/ex4-first.png; PY=python_env/bin/python; CPU=tt-project/harness/bin/fasth3-cpu
 TTP=tt-project/harness/bin/ttp; REF=$D/fold-lx-n107-s44.mp4; BASE=/home/smarton/fasth3/data/t1740/lx107/dark96-ref.txt
 mkdir -p $D/in
