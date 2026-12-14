@@ -163,7 +163,9 @@ def test_axis_topology_refuses_an_axis_the_mesh_lacks(mesh_device: ttnn.MeshDevi
 
 
 def test_wrap_check_refuses_a_1d_mesh(expect_error) -> None:
-    ttnn.set_fabric_config(ttnn.FabricConfig.FABRIC_1D_RING, ttnn.FabricReliabilityMode.STRICT_INIT)
+    if ttnn.get_num_devices() < 8:
+        pytest.skip("needs 8 chips")
+    ttnn.set_fabric_config(ttnn.FabricConfig.FABRIC_1D_RING)
     mesh_device = ttnn.open_mesh_device(ttnn.MeshShape(8))
     try:
         with expect_error(RuntimeError, "needs a 2-D mesh"):
