@@ -116,6 +116,7 @@ jobs:
         with:
           args: --verbose './README.md' './INSTALLING.md'  './docs/source/**/*.rst' './docs/source/**/*.md'
           fail: true
+  # Grep/count of ttnn, tt_lib, and tt_eager under tests/tt_metal. Separate from the AST import checkers.
   check-forbidden-imports:
     runs-on: ubuntu-latest
     steps:

@@ -165,6 +165,27 @@ def test_hook_receives_every_trigger_path():
     assert not pattern.search("scripts/check_format_field_mask.py")
 
 
+def test_forbidden_imports_job_files_run_that_suite():
+    suite = "scripts/test_check_forbidden_imports_job.py"
+    for path in (
+        suite,
+        ".github/workflows/all-static-checks.yaml",
+        ".torrentci/jobs/Lint/static-checks.yaml",
+        ".torrentci/jobs/Gates/shadow-merge-gate.yaml",
+    ):
+        assert runner.tests_for([path]) == [suite]
+
+
+def test_import_hooks_leave_tt_metal_tests_to_the_count_job():
+    sample = "tests/tt_metal/tt_metal/test_example.py"
+    for hook_id in (
+        "check-import-layering",
+        "check-ttnn-test-imports",
+        "check-torch-imports-in-ttnn",
+    ):
+        assert not _files_regex(hook_id).search(sample), hook_id
+
+
 def test_import_checkers_watch_the_shared_loader():
     for hook_id in (
         "check-import-layering",

@@ -32,6 +32,18 @@ CHECKS = (
         ),
     ),
     (
+        "scripts/test_check_forbidden_imports_job.py",
+        frozenset(
+            {
+                RUNNER,
+                "scripts/test_check_forbidden_imports_job.py",
+                ".github/workflows/all-static-checks.yaml",
+                ".torrentci/jobs/Lint/static-checks.yaml",
+                ".torrentci/jobs/Gates/shadow-merge-gate.yaml",
+            }
+        ),
+    ),
+    (
         "scripts/test_check_bool_from_arithmetic.py",
         frozenset(
             {
