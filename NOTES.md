@@ -143,3 +143,34 @@ job1812.sh from the 1801 recipe; box folder /mnt/raid/smarton/fasth3-c21u08/t181
 5. Not built, to report: prompt encode beside the picture encode (both are device waves on the same chips: no
    byte-equal overlap to build; measured only); kernel-level fold of the small decode ops (C++ kernel + tree build:
    `continue:` follow-up); host tail already on ltx-rt (task 903 via 957).
+
+## 19:35 PST 12-13 (run 7154, after compaction 3): job f1 judged, land head rebuilt
+
+### Job f1 (Flash, tree 7e3cde4ae487, yyz2-d35u02, 262 s, load1 4.1 -> 13.1). Rows: /home/smarton/fasth3/data/decode-bundle/f1/
+- Bytes: decode from the same latents, base / fold / head: first+last 12 of 12 sha 6b259aa8743c..., text 12 of 12 sha
+  401307c682b2... -> 24 of 24 equal. Exported mp4 base-a = base-b = head-a (first+last f770c2dbfe..., text 3e94034527...):
+  the file is byte-equal, container included.
+- Frame skip: decode 1.368 -> 1.358 s (first+last), 1.369 -> 1.3625 (text): about 0.007 s (estimate 0.02-0.04).
+  Clamp fold alone: 1.368 -> 1.368, 0.000 s. Why: the yuv420 read-back is 0.045 s for the whole clip; the decoder still
+  computes the frames; 1.25 s of the 1.37 s is chip compute (device 0.67 + waiting for the chips 0.58).
+- Keyframe keep: vae_encode 0.162 / 0.164 s (fresh / miss) -> 0.006 / 0.005 / 0.005 s (hits); frames identical.
+- Prompt encode (row 10, measured only): first+last new prompt 0.358-0.43 s, kept 0.016-0.025 s; text 0.19 s.
+- Clip walls (Flash 4-step, 10 s 1344x768): first+last 10.18-10.66 s, text 10.08-10.29 s (t-cold 10.89).
+
+### Decision
+- Shelved: frame skip + clamp fold (commit 7e3cde4ae487, local tag t1812-frame-skip-shelved): 0.007 s is not worth
+  lines in the hot decode path (and with H3_VAE_ASSEMBLE_BESIDE_DECODE=0 the warm-up and a served decode would differ).
+- To land: keyframe keep only. Land branch head 232250cdd29c (one commit on ltx-rt tip 29a2f8f5d5cc, +67/-2, build
+  key 7521c0d87053). CPU: test_prompt_reuse + test_lowres_steps 198 passed. Ponytail review of the same hunk on the
+  old head: pass. Tree staged on the box: /mnt/raid/smarton/fasth3-d35u02/t1812/tree-232250cdd29c (COMMIT written).
+
+### Exact next step
+1. Drivers (task branch): job1812.sh W + COMMIT guard -> 232250cdd29c; drive1812.py arms ("base","head") only
+   (the head has no kept_frames, _FoldOnly would raise) and a key=0 warm fresh clip in the LightX2V plan. Commit,
+   scp both to the box t1812/.
+2. Pre-checks (READY, no HOLD, `ttp lock --probe yyz2-d35u02`), then one job at a time:
+   `ttp detach dec1812f2 --lock yyz2-d35u02 --idle-ok ... -- ssh ... job1812.sh flash f2 570`, then
+   `... job1812.sh lightx2v l1 570`. Rows to /home/smarton/fasth3/data/decode-bundle/<tag>/; box-hours per job.
+3. `ttp slop --diff 29a2f8f5d5cc..232250cdd29c`; on the land branch `ttp checks --target origin/ltx-rt`,
+   `ttp push --detach`; `ttp note "landed: <sha> ..."`; `harness/bin/fasth3-gap-row` row 9; note to sulphur;
+   notes SENT / ROWS; remove scratch/review; `tp-commit --check`; result.json with `message`, `no_push`.
