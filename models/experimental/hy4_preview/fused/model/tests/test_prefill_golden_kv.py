@@ -24,7 +24,8 @@ plus what the producer does not have:
 
 Thresholds: the producer's gate, PCC >= 0.99 per layer and half (#65918 / #65919 "Done when"; HY4_KV_THRESHOLD).
 With HY4_KV_RECORD_ONLY=1 nothing is asserted (a depth curve is recorded). The golden's checkpoint stamp must name the
-checkpoint of the run (reference/hy4_identity.py), so a preview golden is never scored against Hy4 weights.
+checkpoint of the run (models/experimental/hy4_preview/checkpoint.py checkpoint(): $HY4_HF_MODEL, else
+$PREFILL_HF_MODEL), so a preview golden is never scored against Hy4 weights.
 
 Env: HY4_KV_GOLDEN (the golden dir; required), HY4_KV_LAYERS (6), HY4_KV_TOKENS (prefill only the first N tokens of the
 prompt; default all), HY4_KV_MAX_SEQ (default: the prompt rounded up to 8,192), HY4_PDM_SHARED (layers on the shared
@@ -112,17 +113,27 @@ def golden_metadata(golden: Path) -> dict:
     return meta
 
 
-def check_golden_checkpoint(meta: dict) -> dict:
-    """The golden's checkpoint against the run's (reference/hy4_identity.py): one checkpoint for both."""
-    from models.demos.deepseek_v3_d_p.reference import hy4_identity as hid
+def run_checkpoint():
+    """The run's checkpoint (checkpoint.py CheckpointInfo): $HY4_HF_MODEL, else the stack's $PREFILL_HF_MODEL."""
+    from models.experimental.hy4_preview.checkpoint import checkpoint
 
-    run = hid.run_checkpoint_stamp()
-    assert run is not None, "the run names no checkpoint (PREFILL_HF_MODEL / HY4_HF_MODEL)"
+    root = os.environ.get("HY4_HF_MODEL") or os.environ.get("PREFILL_HF_MODEL")
+    assert root, "the run names no checkpoint (HY4_HF_MODEL / PREFILL_HF_MODEL)"
+    return checkpoint(root)
+
+
+def check_golden_checkpoint(meta: dict, ck) -> dict:
+    """The golden's checkpoint stamp (reference/hy4 Hy4Checkpoint.stamp: repo_id, revision) against the run's
+    checkpoint ``ck`` (checkpoint.CheckpointInfo: name, revision): one checkpoint for both. The FP8 release is the
+    same model (its repo_id carries "-FP8"); the revisions are compared when both are known."""
     have = ((meta.get("stamp") or {}).get("checkpoint")) or {}
-    diff = {k: (have.get(k), run[k]) for k in ("repo_id", "revision", "model_type") if have.get(k) != run[k]}
+    repo = str(have.get("repo_id") or "").removesuffix("-FP8")
+    diff = {"name": (repo, ck.name)} if repo != ck.name else {}
+    if have.get("revision") and ck.revision and have["revision"] != ck.revision:
+        diff["revision"] = (have["revision"], ck.revision)
     assert not diff, f"the golden is of another checkpoint than the run's, (golden, run): {diff}"
     ref = (meta.get("stamp") or {}).get("reference") or {}
-    return {"golden_checkpoint": have, "golden_reference": ref, "run_checkpoint": run}
+    return {"golden_checkpoint": have, "golden_reference": ref, "run_checkpoint": ck.stamp()}
 
 
 def load_image_prompt(image_dir: Path, ids: list, meta: dict):
@@ -337,14 +348,14 @@ def test_prefill_golden_kv(mesh_device):
         pytest.skip("the prefill stack does not run on the mock")
     if not GOLDEN or not (Path(GOLDEN) / "metadata.json").is_file():
         pytest.skip("HY4_KV_GOLDEN names no golden")
-    from models.demos.deepseek_v3_d_p.reference import hy4_identity as hid
     from models.demos.deepseek_v3_d_p.tt.mla.indexer import normalized_hadamard_matrix
     from models.demos.deepseek_v3_d_p.utils.test_utils import cache_half_pccs
     from tt_py_test_utils_common.utils_for_testing import comp_pcc
 
     golden = Path(GOLDEN)
     meta = golden_metadata(golden)
-    stamps = check_golden_checkpoint(meta)
+    ck = run_checkpoint()
+    stamps = check_golden_checkpoint(meta, ck)
     ids = [int(t) for t in meta["token_ids"]]
     n = int(os.environ.get("HY4_KV_TOKENS", str(len(ids))))
     ids = ids[:n]
@@ -354,10 +365,10 @@ def test_prefill_golden_kv(mesh_device):
     shared_layers = (
         [] if shared_env == "none" else ([int(v) for v in shared_env.split(",") if v] or list(range(1, LAYERS)))
     )
-    eps = hid.low_rank_norm_eps()
+    eps = float(ck.latent_eps)  # (PrefillBridge.build asserts the stack runs at it)
     label = (
         f"[{LAYERS} layers, {n} tokens of {golden}, max_seq {max_seq}, shared {len(shared_layers)} layers, "
-        f"low-rank eps {eps:g}{' (forced)' if hid.eps_override() is not None else ''}]"
+        f"low-rank eps {eps:g}]"
     )
     logger.info(f"HY4_KVCHECK {label} run checkpoint {stamps['run_checkpoint']}")
     logger.info(f"HY4_KVCHECK code {Path(__file__).resolve()} ttnn {Path(ttnn.__file__).resolve()}")

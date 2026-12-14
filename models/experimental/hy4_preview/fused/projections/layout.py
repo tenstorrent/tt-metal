@@ -74,23 +74,7 @@ IDX_DIM = 128
 HEADS_PER_CHIP = HEADS // CHIPS
 ROW_TILE_BYTES = 2 * TILE * ROWS
 TILE_BYTES = {"bfp8": 1088, "bfp4": 576, "bf16": 2048}
-NORM_EPS = 1e-6  # the preview's q_a_layernorm eps, and the kernel's when it is given no HY4_LOW_RANK_NORM_EPS
-
-
-def low_rank_norm_eps() -> float:
-    """The q_a / kv_a layernorm eps of the run's checkpoint: 1e-6 for Hy4-preview, 1e-5 for tencent/Hy4
-    (models/demos/deepseek_v3_d_p/reference/hy4_identity.py)."""
-    from models.demos.deepseek_v3_d_p.reference.hy4_identity import low_rank_norm_eps as run_eps
-
-    return run_eps()
-
-
-def norm_eps_defines(eps=None) -> list:
-    """The kernel define for the q_a norm's eps (kernels/proj_sfpu.hpp): none for the preview's 1e-6 (the kernel's
-    own default, so its programs are what they were), HY4_LOW_RANK_NORM_EPS otherwise."""
-    eps = low_rank_norm_eps() if eps is None else float(eps)
-    return [] if eps == NORM_EPS else [("HY4_LOW_RANK_NORM_EPS", f"{eps!r}f")]
-
+NORM_EPS = 1e-6
 
 # finishing modes of a unit (kernels/proj_sfpu.hpp)
 FIN_NONE, FIN_SCALE, FIN_SIGMOID, FIN_STAT, FIN_NORM, FIN_NORM_ROPE, FIN_GATE, FIN_ROUND = range(8)
@@ -432,10 +416,8 @@ def pre_golden(y, scale, w, cos=None, sin=None):
     return out
 
 
-def norm_scalar(lanes, n=Q_LORA, eps=None):
-    """Lane sums [8, 8] of a row's squares, summed over the chips -> rsqrt(mean + eps) [8]. eps: the run's
-    (low_rank_norm_eps()) unless given."""
-    eps = low_rank_norm_eps() if eps is None else eps
+def norm_scalar(lanes, n=Q_LORA, eps=NORM_EPS):
+    """Lane sums [8, 8] of a row's squares, summed over the chips -> rsqrt(mean + eps) [8]."""
     return torch.rsqrt(lanes.double().sum(dim=1) / n + eps).float()
 
 
@@ -444,11 +426,13 @@ def interleaved_rope(v, cos, sin):
     return v * cos + (v @ frames.rope_swap(v.shape[-1]).to(v.dtype)) * sin
 
 
-def query_golden(q_a, lanes, cos, sin, w):
+def query_golden(q_a, lanes, cos, sin, w, eps=NORM_EPS):
     """q_a [8, 2048] whole (not normalised), lanes [8, 8] its lane sums, cos / sin [8, 64] interleaved tables: the
     absorbed queries of the chip's heads, [heads, 8, 576] (q_nope W_k | q_rope), device frame, not scaled by the
-    softmax scale; and the intermediate q [heads, 8, 256]."""
-    s = norm_scalar(lanes).double()[:, None]
+    softmax scale; and the intermediate q [heads, 8, 256]. ``eps``: the latent norm's (q_a_layernorm) eps, which must
+    be the one the device's query group runs at (AttnLayer.latent_eps: the checkpoint's, tencent/Hy4's 1e-5); the
+    default NORM_EPS is the preview's 1e-6 (hy4_backbone_decode_spec.md 3.3)."""
+    s = norm_scalar(lanes, eps=float(eps)).double()[:, None]
     q_lat, qs = [], []
     for wq, wk in zip(w["q_b"], w["w_k"]):
         q = (q_a.double() @ wq.double()) * s

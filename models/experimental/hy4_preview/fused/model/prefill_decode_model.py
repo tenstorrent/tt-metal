@@ -85,7 +85,13 @@ TRACE_REGION_TWO = 320 << 20
 TRACE_STACK_FUSED = 64 << 20
 TRACE_REST = 16 << 20
 TRACE_DECODE_MB = 8  # what the build's check keeps for the decode side's captures (4 MB measured)
-LATENT_SCALE = 1.0430  # (fused/README.md "Accuracy": the stack's truncating pack)
+# ... with the DFly2 drafter on the device (attach_drafter, R4; WP8): five decode captures (section, step, verify4,
+# verify2 at the warm-up; verify2_nostate on demand, time_pass(state=False)). NOT MEASURED (the mock captures
+# nothing): three verify forms of about the plain step's 4 MB each, the section (D-in, five draft layers, Z) and the
+# step about 2 MB more. Set it from the first board build's "trace region with every capture" line (HY4_PDM ...)
+# less the stack's captures, plus 4 MB for verify2_nostate (captured only by time_pass).
+TRACE_DECODE_R4_MB = 20
+LATENT_SCALE = 1.0430  # (fused/README.md "Accuracy": the stack's truncating pack; a checkpoint's: ck.latent_scale)
 # The decode model's append for each way the prefill stack's pack rounds the FP8 latent (append, latent_scale): a
 # stored row does not say how it was rounded, so the rows a prompt brings and the rows decode appends must be
 # rounded alike. "truncate": the pack cuts the mantissa (per_token_cast_to_fp8 as it is on this base), decode
@@ -127,6 +133,16 @@ POOL_MARGIN_MB = {6: 64, 78: 128}
 # streams (as any MoE layer's: 167 MiB) and projection streams, the block input's hidden half, the pages of the fill
 # and the steps (measured: 1,613 MiB). The pool's latent frames get one more layer slot (the MTP layer's cache).
 DRAFT_MB = 1700
+# drafter= (the DFly2 draft section, fused/dfly2 section.py): DRAM a chip its tensors add inside the decode range (the
+# five draft layers' attention streams and dense FFN streams, the BLOCK page, z, the drop counter's page): measured
+# on the mock, Drafter.dram_added (HY4_DF5 lines): 70 MiB for 3 draft layers (6-layer backbone), so about 117 MiB for
+# five; asked for with some room. WP6: D-in's fusion table T' (46 MiB a chip, sharded by token id) and its constants,
+# attached behind the build (Drafter.attach_in, inside PrefillDecodeModel.on_decode_built so that it lies in this
+# range; not in Drafter.dram_added): 117 + 46 = 163 MiB at five draft layers. WP7 (fused/dfly2 correction.py,
+# attached in the same place): the tables TG and TU (93 MiB a chip, sharded by token id) and their constants, the
+# halves G_h', U_h', D (3.8 MiB), A, B, the steps' site-table entry (3 MiB) and pages: 163 + 100 = 263 MiB; a BFP8
+# step head (Correction(head="bfp8")) 25 MiB more: 288 MiB. Asked for with some room.
+DRAFTER_MB = 320
 # shard_tables=True: the embedding table and the draft form's token table held once on the mesh, by token id (46 MB a
 # chip each in place of 1,417; fused/model DecodeModel(shard_tables=True)): what the decode range then needs less,
 # MiB a chip, a table
@@ -134,12 +150,13 @@ TABLE_SHARD_MB = 1370
 MTP_TABLE_DIR = os.environ.get("HY4_MTP_TABLE_DIR", "generated/hy4_preview/weights/mtp")
 
 
-def append_form(kvpe_caches) -> tuple:
+def append_form(kvpe_caches, ck=None) -> tuple:
     """(append, latent_scale) of a decode model that appends to the caches the prefill stacks write (APPEND_FORMS),
     from the rounding each stack's KVPE cache declares (``fp8_rounding``: "truncate" / "nearest", or an enum with
     that value; a cache that declares none truncates: the pack before it had the choice). Refuses stacks that
     round differently and a rounding this model has no append for, at the build: a mismatch would be read as
-    plausible rows about 4 % off, not as a failure."""
+    plausible rows about 4 % off, not as a failure. The truncating form's scalar is the checkpoint's
+    (``ck.latent_scale``), LATENT_SCALE without one."""
     said = []
     for cache in kvpe_caches:
         rounding = getattr(cache, "fp8_rounding", None)
@@ -149,7 +166,10 @@ def append_form(kvpe_caches) -> tuple:
     assert (
         names[0] in APPEND_FORMS
     ), f"the prefill stack's KVPE cache rounds the FP8 latent {names[0]!r}; the decode model appends {sorted(APPEND_FORMS)}"
-    return APPEND_FORMS[names[0]]
+    append, scale = APPEND_FORMS[names[0]]
+    if scale is not None and ck is not None:
+        scale = ck.latent_scale
+    return append, scale
 
 
 def _ints(value) -> list:
@@ -184,6 +204,74 @@ def trace_region_mb(mesh_device) -> tuple:
         return None
 
 
+def prefill_latent_eps() -> float:
+    """The eps of the prefill stack's latent norms (q_a_layernorm, kv_a_layernorm) on this process's checkpoint, as
+    the stack derives it: models/demos/deepseek_v3_d_p reference/hy4_config.py checkpoint_values on the checkpoint's
+    config.json (what the stack's config carries as mla_low_rank_norm_eps and tt/mla/mla.py ttMLA.low_rank_norm_eps
+    reads). Without a checkpoint (HY4_HF_MODEL unset): the stack's constant Hy4Config.LOW_RANK_NORM_EPS."""
+    from models.demos.deepseek_v3_d_p.reference.hy4_config import (
+        Hy4Config,
+        checkpoint_values,
+        load_hy4_config_json,
+    )
+    from models.experimental.hy4_preview.checkpoint import checkpoint_or_none
+
+    ck = checkpoint_or_none()
+    if ck is None:
+        return float(Hy4Config.LOW_RANK_NORM_EPS)
+    return float(checkpoint_values(load_hy4_config_json(ck.root)).low_rank_norm_eps)
+
+
+def stack_eps_differs() -> str | None:
+    """Why no PrefillDecodeModel can be built on this process's checkpoint, or None when one can: the prefill
+    stack's latent eps (prefill_latent_eps, the stack's derivation) is not the checkpoint's (checkpoint.py's). The two
+    derivations agree on both checkpoints, so this is None unless one of them is wrong. A test that builds one SKIPS
+    on that reason instead of failing on the constructor's assert. No checkpoint (HY4_HF_MODEL unset): None (the
+    constructor then raises, naming the variable)."""
+    from models.experimental.hy4_preview.checkpoint import checkpoint_or_none
+
+    ck = checkpoint_or_none()
+    if ck is None or float(ck.latent_eps) == prefill_latent_eps():
+        return None
+    return (
+        f"the prefill stack's latent eps {prefill_latent_eps()} is not {ck.name}'s {ck.latent_eps}: no "
+        f"PrefillDecodeModel on this checkpoint (the stack's derivation and checkpoint.py's disagree)"
+    )
+
+
+def refuse_draft_form(ck, draft_steps=None, prompt_entries=None) -> None:
+    """The MTP draft form (draft_steps, prompt_entries=True) refused on a checkpoint without an MTP layer
+    (tencent/Hy4; hy4_backbone_decode_spec.md 3.3): the constructor's check, and open()'s before the mesh."""
+    from models.experimental.hy4_preview.fused.model.decode_model import require_mtp
+
+    if draft_steps is not None:
+        require_mtp(ck, f"PrefillDecodeModel(draft_steps={draft_steps})")
+    if prompt_entries:
+        require_mtp(ck, "PrefillDecodeModel(prompt_entries=True)")
+
+
+def serving_latent_eps(ck, latent_eps=None) -> float:
+    """The decode model's latent eps in a serving model (None: the checkpoint's), which must equal the prefill
+    stack's (spec 4.3: AssertionError) and the checkpoint's (a foreign eps serves nothing: CheckpointError); the
+    constructor's check, and open()'s before the mesh."""
+    from models.experimental.hy4_preview.fused.model.decode_model import resolve_latent_eps
+
+    eps, foreign = resolve_latent_eps(latent_eps, ck)
+    stack = prefill_latent_eps()
+    assert eps == stack, (
+        f"the decode model's latent eps {eps} is not the prefill stack's {stack} "
+        f"(spec 4.3): a conversation's rows would mix two norms"
+    )
+    if foreign:
+        from models.experimental.hy4_preview.checkpoint import CheckpointError
+
+        raise CheckpointError(
+            f"PrefillDecodeModel(latent_eps={latent_eps}): {ck.name}'s latent norms run at {ck.latent_eps}; a "
+            f"serving model takes the checkpoint's eps only (a foreign eps is a bare DecodeModel's, for tests)"
+        )
+    return eps
+
+
 def trace_region_bytes(stacks: int, fused: bool = None) -> int:
     """Bytes of trace region for a model with ``stacks`` prefill stacks: TRACE_REGION / TRACE_REGION_TWO as the
     stack builds by default; with the fused programs (None: by HY4_PF_FUSE) TRACE_STACK_FUSED a stack and TRACE_REST.
@@ -203,6 +291,11 @@ class PrefillDecodeModel:
     prefill_chunk: int = pb.CHUNK  # the most tokens one prefill pass writes
     prefill_grid: int = pb.CHUNK  # a prefill pass starts at a multiple of this
     on_stack_built = None  # tests: called as on_stack_built(model, index) right after a prefill stack's build
+    # tests (the DFly2 drafter's state, fused/dfly2 state.py DraftState): called as on_decode_built(model) right after
+    # the decode model's build, inside its DRAM range and before the warm-up, the restore's image and the step's
+    # capture: what it allocates lies in the decode side's range, its host writes into L1 are in the restore, and
+    # the layer programs it changes (LayerState.snap) are in the captured step
+    on_decode_built = None
 
     def __init__(
         self,
@@ -230,6 +323,10 @@ class PrefillDecodeModel:
         short_scratch="own",
         short_work_mb=None,
         key_slots=None,
+        dfly=False,
+        latent_eps=None,
+        drafter=None,
+        attach_drafter=None,
     ):
         """pool_frames: None: every row's conversation in place in the stack's caches (8 rows of max_positions).
         A number or "auto": the workbench + pool form (the module docstring): the stack's caches are one slot of
@@ -306,7 +403,24 @@ class PrefillDecodeModel:
         max_positions: positions a row holds (frames of 8,192); the stack's caches are allocated for 8 rows of it
         (1,805 B a position a chip over the 78 + 21 layer slots). reserve_gb: the DRAM range of the decode side, per
         chip (default by depth; "use": what the decode side uses plus RESERVE_HEADROOM_MB). stores: only on the mock, where no stack is built: two tensors of the stack's
-        layout (tests)."""
+        layout (tests).
+        dfly (the workbench + pool form; not with draft_steps): the decode model in the DFly2 backbone form
+        (DecodeModel(dfly=True): no MTP layer, so the pool's frames have the workbench's 78 latent slots and the
+        decode range no DRAFT_MB; verify blocks of up to 7 rows through ``decode_blocks``, the walk in the DFly2 form).
+        latent_eps: the decode model's latent norms' eps (DecodeModel(latent_eps=); None: the checkpoint's, the
+        preview's 1e-6 or tencent/Hy4's 1e-5). It must equal the prefill stack's (prefill_latent_eps(), derived from
+        the checkpoint's config.json by the stack's checkpoint_values; spec 4.3) and the checkpoint's (a foreign eps
+        is refused: CheckpointError): both asserted at the start, and the built stacks' own eps after the build.
+        draft_steps, prompt_entries: the MTP draft form; refused on a checkpoint without an MTP layer (tencent/Hy4).
+        drafter (dfly only): the DFly2 draft section in the decode model (DecodeModel(drafter=); fused/dfly2
+        section.py); its draft layers' eps is the drafter's own, not checked against the stack's (spec 4.3). The
+        decode range is then DRAFTER_MB larger (with reserve_gb None or "use").
+        attach_drafter (with drafter; WP8): "bf16" | "bfp8": the whole drafter on the device in the serving form,
+        attached inside the decode range before the warm-up (Drafter.attach_serving: the drafter's state, D-in, the
+        correction with that step head, the pass as the traces of spec 3.4 R4); needs the walk (HY4_DM_WALK=1).
+        The warm-up then compiles and captures the four traces (section, step, verify4, verify2). None: as before
+        (a test attaches what it needs through on_decode_built)."""
+        assert drafter is None or dfly, "a draft section: dfly=True"
         t0 = time.perf_counter()
         if prefill_grid is not None:  # (the class default: the stripe period)
             grid = int(prefill_grid)
@@ -366,6 +480,12 @@ class PrefillDecodeModel:
         self.short_twice = os.environ.get("HY4_SHORT_TWICE", "0") == "1"
         self.twice = 0  # (passes that ran as two short runs)
         self.pooled = pool_frames is not None
+        from models.experimental.hy4_preview.checkpoint import checkpoint
+        from models.experimental.hy4_preview.fused.model.decode_model import resolve_latent_eps
+
+        # the checkpoint ($HY4_HF_MODEL) decides the MTP layer and the latent eps (hy4_backbone_decode_spec.md 3.3)
+        self.checkpoint = ck = checkpoint()
+        refuse_draft_form(ck, draft_steps, prompt_entries)
         self.draft_steps = None if draft_steps is None else int(draft_steps)
         assert self.draft_steps is None or (
             self.pooled and 0 <= self.draft_steps <= 2
@@ -374,6 +494,19 @@ class PrefillDecodeModel:
             prompt_entries = os.environ.get("HY4_PROMPT_ENTRIES", "0") == "1" and self.draft_steps is not None
         self.prompt_entries = bool(prompt_entries)
         assert not self.prompt_entries or self.draft_steps is not None, "prompt_entries: the draft form (draft_steps=)"
+        self.dfly = bool(dfly)
+        assert not self.dfly or (self.pooled and self.draft_steps is None), "dfly: the pool, no MTP draft form"
+        # spec 4.3: the decode side's latent norms and the prefill stack's must use the same eps, or the rows of one
+        # conversation mix two norms. The stack's is its config's, derived from the checkpoint's config.json
+        # (models/demos/deepseek_v3_d_p reference/hy4_config checkpoint_values); no override. The decode side's is
+        # the checkpoint's (None) and nothing else: a foreign eps serves nothing (hy4_backbone_decode_spec.md 3.3).
+        self.latent_eps, _ = resolve_latent_eps(latent_eps, ck)
+        self.stack_latent_eps = prefill_latent_eps()
+        logger.info(
+            f"HY4_PDM latent norms' eps: the decode model's backbone {self.latent_eps} ({ck.name}'s "
+            f"{ck.latent_eps}), the prefill stack's {self.stack_latent_eps}"
+        )
+        serving_latent_eps(ck, latent_eps)  # (the stack's first, spec 4.3; then a foreign eps is refused)
         self.bench = self.pool = self.copies = None
         self.pool_frames = self.bench_frames = 0
         if key_slots is None:
@@ -412,6 +545,8 @@ class PrefillDecodeModel:
             reserve += DRAFT_MB << 20
             if reserve_gb == "use":  # (the base was measured before the pass's inputs were held on the device: the
                 reserve += 128 * int(max_positions)  # RoPE table, 128 B a position; the default range has the room)
+        if drafter is not None and (reserve_gb is None or reserve_gb == "use"):
+            reserve += DRAFTER_MB << 20
         banks = RS.dram_view(mesh_device)["banks"]
         try:
             if is_mock():
@@ -486,6 +621,11 @@ class PrefillDecodeModel:
                         + f"; DRAM a chip {d1}"
                     )
                 self.bridge = self.stacks[0]["bridge"]
+                # (the built stacks' own eps, ttMLA's reading of their configs: the same as the decode side's)
+                built = [s["bridge"].latent_eps for s in self.stacks]
+                assert all(
+                    e == self.latent_eps for e in built
+                ), f"the built prefill stacks' latent eps {built} is not the decode model's {self.latent_eps}"
                 stores = (self.bridge.kv_caches.kvpe.storage, self.bridge.kv_caches.index)
             t_stack = time.perf_counter() - t0
             self.reserve = RS.DramReserve(mesh_device, reserve // banks)
@@ -533,7 +673,10 @@ class PrefillDecodeModel:
                 trace_first = trace_region_mb(mesh_device)  # (the first stack's trace, the only one so far)
                 for i, (stack, work) in enumerate(zip(self.stacks[1:], self.work_reserves), start=1):
                     # A trace that does not fit its region is a fatal error at the capture's end: refused here.
-                    self._trace_room(trace_first, trace_region_mb(mesh_device), len(self.stacks) - i, i)
+                    self._trace_room(
+                        trace_first, trace_region_mb(mesh_device), len(self.stacks) - i, i,
+                        TRACE_DECODE_R4_MB if attach_drafter is not None else TRACE_DECODE_MB,
+                    )  # fmt: skip
                     # A capture that runs out of DRAM leaves the trace open and the board down (2026-11-26 00:06;
                     # 2026-11-30 18:33, rung R1: a 4,096-row second stack in a range sized by the PASS's work area,
                     # 656 MB against the 672 MB a capture took). So the range is held against what the first
@@ -591,10 +734,13 @@ class PrefillDecodeModel:
 
                 self.capture_books = tracing.books = CaptureBooks(mesh_device)
             # (the append follows the stacks' pack: APPEND_FORMS; stores handed in, no stack: the truncating pack's)
-            append, latent_scale = append_form([s["bridge"].kv_caches.kvpe for s in self.stacks])
+            append, latent_scale = append_form([s["bridge"].kv_caches.kvpe for s in self.stacks], self.checkpoint)
             self.dm = dm = DecodeModel(
                 mesh_device,
                 mtp=self.draft_steps is not None,
+                **({"dfly": True} if self.dfly else {}),
+                **({} if latent_eps is None else {"latent_eps": float(latent_eps)}),
+                **({} if drafter is None else {"drafter": drafter}),
                 layers=self.layers,
                 max_positions=int(max_positions),
                 trace=True,
@@ -616,11 +762,30 @@ class PrefillDecodeModel:
                 ),
             )
             self.max_positions, self.supports_logits = dm.max_positions, dm.supports_logits
+            if drafter is not None:  # (the range's term for the draft section: DRAFTER_MB)
+                assert drafter.dram_added <= DRAFTER_MB << 20, (
+                    f"the draft section takes {drafter.dram_added >> 20} MiB of DRAM a chip, the decode range has "
+                    f"DRAFTER_MB = {DRAFTER_MB} for it"
+                )
+            if attach_drafter is not None:
+                assert drafter is not None and dm.walk, "attach_drafter: a drafter and the walk (HY4_DM_WALK=1)"
+                drafter.attach_serving(head=attach_drafter)
+            if self.on_decode_built is not None:
+                self.on_decode_built(self)
             if self.draft_steps is not None:
                 self._make_draft()
-            # the warm-up inside the range: pass 1 compiles the step; the restore program; pass 2 is the step's capture
+            # the warm-up inside the range: pass 1 compiles the step; the restore program; pass 2 is the step's capture.
+            # The pass in the form of R4 (WP8: a drafter whose steps follow the layout): two passes compile its forms
+            # (a plain pass with one step: the section, the step and the verify behind them; one with none: the verify
+            # alone) and two capture them
+            r4 = bool(getattr(dm, "_r4", False))
+            if r4:
+                dm.warm_section(1)
             dm.step([0] * ROWS, [0] * ROWS)
-            self._mark_per_step([0] * ROWS, [1] * ROWS)
+            if r4:
+                dm.warm_section(0)
+                dm.step([0] * ROWS, [1] * ROWS)
+            self._mark_per_step([0] * ROWS, [1 + r4] * ROWS)
             if self.pooled:  # (the frame tables: written again after every prefill pass, not the restore's)
                 dm.st.hw.mark_per_step(*dm.table_tensors())
             # (the MLP half's live-row word: the host writes it when the set of active rows changes; kept out of the
@@ -632,7 +797,13 @@ class PrefillDecodeModel:
             if not is_mock():
                 self.restore_trace, _ = tracing.capture(mesh_device, self.restore.launch, "the restore")
                 ttnn.synchronize_device(mesh_device)
-            dm.step([0] * ROWS, [1] * ROWS)
+            if r4:
+                dm.warm_section(1)
+                dm.step([0] * ROWS, [2] * ROWS)
+                dm.warm_section(0)
+                dm.step([0] * ROWS, [3] * ROWS)
+            else:
+                dm.step([0] * ROWS, [1] * ROWS)
             if self.pooled:
                 self._make_copies()
                 dm.set_tables([None] * ROWS)  # (no row has a conversation: every table unmapped)
@@ -957,14 +1128,14 @@ class PrefillDecodeModel:
 
     @property
     def max_block(self) -> int:
-        """Rows of the widest verify block (1: the model has no drafts)."""
-        return 1 if self.draft_steps is None else self.dm.max_block
+        """Rows of the widest verify block (1: the model has no drafts; the DFly2 form: 7)."""
+        return 1 if self.draft_steps is None and not self.dfly else self.dm.max_block
 
     @property
     def walk(self) -> bool:
         """The decode model walks the blocks on the device (DecodeModel(walk=True) / HY4_DM_WALK=1): decode_blocks
         takes ``ahead``; ``in_flight``, ``drop_flight``."""
-        return bool(getattr(self.dm, "walk", False)) and self.draft_steps is not None
+        return bool(getattr(self.dm, "walk", False)) and (self.draft_steps is not None or self.dfly)
 
     @property
     def in_flight(self) -> bool:
@@ -987,11 +1158,12 @@ class PrefillDecodeModel:
                 self.table_s += dm.rewrite_tables()
                 self.table_writes += 1
                 self._tables_stale = False
-            starts = list(dm.draft_start)
-            for b in blocks:  # (prompt_entries: the layer has its entries of the prompt too: from position 0)
-                for row in range(int(b.rows[0]), int(b.rows[0]) + int(b.want) + 1):
-                    starts[row] = 0 if self.prompt_entries else int(getattr(b, "start", 0))
-            dm.set_draft_starts(starts)
+            if not self.dfly:  # (the MTP layer's starts; the DFly2 form has no layer of its own)
+                starts = list(dm.draft_start)
+                for b in blocks:  # (prompt_entries: the layer has its entries of the prompt too: from position 0)
+                    for row in range(int(b.rows[0]), int(b.rows[0]) + int(b.want) + 1):
+                        starts[row] = 0 if self.prompt_entries else int(getattr(b, "start", 0))
+                dm.set_draft_starts(starts)
         return dm.decode_blocks_walk(blocks, ahead)
 
     def decode_blocks(self, blocks, ahead=False) -> list:
@@ -999,7 +1171,9 @@ class PrefillDecodeModel:
         Every row of a block is bound to the block's conversation (set_tables with the same frames). Returns
         [(accepted, tokens, drafts)] in order. ahead (a model with ``walk`` only): the next decode pass queued
         behind this one's read (DecodeModel.decode_blocks_walk)."""
-        assert self.pooled and self.draft_steps is not None, "PrefillDecodeModel(pool_frames=, draft_steps=)"
+        assert self.pooled and (
+            self.draft_steps is not None or self.dfly
+        ), "PrefillDecodeModel(pool_frames=, draft_steps= or dfly=True)"
         if self.walk:
             return self._decode_blocks_walk(blocks, ahead)
         assert not ahead, "ahead: a model built with HY4_DM_WALK=1"
@@ -1009,13 +1183,17 @@ class PrefillDecodeModel:
         """decode_blocks as a pass the host writes whole (DecodeModel.decode_blocks): every pass of a model without
         ``walk``; on a model with it (no pass queued ahead) for blocks the walk does not take: a block with
         ``forced`` next tokens (a prompt fed by decode passes: fused/mtp/tests/test_prompt_entries.py)."""
-        assert self.pooled and self.draft_steps is not None, "PrefillDecodeModel(pool_frames=, draft_steps=)"
+        assert self.pooled and (
+            self.draft_steps is not None or self.dfly
+        ), "PrefillDecodeModel(pool_frames=, draft_steps= or dfly=True)"
         assert not self.in_flight, "a decode pass is queued ahead: decode_blocks collects it (or drop_flight)"
         if self._tables_stale:
             self.table_s += self.dm.rewrite_tables()
             self.table_writes += 1
             self._tables_stale = False
         dm = self.dm
+        if self.dfly:  # (no MTP layer: no starts)
+            return dm.decode_blocks(blocks)
         starts = list(dm.draft_start)
         for b in blocks:  # (the MTP layer has entries from the request's first decode position on: the fill's and
             for row in b.rows:  # the steps' range starts there; the chips' page is written when a value changed;
@@ -1119,21 +1297,21 @@ class PrefillDecodeModel:
         self.dm._rows_mask = None  # (and over the live-row word: written again with the next pass's inputs)
 
     @staticmethod
-    def _trace_room(first, now, captures: int, i: int) -> None:
+    def _trace_room(first, now, captures: int, i: int, decode_mb: int = TRACE_DECODE_MB) -> None:
         """Refuse (AssertionError) the capture of prefill stack ``i`` when the trace region cannot hold it and the
         ``captures`` - 1 stack captures after it: every stack's trace is the same programs, so each is taken as
         the first one's (``first`` = (used, size) after it, ``now`` = (used, size) now, MB a chip; the later ones
-        measured smaller: 133.8 against 141.0 MB, fused 46.1 against 51.0), with TRACE_DECODE_MB for the decode
-        side's captures. The two-stack form of record (320 MB, the default programs: 141 + 134 + 4) passes it.
+        measured smaller: 133.8 against 141.0 MB, fused 46.1 against 51.0), with ``decode_mb`` for the decode
+        side's captures (TRACE_DECODE_MB; TRACE_DECODE_R4_MB with the drafter on the device). The two-stack form of record (320 MB, the default programs: 141 + 134 + 4) passes it.
         None (the device does not say): no check."""
         if first is None or now is None:
             return
         a_stack = first[0] + 1
-        need = captures * a_stack + TRACE_DECODE_MB
+        need = captures * a_stack + decode_mb
         assert now[1] - now[0] >= need, (
             f"prefill stack {i}: the trace region has {now[1] - now[0]} MB a chip free ({now[0]} of {now[1]} used) and "
             f"{captures} stack capture(s) of about {a_stack} MB (the first stack's took {first[0]}) and the decode "
-            f"side's {TRACE_DECODE_MB} MB are still to come: {need} MB are asked for; open the mesh with a larger "
+            f"side's {decode_mb} MB are still to come: {need} MB are asked for; open the mesh with a larger "
             f"trace region (trace_region_bytes())"
         )
 
@@ -1175,8 +1353,8 @@ class PrefillDecodeModel:
             self.table_s += self.dm.rewrite_tables()
             self.table_writes += 1
             self._tables_stale = False
-        if self.draft_steps is not None:  # (a plain pass of a model with drafts: every row advances by one)
-            self.dm.set_advance(None)
+        if self.draft_steps is not None or self.dfly:  # (a plain pass of a model with blocks: every row advances by
+            self.dm.set_advance(None)  # one; a verify block before left its width)
         tokens, positions = [None] * ROWS, [0] * ROWS
         for row, token, position in steps:
             assert tokens[row] is None, f"row {row} twice in one pass"
@@ -1248,8 +1426,14 @@ class PrefillDecodeModel:
     def open(cls, trace_region_size=None, **kwargs) -> "PrefillDecodeModel":
         """Open the 8x4 mesh (decode_model.mesh_requirements with this module's trace region: trace_region_bytes() of
         the stacks asked for) and build the model on it; the mesh is then this object's to close."""
+        from models.experimental.hy4_preview.checkpoint import checkpoint
         from tt_py_test_utils_common.device_params import get_updated_device_params
 
+        # the constructor's checkpoint refusals (the MTP form on tencent/Hy4, an eps not the stack's or the
+        # checkpoint's) made here too, before the Galaxy's mesh is opened for a model that would be refused
+        ck = checkpoint()
+        refuse_draft_form(ck, kwargs.get("draft_steps"), kwargs.get("prompt_entries"))
+        serving_latent_eps(ck, kwargs.get("latent_eps"))
         if trace_region_size is None:  # (the switch by argument or, as __init__ reads it, by the environment)
             short = _ints(kwargs.get("prefill_short") or os.environ.get("HY4_PREFILL_SHORT", ""))
             long = kwargs.get(

@@ -18,8 +18,11 @@ caller's (tenstorrent/tt-metal#65887, #65888).
 What the cache stores per token is the latent (k_pass | k_rope), 576 values shared by all heads.
 
 Differences from GLM-5.x / DeepSeek MLA: the elementwise output gate (``gated_mla``) and the
-learnable per-head sink (``learnable_sink``). Both norms use eps 1e-6 (HYV4RMSNorm's default), not
-the model's ``rms_norm_eps``. RoPE is the plain half-split form, theta 1e7, no YaRN.
+learnable per-head sink (``learnable_sink``). In the preview both norms use eps 1e-6 (HYV4RMSNorm's
+default, the dataclass default), not the model's ``rms_norm_eps``; tencent/Hy4's use ``rms_norm_eps``
+(1e-5): ``configs(checkpoint())``. RoPE rotates adjacent pairs by default (``rope_pairing``: interleaved,
+the checkpoints' pairing; half_split only to read the goldens recorded before 2026-11-20), theta 1e7,
+no YaRN.
 
 Checkpoint names under ``model.layers.{L}.self_attn.`` (the HF module calls the last two
 ``gate_proj`` and ``sinks``):
@@ -29,17 +32,12 @@ Checkpoint names under ``model.layers.{L}.self_attn.`` (the HF module calls the 
 
 from __future__ import annotations
 
-from dataclasses import dataclass, field
+from collections import namedtuple
+from dataclasses import dataclass
 
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
-
-
-def _run_low_rank_norm_eps() -> float:
-    from models.demos.deepseek_v3_d_p.reference.hy4_identity import low_rank_norm_eps
-
-    return low_rank_norm_eps()
 
 
 @dataclass
@@ -53,10 +51,7 @@ class AttentionConfig:
     qk_nope_head_dim: int = 192
     qk_rope_head_dim: int = 64
     v_head_dim: int = 256
-    # q_a_layernorm / kv_a_layernorm: the run's checkpoint's (HY4_HF_MODEL / PREFILL_HF_MODEL): Hy4-preview's HYV4RMSNorm
-    # default 1e-6 (also when no checkpoint is named), tencent/Hy4's rms_norm_eps 1e-5 (deepseek_v3_d_p/reference/
-    # hy4_identity.py low_rank_norm_eps)
-    norm_eps: float = field(default_factory=lambda: _run_low_rank_norm_eps())
+    norm_eps: float = 1e-6  # q_a_layernorm / kv_a_layernorm (HYV4RMSNorm default)
     rope_theta: float = 1e7
 
     @property
@@ -76,6 +71,33 @@ class AttentionConfig:
     @property
     def scaling(self) -> float:
         return self.qk_head_dim**-0.5
+
+
+# The attention, indexer and decoder configs of one checkpoint (``configs``).
+Configs = namedtuple("Configs", "attention indexer decoder")
+
+
+def configs(ck=None) -> Configs:
+    """The reference configs of a checkpoint (checkpoint.CheckpointInfo). ``ck`` None: the dataclass defaults (the
+    preview's values, latent eps 1e-6). Else the defaults with the checkpoint's eps: the latent norms
+    (``ck.latent_eps``), the indexer's k_norm (``ck.index_key_eps``), the layer norms and the iHC RMS
+    (``ck.norm_eps``), the iHC pre / post (``ck.hc_eps``). Every other field stays the default: ``checkpoint()``
+    refuses a checkpoint whose config differs from them. ``decoder.attention`` is ``attention``."""
+    # imported here: indexer.py and decoder.py import this module
+    from models.experimental.hy4_preview.reference.decoder import DecoderConfig
+    from models.experimental.hy4_preview.reference.ihc import IHCConfig
+    from models.experimental.hy4_preview.reference.indexer import IndexerConfig
+
+    if ck is None:
+        attention = AttentionConfig()
+        return Configs(attention, IndexerConfig(), DecoderConfig(attention=attention))
+    attention = AttentionConfig(norm_eps=ck.latent_eps)
+    decoder = DecoderConfig(
+        attention=attention,
+        ihc=IHCConfig(eps=ck.hc_eps, norm_eps=ck.norm_eps),
+        norm_eps=ck.norm_eps,
+    )
+    return Configs(attention, IndexerConfig(norm_eps=ck.index_key_eps), decoder)
 
 
 # Which dims of the roped part form a rotated pair. ONE switch for the reference, the frames (tt/frames.py) and so

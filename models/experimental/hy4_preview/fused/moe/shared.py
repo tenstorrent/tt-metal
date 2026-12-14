@@ -19,6 +19,9 @@ down stream and the down tensor here is the stack's alone. The defines are the p
 EVERY MoE layer's stream of that kind has to be in the shared order: ``own_stream(mesh_device, layer, kind)`` loads
 a layer that is not shared from the same files (the decode side's own copy).
 
+Every load checks the files' stamp and model record (prepare.py load_shared): by default the record must name the
+run's checkpoint ($HY4_HF_MODEL); ``model=`` takes another record (prepare.py's docstring).
+
 Diagnostic, off by default: HY4_SHARED_BFP8_LAYERS (layers and ranges, e.g. "16-51" or "16-33,40") loads those
 layers of the list from the BFP8 container (prepare.py --dtype bfloat8_b) under HY4_SHARED_BFP8_STREAMS instead of
 the BFP4 files: the prefill stack's sliced routed experts of those layers then run on BFP8 weights (the stock routed
@@ -62,25 +65,27 @@ def bfp8_layers(layers) -> tuple:
     return tuple(sorted(named)), root
 
 
-def own_stream(mesh_device, layer, kind="gate_up", root=None, split=SPLIT):
+def own_stream(mesh_device, layer, kind="gate_up", root=None, split=SPLIT, model="backbone"):
     """A layer's stream of ``kind`` in the shared order as a mesh tensor of the caller's own (a layer the prefill
     stack does not share, in a program built with the kind's define)."""
-    return prepare.load_shared(mesh_device, root or ROOT, layer, split, kinds=(kind,))[kind]
+    return prepare.load_shared(mesh_device, root or ROOT, layer, split, kinds=(kind,), model=model)[kind]
 
 
 class SharedLayers:
     """The shared tensors of ``layers`` (checkpoint layer numbers = the stack's global layer indices), loaded once."""
 
-    def __init__(self, mesh_device, layers, root=None, split=SPLIT, kinds=KINDS):
+    def __init__(self, mesh_device, layers, root=None, split=SPLIT, kinds=KINDS, model="backbone"):
         self.mesh_device, self.split, self.root = mesh_device, split, root or ROOT
         self.layers = sorted({int(layer) for layer in layers})
         self.routed = prepare.container_stamp(split)["routed_entries"]
         self.bfp8, self.root_bfp8 = bfp8_layers(self.layers)
         self.tensors = {
             layer: (
-                prepare.load_shared(mesh_device, self.root_bfp8, layer, split, kinds=tuple(kinds), dtype="bfloat8_b")
+                prepare.load_shared(
+                    mesh_device, self.root_bfp8, layer, split, kinds=tuple(kinds), model=model, dtype="bfloat8_b"
+                )
                 if layer in self.bfp8
-                else prepare.load_shared(mesh_device, self.root, layer, split, kinds=tuple(kinds))
+                else prepare.load_shared(mesh_device, self.root, layer, split, kinds=tuple(kinds), model=model)
             )
             for layer in self.layers
         }

@@ -67,6 +67,10 @@ def launch(tmp_path):
     with socket.socket() as s:
         s.bind(("127.0.0.1", 0))
         port = s.getsockname()[1]
+    # (the checkpoint's config.json as far as the script reads it: the name and the architecture, the preview's)
+    (tmp_path / "config.json").write_text(
+        json.dumps({"architectures": ["HYV4ForCausalLM"], "num_nextn_predict_layers": 1})
+    )
     started = []
 
     def start(build_s: float, **more):
@@ -196,9 +200,77 @@ def test_the_default_class_is_the_engine_the_plugins_loop_drives(launch):
     assert proc.wait(timeout=30) == 0
     text = log.read_text()
     assert "class=models.experimental.hy4_preview.fused.serve.generator_vllm_board:HYV4BoardEngine" in text
+    assert (
+        "override=TTHYV4ForCausalLM=models.experimental.hy4_preview.fused.serve.generator_vllm_board:HYV4BoardEngine"
+        in text
+    )
     (command,) = [line for line in text.splitlines() if line.startswith("vllm serve ")]
+    assert f"vllm serve {log.parent} --served-model-name tencent/Hy4-preview --port " in command
     assert "--no-async-scheduling" in command and "--max-num-seqs 64" in command
     assert "--enable-prefix-caching" not in command and "--block-size" not in command
+
+
+def test_the_served_name_and_the_override_are_the_checkpoints(launch, tmp_path):
+    """The served name and the class override's key come from the checkpoint's config.json (checkpoint.py
+    model_name, the TT-prefixed architecture): tencent/Hy4 for its config; one that names no checkpoint of this engine
+    ends the start (status 2) before any server."""
+    hy4 = {"architectures": ["HYV4VLForConditionalGeneration"], "text_config": {"num_nextn_predict_layers": 0, "dfly_num_hidden_layers": 5}}  # fmt: skip
+    (tmp_path / "config.json").write_text(json.dumps(hy4))
+    proc, fake, log = launch(build_s=0.2)
+    assert wait_for(lambda: lines(fake) == ["ready"], 30)
+    proc.send_signal(signal.SIGTERM)
+    assert proc.wait(timeout=30) == 0
+    text = log.read_text()
+    (command,) = [line for line in text.splitlines() if line.startswith("vllm serve ")]
+    assert "--served-model-name tencent/Hy4 --port" in command
+    assert "override=TTHYV4VLForConditionalGeneration=models.experimental.hy4_preview" in text
+    (tmp_path / "config.json").write_text(json.dumps({"architectures": ["LlamaForCausalLM"]}))
+    proc, fake, log = launch(build_s=0.2)
+    assert proc.wait(timeout=60) == 2
+    assert "does not name a checkpoint this engine and this vLLM serve" in proc.stdout.read()
+
+
+# a stand-in for vLLM's Python side (where it is installed the launcher asks its registries): the plugin registers the
+# preview's TT architecture, vLLM has a config class for hy_v4 only; its import writes to stderr, which must not reach
+# the served name
+FAKE_VLLM_PACKAGE = {
+    "vllm/__init__.py": "import sys\nprint('a warning of the import', file=sys.stderr)\n",
+    "vllm/plugins.py": "def load_general_plugins():\n    pass\n",
+    "vllm/transformers_utils/__init__.py": "",
+    "vllm/transformers_utils/config.py": "_CONFIG_REGISTRY = {'hy_v4': 'HYV4Config'}\n",
+    "vllm/model_executor/__init__.py": "",
+    "vllm/model_executor/models.py": (
+        "class ModelRegistry:\n    @staticmethod\n    def get_supported_archs():\n"
+        "        return ['HYV4ForCausalLM', 'TTHYV4ForCausalLM']\n"
+    ),
+    "vllm_tt_plugin/__init__.py": "",
+}
+
+
+def test_a_checkpoint_this_vllm_does_not_register_is_refused(launch, tmp_path):
+    """Where vLLM is installed: tencent/Hy4 (an architecture the plugin does not register, model_type hy_v4_vl) ends
+    the start with status 2 before any server, naming agentx/serve_hy4.sh; the preview is served under its name, and
+    what the lookup writes to stderr is not part of it."""
+    plugin = tmp_path / "plugin"
+    for name, text in FAKE_VLLM_PACKAGE.items():
+        (plugin / "src" / name).parent.mkdir(parents=True, exist_ok=True)
+        (plugin / "src" / name).write_text(text)
+    hy4 = {"architectures": ["HYV4VLForConditionalGeneration"], "model_type": "hy_v4_vl", "text_config": {"num_nextn_predict_layers": 0, "dfly_num_hidden_layers": 5}}  # fmt: skip
+    (tmp_path / "config.json").write_text(json.dumps(hy4))
+    proc, fake, log = launch(build_s=0.2, HY4_PLUGIN=str(plugin))
+    assert proc.wait(timeout=60) == 2
+    out = proc.stdout.read()
+    assert "serve it with agentx/serve_hy4.sh" in out and "TTHYV4VLForConditionalGeneration" in out, out
+    assert not lines(fake) and "vllm serve " not in log.read_text()
+    preview = {"architectures": ["HYV4ForCausalLM"], "model_type": "hy_v4", "num_nextn_predict_layers": 1}
+    (tmp_path / "config.json").write_text(json.dumps(preview))
+    proc, fake, log = launch(build_s=0.2, HY4_PLUGIN=str(plugin))
+    assert wait_for(lambda: lines(fake) == ["ready"], 30)
+    proc.send_signal(signal.SIGTERM)
+    assert proc.wait(timeout=30) == 0
+    text = log.read_text()
+    (command,) = [line for line in text.splitlines() if line.startswith("vllm serve ")]
+    assert "--served-model-name tencent/Hy4-preview --port" in command and "a warning of the import" in text
 
 
 # a stand-in for fused/moe/prepare.py in a tree of the test's own: a layer's build runs until it is stopped, with a

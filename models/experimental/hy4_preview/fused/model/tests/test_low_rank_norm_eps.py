@@ -18,7 +18,7 @@ import torch
 from loguru import logger
 
 import ttnn
-from models.demos.deepseek_v3_d_p.reference.hy4_config import hy4_hf_config_from_json
+from models.demos.deepseek_v3_d_p.reference.hy4_config import hy4_hf_config
 from models.demos.deepseek_v3_d_p.tests.test_hy4_vl_config import _hy4, _preview_text
 from models.demos.deepseek_v3_d_p.tt.mla.mla import ttMLA
 from models.experimental.hy4_preview.fused.model.prefill_decode_model import TRACE_REGION
@@ -39,10 +39,9 @@ SCALES = (1e-3, 1e-1, 0.3, 1.0, 10.0)  # row RMS
 def test_low_rank_norm_eps_on_device(mesh_device, width, monkeypatch):
     if is_mock():
         pytest.skip("board only")
-    monkeypatch.delenv("HY4_LOW_RANK_NORM_EPS", raising=False)
     eps = {
-        "hy4_preview": ttMLA.low_rank_norm_eps(hy4_hf_config_from_json(_preview_text())),
-        "hy4": ttMLA.low_rank_norm_eps(hy4_hf_config_from_json(_hy4())),
+        "hy4_preview": ttMLA.low_rank_norm_eps(hy4_hf_config(config_dict=_preview_text())),
+        "hy4": ttMLA.low_rank_norm_eps(hy4_hf_config(config_dict=_hy4())),
     }
     assert eps == {"hy4_preview": 1e-6, "hy4": 1e-5}
     kernels = {

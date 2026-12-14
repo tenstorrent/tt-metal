@@ -17,12 +17,20 @@ as DecodeModel does. A variant is "<rows>.<experts>" in tests/test_control_rows.
 
 The contexts are below the top-k (every position up to the row's own is attended: no indexer in the control). Logs,
 per variant, the golden steps' logits and tokens against the golden's, and saves the logits of the golden's steps
-to generated/hy4_preview/logs/mf_own_rows_L<layers>_P<prompt>.pt ({variant: [steps, vocab]}), which
-tests/test_decode_model.py reads (HY4_DM_CONTROL) to say whether a token the device loses is lost by the formats.
+to HY4_OWN_OUT, default generated/hy4_preview/logs/mf_own_rows_L<layers>_P<prompt>.pt for the preview and
+<HY4_GOLDEN_DIR>/control/mf_own_rows_L<layers>_P<prompt>.pt for tencent/Hy4 ({"logits": {variant: [steps, vocab]},
+...}), which tests/test_decode_model.py reads (HY4_DM_CONTROL) to say whether a token the device loses is lost by the
+formats.
+
+The model: the reference is configured for the checkpoint in $HY4_HF_MODEL (reference.attention.configs; latent eps
+1e-5 on tencent/Hy4, 1e-6 on the preview) and the golden must be that checkpoint's at that eps (hf_harness
+load_golden). The control file names them: "model" (checkpoint stamp; None without a checkpoint), "latent_eps" and
+"golden" (the golden's file name), so that a reader can refuse a control of another model, eps or golden.
 """
 
 import os
 import time
+from pathlib import Path
 from concurrent.futures import ThreadPoolExecutor
 
 import pytest
@@ -46,23 +54,41 @@ from models.experimental.hy4_preview.fused.model.tests.test_control_rows import 
     store,
 )
 from models.experimental.hy4_preview.fused.moe import layout as ML
+from models.experimental.hy4_preview.checkpoint import checkpoint_or_none
 from models.experimental.hy4_preview.fused.sparse_mla.tests.test_attend import _checkpoint_reference
 from models.experimental.hy4_preview.reference import hf_harness
-from models.experimental.hy4_preview.reference.attention import rms_norm, rope_pairing
-from models.experimental.hy4_preview.reference.ihc import IHCConfig
+from models.experimental.hy4_preview.reference.attention import configs, rms_norm, rope_pairing
 from models.experimental.hy4_preview.tests.common import hy4_tensors, pcc
 
 VARIANTS = os.environ.get("HY4_OWN_VARIANTS", "").split(",")
-OUT = os.environ.get("HY4_OWN_OUT") or f"generated/hy4_preview/logs/mf_own_rows_L{LAYERS}_P{PROMPT}.pt"
 TOPK = 2048
+
+
+def out_path(ck) -> Path:
+    """Where the control is saved: HY4_OWN_OUT; else for tencent/Hy4 under the golden directory's control/ (the
+    preview's default path is family-blind: an Hy4 control there would be read as the preview's); else the preview's
+    path as before."""
+    name = f"mf_own_rows_L{LAYERS}_P{PROMPT}.pt"
+    if os.environ.get("HY4_OWN_OUT"):
+        return Path(os.environ["HY4_OWN_OUT"])
+    if ck is not None and ck.family == "hy4":
+        return Path(hf_harness.GOLDEN_ROOT) / "control" / name
+    return Path("generated/hy4_preview/logs") / name
 
 
 def test_own_rows():
     if not os.environ.get("HY4_OWN_VARIANTS"):
         pytest.skip("a host measurement, not a regression test: give HY4_OWN_VARIANTS (see the module's text)")
     torch.set_num_threads(int(os.environ.get("HY4_CTL_THREADS", "8")))
-    g = hf_harness.find_decode_golden(LAYERS, PROMPT)
+    ck = checkpoint_or_none()
+    cfgs = configs(ck)  # the checkpoint's eps: the latent norms, the iHC
+    out = out_path(ck)
+    g = hf_harness.find_decode_golden(LAYERS, PROMPT)  # refused unless it is ck's golden at ck's latent eps
     assert g is not None and g["meta"]["rope_pairing"] == rope_pairing()
+    logger.info(
+        f"HY4_MF own rows: model {ck.stamp() if ck else None}, latent eps {cfgs.attention.norm_eps:g}, golden "
+        f"{g['meta']['file']}, control to {out}"
+    )
     N, steps = g["meta"]["prompt_len"], g["meta"]["steps"]
     S = N - 1 + steps
     assert S <= TOPK, "the control attends every position: contexts below the top-k"
@@ -73,13 +99,13 @@ def test_own_rows():
     )  # the 4 streams start as the embedding row
     gold0 = g["layers"][0]["streams_in"].float()
     assert torch.equal(emb[N - 1 :], gold0), "the embedding rows are not the golden's streams_in of layer 0"
-    cfg = IHCConfig()
+    cfg = cfgs.decoder.ihc
     streams = {name: emb.clone() for name in VARIANTS}
     J = list(range(steps))
     gold = lambda layer, stage: g["layers"][layer][stage][J].float()
     t0 = time.perf_counter()
     for layer in range(LAYERS):
-        ref = _checkpoint_reference(layer)
+        ref = _checkpoint_reference(layer, cfgs.attention)
         (gamma_attn,) = hy4_tensors([f"model.layers.{layer}.input_layernorm.weight"])
         s_attn, s_mlp = site(layer, "hc_attn_layer"), site(layer, "hc_mlp_layer")
         w = DenseWeights(0) if layer == 0 else Experts(layer)
@@ -142,7 +168,16 @@ def test_own_rows():
     gl = g["logits"][J].float()
     want = g["cached_logits_argmax"][J]
     margin = [round(float(v[0] - v[1]), 3) for v in gl.topk(2, dim=-1).values]
-    keep = {"variants": VARIANTS, "want": want.tolist(), "margin": margin, "logits": {}, "tokens": {}}
+    keep = {
+        "variants": VARIANTS,
+        "want": want.tolist(),
+        "margin": margin,
+        "logits": {},
+        "tokens": {},
+        "model": ck.stamp() if ck else None,
+        "latent_eps": float(cfgs.attention.norm_eps),
+        "golden": Path(g["meta"]["file"]).name,
+    }
     for name in VARIANTS:
         _, logits = host_logits(head, lm, streams[name][N - 1 :])
         got = logits.argmax(-1)
@@ -154,7 +189,8 @@ def test_own_rows():
             f"golden's token below the top here) "
             f"{[(r, int(want[r]), int(got[r]), margin[r], round(float(logits[r].max() - logits[r, want[r]]), 3)) for r in range(steps) if got[r] != want[r]]}"
         )
-    torch.save(keep, OUT)
+    out.parent.mkdir(parents=True, exist_ok=True)
+    torch.save(keep, out)
     logger.info(
-        f"HY4_MF own rows P{PROMPT} L{LAYERS}: the logits of the golden's {steps} steps per variant saved to {OUT} ({time.perf_counter() - t0:.0f} s)"
+        f"HY4_MF own rows P{PROMPT} L{LAYERS}: the logits of the golden's {steps} steps per variant saved to {out} ({time.perf_counter() - t0:.0f} s)"
     )

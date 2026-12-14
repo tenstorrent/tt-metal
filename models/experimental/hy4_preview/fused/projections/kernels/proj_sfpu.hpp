@@ -35,10 +35,10 @@
 #include "proj_common.hpp"
 #include "sfpi.h"
 
-// The q_a layernorm's eps (FIN_NORM*): Hy4-preview's 1e-6 unless the program defines another (tencent/Hy4: 1e-5;
-// projections/layout.py norm_eps_defines).
-#ifndef HY4_LOW_RANK_NORM_EPS
-#define HY4_LOW_RANK_NORM_EPS 1e-6f
+// FIN_NORM's eps: the latent q norm's (q_a_layernorm). The preview's 1e-6 unless the program is built with
+// HY4P_NORM_EPS (fused/layer_attn AttnLayer(latent_eps=): Hy4's rms_norm_eps 1e-5, spec 2.2).
+#ifndef HY4P_NORM_EPS
+#define HY4P_NORM_EPS 1e-6f
 #endif
 
 namespace hy4proj {
@@ -108,7 +108,7 @@ inline void finish() {
 #endif
             sfpi::vFloat a = sfpi::dst_reg[U_LANES + 2 * g];
             a = hsum8(a);
-            a = a * (1.0f / NORM_N) + HY4_LOW_RANK_NORM_EPS;
+            a = a * (1.0f / NORM_N) + HY4P_NORM_EPS;
             sfpi::vFloat rs = ckernel::sfpu::_calculate_sqrt_body_<false, true, false>(a);
             sfpi::vFloat s = sfpi::dst_reg[U_CONST + 2 * g];
             sfpi::dst_reg[U_NORM + 2 * g] = rs * s;

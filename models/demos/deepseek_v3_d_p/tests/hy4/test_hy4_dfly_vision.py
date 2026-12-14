@@ -169,6 +169,8 @@ def test_dfly_acceptance_mean_counts_complete_steps_only():
 
 
 def test_dfly_golden_refuses_a_decode_golden_of_another_checkpoint(expect_error):
+    """The decode golden's model record (hf_harness.model_meta, checkpoint.CheckpointInfo.stamp()) against the
+    drafter's checkpoint (reference/hy4 Hy4Checkpoint.stamp())."""
     from models.demos.deepseek_v3_d_p.reference.hy4.dfly import check_same_checkpoint
 
     hy4 = {
@@ -178,15 +180,17 @@ def test_dfly_golden_refuses_a_decode_golden_of_another_checkpoint(expect_error)
         "index_total_size": 10,
         "revision": "a",
     }
-    check_same_checkpoint({"stamp": {"checkpoint": dict(hy4, path="/elsewhere")}}, hy4)
-    check_same_checkpoint({"stamp": {"checkpoint": dict(hy4, revision=None)}}, hy4)  # a revision not recorded
-    preview = dict(hy4, model_family="hy4_preview", model_type="hy_v4", index_total_size=9)
+    record = {"family": "hy4", "name": "tencent/Hy4", "revision": "a", "fingerprint": "f"}
+    check_same_checkpoint({"model": record}, hy4)
+    check_same_checkpoint({"model": dict(record, revision=None)}, hy4)  # a revision not recorded
+    check_same_checkpoint({"model": record}, dict(hy4, revision=None))
+    preview = {"family": "preview", "name": "tencent/Hy4-preview", "revision": "a", "fingerprint": "g"}
     with expect_error(ValueError, "another checkpoint"):
-        check_same_checkpoint({"stamp": {"checkpoint": preview}}, hy4)
+        check_same_checkpoint({"model": preview}, hy4)
     with expect_error(ValueError, "another checkpoint"):
-        check_same_checkpoint({"stamp": {"checkpoint": dict(hy4, revision="b")}}, hy4)
-    with expect_error(ValueError, "no checkpoint stamp"):
-        check_same_checkpoint({}, hy4)
+        check_same_checkpoint({"model": dict(record, revision="b")}, hy4)
+    with expect_error(ValueError, "no model record"):
+        check_same_checkpoint({"stamp": {"checkpoint": {"model_family": "hy4"}}}, hy4)  # (the stamp before the record)
 
 
 def test_dfly_history_must_precede_anchor(expect_error):

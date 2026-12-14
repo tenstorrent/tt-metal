@@ -62,10 +62,28 @@ export TT_METAL_OPERATION_TIMEOUT_SECONDS=${TT_METAL_OPERATION_TIMEOUT_SECONDS:-
 export HY4_ROPE_PAIRING=${HY4_ROPE_PAIRING:-interleaved}
 export TOKENIZERS_PARALLELISM=false
 MOCK=${HY4_SERVE_MOCK:-0}
+# The name the server answers with: the checkpoint's (checkpoint.py model_name of $HY4_HF_MODEL/config.json, what
+# CheckpointInfo.name is; tencent/Hy4-preview for the preview), read after the expert files' step and before the
+# Galaxy lock. $HY4_HF_MODEL must hold a config.json that model_name names, on the mock path too (HY4_SERVE_MOCK):
+# anything else ends the start (exit 2). Only the last line of the lookup's stdout is read; its stderr goes to the log.
+# A --served-name in the caller's arguments comes behind it and wins.
+served_name() {
+    local rc
+    SERVED=$(python -c 'import sys
+from models.experimental.hy4_preview import checkpoint as C
+print(C.model_name(C.read_config(sys.argv[1])))' "$HY4_HF_MODEL" 2>> "$log"); rc=$?
+    SERVED=${SERVED##*$'\n'}
+    if [ $rc != 0 ] || [ -z "$SERVED" ]; then
+        echo "[serve] $HY4_HF_MODEL/config.json does not name a checkpoint this engine runs; not starting (exit 2):"
+        tail -1 "$log" 2>/dev/null  # (the error: the last line of the lookup's stderr)
+        exit 2
+    fi
+}
 if [ "$MOCK" = 1 ]; then
     # the simulated 32-chip mesh: no board, so no lock and no quiet check (serve_vllm.sh's HY4_VLLM_MOCK)
     export TT_METAL_MOCK_CLUSTER_DESC_PATH=$BUILD/tt_metal/third_party/umd/tests/cluster_descriptor_examples/blackhole_galaxy.yaml
     [ -f "$TT_METAL_MOCK_CLUSTER_DESC_PATH" ] || { echo "[serve] no $TT_METAL_MOCK_CLUSTER_DESC_PATH"; exit 2; }
+    served_name
     LOCK="none (mock)"
 else
 unset TT_METAL_MOCK_CLUSTER_DESC_PATH
@@ -100,6 +118,7 @@ if [ $prep_rc != 0 ]; then
     grep "HY4_PREPARE error" -A8 "$log" 2>/dev/null | tail -9 | grep . || tail -5 "$log" 2>/dev/null
     exit 2
 fi
+served_name
 
 exec 9>"$LOCK"
 if ! flock -n 9; then
@@ -140,11 +159,11 @@ if [ $rc -ne 0 ]; then
     exit 75
 fi
 echo "$quiet"
-echo "[serve] pid=$$ engine=board port=$PORT mock=$MOCK tree=$tree lock=$LOCK log=$log (SIGTERM ends it cleanly)"
+echo "[serve] pid=$$ engine=board port=$PORT mock=$MOCK model=$SERVED tree=$tree lock=$LOCK log=$log (SIGTERM ends it cleanly)"
 {
     echo "==== $(date -u +%FT%TZ) serve_engine_board.sh pid=$$ port=$PORT tree=$tree ($(git -C "$tree" rev-parse --short HEAD 2>/dev/null)) $*"
     echo "$quiet"
     # (the model-build switches and the weights' places of this life, as serve_vllm.sh writes them)
     echo "switches: $(env | grep -E '^HY4_' | grep -vE '^HY4_(KTREE|KBUILD|HF_MODEL|LOGS|LOCK|LOCK_WAIT|PLUGIN|QUIET_CMD)=' | sort | tr '\n' ' ')PREFILL_TTNN_CACHE=$PREFILL_TTNN_CACHE HY4_HF_MODEL=$HY4_HF_MODEL plugin=${HY4_PLUGIN:-found by serve/_plugin.py}"
 } >> "$log"
-exec python -m models.experimental.hy4_preview.fused.serve.server --port "$PORT" --engine board "$@" >> "$log" 2>&1
+exec python -m models.experimental.hy4_preview.fused.serve.server --port "$PORT" --engine board --served-name "$SERVED" "$@" >> "$log" 2>&1

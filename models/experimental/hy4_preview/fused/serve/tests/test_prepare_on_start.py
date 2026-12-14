@@ -5,8 +5,9 @@
 A stand-in builder writes small files of the real names with the real container stamps.
 
 test_plan                   the items of the serving form's arguments (layer 0, the draft layer, MoE layers 1 .. 77),
-                            fewer for fewer layers, none without shared layers but layer 0, none on the simulated mesh
-                            or with no variable set (a line says so)
+                            fewer for fewer layers; without shared layers layer 0 and the MoE layers in the paired
+                            order of mlp_split under HY4_MOE_STREAMS; none on the simulated mesh or with no variable
+                            set (a line says so)
 test_state                  missing (no directory, an empty one as the launcher creates it), incomplete (tensors
                             without a manifest, a file missing, sizes that do not add up), stale (another container's
                             stamp, the manifest of another layer), complete
@@ -142,7 +143,14 @@ def test_plan(env, capsys):
     assert [i.layer for i in items if i.kind == "shared"] == list(range(1, 78))
     assert {i.root for i in items if i.kind == "shared"} == {env["HY4_SHARED_STREAMS"]}
     assert len(P.plan(SMALL, env)) == 5
-    assert [i.kind for i in P.plan({"layers": 78}, env)] == ["dense"]  # (no shared layers: format 1, not built here)
+    paired = P.plan({"layers": 78}, env)  # (no shared layers: DecodeModel's expert_order "present", format 1)
+    assert [i.kind for i in paired] == ["dense"] + ["moe"] * 77 and [i.layer for i in paired[1:]] == list(range(1, 78))
+    assert {(i.root, i.split, i.marker) for i in paired[1:]} == {(env["HY4_MOE_STREAMS"], "tp8g4", "manifest.json")}
+    assert paired[1].files()[:2] == ["chip00.gate_up.tensorbin", "chip00.down.tensorbin"]
+    assert paired[1].stamp() == __import__(
+        "models.experimental.hy4_preview.fused.moe.prepare", fromlist=["container_stamp"]
+    ).container_stamp("tp8g4")
+    assert {i.split for i in P.plan({"layers": 6, "mlp_split": "tp32"}, env)[1:]} == {"tp32"}
     assert [i.kind for i in P.plan({**SPEC_ARGS, "draft_steps": None}, env)].count("mtp") == 0
     assert P.plan(SPEC_ARGS, {}) == []  # (no variable set: nothing looked at)
     assert P.ensure(SPEC_ARGS, env={"HY4_HF_MODEL": env["HY4_HF_MODEL"]}, build=Builder()) == []
@@ -713,7 +721,127 @@ def test_on_import(env, monkeypatch, capsys):
         P.on_import()  # (any failure, not only PrepareError: vLLM's registry would swallow it as well)
     err = capsys.readouterr().err.splitlines()
     assert len(err) == 1 and err[0].startswith("HY4_PREPARE error: JSONDecodeError: "), err
-    monkeypatch.delenv("HY4_VLLM_MODEL_ARGS")
+    monkeypatch.setenv("HY4_VLLM_MODEL_ARGS", json.dumps({"layers": 2}))  # (layer 0 and MoE layer 1, paired)
     monkeypatch.delenv(P.SWITCH)
     P.on_import()
-    assert builder.built == [dense] and P.state(dense) == "complete"
+    one = P.plan({"layers": 2}, os.environ)[1]
+    assert builder.built == [dense, one] and P.state(dense) == P.state(one) == "complete"
+
+
+HY4_ID = {"family": "hy4", "name": "tencent/Hy4", "revision": "r-hy4", "fingerprint": "f-hy4"}
+PREVIEW_ID = {"family": "preview", "name": "tencent/Hy4-preview", "revision": "r-pv", "fingerprint": "f-pv"}
+
+
+def stand_in_checkpoint(monkeypatch, ident, mtp_layers):
+    """checkpoint_info as for a checkpoint with a config.json: its identity and MTP layer count."""
+    ck = types.SimpleNamespace(name=ident["name"], mtp_layers=mtp_layers, stamp=lambda: dict(ident))
+    monkeypatch.setattr(P, "checkpoint_info", lambda env=None: ck)
+
+
+def record(item, ident):
+    """The model record the tools write beside the stamp (fused/moe/prepare.py model_record)."""
+    path = item.directory() / item.marker
+    path.write_text(json.dumps({**json.loads(path.read_text()), "model": {**ident, "written": "conversion"}}))
+
+
+def test_no_draft_layer_without_an_mtp_layer(env, monkeypatch, capsys):
+    """A checkpoint without an MTP layer (tencent/Hy4: CheckpointInfo.mtp_layers 0) has no draft layer's files:
+    HY4_MTP_SHARED_STREAMS is not looked at even with draft_steps (the model's build refuses those); a checkpoint
+    with one plans it as before; a directory without config.json (no checkpoint) as before."""
+    assert P.checkpoint_info(env) is None and [i.kind for i in P.plan(SMALL, env)].count("mtp") == 1
+    stand_in_checkpoint(monkeypatch, HY4_ID, 0)
+    items = P.plan(SMALL, env)
+    assert [i.kind for i in items] == ["dense", "shared", "shared", "shared"]
+    assert "HY4_MTP_SHARED_STREAMS not looked at: tencent/Hy4 has no MTP layer" in capsys.readouterr().out
+    stand_in_checkpoint(monkeypatch, PREVIEW_ID, 1)
+    assert [i.kind for i in P.plan(SMALL, env)] == ["dense", "mtp", "shared", "shared", "shared"]
+
+
+def test_the_model_record(env, monkeypatch, expect_error):
+    """With a checkpoint the files' model record must name it (the loaders' model="backbone"): its own record is
+    complete; another checkpoint's is "foreign" and never built over, not even with HY4_PREPARE_EXPERTS=rebuild or
+    by BoardEngine.open's check; no record is stale. Equal stamps and sizes do not make another checkpoint's
+    files complete."""
+    stand_in_checkpoint(monkeypatch, HY4_ID, 0)
+    items = P.plan(SMALL, env)
+    for item in items:
+        write_layer(item)
+        record(item, HY4_ID)
+    assert all(P.state(item, HY4_ID) == "complete" for item in items)
+    builder = Builder()
+    assert P.ensure(SMALL, env=env, build=builder) == [] and builder.built == []
+    assert P.ensure(SMALL, env=env, build=builder, check_only=True) == []
+    dense, one, two, three = items
+    record(two, {**HY4_ID, "revision": None})  # (a record without a revision: name and fingerprint decide)
+    assert P.state(two, HY4_ID) == "complete"
+    record(two, PREVIEW_ID)  # (the preview's files, same stamp and sizes)
+    assert P.state(two) == "complete" and P.state(two, HY4_ID).startswith("foreign: {'name': ('tencent/Hy4-preview'")
+    before = snapshot(two.directory())
+    for switch, check_only in (("1", False), ("rebuild", False), ("0", False), ("1", True)):
+        with expect_error(P.PrepareError, "are never built over, not even with HY4_PREPARE_EXPERTS=rebuild") as error:
+            P.ensure(SMALL, env={**env, P.SWITCH: switch}, build=builder, check_only=check_only)
+        assert f"HY4_SHARED_STREAMS={two.root}: layer 2: foreign:" in str(error.value)
+    assert builder.built == [] and snapshot(two.directory()) == before
+    record(two, HY4_ID)
+    info = json.loads((three.directory() / three.marker).read_text())
+    del info["model"]
+    (three.directory() / three.marker).write_text(json.dumps(info))
+    assert P.state(three, HY4_ID) == "stale: no model record" and P.state(three) == "complete"
+    with expect_error(P.PrepareError, "not built again in place unless HY4_PREPARE_EXPERTS=rebuild"):
+        P.ensure(SMALL, env=env, build=builder)
+    assert builder.built == []
+
+
+def test_the_record_comes_first(env, monkeypatch, expect_error):
+    """Another checkpoint's layer that ALSO has another container stamp or layer number is foreign, not stale: not
+    built over with HY4_PREPARE_EXPERTS=rebuild either. install() never replaces an installed layer of another
+    checkpoint. A record that differs in the revision alone has its own message (HY4_HF_REVISION). A layer without
+    a record names the adoption command beside the rebuild."""
+    stand_in_checkpoint(monkeypatch, HY4_ID, 0)
+    dense, one, two, three = P.plan(SMALL, env)
+    write_layer(two, stamp={**two.stamp(), "format": 1})  # (another container's stamp AND another checkpoint)
+    record(two, PREVIEW_ID)
+    assert P.state(two) == "stale: {'format': (1, 2)}" and P.state(two, HY4_ID).startswith("foreign: {'name'")
+    write_layer(three)
+    record(three, PREVIEW_ID)
+    info = json.loads((three.directory() / three.marker).read_text())
+    (three.directory() / three.marker).write_text(json.dumps({**info, "layer": 9}))  # (and another layer's number)
+    assert P.state(three, HY4_ID).startswith("foreign: {'name'")
+    before = {item.layer: snapshot(item.directory()) for item in (two, three)}
+    builder = Builder()
+    with expect_error(P.PrepareError, "never built over, not even with HY4_PREPARE_EXPERTS=rebuild") as error:
+        P.ensure(SMALL, env={**env, P.SWITCH: "rebuild"}, build=builder)
+    assert "layer 2: foreign:" in str(error.value) and "layer 3: foreign:" in str(error.value)
+    assert builder.built == [] and {item.layer: snapshot(item.directory()) for item in (two, three)} == before
+    # install(): the staged layer of this checkpoint does not replace the installed layer of another
+    staged = Path(two.root) / P.TMP / "x"
+    write_layer(two, staged, size=16)
+    marker = two.directory(staged) / two.marker
+    marker.write_text(json.dumps({**json.loads(marker.read_text()), "model": dict(HY4_ID)}))
+    with expect_error(P.PrepareError, "holds the files of another checkpoint than the staged layer's"):
+        P.install(two, staged)
+    assert snapshot(two.directory()) == before[2]
+    # the revision alone
+    for item in (two, three):
+        write_layer(item)
+        record(item, HY4_ID)
+    record(two, {**HY4_ID, "revision": "r-other"})
+    assert P.state(two, HY4_ID) == "foreign: another revision: {'revision': ('r-other', 'r-hy4')}"
+    with expect_error(P.PrepareError, "another revision of .* set HY4_HF_REVISION to their revision") as error:
+        P.ensure(SMALL, env={**env, P.SWITCH: "rebuild"}, build=builder)
+    assert "never built over" not in str(error.value) and builder.built == []
+    # no record: the adoption command
+    record(two, HY4_ID)
+    for item in (two, three):
+        info = json.loads((item.directory() / item.marker).read_text())
+        del info["model"]
+        (item.directory() / item.marker).write_text(json.dumps(info))
+    for switch in ("1", "0"):
+        with expect_error(P.PrepareError, "rebuild") as error:
+            P.ensure(SMALL, env={**env, P.SWITCH: switch}, build=builder)
+        adopt = (
+            "python -m models.experimental.hy4_preview.fused.model.convert --order shared --adopt-model --split tp8g4 "
+            f"--layers 2-3 --out {two.root}"
+        )
+        assert adopt in str(error.value), str(error.value)
+    assert builder.built == []

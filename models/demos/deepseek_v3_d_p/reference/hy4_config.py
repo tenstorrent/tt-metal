@@ -40,6 +40,7 @@ from __future__ import annotations
 
 import json
 import types
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Mapping, Optional
 
@@ -103,12 +104,14 @@ class Hy4Config(GLM53Config):
     USE_LEARNABLE_SINK = True
     # q_a_layernorm / kv_a_layernorm eps. HF hy_v4 builds them as HYV4RMSNorm(rank) without an eps, so its default
     # 1e-6 applies, not rms_norm_eps (1e-5, which the decoder norms use). GLM-5.3 keeps rms_norm_eps.
+    # The value without a config.json and for an HYV4ForCausalLM checkpoint; the eps of a checkpoint is
+    # checkpoint_values(config.json).low_rank_norm_eps (tencent/Hy4, HYV4VLForConditionalGeneration: rms_norm_eps).
     LOW_RANK_NORM_EPS = 1e-6
-    # The indexer's k_norm (LayerNorm) eps on the prefill device: 1e-6, what tt/mla/indexer.py always used (vLLM hy_v4
-    # nvidia/attention.py:132 has the same). transformers hy_v4 / hy_v4_vl and our references use rms_norm_eps (1e-5).
+    # The indexer's k_norm (LayerNorm) eps on the prefill device for an HYV4ForCausalLM checkpoint: 1e-6, what
+    # tt/mla/indexer.py always used (vLLM hy_v4 nvidia/attention.py:132 has the same). For tencent/Hy4
+    # (HYV4VLForConditionalGeneration) the prefill device takes the text config's rms_norm_eps (1e-5, transformers
+    # hy_v4_vl; checkpoint.py INDEX_KEY_EPS is the decode engine's, 1e-5 for both): index_k_norm_eps.
     INDEX_K_NORM_EPS = 1e-6
-    # Which checkpoint these constants describe (reference/hy4_identity.py): the stamp of every converted file names it.
-    MODEL_FAMILY = "hy4_preview"
 
     # --- iHC hyper-connections (#65891; tt/hy4/ihc.py, gated by ENABLE_IHC in the prefill block) ----
     ENABLE_IHC = True
@@ -117,6 +120,8 @@ class Hy4Config(GLM53Config):
     HC_MAGNITUDE = 2.0
 
     # --- MTP (#65925) --------------------------------------------------------------------------
+    # The most MTP layers the stack can build (and the count without a config.json); a checkpoint's own count is
+    # checkpoint_values(config.json).num_mtp_layers, anything in 0 .. NUM_MTP_LAYERS (tencent/Hy4: 0).
     NUM_MTP_LAYERS = 1
 
     @classmethod
@@ -184,8 +189,11 @@ _JSON_TO_CONSTANT = {
     "hc_mult": "HC_MULT",
     "hc_eps": "HC_EPS",
     "hc_magnitude": "HC_MAGNITUDE",
-    "num_nextn_predict_layers": "NUM_MTP_LAYERS",
 }
+
+# ``architectures`` names that tell the latent norms' eps (config.json carries no field for it).
+ARCH_CAUSAL_LM = "HYV4ForCausalLM"  # tencent/Hy4-preview: HYV4RMSNorm's default, LOW_RANK_NORM_EPS
+ARCH_VL = "HYV4VLForConditionalGeneration"  # tencent/Hy4: the text config's rms_norm_eps
 
 
 def load_hy4_config_json(path: str | Path) -> dict:
@@ -194,6 +202,91 @@ def load_hy4_config_json(path: str | Path) -> dict:
     if p.is_dir():
         p = p / "config.json"
     return json.loads(p.read_text())
+
+
+def text_view(cfg: Mapping[str, Any]) -> Mapping[str, Any]:
+    """The text backbone's config of a config.json: with a ``text_config`` object (``hy_v4_vl``), the top level
+    without ``text_config`` / ``vision_config``, overlaid by ``text_config``; otherwise the dict itself (the same
+    object, not a copy)."""
+    text = cfg.get("text_config")
+    if not isinstance(text, Mapping):
+        return cfg
+    top = {k: v for k, v in cfg.items() if k not in ("text_config", "vision_config")}
+    return {**top, **text}
+
+
+@dataclass(frozen=True)
+class Hy4CheckpointValues:
+    """The stack's values that differ between checkpoints of one model class; both are run-time values (a build
+    switch, an op argument), nothing that sizes a buffer."""
+
+    num_mtp_layers: int  # num_nextn_predict_layers: the MTP layers the checkpoint has
+    low_rank_norm_eps: float  # q_a_layernorm / kv_a_layernorm eps
+
+
+def _mtp_count(view: Mapping[str, Any], model_cfg: type) -> int:
+    n = view.get("num_nextn_predict_layers")
+    if isinstance(n, bool) or not isinstance(n, int) or not 0 <= n <= model_cfg.NUM_MTP_LAYERS:
+        raise ValueError(
+            f"num_nextn_predict_layers={n!r}: the stack builds an integer 0 .. "
+            f"{model_cfg.__name__}.NUM_MTP_LAYERS={model_cfg.NUM_MTP_LAYERS}"
+        )
+    return n
+
+
+def _low_rank_norm_eps(cfg: Mapping[str, Any], view: Mapping[str, Any], model_cfg: type) -> float:
+    """The latent norms' eps, from what ``architectures`` names (config.json has no field for it). A config dict
+    must name exactly one of the two classes: a stand-in dict without ``architectures`` is refused, never given a
+    silent 1e-6. The class must agree with the file's shape: ``text_config`` (``hy_v4_vl``) with ``ARCH_VL``, a flat
+    file with ``ARCH_CAUSAL_LM``. The MTP count is not tied to the class: it is a range here (``_mtp_count``); the
+    per-checkpoint pair is closed by the decode side's checkpoint record (``CheckpointInfo``) when one is in use."""
+    arch = cfg.get("architectures")
+    names = set(arch) if isinstance(arch, list) else set()
+    vl, causal = ARCH_VL in names, ARCH_CAUSAL_LM in names
+    if vl == causal:
+        raise ValueError(
+            f"architectures={arch!r}: exactly one of {ARCH_CAUSAL_LM!r} / {ARCH_VL!r} tells the latent norms' eps"
+        )
+    nested = isinstance(cfg.get("text_config"), Mapping)
+    if nested != vl:
+        raise ValueError(
+            f"architectures={arch!r} with{'' if nested else 'out'} a text_config: {ARCH_VL!r} is the nested "
+            f"(hy_v4_vl) file, {ARCH_CAUSAL_LM!r} the flat one"
+        )
+    if causal:
+        return float(model_cfg.LOW_RANK_NORM_EPS)
+    eps = view.get("rms_norm_eps")
+    if isinstance(eps, bool) or not isinstance(eps, (int, float)):
+        raise ValueError(
+            f"{ARCH_VL} with rms_norm_eps={eps!r}: its latent norms' eps is the text config's rms_norm_eps"
+        )
+    return float(eps)
+
+
+def index_k_norm_eps(config_dict: Optional[Mapping[str, Any]] = None, model_cfg: type = Hy4Config) -> float:
+    """The prefill indexer's key LayerNorm eps (``INDEX_K_NORM_EPS``): the class constant without a config.json and for
+    an ``ARCH_CAUSAL_LM`` checkpoint; the text config's ``rms_norm_eps`` for ``ARCH_VL`` (tencent/Hy4: transformers
+    hy_v4_vl). The class is told as ``checkpoint_values`` tells it (``_low_rank_norm_eps``, which raises on neither
+    or both)."""
+    if config_dict is None:
+        return float(model_cfg.INDEX_K_NORM_EPS)
+    view = text_view(config_dict)
+    _low_rank_norm_eps(config_dict, view, model_cfg)  # (the same refusals)
+    if ARCH_VL in (config_dict.get("architectures") or []):
+        return float(view["rms_norm_eps"])
+    return float(model_cfg.INDEX_K_NORM_EPS)
+
+
+def checkpoint_values(
+    config_dict: Optional[Mapping[str, Any]] = None, model_cfg: type = Hy4Config
+) -> Hy4CheckpointValues:
+    """The checkpoint's MTP count and latent norms' eps from its config.json (the raw file); without one, the two
+    class constants. Raises ValueError on a count outside 0 .. NUM_MTP_LAYERS or an ``architectures`` that names
+    neither or both of the known classes (never a silent default)."""
+    if config_dict is None:
+        return Hy4CheckpointValues(int(model_cfg.NUM_MTP_LAYERS), float(model_cfg.LOW_RANK_NORM_EPS))
+    view = text_view(config_dict)
+    return Hy4CheckpointValues(_mtp_count(view, model_cfg), _low_rank_norm_eps(config_dict, view, model_cfg))
 
 
 def rope_theta_from_config(cfg: Mapping[str, Any]) -> float:
@@ -212,19 +305,14 @@ def rope_theta_from_config(cfg: Mapping[str, Any]) -> float:
 def validate_hy4_config_dict(cfg: Mapping[str, Any], model_cfg: type = Hy4Config) -> list[str]:
     """Every disagreement between a ``hy_v4`` config.json and ``model_cfg``'s constants, as messages.
 
-    Empty when the checkpoint matches what the TT stack is built for."""
+    Read on the text view (``text_view``: a ``hy_v4_vl`` file's ``text_config`` over its top level). Empty when the
+    checkpoint matches what the TT stack is built for. The MTP count is a range (``checkpoint_values``), not an
+    equality."""
+    raw = cfg
+    cfg = text_view(cfg)
     problems: list[str] = []
     if cfg.get("model_type") != HF_MODEL_TYPE:
         problems.append(f"model_type {cfg.get('model_type')!r} != {HF_MODEL_TYPE!r}")
-    # Hy4's (hy_v4_vl) text_config is also model_type hy_v4; what tells it apart is read here and refused: this stack
-    # has no qk_norm and builds one-axis RoPE tables. Hy4's config.json goes through hy4_vl_config.py (#68937).
-    if cfg.get("architectures", ["HYV4ForCausalLM"]) != ["HYV4ForCausalLM"]:
-        problems.append(f"architectures {cfg.get('architectures')!r} != ['HYV4ForCausalLM'] (Hy4: hy4_vl_config.py)")
-    if cfg.get("qk_norm", False) is not False:
-        problems.append(f"qk_norm={cfg.get('qk_norm')!r}: not part of Hy4-preview (Hy4: hy4_vl_config.py)")
-    mrope = sorted(k for k in (cfg.get("rope_parameters") or {}) if k.startswith("mrope"))
-    if mrope:
-        problems.append(f"rope_parameters has {mrope}: not part of Hy4-preview (Hy4: hy4_vl_config.py)")
     for key, const in _JSON_TO_CONSTANT.items():
         if key not in cfg:
             problems.append(f"config.json has no {key!r} (expected {const}={getattr(model_cfg, const)!r})")
@@ -238,6 +326,26 @@ def validate_hy4_config_dict(cfg: Mapping[str, Any], model_cfg: type = Hy4Config
         )
         if not same:
             problems.append(f"{key}={got!r} but {model_cfg.__name__}.{const}={want!r}")
+    if "num_nextn_predict_layers" not in cfg:
+        problems.append(
+            f"config.json has no 'num_nextn_predict_layers' (expected 0 .. NUM_MTP_LAYERS={model_cfg.NUM_MTP_LAYERS})"
+        )
+    else:
+        try:
+            _mtp_count(cfg, model_cfg)
+        except ValueError as e:
+            problems.append(str(e))
+    try:
+        _low_rank_norm_eps(raw, cfg, model_cfg)
+    except ValueError as e:
+        problems.append(str(e))
+    if cfg.get("qk_norm", True) is False:
+        problems.append("qk_norm is false: the stack always applies the latent norms")
+    if "first_k_dense_replace" in cfg and cfg["first_k_dense_replace"] != model_cfg.NUM_DENSE_LAYERS:
+        problems.append(
+            f"first_k_dense_replace={cfg['first_k_dense_replace']!r} but "
+            f"{model_cfg.__name__}.NUM_DENSE_LAYERS={model_cfg.NUM_DENSE_LAYERS!r}"
+        )
     try:
         theta = rope_theta_from_config(cfg)
         if theta != float(model_cfg.ROPE_THETA):
@@ -259,39 +367,6 @@ def validate_hy4_config_dict(cfg: Mapping[str, Any], model_cfg: type = Hy4Config
     return problems
 
 
-def _low_rank_norm_eps(model_cfg: type) -> float:
-    """``model_cfg.LOW_RANK_NORM_EPS``, or the value ``HY4_LOW_RANK_NORM_EPS`` forces (reference/hy4_identity.py)."""
-    from models.demos.deepseek_v3_d_p.reference.hy4_identity import eps_override, low_rank_norm_eps
-
-    return low_rank_norm_eps() if eps_override() is not None else float(model_cfg.LOW_RANK_NORM_EPS)
-
-
-def hy4_hf_config_from_json(
-    config_dict: Mapping[str, Any], max_seq: int = 8192, model_cfg: Optional[type] = None
-) -> types.SimpleNamespace:
-    """``hy4_hf_config`` from a parsed config.json of EITHER checkpoint: Hy4-preview's (``hy_v4``, read against
-    ``Hy4Config``) or Hy4's (``hy_v4_vl``: the whole file checked by ``hy4_vl_config.read_hy4_vl_config``, its
-    ``text_config`` read against ``Hy4VLTextConfig``: no MTP layer, low-rank norm eps 1e-5). ``model_cfg`` (optional)
-    must be of the same checkpoint: a preview class with a Hy4 config.json, or the reverse, raises."""
-    from models.demos.deepseek_v3_d_p.reference.hy4_identity import FAMILY_HY4, CheckpointMismatch, family_of_config
-    from models.demos.deepseek_v3_d_p.reference.hy4_vl_config import Hy4VLTextConfig, backbone_dict, read_hy4_vl_config
-
-    family = family_of_config(config_dict)
-    if family == FAMILY_HY4:
-        model_cfg = model_cfg or Hy4VLTextConfig
-        if not issubclass(model_cfg, Hy4VLTextConfig):
-            raise CheckpointMismatch(
-                f"a Hy4 (hy_v4_vl) config.json with the Hy4-preview constants {model_cfg.__name__}"
-            )
-        return hy4_hf_config(
-            max_seq=max_seq, config_dict=backbone_dict(read_hy4_vl_config(config_dict).text), model_cfg=model_cfg
-        )
-    model_cfg = model_cfg or Hy4Config
-    if issubclass(model_cfg, Hy4VLTextConfig):
-        raise CheckpointMismatch(f"a Hy4-preview (hy_v4) config.json with the Hy4 constants {model_cfg.__name__}")
-    return hy4_hf_config(max_seq=max_seq, config_dict=config_dict, model_cfg=model_cfg)
-
-
 def hy4_hf_config(
     max_seq: int = 8192,
     config_dict: Optional[Mapping[str, Any]] = None,
@@ -302,7 +377,8 @@ def hy4_hf_config(
     ``hy_v4`` is not AutoConfig-loadable on our transformers pin, so this mirrors ``glm_5_3_hf_config``
     (same field set) plus the Hy4 fields. With ``config_dict`` (a parsed checkpoint config.json) the
     checkpoint is validated against ``model_cfg`` first and a mismatch raises; the per-layer maps
-    (``indexer_types``) are then taken from it. Without it, everything comes from the constants.
+    (``indexer_types``) and theta are then taken from its text view, the MTP count and the latent norms' eps from
+    ``checkpoint_values``. Without it, everything comes from the constants.
 
     ``rope_scaling.factor=1.0`` keeps YaRN off: Hy4 uses plain RoPE at theta 1e7.
     """
@@ -310,11 +386,17 @@ def hy4_hf_config(
         problems = validate_hy4_config_dict(config_dict, model_cfg)
         if problems:
             raise ValueError("Hy4 config.json does not match Hy4Config:\n  " + "\n  ".join(problems))
-        indexer_types = list(config_dict["indexer_types"])
-        rope_theta = rope_theta_from_config(config_dict)
+        view = text_view(config_dict)
+        indexer_types = list(view["indexer_types"])
+        rope_theta = rope_theta_from_config(view)
+        values = checkpoint_values(config_dict, model_cfg)
+        num_mtp_layers, low_rank_norm_eps = values.num_mtp_layers, values.low_rank_norm_eps
+        index_k_eps = index_k_norm_eps(config_dict, model_cfg)
     else:
         indexer_types = model_cfg.indexer_types()
         rope_theta = float(model_cfg.ROPE_THETA)
+        num_mtp_layers, low_rank_norm_eps = model_cfg.NUM_MTP_LAYERS, model_cfg.LOW_RANK_NORM_EPS
+        index_k_eps = float(model_cfg.INDEX_K_NORM_EPS)
 
     return types.SimpleNamespace(
         model_type=HF_MODEL_TYPE,
@@ -359,20 +441,17 @@ def hy4_hf_config(
         routed_scaling_factor=model_cfg.ROUTE_SCALE,
         swiglu_limit=model_cfg.SWIGLU_LIMIT,
         num_hidden_layers=model_cfg.NUM_LAYERS,
-        num_nextn_predict_layers=model_cfg.NUM_MTP_LAYERS,
+        num_nextn_predict_layers=num_mtp_layers,
         index_share_for_mtp_iteration=True,
         # --- Hy4 attention deltas ---
         # Read by ttMLA (output gate) -- the Kimi-K3 gate path, weights cached as g_proj.
         mla_use_output_gate=bool(model_cfg.USE_OUTPUT_GATE),
         # Read by ttMLA: the per-head sink goes to sparse_sdpa as attention_sink, cached as attn_sink (#65921).
         mla_learnable_sink=bool(model_cfg.USE_LEARNABLE_SINK),
-        # Read by ttMLA (ttMLA.low_rank_norm_eps): the q_a / kv_a layernorm eps: the preview's HYV4RMSNorm default 1e-6,
-        # Hy4's rms_norm_eps 1e-5 (Hy4VLTextConfig). HY4_LOW_RANK_NORM_EPS forces it (a control run only; logged).
-        mla_low_rank_norm_eps=_low_rank_norm_eps(model_cfg),
-        # Read by TtIndexer.write_k: the index key's LayerNorm eps (absent = 1e-6, the preview's device value).
-        index_k_norm_eps=model_cfg.INDEX_K_NORM_EPS,
-        # Which checkpoint (reference/hy4_identity.py FAMILY_*): the adapter keys the weight cache and MTP by it.
-        model_family=model_cfg.MODEL_FAMILY,
+        # Read by ttMLA (ttMLA.low_rank_norm_eps): the q_a / kv_a layernorm eps (the checkpoint's: checkpoint_values).
+        mla_low_rank_norm_eps=low_rank_norm_eps,
+        # Read by TtIndexer.write_k: the index key's LayerNorm eps (index_k_norm_eps; absent = 1e-6).
+        index_k_norm_eps=index_k_eps,
         # --- iHC (#65891); not read by the prefill stack yet ---
         enable_ihc=bool(model_cfg.ENABLE_IHC),
         hc_mult=model_cfg.HC_MULT,

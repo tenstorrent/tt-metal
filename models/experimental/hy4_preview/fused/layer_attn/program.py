@@ -407,6 +407,26 @@ class Layout:
         assert k * PART <= self.s2_x and (cap == L.ROWS or self.s2_end <= self.arena)
 
 
+def checkpoint_eps(latent_eps=None, key_eps=None) -> tuple:
+    """(latent eps, index-key eps) of an attention layer: the values given, else the process's checkpoint's
+    (checkpoint.py checkpoint_or_none: ``latent_eps`` and ``index_key_eps``), else, in a process without one
+    (HY4_HF_MODEL unset: host tests on stand-ins), the preview's 1e-6 and 1e-5 (reference/attention.py
+    AttentionConfig.norm_eps, reference/indexer.py IndexerConfig.norm_eps). The defaults must follow the checkpoint:
+    a layer built on Hy4's weights at the preview's 1e-6 runs about 1e-4 relative off and no PCC gate notices it
+    (spec hy4_backbone_decode_spec.md 3.3)."""
+    if latent_eps is None or key_eps is None:
+        from models.experimental.hy4_preview.checkpoint import checkpoint_or_none
+        from models.experimental.hy4_preview.reference.attention import AttentionConfig
+        from models.experimental.hy4_preview.reference.indexer import IndexerConfig
+
+        ck = checkpoint_or_none()
+        if latent_eps is None:
+            latent_eps = AttentionConfig().norm_eps if ck is None else ck.latent_eps
+        if key_eps is None:
+            key_eps = IndexerConfig().norm_eps if ck is None else ck.index_key_eps
+    return float(latent_eps), float(key_eps)
+
+
 def is_mock() -> bool:
     return tp.is_mock()
 
@@ -649,10 +669,18 @@ class AttnLayer:
         placed=None,
         fixed_land=None,
         qa2=None,
+        latent_eps=None,
+        key_eps=None,
     ):
         """parse_only: every chip's sender is built parse-only (layer_common Sender(parse_page=...)): it writes its
         argument table as it read it to arena offset A_PARSE on the sender core and sends nothing; ``parsed`` then
-        holds what each chip's page must be. The other kernels run into their bounded waits."""
+        holds what each chip's page must be. The other kernels run into their bounded waits.
+        latent_eps: the eps of the two latent norms (q_a_layernorm in the query group's units, kv_a_layernorm in the
+        append). None: the checkpoint's (checkpoint_eps: $HY4_HF_MODEL's; without one the preview's 1e-6). At 1e-6
+        the kernels are built as they were (no define); any other value (Hy4's rms_norm_eps 1e-5, spec 2.2) builds
+        the query group's units with HY4P_NORM_EPS.
+        key_eps: the eps of a full layer's index-key LayerNorm (the append's key core, a compile-time word). None: the
+        checkpoint's (1e-5 in both checkpoints; without one IndexerConfig's 1e-5)."""
         self.parse_only, self.parsed, self.hand_overs = parse_only, {}, {}
         self.hand_overs2, self.col_groups = (
             {},
@@ -980,9 +1008,15 @@ class AttnLayer:
         if post_unicast is None:
             post_unicast = os.environ.get("HY4_ATTN_POST_UNICAST") == "1"
         self.post_unicast = bool(post_unicast)
+        from models.experimental.hy4_preview.reference.attention import AttentionConfig as _AC
+
+        # (the preview's 1e-6 is the kernels' own default: no define then, so the preview's binaries stay as they were)
+        self.latent_eps, self.index_key_eps = checkpoint_eps(latent_eps, key_eps)
         self.proj_kw = dict(
             fmt=fmt,
-            defines=list(proj_defines) + ([("HY4_TIMING", "1")] if timing else [])
+            defines=list(proj_defines)
+            + ([("HY4P_NORM_EPS", f"{self.latent_eps:.9g}f")] if self.latent_eps != _AC().norm_eps else [])
+            + ([("HY4_TIMING", "1")] if timing else [])
             # (timing: the units' stream and release stamps in their cores' transport stamp words: proj_reader.cpp,
             # proj_writer.cpp HY4_RD_STAMP; a unit core runs no kernel that stamps there)
             + ([("HY4_RD_STAMP", f"{self.t.word_address(tp.W_STAMP)}u")] if timing else [])
@@ -1001,7 +1035,8 @@ class AttnLayer:
         self.cache_layer = 0
         self.kv_norm = self.cs = self.positions = self.frames = None
         self.range_start = self.sel_counts = None  # (set_ranges / set_sel_counts)
-        self.kv_norm_eps = L.low_rank_norm_eps()  # (the run's: 1e-6 Hy4-preview, 1e-5 Hy4; set_kv_norm sets it again)
+        self.source_pages = None  # (set_source: a DFly2 draft layer's selection)
+        self.kv_norm_eps = self.latent_eps
         if append is not None:
             dram = lambda shape, dtype, layout: ttnn.from_torch(
                 torch.zeros(shape, dtype=torch.float32 if dtype == ttnn.bfloat16 else torch.int32),
@@ -1016,7 +1051,7 @@ class AttnLayer:
         self.keys = self.key_wb = self.key_h = self.key_frames = self.key_geometry = None
         # key_dry (bring-up): the key core reads and keeps the blocks its rows would go to and writes nothing
         self.key_dry = key_dry
-        self.key_rank, self.key_eps = 0, 1e-5
+        self.key_rank, self.key_eps = 0, self.index_key_eps
         # index_query (a full layer; PLAN.md section 21.3): P1 writes the scan's query. The pre hub gives the pre
         # group the step's cos / sin tiles (so the index-query tiles' rope dims are valid) and hands the chip's 4
         # index-query tiles to the sender; one more Xa op per chip and chip 22's pool op (the head weights) land on
@@ -1187,9 +1222,20 @@ class AttnLayer:
         w.setdefault("pool", torch.zeros(HIDDEN, L.TILE))
         return w
 
-    def _group(self, build, units_of, lw, rect, hub, offsets, cores=None, stream=None, extra_defines=(), **kw):
+    def eps_defines(self, eps) -> list:
+        """The projections' define of the latent norms' eps (HY4P_NORM_EPS; none at the preview's 1e-6)."""
+        from models.experimental.hy4_preview.reference.attention import AttentionConfig as _AC
+
+        eps = float(eps)
+        return [("HY4P_NORM_EPS", f"{eps:.9g}f")] if eps != _AC().norm_eps else []
+
+    def _group(
+        self, build, units_of, lw, rect, hub, offsets, cores=None, stream=None, extra_defines=(), proj_kw=None, **kw
+    ):
         """A projection group for the whole mesh: its units on the first cores of ``rect`` (the hub aside), its hub
-        buffers at arena ``offsets`` on ``hub``, its stream a mesh tensor with a shard per chip."""
+        buffers at arena ``offsets`` on ``hub``, its stream a mesh tensor with a shard per chip. ``proj_kw``: the
+        group's own in place of the set's (set_weights(latent_eps=): another HY4P_NORM_EPS)."""
+        proj_kw = self.proj_kw if proj_kw is None else proj_kw
         fmt = self.fmt
         if stream is not None:  # (stream: the weight stream another program set of the layer already holds)
             weights = stream
@@ -1217,7 +1263,7 @@ class AttnLayer:
             rect=(x0, y0, x1, y1),
             hub_buffers={k: self.at(v) for k, v in offsets.items()},
             weights=weights,
-            **dict(self.proj_kw, defines=self.proj_kw["defines"] + list(extra_defines)),
+            **dict(proj_kw, defines=proj_kw["defines"] + list(extra_defines)),
             **kw,
         )
         need = prog.hub_buffer_bytes()
@@ -1254,12 +1300,19 @@ class AttnLayer:
             return lw
         return dataclasses.replace(lw, w_k=lw.w_k * self.latent_scale, w_v=lw.w_v * self.latent_scale)
 
-    def set_weights(self, lw: L.LayerWeights, free=True):
+    def set_weights(self, lw: L.LayerWeights, free=True, latent_eps=None):
         """The layer's projections (layout.layer_weights WITHOUT the input norm's weight folded in: x arrives
         normalised) as one mesh stream per group, a shard per chip, packed on the host: a stream holds
         layout.stored(w, fmt), which the tests' "exact arithmetic on the stored weights" is taken on.
-        free=False: the groups set before stay allocated (a LayerSet taken with layer_set() owns them)."""
+        free=False: the groups set before stay allocated (a LayerSet taken with layer_set() owns them).
+        latent_eps: this layer's latent norms' eps when it is not the set's (a DFly2 draft layer, spec 3.4 R5): its
+        query group's units are built with that HY4P_NORM_EPS (the other two groups as the set's), its kv norm with
+        that eps (kv_norm_eps; a P1 built for another layer needs the set's again: fused/model Stack._use)."""
         assert lw.full == self.full
+        query_kw = None
+        if latent_eps is not None and float(latent_eps) != self.latent_eps:
+            kept = [d for d in self.proj_kw["defines"] if d[0] != "HY4P_NORM_EPS"]
+            query_kw = dict(self.proj_kw, defines=kept + self.eps_defines(latent_eps))
         # A second program set (host=) reads the streams its host's groups hold ONLY when the host was given this
         # very weights object (the same layer, the same latent_scale); any other object gets streams of its own.
         # streams_from records the weights object the streams this set reads were packed from: a test compares it
@@ -1307,6 +1360,7 @@ class AttnLayer:
             dict(x=lay.q_x, out=lay.q_out, stat=lay.q_out, meta=lay.q_meta, status=lay.q_status),
             stream=held("query"),
             act_unicast=self.act_unicast,
+            proj_kw=query_kw,
             **rows_kw,
         )
         self.post = self._group(
@@ -1328,13 +1382,11 @@ class AttnLayer:
         if self.append is not None:  # the layer's kv norm weight goes where the latent row is finished
             if free and self.kv_norm is not None:
                 ttnn.deallocate(self.kv_norm)
-            self.set_kv_norm(lw.kv_norm, L.low_rank_norm_eps())
+            self.set_kv_norm(lw.kv_norm, self.latent_eps if latent_eps is None else float(latent_eps))
             if self.full:  # the key LayerNorm's weight and bias go where the key row is finished
-                from models.experimental.hy4_preview.reference.indexer import IndexerConfig
-
                 if free and self.key_wb is not None:
                     ttnn.deallocate(self.key_wb)
-                self.set_key_norm(lw.key_norm_w, lw.key_norm_b, IndexerConfig().norm_eps)
+                self.set_key_norm(lw.key_norm_w, lw.key_norm_b, self.index_key_eps)
         ttnn.synchronize_device(self.mesh)
 
     def set_cache(self, cfg: SL.SparseMlaConfig, kv, sel, layer, keep_out=False):
@@ -1391,14 +1443,27 @@ class AttnLayer:
         entry for, written when a row is bound; a host write of 64 B a chip, the 8 values in words 8..15). The selection table is then not read in P2 (set_cache's ``sel`` only gives the
         accessors their arguments). None: the table form again. Like ``sel`` this is not a LayerSet field: whoever
         builds a layer's P2 sets it before."""
-        self.range_start, self.sel_counts = starts, None
+        self.range_start, self.sel_counts, self.source_pages = starts, None, None
         self._programs = {k: v for k, v in self._programs.items() if k[0] != "p2"}
 
     def set_sel_counts(self, counts):
         """The count row of the selection from a page of its own (page16: word u = token row u's count on the chip)
         instead of row 0 of the table; the id rows stay the table's (e.g. a static identity table for contexts below
         the top-k, of which only the counts move). None: the table's row 0 again."""
-        self.sel_counts, self.range_start = counts, None
+        self.sel_counts, self.range_start, self.source_pages = counts, None, None
+        self._programs = {k: v for k, v in self._programs.items() if k[0] != "p2"}
+
+    def set_source(self, starts, source):
+        """The SOURCE form of the selection for the P2 descriptors built from here on (a DFly2 draft layer, spec 3.5;
+        sparse_mla attend_program source=): token row u reads the table's row 1 + src_u (``sel`` = the snapshot of
+        the paired backbone layer's selection in the source pass) followed by the stripe rows of its block's
+        positions [start_u, top_u]; top_u is word u of ``self.positions`` as it is when the descriptor is built (as
+        set_ranges), start_u word 8 + u of ``starts`` (page16(values, starts=True): the block's first position),
+        src_u word u of ``source`` (a DRAM page of 16 uint32 on every chip, the walk's source page; 0xFFFFFFFF: no
+        source row). Both None: the table form again."""
+        assert (starts is None) == (source is None)
+        self.source_pages = None if source is None else (starts, source)
+        self.range_start = self.sel_counts = None
         self._programs = {k: v for k, v in self._programs.items() if k[0] != "p2"}
 
     def set_sink(self, sink, new=False):
@@ -2492,8 +2557,22 @@ class AttnLayer:
             ranges = (dev_addr(self.positions), dev_addr(self.range_start), chip)
         elif self.sel_counts is not None:  # the count row from a page of its own (set_sel_counts)
             counts = dev_addr(self.sel_counts)
+        source = None
+        if self.source_pages is not None:  # a DFly2 draft layer's selection (set_source)
+            assert self.positions is not None, "the source form takes a row's own position from the appends' page"
+            starts, pages = self.source_pages
+            source = (dev_addr(self.positions), dev_addr(starts), dev_addr(pages), chip)
         d = sm.attend_program(
-            self.kv, self.sel, self.q, self.out, self.cache_layer, layer_io=lio, chip=chip, ranges=ranges, counts=counts
+            self.kv,
+            self.sel,
+            self.q,
+            self.out,
+            self.cache_layer,
+            layer_io=lio,
+            chip=chip,
+            ranges=ranges,
+            counts=counts,
+            source=source,
         )
         desc.kernels = list(desc.kernels) + list(d.kernels)
         desc.cbs = list(desc.cbs) + list(d.cbs)
@@ -3255,10 +3334,9 @@ class AttnLayer:
             ttnn.copy_host_to_device_tensor(self._replicated(cs, ttnn.bfloat16, ttnn.TILE_LAYOUT), self.cs)
 
     # ------------------------------------------------------------------------------------------ the latent append
-    def set_kv_norm(self, weight, eps=None):
-        """The layer's kv_a_layernorm weight [512] (a DRAM tensor of 16 tiles, the weight on every row) and eps (None:
-        the run's, fused/projections/layout.py low_rank_norm_eps)."""
-        eps = L.low_rank_norm_eps() if eps is None else eps
+    def set_kv_norm(self, weight, eps):
+        """The layer's kv_a_layernorm weight [512] (a DRAM tensor of 16 tiles, the weight on every row) and eps. The
+        eps has no default: it is the checkpoint's (or a draft layer's own), never a silent 1e-6."""
         assert self.append is not None and tuple(weight.shape) == (L.KV_LORA,)
         tiles = weight.float().reshape(1, 1, 1, L.KV_LORA).expand(1, 1, 32, L.KV_LORA).contiguous()
         self.kv_norm = ttnn.from_torch(
