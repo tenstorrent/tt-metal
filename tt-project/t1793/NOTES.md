@@ -118,3 +118,43 @@ Exact next step (the wake, when `ttp detach --check tt-project/state/runs/7079/s
 4. Final result.json: cells source-first, copy-sha256, table-line-fixed, proof-voice, proof-pictures, serving-note;
    the verdict, gap, reconcile and model-card lines; no_push; the public pull finished before the 'no download' order
    reached it (checked 8 of 8 against blx04's own copy) said plainly.
+
+## State at 17:26 PST 12-13 (run 7112): both jobs ran, reads done; what is left is the write-up
+
+Jobs (yyz2-d30u08, tree b5fe2096ada7, build a29b7b89691c): t1793-voice-1 rc 0, 365 s (17:00:46 PST); t1793-pics-1 rc 0,
+225 s (17:09:20 PST). Reads: reads1793 rc 0 (17:22 PST), snd1793 rc 0 (17:20 PST). Results under
+/home/smarton/fasth3/data/flash-ref-weights/ (out/<cell>/{ref,fl}, out/<cell>/read/{rows.md,noise.json,look-*.jpg,crops.jpg},
+snd/t1793-*/measures.jsonl, snd/lufs.jsonl, snd/clipped.jsonl).
+
+Runs: voice cell 3 of 3, pictures cell 3 of 3, twins 3 of 3. Same noise cell/twin on seeds 42-44 (noise.json).
+
+Voice likeness (ECAPA sA, line 0.68 and above the twin): cell 0.614 / 0.589 / 0.508, twin 0.130 / -0.081 / 0.042:
+held to the line 0 of 3 (each 0.47-0.67 above its twin). Words: s43 says the line nearly right (wer 0.27), s42 / s44
+start it, then garble (wer 1.45 / 3.0). Cell sound: -12.3 / -10.6 / -12.4 LUFS, peak 1.0 on all three, clipped share
+0.016% / 0.024% / 0.008% (the reference voice is -18.0 LUFS).
+
+Pictures (raw luma against the start picture at frames 0 / 8 / 24 / 120; last frame against the last picture; flicker):
+- s42 cell -1.5 / -4.5 / -5.2 / -3.0, twin -1.9 / -5.1 / -7.2 / -9.8; last -2.3 vs -3.4; flicker 1.66 vs 1.75; fur 0.242 vs 0.090
+- s43 cell -1.8 / -4.7 / -6.4 / -10.9, twin -2.0 / -4.1 / -4.3 / -5.2; last -2.8 vs -3.4; flicker 1.86 vs 1.86; fur 0.210 vs 0.140
+- s44 cell -1.7 / -3.6 / -6.2 / -4.5, twin -2.1 / -3.6 / -8.6 / -5.7; last -2.4 vs -3.0; flicker 1.29 vs 1.45; fur 0.305 vs 0.225
+Look: the cell draws a ginger tabby cat on all three seeds, no fault seen. Twin s42 draws a grey tabby (held); twin s43
+and s44 draw an orange tabby too (by task 1789's rule: "not told apart"); twin s44 also draws cat faces over the shop
+sign at frames 24 and 60. The prompt says "the cat" and names no colour. Held by the look: 1 of 3, 2 not told apart.
+
+Voice cell luma: s42 cell -1.8 / +4.0 / +6.7 / +6.7, twin -1.8 / +1.7 / +7.5 / +9.2; last -0.8 vs -1.5; flicker 1.47 vs 1.18.
+s43 cell -1.7 / +1.8 / +4.2 / +6.0, twin -1.7 / -1.4 / +5.1 / +8.2; last -0.7 vs -1.7; flicker 1.71 vs 1.40.
+s44 cell -1.8 / +2.5 / +6.4 / +6.9, twin -1.6 / -0.2 / +0.9 / +7.3; last -0.7 vs -1.4; flicker 1.78 vs 1.07.
+
+Seconds (pipeline call, no export; mean of 3 kept clips): voice cell 17.06 s (padded 78025 -> 79872, prompt 2113 tokens,
+load 6.2-8.3), twin 14.91 s (77510 -> 77824, load 7.0-9.1): +2.15 s. Pictures cell 17.44 s (79700 -> 79872, prompt 3290
+tokens, load 3.8-6.7), twin 14.91 s (77676 -> 77824, load 5.1-5.5): +2.52 s. Steady step 2.51-2.57 s in the cells,
+2.15-2.17 s in the twins; VAE decode 1.37 s in all. The 0.5 s line is missed.
+Finding (code at b5fe2096ada7): policy.py turns Sol-Attn on by default for ErosMax only, and Flash has no low-res
+stage, so with the switches unset the twin ran dense attention at full size, as the cell did. RULE.txt's line that the
+twin runs "low-res first steps and Sol-Attn" was wrong for Flash; the switches are not in the difference. From code the
+difference holds the twin's t2va-only matmul tables at rung 77824 (FLASH_TABLE_FLOOR_RUNGS, FLASH_BALANCED_RUNGS in
+pipeline_minimax_h3_flash.py), the longer bucket (+2.6% rows) and the reference rows; not split by this job.
+
+Left: notes ROWS flash + voice, ROWS flash + pictures, PATHS flash refs; rows into
+/home/smarton/fasth3/private/fl2v-ref/TABLE.md; page under /home/smarton/fasth3/private/flash-ref-weights/; one note
+to sulphur, then SENT flash ref weights: <id>; o879 receipt; box-hours (365 s, 225 s); tp-commit --check; result.json.
