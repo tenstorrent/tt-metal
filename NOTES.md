@@ -1,5 +1,42 @@
 # Task 1862 (run 7267): Flash floor for sheet jobs of 4 forwards
 
+## State at 01:15 PST 12-14 (hand-off of run 7267: waiting for a host for the push's checks)
+
+Done: code head cfce12888e58 on the land branch (on origin/ltx-rt bd5ff4ccf50e), review passed on it
+(`ponytail.json` of run 7267), device check on that exact head complete (four arms byte-equal, jobs j2 and j3),
+rows in ROWS-floor.md. Not done: checks on cfce12888e58, the note to ltx-rt-mac, the push, the serve line, the
+note to sulphur.
+
+- No host takes checks now: blx04 has a live realtime stream and a load of 84-123; yyz2-c31u02 is paused for Quad;
+  the stages on yyz2-d30u08 and yyz2-c21u08 are older than `harness/checks`.
+- My separate checks run (pid 1604499) waited 27 min at blx04's gate; stopped at 01:12 PST (rule #1476). The push
+  runs the same checks.
+- Stage refreshes, detached from run 7267 (`ttp detach`, they outlive the run), both waiting at ttp detach's
+  occupancy gate for blx04 at 01:14 PST:
+  - `t1862-stage-d30` (20 retries on rc 75, 60 s apart): the box guard refused at a load of 49.2 against 48.
+  - `t1862-stage-c21b` (15 retries on rc 1 or 75, 180 s apart): Quad task 15894 held the box's lock at 01:07 PST
+    (`t1862-stage-c21` ended rc 1 after 120 s on it, nothing copied).
+  - rc files and logs: /home/smarton/fasth3/tt-metal/tt-project/state/runs/7267/t1862-stage-{d30,c21b}.{rc,log}.
+  - Ledger: #10288 (yyz2-d30u08) and #10289 (yyz2-c21u08), self-closing.
+- The wait: `bash tt-project/worktrees/t1862/tt-project/t1862/probe1862.sh` (from the project root; exit 0 once a
+  spill host takes checks, once both refreshes ended without a fresh stage, or after 03:45 PST).
+- Next step when it passes:
+  1. `bash /home/smarton/fasth3/tt-metal/tt-project/worktrees/t1862/tt-project/t1862/push1862.sh`.
+     It sends the note to ltx-rt-mac (keep its id from
+     /home/smarton/fasth3/data/flash-ref-overhead/jobs/t1862-note-mac.out), then `ttp push --detach` from the land
+     worktree (output in t1862-push.out beside it; `--land` if it is refused for no landing step).
+     Exit 75: no spill host yet, nothing sent: start the refreshes again (commands above, from the project root,
+     new names) and hand off `waiting` on the probe again.
+  2. Hand off `waiting` with the push's printed `retry_when`, `wake_tier` standard, `next_step` "report the push".
+  3. After the landing: `ttp note "landed: <sha> ..."`; if the landed sha is not cfce12888e58 (ltx-rt moved), a
+     device check of the landed head through the yyz2-d30u08 broker (`tt-project/t1862/send1862.sh`, picker read
+     and reason line first); then the serve line (`/home/smarton/fasth3/private/serve/LTX-RT-SERVE.txt`, backup
+     beside it; pattern in the t1842 worktree's `scratch/after-je.sh`) and one note to sulphur: sheet jobs of 4
+     forwards read the table without the floor (about 0.7 s a clip slower, sound back at the floor-off level), and
+     the first such job captures one more trace at rung 79872.
+- Not checked: the trace region's room for that second trace at 79872; a 4-forward sheet job followed by a
+  6-forward sheet job in one process.
+
 ## State at 01:08 PST 12-14
 
 - Job t1862-j3 (broker job 081): rc 0 after 184 s, load 55.03. Arm c byte-equal with c of tree-dc803793a692
