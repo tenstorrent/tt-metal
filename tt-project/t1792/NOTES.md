@@ -748,3 +748,37 @@ Next steps on a wake (in the order the probe names them):
 5. The relay (pid 1887609) and watcher (pid 1887162) of run 7194 end at 05:00 PST: if the decode's files are not
    here by then, start them again. Clean-up at the end: rigs and ledger entries 10053, 10096, 10140, 10183, 10237
    (the rig on yyz2-c31u02 only after Quad's free note, by 08:30 PST).
+
+## Addendum, run 7300 (01:46-02:00 PST 12-14): the 01:45 PST update
+
+The update (coordinator, 01:45 PST): no signal from me to pid 1432159 in either direction before 02:55 PST (the
+serving project stops it only while one of its stream seeds runs, about 5 min each, three or four in the next hour,
+and may itself send kill -CONT / kill -STOP to it; the coordinator continues it at about 01:55 PST unless the
+serving project writes otherwise); backstop at 02:55 PST as before; never signal pid 1423027 (ended); the move to
+yyz2-d26u08 is off; one `DUE flash fl4 decode:` line; one `CONT 01:20:` line if found in under five minutes.
+
+Done:
+- Ack sent 01:49 PST (`update:` note). I sent no signal in this run. wake1792.sh is unchanged (it only reads).
+- Reads of pid 1432159 on yyz2-d35u02 (read only): 01:48 PST state TNl, box load 12.9; 01:54:41 PST still TNl,
+  load 7.6. The decode has about 14 min left after a resume.
+- `DUE flash fl4 decode:` sent 01:49 PST: decoded 4-step first + last clip with its clip rows and flicker tables
+  about 02:45 PST if the pid is continued at about 01:55 PST (14 min decode, about 5 min pause per stream seed,
+  about 20 min for copy, clip rows and flicker tables), 03:15 PST at the latest on that path, about 03:35 PST if
+  only my 02:55 PST backstop continues it.
+- `CONT 01:20:` sent 01:49 PST: the coordinator's own session says it resumed them (its note to the serving project
+  of 01:21:29 PST, reply to e30f0a460e9bb0e5, and its chat reply of 01:22:37 PST: "I resumed at 01:20 PST ... run
+  again since 01:20:03 PST"); the tool call itself is not in the session file; nothing of task 1792 sent it (my
+  watcher only read: T at 01:19, R R at 01:20:17 PST); task 1825's run 7271 had withdrawn its own kill -CONT step.
+  Search ended after 5 minutes.
+- Relay pid 1887609 and watcher pid 1887162 alive; chains fl4flickb and flflick (run 7256) started, no rc yet.
+- 6-step first + last partial compare: the cpu lock of yyz2-c21u08 is held exclusively by Quad task #15894 (run
+  47081, detached job c21aiclk5) since 01:47 PST; my first try through the lock hit the tool's 2 min limit. New
+  script `flearly1792.sh` (the same compare; waits 5 min for the cpu lock, then runs without it at nice 19, 2
+  threads, CPUs 0-7,32-39, as the 21:20 PST update allows for a CPU-only compare; no device, no signal). Started
+  01:54 PST detached as `flearly` from run 7300 (`state/runs/7300/flearly.{log,rc}`); it rewrites
+  rows/fl-early-forwards.txt only when the compare printed its rc line. Read it at the next wake and post the
+  forward-3 row (one note line, page section 2) if it is there; it is not worth a wake of its own.
+
+Next steps on a wake: the list of the 01:32 PST addendum above stands (1 fl4 chain ended, 2 backstop at 02:55 PST,
+3 fl chain ended, 4 progress time, 5 relay and watcher end at 05:00 PST, clean-up at the end), plus the read of
+rows/fl-early-forwards.txt named here.
