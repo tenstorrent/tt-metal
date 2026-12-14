@@ -101,6 +101,16 @@ static bool eltwise_binary_issue_phase0 = false;
 inline thread_local bool eltwise_binary_issue_phase0 = false;
 #endif
 
+/// Whether the last non-direct-indexing @ref _llk_math_eltwise_binary_init_ on this Neo was a HiFi ELWMUL (its MATH_FIDELITY_TYPE is not LoFi). Every such init
+/// writes it, so an init at LoFi, ELWADD or ELWSUB clears what an earlier HiFi init left. Execute asserts that its own fidelity template agrees with it (an
+/// init at HiFi and an execute at LoFi skips phase 0, an init at LoFi and an execute at HiFi issues phase 0 for a MOP that does not expect it), and reads it
+/// for nothing else, so it carries no code in a build with asserts off beyond the init store. Declared like @ref eltwise_binary_issue_phase0.
+#ifdef ENV_LLK_INFRA
+static bool eltwise_binary_hifi_init = false;
+#else
+inline thread_local bool eltwise_binary_hifi_init = false;
+#endif
+
 /// The path a phase-major schedule is built for.
 enum class PhaseMajorPath : std::uint8_t
 {
@@ -717,6 +727,13 @@ inline void _llk_math_eltwise_binary_init_(
         {
             // With acc_to_dest the MOP runs phase 0 itself; without it the execute issues phase 0 before each MOP run.
             eltwise_binary_issue_phase0 = phase_major && !acc_to_dest;
+            eltwise_binary_hifi_init    = true;
+        }
+        else
+        {
+            // LoFi, ELWADD and ELWSUB never issue phase 0, and clear what an earlier HiFi init on this Neo left.
+            eltwise_binary_issue_phase0 = false;
+            eltwise_binary_hifi_init    = false;
         }
     }
 
@@ -749,6 +766,9 @@ inline void _llk_math_eltwise_binary_init_(
  * @param tensor_shape: Contains all the information of the tensor shape: num faces, face row/col dim, etc. Must be the shape init was given.
  * @note Call @ref _llk_math_eltwise_binary_init_ with matching template args and arguments before this function. The HiFi schedule is the one init chose from
  * its source formats and acc_to_dest (@ref eltwise_binary_issue_phase0), so a format that changes after init needs a new init to change the schedule.
+ * @note MATH_FIDELITY_TYPE must agree with the init that ran last on this Neo: init stores whether it was a HiFi ELWMUL (@ref eltwise_binary_hifi_init) and
+ * this function asserts on it, so a LoFi execute after a HiFi init, or a HiFi execute after a LoFi init, fails the assert instead of running the wrong
+ * schedule.
  */
 template <
     EltwiseBinaryType ELTWISE_BINARY_TYPE,
@@ -758,6 +778,13 @@ template <
 inline void _llk_math_eltwise_binary_(const std::uint32_t tile_idx, const ckernel::TensorShape& tensor_shape)
 {
     _set_dst_write_addr_by_rows_(tile_idx);
+
+    if constexpr (!ENABLE_DIRECT_INDEXING)
+    {
+        LLK_ASSERT(
+            eltwise_binary_hifi_init == (ELTWISE_BINARY_TYPE == EltwiseBinaryType::ELWMUL && MATH_FIDELITY_TYPE != ckernel::MathFidelity::LoFi),
+            "Eltwise binary execute fidelity must match the fidelity of the init that ran last on this Neo");
+    }
 
     if constexpr (ELTWISE_BINARY_TYPE == EltwiseBinaryType::ELWMUL && MATH_FIDELITY_TYPE != ckernel::MathFidelity::LoFi && !ENABLE_DIRECT_INDEXING)
     {

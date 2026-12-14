@@ -225,6 +225,18 @@ class RUN_TWICE(TemplateParameter):
 
 
 @dataclass
+class REINIT_LOFI_BETWEEN_RUNS(TemplateParameter):
+    """``#define REINIT_LOFI_BETWEEN_RUNS``: the plain eltwise binary kernel runs every tile three times: a HiFi multiply, a LoFi init and a LoFi multiply, the HiFi init again and a HiFi multiply.
+
+    The LoFi init has to clear the HiFi state the first init stored on this Neo and the second HiFi init has to store it again. The tile ends as the HiFi
+    product, so the host golden is the plain one, and with asserts on an execute whose fidelity differs from the last init's fails the run.
+    """
+
+    def convert_to_cpp(self) -> str:
+        return "#define REINIT_LOFI_BETWEEN_RUNS"
+
+
+@dataclass
 class REINIT_DECOY_FORMAT(TemplateParameter):
     """``#define REINIT_DECOY_FORMAT <format>``: the plain eltwise binary kernel runs one more init, with the ALU declared the same way, before its own.
 

@@ -54,6 +54,7 @@ from helpers.test_variant_parameters import (
     NUM_TILES_IN_BLOCK,
     OUTPUT_TILE_CNT,
     REINIT_DECOY_FORMAT,
+    REINIT_LOFI_BETWEEN_RUNS,
     REUSE_DEST_TYPE,
     RUN_TWICE,
     TEST_FACE_DIMS,
@@ -260,6 +261,7 @@ def test_eltwise_binary(
     perf_report=None,
     run_twice=False,
     decoy_format=None,
+    lofi_between_runs=False,
 ):
     tile_shape = construct_tile_shape(tile_dimensions)
     num_faces = tile_shape.total_num_faces()
@@ -343,7 +345,8 @@ def test_eltwise_binary(
             REUSE_DEST_TYPE(EltwiseBinaryReuseDestType.NONE),
         ]
         + ([compile_only(RUN_TWICE())] if run_twice else [])
-        + ([compile_only(REINIT_DECOY_FORMAT(decoy_format))] if decoy_format else []),
+        + ([compile_only(REINIT_DECOY_FORMAT(decoy_format))] if decoy_format else [])
+        + ([compile_only(REINIT_LOFI_BETWEEN_RUNS())] if lofi_between_runs else []),
         "runtimes": [
             generate_input_dim(
                 input_dimensions, input_dimensions, tile_dimensions=tile_dimensions
@@ -582,4 +585,44 @@ def test_eltwise_binary_reinit_quasar(
         1,
         run_twice=True,
         decoy_format=decoy_format,
+    )
+
+
+# An init at another fidelity between two HiFi runs of the same tile. The HiFi init stores that the execute issues phase 0 itself; the LoFi
+# init after it must clear that, the LoFi execute must agree with it, and the second HiFi init must store it again. The tile ends as the HiFi
+# product, so the plain golden applies, and with asserts on an execute whose fidelity differs from the last init's fails the run.
+@pytest.mark.quasar
+@parametrize(
+    formats=[
+        InputOutputFormat(DataFormat.Float32, DataFormat.Float32),
+        InputOutputFormat(DataFormat.Float16, DataFormat.Float16),
+    ],
+    math_fidelity=[MathFidelity.HiFi2, MathFidelity.HiFi3, MathFidelity.HiFi4],
+    dest_sync=[DestSync.Half],
+    input_dimensions=runtime(
+        lambda dest_sync: generate_reduced_input_dimensions(
+            DestAccumulation.Yes, dest_sync
+        )
+    ),
+)
+def test_eltwise_binary_lofi_reinit_quasar(
+    formats,
+    math_fidelity,
+    dest_sync,
+    input_dimensions,
+):
+    """Elwmul with a 32-bit Dest: a HiFi run, a LoFi init and run, the HiFi init again and a HiFi run onto the same Dest tile."""
+    test_eltwise_binary(
+        formats,
+        MathOperation.Elwmul,
+        math_fidelity,
+        dest_sync,
+        DestAccumulation.Yes,
+        input_dimensions,
+        False,
+        (32, 32),
+        False,
+        [PerfRunType.L1_TO_L1],
+        1,
+        lofi_between_runs=True,
     )
