@@ -361,6 +361,26 @@ def acceptance_summary(steps) -> dict:
     }
 
 
+# What must agree between the checkpoint the drafter's weights come from and the one the decode golden was made from.
+_SAME_CHECKPOINT_KEYS = ("model_family", "model_type", "precision", "index_total_size")
+
+
+def check_same_checkpoint(decode_meta: dict, ckpt_stamp: dict) -> None:
+    """Refuse a decode golden that is not from the drafter's checkpoint (its ``stamp.checkpoint`` against
+    ``Hy4Checkpoint.stamp()``): a preview decode golden read with Hy4's drafter weights would otherwise write a golden
+    stamped as Hy4's. An unstamped decode golden is refused too (every Hy4 decode golden is stamped). The revisions
+    must agree when both are known."""
+    found = (decode_meta.get("stamp") or {}).get("checkpoint")
+    if not found:
+        raise ValueError("the decode golden carries no checkpoint stamp: cannot tell which checkpoint it is from")
+    keys = list(_SAME_CHECKPOINT_KEYS)
+    if found.get("revision") and ckpt_stamp.get("revision"):
+        keys.append("revision")
+    diff = {k: (found.get(k), ckpt_stamp.get(k)) for k in keys if found.get(k) != ckpt_stamp.get(k)}
+    if diff:
+        raise ValueError(f"the decode golden is from another checkpoint than the drafter's weights: {diff}")
+
+
 def record_dfly_golden(
     ckpt, decode_file, out_dir, *, block_size: int | None = None, steps=None, repo_id=None, revision=None
 ) -> Path:
@@ -372,6 +392,7 @@ def record_dfly_golden(
     W = block_size or dims.block_size
     golden = load_golden(decode_file)
     assert golden["meta"]["num_layers"] == 78, "the drafter reads layers 61..77: needs a 78-layer decode golden"
+    check_same_checkpoint(golden["meta"], ckpt.stamp(repo_id, revision))
     N, T = golden["meta"]["prompt_len"], golden["meta"]["steps"]
     ids = golden["input_ids"]
     ref = Hy4DFlyReference(load_dfly_weights(ckpt, dims), dims)

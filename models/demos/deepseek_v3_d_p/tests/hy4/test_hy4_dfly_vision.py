@@ -168,6 +168,27 @@ def test_dfly_acceptance_mean_counts_complete_steps_only():
     assert acceptance_summary(steps[2:])["mean_complete"] is None
 
 
+def test_dfly_golden_refuses_a_decode_golden_of_another_checkpoint(expect_error):
+    from models.demos.deepseek_v3_d_p.reference.hy4.dfly import check_same_checkpoint
+
+    hy4 = {
+        "model_family": "hy4",
+        "model_type": "hy_v4_vl",
+        "precision": "bf16",
+        "index_total_size": 10,
+        "revision": "a",
+    }
+    check_same_checkpoint({"stamp": {"checkpoint": dict(hy4, path="/elsewhere")}}, hy4)
+    check_same_checkpoint({"stamp": {"checkpoint": dict(hy4, revision=None)}}, hy4)  # a revision not recorded
+    preview = dict(hy4, model_family="hy4_preview", model_type="hy_v4", index_total_size=9)
+    with expect_error(ValueError, "another checkpoint"):
+        check_same_checkpoint({"stamp": {"checkpoint": preview}}, hy4)
+    with expect_error(ValueError, "another checkpoint"):
+        check_same_checkpoint({"stamp": {"checkpoint": dict(hy4, revision="b")}}, hy4)
+    with expect_error(ValueError, "no checkpoint stamp"):
+        check_same_checkpoint({}, hy4)
+
+
 def test_dfly_history_must_precede_anchor(expect_error):
     ref = Hy4DFlyReference(_tiny_weights(TINY), TINY)
     st = _tiny_state(TINY, anchor=40)
