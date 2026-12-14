@@ -159,6 +159,8 @@ struct FabricEriscDatamoverConfig {
     static constexpr std::size_t eth_channel_sync_size = 16;
     std::size_t handshake_addr = 0;
     std::size_t inter_domain_ctrl_address = 0;
+    // the control block's size, from the HAL (fabric_telemetry::InterDomainRouterControl); 0 without inter-domain
+    std::size_t inter_domain_ctrl_size = 0;
     std::size_t edm_channel_ack_addr = 0;
     std::size_t termination_signal_address = 0;  // pad extra bytes to match old EDM so handshake logic will still work
     std::size_t edm_local_sync_address = 0;
@@ -484,11 +486,8 @@ public:
     [[nodiscard]] SenderWorkerAdapterSpec build_connection_to_fabric_channel(uint32_t channel_id) const override;
     [[nodiscard]] SenderWorkerAdapterSpec build_connection_to_fabric_channel(uint32_t vc, uint32_t ds_edm) const;
 
-    struct CompileTimeArgs {
-        std::vector<uint32_t> positional;
-        std::unordered_map<std::string, uint32_t> named;
-    };
-    [[nodiscard]] CompileTimeArgs get_compile_time_args(uint32_t risc_id) const;
+    // The router kernel's compile-time args.
+    [[nodiscard]] std::unordered_map<std::string, uint32_t> get_compile_time_args(uint32_t risc_id) const;
 
     // The length of each VC's downstream arrays in the kernel (VC0_DOWNSTREAM_EDM_SIZE and VC1_DOWNSTREAM_EDM_SIZE).
     // Note: This is only valid once the router's downstream connections are made.
@@ -505,11 +504,16 @@ public:
     // reads it back from them, and it sizes the router's runtime args.
     [[nodiscard]] RouterShape get_router_shape() const;
 
+    // The roles of ERISC risc_id, as the kernel derives them from the IS_SENDER_CHANNEL_<i>_SERVICED /
+    // IS_RECEIVER_CHANNEL_<i>_SERVICED args get_compile_time_args emits.
+    [[nodiscard]] RouterRoles get_router_roles(uint32_t risc_id) const;
+
     // Every runtime-arg value, before packing. The counts say how much of each block is packed.
     [[nodiscard]] RouterRuntimeArgValues get_runtime_arg_values() const;
 
-    // The runtime args as words, in the order the router reads them.
-    [[nodiscard]] std::vector<uint32_t> get_runtime_args() const;
+    // The runtime args of the router on ERISC risc_id as words, in the order it reads them: only the blocks its roles
+    // read.
+    [[nodiscard]] std::vector<uint32_t> get_runtime_args(uint32_t risc_id) const;
 
     void connect_to_downstream_edm(FabricDatamoverBuilderBase* downstream_builder);
 
@@ -647,6 +651,8 @@ private:
         uint32_t registration_addr = 0;
         uint32_t location_info_addr = 0;
         uint32_t vc_relative_channel = 0;
+        // a live router owning a plane that splits some of what it sends to the target (an aux router), not a down one
+        bool split = false;
     };
     std::optional<InterDomainRelay> inter_domain_relay_;
     // A live inter-domain router that also lands traffic on its scatter partner's plane (its scatter bank is listed as
@@ -656,6 +662,27 @@ private:
     // This router relays into `target`'s VC0 sender channel (absolute and VC-relative index).
     void setup_inter_domain_relay(
         FabricEriscDatamoverBuilder& target, uint32_t absolute_channel_id, uint32_t vc_relative_channel_id);
+
+    // Scenario 4: an aux router (a live link on a plane its chip has no domain router on) hands everything its VC2
+    // receiver takes to the receive relay of a same-side router owning a plane: that router's VC0 receiver channel,
+    // idle on an inter-domain router (its peer sends only into VC2). Where that channel is, as the aux's receive
+    // relay loop takes it.
+    struct InterDomainReceiveRelay {
+        uint32_t noc_x = 0;
+        uint32_t noc_y = 0;
+        uint32_t first_slot_addr = 0;
+        uint32_t num_slots = 0;
+    };
+    std::optional<InterDomainReceiveRelay> inter_domain_receive_relay_;
+    // The owner's side: the aux router feeding its receive relay, which it credits.
+    struct InterDomainReceiveRelayed {
+        uint32_t aux_noc_x = 0;
+        uint32_t aux_noc_y = 0;
+    };
+    std::optional<InterDomainReceiveRelayed> inter_domain_receive_relayed_;
+
+    // This (aux) router's VC2 receiver relays into `owner`'s receive relay.
+    void setup_inter_domain_receive_relay(FabricEriscDatamoverBuilder& owner);
 
     // Shared helper for setting up VC connections
     // upstream_vc_idx: VC of this router's receiver channel

@@ -139,8 +139,8 @@ std::vector<std::string> find_problems(
             }
             continue;
         }
-        if (relays_out[c] != 0) {
-            problems.push_back(where(c) + ": relay edge from a router whose link is up");
+        if (relays_out[c] > 1) {
+            problems.push_back(where(c) + ": more than one split edge");
         }
         const bool perimeter = router.port.capability == EdgeCapability::INTERDOMAIN;
         const Transport link = perimeter ? Transport::Dynamic : Transport::Eth;
@@ -164,6 +164,24 @@ std::vector<std::string> find_problems(
         }
     }
 
+    // whether a domain router (not an inter-domain one) routes this plane on this chip
+    const auto plane_has_domain_router = [&](const Port& port) {
+        return std::any_of(g.routers.begin(), g.routers.end(), [&](const LogicalRouter& r) {
+            return r.port.node == port.node && r.port.plane == port.plane &&
+                   r.port.capability != EdgeCapability::INTERDOMAIN;
+        });
+    };
+    // receive relay -> the aux receivers feeding it (scenario 4: exactly one)
+    std::map<ChannelIndex, size_t> receive_relay_feeds;
+    for (ChannelIndex c = 0; c < g.channels.size(); ++c) {
+        if (is_receive_relay(g, g.channels[c])) {
+            receive_relay_feeds[c] = 0;
+        }
+    }
+    // splits (scenario 3) pair owners and aux routers one to one: owner -> the aux routers it splits into, and back
+    std::map<RouterIndex, std::set<RouterIndex>> split_aux_of;
+    std::map<RouterIndex, std::set<RouterIndex>> split_owners_of;
+
     for (const auto& e : g.edges) {
         if (e.transport != Transport::Noc) {
             continue;
@@ -173,6 +191,43 @@ std::vector<std::string> find_problems(
         const auto& up = g.routers[from.router].port;
         const auto& down = g.routers[to.router].port;
         const std::string what = where(e.from) + " -> " + where(e.to);
+        if (is_receive_relay(g, to)) {
+            // scenario 4: a live aux router's VC2 receiver into the receive relay of a same-side router owning a plane
+            const bool from_aux = from.kind == ChannelKind::Receiver && from.vc == 2 &&
+                                  up.capability == EdgeCapability::INTERDOMAIN && !up.relay_plane &&
+                                  !plane_has_domain_router(up);
+            if (!from_aux || down.relay_plane || !plane_has_domain_router(down) || up.node != down.node ||
+                up.direction != down.direction || up.plane == down.plane) {
+                problems.push_back(
+                    what + ": a receive relay takes only a same-side aux router's VC2 receiver, into a router owning "
+                           "a plane");
+            }
+            receive_relay_feeds[e.to]++;
+            continue;
+        }
+        if (from.kind == ChannelKind::Sender && !up.relay_plane) {
+            // a split (scenario 3): from a worker channel (VC0/VC1) of a live perimeter router owning a plane into the
+            // relay sender of a same-side aux router (a live one whose plane has no domain router). Only worker
+            // channels split: the kernel does not split forwarded traffic (deferred).
+            const bool aux = down.capability == EdgeCapability::INTERDOMAIN && !down.relay_plane &&
+                             !plane_has_domain_router(down);
+            const bool owner = up.capability == EdgeCapability::INTERDOMAIN && plane_has_domain_router(up);
+            const bool worker = from.vc != 2 && !from.from.has_value();
+            if (up.capability != EdgeCapability::INTERDOMAIN) {
+                problems.push_back(what + ": noc edge must run receiver -> sender (or be a relay or split)");
+            } else if (
+                !owner || !worker || !aux || up.node != down.node || up.direction != down.direction ||
+                up.plane == down.plane || to.vc != 0 || to.injection || !is_relay_sender(g, to)) {
+                problems.push_back(
+                    what + ": a split runs only from a VC0/VC1 worker channel of a router owning a plane, into a "
+                           "same-side aux router's relay sender");
+            }
+            if (up.capability == EdgeCapability::INTERDOMAIN) {
+                split_aux_of[from.router].insert(to.router);
+                split_owners_of[to.router].insert(from.router);
+            }
+            continue;
+        }
         if (from.kind == ChannelKind::Sender && up.relay_plane) {
             // a relay: from a down perimeter router into the relay sender of its side's router on its relay plane
             if (down.capability != EdgeCapability::INTERDOMAIN || up.node != down.node ||
@@ -202,6 +257,31 @@ std::vector<std::string> find_problems(
             problems.push_back(what + ": noc edge changes VC");
         } else if (!rules.wires(up, down, from.vc) && !is_folded_corner_turn(g, rules, from.router, to.router, from.vc)) {
             problems.push_back(what + ": the wiring rules don't wire this");
+        }
+    }
+
+    for (const auto& [owner, aux] : split_aux_of) {
+        if (aux.size() != 1) {
+            problems.push_back(
+                g.routers[owner].id + ": a router splits onto one aux router, found " + std::to_string(aux.size()));
+        }
+    }
+    for (const auto& [aux, owners] : split_owners_of) {
+        if (owners.size() != 1) {
+            problems.push_back(
+                g.routers[aux].id + ": an aux router takes one router's split, found " + std::to_string(owners.size()));
+        }
+    }
+
+    for (const auto& [relay, feeds] : receive_relay_feeds) {
+        if (feeds != 1) {
+            problems.push_back(
+                where(relay) + ": a receive relay takes one aux router, found " + std::to_string(feeds));
+        }
+        // with live links on the lowest planes, a side never has both a down link on a routed plane and an aux link:
+        // a router taking a receive relay neither takes a relay nor scatters
+        if (partner_plane.contains(g.channels[relay].router)) {
+            problems.push_back(where(relay) + ": a router taking a receive relay also scatters");
         }
     }
 
@@ -315,7 +395,9 @@ std::vector<std::string> bubble_flow_control_problems(
         const bool into_relay_sender = e.transport == Transport::Noc && from.kind == ChannelKind::Sender &&
                                        graph.routers[to.router].port.capability == EdgeCapability::INTERDOMAIN &&
                                        is_relay_sender(graph, to);
-        if (to.vc < from.vc && !into_relay_sender) {
+        // A receive relay sits on VC0's receiver slot but carries VC2 arrivals: it lands and forwards them on VC2.
+        const bool into_receive_relay = e.transport == Transport::Noc && is_receive_relay(graph, to);
+        if (to.vc < from.vc && !into_relay_sender && !into_receive_relay) {
             problems.push_back(fmt::format(
                 "{} VC{} {} feeds {}'s VC{}: a lower VC",
                 graph.routers[from.router].id,

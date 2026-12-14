@@ -707,7 +707,8 @@ class TestConfig:
 
         if detailed_artefacts:
             TestConfig.OPTIONS_ALL += (
-                "-save-temps=obj -fdump-tree-all -fdump-rtl-all -v "
+                # disable address error as -save-temps macro expansion makes it trigger
+                "-save-temps=obj -fdump-tree-all -fdump-rtl-all -v -Wno-error=address"
             )
 
         TestConfig.OPTIONS_LINK = (
@@ -715,9 +716,9 @@ class TestConfig:
             "-Wl,-z,max-page-size=16 -Wl,-z,common-page-size=16 -Wl,--trace "
         )
         # LLK_ASSERT uses ebreak under ENV_LLK_INFRA (see common/llk_assert.h). Match Hal tensix cflags
-        # (wh_hal.cpp / bh_hal.cpp): -mno-tt-fix-whbhebreak avoids 8 NOPs after ebreak.
+        # (wh_hal.cpp / bh_hal.cpp): -mno-tt-fix-ebreak avoids 8 NOPs after ebreak.
         no_wh_ebreak_fixup = (
-            "-mno-tt-fix-whbhebreak "
+            "-mno-tt-fix-ebreak "
             if TestConfig.CHIP_ARCH
             in (ChipArchitecture.WORMHOLE, ChipArchitecture.BLACKHOLE)
             else ""
@@ -2624,11 +2625,13 @@ class TestConfig:
                 return
 
         # A Tensix stall outlives the TRISC soft reset on Blackhole: unwedge the core, or the next launch hangs too.
+        # ttsim reports an EBREAK itself and does not model the RISC debug registers the check reads.
         try:
-            handle_if_assert_hit(
-                self.temp_elfs,
-                core_loc=TestConfig.TENSIX_LOCATION,
-            )
+            if not TestConfig.runs_on_ttsim():
+                handle_if_assert_hit(
+                    self.temp_elfs,
+                    core_loc=TestConfig.TENSIX_LOCATION,
+                )
         except LLKAssertException:
             getattr(self, "_recover_hung_core", lambda: None)()
             raise
