@@ -1,0 +1,378 @@
+{
+ "task": "HS.3",
+ "attempt": 1,
+ "key": "7b11a86f99c4dcb7",
+ "verdict": "pays",
+ "evidence": "Full model (layers 0-20, DECODER_SKIP=decode), one load, served entries, IDS_READ_ASYNC call-time, 10 seeded-random rounds a cell, 16 cells (4x2k / 8x1k / 4x1792s / single at 131072 and 1024000, steady and resumed). Bytes identical: 0 of 21 layers differ in every cell, back-to-back stress 0 bad, 0 program builds after warm-up. Back to back (the engine's pattern) on is faster in all 16 cells: +0.8..+6.3 ms, median +3.34. Sync (ladder clock): median +0.27 ms over 16 cells; 131072 +0.11..+1.68 in 7 of 8 (resumed single -0.94); 1M packed 4x2k / 8x1k -0.4..-0.6 (6-7/10 rounds slower: within the spread; first engram wait 0 on both sides), 4x1792s +0.14 / +0.67, single +0.87 / -2.61 (outlier rounds on both sides). Layer 0 starts 0.11-0.65 ms earlier (device stamps) in every cell; the first engram wait is shorter in 10 cells, equal in 3, longer in 3 (single). The chain waits 0.01 ms for the read (landed), works 4.2-5.2 ms with no Python step. Op: the read's issue returns in 0.34 ms vs the blocking read's 0.63. A first version that started the chain after the setup lost (smoke -1.7 / -1.1 / +0.7): the change's own cost, fixed by starting the chain before the setup.",
+ "op": [
+  {
+   "case": "ids read: main thread issue -> return (idle device, 8x4)",
+   "off_ms": 0.626,
+   "on_ms": 0.339
+  },
+  {
+   "case": "ids read: issue -> natural-order ids",
+   "off_ms": 0.626,
+   "on_ms": 0.439
+  }
+ ],
+ "model": [
+  {
+   "cell": "sync steady|4x2k|131072",
+   "off": {
+    "wall_ms": 92.651,
+    "device_ms": 93.722
+   },
+   "on": {
+    "wall_ms": 91.864,
+    "device_ms": 92.897
+   }
+  },
+  {
+   "cell": "b2b steady|4x2k|131072",
+   "off": {
+    "wall_ms": 186.143,
+    "device_ms": null
+   },
+   "on": {
+    "wall_ms": 185.327,
+    "device_ms": null
+   }
+  },
+  {
+   "cell": "sync resumed|4x2k|131072",
+   "off": {
+    "wall_ms": 92.595,
+    "device_ms": 93.611
+   },
+   "on": {
+    "wall_ms": 91.633,
+    "device_ms": 92.612
+   }
+  },
+  {
+   "cell": "b2b resumed|4x2k|131072",
+   "off": {
+    "wall_ms": 185.976,
+    "device_ms": null
+   },
+   "on": {
+    "wall_ms": 184.504,
+    "device_ms": null
+   }
+  },
+  {
+   "cell": "sync steady|8x1k|131072",
+   "off": {
+    "wall_ms": 94.232,
+    "device_ms": 95.296
+   },
+   "on": {
+    "wall_ms": 94.121,
+    "device_ms": 95.168
+   }
+  },
+  {
+   "cell": "b2b steady|8x1k|131072",
+   "off": {
+    "wall_ms": 187.611,
+    "device_ms": null
+   },
+   "on": {
+    "wall_ms": 184.907,
+    "device_ms": null
+   }
+  },
+  {
+   "cell": "sync resumed|8x1k|131072",
+   "off": {
+    "wall_ms": 93.1,
+    "device_ms": 94.253
+   },
+   "on": {
+    "wall_ms": 92.351,
+    "device_ms": 93.477
+   }
+  },
+  {
+   "cell": "b2b resumed|8x1k|131072",
+   "off": {
+    "wall_ms": 188.469,
+    "device_ms": null
+   },
+   "on": {
+    "wall_ms": 185.09,
+    "device_ms": null
+   }
+  },
+  {
+   "cell": "sync steady|4x1792s|131072",
+   "off": {
+    "wall_ms": 92.764,
+    "device_ms": 93.843
+   },
+   "on": {
+    "wall_ms": 91.082,
+    "device_ms": 91.993
+   }
+  },
+  {
+   "cell": "b2b steady|4x1792s|131072",
+   "off": {
+    "wall_ms": 187.762,
+    "device_ms": null
+   },
+   "on": {
+    "wall_ms": 184.731,
+    "device_ms": null
+   }
+  },
+  {
+   "cell": "sync resumed|4x1792s|131072",
+   "off": {
+    "wall_ms": 92.072,
+    "device_ms": 93.159
+   },
+   "on": {
+    "wall_ms": 91.672,
+    "device_ms": 92.77
+   }
+  },
+  {
+   "cell": "b2b resumed|4x1792s|131072",
+   "off": {
+    "wall_ms": 187.086,
+    "device_ms": null
+   },
+   "on": {
+    "wall_ms": 183.783,
+    "device_ms": null
+   }
+  },
+  {
+   "cell": "sync steady|single|131072",
+   "off": {
+    "wall_ms": 91.656,
+    "device_ms": 92.633
+   },
+   "on": {
+    "wall_ms": 90.049,
+    "device_ms": 91.031
+   }
+  },
+  {
+   "cell": "b2b steady|single|131072",
+   "off": {
+    "wall_ms": 183.556,
+    "device_ms": null
+   },
+   "on": {
+    "wall_ms": 180.047,
+    "device_ms": null
+   }
+  },
+  {
+   "cell": "sync resumed|single|131072",
+   "off": {
+    "wall_ms": 92.479,
+    "device_ms": 93.467
+   },
+   "on": {
+    "wall_ms": 93.419,
+    "device_ms": 94.285
+   }
+  },
+  {
+   "cell": "b2b resumed|single|131072",
+   "off": {
+    "wall_ms": 186.107,
+    "device_ms": null
+   },
+   "on": {
+    "wall_ms": 181.984,
+    "device_ms": null
+   }
+  },
+  {
+   "cell": "sync steady|4x2k|1024000",
+   "off": {
+    "wall_ms": 114.188,
+    "device_ms": 115.422
+   },
+   "on": {
+    "wall_ms": 114.617,
+    "device_ms": 115.706
+   }
+  },
+  {
+   "cell": "b2b steady|4x2k|1024000",
+   "off": {
+    "wall_ms": 230.358,
+    "device_ms": null
+   },
+   "on": {
+    "wall_ms": 224.823,
+    "device_ms": null
+   }
+  },
+  {
+   "cell": "sync resumed|4x2k|1024000",
+   "off": {
+    "wall_ms": 114.406,
+    "device_ms": 115.64
+   },
+   "on": {
+    "wall_ms": 114.823,
+    "device_ms": 115.788
+   }
+  },
+  {
+   "cell": "b2b resumed|4x2k|1024000",
+   "off": {
+    "wall_ms": 227.865,
+    "device_ms": null
+   },
+   "on": {
+    "wall_ms": 224.935,
+    "device_ms": null
+   }
+  },
+  {
+   "cell": "sync steady|8x1k|1024000",
+   "off": {
+    "wall_ms": 121.37,
+    "device_ms": 122.514
+   },
+   "on": {
+    "wall_ms": 121.993,
+    "device_ms": 123.039
+   }
+  },
+  {
+   "cell": "b2b steady|8x1k|1024000",
+   "off": {
+    "wall_ms": 241.578,
+    "device_ms": null
+   },
+   "on": {
+    "wall_ms": 236.534,
+    "device_ms": null
+   }
+  },
+  {
+   "cell": "sync resumed|8x1k|1024000",
+   "off": {
+    "wall_ms": 120.181,
+    "device_ms": 121.513
+   },
+   "on": {
+    "wall_ms": 120.742,
+    "device_ms": 121.648
+   }
+  },
+  {
+   "cell": "b2b resumed|8x1k|1024000",
+   "off": {
+    "wall_ms": 241.093,
+    "device_ms": null
+   },
+   "on": {
+    "wall_ms": 238.139,
+    "device_ms": null
+   }
+  },
+  {
+   "cell": "sync steady|4x1792s|1024000",
+   "off": {
+    "wall_ms": 116.227,
+    "device_ms": 117.343
+   },
+   "on": {
+    "wall_ms": 116.089,
+    "device_ms": 117.29
+   }
+  },
+  {
+   "cell": "b2b steady|4x1792s|1024000",
+   "off": {
+    "wall_ms": 231.522,
+    "device_ms": null
+   },
+   "on": {
+    "wall_ms": 226.434,
+    "device_ms": null
+   }
+  },
+  {
+   "cell": "sync resumed|4x1792s|1024000",
+   "off": {
+    "wall_ms": 115.826,
+    "device_ms": 116.809
+   },
+   "on": {
+    "wall_ms": 115.153,
+    "device_ms": 116.174
+   }
+  },
+  {
+   "cell": "b2b resumed|4x1792s|1024000",
+   "off": {
+    "wall_ms": 230.542,
+    "device_ms": null
+   },
+   "on": {
+    "wall_ms": 226.999,
+    "device_ms": null
+   }
+  },
+  {
+   "cell": "sync steady|single|1024000",
+   "off": {
+    "wall_ms": 112.784,
+    "device_ms": 113.17
+   },
+   "on": {
+    "wall_ms": 111.911,
+    "device_ms": 112.37
+   }
+  },
+  {
+   "cell": "b2b steady|single|1024000",
+   "off": {
+    "wall_ms": 228.941,
+    "device_ms": null
+   },
+   "on": {
+    "wall_ms": 222.673,
+    "device_ms": null
+   }
+  },
+  {
+   "cell": "sync resumed|single|1024000",
+   "off": {
+    "wall_ms": 114.334,
+    "device_ms": 115.461
+   },
+   "on": {
+    "wall_ms": 116.944,
+    "device_ms": 118.096
+   }
+  },
+  {
+   "cell": "b2b resumed|single|1024000",
+   "off": {
+    "wall_ms": 225.273,
+    "device_ms": null
+   },
+   "on": {
+    "wall_ms": 223.873,
+    "device_ms": null
+   }
+  }
+ ],
+ "tests": [
+  "models/demos/deepseek_v41_flash_d_p/tests/perf/test_hs3_ids_chain_probe.py"
+ ],
+ "written": "2026-12-05T16:53:56",
+ "report": "models/demos/deepseek_v41_flash_d_p/bringup/ledgers/galaxy_8x4-full/results/HS.3_report.md"
+}

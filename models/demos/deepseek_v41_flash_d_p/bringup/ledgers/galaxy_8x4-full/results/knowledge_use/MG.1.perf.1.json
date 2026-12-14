@@ -1,0 +1,23 @@
+{
+ "used": [],
+ "contradicted": [],
+ "missing": [],
+ "cited_only": [],
+ "meta": {
+  "model": "deepseek_v41_flash_d_p",
+  "run": "run1",
+  "task": "MG.1",
+  "role": "perf",
+  "attempt": 1,
+  "agent": "bringup-engineer",
+  "t": "2026-12-14T14:13:58",
+  "head": "e7a7c298e87",
+  "touched": [
+   "models/demos/deepseek_v41_flash_d_p/bringup/BREADCRUMBS.md",
+   "ttnn/ttnn/bringup/ds41/sparse_sdpa/device/kernels/compute/sparse_sdpa_compute.cpp",
+   "ttnn/ttnn/bringup/ds41/sparse_sdpa/device/kernels/compute/sparse_sdpa_fused_dequant.hpp",
+   "ttnn/ttnn/bringup/sdpa/device/kernels/compute/sparse_sdpa_compute.cpp",
+   "ttnn/ttnn/bringup/sdpa/device/kernels/compute/sparse_sdpa_fused_dequant.hpp"
+  ]
+ }
+}

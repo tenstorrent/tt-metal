@@ -1,0 +1,212 @@
+{
+ "task": "HS.4",
+ "attempt": 1,
+ "key": "da6e6f8459b79852",
+ "verdict": "pays",
+ "evidence": "Bytes identical (0/21 layers differ in all 16 cells, stress 0, 0 builds). Layer 0 earlier on the device clock in all 16 cells by 0.10-0.65 ms (median 0.37). Single served entry: sync wall -1.93/-2.85 ms (131072 steady/resumed) and -2.64/-2.87 ms (1024000), 0-2 of 10 rounds slower, device-clock end earlier by the same (layer 1's engram wait shorter: the chain starts earlier). Packed 4x2k/8x1k/4x1792s: -0.68..+1.25 ms, median +0.27, within noise. 16-cell sync median +0.45 ms, b2b pair median +0.46 ms. Op probe: setup 0.45->0.35 (single), 0.48->0.36 (4x2k), 0.58->0.38 ms (8x1k).",
+ "op": [
+  {
+   "case": "setup single (issue + tails + chain plan/start)",
+   "off_ms": 0.4537,
+   "on_ms": 0.3519
+  },
+  {
+   "case": "setup 4x2k",
+   "off_ms": 0.4825,
+   "on_ms": 0.3646
+  },
+  {
+   "case": "setup 8x1k",
+   "off_ms": 0.5842,
+   "on_ms": 0.3801
+  },
+  {
+   "case": "ids issue (PendingIds ctor; cpu_shards not taken)",
+   "off_ms": 0.2561,
+   "on_ms": 0.2777
+  }
+ ],
+ "model": [
+  {
+   "cell": "steady|4x2k|131072 (sync wall; device = end stamp)",
+   "off": {
+    "wall_ms": 91.245,
+    "device_ms": 92.316
+   },
+   "on": {
+    "wall_ms": 90.823,
+    "device_ms": 91.905
+   }
+  },
+  {
+   "cell": "resumed|4x2k|131072 (sync wall; device = end stamp)",
+   "off": {
+    "wall_ms": 91.316,
+    "device_ms": 92.452
+   },
+   "on": {
+    "wall_ms": 91.061,
+    "device_ms": 92.112
+   }
+  },
+  {
+   "cell": "steady|8x1k|131072 (sync wall; device = end stamp)",
+   "off": {
+    "wall_ms": 92.578,
+    "device_ms": 93.692
+   },
+   "on": {
+    "wall_ms": 93.08,
+    "device_ms": 94.164
+   }
+  },
+  {
+   "cell": "resumed|8x1k|131072 (sync wall; device = end stamp)",
+   "off": {
+    "wall_ms": 94.397,
+    "device_ms": 94.88
+   },
+   "on": {
+    "wall_ms": 93.15,
+    "device_ms": 94.221
+   }
+  },
+  {
+   "cell": "steady|4x1792s|131072 (sync wall; device = end stamp)",
+   "off": {
+    "wall_ms": 92.382,
+    "device_ms": 93.633
+   },
+   "on": {
+    "wall_ms": 92.087,
+    "device_ms": 93.253
+   }
+  },
+  {
+   "cell": "resumed|4x1792s|131072 (sync wall; device = end stamp)",
+   "off": {
+    "wall_ms": 91.43,
+    "device_ms": 92.394
+   },
+   "on": {
+    "wall_ms": 90.947,
+    "device_ms": 91.913
+   }
+  },
+  {
+   "cell": "steady|single|131072 (sync wall; device = end stamp)",
+   "off": {
+    "wall_ms": 90.666,
+    "device_ms": 91.767
+   },
+   "on": {
+    "wall_ms": 88.738,
+    "device_ms": 89.653
+   }
+  },
+  {
+   "cell": "resumed|single|131072 (sync wall; device = end stamp)",
+   "off": {
+    "wall_ms": 93.614,
+    "device_ms": 94.668
+   },
+   "on": {
+    "wall_ms": 90.763,
+    "device_ms": 91.782
+   }
+  },
+  {
+   "cell": "steady|4x2k|1024000 (sync wall; device = end stamp)",
+   "off": {
+    "wall_ms": 114.314,
+    "device_ms": 115.354
+   },
+   "on": {
+    "wall_ms": 114.26,
+    "device_ms": 115.447
+   }
+  },
+  {
+   "cell": "resumed|4x2k|1024000 (sync wall; device = end stamp)",
+   "off": {
+    "wall_ms": 114.924,
+    "device_ms": 115.871
+   },
+   "on": {
+    "wall_ms": 114.889,
+    "device_ms": 115.929
+   }
+  },
+  {
+   "cell": "steady|8x1k|1024000 (sync wall; device = end stamp)",
+   "off": {
+    "wall_ms": 121.828,
+    "device_ms": 122.843
+   },
+   "on": {
+    "wall_ms": 121.335,
+    "device_ms": 122.658
+   }
+  },
+  {
+   "cell": "resumed|8x1k|1024000 (sync wall; device = end stamp)",
+   "off": {
+    "wall_ms": 119.359,
+    "device_ms": 120.556
+   },
+   "on": {
+    "wall_ms": 119.84,
+    "device_ms": 120.879
+   }
+  },
+  {
+   "cell": "steady|4x1792s|1024000 (sync wall; device = end stamp)",
+   "off": {
+    "wall_ms": 116.548,
+    "device_ms": 117.381
+   },
+   "on": {
+    "wall_ms": 116.032,
+    "device_ms": 117.024
+   }
+  },
+  {
+   "cell": "resumed|4x1792s|1024000 (sync wall; device = end stamp)",
+   "off": {
+    "wall_ms": 114.996,
+    "device_ms": 116.356
+   },
+   "on": {
+    "wall_ms": 115.679,
+    "device_ms": 116.791
+   }
+  },
+  {
+   "cell": "steady|single|1024000 (sync wall; device = end stamp)",
+   "off": {
+    "wall_ms": 112.477,
+    "device_ms": 113.099
+   },
+   "on": {
+    "wall_ms": 109.835,
+    "device_ms": 110.48
+   }
+  },
+  {
+   "cell": "resumed|single|1024000 (sync wall; device = end stamp)",
+   "off": {
+    "wall_ms": 114.121,
+    "device_ms": 115.3
+   },
+   "on": {
+    "wall_ms": 111.25,
+    "device_ms": 112.154
+   }
+  }
+ ],
+ "tests": [
+  "models/demos/deepseek_v41_flash_d_p/tests/perf/test_hs4_probe.py"
+ ],
+ "written": "2026-12-06T03:42:03",
+ "report": "models/demos/deepseek_v41_flash_d_p/bringup/ledgers/galaxy_8x4-full/results/HS.4_report.md"
+}

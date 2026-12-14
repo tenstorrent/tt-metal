@@ -1,0 +1,58 @@
+{
+ "used": [
+  {
+   "id": "DS41-371",
+   "how": "checked the C++ build is this tree's (build log EXIT 0, _ttnn.so mtime after the merge commit) before any device run",
+   "traced": false,
+   "cited": false
+  },
+  {
+   "id": "K-55",
+   "how": "ran pre-commit (clang-format re-wrapped the p_srcs:: lines) before the single gate --check so its units stay valid",
+   "traced": true,
+   "cited": false
+  }
+ ],
+ "contradicted": [],
+ "missing": [
+  "a gate reduced by the owner to accuracy + ladder units still runs the F339 isolation-reach check; any fork-kernel edit then fails the verdict without an isolation test or waiver (added as DS41-560)"
+ ],
+ "overseer": [
+  {
+   "id": "OV-3",
+   "answer": "n/a",
+   "evidence": "no padding or inflated work: the only change is the #65815 enumerator rename in two sparse_sdpa kernels"
+  },
+  {
+   "id": "OV-135",
+   "answer": "done",
+   "evidence": "kept attempt 1's build (EXIT 0, _ttnn.so 14:10) and its p_srcs:: fixes; ran only the reduced one-case gate: 148/148 err values identical to MO.1, 4x2k@1M 106.8 ms b2b (results/MG.1_report.md)"
+  }
+ ],
+ "nonmodel": "NON-MODEL CHANGE: ttnn/ttnn/bringup/sdpa/device/kernels/compute/sparse_sdpa_compute.cpp, sparse_sdpa_fused_dequant.hpp, CHANGELOG.md: SrcA/SrcB -> p_srcs:: for main #65815 (legacy flat fork, legacy_fork_edits); upstream PR none",
+ "cited_only": [
+  "DS41-560"
+ ],
+ "meta": {
+  "model": "deepseek_v41_flash_d_p",
+  "run": "run1",
+  "task": "MG.1",
+  "role": "perf",
+  "attempt": 2,
+  "agent": "bringup-engineer",
+  "t": "2026-12-14T14:37:40",
+  "head": "b980ac94788",
+  "touched": [
+   "models/demos/deepseek_v41_flash_d_p/bringup/BREADCRUMBS.md",
+   "models/demos/deepseek_v41_flash_d_p/bringup/known_issues.md",
+   "models/demos/deepseek_v41_flash_d_p/bringup/ledgers/galaxy_8x4-full/results/MG.1.json",
+   "models/demos/deepseek_v41_flash_d_p/bringup/ledgers/galaxy_8x4-full/results/MG.1_report.md",
+   "models/demos/deepseek_v41_flash_d_p/bringup/ledgers/galaxy_8x4-full/results/NONMODEL_inventory.md",
+   "models/demos/deepseek_v41_flash_d_p/bringup/ledgers/galaxy_8x4-full/results/knowledge_use/MG.1.perf.2.json",
+   "ttnn/ttnn/bringup/ds41/sparse_sdpa/CHANGELOG.md",
+   "ttnn/ttnn/bringup/ds41/sparse_sdpa/device/kernels/compute/sparse_sdpa_compute.cpp",
+   "ttnn/ttnn/bringup/sdpa/CHANGELOG.md",
+   "ttnn/ttnn/bringup/sdpa/device/kernels/compute/sparse_sdpa_compute.cpp"
+  ]
+ }
+}

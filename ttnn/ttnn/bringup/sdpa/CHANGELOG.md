@@ -750,3 +750,13 @@ Build fixes after fork_op.py (no behaviour change):
 - Files: sparse_sdpa.cpp, sparse_sdpa.hpp, sdpa_nanobind.cpp, device/sparse_sdpa_lanes_device_operation.cpp,
   device/sparse_sdpa_lanes_device_operation.hpp, device/kernels/dataflow/sparse_sdpa_reader.cpp,
   device/kernels/dataflow/sparse_sdpa_writer.cpp, README.md, ../INDEX.md
+
+### API port after the merge of main 05a10441d31 (LLK Srcs -> p_srcs::, #65815)
+- What: the bare `SrcA` / `SrcB` operands of `TT_OP_UNPACR` / `TTI_UNPACR` / `TT_OP_UNPACR_NOP` in
+  `device/kernels/compute/sparse_sdpa_compute.cpp` (row-unpack init) and `sparse_sdpa_fused_dequant.hpp` (fused
+  dequant unpack) are `p_srcs::SrcA` / `p_srcs::SrcB`, exactly main's port of the stock sparse_sdpa kernel in
+  6d5c6dca6d6 (#65815: the unscoped `enum Srcs` became the scoped constants `struct p_srcs`). Same encoding values
+  (SrcA 0, SrcB 1): behaviour unchanged.
+- Why: the kernels no longer JIT-compile after the merge (the names left namespace ckernel).
+- Needed by: deepseek_v41_flash_d_p MG.1 (merge of green main d51c8e8e72d)
+- Files: device/kernels/compute/sparse_sdpa_compute.cpp, device/kernels/compute/sparse_sdpa_fused_dequant.hpp

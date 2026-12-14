@@ -182,11 +182,19 @@ using namespace ckernel::unpacker;
 template <uint32_t K_DIM, uint32_t K_CHUNK>
 inline void init() {
     static constexpr uint32_t row = TT_OP_UNPACR(
-        SrcA, 0b01000001 /*SrcA row += 1, z += 1*/, 0, 0, 0, 1, 0, p_unpacr::RAREFYB_DISABLE, 0, 0, 0, 0, 1);
+        p_srcs::SrcA, 0b01000001 /*SrcA row += 1, z += 1*/, 0, 0, 0, 1, 0, p_unpacr::RAREFYB_DISABLE, 0, 0, 0, 0, 1);
     static constexpr uint32_t row_valid =
-        TT_OP_UNPACR(SrcA, 0b01000001, 0, 0, 0, 1, 1, p_unpacr::RAREFYB_DISABLE, 0, 0, 0, 0, 1);
+        TT_OP_UNPACR(p_srcs::SrcA, 0b01000001, 0, 0, 0, 1, 1, p_unpacr::RAREFYB_DISABLE, 0, 0, 0, 0, 1);
     static constexpr uint32_t srcb_valid = TT_OP_UNPACR_NOP(
-        SrcB, 0, 0, p_unpacr_nop::SET_DVALID, 0, p_unpacr_nop::WAIT_LIKE_UNPACR, 0, 0, p_unpacr_nop::UNP_ZEROSRC);
+        p_srcs::SrcB,
+        0,
+        0,
+        p_unpacr_nop::SET_DVALID,
+        0,
+        p_unpacr_nop::WAIT_LIKE_UNPACR,
+        0,
+        0,
+        p_unpacr_nop::UNP_ZEROSRC);
     TTI_STALLWAIT(p_stall::STALL_CFG, p_stall::UNPACK);
     TTI_RDCFG(p_gpr_unpack::SR_UNPACK_UNTILIZER_STATE_0, UNP0_ADDR_CTRL_XY_REG_1_Ystride_ADDR32);
     TTI_RDCFG(p_gpr_unpack::SR_UNPACK_UNTILIZER_STATE_1, THCON_SEC0_REG5_Tile_x_dim_cntx0_ADDR32);

@@ -1,0 +1,57 @@
+{
+ "task": "MO.1",
+ "attempt": 1,
+ "key": "a29ce91f58bbfc49",
+ "verdict": "pays",
+ "evidence": "Op level (mesh only, 0 loads; a C++ change cannot switch in one load, so the off side is the committed code's recorded numbers on the same tests): the flat routed expert (tests/test_p17_x_pieces.py, 12 experts x M a chip, shipped x_min_piece_bytes) M 64/256/512/1024: 0.545/0.764/1.434/2.748 ms (P1.7 record) -> 0.541/0.721/1.337/2.571 (-0.7/-5.6/-6.8/-6.4 %); the whole block (test_p17_moe_block_fork, chunk 2048/5120/8192) PCC 0.99419/0.99415/0.99415 = P1.7, 5/5 repeats bit-identical, rows split by main's #68418 at 6208 B, no hang. Model level (tests/perf/test_wd1_chunk_time.py, layers 0-20, the gate's packed env, 4x2k steady, off = WD.3's record of the same probe and cells): routed_experts_combine (experts + combine) device -0.90 / -0.78 ms a chunk at 131k / 1M, the MoE ops' spans -1.10 / -0.76, device total (ladder, median of profiled runs) 80.79 -> 79.76 / 96.00 -> 95.60; plain wall median 89.42 -> 89.55 / 105.25 -> 105.65 (flat, within noise: the held process now runs without TT_METAL_SHM_TRACKING_DISABLED, so host enqueue is not comparable, +5 ms on both cells; the MoE ops' own host time is unchanged). 0 builds after warm-up. Weight packing key unchanged (no cache rebuild).",
+ "op": [
+  {
+   "case": "flat_routed_expert M256 (12 experts a chip)",
+   "off_ms": 0.764,
+   "on_ms": 0.721
+  },
+  {
+   "case": "flat_routed_expert M512",
+   "off_ms": 1.434,
+   "on_ms": 1.337
+  },
+  {
+   "case": "flat_routed_expert M1024",
+   "off_ms": 2.748,
+   "on_ms": 2.571
+  },
+  {
+   "case": "flat_routed_expert M64",
+   "off_ms": 0.545,
+   "on_ms": 0.541
+  }
+ ],
+ "model": [
+  {
+   "cell": "4x2k steady 131072 (layers 0-20)",
+   "off": {
+    "wall_ms": 89.42,
+    "device_ms": 80.79
+   },
+   "on": {
+    "wall_ms": 89.55,
+    "device_ms": 79.76
+   }
+  },
+  {
+   "cell": "4x2k steady 1024000 (layers 0-20)",
+   "off": {
+    "wall_ms": 105.25,
+    "device_ms": 96.0
+   },
+   "on": {
+    "wall_ms": 105.65,
+    "device_ms": 95.6
+   }
+  }
+ ],
+ "tests": [
+  "models/demos/deepseek_v41_flash_d_p/tests/test_p17_x_pieces.py"
+ ],
+ "written": "2026-12-07T20:04:32"
+}

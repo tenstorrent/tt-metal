@@ -1,0 +1,101 @@
+{
+ "task": "IL.1",
+ "attempt": 1,
+ "key": "ee2be98a44f976aa",
+ "verdict": "pays",
+ "evidence": "Bit identity (the owner's target) first: op (held TtIndexer, the dynamic glued call: keys_gathered, lane_ranges, q 128, 256 rows, block select at 1M; tests/perf/test_il1_qk_probe.py) INDEXER_QK_LOFI=on (transposed tiles, qk at LoFi, fp32 relu tiles) vs INDEXER_QK_FIDELITY=hifi2: 0 of 570M (131072) / 4.2G (1024000) score bytes and 0 block-max bytes differ; top-512 vs native identical to hifi2 (0.853 / 0.814; IL.0 lofi 0.849 / 0.813). Model (layers 0-20, tests/perf/test_il1_model_probe.py IL1_OFF=hifi2): 0 of 21 layers differ in all 16 cells (4x2k / 8x1k / 4x1792s / single, steady + resumed, 131072 / 1024000), stress 0, 0 builds after warm-up. Fork check (8x4 held mesh): LoFi == HiFi2 transposed bit for bit, 0 of 42M scores differ from the default call. Speed vs today's IL.0 (plain LoFi): device span (IZ.1 zones probe, ring form, slowest chip) 1024000 5232-5306 -> 5116-5145 us, 131072 828-839 -> 843-867 us; op sync wall (median of 8, keys_gathered form) 131072 1.038 -> 1.044, 1024000 7.201 -> 7.379 ms (two runs: +0.13 / +0.18); model (layers 0-20, HS3_N=6, device-clock end stamp) 1024000 4x2k 108.66 -> 108.52 / resumed 107.70 -> 107.45, 8x1k 115.36 -> 115.11 / 114.03 -> 113.81, 4x1792s 108.68 -> 108.89 / 108.16 -> 108.51, single 103.41 -> 102.11 / 103.28 -> 103.00; 131072 within +-0.3 except 4x2k steady -2.2. Not slower than IL.0 and bit-identical to HiFi2 (owner criterion); vs HiFi2 (RB.1) the gain is IL.0's (-3.5..-4 ms device a chunk at 1M). The bf16 relu pack (INDEXER_QK_LOFI=bf16) measured no speed-up (LoFi is unpacker-bound: qk unpack ~2870, gate-MAC unpack ~1500 cycles a score tile) and moves bytes, so the shipped on is the fp32 (bit-identical) form.",
+ "op": [
+  {
+   "case": "ring score 256 rows q128 p131072 device span ms (zones, median of runs)",
+   "off_ms": 0.834,
+   "on_ms": 0.855
+  },
+  {
+   "case": "ring score 256 rows q128 p1024000 device span ms (zones, median of runs)",
+   "off_ms": 5.269,
+   "on_ms": 5.13
+  },
+  {
+   "case": "ring score sync wall ms p131072 (keys_gathered form)",
+   "off_ms": 1.0384,
+   "on_ms": 1.0437
+  },
+  {
+   "case": "ring score sync wall ms p1024000 (keys_gathered form)",
+   "off_ms": 7.2008,
+   "on_ms": 7.3787
+  }
+ ],
+ "model": [
+  {
+   "cell": "4x2k p1024000 steady (layers 0-20)",
+   "off": {
+    "wall_ms": 107.5,
+    "device_ms": 108.66
+   },
+   "on": {
+    "wall_ms": 107.64,
+    "device_ms": 108.52
+   }
+  },
+  {
+   "cell": "8x1k p1024000 steady (layers 0-20)",
+   "off": {
+    "wall_ms": 114.05,
+    "device_ms": 115.36
+   },
+   "on": {
+    "wall_ms": 113.81,
+    "device_ms": 115.11
+   }
+  },
+  {
+   "cell": "4x1792s p1024000 steady (layers 0-20)",
+   "off": {
+    "wall_ms": 107.55,
+    "device_ms": 108.68
+   },
+   "on": {
+    "wall_ms": 107.86,
+    "device_ms": 108.89
+   }
+  },
+  {
+   "cell": "single p1024000 steady (layers 0-20)",
+   "off": {
+    "wall_ms": 102.39,
+    "device_ms": 103.41
+   },
+   "on": {
+    "wall_ms": 101.35,
+    "device_ms": 102.11
+   }
+  },
+  {
+   "cell": "4x2k p131072 steady (layers 0-20)",
+   "off": {
+    "wall_ms": 91.59,
+    "device_ms": 92.61
+   },
+   "on": {
+    "wall_ms": 89.35,
+    "device_ms": 90.45
+   }
+  },
+  {
+   "cell": "single p131072 steady (layers 0-20)",
+   "off": {
+    "wall_ms": 85.87,
+    "device_ms": 86.72
+   },
+   "on": {
+    "wall_ms": 85.87,
+    "device_ms": 86.67
+   }
+  }
+ ],
+ "tests": [
+  "models/demos/deepseek_v41_flash_d_p/tests/perf/test_il1_qk_probe.py"
+ ],
+ "written": "2026-12-07T04:23:53"
+}

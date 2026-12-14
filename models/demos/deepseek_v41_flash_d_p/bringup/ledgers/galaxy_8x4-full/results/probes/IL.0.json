@@ -1,0 +1,190 @@
+{
+ "task": "IL.0",
+ "attempt": 1,
+ "key": "a9cfba0f06a6aa50",
+ "verdict": "pays",
+ "evidence": "Accuracy first: op (held TtIndexer, single 8192 layout, CPU native score over the device-decoded key order, 16 rows): top-512 overlap vs native lofi 0.849 / hifi2 0.853 at 131072, 0.813 / 0.814 at 1024000 (limit 1 - 2 x official miss: 0.587 / 0.497); lofi vs hifi2 0.972 / 0.960; score rel vs the device-format CPU 0.043 (hifi2 0.0049); lofi deterministic. test_chunk8192_reference (gate unit, change on): every err_* and top5 within its limit (worst 0.63 x limit, L07; final hidden 0.141 / 0.135 vs 0.259 / 0.242, top5 1.0), within 0.3 % of IQ.1's hifi2 values. Op time (sync wall a call, median of 6): 1.170 -> 1.036 ms at 131072, 8.660 -> 6.261 at 1024000. Model (full model on side, measure --part test, one load; off = RB.1.json, the 4x2k 262k cell also vs the RB.1 re-run): 1024000 device -3.5..-4.0 ms a chunk in every packing, steady b2b wall -5.6..-6.8 (single served entry 110.2 -> 103.5), resumed b2b -3.0..-9.7 except 4x2k +0.5; 262144 device -0.4..-2.1; 131072 / 51200 device -0.1..-0.7, walls within their spread (the 4x2k resumed b2b cell is bimodal on both sides: RB.1 163.7, on 166.2, its device 84.85 -> 84.72). 0 program builds after warm-up, strict no-rebuild 9/9, served isolation 0 mismatches.",
+ "op": [
+  {
+   "case": "ring score 256 rows q128 p131072",
+   "off_ms": 1.17,
+   "on_ms": 1.036
+  },
+  {
+   "case": "ring score 256 rows q128 p1024000",
+   "off_ms": 8.66,
+   "on_ms": 6.261
+  }
+ ],
+ "model": [
+  {
+   "cell": "1x8k p1024000 steady",
+   "off": {
+    "wall_ms": 111.0,
+    "device_ms": 99.97
+   },
+   "on": {
+    "wall_ms": 104.2,
+    "device_ms": 96.21
+   }
+  },
+  {
+   "cell": "4x2k p1024000 steady",
+   "off": {
+    "wall_ms": 112.4,
+    "device_ms": 101.18
+   },
+   "on": {
+    "wall_ms": 106.3,
+    "device_ms": 97.28
+   }
+  },
+  {
+   "cell": "4x1792s p1024000 steady",
+   "off": {
+    "wall_ms": 112.9,
+    "device_ms": 101.63
+   },
+   "on": {
+    "wall_ms": 107.2,
+    "device_ms": 98.1
+   }
+  },
+  {
+   "cell": "8x1k p1024000 steady",
+   "off": {
+    "wall_ms": 116.3,
+    "device_ms": 107.53
+   },
+   "on": {
+    "wall_ms": 110.7,
+    "device_ms": 103.53
+   }
+  },
+  {
+   "cell": "single served p1024000 steady",
+   "off": {
+    "wall_ms": 110.2,
+    "device_ms": 99.0
+   },
+   "on": {
+    "wall_ms": 103.5,
+    "device_ms": 94.78
+   }
+  },
+  {
+   "cell": "single served p1024000 resumed",
+   "off": {
+    "wall_ms": 112.5,
+    "device_ms": 102.16
+   },
+   "on": {
+    "wall_ms": 108.1,
+    "device_ms": 95.3
+   }
+  },
+  {
+   "cell": "4x2k p1024000 resumed",
+   "off": {
+    "wall_ms": 110.9,
+    "device_ms": 101.24
+   },
+   "on": {
+    "wall_ms": 111.4,
+    "device_ms": 97.19
+   }
+  },
+  {
+   "cell": "8x1k p1024000 resumed",
+   "off": {
+    "wall_ms": 118.4,
+    "device_ms": 107.9
+   },
+   "on": {
+    "wall_ms": 108.7,
+    "device_ms": 102.61
+   }
+  },
+  {
+   "cell": "1x8k p262144 steady",
+   "off": {
+    "wall_ms": 93.0,
+    "device_ms": 85.89
+   },
+   "on": {
+    "wall_ms": 91.8,
+    "device_ms": 83.83
+   }
+  },
+  {
+   "cell": "4x2k p262144 steady",
+   "off": {
+    "wall_ms": 93.6,
+    "device_ms": 84.71
+   },
+   "on": {
+    "wall_ms": 94.7,
+    "device_ms": 84.35
+   }
+  },
+  {
+   "cell": "1x8k p131072 steady",
+   "off": {
+    "wall_ms": 89.5,
+    "device_ms": 80.51
+   },
+   "on": {
+    "wall_ms": 93.1,
+    "device_ms": 79.79
+   }
+  },
+  {
+   "cell": "4x2k p131072 steady",
+   "off": {
+    "wall_ms": 89.4,
+    "device_ms": 80.15
+   },
+   "on": {
+    "wall_ms": 90.1,
+    "device_ms": 79.81
+   }
+  },
+  {
+   "cell": "8x1k p131072 steady",
+   "off": {
+    "wall_ms": 90.9,
+    "device_ms": 81.56
+   },
+   "on": {
+    "wall_ms": 92.5,
+    "device_ms": 80.86
+   }
+  },
+  {
+   "cell": "4x2k p51200 steady",
+   "off": {
+    "wall_ms": 91.5,
+    "device_ms": 79.0
+   },
+   "on": {
+    "wall_ms": 91.5,
+    "device_ms": 79.23
+   }
+  },
+  {
+   "cell": "single served p51200 steady",
+   "off": {
+    "wall_ms": 88.8,
+    "device_ms": 77.6
+   },
+   "on": {
+    "wall_ms": 88.8,
+    "device_ms": 77.96
+   }
+  }
+ ],
+ "tests": [
+  "models/demos/deepseek_v41_flash_d_p/tests/perf/test_il0_qk_lofi_probe.py"
+ ],
+ "written": "2026-12-06T19:42:14"
+}

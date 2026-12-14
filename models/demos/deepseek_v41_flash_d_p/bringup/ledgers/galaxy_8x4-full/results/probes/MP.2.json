@@ -1,0 +1,68 @@
+{
+ "task": "MP.2",
+ "attempt": 1,
+ "key": "a71a398dbb3b489e",
+ "verdict": "pays",
+ "evidence": "Op level (8x4, device profiler, slowest chip, median of 6, both sides in one open; tests/perf/test_mp2_mhc_post_tail_probe.py): [256, 5120] (packed 8192) ffn 156.1 -> 137.1 us (-18.9), attn with the feed 209.6 -> 198.2 (-11.4); [160, 5120] ffn 101.7 -> 94.2 (-7.5), attn 137.0 -> 126.0 (-11.1); every output (X', stats, hc, y, feed) bit-identical; above the brief's ~10 us a call bar at the packed chunk (mean -15 us). Model level (held layers 0-20, DECODER_SKIP=decode, the gate's walls env, one load, 6 seeded rounds; tests/perf/test_mp2_model_probe.py): sync wall -0.77 / -1.57 / -0.76 ms and device-clock end stamp -0.69 / -1.32 / -0.77 ms (4x2k@131072 / 8x1k@1024000 / single@131072, steady); 0 of 21 layers differ, 0 builds after warm-up, stress chunks equal. Remaining tail: the late NoC rows (y 2-4) stay late after the reversed unit order (positional, DS41-509), and the attn call still ends with the feed's sends (DS41-355).",
+ "op": [
+  {
+   "case": "ffn [256,5120] T256",
+   "off_ms": 0.1561,
+   "on_ms": 0.1371
+  },
+  {
+   "case": "attn+feed [256,5120] T256",
+   "off_ms": 0.2096,
+   "on_ms": 0.1982
+  },
+  {
+   "case": "ffn [160,5120] T160",
+   "off_ms": 0.1017,
+   "on_ms": 0.0942
+  },
+  {
+   "case": "attn+feed [160,5120] T160",
+   "off_ms": 0.137,
+   "on_ms": 0.126
+  }
+ ],
+ "model": [
+  {
+   "cell": "steady 4x2k p131072",
+   "off": {
+    "wall_ms": 90.69,
+    "device_ms": 88.95
+   },
+   "on": {
+    "wall_ms": 89.92,
+    "device_ms": 88.26
+   }
+  },
+  {
+   "cell": "steady 8x1k p1024000",
+   "off": {
+    "wall_ms": 121.89,
+    "device_ms": 119.11
+   },
+   "on": {
+    "wall_ms": 120.31,
+    "device_ms": 117.79
+   }
+  },
+  {
+   "cell": "steady single p131072",
+   "off": {
+    "wall_ms": 88.57,
+    "device_ms": 86.63
+   },
+   "on": {
+    "wall_ms": 87.81,
+    "device_ms": 85.86
+   }
+  }
+ ],
+ "tests": [
+  "models/demos/deepseek_v41_flash_d_p/tests/perf/test_mp2_mhc_post_tail_probe.py"
+ ],
+ "written": "2026-12-06T06:47:20"
+}

@@ -1319,6 +1319,94 @@ notes:
     SLOWER at every shape (131k +0.05..+0.16 ms a call, 1M +1.0..+2.0 ms; lanes 131k -0.03, 1M +0.98). A perf pick that
     does not pay at op level stops there: no accuracy or gate runs. Write the report (the numbers, why the FPU path is slower,
     what actually bounds the op) and stop.'
+- id: OV-127
+  tasks:
+  - HS.2
+  status: open
+  t: '2026-12-05T13:48:20'
+  text: 'OWNER: no repeat of HS.1''s hours. Build the overlap; quick accuracy check (minutes); the full-model 10-round wall
+    on/off probe with stamps; record the probe; then STOP. Do NOT run gate --check: if the probe pays, the orchestrator''s
+    A/B is the full perf ladder and the accept gate runs full accuracy once.'
+- id: OV-128
+  tasks:
+  - IV.1
+  status: open
+  t: '2026-12-06T21:03:27'
+  text: 'OWNER 2026-12-06: ''throttle'' is an answer only with proof. For every slow cell or slow pair, record the chips''
+    clock per chunk (AICLK / device-clock stamps vs wall-clock, temperature and power if telemetry gives them, read without
+    disturbing the run) and show the slowdown tracks the clock drop (same chunks, same size); if it does not, it is not
+    throttle: find the real cause. No conclusion from rt device ms alone.'
+- id: OV-129
+  tasks:
+  - IV.1
+  status: open
+  t: '2026-12-06T21:04:31'
+  text: 'Overseer: the 128k resumed b2b pair walls are BIMODAL, not spread: a tight cluster 176-182 ms plus 2-5 of 10 runs
+    at 186-199 (+8-15 ms); steady also has single +8-20 ms runs (4x2k RB.1 97.5 / 97.6 / 110.6, IL.0 103.4). With 10 runs
+    the median flips between clusters (4x1792s IL.0 median 183 between 180.1 and 186.0 = the 83.0 -> 78.6k). Find the discrete
+    ~8-15 ms stall: which chunk, which phase (host before first op, a layer''s gap, end-of-chunk readback/acks, engram,
+    GC, a sync), which chip; then fix it or make the ladder robust (more runs; report the stall rate separately).'
+- id: OV-130
+  tasks:
+  - IV.1
+  status: open
+  t: '2026-12-06T21:06:26'
+  text: 'OWNER 2026-12-06: the ladder curves were smooth in context until the switch to back-to-back timing (BB.1 / RB.1);
+    since then tok/s jumps non-monotonically with context (e.g. RB.1 4x2k steady 50k 89.5 < 128k 91.6k; 8x1k resumed 128k
+    72.4 < 256k 76.6). Treat that as a defect of the b2b path or its measurement until proven otherwise: in the same load,
+    time the same cells synced and b2b, per chunk, and find what b2b adds (the host racing ahead / queue depth, the next
+    chunk''s host work or uploads overlapping a running chunk, the KV manager''s data mover, engram, readback / acks timing,
+    how the pair wall is split into per-chunk numbers). Fix the cause (or the measurement) so the curve is smooth and repeatable;
+    report before / after.'
+- id: OV-131
+  tasks:
+  - WR.1
+  status: open
+  t: '2026-12-07T09:29:36'
+  text: 'The overseer stopped attempt 3 (perf): overseer: host memory reserve lowered to 25 GB (owner rule for the end stretch);
+    resume, run gate --check again, nothing else changes'
+- id: OV-132
+  tasks:
+  - LC.1
+  status: open
+  t: '2026-12-07T10:29:54'
+  text: 'The overseer stopped attempt 1 (fix): overseer: gate trimmed to the change''s size (owner rule); same brief'
+- id: OV-133
+  tasks:
+  - LS.1
+  status: open
+  t: '2026-12-07T11:06:42'
+  text: 'Match tt-d-gen''s process environment too: its prefill_runner sets TT_METAL_SHM_TRACKING_DISABLED=1 by default
+    (prefill_runner.py:274; tt-smi memory-stats tracking off: no global mutex + 32-device shm update per buffer alloc/free,
+    no per-op std::any capture hook). Our tests and the resident runner run with it ON. Set it for the ladder / walls /
+    skip-positions tests and the resident runner the same way the runner does (before the mesh opens), check that nothing
+    in our tests reads the tracking, and report its effect on 4x2k / 8x1k at 131072 (one load can''t toggle it: say how
+    you measured, e.g. two loads, q25 + stall rate). If anything else the runner sets before device open differs from our
+    harness, list it and match it.'
+- id: OV-134
+  tasks:
+  - MO.1
+  status: open
+  t: '2026-12-07T21:33:21'
+  text: 'The overseer stopped attempt 1 (perf): OWNER 2026-12-07: no expensive re-runs for procedural reasons. Every gate
+    metric passed on the first gate --check; the only failure was F339 reach on two weight-load functions (moe_weights.py
+    same_packing, FlatRoutedExpert.__init__). Do not re-run the gate; the overseer commits on the passed units.'
+- id: OV-135
+  tasks:
+  - MG.1
+  status: open
+  t: '2026-12-14T14:13:56'
+  text: 'The overseer stopped attempt 1 (perf): OWNER 2026-12-14: first a one-case check (4x2k at 1M, perf + correctness)
+    on the merged tree before anything else; MG.1''s gate is being reduced to that case. Keep the build and any build-break
+    fixes you made; the next attempt continues from them.'
+- id: OV-136
+  tasks:
+  - MG.1
+  status: open
+  t: '2026-12-14T14:38:34'
+  text: 'The overseer stopped attempt 3 (perf): Overseer: attempt 2''s gate passed every unit; it failed only on the isolation-reach
+    rule (no isolation test in the reduced gate). The overseer adds the fast isolation tier to the gate; no agent work is
+    needed.'
 fixes:
 - id: FIX.1
   title: 'Owner order: no padding to get around a kernel limit'
@@ -2323,6 +2411,39 @@ fixes:
   - models/demos/deepseek_v41_flash_d_p/bringup/known_issues.md
   - models/demos/deepseek_v41_flash_d_p/bringup/ledgers/galaxy_8x4-full/results
   placed: '2026-12-05T03:03:42'
+- id: FIX.51
+  title: 'ladder_common._engram_ms: tolerate HS.3''s non-numeric engram_times entries (PL.7S crashed at 256k+)'
+  gate:
+  - BB.1
+  status: placed
+  t: '2026-12-06T01:47:17'
+  text: 'PL.7S (single 8192 ladder) failed at 262144 and above: tests/packed/ladder_common.py:730 _engram_ms does float(x)
+    over model.engram_times[layer] values, and HS.3''s C++ chain now records tuple entries there (TypeError: float() argument
+    must be ... not ''tuple''; log runs/run1/logs/PL.7S.log, test_skip_positions._single_split). Fix the helper only (test
+    code): sum only numeric entries (or read the chain''s stage times correctly), keep the output format. No model change.
+    Check with the smallest run that reaches _single_split (test_skip_positions at one position >= 262144), then stop. PL.7S
+    then re-runs its failed unit.'
+  paths:
+  - models/demos/deepseek_v41_flash_d_p/tests/packed
+  units:
+  - BB.1#test_skip_positions
+  placed: '2026-12-06T01:51:44'
+- id: FIX.52
+  title: 'test_served_isolation: count HS.4''s chain entry (PendingIds.start_setup) as a chain start'
+  gate:
+  - IT.3
+  status: placed
+  t: '2026-12-06T05:19:40'
+  text: 'HS.4 (HOST_SETUP_CPP=on, uncommitted in the tree, accepted) failed its served isolation unit only on the test''s
+    own counter: ''IDS_READ_ASYNC=on: 0 chains started in 27 calls'' (logs/HS.4.shared/HS.4_test_served_isolation.log).
+    The counter in tests/packed/test_served_isolation.py hooks tt/ids_read.PendingIds.start; HS.4 starts the same chain
+    through its new PendingIds.start_setup (one C++ call: setup + chain). Fix the test only: count a chain start from either
+    entry (start or start_setup), keep every isolation check as it is, and keep the assertion that every on-side call starts
+    a chain. No model change (HS.4''s tt/ edits in the tree are not yours: do not touch them). Run your gate --check once
+    (the served isolation test with the tree as it is, HS.4 on) and stop.'
+  paths:
+  - models/demos/deepseek_v41_flash_d_p/tests/packed
+  placed: '2026-12-06T05:31:17'
 classified:
   L.smoke:
     kind: framework
@@ -2365,3 +2486,7 @@ classified:
     kind: framework
     why: ''
     t: '2026-12-03T13:37:22'
+  MG.1:
+    kind: infra
+    why: ''
+    t: '2026-12-14T14:52:33'

@@ -1,0 +1,157 @@
+{
+ "task": "WR.1",
+ "attempt": 4,
+ "key": "79580291cbc2f12c",
+ "verdict": "pays",
+ "evidence": "Owner 2026-12-07: re-applied unchanged (attempt 2's code; attempt 4 resumes attempt 3's tree); not re-measured. Recorded in attempt 1: Model probe (tests/perf/test_hw3_stall.py HW3_VARIANTS=rpoff,rpon, the shipped call-time switch, layers 0-20, one load, 12 cells x 21 rounds interleaved seeded, 0 builds): the moved workers (CPUs 1/2 -> 58/39, live scan found the Weka pollers on 1/2) wait 15-37 -> 0.0 ms a run in the runqueue; all threads' runqueue wait a run 39 -> 8 ms (resumed), 19 -> 3 ms (steady); main thread ~0 either way. Walls: steady cells faster in all 6 (paired medians -0.05..-0.77 ms a chunk, 78/126 rounds, sign p~0.005); resumed neutral (61/126: single 131k -2.15 ms 16/21, 8x1k 131k +3.90 ms 6/21, 1M +0.24..+0.65); pooled paired rel median -0.13 %, mean +1.54 % [-0.16, +3.56] (stall-window outliers), 139/252 faster; stall rate 21.0 -> 24.6 %. Device-clock spans: 10/12 cells equal or lower. Op probe (test_wr1_worker_repin.py, an engram upload piece 128x6144 bfp8 x 32 chips, 21 rounds): enqueue 0.466 -> 0.504 ms, with sync 0.571 -> 0.603 (paired +0.03, 10/21; the parallel_for is not contended in an idle loop). Small gain, steady only; the A/B decides.",
+ "op": [
+  {
+   "case": "upload piece 128x6144 bfp8 x32 enqueue",
+   "off_ms": 0.466,
+   "on_ms": 0.504
+  },
+  {
+   "case": "upload piece 128x6144 bfp8 x32 enqueue+sync",
+   "off_ms": 0.571,
+   "on_ms": 0.603
+  }
+ ],
+ "model": [
+  {
+   "cell": "4x2k|steady|131072",
+   "off": {
+    "wall_ms": 91.44,
+    "device_ms": 89.32
+   },
+   "on": {
+    "wall_ms": 91.29,
+    "device_ms": 89.31
+   }
+  },
+  {
+   "cell": "4x2k|resumed|131072",
+   "off": {
+    "wall_ms": 180.25,
+    "device_ms": 176.09
+   },
+   "on": {
+    "wall_ms": 179.17,
+    "device_ms": 175.23
+   }
+  },
+  {
+   "cell": "8x1k|steady|131072",
+   "off": {
+    "wall_ms": 93.55,
+    "device_ms": 91.4
+   },
+   "on": {
+    "wall_ms": 92.61,
+    "device_ms": 90.55
+   }
+  },
+  {
+   "cell": "8x1k|resumed|131072",
+   "off": {
+    "wall_ms": 184.68,
+    "device_ms": 180.11
+   },
+   "on": {
+    "wall_ms": 187.6,
+    "device_ms": 183.28
+   }
+  },
+  {
+   "cell": "single|steady|131072",
+   "off": {
+    "wall_ms": 89.04,
+    "device_ms": 86.94
+   },
+   "on": {
+    "wall_ms": 88.83,
+    "device_ms": 86.74
+   }
+  },
+  {
+   "cell": "single|resumed|131072",
+   "off": {
+    "wall_ms": 180.96,
+    "device_ms": 176.42
+   },
+   "on": {
+    "wall_ms": 178.05,
+    "device_ms": 173.82
+   }
+  },
+  {
+   "cell": "4x2k|steady|1024000",
+   "off": {
+    "wall_ms": 105.81,
+    "device_ms": 103.17
+   },
+   "on": {
+    "wall_ms": 105.47,
+    "device_ms": 102.78
+   }
+  },
+  {
+   "cell": "4x2k|resumed|1024000",
+   "off": {
+    "wall_ms": 211.59,
+    "device_ms": 206.05
+   },
+   "on": {
+    "wall_ms": 211.48,
+    "device_ms": 206.14
+   }
+  },
+  {
+   "cell": "8x1k|steady|1024000",
+   "off": {
+    "wall_ms": 110.63,
+    "device_ms": 108.06
+   },
+   "on": {
+    "wall_ms": 110.47,
+    "device_ms": 107.86
+   }
+  },
+  {
+   "cell": "8x1k|resumed|1024000",
+   "off": {
+    "wall_ms": 219.06,
+    "device_ms": 213.67
+   },
+   "on": {
+    "wall_ms": 219.13,
+    "device_ms": 213.87
+   }
+  },
+  {
+   "cell": "single|steady|1024000",
+   "off": {
+    "wall_ms": 103.14,
+    "device_ms": 100.36
+   },
+   "on": {
+    "wall_ms": 102.78,
+    "device_ms": 100.05
+   }
+  },
+  {
+   "cell": "single|resumed|1024000",
+   "off": {
+    "wall_ms": 208.3,
+    "device_ms": 202.46
+   },
+   "on": {
+    "wall_ms": 209.45,
+    "device_ms": 204.07
+   }
+  }
+ ],
+ "tests": [
+  "models/demos/deepseek_v41_flash_d_p/tests/perf/test_wr1_worker_repin.py"
+ ],
+ "written": "2026-12-07T09:30:16"
+}

@@ -2553,3 +2553,30 @@ in-program (L1 words and a program semaphore); no host table, no runtime arg cha
   0 s" while the supervisor is still opening the mesh; `resident status` then says "starting".
 - Per-chunk values (rule 20): none touched (measurement only).
 - Re-run: the report's "Re-run" block.
+
+## MG.1 (perf role, attempt 1, 2026-12-14): merge of green main 05a10441d31 (d51c8e8e72d): rebuild, fix breaks, full gate
+
+- Expected saving a chunk (written before any device run): none intended. A merge, not a perf pick: device 0 +- 1 ms
+  (main's MoE / LLK / dispatch changes since 11-30 are not ported into the ds41 forks here; the stock ops the model
+  still calls may move a little), host 0 +- 2 ms. The probe checks for a regression, not a gain.
+- Needs the full 21-layer load (layers 0-20, DECODER_SKIP=decode) for the model probe because its off side is WD.4's
+  record of the same load and cells (tests/perf/test_wd1_chunk_time.py, no model code changed since WD.4: git diff
+  aae21931bb4 4dfab5a6150 -- tt ttnn/ttnn/bringup ttnn/cpp is empty) and the gate's units reuse that one load.
+
+## MG.1 (perf role, attempt 2, 2026-12-14): build of the merged tree + ONE case (8192 golden, 4x2k at 1M)
+
+- Kept from attempt 1: the build (./build_metal.sh EXIT 0, no `error:` in /tmp/mg1/build1.log, _ttnn.so 14:10 after
+  the merge commit 14:03; submodules umd 16c7199c2 / tt-cluster-descriptors aa1c279a5 = the tree's gitlinks) and the
+  #65815 fix (`SrcA`/`SrcB` -> `p_srcs::` in ds41/sparse_sdpa and legacy sdpa kernels; JIT kernels, not ninja).
+  Deprecations (#66116, #66282, #67593...) are warnings only (CMakeLists.txt -Wno-error=deprecated-declarations).
+- Expected saving a chunk: none (a merge, not a pick; ab_mode none, no probe record needed): device 0 +- 1 ms, host
+  0 +- 2 ms vs PL.13; identical err values expected (no model code changed since MO.1).
+- Needs the full model load because the one case is the full-model golden check and the 4x2k wall at 1M (both units
+  share one load through the gate).
+- Gate --check (1025 s, one load for the walls + one for the golden/determinism): every metric ok; 148 of 148
+  err / top5 values of the 8192 golden check bit-identical to MO.1 (err_final_hidden from0 0.1387470026021835, last
+  0.13377364837023156, top5 1.0); 4x2k @ 1,024,000 b2b 106.8 ms / 76.7k tok/s (PL.13 109.7, MO.1 109.2), resumed
+  103.9 ms, device 95.74 ms (MO.1 95.94), 0 new programs; determinism 0.0. Verdict FAIL only on F339 isolation reach
+  (no isolation test in the reduced gate; DS41-560): owner decides waiver vs adding test_served_isolation.py.
+- Per-chunk values (rule 20): none touched (enumerator rename in kernels).
+- Report: results/MG.1_report.md; non-model: results/NONMODEL_inventory.md (legacy sdpa fork kernels).

@@ -1,0 +1,351 @@
+{
+ "task": "HS.1",
+ "attempt": 1,
+ "key": "7d551b386eab4d29",
+ "verdict": "pays",
+ "evidence": "Layers 0-2 only (one load), served entries (prefill_packed / prefill_chunk with prev_token_ids), 9 alternating rounds a cell, HOST_SETUP v1 vs v2 call-time; bytes v1 == v2 (staging of the engram job: 0 of 53.5 MB differ, single and glued, 2 / 4 / 8 pieces); 0 builds after warm-up both sides. Walls: 131072 every cell faster, -0.7..-3.4 ms (4x2k -1.28 / -1.12, 4x1792s -0.91 / -0.71, 8x1k -0.90 / -1.61, single -3.35 / -2.33 steady / resumed): layer 1's engram wait -1.0..-2.4 ms and layer 2 entered 0.5-3.3 ms earlier. 1024000: single -0.43 / -1.34; packed neutral (+0.62 / +0.38, -0.04 / +0.22, +0.03 / +0.79): there the gated upload (2 x 27 MB) queues behind the device's backlog (copies 2.5-3.1 ms vs v1's 1.8-2.0 at job end; DS41-511). Mean over the 16 cells -0.75 ms (131k -1.53, 1M +0.03); repeat runs (variants4/5, steady) v2 vs v1 131k -0.29..-2.43, 1M -0.94..+0.39. The prologue itself (pre-L0) moves <= 0.1 ms: ids readback, begin and PackedChunk cost the same; the win is the layer-1 job (submitted ~0.5 ms earlier, hashed + gathered per piece, its uploads held to the engram wait so they never stall layer 0's launches). Rejected inside the probe: one mesh read of the ids (+0.3..+0.5 ms), ungated pipelined uploads (layer 0's launches +2..+3 ms; 1M +1..+1.9 ms), 4 / 8 pieces and 32 threads (gather slower under contention), uploads ahead of the prefetch (1M +0.8..+1.1).",
+ "op": [
+  {
+   "case": "layer-1 engram wait host ms, 4x2k steady 131072",
+   "off_ms": 4.232,
+   "on_ms": 3.175
+  },
+  {
+   "case": "host ms to layer 2's entry (setup + L0 + L1 incl. wait), 4x2k steady 131072",
+   "off_ms": 11.698,
+   "on_ms": 10.843
+  },
+  {
+   "case": "layer-1 engram wait host ms, 4x2k resumed 131072",
+   "off_ms": 4.46,
+   "on_ms": 3.338
+  },
+  {
+   "case": "host ms to layer 2's entry (setup + L0 + L1 incl. wait), 4x2k resumed 131072",
+   "off_ms": 11.865,
+   "on_ms": 10.833
+  },
+  {
+   "case": "layer-1 engram wait host ms, 4x1792s steady 131072",
+   "off_ms": 4.082,
+   "on_ms": 3.079
+  },
+  {
+   "case": "host ms to layer 2's entry (setup + L0 + L1 incl. wait), 4x1792s steady 131072",
+   "off_ms": 12.408,
+   "on_ms": 11.65
+  },
+  {
+   "case": "layer-1 engram wait host ms, 4x1792s resumed 131072",
+   "off_ms": 4.273,
+   "on_ms": 3.314
+  },
+  {
+   "case": "host ms to layer 2's entry (setup + L0 + L1 incl. wait), 4x1792s resumed 131072",
+   "off_ms": 12.211,
+   "on_ms": 11.45
+  },
+  {
+   "case": "layer-1 engram wait host ms, 8x1k steady 131072",
+   "off_ms": 4.535,
+   "on_ms": 3.359
+  },
+  {
+   "case": "host ms to layer 2's entry (setup + L0 + L1 incl. wait), 8x1k steady 131072",
+   "off_ms": 12.813,
+   "on_ms": 12.276
+  },
+  {
+   "case": "layer-1 engram wait host ms, 8x1k resumed 131072",
+   "off_ms": 4.51,
+   "on_ms": 3.035
+  },
+  {
+   "case": "host ms to layer 2's entry (setup + L0 + L1 incl. wait), 8x1k resumed 131072",
+   "off_ms": 12.769,
+   "on_ms": 11.387
+  },
+  {
+   "case": "layer-1 engram wait host ms, single steady 131072",
+   "off_ms": 5.46,
+   "on_ms": 3.041
+  },
+  {
+   "case": "host ms to layer 2's entry (setup + L0 + L1 incl. wait), single steady 131072",
+   "off_ms": 12.631,
+   "on_ms": 9.336
+  },
+  {
+   "case": "layer-1 engram wait host ms, single resumed 131072",
+   "off_ms": 5.023,
+   "on_ms": 2.861
+  },
+  {
+   "case": "host ms to layer 2's entry (setup + L0 + L1 incl. wait), single resumed 131072",
+   "off_ms": 11.607,
+   "on_ms": 9.57
+  },
+  {
+   "case": "layer-1 engram wait host ms, 4x2k steady 1024000",
+   "off_ms": 2.615,
+   "on_ms": 3.592
+  },
+  {
+   "case": "host ms to layer 2's entry (setup + L0 + L1 incl. wait), 4x2k steady 1024000",
+   "off_ms": 11.635,
+   "on_ms": 12.302
+  },
+  {
+   "case": "layer-1 engram wait host ms, 4x2k resumed 1024000",
+   "off_ms": 2.13,
+   "on_ms": 3.398
+  },
+  {
+   "case": "host ms to layer 2's entry (setup + L0 + L1 incl. wait), 4x2k resumed 1024000",
+   "off_ms": 11.461,
+   "on_ms": 12.302
+  },
+  {
+   "case": "layer-1 engram wait host ms, 4x1792s steady 1024000",
+   "off_ms": 3.007,
+   "on_ms": 3.404
+  },
+  {
+   "case": "host ms to layer 2's entry (setup + L0 + L1 incl. wait), 4x1792s steady 1024000",
+   "off_ms": 11.873,
+   "on_ms": 11.882
+  },
+  {
+   "case": "layer-1 engram wait host ms, 4x1792s resumed 1024000",
+   "off_ms": 2.449,
+   "on_ms": 3.209
+  },
+  {
+   "case": "host ms to layer 2's entry (setup + L0 + L1 incl. wait), 4x1792s resumed 1024000",
+   "off_ms": 11.312,
+   "on_ms": 12.119
+  },
+  {
+   "case": "layer-1 engram wait host ms, 8x1k steady 1024000",
+   "off_ms": 2.784,
+   "on_ms": 3.513
+  },
+  {
+   "case": "host ms to layer 2's entry (setup + L0 + L1 incl. wait), 8x1k steady 1024000",
+   "off_ms": 11.983,
+   "on_ms": 12.495
+  },
+  {
+   "case": "layer-1 engram wait host ms, 8x1k resumed 1024000",
+   "off_ms": 2.974,
+   "on_ms": 3.656
+  },
+  {
+   "case": "host ms to layer 2's entry (setup + L0 + L1 incl. wait), 8x1k resumed 1024000",
+   "off_ms": 11.674,
+   "on_ms": 13.302
+  },
+  {
+   "case": "layer-1 engram wait host ms, single steady 1024000",
+   "off_ms": 3.77,
+   "on_ms": 3.135
+  },
+  {
+   "case": "host ms to layer 2's entry (setup + L0 + L1 incl. wait), single steady 1024000",
+   "off_ms": 11.356,
+   "on_ms": 10.853
+  },
+  {
+   "case": "layer-1 engram wait host ms, single resumed 1024000",
+   "off_ms": 4.782,
+   "on_ms": 3.809
+  },
+  {
+   "case": "host ms to layer 2's entry (setup + L0 + L1 incl. wait), single resumed 1024000",
+   "off_ms": 11.993,
+   "on_ms": 10.662
+  }
+ ],
+ "model": [
+  {
+   "cell": "4x2k steady 131072 (layers 0-2)",
+   "off": {
+    "wall_ms": 21.476,
+    "device_ms": 13.699
+   },
+   "on": {
+    "wall_ms": 20.2,
+    "device_ms": 13.96
+   }
+  },
+  {
+   "cell": "4x2k resumed 131072 (layers 0-2)",
+   "off": {
+    "wall_ms": 21.323,
+    "device_ms": 13.715
+   },
+   "on": {
+    "wall_ms": 20.208,
+    "device_ms": 13.96
+   }
+  },
+  {
+   "cell": "4x1792s steady 131072 (layers 0-2)",
+   "off": {
+    "wall_ms": 22.047,
+    "device_ms": 13.889
+   },
+   "on": {
+    "wall_ms": 21.142,
+    "device_ms": 14.206
+   }
+  },
+  {
+   "cell": "4x1792s resumed 131072 (layers 0-2)",
+   "off": {
+    "wall_ms": 21.929,
+    "device_ms": 13.876
+   },
+   "on": {
+    "wall_ms": 21.223,
+    "device_ms": 14.155
+   }
+  },
+  {
+   "cell": "8x1k steady 131072 (layers 0-2)",
+   "off": {
+    "wall_ms": 22.883,
+    "device_ms": 14.085
+   },
+   "on": {
+    "wall_ms": 21.981,
+    "device_ms": 14.512
+   }
+  },
+  {
+   "cell": "8x1k resumed 131072 (layers 0-2)",
+   "off": {
+    "wall_ms": 22.741,
+    "device_ms": 14.162
+   },
+   "on": {
+    "wall_ms": 21.13,
+    "device_ms": 14.474
+   }
+  },
+  {
+   "cell": "single steady 131072 (layers 0-2)",
+   "off": {
+    "wall_ms": 20.975,
+    "device_ms": 13.403
+   },
+   "on": {
+    "wall_ms": 17.627,
+    "device_ms": 13.333
+   }
+  },
+  {
+   "cell": "single resumed 131072 (layers 0-2)",
+   "off": {
+    "wall_ms": 21.293,
+    "device_ms": 13.663
+   },
+   "on": {
+    "wall_ms": 18.962,
+    "device_ms": 13.597
+   }
+  },
+  {
+   "cell": "4x2k steady 1024000 (layers 0-2)",
+   "off": {
+    "wall_ms": 27.888,
+    "device_ms": 22.304
+   },
+   "on": {
+    "wall_ms": 28.507,
+    "device_ms": 21.944
+   }
+  },
+  {
+   "cell": "4x2k resumed 1024000 (layers 0-2)",
+   "off": {
+    "wall_ms": 28.017,
+    "device_ms": 23.037
+   },
+   "on": {
+    "wall_ms": 28.398,
+    "device_ms": 21.866
+   }
+  },
+  {
+   "cell": "4x1792s steady 1024000 (layers 0-2)",
+   "off": {
+    "wall_ms": 28.254,
+    "device_ms": 23.652
+   },
+   "on": {
+    "wall_ms": 28.213,
+    "device_ms": 22.498
+   }
+  },
+  {
+   "cell": "4x1792s resumed 1024000 (layers 0-2)",
+   "off": {
+    "wall_ms": 28.214,
+    "device_ms": 23.015
+   },
+   "on": {
+    "wall_ms": 28.438,
+    "device_ms": 22.396
+   }
+  },
+  {
+   "cell": "8x1k steady 1024000 (layers 0-2)",
+   "off": {
+    "wall_ms": 29.755,
+    "device_ms": 24.904
+   },
+   "on": {
+    "wall_ms": 29.785,
+    "device_ms": 23.583
+   }
+  },
+  {
+   "cell": "8x1k resumed 1024000 (layers 0-2)",
+   "off": {
+    "wall_ms": 29.306,
+    "device_ms": 25.595
+   },
+   "on": {
+    "wall_ms": 30.099,
+    "device_ms": 23.526
+   }
+  },
+  {
+   "cell": "single steady 1024000 (layers 0-2)",
+   "off": {
+    "wall_ms": 26.059,
+    "device_ms": 21.998
+   },
+   "on": {
+    "wall_ms": 25.626,
+    "device_ms": 22.013
+   }
+  },
+  {
+   "cell": "single resumed 1024000 (layers 0-2)",
+   "off": {
+    "wall_ms": 27.531,
+    "device_ms": 22.57
+   },
+   "on": {
+    "wall_ms": 26.186,
+    "device_ms": 22.335
+   }
+  }
+ ],
+ "tests": [
+  "models/demos/deepseek_v41_flash_d_p/tests/perf/test_hs1_host_setup_probe.py"
+ ],
+ "written": "2026-12-05T10:51:48"
+}

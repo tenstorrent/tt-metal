@@ -1,0 +1,167 @@
+{
+ "task": "UC.1",
+ "attempt": 1,
+ "key": "842a631b7c0d8116",
+ "verdict": "pays",
+ "evidence": "HOST_UCLAMP on vs off, call-time, one load (layers 0-20, DECODER_SKIP=decode, walls env), HW.2's interleaved probe, 21 rounds x 12 cells (4x2k / 8x1k / single, steady / resumed, 131072 / 1024000), seeded order, 0 builds. Op (host, test_uc1_host_clamp): engram C++ pack 8192x256 at 24 threads after a blocking sleep 0.490->0.416 ms (5 ms, 17/21 faster), 0.695->0.552 (30 ms, 19/21), outputs byte-identical. In the model: glued lookup q50 4.72->3.67 ms, glued fill 6.66->5.40, upload 2.14->1.91, h2d 0.94->0.84. Walls: on faster in 143/252 paired rounds (sign p=0.037), median -0.28 %; paired medians -0.65..-2.63 ms at 131k (single steady -1.06 [-1.76,-0.63], 8x1k resumed -1.98 [-3.79,-0.42]), about 0 at 1M (8x1k steady 1M +0.48 [+0.07,+1.53]). Stall rate (> cell q25 + 5 ms) 21.0 -> 24.6 %: unlike hw2c, not reduced. Small, host-only gain; no device change.",
+ "op": [
+  {
+   "case": "engram pack 8192x256 24 thr after 5 ms asleep",
+   "off_ms": 0.49,
+   "on_ms": 0.416
+  },
+  {
+   "case": "engram pack 8192x256 24 thr after 30 ms asleep",
+   "off_ms": 0.695,
+   "on_ms": 0.552
+  },
+  {
+   "case": "model glued engram lookup q50 (glued_job)",
+   "off_ms": 4.72,
+   "on_ms": 3.67
+  },
+  {
+   "case": "model glued engram fill q50 (fill_tp_glued)",
+   "off_ms": 6.66,
+   "on_ms": 5.4
+  }
+ ],
+ "model": [
+  {
+   "cell": "4x2k steady 131072",
+   "off": {
+    "wall_ms": 89.32,
+    "device_ms": 86.74
+   },
+   "on": {
+    "wall_ms": 88.73,
+    "device_ms": 86.01
+   }
+  },
+  {
+   "cell": "8x1k steady 131072",
+   "off": {
+    "wall_ms": 90.66,
+    "device_ms": 87.89
+   },
+   "on": {
+    "wall_ms": 90.89,
+    "device_ms": 88.13
+   }
+  },
+  {
+   "cell": "single steady 131072",
+   "off": {
+    "wall_ms": 88.27,
+    "device_ms": 85.22
+   },
+   "on": {
+    "wall_ms": 87.27,
+    "device_ms": 84.06
+   }
+  },
+  {
+   "cell": "4x2k resumed 131072 (round of 2)",
+   "off": {
+    "wall_ms": 180.28,
+    "device_ms": 174.9
+   },
+   "on": {
+    "wall_ms": 178.42,
+    "device_ms": 172.55
+   }
+  },
+  {
+   "cell": "8x1k resumed 131072 (round of 2)",
+   "off": {
+    "wall_ms": 180.91,
+    "device_ms": 175.48
+   },
+   "on": {
+    "wall_ms": 180.27,
+    "device_ms": 174.49
+   }
+  },
+  {
+   "cell": "single resumed 131072 (round of 2)",
+   "off": {
+    "wall_ms": 177.33,
+    "device_ms": 171.08
+   },
+   "on": {
+    "wall_ms": 179.12,
+    "device_ms": 172.89
+   }
+  },
+  {
+   "cell": "4x2k steady 1024000",
+   "off": {
+    "wall_ms": 105.97,
+    "device_ms": 101.7
+   },
+   "on": {
+    "wall_ms": 106.02,
+    "device_ms": 101.83
+   }
+  },
+  {
+   "cell": "8x1k steady 1024000",
+   "off": {
+    "wall_ms": 110.73,
+    "device_ms": 106.61
+   },
+   "on": {
+    "wall_ms": 111.15,
+    "device_ms": 107.07
+   }
+  },
+  {
+   "cell": "single steady 1024000",
+   "off": {
+    "wall_ms": 103.18,
+    "device_ms": 98.63
+   },
+   "on": {
+    "wall_ms": 102.7,
+    "device_ms": 98.17
+   }
+  },
+  {
+   "cell": "4x2k resumed 1024000 (round of 2)",
+   "off": {
+    "wall_ms": 213.8,
+    "device_ms": 205.06
+   },
+   "on": {
+    "wall_ms": 211.35,
+    "device_ms": 202.5
+   }
+  },
+  {
+   "cell": "8x1k resumed 1024000 (round of 2)",
+   "off": {
+    "wall_ms": 219.49,
+    "device_ms": 211.03
+   },
+   "on": {
+    "wall_ms": 219.05,
+    "device_ms": 210.62
+   }
+  },
+  {
+   "cell": "single resumed 1024000 (round of 2)",
+   "off": {
+    "wall_ms": 209.36,
+    "device_ms": 199.6
+   },
+   "on": {
+    "wall_ms": 207.38,
+    "device_ms": 197.49
+   }
+  }
+ ],
+ "tests": [
+  "models/demos/deepseek_v41_flash_d_p/tests/perf/test_hw2_stall.py"
+ ],
+ "written": "2026-12-07T00:35:26"
+}

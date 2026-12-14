@@ -1,0 +1,178 @@
+{
+ "task": "IQ.1",
+ "attempt": 1,
+ "key": "2d1154794df47a45",
+ "verdict": "pays",
+ "evidence": "Op level (8x4, resident mesh, held model's indexers, the dynamic glued ring call with lane_ranges + keys_gathered at 256 rows a chip, sync wall median of 6, both sides in one load; tests/perf/test_iq1_qchunk_probe.py): plain TtIndexer -0.18..-0.19 ms a call at 131072 (single / 4x2k / mid-chip segment ends) and -1.21..-1.24 at 1024000 (block path); 0 differing bytes in every real row's scores and block maxes, on twice equal. The candidate source (layer 20, fp32 8-key block-max epilogue) was slower at 1M (24.25 -> 24.91, 24.43 -> 25.47, 24.65 -> 25.20 ms), so it and the unmeasurable re-index layers keep the old q chunk (TtIndexer.QCHUNK256). Model level (held layers 0-20, DECODER_SKIP=decode, the gate's walls env, one load, 10 seeded rounds, sync and back to back; tests/perf/test_iq1_model_probe.py): sync wall -2.4..-4.6 ms and device-clock end stamp -2.5..-4.5 ms at 1024000 (4x2k / 8x1k / single, steady and resumed; b2b pair -2.9..-7.3), -0.2..-1.8 ms at 131072; 0 of 21 layers differ, 0 builds after warm-up, stress chunks equal. Above the brief's 0.5 ms a chunk bar at 1M.",
+ "op": [
+  {
+   "case": "TtIndexer single 131072",
+   "off_ms": 1.3464,
+   "on_ms": 1.1646
+  },
+  {
+   "case": "TtIndexer 4x2k 131072",
+   "off_ms": 1.4365,
+   "on_ms": 1.2429
+  },
+  {
+   "case": "TtIndexer mid 131072",
+   "off_ms": 1.4164,
+   "on_ms": 1.2367
+  },
+  {
+   "case": "TtIndexer single 1024000",
+   "off_ms": 10.24,
+   "on_ms": 9.0336
+  },
+  {
+   "case": "TtIndexer 4x2k 1024000",
+   "off_ms": 10.284,
+   "on_ms": 9.0626
+  },
+  {
+   "case": "TtIndexer mid 1024000",
+   "off_ms": 10.4837,
+   "on_ms": 9.245
+  }
+ ],
+ "model": [
+  {
+   "cell": "steady 4x2k p131072",
+   "off": {
+    "wall_ms": 91.38,
+    "device_ms": 92.5
+   },
+   "on": {
+    "wall_ms": 89.57,
+    "device_ms": 90.55
+   }
+  },
+  {
+   "cell": "steady 8x1k p131072",
+   "off": {
+    "wall_ms": 92.17,
+    "device_ms": 93.19
+   },
+   "on": {
+    "wall_ms": 91.86,
+    "device_ms": 92.98
+   }
+  },
+  {
+   "cell": "steady single p131072",
+   "off": {
+    "wall_ms": 88.42,
+    "device_ms": 89.55
+   },
+   "on": {
+    "wall_ms": 87.1,
+    "device_ms": 87.98
+   }
+  },
+  {
+   "cell": "steady 4x2k p1024000",
+   "off": {
+    "wall_ms": 113.94,
+    "device_ms": 114.94
+   },
+   "on": {
+    "wall_ms": 111.52,
+    "device_ms": 111.96
+   }
+  },
+  {
+   "cell": "steady 8x1k p1024000",
+   "off": {
+    "wall_ms": 120.82,
+    "device_ms": 121.96
+   },
+   "on": {
+    "wall_ms": 117.96,
+    "device_ms": 118.73
+   }
+  },
+  {
+   "cell": "steady single p1024000",
+   "off": {
+    "wall_ms": 109.79,
+    "device_ms": 110.45
+   },
+   "on": {
+    "wall_ms": 107.2,
+    "device_ms": 107.98
+   }
+  },
+  {
+   "cell": "resumed 4x2k p131072",
+   "off": {
+    "wall_ms": 90.23,
+    "device_ms": 91.28
+   },
+   "on": {
+    "wall_ms": 90.03,
+    "device_ms": 91.14
+   }
+  },
+  {
+   "cell": "resumed 8x1k p131072",
+   "off": {
+    "wall_ms": 90.78,
+    "device_ms": 91.79
+   },
+   "on": {
+    "wall_ms": 90.48,
+    "device_ms": 91.51
+   }
+  },
+  {
+   "cell": "resumed single p131072",
+   "off": {
+    "wall_ms": 90.03,
+    "device_ms": 91.0
+   },
+   "on": {
+    "wall_ms": 89.35,
+    "device_ms": 90.23
+   }
+  },
+  {
+   "cell": "resumed 4x2k p1024000",
+   "off": {
+    "wall_ms": 113.99,
+    "device_ms": 114.95
+   },
+   "on": {
+    "wall_ms": 110.58,
+    "device_ms": 111.57
+   }
+  },
+  {
+   "cell": "resumed 8x1k p1024000",
+   "off": {
+    "wall_ms": 120.9,
+    "device_ms": 122.2
+   },
+   "on": {
+    "wall_ms": 117.22,
+    "device_ms": 118.19
+   }
+  },
+  {
+   "cell": "resumed single p1024000",
+   "off": {
+    "wall_ms": 112.81,
+    "device_ms": 113.35
+   },
+   "on": {
+    "wall_ms": 108.24,
+    "device_ms": 108.82
+   }
+  }
+ ],
+ "tests": [
+  "models/demos/deepseek_v41_flash_d_p/tests/perf/test_iq1_qchunk_probe.py",
+  "models/demos/deepseek_v41_flash_d_p/tests/perf/test_iq1_model_probe.py"
+ ],
+ "written": "2026-12-06T12:25:04"
+}
