@@ -327,3 +327,13 @@ Next run, in order:
   characters), `SENT flash ref pieces:` note, a line in ROWS-floor.md; then, when `runs/7235/t1842-vb.rc` is 0, the
   judge's VERDICT lines into ROWS-floor.md. It prints `RESULT ok` or why it held. Run it again if VBench was not in.
 - `ROWS flash ref pieces:` note sent 23:52 PST. Still owed: `DUE flash ref pieces:` note, result.json.
+
+## State at 23:58 PST 12-13 (hand-off: waiting on job je)
+
+- result.json of run 7235 written as `waiting` (retry: `ttp detach --check .../runs/7235/t1842-e.rc`, light wake).
+- `ROWS flash ref pieces:` and `DUE flash ref pieces:` notes sent. tp-commit --check lists none of mine.
+- EXACT NEXT STEP: `bash scratch/after-je.sh` in this worktree (once; again later if VBench was not in), then write the
+  final result.json of the new run from `scratch/result-draft.json` (its `_how_to_finish` key says what to change; it
+  holds the follow-up for sheet jobs of 4 forwards). If the script says the check did not pass: serve line stays held,
+  say so, and hand the follow-up a line on it.
+- fasth3-gap-row not run: row `ref2va-setup` belongs to tasks 906 / 947 / 966; my 0.10 s is measured on Flash only.

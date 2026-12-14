@@ -1,0 +1,65 @@
+{
+ "status": "waiting",
+ "summary": "Piece (b) (set-up) is landed on ltx-rt as https://github.com/tenstorrent/tt-metal/commit/dc803793a692 (23:44 PST 12-13): a Flash reference job sends and projects 8192 condition rows instead of 149632; set-up 0.19 -> 0.09 s, clips byte-equal on 9 of 9 (first version, job jb) and on the pre-rebase head (jobs jc, jd). The landed head itself still waits for its device check (job je = broker job 059 on yyz2-d30u08, queued behind another job), so the serve line is held at 6c3371f0f70e and sulphur is not yet told about this commit. Piece (a): 4-forward floor rows measured (voice saves 0.74 s, sheet 0.66 s); sheet misses the sound-level line of rule 1809 (-1.06 / -1.20 dB on 2 of 3 seeds), so no code was built and a follow-up is proposed; voice waits only on its VBench line (scoring at 18 of 24 parts). Piece (c): code read, nothing exact to build. Overhead left against the 0.5 s line: 6 forwards voice +1.33 s, sheet +1.54 s; 4 forwards voice +0.86 s, sheet +1.16 s; none under the line. Process miss: order 5689 (tell ltx-rt-mac before a Flash-path push) reached this run at 23:46 PST, two minutes after the push; ltx-rt-mac was told afterwards (note df47619260e9e313).",
+ "message": "Flash reference overhead, state at 23:56 PST 12-13. One step is still open: the device check of the landed commit waits in the yyz2-d30u08 queue, so the serve line is held.\n\n1. Tip check: passed earlier in this run. The floor commit on the ltx-rt tip https://github.com/tenstorrent/tt-metal/commit/721c4cfd08d2 rendered its clips byte-equal on a device; the serve line moved to it at 21:41 PST and sulphur was told (note b741dc2b190eb259).\n\n2. Set-up piece: landed as https://github.com/tenstorrent/tt-metal/commit/dc803793a692 at 23:44 PST. A Flash job with a reference now sends and projects 8192 condition rows instead of the cap's 149632. Set-up before the first forward: 0.19-0.20 s -> 0.09-0.10 s. Seconds a clip at 6 forwards (3 seeds, yyz2-d30u08, 1350 MHz, host load 6.8-16.3): voice 16.01 -> 15.98, sheet 16.28 -> 16.19, twin 14.66. All 9 clips are byte-equal to before, so picture, flicker at both scales, background and sound are unchanged by construction. 319 CPU tests pass, ttp checks passed, the review lane passed. The head before the rebase also rendered 9 clips byte-equal. The rebased, landed head has not run on a device yet (job je, broker job 059, waits behind another job). Until it passes the serve line stays at https://github.com/tenstorrent/tt-metal/commit/6c3371f0f70e and sulphur is not told about this commit.\n\n3. Floor rows for jobs of 4 forwards: measured, no code built.\n| job | twin | floor on | floor off | floor saves | over twin |\n| voice | 10.35 s | 11.21 s | 11.95 s | 0.74 s | +0.86 s |\n| sheet | 10.34 s | 11.52 s | 12.18 s | 0.66 s | +1.16 s |\n(sheet rows at host load 55-60, seeds 43 and 44.) Rule 1809 at 4 forwards: the sheet job misses the sound-level line: with the floor its sound reads 0.51 / 1.06 / 1.20 dB quieter than with the floor off (limit 1.0 dB); its picture lines hold. The voice job holds every line read so far; its VBench line is still being scored (18 of 24 parts). Voice likeness is under 0.68 with and without the floor on all three seeds, so the floor does not cause that. Not built: there is no per-request way to keep the padded length 79872 without the floor; turning the floor off for one request moves it to the next length, a padding change nobody measured. That is the follow-up. No voice job packs to 77824 and no other reference mix lands at 79872, so there were no further rows to add.\n\n4. Code read, sheet against voice: nothing exact to build. The sheet job has 2491 real key tiles against 2439 (+2.1%), plus 0.05-0.07 s on the host once a request (most likely the prompt encode with the sheet's vision tokens; that part is a guess).\n\n5. Overhead left against the 0.5 s line: 6 forwards voice +1.33 s, sheet +1.54 s; 4 forwards voice +0.86 s, sheet +1.16 s. None is under the line. What is left: 49 attention blocks against the twin's 47 (0.58 s at 6 forwards, real work), the padded length 79872 against 77824 (0.13 s), and sheet over voice 0.2-0.3 s. Pins at 79872 would be worth 0.42-0.44 s but are an approximation, outside this task's exact-only limit, and not built.\n\n6. Gap to the 8.0 s target: twin 14.66 s at 6 forwards (6.66 s over) and 10.35 s at 4 (2.35 s over); voice 15.98 / 11.21 s; sheet 16.19 / 11.52 s.\n\nLuma lines are read on raw clips; the serving host corrects them for users.\n\nOne process miss: the order to tell ltx-rt-mac before any push to the Flash path reached this run at 23:46 PST, two minutes after my push. I told ltx-rt-mac right after (note df47619260e9e313), with an offer to revert the one commit.",
+ "waiting_for": "broker job 059 on yyz2-d30u08 (job t1842-je: the device check of landed head dc803793a692, arms sheet / voice / twin); likely in by about 00:20 PST 12-14, conservative 00:45 PST",
+ "retry_after_s": 1500,
+ "retry_when": "/home/smarton/fasth3/tt-metal/tt-project/harness/bin/ttp detach --check /home/smarton/fasth3/tt-metal/tt-project/state/runs/7235/t1842-e.rc",
+ "wake_tier": "light",
+ "next_step": "In /home/smarton/fasth3/tt-metal/tt-project/worktrees/t1842 run `bash scratch/after-je.sh` once (it checks job je's clips byte-equal, then moves the serve line 6c3371f0f70e -> dc803793a692 with a backup, sends the SERVE line note, the note to sulphur and the SENT note, and adds the VBench verdict if runs/7235/t1842-vb.rc is 0; it prints RESULT ok or why it held). Then write the final result.json from scratch/result-draft.json: status done, points 2 and 3 of the message updated with the script's SERVE and VERDICT lines, the follow-up kept.",
+ "artifacts": [
+  "https://github.com/tenstorrent/tt-metal/commit/dc803793a692",
+  "/home/smarton/fasth3/data/flash-ref-overhead/ROWS-floor.md",
+  "/home/smarton/fasth3/data/flash-ref-overhead/4f/ROWS-floor.md",
+  "/home/smarton/fasth3/tt-metal/tt-project/state/runs/7235/ponytail.json",
+  "/home/smarton/fasth3/tt-metal/tt-project/worktrees/t1842/scratch/after-je.sh",
+  "/home/smarton/fasth3/tt-metal/tt-project/worktrees/t1842/NOTES.md"
+ ],
+ "metrics": {
+  "setup_s_before": "0.19-0.20",
+  "setup_s_after": "0.09-0.10",
+  "6fwd_twin_voice_sheet_s": "14.66 / 15.98 / 16.19",
+  "4fwd_twin_voice_sheet_s": "10.35 / 11.21 / 11.52",
+  "overhead_left_6fwd_s": "voice +1.33, sheet +1.54",
+  "overhead_left_4fwd_s": "voice +0.86, sheet +1.16",
+  "floor_saves_4fwd_s": "voice 0.74, sheet 0.66",
+  "sheet_4fwd_sound_level_db_floor_on_vs_off": "-0.51 / -1.06 / -1.20",
+  "clips_byte_equal": "jb 9 of 9; jc 6 of 6; jd 3 of 3; je pending"
+ },
+ "outcome": "landed",
+ "no_push": "the code reached ltx-rt through this task's own ttp push from the land branch as dc803793a692cd7a798dd01f82ce621a649d01b4; the task branch holds only notes and drivers (NOTES.md, scratch/)",
+ "self_check": "Review lane (ponytail.json) passed on dc803793a692 with two notes: pipeline_minimax_h3.py:5148, a condition buffer counts as bound once uploaded even if its first request then fails; :5206, a host warm-up that covers only one buffer gets a one-time release of all denoise traces on the other buffer's first request. The landed head has not yet run on a device (job je pending): serve line held until it does. Commits used SKIP=check-models-do-not-import-tests because that hook fails on ltx-rt's own models/tt_dit/tools/diffvae_bench.py:756, not on my files. bin/fasth3-gap-row not run: the only matching row (ref2va-setup) belongs to tasks 906, 947 and 966 and my 0.10 s is measured on Flash only. Order 5677 changed: the picker was read before each send, and jobs jd and je went to yyz2-d30u08 with a reason line (tree, build and Flash weights sit only there; c21u08 rows are suspect under order 5668). Order 5689 changed: note df47619260e9e313 to ltx-rt-mac (sent after the push, see the summary), no job on yyz2-d35u02, and no further Flash-path push without a note first. Order 5668 changed nothing: none of my device jobs ran on yyz2-c21u08. Staged trees on yyz2-d30u08 are in the change ledger (10254, 10263; 48 h).",
+ "tried": [
+  {
+   "title": "piece (b): short condition-video buffer (8192 rows, not the cap's 149632)",
+   "outcome": "kept",
+   "result": "set-up 0.19 -> 0.09 s, about 0.10 s a clip; clips byte-equal; landed as dc803793a692"
+  },
+  {
+   "title": "piece (a): floor for 4-forward reference jobs",
+   "outcome": "shelved",
+   "result": "voice saves 0.74 s (VBench line pending); sheet saves 0.66 s but sound reads up to 1.20 dB quieter (limit 1.0); no per-request path to narrow it without a padding change"
+  },
+  {
+   "title": "piece (a): voice at 77824 and other reference mixes at 79872",
+   "outcome": "rejected",
+   "result": "no such job exists: a voice job never packs to 77824, no other mix lands at 79872"
+  },
+  {
+   "title": "piece (c): code read of sheet against voice forward",
+   "outcome": "rejected",
+   "result": "2491 against 2439 real key tiles (+2.1%) plus 0.05-0.07 s host time once a request; nothing exact to build"
+  }
+ ],
+ "context_gaps": [
+  "Order 5689 (tell ltx-rt-mac before a Flash-path push) arrived two minutes after this task's push; `ttp note --to ltx-rt-mac` does not work from this machine (sent with --reply a63c65cbf6b9ebc4 instead)."
+ ],
+ "_how_to_finish": "Final hand-off: status done; drop waiting_for, retry_after_s, retry_when, wake_tier, next_step and this key; in summary and message replace the 'serve line is held / job je pending' parts with the SERVE line that scratch/after-je.sh printed (or 'held' and why), add the sulphur note id, and replace 'VBench line still being scored' with the VERDICT lines. Keep followups.",
+ "followups": [
+  {
+   "title": "continue: Flash floor for sheet jobs of 4 forwards: a per-request floor choice, or one comment line if the owner keeps the floor",
+   "kind": "code",
+   "spec": "Done by task 1842: piece (b) landed on ltx-rt as dc803793a692 (short condition buffer); 4-forward rows in /home/smarton/fasth3/data/flash-ref-overhead/ROWS-floor.md (task 1842 section) and 4f/ROWS-floor.md. Left: with the block-table floor (FLASH_TABLE_FLOOR_RUNGS ('ref2va', 4, 8): (79872,)) a Flash picture-sheet job of 4 forwards is 0.66 s a clip faster but its sound reads 0.51 / 1.06 / 1.20 dB quieter than floor off (rule 1809 line 7, limit 1.0 dB). Today reads_floor False makes a request skip the rung 79872 and pack to the next rung, a padding change. Build the smallest exact change in models/tt_dit/pipelines/minimax_h3/pipeline_minimax_h3_flash.py (near line 358) so a sheet job of 4 forwards keeps rung 79872 and reads the table without the floor, or, if the owner keeps the floor there, only correct the reads_floor comment. Fold in the test tidy of follow-up 20784 (tt-project/worktrees/t1842/scratch/tidy-20784.patch on branch ttp/t1842-flash-reference-overhead-next-exact-piec). One CPU test; device check on yyz2-d30u08 through its broker that arm cs4 is then byte-equal to arm cs4o of task 1842's job j3 and that voice and 6-forward clips stay byte-equal; ttp checks --target origin/ltx-rt. Before the ttp push: a note to ltx-rt-mac with what the change does, the files, its rows and the push time (order 5689), its id in the hand-off. Exact maths only: no pins at 79872, no sparse arm. Then move the serve line and tell sulphur."
+  }
+ ]
+}
