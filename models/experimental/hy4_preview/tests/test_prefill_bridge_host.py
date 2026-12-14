@@ -20,13 +20,16 @@ Pure CPU, no device, no ttnn. The golden tests skip when the goldens are not rec
         --prompt-file tech_reports/LLMs/llms.md         (and --seq-len 5118)
 """
 
+import os
+
 import pytest
 import torch
 
 from models.experimental.hy4_preview.reference import hf_harness
-from models.experimental.hy4_preview.reference.attention import AttentionConfig, Hy4Attention
+from models.experimental.hy4_preview.checkpoint import checkpoint_or_none
+from models.experimental.hy4_preview.reference.attention import Hy4Attention, configs
 from models.experimental.hy4_preview.reference.attention_decode import DecodeCache, Hy4AttentionDecode
-from models.experimental.hy4_preview.reference.indexer import Hy4Indexer, IndexerConfig, full_layers
+from models.experimental.hy4_preview.reference.indexer import Hy4Indexer, full_layers
 from models.experimental.hy4_preview.tt import frames
 from models.experimental.hy4_preview.tt.kv_cache import HY4_INDEXER_LAYERS
 from models.experimental.hy4_preview.tt.kv_layout import BlockCyclicLayout
@@ -253,7 +256,7 @@ def _reference(layer, full):
         f"model.layers.{layer}.self_attn.{n}" + ("" if n == "learnable_sink_param" else ".weight")
         for n in Hy4Attention.PARAMETER_NAMES
     ]
-    attention = Hy4Attention(AttentionConfig()).eval()
+    attention = Hy4Attention(configs(checkpoint_or_none()).attention).eval()
     with torch.no_grad():
         for name, value in zip(Hy4Attention.PARAMETER_NAMES, hf_harness.checkpoint_tensors(names)):
             getattr(attention, name).copy_(value.reshape(getattr(attention, name).shape))
@@ -261,7 +264,7 @@ def _reference(layer, full):
     if full:
         keys = list(Hy4Indexer.CHECKPOINT_NAMES.values())
         tensors = hf_harness.checkpoint_tensors([f"model.layers.{layer}.self_attn.indexer.{k}" for k in keys])
-        indexer = Hy4Indexer(IndexerConfig()).eval().load_weights(dict(zip(keys, tensors)))
+        indexer = Hy4Indexer(configs(checkpoint_or_none()).indexer).eval().load_weights(dict(zip(keys, tensors)))
     return Hy4AttentionDecode(attention, indexer)
 
 
@@ -305,3 +308,51 @@ def test_reference_decode_over_the_golden_cache(prompt_len):
         assert min(scores) > 0.999, f"layer {layer}: reference decode vs HF attn_out {scores}"
         if full:
             assert min(same) > 0.99, f"layer {layer}: the reference's picks share {same} with HF's"
+
+
+# ---------------------------------------------------------------------------------------------------------------
+# The stack's checkpoint against the process's (PrefillBridge._build's checks before the mesh work: stack_values)
+# ---------------------------------------------------------------------------------------------------------------
+def _dirs():
+    from models.experimental.hy4_preview.tests.test_checkpoint_host import DIRS
+
+    return {k: str(v) for k, v in DIRS.items()}
+
+
+_CK_DIRS = _dirs()  # (the two checkpoints, as test_checkpoint_host names them)
+_needs_both = pytest.mark.skipif(
+    not all(os.path.isfile(os.path.join(d, "config.json")) for d in _CK_DIRS.values()),
+    reason=f"the two checkpoints: {_CK_DIRS}",
+)
+
+
+def _stack_config(family):
+    from models.demos.deepseek_v3_d_p.reference.hy4_config import hy4_hf_config, load_hy4_config_json
+
+    return hy4_hf_config(config_dict=load_hy4_config_json(_CK_DIRS[family]))
+
+
+@_needs_both
+@pytest.mark.parametrize("family", ["preview", "hy4"])
+def test_stack_values(family, expect_error):
+    from models.experimental.hy4_preview.checkpoint import CheckpointError, checkpoint
+    from models.experimental.hy4_preview.tt.prefill_bridge import stack_values
+
+    other = "hy4" if family == "preview" else "preview"
+    ck = checkpoint(_CK_DIRS[family])
+    cfg = _stack_config(family)
+    assert stack_values(ck, _CK_DIRS[family], cfg, 0) == ck.latent_eps == cfg.mla_low_rank_norm_eps
+    # the stack reads another directory (PREFILL_HF_MODEL set elsewhere): both variables named
+    with expect_error(AssertionError, "PREFILL_HF_MODEL, else HY4_HF_MODEL"):
+        stack_values(ck, _CK_DIRS[other], cfg, 0)
+    # the stack's config at the other checkpoint's eps / MTP count
+    with expect_error(AssertionError, "latent norms' eps"):
+        stack_values(ck, _CK_DIRS[family], _stack_config(other), 0)
+    if family == "hy4":
+        with expect_error(CheckpointError, "has no MTP layer"):
+            stack_values(ck, _CK_DIRS[family], cfg, 1)
+    else:
+        assert stack_values(ck, _CK_DIRS[family], cfg, 1) == 1e-6
+        cfg.num_nextn_predict_layers = 0
+        with expect_error(AssertionError, "MTP layer"):
+            stack_values(ck, _CK_DIRS[family], cfg, 0)

@@ -426,11 +426,13 @@ def interleaved_rope(v, cos, sin):
     return v * cos + (v @ frames.rope_swap(v.shape[-1]).to(v.dtype)) * sin
 
 
-def query_golden(q_a, lanes, cos, sin, w):
+def query_golden(q_a, lanes, cos, sin, w, eps=NORM_EPS):
     """q_a [8, 2048] whole (not normalised), lanes [8, 8] its lane sums, cos / sin [8, 64] interleaved tables: the
     absorbed queries of the chip's heads, [heads, 8, 576] (q_nope W_k | q_rope), device frame, not scaled by the
-    softmax scale; and the intermediate q [heads, 8, 256]."""
-    s = norm_scalar(lanes).double()[:, None]
+    softmax scale; and the intermediate q [heads, 8, 256]. ``eps``: the latent norm's (q_a_layernorm) eps, which must
+    be the one the device's query group runs at (AttnLayer.latent_eps: the checkpoint's, tencent/Hy4's 1e-5); the
+    default NORM_EPS is the preview's 1e-6 (hy4_backbone_decode_spec.md 3.3)."""
+    s = norm_scalar(lanes, eps=float(eps)).double()[:, None]
     q_lat, qs = [], []
     for wq, wk in zip(w["q_b"], w["w_k"]):
         q = (q_a.double() @ wq.double()) * s

@@ -10,28 +10,38 @@
 #
 # Env: AIPERF_PYTHON (required: the python of an environment with AIPerf at the pin tt-inference-server uses for
 #      its agentic traces runs), RUNS (default $HY4_HOST_ROOT/hy4/serve_runs), CONCURRENCY (8), DURATION (900 s: the
-#      "ci" shape), MAX_CONTEXT (1048576: the kit's own value, and the server's longest context), MODEL and
-#      TOKENIZER (tencent/Hy4-preview), CPUS (a taskset list for the client; none by default; the runs of record
-#      used 24-31,56-63, away from the server's threads), NICE (0), CLIENT_TIMEOUT (7800 s).
-#      The Hugging Face variables (HF_HOME, HF_HUB_OFFLINE, ...) are the caller's: the tokenizer and the public
-#      trace dataset are read through them.
+#      "ci" shape), MAX_CONTEXT (1048576: the kit's own value, and the server's longest context), MODEL (default:
+#      first model id from GET /v1/models) and TOKENIZER (default: MODEL; set TOKENIZER explicitly when MODEL is a
+#      served alias), CPUS (a taskset list for the client; none by default; the runs of record used 24-31,56-63, away
+#      from the server's threads), NICE (0), CLIENT_TIMEOUT (7800 s).
+#      The Hugging Face variables (HF_HOME, HF_HUB_OFFLINE, ...) are the caller's: the tokenizer (models--<org>--<name>
+#      for TOKENIZER when offline; tencent/Hy4 and tencent/Hy4-preview have different tokenizers) and the public trace
+#      dataset are read through them.
 # Writes $RUNS/<run name>/: run.log, agentx.log, agentx/ (the client's artifacts; the figures are in
 # agentx/profile_export_console.txt), server/stats_at_start.json and stats_at_end.json.
 set -u
-[ $# -ge 1 ] || { sed -n '5,19p' "$0" | sed 's/^# \{0,1\}//'; exit 2; }
+[ $# -ge 1 ] || { sed -n '5,21p' "$0" | sed 's/^# \{0,1\}//'; exit 2; }
 : "${AIPERF_PYTHON:?set AIPERF_PYTHON to the python of the environment that has aiperf}"
 NAME=$1; PORT=${2:-18760}
 RUNS=${RUNS:-${HY4_HOST_ROOT:?set HY4_HOST_ROOT or RUNS}/hy4/serve_runs}; OUT=$RUNS/$NAME
 URL=http://127.0.0.1:$PORT
 [ -e "$OUT/agentx.log" ] && { echo "$OUT/agentx.log exists"; exit 1; }
 curl -sf -m 5 "$URL/health" > /dev/null || { echo "no healthy server on port $PORT"; exit 1; }
+if [ -z "${MODEL:-}" ]; then
+    MODEL=$(curl -sf -m 5 "$URL/v1/models" | python3 -c '
+import json, sys
+data = (json.load(sys.stdin) or {}).get("data") or []
+print(data[0]["id"] if data and data[0].get("id") else "")' 2>/dev/null || true)
+    [ -n "$MODEL" ] || { echo "no model id from $URL/v1/models (set MODEL)"; exit 1; }
+fi
+TOKENIZER=${TOKENIZER:-$MODEL}
 mkdir -p "$OUT/server"
 log() { echo "$(date -u +%FT%TZ) $*" | tee -a "$OUT/run.log"; }
 
 AX=("$AIPERF_PYTHON" -m aiperf profile
     --scenario inferencex-agentx-mvp
     --url "$URL" --endpoint /v1/chat/completions --endpoint-type chat
-    --model "${MODEL:-tencent/Hy4-preview}" --tokenizer "${TOKENIZER:-tencent/Hy4-preview}"
+    --model "$MODEL" --tokenizer "$TOKENIZER"
     --concurrency "${CONCURRENCY:-8}"
     --benchmark-duration "${DURATION:-900}"
     --random-seed 42

@@ -243,15 +243,23 @@ def test_count_clamp(device, fidelity):
         assert all(same), f"count row {name}: the partials differ from the run with the counts at {cfg.topk}"
 
 
-def _checkpoint_reference(layer):
-    """reference/attention_decode.py with layer ``layer``'s attention weights from the checkpoint."""
-    from models.experimental.hy4_preview.reference.attention import AttentionConfig, Hy4Attention
+def _checkpoint_reference(layer, cfg=None):
+    """reference/attention_decode.py with layer ``layer``'s attention weights from the checkpoint.
+
+    ``cfg``: the reference's AttentionConfig. None: the checkpoint's (reference.attention.configs of
+    checkpoint_or_none(): the latent eps of tencent/Hy4 is 1e-5; the preview and a process without a checkpoint get
+    the dataclass defaults, 1e-6). The weights are read from $HY4_HF_MODEL, so the config must be that directory's:
+    a default AttentionConfig() on Hy4 weights is a 1e-6 model that no PCC gate would notice."""
+    from models.experimental.hy4_preview.checkpoint import checkpoint_or_none
+    from models.experimental.hy4_preview.reference.attention import Hy4Attention, configs
     from models.experimental.hy4_preview.reference.attention_decode import Hy4AttentionDecode
     from models.experimental.hy4_preview.tests.common import hy4_tensors
 
+    if cfg is None:
+        cfg = configs(checkpoint_or_none()).attention
     prefix = f"model.layers.{layer}.self_attn."
     names = [prefix + n + ("" if n == "learnable_sink_param" else ".weight") for n in Hy4Attention.PARAMETER_NAMES]
-    attention = Hy4Attention(AttentionConfig()).eval()
+    attention = Hy4Attention(cfg).eval()
     with torch.no_grad():
         for name, value in zip(Hy4Attention.PARAMETER_NAMES, hy4_tensors(names)):
             getattr(attention, name).copy_(value.reshape(getattr(attention, name).shape))

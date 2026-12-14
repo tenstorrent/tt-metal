@@ -10,6 +10,7 @@ mesh: tests/run_vllm_mock_check.sh.)
     python -m pytest -c /dev/null --noconftest -p no:cacheprovider models/experimental/hy4_preview/fused/serve/tests/test_generator_vllm_engine.py
 """
 
+import json
 import os
 import random
 import subprocess
@@ -625,7 +626,7 @@ def test_note_kv_blocks_loaded_invalidates_workbench_after_failed_load_and_rdma_
     assert out_b == expected(prompt_b, 6)
 
 
-def test_allocate_kv_cache_and_get_kv_transfer_layout_with_frame_major_pool():
+def test_allocate_kv_cache_and_get_kv_transfer_layout_with_frame_major_pool(expect_error):
     """Option A: one logical layer carrying frame-major latent (78L) and index (21L) pool tensors across 32 chips."""
     from types import SimpleNamespace
 
@@ -649,9 +650,7 @@ def test_allocate_kv_cache_and_get_kv_transfer_layout_with_frame_major_pool():
     allocated = engine.allocate_kv_cache((pool_frames, 1, FRAME, 576), torch.bfloat16, 78)
     assert allocated == (lat_tensor, idx_tensor)
 
-    kv_cache_config = SimpleNamespace(
-        kv_cache_groups=[SimpleNamespace(layer_names=["model.hy4.kv_pool"])]
-    )
+    kv_cache_config = SimpleNamespace(kv_cache_groups=[SimpleNamespace(layer_names=["model.hy4.kv_pool"])])
     layout = engine.get_kv_transfer_layout(allocated, kv_cache_config)
     assert list(layout) == ["model.hy4.kv_pool"]
     (lat_part, idx_part) = layout["model.hy4.kv_pool"]
@@ -661,11 +660,11 @@ def test_allocate_kv_cache_and_get_kv_transfer_layout_with_frame_major_pool():
     # Slot-major index store (cap > 1) must be refused loudly.
     slot_major_idx = kv_frames.Store(kv_frames.INDEX, 2, 8)
     model.pool = [(lat_tensor, lat_store), (idx_tensor, slot_major_idx)]
-    with pytest.raises(ValueError, match="frame-major index pool"):
+    with expect_error(ValueError, "frame-major index pool"):
         engine.get_kv_transfer_layout(allocated, kv_cache_config)
 
 
-def test_get_kv_cache_spec_declares_single_mla_logical_layer():
+def test_get_kv_cache_spec_declares_single_mla_logical_layer(expect_error):
     """Option A: one logical MLAAttentionSpec layer for the packed frame-major pool."""
     from types import SimpleNamespace
 
@@ -684,11 +683,11 @@ def test_get_kv_cache_spec_declares_single_mla_logical_layer():
         cache_config=SimpleNamespace(block_size=128, cache_dtype="auto"),
         model_config=SimpleNamespace(dtype=torch.bfloat16, get_head_size=lambda: 576),
     )
-    with pytest.raises(ValueError, match="8192"):
+    with expect_error(ValueError, "8192"):
         HYV4EngineForCausalLM.get_kv_cache_spec(bad_config)
 
 
-def test_default_initialize_enables_real_logits_and_keeps_auto_key_slots(monkeypatch):
+def test_default_initialize_enables_real_logits_and_keeps_auto_key_slots(monkeypatch, expect_error):
     """initialize_vllm_model defaults keep_logits=True and leaves key_slots unset (PrefillDecodeModel 'auto')."""
     from models.experimental.hy4_preview.fused.serve.generator_vllm_engine import MODEL_ENV, POOL_ENV
 
@@ -730,7 +729,7 @@ def test_default_initialize_enables_real_logits_and_keeps_auto_key_slots(monkeyp
         "models.experimental.hy4_preview.fused.serve.generator_vllm_engine._hy4_fork_import_error",
         lambda: "missing vllm_tt_plugin.hy4",
     )
-    with pytest.raises(ValueError, match="keep_logits=False"):
+    with expect_error(ValueError, "keep_logits=False"):
         HYV4EngineForCausalLM.initialize_vllm_model(
             hf_config=None, mesh_device=None, max_batch_size=8, max_seq_len=WIDTH * FRAME
         )
@@ -771,7 +770,7 @@ def test_default_initialize_enables_real_logits_and_keeps_auto_key_slots(monkeyp
     assert abs(float(dec_lp[0]) - top2[0]) < 1e-4
 
 
-def test_initialize_checks_draft_steps_before_build_and_closes_on_init_failure(monkeypatch):
+def test_initialize_checks_draft_steps_before_build_and_closes_on_init_failure(monkeypatch, expect_error):
     """draft_steps fails before factory runs; if __init__ raises after build, model.close() runs."""
     from models.experimental.hy4_preview.fused.serve.generator_vllm_engine import MODEL_ENV, POOL_ENV
 
@@ -795,7 +794,7 @@ def test_initialize_checks_draft_steps_before_build_and_closes_on_init_failure(m
 
     # 1. draft_steps=0 fails BEFORE factory is called.
     monkeypatch.setenv(MODEL_ARGS_ENV, '{"draft_steps": 0}')
-    with pytest.raises(RuntimeError, match="vllm_tt_plugin.hy4"):
+    with expect_error(RuntimeError, "vllm_tt_plugin.hy4"):
         HYV4EngineForCausalLM.initialize_vllm_model(
             hf_config=None, mesh_device=None, max_batch_size=8, max_seq_len=WIDTH * FRAME
         )
@@ -803,14 +802,14 @@ def test_initialize_checks_draft_steps_before_build_and_closes_on_init_failure(m
 
     # 2. If __init__ fails after factory constructs the model (e.g. max_batch_size > 8), close() runs.
     monkeypatch.delenv(MODEL_ARGS_ENV, raising=False)
-    with pytest.raises(AssertionError, match="max-num-seqs"):
+    with expect_error(AssertionError, "max-num-seqs"):
         HYV4EngineForCausalLM.initialize_vllm_model(
             hf_config=None, mesh_device=None, max_batch_size=16, max_seq_len=WIDTH * FRAME
         )
     assert len(built) == 1 and built[0].closed == 1
 
 
-def test_get_prefill_chunk_alignment_tracks_configured_grid(monkeypatch):
+def test_get_prefill_chunk_alignment_tracks_configured_grid(monkeypatch, expect_error):
     monkeypatch.delenv(MODEL_ARGS_ENV, raising=False)
     monkeypatch.delenv("HY4_PREFILL_SHORT", raising=False)
     monkeypatch.delenv("HY4_PREFILL_LONG", raising=False)
@@ -823,7 +822,7 @@ def test_get_prefill_chunk_alignment_tracks_configured_grid(monkeypatch):
     monkeypatch.setenv(MODEL_ARGS_ENV, '{"prefill_long": 0, "prefill_short": "1024,2048"}')
     assert HYV4EngineForCausalLM.get_prefill_chunk_alignment(None) == 2048
     # A model whose real prefill_grid does not divide the declared alignment fails at __init__.
-    with pytest.raises(ValueError, match="2048.*4096"):
+    with expect_error(ValueError, "2048.*4096"):
         make()
     monkeypatch.delenv(MODEL_ARGS_ENV, raising=False)
     monkeypatch.setenv("HY4_PREFILL_SHORT", "1024")
@@ -831,14 +830,14 @@ def test_get_prefill_chunk_alignment_tracks_configured_grid(monkeypatch):
     assert HYV4EngineForCausalLM.get_prefill_chunk_alignment(None) == 1024
 
 
-def test_draft_steps_rejected_without_hy4_fork(monkeypatch):
+def test_draft_steps_rejected_without_hy4_fork(monkeypatch, expect_error):
     """Draft builds fail loudly at spec_plan / __init__ when vllm_tt_plugin.hy4 is absent."""
     monkeypatch.setattr(
         "models.experimental.hy4_preview.fused.serve.generator_vllm_engine._hy4_fork_import_error",
         lambda: "missing vllm_tt_plugin.hy4",
     )
     monkeypatch.setenv(MODEL_ARGS_ENV, '{"draft_steps": 0}')
-    with pytest.raises(RuntimeError, match="vllm_tt_plugin.hy4"):
+    with expect_error(RuntimeError, "vllm_tt_plugin.hy4"):
         make(draft_steps=0)
     spec_mod = pytest.importorskip("vllm_tt_plugin.spec_decode")
     plan = HYV4EngineForCausalLM.spec_plan(None, max_num_seqs=8, requested_k=1)
@@ -900,3 +899,55 @@ def test_topup_note_kv_blocks_loaded_invalidates_recorded_halves():
     assert len(m._halves) > 0
     m.note_kv_blocks_loaded(None)
     assert len(m._halves) == 0
+
+
+@pytest.mark.parametrize(
+    "args, requested, want",
+    [
+        ({}, 3, None),  # (no drafts: refused, as before)
+        ({"layers": 78, "shared_layers": [1, 2]}, 3, None),
+        ({"draft_steps": 2}, 3, 3),  # (the MTP form: 1 + draft_steps, as before)
+        ({"draft_steps": 2}, 5, 3),
+        ({"draft_steps": 0}, 4, 1),
+        ({"draft_steps": 2, "dfly2": "bf16"}, 6, 3),  # (draft_steps decides: the MTP path unchanged)
+        ({"dfly2": "bf16"}, 6, 6),  # (the DFly2 form: up to plan.MAX_WIDTH - 1 = 6 drafts)
+        ({"dfly2": "bfp8"}, 9, 6),
+        ({"dfly2": "bf16"}, 2, 2),
+        ({"dfly2": "bf16", "block_max": 4}, 6, 3),  # (BoardEngine's cap)
+        ({"dfly2": "bf16", "block_max": 1}, 6, None),
+        ({"dfly2": None}, 3, None),
+    ],
+)
+def test_spec_plan_by_form(monkeypatch, args, requested, want):
+    """spec_plan: refused without drafts; the MTP form (draft_steps) exactly as before; the DFly2 form (dfly2, no
+    draft_steps) granted up to the drafter's block - 1 drafts, with the same contract fields. The admission answer
+    only: this class does not build the DFly2 form (next test), so nothing here is evidence of speculation on
+    tencent/Hy4 (that is the loop over BoardEngine: the DFly2 board tests and the serving smoke run's /stats)."""
+    pytest.importorskip(
+        PLUGIN, exc_type=ImportError
+    )  # (the finder first: it puts a checkout of the plugin on the path)
+    spec = pytest.importorskip("vllm_tt_plugin.spec_decode")
+    from models.experimental.hy4_preview.fused.mtp import plan as MP
+
+    assert MP.MAX_WIDTH == 7
+    # (the MTP form's grant needs the fork's scheduler, vllm_tt_plugin.hy4: present here; its absence is
+    # test_draft_steps_rejected_without_hy4_fork's)
+    monkeypatch.setattr(
+        "models.experimental.hy4_preview.fused.serve.generator_vllm_engine._hy4_fork_import_error", lambda: None
+    )
+    monkeypatch.setenv(MODEL_ARGS_ENV, json.dumps(args))
+    out = HYV4EngineForCausalLM.spec_plan(None, 8, requested)
+    if want is None:
+        assert isinstance(out, spec.SpecReject), out
+        return
+    assert isinstance(out, spec.SpecPlan) and out.effective_k == want, out
+    assert (out.lanes_per_request, out.extra_bytes_per_seq, out.extra_bytes_per_token) == (1, 0, 0)
+    assert out.accept_modes == ("fused_sample",) and out.drafter_state == "internal" and out.supports_narrow_decode
+
+
+def test_the_dfly2_form_is_not_built_by_this_class(monkeypatch):
+    """The DFly2 form is the serving loop's (BoardEngine); this class refuses it by name before anything is built."""
+    monkeypatch.setenv(MODEL_ARGS_ENV, json.dumps({"dfly2": "bf16", "layers": 6}))
+    monkeypatch.setenv("HY4_VLLM_POOL_FRAMES", "16")
+    with pytest.raises(NotImplementedError, match="HY4_VLLM_CLASS=sched"):  # allow-pytest.raises: host, no device
+        HYV4EngineForCausalLM.initialize_vllm_model(None, None, 8, 65536)

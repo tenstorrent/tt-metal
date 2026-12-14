@@ -34,8 +34,19 @@ the cut model with its head, final norm and LM head, run over a long prompt and 
 continuation, with HF's cache rows of every position and the per-layer record of the decode
 positions. Its layout is in that function's docstring.
 
+Which model (hy4_specs/hy4_backbone_decode_spec.md 5.1, 3.4). The recorder runs transformers' ``hy_v4`` class for
+both checkpoints, configured from the checkpoint's text config (checkpoint.py ``checkpoint().text``; tencent/Hy4's
+``layer_types`` / ``mlp_layer_types`` are only in its ``text_config``). For tencent/Hy4 it is patched to Tencent's
+own Hy4 class (transformers v5.24.0 ``hy_v4_vl``) in the two places the classes differ for text: RoPE rotates
+adjacent pairs in fp32 and rounds once, and the latent norms (q_a / kv_a_layernorm) use ``rms_norm_eps``. The
+preview keeps what it was recorded with (adjacent pairs rotated in BF16, latent eps 1e-6), bit for bit. A golden's
+meta names the model, both eps and the recorder; ``load_golden`` refuses a golden of another model or latent eps
+than the process's (a file without the fields is a preview golden at 1e-6).
+
 Golden file (``torch.save``), all tensors without the batch dim, in the dtype HF produced them:
-    meta         dict: checkpoint dir, num_layers, model dtype, prompt, seq_len, layer types, versions
+    meta         dict: checkpoint dir, num_layers, model dtype, prompt, seq_len, layer types, versions; ``model``
+                 (checkpoint.CheckpointInfo.stamp()), ``latent_eps``, ``index_key_eps``, ``recorder`` (class,
+                 transformers version, the patches, the config keys the class does not take)
     input_ids    [S] int64
     positions    [S] int64
     embedding    [S, hidden]            embed_tokens output, before it is expanded to n streams
@@ -51,7 +62,10 @@ Golden file (``torch.save``), all tensors without the batch dim, in the dtype HF
 from __future__ import annotations
 
 import argparse
+import copy
+import dataclasses
 import hashlib
+import inspect
 import os
 import re
 from contextlib import ExitStack, contextmanager
@@ -59,6 +73,13 @@ from pathlib import Path
 
 import torch
 
+from models.experimental.hy4_preview.checkpoint import (
+    PREVIEW,
+    PREVIEW_LATENT_EPS,
+    assert_text_only,
+    checkpoint,
+    checkpoint_or_none,
+)
 from models.experimental.hy4_preview.reference.attention import ROPE_PAIRING_ENV, rope_pairing
 from models.experimental.hy4_preview.reference.decoder import STAGES
 
@@ -226,11 +247,62 @@ def model_dir(path=None) -> Path:
     return Path(path)
 
 
-def truncated_config(path=None, num_layers: int = DEFAULT_NUM_LAYERS):
-    """The checkpoint's HYV4Config cut to its first ``num_layers`` layers, eager attention."""
+def model_checkpoint(path=None):
+    """The checkpoint.CheckpointInfo of the recorder's directory (``path``, default $HY4_HF_MODEL), validated."""
+    return checkpoint(model_dir(path))
+
+
+# rope_parameters keys HF's hy_v4 class reads (rope_type "default"). tencent/Hy4's mrope_section / mrope_interleaved
+# are dropped: for text the three M-RoPE position rows are equal and the rotation is the plain one (spec 2 row 8).
+_HF_ROPE_KEYS = ("rope_theta", "rope_type")
+_REPORTED_DROPS = set()
+
+
+def _hf_layer_types(values: list) -> list:
+    """A per-layer list as HF's config stores it (newer transformers rename legacy attention layer types, e.g.
+    deepseek_sparse_attention -> indexed_attention)."""
+    try:
+        from transformers.configuration_utils import remap_legacy_layer_types
+    except ImportError:
+        return list(values)
+    return list(remap_legacy_layer_types(list(values)))
+
+
+def hf_config(ck):
+    """(HF's HYV4Config of checkpoint ``ck`` at full depth, the keys of ``ck.text`` it was built without).
+
+    Built from the checkpoint's text config, never from a VL file's top level: tencent/Hy4's ``layer_types`` and
+    ``mlp_layer_types`` exist only in its ``text_config``. Keys the class does not take (no field of it: the VL,
+    drafter and MTP keys, the flags it hard-codes, the M-RoPE fields) are dropped, reported once per directory, and
+    recorded in a golden's meta. HF reads only its fields, so for the preview this is the config from_pretrained
+    built. The per-layer lists of the result must equal the text config's (spec Q3): a list HF re-derived from
+    other keys would be another model."""
     from transformers.models.hy_v4.configuration_hy_v4 import HYV4Config
 
-    config = HYV4Config.from_pretrained(str(model_dir(path)))
+    try:
+        known = {f.name for f in dataclasses.fields(HYV4Config)}
+    except TypeError:  # a transformers whose config classes are not dataclasses
+        known = set(inspect.signature(HYV4Config.__init__).parameters) - {"self", "kwargs"}
+    text = copy.deepcopy(ck.text)
+    values = {key: value for key, value in text.items() if key in known}
+    dropped = sorted(key for key in text if key not in known)
+    rope = values.get("rope_parameters")
+    if isinstance(rope, dict):
+        dropped += [f"rope_parameters.{key}" for key in sorted(rope) if key not in _HF_ROPE_KEYS]
+        values["rope_parameters"] = {key: value for key, value in rope.items() if key in _HF_ROPE_KEYS}
+    config = HYV4Config.from_dict(values)
+    for key in ("layer_types", "mlp_layer_types", "indexer_types"):
+        have, want = list(getattr(config, key)), _hf_layer_types(text[key])
+        assert have == want, f"{ck.name}: HF's config holds {key} {have}, the checkpoint's text config {want}"
+    if ck.root not in _REPORTED_DROPS:
+        _REPORTED_DROPS.add(ck.root)
+        print(f"hf_harness: {ck.name}: config keys HF's hy_v4 class does not take, dropped: {dropped}", flush=True)
+    return config, dropped
+
+
+def truncated_config(path=None, num_layers: int = DEFAULT_NUM_LAYERS):
+    """The checkpoint's HYV4Config (hf_config) cut to its first ``num_layers`` layers, eager attention."""
+    config, _ = hf_config(model_checkpoint(path))
     assert 1 <= num_layers <= config.num_hidden_layers, num_layers
     config.num_hidden_layers = num_layers
     for per_layer in ("mlp_layer_types", "indexer_types", "layer_types"):
@@ -241,7 +313,10 @@ def truncated_config(path=None, num_layers: int = DEFAULT_NUM_LAYERS):
 def _apply_rotary_pos_emb_interleaved(q, k, cos, sin, unsqueeze_dim=1):
     """transformers' hy_v4 apply_rotary_pos_emb with the pairs (2i, 2i + 1) (vLLM's hy_v4, is_neox_style=False) in
     place of HF's (i, i + d/2), at the same frequencies. HF hands cos / sin as cat(freqs, freqs) [B, S, d]: the first
-    half holds the d/2 frequencies."""
+    half holds the d/2 frequencies.
+
+    The preview's rotation: products and sums in the model dtype (BF16). Its goldens were recorded with it, so it
+    may not change (tests/test_hf_harness_host.py holds it bit-equal to a frozen copy)."""
     half = cos.shape[-1] // 2
     cos = cos[..., :half].unsqueeze(unsqueeze_dim)
     sin = sin[..., :half].unsqueeze(unsqueeze_dim)
@@ -253,21 +328,132 @@ def _apply_rotary_pos_emb_interleaved(q, k, cos, sin, unsqueeze_dim=1):
     return rot(q), rot(k)
 
 
+def _apply_rotary_pos_emb_interleaved_fp32(q, k, cos, sin, unsqueeze_dim=1):
+    """tencent/Hy4's rotation, as both of Tencent's implementations do it: adjacent pairs; x and the cos / sin HF
+    hands (in the model dtype) taken to fp32, ``x1 cos - x2 sin`` and ``x2 cos + x1 sin`` computed in fp32 and
+    rounded once to x's dtype (transformers v5.24.0 hy_v4_vl apply_rotary_pos_emb; vLLM hy_v4 common/mrope.py
+    _rope_into). Bit-equal to the v5.24.0 function (tests/test_hf_harness_host.py)."""
+    half = cos.shape[-1] // 2
+    cos = cos[..., :half].unsqueeze(unsqueeze_dim).float()
+    sin = sin[..., :half].unsqueeze(unsqueeze_dim).float()
+
+    def rot(x):
+        x1, x2 = x[..., 0::2].float(), x[..., 1::2].float()
+        return torch.stack((x1 * cos - x2 * sin, x2 * cos + x1 * sin), dim=-1).flatten(-2).to(x.dtype)
+
+    return rot(q), rot(k)
+
+
+# The process-wide state of the patch: the module's own function per module name ("original", name), the pairing and
+# precision in force, and "calls", the number of calls of a replacement (the check that it is used at all).
 _HF_ROTARY = {}
+_ROPE_SITE = "apply_rotary_pos_emb"
+_ROPE_CALLERS = ("HYV4Attention", "HYV4Indexer")
 
 
-def set_hf_rope_pairing(pairing: str | None = None) -> str:
+def _check_rope_site(module) -> None:
+    """The patch replaces a module-level function by name: it does something only if the module has that function
+    and its attention and indexer look it up by that name when they run (transformers main renamed it and changed
+    the output layout; a patch of a name nobody calls would leave HF's half-split rotation in force, silently)."""
+    name = getattr(module, "__name__", repr(module))
+    if not callable(getattr(module, _ROPE_SITE, None)):
+        raise AssertionError(
+            f"{name} has no {_ROPE_SITE}: the RoPE pairing patch would do nothing (another transformers version?)"
+        )
+    for cls_name in _ROPE_CALLERS:
+        cls = getattr(module, cls_name, None)
+        forward = inspect.unwrap(getattr(cls, "forward", None)) if cls is not None else None
+        code = getattr(forward, "__code__", None)
+        if code is None or _ROPE_SITE not in code.co_names:
+            raise AssertionError(
+                f"{name}.{cls_name}.forward does not call {_ROPE_SITE} by name: the RoPE pairing patch would not "
+                f"reach it (another transformers version?)"
+            )
+
+
+def _counted(fn):
+    def apply_rotary_pos_emb(q, k, cos, sin, unsqueeze_dim=1):
+        _HF_ROTARY["calls"] = _HF_ROTARY.get("calls", 0) + 1
+        return fn(q, k, cos, sin, unsqueeze_dim)
+
+    apply_rotary_pos_emb.rotation = fn
+    return apply_rotary_pos_emb
+
+
+def set_hf_rope_pairing(pairing: str | None = None, fp32: bool = False, module=None) -> str:
     """Make transformers' hy_v4 IN THIS PROCESS rotate in ``pairing`` (default: the process's, HY4_ROPE_PAIRING;
     reference/attention.py rope_pairing). Nothing on disk is edited: the module's apply_rotary_pos_emb, which both
     HYV4Attention and HYV4Indexer call, is replaced ("interleaved") or put back ("half_split": HF as it is). The
-    model's weights are the same either way. Returns the pairing now in force for every hy_v4 model of the process."""
-    from transformers.models.hy_v4 import modeling_hy_v4 as M
-
+    model's weights are the same either way. ``fp32``: the interleaved rotation in fp32, rounded once (tencent/Hy4);
+    else in the model dtype (the preview's goldens). ``module``: the modeling module (default transformers' hy_v4).
+    Asserts first that the module has the function and that its callers call it by name (_check_rope_site).
+    Returns the pairing now in force for every hy_v4 model of the process."""
+    if module is None:
+        from transformers.models.hy_v4 import modeling_hy_v4 as module
+    _check_rope_site(module)
     pairing = rope_pairing(pairing)
-    original = _HF_ROTARY.setdefault("original", M.apply_rotary_pos_emb)
-    M.apply_rotary_pos_emb = original if pairing == "half_split" else _apply_rotary_pos_emb_interleaved
-    _HF_ROTARY["pairing"] = pairing
+    original = _HF_ROTARY.setdefault(("original", module.__name__), getattr(module, _ROPE_SITE))
+    if pairing == "half_split":
+        assert not fp32, "the fp32 rotation is only the interleaved one"
+        setattr(module, _ROPE_SITE, original)
+    else:
+        rotation = _apply_rotary_pos_emb_interleaved_fp32 if fp32 else _apply_rotary_pos_emb_interleaved
+        setattr(module, _ROPE_SITE, _counted(rotation))
+    _HF_ROTARY.update(pairing=pairing, fp32=bool(fp32))
     return pairing
+
+
+@contextmanager
+def hf_rope_patched(module=None, pairing: str | None = None, fp32: bool = False):
+    """HF's hy_v4 rotating in ``pairing`` (default the process's, HY4_ROPE_PAIRING) while the block runs, the
+    module's own function put back afterwards. For tests that build HF models directly (not through
+    load_truncated_model, which patches for its checkpoint): without it, under "interleaved", HF's half-split rotation
+    is compared with the reference's adjacent pairs. Yields the pairing in force."""
+    if module is None:
+        from transformers.models.hy_v4 import modeling_hy_v4 as module
+    before = getattr(module, _ROPE_SITE, None)
+    pairing = set_hf_rope_pairing(pairing, fp32, module)  # raises before changing anything on a bad module
+    try:
+        yield pairing
+    finally:
+        setattr(module, _ROPE_SITE, before)
+
+
+def _rotation(fn):
+    """The rotation a module-level RoPE function performs: the replacement's own function, or ``fn`` itself (HF's)."""
+    return getattr(fn, "rotation", fn)
+
+
+def _watch_rope(model, module) -> None:
+    """At every forward of ``model``: the rotation it was loaded with is still the module's (the patch is
+    process-wide: a model loaded later with another pairing or precision would change this one's; a later load with
+    the same rotation installs a new wrapper of the same function and is accepted), and, when a replacement is in
+    force, it was called at least once per layer (every attention rotates its query and key)."""
+    installed = _rotation(getattr(module, _ROPE_SITE))
+    replaced = hasattr(getattr(module, _ROPE_SITE), "rotation")
+    seen = {}
+
+    def before(m, args):
+        now = _rotation(getattr(module, _ROPE_SITE))
+        if now is not installed:
+            raise AssertionError(
+                f"the hy_v4 RoPE function changed since this model was loaded (pairing {m.rope_pairing}, rotation "
+                f"{getattr(installed, '__name__', installed)}; now {getattr(now, '__name__', now)}): a "
+                f"set_hf_rope_pairing with another pairing or precision in this process"
+            )
+        seen["calls"] = _HF_ROTARY.get("calls", 0)
+
+    def after(m, args, out):
+        if replaced:
+            calls = _HF_ROTARY.get("calls", 0) - seen["calls"]
+            if calls < len(m.layers):
+                raise AssertionError(
+                    f"the RoPE patch ({m.rope_pairing}) was called {calls} times in a forward of {len(m.layers)} "
+                    f"layers: HF did not rotate through it"
+                )
+
+    model.register_forward_pre_hook(before)
+    model.register_forward_hook(after)
 
 
 def golden_pairing(golden: dict) -> str:
@@ -285,29 +471,183 @@ def _check_pairing(golden: dict, file) -> dict:
     return golden
 
 
-def load_golden(path) -> dict:
-    """A recorded golden by its path, refused when it was recorded under the other RoPE pairing. Every reader of a
-    golden file goes through here: a golden of the other pairing compared anyway reads as a model regression."""
-    return _check_pairing(torch.load(path, weights_only=False), path)
+def golden_model(golden: dict) -> tuple:
+    """(checkpoint name, latent eps) a golden was recorded with. A file without the fields (every golden before
+    2026-12-09) is the preview's at 1e-6."""
+    meta = golden["meta"]
+    name = (meta.get("model") or {}).get("name", PREVIEW)
+    return name, float(meta.get("latent_eps", PREVIEW_LATENT_EPS))
+
+
+def process_model(ck=None) -> tuple:
+    """(checkpoint name, latent eps) of ``ck``, default the process's (checkpoint_or_none). A process without
+    HY4_HF_MODEL (host tests on stand-ins) counts as a preview process at 1e-6."""
+    ck = ck if ck is not None else checkpoint_or_none()
+    return (PREVIEW, PREVIEW_LATENT_EPS) if ck is None else (ck.name, float(ck.latent_eps))
+
+
+def _check_model(golden: dict, file, ck=None) -> dict:
+    """A golden of another checkpoint or another latent eps is refused: the goldens of tencent/Hy4 carry the same
+    file names as the preview's (the name holds depth, length, dtype and the prompt's hash, not the model)."""
+    have, want = golden_model(golden), process_model(ck)
+    if have != want:
+        raise AssertionError(
+            f"{file} was recorded on {have[0]} at latent eps {have[1]:g}; this process runs {want[0]} at "
+            f"{want[1]:g} (HY4_HF_MODEL and HY4_GOLDEN_DIR must change together)"
+        )
+    return golden
+
+
+def load_golden(path, ck=None) -> dict:
+    """A recorded golden by its path, refused when it was recorded under the other RoPE pairing, or on another
+    checkpoint or latent eps than ``ck`` (default the process's: checkpoint_or_none, none = the preview at 1e-6).
+    Every reader of a golden file goes through here: a golden of another model compared anyway reads as a model
+    regression."""
+    golden = torch.load(path, weights_only=False)
+    return _check_model(_check_pairing(golden, path), path, ck)
+
+
+_EPS_ATTR = "variance_epsilon"
+
+
+def _check_eps_site(norm) -> None:
+    """The eps patch sets an attribute by name: it does something only if the norm has that attribute and its forward
+    reads it by that name (a norm class keeping its eps under another name would get a new, unread attribute and
+    run at its own eps, silently). The same kind of guard as _check_rope_site."""
+    forward = getattr(type(norm), "forward", None)
+    code = getattr(inspect.unwrap(forward), "__code__", None) if forward is not None else None
+    if not hasattr(norm, _EPS_ATTR) or code is None or _EPS_ATTR not in code.co_names:
+        raise AssertionError(
+            f"{type(norm).__module__}.{type(norm).__name__} does not keep its eps in {_EPS_ATTR} (or its forward "
+            f"does not read it): the latent eps patch would do nothing (another transformers version?)"
+        )
+
+
+def _set_eps(model, ck) -> None:
+    """The checkpoint's eps on the HF model. The latent norms (q_a_layernorm, kv_a_layernorm) are built with HF's
+    RMSNorm default 1e-6 whatever the config says; tencent/Hy4 uses rms_norm_eps (1e-5) there (v5.24.0 hy_v4_vl, vLLM)
+    and the preview 1e-6 (``ck.latent_eps``; for the preview this leaves the value as it was). The other eps come
+    from the config; each is asserted equal to the checkpoint's."""
+    for index, layer in enumerate(model.layers):
+        attn = layer.self_attn
+        for norm in (attn.q_a_layernorm, attn.kv_a_layernorm):
+            _check_eps_site(norm)
+            norm.variance_epsilon = float(ck.latent_eps)
+        for norm in (layer.input_layernorm, layer.post_attention_layernorm):
+            assert norm.variance_epsilon == ck.norm_eps, (index, norm.variance_epsilon, ck.norm_eps)
+        if attn.indexer is not None:
+            assert attn.indexer.k_norm.eps == ck.index_key_eps, (index, attn.indexer.k_norm.eps, ck.index_key_eps)
+        for hc in (layer.attn_hc, layer.ffn_hc):
+            assert hc.hc_eps == ck.hc_eps, (index, hc.hc_eps, ck.hc_eps)
+    assert model.norm.variance_epsilon == ck.norm_eps, (model.norm.variance_epsilon, ck.norm_eps)
+    assert model.hc_head.eps == ck.hc_eps, (model.hc_head.eps, ck.hc_eps)
+
+
+def run_checkpoint(ck, latent_eps=None):
+    """``ck`` as a recording runs it: with ``latent_eps`` in place of its own latent eps when one is given (spec 5.3
+    gate 4's recording of tencent/Hy4 at 1e-6, a measurement kept apart from the goldens: load_golden refuses it in
+    a process of the checkpoint's own eps)."""
+    if latent_eps is None or float(latent_eps) == ck.latent_eps:
+        return ck
+    return dataclasses.replace(ck, latent_eps=float(latent_eps))
+
+
+# Marks the file name of a recording at another latent eps than its checkpoint's (run_checkpoint).
+EPS_OVERRIDE_TAG = "_latent_eps"
+
+
+def measurement_target(target: Path, ck, own) -> Path:
+    """Where a recording of ``ck`` (run_checkpoint of ``own``) is saved, given its ordinary path ``target``.
+
+    The checkpoint's own eps: ``target``. Another eps (a measurement): the eps is added to the file name, and the
+    directory must be neither HY4_GOLDEN_DIR nor one that holds an ordinary golden. The finders pick the NEWEST file
+    of a depth and length in a directory, and the name of a measurement otherwise equals the golden's: one in a
+    golden directory would replace the golden (--recompute) or become the file the tests read (refused there by
+    load_golden, which disables the directory)."""
+    if ck is own:
+        return target
+    out = target.with_name(f"{target.stem}{EPS_OVERRIDE_TAG}{ck.latent_eps:g}{target.suffix}")
+    directory = out.parent.resolve()
+    if directory == Path(GOLDEN_ROOT).resolve():
+        raise AssertionError(
+            f"a recording at latent eps {ck.latent_eps:g} (not {own.name}'s {own.latent_eps:g}) may not go into the "
+            f"golden directory {directory} (HY4_GOLDEN_DIR): give another --root"
+        )
+    plain = sorted(p.name for p in directory.glob("hy4_*.pt") if EPS_OVERRIDE_TAG not in p.name)
+    if plain:
+        raise AssertionError(
+            f"{directory} holds goldens at the checkpoint's own eps ({plain[0]}, ..): a recording at latent eps "
+            f"{ck.latent_eps:g} goes into a directory of its own (give another --root)"
+        )
+    return out
 
 
 def load_truncated_model(
-    path=None, num_layers: int = DEFAULT_NUM_LAYERS, dtype=torch.bfloat16, pairing: str | None = None
+    path=None,
+    num_layers: int = DEFAULT_NUM_LAYERS,
+    dtype=torch.bfloat16,
+    pairing: str | None = None,
+    latent_eps: float | None = None,
 ):
     """HYV4Model with the checkpoint's weights for layers 0 .. num_layers-1 (and the embedding), rotating in
-    ``pairing`` (set_hf_rope_pairing; ``model.rope_pairing`` says which).
+    ``pairing`` (set_hf_rope_pairing; ``model.rope_pairing`` says which), configured and patched for its
+    checkpoint (module text): ``model.checkpoint_info`` is the checkpoint as run (``latent_eps``: another latent eps
+    than the checkpoint's, a measurement only), ``model.recorder`` the golden meta's ``recorder`` field.
 
     The tensors are memory-mapped, so this returns at once; the pages are read when a layer runs.
     The checkpoint's keys for the layers above are reported as unexpected and ignored.
     """
-    from transformers.models.hy_v4.modeling_hy_v4 import HYV4Model
+    import transformers
+    from transformers.models.hy_v4 import modeling_hy_v4 as M
 
+    own = model_checkpoint(path)
+    ck = run_checkpoint(own, latent_eps)
+    if ck is not own:
+        print(
+            f"hf_harness: {ck.name} at latent eps {ck.latent_eps:g}, NOT the checkpoint's {own.latent_eps:g}",
+            flush=True,
+        )
+    hy4 = ck.family == "hy4"
+    pairing = rope_pairing(pairing)
+    assert not (hy4 and pairing != "interleaved"), f"{ck.name} rotates adjacent pairs: pairing {pairing!r} refused"
     config = truncated_config(path, num_layers)
-    model = HYV4Model.from_pretrained(str(model_dir(path)), config=config, dtype=dtype).eval()
+    _, dropped = hf_config(ck)
+    model = M.HYV4Model.from_pretrained(str(model_dir(path)), config=config, dtype=dtype).eval()
     assert model.config._attn_implementation == "eager", model.config._attn_implementation
     assert len(model.layers) == num_layers
-    model.rope_pairing = set_hf_rope_pairing(pairing)
+    _set_eps(model, ck)
+    model.rope_pairing = set_hf_rope_pairing(pairing, fp32=hy4, module=M)
+    _watch_rope(model, M)
+    model.checkpoint_info = ck
+    rotation = {"half_split": None, "interleaved": "fp32, rounded once" if hy4 else "model dtype"}[pairing]
+    version = transformers.__version__
+    summary = (
+        f"transformers {version} hy_v4, patched to v5.24.0 hy_v4_vl in the pairing (fp32) and the latent eps"
+        if hy4
+        else f"transformers {version} hy_v4"
+        + (", RoPE patched to adjacent pairs (model-dtype rotation)" if pairing == "interleaved" else "")
+    )
+    if ck is not own:
+        summary += f"; latent eps overridden to {ck.latent_eps:g} (the checkpoint's is {own.latent_eps:g})"
+    model.recorder = {
+        "class": f"{M.HYV4Model.__module__}.{M.HYV4Model.__name__}",
+        "transformers": version,
+        "summary": summary,
+        "patches": {"rope": {"pairing": pairing, "rotation": rotation}, "latent_eps": float(ck.latent_eps)},
+        "config_dropped": dropped,
+    }
     return model
+
+
+def model_meta(model) -> dict:
+    """The meta fields that name the model a golden was recorded on (spec 3.4)."""
+    ck = model.checkpoint_info
+    return {
+        "model": ck.stamp(),
+        "latent_eps": float(ck.latent_eps),
+        "index_key_eps": float(ck.index_key_eps),
+        "recorder": copy.deepcopy(model.recorder),
+    }
 
 
 def checkpoint_tensors(names, path=None, dtype=torch.float32) -> list:
@@ -357,19 +697,27 @@ def record_golden(
     dtype=torch.bfloat16,
     root=None,
     recompute: bool = False,
+    latent_eps: float | None = None,
 ) -> dict:
     """The golden record for ``prompt`` through layers 0 .. num_layers-1, from disk if it is there,
-    otherwise computed with the HF model and saved. Needs transformers with ``hy_v4``."""
+    otherwise computed with the HF model and saved. Needs transformers with ``hy_v4``. ``latent_eps``: another
+    latent eps than the checkpoint's (run_checkpoint; give another ``root``)."""
     import transformers
 
+    own = model_checkpoint(path)
+    ck = run_checkpoint(own, latent_eps)
     input_ids = tokenize(prompt, path, seq_len)
-    target = golden_path(num_layers, input_ids, dtype, root)
+    assert_text_only(input_ids, ck)
+    target = measurement_target(golden_path(num_layers, input_ids, dtype, root), ck, own)
     if target.is_file() and not recompute:
-        return load_golden(target)
+        golden = load_golden(target, ck)
+        golden["meta"]["file"] = str(target)  # (in memory only, as the finders do)
+        return golden
 
-    model = load_truncated_model(path, num_layers, dtype)
+    model = load_truncated_model(path, num_layers, dtype, latent_eps=latent_eps)
     golden = record_model(model, input_ids=input_ids)
     golden["meta"] = {
+        **model_meta(model),
         "checkpoint": str(model_dir(path)),
         "num_layers": num_layers,
         "dtype": str(dtype),
@@ -387,6 +735,7 @@ def record_golden(
     scratch = target.with_suffix(".tmp")
     torch.save(golden, scratch)
     scratch.replace(target)
+    golden["meta"]["file"] = str(target)  # (after the save: the file does not hold its own path)
     return golden
 
 
@@ -438,6 +787,7 @@ def record_decode_golden(
     root=None,
     recompute: bool = False,
     batch_rows: int = 1,
+    latent_eps: float | None = None,
 ) -> dict:
     """What HF computes for a prompt of N tokens and ``steps`` decode steps after it, with the model
     cut to ``num_layers`` layers (the head, the final norm and the LM head applied to the cut stack).
@@ -464,6 +814,8 @@ def record_decode_golden(
     Batch shapes (meta["batch"]): the generation runs [1, N] and then [1, 1] cached steps; the recorded pass runs
     [batch_rows, S] (the sequence repeated, row 0 recorded). batch_rows = 1 is the golden; another value is a second
     recording of the same tokens that shows the reference's own spread across batch shapes.
+
+    ``latent_eps``: another latent eps than the checkpoint's (run_checkpoint; a measurement: give another ``root``).
     """
     import time
 
@@ -472,12 +824,17 @@ def record_decode_golden(
     prompt_ids = prompt_ids.to(torch.int64).flatten()
     N = prompt_ids.numel()
     assert steps >= 1 and N >= 2, (steps, N)
-    target = decode_golden_path(num_layers, N, steps, prompt_ids, dtype, root)
+    own = model_checkpoint(path)
+    ck = run_checkpoint(own, latent_eps)
+    assert_text_only(prompt_ids, ck)
+    target = measurement_target(decode_golden_path(num_layers, N, steps, prompt_ids, dtype, root), ck, own)
     if target.is_file() and not recompute:
-        return load_golden(target)
+        golden = load_golden(target, ck)
+        golden["meta"]["file"] = str(target)  # (in memory only, as the finders do)
+        return golden
 
     t0 = time.perf_counter()
-    model = load_truncated_model(path, num_layers, dtype)
+    model = load_truncated_model(path, num_layers, dtype, latent_eps=latent_eps)
     (head,) = checkpoint_tensors(["lm_head.weight"], path, torch.float32)
 
     def logits_of(hidden):
@@ -541,6 +898,7 @@ def record_decode_golden(
     logits = logits_of(tail["hidden"])
     golden = {
         "meta": {
+            **model_meta(model),
             "checkpoint": str(model_dir(path)),
             "num_layers": num_layers,
             "dtype": str(dtype),
@@ -570,7 +928,39 @@ def record_decode_golden(
     scratch = target.with_suffix(".tmp")
     torch.save(golden, scratch)
     scratch.replace(target)
+    golden["meta"]["file"] = str(target)  # (after the save: the file does not hold its own path)
     return golden
+
+
+GATE1_AGREE = 29 / 32  # spec 5.3 gate 1: the cached generation's argmax equals the full pass's on 29 of 32 steps
+GATE1_MARGIN = 0.5  # and at every other step the full pass prefers its token by less than 0.5 logit
+
+
+def decode_gate(golden: dict) -> tuple:
+    """Spec 5.3 gate 1 on a decode golden: (passed, one line saying why). The logits are finite; the cached
+    generation's token (``cached_logits_argmax``) equals the full pass's argmax on at least ceil(29 / 32 x steps)
+    steps; at every other step the full pass's logit of its own pick exceeds its logit of the cached pick by less
+    than 0.5 (a near tie of two BF16 computations, not another model). Stated for P31 T32 (G6, G78a); for other
+    goldens the same line is a report."""
+    import math
+
+    logits = golden["logits"].float()
+    cached = golden["cached_logits_argmax"].long()
+    full = logits.argmax(-1)
+    steps = int(cached.numel())
+    finite = bool(torch.isfinite(logits).all())
+    same = int((full == cached).sum())
+    need = math.ceil(GATE1_AGREE * steps)
+    others = [
+        (j, round(float(logits[j, full[j]] - logits[j, cached[j]]), 3)) for j in range(steps) if full[j] != cached[j]
+    ]
+    passed = finite and same >= need and all(m < GATE1_MARGIN for _, m in others)
+    line = (
+        f"gate 1: logits {'finite' if finite else 'NOT FINITE'}, cached == full-pass argmax on {same} of {steps} "
+        f"steps (need {need}); the others (step, full-pass logit of its pick minus the cached pick's, need < "
+        f"{GATE1_MARGIN}): {others}: {'PASS' if passed else 'FAIL'}"
+    )
+    return passed, line
 
 
 def prompt_ids_from_text(text_path, num_tokens: int, path=None) -> torch.Tensor:
@@ -586,7 +976,10 @@ def prompt_ids_from_text(text_path, num_tokens: int, path=None) -> torch.Tensor:
 
 
 def main():
-    parser = argparse.ArgumentParser(description="Record Hy4-preview prefill goldens with the HF hy_v4 model.")
+    parser = argparse.ArgumentParser(
+        description="Record goldens of the checkpoint in --model / $HY4_HF_MODEL (tencent/Hy4 or tencent/Hy4-preview) "
+        "with the HF hy_v4 model."
+    )
     parser.add_argument("--model", default=None, help=f"checkpoint dir (default ${HY4_HF_MODEL_ENV})")
     parser.add_argument("--layers", type=int, default=DEFAULT_NUM_LAYERS)
     parser.add_argument("--seq-len", type=int, default=DEFAULT_SEQ_LEN)
@@ -612,6 +1005,13 @@ def main():
     )
     parser.add_argument("--threads", type=int, default=None, help="torch threads (recorded in the meta)")
     parser.add_argument(
+        "--latent-eps",
+        type=float,
+        default=None,
+        help="the latent norms' eps, default the checkpoint's; another value is a measurement (spec 5.3 gate 4: "
+        "tencent/Hy4 at 1e-6), recorded as such in the meta: give another --root",
+    )
+    parser.add_argument(
         "--pairing",
         default=None,
         help="RoPE pairing of this run: half_split | interleaved (default: $HY4_ROPE_PAIRING)",
@@ -621,7 +1021,11 @@ def main():
         os.environ[ROPE_PAIRING_ENV] = args.pairing
     if args.threads:
         torch.set_num_threads(args.threads)
-    print(f"RoPE pairing: {rope_pairing()}; goldens under {args.root or GOLDEN_ROOT}")
+    ck = model_checkpoint(args.model)
+    print(
+        f"checkpoint {ck.name} ({ck.root}, revision {ck.revision}), latent eps {ck.latent_eps:g}; "
+        f"RoPE pairing: {rope_pairing()}; goldens under {args.root or GOLDEN_ROOT}"
+    )
     if args.decode_steps:
         if args.prompt_golden:
             old = torch.load(args.prompt_golden, weights_only=False)
@@ -638,20 +1042,34 @@ def main():
             root=args.root,
             recompute=args.recompute,
             batch_rows=args.batch_rows,
+            latent_eps=args.latent_eps,
         )
-        print(decode_golden_path(args.layers, args.seq_len, args.decode_steps, ids, root=args.root))
+        print(golden["meta"]["file"])
         print(f"seconds: {golden['meta']['seconds']}")
+        print(f"recorder: {golden['meta'].get('recorder', {}).get('summary')}; model {golden['meta'].get('model')}")
         print(f"continuation: {golden['input_ids'][args.seq_len:].tolist()}")
         print(f"full-pass argmax: {golden['logits'].argmax(-1).tolist()}")
         for index, rec in enumerate(golden["layers"]):
             print(f"layer {index}: visible keys the picks leave out, per step: {rec['dsa_dropped_rows']}")
-        return
-    golden = record_golden(args.prompt, args.layers, args.seq_len, args.model, root=args.root, recompute=args.recompute)
-    print(golden_path(args.layers, golden["input_ids"], root=args.root))
+        passed, line = decode_gate(golden)
+        print(line, flush=True)
+        return 0 if passed else 1  # the exit status of the recording is gate 1's
+    golden = record_golden(
+        args.prompt,
+        args.layers,
+        args.seq_len,
+        args.model,
+        root=args.root,
+        recompute=args.recompute,
+        latent_eps=args.latent_eps,
+    )
+    print(golden["meta"]["file"])
+    print(f"recorder: {golden['meta'].get('recorder', {}).get('summary')}; model {golden['meta'].get('model')}")
     for index, rec in enumerate(golden["layers"]):
         grow = rec["streams_out"].float().norm() / rec["streams_in"].float().norm()
         print(f"layer {index}: dsa_dropped={rec['dsa_dropped']} |streams_out| / |streams_in| = {grow:.4f}")
+    return 0
 
 
 if __name__ == "__main__":
-    main()
+    raise SystemExit(main())

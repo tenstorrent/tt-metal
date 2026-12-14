@@ -756,3 +756,181 @@ def test_walk_limit_is_the_rows_table():
     block = type("B", (), dict(rows=(4, 5), token=1, position=3, drafts=(2,), want=1))()
     wiring, limits, rows = W.WalkDriver(dev)._layout([block])
     assert limits == [0] * 4 + [FRAME - 1] * 2 + [0] * 2 and rows == {4, 5}
+
+
+# THE DFLY2 FORM (WP8; hy4_specs/dfly2_device_spec.md 3.6, 3.7): the plugin's scheduler on an engine whose PASS makes
+# the drafts (``drafts_on_device``; fused/model/walk.py DflyWalkDriver). A block carries no drafts and its source row
+# (Block.src: the conversation's row in the decode pass before + the drafts accepted there, -1: none), and is one row
+# wide while its conversation has no draft state (R3). The chips are model/tests/test_walk_dfly_host.py's DflyChips
+# (the pages, the walk in IN, a cache that knows its right rows, every source row checked against the pass before)
+# with the DRAFT rows' tokens drafted ON THE DEVICE (no host write of the draft page) and S checked: the steps the
+# driver announces for a pass (walk_steps) are the largest index of a DRAFT row in its block, 0 when it has none (no
+# draft section, spec 3.4 R4).
+from models.experimental.hy4_preview.fused.model.tests import test_walk_dfly_host as WD  # noqa: E402
+
+
+class DflyDeviceChips(WD.DflyChips):
+    def __init__(self, engine):
+        super().__init__()
+        self.e = engine
+        self.steps = None  # S as the driver announced it for the next pass
+        self.c.update({"sections": 0, "steps": 0, "drafted blocks": 0})
+
+    def walk_steps(self, steps):
+        assert self.queued is None, "S of a pass is announced before it is written or queued"
+        self.steps = int(steps)
+
+    def walk_write(self, blocks, tokens, positions, page, forced, rows, source=None):
+        for b in blocks:
+            self.last[b.start] = b.last
+            if b.position == b.start:
+                self.e.first[b.start] = b.token
+        return super().walk_write(blocks, tokens, positions, page, forced, rows, source)
+
+    def _run(self):
+        tokens, positions, kinds, src = W.dfly_walk(self.page, self.read.ids, self.forced, self.source)
+        index = [(self.page[16 + r] >> 8) & 0xFF for r in range(8)]
+        steps = max([index[r] for r in range(8) if kinds[r] == W.KIND_DRAFT], default=0)
+        assert self.steps == steps, f"the driver announced S = {self.steps}, the pass's DRAFT rows need {steps}"
+        self.c["sections"] += steps > 0
+        self.c["steps"] += steps
+        drafts = [0] * 8  # (the drafter on the device: a block's drafts right up to a drawn depth, then wrong)
+        for r in range(8):
+            if kinds[r] == W.KIND_TOKEN and r + 1 < 8 and kinds[r + 1] == W.KIND_DRAFT:
+                s, p0 = self.owner[r], positions[r]
+                d = self.e._rng.choices(range(len(self.e._hist)), weights=self.e._hist)[0]
+                self.c["drafted blocks"] += 1
+                j = 1
+                while r + j < 8 and kinds[r + j] == W.KIND_DRAFT and index[r + j] == j:
+                    drafts[r + j] = self.e.text(s, p0 + j) if j <= d else WRONG + 1
+                    j += 1
+        self.drafts = drafts + [0] * 8
+        self.steps = None
+        return super()._run()
+
+
+class DflyWalkEngine(WalkEngine):
+    """WalkEngine in the DFly2 form: the pass makes the drafts (BoardEngine with the drafter on the device)."""
+
+    drafts_on_device = True
+
+    def __init__(self, cfg):
+        EmulatedEngine.__init__(self, cfg)
+        assert cfg.dfly2 and self.drafts_on_device
+        self.chips = DflyDeviceChips(self)
+        self.problems = []
+        self.wd = W.DflyWalkDriver(self.chips, log=self.problems.append)
+        self.queued, self.ordinal, self.ahead_refused = None, 0, None
+        self.first, self.last, self.stops = {}, {}, {}
+        self.host_writes = self.asked = 0
+        WD.text = self._text_of_module  # (DflyChips' cache checks the text of the module: this engine's)
+
+    def _text_of_module(self, start, position):
+        return self.text(start, position)
+
+
+def run_dfly(wants, stops=(), later=(), seed=3, timeout=120, **kw):
+    cfg = ServeConfig.load(
+        time_scale=0.0, pass_rows=True, rows=8, block_max=7, dfly2=True, accept="dfly2_mid", kv_tokens=400 * FRAME,
+        accept_seed=seed, **kw,
+    )  # fmt: skip
+    keep = WD.text
+    eng = DflyWalkEngine(cfg)
+    try:
+        sched = Scheduler(cfg, eng, eos_id=EOS)
+        assert sched._walk and sched._dfly and sched.block_max == 7
+        client = Client(sched)
+        rng = np.random.default_rng(seed)
+        reqs = [None] * len(wants)
+        prompts = []
+        for i, m in enumerate(wants):
+            n = 4100 + 300 * i + int(rng.integers(0, 50))
+            prompts.append(rng.integers(1000, 120000, n).astype(np.int32))
+            if i in stops:
+                eng.stops[n - 1] = n - 1 + stops[i]
+        for i in range(len(wants)):
+            if i not in later:
+                reqs[i] = client.send(prompts[i], wants[i], ignore_eos=False)
+        sched.start()
+        for i in sorted(later):
+            time.sleep(0.002)
+            reqs[i] = client.send(prompts[i], wants[i], ignore_eos=False)
+        try:
+            reasons = client.wait(*reqs, timeout=timeout)
+        finally:
+            sched.stop()
+    finally:
+        WD.text = keep
+    return eng, sched, reqs, reasons, client
+
+
+@pytest.mark.parametrize("users", [1, 2, 4, 8, 11])
+def test_dfly_walk_loop_serves_the_text(users):
+    """The scheduler in the DFly2 form on the walked engine: every committed token is the text (the drafts are the
+    device's, right or wrong), every source row is the conversation's row in the pass before (the chips assert it),
+    S announced for every pass, blocks of up to 7 rows; host-written passes with DRAFT rows (behind a layout change)
+    and the device's own passes both occur."""
+    wants = [300, 45, 120, 7, 64, 200, 33, 90, 3, 150, 17][:users]
+    stops = {i: 2 + (7 * i) % max(1, wants[i] - 2) for i in range(users) if i % 3 == 1 and wants[i] > 3}
+    eng, sched, reqs, reasons, client = run_dfly(wants, stops, later={i for i in range(users) if i % 4 == 2})
+    assert sched.fatal is None, sched.fatal
+    for i, (req, why) in enumerate(zip(reqs, reasons)):
+        assert why == ("stop" if i in stops else "length"), (i, why)
+        got = client.out.get(req.rid, [])
+        assert got == text_of(eng, req, len(got)), f"request {i}: the committed tokens are the text"
+        assert len(got) == (stops[i] - 1 if i in stops else wants[i]), (i, len(got))
+    c, ch = eng.wd.c, eng.chips.c
+    assert c["mismatch"] == 0 and not eng.problems, eng.problems
+    assert c["host"] + c["device"] == sched.c["decode_passes"] and c["host"] == sum(
+        v for k, v in sched.c.items() if k.startswith("walk_host_")
+    )
+    assert ch["source checks"] > 0 and ch["sections"] == c["section"] > 0 and ch["draft rows"] == c["draft_rows"]
+    assert c["device"] > 0 and sched.c["drafts_accepted"] > 0
+    if users > 1:
+        assert c["host_draft"] > 0 and ch["host passes with draft rows"] == c["host_draft"], (c, ch)
+    print(
+        f"\nHY4_DF8 walk loop {users} users: passes {c['host']} host-written ({c['host_draft']} with DRAFT rows) / "
+        f"{c['device']} the device's; sections {c['section']}, steps {ch['steps']}; draft rows {c['draft_rows']}, "
+        f"accepted {sched.c['drafts_accepted']}; source checks {ch['source checks']}"
+    )
+
+
+def test_dfly_walk_loop_falls_back():
+    """A pass the driver cannot explain (the device holds a limit the host does not): dropped, its blocks run again
+    host-written with the drafted ones cut to their first row (src NONE); the loop's next blocks draft again one pass
+    later; the text is unchanged."""
+    cfg_faults = [(5, "last"), (30, "last")]
+    keep = WD.text
+    cfg = ServeConfig.load(
+        time_scale=0.0, pass_rows=True, rows=8, block_max=7, dfly2=True, accept="dfly2_mid", kv_tokens=400 * FRAME,
+        accept_seed=5,
+    )  # fmt: skip
+    eng = DflyWalkEngine(cfg)
+    try:
+        sched = Scheduler(cfg, eng, eos_id=EOS)
+        client = Client(sched)
+        rng = np.random.default_rng(5)
+        blocks_of = eng.decode_blocks
+
+        def decode_blocks(blocks, ahead=False):
+            if cfg_faults and eng.wd.fault is None and eng.count["decode"] >= cfg_faults[0][0]:
+                eng.wd.fault = cfg_faults.pop(0)[1]
+            return blocks_of(blocks, ahead)
+
+        eng.decode_blocks = decode_blocks
+        reqs = [
+            client.send(rng.integers(1000, 120000, 4100 + 300 * i).astype(np.int32), m)
+            for i, m in enumerate((300, 200, 120))
+        ]
+        sched.start()
+        try:
+            reasons = client.wait(*reqs, timeout=120)
+        finally:
+            sched.stop()
+    finally:
+        WD.text = keep
+    assert sched.fatal is None, sched.fatal
+    c = eng.wd.c
+    assert c["faults"] >= 1 and 1 <= c["mismatch"] == c["fallback"], c
+    for req, why in zip(reqs, reasons):
+        assert why == "length" and client.out[req.rid] == text_of(eng, req, req.max_new)
