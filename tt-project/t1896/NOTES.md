@@ -56,6 +56,25 @@ Design: ltx-rt-mac note 14e2619b8e43ece6 (reply route `ttp note --reply 14e2619b
   32 chips, heartbeat, exit 0 on DONE / 7 stopped / 6 failed). Kit: `tt-project/harness/templates/broker-box/send.sh
   run yyz2-d30u08 1896 <tag> 570 "<what>" -- bash <Q>/bin/arm1896.sh <tag>`; probe: `send.sh probe yyz2-d30u08 1896 <tag>`.
 
+## Rig design, settled 08:05 PST (6th compaction; no rig file written yet, 0 of 6 forwards used)
+- `drive1896.py` env: `T1870_BASE` (staged drive1842.py), `T1896_OUT` (dump dir), `T1896_ARMS` (job a1 `D,sham,R,Z`;
+  conditional job a2 `R0,Z0`), `T1896_ROWS` (folder with R.npy, D.npy, D32.npy), `T1896_LEDGER` (forwards.log; the
+  job refuses unless used + arms <= 6). Refuse on a wrong env (LOWRES_STEPS=0, H3_SOL_ATTN=0, AUDIO_T_SHARD=0,
+  DYNAMIC_LENGTH=0, T1809_MODE=ref, T1809_CELL=voice, T1809_FORWARDS=6) or when `OUT/DONE` / `OUT/started` exists.
+- Private stop `_Halt(BaseException)` raised from the forward hook after the velocity read; `_denoise` wrapper
+  catches it per arm; after the last arm it raises `d.Stop` (base's `except Stop` writes `stopped`, no decode).
+- `_denoise` wrapper: refuse when `self._warming`; per arm clone host rows, write rows [:510] through one
+  substitution function (D: untouched; sham: D's own rows; R: R.npy; Z: zeros; R0/Z0 also `video[:2016] = 0`),
+  `keep_prompt=True`.
+- Forward hook: one forward per arm, hard cap; before the call read `_pending_prefix` segments per device tensor
+  (sha256), `pipe._tt_cond_audio.value` (consumed voice rows), `pipe._tt_cond_video.value`, the target rows and every
+  other kwarg (shape, dtype, sha256; `logical_n` value, `pad_to`, `traced`); after the call synchronize, read
+  `out[0]` (72576 x 96) and `out[1]` (810 x 32) to npy. No host fallback: a failed read is an error in the record.
+- `_timestep_rows` hook records host t and r per slot. `meta.json` + `DONE` last.
+- `rows1896.py` (numpy only, run on the box CPU with `-I`): cross-arm checks and the RULE rows -> `rows.json`.
+- Base driver facts: `d._run(mesh_device)` loads the pipeline, `for seed in WARM + todo`, `pipeline(prompt,
+  references=refs, **kw)`; `except Stop` -> writes `stopped`, returns; `except Exception` -> `_fail`.
+
 ## Next step (exact)
 1. Write `drive1896.py` on `tt-project/t1842/drive1842.py` + hooks of `tt-project/t1870/drive1870.py`: no warm
    clips; hook `_denoise`, per arm (D, sham, R, Z) call the original with cloned host rows, `keep_prompt=True`,
