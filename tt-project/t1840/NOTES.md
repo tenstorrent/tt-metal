@@ -45,3 +45,24 @@ State at 21:25 PST 12-13 (run 7190). Nothing is pushed (no_push: measure and not
   then rows1840.py over `/home/smarton/fasth3/data/flash-skipmax/rows`, look at the look sheets, the ROWS and PATHS notes,
   the dated row in Table 2 of `/home/smarton/fasth3/private/best-timings/FLASH-LEFT.md`, clean the box folder
   (ledger entry 10194), result.json.
+
+## State 21:39 PST 12-13 (7th compaction)
+- `post1840.sh` written and started detached at 21:33 PST (`post1840`, log and rc in run folder 7190): put done, reader check
+  ok (fine 0.0685 / 0.0959, still-area 0.0307: as task 1815 recorded). It waits for ab rc 0, then runs `box1840.sh all` on the
+  box and fetches rows, looks and pairs to `/home/smarton/fasth3/data/flash-skipmax/`.
+- `rows1840.py ROWS_DIR LOOKS_DIR OUT_DIR` written (compiles; not yet run on data): rows.txt, notes.txt (the ROWS lines),
+  verdict.json. The look verdicts go in `rows/look.json` ({"text s42": "same" | "changed: ..."}) after I view
+  `looks/crop-*.jpg` and `looks/full-*.jpg`.
+- Coordinator update 21:35 PST: ttproject's bench kernel faulted chip 9 of yyz2-c21u08. No further device job of ours there
+  until the box is cleared: `chain/ab-2.rc` and `ab-3.rc` hold 75 on purpose (see `chain/HOLD-c21u08.txt`), so the chain sends
+  nothing after ab. ab (broker job 005) was sent before the update and is left to end (twin half ended rc 0 after 187 s,
+  arm half started 21:35:10 PST). Broker list on the box: only our 004 (b0) and 005 (ab) since its start at 21:18:51 PST.
+- Check that the jobs ended whole: the repeat controls in psnr.json (p0's and b0's seed-42 clips against ab's, same arm).
+  If ab or b0 is not whole: run it again on yyz2-d30u08 through its broker (Flash weights `/mnt/raid/smarton/fasth3-t1793/flash`).
+- To send: one note to ttproject (`ttp note --reply 478415aa07535c43`): our broker jobs 21:20-21:35 PST with end times and exit
+  codes, task 1792's CPU render on CPUs 8-31, we hold device jobs off the box, no reset.
+- No seconds row is reported from these jobs (task 1811's seconds only), so the chip-clock check has no row to leave out.
+- Next step: when `post1840.rc` is 0: `python3 -I tt-project/t1840/rows1840.py $R/rows $R/looks $R`, view the sheets, write
+  `rows/look.json`, run it again, send the ROWS and PATHS notes, add the dated row to Table 2 of
+  `/home/smarton/fasth3/private/best-timings/FLASH-LEFT.md` (before-copy in $R), delete the box folder (undo of ledger entry
+  10194) and close the entry, result.json. (R=/home/smarton/fasth3/data/flash-skipmax)
