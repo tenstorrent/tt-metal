@@ -9,7 +9,7 @@ from pathlib import Path
 
 import pytest
 
-from models.demos.minimax_m4.reference.thresholds import threshold
+from models.demos.minimax_m4.reference.thresholds import kv_gate_layers, threshold
 from models.demos.minimax_m4.tt.runners.kv_validation import golden_dir
 
 REPO = Path(__file__).resolve().parents[5]
@@ -50,3 +50,10 @@ def test_gates_and_split():
         counts = [int(c) for c in re.search(r"COUNTS=([\d,]+)", block).group(1).split(",")]
         assert sum(counts) == int(re.search(r"NUM_LAYERS=(\d+)", block).group(1)) == layers
         assert len(counts) == int(re.search(r"RANKS=(\d+)", block).group(1)) == 4 * (layers > 20 and 3 or 1)
+
+
+def test_kv_gate_depth():
+    # synthetic: dense layers + the first MoE input gated (deeper synthetic layers decorrelate); real: every layer
+    assert kv_gate_layers(20, "synthetic") == kv_gate_layers(68, "synthetic") == 5
+    assert kv_gate_layers(3, "synthetic") == 3
+    assert kv_gate_layers(68, "real") == 68

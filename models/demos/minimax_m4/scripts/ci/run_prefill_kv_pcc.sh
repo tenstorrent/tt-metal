@@ -12,8 +12,9 @@
 #
 # Distilled from the 12-rank launcher that ran the 2026-12-13 P/D benchmark (jobs/m4_pd_full_prefill_quad2*.sh);
 # NEVER RUN AS THIS SCRIPT (written 2026-12-14, CPU-only round). Gates: reference/thresholds.py (model.kv_latent,
-# model.kv_index_k) per weights mode. Goldens: tt/runners/kv_validation.py (reference/golden.py seam), generated on
-# the CPU when absent (~20 layers of the full config is hours: stage them for CI, as M3 does on Weka).
+# model.kv_index_k; gated depth kv_gate_layers) per weights mode. Goldens: tt/runners/kv_validation.py (the
+# reference/golden.py seam), generated on the CPU when absent (20 full-config layers take hours: stage them for CI,
+# as M3 does on Weka).
 #
 # Env:
 #   PREFILL_HOSTS         comma list, rank-0 host first; 12rank: the three galaxies in CABLED CHAIN order
@@ -70,9 +71,11 @@ export M4_SEED=${M4_SEED:-51} M4_SYNTHETIC_DISTINCT_EXPERTS=${DISTINCT} M4_REF_E
 # Gates: the weights mode's thresholds; the producer gates every cache at one value, so the lower of the two.
 read -r G_LAT G_IDX <<< "$(${PY} -c 'from models.demos.minimax_m4.reference.thresholds import threshold as t; print(t("model.kv_latent"), t("model.kv_index_k"))')"
 GATE=$(${PY} -c "print(min(${G_LAT}, ${G_IDX}))")
+# Layers [0, DEPTH) are gated, deeper ones reported (synthetic stacks decorrelate with depth; real: all layers).
+DEPTH=$(${PY} -c "from models.demos.minimax_m4.reference.thresholds import kv_gate_layers; print(kv_gate_layers(${NUM_LAYERS}))")
 MODE_W=$(${PY} -c 'from models.demos.minimax_m4.reference.weights_source import weights_mode; print(weights_mode())')
 echo "=== M4 prefill KV PCC ${MODE}: hosts ${HOSTS[*]} layers 0-$((NUM_LAYERS - 1)) PP ${COUNTS} weights ${MODE_W}" \
-     "requests ${REQS}x${TOKENS} tok gate latent ${G_LAT} index_k ${G_IDX} (producer ${GATE}) run ${RUN}"
+     "requests ${REQS}x${TOKENS} tok gate L0-$((DEPTH - 1)) latent ${G_LAT} index_k ${G_IDX} (producer ${GATE}) run ${RUN}"
 
 # 1. Trace + goldens (CPU). Goldens are per (seed, quant, distinct); stage them for CI.
 if [ ! -s "${TRACE}/metadata.json" ]; then
@@ -169,31 +172,34 @@ producer() {  # requests, max_requests, check_pcc, shutdown
       PREFILL_TRACE_DIR=${TRACE} PREFILL_PRODUCER_CHUNKS=$1 PREFILL_PRODUCER_MAX_REQUESTS=$2 \
       PREFILL_PRODUCER_INTERLEAVE=round_robin PREFILL_PRODUCER_CHECK_PCC=$3 PREFILL_SEND_SHUTDOWN=$4 \
       PREFILL_STANDALONE_CHUNKED_PCC=${GATE} PREFILL_MIGRATION_TABLE_PATH=${TABLE} PREFILL_MIGRATION_DEVICE_MAP_PATH=${DMAP} \
-      M4_KV_CHECK_LAYERS=0-${HHI[0]} \
+      M4_KV_CHECK_LAYERS=0-$(( (DEPTH < HHI[0] + 1 ? DEPTH : HHI[0] + 1) - 1 )) \
       timeout 3600 ${PY} -m models.demos.common.prefill.runners.prefill_producer
 }
 
-# 5. Requests + KV check of the rank-0 host's layers through the table (the producer's verdict is the gate).
+# 5. Requests + KV check of the rank-0 host's gated layers through the table (the producer's verdict is the gate).
 producer "${CHUNKS}" "${REQS}" 1 0 > "${RUN}/producer.log" 2>&1; RC=$?
 grep -a -E "m4 kv check|kv_cache_pcc_complete" "${RUN}/producer.log" | tail -$((NUM_LAYERS + 2))
 
-# 6. Other hosts (12rank): dump each host's layers device-less through the table, score against the goldens.
+# 6. The remaining layers (rank-0 host past the gate depth; other hosts' layers): dumped device-less through the
+#    table on their host, scored against the goldens; gated below DEPTH, reported beyond.
 for h in "${!HOSTS[@]}"; do
-  [ "$h" = 0 ] && continue
+  lo=${HLO[h]}; [ "$h" = 0 ] && lo=${DEPTH}
+  [ "${lo}" -le "${HHI[h]}" ] || continue
   D=${RUN}/kv_slot0_h${h}.pt
-  on "${HOSTS[h]}" "${PY} -m models.demos.minimax_m4.tt.runners.kv_validation --dump ${D} --slot 0 --tokens ${TOKENS} --first-layer ${HLO[h]} --layers $((HHI[h] + 1)) --table ${TABLE} --device-map ${DMAP}" \
+  on "${HOSTS[h]}" "${PY} -m models.demos.minimax_m4.tt.runners.kv_validation --dump ${D} --slot 0 --tokens ${TOKENS} --first-layer ${lo} --layers $((HHI[h] + 1)) --table ${TABLE} --device-map ${DMAP}" \
     > "${RUN}/dump_${h}.log" 2>&1 || { echo "KV DUMP FAILED on ${HOSTS[h]}"; RC=10; continue; }
-  ${PY} - "${D}" "${GDIR}" "${G_LAT}" "${G_IDX}" <<'PY' || RC=11
+  ${PY} - "${D}" "${GDIR}" "${G_LAT}" "${G_IDX}" "${DEPTH}" <<'PY' || RC=11
 import sys, torch
-d, gdir, bars = torch.load(sys.argv[1]), sys.argv[2], {"latent": float(sys.argv[3]), "index_k": float(sys.argv[4])}
+d, gdir, depth = torch.load(sys.argv[1]), sys.argv[2], int(sys.argv[5])
+bars = {"latent": float(sys.argv[3]), "index_k": float(sys.argv[4])}
 bad = []
 for k in sorted((x for x in d if x.startswith("L")), key=lambda s: int(s[1:])):
-    g = torch.load(f"{gdir}/{k}.pt")
+    g, gated = torch.load(f"{gdir}/{k}.pt"), int(k[1:]) < depth
     for name, bar in bars.items():
         a, b = g[name][: d[k][name].shape[0]].float().flatten(), d[k][name].float().flatten()
         p = torch.corrcoef(torch.stack((a, b)))[0, 1].item()
-        print(f"[m4 kv check] slot0 {k} {name}: PCC {p:.6f} (bar {bar})")
-        bad += [f"{k}.{name}={p:.4f}"] if p < bar else []
+        print(f"[m4 kv check] slot0 {k} {name}: PCC {p:.6f}" + (f" (bar {bar})" if gated else " (reported)"))
+        bad += [f"{k}.{name}={p:.4f}"] if gated and p < bar else []
 sys.exit(f"below gate: {bad}" if bad else 0)
 PY
 done

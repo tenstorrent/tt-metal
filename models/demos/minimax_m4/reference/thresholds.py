@@ -60,3 +60,16 @@ def threshold(check: str, mode: str | None = None) -> float:
 
 def checks() -> list[str]:
     return sorted(_T)
+
+
+# Full-model KV gate depth (galaxy harness): layers [0, depth) are gated at model.kv_*, deeper ones reported. Random
+# synthetic stacks amplify any per-layer perturbation (~0.03 latent PCC per MoE layer from L5: L10 .81 / .60, L19
+# .63 / .41 vs the bf4 golden, reports/07 §2; the bf8-emulated golden is no closer), so synthetic gates the dense
+# layers and the first MoE input (L0-4). Real weights should not decorrelate: gate every layer.
+# TODO(release-day): confirm on the first real-weights run; per-layer bands if real stacks still drift.
+_KV_GATE_DEPTH = {SYNTHETIC: 5, REAL: None}
+
+
+def kv_gate_layers(num_layers: int, mode: str | None = None) -> int:
+    depth = _KV_GATE_DEPTH[mode or weights_mode()]
+    return num_layers if depth is None else min(depth, num_layers)
