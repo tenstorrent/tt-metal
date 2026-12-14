@@ -2190,8 +2190,8 @@ def run_eltwise_unary_sfpu_quasar(
     """Shared unary SFPU runner for the functional and perf tests.
 
     *format_variant* overrides the resolved route, for routes the resolver never picks.
-    *compute_api_kernels* runs exp and square through ``calculate_exponential`` / ``calculate_square`` instead of
-    the op types; perf ids always do.
+    *compute_api_kernels* runs the op through its named kernel (``calculate_exponential``, ``calculate_square``,
+    ``_calculate_sigmoid_``, ...) instead of the op type; perf ids always do.
     *inverse_trig_edges* swaps the stimulus for prepare_inverse_trig_edge_inputs.
     *power_iterative_exponent* sets the exponent and swaps in the power_iterative stimulus and model;
     *power_iterative_runtime* has the kernel see it as a runtime value.
@@ -2733,7 +2733,8 @@ def test_eltwise_unary_sfpu_quasar(
 
 
 # Not multiples of four: the Dest sigmoid and silu op types take four rows per group, so these run their one-, two-
-# and three-row tail groups, alone (1, 2, 3) and after a full group (5, 6, 7).
+# and three-row tail groups, alone (1, 2, 3) and after a full group (5, 6, 7). compute_api_kernels runs the same
+# counts through _calculate_sigmoid_ and _calculate_silu_, the names the op types replace.
 SFPU_TAIL_ITERATIONS = [1, 2, 3, 5, 6, 7]
 
 
@@ -2743,6 +2744,7 @@ SFPU_TAIL_ITERATIONS = [1, 2, 3, 5, 6, 7]
     formats=_float_formats_for_mathop,
     dest_acc=_dest_acc_for_mathop_formats,
     sfpu_iterations=SFPU_TAIL_ITERATIONS,
+    compute_api_kernels=[False, True],
     input_dimensions=runtime([[32, 32]]),
 )
 def test_eltwise_unary_sfpu_tail_iterations_quasar(
@@ -2750,6 +2752,7 @@ def test_eltwise_unary_sfpu_tail_iterations_quasar(
     formats,
     dest_acc,
     sfpu_iterations,
+    compute_api_kernels,
     input_dimensions,
 ):
     """Fewer SFPU iterations than a face holds: only the elements of the first *sfpu_iterations* steps change."""
@@ -2760,6 +2763,7 @@ def test_eltwise_unary_sfpu_tail_iterations_quasar(
         ApproximationMode.No,
         input_dimensions,
         sfpu_iterations=sfpu_iterations,
+        compute_api_kernels=compute_api_kernels,
     )
 
 
@@ -2767,15 +2771,25 @@ def test_eltwise_unary_sfpu_tail_iterations_quasar(
 # HW-implied Dest format. The sweeps above run the op types with an explicit layout, so this keeps those entries covered.
 # Perf ids time these kernels, so the axes are the ones the perf sweep builds (test_perf_eltwise_unary_sfpu_quasar uses
 # the same three helpers): every (format, Dest mode, approximation mode) a perf id times has a golden-checked run here.
+# Sigmoid, silu, relu_min and relu_max have tuned op types; this runs the names those replace (_calculate_sigmoid_,
+# _calculate_silu_, _relu_min_, _relu_max_) against the same goldens.
 @pytest.mark.quasar
 @parametrize(
-    mathop=[MathOperation.Exp, MathOperation.Square],
+    mathop=[
+        MathOperation.Exp,
+        MathOperation.Square,
+        MathOperation.Sigmoid,
+        MathOperation.Silu,
+        MathOperation.ReluMin,
+        MathOperation.ReluMax,
+    ],
     formats=_float_formats_for_mathop,
     dest_acc=_dest_acc_for_mathop_formats,
     approx_mode=_approx_modes_for_mathop,
 )
 def test_unary_compute_api_kernel_quasar(mathop, formats, dest_acc, approx_mode):
-    """exp and square through the kernels exp_tile and square_tile call, on every format and Dest mode the perf ids time."""
+    """The named kernels (the ones exp_tile and square_tile call, and the ones the tuned op types replace), on every
+    format and Dest mode the perf ids time."""
     run_eltwise_unary_sfpu_quasar(
         formats,
         dest_acc,

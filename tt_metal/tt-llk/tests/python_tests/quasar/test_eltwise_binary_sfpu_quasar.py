@@ -2047,9 +2047,9 @@ def _qapi_assert_lanes(
 # A lone axis goes through plain pytest.mark.parametrize: the harness @parametrize hands it over
 # as a 1-tuple.
 @pytest.mark.quasar
-@pytest.mark.parametrize("binary_op", _QAPI_BYTE_OPS)
+@pytest.mark.parametrize("binary_op", _QAPI_ALL_OPS)
 def test_eltwise_binary_sfpu_quant_api_sweep_quasar(binary_op):
-    """Sweep: eight pairs of exact, tie-free stimuli that reach the saturation sides."""
+    """Sweep against a non-zero zero-point: eight pairs of exact, tie-free stimuli that reach the saturation sides."""
     generator = np.random.default_rng(0)
     in0, sc, zp = _qapi_sweep_stimuli(
         binary_op, _QAPI_SWEEP_PAIRS * MAX_TILE_ELEMENTS, generator

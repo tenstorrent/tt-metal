@@ -435,6 +435,7 @@ struct QuantMath {
     sfpi_inline static void rne_clamp_init(const std::uint32_t zp_bits) {
         sfpi::vFloat zp = Converter::as_float(zp_bits);
         // zp_hi = fl(zp + ZP_SPLIT) - ZP_SPLIT. The ulp at ZP_SPLIT is 4, so zp_hi is a multiple of 4.
+        // The add and the subtract must each round on their own: folded into one step they return zp.
         sfpi::vFloat zp_hi = (zp + Converter::as_float(ZP_SPLIT_FP32)) - Converter::as_float(ZP_SPLIT_FP32);
         // zp_lo = zp - zp_hi, then t = RNE_MAGIC - zp_lo.
         sfpi::vFloat zp_lo = zp - zp_hi;
