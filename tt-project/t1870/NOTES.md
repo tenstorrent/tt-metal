@@ -265,3 +265,9 @@ tt-buddy's broker. This supersedes the 03:46 PST line "no further device job of 
   `rate1870.sh` (detached as rate1870b; the first start parsed the whole file and was stopped by its pid 3873181)
   writes the clean rate over blocks 8 to 12 into `/home/smarton/fasth3/data/flash-fl-voice-cpu-ref/ref-rate.txt` and
   as a note.
+- 05:20 PST: user order o932 (message 5857, the device hang of ltx-rt 33060df8d39f with LightX2V reference weights) came
+  to this run because it answers the chat. Nothing changed for it and nothing started: it is not a cell of this task.
+  Fact handed on: tree bd5ff4ccf50e contains 33060df8d39f and 54bc1bd94258, and the seven Flash jobs with a voice of this
+  task (v6, v4, p6 at seed 42; v6, v4 at seeds 43 and 44) all finished on yyz2-d30u08 through the broker.
+- State at the hand-off (05:20 PST): `waiting`, probe `bash tt-project/t1870/probe-ref.sh`. Next step on a wake: section
+  "05:12 PST" above (forward 1: pull, compare, touch F1-READ, rows by note; FORWARDS-DONE: both, packet, hand off done).
