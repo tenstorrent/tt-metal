@@ -257,3 +257,42 @@ Next steps: (1) hand yardstick of forward 1 once the fp32 run has started forwar
 against the authors' bf16 (`T-f2-dev-vs-abf16.txt`), clean one against fp32 after about 00:55 PST (`OK-f2afp32`);
 (5) copy rows to /home/smarton/fasth3/data/flash-drift/; (6) obligation progress o913; (7) result.json: `waiting` on
 `cmp/OK-f2afp32` if the fp32 forward 2 is not in by about 00:40 PST.
+
+## State at 23:58 PST 12-13 (run 7238, after the 7th compaction)
+
+Posted: `ROWS flash drift per block, forward 1` (23:50), `FIRST flash drift` (23:56), `DUE` (bf16 first signal 00:05,
+forward-2 table against fp32 01:15 PST). Note to ltx-rt-mac (order 5689) filed as 51d88296e96a32b8 through
+`ttp note --reply 77400dbb2bbde6a2` (the project is on another machine); its text: `tmp/note-ltx-rt-mac.txt`.
+
+Yardstick (the authors' bf16 against their fp32), forward 1, video rel: block 14 0.75, 18 1.08, 26 1.37, 30 2.97,
+35 8.02, 40 11.56, 43 13.80 (peak), 44 12.22, 45 11.20, 46 9.93, 47 9.23, 48 7.49, 49 4.23, norm_out 4.78,
+proj_out 1.98 % (PCC 0.99981), audio_proj_out audio 1.02 %. Ours against the authors' bf16 is 2.3-3.7 times that at
+every point (44-49: 2.25-2.43 times; norm_out 2.65; proj_out 3.7: our last two points keep more of the error than
+the control, 12.69 -> 7.28 % against 4.78 -> 1.98 %; HiFi4 arm 10.97 -> 5.32 %).
+
+Halves (`halves1843.py`; `cmp/halves-f1-dev-vs-abf16.txt` beside `cmp/halves-f1-abf16-vs-afp32.txt`), video, each
+half's own contribution, ours against the authors' bf16 / the control, rel %:
+block: attention half | feed-forward half
+00: 2.07 / 0.42 | 1.85 / 0.83      01: 4.37 / 0.96 | 1.06 / 0.50     02: 4.62 / 0.63 | 5.07 / 1.55
+10: 5.43 / 0.99 | 5.78 / 5.31      17: 4.26 / 0.94 | 4.31 / 1.96     18: 5.01 / 1.20 | 6.62 / 2.11
+19: 4.32 / 1.07 | 6.63 / 2.32      26: 5.82 / 1.28 | 5.37 / 1.58     30: 10.87 / 2.84 | 14.96 / 4.22
+35: 20.04 / 7.18 | 24.34 / 8.66    40: 37.00 / 16.26 | 46.79 / 20.18  43: 31.25 / 14.05 | 36.84 / 16.37
+Reading: in blocks 1-19 the attention half is 4-7 times the control, the feed-forward half 1.1-3 times.
+
+Device job 067 (sent 23:55 PST, `send1843.sh f1 dev-hifi4mid T1843_HIFI4=1 T1843_MID=all`): HiFi4 with half-block
+points; picker said yyz2-c21u08, sent to yyz2-d30u08 by the reason line above (tree, weights, reference states and
+venv of this compare sit only there). When `dev-hifi4mid/job.rc` is 0: box hours, then
+`halves1843.py ref-text-s42-bf16/blocks-f1 dev-hifi4mid/blocks-f1 0,1,2,10,17,18,19,26,30,35,40,43 --points dev-hifi4mid/points.json`
+to `cmp/halves-f1-hifi4mid-vs-abf16.txt` and read the attention column against the table above.
+
+Running on the box (mine, never stopped): bf16 control pid 2113660 (forward 2 ends about 00:02, six forwards about
+02:15 PST), fp32 per-block run pid 2113661 (forward 2 ends about 01:00 PST), watcher a 2354453 (stage f1afp32,
+unfiltered), watcher b 2457196, hand compare `cmp/hand-f1-dev-vs-afp32.txt` (+ `T-`).
+
+Next: (1) when `ref-text-s42-bf16/forward01.pt` exists: `cmpref1843.py ref-text-s42-fp32 ref-text-s42-bf16` to
+`cmp/hand-ref-bf16-vs-fp32-f2.txt` and the note `ROWS flash authors bf16 vs fp32: f1..f2 ...`; (2) read
+`T-hand-f1-dev-vs-afp32.txt`; (3) job 067 halves; (4) at `cmp/OK-f2afp32`: `T-f2-dev-vs-afp32.txt` and the note
+`ROWS flash drift per block, forward 2`; (5) at the end of the bf16 run the six-forward ROWS note, obligation o913
+receipt, final hand-off. Open ideas: one-key arms (SDPA, QKV, FF-up alone at HiFi4: needs a key in drive1843.py),
+the authors' fp32 proj_out applied to our norm_out dump.
+Orders 5688 and 5689 reached this run cut at 500 characters (context gap).
