@@ -181,3 +181,16 @@ Open, in order:
 3. No cohort device job on yyz2-d30u08 until task 1908's first answers are out (order 6005); none is owed: the six
    pairs are rendered and read.
 4. `ttp obligation progress o937` at least every 2 h (last 11:08 PST and after the TIME note).
+
+### Hand-off of run 7467 (11:22 PST)
+
+- `TIME a-fl author refs:` note with the corrected dates sent 11:17:21 PST; o937 progress recorded 11:17 PST.
+  ex4 s45: forward 1 saved 11:16:58 PST, 149.18 min (set-up before forward 1 only 47 s).
+- Order 6021 (o940, Flash's factored linear layers) acknowledged 11:19 PST: not this task's work, text cut at 500
+  characters in this task's copy, no owner task yet.
+- Wait probe: `bash tt-project/t1895/probe1895.sh <epoch>` (read only, 5 s): exit 0 once one of the five running
+  renders has ended (done or dead) or the clock reaches the epoch; the hand-off uses 1797282600 (13:10 PST 12-14).
+- At the next wake: `bash tt-project/t1895/author/stage1895a.sh status <box> | grep alive` for yyz2-c21u08,
+  yyz2-d30u08, yyz2-c31u02; `ttp obligation progress o937 "<reads>"` (every 2 h); open step 1 above for ex4 s46;
+  a render that died is restarted under a new detach name on its box (chain1895a.sh resumes from the last saved
+  forward); a render with DONE starts open step 2.

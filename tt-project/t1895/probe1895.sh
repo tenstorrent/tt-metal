@@ -1,0 +1,21 @@
+#!/bin/bash
+# Task 1895 wait probe (read only, model-free): exit 0 once an author render has ended (done or dead)
+# or the clock reaches the epoch given as $1; exit 1 while neither. An ssh that fails counts as not ended.
+ROOT=/home/smarton/fasth3/tt-metal
+R=$ROOT/tt-project/state/runs
+D=/mnt/raid/smarton/fasth3-t1895/detach
+ended=""
+while read -r box run name; do
+  timeout 40 "$ROOT/tt-project/harness/bin/ttp" detach --check --host "$box" --mirror "$R/$run" "$D/$name" >/dev/null 2>&1
+  [ $? -eq 0 ] && ended="$ended $name@$box"
+done <<'LIST'
+yyz2-c21u08 7405 ref-ex4-s45
+yyz2-d30u08 7447 ref-ex2-s45
+yyz2-d30u08 7447 ref-ex2-s46
+yyz2-c31u02 7447 ref-ex5-s45b
+yyz2-c31u02 7447 ref-ex5-s46b
+LIST
+if [ -n "$ended" ]; then echo "task 1895: author render ended:$ended"; exit 0; fi
+if [ -n "$1" ] && [ "$(date +%s)" -ge "$1" ]; then echo "task 1895: time reached, read the renders and place ex4 s46"; exit 0; fi
+echo "task 1895: waits on the author fp32 renders (five running) and on the serving project's word for ex4 s46"
+exit 1
