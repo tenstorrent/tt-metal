@@ -50,3 +50,27 @@
   below 1.0 or the reference transformer with no 4-step adapter; the ref2v 8-step v1.0 file.
 - Next: check those lines, write the CELLS-base.md section + fix line, copy rule and grid to the private folder,
   PATHS note, tp-commit, result.json (done, no_push, six cells, the one test job as a follow-up).
+
+## 18:24 PST authors' pages read, candidates for step 4, the test job (state before the write-up)
+- Authors' pages (public, read by a fetch subagent): HF card https://huggingface.co/lightx2v/Minimax-h3-Turbo lists no
+  ref2v adapter; GitHub README https://github.com/ModelTC/Minimax-H3-Turbo lists "Ref2VA Turbo 4-step v0.1" (544p,
+  4 steps, shift 12 / 3, euler; CFG and strength not stated); HF file tree holds ref2v 4-step v0.1, 4-step v1.0 768p,
+  8-step v1.0 768p and 8-step v1.1 768p (newer than ours); references together with a first/last frame: not stated;
+  nothing on brightness or darkening; roadmap "Improve the visual quality and consistency of Ref2VA and FL2VA Turbo".
+- Verified by me: t1542/NOTES.md:12-17 (no references + first-frame mode in the authors' code), :27-29 (task 1296,
+  authors' code, both pictures as plain references: 117.9 at frame 0, 77.2 at frame 24, flat about 75 after);
+  t1802/RULE-forwards.txt:8 (task 1802's 8 forwards used the 4-step file); research/survey.md:72-87.
+- The ref2v 8-step v1.0 file is on blx04 (/home/smarton/models/lightx2v-h3-turbo, sha256 9bac880b1a5d...), not on
+  yyz2-d30u08 (nothing new may be brought there).
+- Candidates (none run; no fix known): 1 HyperFlow 8 forwards (on record, holds: task 1789); 2 ref2v 8-step adapter
+  at 8 forwards (never run with an anchor); 3 the 4-step adapter at strength under 1.0 (never run); 4 a stronger
+  anchor (latent-1 hold or less anchor noise; needs code; this job speaks against it: frame 0 is carried, then the
+  clip leaves); 5 the picture also as a plain reference (record speaks against: task 1296); 6 no step adapter at
+  full steps (diagnosis only); 7 host-side level match (the serving host's own step).
+- The one test job (follow-up): arms (e) ref2v 8-step v1.0 at 8 forwards and (w) the 4-step file at strength 0.7,
+  4 forwards; sheet + start picture as it is, seeds 42-44, task 1789's noise, beside arm (a) of this task; rule
+  before clips (carried = middle within 20 levels of the picture and the cat held; a sharpness read so a soft clip
+  is not called a fix); blx04 or a lane that has the file; about 4-5 box-minutes, timeout at most 600 s.
+- pair1810.py / pair1810.sh: side-by-side clips on the box's CPUs under the shared lock (only until 19:00 PST).
+- Left: pair clips (optional), the CELLS-base.md section + fix line (line 14), copy rule + grid (+ clips) to
+  /home/smarton/fasth3/private/fl2v-ref/, PATHS note, tp-commit, result.json (done, no_push, six cells).
