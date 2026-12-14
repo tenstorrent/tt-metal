@@ -15,10 +15,10 @@
   staged with link-dest $T/t1757/tree-3dba04a274bc, build a29b7b89691c (on the box).
 - Results: /home/smarton/fasth3/data/flash-4step/{chain,joblogs,out,stage}; pairs in /home/smarton/fasth3/private/flash-4step/.
 
-## State at 16:25 PST 12-13
+## State at 16:17 PST 12-13
 - Kit committed (9c3ad42cc034): chain1801.sh, job1801.sh, drive1801.py, cases1801.json, env file. Machine change #10084
   (my box folder; undo = rm -rf of /mnt/raid/smarton/fasth3-c21u08/t1801; close it after the clips are fetched).
-- Chain launched 16:24 PST: `ttp detach chain1801` in run 7097 (log state/runs/7097/chain1801.log, rc file chain1801.rc);
+- Chain launched 16:14 PST: `ttp detach chain1801` in run 7097 (log state/runs/7097/chain1801.log, rc file chain1801.rc);
   chain log /home/smarton/fasth3/data/flash-4step/chain/chain.log; job logs .../joblogs/; clips .../out/t1801t-served
   (text) and .../out/t1801e-served (first + last). Exit 0 done, 5 = jobs done but a clip not fetched (start the chain
   again), 1 stopped (chain/STOPPED says why). A stopped chain is started again with the same command (it adopts).
@@ -29,3 +29,15 @@
 2. Post kit from task 1781's scripts (worktree t1781/tt-project/t1781/): crf 23, flicker, background, luma, VBench
    (fasth3-score --device --list), audio, pairs, sheets; rows table; notes ROWS/FASTEST/PATHS; note to sulphur; SENT.
 3. Remove the box folder, close machine change #10084; obligation o885 receipt; result.json with `message`.
+
+## Post kit (state 16:17 PST)
+- Not written yet. Model: task 1781's post1781b.sh + rows1781b.py and helpers in
+  tt-project/worktrees/t1781/tt-project/t1781/ (copies of two in /tmp/t1801-post1781b.sh, /tmp/t1801-rows1781b.py).
+- To write in tt-project/t1801/: post1801.sh (crf 23 encode and pairs on the box, host reads through fasth3-cpu,
+  rows), rows1801.py, vb1801.sh (lists for fasth3-score --device --list). Labels t1801t-served / t1801e-served,
+  arms by token suffix: f6-dense `-f6-…-d5`, f6-t2 `-f6-…-d2`, f4-dense `-f4-…-d3`, f4-s23 `-f4-…-d1`, f4-s24 `-f4-…-d0`;
+  the twin of `…-f4-<m>-s<seed>-dN` is `…-f6-<m>-s<seed>-d5`.
+- Paths: D=/home/smarton/fasth3/data/flash-4step, PRV=/home/smarton/fasth3/private/flash-4step, box X=$T/t1801.
+- Next: when chain DONE-LINE says rc=0, run the post kit detached, look at the sheets (LOOK.txt), post ROWS / FASTEST /
+  PATHS notes, the `FLASH4 tree:` note for task 1792, one note to sulphur, close machine change 10084 after removing
+  the box folder, obligation receipt o885, result.json (no_push).
