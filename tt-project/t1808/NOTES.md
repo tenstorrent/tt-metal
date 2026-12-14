@@ -2,20 +2,24 @@
 
 Measure and read only; no code for ltx-rt (`no_push`). Times are PST of 12-13. Run 7125.
 
-## State at 18:45 PST
+## State at 18:50 PST (final of run 7125)
 
 - Rules, each committed before its clips: `RULE.txt` (commit c4597c438c59, 18:02 PST; its head line says 18:06, the
   commit time is the true one) and `RULE-a2.txt` (commit 29766ab0c201, 18:20 PST; head line says 18:26).
 - All four device jobs ran on yyz2-d30u08 under the box lock, rc 0: t1808-vref-1 (18:09-18:11), t1808-vfl-1
-  (18:11:33-18:14:38), t1808-vpic-1 (18:20:49-18:23), t1808-sheet-1 (18:25:05-18:27:36). No device job is left.
+  (18:11:33-18:14:38), t1808-vpic-1 (18:20:49-18:23), t1808-sheet-1 (18:25:05-18:27:36). 511 s of device time, recorded
+  with `bin/fasth3-box-hours`. No device job is left.
 - Sound reads (likeness, words, LUFS) ran on yyz2-c31u02: labels t1808-v1 (b, at, bt) and t1808-v2 (a2), rc 0.
-- Picture reads (flicker, luma, sheet marks, crops): `read1808v` then `read1808s`, detached, wait for the box lock
-  behind other FastH3 tasks' jobs (`tt-project/state/runs/7125/read1808{v,s}.{log,rc}`). Coordinator update 18:25 PST:
-  the box is ours until 20:40 PST (spec said 19:10); `read1808.sh` limit moved to 20:38 PST.
+- Picture reads `read1808v` and `read1808s` ended rc 0 (18:35 PST), pulled to `read/{voice,sheet}/`.
+- Coordinator update 18:25 PST: the box is ours until 20:40 PST (spec said 19:10); `read1808.sh` stops itself at 20:38.
 - Ledger: 10125 (yyz2-d30u08: out/t1808, in/t1808, bin/*1808*, jobs/job-t1808-* under /mnt/raid/smarton/fasth3-t1793),
   10136 (yyz2-c31u02: clips/t1808-*, work/measure-t1808-*, work/measures-t1808-* under the same folder name).
-- Notes posted: FIRST (18:09), WHY (18:34). Open: ROWS voice, ROWS sheet, PATHS.
-- Both picture reads are over, rc 0 (voice 18:35:27, sheet 18:35:34 PST); pulled to `read/{voice,sheet}/`.
+- Notes posted: FIRST (18:09), WHY (18:34), ROWS flash + voice alone, ROWS flash sheet marked, PATHS (18:39-18:40).
+- Page: dated section "task 1808" appended to `/home/smarton/fasth3/private/flash-ref-weights/ROWS.md`.
+- Hand-off: `mkresult1808.py <result.json>` writes it from the rows on record.
+- Sheet cell's flicker against its twin (RULE.txt:57): reader set `sheetf` (commit 07852f4f3204), detached as
+  `read1808f` (`tt-project/state/runs/7125/read1808f.{log,rc}`), ran 18:44 PST after task #1809's device job, rc 0; pulled to
+  `read/sheetf/`. Its line went out as a note (18:47 PST) and into ROWS.md.
 
 ## Results
 
@@ -31,7 +35,7 @@ a3d9e75b, s44 66c38c4a / 71125d39). Line for the voice: likeness >= 0.68.
 | at | prompt only (twin of a, a2) | -0.129 / 0.026 / -0.027 | - | 0.0 / 1.18 / 1.55 | -16.56 / -15.85 / -16.43 | 0.82 / 1.0 / 0.82 | 14.13 / 14.05 / 14.03 | 73462 -> 73728 |
 | bt | prompt + start picture (twin of b) | 0.028 / -0.042 / 0.032 | - | 0.0 / 0.18 / 0.09 | -18.16 / -17.95 / -14.0 | 0.71 / 1.0 / 0.96 | 14.94 / 14.59 / 14.57 | 75486 -> 75776 |
 | ct (1793) | prompt + start + last | 0.130 / -0.081 / 0.042 | - | | | | 14.91 | 77510 -> 77824 |
-| sm | marked sheet + start + last | - | open | - | - | - | 17.69 / 17.26 / 17.33 | 79700 -> 79872 |
+| sm | marked sheet + start + last | - | sheet held 3 of 3 | - | - | 0.27 / 0.81 / 0.83 | 17.69 / 17.26 / 17.33 | 79700 -> 79872 |
 
 - Arm a: the tree refuses a voice with no picture or video reference (`check_reference_kinds`,
   `models/tt_dit/pipelines/minimax_h3/packing_ref2va.py:206`), and so does the authors' code
@@ -47,7 +51,7 @@ a3d9e75b, s44 66c38c4a / 71125d39). Line for the voice: likeness >= 0.68.
   once, on the warm clip (3.95 s b, 4.16 s a2, 1.54 s sm, first use in a new process), then came from the cache
   (0.00-0.01 s): a new voice or sheet in serving pays it once.
 - Sheet arm sm: video / audio / cond_anchor hashes equal 1793's twin on all three seeds, so 1793's `out/pics/fl`
-  is the twin (77676 -> 77824). Held verdict needs the picture read.
+  is the twin (77676 -> 77824).
 - Why loud: there is no loudness step in the tree. -18.0 LUFS / -6 dBFS is the level of the reference voice file
   (`voiceA-ref-l18.wav`, t1756), not a setting. The level is the model's: twins sit at -14 to -18 LUFS, a voice
   reference adds 4-5 dB. Peaks at 1.0 come from the vocoder's clamp (`models/tt_dit/models/audio_vae/vocoder_ltx.py:657`).
@@ -73,6 +77,25 @@ a3d9e75b, s44 66c38c4a / 71125d39). Line for the voice: likeness >= 0.68.
 - Look grids: `read/voice/look-s4{2,3,4}.jpg`. s43: b and bt keep the start picture's man; a2 draws the reference
   picture's man in the same room; at draws another man and room (prompt only).
 
+## Marked sheet (job t1808-sheet-1): held 3 of 3
+
+- Rule (RULE.txt:51-52): held when the cell shows a cat with M1 (the blue coat) and the twin shows no blue-coated cat;
+  M2 (white paws) is reported beside it and does not decide alone.
+- Blue-fur share of the frame at frames 8 / 24 / 60 / 120 / 180 / 235 (`read/sheet/rows.jsonl`):
+  s42 0.012 / 0.045 / 0.073 / 0.073 / 0.065 / 0.012 (best 240x180 window up to 0.88);
+  s43 0.012 / 0.056 / 0.086 / 0.091 / 0.012 / 0.012 (window up to 0.96);
+  s44 0.011 / 0.017 / 0.041 / 0.043 / 0.046 / 0.011 (window up to 0.65).
+  Twin (smt, 1793's `out/pics/fl`) 0.012-0.013 at every frame (window 0.28-0.29); 1793's ginger-sheet cell 0.011-0.013.
+- By the look (`read/sheet/crops.jpg`, `look-sm-s4x.jpg`): a blue cat walks through the cell on every seed; the twin
+  draws a grey tabby (42) or a ginger cat (43, 44), never a blue one. Paws light, white to cream, on all three. Frames 8
+  and 235 keep the start and last pictures; on s43 the cat has left by frame 180.
+- Seconds 17.69 / 17.26 / 17.33 (mean 17.43; twin 14.91, +2.52 s). Sound peak 0.27 / 0.81 / 0.83, not clipped.
+- 1793's ginger cell against its twin, flicker: 1.66 vs 1.75; 1.86 vs 1.86; 1.29 vs 1.45.
+- Flicker of the cell against its twin (line: the arm against its twin of the same seed at equal encode, raw frames, pixels still in both; shared of union 0.88 / 0.80 / 0.72): sm 1.57 / 1.49 / 1.14, twin 1.64 / 1.46 / 1.36, above the twin on 1 of 3 (seed 43, by 3 %).
+  Own still area: sm 1.67 / 1.54 / 1.18, twin 1.75 / 1.86 / 1.45.
+  The marked sheet adds no flicker of its own.
+  Read `read1808f`, 18:44 PST, rc 0; rows `read/sheetf/rows.jsonl`.
+
 ## Where results are
 
 - `/home/smarton/fasth3/data/flash-voice-arms/`: `jobs/`, `out/<set>/<arm>/results.jsonl`, `out/<set>/run-*.log`,
@@ -81,9 +104,8 @@ a3d9e75b, s44 66c38c4a / 71125d39). Line for the voice: likeness >= 0.68.
 - On the box: `/mnt/raid/smarton/fasth3-t1793/out/t1808/{vref/b,vfl/at,vfl/bt,vpic/a2,sheet/sm}/s<seed>/frames.yuv`.
 - 1793's rows: `/home/smarton/fasth3/data/flash-ref-weights/out/{voice,pics}/read/`.
 
-## Next steps, in order
+## Left open
 
-1. Read `read/sheet/rows.jsonl`, look at `read/sheet/crops.jpg` and `look-sm-s*.jpg`: held k of 3 by marks M1, M2.
-2. (done) clipped share.
-3. Notes ROWS voice, WHY, ROWS sheet, PATHS; dated section in `/home/smarton/fasth3/private/flash-ref-weights/ROWS.md`.
-4. `tp-commit --check`, result.json (`no_push`, cells, cells_unrunnable: voice-alone).
+- Nothing of the spec is left open.
+- Follow-ups named in result.json: loudness step behind a switch (code, needs a yes), the voice against the authors'
+  code on CPU, the table line for the sheet cell.
