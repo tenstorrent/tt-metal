@@ -45,7 +45,7 @@ inline void _llk_math_hw_cleanup_init_dest_sync_()
 {
     TTI_SEMINIT(Dst == DstSync::SyncFull ? 1 : 2, 0, p_stall::SEMAPHORE_1);
     reset_dest_offset_id();
-    set_dest_section_base<StartZero>();
+    set_dest_section_base<DstStart::StartZero>();
 }
 
 /**
