@@ -86,10 +86,10 @@ RING_INDEXER_PERF_MARGIN = 0.02
 RING_INDEXER_PERF_REPLAYS = 3
 RING_INDEXER_EXPECTED_FPU_UTIL = {
     # (SP ranks, KV prefix): expected fused-program FPU utilization, percent.
-    (4, GLM53_KV_55K): 55.3,
-    (4, GLM53_KV_512K): 64.9,
-    (8, GLM53_KV_55K): 59.8,
-    (8, GLM53_KV_512K): 62.2,
+    (4, GLM53_KV_55K): 58.2,
+    (4, GLM53_KV_512K): 70.6,
+    (8, GLM53_KV_55K): 60.7,
+    (8, GLM53_KV_512K): 59.1,
 }
 
 _FABRIC_2D_TORUS_DEVICE_PARAMS = {

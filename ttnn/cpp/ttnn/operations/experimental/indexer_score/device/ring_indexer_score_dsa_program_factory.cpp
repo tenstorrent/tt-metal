@@ -266,18 +266,36 @@ ProgramDescriptor build_ring_program_descriptor(
     // cb_qk buffers a batch of relu(q.kT) tiles so compute runs the batch's matmuls then mul+accumulates,
     // hoisting the matmul<->eltwise reinit out of the per-head loop (shared with the classic factory).
     const auto [qk_batch_heads, qk_col_batch] = dsa_qk_batching(subblock_basis, QC, KC, stream_heads);
+    const PackerGate packer_gate = packer_gate_for(
+        {true /*apply_relu*/,
+         false /*synthesize_gate*/,
+         stream_heads,
+         qk_col_batch,
+         qk_batch_heads,
+         QC,
+         KC,
+         HB,
+         Dt,
+         dst_size,
+         acc_tile,
+         bf16_tile});
 
     make_cb(cb_q_arg, (stream_heads ? 2 : 1) * HB * QC * Dt, q_fmt, q_tile);
     make_cb(cb_k_arg, 2 * KC * Dt, k_fmt, k_tile);
-    make_cb(cb_w_arg, Hi * QC, tt::DataFormat::Float16_b, bf16_tile);
+    // Packer gate: one extra tile carries the reader's per-(q row, head) gate sign masks.
+    make_cb(cb_w_arg, Hi * QC + (packer_gate.enabled ? 1 : 0), tt::DataFormat::Float16_b, bf16_tile);
     make_cb(cb_mask_arg, args.key_compression_ratio + 1, tt::DataFormat::Float16_b, bf16_tile);
-    // cb_qk stages the batched relu(q.kT) strip for the gate-mul phase.
-    make_cb(cb_qk_arg, qk_col_batch * qk_batch_heads, acc_fmt, acc_tile);
+    // cb_qk: the packer gate's positive/negative-row sums (2 * KC), else the batched relu(q.kT) strip for
+    // the gate-mul phase.
+    make_cb(cb_qk_arg, packer_gate.enabled ? 2 * KC : qk_col_batch * qk_batch_heads, acc_fmt, acc_tile);
     // cb_out_strip holds the untilized output, double-buffered (2*KC; no block-pool on the DSA path).
     make_cb(cb_out_strip_arg, 2 * KC, tt::DataFormat::Float16_b, bf16_tile);
     // cb_acc_strip accumulates a whole unit's QC*KC strip, then untilizes under ONE pack_untilize bracket.
     // max(2*KC, .) keeps the QC<=2 double buffer and a whole multiple of QC*KC so a push never wraps mid-unit.
     make_cb(cb_acc_strip_arg, std::max(2u * KC, QC * KC), acc_fmt, acc_tile);
+    if (packer_gate.enabled) {
+        make_cb(cb_q_gated_arg, HB * QC * Dt, tt::DataFormat::Float16_b, bf16_tile);
+    }
 
     // The reader publishes one copy of the derived geometry to each single-consumer mailbox. Allocate these
     // after the shared CB slots so the classic factory's indices remain unchanged.
@@ -544,7 +562,9 @@ ProgramDescriptor build_ring_program_descriptor(
         {"schedule_max_bands", max_bands},
         {"schedule_ring_size", ring_size},
         {"schedule_units", units_per_shard},
-        {"schedule_cols", cols_used}};
+        {"schedule_cols", cols_used},
+        {"packer_gate", packer_gate.enabled ? 1u : 0u},
+        {"packer_gate_cols", packer_gate.cols}};
     reader_kernel.named_compile_time_args = schedule_args;
     writer_kernel.named_compile_time_args = schedule_args;
     compute_kernel.named_compile_time_args = schedule_args;
