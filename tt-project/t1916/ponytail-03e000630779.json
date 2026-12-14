@@ -1,0 +1,24 @@
+{
+ "verdict": "pass",
+ "head": "03e0006307791770c9ed5fbb8840a6245a6f4fcd",
+ "base": "866e64f2e43c12883bf2a009c649199ad32d643f",
+ "thread": true,
+ "findings": [
+  {
+   "severity": "note",
+   "text": "Base commit 866e64f2e43c does not interact with this change: it edits only encoder_minimax_h3_audio.py and test_policy_minimax_h3.py and leaves layers/linear.py and every AdaLN file alone. Patch-id 9e858d5e matches the patch reviewed on 6529b06a6551."
+  },
+  {
+   "severity": "note",
+   "text": "transformer_block_minimax_h3.py:319-329: 8 full 32-row slices for 256 rows, min() handles a partial last slice, concat on dim 2 keeps the row order, reshape as before; each 32-row call takes ttnn.linear with the same config as a WRITE_SLOTS write; slices and parts are freed by refcount, a failed call leaves the table None and the one caller releases on error."
+  },
+  {
+   "severity": "note",
+   "text": "test_minimax_h3_adaln_precompute.py:385-403 fails without the change (one 256-row call > WRITE_SLOTS); torch.equal also catches a wrong concat order or dim."
+  },
+  {
+   "severity": "note",
+   "text": "transformer_block_minimax_h3.py:324-328 costs more per job: 8 projection calls a block, each reading the adaln_proj weight; for a 4-step job 7 of the 8 slices are zero padding. The non-FSDP side of the FSDP-gather follow-up already on record; not a block."
+  }
+ ]
+}

@@ -1,4 +1,1 @@
-kex_exchange_identification: Connection closed by remote host
-Connection closed by 127.0.0.1 port 2251
-ssh yyz2-d30u08: route (bridge or tunnel) down: the loopback forward refused the connection; no host-limit backoff
-yyz2-d30u08 lxvs: no route to the box
+yyz2-d30u08 lxvs: broker job 355 has ended

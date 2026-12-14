@@ -65,7 +65,7 @@ for ARM in $(echo $ARMS | tr , " "); do
     TT_METAL_OPERATION_TIMEOUT_SECONDS=60 MINIMAX_H3_AUDIO_T_SHARD=0 $KEY \
     T1908_ROOT=$O T1908_IN=$IN T1908_LORA=$LORA T1908_ARM=$ARM T1908_SETUP=$SETUP T1908_REQ=$REQ T1908_MESH=$MESH \
     T1908_MODEL=$MODEL T1908_FLASH=$T/models/flash T1908_BIG=$B1 T1908_TRACE=$TRACE \
-    nice -n 5 timeout --foreground -k 10 $((share + 10)) $PYT --timeout=$((share + 5)) > $RUNLOG 2>&1) &
+    nice -n 5 $PYT --timeout=0 > $RUNLOG 2>&1) &
   PID=$!; wait $PID; rc=$?; if [ $STOP = 1 ]; then wait $PID; rc=$?; fi; PID=
   echo "=== arm $ARM rc $rc after $(($(date +%s) - now)) s (share $share s) log $RUNLOG"
   echo "--- first error lines"; grep -n -m 3 -E "Error|FAILED|Traceback|refus|TIMEOUT" $RUNLOG | cut -c1-300

@@ -10,7 +10,7 @@ mkdir -p $D/broker $D/rows
 order() { # box order: while a task 1908 job runs or waits, send only after two reads 40 s apart show none
   local s seen=0 clear=0
   while :; do
-    s=$(timeout 40 ssh -o BatchMode=yes -o ConnectTimeout=15 $BOX "tt-device-mcp status" 2> /dev/null | sed -n '/^RUNNING/,/^RECENT/p')
+    s=$(timeout 40 ssh -n -o BatchMode=yes -o ConnectTimeout=15 $BOX "tt-device-mcp status" 2> /dev/null | sed -n '/^RUNNING/,/^RECENT/p')
     if echo "$s" | grep -q '/t1908/'; then seen=1; clear=0; else clear=$((clear + 1)); fi
     [ $seen = 0 ] && return 0
     [ $clear -ge 2 ] && return 0
@@ -22,14 +22,14 @@ while read -r tag want wantsound args; do
   [ -e $D/rows/$tag.ok ] && continue
   for try in 1 2 3; do
     order
-    $K/send.sh run $BOX 1916 $tag 570 "t1916 set-up fix proof $tag" -- bash $Q/bin/job1916.sh $TREE $SHA $B $args
+    $K/send.sh run $BOX 1916 $tag 570 "t1916 set-up fix proof $tag" -- bash $Q/bin/job1916.sh $TREE $SHA $B $args < /dev/null
     rc=$?; echo "chain: $tag try $try rc $rc at $(TZ=America/Los_Angeles date +%H:%M:%S) PST"
     [ $rc = 7 ] && continue
     # an arm that ran into its time limit is never sent again by itself: job 334 ended that way on a cold kernel
     # cache and the broker's post-job reset did not bring the mesh back (12-14); the chain stops and a person looks
     break
   done
-  timeout 60 ssh -o BatchMode=yes -o ConnectTimeout=15 $BOX "cat $Q/out/$tag/rows.jsonl; grep -E \"^job1916|=== arm\" $Q/out/$tag/job.log" > $D/rows/$tag.jsonl 2> /dev/null
+  timeout 60 ssh -n -o BatchMode=yes -o ConnectTimeout=15 $BOX "cat $Q/out/$tag/rows.jsonl; grep -E \"^job1916|=== arm\" $Q/out/$tag/job.log" > $D/rows/$tag.jsonl 2> /dev/null
   python3 - $D/rows/$tag.jsonl $tag $want $wantsound <<'PY' | tee -a $D/proof.log
 import json, sys
 path, tag, want, wantsound = sys.argv[1:5]

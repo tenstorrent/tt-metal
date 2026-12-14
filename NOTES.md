@@ -116,3 +116,19 @@ See the bottom section "State" (updated as jobs go).
   otherwise stay on build-a29b7b89691c. Either way name the build beside the rows.
 - Chat has: on ltx-rt about 17:15 PST, latest 18:00 PST. My note: 18:00 PST holds only if the box is back by
   15:45 PST. A moved time: at once a note starting `ROWS set-up fix, times:` (under 900 characters).
+
+## Run 7522, state at 14:46 PST 12-14 (3rd compaction)
+
+Done:
+- Landing head X = 03e0006307791770c9ed5fbb8840a6245a6f4fcd on the land branch (ltx-rt tip 866e64f2e43c + the fix). Host tests 11 passed. Review lane pass (`tt-project/t1916/ponytail-03e000630779.json`; copy to `$TTP_RUN_DIR/ponytail.json` in the pushing run).
+- Cell lxvs (LightX2V voice + first + last, serving's set) PASS on X, build-a29b7b89691c, broker job 355 (started 14:24:58 PST, 242 s, ended by itself): both arms cb3e5994dbb07653 / 6de36759eb4e705f. Quad's word (14:38 update): rows of jobs after 14:14:24 PST are fine, no mark.
+- chain.sh stdin bug fixed (`ssh -n`, `< /dev/null`), inner arm limits removed from job1916.sh and jobt1916.sh (`--timeout=0`), restaged at `$Q/bin`.
+- Chain `t1916-chain5` (detached, run 7522 folder: `t1916-chain5.{log,rc}`) runs cells lxvt, lxfl, lxtext, flfl, fltext, eros on build-a29b7b89691c with the shared kernel cache. First job: broker job 360 (lxvt).
+
+Open:
+- Cell (a) on the head's own build (build-91b739f8f40b) after a compile-only warm pass that ends by itself (coordinator 14:28 PST). Plan: private kernel cache `$Q/jit91` (copy of `$T/cache/jit/kernel_prewarm.manifest`), warm it with `$B91/build_Release/tools/kernel_prewarm $Q/jit91` (host only), then cell lxvs on build-91b with `TT_METAL_CACHE=$Q/jit91` (job1916.sh needs a cache option), tag `lxvs91`.
+- Finding (by code + observation, not proven): two builds at different paths share the kernel cache dirs under `$T/cache/jit` and overwrite each other's binaries, so a job after a job on the other build runs cold (job 334 on 91b cold; job 355 on a29b warm).
+- Seconds job: `bash tt-project/t1916/time.sh sec first 4` (quiet option), after the proof cells.
+- Box hours: job 355 (242 s) and later jobs to record with `fasth3-box-hours add yyz2-d30u08 1916 <s> "<what>"`.
+- Landing steps: note to ltx-rt-mac (`--reply e507442db34a726d`), `ttp push --detach` from the land branch, `landed:` note, serving note (`--reply 2b6c5549fcdfea25`, per kind, no load key), `ROWS set-up fix: ...` note, obligation receipts o939 and o942.
+- Times told: on ltx-rt about 17:15 PST, latest 18:00 PST. A change is a note starting `ROWS set-up fix, times:` under 900 characters.
