@@ -24,7 +24,8 @@ struct PerCoreRoutedExpertFfnProgramFactory {
     static uint32_t l1_free_bytes(const PerCoreRoutedExpertFfnInputs& tensor_args);
 
     // Experimental kernel options, env MOE_EXPERT_OPTS (a bit mask, 0 when unset), read at program creation and part of
-    // the program hash. Bit 0: per-core cycle counters (device profiler data, timing study only).
+    // the program hash. Bit 0: per-core cycle counters (device profiler data, timing study only); the other bits are listed in
+    // the program factory.
     static uint32_t experimental_options();
 };
 

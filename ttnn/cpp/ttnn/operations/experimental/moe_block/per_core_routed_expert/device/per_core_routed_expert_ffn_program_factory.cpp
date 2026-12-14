@@ -62,6 +62,7 @@ uint32_t row_ids_bytes(uint32_t unit_tiles) { return tt::round_up(unit_tiles * T
 constexpr uint32_t OPT_PROF = 1;      // per-core cycle counters (expert_prof.hpp)
 constexpr uint32_t OPT_PREFETCH = 2;  // the reader takes the next unit early and gathers its x rows meanwhile
 constexpr uint32_t OPT_PROF_FINE = 4;  // with OPT_PROF: per dest acquire matmul / activation / pack times (pipe drains)
+constexpr uint32_t OPT_UNIT_CAP_SHIFT = 8;  // bits 8-15: row tiles per unit at most (0: as many as L1 holds)
 
 }  // namespace
 
@@ -132,7 +133,8 @@ tt::tt_metal::ProgramDescriptor PerCoreRoutedExpertFfnProgramFactory::create_des
     };
     const uint32_t l1_free = l1_free_bytes(t);
     const uint64_t l1_budget = l1_free > L1_MARGIN ? l1_free - L1_MARGIN : 0;
-    uint32_t unit_tiles = MAX_UNIT_TILES;
+    const uint32_t unit_cap = (options >> OPT_UNIT_CAP_SHIFT) & 0xFF;
+    uint32_t unit_tiles = unit_cap != 0 ? std::min(unit_cap, MAX_UNIT_TILES) : MAX_UNIT_TILES;
     while (unit_tiles > 0 && footprint(unit_tiles) > l1_budget) {
         --unit_tiles;
     }
