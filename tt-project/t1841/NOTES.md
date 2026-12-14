@@ -42,3 +42,26 @@ Running:
    `ROWS flash voice vs authors: authors <likeness> | ours 0.518 | <verdict>` and whether the voice goes on talking.
 4. `ttp obligation progress o893 / o900` every 2 h (last 21:13 PST and at this hand-off), receipts at the end.
 5. At the very end: remove /mnt/raid/smarton/fasth3-t1841 by the removal rule, close ledger entry #10208.
+
+## State at 22:17 PST 12-13 (run 7188, hand-off)
+- The authors' render runs: started 22:06:35 PST 12-13 on yyz2-d30u08 (pid 3567040 there, CPUs 32-55, 24 threads,
+  nice 19; detached job `render1841` of run 7188, log /mnt/raid/smarton/fasth3-t1841/detach/render1841.log). Started
+  without the box's cpu lock: at 22:02 PST `ttp lock --probe --cpu yyz2-d30u08` showed it held by task 1831's chain
+  since 21:48 PST, which the 21:15 PST update covers (over 5 minutes behind a device job; the render opens no chip).
+  Expected: forward 1 saved about 01:00 PST 12-14, the whole run by about 13:00 PST 12-14.
+- Guard fault and fix: the first guard (pid 644980) wrote no rows: an apostrophe inside `${2:?the render's output
+  folder}` opened a quoted string that swallowed the definitions of ROWS, say and mine. Line 8 reworded, the stage and
+  MANIFEST rebuilt, the fixed guard copied and started 22:08:49 PST (pid 696815; `start:` line in guard-voice.log).
+  The old guard was stopped by its pid at 22:13 PST (it stays a zombie under the render until the render ends: the
+  render does not reap it; harmless). rows-voice.txt gets one line per saved forward from now on.
+- Dump job: broker job 022 on yyz2-d30u08, sent 22:02:10 PST, still queued at 22:14 PST (position 4). After the
+  22:10 PST update (the broker resets the mesh and holds the box about 4 minutes after a job that ends without
+  exit 0) the job script on the box was replaced while the job waited (DEV.sha256 rebuilt and checked there): the
+  broker sees exit 0 for our own stop codes 7 and 75, the true code is in dev/out/job.rc (`send1841.sh status` prints
+  it); `timeout --preserve-status` so a stop on time reads 7, not 124; the holder check reads each command as one
+  line. The check itself goes by who holds a chip file open, not by tool names.
+- Watcher `watch1841` (run 7188, local, one ssh every 10 min): mirrors rows and the log's last line to
+  /home/smarton/fasth3/data/flash-voice-authors/watch/ and records `ttp note` and the progress of o893 and o900
+  every 110 min (rcs in watch/progress.log). It ends when the render job's rc file exists.
+- Wake probes: `probe1841.sh dump` (the broker job has ended), `probe1841.sh f 1` (forward 1 saved),
+  `probe1841.sh f 7` (6 forwards and DONE, or the render job ended).

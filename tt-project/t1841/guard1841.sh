@@ -5,7 +5,7 @@
 # it writes the stop file: the rig then leaves between two forwards (exit 75) and its saved forwards stay. With
 # CHIP_STOP=0 chip holders are only logged. Memory use of others is only logged. It ends when the render ends. It
 # stops nothing itself.
-T=$(cd "$(dirname "$0")/.." && pwd); P=${1:?pid of the render}; OUT=${2:?the render's output folder}
+T=$(cd "$(dirname "$0")/.." && pwd); P=${1:?pid of the render}; OUT=${2:?output folder of the render}
 ROWS=$T/rows-voice.txt
 say() { echo "[guard1841 $(date -u +%FT%TZ)] $*"; }
 mine() {  # 0 when pid $1 belongs to FastH3's own folders on this box

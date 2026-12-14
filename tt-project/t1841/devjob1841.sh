@@ -7,17 +7,19 @@
 # The lane's tree, build, models, venv and Flash weights are read in place, as tt-project/t1808/job1808.sh does.
 # The whole body runs under `timeout -s TERM 570`; the driver starts no clip after 510 s. On SIGTERM the driver ends
 # at its next forward or clip boundary and the device is closed in the normal way.
-# Exit (also in out/job.rc): 0 the dump is DONE. 7 stopped (send again). 75 box not free. Else failed.
+# Exit code in out/job.rc: 0 the dump is DONE. 7 stopped (send again). 75 box not free. Else failed. The broker sees 0
+# for 7 and 75 as well: it resets the mesh after a job that ends without 0 (update of 22:10 PST 12-13).
 set -uo pipefail
 Q=/mnt/raid/smarton/fasth3-t1841/dev
 if [ "${1:-}" != _body ]; then
   mkdir -p $Q/out $Q/cwd $Q/home; rm -f $Q/out/job.rc
-  timeout --foreground -s TERM -k 20 570 bash "$0" _body &
+  timeout --foreground --preserve-status -s TERM -k 20 570 bash "$0" _body &
   P=$!; trap 'kill -TERM $P 2> /dev/null' TERM INT HUP
   while :; do wait $P; rc=$?; kill -0 $P 2> /dev/null || break; done
   wait $P 2> /dev/null; r2=$?; [ $r2 = 127 ] || rc=$r2
   echo $rc > $Q/out/job.rc
   echo "devjob1841 exit $rc"
+  case $rc in 7 | 75) exit 0 ;; esac
   exit $rc
 fi
 
@@ -48,7 +50,7 @@ else
 fi
 # no lock of our own: the broker runs one job at a time (order o918)
 N=$(ls /dev/tenstorrent 2> /dev/null | grep -c '^[0-9]'); [ "$N" = 32 ] || { echo "CHIPS: $N of 32; nothing opened"; exit 4; }
-holders() { local d p; for d in /proc/[0-9]*; do p=${d#/proc/}; [ "$p" != $$ ] || continue; ls -l $d/fd 2> /dev/null | grep -q /dev/tenstorrent && echo "open $p $(tr '\0' ' ' < $d/cmdline | cut -c1-100)"; done; return 0; }
+holders() { local d p; for d in /proc/[0-9]*; do p=${d#/proc/}; [ "$p" != $$ ] || continue; ls -l $d/fd 2> /dev/null | grep -q /dev/tenstorrent && echo "open $p $(tr '\0\n' '  ' < $d/cmdline | cut -c1-100)"; done; return 0; }
 others() { holders | grep -v -E "tt-device|broker" | grep open; return 0; }
 H=$(others); w=0
 while [ -n "$H" ] && [ $w -lt 4 ] && [ $STOP = 0 ]; do sleep 15 9>&- & wait $!; w=$((w + 1)); H=$(others); done
