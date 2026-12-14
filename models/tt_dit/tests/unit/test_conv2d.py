@@ -235,3 +235,123 @@ def test_conv2d_input_size_change(
         assert_quality(torch_output, tt_out_torch, pcc=0.999_500)
 
     assert len(tt_model._prepared) == 2
+
+
+@pytest.mark.parametrize("mesh_device", [(1, 4)], indirect=True)
+@pytest.mark.parametrize(
+    "device_params",
+    [{"fabric_config": ttnn.FabricConfig.FABRIC_1D, "l1_small_size": 32768, "trace_region_size": 20000000}],
+    indirect=True,
+)
+@pytest.mark.parametrize(
+    ("height", "width", "conv_config", "out_channel_splits", "fixed_slice_hw"),
+    [
+        (130, 258, {"act_block_h_override": 128}, None, None),
+        (
+            258,
+            514,
+            {
+                "act_block_h_override": 64,
+                "enable_act_double_buffer": True,
+                "enable_weights_double_buffer": True,
+                "full_inner_dim": True,
+                "shard_layout": ttnn.TensorMemoryLayout.HEIGHT_SHARDED,
+            },
+            8,
+            None,
+        ),
+        (128, 256, {"act_block_h_override": 64}, None, (32, 32)),
+    ],
+    ids=["conv_config", "out_channel_splits", "fixed_slices"],
+)
+def test_conv2d_shape_params(
+    *,
+    mesh_device: ttnn.Device,
+    height: int,
+    width: int,
+    conv_config: dict,
+    out_channel_splits: int | None,
+    fixed_slice_hw: tuple[int, int] | None,
+) -> None:
+    """One 512-channel conv instance run plain, then with tables that name another shape, then with tables for its
+    own shape. Each output matches torch. Each configure releases the prepared weights. The other shape's tables
+    build no programs; its own run the configured conv: output-channel slices are prepared per part, and with fixed
+    slices the prepared weights are keyed by size."""
+    ccl_manager = CCLManager(mesh_device, topology=ttnn.Topology.Linear)
+    mesh_shape = tuple(mesh_device.shape)
+    channels = 512
+    shape = (height, width, channels, channels)
+
+    torch_model = torch.nn.Conv2d(in_channels=channels, out_channels=channels, kernel_size=3, padding=1)
+    torch.nn.init.normal_(torch_model.weight)
+    torch.nn.init.normal_(torch_model.bias)
+    torch_model.eval()
+
+    torch_input = torch.randn(1, channels, height, width)
+    with torch.no_grad():
+        torch_output = torch_model(torch_input)
+    tt_input = ttnn.from_torch(
+        torch_input.permute(0, 2, 3, 1), dtype=ttnn.bfloat16, device=mesh_device, layout=ttnn.TILE_LAYOUT
+    )
+
+    tt_model = Conv2d.from_torch(torch_ref=torch_model, mesh_device=mesh_device, ccl_manager=ccl_manager)
+    if fixed_slice_hw is not None:
+        configure_conv2d(tt_model, fixed_slice_hw=fixed_slice_hw)
+    slices = ("fixed", *fixed_slice_hw) if fixed_slice_hw is not None else None
+
+    def run() -> None:
+        tt_out = ttnn.to_torch(ttnn.get_device_tensors(tt_model(tt_input, flat_output=True))[0])
+        assert_quality(torch_output, tt_out.reshape(1, height, width, channels).permute(0, 3, 1, 2), pcc=0.999_500)
+
+    def configure(key: tuple[int, int, int, int]) -> None:
+        configure_conv2d(
+            tt_model,
+            conv_config_params={mesh_shape: {key: conv_config}},
+            out_channel_split_params={mesh_shape: {key: out_channel_splits}} if out_channel_splits else None,
+        )
+        assert not tt_model._prepared
+
+    run()
+    assert list(tt_model._prepared) == [(1, slices) if fixed_slice_hw is not None else (1, height, width, slices)]
+    programs = mesh_device.num_program_cache_entries()
+
+    configure((height + 2, width, channels, channels))
+    run()
+    assert mesh_device.num_program_cache_entries() == programs
+
+    configure(shape)
+    run()
+    assert mesh_device.num_program_cache_entries() > programs
+    parts = [(p, out_channel_splits) for p in range(out_channel_splits)] if out_channel_splits else [()]
+    assert sorted(tt_model._prepared) == sorted((1, height, width, slices, *part) for part in parts)
+
+
+@pytest.mark.parametrize("mesh_device", [(1, 4)], indirect=True)
+@pytest.mark.parametrize(
+    "device_params",
+    [{"fabric_config": ttnn.FabricConfig.FABRIC_1D, "l1_small_size": 32768, "trace_region_size": 20000000}],
+    indirect=True,
+)
+@pytest.mark.parametrize(("out_mesh_axis", "out_channel_splits"), [(1, 8), (None, 3)], ids=["sharded", "indivisible"])
+def test_conv2d_out_channel_splits_refused(
+    *, mesh_device: ttnn.Device, out_mesh_axis: int | None, out_channel_splits: int
+) -> None:
+    """Output-channel slices need replicated weights whose output channels divide evenly; otherwise the forward
+    raises before any conv runs."""
+    ccl_manager = CCLManager(mesh_device, topology=ttnn.Topology.Linear)
+    channels, size = 512, 32
+
+    torch_model = torch.nn.Conv2d(in_channels=channels, out_channels=channels, kernel_size=3, padding=1)
+    tt_model = Conv2d.from_torch(
+        torch_ref=torch_model, mesh_device=mesh_device, out_mesh_axis=out_mesh_axis, ccl_manager=ccl_manager
+    )
+    configure_conv2d(
+        tt_model,
+        out_channel_split_params={tuple(mesh_device.shape): {(size, size, channels, channels): out_channel_splits}},
+    )
+    tt_input = ttnn.from_torch(
+        torch.randn(1, size, size, channels), dtype=ttnn.bfloat16, device=mesh_device, layout=ttnn.TILE_LAYOUT
+    )
+
+    with pytest.raises(ValueError, match="output-channel slices need replicated weights"):
+        tt_model(tt_input)
