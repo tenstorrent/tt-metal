@@ -278,6 +278,12 @@ jobs:
           git -C vllm-source fetch --depth 1 origin "refs/tags/v${VLLM_VERSION}"
           git -C vllm-source checkout --detach FETCH_HEAD
 
+      - name: Record sampling decisions in the CI server log
+        if: ${{ matrix.test-group.sampling-probe }}
+        run: |
+          echo "Metal $(git rev-parse HEAD), plugin $(git -C "$PLUGIN_DIR" rev-parse HEAD)"
+          python3 tests/pipeline_reorg/sampling_ci.py observe
+
       - name: 🚀 Run server
         timeout-minutes: 1
         run: |
@@ -422,6 +428,15 @@ jobs:
 
           # Build the VLLM server arguments array
           declare -a VLLM_SERVER_ARGS
+          if [ -n "${{ matrix.test-group.sampling-probe }}" ]; then
+            export EXTRA_MODELS_DIR="$PWD/models/demos" TT_METAL_CACHE="$PWD/generated/tt-cache"
+            export TT_METAL_PINNED_MEMORY_CACHE_LIMIT_BYTES=0
+            export HF_DATASETS_CACHE=/tmp/pathb-datasets HF_MODULES_CACHE=/tmp/pathb-modules
+            export GEMMA4_26B_ALLOW_HOST_SAMPLING=1
+            export TT_MESH_GRAPH_DESC_PATH="$PWD/tt_metal/fabric/mesh_graph_descriptors/p300_x2_mesh_graph_descriptor.textproto"
+            VLLM_SERVER_ARGS+=(--seed 9472 --revision 4d7ae4984b7db7de8f8457170b3f1a419ee76d52 --tokenizer-revision 4d7ae4984b7db7de8f8457170b3f1a419ee76d52)
+            VLLM_SERVER_ARGS+=(--served-model-name google/gemma-4-26B-A4B-it --hf-overrides '{"architectures":["TTGemma4A4BForCausalLM"]}')
+          fi
           VLLM_SERVER_ARGS+=(--model "$HF_MODEL")
           # Placed before the per-entry args so an entry can override it.
           VLLM_SERVER_ARGS+=("${DEFAULT_TOP_K_ARGS[@]}")
@@ -507,6 +522,24 @@ jobs:
           echo "❌ Server did not become ready in time (${timeout_seconds}s)."
           echo "Check out the server log in a step below."
           exit 1
+
+      - name: Verify sampling routes and measure matched requests
+        if: ${{ matrix.test-group.sampling-probe }}
+        timeout-minutes: 10
+        run: |
+          set -o pipefail
+          python3 tests/pipeline_reorg/sampling_ci.py \
+            "${{ matrix.test-group.model }}" \
+            "${{ matrix.test-group.server-default-top-k }}" \
+            "${{ matrix.test-group.sampling-probe }}" | tee output/sampling-probe.log
+
+      - name: Check both programs, seeded row changes and mixed CPU requests
+        if: ${{ matrix.test-group.sampling-probe }}
+        timeout-minutes: 18
+        run: |
+          python3 -m pytest -q models/demos/gemma4_26b_a4b_qb2/tests/test_api.py \
+            --gemma-server-url http://127.0.0.1:8000 \
+            -k 'test_supported_sampling_domain or test_seeded_page_growth_and_slot_reordering or test_mixed_sampling_parameters_are_request_local'
 
       - name: 📐 Run benchmark
         timeout-minutes: ${{ matrix.test-group.benchmark-timeout }}

@@ -36,10 +36,11 @@ def sampled_ids(response):
     [
         {"temperature": 0.8, "seed": 42},
         {"temperature": 0.8, "seed": 2**31 - 1, "top_k": 32},
+        {"temperature": 0.8, "seed": 42, "top_k": 65},
         {"temperature": 0.8, "seed": 0, "top_k": 1},
         {"temperature": 0, "seed": 42},
     ],
-    ids=["default-top-k", "max-top-k-and-seed", "min-top-k-and-seed", "greedy"],
+    ids=["default-top-k", "k32-max-seed", "k65-general", "min-top-k-and-seed", "greedy"],
 )
 def test_supported_sampling_domain(gemma_server_url, parameters):
     response = httpx.post(
