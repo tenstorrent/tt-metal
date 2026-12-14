@@ -1605,8 +1605,8 @@ _SSMAX_LEROPE_Q_GATE = "SSMax/LeRoPE query"
 # Two clean 4x4 runs of the chunked cases at b17fed0a59a. Worst head relative error was 0.01372
 # for the absorbed query and 0.00964 for the rotated part.
 SSMAX_LEROPE_QUERY_MAX_REL_ERROR = 0.03
-# Worst PCC and NRMSE per case across both runs. Each gate rounds the error (1 - PCC or NRMSE)
-# up to two significant digits. NoPE layers have no rotated key (k_pe).
+# The existing gates are unchanged. Comments show the lowest PCC and highest NRMSE across both runs.
+# NoPE layers have no rotated key (k_pe).
 SSMAX_LEROPE_BARS = {
     "reduced": {  # clean worst (rope, nope, metadata rows): PCC, NRMSE
         "output": dict(pcc_threshold=0.99951, nrmse_threshold=0.032),  # 0.999515, 0.03193
