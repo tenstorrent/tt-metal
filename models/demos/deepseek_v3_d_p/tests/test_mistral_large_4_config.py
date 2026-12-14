@@ -32,7 +32,7 @@ from models.demos.deepseek_v3_d_p.tt.mla import ttMLA
 from models.demos.deepseek_v3_d_p.tt.moe_impl import moe_block_fabric_payload_size, moe_impl_of
 from models.demos.deepseek_v3_d_p.tt.runners.adapters import mistral_large_4
 from models.demos.deepseek_v3_d_p.tt.runners.adapters.mistral_large_4 import MistralLarge4Adapter
-from models.demos.deepseek_v3_d_p.utils import kv_cache_utils
+from models.demos.deepseek_v3_d_p.utils import kv_cache_utils, kv_sharing
 from models.demos.deepseek_v3_d_p.utils.kv_cache_utils import MlaKvCacheFormat
 
 MANIFEST = Path(mistral_large_4.__file__).parents[1] / "manifests" / "mistral_large_4_4x4.json"
@@ -82,14 +82,15 @@ def test_no_rope_schedule():
 
 
 def test_kv_sharing_schedule():
-    sources = MistralLarge4Config.kv_source_layers()
-    assert len(sources) == 72
-    consumers = [i for i, source in enumerate(sources) if source != i]
-    assert consumers == KV_CONSUMER_LAYERS
-    assert {sources[i] for i in consumers} == {35}
-    assert sources[35] == 35  # the source owns its KV
+    # The serving golden uses adapter constants. Runtime and CPU use the HF config.
+    expected = [35 if layer in KV_CONSUMER_LAYERS else layer for layer in range(72)]
+    assert MistralLarge4Config.kv_source_layers() == expected
+    for config in (get_adapter("mistral_large_4").model_config, mistral_large_4_hf_config()):
+        assert [kv_sharing.kv_source(config, layer) for layer in range(72)] == expected
+        assert [layer for layer in range(72) if not kv_sharing.owns_kv(config, layer)] == KV_CONSUMER_LAYERS
+        assert kv_sharing.kv_shared_source(config) == 35
     uses_rope = MistralLarge4Config.no_rope_layers()
-    assert not uses_rope[35] and not any(uses_rope[i] for i in consumers)  # sharing is among NoPE layers only
+    assert not uses_rope[35] and not any(uses_rope[i] for i in KV_CONSUMER_LAYERS)
 
 
 def test_hf_config_carries_the_fields_the_device_reads():
@@ -396,16 +397,6 @@ def test_direct_q_weight_names():
     assert set(direct) - {"q_proj"} == set(ttMLA.MLA_WEIGHT_NAMES) - set(ttMLA.Q_LORA_WEIGHT_NAMES)
 
 
-def test_golden_kvpe_layer_maps_kv_sharing_consumers_to_their_source():
-    """The KV gate's golden for a layer's slot: a KV-sharing consumer's slot holds its source's record, so its golden is
-    the source's; every other layer, and every layer of a model without a KV-sharing schedule, is its own."""
-    from models.demos.deepseek_v3_d_p.tt.runners.prefill_kv_validation import golden_kvpe_layer
-
-    mapped = {layer: golden_kvpe_layer(MistralLarge4Config, layer) for layer in range(72)}
-    assert mapped == {layer: 35 if layer in KV_CONSUMER_LAYERS else layer for layer in range(72)}
-    assert golden_kvpe_layer(types.SimpleNamespace(), 39) == 39
-
-
 def test_serving_golden_covers_every_kv_slot(expect_error):
     """The serving golden names exactly the tokens whose KV it holds (the producer replays its token_ids, the KV gate
     reads its rows over the span load_trace_golden_span gives), and every layer's KV slot has a golden: a KV-sharing
@@ -414,11 +405,7 @@ def test_serving_golden_covers_every_kv_slot(expect_error):
     from safetensors import safe_open
 
     from models.demos.common.prefill.runners.runner_utils import load_trace_golden_span, load_trace_token_ids
-    from models.demos.deepseek_v3_d_p.tt.runners.prefill_kv_validation import (
-        _load_golden_kv_post,
-        golden_kvpe_layer,
-        kvpe_golden_present,
-    )
+    from models.demos.deepseek_v3_d_p.tt.runners.prefill_kv_validation import _load_golden_kv_post, kvpe_golden_present
 
     adapter = get_adapter("mistral_large_4")
     golden = Path(adapter.prefill_trace_default)
@@ -431,7 +418,7 @@ def test_serving_golden_covers_every_kv_slot(expect_error):
     with expect_error(FileNotFoundError, re.escape(f"shards cover only {rows} of rows [0,{rows + 1})")):
         _load_golden_kv_post(golden, 0, rows + 1)
     assert [layer for layer in range(72) if not kvpe_golden_present(golden, layer)] == KV_CONSUMER_LAYERS
-    assert all(kvpe_golden_present(golden, golden_kvpe_layer(MistralLarge4Config, layer)) for layer in range(72))
+    assert all(kvpe_golden_present(golden, kv_sharing.kv_source(adapter.model_config, layer)) for layer in range(72))
 
     # The token_ids are the tokens of the KV rows: the checkpoint's embedding of token_ids[r] is the trace's layer-0
     # input row r, bit for bit, on the prompt/completion seam (59|60), the trace's shard seam (4095|4096) and the end.
