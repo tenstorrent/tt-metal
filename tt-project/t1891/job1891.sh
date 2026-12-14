@@ -43,7 +43,10 @@ narms=$(echo $ARMS | tr , "\n" | grep -c .); k=0; bad=0; cold=0
 echo "job1891 tree $SHA build $(basename $B) arms $ARMS tries $TRIES left $left s load $(cut -d" " -f1 /proc/loadavg)"
 for ARM in $(echo $ARMS | tr , " "); do
   [ $STOP = 0 ] || break
-  now=$(date +%s); share=$(((DL - now) / (narms - k))); k=$((k + 1)); adl=$((now + share))
+  now=$(date +%s); share=$(((DL - now) / (narms - k))); k=$((k + 1))
+  # T1891_ARM_S: the share of every arm but the last (f3b gave each arm half: 102 s after a 163 s set-up, no clip)
+  [ $k -lt $narms ] && [ -n "${T1891_ARM_S:-}" ] && [ "$T1891_ARM_S" -le $((DL - now - 150)) ] && share=$T1891_ARM_S
+  adl=$((now + share))
   [ $share -ge 150 ] || { echo "job1891: arm $ARM has only $share s; not started"; break; }
   ARMX=; case $ARM in off) KEY="MINIMAX_H3_AUDIO_T_SHARD=0" ;; offd) KEY="MINIMAX_H3_AUDIO_T_SHARD=0"; ARMX="T1891_LOAD=dit" ;; on | def) KEY= ;; on1) KEY="MINIMAX_H3_AUDIO_T_SHARD=1" ;; *) echo "job1891: arm $ARM unknown"; exit 75 ;; esac
   A=$ARM; [ $ARM = on1 ] && A=on; [ $ARM = offd ] && A=off; [ $ARM = def ] && A=${T1891_DEF:-off} # def: the key unset, the tree's preset decides

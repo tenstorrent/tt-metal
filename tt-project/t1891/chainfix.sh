@@ -66,10 +66,13 @@ warm() { # <tag> <mesh> <title>: a kernel cache job (split off, one clip). It is
 ENDKIND=clips_end; TRIES=0
 job f1c on1 1 18 18 serving "t1891 f1c: the halo row fix, split on, ring fabric with serving's 4352 B set (where it hung at clip 3), the 18-clip sequence"
 warm w1 line "t1891 w1: serving's line fabric set, split off, one clip: the kernel cache for the line fabric"
-job f3b off,on1 1 5 3 line "t1891 f3b: the halo row fix, split off then on, serving's line fabric set, up to 5 clips each: byte equality and voice encode seconds"
+# f3b (broker job 309) ran clean with 0 clips: half the job each left an arm 102 s after its 163 s set-up, under the
+# 160 s first-clip reserve. f3c: the first arm gets 285 s and a 75 s reserve (one clip), the second the rest (two).
+SEQ="$SEQ T1891_FIRST_CLIP_S=75 T1891_ARM_S=285" job f3c off,on1 1 3 1 line "t1891 f3c: the halo row fix, split off then on in one job, serving's line fabric set: byte equality of the first clip and its voice rows"
 job f2 on1 1 18 18 line "t1891 f2: the halo row fix, split on, serving's line fabric set, the 18-clip sequence that hung"
 job f2b on1 1 18 18 line "t1891 f2b: the halo row fix, split on, serving's line fabric set, the 18-clip sequence, second job"
 warm w8 line8k "t1891 w8: line fabric with the 8192 B payload, split off, one clip: the kernel cache for that set"
+warm w8b line8k "t1891 w8b: line fabric with the 8192 B payload, split off, one clip: the clip's own kernels (as w1b after w1)"
 job f4 on1 1 18 18 line8k "t1891 f4: the halo row fix, split on, line fabric with the 8192 B payload, the 18-clip sequence"
 # the direct voice rows (the jobs above carry clip and sound shas only): 12 encodes per arm, no model loaded
 ENDKIND=end; TRIES=12
