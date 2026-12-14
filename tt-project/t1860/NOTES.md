@@ -33,3 +33,14 @@ Times in PST. Run 7261 began 23:58 PST 12-13.
 
 ## Next step
 Write the three files, then stage.
+
+## State 00:18 PST 12-14 (after the 4th compaction)
+- Sender proof gate met: /home/smarton/fasth3/data/broker-sender-proof.txt says PASSED (task 1857, 00:08 PST).
+- Written: drive1860.py (clips warm1, warm2 at seed 41; twin, keys, twin2 at seed 42; rows.json with the sha256 of
+  frames and sound, what `_lowres_stage` answered and what the base would have, the stages), job1860.sh (box job,
+  codes 0 / 7 / 75 / 6), job.env (TT_METAL_HOME of the box build).
+- Order 5718 (tasks 1843, 1862) does not touch this task.
+- Next: stage to yyz2-d30u08:/mnt/raid/smarton/fasth3-d30u08/t1860 (bin/, job.env), ledger entry, picker,
+  fasth3-warm-cover, then `ttp detach t1860-send ... send.sh run yyz2-d30u08 1860 gv 570 ... -- bash
+  /mnt/raid/smarton/fasth3-d30u08/t1860/bin/job1860.sh`; wait on `send.sh probe yyz2-d30u08 1860 gv`; read
+  out/gv/rows.json; ROWS note; remove only the land worktree of task 1847 on blx04 (nothing on the boxes).
