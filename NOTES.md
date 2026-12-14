@@ -246,3 +246,15 @@ D=/home/smarton/fasth3/data/flash-ref-overhead ; R=/home/smarton/fasth3/tt-metal
    'device backend: wide sweeps and first reads; CPU scoring: any line within 0.002 of its bar and every figure on a page against Console').
 4. Hand-off: `python3 $D/mk_result.py <status> "<line 6 text>" <landed sha or -> [key=value ...]` writes result.json (set OUT= to the
    new run dir's result.json: never run 7152's from a later run); worktree back on the task branch; `tp-commit --check`.
+
+## 20:45 PST 12-13: landed (run 7179)
+
+- Line 6 (VBench, CPU rows, three-seed means): voice imaging_quality 0.6776 -> 0.6779, motion_smoothness 0.9947 -> 0.9947;
+  sheet 0.7837 -> 0.7835, 0.9947 -> 0.9946. Both cells pass; RULE-1809 lines 1-10 all pass.
+- Landed on ltx-rt: a3d221d5324c930ca70d96cb47331f9097b49e96 (the floor patch, patch-id 4686dc5ff03b, rebased over
+  29d209623da1 and fd342a5f7f68). CPU: 88 passed on that head; `ttp checks` 4 of 4 on yyz2-c21u08; `ttp push` pushed.
+- Device job (t1809-j7) ran on 4065f4f71152, the same patch two commits below; none on the rebased head
+  (yyz2-d30u08 closed to us at 20:40 PST, yyz2-c21u08 lacks the disk for the reference weights).
+- Notes sent: `landed:`, sulphur 11790b219f5e6562, `SENT flash ref overhead`, `ROWS flash ref overhead`.
+- Nothing left to do here but the hand-off. Follow-ups are in result.json (set-up rows, pins, unmeasured floor rows,
+  sheet-over-voice profile, scoring folder on yyz2-c31u02).
