@@ -72,3 +72,7 @@ Reporting: `ttp note "DUE clean timing: ..."` at the start; `ROWS clean timing R
 clean rows into `/home/smarton/fasth3/private/best-timings/FLASH-LEFT.md` and
 `/home/smarton/fasth3/private/audio-ref/STAGE-TABLE-1707.md`; box seconds are booked by send.sh; then
 `ttp obligation receipt o926 "<rows>"`.
+
+## Hand-off of run 7284 (02:25 PST 12-14)
+`waiting` with a time-only probe that passes at once: the next run of this task does part 2. A `done` hand-off is refused
+while the 10 timing cells have no result, so no `continue:` follow-up was filed. Order 5751 (task 1843): nothing changed for it.
