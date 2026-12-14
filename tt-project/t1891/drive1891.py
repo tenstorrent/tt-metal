@@ -1,0 +1,237 @@
+"""t1891: the reference voice encode alone, after a reload, looped, on one arm per process.
+
+Arm `off` runs with MINIMAX_H3_AUDIO_T_SHARD=0 (set by job1891.sh), arm `on` with the 4x8 preset's split.
+Load like the serving worker: LightX2V reference weights, the audio decode warmed at the served lengths and
+its traces captured and kept. Then tries: unload the voice encoder, load it again, encode one padded voice
+under the scopes the pipeline's reference encode holds. One row per try in rows.jsonl. A device timeout
+(TT_METAL_OPERATION_TIMEOUT_SECONDS, 60 s in the job) ends the process with code 6 and stacks-<arm>.txt.
+"""
+import faulthandler
+import hashlib
+import json
+import os
+import signal
+import time
+import traceback
+from pathlib import Path
+
+import pytest
+import torch
+import ttnn  # noqa: F401  (the build's library must load before the pipeline's modules)
+from loguru import logger
+from PIL import Image
+
+from models.tt_dit.pipelines.minimax_h3 import pipeline_minimax_h3 as pm
+from models.tt_dit.pipelines.minimax_h3 import pipeline_minimax_h3_turbo as pt
+from models.tt_dit.pipelines.minimax_h3.packing_ref2va import MiniMaxH3Reference, decode_reference_audio
+from models.tt_dit.pipelines.minimax_h3.references import pad_waveform_to_max_duration, prepare_references
+from models.tt_dit.tests.models.minimax_h3.common import GALAXY_MESHES
+from models.tt_dit.tests.models.minimax_h3.common_av import weights_dir
+from models.tt_dit.utils import cache
+
+ROOT = Path(os.environ["T1891_ROOT"])
+IN = Path(os.environ["T1891_IN"])
+LORA = os.environ["T1891_LORA"]
+ARM = os.environ["T1891_ARM"]
+DEADLINE = float(os.environ["T1891_DEADLINE"])
+TRIES = int(os.environ.get("T1891_TRIES", "12"))
+VOICES = os.environ.get("T1891_VOICES", "male0,female0").split(",")
+LOAD = set(filter(None, os.environ.get("T1891_LOAD", "dit,traces").split(",")))
+PIPE = os.environ.get("T1891_PIPE", "0") == "1"
+HANG_MARGIN = float(os.environ.get("TT_METAL_OPERATION_TIMEOUT_SECONDS", "60")) + 15
+FRAMES, H, W = 243, 768, 1344
+T0 = time.time()
+
+
+class _Stop(Exception):
+    pass
+
+
+def _no_leaf(tt_model, cache_dir, key):
+    raise RuntimeError(f"t1891 writes no cache leaf: {cache_dir} is not on the box")
+
+
+cache._publish_cache = _no_leaf
+
+
+def _append(row):
+    row = {"arm": ARM, "at": round(time.time() - T0, 1), **row}
+    with open(ROOT / "rows.jsonl", "a") as f:
+        f.write(json.dumps(row, default=str) + "\n")
+    logger.info("T1891 ROW " + json.dumps(row, default=str))
+
+
+def _fail(where, exc):
+    text = "".join(traceback.format_exception(type(exc), exc, exc.__traceback__))
+    (ROOT / f"error-{ARM}.txt").write_text(f"{where}\n{text}")
+    hang = "TIMEOUT" in text or "potential hang" in text
+    _append({"kind": "hang" if hang else "error", "where": where, "error": f"{type(exc).__name__}: {str(exc)[:600]}"})
+    (ROOT / f"failed-{ARM}").write_text(f"{where}\n")
+    logger.info(f"T1891 FAILED {ARM} {where}: {type(exc).__name__}: {str(exc)[:600]}")
+    logger.info("T1891 TRACE " + text[-2500:])
+
+
+class _Stage:
+    def __init__(self, name):
+        self.name = name
+
+    def __enter__(self):
+        self.t = time.time()
+        logger.info(f"T1891 STAGE {ARM} {self.name} start")
+
+    def __exit__(self, kind, exc, tb):
+        if kind is None:
+            _append({"kind": "stage", "name": self.name, "s": round(time.time() - self.t, 2)})
+
+
+def _watch(stacks, on):
+    if on:
+        faulthandler.dump_traceback_later(HANG_MARGIN - 30, repeat=False, file=stacks)
+    else:
+        faulthandler.cancel_dump_traceback_later()
+
+
+def _encode(pipeline, enc, wave):
+    with pipeline.vae_ccl_manager.transient_ping_pong_buffers(), pipeline._audio_ccl_transient():
+        return enc(wave)[0].float().cpu()
+
+
+def _run(mesh_device):
+    ROOT.mkdir(parents=True, exist_ok=True)
+    stacks = open(ROOT / f"stacks-{ARM}.txt", "a")
+    faulthandler.enable(file=stacks)
+    waves = {}
+    try:
+        with _Stage("create_pipeline"):
+            pipeline = pt.MiniMaxH3TurboPipeline.create_pipeline(
+                mesh_device=mesh_device,
+                weights_dir=weights_dir("text_encoder", "vae", "audio_vae"),
+                task="ref2va",
+                vae_output_type="yuv420",
+                warmup=False,
+                lora_path=LORA,
+                lora_strength=1.0,
+                dit_fsdp=False,
+            )
+        _append(
+            {
+                "kind": "pipeline",
+                "audio_t_shard": pipeline.audio_t_shard,
+                "trace_audio": pipeline.trace_audio,
+                "trace_denoise": pipeline.trace_denoise,
+                "key": os.environ.get("MINIMAX_H3_AUDIO_T_SHARD"),
+                "mesh": tuple(mesh_device.shape),
+                "timeout_s": os.environ.get("TT_METAL_OPERATION_TIMEOUT_SECONDS"),
+                "load": sorted(LOAD),
+                "voices": VOICES,
+            }
+        )
+        assert pipeline.audio_t_shard == (ARM == "on"), (pipeline.audio_t_shard, ARM)
+        for voice in VOICES:
+            wave_, rate = decode_reference_audio(str(IN / f"{voice}.wav"))
+            prepared, _ = prepare_references(
+                [MiniMaxH3Reference(audio=wave_, sample_rate=rate)],
+                FRAMES,
+                pipeline.audio_sampling_rate,
+                reference_resize_mode="match",
+                target_height=H,
+                target_width=W,
+            )
+            waves[voice] = pad_waveform_to_max_duration(prepared[0].waveform)[:, None]
+        if "dit" in LOAD:
+            with _Stage("dit"):
+                pipeline._prepare_transformer()
+        trace_audio = pipeline.trace_audio
+        if "vaewarm" in LOAD:
+            with _Stage("vae_decode_warm"):
+                pipeline._warm_vae_decode()
+        if "traces" in LOAD and trace_audio:
+            pipeline._warming_audio_trace = True
+            pipeline.trace_audio = False
+            try:
+                with _Stage("audio_decode_warm"):
+                    pipeline._warm_audio_decode()
+                with _Stage("audio_trace_capture"):
+                    pipeline._capture_audio(True)
+            finally:
+                pipeline.trace_audio = trace_audio
+                pipeline._warming_audio_trace = False
+    except Exception as exc:  # noqa: BLE001 (the row of a run that raises is its error)
+        _fail("load", exc)
+        stacks.flush()
+        os._exit(6)
+
+    if PIPE:
+        # One try through the pipeline's own request path, stopped before the pack (no denoise).
+        prompt = (IN / "prompt.txt").read_text().strip()
+        refs = [
+            MiniMaxH3Reference(image=Image.open(IN / "first.jpg").convert("RGB"), anchor="first"),
+            MiniMaxH3Reference(image=Image.open(IN / "last.jpg").convert("RGB"), anchor="last"),
+        ]
+        wave_, rate = decode_reference_audio(str(IN / f"{VOICES[0]}.wav"))
+        refs.append(MiniMaxH3Reference(audio=wave_, sample_rate=rate))
+
+        def _stop_pack(*a, **k):
+            raise _Stop()
+
+        real, pm.build_ref2va_packed_sequence = pm.build_ref2va_packed_sequence, _stop_pack
+        t = time.time()
+        logger.info(f"T1891 TRY {ARM} pipe voice={VOICES[0]} start")
+        _watch(stacks, True)
+        try:
+            pipeline(prompt, references=refs, seed=42, num_inference_steps=5, num_frames=FRAMES, height=H, width=W)
+            _append({"kind": "pipe", "note": "ran through: the pack was not reached by name"})
+        except _Stop:
+            _append({"kind": "pipe", "voice": VOICES[0], "s": round(time.time() - t, 2), "ok": True})
+        except Exception as exc:  # noqa: BLE001
+            _fail("pipe", exc)
+            stacks.flush()
+            os._exit(6)
+        finally:
+            _watch(stacks, False)
+            pm.build_ref2va_packed_sequence = real
+
+    sums = {}
+    done = 0
+    for i in range(TRIES):
+        if (ROOT / "stop").exists() or time.time() > DEADLINE - HANG_MARGIN:
+            break
+        voice = VOICES[i % len(VOICES)]
+        reload = i % 4 != 3  # every fourth try encodes on the loaded encoder, like a job with no reload line
+        row = {"kind": "try", "i": i, "voice": voice, "reload": reload}
+        logger.info(f"T1891 TRY {ARM} {i} voice={voice} reload={reload} start")
+        _watch(stacks, True)
+        try:
+            enc = pipeline._audio_encoder
+            if reload and enc is not None and enc.is_loaded():
+                enc.deallocate_weights()
+            t = time.time()
+            enc = pipeline._prepare_audio_encoder()
+            row["load_s"] = round(time.time() - t, 2)
+            logger.info(f"T1891 TRY {ARM} {i} encoder loaded, encode start")
+            t = time.time()
+            lat = _encode(pipeline, enc, waves[voice])
+            row["encode_s"] = round(time.time() - t, 2)
+        except Exception as exc:  # noqa: BLE001
+            _watch(stacks, False)
+            row["s_to_throw"] = round(time.time() - t, 1)
+            _append(row)
+            _fail(f"try {i} voice {voice} reload {reload}", exc)
+            stacks.flush()
+            os._exit(6)
+        _watch(stacks, False)
+        row["sha"] = hashlib.sha256(lat.contiguous().numpy().tobytes()).hexdigest()[:12]
+        row["shape"] = list(lat.shape)
+        row["mean"], row["std"] = round(float(lat.mean()), 5), round(float(lat.std()), 5)
+        row["finite"] = bool(torch.isfinite(lat).all())
+        row["same"] = sums.setdefault(voice, row["sha"]) == row["sha"]
+        _append(row)
+        done += 1
+    _append({"kind": "end", "tries": done, "sums": sums})
+    (ROOT / f"done-{ARM}").write_text(f"{done}\n")
+
+
+@pytest.mark.parametrize(("mesh_device", "device_params"), GALAXY_MESHES[:1], indirect=["mesh_device", "device_params"])
+def test_t1891(mesh_device):
+    signal.signal(signal.SIGTERM, lambda *_: (ROOT / "stop").touch())
+    _run(mesh_device)
