@@ -30,3 +30,11 @@ Run 7286 started 01:11 PST 12-14. Hand-off of this run by about 02:40 PST.
    tree on the box with --link-dest; ledger entry; device-lint; send through the broker (4 arms: v6 t6 v4 t4).
 2. FIRST note, copy dumps and clips to /home/smarton/fasth3/data/flash-fl-voice-packet/, reads, ROWS note.
 3. CPU reference: commands in CPU-REF-PLAN.md.
+
+## 01:50 PST 12-14 (run 7286, after compaction 5)
+- Updates taken at 01:46 PST: prompt-form arm (base guide's tagged prompt form for a voice job, task 1841's note of 01:25 PST) is a fifth arm
+  after v6 t6 v4 t4 if the form differs, seed 42 at 6 forwards; else a line `NOT RUN prompt-form arm:` with the cost of one more job.
+  Order o927 (block 0 read) is task 1843's.
+- Tip bd5ff4ccf50e against dc803793a692: no file under ttnn tt_metal runtime differs, so the tip stages with --link-dest on tree-dc803793a692
+  and runs on build-a29b7b89691c. Sender pattern: tt-project/t1841/send1841.sh (ttp copy rsync, occupancy, run-bg -t 600 --preemptable).
+- Not yet done at 01:50: device kit (drive1870.py, devjob1870.sh, send1870.sh), tree and cell on the box, sulphur note, CPU reference start.
