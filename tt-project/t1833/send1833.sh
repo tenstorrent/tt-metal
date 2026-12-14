@@ -30,7 +30,10 @@ cmp -s $S/here.sha256 $S/box.sha256 || { say "the staged files differ from ours"
 say "staged $(wc -l < $S/here.sha256) files, sha256 equal"
 
 send() { # one broker job; prints "TAG ID" into $O/sent
-  $P/harness/bin/fasth3-checks-spill-pre $BOX > $O/log/pre.txt 2>&1 || { say "fasth3-checks-spill-pre refuses the box: $(tail -n 1 $O/log/pre.txt)"; return 75; }
+  # Another FastH3 task's hold of the box lock is no refusal: the broker orders the device jobs (update of 21:33 PST).
+  $P/harness/bin/fasth3-checks-spill-pre $BOX > $O/log/pre.txt 2>&1 || {
+    grep -q "a FastH3 device job holds $BOX's lock" $O/log/pre.txt || { say "fasth3-checks-spill-pre refuses the box: $(tail -n 1 $O/log/pre.txt)"; return 75; }
+    say "fasth3-checks-spill-pre names only another FastH3 task's lock: sent through the broker, which orders the jobs"; }
   timeout 40 $TTP occupancy $BOX --step test > $O/log/occ.txt 2>&1 || { say "occupancy says stay off: $(tail -n 1 $O/log/occ.txt)"; return 75; }
   TAG=t1833-$LABEL-$(date +%H%M%S)
   $SSH $BOX "rm -f $Q/rc-$TAG; cd $Q/cwd && tt-device-mcp run-bg -w $Q/cwd -e $Q/job.env -t 600 --preemptable 'bash $T/bin/job1833.sh run $TAG 570 $LABEL job.procs'" > $O/log/$TAG.submit 2>&1
