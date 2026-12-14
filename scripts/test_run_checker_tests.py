@@ -31,7 +31,16 @@ def test_python_import_loader_runs_each_suite_that_uses_it():
         "scripts/test_python_imports.py",
         "scripts/test_check_ttnn_test_imports.py",
         "scripts/test_check_import_layering.py",
+        "scripts/test_check_unit_tests_do_not_import_models.py",
         "scripts/test_check_ttnn_tests_do_not_import_shared_helpers.py",
+    ]
+
+
+def test_model_package_checker_runs_its_suite():
+    assert runner.tests_for(["scripts/check_unit_tests_do_not_import_models.py"]) == [
+        "scripts/test_python_imports.py",
+        "scripts/test_check_ttnn_test_imports.py",
+        "scripts/test_check_unit_tests_do_not_import_models.py",
     ]
 
 

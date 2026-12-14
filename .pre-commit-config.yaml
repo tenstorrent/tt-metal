@@ -211,7 +211,7 @@ repos:
           scripts/(test_)?check_bool_from_arithmetic\.py|
           scripts/(test_)?python_imports\.py|
           scripts/(test_)?check_ttnn_test_imports\.py|
-          scripts/check_unit_tests_do_not_import_models\.py|
+          scripts/(test_)?check_unit_tests_do_not_import_models\.py|
           scripts/(test_)?check_import_layering\.py|
           scripts/(test_)?check_redefined_helpers\.py|
           scripts/(test_)?check_ttnn_tests_do_not_import_shared_helpers\.py|

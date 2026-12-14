@@ -91,6 +91,17 @@ CHECKS = (
         ),
     ),
     (
+        "scripts/test_check_unit_tests_do_not_import_models.py",
+        frozenset(
+            {
+                RUNNER,
+                "scripts/python_imports.py",
+                "scripts/check_unit_tests_do_not_import_models.py",
+                "scripts/test_check_unit_tests_do_not_import_models.py",
+            }
+        ),
+    ),
+    (
         "scripts/test_check_ttnn_tests_do_not_import_shared_helpers.py",
         frozenset(
             {
