@@ -243,6 +243,7 @@ INDEXER_K_PCC_THRESHOLD = 0.95
 # with the mean-centred gate bias (MOE_GATE_BIAS_CENTERED), which took that row from 0.849 to 0.857 and the
 # warm-cache 55k row from 0.9841 to 0.9850; the margin stays ~0.027.
 GLM_KV_CACHE_FORMAT = MlaKvCacheFormat.SCALED_FP8
+LONG_WINDOWS = (11, 25, 50, 100, 204)
 KV_CACHE_PCC_THRESHOLD_SCALED_FP8 = 0.83
 
 
@@ -1626,8 +1627,8 @@ def test_mistral4_prefill_transformer_chunked_no_pcc(
 @pytest.mark.parametrize(
     "num_layers",
     # 78 layers are the whole model, which a 4x4 stage never holds (a stage is ~10 layers).
-    [1, 10, pytest.param(78, marks=pytest.mark.uncollect_if(pred=is_4x4))],
-    ids=["L1", "L10", "L78"],
+    [3] if os.getenv("GLM53_TOPK") else [1, 10, pytest.param(78, marks=pytest.mark.uncollect_if(pred=is_4x4))],
+    ids=["L3"] if os.getenv("GLM53_TOPK") else ["L1", "L10", "L78"],
 )
 @pytest.mark.parametrize(
     "mesh_device, device_params, num_links, sp_axis",
@@ -1698,6 +1699,7 @@ def test_mistral4_prefill_transformer_chunked_no_pcc(
 @pytest.mark.skipif(not is_blackhole(), reason="GLM DSA ops (indexer / sparse SDPA) are Blackhole-only")
 @pytest.mark.timeout(0)
 def test_glm_prefill_transformer_chunked(
+    monkeypatch,
     variant,
     config_only,
     mesh_device,
@@ -1714,13 +1716,22 @@ def test_glm_prefill_transformer_chunked(
     selection = os.getenv("GLM53_COMPARE")
     arms = selection.split(",") if selection else [None]
     long_probe = os.getenv("GLM53_LONG")
+    if os.getenv("GLM53_TOPK"):
+        assert long_probe and num_layers == 3
     if long_probe:
         # A single variant per process. Keep the 1M cache capacity even for early
         # probes, except for a two-chunk audit against a complete short readback.
         assert selection in ("baseline", "rounded", "bfp4")
         assert long_probe in ("short", "capacity", "full")
         assert not preload_isl and not use_trace and not os.getenv("TT_PREFILL_DUMP_LAYERS")
-        assert num_layers == (78 if long_probe == "full" else 1)
+        if num_layers == 3:
+            from models.demos.deepseek_v3_d_p.tests.glm53_topk_probe import capture_topk
+
+            windows = LONG_WINDOWS if long_probe == "full" else (1, 2)
+            root = Path(os.environ["GLM53_DUMP"]) / selection
+            captured = capture_topk(monkeypatch, mesh_device, root, windows)
+        else:
+            assert num_layers == (78 if long_probe == "full" else 1)
         n_chunks = 204 if long_probe == "full" else 2
     for arm in arms:
         # Multiple comparison arms can reuse immutable weights. The runner always
@@ -1754,6 +1765,9 @@ def test_glm_prefill_transformer_chunked(
             sp_axis=sp_axis,
             compare=arm,
         )
+
+    if num_layers == 3:
+        assert captured == {(window, layer) for window in windows for layer in range(num_layers)}
 
 
 def _llama4_scale_buffer(transformer, chunk_size_global):
@@ -2091,7 +2105,7 @@ def run_chunked_transformer_updated(
         token_ids_full = torch.arange(total_len, dtype=torch.int64) % vocab_size
         logger.info(f"no-PCC: trace not found ({trace_dir}); using synthetic token ids")
 
-    final_only = compare is not None and num_layers in (1, GLM53Config.NUM_LAYERS)
+    final_only = compare is not None and num_layers in (1, 3, GLM53Config.NUM_LAYERS)
     if compare is not None:
         if long_probe:
             from safetensors.torch import load_file
@@ -2099,7 +2113,7 @@ def run_chunked_transformer_updated(
             ids = load_file(trace_dir / "input" / "prompt_token_ids.safetensors")["prompt_token_ids"].long()
             assert ids.shape == (1044480,) and torch.equal(token_ids_full, ids[:total_len])
             assert trace_native_len == total_len
-            probe_windows = (11, 25, 50, 100, 204) if long_probe == "full" else (1, 2)
+            probe_windows = LONG_WINDOWS if long_probe == "full" else (1, 2)
             logger.info(f"GLM53_LONG={long_probe} windows={probe_windows} PCC evaluated offline")
         else:
             assert compare in ("baseline", "repeat", "layout", "bfp4")
