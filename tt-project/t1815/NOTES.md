@@ -115,7 +115,7 @@ Next run, in this order:
 - Running: `t1815-fl42` (tt-project/t1815/fl42.sh -> $D/rows-box/fl42.txt; rc tt-project/state/runs/7161/t1815-fl42.rc): per 24-frame block flicker and drift of the two windows, seeds 42 and 43 first + last, to say motion or flicker. Waits on the box's cpu lock behind task 1809's device job. The post job's second fetch waits on the same lock.
 - Left: ROWS note (with fl42's line), FLASH-LEFT.md Table 2 rows, obligation receipt o891, `git worktree remove /tmp/t1815-wt`, result.json.
 
-## Run 7161, state at 20:00 PST 12-13 (after the 3rd compaction)
+## Run 7161, state at 19:56 PST 12-13 (after the 3rd compaction)
 
 Done since 19:52 PST:
 - `ROWS flash 4-step two-thirds` note posted (about 19:53 PST): all four notes are out (ROWS, correction, PATHS, projection).
@@ -137,3 +137,14 @@ Done since 19:52 PST:
 
 Left: one note line on seed 42 (with what the sheet shows, if it comes before 20:35 PST), `ttp obligation receipt o891`,
 `git worktree remove /tmp/t1815-wt`, `tp-commit --check`, result.json (status done; message = the answer for the chat).
+
+## Run 7161, hand-off at 19:59 PST 12-13
+
+- Note on the seed-42 first + last window read posted (19:57 PST). Receipt on o891 recorded for task #1815 (19:57 PST).
+- /tmp/t1815-wt removed. `tp-commit --check`: none.
+- The answer for the chat is tt-project/state/runs/7161/message.txt, copied into result.json's `message`.
+- Still detached at hand-off, both end by themselves: `t1815-sheet42` (gives up its lock wait after 600 s, about
+  20:06 PST) and the post job's second fetch (nothing new to fetch). The sheet, if it comes, is
+  /home/smarton/fasth3/data/flash-4step-twothirds/pairs/sheet-firstlast-s42.jpg; the message does not lean on it.
+- Open: sulphur's answer to note bbce8f8b289e47d7 (how Flash's correction is fitted); the correction try is redone
+  with that rule then (follow-up in result.json). Nothing else is left.
