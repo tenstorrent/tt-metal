@@ -15,11 +15,17 @@
   staged with link-dest $T/t1757/tree-3dba04a274bc, build a29b7b89691c (on the box).
 - Results: /home/smarton/fasth3/data/flash-4step/{chain,joblogs,out,stage}; pairs in /home/smarton/fasth3/private/flash-4step/.
 
+## State at 16:25 PST 12-13
+- Kit committed (9c3ad42cc034): chain1801.sh, job1801.sh, drive1801.py, cases1801.json, env file. Machine change #10084
+  (my box folder; undo = rm -rf of /mnt/raid/smarton/fasth3-c21u08/t1801; close it after the clips are fetched).
+- Chain launched 16:24 PST: `ttp detach chain1801` in run 7097 (log state/runs/7097/chain1801.log, rc file chain1801.rc);
+  chain log /home/smarton/fasth3/data/flash-4step/chain/chain.log; job logs .../joblogs/; clips .../out/t1801t-served
+  (text) and .../out/t1801e-served (first + last). Exit 0 done, 5 = jobs done but a clip not fetched (start the chain
+  again), 1 stopped (chain/STOPPED says why). A stopped chain is started again with the same command (it adopts).
+- retry_when: /home/smarton/fasth3/tt-metal/tt-project/harness/bin/ttp detach --check /home/smarton/fasth3/tt-metal/tt-project/state/runs/7097/chain1801.rc
+
 ## Next step (exact)
-1. Write chain1801.sh from /tmp/t1801-k/chain1779.sh (fetch with mp4 as /tmp/t1801-chain1781b.sh), killscan, commit.
-2. `ttp machines change add yyz2-c21u08 ...` for the t1801 folder; note job count and box-minutes (2 jobs, ~12 min).
-3. `ttp detach chain1801 --idle-ok "waits on the yyz2-c21u08 lock" -- bash tt-project/t1801/chain1801.sh`.
-4. Note `FLASH4 tree: ...` for task 1792 once a job runs on the device.
-5. Post kit from task 1781's scripts (worktree t1781/tt-project/t1781/): crf 23, flicker, background, luma, VBench
+1. Note `FLASH4 tree: ...` for task 1792 once job t runs on the device (chain.log says "start").
+2. Post kit from task 1781's scripts (worktree t1781/tt-project/t1781/): crf 23, flicker, background, luma, VBench
    (fasth3-score --device --list), audio, pairs, sheets; rows table; notes ROWS/FASTEST/PATHS; note to sulphur; SENT.
-6. Remove the box folder, close the machine change; obligation o885 receipt; result.json with `message`.
+3. Remove the box folder, close machine change #10084; obligation o885 receipt; result.json with `message`.
