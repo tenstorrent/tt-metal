@@ -27,6 +27,10 @@ with 7, 8 or 12 (7 or 8 on Wormhole):
 pytest --disable-warnings models/demos/metal_BERT_large_11/demo/demo.py::test_demo -k BATCH_SIZE
 ```
 
+For each input, the demo logs the context, the question and the answer: the span of the context
+that the model's start and end logits select. It then logs the preprocessing, weight-transfer,
+compile and inference times and the inference throughput in inputs per second.
+
 To answer other questions, replace the entries of `demo/input_data.json`; the demo takes the first
 `BATCH_SIZE` of them.
 
@@ -58,6 +62,15 @@ pytest models/demos/metal_BERT_large_11/tests/test_perf_bert11.py::test_perf_bar
 ```sh
 pytest models/demos/metal_BERT_large_11/tests/test_perf_device_bert.py::test_perf_device_bare_metal_wh
 ```
+
+### Minimum requirements
+
+| | Value |
+|---|---|
+| Chips | 1 (Blackhole P100) |
+| Tensix cores | 2 worker cores (2x1, `TT_METAL_CORE_GRID_OVERRIDE_TODEPRECATE=1,0`), dispatch cores not counted |
+| Peak DRAM | 375.3 MiB, batch 7 or 8 at sequence length 384 (`BFLOAT8_B-SHARDED`) |
+| Layers | full depth: the 2 cores run the whole model, `BERT_NUM_LAYERS` is not needed |
 
 ## Testing
 

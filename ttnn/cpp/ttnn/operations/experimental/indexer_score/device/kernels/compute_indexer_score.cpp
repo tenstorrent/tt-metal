@@ -25,9 +25,11 @@
 #include "indexer_score_metadata.hpp"
 
 #include "ttnn/cpp/ttnn/kernel_lib/untilize_helpers.hpp"
+#include "ttnn/cpp/ttnn/kernel_lib/eltwise/api/chain.hpp"
 #include "indexer_score_common.hpp"                             // shared CB indices, compile-time dims, work-unit walk
 #include "api/compute/experimental/indexer_mul_custom.h"
 #include "block_maxima_pool.hpp"
+#include "pack_row_select.hpp"
 
 // qk subblock height (head rows per DEST pass).
 constexpr uint32_t heads_per_dest_pass = get_compile_time_arg_val(num_common_ct_args);
@@ -290,6 +292,146 @@ inline void mul_phase(uint32_t r, uint32_t slot_base, uint32_t col_base, uint32_
     qk.pop_front(batch_tiles);
 }
 
+// ---------------------------------------------------------------------------------------------------
+// Packer gate (packer_gate): sum_h w[h] * relu(q[h].k^T) with no gate-multiply phase. The reader stores |w|
+// and each (q tile-row, head)'s negative-w rows. relu(|w| x) = |w| relu(x), so q[h] is scaled by |w[h]| once
+// per group (fold_gate_into_q), and the packer relu-packs each matmul pass straight into two L1-accumulated
+// sums: positive-w rows into cb_qk[0, KC), negative-w rows into cb_qk[KC, 2 * KC), the other rows zeroed by
+// row-select packing. The score is their difference (combine_gate_sums).
+// ---------------------------------------------------------------------------------------------------
+
+// Negative-w rows per (q tile-row, head) of the resident group, from the reader's gate sign tile.
+uint32_t gate_negative_rows[q_tiles_per_unit][num_heads];
+
+/** Once per group: cb_q_gated = |w| * q (bf16, per query row), and load the gate signs. */
+inline void fold_gate_into_q() {
+    CircularBuffer q(cb_q);
+    CircularBuffer w(cb_w);
+    CircularBuffer q_gated(cb_q_gated);
+    q.wait_front(q_group_tiles);
+    w.wait_front(w_group_tiles);
+    for (uint32_t r = 0; r < q_tiles_per_unit; ++r) {
+        for (uint32_t head = 0; head < num_heads; ++head) {
+            gate_negative_rows[r][head] = read_tile_value(cb_w, w_sign_tile, r * num_heads + head);
+        }
+    }
+    q_gated.reserve_back(q_group_tiles);
+    pack_relu_config(ReluConfig::none());
+    pack_reconfig_l1_acc(0);
+    // All heads are resident, so grid row r * num_heads + head is both q's (q_row, head) row of head_dim_tiles
+    // tiles and that row's gate tile in cb_w.
+    static_assert(!packer_gate || heads_per_group == num_heads, "packer gate needs all heads resident");
+    namespace ckl = compute_kernel_lib;
+    DataflowBuffer q_dfb(cb_q), w_dfb(cb_w), q_gated_dfb(cb_q_gated);
+    ckl::eltwise_chain(
+        ckl::IterationShape::grid(q_tiles_per_unit * num_heads, head_dim_tiles).block_size(head_dim_tiles),
+        ckl::BinaryFpu<
+            ckl::BinaryFpuOp::Mul,
+            ckl::input(cb_q, ckl::WaitPolicy::None, ckl::PopPolicy::None, ckl::InputTileMapping::Block),
+            ckl::input(
+                cb_w, ckl::BroadcastDim::Col, ckl::WaitPolicy::None, ckl::PopPolicy::None, ckl::InputTileMapping::Col)>{
+            q_dfb, w_dfb},
+        ckl::PackTile<ckl::output(
+            cb_q_gated,
+            ckl::ReservePolicy::None,
+            ckl::PushPolicy::None,
+            ckl::DataFormatReconfig::Enabled,
+            ckl::TileAddressing::Offset)>{q_gated_dfb, 0u});
+    q_gated.push_back(q_group_tiles);
+    q_gated.wait_front(q_group_tiles);
+}
+
+/** Matmul q-row r's heads [head_base, +reduce_heads) against the k chunk, one head x packer_gate_cols
+ *  k-columns per DEST pass, relu-packing each pass's positive-w rows into cb_qk[0, KC) and negative-w rows
+ *  into cb_qk[KC, 2 * KC) (head 0 overwrites, later heads L1-accumulate). */
+inline void packer_gate_row(uint32_t r, uint32_t head_base) {
+    constexpr uint32_t all_rows = 0xFFFFFFFFu;
+    CircularBuffer qk(cb_qk);
+    reconfig_data_format(cb_k, cb_q_gated);  // matmul: srcA <- k (in1), srcB <- q (in0)
+    pack_reconfig_data_format(cb_qk);
+    pack_reconfig_l1_acc(0);
+    matmul_block_init<true /*row_mop*/>(
+        cb_q_gated, cb_k, 1 /*transpose k*/, packer_gate_cols /*ct_dim*/, 1 /*rt_dim*/, head_dim_tiles /*kt_dim*/);
+    pack_relu_config(ReluConfig::zero());
+    pack_row_select_init();
+    qk.reserve_back(2 * k_tiles_per_unit);
+    // Table 0 keeps positive-w rows (packs into cb_qk[0, KC)), table 1 negative-w rows (cb_qk[KC, 2 * KC)).
+    uint32_t table_in_use = 0;  // pack_row_select_init selects table 0
+    uint32_t loaded_negative_rows = 0;
+    for (uint32_t hl = 0; hl < reduce_heads; ++hl) {
+        if (hl == 1) {
+            pack_reconfig_l1_acc(1);
+        }
+        const uint32_t head = head_base + hl;
+        const uint32_t negative_rows = gate_negative_rows[r][head];
+        if (hl == 0 || negative_rows != loaded_negative_rows) {
+            pack_row_select_load(negative_rows);
+            loaded_negative_rows = negative_rows;
+        }
+        // Head 0 writes both sums whole (zero rows included); later heads skip an empty side.
+        const bool pack_table[2] = {hl == 0 || negative_rows != all_rows, hl == 0 || negative_rows != 0};
+        const uint32_t q_base = (r * heads_per_group + head) * head_dim_tiles;
+        for (uint32_t c0 = 0; c0 < k_tiles_per_unit; c0 += packer_gate_cols) {
+            tile_regs_acquire();
+            matmul_block_k<true /*row_mop*/>(
+                cb_q_gated,
+                cb_k,
+                q_base,
+                k_chunk_tile(c0, 0),
+                0,
+                1 /*transpose k*/,
+                packer_gate_cols,
+                1,
+                head_dim_tiles,
+                head_dim_tiles /*k_steps*/,
+                k_tiles_per_unit /*in1_k_stride*/);
+            tile_regs_commit();
+            tile_regs_wait();
+            // Start on the table in use: each switch waits for the packer to drain.
+            for (const uint32_t table : {table_in_use, table_in_use ^ 1}) {
+                if (!pack_table[table]) {
+                    continue;
+                }
+                if (table != table_in_use) {
+                    pack_row_select_use(table);
+                    table_in_use = table;
+                }
+                for (uint32_t i = 0; i < packer_gate_cols; ++i) {
+                    PACK((llk_matmul_pack<DST_ACCUM_MODE, true /*out_of_order*/, PackMode::Default>(
+                        i, cb_qk, 1, table * k_tiles_per_unit + c0 + i)));
+                }
+            }
+            tile_regs_release();
+        }
+    }
+    pack_reconfig_l1_acc(0);
+    pack_row_select_uninit();
+    qk.push_back(2 * k_tiles_per_unit);
+}
+
+/** acc_cb[slot_base + c] = cb_qk[c] - cb_qk[KC + c] for the row's KC columns. */
+inline void combine_gate_sums(uint32_t slot_base) {
+    CircularBuffer qk(cb_qk);
+    pack_relu_config(ReluConfig::none());
+    reconfig_data_format(cb_qk, cb_qk);
+    pack_reconfig_data_format(cb_acc_strip);
+    sub_init(cb_qk, cb_qk);
+    qk.wait_front(2 * k_tiles_per_unit);
+    for (uint32_t c0 = 0; c0 < k_tiles_per_unit; c0 += packer_gate_cols) {
+        tile_regs_acquire();
+        for (uint32_t i = 0; i < packer_gate_cols; ++i) {
+            sub_tiles(cb_qk, cb_qk, c0 + i, k_tiles_per_unit + c0 + i, i);
+        }
+        tile_regs_commit();
+        tile_regs_wait();
+        for (uint32_t i = 0; i < packer_gate_cols; ++i) {
+            pack_tile<true>(i, cb_acc_strip, slot_base + c0 + i);
+        }
+        tile_regs_release();
+    }
+    qk.pop_front(2 * k_tiles_per_unit);
+}
+
 /** PHASE 1+2 fallback for head-streaming / KC==1 (qk_col_batch == 1): each k-col runs accumulate_heads
  *  (matmul + STANDARD bcast-mul per head group). Reads cb_w by index, so wait the gates here. */
 inline void accumulate_row_streaming(uint32_t q_row, uint32_t slot_base) {
@@ -544,8 +686,10 @@ void kernel_main() {
         return;
     }
 
-    matmul_block_init<true /*row_mop*/>(
-        cb_q, cb_k, 1 /*transpose k*/, 1 /*ct_dim*/, heads_per_dest_pass /*rt_dim*/, head_dim_tiles /*kt_dim*/);
+    if constexpr (!packer_gate) {
+        matmul_block_init<true /*row_mop*/>(
+            cb_q, cb_k, 1 /*transpose k*/, 1 /*ct_dim*/, heads_per_dest_pass /*rt_dim*/, head_dim_tiles /*kt_dim*/);
+    }
     CircularBuffer(cb_mask).wait_front(num_mask_tiles);  // never popped
     if constexpr (block_pool || block_max_out) {
         CircularBuffer(cb_scaler).wait_front(1);  // 1.0 reduce-MAX scaler, reused, never popped
@@ -572,6 +716,7 @@ void kernel_main() {
         auto ring_schedule = indexer_ring_schedule::
             for_lane<shard_physical_sp, k_len_tiles, k_tiles_per_unit, schedule_blocks, schedule_cols>(band0);
         const uint32_t group = row_group0 + phase * group_stride;
+        [[maybe_unused]] bool q_gated = false;  // packer gate: |w| * q folded at the group's first unit with work
         for (uint32_t band_i = 0; band_i < band_iters; ++band_i) {
             uint32_t band = band_i;
             uint32_t k_tiles_in_unit = 0;
@@ -605,6 +750,12 @@ void kernel_main() {
             // paths wait the whole chunk here.
             if constexpr (!fuse_single || !fused_stream_k) {
                 k.wait_front(k_chunk_tiles);
+            }
+            if constexpr (packer_gate) {
+                if (!q_gated) {
+                    fold_gate_into_q();
+                    q_gated = true;
+                }
             }
             // Fused single-head: gate resident q by w IN PLACE once per group load (band 0; q is reused
             // across bands, so per-band scaling would compound w). One pass per output plane's head.
@@ -673,14 +824,17 @@ void kernel_main() {
                     for (uint32_t q_row = 0; q_row < q_tiles_per_unit; ++q_row) {
                         // wait q rows 0..q_row only (reader pushes per row), so row 0 runs while row 1
                         // arrives. Cumulative + non-consuming -> immediate once resident; no-op for g>0.
-                        if constexpr (!stream_heads) {
+                        if constexpr (!stream_heads && !packer_gate) {
                             q.wait_front((q_row + 1) * q_row_tiles);
                         }
                         const uint32_t slot_base = q_row * k_tiles_per_unit;
 
                         // PHASE 1 (matmul) + PHASE 2 (mul) per k-col batch (cb_qk holds one batch, so they
                         // alternate); a whole-row batch = one of each per row.
-                        if constexpr (qk_col_batch > 1) {
+                        if constexpr (packer_gate) {
+                            packer_gate_row(q_row, head_base);
+                            combine_gate_sums(slot_base);
+                        } else if constexpr (qk_col_batch > 1) {
                             for (uint32_t col_base = 0; col_base < k_tiles_per_unit; col_base += qk_col_batch) {
                                 const uint32_t cols = (col_base + qk_col_batch <= k_tiles_per_unit)
                                                           ? qk_col_batch
@@ -742,6 +896,11 @@ void kernel_main() {
         CircularBuffer(cb_w).pop_front(w_group_tiles);  // gates waited in the mul/scale phase
         if constexpr (!stream_heads) {
             q.pop_front(q_group_tiles);
+        }
+        if constexpr (packer_gate) {
+            if (q_gated) {
+                CircularBuffer(cb_q_gated).pop_front(q_group_tiles);
+            }
         }
     }
 }

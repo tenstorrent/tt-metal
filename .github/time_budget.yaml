@@ -77,7 +77,7 @@ ttnn:
     bh_p150b_civ2_viommu: 45
     sim_wh_n150: 40
     sim_bh_p150: 40
-    sim_quasar: 25
+    sim_quasar: 27
   sanity:
     wh_n300_civ2: 290
     bh_p100: 545
@@ -413,7 +413,7 @@ models:
     bh_p150: 187  # MiniMax-M3 vision (PR #66232); +45, +40 and +75 TT-DiT VBench device port vs CPU reference: 480p, 720p and I2V sizes (PR #68772)
     bh_p150b_civ2: 5  # GLM-5.3-Flash host suites (PR #64931)
     bh_quietbox_2: 502
-    bh_galaxy: 75
+    bh_galaxy: 85
     bh_sc1: 430  # +20 TT-DiT OpenVDN component unit tests
     bh_sc4: 50
     bh_qb2: 20

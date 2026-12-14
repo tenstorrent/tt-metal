@@ -443,7 +443,7 @@ _ARCH = get_chip_architecture()
 @pytest.mark.quasar
 @pytest.mark.skipif(
     _ARCH != ChipArchitecture.QUASAR or is_4row_arch(),
-    reason="MxFp4_2x GAPOOL reduce is not implemented on this architecture",
+    reason="MxFp4_2x register formats do not exist on the 4-row Quasar variant (no FP4 packing in its source registers)",
 )
 @parametrize(
     register_format_hint=[DataFormat.MxFp4_2x_A, DataFormat.MxFp4_2x_B],
