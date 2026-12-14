@@ -30,7 +30,6 @@ from helpers.llk_params import (
 from helpers.param_config import parametrize
 from helpers.perf.core import create_test_or_perf_config
 from helpers.stimuli_config import StimuliConfig
-from helpers.target_config import TestTargetConfig
 from helpers.test_variant_parameters import (
     DEST_SYNC,
     LOOP_FACTOR,
@@ -49,13 +48,8 @@ INVALID_INDEX = 0xFFFFFFFF  # mark_neginf_indices marker
 SEGMENT_CHUNKS = 32
 COLUMN_ROWS = 64  # elements in one 64-row Dest column of a sequence
 K_VALUES = [512, 1024, 2048]
-# presorted=True feeds each chunk already sorted and skips the local sort, so the other phases run on a backend that
-# cannot execute the local sort (ttsim lacks SFPCONFIG instr_mod1 bit 3, the per-column swap inversion it uses).
+# presorted=True feeds each chunk already sorted and skips the local sort, so the other phases are checked on their own.
 PRESORTED = [False, True]
-_TTSIM_LANE_FLIP_REASON = (
-    "Quasar ttsim does not implement tensix_sfpconfig instr_mod1=8 (per-column swap inversion), which the full local "
-    "sort uses; presorted variants cover the other phases there"
-)
 # Quasar has no UInt32 format: the result leaves Dest as Int32 and is reinterpreted as uint32 here.
 FORMATS = InputOutputFormat(DataFormat.Float16_b, DataFormat.Int32)
 VALUE_FORMAT = DataFormat.Float16_b
@@ -281,12 +275,6 @@ def _variant_kwargs(
     loop_factor=1,
 ):
     """Stimulus and TestConfig kwargs for one variant. Returns (kwargs, rows)."""
-    if (
-        not presorted
-        and sort_mode in (TopKXLSortMode.Dispatch, TopKXLSortMode.Generic)
-        and TestTargetConfig().runs_on_ttsim()
-    ):
-        pytest.skip(_TTSIM_LANE_FLIP_REASON)
     tail_elements = K if tail_elements is None else tail_elements
     tiles_per_seq = _tiles_per_sequence(K)
     fused_region_only = (
