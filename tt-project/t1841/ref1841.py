@@ -103,6 +103,13 @@ ap.add_argument("--noise-dir", default=None,
                 help="task 1420: condition.pt, video.pt and audio.pt made by noise1420.py with the ltx-rt tree's own "
                      "noise call; each takes the place of the authors' own draw of the same name (which is still "
                      "made, so the generator moves as in the authors' run, and is compared with it in the log)")
+ap.add_argument("--noise-own", action="append", default=[],
+                help="task 1841: a draw named here (condition, video, audio) stays the authors' own seeded draw, not "
+                     "read from --noise-dir (the authors' picture reference has a shape the tree never makes)")
+ap.add_argument("--reference-image-short-edge", type=int, default=None,
+                help="task 1841: the official pipeline's config value reference_image_short_edge (2048: every "
+                     "picture reference is resized to that short edge). 768 keeps a 1344x768 picture as it is, "
+                     "which is the size the ltx-rt tree's served mode `match` gives it")
 ap.add_argument("--sdpa-chunk-gb", type=float, default=8.0,
                 help="task 1420: attention over the query rows in chunks whose score matrix stays under this size "
                      "(0: the authors' one call). Same arithmetic per row; see chunked_sdpa")
@@ -329,6 +336,7 @@ text_made_from = dict(
     image_sha256=hashlib.sha256(Path(a.image).read_bytes()).hexdigest() if a.image else None,
     last_image_sha256=hashlib.sha256(Path(a.last_image).read_bytes()).hexdigest() if a.last_image else None,
     num_frames=a.num_frames, height=a.height, width=a.width,
+    **(dict(reference_image_short_edge=a.reference_image_short_edge) if a.reference_image_short_edge is not None else {}),
 )
 
 # ---- text encoder ----
@@ -348,6 +356,12 @@ else:
     conditioner = conditioner_blocks.init_pipeline(a.model, components_manager=None)
     conditioner.load_components(**load_kwargs)
     must_have(conditioner)
+    if a.reference_image_short_edge is not None:
+        was = conditioner.config.reference_image_short_edge
+        conditioner.update_components(reference_image_short_edge=a.reference_image_short_edge)
+        if conditioner.config.reference_image_short_edge != a.reference_image_short_edge:
+            raise SystemExit("--reference-image-short-edge did not reach the conditioner's config")
+        say(f"reference_image_short_edge {was} -> {conditioner.config.reference_image_short_edge}")
     say(f"text encoder loaded in {time.time() - t:.0f}s")
     t = time.time()
     cond_inputs = {p.name for p in conditioner.blocks.inputs if p.name}
@@ -358,6 +372,12 @@ else:
     (out / "text-state.json").write_text(json.dumps(text_made_from, indent=1) + "\n")
     del conditioner
     gc.collect()
+for i, ref in enumerate(state.values.get("normalized_references") or []):
+    # task 1841: the size the official pipeline gave each reference (a picture: its 2048 short edge unless changed)
+    inner = ref.get("value", ref) if isinstance(ref, dict) else ref
+    size = getattr(inner, "shape", None) if hasattr(inner, "shape") else getattr(inner, "size", None)
+    say(f"normalized reference {i}: {type(inner).__name__} {tuple(size) if size is not None and not callable(size) else ''}"
+        f"{' keys ' + str(sorted(ref)) if isinstance(ref, dict) else ''}")
 if a.text_only:
     say(f"--text-only: {text_state} kept (sha256 {hashlib.sha256(text_state.read_bytes()).hexdigest()[:16]}); stopping here")
     (out / "TEXT-DONE").write_text(time.strftime("%Y-%m-%d %H:%M:%S %Z") + "\n")
@@ -394,6 +414,9 @@ if a.which == "flash":
     say(f"flash: base components {names}; transformer {type(flash_transformer).__name__} from {a.weights}; "
         f"{repadded} low-rank linears re-padded to rank multiple 8, feed-forward slices of {FF_CHUNK_TOKENS} tokens")
 must_have(pipe)
+if a.reference_image_short_edge is not None and "reference_image_short_edge" in getattr(pipe, "_config_specs", {}):
+    pipe.update_components(reference_image_short_edge=a.reference_image_short_edge)
+    say(f"reference_image_short_edge of the main pipeline: {pipe.config.reference_image_short_edge}")
 transformer = pipe.transformer_ref if workflow == "ref2va" else pipe.transformer
 say(f"components loaded in {time.time() - t:.0f}s; transformer dtype {next(transformer.parameters()).dtype}; memory {memory()}")
 say(f"clip length limits of the pipeline: min_duration {pipe.min_duration} s (the authors' {MIN_DURATION_OFFICIAL} s"
@@ -483,7 +506,10 @@ def recording_randn(*args, **kwargs):
         order = tuple("condition" if i == 0 else f"condition{i + 1}" for i in range(noised))
     order += ("video", "audio")
     name = order[len(draws)] if len(draws) < len(order) else f"draw{len(draws) + 1}"
-    if a.noise_dir:
+    if a.noise_dir and name in a.noise_own:
+        say(f"noise {name}: the authors' own draw is kept (--noise-own), shape {tuple(value.shape)}")
+        noise_given[name] = dict(sha256=sha(value), own=True)
+    elif a.noise_dir:
         # task 1420: the start noise the ltx-rt tree's own call makes for this seed, in place of the authors' draw
         given = Path(a.noise_dir) / f"{name}.pt"
         if not given.exists():

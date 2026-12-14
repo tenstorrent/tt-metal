@@ -9,7 +9,7 @@ S=$D/stage/fasth3-t1841
 EARLY=${1:-}
 [ "$EARLY" = early ] || [ -e $D/text-voice-s42/TEXT-DONE ] || { echo "no text state yet"; exit 1; }
 mkdir -p $S/bin $S/in/voice $S/seed/voice
-cp $R/job1841.sh $R/guard1841.sh $R/ref1841.py $S/bin/
+cp $R/job1841.sh $R/guard1841.sh $R/ref1841.py $R/chain1841.sh $S/bin/
 cp $S1792/bin/requirements-ref.txt $S1792/bin/modular_model_index.json $S1792/bin/SHA256SUMS.h3-parts $S/bin/
 cp /home/smarton/fasth3/data/flash/SHA256SUMS.ref2va_bf16 $S/bin/
 mkdir -p $S/bin/wpy; cp /home/smarton/fasth3/data/flash/ref2va_bf16/*.py $S/bin/wpy/
@@ -21,5 +21,9 @@ if [ "$EARLY" != early ]; then
   cp $D/text-voice-s42/text-state.pt $D/text-voice-s42/text-state.json $S/seed/voice/
   (cd $S && sha256sum seed/voice/text-state.pt seed/voice/text-state.json) > $S/SEED.sha256
 fi
-(cd $S && find . -type f ! -name MANIFEST.sha256 ! -name SEED.sha256 ! -name DEV.sha256 ! -path './seed/*' ! -path './dev/*' -print0 | sort -z | xargs -0 sha256sum) > $S/MANIFEST.sha256
+if [ -e $D/text-voice-s42-e768/TEXT-DONE ]; then  # arm B: the picture reference at our port's size
+  mkdir -p $S/seed/voice768; cp $D/text-voice-s42-e768/text-state.pt $D/text-voice-s42-e768/text-state.json $S/seed/voice768/
+  (cd $S && sha256sum seed/voice768/text-state.pt seed/voice768/text-state.json) > $S/SEED-voice768.sha256
+fi
+(cd $S && find . -type f ! -name MANIFEST.sha256 ! -name 'SEED*.sha256' ! -name DEV.sha256 ! -path './seed/*' ! -path './dev/*' -print0 | sort -z | xargs -0 sha256sum) > $S/MANIFEST.sha256
 echo "stage: $(grep -c . $S/MANIFEST.sha256) files, $(du -sh $S | cut -f1)"

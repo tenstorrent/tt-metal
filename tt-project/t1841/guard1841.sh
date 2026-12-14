@@ -1,12 +1,12 @@
 #!/bin/bash
 # guard1841.sh PID OUT: beside the float32 render of task 1841 on a box FastH3 shares (from task 1792's guard).
-# The render uses host CPUs only. It appends one line per saved forward to rows-voice.txt (the wake probe reads it).
+# The render uses host CPUs only. It appends one line per saved forward to rows-<arm>.txt (the wake probe reads it).
 # With CHIP_STOP=1, when a process outside FastH3's own folders holds a chip file in 3 looks in a row (30 s apart),
 # it writes the stop file: the rig then leaves between two forwards (exit 75) and its saved forwards stay. With
 # CHIP_STOP=0 chip holders are only logged. Memory use of others is only logged. It ends when the render ends. It
 # stops nothing itself.
 T=$(cd "$(dirname "$0")/.." && pwd); P=${1:?pid of the render}; OUT=${2:?output folder of the render}
-ROWS=$T/rows-voice.txt
+ROWS=$T/rows-$(basename "$OUT" | sed 's/^ref-//; s/-s42$//').txt  # rows-voice.txt, rows-voice768.txt
 say() { echo "[guard1841 $(date -u +%FT%TZ)] $*"; }
 mine() {  # 0 when pid $1 belongs to FastH3's own folders on this box
   local c w; c=$(tr '\0' ' ' < "/proc/$1/cmdline" 2>/dev/null); w=$(readlink "/proc/$1/cwd" 2>/dev/null)

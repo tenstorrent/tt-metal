@@ -5,10 +5,21 @@
 # seed 42, start noise from files made with our device tree's own noise calls). No chip access. Each forward's
 # state is saved (forwardNN.pt), so a rerun resumes after the last saved one. An owner pauses it with an empty file
 # named stop in this folder: the render leaves between two forwards (exit 75).
+# Two arms, by C in the environment (22:30 PST 12-13, after the first render stopped on the shape of the picture's noise):
+#   voice     the authors' code as released: the picture reference at their 2048 short edge (3584x2048, 7168 rows);
+#             its noise is their own seeded draw (--noise-own condition), video and sound noise from our files.
+#   voice768  the picture reference kept at 1344x768 (reference_image_short_edge 768), the size our port's served
+#             mode `match` gives it (1008 rows): all three noise files are ours; the like-for-like forward compare.
+# STOP_AFTER=N: the render leaves (exit 75) once N forwards are saved.
 # From task 1792's job1792.sh. Weights and model parts are read in place (the lane's and task 1793's copies), each
 # hashed against our lists before the first run.
 set -uo pipefail
-C=voice
+C=${C:-voice}
+case $C in
+voice) ARM="--noise-own condition"; SEED=SEED.sha256 ;;
+voice768) ARM="--reference-image-short-edge 768"; SEED=SEED-voice768.sha256 ;;
+*) echo "job1841: no arm named $C"; exit 2 ;;
+esac
 T=$(cd "$(dirname "$0")/.." && pwd); STEPS=${STEPS:-6}; DT=float32
 OUT=$T/ref-$C-s42; CPUS=${CPUS:-32-55}; THREADS=${THREADS:-24}
 L=${LANE:-/mnt/raid/smarton/fasth3-d30u08}; Q=${Q1793:-/mnt/raid/smarton/fasth3-t1793}
@@ -49,7 +60,7 @@ fi
 [ "${1:-}" = setup ] && { say "set-up done"; exit 0; }
 [ -e $OUT/DONE ] && { say "already done"; exit 0; }
 if [ ! -e $OUT/text-state.pt ]; then
-  (cd $T && sha256sum -c --quiet SEED.sha256) || { say "STOP: no text state yet, or it does not hash to SEED.sha256"; exit 6; }
+  (cd $T && sha256sum -c --quiet $SEED) || { say "STOP: no text state yet, or it does not hash to $SEED"; exit 6; }
   cp $T/seed/$C/text-state.* $OUT/
 fi
 [ -e $OUT/text-state.pt ] || { say "STOP: no text state in $T/seed/$C"; exit 6; }
@@ -70,11 +81,12 @@ echo $$ > $OUT/pid; hostname -s > $OUT/node
 export CHIP_STOP=${CHIP_STOP:-0}
 echo "task 1841 (FastH3): CPU-only render ($C), CPUs $CPUS, $THREADS threads, nice 19, pid $$, since $(date -u +%FT%TZ). To pause it: touch $T/stop" > $T/CLAIM.txt
 setsid nohup env CHIP_STOP=$CHIP_STOP bash $T/bin/guard1841.sh $$ $OUT > $T/guard-$C.log 2>&1 < /dev/null &
-say "render: $DT, $STEPS forwards, CPUs $CPUS, $THREADS threads, nice 19, ${avail} GB available; saved forwards: $(ls $OUT/forward??.pt 2>/dev/null | wc -l)"
+say "render ($ARM; leaves after ${STOP_AFTER:-all} forwards): $DT, $STEPS forwards, CPUs $CPUS, $THREADS threads, nice 19, ${avail} GB available; saved forwards: $(ls $OUT/forward??.pt 2>/dev/null | wc -l)"
 exec nice -n 19 taskset -c $CPUS env -i PATH=/usr/bin:/bin HOME=$T/home LANG=C.UTF-8 OMP_NUM_THREADS=$THREADS MKL_NUM_THREADS=$THREADS \
   HF_HUB_OFFLINE=1 HF_HUB_DISABLE_TELEMETRY=1 \
   $T/venv/bin/python -I $T/bin/ref1841.py flash --steps $STEPS --out $OUT \
   --prompt-file $T/in/voice/prompt.txt --reference $T/in/voice/first.png --reference $T/in/voice/voice.wav \
   --seed 42 --height 768 --width 1344 --num-frames 243 --lift-min-duration \
   --hyperflow-src $T/src-flash/repo/src --model $T/model --weights $T/weights \
-  --threads $THREADS --noise-dir $T/noise-$C-s42 --transformer-dtype $DT --block-progress 4 --yield-cmd "cat $T/stop"
+  --threads $THREADS --noise-dir $T/noise-voice-s42 $ARM --transformer-dtype $DT --block-progress 4 \
+  --yield-cmd "test -e $T/stop || test \$(ls $OUT/forward??.pt 2>/dev/null | wc -l) -ge ${STOP_AFTER:-99}"
