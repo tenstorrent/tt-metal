@@ -36,6 +36,7 @@ from models.demos.deepseek_v3_d_p.utils.kv_cache_utils import (
     merged_num_layers,
     populate_kv_chunk_address_table_block_cyclic,
     populate_kv_chunk_address_table_dflash,
+    populate_kv_chunk_address_table_dflash_snapshot,
     populate_kv_chunk_address_table_kda,
 )
 
@@ -75,19 +76,28 @@ def dflash_config_name(kind: str, head_idx: int) -> str:
 DFLASH_LATENT_CONFIG_NAME = "dflash_latent"
 
 
-def dflash_mla_spec(*, num_layers: int, latent_dim: int, stage_layout, tp_deduped: bool) -> dict:
+def dflash_mla_spec(
+    *,
+    num_layers: int,
+    latent_dim: int,
+    stage_layout,
+    tp_deduped: bool,
+    sliding_window: Optional[int] = None,
+) -> dict:
     """The ``dflash_spec`` that routes an MLA drafter into the merged table as :data:`DFLASH_LATENT_CONFIG_NAME`.
 
     ``stage_layout`` is the drafter latent cache's all-gathered ``KvCacheStage`` layout (only the KV-tail rank
     has ``count > 0``; its ``first_layer`` is where the draft rows start on the global layer axis).
     ``tp_deduped`` is the cache's KV-dedup layout, carried as metadata because the rank building the table
-    generally owns no drafter tensor to read it from."""
+    generally owns no drafter tensor to read it from. When ``sliding_window`` is set (e.g. ``1024``),
+    the drafter cache is a replicated ``sliding_window``-token circular ring published as ``Snapshot``."""
     return {
         "kind": "mla",
         "num_layers": int(num_layers),
         "latent_dim": int(latent_dim),
         "stage_layout": stage_layout,
         "tp_deduped": bool(tp_deduped),
+        "sliding_window": int(sliding_window) if sliding_window is not None else None,
     }
 
 
@@ -567,7 +577,8 @@ def _build_and_serialize_merged_kv_chunk_table(
                 f"drafter latent stage starts at layer {owning[0]['first_layer']} but the table places the draft "
                 f"rows at {dflash_first_layer}"
             )
-        if dflash_latent["tp_deduped"] != kv_dedup:
+        sliding_window = dflash_latent.get("sliding_window")
+        if sliding_window is None and dflash_latent["tp_deduped"] != kv_dedup:
             # One device-group layout per table: populate_kv_chunk_address_table_block_cyclic registers groups
             # per (row[, col]); mixing layouts would be expressible, but nothing reads it that way today.
             raise RuntimeError(
@@ -576,10 +587,12 @@ def _build_and_serialize_merged_kv_chunk_table(
             )
         cfg = disagg.KvChunkAddressTableConfig()
         cfg.num_layers = dflash_first_layer + dflash_latent["num_layers"]
-        cfg.max_sequence_length = seq_len
+        cfg.max_sequence_length = sliding_window if sliding_window is not None else seq_len
         cfg.num_slots = num_users
         cfg.chunk_n_tokens = NUM_CONTIGUOUS_TOKENS_IN_DRAM_BANK
         cfg.chunk_size_bytes = (dflash_latent["latent_dim"] // _TILE_DIM) * _BFP8_TILE_BYTES  # always bf8/TILE
+        if sliding_window is not None:
+            cfg.tensor_type = disagg.KvChunkTensorType.Snapshot
         configs[DFLASH_LATENT_CONFIG_NAME] = cfg
 
     # Widen the index config to the layer axis before the table is built (extents are fixed at construction).
@@ -648,23 +661,34 @@ def _build_and_serialize_merged_kv_chunk_table(
             )
 
     if dflash_latent is not None:
-        # The verifier's block-cyclic walk, driven by the gathered layout: the stage's first_layer already is
-        # the global row (dflash_first_layer + i), so no layer_rows map. tt_kvpe_cache is unused on this path.
-        populate_kv_chunk_address_table_block_cyclic(
-            lookup_table=table,
-            config=configs[DFLASH_LATENT_CONFIG_NAME],
-            mesh_device=mesh_device,
-            mesh_shape=mesh_shape,
-            seq_len=seq_len,
-            sp_axis=sp_axis,
-            tt_kvpe_cache=None,
-            chunk_size_bytes=configs[DFLASH_LATENT_CONFIG_NAME].chunk_size_bytes,
-            num_users=num_users,
-            config_id=table.config_id_of(DFLASH_LATENT_CONFIG_NAME),
-            stage_layout=dflash_latent["stage_layout"],
-            chunk_size_global=chunk_size_global,
-            tp_axis=tp_axis if kv_dedup else None,
-        )
+        sliding_window = dflash_latent.get("sliding_window")
+        if sliding_window is not None:
+            populate_kv_chunk_address_table_dflash_snapshot(
+                lookup_table=table,
+                ring_size=sliding_window,
+                chunk_size_bytes=configs[DFLASH_LATENT_CONFIG_NAME].chunk_size_bytes,
+                num_users=num_users,
+                config_id=table.config_id_of(DFLASH_LATENT_CONFIG_NAME),
+                stage_layout=dflash_latent["stage_layout"],
+            )
+        else:
+            # The verifier's block-cyclic walk, driven by the gathered layout: the stage's first_layer already is
+            # the global row (dflash_first_layer + i), so no layer_rows map. tt_kvpe_cache is unused on this path.
+            populate_kv_chunk_address_table_block_cyclic(
+                lookup_table=table,
+                config=configs[DFLASH_LATENT_CONFIG_NAME],
+                mesh_device=mesh_device,
+                mesh_shape=mesh_shape,
+                seq_len=seq_len,
+                sp_axis=sp_axis,
+                tt_kvpe_cache=None,
+                chunk_size_bytes=configs[DFLASH_LATENT_CONFIG_NAME].chunk_size_bytes,
+                num_users=num_users,
+                config_id=table.config_id_of(DFLASH_LATENT_CONFIG_NAME),
+                stage_layout=dflash_latent["stage_layout"],
+                chunk_size_global=chunk_size_global,
+                tp_axis=tp_axis if kv_dedup else None,
+            )
 
     for name, (kind, spec) in kda_configs.items():
         populate_kv_chunk_address_table_kda(

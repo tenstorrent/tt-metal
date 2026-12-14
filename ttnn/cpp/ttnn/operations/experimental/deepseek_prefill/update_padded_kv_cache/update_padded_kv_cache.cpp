@@ -75,4 +75,46 @@ ttnn::Tensor update_padded_kv_cache(
         input_rows);
 }
 
+ttnn::Tensor write_sliding_window_kv_cache(
+    const ttnn::Tensor& cache,
+    const ttnn::Tensor& input,
+    uint32_t slot_idx,
+    uint32_t layer_idx,
+    uint32_t num_layers,
+    uint32_t kv_actual_global,
+    uint32_t valid_global) {
+    return ttnn::prim::write_sliding_window_kv_cache(
+        cache,
+        input,
+        /*slot_idx_tensor=*/std::nullopt,
+        /*kv_actual_global_tensor=*/std::nullopt,
+        /*valid_global_tensor=*/std::nullopt,
+        slot_idx,
+        kv_actual_global,
+        valid_global,
+        layer_idx,
+        num_layers);
+}
+
+ttnn::Tensor write_sliding_window_kv_cache(
+    const ttnn::Tensor& cache,
+    const ttnn::Tensor& input,
+    const ttnn::Tensor& slot_idx,
+    const ttnn::Tensor& kv_actual_global,
+    const ttnn::Tensor& valid_global,
+    uint32_t layer_idx,
+    uint32_t num_layers) {
+    return ttnn::prim::write_sliding_window_kv_cache(
+        cache,
+        input,
+        slot_idx,
+        kv_actual_global,
+        valid_global,
+        /*slot_idx=*/0,
+        /*kv_actual_global=*/0,
+        /*valid_global=*/0,
+        layer_idx,
+        num_layers);
+}
+
 }  // namespace ttnn::operations::experimental::deepseek_prefill::update_padded_kv_cache

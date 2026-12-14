@@ -976,6 +976,258 @@ void UpdatePaddedKvCacheDeviceOperation::MeshWorkloadFactory::override_runtime_a
     }
 }
 
+namespace {
+
+constexpr auto kRingWriterKernelPath =
+    "ttnn/cpp/ttnn/operations/experimental/deepseek_prefill/update_padded_kv_cache/device/kernels/dataflow/"
+    "write_sliding_window_kv_cache.cpp";
+constexpr uint32_t kRingSrcCbIndex = 0;
+constexpr uint32_t kRingDstCbIndex = 1;
+constexpr uint32_t kRingMetaCbIndex = 2;
+constexpr uint32_t kRingMetadataBytes = 16;
+constexpr uint32_t kRingSlotArg = 4;
+constexpr uint32_t kRingKvActualArg = 5;
+constexpr uint32_t kRingValidArg = 6;
+
+using RingOp = WriteSlidingWindowKvCacheDeviceOperation;
+
+bool ring_has_metadata(const RingOp::tensor_args_t& tensor_args) { return tensor_args.slot_idx.has_value(); }
+
+std::array<uint32_t, 3> ring_metadata_args(
+    const RingOp::operation_attributes_t& args, const RingOp::tensor_args_t& tensor_args) {
+    if (ring_has_metadata(tensor_args)) {
+        return {
+            tensor_args.slot_idx->mesh_buffer().address(),
+            tensor_args.kv_actual_global->mesh_buffer().address(),
+            tensor_args.valid_global->mesh_buffer().address(),
+        };
+    }
+    return {args.slot_idx, args.kv_actual_global, args.valid_global};
+}
+
+void validate_ring_structure(const RingOp::operation_attributes_t& args, const RingOp::tensor_args_t& tensor_args) {
+    const auto& cache = tensor_args.cache;
+    const auto& input = tensor_args.input;
+    TT_FATAL(
+        cache.storage_type() == StorageType::DEVICE && input.storage_type() == StorageType::DEVICE,
+        "write_sliding_window_kv_cache requires device tensors");
+    TT_FATAL(cache.device() == input.device(), "cache and input must be on the same device");
+    TT_FATAL(
+        cache.layout() == Layout::TILE && input.layout() == Layout::TILE,
+        "write_sliding_window_kv_cache requires TILE layout");
+    TT_FATAL(
+        cache.dtype() == DataType::BFLOAT8_B && input.dtype() == DataType::BFLOAT8_B,
+        "write_sliding_window_kv_cache requires bfloat8_b tensors (got cache={}, input={})",
+        cache.dtype(),
+        input.dtype());
+    const auto& cshape = cache.padded_shape();
+    const auto& ishape = input.padded_shape();
+    TT_FATAL(cshape.rank() == 4 && cshape[1] == 1, "cache must be [entries, 1, ring_size, width], got {}", cshape);
+    TT_FATAL(
+        ishape.rank() == 4 && ishape[0] == 1 && ishape[1] == 1,
+        "input must be [1, 1, chunk_size, width], got {}",
+        ishape);
+    TT_FATAL(cshape[-1] == ishape[-1], "cache width {} != input width {}", cshape[-1], ishape[-1]);
+    TT_FATAL(
+        cshape[-1] % TILE_WIDTH == 0 && cshape[-2] >= TILE_HEIGHT && cshape[-2] % TILE_HEIGHT == 0 &&
+            ishape[-2] >= TILE_HEIGHT && ishape[-2] % TILE_HEIGHT == 0,
+        "write_sliding_window_kv_cache requires 32-aligned dims (cache={}, input={})",
+        cshape,
+        ishape);
+    TT_FATAL(
+        args.num_layers > 0 && args.layer_idx < args.num_layers && cshape[0] % args.num_layers == 0,
+        "layer_idx {} / num_layers {} incompatible with cache entries {}",
+        args.layer_idx,
+        args.num_layers,
+        cshape[0]);
+    const bool has_slot = tensor_args.slot_idx.has_value();
+    const bool has_actual = tensor_args.kv_actual_global.has_value();
+    const bool has_valid = tensor_args.valid_global.has_value();
+    TT_FATAL(
+        has_slot == has_actual && has_slot == has_valid,
+        "write_sliding_window_kv_cache metadata tensors (slot_idx, kv_actual_global, valid_global) must all be "
+        "present or all absent");
+}
+
+void validate_ring_runtime(const RingOp::operation_attributes_t& args, const RingOp::tensor_args_t& tensor_args) {
+    const auto& cache = tensor_args.cache;
+    if (ring_has_metadata(tensor_args)) {
+        const auto& meta_mem = tensor_args.slot_idx->memory_config();
+        validate_kv_cache_metadata_tensor(*tensor_args.slot_idx, cache, meta_mem, "slot_idx");
+        validate_kv_cache_metadata_tensor(*tensor_args.kv_actual_global, cache, meta_mem, "kv_actual_global");
+        validate_kv_cache_metadata_tensor(*tensor_args.valid_global, cache, meta_mem, "valid_global");
+    } else {
+        const uint32_t num_slots = cache.padded_shape()[0] / args.num_layers;
+        TT_FATAL(args.slot_idx < num_slots, "slot_idx {} out of range [0, {})", args.slot_idx, num_slots);
+        TT_FATAL(
+            args.kv_actual_global % TILE_HEIGHT == 0,
+            "kv_actual_global ({}) must be 32-token tile-aligned",
+            args.kv_actual_global);
+    }
+}
+
+}  // namespace
+
+RingOp::program_factory_t RingOp::select_program_factory(const operation_attributes_t&, const tensor_args_t&) {
+    return MeshWorkloadFactory{};
+}
+
+void RingOp::validate_on_program_cache_miss(const operation_attributes_t& args, const tensor_args_t& tensor_args) {
+    validate_ring_structure(args, tensor_args);
+    validate_ring_runtime(args, tensor_args);
+}
+
+void RingOp::validate_on_program_cache_hit(const operation_attributes_t& args, const tensor_args_t& tensor_args) {
+    validate_ring_runtime(args, tensor_args);
+}
+
+RingOp::spec_return_value_t RingOp::compute_output_specs(
+    const operation_attributes_t&, const tensor_args_t& tensor_args) {
+    return tensor_args.cache.tensor_spec();
+}
+
+RingOp::topology_return_value_t RingOp::compute_output_topologies(
+    const operation_attributes_t&, const tensor_args_t& tensor_args) {
+    return {tensor_args.cache.tensor_topology()};
+}
+
+RingOp::tensor_return_value_t RingOp::create_output_tensors(
+    const operation_attributes_t&, const tensor_args_t& tensor_args) {
+    return tensor_args.cache;
+}
+
+ttsl::hash::hash_t RingOp::compute_program_hash(const operation_attributes_t& args, const tensor_args_t& tensor_args) {
+    const auto& cache = tensor_args.cache;
+    const auto& input = tensor_args.input;
+    const bool has_meta = ring_has_metadata(tensor_args);
+    return tt::tt_metal::operation::hash_operation<RingOp>(
+        args.layer_idx,
+        args.num_layers,
+        has_meta,
+        cache.dtype(),
+        cache.layout(),
+        cache.memory_config(),
+        cache.padded_shape(),
+        input.dtype(),
+        input.layout(),
+        input.memory_config(),
+        input.padded_shape(),
+        has_meta ? std::optional<MemoryConfig>{tensor_args.slot_idx->memory_config()} : std::nullopt);
+}
+
+tt::tt_metal::ProgramDescriptor RingOp::ProgramFactory::create_descriptor(
+    const operation_attributes_t& args,
+    const tensor_args_t& tensor_args,
+    tensor_return_value_t&,
+    const std::optional<ttnn::MeshCoordinate>&) {
+    const auto& cache = tensor_args.cache;
+    const auto& input = tensor_args.input;
+    auto* device = cache.device();
+    const bool has_meta = ring_has_metadata(tensor_args);
+    const uint32_t Wt = cache.padded_shape()[-1] / TILE_WIDTH;
+    const uint32_t cache_Ht = cache.padded_shape()[-2] / TILE_HEIGHT;
+    const uint32_t input_Ht = input.padded_shape()[-2] / TILE_HEIGHT;
+    const uint32_t tile_bytes = cache.mesh_buffer().aligned_page_size();
+
+    auto [num_cores, all_cores, core_group_1, core_group_2, cols_g1, cols_g2] =
+        tt::tt_metal::split_work_to_cores(device->compute_with_storage_grid_size(), Wt, /*row_wise=*/true);
+
+    tt::tt_metal::ProgramDescriptor desc;
+    const auto data_fmt = datatype_to_dataformat_converter(cache.dtype());
+    desc.cbs.push_back(CBDescriptor{
+        .total_size = tile_bytes,
+        .core_ranges = all_cores,
+        .format_descriptors = {{CBFormatDescriptor{
+            .buffer_index = kRingSrcCbIndex,
+            .data_format = data_fmt,
+            .page_size = tile_bytes,
+        }}},
+    });
+    desc.cbs.push_back(CBDescriptor{
+        .total_size = tile_bytes,
+        .core_ranges = all_cores,
+        .format_descriptors = {{CBFormatDescriptor{
+            .buffer_index = kRingDstCbIndex,
+            .data_format = data_fmt,
+            .page_size = tile_bytes,
+        }}},
+    });
+    if (has_meta) {
+        desc.cbs.push_back(CBDescriptor{
+            .total_size = kRingMetadataBytes,
+            .core_ranges = all_cores,
+            .format_descriptors = {{CBFormatDescriptor{
+                .buffer_index = kRingMetaCbIndex,
+                .data_format = tt::DataFormat::UInt32,
+                .page_size = kRingMetadataBytes,
+            }}},
+        });
+    }
+
+    KernelDescriptor kernel;
+    kernel.kernel_source = kRingWriterKernelPath;
+    kernel.source_type = KernelDescriptor::SourceType::FILE_PATH;
+    kernel.core_ranges = all_cores;
+    kernel.config = ReaderConfigDescriptor{};
+    kernel.compile_time_args = {kRingSrcCbIndex, kRingDstCbIndex, has_meta ? 1u : 0u, kRingMetaCbIndex};
+    TensorAccessorArgs(input.buffer()).append_to(kernel.compile_time_args);
+    TensorAccessorArgs(cache.buffer()).append_to(kernel.compile_time_args);
+    if (has_meta) {
+        TensorAccessorArgs(tensor_args.slot_idx->buffer()).append_to(kernel.compile_time_args);
+    }
+
+    const auto [arg4, arg5, arg6] = ring_metadata_args(args, tensor_args);
+    kernel.emplace_common_runtime_args({
+        args.layer_idx,
+        args.num_layers,
+        Wt,
+        cache_Ht,
+        arg4,
+        arg5,
+        arg6,
+        input_Ht,
+    });
+    kernel.emplace_common_runtime_args({input.buffer()});
+    kernel.emplace_common_runtime_args({cache.buffer()});
+
+    const uint32_t g1_cores = core_group_1.num_cores();
+    uint32_t col = 0;
+    uint32_t core_idx = 0;
+    for (const auto& core : corerange_to_cores(all_cores, num_cores, /*row_wise=*/true)) {
+        const uint32_t count = (core_idx < g1_cores) ? cols_g1 : cols_g2;
+        kernel.emplace_runtime_args(core, {col, count});
+        col += count;
+        ++core_idx;
+    }
+    desc.kernels.push_back(std::move(kernel));
+    return desc;
+}
+
+RingOp::MeshWorkloadFactory::cached_mesh_workload_t RingOp::MeshWorkloadFactory::create_mesh_workload(
+    const operation_attributes_t& args,
+    const ttnn::MeshCoordinateRangeSet& tensor_coords,
+    const tensor_args_t& tensor_args,
+    tensor_return_value_t& output) {
+    return descriptor_adapter_t::create_mesh_workload(args, tensor_coords, tensor_args, output);
+}
+
+void RingOp::MeshWorkloadFactory::override_runtime_arguments(
+    cached_mesh_workload_t& cached_workload,
+    const operation_attributes_t& args,
+    const tensor_args_t& tensor_args,
+    tensor_return_value_t& output) {
+    descriptor_adapter_t::apply_descriptor(cached_workload, args, tensor_args, output);
+    constexpr uint32_t kKernelHandle = 0;
+    const auto [arg4, arg5, arg6] = ring_metadata_args(args, tensor_args);
+    for (auto& [range, program] : cached_workload.workload.get_programs()) {
+        auto& common = GetCommonRuntimeArgs(program, kKernelHandle);
+        TT_FATAL(kRingValidArg < common.size(), "write_sliding_window_kv_cache kernel missing metadata args");
+        common[kRingSlotArg] = arg4;
+        common[kRingKvActualArg] = arg5;
+        common[kRingValidArg] = arg6;
+    }
+}
+
 }  // namespace ttnn::operations::experimental::deepseek_prefill::update_padded_kv_cache
 
 namespace ttnn::prim {
@@ -1018,6 +1270,36 @@ ttnn::Tensor update_padded_kv_cache(
         .valid_global = valid_global_tensor,
         .rope = rope,
         .scales = scales,
+    };
+    return ttnn::device_operation::launch<OperationType>(attrs, tensor_args);
+}
+
+ttnn::Tensor write_sliding_window_kv_cache(
+    const ttnn::Tensor& cache,
+    const ttnn::Tensor& input,
+    const std::optional<ttnn::Tensor>& slot_idx_tensor,
+    const std::optional<ttnn::Tensor>& kv_actual_global_tensor,
+    const std::optional<ttnn::Tensor>& valid_global_tensor,
+    uint32_t slot_idx,
+    uint32_t kv_actual_global,
+    uint32_t valid_global,
+    uint32_t layer_idx,
+    uint32_t num_layers) {
+    using OperationType = ttnn::operations::experimental::deepseek_prefill::update_padded_kv_cache::
+        WriteSlidingWindowKvCacheDeviceOperation;
+    auto attrs = OperationType::operation_attributes_t{
+        .slot_idx = slot_idx,
+        .kv_actual_global = kv_actual_global,
+        .valid_global = valid_global,
+        .layer_idx = layer_idx,
+        .num_layers = num_layers,
+    };
+    auto tensor_args = OperationType::tensor_args_t{
+        .cache = cache,
+        .input = input,
+        .slot_idx = slot_idx_tensor,
+        .kv_actual_global = kv_actual_global_tensor,
+        .valid_global = valid_global_tensor,
     };
     return ttnn::device_operation::launch<OperationType>(attrs, tensor_args);
 }

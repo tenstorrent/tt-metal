@@ -541,3 +541,34 @@ def test_separate_segment_zero_copy_d2d_handoff_and_in_place_finalize(monkeypatc
     assert drafter.export_partial(in_place=True) is accum
     assert added == [(accum, partial_in, accum)]
     assert partial_in not in deallocated
+
+
+def test_uniform_sliding_window_and_snapshot_spec(monkeypatch):
+    """DFlashDrafterConfig.uniform_sliding_window returns 1024 only when every layer shares the same
+    positive window, and dflash_mla_spec carries sliding_window for Snapshot table export."""
+    from dataclasses import replace
+
+    from models.demos.deepseek_v3_d_p.tt.dflash_prefill.dflash_drafter_config import kimi_k3_1_dflash2_mla_config
+    from models.demos.deepseek_v3_d_p.tt.runners.kv_chunk_table import dflash_mla_spec
+    from models.demos.deepseek_v3_d_p.tt.tt_prefill_runtime import TtPrefillRuntime
+
+    cfg = kimi_k3_1_dflash2_mla_config()
+    assert cfg.uniform_sliding_window == 1024
+    assert TtPrefillRuntime._dflash_sliding_window(cfg) == 1024
+
+    mixed = replace(cfg, layer_sliding_windows=(1024, 1024, 1024, 1024, None))
+    assert mixed.uniform_sliding_window is None
+
+    monkeypatch.setenv("PREFILL_DFLASH_LINEAR_CACHE", "1")
+    assert TtPrefillRuntime._dflash_sliding_window(cfg) is None
+    monkeypatch.delenv("PREFILL_DFLASH_LINEAR_CACHE")
+
+    spec = dflash_mla_spec(
+        num_layers=cfg.num_hidden_layers,
+        latent_dim=cfg.latent_dim,
+        stage_layout=[],
+        tp_deduped=True,
+        sliding_window=cfg.uniform_sliding_window,
+    )
+    assert spec["sliding_window"] == 1024
+    assert spec["kind"] == "mla"

@@ -236,7 +236,10 @@ class TtDFlashMlaDrafter(TtDFlashDrafter):
         assert (
             latent_cache.shape[-1] == cfg.latent_dim
         ), f"latent cache row width {latent_cache.shape[-1]} != kv_lora_rank + qk_rope_head_dim = {cfg.latent_dim}"
-        self._check_cache_dedup(latent_cache)
+        ring_window = cfg.uniform_sliding_window
+        is_sliding_ring = ring_window is not None and latent_cache.shape[2] == ring_window
+        if not is_sliding_ring:
+            self._check_cache_dedup(latent_cache)
 
         target_hidden = self._context_feature(kv_actual_global, actual_end=actual_end, metadata=metadata)
         seq = target_hidden.shape[2]
@@ -274,14 +277,46 @@ class TtDFlashMlaDrafter(TtDFlashDrafter):
             row = ttnn.concat([c_kv_normed, k_pe_roped], dim=-1)  # [1, 1, seq, 576]
             ttnn.deallocate(c_kv_normed)
             ttnn.deallocate(k_pe_roped)
-            # update_padded_kv_cache FATALs on a dtype mismatch; the cache is bf8 (as the decode cache).
+            # update_padded_kv_cache / write_sliding_window_kv_cache require matching bfloat8_b dtype.
             if row.dtype != latent_cache.dtype:
                 cast = ttnn.typecast(row, latent_cache.dtype)
                 ttnn.deallocate(row)
                 row = cast
-            self._write_cache(
-                latent_cache, row, i, slot_idx, kv_actual_global, actual_end, metadata, tp_axis=self.kv_tp_axis
-            )
+            if is_sliding_ring:
+                gathered = (
+                    ttnn.all_gather(
+                        row, dim=2, cluster_axis=self.sp_axis, num_links=self.num_links, topology=self.topology
+                    )
+                    if self.sp_factor > 1
+                    else row
+                )
+                if metadata is not None:
+                    ttnn.experimental.deepseek_prefill.write_sliding_window_kv_cache(
+                        latent_cache,
+                        gathered,
+                        metadata[0],  # slot_idx
+                        metadata[1],  # kv_actual_global
+                        metadata[2],  # valid_global
+                        layer_idx=i,
+                        num_layers=L,
+                    )
+                else:
+                    valid_end = actual_end if actual_end is not None else kv_actual_global + self.chunk_size
+                    ttnn.experimental.deepseek_prefill.write_sliding_window_kv_cache(
+                        latent_cache,
+                        gathered,
+                        slot_idx=slot_idx,
+                        layer_idx=i,
+                        num_layers=L,
+                        kv_actual_global=kv_actual_global,
+                        valid_global=valid_end,
+                    )
+                if gathered is not row:
+                    ttnn.deallocate(gathered)
+            else:
+                self._write_cache(
+                    latent_cache, row, i, slot_idx, kv_actual_global, actual_end, metadata, tp_axis=self.kv_tp_axis
+                )
             ttnn.deallocate(row)
             self._ack_layer(i, d2h_service, metadata_msg, on_layer_complete, layer_ack_base, trace_controller)
         if target_hidden_in is not target_hidden:

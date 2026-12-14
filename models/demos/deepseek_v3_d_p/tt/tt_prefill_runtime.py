@@ -52,6 +52,7 @@ from models.demos.deepseek_v3_d_p.utils.kv_cache_utils import (
     MlaKvCacheFormat,
     allocate_dflash_kv_cache,
     allocate_dflash_mla_kv_cache,
+    allocate_dflash_mla_sliding_window_kv_cache,
 )
 from models.demos.deepseek_v3_d_p.utils.sub_device_trace import SubDeviceTraceController
 from models.demos.deepseek_v3_d_p.utils.weight_cache_dump import per_rank_cache_dumps
@@ -674,15 +675,24 @@ class TtPrefillRuntime:
 
         # Only the last rank finalizes the drafter KV → allocate the caller-owned context caches it fills.
         if self.config.is_last_rank and dcfg.is_mla:
-            self._dflash_latent_cache = allocate_dflash_mla_kv_cache(
-                self.mesh_device,
-                dcfg,
-                dflash_seq,  # max_seq_len — MUST match the drafter's cache_seq/rope (see note above)
-                sp_axis=self.config.sp_axis,
-                tp_axis=self.config.tp_axis,
-                num_users=self.config.num_users,
-                tp_shard_kv=self._dflash_tp_shard_kv(),
-            )
+            ring_window = self._dflash_sliding_window(dcfg)
+            if ring_window is not None:
+                self._dflash_latent_cache = allocate_dflash_mla_sliding_window_kv_cache(
+                    self.mesh_device,
+                    dcfg,
+                    ring_window,
+                    num_users=self.config.num_users,
+                )
+            else:
+                self._dflash_latent_cache = allocate_dflash_mla_kv_cache(
+                    self.mesh_device,
+                    dcfg,
+                    dflash_seq,  # max_seq_len — MUST match the drafter's cache_seq/rope (see note above)
+                    sp_axis=self.config.sp_axis,
+                    tp_axis=self.config.tp_axis,
+                    num_users=self.config.num_users,
+                    tp_shard_kv=self._dflash_tp_shard_kv(),
+                )
         elif self.config.is_last_rank:
             self._dflash_k_cache, self._dflash_v_cache = allocate_dflash_kv_cache(
                 self.mesh_device,
@@ -2867,6 +2877,13 @@ class TtPrefillRuntime:
         }
         return stage_layouts, None, dflash_spec, dflash_first_layer
 
+    @staticmethod
+    def _dflash_sliding_window(dcfg: DFlashDrafterConfig) -> Optional[int]:
+        """Return the uniform sliding-window ring size (e.g. 1024) unless forced back to linear full-history."""
+        if os.environ.get("PREFILL_DFLASH_LINEAR_CACHE", "0") == "1":
+            return None
+        return dcfg.uniform_sliding_window
+
     def _dflash_mla_table_args(self, stage_layouts, n_block_cyclic: int, dflash_first_layer: int):
         """MLA drafter half of ``_dflash_table_args``: one latent stage (not K and V), always passed to the builder
         as a metadata spec (``dflash_mla_spec``) so single- and multi-rank runs take the same populate path."""
@@ -2896,6 +2913,7 @@ class TtPrefillRuntime:
             latent_dim=dcfg.latent_dim,
             stage_layout=latent_layout,
             tp_deduped=self._dflash_tp_shard_kv(),
+            sliding_window=self._dflash_sliding_window(dcfg),
         )
         return stage_layouts, None, spec, dflash_first_layer
 

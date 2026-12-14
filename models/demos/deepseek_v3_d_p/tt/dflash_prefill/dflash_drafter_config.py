@@ -92,6 +92,17 @@ class DFlashDrafterConfig:
         return self.attention_mode == "mla"
 
     @property
+    def uniform_sliding_window(self) -> Optional[int]:
+        """Shared sliding window (tokens) when every draft layer uses the same sliding window, else None."""
+        if (
+            self.layer_sliding_windows
+            and all(w is not None and w > 0 for w in self.layer_sliding_windows)
+            and len(set(self.layer_sliding_windows)) == 1
+        ):
+            return int(self.layer_sliding_windows[0])
+        return None
+
+    @property
     def kv_dim(self) -> int:
         return self.num_key_value_heads * self.head_dim  # 8 * 128 = 1024
 
