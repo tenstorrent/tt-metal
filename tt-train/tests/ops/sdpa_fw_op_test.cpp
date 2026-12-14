@@ -596,6 +596,10 @@ struct SDPATestConfig {
     // (run_split_vs_unsplit's uncut arm), where the references cost more than the device runs and their
     // own drift is tracked elsewhere.
     bool check_against_references = true;
+    // false: hold the kernel to the float reference only, without building the composite. The composite is
+    // ttnn ops on this shape, so every new shape compiles their kernels; run_split_vs_unsplit turns it off
+    // because its split arm is also held to the uncut kernel, far tighter than the composite's tolerance.
+    bool check_against_composite = true;
     std::optional<uint32_t> seed;  // input RNG seed; unset = fresh from the context generator
     float result_atol = 2e-2F;
     float result_rtol = 2e-2F;
@@ -757,10 +761,14 @@ void run_sdpa_test(
 
     // Run composite SDPA implementation with split tensors - output is (B, H, S, D)
     // Composite always needs the mask tensor for comparison (even when kernel generates it on-the-fly)
-    auto attn_mask_device = core::from_xtensor(attn_mask_tensor, &autograd::ctx().get_device());
-    auto composite_result_split = composite_sdpa_fw(query, key, value, attn_mask_device, kernel_gate);
-    xt::xarray<float> composite_result_xtensor = core::to_xtensor(composite_result_split[0]);  // Already (B, H, S, D)
-    xt::xarray<float> composite_interm_xtensor = core::to_xtensor(composite_result_split[1]);
+    xt::xarray<float> composite_result_xtensor;
+    xt::xarray<float> composite_interm_xtensor;
+    if (config.check_against_composite) {
+        auto attn_mask_device = core::from_xtensor(attn_mask_tensor, &autograd::ctx().get_device());
+        auto composite_result_split = composite_sdpa_fw(query, key, value, attn_mask_device, kernel_gate);
+        composite_result_xtensor = core::to_xtensor(composite_result_split[0]);  // Already (B, H, S, D)
+        composite_interm_xtensor = core::to_xtensor(composite_result_split[1]);
+    }
 
     // Run float reference implementation with split tensors - now outputs (B, H, S, D) format
     auto [float_result, float_intermediates] =
@@ -840,8 +848,6 @@ void run_sdpa_test(
     // All results are now in split format (B, H, S, D) - heads NOT fused
     // Shape validation - all should be in split format (B, H, S, D)
     ASSERT_EQ(result_xtensor.shape(), float_result.shape()) << "Kernel result shape mismatch in " << config.test_name;
-    ASSERT_EQ(composite_result_xtensor.shape(), float_result.shape())
-        << "Composite result shape mismatch in " << config.test_name;
     if (return_intermediates) {
         ASSERT_EQ(interm_xtensor.shape(), float_intermediates.shape())
             << "Intermediate shape mismatch in " << config.test_name;
@@ -855,12 +861,7 @@ void run_sdpa_test(
         }
     }
 
-    // Compute MSE for validation
-    float mse_kernel_vs_composite = compute_mse(result_xtensor, composite_result_xtensor);
-    float mse_kernel_vs_float = compute_mse(result_xtensor, float_result);
-    float mse_composite_vs_float = compute_mse(composite_result_xtensor, float_result);
-    float mse_kernel_vs_composite_interm =
-        return_intermediates ? compute_mse(interm_xtensor, composite_interm_xtensor) : 0.0F;
+    const float mse_kernel_vs_float = compute_mse(result_xtensor, float_result);
 
     // Scale checks against the float reference. The elementwise tolerances cannot see a uniform few-percent
     // error (a 4% scale error on |O| <= 1 passes atol + rtol 2e-2; a 10% error in the softmax sum moves the
@@ -878,6 +879,24 @@ void run_sdpa_test(
             EXPECT_LT(lse_abs, kLseAbsBound) << "LSE against the float reference in " << config.test_name;
         }
     }
+
+    if (!config.check_against_composite) {
+        EXPECT_TRUE(xt::allclose(result_xtensor, float_result, config.result_atol, config.result_rtol))
+            << "Kernel vs Float result comparison failed in " << config.test_name << " (MSE: " << mse_kernel_vs_float
+            << ")";
+        if (return_intermediates) {
+            EXPECT_TRUE(
+                xt::allclose(interm_xtensor, float_intermediates, config.intermediate_atol, config.intermediate_rtol))
+                << "Intermediate result comparison failed in " << config.test_name;
+        }
+        return;
+    }
+    ASSERT_EQ(composite_result_xtensor.shape(), float_result.shape())
+        << "Composite result shape mismatch in " << config.test_name;
+    const float mse_kernel_vs_composite = compute_mse(result_xtensor, composite_result_xtensor);
+    const float mse_composite_vs_float = compute_mse(composite_result_xtensor, float_result);
+    const float mse_kernel_vs_composite_interm =
+        return_intermediates ? compute_mse(interm_xtensor, composite_interm_xtensor) : 0.0F;
 
     // Primary validation: Kernel vs Composite (most reliable - both use same implementation approach)
     EXPECT_TRUE(xt::allclose(result_xtensor, composite_result_xtensor, config.result_atol, config.result_rtol))
@@ -1802,7 +1821,7 @@ void run_split_vs_unsplit(SDPATestConfig base, const ChunkKnobs& knobs) {
     base.value_min = 0.0F;
     base.value_max = 0.25F;
     base.value_key_ramp = 0.75F;
-    const SDPATestConfig split = arm(knobs.max_pieces, "_split");
+    SDPATestConfig split = arm(knobs.max_pieces, "_split");
     SDPATestConfig unsplit = arm(1U, "_unsplit");
     // The two arms see the same inputs, so the composite and the float reference would be built twice for
     // the same answer; the split arm's are the ones the checks below use. The uncut arm is here to be the
@@ -1811,6 +1830,7 @@ void run_split_vs_unsplit(SDPATestConfig base, const ChunkKnobs& knobs) {
     // ManyPieces' uncut arm 0.042 off the reference, over the 0.03 bound), a drift of the uncut kernel that
     // LongRows_Fp64Reference tracks and that says nothing about the merge this test is checking.
     unsplit.check_against_references = false;
+    split.check_against_composite = false;
     // The split arm must really split, or the check proves nothing.
     const auto split_schedule = host_schedule(split);
     ASSERT_GT(split_schedule.num_slots, 0U) << split.test_name << " schedules no split units";
@@ -2296,6 +2316,10 @@ TEST_F(SDPAForwardTest, SDPAForwardTest_ChunkKnobs_SplitUnits_GQA_Gate) {
     SDPATestConfig no_intermediates = kSplitUnitsGqaGateBase;
     no_intermediates.program_config = {64, 128, 2, 4, 0};
     no_intermediates.return_intermediates = false;
+    // The split arm above already holds the gate to its ungated run, and the float reference checks this one:
+    // the composite and the ungated kernel would each cost another compile for no new check.
+    no_intermediates.check_gate_against_ungated = false;
+    no_intermediates.check_against_composite = false;
     no_intermediates.test_name = "ChunkKnobs_SplitUnits_GQA_Gate_NoIntermediates";
     ASSERT_GT(host_schedule(no_intermediates).num_slots, 0U);
     run_sdpa_test(no_intermediates);
