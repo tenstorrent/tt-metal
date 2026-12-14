@@ -517,6 +517,8 @@ inline void planner_helper(uint32_t word_address) {
         while (*word == 0) {
             invalidate_l1_cache();
         }
+        // Placement rereads the same source runs for counting and scattering.
+        set_l1_data_cache<true>();
         Step6Block* block = reinterpret_cast<Step6Block*>(*word);
         *word = 0;
         invalidate_l1_cache();
@@ -542,6 +544,7 @@ inline void planner_helper(uint32_t word_address) {
             block->injections[i] = injections[i];
         }
         asm volatile("fence" ::: "memory");
+        set_l1_data_cache<false>();
         *reinterpret_cast<volatile tt_l1_ptr uint32_t*>(&block->done) = 1;
     }
 }
@@ -718,9 +721,9 @@ FORCE_INLINE void plan_instance(const InstanceArgs& args, uint32_t region_base) 
         }
         uint32_t* staging = reinterpret_cast<uint32_t*>(region_base + layout.staging_offset);
         auto* helper = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(args.planner_helper_word);
-        // The helper also reconstructs end cursors from the prefixes. Leave
-        // the first two thirds of the tokens to the BRISC, whose cursors are ready.
-        const uint32_t split_token = helper ? end_token - (end_token - first_token) / 3 : end_token;
+        // Fill opposite ends of each run in parallel. The BRISC also sums the
+        // packet headers while the helper reconstructs the end cursors.
+        const uint32_t split_token = helper ? end_token - (end_token - first_token) / 2 : end_token;
         if (helper) {
             auto* job = reinterpret_cast<Outgoing*>(region_base + layout.headers_offset);
             job->rows = rows;
@@ -988,16 +991,26 @@ FORCE_INLINE void plan_instance(const InstanceArgs& args, uint32_t region_base) 
     if (args.planner_helper_word) {
         block = reinterpret_cast<Step6Block*>(region_base + layout.staging_offset);
         if (end_expert - first_expert >= 2) {
-            uint32_t mine = 0, below = 0;
+            // Choose the closest whole-expert split to half the entries. Keep both
+            // cursor arrays in local memory whenever a split that fits exists.
+            const uint32_t experts = end_expert - first_expert;
+            const bool both_local = ((experts + 1) / 2) * layout.slice_tokens <= local_counter_words;
+            uint32_t entries = 0;
             for (uint32_t expert = first_expert; expert < end_expert; ++expert) {
-                mine += expert_totals[expert];
+                entries += expert_totals[expert];
             }
-            split_expert = first_expert + 1;
-            for (uint32_t expert = first_expert; expert + 1 < end_expert; ++expert) {
-                below += expert_totals[expert];
-                split_expert = expert + 1;
-                if (2 * below >= mine) {
-                    break;
+            uint32_t best = ~0u;
+            for (uint32_t cut = first_expert + 1, left = 0; cut < end_expert; ++cut) {
+                left += expert_totals[cut - 1];
+                const uint32_t front = cut - first_expert, back = end_expert - cut;
+                if (both_local && (front > back ? front : back) * layout.slice_tokens > local_counter_words) {
+                    continue;
+                }
+                const uint32_t right = entries - left;
+                const uint32_t largest = left > right ? left : right;
+                if (largest < best) {
+                    split_expert = cut;
+                    best = largest;
                 }
             }
         }
