@@ -106,6 +106,7 @@ enum class ShardedFallback {
     PaddedSticks,  // rm_shard_sticks_padded: ROW_MAJOR shard sticks stored padded to the L1 alignment
     GroupLanes,    // planner::sharded_lanes_exceed: more than 32 groups in one statistic unit
     SubTileShard,  // rm_shard_under_one_tile: a ROW_MAJOR shard smaller than one 32x32 tile
+    Stats,         // mean / rstd requested: only the interleaved kernels export them
 };
 
 struct ResolvedCall {
@@ -123,6 +124,8 @@ ResolvedCall resolve_call(
     const std::optional<Tensor>& bias,
     bool in_place,
     const std::optional<MemoryConfig>& memory_config,
-    const std::optional<Tensor>& output_tensor);
+    const std::optional<Tensor>& output_tensor,
+    const std::optional<Tensor>& mean = std::nullopt,
+    const std::optional<Tensor>& rstd = std::nullopt);
 
 }  // namespace ttnn::operations::normalization::group_norm

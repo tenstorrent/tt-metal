@@ -86,6 +86,11 @@ constexpr DFBBindingToken<> stats_out{GN_UNBOUND};
 #ifndef GN_DFB_GROUP_STATS
 constexpr DFBBindingToken<> group_stats{GN_UNBOUND};
 #endif
+#ifndef GN_DFB_STATS_EXPORT
+constexpr DFBBindingToken<> stats_export{GN_UNBOUND};  // root, mean / rstd requested: [mean, rstd] per image
+#else
+static_assert(uint32_t{stats_export} < GN_UNBOUND, "a bound dataflow buffer id must sit below the placeholders");
+#endif
 #ifndef GN_DFB_AFFINE_STAGING
 constexpr DFBBindingToken<> affine_staging{GN_UNBOUND};
 #endif
