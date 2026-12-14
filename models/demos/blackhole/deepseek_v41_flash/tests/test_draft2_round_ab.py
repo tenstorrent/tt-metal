@@ -226,13 +226,20 @@ class _ProgCount:
         ttnn.begin_trace_capture, ttnn.end_trace_capture = begin, end
 
 
+def _xt(md, tid):
+    """replay a captured trace, or every part of a parted one (DSV41_HOST1_SPLIT_A) back to back"""
+    for t in tid if isinstance(tid, list) else [tid]:
+        ttnn.execute_trace(md, t, cq_id=0, blocking=False)
+
+
 def _progs(pc, t):
     out = {}
     for nm in ("tid", "tid_a", "tid_b", "tid_b1", "tid_b2"):
         if t.get(nm) is None:
             continue
         try:
-            out[nm] = pc.n.get(int(t[nm]), -1)
+            v = t[nm]
+            out[nm] = sum(pc.n.get(int(x), -1) for x in v) if isinstance(v, list) else pc.n.get(int(v), -1)
         except Exception as e:  # noqa: BLE001 (bookkeeping only)
             out[nm] = f"? {type(e).__name__}"
     ts = t.get("tid_s")
@@ -473,14 +480,14 @@ def test_draft2_round_ab(mesh_device):
                     for i, v in enumerate(["off", "on"] * ALT):
                         bind(v)
                         fresh()
-                        ttnn.execute_trace(md, r.tid_a, cq_id=0, blocking=False)
+                        _xt(md, r.tid_a)
                         ttnn.synchronize_device(md)
                         lg = _logits(r.cur_logits)
                         fresh()
-                        ttnn.execute_trace(md, r.tid, cq_id=0, blocking=False)
+                        _xt(md, r.tid)
                         ttnn.synchronize_device(md)
                         p1 = _host(r._readback(r.pack_mono))
-                        ttnn.execute_trace(md, r.tid, cq_id=0, blocking=False)
+                        _xt(md, r.tid)
                         ttnn.synchronize_device(md)
                         p2 = _host(r._readback(r.pack_mono))
                         srv = {}
@@ -519,7 +526,7 @@ def test_draft2_round_ab(mesh_device):
                         for nm, tid in (("M", r.tid), ("A", r.tid_a), ("B1", r.tid_b1), ("B2", r.tid_b2)):
                             if tid is None or nm not in WALLS:
                                 continue
-                            w[nm] = RP._wall(md, lambda tid=tid: ttnn.execute_trace(md, tid, cq_id=0, blocking=False))
+                            w[nm] = RP._wall(md, lambda tid=tid: _xt(md, tid))
                         if SERVED and r.sampled and r.split_tail:
                             for tag, cfg in SCFG:
                                 _set_cfg(r, cfg)
@@ -528,7 +535,7 @@ def test_draft2_round_ab(mesh_device):
                                 if f"SRV_{tag}" in WALLS:
 
                                     def srv_round():
-                                        ttnn.execute_trace(md, r.tid_a, cq_id=0, blocking=False)
+                                        _xt(md, r.tid_a)
                                         r.tid_s.replay()
                                         ttnn.execute_trace(md, r.tid_b1, cq_id=0, blocking=False)
                                         ttnn.execute_trace(md, r.tid_b2, cq_id=0, blocking=False)
