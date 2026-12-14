@@ -45,3 +45,23 @@ Next step: write patch1851.py (noise save after the end mark, aiclk, arm tokens,
 trial patch, job1851.sh / run1851.sh / send1851.sh; stage /mnt/raid/smarton/fasth3-c21u08/t1851 (cp -al of
 t1801/tree-79d8c58b378a, then the files that differ at tip 721c4cfd08d2 written as new files); ledger entry;
 device-lint + occupancy; one run-bg job; rows; FLASH-LEFT.md lines; clean-up; result.json.
+
+## 22:40 PST (run 7225, after compaction 5): design fixed, nothing staged or sent yet
+
+- The denoise forwards replay a ttnn trace. So an arm change must release the denoise traces
+  (`pipeline._release_denoise_traces()`, as the driver's `_overlap` does) and clear `seen` so the
+  arm's warm-up clip re-captures. A Python wrapper on `all_gather_minimal_matmul_async` only sees the
+  capture: it records the block sizes really used per KxN (no sync, no timers). "ms a forward" of
+  to_qkv / to_out per arm = profiled served number (tasks 1637/1675) + the arm's forward delta.
+- to_qkv and to_out pass pins (`_qkv_pins`, `_out_pins`): the trial patch in `agmm_kwargs` handles
+  both the pin path (new MinimalMatmulConfig with the pin's subblock and grid) and the no-pin path.
+  Key: `T1851_AGMM="<k>:<n>=<M>,<K>,<N>"`, read at call time.
+- Arm tokens in the plan: xs, xq6, xq4, xo8, xs2 (served again). out-m12 is unrunnable (L1).
+- Update 22:34 PST: send with `tt-project/harness/templates/broker-box/send.sh run yyz2-c21u08 1851
+  <tag> 570 "<what>" -- <command>` under `ttp detach`; the kit needs `$Q/job.env` on the box
+  (Q=/mnt/raid/smarton/fasth3-c21u08/t1851). Report: broker completed? rc file true? box-hours row?
+- Staging plan: `cp -al t1801/tree-79d8c58b378a t1851/tree-721c4cfd08d2`, then replace (rm + new
+  file) the 7 files that differ at tip + patched agmm_config.py, write COMMIT; env file copy with
+  T1593_TREE=tree-721c4cfd08d2 in t1851/tasks/; job1851.sh = job1801.sh with t1851 paths.
+- Next step: read job1801.sh 326-423 (arm-suffixed names in the done check), write patch1851.py,
+  job1851.sh, run1851.sh, rows reader; ledger entry; stage; re-check broker; send; note the job id.
