@@ -161,8 +161,27 @@ one repeat with a new label later tonight.
   task 1848 before (-594.2).
 - 22:29 PST: sent at load 13.3 as broker job 028, tag t1833-nr3-062945 (detached job t1833nr3b of run 7229; the first
   start, t1833nr3, waited on blx04's stream because `--step none` was not taken after the name: stopped, nothing sent).
-- Next: when `ttp detach --check .../runs/7229/t1833nr3b.rc` passes, read
-  /home/smarton/fasth3/data/split-voice-newrefs/out1833/nr3/read.txt beside nr2's. Sender rc 75 with "nothing opened"
-  or "nothing sent": the load was 20 or more; send once more (`bash tt-project/t1833/send1833.sh nr3` detached with
-  `--step none` BEFORE the name). Then the README in out1833/, the answer, and remove on the box
+- Job 028 gave no rows: it waited 770.9 s in the broker's queue, started 22:42:36 PST at load 26.28 and opened nothing.
+  Broker log: `host load 26.28 is not under 20; nothing opened` / `STATUS: failed` / `EXIT CODE: 75` / `RUNTIME: 0.2s` /
+  `[health-gate/post-job] job 028 failed (exit 75): ... owes the mesh one reset` / `tt-smi -glx_reset` / settle 90 s,
+  checks OK 22:45:19 PST. Our fault: the broker runs its command under `set -e`, so `<command>; c=$?; case ...` ended at
+  the failing command and the 75 -> 0 mapping never ran. Cost: one reset and a hold of 183 s (22:42:37-22:45:40 PST),
+  booked in box-hours.
+- Fix (commit 55413ef7b296): send1833.sh reads the code as `c=0; <command> || c=$?; case $c in 7|75) exit 0 ;; esac;
+  exit $c` (checked here under `set -e`: 75 -> 0, 3 -> 3), then reads the broker's own `Exit:` after each job that
+  ended 7 or 75 and sends nothing more (exit 6) if it is not 0. The lint and the kit sender's comment name the same
+  form and the lint refuses the old one (harness commit 2e8aebe7). First proof on the box: the next job that ends 7 or 75.
+- Load on the box at 22:48-22:52 PST: 57-63 (1 min) on 64 cores, from FastH3's own CPU renders there (task 1843: two
+  `blk1843.py flash --steps 6`; task 1841: `ref1841.py flash --steps 6`). yyz2-d35u02 reads 44-56 and serves;
+  yyz2-c21u08 is suspect until tt-buddy resets it (order 5668). So the repeat stays on yyz2-d30u08, the box of job 021.
+- 22:52 PST: waiter `wait1852.sh` detached as t1852wait of run 7236 (pid 1052944, 10 h, at most 4 jobs): one load read
+  a minute, sends `send1833.sh nr3` when the load is under 20 (1 min) and under 30 (5 min). Log and rc:
+  tt-project/state/runs/7236/t1852wait.log, .rc.
+- Next: when `ttp detach --check /home/smarton/fasth3/tt-metal/tt-project/state/runs/7236/t1852wait.rc` passes:
+  rc 0: read /home/smarton/fasth3/data/split-voice-newrefs/out1833/nr3/read.txt beside nr2's (ROWS line, verdict per
+  kind, rows left out for chip clock, load1 per row); check each job's box-hours row and that a job that ended 7 or 75
+  shows `Exit: 0` in `tt-device-mcp status -j <id>`; then the README in out1833/, the answer, and remove on the box
   /mnt/raid/smarton/fasth3-d30u08/in/t1833, /mnt/raid/smarton/fasth3-d30u08/t1833 and bin/job1833.sh.
+  rc 75: no gap in 10 h or 4 jobs without the plan done (the log says which): start the waiter again
+  (`ttp detach --step none --idle-ok "..." t1852wait -- bash tt-project/t1833/wait1852.sh`) or report without a repeat.
+  rc 6: the mapping failed again or the lint refused: read the log, send nothing until fixed.
