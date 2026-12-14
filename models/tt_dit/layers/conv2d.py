@@ -663,12 +663,14 @@ class Conv2d(Module):
             raise RuntimeError(msg) from e
         self._prepared[prepared_key] = (prepared_weight, prepared_bias)
 
+        # conv2d returns (1, 1, batch * out_height * out_width, out_channels).
+        # Fixed slices are size-free, so the reshape is too: RUNTIME_ROWS runs
+        # the row factory, whose kernels take the shapes at runtime.
+        mode = ttnn.TileReshapeMapMode.RUNTIME_ROWS if fixed else ttnn.TileReshapeMapMode.CACHE
         if flat_output:
-            # conv2d returns (1, 1, batch * out_height * out_width,
-            # out_channels).
-            x = ttnn.reshape(x, (b, 1, out_height * out_width, -1))
+            x = ttnn.reshape(x, (b, 1, out_height * out_width, -1), reshape_tile_mode=mode)
         else:
-            x = ttnn.reshape(x, (b, out_height, out_width, -1))
+            x = ttnn.reshape(x, (b, out_height, out_width, -1), reshape_tile_mode=mode)
 
         if self.in_mesh_axis is not None:
             x = self.ccl_manager.reduce_scatter(
