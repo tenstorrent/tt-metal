@@ -11,15 +11,21 @@ import ttnn
 from tests.ttnn.utils_for_testing import assert_equal, assert_with_pcc
 from tests.ttnn.unit_tests.operations.data_movement.docstring_support import (
     check_readable,
+    docstring_dtype_conversion_params,
     docstring_dtype_layout_params,
     docstring_interleaved_buffer_type_params,
+    docstring_quasar_dtypes,
     interleaved_memory_config,
 )
-from tests.ttnn.unit_tests.operations.data_movement.data_movement_test_utils import assert_exact, full_range_input
+from tests.ttnn.unit_tests.operations.data_movement.data_movement_test_utils import (
+    assert_exact,
+    convertible_input,
+    full_range_input,
+)
 from tests.ttnn.python_api_testing.sweep_tests.ttnn_pytorch_ops import (
     tilize_with_val_padding as pytorch_tilize_with_val_padding,
 )
-from tt_py_test_utils_common.utility_functions import is_blackhole
+from tt_py_test_utils_common.utility_functions import is_blackhole, is_quasar
 
 torch.manual_seed(0)
 
@@ -1261,23 +1267,28 @@ _DOCSTRING_PAD_VALUES = {
     ids=["height", "width", "wide", "rank5"],
 )
 def test_tilize_with_val_padding_docstring_supported_inputs(
-    input_shape, output_tensor_shape, dtype, layout, buffer_type, device
+    input_shape, output_tensor_shape, dtype, layout, buffer_type, device, expect_error
 ):
     """Runs every dtype, layout and interleaved buffer type the ttnn.tilize_with_val_padding docstring lists.
 
     The output shapes follow the docstring's output_tensor_shape rules. The data must come back unchanged and the
-    padding must hold pad_value. BFLOAT16 inputs leave out NaN, as the docstring requires, and compare zeros by value.
+    padding must hold pad_value. BFLOAT16 inputs leave out NaN, as the docstring requires, and -0.0 as well.
+    On Quasar, an input that the docstring's Quasar rule leaves out must raise.
     """
     check_readable(dtype, layout, buffer_type)
     memory_config = interleaved_memory_config(buffer_type)
     pad_value = _DOCSTRING_PAD_VALUES[dtype]
     input_tensor = ttnn.from_torch(
-        full_range_input(input_shape, dtype, nan=dtype != ttnn.bfloat16),
+        full_range_input(input_shape, dtype, nan=dtype != ttnn.bfloat16, negative_zero=dtype != ttnn.bfloat16),
         dtype=dtype,
         layout=layout,
         device=device,
         memory_config=memory_config,
     )
+    if is_quasar() and dtype not in docstring_quasar_dtypes(ttnn.tilize_with_val_padding, "input"):
+        with expect_error(RuntimeError, "not supported on architecture quasar"):
+            ttnn.tilize_with_val_padding(input_tensor, list(output_tensor_shape), pad_value)
+        return
     output = ttnn.tilize_with_val_padding(input_tensor, list(output_tensor_shape), pad_value)
 
     assert output.layout == ttnn.TILE_LAYOUT
@@ -1288,7 +1299,7 @@ def test_tilize_with_val_padding_docstring_supported_inputs(
     expected = torch.full(output_tensor_shape, pad_value, dtype=torch.float64)
     expected[tuple(slice(0, size) for size in input_shape)] = ttnn.to_torch(input_tensor).to(torch.float64)
     actual = ttnn.from_device(output).to_torch_with_padded_shape()
-    assert_exact(expected, actual, signed_zeros=dtype != ttnn.bfloat16)
+    assert_exact(expected, actual)
 
 
 _TILIZE_VAL_MODULES = {"ttnn": ttnn, "quasar": ttnn.experimental.quasar}
@@ -1402,3 +1413,29 @@ def test_tilize_empty_rejects_padded_shape_smaller_than_logical(device, pad_shap
     tensor = ttnn.from_torch(torch.zeros((2, 0, 3)), dtype=ttnn.bfloat16, layout=ttnn.ROW_MAJOR_LAYOUT, device=device)
     with expect_error(RuntimeError, "must be greater than or equal to input shape"):
         ttnn.tilize_with_val_padding(tensor, pad_shape_type([2, 32, 2]), 0.0)
+
+
+@pytest.mark.parametrize(
+    "input_dtype, output_dtype", docstring_dtype_conversion_params(ttnn.tilize_with_val_padding, "input", "output")
+)
+def test_tilize_with_val_padding_docstring_dtype_conversions(input_dtype, output_dtype, device, expect_error):
+    """Runs each output dtype the ttnn.tilize_with_val_padding docstring lists for an input of another dtype, with values that both
+    dtypes hold exactly and no NaN or -0.0. On Quasar, an output that the docstring's Quasar rule leaves out must
+    raise."""
+    check_readable(input_dtype, output_dtype)
+    shape = (2, 3, 50, 70)
+    input_tensor = ttnn.from_torch(
+        convertible_input(shape, input_dtype, output_dtype),
+        dtype=input_dtype,
+        layout=ttnn.ROW_MAJOR_LAYOUT,
+        device=device,
+    )
+    if is_quasar() and output_dtype not in docstring_quasar_dtypes(ttnn.tilize_with_val_padding, "output"):
+        with expect_error(RuntimeError, "not supported on architecture quasar"):
+            ttnn.tilize_with_val_padding(input_tensor, (2, 3, 64, 96), 0.0, dtype=output_dtype)
+        return
+    output = ttnn.tilize_with_val_padding(input_tensor, (2, 3, 64, 96), 0.0, dtype=output_dtype)
+
+    assert output.dtype == output_dtype
+    assert output.layout == ttnn.TILE_LAYOUT
+    assert_exact(ttnn.to_torch(input_tensor), ttnn.to_torch(output))

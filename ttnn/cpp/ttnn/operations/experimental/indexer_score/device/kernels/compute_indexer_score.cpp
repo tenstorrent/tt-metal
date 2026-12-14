@@ -355,8 +355,8 @@ inline void packer_gate_row(uint32_t r, uint32_t head_base) {
     pack_relu_config(ReluConfig::zero());
     pack_row_select_init();
     qk.reserve_back(2 * k_tiles_per_unit);
-    // Table 0 keeps positive-w rows (packs into cb_qk[0, KC)), table 1 negative-w rows (cb_qk[KC, 2 * KC)).
-    uint32_t table_in_use = 0;  // pack_row_select_init selects table 0
+    // Side 0 keeps positive-w rows (packs into cb_qk[0, KC)), side 1 negative-w rows (cb_qk[KC, 2 * KC)).
+    uint32_t side_in_use = 0;  // pack_row_select_init selects side 0
     uint32_t loaded_negative_rows = 0;
     for (uint32_t hl = 0; hl < reduce_heads; ++hl) {
         if (hl == 1) {
@@ -369,7 +369,7 @@ inline void packer_gate_row(uint32_t r, uint32_t head_base) {
             loaded_negative_rows = negative_rows;
         }
         // Head 0 writes both sums whole (zero rows included); later heads skip an empty side.
-        const bool pack_table[2] = {hl == 0 || negative_rows != all_rows, hl == 0 || negative_rows != 0};
+        const bool pack_side[2] = {hl == 0 || negative_rows != all_rows, hl == 0 || negative_rows != 0};
         const uint32_t q_base = (r * heads_per_group + head) * head_dim_tiles;
         for (uint32_t c0 = 0; c0 < k_tiles_per_unit; c0 += packer_gate_cols) {
             tile_regs_acquire();
@@ -387,18 +387,18 @@ inline void packer_gate_row(uint32_t r, uint32_t head_base) {
                 k_tiles_per_unit /*in1_k_stride*/);
             tile_regs_commit();
             tile_regs_wait();
-            // Start on the table in use: each switch waits for the packer to drain.
-            for (const uint32_t table : {table_in_use, table_in_use ^ 1}) {
-                if (!pack_table[table]) {
+            // Start on the side in use: each switch waits for the packer to drain.
+            for (const uint32_t side : {side_in_use, side_in_use ^ 1}) {
+                if (!pack_side[side]) {
                     continue;
                 }
-                if (table != table_in_use) {
-                    pack_row_select_use(table);
-                    table_in_use = table;
+                if (side != side_in_use) {
+                    pack_row_select_use(side != 0);
+                    side_in_use = side;
                 }
                 for (uint32_t i = 0; i < packer_gate_cols; ++i) {
                     PACK((llk_matmul_pack<DST_ACCUM_MODE, true /*out_of_order*/, PackMode::Default>(
-                        i, cb_qk, 1, table * k_tiles_per_unit + c0 + i)));
+                        i, cb_qk, 1, side * k_tiles_per_unit + c0 + i)));
                 }
             }
             tile_regs_release();

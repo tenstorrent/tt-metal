@@ -49,9 +49,9 @@ bool is_binary_sfpu_op(BinaryOpType val, DataType a, DataType b, bool fast_and_a
     using enum BinaryOpType;
     using enum DataType;
     switch (val) {
-        case ADD:
         case RSUB:
             return !fast_and_approximate_mode || (a == b && (a == FLOAT32 || a == INT32 || a == UINT32 || a == UINT16));
+        case ADD:
         case SUB:
             return !fast_and_approximate_mode ||
                    (a == b && (a == FLOAT32 || a == INT32 || a == UINT32 || a == UINT16 || a == UINT8 || a == INT8));
@@ -397,17 +397,18 @@ void BinaryNgDeviceOperation::validate_on_program_cache_miss(
     if (is_8bit_wrapping_op) {
         TT_FATAL(
             input_tensor_a.device()->arch() != tt::ARCH::QUASAR,
-            "8-bit subtract and multiply are not supported on Quasar");
+            "8-bit add, subtract and multiply are not supported on Quasar");
         const auto output_dtype =
             output_tensor.has_value() ? output_tensor->dtype() : attributes.dtype.value_or(input_tensor_a.dtype());
         TT_FATAL(
             output_dtype == input_tensor_a.dtype(),
-            "Output dtype {} must match the input dtype {} for 8-bit subtract and multiply",
+            "Output dtype {} must match the input dtype {} for 8-bit add, subtract and multiply",
             output_dtype,
             input_tensor_a.dtype());
         TT_FATAL(
             attributes.lhs_activations.empty() && attributes.rhs_activations.empty(),
-            "Input activations are not supported for 8-bit subtract and multiply (including subalpha)");
+            "Input activations are not supported for 8-bit add, subtract and multiply (including addalpha and "
+            "subalpha)");
 
         std::optional<DataType> lane_dtype;
         for (const auto& activation : attributes.post_activations) {
@@ -417,8 +418,8 @@ void BinaryNgDeviceOperation::validate_on_program_cache_miss(
                 const bool to_float = target_dtype == DataType::FLOAT32 || target_dtype == DataType::BFLOAT16;
                 TT_FATAL(
                     to_float || target_dtype == (lane_is_float ? DataType::INT32 : input_tensor_a.dtype()),
-                    "Post activation cast to {} is not supported for 8-bit subtract and multiply. A cast is accepted "
-                    "only to the input dtype {}, or through FLOAT32 or BFLOAT16 and back to INT32.",
+                    "Post activation cast to {} is not supported for 8-bit add, subtract and multiply. A cast is "
+                    "accepted only to the input dtype {}, or through FLOAT32 or BFLOAT16 and back to INT32.",
                     target_dtype.value_or(DataType::INVALID),
                     input_tensor_a.dtype());
                 if (target_dtype != input_tensor_a.dtype()) {
@@ -428,8 +429,8 @@ void BinaryNgDeviceOperation::validate_on_program_cache_miss(
                             (lane_is_float
                                  ? (*source_dtype == DataType::FLOAT32 || *source_dtype == DataType::BFLOAT16)
                                  : (*source_dtype == DataType::INT32 || *source_dtype == input_tensor_a.dtype())),
-                        "Post activation cast from {} is not valid here for 8-bit subtract and multiply. The value "
-                        "is {} at this point. A cast must read {}.",
+                        "Post activation cast from {} is not valid here for 8-bit add, subtract and multiply. The "
+                        "value is {} at this point. A cast must read {}.",
                         source_dtype.value_or(DataType::INVALID),
                         lane_is_float ? "floating-point" : "an integer",
                         lane_is_float ? std::string{"FLOAT32 or BFLOAT16"}
@@ -439,7 +440,7 @@ void BinaryNgDeviceOperation::validate_on_program_cache_miss(
             } else {
                 TT_FATAL(
                     !lane_dtype.has_value() || !tt::tt_metal::is_floating_point(*lane_dtype),
-                    "Post activation {} cannot run on a {} value of 8-bit subtract and multiply. Only casts are "
+                    "Post activation {} cannot run on a {} value of 8-bit add, subtract and multiply. Only casts are "
                     "accepted between a cast to a floating-point dtype and the cast back to an integer dtype.",
                     activation.type(),
                     lane_dtype.value_or(DataType::INT32));
@@ -448,8 +449,9 @@ void BinaryNgDeviceOperation::validate_on_program_cache_miss(
         }
         TT_FATAL(
             !lane_dtype.has_value() || !tt::tt_metal::is_floating_point(*lane_dtype),
-            "Post activations of 8-bit subtract and multiply must end in an integer dtype, but they end in {}. A cast "
-            "to a floating-point dtype is accepted only when a later cast brings the value back to an integer dtype.",
+            "Post activations of 8-bit add, subtract and multiply must end in an integer dtype, but they end in {}. "
+            "A cast to a floating-point dtype is accepted only when a later cast brings the value back to an integer "
+            "dtype.",
             lane_dtype.value_or(DataType::INT32));
     }
 
