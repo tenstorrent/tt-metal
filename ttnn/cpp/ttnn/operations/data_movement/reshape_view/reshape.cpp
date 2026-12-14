@@ -603,10 +603,6 @@ ttnn::Tensor reshape_tiled(
 namespace ttnn::operations::data_movement::detail {
 namespace {
 
-bool is_packed_block_format(tt::tt_metal::DataType dtype) {
-    return tt::tt_metal::is_block_float(dtype) || tt::tt_metal::is_mx(dtype);
-}
-
 // The fill value as the decode type T, converted as the device fills convert it: integers are truncated and
 // saturated (pack_scalar_into_uint32).
 template <typename T>
@@ -643,9 +639,10 @@ ttnn::Tensor host_encode(
 ttnn::Tensor host_tensor_to_spec(
     const ttnn::Tensor& tensor, const tt::tt_metal::TensorSpec& spec, std::optional<float> fill = std::nullopt) {
     using tt::tt_metal::DataType;
-    const DataType decode_dtype = is_packed_block_format(tensor.dtype()) || is_packed_block_format(spec.data_type())
-                                      ? DataType::FLOAT32
-                                      : tensor.dtype();
+    const DataType decode_dtype =
+        tt::tt_metal::is_block_float(tensor.dtype()) || tt::tt_metal::is_block_float(spec.data_type())
+            ? DataType::FLOAT32
+            : tensor.dtype();
     const auto& host = tensor.host_tensor();
     switch (decode_dtype) {
         case DataType::FLOAT32: return host_encode<float>(host, spec, decode_dtype, fill);
@@ -685,8 +682,8 @@ bool host_tile_view_keeps_order(const ttnn::Tensor& tensor, const ttnn::Shape& l
             (shape_second_last_dim % tile_height == 0 && tensor_shape_second_last_dim % tile_height == 0));
 }
 
-// Goes through row-major on the host and tiles the data again with the input's dtype and tile shape. Block and MX
-// formats have no row-major form, so that copy is FLOAT32. fill is the value for the new shape's tile padding;
+// Goes through row-major on the host and tiles the data again with the input's dtype and tile shape. Block formats
+// have no row-major form, so that copy is FLOAT32. fill is the value for the new shape's tile padding;
 // without it the padding is 0. A host readback keeps its device memory config, whose shard spec is sized for the old
 // shape. So the row-major copy is interleaved, and a sharded output gets a shard spec derived for the new shape, as
 // the device reshape derives an inherited one.
@@ -697,7 +694,7 @@ ttnn::Tensor retile_host_tensor(
     using tt::tt_metal::TensorLayout;
     using tt::tt_metal::TensorSpec;
     const DataType dtype = tensor.dtype();
-    const DataType row_major_dtype = is_packed_block_format(dtype) ? DataType::FLOAT32 : dtype;
+    const DataType row_major_dtype = tt::tt_metal::is_block_float(dtype) ? DataType::FLOAT32 : dtype;
     const MemoryConfig interleaved(tensor.memory_config().buffer_type());
     const TensorSpec row_major_spec(
         tensor.logical_shape(), TensorLayout(row_major_dtype, PageConfig(ttnn::ROW_MAJOR_LAYOUT), interleaved));
@@ -729,6 +726,13 @@ std::optional<ttnn::Tensor> retile_host_reshape(
         logical_shape.volume() != tensor.logical_volume() || host_tile_view_keeps_order(tensor, logical_shape)) {
         return std::nullopt;
     }
+    // MX tensors take only views, on the host as on device.
+    TT_FATAL(
+        !tt::tt_metal::is_mx(tensor.dtype()),
+        "reshape of a host MX tensor ({}) supports only views that keep its tiles in order; {} -> {} would re-tile it",
+        tensor.dtype(),
+        tensor.logical_shape(),
+        logical_shape);
     std::optional<float> fill;
     if (pad_value.has_value() && (!skip_padding_fill || tt::tt_metal::is_block_float(tensor.dtype()))) {
         fill = pad_value_as_float(*pad_value, tensor.dtype());

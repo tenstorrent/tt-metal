@@ -15,7 +15,8 @@ namespace ttnn::operations::data_movement::detail {
 // logical_shape) of a TILE tensor whose tiles don't keep their order. Returns the tensor re-tiled for logical_shape,
 // with pad_value in the new tile padding as on device: when given and not skipped, and always for a BFLOAT8_B or
 // BFLOAT4_B output. Returns std::nullopt when the caller's view is the reshape, including when the caller passes its
-// own padded shape to relabel the logical shape inside the existing padding (conv weight preparation does).
+// own padded shape to relabel the logical shape inside the existing padding (conv weight preparation does). Throws
+// for an MX tensor that would need the re-tile: MX tensors take only views.
 std::optional<ttnn::Tensor> retile_host_reshape(
     const ttnn::Tensor& tensor,
     const ttnn::Shape& logical_shape,
