@@ -112,6 +112,7 @@ planner::PlanInputs plan_inputs(const GroupNormParams& attrs, const GroupNormInp
         .grid_y = static_cast<uint32_t>(grid.y),
         .l1_budget = attrs.l1_budget,
         .l1_num_banks = attrs.out_l1 ? static_cast<uint32_t>(device->allocator()->get_num_banks(BufferType::L1)) : 0u,
+        .l1_alignment = attrs.out_l1 ? device->allocator()->get_alignment(BufferType::L1) : 0u,
     };
     const auto& mc = input.memory_config();
     if (input.is_sharded() && mc.shard_spec().has_value()) {

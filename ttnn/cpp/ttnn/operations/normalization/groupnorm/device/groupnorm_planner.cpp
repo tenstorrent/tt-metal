@@ -905,6 +905,7 @@ PlanInputs signature_of(const PlanInputs& in) {
     key.out_l1 = false;
     key.in_place = false;
     key.l1_num_banks = 0;
+    key.l1_alignment = 0;
     key.sharded = key.height_sharded = key.col_major = key.shard_in_l1 = false;
     key.shard_h = key.shard_w = key.shard_x0 = key.shard_y0 = 0;
     key.shard_bw = key.shard_bh = key.shard_num_cores = 0;

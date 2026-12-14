@@ -654,6 +654,7 @@ TEST_F(GroupNormStableBudget, OutputPlacementDoesNotSplitTheSignature) {
     planner::PlanInputs requested = interleaved(1200);
     requested.out_l1 = true;
     requested.l1_num_banks = 64;
+    requested.l1_alignment = 16;
     EXPECT_EQ(planner::stable_budget(requested, true, 0).budget, 1000u);
 }
 
@@ -675,6 +676,7 @@ TEST(GroupNormPlanner, SolvedPlanNeedFitsItsBudget) {
     planner::PlanInputs in = interleaved(1536 * KiB);
     in.out_l1 = true;
     in.l1_num_banks = 64;
+    in.l1_alignment = 16;
     const auto plan = planner::try_solve_plan(in);
     ASSERT_TRUE(plan.has_value());
     const uint64_t need = planner::plan_need(in.l1_budget, *plan);
