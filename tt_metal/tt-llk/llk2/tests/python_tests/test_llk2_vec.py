@@ -541,10 +541,11 @@ def _log_sweep_cells():
 
     return [
         pytest.param(
-            cell, id=f"in:{cell[0].name}-out:{cell[1].name}-dest_acc:{cell[3].name}"
+            cell,
+            id=f"in:{cell[0].name}-out:{cell[1].name}-approx:{cell[2].name}-dest_acc:{cell[3].name}",
         )
+        # approx=Yes cells run the Fast form: the Log budget rows carry no approx key, so they bind it too.
         for cell in ulp_sweep.sweep_cells()
-        if cell[2] == ApproximationMode.No
     ]
 
 
@@ -635,7 +636,8 @@ def test_llk2_vec_log_ulp(cell):
         in_fmt,
         dims,
     )
-    result = _run_log(formats, dest_acc, "math", src_A, chunk_tiles=LOG_SWEEP_CHUNK)
+    form = "Fast" if approx_mode == ApproximationMode.Yes else "Exact"
+    result = _run_log(formats, dest_acc, "math", src_A, form=form, chunk_tiles=LOG_SWEEP_CHUNK)
 
     swept = ulp_sweep.Swept(
         src_A, golden, result, in_fmt, out_fmt, dest_acc, MathOperation.Log, approx_mode
@@ -717,6 +719,14 @@ def test_llk2_vec_log_specials(form, format_and_dest, thread):
     assert torch.all(res[one] == 0) and not torch.signbit(res[one]).any(), "ln(1) must be +0"
     finite = ~nan_ref & ~inf_ref
     rel = ((res[finite] - ref[finite]).abs() / ref[finite].abs().clamp(min=1e-30)).max().item()
-    # bf16 out: one bf16 step (2^-8 relative at worst); FP32 out: the exact form 1 FP32 ULP, the fast one its 1.3e-4.
-    limit = 2.0**-7 if formats.output_format != DataFormat.Float32 else (2.0**-22 if form == "Exact" else 2e-4)
-    assert rel <= limit, f"finite lanes off by {rel:.3g} relative (limit {limit:g})"
+    # A coarse check; the ULP sweep holds log to LLK 1.0's budgets. bf16 out: 1 ULP off the rounded value, as the budget
+    # allows, is 1.5 bf16 steps off the true one, up to 1.5 * 2^-7 relative; FP32 out: 2 FP32 ULP. Fast is the exact
+    # form (llk_lib/vec/log.h).
+    limit = 1.5 * 2.0**-7 if formats.output_format != DataFormat.Float32 else 2.0**-22
+    if rel > limit:
+        relv = torch.where(finite, (res - ref).abs() / ref.abs().clamp(min=1e-30), torch.zeros_like(ref))
+        i = int(torch.argmax(relv))
+        raise AssertionError(
+            f"finite lanes off by {rel:.3g} relative (limit {limit:g}): x={float(src_A[i]):.9g} got {float(res[i]):.9g}"
+            f" want {float(ref[i]):.9g}"
+        )

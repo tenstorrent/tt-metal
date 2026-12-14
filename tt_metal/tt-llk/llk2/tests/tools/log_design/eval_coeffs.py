@@ -1,7 +1,7 @@
 import sys, json, numpy as np, torch
 from log_model import log_fp32, f2b, b2f, ulp_rank, rne_bf16
 from refit import design
-sys.path.insert(0, "/localdev/ncvetkovic/regen/runs/rung1a-log/ws/trees/u01-log/tt-metal/tt_metal/tt-llk/tests/python_tests")
+import os; sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "../../../../tests/python_tests"))
 from helpers.stimuli_generator.strategies.structured import _enumerate_representable
 from helpers.format_config import DataFormat
 v = _enumerate_representable(DataFormat.Float32, -float("inf"), float("inf"), 2**16, stride=2**16, normal_only=True).numpy()

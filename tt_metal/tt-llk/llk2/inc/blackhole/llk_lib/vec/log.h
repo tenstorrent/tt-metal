@@ -5,54 +5,54 @@
 // llk-lib, vec: log (llk_lib/vec/common.h has the shape of a function file).
 // y = ln(x), written from requirements for LLK 2.0 (llk-regen unit u01-log); no LLK 1.0 code.
 //
-// The algorithm. ISA pages are tt-isa-documentation's (TensixTile/TensixCoprocessor/ unless named otherwise).
+// ISA pages are tt-isa-documentation's (TensixTile/TensixCoprocessor/ unless named otherwise). One body per Dest mode;
+// the Fast form (ttnn's fast_and_approximate_mode) is the same body: LLK 1.0's approximate log is held to the same ULP
+// budget as its accurate one (the Log rows of sfpu_accuracy_budget_bh.yaml carry no approximation key), so there is no
+// accuracy to trade.
 //
-//   Range reduction, in integer arithmetic on x's bits (SFPIADD, SFPSHFT with SFPSHFT_MOD1_ARITHMETIC, Blackhole):
-//     t = bits(x) - bits(sqrt(2) / 2)          q = t >> 23 (arithmetic)          m = bits(x) - (q << 23)
-//   so x = 2^q m with m in [sqrt(2) / 2, sqrt(2)) for every positive normal x, with no branch and no exponent
-//   compare: t's exponent field is x's less one exactly when x's mantissa is below sqrt(2)'s. With f = m - 1 (exact:
-//   m and 1 are within a factor of two) in [-0.2929, 0.4142] the two terms of ln(x) = q ln2 + ln(1 + f) never cancel.
-//   q, a two's complement integer in [-126, 128], becomes a float through SFPCAST (BlackholeA0/.../SFPCAST_IntFloat.md,
-//   from sign-magnitude: sfpi converts first) - exact.
+// Range reduction, in integer arithmetic on x's bits (SFPIADD, SFPSHFT):
+//   t = bits(x) - bits(s)      q = t >> 23      m = bits(x) - (q << 23)
+// so x = 2^q m with m in [s, 2s) for every positive normal x, without a branch: t's exponent field is x's less one
+// exactly when x's mantissa is below s's. The split s is near sqrt(2) / 2, so that the two terms of
+// ln(x) = q ln2 + ln(m) never cancel, and has a zero low half, so that it is one SFPLOADI (SFPLOADI.md, FLOATB).
 //
-//   ln(1 + f) = f + f^2 Q(f), Q(f) = (ln(1 + f) - f) / f^2, a polynomial in f by Horner's rule; then
-//   y = q ln2 + r, one SFPMAD. Written so that f, the result's leading part, is added once at the end in full: the
-//   rounding errors of Q (and of the coefficients) are scaled by f^2 <= 0.17, below f.
+// 32-bit Dest (FP32 accurate: LLK 1.0's budget is 1 FP32 ULP). s = 0x3f350000 (0.70703125).
+//   f = m - 1 (exact), ln(m) = f + f^2 Q(f), Q of degree 7 by Horner's rule; y = q ln2 + ln(m), one SFPMAD.
+//   q, two's complement, becomes a float through SFPCAST (BlackholeA0/.../SFPCAST_IntInt.md then SFPCAST_IntFloat.md:
+//   sign-magnitude in) - exact. f, the result's leading part, is added once at the end in full, so the rounding errors
+//   of Q and of its coefficients are scaled by f^2 <= 0.18.
+//   Q's coefficients: minimax on Q's relative error over [s - 1, 2s - 1] (Lawson's iteration against mpmath), refit
+//   after rounding each high coefficient to fp16 from the top down (c3..c7: one SFPLOADI each, FLOATA); c0..c2 FP32,
+//   kept in registers. Checked in a bit-exact model of the SFPU's MAD (VectorUnitMAD.md) against fp64 log: <= 1 FP32
+//   ULP on the ULP sweep's FP32 samples and on every positive normal bf16 and fp16 x, after nudging c0 and c2 by a few
+//   ULP (2 ULP on some random FP32 x off the sweep).
 //
-//   Q's coefficients: a minimax fit of Q's relative error on [sqrt(2) / 2 - 1, sqrt(2) - 1] (Lawson's iteration on
-//   3000 Chebyshev nodes against mpmath), refit after rounding each high coefficient to fp16 (from the top down), so
-//   that those are one SFPLOADI each (SFPLOADI_MOD0_FLOATA, SFPLOADI.md); only the low ones are FP32. Then checked in
-//   a bit-exact model of the SFPU's MAD (VectorUnitMAD.md: the product cut to 27 bits and a sticky bit, one rounding
-//   to nearest even), the whole body as it is written here, against fp64 log:
-//     32-bit Dest, Exact (degree 8; c0..c3 FP32, c4..c8 fp16): <= 1 FP32 ULP over 2.5M random normal x and over the
-//       ULP sweep's 32512 positive FP32 samples (mean 0.047); after the packer's bf16 rounding, 0 bf16 ULP on the sweep.
-//     16-bit Dest (degree 2, fp16 coefficients), rounded to bf16 to nearest before the (truncating) 16-bit
-//       store: <= 1 bf16 ULP over every positive normal bf16 x, 19 of 32512 off by one.
-//     Fast on a 32-bit Dest (degree 3, fp16 coefficients): relative error <= 1.3e-4.
-//   The design scripts: llk2/tests/tools/log_design/.
+// 16-bit Dest (bf16; LLK 1.0's budget is 1 bf16 ULP). s = 0x3f320000 (0.6953125). The result is truncated by the 16-bit
+// store (SFPSTORE.md: "when converting to FP16 / BF16, mantissa will be truncated towards zero"), and a truncated value
+// is within one bf16 step of the correctly rounded one whenever the approximation errs by less than half a step low or
+// a whole step high: a cubic suffices, fit to that window, with no rounding instruction.
+//   q is biased by 256 for free: t = bits(x) - (bits(s) + 2^31) (mod 2^32), shifted logically, is q + 256 >= 0, one
+//   SFPCAST (sign-magnitude); and bits(x) - ((q + 256) << 23) wraps the 2^31 into the sign bit: it is -m exactly.
+//   ln(m) = P(-m), a cubic by Horner's rule, whose last addend is w = (q + 256) ln2 + A0 with A0 = a0 - 256 ln2:
+//   256 ln2 is exact in FP32 (a power of two times ln2), the product is cut to 27 bits (VectorUnitMAD.md), an error
+//   below 2^-19 against a bf16 step of at least 2^-9 there. A0 is chosen so that ln(1) evaluates to +0 exactly.
+//   The cubic: the f-form f + f^2 (c0 + c1 f), c0 = -0.519, c1 = 0.328 (split and coefficients searched together in
+//   the bit-exact model), expanded in -m. <= 1 bf16 ULP over every positive normal bf16 x after the truncating store.
 //
-// Special values (IEEE 754 / PyTorch), after the polynomial:
-//   x < 0, -inf, -NaN -> NaN;  +-0 -> -inf;  +inf -> +inf;  NaN -> NaN;  ln(1) = +0 exactly (q = 0, f = 0: every
-//   product is a zero and the MAD's zero sum is +0, VectorUnitMAD.md).
-//   Subnormal x (exponent field 0) -> -inf, of either sign. A subnormal reaches the SFPU: SFPLOAD's FP32 mode copies
-//   Dst's bits (SFPLOAD.md, DstDecodeFP32), and an unpack to Dst keeps them; but the SFPU's arithmetic reads them as
-//   zero (SFPMAD.md, "Denormal inputs are treated as if they were zero"), so log treats them as the zero the hardware
-//   sees: -inf, as ttnn's log test of a subnormal expects (test_unary_log_subnormal_fast_mode). Through a 16-bit Dest
-//   the unpacker flushes them first. PyTorch's log of an FP32 subnormal is finite (log(1e-40) = -92.1); this is the
-//   one input class that differs from it.
-//   The specials are two lane-masked writes over the result. First the lanes with x < 0 (SFPLE against 0 in the
-//   SFPU's total order, BlackholeA0/.../SFPGT.md: every negative, -0, -inf and -NaN) or exponent field 255 (inf, NaN):
-//   y = x inf + inf, so a negative finite x is -inf + inf = NaN, -inf and NaN are NaN, +inf is +inf (SFPMAD.md: inf and
-//   NaN follow IEEE; a NaN is 0x7fc00000). Then the lanes with exponent field 0 (+-0, subnormals; their NaN from the
-//   first write included): y = -inf.
+// Special values (IEEE 754 / PyTorch), over the result:
+//   x < 0 (-0 apart), -inf, NaN -> NaN;  +-0 -> -inf;  +inf -> +inf;  ln(1) = +0 exactly (the polynomial's zero).
+//   Subnormal x -> -inf, of either sign. SFPLOAD hands a subnormal in Dest over as its bits (SFPLOAD.md; ttsim shows
+//   one arriving through a 16-bit Dest too, so both widths test for it), and the SFPU's arithmetic reads it as zero
+//   (VectorUnitMAD.md: "Denormal inputs are zero"), so log treats it as the zero the hardware sees: -inf, as ttnn's log
+//   test of a subnormal expects (test_unary_log_subnormal_fast_mode). PyTorch's log of an FP32 subnormal is finite
+//   (log(1e-40) = -92.1); this is the one input class that differs from it.
+//   The lanes outside (lo, +inf), lo the largest positive subnormal (BlackholeA0/.../SFPGT.md: the total order
+//   -NaN < -inf < ... < -0 < +0 < ... < +inf < +NaN, so x <= lo holds for -0 and -NaN, and +NaN is above +inf), take
+//   y = x inf + inf: -inf + inf = NaN for a negative, NaN for a NaN or -inf, +inf for +inf (VectorUnitMAD.md: a NaN is
+//   0x7fc00000). Among them, the lanes with exponent field 0 (+-0, the subnormals; SFPEXEXP.md) take y = -inf.
 //   Through a bf16 output a NaN reads +inf: the packer's rounding to an 8-bit exponent makes it so
 //   (Packers/FormatConversion.md, "Rounding"), as for every SFPU function.
-//
-// One body per Dest mode and form (Fast: ttnn's fast_and_approximate_mode):
-//   32-bit Dest, Exact     degree 8, FP32 accurate (the 32-bit Dest's ULP budget is 1 FP32 ULP)
-//   32-bit Dest, Fast      degree 3
-//   16-bit Dest, either    degree 2, rounded to bf16 (to nearest, ties away: SFPSTOCHRND) for the truncating 16-bit store
-//                          (SFPSTORE.md: "when converting to FP16 / BF16, mantissa will be truncated towards zero")
+//   The design scripts: llk2/tests/tools/log_design/.
 
 #pragma once
 
@@ -66,128 +66,138 @@
 namespace llk::llk_lib
 {
 
-/// bits(sqrt(2) / 2): the reduction's split point. In Prgm0.
-inline constexpr std::int32_t vec_log_split_bits = 0x3f3504f3;
 /// ln(2) rounded to FP32 (0x3f317218). In Prgm1.
 inline constexpr float vec_log_ln2 = 0.693147182f;
 
-// Q's coefficients, Q(f) = c0 + c1 f + ... . The degree-8 FP32 set: c0..c3 FP32, c4..c8 exact in fp16.
-inline constexpr float vec_log_q8_c0 = -0.49999994f;   // 0xbefffffe, in Prgm2
-inline constexpr float vec_log_q8_c1 = 0.33333385f;    // 0x3eaaaabc
-inline constexpr float vec_log_q8_c2 = -0.250009209f;  // 0xbe800135
-inline constexpr float vec_log_q8_c3 = 0.20000726f;    // 0x3e4cceb4
-inline constexpr float vec_log_q8_c4 = -0.166259766f;  // fp16
-inline constexpr float vec_log_q8_c5 = 0.141967773f;   // fp16
-inline constexpr float vec_log_q8_c6 = -0.131103516f;  // fp16
-inline constexpr float vec_log_q8_c7 = 0.127807617f;   // fp16
-inline constexpr float vec_log_q8_c8 = -0.0777587891f; // fp16
+// 32-bit Dest. Split 0x3f350000; -bits(split) = 0xc0cb0000 is the float -6.34375.
+inline constexpr float vec_log32_neg_split = -6.34375f;
+// Q(f) = c0 + c1 f + ... + c7 f^7: c0 (Prgm2), c1 (Prgm0), c2 (a register) FP32; c3..c7 exact in fp16. The fit
+// (log_design/fit32.py), then c0 and c2 nudged by 2 and 24 ULP (log_design/tweak32.py) so the bit-exact model gives
+// at most 1 FP32 ULP on every positive normal BF16 and FP16 input and on the FP32 ULP sweep.
+inline constexpr float vec_log32_c0 = -0.5f;
+inline constexpr float vec_log32_c1 = 0.3333381712436676f;   // 0x3eaaab4d
+inline constexpr float vec_log32_c2 = -0.25001510977745056f; // 0xbe8001fb
+inline constexpr float vec_log32_c3 = 0.19970703125f;
+inline constexpr float vec_log32_c4 = -0.165771484375f;
+inline constexpr float vec_log32_c5 = 0.148193359375f;
+inline constexpr float vec_log32_c6 = -0.1422119140625f;
+inline constexpr float vec_log32_c7 = 0.089111328125f;
 
-// The degree-3 set (Fast on a 32-bit Dest), all exact in fp16.
-inline constexpr float vec_log_q3_c0 = -0.499755859375f;
-inline constexpr float vec_log_q3_c1 = 0.335205078125f;
-inline constexpr float vec_log_q3_c2 = -0.267333984375f;
-inline constexpr float vec_log_q3_c3 = 0.18017578125f;
+// 16-bit Dest. Split 0x3f320000; -(bits(split) + 2^31) mod 2^32 = 0x40ce0000 is the float 6.4375.
+inline constexpr float vec_log16_neg_split = 6.4375f;
+// ln(m) = ((b3 m' + b2) m' + b1) m' + a0 with m' = -m; b1 in Prgm0, A0 = a0 - 256 ln2 in Prgm2, b2 and b3 in registers.
+inline constexpr float vec_log16_b3 = -0.328000009059906f;   // 0xbea7ef9e
+inline constexpr float vec_log16_b2 = -1.503000020980835f;   // 0xbfc0624e
+inline constexpr float vec_log16_b1 = -3.0220000743865967f;  // 0xc0416873
+inline constexpr float vec_log16_a0 = -179.2926788330078f;   // 0xc3334aed
 
-// The degree-2 set (a 16-bit Dest), all exact in fp16.
-inline constexpr float vec_log_q2_c0 = -0.5009765625f;
-inline constexpr float vec_log_q2_c1 = 0.349609375f;
-inline constexpr float vec_log_q2_c2 = -0.2318115234375f;
-
-/// Q's polynomial degree for a form and a Dest mode (see the file comment).
-template <bool Fast, bool Fp32>
-inline constexpr int vec_log_degree = !Fp32 ? 2 : Fast ? 3 : 8;
-
-/// Q(f) by Horner's rule. The degree-8 set's FP32 coefficients are c0 in Prgm2 and c1..c3 as the caller holds them
-/// (LRegs loaded before the loop, llk_lib/vec/common.h "Hoisted constants"); the fp16 ones are one SFPLOADI each.
-template <int Degree, typename C1, typename C2, typename C3>
-sfpi_inline sfpi::vFloat vec_log_q(const sfpi::vFloat f, C1 c1, C2 c2, C3 c3)
+/// The special values over y (file comment). The lanes outside (subnormal_max, +inf) take x inf + inf; among them, those
+/// with exponent field 0 (+-0, subnormals: SFPLOAD hands a subnormal over as such from either Dest width, and SFPMAD
+/// reads it as zero) take -inf. exponent: SFPEXEXP's biased exponent, computed by the caller where it fills an SFPMAD's
+/// latency.
+sfpi_inline sfpi::vFloat vec_log_specials(
+    const sfpi::vFloat x, sfpi::vFloat y, const sfpi::vFloat subnormal_max, const sfpi::vFloat infinity, const sfpi::vInt exponent)
 {
-    if constexpr (Degree == 8)
+    v_if (!(x > subnormal_max && x < infinity))
     {
-        return vec_polynomial::eval(
-            f,
-            sfpi::vConstFloatPrgm2,
-            c1,
-            c2,
-            c3,
-            vec_log_q8_c4,
-            vec_log_q8_c5,
-            vec_log_q8_c6,
-            vec_log_q8_c7,
-            vec_log_q8_c8);
-    }
-    else if constexpr (Degree == 3)
-    {
-        return vec_polynomial::eval(f, vec_log_q3_c0, vec_log_q3_c1, vec_log_q3_c2, vec_log_q3_c3);
-    }
-    else
-    {
-        static_assert(Degree == 2, "log: Q of degree 2, 3 or 8");
-        return vec_polynomial::eval(f, vec_log_q2_c0, vec_log_q2_c1, vec_log_q2_c2);
-    }
-}
-
-/// ln(x) of one value, special values included. Needs vec_log_init's constants.
-template <bool Fast, bool Fp32, typename C1, typename C2, typename C3>
-sfpi_inline sfpi::vFloat vec_log_value(const sfpi::vFloat x, C1 c1, C2 c2, C3 c3)
-{
-    // x = 2^q m, m in [sqrt(2) / 2, sqrt(2)).
-    const sfpi::vInt bits = sfpi::as<sfpi::vInt>(x);
-    const sfpi::vInt t    = bits - sfpi::vConstIntPrgm0;
-    const sfpi::vInt q    = sfpi::shft(t, -23, sfpi::ShiftMode::Arithmetic);
-    const sfpi::vFloat m  = sfpi::as<sfpi::vFloat>(bits - (q << 23));
-    const sfpi::vFloat f  = m - 1.0f;
-
-    // ln(1 + f) = f + f^2 Q(f); y = q ln2 + ln(1 + f).
-    const sfpi::vFloat qf = sfpi::convert<sfpi::vFloat>(q, sfpi::RoundMode::Nearest); // exact: |q| <= 128
-    const sfpi::vFloat r  = (f * f) * vec_log_q<vec_log_degree<Fast, Fp32>>(f, c1, c2, c3) + f;
-    sfpi::vFloat y        = qf * sfpi::vConstFloatPrgm1 + r;
-    if constexpr (!Fp32)
-    {
-        y = sfpi::convert<sfpi::vFloat16b>(y, sfpi::RoundMode::Nearest); // the 16-bit store truncates
-    }
-
-    // The special values (file comment).
-    const sfpi::vInt exponent = sfpi::exexp(x, sfpi::ExponentMode::Biased);
-    v_if (x < 0.0f || exponent >= 255)
-    {
-        const sfpi::vFloat infinity = std::numeric_limits<float>::infinity();
-        y                           = x * infinity + infinity;
-    }
-    v_endif;
-    v_if (exponent == 0)
-    {
-        y = -std::numeric_limits<float>::infinity();
+        y = x * infinity + infinity;
+        v_if (exponent == 0)
+        {
+            y = -infinity;
+        }
+        v_endif;
     }
     v_endif;
     return y;
 }
 
-/// log's part of vec_configure: the split point (Prgm0), ln 2 (Prgm1) and, for the degree-8 Q, its c0 (Prgm2).
+/// ln(x), 32-bit Dest. Needs vec_log_init's constants. Written in the order that fills SFPMAD's latency (SFPMAD.md:
+/// two cycles on Blackhole, a dependent instruction right behind it waits one).
+sfpi_inline sfpi::vFloat vec_log32_value(
+    const sfpi::vFloat x, const sfpi::vFloat c2, const sfpi::vFloat subnormal_max, const sfpi::vFloat infinity)
+{
+    const sfpi::vInt bits = sfpi::as<sfpi::vInt>(x);
+    sfpi::vInt t          = sfpi::as<sfpi::vInt>(sfpi::vFloat(vec_log32_neg_split));
+    t += bits;
+    const sfpi::vInt q   = sfpi::shft(t, -23, sfpi::ShiftMode::Arithmetic);
+    const sfpi::vFloat f = sfpi::as<sfpi::vFloat>(bits - (q << 23)) - 1.0f;
+
+    sfpi::vFloat acc = vec_log32_c7 * f + vec_log32_c6;
+    acc              = acc * f + vec_log32_c5;
+    acc              = acc * f + vec_log32_c4;
+    acc              = acc * f + vec_log32_c3;
+    acc              = acc * f + c2;
+    const sfpi::vFloat f2 = f * f;
+    acc                   = acc * f + sfpi::vConstFloatPrgm0;
+    const sfpi::vFloat qf = sfpi::convert<sfpi::vFloat>(q, sfpi::RoundMode::Nearest); // exact: |q| <= 129
+    acc                   = acc * f + sfpi::vConstFloatPrgm2;
+    const sfpi::vFloat r  = f2 * acc + f;
+    const sfpi::vInt exponent = sfpi::exexp(x, sfpi::ExponentMode::Biased);
+    const sfpi::vFloat y      = qf * sfpi::vConstFloatPrgm1 + r;
+    return vec_log_specials(x, y, subnormal_max, infinity, exponent);
+}
+
+/// ln(x), 16-bit Dest. Needs vec_log_init's constants.
+sfpi_inline sfpi::vFloat vec_log16_value(
+    const sfpi::vFloat x, const sfpi::vFloat b2, const sfpi::vFloat b3, const sfpi::vFloat subnormal_max, const sfpi::vFloat infinity)
+{
+    const sfpi::vUInt bits = sfpi::as<sfpi::vUInt>(x);
+    sfpi::vUInt t          = sfpi::as<sfpi::vUInt>(sfpi::vFloat(vec_log16_neg_split));
+    t += bits;
+    const sfpi::vUInt q   = sfpi::shft(t, -23); // q + 256: logical
+    const sfpi::vFloat mn = sfpi::as<sfpi::vFloat>(bits - (q << 23)); // -m
+
+    const sfpi::vFloat qf = sfpi::convert<sfpi::vFloat>(sfpi::as<sfpi::vSMag>(q), sfpi::RoundMode::Nearest); // exact
+    sfpi::vFloat p        = b3 * mn + b2;
+    const sfpi::vFloat w  = qf * sfpi::vConstFloatPrgm1 + sfpi::vConstFloatPrgm2;
+    p                     = p * mn + sfpi::vConstFloatPrgm0;
+    const sfpi::vFloat y = p * mn + w;
+    return vec_log_specials(x, y, subnormal_max, infinity, sfpi::exexp(x, sfpi::ExponentMode::Biased));
+}
+
+/// log's part of vec_configure: ln 2 (Prgm1) and the Dest mode's polynomial constants (Prgm0, Prgm2).
 template <bool Fast, bool Fp32>
 inline void vec_log_init()
 {
-    sfpi::vConstIntPrgm0   = vec_log_split_bits;
     sfpi::vConstFloatPrgm1 = vec_log_ln2;
-    if constexpr (vec_log_degree<Fast, Fp32> == 8)
+    if constexpr (Fp32)
     {
-        sfpi::vConstFloatPrgm2 = vec_log_q8_c0;
+        sfpi::vConstFloatPrgm0 = vec_log32_c1;
+        sfpi::vConstFloatPrgm2 = vec_log32_c0;
+    }
+    else
+    {
+        sfpi::vConstFloatPrgm0 = vec_log16_b1;
+        sfpi::vConstFloatPrgm2 = vec_log16_a0;
     }
 }
 
-/// ln(x) on Iterations iterations, in place.
+/// ln(x) on Iterations iterations, in place. Fast is Exact (file comment).
 template <bool Fast, bool Fp32, int Iterations>
 inline void vec_log_iterations()
 {
-    constexpr bool hoist = vec_log_degree<Fast, Fp32> == 8;
-    vec_hoisted_if<hoist> c1 = vec_log_q8_c1;
-    vec_hoisted_if<hoist> c2 = vec_log_q8_c2;
-    float c3                 = vec_log_q8_c3; // a third hoisted LReg does not fit ("too few lregs")
-#pragma GCC unroll 8
-    for (int d = 0; d < Iterations; d++)
+    const sfpi::vFloat infinity      = std::numeric_limits<float>::infinity();
+    const sfpi::vFloat subnormal_max = sfpi::as<sfpi::vFloat>(sfpi::vInt(0x007fffff));
+    if constexpr (Fp32)
     {
-        sfpi::dst_reg[0] = vec_log_value<Fast, Fp32>(sfpi::dst_reg[0], c1, c2, c3);
-        sfpi::dst_reg++;
+        const sfpi::vFloat c2 = vec_log32_c2;
+#pragma GCC unroll 8
+        for (int d = 0; d < Iterations; d++)
+        {
+            sfpi::dst_reg[0] = vec_log32_value(sfpi::dst_reg[0], c2, subnormal_max, infinity);
+            sfpi::dst_reg++;
+        }
+    }
+    else
+    {
+        const sfpi::vFloat b2 = vec_log16_b2;
+        const sfpi::vFloat b3 = vec_log16_b3;
+#pragma GCC unroll 8
+        for (int d = 0; d < Iterations; d++)
+        {
+            sfpi::dst_reg[0] = vec_log16_value(sfpi::dst_reg[0], b2, b3, subnormal_max, infinity);
+            sfpi::dst_reg++;
+        }
     }
 }
 
