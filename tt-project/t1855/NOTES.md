@@ -1,0 +1,24 @@
+# Task 1855: device-backend VBench scoring through the broker on yyz2-c21u08
+
+State at 23:25 PST 12-13 (run 7243, after its 3rd compaction): design final, no edit made yet, no job sent.
+
+## Design
+- templates/broker-box/send.sh: optional BROKER_BOX_Q (a folder under the lane folder, used instead of <lane>/t<task>),
+  for a shared tool whose job folder is not the calling task's (the scorer lives in <lane>/t1758).
+- bin/fasth3-score-device: the off lines (93-94) go; device-lint before the first copy; the job goes out with
+  send.sh run (BROKER_BOX_STATE=$D/broker, BROKER_BOX_Q=$M, tag <name>-<k>, budget 570); the job's own lines are read
+  from the broker log (never its header: it prints environment variables); rc 0/7 go on, 75/255/1 pause, others fail.
+- tt-project/t1758/box1758.sh (tracked in the project root; on the box at $M/drv/box1758.sh): job.lock and the soak
+  look out, the name-based holder look out of the device path, the chip clock in the start and end lines.
+- bin/fasth3-score: the note of lines 38-43 says the route is open through the broker.
+- bin/tests/test_fasth3_broker_boxes.py: the closed-route test becomes an open-route test; a BROKER_BOX_Q test.
+
+## Box (read-only looks, 23:13-23:20 PST)
+- $M=/mnt/raid/smarton/fasth3-c21u08/t1758 has no job.env, rc or cwd yet: stage job.env (TT_METAL_HOME=$M/build).
+- $M/in has a.mp4 b.mp4 c.mp4 d.mp4, $M/out has cpu-run1.json tt-run1.json tt-run2.json (the 12-13 trial).
+- Broker log form: `[HH:MM:SS] [stdout] <line>`; `tt-device-mcp logs <id>`; `tt-device-mcp status -j <id>`.
+
+## Next step
+Edit the four scripts and the test, run the tests, commit (harness repo; tp-commit for t1758/box1758.sh and t1855/),
+copy box1758.sh to the box (temp name, mv), stage job.env, ledger entry, then one trial list through
+`fasth3-score --device --list` under `ttp detach` with TTP_TASK_ID=1855.
