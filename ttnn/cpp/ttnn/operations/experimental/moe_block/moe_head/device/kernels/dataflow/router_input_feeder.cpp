@@ -64,7 +64,7 @@ struct InputFeederArgs {
     // routing_planner's args)
     uint32_t planner_rows_word;
     uint32_t planner_region_base;
-    uint32_t step6_helper;  // (no instance here: my BRISC's instance hands me part of its step 6)
+    uint32_t planner_helper;  // (no instance here: my BRISC's instance shares staging and placement)
     routing_planner::PlannerArgs planner;
     uint32_t engine_done_semaphore_address;  // (common [1])
     uint32_t arrival_slot(uint32_t position) const { return arrival_order[position]; }
@@ -226,8 +226,8 @@ void process_row_block(const InputFeederArgs& args, uint32_t block) {
         *reinterpret_cast<volatile tt_l1_ptr uint32_t*>(args.planner_rows_word) = 0;
         if (args.planner_region_base) {  // (no instance here when the chip has fewer experts than planner RISCs)
             routing_planner::plan(args.planner, args.planner_region_base);
-        } else if (args.step6_helper) {
-            routing_planner::step6_helper(args.done_words + router_done_words::kStep6Helper);
+        } else if (args.planner_helper) {
+            routing_planner::planner_helper(args.done_words + router_done_words::kPlannerHelper);
         }
     }
 }

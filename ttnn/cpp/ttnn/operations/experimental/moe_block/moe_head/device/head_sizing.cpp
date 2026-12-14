@@ -1629,7 +1629,8 @@ RoutingSizes routing_exchange_sizes(
     const int64_t routing_header_padded_bytes = routing_header_bytes(experts_per_chip, instances);
     const int64_t routing_slot_capacity_bytes = routing_slot_bytes(tokens_per_chip, top_k, experts_per_chip, instances);
     const int64_t owned_accumulators_max = (accumulators + instances - 1) / instances;
-    const int64_t home_tokens_max = owned_accumulators_max * ((tokens_per_chip + accumulators - 1) / accumulators);
+    const int64_t slice_tokens = moe_head_routing_words::max_slice_tokens(tokens_per_chip, instances);
+    const int64_t cursor_stride = moe_head_routing_words::cursor_stride(tokens_per_chip, instances);
     const int64_t instance_block_bytes = align_to_16(2 * (int64_t(experts_per_chip) + 1));
     const int64_t max_picks_per_chip = std::min(top_k, experts_per_chip);
     const int64_t uncapped_entries = (ceil_div(int64_t(num_chips) * tokens_per_chip * max_picks_per_chip, instances) +
@@ -1643,11 +1644,11 @@ RoutingSizes routing_exchange_sizes(
         align_to_64(4 * int64_t(instances) * num_chips) + align_to_64(4 * num_chips) +
         num_chips * instance_block_bytes +
         align_to_64(std::max(
-            4 * home_tokens_max * top_k + 16 * int64_t(num_chips),
+            4 * slice_tokens * top_k + 16 * int64_t(num_chips),
             int64_t(moe_head_routing_words::kStep6BlockBytes))) +  // (the staging: also step 6's hand-off block)
         num_chips * routing_header_padded_bytes +
         align_to_64(4 * entries_capacity + 128 * int64_t(num_chips) * instances) +
-        align_to_64(4 * int64_t(num_chips) * instances) + align_to_64(2 * int64_t(experts_per_chip) * tokens_per_chip) +
+        align_to_64(4 * int64_t(num_chips) * instances) + align_to_64(2 * int64_t(experts_per_chip) * cursor_stride) +
         align_to_64(4 * instance_rows) + align_to_64(8 * instance_rows) + align_to_64(128 * owned_accumulators_max) +
         instances * 64 + moe_block_plan_words::kPlanHeadBytes + 2 * align_to_64(4 * (int64_t(experts_per_chip) + 32)) +
         64 + num_chips * align_to_16(2 * int64_t(experts_per_chip)) +

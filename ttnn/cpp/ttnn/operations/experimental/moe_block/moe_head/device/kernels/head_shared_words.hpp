@@ -169,6 +169,14 @@ inline constexpr uint32_t kMaxTokens = kEntryToken.limit();           // 2048 to
 inline constexpr uint32_t kMaxExpertsPerChip = kEntryExpert.limit();  // 64
 // (the planner's local-memory counters: per global expert first)
 inline constexpr uint32_t kLocalCounterWords = 1024;
+// Each instance stages one consecutive slice. A receiver can reuse its row
+// cursors after each slice. Round the stride to pairs for aligned word clears.
+constexpr uint32_t max_slice_tokens(uint32_t tokens, uint32_t instances) {
+    return (tokens + instances - 1) / instances;
+}
+constexpr uint32_t cursor_stride(uint32_t tokens, uint32_t instances) {
+    return (max_slice_tokens(tokens, instances) + 1) & ~1u;
+}
 // the routing planner's staging area at least this (its step 6 hand-off block reuses it - routing_planner.hpp)
 inline constexpr uint32_t kStep6BlockBytes = 1024;
 
@@ -230,8 +238,8 @@ constexpr uint32_t kNcriscTopKDone = 64;   // compute PACK -> NCRISC: the top-K 
 constexpr uint32_t kRowsWritten = 80;      // BRISC -> compute UNPACK: every share of the rows written (route words)
 constexpr uint32_t kRouteWordsReady = 96;  // compute UNPACK -> BRISC: the route words in L1
 constexpr uint32_t kPartialsIn = 112;      // NCRISC -> compute PACK: the engine's partial logits are in
-// BRISC -> NCRISC (a step 6 helper core): the routing planner's hand-off block address (routing_planner.hpp Step6Block)
-constexpr uint32_t kStep6Helper = 128;
+// BRISC -> NCRISC mailbox for the outgoing staging task, then the incoming placement task.
+constexpr uint32_t kPlannerHelper = 128;
 constexpr uint32_t kLiveRowTiles = 144;  // BRISC -> NCRISC (padded_chunk): the live row tiles (kLiveRowTilesValid)
 constexpr uint32_t kCount = 10;          // (the words: kLiveRowTiles the last)
 static_assert(kLiveRowTiles == kStride * (kCount - 1), "the input feeder zeroes kCount words, kLiveRowTiles last");
