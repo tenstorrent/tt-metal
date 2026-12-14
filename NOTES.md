@@ -337,3 +337,18 @@ Next run, in order:
   holds the follow-up for sheet jobs of 4 forwards). If the script says the check did not pass: serve line stays held,
   say so, and hand the follow-up a line on it.
 - fasth3-gap-row not run: row `ref2va-setup` belongs to tasks 906 / 947 / 966; my 0.10 s is measured on Flash only.
+
+## State at 00:12 PST 12-14 (run 7263: finished)
+
+- Job je (broker job 059, yyz2-d30u08, 23:51-23:58 PST) on the landed head dc803793a692: res `7 436 69.05 059`.
+  Voice + sheet 6 of 6 clips byte-equal to task 1809's, none differing. The twin arm did not run
+  (stopped on time: 109 s left, 150 needed; host load 67-72). Cover for the twin: jobs jb and jc, the change touches
+  only reference jobs, base 6c3371f0f70e checked by task 1850. je's seconds are not rows.
+- `bash scratch/after-je.sh` ran once: serve line 6c3371f0f70e -> dc803793a692 at 00:01 PST 12-14
+  (backup `.bak-1214-t1842` beside it), sulphur note 9612f55dd4cd6e3d (read), SENT note filed,
+  ROWS-floor.md has the je line and the verdicts.
+- Rule 1809 at 4 forwards with VBench in: voice pass; sheet miss (line 7, sound level); table line does not land.
+- 00:01 PST update (order 5706, yyz2-d30u08 device-down report): nothing to withdraw (je had ended); broker
+  answered at 00:05 PST, its row for 059 shows exit 0, rc file holds 7. No job of this task on yyz2-d35u02.
+- Hand-off: status done, written to run 7263's result.json. Left for the follow-up: the floor choice for
+  sheet jobs of 4 forwards (with the 20784 test tidy, scratch/tidy-20784.patch).
