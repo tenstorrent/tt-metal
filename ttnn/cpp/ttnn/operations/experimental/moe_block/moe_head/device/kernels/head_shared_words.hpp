@@ -225,6 +225,13 @@ constexpr uint32_t first_column(uint32_t share) { return share * kColumns; }
 constexpr uint32_t end_column(uint32_t share) { return (share + 1) * kColumns; }
 }  // namespace router_shares
 
+// Only the local TP block receives logits in HOLD. Peer partials use the arrival
+// zone. With multiple iterations, store the exact scores in the next HOLD block
+// so new logits can land during top-K. Head planning requires at least two ranks.
+constexpr uint32_t router_score_block(uint32_t position, uint32_t tp_size, uint32_t iterations) {
+    return iterations > 1 ? (position + 1) % tp_size : position;
+}
+
 // The router kernels' done words: byte offsets from the done-words base (the arena's "words" region, head_sizing.cpp
 // router_layout: kCount words, 16 B apart), each a flag word one kernel sets and another waits on (and re-arms)
 namespace router_done_words {
@@ -240,8 +247,12 @@ constexpr uint32_t kRouteWordsReady = 96;  // compute UNPACK -> BRISC: the route
 constexpr uint32_t kPartialsIn = 112;      // NCRISC -> compute PACK: the engine's partial logits are in
 // BRISC -> NCRISC mailbox for the outgoing staging task, then the incoming placement task.
 constexpr uint32_t kPlannerHelper = 128;
-constexpr uint32_t kLiveRowTiles = 144;  // BRISC -> NCRISC (padded_chunk): the live row tiles (kLiveRowTilesValid)
-constexpr uint32_t kCount = 10;          // (the words: kLiveRowTiles the last)
+// Reuse the input slots as soon as UNPACK has consumed them. The output
+// slots remain live until the writer has drained the route words.
+constexpr uint32_t kInputsConsumed = 144;  // UNPACK -> BRISC
+constexpr uint32_t kOutputsWritten = 160;  // BRISC -> NCRISC
+constexpr uint32_t kLiveRowTiles = 176;    // BRISC -> NCRISC (padded_chunk): the live row tiles (kLiveRowTilesValid)
+constexpr uint32_t kCount = 12;            // (the words: kLiveRowTiles the last)
 static_assert(kLiveRowTiles == kStride * (kCount - 1), "the input feeder zeroes kCount words, kLiveRowTiles last");
 // (kLiveRowTiles' valid bit, 0x80000000: set with the live row tiles; the NCRISC waits for it)
 constexpr uint32_t kLiveRowTilesValidShift = 31;

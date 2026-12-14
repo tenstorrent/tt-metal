@@ -59,7 +59,7 @@ struct InputFeederArgs {
     uint32_t best_page_l1;  // the cb_best page
     uint32_t rows_l1;       // the joint routing rows
     uint32_t scale_bits;    // the route scale's fp32 bits
-    uint32_t scores_l1;     // my block of the logits: the scores
+    uint32_t scores_l1;     // exact scores in HOLD
     // (the routing exchange, after the tail: my planner rows word, my planner instance's region (0: none here), then
     // routing_planner's args)
     uint32_t planner_rows_word;
@@ -214,6 +214,16 @@ void process_row_block(const InputFeederArgs& args, uint32_t block) {
                 set_l1_data_cache<false>();
             }
             *reinterpret_cast<volatile tt_l1_ptr uint32_t*>(args.done_words + router_done_words::kNcriscRowsDone) = 1;
+        }
+        if (iteration + 1 < router_iterations) {
+            // The next logits may land during top-K, but the compute threads
+            // must not reuse this iteration's output pages before the BRISC is done.
+            volatile tt_l1_ptr uint32_t* written =
+                reinterpret_cast<volatile tt_l1_ptr uint32_t*>(args.done_words + router_done_words::kOutputsWritten);
+            while (*written == 0) {
+                invalidate_l1_cache();
+            }
+            *written = 0;
         }
     }  // (router iterations)
     if constexpr (padded_chunk && row_block::BLOCKS > 1) {

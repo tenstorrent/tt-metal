@@ -131,7 +131,7 @@ struct RouterComputeArgs {
     uint32_t best_page_l1;       // [+1] the cb_best page
     uint32_t rows_l1;            // [+2] the joint routing rows
     uint32_t scale_bits;         // [+3] the route scale's fp32 bits
-    uint32_t logits_l1;          // [+4] cb_logits' base (the scores: packed over their logits)
+    uint32_t logits_l1;          // [+4] cb_logits' base for the partials and the exact scores
     uint32_t route_words_l1;     // [+5] the route words' L1
     uint32_t first_token;        // [+6] my row tile's first token
     uint32_t math_sync_address;  // common [0] + router_math_sync_offset: the PACK -> MATH word
@@ -190,7 +190,8 @@ void process_row_block(const RouterComputeArgs& args) {
         cb_pop_front(cb_pack_to_unpack, 1);
         cb_wait_front(cb_bias, expert_tiles);
         for (uint32_t op = 0; op < args.num_ops; ++op) {
-            const uint32_t owner_block = router_tp_position;  // (my owner block)
+            const uint32_t owner_block = router_tp_position;
+            const uint32_t score_block = router_score_block(owner_block, tp_size, router_iterations);
             // (the one fin: the owner's - tp_size - 1 sources)
             const uint32_t arrivals = args.arrivals(owner_block);
             cb_reserve_back(cb_scores, expert_tiles);
@@ -247,7 +248,7 @@ void process_row_block(const RouterComputeArgs& args) {
             // (all in DEST at fp32: the partials, the bias unpacked straight to DEST, the adds on the SFPU - the FPU's
             // srcA / srcB hold TF32, a 10-bit mantissa: the sums and the bias add through them moved scores by up to
             // ~1e-3 and the picks of close experts with them) (a score tile a pass: DEST 0 its score, 1 its key, 2 / 3
-            // the operands - the score is kept: packed back over its logits in cb_logits, where the joint rows read
+            // the operands - the score is kept: packed in score_block in cb_logits, where the joint rows read
             // the picks' weights exactly; the key's low bits are the id)
             for (uint32_t tile = 0; tile < expert_tiles && live; ++tile) {
                 tile_regs_acquire();
@@ -292,7 +293,7 @@ void process_row_block(const RouterComputeArgs& args) {
                 tile_regs_commit();
                 tile_regs_wait();
                 pack_tile<true>(1, cb_scores, tile);
-                pack_tile<true>(0, cb_logits, owner_block * expert_tiles + tile);
+                pack_tile<true>(0, cb_logits, score_block * expert_tiles + tile);
                 tile_regs_release();
             }
             cb_push_back(cb_scores, expert_tiles);
@@ -304,6 +305,12 @@ void process_row_block(const RouterComputeArgs& args) {
             // no full 64-wide sorts, nothing packed until the end
             DeviceZoneScopedN("SE-RTOPK");
             cb_wait_front(cb_scores, expert_tiles);
+            if (iteration + 1 < router_iterations) {
+                // Every arrival slot has been consumed, including for an all-padding
+                // tile. Top-K now reads only the keys and the row builders use score_block.
+                UNPACK(
+                    (*reinterpret_cast<volatile uint32_t*>(args.done_words + router_done_words::kInputsConsumed) = 1));
+            }
             // (the network's run: top_k's power of two, at least 4 - top_k 6 sorts the top 8, the rows take its first
             // top_k)
             constexpr uint32_t sort_run = top_k <= 4 ? 4 : top_k <= 8 ? 8 : top_k <= 16 ? 16 : 32;
@@ -382,8 +389,7 @@ void process_row_block(const RouterComputeArgs& args) {
                // float): the cb_best page is in L1 once PACK has drained the packer (above) - PACK tells MATH
                // (math_sync_address)
                 const uint32_t best_page_l1 = args.best_page_l1, rows_l1 = args.rows_l1;
-                // (my block of cb_logits: the scores)
-                const uint32_t scores_l1 = args.logits_l1 + router_tp_position * router_score_stride;
+                const uint32_t scores_l1 = args.logits_l1 + score_block * router_score_stride;
                 const uint32_t scale_bits = args.scale_bits;
                 PACK(({
                     *reinterpret_cast<volatile uint32_t*>(args.math_sync_address) = 1;

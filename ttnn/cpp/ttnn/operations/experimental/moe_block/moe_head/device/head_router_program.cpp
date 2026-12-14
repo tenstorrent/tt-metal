@@ -5,6 +5,7 @@
 // The router cores' kernels and the routing exchange / planner arg blocks: ChipProgram::router, routing_args,
 // planner_args_named, send_block, planner_args.
 #include "head_chip_program.hpp"
+#include "kernels/head_shared_words.hpp"
 
 namespace ttnn::operations::experimental::moe_block::moe_head {
 
@@ -259,7 +260,8 @@ std::vector<KernelDescriptor> ChipProgram::router(std::vector<CBDescriptor>& cbs
     uint32_t scale_bits;
     std::memcpy(&scale_bits, &scale, 4);
     const Args tail = {router_arena_arg("words"), router_arena_arg("best"), router_arena_arg("out"), scale_bits};
-    const Arg own_hold_block = router_arena_arg("hold") + position * expert_tiles * kFp32TileBytes;
+    const auto score_block = router_score_block(position, tp_size, model.router_iterations);
+    const Arg scores = router_arena_arg("hold") + score_block * expert_tiles * kFp32TileBytes;
     const auto order = model.arrival_order(position);
     // router iterations: the router BRISC's args - the "rit" word, router core 0 (counts every router core and logits
     // port of the chip done with an iteration, then increments every matmul core's go word), the active ports' count,
@@ -303,7 +305,7 @@ std::vector<KernelDescriptor> ChipProgram::router(std::vector<CBDescriptor>& cbs
         add(feeder_args, Args{tp_size - 1, router_arrival0});
         add(feeder_args, order);
         add(feeder_args, tail);
-        add(feeder_args, own_hold_block);
+        add(feeder_args, scores);
         add(feeder_args, planner_risc_args(router_core_index, 1));  // (its NCRISC's)
         input_feeder_runtime_args.emplace_back(core, feeder_args);
         Args compute_args = {1u, 2u};  // (one op: the fin of my owner block - the compute's TP position)
@@ -315,8 +317,7 @@ std::vector<KernelDescriptor> ChipProgram::router(std::vector<CBDescriptor>& cbs
             Args{
                 router_arena_arg("hold"),
                 router_arena_arg("route"),
-                32 * (router_core_index %
-                      router_row_tiles)});  // (HOLD's base: my block position x expert_tiles pages on)
+                32 * (router_core_index % router_row_tiles)});  // (HOLD base for local logits and scores)
         router_compute_runtime_args.emplace_back(core, compute_args);
         const uint32_t router_row_tile = router_core_index % router_row_tiles;
         Args writer_args = {source_arg(SOURCE_ROWS)};
@@ -333,7 +334,7 @@ std::vector<KernelDescriptor> ChipProgram::router(std::vector<CBDescriptor>& cbs
         writer_args.push_back(
             source_arg(SOURCE_ROUTE) + buffers.block * model.tokens_per_chip * 4 *
                                            route_words(model.num_chips));  // (one page: this block's words on)
-        add(writer_args, Args{32 * router_row_tile, own_hold_block});
+        add(writer_args, Args{32 * router_row_tile, scores});
         if (model.router_iterations > 1) {  // (router iterations: router_iteration_args args before the planner's - am
                                             // I router core 0, then iteration_args)
             add(writer_args, u32(router_core_index == 0));
