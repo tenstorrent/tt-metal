@@ -16,7 +16,6 @@ namespace ckernel::sfpu {
 
 // _sfpu_exp_21f_bf16_ for x < 8, where its overflow handling can't trigger, with the polynomial
 // coefficients in Prgm1..3 (set by mish_init) instead of loaded every pass.
-template <bool is_fp32_dest_acc_en>
 sfpi_inline sfpi::vFloat _mish_exp_21f_(const sfpi::vFloat x) {
     constexpr float ONE_LN2 = 1.4426950216293334961f;
     sfpi::vFloat xlog2 = sfpi::max(x * ONE_LN2 + 127.f, 0.0f);
@@ -25,14 +24,10 @@ sfpi_inline sfpi::vFloat _mish_exp_21f_(const sfpi::vFloat x) {
     sfpi::vMag fractional_part = sfpi::exman(z);
     sfpi::vFloat frac = sfpi::convert<sfpi::vFloat>(fractional_part, sfpi::RoundMode::Nearest);
     frac = PolynomialEvaluator::eval(frac, sfpi::vConstFloatPrgm1, sfpi::vConstFloatPrgm2, sfpi::vConstFloatPrgm3);
-    sfpi::vFloat y = sfpi::setexp(frac, exponential_part);
-    if constexpr (!is_fp32_dest_acc_en) {
-        y = sfpi::convert<sfpi::vFloat16b>(y, sfpi::RoundMode::Nearest);
-    }
-    return y;
+    return sfpi::setexp(frac, exponential_part);
 }
 
-// bf16 accurate exp: z = 2^23 * (x / ln2 + 127) rounded to an integer and read as a float is
+// bf16 exp: z = 2^23 * (x / ln2 + 127) rounded to an integer and read as a float is
 // 2^E * m with E = floor(x / ln2) and m = 1 + frac(x / ln2) in [1, 2), so exp(x) = z * 2^(m-1) / m.
 // c(m) ~ 2^(m-1) / m on [1, 2) is a degree-3 minimax fit (relative error 6.6e-4).
 constexpr float MISH_EXP_C0 = 1.7756023406982422f;    // LReg
@@ -43,9 +38,10 @@ constexpr float MISH_EXP_C3 = -0.10644493252038956f;  // Prgm3
 constexpr float MISH_EXP_SCALE = 1.4426950216293334961f * 8388608.0f;
 constexpr float MISH_EXP_BIAS = 127.0f * 8388608.0f;
 
-// calculate_mish for bf16 Dest, accurate mode: x n / d for every x < 8 with one folded Newton step, and a
-// cheaper exp: x / ln2 + 127 (fp32, clamped at 0 by the max) times 2^23 is an integer below 2^31 for x < 88,
-// so one RNE cast gives exp_21f's integer; u is not rounded to bf16; n and d come from one u * a each.
+// calculate_mish for bf16 Dest, accurate and fast modes: x n / d for every x < 8 with one folded Newton
+// step, and a cheaper exp: x / ln2 + 127 (fp32, clamped at 0 by the max) times 2^23 is an integer below 2^31
+// for x < 88, so one RNE cast gives exp_21f's integer; u is not rounded to bf16; n and d come from one u * a
+// each.
 template <int ITERATIONS>
 inline void calculate_mish_bf16() {
     const sfpi::vFloat exp_scale = MISH_EXP_SCALE;
@@ -183,16 +179,16 @@ inline void calculate_mish_fp32() {
  *     x >= 0:  mish(x) = x * (1 - 2 / d)
  *     x <  0:  mish(x) = x * (n / d)
  * The x >= 0 form avoids cancellation for large x, where the reciprocal's error would be scaled by x.
- * The approximate and fp32 paths select the form by sign; the bf16 accurate path uses n / d. x >= 8 returns x.
+ * The fp32 paths select the form by sign; the bf16 path uses n / d. x >= 8 returns x.
  */
 template <bool APPROXIMATION_MODE, bool is_fp32_dest_acc_en, int ITERATIONS = 8>
 inline void calculate_mish() {
     constexpr float SAT_HI = 8.0f;
-    if constexpr (!is_fp32_dest_acc_en && !APPROXIMATION_MODE) {
+    if constexpr (!is_fp32_dest_acc_en) {
         calculate_mish_bf16<ITERATIONS>();
         return;
     }
-    if constexpr (is_fp32_dest_acc_en && !APPROXIMATION_MODE) {
+    if constexpr (!APPROXIMATION_MODE) {
         calculate_mish_fp32<ITERATIONS>();
         return;
     }
@@ -201,7 +197,7 @@ inline void calculate_mish() {
     for (int d = 0; d < ITERATIONS; d++) {
         sfpi::vFloat x = sfpi::dst_reg[0];
 
-        sfpi::vFloat u = _mish_exp_21f_<is_fp32_dest_acc_en>(x);
+        sfpi::vFloat u = _mish_exp_21f_(x);
         sfpi::vFloat denom = u + 1.0f;
         denom = denom * denom + 1.0f;
         // n goes before approx_recip so it fills the wait after the last SFPMAD.
@@ -213,10 +209,6 @@ inline void calculate_mish() {
         sfpi::vFloat result = x * t;
         v_if(x >= SAT_HI) { result = x; }
         v_endif;
-
-        if constexpr (!is_fp32_dest_acc_en) {
-            result = sfpi::convert<sfpi::vFloat16b>(result, sfpi::RoundMode::Nearest);
-        }
         sfpi::dst_reg[0] = result;
         sfpi::dst_reg++;
     }
@@ -232,7 +224,7 @@ inline void mish_init() {
         sfpi::vConstFloatPrgm1 = 4.16695364e-2f;
         sfpi::vConstFloatPrgm2 = 1.66664720e-1f;
         sfpi::vConstFloatPrgm3 = 4.99999851e-1f;
-    } else if constexpr (!is_fp32_dest_acc_en && !APPROXIMATION_MODE) {
+    } else if constexpr (!is_fp32_dest_acc_en) {
         // calculate_mish_bf16 coefficients.
         sfpi::vConstFloatPrgm1 = MISH_EXP_C1;
         sfpi::vConstFloatPrgm2 = MISH_EXP_C2;
