@@ -78,3 +78,20 @@ device-lint + occupancy; one run-bg job; rows; FLASH-LEFT.md lines; clean-up; re
   arm-token skip on line 174), run1851.sh, stage1851.sh, rows1851.py; py_compile / bash -n; tp-commit; ledger
   entry; stage /mnt/raid/smarton/fasth3-c21u08/t1851; re-check broker and 32 chips; send with
   `ttp detach t1851-a --idle-ok "waits on the yyz2-c21u08 broker" -- tt-project/harness/templates/broker-box/send.sh run yyz2-c21u08 1851 a 570 "<what>" -- bash /mnt/raid/smarton/fasth3-c21u08/t1851/run1851.sh a`.
+
+## 22:51 PST state (run 7225, after the 7th compaction)
+
+Done and in this folder: `agmm1851.py` (trial key `T1851_AGMM="<k>:<n>:<per_core_M>=<M>,<K>,<N>"` in agmm_config.py,
+table and pin path), `patch1851.py` (drive1801.py -> drive1851.py: noise copy after the clip's end mark with
+`noise_save_s`, arm tokens xs/xs2/xs3/xs4/xq6/xq4/xo8 that set the key and release the denoise traces, `agmm_blocks`
+per clip row, chip clock at clip start / mid / end). Both applied and compiled in the run's kit folder.
+L1: out-m12 does not fit (1440 KiB of CBs against about 1428 KiB) -> `cells_unrunnable`.
+
+Box (update 22:47 PST, message id 5668): no job on yyz2-c21u08 before tt-buddy's free note (chip 22). No job of this
+task has gone out. yyz2-d30u08 (`/mnt/raid/smarton/fasth3-d30u08`) has tree-721c4cfd08d2, build-a29b7b89691c, models,
+inputs; at 22:50 PST its broker runs another owner's job 029 with job 015 queued, host load 64 (other owners' python).
+
+Next: write job1851.sh (sed of job1801.sh; `T` comes from `hostname -s` there, both boxes covered), run1851.sh,
+stage1851.sh, rows1851.py; stage `t1851` on d30u08 (and c21u08); send with
+`tt-project/harness/templates/broker-box/send.sh run <alias> 1851 a 570 "..." -- bash <lane>/t1851/run1851.sh a`
+under `ttp detach`; to d30u08 only if its 1-minute load is under 48, else c21u08 right after the free note.
