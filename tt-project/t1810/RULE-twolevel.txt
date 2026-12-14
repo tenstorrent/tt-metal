@@ -1,0 +1,34 @@
+t1810 rule, written and committed before any clip of this task exists (2026-12-13 about 18:02 PST). Not rewritten after the clips.
+
+Question: LightX2V reference cell (reference transformer + 4-step reference adapter v1.0, 4 forwards, shifts 12 / 3) with the
+reference sheet + an anchored start picture. Does the clip's middle go to a level of the recipe's own, whatever the picture's
+level is, or does it stay a fixed distance under its picture?
+
+Arms, seeds 42 / 43 / 44, the same noise per seed in both arms (checked by the hashes of the noise blocks; task 1789's
+sheet + start clips have the same hashes if nothing went wrong):
+  (a) the start picture as it is: level 128.5.
+  (b) the same picture dimmed with one gain of 0.685 on its coded (sRGB) R, G and B values, rounded to 8 bits, nothing else
+      changed: level 88.0 by the same measure (computed before this rule: 88.03). Away from the dark toe that is a gain of
+      about 0.40 in linear light. No value clips (largest coded value 175).
+  The sheet, the prompt and everything else are task 1789's. Arm (b) renders first. If the job's time runs out before arm (a),
+  task 1789's sheet + start clip of that seed stands for (a), only if its noise hashes equal arm (b)'s.
+
+Measures, on the raw clips (yuv420 as the pipeline returns it; no host correction):
+  level of a frame  = mean luma, full range ((Y - 16) * 255 / 219), the 16-pixel border left out.
+  level of a picture = mean of 0.299 R + 0.587 G + 0.114 B of its coded values, the 16-pixel border left out (the measure
+                       that gives 128.5 for the start picture in tasks 1789, 1802 and 1804).
+  middle M          = mean level of frames 60-180 (both ends counted).
+  distance D        = M minus the level of the arm's own picture: Da = Ma - 128.5, Db = Mb - (the dimmed picture's level).
+
+Verdict per seed:
+  'own level'       if |Ma - Mb| <= 10.
+  'fixed distance'  if Db <= -20 (arm (b)'s middle is at least 20 levels under its own picture) and |Da - Db| <= 10.
+  anything else is reported as it is, with its numbers ('neither').
+  (The two pictures are 40.5 levels apart, so both cannot hold for one seed.)
+Overall: 'own level k of 3' and 'fixed distance k of 3'; no pooled verdict beyond the counts.
+
+Also reported, no verdict hangs on them: per arm and seed the levels at frames 8 / 24 / 120 and at the last frame against
+the arm's own picture, the luma curve (every 8th frame), and the look at frames 8 / 24 / 60 / 120 / 180 / 235.
+Reference held: by the look, the ginger cat of the sheet on screen in the looked-at frames, k of 3 per arm. The look is read
+by the task, not by a person.
+A clip that is missing or failed is reported as missing; its seed gets no verdict.
