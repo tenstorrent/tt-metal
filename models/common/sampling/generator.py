@@ -708,6 +708,7 @@ class SamplingGenerator:
                 self.tt_sampling.update_grammar_bitmask(grammar_bitmask)
             self._validate_trace_inputs(slot, logits, tt_out_tok)
             tt_out = self._execute_trace(key)
+            print("GEMMA4_SAMPLING_REPLAY",flush=True)
 
         # The penalty update now runs inside _run_sampling, so it is captured with the rest of the sampled
         # step and replayed with it -- there is nothing to do here.
@@ -842,6 +843,7 @@ def format_sampling_params(sampling_params, max_batch_size):
     for i in range(len(temperature)):
         top_p[i] = clamp(top_p[i], TOP_P_MIN, TOP_P_MAX)
 
+        orig_k=top_k[i]
         if temperature[i] == 0:
             temperature[i] = 1.0
             top_k[i] = 1
@@ -858,6 +860,7 @@ def format_sampling_params(sampling_params, max_batch_size):
         if top_k[i] > 32:
             top_k[i] = 32
 
+        if orig_k==65 and i==0: print("GEMMA_K",orig_k,top_k[i],flush=True)
         if repetition_penalty[i] == 0:
             repetition_penalty[i] = defaults["repetition_penalty"]
 
