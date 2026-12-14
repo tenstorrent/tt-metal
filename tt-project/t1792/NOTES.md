@@ -825,3 +825,40 @@ Next steps on a wake:
    o879, progress o893 (the voice run is task 1841's), result.json (message, cells, no_push, required lines).
 3. Clean-up: rigs and ledger entries 10053, 10096, 10140, 10183, 10237 (yyz2-c31u02 only after Quad's free note,
    not before about 06:30 PST and by 08:30 PST); the watcher and relay end by themselves at 05:00 PST.
+
+### Drafts for read 3 (written 04:00 PST, run 7334; check against the fl6 rows before posting)
+Correction to my own wording: NVIDIA's Flash preset HAS run once on our device, as a driver patch (task 1581, blx04
+job 339, 12-08: 10 s first + last, tau 1.25, forwards 1-2 dense, blocks 0, 1, 45, 46 of 47 dense, seeds 42-44 with
+dense twins: 15.23 s -> 12.71 s, 2.52 s saved; still-area flicker line missed on 3 of 3 seeds (sign text 1.10 x
+dense, leaves 1.21 x), pulse and fur rows missed; stop rule met, nothing landed). Never write "never ran".
+
+MISSING flash proper: the authors' release has no sparse attention: card and code run dense on every forward, which
+is what we serve. Sparse attention for Flash exists only as NVIDIA's Sol-Engine preset (tau 1.25, forwards 1-2 dense,
+4 edge blocks dense, INT8 weights). Missing from that on our side: (1) the preset as a key in the tree (no Flash
+entry in SOL_PRESETS; it ran once as a driver patch, task 1581, first + last only, and missed the flicker line on 3
+of 3 seeds); (2) its text case and a 4-forward split, never run (order o930 of 03:33 PST orders both, seeds 42-44
+with dense twins; no owner task at 03:40 PST); (3) its rows against the authors' reference: the sparse arms of this
+task (forwards 2-4, forwards 3-6; forwards 2-3 and 2-4 at 4 steps) ran with no dense edge blocks, so the preset
+itself has no per-forward row; (4) INT8 weights (ours are bf16); (5) the dense port's drift from the authors on text
+(final latent 0.880 at 6 steps and 0.876 at 4, against 0.985 with start + last pictures; the authors' own bf16 run
+holds 0.9505; cause searched in tasks 1843 and 1857); (6) Flash with a voice against the authors' full run (task
+1841, due 19:15-20:30 PST 12-14).
+| done when: the preset runs from a tree key on a broker box, text and first + last, seeds 42-44, each beside its
+dense twin from the same noise, with still-area flicker at or under the dense twin's on blocks still in both, the
+per-forward rows against the authors' fp32 beside the dense arm's, and seconds a clip against the 8.0 s target; and
+the text drift is closed to the authors' own bf16 level (final latent 0.95 or more).
+
+Required lines for the final message (fill the fl6 figures):
+- verdict: served Flash runs the card's attention (dense on every forward). Against the authors' CPU fp32 output on
+  seed 42: first + last agrees (4 steps: final latent 0.985, clip 25.5 dB / 0.957; 6 steps: <fl6>); text drifts from
+  forward 2 (6 steps 0.9503 at forward 2, final 0.880; 4 steps 0.9238, final 0.876).
+- gap: served Flash 10 s clip 13.76-14.05 s text (padded prompt length 73728) and 14.77-15.11 s first + last (padded
+  77824) against the 8.0 s target: 5.8-7.1 s over. Open cuts: NVIDIA's preset 2.52 s (measured, task 1581, picture
+  rows missed); 4 forwards instead of 6 about a third of the denoise (estimated; grid rows in the 4-step tasks).
+- reconcile: the 3.81 x / 3.85 x flicker rows (two encodes, blocks picked on the reference) against 1.05-1.26 x on
+  one encode: the one-encode rows stand (order o931). 'bf16 explains about 40 %' withdrawn 00:33 PST.
+- sources: card /home/smarton/fasth3/data/t1446/card/README.md; authors' code dc67ea77de77 (pipeline.py:50,
+  165-175; transformer.py:360-367); NVlabs/Sana 1006b6a219b4 models/minimax_h3/HyperFlow-Flash; rows in
+  /home/smarton/fasth3/data/flash-authors-ref/rows/; page /home/smarton/fasth3/private/flash-authors-ref/TABLE.md.
+- model card: VideoRebirthAI/hyperflow-h3-flash: 47 of 50 blocks, 4 / 6 / 8 steps (default 6), no CFG, Euler, shift
+  12, dense attention (`--attention auto|sdpa|fa3`).
