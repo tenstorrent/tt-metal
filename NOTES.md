@@ -23,3 +23,23 @@
 
 ## Next step
 Write the four kit files, killscan, tp-commit, stage, ledger entry, device-lint, start the detached wait-send.
+
+## State at 13:25 PST 12-14 (after the 4th compaction)
+
+Done: steps 1-2 (code commit 866e64f2e43c on ltx-rt 91b739f8f40b; 209 passed, 1 skipped; new test fails on the base).
+
+Kit in the project root, `tt-project/t1913/` (not yet tp-committed, nothing on the box yet):
+- `box/flash1913.sh` (written, `bash -n` ok): part 1 = task 1909's five cases (drive1909.py, same env as job 317),
+  part 2 = one LightX2V clip (voice male0 + first + last) by `drive1891.py` (copy of task 1891's driver, commit
+  011217676497), only when 240 s are left. Tree `tree-866e64f2e43c`, build `build-91b739f8f40b` (the tip's build).
+  Exit 0 both done; 7 stopped on time or the clip did not fit (send the same tag again: part 1 is skipped);
+  6 failed; 75 nothing opened. The clip counts only with a `"kind": "clip"` row in `out/<tag>/clip/rows.jsonl`.
+- Still to write: `stage1913.sh` (as `tt-project/t1909/stage1909.sh`; `--link-dest=$T/tree-bd1364aa100a`; clip inputs
+  copied on the box from `$T/t1891/in`; `job.env` with `TT_METAL_HOME=$T/build-91b739f8f40b`) and `wait-send.sh`
+  (as task 1909's; no send while a `/t1908/` job is queued; tag `land1`, budget 570).
+
+Next step: write the two scripts, `ttp killscan` all three, tp-commit, stage to yyz2-d30u08, ledger entry
+(`ttp machines change add yyz2-d30u08 ...`), `ttp occupancy yyz2-d30u08 --step test`, device-lint, then
+`ttp detach t1913-job --idle-ok "waits on the yyz2-d30u08 broker" -- tt-project/t1913/wait-send.sh` from the root.
+While it waits: step 5 (saved evidence from job 317's files) and the two note drafts. The landing needs only the
+five cases (bit-equal as in job 317, rc 0, no hang); the clip is best effort.
