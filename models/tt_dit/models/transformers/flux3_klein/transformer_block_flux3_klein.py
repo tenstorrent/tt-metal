@@ -14,7 +14,7 @@ from ....layers.linear import ColParallelLinear, RowParallelLinear
 from ....layers.module import Module
 from ....layers.normalization import DistributedLayerNorm
 from ....parallel.config import DiTParallelConfig
-from ....parallel.manager import CCLManager, CCLOp
+from ....parallel.manager import CCLManager
 from ....utils.matmul import FusedMMRSConfig, agmm_shape_configs, get_agmm_config
 from ....utils.tensor import prepare_weight_for_concatenated_input
 
@@ -109,6 +109,17 @@ GATHER_ONCE_MATMUL_BLOCKS: dict[tuple[int, int], dict[int, tuple[tuple[int, ...]
         **{rows: ((8, 6, 12, 2, 2), (8, 6, 12, 2, 2)) for rows in (4608, 8192, 10752, 20480, 23040)},
     },
 }
+
+
+def fused_proj_out(ccl_manager: CCLManager, parallel_config) -> bool:
+    """proj_out runs the fused matmul + reduce-scatter + gated residual on a ringing TP axis and on a TP pair with a
+    tuned config (DP8's (2, 2)); on any other pair (DP4's (4, 2)) it runs matmul, reduce-scatter and addcmul, since the
+    fused op hangs on that pair."""
+    tp = parallel_config.tensor_parallel
+    return (
+        ccl_manager.get_topology(tp.mesh_axis) == ttnn.Topology.Ring
+        or (parallel_config.sequence_parallel.factor, tp.factor) in PAIR_PROJ_OUT_MMRS_CONFIGS
+    )
 
 
 class Flux3KleinAttention(Attention):
@@ -461,7 +472,7 @@ class Flux3KleinTransformerBlock(Module):
         return self._proj_out_addcmul(attn, mlp, x, gate)
 
     def _proj_out_addcmul(self, attn: ttnn.Tensor, mlp: ttnn.Tensor, x: ttnn.Tensor, gate: ttnn.Tensor) -> ttnn.Tensor:
-        if self._ccl_manager.get_topology(self.proj_out.mesh_axis, CCLOp.REDUCE_SCATTER) == ttnn.Topology.Ring:
+        if fused_proj_out(self._ccl_manager, self._parallel_config):
             return self.proj_out.forward_fused_addcmul(
                 [attn, mlp], x, gate, scalar=1.0, mmrs_config=self.pair_proj_out_mmrs_config
             )
