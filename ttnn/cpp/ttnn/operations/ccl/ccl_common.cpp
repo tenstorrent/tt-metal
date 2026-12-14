@@ -226,8 +226,9 @@ tt::tt_fabric::Topology get_axis_topology(
         const auto axis_torus =
             east_west ? tt::tt_fabric::FabricConfig::FABRIC_2D_TORUS_X : tt::tt_fabric::FabricConfig::FABRIC_2D_TORUS_Y;
         axis_can_wrap =
-            !directions.empty() && is_axis_straight(mesh_device, axis) &&
-            (fabric_config == axis_torus || fabric_config == tt::tt_fabric::FabricConfig::FABRIC_2D_TORUS_XY);
+            !directions.empty() &&
+            (fabric_config == axis_torus || fabric_config == tt::tt_fabric::FabricConfig::FABRIC_2D_TORUS_XY) &&
+            is_axis_straight(mesh_device, axis);
     } else {
         axis_can_wrap = fabric_config == tt::tt_fabric::FabricConfig::FABRIC_1D_RING;
     }
