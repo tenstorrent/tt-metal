@@ -34,9 +34,10 @@
   `ref2va_bf16` with dense attention, and its no-voice twins on `fl2va_bf16`. So endpoints + voice is the ref2va
   route with 49 kept blocks, edge blocks kept 0, 1, 47, 48, not the fl2va route.
 - Sink: our tree has one sink, the prefix: every row in front of the target video (text, condition, audio;
-  `pipeline_minimax_h3.py:4525-4560`, `sol_prepass.py:145-158`). NVIDIA's t2v / fl2va preset uses the prefix
-  too (`HF/config.py:58`); its ref2va preset uses `text_audio`, the blocks that hold text or audio rows
-  (`HF/config.py:62`, `HF/attention.py:340-347`). So on the ref2va route our sink and NVIDIA's reference sink are
+  its length is computed at `pipeline_minimax_h3.py:5140-5146`, handed on by `_set_sol_attention` at
+  `:4525-4560` and used at `sol_prepass.py:145-158`). NVIDIA's t2v / fl2va preset uses the prefix too (the
+  default `sink = "prefix"` at `HF/config.py:38`; the preset at `:58` sets no other); its ref2va preset uses
+  `text_audio`, the blocks that hold text or audio rows (`HF/config.py:62`, `HF/attention.py:340-348`). So on the ref2va route our sink and NVIDIA's reference sink are
   not the same set of blocks. In arm S the sink stays as P ran it, with router, precision and pooling.
 - Task 1581's rows (first + last, no voice, 243 frames, 6 forwards, the edge schedule, missed on 3 of 3 seeds)
   are historical: its sparse tree (2cb1d70adf65) and its dense tree (59c3debd2a7d) differ, so they are neither a

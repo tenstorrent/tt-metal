@@ -13,12 +13,13 @@ there. The one class where S is sparse has no fixture, and neither has the first
   yyz2-d30u08 `/mnt/raid/smarton/fasth3-t1843/b0steps-bf16/{qr,kr}.pt`. It is the only saved Q and K: 512
   blocks of 64 tokens, the last one with 8.
 - NVIDIA's `route_and_compact` was read, not run. It and the three kernels that feed it are Triton GPU kernels
-  (NVlabs/Sana branch `sol-engine` at b4f23614124d, `models/minimax_h3/Sol-H3/h3_runtime/bsa_metadata.py:82-106`,
+  (NVlabs/Sana branch `sol-engine` at b4f23614124d, `models/minimax_h3/Sol-H3/h3_runtime/bsa_metadata.py:11-102`
+  with the OR of hit, band and sink at `:82-89` and its wrapper `route_and_compact` at `:106-177`,
   `third_party/sol_attn/preprocess.py:102-241`, score and sink in `sparse_attention.py:740-835`); our hosts have
   no CUDA and no Triton. The comparison runs a line-by-line torch transcription of them:
   `tt-project/t1880/route_cmp1880.py` (branch fasth3-opt), with `python -I`, nothing of that repository executed.
 - Ours is the CPU golden the device kernel is tested against at 98.5 % or better
-  (`test_sol_prepass_minimax_h3.py:48-74` with `sol_prepass.py:75-181` at origin/ltx-rt bd5ff4ccf50e: band 1, first
+  (`test_sol_prepass_minimax_h3.py:48-74` with `sol_prepass.py:108-180` at origin/ltx-rt bd5ff4ccf50e: band 1, first
   block of each shard forced, prefix query blocks dense). So the rows compare the two routes' arithmetic and
   policy. They are not NVIDIA's binary and not our device kernel's bits.
 - Sample: the files sit on a box where this task may run no CPU work and the copy route is slow, so @@NBLK@@ of the
@@ -37,10 +38,11 @@ there. The one class where S is sparse has no fixture, and neither has the first
 
 ### Where the two routes differ
 
-1. Arithmetic: NVIDIA stores the key centroids in bf16 (`preprocess.py:102-134`), ours keeps fp32. That flips
-   @@DIFF@@ of @@FREE@@ threshold-only triples at tau 1.25, all close to the threshold. Read side by
-   side, the formulas for mean, variance, threshold and score are the same (`preprocess.py:142-241` against
-   `test_sol_prepass_minimax_h3.py:64-69`), so with fp32 centroids the hits are equal by construction: the script
+1. Arithmetic: NVIDIA stores the key centroids in bf16 (the buffer at `preprocess.py:348-352`, filled by the
+   kernel at `:102-134`), ours keeps fp32. That flips @@DIFF@@ of @@FREE@@ threshold-only triples at tau 1.25,
+   all close to the threshold. Read side by side, NVIDIA's formulas for mean, variance and threshold
+   (`preprocess.py:142-241`) and for the score (`sparse_attention.py:782`) are the same as ours
+   (`test_sol_prepass_minimax_h3.py:64-69`), so with fp32 centroids the hits are equal by construction: the script
    models this one difference and is not an independent test of the formulas.
 2. Policy, ours only: the first key block of each device shard (blocks 64, 128, ..., 448: 7 beyond the sink) is
    always kept exact. NVIDIA keeps it only on a hit (@@RFORCE@@ % of the time on this fixture).

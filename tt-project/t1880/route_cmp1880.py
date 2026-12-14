@@ -7,12 +7,12 @@ fetch_prio1880.sh as raw bytes.
 
 "nv" is a line-by-line torch transcription of NVIDIA's Triton kernels (NVlabs/Sana branch sol-engine, commit
 b4f23614124d, folder models/minimax_h3; they need CUDA and were read, not run):
-  Sol-H3/h3_runtime/third_party/sol_attn/preprocess.py  _reduce_kv_kernel (:102-134, kc stored as bf16),
+  Sol-H3/h3_runtime/third_party/sol_attn/preprocess.py  _reduce_kv_kernel (:102-134; its kc buffer is bf16, :348-352),
   _reduce_kc_stats_kernel (:142-182), _diag_threshold_kernel (:190-241)
   Sol-H3/h3_runtime/sparse_attention.py _build_bsa_metadata (:740-835, the score einsum and the sink range)
   Sol-H3/h3_runtime/bsa_metadata.py _route_and_compact_kernel (:82-89, the OR of hit, band and sink)
 "us" is our golden: torch_reference of models/tt_dit/tests/models/minimax_h3/test_sol_prepass_minimax_h3.py:48-74
-with build_constants of models/tt_dit/models/transformers/minimax_h3/sol_prepass.py:75-181 at origin/ltx-rt
+with build_constants of models/tt_dit/models/transformers/minimax_h3/sol_prepass.py:108-180 at origin/ltx-rt
 bd5ff4ccf50e (band 1, force_first_block, dense_prefix_queries). The device kernel is tested against this golden;
 this script runs no device code.
 
