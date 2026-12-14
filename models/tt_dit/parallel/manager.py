@@ -951,6 +951,12 @@ class CCLManager:
             return ttnn.Topology.Ring
         return self._topologies[mesh_axis]
 
+    def get_num_links(self, mesh_axis, op=None):
+        # A 2-device ring sends the neighbour both ways, each direction on its own links, and a pair has two.
+        if self._pair_ring(op, mesh_axis) and self.get_topology(mesh_axis, op) == ttnn.Topology.Ring:
+            return 1
+        return self.num_links
+
     def _minimal_rs_topology(self, mesh_axis):
         # reduce_scatter_minimal_async has no 2-device ring: it runs Linear on a pair.
         if self.mesh_device.shape[mesh_axis] == 2:

@@ -45,10 +45,13 @@ def test_set_topology_refuses_a_topology_the_axis_cannot_run(expect_error) -> No
 
 def test_reduce_scatter_rings_on_a_device_pair() -> None:
     """On a 2-chip axis the strided and fused matmul reduce-scatters run Ring, unless the manager was asked for Linear;
-    every other op stays Linear there, and so does the manager's own reduce_scatter_minimal_async."""
+    every other op stays Linear there, and so does the manager's own reduce_scatter_minimal_async. The pair ring runs
+    one link each way."""
     manager = _manager([Ring, Linear], shape=(4, 2))
     assert [manager.get_topology(1), manager.get_topology(1, CCLOp.REDUCE_SCATTER)] == [Linear, Ring]
     assert manager._minimal_rs_topology(1) == Linear
+    manager.num_links = 2
+    assert [manager.get_num_links(1), manager.get_num_links(1, CCLOp.REDUCE_SCATTER)] == [2, 1]
     manager.set_topology(CCLOp.REDUCE_SCATTER, Linear, 1)
     assert manager.get_topology(1, CCLOp.REDUCE_SCATTER) == Linear
     manager.set_topology(CCLOp.REDUCE_SCATTER, Ring, 1)
