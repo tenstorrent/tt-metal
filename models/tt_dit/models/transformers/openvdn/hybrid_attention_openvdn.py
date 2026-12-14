@@ -156,6 +156,10 @@ class OpenVDNHybridAttention(MiniMaxH3Attention):
     def bounds(self, layout: HybridLayout) -> list[tuple[int, int]]:
         return window_bounds(layout.num_frames, self.radius, self.chunk)
 
+    def full_cover(self, layout: HybridLayout) -> bool:
+        """Every frame's window holds every frame (at most 10 frames with the released chunk 5, radius 1)."""
+        return all(lo <= 0 and hi >= layout.num_frames - 1 for lo, hi in self.bounds(layout))
+
     def release_layout_state(self, keep: HybridLayout) -> None:
         """Drop the windows, cached masks and the device's shared cached tensors unless they are `keep`'s, so one
         layout's state stays resident, not one per served length. Untraced runs only: a captured trace replays into
@@ -221,8 +225,11 @@ class OpenVDNHybridAttention(MiniMaxH3Attention):
         v_BHNE, _, _ = ttnn.experimental.nlp_create_qkv_heads(
             v_1BNF, num_heads=self.n_local_heads, num_kv_heads=0, transpose_k_heads=False
         )
-        rows = self._row_inputs(x_local, layout, geo)
-        q_heads, k_heads, v_heads = (self._rows_to_heads(t) for t in (q_1BNF, k_1BNF, v_1BNF))
+        # When every window covers every frame the softmax is dense and the reference has no linear readout at all.
+        linear = not self.full_cover(layout)
+        if linear:
+            rows = self._row_inputs(x_local, layout, geo)
+            q_heads, k_heads, v_heads = (self._rows_to_heads(t) for t in (q_1BNF, k_1BNF, v_1BNF))
 
         window = self._window(layout)
         q_global = None
@@ -248,24 +255,25 @@ class OpenVDNHybridAttention(MiniMaxH3Attention):
         softmax_1BND = self._gather(softmax_1BND, dim=3, mesh_axis=self.tp_mesh_axis, factor=self.tp_factor)
         out = self.to_out(softmax_1BND, force_transpose=False, compute_kernel_config=self.mm_compute_kernel_config)
 
-        text = None
-        if self.enable_text_state and layout.text_len:
-            text = (layout.text_start, layout.text_start + layout.text_len)
-        readout = self.linear_attention(
-            q_heads,
-            k_heads,
-            v_heads,
-            video_row=geo.head,
-            frame_stride=geo.slot,
-            num_frames=layout.num_frames,
-            frame_size=(layout.frame_height, layout.frame_width),
-            bounds=self.bounds(layout),
-            text=text,
-            rows=rows,
-        )
-        readout = self._heads_to_rows(readout, self.n_local_heads * self.head_dim)
-        readout = self._gather(readout, dim=3, mesh_axis=self.tp_mesh_axis, factor=self.tp_factor)
-        out = ttnn.add(out, self.to_out_linear(readout))
+        if linear:
+            text = None
+            if self.enable_text_state and layout.text_len:
+                text = (layout.text_start, layout.text_start + layout.text_len)
+            readout = self.linear_attention(
+                q_heads,
+                k_heads,
+                v_heads,
+                video_row=geo.head,
+                frame_stride=geo.slot,
+                num_frames=layout.num_frames,
+                frame_size=(layout.frame_height, layout.frame_width),
+                bounds=self.bounds(layout),
+                text=text,
+                rows=rows,
+            )
+            readout = self._heads_to_rows(readout, self.n_local_heads * self.head_dim)
+            readout = self._gather(readout, dim=3, mesh_axis=self.tp_mesh_axis, factor=self.tp_factor)
+            out = ttnn.add(out, self.to_out_linear(readout))
         out = ttnn.multiply(out, self._valid_rows(geo))
         if addcmul_residual is not None:
             out = ttnn.addcmul(addcmul_residual, out, addcmul_gate)

@@ -40,6 +40,7 @@ from models.common.utility_functions import is_blackhole
 
 from ...models.transformers.openvdn.hybrid_attention_openvdn import HybridLayout
 from ...models.transformers.openvdn.transformer_openvdn import OpenVDNTransformer3DModel
+from ...utils import cache
 from ..minimax_h3.packing import MiniMaxH3PackedSequence
 from ..minimax_h3.pipeline_minimax_h3 import MiniMaxH3Output, MiniMaxH3Pipeline
 from ..minimax_h3.policy import get_num_frames, resolve_canvas_size
@@ -111,6 +112,15 @@ def _check_transform(transform: dict, head_dim: int) -> None:
             raise NotImplementedError(f"vdn transform {key}={transform[key]!r}")
     if transform["linear_attention"]["linear_head_dim"] != head_dim:
         raise NotImplementedError("the linear branch's head_dim must equal the attention head_dim")
+
+
+def checkpoint_weights_id(checkpoint_dir: Path, vdn_spec: dict) -> str:
+    """Names the content of a VDN checkpoint's transformer weights for the converted-weight cache: its config, the
+    linear-branch tensors and the adapters (`utils.cache.checkpoint_id`), so two checkpoints in directories of the same
+    name, or one whose files changed, do not share an entry."""
+    files = [checkpoint_dir / "diffusers" / "config.json", checkpoint_dir / vdn_spec["branch"]]
+    files += [checkpoint_dir / adapter for adapter in vdn_spec["adapters"]]
+    return cache.checkpoint_id(*files)
 
 
 def hybrid_layout(layout: MiniMaxH3PackedSequence) -> HybridLayout:
@@ -222,7 +232,8 @@ class OpenVDNPipeline(MiniMaxH3Pipeline):
     PARAMETERS_VERSION = 1
 
     def _dit_weight_mode(self) -> str:
-        return f"{super()._dit_weight_mode()}_openvdn_{self.checkpoint_dir.name}_p{self.PARAMETERS_VERSION}"
+        checkpoint = f"{self.checkpoint_dir.name}_{checkpoint_weights_id(self.checkpoint_dir, self.vdn_spec)}"
+        return f"{super()._dit_weight_mode()}_openvdn_{checkpoint}_p{self.PARAMETERS_VERSION}"
 
     def _build_transformer(self) -> OpenVDNTransformer3DModel:
         config = {k: v for k, v in self.transformer_config.items() if k not in ("rope_freq_dim", "rope_theta")}

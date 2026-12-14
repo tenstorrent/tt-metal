@@ -44,6 +44,9 @@ TOKENS_PER_FRAME = 1008  # 24 x 42 latent grid
 # (frames, frame size, slot rows)
 PRODUCTION = (35, (24, 42), 1024)
 SMALL = (37, (6, 14), 96)
+# A 768 x 1248 canvas: 936 tokens, the last tile row's 8 tokens all in its upper faces, the rest of the row padding.
+UPPER_FACE_PAD = (9, (24, 39), 960)
+CONV_SHAPES = {"production": PRODUCTION, "small": SMALL, "small_wide": SMALL, "upper_face_pad": UPPER_FACE_PAD}
 
 ONE_CHIP = pytest.mark.parametrize("mesh_device", [(1, 1)], indirect=True)
 
@@ -138,12 +141,14 @@ def _conv_device(raw, weights, device):
 
 
 @ONE_CHIP
-@pytest.mark.parametrize("shape", ["production", "small", "small_wide"])
+@pytest.mark.parametrize("shape", list(CONV_SHAPES))
 def test_conv_kv_features(mesh_device, shape):
     """k and v features in one launch vs float64. small: three tile rows a frame, the last one partly padding, tile
-    rows spanning three image rows. small_wide: inputs x 40, so the SiLU sees |x| up to ~200 (its exp range)."""
+    rows spanning three image rows. small_wide: inputs x 40, so the SiLU sees |x| up to ~200 (its exp range).
+    upper_face_pad: the frame ends in the upper faces of its last tile row, whose (nonzero) pad tokens the bottom
+    taps must see as zero."""
     gen = torch.Generator().manual_seed(23)
-    dims = PRODUCTION if shape == "production" else SMALL
+    dims = CONV_SHAPES[shape]
     frames, (gh, gw), slot = dims
     raw, weights, row0 = _conv_inputs(dims, gen, scale=40.0 if shape == "small_wide" else 1.0)
     k_out, v_out = kernels.conv_kv_features(
