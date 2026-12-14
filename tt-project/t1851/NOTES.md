@@ -123,3 +123,24 @@ under `ttp detach`; to d30u08 only if its 1-minute load is under 48, else c21u08
   No free note and d30u08 still loaded: wait again (time check, 10 min).
 - Wake after the job (standard): the pending list of the summary: rows, second job if 7, FLASH-LEFT.md lines (the
   noise-copy line of step 1 too), kit report, box folders and ledger entries #10246 / #10247, result.json with message.
+
+## Run 7245 (23:10 PST 12-13): the job is sent
+
+- 23:00 PST update: yyz2-c21u08 is free from 22:39 PST and is the box for the job. Host load 33 at 23:12 PST.
+- Sent 23:13 PST with the kit: `ttp detach --step none t1851-a1 --idle-ok ... -- tt-project/harness/templates/broker-box/send.sh run yyz2-c21u08 1851 a 570 "Flash block-size trial, 5 arms" -- bash /mnt/raid/smarton/fasth3-c21u08/t1851/run1851.sh a`.
+  Broker job 027, queued at position 2 (behind task 1850's job 025 and another project's 026).
+  Sender's records: tt-project/t1851/broker/ (a.job, a.submit, a.occ, a.probe); log and rc: tt-project/state/runs/7245/t1851-a1.{log,rc}.
+- Kit finding 1 (for the harness follow-up): `ttp detach <name> -- send.sh run ...` with the default step (test) waits on
+  blx04's realtime stream although the sender only sshes to the broker box; it needs `--step none` placed before the name
+  (`ttp detach t1851-a --step none ...` is refused: "unknown option --step before the command"). send.sh's header does not say so.
+  My first detach (t1851-a) waited there and was stopped by me before it submitted anything.
+- FLASH-LEFT.md has section 8.10 with the noise-copy line (step 1) and the L1 fit; the device rows go below it.
+
+Next step (the wake):
+1. `tt-project/harness/templates/broker-box/send.sh probe yyz2-c21u08 1851 a` (0 = ended); `cat tt-project/state/runs/7245/t1851-a1.rc`
+   and the log's last line `RC <code> SECONDS <s>`.
+2. Kit report: `ssh yyz2-c21u08 'tt-device-mcp status -j 027 | head; cat /mnt/raid/smarton/fasth3-c21u08/t1851/rc/a; cat /mnt/raid/smarton/fasth3-c21u08/t1851/jobs/a.rc'`
+   and `grep 1851 <box-hours file>` (bin/fasth3-box-hours): broker status completed? rc file = true code and seconds? box-hours row = real seconds?
+3. Rows: scp `<lane>/t1851/out/t1851a-served/results.jsonl` to tt-project/t1851/, `python3 rows1851.py results.jsonl ../t1844/results.jsonl`.
+   rc 7 (stopped on time): send tag b, plan `xs3,<3 clips>,<arms not done>` as run1851.sh's 2nd argument. rc 75 (load 48 or more): send again, new tag.
+4. FLASH-LEFT.md 8.10 rows, result.json (`message`, cells, cells_unrunnable out-m12), follow-ups, clean-up of both lane folders, ledger #10246 / #10247.
