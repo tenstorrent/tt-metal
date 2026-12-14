@@ -37,6 +37,10 @@ struct SDPAProgramConfig {
     // bf16, so the streaming compute path and bf16 storage can be told apart. Accepted for full non-causal prefill
     // with a separate V and no joint tokens; every other op refuses it.
     bool force_legacy_compute = false;
+    // Ring joint SDPA only, for diagnosis: keep the carried softmax sum (its buffers and the saved stats tensor) in
+    // fp32 instead of bf16; the max stays bf16 and fp32_dest_acc_en stays off. Streaming compute only; accepted for
+    // full non-causal prefill with a separate V and no joint tokens; every other op refuses it.
+    bool carried_stats_fp32 = false;
 };
 
 // Paired geometry for an HMA-shared paged K/V cache (chunked prefill SDPA and

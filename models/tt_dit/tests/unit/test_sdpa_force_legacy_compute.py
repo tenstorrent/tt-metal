@@ -2,7 +2,7 @@
 
 # SPDX-License-Identifier: Apache-2.0
 
-"""SDPAProgramConfig.force_legacy_compute: the binding, and what validation accepts and refuses.
+"""SDPAProgramConfig.force_legacy_compute and carried_stats_fp32: the binding, and what validation accepts and refuses.
 
 The op tests need no chip. With TT_METAL_MOCK_CLUSTER_DESC_PATH set to a galaxy cluster descriptor tt-metal
 opens a mock mesh: validation and the program factory run, no kernel does. They skip unless it is set, so
@@ -29,12 +29,13 @@ on_mock_line = pytest.mark.parametrize(
 HEADS, N_LOCAL, DIM, CHUNK = 2, 128, 64, 64
 
 
-def test_binding_defaults_off_and_can_be_set():
+@pytest.mark.parametrize("option", ["force_legacy_compute", "carried_stats_fp32"])
+def test_binding_defaults_off_and_can_be_set(option):
     sizes = dict(compute_with_storage_grid_size=(8, 8), q_chunk_size=CHUNK, k_chunk_size=CHUNK)
-    assert ttnn.SDPAProgramConfig(**sizes).force_legacy_compute is False
-    forced = ttnn.SDPAProgramConfig(**sizes, force_legacy_compute=True)
-    assert forced.force_legacy_compute is True
-    assert "force_legacy_compute=true" in repr(forced).lower()
+    assert getattr(ttnn.SDPAProgramConfig(**sizes), option) is False
+    forced = ttnn.SDPAProgramConfig(**sizes, **{option: True})
+    assert getattr(forced, option) is True
+    assert f"{option}=true" in repr(forced).lower()
 
 
 class _Ring:
@@ -159,10 +160,52 @@ def test_ring_refuses_an_attention_sink(mesh_device, expect_error):
 
 @needs_mock
 @on_mock_line
-def test_other_sdpa_ops_refuse_it(mesh_device, expect_error):
+def test_dense_call_accepts_carried_stats_fp32_as_a_program_of_its_own(mesh_device):
     ring = _Ring(mesh_device)
-    forced = ring.config(force_legacy_compute=True)
-    refusal = "force_legacy_compute is supported only by ring joint SDPA"
+    entries = []
+    for program_config in [
+        ring.config(),
+        ring.config(carried_stats_fp32=True),
+        ring.config(carried_stats_fp32=True),
+        # Streaming compute, so unlike force_legacy_compute it takes matmul_math_fidelity.
+        ring.config(carried_stats_fp32=True, matmul_math_fidelity=ttnn.MathFidelity.HiFi4),
+    ]:
+        ring.call(program_config)
+        entries.append(mesh_device.num_program_cache_entries())
+    first = entries[0]
+    assert entries == [first, first + 1, first + 1, first + 2], entries
+
+
+@needs_mock
+@on_mock_line
+@pytest.mark.parametrize(
+    ("config", "call", "refusal"),
+    [
+        ({}, {"fp32": True}, "requires streaming compute"),
+        ({"force_legacy_compute": True}, {}, "requires streaming compute"),
+        ({}, {"joint_length": 32}, "does not support joint tokens"),
+        ({}, {"is_causal": True}, "supports only full non-causal prefill"),
+        ({}, {"kv_actual_isl": 3 * N_LOCAL}, "does not support KV-pad rotation"),
+        ({}, {"sliding_window_size": 64}, "does not support a sliding window"),
+        ({}, {"circular_kv_cache": True}, "does not support a circular KV cache"),
+        ({"k_splits": 2}, {}, "does not support split KV"),
+        ({"segmented_accumulation": True}, {}, "does not support segmented_accumulation"),
+    ],
+    ids=["fp32", "forced", "joint", "causal", "kv_rotation", "sliding", "circular", "split_kv", "segmented"],
+)
+def test_ring_refuses_what_carried_stats_fp32_lacks(mesh_device, config, call, refusal, expect_error):
+    ring = _Ring(mesh_device)
+    with expect_error(RuntimeError, f"carried_stats_fp32 {refusal}"):
+        ring.call(ring.config(carried_stats_fp32=True, **config), **call)
+
+
+@needs_mock
+@on_mock_line
+@pytest.mark.parametrize("option", ["force_legacy_compute", "carried_stats_fp32"])
+def test_other_sdpa_ops_refuse_it(mesh_device, option, expect_error):
+    ring = _Ring(mesh_device)
+    forced = ring.config(**{option: True})
+    refusal = f"{option} is supported only by ring joint SDPA"
     with expect_error(RuntimeError, refusal):
         ttnn.transformer.scaled_dot_product_attention(
             ring.gathered[0],

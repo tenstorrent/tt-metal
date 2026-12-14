@@ -23,6 +23,9 @@ void SdpaDecodeDeviceOperation::validate_on_program_cache_miss(
     TT_FATAL(
         !(operation_attributes.program_config.has_value() && operation_attributes.program_config->force_legacy_compute),
         "force_legacy_compute is supported only by ring joint SDPA");
+    TT_FATAL(
+        !(operation_attributes.program_config.has_value() && operation_attributes.program_config->carried_stats_fp32),
+        "carried_stats_fp32 is supported only by ring joint SDPA");
     bool use_mla = operation_attributes.use_mla.value_or(false);
 
     if (use_mla) {

@@ -262,6 +262,13 @@ void kernel_main() {
     static_assert(
         !(ksplit_enabled || seg_accum_enabled) ||
         (!rotated_q_split_enabled && !(has_sliding_window && seg_accum_enabled) && use_streaming_compute));
+#ifdef SDPA_CARRIED_STATS_FP32
+    // The Float32 carried sum is only handled by sub_exp_block_bcast_cols, salad_correct_fused and
+    // normalize_row_streaming. The K split and segmented accumulation copy, zero and merge sum tiles as bf16.
+    static_assert(
+        use_streaming_compute && !ksplit_enabled && !seg_accum_enabled && !use_attention_sink,
+        "SDPA_CARRIED_STATS_FP32 needs streaming compute without K split, segmented accumulation or attention sink");
+#endif
     // The K split never runs with the rotated split, so its runtime arg takes the rotated block's slot.
     [[maybe_unused]] const uint32_t ksplit_idx = ksplit_enabled ? get_arg_val<uint32_t>(rotated_args_base) : 0;
     const bool ksplit_active = ksplit_enabled && q_per_core == 1;

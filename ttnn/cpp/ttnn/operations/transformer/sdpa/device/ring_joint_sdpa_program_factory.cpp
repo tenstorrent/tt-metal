@@ -2520,6 +2520,13 @@ tt::tt_metal::ProgramDescriptor build_ring_joint_sdpa_program_descriptor(
     if (args.program_config.has_value() && args.program_config->min_blocked_pack_tiles.has_value()) {
         defines["SDPA_MIN_BLOCKED_PACK_TILES"] = std::to_string(*args.program_config->min_blocked_pack_tiles);
     }
+    // Diagnostic: the carried softmax sum (its buffers and the saved stats tensor) is Float32. Validated to the
+    // streaming compute path.
+    const bool carried_stats_fp32 = args.program_config.has_value() && args.program_config->carried_stats_fp32;
+    if (carried_stats_fp32) {
+        TT_FATAL(use_streaming_compute, "carried_stats_fp32 needs the streaming compute path");
+        defines["SDPA_CARRIED_STATS_FP32"] = "1";
+    }
     // MATH_FIDELITY is not defined on the unpack TRISC, and all three must agree on how P.V is set up.
     if (math_fidelity == MathFidelity::LoFi) {
         defines["SDPA_COMPUTE_LOFI"] = "1";
@@ -2558,7 +2565,11 @@ tt::tt_metal::ProgramDescriptor build_ring_joint_sdpa_program_descriptor(
     tt::DataFormat stats_df = im_df;
     // Use fp32 precision for cb_sum_A/B when fp32 accumulation is enabled so
     // the running softmax denominator doesn't lose precision with K-iter rounding.
-    tt::DataFormat sum_df = fp32_dest_acc_en ? tt::DataFormat::Float32 : tt::DataFormat::Float16_b;
+    // The diagnostic carried_stats_fp32 does the same with fp32 accumulation off, and for cb_sum_out/in too
+    // (carried_sum_df; stats_df as before when unset). The max buffers keep stats_df.
+    tt::DataFormat sum_df =
+        (fp32_dest_acc_en || carried_stats_fp32) ? tt::DataFormat::Float32 : tt::DataFormat::Float16_b;
+    const tt::DataFormat carried_sum_df = carried_stats_fp32 ? sum_df : stats_df;
     // Use fp32 precision for cb_qk_im when fp32 accumulation is enabled so operations on QK retain precision.
     tt::DataFormat qk_im_df = fp32_dest_acc_en ? tt::DataFormat::Float32 : tt::DataFormat::Float16_b;
 
@@ -2657,13 +2668,15 @@ tt::tt_metal::ProgramDescriptor build_ring_joint_sdpa_program_descriptor(
     // cb_sum_out = compute pushes sum for writer to save to DRAM.
     // cb_sum_in = writer pushes restored sum from DRAM for compute to read.
     const uint32_t cb_sum_out =
-        use_streaming_compute
-            ? (needs_accumulator_staging_cbs ? allocate_tile_cb(statistics_tiles, stats_tile_size, stats_df) : cb_sum_A)
-            : inactive_cb;
+        use_streaming_compute ? (needs_accumulator_staging_cbs
+                                     ? allocate_tile_cb(statistics_tiles, tt::tile_size(carried_sum_df), carried_sum_df)
+                                     : cb_sum_A)
+                              : inactive_cb;
     const uint32_t cb_sum_in =
-        use_streaming_compute
-            ? (needs_accumulator_staging_cbs ? allocate_tile_cb(statistics_tiles, stats_tile_size, stats_df) : cb_sum_B)
-            : inactive_cb;
+        use_streaming_compute ? (needs_accumulator_staging_cbs
+                                     ? allocate_tile_cb(statistics_tiles, tt::tile_size(carried_sum_df), carried_sum_df)
+                                     : cb_sum_B)
+                              : inactive_cb;
 
     // Signal CB: compute signals writer when last K-chunk starts.
     // 1 page suffices: writer pops during SALAD before compute pushes the next Q's signal.
@@ -3444,10 +3457,20 @@ tt::tt_metal::ProgramDescriptor build_ring_joint_sdpa_program_descriptor(
     reader_kernel.named_compile_time_args.emplace_back(
         "v_row_Wt", input_tensor_v.padded_shape()[3] / tt::constants::TILE_WIDTH);
     compute_kernel.defines = kernel_defines;
+    // carried_stats_fp32: the Float32 sum buffers unpack straight to DEST while fp32_dest_acc_en stays off. Empty, the
+    // default, otherwise.
+    std::vector<UnpackToDestMode> unpack_to_dest_mode;
+    if (carried_stats_fp32) {
+        unpack_to_dest_mode.assign(NUM_CIRCULAR_BUFFERS, UnpackToDestMode::Default);
+        for (const uint32_t cb : {cb_sum_A, cb_sum_B, cb_sum_in, cb_sum_out}) {
+            unpack_to_dest_mode[cb] = UnpackToDestMode::UnpackToDestFp32;
+        }
+    }
     compute_kernel.config = ComputeConfigDescriptor{
         .math_fidelity = math_fidelity,
         .fp32_dest_acc_en = fp32_dest_acc_en,
         .dst_full_sync_en = dst_full_sync_en,
+        .unpack_to_dest_mode = std::move(unpack_to_dest_mode),
         .math_approx_mode = math_approx_mode,
     };
     if (ksplit_count > 1 || (dynamic_local_n && !use_streaming_compute)) {

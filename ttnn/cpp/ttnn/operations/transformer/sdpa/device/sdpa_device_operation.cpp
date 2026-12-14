@@ -19,6 +19,9 @@ void SDPAOperation::validate_on_program_cache_miss(const SDPAParams& attrs, cons
     TT_FATAL(
         !(attrs.program_config.has_value() && attrs.program_config->force_legacy_compute),
         "force_legacy_compute is supported only by ring joint SDPA");
+    TT_FATAL(
+        !(attrs.program_config.has_value() && attrs.program_config->carried_stats_fp32),
+        "carried_stats_fp32 is supported only by ring joint SDPA");
     const bool use_mla = attrs.use_mla;
 
     // Common validations for both modes

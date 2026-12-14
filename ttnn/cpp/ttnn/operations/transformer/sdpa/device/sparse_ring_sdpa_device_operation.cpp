@@ -130,6 +130,7 @@ void validate_all_gather_on_program_cache_miss(
 void SparseRingSDPADeviceOperation::validate_on_program_cache_miss(
     const SparseRingSDPAParams& args, const SparseRingSDPAInputs& tensor_args) {
     TT_FATAL(!args.program_config.force_legacy_compute, "force_legacy_compute is supported only by ring joint SDPA");
+    TT_FATAL(!args.program_config.carried_stats_fp32, "carried_stats_fp32 is supported only by ring joint SDPA");
     const auto& input_tensor_q = tensor_args.input_q;
     const auto& gathered_k = tensor_args.gathered_k;
     const auto& gathered_v = tensor_args.gathered_v;

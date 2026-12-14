@@ -775,6 +775,35 @@ void RingJointSDPADeviceOperation::validate_on_program_cache_miss(
             "force_legacy_compute does not support matmul_math_fidelity (streaming compute only); the legacy path "
             "takes its fidelity from the compute kernel config");
     }
+    if (args.program_config->carried_stats_fp32) {
+        // A diagnostic for one case. Only the streaming kernel's plain carry (the sum buffers and their DRAM save and
+        // restore) is widened; every other consumer of the sum still takes bf16 tiles, so each is refused here.
+        TT_FATAL(
+            ring_joint_streaming_compute(args),
+            "carried_stats_fp32 requires streaming compute; set fp32_dest_acc_en=false and leave force_legacy_compute "
+            "unset");
+        TT_FATAL(
+            !args.is_causal && !is_chunked && !args.is_cross && !args.is_balanced,
+            "carried_stats_fp32 supports only full non-causal prefill. Got is_causal={}, chunked={}, is_cross={}, "
+            "is_balanced={}",
+            args.is_causal,
+            is_chunked,
+            args.is_cross,
+            args.is_balanced);
+        TT_FATAL(L == 0, "carried_stats_fp32 does not support joint tokens (joint length {})", L);
+        TT_FATAL(has_input_v && !has_latent_v, "carried_stats_fp32 requires a separate V tensor");
+        TT_FATAL(!tensor_args.attention_sink.has_value(), "carried_stats_fp32 does not support an attention sink");
+        TT_FATAL(
+            args.kv_stripe_split == 1 && args.program_config->k_splits <= 1,
+            "carried_stats_fp32 does not support split KV (kv_stripe_split={}, k_splits={})",
+            args.kv_stripe_split,
+            args.program_config->k_splits);
+        TT_FATAL(!kv_pad_rotation_active(args, tensor_args), "carried_stats_fp32 does not support KV-pad rotation");
+        TT_FATAL(!args.has_sliding_window(), "carried_stats_fp32 does not support a sliding window");
+        TT_FATAL(!args.circular_kv_cache, "carried_stats_fp32 does not support a circular KV cache");
+        TT_FATAL(
+            !args.program_config->segmented_accumulation, "carried_stats_fp32 does not support segmented_accumulation");
+    }
     const uint32_t v_local_seq =
         has_input_v ? static_cast<uint32_t>(tensor_args.input_v->logical_shape()[2]) : N_local_kv;
 
@@ -1293,6 +1322,9 @@ RingJointSDPAResultSpec RingJointSDPADeviceOperation::compute_output_specs(
     // 2× the sequence length: first half stores running max, second half stores running sum.
     // Used as DRAM scratch for multi-Q-chunk deferred norm round-trips between ring iterations.
     stats_shape[2] = (input.padded_shape()[2] + joint_padded_seq) * 2;
+    // Diagnostic carried_stats_fp32: the sum half holds Float32 tiles, so every page is that wide.
+    const bool carried_stats_fp32 = args.program_config.has_value() && args.program_config->carried_stats_fp32;
+    const auto stats_dtype = carried_stats_fp32 ? DataType::FLOAT32 : DataType::BFLOAT16;
 
     auto out_shape = input.logical_shape();
     // head dim as v head dim
@@ -1304,7 +1336,7 @@ RingJointSDPAResultSpec RingJointSDPADeviceOperation::compute_output_specs(
         tt::tt_metal::TensorSpec(
             joint_output_shape, TensorLayout(DataType::BFLOAT16, PageConfig(Layout::TILE), args.output_memory_config)),
         tt::tt_metal::TensorSpec(
-            stats_shape, TensorLayout(DataType::BFLOAT16, PageConfig(Layout::TILE), args.output_memory_config))};
+            stats_shape, TensorLayout(stats_dtype, PageConfig(Layout::TILE), args.output_memory_config))};
 }
 
 RingJointSDPAResult RingJointSDPADeviceOperation::create_output_tensors(

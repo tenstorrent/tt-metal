@@ -401,6 +401,11 @@ void sub_exp_block_bcast_cols(
             pack_contiguous_rows(inout_cb, max_row_base, tiles_per_row, cols_in_row, global_col_base, tiles_per_column);
         }
         configure_single_tile_pack(reduce_cb);
+#ifdef SDPA_CARRIED_STATS_FP32
+        // reduce_cb is Float32: the packer widens the bf16 DEST tiles and the L1 accumulation runs on the Float32
+        // page. The reconfig clears L1 accumulation; the loop below sets it before every pack.
+        pack_reconfig_data_format<false, false>(reduce_cb);
+#endif
         {
             uint32_t dst_index = 0;
 #pragma GCC unroll 1
@@ -423,6 +428,10 @@ void sub_exp_block_bcast_cols(
 
     tile_regs_release();
 
+#ifdef SDPA_CARRIED_STATS_FP32
+    // Packer back to the bf16 format of inout_cb for every pack that follows.
+    pack_reconfig_data_format<false, false>(inout_cb);
+#endif
     // Restore packer ReLU config after all exp operations complete
     PACK((llk_pack_relu_config(ReluConfig::none())));
     PACK((llk_pack_reconfig_l1_acc(0)));

@@ -196,7 +196,12 @@ void issue_restore_reads(
         stats_rows,
         cb_sum_in,
         Sq_chunk_t,
+#ifdef SDPA_CARRIED_STATS_FP32
+        // The sum half holds Float32 tiles; the max half fills only the start of its (equally wide) pages.
+        get_tile_size(cb_sum_in));
+#else
         stats_tile_bytes);
+#endif
     // NO barrier, NO push — caller must call complete_restore()
 }
 
@@ -287,7 +292,11 @@ void save_accumulators_with_trid(
         sum_offset + stats_seq_start_tile,
         stats_rows,
         cb_sum_out,
+#ifdef SDPA_CARRIED_STATS_FP32
+        get_tile_size(cb_sum_out),
+#else
         stats_tile_bytes,
+#endif
         save_trid);
 
     noc.async_writes_flushed<NocOptions::TXN_ID>({.trid = save_trid});
