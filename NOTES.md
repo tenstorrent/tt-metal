@@ -1006,3 +1006,39 @@ about 12:49 PST). The times promised in them stand.
    91b739f8f40b $PWD/tmp/land` detached once `STAGED build-91b739f8f40b` is there (give p1 `T1891_DL_SLACK=8` for 18 of 18
    on the line), `ttp obligation receipt o932`.
 7. Flash rows and packet from fA, fB, fC to ltx-rt-mac; then the second commit (`tmp/land2`), Flash split kept off.
+
+## State at 14:35 PST (run 7523) — READ THIS ONE FIRST
+
+- **Box:** yyz2-d30u08 was power-cycled by its broker at 14:12 PST after task 1916's job 334 failed its health gate
+  (coordinator's box note of 14:28 PST). No job of this task ran or hung then. My broker job 337 (w8b) expired
+  undispatched; chain t1891-fix8 waited on it because the kit's `ENDED` pattern had no `expired`. Fixed in the kit
+  (harness repo commit bb41da53, by rename; test-collect and test-quiet-send pass), w8b collected (RC 75, no hours).
+  Rows from the box after 14:13 PST carry the words "after the 14:12 PST power cycle; Quad's 32/32 word open" until the
+  coordinator passes Quad's word.
+- **Rows before the cycle (proof tree tree-07f7fdc43340 = 6bcc62170da2's Python, build a29b7b89691c, line fabric, 4352 B):**
+  f2c (broker job 329) 18 of 18, rc 0, 492 s; f2b (job 331) 18 of 18, rc 0, 488 s; w8 (job 333) rc 0, 320 s.
+  `sum1891.py f3c f2 f2c f2b w1b`: `SAME {"places": 18, "clips": 57, "frames_unequal": {}, "sound_unequal": {}}`:
+  every clip of f2, f2c, f2b (split on) equals by place the split-off clips (f3c off, w1b off) in frames and sound.
+  New-voice encode with the fix: 0.116 s median, 0.12 s max (13 encodes a job, f2c and f2b). Box hours recorded for the three.
+- **Land head rebased:** origin/ltx-rt is 866e64f2e43c (task 1913, Python only; build key still 91b739f8f40b).
+  `tmp/land` = 95f258fedcf1 (the fix alone, 150 added lines); CPU test 7 passed; review lane pass on that exact head
+  (`tt-project/state/runs/7523/ponytail.json`). `tmp/land2` = 7a44eab446a7 (the preset commit, DRAFT, on 95f258fedcf1).
+  Checks: detached `t1891-checks3` (run 7523) waits at blx04's stream gate (a live user stream), not started yet.
+- **Detached now (all run 7523, `--step none`, they wait on the broker):** `t1891-fix9b` = chainfix.sh (w8b = job 356,
+  then f4, f5); `t1891-post2` = chainpost.sh 95f258fedcf1 91b739f8f40b (tree-95f258fedcf1 staged, sha list
+  c4add87bd11c88f4; p0 = job 357, then p0b if needed, p1 = 18 clips split on, on the exact head);
+  `t1891-flash9` = chainflash.sh behind fix9b's `CHAINFIX done` (fA, fB, fC on the proof trees).
+- **Notes sent this run:** `TIME hang fix:` (14:24 PST) and `ROWS hang fix, times:` (14:31 PST): rows about 15:20 PST
+  (latest 16:00), fix on ltx-rt about 16:00 PST (latest 16:45). Obligation o932 progress recorded 14:25 PST.
+
+**Next step:**
+1. Logs: `tail tt-project/state/runs/7523/t1891-{fix9b,post2,flash9,checks3}.log`. A `stop:` line: read that job's rows
+   first. A hang: stop, send nothing more, write what the broker shows, never reset the box.
+2. `sum1891.py f3c f2 f2c f2b f4 f5 w1b p0 p1` on the box; box-hours add for w8b, f4, f5, p0, p1 (and fA, fB, fC).
+3. `ROWS hang fix:` note (own and `--reply 7879e336769ab439`) with `reconcile:` and `gap:` lines and the power-cycle words.
+4. Landing once f4 is clean, p1 is 18 of 18 on 95f258fedcf1 and checks3 passed (fetch first; if the tip left
+   866e64f2e43c: rebase, CPU test, review lane, p1 again): tell-first note `--reply e507442db34a726d`, then
+   `ttp push --detach` from `tmp/land`.
+5. After it: `landed:` note, serve file line 1 by rename, replies (7879e336769ab439, aeee52ee9f426306),
+   `ttp obligation receipt o932`. The p1 job on the exact head stands for the post-landing device check.
+6. Flash packet from fA, fB, fC to ltx-rt-mac; then the second commit (`tmp/land2`), Flash split kept off.
