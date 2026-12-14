@@ -1313,7 +1313,7 @@ def test_long_keys(runtime, fp32):
     S = MESH_CONFIG.sp_size
     rows = -(-LONG_KEYS // (S * BLOCK)) * BLOCK
     geo = Geometry(rows, S * rows, 256)
-    case = Case(runtime, geo, heads_per_device=2, compute_kernel_config=compute_config(runtime, fp32))
+    case = Case(runtime, geo, compute_kernel_config=compute_config(runtime, fp32))
     global_blocks = max(1, LONG_GLOBAL_ROWS // (S * BLOCK))
     mask = global_rows_mask(geo, S, case.H, global_blocks)
     q, k, v = case.inputs(30)
