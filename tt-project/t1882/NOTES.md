@@ -136,3 +136,25 @@ Exact next step (the wake):
    C-text, B-fl, A-fl, reads, clips-kept, note-to-ltx-rt-mac; no_push; say VBench was not run (first pass PSNR / PCC
    and the pair look only), what changed for order o931, why yyz2-c21u08 was not used (see above), and the
    follow-up list. `tt-project/harness/bin/tp-commit --check` must list none of ours.
+
+## State at 05:15 PST 12-14 (run 7372, the hand-off run)
+
+Done since the last state:
+- reads1882 ended, every label flick rc 0 and look rc 0; compose1882.py wrote TABLE.md (sections a-d), MESSAGE.md,
+  IDENTITY.tsv (35 clips: 5 warm, 15 dense twins, 15 arm clips; the "48 clips" above was a wrong count) and notes/.
+- TABLE.md checked: seconds of B-text, C-text and A-fl against results.jsonl; one flicker cell against
+  reads/t1882bt-served/f1-s42-R4.txt (2.05 still in both, 2.17 own stillest).
+- Looked at (stills only, a pair cannot be played here): sheets bf-s42, af-s42, bt-s44, ct-s42, at-s42; crops bf-s42,
+  af-s42; frame-difference stills in P/look/ (x8 gain, frames 100-102, twin left, arm right) for at-s42, bt-s44,
+  ct-s42, ct-s43, bf-s43, af-s42. B-text and C-text: the arm's still background changes between frames over the whole
+  picture, the twin's only where something moves. A-text: mildly more on the arm side. B-fl, A-fl: quiet on both sides.
+- ROWS notes sent about 05:10 PST with copies to ltx-rt-mac (each rc 0): B-text cf36df32c801123b, C-text
+  dd6c9b27f9daac24, B-fl cd277e83c9918f3b, A-fl e9b0820a83e5670d (A-text 6ee966c6fcbe0cb2 earlier). Texts: sent/.
+- Box hours were recorded per job at 04:08-04:26 PST (164, 154, 153, 155, 174 s).
+- Obligation o930: progress and receipt filed 05:12 PST.
+
+Result in one line: only C-text is under 8.0 s (7.12 s, not clean) and its still-area flicker is 2.2-2.7x of 4-step
+dense; B-text 8.31 s (2.0-2.4x); B first + last 9.05 s (1.22-1.34x); A first + last 12.08 s holds 6-step dense's
+flicker (1.00-1.07x); A-text 10.96 s (1.77-2.05x of 6-step dense).
+
+Left: nothing but result.json of run 7372 (status done, no_push).
