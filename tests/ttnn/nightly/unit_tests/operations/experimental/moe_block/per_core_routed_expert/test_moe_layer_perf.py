@@ -462,6 +462,89 @@ def test_moe_split_front(mesh_device, device_params):
             assert torch.equal(out, ref), f"layer, split {split}, {workers} workers a link"
 
 
+@pytest.mark.skipif(not is_blackhole(), reason="the per-core MoE ops are Blackhole-only")
+@pytest.mark.skipif(os.environ.get("CI") == "true", reason="Performance test - skip on CI")
+@pytest.mark.parametrize("rows", [14528], ids=["rows14528"])
+@pytest.mark.parametrize(
+    "mesh_device, device_params",
+    [pytest.param((4, 8), {**ring_params_8k_req_exact_devices, "trace_region_size": 200_000_000}, id="4x8")],
+    indirect=["mesh_device", "device_params"],
+)
+@pytest.mark.timeout(900)
+def test_moe_front_profile(mesh_device, device_params, rows):
+    """Untraced calls for a device profile: the split_fuse layer, then the front's ops alone (packed router, the whole
+    packed x all-gather)."""
+    layer = Layer(mesh_device, rows)
+    x3 = ttnn.reshape(layer.x, [HEADS_PER_DEVICE, rows, D])
+    x_packed = ops.moe_pack_rows(layer.x)
+    for _ in range(3):
+        layer.layer_split_front(layer.x, split=1, num_workers_per_link=2, fuse_back=True)
+        ttnn.synchronize_device(mesh_device)
+    for _ in range(2):
+        ops.moe_router_packed(x3, layer.gate, layer.bias, TOP_K, route_scale=ROUTE_SCALE)
+        layer.gather_rows(x_packed)
+        ttnn.synchronize_device(mesh_device)
+
+
+@pytest.mark.skipif(not is_blackhole(), reason="the per-core MoE ops are Blackhole-only")
+@pytest.mark.skipif(os.environ.get("CI") == "true", reason="Performance test - skip on CI")
+@pytest.mark.parametrize("rows", [14528], ids=["rows14528"])
+@pytest.mark.parametrize(
+    "mesh_device, device_params",
+    [pytest.param((4, 8), {**ring_params_8k_req_exact_devices, "trace_region_size": 200_000_000}, id="4x8")],
+    indirect=["mesh_device", "device_params"],
+)
+@pytest.mark.timeout(900)
+def test_x_all_gather_links(mesh_device, device_params, rows):
+    """Fabric links per neighbour pair on each mesh axis, and the packed x all-gather's time and rate per
+    link-direction for 1-4 links and 2-8 workers a link."""
+    shape = tuple(mesh_device.shape)
+    for axis in (0, 1):
+        counts = []
+        for row in range(shape[0]):
+            for col in range(shape[1]):
+                src = [row, col]
+                dst = list(src)
+                dst[axis] = (dst[axis] + 1) % shape[axis]
+                try:
+                    a = mesh_device.get_fabric_node_id(ttnn.MeshCoordinate(src))
+                    b = mesh_device.get_fabric_node_id(ttnn.MeshCoordinate(dst))
+                    counts.append(len(ttnn.get_forwarding_link_indices(mesh_device, a, b)))
+                except RuntimeError as e:
+                    counts.append(f"err {str(e).splitlines()[0][:60]}")
+        logger.info(f"MOE LINKS axis {axis}: forwarding links to the next device, per device: {counts}")
+    try:
+        logger.info(f"MOE LINKS max fabric payload {ttnn.get_tt_fabric_max_payload_size_bytes()} B")
+    except Exception as e:  # noqa: BLE001
+        logger.info(f"MOE LINKS payload query failed: {e}")
+    layer = Layer(mesh_device, rows)
+    x_packed = ops.moe_pack_rows(layer.x)
+    ring = shape[RING_AXIS]
+    per_dev = HEADS_PER_DEVICE * rows * D * 2
+    for links in (1, 2, 3, 4):
+        try:
+            ccl = CCLManager(mesh_device=mesh_device, num_links=links, topology=ttnn.Topology.Ring)
+        except RuntimeError as e:
+            logger.info(f"MOE AG links {links}: no manager ({str(e).splitlines()[0][:100]})")
+            continue
+        for w in (2, 3, 4, 6, 8):
+            try:
+                ms = traced_ms(
+                    mesh_device,
+                    lambda: ccl.all_gather(
+                        x_packed, dim=2, mesh_axis=RING_AXIS, use_hyperparams=True, num_workers_per_link=w
+                    ),
+                )
+            except RuntimeError as e:
+                logger.info(f"MOE AG links {links} workers {w}: not run ({str(e).splitlines()[0][:120]})")
+                continue
+            per_link_dir = per_dev * (ring - 1) / (2 * links)
+            logger.info(
+                f"MOE AG links {links} workers {w}: {ms:.3f} ms, {per_link_dir / 1e6:.1f} MB per link-direction, "
+                f"{per_link_dir / ms / 1e6:.1f} GB/s per link-direction"
+            )
+
+
 @pytest.mark.parametrize("workers", [None, 3], ids=["workers_default", "workers3"])
 @pytest.mark.parametrize("rows", [512, 7264], ids=["rows512", "rows7264"])
 @pytest.mark.parametrize(
