@@ -44,3 +44,25 @@ little and breaks no tree linked against them (tree-264031bf5552 of task 1783 ke
 
 Step 3: detached job rm1800-d30 (`ttp lock --cpu --timeout 300 yyz2-d30u08 -- rmd30-1800.sh remove`),
 log and rc in tt-project/state/runs/7452/. Result: see below.
+
+### Result (10:09-10:11 PST): all four entries closed
+
+Job rm1800-d30 took the cpu lock at once, rc 0, each entry `REMOVED ok`:
+
+| entry | paths removed | freed (df, KiB) | closed |
+|---|---|---|---|
+| 10045 | bin/jobda1755.sh, t1755da, jobs/jobda1755-* (4), jobs/t1755k* (8) | 288736 (0.28 GiB) | yes |
+| 9927 | tree-08102a75f145 (tasks/t1755-r.env was already gone) | about 0 (hard links; df moved -840) | yes |
+| 9933 | tree-3ed8f129018b (tree-6c8126af8f31 was already gone) | about 0 (df moved 3380) | yes |
+| 9974 | tree-3dba04a274bc | about 0 (df moved -10636) | yes |
+
+The small df moves on the trees are other jobs writing on the 21T disk while the removal ran (broker
+job 273 of task 1899 was running); the trees held 3 to 12 files of their own.
+df /mnt/raid before: 21T size, 3.2T used, 18T free (15%); after: the same at this precision
+(3343424600 KiB used at 10:10 PST). Check after: none of the paths exists; tree-264031bf5552 and
+tree-3eac3ce13fc9 (task 1783) still hold 14916 files each; bin/jobda1761.sh and t1756/ untouched.
+Entry 8450's undo was not run; no sudo, no reset, no device job; nothing of another party touched.
+
+Left as they are (their own entries cover them): bin/jobda1761.sh (entry 9940) and
+t1756/{job,boxread}{1756,1760}.sh still name removed paths; both tasks are done and the scripts
+would need a new tree or folder to run again.
