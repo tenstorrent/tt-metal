@@ -1,6 +1,63 @@
 # Task 1803: land full-sound on the split recipe (continues task 1783)
 
-## State at 17:02 PST 12-13 (run 7101, 6 compactions) - read this first
+## State at 17:10 PST 12-13 (run 7101, 8 compactions: handed off `waiting` on the device job) - read this first
+
+Update steps 1-3 are done (heads-up note 7d71f3e90bf8e7ca; the fixes and the off key; checks rc 0 and
+lane verdict pass on land head efeadf7e9c7d77febadbc3d25a5d62277b9cbece, 378 added lines, slop clean).
+
+Step 4 (the device job) runs detached since 17:07 PST: `ttp detach go1803 -- tt-project/t1803/go1803.sh`.
+- Drivers are committed on the task branch: ef0c293ccf05 (job1803.sh, job1.procs, drive1783.py) and
+  31833224abfe (stage1803.sh, chain1803.sh, go1803.sh).
+- Staging ended at about 17:09 PST ("stage1803: done" in `runs/7101/go1803.log`): trees
+  `tree-efeadf7e9c7d` (landing head) and `tree-608e213b7de3` (today's tip) on yyz2-d30u08 under
+  /mnt/raid/smarton/fasth3-d30u08, inputs `in/t1803`, `bin/job1803.sh`. Ledger entry #10101 (expires 3d)
+  names them with the undo.
+- The chain then waits on `ttp lock yyz2-d30u08` (held by task 1793's job at 17:05 PST, 1 waiter) and sends
+  ONE job: `job1803.sh run <tag> 570 lh1 job1.procs`. Estimated body 310-400 s. Told in a note: end
+  about 17:45 PST, before the 19:30 PST time Quad has. If it cannot end by 19:30 PST: `ttp note` at once.
+- rc file: `/home/smarton/fasth3/tt-metal/tt-project/state/runs/7101/go1803.rc`; log `.../go1803.log`;
+  chain log `D/chain1803/t1803-lh1-1-<HHMMSS>.log` (D=/home/smarton/fasth3/data/split-voice); last line
+  `CHAIN_END rc=0|6|7|75`.
+- Results: `D/out1803/lh1/results.jsonl` + wav (procs card and plain, landing head) and
+  `D/out1803/lh1-tip/results.jsonl` (proc tipplain, today's tip). mp4 stay on the box.
+
+Checks to make on the rows (fields: `clip`, `call_s`, `load1`, `frames_sha256`, `audio_sha256`,
+`warm_up_clip`, `stages`):
+1. `ec-manfl-10-f2r2-2p-va-s{42,43,44}`: frames_sha256 equal job 5's (`D/out/sv5/results.jsonl`, same clip
+   names: dacf9fc8c8f63b2a, bc18da7e9bf86529, 45ab8f7989ef7002), call_s with load1 (job 5: 8.13 / 8.16 /
+   8.12 s).
+2. `em-manfl-10-f4-eu-s44`: frames_sha256 and audio_sha256 equal between lh1 and lh1-tip. The clip carries
+   `MINIMAX_H3_LOWRES_STEPS=0` (the split switched off, not "no keys at all"): say so in the hand-off.
+3. Ceiling arm `ec-womfl-10-f6-eu-vb-s{42,43,44}` (card file, one pass, 6 forwards, voice B): likeness
+   `sB` beside the split's 0.748 / 0.722 / 0.665.
+4. Likeness (task 1735's measure, template `worktrees/t1783/tt-project/t1783/snd5-1783.sh`, label
+   `t1803-lh1`, wavs of `D/out1803/lh1`, own folder `D/snd/t1803-lh1`; `snd1803.sh` is NOT written yet):
+   on yyz2-c31u02 only if it ends before 20:15 PST, else yyz2-c21u08's host CPUs at nice 19. `sA` for the
+   man rows, `sB` for the `-vb` rows; line 0.68.
+5. The box-hours row for task 1803 exists (the chain adds it).
+
+Then, in order:
+- `git checkout ttp/t1803-continue-land-full-sound-on-the-split-re-land`; `git fetch origin ltx-rt`; if
+  origin/ltx-rt is still 608e213b7de3: copy `runs/7101/ponytail.json` to the new `$TTP_RUN_DIR` (or rerun
+  the lane if the push asks) and `ttp push --detach`. If the tip moved: rebase, redo checks and lane, and
+  say that the device check ran on the head before the rebase.
+- After the landing: `ttp note 'landed: <40-character sha> split recipe with a voice, per-job path'`.
+- Note to sulphur (`ttp note --to sulphur`, reply to 7eef679da47e66ff, under 4,000 characters): commit
+  link, keys `MINIMAX_H3_SAMPLER=lcm MINIMAX_H3_LOWRES_STEPS=2 MINIMAX_H3_LOWRES_SCALE=2/3
+  MINIMAX_H3_LOWRES_UPSCALE=learned MINIMAX_H3_REFINE_STEPS=2`, off key `MINIMAX_H3_REFINE_SOUND=off`,
+  rows (seconds, likeness per seed on both scenes, the ceiling row, CPU VBench rows of the card file
+  beside plain, speech after the line, loudness: `D/rows/SECONDS-sv5.md`, `LIKENESS-sv5.md`, task 1783's
+  NOTES), per-job path for its one-box proof, and: a voice job that already carries the split keys runs
+  2 + 2 once deployed; a pictures-only reference job stays one pass. Then
+  `ttp note 'SENT split + voice: <note id>'` and `ttp note 'ROWS split + voice ceiling: <rows>'`.
+- `ttp obligation receipt o887 "<evidence>"` once the commit link and the ceiling row are in the chat
+  message (result.json `message`).
+- Final result.json: `background:`, `verdict:`, `gap:` (target 8.0 s, 8.14 s measured), `reconcile:` lines,
+  helper-reuse sentence, self_check (5 failed, 3 passed on the base), cells heads-up, fixes, off-key,
+  checks-lane, device-check, ceiling-arm, push, note-sulphur.
+
+
+## State at 17:02 PST 12-13 (run 7101, 6 compactions)
 
 - Update steps 1-3 are DONE. Land branch `ttp/t1803-continue-land-full-sound-on-the-split-re-land`, head
   **efeadf7e9c7d77febadbc3d25a5d62277b9cbece** (from origin/ltx-rt 608e213b7de3, 378 added lines). Task branch head
