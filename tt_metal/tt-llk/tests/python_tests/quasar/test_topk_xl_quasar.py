@@ -300,6 +300,7 @@ def _variant_kwargs(
             # K=2048 unfused uses Dest tiles 0-7 (32-bit SyncFull). The kernel reads no sync state, and the harness
             # keeps the SFPU off the Dest dvalid chain, so Half sync (which flips only the FPU's section) is not swept.
             DEST_SYNC(DestSync.Full),
+            LOOP_FACTOR(loop_factor),
             TOPK_XL(
                 k=K,
                 num_chunks=num_chunks,
@@ -325,7 +326,6 @@ def _variant_kwargs(
         ],
         runtimes=[
             TILE_COUNT(tile_cnt=num_rows * num_chunks * tiles_per_seq),
-            LOOP_FACTOR(loop_factor),
         ],
         variant_stimuli=StimuliConfig(
             src_A,
