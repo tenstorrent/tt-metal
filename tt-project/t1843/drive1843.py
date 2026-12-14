@@ -53,7 +53,7 @@ from models.tt_dit.pipelines.minimax_h3 import pipeline_minimax_h3_flash as pf
 from models.tt_dit.tests.models.minimax_h3.common import GALAXY_MESHES
 from models.tt_dit.tests.models.minimax_h3.common_av import weights_dir
 from models.tt_dit.utils import cache
-from models.tt_dit.utils.tensor import bf16_tensor, local_device_to_torch, to_torch
+from models.tt_dit.utils.tensor import bf16_tensor, local_device_to_torch, to_torch, typed_tensor_2dshard
 
 OUT = Path(os.environ["T1843_OUT"])
 HIFI4 = {"calls": 0}
@@ -91,7 +91,7 @@ ABSENT_KEYS = ("H3_SOL_DENSE_JOB", "H3_SOL_SPARSE_STEPS_JOB", "H3_SOL_SPARSE_STE
                "MINIMAX_H3_SAMPLER", "MINIMAX_H3_AGMM_MODE", "H3_TRANSFORMER_FILE")
 ZERO_KEYS = ("MINIMAX_H3_STEP_CACHE", "MINIMAX_H3_LOWRES_STEPS")  # "0" (off) or unset
 RECORD_KEYS = ("MINIMAX_H3_AGMM_TABLE_FLOOR", "MINIMAX_H3_DYNAMIC_LENGTH", "LTX_TRACED", "TT_VISIBLE_DEVICES",
-               "MINIMAX_H3_ADALN_PRECOMPUTE", "T1843_PRECOMP", "T1843_HIFI4", "T1843_APPROX", "T1843_FEED_PROMPT", "T1843_PROMPT_ROWS",
+               "MINIMAX_H3_ADALN_PRECOMPUTE", "T1843_PRECOMP", "T1843_HIFI4", "T1843_APPROX", "T1843_FEED_PROMPT", "T1843_PROMPT_ROWS", "T1843_FEED_PACKED_DIR",
                "MINIMAX_H3_SDPA_MM_FIDELITY", "MINIMAX_H3_QKV_MM_FIDELITY", "MINIMAX_H3_FF_UP_MM_FIDELITY")
 
 if MODE not in ("f1", "f2", "both"):
@@ -396,9 +396,44 @@ def _pss(self, *args, **kw):
         L["phase"] = None
 
 
+def _feed_packed(self, L, hidden):
+    """Arm T1843_FEED_PACKED_DIR (forward 1): the authors' block input of that run (their token_refiner, audio_proj_in
+    and proj_in rows, cast to bf16) in place of ours, in the device's own row order and padding."""
+    src = Path(os.environ["T1843_FEED_PACKED_DIR"])
+    rank = len(hidden.shape)
+    axes = [None] * (rank - 2) + [L["sp_axis"], L["tp_axis"]]
+    host = to_torch(hidden, mesh_axes=axes)
+    new = host.clone()
+    flat = new.reshape(-1, new.shape[-1])
+    ours = flat[: L["seq"]].float().clone()
+    l, au, seq = L["l"], L["a"], L["seq"]
+    facts = {"source": str(src), "buffer": list(host.shape), "dtype": str(host.dtype)}
+    for name, lo, hi in (("token_refiner", 0, l), ("audio_proj_in", l, l + au), ("proj_in", l + au, seq)):
+        t = _load(src / f"{name}.pt").detach()
+        t = t.reshape(-1, t.shape[-1])
+        if t.shape[0] < hi - lo or t.shape[1] != flat.shape[1]:
+            raise RuntimeError(f"T1843 refused: {name} {tuple(t.shape)} does not fit rows {lo}:{hi} x {flat.shape[1]}")
+        t = t[: hi - lo]
+        facts[f"{name}_theirs_dtype"] = str(t.dtype)
+        facts[f"{name}_ours_against_fed"] = _against(ours[lo:hi], t.float())
+        flat[lo:hi] = t.to(torch.bfloat16).to(flat.dtype)
+    fed = typed_tensor_2dshard(new.float(), self.mesh_device, {L["sp_axis"]: rank - 2, L["tp_axis"]: rank - 1},
+                               layout=hidden.layout, dtype=hidden.dtype)
+    back = to_torch(fed, mesh_axes=axes)
+    facts["on_device_equals_fed"] = bool(torch.equal(back.float(), new.float()))
+    facts["shape_kept"] = list(fed.shape) == list(hidden.shape)
+    _write_json(OUT / "feed-packed.json", facts)
+    _log(f"feed packed before block 0: {json.dumps(facts)[:900]}")
+    if not (facts["on_device_equals_fed"] and facts["shape_kept"]):
+        raise RuntimeError("T1843 refused: the fed block input is not on the device as given")
+    return fed
+
+
 def _prologue(self, *args, **kw):
     out = _prologue0(self, *args, **kw)
     L = _mine(self)
+    if L is not None and L["reading"] and os.environ.get("T1843_FEED_PACKED_DIR") and L["fwd"]["n"] == 1:
+        out = (_feed_packed(self, L, out[0]),) + tuple(out[1:])
     if L is not None and L["reading"]:
         _guard(L, "packed", lambda: _point(L, "packed", out[0], "sp_tp", L["seq"]))
     return out
