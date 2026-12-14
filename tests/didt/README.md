@@ -52,8 +52,8 @@ Shipped configs, in `tests/didt/runner_configs/`:
 | tier | steps | used by |
 |---|---|---|
 | `daily` | `nd:minimal` with `throttle` and `pin_core` | exabox health check `daily` |
-| `weekly` | every step | exabox health check `weekly` and `full`; the default |
-| `install` | a copy of `weekly` (a test keeps them equal); kept apart because the two may diverge | deployment tests `test_runner.sh` |
+| `weekly` | every step; last the NOC data integrity steps in C++ `nd:noc-integrity-eth`, `-eth-txns`, `-eth-mcast` (`tests/didt/noc_eth`; `vf_sweep` sweeps ND, a hang is reported as HANG) | exabox health check `weekly` and `full`; the default |
+| `install` | a copy of `weekly` (a test keeps them equal); kept apart because the two may diverge | deployment tests `test_runner.sh` (all steps, NOC integrity included) |
 
 ### Results
 
@@ -169,6 +169,12 @@ the test prints. A run that differs once and then matches again shows in the mar
 which compares only the last run: syncing after every run to keep each diff would change the load. It is a
 gate step: the MLA path has no OpTestBase ND lines, so no core attribution, sweep or rerun, and a hang is reported
 as is. Its DRAM check is the GDDR EDC read from tt-smi after the step, as for every step.
+
+`nd:noc-integrity-eth`, `-eth-txns` and `-eth-mcast` run `unit_tests_didt_noc_eth` (gtest runner, check `nd_report`,
+needs `--build-metal-tests`): NOC data integrity from every Ethernet core of every chip. The test takes OpTestBase's
+`--didt-*` flags and prints its `Chip map` and ND lines, so the runner reads it as an OpTestBase step, `vf_sweep`
+included; `nd:noc-integrity-eth` also gets `noc_all_txns` (all 16 transaction types) after a FAIL. A wedged chip ends
+the run with the test's own hang lines, which the runner reports as HANG on that chip.
 
 ### Env knobs
 

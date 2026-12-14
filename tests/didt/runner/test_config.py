@@ -78,9 +78,44 @@ def test_daily_is_minimal_matmul_with_its_fallbacks():
     assert daily.hang_secs == load(WEEKLY).hang_secs
 
 
+# The NOC integrity steps: the Ethernet-source cases in C++ (tests/didt/noc_eth), last in weekly and install.
+NOC_INTEGRITY_CASES = {
+    "nd:noc-integrity-eth": "Eth",
+    "nd:noc-integrity-eth-txns": "EthTxns",
+    "nd:noc-integrity-eth-mcast": "EthMcast",
+}
+NOC_INTEGRITY_KEYS = list(NOC_INTEGRITY_CASES)
+
+
 def test_install_is_weekly():
     """The deployment suite runs what the weekly health check runs."""
     assert (CONFIGS / "install.json").read_bytes() == WEEKLY.read_bytes()
+
+
+def test_install_noc_integrity_steps():
+    for config in (WEEKLY, CONFIGS / "install.json"):
+        steps = load(config).steps
+        # last, so a NOC hang (slow dispatch, not swept here) cannot cost the DIDT screens their time
+        n = len(NOC_INTEGRITY_KEYS)
+        assert [s.key for s in steps[-n:]] == NOC_INTEGRITY_KEYS
+        for s in steps[-n:]:
+            # the C++ test opens the whole system mesh, as the galaxy id does
+            assert s.ids == [f"build/test/didt/unit_tests_didt_noc_eth::NocEth.{NOC_INTEGRITY_CASES[s.key]}"]
+            assert (s.runner, s.check, s.env) == ("gtest", "nd_report", {"TT_METAL_SLOW_DISPATCH_MODE": "1"})
+            # the vf_sweep fallback sweeps at the step's own iterations: a multiple of the check interval
+            assert "--didt-workload-iterations=20" in s.opts and "--determinism-check-interval=5" in s.opts
+            # the sweep first, so it sweeps the screen's own load; then, after a FAIL only, all 16 transaction types
+            # where the case runs one (eth). The others run all their types already: the sweep only
+            one_type = s.key == "nd:noc-integrity-eth"
+            assert [(f.name, f.kind) for f in s.fallbacks] == [("vf_sweep", "vf_sweep")] + (
+                [("noc_all_txns", "env")] if one_type else []
+            )
+            if one_type:
+                (txns,) = s.fallbacks[1:]
+                assert (txns.env, txns.opts, txns.on) == ({"NOC_TEST_TXN_MASK": "0xffff"}, [], ("FAIL",))
+            # the sweep reruns this full-mesh id and forces AICLK/VDD only on the failing chips
+            assert not s.pin_id and not s.chip_id
+            assert s.fallbacks[0].force == "failing"
 
 
 def test_weekly_steps_and_fallbacks():
@@ -96,6 +131,7 @@ def test_weekly_steps_and_fallbacks():
         "nd:mcast-ack",
         "maxutil:all-devices",
         "nd:mla-soak",
+        *NOC_INTEGRITY_KEYS,
     ]
     for s in c.steps:
         if s.check == "nd_report" and s.runner == "pytest":
@@ -170,12 +206,20 @@ def test_vf_sweep_bad_force_and_budget(tmp_path):
     assert "fallback vf_sweep: budget_s must be seconds > 0 or null" in errors
 
 
-def test_vf_sweep_needs_a_pytest_step(tmp_path):
+def test_vf_sweep_needs_a_full_mesh_step(tmp_path):
     cfg = _sweep_cfg()
     cfg["steps"][0] |= {"runner": "each_chip", "fallbacks": ["vf_sweep"]}
-    assert "nd:x: fallback 'vf_sweep' (vf_sweep) reruns the step's pytest ids; not for 'each_chip'" in _errors(
+    assert "nd:x: fallback 'vf_sweep' (vf_sweep) reruns the step's full-mesh ids; not for 'each_chip'" in _errors(
         tmp_path, cfg
     )
+
+
+def test_vf_sweep_on_a_gtest_step_loads(tmp_path):
+    cfg = _sweep_cfg()
+    cfg["steps"][0] |= {"runner": "gtest", "ids": ["build/test/didt/unit_tests_didt_noc_eth::NocEth.Eth"], "opts": []}
+    path = tmp_path / "c.json"
+    path.write_text(json.dumps(cfg))
+    assert [f.kind for f in load(path).steps[0].fallbacks] == ["env", "vf_sweep"]
 
 
 def test_vf_sweep_needs_one_id(tmp_path):
@@ -262,6 +306,19 @@ def test_each_chip_with_pin_id(tmp_path):
 def test_each_chip_needs_nd_report(tmp_path):
     errors = _errors(tmp_path, _with_step(runner="each_chip", check="run_to_run"))
     assert any("each_chip runner needs check 'nd_report'" in e for e in errors)
+
+
+def test_gtest_step_with_nd_report_loads(tmp_path):
+    path = tmp_path / "c.json"
+    step = {"runner": "gtest", "ids": ["build/test/didt/unit_tests_didt_noc_eth::NocEth.Eth"], "opts": []}
+    path.write_text(json.dumps(_with_step(**step)))
+    s = load(path).steps[0]
+    assert (s.runner, s.check) == ("gtest", "nd_report")
+
+
+def test_gtest_step_needs_gtest_or_nd_report(tmp_path):
+    step = {"runner": "gtest", "ids": ["build/test/didt/x::S.T"], "check": "run_to_run"}
+    assert "nd:x: gtest runner needs check 'gtest' or 'nd_report'" in _errors(tmp_path, _with_step(**step))
 
 
 def test_cmd_is_not_a_step_field(tmp_path):
