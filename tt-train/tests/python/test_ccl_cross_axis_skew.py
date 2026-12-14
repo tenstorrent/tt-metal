@@ -51,8 +51,6 @@ from gradient_sync_helpers import device, upload
 pytestmark = [
     pytest.mark.requires_device,
     pytest.mark.galaxy,
-    # Opening the mesh and compiling the CCL programs for both axes can exceed the default 300 s.
-    pytest.mark.timeout(900, method="thread"),
 ]
 
 PER_DEVICE_SHAPE = (1, 1, 64, 256)
