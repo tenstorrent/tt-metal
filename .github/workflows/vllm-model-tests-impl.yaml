@@ -278,6 +278,12 @@ jobs:
           git -C vllm-source fetch --depth 1 origin "refs/tags/v${VLLM_VERSION}"
           git -C vllm-source checkout --detach FETCH_HEAD
 
+      - name: Record sampling decisions in the CI server log
+        if: ${{ matrix.test-group.sampling-probe }}
+        run: |
+          echo "Metal $(git rev-parse HEAD), plugin $(git -C "$PLUGIN_DIR" rev-parse HEAD)"
+          python3 audit_install.py
+
       - name: 🚀 Run server
         timeout-minutes: 1
         run: |
@@ -507,6 +513,12 @@ jobs:
           echo "❌ Server did not become ready in time (${timeout_seconds}s)."
           echo "Check out the server log in a step below."
           exit 1
+
+      - name: Compare all 32 greedy streams to the eight BF16 shards
+        if: ${{ matrix.test-group.sampling-probe }}
+        timeout-minutes: 22
+        run: |
+          python3 audit_client.py "${{ matrix.test-group.model }}"
 
       - name: 📐 Run benchmark
         timeout-minutes: ${{ matrix.test-group.benchmark-timeout }}
