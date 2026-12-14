@@ -4,7 +4,7 @@
 import dataclasses
 import os
 import time
-from collections import OrderedDict, defaultdict
+from collections import OrderedDict
 
 import torch
 from loguru import logger
@@ -2098,6 +2098,19 @@ class Gemma4ForCausalLM(ChunkedPrefillPageTableGuardMixin, HybridAttentionForCau
             model.append(model_i)
 
         instance = cls(model, model_args, mesh_device)
+
+        from models.common.sampling.full_vocab import vllm_sampling_mode
+
+        if (
+            vllm_sampling_mode() == "decode_only"
+            and not isinstance(instance, (Gemma4DFlashBase, Gemma4SpecContractBase))
+            and len(model)==1 and max_batch_size==32
+            and model[0].sampling is not None
+            and getattr(model[0].sampling.tt_sampling,"_allow_topk_sampling",True)
+            and model[0].sampling.can_sample_full_vocab()
+        ):
+            model[0].sampling.enable_full_vocab_sampling()
+            print("GEMMA4_NEW_ACTIVE",flush=True)
         # Auto-enable multimodal when the checkpoint ships vision weights (mirrors
         # the demo's ``multimodal=True`` default). The vision tower + embedder are
         # built once, tensor-parallel over the full mesh; text-only serving is
@@ -3271,23 +3284,9 @@ class Gemma4ForCausalLM(ChunkedPrefillPageTableGuardMixin, HybridAttentionForCau
 
     def _release_decode_traces_for_fresh_wave(self) -> None:
         """Release captured decode traces (see fresh-wave comment at call site)."""
-        released = 0
-        try:
-            for _key, tids in list(self.trace_ids_decode.items()):
-                if not tids:
-                    continue
-                for mid, tid in tids.items():
-                    ttnn.release_trace(self.model_args[mid].mesh_device, tid)
-                    released += 1
-        except Exception as exc:
-            logger.warning("Gemma4 bounded: decode trace release failed: {}", exc)
-        if released:
-            self.trace_ids_decode = defaultdict(lambda: None)
-            self.trace_inputs_decode = defaultdict(lambda: None)
-            self.trace_output_decode = defaultdict(lambda: None)
+        if any(self.trace_ids_decode.values()):
+            self._g4_release_decode_traces("fresh wave")
             self._prev_decode_batch = None
-            self.prev_page_table = None
-            logger.info("Gemma4 bounded: released {} decode trace(s) at fresh wave", released)
 
     def _clear_bounded_sliding_kv_rings(self, kv_cache, live_before: int = 0) -> None:
         """Zero sliding-layer paged KV buffers before a fresh prefill.
