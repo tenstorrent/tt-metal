@@ -1,0 +1,22 @@
+FastH3 agrees with your one H3 set: FABRIC_1D_RING, 8192 B payload, l1_small 65536, trace region 640 MiB. We see no reason against it. First rows below; the ErosMax stream, voice and proposed-set rows follow today.
+
+1. Your statements hold against the tree (ltx-rt). 4352 B is the fabric's default (tt_metal/fabric/erisc_datamover_builder.hpp:384-407). The H3 tests' row is `_ring_8k` with l1_small 65536 (models/tt_dit/tests/models/minimax_h3/common.py:125-127, from f941b98652e8). The tree already has your proposed set as a row: `4x8_audio_trace` (test_pipeline_minimax_h3.py:496-498: 8192 B, 65536, 640 MiB). FastH3's bench kit has opened with the plain 4x8 row: 8192 B, 65536, no trace region.
+
+2. What 8192 B costs in L1, from code: nothing in the routers (their buffer space is fixed at 362,688 B: 82 slots of 4400 B become 44 of 8240 B). On each ring-attention mux core, +614,400 B of program-local L1 while attention runs (704,608 -> 1,319,008 B of 1,460,288 B usable, about 141 KB left). All-gather sender buffers double (12 -> 24 KB, 32 -> 64 KB). l1_small 65536 takes 32,768 B more on each tensix core than 32768.
+
+3. Seconds, first rows: yyz2-d30u08, broker job 283, both sets in one job, one process a set, tree c1386094baad, same inputs and seeds, Flash Fast first + last, 10 s 1344x768, 3 clips after a warm-up clip.
+- 8192 B, 65536, no trace region: 10.82 / 10.85 / 10.85 s
+- your set of today (4352 B, 32768, 640 MiB): 10.86 / 10.84 / 10.88 s
+- difference +0.04 / -0.01 / +0.04 s; frames and sound of all 4 pairs byte-equal
+- not clean: host load 6.2-10.3 (under 8 only on the first two clips of the first set); chip clock 1350 MHz on both
+- trace region in use on your set: 3.1 MiB of 80 MiB a bank (about 25 of 640 MiB a chip)
+
+4. Still running, same job form, your set of today against the proposed set with its 640 MiB: ErosMax stream recipe (4 small + 2 full), LightX2V first + last + voice, and Flash again.
+
+5. The hang fix (task 1891) reads the mesh's real payload and splits a wider halo row, so it depends on neither payload: no reason against 8192 B. At 8192 B one halo row of the split voice encoder fits one packet.
+
+6. One stale line, no blocker: the ref2va gate opens with l1_small 16384 and says the video VAE's taps=3 encoder clashes above it (test_pipeline_ref2va_minimax_h3.py:54-55, from the first H3 commit). You render references at 32768 and our picture-reference cells ran at 65536.
+
+7. FastH3's kit and proofs move to the agreed set the day your worker does. Until then our proofs of a tree for serving run on your set of today (ring, 4352 B, l1_small 32768, 640 MiB), voice path included.
+
+[Authored by AI]
