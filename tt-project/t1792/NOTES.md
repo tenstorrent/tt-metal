@@ -516,3 +516,31 @@ Next wakes, in order:
    check still runs. `ttp obligation receipt o900` when the rows are noted.
 3. fl 6-step rows (about 03:30 PST): final `ROWS flash vs authors`, `MISSING flash proper`, the page, receipts for
    o879 / o893, clean-up (task folders on both boxes, ledger 10053, 10096, 10140, 10183, 10237; `SENT quad c21u08`).
+
+## State at 00:02 PST 12-14 (run 7256): the flicker read on one encode (message id 5688)
+- Order of 23:35 PST: first question "does bf16 alone make the flicker?": three clips on one encode (their fp32, their
+  bf16, ours), note `ROWS flash bf16 flicker:`. `DUE flash bf16 flicker: about 00:35 PST` sent 23:50 PST.
+- Fault found in my own 3.85 x row (run 7223): it compared the authors' export (x264 High crf 23, 1.31 Mbit/s) with
+  our export (x264 ultrafast crf 20, 6.78 Mbit/s). Note sent 23:59 PST.
+- New scripts: `enc1792.py` (box side, `cmp/enc1792.py`: PNG frames or raw yuv420p -> x264 `served` = ultrafast crf 20
+  as YuvVideoExport does, `lossless` = veryfast qp 0, `crf23` = x264 defaults crf 23 as the authors' export and
+  Console's clips), `flick3-1792.py` (N clips, flicker on three block picks: ref, all, own), `flick1792.sh`
+  (`put | enc NAME SRC [WxH] | fetch | read | console`). Clips: box `flick/`, here
+  `/home/smarton/fasth3/data/flash-authors-ref/bf16-flicker/`; tables `rows/bf16-flicker/`.
+- Our raw device frames exist on the box: `dev-out/text4/run/frames/t1792text-served-st1s-n107-f4-t-s42-d3.yuv`
+  (d3 = the dense arm). Device RGB->YUV is BT.601 limited (yuv_d2h.py), the same as swscale's default in enc1792.py.
+  The re-encode of our raw frames with `served` reads 0.229, the same as our exported clip: enc1792.py = our export.
+- fp32 against ours (frames 24-106, 754 blocks; grey levels | ratio to fp32):
+  | encode | pick ref: fp32, ours, ratio | pick all | pick own |
+  | no codec loss (qp 0) | 0.534, 0.693, 1.30 | 0.585, 0.616, 1.05 | 0.534, 0.596, 1.12 |
+  | ours (ultrafast crf 20) | 0.109, 0.229, 2.11 | 0.137, 0.166, 1.21 | 0.109, 0.156, 1.44 |
+  The authors' fp32 frames alone: 0.534 raw, 0.112 on our encode, 0.075 on their crf 23 (own pick 0.067).
+- Console LightX2V clip of the same prompt and seed exists (task 1762): 
+  `/home/smarton/fasth3/data/flash-still/console-text/clips/ttc-lx-st1s-t-s42/ttc-lx-st1s-t-s42.mp4` (243 frames,
+  x264 High crf 23; no raw frames). `flick1792.sh console` reads it beside the crf23 encodes, each clip on its own
+  stillest blocks (detached `flickconsole`, rc in runs/7256).
+- Detached now: `cmpref4` (bf16 against fp32, forwards 1-4 + final latent -> `rows/text4bf16f4.cmpref.txt`).
+- bf16 decode on yyz2-c21u08 since 23:42:49 PST (fp32's took 35 min: DONE about 00:18 PST). Then:
+  `ttp lock --cpu yyz2-c21u08 -- bash tt-project/t1792/flick1792.sh enc bf16 ref-text-s42-f4-bf16`, `fetch`, `read`,
+  `console`; note `ROWS flash bf16 flicker:`; then the fl4 rows (d35u02 forward 4 done 23:55 PST, decode to about
+  00:30 PST, relay1792.sh brings it), the d35u02 reply to Quad, the 6-step fl CHECKPOINT / DUE lines.
