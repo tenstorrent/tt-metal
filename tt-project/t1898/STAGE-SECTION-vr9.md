@@ -1,4 +1,4 @@
-#### State 08:12 PST 12-14: vr9's 15 served voice clips with the split off scored for voice likeness, beside vr7's split-on rows (task 1898; read only, no job of ours)
+#### State 08:14 PST 12-14: vr9's 15 served voice clips with the split off scored for voice likeness, beside vr7's split-on rows (task 1898; read only, no job of ours)
 
 The serving project's driver vr9 (its run 34175) on d35u02 (yyz2-d35u02), finished 07:41 PST: its release
 964b5b6884d4 and ltx-rt tree 33060df8d39f (both as vr7), first + last pictures, 10 s 1344x768, the voices of its
@@ -146,13 +146,19 @@ Reading:
   rules out a change larger than about 0.05; it does not prove equality.
 - **The split-off clips are not byte-equal to the split-on clips; they are different renders of the same scene with
   the same voice.** Sound correlation 0.36 to 0.55, picture PSNR 20 to 24 dB on average, ECAPA clip against clip
-  0.93 to 0.98. These files do not say the split is the cause: two split-on runs differ by the same amount at
-  female0 seed 42 (vr6's video_193 against vr7's video_209, where the jobs before it differ) and are byte-equal
-  only at the first job of a fresh worker (vr6's video_189 = vr7's video_206). At that first job vr9's video_216
-  differs from both, and vr9 ran the same first four jobs in the same order as vr7; its first job also shows a
-  voice-encoder reload line (`h3_audio_enc ev=reload`) that vr7's and vr6's first job do not. So either the split
-  setting or that reload changes the render. Task 1891's bit-equal result is on the voice latents on yyz2-d30u08,
-  not on a served clip; a pair of both settings from one worker start with the latents saved would settle it.
+  0.93 to 0.98. **These files do not show the split as the cause**, because two split-on runs differ from each
+  other just as much: female0 seed 42 (vr6's video_193 against vr7's video_209: sound correlation 0.37, PSNR
+  20.4 dB). There the jobs before the clip differ (vr6 had two failed requests and an 11.88 s encoder reload before
+  it). A weaker second case, from the workers' PERF lines only: male0 seed 42 as the second job after the same
+  warm-up, mp4_md5 0dfc9edb in vr6's video_191 row (that request failed on the serving side and saved no clip)
+  against ed16afba for vr7's video_207. The only
+  byte-equal pair across runs is the first job of a fresh worker with the split on (vr6's video_189 = vr7's
+  video_206, md5 6b0d1d7e). vr9's first job (video_216, the same seed and voice, the same release as vr7) differs
+  from that pair, and its PERF lines show a voice-encoder reload (`h3_audio_enc ev=reload`, 1.18 s) that the two
+  split-on first jobs do not show. So a served clip is not fixed by seed and voice from one run to the next with
+  the split unchanged, and at the one cell where it was, the split-off job differs: the split, the reload that
+  came with it or the worker's start may be behind that, and one clip cannot say which. Task 1891's bit-equal
+  result is on the voice latents on yyz2-d30u08, not on a served clip.
 - Inside vr9 a repeated voice gives the same bytes as its first use (video_217 = 218, 220 = 221, 223 = 224).
 - **ErosMax as served does not follow the voice on this scene**: -0.084, 0.179, 0.084 for the male voice and 0.151,
   0.286 for the female voice, and for the male voice no higher than the plain twin of the same seed (-0.02, 0.17,
@@ -161,8 +167,8 @@ Reading:
   (the table "Voice match as served" above); this scene has no person in the pictures.
 - Sound: no clipped sample in any of the 22 clips, peaks -2.0 to -1.75 dBFS. The LightX2V voice clips are about
   4 to 5 dB quieter than their plain twins (-18.8 to -18.3 against -14.7 to -13.2 dBFS RMS), as in vr7 (-18.4); the
-  ErosMax voice clips are at their twins' level (-15.5 to -14.8). The male clips' floor (-55 to -50 dB) is higher
-  than the female clips' (-70 to -62 dB), as in the voice files (male about -38 dB, female digital silence).
+  ErosMax voice clips are at their twins' level (-15.5 to -14.8). On LightX2V the male clips' floor (-55 to -50 dB) is
+  higher than the female clips' (-70 to -62 dB), as in the voice files (male about -38 dB, female digital silence).
 - Seconds, the serving project's figures, steady rows only: LightX2V generate 13.13 to 13.56 s with a new voice
   (5 rows), 12.41 to 12.51 s with the same voice again (3 rows), 12.15 and 12.53 s plain (video_227, 228). So with
   the split off a new voice costs 0.6 to 1.4 s over the plain twin and a repeated voice -0.1 to +0.4 s. vr7 with
@@ -187,3 +193,8 @@ Calls (project root; `D=/home/smarton/fasth3/data/t1898`, `PY=/home/smarton/fast
 Files: `/home/smarton/fasth3/data/t1898/likeness1898.json` (sha256 995536041c75...), `rows/ecapa.json` (524 pairs,
 sha256 d8933af6e03a...), `tables.md` (sha256 03756aea7ecb...), `jobs.json`, `vr7.json`, `ctl.json`, `snd/*.wav` (the
 extracted tracks). Nothing was written into the serving project's folders; no device job ran.
+
+The `clips` folders of vr6, vr7 and vr9 in the serving project's runs were emptied at 08:06:23 PST (all three in the
+same second), not by this task: its reads of the clips ended at 08:01 PST and its only command at that time read
+rows.jsonl. The scores, the file comparisons and the extracted sound tracks above were made before that; the picture
+and byte comparisons cannot be redone from those folders.

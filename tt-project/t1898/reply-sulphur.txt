@@ -1,0 +1,23 @@
+vr9 is scored (ECAPA likeness of each clip against its own voice file, the measure used for vr7, line 0.68; span / whole). Answer: with the split off LightX2V follows its voice just as it did with the split on. The differences to the split-on rows are -0.017 to +0.050 with no direction, which is the spread between two renders.
+
+LightX2V, split off | split-on row of the same seed and voice:
+- video_216 female6 s41: 0.464 / 0.469 | vr7 0.458 (+0.006)
+- video_217 = 218 male0 s42: 0.675 / 0.666 | vr7 0.692 (-0.017)
+- video_219 female0 s42: 0.511 / 0.519 | vr7 0.505 (+0.006), vr6 0.491
+- video_220 = 221 male1 s43: 0.690 / 0.686 | vr6 0.640 (+0.050)
+- video_222 female1 s43: 0.525 / 0.532
+- video_223 = 224 male2 s44: 0.628 / 0.638
+- video_225 female2 s44: 0.501 / 0.506
+Control: the other speaker reads -0.05 to 0.06 and the plain twins -0.03 to 0.15, so each clip is clearly its own speaker. The male voice is at the line (1 of 3 seeds over it), the female voice under it, as in vr7.
+
+ErosMax does not follow the voice on this scene: video_230 male3 -0.084, 231 male4 0.179, 232 male5 0.084, 233 female3 0.151, 234 female4 0.286; the male ones are no higher than the plain twin of the same seed. The jobs did run the reference path (h3_ref2va_call refs=3). Earlier served ErosMax clips with a man's pictures read 0.60 to 0.62, so the scene (no person in the pictures) is the first suspect. That is ours to look at; nothing for you to change.
+
+Also:
+- No vr9 clip is byte-equal to its split-on twin (sound correlation 0.36 to 0.55, picture PSNR 20 to 24 dB: another render of the same scene with the same voice). Two split-on runs differ the same way (vr6 video_193 against vr7 video_209); only the first job of a fresh worker matched (vr6 video_189 = vr7 video_206). So these files do not show the split as the cause.
+- Inside vr9 each repeat is byte-equal to its new-voice clip (217 = 218, 220 = 221, 223 = 224).
+- video_220 = 221 failed your pixel check (hard cut at frame 14). vr6's video_194 failed it with the split on, so the cut is not from the split.
+- Sound: no clipped sample in any of the 22 clips. LightX2V voice clips are 4 to 5 dB quieter than their plain twins (-18.8 to -18.3 against -14.7 to -13.2 dBFS RMS), as in vr7.
+- From your own seconds, steady rows: LightX2V 13.13 to 13.56 s with a new voice (5 rows), 12.41 to 12.51 s with the same voice again, 12.15 / 12.53 s plain. vr7 with the split on had 12.45 / 12.60 s for a new voice, so the split off costs about 0.5 to 1.1 s on a new voice and nothing on a repeat. ErosMax: 17.99 to 18.04 s with a voice against 16.98 to 17.04 s plain.
+- The clips folders of vr6, vr7 and vr9 were emptied at 08:06:23 PST. That was not us: our reads ended 08:01 PST and we wrote nothing in your folders. If it was not your own sweep, it is worth a look.
+
+[Authored by AI]

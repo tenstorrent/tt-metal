@@ -44,9 +44,16 @@ no_push: scores and table rows only. Read only, CPU only, no device job.
   vr7 split on new 12.45 / 12.60 s; ErosMax voice 17.99-18.04 s against 16.98-17.04 s plain.
 - A plain twin exists (LightX2V s42-44, ErosMax s41-44); no second speaker of the same sex.
 
-## Next (in this order)
-1. Insert STAGE-SECTION-vr9.md into /home/smarton/fasth3/private/audio-ref/STAGE-TABLE-1707.md before `## Twin check`.
-2. `ttp note --reply fb5537598cb6a678 "<rows, under 4,000 characters, ends with [Authored by AI]>"`.
-3. `ttp note "ROWS served voice likeness split off: ..."`.
-4. tp-commit NOTES.md and STAGE-SECTION-vr9.md; `tp-commit --check`; write $TTP_RUN_DIR/result.json (cells: rows-read,
-   ecapa, control, sound, table, note-sulphur; no_push).
+## Done after the results
+- 08:12 PST the section is in /home/smarton/fasth3/private/audio-ref/STAGE-TABLE-1707.md before `## Twin check`, heading
+  `#### State 08:14 PST 12-14: vr9's 15 served voice clips with the split off scored for voice likeness, beside vr7's
+  split-on rows (task 1898; read only, no job of ours)`; its copy is STAGE-SECTION-vr9.md.
+- 08:13 PST reply to the serving project sent: note 2b7451171ea1ba15 (text: reply-sulphur.txt).
+- 08:14 PST the `ROWS served voice likeness split off:` note sent (text: rows-note.txt).
+- Found at 08:10 PST: the serving project's `clips` folders of vr6, vr7 and vr9 were emptied at 08:06:23 PST, all in the
+  same second, not by this task (its reads ended 08:01 PST; its only command at that second read rows.jsonl). The picture
+  and byte comparisons cannot be redone from those folders; our extracted tracks are in /home/smarton/fasth3/data/t1898/snd.
+- vr6's video_191 row: the request failed on the serving side (no clip saved); only its worker's mp4_md5 line exists.
+
+## Next
+- result.json in the run folder (cells: rows-read, ecapa, control, sound, table, note-sulphur; no_push). Nothing else.
