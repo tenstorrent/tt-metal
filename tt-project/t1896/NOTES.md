@@ -25,6 +25,26 @@ Design: ltx-rt-mac note 14e2619b8e43ece6 (reply route `ttp note --reply 14e2619b
 - Source table rows: [text | cond video | cond audio | target audio | target video] in table order
   (`_static_prefix_rows` = prompt_cap + cond video cap + cond audio rows).
 
+## Rig design (07:53 PST, nothing written or sent yet; 0 of 6 forwards used)
+- `drive1896.py`: load `tt-project/t1842/drive1842.py` as module `d` the way `tt-project/t1870/drive1870.py` does
+  (`T1870_BASE` pattern), `d.SEEDS = [42]`, `d.WARM = []` (no warm clip: forward budget). Env: `T1809_MODE=ref`,
+  `T1809_CELL=voice`, `T1809_FORWARDS=6`, `MINIMAX_H3_AUDIO_T_SHARD=0`, `MINIMAX_H3_LOWRES_STEPS=0`,
+  `H3_SOL_ATTN=0`, `MINIMAX_H3_DYNAMIC_LENGTH=0`; record them per job.
+- Hook `MiniMaxH3FlashPipeline._denoise` (bind args with `inspect.signature`): on the request's call run the arms
+  in order, each the original `_denoise` with `audio_rows` cloned and rows [:510] set (D unchanged, sham = D's own
+  rows written again, R = R.npy, Z = zeros; R0 / Z0 also zero `video_rows[:2016]`); arms from env `T1896_ARMS`.
+- Hook `MiniMaxH3Transformer3DModel.forward`: read kwargs back from the device (targets, assembly / adaln /
+  timestep / out indices, rope cos / sin, timestep + endpoint tensors, logical_n, pad_to, traced), read
+  `transformer._pending_prefix` segments (refined text, picture projection, voice projection) before the call,
+  call the original, `ttnn.synchronize_device`, read both velocities, then raise a private exception (not a
+  RuntimeError) so no scheduler write happens. After the last arm raise `d.Stop` (no decode).
+- `_denoise` facts (tree 0ef5cfaa8ead): 5231 `prompt_device = ttnn.reshape(prompt_embeds, ...)` then 5282
+  `if not (first_stage or keep_prompt): ttnn.deallocate(prompt_device)` -> pass `keep_prompt=True` in every arm.
+  5185 `warm = (state.warm if rows_pins else state.warm_table) and cond_bound`; 5543-5545 set `state.warm` after
+  a full loop only -> check that an arm stopped at forward 0 leaves `traced` False in all arms; record it.
+- Still to read: `_denoise` 5180-5290 and 5530-5560 (finally block), `tt-project/t1870/arm1870.sh`, `snd1870.sh`,
+  kit `send.sh` + `job.sh`, and seconds (`load_s`, `forward_s`) from a t1870 dump to choose one job or two.
+
 ## Next step (exact)
 1. Write `drive1896.py` on `tt-project/t1842/drive1842.py` + hooks of `tt-project/t1870/drive1870.py`: no warm
    clips; hook `_denoise`, per arm (D, sham, R, Z) call the original with cloned host rows, `keep_prompt=True`,
