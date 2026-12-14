@@ -44,6 +44,7 @@ from ttml.models.llama import (
     LlamaConfig,
     LlamaRopeScalingConfig,
     hf_layout,
+    hf_spec,
     load_from_safetensors,
     safetensors_loader,
 )
@@ -982,6 +983,13 @@ class TestSplitHfTensors:
             split_hf_tensors(np.zeros((2, 10), np.float32), held)
 
     def test_hf_tensor_and_hf_tensors_validation(self, expect_error):
+        # List shapes are coerced to hashable tuples of ints and work in split_hf_tensors.
+        from_list = HfTensor("w", [4, 2])
+        assert from_list.shape == (4, 2) and isinstance(from_list.shape, tuple)
+        assert hash(from_list) == hash(HfTensor("w", (4, 2)))
+        split = split_hf_tensors(np.arange(8, dtype=np.float32).reshape(4, 2), HfTensors((from_list,)))
+        assert split["w"].shape == (4, 2)
+
         with expect_error(ValueError, "1-D or 2-D HF tensor shape"):
             HfTensor("x", (2, 3, 4))
         with expect_error(ValueError, "must be positive"):
@@ -996,6 +1004,12 @@ class TestSplitHfTensors:
             HfTensors((HfTensor("a", (4, 2)), HfTensor("b", (4, 3))))
         with expect_error(ValueError, "from_hf and to_hf"):
             HfTensors((HfTensor("w", (4, 2)),), from_hf=lambda x: [x])
+        with expect_error(TypeError, "HfSpec.layout must be a mapping"):
+            HfSpec(layout="not-a-mapping")
+        with expect_error(TypeError, "HfSpec.layout must map str parameter names to HfTensors"):
+            HfSpec(layout={"a": "not-an-HfTensors"})
+        with expect_error(TypeError, "HfSpec.patch_hf_config must be callable or None"):
+            HfSpec(layout={"a": HfTensors((HfTensor("a.weight", (4, 2)),))}, patch_hf_config="not-callable")
 
     def test_check_canonical_shape_validation(self, expect_error):
         w = HfTensors((HfTensor("w", (4, 2)),))
@@ -1143,8 +1157,8 @@ class TestHfLayout:
             hf_layout(coverage_config(weight_tying=WeightTyingType.Enabled), "Llama/tok_emb/weight")
 
 
-class TestWriteHf:
-    """Device-free: validation, error paths, and atomic replacement in ``write_hf``."""
+class TestWrite:
+    """Device-free: validation, error paths, and per-file replacement rolled back on error in ``hf.write``."""
 
     LAYOUT = {
         "a": HfTensors((HfTensor("a.weight", (4, 2)),)),
@@ -1373,15 +1387,19 @@ class TestWriteHf:
                     "dtype": "bfloat16",
                     "tie_word_embeddings": False,
                     "vocab_size": 256,
-                    "hidden_size": MODEL_HIDDEN,
+                    "hidden_size": MODEL_HIDDEN * 2,
                     "num_hidden_layers": 4,
-                    "num_attention_heads": N_HEADS,
-                    "num_key_value_heads": N_KV_HEADS,
-                    "intermediate_size": INTERMEDIATE,
+                    "num_attention_heads": N_HEADS * 2,
+                    "num_key_value_heads": N_KV_HEADS * 2,
+                    "intermediate_size": INTERMEDIATE * 2,
+                    "head_dim": MODEL_HEAD_DIM * 2,
+                    "rope_parameters": {"rope_theta": 10000.0},
                 }
             ),
             encoding="utf-8",
         )
+        # Read-only 0444 source config.json (as in shared read-only HF caches) must still sync cleanly.
+        (src1 / "config.json").chmod(0o444)
         (src1 / "chat_template.jinja").write_text("old template", encoding="utf-8")
         (src1 / "generation_config.json").write_text('{"eos_token_id": 1}', encoding="utf-8")
 
@@ -1389,37 +1407,87 @@ class TestWriteHf:
         b = np.zeros((4, 2), np.float32)
         out = tmp_path / "out"
         cfg = coverage_config(weight_tying=WeightTyingType.Enabled)
+        spec = cfg.hf_spec()
+        assert {k: v.tensors for k, v in spec.layout.items()} == {k: v.tensors for k, v in hf_spec(cfg).layout.items()}
+        assert callable(spec.patch_hf_config)
+        assert dcp.formats.hf is hf_format
+
+        def patch_with_nested_mutation(hf_cfg):
+            cfg.patch_hf_config(hf_cfg)
+            hf_cfg["rope_parameters"]["rope_theta"] = 500000.0
+
         hf_format.write(
             [("a", a), ("b", b)],
             self.LAYOUT,
             out,
             dtype=np.float32,
             hf_source_dir=src1,
-            patch_hf_config=cfg.patch_hf_config,
+            patch_hf_config=patch_with_nested_mutation,
         )
         synced = json.loads((out / "config.json").read_text(encoding="utf-8"))
         assert synced["torch_dtype"] == "float32"
         assert synced["dtype"] == "float32"
         assert synced["tie_word_embeddings"] is True
         assert synced["vocab_size"] == cfg.vocab_size
+        assert synced["hidden_size"] == cfg.hidden_size
         assert synced["num_hidden_layers"] == cfg.num_hidden_layers
+        assert synced["num_attention_heads"] == cfg.num_attention_heads
+        assert synced["num_key_value_heads"] == cfg.num_key_value_heads
+        assert synced["intermediate_size"] == cfg.intermediate_size
+        assert synced["head_dim"] == MODEL_HEAD_DIM
+        assert synced["rope_parameters"]["rope_theta"] == 500000.0
         assert (out / "chat_template.jinja").is_file()
         assert (out / "generation_config.json").is_file()
 
-        # Re-exporting from a source without chat_template.jinja or generation_config.json removes the stale copies.
+        # Untying flips tie_word_embeddings from True -> False, and re-exporting without optional files drops them.
         src2 = tmp_path / "src2"
         src2.mkdir()
-        (src2 / "config.json").write_text(json.dumps({"torch_dtype": "float32"}), encoding="utf-8")
-        hf_format.write([("a", a), ("b", b)], self.LAYOUT, out, dtype=np.float32, hf_source_dir=src2)
+        (src2 / "config.json").write_text(
+            json.dumps({"torch_dtype": "float32", "tie_word_embeddings": True}), encoding="utf-8"
+        )
+        untied_cfg = coverage_config(weight_tying=WeightTyingType.Disabled)
+        hf_format.write(
+            [("a", a), ("b", b)],
+            self.LAYOUT,
+            out,
+            dtype=np.float32,
+            hf_source_dir=src2,
+            patch_hf_config=untied_cfg.patch_hf_config,
+        )
+        assert json.loads((out / "config.json").read_text(encoding="utf-8"))["tie_word_embeddings"] is False
         assert not (out / "chat_template.jinja").exists()
         assert not (out / "generation_config.json").exists()
 
     def test_refuses_narrowing_cast_overflow_to_non_finite(self, tmp_path, expect_error):
-        big_bf16 = np.array([[1e5, -7e4], [1.0, 2.0]], dtype=ml_dtypes.bfloat16)
         layout = {"a": HfTensors((HfTensor("a.weight", (2, 2)),))}
-        with expect_error(ValueError, "a.weight.*overflows to non-finite"):
-            hf_format.write([("a", big_bf16)], layout, tmp_path / "f16_ovf", dtype=np.float16)
-        assert not (tmp_path / "f16_ovf").exists()
+        be_bf16 = np.array([[1e5, -7e4], [1.0, 2.0]], dtype=ml_dtypes.bfloat16).astype(
+            np.dtype(ml_dtypes.bfloat16).newbyteorder(">")
+        )
+        cases = [
+            np.array([[1e5, -7e4], [1.0, 2.0]], dtype=ml_dtypes.bfloat16),
+            np.array([[1e5, np.nan], [1.0, 2.0]], dtype=np.float32),
+            np.array([[1e5, -np.inf], [1.0, 2.0]], dtype=np.float32),
+            np.array([[100000, 0], [1, 2]], dtype=np.int32),
+            np.array([[100000, 0], [1, 2]], dtype=np.uint32),
+            be_bf16,
+        ]
+        for idx, arr in enumerate(cases):
+            out = tmp_path / f"f16_ovf_{idx}"
+            with expect_error(ValueError, "a.weight.*overflows to non-finite"):
+                hf_format.write([("a", arr)], layout, out, dtype=np.float16)
+            assert not out.exists()
+
+    def test_write_rejects_non_callable_patch_hf_config_before_reading_parameters(self, tmp_path, expect_error):
+        consumed = False
+
+        def unread():
+            nonlocal consumed
+            consumed = True
+            yield "a", np.zeros((4, 2), np.float32)
+
+        with expect_error(TypeError, "patch_hf_config must be callable or None"):
+            hf_format.write(unread(), self.LAYOUT, tmp_path / "bad_patch", dtype=np.float32, patch_hf_config={})
+        assert not consumed
 
     def test_preserves_backup_when_rollback_restore_fails(self, tmp_path, monkeypatch, expect_error):
         old_a = np.arange(8, dtype=np.float32).reshape(4, 2)
@@ -1466,7 +1534,26 @@ class TestWriteHf:
         # Staging happened in a sibling directory, never inside out_dir itself.
         assert not list(out.glob(".hf_export_*"))
 
-    def test_refuses_non_zero_rank_in_multi_rank_context(self, tmp_path, monkeypatch, expect_error):
+    def test_mountpoint_out_dir_falls_back_to_staging_inside_out_dir(self, tmp_path, monkeypatch):
+        from ttml.distributed_checkpointing.formats.hf._writer import _choose_staging_parent
+
+        out = tmp_path / "mnt_out"
+        out.mkdir()
+        real_stat = os.stat
+
+        class FakeStat:
+            def __init__(self, dev):
+                self.st_dev = dev
+
+        monkeypatch.setattr(
+            "ttml.distributed_checkpointing.formats.hf._writer.os.stat",
+            lambda p: FakeStat(1) if Path(p) == out.resolve() else FakeStat(2),
+        )
+        assert _choose_staging_parent(out.resolve()) == out.resolve()
+        monkeypatch.setattr("ttml.distributed_checkpointing.formats.hf._writer.os.stat", real_stat)
+        assert _choose_staging_parent(out.resolve()) == out.resolve().parent
+
+    def test_multi_rank_guard_refuses_non_zero_and_allows_rank_zero(self, tmp_path, monkeypatch, expect_error):
         monkeypatch.setattr(ttnn, "distributed_context_is_initialized", lambda: True)
         monkeypatch.setattr(ttnn, "distributed_context_get_size", lambda: 4)
         monkeypatch.setattr(ttnn, "distributed_context_get_rank", lambda: 1)
@@ -1474,6 +1561,11 @@ class TestWriteHf:
             hf_format.export(object(), tmp_path / "o1")
         with expect_error(RuntimeError, "rank 0 only"):
             hf_format.export_from_checkpoint(tmp_path / "ckpt", self.LAYOUT, tmp_path / "o2")
+
+        monkeypatch.setattr(ttnn, "distributed_context_get_rank", lambda: 0)
+        # Rank 0 passes the multi-rank guard and reaches normal argument validation.
+        with expect_error(TypeError, "does not define hf_spec"):
+            hf_format.export(object(), tmp_path / "o3")
 
     def test_order_layout_puts_layers_in_numeric_order_between_embed_and_head(self):
         layout = {
@@ -1500,8 +1592,8 @@ class TestWriteHf:
         assert ref() is None
 
 
-class TestExportHfFromCheckpointValidation:
-    """Device-free: ``export_hf_from_checkpoint`` validates keys, shapes, and dtypes before touching out_dir."""
+class TestExportFromCheckpointValidation:
+    """Device-free: ``hf.export_from_checkpoint`` validates keys, shapes, and dtypes before touching out_dir."""
 
     @staticmethod
     def _write_fake_index(ckpt_dir, entries: dict) -> None:
@@ -1615,6 +1707,105 @@ class TestExportHfFromCheckpointValidation:
         with expect_error(TypeError, "spec must resolve to"):
             hf_format.export_from_checkpoint(ckpt, lambda names: ["a"], tmp_path / "out")
 
+    def test_tied_alias_layout_and_duplicate_tied_keys_in_export_from_checkpoint(
+        self, tmp_path, monkeypatch, expect_error
+    ):
+        from ttml.distributed_checkpointing._index import Entry
+        from ttml.distributed_checkpointing._topology import Label, Placement
+
+        label = Label.normalized([Placement.replicate()], [1], [(0,)], rank=4)
+        tied_entry = Entry(
+            key="model/Llama/tok_emb/weight",
+            role="param",
+            dtype="F32",
+            layout="TILE",
+            global_shape=(1, 1, 4, 2),
+            canonical_shape=(1, 1, 4, 2),
+            transform=Identity(),
+            label=label,
+            tp_split=(1, 1, 1, 1),
+            chunks=[],
+            live_keys=("model/Llama/tok_emb/weight", "model/Llama/fc/weight"),
+        )
+        ckpt = tmp_path / "tied_ckpt"
+        self._write_fake_index(ckpt, {"model/Llama/tok_emb/weight": tied_entry})
+
+        # Duplicate tied keys in layout are rejected.
+        dup_layout = {
+            "Llama/tok_emb/weight": HfTensors((HfTensor("model.embed_tokens.weight", (4, 2)),)),
+            "Llama/fc/weight": HfTensors((HfTensor("lm_head.weight", (4, 2)),)),
+        }
+        with expect_error(ValueError, "map the same tied parameter"):
+            hf_format.export_from_checkpoint(ckpt, dup_layout, tmp_path / "dup_out")
+
+        # Pre-built HfSpec using the alias name ("Llama/fc/weight") succeeds and passes ordered names to iter_canonical.
+        expected_arr = np.arange(8, dtype=np.float32).reshape(1, 1, 4, 2)
+        seen_calls: list[tuple[str | None, list[str]]] = []
+
+        def fake_iter_canonical(path, *, role=None, names=None):
+            seen_calls.append((role, list(names)))
+            yield "Llama/fc/weight", expected_arr
+
+        monkeypatch.setattr("ttml.distributed_checkpointing.formats.hf._writer.iter_canonical", fake_iter_canonical)
+        alias_spec = HfSpec(layout={"Llama/fc/weight": HfTensors((HfTensor("model.embed_tokens.weight", (4, 2)),))})
+        out = hf_format.export_from_checkpoint(ckpt, alias_spec, tmp_path / "ok_out")
+        assert seen_calls == [("param", ["Llama/fc/weight"])]
+        assert_same_tensors(read_safetensors_dir(out), {"model.embed_tokens.weight": expected_arr.reshape(4, 2)})
+
+    def test_hf_spec_patch_precedence_and_ordered_streaming(self, tmp_path, monkeypatch):
+        ckpt = tmp_path / "ordered_ckpt"
+        self._write_fake_index(
+            ckpt,
+            {
+                "model/Llama/blocks/10/w": self._entry("model/Llama/blocks/10/w", (1, 1, 4, 2), dtype="F32"),
+                "model/Llama/blocks/2/w": self._entry("model/Llama/blocks/2/w", (1, 1, 4, 2), dtype="F32"),
+                "model/Llama/tok_emb/weight": self._entry("model/Llama/tok_emb/weight", (1, 1, 4, 2), dtype="F32"),
+            },
+        )
+        src = tmp_path / "src"
+        src.mkdir()
+        (src / "config.json").write_text(json.dumps({"torch_dtype": "float32", "custom": "orig"}), encoding="utf-8")
+
+        class ProviderWithNoPatchSpec:
+            def patch_hf_config(self, cfg):
+                cfg["custom"] = "from_provider_fallback"
+
+            def hf_spec(self, names):
+                return HfSpec(
+                    layout={
+                        "Llama/blocks/10/w": HfTensors((HfTensor("model.layers.10.weight", (4, 2)),)),
+                        "Llama/blocks/2/w": HfTensors((HfTensor("model.layers.2.weight", (4, 2)),)),
+                        "Llama/tok_emb/weight": HfTensors((HfTensor("model.embed_tokens.weight", (4, 2)),)),
+                    },
+                    patch_hf_config=None,
+                )
+
+        yielded_order: list[str] = []
+
+        def fake_iter_canonical(path, *, role=None, names=None):
+            for name in names:
+                yielded_order.append(name)
+                yield name, np.zeros((1, 1, 4, 2), dtype=np.float32)
+
+        monkeypatch.setattr("ttml.distributed_checkpointing.formats.hf._writer.iter_canonical", fake_iter_canonical)
+        out = hf_format.export_from_checkpoint(
+            ckpt, ProviderWithNoPatchSpec(), tmp_path / "out_none", hf_source_dir=src
+        )
+        # HfSpec(patch_hf_config=None) is authoritative and NOT overwritten by ProviderWithNoPatchSpec.patch_hf_config.
+        assert json.loads((out / "config.json").read_text(encoding="utf-8"))["custom"] == "orig"
+        # Streaming order matches _order_layout: embed_tokens, layers.2, layers.10.
+        assert yielded_order == ["Llama/tok_emb/weight", "Llama/blocks/2/w", "Llama/blocks/10/w"]
+
+        # Explicit patch_hf_config kwarg overrides HfSpec.patch_hf_config.
+        out_kw = hf_format.export_from_checkpoint(
+            ckpt,
+            ProviderWithNoPatchSpec(),
+            tmp_path / "out_kw",
+            hf_source_dir=src,
+            patch_hf_config=lambda c: c.update(custom="from_kwarg"),
+        )
+        assert json.loads((out_kw / "config.json").read_text(encoding="utf-8"))["custom"] == "from_kwarg"
+
 
 def loaded_model(directory, dtype=ml_dtypes.bfloat16, stored=None, **config_overrides):
     """A model, its parameters stored as *stored* (the model's default if None), loaded from a synthetic checkpoint of
@@ -1678,6 +1869,11 @@ class TestExportHfModel:
             ref_logits = reference(torch.from_numpy(ids)).logits[0].numpy()
             got_logits = reloaded(torch.from_numpy(ids)).logits[0].numpy()
         assert np.array_equal(got_logits, ref_logits)
+
+        # Exporting a BF16 source as FP32 rewrites config.json so from_pretrained(dtype="auto") loads float32.
+        export_f32 = hf_format.export(model, tmp_path / "export_f32", hf_source_dir=source, dtype=np.float32)
+        reloaded_auto = transformers.AutoModelForCausalLM.from_pretrained(export_f32, dtype="auto")
+        assert next(reloaded_auto.parameters()).dtype == torch.float32
 
     def test_drops_the_vocab_padding(self, tmp_path):
         model, hf = loaded_model(tmp_path / "source", vocab_size=VOCAB - 8)
@@ -1747,12 +1943,17 @@ class TestExportHfModel:
 
     @pytest.mark.parametrize("tying", TYINGS, ids=lambda v: v.name)
     def test_a_dcp_checkpoint_exports_offline_as_the_live_model_does(self, tmp_path, tying):
-        """The checkpoint is read on the host: the same files as exporting the model it was saved from."""
+        """The checkpoint is read on the host: identical shard files and weight_map as exporting the live model."""
         model, hf = loaded_model(tmp_path / "source", weight_tying=tying)
+        live = hf_format.export(model, tmp_path / "live", max_shard_size=SHARD_BYTES)
         ckpt = tmp_path / "ckpt"
         dcp.save(str(ckpt), model=model)
-        export = hf_format.export_from_checkpoint(ckpt, model.config, tmp_path / "export")
-        assert_same_tensors(read_safetensors_dir(export), hf)
+        offline = hf_format.export_from_checkpoint(ckpt, model.config, tmp_path / "offline", max_shard_size=SHARD_BYTES)
+        assert_same_tensors(read_safetensors_dir(offline), hf)
+        assert sorted(p.name for p in offline.iterdir()) == sorted(p.name for p in live.iterdir())
+        assert (offline / "model.safetensors.index.json").read_text(encoding="utf-8") == (
+            live / "model.safetensors.index.json"
+        ).read_text(encoding="utf-8")
 
 
 @pytest.mark.requires_device

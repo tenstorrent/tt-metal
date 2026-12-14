@@ -88,7 +88,7 @@ class HfSpec:
     """Model-specific conversion contract between TTML parameters and a HuggingFace checkpoint.
 
     Models supply an ``HfSpec`` via ``hf_spec()`` (or a plain ``layout`` mapping via ``hf_layout()``); the format
-    utilities in ``ttml.distributed_checkpointing.formats.hf`` apply it to export or load checkpoints.
+    utilities in ``ttml.distributed_checkpointing.formats.hf`` apply it to export checkpoints.
     """
 
     layout: Mapping[str, HfTensors]
@@ -98,6 +98,16 @@ class HfSpec:
         if not isinstance(self.layout, Mapping):
             raise TypeError(
                 f"HfSpec.layout must be a mapping of parameter names to HfTensors, got {type(self.layout).__name__}"
+            )
+        for key, value in self.layout.items():
+            if not isinstance(key, str) or not isinstance(value, HfTensors):
+                raise TypeError(
+                    "HfSpec.layout must map str parameter names to HfTensors, "
+                    f"got ({type(key).__name__}, {type(value).__name__})"
+                )
+        if self.patch_hf_config is not None and not callable(self.patch_hf_config):
+            raise TypeError(
+                f"HfSpec.patch_hf_config must be callable or None, got {type(self.patch_hf_config).__name__}"
             )
 
 

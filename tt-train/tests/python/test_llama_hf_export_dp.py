@@ -30,11 +30,17 @@ from ttml.parallel import TPStrategy
 pytestmark = pytest.mark.requires_device
 
 
-@pytest.mark.parametrize("tying", [WeightTyingType.Disabled, WeightTyingType.Enabled], ids=["untied", "tied"])
-def test_dp_tp_model_and_checkpoint_export_bit_for_bit(dp_tp_mesh, tmp_path, tying):
+@pytest.fixture(scope="module")
+def dp_tp_parallel_mesh(dp_tp_mesh):
+    """Initialize DDP + TP parallelism once for the module-scoped ``[2, 2]`` ``dp_tp_mesh``."""
     ttml.autograd.AutoContext.get_instance().initialize_parallelism_context(
         ttml.autograd.DistributedConfig(enable_ddp=True, enable_tp=True)
     )
+    yield dp_tp_mesh
+
+
+@pytest.mark.parametrize("tying", [WeightTyingType.Disabled, WeightTyingType.Enabled], ids=["untied", "tied"])
+def test_dp_tp_model_and_checkpoint_export_bit_for_bit(dp_tp_parallel_mesh, tmp_path, tying):
     vocab = VOCAB - 8
     tied = tying == WeightTyingType.Enabled
     source = tmp_path / "source"

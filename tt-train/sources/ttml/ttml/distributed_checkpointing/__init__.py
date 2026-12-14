@@ -50,6 +50,7 @@ trains, and their optimizer state, with ``trainable_only``:
     for name, array in dcp.iter_canonical(ckpt_dir): ...
 """
 
+from . import formats
 from ._canonical import assign_canonical, canonical_parameters, iter_canonical
 from ._errors import (
     CheckpointError,
@@ -92,6 +93,7 @@ __all__ = [
     "assign_canonical",
     "canonical_parameters",
     "find_latest",
+    "formats",
     "is_complete",
     "iter_canonical",
     "load",

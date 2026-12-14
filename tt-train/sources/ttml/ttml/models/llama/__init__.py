@@ -10,7 +10,7 @@ from collections.abc import Iterable, Mapping
 from dataclasses import dataclass, field
 from math import sqrt
 from pathlib import Path
-from typing import TYPE_CHECKING, Optional
+from typing import TYPE_CHECKING, Any, Optional
 
 if TYPE_CHECKING:
     from ttml.distributed_checkpointing.formats.hf import HfSpec, HfTensors
@@ -221,7 +221,7 @@ class LlamaConfig:
         """The HuggingFace conversion spec for a Llama built from this config."""
         return hf_spec(self, parameter_names)
 
-    def patch_hf_config(self, hf_config: dict) -> None:
+    def patch_hf_config(self, hf_config: dict[str, Any]) -> None:
         """Keep a copied Llama ``config.json`` consistent with weights exported from this config."""
         patch_hf_config(self, hf_config)
 
@@ -454,4 +454,5 @@ __all__ = [
     "hf_layout",
     "hf_spec",
     "load_from_safetensors",
+    "patch_hf_config",
 ]

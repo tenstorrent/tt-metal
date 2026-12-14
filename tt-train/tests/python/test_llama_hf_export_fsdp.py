@@ -36,7 +36,7 @@ pytestmark = pytest.mark.requires_device
 
 def test_fsdp_fp32_gathered_model_refuses_until_resharded_then_exports_fp32(fsdp_mesh, tmp_path, expect_error):
     """Under reshard_after_forward=False, a forward pass leaves FSDP modules holding BF16 gathered views while FP32
-    master shards sit in _cached_shards. export_hf is a pure read and refuses until the caller reshards collectively,
+    master shards sit in _cached_shards. hf.export is a pure read and refuses until the caller reshards collectively,
     then exports FP32 without downcasting."""
     source = tmp_path / "source"
     source.mkdir()
