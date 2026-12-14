@@ -728,7 +728,8 @@ TEST_F(RoPETest, RotaryDimEndingInsideATile) {
     xt::xarray<float> angles = xt::zeros<float>({1U, 1U, max_seq_len, head_dim});
     for (uint32_t position = 0; position < max_seq_len; ++position) {
         for (uint32_t i = 0; i < rotary_dim; ++i) {
-            const float exponent = 2.0F * static_cast<float>(i / 2U) / static_cast<float>(rotary_dim);
+            const uint32_t pair = i / 2U;
+            const float exponent = 2.0F * static_cast<float>(pair) / static_cast<float>(rotary_dim);
             angles(0, 0, position, i) = static_cast<float>(position) * std::pow(theta, -exponent);
         }
     }
