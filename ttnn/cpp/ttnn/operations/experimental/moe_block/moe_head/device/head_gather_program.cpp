@@ -227,9 +227,9 @@ Args ChipProgram::port_block(XDirection direction, uint32_t link) const {
         iteration_args = Args{word("rit"), noc_xy_word(first_router_core), model.router_row_tiles_per_iteration};
     }
     if (!model.chip(coord).gather_ring.peer(direction)) {
-        // (no peer: no destination, no router core, then the 9 words from partials_address on, all 0 -
+        // (no peer: no destination, no router core, then the 8 words from partials_address on, all 0 -
         // router_fabric_sends.hpp RouterLogitsStreamArgs)
-        constexpr size_t kNoPeerArgs = 1 + 1 + 9;
+        constexpr size_t kNoPeerArgs = 1 + 1 + 8;
         Args out(kNoPeerArgs, 0u);
         add(out, iteration_args);
         return out;
@@ -244,8 +244,13 @@ Args ChipProgram::port_block(XDirection direction, uint32_t link) const {
             port_words::kLogitsUnitSlot.pack(position < destination ? position : position - 1));
         out.push_back(u32(*destination_node.mesh_id));
     }
-    out.push_back(u32(router_core_indices.size()));
-    for (uint32_t router_core : router_core_indices) {
+    auto all_cores = router_core_indices;
+    if (model.buffered_logits) {
+        const auto next = model.port_layout(link, 1);
+        all_cores.insert(all_cores.end(), next.begin(), next.end());
+    }
+    out.push_back(u32(all_cores.size()));
+    for (uint32_t router_core : all_cores) {
         const auto router_virtual_core = model.virtual_core(model.router_cores[router_core]);
         out.push_back(noc_word(router_virtual_core));
     }
@@ -253,7 +258,7 @@ Args ChipProgram::port_block(XDirection direction, uint32_t link) const {
     const uint32_t packet_bytes = u32(model.max_payload_bytes);
     TT_FATAL(packet_bytes > 0, "moe_head: fabric payload {} B", model.payload);
     TT_FATAL(
-        destination_positions.size() * router_core_indices.size() <= model.port_words,
+        destination_positions.size() * all_cores.size() <= model.port_words,
         "moe_head: the port's sub-block words: {} a port",
         model.port_words);
     for (const Arg& value : std::initializer_list<Arg>{
@@ -264,8 +269,7 @@ Args ChipProgram::port_block(XDirection direction, uint32_t link) const {
              model.expert_tiles,
              packet_bytes,
              model.expert_tiles,
-             std::min<uint32_t>(model.router_cores_per_link, u32(router_core_indices.size())),
-             slots_free + kSlotFreeUnits * kFlagBytes * static_cast<uint32_t>(direction)}) {
+             u32(router_core_indices.size())}) {
         out.push_back(value);
     }
     add(out, iteration_args);
@@ -360,6 +364,7 @@ std::vector<KernelDescriptor> ChipProgram::gather(std::vector<CBDescriptor>& cbs
     set_port_named_args(sender);
     named_arg(sender, names::kRouterLogitsFirst, model.logits_first());
     named_arg(sender, names::kRouterIterations, model.router_iterations);
+    named_arg(sender, names::kBufferedLogits, model.buffered_logits);
     routing_args(sender);
     routing_accessors(sender);
     for (const auto& [direction, link, core] : chip.ports) {

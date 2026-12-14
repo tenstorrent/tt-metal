@@ -386,7 +386,7 @@ std::vector<KernelDescriptor> ChipProgram::router(std::vector<CBDescriptor>& cbs
     for (uint8_t i : {ROUTER_CB_SCORES, ROUTER_CB_BEST, ROUTER_CB_LOGITS, ROUTER_CB_ARRIVALS, ROUTER_CB_BIAS}) {
         compute_config.unpack_to_dest_mode[i] = tt::tt_metal::UnpackToDestMode::UnpackToDestFp32;
     }
-    const Args common = {arena_base, router_arrival1};
+    const Args common = {arena_base, local_logit_counters};
     // a padded chunk (routing_planner.hpp padded_chunk): the planners and the route words' writer read actual_start
     // / actual_end (common [2], [3]) and bound this chip's tokens by its SP row's real rows (main's rotated layout: [4]
     // the SP row, [5] SP rows, [6] tokens a row) less the row's tokens before mine ([7] position x tokens_per_chip,
@@ -411,6 +411,7 @@ std::vector<KernelDescriptor> ChipProgram::router(std::vector<CBDescriptor>& cbs
         [&](KernelDescriptor& kernel_descriptor) {  // (router iterations: router_iterations of them,
                                                     // router_row_tiles_per_iteration router cores; 1: one)
             named_arg(kernel_descriptor, names::kRouterIterations, model.router_iterations);
+            named_arg(kernel_descriptor, names::kBufferedLogits, model.buffered_logits);
             named_arg(
                 kernel_descriptor,
                 names::kRouterRowTilesPerIteration,

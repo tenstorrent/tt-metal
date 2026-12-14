@@ -36,7 +36,7 @@ constexpr uint32_t max_packet_payload_bytes =
 // ---- the router's logits stream ----
 
 // A port's logits block (head_gather_program.cpp ChipProgram::port_block): num_units, num_units x (unit word, mesh id),
-// num_cores, num_cores x core NoC word, the 9 words from partials_address on, then the router iterations' 3 words.
+// num_cores, num_cores x core NoC word, the 8 words from partials_address on, then the router iterations' 3 words.
 // Read once in kernel_main (read_router_logits_stream_args).
 struct RouterLogitsStreamArgs {
     uint32_t num_units;  // the owner chips of my direction
@@ -51,8 +51,7 @@ struct RouterLogitsStreamArgs {
     uint32_t tiles_per_sub_block;        // a sub-block's fp32 tiles
     uint32_t packet_bytes;               // a packet's payload: the fabric's, 64 B aligned (a sub-block's bytes split)
     uint32_t handoff_target;             // a sub-block's hand-off word when it is in
-    uint32_t sub_block_slots;            // sub-block slots a unit: core i in slot i % slots, then core i + slots told
-    uint32_t slot_free_address;          // a router core's slot-free word of this direction: 16 B a unit
+    uint32_t first_bank_cores;           // number of entries in the first iteration's part of cores
     // (router iterations) my "rit" word (my count of the chip's router cores done at + 16), router core 0's NoC x | y
     // << 16, the router cores' counts an iteration (host: router_row_tiles_per_iteration)
     uint32_t iteration_word_address, router_core_0_noc, router_counts_per_iteration;
@@ -75,8 +74,7 @@ FORCE_INLINE RouterLogitsStreamArgs read_router_logits_stream_args(uint32_t& arg
     args.tiles_per_sub_block = moe_block_args::arg(arg_index++);
     args.packet_bytes = moe_block_args::arg(arg_index++);
     args.handoff_target = moe_block_args::arg(arg_index++);
-    args.sub_block_slots = moe_block_args::arg(arg_index++);
-    args.slot_free_address = moe_block_args::arg(arg_index++);
+    args.first_bank_cores = moe_block_args::arg(arg_index++);
     args.iteration_word_address = moe_block_args::arg(arg_index++);
     args.router_core_0_noc = moe_block_args::arg(arg_index++);
     args.router_counts_per_iteration = moe_block_args::arg(arg_index++);
@@ -87,7 +85,8 @@ FORCE_INLINE RouterLogitsStreamArgs read_router_logits_stream_args(uint32_t& arg
 // owner's rows) by core
 struct RouterLogitsStream {
     const RouterLogitsStreamArgs& args;
-    uint32_t unit = 0, core = 0;
+    uint32_t unit = 0, core = 0, bank_offset = 0;
+    uint32_t first_core = 0, bank_cores = args.first_bank_cores;
     uint32_t routed_unit = 0xFFFFFFFFu;  // (the unit the header is routed to: a route a unit, not a packet)
 
     // the header was routed elsewhere (tell_started): route it again at the next packet
@@ -97,15 +96,16 @@ struct RouterLogitsStream {
     template <typename Connection, typename Header>
     void poll(Connection& connection, Header header, bool blocking) {
         while (unit < args.num_units) {
-            if (core >= args.num_cores) {
+            if (core >= bank_cores) {
                 ++unit;
                 core = 0;
                 continue;
             }
             const uint32_t unit_word = args.units[2 * unit], mesh_id = args.units[2 * unit + 1];
             const uint32_t unit_slot = moe_head_port_words::kLogitsUnitSlot.get(unit_word);  // (in its arrival zone)
-            volatile tt_l1_ptr uint32_t* handoff = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(
-                args.handoff_words_address + 16 * (unit * args.num_cores + core));
+            const uint32_t slot = bank_offset + unit * bank_cores + core;
+            volatile tt_l1_ptr uint32_t* handoff =
+                reinterpret_cast<volatile tt_l1_ptr uint32_t*>(args.handoff_words_address + 16 * slot);
             invalidate_l1_cache();
             if (*handoff < args.handoff_target) {
                 if (!blocking) {
@@ -113,13 +113,12 @@ struct RouterLogitsStream {
                 }
                 noc_semaphore_wait_min(handoff, args.handoff_target);
             }
-            const uint32_t core_noc = args.cores[core], noc_x = moe_head_port_words::kNocX.get(core_noc),
+            const uint32_t core_noc = args.cores[first_core + core], noc_x = moe_head_port_words::kNocX.get(core_noc),
                            noc_y = moe_head_port_words::kNocY.get(core_noc);
             // (a sub-block is contiguous at both ends: split into whole payloads, not whole tiles - at a 6 KB payload
             // a tile a packet would leave a third of each empty)
             const uint32_t sub_block_bytes = args.tiles_per_sub_block * moe_block_tiles::kFp32TileBytes;
-            const uint32_t source_address =
-                args.partials_address + (unit * args.sub_block_slots + core % args.sub_block_slots) * sub_block_bytes;
+            const uint32_t source_address = args.partials_address + slot * sub_block_bytes;
             const uint32_t destination_address = args.arrival_zone_address + unit_slot * sub_block_bytes;
             for (uint32_t offset = 0; offset < sub_block_bytes; offset += args.packet_bytes) {
                 const uint32_t bytes =
@@ -149,28 +148,23 @@ struct RouterLogitsStream {
                 connection.send_current_slot_non_blocking(
                     source_address + offset, bytes, reinterpret_cast<uint32_t>(header));
             }
-            if (core + args.sub_block_slots < args.num_cores) {  // (the slot's next core may write it once it left)
-                noc_async_writes_flushed();
-                const uint32_t next_core_noc = args.cores[core + args.sub_block_slots];
-                noc_semaphore_inc(
-                    get_noc_addr(
-                        moe_head_port_words::kNocX.get(next_core_noc),
-                        moe_head_port_words::kNocY.get(next_core_noc),
-                        args.slot_free_address + 16 * unit),
-                    1);
-            }
             ++core;
         }
     }
     void rearm() {
-        for (uint32_t word = 0; word < args.num_units * args.num_cores; ++word) {
-            *reinterpret_cast<volatile tt_l1_ptr uint32_t*>(args.handoff_words_address + 16 * word) = 0;
+        for (uint32_t word = 0; word < args.num_units * bank_cores; ++word) {
+            *reinterpret_cast<volatile tt_l1_ptr uint32_t*>(args.handoff_words_address + 16 * (bank_offset + word)) = 0;
         }
     }
-    // the next router iteration's sub-blocks (its slots and words reused: the matmul cores write them only once router
-    // core 0 told them go, past this iteration's count of mine)
+    // Each bank is unit-major. With a single bank, wait for the engine
+    // credit protocol to refill the same slots on every iteration.
     void next_iteration() {
         rearm();
+        if (args.first_bank_cores < args.num_cores) {
+            bank_offset += args.num_units * bank_cores;
+            first_core += bank_cores;
+            bank_cores = args.num_cores - first_core;
+        }
         unit = 0;
         core = 0;
     }

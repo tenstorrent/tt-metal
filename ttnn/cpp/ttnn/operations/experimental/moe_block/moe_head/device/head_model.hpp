@@ -112,6 +112,7 @@ public:
     // router_row_tiles / router_iterations of my owned row tiles at a time, one router core each
     uint32_t router_iterations = 1, router_row_tiles_per_iteration = 0;
     Regions router_offsets;
+    bool buffered_logits = false;
     int64_t router_bytes = 0, logits_partials_bytes = 0;
     // the mailbox words
     uint32_t handoff_bytes = 16, logits_words_offset = 0, port_words = 1, zone_words_offset = 0, mailbox_words = 0;
@@ -155,7 +156,6 @@ public:
             "xg",
             "rt",
             "slot_words",
-            "sfree",
             "ra_c",
             "ra_p",
             "ra_s",
@@ -253,7 +253,7 @@ public:
     std::vector<uint32_t> ranks(const Coord& coord) const;
     std::vector<uint32_t> tables(const Coord& coord) const;
     // ---- the router cores ----
-    std::vector<uint32_t> port_layout(uint32_t link) const;
+    std::vector<uint32_t> port_layout(uint32_t link, uint32_t bank = 0) const;
     // logits_first: the ports send the logits ahead of the x gather (meshes of up to 8 chips: x first only
     // with one router iteration - with several, every iteration's logits wait behind the whole gather's sends and the
     // matmul cores' router phase stalls; traced head, x first vs logits first: M3 2x4 5120 (4 iterations) 1179 vs

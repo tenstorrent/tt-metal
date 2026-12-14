@@ -44,8 +44,7 @@ public:
         }
         x_loaded = x_gather_word + kFlagBytes * (2 + 2 * model.gather_links);
         router_arrival0 = word("slot_words");
-        router_arrival1 = word("rt") + kFlagBytes;
-        slots_free = word("sfree");
+        local_logit_counters = word("rt");
         const std::vector<std::string> planner_word_keys = {
             "calls_p", "calls_p2", "go", "go2", "parts", "ex", "ex2", "rows", "rows2"};
         for (uint32_t i = 0; i < planner_word_keys.size(); ++i) {
@@ -84,7 +83,7 @@ private:
     const HeadBuffers& buffers;
     Coord coord;
     uint32_t position = 0, my_chip = 0;
-    Arg arena_base, mailbox, zone_free, arrival, ready, x_loaded, router_arrival0, router_arrival1, slots_free;
+    Arg arena_base, mailbox, zone_free, arrival, ready, x_loaded, router_arrival0, local_logit_counters;
     std::vector<Arg> engine_arrival_words;
     std::map<std::pair<XDirection, uint32_t>, Arg> watch;
     std::map<std::string, Arg> routing_words;

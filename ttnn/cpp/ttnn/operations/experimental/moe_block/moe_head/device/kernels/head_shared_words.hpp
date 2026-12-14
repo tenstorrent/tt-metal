@@ -225,9 +225,13 @@ constexpr uint32_t first_column(uint32_t share) { return share * kColumns; }
 constexpr uint32_t end_column(uint32_t share) { return (share + 1) * kColumns; }
 }  // namespace router_shares
 
-// Only the local TP block receives logits in HOLD. Peer partials use the arrival
-// zone. With multiple iterations, store the exact scores in the next HOLD block
-// so new logits can land during top-K. Head planning requires at least two ranks.
+// Peer partials land in a separate arrival zone. In HOLD the local logits occupy
+// the rank's slot and the exact scores use its successor while top-K runs.
+// With three or more ranks the next slot can hold a second set of local logits.
+constexpr uint32_t router_partial_block(uint32_t position, uint32_t tp_size, uint32_t bank) {
+    return bank == 0 ? position : (position + 2) % tp_size;
+}
+
 constexpr uint32_t router_score_block(uint32_t position, uint32_t tp_size, uint32_t iterations) {
     return iterations > 1 ? (position + 1) % tp_size : position;
 }

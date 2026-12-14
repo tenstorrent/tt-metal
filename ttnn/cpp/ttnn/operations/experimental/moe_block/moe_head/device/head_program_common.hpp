@@ -94,9 +94,6 @@ constexpr uint32_t kLatentHandoffsGap = 128;
 constexpr uint32_t kZoneFreeWord = 0, kZoneCreditWord = 16, kRouterDoneWord = 32, kLogitsFenceWord = 48;
 constexpr uint32_t kZoneWordsBytes = kLogitsFenceWord + kFlagBytes;  // 64
 static_assert(kZoneWordsBytes == 64, "the zone words: 4 flags");
-// (a router core's slot-free words, the "sfree" persistent words: a direction's kSlotFreeUnits flags - a unit's each,
-// router_fabric_sends.hpp - X forward's, then X backward's)
-constexpr uint32_t kSlotFreeUnits = 4;
 enum SharedExpertCb : uint8_t {
     SHARED_EXPERT_CB_X = 0,
     SHARED_EXPERT_CB_W = 1,

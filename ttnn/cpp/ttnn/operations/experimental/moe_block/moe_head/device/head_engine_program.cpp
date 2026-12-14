@@ -264,18 +264,23 @@ std::vector<Args> ChipProgram::engine_destinations() const {
         // router_row_tiles_per_iteration, its router core that % router_row_tiles_per_iteration)
         const uint32_t owner = row_tile / model.router_row_tiles,
                        router_core = (row_tile % model.router_row_tiles) % model.router_row_tiles_per_iteration;
+        const uint32_t bank =
+            model.buffered_logits ? (row_tile % model.router_row_tiles) / model.router_row_tiles_per_iteration : 0;
         Args row_destinations;
         if (owner == position) {
             const auto target_core = model.virtual_core(model.router_cores[router_core]);
             row_destinations.push_back(noc_xy_word(target_core));
-            row_destinations.push_back(router_arena_arg("hold") + owner * model.expert_tiles * kFp32TileBytes);
-            row_destinations.push_back(router_arrival1);
+            row_destinations.push_back(
+                router_arena_arg("hold") +
+                router_partial_block(owner, model.tp_size, bank) * model.expert_tiles * kFp32TileBytes);
+            row_destinations.push_back(local_logit_counters + bank * kFlagBytes);
         } else {
-            const uint32_t link = router_core % model.gather_links;
-            const auto router_core_indices = model.port_layout(link);
+            const uint32_t link = (bank * model.router_row_tiles_per_iteration + router_core) % model.gather_links;
+            const auto router_core_indices = model.port_layout(link, bank);
             const XDirection direction = model.direction_toward(position, owner);
             const auto direction_destinations = model.destinations(position, direction);
             const uint32_t sub_block =
+                bank * u32(direction_destinations.size() * model.port_layout(link).size()) +
                 u32(std::find(direction_destinations.begin(), direction_destinations.end(), owner) -
                     direction_destinations.begin()) *
                     u32(router_core_indices.size()) +
@@ -567,6 +572,7 @@ std::vector<KernelDescriptor> ChipProgram::engine(std::vector<CBDescriptor>& cbs
         {names::kRouterCoreRowTiles,
          row_tiles_per_core * sizing.row_chunks / model.router_iterations},  // (a core's rows of one iteration)
         {names::kRouterIterations, model.router_iterations},
+        {names::kBufferedLogits, model.buffered_logits},
         {names::kRouterGoFlagId, model.router_iterations > 1 ? kRouterGoFlag : 0},
         {names::kRouterRowTilesPerGroup, sizing.router_row_tiles_per_group},
         {names::kRouterDepth, 3},

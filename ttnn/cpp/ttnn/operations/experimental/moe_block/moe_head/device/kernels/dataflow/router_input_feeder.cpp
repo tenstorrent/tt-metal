@@ -137,10 +137,11 @@ void process_row_block(const InputFeederArgs& args, uint32_t block) {
            // cb_logits with an increment of this counter a tile): all tp_size x expert_tiles in -> the compute
            // (cb_ready)
             DeviceZoneScopedN("SE-RENGWAIT");
-            volatile tt_l1_ptr uint32_t* engine_done =
-                reinterpret_cast<volatile tt_l1_ptr uint32_t*>(args.engine_done_semaphore_address);
+            const uint32_t bank = get_named_compile_time_arg_val(names::kBufferedLogits) ? iteration : 0;
+            const uint32_t address = args.engine_done_semaphore_address + bank * router_done_words::kStride;
+            volatile tt_l1_ptr uint32_t* engine_done = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(address);
             noc_semaphore_wait_min(engine_done, expert_tiles);  // (my own block's tiles: the others' go to the ports)
-            noc_semaphore_inc(get_noc_addr(args.engine_done_semaphore_address), 0u - expert_tiles);  // (re-arm)
+            noc_semaphore_inc(get_noc_addr(address), 0u - expert_tiles);  // (re-arm)
             noc_async_atomic_barrier();
             cb_reserve_back(cb_ready, 1);
             if constexpr (padded_chunk) {

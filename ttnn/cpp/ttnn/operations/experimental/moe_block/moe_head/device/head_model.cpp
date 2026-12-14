@@ -178,10 +178,10 @@ std::vector<uint32_t> HeadModel::tables(const Coord& coord) const {
     return out;
 }
 
-std::vector<uint32_t> HeadModel::port_layout(uint32_t link) const {
+std::vector<uint32_t> HeadModel::port_layout(uint32_t link, uint32_t bank) const {
     std::vector<uint32_t> out;
     for (uint32_t j = 0; j < router_cores.size(); ++j) {
-        if (j % gather_links == link) {
+        if ((bank * router_cores.size() + j) % gather_links == link) {
             out.push_back(j);
         }
     }
@@ -568,8 +568,6 @@ std::shared_ptr<const HeadModel> make_head_model(
     // (a port's logits sub-block words: a destination a direction x the link's router cores - head_gather_program.cpp
     // checks the bound; every flag is a persistent word on the port cores, so no more than that)
     model.port_words = std::max<uint32_t>(1, (tp_size - 1) * u32(ceil_div(router_cores_needed, model.gather_links)));
-    model.zone_words_offset = model.logits_words_offset + kFlagWords * model.port_words;
-    model.mailbox_words = model.zone_words_offset + kZoneWordsBytes / 4;
 
     // the router cores
     model.router_row_tiles = shape.rows / 32 / tp_size;
@@ -695,26 +693,48 @@ std::shared_ptr<const HeadModel> make_head_model(
                 std::max<uint32_t>(key.y ? model.max_y_packets : model.max_x_packets, u32(targets.size()));
         }
     }
+    // A second set of slots lets each engine publish both iterations before starting gate/up.
+    // Count destinations per direction, then stripe the two iterations as one sequence of rows.
+    // Each link must stay active in both iterations for the existing peer credits to apply.
+    model.x_gather_cb_bytes = 2 * int64_t(model.group) * model.tiles_per_packet * kBf16TileBytes;
+    const int64_t routing_bytes = int64_t(model.max_x_packets) * model.routing_slot_capacity_bytes;
+    // A single gate/up pass has little weight traffic left to overlap with the second send.
+    if (sizing.gate_up_passes > 1 && model.router_iterations == 2 && sizing.row_chunks == model.router_iterations &&
+        tp_size >= 3 && model.router_cores.size() >= model.gather_links && sizing.router_out_deferred) {
+        uint32_t max_targets = 0;
+        for (uint32_t source = 0; source < tp_size; ++source) {
+            for (auto direction : {XDirection::Forward, XDirection::Backward}) {
+                max_targets = std::max(max_targets, u32(model.destinations(source, direction).size()));
+            }
+        }
+        const uint32_t slots =
+            max_targets * u32(ceil_div(model.router_cores.size() * model.router_iterations, model.gather_links));
+        const int64_t bytes = int64_t(slots) * model.expert_tiles * kFp32TileBytes;
+        if (align_to_64(bytes + routing_bytes) + model.x_gather_cb_bytes <= model.arena_bytes) {
+            model.buffered_logits = true;
+            model.logits_partials_bytes = bytes;
+            model.port_words = slots;
+        }
+    }
+    model.zone_words_offset = model.logits_words_offset + kFlagWords * model.port_words;
+    model.mailbox_words = model.zone_words_offset + kZoneWordsBytes / 4;
     model.port_routing_offset = align_to_64(model.logits_partials_bytes);
     // (the arena grows to the ports' logits partials + routing buffers, and to the watcher's Y buffers, up to its cap -
     // head_plan's cores_check)
     for (const int64_t grown :
-         {model.port_routing_offset + int64_t(model.max_x_packets) * model.routing_slot_capacity_bytes,
+         {model.port_routing_offset + routing_bytes,
           2 * int64_t(model.max_y_packets) * model.routing_slot_capacity_bytes}) {
         if (model.arena_bytes < grown && grown <= sizing.args.arena_max) {
             model.arena_bytes = align_to_64(grown);
         }
     }
     TT_FATAL(
-        model.port_routing_offset + int64_t(model.max_x_packets) * model.routing_slot_capacity_bytes <=
-            model.arena_bytes,
+        model.port_routing_offset + routing_bytes <= model.arena_bytes,
         "moe_head: ports: no L1 for the routing buffers");
     // the x-gather's packet staging (kXGatherCb): an arena region on the port cores, after their routing buffers (the
     // ports hold nothing else in the arena: logits partials [0, logits_partials_bytes), routing [port_routing_offset, +
     // max_x_packets routing_slot_capacity_bytes))
-    model.x_gather_cb_bytes = 2 * int64_t(model.group) * model.tiles_per_packet * kBf16TileBytes;
-    model.x_gather_cb_offset =
-        align_to_64(model.port_routing_offset + int64_t(model.max_x_packets) * model.routing_slot_capacity_bytes);
+    model.x_gather_cb_offset = align_to_64(model.port_routing_offset + routing_bytes);
     if (model.arena_bytes < model.x_gather_cb_offset + model.x_gather_cb_bytes &&
         model.x_gather_cb_offset + model.x_gather_cb_bytes <= sizing.args.arena_max) {
         model.arena_bytes = align_to_64(model.x_gather_cb_offset + model.x_gather_cb_bytes);
@@ -753,13 +773,10 @@ std::vector<HeadWordsSpec> head_words(const HeadModel& model) {
         {"arr", model.engine_cores(), kFlagWords * 4},
         // (the x gather's: arrival, ready, a watch word a direction and link, X loaded)
         {"xg", cells(ports_and_watcher), kFlagWords * (3 + 2 * model.gather_links)},
-        // (the router arrival words: router_arrival1 the second; no host arg addresses the first)
+        // A separate local completion counter for each live logits buffer.
         {"rt", cells(model.router_cores), kFlagWords * 2},
         // (the logits arrivals: a word a peer slot, TP - 1)
         {"slot_words", cells(model.router_cores), kFlagWords * std::max<uint32_t>(1, model.tp_size - 1)},
-        // (the slot-free words: a direction's kSlotFreeUnits flags, a unit's each; two X directions)
-        {"sfree", cells(model.router_cores), kFlagWords * kSlotFreeUnits * 2},
-        // (the routing exchange's: c0, c1 / the planner's 9 - calls_p .. rows2 / the senders' 4 - calls_s .. ready2)
         {"ra_c", cells({model.first_planner_core()}), kFlagWords * 2},
         {"ra_p", cells(model.planner_cores), kFlagWords * 9},
         {"ra_s", cells(ports_and_watcher), kFlagWords * 4},

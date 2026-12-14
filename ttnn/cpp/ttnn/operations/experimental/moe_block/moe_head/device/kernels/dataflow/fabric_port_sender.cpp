@@ -306,7 +306,7 @@ void process_row_block(uint32_t block, const FabricPortSenderArgs& args) {
                     // (iteration logits_iteration's sub-blocks all left: its slots are free)
                     if (logits_stream.done() && logits_iteration + 1 < router_logits_iterations) {
                         noc_async_writes_flushed();
-                        if (args.logits.active()) {
+                        if (!get_named_compile_time_arg_val(names::kBufferedLogits) && args.logits.active()) {
                             noc_semaphore_inc(
                                 get_noc_addr(
                                     moe_head_port_words::kNocXyX.get(args.logits.router_core_0_noc),

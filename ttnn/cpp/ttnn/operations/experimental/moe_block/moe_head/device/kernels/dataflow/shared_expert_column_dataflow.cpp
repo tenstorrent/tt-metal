@@ -58,8 +58,11 @@ constexpr uint32_t w_acknowledge_flag_id = get_named_compile_time_arg_val(names:
 constexpr uint32_t router_w_ready_flag_id = get_named_compile_time_arg_val(names::kRouterWReadyFlagId);
 // 1: the router's buffers overlay the arrival zones: this core's "router done" count goes to the ports
 constexpr bool router_done_credit = get_named_compile_time_arg_val(names::kRouterDoneCredit) != 0;
-// (iterating, HeadSizing::router_out_deferred: the last iteration's partials from the W stream's loop)
-constexpr bool router_out_deferred = iterating && get_named_compile_time_arg_val(names::kRouterOutDeferred) != 0;
+// Separate local and port slots let both iterations publish immediately.
+// With shared slots the last send can wait for the credit in the W stream.
+constexpr bool buffered_logits = get_named_compile_time_arg_val(names::kBufferedLogits);
+constexpr bool router_out_deferred =
+    iterating && !buffered_logits && get_named_compile_time_arg_val(names::kRouterOutDeferred) != 0;
 // the W ring (one chunk: my W-own a ring of W block slots; 0: no ring)
 constexpr uint32_t shared_expert_w_ring_slots = get_named_compile_time_arg_val(names::kSharedExpertWRingSlots);
 constexpr bool w_ring = shared_expert_w_ring_slots > 0;
@@ -506,8 +509,7 @@ void process_row_block(const ColumnDataflowArgs& args, uint32_t block, uint32_t&
         // go came - the W stream starts meanwhile; the go waits on every router core and logits port, ~45 us at 5k)
         if (!(router_out_deferred && iteration + 1 == router_iterations)) {
             DeviceZoneScopedN("SE-RTROUT");
-            if (iterating && iteration > 0) {  // (router core 0's go: every router core and logits port of the chip is
-                                               // done with iteration - 1)
+            if (iterating && !buffered_logits && iteration > 0) {
                 while (*args.phase_word(router_go_flag_id) < iteration) {
                     invalidate_l1_cache();
                 }
@@ -517,7 +519,7 @@ void process_row_block(const ColumnDataflowArgs& args, uint32_t block, uint32_t&
     }  // (router iterations)
     bool router_out_pending = router_out_deferred;  // (the last iteration's partials: from the loop below)
     auto finish_router_phase = [&]() {
-        if constexpr (iterating) {
+        if constexpr (iterating && !buffered_logits) {
             *args.phase_word(router_go_flag_id) =
                 0;  // (re-armed: router core 0's last go came before my last iteration's sends)
         }

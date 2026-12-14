@@ -233,34 +233,38 @@ void process_row_block(const OutputWriterArgs& args, uint32_t block) {
                         args.iteration_word + 16),
                     1);
             }
-            noc_semaphore_inc(
-                get_noc_addr(
-                    moe_head_port_words::kNocXyX.get(args.router_core_zero_noc_xy),
-                    moe_head_port_words::kNocXyY.get(args.router_core_zero_noc_xy),
-                    args.iteration_word),
-                1);
-            if (args.router_core_zero) {  // (router core 0: every router core and logits port done with it -> every
-                                          // matmul core's go)
-                volatile tt_l1_ptr uint32_t* iteration_count =
-                    reinterpret_cast<volatile tt_l1_ptr uint32_t*>(args.iteration_word);
-                while (*iteration_count <
-                       (router_row_tiles_per_iteration + args.active_logits_ports) * (iteration + 1)) {
-                    invalidate_l1_cache();
-                }
-                for (uint32_t column = 0; column < args.engine_columns; ++column) {
-                    for (uint32_t row = 0; row < args.engine_rows; ++row) {
-                        noc_semaphore_inc(
-                            get_noc_addr(
-                                args.engine_column_noc_x[column],
-                                args.engine_row_noc_y[row],
-                                args.engine_phase_words + router_go_flag_id),
-                            1);
+            // Peer credits above still guard the remote arrival zones. Only shared
+            // local slots need the chip-wide barrier and the engine broadcast.
+            if constexpr (!get_named_compile_time_arg_val(names::kBufferedLogits)) {
+                noc_semaphore_inc(
+                    get_noc_addr(
+                        moe_head_port_words::kNocXyX.get(args.router_core_zero_noc_xy),
+                        moe_head_port_words::kNocXyY.get(args.router_core_zero_noc_xy),
+                        args.iteration_word),
+                    1);
+                if (args.router_core_zero) {  // (router core 0: every router core and logits port done with it -> every
+                                              // matmul core's go)
+                    volatile tt_l1_ptr uint32_t* iteration_count =
+                        reinterpret_cast<volatile tt_l1_ptr uint32_t*>(args.iteration_word);
+                    while (*iteration_count <
+                           (router_row_tiles_per_iteration + args.active_logits_ports) * (iteration + 1)) {
+                        invalidate_l1_cache();
                     }
-                }
-                if (iteration + 2 == router_iterations) {  // (re-arm: the last count came)
-                    noc_semaphore_inc(
-                        get_noc_addr(args.iteration_word),
-                        0u - (router_row_tiles_per_iteration + args.active_logits_ports) * (router_iterations - 1));
+                    for (uint32_t column = 0; column < args.engine_columns; ++column) {
+                        for (uint32_t row = 0; row < args.engine_rows; ++row) {
+                            noc_semaphore_inc(
+                                get_noc_addr(
+                                    args.engine_column_noc_x[column],
+                                    args.engine_row_noc_y[row],
+                                    args.engine_phase_words + router_go_flag_id),
+                                1);
+                        }
+                    }
+                    if (iteration + 2 == router_iterations) {  // (re-arm: the last count came)
+                        noc_semaphore_inc(
+                            get_noc_addr(args.iteration_word),
+                            0u - (router_row_tiles_per_iteration + args.active_logits_ports) * (router_iterations - 1));
+                    }
                 }
             }
             noc_async_atomic_barrier();

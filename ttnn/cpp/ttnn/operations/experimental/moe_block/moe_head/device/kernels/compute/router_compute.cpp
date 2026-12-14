@@ -190,10 +190,11 @@ void process_row_block(const RouterComputeArgs& args) {
         cb_pop_front(cb_pack_to_unpack, 1);
         cb_wait_front(cb_bias, expert_tiles);
         for (uint32_t op = 0; op < args.num_ops; ++op) {
-            const uint32_t owner_block = router_tp_position;
-            const uint32_t score_block = router_score_block(owner_block, tp_size, router_iterations);
+            const uint32_t bank = get_named_compile_time_arg_val(names::kBufferedLogits) ? iteration : 0;
+            const uint32_t owner_block = router_partial_block(router_tp_position, tp_size, bank);
+            const uint32_t score_block = router_score_block(router_tp_position, tp_size, router_iterations);
             // (the one fin: the owner's - tp_size - 1 sources)
-            const uint32_t arrivals = args.arrivals(owner_block);
+            const uint32_t arrivals = args.arrivals(router_tp_position);
             cb_reserve_back(cb_scores, expert_tiles);
             cb_wait_front(cb_expert_index, expert_tiles);
             pack_reconfig_data_format(cb_logits);
