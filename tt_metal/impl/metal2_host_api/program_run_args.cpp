@@ -468,14 +468,57 @@ void ValidateGlobalSemaphoreArgs(
     }
 }
 
-uint32_t GlobalSemaphoreAddressWord(const GlobalSemaphoreParamName& param_name, const GlobalSemaphore& semaphore) {
-    const DeviceAddr address = semaphore.address();
+// The CRTA word that holds `address`, the address of the `kind` argument for parameter `param_name`.
+// Fails when the address does not fit in 32 bits.
+uint32_t CrtaAddressWord(std::string_view kind, std::string_view param_name, DeviceAddr address) {
     TT_FATAL(
         address <= std::numeric_limits<uint32_t>::max(),
-        "GlobalSemaphore argument for '{}' has address {}, which exceeds uint32_t max",
+        "{} argument for '{}' has address {}, which exceeds uint32_t max",
+        kind,
         param_name,
         address);
     return static_cast<uint32_t>(address);
+}
+
+uint32_t GlobalSemaphoreAddressWord(const GlobalSemaphoreParamName& param_name, const GlobalSemaphore& semaphore) {
+    return CrtaAddressWord("GlobalSemaphore", param_name.get(), semaphore.address());
+}
+
+// Whether `kernel` has dispatch-buffer sections that the framework fills from bindings (tensor addresses,
+// scratchpad addresses, GlobalSemaphore addresses, fabric connection words).
+bool HasFrameworkSuppliedArgs(const Kernel& kernel) {
+    return !kernel.tensor_binding_handles().empty() || !kernel.scratchpad_binding_handles().empty() ||
+           !kernel.global_semaphore_binding_handles().empty() || !kernel.fabric_connection_binding_handles().empty();
+}
+
+// Writes the address of each SUPPLIED GlobalSemaphore into the CRTA word of every binding of its parameter.
+// Bindings of omitted parameters keep their address.
+// Fails when a kernel that binds a supplied GlobalSemaphore has no CRTA buffer yet (no Program::set_program_run_args
+// call so far).
+void PatchGlobalSemaphoreCrtas(
+    const detail::ProgramImpl& program_impl,
+    const Table<GlobalSemaphoreParamName, ProgramRunArgs::GlobalSemaphoreArgument>& global_semaphore_args) {
+    if (global_semaphore_args.empty()) {
+        return;
+    }
+    for (const auto& kernel_name : program_impl.get_registered_kernel_names()) {
+        std::shared_ptr<Kernel> kernel = program_impl.get_kernel_by_spec_name(kernel_name);
+        for (const auto& handle : kernel->global_semaphore_binding_handles()) {
+            const GlobalSemaphoreParamName param_name{handle.global_semaphore_parameter_name};
+            const auto arg = global_semaphore_args.get(param_name);
+            if (!arg.has_value()) {
+                continue;
+            }
+            TT_FATAL(
+                !kernel->common_runtime_args().empty(),
+                "Program::update_program_run_args: kernel '{}' CRTA buffer not allocated; cannot patch "
+                "GlobalSemaphore bindings. Call Program::set_program_run_args at least once before a partial "
+                "update.",
+                kernel_name);
+            kernel->common_runtime_args_data()[handle.addr_crta_word] =
+                GlobalSemaphoreAddressWord(param_name, arg->get());
+        }
+    }
 }
 
 // A PrefetcherPipe relay DFB is exactly the pipe ring (entry_size * num_entries == ring_size, entry
@@ -1358,13 +1401,12 @@ void Program::set_program_run_args(const ProgramRunArgs& params, ValidationMode 
             continue;  // Already filled (and its CRTA buffer allocated) by the loop above.
         }
         std::shared_ptr<Kernel> kernel = program_impl.get_kernel_by_spec_name(kernel_name);
+        if (!HasFrameworkSuppliedArgs(*kernel)) {
+            continue;  // No bindings => nothing to supply; no CRTA dispatch buffer needed.
+        }
         const auto& binding_handles = kernel->tensor_binding_handles();
         const auto& scratchpad_handles = kernel->scratchpad_binding_handles();
         const auto& global_semaphore_handles = kernel->global_semaphore_binding_handles();
-        if (binding_handles.empty() && scratchpad_handles.empty() && global_semaphore_handles.empty() &&
-            kernel->fabric_connection_binding_handles().empty()) {
-            continue;  // No bindings => nothing to supply; no CRTA dispatch buffer needed.
-        }
         // Binding-only kernel: its CRTA buffer is exactly the binding sections (it has
         // no named CRTAs or varargs, else validation would have required a kernel_run_args entry).
         // install_crtas allocates the buffer on the first Program::set_program_run_args call and patches it in place
@@ -1919,26 +1961,7 @@ void Program::update_program_run_args(const ProgramRunArgs& params, ValidationMo
     }
 
     // ---- GlobalSemaphore bindings: patch CRTA address slots for SUPPLIED GlobalSemaphores only ----
-    if (!params.global_semaphore_args.empty()) {
-        for (const auto& kernel_name : program_impl.get_registered_kernel_names()) {
-            std::shared_ptr<Kernel> kernel = program_impl.get_kernel_by_spec_name(kernel_name);
-            for (const auto& handle : kernel->global_semaphore_binding_handles()) {
-                const GlobalSemaphoreParamName param_name{handle.global_semaphore_parameter_name};
-                const auto arg = params.global_semaphore_args.get(param_name);
-                if (!arg.has_value()) {
-                    continue;
-                }
-                TT_FATAL(
-                    !kernel->common_runtime_args().empty(),
-                    "Program::update_program_run_args: kernel '{}' CRTA buffer not allocated; cannot patch "
-                    "GlobalSemaphore bindings. Call Program::set_program_run_args at least once before a partial "
-                    "update.",
-                    kernel_name);
-                kernel->common_runtime_args_data()[handle.addr_crta_word] =
-                    GlobalSemaphoreAddressWord(param_name, arg->get());
-            }
-        }
-    }
+    PatchGlobalSemaphoreCrtas(program_impl, params.global_semaphore_args);
 
     // ---- PrefetcherPipe args: omitted parameters keep their bound pipe; a supplied one is bound
     //      (no-op when it is the already-bound object) ----
