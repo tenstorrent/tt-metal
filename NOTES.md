@@ -59,3 +59,18 @@ Next steps, in order:
   38482fb60f57, the +31.6 s upper bound and the ask for its own seconds); `ttp note 'SENT ...'`; serve line 1 of
   /home/smarton/fasth3/private/serve/LTX-RT-SERVE.txt (only if my commit is the tip); `ttp note 'SERVE line: ...'`;
   `tp-commit --check`; result.json.
+
+## State at 19:56 PST 12-13 (the push is refused by the landing guard)
+
+- Land branch `ttp/t1823-flash-a-4-step-job-runs-every-forward-de-land` at ec4e4c36866e (local, code commit only, on
+  origin/ltx-rt 29a2f8f5d5cc). `$TTP_RUN_DIR/ponytail.json` names it with verdict pass; `ttp checks` passed on it.
+- `ttp push --detach` from it: refused, "task #1823's spec does not ask it to land on origin/ltx-rt ...".
+  `ttp push --land --detach`: refused, "`--land` needs a passed review of this exact commit (ec4e4c3686) ... Commit, run
+  `ttp checks` and hand off; the review lands the change".
+- Cause (harness `runtime/ttp/settinghold.py`, `lands`): the spec's step 5 wording ("If the hashes are equal: `ttp push`
+  to ltx-rt ...") is not one of the patterns the guard reads as a landing step. Not worked around.
+- 19:53 PST: `ttp note "missing-entry: task 1823's spec ... | ... | order #5585"` sent. No update had come by 19:56.
+- Next: one more `ttp push --detach` from the land branch (after `git fetch origin ltx-rt`). If it goes through: wait for
+  its result, then `tt-project/t1823/post-land.sh` (landed note, serve line if my commit is the tip, note to sulphur,
+  SENT note; markers in `/home/smarton/fasth3/data/flash-4dense-guard/post/`). If it is still refused: hand off so the
+  review lands the code commit, with `post-land.sh` as the step after the landing.
