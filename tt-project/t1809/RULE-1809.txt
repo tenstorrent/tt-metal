@@ -1,0 +1,34 @@
+RULE-1809 (2026-12-13 19:25 PST, task 1809; written before any clip of this task is opened; not rewritten once one is)
+
+The case: HyperFlow H3 Flash, 10 s 1344x768 (243 frames), 6 forwards, start + last pictures, seeds 42, 43, 44, on
+yyz2-d30u08, tree 13e7d49f9579. Two cells, each as served against the arm, from the same video and audio noise:
+  voice: c  (voice reference, as served)        against d  (the same job with the block table's floor at 79872)
+  sheet: cs (picture sheet reference, as served) against ds (the same job with the block table's floor at 79872)
+The head 01eb7c1234e5 gives d's and ds's clips bit for bit from the as-served call (job 4, by hash), so the rows of d
+and ds are the rows of the head. The floor line re-rolls the clip (pair PSNR 26-29 dB in jobs 1 and 2): the pair PSNR
+and the sound's cosine are a first pass, reported and never a line of this rule.
+
+Lines, arm against as served. A line is read on each seed; missed on 2 or 3 seeds it is a miss (line 3: on any seed).
+ 1. seconds: the arm's three-seed mean clip time is at least 0.3 s under as served.
+ 2. still-pixel flicker (h3_clip_measures.still_flicker): arm at most 1.10 x as served.
+ 3. background stability (h3_bg_stability, pair as served / arm, ratio_mean): at most 1.10 on EACH seed. A cell that
+    swims does not land.
+ 4. start picture at frames 0 / 8 / 24 / 120 (h3_clip_measures.picture_offsets): luma within 2.0 grey levels of as
+    served, detail at least 90% of as served.
+ 5. last frame: PSNR against the last picture not more than 1.0 dB under as served.
+ 6. VBench (fasth3-score): three-seed mean imaging_quality not more than 0.004 under as served, motion_smoothness not
+    more than 0.001 under.
+ 7. the sound's own quality: full length, speech or sound present (not silent, not noise only), level (rms, dB) within
+    1.0 dB of as served, share of clipped samples not more than 0.05 percentage points over as served.
+ 8. voice cell: the voice is held as task 1793's line V reads it (ECAPA cosine against the reference voice at least
+    0.68, tt-project/t1735/measure1735.py) on as many seeds as as served, and the three-seed mean cosine is not lower
+    than as served's by more than as served's own seed spread (max - min).
+ 9. sheet cell: the sheet is held as task 1793's line P reads it (the look of tt-project/t1789/RULE-sheet-novel.txt:
+    the sheet's character with its coat in the clip, frames 8 / 24 / 60 / 120 / 180 / 235) on as many seeds as as served.
+10. the look, side by side (as served | arm) at frames 8 / 60 / 120 / 180 / 240: a miss when the arm shows a defect as
+    served does not: a smeared or blurred subject, a broken or doubled shape, bands or blocks, a colour cast, a
+    background that slides or is repainted.
+
+Verdict: a cell passes with no line missed. The table line lands only if BOTH cells pass (one line serves both: voice
+78025 and sheet 79700 tokens pad to the same rung 79872). A first-pass miss is reported, never a drop.
+luma lines are read on raw clips; the serving host corrects them for users.
