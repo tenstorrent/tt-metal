@@ -179,3 +179,20 @@ Exact next step (light wake, once `ttp detach --check .../runs/7342/fin.rc` pass
 If fin.log says "no tables/T-blocks-all.rule.json yet": look at final50.log's last lines; rerun
 `bash final1876.sh T-blocks-all detach/blk-fp32.rc` detached, then `bash finish1876.sh`.
 No further device job: jobs 147, 152 and 161 are the whole read. No fix is proposed (ltx-rt-mac owns it).
+
+## Final state at 05:58 PST 12-14 (run 7382): done
+
+- `fin` ended rc 0 at 05:50 PST. `tables/T-blocks-all.*` on blx04 has all 50 blocks with the three arms; `RESULT.md` was
+  written again from it (rule applied 05:50 PST): **same as Flash, final**. 30 of 30 blocks 0-29 at ratio 2.0 or more on
+  video rows; ratio over the 50 blocks 2.99 (block 49) to 10.0 (block 0); block 0 fed arm 5.90 % / 0.58 % / 10.2.
+- Later blocks, video rows, ours % / the authors' bf16 % / ratio: block 22 4.81/1.10/4.4; 27 8.25/1.43/5.8;
+  31 18.98/3.33/5.7; 35 34.60/8.75/4.0; 36 18.29/4.67/3.9; 42 35.01/11.34/3.1; 43 61.63/18.92/3.3; 49 53.96/18.02/3.0;
+  last norm 67.81/27.38/2.5; velocity 40.16/13.92/2.9.
+- Audio rows: ratio 2.78-8.95 over the 50 blocks. Text rows: 0.72-3.21; at the control in blocks 17-27 (1.05-1.28),
+  above 2 only in blocks 0-3 and 30-37. The rule reads video rows only.
+- Sent: `ROWS` note line (50 blocks); reply to ltx-rt-mac note id 95f276c3c84cbfe4 (text tmp/reply2.txt, output
+  tmp/reply2.out, exit 0); obligation o928 progress (receipt was recorded 04:40 PST).
+- Nothing of this task runs: detached jobs of run 7342 all rc 0; no process of ours on yyz2-d26u08.
+- Folders kept until their ledger end 2026-12-17 02:45 PST: yyz2-d26u08 `/home/smarton/fasth3-t1876` (131 GB, entry
+  10314; 370 GB free on the box), yyz2-d30u08 `/mnt/raid/smarton/fasth3-t1876` (entry 10315).
+- No device job beyond 147, 152 and 161; no code change; no fix proposed.
