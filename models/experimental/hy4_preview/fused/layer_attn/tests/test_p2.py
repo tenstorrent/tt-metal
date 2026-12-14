@@ -37,6 +37,7 @@ from models.experimental.hy4_preview.fused.common import tracing
 from models.experimental.hy4_preview.fused.layer_attn import program as A
 from models.experimental.hy4_preview.fused.layer_attn.tests.test_p1 import (
     ALL,
+    CYCLE_NS,
     cb_report,
     gain,
     galaxy,
@@ -62,6 +63,7 @@ RUNGS = {
     "col4": ([(r, 0) for r in range(4)], "all"),  # 3 column ops a chip: a staging slot is reused after its served bit
     "square": ([(0, 0), (0, 1), (1, 0), (1, 1)], "all"),  # column stage, then row stage of the column results
     "col8": ([(r, 0) for r in range(8)], "all"),  # the full column: 7 column ops a chip, no row stage
+    "row4": ([(0, k) for k in range(4)], "all"),  # the full row (x4="quad": both row neighbours and the opposite chip)
     "galaxy": (None, "all"),
 }
 COUNTS = [64, 37, 128, 1, 200, 64, 0, 90]  # selected rows per user on a chip: one, two and no chunk
@@ -239,7 +241,8 @@ def check_p2(case, stage, label):
         )  # per op: sub-passes with a live row
         want = {
             A.W_COLARR: hex(payloads * len(case.virtual[0])),
-            A.W_ROWARR: hex(payloads * int(bool(case.virtual[1]))),
+            # (the live form with link2 >= 2 on one chip: the row op is two ops, one a sender core)
+            A.W_ROWARR: hex(payloads * int(bool(case.virtual[1])) * (2 if a.p2_second(coord)[1] else 1)),
         }
         if status.pop((coord, A.VIRT, "attn"), None) != {k: v for k, v in want.items() if v != "0x0"}:
             failed.append(f"sends to the virtual partners: counts on {A.VIRT} are not {want}")
@@ -302,10 +305,7 @@ def check_p2(case, stage, label):
         v = got[coord]
         if any(v["status"][1:6]):
             failed.append(f"chip {coord} post group status {[hex(w) for w in v['status'][:6]]}")
-        srcs_r, srcs_c = ([], []) if case.virtual is not None else a.p2_sources(coord)
-        peers = [(r, c)] + [(g, c) for g in srcs_r]
-        for k in srcs_c:
-            peers += [(r, k)] + [(g, k) for g in a.p2_sources((r, k))[0]]
+        peers = [(r, c)] if case.virtual is not None else a.p2_peers(coord)
         heads = [8 * r + 2 * c, 8 * r + 2 * c + 1]
         for u in range(cfg.users):
             if not case.live(u):  # (its ctx rows are whatever the buffer held: nothing reads them)
@@ -341,7 +341,7 @@ def check_p2(case, stage, label):
         if p < 0.999:
             failed.append(f"chip {coord}: post partial pcc {p:.5f}")
         partials[coord] = v["out"]
-    if case.virtual is not None and case.virtual[0] and case.n_rows == L.ROWS:
+    if case.virtual is not None and case.virtual[0] and case.n_rows == L.ROWS and not getattr(a, "live", False):
         # the last column op's own copy on core VIRT: this chip's partials of that head group, as they were sent
         (coord,) = topo.chips
         g = case.virtual[0][-1]
@@ -401,6 +401,12 @@ def test_mock(mesh_device):
                 logger.info(
                     f"HY4_MK8A {program} mock chip {coord} NoC: {name} on RISC {proc}, NoC {noc}, {cores} cores"
                 )
+    for coord in ((0, 0), (1, 0), (2, 3), (7, 1)):
+        logger.info(
+            f"HY4_MK8A p2 mock chip {coord}: the merge cores' fixed order of the column partners (mesh rows) "
+            f"{a.col_landing(coord)} (by the sources' ops: {a.col_arrivals(coord[0])}), of the row partners (mesh columns) "
+            f"{a.row_landing(coord)[:3] if a.fixed_land else 'index order'}; placed reads {a.placed}, ctx on two processors {a.ctx2}"
+        )
     logger.info("HY4_MK8A p2 mock: P2 and its attention stage compiled")
 
 
@@ -462,6 +468,130 @@ def test_mock_shared(mesh_device):
     logger.info("HY4_MK8A shared mock: the 8-row P1 and P2 compiled on the 16-row layout beside the 16-row P2")
 
 
+READER_SLAB_WORDS = [
+    (1, "the counts read"),
+    (15, "K sender: the receivers' reservations seen (first chunk)"),
+    (2, "slab 1: its reads issued"),
+    (3, "slab 1: its rows landed"),
+    (4, "slab 1: its scales copied"),
+    (5, "slab 1: handed to the converter"),
+    (10, "slab 1: converted, at the K sender"),
+    (11, "slab 1: its multicast has left the core"),
+    (6, "slab 2: its reads issued"),
+    (7, "slab 2: its rows landed"),
+    (8, "slab 2: its scales copied"),
+    (9, "slab 2: handed to the converter"),
+    (12, "slab 2: converted, at the K sender"),
+    (13, "slab 2: its multicast has left the core"),
+    (14, "the core's last chunk landed on the attention cores"),
+]
+
+
+def reader_slab_times(a, label, log=True):
+    """The reader cores' per-slab stamps of the last run (sparse_mla HY4_SM_READER_STAMPS=1: sm_reader.cpp /
+    sm_mcast.cpp SM_RSTAMP), us after the core's reader started, over every reader core of every chip that has the
+    value: {name: [values]} (cores with two slabs only for the slab 2 rows)."""
+    out = {}
+    if getattr(a.sm, "reader_stamps", None) is None:
+        return out
+    for c in a.topo.chips:
+        for w in a.sm.read_reader_stamps(a.topo.chip(c)).tolist():
+            if w[0] == 0 or w[1] == 0:
+                continue
+            for i, name in READER_SLAB_WORDS:
+                if w[i] != 0:
+                    d = ((w[i] - w[0] + (1 << 31)) % (1 << 32) - (1 << 31)) * CYCLE_NS / 1e3
+                    out.setdefault(name, []).append(d)
+    if log:
+        for _, name in READER_SLAB_WORDS:
+            v = out.get(name)
+            if v:
+                logger.info(
+                    f"HY4_MK8A {label} reader core, us after its start: {name}: min {min(v):.1f} median "
+                    f"{statistics.median(v):.1f} max {max(v):.1f} ({len(v)} cores)"
+                )
+    return out
+
+
+def arrival_times(a, label, t_words):
+    """X4's arrivals by source (the relays' stamps of a timing build, attn_relay.cpp: a merge core's attention words
+    11 and 19), us after the receiving chip's merge kernels started: a column payload by the sender core that
+    served it, its place in that core's order of column ops and its hops; a row payload by its hops."""
+    if a.x4 != "col" or not a.col_groups:
+        return
+    aw = a.read_words()
+    n_rows, n_cols = a.topo.mesh_shape
+    col, row, ends = {}, {}, {0: [], 1: []}
+    for c in a.topo.chips:
+        r, k = c
+        t0 = int(a.t.core_words(t_words[c], A.MERGE[0])[8])
+        last = {0: None, 1: None}
+        for s in range(n_rows):
+            src = (s, k)
+            if s == r or src not in a.col_groups:
+                continue
+            stamp = int(aw[c][a._core_index(A.MERGE[s])][11])
+            if stamp == 0:
+                continue
+            plane = 1 if r in a.col_groups[src][1] else 0
+            if r not in a.col_groups[src][plane]:
+                continue
+            place = a.col_groups[src][plane].index(r)
+            down = (r - s) % n_rows
+            hops = min(down, n_rows - down)
+            way = "+" if down == hops and down != n_rows - down else ("-" if down != hops else "=")
+            t = us(stamp - t0)
+            col.setdefault((plane, place, f"{hops}{way}"), []).append(t)
+            last[plane] = t if last[plane] is None else max(last[plane], t)
+        for plane in (0, 1):
+            if last[plane] is not None:
+                ends[plane].append(last[plane])
+        for j in range(n_cols):
+            stamp = int(aw[c][a._core_index(A.MERGE[j])][19])
+            if j != k and (r, j) in a.topo.chips and stamp != 0:
+                right = (k - j) % n_cols
+                row.setdefault(min(right, n_cols - right), []).append(us(stamp - t0))
+    med = statistics.median
+    # the coordinators (attn_coord.cpp's stamps on the two sender cores): 0 start, 1 the first column op's counts seen,
+    # 2 that op handed over, 3 the last column op handed over, 4 the row op handed over
+    for plane, core in ((0, A.SENDER), (1, A.SENDER2)):
+        per = {
+            "first group's 8 partials packed": [],
+            "first column op handed over (pulled)": [],
+            "last column op handed over": [],
+            "row op handed over": [],
+        }
+        for c in a.topo.chips:
+            t0 = int(a.t.core_words(t_words[c], A.MERGE[0])[8])
+            w = [int(v) for v in a.t.core_words(t_words[c], core)[[8, 9, 10, 11, 15]]]
+            if w[1] == 0 or not a.col_groups.get(c, ([], []))[plane]:
+                continue
+            for name, i in zip(per, (1, 2, 3, 4)):
+                if w[i] != 0:
+                    per[name].append(us(w[i] - t0))
+        for name, v in per.items():
+            if v:
+                logger.info(
+                    f"HY4_MK8A {label} X4 coordinator of sender core {plane}: {name}: min {min(v):.1f} median {med(v):.1f} "
+                    f"max {max(v):.1f}"
+                )
+    for (plane, place, hops), v in sorted(col.items()):
+        logger.info(
+            f"HY4_MK8A {label} X4 column arrivals: sender core {plane} op {place} ({hops} hops; + towards higher mesh "
+            f"rows): landed min {min(v):.1f} median {med(v):.1f} max {max(v):.1f} ({len(v)} arrivals)"
+        )
+    for plane, v in ends.items():
+        if v:
+            logger.info(
+                f"HY4_MK8A {label} X4 column arrivals: the LAST payload a chip gets from the others' sender core {plane}: "
+                f"min {min(v):.1f} median {med(v):.1f} max {max(v):.1f}"
+            )
+    for hops, v in sorted(row.items()):
+        logger.info(
+            f"HY4_MK8A {label} X4 row arrivals ({hops} hops): landed min {min(v):.1f} median {med(v):.1f} max {max(v):.1f}"
+        )
+
+
 def stage_times(case, label):
     """Stamps of the last run (HY4L_TIMING builds), per chip on its own clock, us after its kernels started."""
     a = case.a
@@ -492,10 +622,105 @@ def stage_times(case, label):
             ("partial handed to the reduce", 4),
         ):
             rows[name].append(us(hub[i] - t0))
+    if a.x4 == "quad":
+        # X4's four-link form (program.py _p2_quad). Merge core g is the group core: stamp 1 = its group's four pieces
+        # are on it, 2 = its row merges are written (stage-2 slot or the final cores); no stamp 3. The opposite and
+        # the final chains' cores: 2 = their result written. The coordinator (sender core): start, first hand-over,
+        # last hand-over made, every hand-over served. An attention core's word 12: its four pair pieces written
+        rows["the groups' pieces on the group cores (attention + the pair pieces)"] = rows.pop(
+            "local partial on the merge cores (queries, rows, attention)"
+        )
+        rows["the groups' row merges written (stage 2 staged)"] = rows.pop("column partials merged in")
+        del rows["row partials merged in"]
+        rows["ctx written"] = rows.pop("ctx written")
+        more = {
+            "the opposite chains' pieces staged": [],
+            "the final chains' local partial in": [],
+            "the final chains' result on the user cores": [],
+            "coordinator: first hand-over": [],
+            "coordinator: last hand-over made": [],
+            "coordinator: every hand-over served": [],
+            "attention cores: pair pieces written after the final partial (slowest core)": [],
+        }
+        for c in a.topo.chips:
+            t0 = five(c, A.MERGE[0])[0]
+            opp = [five(c, k) for k in A.X4Q_OPP]
+            if a.x4q_partners(c)[2] is not None:
+                more["the opposite chains' pieces staged"].append(max(us(m[2] - t0) for m in opp))
+            fin = [five(c, k) for k in A.X4Q_FINAL]
+            more["the final chains' local partial in"].append(max(us(m[1] - t0) for m in fin))
+            more["the final chains' result on the user cores"].append(max(us(m[2] - t0) for m in fin))
+            co = five(c, A.SENDER)
+            if co[3] != 0:
+                for name, i in (("first hand-over", 1), ("last hand-over made", 2), ("every hand-over served", 3)):
+                    more[f"coordinator: {name}"].append(us(co[i] - t0))
+            w12 = [
+                (int(a.t.core_words(words[c], core)[12]), five(c, core)[3])
+                for blk in a.sm.blocks
+                for core in blk.attention
+            ]
+            more["attention cores: pair pieces written after the final partial (slowest core)"].append(
+                max(us(x - f) for x, f in w12 if f != 0)
+            )
+        rows.update({k: v for k, v in more.items() if v})
     for name, v in rows.items():
         logger.info(
             f"HY4_MK8A {label} stages, us after the chip's kernels started: {name}: min {min(v):.1f} median {statistics.median(v):.1f} max {max(v):.1f}"
         )
+    # the attention cores' io kernels (sparse_mla sm_attn_io.cpp SM_STAMP): 0 start, 1 go for the queries, 2 the
+    # query pages assembled, 3 the final partial counted; per chip the slowest attention core
+    # (word 15, the fifth: the K receiver's stamp of the S-block's last chunk published)
+    att_rows = {
+        "go for the queries": [],
+        "query pages assembled after the go": [],
+        "final partial after the pages": [],
+        "the latest core of the chip: its query pages assembled": [],
+        "the latest core of the chip: its rows (K) published": [],
+        "the latest core of the chip: its final partial": [],
+    }
+    for c in a.topo.chips:
+        per = [five(c, core) for blk in a.sm.blocks for core in blk.attention]
+        per = [s for s in per if s[3] != 0]
+        if per:
+            att_rows["go for the queries"].append(max(us(s[1] - s[0]) for s in per))
+            att_rows["query pages assembled after the go"].append(max(us(s[2] - s[1]) for s in per))
+            att_rows["final partial after the pages"].append(max(us(s[3] - s[2]) for s in per))
+            last = max(per, key=lambda s: us(s[3] - s[0]))
+            att_rows["the latest core of the chip: its query pages assembled"].append(us(last[2] - last[0]))
+            if last[4] != 0:
+                signed = ((last[4] - last[0] + (1 << 31)) % (1 << 32) - (1 << 31)) * CYCLE_NS / 1e3
+                att_rows["the latest core of the chip: its rows (K) published"].append(signed)
+            att_rows["the latest core of the chip: its final partial"].append(us(last[3] - last[0]))
+    for name, v in att_rows.items():
+        if v:
+            logger.info(
+                f"HY4_MK8A {label} stages, attention cores (us; per chip its slowest core): {name}: min {min(v):.1f} "
+                f"median {statistics.median(v):.1f} max {max(v):.1f}"
+            )
+    # the reader cores (sparse_mla sm_reader.cpp / sm_mcast.cpp SM_STAMP_R): 0 start, 1 the count row read, 2 the last
+    # row read landed, 3 the first converted slab there, word 15 the core's K landed on the attention cores; per chip
+    # its slowest reader core
+    rd_rows = {
+        "count row read": [],
+        "rows landed from DRAM": [],
+        "first slab converted": [],
+        "K landed on the attention cores": [],
+    }
+    signed_us = lambda d: ((d + (1 << 31)) % (1 << 32) - (1 << 31)) * CYCLE_NS / 1e3
+    for c in a.topo.chips:
+        per = [five(c, core) for blk in a.sm.blocks for core in blk.readers]
+        per = [s for s in per if s[1] != 0 and s[2] != 0 and s[3] != 0 and s[4] != 0]
+        if per:
+            for name, i in zip(rd_rows, (1, 2, 3, 4)):
+                rd_rows[name].append(max(signed_us(s[i] - s[0]) for s in per))
+    for name, v in rd_rows.items():
+        if v:
+            logger.info(
+                f"HY4_MK8A {label} stages, reader cores (us after the core's start; per chip its slowest core): {name}: "
+                f"min {min(v):.1f} median {statistics.median(v):.1f} max {max(v):.1f}"
+            )
+    reader_slab_times(a, label)
+    arrival_times(a, label, words)
     red = five(a.topo.root, a.t.reduce_cores(a.topo.root)[0])
     logger.info(
         f"HY4_MK8A {label} stages, root reduce core (us after its start): stage 1 landed {us(red[1] - red[0]):.1f}, "

@@ -23,6 +23,11 @@
 #ifndef HY4L_TIMING
 #define HY4L_TIMING 0
 #endif
+// counts of W_X a hub waits for: 1 (the root's broadcast is one op), or 2 (transport.py x_planes=2: the broadcast
+// over the fabric's two links, a half of x from each of the root's two sender cores)
+#ifndef HY4L_X_PARTS
+#define HY4L_X_PARTS 1
+#endif
 
 namespace hy4l {
 
@@ -101,11 +106,39 @@ inline bool wait_address(uint32_t address, uint32_t need, uint32_t code) {
 //   mode 0:     sender core NoC x | y << 16, staging address, ready word address, ready bits of the ops (one add)
 //   mode 1:     this chip's slot in the stage-1 landing (address on a reduce core), the counter's address,
 //               then per part the reduce core's NoC x | y << 16
+//   mode 2 (a kernel built with HY4L_FEED2; transport.py planes=2: the reduce over the fabric's two links): to this
+//               chip's TWO sender cores: mode 0's four arguments for parts [0, split), then split, then the second
+//               sender core's NoC x | y << 16, its staging address, its ready word address and the ready bits of
+//               its ops for parts [split, parts) (staged there from its staging address on)
 // `source`: the partial output in this core's L1, `parts * part_bytes`.
 inline void feed_reduce(size_t arg, uint32_t source) {
     const uint32_t mode = get_arg_val<uint32_t>(arg++);
     const uint32_t parts = get_arg_val<uint32_t>(arg++);
     const uint32_t part_bytes = get_arg_val<uint32_t>(arg++);
+#ifdef HY4L_FEED2
+    if (mode == 2) {
+        const uint32_t sender = get_arg_val<uint32_t>(arg);
+        const uint32_t staging = get_arg_val<uint32_t>(arg + 1);
+        const uint32_t ready = get_arg_val<uint32_t>(arg + 2);
+        const uint32_t bits = get_arg_val<uint32_t>(arg + 3);
+        const uint32_t split = get_arg_val<uint32_t>(arg + 4);
+        const uint32_t sender2 = get_arg_val<uint32_t>(arg + 5);
+        const uint32_t staging2 = get_arg_val<uint32_t>(arg + 6);
+        const uint32_t ready2 = get_arg_val<uint32_t>(arg + 7);
+        const uint32_t bits2 = get_arg_val<uint32_t>(arg + 8);
+        for (uint32_t k = 0; k < parts; ++k) {
+            const uint64_t to =
+                k < split ? get_noc_addr(sender & 0xFFFF, sender >> 16, staging + k * part_bytes)
+                          : get_noc_addr(sender2 & 0xFFFF, sender2 >> 16, staging2 + (k - split) * part_bytes);
+            noc_async_write(source + k * part_bytes, to, part_bytes);
+        }
+        noc_async_write_barrier();
+        noc_semaphore_inc(get_noc_addr(sender & 0xFFFF, sender >> 16, ready), bits);
+        noc_semaphore_inc(get_noc_addr(sender2 & 0xFFFF, sender2 >> 16, ready2), bits2);
+        noc_async_atomic_barrier();
+        return;
+    }
+#endif
     if (mode == 0) {
         const uint32_t sender = get_arg_val<uint32_t>(arg++);
         const uint32_t staging = get_arg_val<uint32_t>(arg++);

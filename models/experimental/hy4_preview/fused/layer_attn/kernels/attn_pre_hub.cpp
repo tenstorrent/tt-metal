@@ -8,7 +8,8 @@
 //   1. the parameter page's row scales are set to 1 (x arrives normalised: the root applies the norm), and the
 //      last word of the statistic tile to a sentinel.
 //   2. wait (bounded) for x in this core's x buffer: word W_X, counted by the root chip's sender; take it off.
-//   3. the piece's hub: x and the parameter page to the group's cores, release.
+//   3. the piece's hub: x and the parameter page to the group's cores, release. (Its word loops, the status words
+//      and the copy of the parameter page, run in step 1: hy4_proj_hub_prepare needs nothing of x.)
 //   4. wait (bounded) until every output unit has written its tiles into this core's output buffer (word 1 of the
 //      piece's go tensor), and until the statistic tile has landed: a unit counts itself BEFORE it writes its
 //      statistic tile (proj_writer.cpp), so the count alone does not say the tile is there; the tile's last word
@@ -77,13 +78,85 @@ void kernel_main() {
     volatile tt_l1_ptr uint32_t* stat = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(stat_addr);
     constexpr uint32_t stat_last = hy4proj::ROW_TILE_BYTES_F32 / 4 - 1;
     stat[stat_last] = 0xFFFFFFFFu;
+    hy4_proj_hub_prepare();
 
-    if (hy4l::wait_word(hy4l::W_X, 1, hy4l::ST_X)) {
-        hy4l::take_word(hy4l::W_X, 1);
+#ifdef HY4A_X_STREAM
+    // HY4A_X_STREAM (program.py AttnLayer(xstream=True) / HY4_P1_XSTREAM=1; its value: the bytes of a packet of X1;
+    // HY4A_X_BYTES: x's bytes; HY4A_X_ARM: the address of a persistent word of this core): x is forwarded to the
+    // units WHILE it lands. X1 comes as packets of HY4A_X_STREAM bytes in order (one NoC write each, the bytes in
+    // address order) and only the last one counts in W_X. The last word of every packet's range but the last holds a
+    // sentinel (two BF16 NaNs: no x has it) which this kernel wrote at the END of its launch before, with the arm
+    // word as the proof that it did; a range whose sentinel is gone has landed whole and goes to the units at once.
+    // When the count comes, what has not gone yet (the last packet's range, the tiles behind x; everything, when a
+    // sentinel is still there) is sent, then the page and the release: every byte is sent exactly once, after it
+    // landed. Without the arm word (the first launch; after the arena was rewritten) this launch waits for the count
+    // and sends everything, as the default form does.
+    {
+        const uint32_t x_buf = get_arg_val<uint32_t>(0);
+        constexpr uint32_t x_chunk = HY4A_X_STREAM;
+        constexpr uint32_t x_whole = (HY4A_X_BYTES - 1) / x_chunk;  // packets before the last
+        constexpr uint32_t ARMED = 0x58415231u;
+        constexpr uint32_t SENTINEL = 0xFFFFFFFFu;
+        volatile tt_l1_ptr uint32_t* arm = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(HY4A_X_ARM);
+        invalidate_l1_cache();
+        const bool armed = arm[0] == ARMED;
+        arm[0] = 0;
+        volatile tt_l1_ptr uint32_t* wx = hy4l::word(hy4l::W_X);
+        uint32_t sent = 0;  // packets' ranges forwarded
+        uint32_t seen = 0;
+        bool x_ok = true;
+        bool counted = false;
+        for (uint32_t polls = 0; polls < HY4L_WAIT_LIMIT; ++polls) {
+            invalidate_l1_cache();
+            if (armed && sent < x_whole) {
+                volatile tt_l1_ptr uint32_t* last =
+                    reinterpret_cast<volatile tt_l1_ptr uint32_t*>(x_buf + (sent + 1) * x_chunk - 4);
+                if (last[0] != SENTINEL) {
+                    x_ok = hy4_proj_hub_send_x(sent * x_chunk, (sent + 1) * x_chunk) && x_ok;
+                    ++sent;
+                    continue;
+                }
+            }
+            seen = wx[0];
+            if (seen >= HY4L_X_PARTS) {
+                counted = true;
+                break;
+            }
+        }
+        if (counted) {
+            hy4l::take_word(hy4l::W_X, HY4L_X_PARTS);
+        } else {
+            hy4l::word(hy4l::W_STATUS)[0] = hy4l::ST_X | (seen & 0xFFFFFF);
+        }
+        hy4l::stamp(1);
+        const uint32_t early = sent;  // (ranges that went before the count: kept in word 1 of the arm cell)
+        x_ok = hy4_proj_hub_send_x(sent * x_chunk, hy4_proj_hub_x_bytes) && x_ok;
+        hy4_proj_hub_release(x_ok);
+        hy4l::stamp(2);
+        // the sentinels of the next launch: this core's x buffer is dead once the units have theirs (the multicasts
+        // above are flushed: hy4_proj_hub_release); the next X1 comes a program later at the earliest
+        if (x_ok && hy4proj::writes_flushed()) {
+            // (the words the sentinels replace are kept behind the arm word: what a host reads x back with)
+            static_assert(x_whole <= 30, "the arm cell holds 30 kept words");
+            arm[1] = early;
+            for (uint32_t k = 0; k < x_whole; ++k) {
+                volatile tt_l1_ptr uint32_t* last =
+                    reinterpret_cast<volatile tt_l1_ptr uint32_t*>(x_buf + (k + 1) * x_chunk - 4);
+                arm[2 + k] = last[0];
+                last[0] = SENTINEL;
+            }
+            arm[0] = ARMED;
+        }
+    }
+#else
+    // (HY4L_X_PARTS: 1, or 2 when the broadcast comes as two ops over the fabric's two links)
+    if (hy4l::wait_word(hy4l::W_X, HY4L_X_PARTS, hy4l::ST_X)) {
+        hy4l::take_word(hy4l::W_X, HY4L_X_PARTS);
     }
     hy4l::stamp(1);
-    hy4_proj_hub_main();
+    hy4_proj_hub_send();
     hy4l::stamp(2);
+#endif
     hy4l::wait_address(done_addr, n_out, hy4a::ST_UNITS);
     {
         uint32_t seen = 0xFFFFFFFFu;

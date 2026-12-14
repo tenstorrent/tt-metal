@@ -18,6 +18,7 @@ same pages, shards and bytes per shard (latent ``[.., 256, 656]`` in 32-row shar
 
 from __future__ import annotations
 
+import os
 from pathlib import Path
 
 import torch
@@ -77,8 +78,31 @@ def check_layout(tensor, geometry: fr.Geometry, n: int) -> None:
     assert rows % fr.FRAME_ROWS == 0, "every slot must start on DRAM bank 0 (capacity a multiple of 8192 tokens)"
 
 
+def is_mock() -> bool:
+    return bool(os.environ.get("TT_METAL_MOCK_CLUSTER_DESC_PATH"))
+
+
+def zero_fill(tensor) -> None:
+    """Zeros in every page of a DRAM tensor, written by the chips (models/demos/deepseek_v3_b1 DRAMZeroFill: what
+    the prefill stack zeroes its own caches with; nothing is allocated). On the mock the program is compiled and not
+    run."""
+    from models.demos.deepseek_v3_b1.micro_ops.dram_zero_fill.op import DRAMZeroFill
+
+    if not is_mock():
+        DRAMZeroFill.op(tensor)
+        return
+    run = ttnn.generic_op
+    ttnn.generic_op = ttnn.experimental.prepare_generic_op
+    try:
+        DRAMZeroFill.op(tensor)
+    finally:
+        ttnn.generic_op = run
+
+
 def allocate(device, geometry: fr.Geometry, n: int, raw: bool = False):
-    """An uninitialised tensor of ``n`` frames (pool) or users (cache)."""
+    """An UNINITIALISED tensor of ``n`` frames (pool) or users (cache): whatever the DRAM held, which need not be
+    finite numbers. A tensor a decode pass will read through a frame table must be made finite first (``zero_fill``):
+    a pass reads rows above a conversation's top and masks them, and a mask does not remove a NaN."""
     kind = geometry.kind
     if raw:
         shape = raw_shape(geometry, n)

@@ -72,6 +72,10 @@ void kernel_main() {
     constexpr bool has_const = hy4proj::fin_has_const(fin);
     constexpr bool has_rope = fin == hy4proj::FIN_NORM_ROPE || fin == hy4proj::FIN_SCALE_ROPE;
     constexpr bool has_sfpu = fin != hy4proj::FIN_NONE;
+    constexpr bool has_stat = hy4proj::fin_has_stat(fin);
+    // FIN_STAT_TAIL: the constant page comes BEHIND the matmul (it holds the head unit's lane sums, which that unit
+    // has when its own matmul is done: proj_writer.cpp), so it is copied into DEST between the sums and the SFPU
+    constexpr bool late_const = fin == hy4proj::FIN_STAT_TAIL;
     constexpr bool transpose = false;
     constexpr uint32_t passes = HY4_FID_PASSES;
     constexpr uint32_t phase_step = HY4_FID_STEP;
@@ -83,7 +87,8 @@ void kernel_main() {
     constexpr bool finalize = HY4_FID_SPLIT == 1;  // custom_mm's merge, with the last block
     constexpr bool exact_merge = HY4_FID_SPLIT == 2;
     static_assert(ct >= 1 && ct <= 14, "the output tiles and the constant page share DEST");
-    static_assert(fin != hy4proj::FIN_STAT || ct <= 12, "the statistic tile is in standard slot 6");
+    static_assert(!has_stat || ct <= 12, "the statistic tile is in standard slot 6");
+    static_assert(!(fin == hy4proj::FIN_STAT_HEAD || late_const) || ROWS == 8, "the lane sums on two units: 8 rows");
     static_assert(!has_rope || ct == 2, "RoPE: the 64 rope dims are 2 tiles");
     static_assert(fin != hy4proj::FIN_GATE || ct <= 4, "the gate tiles sit in standard slots 2 .. 5");
 
@@ -104,13 +109,13 @@ void kernel_main() {
     }
 
     cb_wait_front(cb_in, in_wait);
-    if constexpr (has_const) {
+    if constexpr (has_const && !late_const) {
         cb_wait_front(cb_sc, 1);
     }
     tile_regs_acquire();
 
     // what the SFPU reads besides the sums: copied into the upper DEST slots before the matmul
-    if constexpr (has_const) {
+    if constexpr (has_const && !late_const) {
         reconfig_full_operand_srca(cb_sc);
         copy_init(cb_sc);
         copy_tile(cb_sc, 0, 7);
@@ -128,7 +133,7 @@ void kernel_main() {
             copy_tile(cb_aux, aux + i, 2 + i);
         }
     }
-    if constexpr (has_const || fin == hy4proj::FIN_GATE) {
+    if constexpr ((has_const && !late_const) || fin == hy4proj::FIN_GATE) {
         reconfig_full_operand(cb_w, cb_in);
 #if ROWS == 16
         hifi_mm16_block_init_short<passes, phase_step, CustomMmDestLayout::Dense>(cb_in, cb_w, cb_out, ct);
@@ -160,6 +165,13 @@ void kernel_main() {
         hifi_mm_merge<ct, dest_layout>();
     }
 #endif
+    if constexpr (late_const) {
+        // (the unpacker is set up for the page while the head unit's sums are still on their way)
+        reconfig_full_operand_srca(cb_sc);
+        copy_init(cb_sc);
+        cb_wait_front(cb_sc, 1);
+        copy_tile(cb_sc, 0, 7);
+    }
     if constexpr (has_sfpu) {
         MATH((_llk_math_eltwise_unary_sfpu_init_<SfpuType::unused>()));
         if constexpr (fin == hy4proj::FIN_SIGMOID) {
@@ -173,14 +185,14 @@ void kernel_main() {
     tile_regs_commit();
 
     cb_reserve_back(cb_out, ct);
-    if constexpr (fin == hy4proj::FIN_STAT) {
+    if constexpr (has_stat) {
         cb_reserve_back(cb_stat, 1);
     }
     tile_regs_wait();
     for (uint32_t c = 0; c < ct; ++c) {
         pack_tile(c, cb_out);
     }
-    if constexpr (fin == hy4proj::FIN_STAT) {
+    if constexpr (has_stat) {
         // (the format change puts the packer back on the standard 64-row tile stride: the statistic tile is in
         // standard slot 6)
         pack_reconfig_data_format(cb_stat);
@@ -188,7 +200,7 @@ void kernel_main() {
     }
     tile_regs_release();
     cb_push_back(cb_out, ct);
-    if constexpr (fin == hy4proj::FIN_STAT) {
+    if constexpr (has_stat) {
         cb_push_back(cb_stat, 1);
     }
 #if ROWS == 16

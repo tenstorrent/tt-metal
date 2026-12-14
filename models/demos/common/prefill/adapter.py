@@ -92,6 +92,10 @@ class PrefillRunParams:
     mtp_decode_levels: int = 0
     # Chunks per forward, PREFILL_FORWARD_TOKENS_BUDGET // chunk_size.
     forward_chunks: int = 1
+    # The chunk the KV caches are striped by, when it is not chunk_size (0 = chunk_size, every model's default): a
+    # stack whose pass holds fewer rows than the caches' block-cyclic period reads and writes them in the period's
+    # geometry all the same (Hy4: tt/hy4/restripe.py).
+    cache_chunk: int = 0
 
     @property
     def sp_factor(self) -> int:

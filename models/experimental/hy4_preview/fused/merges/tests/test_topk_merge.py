@@ -93,10 +93,15 @@ MEMBERS = {
 }
 
 
+WIN = ("win", 6)
+
+
 def build(mesh_device, name, timing=False, with_cut=True, hub_bits=None):
     """The per-user form, or with ``hub_bits`` the hub form with those rounds."""
     if hub_bits is None:
         merge = tm.TopkMerge(mesh_device, MEMBERS[name], timing=timing)
+    elif hub_bits == WIN:  # the hub form with the windowed first round: two rounds
+        merge = tm.TopkMergeHub(mesh_device, MEMBERS[name], windows=True, timing=timing)
     else:
         merge = tm.TopkMergeHub(mesh_device, MEMBERS[name], bits=hub_bits, timing=timing)
     cut = None
@@ -111,6 +116,16 @@ def check(name, merge, cut, words, tag):
     """Every member's result against the golden; with ``cut`` also the ids. Returns the golden."""
     gold, got = tm.golden(words), merge.read()
     chips, users = len(merge.coords), merge.users
+    if getattr(merge, "windows", None) is not None:
+        # the windowed first round: the host's model of it is what every chip must hold; it IS the golden for every
+        # user whose cut lies in a window (no FLAG_COARSE), and the device's flags say which
+        sim = tm.simulate_windows(words, windows=merge.windows)
+        exact = (sim["flags"] & tm.FLAG_COARSE) == 0
+        assert torch.equal(sim["keep"][:, exact], gold["keep"][:, exact]), f"{name} {tag}: the host model"
+        assert torch.equal(
+            (got["flags"] & tm.FLAG_COARSE) != 0, (~exact)[None].expand(chips, users)
+        ), f"{name} {tag}: coarse flags {got['flags'].tolist()}"
+        gold = dict(gold, keep=sim["keep"], key=sim["key"])
     assert not bool((got["flags"] & tm.FLAG_TIMEOUT).any()), f"{name} {tag}: a wait ran out: {got['flags'].tolist()}"
     wrong = (got["keep"] != gold["keep"]).nonzero().tolist()
     assert not wrong, (
@@ -189,6 +204,11 @@ HUB_CASES = [
     ("col0", (8, 8)),
     ("galaxy", (8, 8)),
     ("galaxy", (6, 5, 5)),
+    ("pair", WIN),
+    ("pairv", WIN),
+    ("row0", WIN),
+    ("col0", WIN),
+    ("galaxy", WIN),
 ]
 
 
@@ -295,7 +315,11 @@ def test_latency(mesh_device):
     if MOCK:
         pytest.skip("latency needs the board")
     table = {"ttnn_form_ms_per_user": 6.581, "forms": {}}
-    for label, hub_bits in (("hub 8+8", (8, 8)), ("hub 6+5+5", (6, 5, 5)), ("per-user cores 8+8", None)):
+    forms_run = (("hub 8+8", (8, 8)), ("hub 6+5+5", (6, 5, 5)), ("per-user cores 8+8", None), ("hub win+6", WIN))
+    only = os.environ.get("HY4_MK6_FORMS")  # e.g. "hub 6+5+5,hub win+6": the forms to measure
+    for label, hub_bits in forms_run:
+        if only and label not in only.split(","):
+            continue
         merge, cut = build(mesh_device, "galaxy", hub_bits=hub_bits)
         entry = table["forms"][label] = {
             "bytes": merge.bytes_moved(),

@@ -77,6 +77,35 @@ void kernel_main() {
 
         cb_wait_front(cb_f, tiles);
         const uint32_t source = get_read_ptr(cb_f);
+#ifdef HY4L_F_SPLIT
+        // (transport.py add_reduce(f_split=)) The payload is [16, 32] BF16 row tiles (1024 B: two faces of 16 rows) and
+        // F goes out as TWO 8-row payloads of [8, 32] row tiles, one per row block, each to its own cores (the layer's
+        // two sites): every tile's four half faces (256 B: 8 rows x 16 columns) by a write of their own. Tile n of a
+        // block's payload is tile n % shard of core n / shard of that block.
+        // Runtime args: tiles of this part, tiles a target core holds, this part's first tile, the address on a core
+        // of block 0, of block 1, then block 0's target cores of this part (NoC x | y << 16), then block 1's.
+        {
+            const uint32_t part_tiles = get_arg_val<uint32_t>(0);
+            const uint32_t shard = get_arg_val<uint32_t>(1);
+            const uint32_t first = get_arg_val<uint32_t>(2);
+            const uint32_t cores = (first + part_tiles - 1) / shard - first / shard + 1;
+            for (uint32_t t = 0; t < part_tiles; ++t) {
+                const uint32_t n = first + t;
+                const uint32_t j = n / shard - first / shard;
+                for (uint32_t piece = 0; piece < 4; ++piece) {  // piece = 2 face + block
+                    const uint32_t block = piece & 1;
+                    const uint32_t core = get_arg_val<uint32_t>(5 + block * cores + j);
+                    const uint32_t address = get_arg_val<uint32_t>(3 + block) + (n % shard) * 512 + (piece >> 1) * 256;
+                    noc_async_write(
+                        source + t * 1024 + piece * 256, get_noc_addr(core & 0xFFFF, core >> 16, address), 256);
+                }
+            }
+            noc_async_write_barrier();
+            cb_pop_front(cb_f, tiles);
+            hy4l::stamp(3);
+            return;
+        }
+#endif
         const uint32_t targets = get_arg_val<uint32_t>(0);
         const uint32_t bytes = get_arg_val<uint32_t>(1);
         const uint32_t address = get_arg_val<uint32_t>(2);

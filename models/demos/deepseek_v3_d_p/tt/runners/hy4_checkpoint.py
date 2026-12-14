@@ -382,7 +382,9 @@ class _Hy4MtpCheckpoint(Hy4Checkpoint):
         return super()._last_dim(self._real(key))
 
 
-def load_hy4_mtp_state_dict(checkpoint_path, config, model_cfg: type, mtp_layer_idx: int) -> dict:
+def load_hy4_mtp_state_dict(
+    checkpoint_path, config, model_cfg: type, mtp_layer_idx: int, kv_only: bool = False
+) -> dict:
     """``{"mtp": {enorm, hnorm, eh_proj, shared_head_norm}, "layer": {...}}`` for ``TtMTPPredictor``, from Hy4's
     ``model.mtp_layers.0``. ``mtp_layer_idx`` is the index the block is built at (its cache keys; ``config``'s
     indexer map must already cover it, ``enable_mtp_indexer_slot``). The layer has no iHC tensors: it is a
@@ -394,6 +396,7 @@ def load_hy4_mtp_state_dict(checkpoint_path, config, model_cfg: type, mtp_layer_
     for src, name in HY4_MTP_KEYS.items():
         t = ckpt.get(HY4_MTP_PREFIX + src)
         mtp[name] = t.to(torch.bfloat16)
-    cats = {wc.NORMS, wc.MLA, wc.MOE_GATE, wc.SHARED_EXPERTS, wc.ROUTED_EXPERTS}
+    # kv_only: a block that only fills its KV slot reads its norms and its attention's KV side: no gate, no experts
+    cats = {wc.NORMS, wc.MLA} if kv_only else {wc.NORMS, wc.MLA, wc.MOE_GATE, wc.SHARED_EXPERTS, wc.ROUTED_EXPERTS}
     layer = hy4_layer_state_dict(ckpt, config, without_ihc(model_cfg), mtp_layer_idx, cats)
     return {"mtp": mtp, "layer": layer}

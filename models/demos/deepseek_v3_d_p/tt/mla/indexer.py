@@ -794,6 +794,15 @@ class TtIndexerBase:
         # compacted stride (_index_cache_layers) so it matches the cache_batch_idx computed in forward().
         cache_layer_idx = self._cache_slot(cache_layer_idx)
         k = self._bc_rope_pe(k, rope_tensors, start_pos, metadata=metadata)  # [1, 1, S/sp, D_idx] bf16
+        restripe = self.tt_ccl.cache_restripe
+        if restripe is not None:
+            # A pass of fewer rows than the cache's period: the keys as the SP rank's slab of the CACHE's geometry
+            # (tt/hy4/restripe.py), which the writer below places as it places a full pass's.
+            if metadata is None:
+                restripe.ensure(start_pos)
+            k_slab = restripe.rows(k, "index_k")
+            ttnn.deallocate(k)
+            k, seq_len = k_slab, restripe.cache_slab
         k_hadamard_cfg = self._resolve_mm_cfg("indexer.k_hadamard", seq_len)
         k_h = ttnn.matmul(
             k,
@@ -960,6 +969,9 @@ class TtIndexerBase:
         # cluster_axis=None is what selects it; the op resolves the snake across both mesh axes.
         k_local = index_kv_cache
         k_full = self.tt_ccl.get_indexer_ring_k_buffer(local_k=k_local, sp_axis=None)
+        # A pass of fewer rows than the cache's period: the keys stay in the cache's stripes (its block a device)
+        # while the queries rotate over SP slabs of this pass's rows (the op's query_slab_rows).
+        restripe = self.tt_ccl.cache_restripe
         # Trace-safe path: the start position, cache slot and valid length ride device tensors instead of
         # the host scalars a captured program would freeze at their capture-time values.
         traced = metadata is not None
@@ -997,7 +1009,8 @@ class TtIndexerBase:
             seq_subshard_axis=None,
             block_cyclic_sp_axis=None,
             # The per-device slab is this chip's Q rows.
-            block_cyclic_chunk_local=q_dev.shape[2],
+            block_cyclic_chunk_local=q_dev.shape[2] if restripe is None else restripe.cache_block,
+            **({} if restripe is None else {"query_slab_rows": seq_len}),
             # The full mesh stripes the key cache over every device already.
             block_cyclic_cache_tp_sharded=False,
             # Q rows and the index cache are SP-major (sp_coord*tp + tp_coord): row-major on the mesh at

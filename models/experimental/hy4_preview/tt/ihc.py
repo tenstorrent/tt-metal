@@ -138,6 +138,13 @@ class TtIHCWrap(_TtIHCProjection):
         self.scale_row = _upload(plan, torch.cat([ones * scale[0], ones * scale[1]]), (1, 1, 1, 2 * n), dtype)
         self.base_row = _upload(plan, base, (1, 1, 1, 2 * n), dtype)
         self.gain_row = _upload(plan, torch.cat([ones, ones * float(cfg.magnitude)]), (1, 1, 1, 2 * n), dtype)
+        # The three rows as uploaded, on the host (a few floats): for a caller that builds its own constants from them
+        # (the prefill stack's fused coefficient program, models/demos/deepseek_v3_d_p/tt/hy4/ihc_fused.py).
+        self.host_rows = {
+            "scale": torch.cat([ones * scale[0], ones * scale[1]]).float(),
+            "base": base.float().clone(),
+            "gain": torch.cat([ones, ones * float(cfg.magnitude)]).float(),
+        }
 
     def parametrize(self, mixes):
         """mixes [1,1,T,2n] -> [1,1,T,2n]: columns [0, n) = pre, [n, 2n) = post.

@@ -94,6 +94,20 @@ void UnifiedRoutedExpertFfnDeviceOperation::validate_on_program_cache_miss(
         TT_FATAL(t.x.layout() == tt::tt_metal::Layout::TILE, "x must be TILE layout");
     }
     TT_FATAL(is_dram_interleaved(t.x), "x must be DRAM-interleaved");
+    if (t.x_row_index.has_value()) {
+        const auto& index = *t.x_row_index;
+        TT_FATAL(op.x_is_row_major, "x_row_index needs a ROW_MAJOR x (a table of token rows)");
+        TT_FATAL(
+            index.storage_type() == ttnn::StorageType::DEVICE && index.dtype() == tt::tt_metal::DataType::UINT32 &&
+                index.layout() == tt::tt_metal::Layout::ROW_MAJOR && is_dram_interleaved(index) &&
+                index.buffer()->num_pages() == 1,
+            "x_row_index must be a UINT32 ROW_MAJOR DRAM-interleaved device tensor of one page ([1, rows])");
+        TT_FATAL(
+            t.output.padded_shape()[-2] == index.logical_shape()[-1],
+            "with x_row_index the output has the index's rows: {} against {}",
+            t.output.padded_shape()[-2],
+            index.logical_shape()[-1]);
+    }
     TT_FATAL(t.x.logical_shape().rank() >= 2, "x must have rank >= 2, got rank {}", t.x.logical_shape().rank());
     // For rank > 2, all leading dims must be 1 — we treat x as effectively
     // (M, K) using padded_shape[-2:].
@@ -284,8 +298,10 @@ void UnifiedRoutedExpertFfnDeviceOperation::validate_on_program_cache_miss(
             out.dtype(),
             t.x.dtype());
         const auto& out_shape = out.padded_shape();
+        // (with x_row_index the output lives in the index's row space, [R, emb]: its rows were checked above)
+        const bool by_index = t.x_row_index.has_value();
         TT_FATAL(
-            out_shape.rank() == x_shape.rank(),
+            by_index || out_shape.rank() == x_shape.rank(),
             "output rank ({}) must match x rank ({})",
             out_shape.rank(),
             x_shape.rank());
@@ -297,7 +313,7 @@ void UnifiedRoutedExpertFfnDeviceOperation::validate_on_program_cache_miss(
             "output last dim ({}) must match x last dim ({})",
             out_shape[-1],
             x_shape[-1]);
-        for (int i = 0; i < static_cast<int>(out_shape.rank()) - 2; ++i) {
+        for (int i = 0; !by_index && i < static_cast<int>(out_shape.rank()) - 2; ++i) {
             TT_FATAL(
                 out_shape[i] == x_shape[i],
                 "output leading dim {} ({}) must match x ({})",
@@ -307,7 +323,8 @@ void UnifiedRoutedExpertFfnDeviceOperation::validate_on_program_cache_miss(
         }
         constexpr uint32_t TILE_H = tt::constants::TILE_HEIGHT;
         TT_FATAL(out_shape[-2] % TILE_H == 0, "output M ({}) must be tile-aligned", out_shape[-2]);
-        TT_FATAL(out_shape[-2] >= x_shape[-2], "output M ({}) must be >= x M ({})", out_shape[-2], x_shape[-2]);
+        TT_FATAL(
+            by_index || out_shape[-2] >= x_shape[-2], "output M ({}) must be >= x M ({})", out_shape[-2], x_shape[-2]);
     }
 
     // Optional per-local-expert expert biases (gpt-oss). All-or-none: the three
@@ -419,7 +436,10 @@ ttnn::Tensor unified_routed_expert_moe(
     const std::vector<ttnn::Tensor>& up_biases,
     const std::vector<ttnn::Tensor>& down_biases,
     uint32_t min_active_tokens,
-    uint32_t max_active_tokens) {
+    uint32_t max_active_tokens,
+    uint32_t gu_block_w,
+    uint32_t max_per_core_m,
+    const std::optional<ttnn::Tensor>& x_row_index) {
     using OperationType =
         ttnn::operations::experimental::deepseek_prefill::unified_routed_expert_ffn::UnifiedRoutedExpertFfnDeviceOperation;
     return ttnn::device_operation::launch<OperationType>(
@@ -431,7 +451,9 @@ ttnn::Tensor unified_routed_expert_moe(
             .fuse_bias = !gate_biases.empty(),
             .compute_kernel_config = compute_kernel_config,
             .min_active_tokens = min_active_tokens,
-            .max_active_tokens = max_active_tokens},
+            .max_active_tokens = max_active_tokens,
+            .gu_block_w = gu_block_w,
+            .max_per_core_m = max_per_core_m},
         OperationType::tensor_args_t{
             .x = x,
             .gate_projs = gate_projs,
@@ -443,7 +465,8 @@ ttnn::Tensor unified_routed_expert_moe(
             .expert_region_offsets = expert_region_offsets,
             .gate_biases = gate_biases,
             .up_biases = up_biases,
-            .down_biases = down_biases});
+            .down_biases = down_biases,
+            .x_row_index = x_row_index});
 }
 
 }  // namespace ttnn::prim

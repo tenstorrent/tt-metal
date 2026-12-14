@@ -21,14 +21,39 @@ def idle_sync_ms(mesh_device, repeats: int = 20) -> float:
     return 1e3 * (time.perf_counter() - start) / repeats
 
 
-def capture(mesh_device, fn):
+# A build that wants the host's allocator books around each of its captures (model/capture_books.py CaptureBooks) sets
+# this for the time of its build: an object with ``begin(mesh_device, label) -> token`` and ``end(token)``. None (the
+# default): nothing is recorded and ``noted`` does nothing. The hooks read the host's books; they send nothing.
+books = None
+
+
+class noted:
+    """``with noted(mesh_device, label):`` around a trace capture: the capture reported to ``books``, if one is set."""
+
+    def __init__(self, mesh_device, label: str):
+        self.mesh_device, self.label, self.token, self.to = mesh_device, label, None, None
+
+    def __enter__(self):
+        self.to = books
+        if self.to is not None:
+            self.token = self.to.begin(self.mesh_device, self.label)
+        return self
+
+    def __exit__(self, *exc):
+        if self.to is not None:
+            self.to.end(self.token)
+        return False
+
+
+def capture(mesh_device, fn, label: str = "capture"):
     """Capture ``fn()`` as a trace; returns (trace id, what fn returned). ``fn`` must already have run once (its
-    programs compiled) and must not read or write from the host."""
-    trace_id = ttnn.begin_trace_capture(mesh_device, cq_id=0)
-    try:
-        result = fn()
-    finally:
-        ttnn.end_trace_capture(mesh_device, trace_id, cq_id=0)
+    programs compiled) and must not read or write from the host. ``label``: the capture's name in ``books``."""
+    with noted(mesh_device, label):
+        trace_id = ttnn.begin_trace_capture(mesh_device, cq_id=0)
+        try:
+            result = fn()
+        finally:
+            ttnn.end_trace_capture(mesh_device, trace_id, cq_id=0)
     return trace_id, result
 
 

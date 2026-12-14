@@ -53,6 +53,82 @@ def test_count_vector(kind):
             assert v1 == tm.count_ge(keys[c], (bucket << 8) + torch.arange(257)).tolist(), (kind, c, bucket)
 
 
+WINDOW_SETS = [tm.WINDOWS, (0x3000, 0xB800), (0x3800, 0xB000)]  # (each valid for the kernels: win_valid)
+
+
+@pytest.mark.parametrize("chips", [2, 4, 8, 32])
+@pytest.mark.parametrize("windows", WINDOW_SETS)
+def test_windows_protocol(chips, windows):
+    """The windowed first round (two rounds): exact wherever the cut lies in a window; outside, a valid selection
+    of topk entries that differs from the exact one only inside the cut's class of keys."""
+    coarse = exact = 0
+    for seed in range(4):
+        words = cases.make(chips, len(cases.KINDS), seed)
+        gold, sim = tm.golden(words), tm.simulate_windows(words, windows=windows)
+        keys = tm.keys_of(words)
+        for u, kind in enumerate(cases.KINDS):
+            seen = int((keys[:, u] >= tm.KEY_REAL_MIN).sum())
+            flags = int(sim["flags"][u])
+            assert bool(flags & tm.FLAG_ALL) == (seen < tm.LIST), kind
+            assert int(sim["keep"][:, u].sum()) == min(tm.LIST, seen), (kind, seen)
+            if not flags & tm.FLAG_COARSE:
+                assert torch.equal(sim["keep"][:, u], gold["keep"][:, u]), (chips, windows, seed, kind)
+                assert flags & tm.FLAG_ALL or int(sim["key"][u]) == int(gold["key"][u]), kind
+                exact += 1
+                continue
+            coarse += 1
+            # the class [key, key + 2^shift) holds the exact cut; above it every chip keeps what the golden keeps
+            j = int((tm.win_thresholds(windows) <= int(sim["key"][u])).nonzero().max())
+            width = 1 << tm.win_shift(j)
+            assert tm.win_shift(j) and int(sim["key"][u]) <= int(gold["key"][u]) < int(sim["key"][u]) + width, kind
+            above = (keys[:, u] >= int(sim["key"][u]) + width).sum(-1)
+            inside = (keys[:, u] >= int(sim["key"][u])).sum(-1)
+            assert bool((sim["keep"][:, u] >= above).all()) and bool((sim["keep"][:, u] <= inside).all()), kind
+            assert bool((gold["keep"][:, u] >= above).all()) and bool((gold["keep"][:, u] <= inside).all()), kind
+    assert exact and coarse  # (the cases have cuts inside and outside the windows)
+
+
+def test_windows_cover():
+    """Scores of ordinary magnitude are exact with the default windows: no coarse class for |cut| in [2^-7, 2^9)."""
+    g = torch.Generator().manual_seed(3)
+    for scale in (0.02, 0.5, 6.0, 200.0):
+        for sign in (-1.0, 1.0, 0.0):
+            base = torch.rand(8, 3, tm.LIST, generator=g) * scale + scale * 0.5
+            scores = base * sign if sign else (torch.rand(8, 3, tm.LIST, generator=g) - 0.5) * 20.0 * scale
+            words = tm.rank_order((tm.bf16_bits(scores) << 16) | torch.randint(0, 1 << 15, scores.shape, generator=g))
+            gold, sim = tm.golden(words), tm.simulate_windows(words)
+            cut = gold["key"]
+            lo = torch.tensor(tm.WINDOWS)
+            inside = ((cut[:, None] >= lo) & (cut[:, None] < lo + 2048)).any(-1)
+            assert bool((((sim["flags"] & tm.FLAG_COARSE) == 0) == inside).all()), (scale, sign)
+            assert torch.equal(sim["keep"][:, inside], gold["keep"][:, inside]), (scale, sign)
+            assert bool(inside.all()) or sign == 0.0 or scale == 0.02, (scale, sign, cut.tolist())
+
+
+@pytest.mark.parametrize("kind", cases.KINDS)
+@pytest.mark.parametrize("windows", WINDOW_SETS)
+def test_count_vector_win(kind, windows):
+    """The kernel's walk over the windows' thresholds, and its round 1 inside every bucket a list touches."""
+    words = cases.make(4, 1, 13, kinds=[kind])
+    keys = tm.keys_of(words)[:, 0]
+    th = tm.win_thresholds(windows)
+    for c in range(4):
+        k = keys[c].tolist()
+        seen = int((keys[c] >= tm.KEY_REAL_MIN).sum())
+        v0 = tm.count_vector_win_reference(k, seen, windows)
+        want = tm.count_ge(keys[c], th)
+        want[tm.WIN_N] = 0
+        assert v0 == want.tolist(), (kind, c)
+        for j in range(tm.WIN_N):
+            if v0[j] == v0[j + 1] and j not in (0, 33, 66, 20, 50):
+                continue
+            base, shift = int(th[j]), tm.win_shift(j)
+            v1 = tm.count_vector_reference(k, base, shift, 64, v0[j + 1], v0[j])
+            w = tm.count_ge(keys[c], base + (torch.arange(65) << shift)).clamp(min=v0[j + 1], max=v0[j])
+            w[0], w[64] = v0[j], v0[j + 1]
+            assert v1 == w.tolist(), (kind, c, j)
+
+
 def test_survivor_layout():
     """survivor_tiles puts the entry of rank q where the scan's root core does (indexer_scan raw_words/rank_word)."""
     from models.experimental.hy4_preview.fused.indexer_scan import indexer_scan as scan

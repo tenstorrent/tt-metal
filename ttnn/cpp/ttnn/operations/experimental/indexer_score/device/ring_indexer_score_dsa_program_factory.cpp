@@ -475,6 +475,10 @@ ProgramDescriptor build_ring_program_descriptor(
     reader_kernel.core_ranges = core_ranges;
     reader_kernel.compile_time_args = reader_ct;
     reader_kernel.config = ReaderConfigDescriptor{};
+    // Only when set, so the reader of every caller that leaves it unset is compiled exactly as before.
+    if (args.query_slab_rows.has_value()) {
+        reader_kernel.defines.emplace_back("INDEXER_QUERY_SLAB_ROWS", std::to_string(*args.query_slab_rows));
+    }
 
     KernelDescriptor writer_kernel{};
     writer_kernel.kernel_source = kdir + "writer_indexer_score.cpp";
@@ -691,7 +695,10 @@ ProgramDescriptor build_ring_program_descriptor(
         // This consumer uses midpoint/completion readiness rather than diametric split forwarding.
         /*split_forwarding_enabled=*/false,
         /*partial_readiness_enabled=*/partial_readiness_enabled,
-        rank_mapping);
+        rank_mapping,
+        // One read-back in flight per reader. This op's score writers write DRAM on the reader's NoC, and several
+        // 11,968-byte reads in flight next to DRAM writes can lock up the NoC 1 DRAM endpoint (#66031, #68516).
+        /*reader_prefetch_packets=*/1);
 
     log_debug(
         tt::LogOp,
