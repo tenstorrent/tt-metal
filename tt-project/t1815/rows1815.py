@@ -79,6 +79,154 @@ def seconds(d):
     return out, L, S
 
 
-if __name__ == "__main__":
+if __name__ == "__main__" and sys.argv[1] == "seconds":
     o, L, S = seconds(sys.argv[2])
     print("\n".join(L)); print("\n".join(S))
+
+
+# ---- part 2: picture rows from the box's reads (reads.json of read1815.py, bg.jsonl of bgstab.py) ----
+CONSOLE_TEXT = {42: 0.0367, 43: 0.0282, 44: None}  # Console LightX2V, st1, crf 23, still-area flicker (own mask)
+CONSOLE_FL = {42: (0.1459, 0.1386), 43: (0.1482, 0.1675), 44: (0.1833, 0.1482)}  # ex4: sign text, leaves
+SIX_FL = {42: (0.0523, 0.0404), 43: (0.0635, 0.115), 44: (0.0522, 0.0961)}  # 6-step dense, task 1801's fine.json (other box)
+FOUR_FL_1801 = {42: (0.0685, 0.0959), 43: (0.0667, 0.0821), 44: (0.0628, 0.088)}
+F6 = "/home/smarton/fasth3/data/flash-4step/rows/flicker-st1s-n243-f4-t-s%d-d3-crf23.json"
+RAW = "luma lines are read on raw clips; the serving host corrects them for users"
+OWN = "the arm is our own lever (first forward at two-thirds size), off everywhere, not on Flash's card"
+
+
+def f1(v, n=1):
+    return " ".join(("%+." + str(n) + "f") % x for x in v)
+
+
+def yn(b):
+    return "yes" if b else "no"
+
+
+def six_text(seed):
+    try:
+        return json.load(open(F6 % seed))["base"]["on_own_mask"]
+    except Exception:
+        return None
+
+
+def pictures(reads, bg):
+    R, L, T = json.load(open(reads)), [], {}
+    L.append("== luma, arm minus twin, grey levels, frames 0-12 then 24 and 120 (%s; %s) ==" % (RAW, OWN))
+    for kind, _ in KINDS:
+        dips = []
+        for s in SEEDS:
+            r = R["%s s%d" % (kind, s)]
+            d = [a - t for a, t in zip(r["arm_export"]["gray"], r["twin_export"]["gray"])]
+            dips.append(d[:13])
+            L.append("luma arm - twin | %s s%d | frames 0-12: %s | frame 24: %+.1f | frame 120: %+.1f" % (kind, s, f1(d[:13]), d[13], d[14]))
+            if "picture" in r:
+                pm = r["picture"]["mean"]
+                L.append("luma against the start picture (%.1f) | %s s%d | twin frames 0-12: %s | arm frames 0-12: %s"
+                         % (pm, kind, s, f1([x - pm for x in r["twin_export"]["gray"][:13]]), f1([x - pm for x in r["arm_export"]["gray"][:13]])))
+        m = [sum(x[i] for x in dips) / 3 for i in range(13)]
+        w = min(range(13), key=lambda i: m[i])
+        L.append("luma arm - twin | %s mean of the 3 seeds | frames 0-12: %s | lowest %+.1f at frame %d | largest of any seed and frame: %+.1f"
+                 % (kind, f1(m), m[w], w, min((v for x in dips for v in x), key=lambda v: -abs(v))))
+        T[kind, "dip"] = (m, w, dips)
+    L.append("== still-area flicker, grey levels, on crf-23 copies (one encode for all), beside Console LightX2V on the same clip ==")
+    for s in SEEDS:
+        r = R["text s%d" % s]
+        b, a = r["flt_crf23"]["base"], r["flt_crf23"]["arm"]
+        c, six = CONSOLE_TEXT[s], six_text(s)
+        L.append("flicker text s%d | twin %.4f | arm %.4f (on the twin's still area %.4f) | arm / twin %.2f | 6-step dense %s (task 1801's clip, other box), arm / 6-step %s | Console %s | at or under Console: twin %s, arm %s"
+                 % (s, b["on_own_mask"], a["on_own_mask"], a["on_base_mask"], a["on_own_mask"] / b["on_own_mask"],
+                    "%.4f" % six if six else "none on record", "%.2f" % (a["on_own_mask"] / six) if six else "-",
+                    "%.4f" % c if c else "none on record", yn(b["on_own_mask"] <= c) if c else "-", yn(a["on_own_mask"] <= c) if c else "-"))
+        T["text", "flt", s] = (b["on_own_mask"], a["on_own_mask"], c, six)
+    for s in SEEDS:
+        r = R["first+last s%d" % s]
+        t, a = r["fine_crf23"]["twin"], r["fine_crf23"]["arm"]
+        c, six = CONSOLE_FL[s], SIX_FL[s]
+        L.append("flicker first+last s%d (sign text, leaves) | twin %.4f, %.4f | arm %.4f, %.4f | arm / twin %.2f, %.2f | 6-step dense %.4f, %.4f (task 1801's clip, other box), arm / 6-step %.2f, %.2f | Console %.4f, %.4f | at or under Console: twin %s, %s; arm %s, %s | still-area measure twin %.4f arm %.4f"
+                 % (s, t[0], t[1], a[0], a[1], a[0] / t[0], a[1] / t[1], six[0], six[1], a[0] / six[0], a[1] / six[1], c[0], c[1],
+                    yn(t[0] <= c[0]), yn(t[1] <= c[1]), yn(a[0] <= c[0]), yn(a[1] <= c[1]),
+                    r["flt_crf23"]["base"]["on_own_mask"], r["flt_crf23"]["arm"]["on_own_mask"]))
+        T["first+last", "flt", s] = (t, a, c, six)
+    L.append("== detail at frames 0, 8, 24 on the exports: hair scale (3x3 Laplacian) and edge scale (gradient at half size), arm / twin ==")
+    for kind, _ in KINDS:
+        rat = {"hair": [], "edge": []}
+        for s in SEEDS:
+            r = R["%s s%d" % (kind, s)]
+            t, a = r["twin_export"], r["arm_export"]
+            hr = [x / y for x, y in zip(a["hair"], t["hair"])]
+            er = [x / y for x, y in zip(a["edge"], t["edge"])]
+            rat["hair"].append(hr); rat["edge"].append(er)
+            line = "detail %s s%d | hair twin %s arm %s, arm / twin %s | edge twin %s arm %s, arm / twin %s" % (
+                kind, s, " ".join("%.2f" % x for x in t["hair"]), " ".join("%.2f" % x for x in a["hair"]), " ".join("%.2f" % x for x in hr),
+                " ".join("%.2f" % x for x in t["edge"]), " ".join("%.2f" % x for x in a["edge"]), " ".join("%.2f" % x for x in er))
+            if "picture" in r:
+                p = r["picture"]
+                line += " | against the start picture (hair %.2f, edge %.2f): hair twin %s arm %s, edge twin %s arm %s" % (
+                    p["hair"], p["edge"], " ".join("%.2f" % (x / p["hair"]) for x in t["hair"]), " ".join("%.2f" % (x / p["hair"]) for x in a["hair"]),
+                    " ".join("%.2f" % (x / p["edge"]) for x in t["edge"]), " ".join("%.2f" % (x / p["edge"]) for x in a["edge"]))
+            L.append(line)
+        T[kind, "detail"] = {k: [sum(x[i] for x in v) / 3 for i in range(3)] for k, v in rat.items()}
+    L.append("== background stability (tt-project/t990/bgstab.py), arm against twin; judged ratio_own <= 1.10 where static_frac >= 10 % ==")
+    T["bg"] = []
+    if bg and os.path.exists(bg):
+        for ln in open(bg):
+            b = json.loads(ln)
+            ro, sf = b.get("ratio_own"), b.get("static_frac")
+            sfp = sf * 100 if sf is not None and sf <= 1 else sf
+            judged = sfp is not None and sfp >= 10 and ro is not None
+            L.append("background %s | ratio_own %s | static_frac %s %% | %s" % (
+                b["label"], "%.2f" % ro if ro is not None else "-", "%.1f" % sfp if sfp is not None else "-",
+                ("within 1.10: " + yn(ro <= 1.10)) if judged else "not judged (too little still background)"))
+            T["bg"].append((b["label"], ro, sfp, judged))
+    else:
+        L.append("background: not read")
+    L.append("== correction try, offline (rule committed before any clip, tt-project/t1815/RULE.txt: after the correction every frame 0-12 of the arm within 1.0 grey level of the raw twin) ==")
+    L.append("Flash's own serving rule is not known (no answer to note bbce8f8b289e47d7 yet); tried: the frame-0 fit the serving host uses for HyperFlow and LightX2V (luma fit of frame 0 on the start picture, inverted on every frame). It needs a start picture, so on text clips it has nothing to fit: there the clip stays as it is.")
+    for kind, _ in KINDS:
+        for s in SEEDS:
+            r = R["%s s%d" % (kind, s)]
+            t, a = r["twin_export"], r["arm_export"]
+            before = [x - y for x, y in zip(a["gray"][:13], t["gray"][:13])]
+            if "gray_corr" in a:
+                after = [x - y for x, y in zip(a["gray_corr"], t["gray"][:13])]
+                like = [x - y for x, y in zip(a["gray_corr"], t["gray_corr"])]
+                extra = " | fit a %.4f b %+.2f | both corrected, arm - twin: %s" % (a["fit0"][0], a["fit0"][1], f1(like))
+            else:
+                after, extra = before, " | no start picture: nothing to fit, after = before"
+            ok = all(abs(x) <= 1.0 for x in after)
+            orc = [x - y for x, y in zip(a["gray_corr_twin0"], t["gray"][:13])]
+            L.append("correction %s s%d | before: %s | after: %s | flattened: %s%s | best any constant gain + offset could do (fitted on the twin's frame 0, not available to serving): %s, flattened: %s"
+                     % (kind, s, f1(before), f1(after), yn(ok), extra, f1(orc), yn(all(abs(x) <= 1.0 for x in orc))))
+            T[kind, "corr", s] = (ok, max(abs(x) for x in before), max(abs(x) for x in after), all(abs(x) <= 1.0 for x in orc))
+    return L, T
+
+
+def trade(sec, T):
+    L = ["== the trade in one table (Flash, card's 4-step grid, every forward dense, 10 s 1344x768, seeds 42-44; %s) ==" % OWN,
+         "kind | seconds twin -> arm (saved; arm over 8.0 s) | head dip, arm - twin, mean of 3 seeds, frames 0-12 | flicker arm / twin; under Console | detail arm / twin at 0, 8, 24 (hair; edge) | correction flattens the dip"]
+    for kind, _ in KINDS:
+        t = st.median(p["call"] for p in sec[kind, "twin"]); a = st.median(p["call"] for p in sec[kind, "arm"])
+        m, w, dips = T[kind, "dip"]
+        if kind == "text":
+            fl = [T[kind, "flt", s] for s in SEEDS]
+            flt = "%s; arm under Console: %s" % (" ".join("%.2f" % (x[1] / x[0]) for x in fl), " ".join(yn(x[1] <= x[2]) if x[2] else "-" for x in fl))
+        else:
+            fl = [T[kind, "flt", s] for s in SEEDS]
+            flt = "sign text %s, leaves %s; arm under Console: %s" % (
+                " ".join("%.2f" % (x[1][0] / x[0][0]) for x in fl), " ".join("%.2f" % (x[1][1] / x[0][1]) for x in fl),
+                " ".join(yn(x[1][0] <= x[2][0] and x[1][1] <= x[2][1]) for x in fl))
+        d = T[kind, "detail"]
+        c = [T[kind, "corr", s] for s in SEEDS]
+        L.append("%s | %.2f -> %.2f (%.2f; %+.2f) | %s (lowest %+.1f at frame %d) | %s | %s; %s | %s (largest gap before %.1f, after %.1f)"
+                 % (kind, t, a, t - a, a - TARGET, f1(m), m[w], w, flt, " ".join("%.2f" % x for x in d["hair"]), " ".join("%.2f" % x for x in d["edge"]),
+                    " ".join(yn(x[0]) for x in c), max(x[1] for x in c), max(x[2] for x in c)))
+    L.append(RAW)
+    return L
+
+
+if __name__ == "__main__" and sys.argv[1] == "all":
+    o, L, S = seconds(sys.argv[2])
+    P, T = pictures(sys.argv[3], sys.argv[4] if len(sys.argv) > 4 else None)
+    print("\n".join(trade(o, T)))
+    print("== seconds (job t1815a1-024749 on yyz2-d30u08; target 8.0 s) ==")
+    print("\n".join(S)); print("\n".join(L)); print("\n".join(P))
