@@ -115,3 +115,43 @@ Hand-off file: $TTP_RUN_DIR/result.json. Obligation o942: progress every 2 h (fi
   check (line 36) widened, LANE with links to /home/smarton/fasth3-t1876/{model,lx}, VENV=/home/smarton/fasth3-t1876/venv
   (model there has no text_encoder: the text state must come from yyz2-c21u08).
 - Still to do: times note, serving note, note-id progress note, padding read, R4 start, job j2, R5 sizing, sheet.
+
+## 15:30 PST: state after compaction 4 of run 7531 (read this first)
+- R3 first start (15:03 PST) FAILED at load 15:10 PST: `pipe.load_components(dtype={TNAME: bf16, default: fp32})` gave an
+  fp32 transformer; the guard refused it. Fix in ref1917.py: cast the whole transformer `.to(torch.bfloat16)` after the load.
+  Restarted as detach `t1917-r3b` on yyz2-c21u08 (pid 3703890, python 3704104, CPUS 40-63, 24 threads, OUT
+  `$T/ref-lxr-fl-s44-bf16`, T=/mnt/raid/smarton/fasth3-c21u08/cpu1917); forward 1 began 15:15:03 PST; noise sha equals the
+  device arm's. Check: `ttp detach --check --host yyz2-c21u08 --mirror tt-project/state/runs/7531 $T/detach/t1917-r3b`;
+  the forward-1 file is `$T/ref-lxr-fl-s44-bf16/forward00.pt`; progress in `progress.jsonl` / `run.log` there.
+- Cores: CPUs 40-63 on yyz2-c21u08 are the SMT siblings of task 1895's render cores 8-31 (no box has 24 free whole cores:
+  c21u08 0, d26u08 6 = CPUs 0,3-7 + 32,35-39, d30u08 2). Said in the times note of 15:28 PST with "say if R3 must leave
+  them"; say it in the hand-off too. yyz2-d26u08: Quad's tray test uses 33,34,56-63 until about 17:00 PST; task 1841 on 8-31.
+- Notes sent: times (15:13 PST, then 15:28 PST after the restart), serving dd94f5668f48b391 (reply to 2b6c5549fcdfea25),
+  ltx-rt-mac thread e507442db34a726d: FIRST e3208c33e6296f78, R1 3397962261a6da95, R1 (2) 88b710e35fd1b1bf, R2
+  84674ee2870f1220; before them 9d5c056fd3258c96 + fa299a315ec95ae9 (item) and 6edb6149eaefb97b (adapters).
+- Earlier record of the same stage (state it beside R3 forward 1): task 1876, LightX2V v1.3 start picture, seed 44, 107
+  frames, forward 1 velocity against the authors' fp32: device 40.16 % off, the authors' bf16 (partial cast) 14.01 %, ratio 2.87.
+- Item 4 (padding read, code only; NOT YET POSTED): device pads input_ids with id 0 to a rung (pipeline_minimax_h3.py
+  :1956-1969, rung list :477), true length in tags -> l_len (:5103); pad rows dropped, not masked: refiner windows
+  (transformer_minimax_h3.py:66-79, :515-530, prompt_len=l_len pipeline :5266), packed sequence gathers text rows [0,l_len)
+  (:2437-2438), tail pad masked by logical_n (attention_minimax_h3.py:858), encoder causal with attention_mask None
+  (:2052-2054). CPU (diffusers in the venv): no padding (modular_pipelines/minimax_h3/encoders.py:91-98, all-ones mask),
+  no mask in forward (models/transformers/transformer_minimax_h3.py:562-566, :653, :193-200, :310-316, :631). Same
+  treatment by design; that l_len == 2288 is to be checked in job j2.
+- R5 sizing (NOT YET POSTED, due 17:00 PST): recipe on record t1893/NOTES.md:131 + plan-j4.json (v1t, first + last, 243
+  frames, 4 small LCM forwards at 896x512, learned upscaler, 2 full; keys MINIMAX_H3_PROMPT_KEYFRAMES=0 SAMPLER=lcm
+  LOWRES_SCALE=2/3 LOWRES_UPSCALE=learned REFINE_STEPS=2 LOWRES_STEPS=4, num_inference_steps 5); 3 + 1 named in
+  t1906/NOTES.md:185; one pass of 4 "as served" on 12-13 (task 1777): which is served is open. ComfyUI rig on blx04
+  /home/smarton/fasth3/data/t1125 for start-picture 8 + 3 only (t1342/ref1342.py 22 frames, t1495/ref1495.py 243 frames on
+  d26u08). CPU fp32 24 threads: 4,503-5,060 s a small forward, 20,177-21,226 s a full one: 4 + 2 about 17 h, 18-19 h with
+  decode. Missing: first + last 4 + 2 driver, a CPU host, a device twin fed the CPU's noise. Not like for like: card is 8 + 3
+  from a start picture, LCM step noise differs (task 1490), ComfyUI full attention. Proposal: small-pass forward 1 fed the
+  same noise first (about 1.4 h fp32 + a bf16 twin) once a host has room.
+- R4 plan: task 1792's first + last request on both sides (yyz2-c21u08 /mnt/raid/smarton/fasth3-t1792: in/ex4-prompt.txt,
+  in/first.png, in/last.png, seed 42, 107 frames, noise-fl-s42/, ref-fl-s42/text-state.pt), adapter fl2v v1.3 both sides.
+  CPU on yyz2-d26u08 under /home/smarton/fasth3-t1917 (lane links to /home/smarton/fasth3-t1876/model and lx, VENV
+  /home/smarton/fasth3-t1876/venv): fp32 on CPUS 0,3-7,32,35-39 first; bf16 twin on the next box with room (c31u02 after
+  Quad's free note about 16:50 PST, or d30u08 when task 1895's renders leave). cpu1917.sh line 36 must accept the home folder.
+- Next device job j2 (yyz2-d30u08 broker, <= 600 s): ref2v capture-first free (`ROWS per-forward read R1 (3), set-ups:`),
+  fede (CPU embeds.pt from `ref1917.py --stage embeds`), ref2v-off (names the five defaults), fl107 free; record l_len.
+- Due: o942 progress by 16:50 PST; R5 sizing note by 17:00 PST; R3 time firmed by 16:15 PST.

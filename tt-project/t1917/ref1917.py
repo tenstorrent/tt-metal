@@ -438,6 +438,11 @@ if a.replay_only:
 elif a.transformer_dtype == "bfloat16":
     # task 1917: the transformer alone in bf16, every other part float32 (ref1517.py's bfloat16 option for Flash)
     pipe.load_components(**dict(load_kwargs, dtype={TNAME: torch.bfloat16, "default": torch.float32}))
+    if next(getattr(pipe, TNAME).parameters()).dtype != torch.bfloat16:
+        # this loader gave fp32 whatever the per-part dtype said (run of 15:03 PST 12-14): cast the whole transformer,
+        # which is what torch_dtype=bfloat16 does at load (stored bf16 back to bf16 is exact, stored fp32 is rounded)
+        getattr(pipe, TNAME).to(torch.bfloat16)
+        say(f"task 1917: {TNAME} came back fp32 from the loader; cast whole to bfloat16 after the load")
 else:
     pipe.load_components(**load_kwargs)
 must_have(pipe)
