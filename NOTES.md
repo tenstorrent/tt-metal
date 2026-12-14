@@ -87,7 +87,7 @@ Next steps, in order:
   landed note, moves the serve line only if the commit is the tip, sends sulphur the commit, then the SENT note.
   Markers and log: `/home/smarton/fasth3/data/flash-4dense-guard/post/`.
 
-## State at 20:12 PST 12-13: hand-off sent back once by the de-slop scan of the kit
+## State at 20:06 PST 12-13: hand-off sent back once by the de-slop scan of the kit
 - The scan named the kit under tt-project/t1823/ (not the code change). Changed, comments only (py_compile and bash -n
   pass; the files the device job ran are in commit 8ce3bb85495d): chain1823.sh lines 3 and 14, drive1823.py lines 180,
   231 and 1014, job1823.sh lines 31-32.
