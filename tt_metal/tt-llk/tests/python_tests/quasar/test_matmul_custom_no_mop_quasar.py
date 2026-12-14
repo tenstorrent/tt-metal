@@ -20,8 +20,9 @@ dest_acc x dimensions. Two things differ from that test, both forced by the arch
 Throttling is not swept: Quasar has no throttled MVMUL sequences, and the LLK API static_asserts
 THROTTLE_LEVEL == 0 (same on Wormhole).
 
-perf_matmul_custom_no_mop_quasar.py measures the plain sweep through the same runner, narrowed to the
-blocks the Quasar SDPA hands to matmul_block_no_mop.
+The transpose test adds B transposed by the unpacker, which is how the SDPA Q@K^T matmul calls
+matmul_block_no_mop. perf_matmul_custom_no_mop_quasar.py measures the plain and transpose sweeps
+through the same runner, narrowed to the blocks the Quasar SDPA hands to matmul_block_no_mop.
 """
 
 import pytest
@@ -81,6 +82,7 @@ from quasar.test_matmul_quasar import (
     matmul_golden_tile_layout,
     matmul_stimuli_spec,
     matmul_tile_shapes,
+    transpose_matmul_b_golden,
 )
 
 # The sweeps below use full 32x32 tiles; test_matmul_custom_no_mop_quasar_tiny covers the tiny shapes.
@@ -105,6 +107,7 @@ def _run_matmul_custom_no_mop(
     enable_2x_format: bool,
     boot_mode: BootMode,
     *,
+    unpack_transpose_faces=Transpose.No,
     is_perf=False,
     perf_report=None,
     run_types=None,
@@ -159,6 +162,12 @@ def _run_matmul_custom_no_mop(
             dimensions=input_B_dimensions,
         )
 
+    # The unpacker transposes B (faces and the elements within each face) on its way into SrcA.
+    if unpack_transpose_faces == Transpose.Yes:
+        src_B_golden = transpose_matmul_b_golden(
+            src_B_golden, formats.input_format, tile_cnt_B, input_B_dimensions
+        )
+
     formats_config = data_formats(
         input_format=formats.input_format,
         input_format_B=formats.input_format_B,
@@ -195,7 +204,7 @@ def _run_matmul_custom_no_mop(
             MATH_FIDELITY(math_fidelity),
             ENABLE_2X_FORMAT(enable_2x_format),
             DEST_SYNC(DEST_SYNC_MODE),
-            UNPACK_TRANS_FACES(Transpose.No),
+            UNPACK_TRANS_FACES(unpack_transpose_faces),
         ],
         runtimes=[
             CRK_TILE_DIMM(matmul_dims.ct_dim, matmul_dims.rt_dim, matmul_dims.kt_dim),
@@ -290,6 +299,48 @@ def test_matmul_custom_no_mop_quasar(
         input_B_dimensions,
         enable_2x_format=False,
         boot_mode=boot_mode,
+        is_perf=is_perf,
+        perf_report=perf_report,
+        run_types=run_types,
+        loop_factor=loop_factor,
+    )
+
+
+# B transposed by the unpacker, as the SDPA Q@K^T matmul runs it (transpose=true). Only unpack
+# changes; the no-MOP MVMUL stream is the same. Transpose does not depend on fidelity, so this is
+# LoFi only, as in test_matmul_quasar.
+MATMUL_NO_MOP_TRANSPOSE_SWEEP = {
+    **MATMUL_NO_MOP_SWEEP,
+    "math_fidelity": [MathFidelity.LoFi],
+    "unpack_transpose_faces": [Transpose.Yes],
+}
+
+
+@pytest.mark.quasar
+@parametrize(**MATMUL_NO_MOP_TRANSPOSE_SWEEP)
+def test_matmul_custom_no_mop_transpose_quasar(
+    math_fidelity,
+    formats,
+    dest_acc,
+    dimensions,
+    unpack_transpose_faces,
+    boot_mode=BootMode.DEFAULT,
+    *,
+    is_perf=False,
+    perf_report=None,
+    run_types=None,
+    loop_factor=1,
+):
+    input_A_dimensions, input_B_dimensions = dimensions
+    _run_matmul_custom_no_mop(
+        math_fidelity,
+        formats,
+        dest_acc,
+        input_A_dimensions,
+        input_B_dimensions,
+        enable_2x_format=False,
+        boot_mode=boot_mode,
+        unpack_transpose_faces=unpack_transpose_faces,
         is_perf=is_perf,
         perf_report=perf_report,
         run_types=run_types,
