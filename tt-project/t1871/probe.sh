@@ -29,6 +29,11 @@ n=$(wc -l < "$WATCH/rows.txt" 2>/dev/null || echo 0)
 r=$(sed -n 's/^rows.txt://p' "$D/handled.txt" 2>/dev/null | tail -1)
 [ "${n:-0}" -gt "${r:-0}" ] && new="$new rows.txt:$n"
 if [ -n "$new" ] && [ "$now" -ge "$nb" ]; then echo "t1871: arrived:$new"; exit 0; fi
+if git -C /home/smarton/fasth3/tt-metal merge-base --is-ancestor 51eee973fb44 origin/ltx-rt && \
+   [ "$(git -C /home/smarton/fasth3/tt-metal rev-parse origin/ltx-rt)" != "51eee973fb449df1c46e680ec9c3f71b4b3f0f6b" ]; then
+  echo "t1871: task 1846 reached ltx-rt; read its commit"
+  exit 0
+fi
 if [ "$bs" -gt 0 ] && [ "$now" -ge "$bs" ]; then echo "t1871: backstop reached; arrived:${new:- none}"; exit 0; fi
-echo "t1871: waiting for rows of tasks 1792 and 1841; task 1877 clip and task 1876 blocks"
+echo "t1871: waiting for task 1841 arm A's full voice result; task 1846 has not landed"
 exit 1

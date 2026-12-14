@@ -1,5 +1,19 @@
 # FastH3 task 1871: add the remaining Flash results to the hand-over file (notes only)
 
+## Run 7398, 07:05-07:09 PST 12-14: already-recorded all-block table; corrected timestamp
+
+- Wake probe names `T-blocks-all.md` and `.rule.json`; both arrived at 05:49-05:50 PST and were added to the hand-over
+  at commit 8ce85b1ee8f4 (05:50 PST), with the JSON path in handled.txt. No result is duplicated.
+- The hand-over line's `13:50` was UTC; corrected to `05:50` PST, as required by the task's home time zone. No figure
+  changed. Both main and tt-project/t1858 copies are synchronized and committed together.
+- Task 1841: arm A's forward 1 was saved at 04:20 PST (already recorded); `watch/rows.txt` remains 2 lines. At
+  07:06 PST forward 2 is at block 28/50, so its full render, decode and likeness are still out. Task 1846 is still
+  notes-only on its own branch (51eee973fb44), no code or device job; not on the current origin/ltx-rt tip
+  c1386094baad. Nothing to add for it.
+- Added the two all-block sidecar files to handled.txt so the corrected probe stops waking on recorded results.
+  No new outbound note is needed for a UTC-to-PST correction of an already delivered table; earlier prepared replies
+  remain for the allowed sender, which this worker's guard still refuses.
+
 ## Run 7380, 05:47 PST 12-14: false-positive wake; no hand-over change
 
 - The wake named `tt-project/t1883/RULE.txt` and `tt-project/t1883/rows/flicker-fair.txt`. Their measured results

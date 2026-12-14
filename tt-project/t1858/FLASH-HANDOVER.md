@@ -247,7 +247,7 @@ Roots: D = /home/smarton/fasth3/data, P = /home/smarton/fasth3/private. Device s
 - **measured** 4 forwards with a picture sheet, job j3 (same tree, load 55-60): 11.52 s with the floor, 12.18 s off (seeds 43, 44), twin 10.34 s. ROWS-floor.md:108-110.
 
 - **measured 04:55** Task 1876's LightX2V per-block read now has its first rule verdict. Case: hedgehog ex4 start picture, seed 44, 107 frames, 1344x768, forward 1 at sigma 1.0; our device tree bd5ff4ccf50e, yyz2-d30u08 jobs 152 (authors' noise / prompt / picture rows) and 161 (authors' fp32 block-0 inputs fed before block 0), both rc 0; authors' fp32 and bf16 CPU runs on yyz2-d26u08. Of the first 30 blocks, blocks 0-21 have all three arms; all 22 have ours/bf16 video-row error ratio >= 2.0 (range 4.40-10.00), so `RULE.txt` returns **same as Flash, final: True** for that rule. Block 0: fed arm 5.896381 % against the authors' fp32, authors' bf16 0.579358 % (ratio 10.18); same-noise arm 5.791514 %. Full-velocity video relative error ours 40.16 %, fed 40.022570 %, bf16 14.01 %; audio 11.56 %, fed 11.386180 %, bf16 4.03 %. Feeding the authors' inputs does not remove the excess; it arises inside the blocks from block 0 on. The magnitude is not identical to Flash: its block-0 ratio is 3.3, LightX2V's fed-arm ratio 10.2. Tables `/home/smarton/fasth3/data/lightx2v-block-read/RESULT.md` and `tables/T-blocks-first.{md,json,rule.json}`. The all-50-block table was still pending at this read; other seeds, later forwards and the operation inside a block are not tested, and no cause or fix is established.
-- **measured 13:50** Task 1876's all-blocks table is in (lightx2v-block-read/tables/T-blocks-all.json, .md, .rule.json; same case, forward 1): all 50 blocks have all three arms; ours/bf16 video-row error ratio is 2.99-10.00 (block 0 10.0, blocks 1-31 4.4-5.97, blocks 32-49 falling from 4.96 to 2.99); blocks 0-29 all >= 2, none <= 1.3. Rule verdict: **same as Flash, final: True**.
+- **measured 05:50** Task 1876's all-blocks table is in (lightx2v-block-read/tables/T-blocks-all.json, .md, .rule.json; same case, forward 1): all 50 blocks have all three arms; ours/bf16 video-row error ratio is 2.99-10.00 (block 0 10.0, blocks 1-31 4.4-5.97, blocks 32-49 falling from 4.96 to 2.99); blocks 0-29 all >= 2, none <= 1.3. Rule verdict: **same as Flash, final: True**.
 
 ## d. What is left toward 8.0 s
 
@@ -657,7 +657,7 @@ on ltx-rt (item g).
   yyz2-d26u08 (task 1876 NOTES-A at 03:04 PST); **not found 03:45**: no per-block comparison yet. The verdict on
   whether this matches Flash therefore remains pending, and no device job was run for this hand-over. **measured 04:55**
   The first-block rule verdict and fed-block-0 comparison have since arrived and are in item c; the all-50-block table
-  is still pending.
+  was still pending at that read. **measured 05:50** The all-50-block table has now arrived and is in item c; this wait is closed.
 - **not found 03:00** The recipe compare `/home/smarton/fasth3/private/flash-handover/SOL-RECIPE-COMPARE.md`: absent at
   02:58 PST; a question task writes it by about 03:40 PST (**guess 03:00**, the estimate in that order).
 - **measured 03:45** That recipe compare has arrived, written by task 1878 at 03:12 PST from records and code (no
@@ -679,6 +679,8 @@ on ltx-rt (item g).
 - **guess 01:35** The first + last + voice packet that ltx-rt-mac's note 95813a398c618a3c asks for: FastH3 task 1870
   answers it; task 1869 answered the clock part only (item c).
 - FastH3 task 1846: still queued, not begun. Its first step reads task 1843's result and stops if the dense attention
-  kernel is named as a port difference.
+  kernel is named as a port difference. **measured 07:09** No landing yet: the task's own branch is still notes-only
+  at 51eee973fb44, with no code or device job. Its record of 03:20 PST says the byte-equal split awaits ltx-rt-mac's
+  word; task 1843 names the dense attention op. No task-1846 commit is in the current remote ltx-rt tip c1386094baad.
 - FastH3 task 1851: done, nothing more to come.
 - The missing items of the section above.

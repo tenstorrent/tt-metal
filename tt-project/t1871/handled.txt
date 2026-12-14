@@ -39,3 +39,5 @@ rows.txt:2
 /home/smarton/fasth3/data/flash-authors-ref/rows/bf16-flicker/fl-console.txt
 /home/smarton/fasth3/data/flash-voice-authors/cmp-f1.json
 /home/smarton/fasth3/data/lightx2v-block-read/tables/T-blocks-all.json
+/home/smarton/fasth3/data/lightx2v-block-read/tables/T-blocks-all.md
+/home/smarton/fasth3/data/lightx2v-block-read/tables/T-blocks-all.rule.json
