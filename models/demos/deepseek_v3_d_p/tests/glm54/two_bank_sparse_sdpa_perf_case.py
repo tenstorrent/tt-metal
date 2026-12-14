@@ -6,6 +6,7 @@
 import functools
 import gc
 import time
+from unittest.mock import patch
 
 import numpy as np
 import pytest
@@ -50,6 +51,7 @@ from models.demos.deepseek_v3_d_p.utils.test_utils import read_sharded_rows
 SENTINEL = 0xFFFFFFFF
 FIRST_GROUP = (1, 2)  # L1 owns the top-k set and L2 reuses it.
 LOOP_LAYERS = FIRST_GROUP
+LOOP_PAIRS = (26, 27, 30, 31)  # First two full layers and their shared successors.
 CACHE_LAYERS = 5  # Two pairs plus a spare slot for every case.
 KV_FORMAT = "scaled_fp8"
 CAPTURE_MODEL = "glm_5_3"
@@ -137,10 +139,12 @@ def _device_tensors(t: ttnn.Tensor) -> list[torch.Tensor]:
 
 
 def two_bank_config(capacity: int, layer_ids=FIRST_GROUP):
-    """Use the reduced stack for L1/L2. For pretrained IDs, set the loop bounds and roles to match the test groups."""
+    """Keep the production loop for LOOP_PAIRS. Adapt the bounds for borrowed layer IDs."""
     if layer_ids == FIRST_GROUP:
         return glm54_reduced_config(capacity)
     config = glm_5_4_hf_config(capacity)
+    if layer_ids == LOOP_PAIRS:
+        return config
     types = list(config.indexer_types)
     for layer, kind in zip(layer_ids, ("full", "shared", "full", "shared")):
         types[layer] = kind
@@ -204,7 +208,7 @@ def topk_from_device(mesh_device, topk: ttnn.Tensor, start: int) -> np.ndarray:
 class TwoBankSparseSdpaPerfCase:
     """Set up one or two full/shared pairs over a single user's KV cache.
 
-    Each pair shares a pass-1 top-k set. The last pair supplies the timed input.
+    Each pair shares a pass-1 top-k set. Both 1M pairs use the same top-k profile.
     For GLM-5.3 captures, the full layer uses pretrained weights. Its captured input
     stands in for both pass-2 inputs. Shared layers use random weights.
 
@@ -560,8 +564,10 @@ class TwoBankSparseSdpaPerfCase:
 
         mla._kv_send, index.joint_for = recording_send, recording_joint_for
         try:
-            free(step())
+            with patch.object(index, "start_chunk", wraps=index.start_chunk) as start_chunk:
+                free(step())
             ttnn.synchronize_device(self.mesh)
+            assert start_chunk.call_count == int(role == "first_full"), f"{role}: {start_chunk.call_count} chunk starts"
         finally:
             del mla._kv_send, index.joint_for
         got = (parts[0] if parts else None, built[0] if len(built) == 1 else built)
