@@ -93,8 +93,9 @@ void bind_common(nb::module_& mod) {
             Resolve the CCL topology (Ring or Linear) for one axis of the mesh device.
 
             Returns ``Ring`` only when ``fabric_config`` wraps ``cluster_axis`` (``FABRIC_1D_RING``, or a 2-D torus
-            config that names that axis) and the closing link along that axis is wired on this mesh; otherwise
-            ``Linear``. Unlike ``get_usable_topology`` it needs no tensor.
+            config that wraps the direction the axis runs along: ``TORUS_X`` east/west, ``TORUS_Y`` north/south) and
+            the closing link along that axis is wired on this mesh; otherwise ``Linear``, also under ``MGD_DEFAULT``.
+            Unlike ``get_usable_topology`` it needs no tensor.
 
             Args:
                 mesh_device (ttnn.MeshDevice): The mesh device the CCL runs on.

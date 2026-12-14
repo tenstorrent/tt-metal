@@ -122,27 +122,30 @@ def test_get_topology_matches_the_ops(
         assert_quality(expected[..., 32 * k : 32 * (k + 1)], ttnn.to_torch(chip).float(), pcc=0.999, ccc=0.999)
 
 
-# The (4, 8) view of an (8, 4) Galaxy is rotated: TORUS_X (east/west) wraps view axis 0, TORUS_Y view axis 1.
-_FABRICS = [
-    (ttnn.FabricConfig.FABRIC_1D, [Linear, Linear]),
-    (ttnn.FabricConfig.FABRIC_2D, [Linear, Linear]),
-    (ttnn.FabricConfig.FABRIC_2D_TORUS_X, [Ring, Linear]),
-    (ttnn.FabricConfig.FABRIC_2D_TORUS_Y, [Linear, Ring]),
-]
+# The fabric axes each config wraps: axis 0 runs north/south (TORUS_Y), axis 1 east/west (TORUS_X).
+_WRAPS = {
+    ttnn.FabricConfig.FABRIC_1D: (),
+    ttnn.FabricConfig.FABRIC_2D: (),
+    ttnn.FabricConfig.FABRIC_2D_TORUS_X: (1,),
+    ttnn.FabricConfig.FABRIC_2D_TORUS_Y: (0,),
+    ttnn.FabricConfig.FABRIC_2D_TORUS_XY: (0, 1),
+}
 
 
-@pytest.mark.parametrize("mesh_device", [_GALAXY], indirect=True)
+@pytest.mark.parametrize("mesh_device", [(4, 8), (8, 4)], ids=["4x8", "8x4"], indirect=True)
 @pytest.mark.parametrize(
-    ("device_params", "topologies"),
-    [({"fabric_config": fabric}, topologies) for fabric, topologies in _FABRICS],
-    ids=["fabric_1d", "fabric_2d", "torus_x", "torus_y"],
-    indirect=["device_params"],
+    "device_params",
+    [{"fabric_config": fabric} for fabric in _WRAPS],
+    ids=["fabric_1d", "fabric_2d", "torus_x", "torus_y", "torus_xy"],
+    indirect=True,
 )
-def test_default_topology_is_the_fabric_one(mesh_device: ttnn.MeshDevice, topologies) -> None:
-    """With no topology the manager takes the fabric's per axis: never Ring on an axis the fabric leaves open, so
-    FABRIC_1D runs Linear even on the ring-wired 8-chip axis."""
-    manager = CCLManager(mesh_device)
-    assert [manager.get_topology(axis) for axis in (0, 1)] == topologies
+def test_default_topology_is_the_fabric_one(mesh_device: ttnn.MeshDevice) -> None:
+    """With no topology the manager takes the fabric's per axis: Ring only on an axis the fabric wraps, so FABRIC_1D
+    runs Linear even on the ring-wired 8-chip axis. A view shaped as the fabric transposed swaps the two axes."""
+    rotated = tuple(mesh_device.shape) != tuple(ttnn._ttnn.multi_device.SystemMeshDescriptor().shape())
+    wraps = _WRAPS[ttnn.get_fabric_config(mesh_device)]
+    expected = [Ring if (1 - axis if rotated else axis) in wraps else Linear for axis in (0, 1)]
+    assert [CCLManager(mesh_device).get_topology(axis) for axis in (0, 1)] == expected
 
 
 @pytest.mark.parametrize("mesh_device", [(1, 1), (1, 8)], indirect=True)
@@ -157,3 +160,14 @@ def test_manager_without_fabric(mesh_device: ttnn.MeshDevice, topology) -> None:
 def test_axis_topology_refuses_an_axis_the_mesh_lacks(mesh_device: ttnn.MeshDevice, expect_error) -> None:
     with expect_error(RuntimeError, "out of range"):
         ttnn.get_axis_topology(mesh_device, ttnn.get_fabric_config(mesh_device), 2)
+
+
+def test_wrap_check_refuses_a_1d_mesh(expect_error) -> None:
+    ttnn.set_fabric_config(ttnn.FabricConfig.FABRIC_1D_RING, ttnn.FabricReliabilityMode.STRICT_INIT)
+    mesh_device = ttnn.open_mesh_device(ttnn.MeshShape(8))
+    try:
+        with expect_error(RuntimeError, "needs a 2-D mesh"):
+            ttnn.get_axis_topology(mesh_device, ttnn.FabricConfig.FABRIC_1D_RING, 0)
+    finally:
+        ttnn.close_mesh_device(mesh_device)
+        ttnn.set_fabric_config(ttnn.FabricConfig.DISABLED)

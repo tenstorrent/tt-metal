@@ -175,6 +175,7 @@ size_t l1_small_floor_address(const tt::tt_metal::distributed::MeshDevice& mesh_
 bool is_axis_wrap_wired(const tt::tt_metal::distributed::MeshDevice& mesh_device, uint32_t axis) {
     const auto& mesh_view = mesh_device.get_view();
     const auto& mesh_shape = mesh_view.shape();
+    TT_FATAL(axis < mesh_shape.dims(), "Cluster axis {} is out of range for mesh shape {}", axis, mesh_shape);
     // A 2-device axis would close on the link it already uses, so it stays open and never rings.
     if (!tt::tt_fabric::is_genuine_torus_dim(mesh_shape[axis])) {
         return false;
@@ -202,8 +203,8 @@ tt::tt_fabric::Topology get_axis_topology(
     // Whether the fabric wraps this axis into a ring/torus.
     bool axis_can_wrap;
     if (::tt::tt_fabric::is_2d_fabric_config(fabric_config)) {
-        // The torus flags name fabric directions (TORUS_X east/west, TORUS_Y north/south). A view axis can run
-        // either way (a rotated Galaxy view swaps them), so take its direction from its first hop.
+        // The torus flags name fabric directions (TORUS_X east/west, TORUS_Y north/south). A straight view axis runs
+        // one way, either one (a rotated Galaxy view swaps them), so take its direction from its first hop.
         const auto& mesh_view = mesh_device.get_view();
         const auto nodes =
             axis == 0 ? mesh_view.get_fabric_node_ids_on_column(0) : mesh_view.get_fabric_node_ids_on_row(0);
@@ -214,8 +215,9 @@ tt::tt_fabric::Topology get_axis_topology(
                                                        directions.front() == tt::tt_fabric::eth_chan_directions::WEST);
         const auto axis_torus =
             east_west ? tt::tt_fabric::FabricConfig::FABRIC_2D_TORUS_X : tt::tt_fabric::FabricConfig::FABRIC_2D_TORUS_Y;
-        axis_can_wrap = !directions.empty() && (fabric_config == axis_torus ||
-                                                fabric_config == tt::tt_fabric::FabricConfig::FABRIC_2D_TORUS_XY);
+        axis_can_wrap =
+            !directions.empty() && is_axis_straight(mesh_device, axis) &&
+            (fabric_config == axis_torus || fabric_config == tt::tt_fabric::FabricConfig::FABRIC_2D_TORUS_XY);
     } else {
         axis_can_wrap = fabric_config == tt::tt_fabric::FabricConfig::FABRIC_1D_RING;
     }
