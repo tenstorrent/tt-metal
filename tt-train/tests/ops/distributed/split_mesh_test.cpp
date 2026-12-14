@@ -41,7 +41,7 @@ xt::xarray<float> slice_ref(const xt::xarray<float>& x, std::size_t dim, std::si
     return xt::strided_view(x, sv);
 }
 
-class SplitMeshTest : public ttml::test_utils::Mesh1x2SuiteFixture {
+class Mesh1x2SplitTest : public ttml::test_utils::Mesh1x2SuiteFixture {
 protected:
     void TearDown() override {
         if (ttml::test_utils::system_supports_mesh(mesh_shape())) {
@@ -52,7 +52,7 @@ protected:
 
 }  // namespace
 
-TEST_F(SplitMeshTest, FullAndPartialSplitPerShardMatchSingleDeviceAndKeepTopology) {
+TEST_F(Mesh1x2SplitTest, FullAndPartialSplitPerShardMatchSingleDeviceAndKeepTopology) {
     auto& device = autograd::ctx().get_device();
     ASSERT_EQ(device.num_devices(), kNumDevices);
 
