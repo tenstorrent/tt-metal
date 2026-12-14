@@ -1,6 +1,8 @@
 # SPDX-FileCopyrightText: © 2026 Tenstorrent AI ULC
 # SPDX-License-Identifier: Apache-2.0
 
+from dataclasses import dataclass
+
 import pytest
 import torch
 from helpers.format_config import DataFormat
@@ -8,6 +10,7 @@ from helpers.golden_generators import WhereGolden, get_golden_generator
 from helpers.llk_params import (
     ApproximationMode,
     DataCopyType,
+    DestAccumulation,
     MathOperation,
     PerfRunType,
     UnpackerEngine,
@@ -16,6 +19,7 @@ from helpers.llk_params import (
 )
 from helpers.param_config import (
     QuasarSfpuVariant,
+    _resolve_quasar_fpu_sfpu_variant,
     generate_quasar_sfpu_format_variants,
     input_output_formats,
     parametrize,
@@ -36,14 +40,18 @@ from helpers.test_variant_parameters import (
     TILE_COUNT,
     UNPACKER_ENGINE_SEL,
     VECTOR_MODE,
+    TemplateParameter,
 )
+from helpers.tile_constants import MAX_TILE_ELEMENTS
 from helpers.utils import passed_test
 
 FACE_SIZE = 16 * 16
+# Each result tile stages three operand tiles (condition, true_val, false_val) into one Dest section.
+OPERAND_TILES_PER_RESULT = 3
 
 # Map each VectorMode to the set of face indices the LLK dispatch processes.
-# Faces outside the set keep whatever the producer left in Dest (the cond tile
-# in this test), so the per-mode assertion is restricted to processed faces.
+# Faces outside the set keep what Dest held before SFPU ran: the cond tile when
+# SFPU_WHERE_OUT_TILE == 0 (not asserted), else cleared Dest (asserted to be 0).
 _PROCESSED_FACES = {
     VectorMode.None_: (0,),
     VectorMode.R: (0, 1),
@@ -60,14 +68,64 @@ def _processed_face_mask(vector_mode: VectorMode, num_faces: int) -> torch.Tenso
     return mask
 
 
-def get_valid_formats_dest_acc():
+def _assert_unprocessed_faces_cleared(
+    res_tensor: torch.Tensor, mask: torch.Tensor, out_tile: int
+) -> None:
+    """With a separate out tile, faces ``vector_mode`` skips must still read 0."""
+    if out_tile != 0:
+        assert torch.all(
+            res_tensor[~mask] == 0
+        ), "Faces outside vector_mode are not cleared"
+
+
+def _with_fpu_routes_for_16bit_input(variants, *, include_32bit_dest_fpu_route):
+    """Add the FPU A2D datacopy routes beside each 16-bit Unpack-to-Dest variant.
+
+    The shared resolver prefers direct Unpack-to-Dest and keeps one route per SFPU state,
+    so a 16-bit input never stages through SrcA. Production `where` on a bf16 operand
+    (copy_tile) takes the FPU route, as the Wormhole/Blackhole test does:
+    * 16-bit Dest: SrcA -> MOVA2D.
+    * 32-bit Dest (fp32 dest acc), when `include_32bit_dest_fpu_route`: SrcA -> ELWADD,
+      which needs the binary unpack configure and the dummy SrcB dvalid.
+    Float32 inputs keep only Unpack-to-Dest, the route production uses for them.
+    """
+    wide_dest = (
+        [(DestAccumulation.Yes, DataFormat.Float32)]
+        if include_32bit_dest_fpu_route
+        else []
+    )
+    swept = []
+    for variant in variants:
+        swept.append(variant)
+        if variant.unpack_to_dest and not variant.unpack_dst.is_32_bit():
+            for dest_acc, dest_format in [
+                (variant.dest_acc, variant.unpack_dst)
+            ] + wide_dest:
+                fpu_variant = _resolve_quasar_fpu_sfpu_variant(
+                    variant.formats, dest_acc, dest_format
+                )
+                if fpu_variant is not None and fpu_variant not in swept:
+                    swept.append(fpu_variant)
+    return swept
+
+
+def get_valid_formats_dest_acc(*, include_32bit_dest_fpu_route=False):
+    """Float16_b/Float32 `where` variants, with the FPU routes for the Float16_b input.
+
+    The 32-bit Dest FPU route (Float16_b SrcA at dest_acc=Yes) is opt-in: its
+    multi-tile ids stall on the Quasar perf model, tracked in
+    https://github.com/tenstorrent/tt-metal/issues/69561.
+    """
     formats = input_output_formats(
         [
             DataFormat.Float16_b,
             DataFormat.Float32,
         ]
     )
-    return generate_quasar_sfpu_format_variants(MathOperation.SfpuWhere, formats)
+    return _with_fpu_routes_for_16bit_input(
+        generate_quasar_sfpu_format_variants(MathOperation.SfpuWhere, formats),
+        include_32bit_dest_fpu_route=include_32bit_dest_fpu_route,
+    )
 
 
 # Perf keeps VectorMode.RC (full-tile throughput) and None_ (1-face SFPU path).
@@ -75,6 +133,45 @@ def get_valid_formats_dest_acc():
 # Lists (not tuples): helpers.param_config.parametrize treats a tuple as one value.
 PERF_SFPU_WHERE_VECTOR_MODES = [VectorMode.RC, VectorMode.None_]
 PERF_SFPU_WHERE_TEST_CASES = ["mixed"]
+# Shared by the functional and perf sweeps; the Wormhole/Blackhole perf shapes. 4 and 8
+# result tiles, one Dest section each, so both walk the Dest banks.
+SFPU_WHERE_INPUT_DIMENSIONS = [[64, 64], [128, 64]]
+
+# Dest tile (relative to DST_INDEX) that where writes and PACK reads when it is not in0.
+SFPU_WHERE_SEPARATE_OUT_TILE = 3
+
+
+@dataclass
+class SFPU_WHERE_OUT_TILE(TemplateParameter):
+    """Compile-time output tile relative to `DST_INDEX`; 0 writes the result over the condition tile."""
+
+    out_tile: int = 0
+
+    def convert_to_cpp(self) -> str:
+        return f"#define SFPU_WHERE_OUT_TILE {self.out_tile}u"
+
+
+# Sentinel byte of the canary result tile; clear_result_buffer's default, which the --bit-exact-runs re-runs also use.
+_RESULT_CANARY_BYTE = 0xA5
+
+
+class _ResultCanaryStimuli(StimuliConfig):
+    """StimuliConfig whose result region ends in one canary tile past the result tiles.
+
+    The whole result region is filled with a sentinel after the inputs are written, so the
+    canary still holds it after the run unless the kernel packs more tiles than the test
+    allocated.
+    """
+
+    def write(self, location: str = "0,0"):
+        super().write(location)
+        self.clear_result_buffer(location, fill_byte=_RESULT_CANARY_BYTE)
+        self.location = location
+
+    def canary_untouched(self) -> bool:
+        raw = self.collect_raw_result_bytes(self.location)
+        canary = raw[len(raw) - len(raw) // self.tile_count_res :]
+        return set(canary) == {_RESULT_CANARY_BYTE}
 
 
 def _build_condition_for_test_case(
@@ -103,11 +200,14 @@ def _run_where_quasar(
     loop_factor=1,
     is_perf=False,
     perf_report=None,
+    out_tile=0,
 ):
     """
-    Shared body of the Quasar ternary `where` tests: stage the three 32x32 operand tiles (condition, true_val,
-    false_val; same torch dtype as the variant's input format) in `buffer_A`, run the SFPU `where` kernel over the
-    faces selected by `vector_mode`, and compare the processed faces with `WhereGolden`.
+    Shared body of the Quasar ternary `where` tests: for each 32x32 result tile, stage its three operand tiles
+    (condition, true_val, false_val; same torch dtype as the variant's input format) back to back in `buffer_A`,
+    run the SFPU `where` kernel over the faces selected by `vector_mode` (result written to Dest tile `out_tile` of
+    its section, 0 = in place over the condition tile), and compare the processed faces of every result tile with
+    `WhereGolden`. With a separate out tile the unprocessed faces of every result tile must read 0.
 
     `twos_complement` stages Int32 words as raw two's complement (what Dest holds in production) instead of the
     default sign-magnitude. `bit_exact` compares with `torch.equal` instead of the format tolerance check.
@@ -115,9 +215,15 @@ def _run_where_quasar(
     formats = format_variant.formats
     dest_acc = format_variant.dest_acc
 
-    tile_cnt_single = 1
-    src_A = torch.cat([condition, true_val, false_val])
-    tile_cnt_A = tile_cnt_single * 3
+    tile_cnt_res = condition.numel() // MAX_TILE_ELEMENTS
+    src_A = torch.cat(
+        [
+            operand[tile * MAX_TILE_ELEMENTS : (tile + 1) * MAX_TILE_ELEMENTS]
+            for tile in range(tile_cnt_res)
+            for operand in (condition, true_val, false_val)
+        ]
+    )
+    tile_cnt_A = tile_cnt_res * OPERAND_TILES_PER_RESULT
     num_faces = 4
 
     torch_format_out = format_dict[formats.output_format]
@@ -145,23 +251,26 @@ def _run_where_quasar(
             ),
             DEST_SYNC(),
             VECTOR_MODE(vector_mode),
+            SFPU_WHERE_OUT_TILE(out_tile),
         ],
         "runtimes": [
-            TILE_COUNT(tile_cnt_A),
+            # Result tiles: perf normalizes per result tile, as on Wormhole/Blackhole.
+            TILE_COUNT(tile_cnt_res),
             NUM_FACES(num_faces),
             TEST_FACE_DIMS(),
             DEST_INDEX(0),
             LOOP_FACTOR(loop_factor),
         ],
-        "variant_stimuli": StimuliConfig(
+        # Functional runs allocate one canary tile past the result tiles; perf keeps the plain layout.
+        "variant_stimuli": (StimuliConfig if is_perf else _ResultCanaryStimuli)(
             src_A,
             formats.input_format,
             src_B_dummy,
             formats.input_format,
             formats.output_format,
             tile_count_A=tile_cnt_A,
-            tile_count_B=tile_cnt_single,
-            tile_count_res=1,
+            tile_count_B=tile_cnt_res,
+            tile_count_res=tile_cnt_res if is_perf else tile_cnt_res + 1,
             num_faces=num_faces,
             twos_complement=twos_complement,
         ),
@@ -181,6 +290,10 @@ def _run_where_quasar(
         return
 
     res_from_L1 = configuration.run().result
+    assert (
+        configuration.variant_stimuli.canary_untouched()
+    ), f"Kernel packed past the {tile_cnt_res} result tile(s)"
+    res_from_L1 = res_from_L1[: len(res_from_L1) * tile_cnt_res // (tile_cnt_res + 1)]
 
     if bit_exact:
         # Checked after run(): under --compile-producer the golden is a dummy and run() ends the test after the build.
@@ -194,7 +307,7 @@ def _run_where_quasar(
     ), "Result tensor and golden tensor are not of the same length"
 
     res_tensor = torch.tensor(res_from_L1, dtype=torch_format_out)
-    mask = _processed_face_mask(vector_mode, num_faces)
+    mask = _processed_face_mask(vector_mode, num_faces).repeat(tile_cnt_res)
     if bit_exact:
         assert torch.equal(
             golden_tensor[mask], res_tensor[mask]
@@ -203,6 +316,7 @@ def _run_where_quasar(
         assert passed_test(
             golden_tensor[mask], res_tensor[mask], formats.output_format
         ), "Assert against golden failed"
+    _assert_unprocessed_faces_cleared(res_tensor, mask, out_tile)
 
 
 @pytest.mark.quasar
@@ -210,39 +324,44 @@ def _run_where_quasar(
     format_variant=get_valid_formats_dest_acc(),
     test_case=runtime(["mixed", "all_ones", "all_zeros"]),
     vector_mode=[VectorMode.None_, VectorMode.R, VectorMode.C, VectorMode.RC],
+    input_dimensions=runtime(SFPU_WHERE_INPUT_DIMENSIONS),
 )
 def test_sfpu_ternary_quasar(
     format_variant,
     test_case,
     vector_mode,
+    input_dimensions,
     *,
     run_types=(PerfRunType.L1_TO_L1,),
     loop_factor=1,
     is_perf=False,
     perf_report=None,
+    out_tile=0,
 ):
     """
     Test ternary `where(condition, true_val, false_val) -> output` on Quasar.
 
-    The C++ test source packs 3 input tiles (condition, true_val, false_val)
-    into `buffer_A`, datacopies them into DEST at tile indices 0, 1, 2, then
-    runs the SFPU `where` kernel over the faces selected by `vector_mode`,
-    writing output to DEST tile 0. PACK writes DEST tile 0 out to `buffer_Res`.
+    For each result tile of `input_dimensions`, the C++ test source stages its
+    3 operand tiles (condition, true_val, false_val) from `buffer_A` into DEST
+    tiles 0, 1, 2 of one Dest section, runs the SFPU `where` kernel over the
+    faces selected by `vector_mode`, writing output to DEST tile `out_tile`
+    (0 = in place over the condition tile), and PACK writes that tile to
+    `buffer_Res`. Each result tile takes its own section, so the sweep walks
+    both Dest banks.
 
     Variants cover `mixed` / `all_ones` / `all_zeros` condition regimes — the
     last two pin the selector to a single branch so format issues on either
     side show up in isolation. `vector_mode` covers all four face-selection
-    modes; unprocessed faces are excluded from the golden assertion since
-    Dest retains the producer-written data there.
+    modes; unprocessed faces are excluded from the golden assertion since they
+    keep the cond tile (`out_tile` 0) or cleared Dest (`out_tile` != 0), which
+    is asserted to read 0.
     """
     assert isinstance(format_variant, QuasarSfpuVariant)
     formats = format_variant.formats
-    dest_acc = format_variant.dest_acc
-    input_dimensions = [32, 32]
     torch_format_in = format_dict[formats.input_format]
 
     torch.manual_seed(42)
-    src_cond_raw, tile_cnt_single, _, _ = generate_stimuli(
+    src_cond_raw, _, _, _ = generate_stimuli(
         stimuli_format_A=formats.input_format,
         input_dimensions_A=input_dimensions,
         stimuli_format_B=formats.input_format,
@@ -279,100 +398,73 @@ def test_sfpu_ternary_quasar(
         loop_factor=loop_factor,
         is_perf=is_perf,
         perf_report=perf_report,
+        out_tile=out_tile,
     )
 
 
 @pytest.mark.quasar
 @parametrize(
-    format_variant=get_valid_formats_dest_acc()[:3],
+    format_variant=get_valid_formats_dest_acc(),
+    test_case=runtime(["mixed", "all_ones", "all_zeros"]),
+    vector_mode=[VectorMode.None_, VectorMode.R, VectorMode.C, VectorMode.RC],
+    input_dimensions=runtime(SFPU_WHERE_INPUT_DIMENSIONS),
+)
+def test_sfpu_ternary_out_tile_quasar(
+    format_variant, test_case, vector_mode, input_dimensions
+):
+    """Same checks as `test_sfpu_ternary_quasar`, with where writing a separate Dest tile."""
+    test_sfpu_ternary_quasar(
+        format_variant,
+        test_case,
+        vector_mode,
+        input_dimensions,
+        out_tile=SFPU_WHERE_SEPARATE_OUT_TILE,
+    )
+
+
+@pytest.mark.quasar
+@parametrize(
+    format_variant=get_valid_formats_dest_acc(include_32bit_dest_fpu_route=True),
     vector_mode=[VectorMode.None_, VectorMode.R, VectorMode.C, VectorMode.RC],
 )
-def test_sfpu_where_mcw_quasar(format_variant, vector_mode):
+def test_sfpu_where_mcw_quasar(format_variant, vector_mode, out_tile=0):
     """
     Deterministic where test — alternating 0/1 condition pattern with
     known true/false scalars (2 and 11) for easy debugging.
 
-    Runs through the same C++ harness as `test_sfpu_ternary_quasar`. The test uses
-    Dest index 0 because the unary Unpack-to-Dest API always starts at Dest[0].
+    One result tile, run through `_run_where_quasar` like `test_sfpu_ternary_quasar`, so the
+    kernel's TILE_COUNT and the buffer tile counts come from the same operand data. The
+    test uses Dest index 0 because the unary Unpack-to-Dest API always starts at Dest[0].
     """
     assert isinstance(format_variant, QuasarSfpuVariant)
-    formats = format_variant.formats
-    dest_acc = format_variant.dest_acc
-    torch_format_in = format_dict[formats.input_format]
-    input_dimensions = [32, 32]
-    height, width = input_dimensions
+    torch_format_in = format_dict[format_variant.formats.input_format]
+    height, width = 32, 32
 
     pattern = torch.arange(height * width) % 2
-    condition = pattern.view(height, width).to(torch_format_in).flatten()
-    true_val = (torch.ones(height, width, dtype=torch_format_in) * 2).flatten()
-    false_val = (torch.ones(height, width, dtype=torch_format_in) * 11).flatten()
+    condition = pattern.to(torch_format_in)
+    true_val = torch.full((height * width,), 2, dtype=torch_format_in)
+    false_val = torch.full((height * width,), 11, dtype=torch_format_in)
 
-    tile_cnt_single = 1
-    src_A = torch.cat([condition, true_val, false_val])
-    tile_cnt_A = tile_cnt_single * 3
-    num_faces = 4
-
-    generate_golden = get_golden_generator(WhereGolden)
-    golden_tensor = generate_golden(condition, true_val, false_val)
-    torch_format_out = format_dict[formats.output_format]
-    golden_tensor = golden_tensor.to(torch_format_out)
-
-    unpack_to_dest = format_variant.unpack_to_dest
-    src_B_dummy = torch.zeros_like(condition)
-
-    test_config_kwargs = {
-        "test_name": "sources/quasar/sfpu_where_quasar_test.cpp",
-        "formats": formats,
-        "templates": [
-            MATH_OP(mathop=MathOperation.SfpuWhere),
-            APPROX_MODE(ApproximationMode.No),
-            DATA_COPY_TYPE(DataCopyType.A2D),
-            UNPACKER_ENGINE_SEL(
-                UnpackerEngine.UnpDest if unpack_to_dest else UnpackerEngine.UnpA
-            ),
-            DEST_SYNC(),
-            VECTOR_MODE(vector_mode),
-        ],
-        "runtimes": [
-            TILE_COUNT(tile_cnt_A),
-            NUM_FACES(num_faces),
-            TEST_FACE_DIMS(),
-            DEST_INDEX(0),
-            LOOP_FACTOR(1),
-        ],
-        "variant_stimuli": StimuliConfig(
-            src_A,
-            formats.input_format,
-            src_B_dummy,
-            formats.input_format,
-            formats.output_format,
-            tile_count_A=tile_cnt_A,
-            tile_count_B=tile_cnt_single,
-            tile_count_res=1,
-            num_faces=num_faces,
-        ),
-        "unpack_to_dest": unpack_to_dest,
-        "dest_acc": dest_acc,
-    }
-
-    configuration = create_test_or_perf_config(
-        is_perf=False,
-        run_types=(PerfRunType.L1_TO_L1,),
-        test_config_kwargs=test_config_kwargs,
+    _run_where_quasar(
+        format_variant,
+        vector_mode,
+        condition,
+        true_val,
+        false_val,
+        out_tile=out_tile,
     )
-    format_variant.apply_formats(configuration.formats_config)
 
-    res_from_L1 = configuration.run().result
 
-    assert len(res_from_L1) == len(
-        golden_tensor
-    ), "Result tensor and golden tensor are not of the same length"
-
-    res_tensor = torch.tensor(res_from_L1, dtype=torch_format_out)
-    mask = _processed_face_mask(vector_mode, num_faces)
-    assert passed_test(
-        golden_tensor[mask], res_tensor[mask], formats.output_format
-    ), "Assert against golden failed"
+@pytest.mark.quasar
+@parametrize(
+    format_variant=get_valid_formats_dest_acc(include_32bit_dest_fpu_route=True),
+    vector_mode=[VectorMode.None_, VectorMode.R, VectorMode.C, VectorMode.RC],
+)
+def test_sfpu_where_mcw_out_tile_quasar(format_variant, vector_mode):
+    """Same checks as `test_sfpu_where_mcw_quasar` (half the lanes take the false branch), with where writing a separate Dest tile."""
+    test_sfpu_where_mcw_quasar(
+        format_variant, vector_mode, out_tile=SFPU_WHERE_SEPARATE_OUT_TILE
+    )
 
 
 # Int32 where. The SFPU must load/store Dest as INT32; the float load/store mode would round values above
@@ -430,7 +522,7 @@ def _int32_where_operand(seed: int, num_elements: int) -> torch.Tensor:
     test_case=runtime(["mixed", "all_ones", "all_zeros", "large_cond", "int_min_cond"]),
     vector_mode=[VectorMode.None_, VectorMode.R, VectorMode.C, VectorMode.RC],
 )
-def test_sfpu_ternary_int32_quasar(format_variant, test_case, vector_mode):
+def test_sfpu_ternary_int32_quasar(format_variant, test_case, vector_mode, out_tile=0):
     """
     Ternary `where(condition, true_val, false_val)` on Int32 data (condition, true and false values all Int32).
 
@@ -472,4 +564,23 @@ def test_sfpu_ternary_int32_quasar(format_variant, test_case, vector_mode):
         false_val,
         twos_complement=True,
         bit_exact=True,
+        out_tile=out_tile,
+    )
+
+
+@pytest.mark.quasar
+@parametrize(
+    format_variant=generate_quasar_sfpu_format_variants(
+        MathOperation.SfpuWhere, input_output_formats([DataFormat.Int32], same=True)
+    ),
+    test_case=runtime(["mixed", "all_ones", "all_zeros", "large_cond", "int_min_cond"]),
+    vector_mode=[VectorMode.None_, VectorMode.R, VectorMode.C, VectorMode.RC],
+)
+def test_sfpu_ternary_int32_out_tile_quasar(format_variant, test_case, vector_mode):
+    """Same checks as `test_sfpu_ternary_int32_quasar`, with where writing a separate Dest tile."""
+    test_sfpu_ternary_int32_quasar(
+        format_variant,
+        test_case,
+        vector_mode,
+        out_tile=SFPU_WHERE_SEPARATE_OUT_TILE,
     )

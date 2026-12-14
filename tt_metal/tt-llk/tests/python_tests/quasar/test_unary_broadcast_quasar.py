@@ -100,9 +100,14 @@ def _wide_range_spec(fmt: DataFormat):
     """Return a ``StimuliSpec`` with a wider-than-default range for 32-bit formats.
 
     The exact bounds are arbitrary but chosen to stress-test with a broader
-    range of values than the generator defaults provide.  Non-32-bit formats
-    return ``None`` so the generator falls back to its own defaults.
+    range of values than the generator defaults provide.  UInt16 is pinned to its
+    full range: it rides the Int16 container, so 0x8000 and above are the values a
+    signed path could corrupt.  The default reaches them too, but only because it
+    clamps an int32-sized range to 16 bits.  Other non-32-bit formats return
+    ``None`` so the generator falls back to its own defaults.
     """
+    if fmt == DataFormat.UInt16:
+        return StimuliSpec.uniform(low=0, high=65535)
     if not fmt.is_32_bit():
         return None
     if fmt.is_integer():
@@ -117,6 +122,9 @@ UNARY_BROADCAST_FORMATS = input_output_formats(
         DataFormat.Float16_b,
         DataFormat.Float32,
         DataFormat.Int32,
+        # Quasar has no UInt16 encoding in the unpacker, register files or packer, so UInt16
+        # rides the Int16 path end to end. UInt32 is not a Quasar DataFormat.
+        DataFormat.UInt16,
     ],
     same=True,  # input_fmt != output_fmt not tested, ISSUE: #47560
     # This test only runs input_fmt == output_fmt, so its MX pair carries both the
@@ -134,6 +142,9 @@ def get_valid_dest_acc_unary_broadcast(formats):
     """Valid dest accumulation modes for unary broadcast."""
     if formats.input_format.is_32_bit():
         return [DestAccumulation.Yes]
+    if formats.input_format == DataFormat.UInt16:
+        # Its Int16 container cannot reach a 32-bit Dest through the FPU path.
+        return [DestAccumulation.No]
     return [
         DestAccumulation.No,
         DestAccumulation.Yes,
