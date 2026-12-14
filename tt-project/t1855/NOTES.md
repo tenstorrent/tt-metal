@@ -65,3 +65,17 @@ box1758.sh to the box (temp name, mv), ledger entry; (5) trial list (t1758 clips
   `ttp detach t1855-trial2 --idle-ok "waits on the yyz2-c21u08 broker" -- bash tt-project/t1855/trial1855.sh` once
   more (it adopts a sent job) and wait on it; no loop.
 - Order 5677 (yyz2-d30u08 last): nothing changed for it; the scorer is staged only on yyz2-c21u08.
+
+## State 00:25 PST 12-14 (run 7268): trial read, route open
+
+- Trial ended rc 0: broker job 033 on yyz2-c21u08, RC 0, 180 s for 4 clips (about 45 s a clip with the model load),
+  32 chips at 800 MHz at the start and at the end, load 36.9 at the start and 43.4 at the end. `trial-table.txt`:
+  all 20 lines inside their tolerance against the CPU rows of task 1758; the new device rows equal the direct device
+  rows of 12-13 to six decimals. Largest device minus CPU: imaging +0.00058 (clip d), subject +0.00036 (clip d).
+- The host-load report of 23:58 PST (three fasth3-score-clip.py processes of task 1855 on blx04 under the switch
+  "test") was the stubs of bin/tests/test_fasth3_score.py during this task's own pytest run, not scoring: no VBench
+  process of this task ran on blx04 (the device route starts none). Harness commit 101d9780: fasth3-hostload-check
+  does not count a scoring stub started inside a pytest run; fasth3-checks-stage asks the withdrawn-box guard before
+  its python_env look, which is what failed `ttp checks --purpose harness` on dbfaa3d2 in a checks copy
+  (test_fasth3_checks_spill.py::test_pre_hook_refuses_a_box_its_owner_asked_back).
+- Harness checks on 101d9780: `ttp checks --purpose harness --detach`, result in `state/runs/7268/checks.rc`.

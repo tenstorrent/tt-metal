@@ -1,0 +1,25 @@
+clip | dimension | CPU (task 1758) | device, direct (task 1758) | device, broker route (task 1855) | new - CPU | new - old device | tolerance | inside?
+a | background | 0.920430 | 0.920018 | 0.920018 | -0.000412 | -0.000000 | 0.004 | inside
+a | dynamic | 1.000000 | 1.000000 | 1.000000 | +0.000000 | +0.000000 | 0.0 | inside
+a | imaging | 0.698616 | 0.699129 | 0.699129 | +0.000513 | +0.000000 | 0.002 | inside
+a | motion | 0.985801 | 0.985793 | 0.985793 | -0.000008 | -0.000000 | 0.002 | inside
+a | subject | 0.851545 | 0.851524 | 0.851524 | -0.000021 | -0.000000 | 0.003 | inside
+b | background | 0.980785 | 0.980764 | 0.980764 | -0.000021 | -0.000000 | 0.004 | inside
+b | dynamic | 0.000000 | 0.000000 | 0.000000 | +0.000000 | +0.000000 | 0.0 | inside
+b | imaging | 0.785612 | 0.785623 | 0.785623 | +0.000011 | +0.000000 | 0.002 | inside
+b | motion | 0.994797 | 0.994809 | 0.994809 | +0.000012 | +0.000000 | 0.002 | inside
+b | subject | 0.978410 | 0.978359 | 0.978359 | -0.000051 | -0.000000 | 0.003 | inside
+c | background | 0.984002 | 0.983917 | 0.983917 | -0.000085 | +0.000000 | 0.004 | inside
+c | dynamic | 1.000000 | 1.000000 | 1.000000 | +0.000000 | +0.000000 | 0.0 | inside
+c | imaging | 0.782199 | 0.782280 | 0.782280 | +0.000081 | -0.000000 | 0.002 | inside
+c | motion | 0.994652 | 0.994664 | 0.994664 | +0.000012 | +0.000000 | 0.002 | inside
+c | subject | 0.973396 | 0.973385 | 0.973385 | -0.000011 | +0.000000 | 0.003 | inside
+d | background | 0.917576 | 0.917808 | 0.917808 | +0.000232 | +0.000000 | 0.004 | inside
+d | dynamic | 1.000000 | 1.000000 | 1.000000 | +0.000000 | +0.000000 | 0.0 | inside
+d | imaging | 0.652673 | 0.653252 | 0.653252 | +0.000579 | -0.000000 | 0.002 | inside
+d | motion | 0.985077 | 0.985071 | 0.985071 | -0.000006 | -0.000000 | 0.002 | inside
+d | subject | 0.896536 | 0.896898 | 0.896898 | +0.000362 | +0.000000 | 0.003 | inside
+send-1.log: JOB 033
+send-1.log: RC 0 SECONDS 180
+send-1.log: [07:45:20] [stdout] box1758 23:45:20 PST: job folder-in-t1855-trial.list-caccf4d2-r1 run 1: budget 570 s, load 36.91 37.70 35.23, 32 chips, clock at the start: 32 chips at 800 MHz; , jit cache 2 entries, clips 4
+send-1.log: [07:48:20] [stdout] box1758 23:48:20 PST: job folder-in-t1855-trial.list-caccf4d2-r1 run 1 ended rc 0 after 180 s, load 43.41 40.79 36.88, clock at the start: 32 chips at 800 MHz; , at the end: 32 chips at 800 MHz;
