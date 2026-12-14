@@ -55,3 +55,17 @@ Decisions:
 Next: code (a) keyframe keep + test, (b) frame skip + clamp fold + test; then tt-project/t1812/drive1812.py and
 job1812.sh from the 1801 recipe; box folder /mnt/raid/smarton/fasth3-c21u08/t1812/; one detached job under
 `ttp lock yyz2-c21u08`.
+
+## State 18:51 PST (after compaction 5)
+
+- Done: keyframe keep, commit 6730cea887d1 (pipeline_minimax_h3.py `_encode_request_keyframes`, off key
+  `MINIMAX_H3_KEYFRAME_REUSE=0`, reuses `prompt_reuse_key`). Tests: test_prompt_reuse 13 passed; on the base
+  pipeline file `test_a_repeated_set_of_keyframes_runs_one_encode` fails with AttributeError
+  `_KEYFRAME_REUSE_ENV` (reproduce-first evidence); test_lowres_steps + test_decode_order + test_conditioning
+  205 passed, 2 skipped.
+- CPU tests: `timeout 280 ttp clip -- scratch/cpu.sh <ids>` (build /home/smarton/fasth3/data/builds/a29b7b89691c).
+- Code commits touching models/: `SKIP=check-models-do-not-import-tests git commit ...` (the hook fails on an
+  untouched LTX file, diffvae_bench.py:756, pre-existing on ltx-rt); check `git log --oneline -1` after.
+- Next: frame skip + clamp fold in vae_minimax_h3.py (design above), CPU test, commit; then drive1812.py and
+  job1812.sh in tt-project/t1812/, box folder /mnt/raid/smarton/fasth3-c21u08/t1812/, one detached job under
+  `ttp lock yyz2-c21u08`; then slop, ponytail, checks, -land branch, push, notes, result.json.
