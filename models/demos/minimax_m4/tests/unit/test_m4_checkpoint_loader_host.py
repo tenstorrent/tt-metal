@@ -150,3 +150,19 @@ def test_partial_checkpoint_gate(tiny, monkeypatch, expect_error):
         _eq(part.attention(LAYERS[0])["q"], w.attention(LAYERS[0])["q"], "partial read")
     finally:
         (w.path / "_INCOMPLETE").unlink()
+
+
+def test_m3_precision_switches_on_checkpoint(tiny, monkeypatch):
+    """With HF_MODEL at an M4 checkpoint, the reused M3 modules' precision switches resolve (to the synthetic default)
+    instead of raising on an unrecognized M3 variant."""
+    from models.demos.minimax_m3.tt import compute_configs
+
+    _, _, w = tiny
+    for var in ("PREFILL_HF_MODEL", "M3_PRECISE_MATMULS", "M3_PRECISE_NORMS"):
+        monkeypatch.delenv(var, raising=False)
+    monkeypatch.delenv("HF_MODEL", raising=False)
+    compute_configs._variant_default.cache_clear()
+    synthetic = (compute_configs.precise_matmuls(), compute_configs.precise_norms())
+    monkeypatch.setenv("HF_MODEL", str(w.path))
+    compute_configs._variant_default.cache_clear()
+    assert (compute_configs.precise_matmuls(), compute_configs.precise_norms()) == synthetic
