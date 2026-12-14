@@ -6,13 +6,15 @@
 
 #include "ttnn/operations/data_movement/reshape_view/reshape_common.hpp"
 
-
 namespace ttnn {
 
 enum class TileReshapeMapMode {
     CACHE,
     RECREATE,
-
+    // This mode behaves like CACHE, except that a tiled reshape that keeps the
+    // last dim runs the row factory (see reshape_view_tiled_keeps_last_dim),
+    // whose kernels take the shapes at runtime.
+    RUNTIME_ROWS,
 };
 
 namespace operations::data_movement {
