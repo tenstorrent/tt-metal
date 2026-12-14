@@ -171,6 +171,8 @@ class WanTransformerBlock(Module):
         self.linear_mmrs_config = (
             ccl_tuning.mmrs_config((device_grid.x, device_grid.y)) if self.fused_linear_mmrs else None
         )
+        # only with a measured config (11x10 grid or WAN_MMRS): the generic fallback is slower than not fusing
+        self.fused_linear_mmrs = self.fused_linear_mmrs and self.linear_mmrs_config is not None
 
     def _prepare_torch_state(self, state: dict[str, torch.Tensor]) -> None:
         rename_substate(state, "ffn.net.0.proj", "ffn.ff1")

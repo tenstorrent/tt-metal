@@ -10,7 +10,7 @@ Switches (environment, read when a block is built; "1" on, "0" off):
   WAN_LINEAR_FSDP_AGMM   with it, also gather the FSDP weight shard inside the same op (2x2: natural shards,
                          fsdp_skewed=False). Default off.
   WAN_LINEAR_FUSED_MMRS  run ff2 as the fused matmul + reduce-scatter + addcmul (minimal_matmul_strided_reduce_scatter_async,
-                         two-device Linear axis: both ring directions to the one peer, one link each). Default off.
+                         two-device Linear axis: both ring directions to the one peer, one link each). Default on (11x10 grid; set 0 to keep the unfused ff2 + reduce-scatter + addcmul).
                          WAN_MMRS="gx,gy,Mb,Kb,Nb,sh,sw,nbpc|None,chunk,nwpl" pins its config.
 Per-layer config pins for the fused op (sweeps): WAN_AGMM_<LAYER>="gx,gy,Mb,Kb,Nb,sh,sw,T,nwpl[,mcast]" with
 LAYER in QKV, OUT1, Q2, OUT2, FF1; T is 1 for the transposed grid (M along x, muxes on the last row).
@@ -43,7 +43,7 @@ def fsdp_agmm_enabled() -> bool:
 
 
 def fused_mmrs_enabled() -> bool:
-    return flag("WAN_LINEAR_FUSED_MMRS", False)
+    return flag("WAN_LINEAR_FUSED_MMRS", True)
 
 
 _MMRS_DEFAULT = "11,9,6,8,8,2,2,None,1,4"  # MEASURED bh-31 mm2_a: 5.69 vs 7.53 ms unfused (+addcmul)
