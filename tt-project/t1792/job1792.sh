@@ -17,6 +17,9 @@ case $C in
   fl) PROMPT=$T/in/ex4-prompt.txt; PICS="--image $T/in/first.png --last-image $T/in/last.png" ;;
   *) say "STOP: case $C is not text or fl"; exit 2 ;;
 esac
+# A line CASE:STEPS in the file defer puts that render off: nothing runs, exit 0, the queue goes on to its next
+# render (order of 17:46 PST 12-13: the 4-step renders before the 6-step first + last one; tail1792.sh runs it last).
+if [ -e $T/defer ] && grep -qx "$C:$STEPS" $T/defer; then say "deferred by $T/defer: $C f$STEPS does not run now"; exit 0; fi
 PARTS="audio_scheduler audio_vae processor scheduler tokenizer vae"
 mkdir -p $T/home $T/run $T/model $OUT; cd $T/run
 if [ ! -e $T/setup.ok ]; then
