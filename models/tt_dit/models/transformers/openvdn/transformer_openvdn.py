@@ -28,6 +28,7 @@ class OpenVDNTransformer3DModel(MiniMaxH3Transformer3DModel):
         **kwargs,
     ) -> None:
         super().__init__(is_fsdp=is_fsdp, **kwargs)
+        self.layout: HybridLayout | None = None
         # The H3 block options its attention takes but does not keep as attributes.
         attention_kwargs = {k: kwargs[k] for k in ("dynamic_length", "norm_row_capacity", "agmm_mode") if k in kwargs}
         for block in self.transformer_blocks:
@@ -52,8 +53,28 @@ class OpenVDNTransformer3DModel(MiniMaxH3Transformer3DModel):
             )
 
     def set_layout(self, layout: HybridLayout | None) -> None:
+        self.layout = layout
         for block in self.transformer_blocks:
             block.attn.layout = layout
+
+    def run_blocks(self, *args, traced: bool = False, tracer_trace_key: tuple = (), **kwargs):
+        """The base class's `run_blocks`, its trace also keyed by the layout: the hybrid layers' masks, prompt-row
+        slices and kernel row offsets are the layout's, so two layouts of one padded length are different programs.
+        Holds one trace per base key, as the base class does: capturing a new layout's releases the one before."""
+        if traced:
+            key = (*tracer_trace_key, self.layout)
+            stale = [k for k, t in self._block_tracers().items() if k[:-1] == key[:-1] and k != key]
+            for k in stale:
+                self._block_tracers().pop(k).release_trace()
+            tracer_trace_key = key
+        return super().run_blocks(*args, traced=traced, tracer_trace_key=tracer_trace_key, **kwargs)
+
+    def _block_tracers(self) -> dict:
+        """This model's `run_blocks` tracers by trace key (the base class's traced-function store)."""
+        return MiniMaxH3Transformer3DModel.run_blocks._tracers_keyed.setdefault(self, {})
+
+    # `MiniMaxH3Pipeline._rung_captured` reads the traced-function store through the model's class.
+    run_blocks._tracers_keyed = MiniMaxH3Transformer3DModel.run_blocks._tracers_keyed
 
     def release_layout_state(self, keep: HybridLayout) -> None:
         """Free every layer's per-layout device state unless it is `keep`'s (untraced runs only)."""

@@ -9,7 +9,7 @@ checkpoints run it: anchor frames skipped, both scans from the text state. Its p
 Full model width (hidden 5376, heads of 128) with 2 heads, the per-device head count of the 4x8 split; random weights
 rounded to bf16 (the checkpoint's dtype); 17 latent frames of a 6 x 14 grid (non-square, so a swapped conv axis
 shows; 84 tokens in 96-row slots) and a 64-token prompt, laid out as the frame-aligned sequence: the prompt rows,
-then one slot per frame. The reference runs in fp32.
+then one slot per frame, at two placements of the frames. The reference runs in fp32.
 
 Run: pytest models/tt_dit/tests/models/openvdn/test_modules_openvdn.py
 """
@@ -36,7 +36,10 @@ GRID = (6, 14)
 PER_FRAME = GRID[0] * GRID[1]
 SLOT = 96
 NUM_VIDEO = NUM_FRAMES * PER_FRAME
-ROWS = NUM_TEXT + NUM_FRAMES * SLOT
+# Rows between the prompt and the first frame (the audio rows in the model) in the second placement; the first puts
+# them after the last frame instead, so both have the same row count, like two prompts padding to one length.
+GAP = 64
+ROWS = NUM_TEXT + GAP + NUM_FRAMES * SLOT
 
 ONE_CHIP = pytest.mark.parametrize("mesh_device", [(1, 1)], indirect=True)
 
@@ -53,11 +56,12 @@ def _rows(x: torch.Tensor, device, dtype=ttnn.bfloat16) -> ttnn.Tensor:
     return tensor.from_torch(x.reshape(1, 1, x.shape[0], -1), device=device, dtype=dtype)
 
 
-def _aligned(text: torch.Tensor, video: torch.Tensor) -> torch.Tensor:
-    """Prompt rows `[T, ...]` and video rows `[F S, ...]` -> the frame-aligned rows `[ROWS, ...]`, pad rows zero."""
+def _aligned(text: torch.Tensor, video: torch.Tensor, video_row: int) -> torch.Tensor:
+    """Prompt rows `[T, ...]` and video rows `[F S, ...]` -> the frame-aligned rows `[ROWS, ...]`: the prompt first,
+    the frame slots from `video_row`, every other row zero."""
     out = text.new_zeros(ROWS, *text.shape[1:])
     out[:NUM_TEXT] = text
-    slots = out[NUM_TEXT:].view(NUM_FRAMES, SLOT, *text.shape[1:])
+    slots = out[video_row : video_row + NUM_FRAMES * SLOT].view(NUM_FRAMES, SLOT, *text.shape[1:])
     slots[:, :PER_FRAME] = video.view(NUM_FRAMES, PER_FRAME, *text.shape[1:])
     return out
 
@@ -65,7 +69,11 @@ def _aligned(text: torch.Tensor, video: torch.Tensor) -> torch.Tensor:
 @ONE_CHIP
 def test_linear_branch(mesh_device: ttnn.MeshDevice) -> None:
     """The whole branch from the raw q/k/v rows and the per-row inputs the hybrid attention computes (beta, the
-    frame means and gate_down(x), here on the host) to the gated readout."""
+    frame means and gate_down(x), here on the host) to the gated readout.
+
+    Run twice on the same rows placed two ways with the same row count (frames right after the prompt, then `GAP`
+    rows later), as two requests whose prompts pad to the same length: the second must not see the first's readout
+    rows, which would land in its first (anchor) frame."""
     gen = torch.Generator().manual_seed(4)
     branch = _branch()
     x = bf16(torch.randn(NUM_TEXT + NUM_VIDEO, HIDDEN, generator=gen))
@@ -92,28 +100,32 @@ def test_linear_branch(mesh_device: ttnn.MeshDevice) -> None:
         hidden_size=HIDDEN, num_heads=HEADS, head_dim=HEAD_DIM, mesh_device=mesh_device, head_split=(1, 1)
     )
     tt.load_torch_state_dict(branch.state_dict())
-    rows = RowInputs(
-        beta=_rows(_aligned(beta[:NUM_TEXT], beta[NUM_TEXT:])[NUM_TEXT:], mesh_device),
-        frame_mean=_rows(frame_mean, mesh_device, ttnn.float32),
-        gate_down=_rows(_aligned(gate_down[:NUM_TEXT], gate_down[NUM_TEXT:]), mesh_device),
-        text_beta=_rows(beta[:NUM_TEXT], mesh_device),
-    )
-    q_heads, k_heads, v_heads = (_rows(_aligned(t[:NUM_TEXT], t[NUM_TEXT:]), mesh_device) for t in qkv)
-    out = tt(
-        q_heads,
-        k_heads,
-        v_heads,
-        video_row=NUM_TEXT,
-        frame_stride=SLOT,
-        num_frames=NUM_FRAMES,
-        frame_size=GRID,
-        bounds=bounds,
-        text=(0, NUM_TEXT),
-        rows=rows,
-    )
-    out = ttnn.to_torch(ttnn.get_device_tensors(out)[0]).float().reshape(ROWS, -1)
-    assert torch.count_nonzero(out[:NUM_TEXT]) == 0, "prompt rows must stay zero"
-    video = out[NUM_TEXT:].view(NUM_FRAMES, SLOT, -1)[:, :PER_FRAME].reshape(NUM_VIDEO, -1)
-    anchors = torch.cat([video[:PER_FRAME], video[-PER_FRAME:]])
-    assert torch.count_nonzero(anchors) == 0, "anchor frames must read out exactly zero"
-    check("linear_branch", video, expected, pcc=BF16_PCC, rmse=BF16_RMSE)
+    for video_row in (NUM_TEXT, NUM_TEXT + GAP):
+        frames = slice(video_row, video_row + NUM_FRAMES * SLOT)
+        rows = RowInputs(
+            beta=_rows(_aligned(beta[:NUM_TEXT], beta[NUM_TEXT:], video_row)[frames], mesh_device),
+            frame_mean=_rows(frame_mean, mesh_device, ttnn.float32),
+            gate_down=_rows(_aligned(gate_down[:NUM_TEXT], gate_down[NUM_TEXT:], video_row), mesh_device),
+            text_beta=_rows(beta[:NUM_TEXT], mesh_device),
+        )
+        q_heads, k_heads, v_heads = (_rows(_aligned(t[:NUM_TEXT], t[NUM_TEXT:], video_row), mesh_device) for t in qkv)
+        out = tt(
+            q_heads,
+            k_heads,
+            v_heads,
+            video_row=video_row,
+            frame_stride=SLOT,
+            num_frames=NUM_FRAMES,
+            frame_size=GRID,
+            bounds=bounds,
+            text=(0, NUM_TEXT),
+            rows=rows,
+        )
+        out = ttnn.to_torch(ttnn.get_device_tensors(out)[0]).float().reshape(ROWS, -1)
+        name = f"linear_branch[video_row{video_row}]"
+        outside = torch.cat([out[: frames.start], out[frames.stop :]])
+        assert torch.count_nonzero(outside) == 0, f"{name}: rows outside the frames must stay zero"
+        video = out[frames].view(NUM_FRAMES, SLOT, -1)[:, :PER_FRAME].reshape(NUM_VIDEO, -1)
+        anchors = torch.cat([video[:PER_FRAME], video[-PER_FRAME:]])
+        assert torch.count_nonzero(anchors) == 0, f"{name}: anchor frames must read out exactly zero"
+        check(name, video, expected, pcc=BF16_PCC, rmse=BF16_RMSE)

@@ -7,7 +7,8 @@ reference, at all 56 heads and full width, on the frame-aligned layout the pipel
 
 A small packed sequence: 64 text + 32 audio rows, then 17 latent frames of 6 x 14 = 84 rows (not a whole number of
 tiles, as the 768p frame of 24 x 42 is not), so the frame slots' pad rows and the SP pad tail are exercised. Random
-weights rounded to bf16 (the checkpoint's dtype); the reference runs in fp32.
+weights rounded to bf16 (the checkpoint's dtype); the reference runs in fp32. The one-block transformer's traced
+block loop runs on two such layouts of one padded length against its own eager output.
 
 Run: pytest models/tt_dit/tests/models/openvdn/test_mesh_openvdn.py
 Needs the pinned diffusers (models/tt_dit/models/MiniMaxH3.md, "Setup").
@@ -22,6 +23,7 @@ import ttnn
 from models.tt_dit.models.transformers.minimax_h3.attention_minimax_h3 import prepare_rope_tables
 from models.tt_dit.models.transformers.openvdn.hybrid_attention_openvdn import OpenVDNHybridAttention
 from models.tt_dit.models.transformers.openvdn.transformer_block_openvdn import OpenVDNTransformerBlock
+from models.tt_dit.models.transformers.openvdn.transformer_openvdn import OpenVDNTransformer3DModel
 from models.tt_dit.tests.models.minimax_h3.common import (
     MESH_4X8_RING,
     REAL_BLOCK_CONFIG,
@@ -47,6 +49,7 @@ from models.tt_dit.tests.models.openvdn.common import (
     round_params,
 )
 from models.tt_dit.utils import tensor
+from models.tt_dit.utils.tracing import Tracer
 
 HIDDEN = REAL_BLOCK_CONFIG["hidden_size"]
 HEADS = REAL_BLOCK_CONFIG["num_attention_heads"]
@@ -58,6 +61,41 @@ NUM_VIDEO = NUM_FRAMES * GRID[0] * GRID[1]
 SEQ_LEN = NUM_TEXT + NUM_AUDIO + NUM_VIDEO
 
 MESH = pytest.mark.parametrize(("mesh_device", "device_params"), [MESH_4X8_RING], indirect=True)
+# One block's trace at this length is far smaller; the model's whole-denoise reservation is OPENVDN_TRACE_REGION_BYTES.
+TRACE_REGION_BYTES = 300_000_000
+_MESH_SHAPE, _DEVICE_PARAMS = MESH_4X8_RING.values
+MESH_TRACED = pytest.mark.parametrize(
+    ("mesh_device", "device_params"),
+    [
+        pytest.param(
+            _MESH_SHAPE,
+            {**_DEVICE_PARAMS, "trace_region_size": TRACE_REGION_BYTES},
+            id="4x8_traced",
+            marks=MESH_4X8_RING.marks,
+        )
+    ],
+    indirect=True,
+)
+
+# The transformer test's config: the real widths, one hybrid block and one refiner block.
+TRANSFORMER_CONFIG = dict(
+    num_attention_heads=HEADS,
+    attention_head_dim=HEAD_DIM,
+    hidden_size=HIDDEN,
+    num_layers=1,
+    num_refiner_layers=1,
+    ffn_dim=REAL_BLOCK_CONFIG["ffn_dim"],
+    in_channels=24,
+    audio_in_channels=32,
+    patch_size=(1, 2, 2),
+    text_dim=5120,
+    freq_dim=256,
+    time_embed_hidden_dim=5376,
+    time_embed_dim=REAL_BLOCK_CONFIG["time_embed_dim"],
+    norm_eps=REAL_BLOCK_CONFIG["norm_eps"],
+    qk_norm_eps=REAL_BLOCK_CONFIG["qk_norm_eps"],
+    final_norm_eps=1e-5,
+)
 
 
 def _rope(mesh_device, packing: Packing, num_text: int = NUM_TEXT):
@@ -173,3 +211,72 @@ def test_transformer_block_mesh(mesh_device: ttnn.MeshDevice) -> None:
         rope_sin=tt_sin,
     )
     check("transformer_block", packing.download_hidden(out), expected, pcc=BF16_PCC, rmse=BF16_RMSE)
+
+
+@MESH_TRACED
+def test_transformer_traced_layouts(mesh_device: ttnn.MeshDevice) -> None:
+    """The transformer's traced block loop on two layouts of one padded length, one after the other as a traced
+    denoise serves two requests: 32 then 96 prompt rows, so the frames start 64 rows apart and the text state
+    differs, in 2560 aligned rows both times. Each layout runs eagerly (compiling it), then traced; the traced output
+    must match the eager one. A trace selected by the padded length alone would replay the first layout's blocks on
+    the second's rows."""
+    pytest.importorskip("diffusers", reason="pinned diffusers reference not installed")
+    from diffusers.models.transformers.transformer_minimax_h3 import MINIMAX_H3_MODALITY_NUM
+    from diffusers.models.transformers.transformer_minimax_h3 import (
+        MiniMaxH3Transformer3DModel as TorchMiniMaxH3Transformer,
+    )
+
+    gen = torch.Generator().manual_seed(10)
+    torch.manual_seed(9)
+    torch_model = TorchMiniMaxH3Transformer(**TRANSFORMER_CONFIG, rope_freq_dim=ROPE_FREQ_DIM, rope_theta=ROPE_THETA)
+    randomize_norm_weights(torch_model)
+    block = torch_model.transformer_blocks[0]
+    block.attn = ref_h.HybridAttention(block.attn, HIDDEN, radius=RADIUS, chunk=CHUNK)
+    randomize_hybrid(block.attn, gen)
+    state = round_params(torch_model).state_dict()
+    del torch_model, block
+
+    ccl_manager, parallel_config = parallel(mesh_device)
+    tt_model = OpenVDNTransformer3DModel(
+        radius=RADIUS,
+        chunk=CHUNK,
+        **TRANSFORMER_CONFIG,
+        mesh_device=mesh_device,
+        ccl_manager=ccl_manager,
+        parallel_config=parallel_config,
+        is_fsdp=False,
+        use_persistent_ccl_buffers=True,
+    )
+    tt_model.load_torch_state_dict(state)
+    del state
+
+    padded = set()
+    for num_text in (32, 96):
+        ref_layout, tt_layout = layouts(num_text=num_text, num_audio=NUM_AUDIO, num_frames=NUM_FRAMES, grid=GRID)
+        packing = Packing(mesh_device, tt_layout)
+        padded.add(packing.padded_len)
+        _, (tt_cos, tt_sin), token_tags, timestep_indices = _rope(mesh_device, packing, num_text)
+        num_timesteps = int(timestep_indices.max().item()) + 1
+        adaln_indices = packing.upload_adaln_indices(
+            timestep_indices * MINIMAX_H3_MODALITY_NUM + token_tags.clamp(min=0), mesh_device
+        )
+        x = bf16(torch.randn(ref_layout.seq_len, HIDDEN, generator=gen))
+        temb = torch.randn(num_timesteps, REAL_BLOCK_CONFIG["time_embed_dim"], generator=gen)
+        args = (
+            packing.upload_hidden(x, mesh_device),
+            tensor.logical_length_tensor(ref_layout.seq_len, device=mesh_device),
+            tensor.from_torch(temb.reshape(1, 1, *temb.shape), device=mesh_device, dtype=ttnn.float32),
+            ttnn.reshape(adaln_indices, (1, adaln_indices.shape[-1])),  # as the model's forward passes them
+            tt_cos,
+            tt_sin,
+        )
+
+        tt_model.set_layout(tt_layout)
+        outputs = {}
+        for traced in (False, True):
+            out = tt_model.run_blocks(*args, traced=traced, tracer_trace_key=(packing.padded_len, False))
+            outputs[traced] = packing.download_hidden(out) - x  # the block's contribution, without the residual
+        check(f"traced_vs_eager[text{num_text}]", outputs[True], outputs[False], pcc=BF16_PCC, rmse=BF16_RMSE)
+    tt_model.set_layout(None)
+    Tracer.release_all()
+    assert len(padded) == 1, f"the two layouts must pad to one length, got {sorted(padded)}"

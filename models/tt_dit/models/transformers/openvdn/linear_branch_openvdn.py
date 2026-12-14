@@ -188,13 +188,14 @@ class OpenVDNLinearBranch(Module):
             self._local["norm_rows"] = ttnn.add(zeros, self.norm_weight.data)
         return self._local["norm_rows"]
 
-    def _readout_rows(self, rows: int, width: int) -> ttnn.Tensor:
-        """`[1, 1, rows, width]` bf16 zeros, made once and shared by every layer: the readout writes only its frame
-        rows, the same ones every call. The next layer's readout writes into the same buffer, so the result must be
-        consumed before then (`_heads_to_rows` copies it out at once)."""
+    def _readout_rows(self, rows: int, width: int, frame_rows: tuple[int, int, int]) -> ttnn.Tensor:
+        """`[1, 1, rows, width]` bf16 zeros, made once per placement of the read-out frames (`frame_rows`: first row,
+        frame stride, frame count) and shared by every layer: the readout writes only those rows, the same ones every
+        call, so every other row stays zero. The next layer's readout writes into the same buffer, so the result must
+        be consumed before then (`_heads_to_rows` copies it out at once)."""
         return ops.cached(
             self.mesh_device,
-            ("readout_rows", rows, width),
+            ("readout_rows", rows, width, *frame_rows),
             lambda: ttnn.zeros(
                 [1, 1, rows, width], dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=self.mesh_device
             ),
@@ -285,7 +286,7 @@ class OpenVDNLinearBranch(Module):
         prefix, suffix = kernels.frame_scan(transition, injection, text_state=text_state)
         state = kernels.state_gather(prefix, suffix, log_alpha, bounds, first=1, text_state=text_state)
 
-        out = self._readout_rows(q_heads.shape[-2], q_heads.shape[-1])
+        out = self._readout_rows(q_heads.shape[-2], q_heads.shape[-1], (place["row0"], frame_stride, frames))
         kernels.readout(prep, state, self._norm_rows(), out)
         prep.release()
         return out

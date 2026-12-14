@@ -41,7 +41,7 @@ from models.common.utility_functions import is_blackhole
 from ...models.transformers.openvdn.hybrid_attention_openvdn import HybridLayout
 from ...models.transformers.openvdn.transformer_openvdn import OpenVDNTransformer3DModel
 from ..minimax_h3.packing import MiniMaxH3PackedSequence
-from ..minimax_h3.pipeline_minimax_h3 import MiniMaxH3Pipeline
+from ..minimax_h3.pipeline_minimax_h3 import MiniMaxH3Output, MiniMaxH3Pipeline
 from ..minimax_h3.policy import get_num_frames, resolve_canvas_size
 
 #: Model evaluations the released DMD checkpoint was distilled for; `num_inference_steps` is one more.
@@ -146,6 +146,8 @@ class OpenVDNPipeline(MiniMaxH3Pipeline):
         self.vdn_spec = json.loads((self.checkpoint_dir / "diffusers" / "config.json").read_text())["vdn"]
         self.merged_adapter_pairs: int | None = None
         self.branch_tensors: int | None = None
+        # The layouts a traced denoise has run (compiled and made their constants for); see `_denoise`.
+        self._warm_layouts: set[HybridLayout] = set()
         if kwargs.get("task", "t2va") != "t2va":
             raise NotImplementedError("OpenVDN releases t2va/fl2va checkpoints only")
         super().__init__(**kwargs)
@@ -176,6 +178,12 @@ class OpenVDNPipeline(MiniMaxH3Pipeline):
             checkpoint_dir=checkpoint_dir,
             **settings,
         )
+
+    def __call__(
+        self, prompt: str, *, num_inference_steps: int = OPENVDN_NUM_INFERENCE_STEPS, **kwargs
+    ) -> MiniMaxH3Output:
+        """`MiniMaxH3Pipeline.__call__`, by default at the schedule the released checkpoint was distilled for."""
+        return super().__call__(prompt, num_inference_steps=num_inference_steps, **kwargs)
 
     def _warmup_on_init(self) -> None:
         """Quiet two-step generations at each served shape, one per prompt-length class in
@@ -298,10 +306,19 @@ class OpenVDNPipeline(MiniMaxH3Pipeline):
         transient = not self.trace_denoise and self.kv_gather_capacity is None
         if transient:
             transformer.release_layout_state(keep=hybrid)
+        if self.trace_denoise:
+            # The H3 denoise traces a length once it is warm (has run once). The hybrid layers' programs and constants
+            # are the layout's, so a layout not run yet is cold whatever the length: it runs eagerly first.
+            rung = self._padded_length(total)
+            state = self._buckets.get(rung) if self.bucket_denoise else self._request_state
+            if state is not None:
+                state.warm = hybrid in self._warm_layouts
         transformer.set_layout(hybrid)
         try:
             with self.ccl_manager.transient_ping_pong_buffers() if transient else contextlib.nullcontext():
-                return super()._denoise(transformer, layout, *args, **kwargs)
+                result = super()._denoise(transformer, layout, *args, **kwargs)
+            self._warm_layouts.add(hybrid)
+            return result
         finally:
             transformer.set_layout(None)
             self._aligned_rows = None
