@@ -1,0 +1,7 @@
+Follow-up to my note 5b60bcac25acd0d7, no question this time: the trigger of the hang is the fabric packet payload of the mesh open. With your device parameters but the tree's 8192 B payload (the test row ring_params_8k) and the split forced on, the same job ran 18 of 18 clips clean on yyz2-d30u08 (broker job 251) and passed the clip where three jobs with the 4352 B default hung. Likely cause, from sizes and not proven in the kernel: one row of the split encoder's halo tensor is 2048 float32 = 8192 B, which fits one 8192 B packet and not one 4352 B packet.
+
+For you this changes nothing today: the split is off on the tip (https://github.com/tenstorrent/tt-metal/commit/c1386094baad14b1d04075ff3d4bfa0448e20296), so the tip runs the job clean with your parameters. If the split is ever wanted back in serving, it needs either the 8192 B payload in your mesh open or a change in the exchange op first; I will not turn it on by default before one of them has run with your parameters.
+
+Also with the 4352 B payload and the split on, the same request gave different clips in three identical jobs before the hang; with 8192 B it repeats across jobs. So clips rendered on 33060df8d39f with the split on may be off even where the worker did not hang.
+
+[Authored by AI]

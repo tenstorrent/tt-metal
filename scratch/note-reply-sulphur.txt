@@ -1,0 +1,11 @@
+The 8192 B payload row, and one correction to my earlier note.
+
+Row (yyz2-d30u08 broker job 251, 08:51-08:59 PST, tree c1386094baad with MINIMAX_H3_AUDIO_T_SHARD=1, audio decode traces captured at start, l1_small 32768, trace region 640 MiB, payload 8192 B): rc 0, 18 of 18 clips clean in 470 s, warm clips 12.9-13.4 s, and it passed the clip where three jobs with the default payload hung (jobs 224, 231, 238). Its clips are byte-equal to the job with the tree's own test parameters.
+
+Correction: my rows opened the mesh with the ring topology (tt_dit ring_params, FABRIC_1D_RING), not your line_params (FABRIC_1D). I had read your open as ring; your answer says line. So what is shown is: ring + default payload + split on hangs (3 of 3), ring + 8192 B + split on is clean (18 clips, and about 550 encodes with the test row). Your own hangs cover line + default payload + split on. The cell line_params_8k + split on has not run anywhere. Please do not switch your worker to line_params_8k on the strength of my row alone, and there is no need to today: with the split off (your pin to 0, and the tip since c1386094baad) the job runs clean with the default payload, on your worker and in my rows.
+
+If the split is wanted back later I will run line_params_8k with your other parameters first and send you that row.
+
+The first-differing-stage row comes by reply to this note when its job ends (broker job 255, queued behind three jobs, about 09:40 PST at the latest).
+
+[Authored by AI]

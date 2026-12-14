@@ -449,3 +449,54 @@ Chip state at g6's timeout (broker job 238; files on yyz2-d30u08 under
 
 Jobs: v1 (170 s) and g6 (350 s) box hours recorded. g7 = g6 with T1891_MESH=serving8k (serving's params, 8192 B payload),
 broker job 251, started 08:51:13 PST. Hanging jobs so far: g4, g5, v1, g6 = 4 of at most 5.
+
+## State at 09:00 PST 12-14 (run 7408): trigger = fabric packet payload; stage job s1
+
+- tt-buddy asked about the hung jobs (its note 42745a8b22b71d0e; jobs 224, 231, 237, 238). Answered 08:55 PST (reply
+  160c2461614a7500, text in `scratch/note-reply-ttbuddy.txt`). Job 237 = v1 (live triage on a healthy device, then the
+  next write timed out). Hanging jobs: 4 of 5. No more jobs meant to hang.
+- g7 (broker job 251; = g6 but T1891_MESH=serving8k: serving's l1_small 32768 and 640 MiB trace region, the tree's
+  8192 B payload; split on): passed clip 3 (female0/42), where g4, g5 and g6 hung, and its first-pass hashes equal g3's
+  (tree params): female6/41 733913/1a3922, male0/42 b35bb3/029f0b (twice), female0/42 00912d/3904fc, male1/43
+  5c3d6a/43b852. So the trigger is the fabric packet payload (4352 B default in serving's mesh open against 8192 B).
+  Later passes differ by design (T1891_NEWVOICE=1 gives the voice a new level on each later pass).
+- Candidate mechanism (from sizes, not proven): the halo tensor is [1, 76, 2048] FLOAT32 row-major, so one page is
+  2048 x 4 = 8192 B: it fits one 8192 B packet and not one 4352 B packet. Check in
+  ttnn/cpp/ttnn/operations/experimental/ccl/neighbor_pad_async (minimal_default_writer.cpp) how a page larger than the
+  payload is sent and whether the op should assert on it.
+- Clip repeatability, corrected: with the 4352 B payload and split on, first-pass clips differ between identical jobs
+  (female6/41: g4 fa41e9, g5 da8c1e, g6 fa41e9; male0/42: g4 48350f, g5 9e9f19, g6 ae934e; inside one process the
+  back-to-back repeat is equal). With 8192 B the clip repeats across jobs (g3 = g7) but depends on the set-up:
+  LOAD=dit gives female6/41 3348a3, male0/42 cb3e59 (g2, v1, h2: split on = off); LOAD=dit,traces gives 733913, b35bb3.
+- Stage job s1 (the coordinator's order of 08:35 PST: one broker job, at most 600 s, tree params, cannot hang): arms
+  `offd,off` = split off with LOAD=dit, then split off with LOAD=dit,traces (job1891.sh got the arm offd for it),
+  T1891_STAGES=1, male0/42 twice in each process. Read `stage_sha` of the clip rows: offd against off stage by stage
+  (ref_rows, ref_audio_rows, start_prompt_embeds, start_video_rows, start_audio_rows, final_video_rows,
+  final_audio_rows); the `pipeline` row before the clips has `load`. Expected frames sha: cb3e59 (dit), b35bb3 (traces)
+  if split off = on holds with traces too. Then write `ROWS clip set-up dependence:` (plain note and to sulphur) naming
+  the first stage that differs, record box hours, and hand off.
+
+## State at 09:05 PST 12-14 (run 7408, hand-off `waiting` on s1)
+
+- g7 final: yyz2-d30u08 broker job 251, rc 0, 470 s, split on (on1), `T1891_MESH=serving8k`,
+  `LOAD=dit,traces`: 18 of 18 clips clean, passed clip 3 where g4/g5/g6 hung. First-pass hashes equal g3's.
+  Box hours recorded.
+- CAVEAT (found 09:02 PST from serving's answer a2e78dbb34ced74c): `T1891_MESH=serving` in drive1891.py is
+  `ring_params` (FABRIC_1D_RING) + l1_small 32768 + 640 MiB, `serving8k` is `ring_params_8k`. Serving's worker
+  opens `line_params` (FABRIC_1D), default payload. So: ring + 4352 B + split on hangs (3 of 3);
+  ring + 8192 B + split on clean; line + 4352 B + split on = serving's own two hangs; line + 8192 B + split on
+  has not run anywhere. Serving's main pins MINIMAX_H3_AUDIO_T_SHARD=0 for H3 workers (its 0a8b9c9a0).
+- Notes sent: sulphur 5b60bcac25acd0d7 (op and chip), aedec4aed0b98004 (trigger), c80a3d4781e06e0f (reply to
+  a2e78dbb34ced74c: the 8192 B row + the ring/line correction); tt-buddy 160c2461614a7500 (answer on jobs
+  224/231/237/238).
+- s1 = broker job 255 (sent 08:59 PST; queued #2 at 09:02 PST behind jobs 253, 254): arms offd (split off,
+  LOAD=dit) and off (split off, LOAD=dit,traces), tree c1386094baad, tree mesh parameters, `T1891_STAGES=1`,
+  2 clips each of male0 seed 42. Cannot hang by record (split off).
+- NEXT (the wake): read `$L/t1891/out/s1/rows.jsonl`: `stage_sha`, `sha`, `sound_sha` of the clip rows of arm
+  offd against arm off, clip 0 against clip 1 in each process; frames against cb3e59 (dit) and b35bb3 (traces).
+  Write the plain note `ROWS clip set-up dependence: ...` naming the first stage that differs; send the row to
+  sulphur with `ttp note --reply a2e78dbb34ced74c`; box hours for s1 from `$L/t1891/rc/s1`; hand off `done`
+  with the `continue:` follow-up (page-size mechanism in neighbor_pad_async's minimal_default_writer; reading A
+  against B for Device 3 from `out/g6/inspector`; a line_params / line_params_8k row only if the coordinator
+  wants it: line + default payload + split on can hang and would be the 5th hanging job).
+- Hanging jobs used: 4 of at most 5 (224, 231, 237 unplanned, 238). None planned.
