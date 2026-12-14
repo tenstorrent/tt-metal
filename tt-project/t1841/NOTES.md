@@ -112,3 +112,13 @@ Running:
 3. Full run of arm A: listen and look first; likeness with measure1735.py on yyz2-c21u08; note
    `ROWS flash voice vs authors: authors <likeness> | ours 0.518 | <verdict>` and whether the voice goes on talking.
 4. Receipts for o893 / o900; remove /mnt/raid/smarton/fasth3-t1841 by the removal rule; close ledger entry #10208.
+
+## 22:39 PST 12-13 (run 7227, hand-off)
+- Arm B started 22:36:15 PST; at 22:37:45 PST all three noise files of ours were taken (condition (1, 24, 1, 48, 84),
+  video (1, 24, 72, 48, 84), audio (810, 32); 76001 tokens, chunked attention 504 query rows a chunk) and forward 1 began.
+  The first render had died at exactly this point. 406 GB still available on the box at 22:38 PST.
+- cmp1841.py is on the box: /mnt/raid/smarton/fasth3-t1841/cmp/cmp1841.py (sha 286a7df69120a07b).
+- probe1841.sh (b1 and a N) now also passes when the box rebooted since the chain started (boot id) or the chain's
+  process is gone with no rc: then restart the chain with the command above (o919: reboots for tt-kmd 2.13.0 are planned).
+- Dump record read: errors [], missing [], 6 forwards, final latents kept, noise_same_as_t1808 true, rows video
+  1008 + 72576, audio 510 + 810.
