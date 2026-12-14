@@ -56,9 +56,12 @@ comparison.
   bare `ZONE_SCOPED` zone with no entry rendezvous: it is listed in
   `NON_RENDEZVOUS_MARKERS` (`helpers/perf/schema.py`), or the cross-thread
   overlap check fails. `L1_TO_L1` pairs unpack's zone start with pack's zone
-  end, so a zone that only one thread fills is still opened, empty, on every
-  thread. Its `L1_TO_L1` value then spans thread skew; when the module sweeps
-  the isolates, read the filling thread's (`PACK_ISOLATE` for a pack uninit).
+  end, but an `UNINIT` that only some threads record (the Quasar matmul and
+  reduce kernels open it on unpack alone, where an MxFp4 operand's unpacker
+  format is restored) takes its `L1_TO_L1` value from the threads that have
+  it, from their earliest start to their latest end. A thread with nothing to
+  uninit need not open the zone, and a zone that holds no instruction measures
+  nothing.
 - A zone added after `TILE_LOOP` can still move `TILE_LOOP`: its inlined code
   sits ahead of the out-of-line loop bodies and shifts them. This can slow
   `TILE_LOOP` down significantly even when its instructions are unchanged.

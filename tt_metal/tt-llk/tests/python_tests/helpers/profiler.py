@@ -13,7 +13,14 @@ import pandas as pd
 from ttexalens.tt_exalens_lib import read_words_from_device
 
 from .llk_params import PerfRunType
-from .perf.schema import MARKER, MEAN, STD, stat_column, stat_prefix
+from .perf.schema import (
+    MARKER,
+    MEAN,
+    NON_RENDEZVOUS_MARKERS,
+    STD,
+    stat_column,
+    stat_prefix,
+)
 from .test_config import TestConfig
 
 
@@ -207,14 +214,36 @@ def _stats_timings(perf_data: pd.DataFrame) -> pd.DataFrame:
 
 
 def _sfpu_has_compute_zones(raw_data: pd.DataFrame) -> bool:
-    # Real 4-TRISC kernels emit INIT/TILE_LOOP on SFPU, and so does sfpu_stub.h, which opens every zone the
-    # kernel does (trisc.cpp still emits KERNEL, which alone must not switch aggregation).
+    # Real 4-TRISC kernels and sfpu_stub.h emit INIT/TILE_LOOP on SFPU
+    # (trisc.cpp still emits KERNEL, which alone must not switch aggregation).
     return bool(
         (
             (raw_data["thread"] == "sfpu")
             & raw_data[MARKER].isin(("INIT", "TILE_LOOP"))
         ).any()
     )
+
+
+def _unpaired_zone_span(
+    group: pd.DataFrame, threads: tuple[str, ...], marker, run_index
+) -> tuple[np.ndarray, np.ndarray] | None:
+    """Earliest start and latest end, per occurrence, over the given threads that record the zone.
+
+    A zone opened with bare ZONE_SCOPED (UNINIT) exists only on the threads that have something to
+    measure, so there may be no unpack start or pack end to pair. None when none of the threads has it.
+    """
+    starts, ends = [], []
+    for _, zones in group[group["thread"].isin(threads)].groupby("thread"):
+        starts.append(zones[zones["type"] == "ZONE_START"]["timestamp"].to_numpy())
+        ends.append(zones[zones["type"] == "ZONE_END"]["timestamp"].to_numpy())
+    if not starts:
+        return None
+    if len({len(entries) for entries in starts + ends}) != 1:
+        raise ValueError(
+            f"Zone start and end counts must match on every thread that records it "
+            f"(marker={marker}, run_index={run_index})"
+        )
+    return np.min(starts, axis=0), np.max(ends, axis=0)
 
 
 def _stats_l1_to_l1(data: ProfilerData) -> pd.DataFrame:
@@ -246,6 +275,17 @@ def _stats_l1_to_l1(data: ProfilerData) -> pd.DataFrame:
         group = (markers == marker) & (runs == run_index)
         unpack_start = np.flatnonzero(group & is_start)
         pack_end = np.flatnonzero(group & is_end)
+
+        if marker in NON_RENDEZVOUS_MARKERS and (
+            len(unpack_start) == 0 or len(pack_end) == 0
+        ):
+            span = _unpaired_zone_span(
+                raw_data[group], ("unpack", "math", "pack"), marker, run_index
+            )
+            if span is not None:
+                timing_markers += [marker] * len(span[0])
+                timing_values.append(span[1] - span[0])
+                continue
 
         if len(unpack_start) == 0 or len(pack_end) == 0:
             raise ValueError(
@@ -296,6 +336,34 @@ def _stats_l1_to_l1_four_trisc(raw_data: pd.DataFrame) -> pd.DataFrame:
             "sfpu_start": len(sfpu_start),
             "sfpu_end": len(sfpu_end),
         }
+        if marker in NON_RENDEZVOUS_MARKERS and 0 in counts.values():
+            fpu_span = _unpaired_zone_span(
+                group, ("unpack", "math", "pack"), marker, run_index
+            )
+            sfpu_span = _unpaired_zone_span(group, ("sfpu",), marker, run_index)
+            spans = [s for s in (fpu_span, sfpu_span) if s is not None]
+            if spans:
+                overall_start = np.min([s[0] for s in spans], axis=0)
+                overall_end = np.max([s[1] for s in spans], axis=0)
+                nan = np.full(len(overall_start), np.nan)
+                timings.append(
+                    pd.DataFrame(
+                        {
+                            MARKER: marker,
+                            f"{prefix}[FPU]": (
+                                nan if fpu_span is None else fpu_span[1] - fpu_span[0]
+                            ),
+                            f"{prefix}[SFPU]": (
+                                nan
+                                if sfpu_span is None
+                                else sfpu_span[1] - sfpu_span[0]
+                            ),
+                            prefix: overall_end - overall_start,
+                        }
+                    )
+                )
+                continue
+
         if not counts["fpu_start"] or len(set(counts.values())) != 1:
             raise ValueError(
                 "FPU and SFPU zones must be present and paired for "
