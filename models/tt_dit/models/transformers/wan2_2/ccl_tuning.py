@@ -46,7 +46,7 @@ def fused_mmrs_enabled() -> bool:
     return flag("WAN_LINEAR_FUSED_MMRS", False)
 
 
-_MMRS_DEFAULT = "11,9,8,8,8,2,2,None,1,4"
+_MMRS_DEFAULT = "11,9,6,8,8,2,2,None,1,4"  # MEASURED bh-31 mm2_a: 5.69 vs 7.53 ms unfused (+addcmul)
 
 
 def mmrs_config(grid: tuple[int, int]) -> FusedMMRSConfig | None:
@@ -62,7 +62,19 @@ def mmrs_config(grid: tuple[int, int]) -> FusedMMRSConfig | None:
 
 # Measured winners, BH P150 2x2 (11x10 compute grid), Linear, 2 links, 480p (16384 rows per device).
 # Keyed by layer, then by activation rows per device. Empty -> get_agmm_config's choice.
+# MEASURED bh-31 sw3_a (agmm_sweep.py, 1.0, burst wall, median of 5 interleaved reps, ratio to get_agmm_config's
+# choice): OUT1 0.988, Q2 0.971, FF1 0.952-1.004; QKV keeps get_agmm_config's choice (every pin was slower).
 _TUNED: dict[str, dict[int, AgmmOverride]] = {}
+
+
+def _tuned() -> dict[str, dict[int, AgmmOverride]]:
+    if not _TUNED:
+        rows = 16384  # 480p, per device
+        _TUNED["OUT1"] = {rows: _parse("11,9,8,8,9,1,3,1,6")}
+        _TUNED["Q2"] = {rows: _parse("11,9,8,8,9,1,3,1,6")}
+        _TUNED["OUT2"] = {rows: _parse("11,9,8,8,9,1,3,1,6")}  # same shape as Q2
+        _TUNED["FF1"] = {rows: _parse("11,9,8,8,12,1,4,1,6")}
+    return _TUNED
 
 
 def _parse(spec: str) -> AgmmOverride:
@@ -80,7 +92,7 @@ def agmm_overrides(layer: str, grid: tuple[int, int]) -> dict[int, AgmmOverride]
         return _AnyRows(o)
     if tuple(grid) != (11, 10):
         return None
-    return _TUNED.get(layer)
+    return _tuned().get(layer)
 
 
 class _AnyRows(dict):
