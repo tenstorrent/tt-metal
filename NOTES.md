@@ -393,3 +393,22 @@ Next:
   yyz2-d35u02 broker job 078 is not a hang of this kind.
 - Next after g6: op and chip note (plain + `ttp note --to sulphur`), `ttp obligation progress o932`, payload split job
   (`T1891_MESH=serving8k`, tag g7), the set-up dependence job, result.json before about 09:40 PST.
+
+## State at 08:46 PST 12-14 (run 7408, after compaction 7)
+
+- v1 (triage kit on a healthy device): the 43 s of live tt-triage reads were all rc 0, but the NEXT clip's first device
+  write (`bf16_tensor` in `_encode_prompt_device`) then timed out: v1 rc 6 after 170 s, a broker reset. So tt-triage on
+  a live device is not harmless (one observation): run it only at a timeout. v1 counts as a hanging job (4 of 5 used).
+- g6 (broker job 238) = 3rd reproduction (g4, g5, g6: 3 of 3), split on + `T1891_MESH=serving` + LOAD=dit,traces, clip 3
+  (3rd voice encode). Triage ran at the timeout: `out/g6/triage-ops.txt` (111 lines), `triage-stacks.txt` (1462 lines),
+  `triage-sem.txt`, `triage.log`. Running op at the hang: op 93537 NeighborPadAsyncDeviceOperation ([1, 76, 2048]
+  FLOAT32), previous op 93536 UntilizeWithUnpadding, on 3 devices (14, 2, 3). NEXT: read stacks for chip and core.
+- Clip repeatability from records: with LOAD=dit the same request gives the same clip across jobs and split on = off
+  (g2, v1, h2); with LOAD=dit,traces every job differs, even identical g4 and g5. Direct voice encodes are byte-equal
+  everywhere. Stage job (coordinator 08:35 PST, after the op and chip note, one job <= 600 s): driver `T1891_STAGES=1`
+  (commit b9ef02a4bb70) puts `stage_sha` in each clip row; command in the summary of this run:
+  `chainh.sh s1 <tree-c1386094baad> c1386094baad off,on1 0 "<title>" T1891_LOAD=dit,traces T1891_TIMEOUT=60
+  T1891_CLIPS=2 T1891_SEEDS=42 T1891_VOICES=male0 T1891_UNTIMED=1 T1891_FIRST_CLIP_S=80
+  T1891_KEYS=...,T1891_KEEP=1,T1891_STAGES=1`. Result line: `ROWS clip set-up dependence:` (plain and to sulphur).
+- Left: op/chip note (plain + sulphur), `ttp obligation progress o932`, box hours for v1 (170 s) and g6, copy
+  `cwd/generated/inspector` to `out/g6/inspector`, optional g7 (`T1891_MESH=serving8k`), stage job, result.json.
