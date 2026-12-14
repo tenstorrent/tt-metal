@@ -56,7 +56,7 @@ def test_full_vocab_sampler_device(mesh_device):
     )
     sampler = SamplingGenerator(args=args, mesh_device=mesh_device, tt_ccl=None)
     sampler.enable_full_vocab_sampling()
-    full = sampler.tt_sampling.full_vocab
+    full = sampler.tt_sampling.ttnn_sampler
 
     # Seed 40 gives these first two draws in the TTNN counter generator.
     # Four groups of equal BF16 logits have distinct weights. For k=65
@@ -95,7 +95,7 @@ def test_full_vocab_sampler_device(mesh_device):
         # Direct users can reset controls without going through a model adapter.
         for traced, k in ((False, 65), (True, 64)):
             direct = SamplingParams(temperature=[1.0] * 32, top_p=1.0, top_k=k)
-            sampler.reset_sampling_params(format_sampling_params(direct, 32, full_vocab=True))
+            sampler.reset_sampling_params(format_sampling_params(direct, 32, clamp_top_k=False))
             sampler.sample(logits, tt_out_tok=feedback, enable_trace=traced)
             ttnn.synchronize_device(mesh_device)
             assert full.state.short == (k == 64)
@@ -107,7 +107,7 @@ def test_full_vocab_sampler_device(mesh_device):
         # outer prefill trace can replay with unrestricted requests later.
         params = SamplingParams(temperature=[0.0, 1.0], top_k=[1, 64], top_p=1.0, seed=[421, 421])
         sampler.apply_prefill_state(
-            sampling_params=format_sampling_params(params, 32, full_vocab=True),
+            sampling_params=format_sampling_params(params, 32, clamp_top_k=False),
             prompt_tokens=None,
             empty_slots=[0, 1],
             replicate_seeds=False,
@@ -132,7 +132,7 @@ def test_full_vocab_sampler_device(mesh_device):
                     params = SamplingParams(
                         temperature=[1.0] * 32, top_k=k, top_p=1.0, enable_log_probs=report, num_logprobs=0
                     )
-                    sampler.reset_sampling_params(format_sampling_params(params, 32, full_vocab=True))
+                    sampler.reset_sampling_params(format_sampling_params(params, 32, clamp_top_k=False))
                     full.prepare(list(range(32)), None)
                     output, log_probs = sampler.sample(logits, tt_out_tok=feedback, enable_trace=True)
                     ttnn.synchronize_device(mesh_device)

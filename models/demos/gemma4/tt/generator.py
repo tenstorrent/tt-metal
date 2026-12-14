@@ -3181,7 +3181,7 @@ class ChunkedPrefillPageTableGuardMixin:
             if sampling is None or not self._g4_sampling_trace_on(i):
                 continue
             tt_sampling = sampling.tt_sampling
-            wide = getattr(tt_sampling, "full_vocab", None)
+            wide = getattr(tt_sampling, "ttnn_sampler", None)
             if wide is None and self._g4_decode_warmup_open():
                 continue
             logits = tt_out_trace[i]

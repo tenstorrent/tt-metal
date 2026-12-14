@@ -8,7 +8,7 @@ import torch
 
 import ttnn
 from models.common.hf_layer_type_attention import layer_type_attention
-from models.common.sampling.full_vocab import vllm_sampling_mode
+from models.common.sampling.vocab_sampler import vllm_sampling_mode
 from models.demos.gemma4_26b_a4b_qb2.tt.generator import Gemma4Generator
 
 
@@ -390,7 +390,7 @@ class Gemma4ForCausalLM:
         if reset_batch or signature != self._sampling_signature:
             # TTNN draws at the current position. Only the bounded model trace
             # increments the seed before sampling and needs a one-step offset.
-            wide = getattr(gen.sampler.tt_sampling, "full_vocab", None)
+            wide = getattr(gen.sampler.tt_sampling, "ttnn_sampler", None)
             seed_offsets = torch.as_tensor(start_pos).flatten()
             if wide is None:
                 seed_offsets = (seed_offsets - 1).clamp_min(0)

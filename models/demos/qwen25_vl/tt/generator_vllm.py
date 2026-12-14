@@ -22,7 +22,7 @@ from vllm.model_executor.models.qwen2_5_vl import (
 from vllm.multimodal import MULTIMODAL_REGISTRY
 
 import ttnn
-from models.common.sampling.full_vocab import configure_vllm_sampling
+from models.common.sampling.vocab_sampler import configure_vllm_sampling
 from models.common.utility_functions import is_wormhole_b0
 from models.demos.qwen25_vl.tt.common import (
     get_hf_visual,

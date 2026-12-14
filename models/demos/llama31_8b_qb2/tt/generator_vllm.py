@@ -8,7 +8,7 @@ from dataclasses import replace
 import torch
 
 import ttnn
-from models.common.sampling.full_vocab import FullVocabSampler, vllm_sampling_mode
+from models.common.sampling.vocab_sampler import FullVocabSampler, vllm_sampling_mode
 from models.demos.llama31_8b_qb2.tt.generator import LlamaGenerator
 
 
@@ -53,7 +53,7 @@ class LlamaForCausalLM:
         if vllm_sampling_mode(standalone="all") is not None:
             # QB2 enforces a 1x4 Blackhole mesh, 32 physical rows and a fixed Llama head.
             model = generator.model
-            generator.sampler.full_vocab = FullVocabSampler(mesh_device, model.vocab_size, model.padded_vocab_size)
+            generator.sampler.ttnn_sampler = FullVocabSampler(mesh_device, model.vocab_size, model.padded_vocab_size)
             generator.sampling_mode = "general"
         return cls(generator)
 

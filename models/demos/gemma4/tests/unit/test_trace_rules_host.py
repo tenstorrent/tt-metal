@@ -925,7 +925,7 @@ def test_full_vocab_captures_both_traces_for_each_logits_buffer(warmup, short):
     sampler._penalties_active = sampler._log_probs_active = False
     wide = SimpleNamespace(states=states, state=states[short])
     sampler.tt_sampling = SimpleNamespace(
-        full_vocab=wide,
+        ttnn_sampler=wide,
         _force_argmax_sampling=False,
         force_argmax_sampling=False,
         log_probs_calculator=Mock(logprobs_enabled=[False], num_logprobs=[0]),
@@ -987,10 +987,10 @@ def test_plain_gemma4_sampling_bound(monkeypatch, mode, batch, eligible, expecte
     from unittest.mock import Mock
 
     pytest.importorskip("vllm")
-    from models.common.sampling import full_vocab
+    from models.common.sampling import vocab_sampler
     from models.demos.gemma4.tt.generator_vllm import Gemma4ForCausalLM
 
-    monkeypatch.setattr(full_vocab, "vllm_sampling_mode", lambda: mode)
+    monkeypatch.setattr(vocab_sampler, "vllm_sampling_mode", lambda: mode)
     sampler = Mock()
     sampler.can_sample_full_vocab.return_value = eligible
     adapter = Gemma4ForCausalLM.__new__(Gemma4ForCausalLM)
@@ -1008,7 +1008,7 @@ def test_gemma4_precompiles_both_programs_after_host_decode(monkeypatch):
     generator = _Gemma4SamplingGenerator.__new__(_Gemma4SamplingGenerator)
     states = {key: SimpleNamespace(short=key) for key in (False, True)}
     wide = SimpleNamespace(states=states, state=states[False])
-    generator.tt_sampling = SimpleNamespace(full_vocab=wide)
+    generator.tt_sampling = SimpleNamespace(ttnn_sampler=wide)
     warm = []
     monkeypatch.setattr(SamplingGenerator, "precompile", lambda self, logits, **kwargs: warm.append(wide.state.short))
     generator.precompile(object(), tt_out_tok=object(), all_configs=False)
@@ -1044,10 +1044,10 @@ def test_page_table_release_skips_precompile_only_for_the_recorded_key(monkeypat
 
 def test_fractured_gemma4_routes_stochastic_draws_and_penalties_to_host(monkeypatch):
     pytest.importorskip("vllm")
-    from models.common.sampling import full_vocab
+    from models.common.sampling import vocab_sampler
     from models.demos.gemma4.tt.generator_vllm import Gemma4ForCausalLM
 
-    monkeypatch.setattr(full_vocab, "vllm_sampling_mode", lambda: "decode_only")
+    monkeypatch.setattr(vocab_sampler, "vllm_sampling_mode", lambda: "decode_only")
     adapter = Gemma4ForCausalLM.__new__(Gemma4ForCausalLM)
     sampler = SimpleNamespace(_allow_topk_sampling=False, _allow_penalties_sampling=False)
     adapter.model = [SimpleNamespace(sampling=SimpleNamespace(tt_sampling=sampler))]

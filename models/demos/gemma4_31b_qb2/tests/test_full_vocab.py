@@ -11,7 +11,7 @@ import pytest
 import torch
 
 import ttnn
-from models.common.sampling import full_vocab
+from models.common.sampling import vocab_sampler
 from models.common.sampling.tt_sampling import TTSampling
 from models.demos.gemma4_31b_qb2.tt import generator, generator_vllm
 from models.demos.gemma4_31b_qb2.tt.generator import CacheState, Gemma4Generator
@@ -27,13 +27,13 @@ def make_adapter(monkeypatch, mode="all", supported=True):
     gen.counters = Counter()
     gen.sampler = TTSampling.__new__(TTSampling)
     gen.sampler.max_top_k = 32
-    gen.sampler.full_vocab = None
+    gen.sampler.ttnn_sampler = None
     gen.sampler.log_probs_calculator = Mock(enable_log_probs=False)
     gen._refresh = Mock()
     monkeypatch.setattr(torch, "set_num_threads", Mock())
     monkeypatch.setattr(generator_vllm, "build_generator", lambda *a, **kw: gen)
     config = SimpleNamespace(additional_config={"tt": {"sample_on_device_mode": mode}})
-    monkeypatch.setattr(full_vocab, "_current_vllm_config", lambda: None if mode == "standalone" else config)
+    monkeypatch.setattr(vocab_sampler, "_current_vllm_config", lambda: None if mode == "standalone" else config)
 
     class State(ttnn.SamplingState):
         def __init__(self, device, *, short, shard_width, vocab_size):
@@ -58,7 +58,7 @@ def make_adapter(monkeypatch, mode="all", supported=True):
 def test_bounded_sampling_without_device_mode_or_supported_layout(monkeypatch, mode, supported, expect_error):
     adapter = make_adapter(monkeypatch, mode, supported)
     assert adapter.model_capabilities["max_device_top_k"] == 32
-    assert adapter.generator.sampler.full_vocab is None
+    assert adapter.generator.sampler.ttnn_sampler is None
     with expect_error(ValueError, "top_k"):
         adapter.generator.configure_sampling(top_k=65)
 
@@ -80,7 +80,7 @@ def test_wide_k_seeds_and_trace_switch_without_reset(monkeypatch, mode):
         enable_log_probs=False,
     )
     gen.configure_sampling(batch=4, **adapter._sampling(params, 4, torch.tensor([13, 13, 22, -1])))
-    wide = gen.sampler.full_vocab
+    wide = gen.sampler.ttnn_sampler
     assert not wide.state.short
     controls = wide.state.update.call_args.kwargs
     assert controls["top_k"] == params.top_k + [1] * 28
@@ -121,7 +121,7 @@ def test_sampling_trace_lifecycle(monkeypatch):
     state = CacheState([], {}, 4, 128)
     result = gen.sample_prefill_outputs([Mock()], state, dict(top_k=65, top_p=0.9, seed=10, seed_positions=9))
     assert result.item() == 42
-    wide = gen.sampler.full_vocab
+    wide = gen.sampler.ttnn_sampler
     entry = gen._entry(state)
     assert [c.args[1] for c in ttnn.sample_full_vocab.call_args_list] == [
         wide.warmup[False],

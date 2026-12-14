@@ -858,6 +858,302 @@ def test_minimal_matmul_strided_reduce_scatter_fused_concat_non_aligned(mesh_dev
     )
 
 
+@pytest.mark.parametrize("mesh_device", [(4, 8)], indirect=True, ids=["4x8"])
+@pytest.mark.parametrize("cluster_axis", [0, 1], ids=["axis_0", "axis_1"])
+@pytest.mark.parametrize(
+    "device_params, topology",
+    [
+        ({"fabric_config": ttnn.FabricConfig.FABRIC_1D_RING, "trace_region_size": 1531456}, ttnn.Topology.Ring),
+    ],
+    indirect=["device_params"],
+    ids=["fabric_ring"],
+)
+def test_minimal_matmul_strided_reduce_scatter_no_counters_cache_hit(mesh_device, cluster_axis, topology):
+    """Program cache hits without caller-owned counters, as gpt_oss calls the op: each chip's op-owned counter scratch
+    is its own buffer, so the per-chip programs do not merge and every hit patches one program per chip (each
+    iteration runs on new inputs)."""
+    mem_config = ttnn.MemoryConfig(ttnn.TensorMemoryLayout.INTERLEAVED, ttnn.BufferType.DRAM)
+    run_minimal_matmul_strided_reduce_scatter_impl(
+        mesh_device,
+        M=512,
+        K=256,
+        N=512,
+        dim=3,
+        num_links=1,
+        input_dtype=ttnn.bfloat16,
+        layout=ttnn.TILE_LAYOUT,
+        mem_config_input=mem_config,
+        mem_config_mm=mem_config,
+        mem_config_rs=mem_config,
+        topology=topology,
+        mm_block_m=64,
+        mm_block_k=64,
+        mm_block_n=64,
+        subblock_h=1,
+        subblock_w=1,
+        mm_core_grid=ttnn.CoreCoord(8, 2),
+        chunk_width_in_mm_blocks=1,
+        rs_mode="fused",
+        cluster_axis=cluster_axis,
+        num_iters=3,
+        pass_counter_buffers=False,
+        check_program_cache=True,
+    )
+
+
+@pytest.mark.timeout(1800)
+@pytest.mark.parametrize("mesh_device", [(4, 8)], indirect=True, ids=["4x8"])
+@pytest.mark.parametrize("cluster_axis", [0, 1], ids=["axis_0", "axis_1"])
+@pytest.mark.parametrize("mm_window_blocks", [None, 2], ids=["progress", "progress_credit"])
+@pytest.mark.parametrize("rows", [(512,), (512, 640)], ids=["fixed_rows", "rows_free"])
+@pytest.mark.parametrize(
+    "device_params, topology",
+    [
+        (
+            {"fabric_config": ttnn.FabricConfig.FABRIC_1D_RING, "trace_region_size": 16 * 1024 * 1024},
+            ttnn.Topology.Ring,
+        ),
+    ],
+    indirect=["device_params"],
+    ids=["fabric_ring"],
+)
+def test_minimal_matmul_strided_reduce_scatter_moved_buffers_on_cache_hit(
+    mesh_device, cluster_axis, mm_window_blocks, rows, topology
+):
+    """Program-cache hits of the fused op (with a bias, a fused-concat second input, the addcmul and a caller-owned RS
+    output) whose tensors and counter arrays sit at new addresses with new contents. A hit rewrites every tensor
+    address and the counter slots that changed since the last call, so the calls move everything (A -> B), move it back
+    (B -> A, where a stale counter record would skip the rewrite), move one tensor at a time, and finally run on
+    reallocated tensors. Each output must match torch and, byte for byte, a fresh-cache run of the same inputs. With the
+    caller-owned counters the calls run one program merged over the ring's devices (asserted by the gtest
+    MinimalMatmulStridedReduceScatterProgramsTest.CallerCountersMergeOneProgram, not here).
+    rows_free: an explicit worker count keeps the rows out of the key, so sets D and E (640 rows) hit the entry built
+    at 512 rows, alternating with A (D -> A -> E -> D), and the reallocated set has 640 rows.
+    fixed_rows: dispatch retargets the recorded slots in place, so the hits then go on around a trace capture + replay
+    and around loading another set of sub-devices and back, each still byte-equal to a fresh-cache run."""
+    import torch
+
+    K, N = 256, 512
+    num_workers_per_link = 1 if len(rows) > 1 else None
+    ring = mesh_device.shape[cluster_axis]
+    slice_n = N // ring
+    mm_core_grid = ttnn.CoreCoord(8, 2)
+    dram = ttnn.MemoryConfig(ttnn.TensorMemoryLayout.INTERLEAVED, ttnn.BufferType.DRAM)
+    grid = mesh_device.compute_with_storage_grid_size()
+    all_cores = ttnn.CoreRangeSet({ttnn.CoreRange(ttnn.CoreCoord(0, 0), ttnn.CoreCoord(grid.x - 1, grid.y - 1))})
+    counter_slots = grid.x * grid.y
+    counter_mem = ttnn.MemoryConfig(
+        ttnn.TensorMemoryLayout.HEIGHT_SHARDED,
+        ttnn.BufferType.L1,
+        ttnn.ShardSpec(all_cores, [1, counter_slots], ttnn.ShardOrientation.ROW_MAJOR),
+    )
+    weight_dims = [None, None]
+    weight_dims[cluster_axis] = 0
+
+    def upload(t, mesh_mapper):
+        return ttnn.from_torch(
+            t,
+            device=mesh_device,
+            layout=ttnn.TILE_LAYOUT,
+            dtype=ttnn.bfloat16,
+            memory_config=dram,
+            mesh_mapper=mesh_mapper,
+        )
+
+    def counters():
+        return ttnn.allocate_tensor_on_device(
+            ttnn.Shape([counter_slots, counter_slots]), ttnn.uint32, ttnn.ROW_MAJOR_LAYOUT, mesh_device, counter_mem
+        )
+
+    def tensor_set(M):
+        host = {
+            "x": torch.randn([1, 1, M, K // 2]),  # the fused concat's prefix
+            "x_suffix": torch.randn([1, 1, M, K // 2]),
+            "weight": torch.randn([ring, 1, K, N]),  # one [K, N] slice per ring position
+            "bias": torch.randn([ring, 1, 1, N]),
+            "residual": torch.randn([1, 1, M, slice_n]),
+            "gate": torch.randn([1, 1, 1, slice_n]),
+        }
+        replicate = ttnn.ReplicateTensorToMesh(mesh_device)
+        shard = ttnn.ShardTensor2dMesh(mesh_device, dims=weight_dims, mesh_shape=tuple(mesh_device.shape))
+        dev = {name: upload(t, shard if name in ("weight", "bias") else replicate) for name, t in host.items()}
+        dev["rs_output"] = upload(torch.zeros([1, 1, M, slice_n]), replicate)
+        dev["progress"] = counters()
+        if mm_window_blocks is not None:
+            dev["credit"] = counters()
+        return host, dev
+
+    torch.manual_seed(0)
+    sets = {"A": tensor_set(rows[0]), "B": tensor_set(rows[0])}
+    if len(rows) > 1:
+        sets.update(D=tensor_set(rows[1]), E=tensor_set(rows[1]))
+    slots = list(sets["A"][1])
+    shared = [n for n in slots if len({s[1][n].buffer_address() for s in sets.values()}) < len(sets)]
+    assert not shared, f"sets {list(sets)} share addresses for {shared}"
+    semaphores = [create_global_semaphores(mesh_device, all_cores, 0) for _ in range(2)]
+    barriers = [ttnn.create_global_semaphore(mesh_device, all_cores, 0) for _ in range(2)]
+    compute_config = ttnn.init_device_compute_kernel_config(
+        mesh_device.arch(),
+        math_fidelity=ttnn.MathFidelity.HiFi2,
+        math_approx_mode=False,
+        fp32_dest_acc_en=True,
+        packer_l1_acc=True,
+    )
+    matmul_config = ttnn.MinimalMatmulConfig(
+        M_block_size=2,
+        K_block_size=2,
+        N_block_size=2,
+        subblock_h=1,
+        subblock_w=1,
+        compute_with_storage_grid_size=mm_core_grid,
+    )
+    calls = [0]
+
+    def launch(pick):
+        dev = {name: sets[pick[name]][1][name] for name in slots}
+        s = calls[0] % 2
+        calls[0] += 1
+        mm_out, rs_out = ttnn.experimental.minimal_matmul_strided_reduce_scatter_async(
+            [dev["x"], dev["x_suffix"]],
+            dev["weight"],
+            3,
+            semaphores[s],
+            ttnn.CoreCoord(0, mm_core_grid.y),
+            num_links=1,
+            memory_config_mm=dram,
+            rs_output_mem_config=dram,
+            topology=topology,
+            cluster_axis=cluster_axis,
+            bias=dev["bias"],
+            config=matmul_config,
+            compute_kernel_config=compute_config,
+            barrier_semaphore=barriers[s],
+            num_workers_per_link=num_workers_per_link,
+            chunk_width_in_mm_blocks=1,
+            optional_rs_output_tensor=dev["rs_output"],
+            fused_ternary_scalar=1.0,
+            addcmul_input_tensor1=dev["residual"],
+            addcmul_input_tensor2=dev["gate"],
+            mm_window_blocks=mm_window_blocks,
+            mm_progress_counters=dev["progress"],
+            mm_credit_counters=dev.get("credit"),
+        )
+        return mm_out, rs_out
+
+    def per_device(mm_out, rs_out):
+        outs = [rs_out] if mm_window_blocks is not None else [rs_out, mm_out]
+        return [[ttnn.to_torch(t) for t in ttnn.get_device_tensors(o)] for o in outs]
+
+    def run(pick):
+        """Runs `pick` (slot -> set) and returns the per-device MM and RS outputs; the RS output is a set's buffer,
+        so it is read back before a later call overwrites it. The MM output is checked unwindowed only (windowed, it
+        holds the last blocks per core)."""
+        mm_out, rs_out = launch(pick)
+        ttnn.synchronize_device(mesh_device)
+        return mm_out, rs_out, per_device(mm_out, rs_out)
+
+    def fresh_run(pick, label):
+        """A fresh-cache run of `pick`, checked against torch; returns its per-device outputs."""
+        mesh_device.disable_and_clear_program_cache()
+        mesh_device.enable_program_cache()
+        _, rs_out, outs = run(pick)
+        host = {name: sets[pick[name]][0][name] for name in ("x", "x_suffix", "weight", "bias", "residual", "gate")}
+        x = torch.cat([host["x"], host["x_suffix"]], dim=3)
+        reduced = x @ host["weight"].sum(dim=0) + host["bias"].sum(dim=0)
+        golden = [
+            torch.addcmul(host["residual"], chunk, host["gate"], value=1.0)
+            for chunk in torch.chunk(reduced, ring, dim=3)
+        ]
+        # Concatenate the ring's slices along N; the other mesh axis holds copies and is dropped.
+        concat_mesh_shape = list(mesh_device.shape)
+        concat_mesh_shape[1 - cluster_axis] = 1
+        concat_dims = [3, 3]
+        concat_dims[1 - cluster_axis] = 0
+        torch_out = ttnn.to_torch(
+            rs_out,
+            mesh_composer=ttnn.create_mesh_composer(
+                mesh_device, ttnn.MeshComposerConfig(concat_dims, ttnn.MeshShape(concat_mesh_shape))
+            ),
+        )
+        for position, chunk in enumerate(torch.chunk(torch_out, ring, dim=3)):
+            passed, pcc = comp_pcc(golden[position], chunk, 0.99)
+            assert passed, f"{label} ring position {position} RS FAILED: PCC {pcc}"
+        return outs
+
+    def assert_matches_fresh(got, fresh, label):
+        differ = [
+            (o, dev)
+            for o in range(len(fresh))
+            for dev in range(len(fresh[o]))
+            if not torch.equal(got[o][dev], fresh[o][dev])
+        ]
+        assert not differ, f"{label}: (output, device) pairs differ from a fresh-cache run: {differ[:8]}"
+
+    def all_of(k):
+        return {name: k for name in slots}
+
+    all_a = all_of("A")
+    picks = [all_a, all_of("B"), all_a] + [{**all_a, name: "B"} for name in slots]
+    if len(rows) > 1:
+        picks += [all_of("D"), all_a, all_of("E"), all_of("D")]
+    fresh = [fresh_run(pick, f"call {i} {pick}") for i, pick in enumerate(picks)]
+
+    def hit(pick):
+        entries = mesh_device.num_program_cache_entries()
+        outs = run(pick)
+        assert mesh_device.num_program_cache_entries() == entries, f"{pick} was not a program-cache hit"
+        return outs
+
+    mesh_device.disable_and_clear_program_cache()
+    mesh_device.enable_program_cache()
+    hits = [run(picks[0])] + [hit(pick) for pick in picks[1:]]  # MM outputs kept alive: each lands at a new address
+    for i, (pick, (_, _, outs)) in enumerate(zip(picks, hits)):
+        assert_matches_fresh(outs, fresh[i], f"call {i} {pick}")
+
+    sets["C"] = tensor_set(rows[-1])  # allocated before A is freed, so no slot can land on an address it held
+    old = {s[1][n].buffer_address() for k, s in sets.items() if k != "C" for n in slots}
+    reused = [n for n in slots if sets["C"][1][n].buffer_address() in old]
+    assert not reused, f"the reallocated set reuses earlier addresses for {reused}"
+    for t in sets.pop("A")[1].values():
+        ttnn.deallocate(t)
+    all_c = all_of("C")
+    _, _, realloc_hit = hit(all_c)
+    fresh_c = fresh_run(all_c, "reallocated")
+    assert_matches_fresh(realloc_hit, fresh_c, "reallocated")
+    if len(rows) > 1:
+        return
+
+    all_b = all_of("B")
+    fresh_b = fresh_run(all_b, "B")
+    mesh_device.disable_and_clear_program_cache()
+    mesh_device.enable_program_cache()
+    run(all_c)
+    assert_matches_fresh(hit(all_b)[2], fresh_b, "hit before the trace")
+    entries = mesh_device.num_program_cache_entries()
+    trace_id = ttnn.begin_trace_capture(mesh_device, cq_id=0)
+    traced = launch(all_c)
+    ttnn.end_trace_capture(mesh_device, trace_id, cq_id=0)
+    try:
+        assert mesh_device.num_program_cache_entries() == entries, "the trace capture was not a program-cache hit"
+        ttnn.execute_trace(mesh_device, trace_id, cq_id=0, blocking=False)
+        ttnn.synchronize_device(mesh_device)
+        assert_matches_fresh(per_device(*traced), fresh_c, "trace replay")
+        assert_matches_fresh(hit(all_b)[2], fresh_b, "hit after the trace capture")
+        assert_matches_fresh(hit(all_c)[2], fresh_c, "second hit after the trace capture")
+        ttnn.execute_trace(mesh_device, trace_id, cq_id=0, blocking=False)
+        ttnn.synchronize_device(mesh_device)
+        assert_matches_fresh(per_device(*traced), fresh_c, "trace replay after eager hits")
+    finally:
+        ttnn.release_trace(mesh_device, trace_id)
+
+    other = mesh_device.create_sub_device_manager([ttnn.SubDevice([all_cores])], 0)
+    mesh_device.load_sub_device_manager(other)
+    mesh_device.clear_loaded_sub_device_manager()
+    mesh_device.remove_sub_device_manager(other)
+    assert_matches_fresh(hit(all_b)[2], fresh_b, "hit after a sub-device switch")
+    assert_matches_fresh(hit(all_c)[2], fresh_c, "second hit after a sub-device switch")
+
+
 # Production blockings the models adopted from the 2026-08-24 windowed-handoff sweep (see
 # fused_mmrs_configs). Kept OUT of test_minimal_matmul_strided_reduce_scatter_async's test_config
 # list on purpose: that test crosses every config with 2 cluster axes x 2 iteration settings x

@@ -26,7 +26,7 @@ from vllm.model_executor.models.qwen3_5 import (
 from vllm.multimodal import MULTIMODAL_REGISTRY
 
 import ttnn
-from models.common.sampling.full_vocab import configure_vllm_sampling, vllm_sampling_mode
+from models.common.sampling.vocab_sampler import configure_vllm_sampling, vllm_sampling_mode
 from models.common.utility_functions import is_blackhole
 from models.demos.blackhole.qwen36.tt.common import create_tt_model
 from models.demos.blackhole.qwen36.tt.generator_interface import warmup_decode_buckets

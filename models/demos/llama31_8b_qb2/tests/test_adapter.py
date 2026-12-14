@@ -45,7 +45,7 @@ def test_decode_rejects_legacy_input_contract_before_changing_state(reset_batch,
 
 
 def test_device_sampling_keeps_wide_k_and_absolute_draw_positions(monkeypatch):
-    from models.common.sampling import full_vocab
+    from models.common.sampling import vocab_sampler
     from models.demos.llama31_8b_qb2.tt import generator_vllm
     from models.demos.llama31_8b_qb2.tt.generator import LlamaGenerator, QB2Sampling
 
@@ -55,14 +55,14 @@ def test_device_sampling_keeps_wide_k_and_absolute_draw_positions(monkeypatch):
     generator.model = SimpleNamespace(vocab_size=128256, padded_vocab_size=131072, supported_context=131072)
     generator.sampler = QB2Sampling.__new__(QB2Sampling)
     generator.sampler.max_top_k = 32
-    generator.sampler.full_vocab = None
+    generator.sampler.ttnn_sampler = None
     generator.sampler.log_probs_calculator = Mock(enable_log_probs=False)
     generator.sampling_mode = "split"
     generator._copy = Mock()
     monkeypatch.setattr(torch, "set_num_threads", Mock())
     monkeypatch.setattr(generator_vllm, "LlamaGenerator", lambda *a, **kw: generator)
     config = SimpleNamespace(additional_config={"tt": {"sample_on_device_mode": "all"}})
-    monkeypatch.setattr(full_vocab, "_current_vllm_config", lambda: config)
+    monkeypatch.setattr(vocab_sampler, "_current_vllm_config", lambda: config)
 
     class State:
         def __init__(self, device, *, short, **kwargs):
@@ -81,7 +81,7 @@ def test_device_sampling_keeps_wide_k_and_absolute_draw_positions(monkeypatch):
     hf = SimpleNamespace(vocab_size=128256, hidden_size=4096)
     adapter = LlamaForCausalLM.initialize_vllm_model(hf, generator.mesh_device, 32)
     params = SimpleNamespace(top_k=[65, 0] + [32] * 30, temperature=1.0, top_p=0.9, seed=42)
-    wide = generator.sampler.full_vocab
+    wide = generator.sampler.ttnn_sampler
     assert wide is not None
     adapter._sampling(params, torch.arange(32))
     assert not wide.state.short

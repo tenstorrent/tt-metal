@@ -38,7 +38,7 @@ from models.ttt_compat.tt.generator import Generator
 )
 def test_only_loaded_supported_sampler_drops_limit(monkeypatch, name, batch, dp, has_sampler, supported, enabled):
     stub_vllm_if_missing(monkeypatch)
-    monkeypatch.setattr("models.common.sampling.full_vocab._current_vllm_config", lambda: None)
+    monkeypatch.setattr("models.common.sampling.vocab_sampler._current_vllm_config", lambda: None)
     from models.ttt_compat.tt import generator_vllm
 
     cls = next(
@@ -99,7 +99,7 @@ def test_only_loaded_supported_sampler_drops_limit(monkeypatch, name, batch, dp,
 @pytest.mark.parametrize("enabled", [False, True])
 def test_hybrid_adapter_preserves_sampling_contract(monkeypatch, adapter, enabled):
     stub_vllm_if_missing(monkeypatch)
-    monkeypatch.setattr("models.common.sampling.full_vocab._current_vllm_config", lambda: None)
+    monkeypatch.setattr("models.common.sampling.vocab_sampler._current_vllm_config", lambda: None)
     from models.ttt_compat.tt import generator_vllm
 
     cls = getattr(generator_vllm, adapter)
@@ -124,7 +124,8 @@ def test_prefill_preserves_requested_k_before_slot_mapping(monkeypatch, batched,
     monkeypatch.setattr(ttnn, "reshape", torch.reshape)
     sampler = Mock()
     sampler.tt_sampling.max_batch_size = 32
-    sampler.tt_sampling.full_vocab = Mock() if full_vocab else None
+    sampler.tt_sampling.full_vocab_enabled = False
+    sampler.tt_sampling.ttnn_sampler = Mock() if full_vocab else None
     backend = SimpleNamespace(
         sampling=sampler,
         _supports_on_device_sampling=True,
@@ -165,7 +166,7 @@ def test_prefill_preserves_requested_k_before_slot_mapping(monkeypatch, batched,
     state = sampler.apply_prefill_state.call_args.kwargs
     assert state["empty_slots"] == slots
     if full_vocab:
-        sampler.tt_sampling.full_vocab.prepare.assert_called_once_with(
+        sampler.tt_sampling.ttnn_sampler.prepare.assert_called_once_with(
             sampler.seed_manager.get_new_values.return_value, slots if batched else None, prefill=True
         )
     formatted = state["sampling_params"]
@@ -214,12 +215,12 @@ def test_full_vocab_decode_prepares_live_slots_after_remap_and_before_masked_sam
     assert formatted.top_p[:3] == [0.9, 0.0, 0.8]
     assert formatted.presence_penalty[:3] == params.presence_penalty
     sampler.seed_manager.get_new_values.assert_called_once_with([0, 2])
-    sampler.tt_sampling.full_vocab.prepare.assert_called_once_with(seeds, [0, 2])
+    sampler.tt_sampling.ttnn_sampler.prepare.assert_called_once_with(seeds, [0, 2])
     assert sampler.sample.call_args.kwargs["grammar_bitmask"] is mask
     assert sampler.sample.call_args.kwargs["logits"] is logits
     assert [call[0] for call in sampler.mock_calls[-3:]] == [
         "seed_manager.get_new_values",
-        "tt_sampling.full_vocab.prepare",
+        "tt_sampling.ttnn_sampler.prepare",
         "sample",
     ]
 

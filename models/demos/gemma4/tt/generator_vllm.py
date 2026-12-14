@@ -888,7 +888,7 @@ class Gemma4ForCausalLM(ChunkedPrefillPageTableGuardMixin, HybridAttentionForCau
         return getattr(getattr(model, "sampling", None), "tt_sampling", None)
 
     def _configure_vllm_sampling(self, max_batch_size):
-        from models.common.sampling.full_vocab import vllm_sampling_mode
+        from models.common.sampling.vocab_sampler import vllm_sampling_mode
 
         mode = vllm_sampling_mode()
         if mode is None or isinstance(self, (Gemma4DFlashBase, Gemma4SpecContractBase)):

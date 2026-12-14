@@ -237,7 +237,7 @@ class LlamaGenerator:
         # The TT kernel multiplies logits by temp. Match the common sampling
         # formatter: public temperature T therefore binds inverse temperature.
         self.sampler.reset_params(k=k, p=p, temp=temp.reciprocal())
-        wide = self.sampler.full_vocab
+        wide = self.sampler.ttnn_sampler
         if wide is not None:
             if seed is None:
                 # A parameter-only reload can have stale host positions. Copy
@@ -284,7 +284,7 @@ class LlamaGenerator:
 
     def _sample_step(self):
         output = self.sampler(self.logits, tt_out_tok=self.tokens)
-        if self.sampler.full_vocab is None:
+        if self.sampler.ttnn_sampler is None:
             ttnn.plus_one(self.sampler.seeds_tt_tensor)
         if self.record_token_history:
             ttnn.generic_op([self.tokens, self.history_index, self.token_history], self.history_program)
@@ -400,7 +400,7 @@ class LlamaGenerator:
         saved_logits = ttnn.clone(self.logits)
         # Warmup mutates cache/token/position/seed state; save only small state
         # here. This is setup, outside the token loop and performance window.
-        wide = self.sampler.full_vocab
+        wide = self.sampler.ttnn_sampler
         rng_state = wide.state.controls if wide is not None else self.sampler.seeds_tt_tensor
         state_tensors = [self.tokens, rng_state, self.history_index]
         for positions, rotary, _ in self.decode_family_states.values():

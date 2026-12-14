@@ -1,0 +1,128 @@
+# SPDX-FileCopyrightText: 2026 Tenstorrent USA, Inc.
+# SPDX-License-Identifier: Apache-2.0
+"""Persistent sampling controls shared by prefill and decode."""
+
+from __future__ import annotations
+
+import secrets
+
+import ttnn
+
+
+def clamp_top_k(sampler) -> bool:
+    """Only the bounded sampler needs the formatter to cap the requested k."""
+    return getattr(sampler, "ttnn_sampler", None) is None and not getattr(sampler, "full_vocab_enabled", False)
+
+
+def _current_vllm_config():
+    # Standalone model tests and demos can use the shared sampler without vLLM.
+    try:
+        from vllm.config import get_current_vllm_config_or_none
+    except ImportError:
+        return None
+    return get_current_vllm_config_or_none()
+
+
+def vllm_sampling_mode(*, standalone=None):
+    """Distinguish a standalone adapter from a vLLM engine that selected CPU sampling."""
+    config = _current_vllm_config()
+    if config is None:
+        return standalone
+    return (config.additional_config or {}).get("tt", {}).get("sample_on_device_mode")
+
+
+def configure_vllm_sampling(adapter, models, max_batch_size: int, *, decode_only: bool = False) -> None:
+    """Install the shared sampler before warmup, keeping the class default for other instances."""
+    mode = vllm_sampling_mode(standalone=None if decode_only else "all")
+    if decode_only and mode == "all":
+        raise ValueError(f"{type(adapter).__name__} returns prefill logits. Use sample_on_device_mode='decode_only'.")
+    if mode is None:
+        return
+    if any(not getattr(model, "_supports_on_device_sampling", False) or model.sampling is None for model in models):
+        adapter.model_capabilities = {**adapter.model_capabilities, "supports_sample_on_device": False}
+        adapter.model_capabilities.pop("supports_device_grammar", None)
+        adapter._device_grammar_available = False
+        return
+    # vLLM assigns different seeds to children of one request. Independent
+    # requests with the same seed must agree on both bounded and wide layouts.
+    for model in models:
+        model.sampling.seed_manager.salt_duplicate_seeds = False
+    if len(models) != 1:
+        return
+    model = models[0]
+    # The output must match the feedback buffer. Qwen3.6 pads logits to 32
+    # and reads back IDs separately, even for a smaller decode bucket.
+    if max_batch_size != 32 and getattr(model, "_tt_supports_decode_token_feedback", True):
+        return
+    if model.sampling.can_sample_full_vocab():
+        model.sampling.enable_full_vocab_sampling()
+        adapter.model_capabilities = adapter.model_capabilities.copy()
+        del adapter.model_capabilities["max_device_top_k"]
+
+
+class FullVocabSampler:
+    """Stage controls before the caller captures or replays a sampling trace.
+
+    SeedManager supplies a fresh position-specific seed for explicit requests.
+    For unseeded requests TTNN advances the counter on device until the next
+    reset. A reload without new seeds starts independent unseeded streams.
+    """
+
+    def __init__(self, device, vocab_size, padded_vocab_size):
+        self.states = {
+            short: ttnn.SamplingState(
+                device, vocab_size=vocab_size, shard_width=padded_vocab_size // device.get_num_devices(), short=short
+            )
+            for short in (False, True)
+        }
+        self.warmup = {short: state.for_warmup() for short, state in self.states.items()}
+        self.state = self.states[False]
+        self.set_params([1] * 32, [1.0] * 32, [1.0] * 32)
+
+        # Both TTNN states start with all rows active and greedy controls.
+        self.dirty = False
+        self.active = [True] * 32
+
+    def set_params(self, k, p, inverse_temperature):
+        # The common model formatter encodes greedy as k=1, p=0, inverse temperature=1.
+        self.k = [int(value) for value in k]
+        self.p = [1.0 if limit == 1 else float(value) for limit, value in zip(self.k, p, strict=True)]
+        self.temperature = [
+            0.0 if limit == 1 or inv == 0 else 1.0 / float(inv)
+            for limit, inv in zip(self.k, inverse_temperature, strict=True)
+        ]
+        self.dirty = True
+
+    def prepare(self, seeds, active_slots, *, prefill=False, counters=None):
+        """Populate the persistent buffer before an outer prefill trace or a decode trace."""
+        # MAX_UINT32 asks the old sampler to stop reseeding. TTNN already advances
+        # its own counters, so that transition needs no host-to-device upload.
+        fresh = seeds is not None and any(seed != 0xFFFFFFFF for seed in seeds)
+        active = [True] * 32 if active_slots is None else [False] * 32
+        if active_slots is not None:
+            for slot in active_slots:
+                active[slot] = True
+        # Prefill is itself captured outside SamplingGenerator. Use one fixed
+        # program even when a later request changes its k on the same trace.
+        short = not prefill and ttnn.SamplingState.short_eligible(top_k=self.k, temperature=self.temperature)
+        if not self.dirty and not fresh and self.active == active and self.state.short == short:
+            return
+        self.state = self.states[short]
+        self.state.update(
+            top_k=self.k,
+            top_p=self.p,
+            temperature=self.temperature,
+            min_p=[0.0] * 32,
+            seeds=list(seeds) if fresh else [secrets.randbits(32) for _ in range(32)],
+            counters=[0] * 32 if counters is None else counters,
+            active=active,
+        )
+        self.active = active
+        self.dirty = False
+
+    def sample(self, logits, output):
+        if logits.dtype != ttnn.bfloat16:
+            logits = ttnn.typecast(logits, ttnn.bfloat16, memory_config=ttnn.DRAM_MEMORY_CONFIG)
+        else:
+            logits = ttnn.to_memory_config(logits, ttnn.DRAM_MEMORY_CONFIG)
+        return ttnn.sample_full_vocab(logits, self.state, output_tensor=output)

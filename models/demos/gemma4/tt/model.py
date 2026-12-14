@@ -313,7 +313,7 @@ class _Gemma4SamplingGenerator(SamplingGenerator):
         # A host-only decode trace can precede the first device decode when startup
         # warmup is disabled. The shared generator then requests only one variant,
         # but each Gemma decode bucket records both plain sampling programs.
-        wide = getattr(self.tt_sampling, "full_vocab", None)
+        wide = getattr(self.tt_sampling, "ttnn_sampler", None)
         if wide is None or kwargs.get("all_configs") or kwargs.get("tt_out_tok") is None:
             return super().precompile(logits, **kwargs)
         active = wide.state

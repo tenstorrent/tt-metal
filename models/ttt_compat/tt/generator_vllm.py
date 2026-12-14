@@ -32,7 +32,7 @@ except ImportError:
 
 import ttnn
 from models.common.llama_models import create_vision_mask
-from models.common.sampling.full_vocab import configure_vllm_sampling
+from models.common.sampling.vocab_sampler import configure_vllm_sampling
 from models.common.utility_functions import is_wormhole_b0, nearest_32
 from models.ttt_compat.tt.generator import Generator, create_submeshes
 from models.ttt_compat.tt.model import Transformer

@@ -202,7 +202,7 @@ def test_condense_rewrites_the_gdn_page_index_before_decode(monkeypatch, samplin
 @pytest.mark.parametrize("devices", [1, 2])
 def test_unsupported_device_sampling_fails_at_startup(expect_error, monkeypatch, devices):
     Qwen36ForCausalLM = _import_qwen36_vllm(monkeypatch)
-    from models.common.sampling import full_vocab
+    from models.common.sampling import vocab_sampler
     from models.demos.blackhole.qwen36.tt import qwen36_vllm
 
     model = SimpleNamespace(
@@ -213,7 +213,7 @@ def test_unsupported_device_sampling_fails_at_startup(expect_error, monkeypatch,
         init_vision_model=lambda: None,
     )
     config = SimpleNamespace(additional_config={"tt": {"sample_on_device_mode": "decode_only"}})
-    monkeypatch.setattr(full_vocab, "_current_vllm_config", lambda: config)
+    monkeypatch.setattr(vocab_sampler, "_current_vllm_config", lambda: config)
     monkeypatch.setenv("MODEL_WEIGHTS_DIR", ".")
     monkeypatch.setattr(qwen36_vllm, "create_tt_model", lambda *a, **kw: (model.args, model, None))
     monkeypatch.setattr(qwen36_vllm, "_vision_warmup_patches", lambda model: 0)

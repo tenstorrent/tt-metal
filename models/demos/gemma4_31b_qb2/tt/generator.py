@@ -275,7 +275,7 @@ class Gemma4Generator:
                 raise ValueError("Sampling parameters need one value per fixed slot")
             return values
 
-        wide = self.sampler.full_vocab
+        wide = self.sampler.ttnn_sampler
         ks, ps, ts, seeds = map(rows, (top_k, top_p, temperature, seed))
         for i in range(batch):
             if not math.isfinite(ts[i]) or ts[i] < 0 or not math.isfinite(ps[i]) or not 0 <= ps[i] <= 1:
@@ -481,7 +481,7 @@ class Gemma4Generator:
         return self._read_tokens(entry["tokens"], batch).reshape(-1, 1)
 
     def _replay_sampling(self, entry):
-        wide = self.sampler.full_vocab
+        wide = self.sampler.ttnn_sampler
         short = wide is not None and wide.state.short
         ttnn.execute_trace(self.mesh, entry["sampling_traces"][short], cq_id=0, blocking=False)
         self.counters["sampling_replays"] += 1
@@ -539,7 +539,7 @@ class Gemma4Generator:
         logger.info("Warming sampling trace")
         # Setup must not consume a caller's random stream. Preserve the actual
         # on-device seed state even if a previous request already advanced it.
-        wide = self.sampler.full_vocab
+        wide = self.sampler.ttnn_sampler
         if wide is not None:
             for controls in wide.warmup.values():
                 self._sample_step(entry, controls)

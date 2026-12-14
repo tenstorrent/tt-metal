@@ -8,7 +8,7 @@ import torch
 
 import ttnn
 from models.common.hf_layer_type_attention import layer_type_attention
-from models.common.sampling.full_vocab import FullVocabSampler, vllm_sampling_mode
+from models.common.sampling.vocab_sampler import FullVocabSampler, vllm_sampling_mode
 from models.demos.gemma4_31b_qb2.tt.decoder import Decoder
 from models.demos.gemma4_31b_qb2.tt.generator import CacheState, build_generator
 
@@ -71,7 +71,7 @@ class Gemma4ForCausalLM:
             and hasattr(getattr(ttnn, "SamplingState", None), "supports_layout")
             and ttnn.SamplingState.supports_layout(mesh_device, vocab_size=vocab, padded_vocab_size=vocab)
         ):
-            generator.sampler.full_vocab = FullVocabSampler(mesh_device, vocab, vocab)
+            generator.sampler.ttnn_sampler = FullVocabSampler(mesh_device, vocab, vocab)
             adapter.model_capabilities = adapter.model_capabilities.copy()
             del adapter.model_capabilities["max_device_top_k"]
         return adapter
@@ -180,7 +180,7 @@ class Gemma4ForCausalLM:
                 raise ValueError(f"The shared host sampler must handle {name}")
         seeds = [0] * batch
         seed_positions = 0
-        if reset_seed and self.generator.sampler.full_vocab is not None:
+        if reset_seed and self.generator.sampler.ttnn_sampler is not None:
             seeds = [secrets.randbits(63) if seed is None else int(seed) for seed in rows("seed")]
             seed_positions = [int(pos) for pos in positions]
         elif reset_seed:

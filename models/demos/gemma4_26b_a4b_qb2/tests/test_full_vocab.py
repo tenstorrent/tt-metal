@@ -9,7 +9,7 @@ import pytest
 import torch
 
 import ttnn
-from models.common.sampling import full_vocab
+from models.common.sampling import vocab_sampler
 from models.common.sampling.generator import SamplingParams
 from models.common.sampling.tt_sampling import TTSampling
 from models.demos.gemma4_26b_a4b_qb2.tt import generator_vllm
@@ -34,7 +34,7 @@ def make_adapter(monkeypatch, mode, supported=True):
     sampler.tt_penalties = Mock()
     sampler.tt_sampling = tt = object.__new__(TTSampling)
     tt._sampling_dp = 1
-    tt.sub_core_grids = tt.full_vocab = None
+    tt.sub_core_grids = tt.ttnn_sampler = None
     tt.vocab_size = tt.padded_vocab_size = 262144
     tt.max_top_k = tt.max_batch_size = 32
     tt.log_probs_calculator = Mock(enable_log_probs=False, _use_topk_logprobs=False)
@@ -57,7 +57,7 @@ def make_adapter(monkeypatch, mode, supported=True):
     monkeypatch.setattr(generator_vllm, "Gemma4Generator", lambda *a, **kw: gen)
     monkeypatch.setenv("GEMMA4_26B_ALLOW_HOST_SAMPLING", "1")
     config = SimpleNamespace(additional_config={"tt": {"sample_on_device_mode": mode}})
-    monkeypatch.setattr(full_vocab, "_current_vllm_config", lambda: None if mode == "standalone" else config)
+    monkeypatch.setattr(vocab_sampler, "_current_vllm_config", lambda: None if mode == "standalone" else config)
     hf = SimpleNamespace(hidden_size=2816, num_hidden_layers=30)
     return generator_vllm.Gemma4ForCausalLM.initialize_vllm_model(hf, gen.mesh, 4, 2048)
 
@@ -66,7 +66,7 @@ def make_adapter(monkeypatch, mode, supported=True):
 def test_original_bound_without_device_mode_or_supported_layout(monkeypatch, mode, supported):
     adapter = make_adapter(monkeypatch, mode, supported)
     assert adapter.model_capabilities["max_device_top_k"] == 32
-    assert adapter.generator.sampler.tt_sampling.full_vocab is None
+    assert adapter.generator.sampler.tt_sampling.ttnn_sampler is None
     assert adapter.generator._validate_sampling(SamplingParams(1.0, 65, 0.9)).top_k[0] == 32
 
 
@@ -76,7 +76,7 @@ def test_wide_k_row_movement_and_counter_reset(monkeypatch, mode):
     assert "max_device_top_k" not in adapter.model_capabilities
     assert type(adapter).model_capabilities["max_device_top_k"] == 32
     gen = adapter.generator
-    wide = gen.sampler.tt_sampling.full_vocab
+    wide = gen.sampler.tt_sampling.ttnn_sampler
     tables = [torch.zeros(4, 64, dtype=torch.int32)]
     params = SamplingParams([0.75], [65], [0.9], seed=[42])
     adapter.prefill_forward(
@@ -111,7 +111,7 @@ def test_wide_k_row_movement_and_counter_reset(monkeypatch, mode):
     update = wide.state.update
     initial = update.call_args.kwargs
     assert not wide.state.short
-    assert initial["top_k"][:4] == params.top_k
+    assert initial["top_k"][:4] == [65, 1, 0, 0]
     assert initial["counters"][:4] == [8, 0, 8, 24]
     assert initial["active"] == [True, False, True, True] + [False] * 28
     seeds = initial["seeds"]
@@ -144,7 +144,7 @@ def test_decode_precompile_capture_and_replay_keep_public_tokens(monkeypatch):
     sampler._active_trace_bucket = None
     sampler.cq_id = 0
     gen.configure_sampling(SamplingParams(1.0, 64, 0.9, seed=42), seed_offsets=[8])
-    wide = sampler.tt_sampling.full_vocab
+    wide = sampler.tt_sampling.ttnn_sampler
     observed = []
 
     def sample(logits, *, tt_out_tok, **kwargs):

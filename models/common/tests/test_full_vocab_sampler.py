@@ -7,7 +7,7 @@ from unittest.mock import Mock
 
 import pytest
 
-from models.common.sampling import SamplingGenerator, SamplingParams, format_sampling_params, full_vocab
+from models.common.sampling import SamplingGenerator, SamplingParams, format_sampling_params, vocab_sampler
 
 
 @pytest.fixture
@@ -17,21 +17,21 @@ def sampler(monkeypatch):
     runtime.SamplingState.short_eligible.side_effect = lambda top_k, temperature: all(
         t == 0 or 0 < k <= 64 for k, t in zip(top_k, temperature, strict=True)
     )
-    monkeypatch.setattr(full_vocab, "ttnn", runtime)
-    return full_vocab.FullVocabSampler(Mock(get_num_devices=lambda: 2), 128256, 128256)
+    monkeypatch.setattr(vocab_sampler, "ttnn", runtime)
+    return vocab_sampler.FullVocabSampler(Mock(get_num_devices=lambda: 2), 128256, 128256)
 
 
 @pytest.mark.parametrize("k", [-1, 0, 33, 64, 65, 128256])
 def test_decode_controls_preserve_k_and_skip_steady_uploads(sampler, k):
     params = SamplingParams(temperature=[0.0, 0.5], top_p=[1.0, 0.9], top_k=[0, k])
     assert format_sampling_params(params, 32).top_k[:2] == [1, 32]
-    fmt = format_sampling_params(params, 32, full_vocab=True)
+    fmt = format_sampling_params(params, 32, clamp_top_k=False)
     sampler.set_params(fmt.top_k, fmt.top_p, fmt.temperature)
     sampler.prepare(list(range(32)), [0, 1])
     assert sampler.state.short == (1 <= k <= 64)
     cmd = sampler.state.update.call_args.kwargs
     assert cmd["temperature"][:2] == [0, 0.5]
-    assert cmd["top_k"][:2] == [1, k]
+    assert cmd["top_k"][:2] == [1, max(k, 0)]
     assert cmd["top_p"][:2] == [1, 0.9]
     assert cmd["active"] == [True, True] + [False] * 30
     assert cmd["seeds"] == list(range(32))
@@ -49,7 +49,7 @@ def test_decode_controls_preserve_k_and_skip_steady_uploads(sampler, k):
 @pytest.mark.parametrize("traced", [False, True])
 def test_direct_sample_uploads_pending_controls_before_trace_selection(sampler, traced):
     sg = SamplingGenerator.__new__(SamplingGenerator)
-    sg.tt_sampling = SimpleNamespace(full_vocab=sampler, force_argmax_sampling=False)
+    sg.tt_sampling = SimpleNamespace(ttnn_sampler=sampler, force_argmax_sampling=False)
     sg._penalties_active = False
     sg._active_trace_bucket, sg._trace_states = None, {}
     sg._run_sampling = Mock(return_value=(None, None))
@@ -76,7 +76,7 @@ def test_prefill_uses_one_program_and_decode_can_switch(sampler):
 
 def test_warmup_does_not_consume_request_draws(sampler, expect_error):
     sg = SamplingGenerator.__new__(SamplingGenerator)
-    sg.tt_sampling = SimpleNamespace(full_vocab=sampler)
+    sg.tt_sampling = SimpleNamespace(ttnn_sampler=sampler)
     sg._penalties_active = False
     sg._run_sampling = Mock(side_effect=RuntimeError("compile error"))
     original = sampler.state
@@ -85,7 +85,7 @@ def test_warmup_does_not_consume_request_draws(sampler, expect_error):
     assert sampler.state is original
     sg._run_sampling = lambda *a, **k: sampler.sample(Mock(), None)
     sg.precompile(Mock())
-    assert full_vocab.ttnn.sample_full_vocab.call_args.args[1] is sampler.warmup[False]
+    assert vocab_sampler.ttnn.sample_full_vocab.call_args.args[1] is sampler.warmup[False]
     assert sampler.state is original
 
 
@@ -95,7 +95,7 @@ def test_shared_trace_keys_replay_and_reject_stale_buffers(sampler, monkeypatch,
     runtime = Mock()
     monkeypatch.setattr(generator, "ttnn", runtime)
     sg = SamplingGenerator.__new__(SamplingGenerator)
-    sg.tt_sampling = SimpleNamespace(full_vocab=sampler, force_argmax_sampling=False)
+    sg.tt_sampling = SimpleNamespace(ttnn_sampler=sampler, force_argmax_sampling=False)
     sg._penalties_active = False
     sg.mesh_device, sg.cq_id = Mock(), 0
     sg._active_trace_bucket, sg._trace_states = None, {}
@@ -117,7 +117,7 @@ def test_shared_trace_keys_replay_and_reject_stale_buffers(sampler, monkeypatch,
 def test_remap_requires_authoritative_reload(sampler, expect_error):
     sg = SamplingGenerator.__new__(SamplingGenerator)
     sg.seed_manager = Mock(max_batch_size=32)
-    sg.tt_sampling = SimpleNamespace(full_vocab=sampler)
+    sg.tt_sampling = SimpleNamespace(ttnn_sampler=sampler)
     remap = [1, 0] + list(range(2, 32))
     sg.apply_slot_remap(remap)
     sg.seed_manager.apply_slot_remap.assert_called_once_with(remap)
@@ -127,10 +127,11 @@ def test_remap_requires_authoritative_reload(sampler, expect_error):
     sg.validate_decode_state_commands(reload_sampling_params=False, reset_sampling_state=False)
 
 
-@pytest.mark.parametrize("unsupported", ["_sampling_dp", "sub_core_grids", "max_batch_size", "topk"])
+@pytest.mark.parametrize("unsupported", ["_sampling_dp", "sub_core_grids", "max_batch_size", "topk", "gumbel"])
 def test_full_vocab_requires_compatible_sampler(unsupported):
     sg = SamplingGenerator.__new__(SamplingGenerator)
     sg.tt_sampling = SimpleNamespace(
+        full_vocab_enabled=unsupported == "gumbel",
         max_batch_size=16 if unsupported == "max_batch_size" else 32,
         _sampling_dp=2 if unsupported == "_sampling_dp" else 1,
         sub_core_grids=object() if unsupported == "sub_core_grids" else None,
@@ -154,13 +155,13 @@ def test_decode_only_sampling_uses_loaded_mode_and_feedback_width(monkeypatch, m
     capabilities = {"supports_sample_on_device": True, "max_device_top_k": 32}
     adapter = SimpleNamespace(model_capabilities=capabilities)
     config = SimpleNamespace(additional_config={"tt": {"sample_on_device_mode": mode}})
-    monkeypatch.setattr(full_vocab, "_current_vllm_config", lambda: config)
+    monkeypatch.setattr(vocab_sampler, "_current_vllm_config", lambda: config)
     if mode == "all":
         with expect_error(ValueError, "decode_only"):
-            full_vocab.configure_vllm_sampling(adapter, [model], batch, decode_only=True)
+            vocab_sampler.configure_vllm_sampling(adapter, [model], batch, decode_only=True)
         sampler.enable_full_vocab_sampling.assert_not_called()
         return
-    full_vocab.configure_vllm_sampling(adapter, [model], batch, decode_only=True)
+    vocab_sampler.configure_vllm_sampling(adapter, [model], batch, decode_only=True)
     if mode == "decode_only" and (batch == 32 or not feedback):
         sampler.enable_full_vocab_sampling.assert_called_once_with()
         assert "max_device_top_k" not in adapter.model_capabilities
@@ -178,7 +179,7 @@ def test_decode_only_sampling_uses_loaded_mode_and_feedback_width(monkeypatch, m
 def test_seed_range_and_target_buffer(monkeypatch, sampler, wide):
     from models.common.sampling.generator import DEVICE_SEED_MAX, MAX_UINT32, SeedManager
 
-    manager = SeedManager(tt_sampling=SimpleNamespace(_sampling_dp=1, full_vocab=sampler if wide else None))
+    manager = SeedManager(tt_sampling=SimpleNamespace(_sampling_dp=1, ttnn_sampler=sampler if wide else None))
     manager.write_device_seed_values = Mock()
     monkeypatch.setattr("secrets.randbelow", lambda n: n - 1)
     manager.reset_seed_from_slots([None], [0])
