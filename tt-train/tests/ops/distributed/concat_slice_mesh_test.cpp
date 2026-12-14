@@ -44,7 +44,7 @@ xt::xarray<float> slice_ref(const xt::xarray<float>& x, std::size_t dim, std::si
     return xt::strided_view(x, sv);
 }
 
-class ConcatSliceMeshTest : public ttml::test_utils::Mesh1x2SuiteFixture {
+class Mesh1x2ConcatSliceTest : public ttml::test_utils::Mesh1x2SuiteFixture {
 protected:
     void TearDown() override {
         if (ttml::test_utils::system_supports_mesh(mesh_shape())) {
@@ -55,7 +55,7 @@ protected:
 
 }  // namespace
 
-TEST_F(ConcatSliceMeshTest, ConcatMatchesPerShardReferenceAndKeepsTopology) {
+TEST_F(Mesh1x2ConcatSliceTest, ConcatMatchesPerShardReferenceAndKeepsTopology) {
     auto& device = autograd::ctx().get_device();
     ASSERT_EQ(device.num_devices(), kNumDevices);
 
@@ -99,7 +99,7 @@ TEST_F(ConcatSliceMeshTest, ConcatMatchesPerShardReferenceAndKeepsTopology) {
     }
 }
 
-TEST_F(ConcatSliceMeshTest, SliceMatchesPerShardReferenceAndKeepsTopology) {
+TEST_F(Mesh1x2ConcatSliceTest, SliceMatchesPerShardReferenceAndKeepsTopology) {
     auto& device = autograd::ctx().get_device();
     ASSERT_EQ(device.num_devices(), kNumDevices);
 
@@ -161,7 +161,7 @@ TEST_F(ConcatSliceMeshTest, SliceMatchesPerShardReferenceAndKeepsTopology) {
 
 // A concat along the sharded dim runs per shard: the result keeps its Shard(d) label, but gathered it is the per-shard
 // interleaving [a_0 | b_0 | a_1 | b_1], not the global concat [a | b].
-TEST_F(ConcatSliceMeshTest, ConcatAlongShardedDimIsPerShardInterleaving) {
+TEST_F(Mesh1x2ConcatSliceTest, ConcatAlongShardedDimIsPerShardInterleaving) {
     auto& device = autograd::ctx().get_device();
     ASSERT_EQ(device.num_devices(), kNumDevices);
 
