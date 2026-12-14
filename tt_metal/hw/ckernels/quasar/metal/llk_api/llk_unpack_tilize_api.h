@@ -67,12 +67,13 @@ inline void llk_unpack_tilize_init(const std::uint32_t operand, const std::uint3
  *                         unlike WH/BH, where the init width only sets the row stride, a narrower block won't work.
  * @param input_tile_index Starting tile index (encodes row offset via block_c_tiles stride).
  * @param dest_chunk_tiles Tiles per DEST section, as tilize_block chunks them. Only used with UnpackToDestEn.
+ *                         The default of 1 is the one-tile-per-section cadence of the 2- and 3-argument forms.
  */
 inline void llk_unpack_tilize_block(
     const std::uint32_t operand,
     const std::uint32_t block_c_tiles,
-    const std::uint32_t input_tile_index,
-    [[maybe_unused]] const std::uint32_t dest_chunk_tiles) {
+    const std::uint32_t input_tile_index = 0,
+    [[maybe_unused]] const std::uint32_t dest_chunk_tiles = 1) {
     LLK_TDMA_GUARD_NOTE_TDMA(operand);  // TEN-4746: real unpack (UNPACR) disarms this dfb
     LLK_REINIT_GUARD_ASSERT_MATCHES(
         ckernel::trisc::BFD_ID_UNP0,

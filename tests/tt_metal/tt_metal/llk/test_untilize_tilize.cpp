@@ -14,12 +14,14 @@
 #include <array>
 #include <bit>
 #include <cctype>
+#include <cstdlib>
 #include <functional>
 #include <iostream>
 #include <map>
 #include <memory>
 #include <optional>
 #include <string>
+#include <string_view>
 #include <type_traits>
 #include <variant>
 #include <vector>
@@ -2131,7 +2133,13 @@ TEST_F(LLKQuasarMeshDeviceSingleCardFixture, QuasarComputeFastTilize) {
 // Compute API tilize loop timed on the Neo wall clock (tilize_timed.cpp), output checked against the golden. Each case
 // logs a TILIZE_TIMING line, at 4 tile rows and at 1. Blocks of one chunk and of more than one chunk (8 / 4 tiles per
 // chunk in a 16 / 32-bit DEST). {name, block width, fp32 dest, unpack to dest, fast tilize, tiny 1x32}
+// Opt-in: the 18 timed emulator runs only print cycles (the chunk tests above carry the correctness checks), so the
+// regression skips this test unless TT_METAL_QUASAR_TILIZE_TIMING is set to a non-empty value other than "0".
 TEST_F(LLKQuasarMeshDeviceSingleCardFixture, QuasarTilizeTiming) {
+    const char* const timing_env = std::getenv("TT_METAL_QUASAR_TILIZE_TIMING");
+    if (timing_env == nullptr || timing_env[0] == '\0' || std::string_view(timing_env) == "0") {
+        GTEST_SKIP() << "QuasarTilizeTiming prints cycle counts only; set TT_METAL_QUASAR_TILIZE_TIMING=1 to run it";
+    }
     struct Case {
         const char* name;
         std::uint32_t width;
