@@ -5,16 +5,25 @@ Run: python -I rows1896.py <a1 dump dir> [<a2 dump dir>]
 Writes rows.json into the last folder given and prints a short summary. Exit 0: rows.json written; 2: unusable input.
 
 Per stream (audio velocity, video velocity), in float64:
-  relative RMS of (A, B) = rms(x_A - x_B) / rms(x_D), x_D = arm D's velocity of that stream in the a1 dump;
-  floor = max(10 x relative RMS of (D, sham), 1e-6);
+  relative RMS of (A, B) = rms(x_A - x_B) / max(rms(x_D), 1e-12), x_D = arm D's velocity of that stream in the a1
+  dump. Each row also gives the reference RMS rms(x_D), the absolute RMS and the largest absolute value of the
+  difference, the finite counts of both arms and whether the two are bit-equal; with a reference RMS below 1e-12
+  the row says that the absolute RMS is its number;
+  floor = max(10 x relative RMS of (D, sham), 1e-6): never raised or changed here;
   D-R, R-Z, D-Z: 'detected' when every value of both arms is finite and the relative RMS is above the floor, else
-  'not detected'; a non-finite value: 'invalid'; D-sham is reported, not judged; any failed check: 'check failed'.
-  a2: voice-response norm = relative RMS of (R0, Z0) over the SAME rms(x_D) of a1; 'flag met' when it is more than
+  'not detected'; a non-finite value: 'invalid'; D-sham is reported and 'invalid replay' is not judged (the design
+  gives no number); any failed check: 'check failed' (the rows are given, not to be read as a result).
+  a2: voice-response norm = relative RMS of (R0, Z0) over the SAME denominator of a1; 'flag met' when it is more than
   2 x the R-Z norm of a1 and above the floor, else 'flag not met'.
-Checks: (a) forward arguments (indices, positions, levels, padding; not the target rows, which are reported beside),
-host time levels and the text / picture prefix segments equal between arms; (b) consumed voice rows == bfloat16 cast
-of the fed rows, bit for bit; (c) voice t = r = 1, endpoint t = r = 0.999; (d) sham's consumed voice rows == D's;
-(e) one forward per arm, halted right after forward 0, no errors, finite velocities. a2 runs (a), (b), (c), (e).
+Checks, all judged: (a) forward arguments (indices, positions, levels, lengths; the target rows are in f), host time
+levels, traced / pad_to and the prefix segments' shapes and first rows equal between arms; (b) consumed voice rows ==
+bfloat16 cast of the fed rows, bit for bit; (c) voice t = r = 1, endpoint t = r = 0.999; (d) sham's consumed voice
+rows == D's; (e) one forward per arm, halted right after forward 0, no errors, finite velocities; (f) every unchanged
+input byte-identical across the arms (target rows in, endpoint rows, text and picture prefix segments); (g) the
+layout the driver read from the bound tensors: equal across the arms and the design's numbers (a self-test dump: a
+sequence, read in order, equal across the arms); (h) the voice projection is refreshed in every arm and the source
+table's voice rows after the forward equal it. a2 runs (a), (b), (c), (e), (f), (g), its form of (h) and 'a2 against
+a1' (its unchanged inputs against a1's arm D; its endpoint rows are zero by design).
 A required item the driver did not record is named 'not recorded' and fails its check. Labels only, no verdict.
 """
 
@@ -28,9 +37,9 @@ import numpy as np
 ARMS1, ARMS2 = ("D", "sham", "R", "Z"), ("R0", "Z0")
 PAIRS = (("D", "sham"), ("D", "R"), ("R", "Z"), ("D", "Z"))
 STREAMS = (("audio", "a"), ("video", "v"))
-FLOOR_X, FLOOR_MIN, FLAG_X = 10.0, 1e-6, 2.0
+FLOOR_X, FLOOR_MIN, FLAG_X, DEN_MIN = 10.0, 1e-6, 2.0, 1e-12
 VOICE_ROLE, ENDPOINT_ROLE, VOICE_LEVEL, ENDPOINT_LEVEL = "condition_audio", "condition_video", 1.0, 0.999
-NR = "not recorded"
+NR, NC = "not recorded", "not counted"
 MISSING = object()
 K_BIT = "consumed voice rows equal the bfloat16 cast of the fed rows bit for bit"
 K_HALT = "halted right after forward 0"
@@ -38,8 +47,15 @@ K_ARGS = "forward arguments"
 K_SEGS = "prefix segments (refined text, picture projection, voice projection)"
 K_PROJ = "relative RMS against D's (over rms of D's)"
 K_ENDS = "equal the bfloat16 cast of the fed endpoint rows bit for bit"
-SEGS = ("refined text", "picture projection", "voice projection: shape, dtype, first row")
-# The rows the forward starts from are its state, not a discrete argument: reported beside the checks, not judged.
+K_ENDS_SHA = "sha256 of the first 2016 rows"
+K_ENDS_FED = "endpoint rows fed after the bfloat16 cast sha256"
+K_SCHED = "scheduler step calls in the arm (step, step_coefficient)"
+K_NOWRITE = "halted before any scheduler write"
+K_TABLE = "source table voice rows equal the voice projection read before the forward"
+K_PROJ_SHA = "voice projection rows sha256 (first 510, last device)"
+SEGS = ("refined text", "picture projection", "voice projection")
+ENDS = ("_tt_cond_video_short", "_tt_cond_video")  # the device buffers that can hold the endpoint rows
+# The rows the forward starts from: its two target arguments, judged by check f with their hashes and dumps.
 TARGETS = ("video_1BVC", "audio_1BAC")
 K_IN = ("target video rows in: sha256", "target audio rows in: sha256")
 K_IN_OK = (
@@ -48,7 +64,30 @@ K_IN_OK = (
     "fed rows outside the voice slot equal the request's",
     "host rows untouched by the arm",
 )
-MAX_LINES = 25
+IN_FILES = (("in-a", K_IN[1]), ("in-v", K_IN[0]))  # <arm>-in-a.npy: every arm; <arm>-in-v.npy: a job's first arm
+# The design's layout (ltx-rt-mac's design file, line 29; RULE check g): asked of every arm of a real job.
+WANT_ROWS = {"voice rows": 510, "endpoint rows": 2016, "target audio rows": 810, "logical_n": 78205, "pad_to": 79872}
+WANT_SEQ = {
+    "voice": [[2293, 2803]],
+    "endpoint latents": [[2803, 4819]],
+    "target audio": [[4819, 5629]],
+    "target video": [[5629, 78205]],
+    "padding": [[78205, 79872]],
+}
+SHAM_LINE = (
+    "'invalid replay' is not judged: the design gives no number for an 'unexpectedly large' sham difference"
+    " (asked of ltx-rt-mac)"
+)
+SCHED_LINE = (
+    "no scheduler step runs: each arm halts right after its single forward, before any scheduler write, so no"
+    " 'updated target state' exists; the scheduler step calls of each arm are counted (0 wanted after the forward)"
+)
+PAD_LINE = (
+    "zero participation of padded keys: not tested by a perturbation;"
+    " the padding range and lengths are reported only"
+)
+NOT_A_RESULT = "the rows are given but are not to be read as a result"
+MAX_LINES = 48
 
 
 def fsha(path):
@@ -57,6 +96,10 @@ def fsha(path):
         for block in iter(lambda: f.read(1 << 22), b""):
             h.update(block)
     return h.hexdigest()
+
+
+def sha_of(x):
+    return hashlib.sha256(np.ascontiguousarray(x).tobytes()).hexdigest()
 
 
 def rms(a):
@@ -103,18 +146,24 @@ def read_job(folder, tag, expected):
     except Exception as e:  # noqa: BLE001
         return None, f"{folder / 'meta.json'}: {type(e).__name__}: {str(e)[:120]}"
     recs = meta.get("arms") if isinstance(meta.get("arms"), dict) else {}
+    req = meta.get("request") if isinstance(meta.get("request"), dict) else {}
+    roles = req.get("roles") if isinstance(req.get("roles"), list) else None
     arms = {}
     for name, rec in recs.items():
         if not isinstance(rec, dict):
             continue
-        arm = {"rec": rec, "gone": []}
+        arm = {"rec": rec, "gone": [], "roles": roles, "due": []}
         for stream, s in STREAMS:
             arm[stream] = load(folder, f"{name}-vel-{s}.npy", arm["gone"])
         for key in ("fed", "consumed", "proj"):
             arm[key] = load(folder, f"{name}-voice-{key}.npy", arm["gone"])
+        files = rec.get("files") if isinstance(rec.get("files"), list) else []
+        for key, _ in IN_FILES:  # a dump the driver does not write for this arm is not a gap
+            f = f"{name}-{key}.npy"
+            if key == "in-a" or rec.get("order") == 0 or f in files:
+                arm["due"].append(key)
+            arm[key] = load(folder, f, arm["gone"]) if key in arm["due"] or (folder / f).exists() else None
         arms[name] = arm
-    req = meta.get("request") if isinstance(meta.get("request"), dict) else {}
-    roles = req.get("roles") if isinstance(req.get("roles"), list) else None
     return {
         "tag": tag,
         "dir": folder,
@@ -143,12 +192,13 @@ def level0(rec, roles):
     return None
 
 
-def differing(names, item, values):
+def differing(names, item, values, plain=False):
     """None when the item is recorded in every arm and equal between them, else what is wrong with it. A tensor is
-    compared by shape, dtype and its sha256 on the first and the last device (every device where all arms read all)."""
+    compared by shape, dtype and its sha256 on the first and the last device (every device where all arms read all);
+    plain: a record that is not a tensor's, compared whole."""
 
     def canon(v, unique):
-        if isinstance(v, dict):
+        if isinstance(v, dict) and not plain:
             keys = ("shape", "dtype", "first", "last", "values", "first_row") + (("unique",) if unique else ())
             return {k: v[k] for k in keys if k in v}
         return v
@@ -157,7 +207,7 @@ def differing(names, item, values):
         a
         for a in names
         if values[a] is MISSING
-        or (isinstance(values[a], dict) and not {"shape", "dtype", "first", "last"} <= set(values[a]))
+        or (not plain and isinstance(values[a], dict) and not {"shape", "dtype", "first", "last"} <= set(values[a]))
     ]
     failed = [a for a in names if isinstance(values[a], str) and values[a].startswith("<read failed")]
     if gone or failed:
@@ -167,38 +217,135 @@ def differing(names, item, values):
     return f"{item}: {', '.join(differ)} differ from {names[0]}" if differ else None
 
 
+class Tally:
+    """The items compared between arms (the first one is the reference) and what is wrong with them."""
+
+    def __init__(self, names):
+        self.names, self.items = list(names), []
+        self.bad = [] if self.names else [f"arms: {NR}"]
+
+    def compare(self, item, values, plain=False):
+        self.items.append(item)
+        why = differing(self.names, item, values, plain)
+        if why:
+            self.bad.append(why)
+
+    def judge(self, item, why):
+        """An item judged in its own way: why is None when it holds."""
+        self.items.append(item)
+        if why:
+            self.bad.append(f"{item}: {why}")
+
+    def result(self, **more):
+        said = f"{len(self.items)} items, {len(self.bad)} mismatches" + (f": {self.bad[0]}" if self.bad else "")
+        return {
+            "pass": not self.bad,
+            "items": len(self.items),
+            "mismatches": len(self.bad),
+            "names": self.bad,
+            "compared": self.items,
+            "arms": self.names,
+            "detail": said,
+            **more,
+        }
+
+
 def arm_args(arms):
     return {a: arm["rec"].get(K_ARGS) if isinstance(arm["rec"].get(K_ARGS), dict) else {} for a, arm in arms.items()}
 
 
-def target_rows(arms):
-    """The rows each arm's forward starts from (the fixed forward-0 state): equal between the arms? Not a check."""
-    names, args = list(arms), arm_args(arms)
-    todo = [(k, {a: args[a].get(k, MISSING) for a in names}) for k in TARGETS]
-    todo += [(k, {a: arms[a]["rec"].get(k, MISSING) for a in names}) for k in K_IN]
-    bad = [why for why in (differing(names, item, values) for item, values in todo) if why]
-    driver = {a: {k: arms[a]["rec"].get(k, NR) for k in K_IN_OK} for a in names}
-    return {"equal between arms": bool(names) and not bad, "items that differ": bad, "driver recorded": driver}
+def by_arm(arms, key):
+    return {a: arm["rec"].get(key, MISSING) for a, arm in arms.items()}
 
 
-def check_a(arms, roles, skip=TARGETS):
-    """Every recorded forward argument but the target rows, the host time levels, traced / pad_to and the text and
-    picture prefix segments: equal between the arms."""
-    names = list(arms)
-    items, bad = [], []
+def not_true(arms, key):
+    """None when the driver recorded True under the key in every arm, else the arms and what they recorded."""
+    seen = {a: arm["rec"].get(key, NR) for a, arm in arms.items()}
+    return ", ".join(f"{a} {str(v)[:40]}" for a, v in seen.items() if v is not True) or None
 
-    def compare(item, values):
-        items.append(item)
-        why = differing(names, item, values)
-        if why:
-            bad.append(why)
 
-    if not names:
-        return {"pass": False, "items": 0, "mismatches": 1, "names": [f"arms: {NR}"], "compared": []}
-    args = arm_args(arms)
+def segment(arms, j, shape_only=False):
+    """Prefix segment j of each arm as recorded; shape_only: its shape, dtype and first row (not its values)."""
+    out = {}
+    for a, arm in arms.items():
+        segs = arm["rec"].get(K_SEGS)
+        v = segs[j] if isinstance(segs, list) and len(segs) == len(SEGS) and isinstance(segs[j], dict) else MISSING
+        if v is not MISSING and shape_only:
+            v = [v.get("shape", NR), v.get("dtype", NR), v.get("first_row", NR)]
+        out[a] = v
+    return out
+
+
+def fixed_items(tally, arms, skip, by_value):
+    """Into the tally: every recorded forward argument but `skip`, the host time levels of forward 0, traced /
+    pad_to and the three prefix segments (those in `by_value` by their hashes, the others by shape, dtype and first
+    row). Returns the names of the arguments compared."""
+    names, args = tally.names, arm_args(arms)
     keys = [k for k in dict.fromkeys(k for a in names for k in args[a]) if k not in skip]
     for k in keys:
-        compare(k, {a: args[a].get(k, MISSING) for a in names})
+        tally.compare(k, {a: args[a].get(k, MISSING) for a in names})
+    lv = {a: level0(arms[a]["rec"], arms[a]["roles"]) for a in names}
+    for key in ("t", "r"):
+        tally.compare(
+            f"time level {key} (forward 0, per slot)",
+            {a: lv[a][key] if lv[a] and isinstance(lv[a].get(key), list) else MISSING for a in names},
+        )
+    for key in ("traced", "pad_to"):
+        tally.compare(f"{key} (arm record)", by_arm(arms, key))
+    for j, what in enumerate(SEGS):
+        if j in by_value:
+            tally.compare(f"prefix segment {j} ({what})", segment(arms, j))
+        else:
+            tally.compare(f"prefix segment {j} ({what}: shape, dtype, first row)", segment(arms, j, True))
+    return keys
+
+
+def dump_items(tally, arms):
+    """Into the tally: the target rows in as the driver dumped them (<arm>-in-a.npy in every arm, <arm>-in-v.npy in
+    a job's first arm): readable, the data of the sha256 the arm recorded, bit-equal to the reference arm's."""
+    ref = tally.names[0]
+    for key, k_sha in IN_FILES:
+        due = [a for a in tally.names if key in arms[a]["due"] or arms[a][key] is not None]
+        got = {a: arms[a][key] for a in due if arms[a][key] is not None}
+        why = [f"missing or unreadable in {', '.join(a for a in due if a not in got)}"] if len(got) < len(due) else []
+        said = {a: arms[a]["rec"].get(k_sha) for a in got}
+        odd = [a for a, x in got.items() if isinstance(said[a], str) and sha_of(x) != said[a]]
+        if odd:
+            why.append(f"not the data of the recorded sha256 in {', '.join(odd)}")
+        differ = [a for a, x in got.items() if ref in got and not same_bits(x, got[ref])]
+        if differ:
+            why.append(f"{', '.join(differ)} differ from {ref}")
+        tally.judge(f"target rows in dump (<arm>-{key}.npy)", "; ".join(why) or None)
+
+
+def endpoint_items(tally, arms):
+    """Into the tally: the endpoint rows: the hash of the rows fed (after the cast) and, per device buffer that
+    holds them, the hash of its first 2016 rows, the per-device record of the whole buffer and the driver's flag
+    that the rows read back are the cast of the rows fed."""
+    names = tally.names
+    tally.compare(K_ENDS_FED, by_arm(arms, K_ENDS_FED))
+    recs = {a: arms[a]["rec"] for a in names}
+    held = {n: {a: recs[a].get(n) if isinstance(recs[a].get(n), dict) else None for a in names} for n in ENDS}
+    none = [a for a in names if all(held[n][a] is None for n in ENDS)]
+    tally.judge("endpoint rows read back from the device", f"{NR} in {', '.join(none)}" if none else None)
+    for n in ENDS:
+        got = held[n]
+        if all(v is None for v in got.values()):
+            continue
+        for k, what in ((K_ENDS_SHA, K_ENDS_SHA), ("devices", "the whole buffer on every device")):
+            tally.compare(f"{n}: {what}", {a: v.get(k, MISSING) if v else MISSING for a, v in got.items()})
+        flag = {a: v.get(K_ENDS, NR) if v else NR for a, v in got.items()}
+        off = [f"{a} {str(v)[:40]}" for a, v in flag.items() if v is not True]
+        tally.judge(f"{n}: {K_ENDS}", ", ".join(off) or None)
+
+
+def check_a(arms):
+    """Every recorded forward argument but the target rows (check f), the host time levels, traced / pad_to and the
+    prefix segments' shapes and first rows: equal between the arms."""
+    tally = Tally(arms)
+    if not tally.names:
+        return tally.result()
+    keys = fixed_items(tally, arms, TARGETS, ())
     groups = {
         "indices": [k for k in keys if "indices" in k],
         "positions (rope)": [k for k in keys if k.startswith("rope")],
@@ -206,33 +353,8 @@ def check_a(arms, roles, skip=TARGETS):
     groups.update({k: [k] if k in keys else [] for k in ("logical_n", "pad_to", "traced")})
     for group, found in groups.items():
         if not found:
-            items.append(group)
-            bad.append(f"{group}: {NR}")
-    for key in ("t", "r"):
-        lv = {a: level0(arms[a]["rec"], roles) for a in names}
-        compare(
-            f"time level {key} (forward 0, per slot)",
-            {a: lv[a][key] if lv[a] and isinstance(lv[a].get(key), list) else MISSING for a in names},
-        )
-    for key in ("traced", "pad_to"):
-        compare(f"{key} (arm record)", {a: arms[a]["rec"].get(key, MISSING) for a in names})
-    for j, what in enumerate(SEGS):
-        values = {}
-        for a in names:
-            segs = arms[a]["rec"].get(K_SEGS)
-            v = segs[j] if isinstance(segs, list) and len(segs) == len(SEGS) and isinstance(segs[j], dict) else MISSING
-            if v is not MISSING and j == 2:  # the voice projection's values differ by design
-                v = [v.get("shape", NR), v.get("dtype", NR), v.get("first_row", NR)]
-            values[a] = v
-        compare(f"prefix segment {j} ({what})", values)
-    return {
-        "pass": not bad,
-        "items": len(items),
-        "mismatches": len(bad),
-        "names": bad,
-        "compared": items,
-        "arms": names,
-    }
+            tally.judge(group, NR)
+    return tally.result()
 
 
 def check_b(arms):
@@ -274,8 +396,14 @@ def check_c(arms, roles):
         ok = f32(t[iv]) == f32(VOICE_LEVEL) == f32(r[iv]) and f32(t[ie]) == f32(ENDPOINT_LEVEL) == f32(r[ie])
         if not ok:
             bad.append(f"{a}: voice t, r {t[iv]:.6g}, {r[iv]:.6g}; endpoint t, r {t[ie]:.6g}, {r[ie]:.6g}")
-    return {"pass": bool(out) and not bad, "arms": out, "roles": roles, "voice slot": iv, "endpoint slot": ie,
-            "detail": "; ".join(bad) or f"{len(out)} arms: voice t = r = 1, endpoint t = r = 0.999"}  # fmt: skip
+    return {
+        "pass": bool(out) and not bad,
+        "arms": out,
+        "roles": roles,
+        "voice slot": iv,
+        "endpoint slot": ie,
+        "detail": "; ".join(bad) or f"{len(out)} arms: voice t = r = 1, endpoint t = r = 0.999",
+    }
 
 
 def check_d(arms):
@@ -305,10 +433,16 @@ def check_e(job):
                 if len(p) >= 2 and p[-1] == a and " ".join(p[1:-1]) == job_id
             )
         levels = rec.get("levels") if isinstance(rec.get("levels"), list) else []
-        o = {"forwards of this job in the ledger": forwards, K_HALT: rec.get(K_HALT, NR), "errors": rec.get("errors", NR),
-             "fatal": rec.get("fatal", NR), "notes": rec.get("notes", NR),
-             "level records after forward 0": sum(1 for lv in levels if not (isinstance(lv, dict) and lv.get("before_forward") == 0)),
-             "velocities finite": {s: finite(arm[s]) if arm[s] is not None else NR for s, _ in STREAMS}}  # fmt: skip
+        later = sum(1 for lv in levels if not (isinstance(lv, dict) and lv.get("before_forward") == 0))
+        o = {
+            "forwards of this job in the ledger": forwards,
+            K_HALT: rec.get(K_HALT, NR),
+            "errors": rec.get("errors", NR),
+            "fatal": rec.get("fatal", NR),
+            "notes": rec.get("notes", NR),
+            "level records after forward 0": later,
+            "velocities finite": {s: finite(arm[s]) if arm[s] is not None else NR for s, _ in STREAMS},
+        }
         out[a] = o
         why = []
         if forwards != 1:
@@ -331,10 +465,176 @@ def check_e(job):
     }
 
 
-def run_checks(job, letters):
-    arms, roles = job["arms"], job["roles"]
-    every = {"a": lambda: check_a(arms, roles), "b": lambda: check_b(arms), "c": lambda: check_c(arms, roles),
-             "d": lambda: check_d(arms), "e": lambda: check_e(job)}  # fmt: skip
+def check_f(job):
+    """Every unchanged input is byte-identical across the arms of the job: the target rows into the forward (the two
+    forward arguments, the hashes of the rows read back, the driver's flags, the dumps), the endpoint rows and the
+    text and picture prefix segments."""
+    arms = job["arms"]
+    tally = Tally(arms)
+    if not tally.names:
+        return tally.result()
+    names, args = tally.names, arm_args(arms)
+    for k in TARGETS:
+        tally.compare(f"forward argument {k}", {a: args[a].get(k, MISSING) for a in names})
+    for k in K_IN:
+        tally.compare(k, by_arm(arms, k))
+    for k in K_IN_OK:
+        tally.judge(k, not_true(arms, k))
+    dump_items(tally, arms)
+    endpoint_items(tally, arms)
+    for j in (0, 1):
+        tally.compare(f"prefix segment {j} ({SEGS[j]})", segment(arms, j))
+    flags = {a: {k: arms[a]["rec"].get(k, NR) for k in K_IN_OK} for a in names}
+    return tally.result(**{"driver recorded": flags})
+
+
+def check_g(job):
+    """The layout the driver read from the tensors bound to the forward: recorded, no 'layout:' error line, equal
+    across the arms and the design's numbers and ranges. A self-test dump has stand-in sizes: there a sequence, each
+    kind read in order (where recorded) and equality across the arms are asked instead of the design's numbers."""
+    arms, selftest = job["arms"], job["meta"].get("selftest") is True
+    out, bad, lays, loose = {}, [], {}, []
+    for a, arm in arms.items():
+        rec = arm["rec"]
+        lay = rec.get("layout") if isinstance(rec.get("layout"), dict) else None
+        errs = rec.get("errors") if isinstance(rec.get("errors"), list) else []
+        why = [str(e)[:110] for e in errs if str(e).startswith("layout:")]
+        if lay is None:
+            out[a] = NR
+            why.append(f"layout {NR}")
+        else:
+            lays[a] = lay
+            seq = lay.get("sequence") if isinstance(lay.get("sequence"), dict) else None
+            order = lay.get("in order") if isinstance(lay.get("in order"), dict) else {}
+            out[a] = {k: lay.get(k, NR) for k in (*WANT_ROWS, "target video rows", "sequence", "in order")}
+            unordered = [f"{k} not read in order" for k, v in order.items() if v is not True]
+            if seq is None:
+                why.append(f"no sequence ({str(lay.get('why no sequence', NR))[:80]})")
+            if selftest:
+                why += unordered
+            else:
+                loose += [f"{a}: {u}" for u in unordered]
+                why += [f"{k} {lay.get(k, NR)}, {v} wanted" for k, v in WANT_ROWS.items() if lay.get(k) != v]
+                got = {k: (seq or {}).get(k, NR) for k in WANT_SEQ}
+                why += [f"rows of {k} {str(got[k])[:60]}, {v} wanted" for k, v in WANT_SEQ.items() if got[k] != v]
+        if why:
+            bad.append(f"{a}: {'; '.join(why)}")
+    first = next(iter(lays), None)
+    differ = [a for a in lays if lays[a] != lays[first]]
+    if differ:
+        bad.append(f"layout: {', '.join(differ)} differ from {first}")
+    said = ""
+    if lays:
+        pad = (lays[first].get("sequence") or {}).get("padding", NR)
+        said = f"{len(out)} arms equal: logical_n {lays[first].get('logical_n')}, pad_to {lays[first].get('pad_to')}"
+        said += f", padding {pad}; " + ("self-test dump: a sequence, in order" if selftest else "the design's numbers")
+        said += f"; not read in order (reported): {', '.join(loose)}" if loose else ""
+    return {
+        "pass": bool(out) and not bad,
+        "arms": out,
+        "self-test dump (the design's numbers are not asked)": selftest,
+        "design": {**WANT_ROWS, "sequence": WANT_SEQ},
+        "in order, reported only in a real job": loose,
+        "detail": "; ".join(bad) or said or f"arms: {NR}",
+    }
+
+
+def check_h(job, j1=None):
+    """The voice projection is refreshed in every arm. a1: sham's projection equals D's bit for bit, R's and Z's
+    differ from D's and from each other. a2: R0's and Z0's differ from each other; whether they equal R's and Z's of
+    a1 is reported, not judged. In every arm the driver's flag that the source table's voice rows after the forward
+    equal the projection read before it is True, and the dumped projection is the data of its recorded sha256. A
+    self-test dump has no source table: the flag is not recorded there and is then not asked."""
+    arms, selftest = job["arms"], job["meta"].get("selftest") is True
+    first = job["tag"] == "a1"
+    same = (("sham", "D"),) if first else ()
+    differ = (("R", "D"), ("Z", "D"), ("R", "Z")) if first else (("R0", "Z0"),)
+    proj = {a: arm["proj"] for a, arm in arms.items()}
+    pairs, per, bad, held = {}, {}, [], []
+    for want, group in ((True, same), (False, differ)):
+        for a, b in group:
+            gone = [n for n in (a, b) if proj.get(n) is None]
+            got = f"voice projection of {', '.join(gone)}: {NR}" if gone else bool(same_bits(proj[a], proj[b]))
+            pairs[f"{a}-{b}"] = {"bit-equal": got, "wanted": want}
+            if gone:
+                bad.append(got)
+            elif proj[a].shape != proj[b].shape or proj[a].dtype != proj[b].dtype:
+                bad.append(f"{a}'s voice projection has not the shape and dtype of {b}'s")
+            elif got is not want:
+                bad.append(f"{a}'s voice projection {'is bit-equal to' if got else 'differs from'} {b}'s")
+            else:
+                held.append(f"{a} {'==' if got else '!='} {b}")
+    good = ["voice projection, bit for bit: " + ", ".join(held)] if held else []
+    for a, arm in arms.items():
+        flag, sha = arm["rec"].get(K_TABLE, NR), arm["rec"].get(K_PROJ_SHA)
+        mine = NR if proj[a] is None or not isinstance(sha, str) else sha_of(proj[a]) == sha
+        per[a] = {K_TABLE: flag, "the dumped projection is the data of the recorded sha256": mine}
+        if flag is not True and not (selftest and flag == NR):
+            bad.append(f"{a}: source table flag {str(flag)[:60]}")
+        if mine is False:
+            bad.append(f"{a}-voice-proj.npy is not the data of the recorded sha256")
+    flags = [v[K_TABLE] for v in per.values()]
+    if flags and all(v is True for v in flags):
+        good.append(f"source table flag True in {len(flags)} arms")
+    elif selftest:
+        good.append(f"source table flag {NR} (self-test dump: not asked)")
+    out = {"pass": bool(arms) and not bad, "pairs": pairs, "arms": per, "self-test dump": selftest}
+    if j1 is not None:  # a2 beside a1: reported, not judged
+        seen, said = {}, []
+        for a, b in (("R0", "R"), ("Z0", "Z")):
+            p, q = proj.get(a), j1["arms"][b]["proj"] if b in j1["arms"] else None
+            same_ab = NR if p is None or q is None else bool(same_bits(p, q))
+            seen[f"{a}'s voice projection bit-equal to a1's {b}'s"] = same_ab
+            said.append(f"{a} == a1's {b}: {same_ab}")
+        out["reported, not judged"] = seen
+        good.append("reported, not judged: " + ", ".join(said))
+    out["detail"] = "; ".join(bad or good)
+    return out
+
+
+def against_a1(j1, j2):
+    """a2's unchanged inputs against a1's arm D: every forward argument, the host time levels, traced / pad_to, the
+    text prefix segment, the target rows in (hashes and dumps), the layout and the request's rows and slot roles.
+    By design and not a failure: a2's endpoint rows are zero, so their projection (the picture prefix segment) is
+    compared with a1's by shape, dtype and first row only, and whether its values differ is reported."""
+    ref = "a1's D"
+    if "D" not in j1["arms"] or not j2["arms"]:
+        tally = Tally(j2["arms"])
+        if tally.names:
+            tally.judge("a1's arm D", NR)
+        return tally.result()
+    arms = {ref: j1["arms"]["D"], **j2["arms"]}
+    tally = Tally(arms)
+    fixed_items(tally, arms, (), (0,))
+    for k in K_IN:
+        tally.compare(k, by_arm(arms, k))
+    dump_items(tally, arms)
+    tally.compare("layout", by_arm(arms, "layout"), plain=True)
+    for k in ("video_rows_sha256", "audio_rows_sha256"):
+        tally.compare(f"request {k}", {a: (j1 if a == ref else j2)["req"].get(k, MISSING) for a in arms})
+    roles = {a: MISSING if arm["roles"] is None else arm["roles"] for a, arm in arms.items()}
+    tally.compare("request slot roles", roles)
+    design = {
+        "endpoint rows": "zero in a2 by design: not compared with a1's",
+        "picture prefix segment (the projection of the endpoint rows), values": (
+            differing(tally.names, "by design", segment(arms, 1)) or f"equal to {ref}"
+        ),
+    }
+    return tally.result(**{"by design, not judged": design})
+
+
+def run_checks(job, letters, j1=None):
+    arms = job["arms"]
+    every = {
+        "a": lambda: check_a(arms),
+        "b": lambda: check_b(arms),
+        "c": lambda: check_c(arms, job["roles"]),
+        "d": lambda: check_d(arms),
+        "e": lambda: check_e(job),
+        "f": lambda: check_f(job),
+        "g": lambda: check_g(job),
+        "h": lambda: check_h(job, j1),
+    }
     return {k: every[k]() for k in letters}
 
 
@@ -347,11 +647,18 @@ def arm_report(job, name, proj_d):
         if x is None:
             out[stream] = {"file": f, "cannot be given": "file missing or unreadable"}
             continue
-        data = hashlib.sha256(np.ascontiguousarray(x).tobytes()).hexdigest()
-        out[stream] = {"file": f, "file sha256": fsha(job["dir"] / f), "data sha256": data, "shape": list(x.shape),
-                       "dtype": str(x.dtype), "finite": finite(x), "rms": rms(x),
-                       "driver recorded": {k: rec.get(k, NR) for k in ("sha256", "rms", "finite")},
-                       "data sha256 equals the driver's record": data == rec["sha256"] if "sha256" in rec else NR}  # fmt: skip
+        data = sha_of(x)
+        out[stream] = {
+            "file": f,
+            "file sha256": fsha(job["dir"] / f),
+            "data sha256": data,
+            "shape": list(x.shape),
+            "dtype": str(x.dtype),
+            "finite": finite(x),
+            "rms": rms(x),
+            "driver recorded": {k: rec.get(k, NR) for k in ("sha256", "rms", "finite")},
+            "data sha256 equals the driver's record": data == rec["sha256"] if "sha256" in rec else NR,
+        }
     p = arm["proj"]
     if p is None or proj_d is None or p.shape != proj_d.shape:
         why = (
@@ -359,35 +666,47 @@ def arm_report(job, name, proj_d):
         )
         out["voice projection"] = {"cannot be given": why}
     else:
-        out["voice projection"] = {K_PROJ: rel_rms(p, proj_d, rms(proj_d)),
-                                   "rms": rms(p), "shape": list(p.shape)}  # fmt: skip
+        out["voice projection"] = {K_PROJ: rel_rms(p, proj_d, rms(proj_d)), "rms": rms(p), "shape": list(p.shape)}
     if arm["gone"]:
         out["files missing or unreadable"] = arm["gone"]
     return out
 
 
-def pair_row(x, a, b, den, stream):
-    """Relative RMS of (a, b) over the fixed denominator den; 'cannot be given' names what is missing."""
+def pair_row(x, a, b, ref, stream):
+    """One pair of a stream over the fixed denominator max(ref, 1e-12), ref = rms(x_D) of a1: the relative RMS, the
+    reference RMS, the absolute RMS and largest absolute value of the difference (float64), the finite counts of
+    both arms and whether they are bit-equal. 'cannot be given' names what is missing."""
     row = {"pair": f"{a}-{b}", "label": None}
     gone = list(dict.fromkeys(n for n in (a, b) if x.get(n) is None))
-    if gone or den is None:
+    if gone or ref is None:
         row["cannot be given"] = (
             f"no {stream} velocity of {', '.join(gone)}" if gone else f"no {stream} velocity of D (the denominator)"
         )
-    elif x[a].shape != x[b].shape:
-        row["cannot be given"] = f"shapes differ: {list(x[a].shape)} / {list(x[b].shape)}"
+    elif x[a].shape != x[b].shape or not x[a].size:
+        row["cannot be given"] = f"shapes differ or no values: {list(x[a].shape)} / {list(x[b].shape)}"
     else:
-        row["rel_rms"] = rel_rms(x[a], x[b], den)
+        with np.errstate(all="ignore"):  # a non-finite value gives a non-finite row ('invalid'), not a crash
+            diff = x[a].astype(np.float64) - x[b].astype(np.float64)
+            den = max(ref, DEN_MIN) if np.isfinite(ref) else ref
+            row["abs_rms"] = rms(diff)
+            row["rel_rms"] = float(np.float64(row["abs_rms"]) / np.float64(den))
+            row["max_abs"] = float(np.max(np.abs(diff)))
+        row["reference rms"] = ref
+        row["finite counts"] = {n: f"{int(np.isfinite(x[n]).sum())} / {x[n].size}" for n in (a, b)}
+        row["bit-equal"] = bool(same_bits(x[a], x[b]))
         row["finite"] = bool(finite(x[a]) and finite(x[b]) and np.isfinite(row["rel_rms"]))
+        if ref < DEN_MIN:
+            row["number"] = f"the reference RMS is below {DEN_MIN:g}: the absolute RMS is the row's number"
     return row
 
 
 def stream_rows(j1, stream, failed):
     x = {a: j1["arms"][a][stream] if a in j1["arms"] else None for a in ARMS1}
-    den = rms(x["D"]) if x["D"] is not None else None
-    rows = {f"{a}-{b}": pair_row(x, a, b, den, stream) for a, b in PAIRS}
+    ref = rms(x["D"]) if x["D"] is not None and x["D"].size else None
+    rows = {f"{a}-{b}": pair_row(x, a, b, ref, stream) for a, b in PAIRS}
     sham = rows["D-sham"]
     floor = max(FLOOR_X * sham["rel_rms"], FLOOR_MIN) if sham.get("finite") else None
+    sham["'invalid replay'"] = SHAM_LINE.split(": ", 1)[1]
     for key, row in rows.items():
         if "cannot be given" in row:
             continue
@@ -396,12 +715,13 @@ def stream_rows(j1, stream, failed):
         elif not row["finite"]:
             row["label"] = "invalid"
         elif key == "D-sham":
-            row["label"] = "reported, not judged"
+            row["label"] = "reported, 'invalid replay' not judged"
         elif floor is None:
             row["cannot be given"] = "no floor: the D-sham row is missing or invalid"
         else:
             row["label"] = "detected" if row["rel_rms"] > floor else "not detected"
-    return {"denominator rms(x_D)": den, "floor": floor, "rows": rows}
+    den = max(ref, DEN_MIN) if ref is not None and np.isfinite(ref) else ref
+    return {"denominator rms(x_D)": ref, f"denominator max(rms(x_D), {DEN_MIN:g})": den, "floor": floor, "rows": rows}
 
 
 def response_row(j1, j2, stream, s1, failed):
@@ -428,6 +748,80 @@ def response_row(j1, j2, stream, s1, failed):
     return row
 
 
+def identities(meta):
+    """What the job's process loaded, as the driver recorded it, compact; 'not recorded' for what is absent."""
+    ids = meta.get("identities")
+    if not isinstance(ids, dict):
+        return NR
+    flash = ids.get("flash weights") if isinstance(ids.get("flash weights"), dict) else {}
+    sums = flash.get("sums file") if isinstance(flash.get("sums file"), dict) else {}
+    configs = ids.get("model configs sha256")
+    out = {
+        "interpreter": ids.get("interpreter", NR),
+        "python": ids.get("python", NR),
+        "versions": ids.get("versions", NR),
+        "tree COMMIT file": ids.get("tree COMMIT file", NR),
+        "module files": ids.get("modules", NR),
+        "flash weights sums file sha256": sums.get("sha256", NR),
+        "model config hashes": len(configs) if isinstance(configs, dict) else NR,
+    }
+    if "error" in ids:
+        out["driver error"] = ids["error"]
+    return out
+
+
+def identity_line(tag, ids):
+    if not isinstance(ids, dict):
+        return f"identities {tag}: {NR}"
+    ver, mods = ids["versions"], ids["module files"]
+    ver = ", ".join(f"{k} {v}" for k, v in ver.items()) if isinstance(ver, dict) else ver
+    ttnn = f"module files {mods}"
+    if isinstance(mods, dict):
+        ttnn = f"ttnn {mods.get('ttnn', NR)} ({len(mods)} module files)"
+    return (
+        f"identities {tag}: python {ids['python']} {ids['interpreter']} | {ver} | tree COMMIT {ids['tree COMMIT file']}"
+        f" | {ttnn} | weights sums sha256 {str(ids['flash weights sums file sha256'])[:16]}"
+        f" | model config hashes: {ids['model config hashes']}"
+    )
+
+
+def scheduler_record(rec):
+    """The driver's count of scheduler step calls in an arm; 'not counted' when absent or nothing could be wrapped."""
+    s = rec.get(K_SCHED) if isinstance(rec.get(K_SCHED), dict) else {}
+    on = s.get("counted") if isinstance(s.get("counted"), list) else []
+    counted = bool(on) and all(type(s.get(k)) is int for k in ("before the forward", "after the forward"))
+    return {
+        "step calls after the forward (0 wanted)": s["after the forward"] if counted else NC,
+        "step calls before the forward": s["before the forward"] if counted else NC,
+        "counted on": on or NC,
+        K_NOWRITE: rec.get(K_NOWRITE, NR),
+        K_IN_OK[3]: rec.get(K_IN_OK[3], NR),
+    }
+
+
+def lengths_record(rec):
+    lay = rec.get("layout") if isinstance(rec.get("layout"), dict) else {}
+    seq = lay.get("sequence") if isinstance(lay.get("sequence"), dict) else {}
+    return {"logical_n": lay.get("logical_n", NR), "pad_to": lay.get("pad_to", NR), "padding": seq.get("padding", NR)}
+
+
+def per_arm(values):
+    """'all x' when every arm has the same value, else each arm's."""
+    seen = list(values.values())
+    if seen and all(v == seen[0] for v in seen):
+        return f"all {seen[0]}"
+    return ", ".join(f"{a} {v}" for a, v in values.items())
+
+
+def scheduler_line(tag, arms):
+    after = ", ".join(f"{a} {v['step calls after the forward (0 wanted)']}" for a, v in arms.items())
+    return (
+        f"not tested, {tag}: no scheduler step runs; step calls after the forward (0 wanted): {after or NR}"
+        f" | {K_NOWRITE}: {per_arm({a: v[K_NOWRITE] for a, v in arms.items()}) or NR}"
+        f" | {K_IN_OK[3]}: {per_arm({a: v[K_IN_OK[3]] for a, v in arms.items()}) or NR}"
+    )
+
+
 def clean(v):
     """JSON values only: numpy scalars to Python, a non-finite number to its name."""
     if isinstance(v, dict):
@@ -450,32 +844,75 @@ def g(v):
 def job_head(job):
     meta = job["meta"]
     gone = [a for a in job["expected"] if a not in job["arms"]]
-    return {"dir": str(job["dir"]), "job": meta.get("job", NR), "arms asked": meta.get("arms_asked", NR),
-            "arms with a record": list(job["arms"]), "arms without a record": gone, "complete": meta.get("complete", NR),
-            "forwards in the ledger": meta.get("forwards_in_ledger", NR), "cap": meta.get("cap", NR),
-            "driver notes": meta.get("notes", NR)}  # fmt: skip
+    return {
+        "dir": str(job["dir"]),
+        "job": meta.get("job", NR),
+        "self-test dump": meta.get("selftest", NR),
+        "arms asked": meta.get("arms_asked", NR),
+        "arms with a record": list(job["arms"]),
+        "arms without a record": gone,
+        "complete": meta.get("complete", NR),
+        "forwards in the ledger": meta.get("forwards_in_ledger", NR),
+        "cap": meta.get("cap", NR),
+        "driver notes": meta.get("notes", NR),
+    }
 
 
-def checks_lines(tag, checks):
-    """One line with every check, then one line per failed check."""
-
-    def short(k, c):
-        extra = f" {c['items']} items, {c['mismatches']} mismatches" if k == "a" else ""
-        return f"({k}) {'pass' if c['pass'] else 'fail'}{extra}"
-
-    head = f"{tag} checks: " + " | ".join(short(k, c) for k, c in checks.items())
-    fails = [
-        f"{tag} ({k}) fail: {('; '.join(c['names']) if k == 'a' else c['detail'])[:150]}"
-        for k, c in checks.items()
-        if not c["pass"]
+def head_lines(tag, job, h):
+    selftest = " | SELF-TEST dump (stand-ins, no device)" if job["meta"].get("selftest") is True else ""
+    lines = [
+        f"{tag} {job['dir']}: arms {' '.join(job['arms']) or '-'}, complete {h['complete']},"
+        f" ledger {h['forwards in the ledger']}/{h['cap']}{selftest}"
     ]
-    return head, fails
+    gone = h["arms without a record"]
+    if gone:
+        lines.append(f"{tag} arms without a record: {' '.join(gone)} (their rows cannot be given)")
+    return lines
 
 
-def target_words(tr):
-    if tr["equal between arms"]:
-        return " | target rows in: equal between arms (reported)"
-    return f" | target rows in: NOT equal between arms (reported): {'; '.join(tr['items that differ'])[:90] or NR}"
+def check_lines(tag, checks):
+    """One line per check: pass or FAIL and the first reason."""
+    return [
+        f"{f'{tag} ({k})' if len(k) == 1 else k} {'pass' if c['pass'] else 'FAIL'}: {c['detail'][:170]}"
+        for k, c in checks.items()
+    ]
+
+
+def row_tail(row):
+    counts = ", ".join(f"{n} {c}" for n, c in row["finite counts"].items())
+    tail = (
+        f" | ref rms {g(row['reference rms'])} | abs rms {g(row['abs_rms'])} | max abs {g(row['max_abs'])}"
+        f" | finite {counts} | {'bit-equal' if row['bit-equal'] else 'not bit-equal'}"
+    )
+    return tail + (f" | {row['number']}" if "number" in row else "")
+
+
+def row_line(stream, row, floor):
+    if "rel_rms" not in row:
+        return f"{stream} {row['pair']}: cannot be given: {row['cannot be given']}"
+    label = row["label"] if row["label"] else "cannot be given: " + row["cannot be given"]
+    return f"{stream} {row['pair']}: rel {g(row['rel_rms'])} against floor {g(floor)}: {label}" + row_tail(row)
+
+
+def response_line(stream, row):
+    if "rel_rms" not in row:
+        return f"{stream} R0-Z0: cannot be given: {row['cannot be given']}"
+    label = row["label"] if row["label"] else "cannot be given: " + row["cannot be given"]
+    return (
+        f"{stream} R0-Z0: voice-response norm {g(row['rel_rms'])} | original R-Z {g(row['original R-Z norm'])}"
+        f" | floor {g(row['floor'])} | {label}" + row_tail(row)
+    )
+
+
+def trigger_line(row, floor):
+    """The conditional job by the RULE: called for only when R-Z is 'not detected' in the audio velocity."""
+    label = row["label"] or f"cannot be given ({row.get('cannot be given')})"
+    called = "is" if label == "not detected" else "is not"
+    only = "" if label in ("detected", "not detected") else " (only 'not detected' calls for it)"
+    return (
+        f"R-Z in the audio velocity: {label} (relative RMS {g(row.get('rel_rms'))} against floor {g(floor)}):"
+        f" job a2 (R0, Z0) {called} called for by the RULE{only}"
+    )
 
 
 def arm_line(name, rep):
@@ -491,6 +928,10 @@ def arm_line(name, rep):
     return f"{name:<4} " + " | ".join(parts)
 
 
+def failed_line(tag, failed):
+    return f"{tag}: failed: {', '.join(failed)}: {NOT_A_RESULT}"
+
+
 def main(argv):
     if len(argv) not in (2, 3):
         print("usage: python -I rows1896.py <a1 dump dir> [<a2 dump dir>]")
@@ -504,42 +945,48 @@ def main(argv):
     if j1 is None:
         print(f"unusable input: {why}")
         return 2
-    lines, fails = [], []
-    res = {"what": "t1896 rows by the RULE from drive1896.py dumps; labels only, no verdict",
-           "rule": {"relative RMS": "rms(x_A - x_B) / rms(x_D), x_D of the a1 dump, float64",
-                    "floor": f"max({FLOOR_X:g} x relative RMS of (D, sham), {FLOOR_MIN:g})",
-                    "flag": f"voice-response norm > {FLAG_X:g} x the R-Z norm of a1 and above the floor"}}  # fmt: skip
+    rule = {
+        "relative RMS": f"rms(x_A - x_B) / max(rms(x_D), {DEN_MIN:g}), x_D of the a1 dump, float64",
+        "floor": f"max({FLOOR_X:g} x relative RMS of (D, sham), {FLOOR_MIN:g}); never raised or changed here",
+        "flag": f"voice-response norm > {FLAG_X:g} x the R-Z norm of a1 and above the floor",
+        "D-sham": SHAM_LINE,
+    }
+    res = {"what": "t1896 rows by the RULE from drive1896.py dumps; labels only, no verdict", "rule": rule}
+    res["identities"] = {"a1": identities(j1["meta"])}
+    sched = {"a1": {a: scheduler_record(arm["rec"]) for a, arm in j1["arms"].items()}}
+    pads = {"a1": {a: lengths_record(arm["rec"]) for a, arm in j1["arms"].items()}}
+    lines, extra, tail = [], [], [identity_line("a1", res["identities"]["a1"])]
 
     # a1: checks, rows, the conditional pair's trigger
-    c1 = run_checks(j1, "abcde")
-    failed1 = not all(c["pass"] for c in c1.values())
-    streams = {stream: stream_rows(j1, stream, failed1) for stream, _ in STREAMS}
+    c1 = run_checks(j1, "abcdefgh")
+    bad1 = [f"a1 ({k})" for k, c in c1.items() if not c["pass"]]
+    streams = {stream: stream_rows(j1, stream, bool(bad1)) for stream, _ in STREAMS}
     rz = {stream: streams[stream]["rows"]["R-Z"] for stream in streams}
     said = {stream: rz[stream]["label"] or f"cannot be given ({rz[stream].get('cannot be given')})" for stream in rz}
     cond = "run" if rz["audio"]["label"] == "not detected" else "not run"
+    trigger = trigger_line(rz["audio"], streams["audio"]["floor"])
     proj_d = j1["arms"]["D"]["proj"] if "D" in j1["arms"] else None
     reps1 = {a: arm_report(j1, a, proj_d) for a in j1["arms"]}
-    tr1 = target_rows(j1["arms"])
-    res["a1"] = {**job_head(j1), "checks": c1, "any check failed": failed1, "streams": streams,
-                 "conditional pair": cond, "conditional pair from": {"R-Z audio": said["audio"], "R-Z video": said["video"]},
-                 "target rows in (reported, not a check)": tr1, "arms": reps1}  # fmt: skip
-    h = res["a1"]
-    lines.append(
-        f"a1 {j1['dir']}: arms {' '.join(j1['arms']) or '-'}, complete {h['complete']}, ledger {h['forwards in the ledger']}/{h['cap']}"
-    )
-    if h["arms without a record"]:
-        lines.append(f"a1 arms without a record: {' '.join(h['arms without a record'])} (their rows cannot be given)")
-    head, f = checks_lines("a1", c1)
-    lines.append(head + target_words(tr1))
-    fails += f
+    res["a1"] = {
+        **job_head(j1),
+        "checks": c1,
+        "any check failed": bool(bad1),
+        "failed checks": bad1,
+        "streams": streams,
+        "conditional pair": cond,
+        "conditional pair from": {"R-Z audio": said["audio"], "R-Z video": said["video"]},
+        "conditional pair line": trigger,
+        "arms": reps1,
+    }
+    if bad1:
+        res["a1"]["rows"] = NOT_A_RESULT
+    lines += head_lines("a1", j1, res["a1"]) + check_lines("a1", c1) + ([failed_line("a1", bad1)] if bad1 else [])
     for stream, s in streams.items():
-        cells = []
-        for key, row in s["rows"].items():
-            label = row["label"] if row["label"] else "cannot be given: " + row["cannot be given"]
-            cells.append(f"{key} {g(row.get('rel_rms'))} {'(reported)' if label == 'reported, not judged' else label}")
-        lines.append(f"{stream}: rms(D) {g(s['denominator rms(x_D)'])} floor {g(s['floor'])} | " + " | ".join(cells))
-    lines.append(f"conditional pair: {cond} (R-Z audio: {said['audio']}; video: {said['video']})")
-    lines += [arm_line(a, r) for a, r in reps1.items()]
+        lines += [row_line(stream, row, s["floor"]) for row in s["rows"].values()]
+    lines += [f"D-sham: {SHAM_LINE}", trigger]
+    extra += [arm_line(a, r) for a, r in reps1.items()]
+    tail.append(scheduler_line("a1", sched["a1"]))
+    counts = [f"a1 {len(c1) - len(bad1)} of {len(c1)} pass"]
 
     # a2: the conditional pair
     if len(folders) == 2:
@@ -548,63 +995,61 @@ def main(argv):
             res["a2"] = {"dir": str(folders[1]), "cannot be given": f"every a2 row: {why}"}
             lines.append(f"a2 rows cannot be given: {why}")
         else:
-            c2 = run_checks(j2, "abce")
-            failed2 = failed1 or not all(c["pass"] for c in c2.values())
-            rows2 = {stream: response_row(j1, j2, stream, streams[stream], failed2) for stream, _ in STREAMS}
+            c2 = {**run_checks(j2, "abcefgh", j1), "a2 against a1": against_a1(j1, j2)}
+            bad2 = bad1 + [f"a2 ({k})" if len(k) == 1 else k for k, c in c2.items() if not c["pass"]]
+            rows2 = {stream: response_row(j1, j2, stream, streams[stream], bool(bad2)) for stream, _ in STREAMS}
             reps2 = {a: arm_report(j2, a, proj_d) for a in j2["arms"]}
             ends, cast = {}, {}
             for a, arm in j2["arms"].items():
-                held = [
-                    arm["rec"][k]
-                    for k in ("_tt_cond_video_short", "_tt_cond_video")
-                    if isinstance(arm["rec"].get(k), dict)
-                ]
+                held = [arm["rec"][k] for k in ENDS if isinstance(arm["rec"].get(k), dict)]
                 ends[a] = held[0].get("max abs", NR) if held else NR
                 cast[a] = held[0].get(K_ENDS, NR) if held else NR
-            with_d = {**({"D": j1["arms"]["D"]} if "D" in j1["arms"] else {}), **j2["arms"]}
-            cross = check_a(with_d, j2["roles"], skip=())
-            same_rows = {k: (j1["req"][k] == j2["req"][k] if k in j1["req"] and k in j2["req"] else NR)
-                         for k in ("video_rows_sha256", "audio_rows_sha256")}  # fmt: skip
-            tr2 = target_rows(j2["arms"])
-            res["a2"] = {**job_head(j2), "checks": c2, "any check failed (a1 or a2)": failed2, "streams": rows2,
-                         "endpoint rows": {"by design": "zeroed in R0 and Z0 (not a failed check)", "read back max abs": ends,
-                                           "read back equal the cast of the fed rows (driver recorded)": cast},
-                         "target rows in (reported, not a check)": tr2,
-                         "a2 against a1's D (reported, not a check)": {"items that differ": cross["names"],
-                                                                      "request rows equal a1's": same_rows},
-                         "arms": reps2}  # fmt: skip
-            h = res["a2"]
+            res["identities"]["a2"] = identities(j2["meta"])
+            ids = [j["meta"].get("identities") for j in (j1, j2)]
+            ids = [i if isinstance(i, dict) else {} for i in ids]
+            off = [k for k in dict.fromkeys([*ids[0], *ids[1]]) if ids[0].get(k, MISSING) != ids[1].get(k, MISSING)]
+            res["identities"]["a2's record against a1's, keys that differ (reported)"] = off if all(ids) else NR
+            sched["a2"] = {a: scheduler_record(arm["rec"]) for a, arm in j2["arms"].items()}
+            pads["a2"] = {a: lengths_record(arm["rec"]) for a, arm in j2["arms"].items()}
+            res["a2"] = {
+                **job_head(j2),
+                "checks": c2,
+                "any check failed (a1 or a2)": bool(bad2),
+                "failed checks (a1 or a2)": bad2,
+                "streams": rows2,
+                "endpoint rows": {
+                    "by design": "zeroed in R0 and Z0 (not a failed check)",
+                    "read back max abs": ends,
+                    "read back equal the cast of the fed rows (driver recorded)": cast,
+                },
+                "arms": reps2,
+            }
+            if bad2:
+                res["a2"]["rows"] = NOT_A_RESULT
             zero = ", ".join(f"{a} {g(v)}" for a, v in ends.items())
-            lines.append(
-                f"a2 {j2['dir']}: arms {' '.join(j2['arms']) or '-'}, complete {h['complete']}, ledger {h['forwards in the ledger']}/{h['cap']}"
-            )
+            lines += head_lines("a2", j2, res["a2"])
             lines.append(f"a2 endpoint rows zeroed by design (read back max abs: {zero or NR}); not a failed check")
-            if h["arms without a record"]:
-                lines.append(
-                    f"a2 arms without a record: {' '.join(h['arms without a record'])} (their rows cannot be given)"
-                )
-            head, f = checks_lines("a2", c2)
-            lines.append(head + target_words(tr2))
-            fails += f
-            for stream, row in rows2.items():
-                label = row["label"] if row["label"] else "cannot be given: " + row["cannot be given"]
-                lines.append(f"{stream}: voice-response norm R0-Z0 {g(row.get('rel_rms'))} | original R-Z {g(row['original R-Z norm'])}"
-                             f" | floor {g(row['floor'])} | {label}")  # fmt: skip
-            lines += [arm_line(a, r) for a, r in reps2.items()]
-            lines.append(
-                f"a2 against a1's D, items that differ (reported): {'; '.join(cross['names'])[:150] or 'none'}"
-            )
+            lines += check_lines("a2", c2) + ([failed_line("a2", bad2)] if bad2 else [])
+            lines += [response_line(stream, row) for stream, row in rows2.items()]
+            extra += [arm_line(a, r) for a, r in reps2.items()]
+            same = f"differs from a1's record in: {', '.join(off)}" if off else "equal to a1's record"
+            tail.append(identity_line("a2", res["identities"]["a2"]) + (f" | {same}" if all(ids) else ""))
+            tail.append(scheduler_line("a2", sched["a2"]))
+            counts.append(f"a2 {sum(1 for c in c2.values() if c['pass'])} of {len(c2)} pass")
 
+    res["not tested"] = {
+        "scheduler step": {"said": SCHED_LINE, **sched},
+        "padded keys": {"said": PAD_LINE, "lengths and padding range as recorded": pads},
+    }
     out = folders[-1] / "rows.json"
     tmp = out.with_name("rows.json.tmp")
     tmp.write_text(json.dumps(clean(res), indent=1, allow_nan=False) + "\n")
     tmp.replace(out)
-    room = MAX_LINES - 1 - len(lines)
-    if len(fails) > room:
-        fails = fails[: max(room - 1, 0)] + [
-            f"({len(fails) - max(room - 1, 0)} more failed-check lines: see rows.json)"
-        ]
-    print("\n".join(lines + fails + [f"wrote {out}"]))
+    tail += [f"not tested: {PAD_LINE}", f"checks: {'; '.join(counts)}", f"wrote {out}"]
+    room = MAX_LINES - len(lines) - len(tail)
+    if len(extra) > room:  # the per-arm lines go first: they are in rows.json
+        extra = extra[: max(room - 1, 0)] + [f"({len(extra) - max(room - 1, 0)} more per-arm lines: see rows.json)"]
+    print("\n".join(lines + extra + tail))
     return 0
 
 
