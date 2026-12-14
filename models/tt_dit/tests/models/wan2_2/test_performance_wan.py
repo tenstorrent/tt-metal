@@ -91,6 +91,22 @@ def _drain_device_profiler_during_run(monkeypatch, mesh_device) -> None:
     read_after(WanPipeline, "_decode_latents")  # the rest of the decode
 
 
+# CI-ONLY (LLK 2.0 regen checkpoint branch, not for merge): WAN_SAVE_LATENT=<file> keeps the final denoised latent
+# that WanPipeline hands to the VAE decoder, so a CI job can compare the 2.0 run's latent with the 1.0 run's (same
+# seed) afterwards. It wraps _decode_latents from the test and only copies its input to the host; it changes no op,
+# tensor or result. Off by default, so every other run is unchanged.
+def _capture_final_latents(monkeypatch) -> list:
+    captured = []
+    original = WanPipeline._decode_latents
+
+    def wrapper(self, latents, *args, **kwargs):
+        captured.append(latents.detach().to("cpu", copy=True))
+        return original(self, latents, *args, **kwargs)
+
+    monkeypatch.setattr(WanPipeline, "_decode_latents", wrapper)
+    return captured
+
+
 @pytest.mark.parametrize(
     "mesh_device, mesh_shape, sp_axis, tp_axis, num_links, dynamic_load, device_params, topology, is_fsdp, quant_config_name",
     [
@@ -208,6 +224,8 @@ def test_pipeline_performance(
     mesh_device = parent_mesh.create_submesh(ttnn.MeshShape(*mesh_shape))
     if os.environ.get("WAN_PERF_READ_PROFILER") == "1":  # CI-ONLY (LLK 2.0 regen trace branch), see above
         _drain_device_profiler_during_run(monkeypatch, mesh_device)
+    save_latent = os.environ.get("WAN_SAVE_LATENT")  # CI-ONLY (LLK 2.0 regen checkpoint branch), see above
+    captured_latents = _capture_final_latents(monkeypatch) if save_latent else None
 
     sp_factor = tuple(mesh_device.shape)[sp_axis]
     tp_factor = tuple(mesh_device.shape)[tp_axis]
@@ -311,6 +329,13 @@ def test_pipeline_performance(
                 ttnn.synchronize_device(mesh_device)
         logger.info(f"  Run {i+1} completed in {benchmark_profiler.get_duration('run', i):.2f}s")
         # Check output
+
+    # CI-ONLY (LLK 2.0 regen checkpoint branch): the timed run's final latent (seed 42) and its decoded frames, taken
+    # before the VBench clips run; WAN_SAVE_LATENT is unset everywhere else.
+    if save_latent and is_global_rank_zero():
+        frames_cpu = torch.from_numpy(np.ascontiguousarray(frames)) if isinstance(frames, np.ndarray) else frames
+        torch.save({"seed": 42, "latent": captured_latents[-1], "frames": frames_cpu}, save_latent)
+        logger.info(f"Saved the timed run's final latent {tuple(captured_latents[-1].shape)} to {save_latent}")
 
     # Gate clips are timed too: each prompt's mean over its seeds must also fall within the timed
     # run's limits.
