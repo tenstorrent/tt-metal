@@ -24,6 +24,30 @@ from .moe.shared_overlap import fuse_shared_rs_enabled
 from .residual import use_sharded_residual
 from .topk import TopKRouter
 
+
+def _key_substate(state, key: str) -> dict:
+    """substate() that tests key names before reading any value (a lazy state dict reads only the matches)."""
+    prefix = f"{key}."
+    return {k[len(prefix) :]: state[k] for k in state if k.startswith(prefix)}
+
+
+class _PrefixView(Mapping):
+    """substate(state, key) as a view: values are read from `state` on access, nothing is held."""
+
+    def __init__(self, state, key: str):
+        self.state, self.prefix = state, f"{key}."
+        self._keys = [k[len(self.prefix) :] for k in state if k.startswith(self.prefix)]
+
+    def __getitem__(self, k):
+        return self.state[self.prefix + k]
+
+    def __iter__(self):
+        return iter(self._keys)
+
+    def __len__(self):
+        return len(self._keys)
+
+
 _ROUTED_KEYS = {"gate_proj": "w1", "up_proj": "w3", "down_proj": "w2"}
 
 
@@ -117,10 +141,14 @@ class MLP:
         self.sharded_residual = use_sharded_residual() and mesh_config is not None and mesh_config.tp > 1
         # Split state dict. MiniMax's SparseMoeBlock has `gate.weight` (no bias) plus a sibling
         # `e_score_correction_bias` buffer; experts live under `experts.*`.
-        router_state_dict = dict(substate(state_dict, "gate"))
+        # M4_WCACHE_STREAM_EXPERTS=1: substate() runs state.items(), which on a lazy state dict (M4's checkpoint view)
+        # reads and dequantizes EVERY expert once per call; select by key first, and keep the experts as a view.
+        stream = os.environ.get("M4_WCACHE_STREAM_EXPERTS", "0") == "1"
+        sub = _key_substate if stream else substate
+        router_state_dict = dict(sub(state_dict, "gate"))
         if state_dict and "e_score_correction_bias" in state_dict:
             router_state_dict["e_score_correction_bias"] = state_dict["e_score_correction_bias"]
-        experts_state_dict = substate(state_dict, "experts")
+        experts_state_dict = _PrefixView(state_dict, "experts") if stream else substate(state_dict, "experts")
 
         self.router = TopKRouter(
             mesh_device,
@@ -143,7 +171,7 @@ class MLP:
         # output (the routed side already carries routed_scaling_factor from the router). Reuses DenseMLP.
         # n_shared_experts is 1 (check_supported_config) -> build it from cache in cache-only mode.
         assert hf_config.n_shared_experts == 1, f"n_shared_experts={hf_config.n_shared_experts}: exactly one is built"
-        shared_state_dict = substate(state_dict, "shared_experts")
+        shared_state_dict = sub(state_dict, "shared_experts")
         self.shared_expert = (
             DenseMLP(
                 mesh_device,
@@ -194,7 +222,7 @@ class MLP:
         # ~84 GB for 384 experts). Same tensors in the same per-file order, so the same cache bytes.
         if cache_only:
             routed_w = None
-        elif os.environ.get("M4_WCACHE_STREAM_EXPERTS", "0") == "1":
+        elif stream:
             routed_w = _LazyRoutedExperts(experts_state_dict, E)
         else:
             routed_w = [
