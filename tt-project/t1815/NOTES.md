@@ -185,3 +185,23 @@ Left: one note line on seed 42 (with what the sheet shows, if it comes before 20
      rc not 0 (lock timeout 75, or past 20:35 PST 7): change nothing in the message.
   3. Load handoff/result.done.json, set `message` from handoff/message.txt, write it as result.json in the NEW
      $TTP_RUN_DIR (never in runs/7161), `tp-commit --check`, hand off done.
+
+## Run 7169, 20:09-20:25 PST 12-13: corrected projection, zoom read, hand-off `done`
+
+- Coordinator update of 20:08 PST: redo the projection rows with the cuts tasks #1811 and #1812 measured. Done in
+  rows1815.py (constants T1_*, `how` lines name each cut as measured with its task or as an estimate):
+  text 4-step dense 9.76 -> 9.59-9.71 s likely, 9.18 at every ceiling; two-thirds first forward 8.62 -> 8.47-8.58,
+  8.11; first + last 10.51 -> 10.34-10.46 new pictures, 10.18-10.31 repeated, 9.28; two-thirds 9.37 -> 9.22-9.33,
+  9.06-9.17, 8.30. No path goes under 8.0 s any more, not even at every ceiling (first projection: text with the
+  lever 7.67). Cut sums on text: 0.05-0.17 s likely, 0.58 s at every ceiling (first projection 0.35-0.65 and 1.09).
+- Note `ROWS flash 4-step two-thirds projection, corrected: ...` posted 20:11 PST. projection.txt rewritten, the
+  first one kept as projection.replaced.txt. FLASH-LEFT.md Table 2: two corrected rows added, the two first rows
+  marked `REPLACED 20:10 PST 12-13`.
+- Zoom job t1815-zoom42 ended rc 0. Z42 lines (now in rows-box/fl42.txt and rows.txt): the twin's windows stay at
+  shift 0,0 with 1.1-2.3 grey levels of change against frame 24; the arm's windows shift 2-5 px (sideways the same
+  2, 3, 0, 4, 2 px at frames 48-240 in both windows, up or down -2 to 4 px), 2.4-5.6 grey levels left after the
+  shift. Read: the framing of the arm's seed-42 first + last clip sways by a few pixels; not an object passing, not
+  a repaint. The jpg agrees. In message.txt, FLASH-LEFT.md's measured row and rows.txt.
+- Order o900 (fold check, second authors' render on yyz2-d35u02) is for tasks #1792 and #1825: nothing changed here.
+- Open: sulphur's answer to note bbce8f8b289e47d7 (Flash's correction rule); the redo of the correction try is a
+  follow-up in result.json. Nothing runs on any box for this task.

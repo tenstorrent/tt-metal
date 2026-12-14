@@ -231,11 +231,14 @@ def trade(sec, T):
 
 
 # ---- part 3: the exact cuts of Table 1 of FLASH-LEFT.md on top of each path, as a projection (message 5585) ----
-T1_FWD = (0.30, 0.40)   # rows 1-6: kernel and set-up time of the forwards, text, 4 full-size forwards
-T1_CLIP = (0.05, 0.25)  # rows 7-8: once a clip (decode bundle, set-up tables)
-T1_KEY = (0.16, 0.18)   # row 9: the kept keyframe encode, first + last with a repeated picture only
-T1_CEIL_FWD = 0.44      # rows 11-14 at their ceilings (float rounding), in the forwards
-T1_CEIL_QRY = 0.47      # row 15 at its ceiling, first + last only, in the forwards
+# Corrected 20:10 PST 12-13 (coordinator update of 20:08 PST): the figures of tasks 1811 (run 7156) and 1812 replace
+# Table 1's estimates. The first projection (19:43 PST) is kept in projection.replaced.txt.
+T1_FWD = (0.04, 0.13)   # in the forwards, text, 4 full-size forwards: rows 1-4 0.04-0.10 (task 1811), row 6 0-0.03; rows 5, 11-13: 0
+T1_CLIP = (0.01, 0.04)  # once a clip: row 7 decode (0.007 measured by task 1812 + the kernel fold, likely 0.03); row 8: 0
+T1_CLIP_CEIL = 0.15     # row 7 at its ceiling: fold 0.10 (estimate) + frame skip 0.007 (measured) + host prep and blend 0.04
+T1_KEY = (0.155, 0.16)  # row 9: the kept keyframe encode, measured and on ltx-rt (task 1812, 232250cdd29c), repeated pictures only
+T1_CEIL_FWD = 0.30      # what the ceilings add in the forwards: rows 1-4 0.33 at their ceilings (task 1811), row 6 0.03, row 14 0.07
+T1_CEIL_QRY = 0.47      # row 15 at its ceiling, first + last only, in the forwards (estimate, exactness not on record)
 FL_MORE = 1.05          # first + last: about 5 % more on the forward cuts
 ROWS_RATIO = {"text": 33536 / 73728.0, "first+last": 36864 / 77824.0}  # padded rows of the small forward / full
 
@@ -256,25 +259,36 @@ def projection(sec):
             t = st.median(p["call"] for p in ps)
             lo, hi = T1_FWD[0] * m * sc + T1_CLIP[0], T1_FWD[1] * m * sc + T1_CLIP[1]
             if kind == "text":
-                ceil = (T1_FWD[1] + T1_CEIL_FWD) * sc + T1_CLIP[1]
-                L.append("projection, not measured | %s, %s: measured %.2f s -> likely %.2f-%.2f s | at every ceiling %.2f s | against 8.0 s: %+.2f to %+.2f, at every ceiling %+.2f"
+                ceil = (T1_FWD[1] + T1_CEIL_FWD) * sc + T1_CLIP_CEIL
+                L.append("projection, not measured (corrected 20:10 PST) | %s, %s: measured %.2f s -> likely %.2f-%.2f s | at every ceiling %.2f s | against 8.0 s: %+.2f to %+.2f, at every ceiling %+.2f"
                          % (kind, name, t, t - hi, t - lo, t - ceil, t - hi - TARGET, t - lo - TARGET, t - ceil - TARGET))
             else:
-                ceil = ((T1_FWD[1] + T1_CEIL_FWD) * m + T1_CEIL_QRY) * sc + T1_CLIP[1] + T1_KEY[1]
-                L.append("projection, not measured | %s, %s: measured %.2f s -> likely %.2f-%.2f s with new pictures, %.2f-%.2f s with a repeated picture (the kept keyframe encode counts only then) | at every ceiling %.2f s (a repeated picture) | against 8.0 s: %+.2f to %+.2f with new pictures, %+.2f to %+.2f with a repeated picture, at every ceiling %+.2f"
+                ceil = ((T1_FWD[1] + T1_CEIL_FWD) * m + T1_CEIL_QRY) * sc + T1_CLIP_CEIL + T1_KEY[1]
+                L.append("projection, not measured (corrected 20:10 PST) | %s, %s: measured %.2f s -> likely %.2f-%.2f s with new pictures, %.2f-%.2f s with a repeated picture (the kept keyframe encode counts only then) | at every ceiling %.2f s (a repeated picture) | against 8.0 s: %+.2f to %+.2f with new pictures, %+.2f to %+.2f with a repeated picture, at every ceiling %+.2f"
                          % (kind, name, t, t - hi, t - lo, t - hi - T1_KEY[1], t - lo - T1_KEY[0], t - ceil,
                             t - hi - TARGET, t - lo - TARGET, t - hi - T1_KEY[1] - TARGET, t - lo - T1_KEY[0] - TARGET, t - ceil - TARGET))
         out[kind] = L
         how.append("scale, %s: the small first forward takes %.2f s against %.2f s for a full one (%.2f; its padded rows are %.3f of the full length and the attention work their square, %.2f), "
                    "so the cuts that are time inside the forwards (rows 1-6 and 11-15) count as 3 full forwards + %.2f of one = %.2f of Table 1's 4-forward figure (%.2f-%.2f by the two bounds); the cuts paid once a clip (rows 7-9) are taken whole"
                    % (kind, small, full, r, q, q * q, r, k, (3 + q * q) / 4, (3 + q) / 4))
+    how = [h.replace("rows 1-6 and 11-15", "rows 1-4, 6, 14 and 15").replace("(rows 7-9)", "(rows 7 and 9)") for h in how]
     how += [
-        "Table 1 figures used (text, 4 forwards): rows 1-6 in the forwards 0.30-0.40 s, rows 7-8 once a clip 0.05-0.25 s (together 0.35-0.65 s likely); every ceiling adds rows 11-14, 0.44 s (1.09 s); "
-        "first + last: about 5 % more on the forward cuts, row 9 (0.16-0.18 s, a repeated picture only) and at the ceilings row 15 (up to 0.47 s). Row 10 (the prompt encode overlap, up to 0.36 s on a new prompt) is in no row: the medians are clips with the prompt already encoded.",
-        "measured so far by the cut tasks (raw rows of their first jobs; neither has its ROWS note out): task 1811's timing arm with the max pass skipped is 123 ms a forward faster (0.49 s a clip at 4 forwards; a ceiling, its picture is not judged) "
-        "where Table 1 counts 0.10-0.13 s for row 1, and task 1811 reads rows 11-13 (0.37 s of the 0.44 s ceilings) as closed by earlier records (tasks 1633, 1681, 1498). With both put in, the every-ceiling sum on text stays about the same (1.08 s against 1.09 s), "
-        "so the end points above stand. Task 1812's first job: the decode of the same latents 1.37 s before and after its byte-equal pieces (0.01 s less); no judged figure for the kept keyframe encode yet.",
-        "not known: the arm pays about 0.11 s more before the loop on first + last than its twin; whether the kept keyframe encode would take that too is not measured.",
+        "cuts used, text, seconds a clip at 4 full-size forwards (likely | at its ceiling | source): "
+        "row 1 max pass 0.02 | 0.10-0.12 | measured, task 1811 (the pass's fixed cost 24-31 ms a forward; skipping the pass saves 123 ms a forward but is not exact, so it is not in); "
+        "row 2 K-wait relay 0.01-0.05 | 0.10-0.12 | bucket measured, task 1811 (wait K 30.2 ms a forward), the likely figure an estimate, not built; "
+        "row 3 state in L1 0-0.06 | 0.06 | estimate; row 4 per-chunk set-up 0.03 | 0.03 | measured, task 1690 (built byte-equal, not on ltx-rt); "
+        "rows 1-4 together 0.04-0.10 likely (task 1811: about 11 ms a forward expected) | 0.33 (83 ms a forward); "
+        "rows 5 and 8 set-up and AdaLN tables 0 | 0 | measured, task 1811 (no table write is paid on the 4-step grid); "
+        "row 6 prologue and epilogue on a chip's own rows 0-0.03 | 0.03 | estimate from the zones of task 1637; "
+        "row 7 decode 0.01-0.04 | 0.15 | frame skip 0.007 and clamp fold 0.000 measured, task 1812; the fold of the small ops in the kernel 0.03-0.10 an estimate, not built; "
+        "rows 11, 12, 13: 0 | 0 | settled by records (task 1811: row 11 is the same program already, rows 12 and 13 change the frames, so they are not exact); "
+        "row 14 fused norm 0 | 0.07 | estimate. Sum on text: 0.05-0.17 s likely, 0.58 s at every ceiling (the first projection had 0.35-0.65 and 1.09).",
+        "first + last adds: about 5 % on the forward cuts; row 9 kept keyframe encode 0.16 s, measured and on ltx-rt (task 1812, commit 232250cdd29c: 0.159-0.165 -> 0.005-0.006 s), "
+        "only when the request repeats its pictures; at the ceilings row 15 (clean rows as queries, up to 0.47 s, an estimate whose exactness is not on record). "
+        "Row 10 (the prompt encode beside the picture encode) is in no row: task 1812 reads it as at most 0.16 s on a request with a new prompt and a new picture, not built, and the medians are clips with the prompt already encoded.",
+        "replaced: the first projection (19:43 PST, Table 1's estimates) said text 9.11-9.41 s (8.67 at every ceiling) for 4-step dense and 8.04-8.32 s (7.67) with the two-thirds first forward; "
+        "first + last 9.84-10.15 s new pictures, 9.66-9.99 s repeated (8.73) and 8.77-9.06 s, 8.59-8.90 s (7.82). Kept in projection.replaced.txt.",
+        "not known: the arm pays about 0.11 s more before the loop on first + last than its twin; whether the kept keyframe encode takes that too is not measured.",
     ]
     return out, how
 
