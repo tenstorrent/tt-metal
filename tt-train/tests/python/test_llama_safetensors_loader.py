@@ -66,20 +66,17 @@ from ttml.models.llama.safetensors_loader import (
     _tp_axis,
 )
 from ttml.distributed_checkpointing._layouts import Identity, fused_segments
-from ttml.export import (
+from ttml.distributed_checkpointing.formats import hf as hf_format
+from ttml.distributed_checkpointing.formats.hf import (
     HF_CONFIG_FILES,
-    export_hf,
-    export_hf_from_checkpoint,
-    write_hf,
-)
-from ttml.export.hf import _export_dtype
-from ttml.models.hf_layout import (
+    HfSpec,
     HfTensor,
     HfTensors,
     check_canonical_shape,
     check_fused_layout,
     split_hf_tensors,
 )
+from ttml.distributed_checkpointing.formats.hf._writer import _export_dtype
 from ttml.parallel import TPStrategy
 
 HEAD_DIM = 8  # even: RoPE splits each head into two halves
@@ -650,9 +647,9 @@ def gather(tensor, shard_dim: int | None) -> np.ndarray:
         assert sharding.is_fully_replicated, f"expected a replicated tensor, got {sharding.placements}"
     else:
         placement = sharding.placements[ttml.mesh().axis_index("tp")]
-        assert (
-            isinstance(placement, ttnn.PlacementShard) and placement.dim == shard_dim
-        ), f"expected a shard on dim {shard_dim} over 'tp', got {sharding.placements}"
+        assert isinstance(placement, ttnn.PlacementShard) and placement.dim == shard_dim, (
+            f"expected a shard on dim {shard_dim} over 'tp', got {sharding.placements}"
+        )
     return sharding.gather(tensor).astype(np.float32)
 
 
@@ -1163,15 +1160,15 @@ class TestWriteHf:
     def test_rejects_unmapped_duplicate_and_missing_parameters(self, tmp_path, expect_error):
         w = np.zeros((4, 2), np.float32)
         with expect_error(NotImplementedError, "extra"):
-            write_hf([("extra", w)], self.LAYOUT, tmp_path / "u", np.float32)
+            hf_format.write([("extra", w)], self.LAYOUT, tmp_path / "u", np.float32)
         assert not (tmp_path / "u").exists()
 
         with expect_error(RuntimeError, "given twice"):
-            write_hf([("a", w), ("a", w)], self.LAYOUT, tmp_path / "d", np.float32)
+            hf_format.write([("a", w), ("a", w)], self.LAYOUT, tmp_path / "d", np.float32)
         assert not (tmp_path / "d").exists()
 
         with expect_error(RuntimeError, "no values were given"):
-            write_hf([("a", w)], self.LAYOUT, tmp_path / "m", np.float32)
+            hf_format.write([("a", w)], self.LAYOUT, tmp_path / "m", np.float32)
         assert not (tmp_path / "m").exists()
 
     def test_rejects_duplicate_hf_tensor_names_and_bad_dtype(self, tmp_path, expect_error):
@@ -1180,21 +1177,21 @@ class TestWriteHf:
             "b": HfTensors((HfTensor("same.weight", (4, 2)),)),
         }
         with expect_error(ValueError, "duplicate HF tensor name"):
-            write_hf([], dup, tmp_path / "dup", np.float32)
+            hf_format.write([], dup, tmp_path / "dup", np.float32)
         with expect_error(ValueError, "float64"):
-            write_hf([], self.LAYOUT, tmp_path / "f64", np.float64)
+            hf_format.write([], self.LAYOUT, tmp_path / "f64", np.float64)
         with expect_error(ValueError, "explicit dtype"):
-            write_hf([], self.LAYOUT, tmp_path / "none_dtype", None)
+            hf_format.write([], self.LAYOUT, tmp_path / "none_dtype", None)
         with expect_error(ValueError, "at least one parameter"):
-            write_hf([], {}, tmp_path / "empty", np.float32)
+            hf_format.write([], {}, tmp_path / "empty", np.float32)
         file_out = tmp_path / "not_a_dir"
         file_out.write_bytes(b"file")
         with expect_error(NotADirectoryError, "not a directory"):
-            write_hf([], self.LAYOUT, file_out, np.float32)
+            hf_format.write([], self.LAYOUT, file_out, np.float32)
         dangling = tmp_path / "dangling_link"
         dangling.symlink_to(tmp_path / "nonexistent_target")
         with expect_error(NotADirectoryError, "not a directory"):
-            write_hf([], self.LAYOUT, dangling, np.float32)
+            hf_format.write([], self.LAYOUT, dangling, np.float32)
 
     def test_rejects_directory_collision_and_handles_out_of_order_shards(self, tmp_path, monkeypatch, expect_error):
         a = np.arange(8, dtype=np.float32).reshape(4, 2)
@@ -1204,7 +1201,7 @@ class TestWriteHf:
         (collide_dir / "model.safetensors").mkdir(parents=True)
         (collide_dir / "model.safetensors" / "sentinel").write_bytes(b"keep")
         with expect_error(IsADirectoryError, "cannot replace directory"):
-            write_hf([("a", a), ("b", b)], self.LAYOUT, collide_dir, np.float32)
+            hf_format.write([("a", a), ("b", b)], self.LAYOUT, collide_dir, np.float32)
         assert (collide_dir / "model.safetensors" / "sentinel").read_bytes() == b"keep"
 
         # Reverse parameter order flushes shard 2 immediately when it completes, before "a" is yielded.
@@ -1225,7 +1222,7 @@ class TestWriteHf:
             yield "a", a
 
         out = tmp_path / "reverse"
-        write_hf(reverse_stream(), self.LAYOUT, out, np.float32, max_shard_size=40)
+        hf_format.write(reverse_stream(), self.LAYOUT, out, np.float32, max_shard_size=40)
         assert saved == ["model-00002-of-00002.safetensors", "model-00001-of-00002.safetensors"]
         assert_same_tensors(read_safetensors_dir(out), {"a.weight": a, "b.weight": b})
 
@@ -1235,7 +1232,7 @@ class TestWriteHf:
         f32 = bits.view(np.float32).reshape(2, 2)
         layout = {"a": HfTensors((HfTensor("a.weight", (2, 2)),))}
         out = tmp_path / "bf16"
-        write_hf([("a", f32)], layout, out, ml_dtypes.bfloat16)
+        hf_format.write([("a", f32)], layout, out, ml_dtypes.bfloat16)
         reloaded = read_safetensors_dir(out)["a.weight"]
         assert reloaded.dtype == ml_dtypes.bfloat16
         np.testing.assert_array_equal(
@@ -1245,14 +1242,14 @@ class TestWriteHf:
 
         nested = tmp_path / "missing_a" / "missing_b" / "out"
         with expect_error(RuntimeError, "no values were given"):
-            write_hf([], self.LAYOUT, nested, np.float32)
+            hf_format.write([], self.LAYOUT, nested, np.float32)
         assert not (tmp_path / "missing_a").exists()
 
-    def test_export_hf_requires_model_hf_layout_when_layout_omitted(self, tmp_path, expect_error):
-        with expect_error(TypeError, "does not define hf_layout"):
-            export_hf(object(), tmp_path / "out")
-        with expect_error(TypeError, "layout must be a mapping"):
-            export_hf(object(), tmp_path / "out", layout="not-a-mapping")
+    def test_export_requires_model_hf_spec_or_layout_when_spec_omitted(self, tmp_path, expect_error):
+        with expect_error(TypeError, "does not define hf_spec"):
+            hf_format.export(object(), tmp_path / "out")
+        with expect_error(TypeError, "spec must resolve to"):
+            hf_format.export(object(), tmp_path / "out", spec="not-a-mapping")
         assert not (tmp_path / "out").exists()
 
     def test_failed_install_on_new_nested_out_dir_cleans_up_out_and_parents(self, tmp_path, monkeypatch, expect_error):
@@ -1269,9 +1266,9 @@ class TestWriteHf:
                 raise OSError("simulated install failure")
             return real_replace(src, dst)
 
-        monkeypatch.setattr("ttml.export.hf.os.replace", fail_second_replace)
+        monkeypatch.setattr("ttml.distributed_checkpointing.formats.hf._writer.os.replace", fail_second_replace)
         with expect_error(OSError, "simulated install failure"):
-            write_hf([("a", a), ("b", b)], self.LAYOUT, nested, np.float32, max_shard_size=40)
+            hf_format.write([("a", a), ("b", b)], self.LAYOUT, nested, np.float32, max_shard_size=40)
         assert not (tmp_path / "fresh_a").exists()
 
     def test_validates_hf_source_dir_and_preserves_prior_export_on_error(self, tmp_path, expect_error):
@@ -1282,9 +1279,9 @@ class TestWriteHf:
         earlier.write_bytes(b"keep me")
 
         with expect_error(FileNotFoundError, "hf_source_dir"):
-            write_hf([], self.LAYOUT, tmp_path / "out", np.float32, hf_source_dir=tmp_path / "missing")
+            hf_format.write([], self.LAYOUT, tmp_path / "out", np.float32, hf_source_dir=tmp_path / "missing")
         with expect_error(ValueError, "different directories"):
-            write_hf([], self.LAYOUT, src, np.float32, hf_source_dir=src)
+            hf_format.write([], self.LAYOUT, src, np.float32, hf_source_dir=src)
         assert earlier.read_bytes() == b"keep me"
 
         # Mid-stream failure leaves an existing export untouched.
@@ -1298,7 +1295,7 @@ class TestWriteHf:
             raise RuntimeError("boom")
 
         with expect_error(RuntimeError, "boom"):
-            write_hf(failing_stream(), self.LAYOUT, out, np.float32)
+            hf_format.write(failing_stream(), self.LAYOUT, out, np.float32)
         assert sorted(p.name for p in out.iterdir()) == ["model.safetensors"]
         assert prev.read_bytes() == b"prior export"
 
@@ -1306,11 +1303,11 @@ class TestWriteHf:
         a = np.arange(8, dtype=np.float32).reshape(4, 2)
         b = np.arange(8, 16, dtype=np.float32).reshape(4, 2)
         out = tmp_path / "out"
-        write_hf([("a", a), ("b", b)], self.LAYOUT, out, np.float32, max_shard_size=40)
+        hf_format.write([("a", a), ("b", b)], self.LAYOUT, out, np.float32, max_shard_size=40)
         assert (out / "model.safetensors.index.json").is_file()
         assert len(list(out.glob("model-*-of-*.safetensors"))) == 2
 
-        write_hf([("a", a), ("b", b)], self.LAYOUT, out, np.float32)
+        hf_format.write([("a", a), ("b", b)], self.LAYOUT, out, np.float32)
         assert sorted(p.name for p in out.iterdir()) == ["model.safetensors"]
         assert_same_tensors(read_safetensors_dir(out), {"a.weight": a, "b.weight": b})
 
@@ -1322,7 +1319,7 @@ class TestWriteHf:
 
         # 1. Sharded -> sharded: failing on the second staged replacement restores every prior shard.
         out = tmp_path / "sharded"
-        write_hf([("a", old_a), ("b", old_b)], self.LAYOUT, out, np.float32, max_shard_size=40)
+        hf_format.write([("a", old_a), ("b", old_b)], self.LAYOUT, out, np.float32, max_shard_size=40)
         before_files = sorted(p.name for p in out.iterdir())
         real_replace = os.replace
         installs = 0
@@ -1337,14 +1334,14 @@ class TestWriteHf:
 
         monkeypatch.setattr(os, "replace", fail_second_install)
         with expect_error(OSError, "injected replace failure"):
-            write_hf([("a", new_a), ("b", new_b)], self.LAYOUT, out, np.float32, max_shard_size=40)
+            hf_format.write([("a", new_a), ("b", new_b)], self.LAYOUT, out, np.float32, max_shard_size=40)
         assert sorted(p.name for p in out.iterdir()) == before_files
         assert_same_tensors(read_safetensors_dir(out), {"a.weight": old_a, "b.weight": old_b})
 
         # 2. Single-file -> sharded: failing on the second staged replacement removes new shards and keeps the prior file.
         monkeypatch.setattr(os, "replace", real_replace)
         single_out = tmp_path / "single"
-        write_hf([("a", old_a), ("b", old_b)], self.LAYOUT, single_out, np.float32)
+        hf_format.write([("a", old_a), ("b", old_b)], self.LAYOUT, single_out, np.float32)
         installs = 0
 
         def fail_second_single(src, dst):
@@ -1357,7 +1354,7 @@ class TestWriteHf:
 
         monkeypatch.setattr(os, "replace", fail_second_single)
         with expect_error(OSError, "injected replace failure"):
-            write_hf([("a", new_a), ("b", new_b)], self.LAYOUT, single_out, np.float32, max_shard_size=40)
+            hf_format.write([("a", new_a), ("b", new_b)], self.LAYOUT, single_out, np.float32, max_shard_size=40)
         assert sorted(p.name for p in single_out.iterdir()) == ["model.safetensors"]
         assert_same_tensors(read_safetensors_dir(single_out), {"a.weight": old_a, "b.weight": old_b})
 
@@ -1402,25 +1399,25 @@ class TestExportHfFromCheckpointValidation:
             {"model/a": self._entry("model/a", (1, 1, 4, 2)), "model/b": self._entry("model/b", (1, 1, 4, 2))},
         )
         with expect_error(NotImplementedError, "b"):
-            export_hf_from_checkpoint(ckpt_unmapped, layout, tmp_path / "o1")
+            hf_format.export_from_checkpoint(ckpt_unmapped, layout, tmp_path / "o1")
         assert not (tmp_path / "o1").exists()
 
         ckpt_missing = tmp_path / "missing"
         self._write_fake_index(ckpt_missing, {})
         with expect_error(RuntimeError, "has no parameters"):
-            export_hf_from_checkpoint(ckpt_missing, layout, tmp_path / "o2")
+            hf_format.export_from_checkpoint(ckpt_missing, layout, tmp_path / "o2")
         assert not (tmp_path / "o2").exists()
 
         ckpt_shape = tmp_path / "shape"
         self._write_fake_index(ckpt_shape, {"model/a": self._entry("model/a", (1, 1, 4, 3))})
         with expect_error(RuntimeError, "canonical shape"):
-            export_hf_from_checkpoint(ckpt_shape, layout, tmp_path / "o3")
+            hf_format.export_from_checkpoint(ckpt_shape, layout, tmp_path / "o3")
         assert not (tmp_path / "o3").exists()
 
         ckpt_dtype = tmp_path / "dtype"
         self._write_fake_index(ckpt_dtype, {"model/a": self._entry("model/a", (1, 1, 4, 2), dtype="I32")})
         with expect_error(ValueError, "saved as I32"):
-            export_hf_from_checkpoint(ckpt_dtype, layout, tmp_path / "o4")
+            hf_format.export_from_checkpoint(ckpt_dtype, layout, tmp_path / "o4")
         assert not (tmp_path / "o4").exists()
 
     def test_callable_layout_receives_only_model_param_names(self, tmp_path, expect_error):
@@ -1440,10 +1437,24 @@ class TestExportHfFromCheckpointValidation:
             return {"a": HfTensors((HfTensor("a.weight", (4, 2)),))}
 
         with expect_error(ValueError, "saved as I32"):
-            export_hf_from_checkpoint(ckpt, build_layout, tmp_path / "out")
+            hf_format.export_from_checkpoint(ckpt, build_layout, tmp_path / "out")
         assert seen == ["a"]
 
-        # A callable object with .hf_layout (e.g. a model) dispatches to .hf_layout, not __call__.
+        # A callable object with .hf_spec (or .hf_layout) dispatches to it, not __call__.
+        seen.clear()
+
+        class CallableModelWithSpec:
+            def __call__(self, *args, **kwargs):
+                raise AssertionError("should dispatch to hf_spec, not __call__")
+
+            def hf_spec(self, names):
+                seen.extend(sorted(names))
+                return HfSpec(layout={"a": HfTensors((HfTensor("a.weight", (4, 2)),))})
+
+        with expect_error(ValueError, "saved as I32"):
+            hf_format.export_from_checkpoint(ckpt, CallableModelWithSpec(), tmp_path / "out")
+        assert seen == ["a"]
+
         seen.clear()
 
         class CallableModelWithLayout:
@@ -1455,13 +1466,13 @@ class TestExportHfFromCheckpointValidation:
                 return {"a": HfTensors((HfTensor("a.weight", (4, 2)),))}
 
         with expect_error(ValueError, "saved as I32"):
-            export_hf_from_checkpoint(ckpt, CallableModelWithLayout(), tmp_path / "out")
+            hf_format.export_from_checkpoint(ckpt, CallableModelWithLayout(), tmp_path / "out")
         assert seen == ["a"]
 
-        with expect_error(TypeError, "layout must be a mapping"):
-            export_hf_from_checkpoint(ckpt, "not-a-layout", tmp_path / "out")
-        with expect_error(TypeError, "layout must resolve to a mapping"):
-            export_hf_from_checkpoint(ckpt, lambda names: ["a"], tmp_path / "out")
+        with expect_error(TypeError, "spec must be an HfSpec"):
+            hf_format.export_from_checkpoint(ckpt, "not-a-layout", tmp_path / "out")
+        with expect_error(TypeError, "spec must resolve to"):
+            hf_format.export_from_checkpoint(ckpt, lambda names: ["a"], tmp_path / "out")
 
 
 def loaded_model(directory, dtype=ml_dtypes.bfloat16, stored=None, **config_overrides):
@@ -1495,7 +1506,7 @@ class TestExportHfModel:
         model = Llama(LlamaConfig.from_hf(source, max_position_embeddings=SEQ_LEN))
         load_from_safetensors(model, source)
 
-        export = export_hf(model, tmp_path / "export", hf_source_dir=source)
+        export = hf_format.export(model, tmp_path / "export", hf_source_dir=source)
 
         exported = read_safetensors_dir(export)
         assert_same_tensors(exported, read_safetensors_dir(source))
@@ -1514,7 +1525,7 @@ class TestExportHfModel:
         model = Llama(LlamaConfig.from_hf(source, max_position_embeddings=SEQ_LEN))
         load_from_safetensors(model, source)
 
-        export = export_hf(model, tmp_path / "export", hf_source_dir=source, max_shard_size=SHARD_BYTES)
+        export = hf_format.export(model, tmp_path / "export", hf_source_dir=source, max_shard_size=SHARD_BYTES)
         assert (export / "model.safetensors.index.json").is_file()
 
         reference = transformers.AutoModelForCausalLM.from_pretrained(source, dtype=torch.float32)
@@ -1529,16 +1540,16 @@ class TestExportHfModel:
     def test_drops_the_vocab_padding(self, tmp_path):
         model, hf = loaded_model(tmp_path / "source", vocab_size=VOCAB - 8)
         assert model.padded_vocab_size > VOCAB - 8, "premise: the model rounds the vocab up"
-        assert_same_tensors(read_safetensors_dir(export_hf(model, tmp_path / "export")), hf)
+        assert_same_tensors(read_safetensors_dir(hf_format.export(model, tmp_path / "export")), hf)
 
     def test_writes_an_fp32_model_as_fp32(self, tmp_path):
         model, hf = loaded_model(tmp_path / "source", dtype=np.float32, stored=ttnn.DataType.FLOAT32)
-        assert_same_tensors(read_safetensors_dir(export_hf(model, tmp_path / "export")), hf)
+        assert_same_tensors(read_safetensors_dir(hf_format.export(model, tmp_path / "export")), hf)
 
     @pytest.mark.parametrize("dtype", [np.float32, np.float16], ids=["f32", "f16"])
     def test_writes_the_dtype_it_is_asked_for(self, tmp_path, dtype):
         model, hf = loaded_model(tmp_path / "source")
-        exported = read_safetensors_dir(export_hf(model, tmp_path / "export", dtype=dtype))
+        exported = read_safetensors_dir(hf_format.export(model, tmp_path / "export", dtype=dtype))
         assert_same_tensors(exported, {name: value.astype(dtype) for name, value in hf.items()})
 
     def test_writes_shards_that_load_back(self, tmp_path):
@@ -1546,10 +1557,10 @@ class TestExportHfModel:
         the loader would read too. Loading them gives back the model's values."""
         model, hf = loaded_model(tmp_path / "source")
         export = tmp_path / "export"
-        export_hf(model, export)
+        hf_format.export(model, export)
         assert (export / "model.safetensors").is_file(), "premise: the first export is one file"
 
-        export_hf(model, export, max_shard_size=SHARD_BYTES)
+        hf_format.export(model, export, max_shard_size=SHARD_BYTES)
 
         shards = sorted(path.name for path in export.glob("*.safetensors"))
         assert len(shards) > 1 and "model.safetensors" not in shards, shards
@@ -1579,7 +1590,7 @@ class TestExportHfModel:
         earlier.write_bytes(b"an earlier export")
 
         with expect_error(NotImplementedError, biases[0]):
-            export_hf(model, export)
+            hf_format.export(model, export)
 
         assert sorted(path.name for path in export.iterdir()) == ["model.safetensors"]
         assert earlier.read_bytes() == b"an earlier export"
@@ -1589,7 +1600,7 @@ class TestExportHfModel:
         model, _ = loaded_model(tmp_path / "source", weight_tying=WeightTyingType.Enabled)
         untied_layout = hf_layout(coverage_config(weight_tying=WeightTyingType.Disabled))
         with expect_error(RuntimeError, "has no parameters"):
-            export_hf(model, tmp_path / "export", dtype=dtype, layout=untied_layout)
+            hf_format.export(model, tmp_path / "export", dtype=dtype, spec=untied_layout)
         assert not (tmp_path / "export").exists()
 
     @pytest.mark.parametrize("tying", TYINGS, ids=lambda v: v.name)
@@ -1598,7 +1609,7 @@ class TestExportHfModel:
         model, hf = loaded_model(tmp_path / "source", weight_tying=tying)
         ckpt = tmp_path / "ckpt"
         dcp.save(str(ckpt), model=model)
-        export = export_hf_from_checkpoint(ckpt, model.config, tmp_path / "export")
+        export = hf_format.export_from_checkpoint(ckpt, model.config, tmp_path / "export")
         assert_same_tensors(read_safetensors_dir(export), hf)
 
 
@@ -1670,7 +1681,7 @@ class TestExportTensorParallelModel:
         hf = write_hf_checkpoint(source, hf_tensors(vocab=vocab, dtype=ml_dtypes.bfloat16, tied=tied))
         model = Llama(e2e_config(TPStrategy.TENSOR, placement, tying, vocab_size=vocab))
         load_from_safetensors(model, source)
-        assert_same_tensors(read_safetensors_dir(export_hf(model, tmp_path / "export")), hf)
+        assert_same_tensors(read_safetensors_dir(hf_format.export(model, tmp_path / "export")), hf)
 
     def test_a_tp_dcp_checkpoint_exports_offline(self, tmp_path):
         source = tmp_path / "source"
@@ -1679,7 +1690,7 @@ class TestExportTensorParallelModel:
         model = Llama(e2e_config(TPStrategy.TENSOR, EmbeddingPlacement.VocabParallel))
         load_from_safetensors(model, source)
         dcp.save(str(tmp_path / "ckpt"), model=model)
-        export = export_hf_from_checkpoint(tmp_path / "ckpt", model.config, tmp_path / "export")
+        export = hf_format.export_from_checkpoint(tmp_path / "ckpt", model.config, tmp_path / "export")
         assert_same_tensors(read_safetensors_dir(export), hf)
 
     def test_segments_the_layer_declares_wrong_are_refused_before_anything_is_written(self, tmp_path, expect_error):
@@ -1693,11 +1704,11 @@ class TestExportTensorParallelModel:
         # and v out of the wrong rows.
         model.blocks[0].attention.qkv_linear.weight.checkpoint_layout = {"fused": (2, (kv_rows, q_rows, kv_rows))}
         with expect_error(ValueError, "disagree"):
-            export_hf(model, tmp_path / "export")
+            hf_format.export(model, tmp_path / "export")
         assert not (tmp_path / "export").exists()
         dcp.save(str(tmp_path / "ckpt"), model=model)  # the checkpoint records the declaration as well
         with expect_error(ValueError, "disagree"):
-            export_hf_from_checkpoint(tmp_path / "ckpt", model.config, tmp_path / "offline")
+            hf_format.export_from_checkpoint(tmp_path / "ckpt", model.config, tmp_path / "offline")
         assert not (tmp_path / "offline").exists()
 
 

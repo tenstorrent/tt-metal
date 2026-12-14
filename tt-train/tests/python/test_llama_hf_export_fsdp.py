@@ -27,7 +27,7 @@ from llama_safetensors_helpers import (
     write_hf_checkpoint,
 )
 from ttml.common.utils import build_causal_mask
-from ttml.export import export_hf, export_hf_from_checkpoint
+from ttml.distributed_checkpointing.formats import hf
 from ttml.fsdp import _ShardedState
 from ttml.models.llama import Llama, load_from_safetensors
 
@@ -40,7 +40,7 @@ def test_fsdp_fp32_gathered_model_refuses_until_resharded_then_exports_fp32(fsdp
     then exports FP32 without downcasting."""
     source = tmp_path / "source"
     source.mkdir()
-    hf = write_hf_checkpoint(source, hf_tensors(dtype=np.float32))
+    hf_expected = write_hf_checkpoint(source, hf_tensors(dtype=np.float32))
     model = Llama(coverage_config())
     store_as(model, ttnn.DataType.FLOAT32)
     load_from_safetensors(model, source)
@@ -56,7 +56,7 @@ def test_fsdp_fp32_gathered_model_refuses_until_resharded_then_exports_fp32(fsdp
     assert model.blocks[0]._fsdp_state.sharded_state == _ShardedState.UNSHARDED, "precondition"
 
     with expect_error(dcp.CheckpointError, "reshard"):
-        export_hf(model, tmp_path / "export")
+        hf.export(model, tmp_path / "export")
     assert model.blocks[0]._fsdp_state.sharded_state == _ShardedState.UNSHARDED
     assert not (tmp_path / "export").exists()
 
@@ -64,24 +64,24 @@ def test_fsdp_fp32_gathered_model_refuses_until_resharded_then_exports_fp32(fsdp
         block.reshard()
     assert model.blocks[0]._fsdp_state.sharded_state == _ShardedState.SHARDED
 
-    export = export_hf(model, tmp_path / "export")
-    assert_same_tensors(read_safetensors_dir(export), hf)
+    export = hf.export(model, tmp_path / "export")
+    assert_same_tensors(read_safetensors_dir(export), hf_expected)
 
     dcp.save(str(tmp_path / "ckpt"), model=model)
-    offline = export_hf_from_checkpoint(tmp_path / "ckpt", model.config, tmp_path / "offline")
-    assert_same_tensors(read_safetensors_dir(offline), hf)
+    offline = hf.export_from_checkpoint(tmp_path / "ckpt", model.config, tmp_path / "offline")
+    assert_same_tensors(read_safetensors_dir(offline), hf_expected)
 
 
 def test_fsdp_bf16_model_and_checkpoint_export_bit_for_bit(fsdp_mesh, tmp_path):
     source = tmp_path / "source"
     source.mkdir()
-    hf = write_hf_checkpoint(source, hf_tensors(dtype=ml_dtypes.bfloat16))
+    hf_expected = write_hf_checkpoint(source, hf_tensors(dtype=ml_dtypes.bfloat16))
     model = Llama(coverage_config())
     load_from_safetensors(model, source)
     ttml.fsdp.fully_shard(model)
 
-    assert_same_tensors(read_safetensors_dir(export_hf(model, tmp_path / "export")), hf)
+    assert_same_tensors(read_safetensors_dir(hf.export(model, tmp_path / "export")), hf_expected)
 
     dcp.save(str(tmp_path / "ckpt"), model=model)
-    offline = export_hf_from_checkpoint(tmp_path / "ckpt", model.config, tmp_path / "offline")
-    assert_same_tensors(read_safetensors_dir(offline), hf)
+    offline = hf.export_from_checkpoint(tmp_path / "ckpt", model.config, tmp_path / "offline")
+    assert_same_tensors(read_safetensors_dir(offline), hf_expected)

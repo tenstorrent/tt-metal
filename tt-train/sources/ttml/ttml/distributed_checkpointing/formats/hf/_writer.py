@@ -2,16 +2,16 @@
 #
 # SPDX-License-Identifier: Apache-2.0
 
-"""Export a TTML model or DCP checkpoint as a HuggingFace model directory.
+"""Write a TTML model or DCP checkpoint as a HuggingFace model directory.
 
-A model supplies a *layout* (``{parameter name: HfTensors}`` from ``ttml.models.hf_layout``), describing which HF
-tensors each parameter holds and how their rows are arranged. This module owns the format-specific writing that is
-identical across models: dtypes, sharding into ``model*.safetensors`` + ``model.safetensors.index.json`` as
-``save_pretrained`` lays them out, atomic replacement, and copying config and tokenizer files alongside.
+A model declares its conversions as an :class:`HfSpec` (or a plain ``{parameter name: HfTensors}`` layout). This module
+owns the format-specific writing that is identical across models: dtypes, sharding into ``model*.safetensors`` +
+``model.safetensors.index.json`` as ``save_pretrained`` lays them out, staged replacement with rollback, and copying
+(and optionally patching) config and tokenizer files alongside.
 
 The parameters come in canonical layout (``ttml.distributed_checkpointing``): what a single-device, TP=1 model holds,
-without vocab padding. So the same writer exports a model trained with DP, FSDP or TP in-process (``export_hf``), and
-a dcp checkpoint on the host with no device (``export_hf_from_checkpoint``).
+without vocab padding. So the same writer exports a model trained with DP, FSDP or TP in-process (:func:`export`), and
+a dcp checkpoint on the host with no device (:func:`export_from_checkpoint`).
 """
 
 from __future__ import annotations
@@ -27,7 +27,11 @@ import ml_dtypes
 import numpy as np
 
 import ttnn
-from ttml.models.hf_layout import HfTensors, check_canonical_shape, check_fused_layout, split_hf_tensors
+
+from ..._canonical import canonical_parameters, iter_canonical
+from ..._index import read_index
+from ..._state_dict import MODEL_PREFIX, check_fsdp_resharded, collect_model
+from ._spec import ConfigPatcher, HfSpec, HfTensors, check_canonical_shape, check_fused_layout, split_hf_tensors
 
 # What a model directory needs besides the weights to load with AutoModelForCausalLM / AutoTokenizer.
 HF_CONFIG_FILES = (
@@ -75,7 +79,7 @@ def _export_dtype(dtype: np.dtype | type | None, stored: set[np.dtype]) -> np.dt
     return next(iter(stored))
 
 
-def _refuse_unmapped(names: Iterable[str], layout: Mapping[str, HfTensors], *, caller: str = "export_hf") -> None:
+def _refuse_unmapped(names: Iterable[str], layout: Mapping[str, HfTensors], *, caller: str = "export") -> None:
     if unmapped := sorted(set(names) - set(layout)):
         detail = "".join(f"\n  {name}" for name in unmapped)
         raise NotImplementedError(
@@ -83,13 +87,32 @@ def _refuse_unmapped(names: Iterable[str], layout: Mapping[str, HfTensors], *, c
         )
 
 
-def write_hf(
+def _resolve_config_patch(obj: Any) -> ConfigPatcher | None:
+    patch = getattr(obj, "patch_hf_config", None)
+    if callable(patch):
+        return patch
+    patch = getattr(getattr(obj, "config", None), "patch_hf_config", None)
+    return patch if callable(patch) else None
+
+
+def _coerce_spec(value: Any, *, source: str = "spec") -> HfSpec:
+    if isinstance(value, HfSpec):
+        return value
+    if isinstance(value, Mapping):
+        return HfSpec(layout=value)
+    raise TypeError(
+        f"{source} must resolve to an HfSpec or a mapping of parameter names to HfTensors, got {type(value).__name__}"
+    )
+
+
+def write(
     parameters: Iterable[tuple[str, np.ndarray]],
     layout: Mapping[str, HfTensors],
     out_dir: str | os.PathLike,
     dtype: np.dtype | type,
     hf_source_dir: str | os.PathLike | None = None,
     max_shard_size: int | str = "5GB",
+    patch_hf_config: ConfigPatcher | None = None,
 ) -> Path:
     """Write the canonical *parameters*, ``(name, array)`` pairs, as a HuggingFace model directory.
 
@@ -100,14 +123,14 @@ def write_hf(
     are in, so the host holds about one shard when the parameters come in *layout*'s order. The config and tokenizer
     files of *hf_source_dir* (the checkpoint the model was loaded from) are copied alongside, so the directory loads
     with ``AutoModelForCausalLM.from_pretrained``. Output files are staged and moved into *out_dir* only after all
-    shards succeed, replacing any earlier export's weights.
+    shards succeed, replacing any earlier export's weights with rollback on error.
     """
     from huggingface_hub import split_state_dict_into_shards_factory
     from safetensors.numpy import save_file
 
     if dtype is None:
         names = ", ".join(sorted(item.name for item in _EXPORT_DTYPES))
-        raise ValueError(f"write_hf requires an explicit dtype ({names})")
+        raise ValueError(f"write requires an explicit dtype ({names})")
     written = _export_dtype(dtype, set())
     if not layout:
         raise ValueError("layout must map at least one parameter")
@@ -189,6 +212,14 @@ def write_hf(
                     source = source_dir / file_name
                     if source.is_file():
                         shutil.copy2(source, staging_path / file_name)
+                config_file = staging_path / "config.json"
+                if patch_hf_config is not None and config_file.is_file():
+                    original = json.loads(config_file.read_text(encoding="utf-8"))
+                    patched = dict(original)
+                    result = patch_hf_config(patched)
+                    updated = patched if result is None else result
+                    if updated != original:
+                        config_file.write_text(json.dumps(updated, indent=2, sort_keys=True) + "\n", encoding="utf-8")
 
             created_out = not resolved_out.exists()
             out_path.mkdir(parents=True, exist_ok=True)
@@ -241,49 +272,65 @@ def write_hf(
     return out_path
 
 
+class _HfSpecProvider(Protocol):
+    def hf_spec(self, parameter_names: Iterable[str] | None = None) -> HfSpec: ...
+
+
 class _HfLayoutProvider(Protocol):
-    def hf_layout(self, parameter_names: Iterable[str] | None = None) -> Mapping[str, HfTensors]:
-        ...
+    def hf_layout(self, parameter_names: Iterable[str] | None = None) -> Mapping[str, HfTensors]: ...
 
 
-def export_hf(
+def _resolve_model_spec(model: Any, spec: HfSpec | Mapping[str, HfTensors] | None) -> HfSpec:
+    if spec is not None:
+        resolved = _coerce_spec(spec, source="spec")
+        if resolved.patch_hf_config is None:
+            patch = _resolve_config_patch(model)
+            if patch is not None:
+                return HfSpec(layout=resolved.layout, patch_hf_config=patch)
+        return resolved
+    spec_fn = getattr(model, "hf_spec", None)
+    if callable(spec_fn):
+        return _coerce_spec(spec_fn(), source=f"{type(model).__name__}.hf_spec()")
+    layout_fn = getattr(model, "hf_layout", None)
+    if callable(layout_fn):
+        resolved = _coerce_spec(layout_fn(), source=f"{type(model).__name__}.hf_layout()")
+        patch = _resolve_config_patch(model)
+        return HfSpec(layout=resolved.layout, patch_hf_config=patch) if patch is not None else resolved
+    raise TypeError(f"{type(model).__name__} does not define hf_spec() or hf_layout(); pass spec explicitly")
+
+
+def export(
     model: Any,
     out_dir: str | os.PathLike,
     hf_source_dir: str | os.PathLike | None = None,
     max_shard_size: int | str = "5GB",
     dtype: np.dtype | type | None = None,
-    layout: Mapping[str, HfTensors] | None = None,
+    spec: HfSpec | Mapping[str, HfTensors] | None = None,
+    patch_hf_config: ConfigPatcher | None = None,
 ) -> Path:
-    """Write the parameters of the live *model* as a HuggingFace model directory (``write_hf``).
+    """Write the parameters of the live *model* as a HuggingFace model directory (:func:`write`).
 
-    By default, the parameter-to-HF mapping comes from ``model.hf_layout()``; pass *layout* to override it. Each
-    parameter is gathered to the host and put in canonical layout first (``canonical_parameters``), so a model sharded
-    over DP, FSDP or TP exports the same files as on one device. Intended for single-process (or rank-0) export; for
-    multi-host or multi-rank jobs, save a dcp checkpoint and use ``export_hf_from_checkpoint``. The weights are written
-    as *dtype* (float32, float16, or bfloat16; by default the dtype the parameters are stored in).
+    By default, the parameter-to-HF conversion comes from ``model.hf_spec()`` (falling back to ``model.hf_layout()``);
+    pass *spec* to override it. Each parameter is gathered to the host and put in canonical layout first
+    (``canonical_parameters``), so a model sharded over DP, FSDP or TP exports the same files as on one device.
+    Intended for single-process (or rank-0) export; for multi-host or multi-rank jobs, save a dcp checkpoint and use
+    :func:`export_from_checkpoint`. The weights are written as *dtype* (float32, float16, or bfloat16; by default the
+    dtype the parameters are stored in).
 
     Raises, before anything is written:
-        TypeError: *layout* was omitted and *model* does not define ``hf_layout()``.
-        NotImplementedError: the model has a parameter *layout* does not map: the export would drop it.
-        RuntimeError: *layout* names a parameter the model lacks, or a parameter's canonical shape disagrees with
-            *layout*.
+        CheckpointError: an FSDP module is still gathered (call ``reshard()`` first).
+        TypeError: *spec* was omitted and *model* defines neither ``hf_spec()`` nor ``hf_layout()``.
+        NotImplementedError: the model has a parameter *spec* does not map: the export would drop it.
+        RuntimeError: *spec* names a parameter the model lacks, or a parameter's canonical shape disagrees with *spec*.
         ValueError: *dtype* is not float32, float16, or bfloat16; or it was left unset and the parameters are
             stored as more than one dtype, or as a dtype this export cannot write; or a fused parameter's declared
-            segments disagree with the HF tensors *layout* cuts it into (``check_fused_layout``).
+            segments disagree with the HF tensors *spec* cuts it into (``check_fused_layout``).
     """
-    from ttml.distributed_checkpointing import canonical_parameters
-    from ttml.distributed_checkpointing._state_dict import MODEL_PREFIX, check_fsdp_resharded, collect_model
-
-    if layout is None:
-        layout_fn = getattr(model, "hf_layout", None)
-        if not callable(layout_fn):
-            raise TypeError(f"{type(model).__name__} does not define hf_layout(); pass layout explicitly")
-        layout = layout_fn()
-    if not isinstance(layout, Mapping):
-        raise TypeError(f"layout must be a mapping of parameter names to HfTensors, got {type(layout).__name__}")
+    resolved = _resolve_model_spec(model, spec)
+    layout = resolved.layout
     check_fsdp_resharded(model)
     parameters = model.parameters()
-    _refuse_unmapped(parameters, layout)
+    _refuse_unmapped(parameters, layout, caller="export")
     if missing := sorted(set(layout) - set(parameters)):
         raise RuntimeError(f"the model has no parameters {missing}")
     infos = {live.key[len(MODEL_PREFIX) :]: live.info for live in collect_model(model) if live.info.role == "param"}
@@ -303,48 +350,59 @@ def export_hf(
     written = _export_dtype(dtype, stored)
     # In the order canonical_parameters gives them, so each shard is written as soon as it is complete.
     ordered = {name: layout[name] for name in parameters}
-    return write_hf(
-        canonical_parameters(model, names=ordered), ordered, out_dir, written, hf_source_dir, max_shard_size
+    resolved_patch = resolved.patch_hf_config if patch_hf_config is None else patch_hf_config
+    return write(
+        canonical_parameters(model, names=ordered),
+        ordered,
+        out_dir,
+        written,
+        hf_source_dir,
+        max_shard_size,
+        patch_hf_config=resolved_patch,
     )
 
 
-def export_hf_from_checkpoint(
+def export_from_checkpoint(
     ckpt_dir: str | os.PathLike,
-    layout: Mapping[str, HfTensors] | Callable[[Iterable[str]], Mapping[str, HfTensors]] | _HfLayoutProvider,
+    spec: (
+        HfSpec
+        | Mapping[str, HfTensors]
+        | Callable[[Iterable[str]], HfSpec | Mapping[str, HfTensors]]
+        | _HfSpecProvider
+        | _HfLayoutProvider
+    ),
     out_dir: str | os.PathLike,
     hf_source_dir: str | os.PathLike | None = None,
     max_shard_size: int | str = "5GB",
     dtype: np.dtype | type | None = None,
+    patch_hf_config: ConfigPatcher | None = None,
 ) -> Path:
     """Write the model parameters of the dcp checkpoint at *ckpt_dir* as a HuggingFace model directory, on the host
-    with no device: the offline counterpart of ``export_hf``, for a run sharded over many devices or hosts. *layout*
-    is the model's layout mapping, a callable ``parameter_names -> layout``, or a model/config providing
-    ``.hf_layout(parameter_names)``. By default the weights keep the dtype they were saved in. A fused parameter's
-    segments, as the checkpoint recorded them, must agree with *layout* (``check_fused_layout``)."""
-    from ttml.distributed_checkpointing import iter_canonical, read_index
-    from ttml.distributed_checkpointing._state_dict import MODEL_PREFIX
-
+    with no device: the offline counterpart of :func:`export`, for a run sharded over many devices or hosts. *spec* is
+    an :class:`HfSpec`, a layout mapping, a callable ``parameter_names -> HfSpec | layout``, or a model/config
+    providing ``.hf_spec(parameter_names)`` or ``.hf_layout(parameter_names)``. By default the weights keep the dtype
+    they were saved in. A fused parameter's segments, as the checkpoint recorded them, must agree with the layout
+    (``check_fused_layout``)."""
     params = {
         key[len(MODEL_PREFIX) :]: entry
         for key, entry in read_index(str(ckpt_dir)).entries.items()
         if key.startswith(MODEL_PREFIX) and entry.role == "param"
     }
-    if isinstance(layout, Mapping):
-        resolved_layout = layout
-    elif callable(getattr(layout, "hf_layout", None)):
-        resolved_layout = layout.hf_layout(tuple(params))
-    elif callable(layout):
-        resolved_layout = layout(tuple(params))
+    if isinstance(spec, (HfSpec, Mapping)):
+        resolved = _coerce_spec(spec, source="spec")
+    elif callable(getattr(spec, "hf_spec", None)):
+        resolved = _coerce_spec(spec.hf_spec(tuple(params)), source="spec")
+    elif callable(getattr(spec, "hf_layout", None)):
+        resolved = _coerce_spec(spec.hf_layout(tuple(params)), source="spec")
+    elif callable(spec):
+        resolved = _coerce_spec(spec(tuple(params)), source="spec")
     else:
         raise TypeError(
-            "layout must be a mapping, a callable, or provide hf_layout(parameter_names); "
-            f"got {type(layout).__name__}"
+            "spec must be an HfSpec, a mapping, a callable, or provide hf_spec(parameter_names) / "
+            f"hf_layout(parameter_names); got {type(spec).__name__}"
         )
-    if not isinstance(resolved_layout, Mapping):
-        raise TypeError(
-            f"layout must resolve to a mapping of parameter names to HfTensors, got {type(resolved_layout).__name__}"
-        )
-    _refuse_unmapped(params, resolved_layout, caller="export_hf_from_checkpoint")
+    resolved_layout = resolved.layout
+    _refuse_unmapped(params, resolved_layout, caller="export_from_checkpoint")
     if missing := sorted(set(resolved_layout) - set(params)):
         raise RuntimeError(f"the checkpoint has no parameters {missing}")
     for name, held in resolved_layout.items():
@@ -358,14 +416,15 @@ def export_hf_from_checkpoint(
             stored.add(numpy_dtype)
     written = _export_dtype(dtype, stored)
     ordered = {name: resolved_layout[name] for name in sorted(resolved_layout)}  # iter_canonical gives the keys sorted
-    return write_hf(iter_canonical(str(ckpt_dir)), ordered, out_dir, written, hf_source_dir, max_shard_size)
-
-
-__all__ = [
-    "HF_CONFIG_FILES",
-    "WEIGHTS_INDEX_NAME",
-    "WEIGHTS_NAME",
-    "export_hf",
-    "export_hf_from_checkpoint",
-    "write_hf",
-]
+    resolved_patch = (
+        (resolved.patch_hf_config or _resolve_config_patch(spec)) if patch_hf_config is None else patch_hf_config
+    )
+    return write(
+        iter_canonical(str(ckpt_dir)),
+        ordered,
+        out_dir,
+        written,
+        hf_source_dir,
+        max_shard_size,
+        patch_hf_config=resolved_patch,
+    )

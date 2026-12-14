@@ -20,8 +20,9 @@ import ttnn
 import ttml
 from ttml.common.utils import permute_proj_rows, resolve_padded_load_shape, unpermute_proj_rows
 
+from ttml.distributed_checkpointing.formats.hf import BlockTransform, HfSpec, HfTensor, HfTensors
+
 from .. import WeightTyingType
-from ..hf_layout import BlockTransform, HfTensor, HfTensors
 from . import Llama, LlamaConfig, compute_swiglu_intermediate_size
 
 # TTML stores a weight as 4-D (1, 1, out_features, in_features).
@@ -461,3 +462,8 @@ def hf_layout(config: LlamaConfig, parameter_names: Iterable[str] | None = None)
         )
         for rule in _rules(config, names)
     }
+
+
+def hf_spec(config: LlamaConfig, parameter_names: Iterable[str] | None = None) -> HfSpec:
+    """The HuggingFace conversion spec for a Llama built from *config*."""
+    return HfSpec(layout=hf_layout(config, parameter_names))
