@@ -11,6 +11,8 @@
 #include "ckernel_ops.h"
 #include "ckernel_trisc_common.h"
 #include "cmath_common.h"
+#include "llk_defs.h"
+#include "llk_math_eltwise_sfpu_common.h"
 #include "sfpi.h"
 #include "ckernel_sfpu_operand.h"
 
@@ -18,7 +20,8 @@ namespace ckernel {
 namespace sfpu {
 
 // 6-instruction recorded body: 3 loads (false, cond, true) + SFPSETCC + SFPENCC + SFPSTORE.
-constexpr std::uint32_t WHERE_REPLAY_LEN = 6;
+constexpr std::uint32_t WHERE_REPLAY_START = 0;
+constexpr std::uint32_t WHERE_REPLAY_LEN   = 6;
 
 /**
  * @brief Per-lane ternary select: @c out = (cond == 0) ? false_val : true_val.
@@ -35,10 +38,10 @@ constexpr std::uint32_t WHERE_REPLAY_LEN = 6;
  *         rejected at compile time.
  * @tparam APPROXIMATION_MODE Unused for @c where; kept for API parity with
  *         other SFPU kernels.
- * @tparam ITERATIONS         Inner SFPU row-pair count per face. Defaults
- *         to 8 for the standard 16-row face. The outer per-face loop and
- *         section base setup are owned by
- *         @c _llk_math_eltwise_ternary_sfpu_params_.
+ * @tparam ITERATIONS         SFPU row-pair count per face; must be 8 (the
+ *         16-row face, static-asserted by the replay helper). Section base
+ *         setup is owned by @c _llk_math_eltwise_ternary_sfpu_params_; the
+ *         faces are walked here, so the body is recorded once per call.
  * @tparam TILE_SHAPE         Destination tile shape used to calculate operand
  *         offsets.
  *
@@ -46,6 +49,7 @@ constexpr std::uint32_t WHERE_REPLAY_LEN = 6;
  * @param dst_index_in1 DEST tile index holding the true-branch operand.
  * @param dst_index_in2 DEST tile index holding the false-branch operand.
  * @param dst_index_out DEST tile index that receives the per-lane result.
+ * @param vector_mode   Faces to process (RC, R, C, or one face).
  */
 template <
     DataFormat FMT,
@@ -56,7 +60,8 @@ inline void calculate_where(
     const std::uint32_t dst_index_in0,
     const std::uint32_t dst_index_in1,
     const std::uint32_t dst_index_in2,
-    const std::uint32_t dst_index_out) {
+    const std::uint32_t dst_index_out,
+    const VectorMode vector_mode) {
     static_assert(
         FMT == DataFormat::Float16 || FMT == DataFormat::Float16_b || FMT == DataFormat::Float32 ||
             FMT == DataFormat::Tf32 || FMT == DataFormat::MxFp8R || FMT == DataFormat::MxFp8P ||
@@ -73,9 +78,9 @@ inline void calculate_where(
     const std::uint32_t off_false = dst_index_in2 * tile_stride;
     const std::uint32_t off_out = dst_index_out * tile_stride;
 
-    // 6-slot body recorded once, replayed ITERATIONS times. SFPLOAD is CC-predicated, so the false
+    // 6-slot body recorded once per call and replayed per row pair. SFPLOAD is CC-predicated, so the false
     // operand is loaded before SFPSETCC (otherwise cond==0 lanes would never receive it).
-    TTI_REPLAY(0, WHERE_REPLAY_LEN, 0, 0, 0, 1);
+    TTI_REPLAY(WHERE_REPLAY_START, WHERE_REPLAY_LEN, 0 /*last*/, 0 /*set_mutex*/, 0 /*execute_while_loading*/, 1 /*load_mode*/);
     TT_SFPLOAD(p_sfpu::LREG1, SFPMEM_MODE, ADDR_MOD_7, 0 /* done */, off_false);
     TT_SFPLOAD(p_sfpu::LREG0, SFPMEM_MODE, ADDR_MOD_7, 0 /* done */, off_cond);
     TTI_SFPSETCC(0 /* imm12 */, p_sfpu::LREG0, sfpi::SFPSETCC_MOD1_LREG_NE0);
@@ -83,10 +88,7 @@ inline void calculate_where(
     TTI_SFPENCC(0 /* imm12 */, 0 /* mod1: clear CC */);
     TT_SFPSTORE(p_sfpu::LREG1, SFPMEM_MODE, ADDR_MOD_6, 0 /* done */, off_out);
 
-#pragma GCC unroll 8
-    for (int d = 0; d < ITERATIONS; d++) {
-        TTI_REPLAY(0, WHERE_REPLAY_LEN, 0, 0, 0, 0);
-    }
+    _llk_math_eltwise_sfpu_replay_faces_<ITERATIONS, WHERE_REPLAY_START, WHERE_REPLAY_LEN>(vector_mode);
 }
 
 }  // namespace sfpu
