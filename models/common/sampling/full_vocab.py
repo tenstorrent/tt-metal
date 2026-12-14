@@ -9,6 +9,43 @@ import secrets
 import ttnn
 
 
+def _current_vllm_config():
+    # Standalone model tests and demos can use the shared sampler without vLLM.
+    try:
+        from vllm.config import get_current_vllm_config_or_none
+    except ImportError:
+        return None
+    return get_current_vllm_config_or_none()
+
+
+def configure_vllm_sampling(adapter, models, max_batch_size: int, *, decode_only: bool = False) -> None:
+    """Install the shared sampler before warmup, keeping the class default for other instances."""
+    config = _current_vllm_config()
+    mode = (config.additional_config or {}).get("tt", {}).get("sample_on_device_mode") if config else None
+    if decode_only and mode == "all":
+        raise ValueError(f"{type(adapter).__name__} returns prefill logits. Use sample_on_device_mode='decode_only'.")
+    if mode is None and (decode_only or config is not None):
+        return
+    if any(not getattr(model, "_supports_on_device_sampling", False) or model.sampling is None for model in models):
+        adapter.model_capabilities = {**adapter.model_capabilities, "supports_sample_on_device": False}
+        adapter.model_capabilities.pop("supports_device_grammar", None)
+        adapter._device_grammar_available = False
+        return
+    if len(models) != 1:
+        return
+    model = models[0]
+    # The output must match the feedback buffer. Qwen3.6 pads logits to 32
+    # and reads back IDs separately, even for a smaller decode bucket.
+    if max_batch_size != 32 and getattr(model, "_tt_supports_decode_token_feedback", True):
+        return
+    if model.sampling.can_sample_full_vocab():
+        model.sampling.enable_full_vocab_sampling()
+        # vLLM already gives children of one request distinct seeds.
+        model.sampling.seed_manager.salt_duplicate_seeds = False
+        adapter.model_capabilities = adapter.model_capabilities.copy()
+        del adapter.model_capabilities["max_device_top_k"]
+
+
 class FullVocabSampler:
     """Stage controls before the caller captures or replays a sampling trace.
 

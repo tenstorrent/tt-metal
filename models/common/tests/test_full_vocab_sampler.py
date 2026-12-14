@@ -137,3 +137,37 @@ def test_full_vocab_requires_compatible_sampler(unsupported):
         log_probs_calculator=SimpleNamespace(_use_topk_logprobs=unsupported == "topk"),
     )
     assert not sg.can_sample_full_vocab()
+
+
+@pytest.mark.parametrize("mode", [None, "all", "decode_only"])
+@pytest.mark.parametrize("feedback,batch", [(True, 32), (True, 8), (False, 8)])
+def test_decode_only_sampling_uses_loaded_mode_and_feedback_width(monkeypatch, mode, feedback, batch, expect_error):
+    from models.common.sampling.generator import SeedManager
+
+    seed_manager = SeedManager(tt_sampling=SimpleNamespace(_sampling_dp=1))
+    seed_manager.write_device_seed_values = Mock()
+    sampler = Mock(seed_manager=seed_manager)
+    sampler.can_sample_full_vocab.return_value = True
+    model = SimpleNamespace(
+        sampling=sampler, _supports_on_device_sampling=True, _tt_supports_decode_token_feedback=feedback
+    )
+    capabilities = {"supports_sample_on_device": True, "max_device_top_k": 32}
+    adapter = SimpleNamespace(model_capabilities=capabilities)
+    config = SimpleNamespace(additional_config={"tt": {"sample_on_device_mode": mode}})
+    monkeypatch.setattr(full_vocab, "_current_vllm_config", lambda: config)
+    if mode == "all":
+        with expect_error(ValueError, "decode_only"):
+            full_vocab.configure_vllm_sampling(adapter, [model], batch, decode_only=True)
+        sampler.enable_full_vocab_sampling.assert_not_called()
+        return
+    full_vocab.configure_vllm_sampling(adapter, [model], batch, decode_only=True)
+    if mode == "decode_only" and (batch == 32 or not feedback):
+        sampler.enable_full_vocab_sampling.assert_called_once_with()
+        assert "max_device_top_k" not in adapter.model_capabilities
+        seed_manager.reset_seed_from_slots([42, 42], [0, 1])
+        values = seed_manager.get_new_values([0, 1])
+        assert values[0] == values[1] and values[0] != 0xFFFFFFFF
+    else:
+        sampler.enable_full_vocab_sampling.assert_not_called()
+        assert adapter.model_capabilities == capabilities
+    assert capabilities["max_device_top_k"] == 32

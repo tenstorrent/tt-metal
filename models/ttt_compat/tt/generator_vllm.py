@@ -32,6 +32,7 @@ except ImportError:
 
 import ttnn
 from models.common.llama_models import create_vision_mask
+from models.common.sampling.full_vocab import configure_vllm_sampling
 from models.common.utility_functions import is_wormhole_b0, nearest_32
 from models.ttt_compat.tt.generator import Generator, create_submeshes
 from models.ttt_compat.tt.model import Transformer
@@ -495,7 +496,9 @@ class Mistral3ForConditionalGeneration(Generator, SupportsMultiModal):
             model_args.append(model_args_i)
             model.append(model_i)
 
-        return cls(model, model_args, mesh_device)
+        generator = cls(model, model_args, mesh_device)
+        configure_vllm_sampling(generator, model, max_batch_size, decode_only=True)
+        return generator
 
     @property
     def cache_path(self):
@@ -678,19 +681,6 @@ class MllamaForConditionalGeneration(Generator, SupportsMultiModal):
         return allocate_vllm_kv_cache(*args, **kwargs, dp_model=self.model, tt_cache_path=self.cache_path)
 
 
-def _configure_sampling(generator: Generator, max_batch_size: int) -> None:
-    """Set the sampling limit on the loaded adapter before any trace capture."""
-    models = generator.model
-    if any(model.sampling is None or not model._supports_on_device_sampling for model in models):
-        generator.model_capabilities = {**generator.model_capabilities, "supports_sample_on_device": False}
-        generator.model_capabilities.pop("supports_device_grammar", None)
-        generator._device_grammar_available = False
-    elif len(models) == 1 and max_batch_size == 32 and models[0].sampling.can_sample_full_vocab():
-        models[0].sampling.enable_full_vocab_sampling()
-        generator.model_capabilities = generator.model_capabilities.copy()
-        del generator.model_capabilities["max_device_top_k"]
-
-
 class _TextGenerator(Generator):
     """Shared initialization and execution for text-only transformer adapters."""
 
@@ -720,7 +710,7 @@ class _TextGenerator(Generator):
             ),
         )
         generator = cls(tt_model, model_args, mesh_device)
-        _configure_sampling(generator, max_batch_size)
+        configure_vllm_sampling(generator, generator.model, max_batch_size)
         return generator
 
     @property
@@ -985,7 +975,7 @@ class Gemma3ForConditionalGeneration(HybridAttentionForCausalLM, SupportsMultiMo
             model.append(model_i)
 
         generator = cls(model, model_args, mesh_device)
-        _configure_sampling(generator, max_batch_size)
+        configure_vllm_sampling(generator, generator.model, max_batch_size)
         return generator
 
     @property
@@ -1107,7 +1097,7 @@ class Exaone4_5_ForConditionalGeneration(HybridAttentionForCausalLM):
             else DecodersPrecision.performance,
         )
         generator = cls(tt_model, model_args, mesh_device)
-        _configure_sampling(generator, max_batch_size)
+        configure_vllm_sampling(generator, generator.model, max_batch_size)
         return generator
 
     @property

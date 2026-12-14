@@ -22,6 +22,7 @@ from vllm.model_executor.models.qwen2_5_vl import (
 from vllm.multimodal import MULTIMODAL_REGISTRY
 
 import ttnn
+from models.common.sampling.full_vocab import configure_vllm_sampling
 from models.common.utility_functions import is_wormhole_b0
 from models.demos.qwen25_vl.tt.common import (
     get_hf_visual,
@@ -280,7 +281,7 @@ class Qwen2_5_VLForConditionalGeneration(QwenVLGenerator, SupportsMultiModal):
             except OSError as e:  # read-only cache mounts: the other ranks fall back to the wait timeout
                 logger.warning(f"Could not write tensor cache marker {cache_marker}: {e}")
 
-        return cls(
+        generator = cls(
             tt_model,
             model_args,
             mesh_device,
@@ -288,6 +289,8 @@ class Qwen2_5_VLForConditionalGeneration(QwenVLGenerator, SupportsMultiModal):
             reference_model=reference_model,
             visual_model=visual_model,
         )
+        configure_vllm_sampling(generator, tt_model, max_batch_size, decode_only=True)
+        return generator
 
     @property
     def cache_path(self):
