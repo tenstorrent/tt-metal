@@ -900,7 +900,7 @@ device timeout): stop, send nothing more, write what the Inspector shows, never 
   13:50 PST if no receipt yet.
 - Order o941 (11:43 PST update): nothing changed for it in this task; I render no ErosMax clip.
 
-## State at 12:35 PST (run 7495)
+## State at 12:30 PST (run 7495)
 
 - f3b (chain t1891-fix5) ran 0 clips and stopped the chain: each arm got half the job (102 s and 171 s left after
   a 163 s set-up), under the driver's start threshold `max(need 160, 75) + 20`. Its on arm still gave 27 split-on
