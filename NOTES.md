@@ -1,5 +1,46 @@
 # Task 1803: land full-sound on the split recipe (continues task 1783)
 
+## State at 17:46 PST 12-13 (run 7114): LANDED on ltx-rt, notes to sulphur next - read this first
+
+- Job lh1 `t1803-lh1-1-010910` (yyz2-d30u08, 400 s, rc 0, on efeadf7e9c7d over 608e213b7de3): card file 2 + 2 with a
+  voice, man scene, seeds 44 / 42 / 43: 9.07 / 9.11 / 8.45 s at host load 118 / 114 / 114 (not a speed read); frames and
+  sound hashes equal job 5's on 3 of 3. Ceiling arm (card file, one pass, 6 forwards, voice B, second scene), seeds
+  42 / 43 / 44: 13.64 / 13.64 / 13.62 s (load 73 / 58 / 86), likeness 0.7135 / 0.7171 / 0.6844 (3 of 3 over 0.68),
+  beside the split's 0.748 / 0.722 / 0.665 at 8.25 s. Plain clip (served file, 4 forwards, no voice,
+  `MINIMAX_H3_LOWRES_STEPS=0`): frames 4d7b8acdfe042035 and sound 4663521591737bdc equal on head and tip.
+- Sound reads of lh1 (`tt-project/t1803/snd1803.sh`, rows `D/snd/t1803-lh1/measures.jsonl`, `D/snd/lufs1803.jsonl`,
+  D = /home/smarton/fasth3/data/split-voice): man split clips 0.7694 / 0.7808 / 0.7841 (as job 5), 31-32 words against
+  the line's 11 (talks on to 9.6-9.8 s), -18.6 / -18.7 / -19.1 LUFS, peak 0.58-0.70; first-pass tracks 0.527 / 0.555 /
+  0.578, the line alone, -14.7 to -14.9 LUFS, peak 1.0. Ceiling clips: the line exactly on seeds 42 and 44, 8 extra
+  words before it on seed 43; -16.4 / -16.2 / -17.3 LUFS, peak 0.73-0.81.
+- ltx-rt moved to 45a6056d414e (only `MelDecoder.release_trace`): land branch rebased to H2 = 03233f69b13d (same
+  patches). `ttp checks --target origin/ltx-rt` passed on H2 (4 checks); ponytail lane on H2: ship, one note (no test
+  checks which sound reaches the audio decode: `test_lowres_steps_minimax_h3.py:755`): a follow-up, not fixed here.
+- Confirm job lh2 `t1803-lh2-1-013140` (307 s, rc 0, on H2 and tip 45a6056d414e; drivers were run from
+  `D/drv1803/`, now copied to `tt-project/t1803/`): card file 2 + 2 with a voice, seeds 42 / 43 / 44: 8.08 / 8.00 /
+  8.12 s at load 13.1 / 12.7 / 11.6 (mean 8.07 s; first clip of the process 32.2 s); hashes equal job 5's on 3 of 3.
+  Plain clip: 9.22 s on H2, 9.24 s on the tip, frames and sound equal.
+- Box ledger on yyz2-d30u08: #10101 and #10107 (trees of both heads and tips, in/t1803, t1803, jobs/t1803-*), 3 days.
+- Push: the first try (17:39 PST) failed its code-only check because I switched the worktree to the task branch while
+  it ran (the check reads the worktree's HEAD). Lesson: stay on the land branch until the push is past
+  `push-branch-code-only`. Second try from H2 at 17:40 PST, marker
+  `tt-project/state/pushes/t1803-20261214-014053-4020338.json`; ltx-rt had moved to f83fffad0587 (LTX file only), the
+  push rebased to 13e7d49f9579.
+- Left after the landing: `ttp note "landed: <sha> split recipe with a voice, per-job path"`, the note to sulphur
+  (draft `state/runs/7114/note-sulphur.tmpl`, reply to 7eef679da47e66ff), `SENT split + voice:` and
+  `ROWS split + voice ceiling:` notes, `ttp obligation receipt o887`, result.json.
+
+- LANDED 17:43 PST: `ttp push` (marker tt-project/state/pushes/t1803-20261214-014053-4020338.json) pushed
+  13e7d49f95798ba1904ed4c88609d26ebca1c6a6 to origin/ltx-rt: the checked head 03233f69b13d rebased over f83fffad0587
+  (an LTX-file-only commit; H3 files byte-identical). No device job ran on the rebased sha itself. `ttp note "landed:
+  ..."` posted at 17:45 PST. The first push try (17:39 PST) failed its code-only check because the worktree was
+  switched to the task branch while it ran: stay on the land branch until a push ends.
+- Exact next steps: (1) note to sulphur from `runs/7114/note-sulphur.tmpl` with @SHA@ filled in (reply to
+  7eef679da47e66ff); (2) `ttp note 'SENT split + voice: <note id>'` and `ttp note 'ROWS split + voice ceiling: ...'`;
+  (3) `ttp obligation receipt o887`; (4) `python3 runs/7114/mkresult.py done <sha> <note id>` writes result.json
+  (a later run writes its own from the same facts, never into runs/7114).
+
+
 ## State at 17:10 PST 12-13 (run 7101, 8 compactions: handed off `waiting` on the device job) - read this first
 
 Update steps 1-3 are done (heads-up note 7d71f3e90bf8e7ca; the fixes and the off key; checks rc 0 and
