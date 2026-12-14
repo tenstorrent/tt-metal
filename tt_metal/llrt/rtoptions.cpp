@@ -960,7 +960,12 @@ void RunTimeOptions::HandleEnvVar(EnvVarID id, const char* value) {
         // Default: false
         // Usage: export TT_METAL_FABRIC_ETH_FEC_DECODER_BYPASS=1
         case EnvVarID::TT_METAL_FABRIC_ETH_FEC_DECODER_BYPASS:
-            this->fabric_eth_fec_decoder_bypass = is_env_enabled(value);
+            // Exactly 0 or 1: a malformed value must not silently turn off link error correction.
+            TT_FATAL(
+                std::string_view(value) == "0" || std::string_view(value) == "1",
+                "TT_METAL_FABRIC_ETH_FEC_DECODER_BYPASS must be 0 or 1, got '{}'",
+                value);
+            this->fabric_eth_fec_decoder_bypass = std::string_view(value) == "1";
             break;
 
         // TT_METAL_ENABLE_FABRIC_HOST_RDMA
