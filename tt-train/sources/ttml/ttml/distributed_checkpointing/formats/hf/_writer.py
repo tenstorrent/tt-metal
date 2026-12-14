@@ -31,7 +31,7 @@ import numpy as np
 
 import ttnn
 
-from ..._canonical import canonical_parameters, iter_canonical
+from ..._canonical import _canonical_parameters_from_live, _iter_canonical_from_index
 from ..._index import alias_map, read_index
 from ..._state_dict import MODEL_PREFIX, check_fsdp_resharded, collect_model
 from ._spec import ConfigPatcher, HfSpec, HfTensors, check_canonical_shape, check_fused_layout, split_hf_tensors
@@ -85,29 +85,30 @@ def _export_dtype(dtype: np.dtype | type | None, stored: set[np.dtype]) -> np.dt
 
 
 def _cast_for_export(name: str, value: np.ndarray, target: np.dtype) -> np.ndarray:
-    """Cast *value* to *target*, refusing narrowing casts that overflow finite values to non-finite."""
+    """Cast *value* to *target*, refusing non-real dtypes and narrowing casts that overflow finite values."""
+    native = value.dtype if value.dtype.byteorder in ("=", "|") else value.dtype.newbyteorder("=")
+    is_float = native in _EXPORT_DTYPES or np.issubdtype(native, np.floating)
+    is_int = native.kind in ("i", "u")
+    if not (is_float or is_int):
+        raise ValueError(f"{name}: cannot export {value.dtype} tensor as {target}")
     if value.dtype == target:
         return value
-    native = value.dtype if value.dtype.byteorder in ("=", "|") else value.dtype.newbyteorder("=")
     if value.size > 0:
-        is_float = native in _EXPORT_DTYPES or np.issubdtype(native, np.floating)
-        is_int = native.kind in ("i", "u")
-        if is_float or is_int:
-            with np.errstate(over="ignore", invalid="ignore"):
-                lo, hi = value.min(), value.max()
-                if is_float and not (np.isfinite(lo) and np.isfinite(hi)):
-                    finite = value[np.isfinite(value)]
-                    if finite.size > 0:
-                        lo, hi = finite.min(), finite.max()
-                    else:
-                        lo = hi = None
-                if lo is not None:
-                    cast_lo = np.asarray(lo).astype(target)
-                    cast_hi = np.asarray(hi).astype(target)
-                    if not (np.isfinite(cast_lo) and np.isfinite(cast_hi)):
-                        raise ValueError(
-                            f"{name}: converting {value.dtype} tensor to {target} overflows to non-finite values"
-                        )
+        with np.errstate(over="ignore", invalid="ignore"):
+            lo, hi = value.min(), value.max()
+            if is_float and not (np.isfinite(lo) and np.isfinite(hi)):
+                finite = value[np.isfinite(value)]
+                if finite.size > 0:
+                    lo, hi = finite.min(), finite.max()
+                else:
+                    lo = hi = None
+            if lo is not None:
+                cast_lo = np.asarray(lo).astype(target)
+                cast_hi = np.asarray(hi).astype(target)
+                if not (np.isfinite(cast_lo) and np.isfinite(cast_hi)):
+                    raise ValueError(
+                        f"{name}: converting {value.dtype} tensor to {target} overflows to non-finite values"
+                    )
     with np.errstate(over="ignore", invalid="ignore"):
         return value.astype(target, copy=False)
 
@@ -226,6 +227,8 @@ def _coerce_spec(value: Any, *, source: str = "spec", fallback_patch_owner: Any 
 def _sync_config_json(config_file: Path, written: np.dtype, patch_hf_config: ConfigPatcher | None) -> None:
     """Keep copied ``config.json`` consistent with the exported weight dtype and model-specific patcher."""
     original = json.loads(config_file.read_text(encoding="utf-8"))
+    if not isinstance(original, dict):
+        raise ValueError(f"config.json must contain a JSON object, got {type(original).__name__}")
     patched = copy.deepcopy(original)
     dtype_name = _HF_DTYPE_NAMES[written]
     if "torch_dtype" in patched or "dtype" not in patched:
@@ -235,7 +238,9 @@ def _sync_config_json(config_file: Path, written: np.dtype, patch_hf_config: Con
     if patch_hf_config is not None:
         result = patch_hf_config(patched)
         if result is not None:
-            patched = result
+            if not isinstance(result, Mapping):
+                raise TypeError(f"patch_hf_config must return a mapping or None, got {type(result).__name__}")
+            patched = dict(result)
     if patched != original:
         config_file.write_text(json.dumps(patched, indent=2, sort_keys=True) + "\n", encoding="utf-8")
 
@@ -304,12 +309,13 @@ def write(
     out_path = Path(out_dir)
     if (out_path.exists() or out_path.is_symlink()) and not out_path.is_dir():
         raise NotADirectoryError(f"out_dir exists and is not a directory: {out_path}")
+    resolved_out = out_path.resolve()
     source_dir: Path | None = None
     if hf_source_dir is not None:
         source_dir = Path(hf_source_dir)
         if not source_dir.is_dir():
             raise FileNotFoundError(f"hf_source_dir does not exist or is not a directory: {source_dir}")
-        if out_path.resolve() == source_dir.resolve():
+        if resolved_out == source_dir.resolve():
             raise ValueError(f"out_dir and hf_source_dir must be different directories: {out_path}")
 
     split = split_state_dict_into_shards_factory(
@@ -328,18 +334,17 @@ def write(
         source_config_files = [file_name for file_name in HF_CONFIG_FILES if (source_dir / file_name).is_file()]
         planned_names.update(source_config_files)
     stale_candidates: list[Path] = [
-        out_path / WEIGHTS_NAME,
-        out_path / WEIGHTS_INDEX_NAME,
-        *out_path.glob("model-*-of-*.safetensors"),
+        resolved_out / WEIGHTS_NAME,
+        resolved_out / WEIGHTS_INDEX_NAME,
+        *resolved_out.glob("model-*-of-*.safetensors"),
     ]
     if source_dir is not None:
-        stale_candidates.extend(out_path / file_name for file_name in HF_CONFIG_FILES)
+        stale_candidates.extend(resolved_out / file_name for file_name in HF_CONFIG_FILES)
     stale = list(dict.fromkeys(stale_candidates))
-    for candidate in [*(out_path / name for name in sorted(planned_names)), *stale]:
+    for candidate in [*(resolved_out / name for name in sorted(planned_names)), *stale]:
         if candidate.is_dir() and not candidate.is_symlink():
             raise IsADirectoryError(f"cannot replace directory in out_dir with exported file: {candidate}")
 
-    resolved_out = out_path.resolve()
     staging_parent = _choose_staging_parent(resolved_out)
     created_parents: list[Path] = []
     probe = staging_parent
@@ -401,7 +406,7 @@ def write(
                 _sync_config_json(config_file, written, patch_hf_config)
 
         created_out = not resolved_out.exists()
-        out_path.mkdir(parents=True, exist_ok=True)
+        resolved_out.mkdir(parents=True, exist_ok=True)
         if created_out:
             created_parents.insert(0, resolved_out)
         staged_files = list(staging_path.iterdir())
@@ -412,7 +417,7 @@ def write(
         installed: list[Path] = []
         try:
             for staged_file in staged_files:
-                target = out_path / staged_file.name
+                target = resolved_out / staged_file.name
                 existed = target.exists() or target.is_symlink()
                 if existed:
                     backup = backup_path / staged_file.name
@@ -478,30 +483,48 @@ class HfLayoutProvider(Protocol):
         ...
 
 
-def _resolve_provider_spec(
-    provider: Any,
+def _resolve_spec_input(
+    spec: Any,
     parameter_names: tuple[str, ...],
     *,
-    allow_callable: bool,
+    fallback_patch_owner: Any = None,
 ) -> HfSpec:
-    if isinstance(provider, (HfSpec, Mapping)):
-        return _coerce_spec(provider, source="spec")
-    if callable(spec_fn := getattr(provider, "hf_spec", None)):
-        return _coerce_spec(spec_fn(parameter_names), source=f"{type(provider).__name__}.hf_spec()")
-    if callable(layout_fn := getattr(provider, "hf_layout", None)):
+    if isinstance(spec, HfSpec):
+        return spec
+    if callable(spec_fn := getattr(spec, "hf_spec", None)):
+        return _coerce_spec(spec_fn(parameter_names), source=f"{type(spec).__name__}.hf_spec()")
+    if callable(layout_fn := getattr(spec, "hf_layout", None)):
         return _coerce_spec(
             layout_fn(parameter_names),
-            source=f"{type(provider).__name__}.hf_layout()",
-            fallback_patch_owner=provider,
+            source=f"{type(spec).__name__}.hf_layout()",
+            fallback_patch_owner=spec,
         )
-    if allow_callable and callable(provider):
-        return _coerce_spec(provider(parameter_names), source="spec")
-    if allow_callable:
+    if isinstance(spec, Mapping):
+        return _coerce_spec(spec, source="spec", fallback_patch_owner=fallback_patch_owner)
+    if callable(spec):
+        return _coerce_spec(spec(parameter_names), source="spec", fallback_patch_owner=fallback_patch_owner)
+    raise TypeError(
+        "spec must be an HfSpec, a mapping, a callable, or provide hf_spec(parameter_names) / "
+        f"hf_layout(parameter_names); got {type(spec).__name__}"
+    )
+
+
+def _check_spec_kind(model: Any, spec: Any) -> None:
+    """Fail fast on invalid *spec* / missing model protocol before touching device state."""
+    if spec is None:
+        if not (callable(getattr(model, "hf_spec", None)) or callable(getattr(model, "hf_layout", None))):
+            raise TypeError(f"{type(model).__name__} does not define hf_spec() or hf_layout(); pass spec explicitly")
+        return
+    if not (
+        isinstance(spec, (HfSpec, Mapping))
+        or callable(getattr(spec, "hf_spec", None))
+        or callable(getattr(spec, "hf_layout", None))
+        or callable(spec)
+    ):
         raise TypeError(
             "spec must be an HfSpec, a mapping, a callable, or provide hf_spec(parameter_names) / "
-            f"hf_layout(parameter_names); got {type(provider).__name__}"
+            f"hf_layout(parameter_names); got {type(spec).__name__}"
         )
-    raise TypeError(f"{type(provider).__name__} does not define hf_spec() or hf_layout(); pass spec explicitly")
 
 
 def export(
@@ -511,14 +534,22 @@ def export(
     hf_source_dir: str | os.PathLike | None = None,
     max_shard_size: int | str = "5GB",
     dtype: np.dtype | type | None = None,
-    spec: HfSpec | Mapping[str, HfTensors] | None = None,
+    spec: (
+        HfSpec
+        | Mapping[str, HfTensors]
+        | Callable[[Iterable[str]], HfSpec | Mapping[str, HfTensors]]
+        | HfSpecProvider
+        | HfLayoutProvider
+        | None
+    ) = None,
     patch_hf_config: ConfigPatcher | None = None,
 ) -> Path:
     """Write the parameters of the live *model* as a HuggingFace model directory (:func:`write`).
 
     By default, the parameter-to-HF conversion comes from ``model.hf_spec(parameter_names)`` (falling back to
-    ``model.hf_layout(parameter_names)``); pass *spec* to override it. Each parameter is gathered to the host and put
-    in canonical layout first (``canonical_parameters``), so a model sharded over DP, FSDP or TP exports the same files
+    ``model.hf_layout(parameter_names)``); pass *spec* to override it (an :class:`HfSpec`, layout mapping, callable,
+    or config/provider defining ``hf_spec`` / ``hf_layout``). Each parameter is gathered to the host and put in
+    canonical layout first (``canonical_parameters``), so a model sharded over DP, FSDP or TP exports the same files
     as on one device. Rank-0 / single-process only (raises ``RuntimeError`` on non-zero ranks in a multi-rank
     distributed context); for multi-host or multi-rank jobs, save a dcp checkpoint and run
     :func:`export_from_checkpoint` on rank 0 or offline. The weights are written as *dtype* (float32, float16, or
@@ -526,32 +557,31 @@ def export(
 
     Raises, before anything is written:
         CheckpointError: an FSDP module is still gathered (call ``reshard()`` first).
-        TypeError: *spec* was omitted and *model* defines neither ``hf_spec()`` nor ``hf_layout()``.
+        TypeError: *spec* was omitted and *model* defines neither ``hf_spec()`` nor ``hf_layout()``, or *spec* has an
+            unsupported type.
         NotImplementedError: the model has a parameter *spec* does not map: the export would drop it.
         RuntimeError: called on a non-zero rank in a multi-rank distributed context; *spec* names a parameter the model
             lacks; or a parameter's canonical shape disagrees with *spec*.
         ValueError: *dtype* is not float32, float16, or bfloat16; or it was left unset and the parameters are
-            stored as more than one dtype, or as a dtype this export cannot write; or a fused parameter's declared
-            segments disagree with the HF tensors *spec* cuts it into (``check_fused_layout``); or a narrowing cast
-            overflows to non-finite values.
+            stored as more than one dtype, or as a dtype this export cannot write; or *spec* maps two keys to the same
+            tied parameter; or a fused parameter's declared segments disagree with the HF tensors *spec* cuts it into
+            (``check_fused_layout``); or a narrowing cast overflows to non-finite values.
     """
     _check_rank_zero("export")
-    if spec is not None:
-        resolved = _coerce_spec(spec, source="spec", fallback_patch_owner=model)
-    elif not (callable(getattr(model, "hf_spec", None)) or callable(getattr(model, "hf_layout", None))):
-        raise TypeError(f"{type(model).__name__} does not define hf_spec() or hf_layout(); pass spec explicitly")
-    else:
-        resolved = None
-
+    _check_spec_kind(model, spec)
     check_fsdp_resharded(model)
-    infos = {live.key[len(MODEL_PREFIX) :]: live.info for live in collect_model(model) if live.info.role == "param"}
-    if resolved is None:
-        resolved = _resolve_provider_spec(model, tuple(infos), allow_callable=False)
+    live_params = [live for live in collect_model(model) if live.info.role == "param"]
+    infos = {live.key[len(MODEL_PREFIX) :]: live.info for live in live_params}
+    resolved = (
+        _resolve_spec_input(model, tuple(infos))
+        if spec is None
+        else _resolve_spec_input(spec, tuple(infos), fallback_patch_owner=model)
+    )
     written = _validate_export(resolved.layout, infos, dtype, source="model", caller="export")
     ordered = _order_layout(resolved.layout)
     resolved_patch = resolved.patch_hf_config if patch_hf_config is None else patch_hf_config
     return write(
-        canonical_parameters(model, names=ordered),
+        _canonical_parameters_from_live(live_params, names=ordered),
         ordered,
         out_dir,
         dtype=written,
@@ -588,17 +618,18 @@ def export_from_checkpoint(
     (``check_fused_layout``).
     """
     _check_rank_zero("export_from_checkpoint")
+    index = read_index(str(ckpt_dir))
     params = {
         key[len(MODEL_PREFIX) :]: entry
-        for key, entry in read_index(str(ckpt_dir)).entries.items()
+        for key, entry in index.entries.items()
         if key.startswith(MODEL_PREFIX) and entry.role == "param"
     }
-    resolved = _resolve_provider_spec(spec, tuple(params), allow_callable=True)
+    resolved = _resolve_spec_input(spec, tuple(params))
     written = _validate_export(resolved.layout, params, dtype, source="checkpoint", caller="export_from_checkpoint")
     ordered = _order_layout(resolved.layout)
     resolved_patch = resolved.patch_hf_config if patch_hf_config is None else patch_hf_config
     return write(
-        iter_canonical(str(ckpt_dir), role="param", names=ordered),
+        _iter_canonical_from_index(str(ckpt_dir), index, role="param", names=ordered),
         ordered,
         out_dir,
         dtype=written,
