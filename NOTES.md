@@ -675,3 +675,18 @@ Exact next step: write the split and its CPU test (tests under models/tt_dit/tes
   `keep = kept_vae and not (self.trace_denoise and self.audio_t_shard and ttnn.using_distributed_env())`.
 - Hand-off still needs: `cells` (7), the chat `message`, the 09:25/09:19 receipt slip in context_gaps, follow-ups
   (s3 for the set-up dependence cause + CPU reference).
+
+## State at 10:12 PST 12-14 (run 7437, hand-off `waiting`)
+
+- f1 = yyz2-d30u08 broker job 274 (sent 10:05 PST, detached `t1891-f1`, log and rc in state/runs/7437/).
+- `tt-project/t1891/chainfix.sh` runs detached as `t1891-fix` (log state/runs/7437/t1891-fix.log, lines `CHAINFIX <tag> rc:`,
+  `CHAINFIX stop:` or `CHAINFIX done`): after f1 with rc 0 it sends f3 (off,on1, line, 5 clips, quiet), f2 (on1, line, 18 clips),
+  f4 (on1, line8k), f5 (f2 again), and stops at the first job whose rc is not 0.
+- Notes sent: `FIX hang:`, `TIME hang fix:` (jobs read by about 11:10 PST, fix on ltx-rt by about 11:50 PST, preset commit by
+  about 12:40 PST), tell-first reply to ltx-rt-mac cfcd14ef165ccde4, ack of order o938 (line mesh options in the driver).
+- Next step: read out/{f1,f3,f2,f4,f5}/rows.jsonl on the box (18 of 18 clips; sha and sound_sha against g7's; f3 off against
+  on1 byte-equal; encode seconds with load1). Clean and equal: note `ROWS hang fix:`, land branch from origin/ltx-rt with a
+  cherry-pick of 07f7fdc43340 alone, `ttp checks --target origin/ltx-rt`, `ttp push`, note `landed:`, reply to the serving
+  project (`ttp note --reply 7879e336769ab439`), one 18-clip job on the landed head, then the preset commit (line 631).
+  A hang (the fifth): send nothing, copy cwd/generated/inspector, never reset the box.
+- result.json of run 7437: `waiting`, retry_when greps t1891-fix.log for `CHAINFIX (f4 rc|stop|done)`.
