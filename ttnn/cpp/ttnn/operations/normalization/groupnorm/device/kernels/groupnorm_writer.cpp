@@ -33,6 +33,7 @@
 #include "api/dataflow/dataflow_api.h"
 #include "api/dataflow/noc.h"
 #include "api/dataflow/dataflow_buffer.h"
+#include "ckernel.h"
 #include "api/semaphore.h"
 #include "experimental/kernel_args.h"
 #include "ttnn/cpp/ttnn/kernel_lib/mcast/kernel/mcast_args_metal2.hpp"
@@ -144,6 +145,8 @@ void kernel_main() {
         for (uint32_t i = 0; i < F32_TILE_BYTES / 4; ++i) {
             e[i] = 0x3F800000u;
         }
+        // compute unpacks the page once the root's stats multicast lands, which does not wait for these stores.
+        (void)ckernel::load_blocking(e + F32_TILE_BYTES / 4 - 1);
     }
     if constexpr (IS_ROOT) {
         const uint32_t first_unused = (GATHER_ROWS_PER_CORE * cpi) % 32;
