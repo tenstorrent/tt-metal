@@ -135,7 +135,7 @@ INVERSE_TRIG_OPS = (MathOperation.Atan, MathOperation.Asin, MathOperation.Acos)
 
 # The bound atan, asin and acos hold against the golden on top of the suite tolerance, relative,
 # by output format: two fp32 steps, and one Float16_b step (the result is rounded to Float16_b once,
-# from the fp32 body or by the packer).
+# by the kernel or by the packer).
 INVERSE_TRIG_RTOL = {
     DataFormat.Float32: 2 * 2.0**-23,
     DataFormat.Float16_b: 2.0**-7,
@@ -3081,8 +3081,8 @@ def test_eltwise_unary_sfpu_inverse_trig_edges_quasar(
     and out-of-domain inputs, with an even grid over the domain around them.
 
     See prepare_inverse_trig_edge_inputs for the stimulus and assert_inverse_trig_result for the
-    bound. The 16-bit Dest route rounds the fp32 body's result once; the 32-bit Dest routes are
-    its controls.
+    bound. The 16-bit Dest route rounds its body's result to Float16_b once (atan has its own 16-bit
+    body); the 32-bit Dest routes are its controls.
     """
     run_eltwise_unary_sfpu_quasar(
         format_variant.formats,

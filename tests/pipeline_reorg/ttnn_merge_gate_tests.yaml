@@ -221,7 +221,8 @@
 - name: "ttnn quasar yolo ops smoke"
   cmd: >-
     TT_METAL_CORE_GRID_OVERRIDE_TODEPRECATE="3,2" pytest --timeout 240 -v
-    tests/ttnn/nightly/unit_tests/operations/eltwise/test_unary_interleaved_threads.py &&
+    tests/ttnn/nightly/unit_tests/operations/eltwise/test_unary_interleaved_threads.py
+    tests/ttnn/unit_tests/operations/eltwise/test_unary_category1_bfloat16.py::test_atan_all_bitpatterns &&
     TT_METAL_CORE_GRID_OVERRIDE_TODEPRECATE="3,2" pytest --timeout 600 -v -n 0 -m emulator models/experimental/ops/quasar/tests/yolo_ops/ --ignore=models/experimental/ops/quasar/tests/yolo_ops/test_conv2d.py --ignore=models/experimental/ops/quasar/tests/yolo_ops/test_concat.py
   skus:
     sim_quasar:

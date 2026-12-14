@@ -426,22 +426,61 @@ sfpi_inline sfpi::vFloat sfpu_atan_fp32(sfpi::vFloat x) {
     return r;
 }
 
+// 16-bit Dest body: rounds to the same bf16 as sfpu_atan_fp32 on every finite input (emulated), with one Newton
+// step on the reciprocal and a degree-11 polynomial instead of two steps and degree 17. It works on
+// a = -|x| or -1/|x| (the sign is restored by the final copysgn), so pi/2 folds into the |x| >= 1 branch as
+// b = pi/2 + a and the second branch goes: atan(|x|) = b + a^3 * P(a^2).
+sfpi_inline sfpi::vFloat sfpu_atan_bf16(sfpi::vFloat x, sfpi::vInt big, sfpi::vFloat c3) {
+    sfpi::vFloat a = sfpi::setsgn(x, 1);
+    sfpi::vFloat b = a;
+    sfpi::vInt e = sfpi::exexp(a);
+
+    v_if(e >= 0) {
+        sfpi::vFloat na = a;
+        // Use a = 0 for the pi/2 asymptote (|x| >= 2^26, where approx_recip(inf) = 0 would give inf * 0);
+        // NaNs remain NaN.
+        a = sfpi::as<sfpi::vFloat>(sfpi::as<sfpi::vInt>(a) - 1) * 0.0f;
+        v_if(e < big) {
+            sfpi::vFloat y = sfpi::approx_recip(na);
+            sfpi::vFloat t = -na * y + 1.0f;
+            a = y * t + y;
+        }
+        v_endif;
+        b = a + sfpi::vConstFloatPrgm0;
+    }
+    v_endif;
+
+    // atan(a) = a + a^3 * P(a^2) on [0, 1], relative error 5.2e-6; the two high coefficients are fp16a-exact
+    // (one SFPLOADI each), c3 stays in an LReg and the two lowest are in vConstFloatPrgm1..2 (atan_init).
+    sfpi::vFloat s = a * a;
+    sfpi::vFloat p = -0x1.c98p-7f * s + 0x1.e18p-5f;
+    sfpi::vFloat a3 = s * a;
+    p = p * s + c3;
+    p = p * s + sfpi::vConstFloatPrgm1;
+    p = p * s + sfpi::vConstFloatPrgm2;
+    sfpi::vFloat r = p * a3 + b;
+
+    return sfpi::copysgn(r, x);
+}
+
 template <bool APPROXIMATION_MODE, bool is_fp32_dest_acc_en, int ITERATIONS>
 inline void calculate_atan() {
+    const sfpi::vInt big = 26;
+    const sfpi::vFloat c3 = -0x1.f5ce16p-4f;
     for (int d = 0; d < ITERATIONS; d++) {
         sfpi::vFloat in = sfpi::dst_reg[0];
         sfpi::vFloat result;
 
-        // The fp32 body is both faster and more accurate than the former bf16-only path
-        // (_sfpu_reciprocal_<2>, fp32 coefficient pairs, NaN guard): run it for every dest mode
-        // and round once for a 16-bit Dest.
-        result = sfpu_atan_fp32(in);
-        if constexpr (!is_fp32_dest_acc_en) {
-            // The fp32 body's copysgn hands a NaN the input's sign; the former 16-bit path returned
-            // +qNaN. Keep that: |atan| is at most pi/2, so the only non-finite result is a NaN.
+        if constexpr (is_fp32_dest_acc_en) {
+            result = sfpu_atan_fp32(in);
+        } else {
+            result = sfpu_atan_bf16(in, big, c3);
+            // copysgn gives a NaN the input's sign; force +NaN. |atan| <= pi/2, so the only non-finite result is a NaN.
             // Quasar: sfpi::is_finite spelled out (its nearby() compare leaves the lane mask
             // unchanged on Quasar, as in ckernel_sfpu_isinf_isnan.h).
-            v_if(sfpi::exexp(result, sfpi::ExponentMode::Biased) >= 255) { result = sfpi::setsgn(result, 0 /* sgn */); }
+            v_if(sfpi::exexp(result, sfpi::ExponentMode::Biased) >= 255) {
+                result = sfpi::setsgn(result, 0 /* sgn */);
+            }
             v_endif;
             result = sfpi::convert<sfpi::vFloat16b>(result, sfpi::RoundMode::Nearest);
         }
@@ -821,13 +860,20 @@ void sinh_init() {
     }
 }
 
-// Both dest modes run sfpu_atan_fp32, which reads its two lowest polynomial coefficients
-// from vConstFloatPrgm1/2. The dest-acc template parameter is unused, kept for the signature.
+// 32-bit Dest runs sfpu_atan_fp32, which reads its two lowest polynomial coefficients from vConstFloatPrgm1/2;
+// 16-bit Dest runs sfpu_atan_bf16, which reads pi/2 from vConstFloatPrgm0 and its two lowest coefficients
+// from vConstFloatPrgm1/2.
 template <bool APPROXIMATION_MODE, bool is_fp32_dest_acc_en>
 void atan_init() {
     math::_reset_counters_<p_setrwc::SET_ABD_F>();
-    sfpi::vConstFloatPrgm1 = 0x1.999384p-3f;
-    sfpi::vConstFloatPrgm2 = -0x1.555552p-2f;
+    if constexpr (is_fp32_dest_acc_en) {
+        sfpi::vConstFloatPrgm1 = 0x1.999384p-3f;
+        sfpi::vConstFloatPrgm2 = -0x1.555552p-2f;
+    } else {
+        sfpi::vConstFloatPrgm0 = PI_2;
+        sfpi::vConstFloatPrgm1 = 0x1.91c5cap-3f;
+        sfpi::vConstFloatPrgm2 = -0x1.551508p-2f;
+    }
 }
 
 template <bool APPROXIMATION_MODE>

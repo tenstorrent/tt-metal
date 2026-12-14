@@ -21,6 +21,8 @@ from tests.ttnn.unit_tests.operations.eltwise.eltwise_test_utils import (
     SMALLEST_NORMAL_BF16,
 )
 
+from tt_py_test_utils_common.utility_functions import is_quasar
+
 pytestmark = pytest.mark.use_module_device
 
 """
@@ -278,6 +280,28 @@ def test_trig_ops_out_ftz(device, ttnn_op, low, high):
     golden = flush_to_zero(golden)
 
     assert_with_ulp(expected_result=golden, actual_result=result, ulp_threshold=1)
+
+
+@pytest.mark.skipif(not is_quasar(), reason="Bounds of the Quasar atan kernel")
+def test_atan_all_bitpatterns(device):
+    """atan on every bf16 value: correctly rounded, +-inf -> +-pi/2, NaN -> +NaN, +-0 kept."""
+    input_tensor = generate_bfloat16_bits(include_spl_values=True)
+
+    result = ttnn.to_torch(ttnn.atan(to_tt_tensor(input_tensor, device)))
+    golden = torch.atan(input_tensor.double()).to(torch.bfloat16)
+
+    assert_with_ulp(
+        expected_result=flush_to_zero(golden.clone()),
+        actual_result=flush_to_zero(result.clone()),
+        ulp_threshold=0,
+        allow_nonfinite=True,
+    )
+    nan = torch.isnan(input_tensor)
+    assert not torch.signbit(result[nan]).any(), "atan(NaN) must be +NaN"
+    zero = input_tensor == 0
+    assert torch.equal(
+        torch.signbit(result[zero]), torch.signbit(input_tensor[zero])
+    ), "atan(+-0) must keep the input's sign"
 
 
 # ─────────────────────────────────────────────────────────────────────────────
