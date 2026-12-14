@@ -89,3 +89,23 @@ job1812.sh from the 1801 recipe; box folder /mnt/raid/smarton/fasth3-c21u08/t181
   one detached job `ttp detach dec1812 --lock yyz2-c21u08 -- ssh ... job1812.sh`, budget <= 570 s.
   Then slop, ponytail (opus), `ttp checks --target origin/ltx-rt`, -land branch, `ttp push --detach`, notes
   (landed, SENT, ROWS), sulphur note, result.json.
+
+## State 19:06 PST (after compaction 7)
+- Box change: yyz2-c21u08 route down since about 19:00 PST (`ssh: connect to host 127.0.0.1 port 2244: Connection refused`,
+  task 1811's ssh got rc 255 too). yyz2-d30u08 held by task 1809. The device check goes to READY lane **yyz2-d35u02**
+  (host bh-glx-803-d35u02, folder /mnt/raid/smarton/fasth3-d35u02, lock `yyz2-d35u02`, free, load 3): it has
+  build-7521c0d87053 (no build-input diff to my head), venv, cache/, models/flash, models/minimax-h3,
+  models/lightx2v-h3-turbo, in/frames/ex4-first.png + ex4-last.png, tree-b81e9c0ca24f to link against.
+  The spec's box rules are kept there too. My files only under /mnt/raid/smarton/fasth3-d35u02/t1812/.
+- Device check design (driver only): one pytest process per model. Capture the latents of a clip by wrapping
+  `pipeline._vae._decode` on the instance; then decode the same latents with (A) base class (file of e0173af8d3b3
+  loaded beside), (B) fold only (driver subclass: kept_frames=None, host keeps the frames), (C) head. First decode of
+  each arm dropped, 3 timed; sha256 of frames, `vae.last_decode_profile`, wall, load1. Keyframe keep: first+last clip
+  with MINIMAX_H3_KEYFRAME_REUSE=0 (fresh) against the same clip with the key unset (hit): `vae_encode` section seconds,
+  frames sha equal. Prompt: `encoder` section on a new prompt against a cached one (row 10: reported, not built).
+  Export: mp4 from base frames and head frames, sha256 of files.
+- Next step: land branch (cherry-picks of 6730cea887d1 + 32cb25fc76a2 on origin/ltx-rt), tt-project/t1812/drive1812.py
+  + job1812.sh (env line of tt-project/t1735/job1735d.sh), stage tree on the box (rsync -c --link-dest), then
+  `ttp detach dec1812 --lock yyz2-d35u02 -- ssh ... /mnt/raid/smarton/fasth3-d35u02/t1812/job1812.sh flash <tag> 570`,
+  then the lightx2v job. Results to /home/smarton/fasth3/data/decode-bundle/. Then slop, ponytail (opus),
+  `ttp checks --target origin/ltx-rt`, `ttp push --detach` from the land branch, notes (landed, SENT, ROWS), sulphur note.
