@@ -41,6 +41,13 @@ encoder repair.
 
 ## 2. The dump job (for the coordinator to queue; I send none)
 
+Update 15:30 PST 12-14: built as ltx-rt-mac's contract (note 9309bb51d2fda920) says, the coordinator's word "build
+exactly this": `tt-project/t1870/drive1870p.py` with `arm1870p.sh <tag> D,R`, a ledger of its own
+(`t1870/p/forwards-p.log`, cap 2; the old six-forward ledger is kept as it is), the prompt read back from all 32
+devices and bound before forward 0, the inputs sealed before each ledger line, no placeholder for a failed read.
+Where the points below differ from the contract, the contract and the driver hold. The job is sent by
+`tt-project/t1870/send-p1.sh`.
+
 One job through the broker on yyz2-d30u08, preemptable, at most 600 s (job 265 took 60 s; 180 s covers the added
 reads). Task 1903's rig unchanged except for the points below: `tt-project/t1896/drive1896.py` with
 `arm1896.sh <tag> D,R`, the same tree 0ef5cfaa8ead, build a29b7b89691c, weights, inputs, seed 42, switches and rows
@@ -66,8 +73,9 @@ before the scheduler write, no trace.
    rows aab2366d4cab59ad; endpoint rows as consumed 50c3ddae28dad3c4; refined text first device 538eea2a1440273c,
    last 72dd57f2dcf19691; picture projection first c14de0c723850bd6, last 1c01b52b770e69fe; D velocity video
    99456fda28a4bca3 and audio 5fc4d189024899b2; R velocity video 504238eaea8e069f and audio 98b4e9b942c7c07a.
-   All equal: the saved prompt embeddings are the ones job 259 consumed. Any unequal: the dump is not bound, and its
-   own D and R velocities are the ones to score instead (then say so in the rows).
+   Correction (ltx-rt-mac's contract, note 9309bb51d2fda920): equal hashes are a regression cross-check only, never
+   proof that the saved prompt embeddings are the bytes job 259 consumed (job 259 did not save them). Only the new,
+   fully bound pair is scored, whatever the cross-check says; every mismatch with job 259 is listed as it is.
 4. Copy to blx04 after the job (`ttp copy -- rsync`, about 200 MB with the four velocity files):
    `/home/smarton/fasth3/data/flash-fl-voice-cpu-ref/job-dump/`.
 
