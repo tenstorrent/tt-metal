@@ -188,6 +188,7 @@ from .policy import (
     prompt_keyframes,
     refine_color,
     refine_denoise,
+    refine_sound,
     refine_steps,
     sampler,
     served_canvases,
@@ -2842,6 +2843,7 @@ class MiniMaxH3Pipeline(PipelineAPIMixin):
             num_frames=num_frames if self._force_bucket is None and self._force_pad_to is None else None,
         )
         self._refine_schedulers()  # a refine pass this pipeline has no form for is refused before any device work
+        refine_sound(os.environ)  # and so is a bad `MINIMAX_H3_REFINE_SOUND`
         sol_sparse_steps(os.environ)  # and so is a bad `H3_SOL_SPARSE_STEPS` or `H3_SOL_SPARSE_STEPS_JOB`
         kinds = ("bicubic", "trilinear", "learned")[: 3 if self._latent_upscaler else 2]
         if os.environ.get(LOWRES_UPSCALE_ENV, "bicubic") not in kinds:
@@ -2988,18 +2990,9 @@ class MiniMaxH3Pipeline(PipelineAPIMixin):
                 condition_rows = hold_first_keyframe(rows[:canvas], keyframe_anchors)
                 condition_rows = scheduler.scale_noise(condition_rows, MINIMAX_H3_KEYFRAME_NOISE_AUG, condition_noise)
                 if small:
-                    lowres_condition_rows = scheduler.scale_noise(
-                        hold_first_keyframe(rows[canvas:], keyframe_anchors),
-                        MINIMAX_H3_KEYFRAME_NOISE_AUG,
-                        lowres_noise_rows(
-                            condition_noise,
-                            len(keyframe_anchors),
-                            latent_height,
-                            latent_width,
-                            self.vae_config.latent_channels,
-                            self.patch_size,
-                            *size,
-                        ),
+                    low_rows = hold_first_keyframe(rows[canvas:], keyframe_anchors)
+                    lowres_condition_rows = self._lowres_keyframe_rows(
+                        scheduler, low_rows, condition_noise, len(keyframe_anchors), (latent_height, latent_width), size
                     )
 
         # 4. Layout. One conditioning block of `rows_per_frame` rows per anchor, between text and audio.
@@ -3116,10 +3109,12 @@ class MiniMaxH3Pipeline(PipelineAPIMixin):
 
         scheduler, audio_scheduler = self._build_schedulers(num_inference_steps)
 
-        # A low-res first stage the request's keys ask for runs when every reference is a soundtrack, which has no
-        # size, or an anchored picture, which the stage sees shrunk to its own size as a frame job's are.
+        # A low-res first stage the request's keys ask for runs on a request with a soundtrack, which has no size,
+        # whose other references are anchored pictures: the stage sees those shrunk to its own size as a frame job's
+        # are. A request with no soundtrack runs its one pass.
         lowres = (
             LOWRES_STEPS_ENV in os.environ
+            and any(reference.kind == "audio" for reference in prepared)
             and all(reference.kind == "audio" or reference.anchor for reference in prepared)
             and self._lowres_stage(scheduler.num_inference_steps, num_latent_frames, latent_height, latent_width)
         )
@@ -3184,20 +3179,9 @@ class MiniMaxH3Pipeline(PipelineAPIMixin):
         lowres_condition_rows = None
         if small:
             canvas = sum(reference.num_video_rows for reference in prepared)
-            condition_rows, lowres_condition_rows = condition_rows[:canvas], condition_rows[canvas:]
-            # Under the low frequencies of the same conditioning noise: no further draw.
-            lowres_condition_rows = scheduler.scale_noise(
-                lowres_condition_rows,
-                MINIMAX_H3_KEYFRAME_NOISE_AUG,
-                lowres_noise_rows(
-                    condition_noise,
-                    len(small),
-                    latent_height,
-                    latent_width,
-                    self.vae_config.latent_channels,
-                    self.patch_size,
-                    *lowres[1:],
-                ),
+            condition_rows, low_rows = condition_rows[:canvas], condition_rows[canvas:]
+            lowres_condition_rows = self._lowres_keyframe_rows(
+                scheduler, low_rows, condition_noise, len(small), (latent_height, latent_width), lowres[1:]
             )
         if condition_rows is not None:
             condition_rows = scheduler.scale_noise(condition_rows, MINIMAX_H3_KEYFRAME_NOISE_AUG, condition_noise)
@@ -3483,7 +3467,7 @@ class MiniMaxH3Pipeline(PipelineAPIMixin):
                     on_event=on_event,
                     vsa_grid=vsa_grid,
                     keep_color=keep_color,
-                    lowres_first_pass=isinstance(first_pass, tuple),
+                    own_sound=isinstance(first_pass, tuple) and refine_sound(os.environ),
                     canvas=(latent_height, latent_width),
                 )
                 ttnn.deallocate(prompt_embeds)
@@ -4481,16 +4465,16 @@ class MiniMaxH3Pipeline(PipelineAPIMixin):
         num_latent_frames: int,
         noise: tuple[torch.Tensor, torch.Tensor],
         keep_color: bool = False,
-        lowres_first_pass: bool = False,
+        own_sound: bool = False,
         **job,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         """The refine pass of `MINIMAX_H3_REFINE_STEPS` on its two schedules: the target rows go back to the grid's
         first sigma under fresh noise (`_refine_noise` of this `seed`) and are denoised from there, at this size.
         Returns the video rows and the sound's rows. The sound stays the first pass's, the pass steps a copy of the
-        audio rows, but for a request with a reference soundtrack whose first pass was a low-res stage
-        (`lowres_first_pass`): there the copy is the sound, its forwards at full size having stepped it beside the
-        clean reference rows. `job` is what `_denoise` takes of the job. `keep_color` is `policy.refine_color` of
-        the request.
+        audio rows, but under `own_sound` for a request with a reference soundtrack: there the copy is the sound, its
+        forwards at full size having stepped it beside the clean reference rows. The caller sets `own_sound` when the
+        first pass was a low-res stage and `policy.refine_sound` has it. `job` is what `_denoise` takes of the job.
+        `keep_color` is `policy.refine_color` of the request.
         """
         video_noise, audio_noise = noise
         first_pass_sound, audio_rows = audio_rows, audio_rows.clone()
@@ -4528,7 +4512,7 @@ class MiniMaxH3Pipeline(PipelineAPIMixin):
             later = target + (len(video_rows) - target) // num_latent_frames
             video_rows[later:] = (video_rows[later:].unflatten(-1, (channels, -1)) + back[:, None]).flatten(-2)
             self._log("refine pass: the later frames' colour put back by one amount per channel")
-        return video_rows, audio_rows if lowres_first_pass and layout.num_condition_audio_rows else first_pass_sound
+        return video_rows, audio_rows if own_sound and layout.num_condition_audio_rows else first_pass_sound
 
     def _refine_noise(
         self, seed: int, num_latent_frames: int, latent_height: int, latent_width: int, num_audio_latents: int
@@ -4594,6 +4578,21 @@ class MiniMaxH3Pipeline(PipelineAPIMixin):
             except ValueError as error:
                 reason = str(error)
         return reason or (steps, int(lowres_height), int(lowres_width))
+
+    def _lowres_keyframe_rows(
+        self,
+        scheduler: MiniMaxH3Scheduler,
+        rows: torch.Tensor,
+        noise: torch.Tensor,
+        blocks: int,
+        canvas: tuple[int, int],
+        size: tuple[int, int],
+    ) -> torch.Tensor:
+        """The encoded rows of a request's pictures at a low-res first stage's latent `size`, noise-augmented as the
+        rows at the `canvas` size are, under the low frequencies of the same conditioning `noise` (its `blocks`
+        blocks at the canvas size): no further draw."""
+        low = lowres_noise_rows(noise, blocks, *canvas, self.vae_config.latent_channels, self.patch_size, *size)
+        return scheduler.scale_noise(rows, MINIMAX_H3_KEYFRAME_NOISE_AUG, low)
 
     def _first_pass(
         self,

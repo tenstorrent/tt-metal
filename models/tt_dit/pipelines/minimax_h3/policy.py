@@ -608,6 +608,19 @@ def refine_steps(env: Mapping[str, str]) -> int:
     return int(raw)
 
 
+#: `MINIMAX_H3_REFINE_SOUND=off` has a job with a reference soundtrack keep its low-res first stage's sound. Unset
+#: or `on`, such a job decodes the sound its refine pass stepped at full size beside the reference rows.
+REFINE_SOUND_ENV = "MINIMAX_H3_REFINE_SOUND"
+
+
+def refine_sound(env: Mapping[str, str]) -> bool:
+    """Whether the refine pass after a low-res first stage gives a job with a reference soundtrack its sound."""
+    asked = env.get(REFINE_SOUND_ENV, "on")
+    if asked not in ("on", "off"):
+        raise ValueError(f"{REFINE_SOUND_ENV} is 'on' or 'off', got {asked!r}")
+    return asked == "on"
+
+
 #: `MINIMAX_H3_REFINE_DENOISE=d` is the denoise of the refine pass, the card's 0.3 when unset.
 REFINE_DENOISE_ENV = "MINIMAX_H3_REFINE_DENOISE"
 
