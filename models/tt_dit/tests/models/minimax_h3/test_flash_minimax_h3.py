@@ -870,25 +870,23 @@ def test_the_text_rung_73728_serves_only_the_10_s_request_it_was_measured_on(mon
     assert rungs(9, (2878, 2879, 3008)) == [71168, 76800, 76800]
 
 
-def test_flash_uploads_a_short_reference_at_its_short_rows_once_an_untraced_request_bound_them():
-    short, cap = SimpleNamespace(value=None), SimpleNamespace(value=None)
+def test_flash_uploads_a_short_reference_at_its_short_rows():
+    short, cap = object(), object()
     fake = SimpleNamespace(
         _tt_cond_video=cap,
         _tt_cond_video_short=short,
         condition_video_short_rows=pf.MiniMaxH3FlashPipeline.condition_video_short_rows,
     )
 
-    def pick(rows, cap_rows, traced):
-        return pm.MiniMaxH3Pipeline._condition_video_buffer(fake, rows, cap_rows, traced)
+    def pick(rows, cap_rows):
+        return pm.MiniMaxH3Pipeline._condition_video_buffer(fake, rows, cap_rows)
 
-    assert pick(3024, 149632, False) == (short, 8192)  # start + last + a sheet, untraced
-    assert pick(3024, 149632, True) == (cap, 149632)  # traced before the short rows were bound: no new program
-    short.value = object()
-    assert pick(2016, 149632, True) == (short, 8192)  # start + last with a voice
-    assert pick(8193, 149632, True) == (cap, 149632)  # a video-clip reference
-    assert pick(2016, 2112, False) == (cap, 2112)  # the plain twin: its cap is below the short rows
+    assert pick(3024, 149632) == (short, 8192)  # start + last + a sheet
+    assert pick(2016, 149632) == (short, 8192)  # start + last with a voice
+    assert pick(8193, 149632) == (cap, 149632)  # a video-clip reference
+    assert pick(2016, 2112) == (cap, 2112)  # the plain twin: its cap is below the short rows
     fake.condition_video_short_rows = pm.MiniMaxH3Pipeline.condition_video_short_rows
-    assert pick(2016, 149632, False) == (cap, 149632)  # every other model
+    assert pick(2016, 149632) == (cap, 149632)  # every other model
 
 
 def test_a_short_condition_stream_keeps_its_caps_rows_in_the_source_table(monkeypatch):

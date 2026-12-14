@@ -2346,16 +2346,11 @@ class MiniMaxH3Pipeline(PipelineAPIMixin):
             )
         return pad_to
 
-    def _condition_video_buffer(self, num_cond: int, cap: int, traced: bool) -> tuple[StateTensor, int]:
-        """The upload buffer of a request's condition-video rows and its row count.
-
-        A traced request takes the short buffer only once an untraced one bound it and compiled its programs:
-        nothing of that shape is compiled after capture.
-        """
+    def _condition_video_buffer(self, num_cond: int, cap: int) -> tuple[StateTensor, int]:
+        """The upload buffer of a request's condition-video rows and its row count."""
         short = self.condition_video_short_rows
         if short is not None and num_cond <= short < cap:
-            if not traced or self._tt_cond_video_short.value is not None:
-                return self._tt_cond_video_short, short
+            return self._tt_cond_video_short, short
         return self._tt_cond_video, cap
 
     @staticmethod
@@ -5134,7 +5129,10 @@ class MiniMaxH3Pipeline(PipelineAPIMixin):
             raise ValueError("the LCM step needs `sampler_noise`: torch's global generator is not the request's")
         # The table's programs at the pinned rows are not the pins': the first request `_balanced_pins_at` turns down
         # at a warm rung compiles them untraced, as a cold rung does, before `block_stack` captures its trace key.
-        warm = state.warm if rows_pins else state.warm_table
+        # So does the first request of a condition-video buffer: it binds the buffer and compiles its programs.
+        cond_video, cond_rows = self._condition_video_buffer(num_cond, caps.condition_video_rows)
+        cond_bound = cond_video.value is not None
+        warm = (state.warm if rows_pins else state.warm_table) and cond_bound
         traced = self.trace_denoise and warm
         if self.trace_denoise and not warm:
             self._release_traces_for_recapture()
@@ -5177,13 +5175,16 @@ class MiniMaxH3Pipeline(PipelineAPIMixin):
 
         prompt_device = ttnn.reshape(prompt_embeds, (1, 1, prompt_embeds.shape[1], prompt_embeds.shape[2]))
 
-        cond_video, cond_rows = self._condition_video_buffer(num_cond, caps.condition_video_rows, traced)
         cond_video.update(
             self._pad_host_rows(video_rows[:num_cond], cond_rows).reshape(1, 1, cond_rows, -1),
             traced=traced,
             dtype=ttnn.bfloat16,
             device=self.mesh_device,
         )
+        if self.trace_denoise and self.condition_video_short_rows is not None and not cond_bound:
+            # With two buffers the second's first traced request can follow the first's captures: the copy that
+            # request refreshes it with is compiled here, where the denoise traces are released.
+            ttnn.copy(cond_video.value, cond_video.value)
         if self.task == "ref2va":
             self._tt_cond_audio.update(
                 self._pad_host_rows(audio_rows[:num_cond_audio], caps.condition_audio_rows).reshape(

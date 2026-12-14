@@ -73,6 +73,7 @@ def _fake_pipeline(*, trace_denoise):
     fake._release_denoise_traces = lambda: pm.MiniMaxH3Pipeline._release_denoise_traces(fake)
     fake._release_traces_for_recapture = lambda: pm.MiniMaxH3Pipeline._release_traces_for_recapture(fake)
     fake.condition_video_short_rows = None
+    fake._tt_cond_video = fake._tt_cond_video_short = MagicMock()
     fake._condition_video_buffer = lambda *args: pm.MiniMaxH3Pipeline._condition_video_buffer(fake, *args)
     return fake
 
@@ -177,6 +178,46 @@ def test_a_request_the_balanced_pins_gate_turns_down_on_a_warm_rung_runs_untrace
     assert flags == [True, False, False, True], "the gate's answer reaches the transformer; no canvas: the pins"
     assert traced == [True, False, True, True]
     assert transformer.release_traces.call_count == 1
+
+
+def test_the_first_request_of_a_condition_video_buffer_on_a_warm_rung_runs_untraced_once(monkeypatch, expect_error):
+    """A model with a short buffer has two: the long one can first be asked for at a rung whose traces a short
+    reference captured. That request binds it and compiles its programs, the refresh copy among them, untraced."""
+    monkeypatch.delenv(pm._RECAPTURE_KEEPS_AUDIO_ENV, raising=False)
+    monkeypatch.setattr(pm, "ttnn", MagicMock())
+    stub, bound, traced = MagicMock(), MagicMock(), []
+
+    def log(message):
+        if message.startswith("denoise breakdown"):  # the line `_denoise` logs once its steps have run
+            raise LookupError("steps ran")
+
+    fake = _fake_pipeline(trace_denoise=True)
+    fake._request_state = MagicMock(warm=True, warm_table=True, tile_rows=False)
+    transformer = fake._transformer = MagicMock(
+        side_effect=lambda **inputs: traced.append(inputs["traced"]) or (stub, stub)
+    )
+    long = MagicMock(value=None)
+    long.update.side_effect = lambda *args, **kwargs: setattr(long, "value", bound)
+    stubbed = "_tt_cond_video_short _tt_video _tt_audio _tt_timestep _tt_logical_n _tt_video_out_idx _tt_audio_out_idx"
+    vars(fake).update(
+        dict.fromkeys(f"{stubbed} _pad_host_rows _logical_length _output_indices _before_step".split(), stub),
+        _tt_cond_video=long,
+        condition_video_short_rows=8192,
+        _balanced_pins_at=lambda rung, canvas: True,
+        _log=log,
+        mesh_device=None,
+        use_persistent_ccl_buffers=True,
+        _index_shape_key=None,
+        _adaln_segment=lambda *args: None,
+        _timestep_inputs=lambda levels: (stub, None),
+        _step_cache=lambda *args: (None, None),
+    )
+    request = dict(keyframe_anchors=("first", "last"), steps=1, stops=(LookupError, "steps ran"))
+    for condition_rows in (2016, 8200, 8200):
+        _denoise_until_metadata(fake, monkeypatch, expect_error, condition_rows=condition_rows, **request)
+    assert traced == [True, False, True]
+    assert transformer.release_traces.call_count == 1
+    assert pm.ttnn.copy.call_args_list.count(((bound, bound),)) == 1
 
 
 def test_release_traces_still_drops_the_audio_tpad_masks():
