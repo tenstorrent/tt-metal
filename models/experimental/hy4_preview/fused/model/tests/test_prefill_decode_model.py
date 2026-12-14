@@ -102,6 +102,22 @@ def test_append_follows_the_stacks_pack(expect_error):
         append_form([cache(fp8_rounding="even")])
 
 
+def test_the_decode_tests_on_a_stack_follow_its_pack(monkeypatch):
+    """test_prefill_decode / test_prefill_beside_decode build DecodeModel on the bridge's caches directly: their append
+    and scalar are append_form's for those caches unless HY4_PD_APPEND / HY4_PD_LATENT_SCALE say otherwise (host)."""
+    from models.experimental.hy4_preview.fused.model.tests import test_prefill_decode as PD
+
+    cache = lambda **said: type("Cache", (), said)()
+    monkeypatch.delenv("HY4_PD_APPEND", raising=False)
+    monkeypatch.delenv("HY4_PD_LATENT_SCALE", raising=False)
+    assert PD.append_and_scale([cache()]) == PD.append_and_scale([cache(fp8_rounding="truncate")])
+    assert PD.append_and_scale([cache()]) == ("truncate", LATENT_SCALE)
+    assert PD.append_and_scale([cache(fp8_rounding="nearest")]) == ("nearest", None)
+    monkeypatch.setenv("HY4_PD_APPEND", "truncate")
+    monkeypatch.setenv("HY4_PD_LATENT_SCALE", "")
+    assert PD.append_and_scale([cache(fp8_rounding="nearest")]) == ("truncate", None)
+
+
 @galaxy
 @pytest.mark.timeout(0)
 def test_prefill_decode_model(mesh_device):
