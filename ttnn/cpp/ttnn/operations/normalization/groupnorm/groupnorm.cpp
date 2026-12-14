@@ -31,7 +31,7 @@ namespace ttnn {
 
 namespace {
 
-constexpr std::string_view kRemovalIssue = "TODO(#<removal issue>)";
+constexpr std::string_view kRemovalIssue = "#69654";
 
 // group_norm runs inside per-step model loops, so each warning fires once per process, not per call. A set rather
 // than std::once_flag so tests can start from a clean state (reset_deprecation_warnings).
