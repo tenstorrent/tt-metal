@@ -927,6 +927,31 @@ _TQDM_BAR_FORMAT = "\033[A\r\033[K{l_bar}{bar}{r_bar}\n"
 _PROMPT_WARM_LAYERS = 4
 
 
+def _rope_tables(
+    position_ids: torch.Tensor, *, rope_freq_dim: int, rope_theta: float, head_dim: int
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """`prepare_rope_tables(*build_rope_tables(position_ids), head_dim)` bit for bit, with the trig run once per
+    distinct coordinate of an axis instead of once per row.
+
+    A clip whose prompt or voice length is new builds these tables between two forwards, and its tens of
+    thousands of rows hold a few hundred distinct times and a few dozen heights and widths.
+    """
+    # Distinct by float32 bit pattern, the type build_rope_tables computes in.
+    bits = position_ids.to(torch.float32).view(torch.int32)
+    cos, sin = torch.ones(len(bits), head_dim), torch.zeros(len(bits), head_dim)
+    for axis in range(3):
+        values, value_of_row = torch.unique(bits[:, axis], return_inverse=True)
+        only = torch.zeros(len(values), 3)
+        only[:, axis] = values.view(torch.float32)
+        tables = build_rope_tables(only, rope_freq_dim=rope_freq_dim, rope_theta=rope_theta)
+        # The prepared table gives each axis its own block of columns, so a row's block depends on its
+        # coordinate on this axis alone. The columns past the three blocks stay at cos 1 and sin 0.
+        block = slice(2 * rope_freq_dim * axis, 2 * rope_freq_dim * (axis + 1))
+        for table, distinct in zip((cos, sin), prepare_rope_tables(*tables, head_dim)):
+            torch.index_select(distinct[:, block], 0, value_of_row, out=table[:, block])
+    return cos, sin
+
+
 def _tqdm_spacer() -> None:
     sys.stderr.write("\n")
     sys.stderr.flush()
@@ -2271,8 +2296,12 @@ class MiniMaxH3Pipeline(PipelineAPIMixin):
         pad = padded_len - position_ids.shape[0]
         if pad:
             position_ids = torch.cat([position_ids, torch.zeros(pad, 3, dtype=position_ids.dtype)])
-        cos, sin = build_rope_tables(position_ids, rope_freq_dim=self.rope_freq_dim, rope_theta=self.rope_theta)
-        cos, sin = prepare_rope_tables(cos, sin, self.transformer_config["attention_head_dim"])
+        cos, sin = _rope_tables(
+            position_ids,
+            rope_freq_dim=self.rope_freq_dim,
+            rope_theta=self.rope_theta,
+            head_dim=self.transformer_config["attention_head_dim"],
+        )
         rotary_dim = cos.shape[-1]
 
         def seq_sharded(t):
