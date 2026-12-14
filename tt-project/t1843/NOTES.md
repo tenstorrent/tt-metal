@@ -432,3 +432,38 @@ Exact next steps:
 3. `cmp/OK-refend` (about 02:15-02:40 PST): six-forward `ROWS flash authors bf16 vs fp32: f1..f6 ...` with the final
    latent and clip rows; then the reading and `ttp obligation receipt o913`.
 4. `ttp obligation progress o913` by 02:30 PST.
+
+## State at 01:28 PST 12-14 (run 7289)
+
+Done in this run:
+- Update of 00:58 PST acked (no new CPU render on yyz2-d30u08; a render in state T is paused, never restart or signal
+  it; no device job on yyz2-c21u08 before tt-buddy's note).
+- Job 074 (`dev-b0feed`): rc 0 after 86 s, job.rc 7 by design, 20 points, `on_device_equals_fed: true`. Box hours booked.
+  Fed arm, forward 1: block 0 against fp32 text 1.73 % (control 0.70), audio 1.66 (0.34), video 2.75 (0.83); as served
+  2.16 / 1.71 / 2.73. Against the authors' bf16 with bit-equal inputs: t 1.40, a 1.63, v 2.87 %. Later points barely
+  move (block 30 v 9.92, 40 28.51, velocity 6.41 against 6.83 as served). So the forward-1 excess is made inside the
+  blocks on the device, not by the inputs. Note posted 01:14 PST (`ROWS flash block0 fed arm`).
+- Forward 2 against the authors' fp32 with the control beside it: `cmp/T-hand2-f2-dev-vs-afp32.txt` (made by hand from
+  `cmp/hand-f2-dev-vs-afp32.txt`, `hand2.sh`, and watcher a's `cmp/f2-abf16-vs-afp32.txt`). Video rel % (control):
+  block 0 1.87 (0.80), 1 1.16 (0.60), 10 2.36 (0.75), 19 3.05 (1.29), 26 4.03 (2.01), 30 9.02 (4.86), 35 21.95 (13.97),
+  40 31.09 (23.21), 43 35.63 (26.98), 46 32.44 (26.77), 49 23.28 (21.15), norm_out 34.65 (32.82), velocity 17.81
+  (17.36, PCC 0.98398), audio velocity 4.17 (1.67). Ours is 2-3 times the control up to block 29, then the gap closes.
+  `ROWS flash drift per block, forward 2` posted 01:19 PST.
+- Tables copied to blx04: `/home/smarton/fasth3/data/flash-drift/t1843/cmp/` (66 files) and
+  `/home/smarton/fasth3/data/flash-authors-ref/rows/t1843-per-block-f2-dev-vs-afp32.txt`,
+  `t1843-block0-fed-f1-dev-vs-afp32.txt`.
+- Follow-on to ltx-rt-mac: e5702c173778c4c0 (01:24 PST). `ttp obligation progress o913` recorded 01:25 PST.
+- Broker job 096 on yyz2-d30u08, sent 01:18:56 PST: `send1843.sh f1 dev-hifi4mid T1843_HIFI4=1 T1843_MID=all
+  T1843_SLOTS=0,1,2,10,17,18,19,26,30,35,40,43`. Watcher c (pid 2741064, ends about 02:39 PST) writes
+  `cmp/halves-f1-hifi4mid-vs-abf16.txt` only when `dev-hifi4mid/job.rc` is 0; with job.rc 7 run by hand:
+  `venv/bin/python -I bin1843/halves1843.py ref-text-s42-bf16/blocks-f1 dev-hifi4mid/blocks-f1
+  0,1,2,10,17,18,19,26,30,35,40,43 --points dev-hifi4mid/points.json` (nice 19, 4 threads) and set it beside
+  `cmp/halves-f1-*mid*` of the HiFi2 arm (block 0 attention half 2.07 / control 0.42, feed-forward half 1.85 / 0.83).
+
+Exact next steps:
+1. Job 096: after it ends, `cat dev-hifi4mid/job.rc`, book box hours
+   (`fasth3-box-hours add yyz2-d30u08 1843 <s> "forward 1 at HiFi4 with half-block points (broker job 096, rc N)"`),
+   read the halves, one row note: which half HiFi4 repairs.
+2. `cmp/OK-refend` (about 02:30 PST, later if the re-timing task pauses the render: state T = still waiting): six-forward
+   `ROWS flash authors bf16 vs fp32: f1..f6 ...` with the final latent and clip rows; the reading; `ttp obligation
+   receipt o913`; hand-off `done` with the fix as a code follow-up.
