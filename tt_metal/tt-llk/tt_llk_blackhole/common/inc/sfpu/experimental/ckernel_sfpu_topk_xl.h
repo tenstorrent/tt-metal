@@ -300,19 +300,19 @@ inline void topk_rebuild_build2048_mop_config()
 //     i0..i3   4x SFPLOAD  (INT32)  index regs LREG4..7 — MUST precede the
 //                                    macros: the companion swap reads/writes
 //                                    LREG4..7 the cycle after each macro.
-//     i4       SFPLOAD  (FP32)      first VC provider
+//     i4       SFPLOAD  (INT32)     first VC provider
 //     i5       SFPLOADMACRO m0      loads first macroVD; Simple: SFPSWAP,
 //                                    MAD: SFPNOP (footnote ‡), Store: delay 2
-//     i6       SFPLOAD  (FP32)      second VC provider  — the plain load
+//     i6       SFPLOAD  (INT32)     second VC provider  — the plain load
 //                                    between macros IS the 2-slot separation
 //                                    rule (a macro-scheduled SFPSWAP owns the
 //                                    Simple sub-unit for 2 cycles and is
 //                                    exempt from the automatic stall)
 //     i7       SFPLOADMACRO m1
 //     i8       SFPNOP               m0's store fires here — keep it store-free
-//     i9       SFPSTORE (FP32)      first VC register
+//     i9       SFPSTORE (INT32)     first VC register
 //     i10      SFPNOP               m1's store fires here
-//     i11      SFPSTORE (FP32)      second VC register
+//     i11      SFPSTORE (INT32)     second VC register
 //     i12..i14 3x SFPSTORE (INT32)  LREG4/5/6
 //     i15      SFPSTORE (INT32)     LREG7 — carries the Dst-advance fold
 //                                    (kept in software so every inc_dst_addr
@@ -379,8 +379,8 @@ constexpr std::uint32_t seq_store(std::uint32_t delay = 2)
 }
 
 // Misc (SFPLOADMACRO.md:53-57): 0xF0 -> every macro's store inherits its
-// LOAD's Mod0 (FP32 here — the value regs are genuine FP32, same mode the
-// shipping software stores use). 0xB00 -> Simple/MAD/Store on
+// LOAD's Mod0 (INT32 for both the fused words and the unfused value words, so
+// the low 16 bits survive the store; see `load8_rows_x2_unfused`). 0xB00 -> Simple/MAD/Store on
 // WaitForElapsedInstructions so the delay chain cannot slide if the frontend
 // bubbles.
 constexpr std::uint32_t MISC_WORD = 0xB00u | 0xF0u;
@@ -424,7 +424,7 @@ constexpr std::uint32_t sequence_word(std::uint32_t m)
 // VD is u3 and the address low bit is unused (SFPLOAD.md:83), so VD in 0..7
 // never perturbs the address.
 #define TOPK_XL_UNFUSED_LOADMACRO(macro_idx, vd, off) \
-    TTI_SFPLOADMACRO(((macro_idx) << 2) | ((vd) & 3u), InstrModLoadStore::FP32, ADDR_MOD_7, (off) | ((vd) >> 2))
+    TTI_SFPLOADMACRO(((macro_idx) << 2) | ((vd) & 3u), InstrModLoadStore::INT32, ADDR_MOD_7, (off) | ((vd) >> 2))
 
 // Program Sequence[0/1] + Misc. Stages each 32-bit word through LReg[0] (the
 // _init_mul_int_ idiom — the Store byte does not fit the imm16 path).
@@ -481,25 +481,25 @@ inline void ce_first15()
     TTI_SFPLOAD(p_sfpu::LREG7, InstrModLoadStore::INT32, ADDR_MOD_7, indices_offset + group_2_offset + 4);
     if constexpr (ascending)
     {
-        TTI_SFPLOAD(p_sfpu::LREG2, InstrModLoadStore::FP32, ADDR_MOD_7, group_2_offset + 0);
+        TTI_SFPLOAD(p_sfpu::LREG2, InstrModLoadStore::INT32, ADDR_MOD_7, group_2_offset + 0);
         TOPK_XL_UNFUSED_LOADMACRO(0u, p_sfpu::LREG0, 0);
-        TTI_SFPLOAD(p_sfpu::LREG3, InstrModLoadStore::FP32, ADDR_MOD_7, group_2_offset + 4);
+        TTI_SFPLOAD(p_sfpu::LREG3, InstrModLoadStore::INT32, ADDR_MOD_7, group_2_offset + 4);
         TOPK_XL_UNFUSED_LOADMACRO(1u, p_sfpu::LREG1, 4);
         TTI_SFPNOP; // m0's store (LREG0 -> 0) fires here
-        TTI_SFPSTORE(p_sfpu::LREG2, InstrModLoadStore::FP32, ADDR_MOD_7, group_2_offset + 0);
+        TTI_SFPSTORE(p_sfpu::LREG2, InstrModLoadStore::INT32, ADDR_MOD_7, group_2_offset + 0);
         TTI_SFPNOP; // m1's store (LREG1 -> 4) fires here
-        TTI_SFPSTORE(p_sfpu::LREG3, InstrModLoadStore::FP32, ADDR_MOD_7, group_2_offset + 4);
+        TTI_SFPSTORE(p_sfpu::LREG3, InstrModLoadStore::INT32, ADDR_MOD_7, group_2_offset + 4);
     }
     else
     {
-        TTI_SFPLOAD(p_sfpu::LREG0, InstrModLoadStore::FP32, ADDR_MOD_7, 0);
+        TTI_SFPLOAD(p_sfpu::LREG0, InstrModLoadStore::INT32, ADDR_MOD_7, 0);
         TOPK_XL_UNFUSED_LOADMACRO(0u, p_sfpu::LREG2, group_2_offset + 0);
-        TTI_SFPLOAD(p_sfpu::LREG1, InstrModLoadStore::FP32, ADDR_MOD_7, 4);
+        TTI_SFPLOAD(p_sfpu::LREG1, InstrModLoadStore::INT32, ADDR_MOD_7, 4);
         TOPK_XL_UNFUSED_LOADMACRO(1u, p_sfpu::LREG3, group_2_offset + 4);
         TTI_SFPNOP; // m0's store (LREG2 -> group_2_offset) fires here
-        TTI_SFPSTORE(p_sfpu::LREG0, InstrModLoadStore::FP32, ADDR_MOD_7, 0);
+        TTI_SFPSTORE(p_sfpu::LREG0, InstrModLoadStore::INT32, ADDR_MOD_7, 0);
         TTI_SFPNOP; // m1's store (LREG3 -> group_2_offset + 4) fires here
-        TTI_SFPSTORE(p_sfpu::LREG1, InstrModLoadStore::FP32, ADDR_MOD_7, 4);
+        TTI_SFPSTORE(p_sfpu::LREG1, InstrModLoadStore::INT32, ADDR_MOD_7, 4);
     }
     TTI_SFPSTORE(p_sfpu::LREG4, InstrModLoadStore::INT32, ADDR_MOD_7, indices_offset + 0);
     TTI_SFPSTORE(p_sfpu::LREG5, InstrModLoadStore::INT32, ADDR_MOD_7, indices_offset + 4);
@@ -1069,7 +1069,7 @@ inline void _topk_xl_init_()
 //   * `load16_rows_x2 / store16_rows_x2` — fused path. All 8 LREGs hold the
 //     packed [value | index] INT32 payload.
 //   * `load8_rows_x2_unfused / store8_rows_x2_unfused` — unfused path. The
-//     first 4 LREGs hold FP32 values; the last 4 hold the matching INT32
+//     first 4 LREGs hold the value words; the last 4 hold the matching INT32
 //     indices read from a parallel DST region at `indices_offset`.
 //
 // `inc_dst_addr` selects which ADDR_MOD the final SFPSTORE uses, so the
@@ -1190,16 +1190,20 @@ inline void store_first_7_rows_x2()
     TTI_SFPSTORE(p_sfpu::LREG6, InstrModLoadStore::INT32, ADDR_MOD_7, group_2_offset + 8);
 }
 
-// Unfused-path load: LREG0..3 carry 4 rows of FP32 values, LREG4..7 carry
+// Unfused-path load: LREG0..3 carry 4 rows of value words, LREG4..7 carry
 // the corresponding 4 rows of INT32 indices stored at `indices_offset` in
-// the parallel DST region.
+// the parallel DST region. A value word is an FP32 value whose low 16 bits
+// may carry a tie key (topk_large_indices stamps one before each unfused
+// merge), so it moves with INT32 modes like a fused word: an FP32-mode store
+// flushes a denormal-shaped word (a +-0 or bf16-denormal value with a key)
+// and would erase the key. SFPSWAP compares the 32 bits the same either way.
 template <int indices_offset = 256, int group_2_offset = 16>
 inline void load8_rows_x2_unfused()
 {
-    TTI_SFPLOAD(p_sfpu::LREG0, InstrModLoadStore::FP32, ADDR_MOD_7, 0);
-    TTI_SFPLOAD(p_sfpu::LREG1, InstrModLoadStore::FP32, ADDR_MOD_7, 4);
-    TTI_SFPLOAD(p_sfpu::LREG2, InstrModLoadStore::FP32, ADDR_MOD_7, group_2_offset + 0);
-    TTI_SFPLOAD(p_sfpu::LREG3, InstrModLoadStore::FP32, ADDR_MOD_7, group_2_offset + 4);
+    TTI_SFPLOAD(p_sfpu::LREG0, InstrModLoadStore::INT32, ADDR_MOD_7, 0);
+    TTI_SFPLOAD(p_sfpu::LREG1, InstrModLoadStore::INT32, ADDR_MOD_7, 4);
+    TTI_SFPLOAD(p_sfpu::LREG2, InstrModLoadStore::INT32, ADDR_MOD_7, group_2_offset + 0);
+    TTI_SFPLOAD(p_sfpu::LREG3, InstrModLoadStore::INT32, ADDR_MOD_7, group_2_offset + 4);
     TTI_SFPLOAD(p_sfpu::LREG4, InstrModLoadStore::INT32, ADDR_MOD_7, indices_offset + 0);
     TTI_SFPLOAD(p_sfpu::LREG5, InstrModLoadStore::INT32, ADDR_MOD_7, indices_offset + 4);
     TTI_SFPLOAD(p_sfpu::LREG6, InstrModLoadStore::INT32, ADDR_MOD_7, indices_offset + group_2_offset + 0);
@@ -1212,10 +1216,10 @@ inline void load8_rows_x2_unfused()
 template <int indices_offset = 256, int group_2_offset = 16>
 inline void store_first_7_rows_x2_unfused()
 {
-    TTI_SFPSTORE(p_sfpu::LREG0, InstrModLoadStore::FP32, ADDR_MOD_7, 0);
-    TTI_SFPSTORE(p_sfpu::LREG1, InstrModLoadStore::FP32, ADDR_MOD_7, 4);
-    TTI_SFPSTORE(p_sfpu::LREG2, InstrModLoadStore::FP32, ADDR_MOD_7, group_2_offset + 0);
-    TTI_SFPSTORE(p_sfpu::LREG3, InstrModLoadStore::FP32, ADDR_MOD_7, group_2_offset + 4);
+    TTI_SFPSTORE(p_sfpu::LREG0, InstrModLoadStore::INT32, ADDR_MOD_7, 0);
+    TTI_SFPSTORE(p_sfpu::LREG1, InstrModLoadStore::INT32, ADDR_MOD_7, 4);
+    TTI_SFPSTORE(p_sfpu::LREG2, InstrModLoadStore::INT32, ADDR_MOD_7, group_2_offset + 0);
+    TTI_SFPSTORE(p_sfpu::LREG3, InstrModLoadStore::INT32, ADDR_MOD_7, group_2_offset + 4);
     TTI_SFPSTORE(p_sfpu::LREG4, InstrModLoadStore::INT32, ADDR_MOD_7, indices_offset + 0);
     TTI_SFPSTORE(p_sfpu::LREG5, InstrModLoadStore::INT32, ADDR_MOD_7, indices_offset + 4);
     TTI_SFPSTORE(p_sfpu::LREG6, InstrModLoadStore::INT32, ADDR_MOD_7, indices_offset + group_2_offset + 0);
@@ -1228,10 +1232,10 @@ inline void store_first_7_rows_x2_unfused()
 template <int indices_offset = 256, int group_2_offset = 16, int inc_dst_addr = 0>
 inline void store8_rows_x2_unfused()
 {
-    TTI_SFPSTORE(p_sfpu::LREG0, InstrModLoadStore::FP32, ADDR_MOD_7, 0);
-    TTI_SFPSTORE(p_sfpu::LREG1, InstrModLoadStore::FP32, ADDR_MOD_7, 4);
-    TTI_SFPSTORE(p_sfpu::LREG2, InstrModLoadStore::FP32, ADDR_MOD_7, group_2_offset + 0);
-    TTI_SFPSTORE(p_sfpu::LREG3, InstrModLoadStore::FP32, ADDR_MOD_7, group_2_offset + 4);
+    TTI_SFPSTORE(p_sfpu::LREG0, InstrModLoadStore::INT32, ADDR_MOD_7, 0);
+    TTI_SFPSTORE(p_sfpu::LREG1, InstrModLoadStore::INT32, ADDR_MOD_7, 4);
+    TTI_SFPSTORE(p_sfpu::LREG2, InstrModLoadStore::INT32, ADDR_MOD_7, group_2_offset + 0);
+    TTI_SFPSTORE(p_sfpu::LREG3, InstrModLoadStore::INT32, ADDR_MOD_7, group_2_offset + 4);
     TTI_SFPSTORE(p_sfpu::LREG4, InstrModLoadStore::INT32, ADDR_MOD_7, indices_offset + 0);
     TTI_SFPSTORE(p_sfpu::LREG5, InstrModLoadStore::INT32, ADDR_MOD_7, indices_offset + 4);
     TTI_SFPSTORE(p_sfpu::LREG6, InstrModLoadStore::INT32, ADDR_MOD_7, indices_offset + group_2_offset + 0);
@@ -4828,6 +4832,9 @@ inline void _topk_large_indices_mark_neginf_indices_()
     for (std::uint32_t i = 0; i < iterations; ++i)
     {
         TTI_SFPLOAD(p_sfpu::LREG0, InstrModLoadStore::INT32, ADDR_MOD_7, 0);
+        // A value word that went through an unfused merge carries a tie key in its low 16 bits
+        // (_topk_large_indices_stamp_tie_keys_); only the value half decides -inf.
+        TTI_SFPLOADI(p_sfpu::LREG0, sfpi::SFPLOADI_MOD0_LOWER, 0);
         TTI_SFPXOR(0, p_sfpu::LREG2, p_sfpu::LREG0, 0);
         TTI_SFPSETCC(0, p_sfpu::LREG0, 0, sfpi::SFPSETCC_MOD1_LREG_EQ0);
         TTI_SFPSTORE(p_sfpu::LREG3, InstrModLoadStore::INT32, ADDR_MOD_0, indices_offset);
@@ -4848,6 +4855,114 @@ inline void _topk_large_indices_move_segment_result_()
         TTI_SFPLOAD(p_sfpu::LREG0, InstrModLoadStore::INT32, ADDR_MOD_7, 0);
         TTI_SFPSTORE(p_sfpu::LREG0, InstrModLoadStore::INT32, ADDR_MOD_0, destination_offset);
     }
+}
+
+// Tie keys for an unfused merge.
+//
+// A fused word [bf16 value | chunk 15:11 | tile coordinate 10:0] orders equal values by their stamp: SFPSWAP
+// compares the 32 bits sign-magnitude, so among equal positive values the larger stamp comes first and among equal
+// negative values the smaller one. Within one 32-chunk block that is the order of the global position (chunk, then
+// tile coordinate). The unfused merge that joins two blocks' survivors compared the value alone, so equal values
+// came out in whatever order the network left them, and the same row returned its ties in a different order
+// depending on how many blocks it spanned (#63408's cause, one level up).
+//
+// Every entry of the accumulator (blocks before b) precedes every entry of the incoming survivor (block b or later)
+// in position, and each operand is already in the right order within itself. So the low 16 bits of each value word
+// get
+//
+//     key = side << 15 | (rank ^ (value >= 0 ? K - 1 : 0))
+//
+// with side 1 for the later operand and rank the entry's place in its own descending order (0 = first). Equal values
+// then compare exactly as the fused path compares them: positive ties put the later side and, within a side, the
+// lower rank first; negative ties the reverse. Keys are unique per entry, so the merge has one answer, and that
+// answer is the one a single fused reduction of the row would give.
+//
+// The rank is the sort position of the entry's Dst word: a sorted K-entry sequence leaves rank p at the word whose
+// packed offset d (tile, face, face row, face column) has
+//     p = face column * K / 16 + tile * 64 + face * 16 + face row
+// (the order the output's transposes and untilize turn into rank order). An ascending operand holds rank
+// K - 1 - p there. One SFPLOAD covers four Dst rows of eight even or eight odd columns; LTILEID numbers its 32 lanes
+// v = 16 * row + 2 * column pair, so the lane part of p is (v & 14) * K / 16 + (v >> 4).
+//
+// key_xor = side << 15 | (ascending ? K - 1 : 0). Uses LREG0-LREG2 and LREG4-LREG7, and ADDR_MOD_3 / ADDR_MOD_2
+// (+4 / +16 rows), which the unfused topk_xl_init that must follow reprograms.
+inline void _topk_large_indices_stamp_tie_keys_init_()
+{
+    addr_mod_t {
+        .srca = {.incr = 0},
+        .srcb = {.incr = 0},
+        .dest = {.incr = 4},
+    }
+        .set(ADDR_MOD_3);
+    addr_mod_t {
+        .srca = {.incr = 0},
+        .srcb = {.incr = 0},
+        .dest = {.incr = 16},
+    }
+        .set(ADDR_MOD_2);
+}
+
+template <std::uint32_t K>
+inline __attribute__((always_inline)) void _topk_large_indices_stamp_one_load_(const std::uint32_t offset_part)
+{
+    // LREG0 = value word, LREG1 = key. offset_part < 2048 fits the signed 12-bit immediate.
+    TT_SFPIADD(offset_part, p_sfpu::LREG4, p_sfpu::LREG1, sfpi::SFPIADD_MOD1_ARG_IMM | sfpi::SFPIADD_MOD1_CC_NONE);
+    TTI_SFPXOR(0, p_sfpu::LREG5, p_sfpu::LREG1, 0);
+    TTI_SFPSETCC(0, p_sfpu::LREG0, 0, sfpi::SFPSETCC_MOD1_LREG_GTE0);
+    TTI_SFPXOR(0, p_sfpu::LREG6, p_sfpu::LREG1, 0);
+    TTI_SFPENCC(0, 0, 0, 0);
+    TTI_SFPLOADI(p_sfpu::LREG0, sfpi::SFPLOADI_MOD0_LOWER, 0);
+    TTI_SFPOR(0, p_sfpu::LREG1, p_sfpu::LREG0, 0);
+}
+
+// Out of line and not unrolled: the kernel that calls this sits close to the kernel config buffer.
+template <std::uint32_t K>
+inline NOINLINE void _topk_large_indices_stamp_tie_keys_(const std::uint32_t key_xor)
+{
+    static_assert(K == 1024 || K == 2048, "tie keys are stamped for the unfused K' 1024 and K' 2048 merges");
+    constexpr std::uint32_t column_weight = K / 16;
+    constexpr std::uint32_t face_pairs    = K / 512; // 32 Dst rows each
+    TTI_SETRWC(p_setrwc::CLR_NONE, 0, 0, 0, 0, p_setrwc::SET_D);
+    // Lane flags on, every lane active: the sign test below masks one XOR.
+    TTI_SFPENCC(3, 0, 0, sfpi::SFPENCC_MOD1_EI_RI);
+
+    // LREG4 = lane part of the sort position.
+    TTI_SFPMOV(0, p_sfpu::LTILEID, p_sfpu::LREG4, 0);
+    TTI_SFPMOV(0, p_sfpu::LREG4, p_sfpu::LREG2, 0);
+    TTI_SFPSHFT((-4) & 0xFFF, p_sfpu::LREG2, p_sfpu::LREG2, 1);
+    TTI_SFPLOADI(p_sfpu::LREG7, sfpi::SFPLOADI_MOD0_USHORT, 14);
+    TTI_SFPAND(0, p_sfpu::LREG7, p_sfpu::LREG4, 0);
+    TTI_SFPSHFT(K == 2048 ? 7 : 6, p_sfpu::LREG4, p_sfpu::LREG4, 1);
+    TTI_SFPOR(0, p_sfpu::LREG2, p_sfpu::LREG4, 0);
+    // LREG5 = side and direction, LREG6 = the rank mask a non-negative value flips.
+    TT_SFPLOADI(p_sfpu::LREG5, sfpi::SFPLOADI_MOD0_USHORT, key_xor & 0xFFFF);
+    TTI_SFPLOADI(p_sfpu::LREG6, sfpi::SFPLOADI_MOD0_USHORT, K - 1);
+
+#pragma GCC unroll 1
+    for (std::uint32_t face_pair = 0; face_pair < face_pairs; ++face_pair)
+    {
+#pragma GCC unroll 1
+        for (std::uint32_t group = 0; group < 4; ++group)
+        {
+            const std::uint32_t base = 32 * face_pair + 4 * group;
+            // Even columns, then odd columns, of four rows of the face pair's first face, then of its second.
+            TTI_SFPLOAD(p_sfpu::LREG0, InstrModLoadStore::INT32, ADDR_MOD_7, 0);
+            _topk_large_indices_stamp_one_load_<K>(base);
+            TTI_SFPSTORE(p_sfpu::LREG0, InstrModLoadStore::INT32, ADDR_MOD_7, 0);
+            TTI_SFPLOAD(p_sfpu::LREG0, InstrModLoadStore::INT32, ADDR_MOD_7, 2);
+            _topk_large_indices_stamp_one_load_<K>(base + column_weight);
+            TTI_SFPSTORE(p_sfpu::LREG0, InstrModLoadStore::INT32, ADDR_MOD_7, 2);
+            TTI_SFPLOAD(p_sfpu::LREG0, InstrModLoadStore::INT32, ADDR_MOD_7, 16);
+            _topk_large_indices_stamp_one_load_<K>(base + 16);
+            TTI_SFPSTORE(p_sfpu::LREG0, InstrModLoadStore::INT32, ADDR_MOD_7, 16);
+            TTI_SFPLOAD(p_sfpu::LREG0, InstrModLoadStore::INT32, ADDR_MOD_7, 18);
+            _topk_large_indices_stamp_one_load_<K>(base + 16 + column_weight);
+            TTI_SFPSTORE(p_sfpu::LREG0, InstrModLoadStore::INT32, ADDR_MOD_3, 18);
+        }
+        // The four groups covered rows 0-15 of each face; skip the face pair's second face.
+        TTI_SFPLOAD(p_sfpu::LREG7, InstrModLoadStore::INT32, ADDR_MOD_2, 0);
+    }
+    TTI_SETRWC(p_setrwc::CLR_NONE, 0, 0, 0, 0, p_setrwc::SET_D);
 }
 
 } // namespace sfpu

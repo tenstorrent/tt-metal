@@ -175,6 +175,19 @@ FORCE_INLINE void mark_neginf_indices(uint32_t dst) {
     topk_large_indices_mark_neginf_indices<K>(dst);
 }
 
+// Before an unfused merge of `earlier` (descending) with `later` (ascending, every position past earlier's): key
+// equal values in both operands so the merge orders them as the fused stamp does (topk_large_indices_stamp_tie_keys).
+// The caller's topk_xl_init<K, false> follows. Out of line: three call sites share it, and the kernel sits close to
+// the kernel config buffer (see the top of this file).
+template <uint32_t K>
+__attribute__((noinline)) void stamp_tie_keys(uint32_t earlier, uint32_t later) {
+    // K' 512 never gets here: its rows past 32 chunks take the classic body, which does not split rows.
+    if constexpr (K != 512) {
+        topk_large_indices_stamp_tie_keys<K>(earlier, false /*ascending*/, false /*later*/);
+        topk_large_indices_stamp_tie_keys<K>(later, true /*ascending*/, true /*later*/);
+    }
+}
+
 // One word of the reader-to-compute mailbox.
 FORCE_INLINE uint32_t mailbox_word(uint32_t meta_cb, uint32_t word) { return read_tile_value(meta_cb, 0, word); }
 
@@ -360,6 +373,7 @@ FORCE_INLINE void reduce_segmented_row(
         if (segment != 0) {
             // Operand zero is descending and each later segment was rebuilt
             // ascending, satisfying the unfused bitonic merge precondition.
+            stamp_tie_keys<K>(accumulator_slot, base);
             topk_xl_init<K, false>();
             topk_xl_merge<K, false>(accumulator_slot);
             topk_xl_rebuild<K, false>(accumulator_slot, last_segment && final_ascending);
@@ -387,15 +401,17 @@ FORCE_INLINE void merge_landed_survivor(CircularBuffer& landing, uint32_t input_
     // The integer landing format leaves the FPU in int math; the rebuild transposes need the float path.
     reconfig_data_format_srca(input_cb);
 
+    // The partner reduced the row's second half, so every landed position follows ours.
+    stamp_tie_keys<K>(survivor_slot, incoming_slot);
     topk_xl_init<K, false>();
     topk_xl_merge<K, false>(survivor_slot);
     topk_xl_rebuild<K, false>(survivor_slot, false);
 }
 
 // The fused join: both halves arrive fused ([bf16 value | u16 stamp], row-global stamps), so the fused compare
-// orders equal values by stamp exactly as one core reducing the whole row does. The unfused merge above compares
-// values only, which returned tied keys of a split row in a different order (#63408). Only a row of at most 32
-// chunks has unique stamps; the receiver then decodes the joined survivor once.
+// orders equal values by stamp exactly as one core reducing the whole row does. Only a row of at most 32 chunks has
+// unique stamps; the receiver then decodes the joined survivor once. A longer row joins unfused, above, with tie keys
+// standing in for the stamps (#63408 was the unkeyed unfused join returning tied keys in a different order).
 template <uint32_t K>
 FORCE_INLINE void merge_landed_fused_survivor(CircularBuffer& landing, uint32_t input_cb) {
     constexpr uint32_t survivor_tiles = 2 * tiles_per_sequence<K>;
@@ -525,6 +541,7 @@ FORCE_INLINE void reduce_split_segmented_row(
                 topk_xl_separate_indices_row_major_global_init();
                 topk_xl_separate_indices_row_major_global_base<K>(segment_slot, block * (max_fused_chunks * K));
             }
+            stamp_tie_keys<K>(accumulator_slot, segment_slot);
             topk_xl_init<K, false>();
             topk_xl_merge<K, false>(accumulator_slot);
             topk_xl_rebuild<K, false>(accumulator_slot, last_segment && final_ascending);
