@@ -163,6 +163,21 @@ on:
         type: string
         default: ""
         description: "Harbor prefix to use (empty for direct GHCR)"
+      use-nydus:
+        required: false
+        type: boolean
+        default: false
+        description: "Also run a parallel Nydus lazy-pull build job using <ci-build-tag>-nydus to compare build times and disk/network usage"
+      nydus-pull-source:
+        required: false
+        type: string
+        default: "ghcr"
+        description: "Registry source for build-artifact-nydus (ghcr or harbor)"
+      nydus-prefetch-all:
+        required: false
+        type: boolean
+        default: false
+        description: "Enable nydusd fs_prefetch.prefetch_all=true in build-artifact-nydus"
     outputs:
       ci-build-docker-image:
         description: >-
@@ -312,6 +327,21 @@ on:
         type: boolean
         default: true
         description: "Make resulting artifact available in the workflow"
+      use-nydus:
+        required: false
+        type: boolean
+        default: false
+        description: "Also run a parallel Nydus lazy-pull build job using <ci-build-tag>-nydus to compare build times and disk/network usage"
+      nydus-pull-source:
+        required: false
+        type: string
+        default: "ghcr"
+        description: "Registry source for build-artifact-nydus (ghcr or harbor)"
+      nydus-prefetch-all:
+        required: false
+        type: boolean
+        default: false
+        description: "Enable nydusd fs_prefetch.prefetch_all=true in build-artifact-nydus"
 
 jobs:
   # =============================================================================
@@ -496,6 +526,18 @@ jobs:
         working-directory: /work # https://github.com/actions/runner/issues/878
 
     steps:
+      - name: Record disk usage before build
+        run: |
+          df_summary() { df -h "$1" 2> /dev/null | awk 'NR==2 { printf "%s used / %s avail (%s)", $3, $4, $5 }'; }
+          DF_ROOT_BEFORE=$(df_summary /)
+          DF_WORK_BEFORE=$(df_summary /work)
+          echo "df -h before (/): ${DF_ROOT_BEFORE}"
+          echo "df -h before (/work): ${DF_WORK_BEFORE}"
+          {
+            echo "DF_ROOT_BEFORE=${DF_ROOT_BEFORE}"
+            echo "DF_WORK_BEFORE=${DF_WORK_BEFORE}"
+          } >> "$GITHUB_ENV"
+
       - name: Configure S3 ccache storage
         # Failing internal jobs draws attention immediately so we can fix them and make them fast.
         # Forks will never have secrets; don't fail the job for them, they'll just run slower
@@ -818,6 +860,23 @@ jobs:
             echo '</details>' >> $GITHUB_STEP_SUMMARY
           fi
 
+      - name: Record disk usage after build
+        run: |
+          df_summary() { df -h "$1" 2> /dev/null | awk 'NR==2 { printf "%s used / %s avail (%s)", $3, $4, $5 }'; }
+          DF_ROOT_AFTER=$(df_summary /)
+          DF_WORK_AFTER=$(df_summary /work)
+          echo "df -h after (/): ${DF_ROOT_AFTER}"
+          echo "df -h after (/work): ${DF_WORK_AFTER}"
+          {
+            echo "### Default build disk usage (${DISTRO} ${VERSION} ${{ inputs.build-type }})"
+            echo ""
+            echo "| Mount | df -h before | df -h after |"
+            echo "|---|---|---|"
+            echo "| \`/\` (container rootfs) | ${DF_ROOT_BEFORE:-n/a} | ${DF_ROOT_AFTER} |"
+            echo "| \`/work\` (workspace) | ${DF_WORK_BEFORE:-n/a} | ${DF_WORK_AFTER} |"
+            echo ""
+          } | tee -a "${GITHUB_STEP_SUMMARY:-/dev/null}"
+
       - name: ☁️ Upload packages
         if: ${{ inputs.publish-package }}
         uses: actions/upload-artifact@bbbca2ddaa5d8feaa63e36b76fdaad77386f024f # v7.0.0
@@ -964,3 +1023,282 @@ jobs:
       build-type: ${{ inputs.build-type || 'Release' }}
       runs-on: ${{ inputs['runs-on'] }}
       checkout-filter: ${{ inputs.checkout-filter }}
+
+  # Parallel opt-in Nydus build job (use-nydus: true): runs the same CMake configure
+  # + compile inside the <ci-build>-nydus lazy-pull container on the same runner pool
+  # so pull time, configure time, compile time, network rx, and disk usage can be
+  # compared directly against the standard Docker `build-artifact` job.
+  build-artifact-nydus:
+    if: ${{ always() && !failure() && !cancelled() && toJSON(inputs.use-nydus) == 'true' && inputs.use-artifacts-from-run == '' }}
+    continue-on-error: true
+    name: >-
+      🛠️ Build Nydus ${{ inputs.build-type }}
+      ${{ needs.parse-platform.outputs.distro }}
+      ${{ needs.parse-platform.outputs.version }}
+    needs: [parse-platform, build-docker-image]
+    timeout-minutes: 100
+    runs-on: ${{ inputs['runs-on'] }}
+    environment: ${{ github.ref == 'refs/heads/main' && 'mainline' || '' }}
+    env:
+      DISTRO: ${{ needs.parse-platform.outputs.distro }}
+      VERSION: ${{ needs.parse-platform.outputs.version }}
+      TOOLCHAIN: ${{ inputs.toolchain || needs.parse-platform.outputs.toolchain }}
+      CCACHE_S3_BUCKET: ccache
+      CCACHE_S3_PREFIX: tt-metal
+      CPM_S3_BUCKET: cpm
+      CPM_S3_PREFIX: cpm/tt-metal
+      CCACHE_S3_READONLY: "false"
+      CCACHE_S3_DEBUG: "false"
+    steps:
+      - name: ⬇️ Checkout Nydus scripts
+        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2 cachew: keep
+        timeout-minutes: 20
+        with:
+          fetch-depth: 1
+          sparse-checkout: |
+            .github/scripts/nydus
+            .github/actions/setup-nydus-snapshotter
+          sparse-checkout-cone-mode: false
+
+      - name: ⬇️ Checkout repo
+        uses: tenstorrent/tt-metal/.github/actions/cachew-checkout@7586e1e528b173057dbaa828c9ae1fa945fd2a9f # cachew checkout
+        timeout-minutes: 20
+        with:
+          submodules: recursive
+          path: work
+          ref: ${{ inputs.ref || github.sha }}
+          fetch-depth: ${{ inputs.fetch-depth }}
+          fetch-tags: true
+          filter: ${{ inputs.checkout-filter }}
+
+      - name: Login to GitHub Container Registry
+        uses: docker/login-action@c94ce9fb468520275223c153574b00df6fe4bcc9 # v3.7.0
+        with:
+          registry: https://ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Resolve Nydus ci-build image ref
+        id: refs
+        env:
+          RAW_IMAGE: >-
+            ${{
+              inputs.ci-build-docker-image != '' && inputs.ci-build-docker-image ||
+              needs.build-docker-image.outputs.ci-build-tag
+            }}
+          HARBOR_PREFIX: ${{ inputs.nydus-pull-source == 'harbor' && inputs.harbor-prefix || '' }}
+        run: |
+          set -euo pipefail
+          if [ -z "$RAW_IMAGE" ]; then
+            echo "::error::No ci-build docker image tag resolved"
+            exit 1
+          fi
+          if ! docker manifest inspect "${RAW_IMAGE}-nydus" > /dev/null 2>&1; then
+            echo "::error::${RAW_IMAGE}-nydus does not exist. Run build-all-docker-images.yaml (enable-nydus) on the same commit first."
+            exit 1
+          fi
+          echo "nydus=${HARBOR_PREFIX}${RAW_IMAGE}-nydus" >> "$GITHUB_OUTPUT"
+          if [ "${RUNNER_ENVIRONMENT:-}" = "github-hosted" ] && [ -d /mnt ]; then
+            echo "root=/mnt/nydus-ci" >> "$GITHUB_OUTPUT"
+          else
+            echo "root=/var/lib/nydus-ci" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Set up containerd + nydus-snapshotter
+        id: nydus
+        uses: ./.github/actions/setup-nydus-snapshotter
+        with:
+          root: ${{ steps.refs.outputs.root }}
+          prefetch-all: ${{ inputs.nydus-prefetch-all && 'true' || 'false' }}
+
+      - name: 📦 Compute CPM cache key
+        id: cpm-key
+        run: |
+          variant="tracy-${{ inputs.tracy && 'on' || 'off' }}-tttrain-${{ inputs.skip-tt-train && 'off' || 'on' }}"
+          echo "key=cpm-z9l-${variant}-${{ hashFiles(
+            'work/cmake/CPM.cmake',
+            'work/third_party/CMakeLists.txt',
+            'work/third_party/*.patch',
+            'work/tt_metal/third_party/CMakeLists.txt',
+            'work/tt_metal/third_party/tracy/cmake/CPM.cmake',
+            'work/tt_metal/third_party/tracy/cmake/vendor.cmake',
+            'work/tt_metal/third_party/umd/cmake/CPM.cmake',
+            'work/tt_metal/third_party/umd/third_party/CMakeLists.txt',
+            'work/tt-train/cmake/CPM.cmake',
+            'work/tt-train/cmake/dependencies.cmake') }}" >> "$GITHUB_OUTPUT"
+
+      - name: 🛠️ Pull Nydus ci-build image and compile
+        continue-on-error: true
+        timeout-minutes: 90
+        env:
+          NYDUS_REF: ${{ steps.refs.outputs.nydus }}
+          NYDUS_ROOT: ${{ steps.refs.outputs.root }}
+          CACHE_KEY: ${{ steps.cpm-key.outputs.key }}
+          AWS_ACCESS_KEY_ID: ${{ vars.GARAGE_S3_ACCESS_KEY_ID }}
+          AWS_SECRET_ACCESS_KEY: ${{ secrets.GARAGE_S3_SECRET_KEY }}
+          IS_FORK: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.repo.fork == true }}
+        run: |
+          set -euo pipefail
+          IFACE=$(awk '$2 == "00000000" { print $1; exit }' /proc/net/route 2> /dev/null || true)
+          rx_bytes() {
+            if [ -n "$IFACE" ] && [ -r "/sys/class/net/${IFACE}/statistics/rx_bytes" ]; then
+              cat "/sys/class/net/${IFACE}/statistics/rx_bytes"
+            else
+              echo 0
+            fi
+          }
+          now_ms() { date +%s%3N; }
+          dir_bytes() { sudo du -sx --block-size=1 "$@" 2> /dev/null | awk '{ s += $1 } END { print s + 0 }'; }
+          df_summary() { df -h "$1" 2> /dev/null | awk 'NR==2 { printf "%s used / %s avail (%s)", $3, $4, $5 }'; }
+          human() { numfmt --to=iec-i --suffix=B "${1:-0}" 2> /dev/null || echo "${1:-0}B"; }
+          secs() { awk -v ms="${1:-0}" 'BEGIN { printf "%.1f", ms / 1000 }'; }
+
+          DF_BEFORE=$(df_summary "$NYDUS_ROOT")
+          echo "df -h before (${NYDUS_ROOT}): ${DF_BEFORE}"
+          echo "::group::nydus: pull ${NYDUS_REF}"
+          rx0=$(rx_bytes)
+          t0=$(now_ms)
+          "$NYDUS_NERDCTL" --snapshotter nydus pull --quiet --platform linux/amd64 "$NYDUS_REF"
+          t1=$(now_ms)
+          rx1=$(rx_bytes)
+          echo "::endgroup::"
+
+          # Write the build script inside /work so quoting stays clean.
+          cat > work/.nydus-build.sh <<'BUILD_EOF'
+          #!/usr/bin/env bash
+          set -euo pipefail
+          mkdir -p /tmp/ccache
+          git config --global --add safe.directory /work
+          ccache -z || true
+
+          if [ "${IS_FORK}" != "true" ] && [ -n "${AWS_ACCESS_KEY_ID:-}" ] && [ -n "${AWS_SECRET_ACCESS_KEY:-}" ]; then
+            export AWS_DEFAULT_REGION=garage
+            export AWS_ENDPOINT_URL_S3="http://garage.garage.svc.cluster.local:3900"
+            export CCACHE_REMOTE_STORAGE="s3://${CCACHE_S3_BUCKET}|region=garage|prefix=${CCACHE_S3_PREFIX}|endpoint_url=${AWS_ENDPOINT_URL_S3}"
+            URL="${AWS_ENDPOINT_URL_S3}/${CPM_S3_BUCKET}/${CPM_S3_PREFIX}/${CACHE_KEY}.tar.zst"
+            http_code=$(curl -sS --retry 3 --retry-delay 2 --retry-connrefused --max-time 120 \
+              --aws-sigv4 "aws:amz:garage:s3" --user "${AWS_ACCESS_KEY_ID}:${AWS_SECRET_ACCESS_KEY}" \
+              -w '%{http_code}' -o .cpmcache.tar.zst "${URL}") || true
+            if [ "${http_code:-}" = "200" ]; then
+              echo "CPM cache HIT (${CACHE_KEY})"
+              tar -I 'zstd -T0' -xf .cpmcache.tar.zst
+            else
+              rm -f .cpmcache.tar.zst
+            fi
+          fi
+
+          t_cfg0=$(date +%s%3N)
+          build_args=(
+            "./build_metal.sh"
+            "--build-dir" "build"
+            "--build-type" "${BUILD_TYPE}"
+            "--toolchain-path" "${TOOLCHAIN}"
+            ${ARGS_FIXME}
+            "--enable-ccache"
+            "--configure-only"
+          )
+          [ "${USE_SYSTEM_SFPI}" = "true" ] && build_args+=("--use-system-sfpi")
+          [ "${BUILD_TRACY}" = "false" ] && build_args+=("--disable-profiler")
+          [ "${BUILD_DISTRIBUTED}" = "false" ] && build_args+=("--without-distributed")
+          [ "${BUILD_PROFILE}" = "true" ] && build_args+=("--enable-time-trace" "--disable-unity-builds")
+          [ "${BUILD_UMD_TESTS}" = "true" ] && build_args+=("--build-umd-tests")
+          [ "${ENABLE_LTO}" = "true" ] && build_args+=("--enable-lto")
+          echo "Running: ${build_args[*]}"
+          "${build_args[@]}"
+          t_cfg1=$(date +%s%3N)
+
+          cmake --build build --target install
+          t_cmp1=$(date +%s%3N)
+
+          ccache -sv || true
+          printf 'CONFIGURE_MS=%d\nCOMPILE_MS=%d\n' "$((t_cfg1 - t_cfg0))" "$((t_cmp1 - t_cfg1))" > /work/.nydus-build-timings.env
+          BUILD_EOF
+          chmod +x work/.nydus-build.sh
+
+          if [ "${{ inputs.skip-tt-train }}" = "true" ]; then
+            ARGS_FIXME="--build-metal-tests --build-ttnn-tests --build-programming-examples"
+          else
+            ARGS_FIXME="--build-all"
+          fi
+
+          PROXY_ARGS=()
+          for var in HTTP_PROXY HTTPS_PROXY NO_PROXY http_proxy https_proxy no_proxy; do
+            if [ -n "${!var:-}" ]; then
+              PROXY_ARGS+=(-e "${var}=${!var}")
+            fi
+          done
+
+          "$NYDUS_NERDCTL" --snapshotter nydus run --rm --net host --pull never \
+            --tmpfs /tmp \
+            -v "${{ github.workspace }}/work:/work" \
+            -w /work \
+            "${PROXY_ARGS[@]}" \
+            -e CCACHE_REMOTE_ONLY=true \
+            -e CCACHE_TEMPDIR=/tmp/ccache \
+            -e CCACHE_COMPRESS=true \
+            -e CCACHE_COMPRESSLEVEL=9 \
+            -e CCACHE_LOGFILE=/tmp/ccache.log \
+            -e CCACHE_BASEDIR=/work \
+            -e TRACY_NO_INVARIANT_CHECK=1 \
+            -e TRACY_NO_ISA_EXTENSIONS=1 \
+            -e CCACHE_S3_BUCKET="$CCACHE_S3_BUCKET" \
+            -e CCACHE_S3_PREFIX="$CCACHE_S3_PREFIX" \
+            -e CPM_S3_BUCKET="$CPM_S3_BUCKET" \
+            -e CPM_S3_PREFIX="$CPM_S3_PREFIX" \
+            -e CACHE_KEY="$CACHE_KEY" \
+            -e IS_FORK="$IS_FORK" \
+            -e AWS_ACCESS_KEY_ID="$AWS_ACCESS_KEY_ID" \
+            -e AWS_SECRET_ACCESS_KEY="$AWS_SECRET_ACCESS_KEY" \
+            -e BUILD_TYPE="${{ inputs.build-type }}" \
+            -e TOOLCHAIN="$TOOLCHAIN" \
+            -e ARGS_FIXME="$ARGS_FIXME" \
+            -e USE_SYSTEM_SFPI="${{ inputs.use-system-sfpi }}" \
+            -e BUILD_TRACY="${{ inputs.tracy }}" \
+            -e BUILD_DISTRIBUTED="${{ inputs.distributed }}" \
+            -e BUILD_PROFILE="${{ inputs.profile }}" \
+            -e BUILD_UMD_TESTS="${{ inputs.build-umd-tests }}" \
+            -e ENABLE_LTO="${{ inputs.enable-lto }}" \
+            "$NYDUS_REF" /work/.nydus-build.sh
+          t2=$(now_ms)
+          rx2=$(rx_bytes)
+
+          # shellcheck disable=SC1091
+          source work/.nydus-build-timings.env
+          DISK=$(dir_bytes "${NYDUS_ROOT}/containerd/io.containerd.content.v1.content" "${NYDUS_ROOT}/nydus")
+          DF_AFTER=$(df_summary "$NYDUS_ROOT")
+          echo "df -h after (${NYDUS_ROOT}): ${DF_AFTER}"
+
+          echo "::group::nydusd metrics"
+          if [ -n "${NYDUS_BIN_DIR:-}" ] && [ -x "${NYDUS_BIN_DIR}/nydusctl" ]; then
+            sudo find "${NYDUS_ROOT}/nydus/socket" -name api.sock 2> /dev/null | while read -r sock; do
+              echo "--- ${sock}"
+              sudo "${NYDUS_BIN_DIR}/nydusctl" --sock "$sock" metrics backend || true
+              sudo "${NYDUS_BIN_DIR}/nydusctl" --sock "$sock" metrics cache | head -n 6 || true
+            done || true
+          fi
+          echo "::endgroup::"
+
+          {
+            echo "### Nydus build timings (${DISTRO} ${VERSION} ${BUILD_TYPE:-${{ inputs.build-type }}}, prefetch-all=${{ inputs.nydus-prefetch-all && 'true' || 'false' }})"
+            echo ""
+            echo "| Pull time | Pull rx | Configure | Compile | Total container | Run rx (incl. ccache/CPM) | Nydus on disk | df -h before | df -h after |"
+            echo "|---|---|---|---|---|---|---|---|---|"
+            echo "| $(secs $((t1 - t0)))s | $(human $((rx1 - rx0))) | $(secs "$CONFIGURE_MS")s | $(secs "$COMPILE_MS")s | $(secs $((t2 - t1)))s | $(human $((rx2 - rx1))) | $(human "$DISK") | ${DF_BEFORE} | ${DF_AFTER} |"
+            echo ""
+            echo "Image: \`${NYDUS_REF}\`"
+          } | tee -a "${GITHUB_STEP_SUMMARY:-/dev/null}"
+
+      - name: Stop nydus-snapshotter and clean up
+        if: ${{ always() }}
+        env:
+          NYDUS_ROOT: ${{ steps.refs.outputs.root }}
+          NYDUS_LOG_DIR: ${{ runner.temp }}/nydus-build-logs
+        run: .github/scripts/nydus/snapshotter-down.sh
+
+      - name: Upload Nydus build logs
+        if: ${{ always() }}
+        uses: actions/upload-artifact@bbbca2ddaa5d8feaa63e36b76fdaad77386f024f # v7.0.0
+        with:
+          name: nydus-build-logs-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/nydus-build-logs
+          if-no-files-found: ignore

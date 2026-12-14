@@ -1,0 +1,164 @@
+name: "Convert Docker images to Nydus"
+# =============================================================================
+# Converts already-pushed GHCR images to Nydus (RAFS v6, lazy-pull) with
+# nydusify and pushes each one next to its source as "<tag>-nydus". The source
+# tag (zstd OCI) is never modified. Images whose -nydus tag already exists are
+# skipped, so re-running is cheap; tags are content-addressed, so an existing
+# -nydus tag is already up to date unless the source was force-rebuilt.
+#
+# Fail-soft: both jobs use continue-on-error, so a Nydus problem never fails
+# the calling workflow (build-all-docker-images.yaml) or its consumers.
+#
+# Tool versions: .github/scripts/nydus/versions.sh
+# Docs: dockerfile/README.md, "Nydus (lazy-pull) images"
+# =============================================================================
+
+on:
+  workflow_call:
+    inputs:
+      images:
+        required: true
+        type: string
+        description: "Canonical ghcr.io image refs with tags, whitespace/newline separated; empty entries ignored"
+      force:
+        required: false
+        type: boolean
+        default: false
+        description: "Re-convert even if the -nydus tag already exists (use after a force rebuild)"
+      runs-on:
+        required: false
+        type: string
+        default: "ubuntu-latest"
+        description: "Runner label for conversion jobs (needs Docker + ~2x image size of free disk)"
+  workflow_dispatch:
+    inputs:
+      images:
+        required: true
+        type: string
+        description: "Space-separated ghcr.io/<this repo>/... image refs with tags"
+      force:
+        required: false
+        type: boolean
+        default: false
+        description: "Re-convert even if the -nydus tag already exists"
+
+permissions:
+  contents: read
+  packages: write
+
+jobs:
+  plan:
+    name: "📋 Plan Nydus conversion"
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    continue-on-error: true
+    outputs:
+      matrix: ${{ steps.plan.outputs.matrix }}
+      count: ${{ steps.plan.outputs.count }}
+    steps:
+      - name: Login to GitHub Container Registry
+        uses: docker/login-action@c94ce9fb468520275223c153574b00df6fe4bcc9 # v3.7.0
+        with:
+          registry: https://ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Select images that need a Nydus variant
+        id: plan
+        env:
+          IMAGES: ${{ inputs.images }}
+          FORCE: ${{ inputs.force }}
+          REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          # Only refs under this repository's GHCR namespace with an explicit tag are
+          # accepted (the input is free text on workflow_dispatch).
+          REPO_LC=$(echo "$REPO" | tr '[:upper:]' '[:lower:]')
+          PATTERN="^ghcr\.io/${REPO_LC//./\\.}/[a-z0-9._/-]+:[A-Za-z0-9._-]+$"
+
+          declare -A SEEN=()
+          TODO='[]'
+          {
+            echo "### Nydus conversion plan"
+            echo ""
+            echo "| Image | Decision |"
+            echo "|---|---|"
+          } >> "$GITHUB_STEP_SUMMARY"
+          # Split on any whitespace without glob expansion.
+          read -r -d '' -a REFS <<< "$IMAGES" || true
+          for ref in "${REFS[@]}"; do
+            [ -n "${SEEN[$ref]:-}" ] && continue
+            SEEN[$ref]=1
+            if ! [[ "$ref" =~ $PATTERN ]]; then
+              echo "::warning::Nydus: ignoring '${ref}' (not a tagged ghcr.io/${REPO_LC}/... ref)"
+              echo "| \`${ref}\` | ignored (invalid ref) |" >> "$GITHUB_STEP_SUMMARY"
+              continue
+            fi
+            if [[ "$ref" == *-nydus ]]; then
+              continue
+            fi
+            if ! docker manifest inspect "$ref" > /dev/null 2>&1; then
+              echo "::warning::Nydus: source image not in registry, skipping: ${ref}"
+              echo "| \`${ref}\` | skipped (source missing) |" >> "$GITHUB_STEP_SUMMARY"
+              continue
+            fi
+            if [ "$FORCE" != "true" ] && docker manifest inspect "${ref}-nydus" > /dev/null 2>&1; then
+              echo "Nydus variant exists: ${ref}-nydus"
+              echo "| \`${ref}\` | -nydus exists |" >> "$GITHUB_STEP_SUMMARY"
+              continue
+            fi
+            # Short display name: last path component + first 12 chars of the tag.
+            name="${ref##*/}"
+            name="${name%%:*}:$(echo "${ref##*:}" | cut -c1-12)"
+            TODO=$(jq -c --arg ref "$ref" --arg name "$name" '. + [{ref: $ref, name: $name}]' <<< "$TODO")
+            echo "| \`${ref}\` | **convert** |" >> "$GITHUB_STEP_SUMMARY"
+          done
+
+          COUNT=$(jq 'length' <<< "$TODO")
+          echo "Images to convert: ${COUNT}"
+          echo "count=${COUNT}" >> "$GITHUB_OUTPUT"
+          echo "matrix=$(jq -c '{include: .}' <<< "$TODO")" >> "$GITHUB_OUTPUT"
+
+  convert:
+    name: "🐳 Nydus ${{ matrix.name }}"
+    needs: [plan]
+    if: ${{ !cancelled() && needs.plan.outputs.count != '' && needs.plan.outputs.count != '0' }}
+    runs-on: ${{ inputs.runs-on || 'ubuntu-latest' }}
+    timeout-minutes: 60
+    continue-on-error: true
+    strategy:
+      fail-fast: false
+      max-parallel: 8
+      matrix: ${{ fromJson(needs.plan.outputs.matrix) }}
+    steps:
+      - name: ⬇️ Checkout Nydus scripts
+        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2 cachew: keep
+        timeout-minutes: 20
+        with:
+          fetch-depth: 1
+          sparse-checkout: .github/scripts/nydus
+          sparse-checkout-cone-mode: false
+
+      - name: Login to GitHub Container Registry
+        uses: docker/login-action@c94ce9fb468520275223c153574b00df6fe4bcc9 # v3.7.0
+        with:
+          registry: https://ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Install pinned nydusify / nydus-image
+        run: |
+          set -euo pipefail
+          .github/scripts/nydus/install.sh "${RUNNER_TEMP}/nydus" convert
+          echo "NYDUS_BIN_DIR=${RUNNER_TEMP}/nydus/bin" >> "$GITHUB_ENV"
+
+      - name: Convert ${{ matrix.ref }}
+        env:
+          IMAGE_REF: ${{ matrix.ref }}
+          NYDUS_FORCE: ${{ inputs.force }}
+          NYDUS_WORK_DIR: ${{ runner.temp }}/nydusify
+        run: |
+          set -euo pipefail
+          df -h "$RUNNER_TEMP" | tail -1
+          .github/scripts/nydus/convert-images.sh "$IMAGE_REF"
+          df -h "$RUNNER_TEMP" | tail -1

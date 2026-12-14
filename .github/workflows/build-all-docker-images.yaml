@@ -10,6 +10,9 @@ name: "Build all Docker images"
 # It should be called once at the start of the pipeline (e.g., by merge-gate.yaml),
 # and all subsequent jobs should use the pre-built images via the outputs.
 #
+# With enable-nydus, every runtime image also gets a lazy-pull Nydus variant
+# "<tag>-nydus" (convert-docker-images-nydus.yaml). Fail-soft; outputs unchanged.
+#
 # NAMING CONVENTION: Outputs use "ubuntu-XXXX-*-tag" format to distinguish
 # platform-specific images. These map to build-artifact.yaml inputs like:
 #   ci-build-docker-image: ${{ needs.docker-images.outputs.ubuntu-2204-ci-build-tag }}
@@ -46,6 +49,14 @@ on:
         type: string
         default: "tt-ubuntu-light"
         description: "Runner label for the Harbor health check job"
+      enable-nydus:
+        required: false
+        type: boolean
+        # Off for workflow_call so merge-gate and other callers do not wait on the
+        # conversion jobs (a called workflow finishes only when all its jobs do).
+        # On by default for manual runs.
+        default: false
+        description: "Also publish a lazy-pull Nydus variant (<tag>-nydus) of every runtime image (fail-soft)"
     outputs:
       # Ubuntu 22.04 images (from build-docker-artifact platform=Ubuntu 22.04)
       ubuntu-2204-ci-build-light-tag:
@@ -128,6 +139,11 @@ on:
         type: boolean
         default: true
         description: "Prewarm built images into Harbor from GHCR"
+      enable-nydus:
+        required: false
+        type: boolean
+        default: true
+        description: "Also publish a lazy-pull Nydus variant (<tag>-nydus) of every runtime image (fail-soft)"
 
 permissions:
   contents: read
@@ -342,6 +358,40 @@ jobs:
       tool-tags: ${{ needs.build-tools.outputs.tool-tags }}
       platform-data: ${{ needs.preflight.outputs.platform-2404-data }}
     secrets: inherit
+
+  # Publish a Nydus (lazy-pull) variant "<tag>-nydus" next to every runtime image.
+  # Tool and Python venv images are deliberately excluded: they are FROM scratch
+  # artifact images consumed only as bake contexts (COPY --from), never run as
+  # containers, and BuildKit cannot consume Nydus images as build contexts.
+  # Fail-soft: the called workflow's jobs use continue-on-error. Images that were
+  # not (re)built still get converted if their -nydus tag is missing; existing
+  # -nydus tags are skipped unless force-rebuild is set.
+  nydus-convert:
+    name: "Nydus variants"
+    needs: [preflight, build-2204, build-2404, build-llk]
+    if: ${{ always() && !cancelled() && inputs.enable-nydus && needs.preflight.result == 'success' }}
+    uses: ./.github/workflows/convert-docker-images-nydus.yaml
+    with:
+      force: ${{ inputs.force-rebuild == true }}
+      images: |
+        ${{ needs.build-2204.outputs.ci-build-light-tag }}
+        ${{ needs.build-2204.outputs.ci-build-tag }}
+        ${{ needs.build-2204.outputs.ci-test-light-tag }}
+        ${{ needs.build-2204.outputs.ci-test-tag }}
+        ${{ needs.build-2204.outputs.dev-light-tag }}
+        ${{ needs.build-2204.outputs.dev-tag }}
+        ${{ needs.build-2204.outputs.basic-dev-tag }}
+        ${{ needs.build-2204.outputs.basic-ttnn-runtime-tag }}
+        ${{ needs.build-2204.outputs.manylinux-tag }}
+        ${{ needs.build-2404.outputs.ci-build-light-tag }}
+        ${{ needs.build-2404.outputs.ci-build-tag }}
+        ${{ needs.build-2404.outputs.ci-test-light-tag }}
+        ${{ needs.build-2404.outputs.ci-test-tag }}
+        ${{ needs.build-2404.outputs.dev-light-tag }}
+        ${{ needs.build-2404.outputs.dev-tag }}
+        ${{ needs.build-2404.outputs.basic-dev-tag }}
+        ${{ needs.build-2404.outputs.basic-ttnn-runtime-tag }}
+        ${{ needs.preflight.outputs.llk-ci-tag }}
 
   # Prewarm Harbor cache after image-producing jobs complete
   prewarm-cache:
