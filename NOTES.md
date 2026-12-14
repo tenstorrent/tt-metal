@@ -1,3 +1,24 @@
+# Task 1803: land full-sound on the split recipe (continues task 1783)
+
+State at 16:35 PST 12-13 (run 7101, 3 compactions).
+
+- Landing condition: only on the owner's or the serving project's word that voice clips run the card file
+  (10Eros_Max_8stepTurbo_v1.0_ref2va_orthfix) on the split recipe. Not on record at 16:35 PST: no push without it.
+- Step (1) done: 283b61174aeb. `_denoise_refine(..., lowres_first_pass=False)`; `_denoise_and_decode` passes
+  `isinstance(first_pass, tuple)`. The keyword is not `after_lowres`: `_denoise` already takes that one.
+  Tests: `-k "soundtrack or voice_request or refine_pass"` 35 passed. On the base pipeline (ad70ee324507, same file as
+  3eac3ce13fc9) `-k "soundtrack or decodes_its_refine_passs_sound"`: 2 failed, 2 passed. Failing ids:
+  `test_a_voice_request_decodes_its_refine_passs_sound_only_after_a_lowres_first_pass[env1-False]` (AssertionError,
+  line 746) and `test_the_refine_pass_of_a_soundtrack_request_with_no_lowres_stage_keeps_the_first_passs_sound`
+  (AssertionError, line 1051).
+- Step (2) open: one helper for the low-res keyframe block (frame job about 2978-3002, ref2va about 3120-3133 and
+  3184-3203 of pipeline_minimax_h3.py). `git grep` found no helper for it; it reuses `hold_first_keyframe`,
+  `lowres_noise_rows`, `prepare_keyframe_image`.
+- Then: land branch `<branch>-land` from origin/ltx-rt (608e213b7de3) with af29dda7adec, 264031bf5552, 6555128dbd4f,
+  3eac3ce13fc9, 283b61174aeb and the step (2) commit; `ttp checks --target origin/ltx-rt`; `ttp slop`; the ponytail
+  lane (opus) on that head into `$TTP_RUN_DIR/ponytail.json`; `ttp push --detach` only with the word; then the note
+  to sulphur with the request keys and the rows of task 1783.
+
 # Task 1783: ErosMax split recipe (2 small + 2 full) with a voice reference
 
 State at 14:05 PST 12-13 (run 7052, 7 compactions so far: from the 8th finish the step at hand and hand off).
