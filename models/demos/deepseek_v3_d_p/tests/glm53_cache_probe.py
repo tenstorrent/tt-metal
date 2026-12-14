@@ -166,16 +166,24 @@ def dump_window(root, kv, index, mesh, config, depth, ordinal, chunk, hidden, ve
     values = kv.unpack_host(data.view(torch.float8_e4m3fn)).float()
     assert values.shape == (depth, chunk, 576)
     offset = start // stripes
-    sliced = index[:, :, offset : offset + local, :]
-    keys = striped_cache_to_host(sliced, mesh, 0).float()
+
+    def read_slot(tensor):
+        # Only the tiny sample is sliced to L1, never the entire prefix.
+        sliced = ttnn.slice(
+            tensor, [0, 0, offset, 0], [1, 1, offset + local, 128], [1, 1, 1, 1], memory_config=ttnn.L1_MEMORY_CONFIG
+        )
+        result = striped_cache_to_host(sliced, mesh, 0).float()
+        if tensor.dtype == ttnn.bfloat4_b:
+            widened = ttnn.typecast(sliced, ttnn.bfloat8_b)
+            torch.testing.assert_close(striped_cache_to_host(widened, mesh, 0).float(), result, rtol=0, atol=0)
+        return result
+
+    keys = torch.cat([read_slot(t) for t in index])
     assert keys.shape == (full_indexer_rank(config, depth), chunk, 128)
-    if index.dtype == ttnn.bfloat4_b:
-        widened = ttnn.typecast(sliced, ttnn.bfloat8_b)
-        torch.testing.assert_close(striped_cache_to_host(widened, mesh, 0).float(), keys, rtol=0, atol=0)
     if verify_short:
         # Only the two-chunk smoke may read a whole cache to audit the window alignment.
-        assert index.shape[2] == 2 * local
-        for tensor, window in ((kv, values), (index, keys)):
+        assert index[0].shape[2] == 2 * local
+        for tensor, window in [(kv, values)] + [(t, keys[i : i + 1]) for i, t in enumerate(index)]:
             all_rows, count = gather_cache_natural(tensor, mesh, True, 0)
             assert count == stripes
             expected = all_rows.reshape(len(window), stripes, 2, local, -1)[:, :, ordinal - 1]
