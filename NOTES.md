@@ -1,5 +1,32 @@
 # Task 1803: land full-sound on the split recipe (continues task 1783)
 
+## State at 16:55 PST 12-13 (run 7101, 4 compactions) - read this first
+
+The coordinator's update of 16:35 PST lifted the gate: the landing goes ahead now, as a per-job path. Its steps:
+1 heads-up to sulphur (done, note 7d71f3e90bf8e7ca), 2 fixes + off key (done), 3 land branch + checks + lane,
+4 one device job on the landing head on yyz2-d30u08 (body 570 s at most; last FastH3 job there told for about
+19:30 PST), 5 `ttp push` + `ttp note 'landed: <sha> split recipe with a voice, per-job path'`, 6 note to sulphur
+(reply to 7eef679da47e66ff) + `ttp note 'SENT split + voice: <id>'` + `ttp note 'ROWS split + voice ceiling: <rows>'`.
+Obligation o887: `ttp obligation progress o887 "<evidence>"`, at the end `ttp obligation receipt o887 "<evidence>"`.
+
+- Code on the task branch: 283b61174aeb (own sound only after a low-res first pass), 74a32b70536b (the split is a
+  voice job's own path: a reference request with no soundtrack runs one pass; `MINIMAX_H3_REFINE_SOUND=off` keeps the
+  low-res stage's sound, a bad value is refused; one helper `_lowres_keyframe_rows`).
+- Land branch `ttp/t1803-continue-land-full-sound-on-the-split-re-land` from origin/ltx-rt 608e213b7de3, head
+  **e02886fb1dad** (6 code commits, no conflict, 378 added lines). Both test files: 191 passed on the task head.
+- self_check, base = pipeline of 283b61174aeb with the new policy and tests:
+  `-k "decodes_its_refine_passs_sound or bad_refine_sound or no_split_keys_or_no_voice or returns_its_own_sound"`
+  5 failed, 3 passed: `...only_after_a_lowres_first_pass[env1-forwards1-False]`,
+  `test_a_request_with_a_bad_refine_sound_key_is_refused_before_any_device_work`,
+  `test_a_reference_request_with_no_split_keys_or_no_voice_runs_its_one_pass[env1-False]` and `[env2-False]`,
+  `test_the_refine_pass_of_a_request_with_a_reference_soundtrack_returns_its_own_sound`.
+- Never `git checkout <rev> -- <file>` with uncommitted work in that file: it cost 5 minutes at 16:48 PST (the blob
+  came back from the loose objects).
+- Next: on the land branch `ttp checks --target origin/ltx-rt --detach`, `ttp slop --diff origin/ltx-rt..HEAD`, the
+  ponytail lane (opus) on e02886fb1dad, then the device job (set-up of jobs 5 and 6 below), push, notes.
+
+## Earlier state (16:35 PST)
+
 State at 16:35 PST 12-13 (run 7101, 3 compactions).
 
 - Landing condition: only on the owner's or the serving project's word that voice clips run the card file
