@@ -17,6 +17,27 @@ The launcher runs `$TT_METAL_HOME/build/test/tt_metal/tt_fabric/fabric_unit_test
 Running the binary directly (without `tt-run`) skips every `InterDomain.*` case with "needs two MPI sub-contexts".
 gtest counts a skip as a pass, so a direct run proves nothing.
 
+### Host protocol tests
+
+`domain_protocol.hpp` is shared by the fabric fixture and `InterDomainProtocol.*` in `single_host_mp_tests`.
+Every connection attempt consumes a sequence starting at 1, including a retry with unchanged mesh epochs.
+Lifecycle events carry the sequence and sender epoch. Record headers carry the sequence, both epochs in domain
+order, record kind and count. The reopening side sends `Up` once before exchanging records, without waiting for a reply.
+
+Run the MPI checks without opening devices. The four-rank suite includes the transport cancellation tests.
+Together these runs cover every split of two, four and five ranks into two nonempty domains, including 1+1,
+1+3, 2+2 and 3+2.
+
+```bash
+export TT_METAL_HOME="$PWD"
+cmake --build build --target single_host_mp_tests
+bash tests/tt_metal/multihost/run_single_host_multi_process_tests.sh
+for ranks in 2 5; do
+    tests/tt_metal/multihost/mpirun_wrapper.sh --with-ft ulfm -np "$ranks" \
+        build/test/tt_metal/single_host_mp_tests --gtest_filter='InterDomainProtocol.*'
+done
+```
+
 ## Launch
 
 ```bash
@@ -129,8 +150,8 @@ A run passes only if all of these hold:
 4. For `AllAtOnce` on a domain of more than one chip, each round logs `... <n> links match VC2's routes ...` with
    `n > 0`.
 5. For `TEST=PeerRestart`, each domain 0 rank logs mesh epochs 1 and 2. Domain 1 stays at epoch 1. Both domains
-   check traffic in rounds 0 and 1. Check for `no disconnect from the peer, forcing` in the rank logs. That warning
-   means a disconnect timed out even if the routers reached `DRAIN` and the test passed.
+   check traffic in rounds 0 and 1 with sequences 1 and 2 respectively. Check for `no disconnect from the peer, forcing`
+   in the rank logs. That warning means a disconnect timed out even if the routers reached `DRAIN` and the test passed.
 
 On failure the script prints the failing ranks (`failed rank <r>: domain .. mesh .. (host rank .., devices ..)`),
 untagged `tt-run` output, and both domain logs. Files in `<OUT>`:

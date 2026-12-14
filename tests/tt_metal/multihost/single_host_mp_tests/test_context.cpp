@@ -5,7 +5,10 @@
 #include <tt-metalium/mesh/multihost/distributed_context.hpp>
 #include <gtest/gtest.h>
 #include <numeric>
+#include <stdexcept>
 #include <thread>
+
+#include "tt_metal/tt_fabric/inter_domain/domain_protocol.hpp"
 
 namespace {
 using Rank = tt::tt_metal::distributed::multihost::Rank;
@@ -339,6 +342,135 @@ TEST(DistributedContextExtraTest, ReceiveRacingCancellationPreservesSequence) {
         }
     }
 }
+
+namespace tt::tt_fabric::inter_domain_test {
+namespace {
+
+// Split a host job into two contiguous domains with both meshes at epoch one.
+DomainProtocol split_domains(const ContextPtr& world, int first_size) {
+    const int rank = *world->rank();
+    const int domain = rank < first_size ? 0 : 1;
+    return DomainProtocol{
+        .world = world,
+        .local = world->split(Color{domain}, Key{rank}),
+        .peer_leader = Rank{domain == 0 ? first_size : 0},
+        .domain = static_cast<uint32_t>(domain),
+        .epoch = 1};
+}
+
+TEST(InterDomainProtocol, ExchangeByDomain) {
+    const auto& world = DistributedContext::get_current_world();
+    const int size = *world->size();
+    ASSERT_GE(size, 2);
+    for (int first_size = 1; first_size < size; ++first_size) {
+        SCOPED_TRACE(first_size);
+        auto protocol = split_domains(world, first_size);
+        protocol.begin_attempt();
+        protocol.announce(Lifecycle::Up);
+        const auto empty = protocol.all_gather_by_domain<int>(RecordKind::Ports, {});
+        EXPECT_TRUE(empty.first.empty());
+        EXPECT_TRUE(empty.second.empty());
+
+        const int rank = *world->rank();
+        const std::vector<int> mine(rank + 1, rank);
+        std::array<std::vector<int>, 2> expected;
+        for (int r = 0; r < size; ++r) {
+            auto& records = expected[r >= first_size];
+            records.insert(records.end(), r + 1, r);
+        }
+        const auto [local, peer] = protocol.all_gather_by_domain<int>(RecordKind::Receivers, mine);
+        EXPECT_EQ(local, expected[protocol.domain]);
+        EXPECT_EQ(peer, expected[1 - protocol.domain]);
+        protocol.announce(Lifecycle::Disconnected);
+
+        protocol.begin_attempt();
+        if (protocol.domain == 0) {
+            ++protocol.epoch;
+            protocol.announce(Lifecycle::Up, Reply::None);
+        } else {
+            ++protocol.peer_epoch;
+            EXPECT_TRUE(protocol.await(Lifecycle::Up));
+        }
+        const auto rejoined = protocol.all_gather_by_domain<int>(
+            RecordKind::Ports, protocol.domain == 0 ? ttsl::Span<const int>{} : ttsl::Span<const int>{mine});
+        if (protocol.domain == 0) {
+            EXPECT_TRUE(rejoined.first.empty());
+            EXPECT_EQ(rejoined.second, peer);
+        } else {
+            EXPECT_EQ(rejoined.first, local);
+            EXPECT_TRUE(rejoined.second.empty());
+        }
+        protocol.announce(Lifecycle::Connected);
+    }
+}
+
+TEST(InterDomainProtocol, DrainLateEventBeforeTagReuse) {
+    const auto& world = DistributedContext::get_current_world();
+    ASSERT_GE(*world->size(), 2);
+    auto protocol = split_domains(world, 1);
+    protocol.begin_attempt();
+    if (protocol.domain == 1) {
+        auto expired = protocol;
+        expired.timeout = std::chrono::seconds::zero();
+        EXPECT_FALSE(expired.await(Lifecycle::Leaving));
+    }
+    world->barrier();
+    if (protocol.domain == 0) {
+        protocol.announce(Lifecycle::Leaving, Reply::None);
+    } else {
+        EXPECT_TRUE(protocol.await(Lifecycle::Leaving));
+    }
+    world->barrier();
+
+    for (uint32_t sequence = 2; sequence <= 32; ++sequence) {
+        protocol.begin_attempt();
+        EXPECT_EQ(protocol.sequence, sequence);
+        if (protocol.domain == 0) {
+            protocol.announce(Lifecycle::Leaving, Reply::None);
+        } else {
+            auto racing = protocol;
+            racing.timeout = std::chrono::seconds::zero();
+            if (!racing.await(Lifecycle::Leaving)) {
+                EXPECT_TRUE(protocol.await(Lifecycle::Leaving));
+            }
+        }
+        protocol.announce(Lifecycle::Disconnected);
+    }
+}
+
+TEST(InterDomainProtocol, RejectMismatchedIdentities) {
+    const auto& world = DistributedContext::get_current_world();
+    ASSERT_GE(*world->size(), 2);
+    auto protocol = split_domains(world, 1);
+    protocol.begin_attempt();
+    protocol.begin_attempt();
+    for (auto [sequence, epoch] : {std::pair{1u, 1u}, {3u, 1u}, {2u, 2u}}) {
+        auto mismatch = protocol;
+        if (protocol.domain == 0) {
+            mismatch.sequence = sequence;
+            mismatch.epoch = epoch;
+            mismatch.announce(Lifecycle::Up, Reply::None);
+        } else {
+            EXPECT_THROW((void)mismatch.await(Lifecycle::Up), std::runtime_error);
+        }
+        EXPECT_THROW(mismatch.all_gather_by_domain<int>(RecordKind::Ports, {}), std::runtime_error);
+    }
+    auto wrong_second_epoch = protocol;
+    if (protocol.domain == 1) {
+        ++wrong_second_epoch.epoch;
+    }
+    EXPECT_THROW(wrong_second_epoch.all_gather_by_domain<int>(RecordKind::Ports, {}), std::runtime_error);
+
+    const auto kind = protocol.domain == 0 ? RecordKind::Ports : RecordKind::Receivers;
+    EXPECT_THROW(protocol.all_gather_by_domain<int>(kind, {}), std::runtime_error);
+
+    protocol.begin_attempt();
+    protocol.announce(Lifecycle::Up);
+    EXPECT_NO_THROW(protocol.all_gather_by_domain<int>(RecordKind::Ports, {}));
+}
+
+}  // namespace
+}  // namespace tt::tt_fabric::inter_domain_test
 
 // -----------------------------------------------------------------------------
 // Communicator management ------------------------------------------------------
