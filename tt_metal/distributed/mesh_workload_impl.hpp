@@ -310,8 +310,11 @@ public:
     // one they were set for. Every enqueue / capture path reads them through this, which first brings them up to
     // date: applies the program's pending drops (Metal 2.0 Program::set_program_run_args /
     // Program::update_program_run_args), removes fields no device has a value of, and bumps values_version only if the
-    // values differ from the last commit.
-    const PerDeviceRuntimeArgs* per_device_runtime_args(const MeshCoordinateRange& program_range);
+    // values differ from the last commit. With `commit_changed_devices_only` (for fan-out, whose workers read the
+    // committed values), the commit writes only the devices whose values changed; otherwise it copies them whole, which
+    // costs less on one thread.
+    const PerDeviceRuntimeArgs* per_device_runtime_args(
+        const MeshCoordinateRange& program_range, bool commit_changed_devices_only = false);
     // Applies the pending drops of the program at `program_range` to its per-device args (Metal 2.0 programs).
     void apply_per_device_run_arg_drops(const MeshCoordinateRange& program_range);
 

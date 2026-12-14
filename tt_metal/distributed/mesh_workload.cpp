@@ -555,6 +555,32 @@ bool equals_committed(const PerDeviceRuntimeArgsField& field) {
     }
     return true;
 }
+
+// Commits `field`'s values in one pass, writing only the devices whose words or presence changed: threads that read
+// the committed values (the dispatch workers) keep the cache lines of the others. Returns whether the effective values
+// changed (as !equals_committed before the commit).
+bool commit_changed_devices(PerDeviceRuntimeArgsField& field) {
+    if (field.committed_present.size() != field.present.size() ||
+        field.committed_values.size() != field.values.size()) {
+        field.committed_values = field.values;
+        field.committed_present = field.present;
+        return true;
+    }
+    bool changed = false;
+    for (size_t index = 0; index < field.present.size(); index++) {
+        if (field.committed_present[index] != field.present[index]) {
+            field.committed_present[index] = field.present[index];
+            changed = true;
+        }
+        const auto values = field.values.begin() + index * field.num_words;
+        const auto committed = field.committed_values.begin() + index * field.num_words;
+        if (!std::equal(values, values + field.num_words, committed)) {
+            std::copy_n(values, field.num_words, committed);
+            changed |= field.present[index] != 0;
+        }
+    }
+    return changed;
+}
 }  // namespace
 
 void MeshWorkloadImpl::apply_per_device_run_arg_drops(const MeshCoordinateRange& program_range) {
@@ -635,7 +661,8 @@ void MeshWorkloadImpl::set_per_device_named_runtime_args(
     per_device->dirty = true;
 }
 
-const PerDeviceRuntimeArgs* MeshWorkloadImpl::per_device_runtime_args(const MeshCoordinateRange& program_range) {
+const PerDeviceRuntimeArgs* MeshWorkloadImpl::per_device_runtime_args(
+    const MeshCoordinateRange& program_range, bool commit_changed_devices_only) {
     if (per_device_runtime_args_.empty()) {
         return nullptr;
     }
@@ -692,7 +719,9 @@ const PerDeviceRuntimeArgs* MeshWorkloadImpl::per_device_runtime_args(const Mesh
             continue;
         }
         field->dirty = false;
-        if (!equals_committed(*field)) {
+        if (commit_changed_devices_only) {
+            changed |= commit_changed_devices(*field);
+        } else if (!equals_committed(*field)) {
             field->committed_values = field->values;
             field->committed_present = field->present;
             changed = true;

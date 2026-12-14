@@ -493,6 +493,11 @@ void FDMeshCommandQueue::enqueue_mesh_workload(MeshWorkload& mesh_workload, bool
         return;
     }
 
+    // Write all devices, and the go signals to unused ones, in one parallel_for. Single-device programs are updated by
+    // their worker, the rest here.
+    const bool fan_out_writes = mesh_device_->impl().metal_env().get_rtoptions().get_workload_fan_out() &&
+                                mesh_device_->impl().get_devices().size() > 1;
+
     // Per-device runtime args: validate and resolve every program's before any queue state changes or anything is
     // written, so an error leaves the queue as it was.
     struct ResolvedProgramArgs {
@@ -504,7 +509,8 @@ void FDMeshCommandQueue::enqueue_mesh_workload(MeshWorkload& mesh_workload, bool
     per_device_runtime_args.clear();
     if (mesh_workload.impl().has_per_device_runtime_args()) {
         for (auto& [device_range, program] : mesh_workload.get_programs()) {
-            if (const auto* per_device = mesh_workload.impl().per_device_runtime_args(device_range)) {
+            if (const auto* per_device = mesh_workload.impl().per_device_runtime_args(
+                    device_range, /*commit_changed_devices_only=*/fan_out_writes)) {
                 per_device_runtime_args.push_back(ResolvedProgramArgs{
                     &device_range,
                     per_device,
@@ -597,10 +603,6 @@ void FDMeshCommandQueue::enqueue_mesh_workload(MeshWorkload& mesh_workload, bool
         !tt::tt_metal::getDeviceProfilerState(mesh_device_->impl().metal_env()) && TracyIsConnected;
 #endif
 
-    // Write all devices, and the go signals to unused ones, in one parallel_for. Single-device programs are updated by
-    // their worker, the rest here.
-    const bool fan_out_writes = mesh_device_->impl().metal_env().get_rtoptions().get_workload_fan_out() &&
-                                mesh_device_->impl().get_devices().size() > 1;
     if (fan_out_writes) {
         program_writes_.clear();
         program_write_device_ids_.clear();
