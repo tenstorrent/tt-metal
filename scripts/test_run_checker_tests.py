@@ -156,6 +156,16 @@ def test_import_checkers_watch_the_shared_loader():
         assert _files_regex(hook_id).search("scripts/python_imports.py"), hook_id
 
 
+def test_ttnn_import_hooks_scan_changed_files():
+    for hook_id in (
+        "check-unit-tests-do-not-import-models",
+        "check-ttnn-tests-do-not-import-shared-helpers",
+    ):
+        body = _hook_body(hook_id)
+        assert "pass_filenames: true" in body
+        assert "pass_filenames: false" not in body
+
+
 def test_torch_imports_hook_matches_ttnn_python_and_checker():
     """The torch-import hook's `files` filter matches ttnn/ttnn/*.py and its own script."""
     body = _hook_body("check-torch-imports-in-ttnn")

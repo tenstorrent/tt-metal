@@ -7,15 +7,20 @@
 Import these from tt_py_test_utils_common. The models.common and models.perf paths are shims.
 ``from models import perf`` loads that same shim package.
 A dotted name counts only where its root is bound to the models package or one of these shims.
+
+With filenames, only those files are checked. This is what pre-commit passes.
+With no filenames, or when this script or the shared loader is among them, every tests/ttnn file is scanned.
 """
 
 import ast
 import sys
 from pathlib import Path
 
+from python_imports import SCRIPT as _SHARED_LOADER
 from python_imports import iter_static_imports, parse_failure, parse_python, read_python_bytes, static_import
 
 _REPO_ROOT = Path(__file__).resolve().parents[1]
+_SCRIPT = Path(__file__).resolve()
 _TTNN_TESTS = _REPO_ROOT / "tests" / "ttnn"
 # models.perf is only re-export shims. The models.common names are the helpers that moved.
 _FORBIDDEN_MODULES = (
@@ -378,17 +383,41 @@ def violations_in(path):
     return [f"{rel}:{lineno}: {statement}" for lineno, statement in violations_in_tree(tree)]
 
 
+def _repo_path(arg):
+    path = Path(arg)
+    if not path.is_absolute():
+        path = _REPO_ROOT / path
+    return path
+
+
+def _requests_full_audit(argv):
+    triggers = {_SCRIPT, _SHARED_LOADER}
+    for arg in argv:
+        try:
+            if _repo_path(arg).resolve() in triggers:
+                return True
+        except OSError:
+            continue
+    return False
+
+
+def _scoped_argv(argv):
+    # No paths, or a checker path, selects the whole tree.
+    if not argv or _requests_full_audit(argv):
+        return []
+    return argv
+
+
 def paths_to_check(argv):
+    argv = _scoped_argv(argv)
     if not argv:
         return sorted(_TTNN_TESTS.rglob("*.py"))
     selected = []
     for arg in argv:
-        path = Path(arg)
-        if not path.is_absolute():
-            path = _REPO_ROOT / path
+        path = _repo_path(arg)
         try:
             path.resolve().relative_to(_TTNN_TESTS.resolve())
-        except ValueError:
+        except (ValueError, OSError):
             continue
         if path.is_file() and path.suffix == ".py":
             selected.append(path)
@@ -396,6 +425,7 @@ def paths_to_check(argv):
 
 
 def main(argv):
+    scoped = _scoped_argv(argv)
     violations = []
     for path in paths_to_check(argv):
         violations.extend(violations_in(path))
@@ -404,7 +434,10 @@ def main(argv):
         for violation in violations:
             print(violation)
         return 1
-    print("No shared-helper models imports found under tests/ttnn/.")
+    if scoped:
+        print("No shared-helper models imports found in the given files.")
+    else:
+        print("No shared-helper models imports found under tests/ttnn/.")
     return 0
 
 

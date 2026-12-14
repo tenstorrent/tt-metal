@@ -83,3 +83,82 @@ def test_shared_helper_checker_uses_the_shared_loader(tmp_path, monkeypatch):
 
     assert helpers.violations_in(bom) == ["tests/ttnn/bom.py:1: import models.common.utility_functions"]
     assert helpers.violations_in(perf) == ["tests/ttnn/perf.py:1: from models import perf"]
+
+
+def _checker_paths(repo, checker):
+    script = repo / "scripts" / os.path.basename(checker.__file__)
+    loader = repo / "scripts" / "python_imports.py"
+    script.parent.mkdir(exist_ok=True)
+    script.write_text("# checker\n", encoding="utf-8")
+    loader.write_text("# loader\n", encoding="utf-8")
+    return script, loader
+
+
+def test_unit_checker_scans_changed_files_unless_the_checker_changed(tmp_path, monkeypatch, capsys):
+    repo = _repo(tmp_path)
+    unit_tests = repo / "tests" / "ttnn" / "unit_tests"
+    keep = unit_tests / "keep.py"
+    keep.write_text("x = 1\n", encoding="utf-8")
+    script, loader = _checker_paths(repo, unit)
+    monkeypatch.setattr(unit, "_REPO_ROOT", repo)
+    monkeypatch.setattr(unit, "_UNIT_TESTS", unit_tests)
+    monkeypatch.setattr(unit, "_SCRIPT", script.resolve())
+    monkeypatch.setattr(unit, "_SHARED_LOADER", loader.resolve())
+
+    assert unit.main([]) == 0
+    assert "under tests/ttnn/unit_tests/" in capsys.readouterr().out
+
+    other = unit_tests / "other.py"
+    other.write_text("import models.demos\n", encoding="utf-8")
+    outside = repo / "tests" / "ttnn" / "integration.py"
+    outside.write_text("import models.demos\n", encoding="utf-8")
+    notes = unit_tests / "notes.txt"
+    notes.write_text("import models.demos\n", encoding="utf-8")
+
+    assert unit.paths_to_check([str(keep)]) == [keep]
+    assert unit.paths_to_check(["tests/ttnn/unit_tests/keep.py"]) == [keep]
+    assert unit.paths_to_check([str(outside), str(notes)]) == []
+    assert unit.main([str(keep)]) == 0
+    assert "in the given files." in capsys.readouterr().out
+
+    full = sorted(unit_tests.rglob("*.py"))
+    assert unit.paths_to_check([]) == full
+    assert unit.paths_to_check(["scripts/check_unit_tests_do_not_import_models.py"]) == full
+    assert unit.paths_to_check([str(loader)]) == full
+    assert unit.paths_to_check([str(keep), "scripts/python_imports.py"]) == full
+    assert unit.main([]) == 1
+    assert "import models.demos" in capsys.readouterr().out
+
+
+def test_shared_helper_checker_scans_changed_files_unless_the_checker_changed(tmp_path, monkeypatch, capsys):
+    repo = _repo(tmp_path)
+    tests = repo / "tests" / "ttnn"
+    keep = tests / "keep.py"
+    keep.write_text("x = 1\n", encoding="utf-8")
+    script, loader = _checker_paths(repo, helpers)
+    monkeypatch.setattr(helpers, "_REPO_ROOT", repo)
+    monkeypatch.setattr(helpers, "_TTNN_TESTS", tests)
+    monkeypatch.setattr(helpers, "_SCRIPT", script.resolve())
+    monkeypatch.setattr(helpers, "_SHARED_LOADER", loader.resolve())
+
+    assert helpers.main([]) == 0
+    assert capsys.readouterr().out.strip().endswith("under tests/ttnn/.")
+
+    other = tests / "unit_tests" / "other.py"
+    other.write_text("import models.perf\n", encoding="utf-8")
+    outside = repo / "models" / "x.py"
+    outside.parent.mkdir()
+    outside.write_text("import models.perf\n", encoding="utf-8")
+
+    assert helpers.paths_to_check([str(keep)]) == [keep]
+    assert helpers.paths_to_check(["tests/ttnn/keep.py"]) == [keep]
+    assert helpers.paths_to_check([str(outside)]) == []
+    assert helpers.main(["tests/ttnn/keep.py"]) == 0
+    assert "in the given files." in capsys.readouterr().out
+
+    full = sorted(tests.rglob("*.py"))
+    assert helpers.paths_to_check([]) == full
+    assert helpers.paths_to_check(["scripts/check_ttnn_tests_do_not_import_shared_helpers.py"]) == full
+    assert helpers.paths_to_check([str(script), str(keep)]) == full
+    assert helpers.main([str(other)]) == 1
+    assert "import models.perf" in capsys.readouterr().out

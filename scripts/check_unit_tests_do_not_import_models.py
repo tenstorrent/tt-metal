@@ -5,14 +5,19 @@
 """Reject models.demos and models.tt_transformers imports under tests/ttnn/unit_tests.
 
 Integration tests may import those packages. A unit test that needs a model config inlines it.
+
+With filenames, only those files are checked. This is what pre-commit passes.
+With no filenames, or when this script or the shared loader is among them, every unit test is scanned.
 """
 
 import sys
 from pathlib import Path
 
+from python_imports import SCRIPT as _SHARED_LOADER
 from python_imports import iter_static_imports, parse_failure, parse_python, read_python_bytes
 
 _REPO_ROOT = Path(__file__).resolve().parents[1]
+_SCRIPT = Path(__file__).resolve()
 _UNIT_TESTS = _REPO_ROOT / "tests" / "ttnn" / "unit_tests"
 _FORBIDDEN = ("models.demos", "models.tt_transformers")
 
@@ -50,17 +55,41 @@ def violations_in(path):
     return found
 
 
+def _repo_path(arg):
+    path = Path(arg)
+    if not path.is_absolute():
+        path = _REPO_ROOT / path
+    return path
+
+
+def _requests_full_audit(argv):
+    triggers = {_SCRIPT, _SHARED_LOADER}
+    for arg in argv:
+        try:
+            if _repo_path(arg).resolve() in triggers:
+                return True
+        except OSError:
+            continue
+    return False
+
+
+def _scoped_argv(argv):
+    # No paths, or a checker path, selects the whole tree.
+    if not argv or _requests_full_audit(argv):
+        return []
+    return argv
+
+
 def paths_to_check(argv):
+    argv = _scoped_argv(argv)
     if not argv:
         return sorted(_UNIT_TESTS.rglob("*.py"))
     selected = []
     for arg in argv:
-        path = Path(arg)
-        if not path.is_absolute():
-            path = _REPO_ROOT / path
+        path = _repo_path(arg)
         try:
             path.resolve().relative_to(_UNIT_TESTS.resolve())
-        except ValueError:
+        except (ValueError, OSError):
             continue
         if path.is_file() and path.suffix == ".py":
             selected.append(path)
@@ -68,6 +97,7 @@ def paths_to_check(argv):
 
 
 def main(argv):
+    scoped = _scoped_argv(argv)
     violations = []
     for path in paths_to_check(argv):
         violations.extend(violations_in(path))
@@ -76,7 +106,10 @@ def main(argv):
         for violation in violations:
             print(violation)
         return 1
-    print("No models.demos or models.tt_transformers imports found under tests/ttnn/unit_tests/.")
+    if scoped:
+        print("No models.demos or models.tt_transformers imports found in the given files.")
+    else:
+        print("No models.demos or models.tt_transformers imports found under tests/ttnn/unit_tests/.")
     return 0
 
 

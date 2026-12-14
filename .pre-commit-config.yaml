@@ -127,8 +127,8 @@ repos:
       name: Forbid ttnn unit tests from importing demo and transformer model packages
       entry: python3 scripts/check_unit_tests_do_not_import_models.py
       language: system
-      pass_filenames: false
-      # Editing the script or the shared loader rescans every unit test.
+      pass_filenames: true
+      # Changed files are scanned as given. Editing the script or the shared loader rescans every unit test.
       files: ^(tests/ttnn/unit_tests/.*\.py|scripts/check_unit_tests_do_not_import_models\.py|scripts/python_imports\.py)$
 - repo: local
   hooks:
@@ -136,8 +136,8 @@ repos:
       name: Forbid tests/ttnn from importing shared helpers through models
       entry: python3 scripts/check_ttnn_tests_do_not_import_shared_helpers.py
       language: system
-      pass_filenames: false
-      # Editing the script or the shared loader rescans every tests/ttnn file.
+      pass_filenames: true
+      # Changed files are scanned as given. Editing the script or the shared loader rescans every tests/ttnn file.
       files: ^(tests/ttnn/.*\.py|scripts/check_ttnn_tests_do_not_import_shared_helpers\.py|scripts/python_imports\.py)$
 - repo: local
   hooks:
