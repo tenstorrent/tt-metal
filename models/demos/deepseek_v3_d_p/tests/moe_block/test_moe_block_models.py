@@ -530,6 +530,7 @@ def test_moe_block_perf(case, mesh_device, device_params):
         failures = []
         for op in BLOCK_OPS:
             if not t[op]:
+                failures.append(f"PERF {case.id} {op}: no traced samples")
                 continue
             lower, upper = baselines[op] * (1 - margins[op]), baselines[op] * (1 + margins[op])
             print(
@@ -540,7 +541,7 @@ def test_moe_block_perf(case, mesh_device, device_params):
         failures = [f for f in failures if f]
         assert_perf_gate(
             not failures,
-            f'{len(failures)} perf number(s) outside their band (BLOCK_US["{case.id}"], '
+            f'{len(failures)} perf number(s) missing or outside their band (BLOCK_US["{case.id}"], '
             f"BAND_MARGINS):\n" + "\n".join(failures),
         )
         return
