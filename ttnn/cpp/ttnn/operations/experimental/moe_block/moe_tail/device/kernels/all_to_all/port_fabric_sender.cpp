@@ -117,7 +117,9 @@ void kernel_main() {
                     // (my rows' row_tile in the destination's output)
                     const uint32_t row_tile_first_page = (my_position * owned_row_tiles + row_tile) * block_tiles;
                     uint32_t sent = live_runs;
-                    for_each_run(block_tiles, link, [&](uint32_t run_first_page, uint32_t pages) {
+                    BankRuns bank_runs{block_tiles, link};
+                    uint32_t run_first_page, pages;
+                    while (bank_runs.next(run_first_page, pages)) {
                         ++sent;
                         const bool signal = sent % kArrivalIncrementEvery == 0 || sent == runs;
                         cb_wait_front(CB_PORT_STAGING, packet_pages * (unflushed + 1));
@@ -151,7 +153,7 @@ void kernel_main() {
                             cb_pop_front(CB_PORT_STAGING, kFlushRuns * packet_pages);
                             unflushed = 0;
                         }
-                    });
+                    }
                 }
                 live_runs += per_row;
             }
