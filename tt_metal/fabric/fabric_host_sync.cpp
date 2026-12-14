@@ -79,20 +79,38 @@ struct CancelOnExit {
     std::span<const RequestPtr> reqs;
 };
 
-std::optional<SteadyClock::time_point> compute_warn_time(
+std::string format_hard_timeout(std::chrono::milliseconds hard_timeout) {
+    if (hard_timeout > std::chrono::milliseconds{0}) {
+        return fmt::format("{} ms", hard_timeout.count());
+    }
+    return "none";
+}
+
+std::optional<SteadyClock::time_point> compute_deadline(
     SteadyClock::time_point start, const FabricHostSyncConfig& config) {
-    if (config.warn_timeout > std::chrono::milliseconds{0} && config.warn_timeout < config.hard_timeout) {
-        return start + config.warn_timeout;
+    if (config.hard_timeout > std::chrono::milliseconds{0}) {
+        return start + config.hard_timeout;
     }
     return std::nullopt;
 }
 
-// Polls all requests until every one completes or `deadline` is reached. Returns true if all completed.
+std::optional<SteadyClock::time_point> compute_warn_time(
+    SteadyClock::time_point start, const FabricHostSyncConfig& config) {
+    if (config.warn_timeout <= std::chrono::milliseconds{0}) {
+        return std::nullopt;
+    }
+    if (config.hard_timeout > std::chrono::milliseconds{0} && config.warn_timeout >= config.hard_timeout) {
+        return std::nullopt;
+    }
+    return start + config.warn_timeout;
+}
+
+// Polls all requests until every one completes or `deadline` (if set) is reached. Returns true if all completed.
 // Invokes `on_warn()` once if `warn_at` is set and reached before `deadline`.
 template <typename OnWarn>
 bool poll_all_requests(
     std::span<const RequestPtr> reqs,
-    SteadyClock::time_point deadline,
+    std::optional<SteadyClock::time_point> deadline,
     std::optional<SteadyClock::time_point> warn_at,
     std::chrono::milliseconds poll_interval,
     OnWarn&& on_warn) {
@@ -112,7 +130,7 @@ bool poll_all_requests(
 
         // Exit if the deadline has been reached
         const auto now = SteadyClock::now();
-        if (now >= deadline) {
+        if (deadline.has_value() && now >= *deadline) {
             return false;
         }
 
@@ -122,15 +140,17 @@ bool poll_all_requests(
             warned = true;
         }
 
-        // Sleep for the poll interval, or the remaining time if it's less than the poll interval
-        std::this_thread::sleep_until(std::min(now + poll_interval, deadline));
+        // Sleep for the poll interval, or the remaining time until deadline if shorter
+        const auto next_wake =
+            deadline.has_value() ? std::min(now + poll_interval, *deadline) : (now + poll_interval);
+        std::this_thread::sleep_until(next_wake);
     }
 }
 
 void sync_as_root(
     const DistributedContext& ctx, int world_size, std::string_view phase_name, const FabricHostSyncConfig& config) {
     const auto start = SteadyClock::now();
-    const auto deadline = start + config.hard_timeout;
+    const auto deadline = compute_deadline(start, config);
     const auto warn_at = compute_warn_time(start, config);
     const int peer_count = world_size - 1;
 
@@ -152,13 +172,13 @@ void sync_as_root(
         }
         log_warning(
             tt::LogFabric,
-            "Fabric host sync ({}): still waiting after {} ms for {}/{} peer(s): {} (hard timeout: {} ms)",
+            "Fabric host sync ({}): still waiting after {} ms for {}/{} peer(s): {} (hard timeout: {})",
             phase_name,
             elapsed_ms_since(start).count(),
             missing.size(),
             peer_count,
             format_rank_list(missing),
-            config.hard_timeout.count());
+            format_hard_timeout(config.hard_timeout));
     });
 
     // If not all peers have arrived at the barrier, throw and report the missing ranks
@@ -219,7 +239,7 @@ void sync_as_root(
 void sync_as_peer(
     const DistributedContext& ctx, int my_rank, std::string_view phase_name, const FabricHostSyncConfig& config) {
     const auto start = SteadyClock::now();
-    const auto deadline = start + config.hard_timeout;
+    const auto deadline = compute_deadline(start, config);
     const auto warn_at = compute_warn_time(start, config);
 
     // Create recv and send requests. Post the receive before the send so the release buffer is ready before rank 0 can
@@ -235,11 +255,11 @@ void sync_as_peer(
         log_warning(
             tt::LogFabric,
             "Fabric host sync ({}): rank {} still waiting after {} ms for release from rank 0 "
-            "(either rank 0 has not arrived or is waiting on another peer; hard timeout: {} ms)",
+            "(either rank 0 has not arrived or is waiting on another peer; hard timeout: {})",
             phase_name,
             my_rank,
             elapsed_ms_since(start).count(),
-            config.hard_timeout.count());
+            format_hard_timeout(config.hard_timeout));
     });
 
     // If the receive request is still active, we have not heard back from rank 0 in time so we throw.
@@ -269,8 +289,13 @@ void sync_as_peer(
 void sync_fabric_hosts(
     const DistributedContext& ctx, std::string_view phase_name, const FabricHostSyncConfig& config) {
     TT_FATAL(
-        config.hard_timeout > std::chrono::milliseconds{0},
-        "Fabric host sync ({}): hard_timeout ({} ms) must be positive",
+        config.warn_timeout >= std::chrono::milliseconds{0},
+        "Fabric host sync ({}): warn_timeout ({} ms) must be non-negative",
+        phase_name,
+        config.warn_timeout.count());
+    TT_FATAL(
+        config.hard_timeout >= std::chrono::milliseconds{0},
+        "Fabric host sync ({}): hard_timeout ({} ms) must be non-negative",
         phase_name,
         config.hard_timeout.count());
     TT_FATAL(

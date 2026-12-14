@@ -477,9 +477,9 @@ class RunTimeOptions {
     // To be used for NUMA node based thread binding
     bool numa_based_affinity = false;
 
-    // Fabric router sync timeout configuration (in milliseconds)
+    // Fabric pre-router-sync barrier timeout configuration (in milliseconds)
     // If not set, fabric code will use its own default
-    std::optional<uint32_t> fabric_router_sync_timeout_ms = std::nullopt;
+    std::optional<uint32_t> fabric_pre_router_sync_barrier_timeout_ms = std::nullopt;
 
     // User override for fabric kernel compiler optimization level
     // If not set, automatic selection is used (O3 when VC1 inactive, Os when VC1 active)
@@ -1189,7 +1189,9 @@ public:
 
     uint32_t get_quasar_noc_api_version() const { return quasar_noc_api_version; }
 
-    std::optional<uint32_t> get_fabric_router_sync_timeout_ms() const { return fabric_router_sync_timeout_ms; }
+    std::optional<uint32_t> get_fabric_pre_router_sync_barrier_timeout_ms() const {
+        return fabric_pre_router_sync_barrier_timeout_ms;
+    }
 
     std::optional<tt_metal::KernelBuildOptLevel> get_fabric_kernel_opt_level() const { return fabric_kernel_opt_level; }
     void set_fabric_kernel_opt_level(std::optional<tt_metal::KernelBuildOptLevel> opt_level) {

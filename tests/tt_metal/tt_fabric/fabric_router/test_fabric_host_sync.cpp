@@ -54,15 +54,22 @@ TEST(FabricHostSyncTest, SingleHostContextIsNoOp) {
     EXPECT_NO_THROW(sync_fabric_hosts(single_host_ctx, "single-host", kConfig));
 }
 
-TEST(FabricHostSyncTest, RejectsNonPositiveTimeoutsAndPollInterval) {
+TEST(FabricHostSyncTest, RejectsInvalidTimeoutsAndPollInterval) {
     const SingleHostContext single_host_ctx;
+
+    EXPECT_NO_THROW(sync_fabric_hosts(
+        single_host_ctx,
+        "zero-timeouts",
+        {.warn_timeout = std::chrono::milliseconds{0},
+         .hard_timeout = std::chrono::milliseconds{0},
+         .poll_interval = std::chrono::milliseconds{5}}));
 
     EXPECT_THROW(
         sync_fabric_hosts(
             single_host_ctx,
-            "zero-hard-timeout",
-            {.warn_timeout = std::chrono::milliseconds{0},
-             .hard_timeout = std::chrono::milliseconds{0},
+            "negative-warn-timeout",
+            {.warn_timeout = std::chrono::milliseconds{-1},
+             .hard_timeout = std::chrono::milliseconds{100},
              .poll_interval = std::chrono::milliseconds{5}}),
         std::runtime_error);
 

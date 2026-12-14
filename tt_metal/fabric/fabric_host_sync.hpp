@@ -12,9 +12,10 @@
 namespace tt::tt_fabric {
 
 struct FabricHostSyncConfig {
-    std::chrono::milliseconds warn_timeout{};
-    std::chrono::milliseconds hard_timeout{};
-    std::chrono::milliseconds poll_interval{};
+    // 0 disables the corresponding timeout (hard_timeout == 0 waits indefinitely).
+    std::chrono::milliseconds warn_timeout{std::chrono::seconds{120}};
+    std::chrono::milliseconds hard_timeout{std::chrono::seconds{300}};
+    std::chrono::milliseconds poll_interval{std::chrono::milliseconds{10}};
 };
 
 // Synchronizes all ranks in `ctx`, creating a barrier that all ranks must pass through before proceeding.
@@ -30,13 +31,13 @@ struct FabricHostSyncConfig {
 //     rank N --Ready-->/  (waits for    \--> Proceed --> rank N
 //                          all peers)
 //
-// - If `config.warn_timeout` elapses while waiting, logs a warning (rank 0 lists the missing
-//   peers; non-root ranks report waiting on rank 0).
-// - If `config.hard_timeout` elapses, cancels pending requests and throws (rank 0 names the
-//   missing peers).
+// - If `config.warn_timeout > 0` and elapses while waiting (before `hard_timeout`, if set),
+//   logs a warning (rank 0 lists the missing peers; non-root ranks report waiting on rank 0).
+// - If `config.hard_timeout > 0` and elapses, cancels pending requests and throws (rank 0 names
+//   the missing peers). A `hard_timeout` of 0 disables the hard timeout (waits indefinitely).
 // - No-op when `ctx.size() <= 1`.
 void sync_fabric_hosts(
     const tt::tt_metal::distributed::multihost::DistributedContext& ctx,
     std::string_view phase_name,
-    const FabricHostSyncConfig& config);
+    const FabricHostSyncConfig& config = {});
 }  // namespace tt::tt_fabric
