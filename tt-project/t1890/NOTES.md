@@ -263,7 +263,7 @@ interior capture on v6 through the broker), else the exact change to ltx-rt-mac.
   `cmp1890.py .../v6 .../v6s > out/cmp-v6-v6s.json`; rows into rows1890.json; box hours for job 200 (140 s);
   note 2 to ltx-rt-mac (`ttp note --reply 6efd183ceb90cfcc`); result.json.
 
-## State at 06:58 PST 12-14 (run 7383, closing: all three parts read, hand-off written)
+## State at 06:50 PST 12-14 (run 7383, closing: all three parts read, hand-off written)
 
 - Part C on the device is read. Fetch of job 200's dump: 27 of 34 files (all the read needs) sha256-equal to its meta.json; the
   rest are the per-token Q / K rows over 60 MB (left on the box) and three block-047 files the read does not use.
