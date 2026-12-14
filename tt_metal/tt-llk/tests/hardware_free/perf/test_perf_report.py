@@ -300,6 +300,27 @@ def test_l1_to_l1_uninit_on_unpack_alone_four_trisc():
     assert tile_loop[stat_column(prefix, MEAN)] == 60
 
 
+def test_l1_to_l1_uninit_on_pack_alone_four_trisc():
+    data = ProfilerData(
+        pd.concat(
+            [
+                _parallel_events(
+                    [("unpack", 100, 105), ("pack", 155, 160), ("sfpu", 110, 150)]
+                ),
+                _uninit_events([("pack", 170, 200)]),
+            ],
+            ignore_index=True,
+        )
+    )
+
+    result = _stats_l1_to_l1(data)
+    prefix = PerfRunType.L1_TO_L1.name
+    uninit = result[result[MARKER] == "UNINIT"].iloc[0]
+    assert uninit[stat_column(prefix, MEAN)] == 30
+    assert uninit[stat_column(f"{prefix}[FPU]", MEAN)] == 30
+    assert pd.isna(uninit[stat_column(f"{prefix}[SFPU]", MEAN)])
+
+
 def test_l1_to_l1_uninit_on_unpack_alone_three_trisc():
     data = ProfilerData(
         pd.concat(
