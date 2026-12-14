@@ -83,3 +83,12 @@ Next, in this order:
    matmul program; device job ..."`; serving note `ttp note --reply 7879e336769ab439` (draft:
    `tt-project/t1913/note-serving.txt`); short follow-up to ltx-rt-mac with the landed sha and the head's rows.
 4. tp-commit broker files, land1 rows, notes; `tp-commit --check`; result.json (`no_push`: landed by own `ttp push`).
+
+## State at 13:46 PST (after compaction 6)
+- Job 332 still runs (ends by about 13:51 PST). At 13:44:54 PST: 3 of 5 `case_done` (randn60800, randn60801 78.8 s, randn800).
+- New reader: `tt-project/t1913/collect-land1.sh` (cwd = project root; read only on the box). It copies `loc.jsonl` to
+  `tt-project/t1913/land1.loc.jsonl` and compares the AB / OWN / SAVED lines (task 1909's `rows1909.py`) with job 317's
+  (`tt-project/t1909/proj1.loc.jsonl`). The "before" lines are unequal by design (the old 1D program at 60800 / 60801);
+  the bar is `COMPARE identical to job 317`, `case_done 5` and `after-lines not equal: 0`.
+- Next: when `t1913-job2.rc` exists, run the reader; then steps 2-4 of "State at 13:43 PST" (push, superseded, landed note,
+  serving note, ltx-rt-mac follow-up, tp-commit of broker files + land1 rows, result.json).
