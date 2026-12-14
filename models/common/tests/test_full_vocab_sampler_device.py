@@ -118,5 +118,34 @@ def test_full_vocab_sampler_device(mesh_device):
         for device_tokens in ttnn.get_device_tensors(output):
             ids = ttnn.to_torch(device_tokens).flatten().tolist()
             assert ids[0] == left and 0 <= ids[1] < 64 and ids[2:] == [0] * 30
+
+        if mesh_device.get_num_devices() == 8:
+            # Exercise the plugin's logprobs=0 route. Put the entire candidate
+            # set on the last shard and compute the score at the actual global ID.
+            scores.fill_(-128)
+            scores[..., -128:] = levels
+            host = ttnn.from_torch(scores, dtype=ttnn.bfloat8_b, layout=ttnn.TILE_LAYOUT, mesh_mapper=shard)
+            ttnn.copy_host_to_device_tensor(host, logits)
+            reference = scores[0, 0].log_softmax(dim=-1)
+            for k in (64, 65, 0):
+                for report in (False, True):
+                    params = SamplingParams(
+                        temperature=[1.0] * 32, top_k=k, top_p=1.0, enable_log_probs=report, num_logprobs=0
+                    )
+                    sampler.reset_sampling_params(format_sampling_params(params, 32, full_vocab=True))
+                    full.prepare(list(range(32)), None)
+                    output, log_probs = sampler.sample(logits, tt_out_tok=feedback, enable_trace=True)
+                    ttnn.synchronize_device(mesh_device)
+                    ids = ttnn.to_torch(ttnn.get_device_tensors(output)[0]).flatten().long()
+                    assert torch.all((ids >= vocab - 128) & (ids < vocab))
+                    if not report:
+                        assert log_probs is None
+                        without_scores = ids.clone()
+                    else:
+                        assert torch.equal(ids, without_scores)
+                        expected = reference[torch.arange(32), ids]
+                        for replica in ttnn.get_device_tensors(log_probs):
+                            actual = ttnn.to_torch(replica).flatten().float()
+                            torch.testing.assert_close(actual, expected, rtol=0, atol=0.06)
     finally:
         sampler.reset_trace()
