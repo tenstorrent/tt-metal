@@ -17,8 +17,10 @@ import pytest
 import torch
 
 from models.common.multimedia_store.reader import FetchRequest, Missing, StoreUnavailable
+from models.demos.common.prefill.media.fetch import fetch_media, image_rows
 from models.demos.common.prefill.media.plan import plan_media_splice
 from models.demos.common.prefill.media.stub_keys import stub_media_key
+from models.demos.common.prefill.media.stub_reader import StubEmbeddingReader
 from models.demos.common.prefill.prefill_chunk import MediaRef, PrefillChunk
 from models.demos.common.prefill.runners.runner_utils import SP_AXIS, TP_AXIS
 from models.demos.deepseek_v3_d_p.tests.kimi_k3.media_helpers import (
@@ -27,8 +29,7 @@ from models.demos.deepseek_v3_d_p.tests.kimi_k3.media_helpers import (
     assert_placeholder_positions,
     chip_major_positions,
 )
-from models.demos.deepseek_v3_d_p.tt.kimi_k3.media_splice import KimiMediaSplice, fetch_media
-from models.demos.deepseek_v3_d_p.tt.kimi_k3.media_stub_reader import StubEmbeddingReader
+from models.demos.deepseek_v3_d_p.tt.kimi_k3.media_splice import KimiMediaSplice
 from models.experimental.kimi_k3_moonvit_v2.service import format as service_format
 
 PLACEHOLDER = PLACEHOLDER_TOKEN_ID
@@ -144,7 +145,9 @@ def test_media_manifest_holds_every_image_a_forward_can_carry(expect_error):
         raw = pack_forward_metadata(chunks, forward_chunks, refs, max_refs)
         assert decode_media_refs(raw, forward_chunks, max_refs) == refs
         hidden = 8
-        _, rows_of, failed = fetch_media(StubEmbeddingReader(hidden), hidden, refs)
+        _, rows_of, failed = fetch_media(
+            StubEmbeddingReader(service_format, hidden), refs, image_rows(service_format, hidden)
+        )
         assert failed == {}
         plan = plan_media_splice(refs, chunks, rows_of, sp=sp, chunk_local=chunk // sp, by_position=True)
         assert int(plan.is_img.sum()) == forward_chunks * sum(image_tokens)
@@ -241,7 +244,7 @@ def test_4x4_device_test_setup_crosses_the_chunk_boundary():
 
 def test_stub_reader_matches_the_encoder_layout(expect_error):
     hidden = 16
-    reader = StubEmbeddingReader(hidden)
+    reader = StubEmbeddingReader(service_format, hidden)
     key = stub_media_key(4, 1)
     buf = reader.fetch(key)
     assert service_format.Header.read(buf).kind == "image"
@@ -259,18 +262,18 @@ def test_stub_reader_matches_the_encoder_layout(expect_error):
     with expect_error(StoreUnavailable, "closed"):
         reader.fetch(key)
 
-    fresh = StubEmbeddingReader(hidden)
+    fresh = StubEmbeddingReader(service_format, hidden)
     bad = bytearray(16 + hidden * 2)
     struct.pack_into("<B15x", bad, 0, 1)
     foreign = SimpleNamespace(fetch_batch=lambda reqs: [memoryview(bad)])
     with expect_error(ValueError, "unknown media kind"):
-        fetch_media(foreign, hidden, [MediaRef(0, 0, 1, b"k" * 32)])
+        fetch_media(foreign, [MediaRef(0, 0, 1, b"k" * 32)], image_rows(service_format, hidden))
     # Every ref is checked against its value up front, not only the refs plan_media_splice asks for.
     with expect_error(ValueError, "stored value has 4 tokens"):
-        fetch_media(fresh, hidden, [MediaRef(0, 0, 4, key), MediaRef(1, 0, 8, key)])
+        fetch_media(fresh, [MediaRef(0, 0, 4, key), MediaRef(1, 0, 8, key)], image_rows(service_format, hidden))
     # Without a chunk failure sink, a key's error is raised.
     with expect_error(Missing, (b"k" * 32).hex()):
-        fetch_media(fresh, hidden, [MediaRef(0, 0, 1, b"k" * 32)])
+        fetch_media(fresh, [MediaRef(0, 0, 1, b"k" * 32)], image_rows(service_format, hidden))
     # The stub's fetch_batch fails only the request it can't serve.
     zero_tokens = stub_media_key(0, 2)
     got = fresh.fetch_batch([FetchRequest(key), FetchRequest(zero_tokens), FetchRequest(b"k" * 32)])
@@ -424,7 +427,7 @@ def test_adapter_falls_back_to_the_stub_reader_then_refuses(monkeypatch, expect_
     monkeypatch.delenv("PREFILL_MEDIA_STORE_MASTER", raising=False)
     monkeypatch.setenv("PREFILL_MEDIA_STUB_EMBEDDINGS", "1")
     reader = KimiK3Adapter._open_media_reader(SimpleNamespace(hidden_size=64), _reader_params())
-    assert isinstance(reader, StubEmbeddingReader) and reader.hidden == 64
+    assert isinstance(reader, StubEmbeddingReader) and reader.hidden == 64 and reader.media_format is service_format
     monkeypatch.delenv("PREFILL_MEDIA_STUB_EMBEDDINGS")
     with expect_error(ValueError, "PREFILL_MEDIA_STORE_MASTER"):
         KimiK3Adapter._open_media_reader(SimpleNamespace(hidden_size=64), _reader_params())
@@ -539,7 +542,7 @@ def test_the_encoder_stub_encode_decodes_to_its_bf16_rows():
     key = b"k" * 32
     reader = SimpleNamespace(fetch_batch=lambda reqs: [memoryview(bytes(slot))])
     ref = MediaRef(0, 0, item.n_tokens, key)
-    rows = fetch_media(reader, hidden, [ref])[1](ref)
+    rows = fetch_media(reader, [ref], image_rows(service_format, hidden))[1](ref)
     assert rows.dtype == np.uint16 and rows.shape == (item.n_tokens, hidden)
     header = 16  # format.py: one kind byte, padded to 16 so the rows stay aligned
     expected = np.frombuffer(bytes(slot), np.uint16, offset=header).reshape(item.n_tokens, hidden)
@@ -747,7 +750,7 @@ def test_traced_runtime_stages_every_forward_and_hands_no_refs_on(monkeypatch, e
     runtime.model = SimpleNamespace(
         media_refs_hook=None, traced_media=Traced(), chunk_failure_sink=None, media_failures=Counter()
     )
-    runtime.media_embedding_reader = StubEmbeddingReader(8)
+    runtime.media_embedding_reader = StubEmbeddingReader(service_format, 8)
     runtime.config = SimpleNamespace(
         is_first_rank=True, use_trace=True, chunk_size=32, forward_chunks=2, num_users=2, max_seq_len=64
     )
@@ -1169,7 +1172,7 @@ def _not_image(hidden=8):
 
 def _reader(bad):
     """The stub reader, with bad[key] (an error or a stored value) in place of those keys' values."""
-    stub = StubEmbeddingReader(8)
+    stub = StubEmbeddingReader(service_format, 8)
     return SimpleNamespace(
         fetch_batch=lambda reqs: [bad[r.media_key] if r.media_key in bad else stub.fetch_batch([r])[0] for r in reqs]
     )
