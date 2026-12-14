@@ -480,6 +480,7 @@ RollPlan compute_roll_plan(
             dst_shard_idx,
             src_shards.size());
         std::vector<uint32_t> args;
+        args.reserve(src_shards.size() + descs.size() * 7);
         for (uint32_t s : src_shards) {
             args.push_back(src_bank_id(s));
         }
