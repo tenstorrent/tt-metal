@@ -27,6 +27,12 @@ import torch
 
 from models.demos.minimax_m4.reference.m4ref import M4Config, SyntheticM4Weights
 
+# The M3 modules M4 reuses pick their prefill precision switches (minimax_m3/tt/compute_configs.py) from the M3 variant
+# of $PREFILL_HF_MODEL / $HF_MODEL's config.json, which raises on an M4 checkpoint ("cannot tell which MiniMax-M3
+# variant"). Every M4 run so far (synthetic: no checkpoint) got the default variant, so pin it: the checkpoint path then
+# runs the same precision as the synthetic one. An explicit M3_MODEL_VARIANT still wins.
+os.environ.setdefault("M3_MODEL_VARIANT", "MiniMax-M3")
+
 SYNTHETIC, REAL = "synthetic", "real"
 DEFAULT_SEED = 51
 
