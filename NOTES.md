@@ -69,3 +69,17 @@ tt-buddy's clear note; yyz2-d35u02 takes no FastH3 device job while the serving 
   /home/smarton/fasth3/data/builds/a29b7b89691c/tt_metal/third_party/umd/tests/cluster_descriptor_examples/,
   e.g. blackhole_galaxy.yaml; copy one to the box folder). Run them on the box, CPU only, nice 19.
 - Order 5771 (the LightX2V forward-1 device job) is not this task's; my device jobs go behind it.
+
+## 02:50 PST 12-14: candidate build done on the box (RC 0)
+
+- `BUILD-DONE` holds `RC 0`; `build.log` 85 steps, no FAILED. New libs copied over `build_Release/lib/_ttnn.so`,
+  `build_Release/lib/_ttnncpp.so` and `ttnn/ttnn/_ttnn.so` in `/mnt/raid/smarton/fasth3-t1874/b/a29b7b89691c`.
+- Build hash (sha256): candidate `_ttnn.so` aaa5ab25666e2219276841cd74f63912879219d52c627c350c2697288d52f4b9,
+  `_ttnncpp.so` 524bef648d5f12a3542eccc7b891ca92f7ddc2af88ad668c6ccf825b7d827c04. Base (lane build-a29b7b89691c):
+  `_ttnn.so` 89cf6c9936df549a06b32b6103e618ffb6e164afe3f762e0ceacda546c2528ae, `_ttnncpp.so` cfa142c53decac7a4f88...
+- The build had rewritten 9 firmware objects under `runtime/hw/lib` (noc.o, substitutes.o, tdma_xmov.o per arch).
+  I put the base build's `runtime/hw` back (rsync from the lane build): `diff -rq runtime` against the base is now
+  empty, so candidate and base differ only in the two host libs.
+- Lane job.env is one line: `TT_METAL_HOME=<build tree>`. Jobs use the lane venv Python (see job1843.sh).
+- Next: fix of the causal match string in the test (done, uncommitted until the mock run), mock tests on the box,
+  receipts note to ltx-rt-mac, fixture check in task 1843's dumps, device jobs through the broker kit.
