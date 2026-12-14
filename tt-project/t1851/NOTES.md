@@ -21,3 +21,27 @@ Started 22:16 PST 2026-12-13 (run 7225).
 
 ## Next step
 Write patch1851.py, agmm trial patch, job/run/send scripts; commit; ledger entry; stage; lint; send.
+
+## State at 22:34 PST (run 7225, after the 4th compaction)
+
+Settled:
+- out-m12 does not run: to_out (12,8,8) needs 1440 KiB of CBs (in0 2xMxK bf16, in1 2xKxN bf16, out MxN bf16,
+  intermediate MxN fp32 because fp32_dest_acc_en is on, bias N, the fused gate's ternary_a MxN and ternary_c N)
+  against about 1428 KiB (MEM_MAX_KERNEL_SIZE 1497 KiB - default_l1_kernel_config_size 69 KiB). No L1 check in
+  the factory: it would throw at CB allocation mid-forward, and a failed broker job resets the mesh. -> cells_unrunnable.
+  to_qkv (6,6,16) 1136 KiB, (4,6,20) 1096 KiB, to_out (8,8,8) 1056 KiB fit.
+- Caveat: models/tt_dit/utils/matmul.py get_matmul_config lets a legacy grid-table hit win over default_block_size.
+  So the driver records the op's real config (M,K,N block) per clip: an op wrapper around
+  ttnn.experimental.all_gather_minimal_matmul_async (proof of the arm), and on the unmeasured warm clips only it
+  syncs before/after and sums ms per KxN per forward (to_qkv / to_out ms a forward rows).
+- Arms as plan tokens: xs (served), xq6, xq4, xo8, xs2 (served again, drift). Each sets/unsets T1851_AGMM in the
+  driver and clears `seen` so the arm's warm-up clip renders.
+- Coordinator updates 22:28 PST: (1) chip fault reported on yyz2-c21u08 at 22:20 PST: checked 22:30 PST, box
+  answers, 32 chips, broker idle, job 009 ended exit 0 at 22:22 PST -> stay on c21u08, re-check right before the
+  send; else yyz2-d30u08's broker. (2) order 5658 (reboots for tt-kmd 2.13.0): my one job is <= 600 s,
+  preemptable, resumes from clips on disk: nothing changes.
+
+Next step: write patch1851.py (noise save after the end mark, aiclk, arm tokens, op wrapper), the agmm_config
+trial patch, job1851.sh / run1851.sh / send1851.sh; stage /mnt/raid/smarton/fasth3-c21u08/t1851 (cp -al of
+t1801/tree-79d8c58b378a, then the files that differ at tip 721c4cfd08d2 written as new files); ledger entry;
+device-lint + occupancy; one run-bg job; rows; FLASH-LEFT.md lines; clean-up; result.json.
