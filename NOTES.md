@@ -1,4 +1,30 @@
-# Task 1862 (run 7267): Flash floor for sheet jobs of 4 forwards
+# Task 1862 (runs 7267-7307): Flash floor for sheet jobs of 4 forwards
+
+## State at 02:36 PST 12-14 (run 7307: the coordinator's landing step; one more broker job before the push)
+
+- Coordinator's update of 02:15 PST: this task lands cfce12888e58c3c4ad3cd104fcbef91d12ac13e3 itself with `ttp push`.
+  Before the push one more broker job on the exact head on yyz2-d30u08: a 4-forward sheet job, a 6-forward sheet
+  job, a 4-forward voice job, a plain 4-forward job (10 s 1344x768, start + last, seed 42). Pass = no trace-region
+  or allocation error and each clip byte-equal with the earlier clip of the same request. No pass: no push.
+- Decision 1 (mine): ONE broker job, TWO processes. A Flash pipeline holds one task (ref2va or t2va) and nothing
+  switches it in a process: serving respawns its worker for it (`/home/smarton/chat-run/t9579/ltx_server/hotswap.py`
+  431-438 `_h3_swappable`; `worker.py` 1015-1017 "one task per worker"). Process 1 (ref2va): the reference requests.
+  Process 2 (t2va): the plain request. Say so in rows, hand-off and `context_gaps`.
+- Decision 2 (mine): three rounds. A kind's first request runs untraced and releases the denoise traces, its
+  second captures its trace, its third runs from it (`pipeline_minimax_h3.py` 5178-5181, 5535-5538; trace key in
+  `transformer_minimax_h3.py` 716-723 includes `_balanced_rows_pins`, so a sheet-4 job has its own trace at rung
+  79872 beside voice-4 and the 6-forward one). Process 1: `s4 s6 v4` three times; process 2: `p4 p4 p4`. The
+  third round has every trace alive: that is the trace-region point.
+- Earlier clips to compare (on the box, `/mnt/raid/smarton/fasth3-d30u08/t1842/out/`): s4 `tree-cfce12888e58/cs4`,
+  s6 `tree-cfce12888e58/cs`, v4 `tree-cfce12888e58/c4`, p4 `tree-721c4cfd08d2/as4`. Env as those arms: reference
+  process with `MINIMAX_H3_LOWRES_STEPS=0 H3_SOL_ATTN=0`, plain process without.
+- Kit (task branch, `tt-project/t1862/`): `drive1862.py` (written), `job1862.sh`, `brk1862.sh`, `sendmx1862.sh`
+  (to write). Outputs on the box: `t1842/out/tree-cfce12888e58/mx-ref` and `mx-plain`. Job name `t1862-jf`.
+- Next: write the three scripts, `ttp killscan`, commit, `ttp note` the plan, picker + change list + occupancy,
+  send under `ttp detach t1862-jf`. Then judge: pass -> fetch, one line to ltx-rt-mac
+  (`ttp note --reply a63c65cbf6b9ebc4`), `ttp push --detach` from the land worktree, `landed:` note, serve line
+  (`/home/smarton/fasth3/private/serve/LTX-RT-SERVE.txt`), note to sulphur. Do NOT run `push1862.sh` (it would
+  send the long ltx-rt-mac note again).
 
 ## State at 01:57 PST 12-14 (hand-off of run 7298: blocked, the push tool refuses the landing)
 
