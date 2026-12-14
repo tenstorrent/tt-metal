@@ -749,5 +749,83 @@ def test_a_parameter_a_micro_batch_does_not_reach_keeps_its_gradient(fsdp_mesh):
     assert not np.array_equal(gradient(a_weight), a_first)
 
 
+# ---------------------------------------------------------------------------
+# Gradient checkpointing (memory-efficient runner)
+# ---------------------------------------------------------------------------
+
+
+class _RunnerBlock(_TinyBlock):
+    """``_TinyBlock`` taking ``(x, mask)``, as ``ttml.models.memory_efficient_runner`` calls a block."""
+
+    def forward(self, x, mask=None):
+        return super().forward(x)
+
+
+class _CheckpointedModel(AbstractModuleBase):
+    """Blocks run through the memory-efficient runner while ``memory_efficient`` is set, as the transformer models run
+    them under ``runner_type: memory_efficient``, and a head the root wrapper owns."""
+
+    def __init__(self, features: int, num_blocks: int = 2) -> None:
+        super().__init__()
+        self.blocks = ModuleList([_RunnerBlock(features, 2 * features, features) for _ in range(num_blocks)])
+        self.head = LinearLayer(features, features, has_bias=False)
+        self.memory_efficient = True
+
+    def forward(self, x):
+        for block in self.blocks:
+            x = ttml.models.memory_efficient_runner(block, x, None) if self.memory_efficient else block(x, None)
+        return self.head(x)
+
+
+def _checkpointed_model(features: int, *, memory_efficient: bool) -> _CheckpointedModel:
+    model = _seeded(_CheckpointedModel(features), seed=40)
+    model.memory_efficient = memory_efficient
+    model.train()
+    for block in model.blocks:
+        ttml.fsdp.fully_shard(block)
+    ttml.fsdp.fully_shard(model)
+    return model
+
+
+def test_memory_efficient_runner_gathers_each_weight_twice_per_step(fsdp_mesh, count_collectives):
+    """A block's recompute in the backward keeps the weights it gathered for the block's backward that follows, which
+    gathered them a third time before; the backward still leaves every weight sharded for the optimizer."""
+    features = 64
+    model = _checkpointed_model(features, memory_efficient=True)
+    managed = _managed_count(model)
+    native = ttml.autograd.PreferredPrecision.NATIVE
+    shard_shapes = {name: tuple(tensor.get_value(native).shape) for name, tensor in model.named_parameters()}
+
+    count_collectives()
+    _mean_backward(model, features, seed=41)
+
+    assert count_collectives() == {"all_gather": 2 * managed, "reduce_scatter": managed}
+    assert {name: tuple(tensor.get_value(native).shape) for name, tensor in model.named_parameters()} == shard_shapes
+    assert not ttml.autograd.AutoContext.get_instance().is_backward_in_progress()
+
+
+def test_memory_efficient_runner_matches_the_default_runner(fsdp_mesh):
+    """The recompute runs the same ops on the same gathered weights: the same loss and gradients, bit for bit."""
+    features = 64
+    input_np = np.random.default_rng(42).standard_normal((2, 1, 32, features)).astype(np.float32) * 0.1
+    losses, gradients = {}, {}
+    for memory_efficient in (False, True):
+        model = _checkpointed_model(features, memory_efficient=memory_efficient)
+        x = ttml.autograd.Tensor.from_numpy(input_np, ttnn.Layout.TILE, ttnn.DataType.BFLOAT16, _replicated_mapper())
+        loss = ttml.ops.unary.mean(model(x))
+        losses[memory_efficient] = _read_replicated_to_numpy(loss, fsdp_mesh)
+        loss.backward(False)
+        ttml.autograd.AutoContext.get_instance().reset_graph()
+        gradients[memory_efficient] = {
+            name: _read_fsdp_sharded_to_numpy(tensor.get_grad_tensor(), fsdp_mesh, int(tensor._fsdp_shard_dim))
+            for name, tensor in model.named_parameters()
+        }
+
+    np.testing.assert_array_equal(losses[True], losses[False])
+    assert gradients[True].keys() == gradients[False].keys()
+    for name, expected in gradients[False].items():
+        np.testing.assert_array_equal(gradients[True][name], expected, err_msg=name)
+
+
 if __name__ == "__main__":
     pytest.main([__file__, "-v"])

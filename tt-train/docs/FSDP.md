@@ -331,6 +331,23 @@ With `gradient_accumulation_steps == 1` the optimizer's `zero_grad()`
 drops the gradients at the end of each step, so there is nothing to set
 aside.
 
+## Gradient checkpointing (memory-efficient runner)
+
+With `runner_type: memory_efficient`, each block's forward runs twice:
+once without gradients, keeping only the block's input, and again inside
+the backward, to rebuild the activations the block's backward needs.
+Both forwards all-gather the block's weights. The block's backward follows
+the second forward at once, so the wrapped forward keeps the weights it
+gathered for it, and `backward_pre` finds them gathered. Each weight is
+all-gathered twice per step, as without checkpointing, instead of three
+times. The backward would gather the weights anyway, so this costs no
+memory.
+
+The wrapped forward tells the second run by
+`AutoContext.is_backward_in_progress()`, which is true while
+`Tensor.backward()` runs, a backward started inside it included: a forward
+run with gradients enabled while a backward is in progress is a recompute.
+
 ---
 
 ## Combining with TP
@@ -428,12 +445,6 @@ In this layout:
 
 These are known to be incomplete pieces of the FSDP prototype, in
 roughly the order I'd tackle them:
-
-- [ ] **Remove extra AG in FSDP with `RunnerType.MemoryEfficient`.**
-  The memory-efficient block runner re-runs the block forward inside backward (gradient
-  checkpointing). FSDP's hook placement makes it so that we all-gather and reshard weights on the second
-  forward, and then immediately all-gather and reshard on the backward, which is quite foolish since
-  we could just keep weights from the second forward AG.
 
 - [ ] **Add prefetching / CCL-compute overlap.** The hook architecture is
   designed for this — each FSDPState already knows its neighbors via

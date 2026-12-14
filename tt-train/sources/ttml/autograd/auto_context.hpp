@@ -127,6 +127,14 @@ public:
 
     [[nodiscard]] GradMode get_gradient_mode() const;
 
+    // Tensor::backward() calls enter_backward() before its node loop and exit_backward() after it. They count rather
+    // than set a flag because a grad function can run a backward of its own: the memory-efficient runner recomputes a
+    // block's forward inside the backward and backpropagates through it. A forward that runs with gradients enabled
+    // while a backward is in progress is such a recompute, and ttml.fsdp keeps the weights it gathered for it.
+    void enter_backward();
+    void exit_backward();
+    [[nodiscard]] bool is_backward_in_progress() const;
+
     ~AutoContext() = default;  // to make it work with unique_ptr.
 
     [[nodiscard]] ttnn::distributed::MeshDevice& get_device();
@@ -182,6 +190,7 @@ private:
     std::mt19937 m_generator;
 
     GradMode m_grads_mode = GradMode::ENABLED;
+    uint32_t m_backward_depth = 0U;
 
     Graph m_graph;
     tt::tt_metal::distributed::MeshShape m_mesh_shape = tt::tt_metal::distributed::MeshShape(1, 1);

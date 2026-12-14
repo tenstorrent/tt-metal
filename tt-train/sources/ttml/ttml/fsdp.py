@@ -683,12 +683,19 @@ def _wrap_forward(module: AbstractModuleBase) -> None:
       3. Calls the original forward.
       4. Wraps the autograd::Tensor return in another ``autograd_callback``
          whose callback is ``backward_pre`` — fires early in backward.
-      5. Calls ``post_forward`` (optional reshard).
+      5. Calls ``post_forward`` (optional reshard), except in a recompute: a
+         forward run with gradients enabled while a backward is in progress,
+         as the memory-efficient runner's gradient checkpointing runs one.
+         The module's backward follows it at once, so the weights stay
+         gathered for it and ``backward_pre`` finds them gathered: two
+         all-gathers per parameter per step instead of three.
     """
     state: FSDPState = module._fsdp_state  # set by fully_shard before us
     original_forward = module.forward
 
     def new_forward(*args, **kwargs):
+        context = ttml.autograd.AutoContext.get_instance()
+        recompute = context.is_backward_in_progress() and context.get_gradient_mode() == ttml.autograd.GradMode.ENABLED
         state.pre_forward()  # Unshard managed params.
 
         # TODO: This is quite hacky. We should probably redesign the autograd graph
@@ -722,7 +729,8 @@ def _wrap_forward(module: AbstractModuleBase) -> None:
                 ttml.autograd.callback(o, state.backward_pre) if isinstance(o, ttml.autograd.Tensor) else o for o in out
             )
 
-        state.post_forward()
+        if not recompute:
+            state.post_forward()
         return out
 
     module.forward = new_forward

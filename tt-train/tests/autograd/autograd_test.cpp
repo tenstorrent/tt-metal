@@ -12,6 +12,7 @@
 #include <vector>
 
 #include "autograd/auto_context.hpp"
+#include "autograd/callback.hpp"
 #include "autograd/tensor.hpp"
 #include "core/device.hpp"
 #include "core/parameter_dtype.hpp"
@@ -111,6 +112,30 @@ TEST_F(AutogradTest, SetRequiresGradFalseClearsGrad) {
     // Freezing does not create a gradient out of nothing.
     t->set_requires_grad(true);
     EXPECT_FALSE(t->is_grad_initialized());
+}
+
+// is_backward_in_progress() holds for every node a backward runs, also after a backward started inside it returns, as
+// the memory-efficient runner's recompute does, and is cleared once the outer backward returns.
+TEST_F(AutogradTest, BackwardInProgressCoversNestedBackward) {
+    auto& context = ttml::autograd::ctx();
+    auto leaf = [&context]() {
+        const std::vector<float> values = {1.F, 2.F, 3.F, 4.F};
+        const auto value = ttml::core::from_vector(values, ttnn::Shape({1, 1, 1, 4}), &context.get_device());
+        return ttml::autograd::create_tensor(value, /* requires_grad */ true);
+    };
+    std::vector<bool> seen;
+    auto record = [&seen, &context]() { seen.push_back(context.is_backward_in_progress()); };
+
+    auto outer = ttml::autograd::autograd_callback(leaf(), [&]() {
+        record();
+        ttml::autograd::autograd_callback(leaf(), record)->backward();
+        record();
+    });
+
+    EXPECT_FALSE(context.is_backward_in_progress());
+    outer->backward();
+    EXPECT_FALSE(context.is_backward_in_progress());
+    EXPECT_EQ(seen, (std::vector<bool>{true, true, true}));
 }
 
 TEST_F(AutogradTest, BroadCastBatchTest) {

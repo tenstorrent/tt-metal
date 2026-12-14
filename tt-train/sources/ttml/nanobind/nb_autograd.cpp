@@ -268,6 +268,11 @@ void py_module(nb::module_& m) {
         py_auto_context.def("set_gradient_mode", &AutoContext::set_gradient_mode, nb::arg("mode"), "Set gradient mode");
         py_auto_context.def("get_gradient_mode", &AutoContext::get_gradient_mode, "Get gradient mode");
         py_auto_context.def(
+            "is_backward_in_progress",
+            &AutoContext::is_backward_in_progress,
+            "True while Tensor.backward() runs its graph, including a backward a grad function starts, such as the "
+            "memory-efficient runner's recompute");
+        py_auto_context.def(
             "open_device",
             [](AutoContext& self,
                nb::object mesh_shape_obj,
