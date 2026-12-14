@@ -287,3 +287,50 @@ Lines are `forward 1: block N/50 ... at S s` of each render's run.log; a block l
   NOTES.md. yyz2-d26u08 at 11:13 PST: load 42 (renders of other tasks), not used.
 - First whole pair (ex4 s45 + s46): when the later of the two ends; with a restart of ex4 s46 by about 13:15 PST
   that is about 23:00 PST 12-14 to 02:15 PST 12-15, plus the decode.
+
+## 10. Run 7498 (2026-12-14, times PST): ex4 s46 restarted, reads of 12:39 PST, the plan for the ex2 pair
+
+- **ex4 seed 46 restarted 12:18:32 PST on yyz2-c21u08**, from the beginning (nothing was copied from yyz2-d35u02, whose stop
+  file stays): `tt-project/harness/bin/ttp detach --remote yyz2-c21u08 --dir /mnt/raid/smarton/fasth3-t1895/detach
+  ref-ex4-s46c -- env CPUS=0,3-7 THREADS=6 bash /mnt/raid/smarton/fasth3-t1895/bin/chain1895a.sh ex4 46` (render pid
+  2961147, block loop from 12:20:11 PST). Six whole cores, not 24: no box had a free 24-core block (yyz2-d26u08: task 1841's
+  render on 8-31, task 1870's on 0,3-7 and the sibling threads 35-55). `box-yyz2-c21u08.env` went to `MAXLOAD=32 ONE=0`
+  (it was 20 and 1). Ledger entry 10612; undo: `ssh -o BatchMode=yes yyz2-c21u08 touch /mnt/raid/smarton/fasth3-t1895/stop`
+  (pauses both renders there at their next forward boundary).
+  Check: `/home/smarton/fasth3/tt-metal/tt-project/harness/bin/ttp detach --check --host yyz2-c21u08 --mirror
+  /home/smarton/fasth3/tt-metal/tt-project/state/runs/7498 /mnt/raid/smarton/fasth3-t1895/detach/ref-ex4-s46c`
+- **Cost to its neighbour**: ex4 s45 ran forward 2 at 140.7 s a block up to block 28 (ex4 s46 started during it) and
+  blocks 28-32 at 178.6 s a block (one sample of four blocks, which spans ex4 s46's weight load).
+- Reads at 12:39 PST (`progress.jsonl`, a line every 4 blocks):
+
+  | case | box, threads | where | s a block | six forwards saved |
+  | --- | --- | --- | --- | --- |
+  | ex4 s45 | yyz2-c21u08, 24 | forward 2, block 32 | 140.7, then 178.6 | about 23:25 PST 12-14 at 178.6 |
+  | ex4 s46 | yyz2-c21u08, 6 | forward 1, under block 4 | see the line below | see the line below |
+  | ex5 s45 | yyz2-c31u02, 14 | forward 1, block 24 | 250.5 | about 07:45 PST 12-15 |
+  | ex5 s46 | yyz2-c31u02, 14 | forward 1, block 28 | 255.4 | about 07:45 PST 12-15 |
+  | ex2 s45 | yyz2-d30u08, 14 | forward 1, block 12 | 594 since the start, 938 on blocks 8-12 | 11:40 PST 12-16 to 16:10 PST 12-17 if left there |
+  | ex2 s46 | yyz2-d30u08, 14 | forward 1, block 12 | the same | the same |
+
+- **The ex2 pair is the slow one.** The quiet kit holds both renders in state T while a device job runs on yyz2-d30u08,
+  and FastH3's device jobs (tasks 1891, 1908, 1909, 1912) have run back to back since 11:30 PST: 500 % CPU of 1400 since
+  the start (paused about 64 % of the time); unpaused a block takes 411-433 s.
+- **Plan for the ex2 pair** (no box has a quiet block now): when ex4 s45 ends on yyz2-c21u08 (about 23:25 PST 12-14), its
+  cores 8-31 take both ex2 renders, 12 whole cores each (`CPUS=8-19 THREADS=12` and `CPUS=20-31 THREADS=12`):
+  1. `bash tt-project/t1895/author/stage1895a.sh seed yyz2-c21u08 ex2` (the text state; noise-s45 and noise-s46 are there:
+     check `ls $T/noise-s4?` first, else `stage1895a.sh base yyz2-c21u08`).
+  2. If yyz2-d30u08 has `$T/ref-ex2-s4?/forward00.pt` by then: `touch $T/stop` there is NOT enough (it acts at the next
+     forward boundary, hours away). Copy the saved forward and the folder's small state files (not run.log) through the
+     project host into the same folder on yyz2-c21u08 (about 30 MB a forward), check sha256 on both ends, then start the
+     chain there: the job resumes after the last saved forward. Then `touch $T/stop` on yyz2-d30u08 (ledger entry), so
+     its copies leave at their next boundary; their later forwards are not used (same noise, same code: the render on
+     yyz2-c21u08 is the one whose bytes are scored; say so in the receipt).
+     If no forward is saved there yet, start from the beginning on yyz2-c21u08 and let yyz2-d30u08's copies run to their
+     boundary, then stop them the same way.
+  3. Start: `tt-project/harness/bin/ttp detach --remote yyz2-c21u08 --dir /mnt/raid/smarton/fasth3-t1895/detach
+     ref-ex2-s45c -- env CPUS=8-19 THREADS=12 bash /mnt/raid/smarton/fasth3-t1895/bin/chain1895a.sh ex2 45`, and
+     `ref-ex2-s46c` with `CPUS=20-31`. `MAXLOAD=32` holds (6 + 12 + 12).
+  Other blocks that come free: yyz2-c31u02's two 14-core blocks when the ex5 pair ends (about 07:45 PST 12-15; the 12:10
+  PST order said nothing new there beyond what runs: ask before using them), yyz2-d26u08's 8-31 when task 1841's render
+  ends, yyz2-d35u02 only after the coordinator relays the serving project's word.
+- Nothing of ours ran on the project host: pid 3395754 there is the harness's ssh control connection to yyz2-d30u08.
