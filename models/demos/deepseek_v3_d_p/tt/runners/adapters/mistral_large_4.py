@@ -25,6 +25,8 @@ from __future__ import annotations
 import os
 from typing import Callable
 
+from loguru import logger
+
 from models.demos.common.prefill.adapter import PrefillRunParams
 from models.demos.common.prefill.runners.kv_bank_alignment import NUM_CONTIGUOUS_TOKENS_IN_DRAM_BANK
 from models.demos.deepseek_v3_d_p.reference.mistral_large_4_config import MistralLarge4Config, mistral_large_4_hf_config
@@ -87,6 +89,13 @@ class MistralLarge4Adapter(MLAPrefillAdapter):
     # Sparse (DSA) MLA always TP-dedups its KVPE and index caches.
     supports_tp_shard_kv = True
     tp_shard_kv_default = True
+
+    # Image rows spliced into the first rank's token embeddings (tt/media_splice.py, TtMediaPrefillRuntime), eagerly:
+    # KV sharing keeps this model at one chunk a forward, and the runner's traced-media path needs packed forwards, so
+    # supports_traced_media stays off and the runner refuses PREFILL_MEDIA_MAX_REFS with PREFILL_USE_TRACE. The
+    # reader is the media embedding store (Mooncake), or the stub reader with PREFILL_MEDIA_STUB_EMBEDDINGS=1
+    # (_open_media_reader). The Pixtral encoder is not started here: it is a separate service writing the rows.
+    supports_media = True
 
     def load_hf_config(self):
         """Return the hand-built HF-attribute config. The runner overwrites ``max_seq_len`` after; seed
@@ -190,6 +199,40 @@ class MistralLarge4Adapter(MLAPrefillAdapter):
         self.check_binding(params, hf_config)
         self.set_lerope_alpha(hf_config)
         return super().build_runtime(mesh_device=mesh_device, hf_config=hf_config, params=params)
+
+    def _new_runtime(self, *, mesh_device, hf_config, params: PrefillRunParams, runtime_config):
+        """TtMediaPrefillRuntime with the first rank's media reader (None without media: it then runs as
+        TtPrefillRuntime). The reader opens before the weights load, so a bad store config fails in seconds, and is
+        closed if the build fails."""
+        from models.demos.deepseek_v3_d_p.tt.media_prefill_runtime import TtMediaPrefillRuntime
+
+        media_embedding_reader = self._open_media_reader(hf_config, params)
+        try:
+            return TtMediaPrefillRuntime(
+                mesh_device=mesh_device,
+                hf_config=hf_config,
+                state_dict={},
+                config=runtime_config,
+                media_embedding_reader=media_embedding_reader,
+            )
+        except BaseException:
+            if media_embedding_reader is not None:
+                try:
+                    media_embedding_reader.close()
+                except Exception:
+                    logger.exception(f"[{self.name}] closing the media embedding reader after a failed build")
+            raise
+
+    @staticmethod
+    def _open_media_reader(hf_config, params):
+        """The first rank's image-embedding reader (rows of hidden_size), or None when this run takes no media: the
+        Mooncake store (PREFILL_MEDIA_STORE_MASTER), else the stub reader (PREFILL_MEDIA_STUB_EMBEDDINGS=1), else refuse
+        (tt/media_reader.py's open_media_reader, Kimi-K3's and MiniMax-M3's contract). The stored values are in the
+        format of kimi_k3_moonvit_v2/service/format.py, which the splice decodes (tt/media_splice.py)."""
+        from models.demos.deepseek_v3_d_p.tt.media_reader import open_media_reader
+        from models.experimental.kimi_k3_moonvit_v2.service import format as media_format
+
+        return open_media_reader(params, hf_config.hidden_size, media_format)
 
     def set_lerope_alpha(self, hf_config) -> None:
         """Give ``hf_config`` the checkpoint's LeRoPE alpha (``lerope.alpha``, a model-level weight the rope tables
