@@ -4,7 +4,7 @@
 set -u
 R=/home/smarton/fasth3/tt-metal; P=$R/tt-project; G=$P/worktrees/t1847; C=$G/tt-project/t1847; TTP=$P/harness/bin/ttp
 BOX=yyz2-c21u08; T=/mnt/raid/smarton/fasth3-c21u08; Q=$T/t1847
-FULL=616ae9fff066; TREE=tree-616ae9fff066; BASE=$T/t1801/tree-79d8c58b378a
+FULL=33060df8d39f; TREE=tree-33060df8d39f; BASE=$Q/tree-616ae9fff066
 SSH="ssh -n -o BatchMode=yes -o ConnectTimeout=20 -o ServerAliveInterval=30 -o ServerAliveCountMax=4"
 RSH="ssh -o BatchMode=yes -o ConnectTimeout=20 -o ServerAliveInterval=30 -o ServerAliveCountMax=4"
 RS=(nice -n 19 rsync -a --partial --timeout=120 --rsync-path="nice -n 19 ionice -c3 rsync" -e "$RSH")
@@ -47,16 +47,16 @@ send() {
   [ -n "$rc" ] || rc=$($SSH $BOX cat $Q/jobs/$name.rc 2> /dev/null)
   "${RS[@]}" $BOX:$Q/jobs/$name.log $J/$name.log
   $SSH $BOX "grep -a -E 'device mask|T1205 (ROW|CLIP|FAILED|stops)|ROWS|Error|FAILED|Traceback|passed|failed' $Q/jobs/t1847$name/flash.log | cut -c1-600 | tail -n 80; echo ---; tail -n 20 $Q/jobs/t1847$name/flash.log | cut -c1-300" > $J/$name.flash.txt 2>&1
-  "${RS[@]}" --include '*.json' --exclude '*' $BOX:$Q/out/t1847-served/ $D/ 2> /dev/null
+  "${RS[@]}" --include '*.json' --exclude '*' $BOX:$Q/out/t1847b-served/ $D/ 2> /dev/null
   secs=$(awk '/^T1847 start/ {s=$3} /^T1847 end/ {e=$4} END {if (s && e) print e - s; else print 0}' $J/$name.log)
   load=$(awk '/^T1847 start/ {print $5}' $J/$name.log | tail -n 1)
   echo "${rc:-none} ${secs:-0} ${load:-?} $ID" > $J/$name.res
   [ "${secs:-0}" -gt 0 ] 2> /dev/null && $P/harness/bin/fasth3-box-hours add $BOX 1847 $secs \
-    "Flash two-thirds key device check on tree 616ae9fff066: text and first + last seed 42 with and without the keys, broker job $ID, rc ${rc:-none}, box load1 ${load:-?}" > /dev/null 2>&1
+    "Flash two-thirds key device check on tree 33060df8d39f: text and first + last seed 42 with and without the keys, broker job $ID, rc ${rc:-none}, box load1 ${load:-?}" > /dev/null 2>&1
   grep -E "^T1847 (start|end|not started)" $J/$name.log | cut -c1-300
   python3 -I - $D <<'PY'
 import glob, json, os, sys
-for p in sorted(glob.glob(sys.argv[1] + "/t1847-served-*.json")):
+for p in sorted(glob.glob(sys.argv[1] + "/t1847b-served-*.json")):
     r = json.load(open(p))
     print("CLIP", os.path.basename(p)[13:-5], str(r.get("frames_sha256"))[:16], "buckets", r.get("buckets_seen"), "lowres", r.get("lowres_clip"), "call_s", r.get("call_s"))
 PY

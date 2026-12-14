@@ -5,7 +5,7 @@
 set -u
 T=/mnt/raid/smarton/fasth3-c21u08; Q=$T/t1847
 name=${1:?job name}
-E=served-sol5d1-616ae9fff066-a29b7b89691c
+E=served-sol5d1-33060df8d39f-a29b7b89691c
 TX=st1s-n243-f4-t-s42-d3; FL=ex4s-n243-f4-e-s42-d3
 PLAN=w$TX,$TX,w$TX-r,$TX-r,w$FL,$FL,$FL-r
 mkdir -p $Q/jobs
@@ -17,7 +17,7 @@ body() {
   [ -e $T/READY ] && [ ! -e $T/HOLD ] && [ ! -e $T/NOT-USABLE ] || { echo "T1847 not started: the lane is closed"; return 75; }
   awk '{exit !($1 < 48)}' /proc/loadavg || { echo "T1847 not started: host load $(cut -d' ' -f1 /proc/loadavg) is 48 or more"; return 75; }
   echo "T1847 start $(date +%s) load $(cut -d' ' -f1 /proc/loadavg) clock: $(clk)"
-  $Q/job1847.sh flash t1847$name 560 t1847-served $PLAN $E.env flash &
+  $Q/job1847.sh flash t1847$name 560 t1847b-served $PLAN $E.env flash &
   CH=$!
   while :; do wait $CH; rc=$?; kill -0 $CH 2> /dev/null || break; done
   CH=
@@ -28,4 +28,7 @@ body > $Q/jobs/$name.log 2>&1; rc=$?
 echo $rc > $Q/jobs/$name.rc
 tail -5 $Q/jobs/$name.log
 case $rc in 2|3|4|7|75|76) exit 0 ;; esac  # codes of a job that opened no chip, or stopped on time
+# 6 with ROWS-FAILED: the run closed its chips cleanly and the job script's own rows check said no (job 010: the
+# guarded first + last clip ran full size, as it must); 6 without that file is a failed run and stays 6.
+[ "$rc" = 6 ] && [ -f $Q/out/t1847b-served/ROWS-FAILED ] && exit 0
 exit $rc
