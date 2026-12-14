@@ -3464,6 +3464,8 @@ tt::tt_metal::ProgramDescriptor build_ring_joint_sdpa_program_descriptor(
                 compute_kernel.kernel_source = "tt_metal/tt-llk/llk2/kernels/ring_joint_sdpa.cpp";
                 // Experiment switches: LLK2_SDPA_DEFINES=NAME[,NAME...] defines each NAME=1 for the 2.0 kernel.
                 bool gr4_requested = false;
+                bool pv_lofi_listed = false;
+                bool q8_tune = sq % 4 == 0 && sq >= 8;  // Q chunks of 8+ tiles: see below
                 bool p_whole_group = false;  // P of a whole group in llk2_cb_p (not u_split's two rows)
                 if (const char* list = std::getenv("LLK2_SDPA_DEFINES")) {
                     std::string names(list);
@@ -3474,13 +3476,26 @@ tt::tt_metal::ProgramDescriptor build_ring_joint_sdpa_program_descriptor(
                             if (name == "LLK2_SDPA_NO_U_SPLIT" || name == "LLK2_SDPA_U_KSPLIT") {
                                 p_whole_group = true;
                             }
+                            pv_lofi_listed = pv_lofi_listed || name == "LLK2_SDPA_PV_LOFI";
                             if (name == "LLK2_SDPA_GR4") {
                                 gr4_requested = true;  // the group size below, not a define of its own
+                            } else if (name == "LLK2_SDPA_NO_Q8_TUNE") {
+                                q8_tune = false;  // the tuning below off, not a define of its own
                             } else {
                                 compute_kernel.defines.emplace_back(name, "1");
                             }
                         }
                         at = end + 1;
+                    }
+                }
+                // Q chunks of 8+ tiles (Wan's q_chunk 256 on the 2x2 ring), tuned there: groups of 4 Q rows
+                // (same arithmetic as 2, fewer per-group overheads) and U = P V at LoFi (one fidelity phase; ring
+                // case PCC vs fp32 within the B1 bound). Q chunks of 4 tiles keep the kernel's tuning at 128.
+                // LLK2_SDPA_DEFINES=LLK2_SDPA_NO_Q8_TUNE turns it off.
+                if (q8_tune) {
+                    gr4_requested = true;
+                    if (!pv_lofi_listed) {
+                        compute_kernel.defines.emplace_back("LLK2_SDPA_PV_LOFI", "1");
                     }
                 }
                 // Q tile rows per group of the 2.0 pipeline: 4 when requested and the Q chunk holds two such groups

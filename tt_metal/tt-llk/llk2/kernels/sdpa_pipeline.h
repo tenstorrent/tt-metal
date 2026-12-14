@@ -66,8 +66,8 @@ inline constexpr std::uint32_t dest_tiles = llk::kernel_settings.dest_fp32 ? 4 :
 static_assert(!llk::kernel_settings.dest_fp32, "the SDPA pipeline: a 16-bit Dest");
 
 // Q tile rows of a group: 2, or LLK2_SDPA_GR (the ring factory sets 4 for Q chunks of 8+ tiles in steps of 4; its
-// llk2_cb_p then holds GR rows of P, llk2_cb_m two groups of m). With GR x vDHt past a Dest section the normalization
-// runs row by row (norm_group off).
+// llk2_cb_p then holds two rows of P with u_split (u_interleave), GR rows otherwise, llk2_cb_m two groups of m).
+// With GR x vDHt past a Dest section the normalization runs row by row (norm_group off).
 #if defined(LLK2_SDPA_GR)
 inline constexpr std::uint32_t GR = LLK2_SDPA_GR;
 #else
@@ -174,7 +174,8 @@ static_assert(vDHt <= dest_tiles, "an output row fits a Dest section");
 
 // Modifiers
 inline constexpr llk::matmul_modifiers qk_mm {.transpose_in1 = true};
-// U = P V at LoFi (option LLK2_SDPA_PV_LOFI, B1 numerics change): one fidelity phase instead of the kernel's.
+// U = P V at LoFi (LLK2_SDPA_PV_LOFI; the ring factory's default for Q chunks of 8+ tiles): one fidelity phase
+// instead of the kernel's.
 #if defined(LLK2_SDPA_PV_LOFI)
 inline constexpr llk::matmul_modifiers pv_mm {.low_fidelity = true};
 #else
