@@ -29,7 +29,9 @@ namespace tt::tt_fabric {
 // a block of runtime args, [router ethernet channel, teardown semaphore id, buffer index semaphore id], followed on a
 // 2D fabric by [destination chip id, destination mesh id].
 namespace fabric_connection_binding {
-#if defined(FABRIC_2D)
+#if defined(ARCH_QUASAR) && defined(IP_VARIANT_HORIZON)
+inline constexpr uint32_t kWordsPerTarget = 2;
+#elif defined(FABRIC_2D)
 inline constexpr uint32_t kWordsPerTarget = 5;
 #else
 inline constexpr uint32_t kWordsPerTarget = 3;

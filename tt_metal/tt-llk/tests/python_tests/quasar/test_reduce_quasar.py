@@ -467,7 +467,7 @@ _ARCH = get_chip_architecture()
     run_types=[[PerfRunType.L1_TO_L1]],
     loop_factor=[1],
 )
-def test_reduce_quasar_mxfp4_2x_gapool(
+def test_reduce_mxfp4_2x_gapool_quasar(
     register_format_hint,
     formats,
     dest_acc,
