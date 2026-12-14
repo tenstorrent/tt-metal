@@ -161,8 +161,8 @@ def test_all_reduce_async_one_shot_matches_default(mesh_device, topology, fused,
 @pytest.mark.parametrize(
     "buffer_grid, buffer_orientation",
     [
-        (GRID, ttnn.ShardOrientation.COL_MAJOR),
-        ((12, 4), ttnn.ShardOrientation.ROW_MAJOR),
+        pytest.param(GRID, ttnn.ShardOrientation.COL_MAJOR, marks=pytest.mark.requires_grid_size(GRID)),
+        pytest.param((12, 4), ttnn.ShardOrientation.ROW_MAJOR, marks=pytest.mark.requires_grid_size((12, 4))),
     ],
 )
 def test_all_reduce_async_buffer_shard_order_differs_from_output_cores(
@@ -172,14 +172,17 @@ def test_all_reduce_async_buffer_shard_order_differs_from_output_cores(
     tp, mem, sems, buf = _setup(mesh_device)
     shard_w = 1024  # 8 slots of the 4-tile output shard
     ncores = buffer_grid[0] * buffer_grid[1]
-    odd_buf = ttnn.from_torch(
-        torch.zeros([1, 1, ttnn.TILE_SIZE, ncores * shard_w]),
-        dtype=ttnn.bfloat16,
-        layout=ttnn.TILE_LAYOUT,
-        device=mesh_device,
-        memory_config=_width_mem(shard_w, buffer_grid, buffer_orientation),
-        mesh_mapper=ttnn.ReplicateTensorToMesh(mesh_device),
-    )
+    odd_bufs = [  # two live buffers with the same spec, so the second call moves the buffer address
+        ttnn.from_torch(
+            torch.zeros([1, 1, ttnn.TILE_SIZE, ncores * shard_w]),
+            dtype=ttnn.bfloat16,
+            layout=ttnn.TILE_LAYOUT,
+            device=mesh_device,
+            memory_config=_width_mem(shard_w, buffer_grid, buffer_orientation),
+            mesh_mapper=ttnn.ReplicateTensorToMesh(mesh_device),
+        )
+        for _ in range(2)
+    ]
     full, _ = _random(tp, 32, seed=41)
     inp = _partials_host(mesh_device, full).to(mesh_device, mem)
 
@@ -190,10 +193,13 @@ def test_all_reduce_async_buffer_shard_order_differs_from_output_cores(
     err = (ref_out[0].float() - expected).abs().max().item()
     assert err <= 0.02 * expected.abs().max().item(), f"reference run: |out - torch| = {err:.3e}"
 
-    for call in range(2):  # the second call runs on the program cache with the other semaphore
-        out = _ar(mesh_device, inp, odd_buf, sems[(call + 1) % 2], mem, one_shot)
+    for call in range(2):  # the second call runs on the program cache with the other buffer and semaphore
+        out = _ar(mesh_device, inp, odd_bufs[call], sems[(call + 1) % 2], mem, one_shot)
         _assert_same(_per_device(out), ref_out, f"buffer grid {buffer_grid} {buffer_orientation}, call {call}")
         ttnn.deallocate(out)
+        if call == 0:
+            cache_entries = mesh_device.num_program_cache_entries()
+    assert mesh_device.num_program_cache_entries() == cache_entries, "the second call must hit the program cache"
 
 
 @pytest.mark.parametrize("device_params", FABRICS, indirect=True)
