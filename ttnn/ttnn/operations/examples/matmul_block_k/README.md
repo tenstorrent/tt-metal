@@ -1,7 +1,7 @@
 # matmul_block_k — one LLK call for a block matmul's K loop, and the Blackhole row MOP
 
 **Difficulty:** ⭐ T1  ·  **Concept(s):** K-step batching (`matmul_block` per K step vs one `matmul_block_k`) × the row MOP
-**First profiled on:** BH p300c · 2026-12-09 · `ed68f488ef2`
+**First profiled on:** BH p300c · 2026-12-14 · `ed61244809b`
 
 > Reading order: [`../master.md`](../master.md) → **this file** → run the CLI, and read the code only if you need to.
 
@@ -25,7 +25,7 @@ the same result bit for bit. Which ones make the matmul faster, and when?
 - **Isolation setup:** *pure compute*. A `[M,K]`, B `[K,N]` and C `[M,N]` are sharded in L1 on a **single
   Tensix core**, with no reader or writer kernel. Every variant runs the same subblock order, unpacks and
   MVMULs, and its C must match the baseline bit for bit (asserted). Time scales with math fidelity
-  (LoFi : HiFi2 : HiFi4 ≈ 1 : 2 : 3.8), so the kernel is math-bound and math-thread overhead shows.
+  (LoFi : HiFi2 : HiFi3 : HiFi4 ≈ 1 : 2 : 2.9 : 3.8), so the kernel is math-bound and math-thread overhead shows.
 - **Why it's kernel-level:** which call and which MOP the compute kernel uses is the kernel author's choice.
 
 ## The methods being compared
@@ -67,20 +67,23 @@ python -m ttnn.operations.examples.matmul_block_k --variant block_loop block_k_r
 (bf16 DEST, `1×8` and `2×4` subblocks).
 
 ```
-matmul_block_k  box=p300c  arch=BH  cores=1  single-core sharded-L1  M=8t N=8t K=16t  fp32 DEST  kernel-iters=10  N=3
+matmul_block_k  box=P300_X2  arch=BH  cores=1  single-core sharded-L1  M=8t N=8t K=16t  fp32 DEST  kernel-iters=10  N=3
   block_loop = ns per C = A @ B (1024 tile-matmuls); the rest are speedups over it; std 0.0% on every row
   subblock fidelity  MVMULs/call  block_loop  block_k  block_loop_row_mop  block_k_row_mop
   1x1      LoFi          16          21645    1.134x        0.863x             1.134x
   1x1      HiFi2         32          27287    1.000x        0.903x             1.081x
+  1x1      HiFi3         48          39415    1.000x        0.930x             1.055x
   1x1      HiFi4         64          51538    1.000x        0.946x             1.041x
-  1x2      LoFi          32          13742    1.000x        0.904x             1.022x
-  1x2      HiFi2         64          26612    1.000x        0.974x             1.072x
-  1x4      LoFi          64          13437    1.000x        0.948x             1.012x
+  1x2      LoFi          32          13738    1.000x        0.904x             1.022x
+  1x2      HiFi2         64          26616    1.000x        0.974x             1.072x
+  1x4      LoFi          64          13435    1.000x        0.948x             1.012x
   1x4      HiFi2        128          26328    1.000x        1.016x             1.067x
+  1x4      HiFi3        192          38466    1.000x        1.011x             1.045x
   1x4      HiFi4        256          50602    1.000x        1.008x             1.034x
-  2x2      LoFi          64          13651    1.000x        0.963x             1.027x
-  2x2      HiFi2        128          26524    1.000x        1.015x             1.059x
-  2x2      HiFi4        256          50795    1.000x        1.008x             1.030x
+  2x2      LoFi          64          13648    1.000x        0.962x             1.027x
+  2x2      HiFi2        128          26523    1.000x        1.015x             1.059x
+  2x2      HiFi3        192          38660    1.000x        1.011x             1.040x
+  2x2      HiFi4        256          50796    1.000x        1.008x             1.030x
   (4x1 matches 1x4; bf16 DEST 1x8 / 2x4 follow the same pattern)
 ```
 
@@ -99,9 +102,9 @@ matmul_block_k  box=p300c  arch=BH  cores=1  single-core sharded-L1  M=8t N=8t K
   0.903–0.986× at HiFi with 1–2 tiles per call. Only 4 or more tiles per call at HiFi save more than the call
   costs: 1.008–1.038×.
 - **Called through `matmul_block_k`, it pays the cost once per subblock and gains everywhere:** 1.059–1.081× at
-  HiFi2, 1.030–1.041× at HiFi4, 1.006–1.027× at LoFi (1.134× at `1×1` LoFi, all of it from `matmul_block_k`).
-  One-row subblocks also write the DEST offset once per subblock instead of once per K step, ~0.7 ns per K step
-  at HiFi2 and HiFi4 (measured with the modifier programmed at init).
+  HiFi2, 1.040–1.055× at HiFi3, 1.030–1.041× at HiFi4, 1.006–1.027× at LoFi (1.134× at `1×1` LoFi, all of it
+  from `matmul_block_k`). One-row subblocks also write the DEST offset once per subblock instead of once per K
+  step, ~0.7 ns per K step at HiFi2 and HiFi4 (measured with the modifier programmed at init).
 - **`block_k_row_mop` is the fastest variant, or within 0.01% of it, in every case measured.**
 - **Where it applies:** a matmul whose critical path is the math thread (operands already in L1, the unpacker
   keeping up). If the matmul waits on DRAM or the NoC, the gain shrinks to the math share of the critical path.

@@ -25,9 +25,9 @@ one per tile).
 **Measured win (Blackhole p300c, 1 core, sharded L1, M=N=8t K=16t, all variants bit-identical):**
 - `matmul_block_k` alone: **1.134×** for a `1×1` subblock at LoFi, where a call's 16 MVMULs are shorter than
   the math thread's per-call bookkeeping; **1.000×** from 32 MVMULs per call up.
-- Row MOP through `matmul_block_k`: **1.059–1.081× at HiFi2, 1.030–1.041× at HiFi4, 1.006–1.027× at LoFi**
-  (1.134× at `1×1` LoFi). `matmul_block_k<true>` is the fastest variant, or within 0.01% of it, in every case
-  measured.
+- Row MOP through `matmul_block_k`: **1.059–1.081× at HiFi2, 1.040–1.055× at HiFi3, 1.030–1.041× at HiFi4,
+  1.006–1.027× at LoFi** (1.134× at `1×1` LoFi). `matmul_block_k<true>` is the fastest variant, or within 0.01%
+  of it, in every case measured.
 - Row MOP through `matmul_block` per K step: each call sets up and restores an address modifier (3.6–4.5 ns),
   so it **loses at LoFi (0.863–0.980×) and for 1–2-tile subblocks (0.903–0.986×)** and gains only
   1.008–1.038× at HiFi with 4 or more tiles per call.
