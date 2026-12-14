@@ -518,3 +518,35 @@ Exact next steps:
 01:42 PST: step 1 of the next steps is done (two ROWS notes; note a9f5d620d0cbc305 to ltx-rt-mac; o913 progress at
 01:41 PST, next by 03:41 PST). Control at forward 5, block 32 of 50 at 01:38 PST (forward 6 ends about 02:22 PST, then
 the decode). Run 7289 handed off `waiting` on `tt-project/t1843/probe1843c.sh`. Left: step 2 only.
+
+## State at 02:05 PST 12-14 (run 7302): block 0 step read, order 5751 (plan, rule; nothing measured yet)
+
+Order (the 01:45 PST update, message id 5751): read block 0 step by step with the fed inputs of job 074, ours against the
+authors' fp32 beside their bf16; the first step where ours jumps above bf16 names the op; table to ltx-rt-mac and the chat
+(about 03:30 PST); no fix proposed, nothing on ltx-rt. Done at 01:50 PST: `DUE flash block0 steps:` note, note
+0793ab031d9dfae3 to ltx-rt-mac.
+
+**Rule, written before any row is read:** a step "jumps above bf16" when, on the video rows, ours against the authors'
+fp32 is over 1.5 times the authors' bf16 against their fp32 AND more than 0.2 points (rel err %) above it. The first step
+in execution order that meets it is the named one. Text and audio rows are shown beside it; if only they meet it, say so.
+
+Steps readable on the device (block 0, forward 1, untraced read forward):
+1. norm1 + modulation: one fused op (`DistributedRMSNorm` with dynamic weight/bias); raw norm1 is not separately readable.
+2. q, k, v after `to_qkv` (one fused all-gather + matmul, three outputs).
+3. q, k after `norm_q` / `norm_k`: one fused op each (per-head RMSNorm + head split + RoPE); after-norm and after-rotary
+   are not separately readable; output head-split `[B, 14 local heads, N, 128]`, channels in `rope_channel_permutation` order.
+4. attention product and softmax: inside the SDPA kernel (ring joint SDPA), not readable. Read instead: the SDPA output
+   (the input of `to_out`, heads concatenated).
+5. `to_out`: on the real path the gated residual add is in the matmul epilogue; the raw projection is read by a guarded
+   beside call of the same layer without the addcmul arguments.
+6. first residual add: `block00.mid`.
+7. norm2 + modulation: fused as 1.
+8. ff first layer + activation: one op (SwiGLU in the matmul epilogue); only "after the activation" (width 14336) is readable.
+9. ff second layer: fused with reduce-scatter + gated residual; raw by a guarded beside call of `RowParallelLinear.forward`.
+10. second residual add: `block00`.
+
+Plan: (a) `drive1843.py` hooks behind `T1843_B0STEPS=1`; job `send1843.sh f1 dev-b0steps T1843_FEED_PACKED=ref-text-s42-bf16
+T1843_SLOTS=0 T1843_MID=0 T1843_B0STEPS=1`. (b) `b0steps1843.py` on yyz2-d30u08 (CPU, nice 19, 16 threads): the authors'
+block 0 alone, fp32 on `blk-text-s42-fp32/blocks-f1` and bf16 on `ref-text-s42-bf16/blocks-f1`, every step saved on a row
+sample (all text, all audio, every 5th video row), self-checked against the saved block 0 points. (c) `b0cmp1843.py`: table.
+After the table: step-value line (equal), then the control's forwards 3-6 (`cmp/OK-refend`, forward 6 about 03:03 PST).
