@@ -318,6 +318,7 @@ std::vector<KernelDescriptor> ChipProgram::gather(std::vector<CBDescriptor>& cbs
         {names::kRowTilesPerCore, sizing.row_tiles_per_core},
         {names::kKStepsPerShard, model.k_steps_per_shard},
         {names::kXSegmentsPerShard, model.x_segments_per_shard},
+        {names::kXGatherSteps, model.x_gather_steps()},
         {names::kTilesPerPacket, model.tiles_per_packet},
         {names::kChunkRowTiles, sizing.chunk_row_tiles},
         {names::kRowChunks, sizing.row_chunks},
@@ -409,30 +410,42 @@ std::vector<KernelDescriptor> ChipProgram::gather(std::vector<CBDescriptor>& cbs
         }
         set_runtime_args(sender, core, args);
     }
-    // the watcher
-    std::vector<CoreCoord> engine_virtual_cores;
-    for (uint32_t core_x = 0; core_x < sizing.engine_columns; ++core_x) {
-        for (uint32_t core_y = 0; core_y < sizing.engine_rows; ++core_y) {
-            engine_virtual_cores.push_back(model.engine_virtual_core(core_x, core_y));
-        }
-    }
-    // (per peer segment, in the engine's order: the streams that carry its shard; a stream counts each segment of each
-    // shard it sends - entry e's segment s is its count e S + s of a chunk, S segments a shard)
+    // The watcher releases each group of X steps in engine consumption order.
+    // One stream counts every group it sends, including groups it relays.
     const auto carry = model.shard_order(coord).second;
-    const std::vector<uint32_t> segment_order = model.segment_order(coord);
-    const uint32_t segments_per_shard = model.x_segments_per_shard;
+    const auto segment_order = model.segment_order(coord);
+    const uint32_t group_steps = model.x_gather_steps();
+    const uint32_t groups_per_segment = model.x_segment_steps / group_steps;
+    const uint32_t groups_per_shard = model.k_steps_per_shard / group_steps;
+    const uint32_t num_groups = sizing.num_k_steps / group_steps;
     Args rank_stream_args;
     std::vector<std::pair<Arg, uint32_t>> finals;
-    for (size_t k = segments_per_shard; k < segment_order.size(); ++k) {
-        const uint32_t shard = segment_order[k] / segments_per_shard, segment = segment_order[k] % segments_per_shard;
+    for (uint32_t group = groups_per_shard; group < num_groups; ++group) {
+        const uint32_t segment = segment_order[group / groups_per_segment];
+        const uint32_t shard = segment / model.x_segments_per_shard;
+        const uint32_t shard_group =
+            (segment % model.x_segments_per_shard) * groups_per_segment + group % groups_per_segment;
         const auto& carries = carry.at(shard);
         rank_stream_args.push_back(u32(carries.size()));
         for (const auto& [carry_direction, carry_link, entry_index, num_entries] : carries) {
             add(rank_stream_args,
                 Args{
                     watch.at({carry_direction, carry_link}),
-                    entry_index * segments_per_shard + segment,
-                    num_entries * segments_per_shard});
+                    entry_index * groups_per_shard + shard_group,
+                    num_entries * groups_per_shard});
+        }
+        // Multicast ownership follows consumption order, independent of the
+        // physical shard id. A column may own several steps of one group.
+        std::vector<uint32_t> owners;
+        for (uint32_t step = 0; step < group_steps; ++step) {
+            const uint32_t column = std::get<0>(sizing.owner(group * group_steps + step));
+            if (std::find(owners.begin(), owners.end(), column) == owners.end()) {
+                owners.push_back(column);
+            }
+        }
+        rank_stream_args.push_back(u32(owners.size()));
+        for (uint32_t column : owners) {
+            rank_stream_args.push_back(u32(model.engine_virtual_core(column, 0).x));
         }
     }
     for (XDirection direction : {XDirection::Forward, XDirection::Backward}) {
@@ -441,22 +454,20 @@ std::vector<KernelDescriptor> ChipProgram::gather(std::vector<CBDescriptor>& cbs
             for (uint32_t link = 0; link < model.gather_links; ++link) {
                 finals.emplace_back(
                     watch.at({direction, link}),
-                    sizing.row_chunks * segments_per_shard *
+                    sizing.row_chunks * groups_per_shard *
                         u32(model.chip(*upstream).gather_ring.schedule[static_cast<int>(direction)].size()));
             }
         }
     }
     Args watcher_args = {
-        sizing.row_chunks,
-        kXReadySemaphore,
-        u32(segment_order.size() - segments_per_shard),
-        u32(engine_virtual_cores.size()),
-        u32(finals.size())};
+        sizing.row_chunks, kXReadySemaphore, num_groups - groups_per_shard, sizing.engine_rows, u32(finals.size())};
     for (const auto& [counter, count] : finals) {
         add(watcher_args, Args{counter, count});
     }
-    for (const auto& engine_core : engine_virtual_cores) {
-        add(watcher_args, Args{u32(engine_core.x), u32(engine_core.y)});
+    // Only the column owning an X step reads its ready semaphore. List the NoC
+    // row coordinates once, then the stream counters and owner columns per group.
+    for (uint32_t row = 0; row < sizing.engine_rows; ++row) {
+        watcher_args.push_back(u32(model.engine_virtual_core(0, row).y));
     }
     add(watcher_args, rank_stream_args);
     auto watcher = kernel(

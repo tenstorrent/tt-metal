@@ -44,8 +44,9 @@ constexpr uint32_t max_column_pairs = get_named_compile_time_arg_val(names::kMax
 constexpr uint32_t family_0_columns = get_named_compile_time_arg_val(names::kFamily0Columns);
 constexpr uint32_t family_1_columns = get_named_compile_time_arg_val(names::kFamily1Columns);
 constexpr uint32_t x_ready_semaphore_id = get_named_compile_time_arg_val(names::kXReadySemaphoreId);
-// a shard's segments: the first x_segments_per_shard of the order are my own shard's, each later one is counted in on
-// XREADY (x_gather_watcher) as it lands
+// Local segments come first. XREADY counts only the remote groups of X steps this core supplies,
+// in consumption order (x_gather_watcher).
+constexpr uint32_t x_gather_steps = get_named_compile_time_arg_val(names::kXGatherSteps);
 constexpr uint32_t x_segments_per_shard = get_named_compile_time_arg_val(names::kXSegmentsPerShard);
 // the router phase (router_iterations of it, 1: one) and the router's x rounds over the row
 constexpr uint32_t router_x_cb = get_named_compile_time_arg_val(names::kRouterXCb);
@@ -418,6 +419,7 @@ void process_row_block(const RowDataflowArgs& args, uint32_t block, uint32_t& ch
     auto x_family_1_receiver = x_family_1_multicast.optional_receiver(noc);
     volatile tt_l1_ptr uint32_t* x_ready =
         reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(x_ready_semaphore_id));
+    uint32_t remote_groups = 0;
     uint32_t deferred_next = 0, deferred_end = 0;  // (the last chunk's deferred hand-offs still to send)
     for (uint32_t chunk = 0; chunk < live_chunks; ++chunk) {
         {
@@ -430,6 +432,7 @@ void process_row_block(const RowDataflowArgs& args, uint32_t block, uint32_t& ch
             }
             // segment-major: each segment (own first, then as each lands) through every pass before the next
             for (uint32_t shard = 0; shard < shards; ++shard) {
+                bool need_ready = false;
                 for (uint32_t pass = 0; pass < gate_up_passes; ++pass) {
                     for (uint32_t step = 0; step < steps_per_shard; ++step) {
                         // (position; its family position % 2 = step % 2: a block's rounds are even)
@@ -444,13 +447,14 @@ void process_row_block(const RowDataflowArgs& args, uint32_t block, uint32_t& ch
                             cb_push_back(cb_x, row_tiles_per_core * k_step_tiles);
                             continue;
                         }
-                        if (is_mine(position)) {  // (position: segment position / steps_per_shard must be in - my
-                                                  // own shard's always are)
-                            if (shard >= x_segments_per_shard) {
-                                // (XREADY counts the peer segments in this order, a chunk's after the last's)
-                                noc_semaphore_wait_min(
-                                    x_ready,
-                                    chunk * (shards - x_segments_per_shard) + shard - x_segments_per_shard + 1);
+                        if (pass == 0 && step % x_gather_steps == 0) {
+                            need_ready = shard >= x_segments_per_shard;
+                        }
+                        if (is_mine(position)) {
+                            // The watcher credits each owner once, even if it supplies several steps.
+                            if (need_ready) {
+                                noc_semaphore_wait_min(x_ready, ++remote_groups);
+                                need_ready = false;
                             }
                             constexpr uint32_t x_step_bytes =
                                 row_tiles_per_core * k_step_tiles * moe_block_tiles::kBf16TileBytes;

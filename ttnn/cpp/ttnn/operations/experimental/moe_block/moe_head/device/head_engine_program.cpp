@@ -525,6 +525,7 @@ std::vector<KernelDescriptor> ChipProgram::engine(std::vector<CBDescriptor>& cbs
         {names::kKShards, u32(shard_order.size())},
         {names::kKStepsPerShard, model.x_segment_steps},
         {names::kXSegmentsPerShard, model.x_segments_per_shard},
+        {names::kXGatherSteps, model.x_gather_steps()},
         // (the shared expert's sizes; global_row_tile's owner form - row chunks over TP shards - or its chunk-major
         // form, the other's values 0)
         {names::kSharedExpertHSlots, sizing.h_slots},

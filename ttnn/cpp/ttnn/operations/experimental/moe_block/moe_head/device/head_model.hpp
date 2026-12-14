@@ -66,11 +66,22 @@ public:
     std::optional<SharedExpertSizing> sizing;
     // gather
     uint32_t k_shard_tiles = 0, k_steps_per_shard = 0, tiles_per_packet = 0, group = 0;
-    // a shard's x segments (x_segment_steps K steps each): the gather sends a shard segment by segment (K-step-major),
-    // the watcher counts each segment ready and the engine processes the segments in segment_order - its own shard's,
-    // then each arrival wave's shards interleaved a segment at a time - so a peer shard's first steps are worked on
-    // while its later ones are still on the wire
+    // The engine processes all passes of a segment before advancing to the next
+    // one. A gather can release smaller groups of steps without changing this order.
     uint32_t x_segments_per_shard = 1, x_segment_steps = 0;
+
+    uint32_t x_gather_steps() const {
+        // Already segmented shards can start early. For a whole shard, release
+        // its first half independently when both halves contain complete X0/X1
+        // pairs. Limit the extra fabric notifications to one per shard.
+        constexpr uint32_t steps_per_pair = 2;
+        // Each step has one multicast owner. Bound the total owner signals
+        // across both halves by the old broadcast to every column.
+        const bool split = x_segments_per_shard == 1 && x_segment_steps <= sizing->engine_columns &&
+                           x_segment_steps % (2 * steps_per_pair) == 0;
+        return split ? x_segment_steps / 2 : x_segment_steps;
+    }
+
     std::map<Coord, GatherChip> chips;
     CoreCoord watcher;
     std::map<std::pair<uint32_t, uint32_t>, XDirection> ties;  // (from, to) of a ring's far side -> the fabric's way

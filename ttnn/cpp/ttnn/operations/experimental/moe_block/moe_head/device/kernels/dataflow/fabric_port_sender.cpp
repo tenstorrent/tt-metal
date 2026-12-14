@@ -4,7 +4,7 @@
 
 // NCRISC sends packets on one fabric link and X direction using NoC 0.
 // It drains the staging buffer into the neighbour's X shard and reduction zones,
-// and sends latent rows to the destination's LATZ. Each X segment also signals
+// and sends latent rows to the destination's LATZ. Each group of X steps signals
 // the neighbour's watcher. Router logits and routing packets use separate L1
 // buffers. The sender forwards credits and re-arms the port for the next call.
 // Note: in this op the reading side runs on BRISC (RISCV_0) and the sending side on NCRISC (RISCV_1), opposite to
@@ -421,8 +421,8 @@ void process_row_block(uint32_t block, const FabricPortSenderArgs& args) {
                             unflushed_packets = 0;
                         }
                     },
-                    [&](uint32_t segment) {
-                        // a segment of this chunk's shard `entry` sent: the neighbour's watcher (behind its packets on
+                    [&](uint32_t) {
+                        // a group of this chunk's shard `entry` sent: the neighbour's watcher (behind its packets on
                         // this link)
                         send_increment(
                             blocking_header,

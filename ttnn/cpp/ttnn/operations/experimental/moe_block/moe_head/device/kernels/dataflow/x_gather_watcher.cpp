@@ -2,11 +2,11 @@
 //
 // SPDX-License-Identifier: Apache-2.0
 
-// x_gather_watcher: tells the matmul cores when each gathered x shard's segment has fully landed on this chip
+// x_gather_watcher: tells the matmul cores when each group of X steps has fully landed on this chip
 // Runs on: the watcher core (one a chip), RISCV_1 (NCRISC), NoC 1 (RISCV_1_default)
 // Responsibilities:
 //  - polls its L1 counters, which the upstream fabric_port_sender cores increment over the fabric (a shard a stream)
-//  - once every stream carrying peer segment k of chunk m counted it: +1 on XREADY on every matmul core
+//  - once every stream carrying peer group k of chunk m counted it: +1 on XREADY on the owners of its X steps
 //    (shared_expert_row_dataflow waits on it); re-arms the counters
 //  - with a second Y direction (WATCHER_ROUTING_ARGS_OFFSET: a per-chip define - the args' offset is a chip value, and
 //    it selects the fabric headers included): that direction's routing exchange send, once the planner instances are
@@ -30,20 +30,18 @@ using namespace tt::tt_fabric;
 #endif
 
 // This kernel's runtime args (head_gather_program.cpp ChipProgram::gather, `watcher_args`), read once in kernel_main.
-// The engine processes a shard in segments (HeadModel::segment_order: its own shard's, then each arrival wave's shards
-// a segment at a time). Chunk m's peer segment k (k = 1 .. its peer segments, in that order) is in once each stream
-// carrying its shard counted it (a stream counts every segment of every shard it sends: entry e's segment s is its
-// count e S + s of a chunk, S segments a shard): then XREADY + 1 on every engine core (XREADY = m (peer segments) + k).
+// Each incoming stream counts groups in wire order. Wait for all streams
+// carrying a group, then notify its multicast owners in consumption order.
 struct XGatherWatcherArgs {
     uint32_t num_chunks;                        // [0] the call's row chunks
     uint32_t x_ready_semaphore_address;         // [1] XREADY (its semaphore id: get_semaphore)
-    uint32_t num_ranks;                         // [2] the peer segments: (tp_size - 1) x segments a shard
-    uint32_t num_engine_cores;                  // [3]
+    uint32_t num_groups;                        // [2] the remote groups of steps per chunk
+    uint32_t engine_rows;                       // [3]
     uint32_t num_counters;                      // [4]
     volatile tt_l1_ptr uint32_t* counters;      // in place: num_counters x (counter address, its count a call)
-    volatile tt_l1_ptr uint32_t* engine_cores;  // in place: num_engine_cores x (NoC x, NoC y)
-    // in place, per peer segment: its streams n, then n x (the stream's counter address, its count's index in a
-    // chunk, its counts a chunk)
+    volatile tt_l1_ptr uint32_t* row_y;         // engine_rows NoC y coordinates
+    // in place, per peer group: its streams n, then n x (the stream's counter address, its count's index in a
+    // chunk, its counts a chunk), then the number of owner columns and their NoC x coordinates
     volatile tt_l1_ptr uint32_t* rank_streams;
     // (skip_padding_chunks only; common args: ChipProgram::live_args) padded_rows.hpp's LiveChunkArgs; [10] rounded up
     // to 64 B: the metadata is read into it
@@ -64,13 +62,13 @@ FORCE_INLINE XGatherWatcherArgs read_x_gather_watcher_args() {
     uint32_t arg_index = 0;
     args.num_chunks = moe_block_args::arg(arg_index++);
     args.x_ready_semaphore_address = get_semaphore(moe_block_args::arg(arg_index++));
-    args.num_ranks = moe_block_args::arg(arg_index++);
-    args.num_engine_cores = moe_block_args::arg(arg_index++);
+    args.num_groups = moe_block_args::arg(arg_index++);
+    args.engine_rows = moe_block_args::arg(arg_index++);
     args.num_counters = moe_block_args::arg(arg_index++);
     args.counters = moe_block_args::arg_pointer(arg_index);
     arg_index += 2 * args.num_counters;
-    args.engine_cores = moe_block_args::arg_pointer(arg_index);
-    arg_index += 2 * args.num_engine_cores;
+    args.row_y = moe_block_args::arg_pointer(arg_index);
+    arg_index += args.engine_rows;
     args.rank_streams = moe_block_args::arg_pointer(arg_index);
     if constexpr (skip_padding_chunks) {
         args.live_chunk_args = read_live_chunk_args(moe_block_args::common_pointer(0));
@@ -109,19 +107,20 @@ void process_row_block(uint32_t block, const XGatherWatcherArgs& args) {
             args.live_chunk_scratch_address);
     }
     for (uint32_t chunk = 0; chunk < num_live_chunks; ++chunk) {
-        uint32_t word = 0;  // (the rank's words in rank_streams)
-        for (uint32_t rank = 0; rank < args.num_ranks; ++rank) {
+        uint32_t word = 0;  // (the group's words in rank_streams)
+        for (uint32_t group = 0; group < args.num_groups; ++group) {
             const uint32_t num_streams = args.rank_streams[word++];
             for (uint32_t stream = 0; stream < num_streams; ++stream, word += 3) {
                 noc_semaphore_wait_min(
                     reinterpret_cast<volatile tt_l1_ptr uint32_t*>(args.rank_streams[word]),
                     chunk * args.rank_streams[word + 2] + args.rank_streams[word + 1] + 1);
             }
-            for (uint32_t core = 0; core < args.num_engine_cores; ++core) {
-                noc_semaphore_inc(
-                    get_noc_addr(
-                        args.engine_cores[2 * core], args.engine_cores[2 * core + 1], args.x_ready_semaphore_address),
-                    1);
+            const uint32_t owners = args.rank_streams[word++];
+            for (uint32_t column = 0; column < owners; ++column) {
+                const uint32_t owner = args.rank_streams[word++];
+                for (uint32_t row = 0; row < args.engine_rows; ++row) {
+                    noc_semaphore_inc(get_noc_addr(owner, args.row_y[row], args.x_ready_semaphore_address), 1);
+                }
             }
         }
     }

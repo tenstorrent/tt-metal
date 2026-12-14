@@ -25,10 +25,12 @@ constexpr uint32_t k_step_tiles = get_named_compile_time_arg_val(x_gather_names:
 constexpr uint32_t row_tiles_per_core = get_named_compile_time_arg_val(x_gather_names::kRowTilesPerCore);
 // the K steps of one chip's x shard
 constexpr uint32_t k_steps_per_shard = get_named_compile_time_arg_val(x_gather_names::kKStepsPerShard);
-// a shard's x segments (HeadModel::x_segments_per_shard): the walk sends a shard segment by segment, the sender counts
-// each on the watcher
+// The destination tables use engine segments. The fabric can deliver a
+// segment in smaller groups so the first X pair need not wait for the last.
+constexpr uint32_t x_gather_steps = get_named_compile_time_arg_val(x_gather_names::kXGatherSteps);
 constexpr uint32_t x_segments_per_shard = get_named_compile_time_arg_val(x_gather_names::kXSegmentsPerShard);
 constexpr uint32_t x_segment_steps = k_steps_per_shard / x_segments_per_shard;
+static_assert(x_segment_steps % x_gather_steps == 0);
 static_assert(x_segments_per_shard * x_segment_steps == k_steps_per_shard, "a shard's segments: whole K steps");
 // a fabric packet's bf16 tiles
 constexpr uint32_t tiles_per_packet = get_named_compile_time_arg_val(x_gather_names::kTilesPerPacket);
@@ -206,21 +208,16 @@ constexpr uint32_t x_gather_link_rows(uint32_t link) {
     }
     return rows;
 }
-// The packets of chunk `chunk`'s shard `shard` on link `link`, in the order both kernels walk them: segment-major - per
-// segment of the shard (x_segment_steps K steps), per row tile of the chunk on the link (part 0: every such row, 1 / 2:
-// its even / odd chunk-local rows), per K step of the segment, per packet of tiles_per_packet tiles - so a segment is
-// complete on the wire before the next one starts, while a row tile's steps still spread over their owner cores (a
-// K-step-major walk sends a run of packets into one owner: K3 8x4 gate / up +24 us). One segment a shard: row-major,
-// per K step. visit(row_tile, k_step, shard_tile, step_tile, num_tiles, packet_index): the row tile of the call, the K
-// step (the shard's steps after the earlier shards'), the packet's first tile within the shard's K and within the step,
-// its tiles, and its index in the link's full (part 0) walk of the chunk's shard (increasing along any part's walk: a
-// relay waits on the upstream's arrivals by it); segment_done(segment) after each segment.
-template <typename Visit, typename SegmentDone>
+// Both port kernels walk one group of K steps at a time. Within a group,
+// keep row-major order to spread consecutive packets across the owner cores.
+// Part 0 covers every row on this link. Parts 1 and 2 relay even and odd rows
+// respectively. A relay waits for the packet index in the full upstream walk.
+template <typename Visit, typename GroupDone>
 FORCE_INLINE void x_gather_walk(
-    uint32_t chunk, uint32_t shard, uint32_t part, uint32_t link, Visit&& visit, SegmentDone&& segment_done) {
-    constexpr uint32_t packets_per_segment_row = x_segment_steps * packets_per_k_step;
+    uint32_t chunk, uint32_t shard, uint32_t part, uint32_t link, Visit&& visit, GroupDone&& group_done) {
+    constexpr uint32_t packets_per_group_row = x_gather_steps * packets_per_k_step;
     const uint32_t link_rows_total = x_gather_link_rows(link);
-    for (uint32_t segment = 0; segment < x_segments_per_shard; ++segment) {
+    for (uint32_t group = 0; group < k_steps_per_shard / x_gather_steps; ++group) {
         uint32_t link_rows = 0;
         for (uint32_t row_tile = chunk * chunk_row_tiles; row_tile < (chunk + 1) * chunk_row_tiles; ++row_tile) {
             const uint32_t chunk_row_tile = row_tile - chunk * chunk_row_tiles;
@@ -228,8 +225,8 @@ FORCE_INLINE void x_gather_walk(
                 continue;
             }
             if (part == 0 || (chunk_row_tile & 1) == part - 1) {
-                for (uint32_t segment_step = 0; segment_step < x_segment_steps; ++segment_step) {
-                    const uint32_t step = segment * x_segment_steps + segment_step;
+                for (uint32_t group_step = 0; group_step < x_gather_steps; ++group_step) {
+                    const uint32_t step = group * x_gather_steps + group_step;
                     for (uint32_t step_tile = 0, packet = 0; step_tile < k_step_tiles;
                          step_tile += tiles_per_packet, ++packet) {
                         visit(
@@ -238,14 +235,14 @@ FORCE_INLINE void x_gather_walk(
                             step * k_step_tiles + step_tile,
                             step_tile,
                             k_step_tiles - step_tile < tiles_per_packet ? k_step_tiles - step_tile : tiles_per_packet,
-                            (segment * link_rows_total + link_rows) * packets_per_segment_row +
-                                segment_step * packets_per_k_step + packet);
+                            (group * link_rows_total + link_rows) * packets_per_group_row +
+                                group_step * packets_per_k_step + packet);
                     }
                 }
             }
             ++link_rows;
         }
-        segment_done(segment);
+        group_done(group);
     }
 }
 template <typename Visit>
