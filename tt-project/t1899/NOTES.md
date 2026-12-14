@@ -106,7 +106,7 @@ The times in the section above named 09:15 PST were written at 09:02-09:04 PST.
 - CONSOLE-PATH.md: section 1's preamble and the s1b line are corrected; the `M this job` column, the
   difference column, the draft answer, the state line and Limits still wait on m2's rows.
 
-## State 10:20 PST (run 7453): waiting on arm M job m2 (broker job 275)
+## State 10:18 PST (run 7453): waiting on arm M job m2 (broker job 275)
 - Job 273 (m1, 50 steps, not used as rows) ended on the broker's 570 s limit with SIGTERM handled
   (`stopped`, rc 7, no results.jsonl): 49 forwards in 2 min 35 s (steady 2.51 s a step by the progress
   bar, eager), first picture decode 38.52 s with kernel compiles, then the eager sound decode was still
