@@ -845,3 +845,45 @@ device timeout): stop, send nothing more, write what the Inspector shows, never 
   serve file's line 1, the replies (7879e336769ab439, aeee52ee9f426306), one 18-clip line job on the landed head, the
   receipt for o932; then the Flash rows from `t1891-flash3.log` and the packet. A job that hung: stop, send nothing
   more, write what the broker shows, never reset the box.
+
+## State at 11:50 PST (run 7483)
+
+- w1 (broker job 300, 11:29-11:38 PST, line set, split off) ended rc 0 after 516 s with 0 clips: `audio_decode_warm`
+  306.9 s (the line fabric's kernels compiled cold), `audio_trace_capture` 34.84 s, then `clips_stop before 0` (167 s
+  left, 180 needed). No hang, no reset. Chain `t1891-fix4` stopped on it ("w1 is not clean").
+- Driver fix, commit a79ddafeb6b0: `warm()` in `tt-project/t1891/chainfix.sh`: a kernel cache job is clean with 0
+  clips; a second one (`<tag>b`) then runs the clip.
+- Chains relaunched in run 7483's folder: `t1891-fix5` (log `tt-project/state/runs/7483/t1891-fix5.log`, rc file
+  `t1891-fix5.rc`) and `t1891-flash4` (log `t1891-flash4.log`, waits for `CHAINFIX done` in the fix chain's log).
+  Fix chain's list: w1b (broker job 306, sent 11:43 PST), f3b, f2, f2b, w8 (w8b if w8 has no clip), f4, f5. Task 1908's
+  jobs go first (order o939): its job 307 waited behind 306 at 11:46 PST.
+- Box hours recorded for w1 (516 s). Not yet for w1b and later jobs.
+- Notes sent: `TIME hang fix:` (device rows read by about 13:20 PST, latest 14:00 PST; fix on ltx-rt about 13:50 PST,
+  latest 14:40 PST); the answer on f1's delay and the 10:28 PST down report (below); ack of order o941 (not this task's).
+  Obligation o932 progress at 11:50 PST; the next is due by about 13:50 PST.
+- f1's delay, from the broker's logs (`/var/log/tt-device-broker/*_274.log`, `_277` to `_282`, `_284`, `_286`, `_287`):
+  f1 (job 274) waited 570 s behind task 1899's job, ran 10:15:25-10:24:47 PST, rc 0, 0 clips (cold kernels, load 36).
+  The broker service started anew at 10:20:22 PST while f1 ran (job 277 `[broker]startup`; not by me); after f1 it
+  held the device as `startup_unverified` (job 278, 10:24:47), its fabric check aborted (job 279, exit 134 after 57 s),
+  it reset the Galaxy (job 280, 33 s), the second check passed (job 281) and the hold ended at 10:28:34 PST (job 282,
+  226.5 s). f1b (job 284, 10:37-10:46 PST) rc 6: sent without the quiet option at load 40; the broker reset after it
+  (jobs 286, 287). f1c (job 289) quiet: 18 of 18.
+- Second commit drafted, not pushed: branch `ttp/t1891-device-hang-on-ltx-rt-33060df8d39f-light-land2`, worktree
+  `tmp/land2`, commit ee52a11e698f over the land head 6302bd345d64: the exact reverse of c1386094baad (the 4x8 preset's
+  `audio_t_shard` True again, the test as before the cut; `MINIMAX_H3_AUDIO_T_SHARD=0` keeps the split off). CPU test:
+  11 passed (`-k "audio_encoder or audio_t_shard"`, build `/home/smarton/fasth3/data/builds/7521c0d87053`). Its
+  message is a draft: fill in the rows of the landed head's 18-clip job and the Flash line before the push.
+  Flash: ltx-rt-mac's words are "Keep Flash split OFF until the bound Flash equivalence below passes" and "preserve
+  Flash's existing MINIMAX_H3_AUDIO_T_SHARD=0 override" (the key: it stays). Plan: land this commit only after the
+  Flash row (fA, fB, fC) passes and the packet went to ltx-rt-mac (`--reply aeee52ee9f426306`), with its own
+  tell-first note (`--reply e507442db34a726d`). If the Flash row does not pass: the commit must keep Flash off in
+  code (`pipeline_minimax_h3_flash.py`; `adopt` on a built pipeline needs the built encoder dropped and built again,
+  `_prepare_audio_encoder` and `_ensure_residency_entry` do the rest), or it is held.
+- Next step (the wake): `tail -n 30 tt-project/state/runs/7483/t1891-fix5.log`; on the box
+  `cd /mnt/raid/smarton/fasth3-d30u08/t1891 && python3 bin/sum1891.py f3b f2 f2b f4 f5 g7 | cut -c1-900`.
+  Rows (a)-(e) hold when f3b off = on at every place (frames and sound) and = g7's, f2 and f2b 18 of 18, f4 18 of 18,
+  f5's sums equal off and on. Then: `ROWS hang fix:` note (also `--to sulphur`), `ttp push --detach` from `tmp/land`
+  (first `git fetch origin ltx-rt`; rebase, checks and ponytail again only if it moved off c1386094baad), the landed
+  note, the serve file's line 1 by rename, the replies (7879e336769ab439, aeee52ee9f426306), one 18-clip line job on
+  the landed head, the receipt for o932, box hours per job; then the Flash rows from `t1891-flash4.log` and the packet;
+  then the second commit. A job that hung: stop, send nothing more, write what the broker shows, never reset the box.
