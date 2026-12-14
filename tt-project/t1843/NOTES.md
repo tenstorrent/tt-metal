@@ -138,3 +138,30 @@ staged noise, forward 2 from `ref-text-s42-fp32/forward01.pt`). Steps 1-2 as soo
 - Scalar check of update 5667: `cmpscal1843.py <authors>/blocks-f2 dev-blocks/blocks-f2` (on the box in bin1843/).
 - CPU runs: authors' bf16 control forward 1 ends about 23:18 PST, forward 2 about 23:52 PST, 6 forwards about
   02:00 PST; authors' fp32 per-block forward 1 about 23:48 PST, forward 2 about 00:52 PST (`BLK-DONE`).
+
+## State at 23:15 PST 12-13 (run 7238): device rows are in, per-block rows of forward 1 partly
+
+Device jobs (broker on yyz2-d30u08, tree ltx-rt 721c4cfd08d2, text s42, 4 s 1344x768, dense, both ended clean):
+- 042 `dev-blocks` (default tables, mode both, 118 s): forward 1 from the same noise: velocity against the authors'
+  fp32 video PCC 0.99772 rel 6.83 %, audio 0.99957 rel 2.97 %. Forward 2 with the authors' forward-1 output fed in
+  (device copy = bf16 of the authors' x; that rounding alone is rel 0.166 %): video PCC 0.98398 rel 17.8 %, audio
+  0.99916 rel 4.17 %. Free-running forward 2 was 0.9503 (task 1792). 59 of 59 points each forward.
+- 043 `dev-notables` (T1843_ADALN=0 T1843_PRECOMP=0: every block projects its AdaLN on the device; f2, slots 0, 24, 49;
+  45 s): forward-2 velocity bit-identical to 042. The resident AdaLN tables and the step selector are not the cause.
+- Scalars (`cmpscal1843.py`): t and r equal exactly at forwards 1 and 2 (video, audio); at forward 1 temb equal to
+  rounding (rel 4.5e-5, no slot swap), timestep_indices, token_tags, position_ids, index lists equal; prompt rows
+  PCC 0.99997 rel 1.16 % (our device text encoder against theirs): an input difference at every forward.
+- Forward 1, device against the authors' bf16 blocks (slots 0-28 so far; `cmp/f1-dev-vs-abf16.txt`, table by
+  `rows1843.py FILE [YARDSTICK FILE]`): video rel proj_in 0.47 %, block00 2.82 %, 01 1.52 %, 02-17 2.1-2.3 % flat,
+  18 3.20 %, 23 3.48 %, 24 3.68, 25 3.98, 26 4.51, 27 5.51, 28 6.50 %. Yardstick (authors' bf16 against their fp32,
+  slots 0-13, `cmp/f1-abf16-vs-afp32-early.txt`): video 0.54-0.83 %, text 0.5-0.7 %, token_refiner 0.62 % (ours
+  2.24 %), context_embedder 0.22 % (ours 0.95 %). So ours is about 3-3.8x over the yardstick from block 0 on, evenly.
+- The device runs its matmuls at HiFi2 (to_qkv, FF up, SDPA, the rest), not HiFi4: device arithmetic below torch bf16.
+- Cores: at 23:10 PST my fp32 per-block run (pid 2113661) widened from 32-55 to 0-7,32-63 (it shared 32-55 with task
+  1841's render); the bf16 control (pid 2113660) stays on 8-31.
+
+Next: (1) two device arms through `send1843.sh`: the authors' prompt rows fed in (T1843_FEED_PROMPT=1) and HiFi4
+matmuls (T1843_HIFI4=1), mode both, each against 042; (2) `cmpscal1843.py ref-text-s42-bf16/blocks-f2
+dev-blocks/blocks-f2` when the authors' forward 2 starts (about 23:25 PST); (3) full forward-1 rows against the
+authors' bf16 and fp32 blocks; (4) `cmpref1843.py ref-text-s42-fp32 ref-text-s42-bf16` after the bf16 forward 2
+(about 23:55 PST) for the ROWS note; (5) forward-2 rows; FIRST note; result.json.

@@ -49,10 +49,15 @@ def main():
         row["by_slot"] = [stat(ta2[k], tb2[k]) for k in range(ta2.shape[0])]
         if ta2.shape[0] == 2:
             row["swapped_slots_rel_l2"] = stat(ta2, tb2.flip(0))["rel_l2"]
-    else:
-        row["note"] = "shapes differ"
-        row["authors_rows"] = [[round(float(x), 5) for x in r[:6]] for r in ta2[:4]]
-        row["ours_rows"] = [[round(float(x), 5) for x in r[:6]] for r in tb2[:4]]
+    else:  # ours has one row a slot of its own (a third, unused one in a text job) and a padded width
+        n, w = min(ta2.shape[0], tb2.shape[0]), min(ta2.shape[1], tb2.shape[1])
+        row["note"] = f"shapes differ: the first {n} rows and {w} columns are compared"
+        row.update(stat(ta2[:n, :w], tb2[:n, :w]))
+        row["by_slot"] = [stat(ta2[k, :w], tb2[k, :w]) for k in range(n)]
+        if n == 2:
+            row["swapped_slots_rel_l2"] = stat(ta2[:2, :w], tb2[:2, :w].flip(0))["rel_l2"]
+        row["ours_columns_past_authors_max_abs"] = float(tb2[:n, w:].abs().max()) if tb2.shape[1] > w else 0.0
+        row["authors_columns_past_ours_max_abs"] = float(ta2[:n, w:].abs().max()) if ta2.shape[1] > w else 0.0
     print("SCAL", json.dumps(row))
     for key in ("timestep_indices", "token_tags", "position_ids", "text_indices", "audio_indices", "video_indices"):
         if key in ia and key in ib:
