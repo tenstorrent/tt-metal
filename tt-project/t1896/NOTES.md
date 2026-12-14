@@ -83,3 +83,15 @@ Design: ltx-rt-mac note 14e2619b8e43ece6 (reply route `ttp note --reply 14e2619b
    `tt-project/t1870/arm1870.sh`. Rig folder `/mnt/raid/smarton/fasth3-d30u08/t1896` (ledger entry needed).
 3. `device-lint.sh yyz2-d30u08 1896 <command>`, read `tt-device-mcp status` (tasks 1891 / 1893 go first), send one
    job `-t 600 --preemptable`. Then rows by RULE, conditional pair, note to ltx-rt-mac, ROWS note, result.json.
+
+## 08:16 PST (7th compaction): facts from the tree read, status
+- Flash sets `condition_video_short_rows = 8192`: our 2016 endpoint rows sit in `_tt_cond_video_short` (not
+  `_tt_cond_video`); the rig reads both and records which holds a value.
+- Pipeline: `self.mesh_device`; `self.arena_caps` fields `prompt / condition_video_rows / condition_audio_rows /
+  video_rows / audio_rows`. Flash inherits `_denoise` (hooks `_before_denoise`, `_before_step`, `_timestep_rows`,
+  `_step_endpoints`). No `endpoint_timestep` forward kwarg: time levels come from the `_timestep_rows` hook only.
+- No randomness inside `_denoise` before forward 0; scheduler only read. `MINIMAX_H3_STEP_CACHE` must be unset
+  (else `step_cache.start` bypasses `forward`). Never bind the `_Halt` exception (it would pin the forward's outputs).
+- `state.warm` stays False after a halted call: all arms run untraced on the same path and padding rung.
+- `drive1896.py` written 08:14 PST (has a no-device self test: `T1896_SELFTEST=1 python drive1896.py`). Not yet
+  written: `arm1896.sh`, `rows1896.py`, `stage1896.sh`. Nothing staged, no job sent, 0 of 6 forwards used.
