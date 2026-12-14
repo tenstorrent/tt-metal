@@ -148,3 +148,20 @@ Left: one note line on seed 42 (with what the sheet shows, if it comes before 20
   /home/smarton/fasth3/data/flash-4step-twothirds/pairs/sheet-firstlast-s42.jpg; the message does not lean on it.
 - Open: sulphur's answer to note bbce8f8b289e47d7 (how Flash's correction is fitted); the correction try is redone
   with that rule then (follow-up in result.json). Nothing else is left.
+
+## Run 7161, state at 20:03 PST 12-13 (after the 4th compaction)
+
+- Seed-42 first + last wording corrected in message.txt, result.json and FLASH-LEFT.md: bgstab counts under about
+  0.3 px a frame as a still camera, so the arm's 0.141 px is not "camera movement". It now says: the windows are not
+  still in that clip (drift 7-22 grey levels against 1-2.4), movement or repainting not told apart by numbers.
+- Contact sheet arrived (rc 0): /home/smarton/fasth3/data/flash-4step-twothirds/pairs/sheet-firstlast-s42.jpg.
+  At sheet size (448x256 a frame) the arm's frames 24, 96, 192 show the same scene, big sign and framing as the
+  twin's; no pan, zoom or repaint visible at that size; the rabbit's pose differs at frame 192.
+- Started 20:02 PST: `ttp detach t1815-zoom42 ... tt-project/t1815/zoom42.sh` (host CPUs of yyz2-d30u08, cpu lock):
+  the two windows (sign 1150,300,192; leaves 0,270,192) at native size, frames 24 48 96 144 192 240, twin and arm, to
+  pairs/zoom-firstlast-s42.jpg; numbers (mean |diff| against frame 24, share of pixels over 10, best shift within
+  16 px and what is left) in post/zoom42.err as `Z42` lines. rc file: tt-project/state/runs/7161/t1815-zoom42.rc.
+- Next step: when the rc file says 0, read the Z42 lines and the jpg; put one or two lines in message.txt (what the
+  windows show: a rigid shift, a moving object or a repaint), append the Z42 lines to rows-box/fl42.txt and rebuild
+  rows.txt, regenerate result.json's message, hand off done. If it does not arrive (box time ends 20:45 PST), hand
+  off done as is: result.json is already valid with the corrected wording.
