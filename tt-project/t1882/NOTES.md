@@ -42,3 +42,35 @@ Write RULE.txt under /home/smarton/fasth3/private/flash-sol/nvidia-schedule/ bef
   A text `wst1s-n243-f6-t-s42-d0,st1s-n243-f6-t-s42-d5,st1s-n243-f6-t-s42-d0,(s43, s44 the same)`;
   B text f4 with `-d3` (4-step dense) and `-d0`; C text the same with `-r`; first + last: scene ex4s, mode e.
 - RULE.txt is written before any clip is opened.
+
+## State 04:04 PST 12-14 (after the 5th compaction)
+
+- Kit staged and checked on yyz2-d30u08 under /mnt/raid/smarton/fasth3-d30u08/t1882/ (ledger entry 10359, ends
+  2026-12-21): drive1882.py (sha256 610210d7204563f47e3d1710f7ba883dc60f3c465a6b7476dd2e0fd3745c77eb), job1882.sh
+  (sha256 bd8406e30b1c133e2fcdbcd28c513d4431804a026741593cda0d67b782242031), r1882.sh, watch.sh, cases1882.json,
+  job.env, tasks/nvsched-bd5ff4ccf50e-a29b7b89691c.env. Copies of all in tt-project/t1882/box/.
+- Tree run: /mnt/raid/smarton/fasth3-d30u08/t1847/tree-bd5ff4ccf50e (COMMIT bd5ff4ccf50eb7234ecdc47f401e9c4c3e2b77ae),
+  build a29b7b89691c. origin/ltx-rt is one commit later (cfce12888e58, only the Flash 4-forward sheet-job path).
+- Chain launched 04:03 PST: `ttp detach chain1882 ... -- bash tt-project/t1882/chain1882.sh` (pid 1865136), log
+  tt-project/state/runs/7337/chain1882.log, rc file .../chain1882.rc. Order: atext, btext, ctext, bfl, afl. A job that
+  ends rc 7 or 75 is sent again as <name>b, then <name>c. Labels: t1882at-served, t1882bt-served, t1882ct-served,
+  t1882bf-served, t1882af-served. Outputs on the box: t1882/out/<label>/ (mp4, json records, noise/), job logs
+  t1882/jobs/<name>.log|.rc|.clk|.clips and t1882/jobs/<name>/flash.log.
+- Plans: warm arm clip `w<scene>s-n243-f<N>-<mode>-s42-d0[-r]`, then per seed 42-44 the dense twin `-d<N-1>[-r]` and the
+  arm `-d0[-r]`. C's twin is 4 dense forwards with the two-thirds first forward; the plain 4-step dense reference is
+  B's twin (same box).
+- Box choice: yyz2-d30u08 (weights, tree and kit are there). yyz2-c21u08: see below.
+
+### Next steps
+
+1. RULE.txt under /home/smarton/fasth3/private/flash-sol/nvidia-schedule/ before any clip is opened.
+2. `ttp obligation progress o930`.
+3. When atext ends: in jobs/atext/flash.log check `T1736 sol request ... dense blocks [0, 1, 45, 46] (tree asked 2)`,
+   `T1882 forward:` lines, `T1882 edge ... ok=True`, `T1762 tail ... ok=True`, the tree's `attention: Sol-Attn` line
+   (sink), the broker record's `pre-job:` line, jobs/atext.clk and .clips (load, chip clock). Then seconds and the
+   `FIRST flash nvidia sched:` note.
+4. Fetch clips, records, noise to /home/smarton/fasth3/data/flash-sol/nvidia-schedule/ (timeout on each copy);
+   reads on blx04 through fasth3-cpu; table and pairs under /home/smarton/fasth3/private/flash-sol/nvidia-schedule/.
+5. One `ROWS flash nvidia sched:` note per arm, each also `ttp note --reply e507442db34a726d`.
+6. If the chain still runs near 05:03 PST or the 8th compaction: hand off `waiting`, retry_when
+   `/home/smarton/fasth3/tt-metal/tt-project/harness/bin/ttp detach --check /home/smarton/fasth3/tt-metal/tt-project/state/runs/7337/chain1882.rc`.

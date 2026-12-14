@@ -1,0 +1,25 @@
+{
+ "st1": {
+  "video_prompt": "A locked-off static shot from a tripod, the camera does not move at all: a woman in a green apron stands behind the wooden counter of a small corner cafe and slowly pours milk into a cup of coffee, then sets the jug down. Behind her a brick wall with a chalkboard menu in neat handwriting, shelves of labelled glass jars, a brass espresso machine and a framed clock stay perfectly still. Soft morning window light, the hiss of steam, a spoon clinking on china.",
+  "chars": "460",
+  "sha256": "558b0278a1c39cfe36faa095ed4176256e3c3be66dd81e8097db020dcfebdc86",
+  "from": "task 1762: written for a still-camera read (locked-off camera, large still background)"
+ },
+ "st2": {
+  "video_prompt": "A fixed wide shot on a tripod with no camera movement: an old man in a grey cardigan sits at a desk in a quiet library and turns the pages of a large book one at a time. Around him tall oak shelves packed with rows of cloth-bound books with gold lettering on the spines, a green banker's lamp, a world globe and a tall arched window stay completely motionless. Warm afternoon light, dust in the air, the rustle of paper and a distant clock ticking.",
+  "chars": "448",
+  "sha256": "3aae02630aaec280b311aab4a9c141d4d2d5b6d0e72a63de8e7b0350aee1388b",
+  "from": "task 1762: written for a still-camera read (locked-off camera, large still background)"
+ },
+ "st3": {
+  "video_prompt": "A static locked-off shot, the camera is fixed and never moves: a ginger cat sits on a stone doorstep in front of a blue painted door and washes its paw, then looks up. The whole street front around it stays still: a whitewashed wall, a brass house number and letterbox, terracotta flower pots, a bicycle leaning on the wall and a hand-painted shop sign above the next window. Overcast daylight, sparrows chirping, a bicycle bell far away.",
+  "chars": "438",
+  "sha256": "b8a74f52ee9188282857cd45e5eab47c19688f475fce0789375dd2caf77f2981",
+  "from": "task 1762: written for a still-camera read (locked-off camera, large still background)"
+ },
+ "ex4": {
+  "video_prompt": "A bright, high-quality 3D animated commercial shot set inside the bright, spacious retail garden center. The camera frames a steady, well-lit medium shot of a wooden display counter. Sitting in the center of the counter is the boxy green retractable wall-mounted hose reel. Standing on the counter to the left of the hose reel is the cute 3D animated hedgehog with a round, plump body and soft brown spiky fur. Standing on the counter to the right is the 3D animated grey and white rabbit with tall ears, a small pink nose, and large expressive blue eyes. The hedgehog gestures warmly with its small paws, looking directly at the camera with a friendly, welcoming expression, and says cheerfully: \"Welcome to Greenfield! We have the best new garden tools!\". The rabbit then leans in slightly, raising a fluffy paw with an eager, wide-eyed expression, and interrupts to asks in a curious way: \"Hold on... Does this dirt make carrots grow instantly? Asking for a friend.\". The scene features vibrant, cinematic Pixar-style lighting that highlights the lush potted green plants on the metal shelving in the softly blurred background, while the characters display smooth, lifelike micro-movements and natural breathing.",
+  "chars": 1215,
+  "sha256": "f5588a0c87f713f742cd9410839738e18497f71f04b85a602cc29cbedc48c085"
+ }
+}
