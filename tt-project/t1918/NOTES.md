@@ -101,3 +101,26 @@ fetched in `/home/smarton/fasth3/data/t1918/out/sc-f6-4/`. Reader test: `/home/s
   (`--reply 3c9a6a880bf53886` and `--reply a2459e60c403ebbc`), each under 900 characters, ending `[Authored by AI]`.
   Put each clip's packed line beside serving's: clip 1 expected 76800 / 1008 condition rows; clip 2 shows whether the
   plain picture reference gives 2016 condition rows and bucket 79872.
+
+## Result, 14:40 PST 12-14 (this section wins)
+
+- Broker job 353 on yyz2-d30u08, 14:14-14:16 PST, rc 0, 121 s, three clips, tag `sc-f6-x483329`. Rows:
+  `/home/smarton/fasth3/data/t1918/rows.md`, `rows.json`; grids `grid-sc-f6-x483329-*.png`; clips
+  `out/sc-f6-x483329/{served-job,start-as-reference,t1808-inputs}-f6.mp4`.
+- By RULE.txt (not rewritten) all three read CUTS: (1) 16.08 at 39, d22 25.05, d40 45.87; (2) 16.44 at 40, d22 4.31,
+  d40 38.75; (3) 10.99 at 10, d22 25.23, d40 24.80.
+- Second look (`dense1918.py` -> `dense.json`, `dense-*.png`; steps to frame 120 and strips of frames 16..80):
+  (1) is a continuous camera push-in from the wide start shot to a close shot of the owl and car, steps >= 4 on
+  frames 17-87, peak 16.8 at 58, d0-120 66.4; no hard cut, same place and characters, the car is redrawn from a
+  front view to a side view on the way; the prompt asks for a static wide shot. (2) holds frames 0-24, then the same
+  push-in on frames 30-80, peak 22.5 at 49, d0-120 65.5. (3) the man straightens from his lean in the first 20
+  frames (steps >= 4 on frames 1-38), still after frame 48, d0-120 24.5.
+- The setting question of the rule's "(3) cuts too" is answered from records, no second job: task 1808 arm b seed 42
+  (tree b5fe2096ada7) has the same noise hashes and packed line as clip 3, and its raw frames on the box read the
+  same on the Y plane (`yuvsteps1918.py`, run over ssh with the box's venv python, CPU only, nothing written there):
+  max step 9.38 at 10, d22 21.68, d40 21.47, against clip 3's 9.46 at 10, 21.81, 21.46 (seeds 43 / 44 of task 1808:
+  6.44 / 4.55, d22 17.23 / 14.64). So no key or tree change moved clip 3; the rule's 25.0 line is tripped by that
+  scene's own motion (my rule's weakness: it does not tell motion in one shot from a cut).
+- Reading sent: the change follows the ex1 scene, prompt and voice, not a setting; the plain picture reference delays
+  it (frames 0-24 hold) and does not remove it. Not separated by this job: the voice against the scene and prompt
+  alone (no plain twin of clip 1 in the job) -> follow-up in the hand-off.
