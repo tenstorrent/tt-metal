@@ -212,6 +212,59 @@ void py_device_module_types(nb::module_& m_device) {
             "largest_contiguous_bytes_free_per_bank",
             &tt::tt_metal::detail::MemoryView::largest_contiguous_bytes_free_per_bank)
         .def_ro("block_table", &tt::tt_metal::detail::MemoryView::block_table);
+
+    using tt::tt_metal::experimental::per_core_allocation::L1AllocationEvent;
+    using tt::tt_metal::experimental::per_core_allocation::L1AllocationEventKind;
+    using tt::tt_metal::experimental::per_core_allocation::L1AllocationPlacement;
+    nb::enum_<L1AllocationEventKind>(m_device, "L1AllocationEventKind", "Experimental. Kind of an L1AllocationEvent.")
+        .value("ALLOCATE", L1AllocationEventKind::ALLOCATE)
+        .value("DEALLOCATE", L1AllocationEventKind::DEALLOCATE)
+        .value(
+            "DEALLOCATE_ALL",
+            L1AllocationEventKind::DEALLOCATE_ALL,
+            "The allocator released every block of the event's buffer type and placement at once (LOCKSTEP also "
+            "covers RANGE_LOCKSTEP); the event has no core and its address and size are 0.");
+    nb::enum_<L1AllocationPlacement>(
+        m_device, "L1AllocationPlacement", "Experimental. Where the address of an L1AllocationEvent holds.")
+        .value("LOCKSTEP", L1AllocationPlacement::LOCKSTEP, "Every L1 bank of the device.")
+        .value(
+            "RANGE_LOCKSTEP",
+            L1AllocationPlacement::RANGE_LOCKSTEP,
+            "Every L1 bank in the lockstep allocator, but kept clear of PER_CORE blocks only on the buffer's own "
+            "cores.")
+        .value("PER_CORE", L1AllocationPlacement::PER_CORE, "One core, which picked the address independently.")
+        .value(
+            "PERSISTENT",
+            L1AllocationPlacement::PERSISTENT,
+            "One core of a persistent L1 arena allocation, which holds the same address on all of its cores.");
+    nb::class_<L1AllocationEvent>(
+        m_device,
+        "L1AllocationEvent",
+        "Experimental. One L1 allocation or deallocation recorded by ttnn.experimental_start_l1_allocation_recording.")
+        .def_ro(
+            "sequence",
+            &L1AllocationEvent::sequence,
+            "Order among every event recorded in the process since recording started, from 0")
+        .def_ro("allocator_id", &L1AllocationEvent::allocator_id, "Process-unique id of the allocator that made it")
+        .def_ro(
+            "from_mesh_allocator",
+            &L1AllocationEvent::from_mesh_allocator,
+            "True when a MeshDevice's allocator made it; it is then returned for every device the mesh spans, with "
+            "the same sequence")
+        .def_ro("device_coord", &L1AllocationEvent::device_coord, "Mesh coordinate of the device it was read for")
+        .def_ro("core", &L1AllocationEvent::core, "The core, for PER_CORE and PERSISTENT events; otherwise None")
+        .def_ro("address", &L1AllocationEvent::address, "L1 address in bytes")
+        .def_ro(
+            "size",
+            &L1AllocationEvent::size,
+            "Bytes reserved at address on each bank or core the event covers, after the allocator's rounding")
+        .def_ro("kind", &L1AllocationEvent::kind, "ttnn.L1AllocationEventKind")
+        .def_ro("buffer_type", &L1AllocationEvent::buffer_type, "ttnn.BufferType.L1 or ttnn.BufferType.L1_SMALL")
+        .def_ro("placement", &L1AllocationEvent::placement, "ttnn.L1AllocationPlacement")
+        .def_ro(
+            "bottom_up",
+            &L1AllocationEvent::bottom_up,
+            "For ALLOCATE, whether the allocator placed it from the bottom of the free range; otherwise None");
 }
 
 void device_module(nb::module_& m_device) {
@@ -696,6 +749,35 @@ void device_module(nb::module_& m_device) {
         nb::arg("mesh_device").noconvert(),
         nb::arg("device_coord"),
         get_l1_occupied_ranges_doc.data());
+
+    m_device.def(
+        "ExperimentalStartL1AllocationRecording",
+        &tt::tt_metal::experimental::per_core_allocation::start_l1_allocation_recording,
+        R"doc(
+        Experimental. Record the allocations and deallocations of every device and mesh L1 and L1_SMALL allocator
+        in this process and of their persistent L1 arenas, op temporaries included, until
+        ExperimentalStopL1AllocationRecording. A Program's circular buffers, DFBs and scratchpads, the kernel config
+        region and service-core L1 are not placed by these allocators and are not recorded. A free of a block
+        allocated before recording started is recorded without its allocation. Clears the events of an earlier
+        recording and restarts sequence numbers at 0.
+    )doc");
+    m_device.def(
+        "ExperimentalStopL1AllocationRecording",
+        &tt::tt_metal::experimental::per_core_allocation::stop_l1_allocation_recording,
+        R"doc(
+        Experimental. Stop recording L1 allocations. The recorded events stay readable until the next start.
+    )doc");
+    m_device.def(
+        "ExperimentalGetL1AllocationEvents",
+        [](const MeshDevice& mesh_device, const distributed::MeshCoordinate& device_coord) {
+            return tt::tt_metal::experimental::per_core_allocation::get_l1_allocation_events(mesh_device, device_coord);
+        },
+        nb::arg("mesh_device").noconvert(),
+        nb::arg("device_coord"),
+        R"doc(
+        Experimental. The recorded L1AllocationEvents of one device of the mesh, in sequence order: those of the
+        device's own allocator and of the allocator of every mesh spanning the device.
+    )doc");
 
     constexpr std::string_view synchronize_device_doc = R"doc(
                 Synchronize the device with host by waiting for all operations to complete.

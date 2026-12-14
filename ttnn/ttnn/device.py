@@ -260,6 +260,34 @@ def experimental_get_l1_occupied_ranges(mesh_device, device_coord, core=None):
     return ttnn._ttnn.device.ExperimentalGetL1OccupiedRanges(mesh_device, device_coord, core)
 
 
+L1AllocationEvent = ttnn._ttnn.device.L1AllocationEvent
+L1AllocationEventKind = ttnn._ttnn.device.L1AllocationEventKind
+L1AllocationPlacement = ttnn._ttnn.device.L1AllocationPlacement
+
+
+def experimental_start_l1_allocation_recording():
+    """Record the allocations and frees of every L1 and L1_SMALL allocator in this process, op temporaries included.
+
+    Circular buffers, DFBs, scratchpads, the kernel config region and service-core L1 are not placed by the allocators
+    and are not recorded. A free of a block allocated before recording started is recorded without its allocation.
+    Clears the events of an earlier recording; sequence numbers restart at 0.
+    """
+    ttnn._ttnn.device.ExperimentalStartL1AllocationRecording()
+
+
+def experimental_stop_l1_allocation_recording():
+    """Stop recording L1 allocations; the recorded events stay readable until the next start."""
+    ttnn._ttnn.device.ExperimentalStopL1AllocationRecording()
+
+
+def experimental_get_l1_allocation_events(mesh_device, device_coord):
+    """Recorded ``ttnn.L1AllocationEvent`` list of one mesh device, in sequence order.
+
+    Covers the device's own allocator and the allocator of every mesh spanning it.
+    """
+    return ttnn._ttnn.device.ExperimentalGetL1AllocationEvents(mesh_device, device_coord)
+
+
 SubDevice = ttnn._ttnn.device.SubDevice
 SubDeviceId = ttnn._ttnn.device.SubDeviceId
 SubDeviceManagerId = ttnn._ttnn.device.SubDeviceManagerId

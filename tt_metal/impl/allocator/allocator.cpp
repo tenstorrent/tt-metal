@@ -25,15 +25,29 @@
 #include "impl/allocator/allocator.hpp"
 #include "tt_metal/impl/allocator/algorithms/address_ranges.hpp"
 #include "tt_metal/impl/allocator/allocation_request.hpp"
+#include "tt_metal/impl/allocator/l1_allocation_recorder.hpp"
 
 namespace tt::tt_metal {
 
+namespace {
+
+experimental::per_core_allocation::L1AllocationPlacement recorded_lockstep_placement(const Buffer& buffer) {
+    using experimental::per_core_allocation::L1AllocationPlacement;
+    return experimental::range_lockstep_allocation::is_range_lockstep_allocation(buffer)
+               ? L1AllocationPlacement::RANGE_LOCKSTEP
+               : L1AllocationPlacement::LOCKSTEP;
+}
+
+}  // namespace
+
 AllocatorImpl::AllocatorImpl(const AllocatorConfig& alloc_config) :
     config_(std::make_unique<AllocatorConfig>(alloc_config)),
+    l1_recorder_id_(l1_allocation_recorder::next_allocator_id()),
     persistent_l1_(
         alloc_config.l1_unreserved_base,
         alloc_config.worker_l1_size - alloc_config.l1_small_size,
-        alloc_config.worker_grid),
+        alloc_config.worker_grid,
+        l1_recorder_id_),
     view_(std::make_unique<Allocator>(this)),
     tracking_enabled_(trace_allocation_tracking_enabled()),
     traceback_capture_enabled_(tracking_enabled_ && trace_allocation_diagnostics_enabled()),
@@ -144,6 +158,8 @@ void AllocatorImpl::verify_safe_allocation() const {
 }
 
 DeviceAddr AllocatorImpl::allocate_buffer(Buffer* buffer) {
+    using experimental::per_core_allocation::L1AllocationEventKind;
+    using experimental::per_core_allocation::L1AllocationPlacement;
     std::lock_guard<std::mutex> lock(mutex_);
     DeviceAddr address = 0;
     auto size = buffer->aligned_size();
@@ -167,6 +183,8 @@ DeviceAddr AllocatorImpl::allocate_buffer(Buffer* buffer) {
         DeviceAddr alloc_size = buffer->aligned_size_per_bank();
 
         std::unordered_map<CoreCoord, DeviceAddr> addrs;
+        // Read once so a buffer is recorded on all of its cores or none.
+        const bool recording = l1_allocation_recorder::enabled();
         for (const auto& core : cores) {
             auto bank_id = logical_core_to_bank_ids_.at(BufferType::L1).at(core).at(0);
             // PrefetcherPipe / persistent L1 sit outside BankManager. Per-core placement
@@ -180,6 +198,16 @@ DeviceAddr AllocatorImpl::allocate_buffer(Buffer* buffer) {
                 /*num_shards=*/1,
                 AllocatorID{bank_id + 1},
                 persistent_l1_.occupied_ranges(core));
+            if (recording) [[unlikely]] {
+                this->record_l1_event(
+                    L1AllocationEventKind::ALLOCATE,
+                    BufferType::L1,
+                    L1AllocationPlacement::PER_CORE,
+                    AllocatorID{bank_id + 1},
+                    core,
+                    addrs[core],
+                    bottom_up);
+            }
         }
         buffer->impl().set_per_core_addresses(std::move(addrs));
         allocated_buffers_.insert(buffer);
@@ -289,6 +317,16 @@ DeviceAddr AllocatorImpl::allocate_buffer(Buffer* buffer) {
             TT_THROW("Unsupported buffer type!");
         }
     }
+    if (l1_allocation_recorder::enabled()) [[unlikely]] {
+        this->record_l1_event(
+            L1AllocationEventKind::ALLOCATE,
+            buffer_type,
+            recorded_lockstep_placement(*buffer),
+            BankManager::AllocatorDependencies::AllocatorID{0},
+            std::nullopt,
+            address,
+            bottom_up);
+    }
     allocated_buffers_.insert(buffer);
     if (tracking_enabled_ && !unsafe_tracked_ids_by_manager_and_trace_.empty()) [[unlikely]] {
         this->record_allocation_if_unsafe(buffer);
@@ -297,6 +335,8 @@ DeviceAddr AllocatorImpl::allocate_buffer(Buffer* buffer) {
 }
 
 void AllocatorImpl::deallocate_buffer(Buffer* buffer) {
+    using experimental::per_core_allocation::L1AllocationEventKind;
+    using experimental::per_core_allocation::L1AllocationPlacement;
     std::lock_guard<std::mutex> lock(mutex_);
     auto address = buffer->address();
     auto buffer_type = buffer->buffer_type();
@@ -305,8 +345,19 @@ void AllocatorImpl::deallocate_buffer(Buffer* buffer) {
     if (buffer->impl().per_core_allocation_) {
         TT_FATAL(buffer_type == BufferType::L1, "per_core_allocation is only supported for L1 buffers");
         using AllocatorID = BankManager::AllocatorDependencies::AllocatorID;
+        const bool recording = l1_allocation_recorder::enabled();
         for (const auto& [core, addr] : buffer->impl().per_core_addresses_) {
             auto bank_id = logical_core_to_bank_ids_.at(BufferType::L1).at(core).at(0);
+            if (recording) [[unlikely]] {
+                this->record_l1_event(
+                    L1AllocationEventKind::DEALLOCATE,
+                    BufferType::L1,
+                    L1AllocationPlacement::PER_CORE,
+                    AllocatorID{bank_id + 1},
+                    core,
+                    addr,
+                    std::nullopt);
+            }
             l1_manager_->deallocate_buffer(addr, AllocatorID{bank_id + 1});
         }
         allocated_buffers_.erase(buffer);
@@ -316,6 +367,16 @@ void AllocatorImpl::deallocate_buffer(Buffer* buffer) {
         return;
     }
 
+    if (l1_allocation_recorder::enabled()) [[unlikely]] {
+        this->record_l1_event(
+            L1AllocationEventKind::DEALLOCATE,
+            buffer_type,
+            recorded_lockstep_placement(*buffer),
+            BankManager::AllocatorDependencies::AllocatorID{0},
+            std::nullopt,
+            address,
+            std::nullopt);
+    }
     switch (buffer_type) {
         case BufferType::DRAM: dram_manager_->deallocate_buffer(address); break;
         case BufferType::L1: l1_manager_->deallocate_buffer(address); break;
@@ -333,6 +394,9 @@ void AllocatorImpl::deallocate_buffer(Buffer* buffer) {
 
 void AllocatorImpl::deallocate_buffers() {
     std::lock_guard<std::mutex> lock(mutex_);
+    if (l1_allocation_recorder::enabled()) [[unlikely]] {
+        this->record_l1_deallocate_all();
+    }
     dram_manager_->deallocate_all();
     l1_manager_->deallocate_all();
     l1_small_manager_->deallocate_all();
@@ -651,6 +715,9 @@ DeviceAddr AllocatorImpl::get_dram_deletion_high_water_mark() const {
 
 void AllocatorImpl::clear() {
     std::lock_guard<std::mutex> lock(mutex_);
+    if (l1_allocation_recorder::enabled()) [[unlikely]] {
+        this->record_l1_deallocate_all();
+    }
     dram_manager_->clear();
     l1_manager_->clear();
     l1_small_manager_->clear();
@@ -729,6 +796,9 @@ void AllocatorImpl::override_state(const AllocatorState& state) {
     }
 
     // Clear all buffer types
+    if (l1_allocation_recorder::enabled()) [[unlikely]] {
+        this->record_l1_deallocate_all();
+    }
     dram_manager_->deallocate_all();
     l1_manager_->deallocate_all();
     l1_small_manager_->deallocate_all();
@@ -753,6 +823,53 @@ void AllocatorImpl::override_state(const AllocatorState& state) {
             manager->override_state(type_state, BankManager::AllocatorDependencies::AllocatorID{0});
         }
     }
+}
+
+void AllocatorImpl::record_l1_event(
+    experimental::per_core_allocation::L1AllocationEventKind kind,
+    BufferType buffer_type,
+    experimental::per_core_allocation::L1AllocationPlacement placement,
+    BankManager::AllocatorDependencies::AllocatorID allocator_id,
+    std::optional<CoreCoord> core,
+    DeviceAddr address,
+    std::optional<bool> bottom_up) const {
+    const BankManager* manager = nullptr;
+    switch (buffer_type) {
+        case BufferType::L1: manager = l1_manager_.get(); break;
+        case BufferType::L1_SMALL: manager = l1_small_manager_.get(); break;
+        default: return;
+    }
+    // Absent when no block starts at address, so there is nothing to free.
+    const std::optional<DeviceAddr> size = manager->allocation_size(address, allocator_id);
+    if (!size.has_value()) {
+        return;
+    }
+    l1_allocation_recorder::record(
+        {.allocator_id = l1_recorder_id_,
+         .core = core,
+         .address = address,
+         .size = *size,
+         .kind = kind,
+         .buffer_type = buffer_type,
+         .placement = placement,
+         .bottom_up = bottom_up});
+}
+
+void AllocatorImpl::record_l1_deallocate_all() const {
+    using experimental::per_core_allocation::L1AllocationEventKind;
+    using experimental::per_core_allocation::L1AllocationPlacement;
+    auto record = [this](BufferType buffer_type, L1AllocationPlacement placement) {
+        l1_allocation_recorder::record(
+            {.allocator_id = l1_recorder_id_,
+             .kind = L1AllocationEventKind::DEALLOCATE_ALL,
+             .buffer_type = buffer_type,
+             .placement = placement});
+    };
+    record(BufferType::L1, L1AllocationPlacement::LOCKSTEP);
+    if (config_->allocator_mode == AllocatorMode::HYBRID) {
+        record(BufferType::L1, L1AllocationPlacement::PER_CORE);
+    }
+    record(BufferType::L1_SMALL, L1AllocationPlacement::LOCKSTEP);
 }
 
 const std::unique_ptr<Allocator>& AllocatorImpl::view() const { return view_; };

@@ -25,6 +25,11 @@ namespace distributed {
 class MeshDeviceImpl;
 }
 
+namespace experimental::per_core_allocation {
+enum class L1AllocationEventKind : uint8_t;
+enum class L1AllocationPlacement : uint8_t;
+}
+
 // THREAD SAFETY: Allocator is thread safe.
 class AllocatorImpl {
 public:
@@ -164,6 +169,10 @@ public:
     PersistentL1Arena& persistent_l1() { return persistent_l1_; }
     const PersistentL1Arena& persistent_l1() const { return persistent_l1_; }
 
+    // Process-unique id this allocator tags its L1 allocation records with
+    // (see experimental::per_core_allocation::start_l1_allocation_recording).
+    uint64_t l1_recorder_id() const { return l1_recorder_id_; }
+
     // We likely won't need to perform heap allocation just to expose the user side of Allocator,
     // this is to ease transition so we keep the pointer-to-allocator semantics.
     const std::unique_ptr<Allocator>& view() const;
@@ -194,6 +203,19 @@ private:
     void clear_trace_allocation_state();
     bool in_corruptible_allocation_scope() const;
 
+    // L1 allocation recording. Called with mutex_ held and only while recording. Records the block at address of
+    // an L1 or L1_SMALL bank manager, so an allocation is recorded after it is made and a deallocation before; other
+    // buffer types are ignored.
+    void record_l1_event(
+        experimental::per_core_allocation::L1AllocationEventKind kind,
+        BufferType buffer_type,
+        experimental::per_core_allocation::L1AllocationPlacement placement,
+        BankManager::AllocatorDependencies::AllocatorID allocator_id,
+        std::optional<CoreCoord> core,
+        DeviceAddr address,
+        std::optional<bool> bottom_up) const;
+    void record_l1_deallocate_all() const;
+
     mutable std::mutex mutex_;
 
     std::unique_ptr<BankManager> dram_manager_;
@@ -221,6 +243,8 @@ private:
     //
     // TODO(river): revert this to inplace storage if we can shove Allocator into impl.
     std::unique_ptr<AllocatorConfig> config_;
+
+    const uint64_t l1_recorder_id_;
 
     PersistentL1Arena persistent_l1_;
 

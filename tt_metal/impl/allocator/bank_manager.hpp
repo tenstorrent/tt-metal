@@ -128,6 +128,11 @@ public:
     std::vector<std::pair<DeviceAddr, DeviceAddr>> get_allocated_ranges(
         AllocatorDependencies::AllocatorID allocator_id = AllocatorDependencies::AllocatorID{0}) const;
 
+    // Bytes the allocation at address occupies per bank, which can exceed the request after rounding; nullopt when
+    // no allocation starts there.
+    std::optional<DeviceAddr> allocation_size(
+        DeviceAddr address, AllocatorDependencies::AllocatorID allocator_id) const;
+
     void shrink_size(
         DeviceAddr shrink_size,
         bool bottom_up = true,

@@ -2,7 +2,7 @@
 #
 # SPDX-License-Identifier: Apache-2.0
 
-"""Tests for ttnn.experimental_get_l1_occupied_ranges under the HYBRID allocator."""
+"""Tests for ttnn.experimental_get_l1_occupied_ranges and L1 allocation recording under the HYBRID allocator."""
 
 import torch
 import ttnn
@@ -95,3 +95,74 @@ def test_occupied_ranges_reject_sub_device_manager(device, expect_error):
         device.clear_loaded_sub_device_manager()
         device.remove_sub_device_manager(manager)
     assert ttnn.experimental_get_l1_occupied_ranges(device, coord, core) is not None
+
+
+def _events_at(events, kind, address, core):
+    return [e for e in events if e.kind == kind and e.address == address and e.core == core]
+
+
+def _assert_allocated_then_freed(events, address, core, placement, size):
+    (allocation,) = _events_at(events, ttnn.L1AllocationEventKind.ALLOCATE, address, core)
+    (deallocation,) = _events_at(events, ttnn.L1AllocationEventKind.DEALLOCATE, address, core)
+    assert allocation.sequence < deallocation.sequence
+    for event in (allocation, deallocation):
+        assert event.placement == placement
+        assert event.buffer_type == ttnn.BufferType.L1
+        assert event.size == size
+    assert allocation.allocator_id == deallocation.allocator_id
+    assert allocation.bottom_up is not None
+    assert deallocation.bottom_up is None
+
+
+@requires_hybrid_allocator
+def test_l1_allocation_recording_pairs_allocations_and_frees(device):
+    core = ttnn.CoreCoord(0, 0)
+    shard_bytes = 1024
+    ttnn.experimental_start_l1_allocation_recording()
+    try:
+        per_core = _single_core_tensor(device, core, shard_bytes, per_core=True)
+        lockstep = _single_core_tensor(device, core, shard_bytes, per_core=False)
+        (coord,) = per_core.device_coords()
+        per_core_addr = per_core.experimental_per_core_buffer_address(coord, core)
+        lockstep_addr = lockstep.buffer_address()
+        ttnn.deallocate(per_core)
+        ttnn.deallocate(lockstep)
+    finally:
+        ttnn.experimental_stop_l1_allocation_recording()
+
+    events = ttnn.experimental_get_l1_allocation_events(device, coord)
+    assert all(e.device_coord == coord for e in events)
+    _assert_allocated_then_freed(events, per_core_addr, core, ttnn.L1AllocationPlacement.PER_CORE, shard_bytes)
+    _assert_allocated_then_freed(events, lockstep_addr, None, ttnn.L1AllocationPlacement.LOCKSTEP, shard_bytes)
+
+
+@requires_hybrid_allocator
+def test_l1_allocation_recording_captures_transient_allocation(device):
+    core = ttnn.CoreCoord(0, 0)
+    shard_bytes = 1024
+
+    def allocate_and_free():
+        tensor = _single_core_tensor(device, core, shard_bytes, per_core=True)
+        (coord,) = tensor.device_coords()
+        return coord, tensor.experimental_per_core_buffer_address(coord, core)
+
+    ttnn.experimental_start_l1_allocation_recording()
+    try:
+        coord, addr = allocate_and_free()
+    finally:
+        ttnn.experimental_stop_l1_allocation_recording()
+
+    events = ttnn.experimental_get_l1_allocation_events(device, coord)
+    _assert_allocated_then_freed(events, addr, core, ttnn.L1AllocationPlacement.PER_CORE, shard_bytes)
+
+
+@requires_hybrid_allocator
+def test_l1_allocation_recording_off_records_nothing(device):
+    core = ttnn.CoreCoord(0, 0)
+    coord = ttnn.MeshCoordinate(0, 0)
+    ttnn.experimental_start_l1_allocation_recording()
+    ttnn.experimental_stop_l1_allocation_recording()
+
+    tensor = _single_core_tensor(device, core, 1024, per_core=True)
+    ttnn.deallocate(tensor)
+    assert ttnn.experimental_get_l1_allocation_events(device, coord) == []

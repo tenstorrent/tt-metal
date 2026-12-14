@@ -71,7 +71,8 @@ public:
         CoreRangeSet cores_;
     };
 
-    PersistentL1Arena(DeviceAddr base, DeviceAddr limit, const CoreRangeSet& worker_grid);
+    // owner_allocator_id tags this arena's L1 allocation records with the allocator that owns it.
+    PersistentL1Arena(DeviceAddr base, DeviceAddr limit, const CoreRangeSet& worker_grid, uint64_t owner_allocator_id);
     ~PersistentL1Arena();
 
     PersistentL1Arena(const PersistentL1Arena&) = delete;
@@ -111,6 +112,7 @@ private:
 
     DeviceAddr base_;
     DeviceAddr limit_;
+    uint64_t owner_allocator_id_;
     uint32_t grid_width_ = 0;
     uint32_t grid_height_ = 0;
     uint64_t next_allocation_id_ = 1;

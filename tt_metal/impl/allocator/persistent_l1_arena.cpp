@@ -17,10 +17,40 @@
 #include <tt-metalium/utils/math.hpp>
 #include <tt_stl/assert.hpp>
 
+#include "impl/allocator/l1_allocation_recorder.hpp"
+
 namespace tt::tt_metal {
 
-PersistentL1Arena::PersistentL1Arena(DeviceAddr base, DeviceAddr limit, const CoreRangeSet& worker_grid) :
-    liveness_(std::make_shared<PersistentL1Arena*>(this)), base_(base), limit_(limit) {
+namespace {
+
+void record_persistent_l1(
+    uint64_t allocator_id,
+    const std::vector<CoreCoord>& cores,
+    experimental::per_core_allocation::L1AllocationEventKind kind,
+    DeviceAddr address,
+    DeviceAddr size) {
+    using experimental::per_core_allocation::L1AllocationEventKind;
+    for (const CoreCoord& core : cores) {
+        l1_allocation_recorder::record(
+            {.allocator_id = allocator_id,
+             .core = core,
+             .address = address,
+             .size = size,
+             .kind = kind,
+             .buffer_type = BufferType::L1,
+             .placement = experimental::per_core_allocation::L1AllocationPlacement::PERSISTENT,
+             .bottom_up = kind == L1AllocationEventKind::ALLOCATE ? std::optional<bool>(true) : std::nullopt});
+    }
+}
+
+}  // namespace
+
+PersistentL1Arena::PersistentL1Arena(
+    DeviceAddr base, DeviceAddr limit, const CoreRangeSet& worker_grid, uint64_t owner_allocator_id) :
+    liveness_(std::make_shared<PersistentL1Arena*>(this)),
+    base_(base),
+    limit_(limit),
+    owner_allocator_id_(owner_allocator_id) {
     TT_FATAL(base_ <= limit_, "Persistent L1 arena has invalid bounds [{}, {})", base_, limit_);
     if (!worker_grid.empty()) {
         const CoreRange bbox = worker_grid.bounding_box();
@@ -111,6 +141,14 @@ PersistentL1Arena::Allocation PersistentL1Arena::allocate(
         regions.insert(pos, region);
     }
     allocations_.emplace(allocation_id, AllocationRecord{cores, candidate, size});
+    if (l1_allocation_recorder::enabled()) [[unlikely]] {
+        record_persistent_l1(
+            owner_allocator_id_,
+            core_list,
+            experimental::per_core_allocation::L1AllocationEventKind::ALLOCATE,
+            candidate,
+            size);
+    }
     return Allocation{allocation_id, candidate, size};
 }
 
@@ -121,7 +159,8 @@ void PersistentL1Arena::deallocate(uint64_t allocation_id) {
     std::lock_guard lock(mutex_);
     auto allocation_it = allocations_.find(allocation_id);
     TT_FATAL(allocation_it != allocations_.end(), "Unknown persistent L1 allocation id {}", allocation_id);
-    for (const CoreCoord& core : corerange_to_cores(allocation_it->second.cores)) {
+    const auto core_list = corerange_to_cores(allocation_it->second.cores);
+    for (const CoreCoord& core : core_list) {
         auto regions_it = regions_by_core_.find(core);
         TT_FATAL(regions_it != regions_by_core_.end(), "Missing persistent L1 regions for core {}", core.str());
         auto& regions = regions_it->second;
@@ -134,6 +173,14 @@ void PersistentL1Arena::deallocate(uint64_t allocation_id) {
         if (regions.empty()) {
             regions_by_core_.erase(regions_it);
         }
+    }
+    if (l1_allocation_recorder::enabled()) [[unlikely]] {
+        record_persistent_l1(
+            owner_allocator_id_,
+            core_list,
+            experimental::per_core_allocation::L1AllocationEventKind::DEALLOCATE,
+            allocation_it->second.address,
+            allocation_it->second.size);
     }
     allocations_.erase(allocation_it);
 }
