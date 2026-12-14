@@ -255,3 +255,13 @@ legacy_fp32_khalf_hifi4  | 1.105/ 0.3529/0.999948 | 1.176/ 0.1388/0.999945 | 0.9
 - Ponytail review (opus, fresh context): pass; two nits (the sink refusal at
   ring_joint_sdpa_device_operation.cpp:763 cannot fire because the check at L630 refuses first; the other-op
   refusal is tested on plain SDPA only). `ttp slop`: nothing in the repo change. Order o931 acked (not this task).
+
+## 03:50 PST 12-14: hand-off, only `ttp checks` is open
+
+- Sent: chat `ROWS flash sdpa legacy` note; numerical receipt to ltx-rt-mac, note id `ee03cedaad1dd76c`
+  (1005 characters, 5 over the limit).
+- `ttp checks --target origin/ltx-rt` runs detached as `t1874-checks` (run 7305's folder: `t1874-checks.log`,
+  `.rc`), on head fdab57bef664 (the head before this notes commit; the repo change is the same).
+- Next step, the only one: when the rc file exists, `tail -5` the log, then in this worktree
+  `python3 tmp/mkfinal.py done '<passed, or the failing check and its first error line>'`. It writes the run's
+  result.json (status, summary, the chat message) from `tmp/result-base.json`. Nothing else is open.
