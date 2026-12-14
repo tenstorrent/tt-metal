@@ -187,14 +187,14 @@ ProgramDescriptor build_chip_program(
         ct[reader_ct::MQ_T_FULL] = plan.Mq_t_full;
         ct[reader_ct::CAP_TILES] = landing_tiles;
     }
-    TensorAccessorArgs(*input.buffer()).append_to(reader.compile_time_args);
-    TensorAccessorArgs(*weight.buffer()).append_to(reader.compile_time_args);
+    TensorAccessorArgs(input.mesh_tensor()).append_to(reader.compile_time_args);
+    TensorAccessorArgs(weight.mesh_tensor()).append_to(reader.compile_time_args);
     TensorAccessorArgs(qstem ? *rope_buffer : *input.buffer()).append_to(reader.compile_time_args);
     {
         KernelDescriptor::RTArgList common;
         common.reserve(reader_common::ARRIVAL_BASE + plan.slots_per_core_max);
-        common.push_back(input.buffer());    // IN_ADDR
-        common.push_back(weight.buffer());   // W_ADDR
+        common.push_back(input.mesh_tensor());   // IN_ADDR
+        common.push_back(weight.mesh_tensor());  // W_ADDR
         common.push_back(chip.q);            // MY_Q
         if (qstem) {
             common.push_back(rope_buffer);  // ROPE_ADDR
@@ -252,8 +252,8 @@ ProgramDescriptor build_chip_program(
         ct[writer_ct::ROW_BLOCKS] = plan.row_blocks;
         ct[writer_ct::MQ_T_FULL] = plan.Mq_t_full;
     }
-    TensorAccessorArgs(*output.buffer()).append_to(writer.compile_time_args);
-    writer.emplace_common_runtime_args({output.buffer()});
+    TensorAccessorArgs(output.mesh_tensor()).append_to(writer.compile_time_args);
+    writer.emplace_common_runtime_args({output.mesh_tensor()});
     writer.config = DataMovementConfigDescriptor{.processor = DataMovementProcessor::RISCV_0, .noc = kComputeWriterNoc};
     TT_FATAL(
         writer.common_runtime_args.size() == writer_common::COUNT,
@@ -346,8 +346,8 @@ ProgramDescriptor build_chip_program(
         ct[port_reader_ct::ROW_BLOCKS] = plan.row_blocks;
         ct[port_reader_ct::MQ_T_FULL] = plan.Mq_t_full;
     }
-    TensorAccessorArgs(*input.buffer()).append_to(port_reader.compile_time_args);
-    port_reader.emplace_common_runtime_args({input.buffer()});
+    TensorAccessorArgs(input.mesh_tensor()).append_to(port_reader.compile_time_args);
+    port_reader.emplace_common_runtime_args({input.mesh_tensor()});
     port_reader.config =
         DataMovementConfigDescriptor{.processor = DataMovementProcessor::RISCV_1, .noc = kPortReaderNoc};
     TT_FATAL(

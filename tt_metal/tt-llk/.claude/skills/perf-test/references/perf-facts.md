@@ -111,6 +111,14 @@ comparison.
   section-done traffic.
 - Compare like with like: architecture, build kind, `loop_factor`, marker,
   schema version, and report kind.
+- Cross-arch per-tile `TILE_LOOP` numbers compare directly only when both
+  modules use one `loop_factor`, because the loop's fixed cost is amortized
+  over `loop_factor x tile_cnt`. `perf_reduce` and `perf_reduce_quasar` share
+  Quasar's `PERF_LOOP_FACTOR_QUASAR` (32, `helpers/llk_params.py`). Other pairs still
+  differ (`perf_unpack_tilize` 256, `perf_pack_untilize` 64, the WH/BH SFPU
+  modules 16, against 32 on Quasar), so check the factor before comparing.
+  Changing a module's value moves every published number and needs a baseline
+  re-pin.
 - A comparison with few or no matched points is inconclusive
   (`perf-regression-check`, "Interpreting results").
 

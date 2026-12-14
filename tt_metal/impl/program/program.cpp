@@ -73,6 +73,7 @@
 #include "slow_dispatch.hpp"
 #include "kernel_config_buffer_impl.hpp"
 #include "tt-metalium/workload/program.hpp"
+#include <tt-metalium/experimental/kernel_cores.hpp>
 #include <tt_stl/span.hpp>
 #include <tt_stl/strong_type.hpp>
 #include <tt_stl/overloaded.hpp>
@@ -1064,6 +1065,18 @@ const std::vector<ProgramImpl::DFBStorageBinding>& ProgramImpl::get_dfb_storage_
 std::vector<detail::KernelMeta> experimental::collect_kernel_meta(
     const Program& program, distributed::MeshDevice& mesh_device) {
     return program.impl().collect_kernel_meta(&mesh_device);
+}
+
+CoreRangeSet experimental::GetKernelCores(const Program& program) { return program.impl().tensix_kernel_cores(); }
+
+CoreRangeSet ProgramImpl::tensix_kernel_cores() const {
+    const uint32_t index =
+        MetalContext::instance(context_id_).hal().get_programmable_core_type_index(HalProgrammableCoreType::TENSIX);
+    CoreRangeSet cores;
+    for (const auto& [handle, kernel] : kernels_.at(index)) {
+        cores = cores.merge(kernel->core_range_set());
+    }
+    return cores;
 }
 
 std::vector<detail::KernelMeta> ProgramImpl::collect_kernel_meta(IDevice* device) const {

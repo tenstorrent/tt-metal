@@ -6271,6 +6271,15 @@ class ScalarBinopGolden:
         return result
 
 
+def truncate_to_tf32(values: torch.Tensor) -> torch.Tensor:
+    """The Float32 -> Tf32 unpack into a source register drops the 13 low mantissa bits."""
+    return (
+        (values.to(torch.float32).contiguous().view(torch.int32) & ~0x1FFF)
+        .view(torch.float32)
+        .clone()
+    )
+
+
 def truncate_to_bfloat16(values: torch.Tensor) -> torch.Tensor:
     """SFPSTORE into a 16-bit Dest truncates rather than rounds.
 
