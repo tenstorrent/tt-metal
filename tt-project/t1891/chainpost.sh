@@ -47,13 +47,19 @@ clean() { # <tag> <least clips>
   echo "CHAINPOST $1 rc: ${r:-unread}, least clips ${c:-0} of $2, at $(TZ=America/Los_Angeles date +%H:%M) PST"
   [ "${r%% *}" = 0 ] && [ "${c:-0}" -ge "$2" ]
 }
-wait1908() {
-  local i
-  for i in $(seq 1 120); do
+wait1908() { # task 1908 goes first (message id 6005): send only after two reads 40 s apart show no job of its kit
+  # folder running or waiting; a queue that was not read (ssh) is not a clear read
+  local i r clear=0
+  for i in $(seq 1 360); do
     timeout 30 ssh -o BatchMode=yes -o ConnectTimeout=12 $BOX \
-      "tt-device-mcp status 1 2>/dev/null | sed -n '/^RUNNING/,/^RECENT/p' | grep -q '/t1908/'" || return 0
-    [ "$i" = 1 ] && echo "CHAINPOST wait: a task 1908 job runs or waits (order o939)"
-    sleep 20
+      "tt-device-mcp status 1 2>/dev/null | sed -n '/^RUNNING/,/^RECENT/p' | grep -q '/t1908/'"; r=$?
+    if [ $r = 0 ]; then
+      [ $clear = 0 ] && [ "$i" = 1 ] && echo "CHAINPOST wait: a task 1908 job runs or waits (order o939)"; clear=0; sleep 20
+    elif [ $r = 1 ]; then
+      clear=$((clear + 1)); [ $clear -ge 2 ] && return 0; sleep 40
+    else
+      clear=0; sleep 20
+    fi
   done
 }
 job() { # <tag> <arm> <clips> <least clips> <title>: as chainfix.sh's job (a job stopped on time goes again, twice at most)
@@ -74,5 +80,6 @@ job() { # <tag> <arm> <clips> <least clips> <title>: as chainfix.sh's job (a job
 }
 job p0 off 1 0 "t1891 p0: the landed head $SHA on build $K, serving's line fabric set, split off, one clip: the kernel cache of the new build"
 [ "$(clips p0)" -ge 1 ] 2>/dev/null || job p0b off 1 1 "t1891 p0b: the landed head $SHA, split off, one clip (p0 ended before its clip)"
+SEQ="$SEQ T1891_DL_SLACK=8" # clip 18 needs 95 s left at 14.3 s a clip on the line fabric (f2 ran 17 of 18 with the default 30)
 job p1 on1 18 18 "t1891 p1: the landed head $SHA on build $K, split on by its key, serving's line fabric set, the 18-clip sequence"
 echo "CHAINPOST done"
