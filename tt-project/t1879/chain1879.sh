@@ -101,17 +101,28 @@ t1=$(date +%s); env -u FASTH3_SCORE_BEAN_HOST "$W/fasth3-score-bean" up --fresh 
 say "up, the tool's list: rc $rc in $(( $(date +%s) - t1 )) s $(tail -1 "$D/route.json" | cut -c1-200)"
 tell "t1879: $A scores since $(pst): parity clip $rows; fasth3-score-bean up rc $rc in $(( $(date +%s) - t1 )) s; the six clips of cell A-fl next"
 
-# the list of cell A-fl (it resumes)
-n=$(grep -c . "$LIST")
-for try in 1 2 3; do
-  late && break
-  "$B/fasth3-score" --bean --list "$LIST" > "$D/list.out.$try" 2>&1; rc=$?
-  have=$(awk '{print $NF}' "$LIST" | xargs grep -l '^VB {' 2> /dev/null | grep -c .)
-  say "list try $try: rc $rc, $have of $n clips have a VB line; $(tail -1 "$D/list.out.$try" | cut -c1-200)"
-  [ "$have" = "$n" ] && break
-  sleep 60
+
+# the lists, in order (each resumes): cell A-fl first, then the lists named in $D/more-lists.txt (one path a line);
+# a list that does not finish is named in FAILED after the others have run
+bad=""
+for L in "$LIST" $(cat "$D/more-lists.txt" 2> /dev/null); do
+  k=$(basename "$L" .list); [ "$L" = "$LIST" ] && k=list
+  [ -s "$L" ] || { say "$k: $L is missing or empty"; bad="$bad $k(no list)"; continue; }
+  n=$(grep -c . "$L"); have=0; rc=none
+  for try in 1 2 3; do
+    late && break
+    "$B/fasth3-score" --bean --list "$L" > "$D/$k.out.$try" 2>&1; rc=$?
+    have=$(awk '{print $NF}' "$L" | xargs grep -l '^VB {' 2> /dev/null | grep -c .)
+    say "$k try $try: rc $rc, $have of $n clips have a VB line; $(tail -1 "$D/$k.out.$try" | cut -c1-200)"
+    [ "$have" = "$n" ] && break
+    sleep 60
+  done
+  if [ "$have" = "$n" ]; then
+    pst > "$D/done.$k"; tell "t1879: $n of $n clips of $L are scored on $A at $(pst)"
+  else
+    bad="$bad $k($have/$n,rc=$rc)"; say "$k: ended with $have of $n clips scored (rc $rc)"
+  fi
 done
-[ "${have:-0}" = "$n" ] || fail "the list ended with ${have:-0} of $n clips scored (rc $rc; $(tail -1 "$D/list.out.$try" 2> /dev/null | cut -c1-240))"
+[ -z "$bad" ] || fail "lists not fully scored:$bad"
 pst > "$D/DONE"
-say "DONE: $n of $n clips of $LIST scored on $A"
-tell "t1879: the six clips of cell A-fl are scored on $A at $(pst); the table follows"
+say "DONE: every list is scored on $A"
