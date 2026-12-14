@@ -14,26 +14,28 @@ Times PST, 2026-12-13.
 - 16:07:39 detached chain `chain1802` (run 7098: chain1802.log / chain1802.rc), arms "st8 last4 lasttw";
   got the box lock at about 16:11 after 3.3 min behind task 1799's CPU hold.
 
-## Running (hand-off `waiting` at 16:14, run 7098)
-- Device job t1802-1 started on the box 16:11:37 (inputs: INPUTS-EQUAL-TO-T1789; box load1 111 at start, another
-  task's CPU work). st8 loaded 16:12:22, warm clip 44.6 s, 8 forwards confirmed in the row. One send should hold all arms.
-- Detached `read1802b` (run 7098: read1802b.log / read1802b.rc; script after1802.sh): waits for chain1802.rc, then runs
-  `ttp lock --cpu yyz2-d30u08 -- bash read1802.sh` (reader output pulled to data/ref-cells-base/out/fwd-lx/read/).
-  (`read1802` without the b died at once on a quote in the script: ignore its rc 2.)
-
-## Next step (the wake)
-1. `tail -n 30 tt-project/state/runs/7098/chain1802.log | cut -c1-400` (ROW lines, job rc, box hours added by the chain:
-   check `fasth3-box-hours` has the 1802 row), `tail -n 40 tt-project/state/runs/7098/read1802b.log` (NOISE, GRID, READ
-   lines and the two tables). If the reader failed: fix read1802.py, `ttp lock --cpu yyz2-d30u08 -- bash read1802.sh`.
-2. Look at data/ref-cells-base/out/fwd-lx/read/fwd-s4{2,3,4}.jpg (rows tw / st4 / st8, frames 8/24/60/120/180/235),
-   last-s4x.jpg (lasttw / last4, frames 0 + six + last), crops.jpg. Apply RULE-forwards.txt: st8 lifted k of 3 (frames
-   24 and 120 within 8 levels of the twin AND no dark middle by the look); last4 shows the fault or not per seed;
-   reference held k of 3 per arm.
-3. `ttp note` ROWS lightx2v refs 4 vs 8 forwards / ROWS lightx2v refs last-only / PATHS lightx2v refs forwards; a dated
-   section in /home/smarton/fasth3/private/fl2v-ref/CELLS-base.md (after task 1789's section; head line 'luma lines are
-   read on raw clips; the serving host corrects them for users'; fix line updated); copies of fwd-/last- jpgs and mp4s
-   to private/fl2v-ref/cells-base/ as fwd-lx-*.
-4. result.json: cells lx-ref-st-4 (task 1789's clips, read again), lx-ref-st-8, lx-ref-last-4; no_push; message.
+## Finished (run 7102, hand-off `done` at about 16:45)
+- Device job t1802-1: 16:11:21 to 16:18:02 on the box, rc 0, 383 s (box-hours row added by the sender), inputs
+  INPUTS-EQUAL-TO-T1789, arms st8 / last4 / lasttw each rc 0 (one warm clip, seed 41, then seeds 42-44).
+- Reader `read1802b` rc 0 at 16:21:41 (one rsync cut, resumed by `ttp copy`). Noise equal per seed across all arms.
+- Rule applied as written (RULE-forwards.txt, not rewritten):
+  - 8 forwards lifted 0 of 3. Frames 8/24/120 vs start picture: s42 -17.4/-44.9/-63.3, s43 -15.1/-33.2/-45.7,
+    s44 -11.7/-25.2/-50.2; dark from frame 24 to the end by the look on all three; reference held 3 of 3 (4 forwards
+    3 of 3 too). Flicker twin / 4 / 8: 1.54/3.22/2.85, 1.72/4.38/4.40, 2.05/3.25/3.00.
+  - last picture only shows the fault 3 of 3 by the look (dark at frames 60/120/180, bright at 235 and 242).
+    vs own frame 0 at 8/24/120: cell +0.6/-0.7/-24.1, -6.6/-5.4/-7.0, +8.2/-9.3/-34.7; twin +0.4/-2.2/-24.0,
+    -21.8/-31.9/-36.1, +0.3/+0.4/-12.9 (frame 0 is the sheet or a collage, so this column does not measure the scene).
+    Added reads: mean of frames 60-180 vs the start picture's level, cell / twin -43.6/-8.3, -32.3/-9.4, -44.2/-8.2.
+    Last frame vs last picture, cell / twin: -3.2/-1.4, -4.1/-1.3, -3.8/-1.5. Reference held 3 of 3.
+- Three notes posted (ROWS 4 vs 8 forwards, ROWS last-only, PATHS). Table section written:
+  /home/smarton/fasth3/private/fl2v-ref/CELLS-base.md, '## Added 2026-12-13 16:35 PST (task #1802)', with the fix line
+  at the top and task 1789's paragraph stamped; its text is SECTION-cells-base.md here. Copies:
+  private/fl2v-ref/cells-base/fwd-lx-* (13 files), RULE-forwards.txt beside the table.
+- Fix line: none is known. Ruled out now: more forwards on this recipe; the start anchor or the pair as the trigger.
+- Proposed follow-up (not run: the spec orders one job): the sheet with no anchored picture on seeds 42-44, same
+  noise, one short job; says whether the dark level is the recipe's own or comes with an anchored picture.
+- Left on the box: /mnt/raid/smarton/fasth3-d30u08/t1802 (change entry #10080, ends 2026-12-16 16:07, its undo
+  removes the folder by the removal rule). Nothing of this task runs there.
 
 ## Rows on record to set beside (task 1789, luma vs start picture at frames 8/24/120)
 - sheet + start, 4 forwards: s42 -17.8/-44.8/-61.5, s43 -17.5/-40.1/-45.6, s44 -12.2/-29.6/-49.9
