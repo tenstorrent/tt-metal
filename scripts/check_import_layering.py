@@ -8,9 +8,9 @@ ttnn must not import models or tests. models must not import tests.
 Notebook code cells are checked with the Python modules.
 
 With filenames, only those files are checked. This is what pre-commit passes.
+A changed target of any suffix is scanned through every link that points at it.
 With no filenames, or when this script or the shared loader is among them, every
-tracked file under ttnn/ and models/ is scanned. A changed symlink target is
-scanned through every link that points at it.
+tracked file under ttnn/ and models/ is scanned.
 """
 
 import ast
@@ -51,6 +51,7 @@ _SCRIPT_FLAGS = frozenset({"--bg"})
 _SCRIPT_OPTIONS_WITH_ARG = frozenset({"--out", "--err", "--proc"})
 _SCRIPT_PYTHON = frozenset({"python", "python3"})
 _TIMEIT_MARKER = "_tt_layering_timeit"
+_TIMEIT_MARKER_ARG = "_tt_layering_marker"
 _MAGIC_TOKEN = re.compile(r"^%{1,2}[A-Za-z_]")
 _SHELL_ASSIGN = re.compile(r"^(\s*)((?:[A-Za-z_]\w*)(?:\s*,\s*[A-Za-z_]\w*)*)\s*=(?!=)\s*!!?(?!=).*$")
 _MAGIC_ASSIGN = re.compile(
@@ -60,6 +61,8 @@ _VALUE_MAGICS = frozenset({"%time", "%%time"})
 _SCAN_MAGICS = frozenset({"%time", "%%time", "%timeit", "%%timeit", "%prun", "%%prun"})
 _STRING_PREFIXES = frozenset({"", "r", "u", "b", "f", "fr", "rf", "br", "rb"})
 _LOOP_PASS_LIMIT = 128
+# Further finally states share one conservative join instead of doubling at each nested level.
+_FINALLY_STATE_LIMIT = 8
 _HELP_LINE = re.compile(
     r"^(?P<indent>[ \t]*)(?:\?\??(?!\d)[\w*]+(?:\.(?!\d)[\w*]+)*|(?!\d)[\w*]+(?:\.(?!\d)[\w*]+)*\?\??)[ \t]*$"
 )
@@ -437,6 +440,11 @@ class _ImportCollector(ast.NodeVisitor):
         self._replay = False
         # Cleanup result for one try and one incoming binding state.
         self._finally_cache = {}
+        # Precise incoming states for one finally, then one joined state past the bound.
+        self._finally_buckets = {}
+        self._finally_joined = {}
+        # The finally node whose joined state is being walked. Inner nodes keep their own bound.
+        self._finally_joining = None
         # A break or continue has left this straight-line path.
         self._terminated = False
 
@@ -1131,6 +1139,49 @@ class _ImportCollector(ast.NodeVisitor):
         if self._continue_states is not None and continues:
             self._continue_states.extend(continues)
 
+    def _join_states(self, states):
+        # Union loader kinds so one cleanup covers every joined incoming state.
+        saved_record = self._record_seen
+        saved_writes = self._writes
+        self._record_seen = False
+        self._writes = None
+        try:
+            self._restore_state(states[0])
+            joined = self._snapshot_state()
+            scope = self.scope
+            for other in states[1:]:
+                self._merge_branches(scope, joined, joined, other)
+                joined = self._snapshot_state()
+            return joined
+        finally:
+            self._record_seen = saved_record
+            self._writes = saved_writes
+
+    def _visit_joined_finally(self, node, incoming, incoming_key):
+        previous = self._finally_joined.get(id(node))
+        if previous is None:
+            parts = [*self._finally_buckets[id(node)], incoming]
+        else:
+            parts = [previous, incoming]
+        joined = self._join_states(parts)
+        self._finally_joined[id(node)] = joined
+        joined_key = self._cleanup_key(node, joined)
+        cached = self._finally_cache.get(joined_key)
+        if cached is not None:
+            self._finally_cache[incoming_key] = cached
+            self._reuse_finally(cached)
+            return
+        saved_joining = self._finally_joining
+        self._finally_joining = node
+        try:
+            self._restore_state(joined)
+            self._visit_finalbody(node)
+        finally:
+            self._finally_joining = saved_joining
+        cached = self._finally_cache.get(joined_key)
+        if cached is not None:
+            self._finally_cache[incoming_key] = cached
+
     def _visit_finalbody(self, node):
         # Same bindings reuse this cleanup instead of walking every nested path again.
         if not node.finalbody:
@@ -1141,6 +1192,12 @@ class _ImportCollector(ast.NodeVisitor):
         if cached is not None:
             self._reuse_finally(cached)
             return
+        if self._finally_joining is not node:
+            bucket = self._finally_buckets.setdefault(id(node), [])
+            if len(bucket) >= _FINALLY_STATE_LIMIT:
+                self._visit_joined_finally(node, incoming, key)
+                return
+            bucket.append(incoming)
         breaks = self._break_states
         continues = self._continue_states
         break_base = len(breaks) if breaks is not None else None
@@ -1202,13 +1259,19 @@ class _ImportCollector(ast.NodeVisitor):
         checkpoints = []
         else_checkpoints = []
         self._exception_points = checkpoints
+        self._terminated = False
         try:
             for statement in node.body:
                 self.visit(statement)
+            body_terminated = self._terminated
             self._exception_points = else_checkpoints
-            for statement in node.orelse:
-                self.visit(statement)
-            success = self._snapshot_state()
+            self._terminated = False
+            if not body_terminated:
+                for statement in node.orelse:
+                    self.visit(statement)
+            orelse_terminated = self._terminated
+            # A break leaves this path without skipping a handler that can still run.
+            success = None if body_terminated or orelse_terminated else self._snapshot_state()
             # Handlers and finally are not statements of this body, and not of an enclosing body.
             self._exception_points = None
             handler_states = []
@@ -1222,11 +1285,18 @@ class _ImportCollector(ast.NodeVisitor):
                 try:
                     for handler in node.handlers:
                         self._restore_state(entry)
+                        self._terminated = False
                         self.visit(handler)
-                        handler_states.append(self._snapshot_state())
+                        if not self._terminated:
+                            handler_states.append(self._snapshot_state())
                 finally:
                     self._handler_checkpoints = saved_checkpoints
-            self._collapse(scope, [success, *handler_states])
+            fallthrough = [state for state in (success, *handler_states) if state is not None]
+            if not fallthrough:
+                self._terminated = True
+            else:
+                self._terminated = False
+                self._collapse(scope, fallthrough)
             break_end = len(self._break_states) if self._break_states is not None else None
             continue_end = len(self._continue_states) if self._continue_states is not None else None
             # An uncaught raise still runs finally, then can enter an enclosing handler.
@@ -1272,6 +1342,8 @@ class _ImportCollector(ast.NodeVisitor):
             self.visit(node.type)
         self._bind(node.name, "")
         for statement in node.body:
+            if self._terminated:
+                break
             # A later statement can raise and still enter finally with this binding.
             if self._handler_checkpoints is not None:
                 self._handler_checkpoints.append(self._snapshot_state())
@@ -1527,9 +1599,12 @@ def _selected_paths(argv):
     targets = []
     for arg in argv:
         path = _as_repo_path(arg)
-        if path.suffix not in _SCAN_SUFFIXES or not path.is_file():
+        # Match link targets of every suffix, then scan only .py and .ipynb paths directly.
+        if path.is_dir() or not (path.is_file() or path.is_symlink()):
             continue
         targets.append(path)
+        if path.suffix not in _SCAN_SUFFIXES:
+            continue
         try:
             rel = _rel(path)
         except ValueError:
@@ -1671,20 +1746,34 @@ def _line_magic_statement(token, rest):
     return None
 
 
+def _timeit_marker_call(statement):
+    return f"{_TIMEIT_MARKER}({statement.strip()!r}, {_TIMEIT_MARKER_ARG}=True)"
+
+
 def _is_timeit_marker(node):
+    # The keyword is emitted by notebook normalization. A handwritten call is not a payload.
+    if (
+        not isinstance(node.func, ast.Name)
+        or node.func.id != _TIMEIT_MARKER
+        or len(node.args) != 1
+        or len(node.keywords) != 1
+    ):
+        return False
+    argument = node.args[0]
+    keyword = node.keywords[0]
     return (
-        isinstance(node.func, ast.Name)
-        and node.func.id == _TIMEIT_MARKER
-        and len(node.args) == 1
-        and isinstance(node.args[0], ast.Constant)
-        and isinstance(node.args[0].value, str)
+        keyword.arg == _TIMEIT_MARKER_ARG
+        and isinstance(keyword.value, ast.Constant)
+        and keyword.value.value is True
+        and isinstance(argument, ast.Constant)
+        and isinstance(argument.value, str)
     )
 
 
 def _timeit_marker_line(indent, statement, ending):
     if statement is None or not statement.strip():
         return f"{indent}pass{ending}"
-    return f"{indent}{_TIMEIT_MARKER}({statement.strip()!r}){ending}"
+    return f"{indent}{_timeit_marker_call(statement)}{ending}"
 
 
 def _help_pass_line(line):
@@ -1752,7 +1841,7 @@ def _magic_assignment(line):
         return f"{indent}{targets} = {payload}{newline}"
     if token in _VALUE_MAGICS:
         return f"{indent}{payload}; {targets} = None{newline}"
-    return f"{indent}{targets} = {_TIMEIT_MARKER}({payload!r}){newline}"
+    return f"{indent}{targets} = {_timeit_marker_call(payload)}{newline}"
 
 
 class _LineState:

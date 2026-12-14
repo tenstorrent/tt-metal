@@ -112,10 +112,10 @@ repos:
       pass_filenames: true
       types: []
       types_or: [file, symlink]
-      # Changed files are scanned as given, including symlinks.
-      # Any Python path is forwarded so a link target outside ttnn/ and models/ is matched by the scanner.
+      # Any changed file or symlink is forwarded so a target of any suffix can be matched.
+      # The scanner then checks .py and .ipynb paths, including links to those targets.
       # No arguments, this script, or the shared loader, rescans both trees.
-      files: ^.*\.(py|ipynb)$
+      files: ^
 - repo: local
   hooks:
     - id: check-ttnn-test-imports

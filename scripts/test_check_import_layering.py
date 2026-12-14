@@ -1161,6 +1161,72 @@ def test_break_runs_finally_before_the_loop_exits():
     )
 
 
+def test_handler_runs_when_the_try_body_breaks():
+    assert (
+        statements(
+            """
+        for item in items:
+            try:
+                risky()
+                break
+            except Exception:
+                import tests
+            import models
+        """,
+            _TTNN,
+        )
+        == ["import tests", "import models"]
+    )
+    assert (
+        statements(
+            """
+        for item in items:
+            try:
+                risky()
+            except Exception:
+                break
+            import models
+        """,
+            _TTNN,
+        )
+        == ["import models"]
+    )
+    assert (
+        statements(
+            """
+        load = other
+        for item in items:
+            try:
+                from importlib import import_module as load
+                break
+            except Exception:
+                load = fallback
+            load("models")
+        load("tests")
+        """,
+            _TTNN,
+        )
+        == ["load('tests')"]
+    )
+    assert (
+        statements(
+            """
+        load = other
+        for item in items:
+            try:
+                break
+            except Exception:
+                pass
+            finally:
+                from importlib import import_module as load
+        load("models")
+        """,
+            _TTNN,
+        )
+        == ["load('models')"]
+    )
+
+
 def test_while_keeps_a_loader_when_the_body_may_not_run():
     assert (
         statements(
@@ -1746,17 +1812,19 @@ def test_finally_sees_a_loader_bound_before_a_handler_raises():
     )
 
 
-def _differing_finally_nest(depth, tail):
+def _differing_finally_nest(depth, tail, distinct=False):
     source = tail
-    for _level in range(depth):
+    for level in range(depth, 0, -1):
+        name = f"load_{level}" if distinct else "load"
         source = (
             "try:\n"
-            "    from importlib import import_module as load\n"
+            f"    from importlib import import_module as {name}\n"
             "    risky()\n"
-            "    load = fallback\n"
+            f"    {name} = fallback\n"
             "finally:\n" + textwrap.indent(source, "    ")
         )
-    return "from importlib import import_module as load\n" + source
+    outer = "load_0" if distinct else "load"
+    return f"from importlib import import_module as {outer}\n" + source
 
 
 def test_nested_finally_reuses_cleanup_when_bindings_differ():
@@ -1772,7 +1840,12 @@ def test_nested_finally_reuses_cleanup_when_bindings_differ():
         collector = CountingCollector()
         collector.visit(ast.parse(_differing_finally_nest(depth, "pass")))
         assert collector.passes == 2
+        collector = CountingCollector()
+        collector.visit(ast.parse(_differing_finally_nest(depth, "pass", distinct=True)))
+        assert collector.passes <= chk._FINALLY_STATE_LIMIT + depth
     assert statements(_differing_finally_nest(12, 'load("models")') + '\nload("models")\n', _TTNN) == ["load('models')"]
+    distinct = _differing_finally_nest(12, 'load_1("models")', distinct=True)
+    assert statements(distinct + '\nload_1("models")\n', _TTNN) == ["load_1('models')"]
 
 
 def test_nested_finally_skips_a_second_visit_when_bindings_match():
@@ -2026,6 +2099,20 @@ def test_notebook_help_expression_keeps_the_cell_valid():
     assert [statement for _lineno, _package, statement in hits] == ["import models", "import tests"]
 
 
+def test_handwritten_timeit_marker_is_not_a_payload():
+    assert statements('_tt_layering_timeit("import models")', _TTNN) == []
+    assert statements('_tt_layering_timeit("this is not python")', _TTNN) == []
+    text = _notebook(
+        [
+            {"cell_type": "code", "source": "%timeit import models\n_tt_layering_timeit('import tests')\n"},
+            {"cell_type": "code", "source": "_tt_layering_timeit('not python')\nimport tests\n"},
+        ]
+    )
+    hits, errors = chk._notebook_hits("ttnn/example.ipynb", text, _TTNN)
+    assert errors == []
+    assert [statement for _lineno, _package, statement in hits] == ["import models", "import tests"]
+
+
 def test_timeit_assignment_does_not_hide_a_loader():
     text = _notebook(
         [
@@ -2102,7 +2189,9 @@ def test_hook_filter_covers_notebooks_and_symlink_targets():
     assert pattern.search("tests/didt/test_deepseek_v3_128k_matmul.py")
     assert pattern.search("tests/other/target_only.py")
     assert pattern.search("tests/tt_metal/tt_metal/test_example.py")
-    assert not pattern.search("tests/other/notes.txt")
+    assert pattern.search("tests/other/notes.txt")
+    assert pattern.search("shared/adapter.inc")
+    assert pattern.search("shared/adapter")
     external = False
     for path in chk._tracked_scan_paths():
         if not path.is_symlink():
@@ -2239,6 +2328,47 @@ def test_in_tree_symlink_target_is_checked_under_the_link_rules(tmp_path, monkey
     assert "models/shared.py:2: import tests" in messages
     assert "ttnn/shared.py:2: import tests" in messages
     assert not any(message.startswith("models/shared.py") and "import models" in message for message in messages)
+
+
+def test_symlink_target_of_any_suffix_is_checked_through_the_link(tmp_path, monkeypatch, isolated_git_env):
+    repo = tmp_path / "repo"
+    (repo / "ttnn").mkdir(parents=True)
+    (repo / "models").mkdir()
+    shared = repo / "shared"
+    shared.mkdir()
+    included = shared / "adapter.inc"
+    included.write_text("import models\n", encoding="utf-8")
+    current = shared / "current"
+    current.symlink_to("adapter.inc")
+    link = repo / "ttnn" / "adapter.py"
+    link.symlink_to("../shared/current")
+    _git(repo, "init", "-q")
+    _git(repo, "add", "--", "ttnn/adapter.py")
+    monkeypatch.setattr(chk, "_REPO_ROOT", repo)
+
+    def listed(argv):
+        paths = chk._iter_paths(argv)
+        assert paths is not None
+        return [chk._rel(path) for path in paths]
+
+    assert listed([str(included)]) == ["ttnn/adapter.py"]
+    assert listed([str(current)]) == ["ttnn/adapter.py"]
+    assert "shared/adapter.inc" not in listed([])
+    assert "ttnn/adapter.py" in listed([])
+    grouped, errors = chk.scan([str(included)])
+    assert errors == []
+    messages = chk.messages_over_pin(grouped, {})
+    assert any(message.startswith("ttnn/adapter.py") and "import models" in message for message in messages)
+
+    other = shared / "other.inc"
+    other.write_text("import tests\n", encoding="utf-8")
+    current.unlink()
+    current.symlink_to("other.inc")
+    grouped, errors = chk.scan([str(current)])
+    assert errors == []
+    messages = chk.messages_over_pin(grouped, {})
+    assert any(message.startswith("ttnn/adapter.py") and "import tests" in message for message in messages)
+    assert not any("import models" in message for message in messages)
 
 
 def test_symlink_outside_the_checkout_or_not_a_regular_file_is_not_read(tmp_path, monkeypatch, isolated_git_env):

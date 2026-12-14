@@ -71,6 +71,14 @@ def test_pre_commit_config_runs_the_runner_and_layering_suites():
     ]
 
 
+def test_layering_suite_runs_for_its_helper_and_tracer_notebook():
+    suite = "scripts/test_check_import_layering.py"
+    selected = runner.tests_for(["scripts/test_run_checker_tests.py"])
+    assert "scripts/test_run_checker_tests.py" in selected
+    assert suite in selected
+    assert runner.tests_for(["ttnn/tutorials/ttnn_tracer_model.ipynb"]) == [suite]
+
+
 def test_in_scope_symlink_runs_the_layering_suite():
     link = "models/demos/deepseek_v3_d_p/tests/didt/test_deepseek_v3_128k_matmul.py"
     assert os.path.islink(os.path.join(runner.REPO_ROOT, link))

@@ -109,6 +109,8 @@ CHECKS = (
                 "scripts/python_imports.py",
                 "scripts/check_import_layering.py",
                 "scripts/test_check_import_layering.py",
+                "scripts/test_run_checker_tests.py",
+                "ttnn/tutorials/ttnn_tracer_model.ipynb",
                 ".pre-commit-config.yaml",
             }
         ),
