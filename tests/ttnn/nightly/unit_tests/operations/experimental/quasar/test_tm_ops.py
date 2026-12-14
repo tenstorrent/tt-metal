@@ -726,7 +726,7 @@ def test_quasar_pad_tile_each_factory(device, use_multicore, dtype):
     )
 
     expected = torch.nn.functional.pad(torch_input, (0, 64, 0, 32, 0, 1), value=2.0)
-    assert torch.equal(ttnn.to_torch(tt_output), expected)
+    assert_equal(expected, ttnn.to_torch(tt_output))
 
 
 @pytest.mark.parametrize("shard_orient", [ttnn.ShardOrientation.ROW_MAJOR, ttnn.ShardOrientation.COL_MAJOR])
