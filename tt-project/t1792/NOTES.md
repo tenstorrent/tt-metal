@@ -478,3 +478,41 @@ Obligation progress filed 22:35 PST for o879, o900, o893.
 `JOBS2=fl:4:bfloat16 stage-c31-1792.sh start`; its output is compared on yyz2-c21u08 with `cmpref1792.py` against
 `ref-fl-s42-f4` (relay through this host). Else it waits for Quad's free note for yyz2-d35u02, or is dropped with a
 note (the text bf16 control already answers number format against port).
+
+## 23:15 PST 12-13, run 7240 (wake: rows of text4bf16f2 made; updates 22:18, 22:25, 22:33 PST)
+
+- Fault of my own, fixed: `cmpref1792.py` started at `forward01.pt` (the render saves `forward00.pt` first), so the
+  row first read as forward 1 was forward 2. Fixed (starts at 0, labels from 1, names the file), copied to
+  yyz2-c21u08 `bin/` by rename (sha256 f8b8ab570b880184...), rerun 23:11 PST. The watcher's end-of-control compare
+  (`rows/text4bf16`) uses the fixed copy.
+- Authors' bf16 against authors' fp32, 4-step text, forwards 1-2 (`rows/text4bf16f2.cmpref.txt`):
+  video velocity PCC 0.999563 0.977664 (rel err 2.9 % 21.0 %); audio velocity PCC 0.999944 0.999547; input to
+  forward 2 PCC 0.999998 (rel err 0.18 %); latent after f1, f2 PCC 0.999998 0.997112 (rel err 0.18 % 7.6 %).
+  Ours against authors' fp32: velocity PCC 0.9976 0.9238 (rel err 6.85 % 38.94 %), latent after f2 PCC 0.9900.
+  Reading (noted for task 1843): the jump at forward 2 is the model's own sensitivity (the authors' own bf16 goes
+  2.9 % -> 21 % on an input 0.18 % off); our error is about 2x the authors' bf16 error at each forward (2.4x f1,
+  1.9x f2): number format explains about half of our forward-2 relative error (about 30 % of its energy), the rest
+  starts as our larger forward-1 error. Final rows (4 forwards + final latent) when the control ends.
+- Update 22:33 PST (6-step first + last fp32 now on a box with 24 free CPUs): not started as a second render.
+  yyz2-d30u08 load 69-71 of 64 at 23:05 and 23:09 PST (three FastH3 renders: task 1841 on 32-55, task 1843 on 8-31
+  and 32-55). yyz2-c21u08: EPYC 9354P 32 cores x 2 threads, outside 8-31 only 8 cores free (0-7/32-39), CPUs 40-63
+  are the second threads of the control's cores; gain about 10 min, cost a slower control and a guard against
+  mid1792.sh starting the same render twice. It stays in the c21u08 queue: `mid1792.sh` (pid 4073892 there) removes
+  `defer` and runs `JOBS=fl:6 queue1792.sh` when the control ends. DUE note and three CHECKPOINT notes written 23:13.
+- Box state 23:08 PST: c21u08 bf16 control forward 3 block 28/50 at 591 s (17.6 min a forward): ends about 23:40 PST.
+  d35u02 `ref-fl-s42-f4`: forward 3 of 4 saved 23:02 PST (53.7 min a forward): ends about 00:00-00:10 PST.
+- Still running here, detached under run 7194: `watch1792.sh` (pid 1887162), `relay1792.sh 1797253200` (pid 1887609).
+  Wake probe: `bash tt-project/t1792/probe1792.sh tt-project/state/runs/7194/watch1792.rc`.
+- yyz2-c31u02 is held by Quad until about 01:15 PST: no ssh there. The rig there (ledger 10237) is removed after
+  Quad's free note and before 08:30 PST 12-14.
+
+Next wakes, in order:
+1. `rows/text4bf16.made` (about 23:45 PST): read `rows/text4bf16.cmpref.txt`, note `ROWS authors bf16 vs authors
+   fp32 (4-step text): velocity PCC f1..f4 | final latent` beside ours (0.9976 0.9238 0.9322 0.9144 | 0.8757), touch
+   `rows/text4bf16.read`. Check on c21u08 that `ref-fl-s42-f6` started (`detach/queue.log`, `ref-fl-s42-f6/pid`).
+2. fl4 rows (about 00:50 PST): `ROWS flash 4-step first + last vs authors` note; then the yyz2-d35u02 check (no
+   FastH3 render left: `ps -eo pid,psr,etimes,args | grep -c '[r]ef1517.py\|[b]lk18'`; task 1825's fold check on
+   CPUs 8-31) and the reply to Quad (`ttp note --reply 6dc2febfbef76978 "... [Authored by AI]"`) unless 1825's
+   check still runs. `ttp obligation receipt o900` when the rows are noted.
+3. fl 6-step rows (about 03:30 PST): final `ROWS flash vs authors`, `MISSING flash proper`, the page, receipts for
+   o879 / o893, clean-up (task folders on both boxes, ledger 10053, 10096, 10140, 10183, 10237; `SENT quad c21u08`).
