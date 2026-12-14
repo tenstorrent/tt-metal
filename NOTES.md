@@ -744,3 +744,21 @@ Exact next step: write the split and its CPU test (tests under models/tt_dit/tes
   - New file names on the box (drive1891f.py, job1891f.sh) so the running chain's files stay untouched; a follow-on detached chain sends
     fA, fB only after `CHAINFIX done`.
 - Next: write that, CPU syntax check, copy to the box, start the follow-on chain; read f1c .. f4 rows; ROWS note; land 6302bd345d64.
+
+## State at 11:08 PST 12-14 (run 7459, after the 5th compaction)
+
+- f1c (broker job 289): rc "0 472", 18 of 18 clips, split on by key, ring fabric with the 4352 B set. Clean: the
+  sequence that hung at clip 3 runs through with the fix.
+- Chain `t1891-fix3` waits for task 1908's job a1 (order o939), then sends f3 (off,on1 line), f2, f2b (line 18 clips),
+  f4 (line8k). retry_when: `ttp detach --check $TTP_RUN_DIR/t1891-fix3.rc` (run 7459's folder).
+- Flash matched clip (10:38 PST update, item 2): CORRECTION to the 10:58 PST note: one arm per job, three jobs
+  (an arm's set-up is about 175 s + first clip; two arms do not fit 510 s): fA = boff (tree-c1386094baad, key =0),
+  fB = off (tree-07f7fdc43340, key =0), fC = on1 (fix tree, key =1), each quiet, line fabric set, seed 51, the
+  fixture /mnt/raid/smarton/fasth3-t1793/in/voice, Flash dir /mnt/raid/smarton/fasth3-t1793/flash.
+  Driver `tt-project/t1891/drive1891f.py` is written (compiles); dumps go to out/<tag>/dump-<arm>/ with meta.json;
+  fB compares with fA's dump, fC with fA's and fB's (T1891_CMP). Still to write: job1891f.sh, chainflash.sh (sends
+  only after `CHAINFIX done`, waits for task 1908's jobs, stops at the first job that is not clean), copy to the
+  box under the new names with a copy of task 1906's weights.json, start it detached.
+- Then: ROWS note, `ttp push --detach` from tmp/land (head 6302bd345d64) once rows (a)-(e) hold, landed note, serve
+  file line 1, replies (7879e336769ab439 to the serving project, aeee52ee9f426306 to ltx-rt-mac with the packet),
+  obligation o932 progress by 12:36 PST or its receipt.
