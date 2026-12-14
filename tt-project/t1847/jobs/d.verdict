@@ -1,0 +1,6 @@
+DIFFERS st1s-n243-f4-t-s42-d3 missing: No such file or directory None want fdf46a3ce7ed3b92 [73728]
+DIFFERS st1s-n243-f4-t-s42-d3-r missing: No such file or directory None want 37c58aa1d12ec6e5 [33536, 73728]
+DIFFERS ex4s-n243-f4-e-s42-d3 missing: No such file or directory None want 54cdbd1e6dfff0cf [77824]
+DIFFERS ex4s-n243-f4-e-s42-d3-r missing: No such file or directory None want 54cdbd1e6dfff0cf [77824]
+JOB rc 75 NOT explained
+VERDICT fail

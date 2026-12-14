@@ -1,5 +1,19 @@
 # Task 1847: Flash 4-step text jobs, first forward at two-thirds size as a per-job key
 
+## STATE 22:59 PST 12-13 (newest; read before the 22:55 block below)
+
+- Job d (broker job 041 on yyz2-d30u08, 22:56 PST) did **not start**: run1847.sh's own host load gate ("T1847 not
+  started: host load 62.95 is 48 or more"), job rc 75, broker command ended 0 (no reset), no clip ran. The chain
+  t1847-finish therefore ended 6 with `VERDICT fail` (four clips missing, "JOB rc 75 NOT explained"): that is no
+  result about the code.
+- Fix (kit only): the gate reads `$Q/loadmax` (written at stage from `LOADMAX1847`, default 48); finish1847.sh sets 128,
+  because this check compares hashes and gives no seconds row (the 22:47 PST update allows a no-seconds check at a
+  host load of about 70).
+- **Running detached since 22:58 PST: `finish1847.sh e`** as `t1847-finish2` (log `tt-project/state/runs/7214/
+  t1847-finish2.log`, rc `.../t1847-finish2.rc`). Same steps and exit codes as below, job name **e**, records
+  `jobs/e.*`, verdict `jobs/e.verdict`, clips in `out-d30u08/`. After a landing: `after-land.sh e` (the chain runs it).
+- ttp checks: 4 of 4 passed on 33060df8d39f (22:56 PST read). DUE note sent 22:57 PST: commit about 23:45 PST.
+
 ## STATE 22:55 PST 12-13 (read this first; run 7214 handed off `waiting` after its 8th compaction)
 
 - Land head: **33060df8d39f8fede4cff9af59fefdc0bf9360f1** (7bc2bd60a895 -> 616ae9fff066 -> 33060df8d39f on top of
