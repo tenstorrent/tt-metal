@@ -93,13 +93,7 @@ FORCE_INLINE void latent_all_to_all_gather(
             handoffs_seen[i] = 0;
         }
     }
-    uint32_t batch_packets = 0, batch_capacity = 0, write_address = 0;
-    auto flush = [&]() {
-        noc_async_read_barrier();
-        cb_push_back(staging_cb, batch_packets * tiles_per_packet);
-        packets_pushed += batch_packets;
-        batch_packets = 0;
-    };
+    PacketStager stager{packets_pushed};
     for (uint32_t unit_index = 0; unit_index < args.num_units; ++unit_index) {
         const uint32_t block = args.unit(unit_index).block();
         for (uint32_t core_index = 0; core_index < args.num_cores; ++core_index) {
@@ -111,35 +105,14 @@ FORCE_INLINE void latent_all_to_all_gather(
             volatile tt_l1_ptr uint32_t* handoff = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(
                 args.handoff_words_address + x_gather_handoff_bytes * core.index());
             const uint32_t target = ++handoffs_seen[core_index];
-            invalidate_l1_cache();
-            if (*handoff < target && batch_packets > 0) {
-                flush();
-            }
-            noc_semaphore_wait_min(handoff, target);
+            stager.wait_for_handoff(handoff, target);
             const uint64_t source_noc_address = get_noc_addr(
                 core.noc_x(),
                 core.noc_y(),
                 latent_address + first_row * tiles_per_row * moe_block_tiles::kBf16TileBytes);
-            for (uint32_t first_tile = 0; first_tile < tiles; first_tile += tiles_per_packet) {
-                if (batch_packets == 0) {
-                    batch_capacity = packets_per_group - packets_pushed % packets_per_group;
-                    cb_reserve_back(staging_cb, batch_capacity * tiles_per_packet);
-                    write_address = get_write_ptr(staging_cb);
-                }
-                const uint32_t packet_tiles =
-                    tiles - first_tile < tiles_per_packet ? tiles - first_tile : tiles_per_packet;
-                noc_async_read(
-                    source_noc_address + first_tile * moe_block_tiles::kBf16TileBytes,
-                    write_address + batch_packets * tiles_per_packet * moe_block_tiles::kBf16TileBytes,
-                    packet_tiles * moe_block_tiles::kBf16TileBytes);
-                if (++batch_packets == batch_capacity) {
-                    flush();
-                }
-            }
+            stager.stage(source_noc_address, tiles);
         }
-        if (batch_packets > 0) {
-            flush();
-        }
+        stager.flush();
     }
     if (chunk + 1 < x_gather_num_live_chunks) {
         return;

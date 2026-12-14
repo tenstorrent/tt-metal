@@ -7,6 +7,7 @@
 // chips a port tells "started".
 #pragma once
 
+#include <algorithm>
 #include <cstdint>
 #include <type_traits>
 #include "ttnn/cpp/ttnn/operations/experimental/moe_block/moe_head/device/kernels/row_block.hpp"
@@ -43,6 +44,57 @@ constexpr uint32_t gather_links = get_named_compile_time_arg_val(x_gather_names:
 // The gather, latent and reduce-scatter transfers share a staging buffer.
 constexpr uint32_t staging_cb = get_named_compile_time_arg_val(x_gather_names::kXGatherCb);
 constexpr uint32_t packets_per_group = get_named_compile_time_arg_val(x_gather_names::kPacketsPerGroup);
+
+// Latent exchange and reduce-scatter share the port's staging ring. Publish
+// half a group at a time so the sender can start while we read the rest.
+// Keep the sender's group boundary even after a partial flush or a unit change.
+struct PacketStager {
+    uint32_t& pushed;
+    uint32_t pending = 0;
+    uint32_t capacity = 0;
+    uint32_t address = 0;
+
+    FORCE_INLINE void flush() {
+        if (pending) {
+            noc_async_read_barrier();
+            cb_push_back(staging_cb, pending * tiles_per_packet);
+            pushed += pending;
+            pending = 0;
+        }
+    }
+
+    FORCE_INLINE void wait_for_handoff(volatile tt_l1_ptr uint32_t* mailbox, uint32_t target) {
+        invalidate_l1_cache();
+        if (*mailbox < target) {
+            flush();
+        }
+        noc_semaphore_wait_min(mailbox, target);
+    }
+
+    // Read contiguous tiles from one producer. A short final packet still
+    // occupies a full slot. Padded rows consume slots without a NoC read.
+    FORCE_INLINE void stage(uint64_t source, uint32_t tiles, bool live = true) {
+        constexpr uint32_t batch = (packets_per_group + 1) / 2;
+        constexpr uint32_t bytes = moe_block_tiles::kBf16TileBytes;
+        while (tiles) {
+            if (!pending) {
+                capacity = std::min(batch, packets_per_group - pushed % packets_per_group);
+                cb_reserve_back(staging_cb, capacity * tiles_per_packet);
+                address = get_write_ptr(staging_cb);
+            }
+            const uint32_t count = std::min(tiles, (capacity - pending) * tiles_per_packet);
+            if (live) {
+                noc_async_read(source, address + pending * tiles_per_packet * bytes, count * bytes);
+            }
+            source += count * bytes;
+            tiles -= count;
+            pending += (count + tiles_per_packet - 1) / tiles_per_packet;
+            if (pending == capacity) {
+                flush();
+            }
+        }
+    }
+};
 
 // The latent and reduce-scatter sends share the staging buffer. Service logits,
 // routing and credits once per packet group. A producer can publish a partial

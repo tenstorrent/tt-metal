@@ -132,9 +132,8 @@ FORCE_INLINE ReduceScatterPiece reduce_scatter_piece(uint32_t pass, uint32_t pas
 
 // (the stager) gather my units of chunk `chunk`: per unit, per core of my link in the unit's halves holding tiles of
 // its block: wait its hand-off on my mailbox word of it, NoC-read its bf16 sub-block from its FINB (compact in the
-// chip's entry order) in packets of tiles_per_packet tiles into the staging buffer; a batch ends at a multiple of
-// packets_per_group packets (packets_pushed: since the phases after the gather began - the staging buffer's batch
-// alignment), at the end of a unit and before a blocking wait. The mailbox targets count up over the chunks
+// chip's entry order) in packets of tiles_per_packet tiles into the staging buffer. Flush each unit before
+// moving to the next destination. The mailbox targets count up over the chunks
 // (handoffs_seen, a word a core: the caller's). After chunk m (not the last live one) +1 on the FINB-free word of every
 // core read - its FINB is free for chunk m + 1; after the last the mailbox words re-armed.
 FORCE_INLINE void reduce_scatter_gather(
@@ -147,13 +146,7 @@ FORCE_INLINE void reduce_scatter_gather(
             handoffs_seen[i] = 0;
         }
     }
-    uint32_t batch_packets = 0, batch_capacity = 0, write_address = 0;
-    auto flush = [&]() {
-        noc_async_read_barrier();
-        cb_push_back(staging_cb, batch_packets * tiles_per_packet);
-        packets_pushed += batch_packets;
-        batch_packets = 0;
-    };
+    PacketStager stager{packets_pushed};
     for (uint32_t unit_index = 0; unit_index < args.num_units; ++unit_index) {
         const ReduceScatterUnit unit = args.unit(unit_index);
         const uint32_t block = unit.block();
@@ -180,39 +173,16 @@ FORCE_INLINE void reduce_scatter_gather(
                 // A whole-block producer posts once even when its peers stream.
                 handoffs_seen[core_index] += core.pass_columns() ? signals : 1;
                 const uint32_t target = handoffs_seen[core_index];
-                invalidate_l1_cache();
-                if (*mailbox < target && batch_packets > 0) {
-                    flush();  // (never hold reads while blocked on a producer)
-                }
-                noc_semaphore_wait_min(mailbox, target);
+                stager.wait_for_handoff(mailbox, target);
                 const uint64_t source_noc_address = get_noc_addr(
                     core.noc_x(),
                     core.noc_y(),
                     args.final_block_address + final_block_offset * moe_block_tiles::kBf16TileBytes);
                 const bool live = x_gather_block_real(chunk, core.index(), block);  // (padding rows only: not read)
-                for (uint32_t first_tile = 0; first_tile < tiles; first_tile += tiles_per_packet) {
-                    if (batch_packets == 0) {
-                        batch_capacity = packets_per_group - packets_pushed % packets_per_group;
-                        cb_reserve_back(staging_cb, batch_capacity * tiles_per_packet);
-                        write_address = get_write_ptr(staging_cb);
-                    }
-                    const uint32_t packet_tiles =
-                        tiles - first_tile < tiles_per_packet ? tiles - first_tile : tiles_per_packet;
-                    if (live) {
-                        noc_async_read(
-                            source_noc_address + first_tile * moe_block_tiles::kBf16TileBytes,
-                            write_address + batch_packets * tiles_per_packet * moe_block_tiles::kBf16TileBytes,
-                            packet_tiles * moe_block_tiles::kBf16TileBytes);
-                    }
-                    if (++batch_packets == batch_capacity) {
-                        flush();
-                    }
-                }
+                stager.stage(source_noc_address, tiles, live);
             }
         }
-        if (batch_packets > 0) {
-            flush();
-        }
+        stager.flush();
     }
     if (chunk + 1 < x_gather_num_live_chunks) {  // (every read of the chunk landed - each unit ends in a flush)
         for (uint32_t i = 0; i < args.num_cores; ++i) {
