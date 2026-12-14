@@ -124,3 +124,55 @@ def test_cp2_writer_aligned_chunk_keeps_the_two_writes(cp2):
         assert fills == [(c * S2 + e0 // 2, n // 2) for c in range(2)], fills
     w = torch.arange(S // r)
     assert torch.equal(exp.idx2.t[b, 0, ((w // ic) % 2) * S2 + (w // (2 * ic)) * ic + w % ic], keys_all)
+
+
+def test_idx_chip_runs_follow_the_ring_map():
+    """DS41F-0178 (12-14, DNIJ_RESTORE_XK): idx_block_writes' blocks grouped by chip -- at most two runs, each contiguous in the
+    export, their row order a permutation of [0, n), and every key of a run at the ring's (chip, local) row."""
+    g = torch.Generator().manual_seed(1)
+    for ic in (512, 1024):
+        S2 = 1 << 20
+        for _ in range(300):
+            e0 = int(torch.randint(0, 4096, (1,), generator=g)) * 32
+            n = int(torch.randint(1, 400, (1,), generator=g)) * 32
+            runs = kv_export.idx_chip_runs(e0, n, ic, S2)
+            assert 1 <= len(runs) <= 2
+            order = kv_export.idx_chip_order(e0, n, ic, S2)
+            assert sorted(order) == list(range(n))
+            for row, blocks in runs:
+                w = torch.tensor([e0 + i for lo, hi in blocks for i in range(lo, hi)])
+                home = ((w // ic) % 2) * S2 + (w // (2 * ic)) * ic + w % ic
+                assert torch.equal(home, row + torch.arange(len(w))), (ic, e0, n, row)
+
+
+def test_restore_keys_by_chip_equal_block_writes(cp2):
+    """DS41F-0178 (12-14): _write_keys_runs (the record's keys reordered on the host, one fill a chip) leaves the export's key
+    rows exactly as _write_idx_blocks (one slice + fill a block) does, for the 4 chunks of a 4-chunk prompt at ratio 2 (layer
+    8: e0 = 2560 k, n = 2560, the block path), with 2 fills a chunk instead of 5."""
+    ic = cp2
+    S, layer = 4 * CHUNK, 8
+    r = SOURCES[layer]
+    n, S2 = CHUNK // r, S // r // 2
+    keys_all = golden(KEY, layer, range(S // r), 128)
+    got = {}
+    for how in ("blocks", "runs"):
+        exp = export_for(S)
+        b = exp.ent_batch(0, layer)
+        fills0 = len(stub.STATS["fill"])
+        for k in range(4):
+            e0 = k * n
+            if how == "blocks":
+                kv_export._write_idx_blocks(exp.idx2, tile(keys_all[e0 : e0 + n], ttnn.bfloat8_b), b, e0, n, ic, S2)
+            else:
+                order = torch.tensor(kv_export.idx_chip_order(e0, n, ic, S2))
+                rm = stub.FakeTensor(
+                    keys_all[e0 : e0 + n][order][None, None].clone(), ttnn.bfloat16, ttnn.ROW_MAJOR_LAYOUT
+                )
+                kv_export._write_keys_runs(exp.idx2, rm, b, e0, n, ic, S2)
+        fills = [f for f in stub.STATS["fill"][fills0:] if f[0] == exp.idx2._addr]
+        got[how] = (exp.idx2.t.clone(), len(fills))
+    assert torch.equal(got["runs"][0], got["blocks"][0])
+    assert got["blocks"][1] == 4 * 5 and got["runs"][1] == 4 * 2, (got["blocks"][1], got["runs"][1])
+    w = torch.arange(S // r)
+    b = export_for(S).ent_batch(0, layer)
+    assert torch.equal(got["runs"][0][b, 0, ((w // ic) % 2) * S2 + (w // (2 * ic)) * ic + w % ic], keys_all)

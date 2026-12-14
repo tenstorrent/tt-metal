@@ -428,11 +428,13 @@ def _write_keys_cp2(idx, k8, b, e0, n, ic, S2):
         _write_idx_blocks(idx, k8, b, e0, n, ic, S2)
 
 
-def _write_entry_halves(exp, attn, b, e0, n, halves, k8, *, ratio, ent, idx):
+def _write_entry_halves(exp, attn, b, e0, n, halves, k8, *, ratio, ent, idx, host_keys=None):
     """DS41F-0183 lean restore 3 (CP2 only): _write_entry_rows for a host-prefix RESTORED chunk whose entry rows come
     from the record already in the export's chip-major order -- ``halves`` [h0, h1], each [1, 1, n / 2, 512] bf16
     ROW_MAJOR (what _chip_major(rows, 8)'s halves become after _write_rm's TILE -> ROW_MAJOR: exact moves), written by
     the writer's update_padded_kv_cache pieces; the keys as _write_entry_rows (``k8`` bfp8 TILE). Consumes ``halves``.
+    ``host_keys`` (DS41F-0178 DNIJ_RESTORE_XK): the record's keys in ``idx_chip_order`` instead of ``k8`` (then None),
+    written one fill a chip by ``_write_keys_runs`` (consumed).
     """
     assert cp2_split() and os.environ.get("V41_EXPORT_CP2_IDX", "1") != "0", "lean restore 3: the CP2 split export only"
     S2 = exp.max_seq_len // ratio // 2
@@ -455,7 +457,10 @@ def _write_entry_halves(exp, attn, b, e0, n, halves, k8, *, ratio, ent, idx):
                 ttnn.deallocate(p)
             if h.is_allocated():
                 ttnn.deallocate(h)
-    _write_keys_cp2(idx, k8, b, e0, n, ic, S2)
+    if host_keys is not None:
+        _write_keys_runs(idx, host_keys, b, e0, n, ic, S2)
+    else:
+        _write_keys_cp2(idx, k8, b, e0, n, ic, S2)
 
 
 def idx_block_writes(e0: int, n: int, ic: int, S2: int) -> list:
@@ -471,6 +476,51 @@ def idx_block_writes(e0: int, n: int, ic: int, S2: int) -> list:
         out.append((w - e0, stop - e0, chip * S2 + local))
         w = stop
     return out
+
+
+def idx_chip_runs(e0: int, n: int, ic: int, S2: int) -> list:
+    """DS41F-0178 (12-14, restore keys by chip): ``idx_block_writes``' blocks grouped by the chip they land on, in order of
+    first appearance: [(export row, [(lo, hi), ...])], one entry a chip. A chip's blocks are contiguous in the export (its
+    local rows follow each other: block w // ic of the same parity -> local (w // 2 ic) ic + w % ic), so a key slab ordered
+    chip by chip -- each chip's blocks back to back -- is written with ONE fill a chip instead of one a block. Asserted here
+    (a gap raises). Device-free; the host test checks it row by row against ``idx_block_writes``."""
+    runs = {}
+    for lo, hi, row in idx_block_writes(e0, n, ic, S2):
+        chip = row // S2
+        r = runs.setdefault(chip, [row, row, []])
+        if r[1] != row:
+            raise AssertionError(f"idx_chip_runs: chip {chip} blocks not contiguous at e0={e0} n={n} ({r[1]} != {row})")
+        r[1] = row + (hi - lo)
+        r[2].append((lo, hi))
+    return [(r[0], r[2]) for r in runs.values()]
+
+
+def idx_chip_order(e0: int, n: int, ic: int, S2: int) -> list:
+    """The row order of ``idx_chip_runs`` (k8 row indices, chip by chip): a permutation of range(n)."""
+    return [w for _, blocks in idx_chip_runs(e0, n, ic, S2) for lo, hi in blocks for w in range(lo, hi)]
+
+
+def _write_keys_runs(idx, keys_rm, b, e0, n, ic, S2):
+    """DS41F-0178 (12-14, DNIJ_RESTORE_XK): a RESTORED chunk's index keys [e0, e0 + n) from the record, already in
+    ``idx_chip_order`` (``keys_rm`` [1, 1, n, 128] bf16 ROW_MAJOR, consumed): tilize + bfp8 once, then ONE fill a chip
+    (2) instead of ``_write_idx_blocks``' slice + fill a block (5 for a 5,120-token chunk at ratio 2). Same bytes: bfp8_b
+    shares an exponent only within a row's 16-value group, so a row encodes alike wherever it sits, and every run starts on
+    a 32-row (tile) boundary of the export, as each block did."""
+    t = ttnn.to_layout(keys_rm, ttnn.TILE_LAYOUT)
+    ttnn.deallocate(keys_rm)
+    k8 = ttnn.typecast(t, ttnn.bfloat8_b)
+    ttnn.deallocate(t)
+    try:
+        off = 0
+        for row, blocks in idx_chip_runs(e0, n, ic, S2):
+            cnt = sum(hi - lo for lo, hi in blocks)
+            piece = k8 if (off, cnt) == (0, n) else ttnn.slice(k8, [0, 0, off, 0], [1, 1, off + cnt, INDEX_HEAD_DIM])
+            ttnn.kv_cache.fill_cache_for_user_(idx, piece, b, update_idx=row)
+            if piece is not k8:
+                ttnn.deallocate(piece)
+            off += cnt
+    finally:
+        ttnn.deallocate(k8)
 
 
 def _write_idx_blocks(idx, k8, b, e0, n, ic, S2):

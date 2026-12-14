@@ -34,9 +34,9 @@ def restore_path(request, monkeypatch):
     return request.param
 
 
-def build(monkeypatch, budget=64):
+def build(monkeypatch, budget=64, max_seq=4 * CHUNK):
     monkeypatch.setenv("DNIJ_HOST_PREFIX_MIB", str(budget))
-    shim, inner, kv, acks = make_shim(users=1)
+    shim, inner, kv, acks = make_shim(users=1, max_seq=max_seq)
     inner._host_ids = lambda inp, start, end: inp.t.flatten().long()
 
     # FakeWindow's cold model generates deterministic rows. Validate the *values and positions* restored into
@@ -207,3 +207,124 @@ def test_deferred_window_work(monkeypatch):
         if defer == "1":
             assert hp.deferred == {"dropped": 1, "materialized": 1}
             assert {lo for _, lo in loads} == {2 * CHUNK - 192}  # the last restored chunk's ring, loaded once
+
+
+def _turns(rt, kv, turns):
+    from models.demos.deepseek_v3_d_p.tt.v41.decoder_cone import is_decoder_chunk
+
+    for ids in turns:
+        for start in range(0, len(ids), CHUNK):
+            end = min(start + CHUNK, len(ids))
+            flags = (D28 if is_decoder_chunk(end, len(ids)) else 0) | (L30 if end == len(ids) else 0)
+            send(rt, kv, ids[start:end], start, flags)
+
+
+@pytest.mark.parametrize("cone", ["0", "1"])
+def test_cone_chunk_captured_then_restored(monkeypatch, cone):
+    """DS41F-0178 (12-14) DNIJ_CAPTURE_CONE: turn b's final chunk (2,304 tokens) is shorter than the 2,541-token cone, so its
+    full chunk [10240, 15360) is a decoder-cone chunk -- computed, and with the flag captured. Turn c extends b; there that
+    chunk is an ordinary encoder chunk and is RESTORED (3 restored chunks, not 2). A cone chunk itself is never restored.
+    """
+    monkeypatch.setenv("DNIJ_CAPTURE_CONE", cone)
+    rt, kv, acks, reports = build(
+        monkeypatch, budget=256, max_seq=8 * CHUNK
+    )  # (the cone chunk must end below max - chunk)
+    a, b = two_turn()
+    c = b + [1 + (53 * i) % 70000 for i in range(6016)]  # 23,680 tokens (128-aligned): [10240, 15360) left the cone
+    _turns(rt, kv, (a, b))
+    hp = rt.host_prefix
+    assert hp.cone["captured"] == (1 if cone == "1" else 0)
+    before = dict(rt.chunks)
+    reports.clear()
+    _turns(rt, kv, (c,))
+    restored = rt.chunks["restored"] - before["restored"]
+    assert restored == (3 if cone == "1" else 2), restored
+    assert rt.chunks["computed"] - before["computed"] == 5 - restored
+    assert [n for _, n in reports][:3] == (
+        [CHUNK, 2 * CHUNK, 3 * CHUNK] if cone == "1" else [CHUNK, 2 * CHUNK, 2 * CHUNK]
+    )
+    assert rt.inner.state(kv.their, 0).history.tolist()[: 3 * CHUNK] == c[: 3 * CHUNK] or cone == "0"
+    assert all(v[-1] for v in rt.cone_checks)
+
+
+def _xk_env(monkeypatch):
+    monkeypatch.setenv("V41_EXPORT_CP2", "1")
+    monkeypatch.setenv("V41_EXPORT_IDX_SHARD", "64")
+    monkeypatch.setenv("DNIJ_RESTORE_XK", "1")
+
+
+def _record_parts(rt):
+    from dnij_t0_common import ENT, KEY, SOURCES
+
+    parts = []
+    for i in rt.sources:
+        n = CHUNK // SOURCES[i]
+        parts += [golden(ENT, i, range(n), 512).bfloat16(), golden(KEY, i, range(n), 128).bfloat16()]
+    return parts
+
+
+@pytest.mark.parametrize("lazy", [False, True])
+def test_export_carries_keys_by_chip(monkeypatch, lazy):
+    """DS41F-0178 (12-14) DNIJ_RESTORE_XK: the restore's bulk pieces carry each ratio-2 source's keys in the export's chip order
+    (kv_export.idx_chip_order of e0 = start / 2, n = 2,560) -- the block-path sources only; the ratio-1 source (e0 = 5,120 k,
+    n = 5,120: 2 x 512 aligned) keeps its aligned path and gets none. Eager and lazy (DNIJ_RESTORE_LAZY) alike."""
+    from dnij_t0_common import SOURCES
+
+    from models.demos.deepseek_v3_d_p.tt.v41 import kv_export
+    from models.demos.deepseek_v3_d_p.tt.v41.dnij import host_prefix as hpm
+
+    _xk_env(monkeypatch)
+    rt, kv, acks, reports = build(monkeypatch, budget=64, max_seq=8 * CHUNK)
+    hp = rt.host_prefix
+    hp.bind(kv)
+    monkeypatch.setattr(hpm, "_model_tt", lambda: object())  # (the stub has no device model: let lean restore run)
+    parts = _record_parts(rt)
+    for end in (CHUNK, 2 * CHUNK, 3 * CHUNK):
+        out = dict(hp._export_carries(parts, len(parts), [], windows=False, lazy=lazy, end=end))
+        for j, i in enumerate(rt.sources):
+            r = SOURCES[i]
+            n, e0, S2 = CHUNK // r, (end - CHUNK) // r, kv.export.max_seq_len // r // 2
+            if e0 % 1024 == 0 and n % 1024 == 0:
+                assert ("xk", i) not in out, (i, end)
+                continue
+            got = out[("xk", i)]
+            got = got.get() if lazy else got
+            want = parts[2 * j + 1].reshape(n, 128)[torch.tensor(kv_export.idx_chip_order(e0, n, 512, S2))]
+            assert torch.equal(got, want), (i, end)
+        assert sum(1 for k in out if k[0] == "xk") == 3
+
+
+def test_restore_key_tap_by_chip_same_export(monkeypatch):
+    """DS41F-0178 (12-14) DNIJ_RESTORE_XK: the export key tap of a RESTORED chunk (entries from the record) writes the same
+    export rows from the host-ordered keys as from the natural rows, with 2 key fills a ratio-2 source instead of 5."""
+    from dnij_t0_common import ENT, KEY, SOURCES
+
+    from models.demos.deepseek_v3_d_p.tt.v41 import kv_export
+    from models.demos.deepseek_v3_d_p.tt.v41.dnij.runtime import _FROM_RECORD, _Chunk
+
+    _xk_env(monkeypatch)
+    S, layer, start = 8 * CHUNK, 8, CHUNK
+    r = SOURCES[layer]
+    n, e0, S2 = CHUNK // r, start // r, S // r // 2
+    keys = golden(KEY, layer, range(e0, e0 + n), 128).bfloat16()
+    ents = golden(ENT, layer, range(e0, e0 + n), 512).bfloat16()
+    halves_host = ents.reshape(n // 16, 2, 8, 512).permute(1, 0, 2, 3).reshape(2, n // 2, 512)
+    rm = lambda t: stub.FakeTensor(t[None, None].clone(), ttnn.bfloat16, ttnn.ROW_MAJOR_LAYOUT)  # noqa: E731
+    got = {}
+    for how in ("natural", "by_chip"):
+        rt, kv, acks, reports = build(monkeypatch, budget=64, max_seq=S)
+        ctx = _Chunk(0, start, start + CHUNK, kv.export)
+        ctx.host_ent[layer] = [rm(halves_host[0]), rm(halves_host[1])]
+        ctx.pending[layer] = _FROM_RECORD
+        if how == "by_chip":
+            ctx.host_key[layer] = rm(keys[torch.tensor(kv_export.idx_chip_order(e0, n, 512, S2))])
+        rt._ctx = ctx
+        f0 = len(stub.STATS["fill"])
+        rt._on_write(0, layer, "key", SimpleNamespace(ratio=r), rm(keys), start, start + CHUNK, True, None)
+        rt._ctx = None
+        assert ctx.done == {layer: 1} and not ctx.host_key and not ctx.pending
+        fills = [f for f in stub.STATS["fill"][f0:] if f[0] == kv.export.idx2._addr]
+        got[how] = ({k: t.t.clone() for k, t in kv.export.tensors().items()}, len(fills))
+    for k in got["natural"][0]:
+        assert torch.equal(got["natural"][0][k], got["by_chip"][0][k]), k
+    assert (got["natural"][1], got["by_chip"][1]) == (5, 2), (got["natural"][1], got["by_chip"][1])

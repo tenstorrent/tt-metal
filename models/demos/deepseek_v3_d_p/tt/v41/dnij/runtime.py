@@ -240,6 +240,7 @@ class _Chunk:
     exp: object
     pending: dict = field(default_factory=dict)  # source layer -> its tilized entries, waiting for its keys
     host_ent: dict = field(default_factory=dict)  # lean restore 3: source layer -> its record's chip-major entry halves
+    host_key: dict = field(default_factory=dict)  # DNIJ_RESTORE_XK: source layer -> its record's keys in idx_chip_order
     done: dict = field(default_factory=dict)  # source layer -> (entries, keys) pairs written
 
 
@@ -595,13 +596,17 @@ class DnijPortRuntime:
                 return
             ctx.pending[layer] = ttnn.to_layout(rows_rm, ttnn.TILE_LAYOUT)
             return
-        t = ttnn.to_layout(rows_rm, ttnn.TILE_LAYOUT)
         rows_t = ctx.pending.pop(layer, None)
         if rows_t is None:
-            ttnn.deallocate(t)
             raise RuntimeError(f"dnij port: layer {layer}: index keys before its entries")
-        k8 = ttnn.typecast(t, ttnn.bfloat8_b)
-        ttnn.deallocate(t)
+        # DNIJ_RESTORE_XK (DS41F-0178 12-14): a restored chunk's keys from the record in the export's chip order -- the
+        # natural rows_rm are then not tilized here; _write_keys_runs tilizes the reordered copy (the same rows) instead.
+        hk = ctx.host_key.pop(layer, None) if rows_t is _FROM_RECORD else None
+        k8 = None
+        if hk is None:
+            t = ttnn.to_layout(rows_rm, ttnn.TILE_LAYOUT)
+            k8 = ttnn.typecast(t, ttnn.bfloat8_b)
+            ttnn.deallocate(t)
         ent, idx_t = (exp.ent2, exp.idx2) if ratio == 2 else (exp.ent1, exp.idx1)
         if rows_t is _FROM_RECORD:
             _write_entry_halves(
@@ -615,13 +620,15 @@ class DnijPortRuntime:
                 ratio=ratio,
                 ent=ent,
                 idx=idx_t,
+                host_keys=hk,
             )
         else:
             _write_entry_rows(
                 exp, self.writer, exp.ent_batch(slot, layer), e0, n, rows_t, k8, ratio=ratio, ent=ent, idx=idx_t
             )
             ttnn.deallocate(rows_t)
-        ttnn.deallocate(k8)
+        if k8 is not None:
+            ttnn.deallocate(k8)
         ctx.done[layer] = ctx.done.get(layer, 0) + 1
 
     def _check_entries(self, ctx: _Chunk) -> None:

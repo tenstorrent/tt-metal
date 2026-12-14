@@ -32,13 +32,13 @@ from test_dnij_port_device import (
 pytestmark = device_timeout(SPEC)
 
 
-@mesh_parametrize
-def test_cold_vs_restored(mesh_device, tmp_path):
+def _harness(mesh_device, tmp_path, max_chunks=4):
+    """The runtime + export of one slot and ``run(ids, check)`` (each boundary's KV digest, with and without the window rows)."""
     assert mesh_device is not None
     mesh = tuple(mesh_device.shape)
     adapter = get_adapter("deepseek_v41_flash_dnij")
     hf = adapter.load_hf_config()
-    hf.max_seq_len = 4 * CHUNK
+    hf.max_seq_len = max_chunks * CHUNK
     params = PrefillRunParams(
         mesh_shape=mesh,
         num_layers=40,
@@ -149,6 +149,24 @@ def test_cold_vs_restored(mesh_device, tmp_path):
         assert rt.cone_checks[-1][-1]
         return out
 
+    return rt, kv, run, reports
+
+
+def _same(cold, warm, defer, tag=""):
+    for boundary, ((want_all, want_nowin, _), (got_all, got_nowin, restored)) in enumerate(zip(cold, warm), 1):
+        # A restored chunk under the deferral leaves its window export for the next chunk / the seal: compare it
+        # without the window rows there; every other boundary (the computed chunks, the seal) byte-for-byte, windows too.
+        want, got = (want_nowin, got_nowin) if (restored and defer) else (want_all, got_all)
+        assert got.keys() == want.keys()
+        for key in want:
+            assert got[key] == want[key], (tag, boundary, restored, key)
+
+
+@mesh_parametrize
+def test_cold_vs_restored(mesh_device, tmp_path):
+    """Run also with DNIJ_RESTORE_XK=1 (DS41F-0178 12-14): the restored chunks' keys written one fill a chip must leave every
+    exported byte as the cold prefill does."""
+    rt, kv, run, reports = _harness(mesh_device, tmp_path)
     a, b = two_turn()
     cache, rt.host_prefix = rt.host_prefix, None
     cold = run(b, True)
@@ -170,6 +188,14 @@ def test_cold_vs_restored(mesh_device, tmp_path):
         for key in want:
             assert got[key] == want[key], (boundary, restored, key)
     assert not warm[-1][2], "the last boundary must be a computed chunk (the seal: every window row compared)"
+    xkw = (
+        rt.host_prefix.xk_written
+    )  # DNIJ_RESTORE_XK: the 3 ratio-2 sources of each restored chunk, keys one fill a chip
+    if os.environ.get("DNIJ_RESTORE_XK") == "1":
+        assert xkw > 0 and xkw % 3 == 0, f"DNIJ_RESTORE_XK=1 but {xkw} key pieces were written by chip"
+    else:
+        assert xkw == 0, xkw
+    print(f"restore keys by chip: {xkw} source key pieces", flush=True)
     dc = rt.host_prefix.devcache
     if (
         dc is not None
@@ -191,3 +217,31 @@ def test_cold_vs_restored(mesh_device, tmp_path):
 
         assert os.environ["DS41_ENGRAM_TABLE"] == "resident" and os.environ["V41_EXPORT_CP2"] == "1"
         benchmark(rt, kv, b, burst(len(b), CHUNK))
+
+
+@mesh_parametrize
+def test_cone_chunk_capture(mesh_device, tmp_path):
+    """DS41F-0178 (12-14) DNIJ_CAPTURE_CONE=1 on the device: turn b's final chunk (2,304 tokens) is shorter than the 2,541-token
+    cone, so its full chunk [10240, 15360) runs all 40 layers -- and is captured. Turn c extends b; there that chunk is an
+    ordinary encoder chunk and is RESTORED from the cone-chunk record. Every boundary of c, restored, must match c computed
+    cold, every exported byte on every chip (windows too at the computed boundaries and the seal) -- i.e. what a cone chunk
+    captures is what an encoder chunk would have."""
+    assert os.environ.get("DNIJ_CAPTURE_CONE") == "1", "run with DNIJ_CAPTURE_CONE=1"
+    rt, kv, run, reports = _harness(mesh_device, tmp_path, max_chunks=8)
+    a, b = two_turn()
+    c = b + [1 + (53 * i) % 70000 for i in range(6016)]  # 23,680 tokens (128-aligned): [10240, 15360) left the cone
+    cache, rt.host_prefix = rt.host_prefix, None
+    cold = run(c, True)
+    rt.host_prefix = cache
+    run(a, False)
+    run(b, False)  # restores a's two chunks, computes (and captures) the cone chunk [10240, 15360)
+    assert rt.host_prefix.cone["captured"] == 1, rt.host_prefix.cone
+    run([v ^ 1 for v in a], False)  # displace the slot
+    before = rt.chunks.copy()
+    reports.clear()
+    warm = run(c, True)
+    assert rt.chunks["restored"] - before["restored"] == 3, (before, rt.chunks)
+    assert rt.chunks["computed"] - before["computed"] == 2
+    assert [n for _, n in reports][:3] == [CHUNK, 2 * CHUNK, 3 * CHUNK], reports
+    assert [r for _, _, r in warm] == [True, True, True, False, False]
+    _same(cold, warm, os.environ.get("DNIJ_RESTORE_DEFER", "1") == "1", "cone")

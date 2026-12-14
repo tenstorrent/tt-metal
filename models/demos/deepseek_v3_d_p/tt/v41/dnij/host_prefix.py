@@ -48,6 +48,20 @@ ENV_CAPTIME = "DNIJ_CAPTURE_TIMING"  # 1: a log line a captured chunk with its r
 ENV_PROFILE = (
     "DNIJ_RESTORE_PROFILE"  # 1: fenced per-stage restore timings, one log line a restore (diagnosis only: adds syncs)
 )
+# DS41F-0178 (12-14) cone capture: a burst's decoder-cone chunks (all 40 layers) were never captured, so when the final chunk is
+# shorter than the 2,541-token cone, the full on-grid chunk before it (also a cone chunk) was recomputed by the conversation's
+# next turn, where it is an ordinary encoder chunk (MEASURED 12-14: 1.37 cone chunks per AgentX request). DNIJ_CAPTURE_CONE=1:
+# such a chunk (full, chained, not the burst's last) is CAPTURED after it is computed -- its record holds only what an encoder
+# chunk's holds (the sources' rows and the encoder layers' window rings), which a cone chunk computes the same way -- and is
+# never RESTORED as a cone chunk (a restore skips the decoder layers). 0 = as before. The device test compares a third turn
+# restored from such a record with the same turn computed cold, every exported byte.
+ENV_CONE = "DNIJ_CAPTURE_CONE"
+# DS41F-0178 (12-14) restore keys by chip: a restored chunk's index keys went to the export as one slice + fill per 512-row
+# interleave block (5 a chunk at ratio 2: kv_export._write_idx_blocks), though they land in only two contiguous runs, one a
+# chip. DNIJ_RESTORE_XK=1: the record's keys, reordered on the host chip by chip (kv_export.idx_chip_order), ride in the bulk
+# upload and are written with one fill a chip (kv_export._write_keys_runs): 2 x (slice + fill) instead of 5 x, the same bytes.
+# Only where the block path would run (start / ratio not 2 x 512-aligned); the aligned case keeps its 2-write path.
+ENV_XK = "DNIJ_RESTORE_XK"
 
 
 class _Stages:
@@ -292,6 +306,10 @@ class HostPrefix:
         self._capbatch_check = _flag(ENV_CAPBATCH_CHECK, "0")
         self._captime = _flag(ENV_CAPTIME, "0")
         self.capture_dev = {}
+        self._cone = _flag(ENV_CONE, "0")
+        self._xk = _flag(ENV_XK, "0")
+        self.cone = {"captured": 0}  # cone chunks admitted to the store (ENV_CONE)
+        self.xk_written = 0  # ENV_XK: source key pieces written one fill a chip (consumed by the tap)
         mib = int(os.environ.get(ENV_DEVCACHE, "0"))
         self.devcache = _DevCache(mib << 20) if mib > 0 else None
         self._devcache_logged = 0
@@ -395,17 +413,18 @@ class HostPrefix:
             self.active_end.pop(slot, None)
         prev = self.chain.pop(slot, None)
         # Never skip a decoder-cone, ragged, unmarked or pin-producing chunk. The pin is a different working carry.
-        eligible = (
+        chained = bool(
             prev
             and prev[0] == start
-            and last is False
             and burst_last is False
             and end - start == rt.chunk_size
             and rt.chunk_size >= 192
             and not end % 128
             and end < rt.max_seq_len - rt.chunk_size
         )
-        if not eligible:
+        eligible = chained and last is False
+        cone = chained and last is True and self._cone  # ENV_CONE: computed as ever, then captured; never restored
+        if not (eligible or cone):
             self.flush(slot)
             rt._compute(inp, kv, slot, start, end, last, burst_last)
             return False
@@ -420,7 +439,7 @@ class HostPrefix:
             self.flush(slot)
             rt._compute(inp, kv, slot, start, end, last, burst_last)
             return False
-        hit = entry is not None and self.reused.get(slot) == start
+        hit = eligible and entry is not None and self.reused.get(slot) == start
         try:
             if hit:
                 self._restore(kv, slot, start, end, ids, self.store.rows(entry), key=h)
@@ -437,6 +456,7 @@ class HostPrefix:
                         return False  # cannot vouch for a complete private carry
                     self._capture_timed(t_cap, start, end, "batched")
                     self.store.put(h, parent, start, end, ids, parts, stamp)
+                    self.cone["captured"] += int(cone)
                     self.chain[slot] = (end, h, stamp)
                     return hit
                 if self.capture_dev:
@@ -452,6 +472,7 @@ class HostPrefix:
                             parts.append(c._ring_natural(end - 192, end))
                     self._capture_timed(t_cap, start, end, "blocking" if self._capdefer else "inline")
                     self.store.put(h, parent, start, end, ids, parts, stamp)
+                    self.cone["captured"] += int(cone)
             self.chain[slot] = (end, h, stamp)
             return hit
         finally:
@@ -512,7 +533,7 @@ class HostPrefix:
             mesh_mapper=ttnn.ReplicateTensorToMesh(self.rt.mesh_device),
         )
 
-    def _export_carries(self, parts, nkv, wins, entries=True, windows=True, lazy=False):
+    def _export_carries(self, parts, nkv, wins, entries=True, windows=True, lazy=False, end=None):
         """DS41F-0183 lean restore 2: the window export's input for each restored window layer, prepared on the host --
         the record's ring rows [end - 128, end) (natural order, ``_ring_natural``'s last 128 rows) are exactly the 128-row
         carry the export reads back from their snapshot after ``write_snapshot``. swa layers: the carry as is, key
@@ -522,7 +543,7 @@ class HostPrefix:
         rt = self.rt
         if getattr(rt, "_export_windows_restored", None) is None or _model_tt() is None:
             return []
-        from models.demos.deepseek_v3_d_p.tt.v41.kv_export import cp2_split
+        from models.demos.deepseek_v3_d_p.tt.v41.kv_export import cp2_split, idx_chip_order, index_split_chunk
 
         if not cp2_split():
             return []
@@ -536,6 +557,18 @@ class HostPrefix:
             n, w = int(p.shape[-2]), int(p.shape[-1])
             if w != 512 or n % 16:
                 return []
+            if self._xk and end is not None:  # ENV_XK: the source's keys in the export's chip order (block path only)
+                kp = parts[2 * j + 1]
+                kn, kw = int(kp.shape[-2]), int(kp.shape[-1])
+                ratio, ic = rt.chunk_size // kn, index_split_chunk()
+                e0, S2 = (end - rt.chunk_size) // ratio, self.kv.export.max_seq_len // ratio // 2
+                if kw == 128 and kn * ratio == rt.chunk_size and not (e0 % (2 * ic) == 0 and kn % (2 * ic) == 0):
+                    order = torch.tensor(idx_chip_order(e0, kn, ic, S2), dtype=torch.long)
+
+                    def keys(kp=kp, kn=kn, kw=kw, order=order):
+                        return kp.reshape(kn, kw).index_select(0, order).contiguous()
+
+                    out.append((("xk", i), _Lazy((kn, kw), keys) if lazy else keys()))
             if lazy:  # (DNIJ_RESTORE_LAZY: the same halves, made by _replicated only on a device record cache miss)
 
                 def half(c, p=p, n=n):
@@ -574,7 +607,9 @@ class HostPrefix:
                 raise ValueError(f"host prefix: piece {k} is {h.dtype}; the bulk batch is bf16")
             groups.setdefault(int(h.shape[-1]), []).append((k, h, shape))
         lazy = rec is not None and self.devcache is not None and _flag(ENV_LAZY, "0")
-        for key, rows in self._export_carries(parts, nkv, wins, entries=entries, windows=len(parts) > nkv, lazy=lazy):
+        for key, rows in self._export_carries(
+            parts, nkv, wins, entries=entries, windows=len(parts) > nkv, lazy=lazy, end=end
+        ):
             groups.setdefault(int(rows.shape[-1]), []).append((key, rows, (1, 1) + tuple(rows.shape)))
         check = _flag(ENV_CHECK, "0")
         dev = {}
@@ -654,8 +689,11 @@ class HostPrefix:
         xe = {}
         for key in [key for key in xw if key[0] == "xe"]:
             xe.setdefault(key[1], [None, None])[key[2]] = xw.pop(key)
+        xk = {key[1]: xw.pop(key) for key in [key for key in xw if key[0] == "xk"]}  # ENV_XK
         try:
-            self._restore_writes(rt, st, kv, slot, start, end, ids, parts, nkv, dev, xe, defer, prof)
+            nxk = len(xk)
+            self._restore_writes(rt, st, kv, slot, start, end, ids, parts, nkv, dev, xe, defer, prof, xk=xk)
+            self.xk_written += nxk - len(xk)  # (the key tap POPS what it writes: ctx.host_key is this dict)
             if defer:
                 pass  # (window rings, snapshots and the window export: self.pending[slot])
             elif xw:
@@ -664,18 +702,22 @@ class HostPrefix:
                 rt._export_windows(st, slot, end, True, False, kv.export)
             prof.mark("export_win")
         finally:
-            for t in [*xw.values(), *(t for pair in xe.values() for t in pair)]:  # (an error part way: not handed over)
+            for t in [*xw.values(), *(t for pair in xe.values() for t in pair), *xk.values()]:  # (an error part way)
                 if t is not None and t.is_allocated():
                     ttnn.deallocate(t)
         prof.log(f"restore [{start}, {end}) defer={int(defer)}")
 
-    def _restore_writes(self, rt, st, kv, slot, start, end, ids, parts, nkv, dev, xe=None, defer=False, prof=None):
+    def _restore_writes(
+        self, rt, st, kv, slot, start, end, ids, parts, nkv, dev, xe=None, defer=False, prof=None, xk=None
+    ):
         from .runtime import _Chunk
 
         try:
             rt._ctx = ctx = _Chunk(slot, start, end, kv.export)
             if xe:
                 ctx.host_ent = xe  # lean restore 3: _on_write takes each source's entries from these (and pops them)
+                if xk:
+                    ctx.host_key = xk  # ENV_XK: and the keys of the sources listed, in the export's chip order
             try:
                 k = 0
                 for i in rt.sources:
