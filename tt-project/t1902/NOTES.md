@@ -112,3 +112,11 @@ module) to say which shape moved, replies to cfc436bdf20ece2b, `ROWS voice encod
 - Left to do in this run: replies to ltx-rt-mac (`ttp note --reply cfc436bdf20ece2b`), `ROWS voice encode first layer:`
   note, tp-commit, result.json in run 7443 (`no_push`). Ledger entry #10507 (staged folder on the box) stays open:
   it holds the saved tensors.
+
+## 09:50 PST 12-14: sent, hand-off written (run 7443)
+
+- Replies to ltx-rt-mac's note cfc436bdf20ece2b: 33d6d16d6c3359d1 (the answer, 3798 characters, sha256 dea491b2c66b) and 3ea1e735dc3159ef (provenance row, hashes, the 4 values, 3932 characters, sha256 697f2d619896). Both wait in the inbox until the Mac's daemon calls.
+- Result note `ROWS voice encode first layer:` posted.
+- Coordinator's update 09:31 PST: `ttp machines change edit 8743 --expires 7d` gave `edited #8743 yyz2-d30u08: task 1663: job body, job folders and fetch records beside ledger 8731 ...` (renewed, not refused).
+- Ledger entry 10507 (this task's staged folder on yyz2-d30u08, with the 248 saved tensors under out/loc1/t) stays open.
+- Nothing left in this task. No second job, no fix, nothing on ltx-rt. A change of pre_block.proj's matmul program would be a proposal: ltx-rt-mac first, then the coordinator's word.
