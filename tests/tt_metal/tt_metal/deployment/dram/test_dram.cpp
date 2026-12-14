@@ -37,6 +37,11 @@ std::atomic<bool> g_stop_requested{false};
 std::atomic<bool> g_watchdog_requested{false};
 static std::atomic<bool> g_stop_message_printed{false};
 
+static std::string test_dram_lower(std::string name) {
+    std::transform(name.begin(), name.end(), name.begin(), [](unsigned char c) { return std::tolower(c); });
+    return name;
+}
+
 static std::string test_dram_trim_copy(std::string s) {
     while (!s.empty() && std::isspace(s.front())) {
         s.erase(s.begin());
@@ -412,12 +417,7 @@ static void log_dram_bank_result_table(const DramGalaxySummary& s) {
     log_info(tt::LogTest, "{}", make_separator());
 }
 
-static bool get_dram_test_fast_from_env() {
-    const char* value = std::getenv("DRAM_TEST_FAST");
-    return value != nullptr && std::string(value) == "1";
-}
-
-static const std::vector<uint32_t>& get_deployment_patterns_from_env() {
+static std::vector<uint32_t> get_deployment_patterns_from_env() {
     static const std::vector<uint32_t> all_patterns = {
         DRAM_PATTERN_COUNTER,
         DRAM_PATTERN_CHECKERBOARD,
@@ -442,14 +442,38 @@ static const std::vector<uint32_t>& get_deployment_patterns_from_env() {
         DRAM_PATTERN_ADDRESS,
     };
 
-    return get_dram_test_fast_from_env() ? fast_patterns : all_patterns;
+    const char* env = std::getenv("DRAM_TEST_PATTERNS");
+    const std::string value = env ? test_dram_trim_copy(env) : "all";
+    if (value == "all") {
+        return all_patterns;
+    }
+    if (value == "fast") {
+        return fast_patterns;
+    }
+
+    std::vector<uint32_t> patterns;
+    size_t start = 0;
+    while (true) {
+        const auto end = value.find(',', start);
+        const auto pattern = test_dram_lower(test_dram_trim_copy(value.substr(start, end - start)));
+
+        const auto it = std::find_if(all_patterns.begin(), all_patterns.end(), [&](uint32_t id) {
+            return test_dram_lower(pattern_name(id)) == pattern;
+        });
+        TT_FATAL(it != all_patterns.end(), "Invalid pattern '{}' in DRAM_TEST_PATTERNS='{}'", pattern, value);
+
+        patterns.push_back(*it);
+        if (end == std::string::npos) {
+            return patterns;
+        }
+        start = end + 1;
+    }
 }
 
-static void log_dram_pattern_mode_once() {
+static void log_dram_pattern_mode_once(const std::vector<uint32_t>& patterns) {
     static std::once_flag once;
-    std::call_once(once, []() {
-        const bool fast_mode = get_dram_test_fast_from_env();
-        const auto& patterns = get_deployment_patterns_from_env();
+    std::call_once(once, [&patterns]() {
+        const char* env = std::getenv("DRAM_TEST_PATTERNS");
 
         std::vector<std::string> names;
         names.reserve(patterns.size());
@@ -465,12 +489,7 @@ static void log_dram_pattern_mode_once() {
             pattern_list += names[i];
         }
 
-        log_info(
-            tt::LogTest,
-            "DRAM pattern mode: {} patterns={} env DRAM_TEST_FAST={}",
-            fast_mode ? "fast" : "all",
-            pattern_list,
-            fast_mode ? "1" : "0");
+        log_info(tt::LogTest, "DRAM patterns={} env DRAM_TEST_PATTERNS={}", pattern_list, env ? env : "all");
     });
 }
 
@@ -744,7 +763,7 @@ TEST_F(MeshDispatchFixture, DramDeployment_PersistentOptimalWorkersAllDramBanks)
 
     std::signal(SIGINT, handle_sigint);
     log_blackhole_galaxy_pci_bdfs_once();
-    log_dram_pattern_mode_once();
+    log_dram_pattern_mode_once(kDeploymentPatterns);
     log_info(tt::LogTest, "DRAM_TEST_LOOPS={} (whole workload repeat count)", repeats);
 
     log_info(tt::LogTest, "Persistent optimal-worker DRAM deployment running on {} chip(s)", devices_.size());
@@ -1022,7 +1041,7 @@ TEST_F(MeshDispatchFixture, DramDeployment_PersistentAllWorkersSingleDramSequent
 
     std::signal(SIGINT, handle_sigint);
     log_blackhole_galaxy_pci_bdfs_once();
-    log_dram_pattern_mode_once();
+    log_dram_pattern_mode_once(kDeploymentPatterns);
     log_info(tt::LogTest, "DRAM_TEST_LOOPS={} (whole workload repeat count)", repeats);
 
     log_info(tt::LogTest, "Persistent all-workers single-DRAM sequential sweep running on {} chip(s)", devices_.size());
@@ -1360,7 +1379,7 @@ TEST_F(MeshDispatchFixture, DramDeployment_PersistentPartitionedWorkersAllDramBa
 
     std::signal(SIGINT, handle_sigint);
     log_blackhole_galaxy_pci_bdfs_once();
-    log_dram_pattern_mode_once();
+    log_dram_pattern_mode_once(kDeploymentPatterns);
     log_info(tt::LogTest, "DRAM_TEST_LOOPS={} (whole workload repeat count)", repeats);
 
     log_info(tt::LogTest, "Persistent partitioned-workers all-DRAM test running on {} chip(s)", devices_.size());
