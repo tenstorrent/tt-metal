@@ -225,6 +225,13 @@ FORCE_INLINE void compute_sub_block_in_column_passes(uint32_t first_block, uint3
     bool reserved = false;
     for (uint32_t u0 = 0; u0 < row_width;) {
         uint32_t u1 = u0 + col_pass_units < row_width ? u0 + col_pass_units : row_width;
+        // Two unequal even passes can swap widths without splitting an h tile. Start with the previous
+        // sub-block's last width (4+2, then 2+4) to reuse the matmul setup while keeping columns in order.
+        if constexpr (row_width % 2 == 0 && col_pass_units < row_width && row_width < 2 * col_pass_units) {
+            if (u0 == 0 && first_unit_offset == 0 && col_pass_width == row_width - col_pass_units) {
+                u1 = col_pass_width;
+            }
+        }
         while (u1 != row_width && ((u1 + first_unit_offset) & 1u)) {
             --u1;
         }
