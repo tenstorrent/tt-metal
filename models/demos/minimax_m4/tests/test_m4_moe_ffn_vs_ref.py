@@ -85,7 +85,7 @@ def test_m4_moe_ffn_vs_ref(mesh_device, device_params, total_tokens, expert_dtyp
     th = ttnn.from_torch(
         h.reshape(sp, 1, t, -1), device=mesh_device, dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, mesh_mapper=mapper
     )
-    n = ttnn.multiply(ttnn.rms_norm(th, epsilon=cfg.eps), dut.ffn_gain)
+    n = dut.ffn_input(th)
     y = dut.ffn(n)
     ttnn.synchronize_device(mesh_device)
     got = ttnn.to_torch(y, mesh_composer=ttnn.ConcatMesh2dToTensor(mesh_device, mesh_device.shape, dims=(0, 1)))

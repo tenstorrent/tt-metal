@@ -172,7 +172,7 @@ def test_m4_cache_only_vs_bank(mesh_device, device_params, m4_weights_mode):
             layout=ttnn.TILE_LAYOUT,
             mesh_mapper=mapper,
         )
-        n = ttnn.multiply(ttnn.rms_norm(th, epsilon=cfg.eps), L.ffn_gain)
+        n = L.ffn_input(th)
         y = L.ffn(n)
         ttnn.synchronize_device(mesh_device)
         outs.append(

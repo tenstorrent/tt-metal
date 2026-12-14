@@ -97,15 +97,6 @@ class M4PrefillLayer:
         self.attn = M4PrefillAttention(
             mesh_device, cfg, weights, layer, weight_dtype=attn_weight_dtype, topology=topology, num_links=num_links
         )
-        gamma = weights.ffn_gamma(layer)
-        self.ffn_gain = ttnn.from_torch(
-            # Broadcast multiply after an unweighted rms_norm: a weighted rms_norm over H=7168 overflows L1 at 256 rows/chip.
-            gamma.reshape(1, 1, 1, -1),
-            device=mesh_device,
-            dtype=ttnn.bfloat16,
-            layout=ttnn.TILE_LAYOUT,
-            mesh_mapper=ttnn.ReplicateTensorToMesh(mesh_device),
-        )
         hf = m3_hf_config(cfg)
         mesh_config = MeshConfig(tuple(mesh_device.shape), tp=1, tp_axis=1)
         ccl = CCLManager(mesh_device, num_links=num_links, topology=topology)
@@ -133,10 +124,15 @@ class M4PrefillLayer:
                 scatter_output=False,
             )
 
+    def ffn_input(self, h):
+        """The FFN's input: rms_norm(h) without the gain, which is folded into the FFN's weights (router, shared and
+        routed / dense gate-up; tt/weights.py, as decode does)."""
+        return ttnn.rms_norm(h, epsilon=self.cfg.eps)
+
     def __call__(self, x, src, total_tokens: int):
         a = self.attn(x, src, total_tokens)
         h = a["pre_ffn"]
-        n = ttnn.multiply(ttnn.rms_norm(h, epsilon=self.cfg.eps), self.ffn_gain)
+        n = self.ffn_input(h)
         out = ttnn.add(self.ffn(n), h)
         a["out"] = out
         return a
