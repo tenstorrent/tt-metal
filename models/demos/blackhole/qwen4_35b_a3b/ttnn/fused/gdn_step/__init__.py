@@ -147,6 +147,27 @@ def state_allocs(depth_in: int):
     return allocs
 
 
+ROWS_STUB_ENV = "QWEN4_GDN_ROWS_STUB"
+
+
+def rows_stub() -> int:
+    """G-A0 timing stub (default 1 = off, the kernels are compiled exactly as before): ``QWEN4_GDN_ROWS_STUB=R`` (2..8) runs the recurrence of every item R times on the L1-resident state
+    (same inputs every time: NOT chained, the numbers are those of one row, the time that of R rows).  Needs one item per core (rows <= 8 at 8 heads) and ``QWEN4_GDN_DEPTH_IN_ITEMS=1`` +
+    ``QWEN4_GDN_DEPTH_OUT=1`` (every state CB one item deep, so the extra push / pop cycles wrap the CB pointers exactly); ``run`` refuses anything else.
+    """
+    n = int(os.environ.get(ROWS_STUB_ENV, "1"))
+    if not 1 <= n <= 8:
+        raise ValueError(f"{ROWS_STUB_ENV} is the repetition count of the G-A0 stub, 1..8, got {n}")
+    return n
+
+
+def check_rows_stub(stub: int, max_items: int) -> None:
+    if stub > 1 and not (max_items == 1 and DEPTH_OUT == 1 and depth_in_items_enabled()):
+        raise ValueError(
+            f"{ROWS_STUB_ENV}={stub} needs one item per core (got {max_items}), QWEN4_GDN_DEPTH_OUT=1 (got {DEPTH_OUT}) and QWEN4_GDN_DEPTH_IN_ITEMS=1"
+        )
+
+
 EARLY_SIG_ENV = "QWEN4_GDN_EARLY_SIG"
 CB_SIGE = 34  # L-C: the early sigmoid(z) tiles (fp32, read exact: unpack-to-dest like CB 22)
 
@@ -577,6 +598,10 @@ def run(
         head_defines.append(("GDN_TRACE", "1"))
     if int(os.environ.get("QWEN4_GDN_ABLATE", "0")):  # perf ablation bitmask, see kernels/reader.cpp
         head_defines.append(("GDN_ABLATE", os.environ["QWEN4_GDN_ABLATE"]))
+    stub = rows_stub()
+    check_rows_stub(stub, max(w.count for w in work))
+    if stub > 1:  # G-A0 timing stub: the compute kernel only reads it, the reader and writer ignore it
+        head_defines.append(("GDN_ROWS_STUB", str(stub)))
     cbs = [
         fp.cb_descriptor(index, dtype, TAP_PIECE_BYTES, TAP_IMAGE_PAGES, cores)
         if taps_packed and index == CB_TAPS
