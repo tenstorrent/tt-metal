@@ -181,3 +181,32 @@ Next run:
    (`e3 <code> e4 <code> fetched .. clips N rows ..`); `tail -n 30 tt-project/state/runs/7430/t1900-chain2.log`;
    `cat /home/smarton/fasth3/data/t1900/rows/table.md`.
 2. Then steps 2-4 of the block above (tags e3 / e4 in place of e1 / e2; a further job would be e5).
+
+## State 09:27 PST 12-14: job e3 read, rows in the stage table, notes sent; task done (run 7439)
+
+Job e3 (broker job 256, yyz2-d30u08) ended with code 0: 6 of 6 clips, fetched and scored by the chain
+(`chain.status`: `e3 0 e4 not-sent fetched yes clips 6 rows yes`). Rows checked: tree 721c4cfd08d2, seed 42, ErosMax
+8 forwards on v1t with the keys named, LightX2V 4 forwards with the ref2v adapter, audio 32 kHz, 243 frames.
+Serving's code confirms the arm: weights name `r1-r2v` = mode `h3-10eros-max-r2v` = file v1t.safetensors.
+
+Result (ECAPA against the voice sent, span / whole, line 0.68):
+- eros-ex1-male3 (no person) -0.08 / -0.07; against its plain twin 0.83 / 0.82
+- eros-man-male3 (man) 0.63 / 0.63; against its plain twin 0.23 / 0.23
+- eros-ex1-plain -0.02 / -0.02; eros-man-plain -0.15 / -0.14
+- lx-ex1-female0 (no person) 0.48 / 0.49; lx-woman-female0 (woman) 0.62 / 0.62
+Sound: 6 of 6 with speech, 0 clipped samples. Pictures: `look/sheet.png`, all valid.
+
+Conclusion: the scene, not the model, explains ErosMax's miss on the no-person scene. LightX2V's female voice rises
+with a woman in the picture. Both person clips are under 0.68 on this seed. Not settled: owl pictures against owl
+prompt (they change together), more than one seed.
+
+Done in this run:
+- Stage table: section `State 09:22 PST 12-14 ... (task 1900)` in
+  `/home/smarton/fasth3/private/audio-ref/STAGE-TABLE-1707.md`, before `## Twin check` (source:
+  `/home/smarton/fasth3/data/t1900/out/section.md`).
+- `ttp note "ROWS eros voice scene: ..."` posted.
+- Note to sulphur filed (inbox id 2cd3f61bca8f0463; text in `/home/smarton/fasth3/data/t1900/out/note-sulphur.txt`).
+- No further job sent; nothing of ours waits on the broker. Nothing was written in the serving project's folders.
+
+Proposed follow-up (not started): one job on the no-person scene that separates pictures from prompt (owl pictures
+with a prompt that names a calm human voice; the man's prompt with no person in the pictures) on 2 seeds.
