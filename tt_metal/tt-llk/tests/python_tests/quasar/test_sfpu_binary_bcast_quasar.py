@@ -196,14 +196,14 @@ def _run_sfpu_bcast(
                 MATH_OP(mathop=_BINOPS[binop]),
                 UNPACKER_ENGINE_SEL(UnpackerEngine.UnpDest),
                 DEST_SYNC(),
+                # In-place over a staged tile: a second pass would read its own output.
+                LOOP_FACTOR(1),
             ],
             "runtimes": [
                 TILE_COUNT(_TILE_CNT),
                 NUM_FACES(MAX_NUM_FACES),
                 TEST_FACE_DIMS(),
                 SFPU_TILE_INDICES(0, 1, checked_tile),
-                # In-place over a staged tile: a second pass would read its own output.
-                LOOP_FACTOR(1),
             ],
             "variant_stimuli": StimuliConfig(
                 buffer_A,
