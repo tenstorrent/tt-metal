@@ -643,3 +643,19 @@ After the table: step-value line (equal), then the control's forwards 3-6 (`cmp/
   norm_out 4.78); the gain is in what reaches norm_out. The norm_out op's own error (block 49 out -> norm_out) is not
   split here.
 - Left: reply to ltx-rt-mac with both; at `cmp/OK-refend` the six-forward control rows; o913 receipt; result.json.
+
+## State at 02:43 PST 12-14 (run 7302): six-forward control rows in; clip rows wait on the paused decode
+
+- Sent: note 1870551d32ad99f1 to ltx-rt-mac (weights bit-equal; fp32 final-head rows), `WEIGHTS flash block0 to_qkv`
+  and `ROWS flash fp32 final heads` note lines, o913 progress at 02:41 PST.
+- **Authors' bf16 against their fp32, six forwards, free-running** (`cmp/ref-bf16-vs-fp32-f1-f6.txt`, run by hand
+  from the saved forwards at 02:40 PST; the watcher's `ref-bf16-vs-fp32-end.txt` comes when the process ends):
+  velocity PCC 0.999809, 0.984967, 0.960182, 0.963160, 0.956221, 0.941205 (rel 1.97, 17.18, 28.00, 26.93, 29.36,
+  34.03 %); audio velocity PCC 0.99995, 0.99986, 0.99883, 0.99818, 0.99419, 0.99066; final latent PCC 0.937720
+  (rel 34.70 %), audio latent 0.99789. Ours (task 1792): 0.9977, 0.9503, 0.9261, 0.9352, 0.9244, 0.9046, final
+  latent 0.880. `ROWS flash authors bf16 vs fp32:` note posted.
+- Control pid 2113660: forward 6 ended 02:25:42 PST (final-latents.pt written), then the video decode; the process
+  is in state T (paused, not dead: never signal it) at 02:41 PST. No mp4 yet. Clip rows (the control's clip against
+  the authors' fp32 clip under `/home/smarton/fasth3/data/flash-authors-ref/` on blx04 and against ours) are the one
+  thing left: `fasth3-cpu ffmpeg -i A -i B -lavfi "[0:v][1:v]ssim;[0:v][1:v]psnr" -f null -` once
+  `ref-text-s42-bf16/flash.mp4` (or the authors' export) exists; probe `tt-project/t1843/probe1843c.sh`.
