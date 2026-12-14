@@ -2276,22 +2276,32 @@ def run_chunked_transformer_updated(
     tt_index_kv_cache = None
     if resolve_has_indexer(config):
         assert getattr(config, "index_head_dim", None) is not None, "sparse config must provide index_head_dim"
-        tt_index_kv_cache = init_kvpe_cache(
-            kvpe_cache_head_dim=config.index_head_dim,
-            mesh_device=mesh_device,
-            seq_len=seq_cache,
-            mesh_shape=mesh_shape,
-            sp_axis=sp_axis,
-            tp_axis=tp_axis if tp_shard_kv else None,
-            num_kvpe_cache_layers=full_indexer_rank(config, num_layers),
-            num_users=1,
-            dtype=ttnn.bfloat4_b if compare in ("bfp4", "rounded") else ttnn.bfloat8_b,
-            interleaved=bool(long_probe) or compare in ("layout", "bfp4"),
+        index_slots = full_indexer_rank(config, num_layers)
+
+        def allocate_index(slots):
+            return init_kvpe_cache(
+                kvpe_cache_head_dim=config.index_head_dim,
+                mesh_device=mesh_device,
+                seq_len=seq_cache,
+                mesh_shape=mesh_shape,
+                sp_axis=sp_axis,
+                tp_axis=tp_axis if tp_shard_kv else None,
+                num_kvpe_cache_layers=slots,
+                num_users=1,
+                dtype=ttnn.bfloat4_b if compare in ("bfp4", "rounded") else ttnn.bfloat8_b,
+                interleaved=bool(long_probe) or compare in ("layout", "bfp4"),
+            )
+
+        # Long probes use separate persistent slots, avoiding a full-capacity
+        # slice before every score. All variants use the same slot placement.
+        tt_index_kv_cache = (
+            [allocate_index(1) for _ in range(index_slots)] if long_probe else allocate_index(index_slots)
         )
         if compare:
+            buffers = tt_index_kv_cache if long_probe else [tt_index_kv_cache]
+            pages = sum(t.buffer_num_pages() for t in buffers)
             logger.info(
-                f"index allocation per chip: {tt_index_kv_cache.buffer_num_pages()} pages of "
-                f"{tt_index_kv_cache.buffer_aligned_page_size()} B"
+                f"index allocation per chip: {pages} pages of {buffers[0].buffer_aligned_page_size()} B in {len(buffers)} buffers"
             )
 
     # preload_isl > 0: seed the prior [0, preload_isl) KVPE + indexer-K from the golden trace so the measured
