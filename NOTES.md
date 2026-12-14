@@ -560,3 +560,26 @@ Exact next step: write the hooks and the compare script, `python -m py_compile`,
 `yyz2-d30u08:/mnt/raid/smarton/fasth3-d30u08/t1891/bin/`, send s2, hand off `waiting` with
 `tt-project/harness/templates/broker-box/send.sh probe yyz2-d30u08 1891 s2`. After it ends: compare on the box, the
 three notes, box hours row, delete the big arrays on the box, `done` hand-off with `cells` (7 cells) and the 1a follow-up.
+
+## State at 09:46 PST 12-14 (run 7437): job s2 sent, not read yet
+
+- Job s2 = broker job 264 on yyz2-d30u08, sent 09:37 PST (tag s2, at most 570 s, ends by about 09:47 PST).
+  Detached as `t1891-s2`: log `$TTP_RUN_DIR/t1891-s2.log`, rc `$TTP_RUN_DIR/t1891-s2.rc` (run folder 7437).
+  Probe: `tt-project/harness/templates/broker-box/send.sh probe yyz2-d30u08 1891 s2` (0 ended, 1 not yet, 255 no route).
+- Box copies: bin/drive1891.py (sha256 c6b1ed5e8b4432ee, pre-black, same code as ce44db19d697), bin/cmp1891.py (cf2deebe4c98764f).
+- Arms: offd (set-up lazy, T1891_LOAD=dit) then off (set-up first, T1891_LOAD=dit,traces); split off; tree c1386094baad;
+  T1891_FWD=1, T1891_FWD_BUDGET=60, 1 clip, voice male0.
+- Out folder on the box: /mnt/raid/smarton/fasth3-d30u08/t1891/out/s2 (rows.jsonl, fwd-lazy.jsonl, fwd-first.jsonl,
+  fwd-<setup>-f<N>.npz, clip-<setup>-{frames,sound}.npy).
+- Code read (no run) of what could make the bytes depend on the order: the audio side has its own CCL manager
+  (pipeline_minimax_h3.py:1268, 2790), so no shared Python state. Candidates on the device: (1) attention programs whose
+  set-up is picked from free L1 at build time and kept by the program cache (sparse_ring_sdpa_program_factory.cpp:1138-1153,
+  exp_ring_joint_sdpa_program_factory.cpp:1043-1069); (2) persistent all-gather buffers allocated without clearing
+  (parallel/manager.py:308) whose unwritten rows hold other bytes; (3) a program cache key shared by an audio op and a
+  transformer op (not checked in code; s2's program-count steps test it).
+- Next step: when s2 ended, one ssh: `nice -n 19 /mnt/raid/smarton/fasth3-d30u08/venv/bin/python
+  /mnt/raid/smarton/fasth3-d30u08/t1891/bin/cmp1891.py /mnt/raid/smarton/fasth3-d30u08/t1891/out/s2 | cut -c1-600`, and the
+  rows.jsonl rows of kind pipeline, fwd_hooks, fwd, fwd_diverged, clip, clips_stop. Clip shas against s1 (lazy cb3e5994dbb0,
+  first b35bb38b3559) say whether the hooks are neutral. Then the note line `ROWS clip set-up dependence 2:`, the rows to
+  sulphur (`ttp note --reply a2e78dbb34ced74c`) and ltx-rt-mac (`ttp note --reply e507442db34a726d`), delete the
+  clip-*-frames.npy on the box, and the hand-off with `cells`.
