@@ -31,7 +31,8 @@ FLASH_PATH_ENV = "MINIMAX_H3_FLASH_PATH"
 # 77824 serves the 10 s first + last request at 1344x768, 113664 the 15 s one. 79872 is the same 10 s request with a
 # prompt too long for 77824 (a host's ladder has the rung, 2048 rows apart, and Flash's own gets it): 26 tiles a core.
 # A reference job (ref2va) packs its 10 s request with a start and a last picture there too, with a voice (78025
-# tokens) or a picture sheet (79700): it reads the floor at that rung.
+# tokens) or a picture sheet (79700): it reads the floor at that rung, but for a sheet job of `FLASH_DENSE_FORWARDS`
+# forwards, whose sound came out more than 1 dB quieter under it.
 FLASH_TABLE_FLOOR_RUNGS = {("t2va", 4, 8): (77824, 79872, 113664), ("ref2va", 4, 8): (79872,)}
 # The floor rungs a first + last request does not take, by its canvas in pixels (height, width): it packs to the next
 # rung it has. At 768x1344 the 10 s clip repainted its background under 77824 where 82688 held it; the 15 s
@@ -60,7 +61,7 @@ FLASH_BALANCED_CANVAS = (768, 1344)
 FLASH_TABLE_CANVAS = (672, 1536)
 # The floor rungs read with their floor on `FLASH_BALANCED_CANVAS` alone, gated as those pins are: 79872 has picture
 # rows at 1344x768 only, and 768x1344 repainted its background under the floor at 77824. Any other canvas keeps the
-# rung and reads the table without its floor.
+# rung and reads the table without its floor, as a sheet job of `FLASH_DENSE_FORWARDS` forwards does.
 FLASH_FLOOR_ONE_CANVAS_RUNGS = {("t2va", 4, 8): (79872,), ("ref2va", 4, 8): (79872,)}
 TABLE_FLOOR_FLAG = "MINIMAX_H3_AGMM_TABLE_FLOOR"
 # The text rungs, by the same key, where SDPA_LOFI_FORWARDS_FLAG takes effect, on the canvas below (pixels, height by
@@ -277,6 +278,7 @@ class MiniMaxH3FlashPipeline(MiniMaxH3Pipeline):
     _lofi_steps: frozenset[int] = frozenset()  # 0-based steps of the request at hand, set by `_before_denoise`
     _all_dense = False  # whether the request at hand has `FLASH_DENSE_FORWARDS` forwards, set by `__call__`
     _text_job = False  # whether the request at hand has no picture and no reference, set by `__call__`
+    _sheet_job = False  # whether it has a picture reference that is no start or last picture, set by `__call__`
     # Start + last + six sheet pictures (1008 rows each on 1344x768) fit; a longer reference takes the cap's rows.
     condition_video_short_rows = 8192
 
@@ -333,9 +335,11 @@ class MiniMaxH3FlashPipeline(MiniMaxH3Pipeline):
         return self._balanced_pin_rows() | {rung // self.sp_factor for rung in floor}
 
     def _balanced_pins_at(self, rung: int, canvas: tuple[int, int]) -> bool:
-        """Off only at a rung of `_one_canvas_rows` on another canvas than the measured one, so any other rung keeps
-        one trace for every canvas."""
-        return rung // self.sp_factor not in self._one_canvas_rows() or self._pixels(canvas) == FLASH_BALANCED_CANVAS
+        """Off only at a rung of `_one_canvas_rows`, on another canvas than the measured one or for a sheet job of
+        `FLASH_DENSE_FORWARDS` forwards, so any other rung keeps one trace for every request."""
+        if rung // self.sp_factor not in self._one_canvas_rows():
+            return True
+        return self._pixels(canvas) == FLASH_BALANCED_CANVAS and not (self._all_dense and self._sheet_job)
 
     def _table_key_request(self, rung: int, request: dict) -> dict | None:
         if rung // self.sp_factor not in self._one_canvas_rows():
@@ -424,6 +428,8 @@ class MiniMaxH3FlashPipeline(MiniMaxH3Pipeline):
             num_inference_steps = FLASH_DEFAULT_FORWARDS + 1
         self._all_dense = num_inference_steps - 1 == FLASH_DENSE_FORWARDS
         self._text_job = all(kwargs.get(name) is None for name in ("image", "last_image", "references"))
+        references = kwargs.get("references") or ()
+        self._sheet_job = any(reference.kind == "image" and not reference.anchor for reference in references)
         return super().__call__(prompt, num_inference_steps=num_inference_steps, **kwargs)
 
     def _lowres_stage(self, *request: int) -> tuple[int, int, int] | str | None:

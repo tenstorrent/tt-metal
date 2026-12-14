@@ -708,22 +708,22 @@ def test_warmup_of_named_rungs_refuses_a_rung_off_the_ladder_or_with_no_request(
 
 
 @pytest.mark.parametrize(
-    ("cls", "task", "mesh", "blackhole", "flag", "rungs"),
+    ("cls", "task", "mesh", "blackhole", "flag", "rungs", "rows"),
     [
-        (MiniMaxH3FlashPipeline, "t2va", (4, 8), True, None, (77824, 79872, 113664)),
-        (MiniMaxH3FlashPipeline, "t2va", (4, 8), True, "0", ()),
+        (MiniMaxH3FlashPipeline, "t2va", (4, 8), True, None, (77824, 79872, 113664), {9728, 9984, 14208}),
+        (MiniMaxH3FlashPipeline, "t2va", (4, 8), True, "0", (), set()),
         # A reference job reads it at the one rung its 10 s request packs to.
-        (MiniMaxH3FlashPipeline, "ref2va", (4, 8), True, None, (79872,)),
+        (MiniMaxH3FlashPipeline, "ref2va", (4, 8), True, None, (79872,), {9984}),
         # Not measured there: the other meshes and Wormhole's 4x8 read the table as it is.
-        (MiniMaxH3FlashPipeline, "t2va", (2, 4), True, None, ()),
-        (MiniMaxH3FlashPipeline, "t2va", (4, 8), False, None, ()),
+        (MiniMaxH3FlashPipeline, "t2va", (2, 4), True, None, (), set()),
+        (MiniMaxH3FlashPipeline, "t2va", (4, 8), False, None, (), set()),
         # Every other model: the base class, and the step-distilled class LightX2V, HyperFlow and the Eros family run.
-        (MiniMaxH3Pipeline, "t2va", (4, 8), True, None, ()),
-        (pt.MiniMaxH3TurboPipeline, "t2va", (4, 8), True, None, ()),
+        (MiniMaxH3Pipeline, "t2va", (4, 8), True, None, (), set()),
+        (pt.MiniMaxH3TurboPipeline, "t2va", (4, 8), True, None, (), set()),
     ],
 )
 def test_only_flash_reads_the_block_table_floor_and_only_at_its_measured_rungs(
-    monkeypatch, cls, task, mesh, blackhole, flag, rungs
+    monkeypatch, cls, task, mesh, blackhole, flag, rungs, rows
 ):
     monkeypatch.setattr(pf, "is_blackhole", lambda: blackhole)
     monkeypatch.delenv(TABLE_FLOOR_FLAG, raising=False)
@@ -734,7 +734,7 @@ def test_only_flash_reads_the_block_table_floor_and_only_at_its_measured_rungs(
     pipeline.task, (pipeline.tp_factor, pipeline.sp_factor) = task, mesh
     assert pipeline._table_floor_rungs() == rungs
     # The transformer reads the floor at a rung's rows per device: the counts it was measured at.
-    assert pipeline._table_floor_rows() == frozenset(rung // 8 for rung in rungs)
+    assert pipeline._table_floor_rows() == rows
     pipeline.bucket_denoise = False
     assert pipeline._table_floor_rungs() == (), "the unpadded path was never measured with the floor"
 
@@ -832,22 +832,58 @@ def test_a_ladder_gains_the_table_floor_rungs_it_lacks_and_is_itself_without_any
     assert pipeline._ladder_with_floor_rungs(short) is short
 
 
-def test_a_reference_job_reads_the_floor_at_its_10_s_rung_on_the_measured_canvas_alone(monkeypatch):
+def _flash_reference_pipeline(monkeypatch):
+    """A Flash reference pipeline (ref2va) on a Blackhole mesh, with its own rungs in the served ladder."""
     monkeypatch.setattr(pf, "is_blackhole", lambda: True)
     monkeypatch.delenv(TABLE_FLOOR_FLAG, raising=False)
     monkeypatch.delenv("MINIMAX_H3_AGMM_MODE", raising=False)
     pipeline = _built_base_pipeline()
     pipeline.__class__, pipeline.task = MiniMaxH3FlashPipeline, "ref2va"
     pipeline.agmm_mode, pipeline.vae_config = None, SimpleNamespace(spatial_compression_ratio=16)
-    served = pipeline.bucket_ladder = pm.MINIMAX_H3_REF2VA_BUCKET_LADDER_4X8
-    pipeline.bucket_ladder = pipeline._ladder_with_floor_rungs(served)
-    assert pipeline.bucket_ladder == tuple(sorted(served + (79872,)))
+    pipeline.bucket_ladder = pipeline._ladder_with_floor_rungs(pm.MINIMAX_H3_REF2VA_BUCKET_LADDER_4X8)
+    return pipeline
+
+
+def test_a_reference_job_reads_the_floor_at_its_10_s_rung_on_the_measured_canvas_alone(monkeypatch):
+    pipeline = _flash_reference_pipeline(monkeypatch)
+    assert pipeline.bucket_ladder == tuple(sorted(pm.MINIMAX_H3_REF2VA_BUCKET_LADDER_4X8 + (79872,)))
     # Its start and last pictures are references, so no keyframe reaches the rung choice. The 10 s job at 1344x768
     # packs to 78025 tokens with a voice and to 79700 with a picture sheet.
     assert [pipeline._select_bucket(tokens) for tokens in (78025, 79700, 79873)] == [79872, 79872, 90368]
-    assert pipeline._table_floor_rows() == pipeline._one_canvas_rows() == {9984}
+    assert pipeline._one_canvas_rows() == {9984}
     # Rendered at 1344x768 only: any other canvas keeps the rung and reads the table without its floor.
     assert pipeline._balanced_pins_at(79872, (48, 84)) and not pipeline._balanced_pins_at(79872, (84, 48))
+
+
+_START_AND_LAST = [pm.MiniMaxH3Reference(image=_PICTURE, anchor=anchor) for anchor in FIRST_LAST]
+_SHEET_JOB = [pm.MiniMaxH3Reference(image=_PICTURE)] + _START_AND_LAST
+_VOICE_JOB = _START_AND_LAST + [pm.MiniMaxH3Reference(audio=torch.zeros(1, 16000))]
+_VIDEO_JOB = _START_AND_LAST + [pm.MiniMaxH3Reference(video=torch.zeros(9, 64, 64, 3, dtype=torch.uint8))]
+
+
+@pytest.mark.parametrize(
+    "forwards, references, tokens, floor",
+    [
+        (4, _SHEET_JOB, 79700, False),
+        (4, _VOICE_JOB, 78025, True),
+        (4, _VIDEO_JOB, 79700, True),
+        (6, _SHEET_JOB, 79700, True),
+        (6, _VOICE_JOB, 78025, True),
+    ],
+)
+def test_a_sheet_job_of_4_forwards_keeps_its_rung_and_reads_the_table_without_the_floor(
+    monkeypatch, forwards, references, tokens, floor
+):
+    pipeline = _flash_reference_pipeline(monkeypatch)
+    monkeypatch.delenv(FLASH_STEPS_JOB_ENV, raising=False)
+
+    def at_its_rung(self, prompt, *, num_inference_steps, references):
+        """The base call, cut down to the rung a 10 s 1344x768 job packs to and what `_denoise` asks of it there."""
+        rung = self._select_bucket(tokens)
+        return rung, self._balanced_pins_at(rung, (48, 84))
+
+    monkeypatch.setattr(MiniMaxH3Pipeline, "__call__", at_its_rung)
+    assert pipeline("a prompt", num_inference_steps=forwards + 1, references=references) == (79872, floor)
 
 
 @pytest.mark.parametrize(
