@@ -32,8 +32,8 @@ MEDIA_KEY_BYTES = 32
 _REF_COUNT = struct.Struct("<I")
 _MEDIA_REF = struct.Struct(f"<III{MEDIA_KEY_BYTES}s")
 REF_BYTES = _MEDIA_REF.size
-# Most bytes the first rank's H2D metadata may take. The H2DStreamService sends metadata larger than its socket page
-# as several pages, so the token page does not bound it; L1 does. The metadata lands in an L1 buffer on the service's
+# Most bytes the first rank's H2D metadata may take: the H2DStreamService's bound on metadata it sends as several
+# socket pages (kMaxMultiPageMetadataBytes), so the token page does not bound it; L1 does. The metadata lands in an L1 buffer on the service's
 # worker core, allocated lockstep (one address on every Tensix core of each first-rank chip), plus a CB slot on the
 # service core. 64 KiB is 1/24 of a Blackhole Tensix core's 1.5 MiB L1, and holds 1489 refs at one chunk a forward:
 # the 1280 a 2560-token chunk of one-token-wide image lines can need, with room.
