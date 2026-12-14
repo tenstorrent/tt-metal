@@ -3,8 +3,8 @@
 // SPDX-License-Identifier: Apache-2.0
 
 // JIT-compile tests for tensor_accessor::is_local_page_valid, the device rule for which pages of a node's L1 region
-// hold tensor data. Each kernel checks the rule with static_assert, so a wrong answer fails the compile
-// (mock Wormhole).
+// hold tensor data, and for is_access_valid, the kernel query of that rule. Each kernel checks with static_assert,
+// so a wrong answer fails the compile (mock Wormhole or Blackhole).
 
 #include <gtest/gtest.h>
 #include <string>
@@ -230,6 +230,44 @@ void kernel_main() {
     tile_regs_wait();
     ckernel::experimental::pack_tile(t.operand<Op>(), 0, 0);
     tile_regs_release();
+}
+)"};
+    Program program(*mesh_device_, MakeLlkDebugProgramSpecBindingT(kernel));
+
+    EXPECT_NO_THROW(program.impl().compile(mesh_device_->impl().get_devices()[0]));
+}
+
+TEST_F(ProgramSpecTestGen1, CPU_IsAccessValidOfAnElementIsAnUnqualifiedCall) {
+    // A kernel queries the page check of an element with an unqualified call, which returns an optional bool.
+    KernelSpec kernel = MakeMinimalGen1DMKernel("dm");
+    kernel.source = KernelSpec::SourceCode{R"(
+#include <optional>
+#include <type_traits>
+#include "api/tensor/local_tensor_accessor.h"
+void kernel_main() {
+    LocalTensorAccessor<uint32_t> t(tensor::t);
+    static_assert(std::is_same_v<decltype(is_access_valid(t, 0u)), std::optional<bool>>);
+}
+)"};
+    Program program(*mesh_device_, MakeLlkDebugProgramSpecBindingT(kernel));
+
+    EXPECT_NO_THROW(program.impl().compile(mesh_device_->impl().get_devices()[0]));
+}
+
+TEST_F(ProgramSpecTestBlackhole, CPU_IsAccessValidOfAnLlkOperandTileIsAnUnqualifiedCall) {
+    // A compute kernel queries the page check of an LLK operand tile with an unqualified call, found through the
+    // operand's namespace, which returns an optional bool.
+    KernelSpec kernel = MakeMinimalGen1ComputeKernel("compute");
+    kernel.source = KernelSpec::SourceCode{R"(
+#include <optional>
+#include <type_traits>
+#include "api/compute/common.h"
+#include "api/llk_operand_from_tokens.h"
+#include "api/tensor/local_tensor_accessor.h"
+void kernel_main() {
+    LocalTensorAccessor<uint32_t> t(tensor::t);
+    using Op = LLKOperandFrom<tensor::t>;
+    static_assert(std::is_same_v<decltype(is_access_valid(t.operand<Op>(), 0u)), std::optional<bool>>);
 }
 )"};
     Program program(*mesh_device_, MakeLlkDebugProgramSpecBindingT(kernel));
