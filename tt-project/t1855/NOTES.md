@@ -36,3 +36,10 @@ BROKER_BOX_STATE=$D/broker BROKER_BOX_Q=$M send.sh run ... 570 ... -- bash $M/dr
 append the job's own [stdout] lines of the broker log to the send log, header; (2) the note in bin/fasth3-score
 lines 38-43; (3) bin/tests/test_fasth3_broker_boxes.py: open-route test, BROKER_BOX_Q test; (4) commit, copy
 box1758.sh to the box (temp name, mv), ledger entry; (5) trial list (t1758 clips a-d) under ttp detach.
+
+## State 23:45 PST 12-13 (after the 5th compaction)
+- bin/fasth3-score-device is rewritten (not committed yet): off switch out, lint before the copy, job.env staged,
+  the job goes out with templates/broker-box/send.sh (BROKER_BOX_Q=$M, BROKER_BOX_STATE=$D/broker), the job's own
+  lines of the broker log are added to send-<k>.log.
+- Next: the note in bin/fasth3-score (lines 38-43), the tests in bin/tests/test_fasth3_broker_boxes.py, the harness
+  commit, the copy of t1758/box1758.sh to the box ($M/drv, temp name then mv) with a ledger entry, the trial list.
