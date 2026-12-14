@@ -287,7 +287,7 @@ class _Gemma4HostSeedManager(SeedManager):
     """
 
     def get_new_values(self, empty_slots=None, replicate_seeds=False):
-        if self._seed_active or self.tt_sampling.force_argmax_sampling:
+        if self._uses_full_vocab or self._seed_active or self.tt_sampling.force_argmax_sampling:
             return super().get_new_values(empty_slots, replicate_seeds=replicate_seeds)
         new_seeds = [self._next_device_seed_from_rng(self.rngs[slot]) for slot in range(self.max_batch_size)]
         self.write_device_seed_values(new_seeds)

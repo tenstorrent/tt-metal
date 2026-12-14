@@ -2098,6 +2098,19 @@ class Gemma4ForCausalLM(ChunkedPrefillPageTableGuardMixin, HybridAttentionForCau
             model.append(model_i)
 
         instance = cls(model, model_args, mesh_device)
+
+        from models.common.sampling.full_vocab import vllm_sampling_mode
+
+        if (
+            vllm_sampling_mode() == "decode_only"
+            and not isinstance(instance, (Gemma4DFlashBase, Gemma4SpecContractBase))
+            and len(model)==1 and max_batch_size==32
+            and model[0].sampling is not None
+            and getattr(model[0].sampling.tt_sampling,"_allow_topk_sampling",True)
+            and model[0].sampling.can_sample_full_vocab()
+        ):
+            model[0].sampling.enable_full_vocab_sampling()
+            print("GEMMA4_NEW_ACTIVE",flush=True)
         # Auto-enable multimodal when the checkpoint ships vision weights (mirrors
         # the demo's ``multimodal=True`` default). The vision tower + embedder are
         # built once, tensor-parallel over the full mesh; text-only serving is
