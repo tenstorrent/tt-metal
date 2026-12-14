@@ -14,11 +14,19 @@ an odd row width, and one output three Dest sections tall (bank 0 -> 1 -> 0). Fi
 so it is swept on Float16 (Float16_b caps at LoFi). MX formats are not covered: the metal API above these functions
 rejects MxFp4 sources and 2x register formats.
 
+Input 0's row pitch is a separate argument from K: the conv2d codegen kernels read their windows with a pitch of one
+stick, or of a stick's own channels (TAPS), while K spans several entries or taps. test_matmul_tilize_in0_quasar_row_pitch
+places A in a larger buffer: rows wider than K with every tile starting mid-row, and a pitch of one face row (half a tile
+row, so a tile's rows overlap, as in a 16-channel TAPS window) with K tiles that start at no tile boundary.
+
 Functional only: the walk is the building block of the Quasar conv2d codegen kernels, whose performance is measured at
 the op level.
 """
 
+from dataclasses import dataclass
+
 import pytest
+import torch
 from helpers.constraints import (
     get_valid_dest_accumulation_modes,
     get_valid_math_fidelities,
@@ -48,6 +56,7 @@ from helpers.test_variant_parameters import (
     MATH_FIDELITY,
     NUM_FACES,
     TILE_COUNT,
+    RuntimeParameter,
 )
 from helpers.tilize_untilize import tilize_block
 from helpers.utils import passed_test, result_tensor
@@ -56,6 +65,66 @@ from helpers.utils import passed_test, result_tensor
 NUM_FACES_PER_TILE = 4
 TILE_DIM = 32
 DEST_SYNC_MODE = DestSync.Half
+FACE_ROW_DATUMS = 16
+ROW_DATUMS = 32  # the unit of input 0 positions: a row one tile wide
+TILE_DATUMS = TILE_DIM * TILE_DIM
+
+
+@dataclass
+class IN0_LAYOUT(RuntimeParameter):
+    """Where input 0's tiles lie in its buffer: tile (r, k) starts col0 + r * tile_row_rows + k * k_step_rows rows one
+    tile wide (32 datums) in, and its rows are row_pitch_faces face rows (16 datums) apart.
+    """
+
+    row_pitch_faces: int
+    tile_row_rows: int
+    k_step_rows: int
+    col0: int
+
+    @staticmethod
+    def dense(kt):
+        """A row-major [rt * 32, kt * 32] A."""
+        return IN0_LAYOUT(
+            row_pitch_faces=kt * TILE_DIM // FACE_ROW_DATUMS,
+            tile_row_rows=kt * TILE_DIM,
+            k_step_rows=1,
+            col0=0,
+        )
+
+    def datum_index(self, rt, kt):
+        """[rt * 32, kt * 32] buffer index of every datum of A."""
+        y = torch.arange(TILE_DIM)
+        x = torch.arange(TILE_DIM)
+        r = torch.arange(rt)
+        k = torch.arange(kt)
+        tile_start = (
+            self.col0 + r[:, None] * self.tile_row_rows + k[None, :] * self.k_step_rows
+        ) * ROW_DATUMS
+        index = (
+            tile_start[:, None, :, None]
+            + y[None, :, None, None] * self.row_pitch_faces * FACE_ROW_DATUMS
+            + x[None, None, None, :]
+        )
+        return index.reshape(rt * TILE_DIM, kt * TILE_DIM)
+
+    def convert_to_cpp(self) -> str:
+        return "\n".join(
+            [
+                f"constexpr std::uint32_t IN0_ROW_PITCH_FACES = {self.row_pitch_faces};",
+                f"constexpr std::uint32_t IN0_TILE_ROW_ROWS = {self.tile_row_rows};",
+                f"constexpr std::uint32_t IN0_K_STEP_ROWS = {self.k_step_rows};",
+                f"constexpr std::uint32_t IN0_COL0 = {self.col0};",
+            ]
+        )
+
+    def convert_to_struct_fields(self) -> tuple[str, str]:
+        return (
+            "std::uint32_t IN0_ROW_PITCH_FACES;\n"
+            "std::uint32_t IN0_TILE_ROW_ROWS;\n"
+            "std::uint32_t IN0_K_STEP_ROWS;\n"
+            "std::uint32_t IN0_COL0;",
+            "IIII",
+        )
 
 
 def _grid_dimensions(rt, ct, kt):
@@ -86,17 +155,31 @@ def _run_matmul_tilize_in0(
     input_A_dimensions,
     input_B_dimensions,
     boot_mode,
+    in0_layout=None,
 ):
+    rt = input_A_dimensions[0] // TILE_DIM
+    kt = input_A_dimensions[1] // TILE_DIM
+    if in0_layout is None:
+        in0_layout = IN0_LAYOUT.dense(kt)
+        buffer_A_dimensions = input_A_dimensions
+    else:
+        # A's buffer: whole tiles of datums, up to the last one A reads
+        a_index = in0_layout.datum_index(rt, kt)
+        buffer_tiles = -(-(int(a_index.max()) + 1) // TILE_DATUMS)
+        buffer_A_dimensions = [buffer_tiles * TILE_DIM, TILE_DIM]
+
     stimuli_spec = StimuliSpec.uniform(low=0.0, high=1.0)
-    src_A, tile_cnt_A, src_B, tile_cnt_B = generate_stimuli(
+    buffer_A, tile_cnt_A, src_B, tile_cnt_B = generate_stimuli(
         stimuli_format_A=formats.input_format,
-        input_dimensions_A=input_A_dimensions,
+        input_dimensions_A=buffer_A_dimensions,
         stimuli_format_B=formats.input_format,
         input_dimensions_B=input_B_dimensions,
         spec_A=stimuli_spec,
         spec_B=stimuli_spec,
         output_format=formats.output_format,
     )
+    # A as the unpacker reads it out of its buffer (the buffer itself for a dense A)
+    src_A = buffer_A.flatten()[in0_layout.datum_index(rt, kt)].flatten()
 
     # Input 0 stays row-major: the unpacker tilizes it. Input 1 is tiled.
     tilized_B = tilize_block(
@@ -141,9 +224,10 @@ def _run_matmul_tilize_in0(
             CRK_TILE_DIMM(matmul_dims.ct_dim, matmul_dims.rt_dim, matmul_dims.kt_dim),
             TILE_COUNT(matmul_dims.output_tile_cnt),
             NUM_FACES(NUM_FACES_PER_TILE, NUM_FACES_PER_TILE, NUM_FACES_PER_TILE),
+            in0_layout,
         ],
         variant_stimuli=StimuliConfig(
-            src_A.flatten(),
+            buffer_A.flatten(),
             formats.input_format,
             tilized_B.flatten(),
             formats.input_format,
@@ -214,4 +298,46 @@ def test_matmul_tilize_in0_quasar_fidelity(
         input_A_dimensions,
         input_B_dimensions,
         boot_mode,
+    )
+
+
+# Input 0 out of a larger buffer (see the module docstring), as (rt, ct, kt) grid and IN0_LAYOUT:
+# rows 5 tiles wide (pitch 10 face rows) with each tile one tile column in, and a one-face-row pitch, K tiles 16 rows
+# apart (512 datums, so each tile's 16.5 rows of reads overlap the next one's) and tile-rows at an odd offset.
+ROW_PITCH_CASES = [
+    (
+        (2, 3, 2),
+        IN0_LAYOUT(row_pitch_faces=10, tile_row_rows=160, k_step_rows=1, col0=1),
+    ),
+    (
+        (2, 2, 3),
+        IN0_LAYOUT(row_pitch_faces=1, tile_row_rows=53, k_step_rows=16, col0=3),
+    ),
+]
+
+
+@pytest.mark.quasar
+@parametrize(
+    math_fidelity=[MathFidelity.LoFi],
+    formats=input_output_formats([DataFormat.Float16_b]),
+    dest_acc=[DestAccumulation.No],
+    case=runtime(ROW_PITCH_CASES),
+)
+def test_matmul_tilize_in0_quasar_row_pitch(
+    math_fidelity,
+    formats,
+    dest_acc,
+    case,
+    boot_mode=BootMode.DEFAULT,
+):
+    grid, in0_layout = case
+    input_A_dimensions, input_B_dimensions = _grid_dimensions(*grid)
+    _run_matmul_tilize_in0(
+        math_fidelity,
+        formats,
+        dest_acc,
+        input_A_dimensions,
+        input_B_dimensions,
+        boot_mode,
+        in0_layout=in0_layout,
     )
