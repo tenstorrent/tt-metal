@@ -59,7 +59,7 @@ about 23:20 PST on. The device driver also writes `scalars.json` per forward. If
 `FIRST flash drift: ...` with both values, then the bf16 control row. If equal to rounding: say so in one
 line, then the per-block rows.
 
-### Added 22:57 PST: the rest of the code read (still nothing proven)
+### Added 22:52 PST: the rest of the code read (still nothing proven)
 
 - (1) step values: by rule the same on both sides. Ours: `MiniMaxH3Scheduler.set_timesteps` gives
   `timesteps = 1 - sigmas[:-1]` on each stream's shifted grid (`scheduler.py:113`), `step_levels(i)` hands
