@@ -1042,3 +1042,17 @@ about 12:49 PST). The times promised in them stand.
 5. After it: `landed:` note, serve file line 1 by rename, replies (7879e336769ab439, aeee52ee9f426306),
    `ttp obligation receipt o932`. The p1 job on the exact head stands for the post-landing device check.
 6. Flash packet from fA, fB, fC to ltx-rt-mac; then the second commit (`tmp/land2`), Flash split kept off.
+
+## State at 14:40 PST (run 7523, second part) — READ THIS ONE FIRST
+
+- w8b ended rc 0 (broker job 356, 184 s, 1 clip). f4 is broker job 359, p0 broker job 357 (both waiting at 14:35 PST).
+  Chains still detached: `t1891-fix9b` (f4, then f5), `t1891-post2` (p0, p0b if needed, p1 on tree-95f258fedcf1),
+  `t1891-flash9` (fA, fB, fC, after `CHAINFIX done`), `t1891-checks3` (waits at blx04's live-stream gate, not started).
+- Tell-first note for the landing of 95f258fedcf1 sent to ltx-rt-mac at 14:38 PST: note id 9e5e23035498215c
+  (text in `tmp/tellfirst-1435.txt`; it replaces cfcd14ef165ccde4). It says: lands after job 359 (f4) and the 18-clip
+  job on the exact head are clean, about 16:00 PST (latest 16:45 PST).
+- Next (the wake): steps 1-6 of the 14:35 PST section, minus the tell-first note (sent). In short: read the four logs;
+  `sum1891.py f3c f2 f2c f2b f4 f5 w1b p0 p1` on the box; box hours for w8b (184 s, job 356), f4, f5, p0, p1, fA-fC;
+  `ROWS hang fix:` note (own and `--reply 7879e336769ab439`) with the words 'after the 14:12 PST power cycle; Quad's
+  32/32 word open' on every row after 14:13 PST; `git fetch origin ltx-rt` (tip still 866e64f2e43c?), then
+  `ttp push --detach` from `tmp/land` (stop checks3 first if it still waits: `ttp detach --stop`).
