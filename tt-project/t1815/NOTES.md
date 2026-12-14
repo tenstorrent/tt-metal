@@ -97,7 +97,7 @@ Next run, in this order:
 
 - Update: the exact cuts of Table 1 on top of each path as rows labelled 'projection, not measured'.
   Done in rows1815.py (part 3, `projection()`; also printed under each kind's row of the trade table and by
-  `rows1815.py projection <out dir>`); table in $D/projection.txt; note `ROWS flash 4-step two-thirds projection` posted 19:52 PST.
+  `rows1815.py projection <out dir>`); table in $D/projection.txt; note `ROWS flash 4-step two-thirds projection` posted 19:43 PST.
   text dense 9.76 -> 9.11-9.41 | 8.67 at every ceiling; text two-thirds 8.62 -> 8.04-8.32 | 7.67;
   first + last dense 10.51 -> 9.84-10.15 (new pictures), 9.66-9.99 (repeated) | 8.73;
   first + last two-thirds 9.37 -> 8.77-9.06, 8.59-8.90 | 7.82. Scale for forward cuts on the two-thirds path 0.83.
@@ -107,3 +107,10 @@ Next run, in this order:
 - Left: rows.txt (`rows1815.py all ...`), the correction answer (`ttp note --status bbce8f8b289e47d7`), notes ROWS / ROWS correction /
   PATHS, FLASH-LEFT.md Table 2 (dated 4-step row + projection rows), `ttp obligation receipt o891`, `git worktree remove /tmp/t1815-wt`,
   result.json of this run (done, message, cells, no_push).
+
+### Run 7161, state at 19:52 PST 12-13
+- Rows table made with the background rows: `python3 -I tt-project/t1815/rows1815.py all $D/out/t1815-served $D/rows-box/reads.json $D/rows-box/bg.jsonl > $D/rows.txt` (D=/home/smarton/fasth3/data/flash-4step-twothirds; bg.jsonl taken from the step's log $D/post/bg.log, the box's file comes with the post job's second fetch, same rows).
+- Findings: text: the arm's whole clip is darker than the twin's (-5.4 to -4.0 / -10.0 to -9.4 / -3.1 at frames 0-12, still -4.4 / -10.1 / -2.8 at frame 120), detail 1.20-1.28x hair: a different picture, not a head dip. First + last: within 1.05 grey levels of the twin; seed 42 arm has camera motion (bgstab cam_px 0.141 against 0.004) and window flicker 19x / 10x the twin; seeds 43, 44 at the twin's level.
+- Notes posted: ROWS correction (about 19:50 PST), PATHS (about 19:50 PST). Sulphur: no answer to bbce8f8b289e47d7.
+- Running: `t1815-fl42` (tt-project/t1815/fl42.sh -> $D/rows-box/fl42.txt; rc tt-project/state/runs/7161/t1815-fl42.rc): per 24-frame block flicker and drift of the two windows, seeds 42 and 43 first + last, to say motion or flicker. Waits on the box's cpu lock behind task 1809's device job. The post job's second fetch waits on the same lock.
+- Left: ROWS note (with fl42's line), FLASH-LEFT.md Table 2 rows, obligation receipt o891, `git worktree remove /tmp/t1815-wt`, result.json.

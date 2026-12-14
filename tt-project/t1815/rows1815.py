@@ -171,12 +171,16 @@ def pictures(reads, bg):
     if bg and os.path.exists(bg):
         for ln in open(bg):
             b = json.loads(ln)
-            ro, sf = b.get("ratio_own"), b.get("static_frac")
+            ro = b.get("ratio_own")
+            sfs = [x.get("static_frac") for x in (b.get("dense") or {}, b.get("arm") or {}) if x.get("static_frac") is not None]
+            sf = min(sfs) if sfs else b.get("static_frac")
+            cam = [(b.get(k) or {}).get("cam_px") for k in ("dense", "arm")]
             sfp = sf * 100 if sf is not None and sf <= 1 else sf
             judged = sfp is not None and sfp >= 10 and ro is not None
             L.append("background %s | ratio_own %s | static_frac %s %% | %s" % (
                 b["label"], "%.2f" % ro if ro is not None else "-", "%.1f" % sfp if sfp is not None else "-",
-                ("within 1.10: " + yn(ro <= 1.10)) if judged else "not judged (too little still background)"))
+                ("within 1.10: " + yn(ro <= 1.10)) if judged else "not judged (too little still background)")
+                + (" | camera motion px, twin %.3f arm %.3f" % tuple(cam) if None not in cam else ""))
             T["bg"].append((b["label"], ro, sfp, judged))
     else:
         L.append("background: not read")
