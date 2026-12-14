@@ -48,7 +48,6 @@ inline void _llk_unpack_hw_cleanup_configure_current_bank_()
         }());
     volatile std::uint32_t tt_reg_ptr *cfg = hw_cleanup::bank0_cfg();
 
-    regfile[p_gpr_unpack::FACE_DIM_16x16] = (face_dim / 1) | ((face_dim / 1) << 16);
     regfile[p_gpr_unpack::FACE_DIM_8x16]  = (face_dim / 2) | ((face_dim / 2) << 16);
     regfile[p_gpr_unpack::FACE_DIM_4x16]  = (face_dim / 4) | ((face_dim / 4) << 16);
     regfile[p_gpr_unpack::FACE_DIM_2x16]  = (face_dim / 8) | ((face_dim / 8) << 16);
