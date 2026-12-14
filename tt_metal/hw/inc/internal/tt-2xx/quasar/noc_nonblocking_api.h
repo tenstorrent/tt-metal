@@ -100,10 +100,11 @@ constexpr uint32_t BRISC_AT_CMD_BUF = OVERLAY_AT_CMD_BUF;
 // Claims a zeroed word with a NoC CAS to this node's L1, where TRISC atomics on the same word also land, and returns
 // whether this hart won.
 inline bool watcher_assert_claim_at_l1(uint32_t claim_l1_addr) {
+    const uint64_t my_xy = noc_local_xy();
 #if defined(NOC_ATT_ENABLED)
     const uint64_t claim_noc_addr = noc_v3_local_operand(claim_l1_addr);
 #else
-    const uint64_t claim_noc_addr = (static_cast<uint64_t>(noc_local_xy()) << NOC_ADDR_LOCAL_BITS) | claim_l1_addr;
+    const uint64_t claim_noc_addr = (my_xy << NOC_ADDR_LOCAL_BITS) | claim_l1_addr;
 #endif
     uint64_t hart;
     asm volatile("csrr %0, mhartid" : "=r"(hart));
@@ -116,6 +117,8 @@ inline bool watcher_assert_claim_at_l1(uint32_t claim_l1_addr) {
     // Reading the slot back makes the store land before the CAS's response can.
     (void)*ret;
     asm volatile("fence" ::: "memory");
+    // The CAS does not set where its response goes, and an assert can fire before firmware init sets it.
+    __builtin_riscv_ttrocc_scmdbuf_wr_reg(TT_ROCC_ACCEL_TT_ROCC_CPU0_CMD_BUF_R_SRC_COORD_REG_OFFSET / 8, my_xy);
     noc_fast_atomic_cas4(/*noc=*/0, claim_noc_addr, NOC_OVERLAY_WR_REQ_VC, /*cmp4=*/0, /*swap4=*/1, ret_slot);
     uint32_t old;
     while ((old = *ret) == no_response);

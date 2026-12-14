@@ -787,11 +787,21 @@ void RunAssertClaimRaceTest(MeshWatcherFixture* fixture, const std::shared_ptr<d
     fixture->RunProgram(mesh_device, workload);
 
     std::vector<uint32_t> results;
-    slow_dispatch::ReadFromL1(*mesh_device, node, scratch, 3 * sizeof(uint32_t), results);
-    log_info(LogTest, "assert claim race: {} rounds, both won {}, none won {}", results[2], results[0], results[1]);
+    slow_dispatch::ReadFromL1(*mesh_device, node, scratch, 5 * sizeof(uint32_t), results);
+    log_info(
+        LogTest,
+        "assert claim race: {} rounds, both won {}, none won {}, DM won {}, TRISC won {}",
+        results[2],
+        results[0],
+        results[1],
+        results[3],
+        results[4]);
     EXPECT_EQ(results[2], iterations);
     EXPECT_EQ(results[0], 0u) << "rounds in which both the DM and the TRISC won the claim";
     EXPECT_EQ(results[1], 0u) << "rounds in which neither won the claim";
+    // If one side always won, the claims never overlapped and the test proves nothing.
+    EXPECT_GT(results[3], 0u) << "rounds the DM won";
+    EXPECT_GT(results[4], 0u) << "rounds the TRISC won";
 }
 
 }  // namespace
