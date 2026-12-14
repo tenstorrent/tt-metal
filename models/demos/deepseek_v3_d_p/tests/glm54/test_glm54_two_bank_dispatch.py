@@ -71,10 +71,10 @@ def _dense_reference(stage, layer, q_copy):
 
 @pytest.mark.skipif(not is_blackhole(), reason="DSA ops (sparse SDPA, KV dispatch) are Blackhole-only")
 @pytest.mark.timeout(1800)
-@pytest.mark.parametrize("mesh_device, device_params, variant", _mesh_params(), indirect=True)
+@pytest.mark.parametrize("mesh_device, device_params", _mesh_params(), indirect=True)
 @pytest.mark.parametrize("presend", [False, True], ids=["inline", "presend"])
 @pytest.mark.parametrize("layer", [14, 62], ids=["L14", "L62"])
-def test_glm54_two_bank_dispatch_matches_dense_gather(mesh_device, device_params, variant, layer, presend):
+def test_glm54_two_bank_dispatch_matches_dense_gather(mesh_device, device_params, layer, presend):
     stage = build_two_bank_sparse_sdpa_perf_case(mesh_device, GLM_1M_START, staged_topk_layer=layer)
     recorded = _attention_outputs(stage, presend)
     failures = []
@@ -135,9 +135,9 @@ DISPATCH_CEILINGS_US = {
 
 @pytest.mark.skipif(not is_blackhole(), reason="DSA ops (sparse SDPA, KV dispatch) are Blackhole-only")
 @pytest.mark.timeout(1800)
-@pytest.mark.parametrize("mesh_device, device_params, variant", _mesh_params(), indirect=True)
+@pytest.mark.parametrize("mesh_device, device_params", _mesh_params(), indirect=True)
 @pytest.mark.parametrize("layer", [14, 62], ids=["L14", "L62"])
-def test_glm54_two_bank_dispatch_perf(mesh_device, device_params, variant, layer):
+def test_glm54_two_bank_dispatch_perf(mesh_device, device_params, layer):
     """Time the six dispatch steps as mean host time per traced replay.
 
     The joint list has 128 window entries and 2,048 top-k entries. Its width

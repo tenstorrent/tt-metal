@@ -72,7 +72,7 @@ MODES = ("untraced", "traced")
 _TARGETS_MS = {
     "Galaxy": {
         "kimi_k3_1": (2.17, 1.74, 4.03, 3.69),
-        "glm_5_3": (2.24, 1.67, 4.00, 3.54),
+        "glm_5_3": (1.86, 1.67, 3.42, 3.28),
         "glm_5_3-no_indexer": (1.39, 1.06, 1.39, 1.06),
     },
     "Galaxy 4x4": {
@@ -101,8 +101,8 @@ MARGIN_OVERRIDES = {("glm_5_3-no_indexer", "Galaxy 4x4 subtorus", "long", "untra
 REAL_GATED = ("64k", "512k")
 _REAL_TARGETS_MS = {
     "glm_5_3": {
-        "L58-median": (2.40, 1.88, 4.60, 4.09),
-        "L42-max": (2.57, 2.05, 5.90, 5.42),
+        "L58-median": (2.01, 1.88, 4.04, 3.87),
+        "L42-max": (2.16, 1.95, 5.31, 5.16),
     },
     "glm_5_3-no_indexer": {
         "L58-median": (1.47, 1.11, 1.68, 1.21),
