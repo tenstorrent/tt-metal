@@ -55,6 +55,36 @@ def mem_avail_gb() -> float:
     return 0.0
 
 
+RESERVE = "RESERVE"
+
+
+def reserve(q: "Queue", layers: list[int], heartbeat_s: float) -> int:
+    """Claim every unclaimed layer as RESERVE and keep their heartbeats fresh. Workers that predate RESERVE see
+    nothing left to claim and exit after their current build; new workers take RESERVE claims. Ends when none
+    are left."""
+    for l in layers:
+        c = q.q / f"L{l}"
+        if q.done(l):
+            continue
+        try:
+            c.mkdir()
+        except FileExistsError:
+            continue
+        (c / "owner").write_text(f"{RESERVE} {HOST} {os.getpid()} {time.time():.0f}\n")
+        (c / "hb").touch()
+    while True:
+        mine = [l for l in layers if q.reserved(l)]
+        log(f"reserve: holding {len(mine)} layers {mine}")
+        if not mine:
+            return 0
+        for l in mine:
+            try:
+                (q.q / f"L{l}" / "hb").touch()
+            except FileNotFoundError:
+                pass
+        time.sleep(heartbeat_s)
+
+
 def child_rss_gb() -> list[float]:
     """RSS (GB) of each running layer build: one entry per wcache_builder child, summed over its process tree."""
     page = os.sysconf("SC_PAGE_SIZE")
@@ -118,9 +148,21 @@ class Queue:
             return True
         return False
 
+    def reserved(self, l: int) -> bool:
+        try:
+            return (self.q / f"L{l}" / "owner").read_text().startswith(RESERVE)
+        except FileNotFoundError:
+            return False
+
     def _steal_if_stale(self, l: int, c: Path) -> bool:
         if self.done(l):
             return False
+        if self.reserved(l):  # held for a new-code worker by --reserve (to drain old workers): take it
+            try:
+                c.rename(self.q / f"L{l}.dead.{HOST}.{os.getpid()}.{time.time():.0f}")
+            except (FileNotFoundError, OSError):
+                return False
+            return True
         try:
             age = time.time() - (c / "hb").stat().st_mtime
         except FileNotFoundError:  # claimed a moment ago, hb not written yet
@@ -300,6 +342,9 @@ def main(argv=None) -> int:
     ap.add_argument("--publish-host", default=None, help="rsync + rename on this host (when --out is read-only here)")
     ap.add_argument("--ssh-key", default=None)
     ap.add_argument("--config", default="", help="test only: M4Config overrides")
+    ap.add_argument(
+        "--reserve", action="store_true", help="hold every unclaimed layer for new-code workers (drains old ones)"
+    )
     a = ap.parse_args(argv)
 
     from models.demos.minimax_m4.reference.weights_source import load_config
@@ -318,6 +363,8 @@ def main(argv=None) -> int:
         a.publish_host,
         a.ssh_key,
     )
+    if a.reserve:
+        return reserve(q, layers, a.heartbeat_s)
     log(
         f"{len(layers)} MoE layers, {sum(q.done(l) for l in layers)} already complete -> {q.final} "
         f"({a.workers} workers, min avail {a.min_avail_gb} GB, MemAvailable {mem_avail_gb():.0f} GB)"
