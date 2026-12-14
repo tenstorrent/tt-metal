@@ -5,6 +5,7 @@
 from __future__ import annotations
 
 import itertools
+import math
 from dataclasses import dataclass, field
 from typing import NamedTuple
 
@@ -44,6 +45,13 @@ SINGLE_DEPTH = 28
 TILE = 32
 MAX_SAMPLES = 2
 VARIABLE_MODES = ("image_cond", "text")
+# Precision "reduced": (fraction of the denoise steps from which on, the blocks' reduced-precision slots). The early
+# steps, which set the composition, keep the defaults: MLP-in at LoFi from the first step moves the 2048 image by
+# ~10 dB, from a quarter of the steps by little.
+REDUCED_PRECISION_SCHEDULE = (
+    (0.25, frozenset({"mlp", "sdpa_inputs"})),
+    (0.4375, frozenset({"mlp", "sdpa_inputs", "sdpa", "qkv", "out"})),
+)
 
 ROPE_THETA = 10000
 ROPE_AXES_DIM = (32, 32, 32, 32)
@@ -645,6 +653,17 @@ class Flux3KleinTransformer(Module):
                 {stage: self._logical_n_tensor(0, on_host=False) for stage in (*VARIABLE_MODES, "single")}
                 for _ in range(MAX_SAMPLES)
             ]
+
+    def set_denoise_step(self, index: int, steps: int) -> None:
+        """With precision "reduced", switch every block to REDUCED_PRECISION_SCHEDULE's slots for denoise step `index`
+        of `steps`; otherwise nothing changes."""
+        if self.precision != "reduced":
+            return
+        slots = frozenset().union(
+            *(stage for fraction, stage in REDUCED_PRECISION_SCHEDULE if index >= math.ceil(fraction * steps))
+        )
+        for block in itertools.chain(*(getattr(self.early, mode) for mode in MODES), self.single_blocks):
+            block.set_reduced_precision(slots)
 
     def _logical_n_tensor(self, n: int, *, on_host: bool) -> ttnn.Tensor:
         """Ring-SDPA ``logical_n`` as a [1,1,1,1] uint32 ROW_MAJOR replicated tensor."""

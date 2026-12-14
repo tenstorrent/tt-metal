@@ -58,6 +58,14 @@ OUT_CHANNEL_SPLIT_MIN_PIXELS = 100_000
 # 256 and 512 -> 256, block-sharded at 11-21 % FPU) run as height-sharded slices. QuietBox 2 decode 1024 0.135 ->
 # 0.108 s, 2048 0.447 -> 0.432 s
 REORDERED_OUT_CHANNEL_SPLIT_MIN_PIXELS_BY_GRID_X = {11: 60_000}
+# The decoder's convs with precision "reduced": HiFi2 (conv2d's default is HiFi4), fp32 dest accumulation kept. One pass
+# at the end of a request, so its rounding is not carried through the denoising steps
+REDUCED_PRECISION_CONV_COMPUTE_CONFIG = ttnn.WormholeComputeKernelConfig(
+    math_fidelity=ttnn.MathFidelity.HiFi2,
+    math_approx_mode=False,
+    fp32_dest_acc_en=True,
+    packer_l1_acc=False,
+)
 
 
 def _full_k_fits(cin: int, cout: int) -> bool:
@@ -215,6 +223,7 @@ class Flux3KleinVae:
             slice_params=DECODER_SLICE_PARAMS,
             conv_config_params={mesh_shape: conv_configs},
             out_channel_split_params={mesh_shape: conv_splits},
+            compute_config=REDUCED_PRECISION_CONV_COMPUTE_CONFIG if precision == "reduced" else None,
         )
         # Their own cache subfolders: a cache of B's earlier decoder ("vae") or encoders has other parameter names
         load(self._decoder, parallel, "vae_decoder")

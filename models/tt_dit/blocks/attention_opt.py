@@ -87,6 +87,9 @@ class Attention(Module):
     ring_sdpa_concat_heads: bool = False
     # Ring SDPA reads V in the QKV projection's [1, 1, N, H * D] layout, so V needs no head split (self-attention only)
     ring_sdpa_v_in_row: bool = False
+    # dtype of the ring SDPA's Q, K and V (None: as produced); the op takes one dtype for all three. bfloat8_b halves
+    # the bytes of the fused K / V all-gather. Self-attention ring path with V in row only
+    ring_sdpa_qkv_dtype: ttnn.DataType | None = None
 
     def __init__(
         self,
@@ -296,6 +299,7 @@ class Attention(Module):
             layout=ttnn.TILE_LAYOUT,
             dtype=ttnn.bfloat16,
         )
+        self._dummy_joint_inputs = {ttnn.bfloat16: self.dummy_joint_input}
 
         self.trans_mat = ttnn.from_torch(
             get_rot_transformation_mat(),
@@ -666,6 +670,8 @@ class Attention(Module):
         trans_mat = self.trans_mat if sequence_1_rope is not None else None
 
         # Single norm_q/norm_k/v on the full combined [spatial+prompt] shard.
+        qkv_dtype = self.ring_sdpa_qkv_dtype
+        norm_dtype = {} if qkv_dtype is None else {"dtype": qkv_dtype}
         q = self.norm_q(
             ttnn.unsqueeze(q_flat_c, 0),
             num_heads_per_device=self.n_local_heads,
@@ -674,6 +680,7 @@ class Attention(Module):
             trans_mat=trans_mat,
             per_head_norm=self.per_head_norm,
             row_capacity=self.row_capacity,
+            **norm_dtype,
         )
 
         k = self.norm_k(
@@ -684,6 +691,7 @@ class Attention(Module):
             trans_mat=trans_mat,
             per_head_norm=self.per_head_norm,
             row_capacity=self.row_capacity,
+            **norm_dtype,
         )
 
         # V in the QKV layout [1, 1, M_s+M_p, H * D]; split into heads below unless the ring SDPA reads it in row
@@ -752,6 +760,14 @@ class Attention(Module):
         concat_out = self.ring_sdpa_concat_heads and ring_self
         v_in_row = self.ring_sdpa_v_in_row and ring_self
         v = v_rows if v_in_row else _split_heads(v_flat_c)  # [1, H, M_s+M_p, D] unless in row
+        if qkv_dtype is not None:
+            if not v_in_row:
+                raise ValueError("ring_sdpa_qkv_dtype needs the self-attention ring SDPA with V in row")
+            if v.get_dtype() != qkv_dtype:
+                v = ttnn.typecast(v, qkv_dtype)
+            if qkv_dtype not in self._dummy_joint_inputs:
+                self._dummy_joint_inputs[qkv_dtype] = ttnn.typecast(self.dummy_joint_input, qkv_dtype)
+            add_q = add_k = add_v = self._dummy_joint_inputs[qkv_dtype]
 
         if dynamic_sdpa and total_sequence_length is None:
             count = sequence_1_length + sequence_2_length if has_prompt else sequence_1_length
@@ -790,10 +806,10 @@ class Attention(Module):
                 add_k,
                 add_v,
                 persistent_output_buffer_k=self.ccl_manager.get_ag_ping_pong_buffer(
-                    k.shape, 2, self.parallel_config.sequence_parallel.mesh_axis
+                    k.shape, 2, self.parallel_config.sequence_parallel.mesh_axis, dtype=k.get_dtype()
                 ),
                 persistent_output_buffer_v=self.ccl_manager.get_ag_ping_pong_buffer(
-                    v.shape, 2, self.parallel_config.sequence_parallel.mesh_axis
+                    v.shape, 2, self.parallel_config.sequence_parallel.mesh_axis, dtype=v.get_dtype()
                 ),
                 joint_strategy="rear",
                 logical_n=sequence_1_length,

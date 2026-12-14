@@ -250,8 +250,10 @@ class Flux3KleinPipeline:
         ``text_batch`` to 1. ``precision`` (PRECISION_MODES) trades image fidelity to the default for speed: "exact"
         (default) changes no image; "reordered" adds the REORDERED_* blockings (11-column dies), the VAE's
         output-channel slices from REORDERED_OUT_CHANNEL_SPLIT_MIN_PIXELS_BY_GRID_X and a 128-row text bucket, same
-        dtypes and math fidelities in another accumulation order; "reduced" adds lower precision in the late denoise
-        steps. Measured on 4-chip (2, 2) meshes only."""
+        dtypes and math fidelities in another accumulation order; "reduced" adds BFP8 QKV / proj_out weights, from a
+        quarter of the denoise steps on MLP-in at LoFi and the ring SDPA's Q / K / V in bfloat8_b, from 7/16 of them on
+        QKV, proj_out and the ring SDPA at LoFi too (REDUCED_PRECISION_SCHEDULE), and the VAE decoder's convs at HiFi2.
+        Measured on 4-chip (2, 2) meshes only."""
         if precision not in PRECISION_MODES:
             raise ValueError(f"precision {precision!r} is not one of {PRECISION_MODES}")
         self._text_buckets = TEXT_BUCKETS if precision == "exact" else REORDERED_TEXT_BUCKETS
@@ -298,6 +300,7 @@ class Flux3KleinPipeline:
                 parallel_config=parallel,
                 mesh_shape=mesh_shape,
                 mesh_device=mesh_device,
+                dtype="bf16_bfp8_qkv_out" if precision == "reduced" else "bf16",
                 get_torch_state_dict=lambda snapshot=snapshot: _load_dit_state(snapshot),
             )
             self._transformers[model] = transformer
@@ -631,6 +634,7 @@ class Flux3KleinPipeline:
                 embedded = transformer.embed_text(part)
                 ttnn.deallocate(part)
                 for index, ((t_embed, t_ref_embed, dt), step_modulation) in enumerate(zip(scalars, modulation)):
+                    transformer.set_denoise_step(index, len(scalars))
                     image_tokens = ttnn.typecast(x, ttnn.bfloat16)
                     velocity = transformer(
                         plan=plan,
@@ -906,6 +910,7 @@ class Flux3KleinPipeline:
 
         scheduler = Flux3KleinScheduler(steps)
         for index in range(len(scheduler)):
+            transformer.set_denoise_step(index, len(scheduler))
             step = scheduler.step(index)
             t_embed, t_ref_embed = timestep_inputs(
                 step.embedding_t, step.embedding_t_next if transformer.flow_map else None

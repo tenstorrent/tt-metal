@@ -159,6 +159,14 @@ REORDERED_RING_SDPA_CHUNKS: dict[tuple[int, int, int], dict[int, tuple[int, int]
     (2, 2, 11): {8704: (224, 512), 8256: (192, 512), 2112: (320, 256)},
 }
 
+# Precision "reduced": QKV and proj_out weights in BFP8, and the parts of the block `set_reduced_precision` switches:
+# "qkv", "mlp" (MLP-in), "out" (proj_out) and "sdpa" (ring SDPA) to LoFi, and "sdpa_inputs" (ring SDPA Q / K / V in
+# bfloat8_b). proj_out (the fused matmul + reduce-scatter over [attn | mlp], K 12288) is weight-bandwidth-bound at 1024;
+# the ring SDPA's fused K / V all-gather over the SP pair bounds it at small per-device rows (QuietBox 2, us per block:
+# 2112 rows 2482 -> 2353, 8256 rows 10988 -> 10781).
+REDUCED_PRECISION_WEIGHT_DTYPE = ttnn.bfloat8_b
+REDUCED_PRECISION_SLOTS = frozenset({"qkv", "mlp", "out", "sdpa", "sdpa_inputs"})
+
 
 def split_key(parallel_config: DiTParallelConfig, device: ttnn.MeshDevice) -> tuple[int, int, int]:
     """(SP factor, TP factor, worker columns): the key of the per-die-width tables."""
@@ -278,6 +286,8 @@ class Flux3KleinTransformerBlock(Module):
             sdpa_fp32_dest_acc=True,
         )
         self.attn.reordered = precision != "exact"
+        if precision == "reduced":  # before any load: the weight converts (and caches) in this dtype
+            self.attn.to_qkv.weight.dtype = REDUCED_PRECISION_WEIGHT_DTYPE
 
         self.norm = DistributedLayerNorm(
             HIDDEN,
@@ -302,6 +312,7 @@ class Flux3KleinTransformerBlock(Module):
             HIDDEN + mlp_hidden_dim,
             HIDDEN,
             bias=False,
+            dtype=REDUCED_PRECISION_WEIGHT_DTYPE if precision == "reduced" else ttnn.bfloat16,
             mesh_device=device,
             mesh_axis=tp_axis,
             ccl_manager=ccl_manager,
@@ -319,6 +330,31 @@ class Flux3KleinTransformerBlock(Module):
         self._linear1_weight = None
         self._barrier_tile = None
         self.register_eviction_hook(self._deallocate_linear1)
+        self._precision_slots = {
+            "qkv": (self.attn, "mm_compute_kernel_config", True),
+            "mlp": (self.proj_mlp, "compute_config", False),
+            "out": (self.proj_out, "compute_config", False),
+            "sdpa": (self.attn, "sdpa_compute_kernel_config", False),
+        }
+        self._default_configs = {slot: getattr(owner, attr) for slot, (owner, attr, _) in self._precision_slots.items()}
+        self._lofi_configs = {
+            slot: ttnn.init_device_compute_kernel_config(
+                device.arch(),
+                math_fidelity=ttnn.MathFidelity.LoFi,
+                math_approx_mode=approx,
+                fp32_dest_acc_en=True,
+                packer_l1_acc=True,
+            )
+            for slot, (_, _, approx) in self._precision_slots.items()
+        }
+
+    def set_reduced_precision(self, slots: frozenset[str]) -> None:
+        """Run the REDUCED_PRECISION_SLOTS in `slots` at reduced precision and the others at their defaults."""
+        if not slots <= REDUCED_PRECISION_SLOTS:
+            raise ValueError(f"unknown precision slots {sorted(slots - REDUCED_PRECISION_SLOTS)}")
+        for slot, (owner, attr, _) in self._precision_slots.items():
+            setattr(owner, attr, self._lofi_configs[slot] if slot in slots else self._default_configs[slot])
+        self.attn.ring_sdpa_qkv_dtype = ttnn.bfloat8_b if "sdpa_inputs" in slots else None
 
     def _deallocate_linear1(self) -> None:
         for t in (self._linear1_weight, self._barrier_tile):

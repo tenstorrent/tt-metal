@@ -789,6 +789,7 @@ def configure_conv2d(
     fixed_slice_hw: tuple[int, int] | None = None,
     conv_config_params: dict[tuple[int, ...], dict[tuple[int, int, int, int], dict]] | None = None,
     out_channel_split_params: dict[tuple[int, ...], dict[tuple[int, int, int, int], int]] | None = None,
+    compute_config: ttnn.DeviceComputeKernelConfig | None = None,
 ) -> None:
     """Configure every Conv2d in ``module``'s tree.
 
@@ -797,7 +798,7 @@ def configure_conv2d(
     shared entries for those mesh shapes. ``config_tensors_in_dram`` and ``fixed_slice_hw`` override
     the class defaults for them; ``fixed_slice_hw`` of (0, 0) turns fixed slices off.
     ``conv_config_params`` and ``out_channel_split_params`` (same layouts as the class tables) replace
-    those tables for these instances.
+    those tables for these instances. ``compute_config`` replaces the class default compute kernel config.
     """
     if isinstance(module, Conv2d):
         if slice_params is not None:
@@ -819,6 +820,8 @@ def configure_conv2d(
             module.conv_config_params = conv_config_params
         if out_channel_split_params is not None:
             module.out_channel_split_params = out_channel_split_params
+        if compute_config is not None:
+            module.compute_config = compute_config
     for _, child in module.named_children():
         configure_conv2d(
             child,
@@ -828,4 +831,5 @@ def configure_conv2d(
             fixed_slice_hw=fixed_slice_hw,
             conv_config_params=conv_config_params,
             out_channel_split_params=out_channel_split_params,
+            compute_config=compute_config,
         )
