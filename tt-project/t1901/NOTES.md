@@ -102,3 +102,5 @@ Done: FRESH-INPUT.md section 9.3; `ROWS kind change:` note with both arms; a2 ro
 1de7331921647636, text scratch/rows-sulphur-a2.txt) and to ltx-rt-mac (note 559eca9e6729d34e, text
 scratch/rows-mac-a2.txt); obligation o937 receipt; box-hours rows of 231 s and 382 s are booked (send.sh).
 Next step: `tp-commit --check`, then result.json (status done, no_push). Nothing else is open.
+
+Correction, 12-14 10:40 PST (task 1906, on ltx-rt-mac's note bf3e00d39d453768, both checked against the code): (1) the device DRAM figures of this section are per DRAM bank of a chip (8 banks a chip), not per chip: `ttnn.get_memory_view` gives `total_bytes_allocated_per_bank`, `total_bytes_free_per_bank` and `largest_contiguous_bytes_free_per_bank` (drive1901.py `_device_memory`). a1 has 76.8 MiB more free a bank than a2: the 640 MiB trace region is 80 MiB a bank, less 3.2 MiB that a2 uses less. (2) `trace_denoise` is set in the 4x32 (quad) preset, not in a 2x2 one (pipeline_minimax_h3.py lines 638-649, at c1386094baad and at origin/ltx-rt). What followed from it stands: the 4x8 preset has no denoise trace by default, so the release near lines 5187-5189 does not run in these jobs.
