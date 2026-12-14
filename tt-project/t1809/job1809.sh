@@ -3,7 +3,8 @@
 # One device job of HyperFlow H3 Flash arms, each arm a model load of its own (the table settings are fixed at build),
 # on a staged Python tree over build a29b7b89691c. Arms (drive1809.py):
 #   a twin as is | b twin, tables off | a79 twin at rung 79872 | b79 twin at 79872, tables off
-#   c voice reference as is | d voice + floor table at 79872 (driver override) | d2 voice + floor + pins
+#   c voice reference as is | d voice + floor table at 79872 (driver override) | d2 voice + floor + pins | d2s sheet + floor + pins
+#   ck4 voice reference with the key MINIMAX_H3_FLASH_STEPS_JOB=4 (4 forwards by the key, not by the driver)
 #   as sheet twin | cs sheet reference as is | ds sheet + floor table at 79872 (driver override)
 # Reference arms run as the serving project's rule builds Flash: MINIMAX_H3_LOWRES_STEPS=0 H3_SOL_ATTN=0.
 #   job1809.sh <tree folder name under the lane folder> <budget s 150..570> <arm> [<arm> ...]
@@ -44,6 +45,8 @@ for ARM in "$@"; do
   a4) MODE=fl; extra="T1809_FORWARDS=4"; same=a ;;
   d) OVR=floor ;;
   d2) OVR=floor,pins ;;
+  d2s) CELL=pics; OVR=floor,pins; same=cs ;;
+  ck4) extra="$extra MINIMAX_H3_FLASH_STEPS_JOB=4" ;;
   as) CELL=pics; MODE=fl; extra=; same=as ;;
   cs) CELL=pics; same=cs ;;
   ds) CELL=pics; OVR=floor; same=cs ;;
