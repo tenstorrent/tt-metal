@@ -20,6 +20,28 @@ Gate (message id 5963): the chain sends only when no job of tasks 1891, 1895, 19
 
 ## State
 - 09:35 PST: broker idle (nothing runs or waits). Kit written.
+- 09:37 PST: kit staged on yyz2-d30u08 (`stage1905.sh`: 11 files, hashes match), box folder
+  `/mnt/raid/smarton/fasth3-d30u08/t1905` in the ledger as change #10524 (data folder on blx04: #10519).
+  No-device collect check on the box passed (`r1905.sh collect erosmax`: 1 test collected).
+- Kit committed as 5deee4e86648 on fasth3-opt.
+- 09:39 PST: chain started detached: `ttp detach --step none t1905-chain --idle-ok "waits on the yyz2-d30u08 broker"
+  -- tt-project/t1905/chain1905.sh v1` (pid 3846671). Log `tt-project/state/runs/7442/t1905-chain.log`,
+  code file `tt-project/state/runs/7442/t1905-chain.rc`.
+- 09:39 PST: the gate is closed: broker job 264 of task 1891 (`t1891/job.sh run s2 570`) runs on yyz2-d30u08.
+  The chain looks every 60 s (last look in `/home/smarton/fasth3/data/t1905/gate.last`), sends job v1 once no job of
+  tasks 1891, 1895, 1901, 1903 runs or waits, and gives up after 70 looks (`chain.status` = `gate closed`, code 75):
+  then start the same chain again, nothing was sent.
+- Plan note posted. No job sent yet, no rows yet.
 
 ## Next step
-See the last lines of this file.
+1. Wait for the chain: `tt-project/harness/bin/ttp detach --check tt-project/state/runs/7442/t1905-chain.rc`.
+2. Read `/home/smarton/fasth3/data/t1905/chain.status` (`v1 <code> fetched <yes|no> clips <n> rows <yes|no>`),
+   `tt-project/t1905/broker/v1.rec`, `/home/smarton/fasth3/data/t1905/rows/table.md`, the strips in
+   `/home/smarton/fasth3/data/t1905/look/`. On a failure: first error line and last 20 lines of
+   `/home/smarton/fasth3/data/t1905/jobs/v1-erosmax.log`. Code 7 with fewer clips: report what is there; one more
+   job with a new tag (v2) goes on where v1 stopped only if the arms at seed 42 are not complete.
+3. Rows under a new dated heading of `/home/smarton/fasth3/private/audio-ref/STAGE-TABLE-1707.md` (beside task
+   1900's section, before `## Twin check`), with the caveats of the plan above.
+4. `ttp note "ROWS eros voice prompt: ..."` (rows, one sentence: pictures, prompt, or both), then
+   `ttp note --to sulphur` (text kept in `/home/smarton/fasth3/data/t1905/out/note-sulphur.txt`).
+5. tp-commit, result.json (cells: job, ecapa, twins, sound, table, note-sulphur; `message` for the chat; no_push).
