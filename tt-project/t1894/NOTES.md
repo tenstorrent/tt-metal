@@ -37,7 +37,7 @@ Next steps (in order):
 2. `ttp note "ROWS served voice likeness: ..."`.
 3. `tp-commit` these files, `tp-commit --check`, result.json (status done, cells, no_push).
 
-Note ids (sent 07:33 PST 12-14):
+Note ids (sent 07:26 PST 12-14):
 - reply to 4c81e7fac9f0035d (rows, calls): 9d2f10d082657be3 (text: `reply-rows.txt`).
 - reply to 1ab00c174526ac44 (the authors'-code run): 36d6e0cb43191245 (text: `reply-authors.txt`).
 - `ROWS served voice likeness:` note written.
