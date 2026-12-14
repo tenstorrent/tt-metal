@@ -1,0 +1,10 @@
+# One column of a single BH galaxy as an [8,1] mesh with the Y (SP) axis wrapped: the M4 prefill stage.
+# Pair with TT_VISIBLE_DEVICES = one column (from gen_pipeline_binding.py; per-galaxy) and FABRIC_2D_TORUS_Y.
+mesh_descriptors {
+  name: "M0"
+  arch: BLACKHOLE
+  device_topology { dims: [ 8, 1 ] dim_types: [ RING, LINE ] }
+  host_topology   { dims: [ 1, 1 ] }
+  channels { count: 2 policy: STRICT }
+}
+top_level_instance { mesh { mesh_descriptor: "M0" mesh_id: 0 } }

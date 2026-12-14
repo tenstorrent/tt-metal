@@ -1,7 +1,7 @@
 # SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
 # SPDX-License-Identifier: Apache-2.0
-"""Host checks of the galaxy harness (scripts/ci/run_prefill_kv_pcc.sh), which only runs on silicon: it parses, every
-in-tree file it names exists, and its Python fragments (gates, golden dir, PP split) agree with the modules."""
+"""Host checks of the silicon-only CI scripts (scripts/ci/run_prefill_kv_pcc.sh, run_device_tests.sh): they parse,
+every in-tree file they name exists, and the harness's PP split / gates / golden dir agree with the modules."""
 
 import re
 import subprocess
@@ -13,16 +13,19 @@ from models.demos.minimax_m4.reference.thresholds import threshold
 from models.demos.minimax_m4.tt.runners.kv_validation import golden_dir
 
 REPO = Path(__file__).resolve().parents[5]
-SCRIPT = REPO / "models/demos/minimax_m4/scripts/ci/run_prefill_kv_pcc.sh"
-TEXT = SCRIPT.read_text()
+CI = REPO / "models/demos/minimax_m4/scripts/ci"
+SCRIPTS = [CI / "run_prefill_kv_pcc.sh", CI / "run_device_tests.sh"]
+TEXT = (CI / "run_prefill_kv_pcc.sh").read_text()
+ALL = "\n".join(p.read_text() for p in SCRIPTS)
 
 
-def test_harness_parses():
-    subprocess.run(["bash", "-n", str(SCRIPT)], check=True)
+@pytest.mark.parametrize("script", SCRIPTS, ids=lambda p: p.name)
+def test_script_parses(script):
+    subprocess.run(["bash", "-n", str(script)], check=True)
 
 
-FILES = set(re.findall(r"((?:models|tt_metal)/[\w./-]+\.(?:py|sh|yaml|json|textproto))", TEXT))
-MODULES = {m.replace(".", "/") + ".py" for m in re.findall(r"-m (models(?:\.\w+)+)", TEXT)}
+FILES = set(re.findall(r"((?:models|tt_metal)/[\w./-]+\.(?:py|sh|yaml|json|textproto))", ALL))
+MODULES = {m.replace(".", "/") + ".py" for m in re.findall(r"-m (models(?:\.\w+)+)", ALL)}
 
 
 @pytest.mark.parametrize("rel", sorted(FILES | MODULES))
@@ -33,7 +36,7 @@ def test_referenced_paths_exist(rel):
 def test_dollar_paths_exist():
     here = "models/demos/minimax_m4/scripts/ci"
     topo = "models/demos/common/prefill/runners/topology_configuration"
-    for rel in re.findall(r"\$\{HERE\}/([\w.-]+)", TEXT):
+    for rel in re.findall(r"\$\{HERE\}/([\w.-]+)", ALL):
         assert (REPO / here / rel).exists(), rel
     for rel in re.findall(r"\$\{TOPO\}/([\w.-]+)", TEXT):
         assert (REPO / topo / rel).exists(), rel
