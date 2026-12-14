@@ -5945,7 +5945,8 @@ def test_ring_joint_attention_sdpa_concat_heads_and_v_in_row():
 # One case per refusal of output_concat_heads, v_heads_in_row, streaming_fp32_dest and ccl_row_sdpa_start_x: (changes
 # to a valid non-causal MHA call, text of that refusal). "v": "row" passes V and its gathered buffer as
 # [B, 1, N, NH * DH], "row_v_only" only V. "x0": the CCL-row start column, "grid" for one past the SDPA grid. "d": the
-# head dim, "chunked": Q half as long as K (chunked prefill), "metadata": pass slot_id and kv_actual_isl_tensor. The
+# head dim, "chunked": Q half as long as K (chunked prefill), "metadata": pass slot_id and kv_actual_isl_tensor,
+# "sink": an attention sink (its own checks pass: fp32 dest off), "bf8_kv": K, V and their buffers in bf8. The
 # latent-V and missing-V refusals are C++-only (no Python call reaches them): RingJointSdpaCclRowTest covers them.
 # kv_valid_end_tensor never reaches these checks: without the metadata path validate_metadata_tensors refuses it first.
 OPT_IN_REFUSALS = {
@@ -5965,6 +5966,7 @@ OPT_IN_REFUSALS = {
         "output_concat_heads: self-attention only",
     ),
     "concat_causal": ({"output_concat_heads": True, "is_causal": True}, "output_concat_heads: non-causal, unbalanced"),
+    "concat_sink": ({"output_concat_heads": True, "sink": True}, "output_concat_heads: self-attention only"),
     "concat_head_dim_80": (
         {"output_concat_heads": True, "d": 80},
         "output_concat_heads: the V head dim must be a multiple",
@@ -5989,6 +5991,7 @@ OPT_IN_REFUSALS = {
         {"v_heads_in_row": True, "v": "row", "is_balanced": True},
         "v_heads_in_row: non-causal, unbalanced",
     ),
+    "in_row_sink": ({"v_heads_in_row": True, "v": "row", "sink": True}, "v_heads_in_row: self-attention only"),
     "in_row_head_dim_80": (
         {"v_heads_in_row": True, "v": "row", "d": 80},
         "v_heads_in_row: the head dim must be a multiple",
@@ -6036,6 +6039,10 @@ OPT_IN_REFUSALS = {
         {"fp32": True, "streaming_fp32_dest": True, "chunked": True},
         "streaming_fp32_dest does not support cross attention, sliding windows",
     ),
+    "streaming_bf8_kv": (
+        {"fp32": True, "streaming_fp32_dest": True, "bf8_kv": True},
+        "streaming_fp32_dest does not support cross attention, sliding windows",
+    ),
     "streaming_dynamic_local_n": (
         {"fp32": True, "streaming_fp32_dest": True, "dynamic_local_n": True},
         "streaming_fp32_dest does not support dynamic_local_n",
@@ -6050,19 +6057,23 @@ OPT_IN_REFUSALS = {
     "ccl_row_gqa": ({"x0": 4, "gqa": True}, "ccl_row_sdpa_start_x supports neither K split"),
     "ccl_row_dynamic_local_n": (
         {"x0": 4, "dynamic_local_n": True},
-        "ccl_row_sdpa_start_x does not support dynamic_local_n, cross attention or the KV-cache paths",
+        "ccl_row_sdpa_start_x does not support dynamic_local_n, cross attention, the KV-cache paths",
     ),
     "ccl_row_kv_actual_isl": (
         {"x0": 4, "kv_actual_isl": 256},
-        "ccl_row_sdpa_start_x does not support dynamic_local_n, cross attention or the KV-cache paths",
+        "ccl_row_sdpa_start_x does not support dynamic_local_n, cross attention, the KV-cache paths",
     ),
     "ccl_row_cross": (
         {"x0": 4, "is_cross": True},
-        "ccl_row_sdpa_start_x does not support dynamic_local_n, cross attention or the KV-cache paths",
+        "ccl_row_sdpa_start_x does not support dynamic_local_n, cross attention, the KV-cache paths",
     ),
     "ccl_row_chunked": (
         {"x0": 4, "chunked": True},
-        "ccl_row_sdpa_start_x does not support dynamic_local_n, cross attention or the KV-cache paths",
+        "ccl_row_sdpa_start_x does not support dynamic_local_n, cross attention, the KV-cache paths",
+    ),
+    "ccl_row_sink": (
+        {"x0": 4, "sink": True},
+        "ccl_row_sdpa_start_x does not support dynamic_local_n, cross attention, the KV-cache paths",
     ),
 }
 
@@ -6094,14 +6105,14 @@ class TestRingJointSdpaOptInRefusals:
         nhq = local_heads * mesh_config.tp_size
         nhkv = nhq // 2 if change.get("gqa") else nhq
 
-        def to_device(t, seq_dim, heads_dim, mapper=None):
+        def to_device(t, seq_dim, heads_dim, mapper=None, dtype=ttnn.bfloat16):
             dims = [None, None]
             dims[runtime.sp_axis] = seq_dim
             if mesh_config.tp_size > 1:
                 dims[runtime.tp_axis] = heads_dim
             return ttnn.from_torch(
                 t,
-                dtype=ttnn.bfloat16,
+                dtype=dtype,
                 layout=ttnn.TILE_LAYOUT,
                 device=mesh_device,
                 mesh_mapper=mapper
@@ -6109,15 +6120,19 @@ class TestRingJointSdpaOptInRefusals:
             )
 
         tt_q = to_device(fa_rand(BATCH_SIZE, nhq, sq // 2 if change.get("chunked") else sq, d), 2, 1)
-        tt_k = to_device(fa_rand(BATCH_SIZE, nhkv, sq, d), 2, 1)
-        p_buf_k = to_device(torch.zeros(BATCH_SIZE, nhkv, sq, d), None, 1)
+        kv_dtype = ttnn.bfloat8_b if change.get("bf8_kv") else ttnn.bfloat16
+        tt_k = to_device(fa_rand(BATCH_SIZE, nhkv, sq, d), 2, 1, dtype=kv_dtype)
+        p_buf_k = to_device(torch.zeros(BATCH_SIZE, nhkv, sq, d), None, 1, dtype=kv_dtype)
         v = fa_rand(BATCH_SIZE, nhkv, sq, d)
         v_row = v.permute(0, 2, 1, 3).reshape(BATCH_SIZE, 1, sq, nhkv * d)
         layout = change.get("v")
-        tt_v = to_device(v_row, 2, 3) if layout else to_device(v, 2, 1)
+        tt_v = to_device(v_row, 2, 3, dtype=kv_dtype) if layout else to_device(v, 2, 1, dtype=kv_dtype)
         p_buf_v = (
-            to_device(torch.zeros_like(v_row), None, 3) if layout == "row" else to_device(torch.zeros_like(v), None, 1)
+            to_device(torch.zeros_like(v_row), None, 3, dtype=kv_dtype)
+            if layout == "row"
+            else to_device(torch.zeros_like(v), None, 1, dtype=kv_dtype)
         )
+        sink = to_device(torch.zeros(1, nhq, 1, 1), None, 1) if change.get("sink") else None
         joint = [None] * 3
         if change.get("joint"):
             replicate = ttnn.ReplicateTensorToMesh(mesh_device)
@@ -6168,6 +6183,7 @@ class TestRingJointSdpaOptInRefusals:
                 slot_id=slot_id,
                 kv_actual_isl_tensor=kv_actual_isl_tensor,
                 sliding_window_size=change.get("sliding_window_size"),
+                attention_sink=sink,
                 program_config=program_config,
                 compute_kernel_config=runtime.compute_kernel_config,
                 dim=2,
