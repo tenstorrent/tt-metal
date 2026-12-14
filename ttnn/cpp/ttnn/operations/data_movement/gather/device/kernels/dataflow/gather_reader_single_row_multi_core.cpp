@@ -7,8 +7,10 @@
 #include "api/dataflow/dataflow_api.h"
 #include "api/dataflow/noc.h"
 #include "api/dataflow/dataflow_buffer.h"
+#include "api/scratchpad.h"
 #include "api/tensor/noc_traits.h"
 #include "experimental/kernel_args.h"
+#include "ttnn/operations/data_movement/common/kernels/common.hpp"
 #include <cstdint>
 /*
 This kernel implements a parallel gather operation along the last dimension (Wt_index) of the tensor, enabling support
@@ -41,7 +43,6 @@ needed.
                 - If not, skip to the next value.
             - Move to the next input tensor tile.
         - Push the completed output tile to the output buffer.
-        - Pop the processed input index tensor tile from the buffer.
         - Move to the next assigned Wt_index tile (by incrementing by the total number of cores).
 
 This approach enables parallel processing of the gather operation along the Wt_index dimension, maximizing core
@@ -62,6 +63,7 @@ void kernel_main() {
     constexpr uint32_t total_number_of_cores = get_arg(args::total_number_of_cores);
     constexpr uint32_t compute_with_storage_grid_size_x = get_arg(args::compute_with_storage_grid_size_x);
     constexpr uint32_t compute_with_storage_grid_size_y = get_arg(args::compute_with_storage_grid_size_y);
+    constexpr uint32_t input_index_tensor_data_format_size = get_arg(args::input_index_tensor_data_format_size);
 
     constexpr uint32_t one_tile = 1;
     const uint32_t TILE_WIDTH_MASK = tile_width - 1;
@@ -69,20 +71,18 @@ void kernel_main() {
     const uint32_t tile_width_shift = __builtin_ctz(tile_width);
 
     // Index tensor config
-    constexpr uint32_t input_index_tensor_tile_size_bytes = get_tile_size(dfb::input_index_tensor);
-    constexpr DataFormat input_index_tensor_data_format = get_dataformat(dfb::input_index_tensor);
     const auto input_index_tensor_dram = TensorAccessor(tensor::input_index_tensor);
 
     // Dataformats size
     constexpr uint32_t input_tensor_data_format_size =
         get_tile_size(dfb::input_tensor) / get_tile_hw(dfb::input_tensor);
-    constexpr uint32_t input_index_tensor_data_format_size =
-        input_index_tensor_tile_size_bytes / get_tile_hw(dfb::input_index_tensor);
     constexpr uint32_t output_tensor_data_format_size =
         get_tile_size(dfb::output_tensor) / get_tile_hw(dfb::input_tensor);
 
     Noc noc;
-    DataflowBuffer input_index_dfb(dfb::input_index_tensor);
+    // Holds one index tile.
+    Scratchpad<volatile tt::data_movement::common::ByteSizeAddressType<input_index_tensor_data_format_size>::type>
+        input_index_scratch(scratch::input_index_tensor);
     DataflowBuffer input_dfb(dfb::input_tensor);
     DataflowBuffer output_dfb(dfb::output_tensor);
 
@@ -105,31 +105,29 @@ void kernel_main() {
                 break;
             }
             // Read index data
-            input_index_dfb.reserve_back(one_tile);
-
             noc.async_read(
                 input_index_tensor_dram,
-                input_index_dfb,
-                input_index_tensor_tile_size_bytes,
+                input_index_scratch,
+                input_index_scratch.size_in_bytes(),
                 {.page_id = h * Wt_index + current_index_tile_id},
                 {.offset_bytes = 0});
             noc.async_read_barrier();
 
-            input_index_dfb.push_back(one_tile);
-            input_index_dfb.wait_front(one_tile);
-
             output_dfb.reserve_back(one_tile);
 
-            const uint32_t input_index_tensor_l1_read_addr = input_index_dfb.get_read_ptr();
             const uint32_t output_tensor_l1_write_addr = output_dfb.get_write_ptr();
+
+            // On Quasar, the NoC writes the new index tile to SRAM, but the cache of this core can still hold the
+            // previous index tile. scoped_lock invalidates the cached index tile, so the reads below get the new index
+            // tile.
+            const auto input_index_lock = input_index_scratch.scoped_lock(0, input_index_scratch.size());
 
             if constexpr (use_bitmap) {
                 for (uint32_t w = 0; w < bitmap_words; ++w) {
                     needed[w] = 0;
                 }
                 for (uint32_t count = 0; count < tile_hw; ++count) {
-                    const uint32_t global_index = get_value_from_tile(
-                        input_index_tensor_l1_read_addr, count, input_index_tensor_data_format_size);
+                    const uint32_t global_index = input_index_scratch[count];
                     const uint32_t tile_idx = global_index >> tile_width_shift;
                     if (tile_idx < Wt_input) {
                         needed[tile_idx >> 5] |= (1u << (tile_idx & 31u));
@@ -156,8 +154,7 @@ void kernel_main() {
                         for (uint32_t k = 0; k < face_size; ++k) {
                             for (uint32_t l = 0; l < face_size; l++) {
                                 // Read global index
-                                const uint32_t global_index = get_value_from_tile(
-                                    input_index_tensor_l1_read_addr, count, input_index_tensor_data_format_size);
+                                const uint32_t global_index = input_index_scratch[count];
 
                                 // Calculate local index
                                 const uint32_t tile_idx = global_index >> tile_width_shift;
@@ -192,7 +189,6 @@ void kernel_main() {
                 input_dfb.pop_front(one_tile);
             }  // wi loop
             output_dfb.push_back(one_tile);
-            input_index_dfb.pop_front(one_tile);
         }  // core_loop_count loop
     }  // h loop
 }

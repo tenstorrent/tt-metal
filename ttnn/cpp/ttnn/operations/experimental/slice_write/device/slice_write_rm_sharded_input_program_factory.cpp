@@ -6,9 +6,9 @@
 
 #include <cstdint>
 #include <tt-logger/tt-logger.hpp>
+#include <tt-metalium/memory/buffer/mesh_buffer.hpp>
 #include <tt-metalium/workload/legacy/program_descriptors.hpp>
 #include <tt-metalium/utils/work_split.hpp>
-#include <tt-metalium/experimental/mesh_device_properties.hpp>
 #include <tt-metalium/workload/legacy/host_api.hpp>
 #include <tt-metalium/workload/legacy/tensor_accessor_args.hpp>
 
@@ -103,10 +103,7 @@ SliceWriteRuntimeArgs get_slice_write_runtime_args_rm_sharded_input(
     log_debug(tt::LogOp, "Accumulated Input : {}", accumulated_input_total_per_dim);
 
     using namespace tt::tt_metal::experimental;
-    const auto device_props = tt::tt_metal::experimental::get_device_properties(*input_tensor.device());
-    auto src_buffer_alignment = input_tensor.buffer()->buffer_type() == tt::tt_metal::BufferType::DRAM
-                                    ? device_props.dram_alignment()
-                                    : device_props.node_local_mem_alignment();
+    auto src_buffer_alignment = input_tensor.mesh_buffer().alignment();
     uint32_t input_row_size_bytes_offset = tt::round_up(input_row_size_bytes, src_buffer_alignment);
     TT_FATAL(
         output_tensor_start[-1] == 0,
@@ -235,10 +232,7 @@ ProgramDescriptor SliceWriteRMShardedInputProgramFactory::create_descriptor(
 
     auto* input_buffer = input.buffer();
     TT_FATAL(input_buffer != nullptr, "Input buffer should be allocated on device");
-    const auto device_props = tt::tt_metal::experimental::get_device_properties(*input.device());
-    auto src_buffer_alignment = input_buffer->buffer_type() == tt::tt_metal::BufferType::DRAM
-                                    ? device_props.dram_alignment()
-                                    : device_props.node_local_mem_alignment();
+    auto src_buffer_alignment = input.mesh_buffer().alignment();
     uint32_t input_row_size_bytes_offset = tt::round_up(input_row_size_bytes, src_buffer_alignment);
 
     uint32_t max_read_size = 4096;

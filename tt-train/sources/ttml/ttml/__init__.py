@@ -8,6 +8,7 @@ This package provides Python bindings and implementations for the TTML
 extension are explicitly re-exported here and in subpackage __init__.py files.
 """
 
+import importlib.util
 import sys
 import ttnn
 
@@ -20,7 +21,20 @@ try:
     sys.modules[__name__ + "._ttml"] = _ttml
 
 except ImportError:
+    # No usable build-dir _ttml: fall back to the one this package ships, if any.
+    if importlib.util.find_spec(f"{__name__}._ttml") is None:
+        raise
     from . import _ttml
+
+    # The packaged extension registers itself and its submodules as ttml._ttml.*, but the subpackages import them as
+    # _ttml.*, so alias them under the top-level name too.
+    sys.modules.update(
+        {
+            name[len(__name__) + 1 :]: module
+            for name, module in list(sys.modules.items())
+            if name == f"{__name__}._ttml" or name.startswith(f"{__name__}._ttml.")
+        }
+    )
 
 # --- Top-level symbols from _ttml ---
 from ._ttml import NamedParameters
