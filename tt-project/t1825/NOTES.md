@@ -80,3 +80,28 @@ the serving project's done note. This REPLACES the 00:50 PST line of run 7265.
   transformer in bf16 at 107 frames, seed 44, read on line B1 (one CPU render of about 3.5 to 5 h on 24 threads at nice 19 on
   yyz2-c31u02 or yyz2-d26u08), or a forward-1 compare of the device against the authors' kept forward00.pt (one device job of
   130 to 340 s on a lane plus a CPU read). Matmul HiFi4 on the device is already tried and is not the answer.
+
+## Run 7301 (01:45 to 02:00 PST 12-14): read, rows, verdict: does not move
+
+Luma lines are read on raw clips; the serving host corrects them for users.
+
+- FOLD STATE: the job (pid 1423027) finished with rc 0 at 01:27 PST 12-14, it did not die: state done, 107 frames,
+  DONE and FILES.sha256 written; 313 render minutes including the 85-minute pause. The pid was not signalled again.
+- Fetch: the detached read of run 7293 waited on the box cpu lock (sulphur task 10993, stream timing); stopped it by its rc
+  file and fetched with a plain `ttp copy -- rsync` at nice 19, no box lock (coordinator update of 01:45 PST).
+  readfold1825.sh carries that change. All files checked by sha256 on blx04 (in/CHECKED; out-rest REST.sha256 16 of 16).
+- ROWS fold check: fp32 arm -0.12 / -0.35 / -0.82 | device-style fold arm -0.12 / -0.23 / -0.70 | verdict by RULE.txt:
+  does not move (difference +0.00 / +0.12 / +0.12; rule needs +0.5 at two of three; device latent with the same decode
+  +0.82 / +0.58 / +0.70) | next candidate: the device's bf16 arithmetic inside the transformer blocks; one check = forward 1
+  on a device against the fold arm's kept forward00.pt (one device job of 130-340 s on a lane plus a CPU read), or the
+  authors' pipeline with a bf16 transformer at 107 frames (one CPU render of 3.5-5 h on yyz2-d26u08).
+- Beside it: final latents fold arm against fp32 arm PCC 0.9994, relative error 3.67 %, std ratio 1.0000; device against
+  authors on record 0.890. Records of both arms differ only in the fold.
+- Result file: /home/smarton/fasth3/data/fold-check/RESULT.md; clips and logs under /home/smarton/fasth3/data/fold-check/read/.
+- Notes sent: FOLD STATE, DUE fold check, ROWS fold check; to sulphur 40e862d988f5f7c8 (905 characters).
+- Quad's free note for yyz2-d35u02: not sent by this task. Task 1792's render (pid 1432159) still ran there at 01:57 PST,
+  so task 1792 sends it (coordinator update).
+- Left: our folder /mnt/raid/smarton/fasth3-t1825fold on yyz2-d35u02 is not removed. The box cpu lock was held exclusively
+  by sulphur task 10993 (to 02:45 PST at the latest), so no change on the box now. Ledger #10175 stays dated 2026-12-20;
+  a follow-up chore removes the folder and closes the entry. Everything of it is on blx04, sha256 checked.
+- Host yyz2-d35u02 1-minute load: 8.68 at 01:28 PST, 13.58 at 01:48 PST, 21.46 at 01:57 PST.

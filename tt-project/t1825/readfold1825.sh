@@ -10,7 +10,8 @@ PIC=/home/smarton/fasth3/data/t1431/frames/ex4-first.png; PY=python_env/bin/pyth
 TTP=tt-project/harness/bin/ttp; REF=$D/fold-lx-n107-s44.mp4; BASE=/home/smarton/fasth3/data/t1740/lx107/dark96-ref.txt
 mkdir -p $D/in
 if [ ! -e $D/in/CHECKED ]; then
-  $TTP lock --cpu $H -- timeout 270 rsync -a --partial --inplace -e "ssh -o BatchMode=yes -o ConnectTimeout=12" \
+  # no box lock: a plain read at nice 19 (coordinator update 01:45 PST 12-14)
+  timeout 270 $TTP copy -- rsync -a --partial --inplace --rsync-path="nice -n 19 rsync" -e "ssh -o BatchMode=yes -o ConnectTimeout=12" \
     $H:$RD/FILES.sha256 $H:$RD/record.json $H:$RD/render.log $H:$RD/render-minutes.txt $H:$RD/final-latents.pt $H:$RD/frames.tar $D/in/
   rc=$?
   [ $rc = 0 ] || { echo "fetch: not complete (rc $rc), $(du -s --block-size=1M $D/in | cut -f1) MB here: run again"; exit 75; }
