@@ -462,11 +462,12 @@ def test_deepseek_v3_mla_tilize_trace_mode(
 
     # Configure memory config based on type
     if memory_config_type == "width_sharded":
-        # WIDTH_SHARDED: grid=[{x:1,y:0}-{x:4,y:1}], shape=[32, 2048], ROW_MAJOR
-        # Avoid column 0 which contains dispatch cores when dispatch_core_axis=COL
-        # 8 cores (4x2 grid), each processes 16384/8 = 2048 width
+        # WIDTH_SHARDED, ROW_MAJOR. Core grids are derived from the device (row-wise from the
+        # compute grid) so harvested devices (e.g. BH p100/p150 with COL dispatch) work too.
+        # Input: 8 cores, each processes 16384/8 = 2048 width -> shard [32, 2048]
+        grid_size = device.compute_with_storage_grid_size()
         shard_spec = ttnn.ShardSpec(
-            ttnn.CoreRangeSet({ttnn.CoreRange(ttnn.CoreCoord(1, 0), ttnn.CoreCoord(4, 1))}),
+            ttnn.num_cores_to_corerangeset(8, grid_size, row_wise=True),
             [32, 2048],
             ttnn.ShardOrientation.ROW_MAJOR,
         )
@@ -475,12 +476,9 @@ def test_deepseek_v3_mla_tilize_trace_mode(
             ttnn.BufferType.L1,
             shard_spec,
         )
-        # 16 cores, each 1024 wide. Derive the grid from the device: harvested devices
-        # (e.g. BH p100/p150 with COL dispatch) expose fewer than 8 compute columns.
-        grid = device.compute_with_storage_grid_size()
-        out_end = ttnn.CoreCoord(7, 1) if grid.x >= 8 else ttnn.CoreCoord(3, 3)
+        # Output: 16 cores, each 1024 wide -> shard [32, 1024]
         shard_spec = ttnn.ShardSpec(
-            ttnn.CoreRangeSet({ttnn.CoreRange(ttnn.CoreCoord(0, 0), out_end)}),
+            ttnn.num_cores_to_corerangeset(16, grid_size, row_wise=True),
             [32, 1024],
             ttnn.ShardOrientation.ROW_MAJOR,
         )
