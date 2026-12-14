@@ -183,11 +183,12 @@ public:
         uint32_t entry, block, mask, slot0, slot1;
         bool pieces;
     };
-    uint32_t link(uint32_t core) const { return core % links; }
+    uint32_t link(uint32_t core) const;
     std::optional<uint32_t> up(uint32_t position, ReduceScatterDirection direction) const;
     // per direction (forward, backward): [(entry, zone slot, threshold)]
     std::array<std::vector<Arrival>, 2> arrivals(uint32_t position, uint32_t core_x, uint32_t core_y) const;
     std::vector<PortUnit> port_units(uint32_t position, ReduceScatterDirection direction) const;
+    bool reads_final_block(const std::vector<PortUnit>& units, uint32_t core_x, uint32_t core_y) const;
     std::vector<ReduceScatterDirection> final_block_readers(uint32_t position, uint32_t core_x, uint32_t core_y) const;
     // (core_x, core_y) of link link_index, in core index order
     std::vector<std::pair<uint32_t, uint32_t>> port_cores(uint32_t link_index) const;

@@ -369,6 +369,17 @@ ReduceScatterPlan::ReduceScatterPlan(
     }
 }
 
+uint32_t ReduceScatterPlan::link(uint32_t core) const {
+    if (!half_split_column) {
+        return core % links;
+    }
+    // Repeat the stripe when the producer rows and scatter blocks realign. Give the extra
+    // core to the last link since the router distributes its extra rows from link zero.
+    const uint32_t rows = block_row_tiles / std::gcd(block_row_tiles, row_tiles_per_core);
+    const uint32_t stripe = core % (rows * engine_columns);
+    return links - 1 - stripe % links;
+}
+
 uint32_t ReduceScatterPlan::half(uint32_t core) const {
     if (half_split_column) {
         return core % engine_columns < *half_split_column ? 0 : 1;
@@ -807,19 +818,19 @@ std::vector<ReduceScatterPlan::PortUnit> ReduceScatterPlan::port_units(
     return out;
 }
 
+bool ReduceScatterPlan::reads_final_block(const std::vector<PortUnit>& units, uint32_t core_x, uint32_t core_y) const {
+    const uint32_t half_index = half(core_index(core_x, core_y));
+    return std::any_of(units.begin(), units.end(), [&](const PortUnit& unit) {
+        return ((unit.mask >> half_index) & 1) && count(core_x, core_y, unit.block) > 0;
+    });
+}
+
 std::vector<ReduceScatterDirection> ReduceScatterPlan::final_block_readers(
     uint32_t position, uint32_t core_x, uint32_t core_y) const {
-    const uint32_t half_index = half(core_index(core_x, core_y));
     std::vector<ReduceScatterDirection> out;
     for (ReduceScatterDirection direction : {ReduceScatterDirection::Forward, ReduceScatterDirection::Backward}) {
-        if (!down(position, direction)) {
-            continue;
-        }
-        for (const auto& unit : port_units(position, direction)) {
-            if (((unit.mask >> half_index) & 1) && count(core_x, core_y, unit.block) > 0) {
-                out.push_back(direction);
-                break;
-            }
+        if (down(position, direction) && reads_final_block(port_units(position, direction), core_x, core_y)) {
+            out.push_back(direction);
         }
     }
     return out;

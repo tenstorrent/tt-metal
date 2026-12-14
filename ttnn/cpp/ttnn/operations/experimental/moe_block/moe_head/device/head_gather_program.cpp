@@ -20,6 +20,10 @@ Args ChipProgram::reduce_scatter_block(XDirection direction, uint32_t link) cons
     const auto units = downstream ? reduce_scatter.port_units(position, scatter_direction)
                                   : std::vector<ReduceScatterPlan::PortUnit>{};
     auto cores = units.empty() ? std::vector<std::pair<uint32_t, uint32_t>>{} : reduce_scatter.port_cores(link);
+    // Both port RISCs walk this list for every pass. Include each producer once, using
+    // the same predicate that determines which FINB credits the producer waits for.
+    std::erase_if(
+        cores, [&](const auto& core) { return !reduce_scatter.reads_final_block(units, core.first, core.second); });
     // On the balanced ring the far half goes first. The other half can start
     // the next reduction without waiting for a relay. Order both port RISCs
     // identically, preserving each producer's packet order and credit chain.

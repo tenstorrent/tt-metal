@@ -74,7 +74,7 @@ namespace moe_head_reduce_scatter_words {
 
 using moe_head_words::Field;
 
-// (a port's matmul cores at most: its stager's per-core tables - core_read, the hand-offs seen - and a core word's
+// (a port's matmul cores at most: its stager's per-core hand-off counts and a core word's
 // index field; head_plan.cpp checks the cores a link)
 inline constexpr uint32_t kMaxPortCores = 128;
 

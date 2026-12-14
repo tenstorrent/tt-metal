@@ -43,7 +43,7 @@ struct ReduceScatterUnit {
     }
 };
 
-// A matmul core of my link
+// A matmul core that sends at least one block on this port
 struct ReduceScatterCore {
     uint32_t word;    // NoC x | y << 8 | half << 16 | matmul core index << 20 | its pass columns << 27
     uint32_t counts;  // its tiles of each block (tiles_of_block)
@@ -145,10 +145,6 @@ FORCE_INLINE void reduce_scatter_gather(
             handoffs_seen[i] = 0;
         }
     }
-    uint8_t core_read[moe_head_reduce_scatter_words::kMaxPortCores];
-    for (uint32_t i = 0; i < args.num_cores; ++i) {
-        core_read[i] = 0;
-    }
     uint32_t batch_packets = 0, batch_capacity = 0, write_address = 0;
     auto flush = [&]() {
         noc_async_read_barrier();
@@ -186,7 +182,6 @@ FORCE_INLINE void reduce_scatter_gather(
                     flush();  // (never hold reads while blocked on a producer)
                 }
                 noc_semaphore_wait_min(mailbox, target);
-                core_read[core_index] = 1;
                 const uint64_t source_noc_address = get_noc_addr(
                     core.noc_x(),
                     core.noc_y(),
@@ -218,10 +213,8 @@ FORCE_INLINE void reduce_scatter_gather(
     }
     if (chunk + 1 < x_gather_num_live_chunks) {  // (every read of the chunk landed - each unit ends in a flush)
         for (uint32_t i = 0; i < args.num_cores; ++i) {
-            if (core_read[i]) {
-                const ReduceScatterCore core = args.core(i);
-                noc_semaphore_inc(get_noc_addr(core.noc_x(), core.noc_y(), args.final_free_address), 1);
-            }
+            const ReduceScatterCore core = args.core(i);
+            noc_semaphore_inc(get_noc_addr(core.noc_x(), core.noc_y(), args.final_free_address), 1);
         }
         noc_async_atomic_barrier();
         return;
