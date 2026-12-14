@@ -842,6 +842,27 @@ class Flux3KleinPipeline:
             )
         return mask
 
+    @staticmethod
+    def _velocity(transformer, samples, cond_embedded, step_inputs, dbcache, diff_masks, guidance_tt) -> ttnn.Tensor:
+        """One step's velocity: each sample's DiT pass (through the DBCache when one is set), combined by CFG when
+        `guidance_tt` is set."""
+        if dbcache is not None:
+            for branch, diff_mask in enumerate(diff_masks):
+                dbcache.start(branch, traced=False, diff_mask=diff_mask, **step_inputs)
+            velocities = dbcache.finish()
+        else:
+            velocities = [
+                transformer(plan=plan, text_embedded=embedded, image_cond_embedded=cond_embedded, **step_inputs)
+                for plan, embedded in samples
+            ]
+        if guidance_tt is None:
+            (velocity,) = velocities
+            return velocity
+        velocity = combine_cfg(*velocities, guidance_tt)
+        for v in velocities:
+            ttnn.deallocate(v)
+        return velocity
+
     def _denoise(
         self,
         model: str,
@@ -853,7 +874,7 @@ class Flux3KleinPipeline:
         steps: int,
         guidance: float | None,
         cache_config: DBCacheConfig | None,
-        x_host: ttnn.Tensor | None = None,
+        x_host: ttnn.Tensor,
     ) -> tuple[ttnn.Tensor, int]:
         transformer = self._transformers[model]
         sp = transformer.sp_factor
@@ -879,15 +900,8 @@ class Flux3KleinPipeline:
         samples = [sample(0, *text)]
         if guidance is not None:
             samples.append(sample(1, *self._null_text))
-        image_axes = [None, self._sp_axis, None]
-        rows, rows_padded = noise.shape[0], ttnn.core.roundup(noise.shape[0], sp * TILE)
-        if x_host is not None:
-            x = ttnn.to_device(x_host, self._device, memory_config=ttnn.DRAM_MEMORY_CONFIG)
-        else:
-            x = tensor.from_torch(
-                pad_rows(noise, rows_padded)[None], device=self._device, dtype=ttnn.float32, mesh_axes=image_axes
-            )
-        mask = self._image_mask(rows, sp)
+        x = ttnn.to_device(x_host, self._device, memory_config=ttnn.DRAM_MEMORY_CONFIG)
+        mask = self._image_mask(noise.shape[0], sp)
         guidance_tt = self._scalar(torch.tensor([[guidance]])) if guidance is not None else None
         dbcache, diff_masks = None, []
         if cache_config:
@@ -909,22 +923,10 @@ class Flux3KleinPipeline:
                 "t_embed": t_embed,
                 "t_ref_embed": t_ref_embed,
             }
-            if dbcache is not None:
-                for branch, diff_mask in enumerate(diff_masks):
-                    dbcache.start(branch, traced=False, diff_mask=diff_mask, **step_inputs)
-                velocities = dbcache.finish()
-            else:
-                velocities = [
-                    transformer(plan=plan, text_embedded=embedded, image_cond_embedded=cond_embedded, **step_inputs)
-                    for plan, embedded in samples
-                ]
+            velocity = self._velocity(
+                transformer, samples, cond_embedded, step_inputs, dbcache, diff_masks, guidance_tt
+            )
             ttnn.deallocate(step_inputs["image_tokens"])
-            if guidance is not None:
-                velocity = combine_cfg(*velocities, guidance_tt)
-                for v in velocities:
-                    ttnn.deallocate(v)
-            else:
-                (velocity,) = velocities
             x_new = euler_update(x, velocity, dt, mask)
             for t in (x, velocity, t_embed, t_ref_embed, dt):
                 if t is not None:
