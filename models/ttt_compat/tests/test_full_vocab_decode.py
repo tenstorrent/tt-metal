@@ -1,6 +1,6 @@
 # SPDX-FileCopyrightText: 2026 Tenstorrent USA, Inc.
 # SPDX-License-Identifier: Apache-2.0
-"""Exercise Llama sampling admission and slot mapping without hardware."""
+"""Exercise Llama and Qwen sampling admission and slot mapping without hardware."""
 
 from contextlib import nullcontext
 from functools import partial
@@ -27,15 +27,19 @@ from models.ttt_compat.tt.generator import Generator
         ("Llama-3.1-8B", 16, 1, True, True, False),
         ("Llama-3.1-8B", 32, 2, True, True, False),
         ("Llama-3.1-70B", 32, 1, True, True, False),
+        ("Qwen3-32B", 32, 1, True, True, True),
+        ("Qwen3-32B", 32, 1, True, False, False),
+        ("Qwen3-32B", 32, 2, True, True, False),
+        ("Qwen3-8B", 32, 1, True, True, False),
     ],
 )
-def test_only_loaded_supported_llama_drops_limit(monkeypatch, name, batch, dp, has_sampler, supported, enabled):
+def test_only_loaded_supported_sampler_drops_limit(monkeypatch, name, batch, dp, has_sampler, supported, enabled):
     stub_vllm_if_missing(monkeypatch)
     from models.ttt_compat.tt import generator_vllm
 
-    cls = generator_vllm.LlamaForCausalLM
+    cls = generator_vllm.QwenForCausalLM if name.startswith("Qwen") else generator_vllm.LlamaForCausalLM
     mesh = Mock()
-    mesh.get_num_devices.return_value = 2
+    mesh.get_num_devices.return_value = 4 if name.startswith("Qwen") else 2
     sampler = Mock()
     backend = SimpleNamespace(sampling=sampler if has_sampler else None, mesh_device=mesh)
     args = SimpleNamespace(base_model_name=name)

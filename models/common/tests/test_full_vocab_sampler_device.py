@@ -97,7 +97,7 @@ def test_full_vocab_sampler_device(mesh_device):
 
         # Direct users can reset controls without going through a model adapter.
         for traced, k in ((False, 65), (True, 64)):
-            direct = SamplingParams(temperature=1.0, top_p=1.0, top_k=k)
+            direct = SamplingParams(temperature=[1.0] * 32, top_p=1.0, top_k=k)
             sampler.reset_sampling_params(format_sampling_params(direct, 32, full_vocab=True))
             sampler.sample(logits, tt_out_tok=feedback, enable_trace=traced)
             ttnn.synchronize_device(mesh_device)
