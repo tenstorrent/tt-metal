@@ -35,6 +35,7 @@ struct LapTimeStats {
     uint32_t overflow = 0;
     uint32_t overruns = 0;  // paced laps whose work took longer than the lap period
     bool from_log = false;
+    uint32_t start = 0;         // wall clock low word when lap 0 started
     std::vector<uint32_t> log;  // raw lap durations, first min(laps, LAP_LOG_CAPACITY) laps
 };
 
@@ -53,6 +54,9 @@ LapTimeStats lap_time_stats(const std::vector<uint32_t>& words) {
     stats.underflow = words[base + 5];
     stats.overflow = words[base + 6];
     stats.overruns = words[base + 7];
+    if (words.size() > ft::LAP_START_WORD_INDEX) {
+        stats.start = words[ft::LAP_START_WORD_INDEX];
+    }
     const size_t logged = std::min<size_t>(stats.laps, ft::LAP_LOG_CAPACITY);
     if (words.size() >= ft::LAP_LOG_BASE_WORD_INDEX + logged) {
         const auto first = words.begin() + ft::LAP_LOG_BASE_WORD_INDEX;
@@ -437,11 +441,12 @@ void BandwidthProfiler::read_performance_results(
                         }
                         log_info(
                             tt::LogTest,
-                            "LAPLOG device={} core={} n={} cycles={}",
+                            "LAPLOG device={} core={} n={} cycles={} start={}",
                             device.device_node_id,
                             core,
                             lap.log.size(),
-                            cycles);
+                            cycles,
+                            lap.start);
                     }
                     // D1 (experiment 07): the monitored segment's per-lap stamps (wall clock low word), keyed by
                     // the flow id its receivers' DLOGR lines carry; and a gated stream's block length.

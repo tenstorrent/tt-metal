@@ -108,6 +108,8 @@ static constexpr uint32_t LAP_HIST_MANTISSA_BITS = 5;
 static constexpr uint32_t LAP_HIST_MIN_EXP = 8;   // 256 cycles
 static constexpr uint32_t LAP_HIST_OCTAVES = 16;  // up to 2^24 cycles
 static constexpr uint32_t LAP_HIST_BINS = LAP_HIST_OCTAVES << LAP_HIST_MANTISSA_BITS;
+// Wall clock (low word) when lap 0 started. Must match tt_fabric_test_memory_map.hpp.
+static constexpr uint32_t LAP_START_WORD_INDEX = LAP_HIST_BASE_WORD_INDEX + LAP_HIST_HEADER_WORDS + LAP_HIST_BINS;
 static constexpr uint32_t LAP_LOG_BASE_WORD_INDEX = 2048;
 static constexpr uint32_t LAP_LOG_CAPACITY = 2048;
 // Delivery stamps (D1, experiment 07), from word DLOG_BASE_WORD_INDEX. Header: two words per monitored config (laps
@@ -162,6 +164,7 @@ struct LapHistogram {
     }
 
     FORCE_INLINE void start(uint32_t now) {
+        words[LAP_START_WORD_INDEX - LAP_HIST_BASE_WORD_INDEX] = now;
         lap_start = now;
         next_grid = now;
         publish_laps_started(1);

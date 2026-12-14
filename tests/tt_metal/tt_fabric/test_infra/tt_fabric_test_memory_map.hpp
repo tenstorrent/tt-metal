@@ -37,6 +37,9 @@ static constexpr uint32_t LAP_HIST_MIN_EXP = 8;
 static constexpr uint32_t LAP_HIST_OCTAVES = 16;
 static constexpr uint32_t LAP_HIST_BINS = LAP_HIST_OCTAVES << LAP_HIST_MANTISSA_BITS;
 // Raw durations of the first LAP_LOG_CAPACITY laps (cycles), after the histogram.
+// Wall clock (low word) when lap 0 started, after any start delay: lets a lap log be placed on its chip's clock
+// against other cores' stamps on the same chip (exp 29). Must match tt_fabric_test_kernels_utils.hpp.
+static constexpr uint32_t LAP_START_WORD_INDEX = LAP_HIST_BASE_WORD_INDEX + LAP_HIST_HEADER_WORDS + LAP_HIST_BINS;
 static constexpr uint32_t LAP_LOG_BASE_WORD_INDEX = 2048;
 static constexpr uint32_t LAP_LOG_CAPACITY = 2048;
 // Delivery stamps (D1, experiment 07), from word DLOG_BASE_WORD_INDEX. Header: two words per monitored config (laps
@@ -110,8 +113,8 @@ struct CommonMemoryMap {
     // 32KB: words 1024+ hold a stream sender's lap histogram, words 2048+ its raw lap log, words 4096+ delivery stamps
     static constexpr uint32_t RESULT_BUFFER_SIZE = 0x8000;
     static_assert(
-        LAP_HIST_BASE_WORD_INDEX + LAP_HIST_HEADER_WORDS + LAP_HIST_BINS <= LAP_LOG_BASE_WORD_INDEX,
-        "The lap histogram must end before the lap log");
+        LAP_START_WORD_INDEX + 1 <= LAP_LOG_BASE_WORD_INDEX,
+        "The lap histogram and its start word must end before the lap log");
     static_assert(
         (LAP_LOG_BASE_WORD_INDEX + LAP_LOG_CAPACITY) * sizeof(uint32_t) <= RESULT_BUFFER_SIZE,
         "The lap log must fit in the result buffer");
