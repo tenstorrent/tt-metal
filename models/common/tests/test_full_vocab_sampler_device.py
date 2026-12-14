@@ -14,20 +14,17 @@ from models.common.sampling import SamplingGenerator, SamplingParams, format_sam
 @pytest.mark.parametrize(
     "mesh_device,device_params",
     [
-        pytest.param((1, 1), {"trace_region_size": 32_000_000}, id="p150x1"),
-        pytest.param(
-            (1, 2), {"trace_region_size": 32_000_000, "fabric_config": ttnn.FabricConfig.FABRIC_1D}, id="p150x2"
-        ),
-        pytest.param(
-            (1, 4), {"trace_region_size": 32_000_000, "fabric_config": ttnn.FabricConfig.FABRIC_1D}, id="p150x4"
-        ),
+        pytest.param((1, 1), {"trace_region_size": 32_000_000}, id="tp1"),
+        pytest.param((1, 2), {"trace_region_size": 32_000_000, "fabric_config": ttnn.FabricConfig.FABRIC_1D}, id="tp2"),
+        pytest.param((1, 4), {"trace_region_size": 32_000_000, "fabric_config": ttnn.FabricConfig.FABRIC_1D}, id="tp4"),
+        pytest.param((1, 8), {"trace_region_size": 32_000_000, "fabric_config": ttnn.FabricConfig.FABRIC_1D}, id="tp8"),
     ],
     indirect=True,
 )
 def test_full_vocab_sampler_device(mesh_device):
     """Refresh BFP8 logits in L1 and verify the shared token feedback on every chip."""
     if not ttnn.SamplingState.supports_device(mesh_device):
-        pytest.skip("Full vocabulary sampling requires a supported Blackhole mesh")
+        pytest.skip("Full-vocabulary sampling requires a supported mesh")
 
     vocab = 128256
     shard = ttnn.ShardTensorToMesh(mesh_device, dim=3) if mesh_device.get_num_devices() > 1 else None

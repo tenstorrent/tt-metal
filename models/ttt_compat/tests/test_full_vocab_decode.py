@@ -1,6 +1,6 @@
 # SPDX-FileCopyrightText: 2026 Tenstorrent USA, Inc.
 # SPDX-License-Identifier: Apache-2.0
-"""Exercise Llama and Qwen sampling admission and slot mapping without hardware."""
+"""Exercise text model sampling admission and slot mapping without hardware."""
 
 from contextlib import nullcontext
 from functools import partial
@@ -26,21 +26,44 @@ from models.ttt_compat.tt.generator import Generator
         ("Llama-3.1-8B", 32, 1, False, True, False),
         ("Llama-3.1-8B", 16, 1, True, True, False),
         ("Llama-3.1-8B", 32, 2, True, True, False),
-        ("Llama-3.1-70B", 32, 1, True, True, False),
+        ("Llama-3.1-70B", 32, 1, True, True, True),
         ("Qwen3-32B", 32, 1, True, True, True),
         ("Qwen3-32B", 32, 1, True, False, False),
         ("Qwen3-32B", 32, 2, True, True, False),
-        ("Qwen3-8B", 32, 1, True, True, False),
+        ("Qwen3-8B", 32, 1, True, True, True),
+        ("Mistral-7B", 32, 1, True, True, True),
+        ("Cohere", 32, 1, True, True, True),
+        ("Cohere", 32, 1, False, True, False),
     ],
 )
 def test_only_loaded_supported_sampler_drops_limit(monkeypatch, name, batch, dp, has_sampler, supported, enabled):
     stub_vllm_if_missing(monkeypatch)
     from models.ttt_compat.tt import generator_vllm
 
-    cls = generator_vllm.QwenForCausalLM if name.startswith("Qwen") else generator_vllm.LlamaForCausalLM
+    cls = next(
+        cls
+        for prefix, cls in (
+            ("Qwen", generator_vllm.QwenForCausalLM),
+            ("Llama", generator_vllm.LlamaForCausalLM),
+            ("Mistral", generator_vllm.MistralForCausalLM),
+            ("Cohere", generator_vllm.CohereForCausalLM),
+        )
+        if name.startswith(prefix)
+    )
+    assert getattr(cls, "decode_input_update_contract", None) == (None if name == "Cohere" else 1)
+    assert cls.model_capabilities.get("supports_device_grammar", False) == (name != "Cohere")
     mesh = Mock()
     mesh.get_num_devices.return_value = 4 if name.startswith("Qwen") else 2
-    sampler = Mock()
+    sampler = Mock(mesh_device=mesh)
+    sampler.tt_sampling = SimpleNamespace(
+        max_batch_size=batch,
+        _sampling_dp=1,
+        sub_core_grids=None,
+        log_probs_calculator=SimpleNamespace(_use_topk_logprobs=False),
+        vocab_size=128256,
+        padded_vocab_size=128256,
+    )
+    sampler.can_sample_full_vocab.side_effect = partial(SamplingGenerator.can_sample_full_vocab, sampler)
     backend = SimpleNamespace(sampling=sampler if has_sampler else None, mesh_device=mesh)
     args = SimpleNamespace(base_model_name=name)
     monkeypatch.setattr(
@@ -50,7 +73,7 @@ def test_only_loaded_supported_sampler_drops_limit(monkeypatch, name, batch, dp,
         monkeypatch.delattr(ttnn, "SamplingState", raising=False)
     else:
         monkeypatch.setattr(
-            ttnn, "SamplingState", SimpleNamespace(supports_device=lambda device: supported), raising=False
+            ttnn, "SamplingState", SimpleNamespace(supports_layout=lambda device, **kwargs: supported), raising=False
         )
     loaded = cls.initialize_vllm_model(
         SimpleNamespace(_name_or_path=name), mesh, max_batch_size=batch, max_seq_len=4096, tt_data_parallel=dp
@@ -62,7 +85,11 @@ def test_only_loaded_supported_sampler_drops_limit(monkeypatch, name, batch, dp,
         del expected["max_device_top_k"]
     else:
         sampler.enable_full_vocab_sampling.assert_not_called()
+    if not has_sampler:
+        expected["supports_sample_on_device"] = False
+        expected.pop("supports_device_grammar", None)
     assert loaded.model_capabilities == expected
+    assert cls.model_capabilities["supports_sample_on_device"] is True
 
 
 @pytest.mark.parametrize("batched", [False, True])

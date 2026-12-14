@@ -34,13 +34,10 @@ def _expected(scores, controls, uniform):
 _mesh_cases = pytest.mark.parametrize(
     "mesh_device,device_params",
     [
-        pytest.param((1, 1), {"trace_region_size": 32_000_000}, id="p150x1"),
-        pytest.param(
-            (1, 2), {"trace_region_size": 32_000_000, "fabric_config": ttnn.FabricConfig.FABRIC_1D}, id="p150x2"
-        ),
-        pytest.param(
-            (1, 4), {"trace_region_size": 32_000_000, "fabric_config": ttnn.FabricConfig.FABRIC_1D}, id="p150x4"
-        ),
+        pytest.param((1, 1), {"trace_region_size": 32_000_000}, id="tp1"),
+        pytest.param((1, 2), {"trace_region_size": 32_000_000, "fabric_config": ttnn.FabricConfig.FABRIC_1D}, id="tp2"),
+        pytest.param((1, 4), {"trace_region_size": 32_000_000, "fabric_config": ttnn.FabricConfig.FABRIC_1D}, id="tp4"),
+        pytest.param((1, 8), {"trace_region_size": 32_000_000, "fabric_config": ttnn.FabricConfig.FABRIC_1D}, id="tp8"),
     ],
     indirect=True,
 )
@@ -50,7 +47,7 @@ _mesh_cases = pytest.mark.parametrize(
 @pytest.mark.parametrize("short", [True, False])
 def test_full_vocab_sampling(mesh_device, short, expect_error):
     if not ttnn.SamplingState.supports_device(mesh_device):
-        pytest.skip("Full-vocabulary sampling requires 96 Blackhole cores per chip")
+        pytest.skip("Full-vocabulary sampling requires a supported mesh")
     # Include wide shards and padding that must never win.
     width = 152064
     vocab = width - 3
@@ -166,7 +163,7 @@ def test_full_vocab_sampling(mesh_device, short, expect_error):
 def test_full_vocab_tie_distribution(mesh_device, short):
     """Check all tied IDs across shards and the top-p boundary next to 0.5."""
     if not ttnn.SamplingState.supports_device(mesh_device):
-        pytest.skip("Full-vocabulary sampling requires 96 Blackhole cores per chip")
+        pytest.skip("Full-vocabulary sampling requires a supported mesh")
     x = torch.full((32, 1024), -torch.inf, dtype=torch.bfloat16)
     x[:8, [16, 1000]] = 0
     x[8:16, [3, 511, 512, 1000]] = torch.tensor([2.0, 1.0, 1.0, 0.0]).bfloat16()
@@ -218,3 +215,31 @@ def test_full_vocab_tie_distribution(mesh_device, short):
             assert ((counts - expected).square() / expected).sum().item() < limit
     finally:
         ttnn.release_trace(mesh_device, tid)
+
+
+@pytest.mark.parametrize(
+    "blackhole,cores,shape,padded,expected",
+    [
+        (True, 96, (1, 4), 152064, True),
+        (True, 95, (1, 4), 152064, False),
+        (False, 64, (1, 8), 128256, True),
+        (False, 63, (1, 8), 128256, False),
+        (False, 64, (2, 4), 128256, False),
+        (False, 64, (1, 8), 128288, False),
+        (False, 64, (1, 1), 262016, True),
+        (False, 64, (1, 1), 262048, False),
+        (True, 96, (1, 1), 262144, True),
+        (True, 96, (1, 1), 262176, False),
+    ],
+)
+def test_full_vocab_layout(monkeypatch, blackhole, cores, shape, padded, expected):
+    from types import SimpleNamespace
+
+    device = SimpleNamespace(
+        shape=shape,
+        get_num_devices=lambda: shape[0] * shape[1],
+        compute_with_storage_grid_size=lambda: SimpleNamespace(x=cores, y=1),
+    )
+    monkeypatch.setattr(ttnn.device, "is_blackhole", lambda d: blackhole)
+    monkeypatch.setattr(ttnn.device, "is_wormhole_b0", lambda d: not blackhole)
+    assert ttnn.SamplingState.supports_layout(device, vocab_size=padded - 1, padded_vocab_size=padded) == expected

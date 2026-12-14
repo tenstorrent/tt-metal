@@ -125,3 +125,15 @@ def test_remap_requires_authoritative_reload(sampler, expect_error):
         sg.validate_decode_state_commands(reload_sampling_params=False, reset_sampling_state=True)
     sg.commit_decode_state_commands(reload_sampling_params=True, reset_sampling_state=True, sampling_state_slots=None)
     sg.validate_decode_state_commands(reload_sampling_params=False, reset_sampling_state=False)
+
+
+@pytest.mark.parametrize("unsupported", ["_sampling_dp", "sub_core_grids", "max_batch_size", "topk"])
+def test_full_vocab_requires_compatible_sampler(unsupported):
+    sg = SamplingGenerator.__new__(SamplingGenerator)
+    sg.tt_sampling = SimpleNamespace(
+        max_batch_size=16 if unsupported == "max_batch_size" else 32,
+        _sampling_dp=2 if unsupported == "_sampling_dp" else 1,
+        sub_core_grids=object() if unsupported == "sub_core_grids" else None,
+        log_probs_calculator=SimpleNamespace(_use_topk_logprobs=unsupported == "topk"),
+    )
+    assert not sg.can_sample_full_vocab()

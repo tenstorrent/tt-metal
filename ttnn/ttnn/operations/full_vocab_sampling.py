@@ -1,6 +1,6 @@
 # SPDX-FileCopyrightText: 2026 Tenstorrent USA, Inc.
 # SPDX-License-Identifier: Apache-2.0
-"""Traceable full-vocabulary sampling on one, two or four Blackhole chips."""
+"""Traceable full-vocabulary sampling on Blackhole and Wormhole meshes."""
 
 from __future__ import annotations
 
@@ -14,7 +14,6 @@ import ttnn
 
 _ROWS = 32
 _Q = 1 << 32
-_WORKERS = 6  # Three cores per row, both data movement processors on each core.
 _KERNEL = Path("cpp/ttnn/operations/reduction/sampling/device/kernels/full_vocab/distributed.cpp")
 
 
@@ -117,34 +116,51 @@ class SamplingState:
         return all(t == 0 or 1 <= k <= 64 for k, t in zip(top_k, temperature, strict=True))
 
     @staticmethod
-    def supports_device(device: ttnn.MeshDevice) -> bool:
+    def _workers_per_row(device: ttnn.MeshDevice) -> int:
+        # Each Tensix contributes two data movement processors. Keep the
+        # number of stages and the trace selection identical on both chips.
+        return 6 if ttnn.device.is_blackhole(device) else 4
+
+    @classmethod
+    def supports_device(cls, device: ttnn.MeshDevice) -> bool:
         """Check architecture, tensor-parallel layout and compute grid before allocating state."""
         grid = device.compute_with_storage_grid_size()
         return (
-            ttnn.device.is_blackhole(device)
-            and tuple(device.shape) in ((1, 1), (1, 2), (1, 4))
-            and grid.x * grid.y >= 96
+            (ttnn.device.is_blackhole(device) or ttnn.device.is_wormhole_b0(device))
+            and tuple(device.shape) in ((1, 1), (1, 2), (1, 4), (1, 8))
+            and grid.x * grid.y * 2 >= _ROWS * cls._workers_per_row(device)
+        )
+
+    @classmethod
+    def supports_layout(cls, device: ttnn.MeshDevice, *, vocab_size: int, padded_vocab_size: int) -> bool:
+        """Require whole tiles per chip and 16-bit occurrence counts per worker."""
+        chips = device.get_num_devices()
+        return (
+            cls.supports_device(device)
+            and 0 < vocab_size <= padded_vocab_size <= 262144
+            and padded_vocab_size % (32 * chips) == 0
+            and padded_vocab_size <= 65504 * cls._workers_per_row(device) * chips
         )
 
     def __init__(self, device: ttnn.MeshDevice, *, vocab_size: int, shard_width: int, short: bool):
         chips = device.get_num_devices()
-        if not self.supports_device(device):
-            raise ValueError(
-                f"Expected a 1x1, 1x2 or 1x4 Blackhole mesh with 96 compute cores per device, got {device.arch()} {device.shape}"
-            )
         if type(short) is not bool or type(shard_width) is not int or type(vocab_size) is not int:
             raise TypeError("Expected integer vocabulary and shard sizes and a boolean short")
-        if shard_width % 32 or not 0 < vocab_size <= shard_width * chips <= 262144:
-            raise ValueError(f"Invalid vocabulary size {vocab_size} or tile-aligned shard width {shard_width}")
+        if not self.supports_layout(device, vocab_size=vocab_size, padded_vocab_size=shard_width * chips):
+            raise ValueError(
+                f"Unsupported sampling layout on {device.arch()} {device.shape} with vocabulary size {vocab_size} "
+                f"and tile-aligned shard width {shard_width}"
+            )
+        self._workers = self._workers_per_row(device)
+        units = self._workers * _ROWS
         grid = device.compute_with_storage_grid_size()
         self._device = device
         self._short = short
         self._vocab = vocab_size
         self._width = shard_width
         self._chips = chips
-        self._coords = [ttnn.CoreCoord(i % grid.x, i // grid.x) for i in range(96)]
-        self._span = ((shard_width // 32 + _WORKERS - 1) // _WORKERS) * 32
-        units = _WORKERS * _ROWS
+        self._coords = [ttnn.CoreCoord(i % grid.x, i // grid.x) for i in range(units // 2)]
+        self._span = ((shard_width // 32 + self._workers - 1) // self._workers) * 32
         self._stages = (0, 5, 6) if short else tuple(range(7))
         self._sizes = (144, 0, 0, 0, 0, 16, 32) if short else (272, 272, 528, 272, 272, 16, 32)
         # One 64K histogram per worker on the general path, plus two-byte
@@ -210,13 +226,13 @@ class SamplingState:
         in_words = self._sizes[0] if self.short and stage == 5 else self._sizes[stage - 1] if stage else 16
         out_words = self._sizes[stage]
         tensors = [logits, self._controls, self._hist, src, dst, self._totals]
-        ct = [stage, self._width, self._vocab, _WORKERS, self._chips, in_words, out_words, 0, int(self.short)]
+        ct = [stage, self._width, self._vocab, self._workers, self._chips, in_words, out_words, 0, int(self.short)]
         for t in tensors:
             ct += ttnn.TensorAccessorArgs(t).get_compile_time_args()
         mp = ttnn.MeshProgramDescriptor()
         coords = self._coords[:32] if stage == 6 else self._coords
         cores = ttnn.CoreRangeSet([ttnn.CoreRange(c, c) for c in coords])
-        size = 262144 + 2560 + 4 * (in_words * _WORKERS * self._chips + out_words)
+        size = 262144 + 2560 + 4 * (in_words * self._workers * self._chips + out_words)
         if stage == 0:
             size += 1024 + 4 * self._span + ((self._span + 511) // 512) * 1024
         elif stage == 5:
@@ -242,7 +258,7 @@ class SamplingState:
                 args = ttnn.RuntimeArgs()
                 ptrs = [t.buffer_address() for t in tensors]
                 for i, c in enumerate(coords):
-                    args[c.x][c.y] = ptrs + [i * _WORKERS if stage == 6 else i * 2 + idx, chip]
+                    args[c.x][c.y] = ptrs + [i * self._workers if stage == 6 else i * 2 + idx, chip]
                 ct[7] = idx
                 kernels.append(
                     ttnn.KernelDescriptor(
@@ -276,7 +292,7 @@ def _validate(tensor, state, shape, dtype, layout):
 def sample_full_vocab(
     logits: ttnn.Tensor, state: SamplingState, *, output_tensor: ttnn.Tensor | None = None
 ) -> ttnn.Tensor:
-    """Sample 32 tiled BF16 rows on a 1x1, 1x2 or 1x4 Blackhole mesh.
+    """Sample 32 tiled BF16 rows on a 1x1, 1x2, 1x4 or 1x8 Blackhole or Wormhole mesh.
 
     The local input shape is [1, 1, 32, shard_width]. Apply temperature,
     min-p relative to the maximum, top-k including ties, then top-p with

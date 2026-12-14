@@ -153,6 +153,20 @@ class SamplingGenerator:
         )
         self._slot_state_requires_authoritative_reload = False
 
+    def can_sample_full_vocab(self) -> bool:
+        """Check the loaded sampler before allocating any trace workspaces."""
+        sampler = self.tt_sampling
+        return (
+            sampler.max_batch_size == 32
+            and sampler._sampling_dp == 1
+            and sampler.sub_core_grids is None
+            and not sampler.log_probs_calculator._use_topk_logprobs
+            and hasattr(ttnn, "SamplingState")
+            and ttnn.SamplingState.supports_layout(
+                self.mesh_device, vocab_size=sampler.vocab_size, padded_vocab_size=sampler.padded_vocab_size
+            )
+        )
+
     def enable_full_vocab_sampling(self):
         """Install both TTNN workspaces before capturing any model traces."""
         from models.common.sampling.full_vocab import FullVocabSampler
@@ -160,8 +174,8 @@ class SamplingGenerator:
         sampler = self.tt_sampling
         if self._trace_states or sampler.full_vocab is not None:
             raise RuntimeError("Enable full-vocabulary sampling once, before trace capture")
-        if sampler.max_batch_size != 32 or sampler._sampling_dp != 1 or sampler.sub_core_grids is not None:
-            raise ValueError("Full-vocabulary sampling requires 32 slots on a single tensor-parallel mesh")
+        if not self.can_sample_full_vocab():
+            raise ValueError("The loaded sampler layout does not support full-vocabulary sampling")
         sampler.full_vocab = FullVocabSampler(self.mesh_device, sampler.vocab_size, sampler.padded_vocab_size)
         sampler._force_argmax_sampling = False
 
