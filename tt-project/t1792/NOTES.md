@@ -302,3 +302,52 @@ Next run (the probe passed): `ls /home/smarton/fasth3/data/flash-authors-ref/row
   text about 22:00 (by 23:00), 4-step first + last about 00:15 12-14 (by 01:15), 6-step first + last about 03:30
   (by 04:30). Watcher watch1792 alive (18:24 PST: text 4), tail pid 602978 alive, `defer` holds fl:6, no `stop`.
 - Next run: unchanged (see "Next run" above); a queue.failed with rc 75 can now only come from an owner's pause file.
+
+## 20:15 PST 12-13 (run 7165)
+
+Done in this run:
+- 6-step text rows read (sheets first) and posted, `rows/text.read` touched. Authors' fp32 CPU against our device port,
+  seed 42, 4 s 1344x768, same noise. Velocity PCC f1..f6 | final latent | clip luma PCC, PSNR, still-area flicker
+  (authors' clip 0.045):
+  - dense: 0.9977 0.9503 0.9261 0.9352 0.9244 0.9046 | 0.8801 | 0.787, 16.2 dB, 0.170 (rel err % 6.83 31.46 38.21
+    35.70 38.54 43.24; latent after f1..f6 1.0000 0.9994 0.9820 0.9239 0.8889 0.8801; audio final latent 0.9897)
+  - as served (sparse 3-6): 0.9977 0.9503 0.9275 0.9366 0.9254 0.8997 | 0.8808 | 0.776, 16.0 dB, 0.875
+  - sparse 2-4: 0.9977 0.8870 0.9055 0.9103 0.8953 0.8708 | 0.8264 | 0.681, 14.4 dB, 0.248
+  Look: same scene and layout as the authors' clip, other small details, no seam or artifact in ours.
+  Inputs at forward 2 are 0.32 % apart, velocities 31 % apart. Same shape of drift as task 1517's start-picture row
+  (cosine 0.9942 .. 0.9461). Open: bf16 arithmetic or a port difference.
+- bf16 control staged 20:07 PST (commit dccb112c0722): `job1792.sh` takes `DTYPE=bfloat16` (out dir suffix `-bf16`);
+  box script `bin/after1792.sh` (pid 2229168, state `detach/after.log|rc|pid`) waits for the queue and its tail, then,
+  only if `ref-fl-s42/DONE` exists, runs text 4 steps then text 6 steps in bf16 (authors' code, same noise). Put off
+  with `touch $T/skip-bf16`; pause a render with `touch $T/stop`. Compare on the box (CPU, under `ttp lock --cpu`):
+  `cd $T && venv/bin/python -I bin/cmpref1792.py ref-text-s42-f4-bf16 ref-text-s42-f4` (prints `CMPREF {json}` a
+  forward: v, va, x_in, x_after PCC and rel). Read beside ours: forward 2 velocity 0.95, final latent 0.88.
+  bf16 CPU ops take 0.3-1.0 times fp32 (task 1659's size): 4-step about 05:00 PST, 6-step about 08:00 PST 12-14.
+- Voice update of 18:55 PST sized, not staged (notes posted 20:08 PST, o893 progress recorded). cli.py refuses a voice
+  with no picture/video (line 103, raised 210-211) and `--reference` with `--image` (line 209); voice + picture
+  reference = workflow ref2va, component `transformer_ref`, weights `ref2va_bf16`. Missing for the compare:
+  reference support in ref1517.py (`--reference`, `flash_blocks("ref2va")`, `call_kwargs["references"]`, noise order
+  check), ref2va_bf16 on yyz2-c21u08 (none there; copies on yyz2-d30u08 `/mnt/raid/smarton/fasth3-t1793/flash/` and
+  the project host `/home/smarton/fasth3/data/flash/ref2va_bf16`; 56 G free on /mnt/raid of the box), inputs of task
+  1808 arm a2 (`$Q/in/voice/{voice.wav,first.png,prompt.txt}` on yyz2-d30u08, Q=/mnt/raid/smarton/fasth3-t1793;
+  243 frames, 6 forwards, noise hook of `tt-project/t1808/drive1808.py` lines 104-113, seed 42 and 42+3000003),
+  a device job of ours with per-forward dumps, the likeness measure `/mnt/raid/smarton/fasth3-t1735` (note
+  42682abd72788e14). 76001 tokens against 32612: a forward 1 to 2.5 h on these CPUs. DUE told: forward 1 about
+  05:00-06:00 PST, full run 10:00-18:00 PST 12-14. Asked: a task of its own (this task's budget does not carry it).
+
+Box at 20:07 PST: 4-step text reference (pid 2076167) forward 1 block 40/50 at 1201 s, about 25 min a forward:
+reference about 21:40 PST; then first + last 4 (about 23:45 PST), first + last 6 (about 03:15 PST 12-14), then the
+bf16 control. Host load 37 of 64. Watcher watch1792 (run 7104) still makes rows for the four ordered cases and ends
+at 05:00 PST 12-14; it does not know the bf16 dirs.
+
+Budget: about $20 of the task's $85 left at this hand-off; a wake costs about $3-4. Plan: text 4 (22:00), first +
+last 4 (23:50), first + last 6 (03:30), then one last wake for both bf16 rows and the closing lines (08:00 PST).
+
+Next step at the wake (probe names the case): 4-step cases use `rows/<case>-forwards.txt` and the dense arm only
+(update of 17:46 PST: no sparse 4-step arm is compared, s23/s24 stay unread), sheets first, then
+`ROWS flash 4-step vs authors: <case> dense <PCC f1..f4 | final latent>` and one plain line of what differs;
+`touch rows/<case>.read`; `ttp obligation progress o879`.
+After the last ordered case: wait for the bf16 control with
+`ttp lock --cpu yyz2-c21u08 -- ssh -n -o BatchMode=yes -o ConnectTimeout=20 yyz2-c21u08 'test -e /mnt/raid/smarton/fasth3-t1792/detach/after.rc'`.
+At the end: CARD / MISSING / verdict / gap / reconcile / conclusion lines, receipts for o879 (and o893 if the voice
+rows stay here), remove `/mnt/raid/smarton/fasth3-t1792` and close ledger #10053, #10096, #10140.
