@@ -4,7 +4,7 @@ Task 1877's decoded authors' bf16 control against their fp32, Flash text seed 42
 
 Withdrawal: the 3.81x / 1.25x flicker comparison on the reference's stillest blocks is withdrawn as unfair because our clip is a different picture. Task 1883 is computing the fair-block rows (blocks still in both, each clip's own stillest, encode named). No replacement ratio yet; the earlier PSNR and PCC stand.
 
-Task 1876's two LightX2V forward-1 device dumps are complete on yyz2-d26u08 (jobs 147/152, each 62/62 points, 50 blocks, rc 0). The authors'-input per-block comparison is not yet available, so the same-as-Flash verdict is pending. Task 1841's arm A was at block 40/50 of forward 1 at 03:12 PST.
+Task 1876's two LightX2V forward-1 device dumps are complete on yyz2-d30u08 (jobs 147/152, each 62/62 points, 50 blocks, rc 0). The authors' CPU runs are on yyz2-d26u08. The authors'-input per-block comparison is not yet available, so the same-as-Flash verdict is pending. Task 1841's arm A was at block 40/50 of forward 1 at 03:12 PST.
 
 Task 1792's 4-step and 6-step forwards/clip/flicker files are still absent; its watcher acquired the CPU lock at 03:36 PST. ltx-rt tip is now cfce12888e58 (task 1862, sheet-job block-table change); task 1846 remains queued. No new device job or render was made for this hand-over.
 

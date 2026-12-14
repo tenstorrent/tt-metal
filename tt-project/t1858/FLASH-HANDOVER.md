@@ -34,6 +34,14 @@ New lines start **measured 03:26** or **not found 03:30**. The watched 4-step cl
 and control-clip compare remain pending. The remote ltx-rt tip remains bd5ff4ccf50e at the 03:24 PST read; task 1846
 is queued.
 
+Update 6, FastH3 task 1871, 04:55 PST 12-14 (records read 04:46-04:55 PST). Item j adds task 1792's complete
+4-step and 6-step first + last latent, clip, same-encode flicker and Console rows; the watched files have arrived
+and that part of the missing list is closed. Item a adds task 1883's fair-block text-clip flicker: at lossless encode ours is
+1.05x the authors' fp32 on blocks still in both and 1.09x on each clip's own stillest blocks, against the authors'
+bf16 control's 1.01x / 1.02x. The 3.81x / 1.25x lines stay withdrawn. Item b adds only arm A's new progress: its
+forward-1 authors' dump is saved; the six-forward comparison and likeness remain out. Item c adds task 1876's
+per-block verdict, with its scope and magnitude caveat. No device job or render was made for this update.
+
 Update 5, FastH3 task 1871, 03:45 PST 12-14 (records read 03:39-03:45 PST). Item a adds task 1877's decoded
 control-clip PSNR and PCC. Its reference-stillest-block flicker ratios (ours 3.81x, authors' bf16 1.25x) are
 **withdrawn** by the 03:40 PST order: our clip is a different picture, so that block selection makes the comparison
@@ -172,7 +180,8 @@ Short names: T = `/home/smarton/fasth3/tt-metal/tt-project`, ROWS = `/home/smart
   served dense arm, ltx-rt 721c4cfd08d2): PSNR 16.24 dB (minimum 15.95), PCC 0.7869 (minimum 0.7727). Authors' bf16
   minus ours: +2.62 dB and +0.0993 PCC. The decoded-control rows keep PSNR and PCC; their 3.814x / 1.248x
   reference-stillest-block flicker ratios are **withdrawn 03:40** as a comparison (a different picture biases that
-  block set). Task 1883 will supply the fair-block replacement.
+  block set). The fair-block replacement of task 1883 is below (**measured 04:55**).
+- **measured 04:55** Task 1883's fair-block comparison of the same text clips (seed 42, 6 forwards, 107 frames, 1344x768; frames 24-106, stillest 20 % of 16x16 blocks; combined table `T/t1883/rows/flicker-fair.txt` and detailed tables `/home/smarton/fasth3/data/flash-drift/t1843/rows/flicker-fair/`). At lossless x264 qp 0: ours 0.468 grey levels on blocks still in both against the authors' fp32 0.446 (**1.05x**), and each clip's own stillest blocks ours 0.449 against fp32 0.413 (**1.09x**). The authors' bf16 control reads 0.431 / 0.429 (**1.01x**) and 0.420 / 0.413 (**1.02x**). Its rule calls 0.90-1.10 "the same": ours is in that band but 4-7 points above the bf16 control. These are output observations of different pictures of one prompt, not a causal split. At our own crf 20 ultrafast encode ours reads 1.12x on the common blocks and 1.26x on its own; at crf 23 the encode moves the ratio by about 15 %, so lossless is the standing row. The earlier 3.814x and 1.248x remain withdrawn. Full file: `T/t1883/rows/flicker-fair.txt`.
 - **measured** The bf16 bisect by module group, FastH3 task 1859: (task 1792's flicker read above): the norm split, the five groups switched on together, the larger clip (384x640, 39 frames) and the full-size case were not run.
 - **guess 00:50** From the same table, not measured: with the token stream exact the control would read about 1.8 / 5.4 %; with stream and attention exact about 1.2 / 3.2 %. Whether the ranking holds at full size (67 times more tokens) is not answered.
 - **not found** "Queued 23:35 PST" for the bisect: in no record (ordered 23:23 PST).
@@ -208,9 +217,7 @@ Short name: N = `/home/smarton/fasth3/tt-metal/tt-project/t1841/NOTES.md`.
   A's full 6-forward authors' run on yyz2-d26u08 (about 19:15-20:30 PST, **guess** in task 1841's hand-off). This
   compares picture + voice: the authors' CLI rejects first + last pictures with a reference, so no endpoints + voice
   verdict comes from it.
-- **measured 03:45** Arm A's forward-1 render is at block 40 of 50 at 03:12 PST on yyz2-d26u08
-  (`/home/smarton/fasth3/data/flash-voice-authors/watch/last.txt`). Arm B's authors' run ended rc 0 at 02:53 PST;
-  its forward-1 compare is above. Arm A's full-run verdict remains pending.
+- **measured 04:55** Arm A's authors' forward-1 dump at its default reference size is now saved (`watch/rows.txt:2`, saved 04:20:51 PST, 61,584,273 bytes); the d30u08 arm-B chain has ended status 0. Arm A's full six-forward render, decode and likeness remain pending; the watch at 04:44 PST reports forward 1 of 6 finished, not a completed run. The latest estimate in item b and the pending list remains 19:15-20:30 PST (**guess** from task 1841). This adds no new numeric comparison or final verdict.
 - **measured 00:50** Arm A, the authors' code as released (6 forwards and decode, seed 42, out ref-voice-s42): moved to yyz2-d26u08, folder /home/smarton/fasth3-t1841 (job upd1841), after the coordinator's word of 23:58 PST 12-13 that no new CPU render of ours starts on yyz2-d35u02 tonight. Not started: its weights fetch was at file 3 of 6 (sha256 ok) at 00:37 PST (N:186-210, :263-267). Fall-back: yyz2-c21u08, /mnt/raid/smarton/fasth3-t1841 (job upc1841).
 - **guess 00:50** Arm A: render start about 01:20 PST, the full run about 09:45 PST 12-14 (6 forwards at an estimated 76 min each), sound and voice likeness after that.
 - **measured 00:50** The authors' own settings and limits, read from their code at dc67ea77 (N:252-259): Euler, video shift 12, sound shift 3, 6-step sigmas 1.0, 0.825217, 0.471725, 0.147401, 0.049626, 0.015517, 0 (schedule.py:24-33). Picture reference at a 2048 short edge in the Python package (README.md:208), while the ComfyUI node's `ref_image_size` defaults to `match`. References: up to 9 pictures, 3 videos, 3 sound clips, 12 in all; a sound reference needs a picture or a video (cli.py:102-103). A start or last picture together with references is refused (cli.py:206-209). Reference sound rows are never noised, t == r == 1 (schedule.py:70). Weights ref2va_bf16 at revision 6834923e. The authors make no claim that a voice identity is kept: the line of 0.68 is ours (FastH3 task 1808).
@@ -238,6 +245,8 @@ Roots: D = /home/smarton/fasth3/data, P = /home/smarton/fasth3/private. Device s
 - **measured** the same three on commit 56e843dbbcb0: 14.66 / 15.98 / 16.19 s (FastH3 task 1842, broker job 024, yyz2-d30u08, 22:26 PST 12-13, load 6.8-16.3, clock highest 1350, lowest 1225-1350). ROWS-floor.md:100-102.
 - **measured** 4 forwards with a voice, task 1842 job j2 (broker job 007, yyz2-d30u08, 21:51 PST 12-13, commit 721c4cfd08d2, clock highest 1350): twin 10.35 s (padded 77824; the coordinator's figure was 79872; load 13.6-14.2; lowest clock 1256); voice with the floor 11.21 s (79872; load 7.5-8.4; 1337); floor off 11.95 s (79872; load 8.8-10.1; 1275). ROWS-floor.md:105-107; jobs/t1842-j2.log.
 - **measured** 4 forwards with a picture sheet, job j3 (same tree, load 55-60): 11.52 s with the floor, 12.18 s off (seeds 43, 44), twin 10.34 s. ROWS-floor.md:108-110.
+
+- **measured 04:55** Task 1876's LightX2V per-block read now has its first rule verdict. Case: hedgehog ex4 start picture, seed 44, 107 frames, 1344x768, forward 1 at sigma 1.0; our device tree bd5ff4ccf50e, yyz2-d30u08 jobs 152 (authors' noise / prompt / picture rows) and 161 (authors' fp32 block-0 inputs fed before block 0), both rc 0; authors' fp32 and bf16 CPU runs on yyz2-d26u08. Of the first 30 blocks, blocks 0-21 have all three arms; all 22 have ours/bf16 video-row error ratio >= 2.0 (range 4.40-10.00), so `RULE.txt` returns **same as Flash, final: True** for that rule. Block 0: fed arm 5.896381 % against the authors' fp32, authors' bf16 0.579358 % (ratio 10.18); same-noise arm 5.791514 %. Full-velocity video relative error ours 40.16 %, fed 40.022570 %, bf16 14.01 %; audio 11.56 %, fed 11.386180 %, bf16 4.03 %. Feeding the authors' inputs does not remove the excess; it arises inside the blocks from block 0 on. The magnitude is not identical to Flash: its block-0 ratio is 3.3, LightX2V's fed-arm ratio 10.2. Tables `/home/smarton/fasth3/data/lightx2v-block-read/RESULT.md` and `tables/T-blocks-first.{md,json,rule.json}`. The all-50-block table was still pending at this read; other seeds, later forwards and the operation inside a block are not tested, and no cause or fix is established.
 
 ## d. What is left toward 8.0 s
 
@@ -514,7 +523,34 @@ The hedgehog case is `ex4` (long prompt) or `ex4s` (short prompt). P = `/home/sm
 - **measured 01:37** More of the four-forward rows of 01:32 above (ROWS/fl4-early-forwards.txt:8,10): dense audio velocity PCC f1..f4 0.9946, 0.9824, 0.9149, 0.8883 (relative error 10.44 %, 18.73 %, 40.98 %, 46.78 %); dense video latent after f1..f4 PCC 1.0000, 0.9989, 0.9888, 0.9849 (0.41 %, 4.63 %, 14.94 %, 17.35 %).
 - **guess 01:37** New times from task 1792 (its DUE line of 01:30 PST 12-14; T/t1792/NOTES.md:723), which replace the line of 01:32 above: 4-step clip and flicker rows about 03:20 PST, 03:40 PST at the latest. The authors' 4-step render on yyz2-d35u02 is stopped in its decode again since 01:25 PST (about 14 min of decode left) and resumes at the serving project's done note or at 02:45-02:55 PST. Six-forward forwards 3, 4, 5, 6 about 01:55, 02:25, 02:55, 03:25 PST, its decode to about 04:00 PST, then the clip and flicker rows.
 - **not found 01:37** At 01:35 PST: ROWS/fl4-forwards.txt and ROWS/bf16-flicker/fl4-*.txt (the 4-step clip and flicker rows) and the six-forward clip rows.
-- **not found 00:50** A TT Console clip of this first + last scene to set beside those flicker rows (T/t1792/NOTES.md). The Console rows of task 1736 above are from that task's own request.
+- **measured 04:55** The full 4-step and 6-step rows are now in `ROWS/fl4-forwards.txt` and `ROWS/fl-forwards.txt` (task 1792). The set-up is the same as the early rows above: seed 42, first + last, 107 frames, 1344x768, authors' fp32 at dc67ea77, ours on yyz2-c21u08 at tree 46dfa072d6a5. Video-velocity PCC by forward, then final video-latent PCC / relative error:
+  | forwards | arm | velocity PCC by forward | final video latent |
+  | --- | --- | --- | --- |
+  | 4 | dense | 0.9981 0.9925 0.9911 0.9851 | 0.9849 / 17.35 % |
+  | 4 | sparse 2-3 | 0.9981 0.9876 0.9873 0.9788 | 0.9781 / 20.89 % |
+  | 4 | sparse 2-4 | 0.9981 0.9876 0.9873 0.9782 | 0.9776 / 21.15 % |
+  | 6 | dense | 0.9978 0.9927 0.9909 0.9891 0.9857 0.9761 | 0.9816 / 19.13 % |
+  | 6 | sparse 2-4 | 0.9978 0.9860 0.9873 0.9844 0.9795 0.9665 | 0.9738 / 22.90 % |
+  | 6 | sparse 3-6 | 0.9978 0.9927 0.9896 0.9874 0.9823 0.9683 | 0.9787 / 20.60 % |
+  Final audio-latent PCC / relative error: 4-step dense 0.9213 / 39.63 %, sparse 2-3 0.8639 / 51.94 %, sparse 2-4 0.8641 / 51.92 %; 6-step dense 0.9579 / 28.89 %, sparse 2-4 0.9211 / 39.29 %, sparse 3-6 0.9429 / 33.63 %. The raw rows also give full video-latent PCC after each forward. Both files confirm all requested forwards, `rows.jsonl ok=True`, sigma-grid maximum gap 0, zero start error against the frozen noise and a worst step-rule error of 0.00001 %.
+- **measured 04:55** Decoded first + last clip rows are in `ROWS/fl4-clip-{dense,s23,s24}.txt` and `ROWS/fl-clip-{dense,t2,nv}.txt`; each compares against the authors' fp32 reference export (ffmpeg RGB24, BT.709 luma, separate encodes). Mean PSNR (minimum), mean PCC (minimum): 4 dense 25.52 dB (21.15, f49), 0.9568 (0.9056, f49); 4 sparse 2-3 23.92 dB (19.22, f40), 0.9395 (0.8539, f40); 4 sparse 2-4 23.71 dB (19.17, f40), 0.9385 (0.8529, f40); 6 dense 25.12 dB (19.58, f37), 0.9490 (0.8630, f37); 6 sparse 2-4 23.15 dB (18.74, f40), 0.9309 (0.8354, f41); 6 sparse 3-6 24.55 dB (19.09, f37), 0.9454 (0.8470, f37).
+- **measured 04:55** The promised 4-step and 6-step flicker files have all arrived: `ROWS/bf16-flicker/fl4-{lossless,one-enc,crf23}.txt` and `fl-{lossless,one-enc,crf23}.txt`. Entries are authors' fp32 / ours, with ours/fp32 in parentheses; flicker is the mean frame-to-frame luma change over frames 24-106 on the least-moving 20 % of 16x16 blocks (754). The common-block column is the fair comparison; the reference-only and own-block columns are included because they show the selection effect, not as a replacement headline.
+  | forwards | encoding | reference's blocks | all/common blocks | each clip's own blocks |
+  | --- | --- | --- | --- | --- |
+  | 4 | lossless x264 qp 0 | 0.310 / 0.338 (1.09x) | 0.316 / 0.327 (1.03x) | 0.310 / 0.325 (1.05x) |
+  | 4 | one encode, ultrafast crf 20 | 0.049 / 0.080 (1.64x) | 0.054 / 0.070 (1.31x) | 0.049 / 0.069 (1.41x) |
+  | 4 | x264 defaults crf 23 | 0.028 / 0.067 (2.38x) | 0.038 / 0.054 (1.41x) | 0.028 / 0.052 (1.85x) |
+  | 6 | lossless x264 qp 0 | 0.271 / 0.299 (1.11x) | 0.276 / 0.274 (1.00x) | 0.271 / 0.270 (1.00x) |
+  | 6 | one encode, ultrafast crf 20 | 0.031 / 0.066 (2.15x) | 0.035 / 0.042 (1.21x) | 0.031 / 0.041 (1.33x) |
+  | 6 | x264 defaults crf 23 | 0.017 / 0.050 (2.85x) | 0.025 / 0.028 (1.14x) | 0.017 / 0.024 (1.38x) |
+  These are dense-device against authors' fp32 rows on one seed and scene, not an attribution to a particular block or operation. Nothing new is missing from the spec's task-1792 batch.
+- **measured 04:55** The Console clip of this scene has arrived (`ROWS/bf16-flicker/fl4-console.txt`, `fl-console.txt`; same 107-frame seed-42 hedgehog first + last case, Console LightX2V's 10 s export, x264 defaults crf 23). Still-area flicker, authors' fp32 / ours / Console in grey levels, with the reference / all-common / own-block selection:
+  | forwards | authors' fp32 | ours | Console LightX2V |
+  | --- | --- | --- | --- |
+  | 4 | 0.028 / 0.050 / 0.028 | 0.067 (2.38x) / 0.071 (1.43x) / 0.052 (1.85x) | 0.100 (3.55x) / 0.087 (1.75x) / 0.087 (3.09x) |
+  | 6 | 0.017 / 0.037 / 0.017 | 0.050 (2.85x) / 0.045 (1.24x) / 0.024 (1.38x) | 0.095 (5.45x) / 0.086 (2.35x) / 0.087 (5.01x) |
+  Console's own-block figure is the applicable comparison; the other selections depend on which clip picks the blocks.
+- **not found 00:50, closed 04:55** A TT Console clip of this first + last scene to set beside those flicker rows (T/t1792/NOTES.md). The Console rows of task 1736 above are from that task's own request.
 - **not found** A hedgehog clip with a voice reference. FastH3's voice clips (tasks 1808, 1841) use a speaker's picture (/home/smarton/fasth3/tt-metal/tt-project/t1808/NOTES.md:32). Looked in: tt-project t1517, t1713, t1736, t1792, t1808, t1841 and P/flash*.
 
 ## First + last with a voice reference: what exists and what is missing
@@ -572,7 +608,8 @@ The hedgehog case is `ex4` (long prompt) or `ex4s` (short prompt). P = `/home/sm
   - **not found 00:50** The hedgehog first + last rows without a reference against the authors' render (task 1792,
     item j). **measured 01:32** The 4-step latent and velocity rows arrived (item j); the 4-step clip and
     flicker rows and the 6-step rows remain missing. **measured 01:37** The 6-step rows of forwards 1 and 2
-    arrived (item j); forwards 3-6 and both clips' flicker rows remain missing.
+    arrived (item j); forwards 3-6 and both clips' flicker rows remain missing. **measured 04:55** The complete
+    4-step and 6-step rows and all named flicker tables are now in item j; this item is closed.
 
 ## Still to come (added here as results land; times PST 12-14 from the tasks' own notes, all **guess**)
 
@@ -588,7 +625,9 @@ on ltx-rt (item g).
   CPU lock at 03:36 PST (`rows/fl4-watch.log`).
   6-step rows of forwards 1 and 2 arrived at 01:30 PST (**measured 01:37**, item j). New times (**guess 01:37**,
   task 1792's line of 01:30 PST): 4-step clip and flicker rows about 03:20, 03:40 at the latest; 6-step forwards
-  3-6 by about 03:25, its clip and flicker rows after the decode, about 04:00-04:30.
+  3-6 by about 03:25, its clip and flicker rows after the decode, about 04:00-04:30. **measured 04:55** All of the
+  4-step and 6-step forward, decoded-clip and same-encode flicker files named in the spec have arrived; item j has
+  the complete rows. This waiting item is closed.
 - FastH3 task 1843: the forward-2 per-block table and fed-input arm arrived and are in item a (**measured 01:35**,
   task 1869). Still out (**guess 01:35**): forward 1 at HiFi4 with half-block points (broker job 096) and the
   six-forward bf16 control about 02:30, later if a re-timing job pauses that render. Task 1843 sends them to
@@ -609,12 +648,15 @@ on ltx-rt (item g).
   development timings (item c). **measured 03:00** Its R1 Flash rows arrived at 02:49 PST and are in item c;
   they are not clean under the under-8 rule because of other projects' CPU load on yyz2-d30u08. R2-R4 continue in task 1868.
 - **measured 03:45** LightX2V's two forward-1 device dumps of task 1876 have arrived: broker jobs 147 (our prompt rows,
-  108 s) and 152 (the authors' prompt rows, 84 s) on yyz2-d26u08, tree bd5ff4ccf50e, both rc 0. Each `DONE-f1`
+  108 s) and 152 (the authors' prompt rows, 84 s) on yyz2-d30u08 (**host corrected 04:55**; the authors' CPU runs
+  are on yyz2-d26u08), tree bd5ff4ccf50e, both rc 0. Each `DONE-f1`
   reports 62 of 62 points, 50 block files, no missing points and no errors. Small files are under
   `/home/smarton/fasth3/data/lightx2v-block-read/dev/dev-f1/` and `dev-f1-ptext/`; use job 152's dump for the
   authors'-input comparison (tt-project/t1876/NOTES-B.md). The authors' fp32 and bf16 runs are in progress on
   yyz2-d26u08 (task 1876 NOTES-A at 03:04 PST); **not found 03:45**: no per-block comparison yet. The verdict on
-  whether this matches Flash therefore remains pending, and no device job was run for this hand-over.
+  whether this matches Flash therefore remains pending, and no device job was run for this hand-over. **measured 04:55**
+  The first-block rule verdict and fed-block-0 comparison have since arrived and are in item c; the all-50-block table
+  is still pending.
 - **not found 03:00** The recipe compare `/home/smarton/fasth3/private/flash-handover/SOL-RECIPE-COMPARE.md`: absent at
   02:58 PST; a question task writes it by about 03:40 PST (**guess 03:00**, the estimate in that order).
 - **measured 03:45** That recipe compare has arrived, written by task 1878 at 03:12 PST from records and code (no
@@ -631,7 +673,8 @@ on ltx-rt (item g).
 - **measured 03:45** Task 1877's control-clip compare has arrived and is in item a (PSNR 18.86 dB, PCC 0.8862
   for the authors' bf16 against fp32). Its still-area flicker comparison is **withdrawn 03:40** because the clips
   are different pictures. Task 1883 is measuring blocks still in both clips and each clip's own stillest blocks,
-  with the encode named (`ROWS flash flicker fair:`); no replacement ratio is in yet.
+  with the encode named (`ROWS flash flicker fair:`); no replacement ratio is in yet. **measured 04:55** Those rows
+  have arrived and are in item a: ours 1.05x / authors' bf16 1.01x on blocks still in both at lossless encode.
 - **guess 01:35** The first + last + voice packet that ltx-rt-mac's note 95813a398c618a3c asks for: FastH3 task 1870
   answers it; task 1869 answered the clock part only (item c).
 - FastH3 task 1846: still queued, not begun. Its first step reads task 1843's result and stops if the dense attention

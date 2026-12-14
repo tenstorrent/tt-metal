@@ -1,0 +1,17 @@
+Flash hand-over update 6 is in /home/smarton/fasth3/private/flash-handover/FLASH-HANDOVER.md (04:55 PST 12-14; FastH3 task 1871).
+
+Task 1792's complete first+last rows have arrived, seed 42, 107 frames at 1344x768:
+- 4 dense velocity PCC by forward: 0.9981 / 0.9925 / 0.9911 / 0.9851; final video latent PCC/error 0.9849 / 17.35%. Sparse forwards 2-3: 0.9981 / 0.9876 / 0.9873 / 0.9788; final 0.9781 / 20.89%. Sparse 2-4: final 0.9776 / 21.15%.
+- 6 dense: 0.9978 / 0.9927 / 0.9909 / 0.9891 / 0.9857 / 0.9761; final 0.9816 / 19.13%. Sparse 2-4: final 0.9738 / 22.90%; sparse 3-6: final 0.9787 / 20.60%. The complete table, including final audio and sparse per-forward rows, is in item j.
+- Decoded luma PSNR/PCC against the authors' fp32: 4 dense 25.52 dB / 0.9568, sparse 2-3 23.92 / 0.9395, sparse 2-4 23.71 / 0.9385; 6 dense 25.12 / 0.9490, sparse 2-4 23.15 / 0.9309, sparse 3-6 24.55 / 0.9454.
+- Same-encode still-area flicker, lossless, common blocks: 4 dense ours/fp32 1.03x; 6 dense 1.00x. Own-stillest: 1.05x / 1.00x. Encode-dependent CRF tables are in item j. The Console LightX2V comparison has also arrived: own-stillest Console is 0.087 grey levels against ours 0.052 (4 steps) and 0.024 (6 steps), but the clips differ in motion and encode-dependent block selection.
+
+Task 1883's fair-block Flash text comparison: lossless ours/fp32 1.05x common still blocks, 1.09x own stillest; authors' bf16 control 1.01x / 1.02x. The earlier 3.814x / 1.248x ratios remain withdrawn.
+
+Task 1876 LightX2V forward-1 per-block rule: same as Flash, final. Blocks 0-21 all have ours/bf16 video-row ratio >=2 (4.40-10.00). Feeding the authors' block-0 inputs gives 5.896381% error against fp32 versus authors' bf16 0.579358%, ratio 10.18. This matches Flash in where the excess appears, not magnitude (Flash block 0 ratio 3.3); the cause is not identified. All-50-block table remains pending.
+
+Task 1841 arm A has saved its authors' forward-1 dump (watch/rows.txt:2). Its full six-forward render, decoded sound and likeness are not complete. Arm B's measured first-forward PCCs remain video 0.998434, audio 0.993681. Task 1846 remains queued; no landing to add.
+
+No device job or render was made for this hand-over. The update-4 and update-5 texts remain prepared in tt-project/t1871/note5.txt and note6.txt; this worker's outbound-note call is guard-refused, so those replies have not been posted.
+
+[Authored by AI]

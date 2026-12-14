@@ -15,9 +15,11 @@ bs=$(cat "$D/backstop" 2>/dev/null || echo 0)
 new=""
 have() { grep -qxF "$1" "$D/handled.txt" 2>/dev/null; }
 for f in "$ROWS/fl4-forwards.txt" "$ROWS"/bf16-flicker/fl4-*.txt "$ROWS/fl-forwards.txt" \
-         "$ROWS"/bf16-flicker/fl-*.txt "$CMP/halves-f1-hifi4mid-vs-abf16.txt" "$CMP/OK-refend" \
+         "$ROWS"/bf16-flicker/fl-*.txt "$ROWS"/fl*-clip-*.txt \
+         "$CMP/halves-f1-hifi4mid-vs-abf16.txt" "$CMP/OK-refend" \
          "$CLIP" "$RECIPE" "$LIGHT"/*.txt "$LIGHT"/dev/*/DONE-f1 \
-         "$D"/../t1883/* "$D"/../t1876/*TABLE* "$D"/../t1876/*RESULT*; do
+         "$LIGHT"/tables/T-blocks-all.* "$D"/../t1883/RULE.txt "$D"/../t1883/rows/flicker-fair.txt \
+         "$D"/../t1876/*TABLE* "$D"/../t1876/*RESULT*; do
   [ -e "$f" ] || continue
   have "$f" || new="$new $(basename "$f")"
 done

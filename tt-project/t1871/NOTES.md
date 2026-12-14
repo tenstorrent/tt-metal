@@ -1,5 +1,33 @@
 # FastH3 task 1871: add the remaining Flash results to the hand-over file (notes only)
 
+## Run 7367, 04:46-05:02 PST 12-14: update 6
+
+- Read every arrived record named by the probe. Added the complete task-1792 first + last 4-step and 6-step forward,
+  decoded-clip and same-encode flicker rows to item j, plus its arrived Console comparison, closing the not-found
+  Console entry. Checked the raw rows rather than relying on the delegate summaries: the 6-step sparse forwards 3-6
+  video velocity PCC ends 0.9683. The two forwards files record `rows.jsonl ok=True`, DONE and zero sigma-grid gap.
+- Added task 1883's fair-block flicker result to item a: ours / authors' fp32 at lossless encode 1.05x on common
+  still blocks and 1.09x on each clip's own stillest blocks, against authors' bf16 1.01x / 1.02x. The withdrawn
+  3.814x / 1.248x entries remain explicitly withdrawn. Source `tt-project/t1883/rows/flicker-fair.txt`; an assumed
+  `tt-project/t1883/ROWS.txt` does not exist.
+- Added task 1876's scoped verdict to item c: LightX2V hedgehog ex4 seed 44, 107 frames, 1344x768, forward 1,
+  jobs 152/161 rc 0 on yyz2-d30u08 at bd5ff4ccf50e. All 22 available blocks 0-21 have video-row ratio >=2.0
+  (4.40-10.00), so RULE.txt says same as Flash, final. Fed block 0 5.896381% against authors' bf16 0.579358%
+  (10.18x); full video/audio velocity errors 40.022570% / 11.386180% against bf16 14.01% / 4.03%. This identifies
+  the location of the excess, not the same magnitude as Flash (3.3x) and not its cause. All-50-block table is pending.
+- Added task 1841 arm A progress only: `watch/rows.txt:2`, forward00 saved 04:20:51 PST, 61,584,273 bytes. Its
+  six-forward render, decode and likeness remain pending. Arm B's measured forward-1 comparison is already in item b.
+- `git fetch origin ltx-rt` still gives cfce12888e58. `ttp task FastH3 show 1846`: still queued; no landing added.
+- Updated the main file with targeted edits, preserving the other tasks' history. Sync and `cmp` its t1858 copy;
+  commit only t1858/FLASH-HANDOVER.md and t1871 paths. No device job, render, code change, push or notification.
+- Next wait: LightX2V all-50-block table about 06:10 PST (task 1876's estimate), then arm A's long render.
+  notbefore/backstop set for the next batch. Prepared `note7.txt` for the allowed sender; `note5.txt` and `note6.txt`
+  from the earlier runs are still unposted because this worker's outbound-note call is guard-refused.
+- Corrected an older entry and prepared reply's host: jobs 147/152 were on yyz2-d30u08, not d26u08; the authors'
+  fp32/bf16 CPU runs are on d26u08. The old pending entry now labels the correction rather than silently rewriting
+  history. The pending probe no longer treats every task-1883 script/note as an unhandled result and watches the
+  actual all-50-block table and clip-row paths.
+
 ## Run 7341, 03:39-03:50 PST 12-14: update 5
 
 - Spec update of 03:40 PST applied: no 3.81 / 1.25 still-area flicker ratio from task 1877's clip compare is
