@@ -1,0 +1,4 @@
+# t1886: ONE process on the card's file, reference voice, split recipe (2 low + 2 refine), first+last pictures (man).
+# No patch-arm suffix: the tree's own rotary tables. The -w clip (seed 41) is the warm clip, no row and no files.
+# Rows: r3's four (va-s42, va-s43, vb-s43, vb-s44), then the other voice of seeds 44 and 42.
+card ref2va card manfl-10-f2r2-2p-va-s41-w,manfl-10-f2r2-2p-va-s42,manfl-10-f2r2-2p-va-s43,manfl-10-f2r2-2p-vb-s43,manfl-10-f2r2-2p-vb-s44,manfl-10-f2r2-2p-va-s44,manfl-10-f2r2-2p-vb-s42
