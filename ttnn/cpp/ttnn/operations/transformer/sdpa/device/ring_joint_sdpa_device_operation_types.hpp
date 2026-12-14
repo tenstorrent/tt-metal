@@ -50,12 +50,13 @@ struct RingJointSDPAParams {
     // The per-chip padded length N_local is a runtime quantity: the hash ignores it and the kernels take it
     // from one common runtime word. Supported feature set: validate_dynamic_local_n.
     bool dynamic_local_n = false;
-    // The writer packs the heads side by side, output [B, 1, N_local, NH * vDH] (what nlp_concat_heads makes of
-    // [B, NH, N_local, vDH]); non-causal, unbalanced MHA self-attention only, tile-aligned vDH
-    bool output_concat_heads = false;
-    // V arrives as [B, 1, N_local, NHK * vDH], the heads side by side in each row (the QKV projection's v chunk, no
-    // head split); the reader takes head h's columns [h * vDHt, (h + 1) * vDHt). Non-causal, unbalanced MHA
+    // false: output [B, NH, N_local, vDH]. true: the writer packs the heads side by side, output
+    // [B, 1, N_local, NH * vDH] (what nlp_concat_heads makes of the false layout); non-causal, unbalanced MHA
     // self-attention only, tile-aligned vDH
+    bool output_concat_heads = false;
+    // false: V is [B, NHK, N_local, vDH]. true: V arrives as [B, 1, N_local, NHK * vDH], the heads side by side in
+    // each row (the QKV projection's v chunk, no head split); the reader takes head h's columns
+    // [h * vDHt, (h + 1) * vDHt). Non-causal, unbalanced MHA self-attention only, tile-aligned vDH
     bool v_heads_in_row = false;
 
     // We need a constructor, because all_gather_struct is not default initializable.
@@ -280,8 +281,8 @@ inline bool indexed_kv_cache_active(const RingJointSDPAParams& args, const RingJ
 }
 
 // Self-attention with no sliding window, KV-cache path (chunked prefill, indexed cache, KV-pad rotation), attention
-// sink or K / V dtype other than Q's. kv_valid_end needs the metadata path (validate_metadata_tensors), so
-// indexed_kv_cache_active covers it.
+// sink or K / V (joint K / V included) dtype other than Q's. kv_valid_end needs the metadata path
+// (validate_metadata_tensors), so indexed_kv_cache_active covers it.
 inline bool plain_self_attention(const RingJointSDPAParams& args, const RingJointSDPAInputs& tensor_args) {
     const auto dtype = tensor_args.input_q.dtype();
     const auto same_dtype = [dtype](const std::optional<Tensor>& t) { return !t.has_value() || t->dtype() == dtype; };
@@ -289,7 +290,7 @@ inline bool plain_self_attention(const RingJointSDPAParams& args, const RingJoin
            !indexed_kv_cache_active(args, tensor_args) && !kv_pad_rotation_active(args, tensor_args) &&
            !tensor_args.attention_sink.has_value() && tensor_args.input_k.dtype() == dtype &&
            tensor_args.gathered_k.dtype() == dtype && same_dtype(tensor_args.input_v) &&
-           same_dtype(tensor_args.gathered_v);
+           same_dtype(tensor_args.gathered_v) && same_dtype(tensor_args.joint_k) && same_dtype(tensor_args.joint_v);
 }
 
 // Index constants for RingJointSDPAResult vector

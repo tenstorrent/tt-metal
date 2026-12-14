@@ -5944,11 +5944,13 @@ def test_ring_joint_attention_sdpa_concat_heads_and_v_in_row():
 
 # One case per refusal of output_concat_heads, v_heads_in_row, streaming_fp32_dest and ccl_row_sdpa_start_x: (changes
 # to a valid non-causal MHA call, text of that refusal). "v": "row" passes V and its gathered buffer as
-# [B, 1, N, NH * DH], "row_v_only" only V. "x0": the CCL-row start column, "grid" for one past the SDPA grid. "d": the
-# head dim, "chunked": Q half as long as K (chunked prefill), "metadata": pass slot_id and kv_actual_isl_tensor,
-# "sink": an attention sink (its own checks pass: fp32 dest off), "bf8_kv": K, V and their buffers in bf8. The
-# latent-V and missing-V refusals are C++-only (no Python call reaches them): RingJointSdpaCclRowTest covers them.
-# kv_valid_end_tensor never reaches these checks: without the metadata path validate_metadata_tensors refuses it first.
+# [B, 1, N, NH * DH], "row_v_only" only V. "x0": the CCL-row start column, "grid" for one past the SDPA grid,
+# "overlap" for the last all-gather core. "d": the head dim, "chunked": Q half as long as K (chunked prefill),
+# "metadata": pass slot_id and kv_actual_isl_tensor, "sink": an attention sink (its own checks pass: fp32 dest off),
+# "bf8_kv": K, V and their buffers in bf8, "bf8_joint": the replicated joint K and V in bf8 (no other check reads their
+# dtype on the causal path). The latent-V and missing-V refusals are C++-only (no Python call reaches them):
+# RingJointSdpaCclRowTest covers them. kv_valid_end_tensor never reaches these checks: without the metadata path
+# validate_metadata_tensors refuses it first.
 OPT_IN_REFUSALS = {
     "concat_joint": ({"output_concat_heads": True, "joint": True}, "output_concat_heads: no joint inputs"),
     "concat_sliding": (
@@ -5966,6 +5968,7 @@ OPT_IN_REFUSALS = {
         "output_concat_heads: self-attention only",
     ),
     "concat_causal": ({"output_concat_heads": True, "is_causal": True}, "output_concat_heads: non-causal, unbalanced"),
+    "concat_gqa": ({"output_concat_heads": True, "gqa": True}, "output_concat_heads: non-causal, unbalanced"),
     "concat_sink": ({"output_concat_heads": True, "sink": True}, "output_concat_heads: self-attention only"),
     "concat_head_dim_80": (
         {"output_concat_heads": True, "d": 80},
@@ -5997,6 +6000,7 @@ OPT_IN_REFUSALS = {
         "v_heads_in_row: the head dim must be a multiple",
     ),
     "in_row_head_major_v": ({"v_heads_in_row": True}, "v_heads_in_row: V must be [B, 1, N, NH * DH]"),
+    "in_row_gqa": ({"v_heads_in_row": True, "v": "row", "gqa": True}, "v_heads_in_row: V must be [B, 1, N, NH * DH]"),
     "in_row_head_major_buffer": ({"v_heads_in_row": True, "v": "row_v_only"}, "the gathered V buffer must have V's"),
     "in_row_dynamic_local_n": (
         {"v_heads_in_row": True, "v": "row", "dynamic_local_n": True},
@@ -6053,8 +6057,9 @@ OPT_IN_REFUSALS = {
     ),
     "ccl_row_column_major": ({"x0": 4, "column_major": True}, "needs the all-gather on the row right below"),
     "ccl_row_start_past_grid": ({"x0": "grid"}, "and a start column < grid.x"),
-    "ccl_row_overlap": ({"x0": 3}, "overlaps the"),
+    "ccl_row_overlap": ({"x0": "overlap"}, "overlaps the"),
     "ccl_row_gqa": ({"x0": 4, "gqa": True}, "ccl_row_sdpa_start_x supports neither K split"),
+    "ccl_row_k_splits": ({"x0": 4, "k_splits": 2}, "ccl_row_sdpa_start_x supports neither K split"),
     "ccl_row_dynamic_local_n": (
         {"x0": 4, "dynamic_local_n": True},
         "ccl_row_sdpa_start_x does not support dynamic_local_n, cross attention, the KV-cache paths",
@@ -6073,6 +6078,10 @@ OPT_IN_REFUSALS = {
     ),
     "ccl_row_sink": (
         {"x0": 4, "sink": True},
+        "ccl_row_sdpa_start_x does not support dynamic_local_n, cross attention, the KV-cache paths",
+    ),
+    "ccl_row_causal_bf8_joint": (
+        {"x0": 4, "is_causal": True, "joint": True, "bf8_joint": True},
         "ccl_row_sdpa_start_x does not support dynamic_local_n, cross attention, the KV-cache paths",
     ),
 }
@@ -6136,7 +6145,11 @@ class TestRingJointSdpaOptInRefusals:
         joint = [None] * 3
         if change.get("joint"):
             replicate = ttnn.ReplicateTensorToMesh(mesh_device)
-            joint = [to_device(fa_rand(BATCH_SIZE, nh, 32, d), None, None, replicate) for nh in (nhq, nhkv, nhkv)]
+            joint_kv_dtype = ttnn.bfloat8_b if change.get("bf8_joint") else ttnn.bfloat16
+            joint = [
+                to_device(fa_rand(BATCH_SIZE, nh, 32, d), None, None, replicate, dtype)
+                for nh, dtype in ((nhq, ttnn.bfloat16), (nhkv, joint_kv_dtype), (nhkv, joint_kv_dtype))
+            ]
         logical_n = sq
         if change.get("dynamic_local_n"):
             logical_n = ttnn.from_torch(
@@ -6163,7 +6176,7 @@ class TestRingJointSdpaOptInRefusals:
             k_splits=change.get("k_splits", 1),
             matmul_math_fidelity=change.get("matmul_math_fidelity"),
             streaming_fp32_dest=change.get("streaming_fp32_dest", False),
-            ccl_row_sdpa_start_x=grid[0] if x0 == "grid" else x0,
+            ccl_row_sdpa_start_x={"grid": grid[0], "overlap": 2 * runtime.num_links - 1}.get(x0, x0),
         )
         with expect_error(RuntimeError, re.escape(message)):
             ttnn.transformer.ring_joint_scaled_dot_product_attention(
