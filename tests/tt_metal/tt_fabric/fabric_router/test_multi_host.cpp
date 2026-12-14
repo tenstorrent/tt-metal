@@ -3,9 +3,9 @@
 // SPDX-License-Identifier: Apache-2.0
 
 #include <gtest/gtest.h>
-#include <tt-metalium/experimental/fabric/control_plane.hpp>
+#include "tt_metal/fabric/control_plane.hpp"
 #include <tt-metalium/experimental/fabric/mesh_graph.hpp>
-#include <tt-metalium/experimental/fabric/topology_mapper.hpp>
+#include "tt_metal/fabric/topology_mapper.hpp"
 #include <algorithm>
 #include <array>
 #include <cstdint>
@@ -26,7 +26,7 @@
 #include <tt-metalium/vocabulary/mesh_coord.hpp>
 #include "impl/context/metal_context.hpp"
 #include "tt_metal/fabric/fabric_host_utils.hpp"
-#include <tt-metalium/experimental/fabric/physical_system_descriptor.hpp>
+#include "tt_metal/fabric/physical_system_descriptor.hpp"
 #include <tt-metalium/execution/slow_dispatch.hpp>
 #include <tt-metalium/mesh/multihost/distributed_context.hpp>
 #include <hostdevcommon/fabric_common.h>

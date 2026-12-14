@@ -54,6 +54,11 @@ tt::tt_metal::TensorSpec p2p_compute_intermediate_tensor_spec(
     const MeshCoordinate& receiver_coord,
     const MeshCoordinate& sender_coord,
     const ::ttnn::ccl::Topology topology) {
+    // A transfer between devices packetizes the intermediate by the input device's L1 alignment, and this runs outside
+    // any device op's input validation.
+    TT_FATAL(
+        receiver_coord == sender_coord || input_tensor.device() != nullptr,
+        "p2p_compute_intermediate_tensor_spec requires an allocated device tensor");
     PointToPointOp::operation_attributes_t attrs{receiver_coord, sender_coord, topology, input_tensor.tensor_spec()};
     PointToPointOp::tensor_args_t tensors{input_tensor, std::nullopt, std::nullopt};
 
