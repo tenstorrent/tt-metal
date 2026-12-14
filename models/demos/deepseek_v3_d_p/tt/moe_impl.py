@@ -68,7 +68,7 @@ def moe_impl_of(model=None, moe_impl: Optional[str] = None) -> str:
     return choice
 
 
-_SCORE_FUNCS = {"sigmoid": "Sigmoid", "sqrtsoftplus": "SqrtSoftplus"}
+_SCORE_FUNCS = {"sigmoid": "Sigmoid", "sqrtsoftplus": "SqrtSoftplus", "softmax": "Softmax"}
 
 
 def _expert_activation(cfg, name: str):

@@ -683,10 +683,14 @@ from ttnn.operations.transformer import (
     ChunkGdnFusedProgramConfig,
     ChunkGdnWyInverse,
     FusedRecurrentGdnProgramConfig,
+    FusedRecurrentGdnGeometry,
+    fused_recurrent_gated_delta_rule_geometry,
 )
 
 transformer.SparseKVFormat = SparseKVFormat
 transformer.FusedRecurrentGdnProgramConfig = FusedRecurrentGdnProgramConfig
+transformer.FusedRecurrentGdnGeometry = FusedRecurrentGdnGeometry
+transformer.fused_recurrent_gated_delta_rule_geometry = fused_recurrent_gated_delta_rule_geometry
 
 QkvCausalConv1dSiluProgramConfig = ttnn._ttnn.operations.experimental.kda.QkvCausalConv1dSiluProgramConfig
 

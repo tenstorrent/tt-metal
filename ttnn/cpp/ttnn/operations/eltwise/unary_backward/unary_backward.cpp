@@ -837,26 +837,21 @@ std::vector<Tensor> acosh_bw(
     float t_nan = props.sfpu_nan();
     float t_inf = props.sfpu_inf();
 
+    Tensor is_pole = ttnn::eq(in_sq, 1.0f, std::nullopt, output_mem_config);
+    Tensor is_nan = ttnn::logical_or(
+        ttnn::lt(in_sq, 1.0f, std::nullopt, output_mem_config),
+        ttnn::logical_and(is_pole, ttnn::eqz(grad, output_mem_config), std::nullopt, output_mem_config),
+        std::nullopt,
+        output_mem_config);
+
     Tensor check_condition =
         ttnn::multiply(ttnn::signbit(grad, output_mem_config), -1.0f, std::nullopt, output_mem_config);
 
     grad_a = ttnn::where(
-        ttnn::logical_or(
-            ttnn::lt(in_sq, 1.0f, std::nullopt, output_mem_config),
-            ttnn::logical_and(
-                ttnn::eq(input, 1.0f, std::nullopt, output_mem_config),
-                ttnn::eqz(grad, output_mem_config),
-                std::nullopt,
-                output_mem_config),
-            std::nullopt,
-            output_mem_config),
+        is_nan,
         t_nan,
         ttnn::where(
-            ttnn::logical_and(
-                ttnn::le(input, 1.0f, std::nullopt, output_mem_config),
-                ttnn::ge(input, -1.0f, std::nullopt, output_mem_config),
-                std::nullopt,
-                output_mem_config),
+            is_pole,
             ttnn::multiply(
                 ttnn::add(
                     check_condition, ttnn::eqz(check_condition, output_mem_config), std::nullopt, output_mem_config),
@@ -2162,34 +2157,68 @@ std::vector<Tensor> repeat_bw(
     const std::optional<MemoryConfig>& output_mem_config) {
     std::vector<Tensor> grad_tensor;
 
-    auto shape_wh = input.padded_shape();
-    TT_FATAL(shape_wh[0] == 1, "Input shape[0] must be 1 but got {}", shape_wh[0]);
-    // With no memory config the sum follows the input's: the grad's config was built for the larger grad shape and may
-    // not fit the result (a width-sharded grad fails).
-    const auto sum_output_mem_config = output_mem_config.value_or(input.memory_config());
-    // input.padded_shape()[0]
-    // If repeat shape has 0's, it returns zeros of given input
+    const auto& input_shape = input.logical_shape();
+    TT_FATAL(input_shape[0] == 1, "Input shape[0] must be 1 but got {}", input_shape[0]);
+    // With no memory config the result follows the input's; the grad's config may not fit the reduced result.
+    const auto out_mem_config = output_mem_config.value_or(input.memory_config());
+    // A 0 in the repeat shape yields zeros of the input's shape.
     if (shape[0] == 0 || shape[1] == 0 || shape[2] == 0 || shape[3] == 0) {
         Tensor zero_tensor = ttnn::zeros_like(input, input.dtype(), input.layout(), std::nullopt, output_mem_config);
         grad_tensor.emplace_back(zero_tensor);
         return grad_tensor;
     }
-    // The gradient has the input's dtype.
-    const auto sum_to_input = [&](int dim) {
-        Tensor result = ttnn::sum(grad, dim, /*keepdim=*/true, sum_output_mem_config);
-        return result.dtype() == input.dtype() ? result
-                                               : ttnn::typecast(result, input.dtype(), sum_output_mem_config);
+    // repeat tiles the axis into shape[dim] blocks of the input's extent; the gradient sums those blocks.
+    const auto block_sum = [&](int dim) {
+        const uint32_t repeats = shape[dim];
+        const uint32_t extent = input_shape[dim];
+        const auto& grad_shape = grad.logical_shape();
+        Tensor result;
+        if (extent == 1) {
+            // extent 1: the block sum is the whole-axis reduction (one higher-precision op).
+            result = ttnn::sum(grad, dim, /*keepdim=*/true, out_mem_config);
+        } else if (dim == 1) {
+            // Batch-dim repeat: splitting the axis into [repeats, extent] is a view, so reduce it in one op.
+            const ttnn::Shape split({repeats, extent, grad_shape[2], grad_shape[3]});
+            result = ttnn::sum(ttnn::reshape(grad, split), 0, /*keepdim=*/true, out_mem_config);
+        } else {
+            // Tile-dim repeat: sum the result-sized blocks, casting each to fp32 so the running sum does not drift.
+            const auto step = ttsl::SmallVector<std::uint32_t>({1, 1, 1, 1});
+            for (uint32_t block = 0; block < repeats; ++block) {
+                ttsl::SmallVector<std::uint32_t> start = {0, 0, 0, 0};
+                ttsl::SmallVector<std::uint32_t> end = {grad_shape[0], grad_shape[1], grad_shape[2], grad_shape[3]};
+                start[dim] = block * extent;
+                end[dim] = (block + 1) * extent;
+                Tensor slice = ttnn::typecast(
+                    ttnn::slice(grad, start, end, step, out_mem_config), DataType::FLOAT32, out_mem_config);
+                result = block == 0 ? slice : ttnn::add(result, slice, std::nullopt, out_mem_config);
+            }
+        }
+        return result.dtype() == input.dtype() ? result : ttnn::typecast(result, input.dtype(), out_mem_config);
     };
     if (shape[0] > 1) {
         TT_FATAL(shape[1] == 1 && shape[2] == 1 && shape[3] == 1, "repeat[1], [2], [3] should be 1");
-        grad_tensor.emplace_back(sum_to_input(0));
+        grad_tensor.emplace_back(block_sum(0));
         return grad_tensor;
     }
     if (shape[1] > 1) {
         TT_FATAL(shape[0] == 1 && shape[2] == 1 && shape[3] == 1, "repeat[0], [2], [3] should be 1");
-        grad_tensor.emplace_back(sum_to_input(1));
+        grad_tensor.emplace_back(block_sum(1));
         return grad_tensor;
     }
+    if (shape[2] > 1) {
+        TT_FATAL(shape[0] == 1 && shape[1] == 1 && shape[3] == 1, "repeat[0], [1], [3] should be 1");
+        grad_tensor.emplace_back(block_sum(2));
+        return grad_tensor;
+    }
+    if (shape[3] > 1) {
+        TT_FATAL(shape[0] == 1 && shape[1] == 1 && shape[2] == 1, "repeat[0], [1], [2] should be 1");
+        grad_tensor.emplace_back(block_sum(3));
+        return grad_tensor;
+    }
+    // No repeat: the gradient already has the input's shape; honor the requested memory config and dtype.
+    Tensor result = grad.memory_config() == out_mem_config ? grad : ttnn::to_memory_config(grad, out_mem_config);
+    grad_tensor.emplace_back(
+        result.dtype() == input.dtype() ? result : ttnn::typecast(result, input.dtype(), out_mem_config));
     return grad_tensor;
 }
 
@@ -2278,15 +2307,17 @@ std::vector<Tensor> prod_bw(
     }
 
     // all_dimensions = False
-    Tensor updated_grad = prod_result;
+    // Default to grad so a keepdim-shaped grad that skips the block below multiplies in the incoming
+    // gradient instead of prod_result (which would square it and drop the gradient).
+    Tensor updated_grad = grad;
     auto step = ttsl::SmallVector<std::uint32_t>({1, 1, 1, 1});
-    if (prod_result.logical_shape() != grad.padded_shape()) {
+    if (prod_result.logical_shape() != grad.logical_shape()) {
         if (*dim == 3 || *dim == -1) {
             ttsl::SmallVector<std::int64_t> after_permute_dims = {0, 3, 1, 2};
             Tensor required = ttnn::permute(grad, after_permute_dims, output_mem_config);
             ttsl::SmallVector<std::uint32_t> start_index = {0, 0, 0, 0};
             ttsl::SmallVector<std::uint32_t> end_index = {
-                grad.padded_shape()[0], 1, grad.padded_shape()[1], grad.padded_shape()[2]};
+                grad.logical_shape()[0], 1, grad.logical_shape()[1], grad.logical_shape()[2]};
             Tensor new_slice_tensor = ttnn::slice(required, start_index, end_index, step, std::nullopt);
             after_permute_dims = {0, 2, 3, 1};
             updated_grad = ttnn::permute(new_slice_tensor, after_permute_dims, output_mem_config);
@@ -2300,7 +2331,7 @@ std::vector<Tensor> prod_bw(
             Tensor required = ttnn::permute(grad, after_permute_dims, output_mem_config);
             ttsl::SmallVector<std::uint32_t> start_index = {0, 0, 0, 0};
             ttsl::SmallVector<std::uint32_t> end_index = {
-                grad.padded_shape()[0], 1, grad.padded_shape()[1], grad.padded_shape()[3]};
+                grad.logical_shape()[0], 1, grad.logical_shape()[1], grad.logical_shape()[3]};
             Tensor new_slice_tensor = ttnn::slice(required, start_index, end_index, step, std::nullopt);
             updated_grad = ttnn::permute(new_slice_tensor, after_permute_dims, output_mem_config);
             if (updated_grad.layout() == Layout::ROW_MAJOR) {
@@ -2371,7 +2402,7 @@ std::vector<Tensor> prod_bw(
         if (per_element.padded_shape()[1] % 32 != 0) {
             ttsl::SmallVector<std::uint32_t> start_index = {0, 0, 0, 0};
             ttsl::SmallVector<std::uint32_t> end_index = {
-                input.padded_shape()[0], input.padded_shape()[1], input.padded_shape()[2], input.padded_shape()[3]};
+                input.logical_shape()[0], input.logical_shape()[1], input.logical_shape()[2], input.logical_shape()[3]};
             auto step = ttsl::SmallVector<std::uint32_t>({1, 1, 1, 1});
             grad_result = ttnn::slice(result, start_index, end_index, step, std::nullopt);
         }
@@ -2420,7 +2451,7 @@ std::vector<Tensor> prod_bw(
     if (per_element.padded_shape()[0] % 32 != 0) {
         ttsl::SmallVector<std::uint32_t> start_index = {0, 0, 0, 0};
         ttsl::SmallVector<std::uint32_t> end_index = {
-            input.padded_shape()[0], input.padded_shape()[1], input.padded_shape()[2], input.padded_shape()[3]};
+            input.logical_shape()[0], input.logical_shape()[1], input.logical_shape()[2], input.logical_shape()[3]};
         grad_result = ttnn::slice(result, start_index, end_index, step, std::nullopt);
     }
     grad_tensor.emplace_back(grad_result);

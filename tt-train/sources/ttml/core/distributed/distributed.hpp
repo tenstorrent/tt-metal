@@ -65,6 +65,10 @@ void set_placements_per_axis(
 // Relabels `grad`, a gradient of `parameter`, on the mesh axes `parameter` is sharded on.
 void label_grad_like_parameter_shards(const ttnn::Tensor& parameter, ttnn::Tensor& grad);
 
+// Relabels `output` as sharded on `output_dim` on each mesh axis where `input` is sharded on `input_dim`; both dims
+// count from the end. Ops call it where ttnn copies an input's shard dim to an output whose dims differ.
+void relabel_output_shard_dim(const ttnn::Tensor& input, int input_dim, ttnn::Tensor& output, int output_dim);
+
 // Averages every parameter's gradient along the mesh axes the parallelism context reduces (context parallel, then
 // data parallel), skipping for each parameter any axis it is sharded on (see is_sharded_on_axis), summing in
 // `reduce_dtype` as synchronize_tensor does. Unset takes the training config's precision.reduce_dtype

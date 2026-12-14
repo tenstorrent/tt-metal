@@ -8,15 +8,13 @@
 #include "kernels/conv3d_gather_tuning.hpp"
 #include "ttnn/kernel_lib/mcast/host/mcast.hpp"
 #include <tt-metalium/utils/math.hpp>
-#include <tt-metalium/workload/legacy/circular_buffer_constants.h>
 #include <tt-metalium/data_formats/tile_constants.hpp>
-#include <tt-metalium/workload/legacy/program_descriptors.hpp>
 #include "ttnn/operations/core/compute_kernel/compute_kernel_config.hpp"
+#include "ttnn/operations/core/data_movement_kernel/datamovement_kernel_config.hpp"
 #include "ttnn/operations/cb_utils.hpp"
 #include "ttnn/operations/data_movement/pad/pad.hpp"
 #include <algorithm>
 #include <array>
-#include <tt-metalium/workload/legacy/tensor_accessor_args.hpp>
 #include <tt-metalium/experimental/mesh_device_properties.hpp>
 #include <hostdevcommon/common_values.hpp>
 
@@ -252,17 +250,9 @@ Conv3dL1Plan select_l1_plan(const Conv3dParams& operation_attributes, const Conv
         derive_cb_geometry(operation_attributes, tensor_args), conv3d_l1_cb_budget(tensor_args.input_tensor.device()));
 }
 
-tt::tt_metal::ProgramDescriptor Conv3dProgramFactory::create_descriptor(
+ttnn::device_operation::ProgramArtifacts Conv3dProgramFactory::create_program_artifacts(
     const Conv3dParams& operation_attributes, const Conv3dInputs& tensor_args, Tensor& tensor_return_value) {
-    using tt::tt_metal::CBDescriptor;
-    using tt::tt_metal::CBFormatDescriptor;
-    using tt::tt_metal::ComputeConfigDescriptor;
-    using tt::tt_metal::DataMovementConfigDescriptor;
-    using tt::tt_metal::KernelDescriptor;
-    using tt::tt_metal::ProgramDescriptor;
-    using tt::tt_metal::ReaderConfigDescriptor;
-    using tt::tt_metal::SemaphoreDescriptor;
-    using tt::tt_metal::WriterConfigDescriptor;
+    using namespace tt::tt_metal;
 
     const auto& input_tensor = tensor_args.input_tensor;
     const auto& weight_tensor = tensor_args.weight_tensor;
@@ -272,7 +262,6 @@ tt::tt_metal::ProgramDescriptor Conv3dProgramFactory::create_descriptor(
     // Extract config from operation_attributes
     const auto& config = operation_attributes.config;
     const auto& compute_kernel_config = operation_attributes.compute_kernel_config;
-    ProgramDescriptor desc;
 
     // The CB sizes and the L1 plan. Both follow from the attributes, the tensor specs and the device
     // configuration, like the program cache key, so a cached program is the one this call would build.
@@ -381,8 +370,35 @@ tt::tt_metal::ProgramDescriptor Conv3dProgramFactory::create_descriptor(
     log_debug(tt::LogOp, "Matmul M_t: {}", matmul_M_t);
     log_debug(tt::LogOp, "Matmul K_t: {}", matmul_K_t);
     log_debug(tt::LogOp, "Matmul N_t: {}", matmul_N_t);
-    // Create circular buffers for vol2col, weights, bias and matmul intermediates
-    uint32_t next_cb_index = tt::CBIndex::c_0;
+
+    // ---- Resource names ----
+    const DFBSpecName VOL2COL_RM{"vol2col_rm"};
+    const DFBSpecName VOL2COL_TILED{"vol2col_tiled"};
+    const DFBSpecName WEIGHT_TILED{"weight_tiled"};
+    const DFBSpecName INTERM{"interm"};
+    const DFBSpecName RESULT_RM{"result_rm"};
+    const DFBSpecName REDUCTION{"reduction"};
+    const DFBSpecName PARTIALS_READY{"partials_ready"};
+    const DFBSpecName WORKER_ACK{"worker_ack"};
+    const DFBSpecName REDUCTION_ACC{"reduction_acc"};
+    const DFBSpecName BIAS_TILED{"bias_tiled"};
+    const DFBSpecName X_HI{"x_hi"};
+    const DFBSpecName X_LO{"x_lo"};
+    const DFBSpecName WEIGHT_LO_TILED{"weight_lo_tiled"};
+    const ScratchpadSpecName DRAM_READ_SCRATCH{"dram_read_scratch"};
+    const ScratchpadSpecName PAD_OFFSET_SCRATCH{"pad_offset_scratch"};
+    const ScratchpadSpecName INPUT_SHARD{"input_shard"};
+    const SemaphoreSpecName REDUCTION_SEM{"reduction"};
+    const TensorParamName INPUT{"input"};
+    const TensorParamName HALO{"halo"};
+    const TensorParamName PAD_OFFSET{"pad_offset"};
+    const TensorParamName OUTPUT{"output"};
+    const TensorParamName WEIGHT{"weight"};
+    const TensorParamName BIAS{"bias"};
+    const TensorParamName WEIGHT_LO{"weight_lo"};
+    const KernelSpecName READER{"reader"};
+    const KernelSpecName COMPUTE{"compute"};
+    const KernelSpecName WRITER{"writer"};
 
     // Fused tilize+matmul: compute tilizes row-by-row but batches out_subblock_h tile-rows before each matmul
     // call, so vol2col_tiled needs out_subblock_h*K_t tiles instead of the full M_t*K_t. The page counts, the
@@ -392,156 +408,90 @@ tt::tt_metal::ProgramDescriptor Conv3dProgramFactory::create_descriptor(
     const bool use_fp32_partials = geometry.use_fp32_partials;
     auto partial_data_format = use_fp32_partials ? tt::DataFormat::Float32 : data_format;
     const uint32_t partial_tile_size = geometry.partial_tile_size;
-
-    uint32_t cb_vol2col_rm_id = next_cb_index++;
-    desc.cbs.push_back(CBDescriptor{
-        .total_size = vol2col_rm_pages * padded_patch_size_bytes,
-        .core_ranges = CoreRangeSet(core_grid),
-        .format_descriptors = {{CBFormatDescriptor{
-            .buffer_index = static_cast<uint8_t>(cb_vol2col_rm_id),
-            .data_format = data_format,
-            .page_size = padded_patch_size_bytes,
-        }}},
-    });
-
-    uint32_t cb_vol2col_tiled_id = next_cb_index++;
-    desc.cbs.push_back(CBDescriptor{
-        .total_size = out_subblock_h * matmul_K_t * tile_size,
-        .core_ranges = CoreRangeSet(core_grid),
-        .format_descriptors = {{CBFormatDescriptor{
-            .buffer_index = static_cast<uint8_t>(cb_vol2col_tiled_id),
-            .data_format = data_format,
-            .page_size = tile_size,
-        }}},
-    });
-
-    uint32_t cb_weight_tiled_id = next_cb_index++;
-    desc.cbs.push_back(CBDescriptor{
-        .total_size = matmul_K_t * matmul_N_t * tile_size,
-        .core_ranges = CoreRangeSet(core_grid),
-        .format_descriptors = {{CBFormatDescriptor{
-            .buffer_index = static_cast<uint8_t>(cb_weight_tiled_id),
-            .data_format = data_format,
-            .page_size = tile_size,
-        }}},
-    });
-
-    uint32_t cb_matmul_interm_tiled_id = next_cb_index++;
-    desc.cbs.push_back(CBDescriptor{
-        .total_size = matmul_M_t * matmul_N_t * partial_tile_size,
-        .core_ranges = CoreRangeSet(core_grid),
-        .format_descriptors = {{CBFormatDescriptor{
-            .buffer_index = static_cast<uint8_t>(cb_matmul_interm_tiled_id),
-            .data_format = partial_data_format,
-            .page_size = partial_tile_size,
-        }}},
-    });
+    const uint32_t output_tiles = matmul_M_t * matmul_N_t;
+    const bool has_reduction = C_in_num_blocks > 1;
+    const bool use_reduction_acc = use_fp32_partials && use_fp32_exact;
 
     // NOTE: Most kernels create RM CB with tile_size pages and num_tile number of pages.
-    // Using stick pages led to PCC issues.
-    uint32_t cb_matmul_result_rm_id = next_cb_index++;
-    desc.cbs.push_back(CBDescriptor{
-        // untilize will write padded rows, so this must be sized to avoid overflowing CB
-        .total_size = matmul_M_t * matmul_N_t * tile_size,
-        .core_ranges = CoreRangeSet(core_grid),
-        .format_descriptors = {{CBFormatDescriptor{
-            .buffer_index = static_cast<uint8_t>(cb_matmul_result_rm_id),
-            .data_format = data_format,
-            .page_size = tile_size,
-        }}},
-    });
-
-    uint32_t cb_reduction_tiled_id =
-        32;  // Invalid value for cb index since there is only 32 of them and the indices go from 0 to 31
-    uint32_t cb_worker_ack_back_id =
-        32;  // Invalid value for cb index since there is only 32 of them and the indices go from 0 to 31
-    if (C_in_num_blocks > 1) {
+    // Using stick pages led to PCC issues. untilize writes padded rows, so result_rm holds whole tiles.
+    Group<DataflowBufferSpec> dataflow_buffers = {
+        {.unique_id = VOL2COL_RM,
+         .entry_size = padded_patch_size_bytes,
+         .num_entries = vol2col_rm_pages,
+         .data_format_metadata = data_format},
+        {.unique_id = VOL2COL_TILED,
+         .entry_size = tile_size,
+         .num_entries = out_subblock_h * matmul_K_t,
+         .data_format_metadata = data_format},
+        {.unique_id = WEIGHT_TILED,
+         .entry_size = tile_size,
+         .num_entries = matmul_K_t * matmul_N_t,
+         .data_format_metadata = data_format},
+        {.unique_id = INTERM,
+         .entry_size = partial_tile_size,
+         .num_entries = output_tiles,
+         .data_format_metadata = partial_data_format,
+         .advanced_options = {.alias_with = has_reduction ? Group<DFBSpecName>{PARTIALS_READY} : Group<DFBSpecName>{}}},
+        {.unique_id = RESULT_RM,
+         .entry_size = tile_size,
+         .num_entries = output_tiles,
+         .data_format_metadata = data_format},
+    };
+    if (has_reduction) {
         // Multi-core reduction step: each core computes a partial sum, then they reduce
         // Use same format as partials CB so reduction adds matching formats
-        cb_reduction_tiled_id = next_cb_index++;
-        desc.cbs.push_back(CBDescriptor{
-            .total_size = matmul_M_t * matmul_N_t * partial_tile_size,
-            .core_ranges = CoreRangeSet(core_grid),
-            .format_descriptors = {{CBFormatDescriptor{
-                .buffer_index = static_cast<uint8_t>(cb_reduction_tiled_id),
-                .data_format = partial_data_format,
-                .page_size = partial_tile_size,
-            }}},
-        });
-
-        cb_worker_ack_back_id = next_cb_index++;
-        desc.cbs.push_back(CBDescriptor{
-            .total_size = tile_size,
-            .core_ranges = CoreRangeSet(core_grid),
-            .format_descriptors = {{CBFormatDescriptor{
-                .buffer_index = static_cast<uint8_t>(cb_worker_ack_back_id),
-                .data_format = data_format,
-                .page_size = tile_size,
-            }}},
-        });
+        dataflow_buffers.push_back(
+            {.unique_id = REDUCTION,
+             .entry_size = partial_tile_size,
+             .num_entries = output_tiles,
+             .data_format_metadata = partial_data_format});
+        dataflow_buffers.push_back(
+            {.unique_id = WORKER_ACK, .entry_size = tile_size, .num_entries = 1, .data_format_metadata = data_format});
+        // A worker's compute tells its writer that the partials in interm are ready by pushing partials_ready; a
+        // reducer's writer reads a worker's partials at the base of partials_ready, which is interm's base.
+        dataflow_buffers.push_back(
+            {.unique_id = PARTIALS_READY,
+             .entry_size = partial_tile_size,
+             .num_entries = output_tiles,
+             .data_format_metadata = partial_data_format,
+             .advanced_options = {.alias_with = {INTERM}}});
     }
 
     // fp32 running-partial accumulator for the exact reduction (see reduce_block_fp32_sfpu in
     // the compute kernel); avoids round-tripping the running partial through the interm CB.
-    uint32_t cb_reduction_acc_tiled_id = 32;
-    if (use_fp32_partials && use_fp32_exact) {
-        cb_reduction_acc_tiled_id = next_cb_index++;
-        desc.cbs.push_back(CBDescriptor{
-            .total_size = matmul_M_t * matmul_N_t * partial_tile_size,
-            .core_ranges = CoreRangeSet(core_grid),
-            .format_descriptors = {{CBFormatDescriptor{
-                .buffer_index = static_cast<uint8_t>(cb_reduction_acc_tiled_id),
-                .data_format = partial_data_format,
-                .page_size = partial_tile_size,
-            }}},
-        });
+    if (use_reduction_acc) {
+        dataflow_buffers.push_back(
+            {.unique_id = REDUCTION_ACC,
+             .entry_size = partial_tile_size,
+             .num_entries = output_tiles,
+             .data_format_metadata = partial_data_format});
     }
 
-    uint32_t cb_bias_tiled_id =
-        32;  // Invalid value for cb index since there is only 32 of them and the indices go from 0 to 31
     if (use_bias) {
-        cb_bias_tiled_id = next_cb_index++;
-        desc.cbs.push_back(CBDescriptor{
-            .total_size = matmul_N_t * tile_size,
-            .core_ranges = CoreRangeSet(core_grid),
-            .format_descriptors = {{CBFormatDescriptor{
-                .buffer_index = static_cast<uint8_t>(cb_bias_tiled_id),
-                .data_format = data_format,
-                .page_size = tile_size,
-            }}},
-        });
+        dataflow_buffers.push_back(
+            {.unique_id = BIAS_TILED,
+             .entry_size = tile_size,
+             .num_entries = matmul_N_t,
+             .data_format_metadata = data_format});
     }
 
     const bool operand_split = config.enable_fp32_operand_split;
     TT_FATAL(
         !operand_split || (use_fp32_exact && tensor_args.weight_lo_tensor.has_value()),
         "enable_fp32_operand_split needs float32 data with fp32 dest accumulation and a weight_lo_tensor");
-    uint32_t cb_x_hi_tiled_id = 32;
-    uint32_t cb_x_lo_tiled_id = 32;
-    uint32_t cb_weight_lo_tiled_id = 32;
     if (operand_split) {
-        for (uint32_t* id : {&cb_x_hi_tiled_id, &cb_x_lo_tiled_id}) {
-            *id = next_cb_index++;
-            desc.cbs.push_back(CBDescriptor{
-                .total_size = out_subblock_h * matmul_K_t * tile_size,
-                .core_ranges = CoreRangeSet(core_grid),
-                .format_descriptors = {{CBFormatDescriptor{
-                    .buffer_index = static_cast<uint8_t>(*id),
-                    .data_format = data_format,
-                    .page_size = tile_size,
-                }}},
-            });
+        for (const auto& name : {X_HI, X_LO}) {
+            dataflow_buffers.push_back(
+                {.unique_id = name,
+                 .entry_size = tile_size,
+                 .num_entries = out_subblock_h * matmul_K_t,
+                 .data_format_metadata = data_format});
         }
-        cb_weight_lo_tiled_id = next_cb_index++;
-        desc.cbs.push_back(CBDescriptor{
-            .total_size = matmul_K_t * matmul_N_t * tile_size,
-            .core_ranges = CoreRangeSet(core_grid),
-            .format_descriptors = {{CBFormatDescriptor{
-                .buffer_index = static_cast<uint8_t>(cb_weight_lo_tiled_id),
-                .data_format = data_format,
-                .page_size = tile_size,
-            }}},
-        });
+        dataflow_buffers.push_back(
+            {.unique_id = WEIGHT_LO_TILED,
+             .entry_size = tile_size,
+             .num_entries = matmul_K_t * matmul_N_t,
+             .data_format_metadata = data_format});
     }
 
     log_debug(
@@ -565,38 +515,19 @@ tt::tt_metal::ProgramDescriptor Conv3dProgramFactory::create_descriptor(
     const uint32_t in_row_size_bytes = geometry.in_row_size_bytes;
     uint32_t out_row_size_bytes = output_tensor.buffer()->aligned_page_size();
 
+    // The reader's private L1: the DRAM read staging page, the pad-offset landing page and the input shard.
+    Group<ScratchpadSpec> scratchpads;
     const uint32_t device_num_dram_banks = geometry.num_dram_banks;
     const uint32_t dram_read_alignment = geometry.dram_read_alignment;
     const bool enable_dram_read_staging = geometry.enable_dram_read_staging;
     const uint32_t dram_read_scratch_page_bytes = geometry.dram_read_scratch_page_bytes;
-    uint32_t cb_dram_read_scratch_id = 32;  // Invalid; set below if DRAM read staging is needed
     if (enable_dram_read_staging) {
-        cb_dram_read_scratch_id = next_cb_index++;
-        desc.cbs.push_back(CBDescriptor{
-            .total_size = dram_read_scratch_page_bytes,
-            .core_ranges = CoreRangeSet(core_grid),
-            .format_descriptors = {{CBFormatDescriptor{
-                .buffer_index = static_cast<uint8_t>(cb_dram_read_scratch_id),
-                .data_format = data_format,
-                .page_size = dram_read_scratch_page_bytes,
-            }}},
-        });
+        scratchpads.push_back({.unique_id = DRAM_READ_SCRATCH, .size_per_node = dram_read_scratch_page_bytes});
     }
 
-    // Tiny landing CB for the per-device [h_start, w_start] offset page (mask mode only).
-    uint32_t cb_pad_offset_id = 32;  // Invalid; set below if masking is enabled
+    // Tiny landing page for the per-device [h_start, w_start] offset page (mask mode only).
     if (mask_mode) {
-        const uint32_t pad_offset_page_bytes = geometry.pad_offset_page_bytes;
-        cb_pad_offset_id = next_cb_index++;
-        desc.cbs.push_back(CBDescriptor{
-            .total_size = pad_offset_page_bytes,
-            .core_ranges = CoreRangeSet(core_grid),
-            .format_descriptors = {{CBFormatDescriptor{
-                .buffer_index = static_cast<uint8_t>(cb_pad_offset_id),
-                .data_format = tt::DataFormat::UInt32,
-                .page_size = pad_offset_page_bytes,
-            }}},
-        });
+        scratchpads.push_back({.unique_id = PAD_OFFSET_SCRATCH, .size_per_node = geometry.pad_offset_page_bytes});
     }
 
     // L1 pre-fetch buffer for kernels > 1x1x1 with no dilation: gathers the spatial receptive field from DRAM
@@ -606,7 +537,6 @@ tt::tt_metal::ProgramDescriptor Conv3dProgramFactory::create_descriptor(
         (config.W_out_block - 1) * operation_attributes.stride[2] + operation_attributes.kernel_size[2];
     const uint32_t coalesced_read_row_bytes = C_in_block_bytes;
 
-    uint32_t cb_input_shard_id = 32;  // Invalid; set below if using L1 prefetch
     uint32_t T_shard_max = 0;
     uint32_t H_shard_max = 0;
     uint32_t W_shard_max = 0;
@@ -623,28 +553,18 @@ tt::tt_metal::ProgramDescriptor Conv3dProgramFactory::create_descriptor(
             enable_coalesced_shard_reads = coalesced_scratch_rows > 0;
             const uint32_t shard_positions_alloc = geometry.shard_positions + coalesced_scratch_rows * W_shard_max;
             const uint32_t shard_bytes_alloc = shard_positions_alloc * C_in_block_bytes;
-            cb_input_shard_id = next_cb_index++;
-            desc.cbs.push_back(CBDescriptor{
-                .total_size = shard_bytes_alloc,
-                .core_ranges = CoreRangeSet(core_grid),
-                .format_descriptors = {{CBFormatDescriptor{
-                    .buffer_index = static_cast<uint8_t>(cb_input_shard_id),
-                    .data_format = data_format,
-                    .page_size = C_in_block_bytes,
-                }}},
-            });
+            scratchpads.push_back({.unique_id = INPUT_SHARD, .size_per_node = shard_bytes_alloc});
 
             log_debug(
                 tt::LogOp,
                 "L1 prefetch: T_shard_max={}, H_shard_max={}, W_shard_max={}, shard_positions={}, "
-                "scratch_positions={}, shard_bytes={}, cb_id={}",
+                "scratch_positions={}, shard_bytes={}",
                 T_shard_max,
                 H_shard_max,
                 W_shard_max,
                 geometry.shard_positions,
                 coalesced_scratch_rows * W_shard_max,
-                shard_bytes_alloc,
-                cb_input_shard_id);
+                shard_bytes_alloc);
         } else {
             log_debug(
                 tt::LogOp,
@@ -708,11 +628,10 @@ tt::tt_metal::ProgramDescriptor Conv3dProgramFactory::create_descriptor(
         out_subblock_w);
     log_debug(
         tt::LogOp,
-        "DRAM read staging: enable={}, alignment={}, scratch_page_bytes={}, cb_id={}",
+        "DRAM read staging: enable={}, alignment={}, scratch_page_bytes={}",
         enable_dram_read_staging,
         dram_read_alignment,
-        dram_read_scratch_page_bytes,
-        cb_dram_read_scratch_id);
+        dram_read_scratch_page_bytes);
 
     /**
      * Compute parallelism for multi-core.
@@ -804,16 +723,6 @@ tt::tt_metal::ProgramDescriptor Conv3dProgramFactory::create_descriptor(
         group_size,
         num_groups);
 
-    // Set up semaphore for synchronization. It is dual-purpose.
-    // On the reducer core, it tracks the number of workers that are done with an output block.
-    // On the worker core, it is a valid bit indicating the worker can continue.
-    uint32_t semaphore_id = static_cast<uint32_t>(desc.semaphores.size());
-    desc.semaphores.push_back(SemaphoreDescriptor{
-        .id = semaphore_id,
-        .core_ranges = CoreRangeSet(core_grid),
-        .initial_value = 0,
-    });
-
     // Trid-ring depth for gather_rows_to_shard.  Per-shape autotune (see
     // conv3d_trid_pipeline_findings.md).  Cutoff constants live in
     // kernels/conv3d_gather_tuning.hpp so the kernel-side per-call fast-path stays
@@ -868,68 +777,74 @@ tt::tt_metal::ProgramDescriptor Conv3dProgramFactory::create_descriptor(
         inner_gather_burst,
         gather_trids);
 
-    std::vector<uint32_t> reader_compile_time_args = {
-        cb_vol2col_rm_id,
-        N,
-        T_in,
-        H_in,
-        W_in,
-        C_in,
-        T_out,
-        H_out,
-        W_out,
-        C_out,
-        operation_attributes.padding[0],
-        operation_attributes.padding[1],
-        operation_attributes.padding[2],
-        operation_attributes.kernel_size[0],
-        operation_attributes.kernel_size[1],
-        operation_attributes.kernel_size[2],
-        config.T_out_block,
-        config.H_out_block,
-        config.W_out_block,
-        C_out_num_blocks,
-        in_row_size_bytes,
-        C_in_block_bytes,
-        out_row_size_bytes,
-        is_padding_zeros,
-        semaphore_id,
-        operation_attributes.stride[0],
-        operation_attributes.stride[1],
-        operation_attributes.stride[2],
-        operation_attributes.dilation[0],
-        operation_attributes.dilation[1],
-        operation_attributes.dilation[2],
-        cb_input_shard_id,
-        T_shard_max,
-        H_shard_max,
-        W_shard_max,
-        patch_pad_bytes,
-        gather_trids,
-        static_cast<uint32_t>(enable_coalesced_shard_reads),
-        coalesced_scratch_rows,
-        cb_dram_read_scratch_id,
-        static_cast<uint32_t>(enable_dram_read_staging),
-        dram_read_alignment,
-        static_cast<uint32_t>(halo_mode),
-        static_cast<uint32_t>(mask_mode),
-        operation_attributes.logical_h_mask,
-        operation_attributes.logical_w_mask,
-        cb_pad_offset_id};
-    tt::tt_metal::TensorAccessorArgs(*input_tensor.buffer()).append_to(reader_compile_time_args);
-    // Halo buffer accessor follows the input accessor (nullptr when not in halo mode, like bias).
-    tt::tt_metal::TensorAccessorArgs(halo_mode ? tensor_args.halo_buffer.value().buffer() : nullptr)
-        .append_to(reader_compile_time_args);
-    // Per-device offset accessor follows the halo accessor (nullptr when not masking).
-    tt::tt_metal::TensorAccessorArgs(mask_mode ? tensor_args.pad_offset_tensor.value().buffer() : nullptr)
-        .append_to(reader_compile_time_args);
+    const Group<std::string> work_range_arg_names = {
+        "c_in_block_start",
+        "c_in_block_end",
+        "c_out_block_start",
+        "c_out_block_end",
+        "t_out_start",
+        "t_out_end",
+        "h_out_start",
+        "h_out_end",
+        "w_out_start",
+        "w_out_end"};
 
-    KernelDescriptor reader_desc;
-    reader_desc.kernel_source = "ttnn/cpp/ttnn/operations/experimental/quasar/conv3d/device/kernels/reader_vol2col.cpp";
-    reader_desc.source_type = KernelDescriptor::SourceType::FILE_PATH;
-    reader_desc.core_ranges = CoreRangeSet(core_grid);
-    reader_desc.compile_time_args = std::move(reader_compile_time_args);
-    reader_desc.config = ReaderConfigDescriptor{};
+    KernelSpec reader{
+        .unique_id = READER,
+        .source = "ttnn/cpp/ttnn/operations/experimental/quasar/conv3d/device/kernels/reader_vol2col.cpp",
+        .dfb_bindings = {ProducerOf(VOL2COL_RM, "vol2col_rm")},
+        .tensor_bindings = {{.tensor_parameter_name = INPUT, .accessor_name = "input"}},
+        .compile_time_args =
+            {{"N", N},
+             {"T_in", T_in},
+             {"H_in", H_in},
+             {"W_in", W_in},
+             {"padding_t", operation_attributes.padding[0]},
+             {"padding_h", operation_attributes.padding[1]},
+             {"padding_w", operation_attributes.padding[2]},
+             {"kT", operation_attributes.kernel_size[0]},
+             {"kH", operation_attributes.kernel_size[1]},
+             {"kW", operation_attributes.kernel_size[2]},
+             {"T_block_size", config.T_out_block},
+             {"H_block_size", config.H_out_block},
+             {"W_block_size", config.W_out_block},
+             {"in_row_size_bytes", in_row_size_bytes},
+             {"C_in_block_bytes", C_in_block_bytes},
+             {"is_padding_zeros", static_cast<uint32_t>(is_padding_zeros)},
+             {"stride_t", operation_attributes.stride[0]},
+             {"stride_h", operation_attributes.stride[1]},
+             {"stride_w", operation_attributes.stride[2]},
+             {"dilation_t", operation_attributes.dilation[0]},
+             {"dilation_h", operation_attributes.dilation[1]},
+             {"dilation_w", operation_attributes.dilation[2]},
+             {"T_shard_max", T_shard_max},
+             {"H_shard_max", H_shard_max},
+             {"W_shard_max", W_shard_max},
+             {"patch_pad_bytes", patch_pad_bytes},
+             {"gather_trids", gather_trids},
+             {"enable_coalesced_shard_reads", static_cast<uint32_t>(enable_coalesced_shard_reads)},
+             {"coalesced_scratch_rows", coalesced_scratch_rows},
+             {"enable_dram_read_staging", static_cast<uint32_t>(enable_dram_read_staging)},
+             {"dram_read_alignment", dram_read_alignment},
+             {"mask_mode", static_cast<uint32_t>(mask_mode)},
+             {"logical_h_mask", operation_attributes.logical_h_mask},
+             {"logical_w_mask", operation_attributes.logical_w_mask}},
+        .runtime_arg_schema = {.runtime_arg_names = work_range_arg_names},
+        // The reader fills vol2col_rm one patch row at a time with sub-entry NoC reads.
+        .hw_config = ttnn::create_reader_datamovement_config(/*disable_dfb_implicit_sync_for_all=*/true),
+    };
+    for (const auto& scratchpad : scratchpads) {
+        reader.scratchpad_bindings.push_back(
+            {.scratchpad_spec_name = scratchpad.unique_id, .accessor_name = *scratchpad.unique_id});
+    }
+    if (halo_mode) {
+        // The halo accessor is used as a whole-kernel object, so its presence is a define, not a lookup.
+        reader.compiler_options.defines.emplace("HALO_MODE", "1");
+        reader.tensor_bindings.push_back({.tensor_parameter_name = HALO, .accessor_name = "halo"});
+    }
+    if (mask_mode) {
+        reader.tensor_bindings.push_back({.tensor_parameter_name = PAD_OFFSET, .accessor_name = "pad_offset"});
+    }
 
     // Matmul parameters (out_subblock_h, out_subblock_w, dst_size computed earlier for CB sizing)
     const uint32_t in0_block_w = matmul_K_t;
@@ -954,128 +869,146 @@ tt::tt_metal::ProgramDescriptor Conv3dProgramFactory::create_descriptor(
     log_debug(tt::LogOp, "  in0_num_subblocks: {}", in0_num_subblocks);
     log_debug(tt::LogOp, "  in1_num_subblocks: {}", in1_num_subblocks);
 
-    std::vector<uint32_t> compute_compile_time_args = {
-        cb_vol2col_rm_id,
-        cb_vol2col_tiled_id,
-        cb_weight_tiled_id,
-        cb_bias_tiled_id,
-        cb_matmul_interm_tiled_id,
-        cb_matmul_result_rm_id,
-        cb_reduction_tiled_id,
-        cb_worker_ack_back_id,
-        N,
-        num_patches,
-        matmul_M_t,
-        matmul_K_t,
-        matmul_N_t,
-        (uint32_t)use_bias,
-        T_out,
-        H_out,
-        W_out,
-        config.T_out_block,
-        config.H_out_block,
-        config.W_out_block,
-        C_out_num_blocks,
-        in0_num_subblocks,
-        in1_num_subblocks,
-        in0_block_w,
-        out_subblock_h,
-        out_subblock_w,
-        semaphore_id,
-        (uint32_t)use_fp32_partials,
-        // Stream final output rows only for many small output writes when there is a writer tail to overlap.
-        (uint32_t)(enable_streaming_output ? 1 : 0),
-        cb_reduction_acc_tiled_id,
-        (uint32_t)use_fp32_exact,
-        cb_x_hi_tiled_id,
-        cb_x_lo_tiled_id,
-        cb_weight_lo_tiled_id,
-        (uint32_t)operand_split};
-
-    // Deliver every CB the fp32 tail reads UnpackToDestFp32 -- interm (untilize/bias read-back),
-    // bias, and, with multiple C_in blocks, reduction + acc. Without the flag the unpacker rounds
-    // their fp32 tiles to TF32 on the way into DST; for the bias specifically, an unflagged CB
-    // also breaks unary_bcast on Wormhole (see add_bias_inplace_sfpu in the compute kernel).
-    // Empty (default) when use_fp32_exact is off.
-    std::vector<tt::tt_metal::UnpackToDestMode> unpack_to_dest_mode;
-    if (use_fp32_exact) {
-        unpack_to_dest_mode.assign(NUM_CIRCULAR_BUFFERS, tt::tt_metal::UnpackToDestMode::Default);
-        unpack_to_dest_mode[cb_matmul_interm_tiled_id] = tt::tt_metal::UnpackToDestMode::UnpackToDestFp32;
-        if (use_bias) {
-            unpack_to_dest_mode[cb_bias_tiled_id] = tt::tt_metal::UnpackToDestMode::UnpackToDestFp32;
+    // Deliver every DFB the fp32 tail reads UnpackToDest -- interm (untilize/bias read-back),
+    // bias, and, with multiple C_in blocks, reduction + acc. Without it the unpacker rounds
+    // their fp32 tiles to TF32 on the way into DST; for the bias specifically, an UnpackToSrc
+    // DFB also breaks unary_bcast on Wormhole (see add_bias_inplace_sfpu in the compute kernel).
+    // Every other fp32 DFB compute consumes under fp32 dest takes the legacy default, UnpackToSrc,
+    // which Metal 2.0 requires spelled out.
+    auto compute_config = ttnn::to_compute_hardware_config(compute_kernel_config);
+    KernelSpec compute{
+        .unique_id = COMPUTE,
+        .source = "ttnn/cpp/ttnn/operations/experimental/quasar/conv3d/device/kernels/compute.cpp",
+        .compiler_options = {.opt_level = KernelBuildOptLevel::O3},
+        .dfb_bindings =
+            {ConsumerOf(VOL2COL_RM, "vol2col_rm"),
+             ProducerOf(VOL2COL_TILED, "vol2col_tiled"),
+             ConsumerOf(VOL2COL_TILED, "vol2col_tiled"),
+             ConsumerOf(WEIGHT_TILED, "weight_tiled"),
+             ProducerOf(INTERM, "interm"),
+             ConsumerOf(INTERM, "interm"),
+             ProducerOf(RESULT_RM, "result_rm")},
+        .compile_time_args =
+            {{"N", N},
+             {"num_patches", num_patches},
+             {"matmul_M_t", matmul_M_t},
+             {"matmul_K_t", matmul_K_t},
+             {"matmul_N_t", matmul_N_t},
+             {"use_bias", static_cast<uint32_t>(use_bias)},
+             {"T_block_size", config.T_out_block},
+             {"H_block_size", config.H_out_block},
+             {"W_block_size", config.W_out_block},
+             {"in0_num_subblocks", in0_num_subblocks},
+             {"in1_num_subblocks", in1_num_subblocks},
+             {"in0_block_w", in0_block_w},
+             {"subblock_h", out_subblock_h},
+             {"subblock_w", out_subblock_w},
+             {"use_fp32_partials", static_cast<uint32_t>(use_fp32_partials)},
+             // Stream final output rows only for many small output writes when there is a writer tail to overlap.
+             {"enable_streaming_output", static_cast<uint32_t>(enable_streaming_output)},
+             {"use_fp32_exact", static_cast<uint32_t>(use_fp32_exact)},
+             {"operand_split", static_cast<uint32_t>(operand_split)}},
+        .runtime_arg_schema = {.runtime_arg_names = work_range_arg_names},
+    };
+    compute.runtime_arg_schema.runtime_arg_names.push_back("is_reducer");
+    compute.runtime_arg_schema.runtime_arg_names.push_back("num_workers");
+    if (has_reduction) {
+        compute.dfb_bindings.push_back(ConsumerOf(REDUCTION, "reduction"));
+        compute.dfb_bindings.push_back(ProducerOf(PARTIALS_READY, "partials_ready"));
+        compute.dfb_bindings.push_back(ConsumerOf(WORKER_ACK, "worker_ack"));
+    }
+    if (use_reduction_acc) {
+        compute.dfb_bindings.push_back(ProducerOf(REDUCTION_ACC, "reduction_acc"));
+        compute.dfb_bindings.push_back(ConsumerOf(REDUCTION_ACC, "reduction_acc"));
+    }
+    if (use_bias) {
+        compute.dfb_bindings.push_back(ConsumerOf(BIAS_TILED, "bias_tiled"));
+    }
+    if (operand_split) {
+        for (const auto& [name, accessor] : {std::pair{X_HI, "x_hi"}, std::pair{X_LO, "x_lo"}}) {
+            compute.dfb_bindings.push_back(ProducerOf(name, accessor));
+            compute.dfb_bindings.push_back(ConsumerOf(name, accessor));
         }
-        if (use_fp32_partials) {
-            unpack_to_dest_mode[cb_reduction_tiled_id] = tt::tt_metal::UnpackToDestMode::UnpackToDestFp32;
-            unpack_to_dest_mode[cb_reduction_acc_tiled_id] = tt::tt_metal::UnpackToDestMode::UnpackToDestFp32;
-        }
-        if (operand_split) {
-            unpack_to_dest_mode[cb_vol2col_rm_id] = tt::tt_metal::UnpackToDestMode::UnpackToDestFp32;
-            unpack_to_dest_mode[cb_vol2col_tiled_id] = tt::tt_metal::UnpackToDestMode::UnpackToDestFp32;
+        compute.dfb_bindings.push_back(ConsumerOf(WEIGHT_LO_TILED, "weight_lo_tiled"));
+    }
+    if (fp32_dest_acc_en) {
+        const auto unpacks_to_dest = [&](const DFBSpecName& name) {
+            if (!use_fp32_exact) {
+                return false;
+            }
+            if (name == INTERM || name == BIAS_TILED) {
+                return true;
+            }
+            if (use_fp32_partials && (name == REDUCTION || name == REDUCTION_ACC)) {
+                return true;
+            }
+            return operand_split && (name == VOL2COL_RM || name == VOL2COL_TILED);
+        };
+        for (const auto& binding : compute.dfb_bindings) {
+            const auto& dfb = *std::find_if(dataflow_buffers.begin(), dataflow_buffers.end(), [&](const auto& spec) {
+                return spec.unique_id == binding.dfb_spec_name;
+            });
+            if (binding.endpoint_type == DFBEndpointType::CONSUMER &&
+                dfb.data_format_metadata == tt::DataFormat::Float32) {
+                compute_config.unpack_modes.emplace(
+                    binding.dfb_spec_name,
+                    unpacks_to_dest(binding.dfb_spec_name) ? UnpackMode::UnpackToDest : UnpackMode::UnpackToSrc);
+            }
         }
     }
+    compute.hw_config = std::move(compute_config);
 
-    KernelDescriptor compute_desc;
-    compute_desc.kernel_source = "ttnn/cpp/ttnn/operations/experimental/quasar/conv3d/device/kernels/compute.cpp";
-    compute_desc.source_type = KernelDescriptor::SourceType::FILE_PATH;
-    compute_desc.core_ranges = CoreRangeSet(core_grid);
-    compute_desc.compile_time_args = std::move(compute_compile_time_args);
-    compute_desc.config = ComputeConfigDescriptor{
-        .math_fidelity = math_fidelity,
-        .fp32_dest_acc_en = fp32_dest_acc_en,
-        .dst_full_sync_en = dst_full_sync_en,
-        .unpack_to_dest_mode = unpack_to_dest_mode,
-        .math_approx_mode = math_approx_mode,
+    KernelSpec writer{
+        .unique_id = WRITER,
+        .source = "ttnn/cpp/ttnn/operations/experimental/quasar/conv3d/device/kernels/writer.cpp",
+        .dfb_bindings = {ConsumerOf(RESULT_RM, "result_rm"), ProducerOf(WEIGHT_TILED, "weight_tiled")},
+        .semaphore_bindings = {{.semaphore_spec_name = REDUCTION_SEM, .accessor_name = "reduction"}},
+        .tensor_bindings =
+            {{.tensor_parameter_name = OUTPUT, .accessor_name = "output"},
+             {.tensor_parameter_name = WEIGHT, .accessor_name = "weight"}},
+        .compile_time_args =
+            {{"N", N},
+             {"T_out", T_out},
+             {"H_out", H_out},
+             {"W_out", W_out},
+             {"T_block_size", config.T_out_block},
+             {"H_block_size", config.H_out_block},
+             {"W_block_size", config.W_out_block},
+             {"C_out_num_blocks", C_out_num_blocks},
+             {"matmul_M_t", matmul_M_t},
+             {"matmul_K_t", matmul_K_t},
+             {"matmul_N_t", matmul_N_t},
+             {"tile_bytes", tile_size},
+             {"partials_tile_bytes", partial_tile_size},
+             {"C_out_block_bytes", C_out_block_bytes},
+             {"use_bias", static_cast<uint32_t>(use_bias)},
+             {"enable_streaming_output", static_cast<uint32_t>(enable_streaming_output)},
+             {"output_pad_h", operation_attributes.output_pad_h},
+             {"output_pad_w", operation_attributes.output_pad_w},
+             {"operand_split", static_cast<uint32_t>(operand_split)}},
+        .hw_config = ttnn::create_writer_datamovement_config(/*disable_dfb_implicit_sync_for_all=*/true),
     };
-
-    std::vector<uint32_t> writer_compile_time_args = {
-        cb_matmul_result_rm_id,
-        cb_weight_tiled_id,
-        cb_bias_tiled_id,
-        cb_matmul_interm_tiled_id,
-        cb_reduction_tiled_id,
-        cb_worker_ack_back_id,
-        N,
-        T_out,
-        H_out,
-        W_out,
-        config.T_out_block,
-        config.H_out_block,
-        config.W_out_block,
-        C_out_num_blocks,
-        matmul_M_t,
-        matmul_K_t,
-        matmul_N_t,
-        num_patches_tile_padded,
-        out_row_size_bytes,
-        C_out_block_bytes,
-        (uint32_t)use_bias,
-        semaphore_id,
-        static_cast<uint32_t>(enable_streaming_output),
-        operation_attributes.output_pad_h,
-        operation_attributes.output_pad_w,
-        cb_weight_lo_tiled_id,
-        (uint32_t)operand_split};
-    tt::tt_metal::TensorAccessorArgs(*output_tensor.buffer()).append_to(writer_compile_time_args);
-    tt::tt_metal::TensorAccessorArgs(*weight_tensor.buffer()).append_to(writer_compile_time_args);
-    tt::tt_metal::TensorAccessorArgs(bias_tensor.has_value() ? bias_tensor.value().buffer() : nullptr)
-        .append_to(writer_compile_time_args);
-    tt::tt_metal::TensorAccessorArgs(operand_split ? tensor_args.weight_lo_tensor.value().buffer() : nullptr)
-        .append_to(writer_compile_time_args);
-
-    KernelDescriptor writer_desc;
-    writer_desc.kernel_source = "ttnn/cpp/ttnn/operations/experimental/quasar/conv3d/device/kernels/writer.cpp";
-    writer_desc.source_type = KernelDescriptor::SourceType::FILE_PATH;
-    writer_desc.core_ranges = CoreRangeSet(core_grid);
-    writer_desc.compile_time_args = std::move(writer_compile_time_args);
-    writer_desc.config = WriterConfigDescriptor{};
-
-    tt::tt_metal::Buffer* input_buffer = input_tensor.buffer();
-    tt::tt_metal::Buffer* halo_buffer_ptr = halo_mode ? tensor_args.halo_buffer.value().buffer() : nullptr;
-    tt::tt_metal::Buffer* pad_offset_buffer_ptr = mask_mode ? tensor_args.pad_offset_tensor.value().buffer() : nullptr;
-    tt::tt_metal::Buffer* out_buffer = output_tensor.buffer();
-    tt::tt_metal::Buffer* weight_buffer = weight_tensor.buffer();
-    tt::tt_metal::Buffer* bias_buffer = bias_tensor.has_value() ? bias_tensor.value().buffer() : nullptr;
-    tt::tt_metal::Buffer* weight_lo_buffer = operand_split ? tensor_args.weight_lo_tensor.value().buffer() : nullptr;
+    // Every member of a reduction group but its reducer is a worker; the reducer reads them in this order.
+    const uint32_t max_workers = std::max(1u, c_in_parallel_factor - 1);
+    writer.runtime_arg_schema.runtime_arg_names = work_range_arg_names;
+    for (const char* name : {"is_reducer", "num_workers", "reducer_core_x", "reducer_core_y"}) {
+        writer.runtime_arg_schema.runtime_arg_names.push_back(name);
+    }
+    writer.runtime_arg_schema.runtime_array_args = {
+        {.name = "worker_core_xs", .size = max_workers}, {.name = "worker_core_ys", .size = max_workers}};
+    if (has_reduction) {
+        writer.dfb_bindings.push_back(ProducerOf(REDUCTION, "reduction"));
+        writer.dfb_bindings.push_back(ConsumerOf(PARTIALS_READY, "partials_ready"));
+        writer.dfb_bindings.push_back(ProducerOf(WORKER_ACK, "worker_ack"));
+    }
+    if (use_bias) {
+        writer.dfb_bindings.push_back(ProducerOf(BIAS_TILED, "bias_tiled"));
+        writer.tensor_bindings.push_back({.tensor_parameter_name = BIAS, .accessor_name = "bias"});
+    }
+    if (operand_split) {
+        writer.dfb_bindings.push_back(ProducerOf(WEIGHT_LO_TILED, "weight_lo_tiled"));
+        writer.tensor_bindings.push_back({.tensor_parameter_name = WEIGHT_LO, .accessor_name = "weight_lo"});
+    }
 
     // Per-core work assignments. Unassigned cores retain empty work ranges.
     struct CoreWork {
@@ -1343,93 +1276,56 @@ tt::tt_metal::ProgramDescriptor Conv3dProgramFactory::create_descriptor(
     }
 
     // Build and set runtime args.
-    reader_desc.runtime_args.reserve(num_cores);
-    compute_desc.runtime_args.reserve(num_cores);
-    writer_desc.runtime_args.reserve(num_cores);
+    KernelRunArgs reader_run_args{.kernel = READER};
+    KernelRunArgs compute_run_args{.kernel = COMPUTE};
+    KernelRunArgs writer_run_args{.kernel = WRITER};
     for (uint32_t core_id = 0; core_id < num_cores; ++core_id) {
         CoreCoord core = cores.at(core_id);
         const CoreWork& cw = core_work[core_id];
         const uint32_t group_id = cw.reduction_group_id;
 
         const uint32_t num_workers = cw.has_work ? (uint32_t)worker_core_ids[group_id].size() : 0u;
+        TT_FATAL(
+            num_workers <= max_workers, "Conv3D reduction group has {} workers, over {}", num_workers, max_workers);
 
-        // Reader pos[0] is the input buffer address (patched on cache hit via emplace_runtime_args).
-        // Trailing halo buffer address (halo mode only) is read by the reader when its halo_mode CT flag set.
-        KernelDescriptor::RTArgList reader_args;
-        reader_args.reserve(12);
-        reader_args.push_back(input_buffer);
-        reader_args.push_back(cw.c_in_block_start);
-        reader_args.push_back(cw.c_in_block_end);
-        reader_args.push_back(cw.c_out_block_start);
-        reader_args.push_back(cw.c_out_block_end);
-        reader_args.push_back(cw.t_out_start);
-        reader_args.push_back(cw.t_out_end);
-        reader_args.push_back(cw.h_out_start);
-        reader_args.push_back(cw.h_out_end);
-        reader_args.push_back(cw.w_out_start);
-        reader_args.push_back(cw.w_out_end);
-        if (halo_mode) {
-            reader_args.push_back(halo_buffer_ptr);
+        for (auto* run_args : {&reader_run_args, &compute_run_args, &writer_run_args}) {
+            AddRuntimeArgsForNode(
+                run_args->runtime_arg_values,
+                core,
+                {{"c_in_block_start", cw.c_in_block_start},
+                 {"c_in_block_end", cw.c_in_block_end},
+                 {"c_out_block_start", cw.c_out_block_start},
+                 {"c_out_block_end", cw.c_out_block_end},
+                 {"t_out_start", cw.t_out_start},
+                 {"t_out_end", cw.t_out_end},
+                 {"h_out_start", cw.h_out_start},
+                 {"h_out_end", cw.h_out_end},
+                 {"w_out_start", cw.w_out_start},
+                 {"w_out_end", cw.w_out_end}});
         }
-        if (mask_mode) {
-            reader_args.push_back(pad_offset_buffer_ptr);
-        }
-        reader_desc.emplace_runtime_args(core, reader_args);
-
-        compute_desc.runtime_args.emplace_back(
+        AddRuntimeArgsForNode(
+            compute_run_args.runtime_arg_values,
             core,
-            std::vector<uint32_t>{
-                cw.c_in_block_start,
-                cw.c_in_block_end,
-                cw.c_out_block_start,
-                cw.c_out_block_end,
-                cw.t_out_start,
-                cw.t_out_end,
-                cw.h_out_start,
-                cw.h_out_end,
-                cw.w_out_start,
-                cw.w_out_end,
-                (uint32_t)cw.is_reducer,
-                num_workers});
+            {{"is_reducer", static_cast<uint32_t>(cw.is_reducer)}, {"num_workers", num_workers}});
 
-        // Writer pos[0..2] are the output, weight, and bias buffer addresses. nullptr bias becomes
-        // an embedded 0 so the kernel-side address is still well-defined.
-        KernelDescriptor::RTArgList writer_args;
-        writer_args.reserve(27 + (num_workers > 0 ? 2 + 2 * num_workers : 0));
-        writer_args.push_back(out_buffer);
-        writer_args.push_back(weight_buffer);
-        if (bias_buffer != nullptr) {
-            writer_args.push_back(bias_buffer);
-        } else {
-            writer_args.push_back(uint32_t{0});
-        }
-        if (weight_lo_buffer != nullptr) {
-            writer_args.push_back(weight_lo_buffer);
-        } else {
-            writer_args.push_back(uint32_t{0});
-        }
-        writer_args.push_back(cw.c_in_block_start);
-        writer_args.push_back(cw.c_in_block_end);
-        writer_args.push_back(cw.c_out_block_start);
-        writer_args.push_back(cw.c_out_block_end);
-        writer_args.push_back(cw.t_out_start);
-        writer_args.push_back(cw.t_out_end);
-        writer_args.push_back(cw.h_out_start);
-        writer_args.push_back(cw.h_out_end);
-        writer_args.push_back(cw.w_out_start);
-        writer_args.push_back(cw.w_out_end);
-        writer_args.push_back((uint32_t)cw.is_reducer);
-        writer_args.push_back(num_workers);
+        // Reducer coordinates and the worker coordinates matter only where num_workers > 0.
+        std::vector<uint32_t> worker_xs(max_workers, 0);
+        std::vector<uint32_t> worker_ys(max_workers, 0);
         if (num_workers > 0) {
-            writer_args.push_back(reducer_core_physical_xs[group_id]);
-            writer_args.push_back(reducer_core_physical_ys[group_id]);
-            for (uint32_t v : worker_core_physical_xs[group_id]) {
-                writer_args.push_back(v);
-            }
-            for (uint32_t v : worker_core_physical_ys[group_id]) {
-                writer_args.push_back(v);
-            }
+            std::copy(
+                worker_core_physical_xs[group_id].begin(), worker_core_physical_xs[group_id].end(), worker_xs.begin());
+            std::copy(
+                worker_core_physical_ys[group_id].begin(), worker_core_physical_ys[group_id].end(), worker_ys.begin());
         }
+        AddRuntimeArgsForNode(
+            writer_run_args.runtime_arg_values,
+            core,
+            {{"is_reducer", static_cast<uint32_t>(cw.is_reducer)},
+             {"num_workers", num_workers},
+             {"reducer_core_x", num_workers > 0 ? reducer_core_physical_xs[group_id] : 0u},
+             {"reducer_core_y", num_workers > 0 ? reducer_core_physical_ys[group_id] : 0u}});
+        writer_run_args.runtime_array_arg_values["worker_core_xs"][core] = worker_xs;
+        writer_run_args.runtime_array_arg_values["worker_core_ys"][core] = worker_ys;
 
         log_debug(
             tt::LogOp,
@@ -1443,21 +1339,56 @@ tt::tt_metal::ProgramDescriptor Conv3dProgramFactory::create_descriptor(
             cw.c_in_idx,
             cw.c_out_idx,
             num_workers);
-
-        writer_desc.emplace_runtime_args(core, writer_args);
     }
 
-    desc.kernels.push_back(std::move(reader_desc));
-    desc.kernels.push_back(std::move(compute_desc));
+    Group<TensorParameter> tensor_parameters = {
+        {.unique_id = INPUT, .spec = input_tensor.tensor_spec()},
+        {.unique_id = OUTPUT, .spec = output_tensor.tensor_spec()},
+        {.unique_id = WEIGHT, .spec = weight_tensor.tensor_spec()},
+    };
+    ProgramRunArgs run_args;
+    run_args.kernel_run_args = {std::move(reader_run_args), std::move(compute_run_args), std::move(writer_run_args)};
+    run_args.tensor_args = {
+        {INPUT, input_tensor.mesh_tensor()},
+        {OUTPUT, output_tensor.mesh_tensor()},
+        {WEIGHT, weight_tensor.mesh_tensor()}};
+    const auto add_tensor = [&](const TensorParamName& name, const Tensor& tensor) {
+        tensor_parameters.push_back({.unique_id = name, .spec = tensor.tensor_spec()});
+        run_args.tensor_args.emplace(name, tensor.mesh_tensor());
+    };
+    if (halo_mode) {
+        add_tensor(HALO, tensor_args.halo_buffer.value());
+    }
+    if (mask_mode) {
+        add_tensor(PAD_OFFSET, tensor_args.pad_offset_tensor.value());
+    }
+    if (use_bias) {
+        add_tensor(BIAS, bias_tensor.value());
+    }
+    if (operand_split) {
+        add_tensor(WEIGHT_LO, tensor_args.weight_lo_tensor.value());
+    }
+
+    ProgramSpec spec{
+        .name = "conv3d",
+        .kernels = {std::move(reader), std::move(compute), std::move(writer)},
+        .dataflow_buffers = std::move(dataflow_buffers),
+        // Dual-purpose: on a reducer it counts the workers done with an output block; on a worker it is the valid bit
+        // that lets the worker continue.
+        .semaphores = {{.unique_id = REDUCTION_SEM, .target_nodes = core_grid}},
+        .scratchpads = std::move(scratchpads),
+        .tensor_parameters = std::move(tensor_parameters),
+        .work_units = {{.name = "conv3d", .kernels = {READER, COMPUTE, WRITER}, .target_nodes = core_grid}},
+    };
+
+    const std::array<KernelSpecName, 1> mcast_kernels{WRITER};
     if (weights_mcast) {
-        weights_mcast->attach(
-            desc, "weights_mcast", std::array{std::ref(writer_desc)}, static_cast<uint32_t>(desc.semaphores.size()));
+        weights_mcast->attach(spec, run_args, "weights_mcast", mcast_kernels);
     } else {
-        mcast::attach_absent_mcast(writer_desc, "weights_mcast");
+        mcast::attach_absent_mcast(spec, "weights_mcast", mcast_kernels);
     }
-    desc.kernels.push_back(std::move(writer_desc));
 
-    return desc;
+    return ttnn::device_operation::ProgramArtifacts{.spec = std::move(spec), .run_params = std::move(run_args)};
 }
 
 }  // namespace ttnn::experimental::prim::qsr

@@ -65,12 +65,17 @@ from helpers.utils import passed_test, result_tensor
 
 
 def eltwise_binary_dest_acc(formats):
-    """Int8 -> Int32 and Float32 on either side need the 32-bit Dest."""
+    """Int8 -> Int32 and Float32 on either side need the 32-bit Dest.
+
+    Float16_b also runs with the 32-bit Dest, which models use for HiFi multiplies.
+    """
     if (
         formats.input_format in (DataFormat.Int8, DataFormat.Float32)
         or formats.output_format == DataFormat.Float32
     ):
         return [DestAccumulation.Yes]
+    if formats.input_format == DataFormat.Float16_b:
+        return [DestAccumulation.No, DestAccumulation.Yes]
     return [DestAccumulation.No]
 
 

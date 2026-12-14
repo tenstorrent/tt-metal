@@ -3,12 +3,12 @@
 
 import pytest
 from conftest import blackhole_only
-from helpers.llk_params import MathFidelity
 from helpers.param_config import parametrize
 from helpers.perf.blaze import PERF_MEASUREMENT_AXES
 from test_mul_reduce_scalar import (
     FORMATS,
     GOLDEN_OPS,
+    MATH_FIDELITIES,
     TILE_DIMENSIONS,
     _num_tiles_for_format,
 )
@@ -19,7 +19,7 @@ from test_mul_reduce_scalar import test_mul_reduce_scalar as _test_mul_reduce_sc
 @pytest.mark.perf
 @parametrize(
     formats=FORMATS,
-    math_fidelity=[MathFidelity.HiFi2, MathFidelity.HiFi4],
+    math_fidelity=MATH_FIDELITIES,
     num_tiles=_num_tiles_for_format,
     tile_dimensions=TILE_DIMENSIONS,
     mathop=list(GOLDEN_OPS),
