@@ -261,3 +261,32 @@ Next run, in order:
 - Still owed before the push: ponytail lane on 14e5f5e16c25 (ponytail.json must name it with verdict pass).
 - Then: push, `landed:` note, serve line, sulphur note; piece (a) rule rows (judge1842.py, post1842.sh, VBench list);
   piece (c) write-up; ROWS-floor.md and the ROWS / DUE notes.
+
+## State at 23:48 PST 12-13 (run 7235, after the 5th compaction)
+
+- Piece (b) land head is now **dc803793a692** on ltx-rt tip 6c3371f0f70e (the tip moved 721c4cfd08d2 -> 6c3371f0f70e, 5 commits
+  of other tasks; rebase had one two-line conflict in pipeline_minimax_h3_flash.py, both lines kept). 319 CPU tests pass
+  (4 minimax_h3 test files). Ponytail lane: pass on 14e5f5e16c25 and again on dc803793a692 (`runs/7235/ponytail.json`),
+  no block; two notes: pipeline_minimax_h3.py:5148 (a buffer counts as bound once uploaded, also if its first request
+  fails) and :5206 (a host warm-up that covers one buffer only gets one trace release on the other's first request).
+  `ttp checks --target origin/ltx-rt --detach` passed on 14e5f5e16c25 at 23:33 PST and runs again on dc803793a692
+  (`ttp checks --result /home/smarton/fasth3/tt-metal/tt-project/state/runs/7235`). Not pushed yet.
+- Device check of 14e5f5e16c25, job jc (broker job 054 on yyz2-d30u08, 23:15-23:31 PST, stopped on time, rc 7): twin a and
+  voice c, 6 clips, all byte-equal to 1809's. Seconds taken at load1 62-69 (Quad's 12 h run): not seconds rows.
+  Sheet arm cs did not run; resent alone as job t1842-jd (detach t1842-d, rc file `runs/7235/t1842-d.rc`).
+  blx04 reason: none (not used). d30u08 reason (order 5677): the tree and the built Flash weights sit only on
+  yyz2-d30u08 (a copy of the weights counts as queue time), and yyz2-c21u08's device rows are suspect (order 5668).
+  Picker at 23:32 PST: c21u08 438 s, d35u02 660 s (serving worker busy), d30u08 734 s.
+- Order 5677 changes: send1842.sh ends 0 at the broker for stop codes 7 and 75 (tp-commit ad73fa0c595a), so the broker
+  does not reset the mesh after my stop on time; picker read before each further job; no started job stopped.
+- Piece (a), 4 forwards, rule 1809 (`python3 -I tt-project/t1842/judge1842.py` from the root; table
+  `/home/smarton/fasth3/data/flash-ref-overhead/4f/ROWS-floor.md`; 'as served' = floor off, 'arm' = floor on):
+  - sheet: **miss on line 7**: sound level with the floor -0.51 / -1.06 / -1.20 dB against floor off (seeds 42 / 43 / 44;
+    limit 1.0 dB). Other lines read so far hold. So the floor does not pass for a sheet job of 4 forwards: narrow
+    `reads_floor` (pipeline_minimax_h3_flash.py:358) so a sheet job of 4 forwards (`self._all_dense`) keeps rung 79872
+    without the floor, with a CPU test, and a device check that cs4 is then byte-equal to cs4o of job j3.
+  - voice: lines 2-5 and 7-10 hold, line 6 waits on VBench (detach t1842-vb, 12 clips on yyz2-c21u08's CPUs).
+  - looks (`4f/looks.json`): voice line 10 pass on 3 seeds; sheet held in both columns, line 10 pass.
+- Still to do: push dc803793a692 once checks pass (`ttp push --detach` in the land worktree), `landed:` note, serve line
+  (after job jd shows the sheet clips byte-equal), sulphur note, `SENT`/`ROWS`/`DUE` notes, the 1842 section of
+  ROWS-floor.md, piece (c) write-up, piece (a) narrowing commit (with the 20784 tidy, `scratch/tidy-20784.patch`).
