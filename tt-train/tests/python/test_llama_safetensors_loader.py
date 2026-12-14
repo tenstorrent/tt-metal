@@ -646,9 +646,9 @@ def gather(tensor, shard_dim: int | None) -> np.ndarray:
         assert sharding.is_fully_replicated, f"expected a replicated tensor, got {sharding.placements}"
     else:
         placement = sharding.placements[ttml.mesh().axis_index("tp")]
-        assert isinstance(placement, ttnn.PlacementShard) and placement.dim == shard_dim, (
-            f"expected a shard on dim {shard_dim} over 'tp', got {sharding.placements}"
-        )
+        assert (
+            isinstance(placement, ttnn.PlacementShard) and placement.dim == shard_dim
+        ), f"expected a shard on dim {shard_dim} over 'tp', got {sharding.placements}"
     return sharding.gather(tensor).astype(np.float32)
 
 
@@ -1443,7 +1443,7 @@ class TestWriteHf:
             return real_replace(src, dst)
 
         monkeypatch.setattr(os, "replace", fail_install_then_restore)
-        with pytest.raises(RuntimeError, match=r"prior files are preserved in .*\.backup") as exc_info:
+        with expect_error(RuntimeError, r"prior files are preserved in .*\.backup") as exc_info:
             hf_format.write([("a", new_a), ("b", new_b)], self.LAYOUT, out, dtype=np.float32, max_shard_size=40)
         # Staging dir was kept beside out_dir (not inside it) with the backed-up file intact.
         kept = list(tmp_path.glob(f".hf_export_{out.name}_*"))

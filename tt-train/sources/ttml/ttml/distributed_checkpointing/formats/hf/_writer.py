@@ -415,11 +415,13 @@ def write(
 
 
 class _HfSpecProvider(Protocol):
-    def hf_spec(self, parameter_names: Iterable[str] | None = None) -> HfSpec: ...
+    def hf_spec(self, parameter_names: Iterable[str] | None = None) -> HfSpec:
+        ...
 
 
 class _HfLayoutProvider(Protocol):
-    def hf_layout(self, parameter_names: Iterable[str] | None = None) -> Mapping[str, HfTensors]: ...
+    def hf_layout(self, parameter_names: Iterable[str] | None = None) -> Mapping[str, HfTensors]:
+        ...
 
 
 def _resolve_model_spec(model: Any, spec: HfSpec | Mapping[str, HfTensors] | None) -> HfSpec:
