@@ -269,10 +269,6 @@ void kernel_main() {
         [[maybe_unused]] DeliveryStamps stamps(sender_config->get_result_buffer_address());
         // Laps that sent their packets (all of them unless the stream is gated).
         uint32_t laps_sent = stream_repeat;
-        // A start delay is waited once here, before the timed loop, so lap logs and the profiler exclude it.
-        if (stream_start_delay != 0) {
-            stream_idle_wait(stream_start_delay);
-        }
         const uint64_t loop_start = get_timestamp();
         // A gated stream (an interferer, not scored) takes the nested loops, where skipping a lap is one branch.
         if (lap_length <= MAX_FLAT_LAP && !STREAM_GATED) {
@@ -435,6 +431,13 @@ void kernel_main() {
     };
 
     PERF_HOT(perf_hot_calibrate();)
+    // A stream's start delay is waited once here, before every timer the run reports (the profiler's cycles here, the
+    // stream loop's busy cycles and lap log), so none of them include it.
+    if constexpr (STREAM_MODE) {
+        if (stream_start_delay != 0) {
+            stream_idle_wait(stream_start_delay);
+        }
+    }
     // Round-robin packet sending: send one packet from each config per iteration
     uint64_t start_timestamp = get_timestamp();
     PERF_BD_SUMMARY_SET_SINCE(0, perf_t0);  // S_SETUP
