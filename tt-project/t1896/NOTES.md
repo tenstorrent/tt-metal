@@ -107,3 +107,50 @@ Design: ltx-rt-mac note 14e2619b8e43ece6 (reply route `ttp note --reply 14e2619b
 - Next: write + self test them, stage to `/mnt/raid/smarton/fasth3-d30u08/t1896/` (ledger entry), `selftest` and
   `collect` on the box, read `tt-device-mcp status` (tasks 1891 / 1893 first), send a1 with
   `send.sh run yyz2-d30u08 1896 a1 570 "voice-row control D/sham/R/Z" -- bash <Q>/bin/arm1896.sh a1 D,sham,R,Z`.
+
+## 08:50 PST (10th compaction): hand-off of run 7404. 0 of 6 forwards used, no device job sent.
+- Written, committed (60efb7578af4, 39ce0b9c3cbe): `drive1896.py`, `arm1896.sh`, `stage1896.sh`, `rows1896.py`.
+  No-device self test of driver + rows script passed (scratch `/home/smarton/fasth3/data/t1896/selftest/`: o1
+  D,sham,R,Z ledger 4; o2 R0,Z0 ledger 6; o3 a 7th forward refused). Not exercised: pytest collection, device path.
+- 08:48 PST: kit STAGED on yyz2-d30u08 at `/mnt/raid/smarton/fasth3-d30u08/t1896/` (9 files, DEV.sha256
+  1ec9b2fda1c09e42); machine ledger entry #10491 (expires 12-21, undo: remove that folder). `selftest` / `collect`
+  on the box not run yet. Re-stage after any change of the rig files (stage1896.sh rewrites DEV.sha256).
+- Order 5947 (task 1895) changes nothing here. Coordinator update 08:40 PST: ltx-rt-mac's note 97119b03d94b1a0a
+  (reply route `ttp note --reply 97119b03d94b1a0a`); read its design file before any send; RULE may take its
+  lines only while no device result exists (keep the first file beside it with its hash, say why it changed).
+- Design file (read only, execute nothing):
+  `/home/smarton/work/ltx-rt-mac/t487/run2529/voice-control-transfer/retained/2514/voice-conditioning-next-control.md`
+  (sha256 0ad8e13a..., verified), manifest `voice-conditioning-manifest.json` (db22d724..., a 53-file hash list
+  only), `source-fixture-bindings.json` (prompt_as_sent f5588a0c... = file minus last newline; file hash
+  98462429... = our rig's prompt.txt prefix; local twin `tt-project/t1870/prompt-served.txt`).
+- Gaps of RULE + rig against the design (design line numbers, read by a subagent 08:47 PST; check each line
+  yourself before changing the rig):
+  1. L39 'If sham is unexpectedly large, the injection/cache/replay is invalid' (no number): RULE only reports
+     D-sham. Add an 'invalid replay' label; ask ltx-rt-mac for the number in the rows note, do not invent one.
+  2. L39 denominator 'max(RMS(D velocity),1e-12)'; L36 'A zero reference RMS uses absolute error', 'max absolute
+     error, finite counts': add the clamp, max abs and finite counts to rows1896.py.
+  3. L38 'All unchanged input tensors must have identical bytes': judge the target rows in (video, audio) and
+     every other unchanged input across arms (now reported only; big tensors hashed on first + last device).
+  4. L29 'only target rows receive scheduler writes', L30 'plus the updated target state', L38 'write-mask': the
+     rig halts before the step write, so none is captured. Either capture the write on a copy or say in the note
+     that the single-forward rig makes no scheduler write at all (state read back unchanged after the halt).
+  5. L29 padding '[78205,79872)', 'zero participation of padded keys', '810 target audio rows': assert 78205 /
+     79872 / 810 and the offsets; the rig compares only logical_n and pad_to between arms.
+  6. L38 'atol=1e-6 and rtol=1e-6' for the fp32 normalization (prep: R2-R and D32-Q bit-equal: record it).
+  7. L50 'records actual loaded identities', L26 'checkpoint/config/cache identity': add weights / config hashes,
+     TT_DIT_CACHE_DIR lineage, interpreter, command; L11 names native tree 759b1ee379de and an encoder hash.
+  8. L28 'Save the actual mean [2,32,255], statistics [32], and R': prep saves R, hashes mean + statistics only.
+  9. L30 'Reset to the same input state before every arm, including cache state', 'all relevant cached projected
+     values refreshed': record the cache state per arm and judge the projections (now saved, not judged).
+  10. L41 'R->Z is weak' (no number): RULE narrows the trigger to audio 'not detected'; the 2x line matches.
+      'Keep their slots/time/positions and picture-conditioned prompt embeddings fixed': judge a2 against a1.
+- Next (exact): (a) amend RULE (keep `RULE.v1`, sha256 14288945489adc8b...) and rows1896.py / drive1896.py for
+  gaps 1-10, rerun the local self test (`fasth3-cpu`, build `/home/smarton/fasth3/data/builds/7521c0d87053`);
+  (b) `bash tt-project/t1896/stage1896.sh`; on the box `bash <Q>/bin/arm1896.sh x selftest` and `... x collect`;
+  check prompt.txt full sha256 98462429d45915d22ff151638a16e7f0e956843c90551044d92eef606064bb6b; (c) read
+  `ssh yyz2-d30u08 "tt-device-mcp status"` (tasks 1891 / 1893 first), then `ttp detach --step none t1896-a1
+  --idle-ok "waits on the yyz2-d30u08 broker" -- tt-project/harness/templates/broker-box/send.sh run yyz2-d30u08
+  1896 a1 570 "voice-row control D/sham/R/Z" -- bash /mnt/raid/smarton/fasth3-d30u08/t1896/bin/arm1896.sh a1
+  D,sham,R,Z`; probe `send.sh probe yyz2-d30u08 1896 a1`; (d) rows1896.py on the box CPU, conditional job a2
+  `R0,Z0` only if R-Z is not detected in audio; (e) rows to ltx-rt-mac (`ttp note --reply 97119b03d94b1a0a`),
+  `ROWS voice control:` note, result.json.
