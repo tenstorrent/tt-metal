@@ -60,21 +60,19 @@ constexpr uint32_t expert_id_bits_mask = routing_rows::id_bits_mask_of(expert_ti
 
 #ifdef TRISC_MATH
 namespace ckernel::sfpu {
-// (an SFPLOAD / SFPSTORE address offset is in DEST rows: a 32 x 32 tile is 64 rows of 16 lanes - the id tile two tiles
-// on is 128 rows on, as ttnn.topk's index tile in ckernel_sfpu_topk.h)
-constexpr uint32_t kDestRowsPerTile = 64, kIdTileDestOffset = 2 * kDestRowsPerTile;
+// A 32x32 tile occupies 64 rows of 16 lanes in DEST.
+constexpr uint32_t kRouterVectorsPerTile = 64 / SFP_DESTREG_STRIDE;
 
 // Keep each vector in the SFPU until all staged TP partials have been
 // added in arrival order. Only the final FP32 sum goes back to DEST.
 template <uint32_t count>
 inline void sum_router_partials() {
-    constexpr uint32_t vectors_per_tile = kDestRowsPerTile / SFP_DESTREG_STRIDE;
     // One 16x16 face per unrolled group of eight 32-lane vectors.
 #pragma GCC unroll 8
-    for (uint32_t vector = 0; vector < vectors_per_tile; ++vector) {
+    for (uint32_t vector = 0; vector < kRouterVectorsPerTile; ++vector) {
         sfpi::vFloat sum = sfpi::dst_reg[0];
         for (uint32_t i = 1; i <= count; ++i) {
-            sfpi::vFloat partial = sfpi::dst_reg[i * vectors_per_tile];
+            sfpi::vFloat partial = sfpi::dst_reg[i * kRouterVectorsPerTile];
             sum += partial;
         }
         sfpi::dst_reg[0] = sum;
@@ -82,21 +80,19 @@ inline void sum_router_partials() {
     }
 }
 
-// a score tile's top-K keys: the fp32 score with its low mantissa bits (id_mask) replaced by the expert id (the uint16
-// id tile two DEST tiles on): ttnn.topk's fused keys at fp32 - 9 bits instead of bf16, raw INT32 words
+// Read both tiles as raw words. The score is in DEST 1 and the expert
+// ID in DEST 3. Replace only the low mantissa bits reserved for the ID.
 template <uint32_t id_mask>
 inline void router_topk_key() {
     TOPK_SFPENCC_ALL_LANES_ON();
-    sfpi::vConstIntPrgm0 = id_mask;
-    for (int i = 0; i < 32; i++) {
-        TTI_SFPLOAD(p_sfpu::LREG0, InstrModLoadStore::INT32, ADDR_MOD_7, 0);
-        TTI_SFPLOAD(p_sfpu::LREG1, InstrModLoadStore::INT32, ADDR_MOD_7, kIdTileDestOffset);
-        TTI_SFPAND(0, p_sfpu::LREG12, p_sfpu::LREG1, 0);  // the id (the high half of a uint16 in 32-bit DEST: junk)
-        TTI_SFPOR(0, p_sfpu::LREG12, p_sfpu::LREG0, 0);
-        TTI_SFPXOR(0, p_sfpu::LREG12, p_sfpu::LREG0, 0);  // the score's low bits cleared
-        TTI_SFPOR(0, p_sfpu::LREG1, p_sfpu::LREG0, 0);
-        TTI_SFPSTORE(p_sfpu::LREG0, InstrModLoadStore::INT32, ADDR_MOD_7, 0);
-        TTI_INCRWC(0, 2, 0, 0);
+    const sfpi::vUInt id_bits = id_mask;
+    const sfpi::vUInt score_bits = ~id_bits;
+#pragma GCC unroll 8
+    for (uint32_t vector = 0; vector < kRouterVectorsPerTile; ++vector) {
+        sfpi::vUInt score = sfpi::dst_reg[0].mode<sfpi::DataLayout::U32>();
+        sfpi::vUInt id = sfpi::dst_reg[2 * kRouterVectorsPerTile].mode<sfpi::DataLayout::U32>();
+        sfpi::dst_reg[0].mode<sfpi::DataLayout::U32>() = (score & score_bits) | (id & id_bits);
+        sfpi::dst_reg++;
     }
 }
 }  // namespace ckernel::sfpu

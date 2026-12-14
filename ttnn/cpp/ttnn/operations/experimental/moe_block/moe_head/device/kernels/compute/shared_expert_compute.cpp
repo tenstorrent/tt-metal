@@ -213,12 +213,14 @@ void router_logits() {
                 }
                 tile_regs_commit();
                 tile_regs_wait();
+                // DEST is expert-major. Keep each token row contiguous in L1 so
+                // the column processor can send all its expert tiles together.
                 for (uint32_t expert = 0; expert < expert_tiles; ++expert) {
                     for (uint32_t row = 0; row < router_row_tiles_per_group; ++row) {
                         pack_tile<true>(
                             expert * router_row_tiles_per_group + row,
                             router_out_cb,
-                            expert * router_core_row_tiles + row_group + row);
+                            (row_group + row) * expert_tiles + expert);
                     }
                 }
                 tile_regs_release();

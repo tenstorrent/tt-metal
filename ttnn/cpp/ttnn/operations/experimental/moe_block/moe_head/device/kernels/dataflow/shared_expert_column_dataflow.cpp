@@ -405,37 +405,33 @@ void process_row_block(const ColumnDataflowArgs& args, uint32_t block, uint32_t&
     const auto y_accessor = TensorAccessor(y_args, y_address, moe_block_tiles::kBf16TileBytes);
     // Publish the local partial logits to the owner or to the fabric port serving it.
     auto send_router_out = [&](uint32_t iteration) {
-        cb_wait_front(router_out_cb, router_expert_tiles_per_column * router_core_row_tiles);
-        // (row tile `row_tile` of mine: my own owner's block into its router core's HOLD, another owner's straight
-        // into the port sub-block it leaves from - (NoC, base, count) a row tile; the count router_expert_tiles
-        // tiles, after they landed)
-        const uint32_t router_out_address = get_read_ptr(router_out_cb);
-        for (uint32_t row_tile = 0; row_tile < router_core_row_tiles; ++row_tile) {
-            const uint32_t call_row_tile =
-                iteration * router_core_row_tiles + row_tile;  // (my row tile call_row_tile of the call)
-            const uint32_t destination_noc_xy = args.router_destination_noc_xy(call_row_tile),
-                           destination_noc_x = moe_head_port_words::kNocXyX.get(destination_noc_xy),
-                           destination_noc_y = moe_head_port_words::kNocXyY.get(destination_noc_xy);
-            const uint32_t destination_base = args.router_destination_base(call_row_tile),
-                           destination_counter = args.router_destination_counter(call_row_tile);
-            for (uint32_t expert_tile = 0; expert_tile < args.router_expert_tiles; ++expert_tile) {
+        constexpr uint32_t pages = router_expert_tiles_per_column * router_core_row_tiles;
+        constexpr uint32_t row_bytes = router_expert_tiles_per_column * moe_block_tiles::kFp32TileBytes;
+        cb_wait_front(router_out_cb, pages);
+        if (args.router_expert_tiles) {
+            const uint32_t source = get_read_ptr(router_out_cb);
+            const uint32_t offset = args.router_first_expert_tile * moe_block_tiles::kFp32TileBytes;
+            const uint32_t bytes = args.router_expert_tiles * moe_block_tiles::kFp32TileBytes;
+            uint64_t counters[router_core_row_tiles];
+            // Rotate the first destination so adjacent columns can start on different ports.
+            for (uint32_t i = 0; i < router_core_row_tiles; ++i) {
+                const uint32_t row = (args.column_noc_x + i) % router_core_row_tiles;
+                const uint32_t index = iteration * router_core_row_tiles + row;
+                const uint32_t xy = args.router_destination_noc_xy(index);
+                const uint32_t x = moe_head_port_words::kNocXyX.get(xy);
+                const uint32_t y = moe_head_port_words::kNocXyY.get(xy);
+                // Even a narrow final column reserves a full row in the CB.
                 noc_async_write(
-                    router_out_address +
-                        (expert_tile * router_core_row_tiles + row_tile) * moe_block_tiles::kFp32TileBytes,
-                    get_noc_addr(
-                        destination_noc_x,
-                        destination_noc_y,
-                        destination_base +
-                            (args.router_first_expert_tile + expert_tile) * moe_block_tiles::kFp32TileBytes),
-                    moe_block_tiles::kFp32TileBytes);
+                    source + row * row_bytes, get_noc_addr(x, y, args.router_destination_base(index) + offset), bytes);
+                counters[i] = get_noc_addr(x, y, args.router_destination_counter(index));
             }
-            noc_async_write_barrier();  // (landed before the count)
-            if (args.router_expert_tiles) {
-                noc_semaphore_inc(
-                    get_noc_addr(destination_noc_x, destination_noc_y, destination_counter), args.router_expert_tiles);
+            // Wait once for the entire iteration before publishing any row.
+            noc_async_write_barrier();
+            for (uint64_t counter : counters) {
+                noc_semaphore_inc(counter, args.router_expert_tiles);
             }
         }
-        cb_pop_front(router_out_cb, router_expert_tiles_per_column * router_core_row_tiles);
+        cb_pop_front(router_out_cb, pages);
     };
     for (uint32_t iteration = 0; iteration < router_iterations;
          ++iteration) {  // (router iterations: my rows iteration x router_core_row_tiles ..)
