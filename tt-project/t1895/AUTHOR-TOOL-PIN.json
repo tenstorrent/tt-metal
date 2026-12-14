@@ -1,0 +1,21 @@
+{
+ "task": "FastH3 1895: Flash arm A first + last, the author tool pin (ahead of the addendum RULE-v2-author)",
+ "pinned": "2026-12-14 10:57 PST, while no author render R of the cohort exists (the furthest is inside its first forward) and no A-R or D-R figure has been computed",
+ "tools": {
+  "tt-project/t1895/acc1895author.py": "f4ee56fa58650b9444737278fe131ec191c2384a4905564ef1deadcf60ab9c60",
+  "tt-project/t1895/acc1895v2.py": "7388edfc5ce68aae8021fd94de2f54aa15854255bce512ff9ac71580c6e68be8"
+ },
+ "rule": {
+  "file": "RULE-v2.json",
+  "sha256": "924524bfee8ab1291048beb63015ce4e27da0a9839bed9ed701e4fcc21ee6cd6"
+ },
+ "protocol_sha256": "0a99173556d1aaadb5c52e922055ef440481952ba053b8b3d8d30d2cda7492a5",
+ "selftest": "acc1895author.py selftest on the project host: ok (synthetic arrays and three synthetic frames through the .yuv and PNG paths; no cohort byte read). PyAV 17.1.0 (libavcodec 62.28.101, libswscale 9.5.101), numpy 2.2.6",
+ "representations": {
+  "lossless": "D and A: the yuv420p frames the device job kept (.yuv). R: the 8-bit RGB PNG frames the authors' decode writes (frames/NNNN.png, 243 files). R is RGB 4:4:4, ours are yuv420p: one chroma subsampling on our side, D and A alike. Same decoder call for all (PyAV rgb24).",
+  "delivered": "D and A: the delivered mp4 of the device job (our export, libx264 ultrafast crf 20). R: authors-export.mp4 as the authors' own export step writes it. Lossy on each side and not the same encode: labelled so in every row."
+ },
+ "frames": "all 243, aligned by index; no window, no time warp, no registration, no histogram or exposure change",
+ "gates": "RULE-v2.json's author gate, unchanged: per representation and per q in rgb_psnr_db, luma_psnr_db, luma_pcc: mean_f q(A,R) >= mean_f q(D,R) - eps AND min_f q(A,R) >= min_f q(D,R) - eps; 12 gates a case; a frame with no number = PENDING; A-D rows carry no pass line",
+ "still_owed_before_any_A_R_figure": "the addendum RULE-v2-author.json: mode calib three times on the D-R bytes of the first finished R, mode eps for the largest absolute differences, then the freeze with this tool hash and those epsilons; mode case refuses to run without it; mode calib refuses an arm clip"
+}
