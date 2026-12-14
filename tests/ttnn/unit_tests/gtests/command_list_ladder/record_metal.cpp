@@ -20,6 +20,8 @@
 #include <tt-metalium/workload/run_args/program_run_args.hpp>
 #include <tt-metalium/workload/specification/program_spec.hpp>
 
+#include <tt_stl/assert.hpp>
+
 #include "tests/tt_metal/tt_metal/api/metal2_host_api/test_helpers.hpp"
 
 #include "metal_programs.hpp"
@@ -89,14 +91,17 @@ void add_cases(Recording& recording, distributed::MeshCommandQueue& cq, const st
 // around make_metal_list(), with record_stage passing !stage.add_weights || list_weights. Not done uncompiled.
 
 // Records one stage from slot "input" to slot "output", both patchable if `patchable`. A stage that adds weights
-// reads them from a tensor of fixed random data, which is slot "weights" of manifest.persistent if `list_weights`.
+// reads them from a tensor of fixed random data, which is slot "weights" of manifest.external if `list_weights`.
+// With `patchable_tiles`, for a stage on one node, the list also has the runtime parameters "num_tiles" and
+// "start_tile": the tiles the node works on. Each names the argument of every kernel that holds that value.
 Recording record_stage(
     distributed::MeshDevice& device,
     const std::string& name,
     const Stage& stage,
     const TensorSpec& tensor_spec,
     bool patchable = true,
-    bool list_weights = true) {
+    bool list_weights = true,
+    bool patchable_tiles = false) {
     auto& cq = device.mesh_command_queue(0);
     auto input = allocate(device, tensor_spec);
     auto output = allocate(device, tensor_spec);
@@ -107,6 +112,9 @@ Recording record_stage(
     recording.manifest.inputs = {slot_of("input", *input)};
     recording.manifest.outputs = {slot_of("output", *output)};
     recording.owners = {input, output};
+    if (stage.tiles_per_node.size() > 1) {
+        recording.features.exercises.insert(Feature::PerNodeArguments);
+    }
 
     std::shared_ptr<MeshTensor> weights;
     if (stage.add_weights) {
@@ -115,10 +123,11 @@ Recording record_stage(
         write_slot(cq, slot, random_bfloat16_bytes(tensor_spec.compute_packed_buffer_size_bytes(), /*seed=*/7));
         recording.owners.push_back(weights);
         if (list_weights) {
-            recording.manifest.persistent = {slot};
+            recording.manifest.external = {slot};
         } else {
             // M4's control: the list reads a tensor the manifest leaves out.
             recording.manifest.footprint_known = false;
+            recording.features.needs.insert(Feature::ExternalTensors);
         }
     }
     const StageTensors tensors{*input, *output, weights.get()};
@@ -131,11 +140,25 @@ Recording record_stage(
 
     auto workload = make_stage_workload(device, name, stage, tensors);
     const Program& program = workload.get_programs().begin()->second;
+    CmdListParameters parameters =
+        patchable ? tensor_parameters(program, {{"input", "src"}, {"output", "dst"}}) : CmdListParameters{};
+    if (patchable_tiles) {
+        TT_FATAL(stage.tiles_per_node.size() == 1, "Only a stage on one node has patchable tiles");
+        const auto arg = [&](const char* kernel, const char* arg_name) {
+            return CmdListRuntimeArgInfo{
+                .program = std::cref(program),
+                .kernel_name = KernelSpecName{kernel},
+                .arg_name = arg_name,
+                .nodes = {NodeCoord{0, 0}},
+            };
+        };
+        parameters.runtime_parameters[CmdListRuntimeArgName{"num_tiles"}] = {
+            arg("reader", "num_pages"), arg("compute", "num_tiles"), arg("writer", "num_pages")};
+        parameters.runtime_parameters[CmdListRuntimeArgName{"start_tile"}] = {
+            arg("reader", "start_id"), arg("writer", "start_id")};
+    }
     CommandListBuilder builder(device);
-    builder.add(
-        cq,
-        workload,
-        patchable ? tensor_parameters(program, {{"input", "src"}, {"output", "dst"}}) : CmdListParameters{});
+    builder.add(cq, workload, parameters);
     recording.list = make_metal_list(builder.build(cq));
     return recording;
 }
@@ -300,6 +323,7 @@ Recording record_M5(distributed::MeshDevice& device) {
     recording.manifest.inputs = {slot_of("input0", *input0), slot_of("input1", *input1)};
     recording.manifest.outputs = {slot_of("output0", *output0), slot_of("output1", *output1)};
     recording.owners = {input0, output0, input1, output1};
+    recording.features.exercises.insert(Feature::ProgramReuse);
 
     // One program run normally on the first pair of tensors, then on the second. It is gone before anything is
     // recorded.
@@ -348,5 +372,20 @@ Recording record_M7(distributed::MeshDevice& device, uint32_t num_programs) {
 }
 
 Recording record_M8(distributed::MeshDevice& device) { return record_chain(device, "ladder_m8", 2); }
+
+Recording record_M9(distributed::MeshDevice& device) {
+    return record_stage(
+        device,
+        "ladder_m9",
+        Stage{.tiles_per_node = {kM9NumTiles}},
+        dram_tile_spec(kM9NumTiles),
+        /*patchable=*/true,
+        /*list_weights=*/true,
+        /*patchable_tiles=*/true);
+}
+
+Recording record_M10(distributed::MeshDevice& device) {
+    return record_stage(device, "ladder_m10", Stage{.tiles_per_node = {4}}, dram_tile_spec(4));
+}
 
 }  // namespace command_list_ladder

@@ -58,17 +58,17 @@ TEST_P(CommandListLadder, T4_ChainWithFreedIntermediates) {
 // Under ScrubRestore the mask's memory is overwritten and only the manifest brings it back.
 TEST_P(CommandListLadder, T5a_HostUploadWhileRecording) {
     ReplaySession session = cross_seam(record_T5a(*mesh_device_), GetParam(), allocation_log());
-    ASSERT_EQ(session.manifest.persistent.size(), 1u);
+    ASSERT_EQ(session.manifest.external.size(), 1u);
     replay_refill(session);
 }
 
-// The control for T5a under ScrubRestore: without the mask in manifest.persistent, the replay must go wrong.
+// The control for T5a under ScrubRestore: without the mask in manifest.external, the replay must go wrong.
 TEST_P(CommandListLadder, T5a_UnlistedMaskIsScrubbed) {
     if (GetParam() != Transport::ScrubRestore) {
         GTEST_SKIP() << "Only ScrubRestore overwrites what the manifest does not list";
     }
     ReplaySession session = cross_seam(record_T5a(*mesh_device_, Mask::Unlisted), GetParam(), allocation_log());
-    ASSERT_TRUE(session.manifest.persistent.empty());
+    ASSERT_TRUE(session.manifest.external.empty());
     replay_unlisted(session);
 }
 
@@ -79,7 +79,7 @@ TEST_P(CommandListLadder, T5a_FreedMaskIsSwept) {
         GTEST_SKIP() << "Teardown and ScrubRestore are the two sides of this control";
     }
     ReplaySession session = cross_seam(record_T5a(*mesh_device_, Mask::Freed), GetParam(), allocation_log());
-    ASSERT_TRUE(session.manifest.persistent.empty());
+    ASSERT_TRUE(session.manifest.external.empty());
     if (GetParam() == Transport::Teardown) {
         replay_refill(session);
     } else {
@@ -89,7 +89,7 @@ TEST_P(CommandListLadder, T5a_FreedMaskIsSwept) {
 
 // This passes under ScrubRestore only because the list keeps the pad-value tensor allocated, so the transport never
 // overwrites it. See the disabled test below.
-TEST_P(CommandListLadder, T5b_OpOwnedState) {
+TEST_P(CommandListLadder, T5b_OpAllocatedTensor) {
     ReplaySession session = cross_seam(record_T5b(*mesh_device_), GetParam(), allocation_log());
     replay_refill(session);
 }
@@ -97,13 +97,13 @@ TEST_P(CommandListLadder, T5b_OpOwnedState) {
 // Disabled because it states an API that does not exist rather than probing an error. A list holds the tensors its
 // ops' factories allocated as ttnn::command_list::detail::CmdListOpOwnedResources, a vector of
 // std::shared_ptr<const void>, and has no accessor for them. A serialised list needs their specs, addresses and
-// bytes, so the manifest's persistent state should be able to list them: something like
+// bytes, so the manifest should be able to list them among its external tensors: something like
 //     std::vector<std::reference_wrapper<const tt::tt_metal::MeshTensor>> CommandList::op_owned_tensors() const
 // Until then, the L1 a list still holds after a teardown is state that no manifest accounts for.
-TEST_P(CommandListLadder, DISABLED_T5b_OpOwnedStateIsListedInTheManifest) {
+TEST_P(CommandListLadder, DISABLED_T5b_OpAllocatedTensorIsReported) {
     ReplaySession session = cross_seam(record_T5b(*mesh_device_), Transport::Teardown, allocation_log());
     size_t listed_l1_bytes = 0;
-    for (const Slot& slot : session.manifest.persistent) {
+    for (const Slot& slot : session.manifest.external) {
         if (slot.spec.memory_config().buffer_type() == tt::tt_metal::BufferType::L1) {
             listed_l1_bytes += slot.spec.compute_packed_buffer_size_bytes();
         }

@@ -30,7 +30,7 @@ Recording record_M2(tt::tt_metal::distributed::MeshDevice& device);
 Recording record_M3(tt::tt_metal::distributed::MeshDevice& device);
 
 // M4: output = input + weights. The weights are written once, here, and are never patched: slot "weights" of
-// manifest.persistent. With list_weights false the manifest leaves them out, which a replay after ScrubRestore must
+// manifest.external. With list_weights false the manifest leaves them out, which a replay after ScrubRestore must
 // not survive.
 Recording record_M4(tt::tt_metal::distributed::MeshDevice& device, bool list_weights = true);
 
@@ -50,5 +50,14 @@ Recording record_M7(tt::tt_metal::distributed::MeshDevice& device, uint32_t num_
 
 // M8: M3's chain, for replays that patch "input" to a tensor allocated after recording.
 Recording record_M8(tt::tt_metal::distributed::MeshDevice& device);
+
+// M9: the abs program on one node over kM9NumTiles tiles. Beside "input" and "output" the list has two runtime
+// parameters: "num_tiles", how many tiles the node works on, and "start_tile", the first of them. Each names one
+// argument in more than one kernel.
+inline constexpr uint32_t kM9NumTiles = 8;
+Recording record_M9(tt::tt_metal::distributed::MeshDevice& device);
+
+// M10: the abs program on one node, for replays that are queued without waiting.
+Recording record_M10(tt::tt_metal::distributed::MeshDevice& device);
 
 }  // namespace command_list_ladder

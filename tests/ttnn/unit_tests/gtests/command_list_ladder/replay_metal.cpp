@@ -8,6 +8,7 @@
 
 #include <algorithm>
 #include <cstddef>
+#include <cstdint>
 #include <exception>
 #include <string>
 #include <vector>
@@ -158,12 +159,12 @@ void replay_M3_bystander(ReplaySession& session) {
 }
 
 void replay_M4(ReplaySession& session) {
-    ASSERT_EQ(session.manifest.persistent.size(), 1u);
+    ASSERT_EQ(session.manifest.external.size(), 1u);
     replay_then_patch(session, {"input", "output"});
 }
 
 void replay_M4_unlisted(ReplaySession& session) {
-    ASSERT_TRUE(session.manifest.persistent.empty());
+    ASSERT_TRUE(session.manifest.external.empty());
     ASSERT_EQ(session.cases.size(), 3u);
     const Case& test_case = session.cases[0];
     const Slot input = session.slot("input");
@@ -222,8 +223,10 @@ void replay_M8_aliased(ReplaySession& session) {
 
     const MeshTensor aliased =
         MeshTensor::allocate_on_device(*session.list->command_queue().device(), intermediate.spec);
+    // Not a skip, for the reason given in replay_M3_bystander().
     if (aliased.address() != intermediate.address) {
-        GTEST_SKIP() << "The new input did not land on the freed intermediate";
+        FAIL() << "The new input did not land on the freed intermediate, so this rung tests nothing: the allocator "
+                  "no longer hands out the lowest free block first";
     }
     const Slot aliased_input = slot_of("input", aliased);
     session.patch("input", aliased_input);
@@ -233,12 +236,76 @@ void replay_M8_aliased(ReplaySession& session) {
     session.write(aliased_input, test_case.inputs.at("input"));
     try {
         session.enqueue();
-    } catch (const std::exception&) {
-        // The checked replay refused the list.
-        return;
+    } catch (const std::exception& e) {
+        FAIL() << "Hazard closed: the checked replay now refuses an input that is on the list's own intermediate ("
+               << e.what() << "). Turn this rung into a test of that refusal";
     }
-    EXPECT_TRUE(bit_exact(test_case.expected.at("output"), session.read(output)))
-        << "the checked replay accepted an input that is on the list's own intermediate";
+    const Bytes actual = session.read(output);
+    EXPECT_FALSE(bit_exact(test_case.expected.at("output"), actual))
+        << "Hazard closed: the output is right although the input is on the list's own intermediate";
+    // A replay that did not run would also leave something other than the expected output.
+    EXPECT_FALSE(bit_exact(sentinel_for(output), actual)) << "the replay did not write its output";
+}
+
+void replay_M9(ReplaySession& session) {
+    ASSERT_EQ(session.cases.size(), 3u);
+    const Slot output = session.slot("output");
+    const size_t tile_bytes = output.spec.compute_page_size_bytes();
+    const size_t num_tiles = output.spec.compute_packed_buffer_size_bytes() / tile_bytes;
+    ASSERT_GE(num_tiles, 4u);
+    replay_case(session, session.manifest, session.cases[0], "replay as recorded");
+
+    // The middle half of the tiles.
+    const auto first = static_cast<uint32_t>(num_tiles / 4);
+    const auto count = static_cast<uint32_t>(num_tiles / 2);
+    session.patch_argument("num_tiles", count);
+    session.patch_argument("start_tile", first);
+    {
+        const Case& test_case = session.cases[1];
+        const Bytes& whole = test_case.expected.at("output");
+        Bytes expected = sentinel_for(output);
+        const auto begin = static_cast<std::ptrdiff_t>(first * tile_bytes);
+        const auto end = static_cast<std::ptrdiff_t>((first + count) * tile_bytes);
+        std::copy(whole.begin() + begin, whole.begin() + end, expected.begin() + begin);
+        ASSERT_TRUE(expected != whole) << "the case cannot tell half the tiles from all of them";
+        session.write(session.slot("input"), test_case.inputs.at("input"));
+        session.write(output, sentinel_for(output));
+        session.enqueue();
+        EXPECT_TRUE(bit_exact(expected, session.read(output)))
+            << "replay after patching the node to tiles [" << first << ", " << first + count << ")";
+    }
+
+    session.patch_argument("num_tiles", static_cast<uint32_t>(num_tiles));
+    session.patch_argument("start_tile", 0);
+    replay_case(session, session.manifest, session.cases[2], "replay after patching the node back to every tile");
+}
+
+void replay_M10(ReplaySession& session) {
+    ASSERT_EQ(session.cases.size(), 3u);
+    const Slot input = session.slot("input");
+    const Slot output = session.slot("output");
+    const Slot new_input = session.allocate_like(input);
+    const Slot new_output = session.allocate_like(output);
+    const Case& first = session.cases[0];
+    const Case& second = session.cases[1];
+    ASSERT_TRUE(first.expected.at("output") != second.expected.at("output")) << "the cases cannot tell replays apart";
+
+    session.write(input, first.inputs.at("input"));
+    session.write(output, sentinel_for(output));
+    session.write(new_input, second.inputs.at("input"));
+    session.write(new_output, sentinel_for(new_output));
+
+    // Nothing here waits. The patch is queued behind the first replay and in front of the second.
+    session.enqueue(Wait::No);
+    session.patch("input", new_input, Wait::No);
+    session.patch("output", new_output, Wait::No);
+    session.enqueue(Wait::No);
+    session.finish();
+
+    EXPECT_TRUE(bit_exact(first.expected.at("output"), session.read(output)))
+        << "the replay queued before the patch did not use the recorded tensors";
+    EXPECT_TRUE(bit_exact(second.expected.at("output"), session.read(new_output)))
+        << "the replay queued after the patch did not use the patched tensors";
 }
 
 }  // namespace command_list_ladder

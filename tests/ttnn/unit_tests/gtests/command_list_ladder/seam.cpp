@@ -4,10 +4,14 @@
 
 #include "seam.hpp"
 
+#include <gtest/gtest.h>
+
 #include <algorithm>
 #include <cstdint>
 #include <memory>
 #include <optional>
+#include <set>
+#include <string>
 #include <unordered_map>
 #include <utility>
 
@@ -62,16 +66,24 @@ public:
 
     distributed::MeshCommandQueue& command_queue() override { return list_.command_queue(); }
 
-    void enqueue() override {
-        EnqueueCommandList(list_.command_queue(), list_, /*blocking=*/true, /*check_dram_overlap=*/true);
+    void enqueue(bool blocking) override {
+        EnqueueCommandList(list_.command_queue(), list_, blocking, /*check_dram_overlap=*/true);
     }
 
-    void update_tensor(const std::string& name, const MeshTensor& tensor) override {
+    void update_tensor(const std::string& name, const MeshTensor& tensor, bool blocking) override {
         list_.update_args(
             CmdListArgPatch{
                 .tensor_args = {{CmdListTensorArgName{name}, ProgramRunArgs::TensorArgument{tensor}}},
             },
-            /*blocking=*/true);
+            blocking);
+    }
+
+    void update_runtime_arg(const std::string& name, uint32_t value, bool blocking) override {
+        list_.update_args(
+            CmdListArgPatch{
+                .runtime_args = {{CmdListRuntimeArgName{name}, ArgValue(value)}},
+            },
+            blocking);
     }
 
 private:
@@ -165,11 +177,11 @@ void poison(distributed::MeshCommandQueue& cq, const Allocation& allocation) {
     distributed::EnqueueWriteMeshBuffer(cq, view, poison, /*blocking=*/true);
 }
 
-// Destroys the record half's allocations, overwrites the memory they held, and writes back the persistent state.
+// Destroys the record half's allocations, overwrites the memory they held, and writes back the external tensors.
 //
 // What is overwritten is found from the allocator, not from the manifest: every allocation that is live before the
-// owners are destroyed and gone after. What is written back is only what the manifest lists as persistent, read just
-// before. So a list that reads a tensor that is in the owners and not in manifest.persistent replays garbage here,
+// owners are destroyed and gone after. What is written back is only what the manifest lists as external, read just
+// before. So a list that reads a tensor that is in the owners and not in manifest.external replays garbage here,
 // where Teardown would still find the stale bytes.
 //
 // The owners are meant to be every device tensor the record half still held when its record scope closed, listed or
@@ -184,7 +196,7 @@ void poison(distributed::MeshCommandQueue& cq, const Allocation& allocation) {
 // exceptions listed there.
 //
 // What this does not overwrite: memory the list itself holds, which is kernel binaries, its command buffer, and
-// tensors its ops' factories allocated. So a pass shows that the listed persistent state is enough beside what the
+// tensors its ops' factories allocated. So a pass shows that the listed external tensors are enough beside what the
 // list holds. It does not show that the manifest is enough for a replay from disk.
 //
 // The sweep. The fixture's AllocationLog holds every DRAM, L1 and L1_SMALL buffer allocated on the test thread from the
@@ -200,9 +212,9 @@ void poison(distributed::MeshCommandQueue& cq, const Allocation& allocation) {
 void scrub_and_restore(distributed::MeshCommandQueue& cq, Recording& recording, const std::vector<Allocation>& logged) {
     auto& device = *cq.device();
 
-    std::vector<Bytes> persistent;
-    for (const Slot& slot : recording.manifest.persistent) {
-        persistent.push_back(read_slot(cq, slot));
+    std::vector<Bytes> external;
+    for (const Slot& slot : recording.manifest.external) {
+        external.push_back(read_slot(cq, slot));
     }
 
     std::unordered_map<Buffer*, Allocation> freed;
@@ -250,8 +262,8 @@ void scrub_and_restore(distributed::MeshCommandQueue& cq, Recording& recording, 
         logged.size(),
         skipped);
 
-    for (size_t i = 0; i < persistent.size(); ++i) {
-        write_slot(cq, recording.manifest.persistent[i], persistent[i]);
+    for (size_t i = 0; i < external.size(); ++i) {
+        write_slot(cq, recording.manifest.external[i], external[i]);
     }
 }
 
@@ -322,7 +334,7 @@ ReplaySession cross_seam(Recording recording, Transport transport, AllocationLog
             break;
         }
         case Transport::Disk:
-            // Save and load go here: write the list, manifest, cases and the bytes of the persistent slots to disk,
+            // Save and load go here: write the list, manifest, cases and the bytes of the external slots to disk,
             // destroy the recording, then load them back and wrap the loaded list in a ReplayList.
             //
             // Not reached today: CommandListLadder::SetUp skips Disk before the device opens. Remove that skip when
@@ -335,11 +347,54 @@ ReplaySession cross_seam(Recording recording, Transport transport, AllocationLog
     session.manifest = std::move(recording.manifest);
     session.cases = std::move(recording.cases);
     session.owners = std::move(recording.owners);
+    session.features = std::move(recording.features);
+    if (!session.manifest.external.empty()) {
+        session.features.needs.insert(Feature::ExternalTensors);
+    }
+    if (!session.manifest.scratch.empty()) {
+        session.features.needs.insert(Feature::RecordedAllocation);
+    }
+    session.live_ = ReplaySession::Live(true);
     return session;
 }
 
+const char* to_string(Feature feature) {
+    switch (feature) {
+        case Feature::ProgramReuse: return "program_reuse";
+        case Feature::PerNodeArguments: return "per_node_arguments";
+        case Feature::PatchTensor: return "patch_tensor";
+        case Feature::PatchKernelArgument: return "patch_kernel_argument";
+        case Feature::RepatchQueued: return "repatch_queued";
+        case Feature::ExternalTensors: return "external_tensors";
+        case Feature::RecordedAllocation: return "recorded_allocation";
+        case Feature::AllocationAsTarget: return "allocation_as_target";
+        case Feature::RecordedHostWrite: return "recorded_host_write";
+    }
+    return "unknown";
+}
+
+ReplaySession::~ReplaySession() {
+    if (!live_.value) {
+        return;
+    }
+    if (replayed_ && !patched_tensor_) {
+        features.needs.insert(Feature::AllocationAsTarget);
+    }
+    const auto joined = [](const std::set<Feature>& tags) {
+        std::string out;
+        for (const Feature feature : tags) {
+            out += (out.empty() ? "" : ",");
+            out += to_string(feature);
+        }
+        return out;
+    };
+    ::testing::Test::RecordProperty("exercises", joined(features.exercises));
+    ::testing::Test::RecordProperty("needs", joined(features.needs));
+    ::testing::Test::RecordProperty("writes_at_recorded_addresses", std::to_string(writes_at_recorded_addresses_));
+}
+
 Slot ReplaySession::slot(const std::string& name) const {
-    for (const auto* slots : {&manifest.inputs, &manifest.outputs, &manifest.persistent, &manifest.scratch}) {
+    for (const auto* slots : {&manifest.inputs, &manifest.outputs, &manifest.external, &manifest.scratch}) {
         for (const Slot& slot : *slots) {
             if (slot.name == name) {
                 return slot;
@@ -349,7 +404,16 @@ Slot ReplaySession::slot(const std::string& name) const {
     TT_THROW("The manifest has no slot called '{}'", name);
 }
 
-void ReplaySession::write(const Slot& slot, const Bytes& bytes) { write_slot(list->command_queue(), slot, bytes); }
+void ReplaySession::write(const Slot& slot, const Bytes& bytes) {
+    const bool own = std::any_of(allocated.begin(), allocated.end(), [&](const MeshTensor& tensor) {
+        return tensor.address() == slot.address &&
+               tensor.memory_config().buffer_type() == slot.spec.memory_config().buffer_type();
+    });
+    if (!own) {
+        ++writes_at_recorded_addresses_;
+    }
+    write_slot(list->command_queue(), slot, bytes);
+}
 
 Bytes ReplaySession::read(const Slot& slot) { return read_slot(list->command_queue(), slot); }
 
@@ -359,7 +423,7 @@ Slot ReplaySession::allocate_like(const Slot& like) {
         "allocate_like() cannot keep a tensor off memory the list writes: the manifest does not list all of it");
     auto& device = *list->command_queue().device();
     std::vector<Range> taken;
-    for (const auto* slots : {&manifest.inputs, &manifest.outputs, &manifest.persistent, &manifest.scratch}) {
+    for (const auto* slots : {&manifest.inputs, &manifest.outputs, &manifest.external, &manifest.scratch}) {
         for (const Slot& slot : *slots) {
             taken.push_back(range_of(view_of(device, slot)));
         }
@@ -378,10 +442,31 @@ Slot ReplaySession::allocate_like(const Slot& like) {
     }
 }
 
-void ReplaySession::patch(const std::string& name, const Slot& target) {
-    list->update_tensor(name, view_of(*list->command_queue().device(), target));
+void ReplaySession::patch(const std::string& name, const Slot& target, Wait wait) {
+    list->update_tensor(name, view_of(*list->command_queue().device(), target), wait == Wait::Yes);
+    patched_tensor_ = true;
+    features.exercises.insert(Feature::PatchTensor);
+    if (wait == Wait::No && replay_pending_) {
+        features.exercises.insert(Feature::RepatchQueued);
+    }
 }
 
-void ReplaySession::enqueue() { list->enqueue(); }
+void ReplaySession::patch_argument(const std::string& name, uint32_t value) {
+    list->update_runtime_arg(name, value, /*blocking=*/true);
+    features.exercises.insert(Feature::PatchKernelArgument);
+}
+
+void ReplaySession::enqueue(Wait wait) {
+    list->enqueue(wait == Wait::Yes);
+    replayed_ = true;
+    if (wait == Wait::No) {
+        replay_pending_ = true;
+    }
+}
+
+void ReplaySession::finish() {
+    distributed::Finish(list->command_queue());
+    replay_pending_ = false;
+}
 
 }  // namespace command_list_ladder

@@ -29,8 +29,8 @@ struct OpsResult {
     // Read back after a reference run. From the recorded run, the manifest's outputs.
     NamedTensors outputs;
     // Device tensors the ops read and made themselves, such as a constant uploaded from the host. From the recorded
-    // run, the manifest's persistent state.
-    NamedTensors persistent;
+    // run, the manifest's external tensors.
+    NamedTensors external;
     // Device tensors the ops made that are still alive when they return and that the manifest leaves out. From the
     // recorded run they go into the recording's owners only, so ScrubRestore overwrites them and restores nothing.
     // Only the negative controls use it.
@@ -91,7 +91,7 @@ Recording record_T4(tt::tt_metal::distributed::MeshDevice& device);
 
 // What record_T5a does with its mask once the softmax has been recorded.
 enum class Mask {
-    // It is the persistent slot "mask".
+    // It is the external slot "mask".
     Listed,
     // The manifest leaves it out and only the owners hold it.
     Unlisted,

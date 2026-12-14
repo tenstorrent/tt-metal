@@ -10,7 +10,7 @@
 // activations as they run:
 //
 //  1. Weights are prepared first, by running the piece once with host weights (prepare_*). They are the manifest's
-//     persistent state.
+//     external tensors.
 //  2. The reference runs next: for each case the piece is run normally on a freshly uploaded input, whose bytes are
 //     read back as the case's input, and its output is read back as the expected output. So the program cache is
 //     warm when recording starts, and what the factories allocated for themselves (the halo's config tensors, say)
@@ -48,7 +48,7 @@
 namespace command_list_ladder {
 
 // Each returns a recording with two cases (T18: three), the input slot "input" (T11: "lhs" and "rhs"), the output
-// slot "output", and the weights the piece reads as persistent slots.
+// slot "output", and the weights the piece reads as external slots.
 
 // T7: the fold of the image and the reshape behind it.
 Recording record_T7_fold(tt::tt_metal::distributed::MeshDevice& device, resnet50::OpSet ops);

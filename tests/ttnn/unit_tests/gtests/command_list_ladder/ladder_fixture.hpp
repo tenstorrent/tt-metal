@@ -42,7 +42,7 @@ protected:
         if (IsSkipped()) {
             return;
         }
-        // Only a Wormhole n150 has been run. The hazard rungs (M3 bystander, M8) fail, and do not skip, if the
+        // Only a Wormhole n150 has been run. The hazard rungs (M3 bystander, both M8) fail, and do not skip, if the
         // allocator does not hand out the freed intermediate first; whether it does on Blackhole is not known.
         const auto arch = mesh_device_->arch();
         if (arch != tt::ARCH::WORMHOLE_B0 && arch != tt::ARCH::BLACKHOLE) {

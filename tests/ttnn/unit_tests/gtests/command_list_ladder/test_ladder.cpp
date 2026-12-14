@@ -6,6 +6,9 @@
 // with the rung id, so --gtest_filter selects a rung. The names do not order the run: gtest runs tests in the order
 // they are registered, which within a source file is the order they are written in, and across the source files of
 // this binary is the order their static initialisers run.
+//
+// Every test reports the command-list features it exercises or needs as gtest properties (seam.hpp, Feature), so
+// --gtest_output=xml gives the map from tests to features.
 
 #include <gtest/gtest.h>
 
@@ -53,7 +56,7 @@ TEST_P(CommandListLadder, M4_ConstantOperand) {
     replay_M4(session);
 }
 
-// The control for M4 under ScrubRestore: without the weights in manifest.persistent, the replay must go wrong.
+// The control for M4 under ScrubRestore: without the weights in manifest.external, the replay must go wrong.
 TEST_P(CommandListLadder, M4_UnlistedConstantIsScrubbed) {
     if (GetParam() != Transport::ScrubRestore) {
         GTEST_SKIP() << "Only ScrubRestore overwrites what the manifest does not list";
@@ -106,14 +109,23 @@ TEST_P(CommandListLadder, M8_PatchedTensorKeepsOffFreedIntermediate) {
     replay_M8(session);
 }
 
-// Disabled: today the checked replay accepts the aliased input with a warning, and the output is silently wrong.
-// TODO: needs a hardware run. Nothing reports this hazard closing while the test is disabled. Enable it as a pin of
-// today's behaviour, as M3_BystanderOnFreedIntermediate is: expect enqueue() not to throw and the output to differ
-// from the expected one, and fail with "hazard closed" otherwise; make its landing precondition a failure too. Not
-// done unrun, because it rests on the wrong output being wrong on every run.
-TEST_P(CommandListLadder, DISABLED_M8_PatchedTensorOnFreedIntermediate) {
+// Hazard: asserts what happens today when "input" is patched onto the list's freed intermediate. The checked replay
+// accepts it with a warning, and the output is silently wrong.
+TEST_P(CommandListLadder, M8_PatchedTensorOnFreedIntermediate) {
     ReplaySession session = cross_seam(record_M8(*mesh_device_), GetParam(), allocation_log());
     replay_M8_aliased(session);
+}
+
+// Patches kernel arguments by name between replays.
+TEST_P(CommandListLadder, M9_PatchedKernelArgument) {
+    ReplaySession session = cross_seam(record_M9(*mesh_device_), GetParam(), allocation_log());
+    replay_M9(session);
+}
+
+// A replay, a patch and a second replay queued without waiting: the patch must take effect between the two.
+TEST_P(CommandListLadder, M10_RepatchBetweenQueuedReplays) {
+    ReplaySession session = cross_seam(record_M10(*mesh_device_), GetParam(), allocation_log());
+    replay_M10(session);
 }
 
 }  // namespace

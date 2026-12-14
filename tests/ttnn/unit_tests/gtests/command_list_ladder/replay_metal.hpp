@@ -35,9 +35,18 @@ void replay_M4_unlisted(ReplaySession& session);
 // keeping the tensor off the intermediate. replay_M8_aliased shows what the list does without the helper.
 void replay_M8(ReplaySession& session);
 
-// M8 without the guard: "input" is patched to a tensor that is on the freed intermediate, so the first program reads
-// what it is overwriting. Passes if the checked replay refuses, or if the output is right all the same. Today neither
-// happens, so its test is disabled.
+// M8 without the guard, a hazard: "input" is patched to a tensor that is on the freed intermediate, so the first
+// program reads what it is overwriting. Today the checked replay accepts it with a warning and the output is wrong.
+// Fails with "hazard closed" if the replay is refused or the output is right, and fails if the tensor lands elsewhere.
 void replay_M8_aliased(ReplaySession& session);
+
+// M9: one replay as recorded. Then "num_tiles" and "start_tile" are patched so the node works on the middle half of
+// the tiles: the output must hold those tiles and the sentinel everywhere else. Then both are patched back and a
+// third replay must be whole again.
+void replay_M9(ReplaySession& session);
+
+// M10: a replay, a patch of "input" and "output" to fresh tensors, and a second replay, all queued without waiting.
+// The first replay must have used the recorded tensors and the second the fresh ones.
+void replay_M10(ReplaySession& session);
 
 }  // namespace command_list_ladder

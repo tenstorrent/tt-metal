@@ -4,12 +4,14 @@
 
 #include "ttnn_list.hpp"
 
+#include <cstdint>
 #include <string>
 #include <utility>
 
 #include <tt-metalium/memory/buffer/mesh_buffer.hpp>
 #include <tt-metalium/memory/tensor/mesh_tensor.hpp>
 #include <tt-metalium/memory/tensor/spec/tensor_spec.hpp>
+#include <tt_stl/assert.hpp>
 
 #include "ttnn/tensor/tensor.hpp"
 
@@ -23,12 +25,12 @@ public:
 
     tt::tt_metal::distributed::MeshCommandQueue& command_queue() override { return list_.command_queue(); }
 
-    void enqueue() override { list_.enqueue(/*blocking=*/true, /*check_dram_overlap=*/true); }
+    void enqueue(bool blocking) override { list_.enqueue(blocking, /*check_dram_overlap=*/true); }
 
     // TTNN update_args takes a ttnn::Tensor, which owns its MeshTensor, and MeshTensor does not copy. So this wraps a
     // second non-owning view of the same memory, built as the seam builds the one it was given. update_args reads
     // the tensor's address and keeps nothing, so the wrapper ends with this call.
-    void update_tensor(const std::string& name, const tt::tt_metal::MeshTensor& tensor) override {
+    void update_tensor(const std::string& name, const tt::tt_metal::MeshTensor& tensor, bool blocking) override {
         using namespace tt::tt_metal;
         const TensorSpec& spec = tensor.tensor_spec();
         auto buffer = distributed::MeshBuffer::create(
@@ -41,7 +43,12 @@ public:
             &list_.device(),
             tensor.address());
         const ttnn::Tensor target(MeshTensor::from_buffer(std::move(*buffer), spec));
-        list_.update_args({{name, target}}, /*blocking=*/true);
+        list_.update_args({{name, target}}, blocking);
+    }
+
+    // No TTNN rung patches a kernel argument: a TTNN list names op attributes, not the arguments of a kernel.
+    void update_runtime_arg(const std::string& name, uint32_t /*value*/, bool /*blocking*/) override {
+        TT_THROW("The ladder's TTNN list cannot patch the runtime argument '{}'", name);
     }
 
 private:

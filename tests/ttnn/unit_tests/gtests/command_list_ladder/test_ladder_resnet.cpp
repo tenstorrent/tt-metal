@@ -115,7 +115,7 @@ protected:
         }
         ReplaySession session =
             cross_seam(record_T8_linear(*mesh_device_, ops, /*list_bias=*/false), GetParam(), allocation_log());
-        ASSERT_EQ(session.manifest.persistent.size(), 1u);
+        ASSERT_EQ(session.manifest.external.size(), 1u);
         replay_unlisted(session);
     }
 
@@ -162,7 +162,7 @@ TEST_P(CommandListLadderResnet, T8_Linear_Quasar) {
     refill([&] { return record_T8_linear(*mesh_device_, OpSet::Quasar); });
 }
 
-// The control for T8 under ScrubRestore: without the bias in manifest.persistent, the replay must go wrong.
+// The control for T8 under ScrubRestore: without the bias in manifest.external, the replay must go wrong.
 TEST_P(CommandListLadderResnet, T8_LinearUnlistedBiasIsScrubbed_Stable) { unlisted_bias(OpSet::Stable); }
 TEST_P(CommandListLadderResnet, T8_LinearUnlistedBiasIsScrubbed_Quasar) { unlisted_bias(OpSet::Quasar); }
 

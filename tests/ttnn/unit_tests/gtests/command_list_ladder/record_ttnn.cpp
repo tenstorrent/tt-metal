@@ -130,13 +130,19 @@ Recording record_ops(
         for (const auto& [name, tensor] : recorded.outputs) {
             add_output(recording, name, tensor);
         }
-        for (const auto& [name, tensor] : recorded.persistent) {
-            recording.manifest.persistent.push_back(slot_of(name, tensor));
+        for (const auto& [name, tensor] : recorded.external) {
+            recording.manifest.external.push_back(slot_of(name, tensor));
             keep(recording, tensor);
         }
         for (const auto& [name, tensor] : recorded.unlisted) {
             keep(recording, tensor);
         }
+        if (!recorded.unlisted.empty()) {
+            // A control: the list reads a tensor the manifest leaves out.
+            recording.features.needs.insert(Feature::ExternalTensors);
+        }
+        // The ops allocate their outputs and intermediates while recording, and the list uses those addresses.
+        recording.features.needs.insert(Feature::RecordedAllocation);
         recording.list = make_ttnn_list(builder.build(ttnn::QueueId{0}));
     }
 
@@ -195,7 +201,7 @@ Recording record_T3(distributed::MeshDevice& device, Cache cache) {
     const TensorSpec spec = bfloat16_spec(Shape{1, 1, 64, 64}, Layout::TILE);
     const ttnn::Tensor input_a = allocate(device, spec);
     const ttnn::Tensor input_b = allocate(device, spec);
-    return record_ops(
+    Recording recording = record_ops(
         device,
         {{"input_a", input_a}, {"input_b", input_b}},
         [&]() -> OpsResult {
@@ -211,6 +217,8 @@ Recording record_T3(distributed::MeshDevice& device, Cache cache) {
             return {.outputs = {{"output_a", output_a}, {"output_b", output_b}}};
         },
         cache);
+    recording.features.exercises.insert(Feature::ProgramReuse);
+    return recording;
 }
 
 Recording record_T4(distributed::MeshDevice& device) {
@@ -242,24 +250,28 @@ Recording record_T5a(distributed::MeshDevice& device, Mask mask_fate) {
     for (size_t i = 0; i < mask_values.size(); ++i) {
         mask_values[i] = -2.0f + (static_cast<float>(i % 13) / 4.0f);
     }
-    return record_ops(device, {{"input", input}}, [&]() -> OpsResult {
+    Recording recording = record_ops(device, {{"input", input}}, [&]() -> OpsResult {
         // Host work that happens once, at record time: replay does not repeat the upload, only reads what it left.
         ttnn::Tensor mask = ttnn::Tensor::from_vector(mask_values, mask_spec, &device);
         ttnn::Tensor output = ttnn::scale_mask_softmax(input, 0.5f, mask);
         switch (mask_fate) {
-            case Mask::Listed: return {.outputs = {{"output", output}}, .persistent = {{"mask", mask}}};
+            case Mask::Listed: return {.outputs = {{"output", output}}, .external = {{"mask", mask}}};
             // T5a's controls: the list reads a tensor the manifest leaves out.
             case Mask::Unlisted: return {.outputs = {{"output", output}}, .unlisted = {{"mask", mask}}};
             case Mask::Freed: mask.deallocate(/*force=*/true); break;
         }
         return {.outputs = {{"output", output}}};
     });
+    // The upload of the mask is not in the list, so the mask is an external tensor whatever the manifest says.
+    recording.features.needs.insert(Feature::RecordedHostWrite);
+    recording.features.needs.insert(Feature::ExternalTensors);
+    return recording;
 }
 
 Recording record_T5b(distributed::MeshDevice& device) {
     constexpr uint32_t width = 32;
     const ttnn::Tensor input = allocate(device, bfloat16_spec(Shape{1, 1, 32, width}, Layout::ROW_MAJOR));
-    return record_ops(device, {{"input", input}}, [&]() -> OpsResult {
+    Recording recording = record_ops(device, {{"input", input}}, [&]() -> OpsResult {
         ttnn::Tensor output = ttnn::pad(
             input,
             ttsl::SmallVector<std::array<uint32_t, 2>>{{0, 0}, {0, 0}, {0, 0}, {0, width}},
@@ -267,6 +279,10 @@ Recording record_T5b(distributed::MeshDevice& device) {
             /*use_multicore=*/false);
         return {.outputs = {{"output", output}}};
     });
+    // pad's factory allocates and fills a tensor of its own, which the list reads and no manifest can list.
+    recording.features.needs.insert(Feature::RecordedHostWrite);
+    recording.features.needs.insert(Feature::ExternalTensors);
+    return recording;
 }
 
 Recording record_T6_tilize_untilize(distributed::MeshDevice& device) {
