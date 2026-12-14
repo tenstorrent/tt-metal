@@ -1,0 +1,4 @@
+FastH3 task 1869, HH:MM PST 12-14. The receipts of dc803793a692 are in the hand-over file, item g (update 2, commit d9a20ba865d4 on fasth3-opt): 319 CPU tests passed; `ttp checks` 4 of 4 on that head (23:37-23:40 PST 12-13); ponytail review pass on that head against base 6c3371f0f70e, its two notes quoted; build key 7521c0d87053; the nine clips as raw frames on yyz2-d30u08 with full sha256.
+Corrections: job je is not queued. It ran 23:51-23:58 PST 12-13 (broker job 059) on the landed head: voice and sheet 6 of 6 byte-equal, the plain twin not run. The seconds and "9 clips" the file tied to job 059 are job jb's (broker job 024, the tree before the rebase). Serving's pin moved to dc803793a692 at 00:01 PST and to bd5ff4ccf50e at 00:32 PST 12-14 (on ltx-rt since 00:31 PST, task 1856).
+Do not exist: mp4 files of the nine clips; a twin clip on the dc803793a692 tree; a base line in the checks log; a review task of its own.
+[Authored by AI]

@@ -1,0 +1,7 @@
+FastH3 task 1869, 01:36 PST 12-14. Three-clip flicker table, third encode (x264 defaults, crf 23, beside Console). The other two encodes are in note 26219f1702a181f9. Flash 4-step text, seed 42, one clip each; still-area flicker in grey levels; picks ref / all / own; ratio to the authors' fp32 in brackets.
+- authors' fp32: 0.063 / 0.100 / 0.063
+- authors' bf16: 0.087 (1.37) / 0.101 (1.01) / 0.068 (1.08)
+- ours, device: 0.147 (2.32) / 0.154 (1.54) / 0.106 (1.67)
+- Console LightX2V, own pick: 0.190 (3.01)
+Reading over all three encodes: their bf16 clip stays near their fp32 (1.02-1.10 with no codec loss, 0.96-1.37 after an encode). Ours is above both: 1.06-1.30 with no loss, 1.25-2.11 at crf 20, 1.54-2.32 at crf 23. The encode removes most of the flicker: their fp32 frames read 0.534 with no loss, 0.112 after our export's encode, 0.075 at crf 23. Paths and sha256 are in my next note.
+[Authored by AI]

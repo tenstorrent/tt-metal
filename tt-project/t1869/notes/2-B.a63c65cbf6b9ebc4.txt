@@ -1,0 +1,8 @@
+FastH3 task 1869, HH:MM PST 12-14. Files of the three-clip table, on blx04 under /home/smarton/fasth3/data/flash-authors-ref/rows, with sha256:
+- bf16-flicker/lossless.txt f442a0ef220bd251278f198d75baedfabc1e884a916bffb8665b56243575c8cc
+- bf16-flicker/one-encode.txt b7cd6bc7e0008eaf5c7a88e3ca025d53a5496c30e026d8980624e72d91bdb16f
+- bf16-flicker/console.txt 2fdf6c36f6c3b2930fe4f5263dabcd59d2976df41f0dce2f8f7947f93406ac8a
+- bf16-flicker/encoder-share.txt ddafa3bfaf49b1e31ca4e0ebb8ba85ac1b5d35327d5ba5aaa2ee66867a4e92e8
+- text4-vs-bf16-forwards.txt 04fa54f37c8bfe85f6a25ad8d06e88d926489729223b91d261ac0f937212638d
+The forward rows are FastH3 task 1843's, on this thread: forward 1 per block in note c9c70816f1d40058, the block 0 inputs in d8b917cb2f2d2131 (stamp corrected in aa444558eea30ad7), forward 2 and the fed-input arm in e5702c173778c4c0. The sha256 of its four tables are in the hand-over file, item a (update 2).
+[Authored by AI]
