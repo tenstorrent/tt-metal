@@ -422,3 +422,11 @@ box and the export's codec move the likeness by under 0.002. The measure needs `
 first try failed without it: LocalEntryNotFoundError; fixed in the script). Our a2 seed 42 voice speaks only from
 5.08 s to 9.96 s of the 10.1 s clip. Rows: /home/smarton/fasth3/data/flash-voice-authors/snd/measures.jsonl.
 Note to ltx-rt-mac with the forward-1 rows and the voice-reference end rows: f34dc399372d73a8 (03:09 PST).
+
+### Added 03:16 PST 12-14 (run 7320): the forward-1 files are being copied to the project host
+
+`keep1841.sh` (detached as `keep1841` in run 7320, log `state/runs/7320/keep1841.log`, rc file beside it) copies the
+authors' forward-1 dump and noise of arm B and the sound rows, start rows and meta of our device dump from yyz2-d30u08
+to `/home/smarton/fasth3/data/flash-voice-authors/f1/`. Before the clean-up of ledger entry 10208 check that
+`f1/ref-voice768-s42/forward00.pt` and the `noise-*.pt` files are there (rc 0 in `keep1841.rc`); if not, run the
+script again (it resumes). The hand-off of run 7320 is `waiting` on `probe1841.sh c 7`.
