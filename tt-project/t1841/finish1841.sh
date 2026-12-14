@@ -43,7 +43,7 @@ fi
 if [ "$(cat $W/measures.jsonl 2> /dev/null | wc -l)" -lt "$(ls $W/$L/wav $W/$L/wav16 | grep -c '\.npy$\|\.wav$')" ]; then
   $SSH $H "mkdir -p $S/clips/$L $S/work" || { say "END no ssh to $H"; exit 75; }
   rsync -a --timeout=120 -e "$SSH" $W/$L/ $H:$S/clips/$L/ || { say "END copy to $H failed"; exit 3; }
-  $SSH $H "cd $S/work && export HF_HUB_OFFLINE=1 OMP_NUM_THREADS=8 && flock -n $S/work/measure.lock nice -n 19 $R/venv/bin/python -I $R/scripts/measure1735.py clips $R/set $R/dl-ecapa $R/dl-whisper $S/work $S/clips/$L $S/work/measures.jsonl >> $S/work/measure.log 2>&1" \
+  $SSH $H "cd $S/work && export HF_HOME=$R/hf-home HF_HUB_OFFLINE=1 OMP_NUM_THREADS=8 && flock -n $S/work/measure.lock nice -n 19 $R/venv/bin/python -I $R/scripts/measure1735.py clips $R/set $R/dl-ecapa $R/dl-whisper $S/work $S/clips/$L $S/work/measures.jsonl >> $S/work/measure.log 2>&1" \
     || say "measure failed: $($SSH $H "tail -n 5 $S/work/measure.log" | cut -c1-400)"
   rsync -a --timeout=120 -e "$SSH" $H:$S/work/measures.jsonl $W/measures.jsonl || { say "END no measures back"; exit 3; }
 fi
