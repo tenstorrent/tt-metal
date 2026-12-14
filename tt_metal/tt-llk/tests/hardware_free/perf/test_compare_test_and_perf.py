@@ -7,11 +7,39 @@ These do not import SFPU test modules. The comparer itself loads those, and
 that import needs a device stack this host does not have.
 """
 
+import os
 import sys
 from pathlib import Path
 
 import compare_test_and_perf as cmp
 import pytest
+
+
+def _fuser_modules() -> dict:
+    return {
+        n: m for n, m in sys.modules.items() if n == "fuser" or n.startswith("fuser.")
+    }
+
+
+@pytest.fixture(autouse=True)
+def _restore_comparer_arch_state():
+    """The comparer sets CHIP_ARCH and re-imports fuser for each side. Put both back, or a
+    later test on this worker imports fuser for the wrong arch, past the module it patched.
+    """
+    chip_arch = os.environ.get("CHIP_ARCH")
+    fuser = _fuser_modules()
+    chip = sys.modules.get("helpers.chip_architecture")
+    cached = getattr(chip, "_cached_chip_architecture", None)
+    yield
+    if chip_arch is None:
+        os.environ.pop("CHIP_ARCH", None)
+    else:
+        os.environ["CHIP_ARCH"] = chip_arch
+    for name in _fuser_modules():
+        del sys.modules[name]
+    sys.modules.update(fuser)
+    if chip is not None:
+        chip._cached_chip_architecture = cached
 
 
 def test_normalize_strips_prefix_and_quasar_suffix():

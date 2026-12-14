@@ -11,12 +11,13 @@
 #include "api/compute/eltwise_unary/where.h"
 #include "api/compute/eltwise_binary_sfpu.h"
 #include "api/dataflow/dataflow_buffer.h"
+#include "experimental/kernel_args.h"
 
 /**
  * Register-based argmax along a non-HW (N or C) dim for TILE-layout inputs.
  *
  * For each output tile, the reader pushes `num_reduce_tiles` value tiles into
- * cb_in0 (fp32 / bf16). Indices are NOT staged through a CB — we materialize
+ * dfb::val (fp32 / bf16). Indices are NOT staged through a DFB — we materialize
  * them as uint32 scalars directly inside DST via fill_tile_int<UInt32>. This
  * matters because tt-metal's host-side unpack-to-dest plumbing only honors
  * UnpackToDestFp32 for Float32 CBs (see jit_build/data_format.cpp); a UInt32 CB
@@ -44,11 +45,11 @@
  * first matching index on ties, matching PyTorch. NaN handling does not match PyTorch.
  */
 void kernel_main() {
-    constexpr uint32_t num_output_tiles = get_compile_time_arg_val(0);
-    constexpr uint32_t num_reduce_tiles = get_compile_time_arg_val(1);
+    constexpr uint32_t num_output_tiles = get_arg(args::num_output_tiles);
+    constexpr uint32_t num_reduce_tiles = get_arg(args::num_reduce_tiles);
 
-    constexpr auto dfb_val = tt::CBIndex::c_0;
-    constexpr auto dfb_out = tt::CBIndex::c_16;
+    constexpr uint32_t dfb_val = dfb::val;
+    constexpr uint32_t dfb_out = dfb::out;
     constexpr uint32_t onetile = 1;
 
     DataflowBuffer dfb_val_obj(dfb_val);
@@ -101,7 +102,7 @@ void kernel_main() {
             where_tile<DataFormat::Float32>(dst_scratch_b, dst_scratch_a, dst_max, dst_max);
 
             // Overwrite scratch_a with new_idx = k (uint32) directly via SFPU,
-            // bypassing the CB / SrcA unpack path entirely.
+            // bypassing the DFB / SrcA unpack path entirely.
             fill_tile_int<DataFormat::UInt32>(dst_scratch_a, k);
 
             // argmax = mask ? new_idx : argmax   (int32 ternary; in-place)
