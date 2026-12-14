@@ -50,8 +50,9 @@ its last read, clears the counters and signals the workers. Only then can comput
 
 For packed or padded calls the workers and ports read the live rows from device metadata on every
 replay. They advance through the same compact sequence of live tile rows across block boundaries.
-A skipped tile consumes no L1 slot. The local workers zero the corresponding output and the sender
-still issues any required arrival increment. A partly live tile is processed in full.
+A skipped tile consumes no L1 slot. Local workers zero the corresponding output. The sender
+combines any remaining arrival counts into one flushed increment per destination at the end of
+the block. A partly live tile is processed in full.
 
 **All-to-all scheduling**
 
@@ -60,8 +61,10 @@ Workers start the first destination in each direction together, space subsequent
 2,100 cycles and start local work last. The counters enforce all dependencies independently of
 these timing offsets.
 
-Each worker gets the largest divisor of the destination width up to eight tile columns. TP2
-uses six when the width and grid allow it, so more workers can read in parallel.
+Each worker gets the largest divisor of the destination width up to eight tile columns.
+When a destination needs several passes over the banks, the planner reduces wider assignments
+to six columns if six divides the width and the grid has room. This lets more workers read in
+parallel and reduces each worker's write burst when clearing skipped rows.
 Each link traverses its assigned DRAM banks in order. Further passes over those banks carry
 the remaining tiles, including a partial packet if needed. The model determines the payload limit.
 
