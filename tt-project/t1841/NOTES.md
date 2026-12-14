@@ -65,3 +65,50 @@ Running:
   every 110 min (rcs in watch/progress.log). It ends when the render job's rc file exists.
 - Wake probes: `probe1841.sh dump` (the broker job has ended), `probe1841.sh f 1` (forward 1 saved),
   `probe1841.sh f 7` (6 forwards and DONE, or the render job ended).
+
+## State at 22:40 PST 12-13 (run 7227) — this section replaces the "Running" and "22:17" parts above
+- Dump job done: broker job 022 on yyz2-d30u08, exit 0, 89.8 s, 28 files in /mnt/raid/smarton/fasth3-t1841/dev/out/a2-s42
+  (DONE, meta.json, f00..f05-{v,va,x,xa}.npy, start-*.npy, final-*.npy); box hours recorded (90 s).
+  Still to do: read meta.json's errors/checks, set its sound beside task 1808's a2 s42 record.
+- The first authors' render (`render1841`) DIED at 22:16 PST (rc 1): `--noise-dir: condition.pt has shape
+  (1, 24, 1, 48, 84), the authors' draw (1, 24, 1, 128, 224)`.
+- FINDING: the official pipeline (diffusers 0.40.0 modular minimax_h3, before_encoder.py:220 and :490) resizes a
+  picture reference to a 2048-pixel short edge, upscaling included: first.png 1344x768 -> 3584x2048 -> latent 128x224
+  -> 7168 condition rows (sequence about 88,300 tokens). Our port serves only reference_resize_mode="match"
+  (1344x768 -> latent 48x84 -> 1008 rows; pipeline_minimax_h3.py:3096 refuses other modes). Task 1808's arm a2 gave the
+  model a picture reference with 7x fewer rows than the authors' code does. Whether that moves the voice likeness: unknown.
+- Two arms, run one after the other by `chain1841.sh` on the box (CPUs 32-55, 24 threads, nice 19):
+  - arm B `voice768` (`--reference-image-short-edge 768`: the picture stays 1344x768, all three noise files ours):
+    forward 1 only (STOP_AFTER=1, the render ends with 75 after forward00.pt). Out: ref-voice768-s42, rows-voice768.txt,
+    chain-b.rc. This is the like-for-like forward-1 compare with the device dump.
+  - arm A `voice` (the authors' code as released; `--noise-own condition`: the condition noise is the authors' own
+    seeded draw, video and audio noise ours): 6 forwards + decode. Out: ref-voice-s42, rows-voice.txt, chain-a.rc.
+    This gives the authors' likeness. Its forward 1 against our dump = how much the picture size matters.
+  - If B's forward-1 PCC is low (a port fault): stop A by its pid, resume B with `C=voice768 bash job1841.sh`.
+- Running: `chain1841` (detached on the box by run 7227, started 22:32:14 PST, pid 2020450 there, no cpu lock: task
+  1831's device chain held it since 22:26 PST). Log /mnt/raid/smarton/fasth3-t1841/detach/chain1841.log, rc
+  .../detach/chain1841.rc. Arm B's text state (text-voice-s42-e768, made 22:33 PST, 27 MB) is copied by the local
+  detached job `copyb-1841` (run 7227); the chain waits for SEED-voice768.sha256 (at most 90 min, else chain-b.rc=6).
+  Watcher `watch1841b` (run 7227, local): rows and the log's last line to
+  /home/smarton/fasth3/data/flash-voice-authors/watch/, note + o893/o900 progress every 110 min.
+- Restart after a reboot or a stop (it skips what is saved; a render resumes after its last saved forward):
+  `ttp detach --remote yyz2-d30u08 --dir /mnt/raid/smarton/fasth3-t1841/detach chain1841 -- bash
+  /mnt/raid/smarton/fasth3-t1841/bin/chain1841.sh` (first move the old detach/chain1841.rc aside if it exists).
+- Order o919 (22:28 PST): Quad told (note 2170188ea9727112): the render saves after every forward, a reboot costs at
+  most the forward in progress; cheapest right after a new line in rows-voice768.txt / rows-voice.txt.
+- Wake probes: `probe1841.sh b1` (arm B's forward 1 saved, or the chain ended), `probe1841.sh a N` (arm A has N rows;
+  7 = 6 forwards and DONE, or the chain ended).
+- Times told (note of 22:38 PST): render start 22:40, forward-1 compare 01:30 PST 12-14, full run 20:00-22:00 PST 12-14.
+  No forward has been timed yet: about 2.4 h (B) and 3 h (A) a forward are estimates.
+
+## Next steps (run after 7227)
+1. `probe1841.sh b1` passes: `cat` rows-voice768.txt and chain-b.rc on the box (75 + forward00.pt = as planned). Copy
+   cmp1841.py to the box bin/ (`ttp copy -- rsync`), run `nice -n 19 taskset -c 32-55 $T/venv/bin/python -I
+   $T/bin/cmp1841.py --dev $T/dev/out/a2-s42 --ref $T/ref-voice768-s42 --out $T/cmp-f1.json` only while arm A's render
+   is between forwards or accept sharing the CPUs for the minute it takes; note
+   `ROWS flash voice vs authors, forward 1: <PCCs>`. cmp1841.py was never run: check it reads forward00.pt's keys.
+2. When rows-voice.txt has forward00: the same compare with --ref $T/ref-voice-s42 (video/audio rows only: the
+   condition rows differ in count) = the picture-size row.
+3. Full run of arm A: listen and look first; likeness with measure1735.py on yyz2-c21u08; note
+   `ROWS flash voice vs authors: authors <likeness> | ours 0.518 | <verdict>` and whether the voice goes on talking.
+4. Receipts for o893 / o900; remove /mnt/raid/smarton/fasth3-t1841 by the removal rule; close ledger entry #10208.
