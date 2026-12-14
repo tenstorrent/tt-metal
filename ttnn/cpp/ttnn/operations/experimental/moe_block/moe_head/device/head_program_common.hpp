@@ -68,9 +68,8 @@ constexpr const char* kKernelDirectory = "ttnn/cpp/ttnn/operations/experimental/
 
 // the matmul cores' (shared expert's) constants
 constexpr uint32_t kWSlots = 3;
-constexpr uint32_t kXReadySemaphore = 0, kWValidSemaphore = 1, kWFreeSemaphore = 1 + kWSlots;
-constexpr uint32_t kXLoadedSemaphore = 1 + 2 * kWSlots;
-constexpr uint32_t kNumOwnSemaphores = 2 + 2 * kWSlots;
+constexpr uint32_t kXReadySemaphore = 0, kWValidSemaphore = 1, kWFreeSemaphore = 2, kXLoadedSemaphore = 3;
+constexpr uint32_t kNumOwnSemaphores = kXLoadedSemaphore + 1;
 // (the matmul cores' phase words, the "ewords" persistent words: byte offsets, a flag each, kFlagBytes apart; the
 // kernels get them as the *_flag_id named args, router_go_flag_id on the router cores)
 constexpr uint32_t kRouterXReadyFlag = 0, kRouterWReadyFlag = 16, kRouterXSentFlag = 32, kXReadLocalFlag = 96,

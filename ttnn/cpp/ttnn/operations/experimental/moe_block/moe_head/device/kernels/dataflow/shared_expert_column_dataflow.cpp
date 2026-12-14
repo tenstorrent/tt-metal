@@ -9,7 +9,7 @@
 //    rounds to the compute; writes its partial logits to the router core's HOLD or the port's sub-block (+ counter);
 //    then +1 on every port's "router done" word
 //  - after its BRISC's x load: reads its W blocks from DRAM (windowed prefetch) and multicasts each down the column
-//    into the W slots (CB 1, the W-valid / W-free semaphores)
+//    into the W slots with one ready signal per multicast
 //  - reduce-scatter: pushes the fabric-landed arrival zones to the compute, credits the ports' zone-free words, writes
 //    the final tiles to y in DRAM, frees the final block once the ports read it; latent arrivals counted ->
 //    latent_ready_cb
@@ -38,7 +38,7 @@ constexpr uint32_t down_passes = get_named_compile_time_arg_val(names::kDownPass
 constexpr uint32_t w_slots = get_named_compile_time_arg_val(names::kWSlots);
 constexpr uint32_t w_slot_tiles = get_named_compile_time_arg_val(names::kWSlotTiles);
 constexpr uint32_t w_tile_bytes = get_named_compile_time_arg_val(names::kWTileBytes);
-// (the W slots' semaphores: slot s's W-valid and W-free semaphore ids, from these on)
+// One arrival count and one credit count per core cover all W slots.
 constexpr uint32_t w_valid_semaphore_id = get_named_compile_time_arg_val(names::kWValidSemaphoreId);
 constexpr uint32_t w_free_semaphore_id = get_named_compile_time_arg_val(names::kWFreeSemaphoreId);
 // the router phase (the router cores' logits on the engine; router_iterations of it, 1: one)
@@ -136,7 +136,7 @@ struct ColumnDataflowArgs {
     uint32_t w_address;            // W in DRAM
     uint32_t w_own_address;        // my W-own (L1)
     uint32_t w_in_address;         // CB 1 (the W slots)
-    uint32_t w_valid_words;        // the W-valid source words (4, 16 B apart)
+    uint32_t w_valid_word;         // source of the W-valid multicast
     uint32_t y_address;            // y (row block 0's)
     ArgTable row_noc_y_table;      // the column's NoC y [engine_rows]
     ArgTable shard_order_table;
@@ -230,7 +230,7 @@ ColumnDataflowArgs read_column_dataflow_args() {
     args.w_address = moe_block_args::arg(column_at + 2);
     args.w_own_address = moe_block_args::arg(column_at + 3);
     args.w_in_address = moe_block_args::arg(column_at + 4);
-    args.w_valid_words = moe_block_args::arg(column_at + 5);
+    args.w_valid_word = moe_block_args::arg(column_at + 5);
     args.y_address = moe_block_args::arg(column_at + 6);
     constexpr uint32_t row_noc_y_at = column_at + 7;
     args.row_noc_y_table = moe_block_args::arg_pointer(row_noc_y_at);
@@ -280,17 +280,16 @@ ColumnDataflowArgs read_column_dataflow_args() {
 }
 
 // One row block of this kernel's work: kernel_main below runs it once per block (row_block.hpp).
-// w_rounds_before_block: the W rounds of the earlier blocks - a round's slot (and its W-valid / W-free semaphore) is
+// w_rounds_before_block: the W rounds of the earlier blocks - a round's slot is
 // its index over every round of the call, the blocks' one after another (the compute pops cb_w a round at a time; the
 // semaphores start at 0 every block)
 void process_row_block(const ColumnDataflowArgs& args, uint32_t block, uint32_t& w_rounds_before_block) {
     auto w_slot_of = [&](uint32_t round) { return (w_rounds_before_block + round) % w_slots; };
     const uint32_t y_address = args.y_address + block * row_block::kYStrideBytes;  // (block b's y)
     constexpr uint32_t steps_per_shard = get_named_compile_time_arg_val(names::kKStepsPerShard);
-    // the column's W stream: W block w of a chunk (gate / up pass w / gate_up_k_steps, step w % gate_up_k_steps; then
-    // down) held by row w % engine_rows, multicast down the column into W slot (round % w_slots); every core pushes
-    // what lands and credits the slot's next holder. A round's W block (natural index): a gate / up pass's steps in
-    // this chip's processing order, then down's
+    // Row w % engine_rows owns weight block w. The column consumes gate/up steps
+    // in the chip's processing order, followed by down steps. Each receiver pushes
+    // the current round before it credits the next owner.
     auto w_block_tiles = [&](uint32_t w_block) {  // (tiles)
         return w_block < gate_up_passes * gate_up_k_steps
                    ? k_step_tiles * args.gate_up_pass_width(w_block / gate_up_k_steps)
@@ -569,14 +568,14 @@ void process_row_block(const ColumnDataflowArgs& args, uint32_t block, uint32_t&
     auto w_own_offset_of = [&](uint32_t w_block) {  // (w_block: one of mine)
         return static_cast<uint32_t>(my_w_block_offset[w_block / engine_rows]);
     };
-    uint32_t rounds_landed = 0;                           // (rounds landed here - the window's base)
+    uint32_t pushed_rounds = 0;  // The most recent W arrivals set the prefetch window.
     auto prefetch_w_blocks = [&](uint32_t until_round) {  // (issue my W blocks of rounds < until_round, and the window)
         // (the window in the column's rounds, not my W blocks - a W block only once its round is within
         // w_lookahead_rounds of the stream; 3 of mine in flight on every core put ~30 rounds of the whole grid in the
         // DRAM queues at once, and the first-needed W block landed ~50 us after the burst was issued)
         while (prefetch_round < prefetch_rounds &&
                (prefetch_round < until_round || (w_blocks_issued < w_blocks_sent + w_reads_in_flight_max &&
-                                                 prefetch_round < rounds_landed + w_lookahead_rounds))) {
+                                                 prefetch_round < pushed_rounds + w_lookahead_rounds))) {
             if (w_ring && w_blocks_issued >= w_blocks_sent + shared_expert_w_ring_slots) {
                 break;  // The next ring slot is still in use by a multicast.
             }
@@ -594,11 +593,7 @@ void process_row_block(const ColumnDataflowArgs& args, uint32_t block, uint32_t&
             prefetch_round = advance_round(read_index, prefetch_round);
         }
     };
-    // Retained router weights may overlap the W multicast slots. Require credits
-    // even for their first use so every receiver has finished its router matmul.
-    constexpr uint32_t initial_credits = retain_router_weights ? 0 : w_slots;
-    uint32_t send_index = 0, send_round = first_round, pushed_rounds = 0, credited_rounds = initial_credits;
-    uint32_t slot_reuses[w_slots] = {};  // (a slot's sends past its first: the W-free count it waits for)
+    uint32_t send_index = 0, send_round = first_round, credited_rounds = 0;
     // (down + reduce-scatter) arrivals per direction in zone-slot order: slot i credited (its pages pushed - the
     // word's high half: P, or with compact zones my tiles of its block) once my arrival counter reached its threshold
     // (the low half; 0: nothing comes - a block I hold no tile of); the final sub-block to y
@@ -645,11 +640,11 @@ void process_row_block(const ColumnDataflowArgs& args, uint32_t block, uint32_t&
     // (the last prep unit: the fence's source / rows - mine: nothing else writes them)
     uint32_t fence_source = 0, fence_row = 0, fence_column_offset = 0;
     // (y's fence: each bank's last y tile - its NoC address, and its first word in the words region past the W-valid
-    // words, 16 B a bank - rewritten non-posted at the end, on the posted writes' VC: its ack means the bank's posted y
+    // word, 16 B a bank - rewritten non-posted at the end, on the posted writes' VC: its ack means the bank's posted y
     // writes all landed)
     uint64_t y_fence_address[NUM_DRAM_BANKS] = {};
     static_assert(64 + NUM_DRAM_BANKS * 16 <= 256, "y's fence words: the words region (head_sizing.cpp)");
-    const uint32_t y_fence_words = args.w_valid_words + 64;
+    const uint32_t y_fence_words = args.w_valid_word + 64;
     uint32_t prep_units_written = 0;
     while (router_out_pending || send_round < w_rounds || pushed_rounds < w_rounds || credited_rounds < w_rounds ||
            forward_slots_done < live_chunks * forward_arrival_slots ||
@@ -826,66 +821,50 @@ void process_row_block(const ColumnDataflowArgs& args, uint32_t block, uint32_t&
         if (prefetch_round < prefetch_rounds) {
             prefetch_w_blocks(0);  // (keep the window full)
         }
-        if (send_round < w_rounds && (send_round < initial_credits ||
-                                      *semaphore_word(w_free_semaphore_id + w_slot_of(send_round)) >=
-                                          engine_rows * (slot_reuses[w_slot_of(send_round)] + 1))) {  // my W block:
-                                                                                                      // down the column
+        // Every receiver credits only the next round. Each sender counts one full column of
+        // credits per block it owns, even when consecutive rounds have the same sender.
+        if (send_round < w_rounds && *semaphore_word(w_free_semaphore_id) >= engine_rows * (w_blocks_sent + 1)) {
             const uint32_t w_block = owned[send_index].block, w_tiles = w_block_tiles(w_block);
             if (send_round < prefetch_rounds) {
                 prefetch_w_blocks(send_round + 1);
                 noc_async_read_barrier_with_trid(read_id(w_blocks_sent), w_read_noc);
             }
             const uint32_t send_offset = w_ring ? ring_offset(w_blocks_sent) : w_own_offset_of(w_block);
-            const uint32_t slot_address = args.w_in_address + w_slot_of(send_round) * w_slot_tiles * w_tile_bytes,
-                           w_valid_word = args.w_valid_words + (send_round & 3) * 16;
-            noc_async_writes_flushed();  // (the last send's valid word - flushed lazily - out before this send's)
-            *reinterpret_cast<volatile tt_l1_ptr uint32_t*>(w_valid_word) = send_round + 1;
-            // (hand-rolled, not kernel_lib's McastArgs pipe: its send() / receive() block, credit a round at a time and
-            // pick the sender by round % NUM_SENDERS; this NCRISC polls in one loop (W prefetch, RS arrivals, y
-            // writes), credits w_slots slots ahead, sends block w from row w % engine_rows, rotates the valid word. The
-            // valid word's multicast is not flushed here: before the next send writes its valid word)
+            const uint32_t slot_address = args.w_in_address + w_slot_of(send_round) * w_slot_tiles * w_tile_bytes;
+            auto column = [&](uint32_t address) {
+                return get_noc_multicast_addr(
+                    args.column_noc_x, args.column_bottom_noc_y, args.column_noc_x, args.column_top_noc_y, address);
+            };
+            // Keep the payload and its ready word adjacent on the same multicast path. The
+            // unlinked flag ends the transaction and reaches each receiver after the tiles.
+            *reinterpret_cast<volatile tt_l1_ptr uint32_t*>(args.w_valid_word) = send_round + 1;
             noc_async_write_multicast_loopback_src(
                 args.w_own_address + send_offset * w_tile_bytes,
-                get_noc_multicast_addr(
-                    args.column_noc_x,
-                    args.column_bottom_noc_y,
-                    args.column_noc_x,
-                    args.column_top_noc_y,
-                    slot_address),
+                column(slot_address),
                 w_tiles * w_tile_bytes,
-                engine_rows);
-            noc_async_writes_flushed();  // (the block out before its valid word)
+                engine_rows,
+                /*linked=*/true);
             noc_semaphore_set_multicast_loopback_src(
-                w_valid_word,
-                get_noc_multicast_addr(
-                    args.column_noc_x,
-                    args.column_bottom_noc_y,
-                    args.column_noc_x,
-                    args.column_top_noc_y,
-                    get_semaphore(w_valid_semaphore_id + w_slot_of(send_round))),
-                engine_rows);
-            if (send_round >= initial_credits) {
-                ++slot_reuses[w_slot_of(send_round)];
-            }
+                args.w_valid_word, column(get_semaphore(w_valid_semaphore_id)), engine_rows);
+            noc_async_writes_flushed();  // A prefetch can now reuse the source slot.
             send_round = advance_round(send_index, send_round);
-            ++w_blocks_sent;  // Payload flushed, so a later read can reuse the slot.
+            ++w_blocks_sent;
         }
         // (a W round to the compute - the down pass's first held until my partials are out: ro may overlay the
         // regions the down pass writes)
         if (pushed_rounds < w_rounds && !(router_out_pending && pushed_rounds >= gate_up_passes * gate_up_k_steps) &&
-            (*semaphore_word(w_valid_semaphore_id + w_slot_of(pushed_rounds)) >= pushed_rounds + 1)) {  // W round
-                                                                                                        // landed here
+            *semaphore_word(w_valid_semaphore_id) >= pushed_rounds + 1) {
             cb_reserve_back(cb_w, w_slot_tiles);
             cb_push_back(cb_w, w_slot_tiles);
-            rounds_landed = ++pushed_rounds;
+            ++pushed_rounds;
         }
-        if (credited_rounds < w_rounds && credited_rounds < pushed_rounds + w_slots &&
-            cb_pages_reservable_at_back(cb_w, w_slot_tiles * (credited_rounds - pushed_rounds + 1))) {  // its slot free
+        // The first credit protects retained router weights. Later credits also acknowledge
+        // the previous multicast, so two senders never reserve the column simultaneously.
+        if (credited_rounds < w_rounds && credited_rounds == pushed_rounds &&
+            cb_pages_reservable_at_back(cb_w, w_slot_tiles)) {
             noc_semaphore_inc(
                 get_noc_addr(
-                    args.column_noc_x,
-                    credit_y[credited_rounds % credit_period],
-                    get_semaphore(w_free_semaphore_id + w_slot_of(credited_rounds))),
+                    args.column_noc_x, credit_y[credited_rounds % credit_period], get_semaphore(w_free_semaphore_id)),
                 1);
             ++credited_rounds;
         }
