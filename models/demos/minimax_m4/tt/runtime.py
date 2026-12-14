@@ -250,7 +250,7 @@ class TtM4PrefillRuntime:
         buckets = prefix_buckets(cfg.max_seq_len // cfg.chunk_size)
         starts = [(b - 1) * cfg.chunk_size for b in buckets]
         for s in starts:
-            end = min(s + cfg.chunk_size, max_context())  # the last 1M bucket's chunk is partial (cache 1,049,600)
+            end = min(s + cfg.chunk_size, max_context())  # the 1M request's last chunk is partial (cache 1,064,960)
             self.prefill_chunk(self.make_chunk_input([0] * cfg.chunk_size, s), kv_cache, 0, s, end)
         ttnn.synchronize_device(self.mesh_device)
         logger.info(

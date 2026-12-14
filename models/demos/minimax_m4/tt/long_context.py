@@ -4,8 +4,11 @@
 length that holds it, the prefix-resume rule and the per-chip DRAM fit that sets the prefill slot count.
 
 Limit (t4 2026-12-14, both sides): prompt + output <= M4_MAX_CONTEXT = 1,048,576 tokens (decode's layout maximum,
-PERF_GAPS D12). Prefill caches are whole chunks, so the cache is the limit rounded UP to the chunk (1,049,600 at
-C 5120); the rows past the limit are never written because every chunk end is checked against the limit.
+PERF_GAPS D12). The cache is the limit rounded UP to a whole number of chunks AND of DRAM-bank stripes: paging needs
+every slot of both caches (latent: max_seq / SP rows per chip; pooled keys: max_seq / (pool * SP)) to start on bank 0,
+i.e. rows per chip a multiple of 8 banks x 32 tokens (common/prefill/runners/kv_bank_alignment.py). At C 5120, SP8,
+pool 4 the quantum is lcm(5120, 8192) = 40,960 and the cache is 1,064,960 (208 chunks; P1 on silicon refused
+1,049,600). The rows past the limit are never written because every chunk end is checked against the limit.
 
 Resume: chunks must start on a chunk boundary (block-cyclic SP layout), so a prefix hit of `cached` tokens resumes
 at floor(cached / C) * C and recomputes at most C - 1 tokens, rewriting the same KV rows.
@@ -16,6 +19,7 @@ at floor(cached / C) * C and recomputes at most C - 1 tokens, rewriting the same
 from __future__ import annotations
 
 import argparse
+import math
 import os
 from dataclasses import dataclass
 
@@ -31,10 +35,23 @@ def max_context() -> int:
     return v
 
 
-def cache_len(chunk_size: int, context: int | None = None) -> int:
-    """Smallest whole-chunk cache that holds `context` tokens: the PREFILL_MAX_SEQ_LEN to launch with."""
+DRAM_BANKS, BANK_TOKENS, POOL_RATIO = (
+    8,
+    32,
+    4,
+)  # Blackhole DRAM banks; kv_bank_alignment's tokens per bank; cfg.pool_ratio
+
+
+def cache_quantum(chunk_size: int, sp: int = 8, pool: int = POOL_RATIO) -> int:
+    """Cache lengths must be whole chunks and give bank-aligned rows per chip for the latent AND pooled-key caches."""
+    return math.lcm(chunk_size, sp * pool * DRAM_BANKS * BANK_TOKENS)
+
+
+def cache_len(chunk_size: int, context: int | None = None, sp: int = 8) -> int:
+    """Smallest valid cache (cache_quantum) that holds `context` tokens: the PREFILL_MAX_SEQ_LEN to launch with."""
     context = max_context() if context is None else context
-    return -(-context // chunk_size) * chunk_size
+    q = cache_quantum(chunk_size, sp)
+    return -(-context // q) * q
 
 
 def check_chunk_end(actual_end: int, context: int | None = None) -> None:

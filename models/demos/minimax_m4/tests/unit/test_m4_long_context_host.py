@@ -13,6 +13,7 @@ from __future__ import annotations
 import pytest
 
 from models.demos.common.prefill.prefill_chunk import PrefillChunk, validate_chunks
+from models.demos.common.prefill.runners.kv_bank_alignment import check_kv_bank_aligned
 from models.demos.minimax_m4.tt import long_context as lc
 from models.demos.minimax_m4.tt.chunked import prefix_buckets, prefix_slabs
 from models.demos.minimax_m4.tt.prefix_slots import PrefixSlots, chunk_keys
@@ -23,7 +24,10 @@ M = 1 << 20
 
 def test_cache_len_holds_exactly_the_limit():
     seq = lc.cache_len(C)
-    assert seq == 1_049_600 and seq % C == 0 and seq >= M > seq - C
+    q = lc.cache_quantum(C)
+    assert q == 40960 and seq == 1_064_960 and seq % C == 0 and seq >= M > seq - q
+    for s in (seq, seq // 4):  # latent and pooled-key caches: bank-aligned rows per chip (P1 refused 1,049,600)
+        check_kv_bank_aligned(s, s // 8, 8)
     assert lc.cache_len(4096) == lc.cache_len(8192) == M
     assert lc.cache_len(C, 163840) == 163840
 
@@ -46,9 +50,9 @@ def test_chunk_end_limit(expect_error):
 
 def test_bucket_ladder_at_1m():
     total = lc.cache_len(C) // C
-    assert total == 205
-    assert prefix_buckets(total) == [1, 2, 4, 8, 16, 32, 64, 128, 205]
-    assert prefix_slabs(129, total) == prefix_slabs(205, total) == 205  # every chunk past 655,360 reads it all
+    assert total == 208
+    assert prefix_buckets(total) == [1, 2, 4, 8, 16, 32, 64, 128, 208]
+    assert prefix_slabs(129, total) == prefix_slabs(205, total) == 208  # every chunk past 655,360 reads it all
 
 
 def test_runner_chunk_contract_at_1m(expect_error):
@@ -68,7 +72,7 @@ def test_resume_start(cached, expect):
 
 def test_fit_sets_slot_count():
     seq = lc.cache_len(C)
-    assert lc.kv_bytes_per_slot(6, seq) == pytest.approx(0.228e9, rel=0.01)
+    assert lc.kv_bytes_per_slot(6, seq) == pytest.approx(0.2316e9, rel=0.01)
     assert lc.kv_bytes_per_slot(68, M, sp=1) == pytest.approx(20.68e9, rel=0.01)  # one 1M request's KV hand-off
     n = lc.max_slots(seq)
     assert 16 <= n <= 17, n  # pessimistic budget; P1 measures the real one
