@@ -46,3 +46,22 @@ no_push. One timing job (two at most) on yyz2-d30u08 through tt-buddy's broker w
   does not return: second arm with serving's device parameters (task 1891's g4), one more job at most;
   (d) `ttp note "ROWS kind change: ..."`, `ttp note --reply e507442db34a726d`, `ttp note --to sulphur`, section in
   FRESH-INPUT.md, box-hours row if collect did not book it, `ttp obligation receipt o937`, tp-commit --check, result.json.
+
+## 09:17 PST 12-14: arm a1 read, arm a2 sent
+
+- a1 = yyz2-d30u08 broker job 253 (08:59:51-09:03:41 PST, rc 0, 231 s): rows in out/a1/; table and the cause lines in
+  /home/smarton/fasth3/private/best-timings/FRESH-INPUT.md section 9. Answer on our device parameters: the first-of-kind
+  cost does not return (first + last after text 10.78 / 10.82 / 10.81 / 10.85 s against 10.77 / 10.82 s after first +
+  last; 0 new programs, 0 loads, 0 frees from clip 2 on; device memory constant). Nothing is evicted.
+- Sent: reply to the serving project's note 6553f324ada103b3 (our note 9c999010552dcecb: job 219's env, command line,
+  tree and build, and a1 beside its two statements); a1 rows to ltx-rt-mac (note 34acdccd887c0d3b, reply to
+  e507442db34a726d). Texts in scratch/.
+- a2 = broker job 257 (sent 09:12 PST, running 09:15 PST): plan-a2.json (mkplan_a2.py; a1's 12 clips, then 7 clips for
+  the prompt rung 77824 -> 79872; pictures made on the box by box/stage1901b.py), serving's device parameters
+  (`r1901.sh a2 plan-a2.json fl flash serving`). Sender log and rc: tt-project/state/runs/7434/t1901-a2.{log,rc};
+  record: broker/a2.rec.
+- Next step: when `ttp detach --check tt-project/state/runs/7434/t1901-a2.rc` passes, fetch
+  yyz2-d30u08:/mnt/raid/smarton/fasth3-d30u08/t1901/out/a2/{results.jsonl,setup.jsonl,*.log} into out/a2/, compare clips
+  0-11 with a1 (times, new programs, loads, frees, trace releases, device memory with the trace region), read clips
+  12-18 (first clip on rung 79872, the return to it, the long text rung 75776), then: section 9.3 in FRESH-INPUT.md,
+  `ROWS kind change:` note, rows to sulphur and ltx-rt-mac, `ttp obligation receipt o937`, result.json. No third job.

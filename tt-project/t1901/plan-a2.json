@@ -1,0 +1,222 @@
+{
+ "what": "task 1901 job a2: plan a1's 12 clips unchanged on the serving worker's device parameters, then 7 clips with long prompts of our own on new changed picture copies (H, I, J, K, M) for the prompt rung 77824 -> 79872",
+ "sets": {
+  "fA": {
+   "prompt": "@/mnt/raid/smarton/fasth3-t1793/in/voice/prompt.txt",
+   "first": "/mnt/raid/smarton/fasth3-t1793/in/voice/first.png",
+   "last": "/mnt/raid/smarton/fasth3-t1793/in/voice/last.png"
+  },
+  "fB": {
+   "prompt": "A cat sits beside a red postbox on a cobbled old-town street and watches people walk past. It stands up, stretches and trots along the pavement toward a bakery door while a bicycle rolls by in the background. A passerby says: \"Look at that, the cat is off to buy its own breakfast again.\" Late afternoon sun, steady tracking shot.",
+   "first": "/mnt/raid/smarton/fasth3-d30u08/t1857/in-B/first.png",
+   "last": "/mnt/raid/smarton/fasth3-d30u08/t1857/in-B/last.png"
+  },
+  "fC": {
+   "prompt": "A cat walks slowly between rows of potted plants in a garden center and stops to sniff a tall fern. Sunlight falls through the glass roof and a watering can drips beside the path. A gardener off screen says: \"Mind the seedlings, little one, they only came in this morning.\" The cat looks up and then walks on. Bright daylight, slow dolly shot.",
+   "first": "/mnt/raid/smarton/fasth3-d30u08/t1857/in-A/first.png",
+   "last": "/mnt/raid/smarton/fasth3-d30u08/t1857/in-A/last.png"
+  },
+  "fD": {
+   "prompt": "A cat pads along a quiet greenhouse aisle, brushes against a clay pot and pauses under a hanging basket of ivy. Water drips from a hose onto the stone floor and a radio plays softly somewhere behind the shelves. A woman's voice says: \"There you are, I wondered who had been rearranging my tomatoes.\" The cat blinks and strolls away. Soft daylight, gentle handheld shot.",
+   "first": "/mnt/raid/smarton/fasth3-d30u08/t1901/in/D/first.png",
+   "last": "/mnt/raid/smarton/fasth3-d30u08/t1901/in/D/last.png"
+  },
+  "fE": {
+   "prompt": "A cat waits on the kerb of a narrow market street, flicks its tail and then crosses between two parked scooters toward a fish stall. Awnings flap in the breeze and a church bell rings twice in the distance. The fishmonger laughs and says: \"Right on time, as always, and never once with any money.\" Warm evening light, low tracking shot.",
+   "first": "/mnt/raid/smarton/fasth3-d30u08/t1901/in/E/first.png",
+   "last": "/mnt/raid/smarton/fasth3-d30u08/t1901/in/E/last.png"
+  },
+  "fF": {
+   "prompt": "@/mnt/raid/smarton/fasth3-d30u08/t1901/in/F/prompt.txt",
+   "first": "/mnt/raid/smarton/fasth3-d30u08/t1901/in/F/first.png",
+   "last": "/mnt/raid/smarton/fasth3-d30u08/t1901/in/F/last.png"
+  },
+  "fG": {
+   "prompt": "A cat steps out from behind a stack of wooden crates in a plant nursery, yawns widely and hops onto a low bench between trays of herbs. Bees drift over the lavender and a wind chime rings by the open door. A man calls from outside: \"If you are sleeping on the basil again, at least leave room for the customers.\" Hazy morning light, slow pan.",
+   "first": "/mnt/raid/smarton/fasth3-d30u08/t1901/in/G/first.png",
+   "last": "/mnt/raid/smarton/fasth3-d30u08/t1901/in/G/last.png"
+  },
+  "t1": {
+   "prompt": "A woman in a yellow raincoat stands on a wooden pier at dawn and looks out over a calm grey lake. Mist drifts low across the water and a small red boat rocks gently beside her. She turns to the camera, smiles and says: \"The early ferry leaves at seven, so we should walk down to the dock now.\" Soft morning light, handheld camera, natural colors."
+  },
+  "t2": {
+   "prompt": "An old man in a green wool sweater sits at a workbench in a small clock shop and holds a brass pocket watch up to the lamp. Dozens of clocks tick on the wall behind him. He looks into the camera and says: \"This one has kept good time for ninety years and it will keep it for ninety more.\" Warm lamp light, slow push in, shallow depth of field."
+  },
+  "t3": {
+   "prompt": "A young baker in a flour-dusted apron slides a tray of round loaves out of a brick oven and sets it on a long wooden table. Steam rises in the cool air of the bakery and a window behind her shows a street still dark before sunrise. She wipes her hands, looks up and says: \"Give them ten minutes, the crust needs to sing before we cut one.\" Warm oven glow, static wide shot."
+  },
+  "t4": {
+   "prompt": "A boy in a blue jacket crouches at the edge of a tide pool on a rocky beach and points at a small orange crab moving between the stones. Waves break behind him and gulls circle over a white lighthouse on the headland. He turns to the camera and says: \"He keeps hiding under the same rock, I think that one is his house.\" Overcast daylight, slow zoom in."
+  },
+  "t5": {
+   "prompt": "A train conductor in a dark uniform walks down the aisle of an old carriage and checks the brass luggage racks while fields of yellow rapeseed slide past the windows. A kettle rattles in the small galley at the end of the car. She stops, smiles at a passenger and says: \"We reach the coast in twenty minutes, the sea will be on your left.\" Bright afternoon light, steady follow shot."
+  },
+  "fH": {
+   "prompt": "A small tabby cat walks slowly between long rows of potted plants in a bright garden center. The camera follows it at floor height on a slow, steady dolly and never cuts away. Sunlight falls through the glass roof in wide soft bands and lights the fine dust that hangs in the air. On the left stand wooden shelves of terracotta pots filled with ferns, ivy and young tomato plants; on the right a line of tall palms in dark green tubs throws striped shadows across the stone path. The cat places each paw with care, its tail held low and level, its ears turning toward every small sound. A dented metal watering can sits beside the path and drips steadily into a shallow puddle, and each drop sends a thin ring across the water. The cat stops at a tall fern, lifts its nose and sniffs one frond, which bends a little and springs back. Its whiskers twitch and it narrows its eyes against the light. Behind it a garden hose lies coiled like a sleeping snake and a wheelbarrow full of dark soil waits near a stack of empty seed trays. Somewhere off screen a door opens and closes and a trolley rattles over the tiles. A gardener who is not in the picture speaks in a calm, friendly voice and says: \"Mind the seedlings, little one, they only came in this morning and they are not yet used to visitors.\" The cat looks up toward the voice, blinks twice and flicks one ear. Then it turns back to the path and walks on, past a bench of flowering geraniums whose red and pink heads nod in the draught from an open window. The light stays warm and even and the colors stay natural, with deep greens, soft browns and the pale grey of the stone floor. The motion is gentle and continuous, and the camera keeps the cat in the middle of the frame while the rows of plants slide past on both sides. Near the end the cat reaches a patch of direct sun and slows down, and its fur shows fine stripes of brown, black and gold. It pauses there for a moment, looks down the long aisle toward the far door, and then steps forward again at the same unhurried pace while the watering can keeps dripping behind it and the sound of the trolley fades away.",
+   "first": "/mnt/raid/smarton/fasth3-d30u08/t1901/in/H/first.png",
+   "last": "/mnt/raid/smarton/fasth3-d30u08/t1901/in/H/last.png"
+  },
+  "fI": {
+   "prompt": "A grey and white cat sits beside a red postbox on a cobbled street in an old town and watches people walk past. The late afternoon sun comes low along the street and paints the upper walls of the houses a warm orange, while the pavement lies in cool blue shadow. The camera holds a steady tracking shot at knee height and moves only when the cat moves. Shop signs hang over the doors on iron brackets: a bakery with a golden pretzel, a bookshop with a painted owl and a small cafe whose chairs stand stacked beside the entrance. The cat follows each passer-by with its eyes, its head turning slowly from left to right, and the tip of its tail taps the stones. A woman with a shopping bag goes by, then two children with school bags, then an old man who leans on a stick and nods to the cat as if to a neighbour. After a while the cat stands up, pushes its front legs forward and stretches its back in a long curve, yawns, and shakes one hind leg. Then it trots along the pavement toward the bakery door, close to the wall, past a drainpipe and a row of flower boxes with trailing petunias. In the background a bicycle rolls by over the cobbles with a soft rattle and its bell rings once. Pigeons lift off from the gutter and settle again on a window ledge above the bookshop. A passerby who stays out of frame laughs quietly and says: \"Look at that, the cat is off to buy its own breakfast again, and I would bet it gets served before any of us do.\" The cat does not turn around; it reaches the bakery step, sits down in front of the glass door and looks up at the handle. Inside, behind the glass, trays of rolls and a tall cake stand show as soft bright shapes, and a figure in a white apron moves behind the counter. The colors are natural and a little muted, the red of the postbox being the strongest tone in the picture. The motion is smooth and continuous from the first frame to the last, with no cut, no zoom and no sudden change of light. At the end the door opens a hand's width, warm light spills over the step, and the cat rises and slips through the gap while the bicycle bell rings a second time far down the street.",
+   "first": "/mnt/raid/smarton/fasth3-d30u08/t1901/in/I/first.png",
+   "last": "/mnt/raid/smarton/fasth3-d30u08/t1901/in/I/last.png"
+  },
+  "fJ": {
+   "prompt": "@/mnt/raid/smarton/fasth3-d30u08/t1901/in/J/prompt.txt",
+   "first": "/mnt/raid/smarton/fasth3-d30u08/t1901/in/J/first.png",
+   "last": "/mnt/raid/smarton/fasth3-d30u08/t1901/in/J/last.png"
+  },
+  "fK": {
+   "prompt": "The scene opens in a plant nursery on a clear morning. Behind it a garden hose lies coiled like a sleeping snake and a wheelbarrow full of dark soil waits near a stack of empty seed trays. Somewhere off screen a door opens and closes and a trolley rattles over the tiles. A gardener who is not in the picture speaks in a calm, friendly voice and says: \"Mind the seedlings, little one, they only came in this morning and they are not yet used to visitors.\" The cat looks up toward the voice, blinks twice and flicks one ear. Then it turns back to the path and walks on, past a bench of flowering geraniums whose red and pink heads nod in the draught from an open window. The light stays warm and even and the colors stay natural, with deep greens, soft browns and the pale grey of the stone floor. The motion is gentle and continuous, and the camera keeps the cat in the middle of the frame while the rows of plants slide past on both sides. Near the end the cat reaches a patch of direct sun and slows down, and its fur shows fine stripes of brown, black and gold. It pauses there for a moment, looks down the long aisle toward the far door, and then steps forward again at the same unhurried pace while the watering can keeps dripping behind it and the sound of the trolley fades away. A small tabby cat walks slowly between long rows of potted plants in a bright garden center. The camera follows it at floor height on a slow, steady dolly and never cuts away. Sunlight falls through the glass roof in wide soft bands and lights the fine dust that hangs in the air. On the left stand wooden shelves of terracotta pots filled with ferns, ivy and young tomato plants; on the right a line of tall palms in dark green tubs throws striped shadows across the stone path. The cat places each paw with care, its tail held low and level, its ears turning toward every small sound. A dented metal watering can sits beside the path and drips steadily into a shallow puddle, and each drop sends a thin ring across the water. The cat stops at a tall fern, lifts its nose and sniffs one frond, which bends a little and springs back. Its whiskers twitch and it narrows its eyes against the light.",
+   "first": "/mnt/raid/smarton/fasth3-d30u08/t1901/in/K/first.png",
+   "last": "/mnt/raid/smarton/fasth3-d30u08/t1901/in/K/last.png"
+  },
+  "fM": {
+   "prompt": "A grey and white cat sits beside a red postbox on a cobbled street in an old town and watches people walk past. The late afternoon sun comes low along the street and paints the upper walls of the houses a warm orange, while the pavement lies in cool blue shadow. The camera holds a steady tracking shot at knee height and moves only when the cat moves. Shop signs hang over the doors on iron brackets: a bakery with a golden pretzel, a bookshop with a painted owl and a small cafe whose chairs stand stacked beside the entrance. The cat follows each passer-by with its eyes, its head turning slowly from left to right, and the tip of its tail taps the stones. A woman with a shopping bag goes by, then two children with school bags, then an old man who leans on a stick and nods to the cat as if to a neighbour. After a while the cat stands up, pushes its front legs forward and stretches its back in a long curve, yawns, and shakes one hind leg. Then it trots along the pavement toward the bakery door, close to the wall, past a drainpipe and a row of flower boxes with trailing petunias. In the background a bicycle rolls by over the cobbles with a soft rattle and its bell rings once. Pigeons lift off from the gutter and settle again on a window ledge above the bookshop. A passerby who stays out of frame laughs quietly and says: \"Look at that, the cat is off to buy its own breakfast again, and I would bet it gets served before any of us do.\" The cat does not turn around; it reaches the bakery step, sits down in front of the glass door and looks up at the handle. Inside, behind the glass, trays of rolls and a tall cake stand show as soft bright shapes, and a figure in a white apron moves behind the counter. The colors are natural and a little muted, the red of the postbox being the strongest tone in the picture. The motion is smooth and continuous from the first frame to the last, with no cut, no zoom and no sudden change of light. At the end the door opens a hand's width, warm light spills over the step, and the cat rises and slips through the gap while the bicycle bell rings a second time far down the street. A small tabby cat walks slowly between long rows of potted plants in a bright garden center. The camera follows it at floor height on a slow, steady dolly and never cuts away. Sunlight falls through the glass roof in wide soft bands and lights the fine dust that hangs in the air. On the left stand wooden shelves of terracotta pots filled with ferns, ivy and young tomato plants; on the right a line of tall palms in dark green tubs throws striped shadows across the stone path. The cat places each paw with care, its tail held low and level, its ears turning toward every small sound. A dented metal watering can sits beside the path and drips steadily into a shallow puddle, and each drop sends a thin ring across the water. The cat stops at a tall fern, lifts its nose and sniffs one frond, which bends a little and springs back. Its whiskers twitch and it narrows its eyes against the light. Behind it a garden hose lies coiled like a sleeping snake and a wheelbarrow full of dark soil waits near a stack of empty seed trays. Somewhere off screen a door opens and closes and a trolley rattles over the tiles. A gardener who is not in the picture speaks in a calm, friendly voice and says: \"Mind the seedlings, little one, they only came in this morning and they are not yet used to visitors.\" The cat looks up toward the voice, blinks twice and flicks one ear. Then it turns back to the path and walks on, past a bench of flowering geraniums whose red and pink heads nod in the draught from an open window. The light stays warm and even and the colors stay natural, with deep greens, soft browns and the pale grey of the stone floor. The motion is gentle and continuous, and the camera keeps the cat in the middle of the frame while the rows of plants slide past on both sides. Near the end the cat reaches a patch of direct sun and slows down, and its fur shows fine stripes of brown, black and gold. It pauses there for a moment, looks down the long aisle toward the far door, and then steps forward again at the same unhurried pace while the watering can keeps dripping behind it and the sound of the trolley fades away. Later the same day the story goes on in another place. An old lighthouse keeper in a thick navy sweater climbs the last turn of a narrow spiral staircase and steps into the lamp room at the top of a stone lighthouse. It is early evening and the sky outside the tall windows is turning from pale gold to deep blue. The camera follows him in a slow handheld shot, close enough to show the worn wool at his elbows and the brass buttons on his cuffs. In the middle of the room stands the great lens, a tower of glass prisms as tall as a man, and it throws small rainbows over the whitewashed wall. The keeper takes a soft cloth from his pocket and wipes one pane with slow round strokes, then steps back and checks his work against the light. Far below, waves break white against black rocks, and a fishing boat with a green hull makes its way toward the harbour mouth. Gulls drift past the windows at eye level and their cries come faintly through the glass. A kettle stands on a small iron stove by the door, a logbook lies open on a folding desk, and a brass telescope rests on its stand next to a mug. The keeper turns to the camera, smiles under his grey moustache and says: \"Forty years I have lit this lamp, and not one night has a ship gone astray on my watch; tonight will be no different.\" Once more the street, a little later. In the background a bicycle rolls by over the cobbles with a soft rattle and its bell rings once. Pigeons lift off from the gutter and settle again on a window ledge above the bookshop. A passerby who stays out of frame laughs quietly and says: \"Look at that, the cat is off to buy its own breakfast again, and I would bet it gets served before any of us do.\" The cat does not turn around; it reaches the bakery step, sits down in front of the glass door and looks up at the handle. Inside, behind the glass, trays of rolls and a tall cake stand show as soft bright shapes, and a figure in a white apron moves behind the counter. The colors are natural and a little muted, the red of the postbox being the strongest tone in the picture. The motion is smooth and continuous from the first frame to the last, with no cut, no zoom and no sudden change of light. At the end the door opens a hand's width, warm light spills over the step, and the cat rises and slips through the gap while the bicycle bell rings a second time far down the street. A grey and white cat sits beside a red postbox on a cobbled street in an old town and watches people walk past. The late afternoon sun comes low along the street and paints the upper walls of the houses a warm orange, while the pavement lies in cool blue shadow. The camera holds a steady tracking shot at knee height and moves only when the cat moves. Shop signs hang over the doors on iron brackets: a bakery with a golden pretzel, a bookshop with a painted owl and a small cafe whose chairs stand stacked beside the entrance. The cat follows each passer-by with its eyes, its head turning slowly from left to right, and the tip of its tail taps the stones. A woman with a shopping bag goes by, then two children with school bags, then an old man who leans on a stick and nods to the cat as if to a neighbour. After a while the cat stands up, pushes its front legs forward and stretches its back in a long curve, yawns, and shakes one hind leg. Then it trots along the pavement toward the bakery door, close to the wall, past a drainpipe and a row of flower boxes with trailing petunias.",
+   "first": "/mnt/raid/smarton/fasth3-d30u08/t1901/in/M/first.png",
+   "last": "/mnt/raid/smarton/fasth3-d30u08/t1901/in/M/last.png"
+  },
+  "t6": {
+   "prompt": "A girl in a red scarf stands at a market stall under a striped awning and weighs two oranges in her hands. Crates of lemons and pears fill the table and a set of brass scales swings beside her. She looks into the camera and says: \"These two are the heaviest, so they must be the sweetest ones on the whole stall.\" Bright midday light, static medium shot."
+  },
+  "tL": {
+   "prompt": "An old lighthouse keeper in a thick navy sweater climbs the last turn of a narrow spiral staircase and steps into the lamp room at the top of a stone lighthouse. It is early evening and the sky outside the tall windows is turning from pale gold to deep blue. The camera follows him in a slow handheld shot, close enough to show the worn wool at his elbows and the brass buttons on his cuffs. In the middle of the room stands the great lens, a tower of glass prisms as tall as a man, and it throws small rainbows over the whitewashed wall. The keeper takes a soft cloth from his pocket and wipes one pane with slow round strokes, then steps back and checks his work against the light. Far below, waves break white against black rocks, and a fishing boat with a green hull makes its way toward the harbour mouth. Gulls drift past the windows at eye level and their cries come faintly through the glass. A kettle stands on a small iron stove by the door, a logbook lies open on a folding desk, and a brass telescope rests on its stand next to a mug. The keeper turns to the camera, smiles under his grey moustache and says: \"Forty years I have lit this lamp, and not one night has a ship gone astray on my watch; tonight will be no different.\" He lays one hand flat on the brass housing of the lamp as if on the shoulder of an old friend. Then he bends down, opens a small hatch and turns a switch, and the lamp begins to glow, first dull orange, then a clear white that fills the room. The lens starts to turn with a low hum and the beam sweeps out over the darkening sea. The light on his face changes with every turn, bright and then soft, and the rainbows slide across the wall behind him. The colors stay warm and natural, with the navy of the sweater, the gold of the brass and the deep blue of the evening sky. The motion is calm and continuous without cuts, and at the end the keeper walks to the window, folds his arms and watches the fishing boat pass safely into the harbour while the beam swings above it."
+  }
+ },
+ "clips": [
+  {
+   "kind": "fl",
+   "tag": "first_of_process",
+   "set": "fA",
+   "seed": 51,
+   "sync": 0,
+   "ungated": 1
+  },
+  {
+   "kind": "text",
+   "tag": "text_1_first_text",
+   "set": "t1",
+   "seed": 52,
+   "sync": 0
+  },
+  {
+   "kind": "fl",
+   "tag": "fl_after_text_1",
+   "set": "fB",
+   "seed": 53,
+   "sync": 0
+  },
+  {
+   "kind": "text",
+   "tag": "text_after_fl_2",
+   "set": "t2",
+   "seed": 54,
+   "sync": 0
+  },
+  {
+   "kind": "fl",
+   "tag": "fl_after_text_2",
+   "set": "fC",
+   "seed": 55,
+   "sync": 0
+  },
+  {
+   "kind": "text",
+   "tag": "text_after_fl_3",
+   "set": "t3",
+   "seed": 56,
+   "sync": 0
+  },
+  {
+   "kind": "text",
+   "tag": "text_after_text",
+   "set": "t4",
+   "seed": 57,
+   "sync": 0
+  },
+  {
+   "kind": "fl",
+   "tag": "fl_after_text_3",
+   "set": "fD",
+   "seed": 58,
+   "sync": 0
+  },
+  {
+   "kind": "fl",
+   "tag": "fl_after_fl",
+   "set": "fE",
+   "seed": 59,
+   "sync": 0
+  },
+  {
+   "kind": "text",
+   "tag": "text_after_fl_sync",
+   "set": "t5",
+   "seed": 60,
+   "sync": 1
+  },
+  {
+   "kind": "fl",
+   "tag": "fl_after_text_sync",
+   "set": "fF",
+   "seed": 61,
+   "sync": 1
+  },
+  {
+   "kind": "fl",
+   "tag": "fl_after_fl_sync",
+   "set": "fG",
+   "seed": 62,
+   "sync": 1
+  },
+  {
+   "kind": "fl",
+   "tag": "fl_long_first",
+   "set": "fH",
+   "seed": 63,
+   "sync": 0
+  },
+  {
+   "kind": "fl",
+   "tag": "fl_long_again",
+   "set": "fI",
+   "seed": 64,
+   "sync": 0
+  },
+  {
+   "kind": "text",
+   "tag": "text_after_fl_long",
+   "set": "t6",
+   "seed": 65,
+   "sync": 0
+  },
+  {
+   "kind": "fl",
+   "tag": "fl_short_after_text",
+   "set": "fJ",
+   "seed": 66,
+   "sync": 0
+  },
+  {
+   "kind": "fl",
+   "tag": "fl_long_back",
+   "set": "fK",
+   "seed": 67,
+   "sync": 0
+  },
+  {
+   "kind": "text",
+   "tag": "text_long_first",
+   "set": "tL",
+   "seed": 68,
+   "sync": 0
+  },
+  {
+   "kind": "fl",
+   "tag": "fl_xlong",
+   "set": "fM",
+   "seed": 69,
+   "sync": 0
+  }
+ ]
+}

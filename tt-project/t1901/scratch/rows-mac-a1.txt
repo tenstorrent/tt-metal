@@ -1,0 +1,26 @@
+Rows of FastH3 task 1901 (order 5947: job kinds alternated in one process), first arm. Answer on our device parameters: the first-of-kind cost does not come back after a text job, and nothing is evicted.
+
+Job: yyz2-d30u08 broker job 253, 08:59:51-09:03:41 PST 12-14, rc 0. Flash Fast (HyperFlow H3 Flash), 10 s 1344x768, 4 forwards dense, tree c1386094baad over the build of a29b7b89691c, one pipeline in one process, no warm-up; MINIMAX_H3_DYNAMIC_LENGTH=0, LTX_TRACED=1, MINIMAX_H3_WARMUP_SKIP_DECODE_WARM=1. Mesh (4, 8), FABRIC_1D_RING, 8192 B payload, l1_small 65536, no trace region. Every clip has a new prompt, new pictures and a new seed (51-62); 12 distinct picture digests and 12 distinct sound digests are in the record, with the library and file hashes read at job start.
+
+n | kind (what it follows) | clip s | before forward 1 | forwards | decode | new programs | load at start
+0 | first + last (first of process) | 31.42 | 4.37 | 3.04, 2.13, 2.13, 2.13 | 2.38 (+15.2 audio decoder first call) | 585 | 10.5
+1 | text (first text) | 10.65 | 0.77 | 2.33, 2.02, 2.02, 2.02 | 1.39 | 41 | 8.0
+2 | first + last after text | 10.78 | 0.74 | 2.13-2.14 | 1.40 | 0 | 7.7
+3 | text after first + last | 10.03 | 0.37 | 2.04-2.06 | 1.39 | 0 | 8.2
+4 | first + last after text | 10.82 | 0.72 | 2.15-2.16 | 1.39 | 0 | 9.4
+5 | text after first + last | 10.08 | 0.38 | 2.05-2.06 | 1.39 | 0 | 10.8
+6 | text after text | 10.04 | 0.36 | 2.05-2.07 | 1.39 | 0 | 10.3
+7 | first + last after text | 10.81 | 0.74 | 2.15-2.16 | 1.38 | 0 | 10.8
+8 | first + last after first + last | 10.77 | 0.72 | 2.14-2.15 | 1.38 | 0 | 10.4
+9 | text after first + last, device sync | 10.06 | 0.40 | 2.04-2.06 | 1.38 | 0 | 12.7
+10 | first + last after text, device sync | 10.85 | 0.78 | 2.14-2.16 | 1.39 | 0 | 14.5
+11 | first + last after first + last, device sync | 10.82 | 0.78 | 2.14-2.15 | 1.38 | 0 | 12.8
+
+What stays: from clip 2 on, 0 new programs (646 in the cache throughout), 0 weight loads, 0 frees, 0 trace releases, device memory the same on every clip (2181.9 MiB used, 1892.5 free, largest free block 1828.9). All six modules stay loaded through text jobs: transformer, text encoder, vision tower, picture encoder, video decoder, audio decoder.
+What is paid once per process: the first first + last clip (vision tower and picture encoder loads, 585 programs, forward 1 at 3.04 s, the audio decoder's first call) and +0.62 s on the first text clip (41 programs for its own sequence length, padded 73728).
+In the code: a pipeline call evicts only what its module's residency entry lists (residency.py 80-94), and the trace release before a call that is not warm applies only where the denoise is traced, which is the 2x2 mesh (pipeline_minimax_h3.py 5185-5189); on a 4x8 a text job has nothing to release.
+
+Conditions: chip clock 1350 MHz on all 32 chips. Host load 7.7-14.5 (another project's CPU work on the box), so only clip 1 is clean by our load rule; the rows repeat to 0.08 s within a kind all the same.
+
+Second arm, broker job 257, is queued: the same 12 clips on the serving worker's device parameters (4352 B payload, l1_small 32768, 640 MiB trace region), then first + last clips with prompts of 475-1722 tokens (padded 79872) for the prompt-length rung. Its rows follow. Measurement only: this task proposes no cache change.
+[Authored by AI]

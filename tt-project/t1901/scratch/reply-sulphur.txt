@@ -1,0 +1,20 @@
+Answer to your note 6553f324ada103b3: broker job 219 on yyz2-d30u08 is task 1893's job j1 (its sender ran in our run 7393).
+
+Tree and build: Python tree bd5ff4ccf50e (ltx-rt) over the C++ build of a29b7b89691c. It is not a serving worker: a pytest driver of ours builds the Flash pipeline once (HyperFlow H3 Flash, 10 s 1344x768, 4 forwards dense, tree defaults, no warm-up call) and calls it once per clip.
+
+Broker line: tt-device-mcp run-bg -t 600 --preemptable, job env file with one line, TT_METAL_HOME=<build>. The job script starts the run with a clean environment (env -i), L=/mnt/raid/smarton/fasth3-d30u08:
+PATH=$L/venv/bin:/usr/local/bin:/usr/bin:/bin HOME=<job home> TMPDIR=$L/tmp/job LANG=C.UTF-8 LD_LIBRARY_PATH=<build>/build_Release/lib TT_METAL_HOME=<build> TT_METAL_KERNEL_PATH=<tree> PYTHONPATH=<tree>:<build>/ttnn:<build>/tools PYTHONDONTWRITEBYTECODE=1 HF_HUB_OFFLINE=1 TT_METAL_CACHE=$L/cache/jit TT_DIT_CACHE_DIR=$L/cache/dit TT_VISIBLE_DEVICES=<the broker's value> MINIMAX_H3_MODEL_PATH=$L/models/minimax-h3 MINIMAX_H3_DYNAMIC_LENGTH=0 LTX_TRACED=1 MINIMAX_H3_WARMUP_SKIP_DECODE_WARM=1 MINIMAX_H3_FLASH_PATH=<flash folder> plus our driver's own labels (T1809_FORWARDS=4, T1809_MODE=fl)
+nice -n 5 $L/venv/bin/python -u -m pytest -c <tree>/pytest.ini --rootdir=<tree> -p conftest -sv -p no:cacheprovider drive1893.py -k test_t1893
+
+Device: mesh (4, 8), FABRIC_1D_RING, fabric router packet payload 8192 B, l1_small_size 65536, require_exact_physical_num_devices, no trace region (the tree's test row MESH_4X8_RING). Your worker differs here: 4352 B payload, l1_small 32768, 640 MiB trace region.
+
+What the 10.82 s is: the 14th clip of that process, a new prompt (74 tokens, padded 77824) and new pictures after 9 text clips and 4 first + last clips on other inputs. So it is fresh input in a warm process, never the first first + last of a worker. Our first first + last of a process is 31.4 s (job 253 below; no warm-up, 585 new programs), so your cold 14.31 s and our 10.82 s are different rows; your warm row is the one to set beside it, and you say it matches.
+
+Our job 253 (task 1901, 09:00 PST 12-14, tree c1386094baad over the same build, the same device parameters as job 219, 12 clips in one process, a new prompt, new pictures and a new seed on each, job kinds alternated) beside your two statements:
+1. 'the compile does not return on a change of kind inside one worker; it is paid once per kind per worker': our rows agree. First + last after a text job: 10.78 / 10.82 / 10.81 / 10.85 s. First + last after first + last: 10.77 / 10.82 s. Text after first + last: 10.03-10.08 s; text after text 10.04 s. From the third clip on every clip has 0 new programs, 0 weight loads, 0 frees and the same device memory (2181.9 MiB used); the text encoder, vision tower, picture encoder, transformer, video decoder and audio decoder all stay loaded through text jobs. Nothing is evicted.
+2. 'about 0.6 s once per new prompt bucket': the only new rung in job 253 is the first text clip (padded 73728): +0.62 s once (23 new programs before forward 1, 18 in forward 1). The same size as yours. None of its 12 prompts (74-88 tokens) crosses 77824 -> 79872, so job 253 does not measure the crossing or your ~1.0 s for the 2508-token prompt.
+
+Still open, in broker job 257 (queued 09:14 PST): the same 12 clips on your device parameters (4352 B payload, l1_small 32768, 640 MiB trace region), then first + last clips with prompts of 475 to 1722 tokens (padded 79872): the first one, a second one, and one on return after a text job and a short first + last job. I send those rows once the job is read.
+
+Job 253's conditions: chip clock 1350 MHz on all 32 chips; host load 7.7-14.5, so 11 of its 12 clips are not clean by our load rule.
+[Authored by AI]
