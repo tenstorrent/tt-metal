@@ -338,13 +338,33 @@ void process_row_block(const RowDataflowArgs& args, uint32_t block, uint32_t& ch
             }
         }
     };
-    const auto x_accessor = TensorAccessor(x_args, x_address, moe_block_tiles::kBf16TileBytes);
+    // Multi-chunk blocks have two streaming slots outside the H gather and reduce-scatter
+    // buffers. After the final H exchange, use one per X family for the next block's first chunk.
+    constexpr uint32_t stream_slots = 2;
+    constexpr bool prefetch_x = row_block::BLOCKS > 1 && row_chunks > 1 && x_steps_cached >= stream_slots;
+    constexpr uint32_t step_bytes = row_tiles_per_core * k_step_tiles * moe_block_tiles::kBf16TileBytes;
     // (one owned step of chunk `chunk` from DRAM x [rows, x_k_tiles])
-    auto load_owned_step = [&](uint32_t chunk, uint32_t position) {
+    auto load_owned_step = [&](const auto& x_accessor, uint32_t chunk, uint32_t position, bool ahead) {
         const uint32_t step = step_of(position);
         if (!(is_mine(position) && step * k_step_tiles >= args.x_first_k_tile &&
               step * k_step_tiles < args.x_first_k_tile + args.x_k_tiles)) {
             return;
+        }
+        uint32_t destination = own_address(chunk, position);
+        if constexpr (prefetch_x) {
+            if (chunk == 0 && owner_slot(position) == 0 && (ahead || block > 0)) {
+                const uint32_t slot = x_steps_cached - stream_slots + (position & 1);
+                const uint32_t scratch = args.x_in_address + slot * step_bytes;
+                if (!ahead) {
+                    // The block barrier drained the reads. Move X to its normal home before
+                    // announcing it to the ports or reusing the streaming slots for gate/up.
+                    noc_async_read(get_noc_addr(scratch), destination, step_bytes);
+                    return;
+                }
+                destination = scratch;
+            } else if (ahead) {
+                return;
+            }
         }
         for (uint32_t row_tile = 0; row_tile < row_tiles_per_core; ++row_tile) {
             for (uint32_t k_tile = 0; k_tile < k_step_tiles; ++k_tile) {
@@ -352,7 +372,7 @@ void process_row_block(const RowDataflowArgs& args, uint32_t block, uint32_t& ch
                     x_accessor.get_noc_addr(
                         global_row_tile(chunk, args.row * row_tiles_per_core + row_tile) * args.x_k_tiles +
                         step * k_step_tiles + k_tile - args.x_first_k_tile),
-                    own_address(chunk, position) + (row_tile * k_step_tiles + k_tile) * moe_block_tiles::kBf16TileBytes,
+                    destination + (row_tile * k_step_tiles + k_tile) * moe_block_tiles::kBf16TileBytes,
                     moe_block_tiles::kBf16TileBytes);
             }
         }
@@ -366,10 +386,11 @@ void process_row_block(const RowDataflowArgs& args, uint32_t block, uint32_t& ch
     };
     {
         DeviceZoneScopedN("SE-XLOAD");
+        const auto x_accessor = TensorAccessor(x_args, x_address, moe_block_tiles::kBf16TileBytes);
         for (uint32_t chunk = 0; chunk < row_chunks; ++chunk) {
             if (args.x_k_tiles) {
                 for (uint32_t position = 0; position < gate_up_k_steps; ++position) {
-                    load_owned_step(chunk, position);
+                    load_owned_step(x_accessor, chunk, position, /*ahead=*/false);
                 }
             }
             if constexpr (row_chunks > 1) {
@@ -525,6 +546,15 @@ void process_row_block(const RowDataflowArgs& args, uint32_t block, uint32_t& ch
                         max_column_pairs);  // (column `column`'s block: the down's first pass starts on its K tiles)
             }
             cb_pop_front(cb_h_local, row_tiles_per_core * max_column_pairs);
+            if constexpr (prefetch_x) {
+                if (chunk + 1 == live_chunks && block + 1 < row_block::BLOCKS && args.x_k_tiles) {
+                    const auto next_x =
+                        TensorAccessor(x_args, x_address + row_block::kXStrideBytes, moe_block_tiles::kBf16TileBytes);
+                    for (uint32_t position = 0; position < gate_up_k_steps; ++position) {
+                        load_owned_step(next_x, 0, position, /*ahead=*/true);
+                    }
+                }
+            }
         }
         {  // (down + reduce-scatter) each finished sub-block's hand-off: +1 on its port's mailbox word of mine (the
            // words count up over the chunks: the port's targets do)

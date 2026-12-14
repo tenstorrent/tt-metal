@@ -90,10 +90,17 @@ the last's (`routing_planner_per_block`). A padded chunk's planner counts every 
 (`padded_real_owned`: a prefix of the owned order `b S + t`). Heads with blocks also take planner-only cores
 (`dataflow/routing_planner_core.cpp`, up to `kPlannerCores`) so the planner does not share a router core's L1 with the
 router's buffers. The host builds block 0's program; a cache miss also builds block 1's and the last block's and checks
-that every argument that differs by the block is one of those deltas (`row_block_detail::check_row_block_args`). The
-CBs carry on from block to block as from one row chunk to the next, and between two blocks the chip's cores pass a
-barrier with public APIs only (`row_block::end`: done words, a coordinator, the program semaphores reset to 0 by each
-core's lead).
+that every argument that differs by the block is one of those deltas (`row_block_detail::check_row_block_args`).
+
+CBs advance across blocks as they do across row chunks. Between blocks, `row_block::end` waits for all cores to
+finish, then waits again for each core's lead to reset its program semaphores. At each phase the coordinator sets
+its own go word and multicasts the value to disjoint rectangles covering the other participating workers.
+
+With multiple chunks per block and at least two cached X steps, the row BRISC can start the next block's first
+chunk after the last live chunk exchanges H. It stages the first local step of each X family in the last two
+streaming slots of `xin`, one slot per family. Keep these slots separate from the H gather and reduce-scatter
+buffers until the next block starts. Single-chunk blocks can reuse `xin` for reduction and skip this prefetch.
+The barrier drains the reads. The next block copies the staged steps into `xown` before signaling input readiness.
 
 Splits (`MoEBlockConfig.chunk_splits`, MoEBlock's choice when the chunk does not fit in one call): the whole block runs
 the chunk as pieces, each piece one head call (`moe_head(..., split=j)`: x the piece's rows; a padded chunk's real rows
