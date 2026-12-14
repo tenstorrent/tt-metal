@@ -92,3 +92,21 @@ State at 03:51 PST 12-14 (run 7332, started 03:26 PST, hand off by about 04:56 P
 3. New section in `/home/smarton/fasth3/private/flash-handover/SOL-RECIPE-COMPARE.md`; snapshot + sha256 in
    `sol-masks-t1880/`.
 4. tp-commit, `tp-commit --check`, result.json (no_push) by 04:56 PST.
+
+## State at 04:15 PST (6th compaction)
+- Copy ended 04:11 PST with 106 of 512 blocks (97 video, 8 prefix, block 511; all 7 forced key blocks).
+- Final run done 04:12 PST: `tt-project/t1880/rows1880.json`, table `rows1880.md`. tau 1.25: threshold hits
+  16.76 % in both routes; same choice on 99.941 % of 483,224 threshold-only triples (286 differ, from NVIDIA's bf16
+  key centroids; fp32 equal on every triple); final mask on the whole grid same on 98.85 % (ours alone 2915 pairs a
+  head at shard-start keys, NVIDIA alone 87 at key block 511); a video query block keeps 95.0 (NVIDIA) / 100.6
+  (ours) of 512. tau 1.0: 22.59 %, 99.928 %, grid 98.93 %, 124.2 / 129.4.
+- Section drafts: `section1880-head.md` (placeholders @@AGREE@@ 99.94, @@FREE@@ 483,224, @@NBLK@@ 106, @@NVID@@ 97,
+  @@TABLE@@ rows1880.md, @@DIFF@@ 286, @@RFORCE@@ 16.9, @@RLAST@@ 15.3) and `section1880-tail.md`.
+- Note drafts: `/home/smarton/fasth3/data/t1880/notes/{rows,ptr,bind}.txt` (cut each to 1000 characters).
+
+## Next step (from 04:15 PST)
+1. Post `ROWS flash sol masks:` (rows.txt) by 04:30 PST; `ttp note --reply 17fd7deb65573a14` with ptr.txt and
+   bind.txt; `ttp note --reply 3a260fb0897d9222` with the rows.
+2. Fill the placeholders, insert section c before "## Sources and model card" of
+   `/home/smarton/fasth3/private/flash-handover/SOL-RECIPE-COMPARE.md`; snapshot + SHA256SUMS in `sol-masks-t1880/`.
+3. tp-commit, `tp-commit --check`, result.json (no_push) by 04:56 PST.

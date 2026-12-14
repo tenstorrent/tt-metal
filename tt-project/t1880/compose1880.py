@@ -73,14 +73,16 @@ def main():
         f"{t['free_hit_flip_between_halves']:.2f} %",
     )
     row(
-        "final mask, same on the sampled pairs",
+        f"final mask, same on the sampled pairs (the sample holds {len(d.get('forced_key_blocks_sampled', []))} of our 7 "
+        "forced key blocks and block 511 on purpose: not the grid's share, that is the last row)",
         lambda t: f"{t['mask_agree_sampled_pairs']:.2f} % (only ours {t['mask_only_ours_pairs']}, of them "
         f"{t['mask_only_ours_at_forced_key']} at a shard-start key; only NVIDIA {t['mask_only_nv_pairs']}, of them "
         f"{t['mask_only_nv_at_ragged_key']} at key block 511)",
     )
     row(
         "threshold hit rate at our forced key blocks / at key block 511",
-        lambda t: f"{t['hit_rate_nv_at_forced_keys']} % / {t['hit_rate_nv_at_ragged_key']} %",
+        lambda t: "n/a" if t["hit_rate_nv_at_forced_keys"] is None else
+        f"{t['hit_rate_nv_at_forced_keys']:.1f} % / {t['hit_rate_nv_at_ragged_key']:.1f} %",
     )
     row(
         "a video query block keeps, of 512 key blocks: NVIDIA / ours",

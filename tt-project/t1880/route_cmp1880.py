@@ -98,6 +98,7 @@ def main():
         "blocks_sampled": len(blocks),
         "video_blocks_sampled": n_video,
         "ragged_block_sampled": has_last,
+        "forced_key_blocks_sampled": [b for b in blocks if b % SHARD_BLOCKS == 0 and b >= SINK_LAST],
         "pairs": len(blocks) ** 2 * H,
         "free_pairs": int(free.sum()) * H,
         "weights": {"prefix": 1.0, "video": round(float(w[video][0]), 3)},
