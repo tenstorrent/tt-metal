@@ -275,3 +275,32 @@ Next step on wake: read the new rows (or the driver's end state: `ttp task sulph
 add them as a dated block after 'State 19:15 PST 12-13' in the table. If the driver has ended: READ gets `end`,
 hand off `done` with one chat line on what the later rows add, and a `continue:` follow-up that waits for a
 served row on a tree with the cuts (f201 on b81e9c0ca24f, or a box moved to it); no ask to the serving project.
+
+## Run 7170 (20:05-20:25 PST 12-13): the blx04 driver ended, task finished; the f201 rows go to a follow-up
+
+Woken by wait-check.sh: "the serving project's voice-row driver ended (vr2b.rc)". Coordinator update of 19:58 PST:
+read every row that is in, one `ROWS served voice: ...` note per model, finish in this run if the driver's last
+leg has ended, name each missing cell and whose step it is. Read only; no job, no request to the serving project.
+- Rows: `runs/33364/vr/rows.jsonl` has 317 lines, still the 10 clip rows of the 19:15 PST read (lines 277-317 are
+  refusals: blx04 rollouts from 19:11 PST, f202 rollout and warm-only gate). No ErosMax row, no seed 43/44 voice row.
+- The blx04 driver: `vr2b.rc` 137, `vr2b.lost`: stopped by its own task 10744 (its run 33644) at 19:56 PST,
+  "superseded by run 33644's f201 leg (msg #11208)".
+- New driver: `runs/33644/vr/vr3.sh` + `vr3.py` (detached as vr3, rc file `runs/33644/vr3.rc`, also
+  `runs/33644/vr/vr3.rc`): the 14 LightX2V legs on f201 (tree ltx-rt b81e9c0ca24f with keep_audio_encoder
+  a23a4f66, by its header), never a model switch (plain legs only while f201 holds h3-fast, voice legs only while
+  it holds h3-fast-r2v), rows to `runs/33644/vr/rows.jsonl` (not there yet), ends at 03:00 PST 12-14 at the
+  latest. At 20:11 PST: waiting, "f201 holds h3-10eros, not h3-fast". No ErosMax leg, case ex1 only.
+- Written: STAGE-TABLE-1707.md, block '#### State 20:10 PST 12-13' at the end of section 'Served rows' (rows as
+  they stand, the two lines by tree, the table of missing cells with whose step each is) and 'State 20:10 PST
+  12-13' lines in four served-worker bullets of 'Not known'.
+- Notes sent: `ROWS served voice: LightX2V ...` (blx04, tree 54bc1bd94258) and `ROWS served voice: ErosMax ...`
+  (no new row; f301's rows of task 1734 on tree 54bc1bd94258 stand).
+- wait-check.sh: READ got `end` (the old driver's end is read). New probe for the follow-up:
+  `tt-project/t1759/f201-rows-check.sh` (read only: passes on vr3's end, 3 ok voice rows from f201, 1 ok voice row
+  and 10 min without a write, the serving task ending or leaving run 33644, or 03:10 PST 12-14).
+- Verdict handed off: the 1.0 s line is not shown to hold on a served worker. On the served old tree both lines
+  miss (first after load +21.0 to +22.4 s of generate time, warm +2.5 / +2.6 s over plain first+last); on the tree
+  with the cuts there is no served row yet.
+Next step (the follow-up `continue: served voice rows from f201 ...`): once f201-rows-check.sh passes, read
+`runs/33644/vr/rows.jsonl` with `python3 -I`, add a dated block after 'State 20:10 PST 12-13', send the ROWS notes
+and the one chat line. A first-after-load row may never come from vr3 (it never loads the twin for a test).
