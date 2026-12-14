@@ -430,6 +430,7 @@ ProgramDescriptor router_scores_descriptor(
         {"grid_y", grid.grid_y},
         {"apply_sigmoid", op.apply_sigmoid ? 1u : 0u},
         {"pack_rest_units", 0u},
+        {"cb_pack", 0u},  // (unused: no packing)
     };
     auto& [scores, biased] = out;
 

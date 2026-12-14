@@ -12,6 +12,7 @@
 #include "api/dataflow/dataflow_api.h"
 #include "api/dataflow/noc.h"
 #include "api/dataflow/circular_buffer.h"
+#include "api/core_local_mem.h"
 #include "api/tensor/noc_traits.h"
 #include "moe_router_split.hpp"
 
@@ -51,7 +52,7 @@ void kernel_main() {
     const auto rest_acc = TensorAccessor(rest_args, get_common_arg_val<uint32_t>(3), 2048);
     uint32_t staging_l1 = 0;
     if constexpr (pack_rest_units > 0) {
-        staging_l1 = get_write_ptr(get_named_compile_time_arg_val("cb_pack"));
+        staging_l1 = CircularBuffer(get_named_compile_time_arg_val("cb_pack")).get_write_ptr();
     }
 
     // the compute kernel's row-max reduce scaler: one bf16 tile of 1.0
