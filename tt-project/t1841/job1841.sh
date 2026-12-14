@@ -26,7 +26,9 @@ OUT=$T/ref-$C-s42; CPUS=${CPUS:-32-55}; THREADS=${THREADS:-24}
 L=${LANE:-/mnt/raid/smarton/fasth3-d30u08}; Q=${Q1793:-/mnt/raid/smarton/fasth3-t1793}
 export PATH=/usr/local/bin:/usr/bin:/bin
 say() { echo "[job1841 $C $(date -u +%FT%TZ)] $*"; }
-case $T in /mnt/raid/smarton/fasth3-t1841) ;; *) say "STOP: this rig runs only from /mnt/raid/smarton/fasth3-t1841, not $T"; exit 3 ;; esac
+# /home/smarton/fasth3-t1841 is the folder on yyz2-d26u08 (its rule, message id 5096: venv and caches under the home
+# folder, not /mnt/raid); upd26-1841.sh starts the job there.
+case $T in /mnt/raid/smarton/fasth3-t1841 | /home/smarton/fasth3-t1841) ;; *) say "STOP: this rig runs only from /mnt/raid/smarton/fasth3-t1841 (on yyz2-d26u08: /home/smarton/fasth3-t1841), not $T"; exit 3 ;; esac
 # Arm A moved to another box (the coordinator's 23:00 PST 12-13 update): where the marker file voice-elsewhere lies,
 # the chain's arm A does nothing. Remove the marker to run arm A here after all.
 [ "$C" = voice ] && [ -e $T/voice-elsewhere ] && { say "arm A runs on another box ($(head -c 200 $T/voice-elsewhere | tr '\n' ' ')): nothing to do here"; exit 0; }
@@ -72,21 +74,25 @@ fi
 rm -f $T/stop
 # Never two renders on the same CPUs, and 200 GB of memory available. WAIT_LANE=N: instead of leaving, look once a
 # minute for up to N minutes until the lane is free (a render of another task ends there), using no CPU meanwhile.
+# The CPUs are compared one by one (CPUS=8-31 on yyz2-c21u08, 32-55 elsewhere), so any overlap of pins counts.
+cpus() { local IFS=, r; for r in $1; do case $r in *-*) seq "${r%-*}" "${r#*-}" ;; *) echo "$r" ;; esac; done; }
+MINE=" $(cpus "$CPUS" | tr '\n' ' ')"
 n=0
 while :; do
   [ -e $T/stop ] && [ ! -s $T/stop ] && { say "an empty stop file is here (an owner's pause): not starting"; exit 75; }
   avail=$(awk '/MemAvailable/ {print int($2 / 1048576)}' /proc/meminfo)
   other=$(for d in /proc/[0-9]*; do
     p=${d#/proc/}; [ "$p" = "$$" ] && continue
-    grep -qa 'ref1[0-9][0-9][0-9]\.py' "$d/cmdline" 2>/dev/null || continue
-    a=$(taskset -cp "$p" 2>/dev/null | sed 's/.*: //'); case ",$a," in *,32-55,*|*,32-*|*-55,*) echo "$p[$a]" ;; esac
+    grep -qaE '(ref|blk)1[0-9][0-9][0-9]\.py' "$d/cmdline" 2>/dev/null || continue
+    a=$(taskset -cp "$p" 2>/dev/null | sed 's/.*: //')
+    for c in $(cpus "$a"); do case "$MINE" in *" $c "*) echo "$p[$a]"; break ;; esac; done
   done | tr '\n' ' ')
   [ "$avail" -ge 200 ] && [ -z "$other" ] && break
   if [ $n -ge ${WAIT_LANE:-0} ]; then
-    [ -n "$other" ] && { say "another render is pinned on CPUs 32-55 ($other): not starting"; exit 75; }
+    [ -n "$other" ] && { say "another render is pinned on CPUs $CPUS ($other): not starting"; exit 75; }
     say "STOP: only ${avail} GB of memory available, the render needs 200"; exit 6
   fi
-  [ $n -eq 0 ] && say "waiting up to ${WAIT_LANE} min for the lane: memory available ${avail} GB (needs 200), renders pinned on CPUs 32-55: ${other:-none}"
+  [ $n -eq 0 ] && say "waiting up to ${WAIT_LANE} min for the lane: memory available ${avail} GB (needs 200), renders pinned on CPUs $CPUS: ${other:-none}"
   n=$((n + 1)); sleep 60
 done
 [ $n -gt 0 ] && say "the lane is free after $n min"

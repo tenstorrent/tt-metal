@@ -9,7 +9,7 @@ S=$D/stage/fasth3-t1841
 EARLY=${1:-}
 [ "$EARLY" = early ] || [ -e $D/text-voice-s42/TEXT-DONE ] || { echo "no text state yet"; exit 1; }
 mkdir -p $S/bin $S/in/voice $S/seed/voice
-cp $R/job1841.sh $R/guard1841.sh $R/ref1841.py $R/chain1841.sh $R/up35-1841.sh $S/bin/
+cp $R/job1841.sh $R/guard1841.sh $R/ref1841.py $R/chain1841.sh $R/up35-1841.sh $R/upc21-1841.sh $R/upd26-1841.sh $S/bin/
 cp $R/../t1793/FILES.ref2va_bf16 $S/bin/  # sizes and sha256 of the weight files, for the fetch on yyz2-d35u02
 cp $S1792/bin/requirements-ref.txt $S1792/bin/modular_model_index.json $S1792/bin/SHA256SUMS.h3-parts $S/bin/
 cp /home/smarton/fasth3/data/flash/SHA256SUMS.ref2va_bf16 $S/bin/

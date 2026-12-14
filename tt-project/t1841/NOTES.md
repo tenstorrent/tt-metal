@@ -182,3 +182,43 @@ The measured time per forward is in $R/rows-voice.txt on yyz2-d35u02 (mirrored t
    (/mnt/raid/smarton/fasth3-t1735), the final ROWS line, whether the voice goes on talking after the line.
 6. Progress at least every 2 h (the watcher does it while a log moves); receipts for o893 and o900 at the end.
 7. Clean-up by the removal rule on both boxes; close ledger entries 10208 and 10256; box hours.
+
+## State at 00:40 PST 12-14 (run 7264): arm A moved to yyz2-d26u08, yyz2-c21u08 is its fall-back
+
+The steps above that name yyz2-d35u02 for arm A are out of date. What happened:
+
+- 23:58 PST 12-13 update (message id 5706): no new CPU render on yyz2-d35u02 tonight; "Place arm A on yyz2-d26u08 by
+  the rules of message id 5096"; else yyz2-c21u08 by load; never yyz2-c31u02 before Quad's free note.
+- yyz2-d35u02: the bring-up was complete; the empty stop file went in at 00:03:36 PST, before any forward began
+  (chain-a.rc 75). The stop file stays. Files stay until clean-up (ledger 10256).
+- yyz2-c21u08 (fall-back; job `upc1841`, script upc21-1841.sh, folder /mnt/raid/smarton/fasth3-t1841, ledger 10272):
+  weights fetched and checked at 00:26 PST, stage whole, venv built. It waits (at most 7 h) for CPUs 8-31, which
+  task 1792's 6-step render (ref1517.py, started 00:18 PST) holds until about 04:00 PST. Disk there: 25 GB free.
+  Its job1841.sh is the version before the path line for yyz2-d26u08 (its own manifest fits it).
+- yyz2-d26u08 (arm A's place; job `upd1841`, script upd26-1841.sh, folder **/home/smarton/fasth3-t1841**, ledger
+  10276): idle box (load 9, 509 GB memory available, 542 GB disk), started 00:35 PST. It fetches the MiniMax-H3
+  parts (21 files, public repo MiniMaxAI/MiniMax-H3) and the Flash weights by curl, waits for the staged files
+  (local job `copy1841d`, waiting for the shared copy lane's turn), sets up and renders on CPUs 8-31, 24 threads.
+  Reading of message id 5096 used: "No outside packages brought onto the box" means nothing installed on the
+  system; "venv and caches under the home folder (not /mnt/raid)" allows the uv venv, which lies in our folder.
+- Watcher: local job `watch1841f` (watch1841.sh): arm B on yyz2-d30u08, arm A on yyz2-d26u08. Once arm A's
+  transformer runs on yyz2-d26u08 it puts the empty stop file into our folder on yyz2-c21u08 (the fall-back leaves
+  with 75; marker /home/smarton/fasth3/data/flash-voice-authors/watch/fallback-stopped).
+- Probe: `bash tt-project/t1841/probe1841.sh next N` reads arm A on yyz2-d26u08 (the fall-back with
+  `AB=yyz2-c21u08 AJ=upc1841 RA=/mnt/raid/smarton/fasth3-t1841` in front) and arm B on yyz2-d30u08.
+- Arm B (yyz2-d30u08, pid 2060876): block 16 of 50 of forward 1 at 23:59 PST, about 334 s a block: forward 1 about
+  03:10-03:25 PST. The box is full of task 1843's runs; never put the stop file there while arm B runs.
+- Order o925 (00:12 PST update): for task 1843 and task 1862; nothing of task 1841 changed for it, no load added
+  on yyz2-d30u08.
+
+### Next steps (run after 7264)
+
+1. `bash tt-project/t1841/probe1841.sh next 1`; read /home/smarton/fasth3/data/flash-voice-authors/watch/{rows,last}.txt.
+2. yyz2-d26u08: `ssh yyz2-d26u08 'tail -n 5 /home/smarton/fasth3-t1841/detach/upd1841.log; cat /home/smarton/fasth3-t1841/chain-a.rc'`.
+   Render running there and `watch/fallback-stopped` present: on yyz2-c21u08 check upc1841 left (chain-a.rc 75),
+   then free its 26 GB: remove /mnt/raid/smarton/fasth3-t1841/q/flash/ref2va_bf16 and weights.ok (removal rule).
+   Bring-up failed there (a fetch whose sha256 differs, rc 4/5/6): the fall-back on yyz2-c21u08 goes on by itself;
+   say so and correct the DUE times (render start about 04:00 PST, full run about 12:20 PST).
+3. Steps 3-6 of the list above, with yyz2-d26u08 (folder /home/smarton/fasth3-t1841) in place of yyz2-d35u02.
+4. Clean-up by the removal rule on yyz2-d30u08, yyz2-d35u02, yyz2-c21u08 and yyz2-d26u08; close ledger entries
+   10208, 10256, 10272 and 10276; box hours.
