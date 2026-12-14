@@ -583,3 +583,45 @@ three notes, box hours row, delete the big arrays on the box, `done` hand-off wi
   first b35bb38b3559) say whether the hooks are neutral. Then the note line `ROWS clip set-up dependence 2:`, the rows to
   sulphur (`ttp note --reply a2e78dbb34ced74c`) and ltx-rt-mac (`ttp note --reply e507442db34a726d`), delete the
   clip-*-frames.npy on the box, and the hand-off with `cells`.
+
+## State at 09:57 PST 12-14 (run 7437): s2 read and sent; fix (1a) ordered, being built
+
+Job s2 (broker job 264 on yyz2-d30u08, 09:37-09:46 PST, tree c1386094baad, split off, seed 42, one clip per
+set-up; both arms rc 0, about 489 s of chip time). Rows in `scratch/rows2.txt` (the text of note line
+`ROWS clip set-up dependence 2:`), compare output on the box in `/mnt/raid/smarton/fasth3-d30u08/t1891/out/s2/cmp.txt`.
+- Hooks neutral: clip shas equal s1's (lazy cb3e5994dbb07653, first b35bb38b35597dbb).
+- First differing point: forward 0, block 0, `norm1` (DistributedRMSNorm -> dit_fused_distributed_rmsnorm), bytes
+  differ on 9 of 32 chips (0 and 8-15). 23 points before it are equal on all chips. Programs added at that point:
+  8 (lazy) against 20 (first). Cause not named.
+- Clips: pictures PSNR 21.71 dB, PCC 0.9112; sound correlation 0.2666. Two different clips from equal inputs.
+- Next job for the cause (not sent; a follow-up): full norm1 output of block 0 on chips 0, 1 and 8 under both
+  set-ups, the stats buffer's bytes before and after the call, a lazy arm with a small L1 buffer held, and the CPU
+  reference of the same request to say which clip is right.
+- Notes sent: project note `ROWS clip set-up dependence 2:`; reply to sulphur b40f8a0bbbfba684; reply to
+  ltx-rt-mac a63db3ffe206175b.
+
+Coordinator update 09:50 PST (acked): build fix (1a) in this task. Serving's reply 7879e336769ab439 agrees (reply
+route `ttp note --reply 7879e336769ab439`); tell-first to ltx-rt-mac with `ttp note --reply e507442db34a726d`.
+What (1a) must hold before it lands:
+- 3a CPU test: split-and-joined halo equals the unsplit one bit for bit (a row wider than the payload, one that fits).
+- 3b piece size from the mesh's real fabric payload (`ttnn.get_tt_fabric_max_payload_size_bytes()`), not 4352.
+- 3c device (yyz2-d30u08 broker kit, device-lint first, -t 600): split on by its key, serving's device parameters
+  (4352 B payload, l1_small 32768, 640 MiB trace region), sound-decode traces captured first, the 18-clip sequence
+  18 of 18 clean in two separate jobs; voice rows and clips byte-equal to the split-off run in the same job; the
+  same sequence on line_params_8k clean. A hang: stop, no second job, write what the Inspector shows, no reset.
+- 3d new-voice encode seconds: split on 4352 B beside split off and the old split at 8192 B (0.11 s),
+  BROKER_BOX_QUIET=1, 1-minute host load.
+- Landing: first commit = the fix alone (4x8 preset still unsharded), `SKIP=check-models-do-not-import-tests`,
+  `ttp push`; then a second small commit turns the preset's split on again once 3c holds on the landed head; send
+  serving both commits. Over 400 added lines against origin/ltx-rt: no push, note `why this size:`.
+- (1b) the size check in the op: proposal in notes and hand-off only; no PR, no issue.
+- Notes to write: `FIX hang:`, `ROWS hang fix:`, `TIME hang fix:`.
+
+Design of (1a): in `_t_neighbor_pad` (models/tt_dit/layers/audio_ops.py), when C x bytes per value is over the
+fabric payload, slice x_BTC along C into pieces that fit, halo each piece, concat along C. The manager's ping-pong
+buffer is keyed by output shape and alternates between two: equal-shaped pieces would overwrite each other, so
+the concat must own its memory (ttnn.concat makes a new tensor) and each piece is consumed before the third use
+of the same key... see the code for what was chosen.
+
+Exact next step: write the split and its CPU test (tests under models/tt_dit/tests/unit/), run it against build
+/home/smarton/fasth3/data/builds/7521c0d87053, commit the code alone, stage on yyz2-d30u08, send the first 3c job.
