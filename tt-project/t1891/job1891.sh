@@ -20,7 +20,10 @@ if [ -n "${TT_VISIBLE_DEVICES+x}" ]; then
   [ -n "$TT_VISIBLE_DEVICES" ] || { echo "job1891: devices are masked here; nothing opened"; exit 75; }
   MASK="TT_VISIBLE_DEVICES=$TT_VISIBLE_DEVICES"
 else MASK=; fi
-NOW=$(date +%s); DL=$((${BROKER_JOB_DEADLINE:-$((NOW + 540))} - 30)); left=$((DL - NOW))
+# T1891_DL_SLACK: seconds the arms end before the kit's budget (30). f2 (broker job 320) ran 17 of 18 clips at 14.3 s a
+# clip on the line fabric and stopped 9 s short of the 95 s a clip must have left (60 s op limit + 15 + 20): 8 gives
+# the 18th clip room, and a hang in it still ends about 25 s before the budget.
+SL=${T1891_DL_SLACK:-30}; NOW=$(date +%s); DL=$((${BROKER_JOB_DEADLINE:-$((NOW + 540))} - SL)); left=$((DL - NOW))
 [ $left -ge 240 ] || { echo "job1891: only $left s left; nothing opened"; exit 75; }
 O=$Q/out/${BROKER_JOB_TAG:-run}; mkdir -p $O $Q/cwd $Q/home $T/tmp/job; rm -f $O/stop
 exec > >(tee -a $O/job.log) 2>&1
@@ -62,7 +65,7 @@ for ARM in $(echo $ARMS | tr , " "); do
     T1891_CLIPS=${T1891_CLIPS:-0} T1891_SEEDS=${T1891_SEEDS:-42} T1891_WARMUP=${T1891_WARMUP:-0} T1891_TRACE=${T1891_TRACE:-0} \
     T1891_UNTIMED=${T1891_UNTIMED:-1} T1891_FIRST_CLIP_S=${T1891_FIRST_CLIP_S:-200} \
     QUIET_SH=${QUIET_SH:-} QUIET_DIR=${QUIET_DIR:-} QUIET_TAG=${QUIET_TAG:-} $EXTRA $ARMX \
-    nice -n 5 timeout --foreground -k 10 $((share + 20)) $PYT --timeout=$((share + 15)) > $RUNLOG 2>&1) &
+    nice -n 5 timeout --foreground -k 10 $((share + SL / 2 + 5)) $PYT --timeout=$((share + SL / 2)) > $RUNLOG 2>&1) &
   PID=$!; wait $PID; rc=$?; if [ $STOP = 1 ]; then wait $PID; rc=$?; fi; PID=
   echo "=== arm $ARM rc $rc after $(($(date +%s) - now)) s (share $share s) log $RUNLOG"
   echo "--- first error lines"; grep -n -m 3 -E "Error|FAILED|Traceback|refus|TIMEOUT" $RUNLOG | cut -c1-300
