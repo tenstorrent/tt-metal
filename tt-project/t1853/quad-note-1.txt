@@ -1,0 +1,7 @@
+FastH3, 22:33 PST 12-13: reboot gaps for tt-kmd 2.13.0 (owner's order 22:18). Every CPU render of ours saves each forward and resumes from it, but only when we relaunch it: tell us after a reboot.
+yyz2-d35u02: zero cost from ~00:15 PST (2 renders end ~23:45 and ~00:05). Least before: 23:45, ~20 min lost; earlier up to 50 min a render.
+yyz2-c21u08: render ends ~23:45 (cap 00:30). Zero cost then if our 6-step render moves to c31u02; else ~04:30. Least before: after a forward lands (22:56, 23:17, 23:38), ~25 min lost.
+yyz2-d30u08: render chain began 22:32, ends ~14:00 PST 12-14, a forward ~3 h. Zero cost then. Least: after a forward lands; times not known yet, follow by 00:45 PST.
+yyz2-c31u02: nothing of ours runs: free now, until our note that a render started; none past 08:30. Crash on purpose: warn FastH3 by note 50 min ahead, so a render saves its forward.
+A box is free only at the time named or after our free note.
+[Authored by AI]
