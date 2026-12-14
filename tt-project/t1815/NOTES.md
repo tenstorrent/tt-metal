@@ -114,3 +114,26 @@ Next run, in this order:
 - Notes posted: ROWS correction (about 19:50 PST), PATHS (about 19:50 PST). Sulphur: no answer to bbce8f8b289e47d7.
 - Running: `t1815-fl42` (tt-project/t1815/fl42.sh -> $D/rows-box/fl42.txt; rc tt-project/state/runs/7161/t1815-fl42.rc): per 24-frame block flicker and drift of the two windows, seeds 42 and 43 first + last, to say motion or flicker. Waits on the box's cpu lock behind task 1809's device job. The post job's second fetch waits on the same lock.
 - Left: ROWS note (with fl42's line), FLASH-LEFT.md Table 2 rows, obligation receipt o891, `git worktree remove /tmp/t1815-wt`, result.json.
+
+## Run 7161, state at 20:00 PST 12-13 (after the 3rd compaction)
+
+Done since 19:52 PST:
+- `ROWS flash 4-step two-thirds` note posted (about 19:53 PST): all four notes are out (ROWS, correction, PATHS, projection).
+- FLASH-LEFT.md Table 2 (/home/smarton/fasth3/private/best-timings/FLASH-LEFT.md): the line of the 6-step row now
+  points at the new row; added the dated 4-step measured row, and two rows labelled 'projection, not measured'
+  (4-step dense and two-thirds, each with Table 1's exact cuts on top); section 6 has the measured 1.14 s and the
+  projected end points. Copy from before the edit: /home/smarton/fasth3/data/flash-4step-twothirds/FLASH-LEFT.before-t1815.md.
+- fl42 finished (rc 0): $D/rows-box/fl42.txt, now the last section of rows.txt (rows1815.py takes it as a 5th argument).
+  Seed 42 first + last: the arm's windows are not still. Mean |frame - frame 24| of the sign window 16.1 20.3 10.7
+  22.3 18.7 grey levels at frames 48 96 144 192 240 (twin 1.0 to 2.4), leaves 8.4 15.7 11.6 15.5 6.8 (twin 1.3 to
+  1.9); block flicker 0.87-1.9 (sign) and 0.71-1.15 (leaves) in every 24-frame block, against the twin's 0.05-0.16
+  after the first block. So the 19.1x / 9.7x figure is movement through the window over the whole clip, not flicker
+  on a still window. Seed 43: arm and twin alike (drift 0.8-2.4, blocks 0.03-0.1 after the first two).
+- Started `t1815-sheet42` (tt-project/t1815/sheet42.sh): a contact sheet of the seed-42 pair, twin on top, arm
+  below, frames 24 / 96 / 192, to $D/pairs/sheet-firstlast-s42.jpg; rc file tt-project/state/runs/7161/t1815-sheet42.rc.
+  It waits on the box's cpu lock behind task #1824's device job (since 19:53 PST, at most 600 s).
+- The post job (pid 439806) still waits for its second fetch on the same lock; everything it fetches is already here
+  (bg rows were taken from $D/post/bg.log).
+
+Left: one note line on seed 42 (with what the sheet shows, if it comes before 20:35 PST), `ttp obligation receipt o891`,
+`git worktree remove /tmp/t1815-wt`, `tp-commit --check`, result.json (status done; message = the answer for the chat).

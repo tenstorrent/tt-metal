@@ -291,3 +291,8 @@ if __name__ == "__main__" and sys.argv[1] == "all":
     print("\n".join(trade(o, T)))
     print("== seconds (job t1815a1-024749 on yyz2-d30u08; target 8.0 s) ==")
     print("\n".join(S)); print("\n".join(L)); print("\n".join(P))
+    if len(sys.argv) > 5 and os.path.exists(sys.argv[5]):
+        print("== first + last, seeds 42 and 43: the windows over the clip (tt-project/t1815/fl42.py on the crf-23 copies) ==")
+        print("how: per 24-frame block the same still-pixel flicker; and the mean |frame - frame 24| of the window, which says "
+              "whether the window's content moves (a still window stays near 1-3 grey levels)")
+        print(open(sys.argv[5]).read().rstrip())
