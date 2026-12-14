@@ -158,3 +158,27 @@ pipeline_minimax_h3_flash.py), the longer bucket (+2.6% rows) and the reference 
 Left: notes ROWS flash + voice, ROWS flash + pictures, PATHS flash refs; rows into
 /home/smarton/fasth3/private/fl2v-ref/TABLE.md; page under /home/smarton/fasth3/private/flash-ref-weights/; one note
 to sulphur, then SENT flash ref weights: <id>; o879 receipt; box-hours (365 s, 225 s); tp-commit --check; result.json.
+
+## State at 17:40 PST 12-13 (run 7112): all cells done, hand-off next
+
+Posted: notes `ROWS flash + voice`, `ROWS flash + pictures`, `PATHS flash refs`, `SENT flash ref weights: f21bb6eb2fb9eee3`,
+`CARD flash refs`. Note to sulphur f21bb6eb2fb9eee3 (staged path, sha256 list, key MINIMAX_H3_FLASH_PATH, commit
+4edcce3a91f9, both cells' rows). Receipt o879 recorded. Box hours recorded (365 s + 225 s on yyz2-d30u08).
+Page: /home/smarton/fasth3/private/flash-ref-weights/ROWS.md. Table: /home/smarton/fasth3/private/fl2v-ref/TABLE.md
+(lines 30-32, point 5).
+
+Findings beyond the rows:
+- Both arms ran dense attention at full size: policy.py turns Sol-Attn on by default for ErosMax only and Flash has no
+  low-res stage. RULE.txt's line that the twin runs the speed defaults was wrong for Flash; RULE.txt is not rewritten.
+- The extra seconds sit in the forwards (+0.37 to +0.41 s each). Flash's speed tables
+  (pipeline_minimax_h3_flash.py:29, :50) are keyed to task t2va at rung 77824 and have no line for a reference job at
+  79872 rows; their recorded savings (0.2 s + 0.48 s a clip) explain at most about 0.7 s of the +2.15 / +2.52 s.
+  `fasth3-reconcile bucket`: 370 ms a forward against 113 ms a step from the tables, a 257 ms gap: not explained by
+  records (reference rows, the ref2va weights' structure, matmul configs untuned at 79872). Follow-up splits it.
+- Card (saved at /home/smarton/fasth3/data/t1446/card/README.md; authors' code .../t1446/src-gh-flash/repo): 4, 6 or 8
+  steps, default 6, no CFG, Euler; ref2va = prompt + up to 12 references. The authors' tool refuses a reference with a
+  start picture (cli.py:209). Our cell gives the reference weights start + last as ordered: the card has no such job.
+  Whether that is why the voice stays under 0.68 is not tested: follow-up arm with no start or last picture.
+
+Next step: none in this task. Hand-off `done`, `no_push`, with the follow-ups (extra forward time of a reference job;
+Flash sparse keys of task 1779 on a reference job; voice under the line and loud sound; a sheet the twin cannot draw).
