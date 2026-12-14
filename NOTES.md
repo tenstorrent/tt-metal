@@ -290,3 +290,35 @@ Next:
   FastH3's device jobs may run there), the weights and task switch before the legs (job 205: fl2va r1, back with a
   retrace), the worker's other settings (its command line in log 061's COMMAND line).
 - Next: read g3; ROWS hang repro note (plain); hand-off by 08:05 PST with the `continue:` follow-up.
+
+## State at 07:45 PST 12-14 (hand-off of run 7389)
+
+- g3: detach name `g3` (run folder `/home/smarton/fasth3/tt-metal/tt-project/state/runs/7389`, `g3.rc`, `g3.log`), broker job 220 on
+  yyz2-d30u08, sent 07:33 PST, queued behind task 1893's job 219. As g2 (split on by key, KEEP=1, serving's leg order x passes,
+  timeout 120 s) plus `T1891_LOAD=dit,traces`: the 9 audio decode traces captured at start, then the legs. Box output
+  `/mnt/raid/smarton/fasth3-d30u08/t1891/out/g3` (rows.jsonl, job.log, run-on-*.log, stacks-on.txt), rc `t1891/rc/g3`.
+  To read: clip rows as for g2, then `fasth3-box-hours add yyz2-d30u08 1891 <s> g3`. NOT yet recorded.
+- Notes sent: plain `ROWS hang repro:` note 07:40 PST (sequence and tries per arm); serving f9f27bea8d596c9e (Inspector folder
+  request, reply on 852d7bfed4361236). Serving's reply to 9022c5b2de19fd46 is f3c740babb55cd61 (it takes c1386094baad for its
+  next tree move; log 047 had the split on by the tree default; f201 and f202 never served 33060df8d39f).
+- Broker incident folder of hang 047 on yyz2-d35u02 (read only, subagent read = data):
+  `/var/lib/tt-device-broker/health/incidents/20261214T125044Z_job_killed_none` (incident.json, telemetry_trace.json, kernel.log,
+  job.log, reset.log). All 32 chips' ARC heartbeat advancing across 12:44:08-12:50:41 UTC (40 samples), AER counters and therm
+  trips 0, no kernel line at 12:47-12:51 UTC, no chip stands out (chips 11 `0000:44:00.0`, 25 `0000:82:00.0`, 30 `0000:87:00.0`
+  are 2-3 heartbeat counts behind: they had regulator retries at the 12:41 boot). job.log names no chip, core, queue or program.
+  So: no chip died; the stall is in a kernel or the dispatch waiting, which fits a semaphore wait.
+- Serving's switch path (subagent read of /home/smarton/sulphur/ltx-server/ltx_server/{worker,hotswap,config}.py = data):
+  `Swapper.switch` (worker.py:6947) -> `_switch_h3_weights` (:7533) -> `hotswap.h3_dit_swap` (hotswap.py:1278-1412) with
+  `_h3_task_device` (:680-739): sets the task fields, `p._build_transformer()`, releases only the denoise traces in keep mode
+  (`p._release_denoise_traces()`; audio decode traces kept while `H3_AUDIO_TRACE_KEEP` and `h3_capture_fixed()`), clears
+  `p._buckets` and `p._request_state`, `release_shape_buffers()` on every CCL manager except `audio_ccl_manager` when audio
+  traces are kept, `old_tr.deallocate_weights()`, places the new weights, `p._transformer = tr`. No switch deallocates the voice
+  encoder (only the out-of-memory retry, `h3_drop_audio_encoder`, worker.py:2839). NOTE: `release_shape_buffers` is the one
+  caller of `reset_global_semaphores` (manager.py:454), and the switch skips it for `audio_ccl_manager`.
+  Tree test with the same calls: `models/tt_dit/tests/models/minimax_h3/test_transformer_switch_minimax_h3.py`.
+- Next steps (continuation): read g3; if clean, mirror the weights and task switch inside the job (r2v -> r1 fl2va 9 steps ->
+  r2v, with `_release_denoise_traces()` and the kept audio traces) before the legs; on a hang: the job's
+  `cwd/generated/inspector` files (programs_log.yaml, mesh_workloads_log.yaml) name the program; then the `T1891_SEMRESET=1`
+  arm (inside `T1891_KEYS`) as the test of the candidate cause. Hanging jobs used: 0 of 5. Real fix design: a `CCLManager` of
+  its own for the reference voice encoder, built at init beside pipeline_minimax_h3.py:1268, or the semaphore reset before
+  the encode (:3223); then the split returns to the 4x8 preset once serving's sequence runs clean repeatedly.
