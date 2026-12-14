@@ -259,6 +259,9 @@ _PROMPT_REUSE_ENV = "MINIMAX_H3_PROMPT_REUSE"
 #: Requests a pipeline remembers for a repeat. One seen twice keeps its prompt encode on the host: about 22 MB with
 #: two keyframes.
 _PROMPT_REUSE_KEPT = 4
+_KEYFRAME_REUSE_ENV = "MINIMAX_H3_KEYFRAME_REUSE"
+#: Keyframe sets a pipeline keeps the VAE rows of, for a request that sends the same pictures again.
+_KEYFRAME_REUSE_KEPT = 4
 #: A refine pass draws its fresh noise at the request's seed plus this, clear of the first pass's draws.
 _REFINE_SEED_OFFSET = 1000
 
@@ -1098,6 +1101,7 @@ class MiniMaxH3Pipeline(PipelineAPIMixin):
         self._warm_encoder_layers: int | None = None
         self._prompt_reuse: dict[tuple[str, ...], tuple[torch.Tensor, torch.Tensor] | None] = {}
         self._reference_rows: dict = {}  # `encode_references`' kept rows, of this pipeline's encoders
+        self._keyframe_reuse: dict[tuple[str, ...], torch.Tensor] = {}
         self._tt_video = StateTensor()
         self._tt_audio = StateTensor()
         self._tt_cond_video = StateTensor()
@@ -2679,6 +2683,23 @@ class MiniMaxH3Pipeline(PipelineAPIMixin):
         _, unexpected = self._host_vae.load_state_dict(half, strict=False)
         assert not unexpected, f"unexpected {prefixes[0]} keys loading the host VAE: {sorted(unexpected)[:5]}"
 
+    def _encode_request_keyframes(self, keyframes: Sequence[Image.Image]) -> torch.Tensor:
+        """`_encode_keyframes` for a request. The rows depend on the pictures alone, so a request whose keyframes
+        are, picture for picture, one of the last `_KEYFRAME_REUSE_KEPT` sets takes that set's rows and runs no
+        encode. `MINIMAX_H3_KEYFRAME_REUSE=0` encodes every request."""
+        if os.environ.get(_KEYFRAME_REUSE_ENV, "1").strip() == "0":
+            return self._encode_keyframes(self._vae, keyframes)
+        key = prompt_reuse_key("", "", keyframes)[2:]
+        rows = self._keyframe_reuse.pop(key, None)
+        if rows is None:
+            rows = self._encode_keyframes(self._vae, keyframes)
+        else:
+            self._log(f"keyframe encode reused: {len(keyframes)} pictures, {rows.shape[0]} rows")
+        self._keyframe_reuse[key] = rows
+        while len(self._keyframe_reuse) > _KEYFRAME_REUSE_KEPT:
+            del self._keyframe_reuse[next(iter(self._keyframe_reuse))]
+        return rows
+
     def _encode_keyframes_host(self, vae: MiniMaxH3Vae, keyframes: Sequence[Image.Image]) -> torch.Tensor:
         """Host/reference twin of `_encode_keyframes`, for isolating device keyframe-encode issues.
 
@@ -2990,7 +3011,7 @@ class MiniMaxH3Pipeline(PipelineAPIMixin):
                     size = lowres[1:]
                     small = [prepare_keyframe_image(k, size[0] * ratio, size[1] * ratio, True) for k in keyframes]
                 # One encode for the canvas keyframes and their low-res copies: the canvas rows come first.
-                rows = self._encode_keyframes(self._vae, keyframes + small)
+                rows = self._encode_request_keyframes(keyframes + small)
                 canvas = len(keyframes) * (latent_height // patch_h) * (latent_width // patch_w)
                 condition_rows = hold_first_keyframe(rows[:canvas], keyframe_anchors)
                 condition_rows = scheduler.scale_noise(condition_rows, MINIMAX_H3_KEYFRAME_NOISE_AUG, condition_noise)
