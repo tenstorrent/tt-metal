@@ -65,7 +65,12 @@ class COPY_BLOCK(TemplateParameter):
     copy_block: bool = False
 
     def convert_to_cpp(self) -> str:
-        return f"constexpr bool COPY_BLOCK = {str(self.copy_block).lower()};"
+        # COPY_BLOCK_METAL_API gates the metal include and the shadow globals in the test source: only the block
+        # variant builds against tt_metal/hw.
+        lines = [f"constexpr bool COPY_BLOCK = {str(self.copy_block).lower()};"]
+        if self.copy_block:
+            lines.append("#define COPY_BLOCK_METAL_API 1")
+        return "\n".join(lines)
 
 
 # The shared sizes run on the tiles the WH/BH sweep uses (the 1-row tiles would make them 1000+ tiles),
@@ -361,13 +366,17 @@ def test_eltwise_unary_datacopy_quasar(
         "dest_acc": dest_acc,
     }
 
-    # llk_math_unary_datacopy_api.h, which the test source includes, needs llk_io.h and the hw/inc circular buffer
-    # interface (extern, as in production; the tt-llk copy defines a 896 byte array). Only this test gets the roots.
-    hw_root = Path(__file__).resolve().parents[4] / "hw"
-    test_config_kwargs["include_dirs"] = [
-        hw_root / "ckernels" / "quasar" / "metal" / "llk_io",
-        hw_root / "inc",
-    ]
+    if copy_block:
+        # llk_math_unary_datacopy_api.h, which the block variant of the test source includes, needs llk_io.h and the
+        # hw/inc circular buffer interface (extern, as in production; the tt-llk copy defines a 896 byte array).
+        # Only this variant gets the roots; it is skipped when the sibling tt_metal/hw tree is absent.
+        hw_root = Path(__file__).resolve().parents[4] / "hw"
+        if not (hw_root / "inc").is_dir():
+            pytest.skip("COPY_BLOCK needs the tt_metal/hw tree next to tt-llk")
+        test_config_kwargs["include_dirs"] = [
+            hw_root / "ckernels" / "quasar" / "metal" / "llk_io",
+            hw_root / "inc",
+        ]
 
     configuration = create_test_or_perf_config(
         is_perf=is_perf,
