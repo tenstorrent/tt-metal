@@ -691,9 +691,12 @@ def test_reduce_quasar_mxfp4_col_2x_after_whole(
     """reduce_init's MxFp4_2x_B column SUM/AVG right after a whole-format pass has written both SrcB banks.
 
     The 2x scaler unpack writes one half of each SrcB datum and GAPOOL reads both, so the other half must not keep
-    the first pass's data. Here that data is the whole-format MxFp4 scaler. Its stale half never has exponent 0xFF
-    (an MxFp4 value has one mantissa bit), so it multiplies the cleared SrcA half to zero and a missing clear can still
-    match the golden on hardware. ttsim's src read check is what fails this test without the clear.
+    the first pass's data. Here that data is the whole-format MxFp4 scaler: the first pass runs on the table format
+    (reduce_src_2x is false under REDUCE_MXFP4_2X_AFTER_WHOLE), and the second init is the only MxFp4_2x_B pass.
+    The stale half never has exponent 0xFF (an MxFp4 value has one mantissa bit), so it multiplies the cleared SrcA
+    half to zero and a missing clear can still match the golden on the Zebu emulator and on hardware. The test pins
+    the sequence (whole pass, then the 2x init with its clear, then the 2x reduce) and its result. Only a check of the
+    source register reads, which the emulator and hardware do not make, fails it without the clear.
     """
     input_dimensions = [tile_dimensions[0] * 2, tile_dimensions[1] * 2]
     tile_shape = construct_tile_shape(tile_dimensions)
