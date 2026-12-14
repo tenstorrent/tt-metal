@@ -288,3 +288,30 @@ Next, in order:
 4. Notes `ROWS split + voice full-sound: ...` and `FASTEST voice-holding: ...`; `ttp obligation progress o850` by
    17:24 PST; pairs and wavs to `/home/smarton/fasth3/private/split-voice/`; hand-off with `no_push` unless every
    rule line holds.
+
+## state at 16:05 PST (run 7087, after the 6th compaction)
+
+Both allowed jobs have run on yyz2-d30u08: no further device job.
+- Job 5 (label sv5, tree 3eac3ce13fc9, 15:48-15:54 PST, 378 s, 21 rows): complete in
+  `/home/smarton/fasth3/data/split-voice/out/sv5` (results.jsonl 21 rows, 18 mp4, 36 wav). The chain's
+  pull was cut by its 150 s timeout (slow link, box load 40-100 from other tasks); finished by hand
+  with three rsync calls (records, wav, mp4).
+- Job 6 (label sv6, served file one pass at 6 and 8 forwards with the voice, 15:56-16:00 PST):
+  complete in `out/sv6` (results.jsonl 8 rows, 6 mp4, 6 wav). The chain printed rc=7 "plan not done
+  after 1 jobs" though `done` and `done-served` exist and every clip is here; the box load was about
+  100 at its end, so its seconds carry that load.
+- Seconds of job 5 (`rows/SECONDS-sv5.md`, from `tt-project/t1783/rows5-1783.py`): AF man 8.70
+  (load 60, not a clean read), AF woman 8.40 (load 54), D1F man 8.14 (load 27) against D1 8.05
+  (load 14), D2F man 8.87 against D2 8.81, D2F woman 8.86, D1F woman 8.25. Full-sound costs at most
+  +0.06 to +0.09 s, not separable from the load. Sum of the parts = clip within 0.02 s.
+- Picture twin (rule line 13): all 9 man-scene clips have the frames hash of jobs 3 and 4.
+- Sound reads: detached `snd5a-1783` (`tt-project/t1783/snd5-1783.sh sv5`) measures job 5's 36 tracks
+  on yyz2-c31u02; log and rc in run 7087's folder. Result: `rows/LIKENESS-sv5.md`.
+
+Next steps, in order:
+1. `python -I tt-project/t1783/rows5-1783.py > $D/rows/SECONDS-sv5.md` again (adds C6, C8).
+2. When snd5a is done: `tt-project/t1783/snd5-1783.sh sv5 sv6` (detached) for job 6's tracks and the
+   final `rows/LIKENESS-sv5.md`.
+3. Judge `RULE-1783-fullsound.txt` lines 9-13; copy wavs and clips to
+   `/home/smarton/fasth3/private/split-voice/`; notes `ROWS split + voice full-sound:` and
+   `FASTEST voice-holding:`; hand-off (no_push unless every line holds).
