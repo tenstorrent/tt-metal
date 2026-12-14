@@ -200,3 +200,24 @@ result.json with `message`, `self_check`, note ids, `no_push`.
   branch from origin/ltx-rt with ONE squashed code commit; CPU tests by exact id; `ttp slop --diff`;
   `ttp checks --target origin/ltx-rt`; `ttp push --detach`; `landed:` note; serve file line 1; note to sulphur;
   result.json (message = the chat answer).
+
+## State at 05:50 PST 12-14 (run 7374, after its 5th compaction)
+
+- Worktree is on the LAND branch `ttp/t1886-h3-reference-voice-encode-at-the-voice-s-land`, head 5a1398f09180
+  (= origin/ltx-rt cfce12888e58 + one code commit, +159/-30). `ttp checks --target origin/ltx-rt` passed on it
+  (4 checks, `$TTP_RUN_DIR/checks1886.log`); the head will change with the added tests, so checks run again.
+- Job ref-ab0 (split OFF, `MINIMAX_H3_AUDIO_T_SHARD=0`, broker JOB 182, rc 0): first own-length clip 16.978 s with
+  encode 0.741 s (no compile cost); encoded again padded 16.539/16.589 s (encode 0.679/0.678), own 16.631/16.627 s
+  (0.742/0.741): +0.06 s per new voice; kept voice 15.83-15.89 s both policies; seed-42 clip byte-equal to the
+  split-on after clip. Data: /home/smarton/fasth3/data/t1886/ab0-ref-results.jsonl.
+- 05:45 PST update (acked): bind the candidate to ltx-rt-mac's contract (its note 48d5642ba8048e7b) before the
+  landing; reply with `ttp note --reply 48d5642ba8048e7b`. Wanted: F = 1 and shard boundaries, lengths
+  1/799/800/801/max, stereo rows, posterior means + normalized packed rows with ranges, dtype, denominator,
+  atol/rtol and the measured error; program/cache identities and mask lifetimes; full commit + module + bindings.
+  Tests that land stay few: boundary lengths in the parametrize and the factor <= 1 `_zero_tail` mask test.
+- Note ids so far: 21376003217e838a (one line), 2759250dd04c7014 (tell-first). Rows were posted 05:46 PST.
+- Steps left: (1) add the two test additions, run by exact id with `$TTP_RUN_DIR/h3host.sh`; (2) device parity job
+  of the audio encoder alone on yyz2-d30u08 (broker), F = 1 and F = 8, against the authors' model on CPU
+  (`/home/smarton/fasth3/data/t1881/vae_audio_mod.py`); (3) receipt reply; (4) fetch, rebase if the tip moved,
+  amend the one land commit, slop, checks, `ttp push --detach`; (5) landed note, LTX-RT-SERVE.txt line 1, note
+  to sulphur; (6) result.json.
