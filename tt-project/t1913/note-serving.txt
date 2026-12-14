@@ -1,0 +1,8 @@
+FastH3 task 1913: the voice encoder projection change is on ltx-rt as @SHA@ (one commit on 91b739f8f40b; two files, the H3 voice encoder module and its policy test, +46 -1).
+
+What changes for you: a voice encoded at its own length at the two edge lengths we found (60800 and 60801 samples) now gives the same bytes as the fixed-shape encode. Before, the projection took another matmul program at 128 padded rows or fewer, and 4 of 2432 values of one channel differed by at most 0.0078125. The fixed shape keeps its bytes, so a clip that encodes its voice at the fixed shape does not change. The weight cache is unchanged (175 files, same digest). No new key or switch.
+
+Proof: yyz2-d30u08 through its broker, F=1 (MINIMAX_H3_AUDIO_T_SHARD=0), your device set of today (ring fabric, 4352 B payload, l1_small 32768, 640 MiB trace region), this commit's Python on a build of tip 91b739f8f40b: five cases (60800, 60801, 800 and 60000 samples of noise and a real 204000-sample voice) bit-equal, fixed shape against own length and before against after, as in job 317 of task 1909. @JOBS@
+
+Not covered: F=8 (the key that time-shards the encoder), lengths other than the five, other boxes, generated quality and speed. ltx-rt-mac accepted it as a source change under its narrow contract only.
+[Authored by AI]
