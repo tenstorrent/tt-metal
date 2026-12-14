@@ -1,4 +1,16 @@
-# Task 1862 (runs 7267-7329): Flash floor for sheet jobs of 4 forwards
+# Task 1862 (runs 7267-7345): Flash floor for sheet jobs of 4 forwards
+
+## State at 03:55 PST 12-14 (run 7345: landed, serve line moved, task finished)
+
+- Landed: cfce12888e58c3c4ad3cd104fcbef91d12ac13e3 is the tip of origin/ltx-rt since 03:32 PST 12-14 (this task's own `ttp push` from the land branch, not rebased, parent bd5ff4ccf50e; 62 added lines). Landed note written 03:49 PST.
+- Serve line: `/home/smarton/fasth3/private/serve/LTX-RT-SERVE.txt` line 1 moved bd5ff4ccf50e -> cfce12888e58 at 03:49 PST (only line 1 changed; backup `LTX-RT-SERVE.txt.bak-1214-t1862`).
+- sulphur: told by the coordinator (note 38e69be8050ed552; its answer c9e2e7a1bf99326a: it takes cfce12888e58 with its next tree move). From this task one line that the serve line moved: note 705e67fc45b8d049.
+- ltx-rt-mac (order 5689): the landed sha went as note 0eb0373f4c8bacff on thread a63c65cbf6b9ebc4.
+- `tt-project/t1862/after1862.sh` was NOT run: its sulphur step sends a full warm-up note, which the spec's last update rules out. Its steps were done by hand and its state file `/home/smarton/fasth3/data/flash-ref-overhead/jobs/t1862-after.state` holds `landed`, `serve` and `sulphur`, so a run of it now does nothing.
+- Rows: `/home/smarton/fasth3/data/flash-ref-overhead/ROWS-floor.md`, section "Task 1862", has the landed line. No seconds row is posted as clean (message id 5737).
+- Change ledger of yyz2-d30u08: #10275 (staged tree of the superseded head 6e3fe3d26dc7) undone and closed at 03:53 PST (no process used it, broker empty). Left open to their recorded expiries (2026-12-16): #10283 (staged tree tree-cfce12888e58, now the ltx-rt tip) and #10313 (job files and clips in the lane folder t1842). #10288 closes itself.
+- Nothing is left for this task.
+
 
 ## State at 03:28 PST 12-14 (run 7329: the spec has its landing line; `ttp push --detach` is running)
 
