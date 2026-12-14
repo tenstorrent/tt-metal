@@ -150,3 +150,19 @@ The times in the section above named 09:15 PST were written at 09:02-09:04 PST.
    first forwards), serving totals (ours 13.6-15.3 s, Console's 15.1-17.1 s created to completed),
    the gap to 8.0 s (2.8 s over; the forwards are 9.2 of the 10.8 s), limits (v1.3 on both arms; main
    at ef845e9eb28a).
+
+## State 10:50 PST (run 7460): both arms measured, the table filled, arm mf (job 285) in the queue
+
+- Arm M has rows: job m2 = broker job 275 (rc 0) and its repeat job m1 = broker job 276 (rc 0; the
+  chain sent the same job twice). Warm call 12.44-12.68 s, forwards 10.08-10.25 s (2.47-2.51 s each),
+  sound decode 0.40-0.47 s, picture decode 1.39-1.46 s, text encode 0.28-0.31 s, picture encode
+  0.15-0.18 s, export 0.63-0.77 s. Arm S (job 254): 10.78-10.82 s (11.08 s on a new prompt).
+  Difference 1.6-1.9 s a clip on a repeated prompt and picture; the stages add up to it within 0.02 s.
+- Task 1205's 27.44 s on main was a first clip of a fresh worker: wrong for a warm one.
+- Sent: `FIRST console answer:` (10:42 PST). Obligation o936: progress recorded.
+- Arm mf = main with `MINIMAX_H3_DYNAMIC_LENGTH=0` (r1899.sh arm `mf`, chain-mf.sh): broker job 285,
+  queued 10:37 PST behind job 284. It splits the forwards' 0.9-1.0 s into "fixed length" and the rest.
+- The table: `/home/smarton/fasth3/private/best-timings/CONSOLE-PATH.md`; open tokens in it until mf
+  is read: `STATE-LINE`, `ANSWER-SPLIT`, `FORWARD-SPLIT`, `AB-GAP`.
+- Next: read `out/mf1/results.jsonl` with rows1899.py, fill the tokens, `ROWS console path:` note,
+  obligation receipt, result.json (status done, message = the chat answer) before 12:00 PST.
