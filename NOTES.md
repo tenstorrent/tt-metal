@@ -30,3 +30,17 @@ State at 18:47 PST 12-13 (run 7137).
 - Next: step 4 device job on yyz2-d30u08 before 20:45 PST (t1814 files under tt-project/t1814/, copies of 1803's
   driver/job with warm_split_voice() timed before and after served_ladder; procs: card ref2va voice seeds 44/42/43
   with no -w clip, plain t2va v1t). Then checks, ponytail, push, reply note to sulphur (--reply 4f8a602a28c8411f).
+
+## State 19:05 PST 12-13 (step 4: device job being sent)
+
+- Land head (origin/ltx-rt 3813ba32da5b + the code commit): branch `land/t1814-split-voice-warmup`, 9d749251aa44. The device check stages this tree.
+- Job files: `tt-project/t1814/` (job1814.sh, drive1814.py = 1783's driver + one timed `pipeline.warm_split_voice()` after
+  `served_ladder`, job.procs, chain1814.sh, stage1814.sh, go1814.sh). Run copy: `/home/smarton/fasth3/data/split-voice-warmup/run1814/`.
+- Launch: `ttp detach go1814 --idle-ok "waits on the yyz2-d30u08 lock" -- /home/smarton/fasth3/data/split-voice-warmup/run1814/go1814.sh`
+  (stages under `ttp lock --cpu`, then one job under `ttp lock yyz2-d30u08`; not started after 20:33 PST; box closes for us 20:45 PST).
+- Results: `/home/smarton/fasth3/data/split-voice-warmup/out1814/wu1/` (results.jsonl, setup.jsonl `warm_split_voice` record, run.log);
+  chain log in `.../chain1814/`.
+- Read: warm-up seconds; first clip against clips 2-3 by stage (the first clip encodes its own new pictures and voice: set that
+  apart); hashes against 1803's rows (NOTES above / `/home/smarton/fasth3/data/split-voice/out1803/lh2/results.jsonl`).
+- Then: ROWS note, fetch + re-check the tip, `ttp checks --target origin/ltx-rt`, slop, ponytail, `ttp push --detach` from the land
+  branch, `landed:` note, reply note to sulphur (`ttp note --reply 4f8a602a28c8411f`), SENT note, obligation o891 receipt, result.json.

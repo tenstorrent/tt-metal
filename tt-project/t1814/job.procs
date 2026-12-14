@@ -1,0 +1,7 @@
+# t1814, the device check of the landing head 9d749251aa44 on yyz2-d30u08 (one job, body 570 s at most).
+# card: a fresh reference process with MINIMAX_H3_WARMUP_SPLIT_VOICE in its env: the driver calls
+# pipeline.warm_split_voice() once after the load (seconds in setup.jsonl), then the split + voice clips of task
+# 1803's job (seeds 44, 42, 43), with no warm clip of the driver's own before them.
+# plain: one plain clip (no split keys, no voice), as task 1803's job ran it.
+card ref2va card manfl-10-f2r2-2p-va-s44,manfl-10-f2r2-2p-va-s42,manfl-10-f2r2-2p-va-s43
+plain t2va v1t manfl-10-f4-eu-s44-w,manfl-10-f4-eu-s44
