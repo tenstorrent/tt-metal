@@ -497,28 +497,35 @@ void process_row_block(const RowDataflowArgs& args, uint32_t block) {
                 }
             }
         }
-        if constexpr (latent_enabled) {
-            // (the latent's all-to-all: once it is packed, +1 on each destination's port word of mine)
+        // The latent output may finish during the H exchange. Release it to the
+        // ports as soon as it is available, at the latest before leaving this chunk.
+        bool latent_pending = latent_enabled;
+        auto send_latent = [&]() {
             DeviceZoneScopedN("SE-LHAND");
-            // (chunk `chunk`'s block; the words count up over the chunks)
             cb_wait_front(latent_cb, (chunk + 1) * latent_pages);
             for (uint32_t destination = 0; destination < args.latent_destinations; ++destination) {
                 noc_semaphore_inc(
                     get_noc_addr(args.latent_noc_x(destination), args.latent_noc_y(destination), args.latent_word), 1);
             }
-        }
+            latent_pending = false;
+        };
         {  // (its own zone: the hand-offs below are not h exchange)
             DeviceZoneScopedN("SE-HX");
             // Every receiver reserves the whole row, so only the first sender needs credits.
             // The CB write pointer tracks the H slot across chunks and padded row blocks.
             constexpr uint32_t tiles = row_tiles_per_core * max_column_pairs;
             constexpr uint32_t bytes = tiles * moe_block_tiles::kBf16TileBytes;
-            cb_wait_front(cb_h_local, tiles);
+            // Only the sender needs its local H. A receiver can credit the row
+            // once UNPACK has released the X pages that borrow the tail of H.
+            // With no cached prefix, drain X to retire any overlapping router buffers.
+            constexpr uint32_t release_steps =
+                x_steps_cached > stream_slots ? x_steps_cached - stream_slots : x_steps_cached;
+            cb_reserve_back(cb_x, release_steps * row_tiles_per_core * k_step_tiles);
             cb_reserve_back(cb_h_gathered, engine_columns * tiles);
-            const uint32_t source = get_read_ptr(cb_h_local);
             const uint32_t destination = get_write_ptr(cb_h_gathered);
             if constexpr (engine_columns == 1) {
-                noc_async_write(source, get_noc_addr(destination), bytes);
+                cb_wait_front(cb_h_local, tiles);
+                noc_async_write(get_read_ptr(cb_h_local), get_noc_addr(destination), bytes);
                 noc_async_write_barrier();
                 cb_push_back(cb_h_gathered, tiles);
             } else {
@@ -542,9 +549,17 @@ void process_row_block(const RowDataflowArgs& args, uint32_t block) {
                 // and every receiver clears all flags before crediting the next exchange.
                 for (uint32_t column = 0; column < engine_columns; ++column) {
                     send_deferred_handoffs(args, deferred_next, deferred_end, false);
+                    if (latent_pending && cb_pages_available_at_front(latent_cb, (chunk + 1) * latent_pages)) {
+                        send_latent();
+                    }
                     if (column == args.column) {
+                        cb_wait_front(cb_h_local, tiles);
                         noc_async_write_multicast_loopback_src(
-                            source, row(destination + column * bytes), bytes, engine_columns, /*linked=*/true);
+                            get_read_ptr(cb_h_local),
+                            row(destination + column * bytes),
+                            bytes,
+                            engine_columns,
+                            /*linked=*/true);
                         noc_semaphore_set_multicast_loopback_src(
                             sent, row(signals + column * sizeof(uint32_t)), engine_columns);
                         noc_async_writes_flushed();
@@ -555,6 +570,9 @@ void process_row_block(const RowDataflowArgs& args, uint32_t block) {
                 }
             }
             cb_pop_front(cb_h_local, tiles);
+            if (latent_pending) {
+                send_latent();
+            }
             if constexpr (prefetch_x) {
                 if (chunk + 1 == live_chunks && block + 1 < row_block::BLOCKS && args.x_k_tiles) {
                     const auto next_x =

@@ -345,6 +345,63 @@ void process_row_block(const ColumnDataflowArgs& args, uint32_t block, uint32_t&
         }
         return base + owned[index].round;
     };
+    // the weights' DRAM reads go in stream order a window ahead of the sends (w_reads_in_flight_max of my W blocks in
+    // flight): spread over gate / up at the rate the stream uses them - a burst of all 35 MB at the start starved the
+    // gather
+    constexpr uint8_t w_read_noc = noc_index;  // (the W DRAM reads: the NCRISC's own NoC)
+    constexpr uint32_t w_reads_in_flight_max = 3;
+    constexpr uint32_t w_lookahead_rounds =
+        6;  // (the window in rounds: K3 head traced 440 -> 397 us at 6, flat over 5-8)
+    const uint32_t first_round = owned_count ? owned[0].round : row_chunks * w_blocks_per_chunk;
+    // Reads and sends traverse the same list in order. Their ordinal
+    // identifies both the NoC read transaction and the optional L1 ring slot.
+    // Preserve the W stream's rotation through tagged reads 1..14.
+    auto read_id = [](uint32_t ordinal) { return ordinal % 14 + 1; };
+    auto ring_offset = [](uint32_t ordinal) { return (ordinal % w_ring_slots_divisor) * w_slot_tiles; };
+    uint32_t read_index = 0, prefetch_round = first_round, w_blocks_issued = 0, w_blocks_sent = 0;
+    // The first chunk is always live. Extend the ring's read window once
+    // the row processor has reported any trailing padding. Without a ring
+    // the first chunk's weights stay resident for all later chunks.
+    uint32_t prefetch_rounds = w_blocks_per_chunk;
+    auto w_own_offset_of = [&](uint32_t w_block) {  // (w_block: one of mine)
+        return static_cast<uint32_t>(my_w_block_offset[w_block / engine_rows]);
+    };
+    uint32_t pushed_rounds = 0;  // The most recent W arrivals set the prefetch window.
+    // Fill the lookahead window and include any earlier rounds needed by the sender.
+    auto prefetch_w_blocks = [&](uint32_t until_round, bool reclaim_router = false) {
+        // (the window in the column's rounds, not my W blocks - a W block only once its round is within
+        // w_lookahead_rounds of the stream; 3 of mine in flight on every core put ~30 rounds of the whole grid in the
+        // DRAM queues at once, and the first-needed W block landed ~50 us after the burst was issued)
+        while (prefetch_round < prefetch_rounds &&
+               (prefetch_round < until_round || (w_blocks_issued < w_blocks_sent + w_reads_in_flight_max &&
+                                                 prefetch_round < pushed_rounds + w_lookahead_rounds))) {
+            if (w_ring && w_blocks_issued >= w_blocks_sent + shared_expert_w_ring_slots) {
+                break;  // The next ring slot is still in use by a multicast.
+            }
+            const uint32_t w_block = owned[read_index].block;
+            const uint32_t offset = w_own_offset_of(w_block);
+            const uint32_t w_own_tile_offset = w_ring ? ring_offset(w_blocks_issued) : offset;
+            const uint32_t bytes = w_block_tiles(w_block) * w_tile_bytes;
+            if (retain_router_weights && reclaim_router) {
+                // The final router traversal frees the W storage in increasing page order.
+                // Wait only for the prefix this read can overwrite. The full traversal
+                // still gates incoming multicasts, which can overlap the remaining pages.
+                constexpr uint32_t tile_bytes = moe_block_tiles::kBf16TileBytes;
+                constexpr uint32_t pages = router_expert_tiles_per_column * router_k_tiles;
+                const uint32_t end = w_own_tile_offset * w_tile_bytes + bytes;
+                cb_reserve_back(router_w_cb, std::min(pages, (end + tile_bytes - 1) / tile_bytes));
+            }
+            noc_async_read_set_trid(read_id(w_blocks_issued), w_read_noc);
+            noc_async_read(
+                get_noc_addr_from_bank_id<true>(
+                    args.w_own_bank, args.w_address + args.w_own_offset + offset * w_tile_bytes, w_read_noc),
+                args.w_own_address + w_own_tile_offset * w_tile_bytes,
+                bytes,
+                w_read_noc);
+            ++w_blocks_issued;
+            prefetch_round = advance_round(read_index, prefetch_round);
+        }
+    };
     const auto y_accessor = TensorAccessor(y_args, y_address, moe_block_tiles::kBf16TileBytes);
     // Publish the local partial logits to the owner or to the fabric port serving it.
     auto send_router_out = [&](uint32_t iteration) {
@@ -487,6 +544,9 @@ void process_row_block(const ColumnDataflowArgs& args, uint32_t block, uint32_t&
                 // The full K slice occupies one CB traversal. Republish the same pages
                 // after each traversal, then reclaim the storage for the W stream.
                 constexpr uint32_t pages = router_expert_tiles_per_column * router_k_tiles;
+                if (iteration + 1 == router_iterations) {
+                    prefetch_w_blocks(0, /*reclaim_router=*/true);
+                }
                 cb_reserve_back(router_w_cb, pages);
                 if (iteration + 1 < router_iterations) {
                     cb_push_back(router_w_cb, pages);
@@ -547,52 +607,10 @@ void process_row_block(const ColumnDataflowArgs& args, uint32_t block, uint32_t&
             invalidate_l1_cache();
         }
     }
-    // the weights' DRAM reads go in stream order a window ahead of the sends (w_reads_in_flight_max of my W blocks in
-    // flight): spread over gate / up at the rate the stream uses them - a burst of all 35 MB at the start starved the
-    // gather
-    constexpr uint8_t w_read_noc = noc_index;  // (the W DRAM reads: the NCRISC's own NoC)
-    constexpr uint32_t w_reads_in_flight_max = 3;
-    constexpr uint32_t w_lookahead_rounds =
-        6;  // (the window in rounds: K3 head traced 440 -> 397 us at 6, flat over 5-8)
     const uint32_t w_rounds = live_chunks * w_blocks_per_chunk;
-    const uint32_t first_round = owned_count ? owned[0].round : w_rounds;
-    // Reads and sends traverse the same list in order. Their ordinal
-    // identifies both the NoC read transaction and the optional L1 ring slot.
-    // Preserve the W stream's rotation through tagged reads 1..14.
-    auto read_id = [](uint32_t ordinal) { return ordinal % 14 + 1; };
-    auto ring_offset = [](uint32_t ordinal) { return (ordinal % w_ring_slots_divisor) * w_slot_tiles; };
-    uint32_t read_index = 0, prefetch_round = first_round, w_blocks_issued = 0, w_blocks_sent = 0;
-    // (rounds the prefetch walks: with the ring every chunk reads its W blocks again; else the first chunk's: resident
-    // after it)
-    const uint32_t prefetch_rounds = w_ring ? w_rounds : w_blocks_per_chunk;
-    auto w_own_offset_of = [&](uint32_t w_block) {  // (w_block: one of mine)
-        return static_cast<uint32_t>(my_w_block_offset[w_block / engine_rows]);
-    };
-    uint32_t pushed_rounds = 0;  // The most recent W arrivals set the prefetch window.
-    auto prefetch_w_blocks = [&](uint32_t until_round) {  // (issue my W blocks of rounds < until_round, and the window)
-        // (the window in the column's rounds, not my W blocks - a W block only once its round is within
-        // w_lookahead_rounds of the stream; 3 of mine in flight on every core put ~30 rounds of the whole grid in the
-        // DRAM queues at once, and the first-needed W block landed ~50 us after the burst was issued)
-        while (prefetch_round < prefetch_rounds &&
-               (prefetch_round < until_round || (w_blocks_issued < w_blocks_sent + w_reads_in_flight_max &&
-                                                 prefetch_round < pushed_rounds + w_lookahead_rounds))) {
-            if (w_ring && w_blocks_issued >= w_blocks_sent + shared_expert_w_ring_slots) {
-                break;  // The next ring slot is still in use by a multicast.
-            }
-            const uint32_t w_block = owned[read_index].block;
-            const uint32_t offset = w_own_offset_of(w_block);
-            const uint32_t w_own_tile_offset = w_ring ? ring_offset(w_blocks_issued) : offset;
-            noc_async_read_set_trid(read_id(w_blocks_issued), w_read_noc);
-            noc_async_read(
-                get_noc_addr_from_bank_id<true>(
-                    args.w_own_bank, args.w_address + args.w_own_offset + offset * w_tile_bytes, w_read_noc),
-                args.w_own_address + w_own_tile_offset * w_tile_bytes,
-                w_block_tiles(w_block) * w_tile_bytes,
-                w_read_noc);
-            ++w_blocks_issued;
-            prefetch_round = advance_round(read_index, prefetch_round);
-        }
-    };
+    if constexpr (w_ring) {
+        prefetch_rounds = w_rounds;
+    }
     uint32_t send_index = 0, send_round = first_round, credited_rounds = 0;
     // (down + reduce-scatter) arrivals per direction in zone-slot order: slot i credited (its pages pushed - the
     // word's high half: P, or with compact zones my tiles of its block) once my arrival counter reached its threshold

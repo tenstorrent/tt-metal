@@ -492,6 +492,11 @@ void process_row_block(const SharedExpertComputeArgs& args, uint32_t& output_til
             // at the next pass's slot); the chunk's tail is pushed and popped as padding, so every chunk starts at the
             // region's start
             cb_reserve_back(cb_partial_sums, shared_expert_accumulator_pages);
+            // A final latent-only pass never writes H. Publish the completed pairs
+            // before that pass so the row can start the down projection exchange.
+            const bool early_h =
+                gate_up_holds_dest && latent_enabled &&
+                args.gate_up_pass_latent(gate_up_passes - 1) == args.gate_up_pass_width(gate_up_passes - 1);
             // (cb_partial_sums pages pushed this chunk - the pack offsets are relative to the write pointer)
             uint32_t partial_pages_pushed = 0;
             PendingPass pending = {};
@@ -570,6 +575,9 @@ void process_row_block(const SharedExpertComputeArgs& args, uint32_t& output_til
                         partial_offset += pass_tiles;
                         continue;
                     }
+                    if (early_h && shard + 1 == k_shards && pass + 1 == gate_up_passes) {
+                        cb_push_back(cb_h_local, row_tiles_per_core * max_column_pairs);
+                    }
                     tile_regs_acquire();
                     if (shard + 1 == k_shards && shard > 0) {
                         cb_wait_front(cb_partial_sums, pass_tiles);
@@ -619,7 +627,9 @@ void process_row_block(const SharedExpertComputeArgs& args, uint32_t& output_til
             while (pending.active()) {  // (the chunk's last wide pass: its final phase)
                 finish_pending_window(pending);
             }
-            cb_push_back(cb_h_local, row_tiles_per_core * max_column_pairs);
+            if (!early_h) {
+                cb_push_back(cb_h_local, row_tiles_per_core * max_column_pairs);
+            }
             // (the region's tail: padding, so the next chunk starts at its start)
             if (partial_pages_pushed < shared_expert_accumulator_pages) {
                 cb_push_back(cb_partial_sums, shared_expert_accumulator_pages - partial_pages_pushed);
