@@ -96,3 +96,9 @@ See the bottom section "State" (updated as jobs go).
    first cell passed, `ttp detach t1916-time2 --idle-ok "..." -- bash tt-project/t1916/time.sh sec first 4`.
 3. Then as before: read proof.log, rows/sec.jsonl; ltx-rt-mac note; land 6529b06a6551; landed, serving and ROWS notes;
    receipts o939 and o942; box hours for each job (334: 421 s recorded).
+- 14:16 PST: cancel-cold.sh now ends only a waiting job (a running one is left to end by itself) and frees its tag
+  (`broker/<tag>.job` moved to `.job.cancelled`): the kit adopts a tag's recorded job, so without it chain.sh would
+  adopt job 340 (cold build). At the wake check `ls tt-project/t1916/broker/*.job` is empty before starting the chain;
+  if a hold still stands on the box (`tail` of /var/log/tt-device-broker/server.log: `HELD`), a job sent now is refused
+  like job 338 was: wait for the hold to lift (probe that line), do not send into it.
+  Box hours for job 334 recorded (421 s). Obligation progress o939 and o942 recorded 14:14 PST.
