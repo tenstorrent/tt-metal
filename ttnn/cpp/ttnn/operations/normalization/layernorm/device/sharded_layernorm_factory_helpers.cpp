@@ -1360,7 +1360,14 @@ void add_kernel_and_work_unit_specs(
     m2::KernelSpec reader_sender{
         .unique_id = READER_SENDER,
         .source = c.reader_sender_path,
-        .compile_time_args = reader_sender_compile_time_args(grid, workers, core_ranges, c),
+        // After the all-gather the sender only multicasts the reduced statistics.
+        .compile_time_args =
+            readers_gather
+                ? reader_sender_compile_time_args(grid, workers, core_ranges, c)
+                : m2::KernelSpec::CompileTimeArgs{
+                      {"num_blocks", grid.num_blocks},
+                      {"block_h", c.block_ht},
+                      {"num_tiles_per_worker_bytes", workers.num_rows_per_all_to_all_worker * c.single_tile_size}},
         .runtime_arg_schema =
             {.runtime_arg_names =
                  {"mcast_dest_noc_start_x", "mcast_dest_noc_start_y", "mcast_dest_noc_end_x", "mcast_dest_noc_end_y"}},
@@ -1428,7 +1435,10 @@ void add_kernel_and_work_unit_specs(
             if (is_all_to_all_worker) {
                 schema.runtime_arg_names.push_back("scalar_c");
             }
-            schema.common_runtime_arg_names.push_back("scalar_w");
+            // After the all-gather there is no per-core scaler to generate (SKIP_LOCAL_SCALER).
+            if (!c.is_post_all_gather) {
+                schema.common_runtime_arg_names.push_back("scalar_w");
+            }
             if (!c.is_pre_all_gather) {
                 schema.common_runtime_arg_names.push_back("eps");
             }
@@ -1842,7 +1852,9 @@ RunArgsAndWriterVarargs build_run_args(
             if (writer == nullptr) {
                 continue;
             }
-            writer->common_runtime_arg_values.emplace("scalar_w", ctx.packed_winv_value);
+            if (!config.is_post_all_gather) {
+                writer->common_runtime_arg_values.emplace("scalar_w", ctx.packed_winv_value);
+            }
             if (!config.is_pre_all_gather) {
                 writer->common_runtime_arg_values.emplace("eps", ctx.eps_u);
             }

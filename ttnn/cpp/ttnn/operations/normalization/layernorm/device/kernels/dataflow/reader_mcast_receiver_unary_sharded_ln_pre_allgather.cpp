@@ -20,13 +20,6 @@ struct RemoteCoord {
 void kernel_main() {
     constexpr auto num_blocks = get_arg(args::num_blocks);
     constexpr auto block_h = get_arg(args::block_h);
-    // Only the all-to-all group gathers the other cores' partials and is given runtime arguments, so
-    // everything that gathers is guarded by the preprocessor.
-#ifdef IS_ALLGATHER_WORKER
-    constexpr bool is_all_to_all_worker = true;
-#else
-    constexpr bool is_all_to_all_worker = false;
-#endif
     constexpr auto num_tiles_per_worker = get_arg(args::num_tiles_per_worker);
     constexpr auto num_tiles_per_worker_last = get_arg(args::num_tiles_per_worker_last);
     constexpr bool row_major = static_cast<bool>(get_arg(args::row_major));
@@ -41,6 +34,8 @@ void kernel_main() {
     constexpr bool rms_norm = false;
 #endif
 
+    // Only the all-to-all group gathers the other cores' partials and is given named runtime
+    // arguments, so everything that gathers is guarded by the preprocessor.
 #ifdef IS_ALLGATHER_WORKER
     const bool is_last_all_to_all_worker = get_arg(args::is_last_all_to_all_worker) == 1;
     const uint32_t all_to_all_tile_offset_bytes = get_arg(args::all_to_all_tile_offset_bytes);
@@ -73,9 +68,9 @@ void kernel_main() {
     DataflowBuffer dfb_ex2_obj(dfb::ex2);
     const uint32_t single_tile_size_bytes = dfb_ex_partial2_obj.get_tile_size();
 
-    RemoteCoord remote_coords_first_stage[is_all_to_all_worker ? num_blocks_first_stage : 1];
-    RemoteCoord remote_coords_second_stage[is_all_to_all_worker ? num_blocks_second_stage : 1];
 #ifdef IS_ALLGATHER_WORKER
+    RemoteCoord remote_coords_first_stage[num_blocks_first_stage];
+    RemoteCoord remote_coords_second_stage[num_blocks_second_stage];
     if constexpr (use_two_stage_reduce) {
         uint32_t x = start_x;
         uint32_t y = start_y;
@@ -134,9 +129,6 @@ void kernel_main() {
             }
         }
     }
-#else
-    remote_coords_first_stage[0] = {.x = in0_remote_noc_x[0], .y = in0_remote_noc_y[0]};
-    remote_coords_second_stage[0] = {.x = in0_remote_noc_x[0], .y = in0_remote_noc_y[0]};
 #endif
 
     const auto& global_reduce_receiver = [&](auto& dfb_partial_obj,
