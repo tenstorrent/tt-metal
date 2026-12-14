@@ -29,6 +29,11 @@ Per region the leasing run exports:
     TT_MESH_GRAPH_DESC_PATH       mesh_graph_desc as an absolute path: an absolute path as given, else relative to
                                   the regions file, else relative to the checkout root
     plus every "env" entry.
+host (optional, per region or as a file default): the machine the region is on. A file whose regions name hosts can
+span several machines (e.g. four LoudBoxes, each two 1x4 rings): on a Slurm login node scripts/exabox/xrun picks a
+free region on a host where you have a running job, holds it (a login-node lock) and runs the step in that job,
+pinned to the region (TT_DEVICE_REGION); on the node, `shell` / `count` see only that host's regions, so leasing,
+resets and quarantines stay per machine. Hosts come and go with your jobs: `available` lists the regions usable now.
 reset: "boards" resets only the region's boards (tt-smi -r <ids>; LoudBox / QuietBox p150 cards). "host" means the
 boards only reset as a whole: a reset waits until every other region is idle and resets the host. "none" (a Galaxy:
 agents must not reset it; recovery is the site's recover-hosts): never reset; a clean run releases the region as it
@@ -45,6 +50,14 @@ Commands:
     tt_regions.py shell <file> [name[,name...]]  one tab-separated line per region for tt-device-lock.sh:
                                                  name, devices (csv), reset, shell export statements
     tt_regions.py count <file> [names]           number of regions (what a caller can run in parallel)
+    (shell and count see only this machine's regions when the file names hosts: TT_REGIONS_HOST overrides the
+    machine's name)
+    tt_regions.py hosts <file>                   the hosts the file names, one per line
+    tt_regions.py available <file> [names]       regions usable now, one per line: name, host, job (tab separated):
+                                                 those on a host where you have a running Slurm job (squeue, cached
+                                                 30 s); a file without hosts lists every region, host and job empty
+    tt_regions.py merge --out F <file>...        one multi-host file from per-host files (each file's defaults
+                                                 moved into its regions; region names must stay unique)
     tt_regions.py machine-reset <file>           the machine_reset command (empty when the file has none)
     tt_regions.py gen --shape RxC [--mesh-graph-desc P] [--system-mesh-graph-desc P] [--fabric F] [--out F]
                                                  carve the whole machine into RxC submeshes on the device and
@@ -119,13 +132,19 @@ def load(path, names=None):
         if not all(isinstance(k, str) and k.isidentifier() for k in env):
             raise RegionsError(f"{where}: env keys must be shell variable names")
         env = {k: str(v) for k, v in env.items()}
+        host = r.get("host", doc.get("host"))
+        if host is not None and (not isinstance(host, str) or not host or any(c in host for c in " \t,/")):
+            raise RegionsError(f"{where}: 'host' must be a host name")
+        if host:
+            env["TT_DEVICE_REGION_HOST"] = host
         mgd = r.get("mesh_graph_desc", doc.get("mesh_graph_desc"))
         if mgd:
             env["TT_MESH_GRAPH_DESC_PATH"] = str(_resolve_path(mgd, base_dir))
         env["TT_VISIBLE_DEVICES"] = ",".join(map(str, devices))
         env["TT_DEVICE_REGION_NAME"] = name
         env["TT_DEVICE_REGION_MESH_SHAPE"] = f"{shape[0]}x{shape[1]}"
-        regions.append({"name": name, "devices": devices, "mesh_shape": shape, "reset": reset, "env": env})
+        regions.append({"name": name, "devices": devices, "mesh_shape": shape, "reset": reset, "env": env,
+                        "host": host or None})
     if names:
         wanted = [n for n in names.split(",") if n]
         unknown = [n for n in wanted if n not in seen]
@@ -135,10 +154,83 @@ def load(path, names=None):
     return regions
 
 
+def _short(host):
+    return host.split(".")[0]
+
+
+def this_host():
+    """The machine's name for host matching (TT_REGIONS_HOST overrides it, e.g. in tests)."""
+    return os.environ.get("TT_REGIONS_HOST") or os.uname().nodename
+
+
+def on_this_host(regions):
+    """The regions of this machine: all of them when the file names no host (a single-machine file)."""
+    if not any(r["host"] for r in regions):
+        return regions
+    me = this_host()
+    return [r for r in regions if r["host"] and (r["host"] == me or _short(r["host"]) == _short(me))]
+
+
+def running_jobs():
+    """{host: job id} of your running Slurm jobs outside the build partition ($XRUN_BUILD_PARTITION, default
+    cpu_only); the first job per host. squeue is asked at most every 30 s (a per-user cache under /tmp): many
+    waiting callers poll it. TT_REGIONS_JOBS="host=job,..." replaces the lookup (tests)."""
+    fixed = os.environ.get("TT_REGIONS_JOBS")
+    if fixed is not None:
+        return dict(kv.split("=", 1) for kv in fixed.split(",") if "=" in kv)
+    import subprocess
+    import time
+
+    cache = Path(f"/tmp/xrun-{os.environ.get('USER', 'user')}/squeue_jobs.json")
+    try:
+        if time.time() - cache.stat().st_mtime < 30:
+            return json.loads(cache.read_text())
+    except (OSError, ValueError):
+        pass
+    build = os.environ.get("XRUN_BUILD_PARTITION", "cpu_only")
+    try:
+        out = subprocess.run(["squeue", "-u", os.environ.get("USER", ""), "-h", "-t", "RUNNING", "-o", "%i %N %P"],
+                             capture_output=True, text=True, timeout=60).stdout
+    except (OSError, subprocess.TimeoutExpired):
+        return {}
+    jobs = {}
+    for line in out.splitlines():
+        parts = line.split()
+        if len(parts) == 3 and parts[2] != build and "," not in parts[1] and "[" not in parts[1]:
+            jobs.setdefault(parts[1], parts[0])
+    try:
+        cache.parent.mkdir(parents=True, exist_ok=True)
+        tmp = cache.with_suffix(f".{os.getpid()}")
+        tmp.write_text(json.dumps(jobs))
+        tmp.replace(cache)
+    except OSError:
+        pass
+    return jobs
+
+
+def available(path, names=None):
+    """[(region, host, job)] usable now: on a host with a running job of yours (every region when no host is named)."""
+    regions = load(path, names)
+    if not any(r["host"] for r in regions):
+        return [(r, "", "") for r in regions]
+    jobs = running_jobs()
+    by_short = {_short(h): j for h, j in jobs.items()}
+    out = []
+    for r in regions:
+        if not r["host"]:
+            continue
+        job = jobs.get(r["host"]) or by_short.get(_short(r["host"]))
+        if job:
+            out.append((r, r["host"], job))
+    return out
+
+
 def overlaps(regions):
     out = []
     for i, a in enumerate(regions):
         for b in regions[i + 1 :]:
+            if a.get("host") != b.get("host"):
+                continue  # other machines: device ids are per host
             common = sorted(set(a["devices"]) & set(b["devices"]))
             if common:
                 out.append((a["name"], b["name"], common))
@@ -182,14 +274,68 @@ def cmd_check(args):
 
 
 def cmd_shell(args):
-    for r in load(args.file, args.names):
+    for r in on_this_host(load(args.file, args.names)):
         exports = "export " + " ".join(f"{k}={shlex.quote(v)}" for k, v in r["env"].items())
         print("\t".join([r["name"], ",".join(map(str, r["devices"])), r["reset"], exports]))
     return 0
 
 
 def cmd_count(args):
-    print(len(load(args.file, args.names)))
+    print(len(on_this_host(load(args.file, args.names))))
+    return 0
+
+
+def cmd_hosts(args):
+    seen = []
+    for r in load(args.file):
+        if r["host"] and r["host"] not in seen:
+            seen.append(r["host"])
+    print("\n".join(seen))
+    return 0
+
+
+def cmd_available(args):
+    for r, host, job in available(args.file, args.names):
+        print("\t".join([r["name"], host, job]))
+    return 0
+
+
+def cmd_merge(args):
+    """Per-host files -> one file: each input's defaults go into its regions; machine_reset must agree."""
+    out_regions, resets, names = [], set(), set()
+    for f in args.files:
+        doc = json.loads(Path(f).read_text())
+        base_dir = Path(f).resolve().parent
+        if doc.get("machine_reset"):
+            resets.add(doc["machine_reset"])
+        for r in doc.get("regions", []):
+            merged = dict(r)
+            for key in ("host", "reset", "mesh_graph_desc", "mesh_shape"):
+                if key not in merged and key in doc:
+                    merged[key] = doc[key]
+            if "mesh_graph_desc" in merged:
+                merged["mesh_graph_desc"] = str(_resolve_path(merged["mesh_graph_desc"], base_dir))
+            env = {**(doc.get("env") or {}), **(r.get("env") or {})}
+            if env:
+                merged["env"] = env
+            if not merged.get("host"):
+                raise RegionsError(f"{f}: region {r.get('name')!r} names no host (gen --stamp-host, or add \"host\")")
+            if merged["name"] in names:
+                raise RegionsError(f"{f}: region name {merged['name']!r} is already taken (gen --stamp-host prefixes "
+                                   f"names with the host)")
+            names.add(merged["name"])
+            out_regions.append(merged)
+    if len(resets) > 1:
+        raise RegionsError(f"the files name different machine_reset commands: {sorted(resets)}")
+    doc = {"description": args.description or f"{len(out_regions)} regions on "
+           f"{len({r['host'] for r in out_regions})} hosts, merged from {', '.join(Path(f).name for f in args.files)}",
+           "regions": out_regions}
+    if resets:
+        doc["machine_reset"] = resets.pop()
+    text = json.dumps(doc, indent=2) + "\n"
+    Path(args.out).write_text(text)
+    load(args.out)  # validate
+    print(f"wrote {args.out}: {len(out_regions)} regions", file=sys.stderr)
     return 0
 
 
@@ -233,14 +379,17 @@ def cmd_gen(args):
     # A Galaxy is never reset by an agent (only the site's recover-hosts recovers it; UMD cannot reset part of it):
     # "none" quarantines a row that hung instead. p150 cards reset one by one.
     reset = args.reset or ("none" if n_devices > 8 else "boards")
+    prefix = f"{_short(os.uname().nodename).split('-')[-1]}-{args.prefix}" if args.stamp_host else args.prefix
     doc = {
         "description": f"{len(subs)} x {rows}x{cols} carved from the {system_shape[0]}x{system_shape[1]} system mesh "
         f"of {os.uname().nodename} by scripts/tt_regions.py gen (device ids are per host: regenerate per machine)",
         "reset": reset,
         "regions": [
-            {"name": f"{args.prefix}{i}", "devices": ids, "mesh_shape": [rows, cols]} for i, ids in enumerate(subs)
+            {"name": f"{prefix}{i}", "devices": ids, "mesh_shape": [rows, cols]} for i, ids in enumerate(subs)
         ],
     }
+    if args.stamp_host:
+        doc["host"] = os.uname().nodename
     if args.mesh_graph_desc:
         doc["mesh_graph_desc"] = str(_resolve_path(args.mesh_graph_desc, Path.cwd()))
     if args.machine_reset:
@@ -265,6 +414,18 @@ def main(argv=None):
     m = sub.add_parser("machine-reset")
     m.add_argument("file")
     m.set_defaults(fn=cmd_machine_reset)
+    h = sub.add_parser("hosts")
+    h.add_argument("file")
+    h.set_defaults(fn=cmd_hosts)
+    a = sub.add_parser("available")
+    a.add_argument("file")
+    a.add_argument("names", nargs="?", default="")
+    a.set_defaults(fn=cmd_available)
+    mg = sub.add_parser("merge")
+    mg.add_argument("--out", required=True)
+    mg.add_argument("--description")
+    mg.add_argument("files", nargs="+")
+    mg.set_defaults(fn=cmd_merge)
     g = sub.add_parser("gen")
     g.add_argument("--shape", required=True, help="submesh shape RxC, e.g. 1x4")
     g.add_argument("--mesh-graph-desc", help="descriptor each region opens with (e.g. a 1x4 ring)")
@@ -287,6 +448,9 @@ def main(argv=None):
         "(e.g. 'tt-smi -glx_reset'); omitted = never",
     )
     g.add_argument("--prefix", default="r")
+    g.add_argument("--stamp-host", action="store_true",
+                   help="name this host in the file and prefix region names with it (files to merge into one "
+                   "multi-host file)")
     g.add_argument("--out")
     g.set_defaults(fn=cmd_gen)
     args = p.parse_args(argv)
