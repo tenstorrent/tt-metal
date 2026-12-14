@@ -170,16 +170,27 @@ def resolve_padded_load_shape(src_shape, target_shape, expected_shape=None, *, n
     )
 
 
+def _proj_rows_per_head(w: np.ndarray, n_heads: int, *, require_even: bool = True) -> int:
+    if w.ndim < 1:
+        raise RuntimeError(f"expected at least a 1-D array, got shape {w.shape}")
+    if n_heads <= 0:
+        raise RuntimeError(f"n_heads must be positive, got {n_heads}")
+    rows = w.shape[0]
+    if rows % n_heads != 0:
+        raise RuntimeError(f"rows {rows} not divisible by n_heads {n_heads}")
+    per_head = rows // n_heads
+    if require_even and per_head % 2 != 0:
+        raise RuntimeError(f"rows per head {per_head} must be even")
+    return per_head
+
+
 def unpermute_proj_rows(w: np.ndarray, n_heads: int, rotary_dim: int | None = None) -> np.ndarray:
     """Reorder axis 0 from HF's per-head ``[first_half, second_half]`` to the interleaved pairs TTML's
     RoPE expects: ``[0, half, 1, half + 1, ...]``. Other axes are unchanged.
 
     With ``rotary_dim``, only the first ``rotary_dim`` rows of each head are reordered (``half = rotary_dim // 2``)
     and the other rows keep their place, for models whose RoPE turns only part of each head."""
-    rows = w.shape[0]
-    if rows % n_heads != 0:
-        raise RuntimeError(f"rows {rows} not divisible by n_heads {n_heads}")
-    per_head = rows // n_heads
+    per_head = _proj_rows_per_head(w, n_heads, require_even=rotary_dim is None)
     if rotary_dim is not None and rotary_dim != per_head:
         if rotary_dim % 2 != 0 or not 0 < rotary_dim < per_head:
             raise RuntimeError(f"rotary_dim {rotary_dim} must be even and in (0, rows per head {per_head})")
@@ -196,16 +207,7 @@ def unpermute_proj_rows(w: np.ndarray, n_heads: int, rotary_dim: int | None = No
 def permute_proj_rows(w: np.ndarray, n_heads: int) -> np.ndarray:
     """Reorder axis 0 from TTML's interleaved RoPE pairs back to HF's per-head ``[first_half, second_half]``:
     the inverse of :func:`unpermute_proj_rows`. Other axes are unchanged."""
-    if w.ndim < 1:
-        raise RuntimeError(f"expected at least a 1-D array, got shape {w.shape}")
-    if n_heads <= 0:
-        raise RuntimeError(f"n_heads must be positive, got {n_heads}")
-    rows = w.shape[0]
-    if rows % n_heads != 0:
-        raise RuntimeError(f"rows {rows} not divisible by n_heads {n_heads}")
-    per_head = rows // n_heads
-    if per_head % 2 != 0:
-        raise RuntimeError(f"rows per head {per_head} must be even")
+    per_head = _proj_rows_per_head(w, n_heads)
     return w.reshape(n_heads, per_head // 2, 2, *w.shape[1:]).swapaxes(1, 2).reshape(w.shape)
 
 

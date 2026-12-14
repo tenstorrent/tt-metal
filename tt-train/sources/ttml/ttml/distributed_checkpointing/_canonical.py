@@ -95,37 +95,41 @@ class _DefaultRole:
 _DEFAULT_ROLE = _DefaultRole()
 
 
-def _validate_names(names: Iterable[str] | None) -> set[str] | None:
+def _validate_names(names: Iterable[str] | None) -> list[str] | None:
     if names is None:
         return None
     if isinstance(names, (str, bytes, bytearray)):
         raise TypeError(f"names must be an iterable of parameter names, not {type(names).__name__}")
-    result: set[str] = set()
+    ordered: list[str] = []
+    seen: set[str] = set()
     for name in names:
         if not isinstance(name, str):
             raise TypeError(f"names must contain only str parameter names, not {type(name).__name__}")
-        result.add(name)
-    return result
+        if name not in seen:
+            seen.add(name)
+            ordered.append(name)
+    return ordered
 
 
 def _select(
     items: list[tuple[str, tuple[str, ...]]],
     prefix: str,
-    wanted: set[str] | None,
+    wanted: list[str] | None,
 ) -> tuple[list[tuple[str, list[str]]], list[str]]:
     """Resolve ``wanted`` names (without ``prefix``, including tied aliases from ``live_keys``) against ``items``
     (``[(primary_key, live_keys), ...]``). Returns ``(selected, missing)`` where ``selected`` preserves the order of
-    ``items`` and pairs each matched primary key with the requested names that map to it."""
+    ``wanted`` (or ``items`` when ``wanted`` is ``None``) and pairs each matched primary key with the requested names
+    that map to it."""
     if wanted is None:
         return [(key, [key[len(prefix) :]]) for key, _ in items], []
     name_to_key = alias_map(((key, live_keys, key) for key, live_keys in items), prefix)
-    missing = sorted(wanted - set(name_to_key))
+    missing = sorted(set(wanted) - set(name_to_key))
     if missing:
         return [], missing
     requested_for: dict[str, list[str]] = {}
-    for name in sorted(wanted):
+    for name in wanted:
         requested_for.setdefault(name_to_key[name], []).append(name)
-    return [(key, requested_for[key]) for key, _ in items if key in requested_for], []
+    return list(requested_for.items()), []
 
 
 def _yield_aliases(names: list[str], canonical: np.ndarray) -> Iterator[tuple[str, np.ndarray]]:
