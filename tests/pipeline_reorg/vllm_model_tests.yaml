@@ -834,3 +834,24 @@
   owner_id: U088413NP0Q # Ashai Reddy
   team: models
   budget_type: vllm
+
+- name: "Qwen3.6-27B (batch=8) stock sampling"
+  model: Qwen/Qwen3.6-27B
+  coherence-test: true
+  server-timeout: 35
+  benchmark-timeout: 10
+  mesh-device: P150x4
+  arch: arch-blackhole
+  tt-config: '{"fabric_config": "FABRIC_1D", "trace_region_size": 1073741824, "l1_small_size": 24576, "sample_on_device_mode": "decode_only"}'
+  server-default-top-k: 65
+  sampling-probe: stock
+  additional-server-args: "--max_num_seqs 8 --max_model_len 65536 --async-scheduling"
+  default-chat-template-kwargs: '{"enable_thinking": false}'
+  multimodal: false
+  skus:
+    bh_quietbox_2:
+      timeout: 65
+      tier: 3
+  owner_id: U08HL8X1ECD # Aniruddha Tupe
+  team: models
+  budget_type: vllm
