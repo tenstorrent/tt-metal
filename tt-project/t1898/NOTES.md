@@ -55,5 +55,9 @@ no_push: scores and table rows only. Read only, CPU only, no device job.
   and byte comparisons cannot be redone from those folders; our extracted tracks are in /home/smarton/fasth3/data/t1898/snd.
 - vr6's video_191 row: the request failed on the serving side (no clip saved); only its worker's mp4_md5 line exists.
 
+- 08:19 PST result.json written in the run folder (run 7410): status done, cells rows-read, ecapa, control, sound, table,
+  note-sulphur; no_push; two proposed follow-ups (split on against off from one worker start with the latents saved;
+  ErosMax with a voice on a person scene against the no-person scene).
+
 ## Next
-- result.json in the run folder (cells: rows-read, ecapa, control, sound, table, note-sulphur; no_push). Nothing else.
+- Nothing: the task is handed off.
