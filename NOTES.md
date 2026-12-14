@@ -125,10 +125,54 @@ Done:
 - chain.sh stdin bug fixed (`ssh -n`, `< /dev/null`), inner arm limits removed from job1916.sh and jobt1916.sh (`--timeout=0`), restaged at `$Q/bin`.
 - Chain `t1916-chain5` (detached, run 7522 folder: `t1916-chain5.{log,rc}`) runs cells lxvt, lxfl, lxtext, flfl, fltext, eros on build-a29b7b89691c with the shared kernel cache. First job: broker job 360 (lxvt).
 
-Open:
-- Cell (a) on the head's own build (build-91b739f8f40b) after a compile-only warm pass that ends by itself (coordinator 14:28 PST). Plan: private kernel cache `$Q/jit91` (copy of `$T/cache/jit/kernel_prewarm.manifest`), warm it with `$B91/build_Release/tools/kernel_prewarm $Q/jit91` (host only), then cell lxvs on build-91b with `TT_METAL_CACHE=$Q/jit91` (job1916.sh needs a cache option), tag `lxvs91`.
-- Finding (by code + observation, not proven): two builds at different paths share the kernel cache dirs under `$T/cache/jit` and overwrite each other's binaries, so a job after a job on the other build runs cold (job 334 on 91b cold; job 355 on a29b warm).
-- Seconds job: `bash tt-project/t1916/time.sh sec first 4` (quiet option), after the proof cells.
-- Box hours: job 355 (242 s) and later jobs to record with `fasth3-box-hours add yyz2-d30u08 1916 <s> "<what>"`.
-- Landing steps: note to ltx-rt-mac (`--reply e507442db34a726d`), `ttp push --detach` from the land branch, `landed:` note, serving note (`--reply 2b6c5549fcdfea25`, per kind, no load key), `ROWS set-up fix: ...` note, obligation receipts o939 and o942.
-- Times told: on ltx-rt about 17:15 PST, latest 18:00 PST. A change is a note starting `ROWS set-up fix, times:` under 900 characters.
+Open (superseded: the private-cache plan `$Q/jit91` and the cache-flip idea; both dropped, `$Q/jit91` removed):
+
+## Run 7522, state at 15:05 PST 12-14 (4th compaction): three lanes queued; hybrid cell for the own build
+
+Facts found 14:50-15:00 PST:
+- The shared kernel cache does NOT flip between builds: its manifest has 8,600 keys only for build-a29b7b89691c and
+  1,630 only for build-91b739f8f40b, none shared (the kernel hash holds root-based include paths and the compiler
+  path: kernel.cpp:932-940, build.cpp:704-720; nothing from the host library).
+- No compile-only warm route for build-91b739f8f40b: the prewarm tool writes to the recorded hash dir with the
+  recorded build-state hash (kernel_prewarm.cpp:895, 295-299), so it only replays recipes compiled under the same
+  root. A capture-first arm wholly under the 91b root needs about 2670 never-compiled kernels (0.245 s each in job
+  334, maybe more): cannot end by itself inside 570 s.
+- The builds differ (git, build inputs) in 4 host files of tt_metal/distributed and the dispatch kernel
+  cq_dispatch_subordinate.cpp, which every job compiles from KP (= the head's kernel sources). On the box
+  `diff -rq` of tt_metal/hw, tt_metal/api, tt_metal/hostdevcommon between the two roots: no difference. The
+  compiled firmware (tt_metal/pre-compiled, 1112 files) and runtime/hw/lib/*.o (9) differ in bytes (same sources,
+  each compiled under its own root; not looked into further).
+- So cell (a) "on its own build" runs as the hybrid cell `lxvs91`: tree 03e000630779, host libraries of
+  build-91b739f8f40b (LD_LIBRARY_PATH, PYTHONPATH), TT_METAL_HOME = build-a29b7b89691c (compiler, includes,
+  firmware, warm cache). job1916.sh has a 10th argument for that kernel root (restaged at `$Q/bin`). Coordinator
+  told at 15:02 PST (plain note): I count lxvs91 as the voice cell on the landing head, for the landing and the
+  serve line, unless it says no.
+
+Detached lanes (run folder /home/smarton/fasth3/tt-metal/tt-project/state/runs/7522):
+- `t1916-chain5` (chain.sh): lxvt (job 360, ran from 14:55 PST), lxfl, lxtext, flfl, fltext, eros -> proof.log
+- `t1916-lane2` (lane2.sh): lxvs91 -> proof91.log, rows/lxvs91.jsonl (with `JIT cache stats` lines: the first
+  arm must show hits near 4976/4976; many misses would mean the hybrid did not hit the warm cache); then
+  `time.sh sec first 4` -> rows/sec.jsonl
+- `t1916-lane3` (lane3.sh): eros, fltext, flfl (from the end; chain.sh skips cells with rows/<tag>.ok) -> proof3.log
+A lane stops at a job that does not end rc 0 or a cell that is not byte-equal (spec: stop, land nothing, report).
+
+Coordinator update 14:53 PST (acked): after `ttp push`, and only when the voice cell passed on the exact landing
+head on its own build, move the serve line (line 1, `serve:`, of /home/smarton/fasth3/private/serve/LTX-RT-SERVE.txt,
+keep the form) to the landed commit; a note starting `ROWS serve line:` under 900 characters; name the new serve
+line in the serving note (thread 2b6c5549fcdfea25). If task 1891's hang fix (models/tt_dit/layers/audio_ops.py;
+told for about 16:00 PST, latest 16:45 PST) reaches ltx-rt first: rebase onto it, cells already passed stand
+where its file is not on their path, and the final voice cell runs on the exact landing head (so: restage the
+new head's tree, resend lxvs91 with the new sha under a new tag; a new build key means a new build of the host
+libraries on the box first, `fasth3-build --key`). If the serve line cannot be moved, say so in the hand-off.
+
+### Next step at the wake
+1. Read proof.log, proof91.log, proof3.log, rows/sec.jsonl and the three `.rc` files. Any FAIL: stop, report rows.
+2. Box hours for each finished job (`fasth3-box-hours add yyz2-d30u08 1916 <s> "<what>"`; done: 334, 355).
+3. Seconds: N against O from rows/sec.jsonl; over 0.05 s a clip -> `time.sh sec2 first,tabfirst 3`.
+4. `git fetch origin ltx-rt`; moved with audio_ops.py -> rebase the land branch, host tests, review lane note,
+   restage, rerun the voice cell on the new head. Else: note to ltx-rt-mac (`--reply e507442db34a726d`), copy
+   tt-project/t1916/ponytail-03e000630779.json to `$TTP_RUN_DIR/ponytail.json`, `ttp push --detach` from the land
+   branch, then: `landed:` note, serve line + `ROWS serve line:` note, serving note (`--reply 2b6c5549fcdfea25`,
+   per kind, device row / by code, commit, seconds, the serve line; never the load key), `ROWS set-up fix: ...`
+   with each cell's build, obligation receipts o939 and o942, result.json (`done`, `no_push`).
+5. Times word in chat: on ltx-rt about 17:15 PST, latest 18:00 PST; a slip -> `ROWS set-up fix, times: ...` at once.

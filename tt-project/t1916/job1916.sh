@@ -1,7 +1,7 @@
 #!/bin/bash
 # t1916 job (task 1908's job1908.sh with its folder changed; the driver is task 1908's, unchanged) on yyz2-d30u08 (through the broker only): one clip per arm, each arm a process of its own, with block 0's
 # first norm of forward 0 dumped on every chip (drive1908.py).
-# usage: job1916.sh <tree dir> <sha12> <build dir> <arms> [req: voice|fl|text] [mesh: tree|serving] [model: lx|flash] [big: 1|0] [trace_denoise: 0|1]
+# usage: job1916.sh <tree dir> <sha12> <build dir> <arms> [req: voice|fl|text] [mesh: tree|serving] [model: lx|flash] [big: 1|0] [trace_denoise: 0|1] [kernel root build dir]
 # arms: lazy (transformer, then the clip), first (audio decode traces captured before the first forward), lazy0 and first0
 #   (the same with MINIMAX_H3_ADALN_PRECOMPUTE=0), tabfirst (AdaLN tables allocated, then as first),
 #   first32 (first with the fix prototype: the prepared AdaLN rows projected 32 a call).
@@ -12,11 +12,15 @@ T=/mnt/raid/smarton/fasth3-d30u08; Q=$T/t1916
 # (the trees differ in one dispatch kernel only, cq_dispatch_subordinate.cpp; the build is the same for both).
 KP=$T/t1908/tree-c1386094baad
 W=${1:?tree}; WANT=${2:?sha}; B=${3:?build}; ARMS=${4:-lazy,first}; REQ=${5:-voice}; MESH=${6:-tree}; MODEL=${7:-lx}; BIG=${8:-1}; TRACE=${9:-0}
+# 10th argument: the build root the kernels are compiled under (compiler, includes, firmware), when it is not the
+# build whose host libraries run: a build with a cold kernel cache then runs on the warm cache of a build whose
+# kernel-side files are the same
+HB=${10:-$B}
 DRV=$Q/bin/drive1908.py; IN=$Q/in
 LORA=$T/models/lightx2v-h3-turbo/minimax_h3_ref2v_turbo_4step_v1.0_768p_bf16.safetensors
 [ "${5:-voice}" = voice ] || LORA=$T/models/lightx2v-h3-turbo/minimax_h3_fl2v_turbo_4step_v1.3_768p_bf16.safetensors  # as served for t2va
 [ "$(hostname -s)" = bh-glx-803-d30u08 ] || { echo "job1916: not yyz2-d30u08; nothing opened"; exit 75; }
-for f in $DRV $IN/male0.wav $IN/first.jpg $IN/last.jpg $IN/prompt.txt $W/COMMIT $W/pytest.ini $B/build_Release/lib \
+for f in $DRV $IN/male0.wav $IN/first.jpg $IN/last.jpg $IN/prompt.txt $W/COMMIT $W/pytest.ini $B/build_Release/lib $HB/tt_metal $HB/runtime \
   $LORA $T/models/minimax-h3/text_encoder $T/models/minimax-h3/vae $T/models/minimax-h3/audio_vae $T/venv/bin/python; do
   [ -e $f ] || { echo "job1916: missing $f; nothing opened"; exit 75; }
 done
@@ -26,6 +30,7 @@ if [ -n "${TT_VISIBLE_DEVICES+x}" ]; then
   [ -n "$TT_VISIBLE_DEVICES" ] || { echo "job1916: devices are masked here; nothing opened"; exit 75; }
   MASK="TT_VISIBLE_DEVICES=$TT_VISIBLE_DEVICES"
 else MASK=; fi
+echo "job1916: host libraries $B, kernel root $HB, kernel sources $KP"
 NOW=$(date +%s); DL=$((${BROKER_JOB_DEADLINE:-$((NOW + 540))} - 30)); left=$((DL - NOW))
 [ $left -ge 200 ] || { echo "job1916: only $left s left; nothing opened"; exit 75; }
 O=$Q/out/${BROKER_JOB_TAG:-run}; mkdir -p $O $Q/cwd $Q/home $T/tmp/job; rm -f $O/stop
@@ -58,7 +63,7 @@ for ARM in $(echo $ARMS | tr , " "); do
   rm -f $O/failed-$ARM $O/done-$ARM  # a resend of a tag starts each arm clean (c3: a stale failed-lazy failed the rerun)
   RUNLOG=$O/run-$ARM-$(TZ=America/Los_Angeles date +%m%d-%H%M%S).log
   (cd $Q/cwd && exec env -i PATH=$T/venv/bin:/usr/local/bin:/usr/bin:/bin HOME=$Q/home TMPDIR=$T/tmp/job LANG=C.UTF-8 \
-    LD_LIBRARY_PATH=$B/build_Release/lib TT_METAL_HOME=$B TT_METAL_KERNEL_PATH=$KP PYTHONPATH=$W:$B/ttnn:$B/tools PYTHONDONTWRITEBYTECODE=1 \
+    LD_LIBRARY_PATH=$B/build_Release/lib TT_METAL_HOME=$HB TT_METAL_KERNEL_PATH=$KP PYTHONPATH=$W:$B/ttnn:$B/tools PYTHONDONTWRITEBYTECODE=1 \
     HF_HUB_OFFLINE=1 TT_METAL_CACHE=$T/cache/jit TT_DIT_CACHE_DIR=$T/cache/dit $MASK \
     MINIMAX_H3_MODEL_PATH=$T/models/minimax-h3 MINIMAX_H3_DYNAMIC_LENGTH=0 LTX_TRACED=1 H3_SOL_ATTN=0 \
     $MENV TT_DIT_HOST_WEIGHT_CACHE=1 \
