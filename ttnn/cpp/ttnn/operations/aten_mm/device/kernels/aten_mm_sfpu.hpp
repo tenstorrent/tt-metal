@@ -69,22 +69,24 @@ inline void aten_mm_gelu_bf16() {
     }
 }
 
-// The polynomial gelu (the default; ATEN_MM_GELU_POLY=0 keeps the exact body above): gelu(x) = x / 2 + |x| zc P(zc^2),
-// zc = min(|x|, 4), P a degree-6 least-squares fit of (Phi(x) - 1/2) / x in u = x^2 on [0, 4] (float32 coefficients,
-// the three lowest in the programmable constants). Beyond 4, Phi is taken as Phi(4): gelu(x) = x Phi(4) for x > 4 and
-// x (1 - Phi(4)) below -4, 3.2e-5 |x| off. Against torch's erf form (float64) at most 1.3e-3 off for |x| <= 6 (2.2e-3
-// to 10); after the bfloat16 rounding its relative RMS error on [-6, 6] is 1.73e-3, the erf form's own rounding 1.71e-3.
-// It gives up the exact body's one-ULP agreement (a few bfloat16 ULPs in the negative tail, where gelu is ~0) for
-// fewer SFPU instructions per row: the epilogue's gelu cost (aten_mm with gelu against without, HiFi3 / HiFi2) on
-// BGE-M3's [4096, 1024] -> 4096 32.7 -> 11.1 / 90.0 -> 11.2 us, ViT-Base's [10, 197, 768] -> 3072 32.2 -> 5.4 /
-// 44.3 -> 7.3, Whisper's encoder [1500, 1280] -> 5120 88.5 -> 43.7 / 79.5 -> 32.1, output PCC and relative RMS against
-// float64 unchanged (degree 5 at zc <= 3.5 and degree 7 measured within 1-5 us of it).
+// The polynomial gelu (the default; ATEN_MM_GELU_POLY=0 keeps the exact body above, a compile-time define of this
+// header, not an environment variable): gelu(x) = x / 2 + |x| t, t = min(zc P(zc^2), 1/2), zc = min(|x|, 4), P of
+// degree 6 in u = x^2 fitting erf(x / sqrt 2) / 2 on [0, 4] for the least gelu error (iteratively reweighted least
+// squares, float32 coefficients, the three lowest in the programmable constants) with 4 P(16) >= 1/2. So |x| >= 4
+// gives t = 1/2 exactly: relu(x) (0 at and below -4, x at and above 4; torch's gelu is within 1.27e-4 of that there).
+// Against torch's erf form (float64) at most 1.97e-4 off anywhere (on [-4, -2.5] too); after the bfloat16 rounding its
+// relative RMS error on [-6, 6] is 6.75e-4, the erf form's own rounding 6.73e-4. (The first fit, unconstrained, had
+// 4 P(16) = 0.500215: +2.15e-4 |x| for x < -4 where gelu is ~0, +0.0137 at -64, and 9.9e-4 off on [-4, -2.5].)
+// It gives up the exact body's one-ULP agreement for fewer SFPU instructions per row: the epilogue's gelu cost (aten_mm
+// with gelu against without, HiFi3 / HiFi2) on BGE-M3's [4096, 1024] -> 4096 32.7 -> 11.1 / 90.0 -> 11.2 us,
+// ViT-Base's [10, 197, 768] -> 3072 32.2 -> 5.4 / 44.3 -> 7.3, Whisper's encoder [1500, 1280] -> 5120 88.5 -> 43.7 /
+// 79.5 -> 32.1 (measured with the first fit; the clamp adds one SFPU min per row).
 #ifndef ATEN_MM_GELU_POLY
 #define ATEN_MM_GELU_POLY 1
 #endif
 constexpr float ATEN_MM_GP_C = 4.0f;
-constexpr float ATEN_MM_GP_K[7] = {3.989090323e-01f, -6.609299034e-02f, 9.475371800e-03f, -9.580691694e-04f,
-                                   6.253521133e-05f, -2.313150844e-06f, 3.632280254e-08f};
+constexpr float ATEN_MM_GP_K[7] = {3.978745937e-01f, -6.455101073e-02f, 8.759543300e-03f, -8.109771879e-04f,
+                                   4.761416130e-05f, -1.580443381e-06f, 2.241339203e-08f};
 constexpr int ATEN_MM_GP_N = static_cast<int>(sizeof(ATEN_MM_GP_K) / sizeof(float)) - 1;
 
 inline void aten_mm_gelu_poly_init() {
@@ -109,7 +111,7 @@ inline void aten_mm_gelu_poly() {
         p = p * u + sfpi::vConstFloatPrgm2;
         p = p * u + sfpi::vConstFloatPrgm1;
         p = p * u + sfpi::vConstFloatPrgm0;
-        sfpi::vFloat t = zc * p;
+        sfpi::vFloat t = sfpi::min(zc * p, 0.5f);  // 1/2 from |x| = 4 on: relu(x)
         sfpi::dst_reg[0] = x * 0.5f + z * t;
         sfpi::dst_reg++;
     }
