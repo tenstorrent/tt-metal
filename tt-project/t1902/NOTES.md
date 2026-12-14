@@ -29,3 +29,23 @@ module) to say which shape moved, replies to cfc436bdf20ece2b, `ROWS voice encod
   (bin/ with drive1902.py, drive1842.py and vae_audio_mod.py copied from `../t1886/bin/`, job.env, cwd/, home/, out/, in/),
   ledger entry, then ONE job: `send.sh run yyz2-d30u08 1902 loc1 570 ...` under `ttp detach t1902-job`. Tell ltx-rt-mac when sent.
 - The job is NOT sent yet.
+
+## 09:23 PST: launcher written, staged, import check passed; job NOT sent yet
+
+- `box/flash1902.sh` (launcher, exit 0 done / 6 failed / 7 stopped / 75 nothing opened) and `box/dry1902.sh` (CPU-only
+  `pytest --collect-only`, devices hidden) written. Driver has the lineage patch.
+- Staged on yyz2-d30u08 in `/mnt/raid/smarton/fasth3-d30u08/t1902/` (`bin/drive1902.py` b71c6d48, `bin/drive1842.py`
+  873c0df3, `bin/vae_audio_mod.py` 0a32808a, `bin/flash1902.sh` d7044edf, `in/randn60800.pt` b336dded, `job.env`,
+  `flash1902.sha256` over those five). Change ledger entry #10507 (undo: rm -rf of that folder).
+  If a staged file is edited: copy it again and regenerate `flash1902.sha256`.
+- Import check on the box (no device): 1 test collected in 2.8 s, the provenance row is written before the device
+  opens (`out/dry/loc.jsonl`): native libs with sha256 (_ttnn.so 89cf6c99, _ttnncpp.so cfa142c5, libtt_metal.so
+  bbe81fce, libtt-umd, libtt_stl, libtracy), modules from tree-0ef5cfaa8ead, weights safetensors 52c59e67 (605429340
+  bytes), config 9a3c645f, encoder cache digest 5f56e40c over 175 files; the cache folder records no source weights
+  (`cache_dict.json` is `{"format": 1}`), so lineage is the driver's bias comparison at the job's end.
+- Next: read the broker queue (`ssh yyz2-d30u08 tt-device-mcp status | head`); when short and no job of tasks
+  1891/1896/1899 waits, send ONE job:
+  `ttp detach t1902-job --idle-ok "waits on the yyz2-d30u08 broker" --step none -- tt-project/harness/templates/broker-box/send.sh run yyz2-d30u08 1902 loc1 570 "<what>" -- bash /mnt/raid/smarton/fasth3-d30u08/t1902/bin/flash1902.sh loc1`
+  then tell ltx-rt-mac it is sent (`ttp note --reply cfc436bdf20ece2b`). After it: fetch `out/loc1/loc.jsonl`, the run
+  log and the needed tensors to `/home/smarton/fasth3/data/t1902/`, name the first differing layer, CPU check of that
+  layer, rows to ltx-rt-mac, `ROWS voice encode first layer:` note, result.json.

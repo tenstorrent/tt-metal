@@ -68,7 +68,7 @@ def dir_digest(folder):  # sha256 over the sorted lines "<sha256>  <size>  <rela
         size += st.st_size
         newest = max(newest, int(st.st_mtime))
         if p.suffix.lower() in (".json", ".txt", ".yaml", ".yml", ".meta", ".md"):
-            other.append({"file": rel, "head": p.read_text(errors="replace")[:400]})
+            other.append({"file": rel, "head": p.read_text(errors="replace")[:2000]})
     text = "\n".join(lines) + "\n"
     return {"folder": str(folder), "digest": hashlib.sha256(text.encode()).hexdigest(), "files": len(lines),
             "bytes": size, "newest_mtime": newest, "source_recorded": other or None}, text
@@ -154,7 +154,7 @@ sys.modules["drive1808_base"] = d
 _spec.loader.exec_module(d)  # its own asserts raise here, before the device opens
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import ttnn  # noqa: E402
-from safetensors.torch import load_file  # noqa: E402, F401
+from safetensors.torch import load_file  # noqa: E402
 
 from models.tt_dit.layers import audio_ops  # noqa: E402
 from models.tt_dit.models.audio_vae.minimax_h3 import encoder_minimax_h3_audio as enc_mod  # noqa: E402
@@ -186,6 +186,37 @@ def loaded_modules():  # every loaded python file of the tree and of ttnn, as on
     text = "\n".join(lines) + "\n"
     (ROOT / "loaded-modules.sha256").write_text(text)
     return {"files": len(lines), "digest": hashlib.sha256(text.encode()).hexdigest(), "list": "loaded-modules.sha256"}
+
+
+def lineage(cache_dir, state):  # best effort: the cache's bias tensors against the source weights, bit for bit
+    row = {"kind": "lineage", "cache": str(cache_dir), "what": "cache *.bias.tensorbin against the safetensors key of "
+           "the same name (or the one key that ends with it); padding past the source length must be zero"}
+    equal, differ, unmatched, errors, examples = 0, 0, 0, 0, []
+    for p in sorted(Path(cache_dir).rglob("*.bias.tensorbin")):
+        stem = p.name[: -len(".tensorbin")]
+        keys = [k for k in state if k == stem or k.endswith("." + stem)]
+        if len(keys) != 1:
+            unmatched += 1
+            continue
+        try:
+            t = ttnn.load_tensor(str(p))
+            try:
+                shards = ttnn.get_device_tensors(t)
+            except Exception:  # noqa: BLE001
+                shards = [t]
+            v = ttnn.to_torch(shards[0]).float().flatten()
+            ref = state[keys[0]].float().flatten()
+            ok = len(v) >= len(ref) and bool(torch.equal(v[: len(ref)], ref)) and not bool(v[len(ref):].any())
+            equal, differ = equal + ok, differ + (not ok)
+            if not ok and len(examples) < 4:
+                examples.append({"file": p.name, "key": keys[0], "cache_len": len(v), "source_len": len(ref),
+                                 "max_abs": float((v[: len(ref)] - ref).abs().max()) if len(v) >= len(ref) else None})
+        except Exception as exc:  # noqa: BLE001
+            errors += 1
+            if len(examples) < 4:
+                examples.append({"file": p.name, "error": repr(exc)[:160]})
+    row.update(bias_files_equal=equal, differing=differ, no_single_source_key=unmatched, errors=errors, examples=examples)
+    return row
 
 
 class Tap:
@@ -501,6 +532,14 @@ def test_t1902loc(mesh_device):
         if STOP:
             break
         save(tap)
+    if not STOP and left() > 20:
+        try:
+            state = load_file(str(_vae / "diffusion_pytorch_model.safetensors"))
+            for p in _cache_dirs:
+                put(lineage(p, state))
+            del state
+        except Exception as exc:  # noqa: BLE001
+            put({"kind": "lineage", "error": repr(exc)[:300]})
     end = []
     for p in _cache_dirs:
         row, text = dir_digest(p)
