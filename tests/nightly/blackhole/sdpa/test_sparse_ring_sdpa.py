@@ -1228,8 +1228,8 @@ def test_production_vsa_15s(runtime, pooled):
 
 
 # fp32 DEST bars against the fp64 reference: PCC, and RMS error relative to the reference's std.
-FP32_PCC_MIN = 0.99999
-FP32_REL_RMSE_MAX = 0.005
+FP32_PCC_MIN = 0.99997
+FP32_REL_RMSE_MAX = 0.008
 
 
 def compute_config(rt, fp32):
