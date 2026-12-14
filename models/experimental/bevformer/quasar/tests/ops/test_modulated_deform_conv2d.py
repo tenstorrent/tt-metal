@@ -19,6 +19,7 @@ from models.experimental.bevformer.quasar.tt.tt_host_fallback import HOST_OPS
 CALLS = [
     # models/experimental/bevformer/quasar/tt/tt_modulated_deform_conv.py:82 x24
     pytest.param(
+        ["tt_modulated_deform_conv.py:82"],
         (
             T(
                 (1, 58, 100, 256),
@@ -86,6 +87,7 @@ CALLS = [
     ),
     # models/experimental/bevformer/quasar/tt/tt_modulated_deform_conv.py:82 x24
     pytest.param(
+        ["tt_modulated_deform_conv.py:82"],
         (
             T(
                 (1, 29, 50, 512),
@@ -155,8 +157,8 @@ CALLS = [
 
 
 @pytest.mark.parametrize("device_params", [{"l1_small_size": 32 * 1024}], indirect=True)
-@pytest.mark.parametrize("args, kwargs, device_error", CALLS)
-def test_modulated_deform_conv2d(device, args, kwargs, device_error):
-    if "modulated_deform_conv2d" in HOST_OPS:
-        pytest.skip("modulated_deform_conv2d is in BEVFORMER_HOST_OPS")
+@pytest.mark.parametrize("sites, args, kwargs, device_error", CALLS)
+def test_modulated_deform_conv2d(device, sites, args, kwargs, device_error):
+    if "modulated_deform_conv2d" in HOST_OPS or any(f"modulated_deform_conv2d@{site}" in HOST_OPS for site in sites):
+        pytest.skip("modulated_deform_conv2d or its call site is in BEVFORMER_HOST_OPS")
     check_call("modulated_deform_conv2d", device, args, kwargs, device_error)

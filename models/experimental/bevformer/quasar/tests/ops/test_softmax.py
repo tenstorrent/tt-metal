@@ -19,6 +19,7 @@ from models.experimental.bevformer.quasar.tt.tt_host_fallback import HOST_OPS
 CALLS = [
     # models/experimental/bevformer/quasar/tt/tt_ms_deformable_attention.py:85 x2
     pytest.param(
+        ["tt_ms_deformable_attention.py:85"],
         (
             T(
                 (640000, 4),
@@ -32,11 +33,12 @@ CALLS = [
             ),
         ),
         {"dim": -1, "memory_config": ttnn.DRAM_MEMORY_CONFIG},
-        "Quasar softmax: the last dimension (4) must be a multiple of 32 with no padded columns (padded 32)",
+        "KernelSpec 'reader' specifies 4 DM threads, but the target architecture does not support multi-threaded kernels",
         id="tt_ms_deformable_attention_85",
     ),
-    # models/experimental/bevformer/quasar/tt/tt_ms_deformable_attention.py:531 x2
+    # models/experimental/bevformer/quasar/tt/tt_ms_deformable_attention.py:532 x2
     pytest.param(
+        ["tt_ms_deformable_attention.py:532"],
         (
             T(
                 (6, 80128, 32),
@@ -51,10 +53,11 @@ CALLS = [
         ),
         {"dim": -1},
         "KernelSpec 'reader' specifies 4 DM threads, but the target architecture does not support multi-threaded kernels",
-        id="tt_ms_deformable_attention_531",
+        id="tt_ms_deformable_attention_532",
     ),
     # models/experimental/bevformer/quasar/tt/tt_ms_deformable_attention.py:85 x2
     pytest.param(
+        ["tt_ms_deformable_attention.py:85"],
         (
             T(
                 (7200, 4),
@@ -68,15 +71,15 @@ CALLS = [
             ),
         ),
         {"dim": -1, "memory_config": ttnn.DRAM_MEMORY_CONFIG},
-        "Quasar softmax: the last dimension (4) must be a multiple of 32 with no padded columns (padded 32)",
+        "KernelSpec 'reader' specifies 4 DM threads, but the target architecture does not support multi-threaded kernels",
         id="tt_ms_deformable_attention_85_2",
     ),
 ]
 
 
 @pytest.mark.parametrize("device_params", [{"l1_small_size": 32 * 1024}], indirect=True)
-@pytest.mark.parametrize("args, kwargs, device_error", CALLS)
-def test_softmax(device, args, kwargs, device_error):
-    if "softmax" in HOST_OPS:
-        pytest.skip("softmax is in BEVFORMER_HOST_OPS")
+@pytest.mark.parametrize("sites, args, kwargs, device_error", CALLS)
+def test_softmax(device, sites, args, kwargs, device_error):
+    if "softmax" in HOST_OPS or any(f"softmax@{site}" in HOST_OPS for site in sites):
+        pytest.skip("softmax or its call site is in BEVFORMER_HOST_OPS")
     check_call("softmax", device, args, kwargs, device_error)

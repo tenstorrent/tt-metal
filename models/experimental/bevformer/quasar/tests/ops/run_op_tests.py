@@ -18,6 +18,7 @@ usage: python run_op_tests.py [pytest args, e.g. -k softmax]
 
 import collections
 import datetime
+import fcntl
 import functools
 import importlib
 import json
@@ -28,6 +29,7 @@ import sys
 import tempfile
 import threading
 import time
+import zlib
 
 import pytest
 
@@ -137,14 +139,22 @@ class _Results:
         self.save()
 
     def save(self, report=True):
-        cases = {**self._saved(), **self.updates}
-        self.cases = {nodeid: case for nodeid, case in cases.items() if _generated(nodeid)}
-        with open(self.state, "w") as stream:
-            json.dump(self.cases, stream, indent=0, sort_keys=True)
-            stream.write("\n")
-        if report:
-            with open(os.path.join(HERE, f"STATUS_{self.platform}.md"), "w") as stream:
-                stream.write(_report(self))
+        # Runs of other cases at the same time save too: the lock keeps one from writing over a result
+        # another saved between its read and its write, and the rename lets a reader see only a whole file.
+        lock = os.path.join(tempfile.gettempdir(), f"op_tests_{zlib.crc32(self.state.encode()):08x}.lock")
+        with open(lock, "w") as held:
+            fcntl.flock(held, fcntl.LOCK_EX)
+            cases = {**self._saved(), **self.updates}
+            self.cases = {nodeid: case for nodeid, case in cases.items() if _generated(nodeid)}
+            with open(self.state + ".tmp", "w") as stream:
+                json.dump(self.cases, stream, indent=0, sort_keys=True)
+                stream.write("\n")
+            os.replace(self.state + ".tmp", self.state)
+            if report:
+                md = os.path.join(HERE, f"STATUS_{self.platform}.md")
+                with open(md + ".tmp", "w") as stream:
+                    stream.write(_report(self))
+                os.replace(md + ".tmp", md)
 
 
 def _simulator():
@@ -237,9 +247,42 @@ def _why(message):
     return message.split("\nbacktrace:")[0].replace(_ROOT, "").strip()
 
 
-def _cell(text):
+def _cell(text, limit=300):
     text = " ".join(str(text).split()).replace("|", "\\|")
-    return text if len(text) <= 300 else text[:297] + "..."
+    return text if len(text) <= limit else text[: limit - 3] + "..."
+
+
+# Where the cause of a failure lies: who fixes it.
+AREAS = ("ttsim", "ttnn op", "LLK", "tt-metal runtime", "port")
+
+
+@functools.cache
+def _triage():
+    """The diagnosed failures in triage.json beside this file. A diagnosis takes evidence the error text does
+    not hold (a bisect, the simulator's check, the op's source), so the entries are written by hand; a failure
+    no entry matches is untriaged."""
+    path = os.path.join(HERE, "triage.json")
+    if not os.path.exists(path):
+        return []
+    with open(path) as stream:
+        entries = json.load(stream)
+    for entry in entries:
+        if entry["area"] not in AREAS:
+            raise ValueError(f"{path}: area {entry['area']!r} is not one of {AREAS}")
+    return entries
+
+
+def _diagnosis(platform, op, device_op, case, why):
+    """The area and the cause and fix of the first entry of triage.json whose platform, op, case and error
+    pattern the failure matches; an entry gives only the keys it matches on."""
+    for entry in _triage():
+        if entry.get("platform", platform) != platform or entry.get("case", case) != case:
+            continue
+        if entry.get("op", op) not in (op, device_op) or not re.search(entry.get("error", ""), why):
+            continue
+        area = entry["area"] if entry.get("verified") else f"{entry['area']} (suspected)"
+        return area, f"{entry['cause']} Fix: {entry['fix']}"
+    return "untriaged", ""
 
 
 def _report(results):
@@ -295,20 +338,59 @@ def _report(results):
         if outcome in ("failed", "xfail", "not run")
     )
     if not_passed:
+        diagnoses = {
+            nodeid: _diagnosis(results.platform, _case(nodeid)[0], op, case, why)
+            for op, case, nodeid, outcome, why in not_passed
+        }
+        # One row per cause, so each fix and its owner show once, with every case it would fix.
+        by_cause = collections.defaultdict(list)
+        for op, case, nodeid, outcome, why in not_passed:
+            by_cause[diagnoses[nodeid]].append(_case(nodeid)[0])
+
+        def rank(diagnosis):
+            area = diagnosis[0]
+            base = area.removesuffix(" (suspected)")
+            return (AREAS.index(base) if base in AREAS else len(AREAS), base != area, -len(by_cause[diagnosis]))
+
+        causes = sorted(by_cause, key=rank)
+        number = {diagnosis: n for n, diagnosis in enumerate(causes, 1)}
         lines += [
             "",
-            "Failed, xfail and not run cases. The case links to its pytest.param, the call site to the model line"
-            " it records; why is the device error or the mismatch:",
+            "## Triage",
             "",
-            "| op | case | call site | result | why |",
+            "The causes of the failed, xfail and not run cases, one row each, with the cases it covers. Area is"
+            " where the cause lies, and so who fixes it: "
+            + ", ".join(AREAS)
+            + "; from [triage.json](triage.json), untriaged where no entry matches, suspected where an entry is"
+            " not verified ([README, Triage](README.md#triage)).",
+            "",
+            "| # | area | cases | ops | cause and fix |",
             "|---|---|---|---|---|",
+        ]
+        lines += [
+            f"| {number[d]} | {d[0]} | {len(by_cause[d])} | {', '.join(sorted(set(by_cause[d])))} |"
+            f" {_cell(d[1], 2000) or 'not diagnosed yet'} |"
+            for d in causes
+        ]
+        lines += [
+            "",
+            "## Cases",
+            "",
+            "Failed, xfail and not run cases. The case links to its pytest.param, the call site to the model line"
+            " it records; why is the device error or the mismatch; # is the cause's row in Triage.",
+            "",
+            "| op | case | call site | result | why | area | # |",
+            "|---|---|---|---|---|---|---|",
         ]
         for op, case, nodeid, outcome, why in not_passed:
             test_file = os.path.basename(nodeid.split("::")[0])
             line, sites = _case_param(test_file, case)
             case_cell = _link(case, os.path.join(HERE, test_file), line) if line else case
             sites_cell = ", ".join(_site_link(site) for site in sites)
-            lines.append(f"| {op} | {case_cell} | {sites_cell} | {outcome} | {_cell(why)} |")
+            area = diagnoses[nodeid][0]
+            lines.append(
+                f"| {op} | {case_cell} | {sites_cell} | {outcome} | {_cell(why)} | {area} | {number[diagnoses[nodeid]]} |"
+            )
     return "\n".join(lines) + "\n"
 
 
@@ -316,7 +398,11 @@ def _child(platform, pytest_args):
     results = _Results(platform, pytest_args)
     deselect = [arg for nodeid in sorted(results.ran) for arg in ("--deselect", nodeid)]
     # pytest-benchmark runs `git describe --dirty` at startup, which scans the whole work tree.
-    return pytest.main(["-q", "-rfx", "-p", "no:benchmark", HERE, *pytest_args, *deselect], plugins=[results])
+    plugins_off = ["-p", "no:benchmark"]
+    if _CASE_TIMEOUT:
+        # The watchdog limits a case; pytest-timeout's shorter limit (pytest.ini) would fail a slow case first.
+        plugins_off += ["-p", "no:timeout"]
+    return pytest.main(["-q", "-rfx", *plugins_off, HERE, *pytest_args, *deselect], plugins=[results])
 
 
 def _watch(child, running, hung):

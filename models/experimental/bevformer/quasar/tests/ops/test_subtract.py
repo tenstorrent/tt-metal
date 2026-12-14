@@ -19,6 +19,7 @@ from models.experimental.bevformer.quasar.tt.tt_host_fallback import HOST_OPS
 CALLS = [
     # models/experimental/bevformer/quasar/tt/tt_spatial_cross_attention.py:319 x2
     pytest.param(
+        ["tt_spatial_cross_attention.py:319"],
         (
             T(
                 (1, 1, 6, 40000),
@@ -29,6 +30,7 @@ CALLS = [
                 high=9885.0,
                 mean=3843.0,
                 std=3229.0,
+                integral=True,
             ),
             1.0,
         ),
@@ -38,6 +40,7 @@ CALLS = [
     ),
     # models/experimental/bevformer/quasar/tt/tt_spatial_cross_attention.py:355 x2
     pytest.param(
+        ["tt_spatial_cross_attention.py:355"],
         (
             T(
                 (1, 1, 6, 40000),
@@ -54,6 +57,7 @@ CALLS = [
     ),
     # models/experimental/bevformer/quasar/tt/tt_spatial_cross_attention.py:356 x2
     pytest.param(
+        ["tt_spatial_cross_attention.py:356"],
         (
             T(
                 (1, 1, 6, 40000),
@@ -64,6 +68,7 @@ CALLS = [
                 high=57273.0,
                 mean=28880.0,
                 std=17560.0,
+                integral=True,
             ),
             T(
                 (1, 1, 1, 40000),
@@ -79,6 +84,7 @@ CALLS = [
     ),
     # models/experimental/bevformer/quasar/tt/tt_nms_free_coder.py:194 x2
     pytest.param(
+        ["tt_nms_free_coder.py:194"],
         (
             T((1, 1, 1, 1), ttnn.DataType.FLOAT32, ttnn.Layout.TILE, ttnn.DRAM_MEMORY_CONFIG, choices=[0.74609375]),
             T(
@@ -95,6 +101,7 @@ CALLS = [
     ),
     # models/experimental/bevformer/quasar/tt/tt_nms_free_coder.py:279 x2
     pytest.param(
+        ["tt_nms_free_coder.py:279"],
         (
             T(
                 (1, 1, 1, 9000),
@@ -114,6 +121,7 @@ CALLS = [
     ),
     # models/experimental/bevformer/quasar/tt/tt_nms_free_coder.py:85 x4
     pytest.param(
+        ["tt_nms_free_coder.py:85"],
         (
             T(
                 (1, 1, 9024, 32),
@@ -142,6 +150,7 @@ CALLS = [
     ),
     # models/experimental/bevformer/quasar/tt/tt_nms_free_coder.py:85 x4
     pytest.param(
+        ["tt_nms_free_coder.py:85"],
         (
             T(
                 (1, 1, 928, 32),
@@ -170,6 +179,7 @@ CALLS = [
     ),
     # models/experimental/bevformer/quasar/tt/tt_nms_free_coder.py:344 x2
     pytest.param(
+        ["tt_nms_free_coder.py:344"],
         (
             T(
                 (1, 300, 1),
@@ -200,8 +210,8 @@ CALLS = [
 
 
 @pytest.mark.parametrize("device_params", [{"l1_small_size": 32 * 1024}], indirect=True)
-@pytest.mark.parametrize("args, kwargs, device_error", CALLS)
-def test_subtract(device, args, kwargs, device_error):
-    if "subtract" in HOST_OPS:
-        pytest.skip("subtract is in BEVFORMER_HOST_OPS")
+@pytest.mark.parametrize("sites, args, kwargs, device_error", CALLS)
+def test_subtract(device, sites, args, kwargs, device_error):
+    if "subtract" in HOST_OPS or any(f"subtract@{site}" in HOST_OPS for site in sites):
+        pytest.skip("subtract or its call site is in BEVFORMER_HOST_OPS")
     check_call("subtract", device, args, kwargs, device_error)

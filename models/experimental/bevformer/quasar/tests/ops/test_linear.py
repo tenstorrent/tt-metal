@@ -19,6 +19,7 @@ from models.experimental.bevformer.quasar.tt.tt_host_fallback import HOST_OPS
 CALLS = [
     # models/experimental/bevformer/quasar/tt/tt_common.py:608 x12
     pytest.param(
+        ["tt_common.py:608"],
         (
             T(
                 (1, 1, 92800, 64),
@@ -64,6 +65,7 @@ CALLS = [
     ),
     # models/experimental/bevformer/quasar/tt/tt_common.py:608 x36
     pytest.param(
+        ["tt_common.py:608"],
         (
             T(
                 (1, 1, 92800, 64),
@@ -109,6 +111,7 @@ CALLS = [
     ),
     # models/experimental/bevformer/quasar/tt/tt_common.py:608 x12
     pytest.param(
+        ["tt_common.py:608"],
         (
             T(
                 (1, 1, 92800, 256),
@@ -154,6 +157,7 @@ CALLS = [
     ),
     # models/experimental/bevformer/quasar/tt/tt_common.py:608 x12
     pytest.param(
+        ["tt_common.py:608"],
         (
             T(
                 (1, 1, 23200, 256),
@@ -199,6 +203,7 @@ CALLS = [
     ),
     # models/experimental/bevformer/quasar/tt/tt_common.py:608 x12
     pytest.param(
+        ["tt_common.py:608"],
         (
             T(
                 (1, 1, 23200, 256),
@@ -244,6 +249,7 @@ CALLS = [
     ),
     # models/experimental/bevformer/quasar/tt/tt_common.py:608 x24
     pytest.param(
+        ["tt_common.py:608"],
         (
             T(
                 (1, 1, 23200, 128),
@@ -289,6 +295,7 @@ CALLS = [
     ),
     # models/experimental/bevformer/quasar/tt/tt_common.py:608 x12
     pytest.param(
+        ["tt_common.py:608"],
         (
             T(
                 (1, 1, 23200, 512),
@@ -334,6 +341,7 @@ CALLS = [
     ),
     # models/experimental/bevformer/quasar/tt/tt_common.py:608 x12
     pytest.param(
+        ["tt_common.py:608"],
         (
             T(
                 (1, 1, 5800, 512),
@@ -381,6 +389,7 @@ CALLS = [
     ),
     # models/experimental/bevformer/quasar/tt/tt_common.py:608 x12
     pytest.param(
+        ["tt_common.py:608"],
         (
             T(
                 (1, 1, 5800, 512),
@@ -428,6 +437,7 @@ CALLS = [
     ),
     # models/experimental/bevformer/quasar/tt/tt_common.py:608 x24
     pytest.param(
+        ["tt_common.py:608"],
         (
             T(
                 (1, 1, 5800, 256),
@@ -475,6 +485,7 @@ CALLS = [
     ),
     # models/experimental/bevformer/quasar/tt/tt_common.py:608 x12
     pytest.param(
+        ["tt_common.py:608"],
         (
             T(
                 (1, 1, 5800, 1024),
@@ -522,6 +533,7 @@ CALLS = [
     ),
     # models/experimental/bevformer/quasar/tt/tt_common.py:608 x12
     pytest.param(
+        ["tt_common.py:608"],
         (
             T(
                 (1, 1, 1450, 1024),
@@ -569,6 +581,7 @@ CALLS = [
     ),
     # models/experimental/bevformer/quasar/tt/tt_common.py:617 x12
     pytest.param(
+        ["tt_common.py:617"],
         (
             T(
                 (1, 1, 1450, 1024),
@@ -615,6 +628,7 @@ CALLS = [
     ),
     # models/experimental/bevformer/quasar/tt/tt_common.py:617 x24
     pytest.param(
+        ["tt_common.py:617"],
         (
             T(
                 (1, 1, 1450, 512),
@@ -661,6 +675,7 @@ CALLS = [
     ),
     # models/experimental/bevformer/quasar/tt/tt_common.py:608 x12
     pytest.param(
+        ["tt_common.py:608"],
         (
             T(
                 (1, 1, 1450, 2048),
@@ -708,6 +723,7 @@ CALLS = [
     ),
     # models/experimental/bevformer/quasar/tt/tt_common.py:608 x12
     pytest.param(
+        ["tt_common.py:608"],
         (
             T(
                 (1, 1, 23200, 512),
@@ -755,6 +771,7 @@ CALLS = [
     ),
     # models/experimental/bevformer/quasar/tt/tt_common.py:608 x12
     pytest.param(
+        ["tt_common.py:608"],
         (
             T(
                 (1, 1, 5800, 1024),
@@ -802,6 +819,7 @@ CALLS = [
     ),
     # models/experimental/bevformer/quasar/tt/tt_common.py:608 x12
     pytest.param(
+        ["tt_common.py:608"],
         (
             T(
                 (1, 1, 1450, 2048),
@@ -849,6 +867,7 @@ CALLS = [
     ),
     # models/experimental/bevformer/quasar/tt/tt_common.py:222 x2
     pytest.param(
+        ["tt_common.py:222"],
         (
             T(
                 (1, 1, 18),
@@ -894,6 +913,7 @@ CALLS = [
     ),
     # models/experimental/bevformer/quasar/tt/tt_common.py:222 x2
     pytest.param(
+        ["tt_common.py:222"],
         (
             T(
                 (1, 1, 128),
@@ -939,6 +959,7 @@ CALLS = [
     ),
     # models/experimental/bevformer/quasar/tt/tt_common.py:222 x3
     pytest.param(
+        ["tt_common.py:222"],
         (
             T(
                 (1, 40000, 256),
@@ -975,6 +996,7 @@ CALLS = [
     ),
     # models/experimental/bevformer/quasar/tt/tt_common.py:222 x2
     pytest.param(
+        ["tt_common.py:222"],
         (
             T(
                 (1, 40000, 512),
@@ -1021,6 +1043,7 @@ CALLS = [
     ),
     # models/experimental/bevformer/quasar/tt/tt_common.py:222 x2
     pytest.param(
+        ["tt_common.py:222"],
         (
             T(
                 (1, 40000, 512),
@@ -1058,6 +1081,7 @@ CALLS = [
     ),
     # models/experimental/bevformer/quasar/tt/tt_common.py:222 x4
     pytest.param(
+        ["tt_common.py:222"],
         (
             T(
                 (1, 40000, 256),
@@ -1095,6 +1119,7 @@ CALLS = [
     ),
     # models/experimental/bevformer/quasar/tt/tt_common.py:222 x2
     pytest.param(
+        ["tt_common.py:222"],
         (
             T(
                 (6, 30825, 256),
@@ -1131,6 +1156,7 @@ CALLS = [
     ),
     # models/experimental/bevformer/quasar/tt/tt_common.py:222 x2
     pytest.param(
+        ["tt_common.py:222"],
         (
             T(
                 (6, 10016, 256),
@@ -1168,6 +1194,7 @@ CALLS = [
     ),
     # models/experimental/bevformer/quasar/tt/tt_common.py:222 x2
     pytest.param(
+        ["tt_common.py:222"],
         (
             T(
                 (6, 10016, 256),
@@ -1214,6 +1241,7 @@ CALLS = [
     ),
     # models/experimental/bevformer/quasar/tt/tt_common.py:222 x2
     pytest.param(
+        ["tt_common.py:222"],
         (
             T(
                 (1, 40000, 256),
@@ -1260,6 +1288,7 @@ CALLS = [
     ),
     # models/experimental/bevformer/quasar/tt/tt_common.py:222 x2
     pytest.param(
+        ["tt_common.py:222"],
         (
             T(
                 (1, 40000, 512),
@@ -1306,6 +1335,7 @@ CALLS = [
     ),
     # models/experimental/bevformer/quasar/tt/tt_common.py:144 x2
     pytest.param(
+        ["tt_common.py:144"],
         (
             T(
                 (1, 900, 256),
@@ -1344,6 +1374,7 @@ CALLS = [
     ),
     # models/experimental/bevformer/quasar/tt/tt_common.py:144 x8
     pytest.param(
+        ["tt_common.py:144"],
         (
             T(
                 (1, 900, 256),
@@ -1382,6 +1413,7 @@ CALLS = [
     ),
     # models/experimental/bevformer/quasar/tt/tt_common.py:222 x2
     pytest.param(
+        ["tt_common.py:222"],
         (
             T(
                 (1, 900, 256),
@@ -1419,6 +1451,7 @@ CALLS = [
     ),
     # models/experimental/bevformer/quasar/tt/tt_common.py:222 x2
     pytest.param(
+        ["tt_common.py:222"],
         (
             T(
                 (1, 900, 256),
@@ -1465,6 +1498,7 @@ CALLS = [
     ),
     # models/experimental/bevformer/quasar/tt/tt_common.py:222 x2
     pytest.param(
+        ["tt_common.py:222"],
         (
             T(
                 (1, 900, 256),
@@ -1501,6 +1535,7 @@ CALLS = [
     ),
     # models/experimental/bevformer/quasar/tt/tt_common.py:144 x2
     pytest.param(
+        ["tt_common.py:144"],
         (
             T(
                 (1, 900, 256),
@@ -1548,6 +1583,7 @@ CALLS = [
     ),
     # models/experimental/bevformer/quasar/tt/tt_common.py:144 x2
     pytest.param(
+        ["tt_common.py:144"],
         (
             T(
                 (1, 900, 512),
@@ -1595,6 +1631,7 @@ CALLS = [
     ),
     # models/experimental/bevformer/quasar/tt/tt_common.py:144 x4
     pytest.param(
+        ["tt_common.py:144"],
         (
             T(
                 (1, 900, 256),
@@ -1642,6 +1679,7 @@ CALLS = [
     ),
     # models/experimental/bevformer/quasar/tt/tt_common.py:144 x4
     pytest.param(
+        ["tt_common.py:144"],
         (
             T(
                 (1, 900, 256),
@@ -1689,6 +1727,7 @@ CALLS = [
     ),
     # models/experimental/bevformer/quasar/tt/tt_common.py:222 x1
     pytest.param(
+        ["tt_common.py:222"],
         (
             T(
                 (2, 40000, 256),
@@ -1727,8 +1766,8 @@ CALLS = [
 
 
 @pytest.mark.parametrize("device_params", [{"l1_small_size": 32 * 1024}], indirect=True)
-@pytest.mark.parametrize("args, kwargs, device_error", CALLS)
-def test_linear(device, args, kwargs, device_error):
-    if "linear" in HOST_OPS:
-        pytest.skip("linear is in BEVFORMER_HOST_OPS")
+@pytest.mark.parametrize("sites, args, kwargs, device_error", CALLS)
+def test_linear(device, sites, args, kwargs, device_error):
+    if "linear" in HOST_OPS or any(f"linear@{site}" in HOST_OPS for site in sites):
+        pytest.skip("linear or its call site is in BEVFORMER_HOST_OPS")
     check_call("linear", device, args, kwargs, device_error)

@@ -19,6 +19,7 @@ from models.experimental.bevformer.quasar.tt.tt_host_fallback import HOST_OPS
 CALLS = [
     # models/experimental/bevformer/quasar/tt/tt_resnet.py:1165 x12
     pytest.param(
+        ["tt_resnet.py:1165"],
         (
             T(
                 (1, 1, 1484800, 3),
@@ -56,6 +57,7 @@ CALLS = [
     ),
     # models/experimental/bevformer/quasar/tt/tt_head.py:105 x2
     pytest.param(
+        ["tt_head.py:105"],
         (
             T(
                 (1, 1, 900, 3),
@@ -93,6 +95,7 @@ CALLS = [
     ),
     # models/experimental/bevformer/quasar/tt/tt_nms_free_coder.py:201 x2
     pytest.param(
+        ["tt_nms_free_coder.py:201"],
         (
             T(
                 (1, 1, 1, 9000),
@@ -130,6 +133,7 @@ CALLS = [
     ),
     # models/experimental/bevformer/quasar/tt/tt_nms_free_coder.py:71 x2
     pytest.param(
+        ["tt_nms_free_coder.py:71"],
         (
             T(
                 (1, 1, 9000, 1),
@@ -167,6 +171,7 @@ CALLS = [
     ),
     # models/experimental/bevformer/quasar/tt/tt_nms_free_coder.py:230 x2
     pytest.param(
+        ["tt_nms_free_coder.py:230"],
         (
             T(
                 (1, 1, 1, 300),
@@ -204,6 +209,7 @@ CALLS = [
     ),
     # models/experimental/bevformer/quasar/tt/tt_nms_free_coder.py:71 x2
     pytest.param(
+        ["tt_nms_free_coder.py:71"],
         (
             T(
                 (1, 1, 900, 10),
@@ -243,8 +249,8 @@ CALLS = [
 
 
 @pytest.mark.parametrize("device_params", [{"l1_small_size": 32 * 1024}], indirect=True)
-@pytest.mark.parametrize("args, kwargs, device_error", CALLS)
-def test_pad(device, args, kwargs, device_error):
-    if "pad" in HOST_OPS:
-        pytest.skip("pad is in BEVFORMER_HOST_OPS")
+@pytest.mark.parametrize("sites, args, kwargs, device_error", CALLS)
+def test_pad(device, sites, args, kwargs, device_error):
+    if "pad" in HOST_OPS or any(f"pad@{site}" in HOST_OPS for site in sites):
+        pytest.skip("pad or its call site is in BEVFORMER_HOST_OPS")
     check_call("pad", device, args, kwargs, device_error)

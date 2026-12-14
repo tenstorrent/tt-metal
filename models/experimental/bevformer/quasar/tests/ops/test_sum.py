@@ -19,6 +19,7 @@ from models.experimental.bevformer.quasar.tt.tt_host_fallback import HOST_OPS
 CALLS = [
     # models/experimental/bevformer/quasar/tt/tt_spatial_cross_attention.py:236 x2
     pytest.param(
+        ["tt_spatial_cross_attention.py:236"],
         (T((6, 1, 40000, 4), ttnn.DataType.BFLOAT16, ttnn.Layout.TILE, ttnn.DRAM_MEMORY_CONFIG, choices=[0.0, 1.0]),),
         {"dim": -1, "keepdim": True},
         None,
@@ -26,6 +27,7 @@ CALLS = [
     ),
     # models/experimental/bevformer/quasar/tt/tt_spatial_cross_attention.py:242 x2
     pytest.param(
+        ["tt_spatial_cross_attention.py:242"],
         (T((1, 1, 6, 40000), ttnn.DataType.FLOAT32, ttnn.Layout.TILE, ttnn.DRAM_MEMORY_CONFIG, choices=[0.0, 1.0]),),
         {"dim": -1, "keepdim": True},
         None,
@@ -33,6 +35,7 @@ CALLS = [
     ),
     # models/experimental/bevformer/quasar/tt/tt_spatial_cross_attention.py:243 x2, models/experimental/bevformer/quasar/tt/tt_spatial_cross_attention.py:360 x4
     pytest.param(
+        ["tt_spatial_cross_attention.py:243", "tt_spatial_cross_attention.py:360"],
         (T((1, 1, 6, 40000), ttnn.DataType.FLOAT32, ttnn.Layout.TILE, ttnn.DRAM_MEMORY_CONFIG, choices=[0.0, 1.0]),),
         {"dim": -2, "keepdim": True},
         None,
@@ -40,6 +43,7 @@ CALLS = [
     ),
     # models/experimental/bevformer/quasar/tt/tt_spatial_cross_attention.py:370 x2
     pytest.param(
+        ["tt_spatial_cross_attention.py:370"],
         (T((6, 1, 40000, 1), ttnn.DataType.BFLOAT16, ttnn.Layout.TILE, ttnn.DRAM_MEMORY_CONFIG, choices=[0.0, 1.0]),),
         {"dim": 0, "keepdim": True},
         None,
@@ -47,6 +51,7 @@ CALLS = [
     ),
     # models/experimental/bevformer/quasar/tt/tt_nms_free_coder.py:208 x10
     pytest.param(
+        ["tt_nms_free_coder.py:208"],
         (T((1, 32, 288, 32), ttnn.DataType.FLOAT32, ttnn.Layout.TILE, ttnn.DRAM_MEMORY_CONFIG, choices=[0.0, 1.0]),),
         {
             "dim": [-2, -1],
@@ -60,6 +65,7 @@ CALLS = [
     ),
     # models/experimental/bevformer/quasar/tt/tt_nms_free_coder.py:218 x10
     pytest.param(
+        ["tt_nms_free_coder.py:218"],
         (T((1, 1, 1, 32), ttnn.DataType.FLOAT32, ttnn.Layout.TILE, ttnn.DRAM_MEMORY_CONFIG, choices=[0.0, 1.0]),),
         {
             "dim": -1,
@@ -73,6 +79,7 @@ CALLS = [
     ),
     # models/experimental/bevformer/quasar/tt/tt_nms_free_coder.py:233 x2
     pytest.param(
+        ["tt_nms_free_coder.py:233"],
         (T((1, 1, 320, 320), ttnn.DataType.FLOAT32, ttnn.Layout.TILE, ttnn.DRAM_MEMORY_CONFIG, choices=[0.0, 1.0]),),
         {
             "dim": -1,
@@ -88,8 +95,8 @@ CALLS = [
 
 
 @pytest.mark.parametrize("device_params", [{"l1_small_size": 32 * 1024}], indirect=True)
-@pytest.mark.parametrize("args, kwargs, device_error", CALLS)
-def test_sum(device, args, kwargs, device_error):
-    if "sum" in HOST_OPS:
-        pytest.skip("sum is in BEVFORMER_HOST_OPS")
+@pytest.mark.parametrize("sites, args, kwargs, device_error", CALLS)
+def test_sum(device, sites, args, kwargs, device_error):
+    if "sum" in HOST_OPS or any(f"sum@{site}" in HOST_OPS for site in sites):
+        pytest.skip("sum or its call site is in BEVFORMER_HOST_OPS")
     check_call("sum", device, args, kwargs, device_error)

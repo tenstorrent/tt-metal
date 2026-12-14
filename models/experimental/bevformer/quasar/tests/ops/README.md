@@ -10,6 +10,7 @@ one set of arguments, with no model around it.
 | `op_check.py` | What every case runs: makes the inputs, runs the op on the host and on the device, compares. |
 | `generate_op_tests.py` | Writes the `test_<op>.py` files from a recorded model run. |
 | `run_op_tests.py` | Runs the tests and writes the results to `STATUS_<platform>.md` ([Status](#status)). |
+| `triage.json` | The diagnosed failures: area, cause and fix, which the md shows per case ([Triage](#triage)). Written by hand, kept on regeneration. |
 
 A case holds the call's shapes, dtypes, layouts, memory configs and other arguments. Its inputs are
 drawn like the model's values: their mean, spread and range; masks and indices from their own values.
@@ -106,7 +107,40 @@ fixture does that between cases. A tt-device-mcp job has 25 minutes; split a lon
 `STATUS_<platform>.md`: [STATUS_blackhole.md](STATUS_blackhole.md), [STATUS_ttsim.md](STATUS_ttsim.md).
 A run updates the cases it runs, so `-k` parts add up, also when they run at the same time: each
 save writes the run's own cases over the json as it is on disk then. Delete the json to start over
-without regenerating. The md lists the counts per op and every failed, xfail or not run case with why; each op links to its test file, each case to its pytest.param and to the
-model line it was recorded at. Each case also keeps the device op it called (`ttnn.experimental.quasar.softmax`,
+without regenerating. The md lists the counts per op; the causes of the failed, xfail and not run
+cases, one row each with its area, the cases it covers and its fix ([Triage](#triage)); and every
+such case with why and its cause's row. Each op links to its test file, each case to its pytest.param
+and to the model line it was recorded at. Each case also keeps the device op it called (`ttnn.experimental.quasar.softmax`,
 `ttnn.concat`): `qttnn` takes the Quasar fork op where the build has one, so a rebase that adds a fork op
 moves its cases to it; the md names each op by the device op, so it shows which one a result belongs to.
+
+### Triage
+
+Each failed, xfail or not run case in the md has an area, where its cause lies and so who fixes it, and
+a cause and fix. They come from `triage.json` beside this file:
+
+| area | the cause lies in |
+|---|---|
+| ttsim | the simulator: it models the hardware wrongly or lacks the feature |
+| ttnn op | the op: its validation, program factory or kernels |
+| LLK | the compute primitives: unpack, math, pack, SFPU and their configuration |
+| tt-metal runtime | dataflow buffers, the NOC API, dispatch, device open and close |
+| port | this port: a host op, or test inputs unlike the model's |
+
+An entry matches a case on the keys it gives - `platform`, `op` (as `qttnn` names it or the device op),
+`case`, and `error`, a regular expression searched in the case's why - and gives `area`, `cause`, `fix`,
+`evidence` and `verified`. The first match wins, so a case-specific entry goes before a general one. An
+entry not `verified` shows its area as suspected; a case no entry matches is untriaged. The error text
+alone rarely decides the area, so diagnose a new failure before writing its entry:
+
+1. On ttsim, run the case again on the ttsim release `tt_metal/ttsim-version` names. If it passes there,
+   bisect ttsim between that tag and the build that failed: the first bad commit tells whether ttsim
+   broke or now models the hardware more strictly, which exposes a tt-metal bug. The case's result
+   stays the newest ttsim's: a pass on an older ttsim goes in the entry's evidence, not in STATUS.
+2. ttsim's `UnsupportedFunctionality` / `UnimplementedFunctionality` line names the check: read it in
+   ttsim's source; formats are `DataFormat` values (`tt_metal/api/tt-metalium/data_formats/data_format.hpp`).
+3. An error from the op's validation or program factory is the ttnn op's; one in the kernels' compute
+   primitives is LLK's.
+4. A case that fails on Blackhole too is not ttsim's.
+
+Write the evidence (commit, file and line, the run) in the entry and set `verified` once it is proven.

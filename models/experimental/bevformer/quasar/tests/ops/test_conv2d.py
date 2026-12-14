@@ -19,6 +19,7 @@ from models.experimental.bevformer.quasar.tt.tt_host_fallback import HOST_OPS
 CALLS = [
     # models/experimental/bevformer/quasar/tt/tt_common.py:645 x26
     pytest.param(
+        ["tt_common.py:645"],
         (),
         {
             "input_tensor": T(
@@ -85,6 +86,7 @@ CALLS = [
     ),
     # models/experimental/bevformer/quasar/tt/tt_common.py:645 x26
     pytest.param(
+        ["tt_common.py:645"],
         (),
         {
             "input_tensor": T(
@@ -155,6 +157,7 @@ CALLS = [
     ),
     # models/experimental/bevformer/quasar/tt/tt_common.py:645 x26
     pytest.param(
+        ["tt_common.py:645"],
         (),
         {
             "input_tensor": T(
@@ -214,6 +217,7 @@ CALLS = [
     ),
     # models/experimental/bevformer/quasar/tt/tt_common.py:645 x26
     pytest.param(
+        ["tt_common.py:645"],
         (),
         {
             "input_tensor": T(
@@ -273,6 +277,7 @@ CALLS = [
     ),
     # models/experimental/bevformer/quasar/tt/tt_common.py:645 x13
     pytest.param(
+        ["tt_common.py:645"],
         (),
         {
             "input_tensor": T(
@@ -338,6 +343,7 @@ CALLS = [
     ),
     # models/experimental/bevformer/quasar/tt/tt_common.py:645 x13
     pytest.param(
+        ["tt_common.py:645"],
         (),
         {
             "input_tensor": T(
@@ -409,6 +415,7 @@ CALLS = [
     ),
     # models/experimental/bevformer/quasar/tt/tt_common.py:645 x13
     pytest.param(
+        ["tt_common.py:645"],
         (),
         {
             "input_tensor": T(
@@ -476,6 +483,7 @@ CALLS = [
     ),
     # models/experimental/bevformer/quasar/tt/tt_common.py:645 x13
     pytest.param(
+        ["tt_common.py:645"],
         (),
         {
             "input_tensor": T(
@@ -543,6 +551,7 @@ CALLS = [
     ),
     # models/experimental/bevformer/quasar/tt/tt_common.py:645 x13
     pytest.param(
+        ["tt_common.py:645"],
         (),
         {
             "input_tensor": T(
@@ -607,8 +616,8 @@ CALLS = [
 
 
 @pytest.mark.parametrize("device_params", [{"l1_small_size": 32 * 1024}], indirect=True)
-@pytest.mark.parametrize("args, kwargs, device_error", CALLS)
-def test_conv2d(device, args, kwargs, device_error):
-    if "conv2d" in HOST_OPS:
-        pytest.skip("conv2d is in BEVFORMER_HOST_OPS")
+@pytest.mark.parametrize("sites, args, kwargs, device_error", CALLS)
+def test_conv2d(device, sites, args, kwargs, device_error):
+    if "conv2d" in HOST_OPS or any(f"conv2d@{site}" in HOST_OPS for site in sites):
+        pytest.skip("conv2d or its call site is in BEVFORMER_HOST_OPS")
     check_call("conv2d", device, args, kwargs, device_error)

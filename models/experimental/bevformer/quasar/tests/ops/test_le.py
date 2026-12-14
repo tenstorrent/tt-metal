@@ -19,6 +19,7 @@ from models.experimental.bevformer.quasar.tt.tt_host_fallback import HOST_OPS
 CALLS = [
     # models/experimental/bevformer/quasar/tt/tt_nms_free_coder.py:320 x4
     pytest.param(
+        ["tt_nms_free_coder.py:320"],
         (
             T(
                 (1, 300, 1),
@@ -38,6 +39,7 @@ CALLS = [
     ),
     # models/experimental/bevformer/quasar/tt/tt_nms_free_coder.py:320 x2
     pytest.param(
+        ["tt_nms_free_coder.py:320"],
         (
             T(
                 (1, 300, 1),
@@ -59,8 +61,8 @@ CALLS = [
 
 
 @pytest.mark.parametrize("device_params", [{"l1_small_size": 32 * 1024}], indirect=True)
-@pytest.mark.parametrize("args, kwargs, device_error", CALLS)
-def test_le(device, args, kwargs, device_error):
-    if "le" in HOST_OPS:
-        pytest.skip("le is in BEVFORMER_HOST_OPS")
+@pytest.mark.parametrize("sites, args, kwargs, device_error", CALLS)
+def test_le(device, sites, args, kwargs, device_error):
+    if "le" in HOST_OPS or any(f"le@{site}" in HOST_OPS for site in sites):
+        pytest.skip("le or its call site is in BEVFORMER_HOST_OPS")
     check_call("le", device, args, kwargs, device_error)

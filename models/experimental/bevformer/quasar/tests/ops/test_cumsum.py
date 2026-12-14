@@ -19,6 +19,7 @@ from models.experimental.bevformer.quasar.tt.tt_host_fallback import HOST_OPS
 CALLS = [
     # models/experimental/bevformer/quasar/tt/tt_spatial_cross_attention.py:319 x2
     pytest.param(
+        ["tt_spatial_cross_attention.py:319"],
         (T((1, 1, 6, 40000), ttnn.DataType.FLOAT32, ttnn.Layout.TILE, ttnn.DRAM_MEMORY_CONFIG, choices=[0.0, 1.0]),),
         {"dim": -1},
         None,
@@ -26,6 +27,7 @@ CALLS = [
     ),
     # models/experimental/bevformer/quasar/tt/tt_spatial_cross_attention.py:355 x2
     pytest.param(
+        ["tt_spatial_cross_attention.py:355"],
         (T((1, 1, 6, 40000), ttnn.DataType.FLOAT32, ttnn.Layout.TILE, ttnn.DRAM_MEMORY_CONFIG, choices=[0.0, 1.0]),),
         {"dim": -2},
         None,
@@ -35,8 +37,8 @@ CALLS = [
 
 
 @pytest.mark.parametrize("device_params", [{"l1_small_size": 32 * 1024}], indirect=True)
-@pytest.mark.parametrize("args, kwargs, device_error", CALLS)
-def test_cumsum(device, args, kwargs, device_error):
-    if "cumsum" in HOST_OPS:
-        pytest.skip("cumsum is in BEVFORMER_HOST_OPS")
+@pytest.mark.parametrize("sites, args, kwargs, device_error", CALLS)
+def test_cumsum(device, sites, args, kwargs, device_error):
+    if "cumsum" in HOST_OPS or any(f"cumsum@{site}" in HOST_OPS for site in sites):
+        pytest.skip("cumsum or its call site is in BEVFORMER_HOST_OPS")
     check_call("cumsum", device, args, kwargs, device_error)

@@ -19,6 +19,7 @@ from models.experimental.bevformer.quasar.tt.tt_host_fallback import HOST_OPS
 CALLS = [
     # models/experimental/bevformer/quasar/tt/tt_temporal_self_attention.py:218 x2
     pytest.param(
+        ["tt_temporal_self_attention.py:218"],
         (
             T(
                 (1, 80000, 256),
@@ -36,8 +37,9 @@ CALLS = [
         None,
         id="tt_temporal_self_attention_218",
     ),
-    # models/experimental/bevformer/quasar/tt/tt_ms_deformable_attention.py:240 x2
+    # models/experimental/bevformer/quasar/tt/tt_ms_deformable_attention.py:241 x2
     pytest.param(
+        ["tt_ms_deformable_attention.py:241"],
         (
             T(
                 (6, 30825, 256),
@@ -53,10 +55,11 @@ CALLS = [
         ),
         {"memory_config": ttnn.DRAM_MEMORY_CONFIG},
         None,
-        id="tt_ms_deformable_attention_240",
+        id="tt_ms_deformable_attention_241",
     ),
-    # models/experimental/bevformer/quasar/tt/tt_ms_deformable_attention.py:240 x2
+    # models/experimental/bevformer/quasar/tt/tt_ms_deformable_attention.py:241 x2
     pytest.param(
+        ["tt_ms_deformable_attention.py:241"],
         (
             T(
                 (1, 40000, 256),
@@ -72,14 +75,14 @@ CALLS = [
         ),
         {"memory_config": ttnn.DRAM_MEMORY_CONFIG},
         None,
-        id="tt_ms_deformable_attention_240_2",
+        id="tt_ms_deformable_attention_241_2",
     ),
 ]
 
 
 @pytest.mark.parametrize("device_params", [{"l1_small_size": 32 * 1024}], indirect=True)
-@pytest.mark.parametrize("args, kwargs, device_error", CALLS)
-def test_untilize_and_split_heads(device, args, kwargs, device_error):
-    if "untilize_and_split_heads" in HOST_OPS:
-        pytest.skip("untilize_and_split_heads is in BEVFORMER_HOST_OPS")
+@pytest.mark.parametrize("sites, args, kwargs, device_error", CALLS)
+def test_untilize_and_split_heads(device, sites, args, kwargs, device_error):
+    if "untilize_and_split_heads" in HOST_OPS or any(f"untilize_and_split_heads@{site}" in HOST_OPS for site in sites):
+        pytest.skip("untilize_and_split_heads or its call site is in BEVFORMER_HOST_OPS")
     check_call("untilize_and_split_heads", device, args, kwargs, device_error)

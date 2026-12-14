@@ -19,6 +19,7 @@ from models.experimental.bevformer.quasar.tt.tt_host_fallback import HOST_OPS
 CALLS = [
     # models/experimental/bevformer/quasar/tt/tt_point_sampling_3d_2d.py:240 x2, models/experimental/bevformer/quasar/tt/tt_point_sampling_3d_2d.py:243 x2
     pytest.param(
+        ["tt_point_sampling_3d_2d.py:240", "tt_point_sampling_3d_2d.py:243"],
         (
             T((1, 6, 1250, 256), ttnn.DataType.FLOAT32, ttnn.Layout.TILE, ttnn.DRAM_MEMORY_CONFIG, choices=[0.0, 1.0]),
             ttnn.DataType.BFLOAT16,
@@ -29,6 +30,7 @@ CALLS = [
     ),
     # models/experimental/bevformer/quasar/tt/tt_spatial_cross_attention.py:240 x2
     pytest.param(
+        ["tt_spatial_cross_attention.py:240"],
         (
             T((6, 1, 40000, 1), ttnn.DataType.BFLOAT16, ttnn.Layout.TILE, ttnn.DRAM_MEMORY_CONFIG, choices=[0.0, 1.0]),
             ttnn.DataType.FLOAT32,
@@ -39,6 +41,7 @@ CALLS = [
     ),
     # models/experimental/bevformer/quasar/tt/tt_spatial_cross_attention.py:321 x2
     pytest.param(
+        ["tt_spatial_cross_attention.py:321"],
         (
             T(
                 (1, 1, 6, 40000),
@@ -49,6 +52,7 @@ CALLS = [
                 high=10015.0,
                 mean=8845.0,
                 std=2615.0,
+                integral=True,
             ),
             ttnn.DataType.INT32,
         ),
@@ -58,6 +62,7 @@ CALLS = [
     ),
     # models/experimental/bevformer/quasar/tt/tt_spatial_cross_attention.py:323 x2
     pytest.param(
+        ["tt_spatial_cross_attention.py:323"],
         (
             T(
                 (1, 1, 6, 10016),
@@ -76,6 +81,7 @@ CALLS = [
     ),
     # models/experimental/bevformer/quasar/tt/tt_spatial_cross_attention.py:47 x4
     pytest.param(
+        ["tt_spatial_cross_attention.py:47"],
         (
             T(
                 (1, 1, 6, 10016),
@@ -86,6 +92,7 @@ CALLS = [
                 high=39999.0,
                 mean=24650.0,
                 std=13200.0,
+                integral=True,
             ),
             ttnn.DataType.UINT32,
         ),
@@ -95,6 +102,7 @@ CALLS = [
     ),
     # models/experimental/bevformer/quasar/tt/tt_spatial_cross_attention.py:47 x4
     pytest.param(
+        ["tt_spatial_cross_attention.py:47"],
         (
             T(
                 (1, 1, 1, 40000),
@@ -105,6 +113,7 @@ CALLS = [
                 high=60095.0,
                 mean=28220.0,
                 std=16440.0,
+                integral=True,
             ),
             ttnn.DataType.UINT32,
         ),
@@ -114,6 +123,7 @@ CALLS = [
     ),
     # models/experimental/bevformer/quasar/tt/tt_spatial_cross_attention.py:367 x2
     pytest.param(
+        ["tt_spatial_cross_attention.py:367"],
         (
             T(
                 (1, 6),
@@ -130,6 +140,7 @@ CALLS = [
     ),
     # models/experimental/bevformer/quasar/tt/tt_nms_free_coder.py:190 x2, models/experimental/bevformer/quasar/tt/tt_nms_free_coder.py:279 x2
     pytest.param(
+        ["tt_nms_free_coder.py:190", "tt_nms_free_coder.py:279"],
         (
             T(
                 (1, 1, 1, 9000),
@@ -149,6 +160,7 @@ CALLS = [
     ),
     # models/experimental/bevformer/quasar/tt/tt_nms_free_coder.py:191 x2
     pytest.param(
+        ["tt_nms_free_coder.py:191"],
         (
             T((1, 1, 1, 1), ttnn.DataType.BFLOAT16, ttnn.Layout.TILE, ttnn.DRAM_MEMORY_CONFIG, choices=[0.74609375]),
             ttnn.DataType.FLOAT32,
@@ -159,6 +171,7 @@ CALLS = [
     ),
     # models/experimental/bevformer/quasar/tt/tt_nms_free_coder.py:282 x2
     pytest.param(
+        ["tt_nms_free_coder.py:282"],
         (
             T(
                 (1, 1, 1, 300),
@@ -177,6 +190,7 @@ CALLS = [
     ),
     # models/experimental/bevformer/quasar/tt/tt_nms_free_coder.py:83 x6
     pytest.param(
+        ["tt_nms_free_coder.py:83"],
         (
             T(
                 (1, 1, 9024, 32),
@@ -196,6 +210,7 @@ CALLS = [
     ),
     # models/experimental/bevformer/quasar/tt/tt_nms_free_coder.py:85 x4
     pytest.param(
+        ["tt_nms_free_coder.py:85"],
         (
             T(
                 (1, 1, 9024, 32),
@@ -215,6 +230,7 @@ CALLS = [
     ),
     # models/experimental/bevformer/quasar/tt/tt_nms_free_coder.py:89 x6
     pytest.param(
+        ["tt_nms_free_coder.py:89"],
         (
             T(
                 (1, 300, 32),
@@ -234,6 +250,7 @@ CALLS = [
     ),
     # models/experimental/bevformer/quasar/tt/tt_nms_free_coder.py:234 x2
     pytest.param(
+        ["tt_nms_free_coder.py:234"],
         (
             T(
                 (1, 1, 1, 300),
@@ -244,6 +261,7 @@ CALLS = [
                 high=299.0,
                 mean=149.5,
                 std=86.75,
+                integral=True,
             ),
             ttnn.DataType.UINT32,
         ),
@@ -253,6 +271,7 @@ CALLS = [
     ),
     # models/experimental/bevformer/quasar/tt/tt_nms_free_coder.py:292 x2
     pytest.param(
+        ["tt_nms_free_coder.py:292"],
         (
             T(
                 (1, 1, 1, 300),
@@ -271,6 +290,7 @@ CALLS = [
     ),
     # models/experimental/bevformer/quasar/tt/tt_nms_free_coder.py:293 x2
     pytest.param(
+        ["tt_nms_free_coder.py:293"],
         (
             T(
                 (1, 1, 1, 300),
@@ -289,6 +309,7 @@ CALLS = [
     ),
     # models/experimental/bevformer/quasar/tt/tt_nms_free_coder.py:83 x6
     pytest.param(
+        ["tt_nms_free_coder.py:83"],
         (
             T(
                 (1, 1, 928, 32),
@@ -308,6 +329,7 @@ CALLS = [
     ),
     # models/experimental/bevformer/quasar/tt/tt_nms_free_coder.py:85 x4
     pytest.param(
+        ["tt_nms_free_coder.py:85"],
         (
             T(
                 (1, 1, 928, 32),
@@ -329,8 +351,8 @@ CALLS = [
 
 
 @pytest.mark.parametrize("device_params", [{"l1_small_size": 32 * 1024}], indirect=True)
-@pytest.mark.parametrize("args, kwargs, device_error", CALLS)
-def test_typecast(device, args, kwargs, device_error):
-    if "typecast" in HOST_OPS:
-        pytest.skip("typecast is in BEVFORMER_HOST_OPS")
+@pytest.mark.parametrize("sites, args, kwargs, device_error", CALLS)
+def test_typecast(device, sites, args, kwargs, device_error):
+    if "typecast" in HOST_OPS or any(f"typecast@{site}" in HOST_OPS for site in sites):
+        pytest.skip("typecast or its call site is in BEVFORMER_HOST_OPS")
     check_call("typecast", device, args, kwargs, device_error)

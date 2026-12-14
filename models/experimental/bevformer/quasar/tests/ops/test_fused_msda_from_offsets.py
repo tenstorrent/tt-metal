@@ -17,8 +17,9 @@ from models.experimental.bevformer.quasar.tests.ops.op_check import T, check_cal
 from models.experimental.bevformer.quasar.tt.tt_host_fallback import HOST_OPS
 
 CALLS = [
-    # models/experimental/bevformer/quasar/tt/tt_ms_deformable_attention.py:251 x1
+    # models/experimental/bevformer/quasar/tt/tt_ms_deformable_attention.py:252 x1
     pytest.param(
+        ["tt_ms_deformable_attention.py:252"],
         (
             T(
                 (1, 8, 2500, 1024),
@@ -81,10 +82,11 @@ CALLS = [
             "value_layout": "head_major",
         },
         None,
-        id="tt_ms_deformable_attention_251",
+        id="tt_ms_deformable_attention_252",
     ),
-    # models/experimental/bevformer/quasar/tt/tt_ms_deformable_attention.py:251 x2
+    # models/experimental/bevformer/quasar/tt/tt_ms_deformable_attention.py:252 x2
     pytest.param(
+        ["tt_ms_deformable_attention.py:252"],
         (
             T(
                 (6, 8, 964, 1024),
@@ -159,10 +161,11 @@ CALLS = [
             "value_layout": "head_major",
         },
         None,
-        id="tt_ms_deformable_attention_251_2",
+        id="tt_ms_deformable_attention_252_2",
     ),
-    # models/experimental/bevformer/quasar/tt/tt_ms_deformable_attention.py:251 x2
+    # models/experimental/bevformer/quasar/tt/tt_ms_deformable_attention.py:252 x2
     pytest.param(
+        ["tt_ms_deformable_attention.py:252"],
         (
             T(
                 (1, 8, 1250, 1024),
@@ -221,10 +224,11 @@ CALLS = [
             "value_layout": "head_major",
         },
         None,
-        id="tt_ms_deformable_attention_251_3",
+        id="tt_ms_deformable_attention_252_3",
     ),
-    # models/experimental/bevformer/quasar/tt/tt_ms_deformable_attention.py:251 x1
+    # models/experimental/bevformer/quasar/tt/tt_ms_deformable_attention.py:252 x1
     pytest.param(
+        ["tt_ms_deformable_attention.py:252"],
         (
             T(
                 (1, 8, 2500, 1024),
@@ -287,14 +291,14 @@ CALLS = [
             "value_layout": "head_major",
         },
         None,
-        id="tt_ms_deformable_attention_251_4",
+        id="tt_ms_deformable_attention_252_4",
     ),
 ]
 
 
 @pytest.mark.parametrize("device_params", [{"l1_small_size": 32 * 1024}], indirect=True)
-@pytest.mark.parametrize("args, kwargs, device_error", CALLS)
-def test_fused_msda_from_offsets(device, args, kwargs, device_error):
-    if "fused_msda_from_offsets" in HOST_OPS:
-        pytest.skip("fused_msda_from_offsets is in BEVFORMER_HOST_OPS")
+@pytest.mark.parametrize("sites, args, kwargs, device_error", CALLS)
+def test_fused_msda_from_offsets(device, sites, args, kwargs, device_error):
+    if "fused_msda_from_offsets" in HOST_OPS or any(f"fused_msda_from_offsets@{site}" in HOST_OPS for site in sites):
+        pytest.skip("fused_msda_from_offsets or its call site is in BEVFORMER_HOST_OPS")
     check_call("fused_msda_from_offsets", device, args, kwargs, device_error)

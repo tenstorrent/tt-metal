@@ -19,6 +19,7 @@ from models.experimental.bevformer.quasar.tt.tt_host_fallback import HOST_OPS
 CALLS = [
     # models/experimental/bevformer/quasar/tt/tt_spatial_cross_attention.py:320 x2
     pytest.param(
+        ["tt_spatial_cross_attention.py:320"],
         (
             T((1, 1, 6, 40000), ttnn.DataType.FLOAT32, ttnn.Layout.TILE, ttnn.DRAM_MEMORY_CONFIG, choices=[0.0, 1.0]),
             T(
@@ -30,6 +31,7 @@ CALLS = [
                 high=9884.0,
                 mean=3842.0,
                 std=3229.0,
+                integral=True,
             ),
             10015.0,
         ),
@@ -39,6 +41,7 @@ CALLS = [
     ),
     # models/experimental/bevformer/quasar/tt/tt_spatial_cross_attention.py:360 x4
     pytest.param(
+        ["tt_spatial_cross_attention.py:360"],
         (
             T((1, 1, 6, 40000), ttnn.DataType.FLOAT32, ttnn.Layout.TILE, ttnn.DRAM_MEMORY_CONFIG, choices=[0.0, 1.0]),
             T(
@@ -50,6 +53,7 @@ CALLS = [
                 high=47258.0,
                 mean=-6172.0,
                 std=24520.0,
+                integral=True,
             ),
             0.0,
         ),
@@ -59,6 +63,7 @@ CALLS = [
     ),
     # models/experimental/bevformer/quasar/tt/tt_head.py:106 x2
     pytest.param(
+        ["tt_head.py:106"],
         (
             T((1, 1, 1, 10), ttnn.DataType.FLOAT32, ttnn.Layout.TILE, ttnn.DRAM_MEMORY_CONFIG, choices=[0.0, 1.0]),
             T(
@@ -88,6 +93,7 @@ CALLS = [
     ),
     # models/experimental/bevformer/quasar/tt/tt_nms_free_coder.py:307 x2, models/experimental/bevformer/quasar/tt/tt_nms_free_coder.py:308 x2
     pytest.param(
+        ["tt_nms_free_coder.py:307", "tt_nms_free_coder.py:308"],
         (
             T((1, 1, 32), ttnn.DataType.FLOAT32, ttnn.Layout.TILE, ttnn.DRAM_MEMORY_CONFIG, choices=[0.0, 1.0]),
             T(
@@ -119,8 +125,8 @@ CALLS = [
 
 
 @pytest.mark.parametrize("device_params", [{"l1_small_size": 32 * 1024}], indirect=True)
-@pytest.mark.parametrize("args, kwargs, device_error", CALLS)
-def test_where(device, args, kwargs, device_error):
-    if "where" in HOST_OPS:
-        pytest.skip("where is in BEVFORMER_HOST_OPS")
+@pytest.mark.parametrize("sites, args, kwargs, device_error", CALLS)
+def test_where(device, sites, args, kwargs, device_error):
+    if "where" in HOST_OPS or any(f"where@{site}" in HOST_OPS for site in sites):
+        pytest.skip("where or its call site is in BEVFORMER_HOST_OPS")
     check_call("where", device, args, kwargs, device_error)

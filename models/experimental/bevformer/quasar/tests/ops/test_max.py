@@ -19,6 +19,7 @@ from models.experimental.bevformer.quasar.tt.tt_host_fallback import HOST_OPS
 CALLS = [
     # models/experimental/bevformer/quasar/tt/tt_spatial_cross_attention.py:243 x2
     pytest.param(
+        ["tt_spatial_cross_attention.py:243"],
         (
             T(
                 (1, 1, 1, 40000),
@@ -36,8 +37,8 @@ CALLS = [
 
 
 @pytest.mark.parametrize("device_params", [{"l1_small_size": 32 * 1024}], indirect=True)
-@pytest.mark.parametrize("args, kwargs, device_error", CALLS)
-def test_max(device, args, kwargs, device_error):
-    if "max" in HOST_OPS:
-        pytest.skip("max is in BEVFORMER_HOST_OPS")
+@pytest.mark.parametrize("sites, args, kwargs, device_error", CALLS)
+def test_max(device, sites, args, kwargs, device_error):
+    if "max" in HOST_OPS or any(f"max@{site}" in HOST_OPS for site in sites):
+        pytest.skip("max or its call site is in BEVFORMER_HOST_OPS")
     check_call("max", device, args, kwargs, device_error)

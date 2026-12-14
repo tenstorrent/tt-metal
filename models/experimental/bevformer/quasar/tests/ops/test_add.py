@@ -19,6 +19,7 @@ from models.experimental.bevformer.quasar.tt.tt_host_fallback import HOST_OPS
 CALLS = [
     # models/experimental/bevformer/quasar/tt/tt_point_sampling_3d_2d.py:221 x4, models/experimental/bevformer/quasar/tt/tt_point_sampling_3d_2d.py:222 x4
     pytest.param(
+        ["tt_point_sampling_3d_2d.py:221", "tt_point_sampling_3d_2d.py:222"],
         (
             T(
                 (1, 6, 1250, 256),
@@ -47,6 +48,7 @@ CALLS = [
     ),
     # models/experimental/bevformer/quasar/tt/tt_point_sampling_3d_2d.py:226 x4
     pytest.param(
+        ["tt_point_sampling_3d_2d.py:226"],
         (
             T(
                 (1, 6, 1250, 256),
@@ -66,6 +68,7 @@ CALLS = [
     ),
     # models/experimental/bevformer/quasar/tt/tt_resnet.py:919 x24
     pytest.param(
+        ["tt_resnet.py:919"],
         (
             T(
                 (1, 1, 92800, 256),
@@ -98,6 +101,7 @@ CALLS = [
     ),
     # models/experimental/bevformer/quasar/tt/tt_resnet.py:919 x24
     pytest.param(
+        ["tt_resnet.py:919"],
         (
             T(
                 (1, 1, 23200, 512),
@@ -130,6 +134,7 @@ CALLS = [
     ),
     # models/experimental/bevformer/quasar/tt/tt_resnet.py:919 x24
     pytest.param(
+        ["tt_resnet.py:919"],
         (
             T(
                 (1, 1, 5800, 1024),
@@ -162,6 +167,7 @@ CALLS = [
     ),
     # models/experimental/bevformer/quasar/tt/tt_resnet.py:919 x24
     pytest.param(
+        ["tt_resnet.py:919"],
         (
             T(
                 (1, 1, 1450, 2048),
@@ -194,6 +200,7 @@ CALLS = [
     ),
     # models/experimental/bevformer/quasar/tt/tt_fpn.py:207 x12
     pytest.param(
+        ["tt_fpn.py:207"],
         (
             T(
                 (1, 1, 5800, 256),
@@ -222,6 +229,7 @@ CALLS = [
     ),
     # models/experimental/bevformer/quasar/tt/tt_fpn.py:207 x12
     pytest.param(
+        ["tt_fpn.py:207"],
         (
             T(
                 (1, 1, 23200, 256),
@@ -250,6 +258,7 @@ CALLS = [
     ),
     # models/experimental/bevformer/quasar/tt/tt_perception_transformer.py:201 x2
     pytest.param(
+        ["tt_perception_transformer.py:201"],
         (
             T(
                 (1, 40000, 256),
@@ -278,6 +287,7 @@ CALLS = [
     ),
     # models/experimental/bevformer/quasar/tt/tt_perception_transformer.py:179 x2
     pytest.param(
+        ["tt_perception_transformer.py:179"],
         (
             T(
                 (1, 6, 23200, 256),
@@ -306,6 +316,7 @@ CALLS = [
     ),
     # models/experimental/bevformer/quasar/tt/tt_perception_transformer.py:179 x2
     pytest.param(
+        ["tt_perception_transformer.py:179"],
         (
             T(
                 (1, 6, 5800, 256),
@@ -334,6 +345,7 @@ CALLS = [
     ),
     # models/experimental/bevformer/quasar/tt/tt_perception_transformer.py:179 x2
     pytest.param(
+        ["tt_perception_transformer.py:179"],
         (
             T(
                 (1, 6, 1450, 256),
@@ -362,6 +374,7 @@ CALLS = [
     ),
     # models/experimental/bevformer/quasar/tt/tt_perception_transformer.py:179 x2
     pytest.param(
+        ["tt_perception_transformer.py:179"],
         (
             T(
                 (1, 6, 375, 256),
@@ -390,6 +403,7 @@ CALLS = [
     ),
     # models/experimental/bevformer/quasar/tt/tt_spatial_cross_attention.py:327 x2
     pytest.param(
+        ["tt_spatial_cross_attention.py:327"],
         (
             T(
                 (1, 1, 6, 10016),
@@ -400,6 +414,7 @@ CALLS = [
                 high=39999.0,
                 mean=24650.0,
                 std=13200.0,
+                integral=True,
             ),
             T((1, 1, 1, 1), ttnn.DataType.FLOAT32, ttnn.Layout.TILE, ttnn.DRAM_MEMORY_CONFIG, choices=[0.0]),
         ),
@@ -409,6 +424,7 @@ CALLS = [
     ),
     # models/experimental/bevformer/quasar/tt/tt_spatial_cross_attention.py:338 x2
     pytest.param(
+        ["tt_spatial_cross_attention.py:338"],
         (
             T(
                 (1, 1, 6, 10016),
@@ -419,6 +435,7 @@ CALLS = [
                 high=39999.0,
                 mean=24650.0,
                 std=13200.0,
+                integral=True,
             ),
             T(
                 (1, 1, 6, 1),
@@ -434,6 +451,7 @@ CALLS = [
     ),
     # models/experimental/bevformer/quasar/tt/tt_spatial_cross_attention.py:356 x2
     pytest.param(
+        ["tt_spatial_cross_attention.py:356"],
         (
             T(
                 (1, 1, 6, 40000),
@@ -444,6 +462,7 @@ CALLS = [
                 high=9884.0,
                 mean=3842.0,
                 std=3229.0,
+                integral=True,
             ),
             T(
                 (1, 1, 6, 1),
@@ -459,6 +478,7 @@ CALLS = [
     ),
     # models/experimental/bevformer/quasar/tt/tt_spatial_cross_attention.py:361 x4
     pytest.param(
+        ["tt_spatial_cross_attention.py:361"],
         (
             T(
                 (1, 1, 1, 40000),
@@ -469,6 +489,7 @@ CALLS = [
                 high=47245.0,
                 mean=-6830.0,
                 std=23740.0,
+                integral=True,
             ),
             T(
                 (1, 1, 1, 40000),
@@ -484,6 +505,7 @@ CALLS = [
     ),
     # models/experimental/bevformer/quasar/tt/tt_temporal_self_attention.py:233 x2
     pytest.param(
+        ["tt_temporal_self_attention.py:233"],
         (
             T(
                 (1, 40000, 256),
@@ -512,6 +534,7 @@ CALLS = [
     ),
     # models/experimental/bevformer/quasar/tt/tt_spatial_cross_attention.py:641 x2
     pytest.param(
+        ["tt_spatial_cross_attention.py:641"],
         (
             T(
                 (1, 40000, 256),
@@ -540,6 +563,7 @@ CALLS = [
     ),
     # models/experimental/bevformer/quasar/tt/tt_decoder.py:66 x2
     pytest.param(
+        ["tt_decoder.py:66"],
         (
             T(
                 (1, 900, 256),
@@ -566,8 +590,9 @@ CALLS = [
         None,
         id="tt_decoder_66",
     ),
-    # models/experimental/bevformer/quasar/tt/tt_ms_deformable_attention.py:412 x2, models/experimental/bevformer/quasar/tt/tt_ms_deformable_attention.py:483 x2
+    # models/experimental/bevformer/quasar/tt/tt_ms_deformable_attention.py:413 x2, models/experimental/bevformer/quasar/tt/tt_ms_deformable_attention.py:484 x2
     pytest.param(
+        ["tt_ms_deformable_attention.py:413", "tt_ms_deformable_attention.py:484"],
         (
             T(
                 (1, 900, 256),
@@ -592,10 +617,11 @@ CALLS = [
         ),
         {},
         None,
-        id="tt_ms_deformable_attention_412",
+        id="tt_ms_deformable_attention_413",
     ),
     # models/experimental/bevformer/quasar/tt/tt_decoder.py:187 x2
     pytest.param(
+        ["tt_decoder.py:187"],
         (
             T(
                 (1, 900, 3),
@@ -628,6 +654,7 @@ CALLS = [
     ),
     # models/experimental/bevformer/quasar/tt/tt_head.py:104 x2
     pytest.param(
+        ["tt_head.py:104"],
         (
             T(
                 (1, 1, 900, 3),
@@ -653,6 +680,7 @@ CALLS = [
     ),
     # models/experimental/bevformer/quasar/tt/tt_nms_free_coder.py:193 x2
     pytest.param(
+        ["tt_nms_free_coder.py:193"],
         (
             T(
                 (1, 1, 1, 1),
@@ -669,6 +697,7 @@ CALLS = [
     ),
     # models/experimental/bevformer/quasar/tt/tt_nms_free_coder.py:207 x10
     pytest.param(
+        ["tt_nms_free_coder.py:207"],
         (
             T(
                 (1, 1, 1, 1),
@@ -694,6 +723,7 @@ CALLS = [
     ),
     # models/experimental/bevformer/quasar/tt/tt_nms_free_coder.py:219 x10
     pytest.param(
+        ["tt_nms_free_coder.py:219"],
         (
             T(
                 (1, 1, 1, 1),
@@ -716,6 +746,7 @@ CALLS = [
     ),
     # models/experimental/bevformer/quasar/tt/tt_nms_free_coder.py:98 x4
     pytest.param(
+        ["tt_nms_free_coder.py:98"],
         (
             T(
                 (1, 300, 32),
@@ -744,6 +775,7 @@ CALLS = [
     ),
     # models/experimental/bevformer/quasar/tt/tt_nms_free_coder.py:232 x2
     pytest.param(
+        ["tt_nms_free_coder.py:232"],
         (
             T((1, 1, 320, 320), ttnn.DataType.FLOAT32, ttnn.Layout.TILE, ttnn.DRAM_MEMORY_CONFIG, choices=[0.0, 1.0]),
             T((1, 1, 320, 320), ttnn.DataType.FLOAT32, ttnn.Layout.TILE, ttnn.DRAM_MEMORY_CONFIG, choices=[0.0, 1.0]),
@@ -754,6 +786,7 @@ CALLS = [
     ),
     # models/experimental/bevformer/quasar/tt/tt_nms_free_coder.py:98 x4
     pytest.param(
+        ["tt_nms_free_coder.py:98"],
         (
             T(
                 (1, 300, 64),
@@ -782,6 +815,7 @@ CALLS = [
     ),
     # models/experimental/bevformer/quasar/tt/tt_temporal_self_attention.py:44 x1
     pytest.param(
+        ["tt_temporal_self_attention.py:44"],
         (
             T(
                 (1, 40000, 1, 2),
@@ -809,8 +843,8 @@ CALLS = [
 
 
 @pytest.mark.parametrize("device_params", [{"l1_small_size": 32 * 1024}], indirect=True)
-@pytest.mark.parametrize("args, kwargs, device_error", CALLS)
-def test_add(device, args, kwargs, device_error):
-    if "add" in HOST_OPS:
-        pytest.skip("add is in BEVFORMER_HOST_OPS")
+@pytest.mark.parametrize("sites, args, kwargs, device_error", CALLS)
+def test_add(device, sites, args, kwargs, device_error):
+    if "add" in HOST_OPS or any(f"add@{site}" in HOST_OPS for site in sites):
+        pytest.skip("add or its call site is in BEVFORMER_HOST_OPS")
     check_call("add", device, args, kwargs, device_error)

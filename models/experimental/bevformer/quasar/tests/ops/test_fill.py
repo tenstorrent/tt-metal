@@ -17,8 +17,9 @@ from models.experimental.bevformer.quasar.tests.ops.op_check import T, check_cal
 from models.experimental.bevformer.quasar.tt.tt_host_fallback import HOST_OPS
 
 CALLS = [
-    # models/experimental/bevformer/quasar/tt/tt_ms_deformable_attention.py:127 x1
+    # models/experimental/bevformer/quasar/tt/tt_ms_deformable_attention.py:128 x1
     pytest.param(
+        ["tt_ms_deformable_attention.py:128"],
         (
             T((1,), ttnn.DataType.UINT32, ttnn.Layout.ROW_MAJOR, ttnn.DRAM_MEMORY_CONFIG, choices=[1170563072]),
             40000,
@@ -29,10 +30,11 @@ CALLS = [
             )
         },
         None,
-        id="tt_ms_deformable_attention_127",
+        id="tt_ms_deformable_attention_128",
     ),
-    # models/experimental/bevformer/quasar/tt/tt_ms_deformable_attention.py:127 x1
+    # models/experimental/bevformer/quasar/tt/tt_ms_deformable_attention.py:128 x1
     pytest.param(
+        ["tt_ms_deformable_attention.py:128"],
         (
             T((1,), ttnn.DataType.UINT32, ttnn.Layout.ROW_MAJOR, ttnn.DRAM_MEMORY_CONFIG, choices=[1066614727]),
             900,
@@ -43,14 +45,14 @@ CALLS = [
             )
         },
         None,
-        id="tt_ms_deformable_attention_127_2",
+        id="tt_ms_deformable_attention_128_2",
     ),
 ]
 
 
 @pytest.mark.parametrize("device_params", [{"l1_small_size": 32 * 1024}], indirect=True)
-@pytest.mark.parametrize("args, kwargs, device_error", CALLS)
-def test_fill(device, args, kwargs, device_error):
-    if "fill" in HOST_OPS:
-        pytest.skip("fill is in BEVFORMER_HOST_OPS")
+@pytest.mark.parametrize("sites, args, kwargs, device_error", CALLS)
+def test_fill(device, sites, args, kwargs, device_error):
+    if "fill" in HOST_OPS or any(f"fill@{site}" in HOST_OPS for site in sites):
+        pytest.skip("fill or its call site is in BEVFORMER_HOST_OPS")
     check_call("fill", device, args, kwargs, device_error)

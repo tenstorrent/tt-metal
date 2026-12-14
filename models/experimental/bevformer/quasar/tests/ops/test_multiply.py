@@ -19,6 +19,7 @@ from models.experimental.bevformer.quasar.tt.tt_host_fallback import HOST_OPS
 CALLS = [
     # models/experimental/bevformer/quasar/tt/tt_point_sampling_3d_2d.py:223 x4, models/experimental/bevformer/quasar/tt/tt_point_sampling_3d_2d.py:224 x4, models/experimental/bevformer/quasar/tt/tt_point_sampling_3d_2d.py:226 x4
     pytest.param(
+        ["tt_point_sampling_3d_2d.py:223", "tt_point_sampling_3d_2d.py:224", "tt_point_sampling_3d_2d.py:226"],
         (
             T(
                 (1, 1, 1250, 256),
@@ -47,6 +48,7 @@ CALLS = [
     ),
     # models/experimental/bevformer/quasar/tt/tt_head.py:104 x2
     pytest.param(
+        ["tt_head.py:104"],
         (
             T(
                 (1, 1, 900, 3),
@@ -72,6 +74,7 @@ CALLS = [
     ),
     # models/experimental/bevformer/quasar/tt/tt_nms_free_coder.py:193 x2
     pytest.param(
+        ["tt_nms_free_coder.py:193"],
         (
             T((1, 1, 1, 1), ttnn.DataType.FLOAT32, ttnn.Layout.TILE, ttnn.DRAM_MEMORY_CONFIG, choices=[0.74609375]),
             0.015625,
@@ -82,6 +85,7 @@ CALLS = [
     ),
     # models/experimental/bevformer/quasar/tt/tt_nms_free_coder.py:206 x2
     pytest.param(
+        ["tt_nms_free_coder.py:206"],
         (
             T(
                 (1, 1, 1, 1),
@@ -98,6 +102,7 @@ CALLS = [
     ),
     # models/experimental/bevformer/quasar/tt/tt_nms_free_coder.py:207 x10
     pytest.param(
+        ["tt_nms_free_coder.py:207"],
         (
             T(
                 (1, 1, 1, 1),
@@ -115,6 +120,7 @@ CALLS = [
                 high=32.0,
                 mean=16.5,
                 std=9.381,
+                integral=True,
             ),
         ),
         {},
@@ -123,6 +129,7 @@ CALLS = [
     ),
     # models/experimental/bevformer/quasar/tt/tt_nms_free_coder.py:219 x10
     pytest.param(
+        ["tt_nms_free_coder.py:219"],
         (
             T(
                 (1, 1, 1, 1),
@@ -139,6 +146,7 @@ CALLS = [
     ),
     # models/experimental/bevformer/quasar/tt/tt_nms_free_coder.py:206 x2
     pytest.param(
+        ["tt_nms_free_coder.py:206"],
         (
             T(
                 (1, 1, 1, 1),
@@ -155,6 +163,7 @@ CALLS = [
     ),
     # models/experimental/bevformer/quasar/tt/tt_nms_free_coder.py:206 x2
     pytest.param(
+        ["tt_nms_free_coder.py:206"],
         (
             T(
                 (1, 1, 1, 1),
@@ -171,6 +180,7 @@ CALLS = [
     ),
     # models/experimental/bevformer/quasar/tt/tt_nms_free_coder.py:206 x2
     pytest.param(
+        ["tt_nms_free_coder.py:206"],
         (
             T(
                 (1, 1, 1, 1),
@@ -187,6 +197,7 @@ CALLS = [
     ),
     # models/experimental/bevformer/quasar/tt/tt_nms_free_coder.py:206 x2
     pytest.param(
+        ["tt_nms_free_coder.py:206"],
         (
             T(
                 (1, 1, 1, 1),
@@ -203,6 +214,7 @@ CALLS = [
     ),
     # models/experimental/bevformer/quasar/tt/tt_nms_free_coder.py:232 x2
     pytest.param(
+        ["tt_nms_free_coder.py:232"],
         (
             T((1, 1, 320, 320), ttnn.DataType.FLOAT32, ttnn.Layout.TILE, ttnn.DRAM_MEMORY_CONFIG, choices=[0.0, 1.0]),
             T((1, 1, 320, 320), ttnn.DataType.FLOAT32, ttnn.Layout.TILE, ttnn.DRAM_MEMORY_CONFIG, choices=[0.0, 1.0]),
@@ -213,6 +225,7 @@ CALLS = [
     ),
     # models/experimental/bevformer/quasar/tt/tt_nms_free_coder.py:344 x2
     pytest.param(
+        ["tt_nms_free_coder.py:344"],
         (
             T(
                 (1, 300, 1),
@@ -232,6 +245,7 @@ CALLS = [
     ),
     # models/experimental/bevformer/quasar/tt/tt_perception_transformer.py:188 x1
     pytest.param(
+        ["tt_perception_transformer.py:188"],
         (
             T(
                 (1, 40000, 256),
@@ -253,8 +267,8 @@ CALLS = [
 
 
 @pytest.mark.parametrize("device_params", [{"l1_small_size": 32 * 1024}], indirect=True)
-@pytest.mark.parametrize("args, kwargs, device_error", CALLS)
-def test_multiply(device, args, kwargs, device_error):
-    if "multiply" in HOST_OPS:
-        pytest.skip("multiply is in BEVFORMER_HOST_OPS")
+@pytest.mark.parametrize("sites, args, kwargs, device_error", CALLS)
+def test_multiply(device, sites, args, kwargs, device_error):
+    if "multiply" in HOST_OPS or any(f"multiply@{site}" in HOST_OPS for site in sites):
+        pytest.skip("multiply or its call site is in BEVFORMER_HOST_OPS")
     check_call("multiply", device, args, kwargs, device_error)

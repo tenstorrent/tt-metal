@@ -17,8 +17,9 @@ from models.experimental.bevformer.quasar.tests.ops.op_check import T, check_cal
 from models.experimental.bevformer.quasar.tt.tt_host_fallback import HOST_OPS
 
 CALLS = [
-    # models/experimental/bevformer/quasar/tt/tt_resnet.py:1170 x12
+    # models/experimental/bevformer/quasar/tt/tt_resnet.py:1174 x12
     pytest.param(
+        ["tt_resnet.py:1174"],
         (),
         {
             "input_tensor": T(
@@ -49,14 +50,14 @@ CALLS = [
             "config_tensor_in_dram": True,
         },
         None,
-        id="tt_resnet_1170",
+        id="tt_resnet_1174",
     ),
 ]
 
 
 @pytest.mark.parametrize("device_params", [{"l1_small_size": 32 * 1024}], indirect=True)
-@pytest.mark.parametrize("args, kwargs, device_error", CALLS)
-def test_max_pool2d(device, args, kwargs, device_error):
-    if "max_pool2d" in HOST_OPS:
-        pytest.skip("max_pool2d is in BEVFORMER_HOST_OPS")
+@pytest.mark.parametrize("sites, args, kwargs, device_error", CALLS)
+def test_max_pool2d(device, sites, args, kwargs, device_error):
+    if "max_pool2d" in HOST_OPS or any(f"max_pool2d@{site}" in HOST_OPS for site in sites):
+        pytest.skip("max_pool2d or its call site is in BEVFORMER_HOST_OPS")
     check_call("max_pool2d", device, args, kwargs, device_error)

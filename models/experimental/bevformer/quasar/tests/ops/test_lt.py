@@ -19,6 +19,7 @@ from models.experimental.bevformer.quasar.tt.tt_host_fallback import HOST_OPS
 CALLS = [
     # models/experimental/bevformer/quasar/tt/tt_point_sampling_3d_2d.py:236 x2
     pytest.param(
+        ["tt_point_sampling_3d_2d.py:236"],
         (
             T(
                 (1, 6, 1250, 256),
@@ -40,8 +41,8 @@ CALLS = [
 
 
 @pytest.mark.parametrize("device_params", [{"l1_small_size": 32 * 1024}], indirect=True)
-@pytest.mark.parametrize("args, kwargs, device_error", CALLS)
-def test_lt(device, args, kwargs, device_error):
-    if "lt" in HOST_OPS:
-        pytest.skip("lt is in BEVFORMER_HOST_OPS")
+@pytest.mark.parametrize("sites, args, kwargs, device_error", CALLS)
+def test_lt(device, sites, args, kwargs, device_error):
+    if "lt" in HOST_OPS or any(f"lt@{site}" in HOST_OPS for site in sites):
+        pytest.skip("lt or its call site is in BEVFORMER_HOST_OPS")
     check_call("lt", device, args, kwargs, device_error)

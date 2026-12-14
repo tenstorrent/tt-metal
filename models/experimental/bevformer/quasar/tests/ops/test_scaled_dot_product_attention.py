@@ -19,6 +19,7 @@ from models.experimental.bevformer.quasar.tt.tt_host_fallback import HOST_OPS
 CALLS = [
     # models/experimental/bevformer/quasar/tt/tt_decoder.py:76 x2
     pytest.param(
+        ["tt_decoder.py:76"],
         (
             T(
                 (1, 8, 900, 32),
@@ -75,8 +76,10 @@ CALLS = [
 
 
 @pytest.mark.parametrize("device_params", [{"l1_small_size": 32 * 1024}], indirect=True)
-@pytest.mark.parametrize("args, kwargs, device_error", CALLS)
-def test_scaled_dot_product_attention(device, args, kwargs, device_error):
-    if "scaled_dot_product_attention" in HOST_OPS:
-        pytest.skip("scaled_dot_product_attention is in BEVFORMER_HOST_OPS")
+@pytest.mark.parametrize("sites, args, kwargs, device_error", CALLS)
+def test_scaled_dot_product_attention(device, sites, args, kwargs, device_error):
+    if "scaled_dot_product_attention" in HOST_OPS or any(
+        f"scaled_dot_product_attention@{site}" in HOST_OPS for site in sites
+    ):
+        pytest.skip("scaled_dot_product_attention or its call site is in BEVFORMER_HOST_OPS")
     check_call("scaled_dot_product_attention", device, args, kwargs, device_error)

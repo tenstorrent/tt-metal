@@ -19,6 +19,7 @@ from models.experimental.bevformer.quasar.tt.tt_host_fallback import HOST_OPS
 CALLS = [
     # models/experimental/bevformer/quasar/tt/tt_resnet.py:1147 x2
     pytest.param(
+        ["tt_resnet.py:1147"],
         (
             [
                 T(
@@ -89,6 +90,7 @@ CALLS = [
     ),
     # models/experimental/bevformer/quasar/tt/tt_resnet.py:1147 x2
     pytest.param(
+        ["tt_resnet.py:1147"],
         (
             [
                 T(
@@ -159,6 +161,7 @@ CALLS = [
     ),
     # models/experimental/bevformer/quasar/tt/tt_resnet.py:1147 x2
     pytest.param(
+        ["tt_resnet.py:1147"],
         (
             [
                 T(
@@ -229,6 +232,7 @@ CALLS = [
     ),
     # models/experimental/bevformer/quasar/tt/tt_fpn.py:165 x2
     pytest.param(
+        ["tt_fpn.py:165"],
         (
             [
                 T(
@@ -299,6 +303,7 @@ CALLS = [
     ),
     # models/experimental/bevformer/quasar/tt/tt_fpn.py:165 x2
     pytest.param(
+        ["tt_fpn.py:165"],
         (
             [
                 T(
@@ -369,6 +374,7 @@ CALLS = [
     ),
     # models/experimental/bevformer/quasar/tt/tt_fpn.py:165 x2
     pytest.param(
+        ["tt_fpn.py:165"],
         (
             [
                 T(
@@ -439,6 +445,7 @@ CALLS = [
     ),
     # models/experimental/bevformer/quasar/tt/tt_fpn.py:165 x2
     pytest.param(
+        ["tt_fpn.py:165"],
         (
             [
                 T(
@@ -509,6 +516,7 @@ CALLS = [
     ),
     # models/experimental/bevformer/quasar/tt/tt_perception_transformer.py:181 x2
     pytest.param(
+        ["tt_perception_transformer.py:181"],
         (
             [
                 T(
@@ -559,6 +567,7 @@ CALLS = [
     ),
     # models/experimental/bevformer/quasar/tt/tt_temporal_self_attention.py:209 x1
     pytest.param(
+        ["tt_temporal_self_attention.py:209"],
         (
             [
                 T(
@@ -589,6 +598,7 @@ CALLS = [
     ),
     # models/experimental/bevformer/quasar/tt/tt_temporal_self_attention.py:234 x2
     pytest.param(
+        ["tt_temporal_self_attention.py:234"],
         (
             [
                 T(
@@ -619,6 +629,7 @@ CALLS = [
     ),
     # models/experimental/bevformer/quasar/tt/tt_decoder.py:70 x2
     pytest.param(
+        ["tt_decoder.py:70"],
         (
             [
                 T(
@@ -649,6 +660,7 @@ CALLS = [
     ),
     # models/experimental/bevformer/quasar/tt/tt_nms_free_coder.py:345 x2
     pytest.param(
+        ["tt_nms_free_coder.py:345"],
         (
             [
                 T(
@@ -689,6 +701,7 @@ CALLS = [
     ),
     # models/experimental/bevformer/quasar/tt/tt_perception_transformer.py:211 x1
     pytest.param(
+        ["tt_perception_transformer.py:211"],
         (
             [
                 T(
@@ -719,6 +732,7 @@ CALLS = [
     ),
     # models/experimental/bevformer/quasar/tt/tt_temporal_self_attention.py:45 x1
     pytest.param(
+        ["tt_temporal_self_attention.py:45"],
         (
             [
                 T(
@@ -751,8 +765,8 @@ CALLS = [
 
 
 @pytest.mark.parametrize("device_params", [{"l1_small_size": 32 * 1024}], indirect=True)
-@pytest.mark.parametrize("args, kwargs, device_error", CALLS)
-def test_concat(device, args, kwargs, device_error):
-    if "concat" in HOST_OPS:
-        pytest.skip("concat is in BEVFORMER_HOST_OPS")
+@pytest.mark.parametrize("sites, args, kwargs, device_error", CALLS)
+def test_concat(device, sites, args, kwargs, device_error):
+    if "concat" in HOST_OPS or any(f"concat@{site}" in HOST_OPS for site in sites):
+        pytest.skip("concat or its call site is in BEVFORMER_HOST_OPS")
     check_call("concat", device, args, kwargs, device_error)

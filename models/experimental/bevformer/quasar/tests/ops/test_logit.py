@@ -19,6 +19,7 @@ from models.experimental.bevformer.quasar.tt.tt_host_fallback import HOST_OPS
 CALLS = [
     # models/experimental/bevformer/quasar/tt/tt_decoder.py:173 x2
     pytest.param(
+        ["tt_decoder.py:173"],
         (
             T(
                 (1, 900, 3),
@@ -39,8 +40,8 @@ CALLS = [
 
 
 @pytest.mark.parametrize("device_params", [{"l1_small_size": 32 * 1024}], indirect=True)
-@pytest.mark.parametrize("args, kwargs, device_error", CALLS)
-def test_logit(device, args, kwargs, device_error):
-    if "logit" in HOST_OPS:
-        pytest.skip("logit is in BEVFORMER_HOST_OPS")
+@pytest.mark.parametrize("sites, args, kwargs, device_error", CALLS)
+def test_logit(device, sites, args, kwargs, device_error):
+    if "logit" in HOST_OPS or any(f"logit@{site}" in HOST_OPS for site in sites):
+        pytest.skip("logit or its call site is in BEVFORMER_HOST_OPS")
     check_call("logit", device, args, kwargs, device_error)

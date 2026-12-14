@@ -19,6 +19,7 @@ from models.experimental.bevformer.quasar.tt.tt_host_fallback import HOST_OPS
 CALLS = [
     # models/experimental/bevformer/quasar/tt/tt_spatial_cross_attention.py:240 x2
     pytest.param(
+        ["tt_spatial_cross_attention.py:240"],
         (
             T((6, 1, 40000, 1), ttnn.DataType.FLOAT32, ttnn.Layout.TILE, ttnn.DRAM_MEMORY_CONFIG, choices=[0.0, 1.0]),
             -2,
@@ -30,6 +31,7 @@ CALLS = [
     ),
     # models/experimental/bevformer/quasar/tt/tt_resnet.py:1163 x12
     pytest.param(
+        ["tt_resnet.py:1163"],
         (
             T(
                 (1, 1, 3, 1484800),
@@ -50,6 +52,7 @@ CALLS = [
     ),
     # models/experimental/bevformer/quasar/tt/tt_nms_free_coder.py:231 x2
     pytest.param(
+        ["tt_nms_free_coder.py:231"],
         (
             T(
                 (1, 1, 1, 320),
@@ -72,6 +75,7 @@ CALLS = [
     ),
     # models/experimental/bevformer/quasar/tt/tt_nms_free_coder.py:234 x2
     pytest.param(
+        ["tt_nms_free_coder.py:234"],
         (
             T(
                 (1, 1, 320, 1),
@@ -82,6 +86,7 @@ CALLS = [
                 high=319.0,
                 mean=159.5,
                 std=92.52,
+                integral=True,
             ),
             -2,
             -1,
@@ -94,8 +99,8 @@ CALLS = [
 
 
 @pytest.mark.parametrize("device_params", [{"l1_small_size": 32 * 1024}], indirect=True)
-@pytest.mark.parametrize("args, kwargs, device_error", CALLS)
-def test_transpose(device, args, kwargs, device_error):
-    if "transpose" in HOST_OPS:
-        pytest.skip("transpose is in BEVFORMER_HOST_OPS")
+@pytest.mark.parametrize("sites, args, kwargs, device_error", CALLS)
+def test_transpose(device, sites, args, kwargs, device_error):
+    if "transpose" in HOST_OPS or any(f"transpose@{site}" in HOST_OPS for site in sites):
+        pytest.skip("transpose or its call site is in BEVFORMER_HOST_OPS")
     check_call("transpose", device, args, kwargs, device_error)

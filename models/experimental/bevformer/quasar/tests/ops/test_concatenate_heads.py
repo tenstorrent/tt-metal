@@ -19,6 +19,7 @@ from models.experimental.bevformer.quasar.tt.tt_host_fallback import HOST_OPS
 CALLS = [
     # models/experimental/bevformer/quasar/tt/tt_decoder.py:80 x2
     pytest.param(
+        ["tt_decoder.py:80"],
         (
             T(
                 (1, 8, 900, 32),
@@ -39,8 +40,8 @@ CALLS = [
 
 
 @pytest.mark.parametrize("device_params", [{"l1_small_size": 32 * 1024}], indirect=True)
-@pytest.mark.parametrize("args, kwargs, device_error", CALLS)
-def test_concatenate_heads(device, args, kwargs, device_error):
-    if "concatenate_heads" in HOST_OPS:
-        pytest.skip("concatenate_heads is in BEVFORMER_HOST_OPS")
+@pytest.mark.parametrize("sites, args, kwargs, device_error", CALLS)
+def test_concatenate_heads(device, sites, args, kwargs, device_error):
+    if "concatenate_heads" in HOST_OPS or any(f"concatenate_heads@{site}" in HOST_OPS for site in sites):
+        pytest.skip("concatenate_heads or its call site is in BEVFORMER_HOST_OPS")
     check_call("concatenate_heads", device, args, kwargs, device_error)

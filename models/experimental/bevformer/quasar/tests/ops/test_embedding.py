@@ -19,6 +19,7 @@ from models.experimental.bevformer.quasar.tt.tt_host_fallback import HOST_OPS
 CALLS = [
     # models/experimental/bevformer/quasar/tt/tt_spatial_cross_attention.py:344 x2
     pytest.param(
+        ["tt_spatial_cross_attention.py:344"],
         (
             T(
                 (1, 1, 1, 60096),
@@ -46,6 +47,7 @@ CALLS = [
     ),
     # models/experimental/bevformer/quasar/tt/tt_spatial_cross_attention.py:562 x2
     pytest.param(
+        ["tt_spatial_cross_attention.py:562"],
         (
             T(
                 (1, 1, 1, 60096),
@@ -73,6 +75,7 @@ CALLS = [
     ),
     # models/experimental/bevformer/quasar/tt/tt_spatial_cross_attention.py:626 x4
     pytest.param(
+        ["tt_spatial_cross_attention.py:626"],
         (
             T(
                 (1, 1, 1, 40000),
@@ -100,6 +103,7 @@ CALLS = [
     ),
     # models/experimental/bevformer/quasar/tt/tt_nms_free_coder.py:86 x6
     pytest.param(
+        ["tt_nms_free_coder.py:86"],
         (
             T(
                 (1, 1, 1, 300),
@@ -127,6 +131,7 @@ CALLS = [
     ),
     # models/experimental/bevformer/quasar/tt/tt_nms_free_coder.py:86 x6
     pytest.param(
+        ["tt_nms_free_coder.py:86"],
         (
             T(
                 (1, 1, 1, 300),
@@ -154,6 +159,7 @@ CALLS = [
     ),
     # models/experimental/bevformer/quasar/tt/tt_perception_transformer.py:187 x1
     pytest.param(
+        ["tt_perception_transformer.py:187"],
         (
             T(
                 (1, 1, 1, 40000),
@@ -183,8 +189,8 @@ CALLS = [
 
 
 @pytest.mark.parametrize("device_params", [{"l1_small_size": 32 * 1024}], indirect=True)
-@pytest.mark.parametrize("args, kwargs, device_error", CALLS)
-def test_embedding(device, args, kwargs, device_error):
-    if "embedding" in HOST_OPS:
-        pytest.skip("embedding is in BEVFORMER_HOST_OPS")
+@pytest.mark.parametrize("sites, args, kwargs, device_error", CALLS)
+def test_embedding(device, sites, args, kwargs, device_error):
+    if "embedding" in HOST_OPS or any(f"embedding@{site}" in HOST_OPS for site in sites):
+        pytest.skip("embedding or its call site is in BEVFORMER_HOST_OPS")
     check_call("embedding", device, args, kwargs, device_error)

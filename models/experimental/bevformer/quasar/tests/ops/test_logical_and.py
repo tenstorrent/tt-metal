@@ -19,6 +19,7 @@ from models.experimental.bevformer.quasar.tt.tt_host_fallback import HOST_OPS
 CALLS = [
     # models/experimental/bevformer/quasar/tt/tt_point_sampling_3d_2d.py:234 x2, models/experimental/bevformer/quasar/tt/tt_point_sampling_3d_2d.py:236 x2
     pytest.param(
+        ["tt_point_sampling_3d_2d.py:234", "tt_point_sampling_3d_2d.py:236"],
         (
             T((1, 6, 1250, 256), ttnn.DataType.FLOAT32, ttnn.Layout.TILE, ttnn.DRAM_MEMORY_CONFIG, choices=[0.0, 1.0]),
             T((1, 6, 1250, 256), ttnn.DataType.FLOAT32, ttnn.Layout.TILE, ttnn.DRAM_MEMORY_CONFIG, choices=[0.0, 1.0]),
@@ -29,6 +30,7 @@ CALLS = [
     ),
     # models/experimental/bevformer/quasar/tt/tt_spatial_cross_attention.py:359 x4
     pytest.param(
+        ["tt_spatial_cross_attention.py:359"],
         (
             T((1, 1, 6, 40000), ttnn.DataType.FLOAT32, ttnn.Layout.TILE, ttnn.DRAM_MEMORY_CONFIG, choices=[0.0, 1.0]),
             T((1, 1, 6, 40000), ttnn.DataType.FLOAT32, ttnn.Layout.TILE, ttnn.DRAM_MEMORY_CONFIG, choices=[0.0, 1.0]),
@@ -39,6 +41,7 @@ CALLS = [
     ),
     # models/experimental/bevformer/quasar/tt/tt_nms_free_coder.py:318 x6, models/experimental/bevformer/quasar/tt/tt_nms_free_coder.py:322 x4
     pytest.param(
+        ["tt_nms_free_coder.py:318", "tt_nms_free_coder.py:322"],
         (
             T((1, 300, 1), ttnn.DataType.FLOAT32, ttnn.Layout.TILE, ttnn.L1_MEMORY_CONFIG, choices=[1.0]),
             T((1, 300, 1), ttnn.DataType.FLOAT32, ttnn.Layout.TILE, ttnn.L1_MEMORY_CONFIG, choices=[1.0]),
@@ -51,8 +54,8 @@ CALLS = [
 
 
 @pytest.mark.parametrize("device_params", [{"l1_small_size": 32 * 1024}], indirect=True)
-@pytest.mark.parametrize("args, kwargs, device_error", CALLS)
-def test_logical_and(device, args, kwargs, device_error):
-    if "logical_and" in HOST_OPS:
-        pytest.skip("logical_and is in BEVFORMER_HOST_OPS")
+@pytest.mark.parametrize("sites, args, kwargs, device_error", CALLS)
+def test_logical_and(device, sites, args, kwargs, device_error):
+    if "logical_and" in HOST_OPS or any(f"logical_and@{site}" in HOST_OPS for site in sites):
+        pytest.skip("logical_and or its call site is in BEVFORMER_HOST_OPS")
     check_call("logical_and", device, args, kwargs, device_error)

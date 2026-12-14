@@ -1,0 +1,196 @@
+[
+  {
+    "platform": "blackhole",
+    "op": "softmax",
+    "error": "DM threads, but the target architecture does not support multi-threaded kernels",
+    "area": "ttnn op",
+    "verified": true,
+    "cause": "The Quasar softmax runs its reader and writer on several DM threads, which only Quasar has; Blackhole rejects the kernels (tt_metal/impl/metal2_host_api/program_spec/validation/kernel_spec.cpp). Not a Quasar gap.",
+    "fix": "None needed for Quasar. On Blackhole the model runs softmax on the host (BEVFORMER_HOST_FALLBACK=1).",
+    "evidence": "the error names the kernel spec check; the same cases are not this error on ttsim"
+  },
+  {
+    "platform": "blackhole",
+    "error": "ttnn.experimental.quasar binary op",
+    "area": "ttnn op",
+    "verified": true,
+    "cause": "On Wormhole and Blackhole the binary fork has only its Metal 2.0 factory, which refuses a float32 subtile broadcast, row-major and int32 (binary_ng_device_operation.cpp select_program_factory). Not a Quasar gap: on ttsim the native factory runs the float32 broadcasts.",
+    "fix": "None needed for Quasar. On Blackhole the model runs these calls on the host (BEVFORMER_HOST_FALLBACK=1).",
+    "evidence": "STATUS_ttsim: the float32 ROW_B, COL_B and SCALAR_B cases of add, multiply, subtract, div, ge and where pass"
+  },
+  {
+    "platform": "blackhole",
+    "op": "to_layout",
+    "error": "Statically allocated dataflow buffers .* beyond max L1 size",
+    "area": "ttnn op",
+    "verified": true,
+    "cause": "to_layout to TILE of these row-major inputs on one core sizes its dataflow buffers for the whole input: 2.6 MB and 190 MB against 1.5 MB of L1 (validation of statically allocated dataflow buffers).",
+    "fix": "Tilize in blocks that fit L1 in the tilize program factory.",
+    "evidence": "the error gives the size and the limit"
+  },
+  {
+    "platform": "ttsim",
+    "op": "softmax",
+    "error": "^hang",
+    "area": "tt-metal runtime",
+    "verified": true,
+    "cause": "From ttsim f9259339 (after v1.17.1) the NOC transaction id is 4 bits, as on Quasar (NOC_MAX_TRANSACTION_ID 0xF); the DFB implicit-sync reads and writes the softmax uses take ids 16-31 (HW_TXN_ID_MAX = 31 in tt_metal/hw/inc/internal/tt-2xx/dataflow_buffer/dataflow_buffer_config.h), whose completions count under id - 16, so the wait never ends. On ttsim v1.17.1, which still takes 5-bit ids, it passes; on Quasar hardware it would hang as on ttsim main (not run on silicon).",
+    "fix": "Allocate the DFB pool within ids 8-15 (HW_TXN_ID_MAX = 15) in tt-metal.",
+    "evidence": "tt_ms_deformable_attention_85 passes on ttsim v1.17.1 (50845de0) in 29 s and hangs on 5d9074a6; the ViT port bisected the same softmax hang to ttsim f9259339 (v1.17.1..3a93ccf9); this case was not bisected itself"
+  },
+  {
+    "platform": "ttsim",
+    "op": "fused_msda_from_offsets",
+    "error": "fused_msda is not supported on Quasar",
+    "area": "ttnn op",
+    "verified": true,
+    "cause": "fused_msda refuses Quasar in its validation (fused_msda_device_operation.cpp:80).",
+    "fix": "Port the op's program factory to Quasar dataflow buffers.",
+    "evidence": "the op's validation"
+  },
+  {
+    "platform": "ttsim",
+    "error": "sfpu_dest_mode: fmt=255",
+    "area": "LLK",
+    "verified": false,
+    "cause": "The SFPU runs with Dest's format unset (DataFormat::Invalid, 255): no init programmed the format for this integer path (ttsim tensix.cpp sfpu_dest_mode).",
+    "fix": "Program Dest's format in the SFPU init for the op's integer format.",
+    "evidence": "ttsim check only",
+    "op": "where"
+  },
+  {
+    "platform": "ttsim",
+    "op": "cumsum",
+    "error": "^hang",
+    "area": "ttsim",
+    "verified": false,
+    "cause": "Slow, not hung: cumsum over the last dim is exact on ttsim at widths 64, 320 and 1280 (4.7, 6.2 and 21.6 s), and its time grows faster than the width, so 40000 columns overrun the 600 s case watchdog. On Blackhole the case passes.",
+    "fix": "Rerun the case with a longer OP_TESTS_CASE_TIMEOUT to confirm; if the time keeps growing faster than linearly, read the cumsum program factory for per-tile work that repeats across the row.",
+    "evidence": "probe on ttsim 5d9074a6; no result in 420 s on v1.17.1 and 600 s on 5d9074a6"
+  },
+  {
+    "platform": "ttsim",
+    "op": "conv2d",
+    "error": "^hang",
+    "area": "ttnn op",
+    "verified": false,
+    "cause": "The Quasar conv2d fork hangs on Blackhole too, and on ttsim v1.17.1 as on ttsim main, so neither ttsim nor its 4-bit NOC transaction id causes it; where the kernels wait is not found yet.",
+    "fix": "Find the stuck kernel with tt-triage / the watcher on Blackhole, where it also hangs, and fix the fork's program factory or kernels.",
+    "evidence": "tt_common_645: no result in 420 s on ttsim v1.17.1 (50845de0) and 600 s on 5d9074a6; the model's conv2d on Blackhole hangs (BEVFORMER_HOST_OPS=conv2d in every Blackhole run)"
+  },
+  {
+    "platform": "ttsim",
+    "op": "logit",
+    "error": "inf/nan",
+    "area": "LLK",
+    "verified": false,
+    "cause": "The logit kernel (unary/device/kernels/compute/logit_kernel.cpp) gives -inf for every input, log(0): x / (1 - x) comes out 0. clamp and log alone are right, so the fault is in the chain's middle: the second copy of the tmp0 tile into Dest 1, or the SFPU binary divide of Dest 1 by Dest 0.",
+    "fix": "Run copy_tile to Dest 1 and the SFPU binary divide on Dest 1 / Dest 0 alone on Quasar to find which one zeroes the quotient, and fix that LLK.",
+    "evidence": "probe on ttsim 5d9074a6: logit of 0.01..0.99 gives -inf in float32 and bfloat16, with and without eps; clamp and log of the same tensor are right"
+  },
+  {
+    "platform": "ttsim",
+    "error": "noc_cmd_ctrl: multicast",
+    "area": "ttsim",
+    "verified": true,
+    "cause": "The op's multicast program config (linear, matmul, conv2d) sends its operands by NOC multicast; ttsim's Quasar NOC does not model multicast (ttsim src/tile.cpp noc_cmd_ctrl, the multicast bit is UnimplementedFunctionality).",
+    "fix": "Model NOC multicast in ttsim.",
+    "evidence": "ttsim 5d9074a6 src/tile.cpp:2077"
+  },
+  {
+    "platform": "ttsim",
+    "op": "typecast",
+    "error": "Typecast to DataType::UINT32 is not supported on Quasar",
+    "area": "LLK",
+    "verified": true,
+    "cause": "The Quasar SFPU typecast has no uint32/uint16 store mode, so the op refuses a uint32 output (typecast_device_op.cpp:129). Its consumers here take only uint32: embedding / row gather indexes, scatter and the MSDA valid counts.",
+    "fix": "Add a uint32 store mode to the Quasar typecast LLK (ckernel_sfpu_typecast.h), then lift the op's check.",
+    "evidence": "the op's check and its comment; tt_nms_free_coder.py:234,282,293 and tt_spatial_cross_attention.py:47,367 feed uint32-only ops"
+  },
+  {
+    "platform": "ttsim",
+    "error": "data format 'UInt32' which is not supported on architecture quasar",
+    "area": "tt-metal runtime",
+    "verified": true,
+    "cause": "is_supported_quasar (tt_metal/common/tt_backend_api_types.cpp) leaves UInt32 out, so any dataflow buffer of a uint32 tensor fails validation (dfb.cpp:164): the FPU has no UInt32, and the format stays off until FPU ops can refuse it while SFPU and data-movement ops accept it.",
+    "fix": "Allow UInt32 for data-movement and SFPU dataflow buffers and refuse it per FPU op.",
+    "evidence": "tt_backend_api_types.cpp is_supported_quasar"
+  },
+  {
+    "platform": "ttsim",
+    "op": "pad",
+    "error": "self-looped by data-movement kernel",
+    "area": "ttnn op",
+    "verified": true,
+    "cause": "pad's writer both produces and consumes cb_pad; Quasar (gen2) dataflow buffers forbid a data-movement self-loop (dfb.cpp:678).",
+    "fix": "Hold the pad value in a scratchpad, not a self-looped dataflow buffer, in pad's program factory.",
+    "evidence": "the validation message names the buffer and kernel"
+  },
+  {
+    "platform": "ttsim",
+    "op": "modulated_deform_conv2d",
+    "error": "not supported on Quasar",
+    "area": "ttnn op",
+    "verified": true,
+    "cause": "modulated_deform_conv2d refuses Quasar in its validation (modulated_deform_conv2d device_operation.cpp:58).",
+    "fix": "Port the op's program factory to Quasar dataflow buffers.",
+    "evidence": "the op's validation"
+  },
+  {
+    "platform": "ttsim",
+    "op": "untilize_and_split_heads",
+    "error": "not supported on Quasar",
+    "area": "ttnn op",
+    "verified": true,
+    "cause": "untilize_and_split_heads refuses Quasar in its validation (device_operation.cpp:20).",
+    "fix": "Port the op's program factory to Quasar dataflow buffers.",
+    "evidence": "the op's validation"
+  },
+  {
+    "platform": "ttsim",
+    "op": "to_layout",
+    "error": "ring_bytes <= unreserved_l1_size",
+    "area": "ttnn op",
+    "verified": true,
+    "cause": "to_layout sizes one dataflow buffer ring for the whole tensor: 95 MB against 3.86 MB of free L1 (dataflow_buffer.cpp:1710).",
+    "fix": "Bound the ring to a block that fits L1 in the tilize program factory.",
+    "evidence": "the error gives the size and the limit"
+  },
+  {
+    "op": "remainder",
+    "error": "Expected integer scalar divisor",
+    "area": "ttnn op",
+    "verified": true,
+    "cause": "The fork binds remainder's scalar as a float (binary/binary_nanobind.cpp:1774, BinaryOpTensorScalarFn), and the unary path refuses a float divisor for a uint32 input (unary_op_utils.cpp:438).",
+    "fix": "Bind an integer scalar overload for remainder in the fork.",
+    "evidence": "the same error on Blackhole and ttsim"
+  },
+  {
+    "platform": "ttsim",
+    "error": "ttnn.experimental.quasar binary op (WHERE_TTS|.*(ROW_MAJOR|INT32|ROW_A_COL_B))",
+    "area": "ttnn op",
+    "verified": true,
+    "cause": "The native Quasar binary factory's gate does not admit row-major, int32, a ROW_A_COL_B broadcast, or where with a scalar unless its condition and value are bf16 (binary_ng_device_operation.cpp select_program_factory).",
+    "fix": "Extend the native factory and its gate to these layouts, dtypes and broadcasts.",
+    "evidence": "the gate's message lists them"
+  },
+  {
+    "platform": "ttsim",
+    "error": "tile counter overflowed capacity",
+    "area": "ttnn op",
+    "verified": false,
+    "cause": "A kernel posts more tiles to a dataflow buffer than the buffer holds (ttsim src/tensix.cpp tile_counter_write_local); hardware would overwrite unread tiles. Seen only at base's shapes.",
+    "fix": "Size the dataflow buffer or the posted block so a post never exceeds the capacity, in the op's program factory.",
+    "evidence": "ttsim check only; the op's program factory not read yet"
+  },
+  {
+    "platform": "ttsim",
+    "op": "to_layout",
+    "error": "check_unpack_formats: in_fmt=8",
+    "area": "LLK",
+    "verified": false,
+    "cause": "An int32 (DataFormat 8) tilize unpacks into SrcA, which cannot hold int32 (ttsim src/tensix.cpp check_unpack_formats), although the tilize program factories ask for UnpackToDest on Quasar for an int32 input (tilize_multi_core_*_program_factory.cpp).",
+    "fix": "Make the Quasar tilize unpack honour UnpackToDest for int32.",
+    "evidence": "ttsim check; the factories' unpack modes read, the LLK tilize unpack not yet"
+  }
+]

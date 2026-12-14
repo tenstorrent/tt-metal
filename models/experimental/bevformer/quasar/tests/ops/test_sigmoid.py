@@ -19,6 +19,7 @@ from models.experimental.bevformer.quasar.tt.tt_host_fallback import HOST_OPS
 CALLS = [
     # models/experimental/bevformer/quasar/tt/tt_decoder.py:188 x2
     pytest.param(
+        ["tt_decoder.py:188"],
         (
             T(
                 (1, 900, 3),
@@ -37,6 +38,7 @@ CALLS = [
     ),
     # models/experimental/bevformer/quasar/tt/tt_nms_free_coder.py:289 x2
     pytest.param(
+        ["tt_nms_free_coder.py:289"],
         (
             T(
                 (1, 1, 1, 300),
@@ -57,8 +59,8 @@ CALLS = [
 
 
 @pytest.mark.parametrize("device_params", [{"l1_small_size": 32 * 1024}], indirect=True)
-@pytest.mark.parametrize("args, kwargs, device_error", CALLS)
-def test_sigmoid(device, args, kwargs, device_error):
-    if "sigmoid" in HOST_OPS:
-        pytest.skip("sigmoid is in BEVFORMER_HOST_OPS")
+@pytest.mark.parametrize("sites, args, kwargs, device_error", CALLS)
+def test_sigmoid(device, sites, args, kwargs, device_error):
+    if "sigmoid" in HOST_OPS or any(f"sigmoid@{site}" in HOST_OPS for site in sites):
+        pytest.skip("sigmoid or its call site is in BEVFORMER_HOST_OPS")
     check_call("sigmoid", device, args, kwargs, device_error)

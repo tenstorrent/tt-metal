@@ -19,6 +19,7 @@ from models.experimental.bevformer.quasar.tt.tt_host_fallback import HOST_OPS
 CALLS = [
     # models/experimental/bevformer/quasar/tt/tt_common.py:572 x2, models/experimental/bevformer/quasar/tt/tt_resnet.py:911 x24
     pytest.param(
+        ["tt_common.py:572", "tt_resnet.py:911"],
         (
             T((1, 1, 92800, 64), ttnn.DataType.BFLOAT16, ttnn.Layout.ROW_MAJOR, ttnn.DRAM_MEMORY_CONFIG, choices=[0.0]),
             ttnn.DRAM_MEMORY_CONFIG,
@@ -29,6 +30,7 @@ CALLS = [
     ),
     # models/experimental/bevformer/quasar/tt/tt_common.py:572 x2, models/experimental/bevformer/quasar/tt/tt_resnet.py:911 x24
     pytest.param(
+        ["tt_common.py:572", "tt_resnet.py:911"],
         (
             T(
                 (1, 1, 23200, 128),
@@ -45,6 +47,7 @@ CALLS = [
     ),
     # models/experimental/bevformer/quasar/tt/tt_common.py:572 x3
     pytest.param(
+        ["tt_common.py:572"],
         (
             T((1, 1, 5800, 256), ttnn.DataType.BFLOAT16, ttnn.Layout.ROW_MAJOR, ttnn.DRAM_MEMORY_CONFIG, choices=[0.0]),
             ttnn.DRAM_MEMORY_CONFIG,
@@ -55,6 +58,7 @@ CALLS = [
     ),
     # models/experimental/bevformer/quasar/tt/tt_common.py:572 x2
     pytest.param(
+        ["tt_common.py:572"],
         (
             T((1, 1, 1450, 512), ttnn.DataType.BFLOAT16, ttnn.Layout.ROW_MAJOR, ttnn.DRAM_MEMORY_CONFIG, choices=[0.0]),
             ttnn.DRAM_MEMORY_CONFIG,
@@ -65,6 +69,7 @@ CALLS = [
     ),
     # models/experimental/bevformer/quasar/tt/tt_common.py:572 x1
     pytest.param(
+        ["tt_common.py:572"],
         (
             T((1, 1, 1484800, 8), ttnn.DataType.BFLOAT16, ttnn.Layout.TILE, ttnn.DRAM_MEMORY_CONFIG, choices=[0.0]),
             ttnn.DRAM_MEMORY_CONFIG,
@@ -75,6 +80,7 @@ CALLS = [
     ),
     # models/experimental/bevformer/quasar/tt/tt_common.py:572 x1
     pytest.param(
+        ["tt_common.py:572"],
         (
             T(
                 (1, 1, 23200, 256),
@@ -91,6 +97,7 @@ CALLS = [
     ),
     # models/experimental/bevformer/quasar/tt/tt_common.py:572 x2
     pytest.param(
+        ["tt_common.py:572"],
         (
             T((1, 1, 1450, 256), ttnn.DataType.BFLOAT16, ttnn.Layout.ROW_MAJOR, ttnn.DRAM_MEMORY_CONFIG, choices=[0.0]),
             ttnn.DRAM_MEMORY_CONFIG,
@@ -101,6 +108,7 @@ CALLS = [
     ),
     # models/experimental/bevformer/quasar/tt/tt_resnet.py:1160 x12
     pytest.param(
+        ["tt_resnet.py:1160"],
         (
             T(
                 (1, 1, 3, 1484800),
@@ -122,6 +130,7 @@ CALLS = [
     ),
     # models/experimental/bevformer/quasar/tt/tt_common.py:605 x48, models/experimental/bevformer/quasar/tt/tt_resnet.py:904 x24
     pytest.param(
+        ["tt_common.py:605", "tt_resnet.py:904"],
         (
             T(
                 (1, 1, 92800, 64),
@@ -141,6 +150,7 @@ CALLS = [
     ),
     # models/experimental/bevformer/quasar/tt/tt_common.py:605 x12, models/experimental/bevformer/quasar/tt/tt_resnet.py:915 x24, models/experimental/bevformer/quasar/tt/tt_resnet.py:918 x24
     pytest.param(
+        ["tt_common.py:605", "tt_resnet.py:915", "tt_resnet.py:918"],
         (
             T(
                 (1, 1, 92800, 256),
@@ -160,6 +170,7 @@ CALLS = [
     ),
     # models/experimental/bevformer/quasar/tt/tt_common.py:605 x24
     pytest.param(
+        ["tt_common.py:605"],
         (
             T(
                 (1, 1, 23200, 256),
@@ -179,6 +190,7 @@ CALLS = [
     ),
     # models/experimental/bevformer/quasar/tt/tt_common.py:605 x24, models/experimental/bevformer/quasar/tt/tt_resnet.py:904 x24
     pytest.param(
+        ["tt_common.py:605", "tt_resnet.py:904"],
         (
             T(
                 (1, 1, 23200, 128),
@@ -198,6 +210,7 @@ CALLS = [
     ),
     # models/experimental/bevformer/quasar/tt/tt_common.py:605 x24, models/experimental/bevformer/quasar/tt/tt_resnet.py:915 x24, models/experimental/bevformer/quasar/tt/tt_resnet.py:918 x24
     pytest.param(
+        ["tt_common.py:605", "tt_resnet.py:915", "tt_resnet.py:918"],
         (
             T(
                 (1, 1, 23200, 512),
@@ -217,6 +230,7 @@ CALLS = [
     ),
     # models/experimental/bevformer/quasar/tt/tt_common.py:605 x24
     pytest.param(
+        ["tt_common.py:605"],
         (
             T(
                 (1, 1, 5800, 512),
@@ -236,6 +250,7 @@ CALLS = [
     ),
     # models/experimental/bevformer/quasar/tt/tt_common.py:605 x24, models/experimental/bevformer/quasar/tt/tt_resnet.py:904 x24, models/experimental/bevformer/quasar/tt/tt_resnet.py:911 x24
     pytest.param(
+        ["tt_common.py:605", "tt_resnet.py:904", "tt_resnet.py:911"],
         (
             T(
                 (1, 1, 5800, 256),
@@ -255,6 +270,7 @@ CALLS = [
     ),
     # models/experimental/bevformer/quasar/tt/tt_resnet.py:131 x24
     pytest.param(
+        ["tt_resnet.py:131"],
         (
             T(
                 (1, 1, 5800, 27),
@@ -276,6 +292,7 @@ CALLS = [
     ),
     # models/experimental/bevformer/quasar/tt/tt_common.py:605 x24, models/experimental/bevformer/quasar/tt/tt_resnet.py:915 x24, models/experimental/bevformer/quasar/tt/tt_resnet.py:918 x24
     pytest.param(
+        ["tt_common.py:605", "tt_resnet.py:915", "tt_resnet.py:918"],
         (
             T(
                 (1, 1, 5800, 1024),
@@ -295,6 +312,7 @@ CALLS = [
     ),
     # models/experimental/bevformer/quasar/tt/tt_common.py:605 x24
     pytest.param(
+        ["tt_common.py:605"],
         (
             T(
                 (1, 1, 1450, 1024),
@@ -314,6 +332,7 @@ CALLS = [
     ),
     # models/experimental/bevformer/quasar/tt/tt_common.py:605 x24, models/experimental/bevformer/quasar/tt/tt_resnet.py:904 x24, models/experimental/bevformer/quasar/tt/tt_resnet.py:911 x24
     pytest.param(
+        ["tt_common.py:605", "tt_resnet.py:904", "tt_resnet.py:911"],
         (
             T(
                 (1, 1, 1450, 512),
@@ -333,6 +352,7 @@ CALLS = [
     ),
     # models/experimental/bevformer/quasar/tt/tt_resnet.py:131 x24
     pytest.param(
+        ["tt_resnet.py:131"],
         (
             T(
                 (1, 1, 1450, 27),
@@ -354,6 +374,7 @@ CALLS = [
     ),
     # models/experimental/bevformer/quasar/tt/tt_common.py:605 x24, models/experimental/bevformer/quasar/tt/tt_resnet.py:915 x24, models/experimental/bevformer/quasar/tt/tt_resnet.py:918 x24
     pytest.param(
+        ["tt_common.py:605", "tt_resnet.py:915", "tt_resnet.py:918"],
         (
             T(
                 (1, 1, 1450, 2048),
@@ -373,6 +394,7 @@ CALLS = [
     ),
     # models/experimental/bevformer/quasar/tt/tt_fpn.py:203 x12, models/experimental/bevformer/quasar/tt/tt_fpn.py:210 x12
     pytest.param(
+        ["tt_fpn.py:203", "tt_fpn.py:210"],
         (
             T(
                 (1, 1, 5800, 256),
@@ -391,6 +413,7 @@ CALLS = [
     ),
     # models/experimental/bevformer/quasar/tt/tt_fpn.py:203 x12, models/experimental/bevformer/quasar/tt/tt_fpn.py:210 x12
     pytest.param(
+        ["tt_fpn.py:203", "tt_fpn.py:210"],
         (
             T(
                 (1, 1, 23200, 256),
@@ -409,6 +432,7 @@ CALLS = [
     ),
     # models/experimental/bevformer/quasar/tt/tt_fpn.py:210 x12
     pytest.param(
+        ["tt_fpn.py:210"],
         (
             T(
                 (1, 1, 1450, 256),
@@ -427,6 +451,7 @@ CALLS = [
     ),
     # models/experimental/bevformer/quasar/tt/tt_fpn.py:22 x12
     pytest.param(
+        ["tt_fpn.py:22"],
         (
             T(
                 (1, 1, 1450, 256),
@@ -448,6 +473,7 @@ CALLS = [
     ),
     # models/experimental/bevformer/quasar/tt/tt_fpn.py:22 x12
     pytest.param(
+        ["tt_fpn.py:22"],
         (
             T(
                 (1, 1, 375, 256),
@@ -469,6 +495,7 @@ CALLS = [
     ),
     # models/experimental/bevformer/quasar/tt/tt_decoder.py:171 x4
     pytest.param(
+        ["tt_decoder.py:171"],
         (
             T(
                 (1, 900, 256),
@@ -488,6 +515,7 @@ CALLS = [
     ),
     # models/experimental/bevformer/quasar/tt/tt_decoder.py:171 x2
     pytest.param(
+        ["tt_decoder.py:171"],
         (
             T(
                 (1, 900, 3),
@@ -507,6 +535,7 @@ CALLS = [
     ),
     # models/experimental/bevformer/quasar/tt/tt_bevformer.py:47 x4
     pytest.param(
+        ["tt_bevformer.py:47"],
         (
             T(
                 (1, 1, 900, 10),
@@ -526,6 +555,7 @@ CALLS = [
     ),
     # models/experimental/bevformer/quasar/tt/tt_nms_free_coder.py:273 x4
     pytest.param(
+        ["tt_nms_free_coder.py:273"],
         (
             T(
                 (1, 900, 10),
@@ -545,6 +575,7 @@ CALLS = [
     ),
     # models/experimental/bevformer/quasar/tt/tt_bevformer.py:47 x2
     pytest.param(
+        ["tt_bevformer.py:47"],
         (
             T(
                 (1, 300),
@@ -564,6 +595,7 @@ CALLS = [
     ),
     # models/experimental/bevformer/quasar/tt/tt_bevformer.py:47 x4
     pytest.param(
+        ["tt_bevformer.py:47"],
         (
             T(
                 (1, 300),
@@ -580,6 +612,7 @@ CALLS = [
     ),
     # models/experimental/bevformer/quasar/tt/tt_bevformer.py:47 x2
     pytest.param(
+        ["tt_bevformer.py:47"],
         (
             T(
                 (1, 300, 9),
@@ -599,6 +632,7 @@ CALLS = [
     ),
     # models/experimental/bevformer/quasar/tt/tt_bevformer.py:47 x2
     pytest.param(
+        ["tt_bevformer.py:47"],
         (
             T((1, 300), ttnn.DataType.FLOAT32, ttnn.Layout.TILE, ttnn.L1_MEMORY_CONFIG, choices=[1.0]),
             ttnn.DRAM_MEMORY_CONFIG,
@@ -611,8 +645,8 @@ CALLS = [
 
 
 @pytest.mark.parametrize("device_params", [{"l1_small_size": 32 * 1024}], indirect=True)
-@pytest.mark.parametrize("args, kwargs, device_error", CALLS)
-def test_to_memory_config(device, args, kwargs, device_error):
-    if "to_memory_config" in HOST_OPS:
-        pytest.skip("to_memory_config is in BEVFORMER_HOST_OPS")
+@pytest.mark.parametrize("sites, args, kwargs, device_error", CALLS)
+def test_to_memory_config(device, sites, args, kwargs, device_error):
+    if "to_memory_config" in HOST_OPS or any(f"to_memory_config@{site}" in HOST_OPS for site in sites):
+        pytest.skip("to_memory_config or its call site is in BEVFORMER_HOST_OPS")
     check_call("to_memory_config", device, args, kwargs, device_error)

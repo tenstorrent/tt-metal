@@ -19,6 +19,7 @@ from models.experimental.bevformer.quasar.tt.tt_host_fallback import HOST_OPS
 CALLS = [
     # models/experimental/bevformer/quasar/tt/tt_spatial_cross_attention.py:329 x2
     pytest.param(
+        ["tt_spatial_cross_attention.py:329"],
         (
             T(
                 (6, 1, 40000, 4, 2),
@@ -39,6 +40,7 @@ CALLS = [
     ),
     # models/experimental/bevformer/quasar/tt/tt_spatial_cross_attention.py:370 x2
     pytest.param(
+        ["tt_spatial_cross_attention.py:370"],
         (
             T(
                 (1, 1, 40000, 1),
@@ -56,8 +58,8 @@ CALLS = [
 
 
 @pytest.mark.parametrize("device_params", [{"l1_small_size": 32 * 1024}], indirect=True)
-@pytest.mark.parametrize("args, kwargs, device_error", CALLS)
-def test_clamp(device, args, kwargs, device_error):
-    if "clamp" in HOST_OPS:
-        pytest.skip("clamp is in BEVFORMER_HOST_OPS")
+@pytest.mark.parametrize("sites, args, kwargs, device_error", CALLS)
+def test_clamp(device, sites, args, kwargs, device_error):
+    if "clamp" in HOST_OPS or any(f"clamp@{site}" in HOST_OPS for site in sites):
+        pytest.skip("clamp or its call site is in BEVFORMER_HOST_OPS")
     check_call("clamp", device, args, kwargs, device_error)

@@ -1,139 +1,194 @@
 # BEVFormer Quasar per-op tests on ttsim
 
-All 483 cases: 419 passed, 11 xfail, 53 failed, 0 skipped, 0 not run.
-Last run: 2026-12-11, commit 79e9166c8f2, grid end 3,2, 483 cases; the others keep their result from an earlier run.
+All 483 cases: 391 passed, 9 xfail, 83 failed, 0 skipped, 0 not run.
+Last run: 2026-12-14, commit cfabd162043 + uncommitted changes in quasar/, ttsim 5d9074a6 (libttsim.so built 2026-12-14 09:16 UTC), grid end 3,2, all 483 cases, in 24 `-k` parts run side by side.
 
 - passed: the device output matches the host output.
 - xfail: the device op raised the error it raised in the recorded run, a known Quasar gap.
 - failed: the device op raised another error, or its output differs from the host's.
-- skipped: not run on the device; the generated tests skip an op in `BEVFORMER_HOST_OPS`.
+- skipped: not run on the device; the generated tests skip an op or call site in `BEVFORMER_HOST_OPS`.
 - not run: no result, the run was killed or crashed before the case (ttsim aborts the process on
   an unsupported feature).
 
-Cases per op:
+Cases per op. The op is the ttnn op the cases called: the Quasar fork (`ttnn.experimental.quasar.*`) where the build has one, else mainline ttnn; two of them: the cases ran on different builds.
 
 | op | passed | xfail | failed | skipped | not run |
 |---|---|---|---|---|---|
-| abs | 1 |  |  |  |  |
-| add | 27 | 3 |  |  |  |
-| atan2 | 1 |  |  |  |  |
-| clamp | 2 |  |  |  |  |
-| concat | 12 |  | 2 |  |  |
-| concatenate_heads | 1 |  |  |  |  |
-| conv2d | 9 |  |  |  |  |
-| cumsum | 1 |  | 1 |  |  |
-| div | 2 | 1 |  |  |  |
-| divide | 1 |  |  |  |  |
-| embedding | 6 |  |  |  |  |
-| eq | 2 | 1 |  |  |  |
-| exp | 1 |  |  |  |  |
-| fill |  |  | 2 |  |  |
-| fill_implicit_tile_padding | 2 |  |  |  |  |
-| fused_msda_from_offsets |  |  | 4 |  |  |
-| ge | 4 |  |  |  |  |
-| gt | 4 | 1 |  |  |  |
-| layer_norm | 4 |  |  |  |  |
-| le | 2 |  |  |  |  |
-| linear | 35 |  | 4 |  |  |
-| logical_and | 3 |  |  |  |  |
-| logit |  |  | 1 |  |  |
-| lt | 1 |  |  |  |  |
-| matmul | 2 |  |  |  |  |
-| max | 1 |  |  |  |  |
-| max_pool2d | 1 |  |  |  |  |
-| maximum | 1 |  |  |  |  |
-| modulated_deform_conv2d |  |  | 2 |  |  |
-| multiply | 13 |  |  |  |  |
-| pad | 1 |  | 5 |  |  |
-| relu | 1 |  |  |  |  |
-| remainder |  | 1 |  |  |  |
-| reshape | 79 |  |  |  |  |
-| scaled_dot_product_attention | 1 |  |  |  |  |
-| scatter | 3 |  |  |  |  |
-| sigmoid | 2 |  |  |  |  |
-| slice | 21 |  |  |  |  |
-| slice_write | 1 |  |  |  |  |
-| softmax | 1 | 2 |  |  |  |
-| split_query_key_value_and_split_heads | 1 |  |  |  |  |
-| subtract | 8 |  |  |  |  |
-| sum | 4 |  | 3 |  |  |
-| to_device | 35 |  |  |  |  |
-| to_layout | 69 |  | 6 |  |  |
-| to_memory_config | 34 |  |  |  |  |
-| topk | 1 |  |  |  |  |
-| transpose | 4 |  |  |  |  |
-| typecast |  |  | 18 |  |  |
-| unsqueeze | 5 |  |  |  |  |
-| untilize_and_split_heads |  |  | 3 |  |  |
-| upsample | 2 |  |  |  |  |
-| where |  | 2 | 2 |  |  |
-| zeros | 7 |  |  |  |  |
+| [ttnn.abs](test_abs.py) | 1 |  |  |  |  |
+| [ttnn.experimental.quasar.add](test_add.py) | 27 | 3 |  |  |  |
+| [ttnn.experimental.quasar.atan2](test_atan2.py) | 1 |  |  |  |  |
+| [ttnn.clamp](test_clamp.py) | 2 |  |  |  |  |
+| [ttnn.concat](test_concat.py) | 12 |  | 2 |  |  |
+| [ttnn.transformer.concatenate_heads](test_concatenate_heads.py) | 1 |  |  |  |  |
+| [ttnn.experimental.quasar.conv2d](test_conv2d.py) |  |  | 9 |  |  |
+| [ttnn.cumsum](test_cumsum.py) | 1 |  | 1 |  |  |
+| [ttnn.experimental.quasar.div](test_div.py) | 2 | 1 |  |  |  |
+| [ttnn.experimental.quasar.divide](test_divide.py) | 1 |  |  |  |  |
+| [ttnn.embedding](test_embedding.py) | 6 |  |  |  |  |
+| [ttnn.experimental.quasar.eq](test_eq.py) | 2 | 1 |  |  |  |
+| [ttnn.exp](test_exp.py) | 1 |  |  |  |  |
+| [ttnn.fill](test_fill.py) |  |  | 2 |  |  |
+| [ttnn.fill_implicit_tile_padding](test_fill_implicit_tile_padding.py) | 2 |  |  |  |  |
+| [ttnn.experimental.fused_msda_from_offsets](test_fused_msda_from_offsets.py) |  |  | 4 |  |  |
+| [ttnn.experimental.quasar.ge](test_ge.py) | 4 |  |  |  |  |
+| [ttnn.experimental.quasar.gt](test_gt.py) | 4 | 1 |  |  |  |
+| [ttnn.layer_norm](test_layer_norm.py) | 4 |  |  |  |  |
+| [ttnn.experimental.quasar.le](test_le.py) | 2 |  |  |  |  |
+| [ttnn.experimental.quasar.linear](test_linear.py) | 2 |  | 37 |  |  |
+| [ttnn.experimental.quasar.logical_and](test_logical_and.py) | 3 |  |  |  |  |
+| [ttnn.logit](test_logit.py) |  |  | 1 |  |  |
+| [ttnn.experimental.quasar.lt](test_lt.py) | 1 |  |  |  |  |
+| [ttnn.experimental.quasar.matmul](test_matmul.py) | 1 |  | 1 |  |  |
+| [ttnn.max](test_max.py) | 1 |  |  |  |  |
+| [ttnn.experimental.quasar.max_pool2d](test_max_pool2d.py) |  |  | 1 |  |  |
+| [ttnn.experimental.quasar.maximum](test_maximum.py) | 1 |  |  |  |  |
+| [ttnn.experimental.modulated_deform_conv2d](test_modulated_deform_conv2d.py) |  |  | 2 |  |  |
+| [ttnn.experimental.quasar.multiply](test_multiply.py) | 13 |  |  |  |  |
+| [ttnn.experimental.quasar.pad](test_pad.py) | 5 |  | 1 |  |  |
+| [ttnn.relu](test_relu.py) | 1 |  |  |  |  |
+| [ttnn.experimental.quasar.remainder](test_remainder.py) |  | 1 |  |  |  |
+| [ttnn.experimental.quasar.reshape](test_reshape.py) | 78 |  | 1 |  |  |
+| [ttnn.experimental.quasar.transformer.scaled_dot_product_attention](test_scaled_dot_product_attention.py) | 1 |  |  |  |  |
+| [ttnn.scatter](test_scatter.py) | 3 |  |  |  |  |
+| [ttnn.sigmoid](test_sigmoid.py) | 2 |  |  |  |  |
+| [ttnn.experimental.quasar.slice](test_slice.py) | 21 |  |  |  |  |
+| [ttnn.experimental.quasar.slice_write](test_slice_write.py) | 1 |  |  |  |  |
+| [ttnn.experimental.quasar.softmax](test_softmax.py) |  |  | 3 |  |  |
+| [ttnn.transformer.split_query_key_value_and_split_heads](test_split_query_key_value_and_split_heads.py) | 1 |  |  |  |  |
+| [ttnn.experimental.quasar.subtract](test_subtract.py) | 8 |  |  |  |  |
+| [ttnn.sum](test_sum.py) | 7 |  |  |  |  |
+| [ttnn.experimental.quasar.to_device](test_to_device.py) | 35 |  |  |  |  |
+| [ttnn.experimental.quasar.to_layout](test_to_layout.py) | 69 |  | 6 |  |  |
+| [ttnn.experimental.quasar.to_memory_config](test_to_memory_config.py) | 34 |  |  |  |  |
+| [ttnn.topk](test_topk.py) | 1 |  |  |  |  |
+| [ttnn.experimental.quasar.transpose](test_transpose.py) | 4 |  |  |  |  |
+| [ttnn.typecast](test_typecast.py) | 11 |  | 7 |  |  |
+| [ttnn.unsqueeze](test_unsqueeze.py) | 5 |  |  |  |  |
+| [ttnn.experimental.untilize_and_split_heads](test_untilize_and_split_heads.py) |  |  | 3 |  |  |
+| [ttnn.experimental.quasar.upsample](test_upsample.py) | 2 |  |  |  |  |
+| [ttnn.experimental.quasar.where](test_where.py) |  | 2 | 2 |  |  |
+| [ttnn.zeros](test_zeros.py) | 7 |  |  |  |  |
 
-Failed, xfail and not run cases; case is the call site in the model (`tt_head_104` = `tt_head.py:104`), why is the device error or the mismatch:
+## Triage
 
-| op | case | result | why |
-|---|---|---|---|
-| add | tt_fpn_207 | xfail | ttnn.experimental.quasar binary op ADD is not supported for a DataType::BFLOAT16 Layout::ROW_MAJOR, b DataType::BFLOAT16 Layout::ROW_MAJOR, broadcast NONE |
-| add | tt_fpn_207_2 | xfail | ttnn.experimental.quasar binary op ADD is not supported for a DataType::BFLOAT16 Layout::ROW_MAJOR, b DataType::BFLOAT16 Layout::ROW_MAJOR, broadcast NONE |
-| add | tt_temporal_self_attention_44 | xfail | ttnn.experimental.quasar binary op ADD is not supported for a DataType::FLOAT32 Layout::ROW_MAJOR, b DataType::FLOAT32 Layout::ROW_MAJOR, broadcast NONE |
-| concat | tt_resnet_1147 | failed | killed the process: [23186432] ERROR: UnsupportedFunctionality: tile_counter_write_local: post: tile counter overflowed capacity |
-| concat | tt_temporal_self_attention_45 | failed | killed the process: [31139078] ERROR: UnsupportedFunctionality: tile_counter_write_local: post: tile counter overflowed capacity |
-| cumsum | tt_spatial_cross_attention_319 | failed | killed the process: [292828705] ERROR: UnsupportedFunctionality: tile_counter_write_local: post: tile counter overflowed capacity |
-| div | tt_nms_free_coder_292 | xfail | ttnn.experimental.quasar binary op DIV_FLOOR is not supported for a DataType::INT32 Layout::ROW_MAJOR, b a scalar, broadcast NONE |
-| eq | tt_nms_free_coder_232 | xfail | ttnn.experimental.quasar binary op EQ is not supported for a DataType::FLOAT32 Layout::TILE, b DataType::FLOAT32 Layout::TILE, broadcast ROW_A_COL_B |
-| fill | tt_ms_deformable_attention_127 | failed | RuntimeError: TT_FATAL @ tt_metal/impl/metal2_host_api/program_spec/validation/resource/dfb.cpp:164: tt::is_data_format_supported(dfb.data_format_metadata.value(), arch) info: DFB 'in' has data format 'UInt32' which is not supported on architecture quasar |
-| fill | tt_ms_deformable_attention_127_2 | failed | RuntimeError: TT_FATAL @ tt_metal/impl/metal2_host_api/program_spec/validation/resource/dfb.cpp:164: tt::is_data_format_supported(dfb.data_format_metadata.value(), arch) info: DFB 'in' has data format 'UInt32' which is not supported on architecture quasar |
-| fused_msda_from_offsets | tt_ms_deformable_attention_251 | failed | RuntimeError: TT_FATAL @ ttnn/cpp/ttnn/operations/experimental/fused_msda/device/fused_msda_device_operation.cpp:80: value.device()->arch() != tt::ARCH::QUASAR info: fused_msda is not supported on Quasar |
-| fused_msda_from_offsets | tt_ms_deformable_attention_251_2 | failed | RuntimeError: TT_FATAL @ ttnn/cpp/ttnn/operations/experimental/fused_msda/device/fused_msda_device_operation.cpp:80: value.device()->arch() != tt::ARCH::QUASAR info: fused_msda is not supported on Quasar |
-| fused_msda_from_offsets | tt_ms_deformable_attention_251_3 | failed | RuntimeError: TT_FATAL @ ttnn/cpp/ttnn/operations/experimental/fused_msda/device/fused_msda_device_operation.cpp:80: value.device()->arch() != tt::ARCH::QUASAR info: fused_msda is not supported on Quasar |
-| fused_msda_from_offsets | tt_ms_deformable_attention_251_4 | failed | RuntimeError: TT_FATAL @ ttnn/cpp/ttnn/operations/experimental/fused_msda/device/fused_msda_device_operation.cpp:80: value.device()->arch() != tt::ARCH::QUASAR info: fused_msda is not supported on Quasar |
-| gt | tt_nms_free_coder_232 | xfail | ttnn.experimental.quasar binary op GT is not supported for a DataType::FLOAT32 Layout::TILE, b DataType::FLOAT32 Layout::TILE, broadcast ROW_A_COL_B |
-| linear | tt_common_222 | failed | AssertionError: output 0: max diff 0.2354, max host value 1.141 |
-| linear | tt_common_222_2 | failed | AssertionError: output 0: max diff 0.08838, max host value 0.6289 |
-| linear | tt_common_608_12 | failed | AssertionError: output 0: max diff 0.5117, max host value 2.891 |
-| linear | tt_common_608_13 | failed | AssertionError: output 0: max diff 0.4707, max host value 3.594 |
-| logit | tt_decoder_173 | failed | AssertionError: output 0: inf/nan host 0/0 device 2700/0 |
-| modulated_deform_conv2d | tt_modulated_deform_conv_82 | failed | RuntimeError: TT_FATAL @ ttnn/cpp/ttnn/operations/experimental/modulated_deform_conv2d/device/modulated_deform_conv2d_device_operation.cpp:58: args.input.device()->arch() != tt::ARCH::QUASAR info: modulated_deform_conv2d is not supported on Quasar |
-| modulated_deform_conv2d | tt_modulated_deform_conv_82_2 | failed | RuntimeError: TT_FATAL @ ttnn/cpp/ttnn/operations/experimental/modulated_deform_conv2d/device/modulated_deform_conv2d_device_operation.cpp:58: args.input.device()->arch() != tt::ARCH::QUASAR info: modulated_deform_conv2d is not supported on Quasar |
-| pad | tt_head_105 | failed | killed the process: [186254454] ERROR: UnsupportedFunctionality: sfpu_dest_mode: fmt=5 SFPU_Fp32_enabled=1 |
-| pad | tt_nms_free_coder_201 | failed | killed the process: [8516] ERROR: UnsupportedFunctionality: sfpu_dest_mode: fmt=255 |
-| pad | tt_nms_free_coder_230 | failed | killed the process: [7415] ERROR: UnsupportedFunctionality: sfpu_dest_mode: fmt=255 |
-| pad | tt_nms_free_coder_71 | failed | killed the process: [8499] ERROR: UnsupportedFunctionality: sfpu_dest_mode: fmt=255 |
-| pad | tt_nms_free_coder_71_2 | failed | killed the process: [7487] ERROR: UnsupportedFunctionality: sfpu_dest_mode: fmt=255 |
-| remainder | tt_nms_free_coder_290 | xfail | Expected integer scalar divisor (uint32 or int32) |
-| softmax | tt_ms_deformable_attention_85 | xfail | Quasar softmax: the last dimension (4) must be a multiple of 32 with no padded columns (padded 32) |
-| softmax | tt_ms_deformable_attention_85_2 | xfail | Quasar softmax: the last dimension (4) must be a multiple of 32 with no padded columns (padded 32) |
-| sum | tt_nms_free_coder_218 | failed | AssertionError: output 0: max diff 18, max host value 18 |
-| sum | tt_spatial_cross_attention_242 | failed | AssertionError: output 0: max diff 1.763e+04, max host value 2.015e+04 |
-| sum | tt_spatial_cross_attention_243 | failed | AssertionError: output 0: max diff 1.809e+05, max host value 6 |
-| to_layout | tt_nms_free_coder_76 | failed | RuntimeError: TT_FATAL @ tt_metal/impl/metal2_host_api/program_spec/validation/resource/dfb.cpp:164: tt::is_data_format_supported(dfb.data_format_metadata.value(), arch) info: DFB 'in' has data format 'UInt32' which is not supported on architecture quasar |
-| to_layout | tt_resnet_1161 | failed | RuntimeError: TT_FATAL @ tt_metal/impl/dataflow_buffer/dataflow_buffer.cpp:1710: ring_bytes <= unreserved_l1_size info: DFB 0: ring size (95027200 bytes) exceeds Tensix unreserved L1 size (3860928 bytes); reduce capacity, stride, or entry_size |
-| to_layout | tt_spatial_cross_attention_323 | failed | killed the process: [356900623] ERROR: UnimplementedFunctionality: check_unpack_formats: in_fmt=8 out_fmt=8 to_dest_like=0 |
-| to_layout | tt_spatial_cross_attention_368 | failed | RuntimeError: TT_FATAL @ tt_metal/impl/metal2_host_api/program_spec/validation/resource/dfb.cpp:164: tt::is_data_format_supported(dfb.data_format_metadata.value(), arch) info: DFB 'in' has data format 'UInt32' which is not supported on architecture quasar |
-| to_layout | tt_spatial_cross_attention_47 | failed | RuntimeError: TT_FATAL @ tt_metal/impl/metal2_host_api/program_spec/validation/resource/dfb.cpp:164: tt::is_data_format_supported(dfb.data_format_metadata.value(), arch) info: DFB 'in' has data format 'UInt32' which is not supported on architecture quasar |
-| to_layout | tt_spatial_cross_attention_47_2 | failed | RuntimeError: TT_FATAL @ tt_metal/impl/metal2_host_api/program_spec/validation/resource/dfb.cpp:164: tt::is_data_format_supported(dfb.data_format_metadata.value(), arch) info: DFB 'in' has data format 'UInt32' which is not supported on architecture quasar |
-| typecast | tt_nms_free_coder_190 | failed | RuntimeError: TT_FATAL @ tt_metal/impl/kernels/kernel.hpp:673: MetalContext::instance(context_id_).get_cluster().arch() != ARCH::QUASAR info: DataMovementKernel is not supported on Quasar. Use QuasarDataMovementKernel instead. |
-| typecast | tt_nms_free_coder_191 | failed | RuntimeError: TT_FATAL @ tt_metal/impl/kernels/kernel.hpp:673: MetalContext::instance(context_id_).get_cluster().arch() != ARCH::QUASAR info: DataMovementKernel is not supported on Quasar. Use QuasarDataMovementKernel instead. |
-| typecast | tt_nms_free_coder_234 | failed | RuntimeError: TT_FATAL @ tt_metal/impl/kernels/kernel.hpp:673: MetalContext::instance(context_id_).get_cluster().arch() != ARCH::QUASAR info: DataMovementKernel is not supported on Quasar. Use QuasarDataMovementKernel instead. |
-| typecast | tt_nms_free_coder_282 | failed | RuntimeError: TT_FATAL @ tt_metal/impl/kernels/kernel.hpp:673: MetalContext::instance(context_id_).get_cluster().arch() != ARCH::QUASAR info: DataMovementKernel is not supported on Quasar. Use QuasarDataMovementKernel instead. |
-| typecast | tt_nms_free_coder_292 | failed | RuntimeError: TT_FATAL @ tt_metal/impl/kernels/kernel.hpp:673: MetalContext::instance(context_id_).get_cluster().arch() != ARCH::QUASAR info: DataMovementKernel is not supported on Quasar. Use QuasarDataMovementKernel instead. |
-| typecast | tt_nms_free_coder_293 | failed | RuntimeError: TT_FATAL @ tt_metal/impl/kernels/kernel.hpp:673: MetalContext::instance(context_id_).get_cluster().arch() != ARCH::QUASAR info: DataMovementKernel is not supported on Quasar. Use QuasarDataMovementKernel instead. |
-| typecast | tt_nms_free_coder_83 | failed | RuntimeError: TT_FATAL @ tt_metal/impl/kernels/kernel.hpp:673: MetalContext::instance(context_id_).get_cluster().arch() != ARCH::QUASAR info: DataMovementKernel is not supported on Quasar. Use QuasarDataMovementKernel instead. |
-| typecast | tt_nms_free_coder_83_2 | failed | RuntimeError: TT_FATAL @ tt_metal/impl/kernels/kernel.hpp:673: MetalContext::instance(context_id_).get_cluster().arch() != ARCH::QUASAR info: DataMovementKernel is not supported on Quasar. Use QuasarDataMovementKernel instead. |
-| typecast | tt_nms_free_coder_85 | failed | RuntimeError: TT_FATAL @ tt_metal/impl/kernels/kernel.hpp:673: MetalContext::instance(context_id_).get_cluster().arch() != ARCH::QUASAR info: DataMovementKernel is not supported on Quasar. Use QuasarDataMovementKernel instead. |
-| typecast | tt_nms_free_coder_85_2 | failed | RuntimeError: TT_FATAL @ tt_metal/impl/kernels/kernel.hpp:673: MetalContext::instance(context_id_).get_cluster().arch() != ARCH::QUASAR info: DataMovementKernel is not supported on Quasar. Use QuasarDataMovementKernel instead. |
-| typecast | tt_nms_free_coder_89 | failed | RuntimeError: TT_FATAL @ tt_metal/impl/kernels/kernel.hpp:673: MetalContext::instance(context_id_).get_cluster().arch() != ARCH::QUASAR info: DataMovementKernel is not supported on Quasar. Use QuasarDataMovementKernel instead. |
-| typecast | tt_point_sampling_3d_2d_240 | failed | RuntimeError: TT_FATAL @ tt_metal/impl/kernels/kernel.hpp:673: MetalContext::instance(context_id_).get_cluster().arch() != ARCH::QUASAR info: DataMovementKernel is not supported on Quasar. Use QuasarDataMovementKernel instead. |
-| typecast | tt_spatial_cross_attention_240 | failed | RuntimeError: TT_FATAL @ tt_metal/impl/kernels/kernel.hpp:673: MetalContext::instance(context_id_).get_cluster().arch() != ARCH::QUASAR info: DataMovementKernel is not supported on Quasar. Use QuasarDataMovementKernel instead. |
-| typecast | tt_spatial_cross_attention_321 | failed | RuntimeError: TT_FATAL @ tt_metal/impl/kernels/kernel.hpp:673: MetalContext::instance(context_id_).get_cluster().arch() != ARCH::QUASAR info: DataMovementKernel is not supported on Quasar. Use QuasarDataMovementKernel instead. |
-| typecast | tt_spatial_cross_attention_323 | failed | RuntimeError: TT_FATAL @ tt_metal/impl/kernels/kernel.hpp:673: MetalContext::instance(context_id_).get_cluster().arch() != ARCH::QUASAR info: DataMovementKernel is not supported on Quasar. Use QuasarDataMovementKernel instead. |
-| typecast | tt_spatial_cross_attention_367 | failed | RuntimeError: TT_FATAL @ tt_metal/impl/kernels/kernel.hpp:673: MetalContext::instance(context_id_).get_cluster().arch() != ARCH::QUASAR info: DataMovementKernel is not supported on Quasar. Use QuasarDataMovementKernel instead. |
-| typecast | tt_spatial_cross_attention_47 | failed | RuntimeError: TT_FATAL @ tt_metal/impl/kernels/kernel.hpp:673: MetalContext::instance(context_id_).get_cluster().arch() != ARCH::QUASAR info: DataMovementKernel is not supported on Quasar. Use QuasarDataMovementKernel instead. |
-| typecast | tt_spatial_cross_attention_47_2 | failed | RuntimeError: TT_FATAL @ tt_metal/impl/kernels/kernel.hpp:673: MetalContext::instance(context_id_).get_cluster().arch() != ARCH::QUASAR info: DataMovementKernel is not supported on Quasar. Use QuasarDataMovementKernel instead. |
-| untilize_and_split_heads | tt_ms_deformable_attention_240 | failed | RuntimeError: TT_FATAL @ ttnn/cpp/ttnn/operations/experimental/untilize_and_split_heads/device/untilize_and_split_heads_device_operation.cpp:20: in.device()->arch() != tt::ARCH::QUASAR info: untilize_and_split_heads is not supported on Quasar |
-| untilize_and_split_heads | tt_ms_deformable_attention_240_2 | failed | RuntimeError: TT_FATAL @ ttnn/cpp/ttnn/operations/experimental/untilize_and_split_heads/device/untilize_and_split_heads_device_operation.cpp:20: in.device()->arch() != tt::ARCH::QUASAR info: untilize_and_split_heads is not supported on Quasar |
-| untilize_and_split_heads | tt_temporal_self_attention_218 | failed | RuntimeError: TT_FATAL @ ttnn/cpp/ttnn/operations/experimental/untilize_and_split_heads/device/untilize_and_split_heads_device_operation.cpp:20: in.device()->arch() != tt::ARCH::QUASAR info: untilize_and_split_heads is not supported on Quasar |
-| where | tt_head_106 | failed | killed the process: [47673560] ERROR: UnsupportedFunctionality: tile_rd_bytes: tile=T1 addr=0x451640 size=64 |
-| where | tt_nms_free_coder_307 | failed | killed the process: [7449] ERROR: UnsupportedFunctionality: sfpu_dest_mode: fmt=255 |
-| where | tt_spatial_cross_attention_320 | xfail | ttnn.experimental.quasar binary op WHERE_TTS is not supported for a DataType::FLOAT32 Layout::TILE, b DataType::FLOAT32 Layout::TILE, broadcast NONE |
-| where | tt_spatial_cross_attention_360 | xfail | ttnn.experimental.quasar binary op WHERE_TTS is not supported for a DataType::FLOAT32 Layout::TILE, b DataType::FLOAT32 Layout::TILE, broadcast NONE |
+The causes of the failed, xfail and not run cases, one row each, with the cases it covers. Area is where the cause lies, and so who fixes it: ttsim, ttnn op, LLK, tt-metal runtime, port; from [triage.json](triage.json), untriaged where no entry matches, suspected where an entry is not verified ([README, Triage](README.md#triage)).
+
+| # | area | cases | ops | cause and fix |
+|---|---|---|---|---|
+| 1 | ttsim | 39 | conv2d, linear, matmul | The op's multicast program config (linear, matmul, conv2d) sends its operands by NOC multicast; ttsim's Quasar NOC does not model multicast (ttsim src/tile.cpp noc_cmd_ctrl, the multicast bit is UnimplementedFunctionality). Fix: Model NOC multicast in ttsim. |
+| 2 | ttsim (suspected) | 1 | cumsum | Slow, not hung: cumsum over the last dim is exact on ttsim at widths 64, 320 and 1280 (4.7, 6.2 and 21.6 s), and its time grows faster than the width, so 40000 columns overrun the 600 s case watchdog. On Blackhole the case passes. Fix: Rerun the case with a longer OP_TESTS_CASE_TIMEOUT to confirm; if the time keeps growing faster than linearly, read the cumsum program factory for per-tile work that repeats across the row. |
+| 3 | ttnn op | 8 | add, div, eq, gt, where | The native Quasar binary factory's gate does not admit row-major, int32, a ROW_A_COL_B broadcast, or where with a scalar unless its condition and value are bf16 (binary_ng_device_operation.cpp select_program_factory). Fix: Extend the native factory and its gate to these layouts, dtypes and broadcasts. |
+| 4 | ttnn op | 4 | fused_msda_from_offsets | fused_msda refuses Quasar in its validation (fused_msda_device_operation.cpp:80). Fix: Port the op's program factory to Quasar dataflow buffers. |
+| 5 | ttnn op | 3 | untilize_and_split_heads | untilize_and_split_heads refuses Quasar in its validation (device_operation.cpp:20). Fix: Port the op's program factory to Quasar dataflow buffers. |
+| 6 | ttnn op | 2 | modulated_deform_conv2d | modulated_deform_conv2d refuses Quasar in its validation (modulated_deform_conv2d device_operation.cpp:58). Fix: Port the op's program factory to Quasar dataflow buffers. |
+| 7 | ttnn op | 1 | pad | pad's writer both produces and consumes cb_pad; Quasar (gen2) dataflow buffers forbid a data-movement self-loop (dfb.cpp:678). Fix: Hold the pad value in a scratchpad, not a self-looped dataflow buffer, in pad's program factory. |
+| 8 | ttnn op | 1 | remainder | The fork binds remainder's scalar as a float (binary/binary_nanobind.cpp:1774, BinaryOpTensorScalarFn), and the unary path refuses a float divisor for a uint32 input (unary_op_utils.cpp:438). Fix: Bind an integer scalar overload for remainder in the fork. |
+| 9 | ttnn op | 1 | to_layout | to_layout sizes one dataflow buffer ring for the whole tensor: 95 MB against 3.86 MB of free L1 (dataflow_buffer.cpp:1710). Fix: Bound the ring to a block that fits L1 in the tilize program factory. |
+| 10 | ttnn op (suspected) | 8 | conv2d | The Quasar conv2d fork hangs on Blackhole too, and on ttsim v1.17.1 as on ttsim main, so neither ttsim nor its 4-bit NOC transaction id causes it; where the kernels wait is not found yet. Fix: Find the stuck kernel with tt-triage / the watcher on Blackhole, where it also hangs, and fix the fork's program factory or kernels. |
+| 11 | ttnn op (suspected) | 3 | concat, reshape | A kernel posts more tiles to a dataflow buffer than the buffer holds (ttsim src/tensix.cpp tile_counter_write_local); hardware would overwrite unread tiles. Seen only at base's shapes. Fix: Size the dataflow buffer or the posted block so a post never exceeds the capacity, in the op's program factory. |
+| 12 | LLK | 6 | typecast | The Quasar SFPU typecast has no uint32/uint16 store mode, so the op refuses a uint32 output (typecast_device_op.cpp:129). Its consumers here take only uint32: embedding / row gather indexes, scatter and the MSDA valid counts. Fix: Add a uint32 store mode to the Quasar typecast LLK (ckernel_sfpu_typecast.h), then lift the op's check. |
+| 13 | LLK (suspected) | 2 | where | The SFPU runs with Dest's format unset (DataFormat::Invalid, 255): no init programmed the format for this integer path (ttsim tensix.cpp sfpu_dest_mode). Fix: Program Dest's format in the SFPU init for the op's integer format. |
+| 14 | LLK (suspected) | 1 | to_layout | An int32 (DataFormat 8) tilize unpacks into SrcA, which cannot hold int32 (ttsim src/tensix.cpp check_unpack_formats), although the tilize program factories ask for UnpackToDest on Quasar for an int32 input (tilize_multi_core_*_program_factory.cpp). Fix: Make the Quasar tilize unpack honour UnpackToDest for int32. |
+| 15 | LLK (suspected) | 1 | logit | The logit kernel (unary/device/kernels/compute/logit_kernel.cpp) gives -inf for every input, log(0): x / (1 - x) comes out 0. clamp and log alone are right, so the fault is in the chain's middle: the second copy of the tmp0 tile into Dest 1, or the SFPU binary divide of Dest 1 by Dest 0. Fix: Run copy_tile to Dest 1 and the SFPU binary divide on Dest 1 / Dest 0 alone on Quasar to find which one zeroes the quotient, and fix that LLK. |
+| 16 | tt-metal runtime | 7 | fill, to_layout, typecast | is_supported_quasar (tt_metal/common/tt_backend_api_types.cpp) leaves UInt32 out, so any dataflow buffer of a uint32 tensor fails validation (dfb.cpp:164): the FPU has no UInt32, and the format stays off until FPU ops can refuse it while SFPU and data-movement ops accept it. Fix: Allow UInt32 for data-movement and SFPU dataflow buffers and refuse it per FPU op. |
+| 17 | tt-metal runtime | 3 | softmax | From ttsim f9259339 (after v1.17.1) the NOC transaction id is 4 bits, as on Quasar (NOC_MAX_TRANSACTION_ID 0xF); the DFB implicit-sync reads and writes the softmax uses take ids 16-31 (HW_TXN_ID_MAX = 31 in tt_metal/hw/inc/internal/tt-2xx/dataflow_buffer/dataflow_buffer_config.h), whose completions count under id - 16, so the wait never ends. On ttsim v1.17.1, which still takes 5-bit ids, it passes; on Quasar hardware it would hang as on ttsim main (not run on silicon). Fix: Allocate the DFB pool within ids 8-15 (HW_TXN_ID_MAX = 15) in tt-metal. |
+| 18 | untriaged | 1 | max_pool2d | not diagnosed yet |
+
+## Cases
+
+Failed, xfail and not run cases. The case links to its pytest.param, the call site to the model line it records; why is the device error or the mismatch; # is the cause's row in Triage.
+
+| op | case | call site | result | why | area | # |
+|---|---|---|---|---|---|---|
+| ttnn.concat | [tt_resnet_1147](test_concat.py#L21) | [tt_resnet.py:1147](../../tt/tt_resnet.py#L1147) | failed | killed the process: [5037968] ERROR: UnsupportedFunctionality: tile_counter_write_local: post: tile counter overflowed capacity | ttnn op (suspected) | 11 |
+| ttnn.concat | [tt_temporal_self_attention_45](test_concat.py#L734) | [tt_temporal_self_attention.py:45](../../tt/tt_temporal_self_attention.py#L45) | failed | killed the process: [7769047] ERROR: UnsupportedFunctionality: tile_counter_write_local: post: tile counter overflowed capacity | ttnn op (suspected) | 11 |
+| ttnn.cumsum | [tt_spatial_cross_attention_319](test_cumsum.py#L21) | [tt_spatial_cross_attention.py:319](../../tt/tt_spatial_cross_attention.py#L319) | failed | hang: no result after 600 s (OP_TESTS_CASE_TIMEOUT) | ttsim (suspected) | 2 |
+| ttnn.experimental.fused_msda_from_offsets | [tt_ms_deformable_attention_252](test_fused_msda_from_offsets.py#L21) | [tt_ms_deformable_attention.py:252](../../tt/tt_ms_deformable_attention.py#L252) | failed | RuntimeError: TT_FATAL @ ttnn/cpp/ttnn/operations/experimental/fused_msda/device/fused_msda_device_operation.cpp:80: value.device()->arch() != tt::ARCH::QUASAR info: fused_msda is not supported on Quasar | ttnn op | 4 |
+| ttnn.experimental.fused_msda_from_offsets | [tt_ms_deformable_attention_252_2](test_fused_msda_from_offsets.py#L88) | [tt_ms_deformable_attention.py:252](../../tt/tt_ms_deformable_attention.py#L252) | failed | RuntimeError: TT_FATAL @ ttnn/cpp/ttnn/operations/experimental/fused_msda/device/fused_msda_device_operation.cpp:80: value.device()->arch() != tt::ARCH::QUASAR info: fused_msda is not supported on Quasar | ttnn op | 4 |
+| ttnn.experimental.fused_msda_from_offsets | [tt_ms_deformable_attention_252_3](test_fused_msda_from_offsets.py#L167) | [tt_ms_deformable_attention.py:252](../../tt/tt_ms_deformable_attention.py#L252) | failed | RuntimeError: TT_FATAL @ ttnn/cpp/ttnn/operations/experimental/fused_msda/device/fused_msda_device_operation.cpp:80: value.device()->arch() != tt::ARCH::QUASAR info: fused_msda is not supported on Quasar | ttnn op | 4 |
+| ttnn.experimental.fused_msda_from_offsets | [tt_ms_deformable_attention_252_4](test_fused_msda_from_offsets.py#L230) | [tt_ms_deformable_attention.py:252](../../tt/tt_ms_deformable_attention.py#L252) | failed | RuntimeError: TT_FATAL @ ttnn/cpp/ttnn/operations/experimental/fused_msda/device/fused_msda_device_operation.cpp:80: value.device()->arch() != tt::ARCH::QUASAR info: fused_msda is not supported on Quasar | ttnn op | 4 |
+| ttnn.experimental.modulated_deform_conv2d | [tt_modulated_deform_conv_82](test_modulated_deform_conv2d.py#L21) | [tt_modulated_deform_conv.py:82](../../tt/tt_modulated_deform_conv.py#L82) | failed | RuntimeError: TT_FATAL @ ttnn/cpp/ttnn/operations/experimental/modulated_deform_conv2d/device/modulated_deform_conv2d_device_operation.cpp:58: args.input.device()->arch() != tt::ARCH::QUASAR info: modulated_deform_conv2d is not supported on Quasar | ttnn op | 6 |
+| ttnn.experimental.modulated_deform_conv2d | [tt_modulated_deform_conv_82_2](test_modulated_deform_conv2d.py#L89) | [tt_modulated_deform_conv.py:82](../../tt/tt_modulated_deform_conv.py#L82) | failed | RuntimeError: TT_FATAL @ ttnn/cpp/ttnn/operations/experimental/modulated_deform_conv2d/device/modulated_deform_conv2d_device_operation.cpp:58: args.input.device()->arch() != tt::ARCH::QUASAR info: modulated_deform_conv2d is not supported on Quasar | ttnn op | 6 |
+| ttnn.experimental.quasar.add | [tt_fpn_207](test_add.py#L202) | [tt_fpn.py:207](../../tt/tt_fpn.py#L207) | xfail | ttnn.experimental.quasar binary op ADD is not supported for a DataType::BFLOAT16 Layout::ROW_MAJOR, b DataType::BFLOAT16 Layout::ROW_MAJOR, broadcast NONE | ttnn op | 3 |
+| ttnn.experimental.quasar.add | [tt_fpn_207_2](test_add.py#L231) | [tt_fpn.py:207](../../tt/tt_fpn.py#L207) | xfail | ttnn.experimental.quasar binary op ADD is not supported for a DataType::BFLOAT16 Layout::ROW_MAJOR, b DataType::BFLOAT16 Layout::ROW_MAJOR, broadcast NONE | ttnn op | 3 |
+| ttnn.experimental.quasar.add | [tt_temporal_self_attention_44](test_add.py#L817) | [tt_temporal_self_attention.py:44](../../tt/tt_temporal_self_attention.py#L44) | xfail | ttnn.experimental.quasar binary op ADD is not supported for a DataType::FLOAT32 Layout::ROW_MAJOR, b DataType::FLOAT32 Layout::ROW_MAJOR, broadcast NONE | ttnn op | 3 |
+| ttnn.experimental.quasar.conv2d | [tt_common_645](test_conv2d.py#L21) | [tt_common.py:645](../../tt/tt_common.py#L645) | failed | hang: no result after 600 s (OP_TESTS_CASE_TIMEOUT) | ttnn op (suspected) | 10 |
+| ttnn.experimental.quasar.conv2d | [tt_common_645_2](test_conv2d.py#L88) | [tt_common.py:645](../../tt/tt_common.py#L645) | failed | hang: no result after 600 s (OP_TESTS_CASE_TIMEOUT) | ttnn op (suspected) | 10 |
+| ttnn.experimental.quasar.conv2d | [tt_common_645_3](test_conv2d.py#L159) | [tt_common.py:645](../../tt/tt_common.py#L645) | failed | hang: no result after 600 s (OP_TESTS_CASE_TIMEOUT) | ttnn op (suspected) | 10 |
+| ttnn.experimental.quasar.conv2d | [tt_common_645_4](test_conv2d.py#L219) | [tt_common.py:645](../../tt/tt_common.py#L645) | failed | hang: no result after 600 s (OP_TESTS_CASE_TIMEOUT) | ttnn op (suspected) | 10 |
+| ttnn.experimental.quasar.conv2d | [tt_common_645_5](test_conv2d.py#L279) | [tt_common.py:645](../../tt/tt_common.py#L645) | failed | killed the process: [97735465] ERROR: UnimplementedFunctionality: noc_cmd_ctrl: multicast | ttsim | 1 |
+| ttnn.experimental.quasar.conv2d | [tt_common_645_6](test_conv2d.py#L345) | [tt_common.py:645](../../tt/tt_common.py#L645) | failed | hang: no result after 600 s (OP_TESTS_CASE_TIMEOUT) | ttnn op (suspected) | 10 |
+| ttnn.experimental.quasar.conv2d | [tt_common_645_7](test_conv2d.py#L417) | [tt_common.py:645](../../tt/tt_common.py#L645) | failed | hang: no result after 600 s (OP_TESTS_CASE_TIMEOUT) | ttnn op (suspected) | 10 |
+| ttnn.experimental.quasar.conv2d | [tt_common_645_8](test_conv2d.py#L485) | [tt_common.py:645](../../tt/tt_common.py#L645) | failed | hang: no result after 600 s (OP_TESTS_CASE_TIMEOUT) | ttnn op (suspected) | 10 |
+| ttnn.experimental.quasar.conv2d | [tt_common_645_9](test_conv2d.py#L553) | [tt_common.py:645](../../tt/tt_common.py#L645) | failed | hang: no result after 600 s (OP_TESTS_CASE_TIMEOUT) | ttnn op (suspected) | 10 |
+| ttnn.experimental.quasar.div | [tt_nms_free_coder_292](test_div.py#L76) | [tt_nms_free_coder.py:292](../../tt/tt_nms_free_coder.py#L292) | xfail | ttnn.experimental.quasar binary op DIV_FLOOR is not supported for a DataType::INT32 Layout::ROW_MAJOR, b a scalar, broadcast NONE | ttnn op | 3 |
+| ttnn.experimental.quasar.eq | [tt_nms_free_coder_232](test_eq.py#L55) | [tt_nms_free_coder.py:232](../../tt/tt_nms_free_coder.py#L232) | xfail | ttnn.experimental.quasar binary op EQ is not supported for a DataType::FLOAT32 Layout::TILE, b DataType::FLOAT32 Layout::TILE, broadcast ROW_A_COL_B | ttnn op | 3 |
+| ttnn.experimental.quasar.gt | [tt_nms_free_coder_232](test_gt.py#L95) | [tt_nms_free_coder.py:232](../../tt/tt_nms_free_coder.py#L232) | xfail | ttnn.experimental.quasar binary op GT is not supported for a DataType::FLOAT32 Layout::TILE, b DataType::FLOAT32 Layout::TILE, broadcast ROW_A_COL_B | ttnn op | 3 |
+| ttnn.experimental.quasar.linear | [tt_common_144](test_linear.py#L1337) | [tt_common.py:144](../../tt/tt_common.py#L144) | failed | killed the process: [11255] ERROR: UnimplementedFunctionality: noc_cmd_ctrl: multicast | ttsim | 1 |
+| ttnn.experimental.quasar.linear | [tt_common_144_2](test_linear.py#L1376) | [tt_common.py:144](../../tt/tt_common.py#L144) | failed | killed the process: [10850] ERROR: UnimplementedFunctionality: noc_cmd_ctrl: multicast | ttsim | 1 |
+| ttnn.experimental.quasar.linear | [tt_common_144_3](test_linear.py#L1537) | [tt_common.py:144](../../tt/tt_common.py#L144) | failed | killed the process: [11245] ERROR: UnimplementedFunctionality: noc_cmd_ctrl: multicast | ttsim | 1 |
+| ttnn.experimental.quasar.linear | [tt_common_144_4](test_linear.py#L1585) | [tt_common.py:144](../../tt/tt_common.py#L144) | failed | killed the process: [11721] ERROR: UnimplementedFunctionality: noc_cmd_ctrl: multicast | ttsim | 1 |
+| ttnn.experimental.quasar.linear | [tt_common_144_5](test_linear.py#L1633) | [tt_common.py:144](../../tt/tt_common.py#L144) | failed | killed the process: [10840] ERROR: UnimplementedFunctionality: noc_cmd_ctrl: multicast | ttsim | 1 |
+| ttnn.experimental.quasar.linear | [tt_common_144_6](test_linear.py#L1681) | [tt_common.py:144](../../tt/tt_common.py#L144) | failed | killed the process: [10912] ERROR: UnimplementedFunctionality: noc_cmd_ctrl: multicast | ttsim | 1 |
+| ttnn.experimental.quasar.linear | [tt_common_222](test_linear.py#L869) | [tt_common.py:222](../../tt/tt_common.py#L222) | failed | killed the process: [9446] ERROR: UnimplementedFunctionality: noc_cmd_ctrl: multicast | ttsim | 1 |
+| ttnn.experimental.quasar.linear | [tt_common_222_10](test_linear.py#L1243) | [tt_common.py:222](../../tt/tt_common.py#L222) | failed | killed the process: [63565] ERROR: UnimplementedFunctionality: noc_cmd_ctrl: multicast | ttsim | 1 |
+| ttnn.experimental.quasar.linear | [tt_common_222_11](test_linear.py#L1290) | [tt_common.py:222](../../tt/tt_common.py#L222) | failed | killed the process: [83554] ERROR: UnimplementedFunctionality: noc_cmd_ctrl: multicast | ttsim | 1 |
+| ttnn.experimental.quasar.linear | [tt_common_222_12](test_linear.py#L1415) | [tt_common.py:222](../../tt/tt_common.py#L222) | failed | killed the process: [10910] ERROR: UnimplementedFunctionality: noc_cmd_ctrl: multicast | ttsim | 1 |
+| ttnn.experimental.quasar.linear | [tt_common_222_13](test_linear.py#L1453) | [tt_common.py:222](../../tt/tt_common.py#L222) | failed | killed the process: [11908] ERROR: UnimplementedFunctionality: noc_cmd_ctrl: multicast | ttsim | 1 |
+| ttnn.experimental.quasar.linear | [tt_common_222_14](test_linear.py#L1500) | [tt_common.py:222](../../tt/tt_common.py#L222) | failed | killed the process: [10850] ERROR: UnimplementedFunctionality: noc_cmd_ctrl: multicast | ttsim | 1 |
+| ttnn.experimental.quasar.linear | [tt_common_222_15](test_linear.py#L1729) | [tt_common.py:222](../../tt/tt_common.py#L222) | failed | killed the process: [93395] ERROR: UnimplementedFunctionality: noc_cmd_ctrl: multicast | ttsim | 1 |
+| ttnn.experimental.quasar.linear | [tt_common_222_2](test_linear.py#L915) | [tt_common.py:222](../../tt/tt_common.py#L222) | failed | killed the process: [9346] ERROR: UnimplementedFunctionality: noc_cmd_ctrl: multicast | ttsim | 1 |
+| ttnn.experimental.quasar.linear | [tt_common_222_3](test_linear.py#L961) | [tt_common.py:222](../../tt/tt_common.py#L222) | failed | killed the process: [53399] ERROR: UnimplementedFunctionality: noc_cmd_ctrl: multicast | ttsim | 1 |
+| ttnn.experimental.quasar.linear | [tt_common_222_4](test_linear.py#L998) | [tt_common.py:222](../../tt/tt_common.py#L222) | failed | killed the process: [78331] ERROR: UnimplementedFunctionality: noc_cmd_ctrl: multicast | ttsim | 1 |
+| ttnn.experimental.quasar.linear | [tt_common_222_5](test_linear.py#L1045) | [tt_common.py:222](../../tt/tt_common.py#L222) | failed | killed the process: [73652] ERROR: UnimplementedFunctionality: noc_cmd_ctrl: multicast | ttsim | 1 |
+| ttnn.experimental.quasar.linear | [tt_common_222_6](test_linear.py#L1083) | [tt_common.py:222](../../tt/tt_common.py#L222) | failed | killed the process: [53399] ERROR: UnimplementedFunctionality: noc_cmd_ctrl: multicast | ttsim | 1 |
+| ttnn.experimental.quasar.linear | [tt_common_222_7](test_linear.py#L1121) | [tt_common.py:222](../../tt/tt_common.py#L222) | failed | killed the process: [200941] ERROR: UnimplementedFunctionality: noc_cmd_ctrl: multicast | ttsim | 1 |
+| ttnn.experimental.quasar.linear | [tt_common_222_8](test_linear.py#L1158) | [tt_common.py:222](../../tt/tt_common.py#L222) | failed | killed the process: [74323] ERROR: UnimplementedFunctionality: noc_cmd_ctrl: multicast | ttsim | 1 |
+| ttnn.experimental.quasar.linear | [tt_common_222_9](test_linear.py#L1196) | [tt_common.py:222](../../tt/tt_common.py#L222) | failed | killed the process: [89554] ERROR: UnimplementedFunctionality: noc_cmd_ctrl: multicast | ttsim | 1 |
+| ttnn.experimental.quasar.linear | [tt_common_608](test_linear.py#L21) | [tt_common.py:608](../../tt/tt_common.py#L608) | failed | killed the process: [32957] ERROR: UnimplementedFunctionality: noc_cmd_ctrl: multicast | ttsim | 1 |
+| ttnn.experimental.quasar.linear | [tt_common_608_10](test_linear.py#L439) | [tt_common.py:608](../../tt/tt_common.py#L608) | failed | killed the process: [22900] ERROR: UnimplementedFunctionality: noc_cmd_ctrl: multicast | ttsim | 1 |
+| ttnn.experimental.quasar.linear | [tt_common_608_11](test_linear.py#L487) | [tt_common.py:608](../../tt/tt_common.py#L608) | failed | killed the process: [35931] ERROR: UnimplementedFunctionality: noc_cmd_ctrl: multicast | ttsim | 1 |
+| ttnn.experimental.quasar.linear | [tt_common_608_12](test_linear.py#L535) | [tt_common.py:608](../../tt/tt_common.py#L608) | failed | killed the process: [16442] ERROR: UnimplementedFunctionality: noc_cmd_ctrl: multicast | ttsim | 1 |
+| ttnn.experimental.quasar.linear | [tt_common_608_13](test_linear.py#L677) | [tt_common.py:608](../../tt/tt_common.py#L608) | failed | killed the process: [22390] ERROR: UnimplementedFunctionality: noc_cmd_ctrl: multicast | ttsim | 1 |
+| ttnn.experimental.quasar.linear | [tt_common_608_14](test_linear.py#L725) | [tt_common.py:608](../../tt/tt_common.py#L608) | failed | killed the process: [64077] ERROR: UnimplementedFunctionality: noc_cmd_ctrl: multicast | ttsim | 1 |
+| ttnn.experimental.quasar.linear | [tt_common_608_15](test_linear.py#L773) | [tt_common.py:608](../../tt/tt_common.py#L608) | failed | killed the process: [35936] ERROR: UnimplementedFunctionality: noc_cmd_ctrl: multicast | ttsim | 1 |
+| ttnn.experimental.quasar.linear | [tt_common_608_16](test_linear.py#L821) | [tt_common.py:608](../../tt/tt_common.py#L608) | failed | killed the process: [26996] ERROR: UnimplementedFunctionality: noc_cmd_ctrl: multicast | ttsim | 1 |
+| ttnn.experimental.quasar.linear | [tt_common_608_2](test_linear.py#L67) | [tt_common.py:608](../../tt/tt_common.py#L608) | failed | killed the process: [51719] ERROR: UnimplementedFunctionality: noc_cmd_ctrl: multicast | ttsim | 1 |
+| ttnn.experimental.quasar.linear | [tt_common_608_3](test_linear.py#L113) | [tt_common.py:608](../../tt/tt_common.py#L608) | failed | killed the process: [86531] ERROR: UnimplementedFunctionality: noc_cmd_ctrl: multicast | ttsim | 1 |
+| ttnn.experimental.quasar.linear | [tt_common_608_4](test_linear.py#L159) | [tt_common.py:608](../../tt/tt_common.py#L608) | failed | killed the process: [33182] ERROR: UnimplementedFunctionality: noc_cmd_ctrl: multicast | ttsim | 1 |
+| ttnn.experimental.quasar.linear | [tt_common_608_5](test_linear.py#L205) | [tt_common.py:608](../../tt/tt_common.py#L608) | failed | killed the process: [40450] ERROR: UnimplementedFunctionality: noc_cmd_ctrl: multicast | ttsim | 1 |
+| ttnn.experimental.quasar.linear | [tt_common_608_6](test_linear.py#L251) | [tt_common.py:608](../../tt/tt_common.py#L608) | failed | killed the process: [31528] ERROR: UnimplementedFunctionality: noc_cmd_ctrl: multicast | ttsim | 1 |
+| ttnn.experimental.quasar.linear | [tt_common_608_7](test_linear.py#L297) | [tt_common.py:608](../../tt/tt_common.py#L608) | failed | killed the process: [54148] ERROR: UnimplementedFunctionality: noc_cmd_ctrl: multicast | ttsim | 1 |
+| ttnn.experimental.quasar.linear | [tt_common_608_8](test_linear.py#L343) | [tt_common.py:608](../../tt/tt_common.py#L608) | failed | killed the process: [33658] ERROR: UnimplementedFunctionality: noc_cmd_ctrl: multicast | ttsim | 1 |
+| ttnn.experimental.quasar.linear | [tt_common_608_9](test_linear.py#L391) | [tt_common.py:608](../../tt/tt_common.py#L608) | failed | killed the process: [28027] ERROR: UnimplementedFunctionality: noc_cmd_ctrl: multicast | ttsim | 1 |
+| ttnn.experimental.quasar.matmul | [tt_nms_free_coder_91](test_matmul.py#L32) | [tt_nms_free_coder.py:91](../../tt/tt_nms_free_coder.py#L91) | failed | killed the process: [10440] ERROR: UnimplementedFunctionality: noc_cmd_ctrl: multicast | ttsim | 1 |
+| ttnn.experimental.quasar.max_pool2d | [tt_resnet_1174](test_max_pool2d.py#L21) | [tt_resnet.py:1174](../../tt/tt_resnet.py#L1174) | failed | hang: no result after 600 s (OP_TESTS_CASE_TIMEOUT) | untriaged | 18 |
+| ttnn.experimental.quasar.pad | [tt_nms_free_coder_201](test_pad.py#L97) | [tt_nms_free_coder.py:201](../../tt/tt_nms_free_coder.py#L201) | failed | RuntimeError: TT_FATAL @ tt_metal/impl/metal2_host_api/program_spec/validation/resource/dfb.cpp:678: !(is_gen2_arch(arch) && self_loop_kernel->is_data_movement_kernel()) info: DataflowBuffer 'cb_pad' is self-looped by data-movement kernel 'writer' (bound as both PRODUCER and CONSUMER). Self-loop ... | ttnn op | 7 |
+| ttnn.experimental.quasar.remainder | [tt_nms_free_coder_290](test_remainder.py#L21) | [tt_nms_free_coder.py:290](../../tt/tt_nms_free_coder.py#L290) | xfail | Expected integer scalar divisor (uint32 or int32) | ttnn op | 8 |
+| ttnn.experimental.quasar.reshape | [tt_ms_deformable_attention_531](test_reshape.py#L1350) | [tt_ms_deformable_attention.py:531](../../tt/tt_ms_deformable_attention.py#L531) | failed | killed the process: [57167511] ERROR: UnsupportedFunctionality: tile_counter_write_local: post: tile counter overflowed capacity | ttnn op (suspected) | 11 |
+| ttnn.experimental.quasar.softmax | [tt_ms_deformable_attention_532](test_softmax.py#L40) | [tt_ms_deformable_attention.py:532](../../tt/tt_ms_deformable_attention.py#L532) | failed | hang: no result after 600 s (OP_TESTS_CASE_TIMEOUT) | tt-metal runtime | 17 |
+| ttnn.experimental.quasar.softmax | [tt_ms_deformable_attention_85](test_softmax.py#L21) | [tt_ms_deformable_attention.py:85](../../tt/tt_ms_deformable_attention.py#L85) | failed | hang: no result after 600 s (OP_TESTS_CASE_TIMEOUT) | tt-metal runtime | 17 |
+| ttnn.experimental.quasar.softmax | [tt_ms_deformable_attention_85_2](test_softmax.py#L59) | [tt_ms_deformable_attention.py:85](../../tt/tt_ms_deformable_attention.py#L85) | failed | hang: no result after 600 s (OP_TESTS_CASE_TIMEOUT) | tt-metal runtime | 17 |
+| ttnn.experimental.quasar.to_layout | [tt_nms_free_coder_76](test_to_layout.py#L1342) | [tt_nms_free_coder.py:238](../../tt/tt_nms_free_coder.py#L238), [tt_nms_free_coder.py:241](../../tt/tt_nms_free_coder.py#L241), [tt_nms_free_coder.py:76](../../tt/tt_nms_free_coder.py#L76) | failed | RuntimeError: TT_FATAL @ tt_metal/impl/metal2_host_api/program_spec/validation/resource/dfb.cpp:164: tt::is_data_format_supported(dfb.data_format_metadata.value(), arch) info: DFB 'in' has data format 'UInt32' which is not supported on architecture quasar | tt-metal runtime | 16 |
+| ttnn.experimental.quasar.to_layout | [tt_resnet_1161](test_to_layout.py#L69) | [tt_resnet.py:1161](../../tt/tt_resnet.py#L1161) | failed | RuntimeError: TT_FATAL @ tt_metal/impl/dataflow_buffer/dataflow_buffer.cpp:1710: ring_bytes <= unreserved_l1_size info: DFB 0: ring size (95027200 bytes) exceeds Tensix unreserved L1 size (3859904 bytes); reduce capacity, stride, or entry_size | ttnn op | 9 |
+| ttnn.experimental.quasar.to_layout | [tt_spatial_cross_attention_323](test_to_layout.py#L848) | [tt_spatial_cross_attention.py:323](../../tt/tt_spatial_cross_attention.py#L323) | failed | killed the process: [530886] ERROR: NonContractualBehavior: check_unpack_formats: in_fmt=8 out_fmt=8: Src holds no int32 or fp32 | LLK (suspected) | 14 |
+| ttnn.experimental.quasar.to_layout | [tt_spatial_cross_attention_368](test_to_layout.py#L925) | [tt_spatial_cross_attention.py:368](../../tt/tt_spatial_cross_attention.py#L368) | failed | RuntimeError: TT_FATAL @ tt_metal/impl/metal2_host_api/program_spec/validation/resource/dfb.cpp:164: tt::is_data_format_supported(dfb.data_format_metadata.value(), arch) info: DFB 'in' has data format 'UInt32' which is not supported on architecture quasar | tt-metal runtime | 16 |
+| ttnn.experimental.quasar.to_layout | [tt_spatial_cross_attention_47](test_to_layout.py#L867) | [tt_spatial_cross_attention.py:47](../../tt/tt_spatial_cross_attention.py#L47) | failed | RuntimeError: TT_FATAL @ tt_metal/impl/metal2_host_api/program_spec/validation/resource/dfb.cpp:164: tt::is_data_format_supported(dfb.data_format_metadata.value(), arch) info: DFB 'in' has data format 'UInt32' which is not supported on architecture quasar | tt-metal runtime | 16 |
+| ttnn.experimental.quasar.to_layout | [tt_spatial_cross_attention_47_2](test_to_layout.py#L906) | [tt_spatial_cross_attention.py:47](../../tt/tt_spatial_cross_attention.py#L47) | failed | RuntimeError: TT_FATAL @ tt_metal/impl/metal2_host_api/program_spec/validation/resource/dfb.cpp:164: tt::is_data_format_supported(dfb.data_format_metadata.value(), arch) info: DFB 'in' has data format 'UInt32' which is not supported on architecture quasar | tt-metal runtime | 16 |
+| ttnn.experimental.quasar.where | [tt_head_106](test_where.py#L65) | [tt_head.py:106](../../tt/tt_head.py#L106) | failed | killed the process: [8405] ERROR: UnsupportedFunctionality: sfpu_dest_mode: fmt=255 | LLK (suspected) | 13 |
+| ttnn.experimental.quasar.where | [tt_nms_free_coder_307](test_where.py#L95) | [tt_nms_free_coder.py:307](../../tt/tt_nms_free_coder.py#L307), [tt_nms_free_coder.py:308](../../tt/tt_nms_free_coder.py#L308) | failed | killed the process: [8279] ERROR: UnsupportedFunctionality: sfpu_dest_mode: fmt=255 | LLK (suspected) | 13 |
+| ttnn.experimental.quasar.where | [tt_spatial_cross_attention_320](test_where.py#L21) | [tt_spatial_cross_attention.py:320](../../tt/tt_spatial_cross_attention.py#L320) | xfail | ttnn.experimental.quasar binary op WHERE_TTS is not supported for a DataType::FLOAT32 Layout::TILE, b DataType::FLOAT32 Layout::TILE, broadcast NONE | ttnn op | 3 |
+| ttnn.experimental.quasar.where | [tt_spatial_cross_attention_360](test_where.py#L43) | [tt_spatial_cross_attention.py:360](../../tt/tt_spatial_cross_attention.py#L360) | xfail | ttnn.experimental.quasar binary op WHERE_TTS is not supported for a DataType::FLOAT32 Layout::TILE, b DataType::FLOAT32 Layout::TILE, broadcast NONE | ttnn op | 3 |
+| ttnn.experimental.untilize_and_split_heads | [tt_ms_deformable_attention_241](test_untilize_and_split_heads.py#L41) | [tt_ms_deformable_attention.py:241](../../tt/tt_ms_deformable_attention.py#L241) | failed | RuntimeError: TT_FATAL @ ttnn/cpp/ttnn/operations/experimental/untilize_and_split_heads/device/untilize_and_split_heads_device_operation.cpp:20: in.device()->arch() != tt::ARCH::QUASAR info: untilize_and_split_heads is not supported on Quasar | ttnn op | 5 |
+| ttnn.experimental.untilize_and_split_heads | [tt_ms_deformable_attention_241_2](test_untilize_and_split_heads.py#L61) | [tt_ms_deformable_attention.py:241](../../tt/tt_ms_deformable_attention.py#L241) | failed | RuntimeError: TT_FATAL @ ttnn/cpp/ttnn/operations/experimental/untilize_and_split_heads/device/untilize_and_split_heads_device_operation.cpp:20: in.device()->arch() != tt::ARCH::QUASAR info: untilize_and_split_heads is not supported on Quasar | ttnn op | 5 |
+| ttnn.experimental.untilize_and_split_heads | [tt_temporal_self_attention_218](test_untilize_and_split_heads.py#L21) | [tt_temporal_self_attention.py:218](../../tt/tt_temporal_self_attention.py#L218) | failed | RuntimeError: TT_FATAL @ ttnn/cpp/ttnn/operations/experimental/untilize_and_split_heads/device/untilize_and_split_heads_device_operation.cpp:20: in.device()->arch() != tt::ARCH::QUASAR info: untilize_and_split_heads is not supported on Quasar | ttnn op | 5 |
+| ttnn.fill | [tt_ms_deformable_attention_128](test_fill.py#L21) | [tt_ms_deformable_attention.py:128](../../tt/tt_ms_deformable_attention.py#L128) | failed | RuntimeError: TT_FATAL @ tt_metal/impl/metal2_host_api/program_spec/validation/resource/dfb.cpp:164: tt::is_data_format_supported(dfb.data_format_metadata.value(), arch) info: DFB 'in' has data format 'UInt32' which is not supported on architecture quasar | tt-metal runtime | 16 |
+| ttnn.fill | [tt_ms_deformable_attention_128_2](test_fill.py#L36) | [tt_ms_deformable_attention.py:128](../../tt/tt_ms_deformable_attention.py#L128) | failed | RuntimeError: TT_FATAL @ tt_metal/impl/metal2_host_api/program_spec/validation/resource/dfb.cpp:164: tt::is_data_format_supported(dfb.data_format_metadata.value(), arch) info: DFB 'in' has data format 'UInt32' which is not supported on architecture quasar | tt-metal runtime | 16 |
+| ttnn.logit | [tt_decoder_173](test_logit.py#L21) | [tt_decoder.py:173](../../tt/tt_decoder.py#L173) | failed | AssertionError: output 0: inf/nan host 0/0 device 2700/0 | LLK (suspected) | 15 |
+| ttnn.typecast | [tt_nms_free_coder_234](test_typecast.py#L252) | [tt_nms_free_coder.py:234](../../tt/tt_nms_free_coder.py#L234) | failed | RuntimeError: TT_FATAL @ ttnn/cpp/ttnn/operations/copy/typecast/device/typecast_device_op.cpp:129: !(input_tensor.device()->arch() == tt::ARCH::QUASAR && (args.output_dtype == DataType::UINT32 \|\| args.output_dtype == DataType::UINT16)) info: Typecast to DataType::UINT32 is not supported on Quas... | LLK | 12 |
+| ttnn.typecast | [tt_nms_free_coder_282](test_typecast.py#L173) | [tt_nms_free_coder.py:282](../../tt/tt_nms_free_coder.py#L282) | failed | RuntimeError: TT_FATAL @ ttnn/cpp/ttnn/operations/copy/typecast/device/typecast_device_op.cpp:129: !(input_tensor.device()->arch() == tt::ARCH::QUASAR && (args.output_dtype == DataType::UINT32 \|\| args.output_dtype == DataType::UINT16)) info: Typecast to DataType::UINT32 is not supported on Quas... | LLK | 12 |
+| ttnn.typecast | [tt_nms_free_coder_292](test_typecast.py#L273) | [tt_nms_free_coder.py:292](../../tt/tt_nms_free_coder.py#L292) | failed | RuntimeError: TT_FATAL @ tt_metal/impl/metal2_host_api/program_spec/validation/resource/dfb.cpp:164: tt::is_data_format_supported(dfb.data_format_metadata.value(), arch) info: DFB 'in' has data format 'UInt32' which is not supported on architecture quasar | tt-metal runtime | 16 |
+| ttnn.typecast | [tt_nms_free_coder_293](test_typecast.py#L292) | [tt_nms_free_coder.py:293](../../tt/tt_nms_free_coder.py#L293) | failed | RuntimeError: TT_FATAL @ ttnn/cpp/ttnn/operations/copy/typecast/device/typecast_device_op.cpp:129: !(input_tensor.device()->arch() == tt::ARCH::QUASAR && (args.output_dtype == DataType::UINT32 \|\| args.output_dtype == DataType::UINT16)) info: Typecast to DataType::UINT32 is not supported on Quas... | LLK | 12 |
+| ttnn.typecast | [tt_spatial_cross_attention_367](test_typecast.py#L125) | [tt_spatial_cross_attention.py:367](../../tt/tt_spatial_cross_attention.py#L367) | failed | RuntimeError: TT_FATAL @ ttnn/cpp/ttnn/operations/copy/typecast/device/typecast_device_op.cpp:129: !(input_tensor.device()->arch() == tt::ARCH::QUASAR && (args.output_dtype == DataType::UINT32 \|\| args.output_dtype == DataType::UINT16)) info: Typecast to DataType::UINT32 is not supported on Quas... | LLK | 12 |
+| ttnn.typecast | [tt_spatial_cross_attention_47](test_typecast.py#L83) | [tt_spatial_cross_attention.py:47](../../tt/tt_spatial_cross_attention.py#L47) | failed | RuntimeError: TT_FATAL @ ttnn/cpp/ttnn/operations/copy/typecast/device/typecast_device_op.cpp:129: !(input_tensor.device()->arch() == tt::ARCH::QUASAR && (args.output_dtype == DataType::UINT32 \|\| args.output_dtype == DataType::UINT16)) info: Typecast to DataType::UINT32 is not supported on Quas... | LLK | 12 |
+| ttnn.typecast | [tt_spatial_cross_attention_47_2](test_typecast.py#L104) | [tt_spatial_cross_attention.py:47](../../tt/tt_spatial_cross_attention.py#L47) | failed | RuntimeError: TT_FATAL @ ttnn/cpp/ttnn/operations/copy/typecast/device/typecast_device_op.cpp:129: !(input_tensor.device()->arch() == tt::ARCH::QUASAR && (args.output_dtype == DataType::UINT32 \|\| args.output_dtype == DataType::UINT16)) info: Typecast to DataType::UINT32 is not supported on Quas... | LLK | 12 |

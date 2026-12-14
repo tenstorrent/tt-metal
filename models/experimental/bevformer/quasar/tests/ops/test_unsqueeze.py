@@ -19,6 +19,7 @@ from models.experimental.bevformer.quasar.tt.tt_host_fallback import HOST_OPS
 CALLS = [
     # models/experimental/bevformer/quasar/tt/tt_decoder.py:181 x2
     pytest.param(
+        ["tt_decoder.py:181"],
         (
             T(
                 (1, 900, 2),
@@ -38,6 +39,7 @@ CALLS = [
     ),
     # models/experimental/bevformer/quasar/tt/tt_common.py:66 x2
     pytest.param(
+        ["tt_common.py:66"],
         (
             T(
                 (1, 900, 256),
@@ -57,6 +59,7 @@ CALLS = [
     ),
     # models/experimental/bevformer/quasar/tt/tt_common.py:66 x2
     pytest.param(
+        ["tt_common.py:66"],
         (
             T(
                 (1, 900, 3),
@@ -76,6 +79,7 @@ CALLS = [
     ),
     # models/experimental/bevformer/quasar/tt/tt_common.py:66 x4
     pytest.param(
+        ["tt_common.py:66"],
         (
             T(
                 (1, 900, 10),
@@ -95,6 +99,7 @@ CALLS = [
     ),
     # models/experimental/bevformer/quasar/tt/tt_perception_transformer.py:211 x2
     pytest.param(
+        ["tt_perception_transformer.py:211"],
         (
             T(
                 (1, 40000, 256),
@@ -116,8 +121,8 @@ CALLS = [
 
 
 @pytest.mark.parametrize("device_params", [{"l1_small_size": 32 * 1024}], indirect=True)
-@pytest.mark.parametrize("args, kwargs, device_error", CALLS)
-def test_unsqueeze(device, args, kwargs, device_error):
-    if "unsqueeze" in HOST_OPS:
-        pytest.skip("unsqueeze is in BEVFORMER_HOST_OPS")
+@pytest.mark.parametrize("sites, args, kwargs, device_error", CALLS)
+def test_unsqueeze(device, sites, args, kwargs, device_error):
+    if "unsqueeze" in HOST_OPS or any(f"unsqueeze@{site}" in HOST_OPS for site in sites):
+        pytest.skip("unsqueeze or its call site is in BEVFORMER_HOST_OPS")
     check_call("unsqueeze", device, args, kwargs, device_error)

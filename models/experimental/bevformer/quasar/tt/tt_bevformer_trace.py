@@ -68,7 +68,7 @@ def _write(host_images, images, cq_id):
 
 def _copy(sources, images):
     for source, image in zip(sources, images, strict=True):
-        ttnn.copy(source, image)
+        qttnn.copy(source, image)
 
 
 class TTBEVFormerTrace:
@@ -132,7 +132,7 @@ class TTBEVFormerTrace:
         # The live run never copies its BEV out, so that one program is compiled here, into a
         # scratch tensor: the previous BEV must stay the live run's.
         scratch = qttnn.clone(prev_bev)
-        ttnn.copy(prev_bev, scratch)
+        qttnn.copy(prev_bev, scratch)
         ttnn.deallocate(scratch)
         try:
             self.capture_if_stale()
@@ -252,5 +252,5 @@ class TTBEVFormerTrace:
         self.frame.cameras = cameras
         scores, labels, _, boxes, valid = self.model.detect(cls_scores, bbox_preds, self.score_threshold)
         # Last: everything above has read the previous BEV.
-        ttnn.copy(bev_embed, self.prev_bev)
+        qttnn.copy(bev_embed, self.prev_bev)
         return scores, labels, boxes, valid

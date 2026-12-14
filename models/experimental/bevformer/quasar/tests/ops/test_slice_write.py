@@ -19,6 +19,7 @@ from models.experimental.bevformer.quasar.tt.tt_host_fallback import HOST_OPS
 CALLS = [
     # models/experimental/bevformer/quasar/tt/tt_spatial_cross_attention.py:613 x2
     pytest.param(
+        ["tt_spatial_cross_attention.py:613"],
         (
             T((1, 6, 1, 256), ttnn.DataType.BFLOAT16, ttnn.Layout.ROW_MAJOR, ttnn.DRAM_MEMORY_CONFIG, choices=[0.0]),
             T(
@@ -43,8 +44,8 @@ CALLS = [
 
 
 @pytest.mark.parametrize("device_params", [{"l1_small_size": 32 * 1024}], indirect=True)
-@pytest.mark.parametrize("args, kwargs, device_error", CALLS)
-def test_slice_write(device, args, kwargs, device_error):
-    if "slice_write" in HOST_OPS:
-        pytest.skip("slice_write is in BEVFORMER_HOST_OPS")
+@pytest.mark.parametrize("sites, args, kwargs, device_error", CALLS)
+def test_slice_write(device, sites, args, kwargs, device_error):
+    if "slice_write" in HOST_OPS or any(f"slice_write@{site}" in HOST_OPS for site in sites):
+        pytest.skip("slice_write or its call site is in BEVFORMER_HOST_OPS")
     check_call("slice_write", device, args, kwargs, device_error)

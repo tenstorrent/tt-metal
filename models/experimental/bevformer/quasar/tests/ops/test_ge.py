@@ -19,6 +19,7 @@ from models.experimental.bevformer.quasar.tt.tt_host_fallback import HOST_OPS
 CALLS = [
     # models/experimental/bevformer/quasar/tt/tt_nms_free_coder.py:209 x10
     pytest.param(
+        ["tt_nms_free_coder.py:209"],
         (
             T(
                 (1, 1, 288, 32),
@@ -49,6 +50,7 @@ CALLS = [
     ),
     # models/experimental/bevformer/quasar/tt/tt_nms_free_coder.py:217 x10
     pytest.param(
+        ["tt_nms_free_coder.py:217"],
         (
             T(
                 (1, 32, 1, 1),
@@ -59,6 +61,7 @@ CALLS = [
                 high=334.0,
                 mean=303.1,
                 std=14.83,
+                integral=True,
             ),
             300.0,
         ),
@@ -68,6 +71,7 @@ CALLS = [
     ),
     # models/experimental/bevformer/quasar/tt/tt_nms_free_coder.py:319 x4
     pytest.param(
+        ["tt_nms_free_coder.py:319"],
         (
             T(
                 (1, 300, 1),
@@ -87,6 +91,7 @@ CALLS = [
     ),
     # models/experimental/bevformer/quasar/tt/tt_nms_free_coder.py:319 x2
     pytest.param(
+        ["tt_nms_free_coder.py:319"],
         (
             T(
                 (1, 300, 1),
@@ -108,8 +113,8 @@ CALLS = [
 
 
 @pytest.mark.parametrize("device_params", [{"l1_small_size": 32 * 1024}], indirect=True)
-@pytest.mark.parametrize("args, kwargs, device_error", CALLS)
-def test_ge(device, args, kwargs, device_error):
-    if "ge" in HOST_OPS:
-        pytest.skip("ge is in BEVFORMER_HOST_OPS")
+@pytest.mark.parametrize("sites, args, kwargs, device_error", CALLS)
+def test_ge(device, sites, args, kwargs, device_error):
+    if "ge" in HOST_OPS or any(f"ge@{site}" in HOST_OPS for site in sites):
+        pytest.skip("ge or its call site is in BEVFORMER_HOST_OPS")
     check_call("ge", device, args, kwargs, device_error)

@@ -19,6 +19,7 @@ from models.experimental.bevformer.quasar.tt.tt_host_fallback import HOST_OPS
 CALLS = [
     # models/experimental/bevformer/quasar/tt/tt_common.py:565 x2
     pytest.param(
+        ["tt_common.py:565"],
         (
             (
                 1,
@@ -38,6 +39,7 @@ CALLS = [
     ),
     # models/experimental/bevformer/quasar/tt/tt_common.py:565 x2
     pytest.param(
+        ["tt_common.py:565"],
         (
             (
                 1,
@@ -57,6 +59,7 @@ CALLS = [
     ),
     # models/experimental/bevformer/quasar/tt/tt_common.py:565 x3
     pytest.param(
+        ["tt_common.py:565"],
         (
             (
                 1,
@@ -76,6 +79,7 @@ CALLS = [
     ),
     # models/experimental/bevformer/quasar/tt/tt_common.py:565 x2
     pytest.param(
+        ["tt_common.py:565"],
         (
             (
                 1,
@@ -95,6 +99,7 @@ CALLS = [
     ),
     # models/experimental/bevformer/quasar/tt/tt_common.py:565 x1
     pytest.param(
+        ["tt_common.py:565"],
         (
             (
                 1,
@@ -114,6 +119,7 @@ CALLS = [
     ),
     # models/experimental/bevformer/quasar/tt/tt_common.py:565 x1
     pytest.param(
+        ["tt_common.py:565"],
         (
             (
                 1,
@@ -133,6 +139,7 @@ CALLS = [
     ),
     # models/experimental/bevformer/quasar/tt/tt_common.py:565 x2
     pytest.param(
+        ["tt_common.py:565"],
         (
             (
                 1,
@@ -154,8 +161,8 @@ CALLS = [
 
 
 @pytest.mark.parametrize("device_params", [{"l1_small_size": 32 * 1024}], indirect=True)
-@pytest.mark.parametrize("args, kwargs, device_error", CALLS)
-def test_zeros(device, args, kwargs, device_error):
-    if "zeros" in HOST_OPS:
-        pytest.skip("zeros is in BEVFORMER_HOST_OPS")
+@pytest.mark.parametrize("sites, args, kwargs, device_error", CALLS)
+def test_zeros(device, sites, args, kwargs, device_error):
+    if "zeros" in HOST_OPS or any(f"zeros@{site}" in HOST_OPS for site in sites):
+        pytest.skip("zeros or its call site is in BEVFORMER_HOST_OPS")
     check_call("zeros", device, args, kwargs, device_error)

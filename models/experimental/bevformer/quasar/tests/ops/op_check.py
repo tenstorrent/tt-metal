@@ -32,8 +32,8 @@ DEVICE = object()
 class T:
     """An input tensor: its spec, and values from ``choices``, else integers in [``low``, ``high``]
     (``unique`` ones if asked), else floats of mean ``mean`` and spread ``std`` clipped to [``low``,
-    ``high``], ``special_share`` of them replaced by ``specials``. ``memory_config`` None makes a host
-    tensor."""
+    ``high``] (whole numbers if ``integral``), ``special_share`` of them replaced by ``specials``.
+    ``memory_config`` None makes a host tensor."""
 
     def __init__(
         self,
@@ -49,10 +49,11 @@ class T:
         std=1.0,
         specials=(),
         special_share=0.0,
+        integral=False,
     ):
         self.shape, self.dtype, self.layout, self.memory_config = shape, dtype, layout, memory_config
         self.choices, self.low, self.high, self.unique, self.mean, self.std = choices, low, high, unique, mean, std
-        self.specials, self.special_share = specials, special_share
+        self.specials, self.special_share, self.integral = specials, special_share, integral
 
     def values(self, generator):
         shape, torch_dtype = self.shape, _TORCH_DTYPES[self.dtype]
@@ -71,6 +72,8 @@ class T:
         # and evenly drawn q and k of an unscaled attention give logits no bf16 softmax resolves.
         drawn = self.mean + self.std * torch.randn(shape, generator=generator, dtype=torch.float64)
         drawn = drawn.clamp(self.low, self.high)
+        if self.integral:
+            drawn = drawn.round()
         if self.specials:
             replaced = torch.rand(shape, generator=generator) < self.special_share
             specials = torch.tensor(self.specials, dtype=torch.float64)

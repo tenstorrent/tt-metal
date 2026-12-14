@@ -19,6 +19,7 @@ from models.experimental.bevformer.quasar.tt.tt_host_fallback import HOST_OPS
 CALLS = [
     # models/experimental/bevformer/quasar/tt/tt_point_sampling_3d_2d.py:233 x2
     pytest.param(
+        ["tt_point_sampling_3d_2d.py:233"],
         (
             T(
                 (1, 6, 1250, 256),
@@ -47,6 +48,7 @@ CALLS = [
     ),
     # models/experimental/bevformer/quasar/tt/tt_point_sampling_3d_2d.py:233 x2
     pytest.param(
+        ["tt_point_sampling_3d_2d.py:233"],
         (
             T(
                 (1, 6, 1250, 256),
@@ -72,6 +74,7 @@ CALLS = [
     ),
     # models/experimental/bevformer/quasar/tt/tt_nms_free_coder.py:292 x2
     pytest.param(
+        ["tt_nms_free_coder.py:292"],
         (
             T(
                 (1, 1, 1, 300),
@@ -92,8 +95,8 @@ CALLS = [
 
 
 @pytest.mark.parametrize("device_params", [{"l1_small_size": 32 * 1024}], indirect=True)
-@pytest.mark.parametrize("args, kwargs, device_error", CALLS)
-def test_div(device, args, kwargs, device_error):
-    if "div" in HOST_OPS:
-        pytest.skip("div is in BEVFORMER_HOST_OPS")
+@pytest.mark.parametrize("sites, args, kwargs, device_error", CALLS)
+def test_div(device, sites, args, kwargs, device_error):
+    if "div" in HOST_OPS or any(f"div@{site}" in HOST_OPS for site in sites):
+        pytest.skip("div or its call site is in BEVFORMER_HOST_OPS")
     check_call("div", device, args, kwargs, device_error)
