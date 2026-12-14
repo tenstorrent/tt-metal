@@ -112,3 +112,45 @@ sulphur 14830a0d90278dd2 (answered e764a91075fdb228 / b2c038a26306e118: ex2, ex5
 837092f27826e703, efc5634f476216fe (first rule), 71e538be4145fe55 (manifest hash). ltx-rt-mac's answers
 5e68fab92ee744b1, d15c8361f2a0ded9. Plain: `EX4:`, `TIME a-fl acceptance:`, `TIME a-fl author refs:` (07:4x and
 08:51 PST), `FIRST a-fl acceptance:`, `update:` acks (08:17, 08:51 PST).
+
+## State at 11:02 PST 12-14 (run 7467; this section wins over "Next steps" above)
+
+Done this run:
+- 10:53:56 PST: `ROWS a-fl acceptance flicker:` rows sent (plain note; reply to ltx-rt-mac 1a1f3782df0c7d65 to its
+  note 5e68fab92ee744b1). Draft: draft-rows-flicker.txt line 1 (sent). Line 3 (bindings and diagnostics) NOT sent:
+  its Console sentence waits for the equal-encode figures (below).
+- 10:57 PST: author tool pinned before any R exists: acc1895author.py sha256
+  f4ee56fa58650b9444737278fe131ec191c2384a4905564ef1deadcf60ab9c60, record AUTHOR-TOOL-PIN.json, commit d0770132a655.
+  Selftest ok under `fasth3-cpu /home/smarton/fasth3/data/t1124/venv-ref/bin/python -I ... selftest`.
+  R representations: lossless = authors' frames/NNNN.png against our .yuv; delivered = authors-export.mp4 against our
+  delivered mp4 (not the same encode, labelled).
+- Console equal-encode diagnostic: detached job `console1895` (console1895.sh; log and rc in
+  tt-project/state/runs/7467/console1895.{log,rc}); makes $A/diag/crf23/*-crf23.mp4 and
+  $A/diag/console-ex4-s45-crf23.{txt,json}, -s46-crf23.{txt,json}; last log line `CONSOLE1895 DONE`.
+  Check: `tt-project/harness/bin/ttp detach --check tt-project/state/runs/7467/console1895.rc`.
+- Order 6005 (10:50 PST): no cohort device job on yyz2-d30u08 until task 1908's first answers are out
+  (`grep -lE '^[0-9:]+ PST ROWS set-up dependence scope:' tt-project/state/runs/*/progress.md`). Nothing of mine ran
+  or waited; none sent. All cohort clips were already rendered (jobs 250, 258, 261, rc 0).
+- Order 6015 note (11:00 PST): yyz2-d30u08 reported down since 10:28 PST; it answers ssh and both renders there live.
+
+Author renders (read 11:00 PST; block lines come every 4 blocks, 50 blocks a forward, 6 forwards, then decode):
+- ex4 s45, yyz2-c21u08, 24 threads, started 08:47 PST: block 44/50 of forward 1 at 7749 s (195 s a block lately).
+- ex2 s45 and s46, yyz2-d30u08, 14 threads each, started 10:10 PST: block 4/50 at 1646 s (411 s a block).
+- ex5 s45 and s46, yyz2-c31u02 (names ref-ex5-s45b / -s46b), 14 threads each, started 10:37 PST: block 4/50 at
+  1268 / 1259 s (about 315 s a block).
+- ex4 s46: NOT running. Ended on yyz2-d35u02 at 10:41 PST (nothing saved); inputs staged there; empty stop file
+  /mnt/raid/smarton/fasth3-t1895/stop holds the chain. Restart ONLY on the coordinator's relay of the serving
+  project's 'timed part done': remove the stop file, then
+  `ttp detach --remote yyz2-d35u02 --dir /mnt/raid/smarton/fasth3-t1895/detach ref-ex4-s46b -- env CPUS=8-31 THREADS=24 bash /mnt/raid/smarton/fasth3-t1895/bin/chain1895a.sh ex4 46`,
+  note host and start time, then `ttp obligation receipt o937 "<six in parallel off the project host, dates>"`.
+
+Next steps, in order:
+1. Note to ltx-rt-mac on the author tool pin (reply to 5e68fab92ee744b1) + plain note.
+2. When console1895 is done: crf 23 Console figures into draft line 3 and ROWS-v2.md, send line 3 (plain + reply).
+3. `TIME a-fl author refs:` with dates from measured block rates once forward 1 of ex4 s45 is saved (about 11:17 PST);
+   `ttp obligation progress o937`.
+4. ex4 s46 restart (above) when the word comes; o937 receipt (due 14:30 PST).
+5. Later run, once the first R is finished: `acc1895author.py calib` three times on D-R bytes, `eps`, freeze
+   RULE-v2-author.json (tool hash + epsilons), send its hash, then `case` per cohort case and
+   `ROWS a-fl acceptance author:`.
+6. Hand-off: waiting on the author renders, no_push, cells without author-refs.
