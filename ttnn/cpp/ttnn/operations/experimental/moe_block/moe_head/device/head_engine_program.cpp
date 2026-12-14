@@ -368,10 +368,20 @@ std::vector<KernelDescriptor> ChipProgram::engine(std::vector<CBDescriptor>& cbs
     }
     const uint32_t router_core_row_tiles =
         row_tiles_per_core * sizing.row_chunks / model.router_iterations;  // (a core's rows of one router iteration)
+    // Whole steps already have the gate/up [row, K] layout. A single-row
+    // router matmul can consume them without transposing or gathering tiles.
+    const bool router_x_by_step = sizing.router_k_chunk_tiles == sizing.k_step_tiles &&
+                                  router_core_row_tiles == row_tiles_per_core && sizing.router_row_tiles_per_group == 1;
+    constexpr uint32_t router_x_slots = 2;
+    // Each live slot needs a distinct multicast flag. Later iterations use
+    // the streaming buffer and must not overwrite the retained first shard.
+    const bool reuse_router_x = router_x_by_step && retain_x && model.router_k_tiles == x_steps * sizing.k_step_tiles &&
+                                x_steps + router_x_slots <= kMaxEngineColumns &&
+                                (model.router_iterations == 1 || sizing.at("rx") >= x_end);
     add_cb(
         kRouterXCb,
         "rx",
-        2 * sizing.router_k_chunk_tiles * router_core_row_tiles * kBf16TileBytes,
+        router_x_slots * sizing.router_k_chunk_tiles * router_core_row_tiles * kBf16TileBytes,
         bf16,
         kBf16TileBytes);
     // Before gate/up, router weights can borrow W and H storage up to the first live X or router buffer.
@@ -576,23 +586,18 @@ std::vector<KernelDescriptor> ChipProgram::engine(std::vector<CBDescriptor>& cbs
         {names::kRouterDepth, 3},
         {names::kXAcknowledgeFlagId, kXAckFlag},
         {names::kWAcknowledgeFlagId, kWAckFlag},
-        {names::kRouterXReadyFlagId, kRouterXReadyFlag},
         {names::kRouterWReadyFlagId, kRouterWReadyFlag},
         {names::kRouterDoneCredit, sizing.router_overlay},
         {names::kRouterOutDeferred, sizing.router_out_deferred},
-        {names::kRouterXSentFlagId, kRouterXSentFlag},
         {names::kCacheRouterWeights, cache_router_weights},
         {names::kRetainRouterWeights, retain_router_weights},
-        // When each round consumes exactly one local X step, keep its [row, K]
-        // layout. A single-row matmul can address the tiles in either order.
-        {names::kRouterXByStep,
-         sizing.router_k_chunk_tiles == sizing.k_step_tiles && router_core_row_tiles == row_tiles_per_core &&
-             sizing.router_row_tiles_per_group == 1},
+        {names::kRouterXByStep, router_x_by_step},
+        {names::kReuseRouterX, reuse_router_x},
         {names::kRouterKChunkTiles, sizing.router_k_chunk_tiles},
         {names::kXReadLocalFlagId, kXReadLocalFlag},
-        {names::kHSentFlags, kHSentFlags},
+        {names::kRowSentFlags, kRowSentFlags},
         {names::kHCreditFlag, kHCreditFlag},
-        {names::kHReadyFlags, kHReadyFlags},
+        {names::kRowReadyFlags, kRowReadyFlags},
         {names::kRouterAccessorOffset, router_accessor_offset},
         // (the dispatch prep)
         {names::kDispatchPrepUnitCb, kDispatchPrepUnitCb},

@@ -181,22 +181,24 @@ void router_logits() {
     constexpr bool x_by_step = get_named_compile_time_arg_val(names::kRouterXByStep);
     // (router_iterations of them: router_core_row_tiles of my rows each)
     for (uint32_t iteration = 0; iteration < router_iterations; ++iteration) {
+        constexpr bool reuse_x = get_named_compile_time_arg_val(names::kReuseRouterX);
+        const uint32_t input_cb = reuse_x && iteration == 0 ? cb_x : router_x_cb;
         // (a K chunk's expert_tiles x row tiles partials in DEST, then fp32 into router_out_cb with the packer's L1
         // accumulation)
-        reconfig_data_format(router_x_cb, router_w_cb);
+        reconfig_data_format(input_cb, router_w_cb);
         pack_reconfig_data_format(router_out_cb);
         // (row groups of router_row_tiles_per_group rows: expert_tiles x router_row_tiles_per_group tiles in DEST - all
         // rows at once where they fit; W_r^T's tiles transposed, all expert tiles in one block)
         matmul_block_init_at<router_logits_fidelity>(
             router_w_cb,
-            router_x_cb,
+            input_cb,
             /*transpose=*/1,
             router_row_tiles_per_group,
             /*row_tiles=*/expert_tiles,
             router_k_chunk_tiles);
         cb_reserve_back(router_out_cb, expert_tiles * router_core_row_tiles);
         for (uint32_t k_chunk = 0; k_chunk < router_k_tiles / router_k_chunk_tiles; ++k_chunk) {
-            cb_wait_front(router_x_cb, router_k_chunk_tiles * router_core_row_tiles);
+            cb_wait_front(input_cb, router_k_chunk_tiles * router_core_row_tiles);
             cb_wait_front(router_w_cb, expert_tiles * router_k_chunk_tiles);
             pack_reconfig_l1_acc(k_chunk > 0 ? 1 : 0);
             for (uint32_t row_group = 0; row_group < router_core_row_tiles; row_group += router_row_tiles_per_group) {
@@ -206,7 +208,7 @@ void router_logits() {
                 for (uint32_t k = 0; k < router_k_chunk_tiles; ++k) {
                     matmul_block_at<router_logits_fidelity>(
                         router_w_cb,
-                        router_x_cb,
+                        input_cb,
                         k,
                         x_by_step ? row_group * router_k_chunk_tiles + k : k * router_core_row_tiles + row_group,
                         0,
@@ -227,7 +229,7 @@ void router_logits() {
                 }
                 tile_regs_release();
             }
-            cb_pop_front(router_x_cb, router_k_chunk_tiles * router_core_row_tiles);
+            cb_pop_front(input_cb, router_k_chunk_tiles * router_core_row_tiles);
             cb_pop_front(router_w_cb, expert_tiles * router_k_chunk_tiles);
         }
         pack_reconfig_l1_acc(0);

@@ -783,7 +783,7 @@ std::vector<HeadWordsSpec> head_words(const HeadModel& model) {
         // (the Y hello word: one flag, 64 B taken)
         {"yhello", cells({model.watcher}), 16},
     };
-    // (the matmul cores' phase words: kRouterXReadyFlag .. kLiveChunksFlag, head_program_common.hpp)
+    // (the matmul cores' phase words: kRouterWReadyFlag .. kLiveChunksFlag, head_program_common.hpp)
     out.push_back({"ewords", model.engine_cores(), kEngineWordsBytes / 4});
     // a padded forward's metadata, read by the kernels that skip its row chunks past the last real one
     // (the named arg skip_padding_chunks: padded_rows.hpp padded_live_chunks): a 128 B slot at a 64 B aligned address
