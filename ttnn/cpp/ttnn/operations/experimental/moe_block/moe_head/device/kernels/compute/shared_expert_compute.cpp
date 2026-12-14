@@ -187,13 +187,13 @@ void router_logits() {
         reconfig_data_format(router_x_cb, router_w_cb);
         pack_reconfig_data_format(router_out_cb);
         // (row groups of router_row_tiles_per_group rows: expert_tiles x router_row_tiles_per_group tiles in DEST - all
-        // rows at once where they fit; W_r^T's tiles transposed, one row tile a block)
+        // rows at once where they fit; W_r^T's tiles transposed, all expert tiles in one block)
         matmul_block_init_at<router_logits_fidelity>(
             router_w_cb,
             router_x_cb,
             /*transpose=*/1,
             router_row_tiles_per_group,
-            /*row_tiles=*/1,
+            /*row_tiles=*/expert_tiles,
             router_k_chunk_tiles);
         cb_reserve_back(router_out_cb, expert_tiles * router_core_row_tiles);
         for (uint32_t k_chunk = 0; k_chunk < router_k_tiles / router_k_chunk_tiles; ++k_chunk) {
@@ -202,19 +202,19 @@ void router_logits() {
             pack_reconfig_l1_acc(k_chunk > 0 ? 1 : 0);
             for (uint32_t row_group = 0; row_group < router_core_row_tiles; row_group += router_row_tiles_per_group) {
                 tile_regs_acquire();
-                for (uint32_t expert = 0; expert < expert_tiles; ++expert) {
-                    for (uint32_t k = 0; k < router_k_chunk_tiles; ++k) {
-                        matmul_block_at<router_logits_fidelity>(
-                            router_w_cb,
-                            router_x_cb,
-                            expert * router_k_chunk_tiles + k,
-                            k * router_core_row_tiles + row_group,
-                            expert * router_row_tiles_per_group,
-                            /*transpose=*/1,
-                            router_row_tiles_per_group,
-                            /*row_tiles=*/1,
-                            router_k_chunk_tiles);
-                    }
+                // W is [expert, K] and X is [K, row]. Reuse one X tile across the
+                // entire expert block while accumulating each score in increasing K order.
+                for (uint32_t k = 0; k < router_k_chunk_tiles; ++k) {
+                    matmul_block_at<router_logits_fidelity>(
+                        router_w_cb,
+                        router_x_cb,
+                        k,
+                        k * router_core_row_tiles + row_group,
+                        0,
+                        /*transpose=*/1,
+                        router_row_tiles_per_group,
+                        expert_tiles,
+                        router_k_chunk_tiles);
                 }
                 tile_regs_commit();
                 tile_regs_wait();

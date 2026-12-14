@@ -8,15 +8,6 @@
 
 namespace ttnn::operations::experimental::moe_block::moe_head {
 
-// The engine's K order: K steps a segment, the segments, then the segment order (K segment ids - shard x segments a
-// shard + segment: my own shard's, then each arrival wave's shards a segment at a time; HeadModel::segment_order)
-std::vector<uint32_t> ChipProgram::shard_order_args() const {
-    const std::vector<uint32_t> order = model.segment_order(coord);
-    std::vector<uint32_t> out = {model.x_segment_steps, u32(order.size())};
-    out.insert(out.end(), order.begin(), order.end());
-    return out;
-}
-
 // ---- the matmul cores' (shared expert's) kernels ----
 
 Args ChipProgram::reduce_scatter_row_dataflow_args(uint32_t core_x, uint32_t core_y) const {
@@ -312,8 +303,18 @@ std::vector<KernelDescriptor> ChipProgram::engine(std::vector<CBDescriptor>& cbs
             cbs.push_back(
                 arena_cb(buffers[SOURCE_ARENA], cb_index, sizing.at(key), u32(size), data_format, page, all_cores));
         };
-    add_cb(
-        SHARED_EXPERT_CB_X, "xin", 2 * row_tiles_per_core * sizing.k_step_tiles * kBf16TileBytes, bf16, kBf16TileBytes);
+    // Use the two streaming slots plus the tail of the H gather buffer to retain a whole
+    // segment of X for every gate/up pass. The H exchange starts only after X is consumed.
+    // The router may already be using H when X starts arriving.
+    const uint32_t x_step_bytes = row_tiles_per_core * sizing.k_step_tiles * kBf16TileBytes;
+    const int64_t x_end = sizing.at("xin") + 2 * x_step_bytes;
+    const bool retain_x = sizing.at("rx") >= sizing.at("xin") &&
+                          x_end - sizing.at("hall") >= int64_t(model.x_segment_steps) * x_step_bytes;
+    const uint32_t x_steps = retain_x ? model.x_segment_steps : 2;
+    const uint32_t x_bytes = x_steps * x_step_bytes;
+    const uint32_t x_offset = u32(x_end - x_bytes);
+    cbs.push_back(
+        arena_cb(buffers[SOURCE_ARENA], SHARED_EXPERT_CB_X, x_offset, x_bytes, bf16, kBf16TileBytes, all_cores));
     add_cb(
         SHARED_EXPERT_CB_W,
         "win",
@@ -386,7 +387,7 @@ std::vector<KernelDescriptor> ChipProgram::engine(std::vector<CBDescriptor>& cbs
     append_accessor(x_accessor_args, x_buffer);
     append_accessor(w_accessor_args, buffers[SOURCE_W]);
     append_accessor(y_accessor_args, buffers[SOURCE_Y]);
-    const auto shard_order = shard_order_args();
+    const auto shard_order = model.segment_order(coord);
     // the gather's ports (NoC) to tell once my own-shard x is loaded, their counter, my X-loaded semaphore id, the
     // "router done" word
     const Arg router_done = sizing.router_overlay ? zone_free + kRouterDoneWord : Arg(0u);
@@ -418,7 +419,7 @@ std::vector<KernelDescriptor> ChipProgram::engine(std::vector<CBDescriptor>& cbs
                     model.k_shard_tiles,
                     position * model.k_shard_tiles,
                     arena_arg("xown"),
-                    arena_arg("xin"),
+                    arena_base + x_offset,
                     arena_arg("hown"),
                     arena_arg("hall"),
                     u32(model.engine_virtual_core(0, core_y).x),
@@ -498,7 +499,7 @@ std::vector<KernelDescriptor> ChipProgram::engine(std::vector<CBDescriptor>& cbs
     // The W stream starts after the last router multicast. The h exchange waits for each receiver's local h.
     const int64_t router_weight_bytes =
         int64_t(sizing.router_expert_tiles_per_column) * model.router_k_tiles * kBf16TileBytes;
-    const int64_t router_scratch_bytes = std::min(sizing.at("rx"), sizing.at("xin")) - sizing.at("wown");
+    const int64_t router_scratch_bytes = std::min(sizing.at("rx"), int64_t(x_offset)) - sizing.at("wown");
     std::vector<std::pair<const char*, int64_t>> engine_named_args = {
         // (the row / column dataflow's and the compute's grid and steps)
         {names::kEngineColumns, engine_columns},
@@ -506,6 +507,7 @@ std::vector<KernelDescriptor> ChipProgram::engine(std::vector<CBDescriptor>& cbs
         {names::kRowTilesPerCore, row_tiles_per_core},
         {names::kKStepTiles, sizing.k_step_tiles},
         {names::kGateUpKSteps, sizing.num_k_steps},
+        {names::kXStepsCached, x_steps},
         {names::kGateUpPasses, sizing.gate_up_passes},
         {names::kRowChunks, sizing.row_chunks},
         {names::kMaxColumnPairs, sizing.max_column_pairs},
@@ -521,8 +523,8 @@ std::vector<KernelDescriptor> ChipProgram::engine(std::vector<CBDescriptor>& cbs
         {names::kWValidSemaphoreId, kWValidSemaphore},
         {names::kWFreeSemaphoreId, kWFreeSemaphore},
         // (the compute's accumulation units: the segments and their K steps)
-        {names::kKShards, shard_order[1]},
-        {names::kKStepsPerShard, shard_order[0]},
+        {names::kKShards, u32(shard_order.size())},
+        {names::kKStepsPerShard, model.x_segment_steps},
         {names::kXSegmentsPerShard, model.x_segments_per_shard},
         // (the shared expert's sizes; global_row_tile's owner form - row chunks over TP shards - or its chunk-major
         // form, the other's values 0)

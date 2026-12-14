@@ -147,8 +147,6 @@ struct ColumnDataflowArgs {
     uint32_t w_valid_words;        // the W-valid source words (4, 16 B apart)
     uint32_t y_address;            // y (row block 0's)
     ArgTable row_noc_y_table;      // the column's NoC y [engine_rows]
-    uint32_t steps_per_shard;      // K steps a shard, the shards, the shard order (own, then arrival) [shards]
-    uint32_t shards;
     ArgTable shard_order_table;
     // then the gather's ports: their count, (their "x loaded" word: not read here), (NoC x, y) a port, my x-loaded
     // semaphore id, the "router done" word
@@ -248,10 +246,8 @@ ColumnDataflowArgs read_column_dataflow_args() {
     args.y_address = moe_block_args::arg(column_at + 6);
     constexpr uint32_t row_noc_y_at = column_at + 7;
     args.row_noc_y_table = moe_block_args::arg_pointer(row_noc_y_at);
-    args.steps_per_shard = moe_block_args::arg(row_noc_y_at + engine_rows);
-    args.shards = moe_block_args::arg(row_noc_y_at + engine_rows + 1);
-    args.shard_order_table = moe_block_args::arg_pointer(row_noc_y_at + engine_rows + 2);
-    const uint32_t ports_at = row_noc_y_at + engine_rows + 2 + args.shards;  // (past the shard order: the tail)
+    args.shard_order_table = moe_block_args::arg_pointer(row_noc_y_at + engine_rows);
+    constexpr uint32_t ports_at = row_noc_y_at + engine_rows + get_named_compile_time_arg_val(names::kKShards);
     args.ports = moe_block_args::arg(ports_at);
     args.port_table = moe_block_args::arg_pointer(ports_at + 2);
     args.x_loaded_semaphore_id = moe_block_args::arg(ports_at + 2 + 2 * args.ports);
@@ -302,7 +298,7 @@ ColumnDataflowArgs read_column_dataflow_args() {
 void process_row_block(const ColumnDataflowArgs& args, uint32_t block, uint32_t& w_rounds_before_block) {
     auto w_slot_of = [&](uint32_t round) { return (w_rounds_before_block + round) % w_slots; };
     const uint32_t y_address = args.y_address + block * row_block::kYStrideBytes;  // (block b's y)
-    const uint32_t steps_per_shard = args.steps_per_shard;
+    constexpr uint32_t steps_per_shard = get_named_compile_time_arg_val(names::kKStepsPerShard);
     // the column's W stream: W block w of a chunk (gate / up pass w / gate_up_k_steps, step w % gate_up_k_steps; then
     // down) held by row w % engine_rows, multicast down the column into W slot (round % w_slots); every core pushes
     // what lands and credits the slot's next holder. A round's W block (natural index): a gate / up pass's steps in
@@ -313,23 +309,21 @@ void process_row_block(const ColumnDataflowArgs& args, uint32_t block, uint32_t&
                    : down_k_step_tiles *
                          args.down_pass_width((w_block - gate_up_passes * gate_up_k_steps) / down_k_steps_divisor);
     };
-    // (a chunk's round -> W block, and my W blocks' offsets in my W-own, tabled once: computed in place, the round's
-    // W block (4 runtime divisions - steps_per_shard is a runtime arg) and the offset's walk over my W blocks ran on
-    // every pass of the stream's loop below (the prefetch scan, the send's skip, the credit) - ~340 cycles a pass, a W
-    // round ~2.7 passes; tabled ~285 (K3 head handshake-only gate / up 48.8 -> 41.1 us, traced head ~-4 us; GLM-5.3
-    // -5.6 us))
+    // Build the multicast schedule in consumption order. Each gate/up segment visits all
+    // passes before the next segment, then the down projection uses natural weight order.
     static_assert(w_blocks_per_chunk <= 1024, "W rounds a chunk");
     uint16_t round_w_block[w_blocks_per_chunk], my_w_block_offset[w_blocks_per_chunk / engine_rows + 1];
-    for (uint32_t round = 0; round < w_blocks_per_chunk; ++round) {
-        uint32_t w_block = round;
-        if (round < gate_up_passes * gate_up_k_steps) {
-            const uint32_t shard_rank = round / (gate_up_passes * steps_per_shard),
-                           shard_round = round % (gate_up_passes * steps_per_shard),
-                           pass = shard_round / steps_per_shard, step = shard_round % steps_per_shard;
-            // (shard-major: shard, pass, step)
-            w_block = pass * gate_up_k_steps + args.shard_order(shard_rank) * steps_per_shard + step;
+    uint32_t mapped = 0;
+    for (uint32_t rank = 0; rank < gate_up_k_steps / steps_per_shard; ++rank) {
+        const uint32_t first = args.shard_order(rank) * steps_per_shard;
+        for (uint32_t pass = 0; pass < gate_up_passes; ++pass) {
+            for (uint32_t step = 0; step < steps_per_shard; ++step) {
+                round_w_block[mapped++] = pass * gate_up_k_steps + first + step;
+            }
         }
-        round_w_block[round] = w_block;
+    }
+    for (; mapped < w_blocks_per_chunk; ++mapped) {
+        round_w_block[mapped] = mapped;
     }
     for (uint32_t my_index = 0, offset = 0; args.row + my_index * engine_rows < w_blocks_per_chunk;
          ++my_index) {  // (my W blocks: row, row + engine_rows, ..)

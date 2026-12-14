@@ -54,6 +54,7 @@ inline constexpr const char* kPaddedForwardMetadata = "padded_forward_metadata";
 // ---- the x gather's ports (x_gather.hpp, latent_all_to_all.hpp, reduce_scatter.hpp) ----
 inline constexpr const char* kKStepTiles = "k_step_tiles";
 inline constexpr const char* kRowTilesPerCore = "row_tiles_per_core";
+inline constexpr const char* kXStepsCached = "x_steps_cached";
 inline constexpr const char* kKStepsPerShard = "k_steps_per_shard";
 // the x segments a shard: a shard is gathered, counted ready and processed in segments of k_steps_per_shard / it K
 // steps (HeadModel::x_segments_per_shard)

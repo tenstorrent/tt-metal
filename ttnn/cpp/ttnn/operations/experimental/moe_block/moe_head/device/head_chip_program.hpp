@@ -144,7 +144,6 @@ private:
     int64_t region_of_router(const std::string& region) const { return region_bytes(model.router_offsets, region); }
 
     // the pieces
-    std::vector<uint32_t> shard_order_args() const;
     std::vector<KernelDescriptor> engine(std::vector<CBDescriptor>& cbs);
     std::vector<KernelDescriptor> gather(std::vector<CBDescriptor>& cbs);
     std::vector<KernelDescriptor> router(std::vector<CBDescriptor>& cbs);

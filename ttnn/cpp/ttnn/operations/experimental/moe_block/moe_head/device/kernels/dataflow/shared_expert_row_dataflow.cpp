@@ -33,6 +33,9 @@ namespace names = moe_head_named_args;
 constexpr uint32_t engine_columns = get_named_compile_time_arg_val(names::kEngineColumns);
 constexpr uint32_t row_tiles_per_core = get_named_compile_time_arg_val(names::kRowTilesPerCore);
 constexpr uint32_t k_step_tiles = get_named_compile_time_arg_val(names::kKStepTiles);
+constexpr uint32_t steps_per_shard = get_named_compile_time_arg_val(names::kKStepsPerShard);
+constexpr uint32_t shards = get_named_compile_time_arg_val(names::kKShards);
+constexpr uint32_t x_steps_cached = get_named_compile_time_arg_val(names::kXStepsCached);
 constexpr uint32_t gate_up_k_steps = get_named_compile_time_arg_val(names::kGateUpKSteps);
 constexpr uint32_t gate_up_passes = get_named_compile_time_arg_val(names::kGateUpPasses);
 constexpr uint32_t row_chunks = get_named_compile_time_arg_val(names::kRowChunks);
@@ -101,10 +104,8 @@ struct RowDataflowArgs {
     // [15 ..] family 0's columns [family_0_columns], family 1's [family_1_columns]; per column (its owned steps, its
     // family-1 base slot); then the row's NoC x [engine_columns]
     ArgTable family_table;
-    // then: K steps a segment, the segments, the segment order (K segment ids: my own shard's, then each arrival
+    // then the segment order (K segment ids: my own shard's, then each arrival
     // wave's shards a segment at a time - HeadModel::segment_order) [segments]
-    uint32_t steps_per_shard;
-    uint32_t shards;
     ArgTable shard_order_table;
     // then the gather's ports: their count, their "x loaded" word, (NoC x, y) a port, my x-loaded semaphore id
     uint32_t ports;
@@ -165,10 +166,8 @@ RowDataflowArgs read_row_dataflow_args() {
     args.family_table = moe_block_args::arg_pointer(family_table_at);
     const uint32_t shard_order_at =
         family_table_at + family_0_columns + family_1_columns + 2 * engine_columns + engine_columns;
-    args.steps_per_shard = moe_block_args::arg(shard_order_at);
-    args.shards = moe_block_args::arg(shard_order_at + 1);
-    args.shard_order_table = moe_block_args::arg_pointer(shard_order_at + 2);
-    const uint32_t ports_at = shard_order_at + 2 + args.shards;
+    args.shard_order_table = moe_block_args::arg_pointer(shard_order_at);
+    const uint32_t ports_at = shard_order_at + shards;
     args.ports = moe_block_args::arg(ports_at);
     args.x_loaded_word = moe_block_args::arg(ports_at + 1);
     args.port_table = moe_block_args::arg_pointer(ports_at + 2);
@@ -212,7 +211,6 @@ FORCE_INLINE void send_deferred_handoffs(const RowDataflowArgs& args, uint32_t& 
 // the blocks' one after another (the compute pops cb_h_gathered a chunk at a time)
 void process_row_block(const RowDataflowArgs& args, uint32_t block, uint32_t& chunks_before_block) {
     const uint32_t x_address = args.x_address + block * row_block::kXStrideBytes;  // (block b's x)
-    const uint32_t steps_per_shard = args.steps_per_shard, shards = args.shards;
     // (position j's K step: its segment's K segment id in the order, its step there)
     auto step_of = [&](uint32_t position) {
         return args.shard_order(position / steps_per_shard) * steps_per_shard + position % steps_per_shard;
@@ -355,19 +353,32 @@ void process_row_block(const RowDataflowArgs& args, uint32_t block, uint32_t& ch
             }
         }
     };
-    if (args.x_k_tiles) {  // (alone) my steps of every chunk from DRAM x [rows, x_k_tiles]: columns x_first_k_tile ..
+    // Post the first chunk to the gather as soon as its reads land. The
+    // remaining chunks and the router share the original completion fence.
+    auto announce_x = [&](uint32_t word) {
+        for (uint32_t port = 0; port < args.ports; ++port) {
+            noc_semaphore_inc(get_noc_addr(args.port_noc_x(port), args.port_noc_y(port), word), 1);
+        }
+    };
+    {
         DeviceZoneScopedN("SE-XLOAD");
         for (uint32_t chunk = 0; chunk < row_chunks; ++chunk) {
-            for (uint32_t position = 0; position < gate_up_k_steps; ++position) {
-                load_owned_step(chunk, position);
+            if (args.x_k_tiles) {
+                for (uint32_t position = 0; position < gate_up_k_steps; ++position) {
+                    load_owned_step(chunk, position);
+                }
+            }
+            if constexpr (row_chunks > 1) {
+                if (chunk == 0) {
+                    noc_async_read_barrier();
+                    announce_x(args.x_loaded_word + sizeof(uint32_t));
+                }
             }
         }
         noc_async_read_barrier();
     }
-    {  // (my own-shard x is loaded: count it on the gather's ports - they send it from here - and let my W load start)
-        for (uint32_t port = 0; port < args.ports; ++port) {
-            noc_semaphore_inc(get_noc_addr(args.port_noc_x(port), args.port_noc_y(port), args.x_loaded_word), 1);
-        }
+    {
+        announce_x(args.x_loaded_word);
         noc_semaphore_inc(
             get_noc_addr(args.column_noc_x(0), args.row_noc_y, args.phase_words_address + x_read_local_flag_id),
             1);  // (and on my row's lead: the router's x)
@@ -406,6 +417,12 @@ void process_row_block(const RowDataflowArgs& args, uint32_t block, uint32_t& ch
     for (uint32_t chunk = 0; chunk < live_chunks; ++chunk) {
         {
             DeviceZoneScopedN("SE-XROUNDS");
+            if constexpr (x_steps_cached > 2 && row_chunks > 1) {
+                // A previous down projection may still read H. Wait for its last H
+                // page before the next segment can borrow any part of these slots.
+                cb_reserve_back(
+                    cb_h_gathered, shared_expert_h_slots * engine_columns * row_tiles_per_core * max_column_pairs);
+            }
             // segment-major: each segment (own first, then as each lands) through every pass before the next
             for (uint32_t shard = 0; shard < shards; ++shard) {
                 for (uint32_t pass = 0; pass < gate_up_passes; ++pass) {
@@ -413,9 +430,15 @@ void process_row_block(const RowDataflowArgs& args, uint32_t block, uint32_t& ch
                         // (position; its family position % 2 = step % 2: a block's rounds are even)
                         const uint32_t position = shard * steps_per_shard + step;
                         cb_reserve_back(cb_x, row_tiles_per_core * k_step_tiles);
-                        const uint32_t x_destination = args.x_in_address + (position & 1) * row_tiles_per_core *
-                                                                               k_step_tiles *
+                        const uint32_t x_destination = args.x_in_address + (position % x_steps_cached) *
+                                                                               row_tiles_per_core * k_step_tiles *
                                                                                moe_block_tiles::kBf16TileBytes;
+                        // The UNPACK thread consumes the segment once per pass, wrapping
+                        // back to its first page. The data stays resident through all passes.
+                        if (pass && x_steps_cached == steps_per_shard) {
+                            cb_push_back(cb_x, row_tiles_per_core * k_step_tiles);
+                            continue;
+                        }
                         if (is_mine(position)) {  // (position: segment position / steps_per_shard must be in - my
                                                   // own shard's always are)
                             if (shard >= x_segments_per_shard) {

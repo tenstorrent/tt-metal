@@ -82,7 +82,7 @@ void process_row_block(uint32_t block, const FabricPortStagerArgs& args) {
     x_gather_find_live_chunks(args.live_chunks);  // (a padded forward: the row chunks up to the last with a real row)
     volatile tt_l1_ptr uint32_t* x_loaded =
         reinterpret_cast<volatile tt_l1_ptr uint32_t*>(args.x_loaded_counter_address);
-    bool x_loaded_seen = false;
+
     const auto x = TensorAccessor(x_accessor_args, args.x_address, moe_block_tiles::kBf16TileBytes);
     volatile tt_l1_ptr uint32_t* arrived = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(args.arrival_counter_address);
     uint32_t batch_packets = 0, write_address = 0;
@@ -92,6 +92,18 @@ void process_row_block(uint32_t block, const FabricPortStagerArgs& args) {
         latent_handoffs_seen[moe_head_reduce_scatter_words::kMaxPortCores];
     uint32_t reduce_scatter_chunks = 0;  // (reduce-scatter chunks staged)
     for (uint32_t chunk = 0; chunk < x_gather_num_live_chunks; ++chunk) {
+        // The two counters share the 16-byte X-loaded slot. A separate count for chunk
+        // zero lets the gather start without waiting for the remaining DRAM reads.
+        if constexpr (row_chunks > 1) {
+            if (chunk == 0) {
+                noc_semaphore_wait_min(x_loaded + 1, args.x_loaded_count);
+                noc_semaphore_inc(
+                    get_noc_addr(args.x_loaded_counter_address + sizeof(uint32_t)), 0u - args.x_loaded_count);
+            }
+        }
+        if (chunk == (row_chunks > 1 ? 1 : 0)) {
+            noc_semaphore_wait_min(x_loaded, args.x_loaded_count);
+        }
         for (uint32_t entry = 0; entry < args.num_entries; ++entry) {
             const uint32_t upstream_base = args.entries.upstream_base(entry),
                            packets_per_chunk = args.entries.packets_per_chunk(entry);
@@ -116,10 +128,6 @@ void process_row_block(uint32_t block, const FabricPortStagerArgs& args) {
                         write_address + batch_packets * tiles_per_packet * moe_block_tiles::kBf16TileBytes;
                     if (entry == 0) {  // my own shard: from the engine's x-own L1 once every engine core loaded it (no
                                        // DRAM here: the DRAM is the engine's weight load's)
-                        if (!x_loaded_seen) {
-                            noc_semaphore_wait_min(x_loaded, args.x_loaded_count);
-                            x_loaded_seen = true;
-                        }
                         if ((real_row_tiles >> (row_tile - chunk * chunk_row_tiles)) & 1) {  // (padding: no read)
                             const XGatherDestination source = args.destination_tables.destination(
                                 args.x_own_address, chunk, row_tile, k_step, step_tile);
