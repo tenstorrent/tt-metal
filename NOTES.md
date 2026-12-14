@@ -266,7 +266,7 @@ legacy_fp32_khalf_hifi4  | 1.105/ 0.3529/0.999948 | 1.176/ 0.1388/0.999945 | 0.9
   `python3 tmp/mkfinal.py done '<passed, or the failing check and its first error line>'`. It writes the run's
   result.json (status, summary, the chat message) from `tmp/result-base.json`. Nothing else is open.
 
-## 04:20 PST 12-14: run 7346, the 03:59 PST update (k chunk 1024) and three more refusal tests
+## 04:08 PST 12-14: run 7346, the 03:59 PST update (k chunk 1024) and three more refusal tests
 
 - Test commit 3be2ff94cf25: refusal cases for an attention sink, KV-pad rotation and the experimental ring op. 11
   passed on the box's mock mesh with the candidate build (`mock1874.sh`). Shared V stays untested: the ring wrapper
@@ -295,3 +295,18 @@ legacy_fp32_khalf_hifi4  | 1.105/ 0.3529/0.999948 | 1.176/ 0.1388/0.999945 | 0.9
   `/home/smarton/fasth3/data/flash-drift/t1874/rows-k2x/` and add the two rows to `rows.txt` as a third chunk size;
   note to ltx-rt-mac (`ttp note --reply 9c124b22e52ee7e6`, under 1000 characters); chat note `ROWS flash sdpa chunk:`;
   rewrite tmp/mkfinal.py's message for this run and write result.json.
+
+### 04:16 PST: job 159 (k chunk 1024) read, rows sent
+
+- Broker job 159 on yyz2-d30u08, 56 s, rc 0, box-hours row booked. Record: `/home/smarton/fasth3/data/flash-drift/t1874/ctl-k2x.json`
+  (box: `/mnt/raid/smarton/fasth3-t1874/ctl-k2x`). Q/K/V hashes and the `orig` anchor (b79ce44e2c) equal job 155's.
+- No rows at k 1024: both programs refused at compile, statically allocated circular buffers of 1572864 B L1:
+  streaming bf16 2238528 B, forced legacy bf16 2203648 B. Added to `rows.txt` as the third chunk size.
+- Sent: note bd2076b1333b1dd6 to ltx-rt-mac (thread 9c124b22e52ee7e6), chat note `ROWS flash sdpa chunk:` with the
+  one-liners on the two controls not built (carried accumulators in fp32; logits / weights split).
+- `ttp checks`: 4 passed on 3be2ff94cf25. `$TTP_RUN_DIR/ponytail.json` (run 7346) written, verdict pass.
+- Next (my own add-on, same builds, said in both notes): a `qladder` switch file in the out folder runs k 256/512/1024
+  at q chunk 128 (and 64 if 1024 still does not fit), streaming bf16 and forced legacy bf16, each twice; then
+  `oracle1874.py` on its folder, rows to `rows.txt`, a short note to ltx-rt-mac and the chat.
+- Then: update `tmp/mkfinal.py` (job 159, 11 tests, test commit 3be2ff94cf25, new diff stat, note ids, what was not
+  done), commit, `tp-commit --check`, `python3 tmp/mkfinal.py done '<checks text>'`.
