@@ -20,3 +20,34 @@
 3. Piece (b): set-up rows (pipeline_minimax_h3.py:527, 5090-5118; transformer_minimax_h3.py:53, 512, 528-537).
 4. Piece (c): code read of a sheet forward against a voice forward.
 5. Fold follow-up 20784 into the next commit on the Flash file pair (test tidy + one comment line or a narrowing of reads_floor).
+
+## State at 21:35 PST 12-13 (run 7193, after the 4th compaction)
+
+- Broker: tt-buddy's device broker takes jobs on yyz2-d30u08 since 21:22 PST (coordinator update 21:27 PST): every
+  device job goes through it, never a direct run. Kit (tp-commit 88f0860eb6bc on fasth3-opt): `send1842.sh send
+  <job name> <tree folder> <arm>...` submits `brk1842.sh` with `tt-device-mcp run-bg -t 600 --preemptable`, polls the
+  rc file, copies log and out/ back, writes `jobs/<job name>.res` (`rc secs load brokerjob`).
+- Tip check sent 21:34 PST: `ttp detach t1842-tip` -> job t1842-j1 = arms c cs a on tree-721c4cfd08d2. Its rows:
+  /home/smarton/fasth3/data/flash-ref-overhead/out/tree-721c4cfd08d2/{c,cs,a}/results.jsonl; the 9 timed `sha`
+  values must equal out/tree-4065f4f71152/{c,cs,a}. Then: serve line (backup, ancestor check), `SERVE line:` note,
+  sulphur note.
+- Next jobs (pair arm first in each): `c4 c4o a4`, `cs4 cs4o as4`, `cp cpf ap`, then `co cso` if 6-forward off rows
+  are wanted from the tip (1809 has them from tree 13e7d49f9579).
+
+## Piece (b), set-up rows: what was read (no code yet)
+
+- Source table: `[prompt (cap) | condition video (cap) | condition audio (cap) | audio | video]`. ref2va caps:
+  prompt 61440, condition video 149632, condition audio 2432. Real rows: twin 2016 keyframe rows (cap 2112), voice
+  2016 video + 515 audio, sheet about 4040 video. So a ref2va job uploads and projects 149632 rows of which
+  2016-4040 are real (pipeline_minimax_h3.py:5163-5198; transformer `prepare_static_sources` 485-545).
+- The padded condition rows are never read: `_assembly_indices` (pipeline 2362-2393) points pad rows at source row
+  0 and indexes only the real condition rows. So projecting only real rows changes no read row, if proj_in gives the
+  same per-row values at a smaller row count (the device sha256 check decides).
+- What a smaller shape must respect: (1) `_tt_cond_video` is one StateTensor bound at cap size before traces;
+  under traced serving `update` copies into that buffer (utils/tracing.py:56-81), so a smaller tensor needs a second
+  StateTensor bound before capture; (2) `prepare_static_sources` advances `row` by the tensor's own row count, so the
+  offsets need the caps passed in; (3) proj_in / to_layout / slice_write at the small shape must be compiled before
+  trace capture (precedent `_warm_prompt_pad`, pipeline 4175-4197; `_capture_traces` 3846); (4) a CPU test that
+  fails without the change.
+- Design if built: two shapes only for ref2va's condition video: a small rung (8192 rows: keyframes + a sheet)
+  when the real rows fit, else the cap. It touches the core H3 pipeline shared by every ref2va model, for 0.10 s.
