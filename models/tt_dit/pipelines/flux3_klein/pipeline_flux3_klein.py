@@ -562,42 +562,13 @@ class Flux3KleinPipeline:
         lengths = {"image": h * w, "image_cond": 0, "text": length}
         sample_ids = {"image": image_ids(h, w), "text": text_ids(length)}
         key = _plan_key(model, 0, sp, lengths, valid, sample_ids)
-        plan = self._plan_cache.get(key)
-        if plan is None:
-            self._release_traces()
-            plan = self._plan_cache[key] = transformer.prepare_plan(
-                Flux3KleinSequenceLayout(sp, lengths, valid, 0), sample_ids, sample=0
-            )
-            if len(self._plan_cache) > PLAN_CACHE_SIZE:
-                self._plan_cache.popitem(last=False)[1].deallocate()
-        else:
-            self._plan_cache.move_to_end(key)
-            transformer.write_logical_n(plan, sample=0)
-        rows, rows_padded = h * w, ttnn.core.roundup(h * w, sp * TILE)
-        mask = self._mask_cache.get((rows, rows_padded))
-        if mask is None:
-            self._release_traces()
-            m = torch.zeros(1, rows_padded, IN_CHANNELS["image"])
-            m[:, :rows] = 1.0
-            mask = self._mask_cache[(rows, rows_padded)] = tensor.from_torch(
-                m, device=device, dtype=ttnn.float32, mesh_axes=[None, self._sp_axis, None]
-            )
+        plan = self._plan(key, transformer, Flux3KleinSequenceLayout(sp, lengths, valid, 0), sample_ids, sample=0)
+        mask = self._image_mask(h * w, sp)
         scalars = self._trace_scalars.get((model, steps))
         if scalars is None:
             self._release_traces()
-            scheduler, scalars = Flux3KleinScheduler(steps), []
-            for index in range(len(scheduler)):
-                step = scheduler.step(index)
-                t_embed, t_ref_embed = timestep_inputs(
-                    step.embedding_t, step.embedding_t_next if transformer.flow_map else None
-                )
-                scalars.append(
-                    (
-                        self._scalar(t_embed),
-                        self._scalar(t_ref_embed) if t_ref_embed is not None else None,
-                        self._scalar(torch.full((1, 1), step.dt)),
-                    )
-                )
+            scheduler = Flux3KleinScheduler(steps)
+            scalars = [self._step_scalars(transformer, scheduler.step(index)) for index in range(len(scheduler))]
             self._trace_scalars[(model, steps)] = scalars
         # each step's modulation rows for this plan, computed once: the trace then holds no modulation work
         modulation = plan.step_modulation.get(steps)
@@ -831,6 +802,46 @@ class Flux3KleinPipeline:
     def _scalar(self, value: torch.Tensor) -> ttnn.Tensor:
         return tensor.from_torch(value, device=self._device, dtype=ttnn.float32, mesh_axes=[None, None])
 
+    def _step_scalars(
+        self, transformer: Flux3KleinTransformer, step
+    ) -> tuple[ttnn.Tensor, ttnn.Tensor | None, ttnn.Tensor]:
+        """A scheduler step's device scalars: the timestep embedding input, the flow map's next one, and dt."""
+        t_embed, t_ref_embed = timestep_inputs(
+            step.embedding_t, step.embedding_t_next if transformer.flow_map else None
+        )
+        return (
+            self._scalar(t_embed),
+            self._scalar(t_ref_embed) if t_ref_embed is not None else None,
+            self._scalar(torch.full((1, 1), step.dt)),
+        )
+
+    def _plan(self, key: tuple, transformer: Flux3KleinTransformer, layout, sample_ids: dict, sample: int):
+        """The cached plan under `key`, else a new one (the image traces are released first: a replay would overwrite
+        it); the plan cache keeps the PLAN_CACHE_SIZE most recent."""
+        plan = self._plan_cache.get(key)
+        if plan is None:
+            self._release_traces()
+            plan = self._plan_cache[key] = transformer.prepare_plan(layout, sample_ids, sample=sample)
+            if len(self._plan_cache) > PLAN_CACHE_SIZE:
+                self._plan_cache.popitem(last=False)[1].deallocate()
+        else:
+            self._plan_cache.move_to_end(key)
+            transformer.write_logical_n(plan, sample=sample)
+        return plan
+
+    def _image_mask(self, rows: int, sp: int) -> ttnn.Tensor:
+        """1.0 on the image's rows and 0.0 on its SP padding, cached per row count (a new one releases the traces)."""
+        rows_padded = ttnn.core.roundup(rows, sp * TILE)
+        mask = self._mask_cache.get((rows, rows_padded))
+        if mask is None:
+            self._release_traces()
+            m = torch.zeros(1, rows_padded, IN_CHANNELS["image"])
+            m[:, :rows] = 1.0
+            mask = self._mask_cache[(rows, rows_padded)] = tensor.from_torch(
+                m, device=self._device, dtype=ttnn.float32, mesh_axes=[None, self._sp_axis, None]
+            )
+        return mask
+
     def _denoise(
         self,
         model: str,
@@ -863,15 +874,7 @@ class Flux3KleinPipeline:
             embedded = transformer.embed_text(tokens)
             ttnn.deallocate(tokens)
             key = _plan_key(model, index, sp, lengths, text_valid, sample_ids)
-            plan = self._plan_cache.get(key)
-            if plan is None:
-                plan = self._plan_cache[key] = transformer.prepare_plan(layout, sample_ids, sample=index)
-                if len(self._plan_cache) > PLAN_CACHE_SIZE:
-                    self._plan_cache.popitem(last=False)[1].deallocate()
-            else:
-                self._plan_cache.move_to_end(key)
-                transformer.write_logical_n(plan, sample=index)
-            return plan, embedded
+            return self._plan(key, transformer, layout, sample_ids, sample=index), embedded
 
         samples = [sample(0, *text)]
         if guidance is not None:
@@ -884,12 +887,7 @@ class Flux3KleinPipeline:
             x = tensor.from_torch(
                 pad_rows(noise, rows_padded)[None], device=self._device, dtype=ttnn.float32, mesh_axes=image_axes
             )
-        mask = self._mask_cache.get((rows, rows_padded))
-        if mask is None:
-            mask = torch.zeros(1, rows_padded, IN_CHANNELS["image"])
-            mask[:, :rows] = 1.0
-            mask = tensor.from_torch(mask, device=self._device, dtype=ttnn.float32, mesh_axes=image_axes)
-            self._mask_cache[(rows, rows_padded)] = mask
+        mask = self._image_mask(rows, sp)
         guidance_tt = self._scalar(torch.tensor([[guidance]])) if guidance is not None else None
         dbcache, diff_masks = None, []
         if cache_config:
@@ -904,13 +902,7 @@ class Flux3KleinPipeline:
 
         scheduler = Flux3KleinScheduler(steps)
         for index in range(len(scheduler)):
-            step = scheduler.step(index)
-            t_embed, t_ref_embed = timestep_inputs(
-                step.embedding_t, step.embedding_t_next if transformer.flow_map else None
-            )
-            t_embed = self._scalar(t_embed)
-            t_ref_embed = self._scalar(t_ref_embed) if t_ref_embed is not None else None
-            dt = self._scalar(torch.full((1, 1), step.dt))
+            t_embed, t_ref_embed, dt = self._step_scalars(transformer, scheduler.step(index))
 
             step_inputs = {
                 "image_tokens": ttnn.typecast(x, ttnn.bfloat16),
