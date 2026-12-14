@@ -1121,9 +1121,9 @@
       "sc1_4x4_perf": {
         "probe": "@1020k",
         "14kw": {
-          "throughput_tok_s": 10329,
-          "ttft_s": 79.61,
-          "chunk_time_ms": 465
+          "throughput_tok_s": 10541,
+          "ttft_s": 77.22,
+          "chunk_time_ms": 455
         }
       }
     }

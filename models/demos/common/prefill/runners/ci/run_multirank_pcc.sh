@@ -403,9 +403,8 @@ case "${MODEL}" in
       # perf_baselines.json mistral_large_4/sc1_4x4_perf at @1020k. No golden and no KV check: the request is
       # GLM-5.3's 1M CI text re-tokenized for this model (ml4-glm53-1m-text-perf/README.md); the producer reads only
       # its token ids. Its evidence goes to its own directory, so the accuracy launch's in the same job is kept.
-      # The 14 kW targets use one 130 W Galaxy text run started 2026-12-14 13:27:44 UTC (408 x 2560 tokens,
-      # 35 + 37 layers, auto overlap, full-layer dispatch from 163840). At @1020k the measurements before
-      # rounding were 10,328.55 tok/s, 79.61057 s TTFT and 465.252 ms chunk time.
+      # The 14 kW targets use the @1020k measurements from CI run 49318010048, job 151866344558
+      # (408 x 2560 tokens, 35 + 37 layers, auto overlap, full-layer dispatch from 163840).
       EVIDENCE_DIR="${PREFILL_SUMMARIES}/pcc/${RUN_NAME}_${CONFIG}"
       PERF_ONLY=1
       READY_RANKS=2
