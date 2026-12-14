@@ -10,6 +10,7 @@
 #include <tt-metalium/mesh/mesh_device.hpp>
 #include <tt-metalium/mesh/mesh_device_view.hpp>
 #include "distributed/mesh_device_impl.hpp"
+#include "common/core_coord.hpp"
 #include "distributed/host_region.hpp"
 #include <tt_stl/small_vector.hpp>
 #include <tt-metalium/mesh/sub_device.hpp>
@@ -1082,7 +1083,7 @@ void MeshDeviceImpl::establish_device_property_caches() {
 std::vector<SubDevice> MeshDeviceImpl::full_grid_sub_devices() const {
     // For MeshDevice, we support uniform sub-devices across all devices and we do not support ethernet subdevices.
     const auto& compute_grid_size = this->compute_with_storage_grid_size();
-    return {SubDevice(std::array{CoreRangeSet(CoreRange({0, 0}, {compute_grid_size.x - 1, compute_grid_size.y - 1}))})};
+    return {SubDevice(std::array{grid_to_corerangeset(compute_grid_size)})};
 }
 
 void MeshDeviceImpl::refresh_compute_grid() {
