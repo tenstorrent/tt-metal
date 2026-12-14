@@ -40,6 +40,16 @@ on:
         description: >-
           Partial-clone filter for the checkout (e.g. 'tree:0' or 'blob:none').
           Empty (default) means a normal, non-partial clone.
+      architecture:
+        required: false
+        type: string
+        default: "amd64"
+        description: >-
+          Architecture to build the wheel for. cibuildwheel compiles inside a
+          manylinux container OF THE TARGET ARCHITECTURE, so runs-on must be a
+          runner of this architecture. riscv64 has no runner pool and is
+          rejected here: it is cross-compiled and packaged from the build tree
+          by build-artifact.yaml instead.
     outputs:
       artifact-name:
         description: "Name to give download-artifact to get the Wheel"
@@ -70,6 +80,36 @@ jobs:
           PYTHON_VERSION_NODOT=$(echo "${{ inputs.python-version }}" | tr -d '.')
           echo "python_version_nodot=${PYTHON_VERSION_NODOT}" >> $GITHUB_OUTPUT
           echo "Selected Python ${{ inputs.python-version }} (${PYTHON_VERSION_NODOT})"
+
+      - name: Resolve cibuildwheel architecture
+        id: cibw
+        env:
+          IMAGE: ${{ inputs.docker-image || 'docker-image-unresolved!' }}
+          NODOT: ${{ steps.format_python_version.outputs.python_version_nodot }}
+        run: |
+          set -euo pipefail
+          # Wheel platform tags use the uname spelling, and cibuildwheel names
+          # its manylinux image variable after that same spelling.
+          case "${{ inputs.architecture }}" in
+            amd64)
+              WHEEL_ARCH=x86_64
+              IMAGE_VAR=CIBW_MANYLINUX_X86_64_IMAGE
+              ;;
+            arm64)
+              WHEEL_ARCH=aarch64
+              IMAGE_VAR=CIBW_MANYLINUX_AARCH64_IMAGE
+              ;;
+            *)
+              echo "cibuildwheel builds natively and cannot cross-compile to ${{ inputs.architecture }}." >&2
+              echo "Build that wheel from the compiled tree in build-artifact.yaml instead." >&2
+              exit 1
+              ;;
+          esac
+          echo "build=cp${NODOT}-manylinux_${WHEEL_ARCH}*" >> "$GITHUB_OUTPUT"
+          # The variable's NAME carries the architecture, so it cannot be
+          # written in the build step's env block.
+          echo "${IMAGE_VAR}=${IMAGE}" >> "$GITHUB_ENV"
+          echo "Building cp${NODOT}-manylinux_${WHEEL_ARCH} with ${IMAGE_VAR}=${IMAGE}"
 
       - name: Configure S3 ccache storage
         # Failing internal jobs draws attention immediately so we can fix them and make them fast.
@@ -136,7 +176,7 @@ jobs:
         id: build-wheel
         uses: pypa/cibuildwheel@v2.23.2
         env:
-          CIBW_BUILD: "cp${{ steps.format_python_version.outputs.python_version_nodot }}-manylinux_x86_64*"
+          CIBW_BUILD: ${{ steps.cibw.outputs.build }}
           CIBW_SKIP: "*-musllinux_*"
           CIBW_BUILD_FRONTEND: build
           CIBW_ENVIRONMENT: >-
@@ -164,7 +204,6 @@ jobs:
           CIBW_REPAIR_WHEEL_COMMAND_LINUX: "auditwheel repair -w {dest_dir} {wheel} && (ccache -sv > /host/tmp/ccache-wheel-stats.txt 2>&1 && cat /host/tmp/ccache-wheel-stats.txt || true) && (cp /tmp/ccache.log /host/tmp/ccache-wheel.log 2>/dev/null || true) && (cp /tmp/ccache-storage-s3.log /host/tmp/ccache-storage-s3-wheel.log 2>/dev/null || true)"
           CIBW_TEST_COMMAND: 'python -c "import ttnn"'
           CIBW_TEST_SKIP: ${{ inputs.build-type == 'ASan' && '*' || '' }}
-          CIBW_MANYLINUX_X86_64_IMAGE: ${{ inputs.docker-image || 'docker-image-unresolved!' }}
 
       - name: 📊 ccache stats summary
         if: always()

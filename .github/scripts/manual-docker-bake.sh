@@ -35,10 +35,59 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 # latest. Checksums verified against each project's published
 # *_checksums.txt release asset; if you override the version, override the
 # matching sha256 too.
+#
+# Both tools publish one tarball per architecture and both are executed on
+# the runner, so the hashes are per-architecture too and the one that matters
+# is the RUNNER's, not the architecture being built. A riscv64 image build
+# runs on an amd64 runner; an arm64 one runs on an arm64 runner. This used to
+# fetch linux_amd64 unconditionally, which worked only for as long as every
+# runner was amd64.
+#
+# Regenerate with: dockerfile/scripts/compute-hashes.sh syft oras
+# The ORAS_SHA256_* values are also pinned as ARGs in Dockerfile.tools, for
+# the oras tool image; a version bump has to update both.
 SYFT_VERSION="${SYFT_VERSION:-v1.46.0}"
-SYFT_SHA256="${SYFT_SHA256:-d654f678b709eb53c393d38519d5ed7d2e57205529404018614cfefa0fb2b5ca}"
+SYFT_SHA256_AMD64="${SYFT_SHA256_AMD64:-d654f678b709eb53c393d38519d5ed7d2e57205529404018614cfefa0fb2b5ca}"
+SYFT_SHA256_ARM64="${SYFT_SHA256_ARM64:-9fafef4db4f032ce81008d3a1529985d41ceb6ccdf2b388c9ce2f1ed7d32082e}"
+SYFT_SHA256_RISCV64="${SYFT_SHA256_RISCV64:-dbe48f65676dbd85ffd39cd00f1a58c1536f316fe94f4e5ba71628c03f62ce0a}"
 ORAS_VERSION="${ORAS_VERSION:-1.3.3}"
-ORAS_SHA256="${ORAS_SHA256:-9ce999f8d2de03fc03968b29d743077a58783e545e5eaa53917ca177352d0e59}"
+ORAS_SHA256_AMD64="${ORAS_SHA256_AMD64:-9ce999f8d2de03fc03968b29d743077a58783e545e5eaa53917ca177352d0e59}"
+ORAS_SHA256_ARM64="${ORAS_SHA256_ARM64:-ac7156f93a21e903f7ad606c792f3560f17e0cd0e36365634701b1e7cc4e4eca}"
+ORAS_SHA256_RISCV64="${ORAS_SHA256_RISCV64:-bf87d5d86e92c87e46c5dfbbd52af1e804ba6d2ec9fb44096a3a78e2c1df823e}"
+
+# Docker's name for this machine's architecture - the same spelling syft and
+# oras use in their release asset names (amd64 / arm64 / riscv64).
+host_arch() {
+  local arch=""
+  if command -v dpkg > /dev/null 2>&1; then
+    arch="$(dpkg --print-architecture 2> /dev/null || true)"
+  fi
+  if [ -z "$arch" ]; then
+    case "$(uname -m)" in
+      x86_64) arch=amd64 ;;
+      aarch64) arch=arm64 ;;
+      riscv64) arch=riscv64 ;;
+      *) arch="$(uname -m)" ;;
+    esac
+  fi
+  printf '%s' "$arch"
+}
+
+# Read the pinned sha256 for <tool> on <arch> into <out-var>, or fail. Assigns
+# rather than echoing so that an unpinned architecture stops the job: `exit`
+# inside a command substitution would only leave the subshell, and the caller
+# would carry on with an empty expected hash.
+# Usage: resolve_pinned_sha <out-var> <TOOL> <arch>
+resolve_pinned_sha() {
+  local out_var="$1" tool="$2" arch="$3" var
+  var="${tool}_SHA256_$(printf '%s' "$arch" | tr '[:lower:]' '[:upper:]')"
+  if [ -z "${!var:-}" ]; then
+    echo "ERROR: no pinned sha256 for ${tool} on ${arch} (expected \$${var})." >&2
+    echo "       Add it above, or set ${var} in the environment." >&2
+    return 1
+  fi
+  printf -v "$out_var" '%s' "${!var}"
+}
 
 # BuildKit's own default SBOM scanner image, run as a container to generate
 # the `type=sbom` attestation. If a caller passes syft-scanner-image (a
@@ -184,11 +233,15 @@ install_bake_tools() {
     mkdir -p "$TOOL_BIN_DIR"
     export PATH="${TOOL_BIN_DIR}:${PATH}"
 
+    local HOST_ARCH expected_sha
+    HOST_ARCH="$(host_arch)"
+
     if ! command -v syft >/dev/null 2>&1; then
-      echo "Installing syft ${SYFT_VERSION} (sha256-verified)..."
+      echo "Installing syft ${SYFT_VERSION} for ${HOST_ARCH} (sha256-verified)..."
+      resolve_pinned_sha expected_sha SYFT "$HOST_ARCH"
       install_pinned_binary \
-        "https://github.com/anchore/syft/releases/download/${SYFT_VERSION}/syft_${SYFT_VERSION#v}_linux_amd64.tar.gz" \
-        "$SYFT_SHA256" "syft" "$TOOL_BIN_DIR"
+        "https://github.com/anchore/syft/releases/download/${SYFT_VERSION}/syft_${SYFT_VERSION#v}_linux_${HOST_ARCH}.tar.gz" \
+        "$expected_sha" "syft" "$TOOL_BIN_DIR"
     fi
     if ! command -v oras >/dev/null 2>&1; then
       if [ -n "${INPUT_ORAS_IMAGE}" ]; then
@@ -196,10 +249,11 @@ install_bake_tools() {
         extract_from_hosted_image "${INPUT_ORAS_IMAGE}" "/install/bin/oras" "${TOOL_BIN_DIR}/oras"
         chmod +x "${TOOL_BIN_DIR}/oras"
       else
-        echo "Installing oras v${ORAS_VERSION} (sha256-verified)..."
+        echo "Installing oras v${ORAS_VERSION} for ${HOST_ARCH} (sha256-verified)..."
+        resolve_pinned_sha expected_sha ORAS "$HOST_ARCH"
         install_pinned_binary \
-          "https://github.com/oras-project/oras/releases/download/v${ORAS_VERSION}/oras_${ORAS_VERSION}_linux_amd64.tar.gz" \
-          "$ORAS_SHA256" "oras" "$TOOL_BIN_DIR"
+          "https://github.com/oras-project/oras/releases/download/v${ORAS_VERSION}/oras_${ORAS_VERSION}_linux_${HOST_ARCH}.tar.gz" \
+          "$expected_sha" "oras" "$TOOL_BIN_DIR"
       fi
     fi
   fi

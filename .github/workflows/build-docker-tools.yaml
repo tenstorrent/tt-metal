@@ -23,12 +23,40 @@ on:
         required: true
         type: string
         description: "JSON from preflight containing tool_tags, any_missing, and *_exists flags"
+      architecture:
+        required: false
+        type: string
+        default: amd64
+        description: "Architecture these tool images are for. Must match the tags in tool-data, which compute-tool-tags.sh suffixes with it."
+      runs-on:
+        required: false
+        type: string
+        default: ubuntu-latest
+        description: >-
+          Runner label for the tool builds. A runner of inputs.architecture
+          builds them natively; any other one registers QEMU and builds them
+          for inputs.architecture anyway, rather than publishing the runner's
+          own architecture under an inputs.architecture tag.
   workflow_call:
     inputs:
       tool-data:
         required: true
         type: string
         description: "JSON from preflight containing tool_tags, any_missing, and *_exists flags"
+      architecture:
+        required: false
+        type: string
+        default: amd64
+        description: "Architecture these tool images are for. Must match the tags in tool-data, which compute-tool-tags.sh suffixes with it."
+      runs-on:
+        required: false
+        type: string
+        default: ubuntu-latest
+        description: >-
+          Runner label for the tool builds. A runner of inputs.architecture
+          builds them natively; any other one registers QEMU and builds them
+          for inputs.architecture anyway, rather than publishing the runner's
+          own architecture under an inputs.architecture tag.
     outputs:
       tool-tags:
         description: "Compact JSON string containing all tool image tags"
@@ -75,10 +103,10 @@ jobs:
           echo "matrix=$matrix" >> "$GITHUB_OUTPUT"
 
   build:
-    name: "🔧 Build ${{ matrix.tool }}"
+    name: "🔧 Build ${{ matrix.tool }} (${{ inputs.architecture }})"
     needs: [prepare-matrix]
     timeout-minutes: 60
-    runs-on: ubuntu-latest
+    runs-on: ${{ inputs['runs-on'] }}
     strategy:
       fail-fast: false
       matrix:
@@ -89,6 +117,49 @@ jobs:
         timeout-minutes: 20
         with:
           fetch-depth: 1
+
+      # The bake file sets no platform, so buildx would build for the runner's
+      # own architecture and push it under this run's ${{ inputs.architecture }}
+      # tag - amd64 content named riscv64, which nothing downstream would catch
+      # until the image failed to run. Pin the platform explicitly instead, and
+      # register QEMU when the runner cannot execute it natively.
+      - name: Resolve build platform
+        id: platform
+        env:
+          TARGET_ARCH: ${{ inputs.architecture }}
+          TOOL: ${{ matrix.tool }}
+        run: |
+          set -euo pipefail
+          RUNNER_ARCH=$(dpkg --print-architecture)
+          case "$TOOL" in
+            dockerfile-frontend | syft-scanner | oras)
+              # Not layers in any image - these run on the machine doing the
+              # build, so they are published once for every platform and each
+              # consumer resolves its own. compute-tool-tags.sh gives them an
+              # unsuffixed tag to match. None of the three needs emulating:
+              # two are passthroughs of an upstream multi-platform image, and
+              # oras-builder is pinned to $BUILDPLATFORM.
+              echo "platform=linux/amd64,linux/arm64,linux/riscv64" >> "$GITHUB_OUTPUT"
+              echo "emulate=false" >> "$GITHUB_OUTPUT"
+              echo "Building ${TOOL} for all platforms; it is not an image layer."
+              ;;
+            *)
+              echo "platform=linux/${TARGET_ARCH}" >> "$GITHUB_OUTPUT"
+              if [ "$RUNNER_ARCH" = "$TARGET_ARCH" ]; then
+                echo "emulate=false" >> "$GITHUB_OUTPUT"
+                echo "Building ${TARGET_ARCH} ${TOOL} natively on ${RUNNER_ARCH}."
+              else
+                echo "emulate=true" >> "$GITHUB_OUTPUT"
+                echo "Runner is ${RUNNER_ARCH}; building ${TARGET_ARCH} ${TOOL} under QEMU."
+              fi
+              ;;
+          esac
+
+      - name: Set up QEMU for ${{ inputs.architecture }}
+        if: ${{ steps.platform.outputs.emulate == 'true' }}
+        uses: docker/setup-qemu-action@29109295f81e9208d7d86ff1c6c12d2833863392 # v3.6.0
+        with:
+          platforms: ${{ inputs.architecture }}
 
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@bb05f3f5519dd87d3ba754cc423b652a5edd6d2c # v4.2.0
@@ -105,5 +176,6 @@ jobs:
         with:
           targets: ${{ matrix.tool }}
           set-lines: |
+            ${{ matrix.tool }}.platform=${{ steps.platform.outputs.platform }}
             ${{ matrix.tool }}.tags=${{ matrix.tag }}
             ${{ matrix.tool }}.output=${{ env.BAKE_OUTPUT }}

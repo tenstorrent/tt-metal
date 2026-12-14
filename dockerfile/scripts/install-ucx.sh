@@ -16,6 +16,33 @@ UCX_PREFIX="${UCX_PREFIX:-${INSTALL_DIR}/ucx-${UCX_VERSION}}"
 UCX_SHA256="${UCX_SHA256:-}"
 UCX_JOBS="${UCX_JOBS:-4}"
 
+# Cross-compilation. Set CROSS_HOST to a target triple and CROSS_SYSROOT to a
+# filesystem for it to build on one architecture for another; leave both unset
+# for an ordinary native build. riscv64 uses this because emulating the build
+# costs hours - see the openmpi-builder-cross stage in Dockerfile.tools.
+CROSS_HOST="${CROSS_HOST:-}"
+CROSS_SYSROOT="${CROSS_SYSROOT:-}"
+CONFIGURE_ARGS=()
+if [ -n "${CROSS_HOST}" ]; then
+    [ -n "${CROSS_SYSROOT}" ] || { echo "[ERROR] CROSS_HOST set without CROSS_SYSROOT" >&2; exit 1; }
+    CONFIGURE_ARGS+=(--host="${CROSS_HOST}" --build="$(uname -m)-pc-linux-gnu")
+    export CC="${CROSS_HOST}-gcc --sysroot=${CROSS_SYSROOT}"
+    export CXX="${CROSS_HOST}-g++ --sysroot=${CROSS_SYSROOT}"
+    export LDFLAGS="-L${CROSS_SYSROOT}/usr/lib64 -Wl,-rpath-link,${CROSS_SYSROOT}/usr/lib64 ${LDFLAGS:-}"
+fi
+
+# --with-verbs and --with-rdmacm are checked by looking for a header on disk
+# rather than by compiling anything, so they default to /usr - the BUILD
+# machine's /usr in a cross build, where rdma/rdma_cma.h is not. --sysroot
+# cannot help with a plain file test, so point them at the sysroot explicitly.
+# Native builds pass them bare, exactly as before.
+VERBS_PATH_ARG="--with-verbs"
+RDMACM_PATH_ARG="--with-rdmacm"
+if [ -n "${CROSS_HOST}" ]; then
+    VERBS_PATH_ARG="--with-verbs=${CROSS_SYSROOT}/usr"
+    RDMACM_PATH_ARG="--with-rdmacm=${CROSS_SYSROOT}/usr"
+fi
+
 TARBALL="ucx-${UCX_VERSION}.tar.gz"
 URL="https://github.com/openucx/ucx/releases/download/v${UCX_VERSION}/${TARBALL}"
 
@@ -43,14 +70,68 @@ cd "ucx-${UCX_VERSION}"
 
 # The release tarball ships a pre-generated configure, so there is no autogen.sh step and
 # none of the autoconf/automake/libtool build deps a git clone would need.
+
+# It also ships config.guess and config.sub from 2013, which predate riscv64
+# entirely: configure stops at "cannot guess build type", and passing --build
+# does not help because config.sub rejects riscv64-linux-gnu as well. Replace
+# the pair with the build machine's own copies, which the distribution keeps
+# current. Only done when the vendored pair cannot identify this machine, so
+# every architecture that already configures is left exactly as it was.
+# The same pair is too old for a riscv64 --host even on a build machine it can
+# identify: config.guess answers x86_64 happily and configure then stops at
+# "config.sub riscv64-linux-gnu failed". So test whichever question this build
+# actually asks of them.
+aux_too_old() {
+    ./config.guess > /dev/null 2>&1 || return 0
+    if [ -n "${CROSS_HOST}" ] && ! ./config.sub "${CROSS_HOST}" > /dev/null 2>&1; then
+        return 0
+    fi
+    return 1
+}
+
+if aux_too_old; then
+    echo "==> Vendored config.guess/config.sub are too old for this build; refreshing"
+    for aux in config.guess config.sub; do
+        found=""
+        for candidate in \
+            /usr/share/automake-*/"${aux}" \
+            /usr/share/libtool/build-aux/"${aux}" \
+            /usr/share/misc/"${aux}"; do
+            if [ -f "${candidate}" ]; then
+                found="${candidate}"
+                break
+            fi
+        done
+        if [ -z "${found}" ]; then
+            echo "[ERROR] No system ${aux} to copy from. Install automake or libtool" >&2
+            echo "        in the builder stage, or UCX cannot be configured here." >&2
+            exit 1
+        fi
+        cp "${found}" "${aux}"
+        chmod +x "${aux}"
+        echo "    ${aux} <- ${found}"
+    done
+    # If they still cannot answer, stop here rather than let configure fall back
+    # to something plausible and wrong.
+    if aux_too_old; then
+        echo "[ERROR] Even refreshed, config.guess/config.sub cannot describe this build." >&2
+        echo "        build machine: $(./config.guess 2>&1 || true)" >&2
+        [ -n "${CROSS_HOST}" ] && echo "        target: $(./config.sub "${CROSS_HOST}" 2>&1 || true)" >&2
+        exit 1
+    fi
+    echo "    build type: $(./config.guess)"
+    [ -n "${CROSS_HOST}" ] && echo "    host type:  $(./config.sub "${CROSS_HOST}")"
+fi
+
 ./configure \
+    "${CONFIGURE_ARGS[@]+"${CONFIGURE_ARGS[@]}"}" \
     --prefix="${UCX_PREFIX}" \
     --enable-mt \
     --enable-cma \
-    --with-verbs \
+    "${VERBS_PATH_ARG}" \
     --with-rc \
     --with-ud \
-    --with-rdmacm \
+    "${RDMACM_PATH_ARG}" \
     --without-mlx5 \
     --without-devx \
     --without-dc \
@@ -82,6 +163,7 @@ fi
 echo "==> Verified: uct_ib module present (verbs support built)"
 
 echo "UCX ${UCX_VERSION} installed to ${UCX_PREFIX}"
-if [ -x "${UCX_PREFIX}/bin/ucx_info" ]; then
+# ucx_info is a target binary, so only a native build can run it.
+if [ -z "${CROSS_HOST}" ] && [ -x "${UCX_PREFIX}/bin/ucx_info" ]; then
     "${UCX_PREFIX}/bin/ucx_info" -v || true
 fi

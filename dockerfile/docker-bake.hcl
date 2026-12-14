@@ -81,6 +81,19 @@ variable "UV_IMAGE" {
   default = "ghcr.io/astral-sh/uv@sha256:9f130421e930bfbdc563c00740466603f8723158e90297d07957c2294640262b"
 }
 
+# uv publishes no riscv64 container image, so riscv64 builds take uv from the
+# release tarball instead and need the version spelled out rather than a
+# digest. Kept here beside UV_IMAGE so the three cannot drift apart: this must
+# be the release that the digest above holds.
+variable "UV_VERSION" {
+  default = "0.13.4"
+}
+
+# sha256 of uv-riscv64gc-unknown-linux-musl.tar.gz for UV_VERSION.
+variable "UV_SHA256_RISCV64" {
+  default = "250aa02f66cf080651f13c9696dece1023f1e38a825f9c9a8f21627ccb3a3ef2"
+}
+
 variable "TT_LLM_ENGINE_IMAGE" {
   default = "ghcr.io/tenstorrent/tt-llm-engine/migration-worker:598154ddb3b838e5a516c220db83442340a72f74"
 }
@@ -180,6 +193,13 @@ target "openmpi" {
   tags       = ["tool-openmpi:local"]
 }
 
+target "wheelhouse" {
+  context    = "."
+  dockerfile = "dockerfile/Dockerfile.tools"
+  target     = "wheelhouse"
+  tags       = ["tool-wheelhouse:local"]
+}
+
 target "oras" {
   context    = "."
   dockerfile = "dockerfile/Dockerfile.tools"
@@ -206,7 +226,7 @@ target "dockerfile-frontend" {
 }
 
 group "tools" {
-  targets = ["ccache", "clangbuildanalyzer", "cmake", "curl", "dockerfile-frontend", "doxygen", "gdb", "iwyu", "mold", "openmpi", "oras", "sfpi", "syft-scanner", "yq", "zstd"]
+  targets = ["ccache", "clangbuildanalyzer", "cmake", "curl", "dockerfile-frontend", "doxygen", "gdb", "iwyu", "mold", "openmpi", "oras", "sfpi", "syft-scanner", "wheelhouse", "yq", "zstd"]
 }
 
 # =============================================================================
@@ -221,9 +241,11 @@ target "ci-build-venv" {
   dockerfile = "dockerfile/Dockerfile.python"
   target     = "ci-build-venv"
   args = {
-    UBUNTU_VERSION = UBUNTU_VERSION
-    PYTHON_VERSION = PYTHON_VERSION
-    UV_IMAGE       = UV_IMAGE
+    UBUNTU_VERSION    = UBUNTU_VERSION
+    PYTHON_VERSION    = PYTHON_VERSION
+    UV_IMAGE          = UV_IMAGE
+    UV_VERSION        = UV_VERSION
+    UV_SHA256_RISCV64 = UV_SHA256_RISCV64
   }
   tags = ["python-ci-build-venv:local"]
 }
@@ -233,9 +255,11 @@ target "ci-test-venv" {
   dockerfile = "dockerfile/Dockerfile.python"
   target     = "ci-test-venv"
   args = {
-    UBUNTU_VERSION = UBUNTU_VERSION
-    PYTHON_VERSION = PYTHON_VERSION
-    UV_IMAGE       = UV_IMAGE
+    UBUNTU_VERSION    = UBUNTU_VERSION
+    PYTHON_VERSION    = PYTHON_VERSION
+    UV_IMAGE          = UV_IMAGE
+    UV_VERSION        = UV_VERSION
+    UV_SHA256_RISCV64 = UV_SHA256_RISCV64
   }
   tags = ["python-ci-test-venv:local"]
 }
@@ -263,32 +287,56 @@ target "_main-common" {
     PYTHON_VERSION = PYTHON_VERSION
     UV_IMAGE       = UV_IMAGE
     TT_SMI_VERSION = TT_SMI_VERSION
+    # Only the riscv64 uv stage reads these; the other architectures take uv
+    # from UV_IMAGE and the stage that uses them is pruned.
+    UV_VERSION        = UV_VERSION
+    UV_SHA256_RISCV64 = UV_SHA256_RISCV64
   }
   contexts = {
-    # Tool layers (resolved from Dockerfile.tools targets locally)
+    # Tool layers the `base` stage copies, and so every main target needs.
+    # Resolved from Dockerfile.tools targets locally; CI overrides them to
+    # pre-built GHCR images.
+    cmake-layer   = "target:cmake"
+    zstd-layer    = "target:zstd"
+    openmpi-layer = "target:openmpi"
+    sfpi-layer    = "target:sfpi"
+  }
+}
+
+# The CI and developer images add the toolchain for building, analysing and
+# debugging tt-metal. The release images ship none of it: `release` is `base`
+# plus a venv built from an already-built wheel.
+#
+# Declaring these on _main-common would not change what gets built - BuildKit
+# only builds the stages the chosen target reaches, so the extra layers would
+# be pruned. It changes what gets *demanded*: every "which tool images does
+# this target need?" answer is read off the contexts, by get-target-tools.sh
+# for the bake overrides and by compute-tool-data.sh for the preflight. An
+# over-broad list there made the riscv64 release build nine tool layers it
+# never copies - about 1h45m of emulation - and fail outright on iwyu, which
+# at the time could not be built for riscv64 at all.
+target "_main-ci-common" {
+  inherits = ["_main-common"]
+  contexts = {
     ccache-layer             = "target:ccache"
     mold-layer               = "target:mold"
     doxygen-layer            = "target:doxygen"
     clangbuildanalyzer-layer = "target:clangbuildanalyzer"
     iwyu-layer               = "target:iwyu"
     gdb-layer                = "target:gdb"
-    cmake-layer              = "target:cmake"
     yq-layer                 = "target:yq"
-    zstd-layer               = "target:zstd"
     curl-layer               = "target:curl"
-    sfpi-layer               = "target:sfpi"
-    openmpi-layer            = "target:openmpi"
   }
 }
 
 target "ci-build-light" {
-  inherits = ["_main-common"]
+  inherits = ["_main-ci-common"]
   target   = "ci-build-light"
   tags     = ["tt-metalium-ci-build-light:local"]
 }
 
 target "ci-build" {
-  inherits = ["_main-common"]
+  inherits = ["_main-ci-common"]
   target   = "ci-build"
   tags     = ["tt-metalium-ci-build:local"]
   contexts = {
@@ -297,13 +345,13 @@ target "ci-build" {
 }
 
 target "ci-test-light" {
-  inherits = ["_main-common"]
+  inherits = ["_main-ci-common"]
   target   = "ci-test-light"
   tags     = ["tt-metalium-ci-test-light:local"]
 }
 
 target "ci-test" {
-  inherits = ["_main-common"]
+  inherits = ["_main-ci-common"]
   target   = "ci-test"
   tags     = ["tt-metalium-ci-test:local"]
   contexts = {
@@ -312,13 +360,13 @@ target "ci-test" {
 }
 
 target "dev-light" {
-  inherits = ["_main-common"]
+  inherits = ["_main-ci-common"]
   target   = "dev-light"
   tags     = ["tt-metalium-dev-light:local"]
 }
 
 target "dev" {
-  inherits = ["_main-common"]
+  inherits = ["_main-ci-common"]
   target   = "dev"
   tags     = ["tt-metalium-dev:local"]
   contexts = {
@@ -330,6 +378,12 @@ target "release" {
   inherits = ["_main-common"]
   target   = "release"
   tags     = ["tt-metalium-release:local"]
+  contexts = {
+    # Only the release image builds a venv from the ttnn wheel, so only it
+    # needs the mirrored riscv64 wheels. Empty on amd64 and arm64, which
+    # resolve everything from PyPI.
+    wheelhouse-layer = "target:wheelhouse"
+  }
 }
 
 target "release-models" {
@@ -355,9 +409,11 @@ target "_basic-common" {
   context    = "."
   dockerfile = "dockerfile/Dockerfile.basic-dev"
   args = {
-    UBUNTU_VERSION = UBUNTU_VERSION
-    PYTHON_VERSION = PYTHON_VERSION
-    UV_IMAGE       = UV_IMAGE
+    UBUNTU_VERSION    = UBUNTU_VERSION
+    PYTHON_VERSION    = PYTHON_VERSION
+    UV_IMAGE          = UV_IMAGE
+    UV_VERSION        = UV_VERSION
+    UV_SHA256_RISCV64 = UV_SHA256_RISCV64
   }
   contexts = {
     cmake-layer   = "target:cmake"
@@ -413,7 +469,9 @@ target "evaluation" {
   dockerfile = "dockerfile/Dockerfile.evaluation"
   tags       = ["tt-metalium-evaluation:local"]
   args = {
-    UV_IMAGE = UV_IMAGE
+    UV_IMAGE          = UV_IMAGE
+    UV_VERSION        = UV_VERSION
+    UV_SHA256_RISCV64 = UV_SHA256_RISCV64
   }
   contexts = {
     ccache-layer = "target:ccache"

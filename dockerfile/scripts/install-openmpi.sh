@@ -8,6 +8,38 @@ OMPI_VERSION="${OMPI_VERSION:-v5.0.7}"
 INSTALL_DIR="${INSTALL_DIR:-/opt}"
 OMPI_PREFIX="${INSTALL_DIR}/openmpi-${OMPI_VERSION}-ulfm"
 
+# Cross-compilation. Set CROSS_HOST to a target triple and CROSS_SYSROOT to a
+# filesystem for it to build on one architecture for another; leave both unset
+# for an ordinary native build. riscv64 uses this: emulated, this build took
+# 1h57m on 20 cores, almost all of it in autogen.pl and configure, which are
+# thousands of tiny compile-and-run probes - exactly what QEMU is worst at.
+CROSS_HOST="${CROSS_HOST:-}"
+CROSS_SYSROOT="${CROSS_SYSROOT:-}"
+CONFIGURE_ARGS=()
+if [ -n "${CROSS_HOST}" ]; then
+    [ -n "${CROSS_SYSROOT}" ] || { echo "[ERROR] CROSS_HOST set without CROSS_SYSROOT" >&2; exit 1; }
+    CONFIGURE_ARGS+=(--host="${CROSS_HOST}" --build="$(uname -m)-pc-linux-gnu")
+    # MPI's Fortran bindings cannot be configured without running target
+    # binaries: configure measures the Fortran types by compiling and
+    # executing probes, and stops at "Can not determine size of CHARACTER when
+    # cross-compiling". The alternative is to assert those sizes by hand, and
+    # a wrong one is an ABI break that nothing would catch, so the riscv64
+    # OpenMPI ships without Fortran bindings instead. tt-metal has no Fortran
+    # at all - no sources, no mpif.h, no mpi_f08 - and upstream's own riscv64
+    # workflow disables them the same way. amd64 and arm64 build natively and
+    # keep theirs.
+    CONFIGURE_ARGS+=(--disable-mpi-fortran)
+    export CC="${CROSS_HOST}-gcc --sysroot=${CROSS_SYSROOT}"
+    export CXX="${CROSS_HOST}-g++ --sysroot=${CROSS_SYSROOT}"
+    # -rpath-link is how a cross link resolves a dependency OF a dependency.
+    # libmpi.so records libucp.so in DT_NEEDED, and linking anything against
+    # libmpi then needs to find it. A native link finds it through the
+    # loader's own search; a cross link only looks where it is told, so
+    # without the UCX prefix here the build fails late, at the first
+    # executable, with pages of "undefined reference to `ucp_worker_create'".
+    export LDFLAGS="-L${CROSS_SYSROOT}/usr/lib64 -Wl,-rpath-link,${CROSS_SYSROOT}/usr/lib64 -Wl,-rpath-link,${UCX_PREFIX:-}/lib -Wl,-rpath-link,${UCX_PREFIX:-}/lib64 ${LDFLAGS:-}"
+fi
+
 echo "Building OpenMPI ${OMPI_VERSION} (from git) with ULFM to ${OMPI_PREFIX}..."
 
 # Passed in by Dockerfile.tools, which builds UCX into this prefix before calling us.
@@ -57,6 +89,7 @@ echo "Running autogen.pl..."
 # not use it and oshmem/mca/sshmem fails under GCC 14 (-Wint-conversion is an error:
 # "initialization of 'void *' from 'long unsigned int'"). Without UCX it was never built.
 CFLAGS="-std=gnu17" ./configure \
+    "${CONFIGURE_ARGS[@]+"${CONFIGURE_ARGS[@]}"}" \
     --prefix="${OMPI_PREFIX}" \
     --with-ft=ulfm \
     --enable-wrapper-rpath \
@@ -96,7 +129,14 @@ fi
 
 # Guard: ensure no munge runtime dependency leaked into libmpi.so.
 # munge-devel must not be present in the builder image; this catches it if it ever is.
-if ldd "${OMPI_PREFIX}/lib/libmpi.so" 2>/dev/null | grep -q munge; then
+# ldd runs the loader, so it only works on a library for this machine. A cross
+# build reads the same DT_NEEDED entries statically instead.
+if [ -n "${CROSS_HOST}" ]; then
+    NEEDED_CMD=("${CROSS_HOST}-readelf" -d "${OMPI_PREFIX}/lib/libmpi.so")
+else
+    NEEDED_CMD=(ldd "${OMPI_PREFIX}/lib/libmpi.so")
+fi
+if grep -q munge <<<"$("${NEEDED_CMD[@]}" 2>/dev/null || true)"; then
     echo "[ERROR] libmpi.so links against libmunge — runtime containers will fail to load." >&2
     exit 1
 fi
@@ -106,28 +146,58 @@ echo "==> Verified: libmpi.so has no munge runtime dependency"
 # Which PML is used is a runtime choice: pml/ucx only outranks ob1 when
 # opal_common_ucx_devices matches the RDMA driver (default "mlx*"; "bnxt*" on Broadcom),
 # and ULFM users pin OMPI_MCA_pml=ob1 since fault tolerance is not supported over UCX.
-# Components are static here (--disable-mca-dso --disable-dlopen), so what ompi_info
-# reports is what got compiled in.
-if ! OMPI_INFO_OUT="$(LD_LIBRARY_PATH="${OMPI_PREFIX}/lib:${LD_LIBRARY_PATH:-}" \
-        "${OMPI_PREFIX}/bin/ompi_info" --parsable 2>&1)"; then
-    echo "[ERROR] ompi_info failed to run; cannot verify UCX components:" >&2
-    echo "${OMPI_INFO_OUT}" >&2
-    exit 1
-fi
+# Components are static here (--disable-mca-dso --disable-dlopen), so what is
+# compiled in is settled at link time and can be read off the binary.
+#
+# A native build asks ompi_info, which is authoritative. A cross build cannot
+# run a target binary, so it looks for the components' symbols instead: with
+# the MCA DSOs disabled, mca_osc_ucx_component and mca_pml_ucx_component are
+# linked into libmpi itself, and their absence is exactly the failure this
+# guard is for.
+ucx_component_present() {
+    local symbol="$1" lib
+    for lib in "${OMPI_PREFIX}/lib/libmpi.a" "${OMPI_PREFIX}/lib/libmpi.so"; do
+        [ -e "${lib}" ] || continue
+        if grep -q "${symbol}" <<<"$("${CROSS_HOST}-nm" --defined-only "${lib}" 2>/dev/null || true)"; then
+            return 0
+        fi
+    done
+    return 1
+}
 
-if ! grep -q '^mca:osc:ucx:' <<<"${OMPI_INFO_OUT}"; then
-    echo "[ERROR] osc/ucx was NOT built -- MPI RMA would fall back off UCX." >&2
-    grep -E '^mca:(osc|pml):' <<<"${OMPI_INFO_OUT}" >&2 || true
-    exit 1
-fi
-echo "==> Verified: osc/ucx present"
+if [ -n "${CROSS_HOST}" ]; then
+    if ! ucx_component_present mca_osc_ucx_component; then
+        echo "[ERROR] osc/ucx was NOT built -- MPI RMA would fall back off UCX." >&2
+        exit 1
+    fi
+    echo "==> Verified: osc/ucx present (symbol in libmpi)"
+    if ! ucx_component_present mca_pml_ucx_component; then
+        echo "[ERROR] pml/ucx was NOT built -- two-sided MPI would fall back off UCX." >&2
+        exit 1
+    fi
+    echo "==> Verified: pml/ucx present (symbol in libmpi)"
+else
+    if ! OMPI_INFO_OUT="$(LD_LIBRARY_PATH="${OMPI_PREFIX}/lib:${LD_LIBRARY_PATH:-}" \
+            "${OMPI_PREFIX}/bin/ompi_info" --parsable 2>&1)"; then
+        echo "[ERROR] ompi_info failed to run; cannot verify UCX components:" >&2
+        echo "${OMPI_INFO_OUT}" >&2
+        exit 1
+    fi
 
-if ! grep -q '^mca:pml:ucx:' <<<"${OMPI_INFO_OUT}"; then
-    echo "[ERROR] pml/ucx was NOT built -- two-sided MPI would fall back off UCX." >&2
-    grep -E '^mca:(osc|pml):' <<<"${OMPI_INFO_OUT}" >&2 || true
-    exit 1
+    if ! grep -q '^mca:osc:ucx:' <<<"${OMPI_INFO_OUT}"; then
+        echo "[ERROR] osc/ucx was NOT built -- MPI RMA would fall back off UCX." >&2
+        grep -E '^mca:(osc|pml):' <<<"${OMPI_INFO_OUT}" >&2 || true
+        exit 1
+    fi
+    echo "==> Verified: osc/ucx present"
+
+    if ! grep -q '^mca:pml:ucx:' <<<"${OMPI_INFO_OUT}"; then
+        echo "[ERROR] pml/ucx was NOT built -- two-sided MPI would fall back off UCX." >&2
+        grep -E '^mca:(osc|pml):' <<<"${OMPI_INFO_OUT}" >&2 || true
+        exit 1
+    fi
+    echo "==> Verified: pml/ucx present"
 fi
-echo "==> Verified: pml/ucx present"
 
 # Default the PML to ob1 (TCP / shared memory) in the installed MCA params file.
 # pml/ucx stays compiled in but is opt-in (OMPI_MCA_pml=ucx or --mca pml ucx):
