@@ -411,12 +411,59 @@ def _dense(self, dense):
     return _dense0(self, dense)
 
 
+def _raw_point(L, name, value, **meta):
+    """Queue a small host tensor as a point of the forward at hand (no row cut)."""
+    f = L["fwd"]
+    if name in f["points"]:
+        return
+    f["points"][name] = meta = {"kind": "raw", "shape": list(value.shape), "dtype": str(value.dtype), **meta}
+    WR.put(f["dir"] / f"{name}.pt", value, meta)
+
+
+def _b0_inputs(L, blk, args, kw):
+    """Block 0's inputs as it gets them (order 5718): the six modulation tables, the RoPE tables, the table row a
+    token takes, the tile-row selector of the norms and the norm weights folded into the scale tables. Reads only."""
+    ba = inspect.signature(_block0).bind(blk, *args, **kw).arguments
+    sp = L["sp_axis"]
+    fold = getattr(blk, "_fold_norm_weight", None)
+    tabs = ba.get("modulation_tables")
+    _log(f"block 0 inputs: modulation_tables {'given' if tabs is not None else 'none'}, fold_norm_weight {fold}, "
+         f"temb {'yes' if ba.get('temb') is not None else 'no'}, row indices "
+         f"{'yes' if ba.get('modulation_row_indices') is not None else 'no'}, tilerow "
+         f"{'yes' if ba.get('tilerow') is not None else 'no'}, onehot {'yes' if ba.get('onehot') is not None else 'no'}")
+    for p, t in enumerate(tabs or []):
+        _guard(L, f"block00.in.mod{p}",
+               lambda p=p, t=t: _point(L, f"block00.in.mod{p}", t, "tp", int(t.shape[-2]), light=True))
+    for nm in ("rope_cos", "rope_sin"):
+        _guard(L, f"block00.in.{nm}", lambda nm=nm: _point(L, f"block00.in.{nm}", ba[nm], "sp", L["seq"], light=True))
+
+    def idx():
+        x = ba["adaln_indices"]
+        _raw_point(L, "block00.in.adaln_indices", to_torch(x, mesh_axes=[None] * (len(x.shape) - 1) + [sp]))
+
+    _guard(L, "block00.in.adaln_indices", idx)
+
+    def tile():
+        for k, x in enumerate(ba.get("tilerow") or ()):
+            _raw_point(L, f"block00.in.tilerow{k}", to_torch(x, mesh_axes=[None] * (len(x.shape) - 2) + [sp, None]))
+
+    _guard(L, "block00.in.tilerow", tile)
+    for nm in ("norm1", "norm2"):
+        def w(nm=nm):
+            x = getattr(blk, nm).weight.data
+            _raw_point(L, f"block00.in.{nm}_w", _rd(x, "tp", L), fold=fold)
+
+        _guard(L, f"block00.in.{nm}_w", w)
+
+
 def _block(self, *args, **kw):
     L = G["live"]
     index = None if L is None or not L["reading"] else L["blocks"].get(id(self))
     if index is None:
         return _block0(self, *args, **kw)
     L["in_block"] = index
+    if L["kept"][index] == 0 and (SLOTS is None or 0 in SLOTS):
+        _guard(L, "block00.in", lambda: _b0_inputs(L, self, args, kw))
     try:
         out = _block0(self, *args, **kw)
     finally:

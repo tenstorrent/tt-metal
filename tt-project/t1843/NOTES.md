@@ -348,3 +348,59 @@ fed-in runs say more exactly: forward 2's error arises inside forward 2 (ours ha
 and is still 17.8 % off; the authors' bf16 is 17.2 % off from an input 0.064 % off). Forward 2 is about 9 times more
 sensitive to bf16 rounding than forward 1, in the authors' code as in ours, and HiFi4 matmuls move it little (15.8 %).
 The fix entry (code follow-up) goes into the `done` hand-off, after task 1792's flicker read of the authors' bf16 clip.
+
+## State at 00:36 PST 12-14 (run 7270): order 5718, block 0 inputs read
+
+**Order 5718 (00:10 PST update):** read our excess at the input of block 0, tensor by tensor, before further block arms;
+send both tables to ltx-rt-mac, which owns the diagnosis now. Done: the read, the ROWS note (00:29 PST), both tables to
+ltx-rt-mac (`ttp note --reply a63c65cbf6b9ebc4`, ids c9c70816f1d40058 and d8b917cb2f2d2131, plus aa444558eea30ad7 that
+corrects their time stamp to 00:29 PST).
+
+**Corrected fact (task 1792, 23:59 PST):** our clip's still-area flicker is 1.30 times the authors' fp32 clip with no codec
+loss, not 3.85.
+
+**Proof file:** `/home/smarton/fasth3/data/broker-sender-proof.txt` says PASSED (task 1857, 00:05 PST): device jobs may go
+again; collect only after the probe exits 0 (`send1843.sh` does so).
+
+**Job 070** (yyz2-d30u08 broker, `dev-b0in`, `T1843_SLOTS=0` with the block-0 input dump): rc 0 after 89 s, 13 points,
+no errors; booked with `tt-project/harness/bin/fasth3-box-hours`. Dumps: `dev-b0in/blocks-f1/block00.in.*.pt`
+(mod0..5, rope_cos, rope_sin, adaln_indices, tilerow0, tilerow1, norm1_w, norm2_w).
+
+**Block 0 inputs, forward 1, seed 42, rel L2 % against the authors' fp32: ours on the device | the authors' bf16 | ratio**
+(tables: `/home/smarton/fasth3/data/flash-authors-ref/rows/t1843-block0-inputs-f1.txt`, per block
+`.../t1843-per-block-f1-dev-vs-afp32.txt`; raw `cmp/b0in.txt`, `cmp/b0in-rope.txt`, `cmp/b0in-ropelay.txt`):
+- start latent 0.166 | 0 (ours a bf16 upload); text encoder rows 1.163 | 0; timestep, tags, position ids equal.
+- (a) proj_in 0.475 | 0 as run, 0.166 once cast to bf16 for their blocks | 2.9 (ours bf16 on the device, theirs fp32).
+- (e) audio_proj_in 0.468 | 0.166 cast | 2.8.
+- (b) token_refiner 2.16 | 0.62 | 3.5 (bf16 both); with the authors' prompt rows (job 055) 1.32 against their bf16.
+- (c) temb 4.7e-5 | 0 (fp32 both); modulation rows a token 0.23-0.55 | 0.16-0.44 | 1.2-2.0 (bf16 tables both).
+- (d) RoPE cos/sin bit-equal (ours 128 columns: the same 48 frequencies as pairs + 32 pass-through; the Q/K weight
+  columns are permuted the same way, `rope_channel_permutation`).
+- block 0 output: text 2.16 / video 2.73 / audio 1.71 | 0.70 / 0.83 / 0.34 | 3.1 / 3.3 / 5.0.
+- other arms: HiFi4 (job 053) proj_in 0.25, block 0 video 2.61 against their bf16 (default 2.82); the authors' prompt rows
+  leave block 0 video at 2.82.
+
+**Verdict by the rule of order 5718.** Picture, audio and text inputs carry about 3 times the bf16 error, so part of the
+fault sits before the blocks (our bf16 projections on the device where the authors keep fp32; our text rows 1.16 % off
+before the embedder). Time embedding, RoPE and modulation are clean. But the inputs do not explain block 0's output:
+HiFi4 halves the proj_in error and block 0 moves only 2.82 to 2.61, and the authors' prompt rows leave it at 2.82. Most of
+the excess is made inside block 0 (device arithmetic of the block).
+
+**Step values at forward 2: equal.** t video 0.01734405755996704, audio 0.06594502925872803; r video 0.0853574275970459,
+audio 0.27182328701019287, same floats both sides; temb rel 0.004 %; timestep indices equal on all 32712 rows
+(`cmp/f2-scal-dev-vs-abf16.txt`).
+
+**Scripts added:** `b0in1843.py` (block 0 input compare; `venv/bin/python -I bin1843/b0in1843.py [DEV] [all|old|casts|mod|rope|tile]`),
+`ropelay1843.py` (RoPE column layout); `drive1843.py` got `_raw_point` / `_b0_inputs` (dump at kept block 0).
+
+**Box at 00:27 PST:** fp32 block run at forward 2 block 28/50; bf16 control at forward 3 block 28/50; marker so far only
+`cmp/OK-f1abf16`.
+
+**Next, in this order:**
+1. Optional arm (announced in the ROWS note): feed the authors' projections (their fp32 `packed` cast to bf16) into our
+   block 0 on the device, to measure how much of block 0's excess comes from its inputs. Needs a driver key and one
+   broker job (about 90 s).
+2. `cmp/OK-f2afp32`: read `cmp/T-f2-dev-vs-afp32.txt`, post `ROWS flash drift per block, forward 2: ...`.
+3. `cmp/OK-refend` (about 02:15-02:40 PST): six-forward `ROWS flash authors bf16 vs fp32` note.
+4. `ttp obligation progress o913` by 01:50 PST; receipt once the notes of 2 and 3 are posted; hand-off with the fix as a
+   code follow-up.
