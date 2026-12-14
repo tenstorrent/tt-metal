@@ -598,6 +598,11 @@ std::vector<std::pair<ReduceScatterPlan::Operation, uint32_t>> ReduceScatterPlan
     }
     std::vector<std::pair<Operation, uint32_t>> out;
     std::vector<uint32_t> pending;
+    // With four ranks each half sends two independent blocks and relays one. Start both
+    // sends before waiting for the relay, then overlap its transfer with the last local
+    // pass. Leave schedules that defer relays into the next chunk alone.
+    const bool relay_before_last_pass = scatter == -1 && kind == ReduceScatterKind::RingBalanced && tp_size == 4 &&
+                                        !defer_relay_finishes && passes_per_block > 1;
     // (Pass must stay the first op: router_out_deferred relies on hall and lat being the only regions ro may overlay
     // that are written before the first down W round)
     for (uint32_t i = 0; i < passes.size(); ++i) {
@@ -611,7 +616,8 @@ std::vector<std::pair<ReduceScatterPlan::Operation, uint32_t>> ReduceScatterPlan
                 finished.push_back(entry);  // (std::map: sorted)
             }
         }
-        if (!pending.empty() && !finished.empty()) {
+        const bool flush_pending = relay_before_last_pass ? i + 2 == passes.size() : !finished.empty();
+        if (flush_pending) {
             for (uint32_t entry : pending) {
                 out.emplace_back(Operation::Final, entry);
             }
