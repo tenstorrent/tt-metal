@@ -14,6 +14,7 @@ import pickle
 import re
 import socket
 import threading
+from types import SimpleNamespace
 
 import pytest
 
@@ -585,24 +586,21 @@ def test_no_chip_sets_is_dp4():
 def test_dit_ccl_manager_rings_the_reduce_scatter_on_a_linear_tp_pair(
     monkeypatch, mesh_shape, tp_axis, topology, tp_rs
 ):
-    """No device: the fabric resolves every axis to Linear (DP8's FABRIC_1D block; a 2-chip axis never rings)."""
+    """A real CCLManager without a device: no sub-device or semaphores, a FABRIC_1D fabric on which no axis wraps (as
+    on DP8's 2 x 4 block), and 2 forwarding links per pair."""
     import ttnn
 
     from ....parallel.manager import CCLManager, CCLOp
 
-    def manager(mesh_device, num_links, topology):
-        m = CCLManager.__new__(CCLManager)
-        m.mesh_device, m.num_links, m.topology = mesh_device, num_links, topology
-        m._usable = (
-            lambda t: [ttnn.Topology.Linear] * len(mesh_device.shape) if t is None else [t] * len(mesh_device.shape)
-        )
-        m._topologies, m._op_topologies = m._usable(topology), {}
-        return m
-
-    monkeypatch.setattr(pl, "CCLManager", manager)
+    monkeypatch.setattr(CCLManager, "_init_subdevice", lambda self: None)
+    monkeypatch.setattr(CCLManager, "_init_semaphores", lambda self: None)
+    monkeypatch.setattr(ttnn, "synchronize_device", lambda mesh_device: None)
+    monkeypatch.setattr(ttnn, "get_fabric_config", lambda mesh_device=None: ttnn.FabricConfig.FABRIC_1D)
+    monkeypatch.setattr(ttnn, "get_axis_topology", lambda mesh_device, fabric, axis: ttnn.Topology.Linear)
     monkeypatch.setattr(ttnn, "get_num_links", lambda mesh_device, axis: 2)
+    mesh = SimpleNamespace(shape=ttnn.MeshShape(*mesh_shape))
     request = None if topology is None else getattr(ttnn.Topology, topology)
-    ccl = pl.dit_ccl_manager(type("Mesh", (), {"shape": mesh_shape})(), num_links=2, topology=request, tp_axis=tp_axis)
+    ccl = pl.dit_ccl_manager(mesh, num_links=2, topology=request, tp_axis=tp_axis)
     assert ccl.get_topology(tp_axis, CCLOp.REDUCE_SCATTER) == getattr(ttnn.Topology, tp_rs)
     assert ccl.get_topology(tp_axis) == ttnn.Topology.Linear  # every other op on the TP axis stays a line
     if tp_rs == "Ring":
