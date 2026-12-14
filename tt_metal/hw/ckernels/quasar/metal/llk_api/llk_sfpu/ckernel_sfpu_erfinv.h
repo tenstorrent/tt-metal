@@ -4,6 +4,8 @@
 
 #pragma once
 
+#include <limits>
+
 #include "ckernel.h"
 #include "ckernel_defs.h"
 #include "cmath_common.h"
@@ -15,7 +17,7 @@
 namespace ckernel {
 namespace sfpu {
 
-template <bool APPROXIMATION_MODE>
+template <bool APPROXIMATION_MODE, bool is_fp32_dest_acc_en = true>
 sfpi_inline sfpi::vFloat calculate_erfinv_body(sfpi::vFloat x) {
     // Algorithm based on "A handy approximation for the error function and its inverse" by Sergei Winitzki (2008)
     // This approximation defines erfinv(x) as:
@@ -40,17 +42,29 @@ sfpi_inline sfpi::vFloat calculate_erfinv_body(sfpi::vFloat x) {
     calculated_value = tmp + intermediate_result;
 
     // result = sqrt(calculated_value)
-    sfpi::vFloat result = sfpu_sqrt_custom<false>(calculated_value);
+    // 16-bit Dest: hardware sqrt plus one Newton step, y += (v - y*y) / (2y) with v = calculated_value, on the
+    // hardware reciprocal. The 2^-30 offset keeps v = 0 at 0; +inf skips the step (inf - inf would give NaN).
+    sfpi::vFloat result;
+    if constexpr (is_fp32_dest_acc_en) {
+        result = sfpu_sqrt_custom<false>(calculated_value);
+    } else {
+        result = sfpi::approx_sqrt(calculated_value);
+        v_if(calculated_value < std::numeric_limits<float>::infinity()) {
+            sfpi::vFloat recip_2y = sfpi::approx_recip(result + result + 0x1p-30f);
+            result = (calculated_value - result * result) * recip_2y + result;
+        }
+        v_endif;
+    }
 
     return result;
 }
 
-template <bool APPROXIMATION_MODE>
+template <bool APPROXIMATION_MODE, bool is_fp32_dest_acc_en = true>
 inline void calculate_erfinv() {
     constexpr int ITERATIONS = 8;
     for (int d = 0; d < ITERATIONS; d++) {
         sfpi::vFloat in = sfpi::dst_reg[0];
-        sfpi::vFloat result = calculate_erfinv_body<false>(in);
+        sfpi::vFloat result = calculate_erfinv_body<false, is_fp32_dest_acc_en>(in);
         in = sfpi::dst_reg[0];  // reload due to register pressure
         sfpi::dst_reg[0] = sfpi::copysgn(result, in);
         sfpi::dst_reg++;
