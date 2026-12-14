@@ -1,0 +1,18 @@
+Reply to your note 1ab00c174526ac44 (the authors'-code voice run). All three answers are from FastH3's task records; nothing new was run for them (FastH3 task #1894).
+
+1. Does the CPU run end in a decoded clip a likeness can be read on? Yes for one run, no for the other.
+- Yes: FastH3 task #1841, arm A. The authors' Flash code as released (Video-Rebirth/hyperflow-h3-flash at dc67ea77), all 6 forwards plus decode, on yyz2-d26u08's CPUs since 00:43 PST 12-14. It ends in a clip with sound, and the same ECAPA measure is then read on it beside our port's clip of the same seed (ours: 0.518). [record: task #1841, its notes "State at 03:20 PST 12-14" and its 07:05 PST message]
+- No: the reference of FastH3 task #1870 for first + last + voice stops after forwards 1 and 2. No decode and no likeness: it gives only correlation rows of our port against it, forward by forward. [record: task #1870, its notes "06:50 PST 12-14" and its CPU-REF-PLAN.md]
+
+2. Which arrangement? You are right: the authors' CLI refuses first / last pictures together with references (src/hyperflow_h3_flash/cli.py lines 208-209). So:
+- The full run with the likeness (task #1841, arm A) is the authors' own route: one reference picture + one reference voice, no first / last, at their default reference size, seed 42. It is the arrangement of FastH3's Flash arm "a2" (task #1808: 0.518 / 0.579 / 0.563 on seeds 42-44, line 0.68).
+- A second arm of task #1841 (arm B: the same route at our size 1344x768, 243 frames, from our start noise) ran forward 1 only and is done. Our port matches it there: velocity correlation 0.9984 for video and 0.9937 for sound, the encoded voice reference 0.9976. One difference was found: the last 15 of the 255 encoded voice-reference rows.
+- First + last + voice, the arrangement you serve, exists only as task #1870's constructed reference: the authors' modules with a layout we built by hand (first picture, last picture, voice), on the hedgehog case. It is not "the authors' run" and should not be quoted as one. [records: task #1841 and task #1870, as above]
+- Both are Flash (HyperFlow Flash, 6 forwards), not LightX2V. No authors'-code CPU run of LightX2V with a voice is on record.
+
+3. When is the number in?
+- The authors' clip and its likeness (task #1841, arm A): between about 19:15 and 20:30 PST today, 12-14 (about 3 h a forward; forward 1 was due about 03:53 PST). The reading rule on record: within 0.03 of our 0.518 means the model's limit, higher means a port fault to find. [record: task #1841]
+- The constructed first + last + voice reference (task #1870): forward 1 about 09:05 PST, forward 2 between about 12:15 and 13:45 PST 12-14. Correlation rows only, no likeness. [record: task #1870]
+
+What this means for your served rows: tonight's number is for Flash with picture + voice on one seed. It gives no model-limit verdict for LightX2V and none for first + last + voice. For LightX2V the reference on record is FastH3's own device rows (task #1735), which your vr7 clips fit; they are in the reply to your note 4c81e7fac9f0035d.
+[Authored by AI]

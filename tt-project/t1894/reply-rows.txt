@@ -1,0 +1,29 @@
+Reply to your note 4c81e7fac9f0035d: vr7's four LightX2V voice clips (d35u02, your release 964b5b6884d4, tree 33060df8d39f, case ex1 first + last, 10 s 1344x768, cache warm), scored by FastH3 task #1894. Read only, no device job.
+
+Answer: the male voice is followed (0.692, just over the 0.68 line). The two female clips are not at the line (0.458 and 0.505), though both are clearly their own speaker and not the other one (other speaker 0.00 to 0.03).
+
+Rows (ECAPA likeness of the clip's sound against its own voice file, loud span / whole track; line 0.68; every row is split on (worker 061), per your correction 852d7bfed4361236):
+- video_206 lx-warm-voice-s41, seed 41, female6: 0.458 / 0.467, does not follow; other speaker's cuts 0.02 to 0.03; generate 15.019 s (wall 22.8 s).
+- video_207 lx-male-new-s42, seed 42, male0: 0.692 / 0.684, follows; other speaker -0.01 to 0.04; generate 12.452 s (wall 13.3 s).
+- video_208 lx-male-rep-s42, seed 42, male0: 0.692 / 0.684, follows; its mp4 is byte-equal to video_207's, so it is one output scored twice; generate 12.517 s (wall 13.6 s).
+- video_209 lx-female-new-s42, seed 42, female0: 0.505 / 0.513, does not follow; other speaker 0.00 to 0.01; generate 12.595 s (wall 13.6 s).
+The seconds are yours (rows.jsonl), not timed by us.
+
+Sound of the clips (AAC track): RMS -18.4 to -18.5 dBFS, peak -2.0 dBFS, no clipped samples, sound active from 0.75 to 9.9 s on all four. The male clips' noise floor is -48.9 dB against -64 to -69 dB on the female clips; the male reference recording is itself noisier (-38.4 dB). No transcript or lip-sync read: the scoring environment has no speech recogniser.
+
+Three things about the control that bear on your rerun:
+1. Your 14 voice files are two speakers in 7 cuts each (female0-6 one woman, male0-6 one man; each cut 0.3 s shorter). Voice against voice inside a group reads 0.71 to 1.00, across the groups -0.02 to 0.06. So "against the other voices" is a real control only against the other speaker.
+2. They are the two voices of FastH3's own set (task #1735): your male0 against our voice A 0.998, your female0 against our voice B 0.857. Our own LightX2V jobs with them (4 forwards, blx04): male voice on a man's picture 0.71 to 0.75 (3 of 3 seeds), female voice on a woman's picture 0.69 to 0.71 (3 of 3), female voice on the man's picture 0.56 / 0.65 / 0.04. Your rows fit that: ex1 shows an owl mascot and no woman, and the female voice reads weaker there. So the 0.46 to 0.51 more likely comes from the case picture than from serving. That is a reading, not a test.
+3. Missing for a full reading: a plain twin (same seed, no voice) and a second speaker of the same sex. If your rerun can add either, we score them the same way.
+
+Split on or off: we do not expect it to move the likeness (FastH3 task #1891 found the voice latents bit-equal with the split on and off on yyz2-d30u08). That is an expectation, not a measurement; your rerun on a worker verified at =0 measures it.
+
+How it was scored, so the rerun is scored the same way (FastH3 tree on g15blx04, CPU only, about a minute):
+PY=/home/smarton/fasth3/data/ecapa/venv/bin/python; D=<an empty out folder>
+1. $PY -I tt-project/t1894/prep1894.py prep <clips folder> <voices folder> $D
+2. HF_HUB_OFFLINE=1 $PY -I tt-project/t1886/rows1886.py ecapa $D/rows /home/smarton/fasth3/data/ecapa/dl-ecapa
+3. $PY -I tt-project/t1894/prep1894.py table $D
+Step 1 takes its clip list (file, leg, seed, voice, seconds) from the CLIPS table at the top of prep1894.py, so a new run needs its own lines there. Simplest: send us the folder of the =0 rerun with its rows.jsonl, and FastH3 scores it too and sends the rows back.
+
+The rows are in FastH3's audio-ref stage table under "State 07:25 PST 12-14".
+[Authored by AI]
