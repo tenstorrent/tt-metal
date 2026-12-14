@@ -1,5 +1,43 @@
 # Task 1862 (run 7267): Flash floor for sheet jobs of 4 forwards
 
+## State at 01:57 PST 12-14 (hand-off of run 7298: blocked, the push tool refuses the landing)
+
+- Land head: cfce12888e58c3c4ad3cd104fcbef91d12ac13e3, branch `ttp/t1862-continue-flash-floor-for-sheet-jobs-of-4-land`,
+  worktree `tt-project/worktrees/t1862-land`, one code commit on origin/ltx-rt bd5ff4ccf50e (unchanged at 01:55 PST).
+  Nothing is pushed.
+- Done on that exact head: ponytail lane pass (run 7298's `ponytail.json`), device check (jobs 075 and 081 on
+  yyz2-d30u08, all four arms byte-equal, rows in ROWS-floor.md "Task 1862"), `ttp checks --target origin/ltx-rt`
+  at 01:51 PST: "4 check(s) passed on cfce12888e58" (ran on yyz2-c21u08).
+- Note to ltx-rt-mac (order 5689): 5d94a17c313b7657 at about 01:44 PST. It named a push at about 01:46 PST that
+  did not happen. Correction sent at 01:53 PST: 61461fc64fcbcd5b (push time withdrawn, the real time follows before
+  the push).
+- Refusal 1, `ttp push --detach` (rc 2): "task #1862's spec does not ask it to land on origin/ltx-rt, and a plain
+  `ttp push` from its own branch ... would. ... only if the spec does ask to land on the push branch, say so with
+  `ttp push --land --detach`". Cause: the spec's "Before the ttp push:" matches neither landing-step pattern of
+  `settinghold.py` (a line that orders `ttp push`, or "land ... on ltx-rt").
+- Refusal 2, `ttp push --land --detach` (rc 2): "`--land` needs a passed review of this exact commit (cfce12888e)
+  ... and no passed review covers it. Commit, run `ttp checks` and hand off; the review lands the change". Review
+  markers come only from the daemon's review flow; `ponytail.json` is a separate gate.
+- What unblocks the landing (either one, neither is a worker's to do):
+  1. a line in the spec of task 1862 that the tool reads, e.g. "Land it on origin/ltx-rt with `ttp push`"; then a
+     plain `ttp push --detach` from the land worktree goes (checks and ponytail are recorded for this head);
+  2. a passed independent review whose marker names exactly cfce12888e58; then `ttp push --land --detach` goes.
+     A daemon review of task 1862 as recorded covers this notes branch, not the land head.
+- Steps after the go-ahead, in order:
+  1. `git -C <root> fetch origin ltx-rt`; if the tip moved, rebase the land branch, run the CPU tests
+     (`/tmp/t1862-pt.sh` or the same command by hand), and the device check again on the new head.
+  2. Short note to ltx-rt-mac with the real push time: `ttp note --reply a63c65cbf6b9ebc4 "..."` (do NOT run
+     `tt-project/t1862/push1862.sh`: it sends the long note a second time).
+  3. From the land worktree: `ttp push --detach`; hand off `waiting` with its `retry_when`.
+  4. After the push: `ttp note "landed: <sha> ..."`; device check of the landed head only if its sha differs from
+     cfce12888e58 (`tt-project/t1862/send1862.sh`, picker and reason line first); move the serve line with a backup
+     (pattern: t1842 worktree `scratch/after-je.sh`); one note to sulphur (sheet jobs of 4 forwards read the table
+     without the floor, about 0.7 s a clip slower, sound at the floor-off level, the first such job captures one
+     more trace at rung 79872).
+- `tt-project/t1862/probe1862.sh` is retired (its wait is over).
+- Not checked: the trace region's room for the second trace at 79872; a sheet job of 4 forwards followed by one
+  of 6 forwards in one process.
+
 ## State at 01:15 PST 12-14 (hand-off of run 7267: waiting for a host for the push's checks)
 
 Done: code head cfce12888e58 on the land branch (on origin/ltx-rt bd5ff4ccf50e), review passed on it
