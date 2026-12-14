@@ -6,6 +6,7 @@ its traces captured and kept. Then tries: unload the voice encoder, load it agai
 under the scopes the pipeline's reference encode holds. One row per try in rows.jsonl. A device timeout
 (TT_METAL_OPERATION_TIMEOUT_SECONDS, 60 s in the job) ends the process with code 6 and stacks-<arm>.txt.
 """
+
 import faulthandler
 import hashlib
 import json
@@ -127,17 +128,26 @@ def _run(mesh_device):
             }
         )
         assert pipeline.audio_t_shard == (ARM == "on"), (pipeline.audio_t_shard, ARM)
+        first = Image.open(IN / "first.jpg").convert("RGB")
+        last = Image.open(IN / "last.jpg").convert("RGB")
         for voice in VOICES:
             wave_, rate = decode_reference_audio(str(IN / f"{voice}.wav"))
+            refs = [
+                MiniMaxH3Reference(image=first, anchor="first"),
+                MiniMaxH3Reference(image=last, anchor="last"),
+                MiniMaxH3Reference(audio=wave_, sample_rate=rate),
+            ]
             prepared, _ = prepare_references(
-                [MiniMaxH3Reference(audio=wave_, sample_rate=rate)],
+                refs,
                 FRAMES,
                 pipeline.audio_sampling_rate,
                 reference_resize_mode="match",
                 target_height=H,
                 target_width=W,
             )
-            waves[voice] = pad_waveform_to_max_duration(prepared[0].waveform)[:, None]
+            wave = next(p.waveform for p in prepared if getattr(p, "waveform", None) is not None)
+            waves[voice] = pad_waveform_to_max_duration(wave)[:, None]
+            _append({"kind": "wave", "voice": voice, "shape": list(waves[voice].shape)})
         if "dit" in LOAD:
             with _Stage("dit"):
                 pipeline._prepare_transformer()
