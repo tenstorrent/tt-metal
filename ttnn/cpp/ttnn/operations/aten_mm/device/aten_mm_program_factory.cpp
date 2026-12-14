@@ -581,9 +581,9 @@ ProgramDescriptor AtenMmProgramFactory::create_descriptor(
         };
         config.unpack_to_dest_mode.assign(NUM_CIRCULAR_BUFFERS, UnpackToDestMode::Default);
         config.unpack_to_dest_mode[fp32_regime ? cb::B_CHUNK : cb::PARTIAL_ACC] = UnpackToDestMode::UnpackToDestFp32;
-        if ((has_bias || has_residual) && !fp32_regime && !last_window_epilogue) {
+        if ((has_bias || has_residual) && !fp32_regime && (!last_window_epilogue || has_residual)) {
             // The FPU bias / residual add reads the partial through SrcA: no unpack-to-dest on it. (The last-window
-            // epilogue reloads its partial into DEST losslessly instead.)
+            // epilogue reloads its partial into DEST losslessly instead, unless it adds a residual to it.)
             config.unpack_to_dest_mode[cb::PARTIAL_ACC] = UnpackToDestMode::Default;
         }
         if (has_bias && fp32_regime) {

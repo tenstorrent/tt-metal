@@ -574,8 +574,9 @@ ALWI void panel_rows_epi_chunk(uint32_t chunk_subblocks) {
 // epi_chunk_tiles / out_subblock_h columns, bn split evenly: the order the writer's residual follows). Window 0 seeds
 // each sub-block's DEST with the row bias (exact: bf16 in SrcB, fp32 DEST) and packs its sum to the fp32 partial
 // (cb_partial, TileRowMajor); the middle windows packer-L1-accumulate onto it; the last window reloads it
-// (UnpackToDestFp32: lossless), adds its tile products and the residual (DEST through SrcA, the epilogue downcast's
-// precision) and packs once to the output dtype after the activation. So the output rows leave during the last window
+// (UnpackToDestFp32: lossless; with a residual one FPU add of partial and residual, the partial through the 19-bit
+// SrcA as in the epilogue downcast), adds its tile products and packs once to the output dtype after the activation.
+// A single-window block seeds DEST with the residual (and bias) exactly. So the output rows leave during the last window
 // instead of after it (their stores overlap its tile products; BGE-M3 4096 x 4096 x 1024 stored ~25 us after the last
 // product before) and the separate downcast pass is gone. A single-window block seeds, multiplies and packs at once.
 template <
@@ -643,12 +644,32 @@ ALWI void kmajor_last_window_block(uint32_t num_k_chunks, uint32_t last_k_chunk_
                 const uint32_t w = ((g + 1) * bn / groups) - c0;
                 tile_regs_acquire();
                 if (first) {
-                    epi_seed_dest<has_bias, cb_bias, /*has_residual=*/false, cb_residual, epi_chunk_tiles, cb_a>(
-                        h, w, c0);
+                    if (last) {  // a single window: the residual (+ bias) seeds DEST exactly
+                        epi_seed_dest<has_bias, cb_bias, has_residual, cb_residual, epi_chunk_tiles, cb_a>(h, w, c0);
+                    } else {
+                        epi_seed_dest<has_bias, cb_bias, /*has_residual=*/false, cb_residual, epi_chunk_tiles, cb_a>(
+                            h, w, c0);
+                    }
                 } else if (last) {
-                    reconfig_data_format_srca(cb_partial);
-                    copy_init(cb_partial);
-                    ckl::copy_subblock_row_strided(cb_partial, (row * bn) + c0, bn, h, w);
+                    if constexpr (has_residual) {
+                        // The reloaded partial plus the residual in one FPU add before the tile products (partial
+                        // in the 19-bit SrcA, the epilogue downcast's precision; residual exact in SrcB). Adding the
+                        // residual after the products through SrcA (DEST_TO_SRCA) truncated the fp32 sum to SrcA's
+                        // bfloat16 (B's format): 4096 x 4096 x 1024 + bias + residual max error 0.705 -> 0.281.
+                        cb_wait_front(cb_residual, epi_chunk_tiles);
+                        reconfig_data_format(cb_partial, cb_residual);
+                        add_init(cb_partial, cb_residual);
+                        for (uint32_t r = 0; r < h; ++r) {
+                            for (uint32_t c = 0; c < w; ++c) {
+                                add_tiles(cb_partial, cb_residual, ((row + r) * bn) + c0 + c, (r * w) + c, (r * w) + c);
+                            }
+                        }
+                        cb_pop_front(cb_residual, epi_chunk_tiles);
+                    } else {
+                        reconfig_data_format_srca(cb_partial);
+                        copy_init(cb_partial);
+                        ckl::copy_subblock_row_strided(cb_partial, (row * bn) + c0, bn, h, w);
+                    }
                 }
                 if (reinit || w != init_w) {
                     reconfig_data_format(cb_b, cb_a);  // matmul: SrcA <- in1 (B), SrcB <- in0 (A)
@@ -661,17 +682,6 @@ ALWI void kmajor_last_window_block(uint32_t num_k_chunks, uint32_t last_k_chunk_
                     ckernel::matmul_block(cb_a, cb_b, in0_index, in1_index, 0, transpose_b, w, h, k_chunk_tiles);
                     ++in0_index;
                     in1_index += bn;
-                }
-                if constexpr (has_residual) {
-                    if (last) {
-                        cb_wait_front(cb_residual, epi_chunk_tiles);
-                        reconfig_data_format_srcb(cb_a, cb_residual);
-                        add_reuse_dest_init<EltwiseBinaryReuseDestType::DEST_TO_SRCA>(cb_residual);
-                        for (uint32_t i = 0; i < h * w; ++i) {
-                            add_reuse_dest_tiles<EltwiseBinaryReuseDestType::DEST_TO_SRCA>(cb_residual, i, i);
-                        }
-                        cb_pop_front(cb_residual, epi_chunk_tiles);
-                    }
                 }
                 tile_regs_commit();
                 if (last) {
