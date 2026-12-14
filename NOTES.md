@@ -210,3 +210,20 @@ Exact next step
 - VBench job t1809-vb: imaging_quality 12 of 12, motion_smoothness 8 of 12 at 20:00 PST. When over: `cd /home/smarton/fasth3/tt-metal && python3 tt-project/t1809/judge1809.py`, then `grep "^| 6\|VERDICT" $D/ROWS-floor.md`.
 - Code read (subagent): set-up before the first forward 0.10-0.11 s a clip (reference job pads, uploads and projects condition rows at cap size; exact by code read; not built: follow-up). Sheet over voice 0.24-0.33 s (more real tokens; inherent).
 - Next: both cells pass -> from the land branch `git fetch origin ltx-rt` (rebase if moved, CPU tests), `ttp push --detach`, `ttp push --result <marker> --pushed`; then notes `landed: <sha> flash reference overhead`, sulphur note, `SENT flash ref overhead: <id>`, `ROWS flash ref overhead: ...`. A miss -> nothing lands; ROWS names it. Nothing on yyz2-d30u08 after 20:40 PST. Hand off by 20:45 PST.
+
+## 20:13 PST 12-13 state (7th compaction)
+- Job 7 (t1809-j7, exact land head 4065f4f71152, rc 0, 408 s, load 7.36): voice 16.01 s, sheet 16.28 s, twin 14.64 s.
+  All 9 clips equal by sha the clips of 72b95fa855b1 (= scored arms d, ds of tree-13e7d49f9579 and the as-served twin).
+  Twin 14.64 against 14.83: the base 232250cdd29c keeps the VAE rows of repeated keyframes (not this change).
+- Land branch ttp/t1809-flash-ref-floor-land = origin/ltx-rt 232250cdd29c + 4065f4f71152; CPU tests 76 passed;
+  ponytail.json pass on that head. Not pushed yet: RULE-1809 line 6 (VBench) is open on both cells.
+- Quad matter (coordinator 20:07 PST): scoring on yyz2-c31u02 ended 20:01 PST (the driver moved the list to
+  yyz2-c21u08 itself); reply to Quad cac7b6cb22c91eee; SENT line noted. Nothing more on yyz2-c31u02 / yyz2-d26u08.
+  Left there: /mnt/raid/smarton/fasth3-score/runs/1797219369-428245 (77 MB), delete once Quad frees the box.
+- yyz2-d30u08: three staged trees removed, ledger 10146 / 10165 / 10171 closed; left /mnt/raid/smarton/fasth3-d30u08/t1809 (ledger 10133).
+- Line 6: CPU list `t1809-vb` runs on yyz2-c21u08 (rc file state/runs/7152/t1809-vb.rc; logs $D/vb/logs);
+  device first read `t1809-vbd` (list $D/vbd/t1809dev.list, logs $D/vbd/logs) was held at ttp detach's occupancy gate at 20:13 PST.
+- Drafts in $D: note-sulphur.tmpl (@SHA@; 1002 chars with the sha: cut 2 more), note-rows.tmpl (@LINE6@), message.draft (@ROWS@, @COMMIT@).
+- Next: read line 6 (judge1809.py once CPU rows are in; device rows as a first read). Both cells pass -> land branch,
+  fetch, rebase if moved + CPU tests, `ttp push --detach`, then notes `landed:`, sulphur, `SENT flash ref overhead:`, `ROWS flash ref overhead:`.
+  A miss -> nothing lands; ROWS names it. Hand off by 20:45 PST.
