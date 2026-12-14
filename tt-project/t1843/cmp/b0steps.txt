@@ -1,0 +1,47 @@
+Flash block 0, forward 1 (text, seed 42, 4 s 1344x768): step by step, same fed inputs
+ours: device job 108 on yyz2-d30u08 with the authors' bf16 block inputs fed in (tree 721c4cfd08d2); fp32 and bf16: the authors' block 0 on CPU
+cells: rel err % (PCC); rows: video 32256, text 100, audio 356 tokens
+rule (written before the rows were read): video rows: ours vs fp32 over 1.5 x (bf16 vs fp32) and more than 0.2 points above it; '<<' marks the rows that meet it on video, 't'/'a' on text/audio
+
+Table A: each step as it ran (errors of the steps before it carried along)
+step                                       | video: ours vs fp32  | bf16 vs fp32       | ours vs bf16 | ours/bf16 | text: ours, bf16  | audio: ours, bf16 | rule
+----------------------------------------------------------------------------------------------------------------------------------------------------------------
+block input (fed: the authors' bf16 input) |  0.166 (0.999999)    |  0.166 (0.999999)  |  0.000       |   1.00    |  0.622,  0.622    |  0.166,  0.166    | 
+norm1 alone (RMSNorm)                      | -                    |  0.234 (0.999997)  | -            | -         |      -,  0.595    |      -,  0.235    | ours: fused with the modulation, no point
+norm1 + modulation (scale, shift)          |  0.573 (0.999986)    |  0.519 (0.999987)  |  0.695       |   1.10    |  0.761,  0.776    |  0.519,  0.528    | 
+to_q                                       |  0.463 (0.999993)    |  0.300 (0.999996)  |  0.541       |   1.55    |  0.579,  0.480    |  0.445,  0.322    | 
+to_k                                       |  0.482 (0.999994)    |  0.290 (0.999996)  |  0.561       |   1.66    |  0.592,  0.497    |  0.454,  0.307    | 
+to_v                                       |  0.681 (0.999993)    |  0.344 (0.999995)  |  0.825       |   1.98    |  0.701,  0.602    |  0.565,  0.374    | <<
+norm_q alone                               | -                    |  0.395 (0.999992)  | -            | -         |      -,  0.563    |      -,  0.394    | ours: fused with the rotary step, no point
+norm_k alone                               | -                    |  0.375 (0.999993)  | -            | -         |      -,  0.572    |      -,  0.367    | ours: fused with the rotary step, no point
+norm_q + rotary                            |  0.509 (0.999988)    |  0.469 (0.999989)  |  0.666       |   1.09    |  0.603,  0.591    |  0.460,  0.444    | 
+norm_k + rotary                            |  0.473 (0.999990)    |  0.452 (0.999990)  |  0.627       |   1.05    |  0.613,  0.601    |  0.430,  0.426    | 
+attention product + softmax (SDPA out)     |  2.218 (0.999757)    |  0.474 (0.999989)  |  2.269       |   4.68    |  2.580,  0.583    |  4.431,  0.503    | << t a
+attention output projection (to_out)       |  2.006 (0.999813)    |  0.439 (0.999990)  |  2.050       |   4.57    |  2.183,  0.525    |  3.737,  0.450    | << t a
+first residual add (x + gate * attn)       |  1.888 (0.999842)    |  0.461 (0.999990)  |  1.967       |   4.09    |  1.445,  0.377    |  1.651,  0.330    | << t a
+norm2 alone (RMSNorm)                      | -                    |  0.452 (0.999990)  | -            | -         |      -,  0.462    |      -,  0.395    | ours: fused with the modulation, no point
+norm2 + modulation (scale, shift)          |  1.580 (0.999876)    |  0.925 (0.999960)  |  1.646       |   1.71    |  1.716,  0.920    |  2.773,  1.847    | << t a
+ff first layer, before the activation      | -                    |  0.895 (0.999957)  | -            | -         |      -,  0.698    |      -,  1.894    | ours: activation fused, no point
+ff first layer + activation (SwiGLU)       |  3.190 (0.999503)    |  1.505 (0.999890)  |  3.549       |   2.12    |  1.986,  0.864    |  4.317,  2.710    | << t a
+ff second layer                            |  2.682 (0.999648)    |  1.309 (0.999914)  |  3.042       |   2.05    |  1.761,  0.758    |  4.204,  2.550    | << t a
+second residual add (block output)         |  2.753 (0.999621)    |  0.832 (0.999965)  |  2.868       |   3.31    |  1.731,  0.700    |  1.656,  0.342    | << t a
+
+first step that meets the rule: to_v
+
+Table B: each op's own error: the authors' fp32 op applied to that side's own input of the step, against that side's output
+(modulation tables: the authors' bf16 run's; weights: the checkpoint's in fp32; so an op's weights as held count as its own)
+op                                         | video: ours | bf16    | ours/bf16 | text: ours, bf16  | audio: ours, bf16
+----------------------------------------------------------------------------------------------------------------------
+norm1 + modulation                         |   0.627     |  0.287  |   2.18    |  0.348,  0.329    |  0.428,  0.283
+to_q                                       |   0.351     |  0.165  |   2.12    |  0.356,  0.167    |  0.356,  0.166
+to_k                                       |   0.349     |  0.167  |   2.09    |  0.360,  0.166    |  0.354,  0.167
+to_v                                       |   0.369     |  0.166  |   2.22    |  0.378,  0.166    |  0.379,  0.166
+norm_q + rotary                            |   0.239     |  0.303  |   0.79    |  0.215,  0.244    |  0.224,  0.264
+norm_k + rotary                            |   0.240     |  0.302  |   0.80    |  0.218,  0.248    |  0.227,  0.273
+attention product + softmax (SDPA)         |   2.161     |  0.171  |  12.66    |  2.425,  0.168    |  4.592,  0.174
+attention output projection (to_out)       |   0.352     |  0.169  |   2.08    |  0.365,  0.165    |  0.366,  0.162
+first residual add                         |   0.480     |  0.237  |   2.02    |  0.540,  0.231    |  0.516,  0.214
+norm2 + modulation                         |   0.682     |  0.355  |   1.92    |  0.755,  0.347    |  0.684,  0.315
+ff first layer + activation (SwiGLU)       |   0.766     |  0.341  |   2.24    |  0.678,  0.299    |  0.806,  0.342
+ff second layer                            |   0.362     |  0.167  |   2.17    |  0.349,  0.165    |  0.416,  0.167
+second residual add                        |   0.434     |  0.206  |   2.11    |  0.475,  0.232    |  0.073,  0.071

@@ -568,3 +568,31 @@ After the table: step-value line (equal), then the control's forwards 3-6 (`cmp/
   `FIRST flash block0 steps:` and `ROWS flash block0 steps:` lines, send the table and a five-line reading to
   ltx-rt-mac (thread 099500074bcf7011 / 0793ab031d9dfae3), `ttp obligation progress o913`, book job 108's box hours.
   Then the step-value line (equal) and the control's forwards 3-6 once `cmp/OK-refend` exists.
+
+## State at 02:32 PST 12-14 (run 7302): block 0 step table written
+
+- Table: `tt-project/t1843/cmp/b0steps.txt` (copy), on blx04 `/home/smarton/fasth3/data/flash-drift/t1843/cmp/b0steps.txt`
+  sha256 ffb32715ce26892d660834bf0d0da240d834e4118f3616b955619c5864eae319 (`b0steps.json` beside it,
+  sha256 d925e8541a591a07e682735f2ef7c34fce823f11b253e460751da3773eb2d05a); on the box `$Q/cmp/b0steps.txt`.
+  Made by `b0cmp1843.py` (`--fp32 $Q/b0steps-fp32 --bf16 $Q/b0steps-bf16 --dev $Q/dev-b0steps/blocks-f1
+  --weights $Q/weights --out $Q/cmp/b0steps`), log `$Q/b0cmp.log`.
+- Table A (as run, video, ours vs fp32 | their bf16 vs fp32): input 0.166 | 0.166; norm1+mod 0.573 | 0.519; to_q
+  0.463 | 0.300; to_k 0.482 | 0.290; to_v 0.681 | 0.344 (first by the written rule: 1.98 x, +0.34 points); norm_q+rot
+  0.509 | 0.469; norm_k+rot 0.473 | 0.452; SDPA out 2.218 | 0.474 (4.7 x; text 2.58 | 0.58, audio 4.43 | 0.50);
+  to_out 2.006 | 0.439; first add 1.888 | 0.461; norm2+mod 1.580 | 0.925; ff1+act 3.190 | 1.505; ff2 2.682 | 1.309;
+  block out 2.753 | 0.832.
+- Table B (each op's own error: the authors' fp32 op on that side's own input, video, ours | their bf16): norm1+mod
+  0.627 | 0.287; to_q 0.351 | 0.165; to_k 0.349 | 0.167; to_v 0.369 | 0.166; norm_q+rot 0.239 | 0.303; norm_k+rot
+  0.240 | 0.302; SDPA 2.161 | 0.171 (12.7 x; text 2.43 | 0.17, audio 4.59 | 0.17); to_out 0.352 | 0.169; first add
+  0.480 | 0.237; norm2+mod 0.682 | 0.355; ff1+act 0.766 | 0.341; ff2 0.362 | 0.167; second add 0.434 | 0.206.
+- Reading: every op of ours but one has an own error about 2 x the authors' bf16 (the norm + rotary steps 0.8 x).
+  The one is the SDPA: `ttnn.transformer.ring_joint_scaled_dot_product_attention`,
+  models/tt_dit/models/transformers/minimax_h3/attention_minimax_h3.py:905, q/k/v bf16, compute kernel config
+  HiFi2, math_approx_mode False, fp32_dest_acc_en False (lines 349-354), SDPAProgramConfig q_chunk 256, k_chunk 512,
+  exp_approx_mode False (lines 558-565). The rule's first step, to_v, is the to_qkv matmul (ColParallelLinear,
+  attention_minimax_h3.py:817-830, bf16, HiFi2, math_approx_mode True, fp32_dest_acc_en True, packer_l1_acc True):
+  its own error 0.369 is the level of every device matmul here (to_out 0.352, ff2 0.362).
+- Route to the box dropped once at about 02:26 PST (port 2251 refused), back at the next try.
+- Next: FIRST / ROWS note lines, the note to ltx-rt-mac (path, sha256, five lines, no fix), obligation progress;
+  the order's weights check of to_qkv (job 108 saved only shape and dtype: one short broker job with a readback
+  hook, or a follow-up); the step-value line (equal); the control's forwards 3-6 once `$Q/cmp/OK-refend` exists.
