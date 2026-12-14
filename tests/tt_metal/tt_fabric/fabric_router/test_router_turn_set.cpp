@@ -263,13 +263,17 @@ TEST_F(RouterTurnSetTest, IntermeshVCDisabled_OnlyNorthSouthGetTheZSenderSlot) {
     }
 }
 
-TEST_F(RouterTurnSetTest, IntermeshVCDisabled_RejectsExpressRouting) {
-    EXPECT_ANY_THROW(router_vc_shape(
-        Topology::Torus,
-        RoutingDirection::N,
-        chip_with_z(EdgeCapability::INTERMESH),
-        ExpressAxis::Y,
-        &k_intermesh_vc_disabled));
+TEST_F(RouterTurnSetTest, IntermeshVCDisabled_ExpressBoundaryChipKeepsTheExpressWidth) {
+    // On an express mesh N and S keep the express VC0 width, whose Z producer slot (a chord's
+    // elsewhere) takes the boundary's landed packets.
+    for (const auto facing : {RoutingDirection::N, RoutingDirection::S}) {
+        const auto shape = router_vc_shape(
+            Topology::Torus, facing, chip_with_z(EdgeCapability::INTERMESH), ExpressAxis::Y, &k_intermesh_vc_disabled);
+        const auto z_slot = builder::get_downstream_sender_channel_for_vc(
+            true, 0, eth_chan_directions::Z, builder::routing_direction_to_eth_direction(facing));
+        EXPECT_EQ(shape.sender_counts[0], express_vc0_sender_count()) << "facing " << enchantum::to_string(facing);
+        EXPECT_GT(shape.sender_counts[0], z_slot) << "facing " << enchantum::to_string(facing);
+    }
 }
 
 // ============================================================================

@@ -51,12 +51,14 @@ ExpressInjectionPolicy::ExpressInjectionPolicy(
     const PerDirectionCapabilities& capabilities,
     ZPortRole chip_z_role,
     RoutingDirection egress,
-    EdgeCapability egress_capability) :
+    EdgeCapability egress_capability,
+    bool intermesh_vc_disabled) :
     queries_(queries),
     capabilities_(capabilities),
     chip_z_role_(chip_z_role),
     egress_(egress),
-    egress_capability_(egress_capability) {}
+    egress_capability_(egress_capability),
+    intermesh_vc_disabled_(intermesh_vc_disabled) {}
 
 bool ExpressInjectionPolicy::participates(uint32_t vc) const {
     // VC2 stays out of the derivation: the optional existing VC2 behavior is separate from the
@@ -82,8 +84,20 @@ bool ExpressInjectionPolicy::producer_is_injection(uint32_t vc, eth_chan_directi
     // and nothing is wired into a Z egress on a chip with no Z port), so a DOR-forbidden turn that
     // still reaches classify_producer_effect genuinely signals map/derivation disagreement, not a
     // correctly unwired slot.
-    if (!wires_into(
-            ingress, *ingress_capability, egress_, egress_capability_, chip_z_role_, queries_.express_axis, vc)) {
+    if (intermesh_vc_disabled_ && ingress == RoutingDirection::Z && *ingress_capability == EdgeCapability::INTERMESH) {
+        // With the inter-mesh VC off the Z boundary feeds N and S on VC0 (turn_set_for_router), where wires_into
+        // answers VC1 for a boundary producer.
+        if (vc != 0 || egress_ == RoutingDirection::Z || is_x_axis_direction(egress_, queries_.express_axis)) {
+            return false;
+        }
+    } else if (!wires_into(
+                   ingress,
+                   *ingress_capability,
+                   egress_,
+                   egress_capability_,
+                   chip_z_role_,
+                   queries_.express_axis,
+                   vc)) {
         return false;
     }
     return is_injection_effect(

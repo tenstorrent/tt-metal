@@ -137,7 +137,8 @@ void mark_ring_entries(ChannelGraph& cg, const WiringOptions& options, const Rin
         const bool express = options.express_axis.contains(port.node.mesh_id);
         const auto queries = express ? ring_queries(port.node) : ProtectedRingQueries{};
         const NonExpressInjectionPolicy non_express_policy(options.topology, facing);
-        const ExpressInjectionPolicy express_policy(queries, caps, z_role_of(caps), *port.direction, port.capability);
+        const ExpressInjectionPolicy express_policy(
+            queries, caps, z_role_of(caps), *port.direction, port.capability, options.vc_config.intermesh_vc_disabled);
         const InjectionPolicy& policy = express ? static_cast<const InjectionPolicy&>(express_policy)
                                                 : static_cast<const InjectionPolicy&>(non_express_policy);
         // no producer: the worker
