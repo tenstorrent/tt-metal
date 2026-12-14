@@ -1,4 +1,4 @@
-# t1913 state at 13:53 PST 12-14 (the worktree is on the land branch, so NOTES.md is not in it: `git show ttp/t1913-land-the-voice-encoder-s-one-matmul-prog:NOTES.md`)
+# t1913 state at 13:55 PST 12-14 (the worktree is on the land branch, so NOTES.md is not in it: `git show ttp/t1913-land-the-voice-encoder-s-one-matmul-prog:NOTES.md`)
 
 Done
 - device-five-case: pass. Broker jobs 330 (280 s) and 332 (361 s) on yyz2-d30u08, tag land1, F=1, serving's device set, head
@@ -8,16 +8,16 @@ Done
 - Rows: `land1.loc.jsonl` (root commit 7913ba9ee91a). Box-hours row of job 330 is written; check 332's and 335's.
 
 Running at hand-off
-- `ttp checks --detach --target origin/ltx-rt` on 866e64f2e43c (started 13:48 PST; it waited for a spill host or for blx04's
-  load to fall under 56). Result: `ttp checks --result tt-project/state/runs/7509`.
-- `push.sh` (the wait's on_pass_cmd): once the checks passed it starts `ttp push --detach` on the land branch, writes the marker
-  to `tt-project/state/runs/7509/t1913-push.log` and switches the worktree back to the task branch.
+- `ttp checks` passed on 866e64f2e43c at 13:54 PST (4 checks; `tt-project/state/runs/7509/checks.log`).
+- `ttp push --detach` to ltx-rt, started 13:54:41 PST by `push.sh`: marker
+  `tt-project/state/pushes/t1913-20261214-215441-2959999.json` (`ttp push --result <marker>`: 0 ended, 1 running; `--pushed`: 0 landed).
+  The first try (marker ...215419-2871648) was refused: the script had switched the worktree back to the task branch and the
+  push reads the worktree's head. The worktree now stays on the land branch until the push ended; then switch back.
 - Clip part: the same tag sent a third time as broker job 335 (13:49 PST; detached `t1913-job3`, rc in
   `tt-project/state/runs/7509/t1913-job3.rc`). Part 1 is done, so it runs only the LightX2V clip. It does not gate the landing.
 
 Next
-1. `cat tt-project/state/runs/7509/t1913-push.log`; no marker there: on the land branch run `ttp push --detach` by hand, switch back.
-   Then `ttp push --result <marker>` (0 landed, 1 running, 3 finished without pushing).
+1. `ttp push --result <marker> --pushed`; not landed: read the tail of the marker's `.log`. Then switch the worktree to the task branch.
 2. Read job 335: `t1913-job3.rc`, `broker/land1.rec`, `collect-land1.sh` (clip rows -> `land1.clip-rows.jsonl`). A failed clip:
    quote its last 20 log lines and first error line. tp-commit `broker/land1.*` and the rows again.
 3. After the landing: `ttp task FastH3 superseded 1909 <sha>`; `ttp note "landed: <sha> voice encoder projection, one matmul
