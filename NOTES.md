@@ -253,3 +253,10 @@ Next: (1) receipt reply `ttp note --reply 48d5642ba8048e7b`; (2) `ttp push --det
 - After-push steps done by tt-project/t1886/afterpush.sh (stamps in /home/smarton/fasth3/data/t1886/afterpush): `landed:` note, line 1 of LTX-RT-SERVE.txt moved from cfce12888e58, note to sulphur 3481d6f9559fbc5e (no key changes).
 - Receipt to ltx-rt-mac for its contract 48d5642ba8048e7b: note b4e32a3d0b1085fc. Tell-first: 2759250dd04c7014.
 - Nothing left for this task. Follow-ups are in the hand-off (Flash likeness under 0.68; the device encoder's bf16 error on a real voice; the first + last cell on the landing head only if ltx-rt-mac asks).
+
+## Acceptance after the landing, 06:35 PST 12-14 (run 7374)
+
+- The coordinator's 06:20 PST update (ltx-rt-mac's note 598c0015b02746e2: bucket rows before the landing) arrived at 06:22 PST as the push ended. The receipt b4e32a3d0b1085fc had said "about 06:45 PST unless you object"; the push started 06:17 PST (my error on the time).
+- Buckets from the saved parity tensors (tt-project/t1886/accept1886.py, root commit ef872a68ff22; rule in its header, 5 % per bucket, A bit-equal to B): pass, 0 of 68. Rows: /home/smarton/fasth3/data/t1886/par/accept.txt, accept.json.
+- Notes: receipt to ltx-rt-mac d9c24235c22df42c (reply to 598c0015b02746e2), landing tell 9b7ac54d9991c832 (reply to e507442db34a726d), `ROWS voice encode acceptance:` posted.
+- Left (follow-up in the hand-off): the F=8 shard-edge lengths (multiples of 76 hops) and B under 64 hops with the split on: two broker jobs, par0 then par.
