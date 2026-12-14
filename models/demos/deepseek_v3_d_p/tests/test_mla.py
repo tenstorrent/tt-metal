@@ -1602,26 +1602,21 @@ _NOPE_LAYER = 3
 # device's (scaled, absorbed, rotated) rows against the same rows computed on the host from the chunk's
 # input and its global positions; the mutation tests below must fail that comparison.
 _SSMAX_LEROPE_Q_GATE = "SSMax/LeRoPE query"
-# Worst head's relative error norm allowed, per part of the query. Clean device values are in the test's log.
+# Two clean 4x4 runs of the chunked cases at b17fed0a59a. Worst head relative error was 0.01372
+# for the absorbed query and 0.00964 for the rotated part.
 SSMAX_LEROPE_QUERY_MAX_REL_ERROR = 0.03
-# Accuracy bars per case against the CPU reference (_run_chunked_prefill's accuracy_bars): the attention output and the
-# KV cache's latent (k_nope) and rotated key (k_pe; none on the NoPE row). PCC is the structural gate and NRMSE the
-# precision gate, which the 0.98 PCC gate cannot see. The clean
-# values are bit-identical on repeat, across heads and on both 4x4 tray halves, so each bar is the case's worst clean
-# row with only the log's rounding as margin: its error (1 - PCC, NRMSE) rounded up to two significant digits; the clean
-# value is beside it (with the fitted scale measured then, after the NRMSE).
-# SSMax terms from chunk-local positions (the query gate's fault) also fail the output's NRMSE:
-# 0.050 (reduced), 0.114 (ml4).
+# Worst PCC and NRMSE per case across both runs. Each gate rounds the error (1 - PCC or NRMSE)
+# up to two significant digits. NoPE layers have no rotated key (k_pe).
 SSMAX_LEROPE_BARS = {
-    "reduced": {  # clean worst (rope, nope, metadata rows): PCC, NRMSE; scale
-        "output": dict(pcc_threshold=0.99951, nrmse_threshold=0.032),  # 0.999515, 0.03194, 1.00573 .. 1.00719
-        "k_nope": dict(pcc_threshold=0.999938, nrmse_threshold=0.012),  # 0.999939, 0.01128, 1.00167
-        "k_pe": dict(pcc_threshold=0.999947, nrmse_threshold=0.011),  # 0.999948, 0.01082, 1.00344
+    "reduced": {  # clean worst (rope, nope, metadata rows): PCC, NRMSE
+        "output": dict(pcc_threshold=0.99951, nrmse_threshold=0.032),  # 0.999515, 0.03193
+        "k_nope": dict(pcc_threshold=0.999938, nrmse_threshold=0.012),  # 0.999939, 0.01128
+        "k_pe": dict(pcc_threshold=0.999947, nrmse_threshold=0.011),  # 0.999948, 0.01082
     },
     "ml4": {
-        "output": dict(pcc_threshold=0.9986, nrmse_threshold=0.054),  # 0.998641, 0.05315, 1.00774
-        "k_nope": dict(pcc_threshold=0.999914, nrmse_threshold=0.014),  # 0.999915, 0.01364, 1.00157
-        "k_pe": dict(pcc_threshold=0.999919, nrmse_threshold=0.016),  # 0.999920, 0.01501, 1.00767
+        "output": dict(pcc_threshold=0.9986, nrmse_threshold=0.054),  # 0.998642, 0.05311
+        "k_nope": dict(pcc_threshold=0.999914, nrmse_threshold=0.014),  # 0.999915, 0.01364
+        "k_pe": dict(pcc_threshold=0.999919, nrmse_threshold=0.016),  # 0.999920, 0.01501
     },
 }
 
