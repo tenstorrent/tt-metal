@@ -892,3 +892,43 @@ NEXT (the wake after `ttp detach --check tt-project/state/runs/7146/end1770.rc`)
    next:`, reply to sulphur (`ttp note --reply 2d7faed7a749c5f4`, under 1000 characters, ending [Authored by AI]).
 3. `ttp machines change close 9900 --why "..."` once `end/GONE` exists; `ttp obligation receipt o772`; result.json
    `done`, `no_push`, `message` = the 10 s reference row and what it means for v1.3 against v1.2.
+
+## Run 7159 (task 1770), 12-14: the 243-frame reference is read; the task ends here
+
+The driver ran all stages (tt-project/state/runs/7146/end1770.log): render lxlong243b ended rc 0 at 19:27 PST 12-13
+(663.2 min), outputs fetched and equal to FILES.sha256 (19:30), ttproject note 00ba3048af69adb6, our folder on
+yyz2-c31u02 removed (19:31:03, end/GONE, end/ps.out lists no process of ours), Quad note b982579e508f0955, read done.
+
+The row (line B1, full range, bright end against the ex4 start picture at frames 8 / 24 / 96 / 120 / 194; seed 44,
+243 frames, 1344x768, 4 forwards; reader lx243.sh = dark96.py + darkL.py, encode libx264 crf 17 as task 1419):
+
+| clip | f8 | f24 | f96 | f120 | f194 | max | bar +2.0 |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| authors' code, v1.3, fp32 (CPU) | +1.05 | +0.70 | +0.93 | +0.47 | +0.70 | +1.05 | holds |
+| ours as served, seed 44 (tree 3dba04a274bc) | +2.10 | +2.10 | +2.45 | +2.33 | +2.33 | +2.45 | missed |
+| ours as served, seed 42 (no reference) | +3.49 | +3.73 | +4.66 | +4.66 | +4.54 | +4.66 | missed |
+
+Dark end of the reference: +0.12 / +0.00 / +0.12 / +0.00 / +0.23. Still pixels 84%. b1.txt: offset f0 -1.19,
+f8 -0.62, f24 -0.76, f96 -0.73, worst 1.19 (holds). Frames 0 and 194 looked at (look/f0.jpg, f194.jpg): the shop
+scene with hedgehog and rabbit, motion, background held. Start noise: made by our tree's call (noise1420.py), equal
+to the authors' draw (record.json `equals_authors_draw`).
+
+Reading:
+- The pass over 2.0 at 10 s is our port's, not the model's. Ours minus the authors' code at 10 s:
+  +1.05 / +1.40 / +1.52 / +1.86 / +1.63; at 4 s it was +0.94 / +0.93 / +1.52 (authors' VAE) and +1.16 / +1.05 / +1.63
+  (device decode). The authors' code itself rises about 1.2 to 1.75 from 4 s (-0.12 / -0.35 / -0.82) to 10 s and
+  holds; that rise plus the port's steady excess is what crosses 2.0 in ours.
+- So neither v1.2 nor "v1.3 only up to 8 s" follows from the model. v1.2 (holds on our tree, task 1757) stays the
+  fallback if the port fix is not built.
+- Change to try first, named and not made: the precision of the fold of v1.3's deltas (one bf16 stochastic rounding
+  of base + delta, turbo.py:239-240; needs code: fp32 weights for to_qkv / to_out / ff1 / ff2, a dtype entry in
+  `_transformer_spec`). Matmul fidelity is already tried on the device and is not the answer (arm a seed 44 +1.86
+  but seed 42 +4.66; arm a2 seed 44 +2.21, seed 42 +4.08).
+- Limits: one seed (44), one scene. A 243-frame reference of seed 42 costs about 11 h of 24 CPUs.
+- Message 5355: the hunt reopens only if the reference holds the bar on the hedgehog. It does. This task starts
+  nothing: the fold change is a follow-up in the hand-off for the coordinator and the owner's agent to take or drop.
+
+Sent: `ROWS swap next:` (note); sulphur af961786cb4c5230 (reply to 2d7faed7a749c5f4), `SENT swap next sulphur:`.
+Ledger 9900 closed. Nothing of ours is on yyz2-c31u02; nothing new starts there before Quad's free note.
+Files: /home/smarton/fasth3/data/t1740/lx243/ (rows.txt, b1.txt, dark96-ref.txt, ref-lx-n243-s44.mp4, in/, early/,
+end/, look/); ours /home/smarton/fasth3/data/t1740/swap/read/port-t1770lx-served*.txt.
