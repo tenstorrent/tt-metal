@@ -206,6 +206,11 @@ class TtQwen35PupPrefillRuntime:
     def set_layer_completion_sink(self, sink) -> None:
         self._sink = sink
 
+    def layer_ack_layers(self, global_count, local_count):
+        """``(global, local)`` layer-ack rows, widened by the MTP row (layer n) the last group acks: the runner sizes
+        the completion ring's per-chunk count from this, so without it a chunk's MTP ack overruns the trunk's n."""
+        return global_count + self.mtp_levels, local_count + self.mtp_levels
+
     def make_chunk_input(self, token_ids):
         """The chunk's tokens on device (the runner's H2D socket does this in serving; the harness calls it)."""
         ids = torch.as_tensor(token_ids, dtype=torch.int32).reshape(1, -1)

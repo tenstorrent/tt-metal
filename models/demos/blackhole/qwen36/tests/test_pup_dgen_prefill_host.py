@@ -421,6 +421,20 @@ def test_adapter_takes_the_mtp_level_from_the_runner(expect_error):
         a._serving_config(_params(mtp_levels=2))
 
 
+@pytest.mark.parametrize("mtp_levels", [0, 1])
+def test_layer_acks_count_the_mtp_row(mtp_levels):
+    """The runner's per-chunk completion count (published in the ring header, the d-gen engine retires a chunk on
+    it) covers the MTP row the last layer group acks as layer 32."""
+    from models.demos.blackhole.qwen36.tt.runners.runtime import TtQwen35PupPrefillRuntime
+    from models.demos.common.prefill.runners.layer_completion_layout import layer_completion_layout
+
+    rt = object.__new__(TtQwen35PupPrefillRuntime)
+    rt.mtp_levels = mtp_levels
+    extra = rt.layer_ack_layers(0, 0)[0]
+    layout = layer_completion_layout([(0, 32)], 0, extra_layers=extra)
+    assert layout.completions_per_chunk == layout.rank_record_count == 32 + mtp_levels
+
+
 def test_table_with_the_mtp_row():
     """MTP level 1: every config declares 33 layers; row 32 sits in the K / V configs at the attention layers' layout
     (the 9th K / V row of a slot), and in no GDN config."""
