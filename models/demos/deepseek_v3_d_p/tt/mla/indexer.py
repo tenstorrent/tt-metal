@@ -97,6 +97,14 @@ def index_keys_hadamard_rotated(config) -> bool:
     return getattr(config, "index_hadamard", True)
 
 
+def widen_probe_slot(slot):
+    """Widen BFP4 values exactly for the BFP8 scorer and sampled readback."""
+    # Three post-indexer hangs hit the BRISC write barrier on (11,0).
+    # Leave row zero, also used by the fused stem's ports, out of the PoC cast.
+    grid = ttnn.CoreRangeSet({ttnn.CoreRange(ttnn.CoreCoord(0, 1), ttnn.CoreCoord(9, 8))})
+    return ttnn.typecast(slot, ttnn.bfloat8_b, sub_core_grids=grid)
+
+
 def rotate_index_keys(config, keys: torch.Tensor) -> torch.Tensor:
     """``keys`` [..., index_head_dim] between the natural basis and the index cache's basis.
 
@@ -1175,7 +1183,7 @@ class TtIndexerBase:
             # the original score fidelity. Runtime slot selection needs a different path.
             assert metadata is None and self._use_fused_stem
             slot = k_local if independent_slots else k_local[cache_batch_idx : cache_batch_idx + 1, :, :, :]
-            k_local = ttnn.typecast(slot, ttnn.bfloat8_b) if slot.dtype == ttnn.bfloat4_b else slot
+            k_local = widen_probe_slot(slot) if slot.dtype == ttnn.bfloat4_b else slot
             cache_batch_idx = cache_layer_idx = 0
             score_layers = 1
         k_full = self.tt_ccl.get_indexer_ring_k_buffer(local_k=k_local, sp_axis=None)
