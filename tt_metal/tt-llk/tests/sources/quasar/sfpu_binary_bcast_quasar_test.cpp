@@ -94,6 +94,7 @@ void run_kernel(RUNTIME_PARAMETERS params)
 #include "llk_math_common.h"
 #include "llk_sfpu/ckernel_sfpu_binary_bcast.h"
 #include "llk_sfpu/llk_math_eltwise_binary_sfpu_macros.h"
+#include "llk_sfpu_common.h"
 #include "params.h"
 
 using namespace ckernel;
@@ -118,6 +119,9 @@ void run_kernel(RUNTIME_PARAMETERS params)
         ZONE_SCOPED("INIT")
         set_up_unpack_to_sfpu_to_pack_dest_dvalid_chain<dest_dvalid_client::SFPU>();
         _llk_math_srcAB_hw_configure_<is_fp32_dest_acc_en>(math_format, math_format);
+        // The bcast kernels address Dest with p_sfpu::sfpmem::DEFAULT, so the SFPU resolves the Dest
+        // width from ALU_ACC_CTRL_SFPU_Fp32_enabled. Without this the SFPU reads a 32-bit Dest as 16-bit.
+        _llk_sfpu_hw_configure_<is_fp32_dest_acc_en>();
         _llk_math_eltwise_sfpu_init_();
         PROFILER_SYNC();
     }
