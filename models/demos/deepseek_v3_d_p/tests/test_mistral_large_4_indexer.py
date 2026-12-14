@@ -147,10 +147,9 @@ def _config(case):
     return config, chunk
 
 
-def ml4_layer_config_weights(layer):
-    """(config, device weights) of `layer` at the model's dimensions, as this test runs it (the ML4 case): for the
-    sparse MLA perf gate's ML4 row (sparse_mla/perf_cases.py), which times the same layer."""
-    config, _ = _config("ml4")
+def ml4_layer_config_weights(layer, *, case="ml4"):
+    """Config and device weights for a sparse ML4 layer. The perf gate uses the full-size default."""
+    config, _ = _config(case)
     return config, _layer_weights(config, layer, seed=100 + layer)[1]
 
 
