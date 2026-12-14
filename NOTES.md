@@ -217,3 +217,41 @@ Next, in order:
 5. `ttp checks --target origin/ltx-rt` (detached), `ttp slop --diff bd5ff4ccf50e..HEAD`, the opus ponytail review of
    `git diff bd5ff4ccf50e..HEAD` (code commit d78d8d7873da + test eaa0554f42b6, df3bb4d17016), `tp-commit --check`,
    final result.json with `no_push`.
+
+## 03:50 PST 12-14: oracle read, rows delivered
+
+- Oracle `t1874-oracle2` ended rc 0. Table: blx04 `/home/smarton/fasth3/data/flash-drift/t1874/` (`rows.txt`,
+  `rows-cand2/rows.json`, the three `ctl.json`, both scripts); on the box `/mnt/raid/smarton/fasth3-t1874/rows-cand2/`.
+- Layout check passes: our V against the authors' bf16 V 0.532 / 0.583 / 0.825 % (condition / audio / video).
+  fp32 oracle against float64: at most 0.000122 %. Selected Q rows: 100 condition, 356 audio, 2017 video.
+- Rows (rel L2 %/max abs/PCC against the same-input fp32 oracle as condition | audio | video; then non-finite and
+  repeat; rel L2 % against the original call; against the authors' bf16 and fp32 results before to_out, c,a,v):
+
+```
+control                  | condition | audio | video | nonfin repeat | vs orig c,a,v | vs authors bf16 c,a,v | vs authors fp32 c,a,v
+legacy_bf16              | 2.050/ 0.9991/0.999813 | 2.670/ 0.6066/0.999645 | 2.047/ 0.4915/0.999795 | 0 equal | 2.294, 4.060, 1.512 | 2.552, 2.811, 2.203 | 2.510, 2.784, 2.153
+orig                     | 2.425/ 0.9920/0.999706 | 4.592/ 0.6038/0.999130 | 2.167/ 0.5179/0.999765 | 0 equal | 0.000, 0.000, 0.000 | 2.624, 4.471, 2.269 | 2.580, 4.431, 2.218
+stream_bf16              | 2.425/ 0.9920/0.999706 | 4.592/ 0.6038/0.999130 | 2.167/ 0.5179/0.999765 | 0 equal | 0.000, 0.000, 0.000 | 2.624, 4.471, 2.269 | 2.580, 4.431, 2.218
+legacy_fp32              | no result: 'RuntimeError: TT_THROW @ /home/smarton/fasth3/data/builds/a29b7b89691c/tt_metal/impl/program/program.cpp:2716:
+stream_bf16_hifi4        | 2.531/ 1.2820/0.999693 | 4.764/ 0.5882/0.999119 | 2.241/ 0.5251/0.999755 | 0 equal | 1.244, 0.988, 1.272 | 2.548, 4.616, 2.301 | 2.502, 4.573, 2.248
+legacy_bf16_hifi4        | 1.987/ 1.3061/0.999803 | 2.688/ 0.6144/0.999646 | 2.063/ 0.4923/0.999787 | 0 equal | 2.234, 3.775, 1.693 | 2.097, 2.744, 2.170 | 2.064, 2.702, 2.116
+legacy_fp32_hifi4        | no result: 'RuntimeError: TT_THROW @ /home/smarton/fasth3/data/builds/a29b7b89691c/tt_metal/impl/program/program.cpp:2716:
+stream_bf16_khalf        | 3.647/ 1.3254/0.999343 | 7.053/ 0.7032/0.998253 | 2.511/ 0.5173/0.999689 | 0 equal | 2.687, 4.658, 1.925 | 3.698, 6.850, 2.572 | 3.665, 6.806, 2.523
+legacy_bf16_khalf        | 2.074/ 0.9991/0.999811 | 2.642/ 0.6222/0.999651 | 2.016/ 0.4917/0.999802 | 0 equal | 2.268, 3.933, 1.551 | 2.593, 2.764, 2.183 | 2.549, 2.737, 2.131
+legacy_fp32_khalf        | 1.514/ 0.5689/0.999901 | 1.268/ 0.1300/0.999926 | 0.895/ 0.3070/0.999961 | 0 equal | 2.694, 4.758, 2.333 | 2.246, 1.600, 1.211 | 2.181, 1.581, 1.107
+stream_bf16_khalf_hifi4  | 3.807/ 1.5296/0.999318 | 7.275/ 0.7032/0.998236 | 2.623/ 0.5407/0.999678 | 0 equal | 2.978, 4.863, 2.208 | 3.734, 7.056, 2.646 | 3.699, 7.011, 2.596
+legacy_bf16_khalf_hifi4  | 1.969/ 1.3061/0.999806 | 2.704/ 0.6222/0.999649 | 2.025/ 0.4943/0.999795 | 0 equal | 2.184, 3.665, 1.714 | 2.108, 2.738, 2.141 | 2.077, 2.696, 2.085
+legacy_fp32_khalf_hifi4  | 1.105/ 0.3529/0.999948 | 1.176/ 0.1388/0.999945 | 0.943/ 0.2890/0.999967 | 0 equal | 2.493, 4.322, 2.361 | 1.371, 1.218, 1.099 | 1.333, 1.143, 0.971
+```
+
+- Authors' bf16 against authors' fp32 (their own inputs): 0.583 / 0.503 / 0.474 %.
+- Reading (a matched-input comparison of one op; no single operator is named as the cause and no share of the final
+  error goes to bf16; a local gain is not model quality; no fix proposed): forced legacy at bf16 storage is closer
+  to the oracle than streaming at the same chunk and fidelity, most on audio rows (4.592 -> 2.670 %), little on
+  condition (2.425 -> 2.050) and video (2.167 -> 2.047); to the authors' bf16 result audio 4.471 -> 2.811,
+  condition 2.624 -> 2.552, video 2.269 -> 2.203. The precision bundle (legacy bf16 -> legacy fp32, k 256 only)
+  goes further: 2.074 / 2.642 / 2.016 -> 1.514 / 1.268 / 0.895. Streaming moves with the k chunk (k 256: 3.647 /
+  7.053 / 2.511), legacy does not. fp32 legacy still stands 0.9-1.5 % from the oracle.
+- Ponytail review (opus, fresh context): pass; two nits (the sink refusal at
+  ring_joint_sdpa_device_operation.cpp:763 cannot fire because the check at L630 refuses first; the other-op
+  refusal is tested on plain SDPA only). `ttp slop`: nothing in the repo change. Order o931 acked (not this task).
