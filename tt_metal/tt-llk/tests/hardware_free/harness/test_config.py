@@ -907,7 +907,14 @@ def test_a_constant_no_trisc_uses_reuses_the_trisc(build_trisc, tmp_path):
         (BuildMode.PRODUCE, "", "1", CoverageBuild.No, True),
         (BuildMode.DEFAULT, "", "1", CoverageBuild.No, True),
         (BuildMode.CONSUME, "", "1", CoverageBuild.No, False),
-        (BuildMode.PRODUCE, "-save-temps=obj", "1", CoverageBuild.No, False),
+        # disable address error as -save-temps macro expansion makes it trigger
+        (
+            BuildMode.PRODUCE,
+            "-save-temps=obj  -Wno-error=address",
+            "1",
+            CoverageBuild.No,
+            False,
+        ),
         (BuildMode.PRODUCE, "", "0", CoverageBuild.No, False),
         (BuildMode.PRODUCE, "", "1", CoverageBuild.Yes, False),
     ],

@@ -42,6 +42,10 @@ ALWI void reduce_partial_statistics(
         // Publish the sum identity without asking the reduction helper to read zero rows.
         output.reserve_back(1);
         fill_tile_init();
+#ifdef ARCH_QUASAR
+        // Raw pack_tile below; Quasar's pack_tile writes to the DFB the last pack init set up.
+        pack_init(output_id);
+#endif
         tile_regs_acquire();
         fill_tile(0, 0.0f);
         tile_regs_commit();
@@ -59,6 +63,16 @@ ALWI void reduce_partial_statistics(
             ckl::ReduceInputPolicy::NoWaitNoPop,
             ckl::ReduceDataFormatReconfigMode::NONE>(input, scaler, output, ckl::ReduceInputBlockShape::of(rows, cols));
     }
+}
+
+// Copies a group's statistic tile into an output CB, from which the writer stores the mean/rstd outputs.
+template <uint32_t stat_id, uint32_t out_id>
+void copy_stat_for_writer(DataflowBuffer& stat) {
+    DataflowBuffer out(out_id);
+    ckl::eltwise_chain(
+        ckl::IterationShape::one_tile(),
+        ckl::CopyTile<ckl::input(stat_id, ckl::WaitPolicy::None, ckl::PopPolicy::None)>{stat},
+        ckl::PackTile<ckl::output(out_id)>{out});
 }
 
 void kernel_main() {
@@ -488,6 +502,11 @@ void kernel_main() {
                 } else {
                     mul_bcast_rows_init(dfb_input_id, dfb_input_mask_id);
                 }
+#ifdef ARCH_QUASAR
+                // The packs below are raw pack_tile calls, and Quasar's pack_tile writes to the DFB the last
+                // pack init set up (the previous out-block's reduce set it to dfb_ex_partial).
+                pack_init(dfb_x_id);
+#endif
                 dfb_x.reserve_back(static_cast<uint16_t>(out_block_hw_normal));
                 for (std::uint32_t i = 0; i < out_block_h_actual; ++i) {
                     // Row-masked set on the batch's final row-tile, so the padding contributes
@@ -638,6 +657,10 @@ void kernel_main() {
                 } else {
                     mul_bcast_rows_init(dfb_xmm_id, dfb_input_mask_id);
                 }
+#ifdef ARCH_QUASAR
+                // Raw pack_tile calls below; the sub above left the packer set up for dfb_xmm.
+                pack_init(dfb_x_id);
+#endif
                 dfb_x.reserve_back(static_cast<uint16_t>(out_block_hw_normal));
                 dfb_xmm.wait_front(static_cast<uint16_t>(out_block_hw_normal));
                 for (std::uint32_t i = 0; i < out_block_h_actual; i++) {
@@ -1089,6 +1112,12 @@ void kernel_main() {
                     index_g_offset += block_w_minus_two;
                 }
             }
+#ifdef MEAN_OUT
+            copy_stat_for_writer<dfb_ex_global_id, dfb::mean_out>(dfb_ex_global);
+#endif
+#ifdef RSTD_OUT
+            copy_stat_for_writer<dfb_ex2pe_id, dfb::rstd_out>(dfb_ex2pe);
+#endif
             dfb_ex_global.pop_front(1);
             dfb_ex2pe.pop_front(1);
             dfb_input_mask.pop_front(mask_tiles_per_group);

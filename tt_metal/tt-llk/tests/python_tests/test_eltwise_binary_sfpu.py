@@ -3265,3 +3265,112 @@ def test_eltwise_binary_sfpu_bcast_col_nonfinite_ignored_columns(
         src_B_override=_column_vector_with_nonfinite_ignored_columns(),
         **run_kwargs,
     )
+
+
+# =============================================================================
+# Shallow depth
+# =============================================================================
+# The family sweeps above fill Dest. [64, 32] is one in0/in1 pair: one result tile, production
+# depth 1, and two operand tiles, the tile_cnt of the Quasar twins. [128, 32] is two pairs:
+# sharded depth 2. Shared with perf_eltwise_binary_sfpu.py.
+SHALLOW_DIMENSIONS = [[64, 32], [128, 32]]
+_SHALLOW_FLOAT_FORMATS = input_output_formats(
+    [DataFormat.Float16_b, DataFormat.Float32], same=True
+)
+
+FLOAT_SHALLOW_SWEEP = dict(
+    formats=_SHALLOW_FLOAT_FORMATS,
+    broadcast_type=[LlkBroadcastType.None_],
+    mathop=[
+        MathOperation.SfpuElwadd,
+        MathOperation.SfpuElwmul,
+        MathOperation.SfpuCopyDest,
+    ],
+    dest_acc=[DestAccumulation.No, DestAccumulation.Yes],
+    input_dimensions=SHALLOW_DIMENSIONS,
+)
+DIV_SHALLOW_SWEEP = dict(
+    formats=_SHALLOW_FLOAT_FORMATS,
+    dest_acc=[DestAccumulation.No, DestAccumulation.Yes],
+    input_dimensions=SHALLOW_DIMENSIONS,
+)
+ATAN2_SHALLOW_SWEEP = dict(
+    formats=_SHALLOW_FLOAT_FORMATS,
+    mathop=[MathOperation.SfpuAtan2],
+    dest_acc=[DestAccumulation.No, DestAccumulation.Yes],
+    input_dimensions=SHALLOW_DIMENSIONS,
+)
+MAX_MIN_SHALLOW_SWEEP = dict(
+    formats=_SHALLOW_FLOAT_FORMATS,
+    mathop=[MathOperation.SfpuBinaryMax, MathOperation.SfpuBinaryMin],
+    dest_acc=[DestAccumulation.No, DestAccumulation.Yes],
+    input_dimensions=SHALLOW_DIMENSIONS,
+)
+# The Int32 ops of the Quasar int sweep, without Gcd and Lcm.
+INT_SHALLOW_SWEEP = dict(
+    formats=input_output_formats([DataFormat.Int32]),
+    mathop=[
+        MathOperation.SfpuElwadd,
+        MathOperation.SfpuMulInt32,
+        MathOperation.SfpuElwLt,
+        MathOperation.SfpuElwGt,
+        MathOperation.SfpuElwLe,
+        MathOperation.SfpuElwGe,
+        MathOperation.SfpuCopyDest,
+    ],
+    dest_acc=[DestAccumulation.Yes],
+    input_dimensions=SHALLOW_DIMENSIONS,
+)
+
+
+@parametrize(**FLOAT_SHALLOW_SWEEP)
+def test_eltwise_binary_sfpu_float_shallow(
+    formats, dest_acc, mathop, broadcast_type, input_dimensions, **run_kwargs
+):
+    test_eltwise_binary_sfpu_float(
+        formats,
+        dest_acc,
+        mathop,
+        broadcast_type,
+        input_dimensions=input_dimensions,
+        **run_kwargs,
+    )
+
+
+@parametrize(**DIV_SHALLOW_SWEEP)
+def test_eltwise_binary_sfpu_div_shallow(
+    formats, dest_acc, input_dimensions, **run_kwargs
+):
+    test_eltwise_binary_sfpu_div(
+        formats, dest_acc, input_dimensions=input_dimensions, **run_kwargs
+    )
+
+
+@parametrize(**ATAN2_SHALLOW_SWEEP)
+def test_eltwise_binary_sfpu_atan2_shallow(
+    formats, dest_acc, mathop, input_dimensions, **run_kwargs
+):
+    test_eltwise_binary_sfpu_atan2(
+        formats, dest_acc, mathop, input_dimensions=input_dimensions, **run_kwargs
+    )
+
+
+@parametrize(**MAX_MIN_SHALLOW_SWEEP)
+def test_eltwise_binary_sfpu_max_min_shallow(
+    formats, dest_acc, mathop, input_dimensions, **run_kwargs
+):
+    # Skip here as well as in the wrapped driver: the accuracy-budget gate reads each
+    # driver's own source for its skip predicates.
+    skip_if_32bit_input_without_dest_acc(formats, dest_acc)
+    test_eltwise_binary_sfpu_float_extended(
+        formats, dest_acc, mathop, input_dimensions=input_dimensions, **run_kwargs
+    )
+
+
+@parametrize(**INT_SHALLOW_SWEEP)
+def test_eltwise_binary_sfpu_int_shallow(
+    formats, dest_acc, mathop, input_dimensions, **run_kwargs
+):
+    test_eltwise_binary_sfpu_int(
+        formats, dest_acc, mathop, input_dimensions=input_dimensions, **run_kwargs
+    )

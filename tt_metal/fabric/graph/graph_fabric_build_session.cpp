@@ -12,7 +12,7 @@
 #include <enchantum/enchantum.hpp>
 
 #include <tt-logger/tt-logger.hpp>
-#include <tt-metalium/experimental/fabric/control_plane.hpp>
+#include "tt_metal/fabric/control_plane.hpp"
 #include <tt_stl/assert.hpp>
 
 #include "fabric_graph_inputs.hpp"
@@ -191,11 +191,12 @@ GraphFabricBuildSession::GraphFabricBuildSession(FabricContext& fabric_context) 
             enchantum::to_string(topology));
         const bool vc2_forwards = fabric_context.get_builder_context().get_intermesh_vc_config().vc2_forwards;
         if (vc2_forwards) {
-            domain_ports = ports_from_domain_links(
-                fabric_context.get_inter_domain_mesh().vc2_links, mgd_ports, control_plane.get_mesh_graph());
+            const auto& domain = fabric_context.get_inter_domain_mesh();
+            domain_ports = ports_from_domain_links(domain.vc2_links, mgd_ports, control_plane.get_mesh_graph());
             for (const auto& p : domain_ports) {
                 ports.push_back(p.port);
             }
+            ports = on_vc2_planes(ports, domain, control_plane.get_domain_routing_plane_count());
         }
         perimeter_ = fabric_perimeter(fabric_context, vc2_forwards);
         const auto down =
@@ -257,7 +258,7 @@ GraphFabricBuildSession::GraphFabricBuildSession(FabricContext& fabric_context) 
         .wrap_around_meshes = wrap_around_meshes};
     if (options.vc_config.vc2_forwards) {
         const auto& domain = fabric_context.get_inter_domain_mesh();
-        check_vc2_planes(ports, domain);
+        check_vc2_planes(ports, domain, control_plane.get_domain_routing_plane_count());
         options.vc2_directions = vc2_directions(ports, domain);
         for (const auto& [node, chip] : domain.domain_chip) {
             log_info(tt::LogFabric, "fabric graph: VC2 domain chip {} is {}", chip, node);
