@@ -411,3 +411,36 @@ Next steps at each wake (probe1792.sh says which rows are ready):
 5. At the end: CARD / MISSING / verdict / gap / reconcile / sources / conclusion lines, receipts for o879, o893, o900,
    removal of the task's folders on both boxes, close ledger #10053, #10096, #10140, #10183.
 Voice compare (update 18:55 PST): not staged, it needs a task with its own budget (follow-up in the hand-off).
+
+## 21:27 PST 12-13 (run 7194): updates of 20:55, 21:10 and 21:20 PST; new render order
+
+Updates: (20:55) the voice run is task 1841's, nothing staged here; commit scripts with tp-commit; at the last hand-off
+one note to Quad that nothing of FastH3 names yyz2-c21u08 (`SENT quad c21u08: <note id>`); budget 130. (21:10) the cause
+of the drift is first priority: task 1843 pins the block and runs the authors' 6-step bf16 control on yyz2-d30u08; the
+6-step bf16 control is dropped here, the 4-step one kept, once; each compare is noted the minute it is in. (21:20) a
+compare or relay step waits at most 5 min for `ttp lock --cpu`, then runs without the lock at nice 19, with a note.
+
+Done 21:16-21:25 PST:
+- yyz2-c21u08: `after1792.sh` (pid 2411280) and `tail1792.sh` (pid 602978) stopped by pid; `bin/mid1792.sh` (pid 4073892,
+  sha256 a5b59564...) waits for the running queue (4-step text fp32, forward 4 at block 16 at 21:19 PST), then, only on
+  queue rc 0, runs the 4-step text bf16 control (ends it if under 12 blocks of forward 1 in 20 min, or at 00:30 PST
+  12-14), then removes `defer` and runs `JOBS=fl:6 queue1792.sh` (6-step first + last fp32, about 3 h). A pause (rc 75)
+  writes 75 to `detach/queue.rc`; resume: `echo 0 > detach/queue.rc`, start `bin/mid1792.sh` again. The change ran over
+  ssh without the box lock (tt-buddy's broker install held it; noted).
+- yyz2-d35u02: `text:4` added to `defer`, so the queue's bf16 entry exits 0 without a render. 4-step first + last fp32
+  there: forward 1 saved 21:17 PST, about 58 min a forward, DONE about 00:15 PST 12-14.
+- Local (run 7194): `watch1792` and `relay1792` restarted with the changed scripts (logs and rc in
+  `tt-project/state/runs/7194/`); the earlier ones (runs 7104, 7165) stopped with `ttp detach --stop`.
+  Watcher: new cases `text4bf16f2` (the bf16 control has 2 forwards: `rows/text4bf16f2.cmpref.txt`) and `text4bf16`
+  (it ended: `rows/text4bf16.cmpref.txt`); `CMPREF {json}` a forward = authors' bf16 against authors' fp32.
+  Read: forward 2 velocity PCC about 0.95 means the number format explains our 0.9503; about 0.999 means our port.
+- Probe: `bash tt-project/t1792/probe1792.sh tt-project/state/runs/7194/watch1792.rc`.
+
+Times told (DUE note 21:25 PST): 4-step text rows about 21:50 PST; bf16 forward 2 about 22:40, end about 23:40 PST;
+4-step first + last rows about 00:50 PST 12-14 (o900 due 02:00); 6-step first + last rows about 03:00 PST (o879 due 04:15).
+Obligation progress filed 21:26 PST for o879 and o900.
+
+Next step at each wake (the probe names the case): as in the section above; bf16 cases: post
+`ROWS authors bf16 vs authors fp32 (4-step text): velocity PCC f1..fN | latent after` and the one-line reading for the
+drift (tell task 1843 by the note). At the end also: Quad note (c21u08), remove the task folders on both boxes, close
+ledger #10053, #10096, #10140, #10183.

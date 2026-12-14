@@ -3,7 +3,7 @@
 # Exit 0 when rows of a case are made and not yet read by a model run (rows/<case>.made without rows/<case>.read),
 # when the box's render queue failed, or when the watcher (watch1792) ended; else 1 with one fixed line.
 D=/home/smarton/fasth3/data/flash-authors-ref/rows
-for c in text fl text4 fl4 text4bf16; do
+for c in text fl text4 fl4 text4bf16f2 text4bf16; do
   if [ -e $D/$c.made ] && [ ! -e $D/$c.read ]; then echo "rows of $c are made: read them"; exit 0; fi
 done
 [ ! -e $D/queue2.failed ] || [ -e $D/queue2.read ] || { echo "the second queue (yyz2-d35u02) or its relay failed: $(cat $D/queue2.failed)"; exit 0; }
