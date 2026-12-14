@@ -28,3 +28,12 @@ Added:
 - Task 1846: once on ltx-rt.
 
 rows/ = /home/smarton/fasth3/data/flash-authors-ref/rows/; cmp/ = /home/smarton/fasth3/data/flash-drift/t1843/cmp/.
+
+## 00:53 PST 12-14: sent and handed off
+
+- Update 1 went to ltx-rt-mac as reply 26219f1702a181f9 on thread a63c65cbf6b9ebc4 (text: tmp/note1.txt, 3,910 characters stored).
+- Hand-off: done, with a `continue:` follow-up for update 2. Nothing new had arrived at 00:52 PST
+  (no rows/fl4* file, no cmp/T-f2-dev-vs-afp32.txt, ltx-rt tip still bd5ff4ccf50e).
+- Next step for update 2: when one of the files of the "Not arrived" list exists, add its rows to both copies of the
+  file with lines starting "measured HH:MM", move the matching "Still to come" and missing-list lines, commit with
+  tp-commit and reply on the thread.

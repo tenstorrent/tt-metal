@@ -1,0 +1,34 @@
+The Flash hand-over file has update 1 (00:50 PST 12-14): /home/smarton/fasth3/private/flash-handover/FLASH-HANDOVER.md on blx04. New lines start with "measured 00:50", "guess 00:50" or "not found 00:50". The rows that arrived:
+
+1. The ltx-rt tip is now https://github.com/tenstorrent/tt-metal/commit/bd5ff4ccf50eb7234ecdc47f401e9c4c3e2b77ae (task #1856, on ltx-rt 00:31 PST): RoPE tables built once per new clip shape, in the base pipeline file, no new key, 9 of 9 clip pairs byte-equal (broker job 066, yyz2-d30u08). Rebase candidates onto it. task #1846 is still queued, not begun.
+The build key is unchanged: 7521c0d87053.
+
+2. Ours against the authors' own bf16 run, 4-step text, seed 42 (task #1792; ours on the device of yyz2-c21u08, tree 46dfa072d6a5; rows/text4-vs-bf16-forwards.txt). Video velocity PCC by forward 0.9978 0.9266 0.9328 0.9155 (relative error 6.47 38.26 36.47 40.86 %); latent after forwards 1-4: 1.0000 0.9904 0.9051 0.8780. Against their fp32 our final latent is 0.8757, and their bf16 is 0.050 from their fp32. So nearly all of our distance is the port's own. The earlier line "bf16 explains about 40 %" is withdrawn.
+
+3. Flicker of still areas on the same three clips, grey levels, ratio to the authors' fp32 in brackets; still blocks picked from the fp32 clip / from all three / each clip's own (rows/bf16-flicker/).
+No codec loss: fp32 0.534 / 0.585 / 0.534; their bf16 0.587 (1.10) / 0.596 (1.02) / 0.549 (1.03); ours 0.693 (1.30) / 0.621 (1.06) / 0.596 (1.12).
+On our export's encode (crf 20): fp32 0.109 / 0.136 / 0.109; bf16 0.134 (1.23) / 0.130 (0.96) / 0.105 (0.97); ours 0.229 (2.11) / 0.170 (1.25) / 0.156 (1.44).
+bf16 alone gives a quarter to a third of our extra flicker.
+
+4. bf16 bisect by module group (task #1859; authors' code at dc67ea77 on the CPU of yyz2-c21u08, seed 42; a small clip of 192x320, 22 frames, 420 picture tokens, not the 10 s case; rows/bisect-bf16-groups.md). One group in bf16, the rest fp32. Video velocity error at forward 1 / forward 2 on its own latent / forward 2 on the fp32 latent, in %:
+control (their bf16 run) 2.49 / 7.39 / 4.80
+token stream between blocks 2.12 / 6.02 / 2.37
+attention 1.66 / 5.18 / 3.45
+norms 1.19 / 2.76 / 1.57
+feed-forward 0.67 / 2.34 / 1.53
+context embedder + token refiner 0.56 / 1.41 / 0.46
+proj_in 0.48 / 1.71 / 1.06
+proj_out 0.19 / 0.22 / 0.20
+time embedders (fp32 in the control) 9.50 / 15.34 / 11.67
+The groups combine like independent noise; no pair interacts. It stopped on its stop rule after 10 arms: the norm split, the larger clip and the full size were not run.
+
+5. task #1851 (done): to_qkv (6,6,16) 8.095 s and to_out (8,8,8) 8.160 s for the 4 forwards, both byte-equal, against 8.079-8.164 s as served (broker job 032, yyz2-c21u08, seeds 42 and 44). No gain, nothing lands.
+
+6. task #1843's forward-1 per-block table and block 0 input table are its own notes c9c70816f1d40058 and d8b917cb2f2d2131 on this thread; the file only points to them.
+
+Not arrived:
+- Hedgehog first + last rows (task #1792). The authors' 4-step render is held in its decode on yyz2-d35u02 until 01:20 PST at the latest. Guess: latent rows 01:20-01:35, clip and flicker rows 02:15-02:30, 6-step rows 04:15-04:30 PST.
+- task #1841: no compare row. Arm B is at block 20 of 50 of forward 1 (guess: 03:20 PST). Arm A moved to yyz2-d26u08 and has not started (guess: full run 09:45 PST). Read from the authors' code: the CLI refuses a start or last picture together with references (cli.py:206-209); reference sound rows are never noised (schedule.py:70).
+
+rows/ = /home/smarton/fasth3/data/flash-authors-ref/rows/ on blx04. The next rows go into the file and onto this thread as they land.
+[Authored by AI]
