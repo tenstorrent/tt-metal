@@ -221,6 +221,10 @@ class LlamaConfig:
         """The HuggingFace conversion spec for a Llama built from this config."""
         return hf_spec(self, parameter_names)
 
+    def patch_hf_config(self, hf_config: dict) -> None:
+        """Keep a copied Llama ``config.json`` consistent with weights exported from this config."""
+        patch_hf_config(self, hf_config)
+
 
 class Llama(AbstractModuleBase):
     """Llama decoder-only transformer (Python implementation)."""
@@ -439,7 +443,7 @@ class Llama(AbstractModuleBase):
         return hf_spec(self.config, self.parameters() if parameter_names is None else parameter_names)
 
 
-from .safetensors_loader import hf_layout, hf_spec, load_from_safetensors
+from .safetensors_loader import hf_layout, hf_spec, load_from_safetensors, patch_hf_config
 from .flops import calculate_flops_per_token
 
 __all__ = [

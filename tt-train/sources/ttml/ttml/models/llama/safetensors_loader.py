@@ -11,7 +11,7 @@ from contextlib import ExitStack
 from collections import Counter
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Iterable, Iterator, Sequence
+from typing import Any, Iterable, Iterator, Sequence
 
 import numpy as np
 from safetensors import safe_open
@@ -445,8 +445,8 @@ def hf_layout(config: LlamaConfig, parameter_names: Iterable[str] | None = None)
     (``qkv_linear`` q, k and v; ``w_gate_up`` gate and up), q and k rows are in TTML's RoPE order, and a tied
     embedding appears once. Shapes are HF's, which a canonical parameter matches: no TP interleave, no vocab padding.
     No model is needed, so the layout serves a dcp checkpoint as well as a live model. *parameter_names* only decides
-    which of the tied names (``Llama/fc/weight``, ``Llama/tok_emb/weight``) the embedding goes by; by default the
-    model's own.
+    which of the tied names (``Llama/fc/weight``, ``Llama/tok_emb/weight``) the embedding goes by; when omitted it
+    defaults to ``{"Llama/fc/weight"}`` (``Llama.hf_layout()`` passes the model's own parameter names).
     """
     if isinstance(parameter_names, (str, bytes)):
         raise TypeError(f"parameter_names must be an iterable of parameter names, not {type(parameter_names).__name__}")
@@ -464,6 +464,32 @@ def hf_layout(config: LlamaConfig, parameter_names: Iterable[str] | None = None)
     }
 
 
+def patch_hf_config(config: LlamaConfig, hf_config: dict[str, Any]) -> None:
+    """Keep a copied Llama ``config.json`` consistent with the exported model weights."""
+    tied = config.weight_tying == WeightTyingType.Enabled
+    if tied and hf_config.get("tie_word_embeddings") is not True:
+        hf_config["tie_word_embeddings"] = True
+    elif not tied and hf_config.get("tie_word_embeddings") is True:
+        hf_config["tie_word_embeddings"] = False
+    intermediate_size = config.intermediate_size or compute_swiglu_intermediate_size(config.hidden_size)
+    head_dim = config.hidden_size // config.num_attention_heads
+    for key, value in (
+        ("vocab_size", config.vocab_size),
+        ("hidden_size", config.hidden_size),
+        ("num_hidden_layers", config.num_hidden_layers),
+        ("num_attention_heads", config.num_attention_heads),
+        ("num_key_value_heads", config.num_key_value_heads),
+        ("intermediate_size", intermediate_size),
+    ):
+        if hf_config.get(key) != value:
+            hf_config[key] = value
+    if "head_dim" in hf_config and hf_config["head_dim"] != head_dim:
+        hf_config["head_dim"] = head_dim
+
+
 def hf_spec(config: LlamaConfig, parameter_names: Iterable[str] | None = None) -> HfSpec:
     """The HuggingFace conversion spec for a Llama built from *config*."""
-    return HfSpec(layout=hf_layout(config, parameter_names))
+    return HfSpec(
+        layout=hf_layout(config, parameter_names),
+        patch_hf_config=lambda hf_cfg: patch_hf_config(config, hf_cfg),
+    )
