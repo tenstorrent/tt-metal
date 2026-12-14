@@ -75,6 +75,7 @@ planner::PlanInputs pf_plan_inputs(const AtenMmParams& attrs, const AtenMmInputs
     in.transpose_a = attrs.transpose_a;
     in.transpose_b = attrs.transpose_b;
     in.has_bias = t.bias.has_value();
+    in.has_residual = t.residual.has_value();
     in.tile_a = static_cast<uint32_t>(t.a.buffer()->page_size());
     in.tile_b = static_cast<uint32_t>(t.b.buffer()->page_size());
     in.tile_out = static_cast<uint32_t>(output.buffer()->page_size());

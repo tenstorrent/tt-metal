@@ -943,6 +943,15 @@ struct Solver {
     // 148 -> 143 / 147 -> 105, 512 x 8192 x 3072 277 -> 260 / 252, 4096 x 4096 x 1024 HiFi2 214 -> 173; it stays on
     // the reader where one intake is faster: 512 x 14336 x 4096 550 -> 614 / 571, 512 x 4096 x 14336 559 -> 637).
     bool kstream_b_ring_on_writer(i64 bm, i64 bn, const KStreamPlan& kp) const {
+        // With a residual the ring stays on the reader unless the block packs its output in its last K window (the
+        // factory's last_window_epilogue: single wave, LAST_WINDOW_EPILOGUE_MIN_TILES tiles or more): the writer's B
+        // ring with the separate downcast's residual hangs (2026-12-14, bfloat16 [128, 4096] x [4096, 1024] with a
+        // residual: (1, 3) on 4 x 11 with the ring on the writer; on the reader it runs, PCC 1.0), the last-window
+        // epilogue's runs (BGE-M3's down projection at HiFi2, (13, 3), linear_add).
+        if (in.has_residual &&
+            !(kp.m_subblocks * kp.n_subblocks == 1 && bm * bn >= static_cast<i64>(LAST_WINDOW_EPILOGUE_MIN_TILES))) {
+            return false;
+        }
         if (tile_b < tile_a) {
             return true;
         }
@@ -1491,6 +1500,7 @@ bool PlanInputs::operator<(const PlanInputs& o) const {
             x.transpose_a,
             x.transpose_b,
             x.has_bias,
+            x.has_residual,
             x.tile_a,
             x.tile_b,
             x.tile_out,
