@@ -69,3 +69,29 @@ Exact next step:
 4. Then: FIRST note, clips (exp1842.sh pattern on the box), copy back meta, sums, logs, clips; packet README; reads
    (ROWS note); decode split (authors' VAE on yyz2-d26u08, at most 16 threads, nice 19); CPU reference (five commands
    above); notes to ltx-rt-mac; the one sulphur note if not sent.
+
+## 02:10 PST 12-14 (run 7286, after compaction 8: hand-off state)
+
+- Staging ended `STAGED-OK` at 02:08 PST (kit and tree bd5ff4ccf50e on yyz2-d30u08, sums ok, `collect` of v6 and t6 rc 0).
+- Chain started detached at 02:09 PST: `ttp detach chain1870 ... -- bash tt-project/t1870/chain1870.sh` (pid 2851821),
+  arms v6 t6 v4 t4 p6, one broker job each (try a, then b on code 7). Check:
+  `tt-project/harness/bin/ttp detach --check tt-project/state/runs/7286/chain1870.rc`. Log: `tt-project/t1870/broker/chain.log`,
+  per try `broker/<arm><try>.run.log` and `.rcseen`. A relaunch of chain1870.sh skips finished arms.
+- The one question to sulphur went at 02:05 PST (note adcd94c29b43fe61; an earlier progress line says 02:08, wrong).
+- Decode-split reply on ltx-rt-mac's thread: note a12a9194938a79ba (02:03 PST). Promised: sums about 03:30 PST, rows by 08:00 PST.
+- Order o927 (msg 5751) is for task 1843: nothing changed here for it.
+
+### Next wake, in order
+1. Read `broker/chain.log`; for a failed arm the first error and last 20 lines of `broker/<tag>.run.log` and on the box
+   `$Q/out/<arm>/run-<epoch>.log` (Q=/mnt/raid/smarton/fasth3-d30u08/t1870). rc 6 = driver failed (hooks never ran before).
+2. `ttp note "FIRST flash fl voice: ..."`; send ltx-rt-mac (reply on 3c373ad3c8779f4c) the sha256 of v6 and t6:
+   `dump/vae-latent.npy`, `dump/vae-rgb-raw.npy`, `s42/frames.yuv`, the MP4 (from `$Q/out/SHA256SUMS` and `dump/decode-split.json`).
+3. Export clips on the box (exp1842.sh pattern), copy back meta, sums, logs, clips; build the packet folder
+   `/home/smarton/fasth3/data/flash-fl-voice-packet/` (README, both prompts, dump index, gaps, SHA256SUMS).
+4. Fill dump gaps on CPU (token-id sha256, resized picture and voice shapes, checkpoint sums).
+5. Step 3 reads, `ttp note "ROWS flash fl voice: ..."`; prompt-form arm p6 beside v6 (label: FastH3's own arm).
+6. Decode split (3): CPU decode of v6's `vae-latent.npy` with the authors' fp32 VAE on yyz2-d26u08 (<= 16 threads, nice 19,
+   under the home folder); (4) luma rows at frames 0, 8, 24, 120 at the four borders, reading rule first,
+   `ttp note "ROWS flash fl decode split: ..."` headed "luma lines are read on raw clips; the serving host corrects them for users".
+7. CPU reference forwards 1 and 2 (the five commands above); tell ltx-rt-mac the corrected time (about 00:00-02:00 PST 12-15).
+8. `ttp obligation receipt o926` once the part is checked. Seeds 43, 44: not run (no room).
