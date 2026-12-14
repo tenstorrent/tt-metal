@@ -319,10 +319,12 @@ def _before(tr, live, kw):
         segs = []
         pend = getattr(tr, "_pending_prefix", None) or []
         for j, (seg, row) in enumerate(pend):
-            info, last = _dev_info(seg)
+            big = int(np.prod([int(x) for x in seg.shape])) > 4_000_000
+            info, last = _dev_info(seg, full=j == len(pend) - 1 or not big)  # a big segment: first + last device
             info["first_row"] = int(row)
             segs.append(info)
             if j == len(pend) - 1:  # the voice projection: the last segment, at prompt cap + condition video cap
+                live["voice_row"] = int(row)
                 proj = last.float().reshape(-1, last.shape[-1])[:VOICE]
                 rec["files"].append(_save(f"{arm}-voice-proj.npy", np.ascontiguousarray(proj.numpy())))
                 rec["voice projection rows sha256 (first 510, last device)"] = _sha(proj.numpy())
@@ -356,7 +358,7 @@ def _after(tr, live, out):
         return
     try:  # the cached projection the forward used: the voice rows of the source table, after the forward
         table = tr._source_table
-        row = int(tr._static_prefix_rows) - int(live["pipe"].arena_caps.condition_audio_rows)
+        row = int(live["voice_row"])  # the first row of the voice projection segment, read before the forward
         width = int(table.shape[-1])
         cut = ttnn.slice(table, [0, 0, row, 0], [1, 1, row + VOICE, width])
         got = _whole(cut).float().reshape(-1, width).numpy()

@@ -95,3 +95,15 @@ Design: ltx-rt-mac note 14e2619b8e43ece6 (reply route `ttp note --reply 14e2619b
 - `state.warm` stays False after a halted call: all arms run untraced on the same path and padding rung.
 - `drive1896.py` written 08:14 PST (has a no-device self test: `T1896_SELFTEST=1 python drive1896.py`). Not yet
   written: `arm1896.sh`, `rows1896.py`, `stage1896.sh`. Nothing staged, no job sent, 0 of 6 forwards used.
+
+## 08:22 PST (8th compaction): status, hand-off due
+- `drive1896.py` edits after a0eff55d6e68: the source-table read after the forward uses the voice segment's own
+  first row (`live["voice_row"]`, from `_pending_prefix`); a prefix segment over 4,000,000 elements is read on the
+  first + last device only (the voice projection on all).
+- The driver has not been executed yet (no self test, no collect). Still to write: `arm1896.sh` (pattern
+  `tt-project/t1870/arm1870.sh`, tree-0ef5cfaa8ead, `MINIMAX_H3_AUDIO_T_SHARD=0`, arms as argument, modes
+  `selftest` / `collect`, test id `-k test_t1896`), `rows1896.py` (numpy only, checks + RULE rows -> rows.json),
+  `stage1896.sh` (pattern `tt-project/t1870/devstage1870.sh`). Nothing staged, no job sent, 0 of 6 forwards used.
+- Next: write + self test them, stage to `/mnt/raid/smarton/fasth3-d30u08/t1896/` (ledger entry), `selftest` and
+  `collect` on the box, read `tt-device-mcp status` (tasks 1891 / 1893 first), send a1 with
+  `send.sh run yyz2-d30u08 1896 a1 570 "voice-row control D/sham/R/Z" -- bash <Q>/bin/arm1896.sh a1 D,sham,R,Z`.
