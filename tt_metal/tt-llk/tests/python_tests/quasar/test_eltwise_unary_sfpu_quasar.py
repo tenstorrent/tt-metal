@@ -2802,6 +2802,10 @@ def test_eltwise_unary_sfpu_init_func_overload_quasar(
     calculate_sigmoid / calculate_silu issue, which sigmoid_init does not. The kernel runs signbit's init
     first, which overwrites macro sequence 0 (and rewrites the macro control register), so the result does not
     depend on which test ran before: without the macro programming in the overload this fails.
+
+    That holds for builds with SFPLOADMACRO enabled (SFPLOADMACRO_ENABLED). In builds where SFPLOADMACRO is
+    disabled the macro init compiles out, so the ids pass with or without the overload's macro programming and
+    only exercise the overload's call path.
     """
     run_eltwise_unary_sfpu_quasar(
         formats,
