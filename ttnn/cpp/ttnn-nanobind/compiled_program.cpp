@@ -31,19 +31,23 @@ tt::tt_metal::experimental::KernelConfigBuffer create_kernel_config_buffer(
 void py_module(nb::module_& mod) {
     using tt::tt_metal::program_cache::detail::ProgramCacheKey;
     nb::class_<ProgramCacheKey>(mod, "ProgramCacheKey", R"doc(
-            An operation's program cache key: a 64-bit hash, and a canonical encoding that tells apart two keys whose
-            hashes collide. Arguments with equal keys can run the same compiled program. Experimental API; may change.
+            An operation's program cache key: a 64-bit hash and a canonical encoding. For an operation with a custom
+            program hash, such as generic_op, the canonical encoding is only the operation's name, so two keys with
+            equal hashes are equal. The key does not identify the MeshDevice, and a compiled program runs only on the
+            MeshDevice it was compiled for: keep a cache of compiled programs per MeshDevice. Experimental API; may
+            change.
         )doc")
         .def_ro("hash", &ProgramCacheKey::hash, "The 64-bit hash.")
-        .def_ro(
+        .def_prop_ro(
             "canonical",
-            &ProgramCacheKey::canonical,
-            "The canonical encoding: the operation's name, and for an operation without a custom program hash, what "
-            "the hash covers.")
+            [](const ProgramCacheKey& self) { return nb::bytes(self.canonical.data(), self.canonical.size()); },
+            "The canonical encoding, as bytes: the operation's name, and for an operation without a custom program "
+            "hash, what the hash covers.")
         .def(nb::self == nb::self)  // NOLINT(misc-redundant-expression)
         .def("__hash__", [](const ProgramCacheKey& self) { return static_cast<std::size_t>(self.hash); })
         .def("__repr__", [](const ProgramCacheKey& self) {
-            return fmt::format("ProgramCacheKey(hash={:#018x}, canonical='{}')", self.hash, self.canonical);
+            return fmt::format(
+                "ProgramCacheKey(hash={:#018x}, canonical=<{} bytes>)", self.hash, self.canonical.size());
         });
 
     nb::class_<ttnn::device_operation::CompiledProgram>(mod, "CompiledProgram", R"doc(

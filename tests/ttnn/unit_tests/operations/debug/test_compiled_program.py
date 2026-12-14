@@ -153,7 +153,8 @@ def test_cache_key(device):
     key = ttnn.experimental.compute_generic_op_cache_key(io_tensors, descriptor)
     compiled = ttnn.experimental.compile_generic_op(io_tensors, descriptor)
     assert compiled.key == key and hash(compiled.key) == hash(key)
-    assert "GenericOpDeviceOperation" in key.canonical
+    assert isinstance(key.canonical, bytes) and b"GenericOpDeviceOperation" in key.canonical
+    assert repr(key).startswith("ProgramCacheKey(hash=")
 
     # Runtime-argument values, such as other tensors' addresses, are not part of it.
     _, other_input, other_output = make_io(device)
