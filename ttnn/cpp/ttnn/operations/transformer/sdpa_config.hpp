@@ -22,16 +22,16 @@ struct SDPAProgramConfig {
     // Ring joint chunked prefill only (ignored where Q is as long as the local K/V): bands of cores that split each
     // (head, Q chunk) unit along K; 1 disables. The op refuses a count it cannot apply and names the most it can.
     uint32_t k_splits = 1;
-    // Ring joint streaming compute only: fidelity of the QK^T and softmax @ V matmuls; the rest of the kernel keeps
-    // the compute kernel config's.
+    // Ring joint streaming compute only (not with streaming_fp32_dest): fidelity of the QK^T and softmax @ V matmuls;
+    // the rest of the kernel keeps the compute kernel config's.
     std::optional<tt::tt_metal::MathFidelity> matmul_math_fidelity;
     // Ring joint chunked prefill only (ignored where Q is as long as the local K/V): per-ring-iteration accumulation,
     // so no bf16 running sum spans the whole prefix. Refused with a K split, a sliding window, or several Q chunks
     // per core (raise q_chunk_size).
     bool segmented_accumulation = false;
-    // sdpa, ring joint and exp ring joint SDPA, streaming compute only (fp32_dest_acc_en off; ignored otherwise): the
-    // narrowest pack, in tiles, that goes out as one block rather than tile by tile. Unset keeps the architecture
-    // default, 8 on Wormhole and 2 on Blackhole.
+    // sdpa, ring joint and exp ring joint SDPA, streaming compute only (fp32_dest_acc_en off, or streaming_fp32_dest;
+    // ignored otherwise): the narrowest pack, in tiles, that goes out as one block rather than tile by tile. Unset
+    // keeps the architecture default, 8 on Wormhole and 2 on Blackhole.
     std::optional<uint32_t> min_blocked_pack_tiles;
     // Ring joint only, requires fp32_dest_acc_en: take the streaming compute path (fp32 dest; the score block and the
     // running sums are packed as bf16) instead of compute_common.hpp. Not bit-identical to it. Non-causal,

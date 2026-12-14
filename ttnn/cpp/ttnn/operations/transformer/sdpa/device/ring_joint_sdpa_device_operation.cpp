@@ -496,7 +496,8 @@ void RingJointSDPADeviceOperation::validate_on_program_cache_miss(
         TT_FATAL(!tensor_args.joint_q.has_value(), "RingJointSDPA output_concat_heads: no joint inputs");
         TT_FATAL(
             plain_self_attention(args, tensor_args),
-            "RingJointSDPA output_concat_heads: self-attention only, not with the sliding-window or KV-cache paths");
+            "RingJointSDPA output_concat_heads: self-attention only, not with the sliding-window or KV-cache paths, an "
+            "attention sink or a K / V dtype other than Q's");
         TT_FATAL(args.latent_v_head_dim == 0, "RingJointSDPA output_concat_heads: not with a latent V head dim");
         const auto& q_shape = tensor_args.input_q.logical_shape();
         TT_FATAL(
@@ -516,7 +517,8 @@ void RingJointSDPADeviceOperation::validate_on_program_cache_miss(
         TT_FATAL(!tensor_args.joint_q.has_value(), "RingJointSDPA v_heads_in_row: no joint inputs");
         TT_FATAL(
             plain_self_attention(args, tensor_args),
-            "RingJointSDPA v_heads_in_row: self-attention only, not with the sliding-window or KV-cache paths");
+            "RingJointSDPA v_heads_in_row: self-attention only, not with the sliding-window or KV-cache paths, an "
+            "attention sink or a K / V dtype other than Q's");
         TT_FATAL(!args.is_causal && !args.is_balanced, "RingJointSDPA v_heads_in_row: non-causal, unbalanced only");
         const auto& q_shape = tensor_args.input_q.logical_shape();
         const auto& k_shape = tensor_args.input_k.logical_shape();
@@ -735,7 +737,8 @@ void RingJointSDPADeviceOperation::validate_on_program_cache_miss(
         TT_FATAL(!has_joint_tensors, "streaming_fp32_dest does not support joint tensors");
         TT_FATAL(
             plain_self_attention(args, tensor_args),
-            "streaming_fp32_dest does not support cross attention, sliding windows or the KV-cache paths");
+            "streaming_fp32_dest does not support cross attention, sliding windows, the KV-cache paths, an "
+            "attention sink or a K / V dtype other than Q's");
         TT_FATAL(!args.dynamic_local_n, "streaming_fp32_dest does not support dynamic_local_n");
         TT_FATAL(
             !args.program_config->matmul_math_fidelity.has_value(),
@@ -801,7 +804,8 @@ void RingJointSDPADeviceOperation::validate_on_program_cache_miss(
         // Its cache-hit test moves the buffers but changes no runtime scalar on the CCL row's cores
         TT_FATAL(
             !args.dynamic_local_n && plain_self_attention(args, tensor_args),
-            "ccl_row_sdpa_start_x does not support dynamic_local_n, cross attention or the KV-cache paths");
+            "ccl_row_sdpa_start_x does not support dynamic_local_n, cross attention, the KV-cache paths, an attention "
+            "sink or a K / V dtype other than Q's");
     }
 
     // Chunked-prefill (`tensor_args.is_chunked(args.kv_stripe_split)`): Q is shorter than the per-device K shard

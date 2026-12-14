@@ -1303,7 +1303,7 @@ def _ring_joint_golden(
         raise ValueError("is_cross=True requires non-causal attention")
     if v_heads_in_row:  # [B, 1, N, NH * DH] -> [B, NH, N, DH]
         batch, _, length, width = input_tensor_v.shape
-        num_heads = input_tensor_q.shape[1]
+        num_heads = input_tensor_k.shape[1]
         input_tensor_v = input_tensor_v.reshape(batch, length, num_heads, width // num_heads).transpose(1, 2)
 
     stats = _ring_stats_scratch(input_tensor_q, joint_tensor_q)
