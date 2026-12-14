@@ -4,7 +4,7 @@
 """CPU evaluation of selected complete GLM-5.3 chunks. See glm53_score_probe for the common LM head.
 
 Run with PYTHONPATH=. from the repo root. Each chunk contributes 5,119 labels.
-Only the final window has vLLM hidden/cache tensors. A partial capture never counts as complete.
+Only --trace has vLLM tensors, on its final window. --pytorch-input has no golden or endpoint. A partial capture never counts as complete.
 """
 
 import argparse
@@ -14,6 +14,7 @@ import json
 import math
 from pathlib import Path
 
+import numpy as np
 import torch
 from safetensors import safe_open
 from safetensors.torch import load_file
@@ -23,6 +24,7 @@ from models.demos.deepseek_v3_d_p.reference.glm_5_3_config import GLM53Config
 from models.demos.deepseek_v3_d_p.tests.glm53_score_probe import CHUNK, load_head, log, project_chunk
 
 PROBES = (11, 25, 50, 100, 204)
+PYTORCH_PROBES = (11, 25, 50, 100, 196)
 ARMS = ("baseline", "bfp4", "rounded")
 LAST = PROBES[-1]
 WIDTH = {"hidden": 6144, "kv": 576, "index": 128}
@@ -31,6 +33,19 @@ PARTS = {
     "kv": {"latent": slice(0, 512), "rope": slice(512, 576)},
     "index": {"rope": slice(0, 64), "nope": slice(64, 128)},
 }
+
+
+def pytorch_prompt(path: Path) -> torch.Tensor:
+    """Use the first 196 complete chunks of the GLM PyTorch anchor, never its unused suffix."""
+    digest = hashlib.sha256(path.read_bytes()).hexdigest()
+    if digest != "9dd81ffc7956ab4da0da27fbaa644103850ca3fbb300688c270ffa9bae6924ed":
+        raise ValueError(f"Unexpected PyTorch input SHA-256: {digest}")
+    ids = np.load(path, allow_pickle=False)
+    if ids.shape != (1026211,) or ids.dtype != np.uint32:
+        raise ValueError("Expected the original GLM PyTorch anchor")
+    end = PYTORCH_PROBES[-1] * CHUNK
+    log(f"PyTorch SHA-256={digest}, using [0,{end}) with no reference")
+    return torch.from_numpy(ids[:end].astype(np.int64))
 
 
 def trace_rows(folder: Path, key: str) -> torch.Tensor:
@@ -107,11 +122,16 @@ def loss_delta(actual: tuple, base: tuple, start: int) -> dict:
     )
 
 
-def window(trace: Path, roots: dict, names: list[str], kind: str, layer: int) -> dict:
+def window(trace: Path | None, roots: dict, names: list[str], kind: str, layer: int) -> dict:
     key = "hidden.pt" if kind == "hidden" else f"{kind}_{layer}.pt"
     tensors = {}
     for name in names:
-        x = reference(trace, kind, layer) if name == "golden" else load(roots[name] / key)
+        if name == "golden":
+            if trace is None:
+                raise ValueError("Reference requested for a prompt without a trace")
+            x = reference(trace, kind, layer)
+        else:
+            x = load(roots[name] / key)
         if x.shape != (CHUNK, WIDTH[kind]) or x.dtype != torch.float32 or not torch.isfinite(x).all():
             raise ValueError(f"Invalid {name} {key}")
         tensors[name] = x
@@ -119,13 +139,13 @@ def window(trace: Path, roots: dict, names: list[str], kind: str, layer: int) ->
 
 
 def score(
-    trace: Path, capture: Path, count: int, tokens: torch.Tensor, endpoint: int, head: tuple, output: Path
+    trace: Path | None, capture: Path, count: int, tokens: torch.Tensor, endpoint: int | None, head: tuple, output: Path
 ) -> None:
     end = count * CHUNK
     start = end - CHUNK
     roots = {arm: capture / arm / str(count) for arm in ARMS}
     missing = [arm for arm, root in roots.items() if not (root / "DONE").is_file()]
-    names = ["golden"] if count == LAST else []
+    names = ["golden"] if trace is not None and count == LAST else []
     for arm, root in roots.items():
         if arm not in missing:
             ids = load(root.parent / "tokens.pt")
@@ -158,9 +178,9 @@ def score(
                         nll=mean,
                         ppl=math.exp(mean),
                         accuracy=(top[:-1] == labels).double().mean().item(),
-                        endpoint=int(top[-1]),
-                        endpoint_match=int(top[-1]) == endpoint,
                     )
+                    if endpoint is not None:
+                        per_arm[name].update(endpoint=int(top[-1]), endpoint_match=int(top[-1]) == endpoint)
                     log(f"{count} {name}: {per_arm[name]}")
             for (ref, arm), pair in pairs.items():
                 for part, cols in PARTS[kind].items():
@@ -172,27 +192,39 @@ def score(
         start=start,
         end=end,
         labels=len(labels),
-        vllm_endpoint=endpoint,
         missing=missing,
         arms=per_arm,
         pairs=per_pair,
         metrics=rows,
     )
+    if endpoint is not None:
+        result["vllm_endpoint"] = endpoint
     (output / f"{count}.json").write_text(json.dumps(result, allow_nan=False, indent=2) + "\n")
 
 
 @torch.inference_mode()
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
-    for name in ("trace", "model", "capture", "output"):
+    source = parser.add_mutually_exclusive_group(required=True)
+    source.add_argument("--trace", type=Path)
+    source.add_argument("--pytorch-input", type=Path)
+    for name in ("model", "capture", "output"):
         parser.add_argument(f"--{name}", required=True, type=Path)
-    parser.add_argument("--counts", type=int, nargs="+", choices=PROBES, default=PROBES)
+    parser.add_argument("--counts", type=int, nargs="+")
     args = parser.parse_args()
-    tokens, endpoints = prompt(args.trace, args.model)
+    probes = PROBES if args.trace else PYTORCH_PROBES
+    counts = args.counts or probes
+    if not set(counts).issubset(probes):
+        parser.error(f"Counts must be selected from {probes} for this prompt")
+    if args.trace:
+        tokens, endpoints = prompt(args.trace, args.model)
+    else:
+        tokens, endpoints = pytorch_prompt(args.pytorch_input), None
     head = load_head(args.model)
     args.output.mkdir(parents=True, exist_ok=False)
-    for count in args.counts:
-        score(args.trace, args.capture, count, tokens, int(endpoints[count - 1]), head, args.output)
+    for count in counts:
+        endpoint = int(endpoints[count - 1]) if endpoints is not None else None
+        score(args.trace, args.capture, count, tokens, endpoint, head, args.output)
 
 
 if __name__ == "__main__":
