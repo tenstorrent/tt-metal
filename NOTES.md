@@ -349,3 +349,28 @@ Next:
 - NEXT: (1) job g5 = g4 again with tt-triage's read-only scripts run at the timeout (names program, chip, core);
   (2) job g6 = serving's params but the 8192 B packet payload (clean = the payload is the cause);
   (3) ROWS / TIME notes, obligation o932 progress, result.json (no_push: c1386094baad landed by my own push).
+
+## State at 08:28 PST 12-14 (run 7408): g5 running (triage at the timeout), clip repeatability read
+
+- **g4 = the reproduction** (broker job 224, 441 s, rc 6): split on + serving's device params (T1891_MESH=serving). Box
+  hours recorded. Its Inspector folder is kept at box `t1891/out/g4/inspector` (last dispatched ops: MinimalMatmul,
+  Unary, BinaryNg, Untilize, Conv3d of the voice encoder's head, runtimeId 93586-93595; read with `bin/insp.py`).
+- **g5** (broker job 231, sent 08:23 PST, detach `g5`, rc `state/runs/7408/g5.rc`, box out `t1891/out/g5`): g4 again
+  with `T1891_TIMEOUT=60`, `TT_METAL_DISPATCH_TIMEOUT_COMMAND_TO_EXECUTE=.../t1891/bin/triage1891.sh`,
+  `TT_METAL_INSPECTOR_RPC_SERVER_ADDRESS=localhost:50991`. Hanging job 2 of 5. Read `out/g5/triage.log`,
+  `triage-ops.txt` (running ops per chip), `triage-stacks.txt` (tensix PCs of cores not DONE), `triage-sem.txt`.
+  Then `fasth3-box-hours add yyz2-d30u08 1891 <s> g5`, and check the box came back with all chips.
+- Triage kit on the box: `t1891/triage/` (tt-triage, `rsync -aL` so inspector.capnp is a file; `dump_callstacks_tensix`
+  = tensix only; inspector_data.py patched to keep the serialized file open), `t1891/pylibs` (ttexalens 0.4.1, tt-umd).
+  Reads only: no ethernet/DRAM core, no halt, no gdb, no sockets scripts.
+- Driver: `T1891_MESH=serving8k` added (serving's params with the 8192 B payload) for job g6: clean = the 4352 B
+  payload is the trigger. On the box already (bin/drive1891.py). NOT yet committed at this line's writing.
+- **Clip repeatability (coordinator's 08:22 update), from rows.jsonl hashes (no latents were saved):**
+  - g2's later passes scale the voice by 1 - 0.003 x pass (T1891_NEWVOICE), so passes are different requests by design.
+  - Same request inside one job: byte-equal (picture and sound hash): male0 seed 42 twice in a row in g2 (4/4 pairs),
+    g3 (3/3), g4 (1/1); h2 (split off) male0 42 at n=0,2 and female0 42 at n=1,3.
+  - Split on = split off: g2 pass 0 male0 42 (cb3e59/6de367) and female0 42 (420638/45b0c1) equal h2's.
+  - Same request across jobs differs when the worker's set-up differs: female6 seed 41 as the first clip gives
+    3348a3 (g2: no audio traces), 733913 (g3: 9 audio traces captured at start), fa41e9 (g4: g3 + serving's device
+    params); male0 42 likewise cb3e59 / b35bb3 / 48350f. First differing stage: not in my records (only clip hashes).
+- Next: read g5 -> op and chip note; g6 (serving8k); ROWS notes; o932 progress; result.json before 09:40 PST.
