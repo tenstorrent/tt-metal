@@ -84,3 +84,52 @@ State at 18:15 PST 12-13: no code change, no device job, no copy, no ledger entr
   job 4 head tree `a4 b b79` (b: spec arm, and the yardstick: what a re-blocking does to the twin's picture).
 - No ffmpeg on the box; frames.yuv stay there (376 MB a clip). Quality rows need clips off the box: open.
 - Order 5555 (cut at 500 chars) read and acked: nothing in it names this task.
+
+## 18:55 PST state (8th compaction: hand off `waiting` on jobs 3 and 4)
+
+Job 2 (t1809-j2, base tree, 6 forwards, seeds 42-44, 398 s, load 4.7), clip / steady step / first step:
+- cs sheet reference as is (79700 tokens at 79872): 17.31, 17.30, 17.24 (mean 17.28) / 2.57 / 2.77; same hash as
+  #1793's clips.
+- ds sheet + floor: 16.26, 16.31, 16.27 (mean 16.28) / 2.41 / 2.59: the floor gets back 1.00 s. Against cs: PSNR
+  28.3-29.1 dB, sound cosine 0.87-0.94 (not the same clip, as with the voice).
+- a79 twin padded to 79872, floor on: 15.51, 15.44, 15.38 (mean 15.44) / 2.265 / 2.35. Against a: PSNR 25.3-27.4 dB,
+  sound cosine 0.51-0.68: a change of padded length re-rolls the clip as much as the floor does.
+
+SPLIT (voice, sums to 2.18 s against 2.17 measured; sheet 2.45 against 2.47):
+1. no floor at the reference rung: 0.94 s voice / 1.00 s sheet (0.16 s a forward). (d) gets it back.
+2. padded length 79872 instead of 77824: 0.63 s (a79 - a; 0.105 s a forward, attention grows with length squared).
+3. the reference task at the same rung and floor: 0.66 s voice / 0.87 s sheet (step 2.375 / 2.41 against 2.265).
+4. first-step set-up: +0.10 s (0.185 s against 0.085 s).
+5. the twin's start + last picture encode, which the reference job does not pay: -0.15 s.
+Audio: `audio` 0.06 s and `encoder` 0.03-0.07 s on twin and reference alike after warm-up: no encoder reload and no
+decode re-capture a clip; the kept-encoder and kept-trace cuts need nothing more on Flash.
+Left with the floor: 1.23 s voice / 1.47 s sheet over the twin (line: 0.5 s).
+
+Landing: HELD. The floor is the same matmul with other block sizes, but the clip is another realization (PSNR 26-29 dB,
+sound cosine 0.66-0.94; loudness within 0.5 dB, clipping alike). The spec wants the clip unchanged (hash or float
+noise), and the ponytail lane (opus, on e0173af8d3b3..01eb7c1234e5) gave `fix` with one block for exactly this, plus
+a note: the new test uses the t2va ladder; set `pm.MINIMAX_H3_REF2VA_BUCKET_LADDER_4X8` and expect 79873 -> 90368.
+`ttp slop --diff e0173af8d3b3..01eb7c1234e5`: nothing counted. To land the floor line it needs quality rows on arms
+d / ds against c / cs: VBench through fasth3-score, background stability, voice likeness (audio.wav of each clip is
+under /home/smarton/fasth3/data/flash-ref-overhead/out/tree-13e7d49f9579/<arm>/s4x/; frames.yuv only on d30u08 under
+/mnt/raid/smarton/fasth3-d30u08/t1809/out/<tree>/<arm>/s4x/, 1344x768 yuv420, 376 MB a clip, no ffmpeg there).
+
+CPU tests on task head (build a29b7b89691c): 20 + 3 passed. New test fails on base flash.py ("82688 != 79872").
+
+Jobs 3 and 4 sent 18:50 PST as one detached chain (scratch/chain34.sh; rc file
+/home/smarton/fasth3/tt-metal/tt-project/state/runs/7127/split1809c.rc, log split1809c.log beside it):
+- j3 base tree `b c4 a4 b79`: b = twin, floor off (spec arm b; b against a = what the floor does to the twin's
+  clip); c4 / a4 = voice / twin at 4 forwards as is; b79 = twin at 79872 with the floor off.
+- j4 head tree tree-01eb7c1234e5 `c cs a c4`: head c must equal base d by hash, cs = base ds, a = base a.
+The sender refuses a send after 19:15 PST; d30u08 is away from about 19:30 PST 12-13 for about 12 h.
+
+Next step (next run): `python3 scratch/read1809.py tree-13e7d49f9579 b c4 a4 b79` and
+`python3 scratch/read1809.py tree-01eb7c1234e5 c cs a c4`; jobs' .res and .log under
+/home/smarton/fasth3/data/flash-ref-overhead/jobs/. Then note `ROWS flash ref overhead: ...`, and hand off `done`
+(nothing pushed; code on ttp/t1809-flash-ref-floor-land 01eb7c1234e5) with follow-ups:
+(1) quality rows for the floor line, then push it (and fix the test's ladder);
+(2) the two cuts left: a rung nearer the voice pack (78025 tokens; serving's rungs step by 2048, so 79872 pads 1847
+    tokens: a rung at 78336 would cost about 0.17 s a clip instead of 0.63 s) and a profile of one ref2va forward
+    against one t2va forward at 79872 (+0.11 s voice, +0.145 s sheet; candidates: 12 AdaLN rows a step against 9,
+    per-token timestep rows, the static reference tokens), plus the 0.10 s first-step set-up.
+No note to sulphur unless something lands.
