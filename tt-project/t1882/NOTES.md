@@ -74,3 +74,24 @@ Write RULE.txt under /home/smarton/fasth3/private/flash-sol/nvidia-schedule/ bef
 5. One `ROWS flash nvidia sched:` note per arm, each also `ttp note --reply e507442db34a726d`.
 6. If the chain still runs near 05:03 PST or the 8th compaction: hand off `waiting`, retry_when
    `/home/smarton/fasth3/tt-metal/tt-project/harness/bin/ttp detach --check /home/smarton/fasth3/tt-metal/tt-project/state/runs/7337/chain1882.rc`.
+
+## State at 04:19 PST 12-14 (run 7337, after the 7th compaction)
+
+- Chain `chain1882.sh` (detached, log `tt-project/state/runs/7337/chain1882.log`, rc file `chain1882.rc` beside it):
+  atext broker job 158 (04:04-04:08 PST, rc 0, 162 s), btext job 160 (rc 0, 154 s), ctext job 162 (rc 0, 153 s),
+  bfl job 164 sent 04:16:53 PST, afl follows. Box yyz2-d30u08 for every job (yyz2-c21u08 not used: another owner's
+  job ran there, tree and kit not staged, a twin-match clip would cost more than the two jobs it could take).
+- A text proof lines (box `t1882/jobs/atext/flash.log`): `T1736 sol request: tau 1.25, 47 blocks, dense blocks
+  [0, 1, 45, 46]` x7; `T1882 forward: dense=False, 4 of 47 blocks hold no request: [0, 1, 45, 46]` x16;
+  `T1882 edge ... sparse forwards 4 ... ok=True` on arm clips, `sparse forwards 0` on twins; `T1762 tail ... dense
+  flags [True, True, False, False, False, False]`; `attention: Sol-Attn (tau 1.25, dense steps 2, dense layers 2,
+  ... sink 910)`. Rows of A text are not clean: load 9.45 at the clips (gate did not get under 8), chip clock rose
+  from 32x800 at the start to 1206-1350 MHz.
+- RULE.txt written 04:08 PST before any clip was opened: `/home/smarton/fasth3/private/flash-sol/nvidia-schedule/RULE.txt`.
+- Fetch: `fetch1882.sh` detached (log `tt-project/state/runs/7337/fetch1882.log`, rc `fetch1882.rc`): records, job
+  logs, box sha256 list (`box-sha256.txt`) and raw clips to `/home/smarton/fasth3/data/flash-sol/nvidia-schedule/
+  <label>/` (labels t1882at-served, t1882bt-served, t1882ct-served, t1882bf-served, t1882af-served). The route is slow.
+- Next: seconds rows from `<label>/results.jsonl` (arm `-d0` beside twin `-d5` / `-d3`); check B and C proof lines
+  (B: lift4=True, flags [True, True, False, False]; C: count_lowres=1); `pre-job:` lines in
+  `/var/log/tt-device-broker/2026-12-14_*_<id>.log` on the box; FIRST note; crf 23 encodes and the reads (RULE.txt
+  names every tool); ROWS notes per arm, each also `ttp note --reply e507442db34a726d`; result.json.
