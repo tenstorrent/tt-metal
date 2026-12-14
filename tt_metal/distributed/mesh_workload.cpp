@@ -555,27 +555,6 @@ bool equals_committed(const PerDeviceRuntimeArgsField& field) {
     }
     return true;
 }
-
-// Commits `field`'s values, writing only the devices whose words changed: threads that read the committed values (the
-// dispatch workers) keep the cache lines of the others.
-void commit(PerDeviceRuntimeArgsField& field) {
-    if (field.committed_values.size() != field.values.size() ||
-        field.committed_present.size() != field.present.size()) {
-        field.committed_values = field.values;
-        field.committed_present = field.present;
-        return;
-    }
-    for (size_t index = 0; index < field.present.size(); index++) {
-        if (field.committed_present[index] != field.present[index]) {
-            field.committed_present[index] = field.present[index];
-        }
-        const auto values = field.values.begin() + index * field.num_words;
-        const auto committed = field.committed_values.begin() + index * field.num_words;
-        if (!std::equal(values, values + field.num_words, committed)) {
-            std::copy_n(values, field.num_words, committed);
-        }
-    }
-}
 }  // namespace
 
 void MeshWorkloadImpl::apply_per_device_run_arg_drops(const MeshCoordinateRange& program_range) {
@@ -714,7 +693,8 @@ const PerDeviceRuntimeArgs* MeshWorkloadImpl::per_device_runtime_args(const Mesh
         }
         field->dirty = false;
         if (!equals_committed(*field)) {
-            commit(*field);
+            field->committed_values = field->values;
+            field->committed_present = field->present;
             changed = true;
         }
     }

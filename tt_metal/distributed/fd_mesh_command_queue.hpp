@@ -93,8 +93,15 @@ private:
         const std::vector<ResolvedPerDeviceRuntimeArgsField>* resolved = nullptr;
         uint32_t coord_index = 0;
     };
-    std::vector<ProgramWrite> program_writes_;
-    std::vector<uint32_t> program_write_device_ids_;
+    // Writes program_writes_ in one parallel_for. Out of line, so the serial path of enqueue_mesh_workload stays as
+    // compact as before the fan-out.
+    void run_program_writes(
+        const program_dispatch::ProgramDispatchMetadata& dispatch_metadata,
+        uint32_t mcast_launch_msg_wptr,
+        uint32_t expected_num_workers_completed,
+        ProgramBinaryStatus program_binary_status,
+        SubDeviceId sub_device_id,
+        bool mcast_go_signals);
     // For a given MeshWorkload, a subgrid is unused if no programs are run on it. Dispatch sequences
     // must be sent to this subgrid to ensure consistent global state across the Virtual Mesh.
     // This function generates and writes dispatch commands forwarding go signal sequences to
@@ -242,6 +249,10 @@ private:
     bool transfer_stats_events_ = false;
     // When the open transfer's start event completed. Set and read only by the completion queue reader.
     std::chrono::steady_clock::time_point transfer_stats_start_;
+
+    // The fan-out's device writes (ProgramWrite). Last, so the members above keep the offsets they had without them.
+    std::vector<ProgramWrite> program_writes_;
+    std::vector<uint32_t> program_write_device_ids_;
 
 protected:
     void begin_transfer_stats(
