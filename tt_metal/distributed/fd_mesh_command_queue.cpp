@@ -603,10 +603,8 @@ void FDMeshCommandQueue::enqueue_mesh_workload(MeshWorkload& mesh_workload, bool
         !tt::tt_metal::getDeviceProfilerState(mesh_device_->impl().metal_env()) && TracyIsConnected;
 #endif
 
-    if (fan_out_writes) {
-        program_writes_.clear();
-        program_write_device_ids_.clear();
-    }
+    program_writes_.clear();
+    program_write_device_ids_.clear();
 
     // Iterate over all programs. Update dispatch commands per program to reflect
     // current device state. Write the finalized program command sequence to each
@@ -699,13 +697,82 @@ void FDMeshCommandQueue::enqueue_mesh_workload(MeshWorkload& mesh_workload, bool
     }
 
     if (fan_out_writes) {
-        this->run_program_writes(
-            dispatch_metadata,
-            mcast_launch_msg_wptr,
-            expected_num_workers_completed,
-            program_binary_status,
-            sub_device_id,
-            mcast_go_signals);
+        const bool stall_first = dispatch_metadata.stall_first;
+        const bool stall_before_program = dispatch_metadata.stall_before_program;
+        const std::optional<uint32_t> go_signal_sync_count = config_ring_sync_count(dispatch_metadata);
+        dispatch_thread_pool_->parallel_for(
+            program_write_device_ids_,
+            [this,
+             stall_first,
+             stall_before_program,
+             mcast_launch_msg_wptr,
+             expected_num_workers_completed,
+             program_binary_status,
+             sub_device_id,
+             mcast_go_signals,
+             go_signal_sync_count,
+             &dispatch_metadata](size_t i) {
+                const auto& write = program_writes_[i];
+                HostCq& cq = host_cq(*write.device, id_);
+                if (write.program_cmd_seq == nullptr) {
+                    write_go_signal_sequence(
+                        cq,
+                        mesh_device_,
+                        sub_device_id,
+                        expected_num_workers_completed,
+                        mcast_go_signals,
+                        mcast_launch_msg_wptr,
+                        dispatch_metadata,
+                        go_signal_sync_count);
+                    return;
+                }
+                static thread_local std::vector<RtaPatch> patches;
+                patches.clear();
+                if (write.resolved != nullptr) {
+                    // The committed values: the setters rewrite the others on every call, which would cost the caller
+                    // a cache miss per line the worker read.
+                    per_device_runtime_args_patches(*write.resolved, write.coord_index, patches, /*committed=*/true);
+                }
+                if (write.program != nullptr) {
+                    program_dispatch::update_program_dispatch_commands(
+                        *write.program,
+                        *write.program_cmd_seq,
+                        mcast_launch_msg_wptr,
+                        expected_num_workers_completed,
+                        dispatch_metadata,
+                        program_binary_status,
+                        /*record_program_metadata=*/false);
+                }
+                // One hugepage write instead of one per fragment. Each worker packs (and patches) its own copy: a copy
+                // packed by the caller would cost the caller a cache miss per line on its next enqueue.
+                static thread_local vector_aligned<uint32_t> packed;
+                static thread_local std::vector<program_dispatch::PackedCommandChunk> chunks;
+                const auto size =
+                    write.program_cmd_seq->get_one_shot_fetch_size(stall_first, stall_before_program, true);
+                if (size <= write.program_cmd_seq->ctx->dispatch_mem_map().max_prefetch_command_size()) {
+                    if (patches.empty()) {
+                        program_dispatch::pack_program_command_sequence(
+                            *write.program_cmd_seq, stall_first, stall_before_program, true, packed);
+                    } else {
+                        program_dispatch::pack_program_command_sequence(
+                            *write.program_cmd_seq, stall_first, stall_before_program, true, packed, chunks);
+                        for (const auto& patch : patches) {
+                            const uint32_t bytes = patch.num_words * sizeof(uint32_t);
+                            std::memcpy(
+                                reinterpret_cast<uint8_t*>(packed.data()) +
+                                    program_dispatch::packed_offset_of(chunks, patch.location, bytes),
+                                patch.src,
+                                bytes);
+                        }
+                    }
+                    cq.issue_queue_reserve(size);
+                    cq.cq_write(packed.data(), size, cq.issue_queue_write_ptr());
+                    cq.publish(size);
+                } else {
+                    program_dispatch::write_program_command_sequence(
+                        *write.program_cmd_seq, cq, stall_first, stall_before_program, true, patches, nullptr);
+                }
+            });
     }
 
     // Remember when this CrossNode launch will complete so a later re-enqueue of the
@@ -1448,90 +1515,6 @@ void FDMeshCommandQueue::reset_worker_state(
             this->cq_shared_state_->worker_launch_message_buffer_state.begin() + num_sub_devices,
             std::mem_fn(&LaunchMessageRingBufferState::reset));
     }
-}
-
-__attribute__((noinline)) void FDMeshCommandQueue::run_program_writes(
-    const program_dispatch::ProgramDispatchMetadata& dispatch_metadata,
-    uint32_t mcast_launch_msg_wptr,
-    uint32_t expected_num_workers_completed,
-    ProgramBinaryStatus program_binary_status,
-    SubDeviceId sub_device_id,
-    bool mcast_go_signals) {
-    const bool stall_first = dispatch_metadata.stall_first;
-    const bool stall_before_program = dispatch_metadata.stall_before_program;
-    const std::optional<uint32_t> go_signal_sync_count = config_ring_sync_count(dispatch_metadata);
-    dispatch_thread_pool_->parallel_for(
-        program_write_device_ids_,
-        [this,
-         stall_first,
-         stall_before_program,
-         mcast_launch_msg_wptr,
-         expected_num_workers_completed,
-         program_binary_status,
-         sub_device_id,
-         mcast_go_signals,
-         go_signal_sync_count,
-         &dispatch_metadata](size_t i) {
-            const auto& write = program_writes_[i];
-            HostCq& cq = host_cq(*write.device, id_);
-            if (write.program_cmd_seq == nullptr) {
-                write_go_signal_sequence(
-                    cq,
-                    mesh_device_,
-                    sub_device_id,
-                    expected_num_workers_completed,
-                    mcast_go_signals,
-                    mcast_launch_msg_wptr,
-                    dispatch_metadata,
-                    go_signal_sync_count);
-                return;
-            }
-            static thread_local std::vector<RtaPatch> patches;
-            patches.clear();
-            if (write.resolved != nullptr) {
-                // The committed values: the setters rewrite the others on every call, which would cost the caller
-                // a cache miss per line the worker read.
-                per_device_runtime_args_patches(*write.resolved, write.coord_index, patches, /*committed=*/true);
-            }
-            if (write.program != nullptr) {
-                program_dispatch::update_program_dispatch_commands(
-                    *write.program,
-                    *write.program_cmd_seq,
-                    mcast_launch_msg_wptr,
-                    expected_num_workers_completed,
-                    dispatch_metadata,
-                    program_binary_status,
-                    /*record_program_metadata=*/false);
-            }
-            // One hugepage write instead of one per fragment. Each worker packs (and patches) its own copy: a copy
-            // packed by the caller would cost the caller a cache miss per line on its next enqueue.
-            static thread_local vector_aligned<uint32_t> packed;
-            static thread_local std::vector<program_dispatch::PackedCommandChunk> chunks;
-            const auto size = write.program_cmd_seq->get_one_shot_fetch_size(stall_first, stall_before_program, true);
-            if (size <= write.program_cmd_seq->ctx->dispatch_mem_map().max_prefetch_command_size()) {
-                if (patches.empty()) {
-                    program_dispatch::pack_program_command_sequence(
-                        *write.program_cmd_seq, stall_first, stall_before_program, true, packed);
-                } else {
-                    program_dispatch::pack_program_command_sequence(
-                        *write.program_cmd_seq, stall_first, stall_before_program, true, packed, chunks);
-                    for (const auto& patch : patches) {
-                        const uint32_t bytes = patch.num_words * sizeof(uint32_t);
-                        std::memcpy(
-                            reinterpret_cast<uint8_t*>(packed.data()) +
-                                program_dispatch::packed_offset_of(chunks, patch.location, bytes),
-                            patch.src,
-                            bytes);
-                    }
-                }
-                cq.issue_queue_reserve(size);
-                cq.cq_write(packed.data(), size, cq.issue_queue_write_ptr());
-                cq.publish(size);
-            } else {
-                program_dispatch::write_program_command_sequence(
-                    *write.program_cmd_seq, cq, stall_first, stall_before_program, true, patches, nullptr);
-            }
-        });
 }
 
 void FDMeshCommandQueue::add_program_config_bytes(uint64_t bytes) {
