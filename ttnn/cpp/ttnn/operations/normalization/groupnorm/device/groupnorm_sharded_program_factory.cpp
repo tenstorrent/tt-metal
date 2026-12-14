@@ -4,6 +4,7 @@
 
 #include "groupnorm_device_operation.hpp"
 #include "groupnorm_program_utils.hpp"
+#include "kernels/groupnorm_constants.hpp"
 
 #include <algorithm>
 #include <bit>
@@ -1262,8 +1263,7 @@ GroupNormDeviceOperation::GroupNormShardedProgramFactory::create_program_artifac
     // Split groups: neighbour-slot area on each column sender. Layout:
     // [from left: mean | var][from right: mean | var], each 2 * num_cores_per_mcast_group slots.
     if (split_groups) {
-        constexpr uint32_t split_slot_pitch_bytes = 16;
-        const uint32_t split_nbr_bytes = 4 * 2 * num_cores_per_mcast_group * split_slot_pitch_bytes;
+        const uint32_t split_nbr_bytes = 4 * 2 * num_cores_per_mcast_group * dfb_ex_external_slot_pitch_bytes;
         TT_FATAL(
             split_nbr_bytes <= static_cb.split_nbr_CB_size,
             "group_norm: groups that span channel cores keep {} bytes of neighbour slots for {} cores per column, but "
