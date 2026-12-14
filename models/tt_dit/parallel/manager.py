@@ -44,7 +44,6 @@ class CCLManager:
         self.mesh_device = mesh_device
         self.num_links = num_links
         self._topologies = self._usable(topology)
-        self._linear_request = topology in (ttnn.Topology.Linear, ttnn.Topology.Mesh)
         self._pair_link_counts = {}
         # Ops that take one topology read this: Torus runs Ring, Mesh Linear, and None Ring if an axis rings.
         if topology is None:
@@ -928,8 +927,8 @@ class CCLManager:
         return wraps
 
     def _pair_ring(self, op, mesh_axis):
-        # A 2-device reduce-scatter runs Ring (the strided and fused matmul ones send the neighbour both ways, each
-        # direction on its own links, so the pair needs two); other ops have no 2-device ring.
+        # set_topology can make a 2-device reduce-scatter Ring (the strided and fused matmul ones send the neighbour
+        # both ways, each direction on its own links, so the pair needs two); other ops have no 2-device ring.
         return op == CCLOp.REDUCE_SCATTER and self.mesh_device.shape[mesh_axis] == 2 and self._pair_links(mesh_axis) > 0
 
     def _pair_links(self, mesh_axis):
@@ -949,8 +948,6 @@ class CCLManager:
     def get_topology(self, mesh_axis, op=None):
         if (op, mesh_axis) in self._op_topologies:
             return self._op_topologies[op, mesh_axis]
-        if not self._linear_request and self._pair_ring(op, mesh_axis):
-            return ttnn.Topology.Ring
         return self._topologies[mesh_axis]
 
     def get_num_links(self, mesh_axis, op=None):
