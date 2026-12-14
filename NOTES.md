@@ -246,3 +246,10 @@ Native parity of the voice encoder alone (jobs ref-par try b, split on F=8, 608 
 - voice.wav error sits in few rows: row 30 rmse 0.25, row 74 0.11, 6 of 255 rows over 0.05, median 0.016. Device bf16 error, the same before and after this change: a follow-up, not this task.
 
 Next: (1) receipt reply `ttp note --reply 48d5642ba8048e7b`; (2) `ttp push --detach`; (3) after it lands: `landed:` note with the 40-char sha, line 1 of /home/smarton/fasth3/private/serve/LTX-RT-SERVE.txt, `ttp note --to sulphur`; (4) result.json.
+
+## Landed 06:22 PST 12-14 (run 7374)
+
+- ltx-rt 0ef5cfaa8ead29bf1e51078c78cf12f53c338ca8 (`ttp push`, started 06:17 PST, pushed by 06:22 PST; marker tt-project/state/pushes/t1886-20261214-141719-1193097.json).
+- After-push steps done by tt-project/t1886/afterpush.sh (stamps in /home/smarton/fasth3/data/t1886/afterpush): `landed:` note, line 1 of LTX-RT-SERVE.txt moved from cfce12888e58, note to sulphur 3481d6f9559fbc5e (no key changes).
+- Receipt to ltx-rt-mac for its contract 48d5642ba8048e7b: note b4e32a3d0b1085fc. Tell-first: 2759250dd04c7014.
+- Nothing left for this task. Follow-ups are in the hand-off (Flash likeness under 0.68; the device encoder's bf16 error on a real voice; the first + last cell on the landing head only if ltx-rt-mac asks).
