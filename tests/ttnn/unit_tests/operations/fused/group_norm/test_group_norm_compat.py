@@ -76,7 +76,7 @@ def test_deprecated_args_warn_once_per_process(device, capfd):
         assert log.count(f"'{arg}' is deprecated") == 1, f"{arg}: expected exactly one warning in\n{log[-4000:]}"
     assert log.count("'compute_kernel_config' is ignored") == 1, log[-4000:]
     assert log.count("native packed layout") == 1, log[-4000:]
-    assert "TODO(#<removal issue>)" in log
+    assert "#69654" in log
 
     # A call without the deprecated arguments logs nothing.
     ttnn.group_norm(x, G, epsilon=1e-5)
