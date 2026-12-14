@@ -96,3 +96,33 @@ shares in parallel and merges them back into the pass's usual outputs (`eval/gol
 Limits: every region of one file should be the same shape and hardware (a perf number from one region is compared
 with numbers from others); keep the process count in mind (each test process plus its precompile workers counts
 toward the node's per-user limit: `XRUN_PRECOMPILE_WORKERS`).
+
+## Several machines in one pool (e.g. four LoudBoxes)
+
+A regions file can span machines: each region names its `host` (or the file gives one default `host`). Make one file
+per machine on the machine itself, then merge them:
+
+    # on each box (through srun into its hold; never build there):
+    scripts/tt_regions.py gen --shape 1x4 --stamp-host --prefix lb --mesh-graph-desc scripts/regions/bh_1x4_ring.textproto \
+        --out /data/$USER/regions/lb_<box>.json
+    # on the login node:
+    scripts/tt_regions.py merge --out /data/$USER/regions/loudboxes_1x4.json /data/$USER/regions/lb_*.json
+    scripts/tt_regions.py available /data/$USER/regions/loudboxes_1x4.json   # the regions usable now
+
+**Check every carve with a ring run before using it**: on bh-lb-a10u28 `gen` paired chips [1,2,5,6] / [0,3,4,7], which
+do not take the 1x4 ring descriptor ("SAT placement: ... no embeddable MGD fallback"); that box needed the plain
+halves [0-3] / [4-7] written by hand.
+
+How the pool works:
+- On the Slurm login node, `scripts/exabox/xrun` (so every `run_safe_pytest.sh` / `tt-probe.sh` /
+  `eval_test_runner.sh` call) picks a free region on a host where you have a running job (`tt_regions.py available`:
+  squeue, cached 30 s), holds it with a lock on the login node for the whole step, and runs the step in that host's
+  job pinned to it (`TT_DEVICE_REGION`). `TT_DEVICE_REGION` narrows the choice. Hosts come and go with your jobs.
+- On the node, `shell` / `count` see only that host's regions: leasing, quarantines and resets stay per machine
+  (LoudBox rings: `reset: boards`, so a hang resets only that ring's cards).
+- Golden passes split over every usable region of every host from the login node (one child per region).
+- Perf-bucket tournaments assign only regions on hosts that are up.
+- Nodes still on slurmd 23.11 are reached with the 23.11 srun client (`XRUN_SRUN23`, picked automatically).
+- Another user's unreadable `/tmp/tt-device.lock` on a node moves our lock files to `/tmp/tt-device-$USER`
+  (`TT_DEVICE_LOCK_DIR`).
+- Builds for such a pool go to a build node (`XRUN_BUILDER=buildnode`), not to a LoudBox.
