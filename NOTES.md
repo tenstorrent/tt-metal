@@ -47,3 +47,16 @@ true code in an rc file; holder check reads only the head of the command line; p
 - Meanwhile: `ttp checks --target origin/ltx-rt`, `ttp slop`, opus ponytail review of origin/ltx-rt..616ae9fff066.
 - Then: land branch off origin/ltx-rt (2 code commits), `ttp push --detach`, landed note, serve line, reply to sulphur
   (`ttp note --reply aa90276752852ba1`), SENT note, `ttp obligation receipt o917`, result.json.
+
+## 22:22 PST state (5th compaction)
+- 22:18 PST update: the device check goes through the **yyz2-c21u08 broker** (lane folder /mnt/raid/smarton/fasth3-c21u08;
+  kits of today's jobs there: tt-project/t1840, tt-project/t1844 `run1844.sh` + `job1844.sh`), not yyz2-d30u08.
+- Hashes of record (yyz2-d30u08, frames_sha256 in each clip's .json): text s42 twin fdf46a3ce7ed3b92, text s42 arm (-r)
+  37c58aa1d12ec6e5, first + last s42 twin 54cdbd1e6dfff0cf, first + last old arm with the low-res stage 489822b7f988e779
+  (the guarded clip must equal the twin, not this).
+- Plan for the job (arm abc, driver drive1839.py, -k test_t1205, served + flash env of job1839.sh):
+  wst1s-n243-f4-t-s42-d3,st1s-n243-f4-t-s42-d3,wst1s-n243-f4-t-s42-d3-r,st1s-n243-f4-t-s42-d3-r,wex4s-n243-f4-e-s42-d3,ex4s-n243-f4-e-s42-d3,ex4s-n243-f4-e-s42-d3-r
+- Check (d): drive1842.py arm c4 with the keys at worker level against arm c4 without (same box).
+- Broker: -t 600 --preemptable, broker command exits 0 for 0/7/75 (true code in an rc file), warm-cover before submit.
+- Not started yet: tree staging, ledger entry, ttp checks, slop, ponytail review, land, serve line, reply to sulphur
+  (ttp note --reply aa90276752852ba1).
