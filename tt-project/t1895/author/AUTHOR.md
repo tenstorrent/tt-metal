@@ -171,8 +171,8 @@ Order (owner): renders off the project host, six clips in parallel on other boxe
 | ex4 s46 | yyz2-d35u02 | ref-ex4-s46 | 304346 | 8-31 | 24 | 10:06 |
 | ex2 s45 | yyz2-d30u08 | ref-ex2-s45 | 2353541 | 4-17 | 14 | 10:10 |
 | ex2 s46 | yyz2-d30u08 | ref-ex2-s46 | 2355798 | 18-31 | 14 | 10:10 |
-| ex5 s45 | yyz2-c31u02 | ref-ex5-s45b | C31A | 4-17 | 14 | C31T |
-| ex5 s46 | yyz2-c31u02 | ref-ex5-s46b | C31B | 18-31 | 14 | C31T |
+| ex5 s45 | yyz2-c31u02 | ref-ex5-s45b | chain 1465539, render pid in `$T/ref-ex5-s45/pid` | 4-17 | 14 | armed 10:11, starts when the weights fetch ends |
+| ex5 s46 | yyz2-c31u02 | ref-ex5-s46b | chain 1473892, render pid in `$T/ref-ex5-s46/pid` | 18-31 | 14 | armed 10:11, starts when the weights fetch ends |
 
 All at nice 19, folder `/mnt/raid/smarton/fasth3-t1895` on each box, render pid in `$T/ref-<scene>-s<seed>/pid`.
 Launch lines (from the project root, `T=/mnt/raid/smarton/fasth3-t1895`):
@@ -188,6 +188,19 @@ A stopped or failed render goes on after its last saved forward with the same li
 Ended check per render: `tt-project/harness/bin/ttp detach --check --host <box> --mirror
 /home/smarton/fasth3/tt-metal/tt-project/state/runs/7447 /mnt/raid/smarton/fasth3-t1895/detach/<detached name>`
 (ex4 s45: section 4's line with runs/7405). Status of a box: `bash tt-project/t1895/author/stage1895a.sh status <box>`.
+
+### Rates and dates as read at 10:31 (PST)
+
+- yyz2-c31u02: the fetch slowed from 32 MB/s to 2 to 5 MB/s after shard 4 (shard 5 at 3.1 of 5.3 GB at 10:31, shard 6
+  is 1.0 GB): the two chains wait on the fetch lock and start by themselves, about 10:45 to 11:05. Nothing to do by hand.
+- yyz2-d35u02 (ex4 s46): 116 s a block (blocks 4 to 8), 1.65 h a forward, 6 forwards in about 9.7 h: about 19:50 on
+  12-14 plus the decode, if sulphur asks for no pause.
+- yyz2-c21u08 (ex4 s45): 203 s a block at the box's load of 45 (blocks 32 to 36; 156 s a block over the first 24),
+  forward 1 ends about 11:18 (2.5 h), all six between 22:30 on 12-14 and 01:30 on 12-15 plus the decode.
+- yyz2-d30u08 (ex2 s45, s46): no block line yet. Both renders were in state T (stopped) at 10:30: the box's quiet
+  step paused them for task 1899's timed device jobs (broker job 276 at 10:31), as planned; they go on when a job ends. Estimate at 14 threads: 2.75 h a forward
+  (not measured), 16.5 h of run time, so about 03:00 on 12-15 plus the paused time. yyz2-c31u02: the same from its start.
+- First whole pair: ex4, when ex4 s45 ends. All six: morning of 12-15; firm after the first 14-thread forward.
 
 ### Why these CPU sets
 
