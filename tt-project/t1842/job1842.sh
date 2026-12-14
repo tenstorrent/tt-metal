@@ -31,6 +31,13 @@ holders() { local d p; for d in /proc/[0-9]*; do p=${d#/proc/}; [ "$p" != $$ ] |
 H=$(holders); w=0  # another project's soak on this box yields to the holder of the box lock within about 2 minutes
 while [ -n "$H" ] && [ $w -lt 12 ]; do sleep 15; w=$((w + 1)); H=$(holders); done
 [ -z "$H" ] || { echo "chips held: $H" | head -n 4; exit 75; }
+# the device mask is the broker's: it is passed on as the broker set it, never changed here
+if [ -n "${TT_VISIBLE_DEVICES+x}" ]; then
+  [ -n "$TT_VISIBLE_DEVICES" ] || { echo "job1842: TT_VISIBLE_DEVICES is set empty inside the job (devices hidden); nothing opened"; exit 75; }
+  MASK="TT_VISIBLE_DEVICES=$TT_VISIBLE_DEVICES"; echo "device mask from the broker: set"
+else
+  MASK=; echo "device mask from the broker: not set"
+fi
 START=$(date +%s)
 DL=$((START + BUDGET - 30))
 PYT="$T/venv/bin/python -u -m pytest -c $W/pytest.ini --rootdir=$W -p conftest -sv -p no:cacheprovider $DRV -k test_t1809"
@@ -68,7 +75,7 @@ for ARM in "$@"; do
   RUNLOG=$O/run-$(TZ=America/Los_Angeles date +%m%d-%H%M%S).log
   ( cd $Q/cwd && env -i PATH=$T/venv/bin:/usr/local/bin:/usr/bin:/bin HOME=$Q/home TMPDIR=$T/tmp/job LANG=C.UTF-8 \
     LD_LIBRARY_PATH=$B/build_Release/lib TT_METAL_HOME=$B TT_METAL_KERNEL_PATH=$W PYTHONPATH=$W:$B/ttnn:$B/tools PYTHONDONTWRITEBYTECODE=1 \
-    HF_HUB_OFFLINE=1 TT_METAL_CACHE=$T/cache/jit TT_DIT_CACHE_DIR=$T/cache/dit \
+    HF_HUB_OFFLINE=1 TT_METAL_CACHE=$T/cache/jit TT_DIT_CACHE_DIR=$T/cache/dit $MASK \
     MINIMAX_H3_MODEL_PATH=$T/models/minimax-h3 MINIMAX_H3_DYNAMIC_LENGTH=0 LTX_TRACED=1 MINIMAX_H3_WARMUP_SKIP_DECODE_WARM=1 $extra \
     MINIMAX_H3_FLASH_PATH=$F T1809_FLASH=$F T1809_CELL=$CELL T1809_ROOT=$O T1809_IN=$S/in/$CELL T1809_MODE=$MODE T1809_ARM=$ARM \
     T1809_OVR=$OVR T1809_DEADLINE=$DL T1809_SHA=$SHA T1809_JOB=${T1809_JOB:-job} "T1809_CMP=$CMP" ${T1809_FORWARDS:+T1809_FORWARDS=$T1809_FORWARDS} \
