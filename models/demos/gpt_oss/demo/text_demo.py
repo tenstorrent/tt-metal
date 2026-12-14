@@ -17,6 +17,7 @@ Updated to use refactored TestFactory and MeshConfig patterns:
 - Passes mesh_config to create_tt_model for proper sharding
 """
 
+import json
 import os
 
 import pytest
@@ -523,6 +524,26 @@ def test_gpt_oss_demo(
     num_real_users = mesh_device.shape[0] if long_context_mode else global_batch_size
     users_per_row = global_batch_size // mesh_device.shape[0]
 
+    # Evaluation overrides (e.g. GPQA, models/demos/gpt_oss/tools/gpqa_eval.py): GPT_OSS_DEMO_PROMPTS names a JSON list
+    # of {"prompt": ...}; its prompts run as consecutive distinct batches of global_batch_size (the last one padded by
+    # repeating prompts), and GPT_OSS_DEMO_OUTPUT_JSON receives every prompt's generated text.
+    eval_prompts_file = os.environ.get("GPT_OSS_DEMO_PROMPTS")
+    eval_output_json = os.environ.get("GPT_OSS_DEMO_OUTPUT_JSON")
+    eval_prompts = None
+    if eval_prompts_file:
+        assert not long_context_mode and not is_seqlen_sweep, "GPT_OSS_DEMO_PROMPTS is for plain batched runs"
+        with open(eval_prompts_file) as f:
+            eval_prompts = [p["prompt"] for p in json.load(f)]
+        num_eval_batches = -(-len(eval_prompts) // global_batch_size)
+        input_prompts = eval_prompts_file  # load_inputs reads the first batch; repeat_batch_prompts slices the rest
+        repeat_batches = num_eval_batches
+        max_generated_tokens = int(os.environ.get("GPT_OSS_DEMO_MAX_TOKENS", max_generated_tokens))
+        logger.info(
+            f"Eval prompts: {len(eval_prompts)} from {eval_prompts_file} in {num_eval_batches} batches of "
+            f"{global_batch_size}, up to {max_generated_tokens} generated tokens"
+        )
+    eval_results = []
+
     seqlen_sweep_files = None
     if is_seqlen_sweep:  # seqlen-sweep: list of file paths, loaded per step during repeat_batch_prompts construction
         seqlen_sweep_files = input_prompts
@@ -647,6 +668,10 @@ def test_gpt_oss_demo(
                 continue
             step_prompts, _ = load_inputs(sweep_file, num_real_users, instruct=False)
             repeat_batch_prompts.append(step_prompts)
+    elif eval_prompts is not None:
+        for i in range(repeat_batches):
+            chunk = eval_prompts[i * global_batch_size : (i + 1) * global_batch_size]
+            repeat_batch_prompts.append([chunk[j % len(chunk)] for j in range(global_batch_size)])
     else:
         for i in range(repeat_batches):
             repeat_batch_prompts.append(
@@ -939,12 +964,28 @@ def test_gpt_oss_demo(
                 if len(prompt) > 200
                 else prompt
             )
+            if eval_prompts is not None:
+                prompt_idx = batch_idx * global_batch_size + i
+                if prompt_idx < len(eval_prompts):
+                    eval_results.append(
+                        {
+                            "index": prompt_idx,
+                            "prompt": prompt,
+                            "output": text_after_prompt,
+                            "num_generated_tokens": len(output) - prefill_lens[i],
+                            "finished": user_done[i],
+                        }
+                    )
             user_label = f"USER {i} (row {i // max(users_per_row,1)})" if long_context_mode else f"USER {i}"
             logger.info(
                 f"\n==REPEAT BATCH {batch_idx}\n=={user_label} - PROMPT\n{short_prompt} \n=={user_label} - OUTPUT\n{text_after_prompt.strip()}\n"
             )
 
         num_tokens_generated_decode.append(iteration)  # Save the number of tokens generated for each repeat batch
+        if eval_output_json:
+            with open(eval_output_json, "w") as f:
+                json.dump(eval_results, f, indent=1)
+            logger.info(f"Wrote {len(eval_results)} eval outputs to {eval_output_json}")
 
     # Performance metrics calculation (like tt-transformers)
     profiler.end("run")

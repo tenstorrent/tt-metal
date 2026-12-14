@@ -26,6 +26,15 @@ from .experts_throughput import (
     ThroughputExperts,
     create_fused_moe_gpt_config,
 )
+from .experts_throughput.wht import (
+    ExpertRotation,
+    expert_bfp2_mode,
+    expert_transform_cache_enabled,
+    expert_transform_enabled,
+    expert_transform_tag,
+    expert_wht_block,
+    transform_expert_state_dict,
+)
 from .fused_decode.config import (
     DENSE_MOE_TOKENS,
     dense_moe_decode_supported,
@@ -84,6 +93,23 @@ class MLP:
 
         self.use_throughput_experts = use_throughput_experts
         self.dense_decode = False
+        # Walsh-Hadamard-transformed / BFP2 expert weights (experts_throughput/wht.py), throughput experts only.
+        self.expert_rotation = None
+        experts_ds_perm_cache_name = "experts_ds_perm"
+        if self.use_throughput_experts and expert_transform_enabled():
+            tag = expert_transform_tag()
+            block = expert_wht_block()
+            if "gate_up_proj" in experts_state_dict:
+                experts_state_dict = transform_expert_state_dict(
+                    experts_state_dict, hf_config.hidden_size, block, expert_bfp2_mode()
+                )
+            experts_cache_name += tag
+            experts_ds_perm_cache_name += tag
+            if not expert_transform_cache_enabled():
+                assert "gate_up_proj" in experts_state_dict, "uncached transformed experts need the HF weights"
+                tensor_cache_path = None
+            if block > 0:
+                self.expert_rotation = ExpertRotation(mesh_device, hf_config.hidden_size, block)
         if self.use_throughput_experts:
             # Create TT config
             throughput_expert_config = ThroughputExpertConfig(
@@ -145,7 +171,7 @@ class MLP:
                     config=throughput_expert_config,
                     state_dict=permuted_sd,
                     weight_dtype=ttnn.bfloat4_b,
-                    tensor_cache_path=get_cache_file_name(tensor_cache_path, "experts_ds_perm"),
+                    tensor_cache_path=get_cache_file_name(tensor_cache_path, experts_ds_perm_cache_name),
                 )
                 prefill_config.permuted_weights = deepseek_permuted_weights
 
@@ -325,6 +351,19 @@ class MLP:
             expert_weights = self.router.dense_decode(hidden_states)
             return self.experts(hidden_states, topk_expert_weights=expert_weights, is_decode=True)
         expert_indices, expert_weights = self.router(hidden_states, self.use_throughput_experts)
+        if self.expert_rotation is not None:
+            # WHT'd experts: x @ H in, y' @ H.T out (experts_throughput/wht.py). The caller still owns hidden_states.
+            experts_input = self.expert_rotation.rotate_input(hidden_states)
+            rotated_output = self.experts(
+                experts_input,
+                topk_expert_indices=expert_indices,
+                topk_expert_weights=expert_weights,
+                is_decode=is_decode,
+            )
+            ttnn.deallocate(experts_input)
+            expert_output = self.expert_rotation.unrotate_output(rotated_output)
+            ttnn.deallocate(rotated_output)
+            return expert_output
         expert_output = self.experts(
             hidden_states, topk_expert_indices=expert_indices, topk_expert_weights=expert_weights, is_decode=is_decode
         )

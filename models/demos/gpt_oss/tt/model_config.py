@@ -392,7 +392,13 @@ class ModelArgs:
     # values (another pinned revision of the rounded weights, say) loads the HF weights once and writes its own files
     # instead of trusting a marker for files it does not have. Each group only for the builds that read it: the dense
     # weights (every build), the fused decode streams (QuietBox 2) and the routed prefill experts.
-    DENSE_SETTING_VARS = ("GPT_OSS_DENSE_ROUNDED_DECODE",)
+    DENSE_SETTING_VARS = (
+        "GPT_OSS_DENSE_ROUNDED_DECODE",
+        # WHT / BFP2 expert weights (experts_throughput/wht.py): their caches are named by these values
+        "GPT_OSS_EXPERT_BFP2",
+        "GPT_OSS_EXPERT_WHT_BLOCK",
+        "GPT_OSS_EXPERT_WHT_CACHE",
+    )
     FUSED_DECODE_SETTING_VARS = (
         "GPT_OSS_DECODE_EXPERTS_SPLIT",
         "GPT_OSS_DECODE_SPLIT_RANKS",
@@ -440,6 +446,13 @@ class ModelArgs:
         model (e.g. batch > 1 on the same mesh) does not cover them."""
         if os.getenv("GPT_OSS_FORCE_MODEL_LOAD") == "1":
             return False
+        from models.demos.gpt_oss.tt.experts_throughput.wht import (
+            expert_transform_cache_enabled,
+            expert_transform_enabled,
+        )
+
+        if expert_transform_enabled() and not expert_transform_cache_enabled():
+            return False  # the transformed expert weights are built from the HF weights on every run
         cache_path = self.weight_cache_path(dtype)
         marker = cache_path / self.WEIGHT_CACHE_MARKER
         if not marker.is_file():
