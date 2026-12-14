@@ -158,12 +158,13 @@ void kernel_main() {
     for (uint32_t j = 0; j < G_k; ++j) {
         const bool own = j + 1 == G_k;  // the last pass: this cluster's own block
         if (own) {
-            pack_reconfig_data_format(dfb::cb_out_tiles);
-            pack_init(dfb::cb_out_tiles);
+            // The packer's ReLU on the output only, switched once the partials packed before it have left. It comes
+            // before the packer's re-aim at the output, so the output format's config write waits for them too.
             if constexpr (activation == ACT_RELU) {
-                // The packer's ReLU on the output only: switched on once the partials packed before it have left.
                 pack_relu_config_drained(ReluConfig::zero());
             }
+            pack_reconfig_data_format(dfb::cb_out_tiles);
+            pack_init(dfb::cb_out_tiles);
         }
         for (uint32_t u = 0; u < U; ++u) {
             const uint32_t q = u * C + neo;  // the cluster's row-pair
