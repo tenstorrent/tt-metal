@@ -30,7 +30,7 @@ inline std::uint32_t reduce_section_tiles(const std::uint32_t tile_cnt)
 // SFPU reduce on Quasar: collapse a Dest block along one axis with SUM, AVG, MAX or MIN.
 //
 // Three programs in one file, one per thread:
-//   T0 unpack: load every tile of buffer_A from L1 into Dest. Float32, Float16_b and Float16 go through SrcA
+//   T0 unpack: load every tile of buffer_A from L1 into Dest. Float32 and Float16_b go through SrcA
 //              (_llk_unpack_unary_operand_ per tile) and the math thread's A2D datacopy, as the host test
 //              kernel's copy_block does. Int32 goes straight to Dest with one
 //              _llk_unpack_unary_operand_to_dest_block_ call: the host picks UnpackToDestEn for Int32 only.
