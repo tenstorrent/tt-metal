@@ -7,6 +7,7 @@ set -u
 R=/home/smarton/fasth3/tt-metal; P=$R/tt-project; G=$P/worktrees/t1847; C=$G/tt-project/t1847; W=$P/worktrees/t1847-land
 TTP=$P/harness/bin/ttp; L=33060df8d39f8fede4cff9af59fefdc0bf9360f1; name=${1:-d}; RUN=${2:-$P/state/runs/7214}
 export BOX1847=${BOX1847:-yyz2-d30u08} BASE1847=${BASE1847:-/mnt/raid/smarton/fasth3-d30u08/t1839/tree-0443ec2fe0de}
+export LOADMAX1847=${LOADMAX1847:-128}  # a hash check, no seconds row: yyz2-d30u08 runs at a host load of about 60
 D=$C/out-${BOX1847#yyz2-}; [ $BOX1847 = yyz2-c21u08 ] && { D=$C/out; unset BASE1847; }
 say() { echo "[finish1847] $(TZ=America/Los_Angeles date '+%F %H:%M:%S PST') $*"; }
 if [ ! -e $C/jobs/$name.res ]; then

@@ -23,7 +23,7 @@ stage() {
   "${RS[@]}" -c --link-dest=$BASE --stats $W/ $BOX:$Q/$TREE/ | grep -E "transferred|Total transferred file size" | cut -c1-120
   "${RS[@]}" $C/job1847.sh $C/run1847.sh $G/tmp/stage1847/drive1847.py $G/tmp/stage1847/cases1847.json $BOX:$Q/ || exit 3
   "${RS[@]}" $C/tasks/ $BOX:$Q/tasks/ || exit 3
-  $SSH $BOX "cd $Q && chmod +x job1847.sh run1847.sh && echo TT_METAL_HOME=$T/build-a29b7b89691c > job.env && sha256sum job1847.sh run1847.sh drive1847.py cases1847.json tasks/*.env | cut -c1-16,65- && echo TREE \$(cat $TREE/COMMIT) links \$(stat -c %h $TREE/pytest.ini) && echo NDIFF \$(diff -rq $BASE $TREE | grep -c .) && diff -rq $BASE $TREE | cut -c1-160 | head -n 20 && echo STAGED-OK"
+  $SSH $BOX "cd $Q && chmod +x job1847.sh run1847.sh && echo TT_METAL_HOME=$T/build-a29b7b89691c > job.env && echo ${LOADMAX1847:-48} > loadmax && sha256sum job1847.sh run1847.sh drive1847.py cases1847.json tasks/*.env | cut -c1-16,65- && echo TREE \$(cat $TREE/COMMIT) links \$(stat -c %h $TREE/pytest.ini) && echo NDIFF \$(diff -rq $BASE $TREE | grep -c .) && diff -rq $BASE $TREE | cut -c1-160 | head -n 20 && echo STAGED-OK"
 }
 
 send() {

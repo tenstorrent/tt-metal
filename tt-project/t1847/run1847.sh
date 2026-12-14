@@ -15,7 +15,8 @@ clk() { cat /sys/class/tenstorrent/*/tt_aiclk 2> /dev/null | sort -n | uniq -c |
 body() {
   local rc
   [ -e $T/READY ] && [ ! -e $T/HOLD ] && [ ! -e $T/NOT-USABLE ] || { echo "T1847 not started: the lane is closed"; return 75; }
-  awk '{exit !($1 < 48)}' /proc/loadavg || { echo "T1847 not started: host load $(cut -d' ' -f1 /proc/loadavg) is 48 or more"; return 75; }
+  local m; m=$(cat $Q/loadmax 2>/dev/null || echo 48)  # the hash check has no seconds row: the sender may raise the limit
+  awk -v m="$m" '{exit !($1 < m)}' /proc/loadavg || { echo "T1847 not started: host load $(cut -d' ' -f1 /proc/loadavg) is $m or more"; return 75; }
   echo "T1847 start $(date +%s) load $(cut -d' ' -f1 /proc/loadavg) clock: $(clk)"
   $Q/job1847.sh flash t1847$name 560 t1847b-served $PLAN $E.env flash &
   CH=$!
