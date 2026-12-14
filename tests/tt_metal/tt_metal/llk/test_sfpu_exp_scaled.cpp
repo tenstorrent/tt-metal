@@ -109,7 +109,7 @@ std::vector<uint32_t> run_chain(
     bool fp32_dest,
     const std::string& chain,
     bool pack_thread = false) {
-    auto& cq = mesh_device->mesh_command_queue();
+    auto& cq = mesh_device->mesh_command_queue(0);
     const auto zero_coord = distributed::MeshCoordinate(0, 0);
     const auto device_range = distributed::MeshCoordinateRange(zero_coord, zero_coord);
     distributed::MeshWorkload workload;
