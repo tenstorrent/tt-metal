@@ -1,9 +1,9 @@
 #!/bin/bash
 # chain1839.sh (task 1839): the fair text brightness read of Flash at the card's 4-step grid, dense, with the first
-# forward at two-thirds size (arm, token -r: our own lever, off everywhere), on lane yyz2-c21u08. From chain1815.sh.
+# forward at two-thirds size (arm, token -r: our own lever, off everywhere), on lane yyz2-d30u08 (coordinator update 21:10 PST 12-13, message id 5636: that lane was free, yyz2-c21u08 was held by task 1840). From chain1815.sh.
 #  1. stage (CPU lock): the tree of commit 0443ec2fe0de (ltx-rt tip 721c4cfd08d2 + the endpoint fix e22a55b68f4d that
 #     task 1815's arm ran with; local, never pushed) as <lane>/t1839/tree-0443ec2fe0de (hard links against the lane's
-#     t1801/tree-46dfa072d6a5; the lane's build a29b7b89691c serves it: no build input differs), the kit, its env file.
+#     tree-3dba04a274bc; the lane's build a29b7b89691c serves it: no build input differs), the kit, its env file.
 #  2. one job, one model load, text only (st1): 4-step dense twin block, arm block (-r), 6-step dense block (-f6- -d5),
 #     each a warm clip and seeds 42-49; then seeds 50 and 51 of each kind if the body's 570 s allow. The arm's request
 #     keys are set per clip by drive1839.py (MINIMAX_H3_LOWRES_STEPS=1, MINIMAX_H3_LOWRES_SCALE=2/3; upscale bicubic,
@@ -11,14 +11,14 @@
 #  3. fetch the label's records and clips into $D/out/<label>/.
 # The job: body 570 s at most, under the box's lock, after ttp occupancy, fasth3-warm-cover, READY and no HOLD.
 # A hold that ends 7, 75 or 255 is sent again (finished clips stay), four sends at most. No reset, no kill by name.
-# Started by: ttp detach chain1839 --idle-ok "waits on the yyz2-c21u08 lock" -- bash <this file>
+# Started by: ttp detach chain1839 --idle-ok "waits on the yyz2-d30u08 lock" -- bash <this file>
 # Last stdout line and $C/DONE-LINE: CHAIN1839 DONE rc=<last job's code>. Exit 0 done and fetched, 1 stopped ($C/STOPPED),
 # 5 job done but a clip is not here yet (start it again: only the fetch runs).
 set -u
 R=/home/smarton/fasth3/tt-metal; P=$R/tt-project; G=$R; K=$P/t1839
 D=/home/smarton/fasth3/data/flash-4step-twothirds; C=$D/chain1839; LOG=$C/chain.log
-BOX=yyz2-c21u08; T=/mnt/raid/smarton/fasth3-c21u08; X=$T/t1839
-CM=0443ec2fe0de; BK=a29b7b89691c; TREE=tree-$CM; BASE=$T/t1801/tree-46dfa072d6a5
+BOX=yyz2-d30u08; T=/mnt/raid/smarton/fasth3-d30u08; X=$T/t1839
+CM=0443ec2fe0de; BK=a29b7b89691c; TREE=tree-$CM; BASE=$T/tree-3dba04a274bc
 EK=served-sol5d1-$CM-$BK.env; LT=t1839-served
 plan(){ # plan <seeds...>: for each kind (twin f4 d3, arm f4 d3 -r, 6-step f6 d5) the clips of these seeds; a seed
   # written w42 is the kind's warm clip
@@ -95,7 +95,7 @@ if [ ! -e $C/STAGED ]; then
   (cd $K && sha256sum $KIT) > $C/kit.sha256 2>> $LOG || finish 1 "a file of the kit is missing in $K"
   pre || finish 1 "occupancy or warm-cover said not now for 30 min; nothing staged on $BOX"
   TS=$(cpu $SSH $BOX "[ -e $T/READY ] && [ ! -e $T/HOLD ] && [ -s $BASE/COMMIT ] && mkdir -p $X/out $X/jobs $X/stop $X/tasks && stat -c %Y $BASE/pytest.ini" 2>> $SL | tail -n 1)
-  case $TS in ''|*[!0-9]*) finish 1 "the lane is closed, or the lane's tree t1801/tree-46dfa072d6a5 is not there (see $SL)" ;; esac
+  case $TS in ''|*[!0-9]*) finish 1 "the lane is closed, or the lane's tree 3dba04a274bc is not there (see $SL)" ;; esac
   find $W -exec touch -h -d @$TS {} +
   cpu "${RS[@]}" -c --link-dest=$BASE --stats $W/ $BOX:$X/$TREE/ >> $SL 2>&1 || finish 1 "the tree could not be copied to $BOX:$X/$TREE (see $SL)"
   (cd $K && cpu "${RS[@]}" -R $KIT $BOX:$X/) >> $SL 2>&1 || finish 1 "the kit could not be copied to $BOX:$X (see $SL)"
@@ -105,7 +105,7 @@ if [ ! -e $C/STAGED ]; then
   grep -aE '^[0-9a-f]{64}  ' $SL | cmp -s - $C/kit.sha256 || finish 1 "the staged files are not the kit's by sha256 ($SL against $C/kit.sha256)"
   want="PY $(git -C $G show $full:$PF/pipeline_minimax_h3_flash.py | sha256sum | cut -c1-64) $(git -C $G show $full:$PF/pipeline_minimax_h3.py | sha256sum | cut -c1-64)"
   [ "$(grep -a '^PY ' $SL | tail -n 1)" = "$want" ] || finish 1 "the staged Flash pipeline or pipeline file is not commit $CM's by sha256 (see $SL)"
-  now > $C/STAGED; say "staged in $BOX:$X: $(grep -a '^TREE ' $SL | tail -n 1); $(grep -a '^NDIFF ' $SL | tail -n 1) files differ from the lane's tree t1801/tree-46dfa072d6a5"
+  now > $C/STAGED; say "staged in $BOX:$X: $(grep -a '^TREE ' $SL | tail -n 1); $(grep -a '^NDIFF ' $SL | tail -n 1) files differ from the lane's tree 3dba04a274bc"
 fi
 
 # 2 and 3. the two device jobs; a hold that ends 7, 75 or 255 is sent again
