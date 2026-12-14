@@ -32,7 +32,7 @@ import ttnn
 from models.demos.minimax_m4.reference.m4ref import M4Config, SyntheticM4Weights
 from models.demos.minimax_m4.reference.m4ref.model import rope_cos_sin
 
-from .weights import index_perm, latent_perm
+from .weights import attention_host_weights, index_perm, latent_perm
 
 SENTINEL = 0xFFFFFFFF
 FORCED = 1.0e30
