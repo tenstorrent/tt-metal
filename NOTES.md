@@ -38,3 +38,25 @@ Next:
 3. If no row is worse: note to ltx-rt-mac (`ttp note --reply 1179cf75653eeb40`), rebase, opus ponytail review, `ttp slop`,
    `ttp checks --target origin/ltx-rt`, land branch with only the code commit, `ttp push --detach`, then landed note,
    LTX-RT-SERVE.txt line 1, `ttp note --to sulphur`.
+
+## Device step (state 04:30 PST, run 7353, 5 compactions)
+
+Nothing sent to a device yet. Plan, box yyz2-d30u08 (lane folder T=/mnt/raid/smarton/fasth3-d30u08, broker only):
+- before tree `$T/tree-cfce12888e58` (on the box), after tree `$T/tree-7fb3b2075fbd` (to stage: git archive of
+  models tests tt_py_test_utils_common conftest.py pytest.ini + COMMIT, rsync --link-dest the before tree, via `ttp copy`).
+  Both commits share build key 7521c0d87053 = `$T/build-a29b7b89691c`.
+- kit on the box `$T/t1886` (job.env with TT_METAL_HOME, cwd, bin/), drivers in the root's `tt-project/t1886/` (tp-commit).
+- cells, each before and after from the same seeds, one model load per job, body <= 570 s, `-t 600 --preemptable`,
+  sent with `BROKER_BOX_QUIET=1 templates/broker-box/send.sh run yyz2-d30u08 1886 <tag> 570 "<what>" -- <cmd>` after
+  `templates/device-lint.sh yyz2-d30u08 ...`:
+  1. Flash reference voice, 6 forwards: copy of t1842/job1842.sh arm `c` (drive1842.py, seeds 42-44), tree as argument.
+  2. Flash first + last + voice (hedgehog): copy of t1870/arm1870.sh arm `v6` (drive1870.py; SEEDS=[42] there, three
+     seeds need a drive copy), kit from /home/smarton/fasth3/data/flash-fl-voice-packet/stage/t1870.
+  3. LightX2V with a voice: t1749/job1749.sh `lx <arm> ref` (drive1749.py on the box at $T/t1749), arm lines per tree.
+  4. ErosMax split with a voice: on-box `$T/bin/job1856.sh` + `$T/in/t1856/drive1856.py` (W hardcoded to the patched
+     `$T/t1856/tree-bd5ff4ccf50e`, tokens `-at/-ah` are its patch arms): needs a copy pointed at the plain trees.
+- rows: t1870/judge1870.sh + mkrows1870.py (PSNR, luma), snd1870.sh/.py (ECAPA; t1870 ran it on yyz2-c31u02, which this
+  spec rules out: run it on d30u08 host CPUs under `ttp lock --cpu yyz2-d30u08` or blx04 through fasth3-cpu).
+- chain detached: `ttp detach chain1886 --idle-ok "waits on the yyz2-d30u08 broker" -- ...`; hand off `waiting`.
+- after the rows: ROWS note, note to ltx-rt-mac (`ttp note --reply 1179cf75653eeb40`), review, checks, push (land branch
+  with only 7fb3b2075fbd), landed note, LTX-RT-SERVE.txt line 1, note to sulphur.
