@@ -94,3 +94,23 @@ tt-project/t1833/send1833.sh nr2`; when it ends read `/home/smarton/fasth3/data/
 (and `log/`), check each row's clock and load, apply the rule, send the ROWS note, write result.json.
 A job that ended with exit 7 twice: run the sender once more (it continues the plan). Rows capped or load over 20:
 one repeat with a new label later tonight.
+
+## State 21:44 PST (12-13): job sent, waiting
+
+- Sent 21:43:04 PST: tag `t1833-nr2-054304`, broker job 008 on yyz2-d30u08 (-t 600, preemptable), second in the queue
+  behind job 006 (task 1831, 3 min in) and job 007 (task 1842). Starts between about 21:50 and 22:03 PST, over by
+  about 22:13 PST; a second job (exit 7, clips left) would add about 20 min.
+- The sender is detached as `t1833send2` (run 7195): log and rc in `tt-project/state/runs/7195/t1833send2.{log,rc}`.
+  It waits for `/mnt/raid/smarton/fasth3-d30u08/t1833/rc-<tag>`, pulls rows and logs to
+  `/home/smarton/fasth3/data/split-voice-newrefs/out1833/nr2/` (`results.jsonl`, `log/<tag>/run-card.log`,
+  `run-plain.log`, `log/<tag>.broker`), adds the box hours itself and writes `read.txt`.
+- The first sender run (`t1833send`) stopped with 75: fasth3-checks-spill-pre named task 1831's box lock. By the
+  21:33 PST update that is no refusal, the sender now passes it (other refusals still stop it).
+- Next (when `ttp detach --check .../t1833send2.rc` passes): read `read.txt` (ROWS and verdict lines at its end; the
+  kinds table; "rows left out for a capped chip clock"); in the job's log the lines `chip clock (AICLK) ...` and
+  `device mask from the broker`; check `program_cache_misses` and `trace_captures` of the measured rows are 0; load1
+  per row (over 20: one repeat with label nr3 later tonight); then the ROWS note, a README in the out folder, and the
+  hand-off with the lines gap / reconcile / ab-check / conclusion and cells job, code-read, verdict. If the sender's
+  rc is 75 with "job not over after 55 min", run it again (it adopts the job named in `nr2/sent`).
+- If confirmed with the layout as cause: name the change of the Code read section (keep the device tables of a few
+  recent shapes per rung; key the output-index tables per shape), about 0.10 s a clip whose layout changed; build nothing.
