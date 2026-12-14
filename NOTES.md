@@ -936,7 +936,7 @@ device timeout): stop, send nothing more, write what the Inspector shows, never 
   the new build, the receipt for o932; then the Flash rows and the packet; then the second commit (`tmp/land2`,
   Flash split stays off until its row passes). A job that hung: stop, send nothing more, never reset the box.
 
-## State at 12:40 PST (run 7495, after the notes of 12:30 PST)
+## State at 12:35 PST (run 7495, after the notes of 12:30 PST)
 
 - Fix chain t1891-fix6: f2 was sent at about 12:33 PST (broker job 320) once task 1908's job 319 ended; then f2b, w8, w8b,
   f4, f5. Flash chain t1891-flash5 waits for `CHAINFIX done`.
