@@ -1,4 +1,4 @@
-## Added 2026-12-14 01:24 PST (task #1857): LightX2V + sheet: arm (s7) with start + last pictures and on a second scene; seconds beside the 4-step clip
+## Added 2026-12-14 01:16 PST (task #1857): LightX2V + sheet: arm (s7) with start + last pictures and on a second scene; seconds beside the 4-step clip
 
 luma lines are read on raw clips; the serving host corrects them for users
 
@@ -157,7 +157,7 @@ Read:
 | 44 | s7 | 0.218 (0.250) | 1.42 (1.19) | 5.11 (9.74) | 0.72 (0.56) | yes |
 | 44 | s6 | 0.210 (0.250) | 1.40 (1.19) | 5.10 (9.74) | 0.72 (0.56) | yes |
 
-- VBench: owed. The scoring route had no usable host at 01:18 PST (`fasth3-score`: yyz2-d30u08's parity clip has not
+- VBench: owed. The scoring route had no usable host at 01:13 PST (`fasth3-score`: yyz2-d30u08's parity clip has not
   passed, yyz2-c21u08 did not answer, no exabox node usable; nothing is scored on blx04). List ready:
   `/home/smarton/fasth3/data/t1857/vb/list.txt`.
 

@@ -193,7 +193,7 @@ luma lines are read on raw clips; the serving host corrects them for users.
 - Next: post1857.py on the box's CPUs (colour + difference videos, 2x crop pair, still flicker on raw frames and on the
   equal encode beside Console's clip of scene A), sheet page, CELLS-base.md section, ROWS note, result.json.
 
-## State at about 01:13 PST 12-14 (run 7280, after its 3rd compaction): post step done, verdict lines out, page half built
+## State at about 01:11 PST 12-14 (run 7280, after its 3rd compaction): post step done, verdict lines out, page half built
 
 Done since the last section:
 - `post1857.py` ran on yyz2-d30u08 to "POST DONE" (CPU only, nice 19, 4 threads): per clip the stacked video
@@ -232,17 +232,19 @@ Exact next steps:
 4. One `ttp note "ROWS ..."` with the verdict lines; `tp-commit --check`; result.json (status done, no_push, cells,
    message for the chat, follow-ups: scene B cause / a static scene C, VBench and bgstab if owed, send.sh edited in place).
 
-## State at 01:28 PST 12-14 (run 7280): section, page and ROWS note out; hand-off `done`
+## State at 01:18 PST 12-14 (run 7280): section, page and ROWS note out; hand-off `done`
 
 - Page complete: `/home/smarton/fasth3/private/fl2v-ref/s7-fl/index.html` with its 21 stacked videos, 2 crop pairs,
   `rows.md`, `post.json`, `verdict.json` (248 M). Crop pair B-fl s43 looked at: the twin's window is clean, arm s7's
   shows the second exposure.
-- Section appended to `/home/smarton/fasth3/private/fl2v-ref/CELLS-base.md` ("Added 2026-12-14 01:24 PST (task
+- Section appended to `/home/smarton/fasth3/private/fl2v-ref/CELLS-base.md` ("Added 2026-12-14 01:16 PST (task
   #1857)"); its text is `tt-project/t1857/SECTION-cells-base.md`.
 - ROWS note posted (one note, the per-cell verdict lines). DRIVER s7 note line posted for the harness task that
   re-times the pair on a quiet host (update of 01:10 PST).
 - Background stability of cell A-fl: `/home/smarton/fasth3/data/t1857/bg/rows.jsonl`, `table.md` (swim mean px: s7
   0.187 / 0.289 / 0.218, twin 0.164 / 0.525 / 0.250, s6 0.168 / 0.270 / 0.210).
 - VBench owed: `fasth3-score --list /home/smarton/fasth3/data/t1857/vb/list.txt` ended with route none (exit 75) at
-  01:18 PST; retry when `tt-project/harness/bin/fasth3-score-bean up` passes.
+  01:13 PST; retry when `tt-project/harness/bin/fasth3-score-bean up` passes.
 - No preset proposal (scene B does not pass). Nothing left running from this task (cp1857, bg1857, vb1857 all ended).
+- Times corrected at 01:19 PST: I had run about 8 minutes ahead of the clock. The section's title is "Added
+  2026-12-14 01:16 PST"; the ROWS note names it with 01:24 PST (a note cannot be edited; a correction note follows it).
