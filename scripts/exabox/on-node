@@ -78,6 +78,17 @@ esac
 # builtin value "hard": $(ulimit -Hu) forks first, and past the limit that fork fails and the step never starts.
 STEP="ulimit -S -u hard 2>/dev/null; ${LOCK}cd $(printf %q "${XRUN_CWD:-$XRUN_REPO}") && $CMD"
 
+# The Slurm controller goes down now and then (12-14: "Slurmctld(primary) at slurm-login is DOWN"): running steps carry
+# on, but srun cannot create a new step and fails with a socket timeout, which a caller reads as a broken device or a
+# failed test. Wait for the controller instead (XRUN_CTLD_WAIT_S, default 1 h), then launch.
+_ctld_waited=0
+until timeout 20 scontrol ping 2>/dev/null | grep -q " is UP"; do
+  [ "$_ctld_waited" = 0 ] && echo "[on-node] the Slurm controller is down: waiting for it before launching on $JOB" >&2
+  if [ "$_ctld_waited" -ge "${XRUN_CTLD_WAIT_S:-3600}" ]; then echo "[on-node] the Slurm controller is still down after ${_ctld_waited} s" >&2; exit 75; fi
+  sleep 30; _ctld_waited=$((_ctld_waited + 50))
+done
+[ "$_ctld_waited" -gt 0 ] && echo "[on-node] the Slurm controller is back after ~${_ctld_waited} s" >&2
+
 # A machine that cannot be reset (its regions file says "reset": "none": a Galaxy) quarantines a region whose run was
 # killed halfway, and srun cancels the whole step on the SIGTERM a caller's `timeout` (or kill) sends it. There srun
 # runs in its own session under this TERM-ignoring shell: the step ends at its own end or at the runner's own hang
