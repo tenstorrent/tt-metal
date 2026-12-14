@@ -165,3 +165,26 @@ matmuls (T1843_HIFI4=1), mode both, each against 042; (2) `cmpscal1843.py ref-te
 dev-blocks/blocks-f2` when the authors' forward 2 starts (about 23:25 PST); (3) full forward-1 rows against the
 authors' bf16 and fp32 blocks; (4) `cmpref1843.py ref-text-s42-fp32 ref-text-s42-bf16` after the bf16 forward 2
 (about 23:55 PST) for the ROWS note; (5) forward-2 rows; FIRST note; result.json.
+
+## State at 23:17 PST 12-13 (run 7238, after the 4th compaction)
+
+- Two device arms sent to the yyz2-d30u08 broker at 23:15 PST, each `both` (forward 1 + forward 2 fed), to be read
+  against job 042: **052 `dev-hifi4`** (`T1843_HIFI4=1`: the driver wraps `ttnn.init_device_compute_kernel_config` so
+  every compute config the models build is HiFi4, plus the three `MINIMAX_H3_*_MM_FIDELITY=HiFi4` keys; the run log
+  says how many configs were built that way; new programs compile cold, so a first send may stop with rc 7: resend)
+  and **053 `dev-aprompt`** (`T1843_FEED_PROMPT=1`: the authors' prompt rows from
+  `blk-text-s42-fp32/blocks-f1/inputs.pt` uploaded in place of our text encoder's; `prompt_fed` in the facts).
+  After each: `fasth3-box-hours add yyz2-d30u08 1843 <s> "<what> (broker job <id>)"`.
+- **Watcher on the box** (`bin1843/watch1843.sh`, pid in `$Q/watch.pid`, log `$Q/watch.log`, CPU only, nice 19, ends by
+  itself, 6 h at most): runs every compare once its inputs are complete and leaves `cmp/OK-<stage>` markers:
+  `f1abf16` (device forward 1 against the authors' bf16, all slots; forward-2 scalars `cmp/f2-scal-dev-vs-abf16.txt`
+  and first-block inputs `cmp/f2-in-dev-vs-abf16.txt`), `f1afp32` (yardstick of forward 1, tables `cmp/T-f1-*.txt`),
+  `ref2` (`cmp/ref-bf16-vs-fp32-f2.txt` = the ROWS note of the bf16 control after forward 2; device forward 2 against
+  bf16), `f2afp32` (yardstick of forward 2, `cmp/T-f2-dev-vs-afp32.txt` = the clean forward-2 table: same input),
+  `arm-dev-hifi4`, `arm-dev-aprompt` (tables `cmp/T-f<N>-<arm>-vs-<abf16|afp32>.txt`), `refend` (bf16 control, all
+  forwards: `cmp/ref-bf16-vs-fp32-end.txt`).
+- Times seen at 23:16 PST: the authors' bf16 run at forward 1 block 44/50 (forward 1 ends about 23:21, forward 2 about
+  23:57, six forwards about 02:15 PST); the fp32 block run at block 24-28/50 (forward 1 about 23:40, forward 2 about
+  00:40 PST).
+- Next: read `cmp/f2-scal-dev-vs-abf16.txt` (update points 1-3), then the markers above in order; notes
+  `ROWS flash authors bf16 vs fp32`, `ROWS flash drift per block, forward 1/2`, `FIRST flash drift`; result.json.
