@@ -35,7 +35,7 @@ on:
 permissions:
   contents: read
 
-# Two runs for one model and device type would share the volume folder.
+# Two runs for one model and device type would both want the checkpoint that stays on the runner.
 concurrency:
   group: ${{ github.workflow }}-${{ inputs.model }}-${{ inputs.device-type }}
   cancel-in-progress: false
@@ -48,7 +48,7 @@ env:
   MODEL: ${{ inputs.model }}
   DEVICE_TYPE: ${{ inputs.device-type }}
   TT_WEIGHTS_REPO: ${{ inputs.tt-weights-repo }}
-  # Folder on the device runner that keeps the weights between runs.
+  # Folder on the device runner that keeps the original checkpoint between runs, and nothing else.
   HOST_VOLUME: ${{ vars.MODEL_SERVER_HOST_VOLUME }}
 
 jobs:
@@ -235,6 +235,8 @@ jobs:
       id-token: write  # Hugging Face token through OIDC
     env:
       IMAGE: ${{ needs.build-image.outputs.image }}
+      # The volume of this run. It is inside the folder that stays, so the checkpoint moves without a copy.
+      RUN_VOLUME: ${{ vars.MODEL_SERVER_HOST_VOLUME }}/run-${{ github.run_id }}-${{ github.run_attempt }}
     steps:
       # A new package takes the visibility of this repository, and the image with the kernels
       # names a private repository. The plain image is pushed already: a re-run goes on from it.
@@ -301,6 +303,38 @@ jobs:
           # huggingface_hub for the weights upload, PyYAML for run.py.
           "$RUNNER_TEMP/venv/bin/pip" install --quiet -r requirements/hf-setup.txt pyyaml==6.0.3
 
+      # The upload publishes the weights the server converts in this run and no others: the server
+      # gets a volume that this job made. Of the folder that stays on the runner it gets the original
+      # checkpoint only, a very large download, which goes back there at the end of the job.
+      - name: Make the volume of this run and move the checkpoint into it
+        id: volume
+        working-directory: tt-inference-server
+        run: |
+          set -euo pipefail
+          python="$RUNNER_TEMP/venv/bin/python"
+          # Where host setup puts the checkpoint of the model in a volume.
+          checkpoint_folder() {
+            "$python" scripts/prebuilt_artifacts.py model-info --model "$MODEL" --device "$DEVICE_TYPE" \
+              --dev-mode --host-volume "$1" --override-docker-image "$IMAGE" \
+              --out "$RUNNER_TEMP/volume_info.json" > /dev/null \
+              && "$python" -c 'import json, sys; print(json.load(open(sys.argv[1]))["host_original_dir"])' \
+                "$RUNNER_TEMP/volume_info.json"
+          }
+          kept="$(checkpoint_folder "$HOST_VOLUME")"
+          used="$(checkpoint_folder "$RUN_VOLUME")"
+          mkdir -p "$HOST_VOLUME"
+          # Without --parents: a folder that is already there was not made by this job.
+          mkdir "$RUN_VOLUME"
+          {
+            echo "folder=$RUN_VOLUME"
+            echo "checkpoint-kept=$kept"
+            echo "checkpoint-used=$used"
+          } >> "$GITHUB_OUTPUT"
+          if [ -d "$kept" ]; then
+            mkdir -p "$(dirname "$used")"
+            mv "$kept" "$used"
+          fi
+
       # Read token, valid for 60 minutes. The build cannot run without it.
       - name: Get Hugging Face token (OIDC)
         id: hf-oidc
@@ -333,11 +367,10 @@ jobs:
             "$RUNNER_TEMP/model_info.json")"
           echo "::add-mask::$TT_WEIGHTS_ORG/$name"
           echo "::add-mask::$name"
-          mkdir -p "$HOST_VOLUME"
           "$python" scripts/prebuilt_artifacts.py build \
             --model "$MODEL" --device "$DEVICE_TYPE" --dev-mode --ci-mode \
             --base-image "$IMAGE" --server-sha "$SERVER_SHA" \
-            --host-volume "$HOST_VOLUME" \
+            --host-volume "$RUN_VOLUME" \
             --tt-weights-repo "$TT_WEIGHTS_REPO" --tt-weights-org "$TT_WEIGHTS_ORG" \
             --out-dir "$RUNNER_TEMP/build-out" \
             --run-url "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID"
@@ -366,10 +399,13 @@ jobs:
           print(f"- converted weights: {state}")
           EOF
 
-      - name: Stop the server, remove the build folder and the local images
+      - name: Stop the server, put the checkpoint back, remove this run's folders and the local images
         if: always()
         env:
           PULLED_IMAGE_ID: ${{ steps.pull.outputs.image-id }}
+          MADE_VOLUME: ${{ steps.volume.outputs.folder }}
+          CHECKPOINT_KEPT: ${{ steps.volume.outputs.checkpoint-kept }}
+          CHECKPOINT_USED: ${{ steps.volume.outputs.checkpoint-used }}
         run: |
           rm -f tt-inference-server/.env
           # The images of this job: the ones with this run's tag, under any name, and the one pulled.
@@ -383,11 +419,25 @@ jobs:
             docker ps --quiet --filter name=tt-inference-server- --filter "ancestor=$image" \
               | xargs -r docker stop || true
           done
-          # A killed build leaves files of the server's user: a root container gives them back.
-          out="${RUNNER_TEMP:?}/build-out"
-          if [ -d "$out" ] && [ -n "$PULLED_IMAGE_ID" ]; then
-            docker run --rm --network none --user 0:0 --entrypoint chown --volume "$out:/out" \
-              "$PULLED_IMAGE_ID" -hR "$(id -u):$(id -g)" /out || true
+          folders=("${RUNNER_TEMP:?}/build-out")
+          if [ -n "$MADE_VOLUME" ]; then
+            # Back to the folder that stays on the runner. A first download of this run is new there.
+            if [ -d "$CHECKPOINT_USED" ] && [ ! -e "$CHECKPOINT_KEPT" ]; then
+              mkdir -p "$(dirname "$CHECKPOINT_KEPT")" || true
+              mv "$CHECKPOINT_USED" "$CHECKPOINT_KEPT" || true
+            fi
+            if [ -d "$CHECKPOINT_USED" ] && [ ! -e "$CHECKPOINT_KEPT" ]; then
+              echo "::warning::the checkpoint could not go back to $CHECKPOINT_KEPT: it stays in $MADE_VOLUME"
+            else
+              folders+=("$MADE_VOLUME")
+            fi
           fi
-          rm -rf "$out" || true
+          # The server's user wrote in both folders: a root container gives its files back.
+          for folder in "${folders[@]}"; do
+            if [ -d "$folder" ] && [ -n "$PULLED_IMAGE_ID" ]; then
+              docker run --rm --network none --user 0:0 --entrypoint chown --volume "$folder:/out" \
+                "$PULLED_IMAGE_ID" -hR "$(id -u):$(id -g)" /out || true
+            fi
+            rm -rf "$folder" || true
+          done
           docker image rm --force "$IMAGE" "${images[@]}" || true
