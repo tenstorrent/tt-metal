@@ -45,8 +45,6 @@ class _Ring:
         grid = mesh_device.compute_with_storage_grid_size()
         self.worker_grid = (grid.x - 1, grid.y)  # the last column is the CCL's
         cores = ttnn.CoreRangeSet({ttnn.CoreRange(ttnn.CoreCoord(0, 0), ttnn.CoreCoord(grid.x - 1, grid.y - 1))})
-        mesh_device.load_sub_device_manager(mesh_device.create_sub_device_manager([ttnn.SubDevice([cores])], 0))
-        mesh_device.set_sub_device_stall_group([ttnn.SubDeviceId(0)])
         self.semaphores = [ttnn.create_global_semaphore(mesh_device, cores, 0) for _ in range(2)]
         ring = mesh_device.get_num_devices()
         self.n = N_LOCAL * ring
@@ -103,7 +101,7 @@ class _Ring:
             cluster_axis=1,
             mesh_device=self.mesh,
             topology=ttnn.Topology.Linear,
-            subdevice_id=ttnn.SubDeviceId(0),
+            subdevice_id=None,  # a mock mesh cannot load a sub-device manager
             ccl_core_grid_offset=(self.worker_grid[0], 0),
             use_column_major_ccl=True,
             **kwargs,
@@ -134,7 +132,7 @@ def test_dense_call_accepts_it_as_a_program_of_its_own(mesh_device):
     ("config", "call", "refusal"),
     [
         ({}, {"joint_length": 32}, "does not support joint tokens"),
-        ({}, {"is_causal": True}, "only full non-causal prefill"),
+        ({}, {"is_causal": True}, "supports only full non-causal prefill"),
         ({}, {"sliding_window_size": 64}, "does not support a sliding window"),
         ({}, {"circular_kv_cache": True}, "does not support a circular KV cache"),
         ({"k_splits": 2}, {}, "does not support split KV"),
