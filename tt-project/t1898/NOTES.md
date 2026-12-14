@@ -20,13 +20,33 @@ no_push: scores and table rows only. Read only, CPU only, no device job.
 - `HF_HUB_OFFLINE=1 $PY -I tt-project/t1886/rows1886.py ecapa $D/rows /home/smarton/fasth3/data/ecapa/dl-ecapa`
 - `$PY -I tt-project/t1898/prep1898.py table $D`
 
-## State
+## State (times from the output files)
 - 07:56 PST prep done (22 jobs, 15 with a voice, 14 voices, 6 vr7 comparisons).
-- 08:02 PST control done: vr6 video_189 = vr7 video_206 byte-equal (female6, seed 41, both split on); vr6 video_193 and
+- 07:58 PST control done: vr6 video_189 = vr7 video_206 byte-equal (female6, seed 41, both split on); vr6 video_193 and
   vr7 video_209 (female0, seed 42, both split on) are not byte-equal (sound correlation 0.37, picture PSNR 20.4 dB);
   every vr9 clip differs from its vr7 and vr6 twin (sound correlation 0.36 to 0.55, picture PSNR 20 to 23.6 dB).
-- 08:03 PST ECAPA started detached (524 pairs): run 7410 ecapa1898.log / .rc.
+- 08:01 PST ECAPA done (524 pairs, rows/ecapa.json) and the table step done (likeness1898.json, tables.md: 7 tables).
+- 08:09 PST STAGE-SECTION-vr9.md assembled from tables.md (first draft; not yet in the stage table).
 
-## Next
-- table step, the section in /home/smarton/fasth3/private/audio-ref/STAGE-TABLE-1707.md, the reply to the serving
-  project (`ttp note --reply fb5537598cb6a678`), the `ROWS served voice likeness split off:` note, result.json.
+## Results (span / whole likeness against the clip's own voice; line 0.68)
+- LightX2V, split off: 216 female6 s41 0.464 / 0.469 (vr7 on 0.458, +0.006); 217 = 218 male0 s42 0.675 / 0.666 (on 0.692,
+  -0.017); 219 female0 s42 0.511 / 0.519 (on 0.505 vr7, 0.491 vr6; +0.006, +0.020); 220 = 221 male1 s43 0.690 / 0.686
+  (vr6 on 0.640, +0.050; picture check failed: hard cut, as vr6's 194); 222 female1 s43 0.525 / 0.532; 223 = 224 male2
+  s44 0.628 / 0.638; 225 female2 s44 0.501 / 0.506. Other speaker -0.05 to 0.06, plain twins -0.03 to 0.15.
+- ErosMax, split off: 230 male3 s42 -0.084; 231 male4 s43 0.179; 232 male5 s44 0.084; 233 female3 s42 0.151; 234 female4
+  s43 0.286: none follows (male no higher than the plain twin).
+- No vr9 clip is byte-equal to its split-on twin; repeats inside vr9 are byte-equal to their new-voice clip. By the PERF
+  lines' mp4_md5 two split-on runs also differ at male0 s42 (vr6 191 0dfc9edb, vr7 207 ed16afba, second job in both),
+  and vr9's first job shows `h3_audio_enc ev=reload` (1.18 s) where vr7's and vr6's do not: the files cannot lay the
+  difference on the split.
+- Sound: 0 clipped samples in all 22 clips; LightX2V voice clips -18.8 to -18.3 dBFS RMS against -14.7 to -13.2 plain.
+- Seconds (the serving project's own): LightX2V new voice 13.13-13.56 s, repeat 12.41-12.51 s, plain 12.15 / 12.53 s;
+  vr7 split on new 12.45 / 12.60 s; ErosMax voice 17.99-18.04 s against 16.98-17.04 s plain.
+- A plain twin exists (LightX2V s42-44, ErosMax s41-44); no second speaker of the same sex.
+
+## Next (in this order)
+1. Insert STAGE-SECTION-vr9.md into /home/smarton/fasth3/private/audio-ref/STAGE-TABLE-1707.md before `## Twin check`.
+2. `ttp note --reply fb5537598cb6a678 "<rows, under 4,000 characters, ends with [Authored by AI]>"`.
+3. `ttp note "ROWS served voice likeness split off: ..."`.
+4. tp-commit NOTES.md and STAGE-SECTION-vr9.md; `tp-commit --check`; write $TTP_RUN_DIR/result.json (cells: rows-read,
+   ecapa, control, sound, table, note-sulphur; no_push).
