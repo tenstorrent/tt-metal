@@ -73,7 +73,7 @@ meshes the system cannot provide are skipped by the fixture.
 
 ## Known failures
 
-`_lib/known_failures.py` (hand-maintained, survives regeneration) marks cases by op and case id, or `"*"` for a whole op:
+`_lib/known_failures.py` (hand-maintained, survives regeneration) marks cases on Quasar only, by op and case id, or `"*"` for a whole op:
 non-strict `xfail` for paths Quasar does not support yet, `skip` for cases that hang, and `skip` under
 `TT_METAL_SIMULATOR` for cases that abort the simulator process, listed by id or matched by rule (INT32 input to a unary, tilize, untilize, typecast or WH-transpose program). An XPASS means the entry can go. A case id hashes
 its record, so an entry for a changed record stops matching.

@@ -184,6 +184,7 @@ ORIENTATION = {"ROW_MAJOR": ttnn.ShardOrientation.ROW_MAJOR, "COL_MAJOR": ttnn.S
 # =============================================================================
 
 
+@functools.lru_cache(maxsize=None)  # called once per case at collection; the arch can't change in a process
 def is_quasar() -> bool:
     try:
         return "quasar" in ttnn.get_arch_name()
@@ -3889,6 +3890,8 @@ def case_params(cases):
         if multi and _topology(case) == "Ring":
             fixture["fabric_config"] = ttnn.FabricConfig.FABRIC_1D_RING
         marks = [pytest.mark.emulator] if fits_emulator(case) else []
-        marks += known_failures.marks_for(case)
+        # The tables record Quasar failures; on Wormhole/Blackhole resolve_op runs the mainline op.
+        if is_quasar():
+            marks += known_failures.marks_for(case)
         params.append(pytest.param(case, fixture, id=case["id"], marks=marks))
     return params
