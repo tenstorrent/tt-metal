@@ -2,7 +2,7 @@
 
 luma lines are read on raw clips; the serving host corrects them for users
 
-## The prompt, written down before the render (02:10 PST 2026-12-14)
+## The prompt, written down before the render (about 01:59 PST 2026-12-14, commit 76e3b56b27c3; the job was sent at 02:00:57 PST)
 
 Scene B's start picture, last picture and sheet are task 1857's files, unchanged
 (first.png 6b6e0e12..., last.png 78f0b210..., sheet.png 448ca5a8...; `/home/smarton/fasth3/data/t1857/in-B/`).
@@ -32,3 +32,19 @@ where the camera can truly stay still.
 - Read by `tt-project/t1857/RULE-fl.txt` (unchanged), six frames per clip and the last second.
 - Part 1 (VBench rows of cell A-fl): `fasth3-score-bean up` said no route at 01:50 PST (yyz2-d30u08: the parity clip
   has not passed; yyz2-c21u08: no answer). Tried again before the hand-off; never scored on blx04.
+
+## State at 02:06 PST 2026-12-14 (run 7303)
+
+- The one device job: broker job 102 on yyz2-d30u08, tag `bfla`, sent 02:00:57 PST by
+  `ttp detach bfl1873 --idle-ok "waits on the yyz2-d30u08 broker" -- bash tt-project/t1873/chain1873.sh`.
+  Log `tt-project/state/runs/7303/bfl1873.log`, rc file `tt-project/state/runs/7303/bfl1873.rc`
+  (`ttp detach --check <rc file>`). It queued behind Quad's preemptable job 099. Kit state: `tt-project/t1873/broker/`.
+- Files on the box: `/mnt/raid/smarton/fasth3-d30u08/t1873/` (ledger entry #10303 of yyz2-d30u08, expires in 7 days).
+- The start-only clip (s7, seed 42) is rendered inside the s7 process after the cell's `done` file, only with 110 s
+  left; rows in `out/B-start/s7/results.jsonl`, a "no room" or error line in `out/B-start/extra.jsonl`.
+- Part 1: `fasth3-score-bean up` at 02:05 PST: rc 75, no usable route (yyz2-d30u08: the parity clip has not passed
+  on the host; yyz2-c21u08: no answer). Nothing scored; never on blx04.
+- Next: when the rc file exists, `ttp copy -- rsync -a --exclude frames.yuv
+  yyz2-d30u08:/mnt/raid/smarton/fasth3-d30u08/t1873/out/ /home/smarton/fasth3/data/t1873/out/`, then
+  `python tt-project/t1873/read1873.py /home/smarton/fasth3/data/t1873/out B-fl tw,s7` (and `B-start s7`), the look,
+  the post step (equal encodes and pairs), the section in `/home/smarton/fasth3/private/fl2v-ref/CELLS-base.md`.
