@@ -3734,16 +3734,25 @@ class MiniMaxH3Pipeline(PipelineAPIMixin):
 
     def warm_split_voice(self) -> None:
         """Run one 10 s 16:9 clip of a voice job on the split recipe, as served under the request keys
-        `MINIMAX_H3_WARMUP_SPLIT_VOICE` holds; nothing without that key or on another task.
+        `MINIMAX_H3_WARMUP_SPLIT_VOICE` holds; nothing without that key or on another task, whatever the key holds.
 
         The clip compiles that job's low-res forwards, its upscale and its encodes of the voice and the two anchored
         pictures, which no other warm-up request runs, on the rungs of the ladder in use: a host that sets its own
         `bucket_ladder` after the load calls this after that. The stand-in voice is as long as the clip, which puts
         the clip on the rungs of a served job with a longer prompt and a shorter voice.
         """
-        keys = dict(item.split("=", 1) for item in os.environ.get(WARMUP_SPLIT_VOICE_ENV, "").split())
-        if not keys or self.task != "ref2va":
+        value = os.environ.get(WARMUP_SPLIT_VOICE_ENV, "")
+        if self.task != "ref2va" or not value.split():
             return
+        try:
+            keys = dict(item.split("=", 1) for item in value.split())
+            if "" in keys:  # `=3`: os.environ would refuse it without naming this key
+                raise KeyError
+            forwards = int(keys[LOWRES_STEPS_ENV])
+        except (KeyError, ValueError):
+            raise ValueError(
+                f"{WARMUP_SPLIT_VOICE_ENV} is KEY=VALUE items, {LOWRES_STEPS_ENV}=<forwards> among them, got {value!r}"
+            ) from None
         duration = 10
         height, width = resolve_canvas_size(16, 9)
         voice, sample_rate = self._warmup_audio(duration)
@@ -3753,7 +3762,7 @@ class MiniMaxH3Pipeline(PipelineAPIMixin):
             MiniMaxH3Reference(image=self._warmup_image(), anchor="first"),
             MiniMaxH3Reference(image=last, anchor="last"),
         ]
-        before = {key: os.environ.get(key) for key in keys}
+        before = {key: os.environ[key] for key in keys if key in os.environ}
         os.environ.update(keys)
         try:
             self(
@@ -3762,14 +3771,12 @@ class MiniMaxH3Pipeline(PipelineAPIMixin):
                 num_frames=get_num_frames(duration),
                 height=height,
                 width=width,
-                num_inference_steps=int(keys[LOWRES_STEPS_ENV]) + 1,
+                num_inference_steps=forwards + 1,
             )
         finally:
-            for key, value in before.items():
-                if value is None:
-                    del os.environ[key]
-                else:
-                    os.environ[key] = value
+            for key in keys:
+                del os.environ[key]
+            os.environ.update(before)
 
     def _warm_denoise_buckets(
         self, prompt: str, generation_kwargs: dict, overrides: Mapping[int, dict], rungs: Sequence[int] | None = None

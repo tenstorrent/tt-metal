@@ -441,8 +441,7 @@ def _frame_request(
     pipeline._lowres_weights = lambda: weights
     if log is not None:
         pipeline._log = log.append
-    asked = env | dict(item.split("=", 1) for item in env.get(WARMUP_SPLIT_VOICE_ENV, "").split())
-    if asked.get(LOWRES_UPSCALE_ENV) == "learned":
+    if env.get(LOWRES_UPSCALE_ENV) == "learned":
         pipeline._latent_upscaler, pipeline.mesh_device.shape = True, (4, 8)
         pipeline._learned_upscale = lambda latents, size: latents.new_zeros(*latents.shape[:3], *size)
     encoded, stages, draws = [], [], []
@@ -465,18 +464,11 @@ def _frame_request(
     monkeypatch.setattr(torch, "randn", lambda *args, **kwargs: draws.append(args) or randn(*args, **kwargs))
     frame = Image.new("RGB", size, (90, 60, 30))
     frames = dict(image=frame, last_image=frame if last_frame else None)
-    if request is not None:
+    job = dict(width=size[0], height=size[1], num_frames=get_num_frames(seconds), num_inference_steps=forwards + 1)
+    if request is None:
+        pipeline("a prompt", **(frames if references is None else dict(references=references)), **job, seed=seed)
+    else:
         request(pipeline)
-        return encoded, stages, len(draws)
-    pipeline(
-        "a prompt",
-        **(frames if references is None else dict(references=references)),
-        width=size[0],
-        height=size[1],
-        num_frames=get_num_frames(seconds),
-        num_inference_steps=forwards + 1,
-        seed=seed,
-    )
     return encoded, stages, len(draws)
 
 
@@ -807,37 +799,61 @@ def test_a_reference_request_with_no_split_keys_or_no_voice_runs_its_one_pass(mo
     assert torch.equal(video, plain_video) and torch.equal(kwargs["audio"], plain_kwargs["audio"])
 
 
-@pytest.mark.parametrize(
-    ("task", "keys", "forwards"),
-    [
-        # A reference worker started with the key: one voice job on the split recipe, 2 small forwards, the upscale
-        # and 2 full ones.
-        ("ref2va", _asks(2, 2), [2, 0, 2]),
-        # No key, or a worker that serves no references: the warm-up as before.
-        ("ref2va", {}, []),
-        ("t2va", _asks(2, 2), []),
-    ],
-)
-def test_the_warm_up_key_ends_the_warm_up_with_one_voice_job_on_the_split_recipe(monkeypatch, task, keys, forwards):
-    env = {WARMUP_SPLIT_VOICE_ENV: " ".join(f"{key}={value}" for key, value in keys.items())} if keys else {}
+def _warm_up(monkeypatch, task, env, in_stage=None):
+    """The warm-up of a worker of that task started with that environment, its own stages stand-ins and the learned
+    upscaler loaded: what `_frame_request` returns for the clip that follows them."""
 
-    def warm(pipeline):  # the warm-up's own stages are stand-ins: the clip that follows them is the test
+    def warm(pipeline):
         pipeline.task, pipeline.bucket_denoise, pipeline.dynamic_length = task, True, False
         pipeline.trace_audio = pipeline._audio_encoder_kept = False
         pipeline._warm_denoise_buckets = pipeline._capture_traces = lambda *args: {}
-        pipeline._warm_prompt_encoder = pipeline._warm_audio_decode = lambda: None
+        pipeline._warm_prompt_encoder = lambda: None
         pipeline.lowres_default_requests = list
+        pipeline._latent_upscaler, pipeline.mesh_device.shape = True, (4, 8)
+        pipeline._learned_upscale = lambda latents, size: latents.new_zeros(*latents.shape[:3], *size)
         pipeline.warmup()
 
     monkeypatch.setenv("MINIMAX_H3_WARMUP_SKIP_DECODE_WARM", "1")
     monkeypatch.setattr(ttnn, "deallocate", lambda tensor: None)  # the prompt is a stand-in
-    encoded, stages, _ = _frame_request(monkeypatch, env, request=warm)
+    return _frame_request(monkeypatch, env, request=warm, in_stage=in_stage)
+
+
+_SPLIT_JOB = " ".join(f"{key}={value}" for key, value in _asks(2, 2).items())
+
+
+@pytest.mark.parametrize(
+    ("task", "env", "forwards"),
+    [
+        # A reference worker started with the key: one voice job on the split recipe, 2 small forwards, the upscale
+        # and 2 full ones. A job key the worker was started with gives way for that clip alone.
+        ("ref2va", {WARMUP_SPLIT_VOICE_ENV: _SPLIT_JOB}, [2, 0, 2]),
+        ("ref2va", {WARMUP_SPLIT_VOICE_ENV: _SPLIT_JOB, SAMPLER_ENV: "euler"}, [2, 0, 2]),
+        # No key, or a worker that serves no references, whatever its key holds: the warm-up as before.
+        ("ref2va", {}, []),
+        ("t2va", {WARMUP_SPLIT_VOICE_ENV: _SPLIT_JOB}, []),
+        ("t2va", {WARMUP_SPLIT_VOICE_ENV: LOWRES_STEPS_ENV}, []),
+    ],
+)
+def test_the_warm_up_key_ends_the_warm_up_with_one_voice_job_on_the_split_recipe(monkeypatch, task, env, forwards):
+    samplers = []
+    encoded, stages, _ = _warm_up(monkeypatch, task, env, lambda stage: samplers.append(os.environ[SAMPLER_ENV]))
     assert [stage[2]["forwards"] for stage in stages] == forwards
-    assert not set(keys) & set(os.environ)  # the job's keys end with the clip
+    assert samplers == ["lcm"] * len(forwards)
+    # The job's keys end with the clip: each is as the worker was started.
+    assert {key: os.environ.get(key) for key in _asks(2, 2)} == {key: env.get(key) for key in _asks(2, 2)}
     if forwards:
         assert encoded == [[(1344, 768)] * 2 + [(896, 512)] * 2]
         assert stages[0][2]["reference_kinds"] == ["audio", "anchored-image", "anchored-image"]
         assert stages[0][2]["condition_spec"][0] == ("audio", 800)  # a voice as long as the clip
+
+
+@pytest.mark.parametrize(
+    "value",
+    [LOWRES_STEPS_ENV, f"{REFINE_STEPS_ENV}=2", f"{LOWRES_STEPS_ENV}=2 =3"],  # no `=`; no low-res steps; no name
+)
+def test_a_reference_worker_refuses_a_malformed_warm_up_key_by_name(monkeypatch, expect_error, value):
+    with expect_error(ValueError, f"{WARMUP_SPLIT_VOICE_ENV} is KEY=VALUE items, .* got '{value}'"):
+        _warm_up(monkeypatch, "ref2va", {WARMUP_SPLIT_VOICE_ENV: value})
 
 
 def test_the_refine_noise_is_drawn_on_the_host_while_the_first_pass_runs(monkeypatch):
