@@ -20,10 +20,17 @@ no_push. One timing job (two at most) on yyz2-d30u08 through tt-buddy's broker w
   calls `release_traces` on evict. Transformer registered with evicts = ref encoders that are not kept (2515-2530).
 
 ## State
-- 08:55 PST 12-14: driver, box script, plan, staging script written and compile; nothing staged, no job sent (0 of 2).
-- Next: tp-commit; stage on the box (+ ledger entry); device-lint; `ttp detach --step none t1901-a1 --idle-ok "waits on
-  the yyz2-d30u08 broker" -- env BROKER_BOX_QUIET=1 harness/templates/broker-box/send.sh run yyz2-d30u08 1901 a1 570
-  "Flash Fast, job kinds alternated" -- bash /mnt/raid/smarton/fasth3-d30u08/t1901/r1901.sh a1 plan-a1.json fl`;
-  `ttp obligation progress o937`; then task 1893's table corrections (note 15de16499ccfef3b); rows -> ROWS note,
-  `ttp note --reply e507442db34a726d`, `ttp note --to sulphur`, section in private/best-timings/FRESH-INPUT.md,
-  box-hours row, `ttp obligation receipt o937`, result.json.
+- 08:53 PST 12-14: staged on the box (/mnt/raid/smarton/fasth3-d30u08/t1901, ledger entry 10495; checksums match), job a1
+  sent = broker job 253 on yyz2-d30u08 (behind jobs 251 of task 1891 and 252 of task 1900). Jobs used: 1 of 2.
+  Sender: `ttp detach` name t1901-a1, log and rc in tt-project/state/runs/7420/t1901-a1.{log,rc}
+  (check: `tt-project/harness/bin/ttp detach --check tt-project/state/runs/7420/t1901-a1.rc`). `ttp obligation progress o937` recorded.
+- On the box: rows in t1901/out/a1/{results,setup}.jsonl, run log t1901/jobs/a1.log, quiet rows in
+  /mnt/raid/smarton/fasth3-d30u08/quiet/rows.log. Exit 0 = all 12 clips, 7 = stopped on time (rows kept), 75 = nothing opened.
+- Next: (a) task 1893's table corrections (counts and seeds only) in /home/smarton/fasth3/private/best-timings/FRESH-INPUT.md
+  and the answer by `ttp note --reply 15de16499ccfef3b`; (b) when a1 has ended: copy out/a1 + jobs/a1.log to
+  tt-project/t1901/out/a1/, write read1901.py (after t1893/read1893.py): per clip wall, before forward 1 by stage, each
+  forward, decodes, new programs, loads, frees, trace releases, device memory, load, chip clock, clean, digests;
+  compare fl_after_text_N with fl_after_fl; (c) cost returns: cause line (file:line) and whether text needs the memory;
+  does not return: second arm with serving's device parameters (task 1891's g4), one more job at most;
+  (d) `ttp note "ROWS kind change: ..."`, `ttp note --reply e507442db34a726d`, `ttp note --to sulphur`, section in
+  FRESH-INPUT.md, box-hours row if collect did not book it, `ttp obligation receipt o937`, tp-commit --check, result.json.
