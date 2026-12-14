@@ -73,3 +73,23 @@ Next run, in order:
 09:05 PST: s1b rows read while it ran (also in CONSOLE-PATH.md section 1): first 23.77 s; c2 warm 11.08 s =
 text encode 0.37 + forwards 9.18 (2.34, 2.27, 2.28, 2.28) + sound 0.06 + decode 1.38 + 0.09 outside; load 6.6, AICLK 1350.
 The times in the section above named 09:15 PST were written at 09:02-09:04 PST.
+
+## State 10:08 PST (run 7453, after its 1st compaction)
+- Arm S done: job s1b (broker job 254) rc 0; all rows are in section 1 of
+  `/home/smarton/fasth3/private/best-timings/CONSOLE-PATH.md` (warm clip 10.78-10.82 s, c2 with
+  a real text encode 11.08 s, fresh first clip 23.77 s, export 0.265 s).
+- Arm M: job m1 (broker job 268) failed rc 1 in 27 s: `AssertionError: trace_audio requires
+  bucket_denoise` (main's pipeline_minimax_h3.py:831). Cause: drive1899m.py passed
+  `trace_denoise=False, bucket_denoise=False`, which pins main's bucketed path; Console's runner
+  passes None for both (4x8 preset's dynamic-length eager path). Fixed (commit c817d8cd1bb9),
+  kit restaged. After job 268 the broker ran its own health gate (jobs 269-272, a reset by the
+  broker, hold ended 10:03 PST): not a reset of ours.
+- Re-sent 10:05 PST: detached chain `t1899-chain-m3` in run 7453 (m1 = broker job 273, then m2,
+  m3 while rc 7; deadline 11:20 PST). `t1899-chain-m2` was my own mis-start (it waited on
+  blx04's occupancy; stopped by its pid before it sent anything).
+- Next: rows of m1/m2 with rows1899.py (line in the 09:15 state), fill the `M this job` column
+  of section 1, redo the difference column and the answer's 2nd point, `ROWS console path:`
+  note, result.json with the chat answer, `ttp obligation receipt o936`, box-hours per job,
+  undo and close ledger entry 10487.
+- If arm M has no warm row by 11:15 PST: `TIME console path:` note and the answer from the
+  task 1205 record (27.44 s warm call, blx04, load 35) with that limit named.
