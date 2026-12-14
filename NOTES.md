@@ -28,7 +28,11 @@ directly on ltx-rt tip 3813ba32da5b. Tests only; the pipeline is untouched.
 models/tt_dit/tools/diffvae_bench.py:756 (an LTX tool, untouched here; LTX work is stopped). The code commit was made
 with `SKIP=check-models-do-not-import-tests`; every other hook ran and passed.
 
+## Landed (19:07 PST 2026-12-13)
+- `ttp checks --target origin/ltx-rt` on 38482fb60f57: 4 checks passed; the added test rerun 5 times, all passed. (Its
+  first try on spill host yyz2-c31u02 ended with a host fault, exit 75, and it ran again on blx04, whose result counts.)
+- Ponytail lane (a fresh opus subagent) on 38482fb60f57: pass, no findings (run 7143 ponytail.json).
+- `ttp push` from the land branch: pushed 38482fb60f57f73d82e2cc2693cd4bb20d725819 to origin/ltx-rt; note `landed:` sent.
+
 ## Next step
-Land branch `ttp/t1817-tests-a-plain-split-job-keeps-the-first--land` at the code commit: `ttp checks --target
-origin/ltx-rt`, the ponytail lane, `ttp push --detach`, then `ttp note "landed: <sha> tests: a plain split job keeps
-the first pass's sound"`.
+None: the task is done.
