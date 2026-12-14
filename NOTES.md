@@ -475,3 +475,15 @@ the chat. Hand off by 06:32 PST with a `continue:` follow-up for the op change a
     table says Float16_b with compile-time fp32 off; ZEROACC of the DST takes the fp32 flag.
   - job: `TT_METAL_OPERATION_TIMEOUT_SECONDS=30`, AICLK and host load read in the job, `-t` 240, preemptable.
 - Hand-off by 06:32 PST; what does not fit goes into a `continue:` follow-up (op change, second-stage controls).
+
+## 05:29 PST 12-14 (run 7371, after the 5th compaction): fixture modes refined, API facts, next step
+
+Nothing built or sent yet in this run. Fixture for control (a), one `ttnn.generic_op` program on one core, compile-time fp32 off:
+- mode 0: bf16 state CBs, FPU `mul_tiles` rescale, no bracket (today's op; shows the loss).
+- mode 2: Float32 state CBs with Default unpack, no bracket, FPU rescale: **storage-only**.
+- mode 1: Float32 state CBs + UnpackToDestFp32, rescale by SFPU `mul_binary_tile<true>` inside `enable_fp32_dest_acc()` / `disable_fp32_dest_acc()`, packer told its source is Float32 by `_llk_pack_reconfig_data_format_<true>(Float32, pack_dst_format[cb], page, c_dim, faces, false)` and `pack_reconfig_l1_acc(1)` after it; restore with `pack_reconfig_data_format(cb)` after the bracket.
+- Recurrence per merge: cur = sum of E bf16 exp tiles packed with L1 accumulation (16-bit path, outside the bracket), then cur += a * prev. Values 1.0, 2^-9, 2^-9, 2^-10 and factors 0.5, 0.75, 0.625: exact in fp32, lost in bf16.
+- Pre-check and post-check pages: a bf16 copy and FPU add before the first and after the last bracket must be bit-equal (the bracket leaves the 16-bit path as it found it).
+Facts found: the staged build tree `$B` on the box has no `tests/` folder; test kernels resolve from `$W` (TT_METAL_KERNEL_PATH=$W in devjob1874.sh), which has `tests/tt_metal/tt_metal/test_kernels/dataflow/reader_situ_glu.cpp`. Broker state is `tt-device-mcp status` (no `queue-status`). The compute-kernel sentinel is off by default: every unpack/math/pack format change is an explicit call. DST holds 4 tiles in 32-bit mode.
+Files to write: `tt-project/t1874/fx_carried_stats.cpp` (kernel, goes to `$W/tests/tt_metal/tt_metal/test_kernels/compute/fx1874_carried_stats.cpp`), `fx_carried_stats.py` (driver), `fxjob1874.sh` (box-side job).
+Next step: write them, rsync, mock-mesh compile check if the mock builds kernels, then lint + occupancy + `tt-device-mcp status` (no other job running or waiting: order o932's hang reproduction has the way), send through the kit with `-t` 240. Hand off by 06:32 PST.
