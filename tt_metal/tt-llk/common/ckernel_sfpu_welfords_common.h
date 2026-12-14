@@ -866,10 +866,10 @@ sfpi_inline void _two_pass_store_split_mean_var_to_dst_row_(std::uint32_t recipr
     TTI_SFPMUL(ckernel::p_sfpu::LREG5, ckernel::p_sfpu::LREG6, ckernel::p_sfpu::LCONST_0, ckernel::p_sfpu::LREG4, 0);
     WELFORD_SFPU_ONLINE_HAZARD_NOP();
 
-    constexpr std::uint32_t offset0                = 0;
-    constexpr std::uint32_t offset1                = 2;
-    constexpr std::uint32_t offset2                = 16;
-    constexpr std::uint32_t offset3                = 18;
+    constexpr std::uint32_t offset0 = 0;
+    constexpr std::uint32_t offset1 = 2;
+    constexpr std::uint32_t offset2 = 16;
+    constexpr std::uint32_t offset3 = 18;
 
     // Save variance while the two transpose groups form row 0 (anchor) and
     // row 16 (anchor - mean) of one split-mean tile.
@@ -1164,7 +1164,7 @@ sfpi_inline void _two_pass_horizontal_sum_mean_()
 #define TWO_PASS_REDUCE_ROTATE_MEAN()                                                                     \
     TTI_SFPSHFT2(0, ckernel::p_sfpu::LREG1, ckernel::p_sfpu::LREG1, sfpi::SFPSHFT2_MOD1_SUBVEC_SHFLROR1); \
     TTI_SFPNOP
-#define TWO_PASS_REDUCE_ADD_MEAN()    TTI_SFPADD(ckernel::p_sfpu::LREG0, ckernel::p_sfpu::LCONST_1, ckernel::p_sfpu::LREG1, ckernel::p_sfpu::LREG0, 0)
+#define TWO_PASS_REDUCE_ADD_MEAN() TTI_SFPADD(ckernel::p_sfpu::LREG0, ckernel::p_sfpu::LCONST_1, ckernel::p_sfpu::LREG1, ckernel::p_sfpu::LREG0, 0)
 
     TTI_SFPMOV(0, ckernel::p_sfpu::LREG0, ckernel::p_sfpu::LREG1, 0);
     TWO_PASS_REDUCE_ROTATE_MEAN();
@@ -1270,7 +1270,7 @@ sfpi_inline void _two_pass_store_combined_mean_var_to_dst_raw_group_(std::uint32
     TT_SFPLOADI(ckernel::p_sfpu::LREG6, sfpi::SFPLOADI_MOD0_UPPER, reciprocal_bits >> 16);
     TT_SFPLOADI(ckernel::p_sfpu::LREG6, sfpi::SFPLOADI_MOD0_LOWER, reciprocal_bits & 0xffff);
     TTI_SFPMUL(ckernel::p_sfpu::LREG5, ckernel::p_sfpu::LREG6, ckernel::p_sfpu::LCONST_0, ckernel::p_sfpu::LREG5, 0);
-    constexpr std::uint32_t scratch_tile_offset = 128;
+    constexpr std::uint32_t scratch_tile_offset   = 128;
     constexpr std::uint32_t scratch_anchor_offset = scratch_tile_offset + 4;
 
     TTI_SFPMOV(0, ckernel::p_sfpu::LREG4, ckernel::p_sfpu::LREG0, 0);
@@ -1332,7 +1332,7 @@ sfpi_inline void _calculate_welfords_tile_(std::uint32_t start_idx, const std::a
     // We load 4 rows of a tile (with 32 columns each) at a time and process them.
     // To finish the entire tile, we need to repeat this process 8 times.
 
-#ifdef WELFORD_SFPU_EXACT_RECIP
+#if 0
     if constexpr (reciprocal_size > 0)
     {
         std::uint32_t row0 = _read_recip_ahead_(reciprocal_lut, start_idx + 4);
