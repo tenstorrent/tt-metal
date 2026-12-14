@@ -314,3 +314,19 @@ Next: (1) flash1886.sh: SHARD=MINIMAX_H3_AUDIO_T_SHARD=1 for sides edge, edges; 
 (5) after the jobs: par.jsonl / par.pt of `$Q/out/<side>/ref/` to `/home/smarton/fasth3/data/t1886/edge/<side>/`,
 `accept1886.py /home/smarton/fasth3/data/t1886/edge edge0a:1 edge0b:1 edge:8 edges:8` through fasth3-cpu,
 `ttp note --reply 598c0015b02746e2`, the `ROWS voice encode acceptance:` note, result.json with no_push.
+
+## Task 1892, run 7390: jobs sent (06:52 PST 12-14)
+
+- flash1886.sh: sides edge, edges set `MINIMAX_H3_AUDIO_T_SHARD=1` (the key reads "1 on, anything else off" at 0ef5cfaa8ead).
+- Box: `/mnt/raid/smarton/fasth3-d30u08/tree-0ef5cfaa8ead` in place (COMMIT ok, 8 of 8 hashes ok; the old tree and
+  `flash1886.sha256` verify too). Change ledger entry 10431 (undo: rm -rf of that tree; ends 12-21).
+- Root kit committed with tp-commit: 370ff575a32c (six t1886 files), 8e1fff89b986 (`tt-project/t1892/collect.sh`).
+- Task 1891's chain had ended (rc 0) and the broker was empty before the send.
+- Chain: `ttp detach chain1892 ... chain1892.sh edge0a edge0b edge edges`; log and rc in
+  `tt-project/state/runs/7390/chain1892.{log,rc}`; state in the root's `tt-project/t1892/broker`
+  (`chain.log`, `<side>.done`, `ref-<side>-<try>.run.log`). First job: broker job 207 (edge0a), A rows at 0.74 s.
+- Next (after the chain's rc file exists): `bash tt-project/t1892/collect.sh` in the root (copies par.jsonl / par.pt of each
+  side to `/home/smarton/fasth3/data/t1886/edge/<side>/`, runs accept1886.py, writes `edge/accept.txt`); read the verdict
+  line, the B rows of side edges (56 and 48 hops expected to run, 40 hops and 1 hop refused on the host, row A2 bit-equal),
+  skipped / error rows; then `ttp note --reply 598c0015b02746e2 ...`, the `ROWS voice encode acceptance:` note,
+  result.json with no_push. A job that ran to its time limit: `FIRST voice hang:` note, not sent again as is.
