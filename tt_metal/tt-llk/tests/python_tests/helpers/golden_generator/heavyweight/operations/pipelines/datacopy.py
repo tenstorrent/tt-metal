@@ -3,7 +3,7 @@
 
 """Datacopy."""
 
-from typing import Sequence, Tuple
+from typing import Sequence
 
 from helpers.data_format_inference import unpacks_to_dest
 
@@ -21,9 +21,9 @@ class DataCopyGolden(Golden):
 
     op_name = "datacopy"
 
-    def tile_grid(
+    def output_tile_count(
         self, layout: FoldLayout, operand_tiles: Sequence[int]
-    ) -> Tuple[int, int]:
+    ) -> int:
         """One output tile per input tile."""
         if layout.num_tiles_per_output != 1:
             raise ValueError(
@@ -31,7 +31,7 @@ class DataCopyGolden(Golden):
                 f"not fold tiles into one Dest, so num_tiles_per_output must "
                 f"be 1, got {layout.num_tiles_per_output}"
             )
-        return super().tile_grid(layout, operand_tiles)
+        return super().output_tile_count(layout, operand_tiles)
 
     def build_chain(self, cfg: OpConfig) -> Chain:
         # A 32-bit input at dest_acc=Yes skips SrcA, which would truncate it.

@@ -790,7 +790,7 @@ def test_a_16_bit_dest_rounds_between_k_tiles():
     assert not torch.equal(got, once), "K tiles were summed before rounding"
 
 
-def test_matmul_refuses_operands_that_do_not_fit_the_tile_grid():
+def test_matmul_refuses_operands_that_do_not_fit_the_layout():
     golden = MatmulGolden(MathFidelity.LoFi, arch=QUASAR)
     with pytest.raises(  # allow-pytest.raises: host-only test
         ValueError, match="needs \\[2, 6\\]"

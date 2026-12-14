@@ -53,6 +53,11 @@ class FoldLayout:
     #: Input tiles of every operand accumulated into one Dest.
     num_tiles_per_output: int = 1
 
+    @property
+    def tiles_per_output(self) -> int:
+        """Input tiles folded into each output tile."""
+        return self.num_tiles_per_output
+
 
 @dataclass(frozen=True)
 class PackEffects:
@@ -162,11 +167,11 @@ class Golden:
     #: Refuse input tiles the chain never reads. Reuse-dest reads only some.
     READS_EVERY_INPUT: bool = True
 
-    def tile_grid(
+    def output_tile_count(
         self, layout: FoldLayout, operand_tiles: Sequence[int]
-    ) -> Tuple[int, int]:
-        """``(tiles_per_output, output_tiles)``, once the operands fit `layout`."""
-        depth = layout.num_tiles_per_output
+    ) -> int:
+        """Output tiles the run produces, once the operands fit `layout`."""
+        depth = layout.tiles_per_output
         if depth <= 0:
             raise ValueError(f"num_tiles_per_output must be positive, got {depth}")
         if len(set(operand_tiles)) > 1:
@@ -176,7 +181,7 @@ class Golden:
                 f"{operand_tiles[0]} input tiles is not a multiple of the "
                 f"{depth} tiles accumulated per Dest"
             )
-        return depth, operand_tiles[0] // depth
+        return operand_tiles[0] // depth
 
     def _resolve_layout(self, layout: Optional[object]) -> object:
         """`layout`, or the op's default, refusing another op's layout class."""
@@ -563,13 +568,13 @@ class Golden:
             self._operand_tiles(i, values, fmt, geometry)
             for i, (values, fmt) in enumerate(zip(stimuli, formats))
         ]
-        tiles_per_output, output_tiles = self.tile_grid(layout, operand_tiles)
+        output_tiles = self.output_tile_count(layout, operand_tiles)
         in_formats, cfg = self._make_config(
             formats,
             out_format,
             operands=len(stimuli),
             geometry=geometry,
-            tiles_per_output=tiles_per_output,
+            tiles_per_output=layout.tiles_per_output,
             output_tiles=output_tiles,
             layout=layout,
             dest_format=dest_format,

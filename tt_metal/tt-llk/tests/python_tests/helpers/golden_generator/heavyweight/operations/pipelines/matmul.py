@@ -91,6 +91,11 @@ class MatmulLayout:
     ct_dim: int = 1
     kt_dim: int = 1
 
+    @property
+    def tiles_per_output(self) -> int:
+        """Each output tile sums ``kt_dim`` tile products."""
+        return self.kt_dim
+
 
 class MatmulGolden(Golden):
     """L1 -> SrcA, L1 -> SrcB -> product -> Dest -> L1.
@@ -146,10 +151,10 @@ class MatmulGolden(Golden):
 
     LAYOUT = MatmulLayout
 
-    def tile_grid(
+    def output_tile_count(
         self, layout: MatmulLayout, operand_tiles: Sequence[int]
-    ) -> Tuple[int, int]:
-        """``kt_dim`` tiles fold into each of ``rt_dim * ct_dim`` outputs."""
+    ) -> int:
+        """``rt_dim * ct_dim``, once A holds ``rt_dim * kt_dim`` tiles and B ``kt_dim * ct_dim``."""
         rt, ct, kt = layout.rt_dim, layout.ct_dim, layout.kt_dim
         if min(rt, ct, kt) <= 0:
             raise ValueError(
@@ -161,7 +166,7 @@ class MatmulGolden(Golden):
                 f"operands hold {list(operand_tiles)} tiles, but rt_dim={rt}, "
                 f"ct_dim={ct}, kt_dim={kt} needs {expected}"
             )
-        return kt, rt * ct
+        return rt * ct
 
     def build_chain(self, cfg: OpConfig) -> Chain:
         """Output tile ``(r, c)`` is ``sum_k A(r, k) @ B(k, c)``, folded in Dest.
