@@ -65,8 +65,9 @@ ttnn::Tensor moe_router_packed(
 // (Blackhole): the all-gather (all_gather_async's minimal default, on its worker and mux cores in the last rows of the
 // grid) moves the rows while the router scores run on the other cores; the top-k and the weights follow as in
 // moe_router_packed. The routing is moe_router_packed's exactly. The all-gather takes all_gather_async's arguments.
-// Returns (routing, gathered rows).
-std::tuple<ttnn::Tensor, ttnn::Tensor> moe_router_packed_all_gather(
+// Returns (routing, gathered rows); gather_routing (the fused top-k): (routing, gathered rows, the routing
+// all-gathered on dim 2 as [1, H, ring * T, 3 k]), the routing's all-gather a second phase of the same workers.
+std::vector<ttnn::Tensor> moe_router_packed_all_gather(
     const ttnn::Tensor& x,
     const ttnn::Tensor& gate,
     const ttnn::Tensor& bias,
@@ -82,7 +83,8 @@ std::tuple<ttnn::Tensor, ttnn::Tensor> moe_router_packed_all_gather(
     const std::string& score_func = "sigmoid",
     std::optional<uint32_t> chunks_per_sync = std::nullopt,
     std::optional<uint32_t> num_workers_per_link = std::nullopt,
-    std::optional<uint32_t> num_buffers_per_channel = std::nullopt);
+    std::optional<uint32_t> num_buffers_per_channel = std::nullopt,
+    bool gather_routing = false);
 
 // Routing index (Blackhole): indices [..., k] uint32 ROW_MAJOR (row r = token row r of the expert input x; an id >=
 // num_experts is not routed), global_expert_idx_table [L] (local expert -> global expert, as for

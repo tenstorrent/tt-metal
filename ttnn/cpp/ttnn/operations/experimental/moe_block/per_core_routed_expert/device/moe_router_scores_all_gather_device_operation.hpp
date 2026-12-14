@@ -24,10 +24,15 @@ struct MoeRouterScoresAllGatherParams {
     MoeRouterScoresDeviceOperation::operation_attributes_t scores;
     ttnn::experimental::prim::AllGatherAsyncParams all_gather;
     ttnn::experimental::prim::AllGatherAsyncInputs all_gather_inputs;
+    // with the fused top-k: the all-gather's workers also gather the routing once the router cores have written it
+    // (a second phase on the same fabric connections; output 3: [1, H, ring_size * T, 3 top_k], the routing
+    // all-gathered on dim 2)
+    bool gather_routing = false;
 
-    static constexpr auto attribute_names = std::forward_as_tuple("apply_sigmoid", "top_k", "route_scale");
+    static constexpr auto attribute_names =
+        std::forward_as_tuple("apply_sigmoid", "top_k", "route_scale", "gather_routing");
     auto attribute_values() const {
-        return std::forward_as_tuple(scores.apply_sigmoid, scores.top_k, scores.route_scale);
+        return std::forward_as_tuple(scores.apply_sigmoid, scores.top_k, scores.route_scale, gather_routing);
     }
 };
 
@@ -117,6 +122,7 @@ std::vector<ttnn::Tensor> moe_router_scores_all_gather(
     std::optional<uint32_t> num_workers_per_link,
     std::optional<uint32_t> num_buffers_per_channel,
     uint32_t top_k = 0,
-    float route_scale = 1.0f);
+    float route_scale = 1.0f,
+    bool gather_routing = false);
 
 }  // namespace ttnn::prim

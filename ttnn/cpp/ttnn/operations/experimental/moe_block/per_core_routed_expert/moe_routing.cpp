@@ -99,7 +99,8 @@ std::vector<ttnn::Tensor> route(
     float route_scale,
     const std::string& score_func,
     bool packed,
-    ScoresFn&& scores_fn) {
+    ScoresFn&& scores_fn,
+    bool require_fused = false) {
     TT_FATAL(
         score_func == "sigmoid" || score_func == "softmax",
         "score_func must be \"sigmoid\" or \"softmax\", got \"{}\"",
@@ -112,9 +113,11 @@ std::vector<ttnn::Tensor> route(
     const ttnn::Tensor bias3 =
         bias.logical_shape().rank() == 2 ? ttnn::reshape(bias, ttnn::Shape({1, 1, experts})) : bias;
     const bool sigmoid = score_func == "sigmoid";
-    if (packed && fused_topk_requested() &&
-        router_topk_fused_supported(
-            x3, gate, n_activated_experts, sigmoid, x3.device()->compute_with_storage_grid_size())) {
+    const bool fused_ok =
+        packed && router_topk_fused_supported(
+                      x3, gate, n_activated_experts, sigmoid, x3.device()->compute_with_storage_grid_size());
+    TT_FATAL(!require_fused || fused_ok, "moe_router: gather_routing needs the fused top-k, which this shape cannot run");
+    if (fused_ok && (require_fused || fused_topk_requested())) {
         return {std::get<0>(scores_fn(x3, bias3, sigmoid, n_activated_experts, route_scale))};
     }
     auto [scores, biased] = scores_fn(x3, bias3, sigmoid, 0u, 1.0f);
@@ -182,7 +185,7 @@ ttnn::Tensor moe_router_packed(
     return out[0];
 }
 
-std::tuple<ttnn::Tensor, ttnn::Tensor> moe_router_packed_all_gather(
+std::vector<ttnn::Tensor> moe_router_packed_all_gather(
     const ttnn::Tensor& x,
     const ttnn::Tensor& gate,
     const ttnn::Tensor& bias,
@@ -198,8 +201,9 @@ std::tuple<ttnn::Tensor, ttnn::Tensor> moe_router_packed_all_gather(
     const std::string& score_func,
     std::optional<uint32_t> chunks_per_sync,
     std::optional<uint32_t> num_workers_per_link,
-    std::optional<uint32_t> num_buffers_per_channel) {
-    std::optional<ttnn::Tensor> gathered;
+    std::optional<uint32_t> num_buffers_per_channel,
+    bool gather_routing) {
+    std::optional<ttnn::Tensor> gathered, routing_all;
     auto out = route(
         x,
         gate,
@@ -225,13 +229,21 @@ std::tuple<ttnn::Tensor, ttnn::Tensor> moe_router_packed_all_gather(
                 num_workers_per_link,
                 num_buffers_per_channel,
                 top_k,
-                scale);
+                scale,
+                gather_routing && top_k > 0);
             gathered = r[2];
+            if (r.size() > 3) {
+                routing_all = r[3];
+            }
             return std::tuple<ttnn::Tensor, ttnn::Tensor>{r[0], r[1]};
-        });
+        },
+        gather_routing);
     ttnn::Tensor routing = x.logical_shape().rank() == 2
                                ? ttnn::reshape(out[0], ttnn::Shape({x.logical_shape()[-2], 3 * n_activated_experts}))
                                : out[0];
+    if (gather_routing) {
+        return {routing, *gathered, *routing_all};
+    }
     return {routing, *gathered};
 }
 

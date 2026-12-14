@@ -325,6 +325,9 @@ ProgramDescriptor router_fused_descriptor(
         {"num_experts", experts},
         {"routing_tiles", routing_tiles},
         {"route_scale_bits", std::bit_cast<uint32_t>(op.route_scale)},
+        // set by moe_router_scores_all_gather's routing phase: signal its readers once the routing is written
+        {"ag_signal", 0u},
+        {"ag_signal_sem", 0u},
     };
 
     auto reader = kernel("reader_moe_router_scores.cpp", grid, named, ReaderConfigDescriptor{});

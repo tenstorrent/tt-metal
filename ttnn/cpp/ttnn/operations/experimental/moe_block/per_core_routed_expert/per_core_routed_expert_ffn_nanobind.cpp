@@ -216,9 +216,11 @@ void bind_ops(::nanobind::module_& mod) {
             barrier_semaphore, num_links, topology, chunks_per_sync, num_workers_per_link, num_buffers_per_channel:
                 as all_gather_async.
             route_scale, score_func: as moe_router_packed.
+            gather_routing (bool): the router's top-k in the same program and the routing all-gathered by the same
+                workers after the rows (dim 2: [1, H, ring * T, 3 k]). Defaults to False.
 
         Returns:
-            Tuple[ttnn.Tensor, ttnn.Tensor]: moe_router_packed's routing, the gathered rows.
+            List[ttnn.Tensor]: moe_router_packed's routing, the gathered rows (and the gathered routing).
         )doc",
         &moe_router_packed_all_gather,
         nb::arg("x").noconvert(),
@@ -237,7 +239,8 @@ void bind_ops(::nanobind::module_& mod) {
         nb::arg("score_func") = "sigmoid",
         nb::arg("chunks_per_sync") = nb::none(),
         nb::arg("num_workers_per_link") = nb::none(),
-        nb::arg("num_buffers_per_channel") = nb::none());
+        nb::arg("num_buffers_per_channel") = nb::none(),
+        nb::arg("gather_routing") = false);
 
     ttnn::bind_function<"moe_routing_index", NS>(
         mod,

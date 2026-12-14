@@ -34,6 +34,8 @@ constexpr uint32_t grid_y = get_named_compile_time_arg_val("grid_y");
 constexpr uint32_t top_k = get_named_compile_time_arg_val("top_k");
 constexpr uint32_t num_experts = get_named_compile_time_arg_val("num_experts");
 constexpr uint32_t routing_tiles = get_named_compile_time_arg_val("routing_tiles");
+constexpr bool ag_signal = get_named_compile_time_arg_val("ag_signal") != 0;
+constexpr uint32_t ag_signal_sem = get_named_compile_time_arg_val("ag_signal_sem");
 
 constexpr uint32_t TILE_WORDS = 1024;  // fp32 tile
 constexpr uint32_t ROUTING_TILE_BYTES = 2048;  // UINT16 tile
@@ -176,5 +178,15 @@ void kernel_main() {
     }
     if (count > 0) {
         write_unit(start + count - 1, (count - 1) % 2);
+    }
+    if constexpr (ag_signal) {
+        // this core's routing is in DRAM (write_unit's barrier): one increment on each all-gather reader
+        const uint32_t sem = get_semaphore(ag_signal_sem);
+        const uint32_t targets = get_common_arg_val<uint32_t>(1);
+        for (uint32_t c = 0; c < targets; ++c) {
+            const uint32_t xy = get_common_arg_val<uint32_t>(2 + c);
+            noc_semaphore_inc(get_noc_addr(xy & 0xFFFF, xy >> 16, sem), 1);
+        }
+        noc_async_atomic_barrier();
     }
 }
