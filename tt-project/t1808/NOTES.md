@@ -19,7 +19,7 @@ Measure and read only; no code for ltx-rt (`no_push`). Times are PST of 12-13. R
 - Hand-off: `mkresult1808.py <result.json>` writes it from the rows on record.
 - Sheet cell's flicker against its twin (RULE.txt:57): reader set `sheetf` (commit 07852f4f3204), detached as
   `read1808f` (`tt-project/state/runs/7125/read1808f.{log,rc}`), ran 18:44 PST after task #1809's device job, rc 0; pulled to
-  `read/sheetf/`. Its line went out as a note (18:47 PST) and into ROWS.md.
+  `read/sheetf/`. Its line went out as a note (18:45 PST) and into ROWS.md.
 
 ## Results
 
