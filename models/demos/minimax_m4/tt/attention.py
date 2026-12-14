@@ -30,7 +30,6 @@ import torch
 
 import ttnn
 from models.demos.minimax_m4.reference.m4ref import M4Config, SyntheticM4Weights
-from models.demos.minimax_m4.reference.m4ref.fold import fold_rows
 from models.demos.minimax_m4.reference.m4ref.model import rope_cos_sin
 
 from .weights import index_perm, latent_perm
@@ -51,26 +50,6 @@ def _rotate_pairs_matrix(rot: int) -> torch.Tensor:
 def rope_rows(a: torch.Tensor) -> torch.Tensor:
     """cos/sin [..., rot/2] -> [..., rot] in the device's adjacent-pair rope order (each frequency twice, in place)."""
     return a.repeat_interleave(2, -1)
-
-
-def attention_host_weights(c, aw: dict, iw: dict) -> dict:
-    """The bf16 [K, N] matrices the attention / indexer projections are converted from (bfloat8_b), in decode's
-    column order and with decode's folds (shared m4ref.fold): Q / KV carry the attention-norm gain (fp32 multiply,
-    one RNE to bf16), O and the indexer Q / K are unfolded. The bfp8 groups run along N, so equal inputs here mean
-    bit-identical device weights on both sides (the contract test checks this function against m4ref.fold)."""
-    perm = latent_perm(c.head_dim, c.rotary_dim)
-    q = aw["q"].reshape(c.n_heads, c.head_dim, c.hidden)[:, perm].reshape(-1, c.hidden)
-    kv = aw["kv"][perm]
-    gain = aw["input_gain"]
-    d, ip = c.idx_dim, index_perm(c.idx_dim, c.idx_rotary_dim)  # keys and queries in decode's channel order
-    wq_idx = iw["query"].reshape(c.idx_heads, d, c.hidden)[:, ip].reshape(-1, c.hidden)
-    return {
-        "wq": fold_rows(q.T, gain),
-        "wkv": fold_rows(kv.T, gain),
-        "wo": aw["o"].T.contiguous().bfloat16(),
-        "wk_idx": iw["key"][ip].T.contiguous().bfloat16(),
-        "wq_idx": wq_idx.T.contiguous().bfloat16(),
-    }
 
 
 class M4PrefillAttention:
@@ -117,7 +96,7 @@ class M4PrefillAttention:
         iw = weights.indexer(layer)
         r, d = c.pool_ratio, c.idx_dim
         ip = index_perm(d, c.idx_rotary_dim)  # keys and queries in decode's channel order; q.k unchanged
-        self.wk_idx = up(hw["wk_idx"], indexer_dtype)  # [H, 128], raw residual input (no norm)
+        self.wk_idx = up(hw["wk_idx"])  # [H, 128] bf16 like decode (fold.DEVICE_DTYPE index_k), raw residual input
         self.wq_idx = up(hw["wq_idx"], indexer_dtype)  # [H, 16*128]
         self.pool_q = up((iw["pool_query"].float()[ip] * d**-0.5)[:, None], ttnn.float32)  # [128, 1]
         self.idx_k_gain = up((1 + iw["k_norm"].float()[ip]).reshape(1, 1, -1, 32), layout=ttnn.ROW_MAJOR_LAYOUT)

@@ -31,6 +31,7 @@ DEVICE_DTYPE = {
     "qkv": "bfloat8_b",  # M4_PROJ_WEIGHT_DTYPE default
     "o": "bfloat8_b",
     "index_q": "bfloat8_b",
+    "index_k": "bfloat16",  # the pool/compressor weight; decode uploads it with the stage's bf16 default
 }
 
 
@@ -106,3 +107,12 @@ def index_q(r: CheckpointReader, layer: int, *, heads: int = 16, dim: int = 128,
     hidden = w.shape[1]
     perm = rotary_permutation(dim, rotary_dim)
     return w.reshape(heads, dim, hidden)[:, perm, :].reshape(heads * dim, hidden).T.contiguous()
+
+
+def index_k(r: CheckpointReader, layer: int, *, dim: int = 128, rotary_dim: int = 64) -> torch.Tensor:
+    """Unfolded indexer key / compressor weight [H, dim], columns in rotary-pair order (bf16 on device).
+
+    Decode: ``pool_weight[:, perm]`` with pool_weight = key.T (SyntheticM4IndexerWeights.compressor_weights).
+    """
+    perm = rotary_permutation(dim, rotary_dim)
+    return r.layer(layer, "indexer.key").T[:, perm].contiguous()
