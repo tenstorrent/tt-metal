@@ -581,3 +581,40 @@ Next step: write them, rsync, mock-mesh compile check if the mock builds kernels
 - Next: the op change for control (a). Source read so far: program factory 2530-2714 (formats and buffers of the
   carried state), `sdpa_streaming_common.hpp` whole (`salad_correct_fused` 293, `normalize_row_streaming` 431),
   grep of `compute_streaming.hpp`. Hand off by about 07:20 PST with a `continue:` follow-up for what is left.
+
+## 06:10 PST 12-14 (run 7384, after its 3rd compaction): design state of the op change for control (a)
+
+Nothing in the op source is changed yet in this run. Map of the carried state (line numbers of head fa59b2e6505d;
+D = ttnn/cpp/ttnn/operations/transformer/sdpa/device, CS = D/kernels/compute/compute_streaming.hpp,
+SC = D/kernels/compute/sdpa_streaming_common.hpp, PF = D/ring_joint_sdpa_program_factory.cpp,
+DO = D/ring_joint_sdpa_device_operation.cpp, W = D/kernels/dataflow/ring_joint_writer.cpp):
+- The streaming kernel does no format reconfig before any op that reads a sum or max buffer: it relies on all eight
+  state buffers, cb_exp_max_diff and cb_recip_scratch being Float16_b like cb_qkt_im (PF:2556-2561, 2633-2666).
+- Sum producers and consumers: (1) sub_exp_block_bcast_cols CS:340-429, exp tiles packed with packer L1 accumulation
+  onto the sum tile (CS:415), pack format inherited from cb_qkt_im; (2) salad_correct_fused SC:292-366, FPU
+  mul_tiles_bcast_cols(prev.sum, exp_max_diff) packed with L1 accumulation onto cur.sum, fused into the last DST
+  batch of the output correction; (3) normalize_row_streaming SC:431-542, FPU matmul_block(sum, col_identity) then
+  recip_tile, pack to bf16 scratch.
+- Max: reduce_c_row_group CS:272-334 (custom reduce-max LLK), sub_tiles_bcast_cols_custom (never programs the SrcB
+  format), sub_exp_first_col_blocks CS:435-469. Float32 max buffers need a reconfig at each of these = wider bundle.
+- Writer: one stats_tile_bytes = get_tile_size(cb_max_in) (W:676) sizes both halves of the DRAM stats tensor
+  (rows [0,N+L) max, [N+L,2(N+L)) sum, W:808-812, 986). Stats TensorSpec is BFLOAT16 at DO:1306-1307.
+- Run-time bracket: enable_fp32_dest_acc() / disable_fp32_dest_acc(); any pack call or pack reconfig left at the
+  default DST_ACCUM_MODE inside the bracket turns the 32-bit DST read off again (sdpa_pack_tile_ooo SC:121-123
+  hardcodes DST_ACCUM_MODE). 32-bit DST holds 4 tiles. SFPU: mul_binary_tile, sfpu_reduce<SUM, Float32, REDUCE_ROW>
+  (row sums in column 0), unary_bcast<COL>.
+
+Plan (narrow variant, decision still open): Float32 for cb_sum_A/B and cb_sum_in/out with UnpackToDestFp32, stats
+tensor Float32 (DO:1306, only with the option), max buffers kept bf16 in L1 (max values are bf16-exact; widening
+them is layout only and needs the wider bundle) with the writer sizing each half by its own buffer; SALAD sum
+rescale split off the fused batch into a bracket (copy_tile prev.sum to DST, unary_bcast<COL> of exp_max_diff,
+mul_binary_tile, pack with Float32 source and L1 accumulation); final denominator in a bracket with sfpu_reduce
+replacing the FPU matmul, then recip_tile and the pack to the bf16 scratch as the explicit conversion; the main-exp
+producer unchanged (bf16 exp tiles accumulated into the Float32 sum tile: named limitation), with a pack reconfig
+for the sum buffer around CS:403-428. Refusals mirror force_legacy_compute's list plus legacy / global fp32 /
+force_legacy_compute / segmented accumulation, so merge_into_prev, seg_accum, ksplit and sink never run with it.
+Host plumbing copies force_legacy_compute (sdpa_config.hpp:39, transformer_nanobind.cpp:55/66/72-83, the nine
+"supported only by ring joint SDPA" refusals, DO:751-776).
+
+Next: host plumbing, then the kernel helpers, mock compile on yyz2-d30u08, L1 table, short matched job behind an idle
+broker. Stop for the hand-off at about 07:15 PST with a `continue:` follow-up.
