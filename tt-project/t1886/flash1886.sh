@@ -27,15 +27,17 @@ F=$S/flash
 case $SIDE in
   before) W=$T/tree-cfce12888e58 FULL=cfce12888e58c3c4ad3cd104fcbef91d12ac13e3 SUMS=$T/tree-cfce12888e58.changed.sha256 ;;
   after) W=$T/tree-759b1ee379de FULL=759b1ee379de275fd32666144c8dac89e23bd5d5 SUMS=$Q/tree-759b1ee379de.changed.sha256 ;;
-  ab) W=$T/tree-759b1ee379de FULL=759b1ee379de275fd32666144c8dac89e23bd5d5 SUMS=$Q/tree-759b1ee379de.changed.sha256 ;; # both pad policies in one process: drive1886ab.py
-  *) echo "flash1886: no side $SIDE (before, after, ab)"; exit 2 ;;
+  ab | ab0) W=$T/tree-759b1ee379de FULL=759b1ee379de275fd32666144c8dac89e23bd5d5 SUMS=$Q/tree-759b1ee379de.changed.sha256 ;; # both pad policies in one process: drive1886ab.py
+  *) echo "flash1886: no side $SIDE (before, after, ab, ab0)"; exit 2 ;;
 esac
 case $CELL in
   ref) IN=$S/in/voice DRV=$Q/bin/drive1842.py KEY=test_t1809 ;;
   fl) IN=$T/t1870/in/hedgehog DRV=$Q/bin/drive1886fl.py KEY=test_t1886 ;;
   *) echo "flash1886: no cell $CELL (ref, fl)"; exit 2 ;;
 esac
-if [ $SIDE = ab ]; then
+SHARD= # ab0: the voice encoder not split across chips (MINIMAX_H3_AUDIO_T_SHARD=0), else the preset's own
+[ $SIDE != ab0 ] || SHARD=MINIMAX_H3_AUDIO_T_SHARD=0
+if [ $SIDE = ab ] || [ $SIDE = ab0 ]; then
   [ $CELL = ref ] || { echo "flash1886: side ab has cell ref only"; exit 2; }
   DRV=$Q/bin/drive1886ab.py KEY=test_t1886ab
 fi
@@ -79,7 +81,7 @@ left=$((DL - NOW - 15))
 [ "$left" -ge 300 ] || { echo "flash1886: $left s left, 300 wanted: nothing opened"; exit 75; }
 # the clips this job is set against, from the same noise
 CMP=
-[ $SIDE != ab ] || CMP="after=$Q/out/after/$CELL"
+case $SIDE in ab | ab0) CMP="after=$Q/out/after/$CELL" ;; esac
 if [ $SIDE = after ]; then
   if [ -e "$Q/out/before/$CELL/done" ]; then CMP="before=$Q/out/before/$CELL"; else echo "flash1886: side before of cell $CELL is not done: these rows carry no compare against it"; fi
 fi
@@ -93,7 +95,7 @@ run_env() { # run_env <mask assignment or empty> <command ...>: only in a subshe
   exec env -i PATH="$T/venv/bin:/usr/local/bin:/usr/bin:/bin" HOME="$Q/home" TMPDIR="$T/tmp/job" \
     LANG=C.UTF-8 LD_LIBRARY_PATH="$B/build_Release/lib" TT_METAL_HOME="$B" TT_METAL_KERNEL_PATH="$W" \
     PYTHONPATH="$W:$B/ttnn:$B/tools" PYTHONDONTWRITEBYTECODE=1 HF_HUB_OFFLINE=1 TT_METAL_CACHE="$T/cache/jit" \
-    TT_DIT_CACHE_DIR="$T/cache/dit" $mask MINIMAX_H3_MODEL_PATH="$T/models/minimax-h3" MINIMAX_H3_DYNAMIC_LENGTH=0 \
+    TT_DIT_CACHE_DIR="$T/cache/dit" $mask $SHARD MINIMAX_H3_MODEL_PATH="$T/models/minimax-h3" MINIMAX_H3_DYNAMIC_LENGTH=0 \
     LTX_TRACED=1 MINIMAX_H3_WARMUP_SKIP_DECODE_WARM=1 MINIMAX_H3_LOWRES_STEPS=0 H3_SOL_ATTN=0 \
     MINIMAX_H3_FLASH_PATH="$F" T1809_FLASH="$F" T1809_CELL=voice T1809_ROOT="$O" T1809_IN="$IN" T1809_MODE=ref \
     T1809_ARM="$CELL-$SIDE" T1809_OVR= T1809_DEADLINE=$((DL - 40)) T1809_SHA=${FULL:0:12} \
