@@ -138,6 +138,26 @@ res = {
         "3 on the man scene, 2 of 3 on the second); without the lever card 3 + 2 at 8.81 s; no setting of the "
         "served file holds the line",
     },
+    "self_check": (
+        "New tests on the base commit, run 16:40 PST 12-13: models/tt_dit/pipelines/minimax_h3/pipeline_minimax_h3.py "
+        "checked out at the base commit 46dfa072d6a5 under the head's test file, then restored.\n"
+        "Command: python -m pytest models/tt_dit/tests/models/minimax_h3/test_lowres_steps_minimax_h3.py -q "
+        "-p no:cacheprovider -k 'reference_job_runs_the_stage_on_the_layout or voice_request_with_anchored_pictures "
+        "or voice_request_with_a_free_picture_or_no_stage or refine_pass_of_a_request_with_a_reference_soundtrack'\n"
+        "Result on the base commit 46dfa072d6a5: 5 failed, 2 passed, 166 deselected (log "
+        + RUN
+        + "/base-newtests.log).\n"
+        "test_a_reference_job_runs_the_stage_on_the_layout_and_blocks_of_its_lowres_job [anchors0] and [anchors1]: "
+        "fail on the base commit, TypeError: MiniMaxH3Pipeline._first_pass() takes 7 positional arguments but 8 were given.\n"
+        "test_a_voice_request_with_anchored_pictures_runs_the_recipes_first_pass_at_the_low_size [pictures0] and "
+        "[pictures1]: fail on the base commit, ValueError: not enough values to unpack (expected 3, got 1).\n"
+        "test_the_refine_pass_of_a_request_with_a_reference_soundtrack_returns_its_own_sound: fails on the base "
+        "commit, ValueError: too many values to unpack (expected 2).\n"
+        "test_a_voice_request_with_a_free_picture_or_no_stage_asked_runs_one_pass_as_before (2 ids): passes on the "
+        "base commit as on the head. It guards that these requests still run one pass as before, so it does not "
+        "prove the change; the other three tests do.\n"
+        "On the head all 183 tests of the two files pass."
+    ),
     "tried": [
         {
             "title": "full-sound lever on the served file (v1t) at 2 small + 2 full",

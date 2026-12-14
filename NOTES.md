@@ -352,3 +352,9 @@ a follow-up job reuses #10068.
 Left: `ttp obligation progress o874`, `tp-commit --check`, result.json in the run folder (status done, no_push).
 Open points for follow-ups: card one pass 6 on the second scene (the ceiling for seed 44), AF seconds on a calm host,
 loudness of C6 and C8 after the hold.
+
+## 16:40 PST: send-back of the new-test check, closed
+The four new tests were run on the base commit 46dfa072d6a5 (its pipeline file under the head's test file, then
+restored): 5 failed, 2 passed. The failing lines are in `self_check` of the hand-off (`scratch/result1783b.py`); the
+log is `base-newtests.log` in the run folder of run 7087. `..._free_picture_or_no_stage_asked_runs_one_pass_as_before`
+passes on the base as on the head: it guards unchanged behaviour.
