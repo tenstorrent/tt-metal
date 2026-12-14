@@ -161,9 +161,7 @@ auto get_operation_name(const typename device_operation_t::operation_attributes_
     }
 }
 
-// GCC 12 has a bug that causes a segfault when using reflection to log tensors in debug mode.
-// If building with clang, allow this to be compiled
-#if !defined(NDEBUG) && defined(__clang__)
+#if !defined(NDEBUG)
 
 template <typename device_operation_t>
 inline void log_operation(
@@ -207,9 +205,9 @@ inline void log_operation(
 
 #endif
 
-// Records `workload` into the calling thread's TTNN CommandListBuilder, with the op-owned tensors of a spec-adapter
-// workload. With binds pushed and a spec-adapter workload, first collects each program's stored CmdListBindings and
-// the tensors this call binds.
+// Records `workload` into the calling thread's TTNN CommandListBuilder, with the op-owned tensors and GlobalSemaphores
+// of a spec-adapter workload. With binds pushed and a spec-adapter workload, first collects each program's stored
+// CmdListBindings and the tensors this call binds.
 template <DeviceOperationWithMeshDeviceAdapter mesh_device_operation_t>
 [[gnu::noinline]] void record_mesh_workload(
     const typename mesh_device_operation_t::operation_attributes_t& operation_attributes,
@@ -219,16 +217,19 @@ template <DeviceOperationWithMeshDeviceAdapter mesh_device_operation_t>
     tt::tt_metal::distributed::MeshWorkload& workload,
     const typename mesh_device_operation_t::SpecSharedVariablesMap* spec_shared_variables) {
     const auto operation_name = get_operation_name<mesh_device_operation_t>(operation_attributes);
-    std::vector<std::shared_ptr<const std::vector<tt::tt_metal::MeshTensor>>> op_owned_tensors;
+    std::vector<std::shared_ptr<const void>> op_owned_resources;
     if (spec_shared_variables != nullptr) {
         for (const auto& [_, sv] : *spec_shared_variables) {
             if (sv.op_owned_tensors && !sv.op_owned_tensors->empty()) {
-                op_owned_tensors.push_back(sv.op_owned_tensors);
+                op_owned_resources.push_back(sv.op_owned_tensors);
+            }
+            if (sv.global_semaphores) {
+                op_owned_resources.push_back(sv.global_semaphores);
             }
         }
     }
     if (spec_shared_variables == nullptr || !has_active_cmd_list_binds()) {
-        record_to_command_list(operation_name, mesh_device, workload, {}, op_owned_tensors);
+        record_to_command_list(operation_name, mesh_device, workload, {}, op_owned_resources);
         return;
     }
     const auto io_mesh_tensors =
@@ -248,7 +249,7 @@ template <DeviceOperationWithMeshDeviceAdapter mesh_device_operation_t>
                     sv, io_mesh_tensors, binding.tensor_idx));
         }
     }
-    record_to_command_list(operation_name, mesh_device, workload, programs, op_owned_tensors);
+    record_to_command_list(operation_name, mesh_device, workload, programs, op_owned_resources);
 }
 
 template <DeviceOperationWithMeshDeviceAdapter mesh_device_operation_t>
@@ -453,26 +454,16 @@ CachedProgramFactory create_mesh_workload(
 
     auto program_factory = mesh_device_operation_t::select_program_factory(operation_attributes, tensor_args);
     auto program_factory_index = program_factory.index();
-    auto log_msg_func = [] {
-        log_warning(
-            tt::LogOp,
-            "Tensors that are distributed across mesh device unevenly negatively affect Op dispatch performance.");
-    };
     std::optional<CachedProgramFactory> created;
     // WorkloadFactory is unconstrained — dispatch_to_mesh_workload_factory resolves the type.
     dispatch_to_mesh_workload_factory<mesh_device_operation_t>(program_factory, [&]<typename WorkloadFactory>() {
-        ttnn::MeshCoordinateRangeSet tensor_coords;
-        if (mesh_device_operation_utils::all_tensors_have_uniform_storage(tensor_args)) {
-            // Fast path - a range covers the entire mesh.
-            tensor_coords.merge(ttnn::MeshCoordinateRange(mesh_device->shape()));
-        } else {
-            // Slow path - iterate over coordinates and merge them into a range set one by one.
-            log_msg_func();  // Work around for g++12 compiler bug
-            for (const auto& coord :
-                 mesh_device_operation_utils::extract_tensor_coordinates(tensor_args, mesh_device)) {
-                tensor_coords.merge(ttnn::MeshCoordinateRange(coord, coord));
-            }
+        if (!mesh_device_operation_utils::all_tensors_have_uniform_storage(tensor_args)) {
+            log_warning(
+                tt::LogOp,
+                "Tensors that are distributed across mesh device unevenly negatively affect Op dispatch performance.");
         }
+        const ttnn::MeshCoordinateRangeSet tensor_coords =
+            mesh_device_operation_utils::launch_ranges(tensor_args, mesh_device);
         created.emplace(
             create_mesh_workload_from_workload_factory<WorkloadFactory, mesh_device_operation_t>(
                 operation_attributes, tensor_coords, tensor_args, tensor_return_value),
@@ -788,6 +779,7 @@ typename device_operation_t::tensor_return_value_t launch_operation(
     // marking it aborted, so the capture does not lose the failing op and misnest everything after
     // it.
     tt::tt_metal::internal::ScopedTrackedFunction tracked_function(operation_name, operation_attributes, input_tensors);
+    detail::MarkCommandListRecordingFailedOnThrow mark_recording_failed_on_throw;
 
     detail::validate_input_tensors<device_operation_t>(operation_attributes, input_tensors);
 

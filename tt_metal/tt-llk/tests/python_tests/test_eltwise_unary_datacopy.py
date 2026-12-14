@@ -21,6 +21,8 @@ from helpers.llk_params import (
     Tilize,
 )
 from helpers.param_config import (
+    DATACOPY_SHARED_INPUT_DIMENSIONS,
+    generate_perf_input_dimensions,
     get_num_blocks_and_num_tiles_in_block,
     input_output_formats,
     parametrize,
@@ -110,13 +112,30 @@ SUB_BYTE_DATACOPY_FORMATS = [
     or fmt.output_format in SUB_BYTE_BFP_FORMATS
 ]
 
+
+def get_datacopy_input_dimensions(dest_acc, tile_dimensions):
+    """The sizes shared with Quasar, plus the dest-full blocks for 32x32 tiles.
+
+    16x16 and 16x32 tiles skip them: the block count is in 32x32 tile slots and
+    the non-tilize kernel reads only the block counts, so their dest-full blocks
+    repeat the [32, 256] and [64, 64] blocks.
+    """
+    if list(tile_dimensions) != [32, 32]:
+        return DATACOPY_SHARED_INPUT_DIMENSIONS
+    return DATACOPY_SHARED_INPUT_DIMENSIONS + [
+        dims
+        for dims in generate_perf_input_dimensions(dest_acc)
+        if dims not in DATACOPY_SHARED_INPUT_DIMENSIONS
+    ]
+
+
 # Shared with perf_eltwise_unary_datacopy.py so the two sweeps stay aligned.
 DATACOPY_SWEEP = dict(
     formats=DATACOPY_FORMATS,
     dest_acc=get_valid_dest_accumulation_modes,
     tile_dimensions=get_valid_tile_dimensions_datacopy,
     tilize=get_valid_tilize_datacopy,
-    input_dimensions=[[64, 64], [32, 256], [128, 256]],
+    input_dimensions=get_datacopy_input_dimensions,
 )
 DATACOPY_SUB_BYTE_SWEEP = dict(
     formats=SUB_BYTE_DATACOPY_FORMATS,

@@ -1,0 +1,22 @@
+# This file defines the test matrix for the LLK Quasar ttsim metal tests pipeline
+# (llk-quasar-ttsim-metal-tests.yaml, run by llk-quasar-ttsim-metal-tests-impl.yaml).
+#
+# Each entry represents a parallel job with the following keys:
+#   name: The display name for the job in GitHub Actions.
+#   cmd: The exact command to run (the impl sets SEED, the test order seed).
+#   skus: A mapping of SKU names to their configuration:
+#     timeout: Job timeout in minutes.
+#   owner_id: The Slack user ID to notify on failure.
+#   team: The team that owns the test.
+
+# For max allowed timeout refer to .github/time_budget.yaml
+
+- name: unit_tests_llk (Quasar ttsim, 4 shards)
+  cmd: |
+    tests/scripts/quasar/run_quasar_regression.sh --ttsim --jobs 4 --shuffle ${SEED:+--seed "$SEED"} \
+      --group unit_tests_llk --build-dir /work/build --log-dir /work/generated/test_logs/quasar_ttsim
+  skus:
+    sim_quasar:
+      timeout: 50
+  team: llk
+  budget_type: unit

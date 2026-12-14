@@ -55,6 +55,9 @@ inline constexpr const char* kPaddedForwardMetadata = "padded_forward_metadata";
 inline constexpr const char* kKStepTiles = "k_step_tiles";
 inline constexpr const char* kRowTilesPerCore = "row_tiles_per_core";
 inline constexpr const char* kKStepsPerShard = "k_steps_per_shard";
+// the x segments a shard: a shard is gathered, counted ready and processed in segments of k_steps_per_shard / it K
+// steps (HeadModel::x_segments_per_shard)
+inline constexpr const char* kXSegmentsPerShard = "x_segments_per_shard";
 inline constexpr const char* kTilesPerPacket = "tiles_per_packet";
 inline constexpr const char* kChunkRowTiles = "chunk_row_tiles";
 inline constexpr const char* kRowChunks = "row_chunks";
@@ -99,6 +102,8 @@ inline constexpr const char* kRoutingPlannerPerBlock = "routing_planner_per_bloc
 inline constexpr const char* kRoutingPlannerIdleTokens = "routing_planner_idle_tokens";
 inline constexpr const char* kRoutingPlannerIdleRowsCapacity = "routing_planner_idle_rows_capacity";
 inline constexpr const char* kRoutingPlannerIdleEntriesCapacity = "routing_planner_idle_entries_capacity";
+// (step 6's counts fit a byte: num_chips x min(top_k, fold) < 256 - a token's folded picks can repeat an expert)
+inline constexpr const char* kRoutingPlannerByteCounts = "routing_planner_byte_counts";
 inline constexpr const char* kRoutingPlannerNone = "routing_planner_none";  // 1: no instance on this kernel's cores
 
 // ---- the router cores (router_common.hpp, router_input_feeder, router_compute, router_output_writer) ----
@@ -134,12 +139,13 @@ inline constexpr const char* kKShards = "k_shards";
 inline constexpr const char* kSharedExpertHSlots = "shared_expert_h_slots";
 inline constexpr const char* kSharedExpertAccumulatorPages = "shared_expert_accumulator_pages";
 inline constexpr const char* kSharedExpertDestTiles = "shared_expert_dest_tiles";
+// gate / up holds a DEST window over a shard's K (else wide passes)
+inline constexpr const char* kGateUpHoldsDest = "gate_up_holds_dest";
 // (0: chunk-major)
 inline constexpr const char* kSharedExpertOwnerChunkRowTiles = "shared_expert_owner_chunk_row_tiles";
 inline constexpr const char* kSharedExpertOwnerRowTiles = "shared_expert_owner_row_tiles";
 inline constexpr const char* kSharedExpertChunkRowTiles = "shared_expert_chunk_row_tiles";
 inline constexpr const char* kSharedExpertWRingSlots = "shared_expert_w_ring_slots";  // 0: no W ring
-inline constexpr const char* kSharedExpertGateUpPasses = "shared_expert_gate_up_passes";
 // (0: no passes)
 inline constexpr const char* kSharedExpertReduceScatterPasses = "shared_expert_reduce_scatter_passes";
 // (1: the dispatch prep runs after the last chunk)
@@ -171,6 +177,7 @@ inline constexpr const char* kRouterRowTilesPerGroup = "router_row_tiles_per_gro
 inline constexpr const char* kRouterDepth = "router_depth";
 inline constexpr const char* kRouterKChunkTiles = "router_k_chunk_tiles";
 inline constexpr const char* kRouterDoneCredit = "router_done_credit";  // 1: the router overlay's done credit
+inline constexpr const char* kRouterOutDeferred = "router_out_deferred";  // 1: the last router out from the W loop
 inline constexpr const char* kRouterAccessorOffset = "router_accessor_compile_time_args_offset";
 inline constexpr const char* kXAcknowledgeFlagId = "x_acknowledge_flag_id";
 inline constexpr const char* kWAcknowledgeFlagId = "w_acknowledge_flag_id";

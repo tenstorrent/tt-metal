@@ -13,8 +13,9 @@
 #include "tilize_multi_core_retile_program_factory.hpp"
 #include <tt-metalium/data_formats/tile_constants.hpp>
 #include <tt-logger/tt-logger.hpp>
-#include <tt-metalium/discovery/hal.hpp>
+#include <tt-metalium/experimental/mesh_device_properties.hpp>
 #include "ttnn/operations/core/work_split/work_split_tilize.hpp"
+#include "ttnn/operations/data_movement/common/common.hpp"
 #include "ttnn/tensor/tensor_ops.hpp"
 #include <tt-metalium/workload/legacy/host_api.hpp>
 #include <tt-metalium/experimental/tensor_layout_apis_with_custom_alignment.hpp>
@@ -35,6 +36,21 @@ bool is_retile(
     const auto& input_tile = input_tensor.tensor_spec().tile();
     const auto& output_tile = operation_attributes.tile;
     return input_tile.get_width() != output_tile.get_width() || input_tile.get_height() != output_tile.get_height();
+}
+
+// A retile with more than one outer slice (the product of the dims above the last two) whose padded height differs
+// between the input and the output: each slice is padded to its own height on each side, so the rows don't line up
+// as one flattened matrix. output_slice_height is the padded height the output spec gives each slice.
+bool retile_changes_slice_height(const Tensor& input, uint32_t output_slice_height) {
+    if (input.layout() != Layout::TILE || input.logical_shape().rank() < 2) {
+        return false;
+    }
+    const auto& padded_shape = input.padded_shape();
+    const uint64_t slice_volume = static_cast<uint64_t>(padded_shape[-2]) * padded_shape[-1];
+    if (slice_volume == 0 || input.physical_volume() / slice_volume <= 1) {
+        return false;
+    }
+    return padded_shape[-2] != output_slice_height;
 }
 
 bool can_use_sharded_optimized_factories(
@@ -95,6 +111,14 @@ bool can_use_sharded_optimized_factories(
             if (shard.orientation != ShardOrientation::ROW_MAJOR) {
                 return false;
             }
+            // Every core tilizes and writes a full shard, so the shards must cover the input height
+            // exactly. A partial last shard (or idle grid cores) would write tiles past the end of the
+            // interleaved output. The retile factory clamps its writes itself.
+            const auto physical_height = input_tensor.physical_volume() / input_tensor.padded_shape()[-1];
+            if (!is_retile(operation_attributes, tensor_args) &&
+                physical_height != static_cast<uint64_t>(shard.shape[0]) * shard.grid.num_cores()) {
+                return false;
+            }
         } else if (out_layout != TensorMemoryLayout::HEIGHT_SHARDED) {
             return false;  // Only same-layout or L1 INTERLEAVED output supported for HEIGHT_SHARDED.
         }
@@ -142,9 +166,20 @@ bool can_use_sharded_optimized_factories(
     }
     return true;
 }
+
+// The legacy sharded optimized factory writes a sharded output with the input's shard spec and padded shape.
+bool output_keeps_input_padded_shape(
+    const TilizeDeviceOperation::operation_attributes_t& operation_attributes,
+    const TilizeDeviceOperation::tensor_args_t& tensor_args) {
+    const auto output_layout = operation_attributes.output_mem_config.memory_layout();
+    return output_layout != TensorMemoryLayout::INTERLEAVED && output_layout != TensorMemoryLayout::ND_SHARDED &&
+           can_use_sharded_optimized_factories(operation_attributes, tensor_args);
+}
 }  // namespace
 
 constexpr uint32_t WIDE_ROW_TILE_THRESHOLD = 32;
+constexpr uint32_t BH_MIN_BLOCK_ROW_BYTES = 1024;
+constexpr uint32_t BH_IDLE_GRID_DIVISOR = 4;
 
 void TilizeDeviceOperation::validate_on_program_cache_miss(
     const TilizeDeviceOperation::operation_attributes_t& operation_attributes,
@@ -152,12 +187,30 @@ void TilizeDeviceOperation::validate_on_program_cache_miss(
     const auto& input_tensor_a = tensor_args.input_tensor;
     TT_FATAL(input_tensor_a.storage_type() == StorageType::DEVICE, "Operands to tilize need to be on device!");
     TT_FATAL(input_tensor_a.is_allocated(), "Operands to tilize need to be allocated in buffers on device!");
+    TT_FATAL(
+        !operation_attributes.sub_core_grids.has_value() || operation_attributes.sub_core_grids->num_cores() > 0,
+        "sub_core_grids must contain at least one core");
 
     // The retile path accepts an already-tiled input as long as its tile shape differs from the
     // requested output tile shape. All other paths require row-major input.
     const bool retile = is_retile(operation_attributes, tensor_args);
     if (retile) {
         TT_FATAL(input_tensor_a.layout() == Layout::TILE, "Retile tilize (changing tile shape) requires a tiled input");
+        // The sharded retile works shard by shard on one flattened matrix and can't move rows across slices; the
+        // interleaved retile splits its work per slice.
+        // The padded height compute_output_specs gives each slice: the input's padded height or the logical height,
+        // rounded up to the output tile.
+        const uint32_t output_slice_height = tt::round_up(
+            output_keeps_input_padded_shape(operation_attributes, tensor_args) ? input_tensor_a.padded_shape()[-2]
+                                                                               : input_tensor_a.logical_shape()[-2],
+            operation_attributes.tile.get_height());
+        TT_FATAL(
+            !(input_tensor_a.is_sharded() && retile_changes_slice_height(input_tensor_a, output_slice_height)),
+            "Retile of a sharded tensor with more than one outer slice needs a height ({}) that pads to the same "
+            "height for the input tile ({}) and the output tile ({}); retile it from interleaved memory instead",
+            input_tensor_a.logical_shape()[-2],
+            input_tensor_a.tensor_spec().tile().get_height(),
+            operation_attributes.tile.get_height());
     } else {
         TT_FATAL(input_tensor_a.layout() == Layout::ROW_MAJOR, "Can only tilize row major data");
     }
@@ -224,6 +277,13 @@ void TilizeDeviceOperation::validate_on_program_cache_miss(
         TT_FATAL(
             input_tensor_a.dtype() != DataType::FP8_E4M3 || (is_floating_point(out_dt) && out_dt != DataType::FP8_E4M3),
             "FP8_E4M3 input to tilize requires a float TILE output (FLOAT32, BFLOAT16, BFLOAT8_B, or BFLOAT4_B)");
+        // Datacopy via unpack/pack cannot convert values across int<->float or the uint16<->{int32,uint32}
+        // pairs; forbid those pairs the same way FP8 is forbidden above.
+        TT_FATAL(
+            ttnn::operations::data_movement::is_datacopy_safe_dtype_conversion(input_tensor_a.dtype(), out_dt),
+            "tilize: datacopy cannot convert {} -> {} (reinterprets bits); use ttnn.typecast.",
+            input_tensor_a.dtype(),
+            out_dt);
         // The Blackhole 8-bit unpack-tilize path corrupts odd rows when the block is a single column
         // tile (ct_dim == 1, i.e. one tile per row); wider outputs are correct. Reject the broken
         // narrow case for fp8 to avoid silently-wrong data (tt-llk narrow 8-bit tilize bug).
@@ -246,7 +306,8 @@ void TilizeDeviceOperation::validate_on_program_cache_miss(
             (input_tensor_a.shard_spec().has_value() ? input_tensor_a.shard_spec().value().shape[1]
                                                      : input_tensor_a.nd_shard_spec().value().shard_shape[-1]);
         const uint32_t page_size_bytes = input_tensor_a.mesh_buffer().page_size();
-        const uint32_t alignment_requirement = hal::get_l1_alignment();
+        const uint32_t alignment_requirement =
+            tt::tt_metal::experimental::get_device_properties(*input_tensor_a.device()).node_local_mem_alignment();
         TT_FATAL(
             page_size_bytes == input_tensor_a.mesh_buffer().aligned_page_size(),
             "Input row-major shard width {} bytes gives page size {} bytes, which must be aligned to {} bytes L1 SRAM "
@@ -265,10 +326,7 @@ TilizeDeviceOperation::spec_return_value_t TilizeDeviceOperation::compute_output
     const auto& input_tensor = tensor_args.input_tensor;
     // The legacy shard-spec override only applies when the output is also sharded (same layout).
     // For the HEIGHT_SHARDED → INTERLEAVED path the output_mem_config is respected as-is.
-    const bool output_is_sharded =
-        operation_attributes.output_mem_config.memory_layout() != TensorMemoryLayout::INTERLEAVED &&
-        operation_attributes.output_mem_config.memory_layout() != TensorMemoryLayout::ND_SHARDED;
-    if (output_is_sharded && can_use_sharded_optimized_factories(operation_attributes, tensor_args)) {
+    if (output_keeps_input_padded_shape(operation_attributes, tensor_args)) {
         log_warning(
             tt::LogOp,
             "ttnn::tilize: Using input shard spec for output tensor because the legacy sharded optimized program "
@@ -298,6 +356,20 @@ TilizeDeviceOperation::spec_return_value_t TilizeDeviceOperation::compute_output
             operation_attributes.output_dtype,
             PageConfig(Layout::TILE, operation_attributes.tile),
             operation_attributes.output_mem_config))};
+}
+
+ttsl::hash::hash_t TilizeDeviceOperation::compute_program_hash(
+    const operation_attributes_t& operation_attributes, const tensor_args_t& tensor_args) {
+    // On Quasar the default multi-core program can run one or two readers depending on the L1 that is free when
+    // it is built, so two calls with the same attributes and tensor specs can need different programs.
+    const uint32_t reader_threads =
+        tensor_args.input_tensor.device()->arch() == tt::ARCH::QUASAR &&
+                std::holds_alternative<TilizeMultiCoreDefaultProgramFactory>(
+                    select_program_factory(operation_attributes, tensor_args))
+            ? TilizeMultiCoreDefaultProgramFactory::num_reader_threads(operation_attributes, tensor_args)
+            : 1;
+    return ttsl::hash::hash_objects_with_default_seed(
+        ttsl::hash::type_hash<TilizeDeviceOperation>, operation_attributes, tensor_args, reader_threads);
 }
 
 TilizeDeviceOperation::program_factory_t TilizeDeviceOperation::select_program_factory(
@@ -372,7 +444,11 @@ TilizeDeviceOperation::program_factory_t TilizeDeviceOperation::select_program_f
         uint32_t num_blocks_block =
             (input_tensor_a.padded_shape()[-1] * input_tensor_a.padded_shape()[-2]) / (tile_height * tile_width);
         auto ncores_wh = compute_ncores_wh(grid_area, num_blocks_block, num_tiles_per_row, num_tiles_per_col);
-        if (ncores < ncores_wh.ncores) {
+        // On Blackhole the block factory is slower than the default one when its per-core row
+        // segments are shorter than 1 KB, unless the default factory would use under a quarter of the grid.
+        const uint32_t block_row_bytes = ncores_wh.single_block_size * tile_width * input_tensor_a.element_size();
+        const bool short_segments = device->arch() == tt::ARCH::BLACKHOLE && block_row_bytes < BH_MIN_BLOCK_ROW_BYTES;
+        if (ncores < ncores_wh.ncores && (ncores < grid_area / BH_IDLE_GRID_DIVISOR || !short_segments)) {
             return ttnn::prim::TilizeMultiCoreBlockProgramFactory{};
         }
     }

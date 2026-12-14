@@ -506,13 +506,73 @@ bool noc_operand_ok(const tt::tt_metal::MemoryConfig& mc) {
     }
     return mc.buffer_type() == BufferType::DRAM && is_2d_shard_layout(mc);
 }
+
+bool is_32x32_tile(const tt::tt_metal::Tile& tile) {
+    return tile.get_height() == tt::constants::TILE_HEIGHT && tile.get_width() == tt::constants::TILE_WIDTH;
+}
+
+// A zero-volume output has no work to place, and an empty worker grid has nowhere to place it.
+bool has_work_to_place(const tt::tt_metal::TensorSpec& out_spec, const CoreRangeSet& worker_grid) {
+    return out_spec.padded_shape().volume() != 0 && worker_grid.num_cores() != 0;
+}
+
+// Mirrors dataflow_buffer.cpp's two directional STRIDED asserts; reject rather than trip them. The counts are the NoC
+// path's, the most DM threads a program runs. The rule's values always pass, so only a set R or W beside the compute
+// count can fail. A COL, SCALAR or VALUE operand (`one_entry_operand`) needs each compute thread to own one tile
+// counter of its input ring, so R <= C. The rule never sets R above C; a set R can.
+bool native_thread_counts_ok(const NativeTuning& tuning, bool one_entry_operand) {
+    const NativeConfig noc = resolve_native_config(tuning, {.inputs = true, .output = true});
+    const auto ratio_ok = [](uint32_t p, uint32_t c) { return std::max(p, c) % std::min(p, c) == 0; };
+    return ratio_ok(noc.reader_threads, noc.compute_threads) && ratio_ok(noc.compute_threads, noc.writer_threads) &&
+           (!one_entry_operand || noc.reader_threads <= noc.compute_threads);
+}
+
+// where(c, s, t) (WHERE_TST) and where(c, t, s) (WHERE_TTS), with a the condition and b the tensor value, are
+// validated on Quasar only for a bf16 condition, value and output of one shape, in 32x32 tiles, each interleaved in L1
+// or DRAM, with no activation.
+bool where_with_a_scalar_ok(
+    const BinaryNgDeviceOperation::operation_attributes_t& attributes,
+    const BinaryNgDeviceOperation::tensor_args_t& tensor_args) {
+    if (!tensor_args.input_tensor_b.has_value() || !attributes.scalar.has_value()) {
+        return false;
+    }
+    const Tensor& c = tensor_args.input_tensor_a;
+    const Tensor& t = *tensor_args.input_tensor_b;
+    // One logical shape: no subtile broadcast and no outer-dim broadcast.
+    if (c.dtype() != DataType::BFLOAT16 || t.dtype() != DataType::BFLOAT16 || c.logical_shape() != t.logical_shape()) {
+        return false;
+    }
+    if (attributes.input_layout_a != Layout::TILE || attributes.input_layout_b != Layout::TILE ||
+        attributes.output_layout != Layout::TILE) {
+        return false;
+    }
+    if (!attributes.lhs_activations.empty() || !attributes.rhs_activations.empty() ||
+        !attributes.post_activations.empty()) {
+        return false;
+    }
+    const auto interleaved = [](const tt::tt_metal::MemoryConfig& mc) {
+        return mc.memory_layout() == TensorMemoryLayout::INTERLEAVED &&
+               (mc.buffer_type() == BufferType::L1 || mc.buffer_type() == BufferType::DRAM);
+    };
+    // The factory splits work off the output, so its spec decides the output's checks.
+    const tt::tt_metal::TensorSpec out_spec = BinaryNgDeviceOperation::compute_output_specs(attributes, tensor_args);
+    const bool all_32x32 = is_32x32_tile(c.tensor_spec().tile()) && is_32x32_tile(t.tensor_spec().tile()) &&
+                           is_32x32_tile(out_spec.tile());
+    const bool all_interleaved =
+        interleaved(c.memory_config()) && interleaved(t.memory_config()) && interleaved(out_spec.memory_config());
+    const bool bf16_output = out_spec.data_type() == DataType::BFLOAT16;
+    return all_32x32 && all_interleaved && bf16_output && has_work_to_place(out_spec, attributes.worker_grid);
+}
 }  // namespace CMAKE_UNIQUE_NAMESPACE
 }  // namespace
 
 bool BinaryNgDeviceOperation::matches_metal_v2_slice(
     const operation_attributes_t& attributes, const tensor_args_t& tensor_args) {
-    // The Metal 2.0 factory is deprecated on Quasar. The list below is what this gate admits, not what Quasar
-    // validates. Only what the native gate refuses, and the TTNN_QSR_NATIVE=0 reference arm, reach it there.
+    // Deprecated on Quasar, where it runs only with TTNN_QSR_NATIVE=0, as the reference arm. The arch goes first, so
+    // that off Quasar the knobs are never parsed. The list below is what this gate admits, not what Quasar validates.
+    if (tensor_args.input_tensor_a.device()->arch() == tt::ARCH::QUASAR && native_tuning().enabled) {
+        return false;
+    }
     // The Metal 2.0 / DataflowBuffer factory (binary_ng_metal_v2_factory.cpp) covers the whole
     // SubtileBroadcastType::NONE, tensor-tensor, TILE slice — FPU and SFPU, any dtype (lhs/rhs must match), full
     // lhs/rhs/post activations. Each of input_a / input_b / output may INDEPENDENTLY be interleaved (DRAM or L1,
@@ -665,9 +725,9 @@ bool BinaryNgDeviceOperation::matches_metal_v2_slice(
 
 bool BinaryNgDeviceOperation::matches_quasar_native_slice(
     const operation_attributes_t& attributes, const tensor_args_t& tensor_args) {
-    // Narrower than matches_metal_v2_slice in op and dtype, but it also admits DRAM shards and a subtile broadcast in
-    // fp32, which that slice refuses. Its refusals by broadcast type are also preconditions of
-    // create_native_artifacts, which asserts them. The others keep the slice to what has been validated on Quasar.
+    // On the default path of Quasar this gate is the only way in: a program that it refuses raises in
+    // select_program_factory. Its refusals by broadcast type are also preconditions of create_native_artifacts, which
+    // asserts them. The others keep the slice to what has been validated on Quasar.
 
     // Cheap checks first: this predicate runs on EVERY dispatch, cache hits included. The arch goes before
     // native_tuning(), so that off Quasar the knobs are never parsed and the settings line is never logged.
@@ -689,26 +749,104 @@ bool BinaryNgDeviceOperation::matches_quasar_native_slice(
     }
     const auto* b = is_scalar ? nullptr : &*tensor_args.input_tensor_b;
 
-    // where-op / quantization carry their own kernels, none of which were copied.
-    if (attributes.is_where_op || attributes.is_quant_op) {
+    // Quantization needs its own kernels, and the native factory has none.
+    if (attributes.is_quant_op) {
         return false;
+    }
+    // where with two tensors and one scalar runs the where branch of the SFPU kernel, on a slice of its own. Its scalar
+    // is filled in DST, not read from a ring, so it is no one-entry operand.
+    if (attributes.is_where_op) {
+        return CMAKE_UNIQUE_NAMESPACE::where_with_a_scalar_ok(attributes, tensor_args) &&
+               CMAKE_UNIQUE_NAMESPACE::native_thread_counts_ok(tuning, /*one_entry_operand=*/false);
     }
     // Subtile broadcast runs in bf16 and fp32. In bf16 the compute expands ROW, COL and SCALAR with unary_bcast. That
     // takes no 32-bit operand on Quasar, so in fp32 the reader expands them in software and the compute copies them.
 
-    // In bf16 and MX, add and subtract run the FPU kernel; multiply, divide, maximum and minimum run the SFPU kernel;
-    // and multiply runs the FPU kernel in fast and approximate mode. In fp32 all six run the SFPU kernel. The SFPU
-    // kernel runs no other op here: each needs its own validation on Quasar.
+    // In bf16 and MX, add and subtract run the FPU kernel; multiply, divide, maximum and minimum run the SFPU kernel.
+    // In fast and approximate mode multiply runs the FPU kernel, and in bf16 divide does too. In fp32 all six run the
+    // SFPU kernel.
     const BinaryOpType op_type = attributes.binary_op_type;
-    if (op_type != BinaryOpType::ADD && op_type != BinaryOpType::SUB && op_type != BinaryOpType::MUL &&
-        op_type != BinaryOpType::DIV && op_type != BinaryOpType::MAXIMUM && op_type != BinaryOpType::MINIMUM) {
+    // a and b in one format: bf16, fp32 or one MX format; or one bf16 and one MX operand, either way round (the
+    // unpacker expands each operand to Float16_b on its own, so the compute never sees the mix). Other mixes are not
+    // validated on Quasar. The output's format is checked below.
+    const DataType dtype = a.dtype();
+    const DataType b_dtype = is_scalar ? dtype : b->dtype();
+    const bool mixed_bf16_mx =
+        !is_scalar && b_dtype != dtype &&
+        ((dtype == DataType::BFLOAT16 && is_mx(b_dtype)) || (is_mx(dtype) && b_dtype == DataType::BFLOAT16));
+    const bool mx_in = is_mx(dtype) || is_mx(b_dtype);
+    const bool fp32 = dtype == DataType::FLOAT32;
+    const bool compare = op_type == BinaryOpType::EQ || op_type == BinaryOpType::NE || op_type == BinaryOpType::LT ||
+                         op_type == BinaryOpType::LE || op_type == BinaryOpType::GT || op_type == BinaryOpType::GE;
+    bool base_op = false;
+    switch (op_type) {
+        case BinaryOpType::ADD:
+        case BinaryOpType::SUB:
+        case BinaryOpType::MUL:
+        case BinaryOpType::DIV:
+        case BinaryOpType::MAXIMUM:
+        case BinaryOpType::MINIMUM: base_op = true; break;
+        // In fp32, the chains of bias_gelu and hypot are not validated on Quasar.
+        case BinaryOpType::BIAS_GELU:
+        case BinaryOpType::HYPOT:
+            if (fp32) {
+                return false;
+            }
+            break;
+        // In bf16 OpConfig chains these around an FPU op, and in fp32 around an SFPU op. rsub in fp32, and pow, atan2
+        // and the compares in both formats, are one SFPU op.
+        case BinaryOpType::RSUB:
+        case BinaryOpType::LOGICAL_AND:
+        case BinaryOpType::LOGICAL_OR:
+        case BinaryOpType::LOGICAL_XOR:
+        case BinaryOpType::LDEXP:
+        case BinaryOpType::LOGADDEXP:
+        case BinaryOpType::LOGADDEXP2:
+        case BinaryOpType::SQUARED_DIFFERENCE:
+        case BinaryOpType::POWER:
+        case BinaryOpType::ATAN2:
+        case BinaryOpType::EQ:
+        case BinaryOpType::NE:
+        case BinaryOpType::LT:
+        case BinaryOpType::LE:
+        case BinaryOpType::GT:
+        case BinaryOpType::GE: break;
+        // Remainder beside a tensor b is not validated on Quasar.
+        case BinaryOpType::REMAINDER:
+            if (!is_scalar) {
+                return false;
+            }
+            break;
+        // The native factory runs no other op on Quasar.
+        case BinaryOpType::DIV_FLOOR:
+        case BinaryOpType::DIV_TRUNC:
+        case BinaryOpType::FMOD:
+        case BinaryOpType::BITWISE_XOR:
+        case BinaryOpType::BITWISE_AND:
+        case BinaryOpType::BITWISE_OR:
+        case BinaryOpType::LEFT_SHIFT:
+        case BinaryOpType::RIGHT_SHIFT:
+        case BinaryOpType::LOGICAL_RIGHT_SHIFT:
+        case BinaryOpType::QUANT:
+        case BinaryOpType::REQUANT:
+        case BinaryOpType::DEQUANT:
+        case BinaryOpType::GCD:
+        case BinaryOpType::LCM:
+        case BinaryOpType::ADDALPHA:
+        case BinaryOpType::SUBALPHA:
+        case BinaryOpType::XLOGY:
+        case BinaryOpType::WHERE_TST:
+        case BinaryOpType::WHERE_TTS:
+        case BinaryOpType::ISCLOSE: return false;
+    }
+    // In fp32 the reader fills a broadcast a in software, and no op but the six base ops is validated on a filled a.
+    const SubtileBroadcastType bcast = attributes.subtile_broadcast_type;
+    if (fp32 && !base_op && bcast != SubtileBroadcastType::NONE && bcast != SubtileBroadcastType::ROW_B &&
+        bcast != SubtileBroadcastType::COL_B && bcast != SubtileBroadcastType::SCALAR_B) {
         return false;
     }
-    // a and b in one format: bf16, fp32 or one MX format. The output's format is checked below. Mixed formats are not
-    // validated on Quasar.
-    const DataType dtype = a.dtype();
-    const bool mx_in = is_mx(dtype);
-    if ((dtype != DataType::BFLOAT16 && dtype != DataType::FLOAT32 && !mx_in) || (!is_scalar && b->dtype() != dtype)) {
+    if ((dtype != DataType::BFLOAT16 && dtype != DataType::FLOAT32 && !is_mx(dtype)) ||
+        (!is_scalar && b_dtype != dtype && !mixed_bf16_mx)) {
         return false;
     }
     // The factory packs a scalar in a's format into the ring of b, whose format is derived: a's on the SFPU kernel,
@@ -716,29 +854,28 @@ bool BinaryNgDeviceOperation::matches_quasar_native_slice(
     if (is_scalar && ((attributes.is_sfpu && !is_block_float(dtype)) ? dtype : DataType::BFLOAT16) != dtype) {
         return false;
     }
-    // Implied by the format, but checked, so that a routing change falls back instead of running untested: fp32 runs
-    // only the SFPU kernel, and bf16 and MX run add and subtract only on the FPU kernel.
-    const bool fp32 = dtype == DataType::FLOAT32;
-    if (fp32 && !attributes.is_sfpu) {
+    // Implied by the format, but checked, so that a routing change is refused instead of running untested: fp32 runs
+    // only the SFPU kernel, and bf16 and MX run only multiply, divide, maximum, minimum, pow, remainder, atan2 and the
+    // compares on the SFPU kernel. A compare runs only the SFPU kernel: its FPU chain (subtract, then a compare with
+    // zero) is not validated on Quasar.
+    if ((fp32 || compare) && !attributes.is_sfpu) {
         return false;
     }
     if (!fp32 && attributes.is_sfpu && op_type != BinaryOpType::MUL && op_type != BinaryOpType::DIV &&
-        op_type != BinaryOpType::MAXIMUM && op_type != BinaryOpType::MINIMUM) {
+        op_type != BinaryOpType::MAXIMUM && op_type != BinaryOpType::MINIMUM && op_type != BinaryOpType::POWER &&
+        op_type != BinaryOpType::REMAINDER && op_type != BinaryOpType::ATAN2 && !compare) {
         return false;
     }
-    // Divide in fast and approximate mode, a reciprocal pass on b before an FPU multiply, is not validated on Quasar.
-    if (!attributes.is_sfpu && op_type == BinaryOpType::DIV) {
-        return false;
-    }
+    // Only the six base ops are validated with MX. Divide in fast and approximate mode on the FPU kernel is a
+    // reciprocal chain on b before a multiply, which MX does not validate.
+    const bool mx_validated_op = base_op && (attributes.is_sfpu || op_type != BinaryOpType::DIV);
     // Attributes, not tensor.layout(): output_layout has no tensor when none was supplied.
     if (attributes.input_layout_a != Layout::TILE || (!is_scalar && attributes.input_layout_b != Layout::TILE) ||
         attributes.output_layout != Layout::TILE) {
         return false;
     }
-    const auto is_32x32 = [](const tt::tt_metal::Tile& tile) {
-        return tile.get_height() == tt::constants::TILE_HEIGHT && tile.get_width() == tt::constants::TILE_WIDTH;
-    };
-    if (!is_32x32(a.tensor_spec().tile()) || (!is_scalar && !is_32x32(b->tensor_spec().tile()))) {
+    if (!CMAKE_UNIQUE_NAMESPACE::is_32x32_tile(a.tensor_spec().tile()) ||
+        (!is_scalar && !CMAKE_UNIQUE_NAMESPACE::is_32x32_tile(b->tensor_spec().tile()))) {
         return false;
     }
 
@@ -747,26 +884,47 @@ bool BinaryNgDeviceOperation::matches_quasar_native_slice(
 
     // is_binary_sfpu_op sees only the INPUT dtypes, so add(bf16, bf16, dtype=float32) reaches here with
     // is_sfpu false. data_type(), not dtype(), on TensorSpec.
-    // The unpacker and the packer convert MX through Float16_b. Validated on Quasar: MX in with its own MX format or
-    // bf16 out, and bf16 in with an MX format out.
+    // A narrowing output (fp32 in, bf16 out) runs the fp32 program, then a TYPECAST post activation rounds it to bf16.
+    // A widening output (bf16 in, fp32 out) runs with a 32-bit DST, where no bf16 rounding hides an error of the chain,
+    // so it takes only the ops validated with it, multiply and divide only on the SFPU kernel, and no user activation.
+    // A compare writes 0 or 1, which each format holds exactly.
+    // The unpacker decodes MX to Float16_b, and the packer encodes MX from a 16-bit or a 32-bit DST. MX in with an
+    // fp32 output is a widening output.
     const DataType out_dtype = out_spec.data_type();
     const bool mx_out = is_mx(out_dtype);
-    const bool mx_to_bf16 = mx_in && out_dtype == DataType::BFLOAT16;
-    const bool bf16_to_mx = dtype == DataType::BFLOAT16 && mx_out;
-    if (out_dtype != dtype && !mx_to_bf16 && !bf16_to_mx) {
+    const bool mx_conversion = mx_out || (mx_in && out_dtype == DataType::BFLOAT16);
+    const bool narrowing = fp32 && out_dtype == DataType::BFLOAT16;
+    const bool widening_op = op_type == BinaryOpType::ADD || op_type == BinaryOpType::SUB ||
+                             op_type == BinaryOpType::RSUB || (op_type == BinaryOpType::MUL && attributes.is_sfpu) ||
+                             (op_type == BinaryOpType::DIV && attributes.is_sfpu) ||
+                             op_type == BinaryOpType::REMAINDER || op_type == BinaryOpType::LOGICAL_AND ||
+                             op_type == BinaryOpType::LOGICAL_OR || op_type == BinaryOpType::LOGICAL_XOR ||
+                             op_type == BinaryOpType::LDEXP || op_type == BinaryOpType::SQUARED_DIFFERENCE || compare;
+    const bool user_activation = !attributes.lhs_activations.empty() || !attributes.rhs_activations.empty() ||
+                                 !attributes.post_activations.empty();
+    const bool widening =
+        (dtype == DataType::BFLOAT16 || mx_in) && out_dtype == DataType::FLOAT32 && widening_op && !user_activation;
+    if (out_dtype != dtype && !narrowing && !widening && !mx_conversion) {
         return false;
     }
-    // MX takes no scalar, no subtile broadcast and no activation: those paths are not validated with MX on Quasar. An
-    // outer-dim broadcast only maps whole tiles, so it stays admitted.
-    const bool has_subtile_broadcast = attributes.subtile_broadcast_type != SubtileBroadcastType::NONE;
-    const bool has_activation = !attributes.lhs_activations.empty() || !attributes.rhs_activations.empty() ||
-                                !attributes.post_activations.empty();
-    if ((mx_in || mx_out) && (is_scalar || has_subtile_broadcast || has_activation)) {
+    // MX takes only the validated ops and no scalar beside an MX input: those paths are not validated with MX on
+    // Quasar. An activation runs after the MX decode and before the MX encode, so it is admitted. A subtile broadcast
+    // (ROW, COL, SCALAR and the mixes) is admitted: the compute expands it with unary_bcast, which the LLK supports
+    // for MX sources (the unpacker expands the MX tile to Float16_b), and the expansion rings stay in Float16_b in
+    // the factory. An outer-dim broadcast only maps whole tiles.
+    if ((mx_in || mx_out) && (!mx_validated_op || (is_scalar && mx_in))) {
+        return false;
+    }
+    // A subtile broadcast with MX, and one bf16 and one MX operand, are validated without an activation, and only
+    // with a's format, bf16 from an MX input, or MX from a bf16 a as the output.
+    const bool mx_subtile_broadcast = (mx_in || mx_out) && bcast != SubtileBroadcastType::NONE;
+    const bool mixed_format_out =
+        out_dtype == dtype || (mx_in && out_dtype == DataType::BFLOAT16) || (dtype == DataType::BFLOAT16 && mx_out);
+    if ((mx_subtile_broadcast || mixed_bf16_mx) && (user_activation || !mixed_format_out)) {
         return false;
     }
     // get_shard_volumes counts every operand's shard in the output's tiles, so those must be 32x32 too.
-    if (out_spec.tile().get_height() != tt::constants::TILE_HEIGHT ||
-        out_spec.tile().get_width() != tt::constants::TILE_WIDTH) {
+    if (!CMAKE_UNIQUE_NAMESPACE::is_32x32_tile(out_spec.tile())) {
         return false;
     }
 
@@ -781,26 +939,18 @@ bool BinaryNgDeviceOperation::matches_quasar_native_slice(
         return false;
     }
 
-    // A zero-volume output has no work to place, and an empty worker grid has nowhere to place it.
-    // Beyond that there is NO divisibility requirement: every kernel derives its own share from
+    // Beyond the work to place there is NO divisibility requirement: every kernel derives its own share from
     // thread_id and num_threads, so a remainder just gives the low thread ids one extra tile, and
     // split_work_to_cores already hands each core its own count. Threads that draw zero tiles are fine.
-    if (out_spec.padded_shape().volume() == 0 || attributes.worker_grid.num_cores() == 0) {
+    if (!CMAKE_UNIQUE_NAMESPACE::has_work_to_place(out_spec, attributes.worker_grid)) {
         return false;
     }
-    // Mirrors dataflow_buffer.cpp's two directional STRIDED asserts; reject rather than trip them. The counts
-    // are the NoC path's, the most DM threads a program runs. The rule's values always pass, so only a set R or
-    // W beside the compute count can fail.
-    const NativeConfig noc = resolve_native_config(tuning, {.inputs = true, .output = true});
-    const auto ratio_ok = [](uint32_t p, uint32_t c) { return std::max(p, c) % std::min(p, c) == 0; };
-    // A COL, SCALAR or VALUE operand needs each compute thread to own one tile counter of its input ring, so R <= C.
-    // A scalar has one, and so does every type but NONE and ROW. The rule never sets R above C; a set R can.
+    // A scalar is a one-entry operand, and so is an operand of every subtile broadcast type but NONE and ROW.
     const SubtileBroadcastType type = attributes.subtile_broadcast_type;
     const bool one_entry_operand =
         is_scalar || (type != SubtileBroadcastType::NONE && type != SubtileBroadcastType::ROW_A &&
                       type != SubtileBroadcastType::ROW_B);
-    return ratio_ok(noc.reader_threads, noc.compute_threads) && ratio_ok(noc.compute_threads, noc.writer_threads) &&
-           (!one_entry_operand || noc.reader_threads <= noc.compute_threads);
+    return CMAKE_UNIQUE_NAMESPACE::native_thread_counts_ok(tuning, one_entry_operand);
 }
 
 BinaryNgDeviceOperation::program_factory_t BinaryNgDeviceOperation::select_program_factory(
@@ -811,18 +961,20 @@ BinaryNgDeviceOperation::program_factory_t BinaryNgDeviceOperation::select_progr
         return ProgramFactoryQuasarNative{};
     }
     // DFB / Metal 2.0 for the matching slice (arch-portable: CB-backed on WH/BH, overlay-backed on Quasar).
-    // On Quasar this factory is deprecated: it takes only what the native slice refuses.
+    // On Quasar this factory is deprecated: it runs only with TTNN_QSR_NATIVE=0.
     if (matches_metal_v2_slice(attributes, tensor_args)) {
         return ProgramFactoryMetalV2{};
     }
     const auto& a = tensor_args.input_tensor_a;
     const auto& b = tensor_args.input_tensor_b;
     TT_THROW(
-        "ttnn.experimental.quasar binary op {} is not supported for a {} {}, b {}, broadcast {}. Unsupported cases "
-        "include mixed a and b dtypes, int32, row-major layout, where, quantization, zero volume, a subtile broadcast "
-        "in a dtype other than bfloat16 or float32, and a float32 subtile broadcast off the native factory: with "
-        "TTNN_QSR_NATIVE=0, or with more reader than compute threads beside a COL or SCALAR operand. On Wormhole or "
-        "Blackhole, use the production ttnn op.",
+        "ttnn.experimental.quasar binary op {} is not supported for a {} {}, b {}, broadcast {}. On Quasar the native "
+        "factory runs what its gate admits; TTNN_QSR_NATIVE=0 selects the deprecated Metal 2.0 factory instead, which "
+        "refuses a float32 subtile broadcast and a DRAM shard. Unsupported cases include mixed a and b dtypes, int32, "
+        "row-major layout, where with a scalar unless its condition and value are bf16 of one shape and interleaved, "
+        "quantization, zero volume, an op or format that the native gate does not admit, and "
+        "TTNN_QSR_* thread counts that break a ring's ratio, or that put more reader than compute threads beside a "
+        "COL, SCALAR or scalar operand. On Wormhole or Blackhole, use the production ttnn op.",
         enchantum::to_string(attributes.binary_op_type),
         a.dtype(),
         attributes.input_layout_a,

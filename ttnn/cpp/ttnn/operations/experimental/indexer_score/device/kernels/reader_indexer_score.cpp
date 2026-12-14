@@ -336,6 +336,7 @@ inline void expand_w_group() {
     constexpr uint32_t face_words = FACE_HW / bf16_per_word;
     constexpr uint32_t tile_words = TILE_HW / bf16_per_word;
     constexpr uint32_t bf16_bits = sizeof(uint16_t) * 8;
+    constexpr uint32_t bf16_pair_magnitude = ~((1u << (bf16_bits - 1)) | (1u << (2 * bf16_bits - 1)));
     // read_w_group reserved the output group; compute waits until expansion finishes.
     // Walk input tiles and head pairs backward: expanded destinations are at or after their
     // source tile. The final head-0 store aliases its original column without changing it.
@@ -354,14 +355,29 @@ inline void expand_w_group() {
                     addr + (q_row * num_heads + ht * TILE_WIDTH + h) * bf16_tile_bytes);
                 // Extract two BF16 heads per word. Word stores also set the unused column 1;
                 // this avoids narrow L1 accesses.
+                uint32_t negative_rows_lo = 0;  // packer gate: rows of head h with a negative gate
+                uint32_t negative_rows_hi = 0;  // ... and of head h + 1
                 for (uint32_t r = 0; r < TILE_HEIGHT; ++r) {
                     const uint32_t row_offset =
                         (r / FACE_HEIGHT) * (TILE_WIDTH / FACE_WIDTH) * face_words + (r % FACE_HEIGHT) * face_row_words;
-                    const uint32_t pair =
-                        src[row_offset + (h / FACE_WIDTH) * face_words + (h % FACE_WIDTH) / bf16_per_word];
+                    uint32_t pair = src[row_offset + (h / FACE_WIDTH) * face_words + (h % FACE_WIDTH) / bf16_per_word];
+                    if constexpr (packer_gate) {
+                        // Keep each gate's sign as a row bit and store |w| (q is scaled by it).
+                        negative_rows_lo |= ((pair >> (bf16_bits - 1)) & 1) << r;
+                        negative_rows_hi |= (pair >> (2 * bf16_bits - 1)) << r;
+                        pair &= bf16_pair_magnitude;
+                    }
                     dst[row_offset] = pair;
                     if (ht * TILE_WIDTH + h + 1 < num_heads) {
                         dst[tile_words + row_offset] = pair >> bf16_bits;
+                    }
+                }
+                if constexpr (packer_gate) {
+                    auto* signs = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(addr + w_sign_tile * bf16_tile_bytes);
+                    const uint32_t head = ht * TILE_WIDTH + h;
+                    signs[q_row * num_heads + head] = negative_rows_lo;
+                    if (head + 1 < num_heads) {
+                        signs[q_row * num_heads + head + 1] = negative_rows_hi;
                     }
                 }
             }
@@ -406,14 +422,18 @@ inline void read_w_group(Noc noc, const WAcc& w_acc, uint32_t q_row_start, const
     }
 }
 
-/** Read one k tile's head_dim_tiles pages [base, base+head_dim_tiles) from `acc` into the CB at `ptr`,
- *  advancing ptr. The per-tile page loop shared by read_k_chunk and both (local / remote) branches of
- *  read_k_chunk_fused -- only the accessor and the page base differ. */
+/** Read k column k_col's head_dim_tiles pages [base, base+head_dim_tiles) from `acc` into the chunk at
+ *  `addr` (slots per k_chunk_tile). The per-tile page loop shared by read_k_chunk and both (local / remote)
+ *  branches of read_k_chunk_fused -- only the accessor and the page base differ. */
 template <typename Acc>
-inline void read_ktile_dims(Noc noc, const Acc& acc, uint32_t& ptr, uint32_t base) {
+inline void read_ktile_dims(Noc noc, const Acc& acc, uint32_t addr, uint32_t k_col, uint32_t base) {
     for (uint32_t dim_tile = 0; dim_tile < head_dim_tiles; ++dim_tile) {
-        noc.async_read(acc, CoreLocalMem<uint32_t>(ptr), k_tile_bytes, {.page_id = base + dim_tile}, {});
-        ptr += k_tile_bytes;
+        noc.async_read(
+            acc,
+            CoreLocalMem<uint32_t>(addr + k_chunk_tile(k_col, dim_tile) * k_tile_bytes),
+            k_tile_bytes,
+            {.page_id = base + dim_tile},
+            {});
     }
 }
 
@@ -431,11 +451,10 @@ inline void read_k_chunk(
     // slot shift; 0 when not indexed.
     read_block_or_mcast<cb_k, k_mcast_on, k_send_sem, k_recv_sem, k_valid_sem>(
         noc, k_chunk_tiles, k_chunk_tiles * k_tile_bytes, k_dir, [&](uint32_t addr) {
-            uint32_t ptr = addr;
             for (uint32_t k_col = 0; k_col < k_tiles_in_unit; ++k_col) {
                 // bc_ktile: identity for contiguous K; invP(logical seq tile) for the per-SP-shard block-cyclic layout.
                 const uint32_t seq_tile = bc_ktile(k_tile_start + k_col);
-                read_ktile_dims(noc, k_acc, ptr, k_batch_page_offset + seq_tile * head_dim_tiles);
+                read_ktile_dims(noc, k_acc, addr, k_col, k_batch_page_offset + seq_tile * head_dim_tiles);
             }
         });
 }
@@ -456,19 +475,19 @@ inline void read_k_chunk_fused(
     uint32_t local_batch_page_offset) {
     read_block_or_mcast<cb_k, k_mcast_on, k_send_sem, k_recv_sem, k_valid_sem>(
         noc, k_chunk_tiles, k_chunk_tiles * k_tile_bytes, k_dir, [&](uint32_t addr) {
-            uint32_t ptr = addr;
             for (uint32_t k_col = 0; k_col < k_tiles_in_unit; ++k_col) {
                 const uint32_t physical_tile = physical_tile_start + k_col;
                 const uint32_t shard = physical_tile / tiles_per_shard;
                 if (shard == ring_index) {
                     const uint32_t local_base =
                         local_batch_page_offset + (physical_tile - ring_index * tiles_per_shard) * head_dim_tiles;
-                    read_ktile_dims(noc, k_local_acc, ptr, local_base);  // OWN shard from the SP-local cache
+                    read_ktile_dims(noc, k_local_acc, addr, k_col, local_base);  // OWN shard from the SP-local cache
                 } else {
                     read_ktile_dims(
                         noc,
                         k_acc,
-                        ptr,
+                        addr,
+                        k_col,
                         gathered_batch_page_offset + physical_tile * head_dim_tiles);  // remote shard
                 }
             }
@@ -632,7 +651,6 @@ void kernel_main() {
     constexpr uint32_t schedule_group_rows = get_named_compile_time_arg_val("schedule_group_rows");
     constexpr uint32_t schedule_max_bands = get_named_compile_time_arg_val("schedule_max_bands");
     constexpr uint32_t schedule_ring_size = get_named_compile_time_arg_val("schedule_ring_size");
-    constexpr uint32_t schedule_rotate = get_named_compile_time_arg_val("schedule_rotate");
     constexpr uint32_t schedule_units = get_named_compile_time_arg_val("schedule_units");
     const uint32_t q_addr = get_common_arg_val<uint32_t>(indexer_common::reader::Q);
     const uint32_t k_addr = get_common_arg_val<uint32_t>(indexer_common::reader::K);
@@ -642,9 +660,7 @@ void kernel_main() {
     constexpr uint32_t group_stride = schedule_group_rows;
     constexpr uint32_t num_groups = schedule_groups;
     const auto schedule = indexer_schedule::for_core<fused_ring_enabled>(
-        core_id,
-        group_stride,
-        {schedule_ring_size, schedule_units, 0, 0, schedule_blocks, schedule_cols, schedule_rotate});
+        core_id, group_stride, {schedule_ring_size, schedule_units, 0, 0, schedule_blocks, schedule_cols});
     const uint32_t row_group0 = schedule.row_group;
     const uint32_t band0 = schedule.band_start;
     const uint32_t num_bands = schedule.band_count;
@@ -711,7 +727,7 @@ void kernel_main() {
     // argument reads behind if constexpr, so the regular binary never touches the fused-only tail.
     const auto run = [&](const FusedRingGate* gate) {
         build_mask_tiles(noc);
-        if constexpr (block_pool) {
+        if constexpr (block_pool || block_max_out) {
             dataflow_kernel_lib::calculate_and_prepare_reduce_scaler<
                 cb_scaler,
                 ckernel::PoolType::MAX,
@@ -724,13 +740,8 @@ void kernel_main() {
         shard_span.set_valid_k_len_tiles(kv_len_tiles);
         const uint32_t band_iters = stream_heads ? max_bands : num_bands;
         for (uint32_t phase = 0; phase < num_groups; ++phase) {
-            auto ring_schedule = indexer_ring_schedule::for_lane<
-                fused_physical_sp,
-                k_len_tiles,
-                k_tiles_per_unit,
-                schedule_blocks,
-                schedule_cols,
-                schedule_rotate>(band0);
+            auto ring_schedule = indexer_ring_schedule::
+                for_lane<fused_physical_sp, k_len_tiles, k_tiles_per_unit, schedule_blocks, schedule_cols>(band0);
             const uint32_t group = row_group0 + phase * group_stride;
             const uint32_t q_row_start = group * q_tiles_per_unit;
             if constexpr (fuse_single) {

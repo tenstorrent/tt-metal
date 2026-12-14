@@ -8,6 +8,7 @@ import os
 import yaml
 from dataclasses import dataclass
 from typing import Union
+import ttml
 from ttml.common.utils import get_tt_metal_runtime_root, validate_precision
 from ttml.fsdp import _compile_replicate_patterns
 
@@ -31,12 +32,17 @@ class DeviceConfig:
         self.device_ids = device_config.get("device_ids", None)
         self.enable_tp = device_config.get("enable_tp", False)
         self.enable_ddp = device_config.get("enable_ddp", False)
+        self.cp_config = ttml.autograd.read_cp_config(device_config)
+        self.enable_cp = self.cp_config is not None
         # MoE expert-parallel axis index in `mesh_shape`. -1 (default)
         # disables MoE-only EP; 0/1/... selects which mesh axis to partition the
         # MoE experts across. The axis is registered on the mesh under the name
         # "moe_ep" and is used by sparse_ep (SparseMoEEP).
         self.moe_axis = int(device_config.get("moe_axis", -1))
         self.enable_fsdp = device_config.get("enable_fsdp", False)
+        # Megatron sequence parallelism shares the "tp" axis (requires enable_tp), so it only
+        # toggles the model's sequence-sharded residual path, not mesh construction.
+        self.enable_sp = device_config.get("enable_sp", False)
         # Defaults to True: build as deferred metadata -> fully_shard -> materialize already-sharded,
         # so large models (e.g. 32B) never materialize a full replicated copy on one chip.
         # Set to false to opt into the eager (full-replicated, then shard) path.
@@ -47,6 +53,8 @@ class DeviceConfig:
         replicate = [] if replicate is None else replicate
         _compile_replicate_patterns(replicate, what="device_config.fsdp_replicate_params")
         self.fsdp_replicate_params = list(replicate)
+        if self.enable_cp and (self.enable_ddp or self.enable_fsdp or self.enable_sp):
+            raise ValueError("enable_cp runs alone or with enable_tp; DDP, FSDP and SP with CP are not supported yet")
 
     def total_devices(self) -> int:
         """Get total number of devices in mesh.
@@ -172,21 +180,10 @@ class SpeedrunSchedulerConfig:
         )
 
 
-class PipelineParallelHostConfig:
-    """Host-side representation of pipeline-parallel configuration.
-
-    Parsed from YAML under multihost_config.pipeline_parallel_config.
-    """
-
-    def __init__(self, cfg: dict):
-        self.num_blocks = int(cfg.get("num_blocks", 0))
-        self.blocks_per_rank = {int(k): int(v) for k, v in dict(cfg.get("blocks_per_rank", {})).items()}
-
-
 class MultiHostConfig:
     """Configuration for multihost (multi-process) execution.
 
-    Captures transport and optional pipeline-parallel settings.
+    Captures transport settings.
     """
 
     def __init__(self, yaml_config: Union[dict, str]):
@@ -200,9 +197,6 @@ class MultiHostConfig:
         self.num_workers = int(mh.get("num_workers", 1))
         # Keep as lowercase string to avoid importing native enums here
         self.socket_type = str(mh.get("socket_type", "mpi")).strip().lower()
-
-        pp_cfg = mh.get("pipeline_parallel_config")
-        self.pipeline_parallel_config = PipelineParallelHostConfig(pp_cfg) if isinstance(pp_cfg, dict) else None
 
 
 def yaml_deep_update(original: dict, updates: dict) -> dict:
@@ -295,12 +289,3 @@ def get_model_config(
     model_config = TransformerConfig(model_config)
 
     return model_config
-
-
-def resolve_multihost_config(yaml_config: dict) -> MultiHostConfig:
-    """Multihost config of a full training config: the YAML that ``training_config.multihost_config`` points to,
-    or an empty (disabled) config if it is not set."""
-    tc = yaml_config.get("training_config", {})
-    if "multihost_config" in tc:
-        return MultiHostConfig(load_config(tc["multihost_config"]))
-    return MultiHostConfig({})

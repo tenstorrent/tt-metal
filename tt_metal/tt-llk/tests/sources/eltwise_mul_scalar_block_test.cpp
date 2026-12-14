@@ -60,10 +60,10 @@ void run_kernel(RUNTIME_PARAMETERS params)
             {
                 for (int block = 0; block < NUM_BLOCKS; ++block)
                 {
-                    _perf_unpack_set_valid(ckernel::SrcB);
+                    _perf_unpack_set_valid(ckernel::p_srcs::SrcB);
                     for (std::uint32_t tile = 0; tile < NUM_TILES_IN_BLOCK; ++tile)
                     {
-                        _perf_unpack_set_valid(ckernel::SrcA);
+                        _perf_unpack_set_valid(ckernel::p_srcs::SrcA);
                     }
                 }
             }
@@ -123,9 +123,9 @@ void run_kernel(RUNTIME_PARAMETERS params)
                 {
                     for (std::uint32_t tile = 0; tile < NUM_TILES_IN_BLOCK; ++tile)
                     {
-                        _perf_math_clear_valid(ckernel::SrcA);
+                        _perf_math_clear_valid(ckernel::p_srcs::SrcA);
                     }
-                    _perf_math_clear_valid(ckernel::SrcB);
+                    _perf_math_clear_valid(ckernel::p_srcs::SrcB);
                 }
             }
         }

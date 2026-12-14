@@ -174,9 +174,9 @@ init_packages() {
                     gpp_package="g++-12"
                     echo "[INFO] Using g++-12 for Ubuntu 22.04 (gcc-12 will be installed as dependency)"
                     ;;
-                "noble") # 24.04
+                "noble"|"resolute") # 24.04, 26.04 (26.04's default g++ is 15)
                     gpp_package="g++-14"
-                    echo "[INFO] Using g++-14 for Ubuntu 24.04 (gcc-14 will be installed as dependency)"
+                    echo "[INFO] Using g++-14 for Ubuntu $OS_VERSION (gcc-14 will be installed as dependency)"
                     ;;
                 *)
                     echo "[INFO] Using default g++ for $OS_ID $OS_VERSION"
@@ -268,6 +268,40 @@ prep_system() {
     esac
 }
 
+# Remove the LLVM apt sources this script has ever written; prep_ubuntu_system
+# re-adds the ones that exist.
+reset_llvm_apt_sources() {
+    if ! is_debian_based; then
+        return
+    fi
+
+    rm -f /etc/apt/sources.list.d/llvm-{17,20,23}.list /etc/apt/preferences.d/llvm-23
+}
+
+# Add the apt.llvm.org repo for one LLVM version if it is published for this
+# release (it lags new releases). Returns 1 on a 404; any other probe failure
+# exits, so a network error can't silently drop the LLVM packages.
+add_llvm_apt_repo() {
+    local version="$1"
+    local keyring="$2"
+    local url="https://apt.llvm.org/$OS_CODENAME/dists/llvm-toolchain-$OS_CODENAME-$version/Release"
+    local probe # separate from the assignment so $? is wget's
+
+    if probe="$(wget -S --spider --tries=3 --timeout=20 "$url" 2>&1)"; then
+        echo "deb [signed-by=$keyring] https://apt.llvm.org/$OS_CODENAME/ llvm-toolchain-$OS_CODENAME-$version main" | tee "/etc/apt/sources.list.d/llvm-$version.list"
+        return 0
+    fi
+
+    if echo "$probe" | grep -qE '404 Not Found|Remote file does not exist'; then
+        echo "[INFO] apt.llvm.org has no LLVM $version repository for $OS_CODENAME; using the distro archive"
+        return 1
+    fi
+
+    echo "[ERROR] Could not reach apt.llvm.org to check for LLVM $version ($OS_CODENAME):" >&2
+    echo "$probe" >&2
+    exit 1
+}
+
 prep_ubuntu_system() {
     echo "[INFO] Preparing Ubuntu/Debian system..."
     # Update package lists and install basic tools
@@ -281,24 +315,18 @@ prep_ubuntu_system() {
     ( set -o pipefail; wget -O - https://apt.llvm.org/llvm-snapshot.gpg.key | gpg --dearmor --batch --yes --no-tty -o "$llvm_keyring_tmp" )
     chmod 0644 "$llvm_keyring_tmp"
     mv -f "$llvm_keyring_tmp" "$llvm_keyring"
-    # apt.llvm.org doesn't publish v20 for newer releases (e.g. Ubuntu 26.04, whose
-    # own archive ships clang-20), and a missing repo makes apt-get update fail.
-    if wget -q --spider "https://apt.llvm.org/$OS_CODENAME/dists/llvm-toolchain-$OS_CODENAME-20/Release"; then
-        echo "deb [signed-by=$llvm_keyring] https://apt.llvm.org/$OS_CODENAME/ llvm-toolchain-$OS_CODENAME-20 main" | tee /etc/apt/sources.list.d/llvm-20.list
-    else
-        echo "[INFO] apt.llvm.org has no LLVM 20 repository for $OS_CODENAME; using the distro archive"
-    fi
-    # Also v23
-    echo "deb [signed-by=$llvm_keyring] https://apt.llvm.org/$OS_CODENAME/ llvm-toolchain-$OS_CODENAME-23 main" | tee /etc/apt/sources.list.d/llvm-23.list
+    add_llvm_apt_repo 20 "$llvm_keyring" || true
 
-    # Without this, apt resolves shared package names (e.g. libc++1) to the
-    # highest major version across repos, breaking libc++-20-dev ("held broken
-    # packages"). Exact-name packages like clang-tidy-23 still install fine.
-    cat <<EOF | tee /etc/apt/preferences.d/llvm-23
+    if add_llvm_apt_repo 23 "$llvm_keyring"; then
+        # Without this, apt resolves shared package names (e.g. libc++1) to the
+        # highest major version across repos, breaking libc++-20-dev ("held broken
+        # packages"). Exact-name packages like clang-tidy-23 still install fine.
+        cat <<EOF | tee /etc/apt/preferences.d/llvm-23
 Package: *
 Pin: release n=llvm-toolchain-$OS_CODENAME-23
 Pin-Priority: 100
 EOF
+    fi
 
     # Install CMake from GitHub releases (skip in Docker, cmake provided via tool image)
     if [ "$docker" -ne 1 ]; then
@@ -365,7 +393,7 @@ configure_compiler_alternatives() {
                 update-alternatives --set g++ /usr/bin/g++-12 2>/dev/null || true
             fi
             ;;
-        24.04*)
+        24.04*|26.04*)
             if [ -x /usr/bin/gcc-14 ]; then
                 echo "[INFO] Setting gcc-14/g++-14 as defaults via update-alternatives"
                 update-alternatives --install /usr/bin/gcc gcc /usr/bin/gcc-14 140 || true
@@ -386,11 +414,24 @@ configure_compiler_alternatives() {
             update-alternatives --install /usr/bin/$tool $tool /usr/bin/${tool}-20 100 || true
             update-alternatives --set $tool /usr/bin/${tool}-20 2>/dev/null || true
         done
-        if [ -x /usr/bin/clang-tidy-20 ]; then
-            update-alternatives --install /usr/bin/clang-tidy clang-tidy /usr/bin/clang-tidy-20 100 || true
-            update-alternatives --set clang-tidy /usr/bin/clang-tidy-20 2>/dev/null || true
-        fi
     fi
+}
+
+# clang-tidy defaults to v23, falling back to v20. Runs for docker and bare-metal.
+configure_clang_tidy_alternatives() {
+    if ! is_debian_based; then
+        return
+    fi
+
+    local version
+    for version in 23 20; do
+        if [ -x /usr/bin/clang-tidy-$version ]; then
+            echo "[INFO] Setting clang-tidy-$version as default via update-alternatives"
+            update-alternatives --install /usr/bin/clang-tidy clang-tidy /usr/bin/clang-tidy-$version 100 || true
+            update-alternatives --set clang-tidy /usr/bin/clang-tidy-$version 2>/dev/null || true
+            return
+        fi
+    done
 }
 
 # We currently have an affinity to clang as it is more thoroughly tested in CI
@@ -417,9 +458,14 @@ install_llvm() {
     echo "[INFO] Checking if clang-tidy-23 is already installed..."
     if command -v clang-tidy-23 &> /dev/null; then
         echo "[INFO] clang-tidy-23 is already installed. Skipping installation."
-    else
+    elif apt-cache show clang-tidy-23 > /dev/null 2>&1; then
         echo "[INFO] Installing clang-tidy-23..."
         apt-get install -y --no-install-recommends clang-tidy-23
+    elif [ "$docker" -eq 1 ]; then
+        echo "[ERROR] clang-tidy-23 is not available for $OS_ID $OS_VERSION ($OS_CODENAME)." >&2
+        exit 1
+    else
+        echo "[WARNING] clang-tidy-23 is not available for $OS_ID $OS_VERSION ($OS_CODENAME); skipping."
     fi
 }
 
@@ -545,6 +591,9 @@ configure_hugepages() {
 install() {
     echo "[INFO] Installing TT-Metalium dependencies for $OS_ID ($PKG_MANAGER)..."
 
+    # Before the first update: a stale llvm-*.list can make it exit 100.
+    reset_llvm_apt_sources
+
     # Update package cache first
     update_package_cache
 
@@ -565,6 +614,7 @@ install() {
     if [ "$docker" -eq 1 ]; then
         configure_compiler_alternatives
     fi
+    configure_clang_tidy_alternatives
 
     # Configure system (hugepages, etc.) - only for baremetal if requested (not docker)
     if [ "$docker" -ne 1 ] && [ "$hugepages" -eq 1 ]; then

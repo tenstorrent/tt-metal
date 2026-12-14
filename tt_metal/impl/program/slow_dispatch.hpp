@@ -85,6 +85,14 @@ void ConfigureProgramWithoutLaunch(
 void DispatchCompiledProgram(
     IDevice* device, Program& program, const experimental::KernelConfigBufferImpl* kernel_config_buffer);
 
+// The two halves of DispatchCompiledProgram, for a caller that must run something between the writes that prepare
+// every device and the go signals. Stage returns false when the program already ran (emulated devices). Send writes the
+// launch messages with the go signal of a program that was staged on the device.
+bool StageCompiledProgram(
+    IDevice* device, Program& program, const experimental::KernelConfigBufferImpl* kernel_config_buffer);
+void SendCompiledProgramGo(
+    IDevice* device, Program& program, const experimental::KernelConfigBufferImpl* kernel_config_buffer);
+
 // Waits until all cores used by the program, i.e. the cores LaunchProgramAsync sends the go signal to, are idle.
 void WaitProgramDone(IDevice& device, const Program& program);
 

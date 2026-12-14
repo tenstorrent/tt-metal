@@ -247,9 +247,15 @@ void kernel_main() {
         return (dc << mladsa::DIGIT_BITS) | e;
     };
 #endif
+#if defined(MLA_DSA_SHARD_REXIT) && !(defined(MLA_DSA_SHARD_SEL2) && defined(MLA_DSA_R8))
+#error "MLA_DSA_SHARD_REXIT: on MLA_DSA_SHARD_SEL2 + MLA_DSA_R8 (the owners report their above-T counts)"
+#endif
 #if defined(MLA_DSA_SHARD_SEL2)
     // rev 73 SEL2 (dsa_shard.hpp): r8_fine's pull with the packed sum and no per-core above counts (the cores report
     // theirs in the tie round)
+#if defined(MLA_DSA_SHARD_REXIT)
+    uint32_t rx_hb = 0;  // REXIT: the picked fine bucket's key count (sel2_fine)
+#endif
     auto sel2_fine = [&](uint32_t n, uint32_t dc, uint32_t& k_rem_) -> uint32_t {
         for (uint32_t k = 0; k < n; ++k) {
             const uint32_t x = get_arg_val<uint32_t>(OWN0 + 2 * k), yy = get_arg_val<uint32_t>(OWN0 + 2 * k + 1);
@@ -268,6 +274,9 @@ void kernel_main() {
             --e;
         }
         k_rem_ -= ab;
+#if defined(MLA_DSA_SHARD_REXIT)
+        rx_hb = h[e];
+#endif
         return (dc << mladsa::DIGIT_BITS) | e;
     };
     // the (quota, offset) pairs: owner k (= chunk core k: one head group per chip) gets the 16-B chunk holding its own
@@ -378,12 +387,35 @@ void kernel_main() {
                     }
                 }
 #endif
+#if defined(MLA_DSA_SHARD_REXIT)
+                // REXIT: the picked bucket holds exactly the k_rem keys still needed, so every key >= its base is
+                // selected; the later rounds would only walk down to its minimum and the tie round would take every
+                // key equal to it. The flag ends the rounds here: the owners count the bucket as above T = base - 1.
+                // Not on the last round (nothing left to skip), nor for a base-0 bucket (T = base - 1 would wrap)
+                const bool rx = r + 1 < mladsa::ROUNDS && k_rem == rx_hb && prefix != 0;
+                msg[2] = rx ? 1u : 0u;
+                msg[3] = 0;
+#endif
                 msg[0] = prefix;
                 msg[1] = k_rem;
                 broadcast(scr + MSG_OFF, (j * mladsa::MSGS + r) * mladsa::MSG_BYTES, mladsa::MSG_BYTES);
 #if defined(MLA_DSA_ROUND_MARKS)
                 if (t == t0) {
                     MK_MARK();  // probe (rev 72): round r's sums + digits + broadcast done
+                }
+#endif
+#if defined(MLA_DSA_SHARD_REXIT)
+                if (rx) {
+#if defined(MLA_DSA_ROUND_MARKS)
+                    if (t == t0) {
+                        for (uint32_t s = r + 1; s < mladsa::ROUNDS; ++s) {  // the skipped rounds' marks (zero spans)
+                            MK_MARK();
+                            MK_MARK();
+                        }
+                    }
+#endif
+                    k_rem = 0;  // the tie round: no key == T is taken (quota 0); offsets from the reported counts
+                    break;
                 }
 #endif
             }

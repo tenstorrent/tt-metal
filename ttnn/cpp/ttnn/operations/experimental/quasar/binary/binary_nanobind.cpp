@@ -1722,6 +1722,51 @@ void bind_power(nb::module_& mod, const std::string& note = "") {
             nb::arg("input_tensor_a_activations") = nb::cast(ttsl::Span<const unary::EltwiseUnaryWithParam>{}),
             nb::arg("input_tensor_b_activations") = nb::cast(ttsl::Span<const unary::EltwiseUnaryWithParam>{})));
 }
+
+void bind_where(nb::module_& mod) {
+    const auto* doc = R"doc(
+        Selects each element from :attr:`true_value` where :attr:`predicate` is not zero, and from :attr:`false_value`
+        elsewhere. It takes the arguments of ``ttnn.where``. It has no separate int32 and uint32 forms, so an int scalar
+        outside the int32 range becomes a float.
+
+        Args:
+            predicate (ttnn.Tensor): the condition.
+            true_value (ttnn.Tensor or Number): the value where the condition is not zero.
+            false_value (ttnn.Tensor or Number): the value where the condition is zero.
+
+        Keyword Args:
+            memory_config (ttnn.MemoryConfig, optional): the memory configuration of the output. Defaults to `None`:
+                with one scalar, the output then takes the memory configuration of the tensor value; in the other
+                forms, ``ttnn.where`` sets it.
+            output_tensor (ttnn.Tensor, optional): a preallocated output tensor. Defaults to `None`.
+            sub_core_grids (ttnn.CoreRangeSet, optional): the cores that run the operation. Defaults to `None`.
+
+        Returns:
+            ttnn.Tensor: the output tensor.
+
+        Note:
+            With two tensors and one scalar, ``where(c, s, t)`` or ``where(c, t, s)``, the operation runs the Quasar-native
+            binary_ng. It supports a BFLOAT16 condition, tensor value and output of one shape, in TILE layout, each
+            interleaved in L1 or DRAM. It rounds the scalar to BFLOAT16, to nearest even. Every other case with one scalar
+            raises "not supported". With three tensors, or with one tensor and two scalars, it calls ``ttnn.where``.
+
+            On Quasar, a -0 or negative subnormal condition selects :attr:`true_value`, a positive subnormal condition
+            selects :attr:`false_value`, and a subnormal tensor value becomes a zero of its sign.
+        )doc";
+
+    ttnn::bind_function<"where", "ttnn.experimental.quasar.">(
+        mod,
+        doc,
+        ttnn::overload_t(
+            &where,
+            nb::arg("predicate"),
+            nb::arg("true_value"),
+            nb::arg("false_value"),
+            nb::kw_only(),
+            nb::arg("memory_config") = nb::none(),
+            nb::arg("output_tensor") = nb::none(),
+            nb::arg("sub_core_grids") = nb::none()));
+}
 }  // namespace detail
 
 void py_module(nb::module_& mod) {
@@ -1742,7 +1787,8 @@ void py_module(nb::module_& mod) {
         static_cast<detail::BinaryOpTensorScalarFn>(&add),
         static_cast<detail::BinaryOpTensorTensorFn>(&add),
         R"doc(: :code:`'None'` | :code:`'relu'`. )doc",
-        R"doc(BFLOAT16, BFLOAT8_B, FLOAT32, INT32, UINT32 (range: [0, 4294967295]), UINT16 (range: [0, 65535]))doc");
+        R"doc(BFLOAT16, BFLOAT8_B, FLOAT32, INT32, UINT32 (range: [0, 4294967295]), UINT16 (range: [0, 65535]))doc",
+        R"doc(MX formats (``ttnn.MX_DTYPES``: ``ttnn.mxfp8_e4m3``, ``ttnn.mxfp8_e5m2``, ``ttnn.mxfp6_e2m3``, ``ttnn.mxfp6_e3m2``, ``ttnn.mxfp4``, ``ttnn.mxint8``, ``ttnn.mxint4``, ``ttnn.mxint2``) on Quasar: a and b may be tensors in the same MX format, or one bfloat16 and one MX tensor (TILE layout). The output is bfloat16 or an MX format. A scalar operand and activations are not supported with MX; a subtile broadcast (ROW, COL, SCALAR) is.)doc");
 
     detail::bind_binary_inplace_operation<"add_">(
         mod,
@@ -1759,7 +1805,8 @@ void py_module(nb::module_& mod) {
         static_cast<detail::BinaryOpTensorScalarFn>(&subtract),
         static_cast<detail::BinaryOpTensorTensorFn>(&subtract),
         R"doc(: :code:`'None'` | :code:`'relu'`. )doc",
-        R"doc(BFLOAT16, BFLOAT8_B, FLOAT32, INT32, UINT16 (range: 0 - 65535), UINT32 (range: 0 - 4294967295))doc");
+        R"doc(BFLOAT16, BFLOAT8_B, FLOAT32, INT32, UINT16 (range: 0 - 65535), UINT32 (range: 0 - 4294967295))doc",
+        R"doc(MX formats (``ttnn.MX_DTYPES``: ``ttnn.mxfp8_e4m3``, ``ttnn.mxfp8_e5m2``, ``ttnn.mxfp6_e2m3``, ``ttnn.mxfp6_e3m2``, ``ttnn.mxfp4``, ``ttnn.mxint8``, ``ttnn.mxint4``, ``ttnn.mxint2``) on Quasar: a and b may be tensors in the same MX format, or one bfloat16 and one MX tensor (TILE layout). The output is bfloat16 or an MX format. A scalar operand and activations are not supported with MX; a subtile broadcast (ROW, COL, SCALAR) is.)doc");
 
     detail::bind_binary_inplace_operation<"subtract_">(
         mod,
@@ -1902,6 +1949,8 @@ void py_module(nb::module_& mod) {
         R"doc(
         When :attr:`fast_and_approximate_mode` is `True` for bfloat16 datatype, the operation uses FPU implementation for better performance.
         When :attr:`fast_and_approximate_mode` is `False` for bfloat16 datatype, the operation uses SFPU with the result rounded to nearest even (RNE).
+
+        MX formats (``ttnn.MX_DTYPES``: ``ttnn.mxfp8_e4m3``, ``ttnn.mxfp8_e5m2``, ``ttnn.mxfp6_e2m3``, ``ttnn.mxfp6_e3m2``, ``ttnn.mxfp4``, ``ttnn.mxint8``, ``ttnn.mxint4``, ``ttnn.mxint2``) on Quasar: a and b may be tensors in the same MX format, or one bfloat16 and one MX tensor (TILE layout). The output is bfloat16 or an MX format. A scalar operand and activations are not supported with MX; a subtile broadcast (ROW, COL, SCALAR) is.
         )doc");
     detail::bind_binary_operation_with_fast_approx<"divide">(
         mod,
@@ -1914,6 +1963,8 @@ void py_module(nb::module_& mod) {
         When :attr:`fast_and_approximate_mode` is `True`, operation assumes that :attr:`input_tensor_b` is not zero.
         When :attr:`fast_and_approximate_mode` is `False` (default), operation properly handle division by zero.
         When the inputs are INT32, the outputs are FLOAT32 and output datatype conversion is not supported.
+
+        MX formats (``ttnn.MX_DTYPES``: ``ttnn.mxfp8_e4m3``, ``ttnn.mxfp8_e5m2``, ``ttnn.mxfp6_e2m3``, ``ttnn.mxfp6_e3m2``, ``ttnn.mxfp4``, ``ttnn.mxint8``, ``ttnn.mxint4``, ``ttnn.mxint2``) on Quasar: a and b may be tensors in the same MX format, or one bfloat16 and one MX tensor (TILE layout). The output is bfloat16 or an MX format. A scalar operand and activations are not supported with MX; a subtile broadcast (ROW, COL, SCALAR) is.
         )doc");
 
     detail::bind_binary_operation<"xlogy">(
@@ -2015,7 +2066,8 @@ void py_module(nb::module_& mod) {
         mod,
         R"doc(Computes minimum for :attr:`input_tensor_a` and :attr:`input_tensor_b` and returns the tensor with the same layout as :attr:`input_tensor_a`)doc",
         static_cast<detail::BinaryUnaryMaxScalarFn>(&minimum),
-        static_cast<detail::BinaryUnaryMaxTensorFn>(&minimum));
+        static_cast<detail::BinaryUnaryMaxTensorFn>(&minimum),
+        R"doc(MX formats (``ttnn.MX_DTYPES``: ``ttnn.mxfp8_e4m3``, ``ttnn.mxfp8_e5m2``, ``ttnn.mxfp6_e2m3``, ``ttnn.mxfp6_e3m2``, ``ttnn.mxfp4``, ``ttnn.mxint8``, ``ttnn.mxint4``, ``ttnn.mxint2``) on Quasar: a and b may be tensors in the same MX format, or one bfloat16 and one MX tensor (TILE layout). The output is bfloat16 or an MX format. A scalar operand and activations are not supported with MX; a subtile broadcast (ROW, COL, SCALAR) is.)doc");
 
     detail::bind_binary_composite<"atan2">(
         mod,
@@ -2152,7 +2204,7 @@ void py_module(nb::module_& mod) {
         R"doc(Computes maximum for :attr:`input_tensor_a` and :attr:`input_tensor_b` and returns the tensor with the same layout as :attr:`input_tensor_a`)doc",
         static_cast<detail::BinaryUnaryMaxScalarFn>(&maximum),
         static_cast<detail::BinaryUnaryMaxTensorFn>(&maximum),
-        R"doc(Supported range for :attr:`input_tensor_b` when its of scalar type is [-16777216, 16777216])doc");
+        R"doc(Supported range for :attr:`input_tensor_b` when its of scalar type is [-16777216, 16777216]. MX formats (``ttnn.MX_DTYPES``: ``ttnn.mxfp8_e4m3``, ``ttnn.mxfp8_e5m2``, ``ttnn.mxfp6_e2m3``, ``ttnn.mxfp6_e3m2``, ``ttnn.mxfp4``, ``ttnn.mxint8``, ``ttnn.mxint4``, ``ttnn.mxint2``) on Quasar: a and b may be tensors in the same MX format, or one bfloat16 and one MX tensor (TILE layout). The output is bfloat16 or an MX format. A scalar operand and activations are not supported with MX; a subtile broadcast (ROW, COL, SCALAR) is.)doc");
 
     detail::bind_prelu<"prelu">(
         mod,
@@ -2310,6 +2362,8 @@ void py_module(nb::module_& mod) {
     detail::bind_power(
         mod,
         R"doc(When :attr:`exponent` is a Tensor, supported dtypes are: BFLOAT16, FLOAT32. Both input tensors should be of same dtype.)doc");
+
+    detail::bind_where(mod);
 }
 
 }  // namespace ttnn::operations::experimental::quasar::binary
