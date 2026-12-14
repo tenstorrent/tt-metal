@@ -24,6 +24,10 @@ struct SDPABackwardQParams {
     bool has_gate{false};
     // Ring SDPA builds these params with only the mask type and dropout set and relies on the defaults.
     SDPABackwardQOutputs outputs{};
+    // Rebuild each row's dominant score gradient (P > 0.5) as minus the sum of the others (#66201). Needs grad_query
+    // or u_scaler; the K/V loop computes that sum r, and u_scaler then holds two tiles per query row, u and r, for the
+    // KV op.
+    bool rebuild_dominant{false};
 };
 
 struct SDPABackwardQInputs {

@@ -44,6 +44,8 @@ sdpa_bw(
     // The Q kernel produces grad_Q, u_scaler = rowsum(dO * O) for the KV kernel's grad_K, and with a gate grad_gate
     // and the gated dO the KV kernel consumes in place of grad_output (for grad_K and grad_V alike). grad_V needs
     // neither u_scaler nor, without a gate, anything else from the Q kernel, so the Q kernel is skipped then.
+    // The Q kernel rebuilds the dominant dS and hands grad_K its r:
+    // https://github.com/tenstorrent/tt-metal/issues/66201
     const bool compute_gated_grad_output = gate.has_value() && compute_grad_kv;
     std::optional<ttnn::Tensor> grad_Q;
     std::optional<ttnn::Tensor> u_scaler;
@@ -68,7 +70,8 @@ sdpa_bw(
             /*preallocated_grad_query=*/std::nullopt,
             /*preallocated_u_scaler=*/std::nullopt,
             gate,
-            preallocated_grad_gate);
+            preallocated_grad_gate,
+            /*rebuild_dominant=*/compute_grad_q || compute_grad_k);
     }
 
     std::optional<ttnn::Tensor> grad_K;

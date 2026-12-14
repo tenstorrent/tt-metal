@@ -92,10 +92,12 @@ void SDPABackwardKVDeviceOperation::validate_on_program_cache_miss(
         const auto u_shape = u_scaler.padded_shape();
         const auto expected_rows = qB * qH * qS;
         TT_FATAL(
-            u_shape[-2] == expected_rows && u_shape[-1] == tt::constants::TILE_WIDTH,
-            "u_scaler shape mismatch: expected (*, {}, {}), got {}",
+            u_shape[-2] == expected_rows &&
+                (u_shape[-1] == tt::constants::TILE_WIDTH || u_shape[-1] == 2U * tt::constants::TILE_WIDTH),
+            "u_scaler shape mismatch: expected (*, {}, {} or {}), got {}",
             expected_rows,
             tt::constants::TILE_WIDTH,
+            2U * tt::constants::TILE_WIDTH,
             u_shape);
     }
 

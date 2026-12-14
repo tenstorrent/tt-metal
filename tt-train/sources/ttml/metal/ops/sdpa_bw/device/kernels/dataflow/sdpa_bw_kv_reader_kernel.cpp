@@ -14,6 +14,15 @@ constexpr bool compute_grad_key = true;
 constexpr bool compute_grad_key = false;
 #endif
 
+// With REBUILD_DOMINANT each query row's u_scaler is two tiles wide: u, then r = minus the dominant
+// entry's dS (#66201).
+#ifdef REBUILD_DOMINANT
+constexpr bool rebuild_dominant = true;
+#else
+constexpr bool rebuild_dominant = false;
+#endif
+constexpr uint32_t u_scaler_tiles_per_row = rebuild_dominant ? 2U : 1U;
+
 void kernel_main() {
     uint32_t runtime_args_counter = 0;
     const uint32_t grad_output_addr = get_arg_val<uint32_t>(runtime_args_counter++);
@@ -35,6 +44,7 @@ void kernel_main() {
 #endif
     constexpr uint32_t cb_intermediates = tt::CBIndex::c_6;
     constexpr uint32_t cb_u_scalar_row = tt::CBIndex::c_14;
+    constexpr uint32_t cb_dominant_residual = tt::CBIndex::c_17;
 
     constexpr uint32_t qWt = get_compile_time_arg_val(0);              // Q/K width in tiles
     constexpr uint32_t kWt = get_compile_time_arg_val(1);              // key width in tiles (K read)
@@ -118,7 +128,11 @@ void kernel_main() {
                 read_tiles_by_row(cb_grad_output, grad_output_address_generator, vo_start_idx, vWt, tile_bytes, vWt);
 
                 if constexpr (compute_grad_key) {
-                    read_one_tile(cb_u_scalar_row, u_scaler_address_generator, u_scaler_head_offset + h);
+                    const uint32_t u_page = (u_scaler_head_offset + h) * u_scaler_tiles_per_row;
+                    read_one_tile(cb_u_scalar_row, u_scaler_address_generator, u_page);
+                    if constexpr (rebuild_dominant) {
+                        read_one_tile(cb_dominant_residual, u_scaler_address_generator, u_page + 1U);
+                    }
                 }
             }
             intermediates_offset += Ht * num_of_interm_tiles;
@@ -201,7 +215,11 @@ void kernel_main() {
                 read_tiles_by_row(cb_grad_output, grad_output_address_generator, vo_start_idx, vWt, tile_bytes, vWt);
 
                 if constexpr (compute_grad_key) {
-                    read_one_tile(cb_u_scalar_row, u_scaler_address_generator, u_scaler_head_offset + h);
+                    const uint32_t u_page = (u_scaler_head_offset + h) * u_scaler_tiles_per_row;
+                    read_one_tile(cb_u_scalar_row, u_scaler_address_generator, u_page);
+                    if constexpr (rebuild_dominant) {
+                        read_one_tile(cb_dominant_residual, u_scaler_address_generator, u_page + 1U);
+                    }
                 }
             }
             intermediates_offset += Ht * num_of_interm_tiles;

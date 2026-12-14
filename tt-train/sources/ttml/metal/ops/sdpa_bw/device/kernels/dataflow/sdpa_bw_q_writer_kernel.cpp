@@ -32,6 +32,15 @@ constexpr bool compute_gated_grad_output = true;
 constexpr bool compute_gated_grad_output = false;
 #endif
 
+// With REBUILD_DOMINANT each query row's u_scaler is two tiles wide: u, then r = minus the dominant
+// entry's dS (#66201).
+#ifdef REBUILD_DOMINANT
+constexpr bool rebuild_dominant = true;
+#else
+constexpr bool rebuild_dominant = false;
+#endif
+constexpr uint32_t u_scaler_tiles_per_row = rebuild_dominant ? 2U : 1U;
+
 void kernel_main() {
     uint32_t runtime_args_counter = 0;
     const uint32_t grad_query_addr = get_arg_val<uint32_t>(runtime_args_counter++);
@@ -42,9 +51,10 @@ void kernel_main() {
     const uint32_t start_row = get_arg_val<uint32_t>(runtime_args_counter++);
 
     // Circular buffer indices
-    constexpr uint32_t cb_mat_mul_reduce = tt::CBIndex::c_7;    // Matmul row reduce tile
-    constexpr uint32_t cb_grad_query = tt::CBIndex::c_13;       // Output: grad_Q
-    constexpr uint32_t cb_u_scaler_output = tt::CBIndex::c_14;  // Output: u_scaler for KV kernel
+    constexpr uint32_t cb_mat_mul_reduce = tt::CBIndex::c_7;             // Matmul row reduce tile
+    constexpr uint32_t cb_grad_query = tt::CBIndex::c_13;                // Output: grad_Q
+    constexpr uint32_t cb_u_scaler_output = tt::CBIndex::c_14;           // Output: u_scaler for KV kernel
+    constexpr uint32_t cb_dominant_residual_output = tt::CBIndex::c_23;  // Output: r for KV kernel
 #ifdef HAS_GATE
     constexpr uint32_t cb_grad_gate = tt::CBIndex::c_16;          // Output: grad_gate = dY * Y * (1 - sigmoid(G))
     constexpr uint32_t cb_gated_grad_output = tt::CBIndex::c_17;  // Output: dO = dY * sigmoid(G) for KV kernel
@@ -100,12 +110,19 @@ void kernel_main() {
 
     auto write_u_scaler_for_row = [&](const uint32_t global_row_idx) {
         if constexpr (compute_u_scaler) {
-            // u_scaler tensor: one tile per query row, indexed by global_row_idx
+            // u_scaler tensor: u_scaler_tiles_per_row tiles per query row, indexed by global_row_idx
+            const uint32_t u_page = global_row_idx * u_scaler_tiles_per_row;
             cb_wait_front(cb_u_scaler_output, onetile);
             uint32_t l1_read_addr = get_read_ptr(cb_u_scaler_output);
-            noc_async_write_page(global_row_idx, u_scaler_addr_generator, l1_read_addr);
+            noc_async_write_page(u_page, u_scaler_addr_generator, l1_read_addr);
             noc_async_write_barrier();
             cb_pop_front(cb_u_scaler_output, onetile);
+            if constexpr (rebuild_dominant) {
+                cb_wait_front(cb_dominant_residual_output, onetile);
+                noc_async_write_page(u_page + 1U, u_scaler_addr_generator, get_read_ptr(cb_dominant_residual_output));
+                noc_async_write_barrier();
+                cb_pop_front(cb_dominant_residual_output, onetile);
+            }
         }
     };
 
@@ -124,7 +141,7 @@ void kernel_main() {
 #endif
 
 #ifdef BALANCED_PARALLELISM
-    static_assert(compute_grad_query, "Balanced pairing only balances the grad_Q K/V loop");
+    static_assert(compute_grad_query || rebuild_dominant, "Balanced pairing only balances the K/V loop");
     constexpr uint32_t pairs_per_seq = Ht / 2;
 
     // Runtime args reuse: num_rows_to_process = num_pairs, start_row = start_pair_idx

@@ -234,6 +234,13 @@ void SDPABackwardQDeviceOperation::validate_on_program_cache_miss(
     TT_FATAL(
         operation_attributes.outputs.grad_gate || !tensor_args.preallocated_grad_gate.has_value(),
         "SDPABackwardQ: preallocated_grad_gate given but outputs.grad_gate is false");
+    TT_FATAL(
+        operation_attributes.outputs.grad_query || operation_attributes.outputs.u_scaler ||
+            !operation_attributes.rebuild_dominant,
+        "SDPABackwardQ: rebuild_dominant requires outputs.grad_query or outputs.u_scaler");
+    TT_FATAL(
+        !operation_attributes.rebuild_dominant || !tensor_args.preallocated_u_scaler.has_value(),
+        "SDPABackwardQ: rebuild_dominant widens u_scaler to two tiles per row and does not take a preallocated one");
 
     // The writer fills grad_gate with (B, H, S, vE) BFLOAT16 tiles, so a caller-provided buffer of another shape
     // or dtype would be overrun or misread.
@@ -265,13 +272,15 @@ SDPABackwardQDeviceOperation::spec_return_value_t SDPABackwardQDeviceOperation::
     }
 
     // u_scaler spec: one tile per query row, shape = (B*NH*St, 1) in tiles = (B*NH*S, 32) in elements
-    // stored as Float32 DRAM interleaved
+    // stored as Float32 DRAM interleaved. With rebuild_dominant, two tiles per query row: u, then r.
     std::optional<tt::tt_metal::TensorSpec> u_scaler_spec = std::nullopt;
     if (operation_attributes.outputs.u_scaler) {
         u_scaler_spec =
             tensor_args.preallocated_u_scaler.has_value() ? tensor_args.preallocated_u_scaler->tensor_spec() : [&]() {
                 const auto [B, NH, S, E] = tensor_args.query.padded_shape().to_array_4D();
-                auto u_scaler_shape = ttnn::Shape({1, 1, B * NH * S, tt::constants::TILE_WIDTH});
+                const uint32_t u_scaler_width =
+                    (operation_attributes.rebuild_dominant ? 2U : 1U) * tt::constants::TILE_WIDTH;
+                auto u_scaler_shape = ttnn::Shape({1, 1, B * NH * S, u_scaler_width});
                 auto mem_config = tt::tt_metal::MemoryConfig(
                     tt::tt_metal::TensorMemoryLayout::INTERLEAVED, tt::tt_metal::BufferType::DRAM);
                 return tt::tt_metal::TensorSpec(
@@ -337,7 +346,8 @@ ttml::metal::ops::sdpa_bw::device::SDPABackwardQDeviceOperation::tensor_return_v
     const std::optional<ttnn::Tensor>& preallocated_grad_query,
     const std::optional<ttnn::Tensor>& preallocated_u_scaler,
     const std::optional<ttnn::Tensor>& gate,
-    const std::optional<ttnn::Tensor>& preallocated_grad_gate) {
+    const std::optional<ttnn::Tensor>& preallocated_grad_gate,
+    bool rebuild_dominant) {
     using OperationType = ttml::metal::ops::sdpa_bw::device::SDPABackwardQDeviceOperation;
     using Outputs = ttml::metal::ops::sdpa_bw::device::q::SDPABackwardQOutputs;
 
@@ -352,7 +362,8 @@ ttml::metal::ops::sdpa_bw::device::SDPABackwardQDeviceOperation::tensor_return_v
             .grad_query = true,
             .u_scaler = true,
             .grad_gate = gate.has_value(),
-            .gated_grad_output = gate.has_value()})};
+            .gated_grad_output = gate.has_value()}),
+        .rebuild_dominant = rebuild_dominant};
 
     auto tensor_args = OperationType::tensor_args_t{
         .grad_output = grad_output,

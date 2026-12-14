@@ -13,6 +13,7 @@
 #include "api/compute/compute_kernel_api.h"
 #include "api/compute/eltwise_binary.h"
 #include "api/compute/eltwise_binary_sfpu.h"
+#include "api/compute/eltwise_unary/comp.h"
 #include "api/compute/eltwise_unary/exp.h"
 #include "api/compute/eltwise_unary/negative.h"
 #include "api/compute/eltwise_unary/recip.h"
@@ -23,6 +24,19 @@
 #include "api/compute/transpose_dest.h"
 #include "tt-train/sources/ttml/metal/common/compute_utils.hpp"
 #include "tt-train/sources/ttml/metal/common/sdpa_compute_utils_common.hpp"
+
+// A score whose probability is above one half is its row's dominant entry; a row has at most one.
+constexpr uint32_t dominant_threshold_bits = 0x3f000000;  // 0.5f
+
+// DST[reg] = column 0 of cb's front tile, broadcast across the columns through the B2D path. Reconfigures only SrcB
+// and reprograms only the UNPACK and MATH MOPs; it does not reset the MATH-PACK sync or the PACK dest (unlike the full
+// unary_bcast_init), so it is safe inside an acquire block. SrcA keeps its format from the preceding op.
+void unary_bcast_cols_to_dst(const uint32_t cb, const uint32_t reg) {
+    reconfig_data_format_srcb(cb);
+    UNPACK((llk_unpack_A_init<BroadcastType::COL, false, EltwiseBinaryReuseDestType::NONE, false>(false, false, cb)));
+    MATH((llk_math_eltwise_unary_datacopy_init<ckernel::DataCopyType::B2D, DST_ACCUM_MODE, BroadcastType::COL>(cb)));
+    unary_bcast<BroadcastType::COL>(cb, /* tile_idx */ 0, reg);
+}
 
 // now we have to multiply result by scaler factor and then apply mask
 // we need to transform the attention mask for use in softmax:
@@ -107,19 +121,7 @@ void apply_statistics_inplace(const uint32_t cb_attention_weights, const uint32_
 void apply_softmax_statistics_on_dst(const uint32_t scores_reg, const uint32_t cb_intermediates) {
     const uint32_t lse_reg = scores_reg + 1U;
 
-    // Reconfigure only SrcB for the B2D broadcast (Float32 intermediates).
-    // SrcA is left as-is from the preceding matmul to preserve its format.
-    reconfig_data_format_srcb(cb_intermediates);
-
-    // Lightweight MOP reinit for unary_bcast<COL> with B2D path.
-    // Only reprograms UNPACK and MATH MOPs — does NOT reset MATH-PACK sync or PACK dest,
-    // so it is safe inside an acquire block (unlike the full unary_bcast_init).
-    UNPACK((llk_unpack_A_init<BroadcastType::COL, false, EltwiseBinaryReuseDestType::NONE, false>(
-        false, false, cb_intermediates)));
-    MATH((llk_math_eltwise_unary_datacopy_init<ckernel::DataCopyType::B2D, DST_ACCUM_MODE, BroadcastType::COL>(
-        cb_intermediates)));
-
-    unary_bcast<BroadcastType::COL>(cb_intermediates, /* tile_idx */ 0, lse_reg);
+    unary_bcast_cols_to_dst(cb_intermediates, lse_reg);
 
     sub_binary_tile_init();
     sub_binary_tile(scores_reg, lse_reg, scores_reg);
@@ -393,6 +395,171 @@ void compute_grad_scores(
     cb_push_back(cb_grad_scores, onetile);
 }
 
+// compute_grad_scores with each row's dominant entry (P > 0.5) left out of dS. There dP and u are nearly equal, so
+// P * (dP - u) is mostly their rounding error: https://github.com/tenstorrent/tt-metal/issues/66201. A softmax row's
+// score gradients sum to zero, so the dominant entry's is minus the sum of the others, which compute_dominant_residual
+// and subtract_dominant_residual put back.
+//   m   = (P > 0.5)                                 -> cb_dominant_mask, for K_dom += m @ K
+//   dS' = dS - dS * m                               -> cb_grad_scores, for dQ += dS' @ K
+//   the sum of dS' over the row's K/V tiles so far  -> cb_grad_scores_row_sum (L1-accumulated when do_accumulate)
+// dS' is bit-identical to dS outside the dominant entries.
+void compute_grad_scores_without_dominant(
+    const uint32_t cb_grad_attn_weights,
+    const uint32_t cb_attention_weights,
+    const uint32_t cb_u_scalar_row,
+    const uint32_t scaler_bits,
+    /* output */ const uint32_t cb_grad_scores,
+    /* output */ const uint32_t cb_dominant_mask,
+    /* accumulator */ const uint32_t cb_grad_scores_row_sum,
+    const bool do_accumulate) {
+    cb_wait_front(cb_grad_attn_weights, onetile);
+    cb_wait_front(cb_u_scalar_row, onetile);
+
+    const uint32_t grad_reg = 0;
+    const uint32_t mask_reg = 1U;
+    const uint32_t dominant_grad_reg = 2U;
+
+    tile_regs_acquire();
+    reconfig_data_format(cb_grad_attn_weights, cb_u_scalar_row);
+    sub_bcast_cols_init(cb_grad_attn_weights, cb_u_scalar_row);
+    sub_tiles_bcast_cols(
+        cb_grad_attn_weights,
+        cb_u_scalar_row,
+        /* tile_idx */ 0,
+        /* tile_idx */ 0,
+        grad_reg);
+
+    reconfig_data_format_srca(cb_grad_attn_weights, cb_attention_weights);
+    copy_init(cb_attention_weights, /*transpose=*/0);
+    copy_tile(cb_attention_weights, /* tile_idx */ 0, /* register idx */ mask_reg);
+
+    mul_binary_tile_init();
+    mul_binary_tile(grad_reg, mask_reg, grad_reg);
+
+    binop_with_scalar_tile_init();
+    mul_unary_tile(grad_reg, scaler_bits);
+
+    unary_gt_tile_init();
+    unary_gt_tile(mask_reg, dominant_threshold_bits);
+
+    mul_binary_tile_init();
+    mul_binary_tile(grad_reg, mask_reg, dominant_grad_reg);
+
+    sub_binary_tile_init();
+    sub_binary_tile(grad_reg, dominant_grad_reg, grad_reg);
+
+    tile_regs_commit();
+
+    tile_regs_wait();
+    cb_reserve_back(cb_grad_scores, onetile);
+    cb_reserve_back(cb_dominant_mask, onetile);
+    pack_reconfig_data_format(cb_grad_attn_weights, cb_grad_scores);
+    pack_tile(grad_reg, cb_grad_scores);
+    pack_reconfig_data_format(cb_grad_scores, cb_dominant_mask);
+    pack_tile(mask_reg, cb_dominant_mask);
+    pack_reconfig_data_format(cb_dominant_mask, cb_grad_scores_row_sum);
+    if (do_accumulate) {
+        pack_reconfig_l1_acc(true);
+    } else {
+        cb_reserve_back(cb_grad_scores_row_sum, onetile);
+    }
+    pack_tile(grad_reg, cb_grad_scores_row_sum);
+    if (do_accumulate) {
+        pack_reconfig_l1_acc(false);
+        cb_pop_front(cb_grad_scores_row_sum, onetile);
+        cb_reserve_back(cb_grad_scores_row_sum, onetile);
+    }
+    tile_regs_release();
+    cb_push_back(cb_grad_scores, onetile);
+    cb_push_back(cb_dominant_mask, onetile);
+    cb_push_back(cb_grad_scores_row_sum, onetile);
+}
+
+// r = the row sums of cb_grad_scores_row_sum, through a matmul with the row-reduction tile as for u: minus the
+// dominant entry's dS. Packed to cb_dominant_residual for subtract_dominant_residual and, with PackOutput, to
+// cb_dominant_residual_output for the KV kernel. Pops cb_grad_scores_row_sum.
+template <bool PackOutput>
+void compute_dominant_residual(
+    const uint32_t cb_grad_scores_row_sum,
+    const uint32_t cb_mat_mul_reduction,
+    /* output */ const uint32_t cb_dominant_residual,
+    /* output */ const uint32_t cb_dominant_residual_output) {
+    const uint32_t residual_reg = 0;
+    cb_wait_front(cb_grad_scores_row_sum, onetile);
+
+    tile_regs_acquire();
+    reconfig_data_format(cb_grad_scores_row_sum, cb_mat_mul_reduction);
+    matmul_init(cb_grad_scores_row_sum, cb_mat_mul_reduction, /* transpose */ 0);
+    matmul_tiles(
+        cb_grad_scores_row_sum,
+        cb_mat_mul_reduction,
+        /* tile_idx */ 0,
+        /* tile_idx */ 0,
+        /* dst_reg_idx*/ residual_reg);
+    tile_regs_commit();
+
+    tile_regs_wait();
+    cb_reserve_back(cb_dominant_residual, onetile);
+    pack_reconfig_data_format(cb_dominant_residual);
+    pack_tile(residual_reg, cb_dominant_residual);
+    if constexpr (PackOutput) {
+        cb_reserve_back(cb_dominant_residual_output, onetile);
+        pack_reconfig_data_format(cb_dominant_residual, cb_dominant_residual_output);
+        pack_tile(residual_reg, cb_dominant_residual_output);
+    }
+    tile_regs_release();
+    cb_push_back(cb_dominant_residual, onetile);
+    if constexpr (PackOutput) {
+        cb_push_back(cb_dominant_residual_output, onetile);
+    }
+    cb_pop_front(cb_grad_scores_row_sum, onetile);
+}
+
+// dQ = dQ' - r * K_dom, packed to cb_grad_query: dQ' left the dominant entries out, K_dom holds each row's dominant
+// key (zero for a row without one) and -r is the dominant entry's dS. Pops dQ', K_dom and r.
+void subtract_dominant_residual(
+    const uint32_t cb_grad_query_accum,
+    const uint32_t cb_dominant_key_accum,
+    const uint32_t cb_dominant_residual,
+    /* output */ const uint32_t cb_grad_query,
+    const uint32_t tiles_per_row) {
+    const uint32_t grad_reg = 0;
+    const uint32_t dominant_reg = 1U;
+    cb_wait_front(cb_grad_query_accum, tiles_per_row);
+    cb_wait_front(cb_dominant_key_accum, tiles_per_row);
+    cb_wait_front(cb_dominant_residual, onetile);
+    cb_reserve_back(cb_grad_query, tiles_per_row);
+
+    pack_reconfig_data_format(cb_grad_query);
+    for (uint32_t tile_idx = 0; tile_idx < tiles_per_row; ++tile_idx) {
+        tile_regs_acquire();
+        reconfig_data_format(cb_dominant_key_accum, cb_dominant_residual);
+        mul_bcast_cols_init(cb_dominant_key_accum, cb_dominant_residual);
+        mul_tiles_bcast_cols(
+            cb_dominant_key_accum,
+            cb_dominant_residual,
+            /* tile_idx */ tile_idx,
+            /* tile_idx */ 0,
+            dominant_reg);
+
+        reconfig_data_format_srca(cb_dominant_key_accum, cb_grad_query_accum);
+        copy_init(cb_grad_query_accum);
+        copy_tile(cb_grad_query_accum, tile_idx, grad_reg);
+
+        sub_binary_tile_init();
+        sub_binary_tile(grad_reg, dominant_reg, grad_reg);
+        tile_regs_commit();
+
+        tile_regs_wait();
+        pack_tile(grad_reg, cb_grad_query);
+        tile_regs_release();
+    }
+    cb_push_back(cb_grad_query, tiles_per_row);
+    cb_pop_front(cb_grad_query_accum, tiles_per_row);
+    cb_pop_front(cb_dominant_key_accum, tiles_per_row);
+    cb_pop_front(cb_dominant_residual, onetile);
+}
+
 // KV-kernel variant of the softmax backward: computes dS and, from the same DST acquire
 // region, produces both transposed matmul operands:
 //   dS   = P * (dP - u) * scale         (same op order as compute_grad_scores — bit-identical)
@@ -414,14 +581,18 @@ void compute_grad_scores(
 //
 // PackAttnWeightsTransposed: also produce P^T (only grad_V needs it). Without it the last PACK target is
 // cb_grad_scores_transposed instead of cb_attn_weights_transposed.
-template <bool PackAttnWeightsTransposed>
+// RebuildDominant: give each dominant entry (P > 0.5) dS = -r from cb_dominant_residual, the value the Q kernel
+// rebuilt from the row's other entries (compute_grad_scores_without_dominant, #66201), before the transposes. The
+// other entries keep their dS bit for bit. Does not pop cb_dominant_residual.
+template <bool PackAttnWeightsTransposed, bool RebuildDominant>
 void compute_grad_scores_and_transposes(
     const uint32_t cb_grad_attn_weights,
     const uint32_t cb_attention_weights,
     const uint32_t cb_u_scalar_row,
     const uint32_t scaler_bits,
     /* output dS^T */ const uint32_t cb_grad_scores_transposed,
-    /* output P^T */ const uint32_t cb_attn_weights_transposed) {
+    /* output P^T */ const uint32_t cb_attn_weights_transposed,
+    const uint32_t cb_dominant_residual) {
     cb_wait_front(cb_grad_attn_weights, onetile);
     cb_wait_front(cb_attention_weights, onetile);
     cb_wait_front(cb_u_scalar_row, onetile);
@@ -448,6 +619,26 @@ void compute_grad_scores_and_transposes(
 
     binop_with_scalar_tile_init();
     mul_unary_tile(grad_reg, scaler_bits);
+
+    if constexpr (RebuildDominant) {
+        const uint32_t mask_reg = 2U;
+        const uint32_t residual_reg = 3U;
+        cb_wait_front(cb_dominant_residual, onetile);
+        copy_init(cb_attention_weights);
+        copy_tile(cb_attention_weights, /* tile_idx */ 0, /* register idx */ mask_reg);
+        unary_bcast_cols_to_dst(cb_dominant_residual, residual_reg);
+
+        unary_gt_tile_init();
+        unary_gt_tile(mask_reg, dominant_threshold_bits);
+
+        mul_binary_tile_init();
+        mul_binary_tile(residual_reg, mask_reg, residual_reg);
+        mul_binary_tile(grad_reg, mask_reg, mask_reg);
+
+        sub_binary_tile_init();
+        sub_binary_tile(grad_reg, mask_reg, grad_reg);
+        sub_binary_tile(grad_reg, residual_reg, grad_reg);
+    }
 
     // In-place 32-bit tile transposes (DST holds FP32; one init serves both calls).
     transpose_dest_init</* is_32bit */ true>(cb_attention_weights);

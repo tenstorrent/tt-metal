@@ -76,12 +76,19 @@ constexpr uint32_t minus_one_bits = get_compile_time_arg_val(5);   // used to tr
 constexpr uint32_t custom_inf_bits = get_compile_time_arg_val(6);  // used to transform mask from 0/-1 to 0/-inf
 constexpr uint32_t block_size = get_compile_time_arg_val(7);       // block size for update_grad_query (divides qWt)
 
-// Which outputs to produce. Without grad_Q there is no K/V loop and Q, K, V, the mask, the intermediates and the
+// Which outputs to produce. Without the K/V loop Q, K, V, the mask, the intermediates and the
 // dP/dS/dQ CBs do not exist; u_scaler and the gate outputs only need dY, Y and G.
 #ifdef COMPUTE_GRAD_QUERY
 constexpr bool compute_grad_query = true;
 #else
 constexpr bool compute_grad_query = false;
+#endif
+
+// The K/V loop runs for grad_Q, and with REBUILD_DOMINANT also for u_scaler alone, to give the KV kernel each row's r.
+#if defined(COMPUTE_GRAD_QUERY) || defined(REBUILD_DOMINANT)
+constexpr bool run_kv_loop = true;
+#else
+constexpr bool run_kv_loop = false;
 #endif
 
 #ifdef COMPUTE_U_SCALER
@@ -139,6 +146,14 @@ constexpr uint32_t cb_dp_grad_output = cb_gated_grad_output_local;
 #else
 constexpr uint32_t cb_dp_grad_output = cb_grad_output;
 #endif
+#ifdef REBUILD_DOMINANT
+// Each row's dominant entry is left out of dS and rebuilt from the others (#66201).
+constexpr uint32_t cb_dominant_mask = tt::CBIndex::c_19;             // m = (P > 0.5) for one K/V tile
+constexpr uint32_t cb_dominant_key_accum = tt::CBIndex::c_20;        // L1 accumulator for K_dom = sum m @ K
+constexpr uint32_t cb_grad_scores_row_sum = tt::CBIndex::c_21;       // L1 accumulator for the row's dS'
+constexpr uint32_t cb_dominant_residual = tt::CBIndex::c_22;         // r = rowsum(dS'), minus the dominant dS
+constexpr uint32_t cb_dominant_residual_output = tt::CBIndex::c_23;  // Output: r to DRAM for the KV kernel
+#endif
 
 const uint32_t qk_tiles = qWt;            // Q/K inner dim tiles
 const uint32_t v_tiles = vWt;             // V/dO/O inner dim tiles
@@ -150,6 +165,8 @@ const uint32_t num_of_interm_tiles = 1U;  // single FP32 logsumexp tile per Q ro
  * - Compute dP = dO @ V^T
  * - Compute dS = P * (dP - u) * scale (softmax backward)
  * - Accumulate dQ += dS @ K, then pack dQ
+ * With REBUILD_DOMINANT the dominant entry of each row is left out of dS and its key accumulated separately, and
+ * after the loop dQ gets the dominant entry's dS = -r, r being the sum of the rest (#66201).
  * Expects u_scalar in cb_u_scalar_row and, with a gate, the gated dO in cb_gated_grad_output_local; pops both.
  *
  * @param global_row_idx The global row index (across all batches/heads/sequences)
@@ -222,16 +239,47 @@ FORCE_INLINE void process_kv_loop(uint32_t global_row_idx) {
         compute_grad_attn_weights(
             cb_dp_grad_output, cb_value, v_tiles, cb_grad_attn_weights, cb_attention_weights, scaler_bits);
 
-        compute_grad_scores(cb_grad_attn_weights, cb_attention_weights, cb_u_scalar_row, scaler_bits, cb_grad_scores);
-
-        update_grad_query(
+#ifdef REBUILD_DOMINANT
+        compute_grad_scores_without_dominant(
+            cb_grad_attn_weights,
+            cb_attention_weights,
+            cb_u_scalar_row,
+            scaler_bits,
             cb_grad_scores,
-            cb_key,
-            cb_grad_query_accum,
-            qk_tiles,
-            block_size,
+            cb_dominant_mask,
+            cb_grad_scores_row_sum,
             /* do_accumulate */ (h > 0));
-        cb_wait_front(cb_grad_query_accum, qk_tiles);
+#else
+        compute_grad_scores(cb_grad_attn_weights, cb_attention_weights, cb_u_scalar_row, scaler_bits, cb_grad_scores);
+#endif
+
+        if constexpr (compute_grad_query) {
+            update_grad_query(
+                cb_grad_scores,
+                cb_key,
+                cb_grad_query_accum,
+                qk_tiles,
+                block_size,
+                /* do_accumulate */ (h > 0));
+            cb_wait_front(cb_grad_query_accum, qk_tiles);
+        } else {
+            cb_pop_front(cb_grad_scores, onetile);
+        }
+
+#ifdef REBUILD_DOMINANT
+        if constexpr (compute_grad_query) {
+            update_grad_query(
+                cb_dominant_mask,
+                cb_key,
+                cb_dominant_key_accum,
+                qk_tiles,
+                block_size,
+                /* do_accumulate */ (h > 0));
+            cb_wait_front(cb_dominant_key_accum, qk_tiles);
+        } else {
+            cb_pop_front(cb_dominant_mask, onetile);
+        }
+#endif
 
         cb_pop_front(cb_key, qk_tiles);
         cb_pop_front(cb_value, v_tiles);
@@ -239,7 +287,18 @@ FORCE_INLINE void process_kv_loop(uint32_t global_row_idx) {
         cb_pop_front(cb_grad_attn_weights, onetile);
     }
 
+#ifdef REBUILD_DOMINANT
+    compute_dominant_residual</* PackOutput */ compute_u_scaler>(
+        cb_grad_scores_row_sum, cb_mat_mul_reduction, cb_dominant_residual, cb_dominant_residual_output);
+    if constexpr (compute_grad_query) {
+        subtract_dominant_residual(
+            cb_grad_query_accum, cb_dominant_key_accum, cb_dominant_residual, cb_grad_query, qk_tiles);
+    } else {
+        cb_pop_front(cb_dominant_residual, onetile);
+    }
+#else
     pack_tiles_to_output(cb_grad_query_accum, cb_grad_query, qk_tiles);
+#endif
 
 #ifdef HAS_GATE
     cb_pop_front(cb_gated_grad_output_local, v_tiles);
@@ -262,7 +321,7 @@ FORCE_INLINE void process_single_row(uint32_t global_row_idx) {
     cb_wait_front(cb_grad_output, v_tiles);
 
 #ifdef COMPUTE_U
-    compute_u_scalar_row</* PackLocal */ compute_grad_query, /* PackOutput */ compute_u_scaler>(
+    compute_u_scalar_row</* PackLocal */ run_kv_loop, /* PackOutput */ compute_u_scaler>(
         cb_grad_output,
         cb_attn_output,
         cb_u_scalar_row,
@@ -274,7 +333,7 @@ FORCE_INLINE void process_single_row(uint32_t global_row_idx) {
 
 #ifdef READ_GATE
     compute_gated_grad_output_and_grad_gate<
-        /* PackLocal */ compute_grad_query,
+        /* PackLocal */ run_kv_loop,
         /* PackOutput */ compute_gated_grad_output,
         /* PackGradGate */ compute_grad_gate>(
         cb_grad_output,
@@ -286,7 +345,7 @@ FORCE_INLINE void process_single_row(uint32_t global_row_idx) {
         v_tiles);
 #endif
 
-    if constexpr (compute_grad_query) {
+    if constexpr (run_kv_loop) {
         process_kv_loop(global_row_idx);
     }
 
@@ -309,19 +368,19 @@ void kernel_main() {
     const uint32_t num_pairs = get_arg_val<uint32_t>(1);
 #endif
 
-    if constexpr (compute_grad_query) {
+    if constexpr (run_kv_loop) {
         compute_kernel_hw_startup(cb_grad_output, cb_query, cb_key);
         copy_init(cb_query);
     } else {
-        // cb_query and cb_key only exist for grad_Q, and Y not for the gated dO alone; dY always does. Every helper
-        // reconfigures its own unpack/pack formats.
+        // cb_query and cb_key only exist for the K/V loop, and Y not for the gated dO alone; dY always does. Every
+        // helper reconfigures its own unpack/pack formats.
         compute_kernel_hw_startup(cb_grad_output, cb_grad_output, cb_grad_output);
     }
 
 #ifdef COMPUTE_U
     cb_wait_front(cb_mat_mul_reduction, onetile);
 #endif
-    if constexpr (compute_grad_query) {
+    if constexpr (run_kv_loop) {
         // compute_kernel_hw_startup above does the one-time HW config; each matmul site below
         // re-establishes its state with reconfig_data_format + matmul_init.
         matmul_init(cb_query, cb_key);
@@ -333,7 +392,7 @@ void kernel_main() {
 #endif
 
 #ifdef BALANCED_PARALLELISM
-    static_assert(compute_grad_query, "Balanced pairing only balances the grad_Q K/V loop");
+    static_assert(run_kv_loop, "Balanced pairing only balances the K/V loop");
     constexpr uint32_t pairs_per_seq = Ht / 2;
 
     for (uint32_t p = 0; p < num_pairs; ++p) {

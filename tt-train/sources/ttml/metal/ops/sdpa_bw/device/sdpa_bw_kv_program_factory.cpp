@@ -60,6 +60,7 @@ constexpr auto kGradAttentionCbIndex = tt::CBIndex::c_11;
 constexpr auto kGradScoresTransposedCbIndex = tt::CBIndex::c_12;   // dS^T, packed directly from DST
 constexpr auto kAttnWeightsTransposedCbIndex = tt::CBIndex::c_13;  // P^T, packed directly from DST
 constexpr auto kUScalarRowCbIndex = tt::CBIndex::c_14;
+constexpr auto kDominantResidualCbIndex = tt::CBIndex::c_17;  // r per row: minus the dominant dS
 constexpr auto kGradKeyCbIndex = tt::CBIndex::c_15;
 constexpr auto kGradValueCbIndex = tt::CBIndex::c_16;
 
@@ -71,6 +72,7 @@ const std::string kCausalMaskDefKey = "CAUSAL_MASK";
 const std::string kBalancedParallelismDefKey = "BALANCED_PARALLELISM";
 const std::string kComputeGradKeyDefKey = "COMPUTE_GRAD_KEY";
 const std::string kComputeGradValueDefKey = "COMPUTE_GRAD_VALUE";
+const std::string kRebuildDominantDefKey = "REBUILD_DOMINANT";
 
 /**
  * Calculate work-balanced pair distribution for causal SDPA backward KV.
@@ -180,6 +182,8 @@ tt::tt_metal::ProgramDescriptor SDPABackwardKVProgramFactory::create_descriptor(
     // nothing else; grad_K additionally needs V (for dP = dO @ V^T), u_scaler and dS.
     const bool compute_grad_key = args.outputs.grad_key;
     const bool compute_grad_value = args.outputs.grad_value;
+    const bool rebuild_dominant = compute_grad_key && tensor_args.u_scaler.has_value() &&
+                                  tensor_args.u_scaler->logical_shape()[-1] == 2U * tt::constants::TILE_WIDTH;
 
     // -------------------------------------------------------------------------
     // 1) Setup device, data formats, tile sizes, and compute split
@@ -332,6 +336,14 @@ tt::tt_metal::ProgramDescriptor SDPABackwardKVProgramFactory::create_descriptor(
 
         desc.cbs.push_back(make_cb_descriptor(
             all_cores, kUScalarRowCbIndex, precise_data_format, float32_single_tile_size_bytes, kSingleTileBuffer));
+        if (rebuild_dominant) {
+            desc.cbs.push_back(make_cb_descriptor(
+                all_cores,
+                kDominantResidualCbIndex,
+                precise_data_format,
+                float32_single_tile_size_bytes,
+                kSingleTileBuffer));
+        }
     }
 
     // Output gradient buffers (grad_query is computed by Q kernel, not KV kernel)
@@ -400,6 +412,9 @@ tt::tt_metal::ProgramDescriptor SDPABackwardKVProgramFactory::create_descriptor(
     }
     if (compute_grad_value) {
         set_define_on_all(kComputeGradValueDefKey);
+    }
+    if (rebuild_dominant) {
+        set_define_on_all(kRebuildDominantDefKey);
     }
 
     // Per-arch math fidelity. Wormhole has HW bug TT #38306: HiFi4 + fp32_dest_acc + matmul_block

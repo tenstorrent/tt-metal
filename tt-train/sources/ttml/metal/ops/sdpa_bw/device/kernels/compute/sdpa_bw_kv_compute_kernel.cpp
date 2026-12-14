@@ -94,6 +94,14 @@ constexpr uint32_t cb_attn_weights_transposed = tt::CBIndex::c_13;  // P^T, pack
 constexpr uint32_t cb_u_scalar_row = tt::CBIndex::c_14;             // u_scalar per row (precomputed by Q kernel)
 constexpr uint32_t cb_grad_key = tt::CBIndex::c_15;                 // Output: grad_K
 constexpr uint32_t cb_grad_value = tt::CBIndex::c_16;               // Output: grad_V
+constexpr uint32_t cb_dominant_residual = tt::CBIndex::c_17;  // r per row: minus the dominant dS (by the Q kernel)
+
+// With REBUILD_DOMINANT each row's dominant entry takes the dS the Q kernel rebuilt from the others (#66201).
+#ifdef REBUILD_DOMINANT
+constexpr bool rebuild_dominant = true;
+#else
+constexpr bool rebuild_dominant = false;
+#endif
 
 const uint32_t qk_tiles = qWt;            // Q/K inner dim tiles
 const uint32_t v_tiles = vWt;             // V/dO/O inner dim tiles
@@ -209,13 +217,16 @@ FORCE_INLINE void process_single_row(uint32_t global_row_idx) {
                 compute_grad_attn_weights(
                     cb_grad_output, cb_value, v_tiles, cb_grad_attn_weights, cb_attention_weights, scaler_bits);
 
-                compute_grad_scores_and_transposes</* PackAttnWeightsTransposed */ compute_grad_value>(
+                compute_grad_scores_and_transposes<
+                    /* PackAttnWeightsTransposed */ compute_grad_value,
+                    /* RebuildDominant */ rebuild_dominant>(
                     cb_grad_attn_weights,
                     cb_attention_weights,
                     cb_u_scalar_row,
                     scaler_bits,
                     cb_grad_scores_transposed,
-                    cb_attn_weights_transposed);
+                    cb_attn_weights_transposed,
+                    cb_dominant_residual);
             } else {
                 compute_attn_weights_transposed(cb_attention_weights, cb_attn_weights_transposed);
             }
@@ -246,6 +257,9 @@ FORCE_INLINE void process_single_row(uint32_t global_row_idx) {
                 cb_wait_front(cb_grad_key_accum, qk_tiles);
 
                 cb_pop_front(cb_u_scalar_row, onetile);
+                if constexpr (rebuild_dominant) {
+                    cb_pop_front(cb_dominant_residual, onetile);
+                }
                 cb_pop_front(cb_grad_attn_weights, onetile);
             }
             cb_pop_front(cb_attention_weights, onetile);
