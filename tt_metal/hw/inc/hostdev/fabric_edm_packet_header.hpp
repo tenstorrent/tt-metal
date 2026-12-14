@@ -1367,6 +1367,7 @@ struct AllToAllPacketHeader : public PacketHeaderBase<AllToAllPacketHeader> {
         uint32_t dst_start_node_id;  // efficient 32-bit write of chip+mesh ids
     };
 
+    uint8_t mcast_params[4] = {};  // e, w, n, s hop counts for multicast set_state/with_state
     using SPARSE_MCAST_ROUTING_CMD_HDR_TYPE = SparseMulticastRoutingCommandHeader<AllToAllPacketHeader>;
 
     void to_chip_unicast_impl(uint8_t distance_in_hops) { num_hops = distance_in_hops; }

@@ -81,4 +81,31 @@ FORCE_INLINE void fabric_unicast_noc_scatter_write(
     }
 }
 
+// Multicast: loop over an array of destination device IDs, one unicast/scatter per device.
+// The mesh layer calls these after converting a MeshMcastRange to a device ID list.
+FORCE_INLINE void fabric_multicast_noc_unicast_write(
+    const uint8_t* dst_dev_ids,
+    uint8_t num_devs,
+    uint16_t dst_mesh_id,
+    uint32_t src_addr,
+    uint32_t size,
+    tt::tt_fabric::NocUnicastCommandHeader noc_unicast_command_header) {
+    for (uint8_t i = 0; i < num_devs; ++i) {
+        fabric_unicast_noc_unicast_write(dst_dev_ids[i], dst_mesh_id, src_addr, size, noc_unicast_command_header);
+    }
+}
+
+FORCE_INLINE void fabric_multicast_noc_scatter_write(
+    const uint8_t* dst_dev_ids,
+    uint8_t num_devs,
+    uint16_t dst_mesh_id,
+    uint32_t src_addr,
+    uint32_t size,
+    tt::tt_fabric::NocUnicastScatterCommandHeader noc_unicast_scatter_command_header) {
+    for (uint8_t i = 0; i < num_devs; ++i) {
+        fabric_unicast_noc_scatter_write(
+            dst_dev_ids[i], dst_mesh_id, src_addr, size, noc_unicast_scatter_command_header);
+    }
+}
+
 }  // namespace tt::tt_fabric::a2a::experimental

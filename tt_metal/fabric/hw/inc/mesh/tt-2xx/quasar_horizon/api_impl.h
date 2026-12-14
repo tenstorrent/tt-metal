@@ -570,6 +570,51 @@ FORCE_INLINE void fabric_unicast_noc_fused_unicast_with_atomic_inc_set_state(
     ASSERT(false);
 }
 
+// ---- Horizon multicast helpers ----
+// Converts an anchor device ID + MeshMcastRange hop counts into a flat list of destination
+// device IDs using row-major chip_id = row * ew_dim + col arithmetic. N/S supported when
+// mesh_ns_dim > 1 (future topologies).
+struct HorizonMcastDevList {
+    uint8_t ids[tt::tt_fabric::MAX_HORIZON_DEVS_PER_MESH];
+    uint8_t n;
+};
+
+FORCE_INLINE HorizonMcastDevList
+mcast_range_to_dst_dev_ids(uint8_t anchor_dev_id, uint16_t anchor_mesh_id, const MeshMcastRange& r) {
+    const auto* rt =
+        reinterpret_cast<const tt_l1_ptr tt::tt_fabric::fabric_flat_address_routing_l1_info_t*>(ROUTING_TABLE_BASE);
+    const uint8_t ew = rt->mesh_ew_dim;
+    const uint8_t ns = rt->mesh_ns_dim;
+    ASSERT(ew > 0 && ns > 0);
+    const uint8_t anchor_col = anchor_dev_id % ew;
+    const uint8_t anchor_row = anchor_dev_id / ew;
+    HorizonMcastDevList result = {};
+    for (uint8_t e = 1; e <= r.e; ++e) {
+        const uint8_t col = anchor_col + e;
+        if (col < ew) {
+            result.ids[result.n++] = anchor_row * ew + col;
+        }
+    }
+    for (uint8_t w = 1; w <= r.w; ++w) {
+        if (anchor_col >= w) {
+            result.ids[result.n++] = anchor_row * ew + (anchor_col - w);
+        }
+    }
+    for (uint8_t s = 1; s <= r.s; ++s) {
+        const uint8_t row = anchor_row + s;
+        if (row < ns) {
+            result.ids[result.n++] = row * ew + anchor_col;
+        }
+    }
+    for (uint8_t n = 1; n <= r.n; ++n) {
+        if (anchor_row >= n) {
+            result.ids[result.n++] = (anchor_row - n) * ew + anchor_col;
+        }
+    }
+    ASSERT(result.n > 0);
+    return result;
+}
+
 template <typename FabricSenderType, bool SetRoute>
 FORCE_INLINE void fabric_multicast_noc_unicast_write(
     tt_l1_ptr FabricSenderType* client_interface,
@@ -580,8 +625,11 @@ FORCE_INLINE void fabric_multicast_noc_unicast_write(
     uint32_t src_addr,
     uint32_t size,
     tt::tt_fabric::NocUnicastCommandHeader noc_unicast_command_header) {
-    /* TODO: To be implemented (tracked in issue #61516) */
-    ASSERT(false);
+    [[maybe_unused]] auto* _ci = client_interface;
+    [[maybe_unused]] auto* _ph = packet_header;
+    const auto devs = mcast_range_to_dst_dev_ids(dst_dev_id, dst_mesh_id, ranges);
+    tt::tt_fabric::a2a::experimental::fabric_multicast_noc_unicast_write(
+        devs.ids, devs.n, dst_mesh_id, src_addr, size, noc_unicast_command_header);
 }
 
 FORCE_INLINE void fabric_multicast_noc_unicast_write(
@@ -591,8 +639,14 @@ FORCE_INLINE void fabric_multicast_noc_unicast_write(
     uint32_t src_addr,
     uint32_t size,
     tt::tt_fabric::NocUnicastCommandHeader noc_unicast_command_header) {
-    /* TODO: To be implemented (tracked in issue #61516) */
-    ASSERT(false);
+#if defined(FABRIC_2D) || defined(FABRIC_ALL_TO_ALL)
+    auto& slot = connection_manager.get(route_id);
+    const auto devs = mcast_range_to_dst_dev_ids(static_cast<uint8_t>(slot.dst_dev_id), slot.dst_mesh_id, *ranges);
+    tt::tt_fabric::a2a::experimental::fabric_multicast_noc_unicast_write(
+        devs.ids, devs.n, slot.dst_mesh_id, src_addr, size, noc_unicast_command_header);
+#else
+    static_assert(sizeof(route_id) == 0, Horizon CM multicast requires FABRIC_2D or FABRIC_ALL_TO_ALL);
+#endif
 }
 
 #if defined(FABRIC_2D)
@@ -727,8 +781,28 @@ FORCE_INLINE void fabric_multicast_noc_unicast_write_with_state(
     uint32_t src_addr,
     CommandHeaderT noc_unicast_command_header,
     uint16_t packet_size_bytes) {
-    /* TODO: To be implemented (tracked in issue #61516) */
-    ASSERT(false);
+    [[maybe_unused]] auto* _ci = client_interface;
+    if constexpr (has_flag(UpdateMask, UnicastWriteUpdateMask::DstAddr)) {
+        packet_header->command_fields.unicast_write.noc_address = noc_unicast_command_header.noc_address;
+    }
+    if constexpr (has_flag(UpdateMask, UnicastWriteUpdateMask::PayloadSize)) {
+        packet_header->payload_size_bytes = packet_size_bytes;
+    }
+    const uint8_t dev_id = static_cast<uint8_t>(packet_header->dst_start_chip_id);
+    const uint16_t mesh_id = packet_header->dst_start_mesh_id;
+    const MeshMcastRange ranges{
+        static_cast<uint8_t>(packet_header->mcast_params[0]),
+        static_cast<uint8_t>(packet_header->mcast_params[1]),
+        static_cast<uint8_t>(packet_header->mcast_params[2]),
+        static_cast<uint8_t>(packet_header->mcast_params[3])};
+    const auto devs = mcast_range_to_dst_dev_ids(dev_id, mesh_id, ranges);
+    tt::tt_fabric::a2a::experimental::fabric_multicast_noc_unicast_write(
+        devs.ids,
+        devs.n,
+        mesh_id,
+        src_addr,
+        packet_header->payload_size_bytes,
+        tt::tt_fabric::NocUnicastCommandHeader{packet_header->command_fields.unicast_write.noc_address});
 }
 
 template <UnicastWriteUpdateMask UpdateMask, typename CommandHeaderT>
@@ -738,8 +812,10 @@ FORCE_INLINE void fabric_multicast_noc_unicast_write_with_state(
     uint32_t src_addr,
     CommandHeaderT noc_unicast_command_header,
     uint16_t packet_size_bytes) {
-    /* TODO: To be implemented (tracked in issue #61516) */
-    ASSERT(false);
+    auto& slot = connection_manager.get(route_id);
+    volatile PACKET_HEADER_TYPE* packet_header = PacketHeaderPool::header_table[route_id].first;
+    fabric_multicast_noc_unicast_write_with_state<UpdateMask>(
+        &slot.sender, packet_header, src_addr, noc_unicast_command_header, packet_size_bytes);
 }
 
 template <UnicastWriteUpdateMask UpdateMask, typename CommandHeaderT>
@@ -750,8 +826,19 @@ FORCE_INLINE void fabric_multicast_noc_unicast_write_set_state(
     const MeshMcastRange& ranges,
     CommandHeaderT command_header,
     uint16_t packet_size_bytes) {
-    /* TODO: To be implemented (tracked in issue #61516) */
-    ASSERT(false);
+    packet_header->dst_start_chip_id = dst_dev_id;
+    packet_header->dst_start_mesh_id = dst_mesh_id;
+    packet_header->noc_send_type = tt::tt_fabric::NOC_UNICAST_WRITE;
+    packet_header->mcast_params[0] = ranges.e;
+    packet_header->mcast_params[1] = ranges.w;
+    packet_header->mcast_params[2] = ranges.n;
+    packet_header->mcast_params[3] = ranges.s;
+    if constexpr (has_flag(UpdateMask, UnicastWriteUpdateMask::DstAddr)) {
+        packet_header->command_fields.unicast_write.noc_address = command_header.noc_address;
+    }
+    if constexpr (has_flag(UpdateMask, UnicastWriteUpdateMask::PayloadSize)) {
+        packet_header->payload_size_bytes = packet_size_bytes;
+    }
 }
 
 template <UnicastWriteUpdateMask UpdateMask, typename CommandHeaderT>
@@ -761,8 +848,19 @@ FORCE_INLINE void fabric_multicast_noc_unicast_write_set_state(
     const MeshMcastRange* ranges,
     CommandHeaderT command_header,
     uint16_t packet_size_bytes) {
-    /* TODO: To be implemented (tracked in issue #61516) */
-    ASSERT(false);
+#if defined(FABRIC_2D) || defined(FABRIC_ALL_TO_ALL)
+    volatile PACKET_HEADER_TYPE* packet_header = PacketHeaderPool::header_table[route_id].first;
+    auto& slot = connection_manager.get(route_id);
+    fabric_multicast_noc_unicast_write_set_state<UpdateMask>(
+        packet_header,
+        static_cast<uint8_t>(slot.dst_dev_id),
+        slot.dst_mesh_id,
+        *ranges,
+        command_header,
+        packet_size_bytes);
+#else
+    static_assert(sizeof(CommandHeaderT) == 0, Horizon CM multicast requires FABRIC_2D or FABRIC_ALL_TO_ALL);
+#endif
 }
 
 template <typename FabricSenderType>
@@ -835,8 +933,11 @@ FORCE_INLINE void fabric_multicast_noc_scatter_write(
     uint32_t src_addr,
     uint32_t size,
     tt::tt_fabric::NocUnicastScatterCommandHeader noc_unicast_scatter_command_header) {
-    /* TODO: To be implemented (tracked in issue #61516) */
-    ASSERT(false);
+    [[maybe_unused]] auto* _ci = client_interface;
+    [[maybe_unused]] auto* _ph = packet_header;
+    const auto devs = mcast_range_to_dst_dev_ids(dst_dev_id, dst_mesh_id, ranges);
+    tt::tt_fabric::a2a::experimental::fabric_multicast_noc_scatter_write(
+        devs.ids, devs.n, dst_mesh_id, src_addr, size, noc_unicast_scatter_command_header);
 }
 
 FORCE_INLINE void fabric_multicast_noc_scatter_write(
@@ -846,8 +947,14 @@ FORCE_INLINE void fabric_multicast_noc_scatter_write(
     uint32_t src_addr,
     uint32_t size,
     tt::tt_fabric::NocUnicastScatterCommandHeader noc_unicast_scatter_command_header) {
-    /* TODO: To be implemented (tracked in issue #61516) */
-    ASSERT(false);
+#if defined(FABRIC_2D) || defined(FABRIC_ALL_TO_ALL)
+    auto& slot = connection_manager.get(route_id);
+    const auto devs = mcast_range_to_dst_dev_ids(static_cast<uint8_t>(slot.dst_dev_id), slot.dst_mesh_id, *ranges);
+    tt::tt_fabric::a2a::experimental::fabric_multicast_noc_scatter_write(
+        devs.ids, devs.n, slot.dst_mesh_id, src_addr, size, noc_unicast_scatter_command_header);
+#else
+    static_assert(sizeof(route_id) == 0, Horizon CM multicast requires FABRIC_2D or FABRIC_ALL_TO_ALL);
+#endif
 }
 
 template <UnicastScatterWriteUpdateMask UpdateMask, typename FabricSenderType, typename CommandHeaderT>
@@ -857,8 +964,54 @@ FORCE_INLINE void fabric_multicast_noc_scatter_write_with_state(
     uint32_t src_addr,
     CommandHeaderT noc_unicast_scatter_command_header,
     uint16_t packet_size_bytes) {
-    /* TODO: To be implemented (tracked in issue #61516) */
-    ASSERT(false);
+    [[maybe_unused]] auto* _ci = client_interface;
+    if constexpr (
+        has_flag(UpdateMask, UnicastScatterWriteUpdateMask::DstAddrs) ||
+        has_flag(UpdateMask, UnicastScatterWriteUpdateMask::ChunkSizes)) {
+        packet_header->command_fields.unicast_scatter_write.chunk_count =
+            noc_unicast_scatter_command_header.chunk_count;
+    }
+    if constexpr (has_flag(UpdateMask, UnicastScatterWriteUpdateMask::DstAddrs)) {
+        for (uint8_t i = 0; i < noc_unicast_scatter_command_header.chunk_count; ++i) {
+            packet_header->command_fields.unicast_scatter_write.noc_address[i] =
+                noc_unicast_scatter_command_header.noc_address[i];
+        }
+    }
+    if constexpr (has_flag(UpdateMask, UnicastScatterWriteUpdateMask::ChunkSizes)) {
+        const uint8_t sz_count = static_cast<uint8_t>(noc_unicast_scatter_command_header.chunk_count - 1);
+        for (uint8_t i = 0; i < sz_count; ++i) {
+            packet_header->command_fields.unicast_scatter_write.chunk_size[i] =
+                noc_unicast_scatter_command_header.chunk_size[i];
+        }
+    }
+    if constexpr (has_flag(UpdateMask, UnicastScatterWriteUpdateMask::PayloadSize)) {
+        packet_header->payload_size_bytes = packet_size_bytes;
+    }
+    const uint8_t dev_id = static_cast<uint8_t>(packet_header->dst_start_chip_id);
+    const uint16_t mesh_id = packet_header->dst_start_mesh_id;
+    const MeshMcastRange ranges{
+        static_cast<uint8_t>(packet_header->mcast_params[0]),
+        static_cast<uint8_t>(packet_header->mcast_params[1]),
+        static_cast<uint8_t>(packet_header->mcast_params[2]),
+        static_cast<uint8_t>(packet_header->mcast_params[3])};
+    const auto devs = mcast_range_to_dst_dev_ids(dev_id, mesh_id, ranges);
+    const uint8_t n = packet_header->command_fields.unicast_scatter_write.chunk_count;
+    const uint16_t total = packet_header->payload_size_bytes;
+    uint32_t src_offset = 0;
+    for (uint8_t chunk = 0; chunk < n; ++chunk) {
+        const uint16_t chunk_size = (chunk < static_cast<uint8_t>(n - 1))
+                                        ? packet_header->command_fields.unicast_scatter_write.chunk_size[chunk]
+                                        : static_cast<uint16_t>(total - src_offset);
+        tt::tt_fabric::a2a::experimental::fabric_multicast_noc_unicast_write(
+            devs.ids,
+            devs.n,
+            mesh_id,
+            src_addr + src_offset,
+            chunk_size,
+            tt::tt_fabric::NocUnicastCommandHeader{
+                packet_header->command_fields.unicast_scatter_write.noc_address[chunk]});
+        src_offset += chunk_size;
+    }
 }
 
 template <UnicastScatterWriteUpdateMask UpdateMask, typename CommandHeaderT>
@@ -868,8 +1021,10 @@ FORCE_INLINE void fabric_multicast_noc_scatter_write_with_state(
     uint32_t src_addr,
     CommandHeaderT noc_unicast_scatter_command_header,
     uint16_t packet_size_bytes) {
-    /* TODO: To be implemented (tracked in issue #61516) */
-    ASSERT(false);
+    auto& slot = connection_manager.get(route_id);
+    volatile PACKET_HEADER_TYPE* packet_header = PacketHeaderPool::header_table[route_id].first;
+    fabric_multicast_noc_scatter_write_with_state<UpdateMask>(
+        &slot.sender, packet_header, src_addr, noc_unicast_scatter_command_header, packet_size_bytes);
 }
 
 template <UnicastScatterWriteUpdateMask UpdateMask, typename CommandHeaderT>
@@ -880,8 +1035,32 @@ FORCE_INLINE void fabric_multicast_noc_scatter_write_set_state(
     const MeshMcastRange& ranges,
     CommandHeaderT command_header,
     uint16_t packet_size_bytes) {
-    /* TODO: To be implemented (tracked in issue #61516) */
-    ASSERT(false);
+    packet_header->dst_start_chip_id = dst_dev_id;
+    packet_header->dst_start_mesh_id = dst_mesh_id;
+    packet_header->noc_send_type = tt::tt_fabric::NOC_UNICAST_SCATTER_WRITE;
+    packet_header->mcast_params[0] = ranges.e;
+    packet_header->mcast_params[1] = ranges.w;
+    packet_header->mcast_params[2] = ranges.n;
+    packet_header->mcast_params[3] = ranges.s;
+    if constexpr (
+        has_flag(UpdateMask, UnicastScatterWriteUpdateMask::DstAddrs) ||
+        has_flag(UpdateMask, UnicastScatterWriteUpdateMask::ChunkSizes)) {
+        packet_header->command_fields.unicast_scatter_write.chunk_count = command_header.chunk_count;
+    }
+    if constexpr (has_flag(UpdateMask, UnicastScatterWriteUpdateMask::DstAddrs)) {
+        for (uint8_t i = 0; i < command_header.chunk_count; ++i) {
+            packet_header->command_fields.unicast_scatter_write.noc_address[i] = command_header.noc_address[i];
+        }
+    }
+    if constexpr (has_flag(UpdateMask, UnicastScatterWriteUpdateMask::ChunkSizes)) {
+        const uint8_t sz_count = static_cast<uint8_t>(command_header.chunk_count - 1);
+        for (uint8_t i = 0; i < sz_count; ++i) {
+            packet_header->command_fields.unicast_scatter_write.chunk_size[i] = command_header.chunk_size[i];
+        }
+    }
+    if constexpr (has_flag(UpdateMask, UnicastScatterWriteUpdateMask::PayloadSize)) {
+        packet_header->payload_size_bytes = packet_size_bytes;
+    }
 }
 
 template <UnicastScatterWriteUpdateMask UpdateMask, typename CommandHeaderT>
@@ -891,8 +1070,19 @@ FORCE_INLINE void fabric_multicast_noc_scatter_write_set_state(
     const MeshMcastRange* ranges,
     CommandHeaderT command_header,
     uint16_t packet_size_bytes) {
-    /* TODO: To be implemented (tracked in issue #61516) */
-    ASSERT(false);
+#if defined(FABRIC_2D) || defined(FABRIC_ALL_TO_ALL)
+    volatile PACKET_HEADER_TYPE* packet_header = PacketHeaderPool::header_table[route_id].first;
+    auto& slot = connection_manager.get(route_id);
+    fabric_multicast_noc_scatter_write_set_state<UpdateMask>(
+        packet_header,
+        static_cast<uint8_t>(slot.dst_dev_id),
+        slot.dst_mesh_id,
+        *ranges,
+        command_header,
+        packet_size_bytes);
+#else
+    static_assert(sizeof(CommandHeaderT) == 0, Horizon CM multicast requires FABRIC_2D or FABRIC_ALL_TO_ALL);
+#endif
 }
 
 template <typename FabricSenderType>

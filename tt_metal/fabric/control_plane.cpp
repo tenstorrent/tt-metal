@@ -1677,6 +1677,9 @@ tt::tt_fabric::fabric_flat_address_routing_l1_info_t ControlPlane::init_fabric_f
     tt::tt_fabric::fabric_flat_address_routing_l1_info_t routing_table = {};
     routing_table.my_mesh_id = *src_node.mesh_id;
     routing_table.my_device_id = src_node.chip_id;
+    const auto mesh_shape = this->get_physical_mesh_shape(src_node.mesh_id);
+    routing_table.mesh_ew_dim = static_cast<uint8_t>(mesh_shape[1]);
+    routing_table.mesh_ns_dim = static_cast<uint8_t>(mesh_shape[0]);
     return routing_table;
 }
 
