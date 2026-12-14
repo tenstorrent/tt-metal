@@ -14,7 +14,6 @@ from transformers.configuration_utils import PretrainedConfig
 
 import ttnn
 from models.demos.deepseek_v3_d_p.tt.kda.kda import tp_gather_mux_buffers, tp_gather_resources
-from models.demos.deepseek_v3_d_p.tt.mla import kv_sharing
 from models.demos.deepseek_v3_d_p.tt.mla.indexer import (
     NullIndexer,
     ReuseIndexer,
@@ -39,6 +38,7 @@ from models.demos.deepseek_v3_d_p.tt.mla.sparse_kv_dispatch import (
 from models.demos.deepseek_v3_d_p.tt.mla.utils import block_norm_program_config, l1_if_fits, llama4_scale_host
 from models.demos.deepseek_v3_d_p.tt.moe.init_helpers import get_sp_mesh_composer
 from models.demos.deepseek_v3_d_p.tt.tt_ccl import get_tt_ccl, per_axis_topology, resolve_per_axis_topology
+from models.demos.deepseek_v3_d_p.utils import kv_sharing
 from models.demos.deepseek_v3_d_p.utils.kv_cache_utils import (
     MlaKvCache,
     MlaKvCacheFormat,

@@ -1466,11 +1466,11 @@ def _read_slot_kv_and_check_pcc_mla(table, device_map: dict, slot_id: int, real_
     from models.demos.deepseek_v3_d_p.tt.runners.prefill_kv_validation import (
         _load_golden_index_k,
         _load_golden_kv_post,
-        golden_kvpe_layer,
         index_golden_present,
         kvpe_golden_present,
     )
     from models.demos.deepseek_v3_d_p.utils.kv_cache_utils import NUM_CONTIGUOUS_TOKENS_IN_DRAM_BANK
+    from models.demos.deepseek_v3_d_p.utils.kv_sharing import kv_source
     from models.demos.deepseek_v3_d_p.utils.test_utils import cache_half_pccs, cache_halves
     from tt_py_test_utils_common.utils_for_testing import comp_pcc
 
@@ -1503,7 +1503,7 @@ def _read_slot_kv_and_check_pcc_mla(table, device_map: dict, slot_id: int, real_
     missing_golden = []
     local_layers = []
     # A KV-sharing consumer's slot holds its source's record, which the trace stores under the source only.
-    golden_layers = {layer: golden_kvpe_layer(ADAPTER.model_config, layer) for layer in range(NUM_LAYERS)}
+    golden_layers = {layer: kv_source(ADAPTER.model_config, layer) for layer in range(NUM_LAYERS)}
     for layer in range(NUM_LAYERS):
         # A hybrid attention stack writes a KV slab on only some layers, so the table publishes rows
         # for only those. Decide from the MODEL, not from what is on disk: a shared or dense-variant

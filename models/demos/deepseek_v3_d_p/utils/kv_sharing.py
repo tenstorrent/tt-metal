@@ -14,19 +14,23 @@ it; every consumer writes the same record into its own slot and attends over tha
 layer within one stage only: no stage cut may separate a source from its consumers (the adapter's binding keeps
 them on one stage).
 
-These helpers are pure functions of the config and a stage's layer range, shared by the model and the adapter's bind
-checks.
+Keep this schedule independent of the device and CPU implementations. Both use it to decide who owns KV, and
+validation reads a consumer's golden from its source because the trace records only owners.
 """
 
 from __future__ import annotations
 
-from typing import Optional
+
+def _sources(config) -> list[int] | None:
+    """Adapter constants expose a class method, HF configs carry the resulting list."""
+    sources = getattr(config, "kv_source_layers", None)
+    return sources() if callable(sources) else sources
 
 
 def kv_source(config, layer_idx: int) -> int:
     """The layer whose KV layer ``layer_idx`` attends to: itself unless the config's ``kv_source_layers`` says
     otherwise."""
-    sources = getattr(config, "kv_source_layers", None)
+    sources = _sources(config)
     return layer_idx if sources is None else sources[layer_idx]
 
 
@@ -35,8 +39,8 @@ def owns_kv(config, layer_idx: int) -> bool:
     return kv_source(config, layer_idx) == layer_idx
 
 
-def kv_shared_source(config) -> Optional[int]:
+def kv_shared_source(config) -> int | None:
     """The layer other layers attend to (the model has one), which packs and hands on a KV record per chunk; None when
     no layer shares its KV."""
-    sources = getattr(config, "kv_source_layers", None) or ()
+    sources = _sources(config) or ()
     return min((s for layer, s in enumerate(sources) if s != layer), default=None)

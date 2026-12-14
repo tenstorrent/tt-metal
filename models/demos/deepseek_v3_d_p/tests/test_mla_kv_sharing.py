@@ -2,7 +2,7 @@
 #
 # SPDX-License-Identifier: Apache-2.0
 
-"""ttMLA KV sharing on device (tt/mla/kv_sharing.py): a layer that attends to another layer's KV.
+"""ttMLA KV sharing on device (utils/kv_sharing.py): a layer that attends to another layer's KV.
 
 Per chunk, three layers run on the same hidden state, each into its own slot of one shared KV cache:
 

@@ -383,11 +383,10 @@ def test_mistral_large_4_table_publishes_72_kv_rows_as_stored(tmp_path, monkeypa
     from models.demos.common.prefill.adapter import PrefillRunParams, get_adapter
     from models.demos.common.prefill.runners import prefill_runner as runner
     from models.demos.deepseek_v3_d_p.reference.mistral_large_4_config import mistral_large_4_hf_config
-    from models.demos.deepseek_v3_d_p.tt.mla import kv_sharing
     from models.demos.deepseek_v3_d_p.tt.mla.indexer import full_indexer_rank
     from models.demos.deepseek_v3_d_p.tt.runners.adapters import mistral_large_4
     from models.demos.deepseek_v3_d_p.tt.tt_prefill_runtime import TtPrefillRuntime
-    from models.demos.deepseek_v3_d_p.utils import kv_cache_utils
+    from models.demos.deepseek_v3_d_p.utils import kv_cache_utils, kv_sharing
 
     hf_config = mistral_large_4_hf_config()
     manifest = Path(mistral_large_4.__file__).parents[1] / "manifests" / "mistral_large_4_4x4.json"
