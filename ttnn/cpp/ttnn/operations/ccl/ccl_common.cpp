@@ -200,12 +200,22 @@ tt::tt_fabric::Topology get_axis_topology(
     const tt::tt_metal::distributed::MeshDevice& mesh_device,
     tt::tt_fabric::FabricConfig fabric_config,
     uint32_t axis) {
+    TT_FATAL(
+        axis < mesh_device.shape().dims(),
+        "Cluster axis {} is out of range for mesh shape {}",
+        axis,
+        mesh_device.shape());
     // Whether the fabric wraps this axis into a ring/torus.
     bool axis_can_wrap;
     if (::tt::tt_fabric::is_2d_fabric_config(fabric_config)) {
         // The torus flags name fabric directions (TORUS_X east/west, TORUS_Y north/south). A straight view axis runs
         // one way, either one (a rotated Galaxy view swaps them), so take its direction from its first hop.
         const auto& mesh_view = mesh_device.get_view();
+        TT_FATAL(
+            mesh_view.shape().dims() == 2,
+            "A wrap check along cluster axis {} needs a 2-D mesh, got {}",
+            axis,
+            mesh_view.shape());
         const auto nodes =
             axis == 0 ? mesh_view.get_fabric_node_ids_on_column(0) : mesh_view.get_fabric_node_ids_on_row(0);
         const auto directions = nodes.size() < 2

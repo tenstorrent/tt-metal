@@ -43,8 +43,11 @@ class CCLManager:
     ):
         self.mesh_device = mesh_device
         self.num_links = num_links
-        self.topology = topology
         self._topologies = self._usable(topology)
+        # Ops that take one topology get a per-axis one: Torus runs Ring and Mesh Linear.
+        self.topology = {ttnn.Topology.Torus: ttnn.Topology.Ring, ttnn.Topology.Mesh: ttnn.Topology.Linear}.get(
+            topology, topology
+        )
         self._op_topologies = {}
 
         # Cache for ping pong buffers: key = (shape_tuple, dim, mesh_axis, rs topology), value = [buffer1, buffer2]

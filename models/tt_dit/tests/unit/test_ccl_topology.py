@@ -195,12 +195,17 @@ def test_axis_topology_refuses_an_axis_the_mesh_lacks(mesh_device: ttnn.MeshDevi
         ttnn.get_axis_topology(mesh_device, ttnn.get_fabric_config(mesh_device), 2)
 
 
-def test_wrap_check_refuses_a_1d_mesh(expect_error) -> None:
+@pytest.mark.parametrize(
+    "fabric_config",
+    [ttnn.FabricConfig.FABRIC_1D_RING, ttnn.FabricConfig.FABRIC_2D],
+    ids=["fabric_1d_ring", "fabric_2d"],
+)
+def test_wrap_check_refuses_a_1d_mesh(expect_error, fabric_config) -> None:
     if ttnn.get_num_devices() < 8:
         pytest.skip("needs 8 chips")
     mesh_device = ttnn.open_mesh_device(ttnn.MeshShape([8]))  # fabric off: the rank check runs before any link query
     try:
         with expect_error(RuntimeError, "needs a 2-D mesh"):
-            ttnn.get_axis_topology(mesh_device, ttnn.FabricConfig.FABRIC_1D_RING, 0)
+            ttnn.get_axis_topology(mesh_device, fabric_config, 0)
     finally:
         ttnn.close_mesh_device(mesh_device)
