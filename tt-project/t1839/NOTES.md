@@ -26,3 +26,12 @@ Run 7189 started about 21:01 PST; hand off by about 22:31 PST. Chat was told row
 3. ROWS notes (two), dated sections in data/flash-4step-twothirds/rows.txt and private/best-timings/FLASH-LEFT.md
    Table 2 (rewrite 'text darker' to the rule's verdict), tp-commit, tp-commit --check, obligation receipt o908,
    result.json (message under 2500 chars, cells rule/job/console-set/brightness/background/tables, no_push).
+
+## State 21:31 PST 12-13 (after the 5th compaction)
+- Device job t1839a1-051237 on yyz2-d30u08: rc 0, 456 s, 33 clips (warm + seeds 42-51 of twin, arm, 6-step dense), tree 0443ec2fe0de. Clips also on blx04: /home/smarton/fasth3/data/flash-4step-twothirds/out/t1839-served/ (chain1839b rc 0, 21:28 PST). No second job. A further one would go through the box's broker (update 21:27 PST).
+- Console LightX2V set: 10 clips (seeds 42-51), see above.
+- Read kit committed 9cfad634a5e3 (read1839.py, box1839.sh, post1839.sh). Started detached as `post1839` 21:27 PST; past the occupancy gate 21:29 PST; `put:` 21:30 PST. Log tt-project/state/runs/7189/post1839.log, rc file post1839.rc beside it.
+- On the box: X=/mnt/raid/smarton/fasth3-d30u08/t1839; $X/logs/box.log (BOX1839 start / A done / B ... / BOX1839 DONE), $X/rows (bright.json, flick-s<N>.json, bg-*.jsonl, bg-miss.jsonl), $X/viz, $X/crops.
+- Early results at any time: `bash tt-project/t1839/post1839.sh fetch` -> D=/home/smarton/fasth3/data/flash-4step-twothirds: rows-box1839/, logs1839/, viz1839/, crops1839/.
+- Next: read bright.json (rule verdict), flick rows, bg rows (misses > 1.10 where static_frac >= 10 %), view crops1839/<name>-sheet1.jpg / -sheet2.jpg per miss and write swim / more motion; two ROWS notes; dated sections in $D/rows.txt and private/best-timings/FLASH-LEFT.md (Table 2 line 68, row L1 line 196; rows.txt line 9 wording); tp-commit; tp-commit --check; `ttp obligation receipt o908`; result.json (message < 2500 chars, cells rule/job/console-set/brightness/background/tables, no_push).
+- If the run ends first: hand off waiting, retry_when `/home/smarton/fasth3/tt-metal/tt-project/harness/bin/ttp detach --check /home/smarton/fasth3/tt-metal/tt-project/state/runs/7189/post1839.rc`, wake_tier standard.
