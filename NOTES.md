@@ -175,3 +175,28 @@ Left, in order: read the ab rows; `ttp note "ROWS h3 voice encode: ..."`; tell-f
 `git diff origin/ltx-rt..759b1ee379de`; `ttp slop --diff`; `ttp checks --target origin/ltx-rt`; land branch from the
 tip with the two code commits; `ttp push`; `landed:` note; line 1 of LTX-RT-SERVE.txt; `ttp note --to sulphur`;
 result.json with `message`, `self_check`, note ids, `no_push`.
+
+## State at 05:43 PST 12-14 (run 7374, after its 4th compaction)
+
+- Code head a4018053b4f8 (7fb3b2075fbd + 759b1ee379de + the comment fix: the 204000-sample voice is 6.375 s at 32 kHz,
+  never 4.25 s). That commit ran with `SKIP=check-models-do-not-import-tests`: the hook scans all of models/ and fails on
+  `models/tt_dit/tools/diffvae_bench.py:756`, which is on the ltx-rt tip (LTX file, not mine, LTX work is stopped).
+- One-process seconds job ref-ab-a (broker JOB 181, rc 0, 242 s, after tree, split on, t_factor 8): rows in
+  `/home/smarton/fasth3/data/t1886/ab-ref-results.jsonl`. Steady, voice kept: padded 15.879 / 15.840 s, own length
+  15.841 / 15.854 s; voice encoded again each clip: padded 15.952 / 16.006 s (encode 0.119 s), own 16.022 / 16.005 s
+  (encode 0.118 / 0.116 s); first own-length clip 16.481 s with encode 0.125 s (no new program); trace capture only at
+  clip 0; clip 10 byte-equal to the after job's s42. Seconds unchanged, no new program, no retrace.
+- Ponytail review (opus, fresh context) on 759b1ee379de: Ship. Notes: (1) the 4.25 s comment (fixed, a4018053b4f8);
+  (2) with the encoder not time-sharded (MINIMAX_H3_AUDIO_T_SHARD=0 or a WH preset) the silent warm-up builds no mask
+  multiplies, so the first Flash voice after a load builds about 22 programs; (3) squash the code commits into one.
+- Updates of 05:33 PST (acked): task 1891 owns the device hang (voice encoder split across chips, 2381a5e15bf); every
+  row says whether the split was on (ON in all 5 jobs so far); a job that ends in a device timeout is not resent as it
+  is (`FIRST voice hang:` note first, then the cell with the split off); at the landing rebase on the tip, rerun the CPU
+  tests by exact id, and if the 4x8 preset changed, one before/after pair on the landing head.
+- Running: `chain1886d` = job ref-ab0-a (broker JOB 182, sent 05:40 PST): the same one-process plan with
+  MINIMAX_H3_AUDIO_T_SHARD=0 (root commits 74fee02a0269 drive1886ab.py, 634aaedfce7b side ab0). Rows land in
+  `$Q/out/ab0/ref/results.jsonl` on yyz2-d30u08.
+- Left, in order: read ab0; `ROWS h3 voice encode:` note; tell-first note `ttp note --reply 4d92dbea565bc278`; land
+  branch from origin/ltx-rt with ONE squashed code commit; CPU tests by exact id; `ttp slop --diff`;
+  `ttp checks --target origin/ltx-rt`; `ttp push --detach`; `landed:` note; serve file line 1; note to sulphur;
+  result.json (message = the chat answer).
