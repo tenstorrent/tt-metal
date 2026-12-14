@@ -18,3 +18,28 @@ Next step: the device job on yyz2-c21u08 (own kit in tt-project/t1823/, own box 
 hard links from t1801/tree-e0173af8d3b3 plus the files that differ up to my head; worker env adds H3_SOL_SPARSE_STEPS=2-4;
 plan wst1s-n243-f6-t-s42,st1s-n243-f6-t-s42,wst1s-n243-f4-t-s42,st1s-n243-f4-t-s42; one job, 570 s). Then the ponytail
 review, the land branch and `ttp push`, the notes (landed, sulphur, SENT), result.json.
+
+## State at 19:50 PST 12-13 (after compaction 4)
+
+Done: code commit ec4e4c36866e on origin/ltx-rt 29a2f8f5d5cc; `ttp checks --target origin/ltx-rt` passed on it (4 checks,
+run dir 7155). Owner's order 5585 (19:18 PST): land the guard before serving's proof if possible, tell sulphur the commit.
+
+Device kit: `tt-project/t1823/` (job1823.sh, drive1823.py, cases1801.json, tasks/served-sol5d1-sp24-ec4e4c36866e-a29b7b89691c.env,
+chain1823.sh, compare1823.py). Box folder `/mnt/raid/smarton/fasth3-c21u08/t1823` on yyz2-c21u08 (tree-ec4e4c36866e hard-linked
+against task 1801's tree-e0173af8d3b3, which is only read). Local results: `/home/smarton/fasth3/data/flash-4dense-guard/`
+(chain/, joblogs/, out/t1823-served/, compare.json).
+
+Records to equal: 4-forward clip = `t1801k2-served-st1s-n243-f4-t-s42-d3` (frames fdf46a3c..., audio a34c7162..., 9.79 s);
+6-forward clip = `t1801t-served-st1s-n243-f6-t-s42-d2` (frames 2f6c6103..., audio 41bef797..., 11.536 s).
+
+Next steps, in order:
+1. ledger entry for the box folder (2 days), then `ttp detach chain1823 --idle-ok "waits on the yyz2-c21u08 lock" -- bash tt-project/t1823/chain1823.sh`.
+2. read `/home/smarton/fasth3/data/flash-4dense-guard/chain/DONE-LINE` and `compare.json` (`COMPARE EQUAL` in chain.log).
+3. ponytail review (opus subagent) of `git diff 29a2f8f5d5cc..ec4e4c36866e`; `$TTP_RUN_DIR/ponytail.json`.
+4. equal: fetch ltx-rt, land branch with only the code commit, `ttp push --detach`; `ttp note 'landed: ...'`; note to sulphur
+   (commit; key 4 alone runs dense; its two keys stay harmless; seconds; serve line names the commit; tests commit
+   38482fb60f57 on ltx-rt since 19:07 PST; split voice warm-up +31.6 s is an upper bound, ask for its worker-start seconds);
+   `ttp note 'SENT flash 4-step dense guard: <id>'`; then line 1 of /home/smarton/fasth3/private/serve/LTX-RT-SERVE.txt
+   (only if my commit is the tip of origin/ltx-rt) and `ttp note 'SERVE line: <old> -> <new> at <HH:MM> PST'`.
+   A hash differs: no push; `ttp note 'DIFF flash 4-step dense guard: <what>'`.
+5. result.json (message for the chat, self_check, conclusion line, cells, gap line, no_push naming the landed commit).
