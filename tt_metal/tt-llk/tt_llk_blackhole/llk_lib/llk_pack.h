@@ -402,7 +402,24 @@ inline void pack_init_apply(
         "which the mutex cannot cover");
     static_assert(!live || pack_mode == PackMode::Default, "only the default program is kept live");
 
+    // A MOP other than hw_configure's one-tile default (a tile count above one, zero output, another pack mode) makes the next live
+    // one-tile init write its MOP again (pack_mop_dirty). The compute API's llk_pack_init marks it for its own inits (llk_pack_init_of_output_inl);
+    // the mutex_ADC init (llk_pack_init_mutex_ADC, any num_tiles) does not pass through it, so it is marked here. Only under mutex_ADC: the
+    // runtime num_tiles check and the store here cost code in every other pack init.
+    if constexpr (mutex_ADC)
+    {
+        if constexpr (zero_output || pack_mode != PackMode::Default)
+        {
+            pack_mop_dirty = true;
+        }
+        else if (num_tiles != 1)
+        {
+            pack_mop_dirty = true;
+        }
+    }
+
     // live bit 0 (llk_pack_init_live): the address modes, strides and X counter are hw_configure's; the state store stays.
+    // Bit 1 (llk_pack_mop_live): its one-tile MOP too, unless an init wrote another (pack_mop_dirty, set by llk_pack_init).
     // Bit 2: the CBs differ in width, so the strides are written where pack_strides_width differs, unless the caller skips them.
     if constexpr (live != 0)
     {
@@ -414,7 +431,14 @@ inline void pack_init_apply(
         {
             llk_pack_state_set_half(0);
         }
-        _llk_pack_mop_config_<pack_mode, zero_output>(face_r_dim, tile_c_dim, num_faces, num_tiles);
+        if constexpr ((live & LLK_PACK_INIT_LIVE_MOP) == 0 || zero_output)
+        {
+            _llk_pack_mop_config_<pack_mode, zero_output>(face_r_dim, tile_c_dim, num_faces, num_tiles);
+        }
+        else if (num_tiles != 1 || pack_mop_dirty)
+        {
+            _llk_pack_mop_config_<pack_mode, zero_output>(face_r_dim, tile_c_dim, num_faces, num_tiles);
+        }
         return;
     }
     // The flag store first: behind the config writes it waits for them. A default init that leaves the address modes alone (a caller that
