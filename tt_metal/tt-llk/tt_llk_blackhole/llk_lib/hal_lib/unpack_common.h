@@ -86,26 +86,13 @@ inline void switch_config_context_branched(std::uint32_t &unp_cfg_context)
     }
 }
 
-// Switch config context, branching between the two immediate SETC16 encodings. Each branch stores a constant
-// context instead of 1 - context, so a tile loop keeps the next context in a register and drops
-// the per-tile recompute of 1 - context (one RISC instruction plus a jump per tile in the unpack AB loops).
+// Switch config context the way production does: store 1 - context, then branch on it. A constant store in each
+// branch saves one instruction per tile but puts the context-1 path first, and tile loops start in context 0.
 template <typename = void>
 inline void switch_config_context(std::uint32_t &unp_cfg_context)
 {
-    namespace cfg = hal::cfg;
     LLK_ASSERT(unp_cfg_context <= 1, "unpack config context must be 0 or 1");
-    if (unp_cfg_context != 0)
-    {
-        unp_cfg_context = 0;
-        cfg::write<cfg::Access::TensixCfgUnit>(
-            cfg::set<cfg::UnpackMiscCfg::CfgContextOffset_0, cfg::Sec::S0, 0>(), cfg::set<cfg::UnpackMiscCfg::CfgContextOffset_1, cfg::Sec::S0, 0>());
-    }
-    else
-    {
-        unp_cfg_context = 1;
-        cfg::write<cfg::Access::TensixCfgUnit>(
-            cfg::set<cfg::UnpackMiscCfg::CfgContextOffset_0, cfg::Sec::S0, 1>(), cfg::set<cfg::UnpackMiscCfg::CfgContextOffset_1, cfg::Sec::S0, 1>());
-    }
+    switch_config_context_branched(unp_cfg_context);
 }
 
 template <typename = void>
