@@ -7,6 +7,8 @@
 set -uo pipefail
 C=${1:?text or fl}
 T=$(cd "$(dirname "$0")/.." && pwd); STEPS=${STEPS:-6}; SFX=; [ "$STEPS" = 6 ] || SFX=-f$STEPS
+# DTYPE=bfloat16 (run 7165): the authors' code in the number format they ship and load, as a control beside float32.
+DT=${DTYPE:-float32}; case $DT in float32) ;; bfloat16) SFX=$SFX-bf16 ;; *) echo "DTYPE $DT is not float32 or bfloat16"; exit 2 ;; esac
 OUT=$T/ref-$C-s42$SFX; CPUS=${CPUS:-8-31}; THREADS=${THREADS:-24}
 L=${LANE:-/mnt/raid/smarton/fasth3-c21u08}   # the device lane's folder: its weights are read, never written
 export PATH=/usr/local/bin:/usr/bin:/bin
@@ -58,10 +60,10 @@ rm -f $T/stop
 [ -s $T/stay ] && { export CHIP_STOP=0; say "stay: $(head -c 120 $T/stay)"; }
 echo "task 1792 (FastH3): CPU-only render ($C), CPUs $CPUS, $THREADS threads, nice 19, pid $$, since $(date -u +%FT%TZ). To pause it: touch $T/stop" > $T/CLAIM.txt
 setsid nohup env CHIP_STOP=${CHIP_STOP:-1} bash $T/bin/guard1792.sh $$ > $T/guard-$C.log 2>&1 < /dev/null &
-say "render: float32, 6 forwards, CPUs $CPUS, $THREADS threads, nice 19, ${avail} GB available; saved forwards: $(ls $OUT/forward??.pt 2>/dev/null | wc -l)"
+say "render: $DT, $STEPS forwards, CPUs $CPUS, $THREADS threads, nice 19, ${avail} GB available; saved forwards: $(ls $OUT/forward??.pt 2>/dev/null | wc -l)"
 exec nice -n 19 taskset -c $CPUS env -i PATH=/usr/bin:/bin HOME=$T/home LANG=C.UTF-8 OMP_NUM_THREADS=$THREADS MKL_NUM_THREADS=$THREADS \
   HF_HUB_OFFLINE=1 HF_HUB_DISABLE_TELEMETRY=1 \
   $T/venv/bin/python -I $T/bin/ref1517.py flash --steps $STEPS --out $OUT \
   --prompt-file $PROMPT $PICS --seed 42 --height 768 --width 1344 --num-frames 107 --lift-min-duration \
   --hyperflow-src $T/src-flash/repo/src --model $T/model --weights $T/weights \
-  --threads $THREADS --noise-dir $T/noise-$C-s42 --transformer-dtype float32 --block-progress 4 --yield-cmd "cat $T/stop"
+  --threads $THREADS --noise-dir $T/noise-$C-s42 --transformer-dtype $DT --block-progress 4 --yield-cmd "cat $T/stop"
