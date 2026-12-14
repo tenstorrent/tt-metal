@@ -409,7 +409,7 @@ def run_vec_exp_recip(
         templates=[
             DEST_SYNC(),
             LLK2_VEC(
-                function,
+                "Log",
                 form,
                 VEC_THREADS[thread],
                 input_dimensions[0],
@@ -548,15 +548,27 @@ def _log_sweep_cells():
     ]
 
 
-def _run_log(formats, dest_acc, thread, src_A, form="Exact", chunk_tiles=0, function="Log"):
+def _run_log(formats, dest_acc, thread, src_A, form="Exact", chunk_tiles=0):
+    """llk::vec_log of src_A, every datum delivered to Dest as LLK 1.0's ULP harness delivers it.
+
+    A 16-bit input into a 32-bit Dest goes through the FPU copy (ELWADD, llk_lib/copy.h copy_through_fpu) with the Src
+    zero flag tt-metal's copy_tile_init sets (copy_src_zero_flag). On silicon that moves the input format's lowest
+    binade (measured here: 2816 BF16 lanes near 2**-126 and the FP16 lanes near 2**-14 arrive changed, by up to half
+    their value); LLK 1.0's ULP harness copies with the flag clear and hands its log those values unchanged. So that
+    vec_log is judged on the same Dest contents, such an input arrives as its exact FP32 widening, unpacked straight to
+    Dest. The golden, the lanes ranked and the tolerances are the cell's own.
+    """
     tiles = src_A.numel() // TILE_DATUMS
+    if dest_acc == DestAccumulation.Yes and not formats.input_format.is_32_bit():
+        formats = InputOutputFormat(DataFormat.Float32, formats.output_format)
+        src_A = src_A.to(torch.float32)
     configuration = TestConfig(
         cpp_source("llk2_vec_compute_api_test.cpp"),
         formats,
         templates=[
             DEST_SYNC(),
             LLK2_VEC(
-                function,
+                "Log",
                 form,
                 VEC_THREADS[thread],
                 32,
@@ -606,10 +618,6 @@ def test_llk2_vec_log_ulp(cell):
     from helpers.ulp_domains import usable_budget_ceiling
 
     in_fmt, out_fmt, approx_mode, dest_acc = cell
-    if in_fmt == DataFormat.Float16 and TestConfig.TEST_TARGET.run_simulator:
-        # ttsim refuses the copy's FP16 SrcA beside a BF16 SrcB ("UnsupportedFunctionality: tensix_elw_op: fp16
-        # src_a_fmt=1 src_b_fmt=0"): the copy's, not log's. These cells run on the board.
-        pytest.skip("ttsim: FP16 SrcA copy unsupported")
     formats = InputOutputFormat(in_fmt, out_fmt)
     dims = [32, 32 * LOG_SWEEP_TILES]
     src_A, _, _, _ = generate_stimuli(
@@ -659,35 +667,6 @@ def test_llk2_vec_log_ulp(cell):
         assert worst <= d.ulp, f"x in [{d.low}, {d.high}): {worst} ULP over LLK 1.0's {d.ulp}; " + _worst_lanes(
             src_A, golden, result, distance, band
         )
-
-
-@pytest.mark.parametrize("cell", _log_sweep_cells())
-def test_llk2_vec_log_input_probe(cell):
-    """What log's ULP sweep hands the SFPU, through the same copy: relu, the identity on x >= 0, bit for bit."""
-    from helpers import ulp_sweep
-
-    in_fmt, out_fmt, _, dest_acc = cell
-    if in_fmt == DataFormat.Float16 and TestConfig.TEST_TARGET.run_simulator:
-        pytest.skip("ttsim: FP16 SrcA copy unsupported")
-    dims = [32, 32 * LOG_SWEEP_TILES]
-    src_A, _, _, _ = generate_stimuli(
-        stimuli_format_A=in_fmt,
-        input_dimensions_A=dims,
-        stimuli_format_B=in_fmt,
-        input_dimensions_B=dims,
-        spec_A=ulp_sweep.sweep_spec(in_fmt),
-    )
-    src_A = src_A.abs()
-    result = _run_log(
-        InputOutputFormat(in_fmt, out_fmt), dest_acc, "math", src_A, chunk_tiles=LOG_SWEEP_CHUNK, function="Relu"
-    ).to(torch.float64)
-    want = src_A.to(format_dict[out_fmt]).to(torch.float64)
-    differ = (result != want) & ~(torch.isnan(result) & torch.isnan(want))
-    lanes = torch.nonzero(differ).flatten()[:16].tolist()
-    print(
-        f"LOG_INPUT_PROBE {in_fmt.name}->{out_fmt.name} dest_acc={dest_acc.name}: {int(differ.sum())} lanes differ; "
-        + "; ".join(f"x={float(src_A[i]):.9g} got {float(result[i]):.9g} want {float(want[i]):.9g}" for i in lanes)
-    )
 
 
 # ---- log: the special values and the fast form ----
