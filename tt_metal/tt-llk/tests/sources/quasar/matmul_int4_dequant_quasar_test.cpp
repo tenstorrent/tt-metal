@@ -120,6 +120,11 @@ void run_kernel(RUNTIME_PARAMETERS params)
         START_PERF_MEASURE("INIT")
         // A partial last group would stay in a Dest section that is never handed to the SFPU.
         LLK_ASSERT(GROUP_KT_DIM > 0 && KT_DIM % GROUP_KT_DIM == 0, "KT_DIM must be a whole number of quantization groups");
+        // The SFPU scale stage walks 16-row faces of a 2x2 output tile.
+        LLK_ASSERT(
+            tensor_shape_A.face_r_dim == MAX_FACE_R_DIM && tensor_shape_A.total_num_faces() == NUM_FACES && tensor_shape_B.face_r_dim == MAX_FACE_R_DIM &&
+                tensor_shape_B.total_num_faces() == NUM_FACES,
+            "int4 dequant: the SFPU scale stage supports 32x32 tiles only");
         if constexpr (PERF_RUN_TYPE == PerfRunType::L1_TO_L1 || PERF_RUN_TYPE == PerfRunType::MATH_ISOLATE)
         {
             set_up_fpu_to_sfpu_to_pack_dest_dvalid_chain<dest_dvalid_client::FPU>();
