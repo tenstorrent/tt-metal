@@ -186,7 +186,7 @@ MoeRoutedCombineReduceScatterDeviceOperation::compute_output_specs(
     const uint32_t rows = flat.logical_shape()[0], d = flat.logical_shape()[1];
     const uint32_t per_batch = rows / op.num_batches;
     const auto spec = [&](uint32_t r) {
-        return TensorSpec(ttnn::Shape({op.num_batches, 1, r, d}), flat.tensor_layout());
+        return tt::tt_metal::TensorSpec(ttnn::Shape({op.num_batches, 1, r, d}), flat.tensor_layout());
     };
     return {spec(per_batch), spec(per_batch), spec(per_batch / op.reduce_scatter.ring_size)};
 }
