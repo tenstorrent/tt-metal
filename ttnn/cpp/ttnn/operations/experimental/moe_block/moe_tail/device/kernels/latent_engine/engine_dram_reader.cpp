@@ -242,8 +242,9 @@ void kernel_main() {
                     if (count != 0) {
                         if (weight_bytes != 0) {
                             noc_async_write_multicast(weight_source, range(weight_source), weight_bytes, count);
+                            // The ready atomic can overtake unacknowledged writes to peer L1.
+                            noc_async_write_barrier();
                         }
-                        noc_async_writes_flushed();
                         noc_semaphore_inc_multicast(range(get_semaphore(W_LOADED_SEM)), 1u << pair, count);
                     }
                     noc_semaphore_inc(get_noc_addr(get_semaphore(W_LOADED_SEM)), 1u << pair);
