@@ -347,6 +347,20 @@ def dfly_golden_name(decode_file: Path, block_size: int) -> str:
     return stem.replace("hy4_decode_", "hy4_dfly_") + f"_W{block_size}.pt"
 
 
+def acceptance_summary(steps) -> dict:
+    """Accepted drafts per step of a DFly2 golden, and their mean over the COMPLETE steps only: a step near the end
+    of the decode golden has fewer than ``W - 1`` target tokens (``target_tokens_complete`` False), so its count is a
+    lower bound, not an acceptance."""
+    per_step = [int(r["accepted"]) for r in steps]
+    full = [int(r["accepted"]) for r in steps if r["target_tokens_complete"]]
+    return {
+        "per_step": per_step,
+        "complete": len(full),
+        "truncated": len(per_step) - len(full),
+        "mean_complete": sum(full) / len(full) if full else None,
+    }
+
+
 def record_dfly_golden(
     ckpt, decode_file, out_dir, *, block_size: int | None = None, steps=None, repo_id=None, revision=None
 ) -> Path:
@@ -444,8 +458,13 @@ def main(argv=None) -> int:
             ckpt, f, args.out, block_size=args.block_size, repo_id=args.hf_repo_id, revision=args.hf_revision
         )
         g = torch.load(out, weights_only=False)
-        acc = [r["accepted"] for r in g["steps"]]
-        print(f"{out}: {out.stat().st_size / 1e6:.1f} MB, accepted per step {acc}, mean {sum(acc) / len(acc):.2f}")
+        acc = acceptance_summary(g["steps"])
+        mean = "n/a (no complete step)" if acc["mean_complete"] is None else f"{acc['mean_complete']:.2f}"
+        print(
+            f"{out}: {out.stat().st_size / 1e6:.1f} MB, accepted per step {acc['per_step']}, mean over the "
+            f"{acc['complete']} complete steps {mean} ({acc['truncated']} steps whose targets the golden cuts short "
+            f"left out: their counts are lower bounds)"
+        )
         print(json.dumps({"seconds": g["meta"]["seconds"]}))
     return 0
 

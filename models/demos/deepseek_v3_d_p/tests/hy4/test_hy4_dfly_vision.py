@@ -155,6 +155,19 @@ def test_dfly_official_check_fails_on_a_differing_draft():
     assert exit_status({"goldens": {}}) == 1  # nothing checked is not a pass
 
 
+def test_dfly_acceptance_mean_counts_complete_steps_only():
+    from models.demos.deepseek_v3_d_p.reference.hy4.dfly import acceptance_summary
+
+    steps = [
+        {"accepted": 2, "target_tokens_complete": True},
+        {"accepted": 4, "target_tokens_complete": True},
+        {"accepted": 0, "target_tokens_complete": False},  # the golden ends inside this block: a lower bound
+    ]
+    a = acceptance_summary(steps)
+    assert a == {"per_step": [2, 4, 0], "complete": 2, "truncated": 1, "mean_complete": 3.0}
+    assert acceptance_summary(steps[2:])["mean_complete"] is None
+
+
 def test_dfly_history_must_precede_anchor(expect_error):
     ref = Hy4DFlyReference(_tiny_weights(TINY), TINY)
     st = _tiny_state(TINY, anchor=40)
