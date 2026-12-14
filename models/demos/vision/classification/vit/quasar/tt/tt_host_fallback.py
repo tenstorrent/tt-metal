@@ -188,10 +188,10 @@ _HOST = object()
 
 class _Op:
     """``device`` on the device, else ``host`` on the inputs in torch, whose results ``spec`` places.
-    An ``in_place`` op writes its result into its first argument."""
+    An op with ``into`` writes its result into that positional argument."""
 
-    def __init__(self, name, device, host=None, spec=None, in_place=False):
-        self.name, self.device, self.host, self.spec, self.in_place = name, device, host, spec, in_place
+    def __init__(self, name, device, host=None, spec=None, into=None):
+        self.name, self.device, self.host, self.spec, self.into = name, device, host, spec, into
         self.__name__ = name
 
     def _device_or_reason(self, *args, **kwargs):
@@ -245,7 +245,7 @@ class _Op:
         result = self.host(*_to_torch(args), **_to_torch(kwargs))
         if self.spec is None:
             return result
-        output_tensor = args[0] if self.in_place else kwargs.get("output_tensor")
+        output_tensor = args[self.into] if self.into is not None else kwargs.get("output_tensor")
         if isinstance(output_tensor, ttnn.Tensor):
             return _write_into(output_tensor, result)
         specs = self.spec(*args, **kwargs)
@@ -298,7 +298,7 @@ def _source_float(value):
 def _tensor_source(tensor, stats):
     """A ``T(...)`` (tests/ops/op_check.py) that makes a tensor of ``tensor``'s spec, with values like
     its own: its few distinct values, else integers in its range (unique if its are), else floats of its
-    mean, spread and range."""
+    mean, spread and range (whole numbers if its are)."""
     memory_config = (
         f"ttnn.MemoryConfig.from_json({tensor.memory_config().to_json()!r})" if _on_device(tensor) else "None"
     )
@@ -327,6 +327,10 @@ def _tensor_source(tensor, stats):
     source += f", low={_source_float(low)}, high={_source_float(high)}"
     rounded = [_source_float(float(f"{v:.4g}")) for v in (finite.mean().item(), std)]
     source += f", mean={rounded[0]}, std={rounded[1]}"
+    if torch.equal(finite, finite.round()):
+        # Whole-valued floats (indexes, counts) round or truncate alike; fractions would test a cast's
+        # rounding mode, which the model never meets.
+        source += ", integral=True"
     if specials:
         # Non-finite values (a -inf mask among many finite values) at the share the model had.
         source += f", specials=[{', '.join(map(_source_float, specials))}], special_share={special.numel() / values.numel():.4g}"
@@ -457,8 +461,8 @@ def _missing(name):
     return device
 
 
-def _register(name, host, spec, aliases=(), in_place=False):
-    op = _Op(name, _device_op(name), host, spec, in_place)
+def _register(name, host, spec, aliases=(), into=None):
+    op = _Op(name, _device_op(name), host, spec, into)
     for attribute in (name, *aliases):
         setattr(qttnn, attribute, op)
 
@@ -496,7 +500,7 @@ def _binary(fn):
 
 
 _register("add", _binary(lambda a, b: a + b), _first_like)
-_register("multiply_", _binary(lambda a, b: a * b), _first_like, in_place=True)
+_register("multiply_", _binary(lambda a, b: a * b), _first_like, into=0)
 
 
 def _gelu(x, variant=None, fast_and_approximate_mode=False, **_):

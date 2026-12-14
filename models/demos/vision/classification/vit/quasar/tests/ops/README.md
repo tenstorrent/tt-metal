@@ -13,10 +13,10 @@ one set of arguments, with no model around it.
 | `triage.json` | The diagnosed failures: area, cause and fix, which the md shows per case ([Triage](#triage)). Written by hand, kept on regeneration. |
 
 A case holds the call's shapes, dtypes, layouts, memory configs and other arguments. Its inputs are
-drawn like the model's values: their mean, spread and range; tensors of a few values from those
-values. A call
-that raises on the device in the recorded run, because the Quasar op does not support it yet, ran on
-the host instead, and its case carries that error. When such a case runs:
+drawn like the model's values: their mean, spread and range (whole numbers where the model's are);
+tensors of a few values from those values. A call that raises on the device in the recorded run,
+because the Quasar op does not support it yet, ran on the host instead, and its case carries that
+error. When such a case runs:
 
 - the device op raises the same error: xfail, the known gap;
 - it raises another error: failed, something else broke;
@@ -105,9 +105,10 @@ fixture does that between cases. A run too long for one sitting splits with `-k`
 `STATUS_<platform>.md`: [STATUS_blackhole.md](STATUS_blackhole.md); `STATUS_ttsim.md` once the cases
 have run on ttsim. A run updates the cases it runs, so `-k` parts add up, also when they run at the
 same time: each save writes the run's own cases over the json as it is on disk then. Delete the json
-to start over without regenerating. The md lists the counts per op and every failed, xfail or not
-run case with why; each op links to its test file, each case to its pytest.param and to the
-model line it was recorded at. Each case also keeps the device op it called (`ttnn.experimental.quasar.softmax`,
+to start over without regenerating. The md lists the counts per op; the causes of the failed, xfail and
+not run cases, one row each with its area, the cases it covers and its fix ([Triage](#triage)); and
+every such case with why and its cause's row. Each op links to its test file, each case to its
+pytest.param and to the model line it was recorded at. Each case also keeps the device op it called (`ttnn.experimental.quasar.softmax`,
 `ttnn.concat`): `qttnn` takes the Quasar fork op where the build has one, so a rebase that adds a fork op
 moves its cases to it; the md names each op by the device op, so it shows which one a result belongs to.
 
@@ -143,5 +144,5 @@ alone rarely decides the area, so diagnose a new failure before writing its entr
 Write the evidence (commit, file and line, the run) in the entry and set `verified` once it is proven.
 
 Blackhole, 2 cores: 31 cases, 30 passed, 1 xfail (softmax).
-ttsim main 3a93ccf9, 2 cores (3,2): 31 cases, 30 passed, 1 failed (softmax: hang, no result in 600 s;
+ttsim main 5d9074a6, 2 cores (3,2): 31 cases, 30 passed, 1 failed (softmax: hang, no result in 600 s;
 `triage.json` gives the cause).
