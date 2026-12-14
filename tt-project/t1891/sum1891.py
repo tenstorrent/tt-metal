@@ -1,7 +1,7 @@
 """t1891: one short summary of the fix's device jobs (no device). sum1891.py <tag> [<tag> ...]
 
 Per tag and arm: the rc file, the pipeline row, clips run, frames and sound sha per (voice, seed), the voice encode
-seconds of new-voice and kept-row clips, the steady clip's sections, host load. Last line: per (voice, seed) whether
+seconds of new-voice and kept-row clips, the steady clip's sections, host load. Last line: per place in the sequence whether
 every arm of every tag gave the same frames and sound, and per voice whether the direct voice rows (try rows) agree.
 """
 
@@ -31,7 +31,7 @@ for tag in sys.argv[1:]:
         pipe = next((r for r in mine if r["kind"] == "pipeline"), {})
         clips = [r for r in mine if r["kind"] == "clip" and "sha" in r]
         for c in clips:
-            key = f"{c['voice']}/{c['seed']}"
+            key = f"{c['n']:02d}:{c['voice']}/{c['seed']}"  # by place in the sequence: a clip depends on its place
             frames[key].setdefault(c["sha"], []).append(f"{tag}:{arm}")
             sound[key].setdefault(c["sound_sha"], []).append(f"{tag}:{arm}")
         for t in (r for r in mine if r["kind"] == "try" and "sha" in r):
@@ -65,13 +65,17 @@ for tag in sys.argv[1:]:
             "end": next((r.get("sums") for r in mine if r["kind"] == "end"), "no end row"),
         }
         print("SUM", json.dumps(out))
+
+
+def diff(d):
+    return {k: {x: sorted(set(w)) for x, w in v.items()} for k, v in sorted(d.items()) if len(v) > 1}
+
+
 same = {
-    "frames": {k: (next(iter(v)) if len(v) == 1 else {s: w for s, w in v.items()}) for k, v in sorted(frames.items())},
-    "sound_equal": {k: len(v) == 1 for k, v in sorted(sound.items())},
-    "clips_per_key": {k: sum(len(w) for w in v.values()) for k, v in sorted(frames.items())},
-    "voice_rows": {
-        k: (next(iter(v)) if len(v) == 1 else {s: sorted(set(w)) for s, w in v.items()})
-        for k, v in sorted(tries.items())
-    },
+    "places": len(frames),
+    "clips": sum(len(w) for v in frames.values() for w in v.values()),
+    "frames_unequal": diff(frames),
+    "sound_unequal": diff(sound),
+    "voice_rows": {k: (next(iter(v)) if len(v) == 1 else diff({k: v})[k]) for k, v in sorted(tries.items())},
 }
 print("SAME", json.dumps(same)[:1800])

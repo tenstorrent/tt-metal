@@ -776,3 +776,44 @@ Exact next step: write the split and its CPU test (tests under models/tt_dit/tes
 - Left: read f3/f2/f2b/f4 rows, `ROWS hang fix:` note, land 6302bd345d64 from `tmp/land` with `ttp push`, the landed
   note, serve file line 1, replies (7879e336769ab439 to the serving project, aeee52ee9f426306 to ltx-rt-mac with the
   Flash packet), one 18-clip job on the landed head, the second commit (4x8 preset split on, Flash's own off override).
+
+## State at 11:30 PST 12-14 (run 7459, after the 7th compaction)
+
+Done since 11:16 PST:
+- f1c vs g7 by place in the sequence (`python3 bin/sum1891.py f1c g7` on the box): 18 places, 36 clips, frames and
+  sound byte-equal at every place. So the fix at 4352 B (two 4096 B pieces) gives the clips of the old split at
+  8192 B (one exchange). f1c: 18 of 18, steady clip 12.9-13.1 s, new-voice encode 0.116 s (median of 13), load 12-22.
+  The `sha` of a clip row is the frames' sha, not a voice row: a voice-row sha comes only from try rows (job f5).
+- **f3 (broker job 294) ended rc 6 after 297 s: no hang.** It was the first job on serving's line fabric set
+  (`T1891_MESH=line`): its split-off arm (the fix's code not on its path) compiled 1032 kernels cold (about 200 a
+  minute up to 19:19:41 UTC) and met the test's 284 s limit at 19:19:42 in the audio decode warm-up. No device call
+  timed out (0 TT_THROW / TT_FATAL lines), no hang or error row, no triage, the mesh closed
+  ("Closing devices in cluster completed"). Cost: the broker reset the mesh and held the box 160 s (job 299,
+  "device RECOVERED"). Kernels it compiled stay in the cache.
+- Fix of the driver (commit 2d6da0c3a53a; on the box job1891.sh sha 9f9cb0bb4756, job1891f.sh sha 1b298fac1c6a):
+  `coldend <run log>` = the test limit fired, 200 or more kernels compiled, the last one within 20 s of the device
+  close, no TT_THROW / TT_FATAL / TIMEOUT line, the devices closed. Such an arm ends the job 7 (stopped on time,
+  no reset) and leaves `out/<tag>/cold-<arm>`. Checked on past logs: f3's is cold, f1c's (clean) and f1b's (a slow
+  box) are not. The chains send a job that ended 7 with a cold or stop file again (tags `<tag>`, `<tag>r2`,
+  `<tag>r3`); anything else stops the chain.
+- The chains now (old t1891-fix3, t1891-rows, t1891-flash2 ended, nothing sent by the last two):
+  - `t1891-fix4` = chainfix.sh: f1c (ran), **w1** (off, 1 clip, line: the kernel cache), **f3b** (off,on1, 5 clips,
+    line), **f2**, **f2b** (on1, 18 clips, line), **w8** (off, 1 clip, line8k), **f4** (on1, 18, line8k), **f5**
+    (off,on1, 12 direct encodes each, LOAD=none, line; `end` rows' `sums` = the voice-row shas). Log
+    `$TTP_RUN_DIR/t1891-fix4.log`, ends `CHAINFIX done` or `CHAINFIX stop: ...`.
+  - `t1891-flash3` = chainflash.sh on that log: fA (base, split off), fB (fix, off), fC (fix, on), each against the
+    earlier dumps; ends `CHAINFLASH done (dumps: ...)`. Flash kernels on the line set are cold too: expect r2 jobs.
+  - Both wait while a task 1908 job runs or waits (order o939).
+- Flash ref2va weights on the box: 8 OK of 8 (`$L/t1891/flash-ref2va.check`).
+- Order o940 (11:17 PST, text cut at 500 characters): acked, nothing changes in the plan. Ranks from the Flash
+  configs (`lowrank_ranks`): ref2va_bf16 114 layers in 19 blocks, min 1, median 460.5, max 3120, sum 79171;
+  fl2va_bf16 102 layers in 17 blocks, min 2, median 392, max 3137, sum 68428 (width 7168, ffn 14336, 50 layers).
+  Not searched: a timing with the layers kept factored, the share of a forward. Goes in the hand-off as a follow-up.
+
+Next step: read `tail -n 30 $TTP_RUN_DIR/t1891-fix4.log`; on the box `python3 bin/sum1891.py f3b f2 f2b f4 f5 g7`
+(rows per arm, SAME line: unequal places, voice rows). Rows (a)-(e) hold when: f3b off vs on equal at every place
+and to g7's; f2, f2b 18 of 18; f4 18 of 18; f5's sums equal off vs on. Then send `ROWS hang fix:`, land
+6302bd345d64 from `tmp/land` with `ttp push --detach`, the landed note, the serve file's line 1, the replies
+(7879e336769ab439, aeee52ee9f426306), one 18-clip line job on the landed head, the receipt for o932. Then the Flash
+rows (`CHAINFLASH` lines in `$TTP_RUN_DIR/t1891-flash3.log`) and the packet. A hang (a `hang` row, rc 6 with a
+device timeout): stop, send nothing more, write what the Inspector shows, never reset.
