@@ -26,7 +26,7 @@ constexpr uint32_t D_OUT = 2;                // output chunks at minimum (writer
 constexpr uint32_t OUT_READER_CHUNKS = 1;
 constexpr uint32_t OUT_SEQ_PAGES = 8;
 constexpr uint32_t OUT_SEQ_PAGE_BYTES = 16;
-constexpr uint32_t L1_BANK_ALIGN = 64;  // l1_interleaved_bank_bytes / out shard alignment
+constexpr uint32_t L1_BANK_ALIGN = 64;  // out shard alignment
 
 // The byte layout the kernels use, from the args header they include.
 using ::groupnorm_kernel_args::BF16_TILE_BYTES;
@@ -71,6 +71,7 @@ struct PlanInputs {
     // not the input, is excluded from the scan).
     uint64_t l1_budget = 0;
     uint32_t l1_num_banks = 0;  // out_l1: the L1 interleaved output's bank count
+    uint32_t l1_alignment = 0;  // out_l1: allocator()->get_alignment(L1), the L1 page alignment
     // Sharded input (shard spec of the input's memory config).
     bool sharded = false;
     bool height_sharded = false;

@@ -249,11 +249,13 @@ Plan plan_interleaved(const PlanInputs& in, int64_t gather_rows, int64_t in_dept
     auto l1_budget = static_cast<int64_t>(in.l1_budget);
     if (in.out_l1) {
         TT_FATAL(in.l1_num_banks > 0, "group_norm: the device reports no L1 banks");
+        TT_FATAL(in.l1_alignment > 0, "group_norm: the device reports no L1 alignment");
         // The output's pages go round-robin over the L1 banks: tiles on TILE, whole C-channel sticks on ROW_MAJOR.
+        // The allocator reserves each page rounded up to the L1 alignment (calculate_bank_size_spread).
         const int64_t out_pages = in.is_rm ? N * HW : N * Ht * Wt;
-        const int64_t out_page_bytes = in.is_rm ? tt::round_up(C * fmt.in_elem, L1_BANK_ALIGN) : fmt.in_tile;
-        const int64_t out_bank_bytes =
-            tt::round_up(tt::div_up(out_pages, in.l1_num_banks) * out_page_bytes, L1_BANK_ALIGN);
+        const int64_t out_page_bytes =
+            tt::round_up(in.is_rm ? C * fmt.in_elem : fmt.in_tile, static_cast<int64_t>(in.l1_alignment));
+        const int64_t out_bank_bytes = tt::div_up(out_pages, in.l1_num_banks) * out_page_bytes;
         // The budget is the free window below the lowest live L1 buffer. An output larger than that window cannot be
         // allocated inside it, so it leaves the window to the CBs; the program factory checks the CBs against the
         // real lowest buffer once the output exists (it must).

@@ -6,6 +6,7 @@
 #include <gtest/gtest.h>
 
 #include <algorithm>
+#include <array>
 #include <cstdint>
 #include <map>
 #include <optional>
@@ -354,6 +355,7 @@ TEST(GroupNormPlanner, L1OutputReservesItsBankBytes) {
     in.C = 2048;
     in.out_l1 = true;
     in.l1_num_banks = 64;
+    in.l1_alignment = 16;
     // 64 tiles over 64 banks: one 2 KiB tile per bank.
     EXPECT_EQ(planner::solve_plan(in).l1_budget, (1 * MiB) - 2048);
     // 32 sticks of 2048 bf16 over 64 banks: one 4 KiB stick per bank.
@@ -368,9 +370,31 @@ TEST(GroupNormPlanner, L1OutputLargerThanTheWindowLeavesTheBudget) {
     in.HW = 65536;
     in.out_l1 = true;
     in.l1_num_banks = 64;  // 2048 x 10 tiles over 64 banks: 640 KiB per bank
+    in.l1_alignment = 16;
     const planner::Plan plan = planner::solve_plan(in);
     EXPECT_EQ(plan.l1_budget, 256 * KiB);
     EXPECT_LE(plan.footprint, plan.l1_budget);
+}
+
+// Narrow ROW_MAJOR sticks are reserved at the allocator's L1 alignment, not at the 64 B shard alignment: 32768 sticks
+// of 8 bf16 (16 B) over 64 banks take 8 KiB per bank, which leaves room for the CBs in 96 KiB. At 64 B per stick the
+// same output takes 32 KiB per bank and nothing fits.
+TEST(GroupNormPlanner, L1OutputSticksUseTheAllocatorAlignment) {
+    planner::PlanInputs in = interleaved(96 * KiB);
+    in.HW = 32768;
+    in.C = 8;
+    in.G = 1;
+    in.is_rm = true;
+    in.has_gamma = false;
+    in.has_beta = false;
+    in.out_l1 = true;
+    in.l1_num_banks = 64;
+    in.l1_alignment = 16;
+    const planner::Plan plan = planner::solve_plan(in);
+    EXPECT_EQ(plan.l1_budget, (96 * KiB) - (8 * KiB));
+    check_plan(in, plan);
+    in.l1_alignment = 64;
+    EXPECT_THROW(planner::solve_plan(in), PlanNotImplemented);
 }
 
 // Each core of the shard grid takes one shard, so a grid with fewer cores than shards is refused, not half planned.
@@ -394,6 +418,39 @@ TEST(GroupNormPlanner, ShardedRowMajorStreamsWithASmallerChunk) {
     EXPECT_LT(plan.h, 32u);
     EXPECT_LE(plan.footprint, plan.l1_budget);
     check_plan(in, plan);
+}
+
+// Two 80-row ROW_MAJOR images in one 160-row shard: image 0 ends and image 1 starts inside tile row 2, so that row is
+// staged twice (shard sticks 64..79 at position 0, 80..95 at position 16) and skipped once in the ring.
+TEST(GroupNormPlanner, RaggedRowMajorShardStagesTheSplitTileRow) {
+    namespace args = groupnorm_kernel_args;
+    planner::PlanInputs in = sharded(2, 80, 32, 1, true, 160, 32, 1, 1, 1 * MiB);
+    in.is_rm = true;
+    in.has_gamma = false;
+    in.has_beta = false;
+    const planner::Plan plan = planner::solve_plan(in);
+    EXPECT_EQ(plan.ring_pages, 6u);
+    EXPECT_EQ(plan.stage_pages, 3u);
+    check_plan(in, plan);
+    const auto work = planner::distribute_work(plan, in);
+    ASSERT_EQ(work.size(), 1u);
+    const std::vector<uint32_t> ops{
+        2u,
+        1u | args::OP_STAGED | args::OP_SEG_END,
+        1u | args::OP_STAGED,
+        args::OP_SKIP,
+        2u | args::OP_SEG_END,
+    };
+    EXPECT_EQ(work[0].ops, ops);
+    const std::vector<std::array<uint32_t, 3>> staged{{64, 0, 16}, {80, 16, 16}};
+    EXPECT_EQ(work[0].staged, staged);
+    // Credits: the 4 full tile rows and the skipped one.
+    EXPECT_EQ(work[0].rm_credit_pages, 5u);
+    EXPECT_EQ(work[0].n_seg, 2u);
+    // The ragged pieces stay resident, so one byte below their footprint (beside the 10 KiB output shard) refuses.
+    const uint64_t out_shard = 160 * 32 * 2;
+    EXPECT_NO_THROW(planner::solve_plan(with_budget(in, plan.footprint + out_shard)));
+    EXPECT_THROW(planner::solve_plan(with_budget(in, plan.footprint + out_shard - 1)), PlanNotImplemented);
 }
 
 TEST(GroupNormPlanner, NoL1IsRefused) {
