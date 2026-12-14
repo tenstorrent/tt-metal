@@ -155,3 +155,34 @@ mine changes for it.
 
 Next: (1) chain t1842-a (`ttp detach --check .../runs/7193/t1842-a.rc`; j2 = broker job 007 was still queued at
 21:56 PST); (2) piece (b) code + tests as its own commit; (3) piece (a) commit once rows are in.
+
+## State at 22:05 PST (8th compaction: hand-off)
+
+- Piece (b) CODE is commit 56e843dbbcb0 (three code files + two CPU tests, both fail without the change); the Flash,
+  trace-release, lowres-steps, prompt-reuse and AdaLN CPU suites: 326 passed. NOT device-checked, NOT landed.
+- Order o918 (21:57 PST; every device job on c21u08, d30u08, d35u02 through the broker): my jobs go through the broker
+  since 21:27 PST (send1842.sh, run-bg -t 600); nothing to move.
+- Job t1842-j2 (broker job 007 on yyz2-d30u08, rc 0, 328 s; every row at chip clock 1350 highest; load1 7.5-14.2 in
+  rows), voice at 4 forwards, seeds 42-44:
+  - a4 twin: 10.27 / 10.38 / 10.41 s (mean 10.35); forward 2.16 s.
+  - c4 voice, floor on (as on the tip): 11.14 / 11.22 / 11.26 s (mean 11.21); forward 2.35-2.37 s.
+  - c4o voice, floor off: 11.89 / 12.00 / 11.97 s (mean 11.95); forward 2.54 s.
+  - pair c4 against c4o: PSNR-Y 26.33 / 27.12 / 27.92 dB (1809's 6-forward pair: 26.07-28.60 dB, rule rows passed).
+  - Read: the floor saves 0.74 s a 4-forward voice clip; voice over twin = 0.86 s with the floor (1.60 s without).
+  - The spec's "4-forward voice 11.26 s" equals arm c4: `reads_floor` already covered 4-forward ref2va jobs, so
+    that number was with the floor. No such number found in 1809's record by grep: do not call it a contradiction.
+- Chain t1842-a: j3 (cs4 cs4o as4) = broker job 016, queued 21:57 PST; j4 (cp cpf ap) after it.
+- No RULE-1809 judge rows yet for the 4-forward pairs (tt-project/t1809/judge1809.py takes one argument; read its
+  head first). VBench only through fasth3-score.
+
+Next run, in order:
+1. `ttp detach --check .../runs/7193/t1842-a.rc`; read `jobs/t1842-j{3,4}.res` and `out/tree-721c4cfd08d2/<arm>/results.jsonl`
+   (rows with `"sha" in x and x.get("seed") in (42, 43, 44)`; seconds count only with `aiclk` highest 1350; rc 7:
+   send the arms left under a new job name).
+2. Piece (a) commit on the Flash pair: the uncommitted tidy in test_flash_minimax_h3.py + one comment line at
+   `reads_floor` saying what was measured (6 and 4 forwards, voice and sheet, start + last) or the narrowing;
+   a ref2va 77824 floor line only if arm cpf passes its rows.
+3. Piece (b) device check (see the 21:58 block), then checks, ponytail lane, land branch (code-only commits),
+   `ttp push --detach`, `landed:` note, serve line, sulphur note.
+4. ROWS-floor.md rows (twin / voice / sheet at 6 and 4 forwards, overhead left against 0.5 s, the luma sentence) and
+   the `ROWS flash ref pieces:` note.
