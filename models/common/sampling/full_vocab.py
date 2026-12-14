@@ -18,19 +18,30 @@ def _current_vllm_config():
     return get_current_vllm_config_or_none()
 
 
+def vllm_sampling_mode(*, standalone=None):
+    """Distinguish a standalone adapter from a vLLM engine that selected CPU sampling."""
+    config = _current_vllm_config()
+    if config is None:
+        return standalone
+    return (config.additional_config or {}).get("tt", {}).get("sample_on_device_mode")
+
+
 def configure_vllm_sampling(adapter, models, max_batch_size: int, *, decode_only: bool = False) -> None:
     """Install the shared sampler before warmup, keeping the class default for other instances."""
-    config = _current_vllm_config()
-    mode = (config.additional_config or {}).get("tt", {}).get("sample_on_device_mode") if config else None
+    mode = vllm_sampling_mode(standalone=None if decode_only else "all")
     if decode_only and mode == "all":
         raise ValueError(f"{type(adapter).__name__} returns prefill logits. Use sample_on_device_mode='decode_only'.")
-    if mode is None and (decode_only or config is not None):
+    if mode is None:
         return
     if any(not getattr(model, "_supports_on_device_sampling", False) or model.sampling is None for model in models):
         adapter.model_capabilities = {**adapter.model_capabilities, "supports_sample_on_device": False}
         adapter.model_capabilities.pop("supports_device_grammar", None)
         adapter._device_grammar_available = False
         return
+    # vLLM assigns different seeds to children of one request. Independent
+    # requests with the same seed must agree on both bounded and wide layouts.
+    for model in models:
+        model.sampling.seed_manager.salt_duplicate_seeds = False
     if len(models) != 1:
         return
     model = models[0]
@@ -40,8 +51,6 @@ def configure_vllm_sampling(adapter, models, max_batch_size: int, *, decode_only
         return
     if model.sampling.can_sample_full_vocab():
         model.sampling.enable_full_vocab_sampling()
-        # vLLM already gives children of one request distinct seeds.
-        model.sampling.seed_manager.salt_duplicate_seeds = False
         adapter.model_capabilities = adapter.model_capabilities.copy()
         del adapter.model_capabilities["max_device_top_k"]
 

@@ -199,19 +199,39 @@ def test_condense_rewrites_the_gdn_page_index_before_decode(monkeypatch, samplin
     assert events == [("index", mamba_state), ("decode", slot_remap, 8)]
 
 
-def test_unsupported_device_sampling_fails_at_startup(expect_error, monkeypatch):
+@pytest.mark.parametrize("devices", [1, 2])
+def test_unsupported_device_sampling_fails_at_startup(expect_error, monkeypatch, devices):
     Qwen36ForCausalLM = _import_qwen36_vllm(monkeypatch)
+    from models.common.sampling import full_vocab
+    from models.demos.blackhole.qwen36.tt import qwen36_vllm
+
     model = SimpleNamespace(
         sampling=None,
-        mesh_device=SimpleNamespace(shape=(1, 1)),
-        num_devices=1,
+        mesh_device=SimpleNamespace(shape=(1, devices)),
+        num_devices=devices,
         args=SimpleNamespace(vocab_size=248320),
+        init_vision_model=lambda: None,
     )
-    wrapper = SimpleNamespace(model=[model])
+    config = SimpleNamespace(additional_config={"tt": {"sample_on_device_mode": "decode_only"}})
+    monkeypatch.setattr(full_vocab, "_current_vllm_config", lambda: config)
+    monkeypatch.setenv("MODEL_WEIGHTS_DIR", ".")
+    monkeypatch.setattr(qwen36_vllm, "create_tt_model", lambda *a, **kw: (model.args, model, None))
+    monkeypatch.setattr(qwen36_vllm, "_vision_warmup_patches", lambda model: 0)
 
-    Qwen36ForCausalLM._validate_device_sampling_request(wrapper, False)
+    def init(self, models, args, mesh):
+        self.model = models
+        self.data_parallel = 1
+
+    monkeypatch.setattr(Qwen36ForCausalLM, "__init__", init)
+    # Explicit device sampling must fail even when the operator skips warmup.
     with expect_error(RuntimeError, "requires a certified TP topology"):
-        Qwen36ForCausalLM._validate_device_sampling_request(wrapper, True)
+        Qwen36ForCausalLM.initialize_vllm_model(None, model.mesh_device, 8, 4096)
+
+    config.additional_config["tt"].clear()
+    wrapper = Qwen36ForCausalLM.initialize_vllm_model(None, model.mesh_device, 8, 4096)
+    wrapper._validate_device_sampling_request(False)
+    with expect_error(RuntimeError, "requires a certified TP topology"):
+        wrapper._validate_device_sampling_request(True)
 
 
 def test_trace_buffer_reuse_is_opt_in(monkeypatch):

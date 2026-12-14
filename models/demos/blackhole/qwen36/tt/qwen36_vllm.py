@@ -26,7 +26,7 @@ from vllm.model_executor.models.qwen3_5 import (
 from vllm.multimodal import MULTIMODAL_REGISTRY
 
 import ttnn
-from models.common.sampling.full_vocab import configure_vllm_sampling
+from models.common.sampling.full_vocab import configure_vllm_sampling, vllm_sampling_mode
 from models.common.utility_functions import is_blackhole
 from models.demos.blackhole.qwen36.tt.common import create_tt_model
 from models.demos.blackhole.qwen36.tt.generator_interface import warmup_decode_buckets
@@ -194,6 +194,8 @@ class _Qwen36Generator(Generator, SupportsMultiModal):
         inst = cls([model], [args], mesh_device)
         # Speculative verification has a separate bounded sampler.
         if not cls._ENABLE_MTP:
+            # Warmup is optional. Reject unsupported meshes before the plugin reads instance capabilities.
+            inst._validate_device_sampling_request(vllm_sampling_mode() is not None)
             configure_vllm_sampling(inst, inst.model, max_batch_size, decode_only=True)
         inst._vision_warmup_patches = _vision_warmup_patches(model)
         return inst

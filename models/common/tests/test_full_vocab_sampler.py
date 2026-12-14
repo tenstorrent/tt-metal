@@ -164,10 +164,11 @@ def test_decode_only_sampling_uses_loaded_mode_and_feedback_width(monkeypatch, m
     if mode == "decode_only" and (batch == 32 or not feedback):
         sampler.enable_full_vocab_sampling.assert_called_once_with()
         assert "max_device_top_k" not in adapter.model_capabilities
-        seed_manager.reset_seed_from_slots([42, 42], [0, 1])
-        values = seed_manager.get_new_values([0, 1])
-        assert values[0] == values[1] and values[0] != 0xFFFFFFFF
     else:
         sampler.enable_full_vocab_sampling.assert_not_called()
         assert adapter.model_capabilities == capabilities
+    if mode == "decode_only":
+        seed_manager.reset_seed_from_slots([42, 42], [0, 1])
+        values = seed_manager.get_new_values([0, 1])
+        assert values[0] == values[1] and values[0] != 0xFFFFFFFF
     assert capabilities["max_device_top_k"] == 32
