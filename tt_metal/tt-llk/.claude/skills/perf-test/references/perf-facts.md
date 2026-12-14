@@ -139,11 +139,11 @@ missing `tile_cnt` with 1, so their `TILE_LOOP` rows are divided by
 
 Differences that matter when comparing architectures:
 
-- The same matmul name carries three formulas: WH/BH `perf_matmul` counts
-  `rt * ct * kt * num_blocks` (`num_blocks` is 1 outside the dest hand-off rows
-  of `test_perf_math_matmul`), Quasar counts `rt * ct * kt * NUM_BLOCKS`
-  (1 outside the dest hand-off rows), and `perf_matmul_custom` counts only the output tiles `rt * ct`. A per-tile
-  cycle count from one is not comparable with another.
+- `matmul_tile_count(rt, ct, kt, num_blocks)` (`helpers/matmul_sweep.py`) is the
+  divisor of WH/BH `perf_matmul`, `perf_matmul_custom` and Quasar matmul;
+  `num_blocks` is 1 outside the dest hand-off rows. `custom_mm` (`ct * kt`),
+  `compressed_custom_mm` (output tiles, so K cost stays visible) and the SDPA
+  ones (`ct`) count their own: check before comparing.
 - Binary SFPU kernels count operand tiles, not result tiles, so per-tile
   cycles are about half a result tile.
 - `tile_cnt` is not always operand A: `perf_sdpa_weighted_reduce` counts the

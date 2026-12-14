@@ -31,9 +31,7 @@ non-zero when a regression is found. `--dry-run` shows what it would measure (an
 already cached) without running a sweep — cheap, use it to confirm the refs first.
 
 ## Inputs to collect from the user (ask only what you cannot infer)
-- **test** (required): the perf test module, e.g. `perf_matmul`. One test per run. An old
-  name recorded in `test_name_aliases` (for example `perf_math_matmul`, merged into
-  `perf_matmul`) is accepted and compared under the current name.
+- **test** (required): the perf test module, e.g. `perf_matmul`. One test per run.
 - **arch** (required): `wormhole` or `blackhole`. Infer from the machine (`tt-smi`) if possible.
 - **baseline / current**: any refs. Default: baseline = `git merge-base origin/main HEAD`,
   current = `HEAD`. If the user names commits ("compare abc123 and def456"), pass both.
@@ -65,9 +63,8 @@ already cached) without running a sweep — cheap, use it to confirm the refs fi
 - **Iterations are interleaved** baseline, current, baseline, current…, so machine drift
   hits both sides equally instead of biasing one.
 - **Renamed and merged tests are covered.** At each commit the script measures every
-  module name the test has had (`test_name_aliases` in this checkout's
-  `test_schemas.py`) that exists there. A baseline from before `perf_math_matmul` was
-  merged into `perf_matmul` runs both old modules; the banner lists them per side.
+  name in the test's `test_name_aliases` that exists there, so a baseline from before
+  `perf_math_matmul` was merged into `perf_matmul` runs both old modules.
 
 ## Present the result
 Show the verdict, the top regressions, and the improvements if any. Point at

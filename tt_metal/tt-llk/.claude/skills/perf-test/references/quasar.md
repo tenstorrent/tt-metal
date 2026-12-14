@@ -89,11 +89,10 @@ golden-checked (`quasar/test_unary_broadcast_quasar.py`).
 independent repeated outputs). The perf module selects those sets unchanged;
 do not reconstruct a second sweep there.
 
-`NUM_BLOCKS` in this test means repeated independent outputs. It multiplies
-`tile_cnt`; the kernel's internal `dest_blocks` only partitions one tall
-output over Dest sections and does not multiply the divisor. Compare
-normalized `TILE_LOOP` results only when format, fidelity, Dest mode, tile
-shape, `rt/ct/kt`, transpose, and repeat count all agree.
+`NUM_BLOCKS` is repeated independent outputs and multiplies `tile_cnt`; the
+kernel's `dest_blocks` only splits one tall output over Dest sections and does
+not. Compare normalized `TILE_LOOP` only when format, fidelity, Dest mode, tile
+shape, `rt/ct/kt`, transpose and `NUM_BLOCKS` agree.
 
 ## Kernel
 

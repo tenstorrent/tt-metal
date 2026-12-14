@@ -70,7 +70,7 @@ asserts.
 
 ## Cost
 A full sweep per side per iteration, plus a build per commit — for a test like
-`perf_matmul` expect **~20 min** the first time. After that, any comparison involving an
+`perf_matmul` expect **~15 min** the first time. After that, any comparison involving an
 already-measured commit reuses its cached runs, so a chain of comparisons (A-vs-B, then
 B-vs-C) only pays for the new commit.
 

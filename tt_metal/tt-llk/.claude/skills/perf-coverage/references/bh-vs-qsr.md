@@ -94,14 +94,6 @@ before the SFPU, so the extra rows do not change the math kernel.
 Optional packaging: split a lumped Quasar family so it pairs with an existing
 Blackhole family name (`div`, `atan2`) when both have the kernel.
 
-### Matmul
-
-`test_perf_matmul` and `test_perf_math_matmul` pair by name. Quasar's
-`test_perf_math_matmul_dest_handoff_quasar` has no Blackhole counterpart and
-stays unmatched. For strict rows pin QSR `register_format_hint=None` and
-`enable_direct_indexing=False`, and keep only rows whose A/B/result buffers fit
-L1 on both architectures.
-
 ## 5. CI check
 
 Workflow **LLK perf** (`llk-perf.yaml`) takes `architecture=all|blackhole|quasar`
