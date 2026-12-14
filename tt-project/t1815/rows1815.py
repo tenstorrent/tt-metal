@@ -202,6 +202,7 @@ def pictures(reads, bg):
 
 
 def trade(sec, T):
+    PJ, HOW = projection(sec)
     L = ["== the trade in one table (Flash, card's 4-step grid, every forward dense, 10 s 1344x768, seeds 42-44; %s) ==" % OWN,
          "kind | seconds twin -> arm (saved; arm over 8.0 s) | head dip, arm - twin, mean of 3 seeds, frames 0-12 | flicker arm / twin; under Console | detail arm / twin at 0, 8, 24 (hair; edge) | correction flattens the dip"]
     for kind, _ in KINDS:
@@ -220,8 +221,64 @@ def trade(sec, T):
         L.append("%s | %.2f -> %.2f (%.2f; %+.2f) | %s (lowest %+.1f at frame %d) | %s | %s; %s | %s (largest gap before %.1f, after %.1f)"
                  % (kind, t, a, t - a, a - TARGET, f1(m), m[w], w, flt, " ".join("%.2f" % x for x in d["hair"]), " ".join("%.2f" % x for x in d["edge"]),
                     " ".join(yn(x[0]) for x in c), max(x[1] for x in c), max(x[2] for x in c)))
+        L += PJ[kind]
     L.append(RAW)
-    return L
+    return L + ["== how the projection rows are made (not measured) =="] + HOW
+
+
+# ---- part 3: the exact cuts of Table 1 of FLASH-LEFT.md on top of each path, as a projection (message 5585) ----
+T1_FWD = (0.30, 0.40)   # rows 1-6: kernel and set-up time of the forwards, text, 4 full-size forwards
+T1_CLIP = (0.05, 0.25)  # rows 7-8: once a clip (decode bundle, set-up tables)
+T1_KEY = (0.16, 0.18)   # row 9: the kept keyframe encode, first + last with a repeated picture only
+T1_CEIL_FWD = 0.44      # rows 11-14 at their ceilings (float rounding), in the forwards
+T1_CEIL_QRY = 0.47      # row 15 at its ceiling, first + last only, in the forwards
+FL_MORE = 1.05          # first + last: about 5 % more on the forward cuts
+ROWS_RATIO = {"text": 33536 / 73728.0, "first+last": 36864 / 77824.0}  # padded rows of the small forward / full
+
+
+def projection(sec):
+    """-> {kind: [lines]}, how-lines. Nothing here is measured but the 'measured' seconds."""
+    out, how = {}, []
+    for kind, _ in KINDS:
+        tw, ar = sec[kind, "twin"], sec[kind, "arm"]
+        full = st.median(st.mean(p["forwards"]) for p in tw)
+        small = st.median(p["forwards"][0] for p in ar)
+        r = small / full
+        k = (3 + r) / 4
+        q = ROWS_RATIO[kind]
+        m = 1.0 if kind == "text" else FL_MORE
+        L = []
+        for name, ps, sc in (("4-step dense", tw, 1.0), ("first forward at two-thirds size", ar, k)):
+            t = st.median(p["call"] for p in ps)
+            lo, hi = T1_FWD[0] * m * sc + T1_CLIP[0], T1_FWD[1] * m * sc + T1_CLIP[1]
+            if kind == "text":
+                ceil = (T1_FWD[1] + T1_CEIL_FWD) * sc + T1_CLIP[1]
+                L.append("projection, not measured | %s, %s: measured %.2f s -> likely %.2f-%.2f s | at every ceiling %.2f s | against 8.0 s: %+.2f to %+.2f, at every ceiling %+.2f"
+                         % (kind, name, t, t - hi, t - lo, t - ceil, t - hi - TARGET, t - lo - TARGET, t - ceil - TARGET))
+            else:
+                ceil = ((T1_FWD[1] + T1_CEIL_FWD) * m + T1_CEIL_QRY) * sc + T1_CLIP[1] + T1_KEY[1]
+                L.append("projection, not measured | %s, %s: measured %.2f s -> likely %.2f-%.2f s with new pictures, %.2f-%.2f s with a repeated picture (the kept keyframe encode counts only then) | at every ceiling %.2f s (a repeated picture) | against 8.0 s: %+.2f to %+.2f with new pictures, %+.2f to %+.2f with a repeated picture, at every ceiling %+.2f"
+                         % (kind, name, t, t - hi, t - lo, t - hi - T1_KEY[1], t - lo - T1_KEY[0], t - ceil,
+                            t - hi - TARGET, t - lo - TARGET, t - hi - T1_KEY[1] - TARGET, t - lo - T1_KEY[0] - TARGET, t - ceil - TARGET))
+        out[kind] = L
+        how.append("scale, %s: the small first forward takes %.2f s against %.2f s for a full one (%.2f; its padded rows are %.3f of the full length and the attention work their square, %.2f), "
+                   "so the cuts that are time inside the forwards (rows 1-6 and 11-15) count as 3 full forwards + %.2f of one = %.2f of Table 1's 4-forward figure (%.2f-%.2f by the two bounds); the cuts paid once a clip (rows 7-9) are taken whole"
+                   % (kind, small, full, r, q, q * q, r, k, (3 + q * q) / 4, (3 + q) / 4))
+    how += [
+        "Table 1 figures used (text, 4 forwards): rows 1-6 in the forwards 0.30-0.40 s, rows 7-8 once a clip 0.05-0.25 s (together 0.35-0.65 s likely); every ceiling adds rows 11-14, 0.44 s (1.09 s); "
+        "first + last: about 5 % more on the forward cuts, row 9 (0.16-0.18 s, a repeated picture only) and at the ceilings row 15 (up to 0.47 s). Row 10 (the prompt encode overlap, up to 0.36 s on a new prompt) is in no row: the medians are clips with the prompt already encoded.",
+        "measured so far by the cut tasks (raw rows of their first jobs; neither has its ROWS note out): task 1811's timing arm with the max pass skipped is 123 ms a forward faster (0.49 s a clip at 4 forwards; a ceiling, its picture is not judged) "
+        "where Table 1 counts 0.10-0.13 s for row 1, and task 1811 reads rows 11-13 (0.37 s of the 0.44 s ceilings) as closed by earlier records (tasks 1633, 1681, 1498). With both put in, the every-ceiling sum on text stays about the same (1.08 s against 1.09 s), "
+        "so the end points above stand. Task 1812's first job: the decode of the same latents 1.37 s before and after its byte-equal pieces (0.01 s less); no judged figure for the kept keyframe encode yet.",
+        "not known: the arm pays about 0.11 s more before the loop on first + last than its twin; whether the kept keyframe encode would take that too is not measured.",
+    ]
+    return out, how
+
+
+if __name__ == "__main__" and sys.argv[1] == "projection":
+    o, L, S = seconds(sys.argv[2])
+    pj, how = projection(o)
+    print("\n".join(pj["text"] + pj["first+last"] + how))
 
 
 if __name__ == "__main__" and sys.argv[1] == "all":
