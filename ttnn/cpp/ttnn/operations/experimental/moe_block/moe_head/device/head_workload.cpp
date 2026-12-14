@@ -260,7 +260,7 @@ ProgramAddresses head_args_to_dram(
         .arena_cbs = {}};
 }
 
-// The engine BRISC's kernel_lib families: its x slots 0 / 1 and h (a receiver group a row). Attached to the finished
+// The engine BRISC's kernel_lib families: its x slots 0 / 1 (a receiver group a row). Attached to the finished
 // program (the args in DRAM, the chips merged): their runtime args stay runtime args - the same on every chip.
 void attach_engine_mcasts(const HeadModel& model, ProgramDescriptor& program_descriptor) {
     namespace kernel_lib_host = ttnn::kernel_lib::host;
@@ -281,9 +281,7 @@ void attach_engine_mcasts(const HeadModel& model, ProgramDescriptor& program_des
     };
     uint32_t next_id = kNumOwnSemaphores;
     for (const auto& [name, sender_config] : std::vector<std::pair<std::string, kernel_lib_host::McastSenderConfig>>{
-             {"x0", owners(sizing.family0_columns)},
-             {"x1", owners(sizing.family1_columns)},
-             {"h", kernel_lib_host::McastRotatingSenderConfig{}}}) {
+             {"x0", owners(sizing.family0_columns)}, {"x1", owners(sizing.family1_columns)}}) {
         kernel_lib_host::Mcast mcast(
             *model.mesh,
             kernel_lib_host::McastConfig{.noc = NOC::NOC_0, .handshake = true},

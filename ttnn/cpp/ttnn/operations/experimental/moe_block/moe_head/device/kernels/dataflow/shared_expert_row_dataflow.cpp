@@ -99,11 +99,9 @@ struct RowDataflowArgs {
     uint32_t x_first_k_tile;       // [7] its first K tile
     uint32_t x_own_address;        // [8] x own: my steps of every chunk
     uint32_t x_in_address;         // [9] CB 0 (x steps)
-    uint32_t h_local_address;      // [10] CB 2 (my h columns)
-    uint32_t h_gathered_address;   // [11] CB 3 (the row's h)
-    uint32_t row_first_noc_x;      // [12] the row's first core's NoC x
-    uint32_t row_last_noc_x;       // [13] its last core's
-    // [14 ..] family 0's columns [family_0_columns], family 1's [family_1_columns]; per column (its owned steps, its
+    uint32_t row_first_noc_x;      // [10] the row's first core's NoC x
+    uint32_t row_last_noc_x;       // [11] its last core's
+    // [12 ..] family 0's columns [family_0_columns], family 1's [family_1_columns]; per column (its owned steps, its
     // family-1 base slot); then the row's NoC x [engine_columns]
     ArgTable family_table;
     // then the segment order (K segment ids: my own shard's, then each arrival
@@ -159,11 +157,9 @@ RowDataflowArgs read_row_dataflow_args() {
     args.x_first_k_tile = moe_block_args::arg(7);
     args.x_own_address = moe_block_args::arg(8);
     args.x_in_address = moe_block_args::arg(9);
-    args.h_local_address = moe_block_args::arg(10);
-    args.h_gathered_address = moe_block_args::arg(11);
-    args.row_first_noc_x = moe_block_args::arg(12);
-    args.row_last_noc_x = moe_block_args::arg(13);
-    constexpr uint32_t family_table_at = 14;
+    args.row_first_noc_x = moe_block_args::arg(10);
+    args.row_last_noc_x = moe_block_args::arg(11);
+    constexpr uint32_t family_table_at = 12;
     args.family_table = moe_block_args::arg_pointer(family_table_at);
     const uint32_t shard_order_at =
         family_table_at + family_0_columns + family_1_columns + 2 * engine_columns + engine_columns;
@@ -208,9 +204,7 @@ FORCE_INLINE void send_deferred_handoffs(const RowDataflowArgs& args, uint32_t& 
 }
 
 // One row block of this kernel's work: kernel_main below runs it once per block (row_block.hpp).
-// chunks_before_block: the row chunks of the earlier blocks - the h-all slots alternate over every chunk of the call,
-// the blocks' one after another (the compute pops cb_h_gathered a chunk at a time)
-void process_row_block(const RowDataflowArgs& args, uint32_t block, uint32_t& chunks_before_block) {
+void process_row_block(const RowDataflowArgs& args, uint32_t block) {
     const uint32_t x_address = args.x_address + block * row_block::kXStrideBytes;  // (block b's x)
     // (position j's K step: its segment's K segment id in the order, its step there)
     auto step_of = [&](uint32_t position) {
@@ -430,11 +424,7 @@ void process_row_block(const RowDataflowArgs& args, uint32_t block, uint32_t& ch
         McastArgs<get_named_compile_time_arg_val("x0_ct_offset"), get_named_compile_time_arg_val("x0_rt_offset")>();
     constexpr auto x_family_1_multicast =
         McastArgs<get_named_compile_time_arg_val("x1_ct_offset"), get_named_compile_time_arg_val("x1_rt_offset")>();
-    constexpr auto h_multicast =
-        McastArgs<get_named_compile_time_arg_val("h_ct_offset"), get_named_compile_time_arg_val("h_rt_offset")>();
     Noc noc;
-    auto h_sender = h_multicast.optional_sender(noc);
-    auto h_receiver = h_multicast.optional_receiver(noc);
     auto x_family_0_sender = x_family_0_multicast.optional_sender(noc);
     auto x_family_0_receiver = x_family_0_multicast.optional_receiver(noc);
     auto x_family_1_sender = x_family_1_multicast.optional_sender(noc);
@@ -519,33 +509,52 @@ void process_row_block(const RowDataflowArgs& args, uint32_t block, uint32_t& ch
         }
         {  // (its own zone: the hand-offs below are not h exchange)
             DeviceZoneScopedN("SE-HX");
-            // h: every core's h block [row_tiles_per_core][max_column_pairs] into every row core's h-all slot
-            // (chunk % 2) as block `column` ([engine_columns][row_tiles_per_core][max_column_pairs]): one kernel_lib
-            // rotating round a column; the receivers' readiness ack is the slot's credit
-            constexpr uint32_t h_gathered_tiles = engine_columns * row_tiles_per_core * max_column_pairs;
-            cb_wait_front(cb_h_local, row_tiles_per_core * max_column_pairs);
-            cb_reserve_back(cb_h_gathered, h_gathered_tiles);
-            const uint32_t h_slot_address =
-                args.h_gathered_address + (shared_expert_h_slots > 1 ? ((chunks_before_block + chunk) & 1) : 0) *
-                                              h_gathered_tiles *
-                                              moe_block_tiles::kBf16TileBytes;  // (h-all slots: shared_expert_h_slots)
-            for (uint32_t column = 0; column < engine_columns; ++column) {
-                send_deferred_handoffs(args, deferred_next, deferred_end, false);
-                if (column == args.column) {
-                    h_sender->send(
-                        args.h_local_address,
-                        h_slot_address +
-                            column * row_tiles_per_core * max_column_pairs * moe_block_tiles::kBf16TileBytes,
-                        row_tiles_per_core * max_column_pairs * moe_block_tiles::kBf16TileBytes);
-                } else {
-                    h_receiver->receive(chunk * engine_columns + column);
+            // Every receiver reserves the whole row, so only the first sender needs credits.
+            // The CB write pointer tracks the H slot across chunks and padded row blocks.
+            constexpr uint32_t tiles = row_tiles_per_core * max_column_pairs;
+            constexpr uint32_t bytes = tiles * moe_block_tiles::kBf16TileBytes;
+            cb_wait_front(cb_h_local, tiles);
+            cb_reserve_back(cb_h_gathered, engine_columns * tiles);
+            const uint32_t source = get_read_ptr(cb_h_local);
+            const uint32_t destination = get_write_ptr(cb_h_gathered);
+            if constexpr (engine_columns == 1) {
+                noc_async_write(source, get_noc_addr(destination), bytes);
+                noc_async_write_barrier();
+                cb_push_back(cb_h_gathered, tiles);
+            } else {
+                const uint32_t credit = args.phase_words_address + get_named_compile_time_arg_val(names::kHCreditFlag);
+                noc_semaphore_inc(get_noc_addr(args.row_first_noc_x, args.row_noc_y, credit), 1);
+                if (args.column == 0) {
+                    auto* count = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(credit);
+                    noc_semaphore_wait_min(count, engine_columns);
+                    *count = 0;
                 }
-                cb_push_back(
-                    cb_h_gathered,
-                    row_tiles_per_core *
-                        max_column_pairs);  // (column `column`'s block: the down's first pass starts on its K tiles)
+                auto row = [&](uint32_t address) {
+                    return get_noc_multicast_addr(
+                        args.row_first_noc_x, args.row_noc_y, args.row_last_noc_x, args.row_noc_y, address);
+                };
+                const uint32_t signals = args.phase_words_address + get_named_compile_time_arg_val(names::kHReadyFlags);
+                auto* ready = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(signals);
+                const uint32_t sent = args.phase_words_address + get_named_compile_time_arg_val(names::kHSentFlags) +
+                                      args.column * sizeof(uint32_t);
+                *reinterpret_cast<volatile tt_l1_ptr uint32_t*>(sent) = 1;
+                // Link each payload to its own flag. The next sender waits for that flag,
+                // and every receiver clears all flags before crediting the next exchange.
+                for (uint32_t column = 0; column < engine_columns; ++column) {
+                    send_deferred_handoffs(args, deferred_next, deferred_end, false);
+                    if (column == args.column) {
+                        noc_async_write_multicast_loopback_src(
+                            source, row(destination + column * bytes), bytes, engine_columns, /*linked=*/true);
+                        noc_semaphore_set_multicast_loopback_src(
+                            sent, row(signals + column * sizeof(uint32_t)), engine_columns);
+                        noc_async_writes_flushed();
+                    }
+                    noc_semaphore_wait_min(ready + column, 1);
+                    ready[column] = 0;
+                    cb_push_back(cb_h_gathered, tiles);
+                }
             }
-            cb_pop_front(cb_h_local, row_tiles_per_core * max_column_pairs);
+            cb_pop_front(cb_h_local, tiles);
             if constexpr (prefetch_x) {
                 if (chunk + 1 == live_chunks && block + 1 < row_block::BLOCKS && args.x_k_tiles) {
                     const auto next_x =
@@ -585,7 +594,6 @@ void process_row_block(const RowDataflowArgs& args, uint32_t block, uint32_t& ch
         cb_wait_front(latent_cb, row_chunks * latent_pages);
         cb_pop_front(latent_cb, row_chunks * latent_pages);
     }
-    chunks_before_block += live_chunks;
     noc_async_atomic_barrier();
     if constexpr (skip_padding_chunks) {
         *reinterpret_cast<volatile tt_l1_ptr uint32_t*>(args.phase_words_address + live_chunks_flag_id) =
@@ -596,10 +604,9 @@ void process_row_block(const RowDataflowArgs& args, uint32_t block, uint32_t& ch
 void kernel_main() {
     moe_block_args::load();  // (this core's args from the DRAM table; a compute kernel waits for its page)
     const RowDataflowArgs args = read_row_dataflow_args();
-    uint32_t chunks_before_block = 0;  // (a launch starts the count)
     for (uint32_t block = 0; block < row_block::BLOCKS; ++block) {
         row_block::begin(block);
-        process_row_block(args, block, chunks_before_block);
+        process_row_block(args, block);
         row_block::end(block);
     }
 }

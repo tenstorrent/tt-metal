@@ -77,6 +77,14 @@ constexpr uint32_t kRouterXReadyFlag = 0, kRouterWReadyFlag = 16, kRouterXSentFl
 // (router iterations: router core 0's go count; skip_padding_chunks: the BRISC's live row chunks - the named arg
 // live_chunks_flag_id)
 constexpr uint32_t kRouterGoFlag = 160, kLiveChunksFlag = 240;
+// H uses unused space in the phase words. Match the low NoC address bits of each
+// column's signal at source and destination, and keep the row credit on its own line.
+constexpr uint32_t kHSentFlags = kRouterXSentFlag + kFlagBytes;
+constexpr uint32_t kHCreditFlag = kXReadLocalFlag + kFlagBytes;
+constexpr uint32_t kHReadyFlags = kRouterGoFlag + kFlagBytes;
+static_assert(kHSentFlags + kMaxEngineColumns * sizeof(uint32_t) <= kXReadLocalFlag);
+static_assert(kHCreditFlag + kFlagBytes <= kXAckFlag);
+static_assert(kHReadyFlags + kMaxEngineColumns * sizeof(uint32_t) <= kLiveChunksFlag);
 // (the "ewords" region's bytes: up to its last flag - 256, 64 words)
 constexpr uint32_t kEngineWordsBytes = kLiveChunksFlag + kFlagBytes;
 static_assert(

@@ -441,8 +441,6 @@ std::vector<KernelDescriptor> ChipProgram::engine(std::vector<CBDescriptor>& cbs
                     position * model.k_shard_tiles,
                     arena_arg("xown"),
                     arena_base + x_offset,
-                    arena_arg("hown"),
-                    arena_arg("hall"),
                     u32(model.engine_virtual_core(0, core_y).x),
                     u32(model.engine_virtual_core(engine_columns - 1, core_y).x)});
             add(brisc_args, family_table);
@@ -592,6 +590,9 @@ std::vector<KernelDescriptor> ChipProgram::engine(std::vector<CBDescriptor>& cbs
              sizing.router_row_tiles_per_group == 1},
         {names::kRouterKChunkTiles, sizing.router_k_chunk_tiles},
         {names::kXReadLocalFlagId, kXReadLocalFlag},
+        {names::kHSentFlags, kHSentFlags},
+        {names::kHCreditFlag, kHCreditFlag},
+        {names::kHReadyFlags, kHReadyFlags},
         {names::kRouterAccessorOffset, router_accessor_offset},
         // (the dispatch prep)
         {names::kDispatchPrepUnitCb, kDispatchPrepUnitCb},
