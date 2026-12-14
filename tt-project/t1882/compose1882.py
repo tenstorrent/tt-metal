@@ -285,7 +285,7 @@ L = []
 L.append("# Flash with NVIDIA's Sol schedule, edge blocks dense: seconds, flicker, background")
 L.append("")
 L.append("Box %s, tree commit %s, build %s. Driver drive1882.py sha256 %s, job script sha256 %s." % (BOX, COMMIT, BUILD, DRV, JOBSH))
-L.append("All arms: tau 1.25, blocks 0, 1, 45, 46 of our 47 dense on the sparse forwards (NVIDIA's 0, 1, 48, 49 of 50), prefix sink (910 rows), Euler, 10 s 1344x768, 243 frames, seeds 42-44.")
+L.append("All arms: tau 1.25, blocks 0, 1, 45, 46 of our 47 dense on the sparse forwards (NVIDIA's 0, 1, 48, 49 of 50), prefix sink (910 rows on the text cells, 5,114 on the first + last cells; receipts sol1736.jsonl of t1882bf-served and t1882af-served), Euler, 10 s 1344x768, 243 frames, seeds 42-44.")
 L.append("A = Flash 6 forwards, NVIDIA's schedule (forwards 1-2 dense, 3-6 sparse). B = the card's 4-step grid, forwards 1-2 dense, 3-4 sparse. C = B with the two-thirds first forward (forward 1 at two-thirds size, dense; then dense, sparse, sparse).")
 L.append("Keys of every job: %s (the driver patch that also keeps the last two blocks dense). B and C arm clips: the driver lifts the tree's rule that Flash at 4 forwards runs dense. C also:%s. Dense twins: same job, same start noise, every forward dense." % (KEYS, KEYS_C))
 L.append("Broker jobs: " + ", ".join("%s %s" % (cell, JOBS.get(j, "?")) for _, cell, j, _ in CELLS) + ". No `pre-job:` line is in the broker's logs of these jobs; every job read the chip clock 32x800 MHz (stock) at its start.")
