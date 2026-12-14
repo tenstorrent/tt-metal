@@ -97,3 +97,49 @@ Next step, exactly:
    with every difference.
 3. Then the tip cfce12888e58 the same way (stage its tree with rsync --link-dest; reuse the build only if
    `git diff --stat 33060df8d39f cfce12888e58 -- ttnn/cpp tt_metal` is empty).
+
+## State at 06:20 PST 12-14 (after the 8th compaction; run 7375 hands off `waiting` here)
+
+Done since 06:00 PST:
+- Job a2 (broker job 190, rc `0 461`), tree 33060df8d39f over build a29b7b89691c, yyz2-d30u08, timeout 60 s,
+  load = dit + 9 kept audio decode traces, `trace_denoise` false (warmup=False):
+  - arm off: create 18.81 s, audio_decode_warm 185.88 s (cold compiles), capture 34.67 s, 0 tries (out of time).
+  - arm on (split on, key unset): create 18.73 s, warm 107.11 s, capture 34.91 s, 12 of 12 tries clean: try 0
+    male0 14.31 s (first compile), then 0.11-0.12 s each, reload 0.28-0.35 s, latents [2, 32, 604], finite, the
+    same per voice on every try (male0 sha 378f240390b4, female0 231f7907efbd).
+  So the looped voice encode alone, split on, after the kept audio decode traces: no hang. A try costs 0.4 s.
+- Preset change prepared, NOT landed: commit 30b655588402 (`"audio_t_shard": False` in the (4, 8) Blackhole
+  preset, key `MINIMAX_H3_AUDIO_T_SHARD=1` turns it on; the quad (4, 32) preset keeps True). Test
+  `test_build_audio_encoder_is_unsharded_on_the_4x8_blackhole_preset_and_the_key_time_shards_it` fails on base
+  (`assert True is False`), 12 passed on head. Commit needs `SKIP=check-models-do-not-import-tests` (a hook
+  trips on models/tt_dit/tools/diffvae_bench.py:756, not mine).
+- Tip tree staged on the box: /mnt/raid/smarton/fasth3-d30u08/t1891/tree-cfce12888e58 (cp -al of the 33060 tree
+  + the 7 files the tip changes, all under models/tt_dit; `git diff --stat 33060df8d39f cfce12888e58 -- ttnn/cpp
+  tt_metal` is empty, so build a29b7b89691c serves it).
+- Chain sent 06:18 PST, detached (`tt-project/t1891/chain1891.sh`; log and rc `t1891-chain.log/.rc` in run
+  folder 7375): one arm per broker job so each has the whole 570 s; it stops at the first job that does not end 0.
+  a3 = 33060df8d39f off x60, a4 = 33060df8d39f on x200, a5 = tip cfce12888e58 off x60, a6 = tip on x200.
+  Rows: /mnt/raid/smarton/fasth3-d30u08/t1891/out/<tag>/rows.jsonl, code in .../t1891/rc/<tag>.
+
+Differences between my loop and serving's worker job (for the rows notes):
+warmup=False and `trace_denoise` false (serving: warm worker with traced denoise, so the encoder's reload goes
+through `_release_denoise_traces()`: 11.88 s / 1.15 s there, 0.3 s here); the voice encode is called directly (no
+prompt encode and no picture encodes before it in the same call); no whole clip before it (no denoise, VAE decode
+or audio decode trace replay between encodes); timeout 60 s, not 180 s; no TT_DIT_WARM_BUILD_ONLY=1,
+TT_METAL_KERNEL_PREWARM=1, TT_DIT_CACHE_VERIFY=1, LTX_QUALITY=high; no second transformer resident (serving's
+bank_free_mb 915->838 is tighter); box yyz2-d30u08, not yyz2-d35u02.
+
+Next step, exactly (the wake reads rows and judges, standard tier):
+1. `tail -20 <run 7375>/t1891-chain.log`; per tag `ssh yyz2-d30u08 "cat $L/t1891/rc/<tag>; grep -c '\"kind\": \"try\"'
+   $L/t1891/out/<tag>/rows.jsonl; tail -3 $L/t1891/out/<tag>/rows.jsonl"` (L=/mnt/raid/smarton/fasth3-d30u08).
+2. A split-on job hung and off is clean: `FIRST hang repro:` note (+ `ttp note --reply e4847ffda3a79e4f`), then
+   land 30b655588402 from a land branch off origin/ltx-rt (same loop clean on the exact head, tell-first
+   `ttp note --reply e507442db34a726d`, `ttp checks --target origin/ltx-rt`, ponytail review, `ttp push --detach`,
+   serve file line 1 by rename, sulphur note), then op, program, chip and core with the split on by key.
+3. Nothing hung: `ROWS hang repro:` with the counts; then the replay of serving's worker in one process: a driver
+   mode with `create_pipeline(warmup=True)` (traced denoise), timeout 180 s, whole clips with male0 at seed 42
+   looped (voice + first + last pictures, 243 frames, 5 steps), the serving keys above; split on first here,
+   since off is only the control once on hangs. Then the same on the tip. The driver's `T1891_PIPE=1` try
+   (pipeline path to the pack) is written but has never run; its errors are fatal (rc 6 = one broker reset).
+4. Times told: preset change on ltx-rt 08:30 PST "if the rows name it", op and chip 10:00 PST: write a
+   `TIME hang:` note before either passes if it will be missed. `ttp obligation progress o932` with each rows note.
