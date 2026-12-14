@@ -171,8 +171,8 @@ Order (owner): renders off the project host, six clips in parallel on other boxe
 | ex4 s46 | yyz2-d35u02 | ref-ex4-s46 | 304346 | 8-31 | 24 | 10:06 |
 | ex2 s45 | yyz2-d30u08 | ref-ex2-s45 | 2353541 | 4-17 | 14 | 10:10 |
 | ex2 s46 | yyz2-d30u08 | ref-ex2-s46 | 2355798 | 18-31 | 14 | 10:10 |
-| ex5 s45 | yyz2-c31u02 | ref-ex5-s45b | chain 1465539, render pid in `$T/ref-ex5-s45/pid` | 4-17 | 14 | armed 10:11, starts when the weights fetch ends |
-| ex5 s46 | yyz2-c31u02 | ref-ex5-s46b | chain 1473892, render pid in `$T/ref-ex5-s46/pid` | 18-31 | 14 | armed 10:11, starts when the weights fetch ends |
+| ex5 s45 | yyz2-c31u02 | ref-ex5-s45b | 2426275 | 4-17 | 14 | 10:37 |
+| ex5 s46 | yyz2-c31u02 | ref-ex5-s46b | 2426310 | 18-31 | 14 | 10:37 |
 
 All at nice 19, folder `/mnt/raid/smarton/fasth3-t1895` on each box, render pid in `$T/ref-<scene>-s<seed>/pid`.
 Launch lines (from the project root, `T=/mnt/raid/smarton/fasth3-t1895`):
@@ -192,7 +192,7 @@ Ended check per render: `tt-project/harness/bin/ttp detach --check --host <box> 
 ### Rates and dates as read at 10:31 (PST)
 
 - yyz2-c31u02: the fetch slowed from 32 MB/s to 2 to 5 MB/s after shard 4 (shard 5 at 3.1 of 5.3 GB at 10:31, shard 6
-  is 1.0 GB): the two chains wait on the fetch lock and start by themselves, about 10:45 to 11:05. Nothing to do by hand.
+  is 1.0 GB). It ended 10:36 (26 GB, every file sha256 ok); set-up passed and both renders started 10:37.
 - yyz2-d35u02 (ex4 s46): 116 s a block (blocks 4 to 8), 1.65 h a forward, 6 forwards in about 9.7 h: about 19:50 on
   12-14 plus the decode, if sulphur asks for no pause.
 - yyz2-c21u08 (ex4 s45): 203 s a block at the box's load of 45 (blocks 32 to 36; 156 s a block over the first 24),
