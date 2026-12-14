@@ -1,0 +1,21 @@
+t1808 rule, part 2: arm a2. Written 18:26 PST 12-13, before any clip of arm a2.
+
+What happened: arm a of RULE.txt (the voice as the only reference) is refused by the tree before any forward
+(job t1808-vref-1, 18:09 PST): "ValueError: an audio reference must be paired with at least one image or video
+reference" (models/tt_dit/pipelines/minimax_h3/packing_ref2va.py:206 at b5fe2096ada7). The authors' code has the
+same rule (src/hyperflow_h3_flash/cli.py:103: "an audio reference needs at least one image or video reference").
+So a voice alone is not a job of the card: the card's job with a voice is the voice + at least one picture or
+video reference, with no start or last picture. Arm a stays in the table as "refused, by the authors' code too".
+
+Arm a2 (takes arm a's place): Flash ref2va, 10 s 1344x768, 6 forwards dense, seeds 42-44, references = [the voice
+cell's picture in/voice/first.png as a plain picture reference (no anchor: it pins no frame), the voice], no start
+and no last picture. Video and sound noise of task 1793's stream (the same as arms b, at, bt, c); the picture's
+block from generator seed + 3000003 (as the sheet of arm sm). Twin: arm at (the prompt only, same video and sound
+noise).
+
+Held: as in RULE.txt: likeness to the reference voice 0.68 or more on a seed, k of 3; beside it wer, LUFS, peak,
+clipped share, seconds per clip with logical and padded length. Still-area flicker of a2 against at at equal encode
+is reported as a line only if the two clips show the same still area (no start picture pins the scene in either,
+so the scenes may differ: then no flicker verdict for a2, said so).
+Serving rule line: only if a2 holds 3 of 3 does the ROWS note say what serving would send (the speaker's picture
+as a plain reference with the voice, no start or last picture).

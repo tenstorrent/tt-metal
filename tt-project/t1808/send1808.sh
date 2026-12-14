@@ -17,6 +17,7 @@ say() { echo "[send1808] $(TZ=America/Los_Angeles date '+%F %H:%M:%S PST') $*"; 
 what_of() {
   case $1 in
   vref) echo "Flash with a voice: the voice alone and the voice + a start picture only" ;;
+  vpic) echo "Flash with a voice + one plain picture reference, no start or last picture" ;;
   vfl) echo "Flash plain twins: the prompt only and the prompt + a start picture" ;;
   sheet) echo "Flash marked sheet (blue-coated cat) + first + last" ;;
   esac
@@ -57,7 +58,7 @@ job() {
 chain() {
   mkdir -p $J
   for SET in "$@"; do
-    case $SET in vref | vfl | sheet) ;; *) say "set vref|vfl|sheet"; exit 2 ;; esac
+    case $SET in vref | vpic | vfl | sheet) ;; *) say "set vref|vfl|sheet"; exit 2 ;; esac
     mkdir -p $D/out/$SET
     { [ -e $D/out/$SET/done ] || [ -e $D/out/$SET/failed ]; } && { say "SET $SET ended already"; continue; }
     [ $SET != sheet ] || [ -s $D/in/sheet-marked.png ] || { say "END no marked sheet at $D/in/sheet-marked.png"; exit 3; }

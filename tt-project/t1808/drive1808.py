@@ -1,6 +1,7 @@
 # t1808 driver (from tt-project/t1793/drive1793.py): HyperFlow H3 Flash, 10 s 1344x768, 6 forwards, on the tip tree.
 # One process is one task (one model load) and runs its arms one after the other:
 #   task ref2va: a  = references [the voice]                               (voice alone, the card's own job)
+#                a2 = references [the picture (no anchor), the voice]        (RULE-a2.txt: arm a is refused by the tree)
 #                b  = references [start picture (anchor first), the voice] (voice + start picture only)
 #                sm = references [marked sheet, start (anchor first), last (anchor last)]
 #   task t2va:   at = the prompt only (plain twin of a);  bt = the prompt + image= start picture (plain twin of b)
@@ -47,7 +48,7 @@ ARMS = [a for a in os.environ["T1808_ARMS"].split(",") if a]
 TASK = os.environ["T1808_TASK"]
 FLASH = os.environ["T1808_FLASH"]
 DEADLINE = float(os.environ.get("T1808_DEADLINE", "0") or 0)
-ARM_TASK = {"a": "ref2va", "b": "ref2va", "sm": "ref2va", "at": "t2va", "bt": "t2va"}
+ARM_TASK = {"a": "ref2va", "a2": "ref2va", "b": "ref2va", "sm": "ref2va", "at": "t2va", "bt": "t2va"}
 assert ARMS and all(ARM_TASK.get(a) == TASK for a in ARMS), (ARMS, TASK)
 MODE = "ref" if TASK == "ref2va" else "fl"
 ARM = ARMS[0]
@@ -99,6 +100,16 @@ def _draw(generator, **kw):
         cond = torch.cat([sheet, base])
         assert cond.shape == want, (cond.shape, want)
         facts.update(hooked=True, cond_anchor=_sha(base), sheet=_sha(sheet))
+        out = (cond, video, audio)
+    elif ARM == "a2" and len(shapes) == 1:
+        # the voice + one plain picture reference (RULE-a2.txt): video and sound noise of task 1793's stream, the
+        # picture's block from the sheet generator, as arm sm draws its sheet
+        want = _orig_draw(torch.Generator().manual_seed(0), **kw)[0].shape
+        base, video, audio = _orig_draw(generator, **{**kw, "condition_latent_shapes": (frame,) * n})
+        g2 = torch.Generator().manual_seed(int(NOW["seed"]) + SHEET_SEED_ADD)
+        cond = keyframe_condition_noise(shapes, kw["latent_channels"], kw["patch_size"], generator=g2)
+        assert cond.shape == want, (cond.shape, want)
+        facts.update(hooked=True, cond_anchor=_sha(base), sheet=_sha(cond))
         out = (cond, video, audio)
     elif ARM in ("a", "at", "b", "bt") and len(shapes) == (0 if ARM in ("a", "at") else 1) and all(s == frame for s in shapes):
         base, video, audio = _orig_draw(generator, **{**kw, "condition_latent_shapes": (frame,) * n})  # task 1793's stream
@@ -263,9 +274,11 @@ def _inputs(arm):
     prompt = (IN_V / "prompt.txt").read_text().strip()
     first = Image.open(IN_V / "first.png").convert("RGB")
     assert first.size == (W, H), first.size
-    if arm in ("a", "b"):
+    if arm in ("a", "a2", "b"):
         wave_, rate = decode_reference_audio(str(IN_V / "voice.wav"))  # (channels, samples), the file's own rate
         voice = MiniMaxH3Reference(audio=wave_, sample_rate=rate)
+        if arm == "a2":
+            return prompt, {"references": [MiniMaxH3Reference(image=first), voice]}, ["first (plain reference)", "voice"], IN_V / "prompt.txt"
         if arm == "a":
             return prompt, {"references": [voice]}, ["voice"], IN_V / "prompt.txt"
         return prompt, {"references": [MiniMaxH3Reference(image=first, anchor="first"), voice]}, ["first", "voice"], IN_V / "prompt.txt"

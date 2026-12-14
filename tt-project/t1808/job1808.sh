@@ -3,6 +3,7 @@
 # One device job = one process = one task of HyperFlow H3 Flash (one model load) and its arms, on the tip's Python
 # tree over build a29b7b89691c:
 #   vref : task ref2va, arms a (the voice alone) and b (the voice + a start picture only)
+#   vpic : task ref2va, arm a2 (the voice + the picture as a plain reference, no start or last picture; RULE-a2.txt)
 #   vfl  : task t2va,   arms at (the prompt only) and bt (the prompt + the start picture), the plain twins
 #   sheet: task ref2va, arm sm (marked sheet + start + last pictures)
 # Built as task 1793 built Flash: ref2va takes MINIMAX_H3_LOWRES_STEPS=0 H3_SOL_ATTN=0, t2va the tree's defaults;
@@ -20,9 +21,10 @@ HARD=1797217740 # 19:09 PST 12-13: no FastH3 job on this box after 19:10 PST
 { [ "$BUDGET" -ge 150 ] && [ "$BUDGET" -le 570 ]; } || { echo "budget 150..570"; exit 2; }
 case $SET in
 vref) TASK=ref2va; ARMS=a,b; NEED="$Q/in/voice/voice.wav $Q/in/voice/first.png $Q/in/voice/prompt.txt"; extra="MINIMAX_H3_LOWRES_STEPS=0 H3_SOL_ATTN=0" ;;
+vpic) TASK=ref2va; ARMS=a2; NEED="$Q/in/voice/voice.wav $Q/in/voice/first.png $Q/in/voice/prompt.txt"; extra="MINIMAX_H3_LOWRES_STEPS=0 H3_SOL_ATTN=0" ;;
 vfl) TASK=t2va; ARMS=at,bt; NEED="$Q/in/voice/first.png $Q/in/voice/prompt.txt"; extra="" ;;
 sheet) TASK=ref2va; ARMS=sm; NEED="$SHEET $Q/in/pics/first.png $Q/in/pics/last.png $Q/in/pics/prompt.txt"; extra="MINIMAX_H3_LOWRES_STEPS=0 H3_SOL_ATTN=0" ;;
-*) echo "set vref|vfl|sheet"; exit 2 ;;
+*) echo "set vref|vpic|vfl|sheet"; exit 2 ;;
 esac
 [ ! -e $T/HOLD ] && [ ! -e $T/NOT-USABLE ] || { echo "HOLD or NOT-USABLE"; exit 75; }
 for f in $DRV $NEED $F/ref2va_bf16/config.json $F/fl2va_bf16/config.json $W/COMMIT $W/pytest.ini $B/build_Release/lib \
