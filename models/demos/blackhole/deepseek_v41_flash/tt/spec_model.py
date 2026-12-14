@@ -40,7 +40,7 @@ from models.demos.blackhole.deepseek_v41_flash.tt.mtp import (
     load_mtp_stage,
 )
 from models.demos.blackhole.deepseek_v41_flash.tt.paged_attention import DSV41PagedStepState
-from models.demos.blackhole.deepseek_v41_flash.tt.spec_decoder import SpecDecoder
+from models.demos.blackhole.deepseek_v41_flash.tt.spec_decoder import SPEC2_DUMP, SPEC2_K, SpecDecoder
 from models.demos.blackhole.deepseek_v41_flash.tt.spec_paged import (
     SpecIndexer,
     SpecPagedCompressedAttention,
@@ -498,7 +498,65 @@ class SpecRunner:
             if rest.shape[1] == BLOCK * U
             else None
         )
+        if SPEC2_DUMP:
+            self._spec2_draft(d, "s2_d_b")
         return d
+
+    # ---- DSV41_SPEC2_DUMP (measurement only; tt/spec2_dump.py) -------------------------------------------------------------------------------
+    def _spec2_read(self, pair):
+        """(values, column-local ids) [1,1,R,32] per device -> (values [rows, R, 32] fp32, global ids [rows, R, 32]) = the top-32 of the 8 column top-32s."""
+        from models.demos.blackhole.deepseek_v41_flash.tt.device_sampler import VOCAB
+        from models.demos.blackhole.deepseek_v41_flash.tt.spec2_dump import merge_column_topk
+
+        vals, idx = (ttnn.get_device_tensors(x) for x in pair)
+        ov, oi = [], []
+        for r in range(self.rows):
+            v, i = merge_column_topk(
+                [ttnn.to_torch(vals[r * self.cols + c]) for c in range(self.cols)],
+                [ttnn.to_torch(idx[r * self.cols + c]) for c in range(self.cols)],
+                VOCAB // self.cols,
+                SPEC2_K,
+            )
+            ov.append(v)
+            oi.append(i)
+        return torch.stack(ov), torch.stack(oi)
+
+    def _spec2_verify(self, X, base, force, a, mm):
+        from models.demos.blackhole.deepseek_v41_flash.tt.spec2_dump import store
+
+        pair = self.tr[self.cur_bucket].get("s2_t")
+        if pair is None:
+            return
+        tv, ti = self._spec2_read(pair)  # rows user-major (u * n + j) per mesh row
+        sh = (self.B, self.n, SPEC2_K)
+        store(SPEC2_DUMP).add_verify(
+            torch.as_tensor(X).reshape(self.B, self.n),
+            torch.as_tensor(base),
+            force,
+            a,
+            mm,
+            self.sample_cfg,
+            tv.reshape(sh),
+            ti.reshape(sh),
+        )
+
+    def _spec2_draft(self, d, key):
+        from models.demos.blackhole.deepseek_v41_flash.tt.spec2_dump import store
+
+        pair = self.tr[self.cur_bucket].get(key)
+        if pair is None or d is None:
+            return
+        dv, di = self._spec2_read(pair)  # rows block-index-major (i * U + u) per mesh row
+        f = lambda x: x.reshape(self.rows, BLOCK, self.U, SPEC2_K).permute(0, 2, 1, 3).reshape(self.B, BLOCK, SPEC2_K)
+        store(SPEC2_DUMP).add_draft(d, f(dv), f(di))
+
+    def _spec2_post(self, X, base, force, res, sampled):
+        """Dump hook of the rounds that return (a, m, d) at once (no split tail)."""
+        a, mm, d = res
+        if sampled:
+            self._spec2_verify(X, base, force, a, mm)
+        self._spec2_draft(d, "s2_d_b" if sampled else "s2_d_mono")
+        return res
 
     def _round(self, X, base, force=None, lazy_tail=False):
         if self._tail is not None:  # (a lazy round whose drafts nobody collected: drop them, the queue is in order)
@@ -560,6 +618,8 @@ class SpecRunner:
                 v = torch.cat([h.to_torch().reshape(1, -1) for h in hs1]).long()
                 a, mm = v[:, :T_loc].reshape(self.B, self.n), v[:, T_loc : T_loc + U].reshape(self.B)
                 self._tail = (hs2, ev2)
+                if SPEC2_DUMP:
+                    self._spec2_verify(X, base, force, a, mm)
                 if lazy_tail:
                     return a, mm, None
                 return a, mm, self.finish_tail()
@@ -568,17 +628,21 @@ class SpecRunner:
                 hs = self._rb_issue(self.pack_b)
                 ttnn.synchronize_device(self.md)
                 self.sample_stats["rows"] += 1
-                return self._rb_finish(hs)
-            ttnn.synchronize_device(self.md)
-            self.sample_stats["rows"] += 1
-            return self._readback(self.pack_b)
+                res = self._rb_finish(hs)
+            else:
+                ttnn.synchronize_device(self.md)
+                self.sample_stats["rows"] += 1
+                res = self._readback(self.pack_b)
+            return self._spec2_post(X, base, force, res, True) if SPEC2_DUMP else res
         ttnn.execute_trace(self.md, self.tid, cq_id=0, blocking=False)
         if hostopt.on("READBACK"):
             hs = self._rb_issue()
             ttnn.synchronize_device(self.md)
-            return self._rb_finish(hs)
-        ttnn.synchronize_device(self.md)
-        return self._readback()
+            res = self._rb_finish(hs)
+        else:
+            ttnn.synchronize_device(self.md)
+            res = self._readback()
+        return self._spec2_post(X, base, force, res, False) if SPEC2_DUMP else res
 
     def _set_sample_params(self):
         """Per block row (user-major, ``n`` rows per user) sampling params of the in-trace sampler for the next sampled round: every row draws from its own request's distribution with its own uniform
@@ -741,6 +805,8 @@ class SpecRunner:
             ttnn.synchronize_device(self.md)
             dec.restore_states(self.snaps)
             t["pack_mono"] = dec.pack  # (the output buffer of THIS trace: every capture binds a new one)
+            if SPEC2_DUMP:
+                t["s2_d_mono"] = getattr(dec, "spec2_d", None)
             if (
                 os.environ.get("DSV41_KEEP_DRAFT_OUT") == "1"
             ):  # (tests: the drafter outputs of this trace, read after a replay)
@@ -752,6 +818,8 @@ class SpecRunner:
                 t[
                     "logits"
                 ] = dec.logits  # (trace A's output buffer of this bucket: read back by the grammar-mask device tests)
+                if SPEC2_DUMP:
+                    t["s2_t"] = getattr(dec, "spec2_t", None)
                 t["tid_s"] = SamplerTraces(self.samp)  # (reads the logits buffer of THIS bucket's verify trace)
                 t["tid_s"].capture(dec.forward_sampler)
                 if self.mask_on:  # the same sampler behind the grammar bias (replayed by a round that carries a mask)
@@ -766,11 +834,15 @@ class SpecRunner:
                     dec.forward_tail2()
                     ttnn.end_trace_capture(self.md, t["tid_b2"], cq_id=0)
                     t["pack_b2"] = dec.pack2
+                    if SPEC2_DUMP:
+                        t["s2_d_b"] = getattr(dec, "spec2_d", None)
                 else:
                     t["tid_b"] = ttnn.begin_trace_capture(self.md, cq_id=0)
                     dec.forward_tail()
                     ttnn.end_trace_capture(self.md, t["tid_b"], cq_id=0)
                     t["pack_b"] = dec.pack
+                    if SPEC2_DUMP:
+                        t["s2_d_b"] = getattr(dec, "spec2_d", None)
                 ttnn.synchronize_device(self.md)
                 dec.restore_states(self.snaps)
             self.tr[P] = t

@@ -202,6 +202,18 @@ TOP2 = (
     os.environ.get("DSV41_SPEC_TOP2", "0") == "1"
 )  # per-round top-2 logits for the demo's near-tie diagnostics (off: the round does not compute them)
 
+# DSV41_SPEC2_DUMP=<dir> (default off; measurement only, tokens unchanged): per-column top-32 of the verify logits (trace A) and of the drafter's
+# markov-biased logits, read by SpecRunner after each round (tt/spec2_dump.py) to size block verification with sampled drafts offline.
+SPEC2_DUMP = os.environ.get("DSV41_SPEC2_DUMP", "")
+SPEC2_K = 32  # the served law is the top-32 truncation (tt/shared_sampler.py): each column's top-32 holds every global top-32 member
+
+
+def _spec2_topk(logits):
+    """[1,1,R,V/cols] fp32 (tile or row-major) -> (values bf16, column-local indices), each [1,1,R,32] per device."""
+    x = logits if logits.layout == ttnn.TILE_LAYOUT else ttnn.to_layout(logits, ttnn.TILE_LAYOUT)
+    v, i = ttnn.topk(ttnn.typecast(x, ttnn.bfloat16), k=SPEC2_K, dim=-1, largest=True, sorted=True)
+    return v, i
+
 
 class SpecDecoder(SpecVerifier):
     """One whole speculative ROUND as a single traced step (verify block -> greedy argmax of every row -> accept -> drafter), n = 1 + k rows per user.
@@ -501,6 +513,8 @@ class SpecDecoder(SpecVerifier):
         logits, taps, x, xs, tokens = self._verify_body()
         ttnn.copy(self._hidden(taps, x, xs), self.hidden_buf)
         self.logits = logits  # (kept alive: the input of the sampler trace)
+        if SPEC2_DUMP:
+            self.spec2_t = _spec2_topk(logits)
         return logits
 
     def forward_sampler(self, fast=False, masked=False):
@@ -589,6 +603,7 @@ class SpecDecoder(SpecVerifier):
             self.drafter.write_main_full(self.hidden_buf, pos, self.f_keep if wm2 == "2" else None)
         d, drafts = self.drafter.draft_full(self.t_keep, self.f_keep)
         self.draft_out = d
+        self._spec2_draft(d)
         parts = [ttnn.reshape(drafts, [1, 5 * U])]
         cq = getattr(self.drafter, "conf_q", None)
         if cq is not None:
@@ -831,6 +846,7 @@ class SpecDecoder(SpecVerifier):
             return self.pack1
         d, drafts = dr.draft_full(t, f)  # drafts [5U,1] uint32 block-index-major
         self.draft_out = d
+        self._spec2_draft(d)
         m = m_u32()  # [U,1]
         parts = [ttnn.reshape(a, [1, T]), ttnn.reshape(m, [1, U]), ttnn.reshape(drafts, [1, 5 * U])]
         cq = getattr(dr, "conf_q", None)
@@ -840,6 +856,18 @@ class SpecDecoder(SpecVerifier):
         if logits is not None:
             self.logits = logits
         return self.pack
+
+    def _spec2_draft(self, d):
+        """DSV41_SPEC2_DUMP: top-32 of the 5 markov steps' biased logits, rows block-index-major like the drafts."""
+        if not SPEC2_DUMP:
+            return
+        lgs = d.get("logits") or []
+        if len(lgs) != 5 or int(lgs[0].shape[2]) != self.U:
+            raise RuntimeError(
+                "DSV41_SPEC2_DUMP needs the drafter's per-step logits of all users: DSV41_DRAFT_MCHAIN=0 and DSV41_DRAFT_MADD=0 (both bit-identical"
+                " toggles), and at most 6 users per mesh row (no ChunkedDrafter)"
+            )
+        self.spec2_d = _spec2_topk(ttnn.concat(lgs, dim=2))
 
     def commit(self, onehot=None):
         for _, layer, _ in self.layers:
