@@ -1,0 +1,162 @@
+# SPDX-FileCopyrightText: © 2026 Tenstorrent AI ULC
+
+# SPDX-License-Identifier: Apache-2.0
+
+"""SDPAProgramConfig.force_legacy_compute: the binding, and what validation accepts and refuses.
+
+The op tests need no chip. With TT_METAL_MOCK_CLUSTER_DESC_PATH set to a galaxy cluster descriptor tt-metal
+opens a mock mesh: validation and the program factory run, no kernel does. They skip unless it is set, so
+they never take a device.
+"""
+
+import os
+
+import pytest
+import torch
+
+import ttnn
+
+needs_mock = pytest.mark.skipif(
+    not os.environ.get("TT_METAL_MOCK_CLUSTER_DESC_PATH"),
+    reason="mock-device-only test: set TT_METAL_MOCK_CLUSTER_DESC_PATH to a galaxy cluster descriptor",
+)
+on_mock_line = pytest.mark.parametrize(
+    ("mesh_device", "device_params"),
+    [((1, 4), {"fabric_config": ttnn.FabricConfig.FABRIC_1D})],
+    indirect=True,
+)
+
+HEADS, N_LOCAL, DIM, CHUNK = 2, 128, 64, 64
+
+
+def test_binding_defaults_off_and_can_be_set():
+    sizes = dict(compute_with_storage_grid_size=(8, 8), q_chunk_size=CHUNK, k_chunk_size=CHUNK)
+    assert ttnn.SDPAProgramConfig(**sizes).force_legacy_compute is False
+    forced = ttnn.SDPAProgramConfig(**sizes, force_legacy_compute=True)
+    assert forced.force_legacy_compute is True
+    assert "force_legacy_compute=true" in repr(forced).lower()
+
+
+class _Ring:
+    """The dense call of the H3 attention on a 1x4 line: full prefill, a zero-length joint, a separate V."""
+
+    def __init__(self, mesh_device):
+        self.mesh = mesh_device
+        grid = mesh_device.compute_with_storage_grid_size()
+        self.worker_grid = (grid.x - 1, grid.y)  # the last column is the CCL's
+        cores = ttnn.CoreRangeSet({ttnn.CoreRange(ttnn.CoreCoord(0, 0), ttnn.CoreCoord(grid.x - 1, grid.y - 1))})
+        mesh_device.load_sub_device_manager(mesh_device.create_sub_device_manager([ttnn.SubDevice([cores])], 0))
+        mesh_device.set_sub_device_stall_group([ttnn.SubDeviceId(0)])
+        self.semaphores = [ttnn.create_global_semaphore(mesh_device, cores, 0) for _ in range(2)]
+        ring = mesh_device.get_num_devices()
+        self.n = N_LOCAL * ring
+        self.q, self.k, self.v = (self._tensor(self.n, dims=(None, 2)) for _ in range(3))
+        self.gathered = [self._tensor(self.n, dims=(None, None), dram=True) for _ in range(2)]
+
+    def _tensor(self, length, *, dims, dram=False):
+        if dims == (None, None):
+            mapper = ttnn.ReplicateTensorToMesh(self.mesh)
+        else:
+            mapper = ttnn.ShardTensor2dMesh(self.mesh, mesh_shape=tuple(self.mesh.shape), dims=dims)
+        return ttnn.from_torch(
+            torch.zeros(1, HEADS, length, DIM),
+            dtype=ttnn.bfloat16,
+            layout=ttnn.TILE_LAYOUT,
+            device=self.mesh,
+            memory_config=ttnn.DRAM_MEMORY_CONFIG if dram else None,
+            mesh_mapper=mapper,
+        )
+
+    def config(self, **overrides):
+        return ttnn.SDPAProgramConfig(
+            compute_with_storage_grid_size=self.worker_grid,
+            q_chunk_size=CHUNK,
+            k_chunk_size=CHUNK,
+            exp_approx_mode=False,
+            **overrides,
+        )
+
+    def call(self, program_config, *, fp32=False, joint_length=0, **kwargs):
+        joint = self._tensor(joint_length, dims=(None, None))
+        return ttnn.transformer.ring_joint_scaled_dot_product_attention(
+            self.q,
+            self.k,
+            self.v,
+            joint,
+            joint,
+            joint,
+            persistent_output_buffer_k=self.gathered[0],
+            persistent_output_buffer_v=self.gathered[1],
+            joint_strategy="rear",
+            logical_n=self.n,
+            program_config=program_config,
+            compute_kernel_config=ttnn.init_device_compute_kernel_config(
+                self.mesh.arch(),
+                math_fidelity=ttnn.MathFidelity.HiFi4,
+                math_approx_mode=False,
+                fp32_dest_acc_en=fp32,
+                packer_l1_acc=False,
+            ),
+            dim=2,
+            multi_device_global_semaphore=self.semaphores,
+            num_links=1,
+            cluster_axis=1,
+            mesh_device=self.mesh,
+            topology=ttnn.Topology.Linear,
+            subdevice_id=ttnn.SubDeviceId(0),
+            ccl_core_grid_offset=(self.worker_grid[0], 0),
+            use_column_major_ccl=True,
+            **kwargs,
+        )
+
+
+@needs_mock
+@on_mock_line
+def test_dense_call_accepts_it_as_a_program_of_its_own(mesh_device):
+    ring = _Ring(mesh_device)
+    entries = []
+    for program_config, fp32 in [
+        (ring.config(), False),
+        (ring.config(), False),
+        (ring.config(force_legacy_compute=True), False),
+        (ring.config(force_legacy_compute=True), False),
+        (ring.config(), True),
+    ]:
+        ring.call(program_config, fp32=fp32)
+        entries.append(mesh_device.num_program_cache_entries())
+    first = entries[0]
+    assert entries == [first, first, first + 1, first + 1, first + 2], entries
+
+
+@needs_mock
+@on_mock_line
+@pytest.mark.parametrize(
+    ("config", "call", "refusal"),
+    [
+        ({}, {"joint_length": 32}, "does not support joint tokens"),
+        ({}, {"is_causal": True}, "only full non-causal prefill"),
+        ({}, {"sliding_window_size": 64}, "does not support a sliding window"),
+        ({}, {"circular_kv_cache": True}, "does not support a circular KV cache"),
+        ({"k_splits": 2}, {}, "does not support split KV"),
+        ({"matmul_math_fidelity": ttnn.MathFidelity.HiFi4}, {}, "does not support matmul_math_fidelity"),
+    ],
+    ids=["joint", "causal", "sliding", "circular", "split_kv", "program_fidelity"],
+)
+def test_ring_refuses_what_the_legacy_path_lacks(mesh_device, config, call, refusal, expect_error):
+    ring = _Ring(mesh_device)
+    with expect_error(RuntimeError, f"force_legacy_compute {refusal}"):
+        ring.call(ring.config(force_legacy_compute=True, **config), **call)
+
+
+@needs_mock
+@on_mock_line
+def test_other_sdpa_ops_refuse_it(mesh_device, expect_error):
+    ring = _Ring(mesh_device)
+    with expect_error(RuntimeError, "force_legacy_compute is supported only by ring joint SDPA"):
+        ttnn.transformer.scaled_dot_product_attention(
+            ring.gathered[0],
+            ring.gathered[0],
+            ring.gathered[1],
+            is_causal=False,
+            program_config=ring.config(force_legacy_compute=True),
+        )
