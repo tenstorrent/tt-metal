@@ -30,3 +30,40 @@ Per arm: forward 1, forward 2 on own result, forward 2 on the fp32 run's forward
 ## State
 - 00:02 PST: nothing staged, nothing launched, no ledger entry yet. Next: write ref1859.py, job, compare; stage
   /mnt/raid/smarton/fasth3-t1859 on yyz2-c21u08 (ledger entry); small-clip fp32 run first (it gives the noise).
+
+## State 00:16 PST 12-14 (5th compaction)
+
+Order 5706 (00:01 PST update: every new CPU render starts on yyz2-d26u08): d26u08 has no FastH3
+python environment (system python has no torch; other projects' venvs have no diffusers), and the
+spec + message 5096 say install nothing there. So I did not copy a venv on my own word. I asked the
+coordinator (note, about 00:05 PST) for the word to copy our own venv (1.2 GB) and the Flash weights
+into ~/fasth3-t1859 on d26u08. No answer yet. Nothing of mine runs on d35u02 or c31u02.
+Order 5718 (00:12 PST update): for tasks 1843 and 1862; no change here (arms t, c, i are the bf16
+sensitivity of the same block-0 input tensors in the authors' code).
+
+Notes sent: host reads (23:50), capacity note (00:00), update ack for 5706. Not yet: DUE, FIRST, ROWS.
+
+Plan (decided):
+- Box: yyz2-c21u08, free cores only: 0, 3, 4, 5, 6, 7 (CPUs 1, 2 are root wekanode at 100 %; 8-31 are
+  task 1792's renders). 3 processes x 2 threads on `0,3` / `4,5` / `6,7`, nice 19. About 57-60 GB each.
+- Small clip, because 21 full-size forwards need about 210 core-hours: 192x320, 22 frames (frame rule
+  17n+5), --lift-min-duration, 4 steps, seed 42, prompt st1-prompt.txt, task 1792's text state
+  (seed/text/text-state.pt: the wrapper reads only prompt_embeds from it for a text request).
+- Weights are a bf16 checkpoint (fl2va_bf16) upcast to fp32 at load: a group cast back to bf16 loses
+  nothing in its weights, only the arithmetic changes.
+- Own folder: /mnt/raid/smarton/fasth3-t1859 on yyz2-c21u08 (scripts, home, out folders; /mnt/raid
+  has 52 G free, small-clip outputs are small). venv, model, weights, source, prompt, text state are
+  read in place from /mnt/raid/smarton/fasth3-t1792 (nothing written there).
+- Scripts (tt-project/t1859): ref1859.py = ref1517.py + --bf16-group, --stop-after, --ref-dir;
+  bisect1859.py (group casts, patched block forward, hooks); job1859.sh (one arm); chain1859.sh
+  (rounds); cmp1859.py (rows).
+- Rounds: 0: own fp32 reference (2 forwards) + `none` check (patched, all fp32, must equal the
+  reference bit for bit); 1: a, f, n; 2: ctl (native bf16), c, r; 3: t, p, i; 4: `n,a,f,c,r` check,
+  nr, nm, no.
+- Groups: t time_embedder+endpoint_time_embedder; n = nr (norm1/norm2 RMSNorm) + nm (adaln_proj and
+  the scale/shift arithmetic) + no (norm_out); a attn; f ff; p proj_out; c context_embedder +
+  token_refiner; i proj_in + audio_proj_in + audio_proj_out; r (extra) residual stream in bf16.
+- Each arm: forward 1, forward 2 on its own result, and forward 2 on the fp32 reference's forward-2
+  input (file onref-forward01.pt).
+
+Next step: write the scripts, stage, ledger entry, start the chain detached, DUE note.
