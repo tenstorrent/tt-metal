@@ -1,7 +1,7 @@
 #!/bin/bash
 # t1870 decode split: pack the box-side borders of each arm into one small file on the box (float16 device RGB frames,
 # the Y planes, the still mask as bits; nice 19, one thread, under $Q/dsplit only) and bring it to the packet folder.
-# Old use line removed 03:57 PST 12-14: this script pulled from yyz2-d30u08 under its cpu lock; never wait on that lock (restart rule of run 7330). The decode rows come through mkrows1870.sh from yyz2-d26u08, no box lock.
+# Old use line removed 03:52 PST 12-14: this script pulled from yyz2-d30u08 under its cpu lock; never wait on that lock (restart rule of run 7330). The decode rows come through mkrows1870.sh from yyz2-d26u08, no box lock.
 set -u
 R=/home/smarton/fasth3/tt-metal
 BOX=yyz2-d30u08; T=/mnt/raid/smarton/fasth3-d30u08; Q=$T/t1870

@@ -141,13 +141,13 @@ reference 4. `ROWS flash fl decode split:` (after frames 120 and 24).
 Then: box seconds (`bin/fasth3-box-hours add yyz2-d30u08 1870 ...`), `ttp obligation receipt o926`,
 `tp-commit --check`, result.json (waiting on the decode frames, wake_tier standard).
 
-## 03:58 PST 12-14 (run 7330): hand-off state, waiting on the authors' decode
+## 03:52 PST 12-14 (run 7330): hand-off state, waiting on the authors' decode
 
 Sent to ltx-rt-mac this run (all as `ttp note --reply <id>`; `--to ltx-rt-mac` is refused, the project is on
 another machine): label correction a9959e51b0a4655e (reply to 754ad82f77b7df73, thread 3c373ad3c8779f4c);
 `ROWS flash fl voice` 1/2 2a54f46cc73c14e7 and 2/2 6f76184cd3b8c7c1, packet path f23e6e41a4687126, constructed
 reference timing 902b9b5519b45f6f (replies to 95813a398c618a3c). Texts: note-*.txt here and in the packet's reads/.
-Packet: README.md, reads/READS.md (the read rows and the look), SHA256SUMS rebuilt 03:58 PST (17 arm files of later
+Packet: README.md, reads/READS.md (the read rows and the look), SHA256SUMS rebuilt 03:52 PST (17 arm files of later
 forwards still on their way through pull1870c, a detached copy of run 7312).
 Box seconds of the five device jobs are booked (fasth3-box-hours report shows them). Obligation o926 reads
 `received` already; my part holds (render on yyz2-d26u08; nothing of this task runs on yyz2-d30u08).
