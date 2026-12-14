@@ -121,7 +121,8 @@ pytest models/experimental/ops/quasar/tests/oft_ops/ -m emulator -v
     its bfloat16 weights do not fit in one core's L1.
   - `TTNN_GRAPH_OPS_BF8_AS_MXFP8R=1` / `TTNN_GRAPH_OPS_BF8_AS_MXFP8P=1`: MXFP8R (`ttnn.mxfp8_e5m2`)
     or MXFP8P (`ttnn.mxfp8_e4m3`), weights included. The max_pool2d stem cases are expected
-    failures here: Quasar pool2d rejects MX input, and its DRAM-slice path can't write MX output.
+    failures here on WH/BH in addition to Quasar: Quasar pool2d rejects MX input and its
+    DRAM-slice path can't write MX output, and WH/BH have no MX formats at all.
 
   With no switch set, those cases are expected failures on Quasar. The switches also apply on
   Wormhole / Blackhole.

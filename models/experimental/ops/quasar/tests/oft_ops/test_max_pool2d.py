@@ -49,7 +49,7 @@ def test_max_pool2d_stem(ttnn_mesh_device, reset_seeds, c, h, hw):
     U.xfail_bf8_on_quasar("bfp8")
     bfp8 = U.bf8_dtype("bfp8")
     if bfp8 in (ttnn.mxfp8_e5m2, ttnn.mxfp8_e4m3):
-        U.xfail_on_quasar("Quasar pool2d does not take MX input; run it with TTNN_GRAPH_OPS_BF8_AS_BF16")
+        pytest.xfail("max_pool2d does not take MX input; run it with TTNN_GRAPH_OPS_BF8_AS_BF16")
     mesh = ttnn_mesh_device
     w = hw
     x_nhwc = U.torch_rand((1, h, w, c))
@@ -146,9 +146,7 @@ def test_max_pool2d_stem_dram_sliced(ttnn_mesh_device, reset_seeds, c, h, hw, nu
     bfp8 = U.bf8_dtype("bfp8")
     if bfp8 in (ttnn.mxfp8_e5m2, ttnn.mxfp8_e4m3):
         # The DRAM-slice path asks for a per-value size, which MX formats don't have.
-        U.xfail_on_quasar(
-            "Quasar max_pool2d DRAM slicing can't write MX output; run it with TTNN_GRAPH_OPS_BF8_AS_BF16"
-        )
+        pytest.xfail("max_pool2d DRAM slicing can't write MX output; run it with TTNN_GRAPH_OPS_BF8_AS_BF16")
     mesh = ttnn_mesh_device
     w = hw
     x_nhwc = U.torch_rand((1, h, w, c))
