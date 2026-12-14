@@ -315,3 +315,40 @@ Next steps, in order:
 3. Judge `RULE-1783-fullsound.txt` lines 9-13; copy wavs and clips to
    `/home/smarton/fasth3/private/split-voice/`; notes `ROWS split + voice full-sound:` and
    `FASTEST voice-holding:`; hand-off (no_push unless every line holds).
+
+## State at 16:20 PST 12-13: every job and read of the 15:10 PST order is done; only the hand-off is left
+
+Results (10 s, 1344x768, seeds 42 / 43 / 44, yyz2-d30u08, tree 3eac3ce13fc9 for jobs 5 and 6):
+- Rows: `/home/smarton/fasth3/data/split-voice/rows/SECONDS-sv5.md`, `rows/LIKENESS-sv5.md`, `rows/sound5.json`;
+  pairs and wavs: `/home/smarton/fasth3/private/split-voice/sv5` (54 files) and `sv6` (12 files).
+- Voice (line 0.68 on 3 of 3), the clip's own sound with full-sound:
+  served 2 + 2 (AF) man 0.312 / 0.563 / 0.376, woman 0.529 / 0.497 / 0.442: 0 of 3 on both scenes.
+  card 2 + 2 (D1F) man 0.769 / 0.781 / 0.784 (3 of 3), woman 0.748 / 0.722 / 0.665 (2 of 3, seed 44 under by 0.015).
+  card 3 + 2 (D2F) man 0.784 / 0.810 / 0.775 (3 of 3), woman 0.692 / 0.702 / 0.670 (2 of 3, under by 0.010).
+  served one pass 6 (C6) 0.723 / 0.532 / 0.620, one pass 8 (C8) 0.630 / 0.508 / 0.638: more forwards do not bring
+  the voice on the served file. It is the file, not the forwards.
+- Seconds (mean): AF man 8.70 and woman 8.40 (host load 60 and 54: marked, not taken again); D1F man 8.14, woman 8.25;
+  D2F 8.87 / 8.86; C6 13.56; C8 17.49; beside A 8.04, D1 8.05, D2 8.81, C 9.83, B (plain 2 + 2) 7.71.
+  The lever itself costs at most 0.06-0.09 s.
+- Speech: every clip has the line. Man scene: full-sound tracks go on with made-up words after the line to about
+  9.5 s (as one-pass clips do on 2 of 3 seeds); first-pass tracks of the 2 + 2 arms stop at the line.
+- Sound: own tracks 0.7-5.1 LU quieter than the first-pass tracks, peak 0.63-0.91, nothing clipped.
+  Loudness of C6 and C8 is unread: yyz2-c31u02 is on a machine-wide hold (hold 39) until 23:30 PST.
+- Picture twin: 9 of 9 man-scene clips carry the frames hash of jobs 3 and 4.
+- Verdict by RULE-1783-fullsound.txt: line 9 misses on the served file, so nothing is pushed (`no_push`): a proposal.
+  Fastest setting that holds the voice: the card file at 2 small + 2 full with full-sound, 8.14 s (+0.14 s to 8.0 s),
+  3 of 3 on the man scene, 2 of 3 on the second scene. It needs commit 3eac3ce13fc9 and the card file in serving.
+
+Notes sent: `ROWS split + voice full-sound`, `FASTEST voice-holding`, `LOAD d30u08`, the reply to sulphur's note
+60850f3720b69997 (our note 87b1123a82214691) and `SENT sulphur scorer paths`. Their texts: `scratch/note-*.txt`.
+
+Checks: `ttp checks --target origin/ltx-rt` passed on 6ee80e593523 (4 checks); the ponytail lane passed on the same
+head with two notes to handle before a landing: (1) return the refine pass's sound only when the first stage was
+low-res (or a `shortcut:` comment), (2) one helper for the low-res keyframe block.
+
+Box ledger on yyz2-d30u08: #10016 (tree-264031bf5552) and #10068 (tree-3eac3ce13fc9) stay open with their end dates;
+a follow-up job reuses #10068.
+
+Left: `ttp obligation progress o874`, `tp-commit --check`, result.json in the run folder (status done, no_push).
+Open points for follow-ups: card one pass 6 on the second scene (the ceiling for seed 44), AF seconds on a calm host,
+loudness of C6 and C8 after the hold.
