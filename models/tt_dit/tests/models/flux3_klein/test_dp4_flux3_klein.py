@@ -79,6 +79,7 @@ def test_proj_out_fuses_its_reduce_scatter_on_a_ring_tp_axis_or_a_tabled_pair(
         sequence_parallel=SimpleNamespace(factor=mesh_shape[1 - tp_axis]),
     )
 
+    device = SimpleNamespace(compute_with_storage_grid_size=lambda: ttnn.CoreCoord(12, 10))
     block = SimpleNamespace(
         norm=lambda x, **kwargs: x,
         attn=SimpleNamespace(forward=lambda **kwargs: ("attn", None)),
@@ -87,10 +88,10 @@ def test_proj_out_fuses_its_reduce_scatter_on_a_ring_tp_axis_or_a_tabled_pair(
         _linear1=False,
         _ccl_manager=_ccl(mesh_shape),
         _parallel_config=parallel,
-        _mesh_device=SimpleNamespace(compute_with_storage_grid_size=lambda: ttnn.CoreCoord(12, 10)),
+        _mesh_device=device,
         _gather_once_blocks=lambda rows: None,
         pair_proj_out_mmrs_config=Flux3KleinTransformerBlock.pair_proj_out_mmrs_config.fget(
-            SimpleNamespace(_parallel_config=parallel)
+            SimpleNamespace(_parallel_config=parallel, _mesh_device=device)
         ),
     )
     monkeypatch.setattr(ttnn, "unsqueeze", lambda x, dim: x)
@@ -99,6 +100,16 @@ def test_proj_out_fuses_its_reduce_scatter_on_a_ring_tp_axis_or_a_tabled_pair(
     x = SimpleNamespace(padded_shape=(1, 1024, 768), shape=(1, 1024, 768))
     Flux3KleinTransformerBlock.forward(block, x, rope=None, mod=("shift", "scale", "gate"), logical_length=1024)
     assert used == [path]
+
+
+@pytest.mark.parametrize("grid_x", [12, 11])
+def test_pair_proj_out_grid_fits_the_device(grid_x) -> None:
+    parallel = SimpleNamespace(tensor_parallel=SimpleNamespace(factor=2), sequence_parallel=SimpleNamespace(factor=2))
+    device = SimpleNamespace(compute_with_storage_grid_size=lambda: ttnn.CoreCoord(grid_x, 10))
+    config = Flux3KleinTransformerBlock.pair_proj_out_mmrs_config.fget(
+        SimpleNamespace(_parallel_config=parallel, _mesh_device=device)
+    )
+    assert config.compute_with_storage_grid_size.x == grid_x
 
 
 @pytest.mark.parametrize(("mesh_shape", "tp_axis", "fused"), [((4, 8), 0, True), ((4, 2), 1, False), ((2, 2), 1, True)])

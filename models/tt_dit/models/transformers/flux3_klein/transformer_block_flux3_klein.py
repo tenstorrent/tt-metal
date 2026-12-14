@@ -471,4 +471,12 @@ class Flux3KleinTransformerBlock(Module):
     def pair_proj_out_mmrs_config(self) -> FusedMMRSConfig | None:
         """The fused proj_out's config on a TP pair without wrap-around, None where proj_out stays unfused."""
         parallel = self._parallel_config
-        return PAIR_PROJ_OUT_MMRS_CONFIGS.get((parallel.sequence_parallel.factor, parallel.tensor_parallel.factor))
+        config = PAIR_PROJ_OUT_MMRS_CONFIGS.get((parallel.sequence_parallel.factor, parallel.tensor_parallel.factor))
+        if config is None:
+            return None
+        # the table's grid has 12 columns; a die with fewer worker columns (11 x 10) takes the ones it has
+        full, grid = self._mesh_device.compute_with_storage_grid_size(), config.compute_with_storage_grid_size
+        if grid.x > full.x or grid.y > full.y:
+            clamped = ttnn.CoreCoord(min(grid.x, full.x), min(grid.y, full.y))
+            config = config._replace(compute_with_storage_grid_size=clamped)
+        return config
