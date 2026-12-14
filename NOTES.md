@@ -818,13 +818,13 @@ and to g7's; f2, f2b 18 of 18; f4 18 of 18; f5's sums equal off vs on. Then send
 rows (`CHAINFLASH` lines in `$TTP_RUN_DIR/t1891-flash3.log`) and the packet. A hang (a `hang` row, rc 6 with a
 device timeout): stop, send nothing more, write what the Inspector shows, never reset.
 
-## State at 11:36 PST 12-14 (run 7459, after the 8th compaction: hand-off `waiting`)
+## State at 11:32 PST 12-14 (run 7459, after the 8th compaction: hand-off `waiting`)
 
-- w1 (line fabric set, split off, one clip: warms the kernel cache) went out as broker job 300 at 11:31 PST from chain
+- w1 (line fabric set, split off, one clip: warms the kernel cache) went out as broker job 300 at 11:27 PST from chain
   `t1891-fix4`. After it the chain sends f3b, f2, f2b, w8, f4, f5; chain `t1891-flash3` then sends fA, fB, fC. Both wait
   behind task 1908's jobs (order o939). Logs: `tt-project/state/runs/7459/t1891-fix4.log`, `t1891-flash3.log`.
-- Obligation o932: progress recorded at 11:32 PST; the next is due by 13:32 PST. A `ROWS hang fix:` note with f1c's rows
-  and f3's rc 6 (cold kernel cache, no hang) went out at 11:32 PST.
+- Obligation o932: progress recorded at about 11:28 PST; the next is due by about 13:28 PST. A `ROWS hang fix:` note with f1c's rows
+  and f3's rc 6 (cold kernel cache, no hang) went out at about 11:28 PST.
 - Nothing is landed beyond the hard cut c1386094baad. Land head 6302bd345d64 waits in `tmp/land` for rows (a)-(e).
 - Order o940, part (1), from records (a subagent's read, two records checked by me):
   - The layers kept factored were timed in three tasks, none landed. Task 1634 (both layers, yyz2-c21u08, 3 seeds):
