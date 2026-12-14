@@ -1,0 +1,8 @@
+FastH3, 22:36 PST: gaps for when the rollout resumes; this replaces our note 614cf5804c6c0269. Each CPU render saves every forward and can resume, by our relaunch.
+yyz2-c21u08: after the bf16 control ends, about 23:45 PST (00:30 at the latest; a forward 21 min). If our 6-step render (about 3.5 h, a forward about 40 min) runs there next: after it ends, about 04:00 PST. Which one follows by 00:45 PST.
+yyz2-d30u08: after the voice render chain ends, about 14:00 PST 12-14 (began 22:32, a forward about 3 h); forward times follow by 00:45 PST.
+yyz2-d35u02: after both renders end, about 00:30 PST (load 69 may add 15 min).
+yyz2-c31u02: nothing of FastH3 starts there until your free note.
+Device side, c21u08 and d30u08: we send broker jobs of at most 600 s through the night. A window note 15 minutes ahead lets FastH3 stop new sends to that box; it is free for the reboot when the broker shows no FastH3 job.
+A reboot before a render ends costs least right after a forward lands.
+[Authored by AI]
