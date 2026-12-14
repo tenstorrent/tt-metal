@@ -22,7 +22,6 @@ namespace hal::sync
 /**
  * @brief Select which RISC MMIO <-> Tensix resource classes TTSync tracks for the calling TRISC.
  *
- * Values are active-high disable masks for TENSIX_TRISC_SYNC[TRISC_ID] (bit 4 always cleared).
  * @note GPR-only tracking is omitted because a stalled GPR access can strand untracked shadow CFG writes.
  */
 enum class Track : std::uint8_t
@@ -83,9 +82,8 @@ inline constexpr Resource operator&(const Resource lhs, const Resource rhs)
 /**
  * @brief Bitmask of Tensix execution units reported by CSR tensix_busy_status (0xBC1).
  *
- * With TENSIX_CSR_CONFIG.RawBusyStatus == 0 (hardware reset default), bits [0..10] report the
- * issuing TRISC's pending issue-queue + executing units and bits [11..21] report the OR-reduction
- * across all four TRISCs in the NEO core.
+ * Local flags (Replay..Fpu) report this TRISC's queued and executing work; Global* flags report
+ * the union across all four TRISCs in the NEO core (assuming default RawBusyStatus == 0).
  */
 enum class BusyUnit : std::uint32_t
 {
@@ -130,10 +128,12 @@ inline constexpr BusyUnit operator&(const BusyUnit lhs, const BusyUnit rhs)
 namespace detail
 {
 
-inline constexpr std::uint32_t MutexCount           = 6u;
 inline constexpr std::uint32_t CoprocessorDoneCheck = 1u;
 inline constexpr std::uint32_t MopExpanderDoneCheck = 2u;
 inline constexpr std::uint8_t MaxLingerCycles       = 4u;
+inline constexpr std::uint32_t MutexCount           = 6u;
+inline constexpr std::uint32_t SemaphoreCount       = 32u;
+inline constexpr std::uint32_t SemaphoreMaxValue    = 15u;
 
 constexpr bool is_valid(const Track tracks)
 {
@@ -154,6 +154,26 @@ constexpr bool is_valid(const BusyUnit units)
 {
     const std::uint32_t raw = hal::to_underlying(units);
     return raw != 0u && raw <= hal::to_underlying(BusyUnit::All);
+}
+
+constexpr std::uint8_t semaphore_bank(const std::uint32_t index)
+{
+    return static_cast<std::uint8_t>(index >> 3u);
+}
+
+constexpr std::uint8_t semaphore_bit(const std::uint32_t index)
+{
+    return static_cast<std::uint8_t>(1u << (index & 7u));
+}
+
+constexpr std::uint32_t single_semaphore_index(const std::uint8_t bank, const std::uint8_t mask)
+{
+    std::uint32_t bit = 0u;
+    while (((mask >> bit) & 1u) == 0u)
+    {
+        ++bit;
+    }
+    return static_cast<std::uint32_t>(bank) * 8u + bit;
 }
 
 } // namespace detail
@@ -217,6 +237,165 @@ public:
 /** @brief Mutex handle `mutex<0..5>`. */
 template <std::uint32_t Id>
 inline constexpr MutexHandle<Id> mutex {};
+
+/**
+ * @brief Zero-size handle to one or more same-bank Quasar local semaphores (`semaphore<0..31>`).
+ *
+ * Combine same-bank handles with `|` (e.g. `(semaphore<0> | semaphore<1>).post()`). Single-semaphore
+ * handles also provide @ref mmio for RISC PC-buffer MMIO access.
+ *
+ * @tparam Bank: Bank of eight (`0..3`).
+ * @tparam Mask: Non-zero 8-bit bitmask within @p Bank.
+ * @note Initialize each semaphore with `init` before posting, getting, or waiting on it; accessing
+ *       an uninitialized semaphore raises a hardware semaphore error.
+ * @note Tensix SEMPOST/SEMGET execute at issue: ordering them after earlier Tensix engine work requires
+ *       a preceding STALLWAIT that blocks the Sync unit.
+ */
+template <std::uint8_t Bank, std::uint8_t Mask>
+class SemaphoreHandle
+{
+    static_assert(Bank < 4u && Mask != 0u, "Quasar semaphore bank must be in [0, 3] with a non-zero mask");
+
+public:
+    /** @brief Encode SEMINIT / SEMPOST / SEMGET for this semaphore set without issuing them. */
+    class Operations
+    {
+    public:
+        /**
+         * @brief Encode SEMINIT without issuing it.
+         *
+         * @param initial Initial 4-bit count; must satisfy `0 <= initial <= maximum <= 15`.
+         * @param maximum Maximum 4-bit count; must satisfy `0 <= initial <= maximum <= 15`.
+         */
+        constexpr __attribute__((always_inline)) hal::Operation init(const std::uint32_t initial, const std::uint32_t maximum) const
+        {
+            hal::detail::require(initial <= hal::sync::detail::SemaphoreMaxValue, "SEMINIT initial value must fit in four bits");
+            hal::detail::require(maximum <= hal::sync::detail::SemaphoreMaxValue, "SEMINIT maximum value must fit in four bits");
+            hal::detail::require(initial <= maximum, "SEMINIT initial value must not exceed the maximum");
+            return hal::detail::make_operation(TT_OP_SEMINIT(maximum, initial, static_cast<std::uint32_t>(Bank), static_cast<std::uint32_t>(Mask)));
+        }
+
+        /** @brief Encode SEMPOST without issuing it. */
+        constexpr hal::Operation post() const
+        {
+            return hal::detail::make_operation(TT_OP_SEMPOST(static_cast<std::uint32_t>(Bank), static_cast<std::uint32_t>(Mask)));
+        }
+
+        /** @brief Encode SEMGET without issuing it. */
+        constexpr hal::Operation get() const
+        {
+            return hal::detail::make_operation(TT_OP_SEMGET(static_cast<std::uint32_t>(Bank), static_cast<std::uint32_t>(Mask)));
+        }
+    };
+
+    /**
+     * @brief RISC PC-buffer MMIO view for a single semaphore (`semaphore<0..31>`).
+     *
+     * @note Posting at the SEMINIT maximum or getting at zero holds the write pending and blocks this
+     *       TRISC's next PC-buffer MMIO access until a peer clears the condition.
+     */
+    class Mmio
+    {
+        static_assert((Mask & (Mask - 1u)) == 0u, "MMIO semaphore access requires a single semaphore");
+        static constexpr std::uint32_t Index = hal::sync::detail::single_semaphore_index(Bank, Mask);
+
+    public:
+        /** @brief Increment this semaphore atomically through the RISC PC-buffer MMIO window. */
+        inline __attribute__((always_inline)) void post() const
+        {
+            ckernel::pc_buf_base[ckernel::PC_BUF_SEMAPHORE_BASE + Index] = 0u; // LSB clear selects SEMPOST.
+        }
+
+        /** @brief Decrement this semaphore atomically through the RISC PC-buffer MMIO window. */
+        inline __attribute__((always_inline)) void get() const
+        {
+            ckernel::pc_buf_base[ckernel::PC_BUF_SEMAPHORE_BASE + Index] = 1u; // LSB set selects SEMGET.
+        }
+
+        /**
+         * @brief Read this semaphore's 4-bit value `[0, 15]` through the RISC PC-buffer MMIO window.
+         *
+         * Waits for the read to complete before returning, so back-to-back calls are safe.
+         *
+         * @note Not ordered after this thread's own queued Tensix SEMPOST/SEMGET instructions; settle
+         *       with `hal::sync::wait::unit_idle<BusyUnit::Sync>()` first (`wait::thread_idle()` is
+         *       not sufficient).
+         */
+        [[nodiscard]] inline __attribute__((always_inline)) std::uint8_t read() const
+        {
+            return static_cast<std::uint8_t>(hal::detail::load_blocking(&ckernel::pc_buf_base[ckernel::PC_BUF_SEMAPHORE_BASE + Index]));
+        }
+    };
+
+    /** @brief Return an encoding view for this semaphore set. */
+    constexpr Operations operation() const
+    {
+        return {};
+    }
+
+    /** @brief Return a RISC PC-buffer MMIO view (single-semaphore handles only). */
+    constexpr Mmio mmio() const
+    {
+        return {};
+    }
+
+    /**
+     * @brief Initialize the selected semaphore(s) through Tensix (SEMINIT).
+     *
+     * @note MMIO has no equivalent to SEMINIT.
+     */
+    inline __attribute__((always_inline)) void init(const std::uint32_t initial, const std::uint32_t maximum) const
+    {
+        hal::run(Operations {}.init(initial, maximum));
+    }
+
+    /**
+     * @brief Increment the selected semaphore(s) atomically through Tensix (SEMPOST).
+     *
+     * @note If any selected semaphore is already at its SEMINIT maximum, the Sync unit stalls this
+     *       Tensix thread's subsequent instructions (not the RISC) until a get makes room.
+     */
+    inline __attribute__((always_inline)) void post() const
+    {
+        hal::detail::run_immediate<Operations {}.post()>();
+    }
+
+    /**
+     * @brief Decrement the selected semaphore(s) atomically through Tensix (SEMGET).
+     *
+     * @note If any selected semaphore is zero, the Sync unit stalls this Tensix thread's subsequent
+     *       instructions (not the RISC) until a post arrives.
+     */
+    inline __attribute__((always_inline)) void get() const
+    {
+        hal::detail::run_immediate<Operations {}.get()>();
+    }
+};
+
+/** @brief Combine two same-bank semaphore handles into one multi-semaphore handle. */
+template <std::uint8_t BankL, std::uint8_t MaskL, std::uint8_t BankR, std::uint8_t MaskR>
+constexpr SemaphoreHandle<BankL, static_cast<std::uint8_t>(MaskL | MaskR)> operator|(SemaphoreHandle<BankL, MaskL>, SemaphoreHandle<BankR, MaskR>)
+{
+    static_assert(BankL == BankR, "Multi-semaphore operations must select semaphores in the same bank of 8");
+    return {};
+}
+
+namespace detail
+{
+template <std::uint32_t Id>
+struct MakeSemaphoreHandle
+{
+    static_assert(Id < SemaphoreCount, "Quasar semaphore index must be in [0, 31]");
+    static constexpr bool Valid        = Id < SemaphoreCount;
+    static constexpr std::uint8_t Bank = Valid ? semaphore_bank(Id) : 0u;
+    static constexpr std::uint8_t Mask = Valid ? semaphore_bit(Id) : 1u;
+    using Type                         = SemaphoreHandle<Bank, Mask>;
+};
+} // namespace detail
+
+/** @brief Single-semaphore handle `semaphore<0..31>` (combine same-bank handles with `|`). */
+template <std::uint32_t Id>
+inline constexpr typename detail::MakeSemaphoreHandle<Id>::Type semaphore {};
 
 namespace fence
 {
@@ -303,7 +482,7 @@ inline __attribute__((always_inline)) void set_tracking()
 /**
  * @brief Declare persistent per-thread TTSync resources for one instruction class (RESOURCEDECL).
  *
- * LingerCycles in [0, 4] sets consecutive post-MMIO stall delay cycles via mask (1 << LingerCycles) - 1.
+ * @tparam LingerCycles Number of stall-delay cycles after an MMIO access, in [0, 4].
  * @note MOP/REPLAY expansions inherit their parent class. Consumed at the TRISC->TTSync boundary
  *       (no effect inside MOP or replay buffers), so not exposed as a hal::Operation.
  */
@@ -318,5 +497,49 @@ inline __attribute__((always_inline)) void declare()
 }
 
 } // namespace ttsync
+
+/**
+ * @brief Exchange 32-bit values between the four compute TRISCs (Unpack, Math, Pack, Sfpu) in a NEO core.
+ *
+ * Reads block until a value arrives; writes backpressure while the peer mailbox is full.
+ * Peers must be valid threads other than the calling TRISC (self-loopback / hal::CurrentThread
+ * is rejected at compile time).
+ */
+namespace mailbox
+{
+
+namespace detail
+{
+template <hal::Thread Peer>
+constexpr std::uint8_t peer_index()
+{
+    static_assert(hal::is_valid(Peer), "mailbox peer must be a valid TRISC thread (Unpack, Math, Pack, or Sfpu)");
+    static_assert(Peer != hal::CurrentThread, "mailbox self-loopback is not valid for inter-thread sync");
+    return hal::to_underlying(Peer);
+}
+} // namespace detail
+
+/** @brief Send a value to peer TRISC To, backpressuring while the peer mailbox is full. */
+template <hal::Thread To>
+inline __attribute__((always_inline)) void write(const std::uint32_t value)
+{
+    ckernel::mailbox_base[detail::peer_index<To>()][0] = value;
+}
+
+/** @brief Take the next value sent by peer TRISC From, blocking until one arrives. */
+template <hal::Thread From>
+[[nodiscard]] inline __attribute__((always_inline)) std::uint32_t read()
+{
+    return hal::detail::load_blocking(&ckernel::mailbox_base[detail::peer_index<From>()][0]);
+}
+
+/** @brief Return whether peer TRISC From has sent an unread value, without waiting. */
+template <hal::Thread From>
+[[nodiscard]] inline __attribute__((always_inline)) bool has_data()
+{
+    return ckernel::mailbox_base[detail::peer_index<From>()][1] > 0;
+}
+
+} // namespace mailbox
 
 } // namespace hal::sync
