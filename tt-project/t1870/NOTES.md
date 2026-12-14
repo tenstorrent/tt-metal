@@ -140,3 +140,28 @@ Notes still owed to ltx-rt-mac (<= 1000 chars, time from date, end with the AI t
 reference 4. `ROWS flash fl decode split:` (after frames 120 and 24).
 Then: box seconds (`bin/fasth3-box-hours add yyz2-d30u08 1870 ...`), `ttp obligation receipt o926`,
 `tp-commit --check`, result.json (waiting on the decode frames, wake_tier standard).
+
+## 03:58 PST 12-14 (run 7330): hand-off state, waiting on the authors' decode
+
+Sent to ltx-rt-mac this run (all as `ttp note --reply <id>`; `--to ltx-rt-mac` is refused, the project is on
+another machine): label correction a9959e51b0a4655e (reply to 754ad82f77b7df73, thread 3c373ad3c8779f4c);
+`ROWS flash fl voice` 1/2 2a54f46cc73c14e7 and 2/2 6f76184cd3b8c7c1, packet path f23e6e41a4687126, constructed
+reference timing 902b9b5519b45f6f (replies to 95813a398c618a3c). Texts: note-*.txt here and in the packet's reads/.
+Packet: README.md, reads/READS.md (the read rows and the look), SHA256SUMS rebuilt 03:58 PST (17 arm files of later
+forwards still on their way through pull1870c, a detached copy of run 7312).
+Box seconds of the five device jobs are booked (fasth3-box-hours report shows them). Obligation o926 reads
+`received` already; my part holds (render on yyz2-d26u08; nothing of this task runs on yyz2-d30u08).
+
+Still owed: `ROWS flash fl decode split:` (by 08:00 PST) and, much later, the constructed reference's rows.
+
+Exact next step (the wake, probe `bash tt-project/t1870/probe-dsplit.sh`):
+1. `timeout 230 bash tt-project/t1870/mkrows1870.sh` (pulls from yyz2-d26u08 by `ttp copy`, no lock), read
+   `ROWS-decode-split.md`, judge by the reading rule (tt-project/t1883/RULE.txt), fix `note-decode-split.txt` to
+   <= 960 characters, send it with `ttp note --reply 754ad82f77b7df73 "<text>"`.
+   Decode pace at 03:49 PST: 28 units (one chunk) in 2570 s; frame 120 about 04:32 PST, frame 24 about 05:15 PST.
+2. Stop the decode: on yyz2-d26u08 `ps -o args -p 3577752` must name dsplit1870.py, then `kill 3577752`.
+3. `ttp detach --check tt-project/state/runs/7312/pull1870c.rc`; when it ended, `python3 -I
+   tt-project/t1870/gen1870.py --all`; a failed pull: `ttp detach pull1870d -- bash tt-project/t1870/pull1870.sh`.
+4. Then wait on the constructed reference: good end is `/home/smarton/fasth3-t1870/ref-flv-s42/FORWARDS-DONE`
+   on yyz2-d26u08 and `upd.rc` holding 0; bring-back and compare commands are in CPU-REF-RUN.md; rows go out as
+   `ROWS flash fl voice cpu ref:` labelled "constructed reference".

@@ -1,0 +1,10 @@
+ROWS flash fl voice 1/2 (03:46 PST 12-14, FastH3 task 1870): luma lines are read on raw clips; the serving host corrects them for users. Flash at ltx-rt bd5ff4ccf50e, hedgehog first + last, seed 42, 10 s 1344x768. v6/v4 = voice at 6/4 forwards, t6/t4 = twins without it, p6 = FastH3's own prompt-form arm (not the served case).
+Both pictures held at 6 and 4 forwards: yes.
+arm | f0 PSNR RGB dB | last PSNR Y dB | luma vs first picture f0/f8/f24/f120 | last luma vs last picture
+v6 | 32.9 | 33.5 | -1.3/-4.8/-5.6/-6.8 | -2.9
+t6 | 34.2 | 34.1 | -1.4/-3.7/-3.8/-5.5 | -3.1
+v4 | 32.5 | 33.5 | -1.4/-4.8/-5.4/-7.0 | -2.7
+t4 | 33.5 | 33.6 | -1.8/-5.0/-5.1/-5.6 | -3.5
+p6 | 32.9 | 33.6 | -1.3/-4.9/-5.6/-6.7 | -2.8
+Luma: stored Y levels (x1.164 = full range), still pixels, raw frames.
+On a look: no cut, flash or seam. Eyes open at frame 2 in v6/v4/p6. One-frame pose jumps in the twins: t6 at 214->215, t4 at 122->123; t4's rabbit face smears at 212-218. v4: slow camera push-in. [Authored by AI]
