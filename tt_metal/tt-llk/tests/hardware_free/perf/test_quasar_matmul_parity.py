@@ -12,7 +12,7 @@ import torch
 from helpers.format_config import DataFormat
 from helpers.golden_generators import MatmulGolden
 from helpers.llk_params import DestAccumulation, MathFidelity, Transpose
-from helpers.matmul_sweep import matmul_fits_l1
+from helpers.matmul_sweep import matmul_fits_l1, matmul_tile_count
 
 ROOT = Path(cmp.__file__).resolve().parent
 
@@ -158,8 +158,9 @@ def test_math_family_has_real_transpose_tiny_and_repeated_handoff_coverage():
 
 
 def test_tile_count_multiplies_repeated_work_not_internal_dest_partitioning():
-    assert _quasar().matmul_perf_tile_count(8, 1, 4) == 32
-    assert _quasar().matmul_perf_tile_count(8, 1, 4, repeat_blocks=4) == 128
+    assert matmul_tile_count(8, 1, 4) == 32
+    assert matmul_tile_count(8, 1, 4, num_blocks=4) == 128
+    assert _quasar().matmul_tile_count is matmul_tile_count
 
 
 def test_bfloat16_dest_golden_rounds_between_k_tiles():

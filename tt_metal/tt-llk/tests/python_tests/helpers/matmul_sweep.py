@@ -19,6 +19,16 @@ from helpers.param_config import get_max_dst_index, max_dest_tiles
 from helpers.stimuli_config import StimuliConfig
 
 
+def matmul_tile_count(rt_dim, ct_dim, kt_dim, num_blocks=1):
+    """The ``TILE_COUNT`` divisor of every matmul perf test: tile multiply-accumulates.
+
+    One per output tile per K step, times the independent repeated outputs
+    (``num_blocks``, 1 outside the Dest hand-off rows). The count of output tiles
+    alone is ``TileDimensions.output_tile_cnt``; do not pass it as ``TILE_COUNT``.
+    """
+    return rt_dim * ct_dim * kt_dim * num_blocks
+
+
 # =========================
 # Configuration Classes
 # =========================
@@ -30,7 +40,6 @@ class TileDimensions:
     rt_dim: int
     ct_dim: int
     kt_dim: int
-    tile_cnt: int
     tile_cnt_in0: int
     tile_cnt_in1: int
     output_tile_cnt: int
@@ -445,7 +454,6 @@ def generate_tile_dims(
         rt_dim=rt_dim,
         ct_dim=ct_dim,
         kt_dim=kt_dim,
-        tile_cnt=output_tile_cnt,
         tile_cnt_in0=(input0_dims[0] * input0_dims[1]) // (32 * 32),
         tile_cnt_in1=(input1_dims[0] * input1_dims[1]) // (32 * 32),
         output_tile_cnt=output_tile_cnt,
@@ -600,7 +608,7 @@ def sweep_matmul(
                         max_dst_index = get_max_dst_index(
                             dest_sync,
                             dest_acc == DestAccumulation.Yes,
-                            tile_dims.tile_cnt,
+                            tile_dims.output_tile_cnt,
                         )
 
                         face_layout_config_sweep = generate_face_layout_config_sweep(
@@ -704,7 +712,7 @@ def sweep_tiny_tiles_matmul(
             max_dst_index = get_max_dst_index(
                 config["dest_sync"],
                 config["dest_acc"] == DestAccumulation.Yes,
-                tile_dims.tile_cnt,
+                tile_dims.output_tile_cnt,
             )
             max_dst_indices = [0]
             if math_matmul and max_dst_index != 0:

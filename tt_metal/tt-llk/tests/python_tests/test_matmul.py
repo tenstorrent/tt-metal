@@ -41,6 +41,7 @@ from helpers.matmul_sweep import (
     matmul_config_columns,
     matmul_config_from_axes,
     matmul_fits_l1,
+    matmul_tile_count,
     sweep_matmul,
     sweep_matmul_tile_shape_pairs,
     sweep_tiny_tiles_matmul,
@@ -216,7 +217,11 @@ def test_matmul(
             PERF_RUN_TYPE(PerfRunType.L1_TO_L1),
         ],
         runtimes=[
-            TILE_COUNT(matmul_dims.rt_dim * matmul_dims.ct_dim * matmul_dims.kt_dim),
+            TILE_COUNT(
+                matmul_tile_count(
+                    matmul_dims.rt_dim, matmul_dims.ct_dim, matmul_dims.kt_dim
+                )
+            ),
             UNPACK_TRANS_WITHIN_FACE(Transpose.No),
             NUM_TILES_IN_BLOCK(matmul_dims.rt_dim * matmul_dims.ct_dim),
             CRK_TILE_DIMM(matmul_dims.ct_dim, matmul_dims.rt_dim, matmul_dims.kt_dim),
@@ -572,7 +577,7 @@ def run_math_matmul(
     # (1x32 through 16x32). Skip the 4-block handoff for those windows;
     # restore num_blocks=4 after #53500. Windows that stay in one half,
     # SyncHalf, dest_acc=Yes, and full 32x32 tiles still cover the handoff.
-    num_tiles_in_block = matmul_config.tile_dimensions.tile_cnt
+    num_tiles_in_block = matmul_config.tile_dimensions.output_tile_cnt
     dst_index = matmul_config.dst_index
     half_dest_tiles = DEST_SYNC_TILE_LIMITS[DestSync.Half]
     dest_straddles_half = (
@@ -620,7 +625,14 @@ def run_math_matmul(
                 DEST_INDEX(dst_index),
             ],
             runtimes=[
-                TILE_COUNT(matmul_config.tile_dimensions.tile_cnt),
+                TILE_COUNT(
+                    matmul_tile_count(
+                        matmul_config.tile_dimensions.rt_dim,
+                        matmul_config.tile_dimensions.ct_dim,
+                        matmul_config.tile_dimensions.kt_dim,
+                        num_blocks,
+                    )
+                ),
                 NUM_TILES_IN_BLOCK(num_tiles_in_block),
                 UNPACK_TRANS_WITHIN_FACE(transpose),
                 CRK_TILE_DIMM(
@@ -637,7 +649,8 @@ def run_math_matmul(
                 formats.output_format,
                 tile_count_A=matmul_config.tile_dimensions.tile_cnt_in0,
                 tile_count_B=matmul_config.tile_dimensions.tile_cnt_in1,
-                tile_count_res=matmul_config.tile_dimensions.tile_cnt * num_blocks,
+                tile_count_res=matmul_config.tile_dimensions.output_tile_cnt
+                * num_blocks,
             ),
             dest_acc=matmul_config.dest_acc,
         )

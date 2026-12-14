@@ -39,6 +39,7 @@ from helpers.llk_params import (
 from helpers.matmul_sweep import (
     dest_corner_mn,
     matmul_fits_l1,
+    matmul_tile_count,
     sweep_tiny_tiles_matmul,
 )
 from helpers.param_config import (
@@ -164,11 +165,6 @@ def matmul_stimuli_spec(data_format):
     if data_format.is_integer():
         return StimuliSpec.uniform(low=-127.0, high=127.0)
     return StimuliSpec.uniform(low=0.0, high=1.0)
-
-
-def matmul_perf_tile_count(rt_dim, ct_dim, kt_dim, repeat_blocks=1):
-    """Logical K-step tiles, multiplied only for independent repeated outputs."""
-    return rt_dim * ct_dim * kt_dim * repeat_blocks
 
 
 def matmul_dest_acc_modes(formats):
@@ -930,7 +926,7 @@ def _run_matmul_test(
     ]
     runtimes = [
         CRK_TILE_DIMM(ct_dim, rt_dim, kt_dim),
-        TILE_COUNT(matmul_perf_tile_count(rt_dim, ct_dim, kt_dim, repeat_blocks)),
+        TILE_COUNT(matmul_tile_count(rt_dim, ct_dim, kt_dim, repeat_blocks)),
         NUM_BLOCKS(repeat_blocks),
         NUM_FACES(
             output_shape.total_num_faces(),

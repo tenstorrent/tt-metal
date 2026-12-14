@@ -26,6 +26,7 @@ from helpers.matmul_sweep import (
     matmul_config_columns,
     matmul_config_from_axes,
     matmul_fits_l1,
+    matmul_tile_count,
     mid_fill_rt_ct_pairs,
     skip_matmul_combination,
     sweep_tiny_tiles_matmul,
@@ -181,7 +182,11 @@ def test_perf_matmul(
             NUM_BLOCKS(),
         ],
         runtimes=[
-            TILE_COUNT(matmul_dims.rt_dim * matmul_dims.ct_dim * matmul_dims.kt_dim),
+            TILE_COUNT(
+                matmul_tile_count(
+                    matmul_dims.rt_dim, matmul_dims.ct_dim, matmul_dims.kt_dim
+                )
+            ),
             UNPACK_TRANS_WITHIN_FACE(Transpose.No),
             NUM_TILES_IN_BLOCK(matmul_dims.rt_dim * matmul_dims.ct_dim),
             CRK_TILE_DIMM(matmul_dims.ct_dim, matmul_dims.rt_dim, matmul_dims.kt_dim),
@@ -429,12 +434,6 @@ def test_perf_math_matmul(
     if is_dest_acc_needed(formats) and matmul_config.dest_acc == DestAccumulation.No:
         pytest.skip("Dest accumulation must be enabled for this format")
 
-    variant_tile_count = (
-        matmul_config.tile_dimensions.rt_dim
-        * matmul_config.tile_dimensions.ct_dim
-        * matmul_config.tile_dimensions.kt_dim
-    )
-
     configuration = PerfConfig(
         "sources/matmul_test.cpp",
         formats,
@@ -470,7 +469,14 @@ def test_perf_math_matmul(
         ],
         runtimes=[
             UNPACK_TRANS_WITHIN_FACE(transpose),
-            TILE_COUNT(variant_tile_count * num_blocks),
+            TILE_COUNT(
+                matmul_tile_count(
+                    matmul_config.tile_dimensions.rt_dim,
+                    matmul_config.tile_dimensions.ct_dim,
+                    matmul_config.tile_dimensions.kt_dim,
+                    num_blocks,
+                )
+            ),
             NUM_TILES_IN_BLOCK(
                 matmul_config.tile_dimensions.rt_dim
                 * matmul_config.tile_dimensions.ct_dim
