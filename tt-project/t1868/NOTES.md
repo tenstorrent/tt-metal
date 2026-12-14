@@ -20,16 +20,44 @@
 - $T/t1868/{job.env,watch.sh,r1.sh,jobs/}; $T/t1847/tree-bd5ff4ccf50e (hard links), its tasks/served-sol5d1-bd5ff4ccf50e-a29b7b89691c.env,
   out/t1868r1-served, jobs/t1868r1a. Trees: $T/tree-bd5ff4ccf50e (tip), build $T/build-a29b7b89691c.
 
-## Next (order R2, R3, R4; each `send.sh run yyz2-d30u08 1868 <new tag> 570 ...` with BROKER_BOX_QUIET=1
-## BROKER_BOX_STATE=/home/smarton/fasth3/data/t1868/broker under `ttp detach --step none --idle-ok ...`)
-- R2: own copy of task 1842's job script with Q=$T/t1868/r2 (so task 1842/1862 do not see our arms as done):
-  r2.sh <name> tree-bd5ff4ccf50e a c (6 forwards), then a4 c4 (4 forwards); rows $T/t1868/r2/out/<tree>/<arm>/results.jsonl
-  (wall_s, sections_s, seq, load1, aiclk). On record: 6f twin 14.66 voice 15.98; 4f twin 10.35 voice 11.21.
-- R3: stage /home/smarton/fasth3/data/t1856/stage by hand (kit in git a9c689457069:tt-project/t1856/), 20-token plan
-  r3.procs, `bash $T/bin/job1856.sh run r3a 560 r3a r3.procs`; read with rows1856.py (-at = parent, -ah = tip).
-- R4: copy of tt-project/t1857/box1857.sh as box/box1868r4.sh (tree bd5ff4ccf50e, out $T/t1868/r4/out, watcher), call
-  `box1868r4.sh A-fl`; read with tt-project/t1857/read1857.py.
-- watch.sh: gate on the FIRST warm clip; take a glob of run logs; start counting after the lines already there.
-- Then: rows into /home/smarton/fasth3/private/best-timings/FLASH-LEFT.md and
-  /home/smarton/fasth3/private/audio-ref/STAGE-TABLE-1707.md (marked not clean, with loads), `ROWS clean timing R<n>:`
-  notes, `ttp obligation receipt o926`, result.json (message = the table; no_push).
+
+## Running since 02:54 PST 12-14 (run 7310): chain234 (R2a -> R2b -> R3 if staged -> R4)
+- `tt-project/t1868/chain-r234.sh`, detached as `chain234`: log `tt-project/state/runs/7310/chain234.log`, rc file
+  `tt-project/state/runs/7310/chain234.rc`. retry_when:
+  `/home/smarton/fasth3/tt-metal/tt-project/harness/bin/ttp detach --check /home/smarton/fasth3/tt-metal/tt-project/state/runs/7310/chain234.rc`
+- Tags (send.sh state in /home/smarton/fasth3/data/t1868/broker; a tag already sent is adopted, never sent twice):
+  r2a = `r2.sh t1868r2a tree-bd5ff4ccf50e a c` (Flash 6 forwards, twin then voice), broker job 137;
+  r2b = `... t1868r2b ... a4 c4` (4 forwards); r3a = `r3.sh r3a r3.procs` (only if
+  /home/smarton/fasth3/data/t1868/r3.staged exists when r2b ends); r4a = `box1868r4.sh A-fl` (arms tw s7).
+- R3 staging: `tt-project/t1868/stage-r3.sh`, detached as `stage3` (log and rc in the run folder); it touches the
+  marker only after both sha256 checks pass. If the chain passed R3 unstaged: send it by hand after the chain,
+  `BROKER_BOX_QUIET=1 BROKER_BOX_STATE=/home/smarton/fasth3/data/t1868/broker templates/broker-box/send.sh run
+  yyz2-d30u08 1868 r3a 570 "R3 ..." -- bash /mnt/raid/smarton/fasth3-d30u08/t1868/r3.sh r3a r3.procs`.
+- An R2 or R4 job that ends 7 (stopped on time; done arms are kept): send it again with a new tag (r2c, r4b).
+
+## Reading the rows (K=$T/t1868 on the box; local /home/smarton/fasth3/data/t1868/)
+- Every job: `$K/jobs/<name>.rc`, `<name>.clips` (gate and per-clip load and chip clock; R4: `$K/r4/out/A-fl/marks-<arm>.txt`),
+  QUIET row in `$T/quiet/rows.log` (paused pids, window, loads, clean yes or no).
+- R2: `rsync -a --exclude frames.yuv yyz2-d30u08:$K/r2/out/tree-bd5ff4ccf50e/ /home/smarton/fasth3/data/t1868/r2/`;
+  `<arm>/results.jsonl` kind=timed: wall_s, sections_s, step_end_s, seq [real, padded], load1, aiclk. Arms a (twin 6f),
+  c (voice 6f), a4, c4. Split: `python_env/bin/python -I tt-project/harness/bin/fasth3_ab.py table <results.jsonl>`.
+  On record: 6f twin 14.66, voice 15.98 (+1.33); 4f twin 10.35, voice 11.21 (+0.86).
+- R3: `$T/t1856/out/r3a/results.jsonl` and `$T/jobs/r3a/run-card.log` to /home/smarton/fasth3/data/t1868/r3a/;
+  `git show a9c689457069:tt-project/t1856/rows1856.py | python3 -I - <dir>/results.jsonl` (its `tip` = today's parent
+  dc803793, its `head` = today's tip bd5ff4cc). On record: changed 9.87 against 9.94; table calls 0.070 against 0.132;
+  steady 9.756 / 9.662; between forwards 0.809 / 0.882. Under 0.03 s table saving: say so plainly.
+  Then on the box: `rm -rf $T/t1856/out/r3a/frames; rm -f $T/t1856/out/r3a/*.mp4 $T/t1856/out/r3a/*.wav`.
+- R4: `rsync -a --exclude frames.yuv yyz2-d30u08:$K/r4/out/A-fl/ /home/smarton/fasth3/data/t1868/r4/out/A-fl/`;
+  `python_env/bin/python tt-project/t1857/read1857.py /home/smarton/fasth3/data/t1868/r4/out A-fl tw,s7`.
+  Check `run-<arm>-*.log` for `Cache does not exist` (an adapter weight build of about 503 s would not fit).
+  On record at load 63-66: s7 23.89 / 23.18 / 23.06, tw 13.38 / 12.55 / 12.89.
+
+## Left after the rows
+- `ROWS clean timing R2:` / `R3:` / `R4:` notes (seconds, forwards, padded, box, chip clock, both loads, clean yes or
+  no, paused pids and window, gap to 8.0 s); `ttp obligation progress o926`, at the end `receipt o926`.
+- Rows into /home/smarton/fasth3/private/best-timings/FLASH-LEFT.md (R1, R2) and
+  /home/smarton/fasth3/private/audio-ref/STAGE-TABLE-1707.md (R2-R4), marked not clean where the load says so.
+- Ledger entries for $K/{r2.sh,r3.sh,box1868r4.sh,r2/,r4/,cwd/} and R3's $T/t1856, $T/in/t1856, $T/bin/job1856.sh, $T/jobs/r3a.
+- Finding so far: the kit pauses our 2 renders (load 73 -> 14-28) but other projects' CPU work keeps yyz2-d30u08
+  over 8, so rows read `clean: no`; the seconds still match the record within 0.1 s (device-bound).
+- result.json: `message` = the rows table for the chat; no_push; nothing changed for orders o928 and o929.
