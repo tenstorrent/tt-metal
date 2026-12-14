@@ -52,7 +52,7 @@ time (exit 7) the chain sends the same tag again and the job goes on with the cl
 
 - Detach name `t1918-chain` (pid 1049070 at launch), log and rc in `tt-project/state/runs/7516/`
   (`t1918-chain.log`, `t1918-chain.rc`).
-- retry_when: `/home/smarton/fasth3/tt-metal/tt-project/harness/bin/ttp detach --check /home/smarton/fasth3/tt-metal/tt-project/state/runs/7516/t1918-chain.rc`
+- retry_when (chain launched again 14:11 PST as detach `t1918-chain2`): `/home/smarton/fasth3/tt-metal/tt-project/harness/bin/ttp detach --check /home/smarton/fasth3/tt-metal/tt-project/state/runs/7516/t1918-chain2.rc`; its log is `t1918-chain2.log` beside it.
 - It waits until two reads of the broker's list 40 s apart show no job of task 1916 (at launch: jobs 336 and 340 of
   task 1916 waited), then lints, sends, waits, collects (send.sh books the box-hours row), fetches, runs the reader.
 - Broker job id, once sent: `tt-project/t1918/broker/sc-f6-4.job` (after the end: `.job.last`, `.rec`).
