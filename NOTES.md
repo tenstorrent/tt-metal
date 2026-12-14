@@ -955,3 +955,54 @@ device timeout): stop, send nothing more, write what the Inspector shows, never 
 - Checks on 6bcc62170da2 (`t1891-checks2`) still wait at blx04's load gate (1-min load 40-56, ceiling 24).
 - Next step: unchanged from the 12:30 PST section (read the rows with `sum1891.py f3c f2 f2b f4 f5 w1b` once the chain's
   rc file is there; ROWS note; tell-first note; push; landed note; chainpost; serve file; receipt; Flash packet; second commit).
+
+## State at 12:55 PST (run 7504, hand-off `waiting`)
+
+Clock: the notes of this run carry times 4-7 minutes ahead of the clock (my ROWS and TIME notes say 12:55 PST, they went out
+about 12:49 PST). The times promised in them stand.
+
+- **f2 (broker job 320) was not a hang.** rc 0 after 472 s, 17 of 18 clips, no bad clip; its stop row:
+  `{"arm": "on", "kind": "clips_stop", "before": 17, "left_s": 86, "need_s": 31}`. A clip takes 14.3 s on the line fabric
+  (12.9-13.1 s on ring) and drive1891.py starts a clip only with 95 s left (60 s op limit + 15 + 20). So f2 counts with 17
+  clean clips, each byte-equal by place to f3c and w1b: `SAME {"places": 17, "clips": 21, "frames_unequal": {},
+  "sound_unequal": {}, "voice_rows": {}}`.
+- **Driver changes** (commits 88f5678d3c1f, 5f3aac22fdf4): `job1891.sh` takes `T1891_DL_SLACK` (default 30; 8 gives clip 18
+  room, a hang in it still ends about 25 s before the kit's budget); on the box sha256 c65c3d6b2915d211. `chainfix.sh`: f2
+  counts with 17; f2c and f2b are the two 18-clip line jobs with `T1891_DL_SLACK=8`; f4 (line8k) counts with 17. Both chain
+  scripts wait for task 1908 (`wait1908`: two reads of the broker queue 40 s apart with no job of `/t1908/` running or
+  waiting, a failed ssh read is not a clear read).
+- **Update of about 12:44 PST (message id 6005, 'Task #1908 should not wait in the queue.'):** read both brokers. yyz2-c21u08's
+  queue was empty, but it has no LightX2V reference adapter, no Flash reference weights, no cache leaves and no kernel cache
+  for this tree: staging plus four warm-up jobs take over an hour, the wait on yyz2-d30u08 about 15 minutes. Decision: stay
+  on yyz2-d30u08. Told in note `TIME hang fix:` (device rows about 14:10 PST, at the latest 14:50 PST; fix on ltx-rt about
+  14:50 PST, at the latest 15:40 PST).
+- **Chains running** (detached, run 7504's folder `tt-project/state/runs/7504/`): `t1891-fix8` (log `t1891-fix8.log`, rc
+  `t1891-fix8.rc`): f2c, f2b, w8, w8b, f4, f5, then `CHAINFIX done`; `t1891-flash8` waits for that line, then fA, fB, fC.
+  At 12:53 PST task 1908's broker job 323 ran (c4), nothing queued; f2c goes next. fix7 and flash7 were stopped by me before
+  they sent anything.
+- **Still running from run 7495** (`tt-project/state/runs/7495/t1891-<name>.{log,rc}`): `checks2` (`ttp checks --target
+  origin/ltx-rt` on 6bcc62170da2 in `tmp/land`; waits for a spill host, blx04's load 64 is over the ceiling), `build91`
+  (`fasth3-build --tree 91b739f8f40b`, at [1558/1687] at 12:53 PST, log `/home/smarton/fasth3/data/builds/91b739f8f40b.log`),
+  `stage91` (copies that build to the box as `build-91b739f8f40b`, last line `STAGED build-91b739f8f40b`).
+- **Notes sent this run:** `ROWS hang fix` and `TIME hang fix` (own notes); to the serving project 2e5b45a308775b72 (interim
+  rows) and its correction 5c1e08e4d0917ec2: the "about 12 s" for split off was the COUNT of encodes in
+  `new_voice_encode_s [min, median, max, count]`. Right row: split on with the fix at 4352 B 0.116 s median, 0.12 s max over
+  12 new-voice encodes (broker job 320); unsplit 0.69 s as read at serving; old split at 8192 B 0.11 s. My own split-off
+  row on the line set comes from f5. Obligation o932: progress recorded.
+- **Ring against line:** the update of 12:44 PST calls serving's set "ring, 4352 B"; the serving project's own answer
+  (a2e78dbb34ced74c, lines 483-487 above) says its worker opens `line_params`. Both are covered: f1c on ring (18 of 18),
+  f3c, f2, f2c, f2b on line. Say so in the hand-off.
+
+**Next step for the wake** (when `ttp detach --check tt-project/state/runs/7504/t1891-fix8.rc` passes):
+1. `tail -n 30 tt-project/state/runs/7504/t1891-fix8.log`; a `CHAINFIX stop:` line: read that job's rows and log first. A
+   hang: stop, send nothing more, write what the Inspector shows, never reset the box.
+2. On the box: `cd /mnt/raid/smarton/fasth3-d30u08/t1891 && python3 bin/sum1891.py f3c f2 f2c f2b f4 f5 w1b | cut -c1-1500`.
+   Rows hold when f2c and f2b are 18 of 18 clean and equal by place, f4 runs clean, f5's voice sums are equal off and on.
+3. `bin/fasth3-box-hours add yyz2-d30u08 1891 <seconds> <what>` per new job (f3c and f2 are recorded).
+4. `ROWS hang fix:` note (own and `--reply 7879e336769ab439`), with the `reconcile:` and `gap:` lines of row d.
+5. Landing: checks2's result; `git fetch origin ltx-rt` (rebase, CPU test and review lane again only if it left
+   91b739f8f40b); tell-first note `--reply e507442db34a726d` naming 6bcc62170da2; `ttp push --detach` from `tmp/land`.
+6. After it: `landed:` note, serve file line 1 by rename, replies (7879e336769ab439, aeee52ee9f426306), `chainpost.sh <sha>
+   91b739f8f40b $PWD/tmp/land` detached once `STAGED build-91b739f8f40b` is there (give p1 `T1891_DL_SLACK=8` for 18 of 18
+   on the line), `ttp obligation receipt o932`.
+7. Flash rows and packet from fA, fB, fC to ltx-rt-mac; then the second commit (`tmp/land2`), Flash split kept off.
