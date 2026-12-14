@@ -142,3 +142,29 @@ Until this task's driver lands: tt-project/t1901/drive1901.py with `T1901_MESH=s
   same values as the tree's `4x8_audio_trace` row). `box/r1906.sh <job> <plan> <fl|ref> <flash|lightx2v|erosmax>
   [proposed|tree]` runs the first set, then serving's, in one broker job; t1901/box/r1901.sh takes `serving` as its
   last argument.
+
+## 9. Box order of message id 6005 (run 7470, written 10:58 PST 12-14): section 8's chains are gone
+
+- 10:47 PST the old chain sent er2 (broker job 288). 10:50 PST the coordinator's update came: no further device job
+  on yyz2-d30u08 until task 1908's first answers are out (the hold is over when a `tt-project/state/runs/*/progress.md`
+  has a line `<time> PST ROWS set-up dependence scope:`). I stopped both chains of run 7455 (`ttp detach --stop`) and
+  cancelled job 288 before it started (`tt-device-mcp kill 288`: "Job 288 cancelled"; no rc/er2 on the box). The tags
+  er2 and vo2 are not used again (the kit adopts a sent job by tag): the jobs are now er3, vo3, fl3.
+- In flight: `t1906-chain4`, detached from run 7470 (log and .rc in tt-project/state/runs/7470/): chain1906.sh er3
+  vo3 fl3. Before each send it waits while the hold is on (code 3) and while a job of task 1891, 1895 or 1908 runs or
+  waits on the box (code 0); it gives up after 240 min of waiting (exit 75, nothing sent). Each job runs the proposed
+  set, then serving's set of today, one process a set. It reports each ended job with `ttp progress report`.
+- Sent without a device (10:55 PST): reply 2 to the serving project, note bf4c2498864611cc on 1ade5085a29d15d0
+  (reply2.txt: the table, how the kit selects each set, trace use on record, the three jobs late behind the box
+  order); the rows to ltx-rt-mac, note 71b38cf22ff43ec6 on e507442db34a726d (reply-mac.txt).
+- Trace use on record (update (a)): only two job logs carry an H3 trace total, both Flash on serving's set (job 257 of
+  task 1901 and job 283): 3.1 MiB of 80 MiB a bank, one trace live. No log has the ErosMax stream recipe's or the voice
+  path's trace use; er3 and vo3 give them (`watch/device_mem_*/trace` in results.jsonl). No job is run only for that.
+- Next step, once `ttp detach --check tt-project/state/runs/7470/t1906-chain4.rc` passes:
+  1. `tail -n 30 tt-project/state/runs/7470/t1906-chain4.log` (the code of each job; 75 = it gave up waiting).
+  2. `bash tt-project/t1906/fetch1906.sh er3 vo3 fl3`: copies the rows and per-set logs, writes out/READ-<job>.txt.
+  3. Fill ANSWER-draft.md's TODO rows; notes `ROWS device set:` and `TIME device set:`; reply 3 to the serving project
+     (`ttp note --reply 1ade5085a29d15d0`: the before and after rows, digests, clean flags with both loads, trace use)
+     and the same rows to ltx-rt-mac (`ttp note --reply e507442db34a726d`).
+  4. result.json `message` from ANSWER-draft.md with the `gap:`, `reconcile:`, `ab-check:` and `conclusion:` lines;
+     `ttp obligation receipt o938`; close ledger entry 10547 on yyz2-d30u08 if the staged folder is no longer needed.

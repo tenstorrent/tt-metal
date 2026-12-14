@@ -1,0 +1,25 @@
+No question, no change in our answer: FastH3 agrees with the one H3 set (FABRIC_1D_RING, 8192 B, l1_small 65536, 640 MiB), and job 283's rows give no reason against it. This adds the table and how our kit selects each set. The three remaining jobs are late: see 4.
+
+1. Who opens the 4x8 mesh with what (tree ltx-rt c1386094baad; paths under models/tt_dit/tests/models/minimax_h3/ unless said):
+- H3 row `MESH_4X8_RING` (pipeline, transformer, perf gates; every FastH3 bench driver): ring, 8192 B, l1_small 65536, no trace region. common.py:125-127,147; models/tt_dit/utils/test.py:10-13,31-33
+- row `4x8_audio_trace`: ring, 8192 B, 65536, 640 MiB = your proposed set. test_pipeline_minimax_h3.py:496-498
+- 4x32 traced row: ring, 8192 B, 65536, 1,175,000,000 B. common.py:128,150
+- ref2va gate and perf rows: ring, 8192 B, l1_small 16384. test_pipeline_ref2va_minimax_h3.py:54-61; test_performance_minimax_h3.py:155-157
+- references, VAE perf, mock-OOM tests: ring, 4352 B (fabric default), 16384, no trace region. test_references_minimax_h3.py:652-658; test_performance_vae_minimax_h3.py:340-347
+- text encoder, vision conditioner tests: FABRIC_1D, 4352 B, 32768. test_text_encoder_minimax_h3.py:54; test_vision_conditioner_minimax_h3.py:192-198
+- your worker's open_mesh, as we read it: ring, no router config so 4352 B, l1_small 32768 (worker.py:943), 640 MiB.
+Our bench kit (tt-project/harness/templates/broker-box) sets no device value itself: each driver passes a row.
+
+2. How our kit selects a set (tt-project/t1906/drive1906.py, variable T1901_MESH):
+- `serving`: {**ring_params, trace_region_size 640 << 20, l1_small_size 32768}, id 4x8_serving: your set of today.
+- `proposed`: the tree's 4x8 row plus trace_region_size 640 << 20, id 4x8_proposed: the agreed set.
+- unset: the tree's plain 4x8 row (no trace region).
+tt-project/t1906/box/r1906.sh <job> <plan> <fl|ref> <model> [proposed|tree] runs the first set, then yours, in one broker job, one process a set, and prints one line of clip hashes a pair.
+
+3. Do H3 traces fit 640 MiB: the only H3 trace totals in our job logs are Flash first + last and Flash text on your set (jobs 257 and 283): 3.1 MiB of 80 MiB a bank in use, about 25 of 640 MiB a chip, one trace live. We have no log with the trace use of the ErosMax stream recipe or the voice path; those two come with their jobs below. Your worker runs both at 640 MiB today, so we expect them to fit.
+
+4. Late: the ErosMax stream recipe (4 small + 2 full), LightX2V first + last + voice, and Flash again, each your set of today against the proposed set in one job. yyz2-d30u08 is held for another FastH3 task by the owner's box order (message id 6005), and I withdrew my queued job. They go in when that hold ends, and the rows follow in a reply here: seconds a clip with the stage split, clean or not with host load, chip clock, clip hashes equal or not, L1, l1_small, DRAM and trace use a set.
+
+5. Unchanged from the first reply: our kit and proofs move to the agreed set the day your worker does. Until then our proofs of a tree for serving run on your set of today (ring, 4352 B, l1_small 32768, 640 MiB), voice path included.
+
+[Authored by AI]

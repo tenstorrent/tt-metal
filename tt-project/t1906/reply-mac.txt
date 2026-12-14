@@ -1,0 +1,24 @@
+No question: for your records, FastH3's rows on the two H3 device parameter sets (task 1906, answer to the owner's message id 5987). The serving project proposed one H3 set and FastH3 agrees: FABRIC_1D_RING, 8192 B fabric packet payload, l1_small 65536, trace region 640 MiB. LTX workers keep 4352 B, 32768, 640 MiB. Serving moves only after its own before/after on yyz2-d35u02.
+
+1. Who opens the 4x8 mesh with what (tree ltx-rt c1386094baad; paths under models/tt_dit/tests/models/minimax_h3/ unless said):
+- H3 row `MESH_4X8_RING` (pipeline, transformer, perf gates; every FastH3 bench driver): ring, 8192 B, l1_small 65536, no trace region. common.py:125-127,147; models/tt_dit/utils/test.py:10-13,31-33
+- row `4x8_audio_trace`: ring, 8192 B, 65536, 640 MiB = the agreed set. test_pipeline_minimax_h3.py:496-498
+- ref2va gate and perf rows: ring, 8192 B, l1_small 16384. test_pipeline_ref2va_minimax_h3.py:54-61
+- references, VAE perf, mock-OOM tests: ring, 4352 B (fabric default, tt_metal/fabric/erisc_datamover_builder.hpp:384-407), 16384
+- the serving worker today: ring, no router config so 4352 B, l1_small 32768, 640 MiB.
+
+2. What 8192 B costs in L1, from code, nothing run: nothing in the routers (buffer space fixed at 362,688 B: 82 slots of 4400 B become 44 of 8240 B). On each ring-attention mux core +614,400 B of program-local L1 while attention runs (704,608 -> 1,319,008 B of 1,460,288 B usable, about 141 KB left). All-gather sender buffers double (12 -> 24 KB, 32 -> 64 KB). l1_small 65536 takes 32,768 B more on each tensix core.
+
+3. Seconds: yyz2-d30u08, broker job 283, both sets in one job, one process a set, same inputs and seeds, Flash Fast first + last, 10 s 1344x768, 3 clips after a warm-up clip.
+- 8192 B, 65536, no trace region: 10.82 / 10.85 / 10.85 s
+- serving's set of today (4352 B, 32768, 640 MiB): 10.86 / 10.84 / 10.88 s
+- difference +0.04 / -0.01 / +0.04 s; frames and sound of all 4 pairs byte-equal
+- not clean: host load 6.2-10.3; chip clock 1350 MHz on both
+- trace region in use on serving's set: 3.1 MiB of 80 MiB a bank (about 25 of 640 MiB a chip)
+So on Flash first + last the device set moves the clip by nothing we can measure, and the pictures and sound not at all.
+
+4. Open: the ErosMax stream recipe (4 small + 2 full), LightX2V first + last + voice, and Flash again, each serving's set of today against the agreed set in one job. They wait behind another FastH3 task on the box (the owner's box order, message id 6005); the rows follow in a reply here.
+
+5. Your two corrections of task 1901's report are in our records since 10:40 PST (our note a0dee9e2a0611124).
+
+[Authored by AI]

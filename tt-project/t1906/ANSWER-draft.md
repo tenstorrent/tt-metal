@@ -1,4 +1,4 @@
-# Draft of the chat answer (task 1906, message id 5987); rows marked TODO come from jobs er2, vo2, fl3
+# Draft of the chat answer (task 1906, message id 5987); rows marked TODO come from jobs er3, vo3, fl3 (er2 was withdrawn, NOTES.md section 9)
 
 Fixed parts (checked):
 - Tree's own H3 row (4x8): FABRIC_1D_RING, 8192 B payload, l1_small 65536, no trace region (common.py:125-127,147);
@@ -24,6 +24,9 @@ Fixed parts (checked):
 - Stale: ref2va gate l1_small 16384 comment (test_pipeline_ref2va_minimax_h3.py:54-55).
 - Agreed target: ring, 8192 B, l1_small 65536, 640 MiB. FastH3's kit and proofs move the day serving's worker does; until
   then proofs of a tree for serving run on serving's set (`T1901_MESH=serving`), voice path included.
-- Sent: FIRST and ROWS notes; reply 1 to the serving project f9ad4227af5a9513 (t1906/reply1.txt).
-TODO: er2 rows (ErosMax stream), vo2 rows (voice, both sets), fl3 rows (Flash proposed against serving), trace use per
-kind, TIME note, reply 2 to 1ade5085a29d15d0, same rows to ltx-rt-mac (--reply e507442db34a726d), step 5 wording.
+- Trace use on record: Flash on serving's set only (jobs 257 and 283): 3.1 of 80 MiB a bank, one trace live.
+- Sent: FIRST and ROWS notes; reply 1 to the serving project f9ad4227af5a9513 (t1906/reply1.txt); reply 2
+  bf4c2498864611cc (reply2.txt: table, kit options, trace use); rows to ltx-rt-mac 71b38cf22ff43ec6 (reply-mac.txt).
+TODO: er3 rows (ErosMax stream), vo3 rows (voice, both sets), fl3 rows (Flash proposed against serving), trace use of
+the stream recipe and the voice path, final TIME note, reply 3 to 1ade5085a29d15d0 and the same rows to ltx-rt-mac
+(--reply e507442db34a726d), the `conclusion:` line.
