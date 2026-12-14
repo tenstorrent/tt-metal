@@ -1,0 +1,9 @@
+Task 1854, 22:50 PST 12-13: the two staged code trees in t1812 on yyz2-d35u02 against git on blx04.
+box: find tree-232250cdd29c tree-7e3cde4ae487 -type f | sha256sum (shatrees.sh): 29830 files
+blx04: git archive <commit> | tar -x, then sha256sum -c of the box list: all equal but the two COMMIT marker files, which are not in git:
+sha256sum: tree-232250cdd29c/COMMIT: No such file or directory
+tree-232250cdd29c/COMMIT: FAILED open or read
+sha256sum: tree-7e3cde4ae487/COMMIT: No such file or directory
+tree-7e3cde4ae487/COMMIT: FAILED open or read
+sha256sum: WARNING: 2 listed files could not be read
+377ec0a49749e9df1651d02bd0e304e00103d5ddf0caf6a35c366ec502e570b4

@@ -1,0 +1,3 @@
+out/fl1736-lofi3456/frames/fl1736-lofi3456-mos-n243-f6-t-s43.yuv
+out/fl1736-lofi3456/frames/fl1736-lofi3456-mos-n243-f6-t-s42.yuv
+out/fl1736-lofi3456/frames/fl1736-lofi3456-mos-n243-f6-t-s44.yuv
