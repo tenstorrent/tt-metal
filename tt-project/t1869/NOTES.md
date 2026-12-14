@@ -25,7 +25,7 @@ Next (in order):
 2. `ttp obligation receipt o926` once A and B are delivered.
 3. result.json (no_push), `tp-commit --check`.
 
-## State at 01:40 PST 12-14: all six notes sent, receipt filed
+## State at 01:38 PST 12-14: all six notes sent, receipt filed
 
 Sent to ltx-rt-mac at 01:36 PST 12-14, each `ttp note --reply <id>` exit 0 (filed in its inbox on blx04);
 `ttp note --status` exit 1 at 01:36 PST (waits until the Mac's daemon takes them on its next call).
@@ -41,8 +41,8 @@ Texts as sent: `notes/*.sent`; log: `notes/sent.txt`.
 | 95813a398c618a3c | 6eb8ebf557da3566 | clock part only |
 
 - The first try of note A with `--to ltx-rt-mac --reply` was refused before sending (exit 2: "leave out --to"); nothing went twice.
-- Obligation o926: receipt filed 01:37 PST.
+- Obligation o926: receipt filed 01:36 PST.
 - Hand-over file: update 2 at commit d9a20ba865d4 (sha256 0b7f9507b681...). Its label reads 01:35 PST; the commit
-  was made at 01:32 PST. Task 1871 appended its addendum 2 after it (commit 28ccae406995). At 01:40 PST the "sent"
+  was made at 01:32 PST. Task 1871 appended its addendum 2 after it (commit 28ccae406995). At 01:37 PST the "sent"
   line of item a got the real note ids and time (it read "about 01:40 PST"); file sha256 after that c1c2a1f23731...
 - Next step: none but the hand-off (result.json).
