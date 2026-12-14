@@ -29,7 +29,12 @@ from ....utils.matmul import (
     register_shape_configs,
 )
 from ....utils.substate import rename_substate
-from .transformer_block_flux3_klein import HIDDEN, PAIR_PROJ_OUT_MMRS_CONFIGS, Flux3KleinTransformerBlock
+from .transformer_block_flux3_klein import (
+    HIDDEN,
+    PAIR_PROJ_OUT_MMRS_CONFIGS,
+    PRECISION_MODES,
+    Flux3KleinTransformerBlock,
+)
 
 MODES = ("image", "image_cond", "text")
 IN_CHANNELS = {"image": 128, "image_cond": 128, "text": 20480}
@@ -461,6 +466,7 @@ class Flux3KleinEarlyStacks(Module):
         parallel_config: DiTParallelConfig,
         is_fsdp: bool,
         linear1: bool,
+        precision: str = "exact",
     ) -> None:
         super().__init__()
         # the fused proj_out (TP ring, or a TP pair's fused path) returns its persistent reduce-scatter buffer: the
@@ -482,6 +488,7 @@ class Flux3KleinEarlyStacks(Module):
                         parallel_config=parallel_config,
                         is_fsdp=is_fsdp,
                         linear1=linear1,
+                        precision=precision,
                     )
                     for _ in range(EARLY_DEPTH)
                 ),
@@ -574,10 +581,15 @@ class Flux3KleinTransformer(Module):
         parallel_config: DiTParallelConfig,
         is_fsdp: bool = False,
         linear1: bool = False,
+        precision: str = "exact",
     ) -> None:
+        """``precision`` is one of PRECISION_MODES (default "exact")."""
         super().__init__()
+        if precision not in PRECISION_MODES:
+            raise ValueError(f"precision {precision!r} is not one of {PRECISION_MODES}")
         tp_axis = parallel_config.tensor_parallel.mesh_axis
         self.flow_map = flow_map
+        self.precision = precision
         self.sp_factor = parallel_config.sequence_parallel.factor
         register_layout_shape_configs(self.sp_factor, parallel_config.tensor_parallel.factor)
         self._device = device
@@ -598,7 +610,12 @@ class Flux3KleinTransformer(Module):
             flow_map=flow_map, device=device, ccl_manager=ccl_manager, parallel_config=parallel_config
         )
         self.early = Flux3KleinEarlyStacks(
-            device=device, ccl_manager=ccl_manager, parallel_config=parallel_config, is_fsdp=is_fsdp, linear1=linear1
+            device=device,
+            ccl_manager=ccl_manager,
+            parallel_config=parallel_config,
+            is_fsdp=is_fsdp,
+            linear1=linear1,
+            precision=precision,
         )
         self.single_blocks = ModuleList(
             Flux3KleinTransformerBlock(
@@ -607,6 +624,7 @@ class Flux3KleinTransformer(Module):
                 parallel_config=parallel_config,
                 is_fsdp=is_fsdp,
                 linear1=linear1,
+                precision=precision,
             )
             for _ in range(SINGLE_DEPTH)
         )

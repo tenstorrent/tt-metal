@@ -86,6 +86,7 @@ def test_proj_out_fuses_its_reduce_scatter_on_a_ring_tp_axis_or_a_tabled_pair(
         proj_mlp=lambda x, **kwargs: "mlp",
         proj_out=ProjOut(),
         _linear1=False,
+        _reordered=False,
         _ccl_manager=_ccl(mesh_shape),
         _parallel_config=parallel,
         _mesh_device=device,

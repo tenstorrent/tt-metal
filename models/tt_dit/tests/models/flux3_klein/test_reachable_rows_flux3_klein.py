@@ -6,6 +6,8 @@
 stream or of the joined sequence, at every served size, reference bucket (none, a single reference, 1-10 references)
 and text bucket, for SP8 x TP4, SP4 x TP2 (DP4) and SP2 x TP2 (DP8). A row no request reaches is dead config."""
 
+import itertools
+
 import pytest
 
 import ttnn
@@ -91,7 +93,8 @@ def test_dp8_pick_cells_are_tabled(size, ref):
 
 
 def test_gather_once_blocks_fit_l1():
-    for rows, blocks in block.GATHER_ONCE_MATMUL_BLOCKS[(2, 2)].items():
+    tables = [block.GATHER_ONCE_MATMUL_BLOCKS[(2, 2)], *block.REORDERED_GATHER_ONCE_MATMUL_BLOCKS.values()]
+    for rows, blocks in itertools.chain.from_iterable(table.items() for table in tables):
         for m, k, n, *_ in blocks:
             assert m * k + k * n + m * n <= transformer.L1_FIT_BLOCK_TILES, (rows, (m, k, n))
 

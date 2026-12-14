@@ -15,6 +15,9 @@ IMAGE_ROPE_SCALE = 0.5
 TEXT_PAD_MULTIPLE = 80
 MAX_TEXT_LENGTH = 4096
 TEXT_BUCKETS = (1024, 2048, MAX_TEXT_LENGTH)
+# With a reordered precision: a prompt of at most 128 attended tokens pads to 128 rows instead of 1024; the DiT runs every
+# text row of its bucket through every matmul, and the text encoder the bucket's length
+REORDERED_TEXT_BUCKETS = (128, *TEXT_BUCKETS)
 # (size, reference token bucket): at 4096 with a 4096-token reference only the 2048 bucket gives whole k = 640 chunks.
 TEXT_BUCKETS_BY_LAYOUT = {(4096, 4096): (2048, MAX_TEXT_LENGTH)}
 

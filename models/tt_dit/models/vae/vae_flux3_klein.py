@@ -54,6 +54,10 @@ DECODER_SINGLE_BUFFER_CONVS = frozenset({(130, 258, 256, 128)})
 CONV_FULL_K_L1_BYTES = 1_350_000
 # Per-device input pixels from which a conv whose full-K weights do not fit runs as output-channel slices that do
 OUT_CHANNEL_SPLIT_MIN_PIXELS = 100_000
+# The same with a reordered precision on 11 worker columns: 1024's 258 x 258 per-device convs on a (2, 2) mesh (256 ->
+# 256 and 512 -> 256, block-sharded at 11-21 % FPU) run as height-sharded slices. QuietBox 2 decode 1024 0.135 ->
+# 0.108 s, 2048 0.447 -> 0.432 s
+REORDERED_OUT_CHANNEL_SPLIT_MIN_PIXELS_BY_GRID_X = {11: 60_000}
 
 
 def _full_k_fits(cin: int, cout: int) -> bool:
@@ -61,12 +65,13 @@ def _full_k_fits(cin: int, cout: int) -> bool:
 
 
 def decoder_conv_params(
-    sizes, h_factor: int, w_factor: int
+    sizes, h_factor: int, w_factor: int, split_min_pixels: int = OUT_CHANNEL_SPLIT_MIN_PIXELS
 ) -> tuple[dict[tuple[int, int, int, int], dict], dict[tuple[int, int, int, int], int]]:
     """Conv2dConfig fields and output-channel slices of the decoder's convs at square outputs of each size, by
     per-device input: 64 activation rows per core (DECODER_CONV_ACT_BLOCK_H has the exceptions), double-buffered
     activations and weights, and the full inner dimension height-sharded where a conv's full-K weights fit in L1.
-    Where they do not, large inputs run as output-channel slices whose weights fit, small ones block-shard."""
+    Where they do not, inputs of at least `split_min_pixels` run as output-channel slices whose weights fit, smaller
+    ones block-shard."""
     configs, splits = {}, {}
     for size in sizes:
         h = w = size
@@ -77,7 +82,7 @@ def decoder_conv_params(
                 shape = (local_h, local_w, cin, cout)
                 fits = _full_k_fits(cin, cout)
                 parts = 1
-                if not fits and local_h * local_w >= OUT_CHANNEL_SPLIT_MIN_PIXELS:
+                if not fits and local_h * local_w >= split_min_pixels:
                     parts = next(
                         (
                             n
@@ -155,7 +160,9 @@ class Flux3KleinVae:
         sizes: tuple[int, ...],
         tp_axis: int = 0,
         h_axis: int = 1,
+        precision: str = "exact",
     ) -> None:
+        """``precision`` is the pipeline's (transformer_block_flux3_klein.PRECISION_MODES)."""
         self._snapshot = Path(snapshot)
         self._device = device
         self._ccl = ccl_manager
@@ -196,7 +203,13 @@ class Flux3KleinVae:
 
         parallel = Flux2VaeParallelConfig.from_axes(device, tp_axis=None, h_axis=h_axis, w_axis=tp_axis)
         self._decoder = KleinVaeDecoder(parallel_config=parallel, use_conv3d=False, **common)
-        conv_configs, conv_splits = decoder_conv_params(sizes, self._decoder._ctx.h_factor, self._decoder._ctx.w_factor)
+        split_min_pixels = OUT_CHANNEL_SPLIT_MIN_PIXELS
+        if precision != "exact":
+            grid_x = device.compute_with_storage_grid_size().x
+            split_min_pixels = REORDERED_OUT_CHANNEL_SPLIT_MIN_PIXELS_BY_GRID_X.get(grid_x, split_min_pixels)
+        conv_configs, conv_splits = decoder_conv_params(
+            sizes, self._decoder._ctx.h_factor, self._decoder._ctx.w_factor, split_min_pixels
+        )
         configure_conv2d(
             self._decoder,
             slice_params=DECODER_SLICE_PARAMS,

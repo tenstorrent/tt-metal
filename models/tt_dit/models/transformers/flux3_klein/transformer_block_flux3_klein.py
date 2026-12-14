@@ -121,6 +121,43 @@ FULL_GRID_RING_SDPA_SPLITS = {(2, 2, 11)}
 GATHER_ONCE_ALL_GATHER_PARAMS: dict[tuple[int, int, int], dict[str, int]] = {
     (2, 2, 11): {"num_workers_per_link": 6, "chunks_per_sync": 32},
 }
+# A Klein pipeline's `precision`. "exact" (default): the images of the code without the option. "reordered": also the
+# REORDERED_* tables (same dtypes and math fidelities, another accumulation order), so images move by a few dB.
+# "reduced": "reordered" plus lower precision in parts of the late denoise steps (REDUCED_PRECISION_*).
+PRECISION_MODES = ("exact", "reordered", "reduced")
+# Reordered, on 11 worker columns: blockings where the 12-column ones leave a short second N block, swept with the
+# device profiler on a QuietBox 2 (2, 2) mesh (us per call or block, before -> after). 2112 and 8256 are the 128-row text
+# bucket's single stage at 1024 / 2048.
+# proj_out MMRS by per-device rows: proj_out's 96 output tiles take 9 per column (N block 9) instead of 8 + 1, same K
+# block. 8704 2248 -> 1629, 8192 2148 -> 1534, 2560 705 -> 589, 2048 567 -> 494, 8256 2173 -> 1581, 2112 628 -> 546
+REORDERED_PAIR_PROJ_OUT_MMRS_CONFIGS_BY_ROWS: dict[tuple[int, int, int], dict[int, FusedMMRSConfig]] = {
+    (2, 2, 11): {
+        8704: FusedMMRSConfig(ttnn.CoreCoord(11, 9), 4, 8, 9, 1, 3, None, 1),
+        8256: FusedMMRSConfig(ttnn.CoreCoord(11, 9), 4, 8, 9, 1, 3, None, 1),
+        8192: FusedMMRSConfig(ttnn.CoreCoord(11, 9), 5, 8, 9, 1, 3, None, 1),
+        2560: FusedMMRSConfig(ttnn.CoreCoord(11, 9), 3, 8, 9, 1, 3, None, 1),
+        2112: FusedMMRSConfig(ttnn.CoreCoord(11, 9), 3, 8, 9, 1, 3, None, 1),
+        2048: FusedMMRSConfig(ttnn.CoreCoord(11, 8), 4, 8, 9, 1, 3, None, 1),
+    },
+}
+# Gather-once (QKV, MLP-in) blocks by per-device rows: QKV's 144 and MLP-in's 288 N tiles split 14 / 28 per column, same
+# K blocks; 8704 / 8256 rows (2048, single stage) gather once instead of running the two all-gather matmuls. Per block,
+# QKV + MLP-in: 2560 1254 -> ~1065, 8704 3972 -> ~3580, 8192 3630 -> ~3380, 2048 1075 -> 979
+REORDERED_GATHER_ONCE_MATMUL_BLOCKS: dict[tuple[int, int, int], dict[int, tuple[tuple[int, ...], tuple[int, ...]]]] = {
+    (2, 2, 11): {
+        2560: ((4, 6, 16, 2, 2), (4, 6, 14, 2, 2)),
+        8704: ((14, 8, 4, 2, 2), (4, 8, 14, 2, 2)),
+        8256: ((13, 6, 4, 1, 4), (4, 6, 16, 2, 2)),
+        8192: ((13, 6, 4, 1, 4), (4, 6, 16, 2, 2)),
+        2112: ((7, 6, 14, 1, 2), (7, 6, 12, 1, 4)),
+        2048: ((7, 6, 14, 1, 2), (7, 6, 12, 1, 4)),
+    },
+}
+# Ring SDPA (q, k) chunks by per-device rows, ahead of the split's own table. 8704 (2048, single stage): ~6 % per block
+# faster than the (128, 512) default; 8256 q 192 ~1 ms per block faster, 2112 (320, 256) ~47 us
+REORDERED_RING_SDPA_CHUNKS: dict[tuple[int, int, int], dict[int, tuple[int, int]]] = {
+    (2, 2, 11): {8704: (224, 512), 8256: (192, 512), 2112: (320, 256)},
+}
 
 
 def split_key(parallel_config: DiTParallelConfig, device: ttnn.MeshDevice) -> tuple[int, int, int]:
@@ -144,6 +181,8 @@ class Flux3KleinAttention(Attention):
         return (parallel.sequence_parallel.factor, parallel.tensor_parallel.factor) in HEADS_IN_ROW_SPLITS
 
     ring_sdpa_concat_heads = ring_sdpa_v_in_row = _heads_in_row
+    # REORDERED_RING_SDPA_CHUNKS apply (precision "reordered" or "reduced")
+    reordered: bool = False
 
     def get_ring_sdpa_core_grid(self, resolved_seq_len: int) -> ttnn.CoreCoord:
         if split_key(self.parallel_config, self.mesh_device) in FULL_GRID_RING_SDPA_SPLITS:
@@ -165,6 +204,9 @@ class Flux3KleinAttention(Attention):
                     chunks = SP4_TP2_K256_RING_SDPA_CHUNKS_BY_LOCAL_ROWS.get(rows, chunks)
             elif (sp, tp) == (2, 2):
                 chunks = SP2_TP2_RING_SDPA_CHUNKS_BY_LOCAL_ROWS.get(rows, chunks)
+            if self.reordered:
+                tabled = REORDERED_RING_SDPA_CHUNKS.get(split_key(self.parallel_config, self.mesh_device), {})
+                chunks = tabled.get(rows, chunks)
             if chunks is None and (True, sp, tp) not in self.ring_sdpa_chunk_size_map:
                 chunks = SP4_TP2_RING_SDPA_CHUNKS
             if chunks is None:
@@ -199,8 +241,11 @@ class Flux3KleinTransformerBlock(Module):
         parallel_config: DiTParallelConfig,
         is_fsdp: bool = False,
         linear1: bool = False,
+        precision: str = "exact",
     ) -> None:
         super().__init__()
+        if precision not in PRECISION_MODES:
+            raise ValueError(f"precision {precision!r} is not one of {PRECISION_MODES}")
         tp_ring = ccl_manager.axis_topology(parallel_config.tensor_parallel.mesh_axis) == ttnn.Topology.Ring
         if linear1 and (is_fsdp or not tp_ring):
             raise ValueError("linear1 needs a ring TP axis and resident (non-FSDP) weights")
@@ -232,6 +277,7 @@ class Flux3KleinTransformerBlock(Module):
             ring_sdpa_exp_approx=True,
             sdpa_fp32_dest_acc=True,
         )
+        self.attn.reordered = precision != "exact"
 
         self.norm = DistributedLayerNorm(
             HIDDEN,
@@ -268,6 +314,7 @@ class Flux3KleinTransformerBlock(Module):
         self._parallel_config = parallel_config
         self._mesh_device = device
         self._linear1 = linear1
+        self._reordered = precision != "exact"
         self._linear1_k_blocks: dict[int, int | None] = {}
         self._linear1_weight = None
         self._barrier_tile = None
@@ -378,9 +425,9 @@ class Flux3KleinTransformerBlock(Module):
         )
 
     def _gather_once_blocks(self, rows: int) -> tuple[tuple[int, ...], tuple[int, ...]] | None:
-        parallel = self._parallel_config
-        split = (parallel.sequence_parallel.factor, parallel.tensor_parallel.factor)
-        return GATHER_ONCE_MATMUL_BLOCKS.get(split, {}).get(rows)
+        key = split_key(self._parallel_config, self._mesh_device)
+        blocks = REORDERED_GATHER_ONCE_MATMUL_BLOCKS.get(key, {}).get(rows) if self._reordered else None
+        return blocks or GATHER_ONCE_MATMUL_BLOCKS.get(key[:2], {}).get(rows)
 
     def _gather_once_qkv_mlp(
         self, x_norm: ttnn.Tensor, blocks: tuple[tuple[int, ...], tuple[int, ...]]
@@ -487,6 +534,11 @@ class Flux3KleinTransformerBlock(Module):
             return self.proj_out.forward_fused_addcmul([attn, mlp], x, gate, scalar=1.0)
         pair_config = self.pair_proj_out_mmrs_config
         if pair_config is not None:
+            if self._reordered:
+                tabled = REORDERED_PAIR_PROJ_OUT_MMRS_CONFIGS_BY_ROWS.get(
+                    split_key(self._parallel_config, self._mesh_device), {}
+                )
+                pair_config = tabled.get(rows, pair_config)
             return self.proj_out.forward_fused_addcmul(
                 [attn, mlp], x, gate, scalar=1.0, mmrs_config=pair_config, topology=ttnn.Topology.Ring, num_links=1
             )

@@ -23,6 +23,7 @@ from PIL import Image, ImageOps
 import ttnn
 
 from ...encoders.qwen3vl.loader_flux3_klein import build_flux3_klein_text_encoder
+from ...models.transformers.flux3_klein.transformer_block_flux3_klein import PRECISION_MODES
 from ...models.transformers.flux3_klein.transformer_flux3_klein import (
     EARLY_DEPTH,
     IN_CHANNELS,
@@ -44,6 +45,7 @@ from .dbcache_flux3_klein import Flux3KleinCachedSample, content_mask
 from .packing import (
     DOWNSAMPLING_RATIO,
     MAX_TEXT_LENGTH,
+    REORDERED_TEXT_BUCKETS,
     TEXT_BUCKETS,
     TEXT_BUCKETS_BY_LAYOUT,
     image_ids,
@@ -236,6 +238,7 @@ class Flux3KleinPipeline:
         free_other_sizes: bool = False,
         text_batch: int = 1,
         trace: bool = False,
+        precision: str = "exact",
     ) -> None:
         """``text_batch`` 1 (default) encodes each prompt alone; > 1 lets `serve` encode up to that many queued prompts
         at once, one per sequence-parallel row. With ``upsample`` (default off: prompts encoded as given), the prompt
@@ -244,7 +247,14 @@ class Flux3KleinPipeline:
         ``free_other_sizes``, a request of another size than the last one frees the CCL pairs and plans only other sizes
         used (rebuilt on their next request), so a DP4 group holds one size's working set, not every size's. ``trace``
         (default off: all eager) runs a text-only distilled request as one replayed trace, others eager, and sets
-        ``text_batch`` to 1."""
+        ``text_batch`` to 1. ``precision`` (PRECISION_MODES) trades image fidelity to the default for speed: "exact"
+        (default) changes no image; "reordered" adds the REORDERED_* blockings (11-column dies), the VAE's
+        output-channel slices from REORDERED_OUT_CHANNEL_SPLIT_MIN_PIXELS_BY_GRID_X and a 128-row text bucket, same
+        dtypes and math fidelities in another accumulation order; "reduced" adds lower precision in the late denoise
+        steps. Measured on 4-chip (2, 2) meshes only."""
+        if precision not in PRECISION_MODES:
+            raise ValueError(f"precision {precision!r} is not one of {PRECISION_MODES}")
+        self._text_buckets = TEXT_BUCKETS if precision == "exact" else REORDERED_TEXT_BUCKETS
         self._upsampler_ranges = reserve_upsampler_ranges(mesh_device) if upsample else None
         self._device = mesh_device
         self._sp_axis = sp_axis
@@ -279,6 +289,7 @@ class Flux3KleinPipeline:
                 ccl_manager=self._ccl,
                 parallel_config=parallel,
                 linear1=self._ccl.axis_topology(tp_axis) == ttnn.Topology.Ring,
+                precision=precision,
             )
             cache.load_model(
                 transformer,
@@ -301,6 +312,7 @@ class Flux3KleinPipeline:
             sizes=SIZES,
             tp_axis=tp_axis,
             h_axis=sp_axis,
+            precision=precision,
         )
         self._null_text = None
         if "base" in snapshots:
@@ -365,10 +377,10 @@ class Flux3KleinPipeline:
                     request = Flux3KleinRequest(
                         WARMUP_PROMPT, model=model, width=size, height=size, seed=0, images=images, steps=2
                     )
-                    for text_rows in TEXT_BUCKETS_BY_LAYOUT.get((size, bucket or 0), TEXT_BUCKETS):
+                    for text_rows in TEXT_BUCKETS_BY_LAYOUT.get((size, bucket or 0), self._text_buckets):
                         self._generate(request, text_rows)
         if self._text_batch > 1:
-            tokens = self._prompt_encoder.tokenize(WARMUP_PROMPT, TEXT_BUCKETS[0])
+            tokens = self._prompt_encoder.tokenize(WARMUP_PROMPT, self._text_buckets[0])
             rope = self._prompt_encoder.rope_rows(tokens[1])
             batch = self._text_batch
             for text in self._prompt_encoder.encode_rows(
@@ -387,7 +399,7 @@ class Flux3KleinPipeline:
             raise ValueError("the distilled model takes no guidance")
 
     def _text_rows(self, prompt: str, size: int, ref_bucket: int) -> int:
-        buckets = TEXT_BUCKETS_BY_LAYOUT.get((size, ref_bucket), TEXT_BUCKETS)
+        buckets = TEXT_BUCKETS_BY_LAYOUT.get((size, ref_bucket), self._text_buckets)
         return text_bucket(self._prompt_encoder.tokenize(prompt, MAX_TEXT_LENGTH)[2], buckets)
 
     def generate(self, request: Flux3KleinRequest) -> Flux3KleinResult:
@@ -500,7 +512,7 @@ class Flux3KleinPipeline:
         t0 = time.time()
         text_rows = text_rows or self._text_rows(prompt, size, ref_bucket)
         tokens = self._prompt_encoder.tokenize(prompt, text_rows)
-        batched = self._text_batch > 1 and text_rows == TEXT_BUCKETS[0] and size != max(SIZES)
+        batched = self._text_batch > 1 and text_rows == self._text_buckets[0] and size != max(SIZES)
         rope = self._prompt_encoder.rope_rows(tokens[1]) if batched else None
         timings["encode"] = time.time() - t0
         return _Prepared(request, canvases, ref_bucket, prompt, seed, latent_job, text_rows, tokens, timings, rope)
