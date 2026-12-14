@@ -101,3 +101,24 @@
    2-4, H3_SOL_DENSE_JOB=1), tree 46dfa072d6a5, no 4-step arm holds, per-job option only; then `SENT flash 4-step: <id>`.
 4. `tp-commit --check`; `ttp obligation receipt o885 "<rows path>"`; result.json: done, `message` (the rows for the chat),
    `no_push`, follow-up for the box folder and change 10084.
+
+## Hand-off of run 7111 at 17:30 PST: waiting on the CPU scoring `t1801-vb-cpu2` (detached in run 7111, to yyz2-c31u02)
+- Done in this run besides the above: note to sulphur SENT (id f02c611776a61082, text in tt-project/t1801/sulphur-note.txt),
+  note `SENT flash 4-step:` posted. Step 3 of "Next step" above is DONE: never send a second note to sulphur.
+- Chat answer drafted: tt-project/t1801/chat-message.md, complete but for the line `<<VBENCH>>` (one bullet on line (1)).
+- Wake check: `ttp detach --check .../runs/7111/t1801-vb-cpu2.rc`, or the clock at 18:25 PST (epoch 1797215100), whichever
+  first: the rows are promised in chat for about 18:45 PST.
+- On wake (in this order, nothing else):
+  1. rc of t1801-vb-cpu2 (rc 75 = route none: say so, go on with the device scores). Count
+     `grep -l "^VB " /home/smarton/fasth3/data/flash-4step/vb/logs/t1801c*.log | wc -l` (31 when all are in).
+  2. `bash tt-project/t1801/post1801.sh rows` (from the worktree); read rows.txt section 8 (k of 3 lines) and the
+     `CPU` lines of section 6 with `cut -c1-300`; `grep -c CPU-NEED rows.txt`.
+  3. Replace `<<VBENCH>>` in chat-message.md with one bullet: per arm and kind the k of 3 on line (1) and the dimension
+     with the largest miss; when CPU rows are missing say which lines stay on the device scorer only.
+  4. Notes: `ttp note "$(sed -n 1p ROWS.txt)"`, `sed -n 2p`, `sed -n 3p` (FASTEST), `ttp note "$(cat PATHS.txt)"`
+     (files in /home/smarton/fasth3/data/flash-4step/rows/).
+  5. `tt-project/harness/bin/tp-commit --check`; `ttp obligation receipt o885 "<rows path, notes>"`; commit the message.
+  6. result.json in the wake's own run folder: status done, `message` = chat-message.md, `no_push`, artifacts, metrics,
+     tried (f4-dense, f4-s23, f4-s24: rejected with the miss), follow-up: remove /mnt/raid/smarton/fasth3-c21u08/t1801
+     under `ttp lock --cpu yyz2-c21u08` and `ttp machines change close 10084` once task 1792 has run (before 12:00 PST
+     12-14); if CPU rows are missing, a `continue:` follow-up for them.
