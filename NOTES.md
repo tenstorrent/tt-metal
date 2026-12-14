@@ -220,3 +220,13 @@ Next, in order:
 3. Landed: `ttp note "landed: <sha> ..."`, `fasth3-gap-row beyond-list 0.158 <sha> 1812`, note to sulphur,
    `ttp note "SENT decode bundle: <id>"`, `ttp note "ROWS decode bundle: ..."`, result.json (no_push, landed commit named).
 Order 5585 (19:37 PST): nothing changes in the plan; the hand-off gives the exact cuts as plain rows for the projection.
+
+## 19:48 PST 12-13 (run 7154): l1 stopped clean at its budget, l2 running
+
+l1: rc 7 = the plan stopped at its budget (not a failure): the box had no LightX2V weight cache, the build took 434 s
+(convert 104 s + cache write), `stopped before l-fl-fresh-cold`, 0 clips. Box time 450 s recorded.
+l2 (same head, same plan, warm cache): `dec1812l2`, submitted 19:47:51 PST under the yyz2-d35u02 lock.
+rc: /home/smarton/fasth3/tt-metal/tt-project/state/runs/7154/dec1812l2.rc
+retry_when: /home/smarton/fasth3/tt-metal/tt-project/harness/bin/ttp detach --check /home/smarton/fasth3/tt-metal/tt-project/state/runs/7154/dec1812l2.rc
+Next: the same steps 1-3 as above with out/l2 (fetch to /home/smarton/fasth3/data/decode-bundle/l2/). If l2 also stops
+before its last row (rc 7), judge the rows it has: the keep rows (fresh/miss/hit) come first in the plan.
