@@ -87,6 +87,7 @@ using namespace gn_kernel_lib;
 namespace {
 namespace gn_args = ::groupnorm_kernel_args;
 // Dataflow buffers that need more than their name (all are dfb::<name>, groupnorm_args.hpp):
+// dfb::stats_export (GN_STATS_OUT, root): [mean, rstd] per image in the stats dtype, for the writer's export.
 // dfb::neg_one is a constant -1 (bf16, generated here once), the root finalize's in0 (-k, -S) on the FPU path.
 // The input ring: one allocation, two FIFO views pushed in lockstep (alias group A). Pass 1 consumes every
 // chunk through dfb::input_tiles; dfb::input_keep drops the streamed head chunks during pass 1 and holds the
@@ -1561,8 +1562,13 @@ sfpi_inline void sender_sum_finalize_sfpu(const uint32_t inv_n_bits, const uint3
         sfpi::vFloat k = sfpi::dst_reg[64], k1 = sfpi::dst_reg[65], k2 = sfpi::dst_reg[72], k3 = sfpi::dst_reg[73];
         sfpi::subvec_transp(a0, a1, a2, a3, k, k1, k2, k3);
         const sfpi::vFloat mp = ((a0 + a2) + (a1 + a3)) * sfpi::vFloat(ckernel::sfpu::Converter::as_float(inv_n_bits));
-        sfpi::dst_reg[64] = mp + k;  // mean
-        sfpi::dst_reg[66] = mp;      // mean'
+        const sfpi::vFloat mean = mp + k;
+        sfpi::dst_reg[64] = mean;
+#ifdef GN_STATS_OUT
+        // mean*rstd overwrites 64; the export keeps mean in tile 2's row-group-2 slot of vector 0, which no step reads.
+        sfpi::dst_reg[68] = mean;
+#endif
+        sfpi::dst_reg[66] = mp;  // mean'
     }
     sfpi::vFloat var;
     {
@@ -1596,6 +1602,15 @@ sfpi_inline void sender_sum_finalize_sfpu(const uint32_t inv_n_bits, const uint3
         sfpi::subvec_transp(p0, p1, p2, p3, p4, p5, p6, p7);
         sender_sum_store_rows<48>(p0, p1, p2, p3);  // mean'*rstd, rows 16..31
     }
+#ifdef GN_STATS_OUT
+    {
+        // mean on rows 0..15 of tile 2 (scratch from here on), for the export pack.
+        sfpi::vFloat s0 = sfpi::dst_reg[68];
+        sfpi::vFloat s1 = s0, s2 = s0, s3 = s0, s4 = s0, s5 = s0, s6 = s0, s7 = s0;
+        sfpi::subvec_transp(s0, s1, s2, s3, s4, s5, s6, s7);
+        sender_sum_store_rows<64>(s0, s1, s2, s3);
+    }
+#endif
 }
 #endif
 
@@ -1619,11 +1634,39 @@ constexpr uint32_t E_IDX = 2 * NU;           // e's page
 // One finalize per image of the unit (n_img): its R gathered pairs (image i at pair offset R*i) -> [rstd, mean*rstd]
 // in dfb::stats_out (2 pages per image, image order).
 constexpr uint32_t SENDER_SUM_STAGE_DST = 3;  // R > 1: a gathered tile past the first pair (sfpi offset 96)
+// Both finalize paths leave mean on row 0 of DEST tile 2 (gn_finalize_vector: rows 0..3; sender_sum_finalize_sfpu:
+// rows 0..15) and rstd on every row of tile 0.
+constexpr uint32_t STATS_MEAN_DST = 2;
+
+// After the finalize's tile_regs_commit: [rstd, mean*rstd] -> dfb::stats_out. GN_STATS_OUT (root, mean / rstd
+// requested) first packs [mean, rstd] to dfb::stats_export; the packer rounds the fp32 DEST to the stats dtype, so the
+// writer only moves elements. The dfb::stats_out pack runs as without the export, so the output does not change.
+ALWI void pack_finalize() {
+    DataflowBuffer fin_out_dfb(cb_fin_out);
+    fin_out_dfb.reserve_back(2);
+#ifdef GN_STATS_OUT
+    DataflowBuffer stats_export_dfb(dfb::stats_export);
+    stats_export_dfb.reserve_back(2);
+    PACK((pack_reconfig_data_format(dfb::stats_export)));
+    tile_regs_wait();
+    pack_tile(STATS_MEAN_DST, dfb::stats_export);
+    pack_tile(0, dfb::stats_export);
+    stats_export_dfb.push_back(2);
+    PACK((pack_reconfig_data_format(cb_fin_out)));
+#else
+    PACK((pack_reconfig_data_format(cb_fin_out)));
+    tile_regs_wait();
+#endif
+    pack_tile(0, cb_fin_out);
+    pack_tile(1, cb_fin_out);
+    tile_regs_release();
+    fin_out_dfb.push_back(2);
+}
+
 constexpr bool SENDER_SUM_ONE_PAIR = R == 1;
 ALWI void finalize_raw(uint32_t inv_n_bits, uint32_t eps_bits, uint32_t n_img) {
     DataflowBuffer group_shift_dfb(dfb::group_shift);  // root: k per group lane in row 0, rows 1..31 zero
     DataflowBuffer gathered_dfb(dfb::gathered_partials);
-    DataflowBuffer fin_out_dfb(cb_fin_out);
     group_shift_dfb.wait_front(1);
     if constexpr (EXACT_MOMENTS) {
         // dfb::group_shift and dfb::gathered_partials are both Float32: one srcA format and one copy init serve every
@@ -1671,13 +1714,7 @@ ALWI void finalize_raw(uint32_t inv_n_bits, uint32_t eps_bits, uint32_t n_img) {
             MATH((_llk_math_eltwise_unary_sfpu_params_(
                 sender_sum_finalize_sfpu<SENDER_SUM_ONE_PAIR>, 0, ckernel::VectorMode::None, inv_n_bits, eps_bits)));
             tile_regs_commit();
-            fin_out_dfb.reserve_back(2);
-            PACK((pack_reconfig_data_format(cb_fin_out)));
-            tile_regs_wait();
-            pack_tile(0, cb_fin_out);
-            pack_tile(1, cb_fin_out);
-            tile_regs_release();
-            fin_out_dfb.push_back(2);
+            pack_finalize();
         }
     } else {
         constexpr uint32_t in0 = dfb::neg_one;
@@ -1699,13 +1736,7 @@ ALWI void finalize_raw(uint32_t inv_n_bits, uint32_t eps_bits, uint32_t n_img) {
             MATH((_llk_math_eltwise_unary_sfpu_params_(
                 gn_finalize_sfpu, 0, ckernel::VectorMode::None, inv_n_bits ^ 0x80000000u, eps_bits)));
             tile_regs_commit();
-            fin_out_dfb.reserve_back(2);
-            PACK((pack_reconfig_data_format(cb_fin_out)));
-            tile_regs_wait();
-            pack_tile(0, cb_fin_out);
-            pack_tile(1, cb_fin_out);
-            tile_regs_release();
-            fin_out_dfb.push_back(2);
+            pack_finalize();
         }
     }
     gathered_dfb.pop_front(2 * R * NU);

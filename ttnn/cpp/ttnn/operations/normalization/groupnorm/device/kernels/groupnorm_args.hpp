@@ -32,7 +32,7 @@
 // Every kernel names all of the dataflow buffers as dfb::<name>, including the ones its variant never touches (a
 // discarded if-constexpr branch still names them), but the host binds a buffer to a kernel only where it produces or
 // consumes it and defines GN_DFB_<NAME> for it. An unbound name gets a placeholder token here that no executed code
-// reads. Placeholders sit above every real id (at most 25 buffers, ids 0..24) and below the 32 CB slots of Wormhole;
+// reads. Placeholders sit above every real id (at most 26 buffers, ids 0..25) and below the 32 CB slots of Wormhole;
 // the buffers paired in one tilize / untilize instantiation get distinct ones, since the helpers static_assert that
 // input and output differ even in code a variant never runs.
 namespace dfb {
@@ -88,6 +88,11 @@ constexpr DFBBindingToken<> stats_out{GN_UNBOUND};
 #endif
 #ifndef GN_DFB_GROUP_STATS
 constexpr DFBBindingToken<> group_stats{GN_UNBOUND};
+#endif
+#ifndef GN_DFB_STATS_EXPORT
+constexpr DFBBindingToken<> stats_export{GN_UNBOUND};  // root, mean / rstd requested: [mean, rstd] per image
+#else
+static_assert(uint32_t{stats_export} < GN_UNBOUND, "a bound dataflow buffer id must sit below the placeholders");
 #endif
 #ifndef GN_DFB_AFFINE_STAGING
 constexpr DFBBindingToken<> affine_staging{GN_UNBOUND};
