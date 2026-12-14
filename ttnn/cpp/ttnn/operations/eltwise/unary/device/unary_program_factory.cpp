@@ -604,6 +604,9 @@ ttnn::device_operation::ProgramArtifacts UnaryDeviceOperation::ProgramFactory::c
     constexpr uint32_t kComputeThreads = 4;
     constexpr uint32_t kWriterThreads = 2;
     static_assert(kComputeThreads % kReaderThreads == 0 && kComputeThreads % kWriterThreads == 0);
+    // Threaded readers and writers each take a transaction ID of their own, 1 to R + W, from the kernels' pool.
+    constexpr uint32_t kUserTxnIdMax = 7;  // USER_TXN_ID_MAX, tt-2xx dataflow_buffer_config.h
+    static_assert(kReaderThreads + kWriterThreads <= kUserTxnIdMax);
     const bool threaded = arch == tt::ARCH::QUASAR && generic_chain_kernel && !has_sharding && !rm_interleaved &&
                           !dram_flow && !needs_tmp0;
     const uint32_t reader_threads = threaded ? kReaderThreads : 1;
@@ -704,6 +707,7 @@ ttnn::device_operation::ProgramArtifacts UnaryDeviceOperation::ProgramFactory::c
                      {"READ_BURST", std::to_string(read_burst(plan.flow))},
                      {"DRAM_FLOW", dram_flow ? "1" : "0"},
                      {"WORK_QUEUE", work_queue ? "1" : "0"},
+                     {"THREAD_TRIDS", threaded ? "1" : "0"},
                  }},
         .dfb_bindings = {DFBBinding{
             .dfb_spec_name = IN_DFB,
@@ -732,6 +736,8 @@ ttnn::device_operation::ProgramArtifacts UnaryDeviceOperation::ProgramFactory::c
                      {"WRITE_BURST", std::to_string(write_burst(plan.flow))},
                      {"DRAM_FLOW", dram_flow ? "1" : "0"},
                      {"WORK_QUEUE", work_queue ? "1" : "0"},
+                     {"THREAD_TRIDS", threaded ? "1" : "0"},
+                     {"READER_THREADS", std::to_string(reader_threads)},
                  }},
         .dfb_bindings = {DFBBinding{
             .dfb_spec_name = OUT_DFB,

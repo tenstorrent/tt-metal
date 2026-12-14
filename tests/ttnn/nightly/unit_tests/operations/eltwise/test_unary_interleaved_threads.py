@@ -52,6 +52,17 @@ OPS = {
     ),
 }
 
+# Ops whose tiles are checked on DRAM and L1 interleaved memory (transaction-ID test below).
+TRID_OPS = {
+    "relu": (ttnn.relu, torch.relu, SIGNED),
+    "sigmoid": (ttnn.sigmoid, torch.sigmoid, SIGNED),
+    "exp": (ttnn.exp, torch.exp, SIGNED),
+    "erfc": (ttnn.erfc, torch.erfc, SIGNED),
+}
+OPS.update(TRID_OPS)
+# fp32 max abs error on this input: sigmoid 5.3e-3, erfc 1.35e-4. A skipped, repeated or misplaced tile is off by more.
+FP32_TOL = {"sigmoid": 1e-2, "erfc": 5e-4}
+
 DTYPES = {
     ttnn.bfloat16: (torch.bfloat16, 0.9999, 0.03),
     ttnn.float32: (torch.float32, 0.99999, 1e-4),
@@ -76,6 +87,7 @@ def shape_for(device, case):
 def run(op_name, x, dtype, tensor):
     op, reference, _ = OPS[op_name]
     _, pcc, tol = DTYPES[dtype]
+    tol = FP32_TOL.get(op_name, tol) if dtype == ttnn.float32 else tol
     want = reference(x.float())
     for _ in range(2):  # the second call reuses the cached program
         got = ttnn.to_torch(op(tensor)).float()
@@ -118,7 +130,9 @@ def random_input(op_name, shape, torch_dtype):
 
 
 # celu runs in bf16 only: on Quasar its fp32 Dest kernel does not compile with alpha as a runtime arg ("too few lregs").
-OP_DTYPES = [(op, dtype) for op in OPS for dtype in DTYPES if not (op == "celu" and dtype == ttnn.float32)]
+OP_DTYPES = [
+    (op, dtype) for op in OPS if op not in TRID_OPS for dtype in DTYPES if not (op == "celu" and dtype == ttnn.float32)
+]
 
 
 @pytest.mark.parametrize("case", CASES)
@@ -130,6 +144,17 @@ def test_unary_interleaved_threads(device, op_name, dtype, case):
     tensor = ttnn.from_torch(
         x, dtype=dtype, layout=ttnn.TILE_LAYOUT, device=device, memory_config=ttnn.DRAM_MEMORY_CONFIG
     )
+    run(op_name, x, dtype, tensor)
+
+
+# Threaded readers and writers tag their transfers with their own transaction IDs. q4 gives every thread tiles; L1
+# interleaved takes the same threaded program as DRAM.
+@pytest.mark.parametrize("memory_config", [ttnn.DRAM_MEMORY_CONFIG, ttnn.L1_MEMORY_CONFIG], ids=["dram", "l1"])
+@pytest.mark.parametrize("dtype", list(DTYPES), ids=["bf16", "fp32"])
+@pytest.mark.parametrize("op_name", list(TRID_OPS))
+def test_unary_threads_memory_configs(device, op_name, dtype, memory_config):
+    x = random_input(op_name, shape_for(device, "q4"), DTYPES[dtype][0])
+    tensor = ttnn.from_torch(x, dtype=dtype, layout=ttnn.TILE_LAYOUT, device=device, memory_config=memory_config)
     run(op_name, x, dtype, tensor)
 
 

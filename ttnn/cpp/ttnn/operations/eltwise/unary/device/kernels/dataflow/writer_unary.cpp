@@ -59,6 +59,15 @@ void kernel_main() {
     noc.async_write_barrier();
 #else
     const uint32_t page_bytes = dfb_dst.get_entry_size();
+#if THREAD_TRIDS
+    // Writer thread t tags its writes 1 + READER_THREADS + t, after the readers' IDs, so no barrier waits on another
+    // thread's transfers.
+    constexpr NocOptions opts = NocOptions::TXN_ID;
+    const NocOptVals trid{.trid = 1 + READER_THREADS + get_my_thread_id()};
+#else
+    constexpr NocOptions opts = NocOptions::DEFAULT;
+    const NocOptVals trid{};
+#endif
 #if DRAM_FLOW
     // Writes in the reader's page order, WRITE_BURST pages per flush.
     auto order = dram_read::RotatedPages::from_args();
@@ -85,12 +94,12 @@ void kernel_main() {
     const uint32_t num_threads = get_num_threads();
     for (uint32_t i = start_id + get_my_thread_id(); i < end_id; i += num_threads) {
         dfb_dst.wait_front(onepage);
-        noc.async_write(dfb_dst, dst, page_bytes, {}, {.page_id = i});
-        noc.async_writes_flushed();
+        noc.async_write<opts>(dfb_dst, dst, page_bytes, {}, {.page_id = i}, trid);
+        noc.async_writes_flushed<opts>(trid);
         dfb_dst.pop_front(onepage);
     }
 #endif  // DRAM_FLOW
-    noc.async_write_barrier();
+    noc.async_write_barrier<opts>(trid);
 #endif
 #endif
 }
