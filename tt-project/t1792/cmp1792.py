@@ -158,8 +158,13 @@ def main():
     ap.add_argument(
         "--noise", default=None, help=f"the start noise given to the reference (default {DATA}/noise-<case>-s42)"
     )
-    ap.add_argument("--arms", default=",".join(ARMS))
+    ap.add_argument("--arms", default=None, help="default dense,t2,nv; with --forwards 4: dense,s23,s24")
+    ap.add_argument("--forwards", type=int, default=6, choices=(4, 6), help="4: the card's 4-step grid (order o885)")
     a = ap.parse_args()
+    global N
+    N = a.forwards
+    if a.arms is None:
+        a.arms = ",".join(ARMS) if N == 6 else "dense,s23,s24"
     dev, ref, case = Path(a.dev), Path(a.ref), a.case
     noise = Path(a.noise) if a.noise else Path(DATA) / f"noise-{case}-s42"
     arms = [x for x in a.arms.split(",") if x]
@@ -365,18 +370,18 @@ def main():
             dx_.append(own[1])
 
         print(
-            f"{case} {arm}: PCC f1..f6 {line(sv_, 'pcc')} | final {cell(sx_[-1], 'pcc')} | rel err % {line(sv_, 'rel', 100, 2)} | final {cell(sx_[-1], 'rel', 100, 2)}"
+            f"{case} {arm}: PCC f1..f{N} {line(sv_, 'pcc')} | final {cell(sx_[-1], 'pcc')} | rel err % {line(sv_, 'rel', 100, 2)} | final {cell(sx_[-1], 'rel', 100, 2)}"
         )
         print(
-            f"{case} {arm}: video latent after f1..f6: PCC {line(sx_, 'pcc')} | cosine {line(sx_, 'cos')} | rel err % {line(sx_, 'rel', 100, 2)}"
+            f"{case} {arm}: video latent after f1..f{N}: PCC {line(sx_, 'pcc')} | cosine {line(sx_, 'cos')} | rel err % {line(sx_, 'rel', 100, 2)}"
         )
-        print(f"{case} {arm}: video velocity cosine f1..f6 {line(sv_, 'cos')}")
+        print(f"{case} {arm}: video velocity cosine f1..f{N} {line(sv_, 'cos')}")
         print(
-            f"{case} {arm}: audio velocity PCC f1..f6 {line(sva_, 'pcc')} | final latent {cell(sxa_[-1], 'pcc')} | rel err % {line(sva_, 'rel', 100, 2)} | final {cell(sxa_[-1], 'rel', 100, 2)}"
+            f"{case} {arm}: audio velocity PCC f1..f{N} {line(sva_, 'pcc')} | final latent {cell(sxa_[-1], 'pcc')} | rel err % {line(sva_, 'rel', 100, 2)} | final {cell(sxa_[-1], 'rel', 100, 2)}"
         )
         if arm != "dense" and any(dv_ + dx_):
             print(
-                f"{case} {arm} against our own dense arm: velocity PCC f1..f6 {line(dv_, 'pcc')} | latent after f1..f6 PCC {line(dx_, 'pcc')} | latent rel err % {line(dx_, 'rel', 100, 2)}"
+                f"{case} {arm} against our own dense arm: velocity PCC f1..f{N} {line(dv_, 'pcc')} | latent after f1..f{N} PCC {line(dx_, 'pcc')} | latent rel err % {line(dx_, 'rel', 100, 2)}"
             )
 
     with open(out, "w") as f:

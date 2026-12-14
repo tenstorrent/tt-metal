@@ -135,3 +135,31 @@ box and close ledger entry 10053.
   cmp1792.py against the forwards that are in; then `run fl`. All device jobs before 21:00 PST.
 - A status look that needs no lock: `timeout 25 ssh -o BatchMode=yes -o ConnectTimeout=12 yyz2-c21u08 'tail -n 2
   /mnt/raid/smarton/fasth3-t1792/detach/queue.log'` (read only).
+
+## State at 16:48 PST 12-13 (run 7104, after its 3rd compaction)
+
+Done in this run:
+- Device dump, 6 forwards, text: job t1792text-1214003947, 16:39:49-16:42:00 PST, 133 s, rc 0. Arms dense, t2, nv,
+  plain all ok=True, bad=[], forwards_dumped=6, prompt_rows=100. Dump check: plain (no dump) and dense (dump) give
+  the same latent, frames and audio sha256, so the dump changes nothing. On the box: dev-out/text/.
+- Device dump, 6 forwards, first + last: job t1792fl-1214004310, 16:43:12-16:45:15 PST, 125 s, rc 0. The same four
+  arms ok=True, bad=[]. On the box: dev-out/fl/. Neither is fetched yet.
+- 4-forward mode of the kit (order o885): drive1792.py (`T1792_FORWARDS=4`: arms dense `-d3`, s23 = sparse on
+  forwards 2-3 `-d1`, s24 = sparse on forwards 2-4 `-d0`, plain `-d2`; base = task 1801's drive1801.py),
+  devjob1792.sh (cases text4, fl4; outputs dev-out/text4, dev-out/fl4; the manifest now has 7 small files),
+  devsend1792.sh (new action `copykit`: the small files alone), cmp1792.py (`--forwards 4`, arms dense,s23,s24).
+  drive1801.py is from branch ttp/t1801-flash-at-the-model-card-s-4-step-grid-de, kept in
+  /home/smarton/fasth3/data/flash-authors-ref/t1801-files/ (sha256 57a9aff1...). 4 forwards on our tree =
+  `num_inference_steps=5` at ltx-rt 46dfa072d6a5, the tree the kit already staged.
+
+Next, in order:
+1. `bash tt-project/t1792/devsend1792.sh stage`, then `ttp lock --cpu yyz2-c21u08 -- bash
+   tt-project/t1792/devsend1792.sh copykit`, then `... check`. The kit on the box has the old 6-file manifest until
+   then: every further `run` needs this first.
+2. `ttp detach devtext4 --lock yyz2-c21u08 --idle-ok "the device job runs on yyz2-c21u08" -- bash
+   tt-project/t1792/devsend1792.sh run text4`, then the same with fl4. Both before 21:00 PST.
+3. Fetch: `ttp lock --cpu yyz2-c21u08 -- bash tt-project/t1792/devsend1792.sh fetch text` (fl, text4, fl4) into
+   /home/smarton/fasth3/data/flash-authors-ref/dev-<case>-s42/.
+4. When a reference folder has DONE: fetch its forwardNN.pt and authors-export.mp4, run cmp1792.py and
+   clipcmp1792.py (commands above; `--forwards 4 --case text` for the 4-step folders), post the ROWS note.
+5. At the end of the task: remove /mnt/raid/smarton/fasth3-t1792 on the box, close ledger entries 10053 and 10096.

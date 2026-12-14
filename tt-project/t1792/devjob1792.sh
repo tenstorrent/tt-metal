@@ -33,21 +33,26 @@ set -uo pipefail
 K=/mnt/raid/smarton/fasth3-t1792/dev; OB=/mnt/raid/smarton/fasth3-t1792/dev-out
 ENVF=tasks/served-sol5d1-46dfa072d6a5-a29b7b89691c.env
 if [ "${1:-}" != --body ]; then
-  case ${1:-} in text|fl) ;; *) echo "usage: devjob1792.sh text|fl [noplain]"; exit 2 ;; esac
-  case ${2:-} in ''|noplain) ;; *) echo "usage: devjob1792.sh text|fl [noplain]"; exit 2 ;; esac
+  case ${1:-} in text|fl|text4|fl4) ;; *) echo "usage: devjob1792.sh text|fl|text4|fl4 [noplain]"; exit 2 ;; esac
+  case ${2:-} in ''|noplain) ;; *) echo "usage: devjob1792.sh text|fl|text4|fl4 [noplain]"; exit 2 ;; esac
   exec timeout -s TERM 570 bash "$0" --body "$1" "${2:-}"
 fi
-CASE=${2:-}; PLAIN=1; [ "${3:-}" != noplain ] || PLAIN=0
-case $CASE in text) SCENE=st1 ;; fl) SCENE=ex4 ;; *) echo "usage: devjob1792.sh text|fl [noplain]"; exit 2 ;; esac
+# text4 / fl4 (order o885): the card's 4-step grid, in a folder of its own (dev-out/text4, dev-out/fl4), with task
+# 1801's drive1801.py as the base (drive1779 with the clip's own forward count) and the arms dense, s23 (sparse on
+# forwards 2-3) and s24 (sparse on forwards 2-4)
+CA=${2:-}; PLAIN=1; [ "${3:-}" != noplain ] || PLAIN=0
+case $CA in text) CASE=text; SCENE=st1; FW=6 ;; fl) CASE=fl; SCENE=ex4; FW=6 ;; text4) CASE=text; SCENE=st1; FW=4 ;;
+fl4) CASE=fl; SCENE=ex4; FW=4 ;; *) echo "usage: devjob1792.sh text|fl|text4|fl4 [noplain]"; exit 2 ;; esac
+if [ $FW = 4 ]; then BDRV=drive1801.py; else BDRV=drive1779.py; fi
 case $(hostname -s) in
 bh-glx-803-c21u08) T=/mnt/raid/smarton/fasth3-c21u08 ;;
 *) echo "devjob1792: this is $(hostname -s), not yyz2-c21u08"; exit 2 ;;
 esac
 BUDGET=540   # the inner budget: driver deadline at BUDGET - 30, stop file at BUDGET - 5; the outer limit is 570 s
-OUT=$OB/$CASE; ROOT=$OUT/run; LABEL=t1792$CASE-served; START=$(date +%s); JOB=t1792$CASE-$(date +%m%d%H%M%S)
-ARMS="dense t2 nv"; [ $PLAIN = 0 ] || ARMS="$ARMS plain"
+OUT=$OB/$CA; ROOT=$OUT/run; LABEL=t1792$CASE-served; START=$(date +%s); JOB=t1792$CA-$(date +%m%d%H%M%S)
+if [ $FW = 4 ]; then ARMS="dense s23 s24"; else ARMS="dense t2 nv"; fi; [ $PLAIN = 0 ] || ARMS="$ARMS plain"
 mkdir -p $OUT || exit 3
-job_say() { local m; m="devjob1792 $CASE $(TZ=America/Los_Angeles date '+%H:%M:%S PST'): $*"; echo "$m" >> $OUT/job.log; echo "$m"; }
+job_say() { local m; m="devjob1792 $CA $(TZ=America/Los_Angeles date '+%H:%M:%S PST'): $*"; echo "$m" >> $OUT/job.log; echo "$m"; }
 ms() { echo $(($(date +%s%N) / 1000000)); }
 caught() {  # caught <pid> <mask>: does the driver catch that signal now (SigCgt of /proc/<pid>/status)? An uncaught one would kill it.
   local c; c=$(awk '/^SigCgt/ {print $2}' /proc/$1/status 2> /dev/null)
@@ -81,15 +86,15 @@ fin() { echo "$1" > $OUT/rc; [ "$1" != 0 ] || date -u +%FT%TZ > $OUT/DONE; rm -f
 [ ! -e $T/HOLD ] || { job_say "the lane has a HOLD file: nothing opened"; exit 75; }
 for f in $T/in/frames/ex4-first.png $T/in/frames/ex4-last.png $T/models/minimax-h3/model_index.json \
   $T/models/flash/fl2va_bf16/config.json $T/models/flash/fl2va_bf16/diffusion_pytorch_model.safetensors.index.json \
-  $T/venv/bin/python $K/drive1792.py $K/drive1779.py $K/cases1762t.json $K/$ENVF $K/pictures.sha256 $K/MANIFEST.sha256; do
+  $T/venv/bin/python $K/drive1792.py $K/$BDRV $K/cases1762t.json $K/$ENVF $K/pictures.sha256 $K/MANIFEST.sha256; do
   [ -s $f ] || { job_say "missing: $f; nothing opened"; exit 3; }
 done
 # the small files of the kit are the staged ones (the tree is checked whole by `devsend1792.sh send`)
-(cd $K && grep -E '  \./(devjob1792\.sh|drive1792\.py|drive1779\.py|cases1762t\.json|pictures\.sha256|tasks/[A-Za-z0-9_.-]+\.env)$' MANIFEST.sha256 > $OUT/kit.sha256 \
-  && [ "$(grep -c . $OUT/kit.sha256)" = 6 ] && sha256sum -c --quiet $OUT/kit.sha256 > $OUT/kit.check 2>&1) \
+(cd $K && grep -E '  \./(devjob1792\.sh|drive1792\.py|drive1779\.py|drive1801\.py|cases1762t\.json|pictures\.sha256|tasks/[A-Za-z0-9_.-]+\.env)$' MANIFEST.sha256 > $OUT/kit.sha256 \
+  && [ "$(grep -c . $OUT/kit.sha256)" = 7 ] && sha256sum -c --quiet $OUT/kit.sha256 > $OUT/kit.check 2>&1) \
   || { job_say "REFUSED: the kit's small files are not the staged ones ($(head -n 2 $OUT/kit.check 2> /dev/null | tr '\n' ' ' | cut -c1-200)); nothing opened"; exit 3; }
-grep -q '# READY1205' $K/drive1779.py && grep -q '# READY1739C' $K/drive1779.py && grep -q '^# END1739C' $K/drive1779.py \
-  || { job_say "the driver copy drive1779.py is not whole"; exit 3; }
+grep -q '# READY1205' $K/$BDRV && grep -q '# READY1739C' $K/$BDRV && grep -q '^# END1739C' $K/$BDRV \
+  || { job_say "the driver copy $BDRV is not whole"; exit 3; }
 grep -q '^test_t1205 = ' $K/drive1792.py || { job_say "the driver copy drive1792.py is not whole"; exit 3; }
 grep -q "\"$SCENE\":" $K/cases1762t.json || { job_say "cases1762t.json has no \"$SCENE\"; nothing opened"; exit 3; }
 # the env file: the six lines of task 1779's Sol worker file, each once, these values, nothing else
@@ -152,7 +157,7 @@ BASE=(PATH=$T/venv/bin:/usr/local/bin:/usr/bin:/bin HOME=$T/home TMPDIR=$OUT/tmp
   LD_LIBRARY_PATH=$B/build_Release/lib TT_METAL_HOME=$B TT_METAL_KERNEL_PATH=$W PYTHONPATH=$W:$B/ttnn:$B/tools
   PYTHONDONTWRITEBYTECODE=1 HF_HUB_OFFLINE=1 TT_METAL_CACHE=$JIT TT_DIT_CACHE_DIR=$T/cache/dit
   MINIMAX_H3_DYNAMIC_LENGTH=0)
-DRV=$TD/drive_t1792_$CASE.py; LOG=$OUT/driver.log; KEY=test_t1205
+DRV=$TD/drive_t1792_$CA.py; LOG=$OUT/driver.log; KEY=test_t1205
 cp $K/drive1792.py $DRV || fin 3
 rm -f $ROOT/stopped $ROOT/done
 # the served Flash load of job1779.sh (T1712_SERVED=1, neither off key, T1700_ARM=served) plus the env file's lines;
@@ -162,7 +167,7 @@ RUN=(MINIMAX_H3_MODEL_PATH=$T/models/minimax-h3 LTX_TRACED=1 MINIMAX_H3_WARMUP_S
   T1205_ROOT=$ROOT T1205_LABEL=$LABEL T1205_CASES=$K/cases1762t.json T1205_FRAME=$T/in/frames/ex4-first.png
   T1205_END=$T/in/frames/ex4-last.png T1205_OPT= T1205_SHA=$(cat $W/COMMIT) T1205_DEADLINE=$DL
   T1205_JOB=$JOB T1205_FIRST=flash T1205_STOP_FILE=$OUT/stop "${EXTRA[@]}" T1700_ARM=served T1700_BUILD=$BK
-  T1792_CASE=$CASE T1792_OUT=$OUT T1792_BASE=$K/drive1779.py T1792_PLAIN=$PLAIN)
+  T1792_CASE=$CASE T1792_OUT=$OUT T1792_BASE=$K/$BDRV T1792_PLAIN=$PLAIN T1792_FORWARDS=$FW)
 job_say "start $JOB: arms to do:$todo; $left s to the driver's deadline, tree $(head -c 12 $W/COMMIT) (${W#$K/}), ${B##*/}, kernel cache ${JIT#$T/}, load $(cut -d' ' -f1 /proc/loadavg)"
 STOPF=$OUT/stop; rm -f $STOPF; echo $$ > $OUT/pid
 TERMED=; trap 'TERMED=1' TERM HUP INT; trap ':' PIPE

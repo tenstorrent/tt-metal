@@ -28,11 +28,12 @@ ST=$D/stage-dev/dev; A=yyz2-c21u08; TB=/mnt/raid/smarton/fasth3-t1792; K=$TB/dev
 LANE=/mnt/raid/smarton/fasth3-c21u08
 SSH="ssh -n -o BatchMode=yes -o ConnectTimeout=20"
 TTP=$R/tt-project/harness/bin/ttp
-usage() { echo "usage: devsend1792.sh stage|send|run CASE [noplain]|stop CASE|fetch CASE [frames]|status   (CASE: text or fl)"; exit 2; }
-case_arg() { case ${1:-} in text|fl) ;; *) usage ;; esac; }
+S4=$D/t1801-files   # task 1801's drive1801.py (drive1779 with the clip's own forward count), from its branch by git show
+usage() { echo "usage: devsend1792.sh stage|send|copykit|run CASE [noplain]|stop CASE|fetch CASE [frames]|status   (CASE: text, fl, or at the 4-step grid text4, fl4)"; exit 2; }
+case_arg() { case ${1:-} in text|fl|text4|fl4) ;; *) usage ;; esac; }
 case ${1:-} in
 stage)
-  for f in $X/drive1792.py $X/devjob1792.sh $S/drive1779.py $S/cases1762t.json $S/$ENVF $D/in/first.png $D/in/last.png \
+  for f in $X/drive1792.py $X/devjob1792.sh $S/drive1779.py $S4/drive1801.py $S/cases1762t.json $S/$ENVF $D/in/first.png $D/in/last.png \
     $D/in/st1-prompt.txt $D/in/ex4-prompt.txt; do [ -s $f ] || { echo "missing: $f"; exit 1; }; done
   [ "$(git -C $R rev-parse --verify -q "$SHA^{commit}")" = $SHA ] || { echo "commit $SHA is not in $R"; exit 1; }
   # the lane's build a29b7b89691c serves this tree only if nothing compiled differs (chain1779.sh's check)
@@ -50,7 +51,7 @@ EOF
   git -C $R archive $SHA models tests tt_py_test_utils_common conftest.py pytest.ini | tar -x -C $ST.new/$TREE
   echo $SHA > $ST.new/$TREE/COMMIT
   find $ST.new/$TREE -exec touch -h -d @1797114645 {} +   # the mtime task 1779's copy of this tree had on the lane
-  cp $X/drive1792.py $X/devjob1792.sh $S/drive1779.py $S/cases1762t.json $ST.new/
+  cp $X/drive1792.py $X/devjob1792.sh $S/drive1779.py $S4/drive1801.py $S/cases1762t.json $ST.new/
   cp $S/$ENVF $ST.new/tasks/
   chmod 755 $ST.new/devjob1792.sh
   printf '%s  ex4-first.png\n%s  ex4-last.png\n' "$(sha256sum < $D/in/first.png | cut -d' ' -f1)" \
@@ -63,6 +64,10 @@ copy)   # the copy alone (it may wait long for the copy lane: not under the box 
   [ -s $ST/MANIFEST.sha256 ] || { echo "no stage folder: run stage first"; exit 1; }
   (cd $ST && sha256sum -c --quiet MANIFEST.sha256) || { echo "the stage folder does not match its manifest: run stage again"; exit 1; }
   $TTP copy -- rsync -a -e "ssh -o BatchMode=yes -o ConnectTimeout=20" $ST/ $A:$K/ ;;
+copykit)  # the kit's small files alone (the staged tree is already on the box and unchanged: `check` proves it after)
+  [ -s $ST/MANIFEST.sha256 ] || { echo "no stage folder: run stage first"; exit 1; }
+  (cd $ST && sha256sum -c --quiet MANIFEST.sha256) || { echo "the stage folder does not match its manifest: run stage again"; exit 1; }
+  $TTP copy -- rsync -a -e "ssh -o BatchMode=yes -o ConnectTimeout=20" --exclude="/$TREE/" $ST/ $A:$K/ ;;
 check)  # the manifest check on the box alone (under ttp lock --cpu)
   timeout 120 $SSH $A "cd $K && sha256sum -c --quiet MANIFEST.sha256 && echo \"box copy matches the manifest (\$(grep -c . MANIFEST.sha256) files)\" && ls $K | head -n 12" ;;
 send)
@@ -102,13 +107,13 @@ fetch)
   mkdir -p $D/dev-$C-s42
   $TTP copy -- rsync -a --partial -e "ssh -o BatchMode=yes -o ConnectTimeout=20" --exclude=tmp/ --exclude=pid ${EX[@]+"${EX[@]}"} \
     $A:$O/$C/ $D/dev-$C-s42/
-  echo "fetch $C -> $D/dev-$C-s42: rc $(cat $D/dev-$C-s42/rc 2> /dev/null || echo -), rows $(grep -c . $D/dev-$C-s42/rows.jsonl 2> /dev/null || true), arms done $(ls $D/dev-$C-s42/$C-*/DONE 2> /dev/null | wc -l), forward files $(ls $D/dev-$C-s42/$C-*/f0?-v.npy 2> /dev/null | wc -l), mp4s $(ls $D/dev-$C-s42/run/*.mp4 2> /dev/null | wc -l), $(du -sm $D/dev-$C-s42 | cut -f1) MB" ;;
+  echo "fetch $C -> $D/dev-$C-s42: rc $(cat $D/dev-$C-s42/rc 2> /dev/null || echo -), rows $(grep -c . $D/dev-$C-s42/rows.jsonl 2> /dev/null || true), arms done $(ls $D/dev-$C-s42/*-*/DONE 2> /dev/null | wc -l), forward files $(ls $D/dev-$C-s42/*-*/f0?-v.npy 2> /dev/null | wc -l), mp4s $(ls $D/dev-$C-s42/run/*.mp4 2> /dev/null | wc -l), $(du -sm $D/dev-$C-s42 | cut -f1) MB" ;;
 status)
   REMOTE='cd '$O' 2> /dev/null || { echo "no dev-out folder yet"; exit 0; }
-for c in text fl; do
+for c in text fl text4 fl4; do
   [ -d $c ] || { echo "$c: no folder"; continue; }
   run=no; p=$(cat $c/pid 2> /dev/null); [ -n "$p" ] && [ -d /proc/$p ] && run=yes
-  echo "$c: rc $(cat $c/rc 2> /dev/null || echo -), DONE $(ls $c/DONE 2> /dev/null | wc -l), arms done $(ls $c/$c-*/DONE 2> /dev/null | wc -l), rows $(grep -c . $c/rows.jsonl 2> /dev/null), body running $run"
+  echo "$c: rc $(cat $c/rc 2> /dev/null || echo -), DONE $(ls $c/DONE 2> /dev/null | wc -l), arms done $(ls $c/*-*/DONE 2> /dev/null | wc -l), rows $(grep -c . $c/rows.jsonl 2> /dev/null), body running $run"
   tail -n 2 $c/job.log 2> /dev/null | cut -c1-240
 done'
   timeout 60 $SSH $A "$REMOTE" ;;

@@ -57,21 +57,36 @@ OUT = Path(os.environ["T1792_OUT"])
 BASE = os.environ["T1792_BASE"]
 PLAIN = os.environ.get("T1792_PLAIN", "1") == "1"
 LABEL = os.environ["T1205_LABEL"]
-SEED, FRAMES, FORWARDS = 42, 107, 6
+SEED, FRAMES = 42, 107
+# T1792_FORWARDS=4: the card's 4-step grid (order o885). The base is then task 1801's drive1801.py (drive1779 with the
+# clip's own forward count: -d3 every forward dense, -d1 sparse on 2-3, -d0 sparse on 2-4).
+FORWARDS = int(os.environ.get("T1792_FORWARDS", "6"))
+if FORWARDS not in (4, 6):
+    raise RuntimeError(f"T1792 refused: T1792_FORWARDS={FORWARDS} is not 4 or 6")
 SCENES = {"text": ("st1", "t"), "fl": ("ex4", "e")}
 if CASE not in SCENES:
     raise RuntimeError(f"T1792 refused: T1792_CASE={CASE!r} is not text or fl")
 SCENE, MODE = SCENES[CASE]
 CORE = f"{SCENE}s-n{FRAMES}-f{FORWARDS}-{MODE}-s{SEED}"
 # arm: (drive1779's plan token, the per-job keys, the dense flag of each forward, dump)
-ARMS = {
-    "warm": ("w" + CORE, {}, [True, False, False, False, False, False], False),
-    "dense": (CORE + "-d5", {"H3_SOL_DENSE_JOB": "1"}, [True] * 6, True),
-    "t2": (CORE + "-d2", {"H3_SOL_SPARSE_STEPS_JOB": "2-4"}, [True, False, False, False, True, True], True),
-    "nv": (CORE, {"H3_SOL_SPARSE_STEPS_JOB": "3-6"}, [True, True, False, False, False, False], True),
-    "plain": (CORE + "-d4", {"H3_SOL_DENSE_JOB": "1"}, [True] * 6, False),
-}
-ORDER = ["warm", "dense", "t2", "nv"] + (["plain"] if PLAIN else [])
+if FORWARDS == 6:
+    ARMS = {
+        "warm": ("w" + CORE, {}, [True, False, False, False, False, False], False),
+        "dense": (CORE + "-d5", {"H3_SOL_DENSE_JOB": "1"}, [True] * 6, True),
+        "t2": (CORE + "-d2", {"H3_SOL_SPARSE_STEPS_JOB": "2-4"}, [True, False, False, False, True, True], True),
+        "nv": (CORE, {"H3_SOL_SPARSE_STEPS_JOB": "3-6"}, [True, True, False, False, False, False], True),
+        "plain": (CORE + "-d4", {"H3_SOL_DENSE_JOB": "1"}, [True] * 6, False),
+    }
+    ORDER = ["warm", "dense", "t2", "nv"] + (["plain"] if PLAIN else [])
+else:
+    ARMS = {
+        "warm": ("w" + CORE, {}, [True, False, False, False], False),
+        "dense": (CORE + "-d3", {"H3_SOL_DENSE_JOB": "1"}, [True] * 4, True),
+        "s23": (CORE + "-d1", {"H3_SOL_SPARSE_STEPS_JOB": "2-3"}, [True, False, False, True], True),
+        "s24": (CORE + "-d0", {"H3_SOL_SPARSE_STEPS_JOB": "2-4"}, [True, False, False, False], True),
+        "plain": (CORE + "-d2", {"H3_SOL_DENSE_JOB": "1"}, [True] * 4, False),
+    }
+    ORDER = ["warm", "dense", "s23", "s24"] + (["plain"] if PLAIN else [])
 NAME = {a: f"{LABEL}-{ARMS[a][0]}" for a in ORDER}
 ARM_OF = {v: k for k, v in NAME.items()}
 FILE_KEYS = {"H3_SOL_ATTN": "1", "H3_SOL_TAU": "1.25", "H3_SOL_DENSE_STEPS": "1", "H3_SOL_DENSE_LAYERS": "0"}
@@ -346,13 +361,13 @@ def _row(arm, c, folder, flags, clip_s):
         or clip.get("forwards") != FORWARDS
         or (clip.get("request") or {}).get("num_frames") != FRAMES
     ):
-        bad.append("the clip record is not seed 42, 6 forwards, 107 frames")
+        bad.append(f"the clip record is not seed 42, {FORWARDS} forwards, 107 frames")
     if not mp4.is_file():
         bad.append("no mp4")
     files = list(one.get("files") or [])
     if dump:
         if one.get("forwards") != FORWARDS:
-            bad.append(f"{one.get('forwards')} forwards dumped (6 expected; a step cache or another route ran)")
+            bad.append(f"{one.get('forwards')} forwards dumped ({FORWARDS} expected; a step cache or another route ran)")
         if one.get("errors"):
             bad.append(f"dump errors: {one['errors'][:3]}")
         expect = [f"f{i:02d}-{k}.npy" for i in range(FORWARDS) for k in ("x", "xa", "v", "va")]
