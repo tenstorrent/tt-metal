@@ -15,6 +15,7 @@ BOX=yyz2-d30u08
 Q=/mnt/raid/smarton/fasth3-d30u08/t1900
 PY=/home/smarton/fasth3/data/ecapa/venv/bin/python
 E1RC=$1
+T1=${T1:-e1} T2=${T2:-e2} # the job tags (a second pair after a fixed failure: T1=e3 T2=e4)
 SSH="ssh -o BatchMode=yes -o ConnectTimeout=20"
 say() { echo "chain1900 $(TZ=America/Los_Angeles date +%H:%M:%S) PST: $*"; }
 code_of() { sed -n 's/^RC \([0-9]*\) .*/\1/p' "$O/$1.rec" 2> /dev/null | head -n 1; }
@@ -25,8 +26,8 @@ until [ -s "$E1RC" ]; do
   [ $n -le 240 ] || { say "80 minutes and e1's sender has not ended"; exit 75; }
   sleep 20
 done
-c1=$(code_of e1)
-say "e1 ended: code ${c1:-none} (sender: $(head -c 20 "$E1RC" | tr '\n' ' '))"
+c1=$(code_of $T1)
+say "$T1 ended: code ${c1:-none} (sender: $(head -c 20 "$E1RC" | tr '\n' ' '))"
 c2=
 if [ "${c1:-}" = 7 ]; then
   n=0 w=
@@ -40,10 +41,10 @@ if [ "${c1:-}" = 7 ]; then
     sleep 60
   done
   if [ "$w" != long ]; then
-    say "e2: sent with $w jobs waiting"
-    $S run $BOX 1900 e2 570 "eros voice scene: the clips left" -- bash $Q/r1900.sh erosmax lightx2v
-    say "e2's sender ended $?"
-    c2=$(code_of e2)
+    say "$T2: sent with $w jobs waiting"
+    $S run $BOX 1900 $T2 570 "eros voice scene: the clips left" -- bash $Q/r1900.sh erosmax lightx2v
+    say "$T2's sender ended $?"
+    c2=$(code_of $T2)
   fi
 fi
 
@@ -76,6 +77,6 @@ if [ "$clips" -gt 0 ]; then
       /home/smarton/fasth3/data/ecapa/dl-ecapa &&
     $PY -I $R/tt-project/t1900/rows1900.py table $D/rows && rows=yes
 fi
-echo "e1 ${c1:-none} e2 ${c2:-not-sent} fetched $got clips $clips rows $rows" > $D/chain.status
+echo "$T1 ${c1:-none} $T2 ${c2:-not-sent} fetched $got clips $clips rows $rows" > $D/chain.status
 say "$(cat $D/chain.status)"
 [ $got = yes ]

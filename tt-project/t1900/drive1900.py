@@ -137,6 +137,11 @@ def _run(mesh_device):
         (ROOT / "done").write_text("all clips\n")
         return
     try:
+        # the box's venv has no torchaudio (job e1): a voice must already be at the audio VAE's 32 kHz
+        for name in {c["voice"] for c in todo if c.get("voice")}:
+            rate_in = int(decode_reference_audio(str(PLAN["voices"][name]))[1])
+            if rate_in != 32000:
+                raise RuntimeError(f"voice {name} is at {rate_in} Hz, not 32000: the tree would need torchaudio")
         pipeline = _create(mesh_device)
         # no audio trace without the tree's warm-up (as tt-project/t1886/orig/drive1856.py)
         trace_audio = pipeline.trace_audio
