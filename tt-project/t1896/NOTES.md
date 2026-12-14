@@ -42,8 +42,19 @@ Design: ltx-rt-mac note 14e2619b8e43ece6 (reply route `ttp note --reply 14e2619b
   `if not (first_stage or keep_prompt): ttnn.deallocate(prompt_device)` -> pass `keep_prompt=True` in every arm.
   5185 `warm = (state.warm if rows_pins else state.warm_table) and cond_bound`; 5543-5545 set `state.warm` after
   a full loop only -> check that an arm stopped at forward 0 leaves `traced` False in all arms; record it.
-- Still to read: `_denoise` 5180-5290 and 5530-5560 (finally block), `tt-project/t1870/arm1870.sh`, `snd1870.sh`,
-  kit `send.sh` + `job.sh`, and seconds (`load_s`, `forward_s`) from a t1870 dump to choose one job or two.
+- Read 07:58 PST: an exception at forward 0 skips `state.warm = True` and the read-back into the host rows (both
+  after the `finally`), so every arm runs untraced on the same path; still clone the host rows per arm.
+  `_pending_prefix` = [(refined text, 0), (picture projection, prompt_cap), (voice projection, prompt_cap +
+  cond video cap)], consumed by `prologue` at the first forward -> read them in the forward hook before the call.
+- Box facts (yyz2-d30u08, host bh-glx-803-d30u08): tree `/mnt/raid/smarton/fasth3-d30u08/tree-0ef5cfaa8ead`
+  (COMMIT 0ef5cfaa8ead29bf1e51078c78cf12f53c338ca8) + `build-a29b7b89691c`; inputs `t1870/in/hedgehog/` (first.png,
+  last.png, prompt.txt, voice.wav e5c8efda351bf96d = R's source) -> `T1809_IN`, read only; flash weights
+  `/mnt/raid/smarton/fasth3-t1793/flash`; job.env = `TT_METAL_HOME=/mnt/raid/smarton/fasth3-d30u08/build-a29b7b89691c`.
+- Timing read from task 1870's arm v6 log (same case): load 37.5 s, reference encode 4.9 s, first untraced forward
+  4.2 s -> D, sham, R, Z fit ONE job (budget 570 s).
+- Arm script pattern: `tt-project/t1870/arm1870.sh` (env -i, hostname check, DEV.sha256, collect mode, mask check,
+  32 chips, heartbeat, exit 0 on DONE / 7 stopped / 6 failed). Kit: `tt-project/harness/templates/broker-box/send.sh
+  run yyz2-d30u08 1896 <tag> 570 "<what>" -- bash <Q>/bin/arm1896.sh <tag>`; probe: `send.sh probe yyz2-d30u08 1896 <tag>`.
 
 ## Next step (exact)
 1. Write `drive1896.py` on `tt-project/t1842/drive1842.py` + hooks of `tt-project/t1870/drive1870.py`: no warm
