@@ -369,18 +369,34 @@ std::vector<KernelDescriptor> ChipProgram::engine(std::vector<CBDescriptor>& cbs
         2 * sizing.router_k_chunk_tiles * router_core_row_tiles * kBf16TileBytes,
         bf16,
         kBf16TileBytes);
+    // Before gate/up, router weights can borrow W and H storage up to the first live X or router buffer.
+    const int64_t router_weight_bytes =
+        int64_t(sizing.router_expert_tiles_per_column) * model.router_k_tiles * kBf16TileBytes;
+    const int64_t router_scratch_bytes = std::min(sizing.at("rx"), int64_t(x_offset)) - sizing.at("wown");
+    const bool cache_router_weights = router_weight_bytes <= router_scratch_bytes;
+    const uint32_t logit_bytes = sizing.router_expert_tiles_per_column * router_core_row_tiles * kFp32TileBytes;
+    // When all receivers can retain W, use the vacated W slots for the earlier logits.
+    // Keep the last iteration at ro since it may stay live during gate/up.
+    const int64_t earlier_logit_bytes = int64_t(model.router_iterations - 1) * logit_bytes;
+    const bool retain_router_weights =
+        model.router_iterations > 1 && cache_router_weights && earlier_logit_bytes <= sizing.at("ro") - sizing.at("rw");
+    const uint32_t output_prefix = retain_router_weights ? u32(earlier_logit_bytes) : 0;
     add_cb(
         kRouterWCb,
-        "rw",
-        2 * sizing.router_expert_tiles_per_column * sizing.router_k_chunk_tiles * kBf16TileBytes,
+        retain_router_weights ? "wown" : "rw",
+        retain_router_weights
+            ? router_weight_bytes
+            : 2 * sizing.router_expert_tiles_per_column * sizing.router_k_chunk_tiles * kBf16TileBytes,
         bf16,
         kBf16TileBytes);
-    add_cb(
+    cbs.push_back(arena_cb(
+        buffers[SOURCE_ARENA],
         kRouterOutCb,
-        "ro",
-        sizing.router_expert_tiles_per_column * router_core_row_tiles * kFp32TileBytes,
+        u32(sizing.at("ro")) - output_prefix,
+        output_prefix + logit_bytes,
         fp32,
-        kFp32TileBytes);
+        kFp32TileBytes,
+        all_cores));
     add_cb(SHARED_EXPERT_CB_PARTIAL_SUMS, "acc", sizing.accumulator_pages * kFp32TileBytes, fp32, kFp32TileBytes);
 
     std::vector<uint32_t> x_accessor_args, w_accessor_args, y_accessor_args;
@@ -424,7 +440,6 @@ std::vector<KernelDescriptor> ChipProgram::engine(std::vector<CBDescriptor>& cbs
                     arena_arg("hall"),
                     u32(model.engine_virtual_core(0, core_y).x),
                     u32(model.engine_virtual_core(engine_columns - 1, core_y).x)});
-            add(brisc_args, arena_arg("rx"));
             add(brisc_args, family_table);
             for (uint32_t column = 0; column < engine_columns; ++column) {
                 add(brisc_args, u32(model.engine_virtual_core(column, core_y).x));
@@ -434,24 +449,13 @@ std::vector<KernelDescriptor> ChipProgram::engine(std::vector<CBDescriptor>& cbs
             add(brisc_args, source_arg(SOURCE_Y));
             add(brisc_args, reduce_scatter_row_dataflow_args(core_x, core_y));
             add(brisc_args, latent_row_dataflow_args(core_x, core_y));
-            Args router_logits_args;
             // (the router logits' args)
             const uint32_t first_expert_tile = core_x * sizing.router_expert_tiles_per_column;
             const uint32_t num_expert_tiles = u32(std::max<int64_t>(
                 0,
                 std::min<int64_t>(
                     sizing.router_expert_tiles_per_column, int64_t(model.expert_tiles) - first_expert_tile)));
-            router_logits_args = {
-                source_arg(SOURCE_X),
-                source_arg(SOURCE_ROUTER_W),
-                num_expert_tiles,
-                first_expert_tile,
-                arena_arg("rx"),
-                arena_arg("rw"),
-                u32(model.engine_virtual_core(engine_columns - 1, core_y).x),
-                u32(model.engine_virtual_core(0, core_y).x),
-                u32(model.engine_virtual_core(0, core_y).y),
-                u32(num_expert_tiles > 0)};
+            Args router_logits_args = {source_arg(SOURCE_ROUTER_W), num_expert_tiles, first_expert_tile};
             for (uint32_t row_tile = 0; row_tile < row_tiles_per_core * sizing.row_chunks; ++row_tile) {
                 add(router_logits_args,
                     logits_destinations[sizing.global_row_tile(
@@ -495,11 +499,6 @@ std::vector<KernelDescriptor> ChipProgram::engine(std::vector<CBDescriptor>& cbs
     const size_t router_accessor_offset = prep_accessor_offset + accessor_length(buffers[SOURCE_DISPATCH_BUFFER]);
     const bool owner_form = sizing.row_chunks > 1 && sizing.shards > 1;
     const bool latent = sizing.latent_tiles != 0;
-    // During logits the column lead can borrow wown, win, hown and hall up to the first live router or X buffer.
-    // The W stream starts after the last router multicast. The h exchange waits for each receiver's local h.
-    const int64_t router_weight_bytes =
-        int64_t(sizing.router_expert_tiles_per_column) * model.router_k_tiles * kBf16TileBytes;
-    const int64_t router_scratch_bytes = std::min(sizing.at("rx"), int64_t(x_offset)) - sizing.at("wown");
     std::vector<std::pair<const char*, int64_t>> engine_named_args = {
         // (the row / column dataflow's and the compute's grid and steps)
         {names::kEngineColumns, engine_columns},
@@ -577,7 +576,8 @@ std::vector<KernelDescriptor> ChipProgram::engine(std::vector<CBDescriptor>& cbs
         {names::kRouterDoneCredit, sizing.router_overlay},
         {names::kRouterOutDeferred, sizing.router_out_deferred},
         {names::kRouterXSentFlagId, kRouterXSentFlag},
-        {names::kCacheRouterWeights, router_weight_bytes <= router_scratch_bytes},
+        {names::kCacheRouterWeights, cache_router_weights},
+        {names::kRetainRouterWeights, retain_router_weights},
         // When each round consumes exactly one local X step, keep its [row, K]
         // layout. A single-row matmul can address the tiles in either order.
         {names::kRouterXByStep,
@@ -630,7 +630,6 @@ std::vector<KernelDescriptor> ChipProgram::engine(std::vector<CBDescriptor>& cbs
     column_dataflow_compile_time_args.insert(
         column_dataflow_compile_time_args.end(), y_accessor_args.begin(), y_accessor_args.end());
     append_accessor(column_dataflow_compile_time_args, buffers[SOURCE_DISPATCH_BUFFER]);
-    append_accessor(column_dataflow_compile_time_args, buffers[SOURCE_X]);
     append_accessor(column_dataflow_compile_time_args, buffers[SOURCE_ROUTER_W]);
     set_engine_named_args(column_dataflow);
     // (skip_padding_chunks: NCRISC reads the live chunks from ewords)

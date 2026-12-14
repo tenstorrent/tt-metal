@@ -5,7 +5,7 @@
 // shared_expert_column_dataflow: the shared expert's column-direction dataflow on a matmul core (W, outputs)
 // Runs on: matmul cores (the shared expert's engine_columns x engine_rows grid), RISCV_1 (NCRISC), NoC 1
 // Responsibilities:
-//  - router: the column lead reads W_r^T expert tiles from DRAM and multicasts them down the column; pushes the x / W
+//  - router: the column lead reads W_r^T expert tiles from DRAM and multicasts them down the column; pushes the W
 //    rounds to the compute; writes its partial logits to the router core's HOLD or the port's sub-block (+ counter);
 //    then +1 on every port's "router done" word
 //  - after its BRISC's x load: reads its W blocks from DRAM (windowed prefetch) and multicasts each down the column
@@ -51,12 +51,10 @@ constexpr bool cache_router_weights = get_named_compile_time_arg_val(names::kCac
 constexpr uint32_t router_k_chunk_tiles = get_named_compile_time_arg_val(names::kRouterKChunkTiles);
 constexpr uint32_t router_core_row_tiles = get_named_compile_time_arg_val(names::kRouterCoreRowTiles);
 constexpr uint32_t router_expert_tiles_per_column = get_named_compile_time_arg_val(names::kRouterExpertTilesPerColumn);
-constexpr uint32_t router_x_cb = get_named_compile_time_arg_val(names::kRouterXCb);
+constexpr bool retain_router_weights = get_named_compile_time_arg_val(names::kRetainRouterWeights);
 constexpr uint32_t router_w_cb = get_named_compile_time_arg_val(names::kRouterWCb);
 constexpr uint32_t router_out_cb = get_named_compile_time_arg_val(names::kRouterOutCb);
-constexpr uint32_t x_acknowledge_flag_id = get_named_compile_time_arg_val(names::kXAcknowledgeFlagId);
 constexpr uint32_t w_acknowledge_flag_id = get_named_compile_time_arg_val(names::kWAcknowledgeFlagId);
-constexpr uint32_t router_x_ready_flag_id = get_named_compile_time_arg_val(names::kRouterXReadyFlagId);
 constexpr uint32_t router_w_ready_flag_id = get_named_compile_time_arg_val(names::kRouterWReadyFlagId);
 // 1: the router's buffers overlay the arrival zones: this core's "router done" count goes to the ports
 constexpr bool router_done_credit = get_named_compile_time_arg_val(names::kRouterDoneCredit) != 0;
@@ -96,14 +94,13 @@ constexpr uint32_t dispatch_prep_row_bytes = get_named_compile_time_arg_val(name
 constexpr bool skip_padding_chunks = get_named_compile_time_arg_val(names::kSkipPaddingChunks) != 0;
 constexpr uint32_t live_chunks_flag_id = get_named_compile_time_arg_val(names::kLiveChunksFlagId);
 // (the accessors' positional compile-time args: W, y, then the named offsets' - the dispatch buffer [N S, W]
-// row-major, the chip's x shard [rows, H / TP] (DRAM), W_r^T [E, H / TP])
+// row-major and the router weights W_r^T [E, H / TP])
 constexpr auto w_args = TensorAccessorArgs<0>();
 constexpr auto y_args = TensorAccessorArgs<w_args.next_compile_time_args_offset()>();
 constexpr auto dispatch_buffer_args =
     TensorAccessorArgs<get_named_compile_time_arg_val(names::kDispatchPrepAccessorOffset)>();
-constexpr auto router_x_args = TensorAccessorArgs<get_named_compile_time_arg_val(names::kRouterAccessorOffset)>();
 constexpr auto router_w_args =
-    TensorAccessorArgs<router_x_args.next_compile_time_args_offset()>();  // (W_r^T [E, H / TP])
+    TensorAccessorArgs<get_named_compile_time_arg_val(names::kRouterAccessorOffset)>();  // (W_r^T [E, H / TP])
 // Circular buffers
 constexpr uint32_t cb_w = 1;
 constexpr uint32_t w_blocks_per_chunk =
@@ -124,18 +121,10 @@ struct ColumnDataflowArgs {
     uint32_t column_noc_x;         // [1] my column's NoC x
     uint32_t w_own_offset;         // [2] my W-own region's offset in its DRAM bank (per-bank layout)
     uint32_t w_own_bank;           // [3] the DRAM bank holding it
-    // the router logits' args, from [4]: x (not read here), W_r^T, my column's expert tiles (valid count, first), RX
-    // (not read here), RW, the row's far NoC x (not read here), the row's x lead (NoC x, y), my column has experts;
-    // then per row tile of mine (router_core_row_tiles x router_iterations of them) its destination: (NoC x | y << 16,
-    // base, counter)
-    uint32_t router_w_address;          // [5]
-    uint32_t router_expert_tiles;       // [6]
-    uint32_t router_first_expert_tile;  // [7]
-    uint32_t router_w_buffer;           // [9] RW
-    uint32_t router_x_lead_noc_x;       // [11]
-    uint32_t router_x_lead_noc_y;       // [12]
-    bool has_router_experts;            // [13]
-    ArgTable router_destination_table;  // [14 ..]
+    uint32_t router_w_address;     // [4]
+    uint32_t router_expert_tiles;  // [5]
+    uint32_t router_first_expert_tile;  // [6]
+    ArgTable router_destination_table;  // [7 ..] NoC xy, base and counter per row tile
     // then the column's pass widths: gate / up [gate_up_passes], down [down_passes]
     ArgTable gate_up_pass_width_table;
     ArgTable down_pass_width_table;
@@ -224,16 +213,12 @@ ColumnDataflowArgs read_column_dataflow_args() {
     args.column_noc_x = moe_block_args::arg(1);
     args.w_own_offset = moe_block_args::arg(2);
     args.w_own_bank = moe_block_args::arg(3);
-    constexpr uint32_t router_at = 4;
-    args.router_w_address = moe_block_args::arg(router_at + 1);
-    args.router_expert_tiles = moe_block_args::arg(router_at + 2);
-    args.router_first_expert_tile = moe_block_args::arg(router_at + 3);
-    args.router_w_buffer = moe_block_args::arg(router_at + 5);
-    args.router_x_lead_noc_x = moe_block_args::arg(router_at + 7);
-    args.router_x_lead_noc_y = moe_block_args::arg(router_at + 8);
-    args.has_router_experts = moe_block_args::arg(router_at + 9);
-    args.router_destination_table = moe_block_args::arg_pointer(router_at + 10);
-    constexpr uint32_t pass_widths_at = router_at + 10 + router_depth * router_core_row_tiles * router_iterations;
+    args.router_w_address = moe_block_args::arg(4);
+    args.router_expert_tiles = moe_block_args::arg(5);
+    args.router_first_expert_tile = moe_block_args::arg(6);
+    constexpr uint32_t destinations_at = 7;
+    args.router_destination_table = moe_block_args::arg_pointer(destinations_at);
+    constexpr uint32_t pass_widths_at = destinations_at + router_depth * router_core_row_tiles * router_iterations;
     args.gate_up_pass_width_table = moe_block_args::arg_pointer(pass_widths_at);
     args.down_pass_width_table = moe_block_args::arg_pointer(pass_widths_at + gate_up_passes);
     constexpr uint32_t column_at = pass_widths_at + gate_up_passes + down_passes;
@@ -332,15 +317,7 @@ void process_row_block(const ColumnDataflowArgs& args, uint32_t block, uint32_t&
     }
     auto w_block_of_round = [&](uint32_t round) -> uint32_t { return round_w_block[round % w_blocks_per_chunk]; };
     const auto y_accessor = TensorAccessor(y_args, y_address, moe_block_tiles::kBf16TileBytes);
-    // my W blocks from DRAM, once: my W-own is one contiguous region in one bank (per-bank layout, w_own_offset its
-    // offset), read W block by W block in large bursts, every read issued now - the k-th W block's under transaction
-    // id min(k, 14) + 1; a W block is sent once its reads landed (the column streams while the weights are still
-    // arriving)
-    // the router's logits on the engine: the row's first core reads the row's x (row_tiles_per_core row tiles, the
-    // chip's K slice) and multicasts it along the row; the column lead reads the column's W_r^T expert tiles
-    // and multicasts them down the column; then the compute's partial logits go to the router cores' HOLD (the main
-    // loop below)
-    // my partial logits of router iteration `iteration` (the compute's, a few us later) to their router cores' HOLD
+    // Publish the local partial logits to the owner or to the fabric port serving it.
     auto send_router_out = [&](uint32_t iteration) {
         cb_wait_front(router_out_cb, router_expert_tiles_per_column * router_core_row_tiles);
         // (row tile `row_tile` of mine: my own owner's block into its router core's HOLD, another owner's straight
@@ -377,8 +354,8 @@ void process_row_block(const ColumnDataflowArgs& args, uint32_t block, uint32_t&
     for (uint32_t iteration = 0; iteration < router_iterations;
          ++iteration) {  // (router iterations: my rows iteration x router_core_row_tiles ..)
         {
-            // Each K chunk uses one of two receiver slots. The row lead multicasts X on NoC 0 and the column
-            // lead multicasts W_r^T on NoC 1 so they can run concurrently. Both sends need credit on slot reuse.
+            // The row processor supplies X independently. Only streamed weights require
+            // fresh multicasts and receiver credits after the first iteration.
             DeviceZoneScopedN("SE-RTRLD");
             // (the column's W_r^T lead on row NoC x % engine_rows, not row 0: the NOC1 read responses come back along
             // the lead's row (-y, then -x), and 11 leads on one row shared its links - ~3 us a round's reads vs ~0.6
@@ -422,37 +399,21 @@ void process_row_block(const ColumnDataflowArgs& args, uint32_t block, uint32_t&
                     prefetch_weights(k_chunk);
                 }
             }
-            // (two buffers: past two rounds a buffer is reused - every receiver acks a round once its compute popped it
-            // (its next reserve went through): +1 on the row's x lead and the column's W lead, who wait for all of
-            // them)
-            for (uint32_t k_chunk = 0; k_chunk < router_k_chunks; ++k_chunk) {
-                const uint32_t round = iteration * router_k_chunks + k_chunk;  // (the round over every iteration)
-                cb_reserve_back(router_x_cb, router_k_chunk_tiles * router_core_row_tiles);
+            const uint32_t chunks_to_send = retain_router_weights && iteration ? 0 : router_k_chunks;
+            for (uint32_t k_chunk = 0; k_chunk < chunks_to_send; ++k_chunk) {
+                const uint32_t round = iteration * router_k_chunks + k_chunk;
                 cb_reserve_back(router_w_cb, router_expert_tiles_per_column * router_k_chunk_tiles);
-                if (router_rounds > 2 && round >= 2) {
+                if (!retain_router_weights && round >= 2 && args.router_expert_tiles) {
                     noc_semaphore_inc(
                         get_noc_addr(
-                            args.router_x_lead_noc_x,
-                            args.router_x_lead_noc_y,
-                            args.phase_words_address + x_acknowledge_flag_id),
+                            args.column_noc_x, router_w_lead_noc_y, args.phase_words_address + w_acknowledge_flag_id),
                         1);
-                    if (args.has_router_experts) {
-                        noc_semaphore_inc(
-                            get_noc_addr(
-                                args.column_noc_x,
-                                router_w_lead_noc_y,
-                                args.phase_words_address + w_acknowledge_flag_id),
-                            1);
+                    if (is_router_w_lead) {
+                        noc_semaphore_wait_min(args.phase_word(w_acknowledge_flag_id), (round - 1) * engine_rows);
                     }
                 }
                 if (is_router_w_lead) {
-                    if (router_rounds > 2 && round >= 2) {
-                        while (*args.phase_word(w_acknowledge_flag_id) < (round - 1) * engine_rows) {
-                            invalidate_l1_cache();
-                        }
-                    }
-                    const uint32_t router_w_buffer_address =
-                        args.router_w_buffer + ((block * router_rounds + round) & 1) * router_w_round_bytes;
+                    const uint32_t router_w_buffer_address = get_write_ptr(router_w_cb);
                     uint32_t router_source = router_w_buffer_address;
                     if constexpr (prefetch) {
                         router_source = args.w_own_address + k_chunk * router_w_round_bytes;
@@ -463,9 +424,6 @@ void process_row_block(const ColumnDataflowArgs& args, uint32_t block, uint32_t&
                         read_weights(k_chunk, router_source);
                         noc_async_read_barrier();
                     }
-                    // (hand-rolled, not kernel_lib's McastArgs pipe: its send() / receive() block, credit a round at a
-                    // time and pick the sender by round % NUM_SENDERS; here the W lead's NCRISC also receives its own
-                    // multicast, and each core acks the x and W leads together, only past two rounds)
                     noc_async_write_multicast_loopback_src(
                         router_source,
                         get_noc_multicast_addr(
@@ -491,21 +449,25 @@ void process_row_block(const ColumnDataflowArgs& args, uint32_t block, uint32_t&
                             (args.phase_words_address + router_w_ready_flag_id)),
                         engine_rows);
                 }
-                while (*args.phase_word(router_x_ready_flag_id) < round + 1) {
-                    invalidate_l1_cache();
-                }
-                cb_push_back(router_x_cb, router_k_chunk_tiles * router_core_row_tiles);
-                while (args.has_router_experts && *args.phase_word(router_w_ready_flag_id) < round + 1) {
+                while (args.router_expert_tiles && *args.phase_word(router_w_ready_flag_id) < round + 1) {
                     invalidate_l1_cache();
                 }
                 cb_push_back(router_w_cb, router_expert_tiles_per_column * router_k_chunk_tiles);
             }
+            if constexpr (retain_router_weights) {
+                // The full K slice occupies one CB traversal. Republish the same pages
+                // after each traversal, then reclaim the storage for the W stream.
+                constexpr uint32_t pages = router_expert_tiles_per_column * router_k_tiles;
+                cb_reserve_back(router_w_cb, pages);
+                if (iteration + 1 < router_iterations) {
+                    cb_push_back(router_w_cb, pages);
+                }
+            }
             if (iteration + 1 == router_iterations) {
-                noc_async_writes_flushed();  // (my sets' source words read: re-arm them)
-                *args.phase_word(router_x_ready_flag_id) = 0;  // (re-armed: no more sets come this call - the x lead
-                                                               // sets from its own word, router_x_sent_flag_id)
+                noc_async_writes_flushed();
                 *args.phase_word(router_w_ready_flag_id) = 0;
-                if (router_rounds > 2 && is_router_w_lead) {  // (every ack landed: the last were waited for)
+                if (!retain_router_weights && router_rounds > 2 &&
+                    is_router_w_lead) {  // (every ack landed: the last were waited for)
                     noc_semaphore_inc(
                         get_noc_addr(args.phase_words_address + w_acknowledge_flag_id),
                         0u - (router_rounds - 2) * engine_rows);
@@ -616,7 +578,10 @@ void process_row_block(const ColumnDataflowArgs& args, uint32_t block, uint32_t&
     };
     const uint32_t w_rounds = live_chunks * w_blocks_per_chunk;  // (W rounds a call)
     // (send, its offset in my W-own, pushed, credited)
-    uint32_t send_round = 0, send_offset = 0, pushed_rounds = 0, credited_rounds = w_slots;
+    // Retained router weights may overlap the W multicast slots. Require credits
+    // even for their first use so every receiver has finished its router matmul.
+    constexpr uint32_t initial_credits = retain_router_weights ? 0 : w_slots;
+    uint32_t send_round = 0, send_offset = 0, pushed_rounds = 0, credited_rounds = initial_credits;
     uint32_t slot_reuses[w_slots] = {};  // (a slot's sends past its first: the W-free count it waits for)
     while (send_round < w_rounds && w_block_of_round(send_round) % engine_rows != args.row) {
         ++send_round;  // (skip rounds I do not hold)
@@ -848,10 +813,10 @@ void process_row_block(const ColumnDataflowArgs& args, uint32_t block, uint32_t&
         if (prefetch_round < prefetch_rounds) {
             prefetch_w_blocks(0);  // (keep the window full)
         }
-        if (send_round < w_rounds &&
-            (send_round < w_slots || *semaphore_word(w_free_semaphore_id + w_slot_of(send_round)) >=
-                                         engine_rows * (slot_reuses[w_slot_of(send_round)] + 1))) {  // my W block:
-                                                                                                     // down the column
+        if (send_round < w_rounds && (send_round < initial_credits ||
+                                      *semaphore_word(w_free_semaphore_id + w_slot_of(send_round)) >=
+                                          engine_rows * (slot_reuses[w_slot_of(send_round)] + 1))) {  // my W block:
+                                                                                                      // down the column
             const uint32_t w_block = w_block_of_round(send_round), w_tiles = w_block_tiles(w_block),
                            my_index = w_block / engine_rows;  // (my_index: its index among my W blocks)
             send_offset = 0;                                  // (its offset in my W-own: my W blocks before it)
@@ -894,7 +859,7 @@ void process_row_block(const ColumnDataflowArgs& args, uint32_t block, uint32_t&
                     args.column_top_noc_y,
                     get_semaphore(w_valid_semaphore_id + w_slot_of(send_round))),
                 engine_rows);
-            if (send_round >= w_slots) {
+            if (send_round >= initial_credits) {
                 ++slot_reuses[w_slot_of(send_round)];
             }
             ++send_round;

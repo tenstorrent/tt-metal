@@ -175,6 +175,7 @@ inline constexpr const char* kRouterExpertTilesPerColumn = "router_expert_tiles_
 inline constexpr const char* kRouterCoreRowTiles = "router_core_row_tiles";
 inline constexpr const char* kRouterRowTilesPerGroup = "router_row_tiles_per_group";
 inline constexpr const char* kRouterDepth = "router_depth";
+inline constexpr const char* kRetainRouterWeights = "retain_router_weights";
 inline constexpr const char* kCacheRouterWeights = "cache_router_weights";
 inline constexpr const char* kRouterXByStep = "router_x_by_step";
 inline constexpr const char* kRouterKChunkTiles = "router_k_chunk_tiles";
