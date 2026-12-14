@@ -10,6 +10,7 @@ Arms (T1896_ARMS): D production rows untouched; sham the substitution path with 
 Every forward is written to the ledger T1896_LEDGER first; the rig refuses a forward past 6 in total.
 Rig only: nothing of this goes on ltx-rt. T1896_SELFTEST=1 + `python drive1896.py`: the flow with stand-ins, no device.
 """
+
 import hashlib
 import importlib.util
 import inspect
@@ -33,9 +34,16 @@ BASE_FILE = os.environ["T1870_BASE"]
 CAP = 6  # single forwards in total, over every job of this task
 VOICE, ENDPOINT, CH_A, CH_V = 510, 2016, 32, 96
 FIRST, SECOND = ("D", "sham", "R", "Z"), ("R0", "Z0")
-WANT_ENV = {"MINIMAX_H3_LOWRES_STEPS": "0", "H3_SOL_ATTN": "0", "MINIMAX_H3_AUDIO_T_SHARD": "0",
-            "MINIMAX_H3_DYNAMIC_LENGTH": "0", "T1809_MODE": "ref", "T1809_CELL": "voice", "T1809_FORWARDS": "6",
-            "MINIMAX_H3_STEP_CACHE": None}
+WANT_ENV = {
+    "MINIMAX_H3_LOWRES_STEPS": "0",
+    "H3_SOL_ATTN": "0",
+    "MINIMAX_H3_AUDIO_T_SHARD": "0",
+    "MINIMAX_H3_DYNAMIC_LENGTH": "0",
+    "T1809_MODE": "ref",
+    "T1809_CELL": "voice",
+    "T1809_FORWARDS": "6",
+    "MINIMAX_H3_STEP_CACHE": None,
+}
 _bad = {k: os.environ.get(k) for k, v in WANT_ENV.items() if os.environ.get(k) != v}
 if _bad:
     raise RuntimeError(f"T1896 refused: not this job's env: {_bad}")
@@ -51,19 +59,32 @@ _spec.loader.exec_module(d)
 d.SEEDS = [42]
 d.WARM = []  # no warm clip: every forward of the job is one of the control's
 d.BASE = d.ROOT
-d.SWITCHES = sorted(k for k in os.environ if k.startswith(("MINIMAX_H3_", "H3_", "LTX_", "T1809_", "T1842_", "T1870_", "T1896_")))
+d.SWITCHES = sorted(
+    k for k in os.environ if k.startswith(("MINIMAX_H3_", "H3_", "LTX_", "T1809_", "T1842_", "T1870_", "T1896_"))
+)
 
 import pytest  # noqa: E402
 import torch  # noqa: E402
 import ttnn  # noqa: E402
 from loguru import logger  # noqa: E402
 
-from models.tt_dit.models.transformers.minimax_h3.transformer_minimax_h3 import MiniMaxH3Transformer3DModel  # noqa: E402
+from models.tt_dit.models.transformers.minimax_h3.transformer_minimax_h3 import (
+    MiniMaxH3Transformer3DModel,
+)  # noqa: E402
 from models.tt_dit.pipelines.minimax_h3 import pipeline_minimax_h3 as pm  # noqa: E402
 from models.tt_dit.pipelines.minimax_h3.pipeline_minimax_h3_flash import MiniMaxH3FlashPipeline  # noqa: E402
 from models.tt_dit.utils.tensor import local_device_to_torch  # noqa: E402
 
-ST = {"live": None, "ran": False, "arms": {}, "order": [], "notes": [], "request": None, "t0": time.time(), "saved": set()}
+ST = {
+    "live": None,
+    "ran": False,
+    "arms": {},
+    "order": [],
+    "notes": [],
+    "request": None,
+    "t0": time.time(),
+    "saved": set(),
+}
 
 
 class _Halt(BaseException):
@@ -186,11 +207,21 @@ def _denoise1896(self, *args, **kw):
     a = b.arguments
     layout, video0, audio0 = a["layout"], a["video_rows"], a["audio_rows"]
     cond_v, cond_a = int(layout.num_condition_video_rows), int(layout.num_condition_audio_rows)
-    req = {"cond_video_rows": cond_v, "cond_audio_rows": cond_a, "video_rows": list(video0.shape),
-           "audio_rows": list(audio0.shape), "video_dtype": str(video0.dtype), "audio_dtype": str(audio0.dtype),
-           "video_rows_sha256": _sha(_np(video0)), "audio_rows_sha256": _sha(_np(audio0)),
-           "denoise_args": {k: (v if v is None or isinstance(v, (bool, int, float, str)) else f"<{type(v).__name__}>")
-                            for k, v in a.items() if k not in ("self", "video_rows", "audio_rows")}}
+    req = {
+        "cond_video_rows": cond_v,
+        "cond_audio_rows": cond_a,
+        "video_rows": list(video0.shape),
+        "audio_rows": list(audio0.shape),
+        "video_dtype": str(video0.dtype),
+        "audio_dtype": str(audio0.dtype),
+        "video_rows_sha256": _sha(_np(video0)),
+        "audio_rows_sha256": _sha(_np(audio0)),
+        "denoise_args": {
+            k: (v if v is None or isinstance(v, (bool, int, float, str)) else f"<{type(v).__name__}>")
+            for k, v in a.items()
+            if k not in ("self", "video_rows", "audio_rows")
+        },
+    }
     ST["request"] = req
     if (cond_v, cond_a) != (ENDPOINT, VOICE) or video0.shape[-1] != CH_V or audio0.shape[-1] != CH_A:
         raise RuntimeError(f"T1896 refused: not the control's layout: {req}")
@@ -204,7 +235,10 @@ def _denoise1896(self, *args, **kw):
         ST["notes"].append(f"prepared rows compare: {_err(e)}")
     try:
         caps = getattr(self, "arena_caps", None)
-        req["caps"] = {k: int(getattr(caps, k)) for k in ("prompt", "condition_video_rows", "condition_audio_rows", "video_rows", "audio_rows")}
+        req["caps"] = {
+            k: int(getattr(caps, k))
+            for k in ("prompt", "condition_video_rows", "condition_audio_rows", "video_rows", "audio_rows")
+        }
         req["roles"] = [str(r) for r in pm.build_slot_routing(layout, roles=self.adaln_slot_roles)[1]]
         req["task"] = str(getattr(self, "task", None))
     except Exception as e:  # noqa: BLE001
@@ -219,14 +253,24 @@ def _denoise1896(self, *args, **kw):
             audio[:VOICE] = sub.to(audio.dtype)
         if arm in SECOND:
             video[:ENDPOINT] = 0
-        rec = {"arm": arm, "order": n, "errors": [], "notes": [], "levels": [], "files": [], "fatal": None,
-               "voice rows fed sha256 (host float32)": _sha(_np(audio[:VOICE].float())),
-               "voice rows fed after the bfloat16 cast sha256": _sha(_bf(audio[:VOICE])),
-               "endpoint rows fed after the bfloat16 cast sha256": _sha(_bf(video[:ENDPOINT])),
-               "fed voice rows equal production rows bit for bit": bool(torch.equal(audio[:VOICE], d_rows)),
-               "fed rows outside the voice slot equal the request's": bool(
-                   torch.equal(audio[VOICE:], audio0[VOICE:]) and torch.equal(video[ENDPOINT:], video0[ENDPOINT:])
-                   and (arm in SECOND or torch.equal(video, video0)))}
+        rec = {
+            "arm": arm,
+            "order": n,
+            "errors": [],
+            "notes": [],
+            "levels": [],
+            "files": [],
+            "fatal": None,
+            "voice rows fed sha256 (host float32)": _sha(_np(audio[:VOICE].float())),
+            "voice rows fed after the bfloat16 cast sha256": _sha(_bf(audio[:VOICE])),
+            "endpoint rows fed after the bfloat16 cast sha256": _sha(_bf(video[:ENDPOINT])),
+            "fed voice rows equal production rows bit for bit": bool(torch.equal(audio[:VOICE], d_rows)),
+            "fed rows outside the voice slot equal the request's": bool(
+                torch.equal(audio[VOICE:], audio0[VOICE:])
+                and torch.equal(video[ENDPOINT:], video0[ENDPOINT:])
+                and (arm in SECOND or torch.equal(video, video0))
+            ),
+        }
         ST["arms"][arm] = rec
         ST["order"].append(arm)
         _save(f"{arm}-voice-fed.npy", _np(audio[:VOICE].float()))
@@ -245,7 +289,9 @@ def _denoise1896(self, *args, **kw):
         rec["halted right after forward 0"] = halted
         rec["arm_s"] = round(time.time() - t0, 2)
         rec["host rows untouched by the arm"] = bool(torch.equal(video, keep_v) and torch.equal(audio, keep_a))
-        logger.info(f"T1896 arm {arm}: halted {halted}, {rec['arm_s']} s, errors {len(rec['errors'])}, fatal {rec['fatal']}")
+        logger.info(
+            f"T1896 arm {arm}: halted {halted}, {rec['arm_s']} s, errors {len(rec['errors'])}, fatal {rec['fatal']}"
+        )
         _flush()
         if not halted or rec["fatal"]:
             ST["notes"].append(f"arms after {arm} not run: halted {halted}, fatal {rec['fatal']}")
@@ -266,13 +312,18 @@ def _before(tr, live, kw):
     rec["consumed voice rows equal the bfloat16 cast of the fed rows bit for bit"] = bool(np.array_equal(got, want))
     rec["files"].append(_save(f"{arm}-voice-consumed.npy", got))
     if not np.array_equal(got, want):
-        raise RuntimeError(f"T1896 refused before the forward: arm {arm} consumed voice rows differ from the cast of the fed rows"
-                           f" (max abs {float(np.abs(got - want).max())})")
+        raise RuntimeError(
+            f"T1896 refused before the forward: arm {arm} consumed voice rows differ from the cast of the fed rows"
+            f" (max abs {float(np.abs(got - want).max())})"
+        )
     try:
         info, last = _dev_info(held)
         rec["voice buffer"] = info
         tail = last.float().reshape(-1, CH_A)[VOICE:]
-        rec["voice buffer rows past 510: count, max abs"] = [int(tail.shape[0]), float(tail.abs().max()) if tail.numel() else 0.0]
+        rec["voice buffer rows past 510: count, max abs"] = [
+            int(tail.shape[0]),
+            float(tail.abs().max()) if tail.numel() else 0.0,
+        ]
     except Exception as e:  # noqa: BLE001
         rec["errors"].append(f"voice buffer: {_err(e)}")
     for name in ("_tt_cond_video_short", "_tt_cond_video"):
@@ -282,9 +333,14 @@ def _before(tr, live, kw):
                 rec[f"{name}"] = None
                 continue
             rows, total = _device_rows(val, ENDPOINT, CH_V)
-            rec[name] = {"rows": total, "sha256 of the first 2016 rows": _sha(rows),
-                         "equal the bfloat16 cast of the fed endpoint rows bit for bit": bool(np.array_equal(rows, _bf(live["video"][:ENDPOINT]))),
-                         "max abs": float(np.abs(rows).max())}
+            rec[name] = {
+                "rows": total,
+                "sha256 of the first 2016 rows": _sha(rows),
+                "equal the bfloat16 cast of the fed endpoint rows bit for bit": bool(
+                    np.array_equal(rows, _bf(live["video"][:ENDPOINT]))
+                ),
+                "max abs": float(np.abs(rows).max()),
+            }
             rec[name]["devices"] = _dev_info(val)[0]
         except Exception as e:  # noqa: BLE001
             rec["errors"].append(f"{name}: {_err(e)}")
@@ -292,8 +348,12 @@ def _before(tr, live, kw):
         tv, _ = _device_rows(kw["video_1BVC"], int(live["video"].shape[0]) - ENDPOINT, CH_V)
         ta, _ = _device_rows(kw["audio_1BAC"], int(live["audio"].shape[0]) - VOICE, CH_A)
         rec["target video rows in: sha256"], rec["target audio rows in: sha256"] = _sha(tv), _sha(ta)
-        rec["target video rows in equal the cast of the fed rows"] = bool(np.array_equal(tv, _bf(live["video"][ENDPOINT:])))
-        rec["target audio rows in equal the cast of the fed rows"] = bool(np.array_equal(ta, _bf(live["audio"][VOICE:])))
+        rec["target video rows in equal the cast of the fed rows"] = bool(
+            np.array_equal(tv, _bf(live["video"][ENDPOINT:]))
+        )
+        rec["target audio rows in equal the cast of the fed rows"] = bool(
+            np.array_equal(ta, _bf(live["audio"][VOICE:]))
+        )
         rec["files"].append(_save(f"{arm}-in-a.npy", ta))
         if first:
             rec["files"].append(_save(f"{arm}-in-v.npy", tv))
@@ -341,10 +401,20 @@ def _after(tr, live, out):
         vv, _ = _device_rows(out[0], int(live["video"].shape[0]) - ENDPOINT, CH_V)
         va, _ = _device_rows(out[1], int(live["audio"].shape[0]) - VOICE, CH_A)
         rec["files"] += [_save(f"{arm}-vel-v.npy", vv), _save(f"{arm}-vel-a.npy", va)]
-        rec["velocity"] = {"video": {"shape": list(vv.shape), "sha256": _sha(vv), "finite": bool(np.isfinite(vv).all()),
-                                     "rms": float(np.sqrt(np.mean(np.square(vv.astype(np.float64)))))},
-                           "audio": {"shape": list(va.shape), "sha256": _sha(va), "finite": bool(np.isfinite(va).all()),
-                                     "rms": float(np.sqrt(np.mean(np.square(va.astype(np.float64)))))}}
+        rec["velocity"] = {
+            "video": {
+                "shape": list(vv.shape),
+                "sha256": _sha(vv),
+                "finite": bool(np.isfinite(vv).all()),
+                "rms": float(np.sqrt(np.mean(np.square(vv.astype(np.float64))))),
+            },
+            "audio": {
+                "shape": list(va.shape),
+                "sha256": _sha(va),
+                "finite": bool(np.isfinite(va).all()),
+                "rms": float(np.sqrt(np.mean(np.square(va.astype(np.float64))))),
+            },
+        }
     except Exception as e:  # noqa: BLE001
         rec["fatal"] = f"velocity read: {_err(e)}"
         rec["errors"].append(rec["fatal"])
@@ -365,7 +435,8 @@ def _after(tr, live, out):
         ttnn.deallocate(cut)
         rec["source table voice rows after the forward: first row, sha256"] = [row, _sha(got)]
         rec["source table voice rows equal the voice projection read before the forward"] = bool(
-            _sha(got) == rec.get("voice projection rows sha256 (first 510, last device)"))
+            _sha(got) == rec.get("voice projection rows sha256 (first 510, last device)")
+        )
     except Exception as e:  # noqa: BLE001
         rec["notes"].append(f"source table read: {_err(e)}")
 
@@ -392,8 +463,14 @@ def _forward1896(self, *args, **kw):
     t2 = time.time()
     _after(self, live, out)
     del out
-    rec["traced"], rec["pad_to"] = bool(kw.get("traced", False)), kw.get("pad_to") if isinstance(kw.get("pad_to"), int) else None
-    rec["seconds (not a timing row): reads before, forward, reads after"] = [round(t1 - t0, 2), round(t2 - t1, 2), round(time.time() - t2, 2)]
+    rec["traced"], rec["pad_to"] = bool(kw.get("traced", False)), (
+        kw.get("pad_to") if isinstance(kw.get("pad_to"), int) else None
+    )
+    rec["seconds (not a timing row): reads before, forward, reads after"] = [
+        round(t1 - t0, 2),
+        round(t2 - t1, 2),
+        round(time.time() - t2, 2),
+    ]
     raise _Halt()
 
 
@@ -406,10 +483,13 @@ def _tsr1896(self, timestep, endpoint):
     live = ST["live"]
     if live is not None:
         try:
-            live["rec"]["levels"].append({
-                "before_forward": live["forwards"],
-                "t": [float(v) for v in timestep.detach().flatten()],
-                "r": None if endpoint is None else [float(v) for v in endpoint.detach().flatten()]})
+            live["rec"]["levels"].append(
+                {
+                    "before_forward": live["forwards"],
+                    "t": [float(v) for v in timestep.detach().flatten()],
+                    "r": None if endpoint is None else [float(v) for v in endpoint.detach().flatten()],
+                }
+            )
         except Exception as e:  # noqa: BLE001
             live["rec"]["notes"].append(f"levels: {_err(e)}")
     return _tsr0(self, timestep, endpoint)
@@ -421,7 +501,9 @@ MiniMaxH3FlashPipeline._timestep_rows = _tsr1896
 def _libs():
     out = {}
     try:
-        paths = sorted({line.split()[-1] for line in open("/proc/self/maps") if line.rstrip().endswith(".so") or ".so." in line})
+        paths = sorted(
+            {line.split()[-1] for line in open("/proc/self/maps") if line.rstrip().endswith(".so") or ".so." in line}
+        )
         for p in paths:
             if "/build" in p and ("tt" in os.path.basename(p).lower()):
                 out[p] = {"sha256": _fsha(p), "bytes": os.path.getsize(p)}
@@ -432,7 +514,9 @@ def _libs():
 
 def _inputs():
     out = {}
-    for p in [d.IN / n for n in ("prompt.txt", "first.png", "last.png", "voice.wav")] + [ROWS / n for n in ("R.npy", "D.npy", "D32.npy", "RULE")]:
+    for p in [d.IN / n for n in ("prompt.txt", "first.png", "last.png", "voice.wav")] + [
+        ROWS / n for n in ("R.npy", "D.npy", "D32.npy", "RULE")
+    ]:
         try:
             out[str(p)] = _fsha(p)
         except Exception as e:  # noqa: BLE001
@@ -441,13 +525,30 @@ def _inputs():
 
 
 def _flush(final=False):
-    done = [a for a in ARMS if a in ST["arms"] and ST["arms"][a].get("halted right after forward 0")
-            and not ST["arms"][a]["fatal"] and "velocity" in ST["arms"][a]]
-    meta = {"what": "t1896 voice-row substitution control, one forward per arm at forward 0; no verdict in this file",
-            "job": os.environ.get("T1809_JOB"), "arms_asked": ARMS, "arms_run": ST["order"], "arms_complete": done,
-            "complete": done == ARMS, "forwards_in_ledger": _used(), "cap": CAP, "request": ST["request"],
-            "arms": ST["arms"], "notes": ST["notes"], "tree": os.environ.get("T1896_TREE"),
-            "switches": {k: os.environ.get(k) for k in d.SWITCHES}, "seconds_since_import": round(time.time() - ST["t0"], 1)}
+    done = [
+        a
+        for a in ARMS
+        if a in ST["arms"]
+        and ST["arms"][a].get("halted right after forward 0")
+        and not ST["arms"][a]["fatal"]
+        and "velocity" in ST["arms"][a]
+    ]
+    meta = {
+        "what": "t1896 voice-row substitution control, one forward per arm at forward 0; no verdict in this file",
+        "job": os.environ.get("T1809_JOB"),
+        "arms_asked": ARMS,
+        "arms_run": ST["order"],
+        "arms_complete": done,
+        "complete": done == ARMS,
+        "forwards_in_ledger": _used(),
+        "cap": CAP,
+        "request": ST["request"],
+        "arms": ST["arms"],
+        "notes": ST["notes"],
+        "tree": os.environ.get("T1896_TREE"),
+        "switches": {k: os.environ.get(k) for k in d.SWITCHES},
+        "seconds_since_import": round(time.time() - ST["t0"], 1),
+    }
     if final:
         meta["inputs_sha256"] = _inputs()
         meta["loaded_libraries"] = _libs()
@@ -463,7 +564,9 @@ def _flush(final=False):
     return meta
 
 
-@pytest.mark.parametrize(("mesh_device", "device_params"), d.GALAXY_MESHES[:1], indirect=["mesh_device", "device_params"])
+@pytest.mark.parametrize(
+    ("mesh_device", "device_params"), d.GALAXY_MESHES[:1], indirect=["mesh_device", "device_params"]
+)
 def test_t1896(mesh_device):
     signal.signal(signal.SIGTERM, lambda *_: (d.BASE / "stop").touch())
     if (OUT / "started").exists() or _used() + len(ARMS) > CAP:
@@ -474,7 +577,9 @@ def test_t1896(mesh_device):
         d._run(mesh_device)
     finally:
         meta = _flush(final=True)
-        logger.info(f"T1896 end: complete {meta['complete']}, arms {meta['arms_complete']}, ledger {meta['forwards_in_ledger']}")
+        logger.info(
+            f"T1896 end: complete {meta['complete']}, arms {meta['arms_complete']}, ledger {meta['forwards_in_ledger']}"
+        )
 
 
 def _selftest():
@@ -482,7 +587,19 @@ def _selftest():
     global _denoise0, _forward0, _tsr0
     bf = torch.bfloat16
 
-    def fake_denoise(self, transformer, layout, prompt_embeds, video_rows, audio_rows, scheduler, audio_scheduler, *a, keep_prompt=False, **k):
+    def fake_denoise(
+        self,
+        transformer,
+        layout,
+        prompt_embeds,
+        video_rows,
+        audio_rows,
+        scheduler,
+        audio_scheduler,
+        *a,
+        keep_prompt=False,
+        **k,
+    ):
         assert keep_prompt
         pad = torch.zeros(2432, CH_A)
         pad[:VOICE] = audio_rows[:VOICE]
@@ -490,24 +607,38 @@ def _selftest():
         padv = torch.zeros(8192, CH_V)
         padv[:ENDPOINT] = video_rows[:ENDPOINT]
         self._tt_cond_video_short = SimpleNamespace(value=padv.to(bf).reshape(1, 1, -1, CH_V))
-        transformer._pending_prefix = [(torch.ones(1, 1, 64, 8), 0), (padv[:, :8].reshape(1, 1, -1, 8) * 2, 64),
-                                       (pad.to(bf).float()[:, :8].reshape(1, 1, -1, 8) * 3, 64 + 8192)]
+        transformer._pending_prefix = [
+            (torch.ones(1, 1, 64, 8), 0),
+            (padv[:, :8].reshape(1, 1, -1, 8) * 2, 64),
+            (pad.to(bf).float()[:, :8].reshape(1, 1, -1, 8) * 3, 64 + 8192),
+        ]
         self._timestep_rows(torch.tensor([0.0, 0.0, 0.999, 1.0]), torch.tensor([0.017, 0.066, 0.999, 1.0]))
         tv = torch.zeros(4000, CH_V)
         tv[: video_rows.shape[0] - ENDPOINT] = video_rows[ENDPOINT:]
         ta = torch.zeros(1216, CH_A)
         ta[: audio_rows.shape[0] - VOICE] = audio_rows[VOICE:]
         for _ in range(2):  # the second forward must never start
-            transformer.forward(video_1BVC=tv.to(bf).reshape(1, 1, -1, CH_V), audio_1BAC=ta.to(bf).reshape(1, 1, -1, CH_A),
-                                assembly_indices=torch.arange(4096, dtype=torch.int32).reshape(1, 1, 1, -1),
-                                logical_n=torch.tensor([[[[4000]]]], dtype=torch.int32), pad_to=4096, traced=False)
+            transformer.forward(
+                video_1BVC=tv.to(bf).reshape(1, 1, -1, CH_V),
+                audio_1BAC=ta.to(bf).reshape(1, 1, -1, CH_A),
+                assembly_indices=torch.arange(4096, dtype=torch.int32).reshape(1, 1, 1, -1),
+                rope_cos=torch.linspace(0, 1, 4096 * 8).cos().reshape(1, 1, 4096, 8),
+                rope_sin=torch.linspace(0, 1, 4096 * 8).sin().reshape(1, 1, 4096, 8),
+                logical_n=torch.tensor([[[[4000]]]], dtype=torch.int32),
+                pad_to=4096,
+                traced=False,
+            )
 
     def fake_forward(self, **kw):
+        # every consumed voice row moves both velocities (the audio more); the endpoint rows move them weakly
         pipe = ST["live"]["pipe"]
         voice = pipe._tt_cond_audio.value.float().reshape(-1, CH_A)[:VOICE]
         ends = pipe._tt_cond_video_short.value.float().reshape(-1, CH_V)[:ENDPOINT]
-        k = float(voice.abs().mean()) * (0.01 if float(ends.abs().max()) else 0.5)
-        return (kw["video_1BVC"].float() * (1 + 0.1 * k)).to(bf), (kw["audio_1BAC"].float() * (1 + k)).to(bf)
+        v, a = kw["video_1BVC"].float(), kw["audio_1BAC"].float()
+        nv, na = v.shape[2], a.shape[2]
+        v = v + 0.1 * voice.repeat(-(-nv // VOICE), CH_V // CH_A)[:nv] + 0.02 * ends.repeat(-(-nv // ENDPOINT), 1)[:nv]
+        a = a + 0.5 * voice.repeat(-(-na // VOICE), 1)[:na] + 0.02 * ends[:, :CH_A].repeat(-(-na // ENDPOINT), 1)[:na]
+        return v.to(bf), a.to(bf)
 
     class Tr:
         forward = _forward1896
@@ -515,7 +646,9 @@ def _selftest():
     class Pipe:
         _warming = False
         mesh_device = None
-        arena_caps = SimpleNamespace(prompt=64, condition_video_rows=8192, condition_audio_rows=2432, video_rows=4000, audio_rows=1216)
+        arena_caps = SimpleNamespace(
+            prompt=64, condition_video_rows=8192, condition_audio_rows=2432, video_rows=4000, audio_rows=1216
+        )
         adaln_slot_roles = None
         _denoise = _denoise1896
         _timestep_rows = _tsr1896
@@ -526,15 +659,34 @@ def _selftest():
     video = torch.randn(ENDPOINT + 1200, CH_V, generator=g)
     audio = torch.randn(VOICE + 810, CH_A, generator=g)
     audio[:VOICE] = torch.from_numpy(np.load(ROWS / "D32.npy"))
-    layout = SimpleNamespace(num_condition_video_rows=ENDPOINT, num_condition_audio_rows=VOICE)
+    nv, na = int(video.shape[0]), int(audio.shape[0])
+    layout = SimpleNamespace(  # with what build_slot_routing reads, so the request record carries the slot roles
+        num_condition_video_rows=ENDPOINT,
+        num_condition_audio_rows=VOICE,
+        sequence_length=nv + na,
+        video_indices=torch.arange(nv),
+        audio_indices=torch.arange(nv, nv + na),
+    )
     try:
         Pipe()._denoise(Tr(), layout, None, video, audio, None, None, num_latent_frames=31)
     except d.Stop:
         pass
     meta = _flush(final=True)
-    print("SELFTEST", json.dumps({"complete": meta["complete"], "arms": meta["arms_complete"], "ledger": meta["forwards_in_ledger"],
-                                  "notes": meta["notes"], "errors": {a: r["errors"] for a, r in meta["arms"].items()},
-                                  "second forward": "refused" if all(r["halted right after forward 0"] for r in meta["arms"].values()) else "?"})[:1500])
+    print(
+        "SELFTEST",
+        json.dumps(
+            {
+                "complete": meta["complete"],
+                "arms": meta["arms_complete"],
+                "ledger": meta["forwards_in_ledger"],
+                "notes": meta["notes"],
+                "errors": {a: r["errors"] for a, r in meta["arms"].items()},
+                "second forward": (
+                    "refused" if all(r["halted right after forward 0"] for r in meta["arms"].values()) else "?"
+                ),
+            }
+        )[:1500],
+    )
 
 
 if SELF and __name__ == "__main__":
