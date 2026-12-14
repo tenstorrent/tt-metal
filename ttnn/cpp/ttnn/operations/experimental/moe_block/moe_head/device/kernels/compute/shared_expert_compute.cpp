@@ -269,18 +269,18 @@ FORCE_INLINE void down_window(
         init_columns = columns;
     }
     tile_regs_acquire();
-    for (uint32_t k = 0; k < down_k_step_tiles; ++k) {
-        matmul_block<shared_expert_row_mop>(
-            cb_h_gathered,
-            cb_w,
-            (h_start + k) * row_tiles_per_core + first_row,
-            k * pass_width + first_column,
-            0,
-            false,
-            columns,
-            rows,
-            1);
-    }
+    matmul_block_k<shared_expert_row_mop, row_tiles_per_core>(
+        cb_h_gathered,
+        cb_w,
+        h_start * row_tiles_per_core + first_row,
+        first_column,
+        0,
+        false,
+        columns,
+        rows,
+        1,
+        down_k_step_tiles,
+        pass_width);
     tile_regs_commit();
     tile_regs_wait();
 }

@@ -302,21 +302,23 @@ ALWI void matmul_block(
 
 // clang-format off
 /**
- * Runs k_steps consecutive matmul_block calls into the same output block: step k multiplies the in0 tiles at
- * in0_tile_index + k by the in1 tiles at in1_tile_index + k * in1_k_stride and accumulates into DST at idst, so
+ * Accumulates k_steps products into the same output block in DST. The call
  *
- *   matmul_block_k(in0, in1, i0, i1, idst, transpose, ct, rt, kt, k_steps, in1_k_stride)
+ *   matmul_block_k<row_mop, in0_k_stride>(in0, in1, i0, i1, idst, transpose, ct, rt, kt, k_steps, in1_k_stride)
  *
  * gives the same result, bit for bit, as
  *
- *   for (k = 0; k < k_steps; k++) matmul_block(in0, in1, i0 + k, i1 + k * in1_k_stride, idst, transpose, ct, rt, kt);
+ *   for (k = 0; k < k_steps; k++) {
+ *       matmul_block<row_mop>(in0, in1, i0 + k * in0_k_stride, i1 + k * in1_k_stride, idst, transpose, ct, rt, kt);
+ *   }
  *
- * which is the inner-dimension loop of a block matmul whose in0 block is row-major with kt_dim tiles per row and
- * whose in1 block is row-major with in1_k_stride tiles per row. The unpacker unpacks the k_steps in0/in1 sets and the
- * math thread runs them in one LLK call. With row_mop (Blackhole) and a single reuse row (rt_dim == 1, or
- * ct_dim == 1) it writes the DEST offset once for all steps and runs one MOP per step with nothing between the runs.
+ * The unpacker reads each pair of inputs. The math thread runs all steps in one LLK call.
+ * With row_mop (Blackhole) and a single reuse row (rt_dim == 1, or ct_dim == 1), it writes the DEST offset
+ * once for all steps and runs one MOP per step with nothing between the runs.
  *
  * Template parameter row_mop: as at matmul_block_init (default false).
+ * Template parameter in0_k_stride: tile stride along K in block A (default 1 for row-major).
+ * For A stored as [K][row], use the number of stored rows for in0_k_stride and 1 for kt_dim.
  *
  * Return value: None
  *
@@ -330,12 +332,12 @@ ALWI void matmul_block(
  * | transpose      | The transpose flag for performing transpose operation on tiles in B.    | bool     | Must be true or false                          | True     |
  * | ct_dim         | The column dimension for the output block.                              | uint32_t | Must be equal to block B column dimension      | True     |
  * | rt_dim         | The row dimension for the output block.                                 | uint32_t | Must be equal to block A row dimension         | True     |
- * | kt_dim         | The inner dimension of block A (its row stride in tiles).               | uint32_t | Must be equal to block A column dimension      | True     |
+ * | kt_dim         | The tile stride between consecutive rows of block A.                    | uint32_t | >= 1                                           | True     |
  * | k_steps        | The number of inner-dimension steps to accumulate.                      | uint32_t | >= 1                                           | True     |
  * | in1_k_stride   | The tile stride between consecutive inner-dimension rows of block B.    | uint32_t | Any                                            | True     |
  */
 // clang-format on
-template <bool row_mop = false>
+template <bool row_mop = false, std::uint32_t in0_k_stride = 1>
 ALWI void matmul_block_k(
     std::uint32_t in0_cb_id,
     std::uint32_t in1_cb_id,
@@ -355,7 +357,13 @@ ALWI void matmul_block_k(
     UNPACK(({
         for (std::uint32_t k = 0; k < k_steps; k++) {
             llk_unpack_AB_matmul(
-                in0_cb_id, in1_cb_id, in0_tile_index + k, in1_tile_index + k * in1_k_stride, ct_dim, rt_dim, kt_dim);
+                in0_cb_id,
+                in1_cb_id,
+                in0_tile_index + k * in0_k_stride,
+                in1_tile_index + k * in1_k_stride,
+                ct_dim,
+                rt_dim,
+                kt_dim);
         }
     }));
 #ifdef ARCH_BLACKHOLE
@@ -370,7 +378,7 @@ ALWI void matmul_block_k(
         matmul_block<row_mop>(
             in0_cb_id,
             in1_cb_id,
-            in0_tile_index + k,
+            in0_tile_index + k * in0_k_stride,
             in1_tile_index + k * in1_k_stride,
             idst,
             transpose,
