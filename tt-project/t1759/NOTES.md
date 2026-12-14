@@ -371,3 +371,14 @@ from the `log` lines, tree 33060df8d39f.
 - Rows not read (spec: read once, after the driver ended). No table edit, no note, no chat line yet.
 Next step (the wake of this task): the spec's steps 1-3 as written; the table edit can follow the one-off
 `tt-project/t1872/add_block.py` (new block after '#### State 04:00 PST 12-14', before '## Twin check').
+
+## Run 7359 (04:16-04:20 PST 12-14, task 1888): update of 04:15 PST done (note to sulphur); vr5 still runs, waiting
+- Woken by the spec's update of 04:15 PST: one note to the serving project naming the cells none of its drivers
+  holds. No such note in these notes or in task 1872's run (it ended 04:05 PST, before its 04:10 PST update), so
+  sent now: note `d8f6ed8bde19ead6` to sulphur (492 characters, sha256 b82ad122e2a7): information for its next
+  voice driver, its own choice, no request; cells: ErosMax (h3-10eros-max-r2v) with a voice on a tree holding
+  232250cdd29c, the woman scene, seconds by stage of a voice clip beside its plain twin (unless vr5's PERF lines
+  give them); table path given. Checked in `vr5.py`: M = "h3-fast", case ex1 only.
+- vr5 at 04:17 PST: no `vr5.rc`, `vr/rows.jsonl` 5 lines (not read: the read is done once, after the driver ends).
+Next step (the wake of this task): the spec's steps 1-3 as written; put note id d8f6ed8bde19ead6 in the
+`ROWS served voice: LightX2V ...` line; the table edit can follow `tt-project/t1872/add_block.py`.
