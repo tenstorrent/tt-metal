@@ -16,7 +16,7 @@ video = importlib.util.module_from_spec(spec)
 sys.modules["video1809"] = video
 spec.loader.exec_module(video)
 W, H = 1344, 768
-SEEDS = (42,)
+SEEDS = (int(__import__("os").environ.get("T1870_SEED", "42")),)  # 43, 44: the seeds job
 FONT = ImageFont.load_default(size=18)
 
 

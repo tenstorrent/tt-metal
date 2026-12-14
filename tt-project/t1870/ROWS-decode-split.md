@@ -19,25 +19,25 @@ Arm v6, seed 42, 243 frames 1344x768. Luma on the 0-255 scale. Still pixels: 80.
 
 | border | f0 still | f8 still | f24 still | f120 still | f120-f0 still | f0 whole | f8 whole | f24 whole | f120 whole | f120-f0 whole |
 |---|---|---|---|---|---|---|---|---|---|---|
-| (i) authors' fp32 decode | 124.58 | 120.45 | n/a | n/a | n/a | 125.66 | 121.51 | n/a | n/a | n/a |
+| (i) authors' fp32 decode | 124.58 | 120.45 | n/a | 118.13 | -6.45 | 125.66 | 121.51 | n/a | 118.32 | -7.33 |
 | (ii) device float RGB | 124.36 | 120.26 | 119.43 | 117.95 | -6.41 | 125.43 | 121.32 | 120.40 | 118.14 | -7.28 |
 | (iii) raw YUV | 124.27 | 120.14 | 119.30 | 117.81 | -6.46 | 125.34 | 121.21 | 120.28 | 118.01 | -7.33 |
 | (iv) MP4 | 124.27 | 120.55 | 119.43 | 117.85 | -6.43 | 125.34 | 121.60 | 120.40 | 118.04 | -7.30 |
 
 | per frame | f0 | f8 | f24 | f120 |
 |---|---|---|---|---|
-| device minus authors, still | -0.22 | -0.19 | n/a | n/a |
-| device minus authors, whole | -0.23 | -0.18 | n/a | n/a |
-| mean abs luma difference, device vs authors | 0.45 | 0.44 | n/a | n/a |
-| PSNR device vs authors, clamped RGB (dB) | 51.40 | 51.13 | n/a | n/a |
-| PSNR device vs authors, luma (dB) | 52.27 | 52.26 | n/a | n/a |
-| (i) authors' fp32 decode minus first picture, still | -1.18 | -5.32 | n/a | n/a |
+| device minus authors, still | -0.22 | -0.19 | n/a | -0.18 |
+| device minus authors, whole | -0.23 | -0.18 | n/a | -0.18 |
+| mean abs luma difference, device vs authors | 0.45 | 0.44 | n/a | 0.45 |
+| PSNR device vs authors, clamped RGB (dB) | 51.40 | 51.13 | n/a | 51.24 |
+| PSNR device vs authors, luma (dB) | 52.27 | 52.26 | n/a | 52.20 |
+| (i) authors' fp32 decode minus first picture, still | -1.18 | -5.32 | n/a | -7.64 |
 | (ii) device float RGB minus first picture, still | -1.40 | -5.51 | -6.34 | -7.82 |
 | (iii) raw YUV minus first picture, still | -1.50 | -5.63 | -6.46 | -7.96 |
 | (iv) MP4 minus first picture, still | -1.49 | -5.22 | -6.34 | -7.92 |
 | raw YUV minus device float RGB, still | -0.09 | -0.12 | -0.13 | -0.14 |
 | MP4 minus raw YUV, still | +0.00 | +0.41 | +0.13 | +0.04 |
-| clamp effect, whole (after minus before), (i) authors' fp32 decode | +0.00 | +0.00 | n/a | n/a |
+| clamp effect, whole (after minus before), (i) authors' fp32 decode | +0.00 | +0.00 | n/a | +0.00 |
 | clamp effect, whole (after minus before), (ii) device float RGB | +0.00 | +0.00 | +0.00 | +0.00 |
 
 Raw YUV over time, still pixels (luma 0-255): f0 124.27, f1 123.43, f2 121.84, f4 121.31, f8 120.14, f16 119.63, f24 119.30, f48 119.11, f96 118.96, f120 117.81, f180 119.32, f242 122.13.
@@ -73,19 +73,19 @@ Raw YUV over time, still pixels (luma 0-255): f0 125.68, f1 124.84, f2 123.57, f
 
 ## Which case the rows show
 
-Frame 120 minus frame 0 on still pixels (luma of 255): authors' fp32 decode n/a, device float RGB -6.41, raw YUV -6.46, MP4 -6.43.
-By the reading rule: the authors' decode and the device decode lose the same up to frame 8 (the authors' frame 120 is not decoded yet): the loss is in the latent or common to the VAE, not in our decode. Minus frame 0 on still pixels, authors' vs device: frame 8 -4.14 vs -4.10.
-Same latent, device minus authors on still pixels: frame 0 -0.22 (PSNR 51.4 dB), frame 8 -0.19 (PSNR 51.1 dB): a small offset of the device decode, the same at every frame, not a loss over time. Against the first picture (125.77 on the mask) frame 0 is -1.18 in the authors' decode and -1.40 in the device decode.
+Frame 120 minus frame 0 on still pixels (luma of 255): authors' fp32 decode -6.45, device float RGB -6.41, raw YUV -6.46, MP4 -6.43.
+By the reading rule: the authors' decode and the device decode lose the same: the loss is in the latent or common to the VAE, not in our decode. Minus frame 0 on still pixels, authors' vs device: frame 8 -4.14 vs -4.10; frame 120 -6.45 vs -6.41.
+Same latent, device minus authors on still pixels: frame 0 -0.22 (PSNR 51.4 dB), frame 8 -0.19 (PSNR 51.1 dB), frame 120 -0.18 (PSNR 51.2 dB): a small offset of the device decode, the same at every frame, not a loss over time. Against the first picture (125.77 on the mask) frame 0 is -1.18 in the authors' decode and -1.40 in the device decode.
 The export adds nothing: MP4 minus raw YUV on the frame 120 minus frame 0 difference is +0.03, and raw YUV minus device float RGB is -0.05.
 
 ## What is left
 
 Authors' decode of v6 still runs on yyz2-d26u08 (16 threads, 28 tiles per chunk, chunks in the order 0, 6, 7, 1, then
-the rest). Frames not here yet: 024 120. Rows left: border (i) at those frames, its frame 120 minus frame 0,
+the rest). Frames not here yet: 024. Rows left: border (i) at those frames, its frame 120 minus frame 0,
 device minus authors and PSNR at those frames. The mean luma of every frame (auth-luma.json), the whole clip as
 float16, meta.json and OUT.sha256 are written at the end of the run (a marker file FRAMES-DONE shows the four frames
 are out; to free the CPUs then, stop python pid 3577752 on yyz2-d26u08: the whole clip is the optional part).
-Read at 03:16 PST: the last tile line is 35 of 392 at 03:14:47 PST; the pace is 70 s per tile (it was 35 s while the 16 CPUs were ours alone; another job of this task shares them since about 03:07 PST). At that pace frame 120 (tile 84) lands about 04:11 PST, frame 24 (tile 112) about 04:44 PST, the whole clip with every frame's mean luma (auth-luma.json) about 10:10 PST.
+Read at 04:40 PST: the last tile line is 91 of 392 at 04:35:08 PST; the pace is 72 s per tile (it was 35 s while the 16 CPUs were ours alone; another job of this task shares them since about 03:07 PST). At that pace frame 120 (tile 84) lands about 04:35 PST, frame 24 (tile 112) about 05:00 PST, the whole clip with every frame's mean luma (auth-luma.json) about 10:37 PST.
 Check: `tt-project/harness/bin/ttp detach --check --host yyz2-d26u08 /home/smarton/fasth3-t1870/detach/dsplit1870`
 (0 = ended well; last line of /home/smarton/fasth3-t1870/dsplit/out/v6/progress.jsonl shows the unit count of 392). Then
 `bash tt-project/t1870/mkrows1870.sh` rewrites this file with the new rows (about a minute per new frame to copy).
@@ -148,4 +148,7 @@ bdc068d266fa327a6bb4c9447809fc030a2b38e824efdef9bb0d4c16d8d4dda1  auth-f000-prec
 322a37bae20c1ba7d550945b3bfef86d3b6fe6519d3e6c647a82a7e84e58a65f  auth-f008-preclamp.npy
 de9673de31d87e67feca61dc05dde585db9a71b1cfbbbee641eb04426a368141  auth-f008-rgb.npy
 97fdbe8a5261158070e1e3c60fa3be31194332a844af1e14e5a956aeb35a4f23  auth-f008-vae.npy
+a1a64ef13651648c556537d8a6d07b1180566681872d91e6cd0c702e0f957bb1  auth-f120-preclamp.npy
+773dadb27f105110f8ca6bdc0bae69dd7c6bbe0d76790dc6c80f50cc114fa55d  auth-f120-rgb.npy
+3e3ac76b041b9a7bdabd437ea71edeab8a6db95d414eb26a80b954221e6e5fde  auth-f120-vae.npy
 ```

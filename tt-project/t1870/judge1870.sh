@@ -13,7 +13,7 @@ F=$(sha256sum $A/anchor-first.png | cut -c1-64); L=$(sha256sum $A/anchor-last.pn
 $SSH $BOX "mkdir -p $Q/bin $Q/home $Q/clips $Q/reads" || exit 75
 rsync -a --timeout=60 -e "$SSH" $C/judge1870.py $BOX:$Q/bin/ || exit 75
 [ ! -s $C/spans1870.json ] || rsync -a --timeout=60 -e "$SSH" $C/spans1870.json $BOX:$Q/reads/ || exit 75
-$SSH $BOX "cd $Q && env -i PATH=$T/venv/bin:/usr/bin:/bin HOME=$Q/home LANG=C.UTF-8 OMP_NUM_THREADS=8 OPENBLAS_NUM_THREADS=8 \
+$SSH $BOX "cd $Q && env -i PATH=$T/venv/bin:/usr/bin:/bin HOME=$Q/home LANG=C.UTF-8 OMP_NUM_THREADS=8 OPENBLAS_NUM_THREADS=8 T1870_SEED=${T1870_SEED:-42} T1870_ARMS=${T1870_ARMS:-} \
   nice -n 19 timeout 255 $T/venv/bin/python -u $Q/bin/judge1870.py $STEPS $T/$TREE $Q/out $PICS $Q/clips $Q/reads $F $L $CROP" 2>&1 | grep -v ' INFO ' | cut -c1-700
 rc=${PIPESTATUS[0]}
 echo "judge1870.sh $STEPS rc $rc at $(TZ=America/Los_Angeles date +%H:%M:%S) PST"

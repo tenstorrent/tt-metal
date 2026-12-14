@@ -165,3 +165,28 @@ Exact next step (the wake, probe `bash tt-project/t1870/probe-dsplit.sh`):
 4. Then wait on the constructed reference: good end is `/home/smarton/fasth3-t1870/ref-flv-s42/FORWARDS-DONE`
    on yyz2-d26u08 and `upd.rc` holding 0; bring-back and compare commands are in CPU-REF-RUN.md; rows go out as
    `ROWS flash fl voice cpu ref:` labelled "constructed reference".
+
+## 04:45 PST 12-14 (run 7361): seeds 43 and 44 job sent, decode rows with frame 120
+
+Updates acted on: 04:00 PST (follow-up 21466) and 04:28 PST (qwait-1870-own): the seeds job on yyz2-d30u08 through
+tt-buddy's broker. This supersedes the 03:46 PST line "no further device job of this task on yyz2-d30u08".
+- Kit change: `drive1870.py` takes `T1870_SEED` (42, 43, 44), `arm1870.sh` takes arms `<arm>s43` / `<arm>s44`
+  (v6 t6 v4 t4; no RGB second decode). Restaged with `restage1870s.sh` (sums on the box ok, collect 1 test).
+- Chain: `ttp detach chain1870s --idle-ok ... -- bash tt-project/t1870/chain1870s.sh` (04:37 PST; state in
+  `broker/`, log `broker/chain.log`; rc file `tt-project/state/runs/7361/chain1870s.rc`). Order: v6s43 t6s43 v6s44
+  t6s44 v4s43 t4s43 v4s44 t4s44, one broker job per arm (570 s body), send.sh books the box seconds.
+  A rerun of the chain skips arms with `broker/<arm>.done`.
+- Reads made seed-aware: `T1870_SEED=43 T1870_ARMS=v6s43,t6s43,v4s43,t4s43 bash tt-project/t1870/judge1870.sh rows`
+  (writes `reads/rows-video-s43.json` on the box) and `T1870_SEED=43 bash tt-project/t1870/exp1870.sh t6s43:v6s43
+  t4s43:v4s43` (mp4s in `clips/` on the box). No box lock for either (nice 19 on the box).
+- Likeness (ECAPA) of seeds 43 / 44: the only host with the route is yyz2-c31u02 (Quad's until about 06:30 PST): no
+  ssh, lock or job there before Quad's free word. Until then the seeds rows carry loudness, clipping, pictures and
+  fair flicker, and say that the likeness is not read yet.
+- Fair flicker for the seeds: `tt-project/t1883/flickfair1883.py` on the exported mp4 pairs (blx04, fasth3-cpu),
+  encode named: x264 ultrafast crf 20 (our export).
+- Decode split at 04:40 PST (frames 0, 8, 120 in; frame 24 to come about 05:15-05:32 PST): device minus authors on
+  still pixels -0.22 / -0.19 / -0.18 (PSNR 51 dB): the same small offset at every frame; frame 120 minus frame 0
+  -6.45 authors' against -6.41 device: the loss is in the latent or common to the VAE, not in our decode. Note not
+  sent yet (waits for frame 24; promised by 08:00 PST).
+- pull1870c (run 7312) ended rc 0 at 04:05 PST: rebuild the index with `python3 -I tt-project/t1870/gen1870.py --all`
+  after the seeds files are in.

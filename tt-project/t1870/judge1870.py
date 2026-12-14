@@ -18,6 +18,7 @@ steps (comma list):
 import hashlib
 import importlib.util
 import json
+import os
 import sys
 from pathlib import Path
 
@@ -32,9 +33,15 @@ BOX = BOXES[0]  # open: the first box; lips: every box, side by side in a cell
 sys.path.insert(0, f"{TREE}/models/tt_dit/tests/models/ltx/tools")
 import h3_clip_measures as hm  # noqa: E402
 
-W, H, SEED, FPS, RATE = 1344, 768, 42, 24, 32000
+W, H, FPS, RATE = 1344, 768, 24, 32000
+SEED = int(os.environ.get("T1870_SEED", "42"))  # 43, 44: the seeds job (arms <arm>s43, <arm>s44; T1870_ARMS names them)
 ARMS = ("v6", "t6", "v4", "t4", "p6")
 PAIRS = (("v6", "t6"), ("v4", "t4"), ("p6", "v6"))  # arm, the clip it is read against
+ROWS = "rows-video.json"
+if SEED != 42:
+    ARMS = tuple(a for a in os.environ["T1870_ARMS"].split(",") if a)
+    PAIRS = tuple((a, "t" + a[1:]) for a in ARMS if a[0] == "v" and "t" + a[1:] in ARMS)
+    ROWS = f"rows-video-s{SEED}.json"
 GAIN = 4
 FONT = ImageFont.load_default(size=16)
 
@@ -163,7 +170,7 @@ def rows():
                                   "psnr_y_frames_0_8": [round(p, 1) for p in ps[:9]], "psnr_y_every_24": [round(p, 1) for p in ps[::24]],
                                   "absdiff_mean": round(float(np.mean(ad)), 2), "absdiff_frames_0_8": [round(v, 2) for v in ad[:9]]}
         print("PAIR", a, b, json.dumps({k: v for k, v in R["pairs"][f"{a}/{b}"].items() if k != "psnr_y_every_24"}), flush=True)
-    (RD / "rows-video.json").write_text(json.dumps(R, indent=1) + "\n")
+    (RD / ROWS).write_text(json.dumps(R, indent=1) + "\n")
 
 
 def cell(rgb, text, size):
@@ -177,7 +184,7 @@ def cell(rgb, text, size):
 
 def sheets():
     P = pics()
-    R = json.loads((RD / "rows-video.json").read_text())
+    R = json.loads((RD / ROWS).read_text())
     cw, ch = 336, 192
     for arm in ARMS:
         c = clip(arm)
@@ -202,7 +209,7 @@ def crop(rgb):
 
 
 def lips():
-    R = json.loads((RD / "rows-video.json").read_text())
+    R = json.loads((RD / ROWS).read_text())
     sp = RD / "spans1870.json"
     S = json.loads(sp.read_text()) if sp.exists() else {}
     cw, ch = 224, 168

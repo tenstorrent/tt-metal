@@ -24,7 +24,9 @@ from pathlib import Path
 
 import numpy as np
 
-SEED = 42
+SEED = int(os.environ.get("T1870_SEED", "42"))  # 43 and 44: the seeds job of 12-14 (arms <arm>s43, <arm>s44)
+if SEED not in (42, 43, 44):
+    raise RuntimeError(f"T1870 refused: seed {SEED}")
 BASE_FILE = os.environ["T1870_BASE"]
 DUMP = Path(os.environ["T1870_DUMP"])
 WANT_ENV = {"MINIMAX_H3_LOWRES_STEPS": "0", "H3_SOL_ATTN": "0"}  # one pass at full size, dense attention, every arm

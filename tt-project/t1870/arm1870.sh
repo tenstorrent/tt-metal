@@ -3,7 +3,7 @@
 # templates/broker-box/job.sh runs for tt-buddy's broker (no direct device job, no lock of our own; message id 5651).
 # Arms: v6 v4 = first + last + voice (ref2va) at 6 and 4 forwards; t6 t4 = the twin with no voice (first + last);
 # p6 = the prompt-form arm of FastH3's own (the base card's tagged prompt form), 6 forwards, with the voice.
-# Every arm: seed 42, 243 frames, 1344x768, one pass (MINIMAX_H3_LOWRES_STEPS=0), H3_SOL_ATTN=0, one untimed clip
+# Every arm: seed 42 (<arm>s43, <arm>s44: seed 43 or 44, arms v6 t6 v4 t4), 243 frames, 1344x768, one pass (MINIMAX_H3_LOWRES_STEPS=0), H3_SOL_ATTN=0, one untimed clip
 # of seed 41 first. Codes: 0 the dump is DONE; 7 stopped on time (send again, it starts the arm's clip again);
 # 75 nothing opened; 6 failed. `collect` only imports the driver under pytest --collect-only with the devices masked.
 set -u
@@ -17,9 +17,14 @@ B=$T/build-a29b7b89691c
 F=$S/flash
 FULL=bd5ff4ccf50eb7234ecdc47f401e9c4c3e2b77ae
 CELL=hedgehog MODE=ref FORW=6 RGB=0 # RGB=1: the same latent once more through the device VAE as float RGB
+SEED=42 KIND=$ARM # <arm>s43 and <arm>s44: the same arm at seed 43 or 44 (v6 t6 v4 t4 only; no RGB decode)
 case $ARM in
-  v6) RGB=1 ;;
-  t6) MODE=fl RGB=1 ;;
+  [vt][64]s43) SEED=43 KIND=${ARM%s43} ;;
+  [vt][64]s44) SEED=44 KIND=${ARM%s44} ;;
+esac
+case $KIND in
+  v6) [ $SEED != 42 ] || RGB=1 ;;
+  t6) MODE=fl; [ $SEED != 42 ] || RGB=1 ;;
   v4) FORW=4 ;;
   t4) MODE=fl FORW=4 ;;
   p6) CELL=hedgehog-tagged ;;
@@ -52,7 +57,7 @@ run_env() { # run_env <mask assignment or empty> <command ...>: only in a subshe
     MINIMAX_H3_FLASH_PATH="$F" T1809_FLASH="$F" T1809_CELL=voice T1809_ROOT="$O" T1809_IN="$IN" T1809_MODE=$MODE \
     T1809_ARM="$ARM" T1809_OVR= T1809_DEADLINE=$((DL - 40)) T1809_SHA=bd5ff4ccf50e T1809_JOB="${BROKER_JOB_TAG:-$ARM}" \
     T1809_CMP= T1809_FORWARDS=$FORW T1870_BASE="$Q/bin/drive1842.py" T1870_DUMP="$D" T1870_SHA=$FULL \
-    T1870_BUILD=7521c0d87053 T1870_RGB=$RGB "$@"
+    T1870_BUILD=7521c0d87053 T1870_RGB=$RGB T1870_SEED=$SEED "$@"
 }
 if [ "$WHAT" = collect ]; then # no device: the devices stay hidden, the driver is only imported
   run_env TT_VISIBLE_DEVICES= nice -n 19 timeout -k 10 150 $PYT --collect-only -q 2>&1 | tail -n 6 | cut -c1-300
@@ -72,7 +77,7 @@ left=$((DL - NOW - 15))
 rm -f "$O/stop" "$O/stopped" "$O/failed"
 RUNLOG=$O/run-$NOW.log
 clk() { cat /sys/class/tenstorrent/*/tt_aiclk 2> /dev/null | sort | uniq -c | tr -s ' \n' ' '; }
-echo "arm $ARM ($MODE, $FORW forwards, cell $CELL) starts $(date -u +%FT%TZ): load1 $(cut -d' ' -f1 /proc/loadavg), aiclk (count value) $(clk), $left s"
+echo "arm $ARM ($MODE, $FORW forwards, seed $SEED, cell $CELL) starts $(date -u +%FT%TZ): load1 $(cut -d' ' -f1 /proc/loadavg), aiclk (count value) $(clk), $left s"
 run_env "$MASK" nice -n 5 timeout --foreground -k 10 "$left" $PYT --timeout=$((left - 5)) > "$RUNLOG" 2>&1 &
 PID=$!
 trap 'touch "$O/stop"; kill -TERM $PID 2> /dev/null' TERM INT HUP
