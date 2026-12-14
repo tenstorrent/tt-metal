@@ -149,7 +149,7 @@ luma lines are read on raw clips; the serving host corrects them for users.
    one ROWS note with the per-cell verdict lines, preset proposal in the hand-off if A and B pass.
 5. Clean time (msg 5688 (1)): owed; every job so far ran at host load 62-68. Write the load beside the rows and say not clean.
 
-## State at 01:12 PST 12-14 (run 7280): cells B and s6 read and looked at
+## State at about 00:52 PST 12-14 (run 7280; the title first said 01:12 PST, which was wrong): cells B and s6 read and looked at
 
 luma lines are read on raw clips; the serving host corrects them for users.
 - Chain b1857 ended: jobs bfla (B-fl, broker 068), bsta (B-start), afl6a (A-fl arm s6, broker 073, exit 0 in 180 s). The
@@ -192,3 +192,42 @@ luma lines are read on raw clips; the serving host corrects them for users.
   serving, which cannot know the camera of a prompt. Named as a follow-up question instead.
 - Next: post1857.py on the box's CPUs (colour + difference videos, 2x crop pair, still flicker on raw frames and on the
   equal encode beside Console's clip of scene A), sheet page, CELLS-base.md section, ROWS note, result.json.
+
+## State at 01:16 PST 12-14 (run 7280, after its 3rd compaction): post step done, verdict lines out, page half built
+
+Done since the last section:
+- `post1857.py` ran on yyz2-d30u08 to "POST DONE" (CPU only, nice 19, 4 threads): per clip the stacked video
+  `v-<cell>-<arm>-s<seed>.mp4` (colour, label band, |frame - previous| x 8), raw still flicker, for A-fl the equal
+  encode (x264 veryfast crf 23, the line of t1762/consoleread1762.sh) and its flicker, the three Console clips of
+  scene A on the same encode, two crop pairs (`crop-A-fl-s42.mp4`, `crop-B-fl-s43.mp4`). Output on the box
+  `$T/t1857/post` (37 files, 274 M); the detached copy `cp1857` (run 7280) brings it to
+  `/home/smarton/fasth3/data/t1857/post/` (check: `ttp detach --check tt-project/state/runs/7280/cp1857.rc`).
+- `page1857.py` (run on blx04) writes the page `/home/smarton/fasth3/private/fl2v-ref/s7-fl/index.html`,
+  `post/rows.md` and `post/verdict.json` and prints the verdict lines. Its LOOK dict holds the look results per clip.
+  The videos must be copied from `data/t1857/post/` into the page folder; run page1857.py again after the copy.
+- Sign text of A-fl s7 s42 at frame 120 checked against first.png and last.png (`data/t1857/tmp/chk-sign.jpg`):
+  the same lettering in all three ("GEENIFILD", "94SS", "GREEAPIL GREANEID"), so no extra letters: look clean stands.
+- Update of 01:10 PST taken: no device job for a clean time from this task (a new harness task re-times the pair);
+  the `DRIVER s7:` note line is posted; no device job to yyz2-c21u08; no new CPU render on yyz2-d30u08.
+
+Verdict lines by RULE-fl.txt (seconds at host load 59-68 of 64 CPUs: not clean):
+- A-fl tw: does not pass (0 of 3; level kept 1/3, held 3/3, look clean 2/3, last frame meets 3/3, clean last second 1/3)
+- A-fl s7: PASSES (3 of 3), seconds 23.89 / 23.18 / 23.06; twin 13.38 / 12.55 / 12.89
+- A-fl s6 (6 forwards; not named in the rule file, read by the same rule): PASSES (3 of 3), 18.64 / 18.07 / 17.89
+- B-start tw: does not pass (0 of 3; level kept 0/3, look clean 0/3); s7: does not pass (0 of 3; level 1/3, look 0/3)
+- B-fl tw: does not pass (0 of 3; level 0/3, look clean 2/3); s7: does not pass (0 of 3; level 0/3, look 0/3,
+  clean last second 0/3 by look)
+- Flicker on the equal encode, scene A: s7 1.32 / 1.55 / 1.18, s6 1.40 / 1.39 / 1.17, Console LightX2V 1.56 / 1.72 /
+  1.73: at or under Console 3 of 3 for s7 and s6. Twin 1.11 at seed 42 (valid), seeds 43 / 44 not a valid still read
+  (still share 1%). Ratio s7 / twin at seed 42: 1.10 raw, 1.19 on the equal encode. Scene B: pan, still share 8-12%,
+  not a still-area read; no Console clip of scene B.
+- So: s7 holds with first + last on scene A, not on scene B. No preset proposal.
+
+Exact next steps:
+1. When `cp1857` is done: `cp /home/smarton/fasth3/data/t1857/post/{v-,crop-}*.mp4 /home/smarton/fasth3/private/fl2v-ref/s7-fl/`,
+   then `python_env/bin/python tt-project/t1857/page1857.py /home/smarton/fasth3/data/t1857 /home/smarton/fasth3/private/fl2v-ref/s7-fl`.
+2. bgstab on cell A (twin against s7, the `eq-A-fl-*-crf23.mp4` clips; the twin is sparse, say so) and VBench through
+   `fasth3-score --list` (detached); both may stay owed: say owed.
+3. Dated section at the end of `/home/smarton/fasth3/private/fl2v-ref/CELLS-base.md` (form: t1831/SECTION-cells-base.md).
+4. One `ttp note "ROWS ..."` with the verdict lines; `tp-commit --check`; result.json (status done, no_push, cells,
+   message for the chat, follow-ups: scene B cause / a static scene C, VBench and bgstab if owed, send.sh edited in place).
