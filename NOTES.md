@@ -528,3 +528,31 @@ Next step: write them, rsync, mock-mesh compile check if the mock builds kernels
   helpers, the final denominator reduction.
 - Next: rsync the three files to the box, device-lint, occupancy, `tt-device-mcp status`, send through the kit with
   budget 240. Then the `ROWS flash sdpa accum:` note and the reply to bc33afe0ae0d1d44. Hand off by 06:32 PST.
+
+## 05:52 PST 12-14 (run 7371, after the 8th compaction): fixture compiles for all four arms; job sent behind an idle broker
+
+- Mock compile on yyz2-d30u08 (CPU only, no chip; `TT_METAL_MOCK_CLUSTER_DESC_PATH`, command in the summary of this
+  run and in `/mnt/raid/smarton/fasth3-t1874/fx/mock/mock.log`): first try failed with
+  `'mul_tiles_init' was not declared` (line 102) and `'add_tiles_init' was not declared` (line 143): build tree
+  a29b7b89691c names them `mul_init` / `add_init` (`tt_metal/hw/inc/api/compute/eltwise_binary.h` 87, 179).
+  Fixed; all four arms (1:1, 0:0, 2:0, 1:0) now compile and run on the mock (rc 0, four FXROW rows; mock values are
+  not data). Kernel on the box: sha256 61463bd0b39d.
+- Kernel-state tracker: `mul_init`, `add_init`, `copy_init` go through `ComputeKernelSentinel`
+  (`api/compute/sentinel/compute_kernel_sentinel.h` 315-332), which tracks unpack/pack formats and knows nothing of
+  the run-time bracket. Each fixture helper therefore calls its init first and then sets the operand formats itself
+  (`reconfig_data_format_srca/srcb`, `pack_reconfig_data_format`, `fx_pack_fp32_src`). Not examined: whether the
+  tracker can skip a reconfig the helper needs in some order of calls. The post-bracket check pages (copy, add) of
+  each arm are the test of it; a wrong page there is a fixture fault, not a row about the op.
+- Kit facts (`tt-project/harness/templates/broker-box/send.sh`): `send.sh run <box> <task> <tag> <budget 60..570>
+  "<what>" -- <command>` lints, checks occupancy, submits `-t 600 --preemptable`, probes every 20 s, collects and
+  writes the box-hours row. `send.sh probe yyz2-d30u08 1874 <tag>`: 0 ended, 1 not yet, 255 no route. The broker
+  resets the mesh and holds the box about 4 min after a job that ends non-zero.
+- Order o932 (hang reproduction of ltx-rt 33060df8d39f, task 1891) goes first on the box: `tt-project/t1874/fxsend.sh`
+  waits (detached, up to 40 min) until the broker has nothing running or queued, then sends the fixture job (tag
+  fx1, budget 240 s, preemptable). At 05:48 PST job 184 of task 1890 was running there.
+- Next step (the wake): read `/mnt/raid/smarton/fasth3-t1874/fx/fx-rows.json` and `fx/job.log` on the box. Judge per
+  arm: non_finite 0; pre/post copy and add 1024 of 1024; round trip fp32_exact 1024 in 1:0 and 1:1; states eq_exact
+  1024 for 1:1 (and what 1:0, 2:0, 0:0 keep). Send the `ROWS flash sdpa accum:` note (at most 960 characters) and a
+  reply on bc33afe0ae0d1d44's thread with the rows. A `failed` row or exit 124 is the exact failure, not a numerical
+  row; exit 124 (hang) also means one urgent note to Quad about the box. Then the op change for control (a) only if
+  1:0 or 1:1 is exact and the post-bracket checks pass.

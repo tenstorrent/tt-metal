@@ -65,10 +65,12 @@ ALWI void fx_bracket_off(uint32_t pack_cb) {
     pack_reconfig_l1_acc(0);
 }
 
+// The *_init calls go through the kernel-state tracker, which knows nothing of the bracket, so each helper
+// sets the operand formats itself after its init.
 // tile 0 of icb through the 16-bit DST to the reserved page of ocb
 ALWI void fx_copy16(uint32_t icb, uint32_t ocb, bool l1_acc) {
-    reconfig_data_format_srca<false>(icb);
     copy_init<false>(icb);
+    reconfig_data_format_srca<false>(icb);
     pack_reconfig_data_format<false, false>(ocb);
     pack_reconfig_l1_acc(l1_acc ? 1 : 0);
     tile_regs_acquire();
@@ -82,8 +84,8 @@ ALWI void fx_copy16(uint32_t icb, uint32_t ocb, bool l1_acc) {
 
 // the same through the 32-bit DST; only inside the bracket
 ALWI void fx_copy32(uint32_t icb, uint32_t ocb, bool l1_acc) {
-    reconfig_data_format_srca<true>(icb);
     copy_init<true>(icb);
+    reconfig_data_format_srca<true>(icb);
     fx_pack_fp32_src(ocb);
     pack_reconfig_l1_acc(l1_acc ? 1 : 0);
     tile_regs_acquire();
@@ -97,9 +99,9 @@ ALWI void fx_copy32(uint32_t icb, uint32_t ocb, bool l1_acc) {
 
 // cur += prev * fac on the FPU, 16-bit DST, packer L1 accumulation (the ring op's SALAD form)
 ALWI void fx_rescale16(uint32_t prev, uint32_t fac, uint32_t cur) {
+    mul_init(prev, fac);
     reconfig_data_format_srca<false>(prev);
     reconfig_data_format_srcb<false>(fac);
-    mul_tiles_init(prev, fac);
     pack_reconfig_data_format<false, false>(cur);
     pack_reconfig_l1_acc(1);
     tile_regs_acquire();
@@ -116,11 +118,11 @@ ALWI void fx_rescale32(uint32_t prev, uint32_t fac, uint32_t cur) {
     fx_pack_fp32_src(cur);
     pack_reconfig_l1_acc(1);
     tile_regs_acquire();
-    reconfig_data_format_srca<true>(prev);
     copy_init<true>(prev);
+    reconfig_data_format_srca<true>(prev);
     copy_tile<true>(prev, 0, 0);
-    reconfig_data_format_srca<true>(fac);
     copy_init<true>(fac);
+    reconfig_data_format_srca<true>(fac);
     copy_tile<true>(fac, 0, 1);
     mul_binary_tile_init();
     mul_binary_tile<true>(0, 1, 0);
@@ -138,9 +140,9 @@ ALWI void fx_check16() {
     cb_push_back(cb_out, 1);
 
     cb_reserve_back(cb_out, 1);
+    add_init(cb_b, cb_b);
     reconfig_data_format_srca<false>(cb_b);
     reconfig_data_format_srcb<false>(cb_b);
-    add_tiles_init(cb_b, cb_b);
     pack_reconfig_data_format<false, false>(cb_out);
     pack_reconfig_l1_acc(0);
     tile_regs_acquire();
