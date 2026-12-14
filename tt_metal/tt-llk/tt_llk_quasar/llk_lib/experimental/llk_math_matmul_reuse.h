@@ -10,10 +10,6 @@
 #include "llk_math_common.h"
 #include "llk_math_matmul.h"
 
-using namespace ckernel;
-using namespace ckernel::trisc;
-using namespace ckernel::math;
-
 /*************************************************************************
  * LLK MATH MATMUL, ONE SOURCE REGISTER RELEASED A PRODUCT
  *************************************************************************/
@@ -42,29 +38,31 @@ template <ckernel::MathFidelity MATH_FIDELITY_TYPE>
 inline void _llk_math_matmul_reuse_init_(
     const DataFormat src_a_format,
     const DataFormat src_b_format,
-    const TensorShape src_b_shape = DEFAULT_TENSOR_SHAPE,
-    const TensorShape src_a_shape = DEFAULT_TENSOR_SHAPE)
+    const ckernel::TensorShape src_b_shape = ckernel::DEFAULT_TENSOR_SHAPE,
+    const ckernel::TensorShape src_a_shape = ckernel::DEFAULT_TENSOR_SHAPE)
 {
-    LLK_ASSERT(validate_matmul_tensor_shapes_(src_b_shape, src_a_shape), "unsupported SrcB/input0 and SrcA/input1 TensorShape pair for matmul");
+    LLK_ASSERT(ckernel::validate_matmul_tensor_shapes_(src_b_shape, src_a_shape), "unsupported SrcB/input0 and SrcA/input1 TensorShape pair for matmul");
 
-    const auto fidelity                                  = math_fidelity_schedule<MATH_FIDELITY_TYPE>(src_a_format, src_b_format);
-    const _llk_math_matmul_execution_geometry_t geometry = _llk_math_matmul_execution_geometry_(1 /*ct_dim*/, 1 /*rt_dim*/, src_b_shape, src_a_shape);
-    _llk_math_matmul_addrmod_<false /*ENABLE_2X_FORMAT*/>(fidelity, 1 /*ct_dim*/, 1 /*rt_dim*/, geometry);
+    constexpr std::uint8_t ct_dim                        = 1; // one tile pair a product
+    constexpr std::uint8_t rt_dim                        = 1;
+    const auto fidelity                                  = ckernel::math::math_fidelity_schedule<MATH_FIDELITY_TYPE>(src_a_format, src_b_format);
+    const _llk_math_matmul_execution_geometry_t geometry = _llk_math_matmul_execution_geometry_(ct_dim, rt_dim, src_b_shape, src_a_shape);
+    _llk_math_matmul_addrmod_<false /*ENABLE_2X_FORMAT*/>(fidelity, ct_dim, rt_dim, geometry);
     _llk_math_matmul_load_replay_<false /*ENABLE_2X_FORMAT*/>(geometry.use_half_face_replay);
 
     // The MOP of _llk_math_matmul_mop_config_, but the tile's closing MVMUL clears no source register.
-    constexpr std::uint32_t phase_done_mvmul = TT_OP_MVMUL(p_setrwc::CLR_NONE, 0 /*Inst_Mod19*/, ADDR_MOD_4, 0 /*Dst*/);
-    constexpr std::uint32_t tile_done_mvmul  = TT_OP_MVMUL(p_setrwc::CLR_NONE, 0 /*Inst_Mod19*/, ADDR_MOD_5, 0 /*Dst*/);
-    ckernel_template temp(
+    constexpr std::uint32_t phase_done_mvmul = TT_OP_MVMUL(ckernel::p_setrwc::CLR_NONE, 0 /*Inst_Mod19*/, ckernel::ADDR_MOD_4, 0 /*Dst*/);
+    constexpr std::uint32_t tile_done_mvmul  = TT_OP_MVMUL(ckernel::p_setrwc::CLR_NONE, 0 /*Inst_Mod19*/, ckernel::ADDR_MOD_5, 0 /*Dst*/);
+    ckernel::ckernel_template temp(
         1 /*outer*/,
         fidelity.phase_count,
         TT_OP_REPLAY(geometry.replay_start_idx, geometry.replay_len, 0 /*last*/, 0 /*set_mutex*/, 0 /*execute_while_loading*/, 0 /*load_mode*/),
         phase_done_mvmul);
     temp.set_last_outer_loop_instr(tile_done_mvmul);
-    temp.program_bank0_sw_cntl(instrn_buffer);
+    temp.program_bank0_sw_cntl(ckernel::instrn_buffer);
 
-    _set_tile_shape_idx_gpr_(geometry.dst_rows_per_tile);
-    _reset_counters_<p_setrwc::SET_ABD_F>();
+    ckernel::math::_set_tile_shape_idx_gpr_(geometry.dst_rows_per_tile);
+    ckernel::math::_reset_counters_<ckernel::p_setrwc::SET_ABD_F>();
 }
 
 /**
@@ -79,8 +77,10 @@ inline void _llk_math_matmul_reuse_init_(
  */
 inline void _llk_math_matmul_reuse_tile_(const std::uint32_t dst_index, const std::uint32_t clear_src)
 {
-    LLK_ASSERT(clear_src == p_setrwc::CLR_A || clear_src == p_setrwc::CLR_B || clear_src == p_setrwc::CLR_AB, "clear_src must release SrcA, SrcB or both");
-    _set_dst_write_addr_by_rows_(dst_index);
-    ckernel_template::run_bank0_sw_cntl(instrn_buffer);
-    TT_SETRWC(clear_src, 0 /*Cr*/, 0 /*D*/, p_setrwc::SET_ABD_F);
+    LLK_ASSERT(
+        clear_src == ckernel::p_setrwc::CLR_A || clear_src == ckernel::p_setrwc::CLR_B || clear_src == ckernel::p_setrwc::CLR_AB,
+        "clear_src must release SrcA, SrcB or both");
+    ckernel::math::_set_dst_write_addr_by_rows_(dst_index);
+    ckernel::ckernel_template::run_bank0_sw_cntl(ckernel::instrn_buffer);
+    TT_SETRWC(clear_src, 0 /*Cr*/, 0 /*D*/, ckernel::p_setrwc::SET_ABD_F);
 }

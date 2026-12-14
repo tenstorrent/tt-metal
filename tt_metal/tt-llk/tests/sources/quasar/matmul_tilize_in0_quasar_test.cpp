@@ -73,7 +73,7 @@ void run_kernel(RUNTIME_PARAMETERS params)
     const std::uint32_t row_pitch_faces   = KT_DIM * shape.num_faces_c_dim;
     const std::uint32_t tile_rows         = shape.num_faces_r_dim * shape.face_r_dim;
     const std::uint32_t rows_per_tile_row = tile_rows * KT_DIM;
-    _llk_unpack_matmul_tilize_in0_init_(shape, row_pitch_faces);
+    _llk_unpack_matmul_tilize_in0_init_(shape, shape, row_pitch_faces);
 
     const std::uint32_t num_products = rt_block * CT_DIM;
     for (std::uint32_t block = 0; block < num_blocks; block++)

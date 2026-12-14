@@ -39,7 +39,7 @@ inline std::uint32_t rows_per_entry(const std::uint32_t operand_id, const LocalD
  * reconfigure them for the two operands first if another op ran in between.
  *
  * @param operandA: Input 0 dataflow buffer (row-major, -> SrcB). 32x32 tiles only.
- * @param operandB: Input 1 dataflow buffer (tiles, -> SrcA).
+ * @param operandB: Input 1 dataflow buffer (tiles, -> SrcA). 32x32 tiles only.
  * @param row_pitch_faces: L1 distance between consecutive rows of input 0, in face rows (16 datums). A ring entry of n
  *        tiles' width has a pitch of 2 * n.
  * @note Load with @ref llk_unpack_matmul_tilize_in0_load_in0 and @ref llk_unpack_matmul_tilize_in0_load_in1; on the
@@ -50,10 +50,11 @@ inline void llk_unpack_matmul_tilize_in0_init(
     const std::uint32_t operandA_id = get_operand_id(operandA);
     const std::uint32_t operandB_id = get_operand_id(operandB);
     const ckernel::TensorShape src_b_shape = get_operand_tensor_shape(operandA_id);
+    const ckernel::TensorShape src_a_shape = get_operand_tensor_shape(operandB_id);
 
     llk_unpack_program_bfd<ckernel::trisc::BFD_ID_UNP1>(operandA_id);
     llk_unpack_program_bfd<ckernel::trisc::BFD_ID_UNP0>(operandB_id);
-    _llk_unpack_matmul_tilize_in0_init_(src_b_shape, row_pitch_faces);
+    _llk_unpack_matmul_tilize_in0_init_(src_b_shape, src_a_shape, row_pitch_faces);
 }
 
 /**

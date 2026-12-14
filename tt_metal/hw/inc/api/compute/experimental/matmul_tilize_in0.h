@@ -37,8 +37,8 @@ namespace ckernel {
  * the unpack thread only and the math call on the math thread only (they compile to nothing elsewhere): the kernel
  * issues, in the same order, one load for every operand that changes and one product for every accumulator. Every
  * product needs exactly one fresh tile in each register it released before it, and the first product of a walk needs
- * both. A [1, ct] block of matmul_block is one in0 load followed by ct pairs of an in1 load and a product releasing
- * In1, the last one Both.
+ * both. For example, a [1, ct] block of products is one mm_tilize_in0_unpack_in0 followed by ct pairs of an
+ * mm_tilize_in0_unpack_in1 and an mm_tilize_in0_math releasing MatmulRelease::In1, the last one MatmulRelease::Both.
  *
  * Only 32x32 tiles. The unpacker data formats are not changed: configure them for in0 and in1 (e.g.
  * reconfig_data_format<SrcOrder::Reverse>(in0_cb, in1_cb)) before the init.
@@ -54,6 +54,14 @@ enum class MatmulRelease : std::uint32_t {
     In0 = 2,   // SrcB: the next product loads a new in0 tile and keeps the in1 tile
     Both = 3,  // the next product loads both
 };
+
+#ifdef TRISC_MATH
+// mm_tilize_in0_math passes a MatmulRelease straight through as the SETRWC clear mask.
+static_assert(static_cast<std::uint32_t>(MatmulRelease::In1) == p_setrwc::CLR_A, "MatmulRelease::In1 must be CLR_A");
+static_assert(static_cast<std::uint32_t>(MatmulRelease::In0) == p_setrwc::CLR_B, "MatmulRelease::In0 must be CLR_B");
+static_assert(
+    static_cast<std::uint32_t>(MatmulRelease::Both) == p_setrwc::CLR_AB, "MatmulRelease::Both must be CLR_AB");
+#endif
 
 // clang-format off
 /**
