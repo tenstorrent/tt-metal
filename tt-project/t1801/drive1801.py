@@ -100,6 +100,7 @@ from safetensors import safe_open
 import ttnn
 from models.tt_dit.pipelines.minimax_h3 import pipeline_minimax_h3 as pm
 from models.tt_dit.pipelines.minimax_h3 import pipeline_minimax_h3_turbo as pt
+from models.tt_dit.pipelines.minimax_h3 import pipeline_minimax_h3_flash as _pf
 from models.tt_dit.pipelines.minimax_h3.pipeline_minimax_h3_flash import FLASH_SIGMA_GRIDS, MiniMaxH3FlashPipeline
 from models.tt_dit.tests.models.minimax_h3.common import GALAXY_MESHES
 from models.tt_dit.tests.models.minimax_h3.common_av import weights_dir
@@ -204,6 +205,10 @@ ARM_KEYS = {
     "blocks": (None, "0", None, None),  # the process starts with block A's keys; a block token sets its block's
 }
 FORWARDS = 6  # every clip of this task: Flash at 6 forwards
+# task 1801 key check: on a tree that has the per-job steps key (MINIMAX_H3_FLASH_STEPS_JOB) a Flash clip's forwards
+# come from the key alone: a clip of 4 forwards sets the key to 4 and passes the 6-step request's own count (7), a clip
+# of 6 forwards sets no key and passes no count. On a tree without the key nothing changes.
+STEPS_KEY = getattr(_pf, "FLASH_STEPS_JOB_ENV", None)
 MODEL_OF = {"h": "hyperflow", "l": "lightx2v", None: "flash"}
 # job1762: a copy of t1739/drive1739c.py; the still-camera scenes st1, st2, st3 are added here and in the assert below
 # task 1762 tail: an ending -d<n> (n = 1..5) runs the clip's last n forwards dense as well (T1 = d1, T2 = d2)
@@ -840,6 +845,13 @@ def _render(pipeline, c, req, image, first, last):
     elif SOL_ALL and c.get("tailset"):
         assert 0 <= _tail < forwards - 1, f"{name}: -d{_tail} with {forwards} forwards"
         os.environ["H3_SOL_SPARSE_STEPS_JOB"] = f"2-{forwards - _tail}"
+    _by_key = bool(STEPS_KEY) and c["model"] == "flash"
+    if STEPS_KEY:
+        os.environ.pop(STEPS_KEY, None)
+    if _by_key:
+        assert forwards in (4, 6), f"{name}: the key check runs clips of 4 and 6 forwards"
+        if forwards == 4:
+            os.environ[STEPS_KEY] = "4"
     lean = ARM == "blocks"  # the seconds arm keeps no frames, no sound file and no latent rows file
     where = f" block={c['block']}{c['block_ordinal']}" if c.get("block") else ""
 
@@ -858,7 +870,11 @@ def _render(pipeline, c, req, image, first, last):
 
     pics = {} if mode == "t" else {"image": image} if mode == "a" else {"image": image, "last_image": last}
     steps_kw = {} if c["hyper"] else {"num_inference_steps": forwards + 1}  # the adapter runs its own grid
+    if _by_key:
+        steps_kw = {"num_inference_steps": 7} if forwards == 4 else {}
     out = pipeline(CASES[scene]["video_prompt"], seed=seed, on_event=on_event, **steps_kw, **pics, **REQUEST)
+    _steps_job = os.environ.pop(STEPS_KEY, None) if STEPS_KEY else None
+    assert c["hyper"] or len(steps) == forwards, f"{name}: {len(steps)} denoise steps, the clip has {forwards} forwards"
     call_s = time.perf_counter() - t
     sdpa = _sdpa_read(req, forwards)
     logger.info(
@@ -879,7 +895,9 @@ def _render(pipeline, c, req, image, first, last):
         "decode_geometry": req.get("decode_geometry"),
         "seed": seed,
         "forwards": forwards,
-        "steps_passed": forwards + 1,
+        "steps_passed": steps_kw.get("num_inference_steps"),
+        "steps_job_env": _steps_job,  # MINIMAX_H3_FLASH_STEPS_JOB as the request read it (None: unset or no such key)
+        "steps_by_key": _by_key,
         "grid": _plain(FLASH_SIGMA_GRIDS[forwards]) if c["model"] == "flash" else None,
         "model": c["model"],
         "adapter": {"hyperflow": ADAPTER, "lightx2v": LIGHT, "flash": None}[c["model"]],

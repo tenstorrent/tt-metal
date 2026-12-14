@@ -122,3 +122,23 @@
      tried (f4-dense, f4-s23, f4-s24: rejected with the miss), follow-up: remove /mnt/raid/smarton/fasth3-c21u08/t1801
      under `ttp lock --cpu yyz2-c21u08` and `ttp machines change close 10084` once task 1792 has run (before 12:00 PST
      12-14); if CPU rows are missing, a `continue:` follow-up for them.
+
+## Run 7124 (12-13, from 18:07 PST): the 17:46 PST update (parts A-D) and the 18:15 PST update
+
+- Part B, the key: land branch `ttp/t1801-flash-at-the-model-card-s-4-step-grid-de-land`, commit 79d8c58b378a on
+  origin/ltx-rt 13e7d49f9579: `MINIMAX_H3_FLASH_STEPS_JOB` = 4 or 6 (read in `MiniMaxH3FlashPipeline.__call__`, wins over
+  a passed step count, unset = as today, another value raises ValueError before device work, not read in warm-up).
+  `ttp checks --target origin/ltx-rt` passed 4 of 4 on it; ponytail pass (1 note: the value is not checked at warm-up).
+  CPU test: `-k per_job_steps_key` in test_flash_minimax_h3.py; on the base 7 failed / ImportError.
+- 18:15 PST update: the key must reach reference jobs too. It does: one class, one `__call__`, one `_build_schedulers`
+  for t2va and ref2va. Owed: the CPU test over both tasks (amend the commit: the head changes), then checks, ponytail
+  and the device check again on the new head. The commit note to sulphur goes as `ttp note --reply ac674285e5f2364c`.
+- Device check 1 (head 79d8c58b378a): `chaink1801` (detached 18:15 PST, rc file state/runs/7124/chaink1801.rc), state in
+  /home/smarton/fasth3/data/flash-4step/chain-k, clips to out/t1801k-served. Compare `frames_sha256`, `audio_sha256`,
+  `latent_sha256` with the twins in out/t1801t-served (f4: fdf46a3ce7ed3b92 / a34c716221f1b5a8 / 08fac5c94b90a8c1;
+  f6: b4fda89f178cfde1 / 98d021dfb61445d4 / 42af507bced9dde1), padded 73728, steps_job_env "4" / None.
+- Next: amend, test, `ttp checks`, ponytail, device check on the new head (chaink1801.sh with CM=<new head>, its own
+  chain folder), `ttp push --detach` from the land branch, `landed:` note, reply note to sulphur, `SENT flash 4-step key:`.
+- Part A (rows with Console's figure per seed, 'at or under Console', ratio to 6-step dense, both scales), part D
+  (TABLE.md: T2 text row off for good, 4-step dense row as Flash's fast setting), chat message, result.json: open.
+- Part C: no more device time, reads or scores on the 4-step sparse arms.
