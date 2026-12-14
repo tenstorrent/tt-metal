@@ -161,8 +161,6 @@ def test_serve_warms_every_group_before_ready_and_closes_the_mesh(monkeypatch, g
         "upsample": False,
         "free_other_sizes": warmup is True,  # every size, or one
     }
-    if group_shape == dp.LINE_GROUP_SHAPE:
-        kw["topology"] = ttnn.Topology.Linear
     assert calls == [("create", m, kw) for m in meshes] + [("warmup", m, sizes) for m in meshes]
     for (parent, _), m in zip(pipes, meshes):
         parent.send("r")
