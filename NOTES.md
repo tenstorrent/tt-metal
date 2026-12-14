@@ -265,3 +265,33 @@ legacy_fp32_khalf_hifi4  | 1.105/ 0.3529/0.999948 | 1.176/ 0.1388/0.999945 | 0.9
 - Next step, the only one: when the rc file exists, `tail -5` the log, then in this worktree
   `python3 tmp/mkfinal.py done '<passed, or the failing check and its first error line>'`. It writes the run's
   result.json (status, summary, the chat message) from `tmp/result-base.json`. Nothing else is open.
+
+## 04:20 PST 12-14: run 7346, the 03:59 PST update (k chunk 1024) and three more refusal tests
+
+- Test commit 3be2ff94cf25: refusal cases for an attention sink, KV-pad rotation and the experimental ring op. 11
+  passed on the box's mock mesh with the candidate build (`mock1874.sh`). Shared V stays untested: the ring wrapper
+  never passes it, and `ring_mla` (sdpa.cpp:354) always sets is_causal, so a forced config is refused at the prefill
+  check first. Incremental opus review: pass. No C++ change (the build hashes of the control runs stay bound).
+- `ttp checks --target origin/ltx-rt --detach` on 3be2ff94cf25: output `state/runs/7346/checks.out`, code in
+  `checks.rc`; read with `ttp checks --result /home/smarton/fasth3/tt-metal/tt-project/state/runs/7346`.
+- Update 03:59 PST (turn 7349.1, the owner's agent's reading, message id 5829): one short broker job with streaming
+  bf16 and forced legacy at k chunk 1024, each twice, same oracle; a refusal is recorded with its sizes; rows go to the
+  table as a third chunk size, to ltx-rt-mac on thread 9c124b22e52ee7e6 and to the chat as `ROWS flash sdpa chunk:`.
+  Not to be built without ltx-rt-mac's word: the control with only the carried accumulators in fp32, and the
+  logits / weights split. One line each on what they would take.
+- Driver commit de2a17bb910d: a file `<out>/k2x` makes ctl1874.py run only `orig` (anchor), `stream_bf16_k2x` and
+  `legacy_bf16_k2x` (a file switch: devjob1874.sh starts python under `env -i` with a fixed list).
+- Job: tag `k2x`, budget 260 s, queue folder `/mnt/raid/smarton/fasth3-d30u08/t1874c` (job.env = candidate build),
+  output `/mnt/raid/smarton/fasth3-t1874/ctl-k2x`. Sender detached as `t1874-k2x`: log and rc in
+  `tt-project/state/runs/7346/t1874-k2x.{log,rc}`; wait check
+  `ttp detach --check /home/smarton/fasth3/tt-metal/tt-project/state/runs/7346/t1874-k2x.rc`.
+  Command: `BROKER_BOX_Q=/mnt/raid/smarton/fasth3-d30u08/t1874c ttp detach --step none --idle-ok "waits on the
+  yyz2-d30u08 broker" t1874-k2x -- <kit>/send.sh run yyz2-d30u08 1874 k2x 260 "<what>" -- env T1843_OUTNAME=ctl-k2x
+  <the rest as cmd-cand.txt>`. send.sh books the box-hours row itself at collect.
+- Next: when the sender's rc file exists: `ctl-k2x/ctl/ctl.json` (q/k/v and `orig` sha against ctl-cand2:
+  5a6356e6fc / 48bf5ea43e / d0374f67a9, orig b79ce44e2c); then on the box, nice 19, 8 threads:
+  `/mnt/raid/smarton/fasth3-t1843/venv/bin/python /mnt/raid/smarton/fasth3-t1874/oracle1874.py
+  /mnt/raid/smarton/fasth3-t1874/ctl-k2x/ctl --out /mnt/raid/smarton/fasth3-t1874/rows-k2x`; copy rows to blx04
+  `/home/smarton/fasth3/data/flash-drift/t1874/rows-k2x/` and add the two rows to `rows.txt` as a third chunk size;
+  note to ltx-rt-mac (`ttp note --reply 9c124b22e52ee7e6`, under 1000 characters); chat note `ROWS flash sdpa chunk:`;
+  rewrite tmp/mkfinal.py's message for this run and write result.json.
