@@ -322,14 +322,15 @@ def run_binary(
 
     ``a_mem`` / ``b_mem`` / ``out_mem`` are ``resolve_memcfg`` specs. ``relu`` fuses ReLU via
     ``activations`` (the ResNet residual adds ran with ``PACK_RELU``). ``b_transform`` maps the
-    random torch ``b`` into the op's valid domain (e.g. nonzero divisors).
+    random torch ``b`` into the op's valid domain (e.g. nonzero divisors). A ``"bfp8"`` operand
+    runs as the ``TTNN_GRAPH_OPS_BF8_AS_*`` stand-in when one is set (see ``bf8_dtype``).
     """
     a_torch = torch_rand(a_shape)
     b_torch = torch_rand(b_shape)
     if b_transform is not None:
         b_torch = b_transform(b_torch)
-    a = to_tt_mem(a_torch, mesh, a_mem, dtype=DTYPES[a_dt], layout=layout)
-    b = to_tt_mem(b_torch, mesh, b_mem, dtype=DTYPES[b_dt], layout=layout)
+    a = to_tt_mem(a_torch, mesh, a_mem, dtype=bf8_dtype(a_dt), layout=layout)
+    b = to_tt_mem(b_torch, mesh, b_mem, dtype=bf8_dtype(b_dt), layout=layout)
 
     kwargs = {"memory_config": resolve_memcfg(out_mem, mesh)}
     if relu:
