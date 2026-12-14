@@ -46,6 +46,7 @@
 #include "api/compute/pack.h"
 #include "api/compute/reconfig_data_format.h"
 #include "api/compute/reg_api.h"
+#include "api/compute/tile_move_copy.h"
 #include "api/dataflow/dataflow_buffer.h"
 #include "api/kernel_thread_globals.h"
 #include "experimental/kernel_args.h"
@@ -552,6 +553,13 @@ void kernel_main() {
 #ifdef CONV2D_HAS_BIAS
         bias.wait_front(N_b);
 #endif
+        // Nothing unpacks these entries here: dummy_unpack orders each pop after its wait (TEN-4746: a pop that
+        // follows its wait with no unpack of the buffer in between may retire tiles the wait has not seen land).
+        dummy_unpack(dfb::cb_weight);
+#ifdef CONV2D_HAS_BIAS
+        dummy_unpack(dfb::cb_bias);
+#endif
+        dummy_unpack(dfb::cb_band);  // waited for at the top like on every NEO
     }
     weight.pop_front(T);
 #ifdef CONV2D_HAS_BIAS

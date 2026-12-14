@@ -69,7 +69,8 @@
 // the shard.
 //
 // Pack target: the tilize aims the packer at cb_window_tiles, so each unit re-aims it at cb_out_tiles with pack_init
-// before its first pack (pack_reconfig_data_format alone keeps the old target).
+// before its first pack (pack_reconfig_data_format alone keeps the old target). The fused two-tile-row units pack
+// nothing but output tiles: they aim it, and turn the ReLU on, once before the first unit.
 //
 // tag_threads (a test hook, compile-time): NEO t accumulates every product t + 1 times, so a test reads from the
 // output which NEO computed which tile-row (a correct result alone does not show that the threads ran).
@@ -339,6 +340,12 @@ void kernel_main() {
 
     // Matmul maps in0 (the windows) to SrcB and in1 (the weight) to SrcA.
     compute_kernel_hw_startup<SrcOrder::Reverse>(dfb::cb_window_rows, dfb::cb_weight, dfb::cb_out_tiles);
+    // The packer aims at the output for the whole kernel: no tilize packs here, every pack is an output tile.
+    pack_reconfig_data_format(dfb::cb_out_tiles);
+    pack_init(dfb::cb_out_tiles);
+    if constexpr (activation == ACT_RELU) {
+        out_relu(true);  // the packer's ReLU, never turned off
+    }
 
     uint32_t q = 0, landed = 0;  // the wave's shares waited for (unit 0, subblock 0)
     for (uint32_t u = 0; u < num_rounds; ++u) {
@@ -348,8 +355,6 @@ void kernel_main() {
         }
 #endif
         unpack_wait_front_stream(dfb::cb_window_rows, M_b);  // both tile-rows' windows
-        pack_reconfig_data_format(dfb::cb_out_tiles);
-        pack_init(dfb::cb_out_tiles);
 #if defined(CONV2D_OUT_SHADOW)
         out.reserve_back(M_b * N_t);  // the unit's block of the borrowed output, across the whole C_out
 #elif defined(CONV2D_OUT_UNIT)
@@ -398,11 +403,6 @@ void kernel_main() {
                 }
             }
             tile_regs_commit();
-            if constexpr (activation == ACT_RELU) {
-                if (s == 0) {
-                    out_relu(true);  // the packer's ReLU: no tilize packs in this kernel, never turned off
-                }
-            }
 #if defined(CONV2D_OUT_SHADOW)
             // the borrowed output (g_n > 1): the subblock at its place in the unit's block, (i, col_start + col0 + d)
             tile_regs_wait();
@@ -527,6 +527,12 @@ void kernel_main() {
 
     // Matmul maps in0 (the windows) to SrcB and in1 (the weight) to SrcA.
     compute_kernel_hw_startup<SrcOrder::Reverse>(dfb::cb_window_rows, dfb::cb_weight, dfb::cb_out_tiles);
+    // The packer aims at the output for the whole kernel: no tilize packs here, every pack is an output tile.
+    pack_reconfig_data_format(dfb::cb_out_tiles);
+    pack_init(dfb::cb_out_tiles);
+    if constexpr (activation == ACT_RELU) {
+        out_relu(true);  // the packer's ReLU, never turned off
+    }
 
     uint32_t q = 0, landed = 0;  // the wave's shares waited for (unit 0)
     for (uint32_t u = 0; u < num_rounds; ++u) {
@@ -535,8 +541,6 @@ void kernel_main() {
             bias.wait_front(N_b);
         }
 #endif
-        pack_reconfig_data_format(dfb::cb_out_tiles);
-        pack_init(dfb::cb_out_tiles);
         tile_regs_acquire();
 #ifdef CONV2D_HAS_BIAS
         // The bias row broadcast down the 32 rows of every accumulator: an exact copy, onto which the product adds.
@@ -595,9 +599,6 @@ void kernel_main() {
             rows.pop_front(M_b);
         }
         tile_regs_commit();
-        if constexpr (activation == ACT_RELU) {
-            out_relu(true);  // the packer's ReLU: no tilize packs in this kernel, so it is never turned off
-        }
 #if defined(CONV2D_OUT_SHADOW)
         // the borrowed output (g_n > 1): the unit's block, M_b tile-rows across the whole C_out; this NEO's N_b columns
         // at col_start
