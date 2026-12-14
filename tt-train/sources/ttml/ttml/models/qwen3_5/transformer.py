@@ -43,12 +43,17 @@ class Qwen3_5Block(AbstractModuleBase):
         past_key_values=None,
         position_offset: int = 0,
         rope_positions=None,
+        deltanet_reset=None,
+        conv_keep=None,
     ):
-        mixer = self.self_attn if self.layer_type == "full_attention" else self.linear_attn
         residual = hidden_states
-        hidden_states = mixer(
-            self.input_layernorm(hidden_states), mask, past_key_values, position_offset, rope_positions
-        )
+        hidden_states = self.input_layernorm(hidden_states)
+        if self.layer_type == "full_attention":
+            hidden_states = self.self_attn(hidden_states, mask, past_key_values, position_offset, rope_positions)
+        else:
+            hidden_states = self.linear_attn(
+                hidden_states, mask, past_key_values, position_offset, rope_positions, deltanet_reset, conv_keep
+            )
         hidden_states = ttml.ops.binary.add(residual, hidden_states)
         residual = hidden_states
         hidden_states = self.mlp(self.post_attention_layernorm(hidden_states))

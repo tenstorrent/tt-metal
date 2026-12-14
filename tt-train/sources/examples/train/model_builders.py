@@ -22,6 +22,7 @@ from ttml.models.qwen3 import Qwen3, Qwen3Config, Qwen3RopeScalingConfig
 from ttml.models.qwen3.flops import calculate_flops_per_token as _qwen3_flops
 from ttml.models.qwen3_5 import FSDP_REPLICATE as _QWEN3_5_FSDP_REPLICATE
 from ttml.models.qwen3_5 import Qwen3_5, Qwen3_5Config
+from ttml.models.qwen3_5 import fully_shard_model as _qwen3_5_fully_shard
 from ttml.models.qwen3_5.flops import calculate_flops_per_token as _qwen3_5_flops
 
 Model = NanoGPT | Llama | DeepSeek | Qwen3 | Qwen3_5
@@ -38,6 +39,11 @@ FLOPS_REGISTRY: dict[str, Callable] = {
 # whole tiles over a mesh axis (Qwen3.5's per-head DeltaNet gates and conv taps).
 FSDP_REPLICATE_DEFAULTS: dict[str, list[str]] = {
     "qwen3_5": _QWEN3_5_FSDP_REPLICATE,
+}
+
+# Model types with their own FSDP wrapping, ``fn(model, replicate=...)``; others wrap each block, then the root.
+FSDP_SHARD_FNS: dict[str, Callable] = {
+    "qwen3_5": _qwen3_5_fully_shard,
 }
 
 

@@ -4,7 +4,8 @@
 
 """Qwen3.5 Gated DeltaNet linear attention (HF ``Qwen3_5GatedDeltaNet``), training path (no recurrent-state cache).
 
-in_proj_qkv -> causal depthwise conv + SiLU (``ttml.ops.conv.qkv_causal_conv1d_silu``) -> L2-normalised q, k ->
+in_proj_qkv -> causal depthwise conv + SiLU (``ttml.ops.conv.qkv_causal_conv1d_silu``) -> L2-normalised q, k
+(``ttml.ops.rmsnorm.rmsnorm`` per head with gamma 1/sqrt(K) and eps/K, which is x / sqrt(sum(x^2) + eps)) ->
 ``ttml.ops.chunk_gated_delta_rule`` with gate g = -exp(A_log) * softplus(a + dt_bias) and beta = sigmoid(b) ->
 per-head gated RMSNorm with z (``ttml.ops.rmsnorm.gated_rmsnorm``) -> out_proj.
 """
@@ -15,7 +16,7 @@ import ttml
 import ttnn
 from ttml.modules import AbstractModuleBase, LinearLayer, Parameter
 
-from .autograd_ops import deltanet_decay, l2norm_last_dim, mask_rows, sigmoid_fp32
+from .autograd_ops import deltanet_decay, sigmoid_fp32
 
 _INIT = ttml.init.normal(0.0, 0.02)
 
@@ -57,10 +58,7 @@ class Qwen3_5GatedDeltaNet(AbstractModuleBase):
         # Per-head gated RMSNorm over head_v_dim (plain weight, not zero-centered).
         self.norm_weight = Parameter(ttml.init.ones()((1, 1, 1, self.head_v_dim)))
         self._history = None
-        # Optional [B, 1, T, HV] fp32 tensor added to the decay gate g: a large negative value at a packed
-        # segment's first token resets the recurrent state there (see ``packing``). Set via Qwen3_5.set_sequence_resets.
-        self.sequence_reset = None
-        self.conv_keep = None  # optional [B, 1, T, 1]: 0 at packed filler tokens, else 1
+        self._l2_gamma = None
 
     def _zero_history(self, like):
         if self._history is None:
@@ -70,21 +68,44 @@ class Qwen3_5GatedDeltaNet(AbstractModuleBase):
             )
         return self._history
 
-    def _l2norm_heads(self, x, num_heads):
+    def _l2norm_heads(self, x, num_heads, eps: float = 1e-6):
+        """x / sqrt(sum(x^2) + eps) per head (HF/FLA l2norm), as an RMSNorm over [B, 1, T * heads, K] rows."""
         b, _, t, _ = x.shape()
-        x = ttml.ops.reshape.reshape(x, [b, t, num_heads, self.head_k_dim])
-        x = l2norm_last_dim(x, 1e-6)
-        return ttml.ops.reshape.reshape(x, [b, 1, t, num_heads * self.head_k_dim])
+        k = self.head_k_dim
+        value = x.get_value()
+        if self._l2_gamma is None or self._l2_gamma.get_value().dtype != value.dtype:
+            gamma = ttnn.full(
+                [1, 1, 1, k], k**-0.5, dtype=value.dtype, layout=ttnn.TILE_LAYOUT, device=value.device()
+            )
+            self._l2_gamma = ttml.autograd.create_tensor(gamma, requires_grad=False)
+        x = ttml.ops.reshape.reshape(x, [b, 1, t * num_heads, k])
+        x = ttml.ops.rmsnorm.rmsnorm(x, self._l2_gamma, eps / k)
+        return ttml.ops.reshape.reshape(x, [b, 1, t, num_heads * k])
 
-    def forward(self, hidden_states, mask=None, past_key_values=None, position_offset=0, rope_positions=None):
+    def forward(
+        self,
+        hidden_states,
+        mask=None,
+        past_key_values=None,
+        position_offset=0,
+        rope_positions=None,
+        deltanet_reset=None,
+        conv_keep=None,
+    ):
+        """``deltanet_reset`` / ``conv_keep``: packed-sequence isolation (see ``packing``), None otherwise.
+
+        deltanet_reset: [B, 1, T, 1] fp32 offsets added to the decay gate (RESET at each packed example's first token
+        resets the recurrent state); conv_keep: [B, 1, T, 1], 0 at filler tokens so each example's conv starts from
+        zeros.
+        """
         if past_key_values is not None:
             raise NotImplementedError("Qwen3_5GatedDeltaNet has no KV/state cache yet (training only)")
         if hidden_states.shape()[0] != 1:
             raise ValueError("qkv_causal_conv1d_silu takes one sequence per device; use micro-batch 1")
 
         qkv = self.in_proj_qkv(hidden_states)
-        if self.conv_keep is not None:  # packed: zero the filler tokens so each example's conv starts from zeros
-            qkv = mask_rows(qkv, self.conv_keep.get_value())
+        if conv_keep is not None:
+            qkv = ttml.ops.binary.mul(qkv, conv_keep)
         z = self.in_proj_z(hidden_states)
         b = self.in_proj_b(hidden_states)
         a = self.in_proj_a(hidden_states)
@@ -103,7 +124,7 @@ class Qwen3_5GatedDeltaNet(AbstractModuleBase):
         q = self._l2norm_heads(q, self.num_k_heads)
         k = self._l2norm_heads(k, self.num_k_heads)
         beta = sigmoid_fp32(b)
-        reset = None if self.sequence_reset is None else self.sequence_reset.get_value()
+        reset = None if deltanet_reset is None else deltanet_reset.get_value()
         g = deltanet_decay(a, self.A_log.tensor, self.dt_bias.tensor, reset)
 
         # Head-major output [B*HV, 1, T, V]; the op repeats each k head HV/HK times (HF repeat_interleave).

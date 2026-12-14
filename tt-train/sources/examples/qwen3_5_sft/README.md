@@ -15,15 +15,15 @@ python tt-train/sources/examples/qwen3_5_sft/train_gsm8k.py \
     --model Qwen/Qwen3.5-9B --mesh 1 8 --seq 1024 --pack --lr 1e-5 --steps 0 --save
 ```
 
-`--steps 0` trains one epoch. `--save` writes an HF checkpoint (bf16 safetensors, with the source checkpoint's
+`--steps 0` trains one epoch. `--save` writes an HF checkpoint (safetensors in the source checkpoint's dtypes, with the source checkpoint's
 vision tower, MTP head, config and tokenizer copied through) to `runs/qwen3_5_gsm8k/hf_step_<N>/`.
 
 | Option | Meaning |
 | --- | --- |
-| `--precision fp32-master` (default) | fp32 master weights and AdamW moments, fp32 gradient sums |
+| `--precision fp32-master` (default) | fp32 master weights and AdamW moments; gradient sums as set by `--block-reduce`, bf16 for an untied embedding and LM head, fp32 for the rest (a tied embedding, norms, DeltaNet gates) |
 | `--precision bf16` | bf16 weights and moments with stochastic rounding: about half the weight and optimizer memory (estimated to fit the 9B on 4 chips; not yet run) |
 | `--pack` | several examples per sequence, isolated from each other (block-diagonal attention mask, DeltaNet state reset and zeroed conv input at example boundaries); `ttml.models.qwen3_5.packing` |
-| `--block-reduce bf16` (default) | decoder layers reduce-scatter gradients in bf16; the embedding and LM head always do |
+| `--block-reduce bf16` (default) | decoder layers reduce-scatter gradients in bf16 (`fp32` to keep them at the master precision); an untied embedding and LM head reduce in bf16 either way, a tied embedding at the master precision |
 
 Constraints: one sequence per device (the DeltaNet causal conv op), sequence length a multiple of 64
 (`chunk_gated_delta_rule`), and gradient accumulation is not used (FSDP re-gathers accumulated gradients to full

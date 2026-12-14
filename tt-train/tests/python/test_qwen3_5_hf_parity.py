@@ -21,6 +21,9 @@ import ttnn  # noqa: E402
 pytestmark = pytest.mark.requires_device
 
 SEQ = 128
+# ttml runs bf16 weights and activations; HF runs fp32 on the same (bf16-representable) weights.
+LOGITS_TOL = 0.02
+GRAD_TOL = 0.05
 
 
 @pytest.fixture(scope="module")
@@ -29,14 +32,18 @@ def tiny_checkpoint(tmp_path_factory):
 
 
 def test_forward_and_gradients_match_hf(tiny_checkpoint):
+    """Logits and the gradient of every parameter (in HF layout) of mean(logits * w), relative L2 error."""
+    from tensor_helpers import relative_l2
+    from ttml.models.qwen3_5.safetensors_loader import hf_text_tensors
+
     path, ref, cfg = tiny_checkpoint
     rng = np.random.default_rng(0)
     tokens = rng.integers(0, cfg.vocab_size, size=(1, SEQ))
-    w = (rng.standard_normal((1, SEQ, cfg.vocab_size)) / np.sqrt(SEQ * cfg.vocab_size)).astype(np.float32)
+    w = rng.standard_normal((1, SEQ, cfg.vocab_size)).astype(np.float32)
 
     ref.zero_grad()
     logits_ref = ref(input_ids=torch.from_numpy(tokens)).logits
-    (logits_ref * torch.from_numpy(w)).sum().backward()
+    (logits_ref * torch.from_numpy(w)).mean().backward()
 
     model = tiny.ttml_model(path, cfg)
     logits = model(
@@ -47,24 +54,23 @@ def test_forward_and_gradients_match_hf(tiny_checkpoint):
     ttml.ops.unary.mean(ttml.ops.binary.mul(logits, weights)).backward(False)
     ttml.autograd.AutoContext.get_instance().reset_graph()
 
-    assert tiny.pcc(logits.to_numpy(tiny.FP32)[..., : cfg.vocab_size], logits_ref.detach().numpy()) > 0.99
+    logits_err = relative_l2(
+        logits.to_numpy(tiny.FP32)[..., : cfg.vocab_size].reshape(-1), logits_ref.detach().numpy().reshape(-1)
+    )
+    assert logits_err < LOGITS_TOL, logits_err
 
-    hf = dict(ref.named_parameters())
-    lin = "model.layers.0.linear_attn"
-    checks = {
-        "blocks/0/linear_attn/in_proj_qkv/weight": hf[f"{lin}.in_proj_qkv.weight"].grad,
-        "blocks/0/linear_attn/in_proj_a/weight": hf[f"{lin}.in_proj_a.weight"].grad,
-        "blocks/0/linear_attn/out_proj/weight": hf[f"{lin}.out_proj.weight"].grad,
-        "blocks/0/linear_attn/A_log": hf[f"{lin}.A_log"].grad,
-        "blocks/0/linear_attn/dt_bias": hf[f"{lin}.dt_bias"].grad,
-        "blocks/0/linear_attn/norm_weight": hf[f"{lin}.norm.weight"].grad,
-        "blocks/0/linear_attn/conv_tap3": hf[f"{lin}.conv1d.weight"].grad[:, 0, 3],
-        "blocks/0/mlp/down_proj/weight": hf["model.layers.0.mlp.down_proj.weight"].grad,
-        "blocks/3/self_attn/o_proj/weight": hf["model.layers.3.self_attn.o_proj.weight"].grad,
-        "fc/weight": hf["lm_head.weight"].grad,
+    hf_grads = {
+        ("model.language_model." + n[len("model.") :] if n.startswith("model.") else n): p.grad.numpy()
+        for n, p in ref.named_parameters()
     }
-    pccs = {name: tiny.pcc(tiny.grad(model, name).reshape(-1)[: g.numel()], g.numpy()) for name, g in checks.items()}
-    assert min(pccs.values()) > 0.98, pccs
+    errors = {}
+    for name, g in hf_text_tensors(model, cfg, gradients=True):
+        expected = hf_grads.pop(name)
+        errors[name] = relative_l2(g.reshape(expected.shape), expected)
+    assert not hf_grads, f"no ttml gradient for {sorted(hf_grads)}"
+    print("\n".join(f"{e:.4f} {n}" for n, e in sorted(errors.items(), key=lambda x: -x[1])))
+    worst = {n: e for n, e in errors.items() if e >= GRAD_TOL}
+    assert not worst, worst
 
 
 def test_rejects_sequences_longer_than_the_rope_tables(tiny_checkpoint, expect_error):

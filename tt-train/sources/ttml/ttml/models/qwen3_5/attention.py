@@ -71,6 +71,13 @@ class Qwen3_5GatedAttention(AbstractModuleBase):
         if past_key_values is not None:
             k_heads, v_heads = past_key_values.update(self.layer_idx, k_heads, v_heads)
 
+        q_seq = q_heads.shape()[2]
+        if q_seq == k_heads.shape()[2] and (mask is None or list(mask.shape()) == [1, 1, q_seq, q_seq]):
+            # Fused SDPA applies the output gate in its kernels: sdpa * sigmoid(gate), gate per head (B, H, S, D).
+            gate = ttml.ops.multi_head_utils.split_heads(gate, self.num_heads)
+            attn = ttml.ops.attention.scaled_dot_product_attention(q_heads, k_heads, v_heads, mask, gate=gate)
+            return self.o_proj(ttml.ops.multi_head_utils.heads_fusion(attn))
+        # Shapes the fused op does not take (per-example masks with batch > 1, a KV cache): composite SDPA, then gate.
         attn = scaled_dot_product_attention_auto(q_heads, k_heads, v_heads, mask)
         attn = ttml.ops.multi_head_utils.heads_fusion(attn)
         attn = ttml.ops.binary.mul(attn, autograd_sigmoid(gate))

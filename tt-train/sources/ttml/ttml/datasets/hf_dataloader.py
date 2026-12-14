@@ -92,6 +92,8 @@ def sft_collate_fn(
     examples: list,
     max_seq_len: int,
     pad_token_id: int,
+    mapper: Optional[Any] = None,
+    pad_to_multiple: int = 1,
 ) -> Batch:
     """Collate a list of SFT examples into a :class:`Batch` with ttml tensors.
 
@@ -107,23 +109,23 @@ def sft_collate_fn(
 
     The function:
 
-    1. Pads sequences to the longest in the batch (capped at ``max_seq_len``).
+    1. Pads sequences to the longest in the batch, rounded up to ``pad_to_multiple`` (e.g. a kernel's chunk
+       size), capped at ``max_seq_len``.
     2. Converts ``labels == -100`` positions to ``pad_token_id`` so ttml's
        uint32 label tensors stay valid, and records which positions are masked.
     3. Normalises ``loss_mask`` so that ``mean(loss * loss_mask)`` equals the
        per-completion-token loss regardless of batch composition.
 
-    Returns a :class:`Batch` with ttml tensors in the standard shapes:
+    Returns a :class:`Batch` with ttml tensors in the standard shapes, distributed by ``mapper`` when given
+    (e.g. ``mesh.axis_mapper("dp", tdim=0)`` to shard the batch):
 
     * ``input_ids``  — ``[B, 1, 1, T]`` uint32
     * ``labels``     — ``[B, T]``        uint32
     * ``loss_mask``  — ``[B, 1, T, 1]`` bfloat16
     """
     batch_size = len(examples)
-    seq_len = min(
-        max(len(e["input_ids"]) for e in examples),
-        max_seq_len,
-    )
+    longest = max(len(e["input_ids"]) for e in examples)
+    seq_len = min(-(-longest // pad_to_multiple) * pad_to_multiple, max_seq_len)
 
     input_ids_np = np.full((batch_size, seq_len), pad_token_id, dtype=np.uint32)
     labels_np = np.full((batch_size, seq_len), pad_token_id, dtype=np.uint32)
@@ -151,16 +153,19 @@ def sft_collate_fn(
             input_ids_np.reshape(batch_size, 1, 1, seq_len),
             ttnn.Layout.ROW_MAJOR,
             ttnn.DataType.UINT32,
+            mapper,
         ),
         labels=ttml.autograd.Tensor.from_numpy(
             labels_np,
             ttnn.Layout.ROW_MAJOR,
             ttnn.DataType.UINT32,
+            mapper,
         ),
         loss_mask=ttml.autograd.Tensor.from_numpy(
             loss_mask_np,
             ttnn.Layout.TILE,
             ttnn.DataType.BFLOAT16,
+            mapper,
         ),
     )
 

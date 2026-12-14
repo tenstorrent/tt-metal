@@ -21,6 +21,7 @@ from pathlib import Path
 import numpy as np
 
 import ttml
+from ttml.common.utils import resolve_padded_load_shape
 from ttml.models import WeightTyingType
 from ttml.sharding import Sharding
 
@@ -80,6 +81,8 @@ class _Checkpoint:
                 m = _LAYER_RE.match(k)
                 if m is not None and int(m.group(1)) >= num_layers:  # a truncated model loads only its own layers
                     continue
+                if k in self._where:
+                    raise ValueError(f"{k} is in more than one shard of {path}")
                 self._where[k] = h
 
     def __contains__(self, key: str) -> bool:
@@ -119,9 +122,8 @@ def _assign(parameters, name: str, arr: np.ndarray) -> None:
     elif arr.ndim == 2:
         arr = arr.reshape(1, 1, *arr.shape)
     if list(arr.shape) != shape:
-        # Tile padding (e.g. vocab rounded up to 32): zero-pad, never crop.
-        if any(a > s for a, s in zip(arr.shape, shape)):
-            raise ValueError(f"{name}: checkpoint shape {arr.shape} larger than parameter {shape}")
+        # Only tile padding (e.g. the embedding's vocab rounded up to 32) is allowed: zero-pad, never crop.
+        shape = list(resolve_padded_load_shape(arr.shape, shape, name=name))
         padded = np.zeros(shape, dtype=np.float32)
         padded[tuple(slice(0, a) for a in arr.shape)] = arr
         arr = padded
@@ -216,8 +218,70 @@ def _gather(param) -> np.ndarray:
     return arr.reshape(-1) if arr.ndim == 2 and arr.shape[0] == 1 else arr
 
 
+def hf_text_tensors(model, config, *, gradients: bool = False):
+    """Yield ``(HF name, fp32 array)`` for every text-model parameter, or its gradient, in the HF layout.
+
+    The inverse of ``load_from_safetensors``'s transforms (used by ``export_hf_model``; with ``gradients``, by the HF
+    parity test). Zero-centered norms are stored as ``1 + w``: their values are shifted back, their gradients are not.
+    """
+    parameters = model.parameters()
+    root = next(iter(parameters)).split("/", 1)[0]
+    H, KVH, D, R = config.num_attention_heads, config.num_key_value_heads, config.head_dim, config.rotary_dim
+    V, hid = config.vocab_size, config.hidden_size
+    tied = config.weight_tying == WeightTyingType.Enabled
+    offset = 0.0 if gradients else 1.0
+
+    def get(name):
+        param = parameters[f"{root}/{name}"]
+        return _gather(param.get_grad_tensor() if gradients else param)
+
+    emb_name = "tok_emb/weight" if f"{root}/tok_emb/weight" in parameters else "fc/weight"
+    yield (_PREFIX + "embed_tokens.weight", get(emb_name)[:V, :hid])
+    if not tied:
+        yield ("lm_head.weight", get("fc/weight")[:V, :hid])
+    yield (_PREFIX + "norm.weight", get("ln_fc/weight") - offset)
+
+    for i, layer_type in enumerate(config.layer_types):
+        b, p = f"blocks/{i}", f"{_PREFIX}layers.{i}."
+        yield (p + "input_layernorm.weight", get(f"{b}/input_layernorm/weight") - offset)
+        yield (p + "post_attention_layernorm.weight", get(f"{b}/post_attention_layernorm/weight") - offset)
+        for proj in ("gate_proj", "up_proj", "down_proj"):
+            yield (p + f"mlp.{proj}.weight", get(f"{b}/mlp/{proj}/weight"))
+        if layer_type == "full_attention":
+            a = f"{b}/self_attn"
+            for norm in ("q_norm", "k_norm"):
+                yield (
+                    p + f"self_attn.{norm}.weight",
+                    _deinterleave_rotary_rows(get(f"{a}/{norm}/weight") - offset, 1, D, R),
+                )
+            qg = get(f"{a}/q_proj/weight")
+            q = _deinterleave_rotary_rows(qg[: H * D], H, D, R).reshape(H, 1, D, hid)
+            gate = qg[H * D :].reshape(H, 1, D, hid)
+            yield (p + "self_attn.q_proj.weight", np.concatenate([q, gate], axis=1).reshape(2 * H * D, hid))
+            kv = get(f"{a}/kv_proj/weight")
+            yield (p + "self_attn.k_proj.weight", _deinterleave_rotary_rows(kv[: KVH * D], KVH, D, R))
+            yield (p + "self_attn.v_proj.weight", kv[KVH * D :])
+            yield (p + "self_attn.o_proj.weight", get(f"{a}/o_proj/weight"))
+        else:
+            la = f"{b}/linear_attn"
+            for proj in ("in_proj_qkv", "in_proj_z", "in_proj_b", "in_proj_a", "out_proj"):
+                yield (p + f"linear_attn.{proj}.weight", get(f"{la}/{proj}/weight"))
+            taps = [get(f"{la}/conv_tap{j}") for j in range(config.linear_conv_kernel_dim)]
+            yield (p + "linear_attn.conv1d.weight", np.stack(taps, axis=-1)[:, None, :])
+            yield (p + "linear_attn.norm.weight", get(f"{la}/norm_weight"))
+            yield (p + "linear_attn.A_log", get(f"{la}/A_log"))
+            yield (p + "linear_attn.dt_bias", get(f"{la}/dt_bias"))
+
+
+# Tensors HF Qwen3.5 checkpoints store in fp32 (used when there is no source checkpoint to take dtypes from).
+_FP32_SUFFIXES = ("linear_attn.A_log", "linear_attn.norm.weight")
+
+
 def export_hf_model(model, config, out_dir, hf_source_dir=None, shard_bytes: int = 4 << 30) -> Path:
-    """Write the model as an HF Qwen3.5 checkpoint (bf16 safetensors) in ``out_dir``.
+    """Write the model as an HF Qwen3.5 checkpoint (safetensors) in ``out_dir``.
+
+    Each tensor keeps its dtype in ``hf_source_dir`` (bf16, with fp32 ``A_log`` and DeltaNet norm weights in the
+    released checkpoints); without a source those two are fp32 and the rest bf16.
 
     Text-model weights come from the device; the vision tower and MTP head (not modelled here) are copied unchanged
     from ``hf_source_dir``, together with its config and tokenizer files, so the output is a drop-in replacement.
@@ -233,54 +297,21 @@ def export_hf_model(model, config, out_dir, hf_source_dir=None, shard_bytes: int
     out_dir = Path(out_dir)
     source_dir = Path(hf_source_dir) if hf_source_dir is not None else None
     out_dir.mkdir(parents=True, exist_ok=True)
-    parameters = model.parameters()
-    root = next(iter(parameters)).split("/", 1)[0]
-    H, KVH, D, R = config.num_attention_heads, config.num_key_value_heads, config.head_dim, config.rotary_dim
-    V, hid = config.vocab_size, config.hidden_size
-    tied = config.weight_tying == WeightTyingType.Enabled
     tensors: dict[str, torch.Tensor] = {}
+    dtypes = {"F32": torch.float32, "F16": torch.float16, "BF16": torch.bfloat16}
+    source_dtype: dict[str, torch.dtype] = {}
+    for shard in sorted(source_dir.glob("*.safetensors")) if source_dir else []:
+        with safe_open(str(shard), framework="pt") as h:
+            for k in h.keys():
+                source_dtype[k] = dtypes.get(h.get_slice(k).get_dtype(), torch.bfloat16)
 
     def emit(name, arr):
-        tensors[name] = torch.from_numpy(np.ascontiguousarray(arr, dtype=np.float32)).to(torch.bfloat16)
+        default = torch.float32 if name.endswith(_FP32_SUFFIXES) else torch.bfloat16
+        dtype = source_dtype.get(name, default)
+        tensors[name] = torch.from_numpy(np.ascontiguousarray(arr, dtype=np.float32)).to(dtype)
 
-    def get(name):
-        return _gather(parameters[f"{root}/{name}"])
-
-    emb_name = "tok_emb/weight" if f"{root}/tok_emb/weight" in parameters else "fc/weight"
-    emit(_PREFIX + "embed_tokens.weight", get(emb_name)[:V, :hid])
-    if not tied:
-        emit("lm_head.weight", get("fc/weight")[:V, :hid])
-    emit(_PREFIX + "norm.weight", get("ln_fc/weight") - 1.0)
-
-    for i, layer_type in enumerate(config.layer_types):
-        b, p = f"blocks/{i}", f"{_PREFIX}layers.{i}."
-        emit(p + "input_layernorm.weight", get(f"{b}/input_layernorm/weight") - 1.0)
-        emit(p + "post_attention_layernorm.weight", get(f"{b}/post_attention_layernorm/weight") - 1.0)
-        for proj in ("gate_proj", "up_proj", "down_proj"):
-            emit(p + f"mlp.{proj}.weight", get(f"{b}/mlp/{proj}/weight"))
-        if layer_type == "full_attention":
-            a = f"{b}/self_attn"
-            for norm in ("q_norm", "k_norm"):
-                emit(
-                    p + f"self_attn.{norm}.weight", _deinterleave_rotary_rows(get(f"{a}/{norm}/weight") - 1.0, 1, D, R)
-                )
-            qg = get(f"{a}/q_proj/weight")
-            q = _deinterleave_rotary_rows(qg[: H * D], H, D, R).reshape(H, 1, D, hid)
-            gate = qg[H * D :].reshape(H, 1, D, hid)
-            emit(p + "self_attn.q_proj.weight", np.concatenate([q, gate], axis=1).reshape(2 * H * D, hid))
-            kv = get(f"{a}/kv_proj/weight")
-            emit(p + "self_attn.k_proj.weight", _deinterleave_rotary_rows(kv[: KVH * D], KVH, D, R))
-            emit(p + "self_attn.v_proj.weight", kv[KVH * D :])
-            emit(p + "self_attn.o_proj.weight", get(f"{a}/o_proj/weight"))
-        else:
-            la = f"{b}/linear_attn"
-            for proj in ("in_proj_qkv", "in_proj_z", "in_proj_b", "in_proj_a", "out_proj"):
-                emit(p + f"linear_attn.{proj}.weight", get(f"{la}/{proj}/weight"))
-            taps = [get(f"{la}/conv_tap{j}") for j in range(config.linear_conv_kernel_dim)]
-            emit(p + "linear_attn.conv1d.weight", np.stack(taps, axis=-1)[:, None, :])
-            emit(p + "linear_attn.norm.weight", get(f"{la}/norm_weight"))
-            emit(p + "linear_attn.A_log", get(f"{la}/A_log"))
-            emit(p + "linear_attn.dt_bias", get(f"{la}/dt_bias"))
+    for name, arr in hf_text_tensors(model, config):
+        emit(name, arr)
 
     # Untouched parts of the source checkpoint (vision tower, MTP head, and anything we did not model).
     for shard in sorted(source_dir.glob("*.safetensors")) if source_dir else []:

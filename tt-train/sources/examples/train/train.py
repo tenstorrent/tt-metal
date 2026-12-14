@@ -56,6 +56,7 @@ from formatting import HEADER_WIDTH, print_footer, print_header, shorten_home
 from model_builders import (
     FLOPS_REGISTRY,
     FSDP_REPLICATE_DEFAULTS,
+    FSDP_SHARD_FNS,
     LlamaSpec,
     Model,
     ModelConfig,
@@ -538,9 +539,13 @@ def run_training(
         if "fsdp_replicate_params" not in (yaml_config.get("device_config") or {}):
             # Not set: the model type's default (parameters too small to shard into whole tiles); [] shards all.
             replicate = FSDP_REPLICATE_DEFAULTS.get(model_cfg.model_type, [])
-        for block in model.blocks:
-            ttml.fsdp.fully_shard(block, replicate=replicate)
-        ttml.fsdp.fully_shard(model, replicate=replicate)
+        shard_fn = FSDP_SHARD_FNS.get(model_cfg.model_type)
+        if shard_fn is not None:
+            shard_fn(model, replicate=replicate)
+        else:
+            for block in model.blocks:
+                ttml.fsdp.fully_shard(block, replicate=replicate)
+            ttml.fsdp.fully_shard(model, replicate=replicate)
         _report_fsdp_replicated(model, replicate)
 
     # Materialize after fully_shard rewrote the mappers, so weights allocate already-sharded.

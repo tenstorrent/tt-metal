@@ -28,8 +28,9 @@ def test_pack_fits_examples_and_keeps_all():
 
 
 def test_packed_arrays_isolate_examples():
-    eos, seq, hv = 1, 32, 2
-    ids, labels, weight, mask, reset, keep, spans = packed_arrays([_examples()], eos_id=eos, seq=seq, num_v_heads=hv)
+    eos, seq = 1, 32
+    ids, labels, weight, mask, reset, keep, spans = packed_arrays([_examples()], eos_id=eos, seq=seq)
+    assert reset.shape == keep.shape == (1, 1, seq, 1)  # broadcast over the DeltaNet value heads
     mask, reset, keep = mask[0, 0], reset[0, 0, :, 0], keep[0, 0, :, 0]
 
     starts, pos = [], 0
@@ -39,13 +40,12 @@ def test_packed_arrays_isolate_examples():
         np.testing.assert_array_equal(ids[0, pos : pos + n], p + a + [eos])
         np.testing.assert_array_equal(keep[pos : pos + n], 1.0)  # real tokens feed the conv
         np.testing.assert_array_equal(keep[pos + n : pos + n + GAP], 0.0)  # filler tokens do not
-        assert reset[pos + n] == RESET  # the filler gap starts a new segment
         # loss on the answer and EOS only, in label space (position t predicts t + 1)
         np.testing.assert_array_equal(weight[0, pos : pos + n], [0] * (len(p) - 1) + [1] * (len(a) + 1) + [0])
         pos += n + GAP
-    for s in starts[1:]:
-        assert reset[s] == RESET  # every example after the first resets the DeltaNet state
-    assert reset[0] == 0.0
+    # one state reset per example after the first, at its first token; none at gaps or padding
+    np.testing.assert_array_equal(np.flatnonzero(reset), starts[1:])
+    assert np.all(reset[starts[1:]] == RESET)
     np.testing.assert_array_equal(labels[0, :-1], ids[0, 1:])
 
     # attention: causal within an example, never across examples
@@ -68,15 +68,27 @@ def test_pack_truncates_long_prompts_and_rejects_oversized_answers(expect_error)
 def test_empty_prompt_puts_no_loss_on_the_previous_gap():
     eos, seq = 1, 32
     examples = [([10, 11], [20]), ([], [30, 31])]
-    _, _, weight, _, _, _, spans = packed_arrays([examples], eos_id=eos, seq=seq, num_v_heads=2)
+    _, _, weight, _, _, _, spans = packed_arrays([examples], eos_id=eos, seq=seq)
     start = 2 + 2 + GAP  # second example: after [10, 11, 20, EOS] and the gap
     assert weight[0, start - 1] == 0.0  # the gap token does not predict the next example
     assert spans[0][1] == (start, start + 2)  # 31 and EOS, predicted from 30 and 31
 
 
+def _random_examples(cfg, seed, lengths):
+    rng = np.random.default_rng(seed)
+    return [
+        (rng.integers(2, cfg.vocab_size, n_p).tolist(), rng.integers(2, cfg.vocab_size, n_a).tolist())
+        for n_p, n_a in lengths
+    ]
+
+
+SEQ = 384  # packed; each example alone runs at 128: two sequence lengths to compile
+
+
 @pytest.mark.requires_device
-def test_packed_sft_trainer_matches_with_the_memory_efficient_runner(tmp_path):
-    """PackedSFTTrainer's loss and gradients are the same when backward recomputes each block (MemoryEfficient)."""
+def test_sft_trainer_packed_batch_matches_with_the_memory_efficient_runner(tmp_path):
+    """SFTTrainer passes a packed Batch's mask and DeltaNet isolation to the model. With RunnerType.MemoryEfficient
+    backward re-runs each block's forward with the same arguments: loss and gradients match the default runner."""
     pytest.importorskip("torch")
     pytest.importorskip("transformers.models.qwen3_5.modeling_qwen3_5")
     from dataclasses import replace
@@ -85,26 +97,22 @@ def test_packed_sft_trainer_matches_with_the_memory_efficient_runner(tmp_path):
     import qwen3_5_tiny as tiny
     import ttml
     from ttml.models import RunnerType
-    from ttml.models.qwen3_5.packing import PackedSFTTrainer, packed_collate
+    from ttml.models.qwen3_5.packing import packed_collate
+    from ttml.trainers import SFTTrainer
 
     path, _, cfg = tiny.make_tiny_checkpoint(tmp_path)
-    rng = np.random.default_rng(2)
-    examples = [
-        (rng.integers(2, cfg.vocab_size, n_p).tolist(), rng.integers(2, cfg.vocab_size, n_a).tolist())
-        for n_p, n_a in ((30, 20), (20, 30), (25, 15))
-    ]
+    examples = _random_examples(cfg, 2, ((30, 20), (20, 30), (25, 15)))
     results = []
     for runner in (RunnerType.Default, RunnerType.MemoryEfficient):
         model = tiny.ttml_model(path, replace(cfg, runner_type=runner))
-        batch = packed_collate([examples], eos_id=1, seq=192, num_v_heads=cfg.linear_num_value_heads, mapper=None)
-        loss = PackedSFTTrainer._compute_loss(SimpleNamespace(model=model), batch)
-        deltanets = [b.linear_attn for b in model.blocks if b.layer_type == "linear_attention"]
-        assert all(d.sequence_reset is not None for d in deltanets)  # still set for the backward recompute
+        batch = packed_collate([examples], eos_id=1, seq=SEQ, mapper=None)
+        trainer = SimpleNamespace(model=model, _attention_mask=None, _compute_loss_override=None, _mask_validated=True)
+        loss = SFTTrainer._compute_loss(trainer, batch)
         value = float(loss.to_numpy(tiny.FP32).reshape(-1)[0])
         loss.backward(False)
         ttml.autograd.AutoContext.get_instance().reset_graph()
-        grads = {n: tiny.grad(model, n) for n in ("blocks/0/linear_attn/conv_tap0", "blocks/1/linear_attn/A_log")}
-        results.append((value, grads))
+        names = ("blocks/0/linear_attn/conv_tap0", "blocks/1/linear_attn/A_log", "blocks/3/self_attn/q_proj/weight")
+        results.append((value, {n: tiny.grad(model, n) for n in names}))
     (loss_d, grads_d), (loss_m, grads_m) = results
     assert np.isfinite(loss_d) and abs(loss_m - loss_d) <= 1e-3 * abs(loss_d)
     for name in grads_d:
@@ -112,19 +120,15 @@ def test_packed_sft_trainer_matches_with_the_memory_efficient_runner(tmp_path):
 
 
 @pytest.mark.requires_device
-@pytest.mark.timeout(900)  # compiles kernels for five sequence lengths: ~300 s on a cold cache, ~15 s warm
+@pytest.mark.timeout(900)  # compiles kernels for two sequence lengths: minutes on a cold cache, seconds warm
 def test_packed_loss_and_gradients_match_separate_runs(tmp_path):
     pytest.importorskip("torch")
     pytest.importorskip("transformers.models.qwen3_5.modeling_qwen3_5")
     import qwen3_5_tiny as tiny
 
     path, _, cfg = tiny.make_tiny_checkpoint(tmp_path)
-    rng = np.random.default_rng(1)
-    examples = [
-        (rng.integers(2, cfg.vocab_size, n_p).tolist(), rng.integers(2, cfg.vocab_size, n_a).tolist())
-        for n_p, n_a in ((40, 30), (25, 50), (60, 20), (35, 35))
-    ]
-    seq = 384
+    examples = _random_examples(cfg, 1, ((40, 30), (25, 50), (60, 20), (35, 35)))
+    seq = SEQ
     assert sum(len(p) + len(a) + 1 + GAP for p, a in examples) <= seq <= cfg.max_position_embeddings
 
     packed_model, separate_model = tiny.ttml_model(path, cfg), tiny.ttml_model(path, cfg)
@@ -132,6 +136,7 @@ def test_packed_loss_and_gradients_match_separate_runs(tmp_path):
     separate = []
     for ex in examples:
         n = (len(ex[0]) + len(ex[1]) + 1 + GAP + 63) // 64 * 64  # chunk_gated_delta_rule: T % 64 == 0
+        assert n == 128
         separate += tiny.run_packed(separate_model, [[ex]], n, use_isolation=False)
 
     np.testing.assert_allclose(packed, separate, rtol=0.02)

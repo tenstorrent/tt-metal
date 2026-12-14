@@ -19,7 +19,7 @@ __all__ = [
     "autograd_sigmoid",
     "autograd_split",
     "deltanet_decay",
-    "l2norm_last_dim",
+    "sigmoid_fp32",
 ]
 
 
@@ -43,13 +43,15 @@ def _sum_to_param(g, param_shape):
 class DeltaNetDecay(ttml.autograd.Function):
     """g = -exp(A_log) * softplus(a + dt_bias), in fp32 (HF Qwen3_5GatedDeltaNet).
 
-    a: [B,1,T,HV]; A_log, dt_bias: [1,1,1,HV]. Returns g [B,1,T,HV] fp32.
+    a: [B,1,T,HV]; A_log, dt_bias: [1,1,1,HV], read at full precision (fp32 masters, as HF reads them);
+    reset: optional [B,1,T,1] fp32 offsets, broadcast over the heads. Returns g [B,1,T,HV] fp32.
     """
 
     @staticmethod
     def forward(ctx, a, a_log, dt_bias, reset=None):
-        u = ttnn.add(_fp32(a.get_value()), _fp32(dt_bias.get_value()))
-        e = ttnn.exp(_fp32(a_log.get_value()))
+        full = ttml.autograd.PreferredPrecision.FULL
+        u = ttnn.add(_fp32(a.get_value()), _fp32(dt_bias.get_value(full)))
+        e = ttnn.exp(_fp32(a_log.get_value(full)))
         g = ttnn.neg(ttnn.multiply(e, ttnn.softplus(u)))
         ctx.save_for_backward(u, e, g)
         if reset is not None:  # constant per-token offset (packed-sequence resets); its gradient is not needed
@@ -75,27 +77,6 @@ class DeltaNetDecay(ttml.autograd.Function):
         )
 
 
-class L2NormLastDim(ttml.autograd.Function):
-    """y = x * rsqrt(sum(x^2, -1) + eps) over the last dim (HF/FLA l2norm), fp32 inside."""
-
-    @staticmethod
-    def forward(ctx, x, eps):
-        xv = _fp32(x.get_value())
-        r = ttnn.rsqrt(ttnn.add(ttnn.sum(ttnn.multiply(xv, xv), dim=-1, keepdim=True), eps))
-        y = ttnn.multiply(xv, r)
-        ctx.save_for_backward(y, r)
-        ctx.x_ref = x.get_value()
-        return _like(y, ctx.x_ref)
-
-    @staticmethod
-    def backward(ctx, grad_output):
-        y, r = ctx.saved_tensors
-        dy = _fp32(grad_output)
-        dot = ttnn.sum(ttnn.multiply(dy, y), dim=-1, keepdim=True)
-        dx = ttnn.multiply(ttnn.subtract(dy, ttnn.multiply(y, dot)), r)
-        return _like(dx, ctx.x_ref)
-
-
 class SigmoidFp32(ttml.autograd.Function):
     """beta = sigmoid(b) returned in fp32 (the gated delta rule forward requires fp32 beta)."""
 
@@ -113,33 +94,12 @@ class SigmoidFp32(ttml.autograd.Function):
         return _like(dx, ctx.x_ref)
 
 
-class MaskRows(ttml.autograd.Function):
-    """y = x * keep, keep a constant [B,1,T,1] 0/1 tensor broadcast over the last dim (gradient masked the same)."""
-
-    @staticmethod
-    def forward(ctx, x, keep):
-        ctx.keep = keep
-        return ttnn.multiply(x.get_value(), keep)
-
-    @staticmethod
-    def backward(ctx, grad_output):
-        return ttnn.multiply(grad_output, ctx.keep)
-
-
-def mask_rows(x, keep):
-    return MaskRows.apply(x, keep)
-
-
 def sigmoid_fp32(x):
     return SigmoidFp32.apply(x)
 
 
 def deltanet_decay(a, a_log, dt_bias, reset=None):
-    """reset: optional ttnn tensor [B,1,T,HV] added to g (no gradient), e.g. packed-sequence state resets."""
+    """reset: optional ttnn tensor [B,1,T,1] added to g (no gradient), e.g. packed-sequence state resets."""
     if reset is None:
         return DeltaNetDecay.apply(a, a_log, dt_bias)
     return DeltaNetDecay.apply(a, a_log, dt_bias, reset)
-
-
-def l2norm_last_dim(x, eps: float = 1e-6):
-    return L2NormLastDim.apply(x, eps)

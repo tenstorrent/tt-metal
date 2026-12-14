@@ -19,6 +19,7 @@ from ttml.models.qwen3_5 import (
     Qwen3_5Config,
     calculate_flops_per_token,
     create_qwen3_5_config_from_hf,
+    fully_shard_model,
 )
 
 TT_TRAIN = Path(__file__).resolve().parents[2]
@@ -26,6 +27,7 @@ sys.path.insert(0, str(TT_TRAIN / "sources" / "examples" / "train"))
 from model_builders import (  # noqa: E402
     FLOPS_REGISTRY,
     FSDP_REPLICATE_DEFAULTS,
+    FSDP_SHARD_FNS,
     Qwen3_5Spec,
     create_model,
     parse_model_config,
@@ -86,6 +88,12 @@ def test_config_reads_top_level_rope_settings():
     assert cfg.rotary_dim == 64 and cfg.rope_theta == 5e6
 
 
+def test_config_without_partial_rotary_factor_uses_the_qwen3_5_default():
+    text = {k: v for k, v in HF_9B["text_config"].items() if k != "rope_parameters"}
+    cfg = create_qwen3_5_config_from_hf({"text_config": text}, max_sequence_length=2048)
+    assert cfg.rotary_dim == 64  # 0.25 * head_dim, as HF's Qwen3_5TextConfig defaults
+
+
 @pytest.mark.parametrize("name,blocks,tied", [("qwen3_5_08b", 24, True), ("qwen3_5_9b", 32, False)])
 def test_model_yaml_parses_into_the_qwen3_5_adapter(name, blocks, tied):
     yaml_config = yaml.safe_load((TT_TRAIN / "configs" / "model_configs" / f"{name}.yaml").read_text())
@@ -95,6 +103,7 @@ def test_model_yaml_parses_into_the_qwen3_5_adapter(name, blocks, tied):
     assert (cfg.weight_tying.name == "Enabled") == tied
     assert FLOPS_REGISTRY["qwen3_5"] is calculate_flops_per_token
     assert FSDP_REPLICATE_DEFAULTS["qwen3_5"] is FSDP_REPLICATE  # train.py keeps these replicated under FSDP
+    assert FSDP_SHARD_FNS["qwen3_5"] is fully_shard_model  # and wraps the model as from_pretrained does
 
 
 def test_flops_count_the_9b_parameters():

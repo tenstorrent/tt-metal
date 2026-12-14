@@ -11,29 +11,30 @@
 from __future__ import annotations
 
 import argparse
-import math
 import time
 from functools import partial
 from pathlib import Path
 from types import SimpleNamespace
 
-import numpy as np
 import ttml
 from datasets import load_dataset, load_from_disk
 from transformers import AutoTokenizer
+from ttml.common.schedulers import warmup_cosine_lambda
 from ttml.common.utils import build_mesh
-from ttml.datasets import Batch, InMemoryDataloader
+from ttml.datasets import InMemoryDataloader, sft_collate_fn
 from ttml.models import RunnerType
 from ttml.models.qwen3_5 import export_hf_model, from_pretrained, resolve_checkpoint_dir
-from ttml.models.qwen3_5.packing import PackedSFTTrainer, pack, packed_collate
+from ttml.models.qwen3_5.packing import pack, packed_collate
 from ttml.trainers import SFTConfig, SFTTrainer
 
 import ttnn
 
 PRECISION = {
-    # fp32 master weights and AdamW moments, fp32 gradient sums (~20 GB per chip for the 9B on 8 Blackhole chips)
+    # fp32 master weights and AdamW moments (~20 GB per chip for the 9B on 8 Blackhole chips). Gradient sums are fp32
+    # unless overridden: --block-reduce (default bf16) for the decoder layers, bf16 for an untied embedding and head.
     "fp32-master": {"master_dtype": "float32", "reduce_dtype": "float32"},
-    # bf16 weights and moments, with stochastic rounding in AdamW (estimated ~18 GB per chip for the 9B on 4 chips)
+    # bf16 weights and moments, with stochastic rounding in AdamW (estimated ~18 GB per chip for the 9B on 4 chips).
+    # Gradient sums follow --block-reduce for the decoder layers; an untied embedding and LM head reduce in bf16.
     "bf16": None,
 }
 
@@ -49,37 +50,18 @@ def tokenize(split, tokenizer):
     return [tuple(ids(t) for t in format_example(row["question"], row["answer"])) for row in split]
 
 
-def collate(batch, *, eos_id: int, seq: int, mapper) -> Batch:
-    """Unpacked: one (prompt, answer) per sequence; loss on answer tokens and EOS only."""
-    b = len(batch)
-    ids = np.full((b, seq), eos_id, dtype=np.uint32)
-    mask = np.zeros((b, 1, seq, 1), dtype=np.float32)
-    for i, (p, a) in enumerate(batch):
-        a = list(a) + [eos_id]
-        budget = seq - len(a)  # an over-long prompt keeps its end (the question and "Answer:"), as pack() does
-        p = list(p)[max(0, len(p) - budget) :] if budget > 0 else []
-        a = a[: seq - len(p)]
-        ids[i, : len(p)] = p
-        ids[i, len(p) : len(p) + len(a)] = a
-        mask[i, :, max(len(p) - 1, 0) : len(p) + len(a) - 1, :] = 1.0  # label space: position t predicts t + 1
-    labels = np.full_like(ids, eos_id)
-    labels[:, :-1] = ids[:, 1:]
-    if mask.sum() > 0:
-        mask *= (b * seq) / mask.sum()
-    f = ttml.autograd.Tensor.from_numpy
-    return Batch(
-        input_ids=f(ids.reshape(b, 1, 1, seq), ttnn.Layout.ROW_MAJOR, ttnn.DataType.UINT32, mapper),
-        labels=f(labels, ttnn.Layout.ROW_MAJOR, ttnn.DataType.UINT32, mapper),
-        loss_mask=f(mask, ttnn.Layout.TILE, ttnn.DataType.BFLOAT16, mapper),
-    )
+def sft_example(prompt: list[int], answer: list[int], *, eos_id: int, seq: int) -> dict[str, list[int]]:
+    """One unpacked example for ``sft_collate_fn``: loss on the answer and EOS only.
 
-
-def lr_factor(step: int, *, warmup: int, total: int, floor: float) -> float:
-    """Linear warmup, then cosine decay from 1 to ``floor`` at ``total`` steps."""
-    if step < warmup:
-        return (step + 1) / warmup
-    progress = min(1.0, (step - warmup) / max(1, total - warmup))
-    return floor + (1.0 - floor) * 0.5 * (1.0 + math.cos(math.pi * progress))
+    An over-long prompt keeps its end (the question's last part and "Answer:"), as ``pack`` does.
+    """
+    answer = list(answer) + [eos_id]
+    budget = seq - len(answer)
+    prompt = list(prompt)[max(0, len(prompt) - budget) :] if budget > 0 else []
+    ids = (prompt + answer)[:seq]
+    start = max(len(prompt) - 1, 0)  # label space: position t predicts t + 1
+    labels = [-100] * start + ids[start + 1 :] + [-100]
+    return {"input_ids": ids, "labels": labels}
 
 
 def main() -> None:
@@ -138,15 +120,15 @@ def main() -> None:
     batch = n_dev  # one sequence per device (chunk_gated_delta_rule's causal conv takes one sequence per device)
     if args.pack:
         train_items, test_items = pack(train, args.seq, seed=0), pack(test, args.seq, seed=0)
-        col = partial(packed_collate, eos_id=eos, seq=args.seq, num_v_heads=cfg.linear_num_value_heads, mapper=mapper)
-        trainer_cls = PackedSFTTrainer
+        col = partial(packed_collate, eos_id=eos, seq=args.seq, mapper=mapper)
         print(
             f"packed {len(train)} examples into {len(train_items)} sequences ({len(train) / len(train_items):.1f} each)"
         )
     else:
-        train_items, test_items = train, test
-        col = partial(collate, eos_id=eos, seq=args.seq, mapper=mapper)
-        trainer_cls = SFTTrainer
+        train_items = [sft_example(p, a, eos_id=eos, seq=args.seq) for p, a in train]
+        test_items = [sft_example(p, a, eos_id=eos, seq=args.seq) for p, a in test]
+        # chunk_gated_delta_rule: T % 64 == 0
+        col = partial(sft_collate_fn, max_seq_len=args.seq, pad_token_id=eos, mapper=mapper, pad_to_multiple=64)
     steps = args.steps or len(train_items) // batch
     if len(test_items) < batch:  # the eval loader drops incomplete batches: an empty eval would report nan
         ap.error(f"--eval-examples gives {len(test_items)} eval sequences, fewer than one batch of {batch}")
@@ -156,7 +138,7 @@ def main() -> None:
         export_hf_model(model, cfg, out, hf_source_dir=ckpt_dir)
         print(f"saved {out}", flush=True)
 
-    trainer = trainer_cls(
+    trainer = SFTTrainer(
         model=model,
         train_dataloader=InMemoryDataloader(train_items, col, batch, shuffle=True, drop_last=True, seed=0),
         eval_dataloader=InMemoryDataloader(test_items, col, batch, shuffle=False, drop_last=True),
@@ -177,7 +159,7 @@ def main() -> None:
             "stochastic_rounding": precision is None,
         },
         precision=precision,
-        lr_lambda=partial(lr_factor, warmup=args.warmup, total=steps, floor=args.lr_floor),
+        lr_lambda=warmup_cosine_lambda(args.warmup, steps, args.lr_floor),
         checkpoint_saver=save,
     )
     print(f"training: {steps} steps x {batch} sequences x {args.seq} tokens", flush=True)

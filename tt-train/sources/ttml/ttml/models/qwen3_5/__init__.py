@@ -101,7 +101,7 @@ def create_qwen3_5_config_from_hf(
     rope = {
         "rope_type": get("rope_type", "default"),
         "rope_theta": get("rope_theta", 10_000_000.0),
-        "partial_rotary_factor": get("partial_rotary_factor", 1.0),
+        "partial_rotary_factor": get("partial_rotary_factor", 0.25),  # HF Qwen3.5 default
         **(get("rope_parameters") or {}),
     }
     head_dim = get("head_dim") or get("hidden_size") // get("num_attention_heads")
@@ -155,20 +155,6 @@ class Qwen3_5(AbstractModuleBase):
         self.blocks = ModuleList([Qwen3_5Block(config, i, rope_params) for i in range(config.num_hidden_layers)])
         self.ln_fc = Qwen3RMSNorm(config.hidden_size, eps=config.rms_norm_eps)
 
-    def set_sequence_resets(
-        self, reset: ttml.autograd.Tensor | None, conv_keep: ttml.autograd.Tensor | None = None
-    ) -> None:
-        """Packed-sequence isolation for the DeltaNet layers (see packing.py); None for ordinary sequences.
-
-        reset: [B, 1, T, HV] fp32 decay-gate offsets; conv_keep: [B, 1, T, 1] 0/1, 0 at filler tokens.
-        Stays set until changed.
-        """
-        for block in self.blocks:
-            if block.layer_type == "linear_attention":
-                # object.__setattr__: AbstractModuleBase.__setattr__ would register a tensor attribute as a parameter.
-                object.__setattr__(block.linear_attn, "sequence_reset", reset)
-                object.__setattr__(block.linear_attn, "conv_keep", conv_keep)
-
     def forward(
         self,
         input: ttml.autograd.Tensor,
@@ -176,7 +162,10 @@ class Qwen3_5(AbstractModuleBase):
         past_key_values=None,
         new_tokens: int | None = None,
         unpadded_token_positions: ttml.autograd.Tensor | None = None,
+        deltanet_reset: ttml.autograd.Tensor | None = None,
+        conv_keep: ttml.autograd.Tensor | None = None,
     ) -> ttml.autograd.Tensor:
+        """``deltanet_reset`` / ``conv_keep``: packed-sequence isolation for the DeltaNet layers (see ``packing``)."""
         seq_len = input.shape()[-1]
         if seq_len % 64 != 0:  # chunk_gated_delta_rule works on 64-token chunks
             raise ValueError(f"sequence length {seq_len} must be a multiple of 64 (pad the batch)")
@@ -189,17 +178,45 @@ class Qwen3_5(AbstractModuleBase):
         rope_positions = None
         if unpadded_token_positions is not None:
             rope_positions = ttml.ops.rope.RotaryEmbeddingPositions(unpadded_token_positions)
+        args = (past_key_values, 0, rope_positions, deltanet_reset, conv_keep)
         for block in self.blocks:
             if self.config.runner_type == RunnerType.MemoryEfficient:
-                out = memory_efficient_runner(block, out, mask, past_key_values, 0, rope_positions)
+                # The runner keeps the arguments and re-runs the block with them during backward.
+                out = memory_efficient_runner(block, out, mask, *args)
             else:
-                out = block(out, mask, past_key_values, 0, rope_positions)
+                out = block(out, mask, *args)
         return self.fc(self.ln_fc(out))
 
 
-# Parameters too small to shard into whole tiles over a mesh axis: FSDP keeps them replicated. Patterns match the
-# parameter's own attribute name (as ttml.fsdp.fully_shard's ``replicate`` does).
-FSDP_REPLICATE = ["conv_tap0", "conv_tap1", "conv_tap2", "conv_tap3", "A_log", "dt_bias", "norm_weight"]
+# Per-head DeltaNet parameters too small to shard into whole tiles over a mesh axis ([1, 1, 1, HV] gates, the
+# [1, 1, 1, head_v_dim] gated-norm weight): FSDP keeps them replicated. The conv taps ([1, 1, 1, conv_dim], conv_dim a
+# multiple of 1024 in every size) shard. Patterns match the parameter's own attribute name (as fully_shard's
+# ``replicate`` does).
+FSDP_REPLICATE = ["A_log", "dt_bias", "norm_weight"]
+
+
+def fully_shard_model(
+    net: Qwen3_5,
+    *,
+    replicate: list[str] | None = None,
+    block_reduce_dtype: ttnn.DataType | None = None,
+    head_reduce_dtype: ttnn.DataType | None = ttnn.DataType.BFLOAT16,
+) -> None:
+    """Wrap a Qwen3.5 model with ``ttml.fsdp.fully_shard`` on the mesh's ``fsdp`` axis (``from_pretrained`` and
+    ``train.py``): every decoder block, then, when untied, the embedding and the LM head, then the root.
+
+    The untied embedding and head are about 1B parameters each at a 248k vocabulary: as their own units their full
+    gradients are built one at a time, and ``head_reduce_dtype`` (bf16 by default) keeps each at 2 GB. A tied weight
+    stays in the root unit: the embedding and the LM head both read it, and a unit around only one of them would leave
+    the other reading its local shard. ``replicate`` defaults to ``FSDP_REPLICATE``.
+    """
+    replicate = FSDP_REPLICATE if replicate is None else replicate
+    for block in net.blocks:
+        ttml.fsdp.fully_shard(block, reshard_after_forward=True, replicate=replicate, reduce_dtype=block_reduce_dtype)
+    if net.config.weight_tying == WeightTyingType.Disabled:
+        ttml.fsdp.fully_shard(net.tok_emb, reshard_after_forward=True, reduce_dtype=head_reduce_dtype)
+        ttml.fsdp.fully_shard(net.fc, reshard_after_forward=True, reduce_dtype=head_reduce_dtype)
+    ttml.fsdp.fully_shard(net, reshard_after_forward=True, replicate=replicate)
 
 
 def from_pretrained(
@@ -215,13 +232,10 @@ def from_pretrained(
 ) -> tuple[Qwen3_5, Qwen3_5Config]:
     """Build a Qwen3.5 model from an HF checkpoint (hub id or local directory) on the open device mesh.
 
-    With ``fsdp`` the model is built lazily, every decoder block, the embedding and the LM head are wrapped with
-    ``ttml.fsdp.fully_shard`` on the mesh's ``fsdp`` axis, and the weights are materialised already sharded.
+    With ``fsdp`` the model is built lazily, sharded with ``fully_shard_model`` and materialised already sharded.
     ``precision`` (a ``training_config.precision`` block, e.g. fp32 master weights) is applied before the weights
     are loaded, so fp32 master weights receive the exact checkpoint values. ``block_reduce_dtype`` /
-    ``head_reduce_dtype`` override the reduce-scatter dtype of the decoder blocks / of the (untied) embedding and LM
-    head: the 248k-vocabulary head and embedding are about 1B parameters each, and summing their gradients in bf16
-    keeps the transient full-size gradient at 2 GB. A tied embedding stays in the root FSDP unit. ``num_hidden_layers`` > 0 truncates the model (bring-up, tests).
+    ``head_reduce_dtype``: see ``fully_shard_model``. ``num_hidden_layers`` > 0 truncates the model (bring-up, tests).
     Returns ``(model, config)``.
     """
     import json
@@ -243,17 +257,7 @@ def from_pretrained(
     if fsdp:
         with ttml.lazy_init():
             net = Qwen3_5(cfg)
-        for block in net.blocks:
-            ttml.fsdp.fully_shard(
-                block, reshard_after_forward=True, replicate=FSDP_REPLICATE, reduce_dtype=block_reduce_dtype
-            )
-        if cfg.weight_tying == WeightTyingType.Disabled:
-            # Own units, so their 1B-parameter full gradients are built one at a time. A tied weight must stay in the
-            # root unit instead: the embedding and the LM head both read it, and a unit around only one of them
-            # would leave the other reading its local shard.
-            ttml.fsdp.fully_shard(net.tok_emb, reshard_after_forward=True, reduce_dtype=head_reduce_dtype)
-            ttml.fsdp.fully_shard(net.fc, reshard_after_forward=True, reduce_dtype=head_reduce_dtype)
-        ttml.fsdp.fully_shard(net, reshard_after_forward=True, replicate=FSDP_REPLICATE)
+        fully_shard_model(net, block_reduce_dtype=block_reduce_dtype, head_reduce_dtype=head_reduce_dtype)
         ttml.materialize_module(net)
     else:
         net = Qwen3_5(cfg)
@@ -273,6 +277,7 @@ __all__ = [
     "create_qwen3_5_config_from_hf",
     "export_hf_model",
     "from_pretrained",
+    "fully_shard_model",
     "load_from_safetensors",
     "resolve_checkpoint_dir",
 ]

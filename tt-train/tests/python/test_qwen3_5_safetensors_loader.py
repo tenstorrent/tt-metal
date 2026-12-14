@@ -51,7 +51,8 @@ def test_q_gate_regroup_splits_per_head_interleave():
 
 
 @pytest.mark.requires_device
-def test_export_round_trips_the_checkpoint(tmp_path):
+@pytest.mark.parametrize("tie", [False, True], ids=["untied", "tied"])
+def test_export_round_trips_the_checkpoint(tmp_path, tie):
     torch = pytest.importorskip("torch")
     pytest.importorskip("transformers.models.qwen3_5.modeling_qwen3_5")
     from safetensors.torch import load_file
@@ -62,7 +63,7 @@ def test_export_round_trips_the_checkpoint(tmp_path):
 
     src_dir = tmp_path / "src"
     src_dir.mkdir()
-    path, _, cfg = tiny.make_tiny_checkpoint(src_dir)
+    path, _, cfg = tiny.make_tiny_checkpoint(src_dir, tie=tie)
     model = Qwen3_5(cfg)
     apply_precision(model, {"master_dtype": "float32"})  # exact fp32 values on device
     load_from_safetensors(model, path, cfg)
@@ -73,11 +74,12 @@ def test_export_round_trips_the_checkpoint(tmp_path):
     exported = {}
     for f in out.glob("*.safetensors"):
         exported.update(load_file(str(f)))
-    assert set(exported) == set(source)
+    assert set(exported) == set(source)  # tied: no lm_head.weight either way
     for name, src in source.items():
-        expected = src.to(torch.bfloat16).float()  # the export is bf16
-        # one bf16 ulp: (1 + w) - 1 for the zero-centered norms can differ in the last bit
-        torch.testing.assert_close(exported[name].float(), expected, rtol=2**-7, atol=1e-6, msg=name)
+        assert exported[name].dtype == src.dtype, name  # bf16, with fp32 A_log and DeltaNet norms
+        # one ulp of the dtype: (1 + w) - 1 for the zero-centered norms can differ in the last bit
+        rtol = 2**-7 if src.dtype == torch.bfloat16 else 1e-6
+        torch.testing.assert_close(exported[name].float(), src.float(), rtol=rtol, atol=1e-6, msg=name)
 
 
 @pytest.mark.requires_device
