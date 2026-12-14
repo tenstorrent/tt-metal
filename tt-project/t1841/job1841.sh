@@ -1,5 +1,6 @@
 #!/bin/bash
-# job1841.sh: on yyz2-d30u08, the authors' HyperFlow Flash code on host CPUs for task 1841: Flash with a reference
+# job1841.sh: on yyz2-d30u08 (arm B) and yyz2-d35u02 (arm A, started by up35-1841.sh): the authors' HyperFlow Flash
+# code on host CPUs for task 1841: Flash with a reference
 # voice as task 1808's arm a2 ran it on our port (workflow ref2va, references first.png as a plain picture and
 # voice.wav, the stripped prompt, 243 frames at 1344x768, 6 forwards, dense attention as they ship it, float32,
 # seed 42, start noise from files made with our device tree's own noise calls). No chip access. Each forward's
@@ -26,6 +27,9 @@ L=${LANE:-/mnt/raid/smarton/fasth3-d30u08}; Q=${Q1793:-/mnt/raid/smarton/fasth3-
 export PATH=/usr/local/bin:/usr/bin:/bin
 say() { echo "[job1841 $C $(date -u +%FT%TZ)] $*"; }
 case $T in /mnt/raid/smarton/fasth3-t1841) ;; *) say "STOP: this rig runs only from /mnt/raid/smarton/fasth3-t1841, not $T"; exit 3 ;; esac
+# Arm A moved to another box (the coordinator's 23:00 PST 12-13 update): where the marker file voice-elsewhere lies,
+# the chain's arm A does nothing. Remove the marker to run arm A here after all.
+[ "$C" = voice ] && [ -e $T/voice-elsewhere ] && { say "arm A runs on another box ($(head -c 200 $T/voice-elsewhere | tr '\n' ' ')): nothing to do here"; exit 0; }
 PARTS="audio_scheduler audio_vae processor scheduler tokenizer vae"
 mkdir -p $T/home $T/run $T/model $OUT; cd $T/run
 if [ ! -e $T/setup.ok ]; then
@@ -64,17 +68,28 @@ if [ ! -e $OUT/text-state.pt ]; then
   cp $T/seed/$C/text-state.* $OUT/
 fi
 [ -e $OUT/text-state.pt ] || { say "STOP: no text state in $T/seed/$C"; exit 6; }
-avail=$(awk '/MemAvailable/ {print int($2 / 1048576)}' /proc/meminfo)
-[ "$avail" -ge 200 ] || { say "STOP: only ${avail} GB of memory available, the render needs 200"; exit 6; }
 [ -e $T/stop ] && [ ! -s $T/stop ] && { say "an empty stop file is here (an owner's pause): not starting"; exit 75; }
 rm -f $T/stop
-# Another render pinned on our CPUs (drift task 1843 uses 32-55 for one short hooked run): never two on the same CPUs.
-other=$(for d in /proc/[0-9]*; do
-  p=${d#/proc/}; [ "$p" = "$$" ] && continue
-  grep -qa 'ref1[0-9][0-9][0-9]\.py' "$d/cmdline" 2>/dev/null || continue
-  a=$(taskset -cp "$p" 2>/dev/null | sed 's/.*: //'); case ",$a," in *,32-55,*|*,32-*|*-55,*) echo "$p[$a]" ;; esac
-done | tr '\n' ' ')
-[ -n "$other" ] && { say "another render is pinned on CPUs 32-55 ($other): not starting"; exit 75; }
+# Never two renders on the same CPUs, and 200 GB of memory available. WAIT_LANE=N: instead of leaving, look once a
+# minute for up to N minutes until the lane is free (a render of another task ends there), using no CPU meanwhile.
+n=0
+while :; do
+  [ -e $T/stop ] && [ ! -s $T/stop ] && { say "an empty stop file is here (an owner's pause): not starting"; exit 75; }
+  avail=$(awk '/MemAvailable/ {print int($2 / 1048576)}' /proc/meminfo)
+  other=$(for d in /proc/[0-9]*; do
+    p=${d#/proc/}; [ "$p" = "$$" ] && continue
+    grep -qa 'ref1[0-9][0-9][0-9]\.py' "$d/cmdline" 2>/dev/null || continue
+    a=$(taskset -cp "$p" 2>/dev/null | sed 's/.*: //'); case ",$a," in *,32-55,*|*,32-*|*-55,*) echo "$p[$a]" ;; esac
+  done | tr '\n' ' ')
+  [ "$avail" -ge 200 ] && [ -z "$other" ] && break
+  if [ $n -ge ${WAIT_LANE:-0} ]; then
+    [ -n "$other" ] && { say "another render is pinned on CPUs 32-55 ($other): not starting"; exit 75; }
+    say "STOP: only ${avail} GB of memory available, the render needs 200"; exit 6
+  fi
+  [ $n -eq 0 ] && say "waiting up to ${WAIT_LANE} min for the lane: memory available ${avail} GB (needs 200), renders pinned on CPUs 32-55: ${other:-none}"
+  n=$((n + 1)); sleep 60
+done
+[ $n -gt 0 ] && say "the lane is free after $n min"
 echo $$ > $OUT/pid; hostname -s > $OUT/node
 # The chip of this box is used by the brokered device jobs and Quad's secondary run; the 21:10 PST 12-13 update of
 # the coordinator opens CPUs 32-55 to this CPU-only render beside them, so the guard only logs chip holders.

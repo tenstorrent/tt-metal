@@ -131,3 +131,54 @@ Running:
   runs as `watch1841c` (run 7227, wrapper pid 370266); first write 22:40:05 PST: watch/last.txt shows arm B in forward 1.
 - A later run starts it again only if `watch/seen` is older than 15 min:
   `ttp detach --step none --idle-ok "one ssh every 10 min beside the render" watch1841d -- bash tt-project/t1841/watch1841.sh`
+
+## State at 23:30 PST 12-13 (run 7244) — this section replaces the "Next steps" parts above
+
+The coordinator's 23:00 PST update: run the authors' full run (its "arm 2", my arm A `voice`) beside the forward-1 arm
+(its "arm 1", my arm B `voice768`) on another box. Done:
+
+- **Arm B stays on yyz2-d30u08** (pid 2060876 there, CPUs 32-55, untouched). It runs at about 350 s a block (block 8
+  of 50 at 23:20:47 PST) because task 1843's fp32 run (pid 2113661, affinity 0-7,32-63) overlaps its CPUs. At that
+  pace forward 1 ends about 03:25 PST 12-14. It ends with 75 after forward00.pt (STOP_AFTER=1).
+- **Arm A moved to yyz2-d35u02**, folder /mnt/raid/smarton/fasth3-t1841 (ledger entry 10256, ends 12-16 21:30 PST),
+  CPUs 32-55, 24 threads, nice 19. Not yyz2-c21u08: no reference weights there and 53 GB free on a 95% full disk.
+  - `up35-1841.sh` (bin/ on the box; detached job `up1841`, log $R/detach/up1841.log, started 23:22 PST) fetches the
+    8 ref2va_bf16 files (26.2 GB) from the public Hugging Face repo at revision 6834923e with plain curl, no token,
+    sha256 against our own list (bin/FILES.ref2va_bf16); waits up to 3 h for noise-voice-s42 and seed/voice (the
+    MANIFEST and SEED hash checks); runs `job1841.sh setup` with LANE=/mnt/raid/smarton/fasth3-d35u02 Q1793=$T/q;
+    then `C=voice WAIT_LANE=240 job1841.sh` (waits up to 4 h for 200 GB memory and a free lane 32-55), writes
+    chain-a.rc.
+  - The 222 MB of noise and text state go by detached job `copy35` (run 7244) through the shared copy queue, behind
+    ttproject's 7136 MB copy (about 60 min at 2000 KB/s): they arrive about 00:25 PST.
+  - Task 1792's render holds lane 32-55 there until about 23:50 PST plus its decode.
+- **Arm A is out of the yyz2-d30u08 chain**: marker file $T/voice-elsewhere there; job1841.sh exits 0 for C=voice
+  where it lies. Remove the marker to run arm A there after all (fall-back if the yyz2-d35u02 bring-up fails; if the
+  chain has ended there, start `C=voice bash bin/job1841.sh` detached). Never `touch $T/stop` on yyz2-d30u08 while
+  arm B runs.
+- job1841.sh: new `WAIT_LANE=<min>` (default 0: as before) and the marker check.
+- probe1841.sh: new mode `next N` (arm A on yyz2-d35u02 has N rows or its job ended or died; arm B has forward 1 or
+  ended). watch1841.sh reads both boxes (detached job `watch1841d`, run 7244; the old `watch1841c` was stopped with
+  `ttp detach --stop`).
+- Order o921 (message 5677: device jobs to yyz2-c21u08 and yyz2-d35u02 first): acked by note; nothing changed for
+  it, the task has no device job left.
+
+Estimates (not measured): arm A render start about 00:30 PST 12-14; about 76 min a forward unshared (88,300 tokens);
+forward 1 about 01:45 PST; 6 forwards about 08:10 PST; sound, listening and likeness about 09:00-09:30 PST 12-14.
+The measured time per forward is in $R/rows-voice.txt on yyz2-d35u02 (mirrored to
+/home/smarton/fasth3/data/flash-voice-authors/watch/rows.txt).
+
+### Next steps (run after 7244)
+
+1. `bash tt-project/t1841/probe1841.sh next 1`. Read both boxes' rows files and logs.
+2. yyz2-d35u02 bring-up failed (up1841.rc not 0, or chain-a.rc not 0 or 75): read the log's last 20 lines; fall back
+   as said above and say so.
+3. Arm B's forward00.pt saved (yyz2-d30u08): read pins, then
+   `nice -n 19 taskset -c 32-55 $T/venv/bin/python -I $T/cmp/cmp1841.py --dev $T/dev/out/a2-s42 --ref $T/ref-voice768-s42 --out $T/cmp-f1.json`
+   (never run yet: check it reads forward00.pt's keys). Note `ROWS flash voice vs authors, forward 1: <PCCs>`.
+   A low PCC there (a port fault): resume arm B for all forwards with `C=voice768 bash bin/job1841.sh`.
+4. Arm A's forward 1 (yyz2-d35u02) against our dump (yyz2-d30u08): video and audio rows only (picture-size row);
+   bring forward00.pt to yyz2-d30u08 via the project host with `ttp copy -- rsync`.
+5. Arm A done: fetch the clip, listen and look, likeness with measure1735.py on yyz2-c21u08
+   (/mnt/raid/smarton/fasth3-t1735), the final ROWS line, whether the voice goes on talking after the line.
+6. Progress at least every 2 h (the watcher does it while a log moves); receipts for o893 and o900 at the end.
+7. Clean-up by the removal rule on both boxes; close ledger entries 10208 and 10256; box hours.
