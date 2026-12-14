@@ -52,6 +52,8 @@ inline __attribute__((always_inline)) void fill_pad_with_padding_value(
 
 void kernel_main() {
     constexpr uint32_t padded_stick_bytes = get_arg(args::padded_stick_bytes);
+    // The output rows sit at the aligned page stride, the same step the reader takes.
+    constexpr uint32_t padded_stick_step = get_arg(args::padded_stick_step);
     constexpr uint32_t padded_shard_height = get_arg(args::padded_shard_height);
     constexpr uint32_t padding_value_as_u32 = get_arg(args::padding_value_as_u32);
     constexpr uint32_t padding_value_num_bytes = get_arg(args::padding_value_num_bytes);
@@ -80,6 +82,6 @@ void kernel_main() {
 
         cb_output_shard.push_back(1);
 
-        output_stick_addr += padded_stick_bytes;
+        output_stick_addr += padded_stick_step;
     }
 }
