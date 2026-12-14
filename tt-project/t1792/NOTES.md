@@ -377,3 +377,37 @@ Plan (decided, being done):
   per-forward outputs for the 243-frame reference shape, the compare does not handle reference rows. Lift: 1.5-2 h of
   staging by a task with its own budget (this task has about $17 left, held for the ordered compares). Then a forward
   takes an estimated 1-2.5 h (76800 padded tokens against 32612).
+
+## 20:30 PST 12-13 (run 7165): what was done for order o900, state of both boxes, next steps
+
+Done:
+- yyz2-d35u02: rig staged in `/mnt/raid/smarton/fasth3-t1792` (manifest checked there), second queue `bin/queue2-1792.sh`
+  started 20:19:40 PST with `JOBS2='fl:4:float32 text:4:bfloat16'`, `LANE=/mnt/raid/smarton/fasth3-d35u02`, CPUs 32-55,
+  24 threads, nice 19. At 20:24 PST the fl f4 render had its text state and ran (load 40 with task 1825's fold check,
+  325 GB memory available). Ledger #10183 (undo: remove the folder; expires 12-15 12:00).
+- yyz2-c21u08 (`stage-d35-1792.sh c21`, 20:22 PST): `defer` holds `fl:6` and `fl:4`; the waiting old after1792.sh was
+  stopped by its pid and the new one started with `NS=6` (pid 2411280): only the 6-step text bf16 control runs there.
+  `ref1517.py` and `requirements-ref.txt` are the same on both boxes (ae6ea518..., dc95e1a6...).
+  The text f4 render there (started 19:46 PST) was in forward 2 at 20:20 PST: a forward takes about 29 min.
+- relay: `relay1792.sh` detached from run 7165 (`state/runs/7165/relay1792.{log,rc}`, deadline 05:00 PST 12-14). It
+  copies `ref-fl-s42-f4`, then `ref-text-s42-f4-bf16`, from yyz2-d35u02 through this host to yyz2-c21u08 (DONE last):
+  the watcher of run 7104 then makes the fl4 rows; for the bf16 one the relay runs cmpref1792.py against
+  `ref-text-s42-f4` and writes `rows/text4bf16.cmpref.txt` and `rows/text4bf16.made`. A failure writes
+  `rows/queue2.failed` (the probe wakes on it; `touch rows/queue2.read` once handled).
+- notes: DUE and STOP (20:15 PST), sulphur (fd4ea9e0a88c65c9) and Quad (13721081bd29177b) told once at 20:25 PST,
+  progress on o900, o879, o893.
+
+Expected times (PST): text4 rows 22:00 | fl4 rows 23:00-23:15 | fl (6 steps) rows about 01:00 12-14 | authors' bf16
+against their fp32: 4-step text about 00:45, 6-step text about 03:15.
+
+Next steps at each wake (probe1792.sh says which rows are ready):
+1. text4 / fl4: look at the sheets first, then `ROWS flash 4-step vs authors:` from the dense arm only (per forward,
+   final latent, one plain line of what differs); `touch rows/<case>.read`.
+2. fl: the 6-step first + last rows into the `ROWS flash vs authors` note.
+3. text4bf16: read `rows/text4bf16.cmpref.txt`; the 6-step control: once `detach/after.rc` exists on yyz2-c21u08,
+   `cmpref1792.py ref-text-s42-bf16 ref-text-s42` there. These say whether our gap is bf16 arithmetic or the port.
+4. If `rows/queue2.failed`: resume the second queue with the same call, or give fl:4 back to yyz2-c21u08
+   (remove `fl:4` from its defer file before its queue reaches it, or `JOBS=fl:4` after its queue).
+5. At the end: CARD / MISSING / verdict / gap / reconcile / sources / conclusion lines, receipts for o879, o893, o900,
+   removal of the task's folders on both boxes, close ledger #10053, #10096, #10140, #10183.
+Voice compare (update 18:55 PST): not staged, it needs a task with its own budget (follow-up in the hand-off).
