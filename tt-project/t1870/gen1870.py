@@ -459,7 +459,7 @@ for a in ARMS:
         if k in box:
             A(f"| `{BOXQ}/out/{k}` | {size} | `{box[k]}` |")
 A("")
-A("`vae-rgb-raw.npy` [1, 3, 243, 768, 1344] float32: the device VAE's float output before de-normalize and clamp (v6, t6 only). "
+A("`vae-rgb-raw.npy` [1, 3, 243, 768, 1344] float32: the device VAE's float output as returned, before the clamp (v6, t6 only); it is 2*rgb-1 ([-1, 1] coordinates, the de-normalize is folded into the VAE's last layer), so display RGB = clamp((raw + 1) / 2, 0, 1); `decode-split.json` calls it ImageNet-normalized, which is wrong: see `decode-split/in/LABEL-CORRECTION.md`. "
   "`frames.yuv`: raw yuv420, 243 frames of 1344x768. To bring the two 6-forward clips' frames here: `bash tt-project/t1870/pull1870.sh yuv` (about 750 MB).")
 A("")
 open(P + "/README.md", "w").write("\n".join(L) + "\n")

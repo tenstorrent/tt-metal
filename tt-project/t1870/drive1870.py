@@ -519,7 +519,10 @@ def _finish(final=True):
 # The served job decodes to YUV 4:2:0 on the device, so no float RGB exists in it. This keeps the latents that enter
 # the VAE (vae-latent.npy, every arm) and, where T1870_RGB=1, decodes the same latents once more on the device with
 # output_type="float" after the clip is over and the dump is DONE (so the clip's own picture and sound are untouched):
-# vae-rgb-raw.npy is the VAE's output as returned (ImageNet-normalized RGB, before de-normalize and clamp).
+# vae-rgb-raw.npy is the VAE's output as returned. With the default vae_output_type="yuv420" the VAE is built with
+# pixel_denorm set, so the de-normalize is folded into its last layer: the array is 2*rgb-1 ([-1, 1] coordinates),
+# before the clamp. Display RGB = clamp((raw + 1) / 2, 0, 1). (Corrected 2026-12-14 03:36 PST: jobs 109 and 110 ran
+# with the old text, which called it ImageNet-normalized; their decode-split.json carries that wrong text.)
 STASH = {}
 _decode_video0 = MiniMaxH3FlashPipeline._decode_video
 
@@ -564,9 +567,13 @@ def _rgb1870():
                 info["rgb"] = {"file": "vae-rgb-raw.npy", "shape": list(arr.shape), "dtype": str(arr.dtype),
                                "seconds": round(time.time() - t0, 1), "min": float(arr.min()), "max": float(arr.max()),
                                "mean": float(arr.mean(dtype=np.float64)),
-                               "what": "device VAE output with output_type=float as returned: ImageNet-normalized RGB, "
-                                       "before the pipeline's de-normalize and clamp(0, 1); the pipeline's float path "
-                                       "is rgb = clamp(raw * std + mean, 0, 1)",
+                               "what": "device VAE output with output_type=float as returned; with pixel_denorm set on the "
+                                       "VAE (output yuv420 or uint8) the de-normalize is folded into the last layer "
+                                       "and the array is 2*rgb-1 before the clamp: rgb = clamp((raw + 1) / 2, 0, 1); "
+                                       "with pixel_denorm None it is ImageNet-normalized: clamp(raw * std + mean, 0, 1)",
+                               "vae_pixel_denorm_set": getattr(STASH["vae"], "pixel_denorm", None) is not None,
+                               "vae_readback_uint8": bool(getattr(STASH["vae"], "readback_uint8", False)),
+                               "vae_device_stitch": bool(getattr(STASH["vae"], "device_stitch", False)),
                                "pixel_mean": [float(x) for x in pm.MINIMAX_H3_PIXEL_MEAN],
                                "pixel_std": [float(x) for x in pm.MINIMAX_H3_PIXEL_STD]}
     except Exception as e:  # noqa: BLE001

@@ -95,3 +95,48 @@ Exact next step:
    `ttp note "ROWS flash fl decode split: ..."` headed "luma lines are read on raw clips; the serving host corrects them for users".
 7. CPU reference forwards 1 and 2 (the five commands above); tell ltx-rt-mac the corrected time (about 00:00-02:00 PST 12-15).
 8. `ttp obligation receipt o926` once the part is checked. Seeds 43, 44: not run (no room).
+
+## 03:46 PST 12-14 (run 7330, after its 3rd compaction): state
+
+Read this section first; it replaces "Next" above.
+
+Rules that win over the spec (restart of run 7330): CPU steps only on yyz2-d26u08, no box lock, nice 19,
+at most 16 threads, detached; no lock, ssh or job on yyz2-c31u02 or yyz2-c21u08; never wait on the
+yyz2-d30u08 cpu lock; no further device job of this task on yyz2-d30u08 or yyz2-c21u08 (order o930, acked).
+Order o931 (task 1883's flicker figure): acked; my flicker figures name mask (each clip's own still pixels)
+and source (raw frames.yuv, no encode); no ratio between clips with different pictures is passed on bare.
+
+Done in runs 7312 and 7330:
+- five arms rendered (v6 job 109, t6 110, v4 116, t4 122, p6 128), seed 42 only; dumps in the packet.
+- reads: `reads/rows-video.json` (judge1870.py, raw frames), `reads/snd/voice.jsonl`, `measures.jsonl`.
+  Pictures held at 6 and 4 forwards: frame 0 PSNR RGB 32.5-34.2 dB, last frame PSNR Y 33.5-34.1 dB.
+  Raw-clip luma against the first picture: -1.3 to -1.8 levels at frame 0, -5.5 to -7.0 at frame 120;
+  last frame -2.7 to -3.5 against the last picture.
+  Voice not held: ECAPA cosine v6 0.018, v4 0.082, p6 0.041, twins t6 -0.057, t4 -0.008 (line 0.68).
+  Voice arms are louder (rms -11.9 / -11.2 dB against -19.8 / -23.2) with peak 1.0, 0.02-0.05 % clipped.
+  Still flicker, own still pixels, raw frames, stored Y levels: v6 1.382, t6 1.186, v4 1.909, t4 1.194,
+  p6 1.359; v4 has a camera push-in (still pixels 47.7 %), so v4/t4 is not like for like.
+  Look (helper, sheets + crops): first and last pictures held in all arms; no cut, flash or seam; eyes
+  pop open at frame 2 in v6/v4/p6; one-frame pose jumps in t6 (214->215) and t4 (122->123); t4's rabbit
+  face smeared at 212-218; lips move in the speech spans in every arm.
+  No Console LightX2V flicker figure on record for this case. VBench: route none (not scored).
+- label correction (restart item 3): `LABEL-CORRECTION.md` here and in the packet's `decode-split/in/`;
+  drive1870.py and gen1870.py text fixed; note a9959e51b0a4655e sent (reply to 754ad82f77b7df73).
+- decode split rows so far: `ROWS-decode-split.md` (frames 0 and 8 of the authors' decode only).
+
+Running on yyz2-d26u08 (load about 80 on 64 CPUs at 03:45 PST):
+- authors' decode `dsplit1870.py` pid 3577752: out `/home/smarton/fasth3-t1870/dsplit/out/v6/`; has
+  auth-f000-*, auth-f008-*; about 107 s a tile; frame 120 about 04:42 PST, frame 24 about 05:32 PST.
+  When `auth-f120-rgb.npy` and `auth-f024-rgb.npy` exist: `timeout 230 bash tt-project/t1870/mkrows1870.sh`,
+  judge, send `ROWS flash fl decode split:` (promised by 08:00 PST), then stop pid 3577752 (check its
+  command line names dsplit1870.py first).
+- constructed reference render pid 3966564 (see CPU-REF-RUN.md): forward 1 since 03:13:42 PST; good end
+  is `/home/smarton/fasth3-t1870/ref-flv-s42/FORWARDS-DONE`. Not before 15:00-17:00 PST (an estimate).
+- pull `pull1870c` (run 7312) still running: `ttp detach --check tt-project/state/runs/7312/pull1870c.rc`;
+  then `python3 -I tt-project/t1870/gen1870.py --all` rebuilds README and SHA256SUMS.
+
+Notes still owed to ltx-rt-mac (<= 1000 chars, time from date, end with the AI tag):
+1. `ROWS flash fl voice:` (the read rows above) 2. packet path 3. expected time of the constructed
+reference 4. `ROWS flash fl decode split:` (after frames 120 and 24).
+Then: box seconds (`bin/fasth3-box-hours add yyz2-d30u08 1870 ...`), `ttp obligation receipt o926`,
+`tp-commit --check`, result.json (waiting on the decode frames, wake_tier standard).
