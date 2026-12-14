@@ -164,8 +164,7 @@ using TileRing  = llk::DestRing<llk::dst_spec<32, 32, dest_f>>;
 using RowRing   = llk::DestRing<llk::dst_spec<32, 32 * vDHt, dest_f>>;
 using URowRing  = llk::DestRing<llk::dst_spec<32, 32 * VW1, dest_f>>;
 static_assert(!(u_split && l_on_fpu), "u_split forms L with the packer");
-// A group's output (norm_group only; a row's shape otherwise, so the type stays valid when a group does not fit).
-using GroupRing = llk::DestRing<llk::dst_spec<32 * (norm_group ? GR : 1), 32 * vDHt, dest_f>>;
+using GroupRing = llk::DestRing<llk::dst_spec<32 * GR, 32 * vDHt, dest_f>>; // norm_group only
 static_assert(!norm_group || GR * vDHt <= dest_tiles, "a group's output fits a Dest section");
 static_assert(vDHt <= dest_tiles, "an output row fits a Dest section");
 
@@ -444,17 +443,22 @@ inline void group_inverse(const Buffers& b, const State& w, const Ci& col_identi
 }
 
 // norm_group, second half: out = U x (1 / rowsum) for the group at the front of w.out and b.inv (both popped).
+// A template so that nothing of it is instantiated without norm_group.
+template <bool On = norm_group>
 inline void group_output(const Buffers& b, const State& w)
 {
-    const auto inv = llk::wait_front<stat_spec>(*b.inv);
-    const auto u   = llk::wait_front<u_spec>(*w.out);
-    const auto y   = llk::mul<mul_col>(u, inv, llk::reserve_back<GroupRing>());
-    auto o         = llk::reserve_back<norm_spec>(*b.out);
-    llk::pack<plain>(y, o);
-    llk::release(y);
-    llk::release(o);
-    llk::release(u);
-    llk::release(inv);
+    if constexpr (On)
+    {
+        const auto inv = llk::wait_front<stat_spec>(*b.inv);
+        const auto u   = llk::wait_front<u_spec>(*w.out);
+        const auto y   = llk::mul<mul_col>(u, inv, llk::reserve_back<GroupRing>());
+        auto o         = llk::reserve_back<norm_spec>(*b.out);
+        llk::pack<plain>(y, o);
+        llk::release(y);
+        llk::release(o);
+        llk::release(u);
+        llk::release(inv);
+    }
 }
 
 // u_split: row r of U(cur) = P V + alpha U_prev (one Dest tensor, one pack); pops P's row r and U_prev's.
