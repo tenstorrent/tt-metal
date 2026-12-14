@@ -1,0 +1,7 @@
+subject_definitions:
+<Subject 1> is the cute 3D animated hedgehog with a round, plump body and soft brown spiky fur in <Picture 1>.
+<Subject 2> is the 3D animated grey and white rabbit with tall ears, a small pink nose, and large expressive blue eyes in <Picture 1>.
+<Audio 1> is the voice-timbre reference for <Subject 1> (S1).
+
+summary:
+A bright, high-quality 3D animated commercial shot set inside the bright, spacious retail garden center. The camera frames a steady, well-lit medium shot of a wooden display counter. Sitting in the center of the counter is the boxy green retractable wall-mounted hose reel. Standing on the counter to the left of the hose reel is <Subject 1>. Standing on the counter to the right is <Subject 2>. <Subject 1> (S1) gestures warmly with its small paws, looking directly at the camera with a friendly, welcoming expression, and says cheerfully, <d>[English] Welcome to Greenfield! We have the best new garden tools!</d> <Subject 2> (S2) then leans in slightly, raising a fluffy paw with an eager, wide-eyed expression, and interrupts to asks in a curious way, <d>[English] Hold on... Does this dirt make carrots grow instantly? Asking for a friend.</d> The scene features vibrant, cinematic Pixar-style lighting that highlights the lush potted green plants on the metal shelving in the softly blurred background, while the characters display smooth, lifelike micro-movements and natural breathing.
