@@ -186,7 +186,7 @@ Left: one note line on seed 42 (with what the sheet shows, if it comes before 20
   3. Load handoff/result.done.json, set `message` from handoff/message.txt, write it as result.json in the NEW
      $TTP_RUN_DIR (never in runs/7161), `tp-commit --check`, hand off done.
 
-## Run 7169, 20:09-20:25 PST 12-13: corrected projection, zoom read, hand-off `done`
+## Run 7169, 20:09-20:15 PST 12-13: corrected projection, zoom read, hand-off `done`
 
 - Coordinator update of 20:08 PST: redo the projection rows with the cuts tasks #1811 and #1812 measured. Done in
   rows1815.py (constants T1_*, `how` lines name each cut as measured with its task or as an estimate):
