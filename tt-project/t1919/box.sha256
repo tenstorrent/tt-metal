@@ -1,0 +1,7 @@
+channels 2 bytes/sample 2 rate 32000 frames 192000 of 216160
+9cf79fff52dd11ff16f3905a753de1bd9dcff09f86b18e2c939f745c543a8788  /mnt/raid/smarton/fasth3-d30u08/t1749/in/voiceB-ref.wav
+08363ff952e9b3797c4d1c2fdbad7052a67ea2ba2f66e610fe05fcf28b18415a  /mnt/raid/smarton/fasth3-d30u08/t1918/in/other6.wav
+cd418b1375d222e322faa557cb0ebc35b80176059c240a807c7bbef416688722  /mnt/raid/smarton/fasth3-d30u08/t1918/in/voice6.wav
+6b25d566dfb606bb57253282015c1f5a2a4c0d4e61b4b1269b323d0f143eaa74  /mnt/raid/smarton/fasth3-d30u08/t1918/in/ex1-first.png
+94c26bb68e6de3dc7de3e33c0fb880e028d9a9741588b60ca1a4f2c2c6214c4d  /mnt/raid/smarton/fasth3-d30u08/t1918/in/ex1-prompt.txt
+e5c8efda351bf96d154e3ef7dff513881b8185b7f60feb370e7ab3ff3bded888  /mnt/raid/smarton/fasth3-t1793/in/voice/voice.wav
