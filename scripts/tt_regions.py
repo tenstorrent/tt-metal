@@ -154,6 +154,21 @@ def load(path, names=None):
     return regions
 
 
+def lock_dir():
+    """scripts/tt-device-lock.sh's TT_DEVICE_LOCK_DIR rule: /tmp, or /tmp/tt-device-$USER on a machine where another
+    user left a tt-device file there that we cannot read."""
+    if os.environ.get("TT_DEVICE_LOCK_DIR"):
+        return os.environ["TT_DEVICE_LOCK_DIR"]
+    import glob
+
+    for f in ["/tmp/tt-device.lock", *glob.glob("/tmp/tt-device.lock.chip*"), "/tmp/tt-device.reset-pending.lock"]:
+        if os.path.exists(f) and not os.access(f, os.R_OK):
+            d = f"/tmp/tt-device-{os.environ.get('USER') or os.getlogin()}"
+            os.makedirs(d, exist_ok=True)
+            return d
+    return "/tmp"
+
+
 def _short(host):
     return host.split(".")[0]
 
@@ -350,14 +365,15 @@ def cmd_gen(args):
     # access, and the file may belong to another user (then O_CREAT is refused in sticky /tmp: open it as it is).
     import fcntl
 
+    lock_path = os.path.join(lock_dir(), "tt-device.lock")
     try:
-        lock_fd = os.open("/tmp/tt-device.lock", os.O_RDONLY)
+        lock_fd = os.open(lock_path, os.O_RDONLY)
     except FileNotFoundError:
-        lock_fd = os.open("/tmp/tt-device.lock", os.O_RDONLY | os.O_CREAT, 0o666)
+        lock_fd = os.open(lock_path, os.O_RDONLY | os.O_CREAT, 0o666)
     try:
         fcntl.flock(lock_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
     except BlockingIOError:
-        print("tt_regions: waiting for the device lock /tmp/tt-device.lock", file=sys.stderr)
+        print(f"tt_regions: waiting for the device lock {lock_path}", file=sys.stderr)
         fcntl.flock(lock_fd, fcntl.LOCK_EX)
     import ttnn
 

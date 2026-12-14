@@ -44,9 +44,27 @@
 #   tt_device_hang_guard <key> <label>     before a run: refuses (1, message on stderr) a key that hung
 #                        TT_DEVICE_HANG_LIMIT times (2) in the last TT_DEVICE_HANG_WINDOW_S (1800 s)
 
+# Where the lock, flag and marker files live: /tmp, shared with every user of the machine. On a machine where another
+# user left a tt-device file there that we cannot read (seen on a LoudBox: /tmp/tt-device.lock mode 660 of another
+# user), every process of ours uses /tmp/tt-device-$USER instead: the same choice for all of them, so our runs still
+# coordinate (other users could not read our files either way). TT_DEVICE_LOCK_DIR overrides it.
+_tt_device_pick_lock_dir() {
+    local f
+    for f in /tmp/tt-device.lock /tmp/tt-device.lock.chip* /tmp/tt-device.reset-pending.lock; do
+        if [[ -e "$f" && ! -r "$f" ]]; then
+            TT_DEVICE_LOCK_DIR="/tmp/tt-device-${USER:-$(id -un)}"
+            mkdir -p "$TT_DEVICE_LOCK_DIR" 2>/dev/null
+            return
+        fi
+    done
+    TT_DEVICE_LOCK_DIR=/tmp
+}
+[[ -n "${TT_DEVICE_LOCK_DIR:-}" ]] || _tt_device_pick_lock_dir
+export TT_DEVICE_LOCK_DIR
+
 tt_device_lock_setup() {
-    TT_DEVICE_LOCK_FILE="/tmp/tt-device.lock"
-    TT_DEVICE_DIRTY_FLAG="/tmp/tt-device.dirty"
+    TT_DEVICE_LOCK_FILE="${TT_DEVICE_LOCK_DIR}/tt-device.lock"
+    TT_DEVICE_DIRTY_FLAG="${TT_DEVICE_LOCK_DIR}/tt-device.dirty"
     TT_DEVICE_LOCK_MODE="-x"
     TT_SMI_RESET_TARGETS=()
     TT_DEVICE_CHIPS=()
@@ -75,14 +93,14 @@ _tt_device_use_chips() {
     mapfile -t TT_DEVICE_CHIPS < <(tr ', ' '\n\n' <<< "$1" | grep . | sort -n -u)
     local key
     key="$(IFS=-; echo "${TT_DEVICE_CHIPS[*]}")"
-    TT_DEVICE_DIRTY_FLAG="/tmp/tt-device.dirty.${key}"
+    TT_DEVICE_DIRTY_FLAG="${TT_DEVICE_LOCK_DIR}/tt-device.dirty.${key}"
     TT_DEVICE_LOCK_MODE="-s"
     TT_SMI_RESET_TARGETS=("${TT_DEVICE_CHIPS[@]}")
 }
 
 # Open chip $1's lock file on fd $2.
 _tt_device_open_chip() {
-    local path="/tmp/tt-device.lock.chip$1"
+    local path="${TT_DEVICE_LOCK_DIR}/tt-device.lock.chip$1"
     # Several users can share a node: create the file world-writable and open it read-only (flock needs no
     # write access), so a file another user created still works.
     [[ -e "$path" ]] || (umask 000 && : >> "$path") 2>/dev/null
@@ -110,14 +128,14 @@ _tt_device_release_chips() {
 # A process waiting to reset the whole host (a reset=host region, a machine reset) owns this marker (it holds its pid);
 # new leases hold off until it is done, so busy neighbours cannot starve it (flock gives a waiting exclusive lock no
 # priority over new shared ones).
-TT_DEVICE_RESET_PENDING="/tmp/tt-device.reset-pending"
+TT_DEVICE_RESET_PENDING="${TT_DEVICE_LOCK_DIR}/tt-device.reset-pending"
 # Written by a failed machine reset (when, why, what): no new one for TT_DEVICE_RESET_RETRY_S after it.
-TT_DEVICE_RESET_FAILED="/tmp/tt-device.reset-failed"
+TT_DEVICE_RESET_FAILED="${TT_DEVICE_LOCK_DIR}/tt-device.reset-failed"
 # One line per hang on a reset=none region: epoch, key, region, label (tt_device_record_hang).
-TT_DEVICE_HANG_LOG="/tmp/tt-device.hangs"
+TT_DEVICE_HANG_LOG="${TT_DEVICE_LOCK_DIR}/tt-device.hangs"
 # The pids of hung runs a machine reset waits for: while one of them is alive no machine reset starts (each one's exit
 # handler asks for it), so leases on healthy regions are not held off by a drain that cannot end.
-TT_DEVICE_RESET_DEFERRED="/tmp/tt-device.reset-deferred"
+TT_DEVICE_RESET_DEFERRED="${TT_DEVICE_LOCK_DIR}/tt-device.reset-deferred"
 
 # Several users can share a node: create shared files world-writable.
 _tt_device_touch_shared() {
@@ -156,15 +174,15 @@ _tt_device_reset_marker() {
 
 # The dirty flag of chip list $1 (comma separated), as _tt_device_use_chips names it.
 _tt_device_dirty_flag_of() {
-    echo "/tmp/tt-device.dirty.$(tr ', ' '\n\n' <<< "$1" | grep . | sort -n -u | paste -sd-)"
+    echo "${TT_DEVICE_LOCK_DIR}/tt-device.dirty.$(tr ', ' '\n\n' <<< "$1" | grep . | sort -n -u | paste -sd-)"
 }
 
 # 0 when a dirty flag names any chip of comma-separated list $1 (any chip set: regions of other files overlap).
 _tt_device_dirty_overlap() {
     local f set chip
-    for f in /tmp/tt-device.dirty.*; do
+    for f in ${TT_DEVICE_LOCK_DIR}/tt-device.dirty.*; do
         [[ -e "$f" ]] || continue
-        set="-${f#/tmp/tt-device.dirty.}-"
+        set="-${f#${TT_DEVICE_LOCK_DIR}/tt-device.dirty.}-"
         for chip in ${1//,/ }; do
             [[ "$set" == *"-${chip}-"* ]] && return 0
         done
@@ -181,7 +199,7 @@ _tt_device_lease_region() {
         # reset the machine first, holding no lock (the reset waits for every running region job), then lease.
         if _tt_device_machine_reset_allowed && lost="$(_tt_device_leftover_flags)" && [[ -n "$lost" ]]; then
             flock -u 9
-            tt_device_machine_reset "quarantined chips $(sed 's|/tmp/tt-device.dirty.||' <<< "$lost" | paste -sd' ') found while leasing"
+            tt_device_machine_reset "quarantined chips $(sed "s|${TT_DEVICE_LOCK_DIR}/tt-device.dirty.||" <<< "$lost" | paste -sd' ') found while leasing"
             flock -s 9 || return 1
             continue
         fi
@@ -208,7 +226,7 @@ _tt_device_lease_region() {
             done
         fi
         if ((${#quarantined[@]} == n)); then
-            echo "tt-device-lock: every region of ${TT_DEVICE_REGIONS} is quarantined after a hang (${quarantined[*]}); recover the machine (recover-hosts), then remove /tmp/tt-device.dirty.*${TT_DEVICE_MACHINE_RESET_CMD:+ and ${TT_DEVICE_RESET_FAILED}}" >&2
+            echo "tt-device-lock: every region of ${TT_DEVICE_REGIONS} is quarantined after a hang (${quarantined[*]}); recover the machine (recover-hosts), then remove ${TT_DEVICE_LOCK_DIR}/tt-device.dirty.*${TT_DEVICE_MACHINE_RESET_CMD:+ and ${TT_DEVICE_RESET_FAILED}}" >&2
             return 1
         fi
         if ((waited % 60 == 0)); then
@@ -248,7 +266,7 @@ tt_device_lock_chips() {
     fi
     local chip fd=20 path
     for chip in "${TT_DEVICE_CHIPS[@]}"; do
-        path="/tmp/tt-device.lock.chip${chip}"
+        path="${TT_DEVICE_LOCK_DIR}/tt-device.lock.chip${chip}"
         _tt_device_open_chip "$chip" "$fd" || return 1
         if ! flock -n "$fd"; then
             echo "tt-device-lock: waiting for chip ${chip} (${path})" >&2
@@ -261,12 +279,12 @@ tt_device_lock_chips() {
 # Quarantine flags (left-over dirty flags: no run holds any of their chips), one per line.
 _tt_device_leftover_flags() {
     local f c
-    for f in /tmp/tt-device.dirty.*; do
+    for f in ${TT_DEVICE_LOCK_DIR}/tt-device.dirty.*; do
         [[ -e "$f" ]] || continue
-        if ( for c in $(tr '-' ' ' <<< "${f#/tmp/tt-device.dirty.}"); do
+        if ( for c in $(tr '-' ' ' <<< "${f#${TT_DEVICE_LOCK_DIR}/tt-device.dirty.}"); do
                  [[ "$c" =~ ^[0-9]+$ ]] || exit 1
-                 _tt_device_touch_shared "/tmp/tt-device.lock.chip$c"  # no lock file yet: nobody holds the chip
-                 exec {fd}<"/tmp/tt-device.lock.chip$c" 2>/dev/null || exit 1
+                 _tt_device_touch_shared "${TT_DEVICE_LOCK_DIR}/tt-device.lock.chip$c"  # no lock file yet: nobody holds the chip
+                 exec {fd}<"${TT_DEVICE_LOCK_DIR}/tt-device.lock.chip$c" 2>/dev/null || exit 1
                  flock -n "$fd" || exit 1
              done ); then
             echo "$f"
@@ -306,7 +324,7 @@ _tt_device_hung_runs() {
 # not counted). From /proc/locks: lslocks lists nothing on some nodes, and the pid there is the flock helper's.
 _tt_device_lock_entries() {
     local dev ino key
-    dev=$(stat -c %D /tmp/tt-device.lock 2>/dev/null) && ino=$(stat -c %i /tmp/tt-device.lock 2>/dev/null) \
+    dev=$(stat -c %D "${TT_DEVICE_LOCK_DIR}/tt-device.lock" 2>/dev/null) && ino=$(stat -c %i "${TT_DEVICE_LOCK_DIR}/tt-device.lock" 2>/dev/null) \
         || { echo 0; return; }
     dev=$((16#$dev))  # /proc/locks names the file as major:minor:inode, major and minor in hex
     key=$(printf '%02x:%02x:%d' $(( (dev >> 8) & 0xfff )) $(( (dev & 0xff) | ((dev >> 12) & 0xfff00) )) "$ino")
@@ -341,7 +359,7 @@ _tt_device_reset_deferred() {
 _tt_device_lock_holders() {
     local p out=""
     for p in $(lslocks --noheadings --raw --output PID,PATH 2>/dev/null \
-            | awk '$2 == "/tmp/tt-device.lock" && $1 != "0" {print $1}' | sort -u | head -8); do
+            | awk -v f="${TT_DEVICE_LOCK_DIR}/tt-device.lock" '$2 == f && $1 != "0" {print $1}' | sort -u | head -8); do
         [[ "$p" == "$$" ]] && continue
         out+="${p} ($(tr '\0' ' ' < "/proc/$p/cmdline" 2>/dev/null | cut -c1-100)); "
     done
@@ -387,8 +405,8 @@ tt_device_machine_reset() {
         return 1
     fi
     echo "tt-device-lock: machine reset (${reason}): new leases wait; waiting for the running region jobs to finish, then '${cmd}'" >&2
-    _tt_device_touch_shared /tmp/tt-device.lock
-    exec {fd}</tmp/tt-device.lock
+    _tt_device_touch_shared "${TT_DEVICE_LOCK_DIR}/tt-device.lock"
+    exec {fd}<"${TT_DEVICE_LOCK_DIR}/tt-device.lock"
     t0=$SECONDS
     until flock -x -w "${TT_DEVICE_RESET_POLL_S:-60}" "$fd"; do
         # Only hung runs left: they may never end (a --run-all session going on against its dead device held a Galaxy
@@ -415,7 +433,7 @@ tt_device_machine_reset() {
     done
     drain=$((SECONDS - t0))
     # Holding the host lock exclusively, no region job runs: every dirty flag left is a quarantine.
-    if compgen -G "/tmp/tt-device.dirty.*" > /dev/null; then
+    if compgen -G "${TT_DEVICE_LOCK_DIR}/tt-device.dirty.*" > /dev/null; then
         n0=$(ls /dev/tenstorrent 2>/dev/null | wc -l)
         t0=$SECONDS
         # Its own session, with the stop signals ignored: a caller's timeout or Ctrl-C must not stop a reset halfway.
@@ -423,7 +441,7 @@ tt_device_machine_reset() {
         rc=$?
         n1=$(ls /dev/tenstorrent 2>/dev/null | wc -l)
         if [[ $rc -eq 0 && $n1 -ge $n0 ]]; then
-            rm -f /tmp/tt-device.dirty.* "$TT_DEVICE_RESET_FAILED"
+            rm -f ${TT_DEVICE_LOCK_DIR}/tt-device.dirty.* "$TT_DEVICE_RESET_FAILED"
             echo "tt-device-lock: machine reset done in $((SECONDS - t0)) s, after waiting ${drain} s for the running jobs ($n1 devices); quarantine cleared" >&2
             _tt_device_reset_event true "$drain" "$((SECONDS - t0))" "$n1" "$reason"
             rc=0
@@ -445,7 +463,7 @@ tt_device_machine_reset() {
 tt_device_machine_reset_if_quarantined() {
     [[ -n "${TT_DEVICE_MACHINE_RESET_CMD:-}" ]] || return 0
     local flags
-    flags="$(_tt_device_leftover_flags | sed 's|/tmp/tt-device.dirty.||' | paste -sd' ')"
+    flags="$(_tt_device_leftover_flags | sed "s|${TT_DEVICE_LOCK_DIR}/tt-device.dirty.||" | paste -sd' ')"
     [[ -n "$flags" ]] || return 0
     tt_device_machine_reset "chips ${flags} quarantined at the start of a golden run"
 }
@@ -572,7 +590,7 @@ tt_device_reset() {
         flock -x 9 || { _tt_device_reset_marker release; return 1; }
         env -u TT_VISIBLE_DEVICES tt-smi -r
         local rc=$?
-        rm -f /tmp/tt-device.dirty.* 2>/dev/null  # every board was reset: other regions' flags are stale
+        rm -f ${TT_DEVICE_LOCK_DIR}/tt-device.dirty.* 2>/dev/null  # every board was reset: other regions' flags are stale
         _tt_device_reset_marker release
         flock -s 9
         return $rc
