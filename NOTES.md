@@ -27,3 +27,22 @@ State at 18:15 PST 12-13: no code change, no device job, no copy, no ledger entr
 2. Stage worktree python on d30u08 (ttp copy rsync --link-dest tree-608e213b7de3), run under ttp lock yyz2-d30u08
    before 19:10 PST; results to /home/smarton/fasth3/data/flash-ref-overhead/.
 3. Change tables, CPU test in models/tt_dit/tests/models/minimax_h3/test_flash_minimax_h3.py, device check, push.
+
+## State at 18:26 PST 12-13 (run 7127, after the 5th compaction)
+- Box: the split runs on yyz2-d30u08, not yyz2-c21u08 (c21u08 /mnt/raid has 62 GiB free; reference weights 26 GiB +
+  ref2va cache leaf 37.3 GiB = 63.3 GiB do not fit; d30u08 cannot log in to c21u08; a copy by the project host is
+  capped at 2000 KB/s). d30u08 leaves for another project's 12 h run at about 19:30 PST: nothing sent after 19:10 PST.
+- Staged on d30u08: /mnt/raid/smarton/fasth3-d30u08/tree-13e7d49f9579 (COMMIT 13e7d49f9579..., build a29b7b89691c)
+  and /mnt/raid/smarton/fasth3-d30u08/t1809/{out,jobs}. Ledger entry 10133 (undo: rm -rf of both).
+- Finding from code: `_call_ref2va` passes no keyframe_anchors to `_denoise`, so Flash's `_request_ladder` gives a
+  reference request `own = text rungs` = () for ref2va, and a ref2va floor rung would be skipped. The change must
+  add ("ref2va", 4, 8): (79872,) to FLASH_TABLE_FLOOR_RUNGS and FLASH_FLOOR_ONE_CANVAS_RUNGS AND let
+  `_request_ladder` keep a ref2va request's floor rung.
+- Kit in the project root: tt-project/t1809/drive1809.py (written, one arm per process, T1809_* env; two warm clips of
+  seed 41, then 42-44; rows for fasth3_ab.py; compares against earlier clips by T1809_CMP). To write: job1809.sh
+  (from t1793/job1793.sh) and send1809.sh (from t1793/send1793.sh), then tp-commit.
+- Arms: a twin as is; b twin with MINIMAX_H3_AGMM_TABLE_FLOOR=0; a79 twin at 79872 (OVR r79); c voice as is;
+  d voice + OVR floor; d2 voice + OVR floor,pins; cs/ds sheet. Ref arms: MINIMAX_H3_LOWRES_STEPS=0 H3_SOL_ATTN=0.
+  Job 1 = c d a; job 2 = b a79 d2. About 135 s an arm, 3 arms a job (body 570 s).
+- 18:25 PST: d30u08's lock is held by task 1808 (sheet1808). Next: finish the kit, send job 1 under
+  `ttp lock yyz2-d30u08` detached, write the code change and its CPU test while it runs.
