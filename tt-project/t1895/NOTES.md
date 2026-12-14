@@ -222,3 +222,27 @@ Next wake: read the block rates; move ex2 s45/s46 or ex4 s46 to the first free 2
 boundary (c21u08 CPUs 8-31 after ex4 s45 ends; yyz2-d35u02 only after the relayed note); when each R exists run
 calib three times per case in the environment of rows-v2 on yyz2-d30u08 (PAIR.json = $K/rows-v2/<case>.json), eps per
 case, freeze over all six, and only then case. No A-R figure before the freeze; no verdict of ours.
+
+## State at 12:40 PST 12-14 (run 7498, after the scorer fixes; this section wins over the ones above)
+
+Done in this run:
+- ex4 s46 restarted 12:18:32 PST on yyz2-c21u08 (CPUs 0,3-7, 6 threads, from the beginning; detach `ref-ex4-s46c`, render pid
+  2961147; ledger 10612). All six author renders run off the project host since then.
+- The three preflight fixes of ltx-rt-mac's 11:40 PST note are in `acc1895author.py`, a test each, selftest ok:
+  sha256 bd95271404477394c30982e3c2c4214f96e708b070a0c1dbdb67cda4a48d42f8, commit 27e6643d86ed. The `.new` work file is gone.
+- Successor pin `AUTHOR-TOOL-PIN-v2.json` (file sha256 c0c56051...2502, commit 64b72861e619) beside the first pin, which is kept.
+- Reply to ltx-rt-mac sent 12:38 PST as note 769b46d290e0d708 (reply to ea34e6db1dfd6bb1): the three fixes, the pin, the freeze
+  rule, two readings of ours it may correct (margins per case; a D-R value outside its calibration reads PENDING).
+- pid 3395754 on the project host is the harness's ssh control connection to yyz2-d30u08, not an author-code step.
+
+No D-R or A-R figure exists: no R has finished. No verdict of ours.
+
+Left, in order:
+1. `TIME a-fl author refs:` note with the changed dates (the ex2 pair on yyz2-d30u08 is paused by the quiet kit during device
+   jobs: 594 s a block since its start, end about 11:40 PST 12-16 unless it moves to a quiet block at a forward boundary).
+2. `ttp obligation receipt o937` (six in parallel off the project host since 12:18 PST, dates in the TIME note).
+3. AUTHOR.md section 10; `tp-commit --check`; result.json `waiting` on the renders.
+4. When an R finishes: decode to PNG + delivered mp4 as AUTHOR.md says; then per case, in the rows-v2 environment on
+   yyz2-d30u08: `calib CASE D.yuv D.mp4 R_FRAMES_DIR R.mp4 OUT{1,2,3}.json $K/rows-v2/<case>.json` (three runs),
+   `eps OUT1 OUT2 OUT3 EPS.json`; after all six: `freeze EPS1..EPS6 RULE-v2-author.json`; only then `case ...` per case.
+   The first finished R cannot close the freeze; early controls are kept, never written over.
