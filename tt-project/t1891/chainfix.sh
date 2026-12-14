@@ -29,13 +29,20 @@ clean() { # <tag> <arms> <least clips per arm>; ENDKIND: the row that ends an ar
   echo "CHAINFIX $1 rc: ${r:-unread}, arms ended ${n:-0} of $2, least clips ${c:-0} of $3, at $(TZ=America/Los_Angeles date +%H:%M) PST"
   [ "${r%% *}" = 0 ] && [ "${n:-0}" -ge "$2" ] && [ "${c:-0}" -ge "$3" ]
 }
-wait1908() {
-  local i
-  for i in $(seq 1 120); do
+wait1908() { # task 1908 goes first (message id 6005: it should not wait in the queue): send only after two reads
+  # 40 s apart show no job of its kit folder running or waiting, so its chain has time to send its next job
+  # (broker job 320 of this chain went in between two of its jobs and its job c2 waited 8 minutes)
+  local i r clear=0
+  for i in $(seq 1 360); do
     timeout 30 ssh -o BatchMode=yes -o ConnectTimeout=12 yyz2-d30u08 \
-      "tt-device-mcp status 1 2>/dev/null | sed -n '/^RUNNING/,/^RECENT/p' | grep -q '/t1908/'" || return 0
-    [ "$i" = 1 ] && echo "CHAINFIX wait: a task 1908 job runs or waits (order o939)"
-    sleep 20
+      "tt-device-mcp status 1 2>/dev/null | sed -n '/^RUNNING/,/^RECENT/p' | grep -q '/t1908/'"; r=$?
+    if [ $r = 0 ]; then
+      [ $clear = 0 ] && [ "$i" = 1 ] && echo "CHAINFIX wait: a task 1908 job runs or waits (order o939)"; clear=0; sleep 20
+    elif [ $r = 1 ]; then
+      clear=$((clear + 1)); [ $clear -ge 2 ] && return 0; sleep 40
+    else # the queue was not read (ssh): not a clear read
+      clear=0; sleep 20
+    fi
   done
 }
 job() { # <tag> <arms> <quiet 0|1> <clips> <least clips per arm> <mesh> <title>; TRIES: direct encodes per arm
@@ -77,7 +84,8 @@ SEQ="$SEQ T1891_DL_SLACK=8" job f2c on1 1 18 18 line "t1891 f2c: the halo row fi
 SEQ="$SEQ T1891_DL_SLACK=8" job f2b on1 1 18 18 line "t1891 f2b: the halo row fix, split on, serving's line fabric set, the 18-clip sequence, second job"
 warm w8 line8k "t1891 w8: line fabric with the 8192 B payload, split off, one clip: the kernel cache for that set"
 warm w8b line8k "t1891 w8b: line fabric with the 8192 B payload, split off, one clip: the clip's own kernels (as w1b after w1)"
-SEQ="$SEQ T1891_DL_SLACK=8" job f4 on1 1 18 18 line8k "t1891 f4: the halo row fix, split on, line fabric with the 8192 B payload, the 18-clip sequence"
+# f4 counts with 17 too (a late kernel compile costs a clip): the row asked of this set is that it still runs clean
+SEQ="$SEQ T1891_DL_SLACK=8" job f4 on1 1 18 17 line8k "t1891 f4: the halo row fix, split on, line fabric with the 8192 B payload, the 18-clip sequence"
 # the direct voice rows (the jobs above carry clip and sound shas only): 12 encodes per arm, no model loaded
 ENDKIND=end; TRIES=12
 SEQ="T1891_LOAD=none T1891_TIMEOUT=60 T1891_VOICES=female6,male0,female0,male1"

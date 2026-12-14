@@ -12,12 +12,20 @@ BASE=$L/t1891/tree-c1386094baad; FIX=$L/t1891/tree-07f7fdc43340
 KEYS="TT_DIT_WARM_BUILD_ONLY=1,TT_METAL_KERNEL_PREWARM=1,TT_DIT_CACHE_VERIFY=1,TT_METAL_DISPATCH_TIMEOUT_COMMAND_TO_EXECUTE=$L/t1891/bin/triage1891.sh,T1891_MESH=line"
 box() { timeout 30 ssh -o BatchMode=yes -o ConnectTimeout=12 yyz2-d30u08 "$1" 2> /dev/null; }
 rc() { box "cat $L/t1891/rc/$1"; }
-wait1908() {
-  local i
-  for i in $(seq 1 120); do
-    box "tt-device-mcp status 1 2>/dev/null | sed -n '/^RUNNING/,/^RECENT/p' | grep -q '/t1908/'" || return 0
-    [ "$i" = 1 ] && echo "CHAINFLASH wait: a task 1908 job runs or waits (order o939)"
-    sleep 20
+wait1908() { # task 1908 goes first (message id 6005: it should not wait in the queue): send only after two reads
+  # 40 s apart show no job of its kit folder running or waiting, so its chain has time to send its next job
+  # (broker job 320 of this chain went in between two of its jobs and its job c2 waited 8 minutes)
+  local i r clear=0
+  for i in $(seq 1 360); do
+    timeout 30 ssh -o BatchMode=yes -o ConnectTimeout=12 yyz2-d30u08 \
+      "tt-device-mcp status 1 2>/dev/null | sed -n '/^RUNNING/,/^RECENT/p' | grep -q '/t1908/'"; r=$?
+    if [ $r = 0 ]; then
+      [ $clear = 0 ] && [ "$i" = 1 ] && echo "CHAINFLASH wait: a task 1908 job runs or waits (order o939)"; clear=0; sleep 20
+    elif [ $r = 1 ]; then
+      clear=$((clear + 1)); [ $clear -ge 2 ] && return 0; sleep 40
+    else # the queue was not read (ssh): not a clear read
+      clear=0; sleep 20
+    fi
   done
 }
 job() { # <tag> <tree> <sha12> <arm> <arm's label> <dumps to compare with or -> <title>; sets OK to the tag that ended clean
