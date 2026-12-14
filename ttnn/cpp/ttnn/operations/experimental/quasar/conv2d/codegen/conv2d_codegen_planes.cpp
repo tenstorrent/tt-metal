@@ -31,6 +31,7 @@ namespace {
 // a tap of class r reaches past an output row. kW planes a class.
 std::vector<std::pair<i64, i64>> plane_classes(const Geometry& geo) {
     std::vector<std::pair<i64, i64>> classes;
+    classes.reserve(static_cast<std::size_t>(std::min(geo.kh, geo.sh)));
     for (i64 r = 0; r < std::min(geo.kh, geo.sh); ++r) {
         classes.emplace_back(r, (geo.kh - 1 - r) / geo.sh);
     }

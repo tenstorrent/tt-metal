@@ -14,6 +14,7 @@
 #include <vector>
 
 #include <tt-metalium/data_formats/tile.hpp>
+#include <tt-metalium/memory/buffer/mesh_buffer.hpp>
 #include <tt-metalium/mesh/mesh_device.hpp>
 #include <tt_stl/assert.hpp>
 
@@ -188,6 +189,7 @@ ttnn::device_operation::ProgramArtifacts Conv2dCodegenNeoChannelsProgramFactory:
     }
     if (!pads.empty()) {
         std::vector<CoreRange> ranges;
+        ranges.reserve(cores.size() + pad_cores.size());
         for (const auto& c : cores) {
             ranges.emplace_back(c, c);
         }

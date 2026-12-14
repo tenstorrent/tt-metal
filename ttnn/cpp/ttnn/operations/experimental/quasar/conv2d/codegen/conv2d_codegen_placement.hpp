@@ -14,6 +14,7 @@
 #include <string>
 #include <vector>
 
+#include <tt-metalium/memory/tensor/spec/memory_config/memory_config.hpp>
 #include <tt-metalium/vocabulary/core_coord.hpp>
 
 #include "ttnn/operations/experimental/quasar/conv2d/codegen/conv2d_codegen_plan.hpp"

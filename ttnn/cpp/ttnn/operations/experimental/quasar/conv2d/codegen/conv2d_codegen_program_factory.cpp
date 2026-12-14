@@ -159,6 +159,7 @@ ttnn::device_operation::ProgramArtifacts Conv2dCodegenProgramFactory::create_pro
     }
     if (!pads.empty()) {
         std::vector<CoreRange> ranges;
+        ranges.reserve(cores.size());
         for (const auto& c : cores) {
             ranges.emplace_back(c, c);
         }

@@ -12,6 +12,8 @@
 #include <tuple>
 #include <utility>
 
+#include <tt-metalium/memory/buffer/buffer.hpp>
+#include <tt-metalium/memory/tensor/spec/memory_config/memory_config.hpp>
 #include <tt-metalium/mesh/mesh_device.hpp>
 #include <tt-metalium/utils/work_split.hpp>
 #include <tt_stl/assert.hpp>
@@ -82,7 +84,7 @@ i64 wave_multicasts(const Plan& plan, const CoreCoord& grid, bool compact) {
     i64 most = 0;
     for (i64 n = 0; n < plan.g_n; ++n) {
         i64 count = 0;
-        if (padded.count(n)) {
+        if (padded.contains(n)) {
             count = 1;
         } else if (compact) {
             count = static_cast<i64>(group_rects_of(slice_of(cores, n * plan.g_m, plan.g_m)).size());
@@ -193,6 +195,7 @@ std::optional<std::vector<CoreCoord>> shard_local_cores(const Plan& plan) {
     };
     auto to_cores = [](const std::vector<XY>& at) {
         std::vector<CoreCoord> cores;
+        cores.reserve(at.size());
         for (const auto& [x, y] : at) {
             cores.emplace_back(x, y);
         }
@@ -220,12 +223,12 @@ std::optional<std::vector<CoreCoord>> shard_local_cores(const Plan& plan) {
             const std::set<XY> keep(by_reach.begin(), by_reach.end());
             std::set<XY> taken;
             for (const auto& c : want) {
-                if (!keep.count(c)) {
+                if (!keep.contains(c)) {
                     taken.insert(c);
                 }
             }
             for (i64 m = 0; m < plan.g_m; ++m) {
-                if (!keep.count(want[m])) {
+                if (!keep.contains(want[m])) {
                     continue;
                 }
                 auto held_at = [&](const XY& c) {
@@ -239,7 +242,7 @@ std::optional<std::vector<CoreCoord>> shard_local_cores(const Plan& plan) {
                 std::optional<std::tuple<i64, i64, i64, i64>> best_key;
                 XY best{0, 0};
                 for (const auto& c : box) {
-                    if (taken.count(c) || keep.count(c)) {
+                    if (taken.contains(c) || keep.contains(c)) {
                         continue;
                     }
                     const i64 hops = std::abs(c.first - want[m].first) + std::abs(c.second - want[m].second);
@@ -258,7 +261,7 @@ std::optional<std::vector<CoreCoord>> shard_local_cores(const Plan& plan) {
             }
         }
         const auto pads = wmc_pad_groups(plan, to_cores(at));
-        const std::size_t pad_count = pads.count(0) ? pads.at(0).size() : 0;
+        const std::size_t pad_count = pads.contains(0) ? pads.at(0).size() : 0;
         if (at.size() + pad_count != box.size()) {
             return std::nullopt;
         }
@@ -336,7 +339,7 @@ tt::tt_metal::MemoryConfig host_input_memory_config(const Plan& plan, const Core
     const auto all = tt::tt_metal::corerange_to_cores(
         tt::tt_metal::num_cores_to_corerangeset(grid.x * grid.y, grid, true), std::nullopt, true);
     for (const auto& c : all) {
-        if (!taken.count(c)) {
+        if (!taken.contains(c)) {
             cores.push_back(c);
         }
     }
@@ -369,7 +372,7 @@ std::map<i64, std::vector<CoreCoord>> wmc_pad_groups(const Plan& plan, const std
         std::vector<CoreCoord> extra;
         for (std::size_t y = y0; y <= y1; ++y) {
             for (std::size_t x = x0; x <= x1; ++x) {
-                if (!members.count(CoreCoord{x, y})) {
+                if (!members.contains(CoreCoord{x, y})) {
                     extra.emplace_back(x, y);
                 }
             }
@@ -396,7 +399,7 @@ CoreValues wmc_runtime_args(
     for (i64 n = 0; n < plan.g_n; ++n) {
         const auto own_cores = slice_of(cores, n * plan.g_m, plan.g_m);
         std::vector<CoreCoord> group = own_cores;
-        const bool padded = pads.count(n) > 0;
+        const bool padded = pads.contains(n);
         if (padded) {
             group.insert(group.end(), pads.at(n).begin(), pads.at(n).end());
         }
