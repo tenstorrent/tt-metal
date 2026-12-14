@@ -1,0 +1,26 @@
+#!/bin/bash
+# FastH3 task 1871: read-only wake probe. Exit 0 when a watched Flash result file has arrived that
+# tt-project/t1871/handled.txt does not list yet and the clock is past tt-project/t1871/notbefore
+# (so arrivals come in batches), or when the clock is past tt-project/t1871/backstop. Exit 1 else.
+D=$(cd "$(dirname "$0")" && pwd)
+ROWS=/home/smarton/fasth3/data/flash-authors-ref/rows
+CMP=/home/smarton/fasth3/data/flash-drift/t1843/cmp
+WATCH=/home/smarton/fasth3/data/flash-voice-authors/watch
+now=$(date +%s)
+nb=$(cat "$D/notbefore" 2>/dev/null || echo 0)
+bs=$(cat "$D/backstop" 2>/dev/null || echo 0)
+new=""
+have() { grep -qxF "$1" "$D/handled.txt" 2>/dev/null; }
+for f in "$ROWS/fl4-forwards.txt" "$ROWS"/bf16-flicker/fl4-*.txt "$ROWS/fl-forwards.txt" \
+         "$ROWS"/bf16-flicker/fl-*.txt "$CMP/halves-f1-hifi4mid-vs-abf16.txt" "$CMP/OK-refend"; do
+  [ -e "$f" ] || continue
+  have "$f" || new="$new $(basename "$f")"
+done
+# task 1841's compare rows: one line per compare; handled.txt holds "rows.txt:<lines read>"
+n=$(wc -l < "$WATCH/rows.txt" 2>/dev/null || echo 0)
+r=$(sed -n 's/^rows.txt://p' "$D/handled.txt" 2>/dev/null | tail -1)
+[ "${n:-0}" -gt "${r:-0}" ] && new="$new rows.txt:$n"
+if [ -n "$new" ] && [ "$now" -ge "$nb" ]; then echo "t1871: arrived:$new"; exit 0; fi
+if [ "$bs" -gt 0 ] && [ "$now" -ge "$bs" ]; then echo "t1871: backstop reached; arrived:${new:- none}"; exit 0; fi
+echo "t1871: waiting for the Flash result files of tasks 1792, 1843 and 1841"
+exit 1
