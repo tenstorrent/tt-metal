@@ -45,7 +45,7 @@ IDevice* physical_device(distributed::MeshDevice& mesh) { return &slow_dispatch:
 void LaunchProgram(distributed::MeshDevice& mesh, Program& program) {
     distributed::MeshWorkload workload;
     workload.add_program(distributed::MeshCoordinateRange(mesh.shape()), std::move(program));
-    distributed::EnqueueMeshWorkload(mesh.mesh_command_queue(), workload, /*blocking=*/true);
+    distributed::EnqueueMeshWorkload(mesh.mesh_command_queue(0), workload, /*blocking=*/true);
 }
 
 // A Mimir CCE's uncached alias is the 4 MiB worker window (its SRAM is 4 MiB).
