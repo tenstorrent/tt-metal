@@ -20,10 +20,13 @@ preparation both read the checkpoint through it.
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
+import re
 import struct
 from collections.abc import Sequence
+from functools import cached_property
 from pathlib import Path
 
 import torch
@@ -108,11 +111,41 @@ class ML4Checkpoint:
     def __init__(self, checkpoint_dir: str | Path, dtype: torch.dtype = torch.bfloat16, config=None) -> None:
         self.directory = Path(checkpoint_dir)
         index_bytes = (self.directory / INDEX_FILE).read_bytes()
+        self._index_sha256 = hashlib.sha256(index_bytes).hexdigest()
         self._shard_of: dict[str, str] = json.loads(index_bytes)["weight_map"]
         # The model's one config (mistral_large_4_hf_config): its dims and per-layer schedules say what a layer holds.
         self.config = config if config is not None else mistral_large_4_hf_config()
         self.dtype = dtype
         self._headers: dict[str, tuple[dict, int]] = {}
+
+    @cached_property
+    def identity(self) -> str:
+        """Identify an immutable download without rereading a terabyte of weights.
+
+        Trust a Hugging Face revision only when the index and every shard have current download metadata.
+        For local files use the index contents and shard locations and stats. This detects replacements and
+        ordinary edits, not changes preserving that metadata. Keep the files fixed for the reader's lifetime.
+        """
+        revisions = set()
+        local = hashlib.sha256()
+        for name in sorted({INDEX_FILE, *self._shard_of.values()}):
+            path = (self.directory / name).resolve()
+            stat = path.stat()
+            if name != INDEX_FILE:
+                local.update(
+                    json.dumps([str(path), stat.st_ino, stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns]).encode()
+                )
+            # Read only. huggingface_hub's local-folder reader takes a write lock and removes bad metadata.
+            metadata = self.directory / ".cache/huggingface/download" / f"{name}.metadata"
+            try:
+                revision, etag, downloaded = metadata.read_text().splitlines()
+                current = re.fullmatch("[0-9a-f]{40}", revision) and etag and stat.st_mtime <= float(downloaded)
+                revisions.add(revision if current else None)
+            except (FileNotFoundError, ValueError):
+                revisions.add(None)
+        if len(revisions) == 1 and None not in revisions:
+            return f"hf:{revisions.pop()}:{self._index_sha256}"
+        return f"local:{local.hexdigest()}:{self._index_sha256}"
 
     def native_names(self, prefix: str = "") -> list[str]:
         """Mistral-native tensor names starting with ``prefix``, sorted."""

@@ -14,9 +14,12 @@ The tensorbins are converted on the host; the mesh only places them. Run it on a
     TT_MESH_GRAPH_DESC_PATH=$PWD/models/demos/common/prefill/runners/topology_configuration/single_4x4_sp1_mgd.textproto \\
     TT_METAL_HOME=$PWD PYTHONPATH=$PWD python_env/bin/python \\
         models/demos/deepseek_v3_d_p/scripts/prepare_mistral_large_4_cache.py --mesh 4x4 --sp-axis 0 --layers 0 1 3 \\
-        --cache-root /mnt/weka/model-cache/scratch/mistralai/Mistral-Large-4-Cache/prefill
+        --cache-root $HOME/ml4-cache
 
 ``--embedding`` also writes the token-embedding table a first stage loads (skipped when it is in the cache).
+Use an empty cache directory for a new checkpoint or format. For serving set PREFILL_HF_MODEL to the checkpoint
+selected here with --checkpoint. Keep source files immutable. The read-only published 4x4 cache predates
+identity files and requires the original Hugging Face download metadata for the index and every shard.
 """
 
 import argparse
@@ -59,9 +62,8 @@ def main() -> None:
     from models.demos.deepseek_v3_d_p.reference.mistral_large_4.checkpoint import ML4Checkpoint
     from models.demos.deepseek_v3_d_p.tt.runners.adapters.mistral_large_4 import MistralLarge4Adapter
     from models.demos.deepseek_v3_d_p.tt.runners.mistral_large_4_weights import (
-        build_embedding_cache,
+        build_missing_embedding_cache,
         build_missing_layer_caches,
-        embedding_cache_complete,
     )
 
     rows, cols = (int(n) for n in args.mesh.split("x"))
@@ -78,14 +80,10 @@ def main() -> None:
         logger.info(f"checkpoint {checkpoint.directory}, cache {cache_path}")
         if args.embedding:
             state["stage"] = "embedding"
-            if embedding_cache_complete(cache_path):
-                logger.info("embedding: already complete")
-            else:
-                stage_started = time.time()
-                build_embedding_cache(checkpoint, cache_path, mesh, hf_config, sp_axis=args.sp_axis)
-                if not embedding_cache_complete(cache_path):
-                    raise RuntimeError(f"embedding: cache still incomplete at {cache_path} after the build")
-                logger.info(f"embedding: built in {time.time() - stage_started:.0f} s")
+            stage_started = time.time()
+            built = build_missing_embedding_cache(checkpoint, cache_path, mesh, hf_config, sp_axis=args.sp_axis)
+            verdict = "built" if built else "already complete"
+            logger.info(f"embedding: {verdict} in {time.time() - stage_started:.0f} s")
         for layer_idx in args.layers:
             state["stage"] = f"layer {layer_idx}"
             layer_started = time.time()

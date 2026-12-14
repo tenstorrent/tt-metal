@@ -22,15 +22,19 @@ runs adapter.build_runtime on the prepared cache (complete stages and an incompl
 
 from __future__ import annotations
 
+import json
+import os
 import types
 from pathlib import Path
 
 import pytest
 import torch
 
+import ttnn
 from models.demos.deepseek_v3_d_p.reference.mistral_large_4.checkpoint import INDEX_FILE, ML4Checkpoint
 from models.demos.deepseek_v3_d_p.reference.mistral_large_4_config import MistralLarge4Config, mistral_large_4_hf_config
 from models.demos.deepseek_v3_d_p.tt.mla.indexer import TtIndexer
+from models.demos.deepseek_v3_d_p.tt.runners import mistral_large_4_weights as weights
 from models.demos.deepseek_v3_d_p.tt.runners.adapters import mistral_large_4
 from models.demos.deepseek_v3_d_p.tt.runners.adapters.mistral_large_4 import MistralLarge4Adapter
 from models.demos.deepseek_v3_d_p.tt.tt_prefill_block import TtPrefillBlock
@@ -204,7 +208,7 @@ def test_set_lerope_alpha_from_the_checkpoint():
 
 
 # ---------------------------------------------------------------------------------------------------------------
-# Device: the runtime's start-up from the prepared cache, on the 4x4 stage mesh
+# Weight cache identity and runtime start-up from the prepared cache on a 4x4 stage mesh
 # ---------------------------------------------------------------------------------------------------------------
 
 MESH_SHAPE, SP_AXIS = (4, 4), 0
@@ -233,13 +237,74 @@ def _stage_params(cache_path: Path, first_layer: int, num_layers: int):
     )
 
 
+def test_checkpoint_revision_requires_current_metadata_for_every_shard(tmp_path):
+    from huggingface_hub._local_folder import write_download_metadata
+
+    index = tmp_path / INDEX_FILE
+    index.write_text(json.dumps({"weight_map": {"a": "one", "b": "two"}}))
+    for name in ("one", "two"):
+        (tmp_path / name).write_bytes(b"weights")
+    for name in (INDEX_FILE, "one"):
+        write_download_metadata(tmp_path, name, "a" * 40, "1" * 64)
+    incomplete = ML4Checkpoint(tmp_path).identity
+    write_download_metadata(tmp_path, "two", "b" * 40, "2" * 64)
+    mixed = ML4Checkpoint(tmp_path).identity
+    write_download_metadata(tmp_path, "two", "a" * 40, "2" * 64)
+    complete = ML4Checkpoint(tmp_path).identity
+    assert complete not in (incomplete, mixed)
+    shard = tmp_path / "two"
+    os.utime(shard, (shard.stat().st_atime, shard.stat().st_mtime + 60))
+    assert ML4Checkpoint(tmp_path).identity != complete
+
+
+def test_partial_cache_cannot_change_checkpoint(tmp_path, indexer_cache, monkeypatch, expect_error):
+    """A complete layer and embedding in a partial cache cannot satisfy or seed a build for another source."""
+    mesh = types.SimpleNamespace(shape=MESH_SHAPE, arch=lambda: ttnn.Arch.BLACKHOLE)
+    cache = tmp_path / "cache"
+    cache.mkdir()
+    a, b = tmp_path / "a", tmp_path / "b"
+    for source in (a, b):
+        source.mkdir()
+        (source / INDEX_FILE).write_text(json.dumps({"weight_map": {"tok_embeddings.weight": "shard"}}))
+        (source / "shard").write_bytes(source.name.encode())
+
+    # Same index and shard sizes, different checkpoint. Start with an unmarked directory, as for old caches.
+    first, other = ML4Checkpoint(a), ML4Checkpoint(b)
+    (cache / EMBEDDING).touch()
+    with expect_error(RuntimeError, "Missing or invalid ML4 cache identity"):
+        weights.build_missing_embedding_cache(first, cache, mesh, CONFIG)
+    (cache / EMBEDDING).unlink()
+    weights.check_cache_identity(first, cache, mesh, SP_AXIS, initialize=True)
+    _cache(cache, {EMBEDDING} | _build_files(0))
+    before = set(cache.iterdir())
+    assert weights.build_missing_layer_caches(first, [0], cache, mesh, CONFIG) == []
+    assert not weights.build_missing_embedding_cache(first, cache, mesh, CONFIG)
+    with expect_error(RuntimeError, "ML4 cache identity mismatch"):
+        weights.build_missing_layer_caches(other, [0, 1], cache, mesh, CONFIG)
+    with expect_error(RuntimeError, "ML4 cache identity mismatch"):
+        weights.build_missing_embedding_cache(other, cache, mesh, CONFIG)
+    monkeypatch.setenv("PREFILL_HF_MODEL", str(b))
+    with expect_error(RuntimeError, "ML4 cache identity mismatch"):
+        MistralLarge4Adapter().build_runtime(
+            mesh_device=mesh, hf_config=CONFIG, params=_stage_params(cache, 0, mistral_large_4.STAGE_CUT)
+        )
+    with expect_error(RuntimeError, "ML4 cache identity mismatch"):
+        weights.build_missing_layer_caches(first, [0], cache, mesh, CONFIG, sp_axis=1)
+    with monkeypatch.context() as patch:
+        patch.setattr(weights, "CACHE_VERSION", weights.CACHE_VERSION + 1)
+        with expect_error(RuntimeError, "ML4 cache identity mismatch"):
+            weights.build_missing_layer_caches(first, [0], cache, mesh, CONFIG)
+    (a / "shard").write_bytes(b"replacement")
+    with expect_error(RuntimeError, "ML4 cache identity mismatch"):
+        weights.build_missing_layer_caches(ML4Checkpoint(a), [0], cache, mesh, CONFIG)
+    assert set(cache.iterdir()) == before
+
+
 @pytest.fixture
-def linked_cache(tmp_path, monkeypatch):
+def linked_cache(tmp_path, monkeypatch, mesh_device):
     """The prepared cache (``$TT_MISTRAL_LARGE_4_PREFILL_TTNN_CACHE``) as a directory of symlinks under the adapter's
     weight_cache_path rule: start-up reads through them, and anything it writes lands here, never in the shared
     cache. Yields (the linked mesh directory, the real one)."""
-    import os
-
     root = os.environ.get(MistralLarge4Adapter.ttnn_cache_env)
     if not root:
         pytest.skip(f"set {MistralLarge4Adapter.ttnn_cache_env} to the root of a prepared Mistral Large 4 cache")
@@ -248,12 +313,15 @@ def linked_cache(tmp_path, monkeypatch):
     monkeypatch.setenv("PREFILL_TTNN_CACHE", str(tmp_path))
     linked = MistralLarge4Adapter().weight_cache_path(MESH_SHAPE, SP_AXIS)
     assert linked.relative_to(tmp_path) == real.relative_to(root)
-    for f in real.iterdir():
+    checkpoint = ML4Checkpoint(MistralLarge4Adapter().hf_model_path)
+    weights.check_cache_identity(checkpoint, real, mesh_device, SP_AXIS)
+    weights.check_cache_identity(checkpoint, linked, mesh_device, SP_AXIS, initialize=True)
+    initial = {f.name: f.stat().st_mtime_ns for f in linked.iterdir()}
+    for f in real.glob("*.tensorbin"):
         (linked / f.name).symlink_to(f)
     before = {f.name: f.stat().st_mtime_ns for f in real.iterdir()}
     yield linked, real
-    written = sorted(f.name for f in linked.iterdir() if not f.is_symlink())
-    assert not written, f"start-up wrote {written}"
+    assert {f.name: f.stat().st_mtime_ns for f in linked.iterdir() if not f.is_symlink()} == initial
     assert {f.name: f.stat().st_mtime_ns for f in real.iterdir()} == before, "the shared cache changed"
 
 
@@ -295,8 +363,6 @@ def test_runtime_start_up_from_the_prepared_cache(
 ):
     """adapter.build_runtime for a stage of the prepared cache builds the runtime from the cache alone (the MoE block's
     router and shared expert from the checkpoint), or refuses an incomplete cache, writing nothing either way."""
-    import os
-
     if os.environ.get("TT_METAL_MOCK_CLUSTER_DESC_PATH"):
         pytest.skip("device test")
     cache, _ = linked_cache
