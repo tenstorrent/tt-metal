@@ -24,7 +24,7 @@ import shutil
 import tempfile
 import warnings
 from pathlib import Path
-from typing import Any, Callable, Iterable, Mapping, Protocol
+from typing import Any, Callable, Iterable, Mapping
 
 import ml_dtypes
 import numpy as np
@@ -34,7 +34,18 @@ import ttnn
 from ..._canonical import _canonical_parameters_from_live, _iter_canonical_from_index
 from ..._index import alias_map, read_index
 from ..._state_dict import MODEL_PREFIX, check_fsdp_resharded, collect_model
-from ._spec import ConfigPatcher, HfSpec, HfTensors, check_canonical_shape, check_fused_layout, split_hf_tensors
+from ._spec import (
+    ConfigPatcher,
+    HfLayoutProvider,
+    HfSpec,
+    HfSpecProvider,
+    HfTensors,
+    check_canonical_shape,
+    check_fused_layout,
+    check_spec_kind,
+    resolve_spec,
+    split_hf_tensors,
+)
 
 # What a model directory needs besides the weights to load with AutoModelForCausalLM / AutoTokenizer.
 HF_CONFIG_FILES = (
@@ -135,7 +146,7 @@ def _layout_sort_key(item: tuple[str, HfTensors]) -> tuple[int, tuple[tuple[int,
     final norm, lm_head, then any other tensors — so live and offline exports cut identical shards."""
     param_name, held = item
     hf_name = held.tensors[0].name
-    if any(tok in hf_name for tok in ("embed_tokens", "wte", "wpe")):
+    if any(tok in hf_name.split(".") for tok in ("embed_tokens", "wte", "wpe")):
         group = 0
     elif ".layers." in hf_name or ".h." in hf_name or hf_name.startswith(("layers.", "h.")):
         group = 1
@@ -198,30 +209,6 @@ def _validate_export(
                 )
             stored.add(numpy_dtype)
     return _export_dtype(dtype, stored)
-
-
-def _resolve_config_patch(obj: Any) -> ConfigPatcher | None:
-    patch = getattr(obj, "patch_hf_config", None)
-    if callable(patch):
-        return patch
-    patch = getattr(getattr(obj, "config", None), "patch_hf_config", None)
-    return patch if callable(patch) else None
-
-
-def _coerce_spec(value: Any, *, source: str = "spec", fallback_patch_owner: Any = None) -> HfSpec:
-    """Coerce an ``HfSpec`` or plain layout mapping into an ``HfSpec``.
-
-    An explicit ``HfSpec`` is authoritative for ``patch_hf_config`` (even when ``None``); a plain layout mapping
-    inherits ``patch_hf_config`` from *fallback_patch_owner* if one exists.
-    """
-    if isinstance(value, HfSpec):
-        return value
-    if isinstance(value, Mapping):
-        patch = _resolve_config_patch(fallback_patch_owner) if fallback_patch_owner is not None else None
-        return HfSpec(layout=value, patch_hf_config=patch)
-    raise TypeError(
-        f"{source} must resolve to an HfSpec or a mapping of parameter names to HfTensors, got {type(value).__name__}"
-    )
 
 
 def _sync_config_json(config_file: Path, written: np.dtype, patch_hf_config: ConfigPatcher | None) -> None:
@@ -307,9 +294,15 @@ def write(
             shapes[tensor.name] = tensor.shape
 
     out_path = Path(out_dir)
-    if (out_path.exists() or out_path.is_symlink()) and not out_path.is_dir():
-        raise NotADirectoryError(f"out_dir exists and is not a directory: {out_path}")
+    out_candidates = [out_path]
+    if out_path.name and out_path.name != "..":
+        out_candidates.append(out_path.parent.resolve() / out_path.name)
+    for candidate in out_candidates:
+        if (candidate.exists() or candidate.is_symlink()) and not candidate.is_dir():
+            raise NotADirectoryError(f"out_dir exists and is not a directory: {out_path}")
     resolved_out = out_path.resolve()
+    if (resolved_out.exists() or resolved_out.is_symlink()) and not resolved_out.is_dir():
+        raise NotADirectoryError(f"out_dir exists and is not a directory: {out_path}")
     source_dir: Path | None = None
     if hf_source_dir is not None:
         source_dir = Path(hf_source_dir)
@@ -353,12 +346,12 @@ def write(
         if probe.parent == probe:
             break
         probe = probe.parent
-    staging_parent.mkdir(parents=True, exist_ok=True)
 
     staging_path: Path | None = None
     keep_staging = False
     committed = False
     try:
+        staging_parent.mkdir(parents=True, exist_ok=True)
         staging_path = Path(tempfile.mkdtemp(dir=staging_parent, prefix=f".hf_export_{resolved_out.name}_"))
         remaining_shards = dict(split.filename_to_tensors)
         pending: dict[str, np.ndarray] = {}
@@ -452,6 +445,8 @@ def write(
         for parent in created_parents:
             try:
                 parent.rmdir()
+            except FileNotFoundError:
+                continue
             except OSError:
                 break
         raise
@@ -470,61 +465,7 @@ def write(
                     )
                 else:
                     shutil.rmtree(staging_path, ignore_errors=True)
-    return out_path
-
-
-class HfSpecProvider(Protocol):
-    def hf_spec(self, parameter_names: Iterable[str] | None = None) -> HfSpec:
-        ...
-
-
-class HfLayoutProvider(Protocol):
-    def hf_layout(self, parameter_names: Iterable[str] | None = None) -> Mapping[str, HfTensors]:
-        ...
-
-
-def _resolve_spec_input(
-    spec: Any,
-    parameter_names: tuple[str, ...],
-    *,
-    fallback_patch_owner: Any = None,
-) -> HfSpec:
-    if isinstance(spec, HfSpec):
-        return spec
-    if callable(spec_fn := getattr(spec, "hf_spec", None)):
-        return _coerce_spec(spec_fn(parameter_names), source=f"{type(spec).__name__}.hf_spec()")
-    if callable(layout_fn := getattr(spec, "hf_layout", None)):
-        return _coerce_spec(
-            layout_fn(parameter_names),
-            source=f"{type(spec).__name__}.hf_layout()",
-            fallback_patch_owner=spec,
-        )
-    if isinstance(spec, Mapping):
-        return _coerce_spec(spec, source="spec", fallback_patch_owner=fallback_patch_owner)
-    if callable(spec):
-        return _coerce_spec(spec(parameter_names), source="spec", fallback_patch_owner=fallback_patch_owner)
-    raise TypeError(
-        "spec must be an HfSpec, a mapping, a callable, or provide hf_spec(parameter_names) / "
-        f"hf_layout(parameter_names); got {type(spec).__name__}"
-    )
-
-
-def _check_spec_kind(model: Any, spec: Any) -> None:
-    """Fail fast on invalid *spec* / missing model protocol before touching device state."""
-    if spec is None:
-        if not (callable(getattr(model, "hf_spec", None)) or callable(getattr(model, "hf_layout", None))):
-            raise TypeError(f"{type(model).__name__} does not define hf_spec() or hf_layout(); pass spec explicitly")
-        return
-    if not (
-        isinstance(spec, (HfSpec, Mapping))
-        or callable(getattr(spec, "hf_spec", None))
-        or callable(getattr(spec, "hf_layout", None))
-        or callable(spec)
-    ):
-        raise TypeError(
-            "spec must be an HfSpec, a mapping, a callable, or provide hf_spec(parameter_names) / "
-            f"hf_layout(parameter_names); got {type(spec).__name__}"
-        )
+    return out_path if out_path.is_dir() else resolved_out
 
 
 def export(
@@ -568,14 +509,14 @@ def export(
             (``check_fused_layout``); or a narrowing cast overflows to non-finite values.
     """
     _check_rank_zero("export")
-    _check_spec_kind(model, spec)
+    check_spec_kind(model, spec)
     check_fsdp_resharded(model)
     live_params = [live for live in collect_model(model) if live.info.role == "param"]
     infos = {live.key[len(MODEL_PREFIX) :]: live.info for live in live_params}
     resolved = (
-        _resolve_spec_input(model, tuple(infos))
+        resolve_spec(model, tuple(infos))
         if spec is None
-        else _resolve_spec_input(spec, tuple(infos), fallback_patch_owner=model)
+        else resolve_spec(spec, tuple(infos), fallback_patch_owner=model)
     )
     written = _validate_export(resolved.layout, infos, dtype, source="model", caller="export")
     ordered = _order_layout(resolved.layout)
@@ -624,7 +565,7 @@ def export_from_checkpoint(
         for key, entry in index.entries.items()
         if key.startswith(MODEL_PREFIX) and entry.role == "param"
     }
-    resolved = _resolve_spec_input(spec, tuple(params))
+    resolved = resolve_spec(spec, tuple(params))
     written = _validate_export(resolved.layout, params, dtype, source="checkpoint", caller="export_from_checkpoint")
     ordered = _order_layout(resolved.layout)
     resolved_patch = resolved.patch_hf_config if patch_hf_config is None else patch_hf_config

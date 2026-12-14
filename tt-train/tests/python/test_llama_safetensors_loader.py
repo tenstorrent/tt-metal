@@ -990,6 +990,14 @@ class TestSplitHfTensors:
         split = split_hf_tensors(np.arange(8, dtype=np.float32).reshape(4, 2), HfTensors((from_list,)))
         assert split["w"].shape == (4, 2)
 
+        with expect_error(TypeError, "HfTensor.name must be str"):
+            HfTensor(123, (4, 2))
+        with expect_error(ValueError, "HfTensor.name must be non-empty"):
+            HfTensor("", (4, 2))
+        with expect_error(TypeError, "must be int, not bool"):
+            HfTensor("x", (True, 2))
+        with expect_error(TypeError, "cannot be interpreted as an integer"):
+            HfTensor("x", (4.9, 2))
         with expect_error(ValueError, "1-D or 2-D HF tensor shape"):
             HfTensor("x", (2, 3, 4))
         with expect_error(ValueError, "must be positive"):
@@ -1013,8 +1021,17 @@ class TestSplitHfTensors:
             HfTensors((HfTensor("w", (4, 2)),), from_hf=lambda x: [x])
         with expect_error(TypeError, "HfSpec.layout must be a mapping"):
             HfSpec(layout="not-a-mapping")
+        with expect_error(ValueError, "HfSpec.layout must map at least one parameter"):
+            HfSpec(layout={})
         with expect_error(TypeError, "HfSpec.layout must map str parameter names to HfTensors"):
             HfSpec(layout={"a": "not-an-HfTensors"})
+        with expect_error(ValueError, "duplicate HF tensor name in HfSpec.layout"):
+            HfSpec(
+                layout={
+                    "a": HfTensors((HfTensor("same.weight", (4, 2)),)),
+                    "b": HfTensors((HfTensor("same.weight", (4, 2)),)),
+                }
+            )
         with expect_error(TypeError, "HfSpec.patch_hf_config must be callable or None"):
             HfSpec(layout={"a": HfTensors((HfTensor("a.weight", (4, 2)),))}, patch_hf_config="not-callable")
 
@@ -1521,11 +1538,58 @@ class TestWrite:
                 patch_hf_config=lambda cfg: True,
             )
 
-        # A ".." segment whose parent does not exist must not be created or leaked.
+        # A ".." segment whose parent does not exist must not be created or leaked, and the returned path is readable.
         dotdot_out = tmp_path / "ghost_sub" / ".." / "dotdot_target"
-        hf_format.write([("a", a), ("b", b)], self.LAYOUT, dotdot_out, dtype=np.float32)
+        ret = hf_format.write([("a", a), ("b", b)], self.LAYOUT, dotdot_out, dtype=np.float32)
         assert not (tmp_path / "ghost_sub").exists()
+        assert (ret / "model.safetensors").is_file()
         assert (tmp_path / "dotdot_target" / "model.safetensors").is_file()
+
+        # Non-directory and dangling-symlink targets reached via a nonexistent ".." parent fail up front.
+        existing_file = tmp_path / "existing_file"
+        existing_file.write_bytes(b"file")
+        consumed = False
+
+        def unread():
+            nonlocal consumed
+            consumed = True
+            yield "a", a
+
+        with expect_error(NotADirectoryError, "not a directory"):
+            hf_format.write(unread(), self.LAYOUT, tmp_path / "ghost" / ".." / "existing_file", dtype=np.float32)
+        assert not consumed
+
+        dangling_target = tmp_path / "missing_dangling_target"
+        dangling_link = tmp_path / "dangling_dotdot"
+        dangling_link.symlink_to(dangling_target)
+        with expect_error(NotADirectoryError, "not a directory"):
+            hf_format.write(unread(), self.LAYOUT, tmp_path / "ghost" / ".." / "dangling_dotdot", dtype=np.float32)
+        assert not consumed and not dangling_target.exists()
+
+        # Transformers v5 "dtype"-only config updates "dtype" without inserting "torch_dtype"; dtype-less adds it.
+        v5_src = tmp_path / "v5_src"
+        v5_src.mkdir()
+        (v5_src / "config.json").write_text(json.dumps({"dtype": "bfloat16"}), encoding="utf-8")
+        v5_out = hf_format.write(
+            [("a", a), ("b", b)], self.LAYOUT, tmp_path / "v5_out", dtype=np.float32, hf_source_dir=v5_src
+        )
+        v5_cfg = json.loads((v5_out / "config.json").read_text(encoding="utf-8"))
+        assert v5_cfg == {"dtype": "float32"}
+
+        nodtype_src = tmp_path / "nodtype_src"
+        nodtype_src.mkdir()
+        (nodtype_src / "config.json").write_text(json.dumps({"model_type": "llama"}), encoding="utf-8")
+        nodtype_out = hf_format.write(
+            [("a", a), ("b", b)],
+            self.LAYOUT,
+            tmp_path / "nodtype_out",
+            dtype=ml_dtypes.bfloat16,
+            hf_source_dir=nodtype_src,
+        )
+        assert json.loads((nodtype_out / "config.json").read_text(encoding="utf-8")) == {
+            "model_type": "llama",
+            "torch_dtype": "bfloat16",
+        }
 
     def test_write_rejects_non_callable_patch_hf_config_before_reading_parameters(self, tmp_path, expect_error):
         consumed = False
@@ -1618,14 +1682,38 @@ class TestWrite:
             hf_format.export(object(), tmp_path / "o3")
 
     def test_order_layout_puts_layers_in_numeric_order_between_embed_and_head(self):
-        layout = {
+        llama_layout = {
             "p_head": HfTensors((HfTensor("lm_head.weight", (4, 2)),)),
             "p_l10": HfTensors((HfTensor("model.layers.10.mlp.down_proj.weight", (4, 2)),)),
             "p_norm": HfTensors((HfTensor("model.norm.weight", (2,)),)),
             "p_l2": HfTensors((HfTensor("model.layers.2.mlp.down_proj.weight", (4, 2)),)),
             "p_emb": HfTensors((HfTensor("model.embed_tokens.weight", (4, 2)),)),
         }
-        assert list(_order_layout(layout)) == ["p_emb", "p_l2", "p_l10", "p_norm", "p_head"]
+        assert list(_order_layout(llama_layout)) == ["p_emb", "p_l2", "p_l10", "p_norm", "p_head"]
+
+        # GPT-2 naming (wte/wpe/h.N/ln_f/lm_head) and substring non-match ("newtest" contains "wte").
+        gpt2_layout = {
+            "p_head": HfTensors((HfTensor("lm_head.weight", (4, 2)),)),
+            "p_h10": HfTensors((HfTensor("transformer.h.10.attn.c_attn.weight", (4, 2)),)),
+            "p_lnf": HfTensors((HfTensor("transformer.ln_f.weight", (2,)),)),
+            "p_h2": HfTensors((HfTensor("transformer.h.2.attn.c_attn.weight", (4, 2)),)),
+            "p_sub": HfTensors((HfTensor("transformer.h.0.mlp.newtest.weight", (4, 2)),)),
+            "p_wpe": HfTensors((HfTensor("transformer.wpe.weight", (4, 2)),)),
+            "p_wte": HfTensors((HfTensor("transformer.wte.weight", (4, 2)),)),
+        }
+        assert list(_order_layout(gpt2_layout)) == ["p_wpe", "p_wte", "p_sub", "p_h2", "p_h10", "p_lnf", "p_head"]
+
+        # Plain mapping spec inherits fallback_patch_owner.config.patch_hf_config; explicit HfSpec(None) suppresses it.
+        from ttml.distributed_checkpointing.formats.hf._spec import resolve_spec
+
+        cfg = coverage_config()
+        model_stub = SimpleNamespace(config=cfg)
+        inherited = resolve_spec(self.LAYOUT, ("a", "b"), fallback_patch_owner=model_stub)
+        assert inherited.patch_hf_config == cfg.patch_hf_config
+        suppressed = resolve_spec(
+            HfSpec(layout=self.LAYOUT, patch_hf_config=None), ("a", "b"), fallback_patch_owner=model_stub
+        )
+        assert suppressed.patch_hf_config is None
 
     def test_yield_aliases_releases_array_reference_before_next_yield(self):
         import weakref
