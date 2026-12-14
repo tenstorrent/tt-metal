@@ -12,7 +12,6 @@ _LAZY = {
     "AttentionState": "attention",
     "KVLatent": "attention",
     "ml4_attention": "attention",
-    "ml4_attention_state": "attention",
 }
 
 __all__ = [*_LAZY]

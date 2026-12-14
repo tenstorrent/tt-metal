@@ -155,17 +155,15 @@ def ml4_layer_config_weights(layer, *, case="ml4"):
 
 def _oracle(config, layers, weights, hidden, chunk):
     """{(chunk index, layer): (output [chunk, hidden], topk [chunk, k], scores [chunk, keys] or None)} in fp32: the
-    oracle's attention, and on a full layer the indexer score its top-k ranks (index_scores)."""
+    oracle's attention, and on a full layer the indexer scores used for top-k."""
     alpha = torch.as_tensor(config.lerope_alpha)
     states, result = {layer: None for layer in layers}, {}
     t0 = time.perf_counter()
     for c in range(_CHUNKS):
         start = c * chunk
-        positions = torch.arange(start, start + chunk)
         topk = None
         for layer in layers:
             x = hidden[layer][None, start : start + chunk].float()
-            runs = runs_indexer(config, layer)
             r = oracle.ml4_attention(
                 config,
                 layer,
@@ -174,17 +172,11 @@ def _oracle(config, layers, weights, hidden, chunk):
                 lerope_alpha=alpha,
                 start_pos=start,
                 state=states[layer],
-                prev_topk=None if runs else topk[None],
+                prev_topk=None if runs_indexer(config, layer) else topk,
             )
             states[layer] = r.state
-            scores = None
-            if runs:
-                topk = r.topk[0]
-                cos_sin = oracle._cos_sin(config, layer, alpha, positions, x.dtype)
-                scores = oracle.index_scores(
-                    config, layer, weights[layer], x[0], positions, cos_sin, r.state.index_keys
-                )
-            result[(c, layer)] = (r.output[0], topk, scores)
+            topk = r.topk
+            result[(c, layer)] = (r.output[0], topk[0], r.index_scores)
         logger.info(f"oracle: chunk {c} of layers {layers} in {time.perf_counter() - t0:.1f}s")
     return result
 
