@@ -337,7 +337,9 @@ def _voice_layout(anchors, height=HEIGHT, width=WIDTH):
     return build_ref2va_packed_sequence(tags, [voice, *pictures], FRAMES, height, width, AUDIO_LATENTS, PATCH)
 
 
-@pytest.mark.parametrize("anchors", [(), ("first", "last")])  # a voice alone, and beside a first and a last picture
+# `()` is no job a request accepts (it refuses a voice alone): that case only takes `_denoise_lowres` down its path
+# with no condition video rows. The other is a voice beside a first and a last picture.
+@pytest.mark.parametrize("anchors", [(), ("first", "last")])
 def test_a_reference_job_runs_the_stage_on_the_layout_and_blocks_of_its_lowres_job(monkeypatch, anchors):
     monkeypatch.setenv(LOWRES_STEPS_ENV, "2")
     calls = []
@@ -486,7 +488,7 @@ def _prompt_encodes(monkeypatch):
     """Stands in for the request's prompt encode: the flavor and keyframe sizes each one was given."""
     prompts = []
 
-    def encode(pipeline, flavor, prompt, keyframes):
+    def encode(pipeline, flavor, prompt, keyframes, *references):
         prompts.append((flavor, [k.size for k in keyframes]))
         return None, torch.ones(7, dtype=torch.long)
 
@@ -759,8 +761,10 @@ def test_a_voice_request_decodes_its_refine_passs_sound_only_after_a_lowres_firs
 
 
 def test_a_request_with_a_bad_refine_sound_key_is_refused_before_any_device_work(monkeypatch, expect_error):
+    prompts = _prompt_encodes(monkeypatch)  # the prompt encode is a reference request's first device call
     with expect_error(ValueError, "MINIMAX_H3_REFINE_SOUND is 'on' or 'off', got '0'"):
         _voice_request(monkeypatch, {REFINE_SOUND_ENV: "0"}, ("first",))
+    assert prompts == []
 
 
 @pytest.mark.parametrize(
@@ -783,10 +787,13 @@ def test_a_reference_request_with_no_split_keys_or_no_voice_runs_its_one_pass(mo
         return _frame_request(monkeypatch, env, forwards=2, references=references)
 
     encoded, ((layout, video, kwargs),), draws = request(env)
-    plain_encoded, ((plain_layout, plain_video, plain_kwargs),), plain_draws = request({})
 
-    assert encoded == plain_encoded == [[(1344, 768)]] and draws == plain_draws and not refined
+    assert encoded == [[(1344, 768)]] and not refined
     assert kwargs["forwards"] == 2 and "first_stage" not in kwargs and not kwargs["after_lowres"]
+    if not env:  # the request under no keys is this one: nothing to set it beside
+        return
+    plain_encoded, ((plain_layout, plain_video, plain_kwargs),), plain_draws = request({})
+    assert encoded == plain_encoded and draws == plain_draws
     assert layout.sequence_length == plain_layout.sequence_length
     assert torch.equal(video, plain_video) and torch.equal(kwargs["audio"], plain_kwargs["audio"])
 
@@ -1092,6 +1099,14 @@ def test_the_refine_pass_of_a_soundtrack_request_with_no_lowres_stage_keeps_the_
     """With no low-res stage the first pass is all the request's forwards at full size: its sound is not thrown
     away for one that the refine pass re-noised and redid in its 2."""
     audio, sound, _start = _refine_a_soundtrack_request(monkeypatch, 4)
+
+    assert sound is audio
+
+
+def test_the_refine_pass_of_a_split_request_with_no_reference_soundtrack_keeps_the_first_passs_sound(monkeypatch):
+    """The caller hands `own_sound` to every split job whose keys ask for it, a plain one (no voice) too. Only a
+    request with reference soundtrack rows takes the refine pass's sound: this one's stays the first pass's."""
+    audio, sound, _start = _refine_a_soundtrack_request(monkeypatch, 0, own_sound=True)
 
     assert sound is audio
 
