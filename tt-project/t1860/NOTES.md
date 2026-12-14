@@ -76,7 +76,7 @@ Write the three files, then stage.
   `/mnt/raid/smarton/fasth3-d30u08/t1860/out/gv/rows.json` and `tt-device-mcp status -j 069` for the times.
   Then the ROWS note, the land worktree removal, the final hand-off (see the section above).
 
-## Result 00:27 PST 12-14 (run 7275): EQUAL, task finished
+## Result 00:25 PST 12-14 (run 7275): EQUAL, task finished
 
 - Broker job 069 on yyz2-d30u08 (tag gv): 00:19:50-00:22:52 PST 12-14, 182 s, exit 0, sender `RC 0 SECONDS 182`.
 - Frames sha256 709c9583bf877b5d85488e86a134d21693e403af35e0da6cd2fb1448a140d798 on twin, keys and twin2.
