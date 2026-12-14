@@ -233,6 +233,25 @@ def c_controls(L, args, kw):
         facts["ok"] = True
         c_write(facts)
         return
+    if (C_OUT.parent / "seg").exists():
+        # The tree's own option against one bf16 running sum over a long prefix, segmented_accumulation, off and on at
+        # the same chunks. It needs one Q chunk per core: q chunk 608 gives 98 Q chunks on 110 cores, and L1 then
+        # leaves k chunk 64 (k chunk 32 if the option's program does not fit). The forced legacy path beside them.
+        facts["only"] = "seg"
+        run("orig", pc, ckc)
+        for k_chunk in (64, 32):
+            chunks = dict(q_chunk_size=608, k_chunk_size=k_chunk)
+            tag = f"q608_k{k_chunk}"
+            run(f"stream_bf16_{tag}", c_pc(pc, **chunks), ckc)
+            fits = run(f"stream_bf16_{tag}_seg", c_pc(pc, segmented_accumulation=True, **chunks), ckc)
+            if has:
+                run(f"legacy_bf16_{tag}", c_pc(pc, force_legacy_compute=True, **legacy, **chunks), ckc)
+            if fits:
+                break
+        facts["end"] = c_box()
+        facts["ok"] = True
+        c_write(facts)
+        return
     if (C_OUT.parent / "qladder").exists():
         # Job 159: k chunk 1024 does not fit L1 at the model's q chunk. The same two paths at three k chunks with half
         # the q chunk, and with a quarter if 1024 still does not fit there, so the k chunk has a third point.
