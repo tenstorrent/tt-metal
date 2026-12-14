@@ -5,8 +5,8 @@
 // fabric_port_stager: stages what a fabric port core sends into CB 0, for fabric_port_sender on the same core
 // Runs on: port cores (one per X direction and fabric link), RISCV_0 (BRISC), NoC 1 (RISCV_1_default)
 // Responsibilities:
-//  - x all-gather: NoC-reads this chip's own x shard from the matmul cores' x-own L1 (once every matmul core counted
-//    its load) and, relaying, the upstream shards the fabric landed there (arrival counter) into CB 0
+//  - x all-gather: stage the leading local packet group from DRAM while the engine loads X.
+//    Read the rest from the engine's L1, including upstream shards after they arrive.
 //  - reduce-scatter: per matmul core's hand-off (mailbox word) reads its sub-block from its FINB into CB 0, then +1 on
 //    its FINB-free word; latent all-to-all: the cores' latent rows from LAT the same way
 //  - skips padding row tiles; pushes whole groups (packets_per_group x tiles_per_packet tiles) so CB 0 stays in step
@@ -83,7 +83,8 @@ void process_row_block(uint32_t block, const FabricPortStagerArgs& args) {
     volatile tt_l1_ptr uint32_t* x_loaded =
         reinterpret_cast<volatile tt_l1_ptr uint32_t*>(args.x_loaded_counter_address);
 
-    const auto x = TensorAccessor(x_accessor_args, args.x_address, moe_block_tiles::kBf16TileBytes);
+    const auto x = TensorAccessor(
+        x_accessor_args, args.x_address + block * row_block::kXStrideBytes, moe_block_tiles::kBf16TileBytes);
     volatile tt_l1_ptr uint32_t* arrived = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(args.arrival_counter_address);
     uint32_t batch_packets = 0, write_address = 0;
     uint32_t packets_pushed = 0;  // (the phases after the gather; the gather adds whole groups - CB 0 stays aligned)
@@ -92,18 +93,10 @@ void process_row_block(uint32_t block, const FabricPortStagerArgs& args) {
         latent_handoffs_seen[moe_head_reduce_scatter_words::kMaxPortCores];
     uint32_t reduce_scatter_chunks = 0;  // (reduce-scatter chunks staged)
     for (uint32_t chunk = 0; chunk < x_gather_num_live_chunks; ++chunk) {
-        // The two counters share the 16-byte X-loaded slot. A separate count for chunk
-        // zero lets the gather start without waiting for the remaining DRAM reads.
-        if constexpr (row_chunks > 1) {
-            if (chunk == 0) {
-                noc_semaphore_wait_min(x_loaded + 1, args.x_loaded_count);
-                noc_semaphore_inc(
-                    get_noc_addr(args.x_loaded_counter_address + sizeof(uint32_t)), 0u - args.x_loaded_count);
-            }
-        }
-        if (chunk == (row_chunks > 1 ? 1 : 0)) {
-            noc_semaphore_wait_min(x_loaded, args.x_loaded_count);
-        }
+        // In a multi-chunk block, the second word counts the first chunk only.
+        const bool first_chunk_only = row_chunks > 1 && chunk == 0;
+        auto* loaded = x_loaded + first_chunk_only;
+        bool local_ready = false;
         for (uint32_t entry = 0; entry < args.num_entries; ++entry) {
             const uint32_t upstream_base = args.entries.upstream_base(entry),
                            packets_per_chunk = args.entries.packets_per_chunk(entry);
@@ -116,7 +109,7 @@ void process_row_block(uint32_t block, const FabricPortStagerArgs& args) {
                 args.gather_link,
                 [&](uint32_t row_tile,
                     uint32_t k_step,
-                    uint32_t,
+                    uint32_t shard_tile,
                     uint32_t step_tile,
                     uint32_t packet_tiles,
                     uint32_t packet_index) {
@@ -126,22 +119,33 @@ void process_row_block(uint32_t block, const FabricPortStagerArgs& args) {
                     }
                     const uint32_t cb_address =
                         write_address + batch_packets * tiles_per_packet * moe_block_tiles::kBf16TileBytes;
-                    if (entry == 0) {  // my own shard: from the engine's x-own L1 once every engine core loaded it (no
-                                       // DRAM here: the DRAM is the engine's weight load's)
-                        if ((real_row_tiles >> (row_tile - chunk * chunk_row_tiles)) & 1) {  // (padding: no read)
-                            const XGatherDestination source = args.destination_tables.destination(
-                                args.x_own_address, chunk, row_tile, k_step, step_tile);
-                            noc_async_read(
-                                get_noc_addr(source.noc_x, source.noc_y, source.address),
-                                cb_address,
-                                packet_tiles * moe_block_tiles::kBf16TileBytes);
-                        }
-                    } else {  // relay: the upstream's packet packet_index of (this chunk, its entry - 1) landed here
+                    // Only a segmented gather can release a partial shard to the engine.
+                    // Start its first group directly from X so the link need not wait on all
+                    // the producers. Limit the duplicate reads to one group per port.
+                    const bool leading_group =
+                        x_segments_per_shard > 1 && chunk == 0 && entry == 0 && packets_staged < packets_per_group;
+                    if (entry != 0) {
                         noc_semaphore_wait_min(
                             arrived,
                             chunk * args.upstream_increments_per_chunk + upstream_base +
                                 packet_index / packets_per_arrival_increment + 1);
-                        if ((real_row_tiles >> (row_tile - chunk * chunk_row_tiles)) & 1) {
+                    } else if (!leading_group && !local_ready) {
+                        noc_semaphore_wait_min(loaded, args.x_loaded_count);
+                        local_ready = true;
+                    }
+                    if ((real_row_tiles >> (row_tile - chunk * chunk_row_tiles)) & 1) {
+                        if (leading_group) {
+                            constexpr uint32_t owner_rows = row_chunks > 1 ? chunk_row_tiles / tp_size : 0;
+                            const uint32_t row = padded_global_row_tile(
+                                0, row_tile, chunk_row_tiles, owner_rows, row_chunks * owner_rows);
+                            const uint32_t first_tile = row * k_steps_per_shard * k_step_tiles + shard_tile;
+                            for (uint32_t tile = 0; tile < packet_tiles; ++tile) {
+                                noc_async_read(
+                                    x.get_noc_addr(first_tile + tile),
+                                    cb_address + tile * moe_block_tiles::kBf16TileBytes,
+                                    moe_block_tiles::kBf16TileBytes);
+                            }
+                        } else {
                             const XGatherDestination source = args.destination_tables.destination(
                                 args.x_own_address, chunk, row_tile, k_step, step_tile);
                             noc_async_read(
@@ -158,6 +162,10 @@ void process_row_block(uint32_t block, const FabricPortStagerArgs& args) {
                         batch_packets = 0;
                     }
                 });
+        }
+        if (first_chunk_only) {
+            noc_semaphore_wait_min(loaded, args.x_loaded_count);
+            noc_semaphore_inc(get_noc_addr(args.x_loaded_counter_address + sizeof(uint32_t)), 0u - args.x_loaded_count);
         }
         if (chunk + 1 == x_gather_num_live_chunks) {
             // (re-arm: every engine core counted itself on every port)
