@@ -8,7 +8,8 @@ how the caches are allocated (tt/chunked.py) and how the runtime is built (tt/ru
 
 M4 has no public weights. The model is built from the shared synthetic contract (m4ref, seed M4_SEED, default 51),
 the same weights decode uses, with the routed experts served from the node-local expert bank
-(tt/expert_bank.py). The config is /data/handrews/minimax-m4/config.json (PREFILL_HF_MODEL / M4_CONFIG override).
+(tt/expert_bank.py). The config is the in-tree configs/MiniMax-M4/config.json (PREFILL_HF_MODEL / M4_CONFIG override).
+M4_WEIGHTS=real (or HF_MODEL) selects the real checkpoint through reference/weights_source.py (the weights seam).
 
 Import-safety: the device / reference stack is imported lazily inside the methods.
 
@@ -33,7 +34,8 @@ from typing import Optional
 
 from models.demos.common.prefill.adapter import PrefillModelAdapter, PrefillRunParams
 
-DEFAULT_CONFIG = "/data/handrews/minimax-m4/config.json"
+# In-tree config (models/demos/minimax_m4/configs/MiniMax-M4). RELEASE-DAY: the checkpoint dir via PREFILL_HF_MODEL.
+DEFAULT_CONFIG = str(Path(__file__).resolve().parents[3] / "configs" / "MiniMax-M4" / "config.json")
 DEFAULT_CACHE = "/tmp/handrews-m4-prefill/wcache"
 # DeepSeek MoE fabric payload: the same profile the M4 layer / ring tests open the mesh with.
 _FABRIC_PAYLOAD = None
@@ -45,7 +47,7 @@ def _config_path() -> str:
 
 
 def _m4config():
-    from m4ref import M4Config
+    from models.demos.minimax_m4.reference.m4ref import M4Config
 
     return M4Config.load(_config_path())
 
@@ -151,7 +153,11 @@ class MiniMaxM4PrefillAdapter(PrefillModelAdapter):
         cfg = hf_config.m4
         seed = int(os.environ.get("M4_SEED", "51"))
         layers = range(params.first_layer_idx, params.first_layer_idx + params.num_layers)
-        if os.environ.get("M4_EXPERT_BANK", "1") == "1":
+        from models.demos.minimax_m4.reference.weights_source import REAL, load_weights, weights_mode
+
+        if weights_mode() == REAL:  # the weights seam (RealM4Weights; release day)
+            weights = load_weights(cfg)
+        elif os.environ.get("M4_EXPERT_BANK", "1") == "1":
             # Node-local bank (~84 GB per MoE layer, built once, in parallel): fast, needs the disk.
             root = os.environ.get("M4_EXPERT_BANK_ROOT")  # e.g. /dev/shm/... on a node whose /tmp is too small
             kw = {"root": root} if root else {}
@@ -160,7 +166,7 @@ class MiniMaxM4PrefillAdapter(PrefillModelAdapter):
             kw["stream"] = os.environ.get("M4_EXPERT_BANK_STREAM", "0") == "1"
             weights = BankedSyntheticM4Weights(cfg, seed=seed, layers=list(layers), **kw)
         else:  # experts drawn on demand from m4ref (slower build; for nodes without room for the bank)
-            from m4ref import SyntheticM4Weights
+            from models.demos.minimax_m4.reference.m4ref import SyntheticM4Weights
 
             weights = SyntheticM4Weights(cfg, seed)
         expert = ttnn.bfloat4_b if os.environ.get("EXPERT_DTYPE", "bf4") == "bf4" else ttnn.bfloat8_b

@@ -14,18 +14,18 @@ import os
 import pytest
 import torch
 from loguru import logger
-from m4ref import M4Config, M4Reference
 
 import ttnn
 from models.common.utility_functions import comp_pcc, is_blackhole
 from models.demos.deepseek_v3_d_p.reference.deepseek_v3_config import DeepSeekV3Config
 from models.demos.deepseek_v3_d_p.tests.fabric_profiles import moe_fabric_payload, torus_y_device_params
+from models.demos.minimax_m4.reference import golden
+from models.demos.minimax_m4.reference.weights_source import load_weights
 from models.demos.minimax_m4.tests.test_m4_layer_vs_ref import _selection_margins
 from models.demos.minimax_m4.tt.chunked import M4ChunkedLayer, allocate_m4_caches
-from models.demos.minimax_m4.tt.expert_bank import BankedSyntheticM4Weights
 from models.demos.minimax_m4.tt.weights import index_perm, latent_perm
 
-SEED, TOTAL, USERS = 51, 8192, 2
+TOTAL, USERS = 8192, 2
 
 
 def _pcc(name, ref, got, bar):
@@ -64,9 +64,9 @@ def _host(t):
 )
 @pytest.mark.skipif(not is_blackhole(), reason="Blackhole only")
 @pytest.mark.timeout(5400)
-def test_m4_chunked_layer(mesh_device, device_params, layer, chunk):
-    cfg = M4Config.load()
-    w = BankedSyntheticM4Weights(cfg, seed=SEED, layers=[layer])
+def test_m4_chunked_layer(mesh_device, device_params, layer, chunk, m4_cfg, m4_threshold, m4_golden):
+    cfg = m4_cfg
+    w = load_weights(cfg, layers=[layer])
     sp = mesh_device.shape[0]
     cl = chunk // sp
     g = torch.Generator().manual_seed(87)
@@ -74,14 +74,12 @@ def test_m4_chunked_layer(mesh_device, device_params, layer, chunk):
     look = torch.randn(TOTAL, cfg.hidden, generator=g).bfloat16() if layer >= 2 else None
     junk = torch.randn(TOTAL, cfg.hidden, generator=torch.Generator().manual_seed(3)).bfloat16()
 
-    ref = M4Reference(cfg, w).layer(layer, x, look)
+    ref = golden.layer(cfg, w, layer, x, look)
     ref_quant = os.getenv("M4_REF_EXPERT_QUANT", "bf4") if cfg.is_moe(layer) else "none"
     ref_quant = None if ref_quant in ("", "none") else ref_quant
     gate_out = ref.out
     if ref_quant:
-        gate_out = M4Reference(cfg, BankedSyntheticM4Weights(cfg, seed=SEED, layers=[layer], quant=ref_quant)).ffn(
-            layer, ref.pre_ffn
-        )[0]
+        gate_out = golden.ffn(cfg, load_weights(cfg, layers=[layer], expert_quant=ref_quant), layer, ref.pre_ffn)[0]
     logger.info(f"reference L{layer} T={TOTAL} done; layer-output gate reference experts: {ref_quant or 'bf16'}")
 
     dut = M4ChunkedLayer(
@@ -128,14 +126,17 @@ def test_m4_chunked_layer(mesh_device, device_params, layer, chunk):
     # Caches read back through the same prefix gather the attention uses.
     lat = _natural(_host(dut.attn._slot_prefix(caches, "latent", 1, 0, TOTAL // sp)).reshape(-1, cfg.head_dim), sp, cl)
     inv = torch.argsort(latent_perm(cfg.head_dim, cfg.rotary_dim))
-    results["latent"] = _pcc("latent cache (user 1)", ref.kv_rows, lat[:, inv], 0.99)
+    results["latent"] = _pcc("latent cache (user 1)", ref.kv_rows, lat[:, inv], m4_threshold("layer.latent"))
     keys = _natural(
         _host(dut.attn._slot_prefix(caches, "keys", 1, 0, TOTAL // sp // cfg.pool_ratio)).reshape(-1, cfg.idx_dim),
         sp,
         cl // cfg.pool_ratio,
     )
     results["index_keys"] = _pcc(
-        "key cache (user 1)", ref.index_keys[:, index_perm(cfg.idx_dim, cfg.idx_rotary_dim)], keys, 0.99
+        "key cache (user 1)",
+        ref.index_keys[:, index_perm(cfg.idx_dim, cfg.idx_rotary_dim)],
+        keys,
+        m4_threshold("layer.index_keys"),
     )
     agree, overlap = 0, 0.0
     for p in range(TOTAL):
@@ -145,10 +146,12 @@ def test_m4_chunked_layer(mesh_device, device_params, layer, chunk):
         overlap += len(a & b) / max(len(b), 1)
     logger.info(f"block selection: exact-set tokens {agree / TOTAL:.4f}, mean overlap {overlap / TOTAL:.4f}")
     _selection_margins(cfg, w, layer, x, look, ref, ids, TOTAL)
-    results["selection"] = (overlap / TOTAL > 0.98, overlap / TOTAL)
-    results["pre_ffn"] = _pcc("pre-FFN", ref.pre_ffn, pre, 0.99)
+    results["selection"] = (overlap / TOTAL > m4_threshold("layer.selection_overlap"), overlap / TOTAL)
+    results["pre_ffn"] = _pcc("pre-FFN", ref.pre_ffn, pre, m4_threshold("layer.pre_ffn"))
     if ref_quant:
         _pcc("layer output vs bf16 ref (reported, not gated)", ref.out, out, 0.99)
-    results["out"] = _pcc(f"layer output vs {ref_quant or 'bf16'} ref (gated)", gate_out, out, 0.99)
+    results["out"] = _pcc(
+        f"layer output vs {ref_quant or 'bf16'} ref (gated)", gate_out, out, m4_threshold("layer.out")
+    )
     bad = {k: v[1] for k, v in results.items() if not v[0]}
     assert not bad, f"chunked L{layer} C={chunk} failed: {bad}"

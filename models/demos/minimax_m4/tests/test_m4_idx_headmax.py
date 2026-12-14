@@ -14,6 +14,7 @@ import torch
 
 import ttnn
 from models.common.utility_functions import is_blackhole
+from models.demos.minimax_m4.reference import golden
 
 CL, HEADS, D, KPB, TOPK = 640, 16, 128, 4, 128  # rows per chip, index heads, head dim, pooled keys per block, top-k
 
@@ -37,7 +38,7 @@ def _recall(sel: torch.Tensor, ref: torch.Tensor) -> float:
 
 @pytest.mark.skipif(not is_blackhole(), reason="Blackhole only")
 @pytest.mark.parametrize("G", [2560, 10240, 40960], ids=["8K", "32K", "128K"])
-def test_m4_idx_headmax(device, G):
+def test_m4_idx_headmax(device, G, m4_threshold):
     g = torch.Generator().manual_seed(5)
     # Roped, normed index queries and pooled keys are O(1) per element; correlate keys with a few query directions so
     # the top-k has structure (pure noise would make every block a near tie).
@@ -68,8 +69,10 @@ def test_m4_idx_headmax(device, G):
     fused = ttnn.to_torch(fz).reshape(CL, G)
 
     qb, kb = q.bfloat16().float(), k.bfloat16().float()  # the device inputs, in fp32 math
-    ref = torch.einsum("hcd,gd->hcg", qb[0], kb[0, 0]).amax(dim=0)
-    r_ref = _topk_blocks(ref)
+    ref = torch.einsum("hcd,gd->hcg", qb[0], kb[0, 0]).amax(dim=0)  # unscaled head max (error reporting only)
+    # Golden block selection from the reference seam (scaled by D^-0.5: same order).
+    r_ref = golden.block_scores(golden.load_config(), qb[0].permute(1, 0, 2), kb[0, 0]).topk(TOPK, dim=-1).indices
+    bar = m4_threshold("idx_headmax.recall")
     rec_red, rec_loop = _recall(_topk_blocks(red), r_ref), _recall(_topk_blocks(loop), r_ref)
     rec_tree = _recall(_topk_blocks(tree), r_ref)
     rec_fused = _recall(_topk_blocks(fused), r_ref)
@@ -81,10 +84,10 @@ def test_m4_idx_headmax(device, G):
         f"max|fused-loop| {(fused.float() - loop.float()).abs().max().item():.4g}, "
         f"fused-vs-fp32 max err {(fused.float() - ref).abs().max().item():.4g}"
     )
-    assert rec_loop >= 0.97, f"loop recall {rec_loop:.4f} < 0.97"
+    assert rec_loop >= bar, f"loop recall {rec_loop:.4f} < {bar}"
     assert rec_loop >= rec_red - 0.005, f"loop recall {rec_loop:.4f} below reduce {rec_red:.4f} - 0.005"
-    assert rec_tree >= 0.97, f"tree recall {rec_tree:.4f} < 0.97"
+    assert rec_tree >= bar, f"tree recall {rec_tree:.4f} < {bar}"
     assert rec_tree >= rec_red - 0.005, f"tree recall {rec_tree:.4f} below reduce {rec_red:.4f} - 0.005"
 
-    assert rec_fused >= 0.97, f"fused recall {rec_fused:.4f} < 0.97"
+    assert rec_fused >= bar, f"fused recall {rec_fused:.4f} < {bar}"
     assert rec_fused >= rec_red - 0.005, f"fused recall {rec_fused:.4f} below reduce {rec_red:.4f} - 0.005"

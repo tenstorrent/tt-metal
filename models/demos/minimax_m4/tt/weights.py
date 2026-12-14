@@ -17,7 +17,7 @@ from types import SimpleNamespace
 
 import torch
 
-from m4ref import M4Config, SyntheticM4Weights
+from models.demos.minimax_m4.reference.m4ref import M4Config, SyntheticM4Weights
 
 
 def _pairs(rotary_dim: int) -> torch.Tensor:
@@ -108,7 +108,11 @@ def ffn_norm_gain(w: SyntheticM4Weights, layer: int) -> torch.Tensor:
 def dense_state_dict(w: SyntheticM4Weights, layer: int) -> dict:
     """M3 DenseMLP keys (gate_proj/up_proj/down_proj, HF [out, in])."""
     gate, up, down = w.ffn_expert(layer, "")
-    return {"gate_proj.weight": gate.T.contiguous(), "up_proj.weight": up.T.contiguous(), "down_proj.weight": down.T.contiguous()}
+    return {
+        "gate_proj.weight": gate.T.contiguous(),
+        "up_proj.weight": up.T.contiguous(),
+        "down_proj.weight": down.T.contiguous(),
+    }
 
 
 def moe_state_dict(w: SyntheticM4Weights, layer: int, cfg: M4Config) -> Mapping:

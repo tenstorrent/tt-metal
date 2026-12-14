@@ -21,7 +21,6 @@ s=1 exercises a 2-plane boundary, s=3 a 3-plane one.
 """
 
 import functools
-
 import os
 
 import pytest
@@ -29,16 +28,20 @@ import torch
 from loguru import logger
 
 import ttnn
-from m4ref import M4Config, M4Reference
 from models.common.utility_functions import comp_pcc, is_blackhole
 from models.demos.deepseek_v3_d_p.reference.deepseek_v3_config import DeepSeekV3Config
 from models.demos.deepseek_v3_d_p.tests.fabric_profiles import moe_fabric_payload, torus_y_device_params
-from models.demos.minimax_m4.tt.expert_bank import BankedSyntheticM4Weights
-from models.demos.minimax_m4.tt.runtime import (M4RuntimeConfig, TtM4PrefillRuntime, activation_planes,
-                                                allocate_runtime_caches)
+from models.demos.minimax_m4.reference import golden
+from models.demos.minimax_m4.reference.weights_source import load_config, load_weights
+from models.demos.minimax_m4.tt.runtime import (
+    M4RuntimeConfig,
+    TtM4PrefillRuntime,
+    activation_planes,
+    allocate_runtime_caches,
+)
 from models.demos.minimax_m4.tt.weights import index_perm, latent_perm
 
-SEED, USERS = 51, 2
+USERS = 2
 
 
 def _pcc(name, ref, got, bar=0.99):
@@ -59,12 +62,11 @@ class _Sink:
 
 @functools.lru_cache(maxsize=2)
 def _reference(num_layers: int, total: int, quant: str):
-    cfg = M4Config.load()
+    cfg = load_config()
     layers = range(num_layers)
-    wq = BankedSyntheticM4Weights(cfg, seed=SEED, layers=list(layers), quant=None if quant == "none" else quant)
+    wq = load_weights(cfg, layers=list(layers), expert_quant=None if quant == "none" else quant)
     tokens = torch.randint(0, cfg.vocab, (total,), generator=torch.Generator().manual_seed(87))
-    m = M4Reference(cfg, wq)
-    return tokens, m.forward_layers(m.embed(tokens), layers)[1]
+    return tokens, golden.forward_layers(cfg, wq, golden.embed(cfg, wq, tokens), layers)[1]
 
 
 @pytest.mark.parametrize("split", [None, 1, 3], ids=["1rank", "split1", "split3"])
@@ -84,11 +86,11 @@ def _reference(num_layers: int, total: int, quant: str):
 )
 @pytest.mark.skipif(not is_blackhole(), reason="Blackhole only")
 @pytest.mark.timeout(7200)
-def test_m4_runtime(mesh_device, device_params, num_layers, total, chunk, split):
-    cfg = M4Config.load()
+def test_m4_runtime(mesh_device, device_params, num_layers, total, chunk, split, m4_cfg, m4_threshold, m4_golden):
+    cfg = m4_cfg
     layers = range(num_layers)
     logger.info(f"layers {list(layers)}: moe {[l for l in layers if cfg.is_moe(l)]}")
-    w = BankedSyntheticM4Weights(cfg, seed=SEED, layers=list(layers))
+    w = load_weights(cfg, layers=list(layers))
     quant = os.getenv("M4_REF_EXPERT_QUANT", "bf4")
     tokens, ref = _reference(num_layers, total, quant)
     junk = torch.randint(0, cfg.vocab, (total,), generator=torch.Generator().manual_seed(3))
@@ -101,9 +103,17 @@ def test_m4_runtime(mesh_device, device_params, num_layers, total, chunk, split)
     bounds = [0, num_layers] if split is None else [0, split, num_layers]
     rts, cache_of = [], []
     for r, (a, b) in enumerate(zip(bounds, bounds[1:])):
-        rc = M4RuntimeConfig(num_layers=b - a, first_layer_idx=a, is_first_rank=r == 0, is_last_rank=b == num_layers,
-                             chunk_size=chunk, max_seq_len=max_seq, num_users=USERS,
-                             mesh_shape=tuple(mesh_device.shape), num_links=links)
+        rc = M4RuntimeConfig(
+            num_layers=b - a,
+            first_layer_idx=a,
+            is_first_rank=r == 0,
+            is_last_rank=b == num_layers,
+            chunk_size=chunk,
+            max_seq_len=max_seq,
+            num_users=USERS,
+            mesh_shape=tuple(mesh_device.shape),
+            num_links=links,
+        )
         rt = TtM4PrefillRuntime(mesh_device, cfg, w, rc, weight_cache_path=os.getenv("M4_WEIGHT_CACHE"))
         rts.append(rt)
         cache_of.append(allocate_runtime_caches(mesh_device, cfg, rc))
@@ -127,8 +137,9 @@ def test_m4_runtime(mesh_device, device_params, num_layers, total, chunk, split)
     for rt in rts:
         rt.set_layer_completion_sink(sink)
         rt.taps = {}
-    rows = lambda t: ttnn.to_torch(t, mesh_composer=ttnn.ConcatMesh2dToTensor(  # noqa: E731
-        mesh_device, mesh_device.shape, dims=(0, 1))).reshape(-1, t.shape[-1])
+    rows = lambda t: ttnn.to_torch(
+        t, mesh_composer=ttnn.ConcatMesh2dToTensor(mesh_device, mesh_device.shape, dims=(0, 1))  # noqa: E731
+    ).reshape(-1, t.shape[-1])
     dev_pre = {l: [] for l in layers}
     dev_out = {l: [] for l in layers}
     for k in range(total // chunk):
@@ -150,39 +161,42 @@ def test_m4_runtime(mesh_device, device_params, num_layers, total, chunk, split)
 
     inv = torch.argsort(latent_perm(cfg.head_dim, cfg.rotary_dim))
     ip = index_perm(cfg.idx_dim, cfg.idx_rotary_dim)
-    tf_model = M4Reference(cfg, BankedSyntheticM4Weights(cfg, seed=SEED, layers=list(layers),
-                                                        quant=None if quant == "none" else quant))
-    emb = tf_model.embed(tokens).bfloat16()
+    tf_w = load_weights(cfg, layers=list(layers), expert_quant=None if quant == "none" else quant)
+    emb = golden.embed(cfg, tf_w, tokens).bfloat16()
+    bar = m4_threshold("runtime.teacher_forced")
     bad = {}
     for l in layers:
         r = max(j for j in range(len(rts)) if bounds[j] <= l)
         lat, keys = rts[r].read_layer_cache(cache_of[r], 1, l - bounds[r], total)
         x_in = emb if l == 0 else dev_out[l - 1]
         q_src = cfg.query_source(l)
-        tf = tf_model.layer(l, x_in, None if q_src == l else dev_pre[q_src])  # teacher-forced on the device's input
+        tf = golden.teacher_forced_layer(
+            cfg, tf_w, l, x_in, None if q_src == l else dev_pre[q_src]
+        )  # teacher-forced on the device's input
         logger.info(f"--- L{l} ({'moe' if cfg.is_moe(l) else 'dense'}): teacher-forced (gated)")
         checks = {
-            "latent": _pcc(f"L{l} latent cache", tf.kv_rows, lat[:, inv]),
-            "keys": _pcc(f"L{l} key cache", tf.index_keys[:, ip], keys),
-            "pre_ffn": _pcc(f"L{l} pre-FFN", tf.pre_ffn, dev_pre[l]),
-            "out": _pcc(f"L{l} output", tf.out, dev_out[l]),
+            "latent": _pcc(f"L{l} latent cache", tf.kv_rows, lat[:, inv], bar),
+            "keys": _pcc(f"L{l} key cache", tf.index_keys[:, ip], keys, bar),
+            "pre_ffn": _pcc(f"L{l} pre-FFN", tf.pre_ffn, dev_pre[l], bar),
+            "out": _pcc(f"L{l} output", tf.out, dev_out[l], bar),
         }
-        _pcc(f"L{l} attention branch (pre-FFN - input; reported)", tf.pre_ffn.float() - x_in.float(),
-             dev_pre[l].float() - x_in.float())
+        _pcc(
+            f"L{l} attention branch (pre-FFN - input; reported)",
+            tf.pre_ffn.float() - x_in.float(),
+            dev_pre[l].float() - x_in.float(),
+        )
         agree = sum(set(a.tolist()) - {-1} == set(b.tolist()) - {-1} for a, b in zip(tf.block_ids, ref[l].block_ids))
-        logger.info(f"L{l} drift vs pure reference (reported): selection same-set tokens tf-vs-pure {agree / total:.3f}")
+        logger.info(
+            f"L{l} drift vs pure reference (reported): selection same-set tokens tf-vs-pure {agree / total:.3f}"
+        )
         _pcc(f"L{l} output vs pure reference stack (reported)", ref[l].out, dev_out[l])
         bad.update({f"L{l}.{k}": v[1] for k, v in checks.items() if not v[0]})
-        if l == 0:  # attribution: how much of the attention-branch error is E4M3 rounding (device RNE, m4ref truncates)?
-            import m4ref.model as mm
-
-            trunc = mm.e4m3_truncate
-            mm.e4m3_truncate = lambda t: t.to(torch.float8_e4m3fn).float()  # noqa: E731  round-to-nearest
-            try:
-                rne = tf_model.layer(0, x_in, None)
-            finally:
-                mm.e4m3_truncate = trunc
-            _pcc("L0 attention branch vs an RNE-latent reference (diagnostic)", rne.pre_ffn.float() - x_in.float(),
-                 dev_pre[0].float() - x_in.float())
+        rne = golden.layer_rne_latent(cfg, tf_w, 0, x_in, None) if l == 0 else None
+        if rne is not None:  # attribution: how much of the attention-branch error is E4M3 rounding (device RNE)?
+            _pcc(
+                "L0 attention branch vs an RNE-latent reference (diagnostic)",
+                rne.pre_ffn.float() - x_in.float(),
+                dev_pre[0].float() - x_in.float(),
+            )
             _pcc("L0 latent cache vs RNE latent (diagnostic)", rne.kv_rows, lat[:, inv])
     assert not bad, f"runtime L0-{num_layers - 1} split={split} failed: {bad}"

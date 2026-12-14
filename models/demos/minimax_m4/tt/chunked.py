@@ -39,11 +39,11 @@ import os
 from dataclasses import dataclass, field
 
 import torch
-from m4ref.model import rope_cos_sin
 
 import ttnn
 from models.demos.common.prefill.adapter import KvCaches
 from models.demos.deepseek_v3_d_p.utils.kv_cache_utils import init_kvpe_cache
+from models.demos.minimax_m4.reference.m4ref.model import rope_cos_sin
 
 from .attention import FORCED, SENTINEL, M4PrefillAttention, rope_rows
 from .expand import apply_block_mask, block_row_consts, expand_blocks, token_offsets
