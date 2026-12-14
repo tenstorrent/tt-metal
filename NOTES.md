@@ -40,3 +40,33 @@ A hanging job exits non-zero → broker resets and holds the box ~4 min. Then `F
 
 ## Jobs
 (none yet)
+
+## Update 05:33 PST 12-14 (coordinator, wins over the first spec)
+New order: (1) 33060df8d39f, MINIMAX_H3_AUDIO_T_SHARD=0 against the split on, about 12 cheap tries per arm
+(the voice encode alone after a reload, looped, male0 + female0, operation timeout 60 s; off arm first in a job);
+then the tip cfce12888e58 the same way. (2) off clean + on hangs = the cut is 2381a5e15bf: `FIRST hang repro`
+note, then land `audio_t_shard` False in the two 4x8 presets (key kept; CPU test that fails on base; same sequence
+clean on the head cold and warm; seconds of one voice clip; tell-first `ttp note --reply e507442db34a726d`;
+ttp push; serve file line 1; sulphur note). (3) op, program, chip, core with the split on by key. (4) off hangs
+too or nothing in 12 tries: `ROWS` note, prepare the preset change without landing, commit search.
+(5) hard cut of job 194's clip (read on host while a device job runs): `ROWS hard cut:`.
+54bc1bd94258 arm: from serving's records (6 clean jobs: 10992, 10993, 11005, 11007, two at 04:55 PST), no device job.
+Times told: first rows 06:15 PST, preset on ltx-rt 08:00 PST, op and chip 09:30 PST (`TIME hang:` note if missed).
+Order o932 (user msg 5875): `ttp obligation progress o932` at least every 2 h, `receipt` when checked.
+
+## Found 05:35-05:45 PST
+- Every voice is padded to 483200 samples (`pad_waveform_to_max_duration`): the device shapes are the same for male0
+  and the voices that rendered. The hang is intermittent or sequence dependent, not shape dependent.
+- Serving's inputs: /home/smarton/sulphur/ltx-server/tt-project/state/runs/33347/vr/in/{male0,female0,male1}.wav,
+  first.jpg, last.jpg, prompt.txt (read only).
+- Switch: `_audio_encoder_t_shard(preset)`; presets `"audio_t_shard": True` at pipeline_minimax_h3.py 629 and 656.
+- d30u08 lane has tree t1847/tree-33060df8d39f, build-a29b7b89691c, the LightX2V ref2v x1.0 resident cache.
+- Notes sent: tt-buddy 532d696aa76b1ea6; sulphur 052be0b0440b87c1; sulphur thread reply dc3f9462b9b72164.
+
+## Driver design (tt-project/t1891/drive1891.py, job1891.sh)
+One process per arm (off first). create_pipeline(warmup=False, lora), _prepare_transformer, _warm_audio_decode,
+_warm_vae_decode, _capture_audio(True) (9 kept traces), then tries: deallocate the voice encoder, reload, encode
+the padded wave under vae_ccl transient + _audio_ccl_transient; one row per try. A device timeout ends rc 6.
+
+## Next step
+Write the driver and job script, stage under /mnt/raid/smarton/fasth3-d30u08/t1891, lint, send through the kit.
