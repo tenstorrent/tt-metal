@@ -95,10 +95,10 @@ void run_kernel(RUNTIME_PARAMETERS params)
                 is_fp32_dest_acc_en,
                 BroadcastType::NONE,
                 false /* is_int_fpu_en */,
-                ckernel::PackMode::Default>(TILE_NUM_FACES, formats.math);
+                ckernel::PackMode::Default>(ckernel::make_tensor_shape_from_legacy(FACE_R_DIM, TILE_NUM_FACES), formats.math);
             _llk_math_wait_for_dest_available_<HW_DST_SYNC>();
             _llk_math_eltwise_unary_datacopy_wrapper_<DataCopyType::A2D, HW_DST_SYNC, is_fp32_dest_acc_en, BroadcastType::NONE, unpack_to_dest>(
-                0 /* dst_index */, formats.math, formats.math, TILE_NUM_FACES);
+                0 /* dst_index */, formats.math, formats.math, ckernel::make_tensor_shape_from_legacy(FACE_R_DIM, TILE_NUM_FACES));
             _llk_math_dest_section_done_<HW_DST_SYNC, is_fp32_dest_acc_en>();
             if constexpr (PERF_STAGE >= 1)
             {
