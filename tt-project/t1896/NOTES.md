@@ -232,3 +232,33 @@ Order from here (the device job first, it needs only the driver, the arm script 
   row 30 0.143752, row 74 0.067997.
 - Left: settle check h (or report it failed), rows note to ltx-rt-mac (`ttp note --reply 97119b03d94b1a0a`), the
   `ROWS voice control:` note, result.json with `no_push`.
+
+## 09:47 PST (task 1903, run 7425): check h diagnosed as a rig read, job a3 (D,R) launched to re-read it
+
+- Job a1's check h flag was False in all four arms. Cause, from code and a1's meta.json: the driver compared the
+  source table's 510 voice rows read from the mesh's FIRST device (`local_device_to_torch` stops at the first local
+  coordinate) with the voice projection read from the LAST device (`parts[-1]`). The projection segment
+  `[1,1,2432,1344]` is split by channel over the mesh (32 device tensors, 4 distinct digests x 8 devices), so the two
+  sides were different shards. A bf16 cast does not explain it (the projection files are bf16-exact).
+  a1's other h facts hold: table hash sham = D, R and Z differ from D. a1's rows.out keeps "7 of 8".
+- Fix (commit ea8972563fe4): drive1896.py hashes the projection and the table rows per device and compares the two
+  lists; the first-device table key keeps a1's meaning. New `h1896.py <a1 dump> <a3 dump>` links a3 to a1 (velocity
+  bytes, last-device projection, first-device table hash equal to a1's; table = projection on every device).
+  Local self test PASS after the change. Kit re-staged 09:41 PST: `STAGED 5271c65286085421` (11 files); on-box
+  collect rc 0 and selftest rc 0.
+- Job a3 = arms D,R (ledger 4 -> 6 of 6; a2 = R0,Z0 is not called for: R-Z audio 0.5378 against floor 1e-6).
+  Sender `tt-project/t1896/send-a3.sh` (commit 4fea0a11f82a) waits until no job of tasks 1891 / 1893 runs or waits on
+  the broker (at most 15 min, then rc 75, nothing sent), then `send.sh run yyz2-d30u08 1896 a3 570 ...`.
+  Launched 09:43 PST: `ttp detach --step none t1896-a3 --idle-ok ...`; log and rc:
+  `tt-project/state/runs/7425/t1896-a3.{log,rc}`. At 09:46 PST it waited behind broker job 264 of task 1891.
+  retry_when: `/home/smarton/fasth3/tt-metal/tt-project/harness/bin/ttp detach --check /home/smarton/fasth3/tt-metal/tt-project/state/runs/7425/t1896-a3.rc`
+- Library hashes on the box (`$T/build-a29b7b89691c/build_Release/lib`, sha256 first 16): libtt_metal.so
+  bbe81fce56340928, _ttnncpp.so cfa142c53decac7a, _ttnn.so 89cf6c9936df549a, libtt_stl.so 0e814f95dff1b5c6.
+- Next, in this order: (1) when the rc file exists: rc and broker job id from the log; rc 0:
+  `bin/fasth3-box-hours add yyz2-d30u08 1896 <seconds> "a3 check h re-read D,R"`; (2) on the box:
+  `cd $Q/cwd && nice -n 19 timeout 150 $T/venv/bin/python -I -B $Q/bin/h1896.py $Q/out/a1/dump $Q/out/a3/dump`;
+  (3) rows note to ltx-rt-mac (`ttp note --reply 97119b03d94b1a0a`, under 4,000 characters): a1 = broker job 259 rc 0
+  80 s kit 1cee2bcbd5c66c7a, pair rows per stream beside the floor, checks a-g pass, check h as it stands (a1 flag False
+  by the read, a3's per-device result), a2 not called for, both RULE hashes, paths, the two questions (number for an
+  'unexpectedly large' sham; number for a 'weak' R->Z); (4) `ttp note "ROWS voice control: ..."`; (5) result.json with
+  the rows in `message`, `no_push`, what task 1870's constructed CPU reference would still add (design L40).
