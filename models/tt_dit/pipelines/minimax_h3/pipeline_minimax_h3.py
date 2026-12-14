@@ -990,6 +990,10 @@ class MiniMaxH3Pipeline(PipelineAPIMixin):
     #: and the encoder T-sharded on the quad. False turns it off. Read when the residency table is filled.
     keep_audio_encoder: bool | None = None
     _audio_encoder_kept: bool = False  # what `_register_residency` made of it
+    #: Rows of a second, shorter condition-video upload buffer; None: the cap's alone. A request whose condition
+    #: rows fit sends and projects these rows instead of the cap's. The source-table rows from the stream's end to
+    #: the cap are never read (`_assembly_indices`), so the result is the same.
+    condition_video_short_rows: int | None = None
 
     def __init__(
         self,
@@ -1117,6 +1121,7 @@ class MiniMaxH3Pipeline(PipelineAPIMixin):
         self._tt_video = StateTensor()
         self._tt_audio = StateTensor()
         self._tt_cond_video = StateTensor()
+        self._tt_cond_video_short = StateTensor()
         self._tt_cond_audio = StateTensor()
         self._tt_video_out_idx = StateTensor()
         self._tt_audio_out_idx = StateTensor()
@@ -2354,6 +2359,13 @@ class MiniMaxH3Pipeline(PipelineAPIMixin):
                 f"{self.max_sequence_length}; shorten the request or deploy with a larger max_sequence_length"
             )
         return pad_to
+
+    def _condition_video_buffer(self, num_cond: int, cap: int) -> tuple[StateTensor, int]:
+        """The upload buffer of a request's condition-video rows and its row count."""
+        short = self.condition_video_short_rows
+        if short is not None and num_cond <= short < cap:
+            return self._tt_cond_video_short, short
+        return self._tt_cond_video, cap
 
     @staticmethod
     def _pad_host_rows(rows: torch.Tensor, capacity: int) -> torch.Tensor:
@@ -5131,7 +5143,10 @@ class MiniMaxH3Pipeline(PipelineAPIMixin):
             raise ValueError("the LCM step needs `sampler_noise`: torch's global generator is not the request's")
         # The table's programs at the pinned rows are not the pins': the first request `_balanced_pins_at` turns down
         # at a warm rung compiles them untraced, as a cold rung does, before `block_stack` captures its trace key.
-        warm = state.warm if rows_pins else state.warm_table
+        # So does the first request of a condition-video buffer: it binds the buffer and compiles its programs.
+        cond_video, cond_rows = self._condition_video_buffer(num_cond, caps.condition_video_rows)
+        cond_bound = cond_video.value is not None
+        warm = (state.warm if rows_pins else state.warm_table) and cond_bound
         traced = self.trace_denoise and warm
         if self.trace_denoise and not warm:
             self._release_traces_for_recapture()
@@ -5179,14 +5194,16 @@ class MiniMaxH3Pipeline(PipelineAPIMixin):
 
         prompt_device = ttnn.reshape(prompt_embeds, (1, 1, prompt_embeds.shape[1], prompt_embeds.shape[2]))
 
-        self._tt_cond_video.update(
-            self._pad_host_rows(video_rows[:num_cond], caps.condition_video_rows).reshape(
-                1, 1, caps.condition_video_rows, -1
-            ),
+        cond_video.update(
+            self._pad_host_rows(video_rows[:num_cond], cond_rows).reshape(1, 1, cond_rows, -1),
             traced=traced,
             dtype=ttnn.bfloat16,
             device=self.mesh_device,
         )
+        if self.trace_denoise and self.condition_video_short_rows is not None and not cond_bound:
+            # With two buffers the second's first traced request can follow the first's captures: the copy that
+            # request refreshes it with is compiled here, where the denoise traces are released.
+            ttnn.copy(cond_video.value, cond_video.value)
         if self.task == "ref2va":
             self._tt_cond_audio.update(
                 self._pad_host_rows(audio_rows[:num_cond_audio], caps.condition_audio_rows).reshape(
@@ -5210,7 +5227,8 @@ class MiniMaxH3Pipeline(PipelineAPIMixin):
                 transformer.prepare_static_sources(
                     prompt_1BLP=prompt_device,
                     prompt_len=l_len,
-                    condition_video_1BKC=self._tt_cond_video.value,
+                    condition_video_1BKC=cond_video.value,
+                    condition_video_cap=caps.condition_video_rows,
                     condition_audio_1BKC=self._tt_cond_audio.value if self.task == "ref2va" else None,
                     prompt_cap=caps.prompt,
                     traced=traced,

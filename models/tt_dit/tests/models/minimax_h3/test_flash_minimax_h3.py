@@ -904,3 +904,49 @@ def test_the_text_rung_73728_serves_only_the_10_s_request_it_was_measured_on(mon
     assert rungs(10, range(1, 344)) == [73728] * 342 + [76800]
     # 9 s reaches the rung's length only with its longest prompts, which no clip was rendered at.
     assert rungs(9, (2878, 2879, 3008)) == [71168, 76800, 76800]
+
+
+def test_flash_uploads_a_short_reference_at_its_short_rows():
+    short, cap = object(), object()
+    fake = SimpleNamespace(
+        _tt_cond_video=cap,
+        _tt_cond_video_short=short,
+        condition_video_short_rows=pf.MiniMaxH3FlashPipeline.condition_video_short_rows,
+    )
+
+    def pick(rows, cap_rows):
+        return pm.MiniMaxH3Pipeline._condition_video_buffer(fake, rows, cap_rows)
+
+    assert pick(3024, 149632) == (short, 8192)  # start + last + a sheet
+    assert pick(2016, 149632) == (short, 8192)  # start + last with a voice
+    assert pick(8193, 149632) == (cap, 149632)  # a video-clip reference
+    assert pick(2016, 2112) == (cap, 2112)  # the plain twin: its cap is below the short rows
+    fake.condition_video_short_rows = pm.MiniMaxH3Pipeline.condition_video_short_rows
+    assert pick(2016, 149632) == (cap, 149632)  # every other model
+
+
+def test_a_short_condition_stream_keeps_its_caps_rows_in_the_source_table(monkeypatch):
+    monkeypatch.setattr(ttnn, "to_layout", lambda tensor, layout: tensor)
+
+    def stream(rows):
+        return SimpleNamespace(shape=(1, 1, rows, 8))
+
+    fake = SimpleNamespace(
+        token_refiner=lambda rows, cu_window_seqlens: rows,
+        context_embedder=lambda rows: rows,
+        proj_in=lambda rows: rows,
+        audio_proj_in=lambda rows: rows,
+        _pending_prefix=None,
+    )
+    tm.MiniMaxH3Transformer3DModel.prepare_static_sources(
+        fake,
+        prompt_1BLP=stream(2048),
+        prompt_len=2048,
+        condition_video_1BKC=stream(8192),
+        condition_audio_1BKC=stream(2432),
+        prompt_cap=2048,
+        condition_video_cap=149632,
+        traced=True,
+    )
+    assert [at for _, at in fake._pending_prefix] == [0, 2048, 2048 + 149632]
+    assert fake._static_prefix_rows == 2048 + 149632 + 2432
