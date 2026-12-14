@@ -47,7 +47,7 @@ void kernel_main() {
     constexpr uint32_t packet_bytes = packet_pages * page_bytes;
     PaddedRows rows{};
     if constexpr (skip_padding) {
-        rows = read_padded_rows(padding_args, get_write_ptr(CB_PADDING_SCRATCH) + PADDING_SCRATCH_WRITER_OFFSET);
+        rows = read_padded_rows(padding_args, get_write_ptr(CB_PADDING_SCRATCH) + kWriterOffset);
     }
     if (sends) {
         // (the fabric connection's args - the block's last three: runtime args too, kept from index 0; their eth

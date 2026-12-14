@@ -133,7 +133,9 @@ struct TailAllToAllPlan {
     TailSchedule schedule;
     uint32_t slots = 0;
     uint32_t ready_words() const { return (geometry.tp_size + 3u) / 4u * 4u; }
-    uint32_t staging_pages() const { return moe_tail_all_to_all::kPacketSlots * (geometry.pages_per_run + 1); }
+    uint32_t staging_pages() const {
+        return moe_tail_all_to_all::kPacketSlots * (geometry.pages_per_run + moe_tail_all_to_all::kHeaderPages);
+    }
 
     // port core of (chip, direction, link); only directions with a neighbour
     std::map<ChipCoord, RowPorts> chip_ports;
@@ -202,9 +204,9 @@ struct TailEnginePlan {
     // packet still has the model's payload limit. Staging rounds up to whole pages.
     uint32_t transport_mask = 0;
     uint32_t landed_group_columns = kLandedGroupColumns;
-    uint32_t poll_bytes() const { return (1 + geometry.engine_columns) * 16; }
+    uint32_t poll_bytes() const { return (1 + geometry.engine_columns) * moe_tail_transport::kStepWordBytes; }
     uint32_t staging_pages() const {
-        return moe_tail_transport::kStagingPackets * (transport_mask ? 4 : tiles_per_packet);
+        return moe_tail_transport::kStagingPackets * moe_tail_transport::packet_pages(transport_mask, tiles_per_packet);
     }
     uint32_t resident_blocks = 1;  // independent landing windows on both engine and ports
 

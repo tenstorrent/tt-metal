@@ -10,11 +10,6 @@
 #include <cstdint>
 #include "ttnn/cpp/ttnn/operations/experimental/moe_block/moe_tail/device/kernels/all_to_all/config.hpp"
 
-// CB_PADDING_SCRATCH has separate metadata slots for reader and writer. Workers also
-// keep a zero tile here. CB_LIVE_ROW_TILES carries the mask to compute independently.
-constexpr uint32_t PADDING_SCRATCH_WRITER_OFFSET = 256;
-constexpr uint32_t PADDING_SCRATCH_ZERO_TILE_OFFSET = 512;
-
 template <bool skip_padding>
 FORCE_INLINE bool row_tile_is_live(uint64_t live_mask, uint32_t row_tile) {
     if constexpr (skip_padding) {

@@ -25,5 +25,12 @@ inline constexpr uint32_t kPaddingArgs = 7;
 inline constexpr uint32_t kArrivalIncrementEvery = 8;
 inline constexpr uint32_t kMaxPortDestinations = 8;
 inline constexpr uint32_t kFlushRuns = 8;
+inline constexpr uint32_t kHeaderPages = 1;
+
+// Separate metadata slots for reader and writer precede the worker's zero tile.
+inline constexpr uint32_t kScratchPageBytes = 128;
+inline constexpr uint32_t kWriterOffset = 2 * kScratchPageBytes;
+inline constexpr uint32_t kZeroTileOffset = 2 * kWriterOffset;
+
 inline constexpr uint32_t kPacketSlots = 2 * kFlushRuns;
 }  // namespace moe_tail_all_to_all

@@ -89,8 +89,8 @@ struct GatherReader {
         // each panel's counters on its first nonempty share.
         const uint32_t share = moe_block_args::arg(share_k_ranges + 2 * column);
         // Each relay starts partway through one of the two panels.
-        const bool start = paired           ? share % 14 == 0
-                           : finish_workers ? (share == 0 || share == 28)
+        const bool start = paired           ? share % (2 * transport::kShareTiles) == 0
+                           : finish_workers ? (share == 0 || share == transport::kPanelTiles)
                                             : column == first_column;
         if (offset == 0 && start && !paired) {
             const uint32_t end = finish_workers && share == 0 ? engine_columns / 2 : end_column;

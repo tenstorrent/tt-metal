@@ -29,6 +29,24 @@ enum : uint8_t {
 };
 }  // namespace engine_cb
 
+// The lead releases the block gate after all workers clear their words or
+// finish the previous window. The weight gate delays DRAM bursts until the
+// first input reads complete. W_LOADED_SEM holds one bit per weight range
+// when the multicast does not use a linked ready flag.
+namespace engine_semaphore {
+enum : uint32_t {
+    PARTNER_EXCHANGE_SEM,
+    W_LOADED_SEM,
+    W_GATE_COUNT_SEM,
+    W_GATE_GO_SEM,
+    BLOCK_GATE_COUNT_SEM,
+    BLOCK_GATE_GO_SEM,
+    FINISH_BASE_SEM,
+    FINISH_CREDIT_SEM,
+};
+enum : uint32_t { PORT_READER_GO_SEM, PORT_WRITER_GO_SEM };
+}  // namespace engine_semaphore
+
 namespace moe_tail_finish {
 // Each K half sends six FP32 partials and a sum. The second group
 // uses only five partials but keeps the same slot size.
@@ -36,8 +54,8 @@ inline constexpr uint32_t groups = 2;
 inline constexpr uint32_t slot_tiles = 3;
 inline constexpr uint32_t partials = 2 * slot_tiles;
 inline constexpr uint32_t half_pages = partials + 1;
-inline constexpr uint32_t address_sem = 4;  // follows the four arrival counters
+inline constexpr uint32_t address_sem = 2 * groups;  // follows the four arrival counters
 constexpr uint32_t tiles(uint32_t group, uint32_t half) { return group && half ? slot_tiles - 1 : slot_tiles; }
 inline constexpr uint32_t group_pages = 2 * half_pages;
-inline constexpr uint32_t buffer_pages = 24;  // four six-tile groups for each BF16 buffer
+inline constexpr uint32_t buffer_pages = 4 * partials;  // four six-tile groups for each BF16 buffer
 }  // namespace moe_tail_finish

@@ -31,33 +31,23 @@ constexpr uint32_t latent_tiles = get_named_compile_time_arg_val(moe_tail_named_
 constexpr uint32_t exchange_tiles = get_named_compile_time_arg_val(moe_tail_named_args::kExchangeTiles);
 constexpr uint32_t num_pairs = get_named_compile_time_arg_val(moe_tail_named_args::kNumPairs);
 
-// The lead releases the block gate after all workers clear their words or
-// finish the previous window. The weight gate delays DRAM bursts until the
-// first input reads complete. W_LOADED_SEM holds one bit per weight range
-// when the multicast does not use a linked ready flag.
-constexpr uint32_t PARTNER_EXCHANGE_SEM = 0, W_LOADED_SEM = 1, W_GATE_COUNT_SEM = 2, W_GATE_GO_SEM = 3,
-                   BLOCK_GATE_COUNT_SEM = 4, BLOCK_GATE_GO_SEM = 5;
-// Output worker protocol. Engine semaphores hold the receive address and the
-// number of slots returned by the helper. Helper semaphores 0..3 count arrivals.
-constexpr uint32_t FINISH_BASE_SEM = 6, FINISH_CREDIT_SEM = 7;
-constexpr uint32_t PORT_READER_GO_SEM = 0, PORT_WRITER_GO_SEM = 1;
-
 // A landing window starts with one counter per step for landed shares,
 // then one per step for square arrivals. Four local control words precede
 // the per-step, per-column arrival flags. NoC words are 16-byte aligned.
-constexpr uint32_t STEP_WORD_BYTES = moe_tail_transport::kStepWordBytes;
-constexpr uint32_t STEP_WORDS_BYTES = moe_tail_transport::step_words_bytes(max_steps, engine_columns);
+constexpr uint32_t STEP_WORD_BYTES = transport::kStepWordBytes;
+constexpr uint32_t STEP_WORDS_BYTES = transport::step_words_bytes(max_steps, engine_columns);
 FORCE_INLINE uint32_t step_word_offset(uint32_t kind, uint32_t step) {
     return STEP_WORD_BYTES * (kind * max_steps + step);
 }
 FORCE_INLINE uint32_t share_word_offset(uint32_t step, uint32_t column) {
-    return STEP_WORD_BYTES * (2 * max_steps + 4 + step * engine_columns + column);
+    return STEP_WORD_BYTES * (transport::share_word_base(max_steps) + step * engine_columns + column);
 }
 constexpr uint32_t STEP_LANDED = 0, STEP_SQUARES = 1, STEP_SHARES = 2;
 constexpr uint32_t SUM_READY_SLOT = 1, INPUT_READY_SLOT = 2, BLOCK_GO_SLOT = 3;
 
 #if defined(ARCH_BLACKHOLE)
-constexpr bool dual_noc_input = num_chunks == 4 && num_pairs == 5 && engine_columns == 11 && k_half_tiles == 56 &&
+constexpr bool dual_noc_input = num_chunks == 4 && num_pairs == transport::kPairs &&
+                                engine_columns == transport::kColumns && k_half_tiles == transport::kHalfTiles &&
                                 exchange_tiles == 4 && ring_slots >= 3 && (max_steps == 4 || max_steps == 8) &&
                                 row_tiles_per_chunk * num_chunks == max_steps * num_pairs &&
                                 row_blocks == resident_blocks;
@@ -67,12 +57,12 @@ constexpr bool dual_noc_input = false;
 
 // First-block reads use the two NoCs on disjoint row ranges. On the
 // four-step layout, reverse the 6/26 split between K panels to balance traffic.
-constexpr bool split_input =
-    dual_noc_input && moe_tail_transport::is_short_projection(transport_mask, row_blocks, max_steps);
+constexpr bool split_input = dual_noc_input && transport::is_short_projection(transport_mask, row_blocks, max_steps);
 constexpr uint32_t tile_height = tt::constants::TILE_HEIGHT;
 FORCE_INLINE uint32_t reader_rows(uint32_t first, uint32_t pair) {
     if constexpr (split_input) {
-        return first < k_half_tiles / 2 ? 6 : tile_height - 6;
+        constexpr uint32_t light_rows = 6;  // Tuned on the Blackhole TP4 ring.
+        return first < k_half_tiles / 2 ? light_rows : tile_height - light_rows;
     }
     return dual_noc_input && (first >= k_half_tiles / 2 || (pipeline_blocks && pair == 0)) ? 0 : tile_height;
 }
@@ -107,9 +97,10 @@ FORCE_INLINE volatile tt_l1_ptr uint32_t* semaphore(uint32_t id) {
 // Use their first three steps for five independent, aligned weight flags. The
 // reader clears the words before the start gate. No flag is reused within a call.
 constexpr bool linked_weights = dual_noc_input && transport_mask != 0;
+static_assert(!linked_weights || 2 * max_steps >= num_pairs);
 FORCE_INLINE volatile tt_l1_ptr uint32_t* weight_flag(uint32_t words, uint32_t part) {
     return reinterpret_cast<volatile tt_l1_ptr uint32_t*>(
-        words + share_word_offset(part / 2, (finish_workers ? 2 : 0) + (part % 2) * 5));
+        words + share_word_offset(part / 2, transport::weight_flag_column(transport_mask, part)));
 }
 FORCE_INLINE bool weight_ready(uint32_t words, uint32_t part) {
     if constexpr (linked_weights) {
@@ -124,14 +115,14 @@ FORCE_INLINE uint32_t step_row_tile(uint32_t step, uint32_t pair) { return step 
 // Only landing data, its ready counter and the corresponding tensor rows
 // use this index. Ring credits and the exchange advance in compute order.
 constexpr uint32_t landing_step(uint32_t step, bool split_packets, uint32_t pair) {
-    if (!split_packets || num_pairs != 5 || num_chunks != 4) {
+    if (!split_packets || num_pairs != transport::kPairs || num_chunks != 4) {
         return step;
     }
-    if (max_steps == 4 && row_tiles_per_chunk == 5 && pair == 4) {
+    if (max_steps == 4 && row_tiles_per_chunk == num_pairs && pair + 1 == num_pairs) {
         // The backward port sends pair four second. Take that neighbor first.
         return step == 1 ? 2 : (step == 2 ? 1 : step);
     }
-    if (max_steps == 8 && row_tiles_per_chunk == 10) {
+    if (max_steps == 8 && row_tiles_per_chunk == 2 * num_pairs) {
         // Take the first row from both neighbors before either second row.
         return step == 3 ? 4 : (step == 4 ? 3 : step);
     }
