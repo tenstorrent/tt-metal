@@ -146,6 +146,49 @@ def test_dfly_block_inputs():
     assert accepted_drafts([1, 2, 3], [1, 2, 4]) == 2 and accepted_drafts([1, 2], [1]) == 1
 
 
+def test_dfly_official_check_fails_on_a_differing_draft():
+    from models.demos.deepseek_v3_d_p.reference.hy4.dfly_official_check import exit_status
+
+    row = {"drafts_equal": True, "logits_max_abs_diff": 1e-4}
+    assert exit_status({"goldens": {"a": [row, row], "b": [row]}}) == 0
+    assert exit_status({"goldens": {"a": [row], "b": [dict(row, drafts_equal=False)]}}) == 1
+    assert exit_status({"goldens": {}}) == 1  # nothing checked is not a pass
+
+
+def test_dfly_acceptance_mean_counts_complete_steps_only():
+    from models.demos.deepseek_v3_d_p.reference.hy4.dfly import acceptance_summary
+
+    steps = [
+        {"accepted": 2, "target_tokens_complete": True},
+        {"accepted": 4, "target_tokens_complete": True},
+        {"accepted": 0, "target_tokens_complete": False},  # the golden ends inside this block: a lower bound
+    ]
+    a = acceptance_summary(steps)
+    assert a == {"per_step": [2, 4, 0], "complete": 2, "truncated": 1, "mean_complete": 3.0}
+    assert acceptance_summary(steps[2:])["mean_complete"] is None
+
+
+def test_dfly_golden_refuses_a_decode_golden_of_another_checkpoint(expect_error):
+    from models.demos.deepseek_v3_d_p.reference.hy4.dfly import check_same_checkpoint
+
+    hy4 = {
+        "model_family": "hy4",
+        "model_type": "hy_v4_vl",
+        "precision": "bf16",
+        "index_total_size": 10,
+        "revision": "a",
+    }
+    check_same_checkpoint({"stamp": {"checkpoint": dict(hy4, path="/elsewhere")}}, hy4)
+    check_same_checkpoint({"stamp": {"checkpoint": dict(hy4, revision=None)}}, hy4)  # a revision not recorded
+    preview = dict(hy4, model_family="hy4_preview", model_type="hy_v4", index_total_size=9)
+    with expect_error(ValueError, "another checkpoint"):
+        check_same_checkpoint({"stamp": {"checkpoint": preview}}, hy4)
+    with expect_error(ValueError, "another checkpoint"):
+        check_same_checkpoint({"stamp": {"checkpoint": dict(hy4, revision="b")}}, hy4)
+    with expect_error(ValueError, "no checkpoint stamp"):
+        check_same_checkpoint({}, hy4)
+
+
 def test_dfly_history_must_precede_anchor(expect_error):
     ref = Hy4DFlyReference(_tiny_weights(TINY), TINY)
     st = _tiny_state(TINY, anchor=40)

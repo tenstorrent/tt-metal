@@ -347,6 +347,40 @@ def dfly_golden_name(decode_file: Path, block_size: int) -> str:
     return stem.replace("hy4_decode_", "hy4_dfly_") + f"_W{block_size}.pt"
 
 
+def acceptance_summary(steps) -> dict:
+    """Accepted drafts per step of a DFly2 golden, and their mean over the COMPLETE steps only: a step near the end
+    of the decode golden has fewer than ``W - 1`` target tokens (``target_tokens_complete`` False), so its count is a
+    lower bound, not an acceptance."""
+    per_step = [int(r["accepted"]) for r in steps]
+    full = [int(r["accepted"]) for r in steps if r["target_tokens_complete"]]
+    return {
+        "per_step": per_step,
+        "complete": len(full),
+        "truncated": len(per_step) - len(full),
+        "mean_complete": sum(full) / len(full) if full else None,
+    }
+
+
+# What must agree between the checkpoint the drafter's weights come from and the one the decode golden was made from.
+_SAME_CHECKPOINT_KEYS = ("model_family", "model_type", "precision", "index_total_size")
+
+
+def check_same_checkpoint(decode_meta: dict, ckpt_stamp: dict) -> None:
+    """Refuse a decode golden that is not from the drafter's checkpoint (its ``stamp.checkpoint`` against
+    ``Hy4Checkpoint.stamp()``): a preview decode golden read with Hy4's drafter weights would otherwise write a golden
+    stamped as Hy4's. An unstamped decode golden is refused too (every Hy4 decode golden is stamped). The revisions
+    must agree when both are known."""
+    found = (decode_meta.get("stamp") or {}).get("checkpoint")
+    if not found:
+        raise ValueError("the decode golden carries no checkpoint stamp: cannot tell which checkpoint it is from")
+    keys = list(_SAME_CHECKPOINT_KEYS)
+    if found.get("revision") and ckpt_stamp.get("revision"):
+        keys.append("revision")
+    diff = {k: (found.get(k), ckpt_stamp.get(k)) for k in keys if found.get(k) != ckpt_stamp.get(k)}
+    if diff:
+        raise ValueError(f"the decode golden is from another checkpoint than the drafter's weights: {diff}")
+
+
 def record_dfly_golden(
     ckpt, decode_file, out_dir, *, block_size: int | None = None, steps=None, repo_id=None, revision=None
 ) -> Path:
@@ -358,6 +392,7 @@ def record_dfly_golden(
     W = block_size or dims.block_size
     golden = load_golden(decode_file)
     assert golden["meta"]["num_layers"] == 78, "the drafter reads layers 61..77: needs a 78-layer decode golden"
+    check_same_checkpoint(golden["meta"], ckpt.stamp(repo_id, revision))
     N, T = golden["meta"]["prompt_len"], golden["meta"]["steps"]
     ids = golden["input_ids"]
     ref = Hy4DFlyReference(load_dfly_weights(ckpt, dims), dims)
@@ -444,8 +479,13 @@ def main(argv=None) -> int:
             ckpt, f, args.out, block_size=args.block_size, repo_id=args.hf_repo_id, revision=args.hf_revision
         )
         g = torch.load(out, weights_only=False)
-        acc = [r["accepted"] for r in g["steps"]]
-        print(f"{out}: {out.stat().st_size / 1e6:.1f} MB, accepted per step {acc}, mean {sum(acc) / len(acc):.2f}")
+        acc = acceptance_summary(g["steps"])
+        mean = "n/a (no complete step)" if acc["mean_complete"] is None else f"{acc['mean_complete']:.2f}"
+        print(
+            f"{out}: {out.stat().st_size / 1e6:.1f} MB, accepted per step {acc['per_step']}, mean over the "
+            f"{acc['complete']} complete steps {mean} ({acc['truncated']} steps whose targets the golden cuts short "
+            f"left out: their counts are lower bounds)"
+        )
         print(json.dumps({"seconds": g["meta"]["seconds"]}))
     return 0
 
