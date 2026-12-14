@@ -333,18 +333,20 @@ ttnn::Tensor reshape_rm(
         memory_config,
         sub_core_grid);
 }
-// A tiled reshape that keeps the last dim runs natively on
-// ReshapeViewTiledRowsProgramFactory. Its kernels take the shapes as runtime
-// args, so they compile once for every shape, and it keeps no page map.
-// Codegen's tile-rows program compiles per shape, so routing leaves these calls
-// to native. reshape_tiled asserts that each of them reaches that factory after
-// the squeeze to rank 3.
-static bool native_takes_row_factory(const ttnn::Tensor& tensor, const ttnn::Shape& logical_shape) {
+// With TileReshapeMapMode::RUNTIME_ROWS, a tiled reshape that keeps the last
+// dim runs natively on ReshapeViewTiledRowsProgramFactory. Its kernels take the
+// shapes as runtime args, so they compile once for every shape, and it keeps no
+// page map. Codegen's tile-rows program compiles per shape, so routing leaves
+// these calls to native. reshape_tiled asserts that each of them reaches that
+// factory after the squeeze to rank 3. Without the mode, routing and the native
+// factories are as before the row factory.
+static bool native_takes_row_factory(
+    const ttnn::Tensor& tensor, const ttnn::Shape& logical_shape, const bool runtime_rows) {
     const auto dtype = tensor.dtype();
     const bool native_dtype = dtype == DataType::BFLOAT16 || dtype == DataType::FLOAT32 || dtype == DataType::INT32 ||
                               dtype == DataType::UINT32 || is_block_float(dtype);
     const auto& in = tensor.logical_shape();
-    return native_dtype && ttnn::prim::reshape_tiled_rows_layout(tensor) && logical_shape.rank() >= 2 &&
+    return runtime_rows && native_dtype && ttnn::prim::reshape_tiled_rows_layout(tensor) && logical_shape.rank() >= 2 &&
            in[-1] == logical_shape[-1] && in[-2] != 0 && logical_shape[-2] != 0;
 }
 }  // namespace detail
@@ -426,7 +428,7 @@ ttnn::Tensor reshape_tiled(
     const auto input_padded_shape_3d = compute_padded_shape(input_tensor_shape_3d);
     auto tensor3d = PerformView(tensor, input_tensor_shape_3d, input_padded_shape_3d);
     TT_ASSERT(
-        !detail::native_takes_row_factory(tensor, logical_shape) ||
+        !detail::native_takes_row_factory(tensor, logical_shape, runtime_rows) ||
             ttnn::prim::reshape_view_tiled_keeps_last_dim(tensor3d, requested_shape_3d, requested_padded_shape_3d),
         "A reshape routed to native for the row factory would take the page-map factory");
 
@@ -611,9 +613,10 @@ std::optional<reshape_codegen::LaunchPlan> routed_codegen_plan(
     const ttnn::Shape& padded_shape,
     const std::optional<PadValue>& pad_value,
     const MemoryConfig& mem_config,
-    const std::optional<CoreRangeSet>& sub_core_grid) {
+    const std::optional<CoreRangeSet>& sub_core_grid,
+    const bool runtime_rows) {
     if (!operations::data_movement::codegen_supported_on_arch(tensor) ||
-        native_takes_row_factory(tensor, logical_shape) ||
+        native_takes_row_factory(tensor, logical_shape, runtime_rows) ||
         reshape_codegen::call_contract_violation(tensor, logical_shape, padded_shape, pad_value) != nullptr) {
         return std::nullopt;
     }
@@ -807,8 +810,14 @@ ttnn::Tensor reshape_dispatch(
             tensor, logical_shape, padded_shape, tile_first_dim, tile_second_dim);
     }
     if (impl == ReshapeImpl::ROUTED) {
-        if (auto plan =
-                routed_codegen_plan(tensor, logical_shape, padded_shape, pad_value, mem_config, sub_core_grid)) {
+        if (auto plan = routed_codegen_plan(
+                tensor,
+                logical_shape,
+                padded_shape,
+                pad_value,
+                mem_config,
+                sub_core_grid,
+                reshape_map_mode == TileReshapeMapMode::RUNTIME_ROWS)) {
             return ttnn::prim::reshape_codegen(tensor, logical_shape, mem_config, sub_core_grid, std::move(*plan));
         }
     }

@@ -27,8 +27,9 @@ struct ReshapeViewTiledProgramFactory {
 // output tile takes from the shapes, passed as runtime args, so it needs no
 // host-built page map and no DRAM for one. For interleaved tensors its
 // binaries do not depend on the shapes; a sharded tensor's accessor compiles
-// its shard shape in. reshape.cpp's native_takes_row_factory keeps the calls
-// this accepts away from codegen; both use reshape_tiled_rows_layout.
+// its shard shape in. It runs only with TileReshapeMapMode::RUNTIME_ROWS.
+// reshape.cpp's native_takes_row_factory keeps the calls this accepts away from
+// codegen; both use reshape_tiled_rows_layout.
 bool reshape_view_tiled_keeps_last_dim(const ReshapeViewParams& operation_attributes, const Tensor& input);
 bool reshape_view_tiled_keeps_last_dim(
     const Tensor& input, const ttnn::Shape& output_shape, const ttnn::Shape& output_padded_shape);
