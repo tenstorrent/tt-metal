@@ -19,3 +19,19 @@ Measure and notes only. no_push. Rule: RULE-fl.txt (committed before any clip).
 2. Stage /mnt/raid/smarton/fasth3-d30u08/t1857 (job.env, scripts, in-A).
 3. Send cell A-fl: ttp detach a1857 --idle-ok "waits on the yyz2-d30u08 broker" -- send.sh run yyz2-d30u08 1857 afl 570 ...
 4. Read cell A, apply the stop rule, then cell B.
+
+## State at 23:45 PST 12-13 (after the reads; nothing sent yet)
+- Box: yyz2-d30u08 (lane T=/mnt/raid/smarton/fasth3-d30u08). Both arms' device weights are there (4-step x1.0, 8-step x0.7),
+  both adapter files in $T/models/lightx2v-h3-turbo, scene A inputs in $T/t1810/in (first.png last.png prompt.txt sheet.png).
+- Driver plan: tt-project/t1857/drive1857.py = drive1831.py patched (env T1857_*, T1857_CELL = A-fl / B-start / B-fl,
+  arms tw and s7, last picture anchored 'last' with N_ANCHOR 2 on -fl cells, event times, chip clock from
+  /sys/class/tenstorrent/*/tt_aiclk, per-frame d(n), look frames 218/226/234/240 added).
+- Box script plan: tt-project/t1857/box1857.sh <cell> = jobb1831.sh's env block run twice (tw, then s7) in one broker job
+  under the kit's job.sh (templates/broker-box/send.sh run yyz2-d30u08 1857 <tag> 570 ...), no lock of its own.
+- Clips stay on the box (raw copies run 1 MB/s): a CPU post step on the box encodes colour + difference videos with PyAV
+  (venv has av 17.1.0) and computes still-area flicker (h3_clip_measures.still_flicker in the tree there); only small
+  files come back.
+- Scene B candidate: old-town street, /home/smarton/fasth3/data/t1070/fixture/{first,last}.png, prompt = video_prompt of
+  case.json there. No sheet of its own exists: build one in sheet1789.py's form (ginger cat panels + street panels).
+- Next: write the two scripts, killscan, `ttp machines change list yyz2-d30u08`, stage $T/t1857 (job.env, scripts, in-A),
+  send cell A-fl (tag afl) detached, then hand off waiting on `send.sh probe yyz2-d30u08 1857 afl`.
