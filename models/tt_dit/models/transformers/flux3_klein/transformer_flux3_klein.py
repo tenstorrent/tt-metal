@@ -17,7 +17,7 @@ from ....layers.linear import ColParallelLinear, Linear, prepare_chunked_linear_
 from ....layers.module import Module, ModuleList
 from ....layers.normalization import DistributedLayerNorm
 from ....parallel.config import DiTParallelConfig
-from ....parallel.manager import CCLManager
+from ....parallel.manager import CCLManager, CCLOp
 from ....utils import tensor
 from ....utils.matmul import (
     FusedMMRSConfig,
@@ -29,7 +29,7 @@ from ....utils.matmul import (
     register_shape_configs,
 )
 from ....utils.substate import rename_substate
-from .transformer_block_flux3_klein import HIDDEN, PAIR_PROJ_OUT_MMRS_CONFIGS, Flux3KleinTransformerBlock
+from .transformer_block_flux3_klein import HIDDEN, Flux3KleinTransformerBlock
 
 MODES = ("image", "image_cond", "text")
 IN_CHANNELS = {"image": 128, "image_cond": 128, "text": 20480}
@@ -463,14 +463,11 @@ class Flux3KleinEarlyStacks(Module):
         linear1: bool,
     ) -> None:
         super().__init__()
-        # the fused proj_out (TP ring, or a TP pair's fused path) returns its persistent reduce-scatter buffer: the
-        # stacks' outputs are deallocated after the join, so they hand back a copy; an unfused proj_out's output is
-        # returned as is
-        tp = parallel_config.tensor_parallel
-        split = (parallel_config.sequence_parallel.factor, tp.factor)
-        self._fused_proj_out = (
-            ccl_manager.axis_topology(tp.mesh_axis) == ttnn.Topology.Ring or split in PAIR_PROJ_OUT_MMRS_CONFIGS
-        )
+        # the fused proj_out (its reduce-scatter runs Ring, a TP pair's included) returns its persistent reduce-scatter
+        # buffer: the stacks' outputs are deallocated after the join, so they hand back a copy; an unfused proj_out's
+        # output is returned as is
+        tp_axis = parallel_config.tensor_parallel.mesh_axis
+        self._fused_proj_out = ccl_manager.get_topology(tp_axis, CCLOp.REDUCE_SCATTER) == ttnn.Topology.Ring
         for mode in MODES:
             setattr(
                 self,

@@ -577,6 +577,7 @@ from ttnn.operations.ccl import (
     Topology,
     get_usable_topology,
     get_num_links,
+    get_axis_topology,
     DispatchAlgorithm,
     WorkerMode,
     MMSignalAggregatorMode,

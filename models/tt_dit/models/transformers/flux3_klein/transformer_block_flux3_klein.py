@@ -14,7 +14,7 @@ from ....layers.linear import ColParallelLinear, RowParallelLinear
 from ....layers.module import Module
 from ....layers.normalization import DistributedLayerNorm
 from ....parallel.config import DiTParallelConfig
-from ....parallel.manager import CCLManager
+from ....parallel.manager import CCLManager, CCLOp
 from ....utils.matmul import FusedMMRSConfig, agmm_shape_configs, get_agmm_config
 from ....utils.tensor import prepare_weight_for_concatenated_input
 
@@ -177,7 +177,7 @@ class Flux3KleinTransformerBlock(Module):
         linear1: bool = False,
     ) -> None:
         super().__init__()
-        tp_ring = ccl_manager.axis_topology(parallel_config.tensor_parallel.mesh_axis) == ttnn.Topology.Ring
+        tp_ring = ccl_manager.get_topology(parallel_config.tensor_parallel.mesh_axis) == ttnn.Topology.Ring
         if linear1 and (is_fsdp or not tp_ring):
             raise ValueError("linear1 needs a ring TP axis and resident (non-FSDP) weights")
         if linear1 and device.compute_with_storage_grid_size().y < LINEAR1_N_CORES:
@@ -341,7 +341,7 @@ class Flux3KleinTransformerBlock(Module):
                 ),
                 multi_device_global_semaphore=self._ccl_manager.get_ag_ping_pong_semaphore(tp.mesh_axis),
                 num_links=self._ccl_manager.num_links,
-                topology=self._ccl_manager.axis_topology(tp.mesh_axis),
+                topology=self._ccl_manager.get_topology(tp.mesh_axis),
                 cluster_axis=tp.mesh_axis,
                 barrier_semaphore=None,
                 force_transpose=True,
@@ -438,7 +438,7 @@ class Flux3KleinTransformerBlock(Module):
             # MLP-in's all-gather now runs before the attention: restore a TP sync point before proj_out's
             # reduce-scatter writes into its peers
             self._tp_barrier()
-            return self.proj_out.forward_fused_addcmul([attn, mlp], x, gate, scalar=1.0)
+            return self._proj_out_addcmul(attn, mlp, x, gate)
         blocks = self._gather_once_blocks(rows)
         if blocks is not None:
             q, k, v, mlp = self._gather_once_qkv_mlp(x_norm, blocks)
@@ -458,12 +458,12 @@ class Flux3KleinTransformerBlock(Module):
                 use_heuristic_mmcfg=True,
                 core_grid=Attention.get_core_grid(x_norm.shape[-2], self._mesh_device.compute_with_storage_grid_size()),
             )
-        if self._ccl_manager.axis_topology(self._parallel_config.tensor_parallel.mesh_axis) == ttnn.Topology.Ring:
-            return self.proj_out.forward_fused_addcmul([attn, mlp], x, gate, scalar=1.0)
-        pair_config = self.pair_proj_out_mmrs_config
-        if pair_config is not None:
+        return self._proj_out_addcmul(attn, mlp, x, gate)
+
+    def _proj_out_addcmul(self, attn: ttnn.Tensor, mlp: ttnn.Tensor, x: ttnn.Tensor, gate: ttnn.Tensor) -> ttnn.Tensor:
+        if self._ccl_manager.get_topology(self.proj_out.mesh_axis, CCLOp.REDUCE_SCATTER) == ttnn.Topology.Ring:
             return self.proj_out.forward_fused_addcmul(
-                [attn, mlp], x, gate, scalar=1.0, mmrs_config=pair_config, topology=ttnn.Topology.Ring, num_links=1
+                [attn, mlp], x, gate, scalar=1.0, mmrs_config=self.pair_proj_out_mmrs_config
             )
         return ttnn.addcmul(x, self.proj_out([attn, mlp]), gate)
 
