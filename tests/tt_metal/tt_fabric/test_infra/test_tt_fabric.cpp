@@ -368,6 +368,14 @@ int main(int argc, char** argv) {
 
                 test_context.start_host_traffic_services();
 
+                // exp 25 (ISSUES #31): in a two-domain run, the domains launch together. Without this, a domain that
+                // sets up host RDMA services (about 31 ms per chip, serially) launches up to ~0.5 s after the other,
+                // whose stream laps then run before the migration starts. Every rank passes it in every test.
+                if (test_context.inter_domain() != nullptr) {
+                    log_info(tt::LogTest, "inter-domain: launch barrier");
+                    test_context.inter_domain()->barrier();
+                }
+
                 log_info(tt::LogTest, "Launching programs");
                 {
                     ScopedPhase phase("enqueue_workload");
