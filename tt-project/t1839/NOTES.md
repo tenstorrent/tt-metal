@@ -58,3 +58,9 @@ Run 7189 started about 21:01 PST; hand off by about 22:31 PST. Chat was told row
 - Verdicts: text brightness within the range. Background misses: text s43 more motion, s45 swim (mild, low confidence), s48 more
   motion; first+last ex4s s42 swim, ex4s s43 more motion.
 - Left: FLASH-LEFT.md (Table 2 4-step row, the 'darker by 3-10' line, row L1), two ROWS notes, o908 receipt, result.json.
+
+## 21:53 PST: tables written, notes sent, receipt o908 filed
+- FLASH-LEFT.md: Table 2 4-step row (line 68), the projection line (101) and row L1 (197) rewritten to the rule's verdict.
+- rows.txt: section of 12-13 21:50 PST. Two ROWS notes sent. Obligation o908: receipt filed.
+- Ledger #10196 (folder /mnt/raid/smarton/fasth3-d30u08/t1839 on yyz2-d30u08) stays open, expires in 3 days.
+- Left: result.json only. Nothing else is planned; no further device job.
