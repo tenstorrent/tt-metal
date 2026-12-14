@@ -739,20 +739,23 @@ def test_a_voice_request_with_a_free_picture_or_no_stage_asked_runs_one_pass_as_
 )
 def test_a_voice_request_decodes_its_refine_passs_sound_only_after_a_lowres_first_pass(monkeypatch, env, forwards, own):
     """A voice request that asks for the refine pass alone ran all its forwards at full size before it: the sound
-    stays that first pass's, as it does for a request with no voice."""
+    stays that first pass's, as it does for a request with no voice. The audio decode is given the sound's rows."""
     monkeypatch.setattr(ttnn, "deallocate", lambda tensor: None)  # the prompt is a stand-in
-    kept, refine_pass = [], MiniMaxH3Pipeline._denoise_refine
+    passes, refine_pass = [], MiniMaxH3Pipeline._denoise_refine
 
     def denoise_refine(self, transformer, layout, prompt, video, audio, *args, **job):
         _video, sound = refine_pass(self, transformer, layout, prompt, video, audio, *args, **job)
-        kept.append(sound is audio)
+        passes.append((self, audio, sound))
         return _video, sound
 
     monkeypatch.setattr(MiniMaxH3Pipeline, "_denoise_refine", denoise_refine)
     _encoded, stages, _draws = _voice_request(monkeypatch, env, ("first",))
 
     assert [kwargs["forwards"] for _layout, _video, kwargs in stages] == forwards
-    assert kept == [not own]
+    ((pipeline, first_pass, refined),) = passes
+    assert (refined is first_pass) is not own
+    (decoded,) = pipeline.sounds
+    assert decoded is refined
 
 
 def test_a_request_with_a_bad_refine_sound_key_is_refused_before_any_device_work(monkeypatch, expect_error):

@@ -57,6 +57,7 @@ def _pipeline(coresident: bool, calls: list):
     pipeline._prepare_transformer = lambda: "transformer"
     pipeline.trace_denoise = False  # no denoise trace to release ahead of a listed job's first decode
     pipeline.denoises = []  # the keyword arguments of each `_denoise` call
+    pipeline.sounds = []  # the rows each audio decode was given
 
     def denoise(transformer, layout, embeds, video, audio, *args, **kwargs):
         pipeline.denoises.append(kwargs)
@@ -71,6 +72,7 @@ def _pipeline(coresident: bool, calls: list):
 
     def decode_audio(decoder, rows, *args):
         calls.append("audio")
+        pipeline.sounds.append(rows)
         return torch.zeros(1, 2, 16)
 
     pipeline._decode_video = decode_video
