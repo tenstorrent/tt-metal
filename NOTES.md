@@ -221,3 +221,16 @@ result.json with `message`, `self_check`, note ids, `no_push`.
   (`/home/smarton/fasth3/data/t1881/vae_audio_mod.py`); (3) receipt reply; (4) fetch, rebase if the tip moved,
   amend the one land commit, slop, checks, `ttp push --detach`; (5) landed note, LTX-RT-SERVE.txt line 1, note
   to sulphur; (6) result.json.
+
+## State at 06:00 PST 12-14 (run 7374, after its 6th compaction)
+
+- Land branch `ttp/t1886-h3-reference-voice-encode-at-the-voice-s-land`: ONE commit 0ef5cfaa8ead on origin/ltx-rt cfce12888e58 (+181/-30).
+  It now also holds the two tests ltx-rt-mac's contract asks for (its note 48d5642ba8048e7b): the pad-policy test at
+  lengths 1 / 799 / 800 / 801 / max, and `test_zero_tail_masks_an_encoder_that_is_not_t_sharded` (factor <= 1 mask).
+  `ttp checks --target origin/ltx-rt` passed on 5a1398f09180 (before the amend): run it again on the final head.
+- Device parity job for the contract: root kit c2dbdadde145 (`tt-project/t1886/drive1886par.py`, sides par / par0 in
+  flash1886.sh, vae_audio_mod.py). Sent 06:00 PST: `chain1886p` = ref-par (split on). Next: ref-par0 (split off).
+  Rows: box `/mnt/raid/smarton/fasth3-d30u08/t1886/out/{par,par0}/ref/par.jsonl` and par.pt.
+- Then: reply to ltx-rt-mac (`ttp note --reply 48d5642ba8048e7b`, the receipt), fetch + rebase if the tip moved, slop,
+  checks, `ttp push --detach`, landed note, LTX-RT-SERVE.txt line 1, note to sulphur, result.json.
+- Push time told to ltx-rt-mac: about 07:00 PST. Past it: `ttp note "TIME voice encode: <new time>"`.
