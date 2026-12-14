@@ -59,6 +59,25 @@ about 23:20 PST on. The device driver also writes `scalars.json` per forward. If
 `FIRST flash drift: ...` with both values, then the bf16 control row. If equal to rounding: say so in one
 line, then the per-block rows.
 
+### Added 22:57 PST: the rest of the code read (still nothing proven)
+
+- (1) step values: by rule the same on both sides. Ours: `MiniMaxH3Scheduler.set_timesteps` gives
+  `timesteps = 1 - sigmas[:-1]` on each stream's shifted grid (`scheduler.py:113`), `step_levels(i)` hands
+  `timesteps[i]` to the video slot and `audio_timesteps[i]` to the audio slot, endpoints `1 - sigmas[i+1]`
+  (`pipeline_minimax_h3.py:5073-5290`). By the shift formula s' = k s / (1 + (k-1) s) at s = 0.825217: video
+  (k 12) t = 0.017344, audio (k 3) t = 0.065945: the authors' saved forward-2 values. Not sigma x 1000, not the
+  next step's value. The numbers our scheduler really gives are not printed yet (`scalars.json` of the device job).
+- row map: the same rule. Authors (`schedule.py:82-85`): every row takes the video pair, generated audio rows the
+  audio pair; text follows video. Ours (`packing.py` `build_slot_routing`): `row_slot` defaults to the video slot,
+  audio rows to the audio slot.
+- (5) built once and reused: `adaln_segment = self._adaln_segment(...)` builds the resident AdaLN tables for the
+  whole schedule before the loop, and `upload_levels(i)` sends a per-step selector into them
+  (`self._adaln_plan.selector(adaln_segment, i, slot_roles)`). This is the one thing forward 1 cannot show and
+  the first candidate left. Switch: `MINIMAX_H3_ADALN_PRECOMPUTE=0` keeps every block's AdaLN projection on the
+  device (no tables). Proving arm in the device job: forward 2 from the authors' forward-1 state with the switch
+  at 0 against the default; if the velocity PCC against the authors' moves from about 0.95 to about 0.998 the
+  tables or their selector at step 2 are the cause. The per-block rows show the same at `block00.adaln_proj`.
+
 o920 (yyz2-c21u08, chip 22 stuck after 22:16 PST) is task 1847's: no device job of this task ran there.
 
 ## Next steps
