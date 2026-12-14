@@ -17,6 +17,8 @@ job() {
   [ "$($SSH $BOX hostname -s 2> /dev/null)" = bh-glx-803-d30u08 ] || { say "the box did not answer"; exit 75; }
   $SSH $BOX "test -e $T/$TREE/COMMIT && mkdir -p $Q/bin $Q/out $Q/jobs $Q/cwd && echo TT_METAL_HOME=$T/build-a29b7b89691c > $Q/job.env" || { say "tree $TREE is not on the box"; exit 3; }
   rsync -a --timeout=60 -e "$SSH" $C/drive1842.py $C/job1842.sh $C/brk1842.sh $BOX:$Q/bin/ || { say "copy of the scripts failed"; exit 3; }
+  $P/harness/templates/device-lint.sh $BOX --timeout 600 1842 "bash $Q/bin/brk1842.sh $JT $TREE $BUDGET $*" > $J/$JT.lint 2>&1; lrc=$?
+  [ $lrc = 0 ] || { say "device-lint refused the job (rc $lrc): $(tail -n 1 $J/$JT.lint | cut -c1-300)"; exit $([ $lrc = 75 ] && echo 75 || echo 3); }
   $SSH $BOX "rm -f $Q/jobs/$JT.rc; cd $Q/cwd && tt-device-mcp run-bg -w $Q/cwd -e $Q/job.env -t 600 --preemptable 'bash $Q/bin/brk1842.sh $JT $TREE $BUDGET $*'" > $J/$JT.submit 2>&1
   ID=$(grep -o -E "Job [0-9]+" $J/$JT.submit | head -n 1 | awk '{print $2}')
   [ -n "$ID" ] || { say "the broker took no job: $(tail -n 2 $J/$JT.submit | cut -c1-300)"; exit 75; }
