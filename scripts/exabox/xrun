@@ -46,6 +46,53 @@ fi
 
 . "$HERE/env.sh"
 REPO="$XRUN_REPO"
+
+# Device regions over several hosts (a regions file whose regions name hosts; scripts/tt_regions.py): pick a free
+# region among those on hosts where you have a running job (TT_DEVICE_REGION narrows the choice), hold it for the
+# whole step with a lock on this login node (every session dispatches from here; fd 7, inherited by on-node and srun),
+# and pin the step to it: NODE_JOB = that host's job, TT_DEVICE_REGION = the region. Waits while every candidate is
+# busy or no host is up (XRUN_REGION_WAIT_S bounds the wait; default: no bound).
+pick_region() {
+  local tool="$REPO/scripts/tt_regions.py" dir="${XRUN_REGION_LOCK_DIR:-/tmp/xrun-$USER/regions}" key out rc
+  local -a avail
+  local n i start line name host job waited=0 said=""
+  mkdir -p "$dir"
+  key="$(readlink -f "$TT_DEVICE_REGIONS" | sha1sum | cut -c1-12)"
+  while :; do
+    out="$(python3 -I "$tool" available "$TT_DEVICE_REGIONS" "${TT_DEVICE_REGION:-}" 2>&1)"; rc=$?
+    if [ $rc -ne 0 ]; then echo "[xrun] $out" >&2; return 2; fi
+    mapfile -t avail < <(printf '%s\n' "$out" | grep .)
+    n=${#avail[@]}
+    if [ "$n" -gt 0 ]; then
+      start=$(( $$ % n ))
+      for ((i = 0; i < n; i++)); do
+        line="${avail[$(( (start + i) % n ))]}"
+        IFS=$'\t' read -r name host job <<< "$line"
+        exec 7>"$dir/$key.$name.lock"
+        if flock -n 7; then
+          export TT_DEVICE_REGION="$name" NODE_JOB="$job" XRUN_REGION_HOST="$host"
+          echo "[xrun] region $name on $host (job $job)" >&2
+          return 0
+        fi
+        exec 7>&-
+      done
+      [ -z "$said" ] && echo "[xrun] every usable region of $TT_DEVICE_REGIONS${TT_DEVICE_REGION:+ ($TT_DEVICE_REGION)} is busy; waiting" >&2
+    else
+      [ -z "$said" ] && echo "[xrun] no region of $TT_DEVICE_REGIONS${TT_DEVICE_REGION:+ ($TT_DEVICE_REGION)} is on a host with a running job of yours; waiting" >&2
+    fi
+    said=1
+    sleep "${XRUN_REGION_POLL_S:-5}"
+    waited=$(( waited + ${XRUN_REGION_POLL_S:-5} ))
+    if [ -n "${XRUN_REGION_WAIT_S:-}" ] && [ "$waited" -ge "$XRUN_REGION_WAIT_S" ]; then
+      echo "[xrun] no region after ${waited} s" >&2
+      return 3
+    fi
+  done
+}
+multi_host() {
+  [ -n "${TT_DEVICE_REGIONS:-}" ] && [ -z "${XRUN_NO_REGION:-}" ] \
+    && [ -n "$(python3 -I "$REPO/scripts/tt_regions.py" hosts "$TT_DEVICE_REGIONS" 2>/dev/null)" ]
+}
 # Commands run on the node in the caller's directory when the node sees the same path (the shared filesystem).
 CALLER_CWD="$PWD"
 case "$CMD" in
@@ -99,6 +146,9 @@ case "$CMD" in
     echo "$OUT"; echo "[xrun] build job $JOB"
     [ $WAIT = 1 ] && exec "$HERE/build-wait" "$JOB"; exit 0 ;;
   test|run)
+    if multi_host; then
+      pick_region || exit $?
+    fi
     echo "[xrun] Slurm login node: running on the reserved node, not here"
     # Precompile stays on (2026-11-27: 104 golden tests gave identical results with and without it, 2.4x faster).
     # Its compile workers are capped by XRUN_PRECOMPILE_WORKERS (env.sh): RLIMIT_NPROC on a reserved node is per user
@@ -111,7 +161,7 @@ case "$CMD" in
     # (and tt-probe.sh, eval_test_runner.sh) cd to the checkout themselves: their paths are relative to it everywhere.
     Q="$(printf %q "$CALLER_CWD")"; INO="$(stat -c %i "$CALLER_CWD")"
     INNER="if [ \"\$(stat -c %i $Q 2>/dev/null)\" = $INO ] && cd $Q; then :; else echo $(printf %q "[xrun] $CALLER_CWD is not on the shared filesystem; running in $REPO") >&2; fi; $INNER"
-    if [ -n "${XRUN_DRY_RUN:-}" ]; then echo "[xrun:$MODE] $HERE/on-node \"$INNER\""; exit 0; fi
+    if [ -n "${XRUN_DRY_RUN:-}" ]; then echo "[xrun:$MODE] NODE_JOB=${NODE_JOB:-} TT_DEVICE_REGION=${TT_DEVICE_REGION:-} $HERE/on-node \"$INNER\""; exit 0; fi
     exec "$HERE/on-node" "$INNER" ;;
   *) echo "usage: xrun build [--no-wait] [args] | test <args> | run \"<command>\" | mode   (mode now: $MODE)" >&2; exit 2 ;;
 esac
