@@ -227,3 +227,22 @@ Exact next step
 - Next: read line 6 (judge1809.py once CPU rows are in; device rows as a first read). Both cells pass -> land branch,
   fetch, rebase if moved + CPU tests, `ttp push --detach`, then notes `landed:`, sulphur, `SENT flash ref overhead:`, `ROWS flash ref overhead:`.
   A miss -> nothing lands; ROWS names it. Hand off by 20:45 PST.
+
+## 20:16 PST 12-13: exact next steps (for the wake)
+D=/home/smarton/fasth3/data/flash-ref-overhead ; R=/home/smarton/fasth3/tt-metal
+1. Line 6 rows. Device first read: `python3 $D/vbd/read_dev.py $D/vbd/logs t1809dev` (job t1809-vbd2, started 20:14 PST with
+   `ttp detach --step none --idle-ok ... t1809-vbd2 -- fasth3-score --device --list $D/vbd/t1809dev.list`; options go BEFORE the name).
+   CPU rows (decide the rule): `cd $R && ttp detach --check tt-project/state/runs/7152/t1809-vb.rc`, then
+   `python3 tt-project/t1809/judge1809.py; grep "^| 6\|VERDICT" $D/ROWS-floor.md | cut -c1-250`.
+   Bars: three-seed mean imaging_quality arm - as served >= -0.004, motion_smoothness >= -0.001. Coordinator 20:07 PST: a device line
+   more than 0.002 clear of its bar stands; one within 0.002 goes to CPU rows (the c21u08 list; if it failed, blx04 within the cap of 4,
+   only through fasth3-score, only those clips). Nothing on yyz2-c31u02 / yyz2-d26u08.
+2. Both cells pass: `git checkout -q ttp/t1809-flash-ref-floor-land; git fetch origin ltx-rt`; tip moved -> rebase, CPU tests
+   (76 passed on 4065f4f71152), say the device job ran on 4065f4f71152; `ttp push --detach`; `ttp push --result <marker> --pushed`.
+   Then: `ttp note "landed: <40-char sha> flash reference overhead"`; sulphur: `sed "s/@SHA@/<sha>/" $D/note-sulphur.tmpl` (997 chars)
+   through `ttp note --to sulphur`; `ttp note "SENT flash ref overhead: <note id>"`.
+   A miss: nothing lands; the ROWS note names it.
+3. Either way: the ROWS note from `$D/note-rows.tmpl` (@LINE6@ = the line 6 numbers; with device rows add the header sentence
+   'device backend: wide sweeps and first reads; CPU scoring: any line within 0.002 of its bar and every figure on a page against Console').
+4. Hand-off: `python3 $D/mk_result.py <status> "<line 6 text>" <landed sha or -> [key=value ...]` writes result.json (set OUT= to the
+   new run dir's result.json: never run 7152's from a later run); worktree back on the task branch; `tp-commit --check`.
