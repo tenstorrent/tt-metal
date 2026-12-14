@@ -9,7 +9,7 @@ import torch
 
 def dump_cache(root, kv, index, mesh, config, depth, length, capacity, chunk, trace_dir, layout, load_rows):
     import ttnn
-    from models.demos.deepseek_v3_d_p.tt.mla.indexer import full_indexer_rank, rotate_index_keys
+    from models.demos.deepseek_v3_d_p.tt.mla.indexer import full_indexer_rank, rotate_index_keys, widen_probe_slot
     from models.demos.deepseek_v3_d_p.tt.mla.utils import blockcyclic_positions
     from models.demos.deepseek_v3_d_p.utils.test_utils import gather_cache_natural, interleave_pe, unrotate_cache_layer
 
@@ -25,7 +25,7 @@ def dump_cache(root, kv, index, mesh, config, depth, length, capacity, chunk, tr
                 if index.dtype == ttnn.bfloat4_b:
                     # Check the same per-slot conversion that feeds the ring scorer, including
                     # tiling and slicing, against unsliced host readback in the stored basis.
-                    widened = ttnn.typecast(index[slot : slot + 1, :, :, :], ttnn.bfloat8_b)
+                    widened = widen_probe_slot(index[slot : slot + 1, :, :, :])
                     got, _ = gather_cache_natural(widened, mesh, True, 0)
                     torch.testing.assert_close(got[0], data[slot], atol=0, rtol=0)
                     packed = ttnn.from_torch(raw.contiguous(), dtype=ttnn.bfloat4_b, layout=ttnn.TILE_LAYOUT)
@@ -122,7 +122,7 @@ if __name__ == "__main__":
 def dump_window(root, kv, index, mesh, config, depth, ordinal, chunk, hidden, verify_short=False):
     """Read one complete chunk. Each of 32 chips contributes 160 contiguous rows in natural order."""
     import ttnn
-    from models.demos.deepseek_v3_d_p.tt.mla.indexer import full_indexer_rank, rotate_index_keys
+    from models.demos.deepseek_v3_d_p.tt.mla.indexer import full_indexer_rank, rotate_index_keys, widen_probe_slot
     from models.demos.deepseek_v3_d_p.utils.kv_cache_utils import striped_cache_to_host
     from models.demos.deepseek_v3_d_p.utils.test_utils import gather_cache_natural
 
@@ -174,7 +174,7 @@ def dump_window(root, kv, index, mesh, config, depth, ordinal, chunk, hidden, ve
         )
         result = striped_cache_to_host(sliced, mesh, 0).float()
         if tensor.dtype == ttnn.bfloat4_b:
-            widened = ttnn.typecast(sliced, ttnn.bfloat8_b)
+            widened = widen_probe_slot(sliced)
             torch.testing.assert_close(striped_cache_to_host(widened, mesh, 0).float(), result, rtol=0, atol=0)
         return result
 
