@@ -31,6 +31,9 @@ Coverage (Blackhole + Wormhole B0):
     semaphores; the PACK thread plays the producer. 32x32 only, both arches. Validates
     split-MOP correctness + semaphore balance (not the SDPA live-data overlap; see the
     C++ note).
+  * rows_per_dest: back-to-back block reduces into consecutive DEST tiles inside one
+    dest section (block_ct_dim 4 and 16, up to the dest capacity), as SDPA and
+    indexer_score do; the runtime family also sweeps dest_sync Half and Full.
 
 ``perf_reduce_block_max.py`` reuses ``_run_reduce_block_max`` with ``is_perf=True``.
 """
@@ -42,17 +45,19 @@ from helpers.chip_architecture import ChipArchitecture, get_chip_architecture
 from helpers.data_format_inference import dest_acc_for
 from helpers.format_config import DataFormat, InputOutputFormat
 from helpers.golden_generators import ReduceBlockMaxRowGolden, get_golden_generator
-from helpers.llk_params import DestAccumulation, PerfRunType
-from helpers.param_config import parametrize
+from helpers.llk_params import DestAccumulation, DestSync, PerfRunType
+from helpers.param_config import max_dest_tiles, parametrize
 from helpers.perf.core import create_test_or_perf_config
 from helpers.stimuli_config import StimuliConfig
 from helpers.test_variant_parameters import (
     CLOBBER_OP,
+    DEST_SYNC,
     LOOP_FACTOR,
     NUM_FACES_C_DIM,
     NUM_FACES_R_DIM,
     OVERLAP_FIRST_HALF,
     REDUCE_BLOCK_CT_DIM,
+    REDUCE_ROWS_PER_DEST,
     REINIT_MODE,
     RESPECT_TRIGGER,
     TILE_COUNT,
@@ -97,6 +102,28 @@ _CLOBBER_FOR_REINIT = {
 # (the MOP outer loop); the runtime family stops at 32. 3 is the odd width.
 BLOCK_CT_DIMS = [1, 2, 3, 4, 8, 16, 32, 64]
 BLOCK_CT_DIMS_RUNTIME = [1, 2, 3, 4, 8, 16, 32]
+
+# Block reduces per dest section. indexer_score folds up to 8 blocks of 4 tiles into
+# DEST[0..7] per acquire; SDPA reduces each Sq row of a chunk into its own DEST tile.
+ROWS_PER_DEST = [1, 2, 4, 8]
+# Block widths that also sweep rows_per_dest > 1: indexer_score's block_tiles and an SDPA
+# chunk width. The other widths stay at one reduce per section.
+ROWS_PER_DEST_CT_DIMS = (4, 16)
+DEST_SYNCS = [DestSync.Half, DestSync.Full]
+
+
+def rows_per_dest_for(formats, block_ct_dim, dest_sync):
+    """rows_per_dest values for one block width, capped at the tiles one dest section holds."""
+    if block_ct_dim not in ROWS_PER_DEST_CT_DIMS:
+        return [1]
+    capacity = max_dest_tiles(dest_acc_for(formats.output_format), dest_sync)
+    return [rows for rows in ROWS_PER_DEST if rows <= capacity]
+
+
+def rows_per_dest_half_sync(formats, block_ct_dim):
+    """rows_per_dest for the compile-time family, which runs at DestSync.Half."""
+    return rows_per_dest_for(formats, block_ct_dim, DestSync.Half)
+
 
 # Largest bf16 below 1.0 (0x3F7F, 0.99609375): the top of the distinct-value stimulus.
 # Every A value stays below scaler B (1.0), so a read of B raises the row max and fails.
@@ -157,6 +184,8 @@ def _run_reduce_block_max(
     expect_mismatch=False,
     expected_nondeterministic=False,
     tile_dimensions=None,
+    rows_per_dest=1,
+    dest_sync=DestSync.Half,
     *,
     is_perf=False,
     perf_report=None,
@@ -177,6 +206,10 @@ def _run_reduce_block_max(
     repeats the TILE_LOOP body (1 for functional, 32 for perf). ``run_types`` selects
     the perf pipeline modes; functional runs use ``L1_TO_L1``.
 
+    ``rows_per_dest`` reduces that many independent blocks into DEST[0..rows_per_dest)
+    in one dest section and packs one result tile per block. ``dest_sync`` selects the
+    math/pack handshake.
+
     ``expect_mismatch`` inverts the verdict: the run must diverge from golden. Used by
     the negative controls, which pin that a clobber left un-repaired really does corrupt
     the reduce (so the reinit cases are not passing for free).
@@ -187,6 +220,11 @@ def _run_reduce_block_max(
     arch-dependent: stable on Wormhole, a coin-flip on Blackhole). The single-run
     functional check above still applies.
     """
+    if rows_per_dest > 1 and respect_trigger:
+        raise AssertionError(
+            "respect_trigger covers one reduce per section; the pack thread posts its "
+            "tokens once"
+        )
     if is_perf and (respect_trigger or overlap_first_half):
         raise AssertionError(
             "perf only covers respect_trigger=False and overlap_first_half=False; "
@@ -203,19 +241,24 @@ def _run_reduce_block_max(
 
     # One permutation of `width` distinct bf16 values per row, all below 1.0. Row r's
     # max sits in a random column of tile _max_tile_for_row(r), so a dropped tile or a
-    # read of scaler B (1.0, above every A value) changes column [0].
+    # read of scaler B (1.0, above every A value) changes column [0]. Block b (one tile
+    # row of operand A) leaves out the b largest values, so every block has its own max
+    # and a reduce that reads the wrong block fails.
     width = block_ct_dim * TILE_DIM
-    dimensions = [tile_rows, width]
-    values = _distinct_bf16_values(width)
+    dimensions = [tile_rows * rows_per_dest, width]
+    all_values = _distinct_bf16_values(width + rows_per_dest - 1)
     rows = []
-    for row in range(tile_rows):
-        perm = torch.randperm(width)
-        max_col = _max_tile_for_row(row, tile_rows, block_ct_dim) * TILE_DIM
-        max_col += int(torch.randint(TILE_DIM, ()))
-        # Swap the max (index width - 1) into max_col.
-        at_max = int((perm == width - 1).nonzero())
-        perm[at_max], perm[max_col] = perm[max_col].clone(), perm[at_max].clone()
-        rows.append(values[perm])
+    for block in range(rows_per_dest):
+        first = rows_per_dest - 1 - block
+        values = all_values[first : first + width]
+        for row in range(tile_rows):
+            perm = torch.randperm(width)
+            max_col = _max_tile_for_row(row, tile_rows, block_ct_dim) * TILE_DIM
+            max_col += int(torch.randint(TILE_DIM, ()))
+            # Swap the max (index width - 1) into max_col.
+            at_max = int((perm == width - 1).nonzero())
+            perm[at_max], perm[max_col] = perm[max_col].clone(), perm[at_max].clone()
+            rows.append(values[perm])
     src_A_rowmajor = torch.stack(rows).reshape(-1)
 
     # Canonical golden: the established fuser oracle for this op. Returns a row-major
@@ -246,9 +289,11 @@ def _run_reduce_block_max(
         CLOBBER_OP(_CLOBBER_DEFINE[clobber]),
         RESPECT_TRIGGER(respect_trigger),
         OVERLAP_FIRST_HALF(overlap_first_half),
+        REDUCE_ROWS_PER_DEST(rows_per_dest),
+        DEST_SYNC(dest_sync),
     ]
     runtimes = [
-        TILE_COUNT(block_ct_dim),
+        TILE_COUNT(block_ct_dim * rows_per_dest),
         NUM_FACES_R_DIM(num_faces_r_dim, num_faces_r_dim),
         NUM_FACES_C_DIM(MAX_NUM_FACES_C_DIM),
         LOOP_FACTOR(loop_factor),
@@ -270,9 +315,9 @@ def _run_reduce_block_max(
                 src_B,
                 formats.input_format,
                 formats.output_format,
-                tile_count_A=block_ct_dim,
+                tile_count_A=block_ct_dim * rows_per_dest,
                 tile_count_B=1,
-                tile_count_res=1,
+                tile_count_res=rows_per_dest,
                 num_faces=num_faces,
                 tile_dimensions=tile_dimensions,
                 use_dense_tile_dimensions=True,
@@ -288,19 +333,29 @@ def _run_reduce_block_max(
 
     res_from_L1 = configuration.run().result
 
-    assert (
-        len(res_from_L1) == elements_per_tile
-    ), f"Expected one {elements_per_tile}-element output tile, got {len(res_from_L1)}"
+    assert len(res_from_L1) == rows_per_dest * elements_per_tile, (
+        f"Expected {rows_per_dest} {elements_per_tile}-element output tile(s), "
+        f"got {len(res_from_L1)} elements"
+    )
 
-    golden_rowmajor = golden_flat.reshape(tile_rows, block_ct_dim * TILE_DIM)
+    golden_rowmajor = golden_flat.reshape(dimensions)
+    res_tiles = torch.tensor(res_from_L1, dtype=torch.float32).reshape(
+        rows_per_dest, elements_per_tile
+    )
 
-    # Untilize the device output tile to row-major so both sides share layout.
-    res = untilize_block(
-        torch.tensor(res_from_L1, dtype=torch.float32),
-        formats.output_format,
-        dimensions=tile_dimensions,
-        tile_dimensions=tile_dimensions,
-        num_faces=num_faces,
+    # Untilize each device output tile (one per block) to row-major so both sides
+    # share layout.
+    res = torch.cat(
+        [
+            untilize_block(
+                tile,
+                formats.output_format,
+                dimensions=tile_dimensions,
+                tile_dimensions=tile_dimensions,
+                num_faces=num_faces,
+            )
+            for tile in res_tiles
+        ]
     )
 
     # Only column [0] of each physical row is defined (the row-max); the packer's
@@ -309,7 +364,7 @@ def _run_reduce_block_max(
     # exactly; a tolerance would hide a bad stride.
     mismatches = [
         (pr, float(res[pr, 0]), float(golden_rowmajor[pr, 0]))
-        for pr in range(tile_rows)
+        for pr in range(dimensions[0])
         if float(res[pr, 0]) != float(golden_rowmajor[pr, 0])
     ]
 
@@ -325,7 +380,8 @@ def _run_reduce_block_max(
         pr, d, g = mismatches[0]
         raise AssertionError(
             f"reduce_block_max_row mismatch at row {pr}: device={d} golden={g} "
-            f"(block_ct_dim={block_ct_dim}, {len(mismatches)} row(s) off)"
+            f"(block_ct_dim={block_ct_dim}, rows_per_dest={rows_per_dest}, "
+            f"dest_sync={dest_sync.name}, {len(mismatches)} row(s) off)"
         )
 
 
@@ -338,24 +394,39 @@ def _run_reduce_block_max(
     formats=FORMATS,
     block_ct_dim=BLOCK_CT_DIMS,
     tile_dimensions=block_max_tile_dimensions,
+    rows_per_dest=rows_per_dest_half_sync,
 )
-def test_reduce_block_max(formats, block_ct_dim, tile_dimensions):
-    """Compile-time block_ct_dim sweep, bf16 and fp32-dest.
+def test_reduce_block_max(formats, block_ct_dim, tile_dimensions, rows_per_dest):
+    """Compile-time block_ct_dim sweep, bf16 and fp32-dest, at DestSync.Half.
 
     32x32 on both arches. 16x32 bf16 is Blackhole-only.
     """
-    _run_reduce_block_max(formats, block_ct_dim, tile_dimensions=tile_dimensions)
+    _run_reduce_block_max(
+        formats,
+        block_ct_dim,
+        tile_dimensions=tile_dimensions,
+        rows_per_dest=rows_per_dest,
+    )
 
 
 @parametrize(
     formats=FORMATS,
     block_ct_dim=BLOCK_CT_DIMS_RUNTIME,
     tile_dimensions=block_max_tile_dimensions,
+    dest_sync=DEST_SYNCS,
+    rows_per_dest=rows_per_dest_for,
 )
-def test_reduce_block_max_runtime(formats, block_ct_dim, tile_dimensions):
+def test_reduce_block_max_runtime(
+    formats, block_ct_dim, tile_dimensions, dest_sync, rows_per_dest
+):
     """Runtime (dynamic block_ct_dim) path, including the Blackhole 16x32 sweep."""
     _run_reduce_block_max(
-        formats, block_ct_dim, use_runtime=True, tile_dimensions=tile_dimensions
+        formats,
+        block_ct_dim,
+        use_runtime=True,
+        tile_dimensions=tile_dimensions,
+        rows_per_dest=rows_per_dest,
+        dest_sync=dest_sync,
     )
 
 

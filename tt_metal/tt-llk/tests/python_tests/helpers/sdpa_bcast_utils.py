@@ -54,6 +54,7 @@ from helpers.test_variant_parameters import (
     IN_FACE_DIMS,
     MATH_OP,
     NUM_FACES,
+    SDPA_BCAST_DENSE,
     SDPA_BCAST_NUM_TILES,
     TILE_COUNT,
 )
@@ -71,8 +72,68 @@ SDPA_FACE_R_DIM = 8
 SDPA_TILE_DIMS = [SDPA_FACE_R_DIM, 32]
 # Two operand groups and two column-source tiles per math call.
 SDPA_TILE_PAIRS = 2
-# MOP outer-loop counts to cover; 2 is what reaches the MOP's last_inner_loop slot.
-SDPA_BCAST_TILE_COUNTS = [1, 2]
+# MOP outer-loop counts to cover; 2 is what reaches the MOP's last_inner_loop slot, 4 and 8 are the
+# DeepSeek-V3 B1 SDPA tail block sizes.
+SDPA_BCAST_TILE_COUNTS = [1, 2, 4, 8]
+# Output tiles per DEST sync half: non-dense tiles are 64 rows apart, dense ones 32, and a half holds 512
+# rows (256 with a 32-bit DEST).
+SDPA_DEST_HALF_ROWS = 512
+SDPA_TILE_DEST_ROWS = {False: 64, True: 32}
+
+
+def sdpa_bcast_dense_modes(mathop, num_tiles):
+    """`dense` values to cover: production runs dense only on the MUL tail with an even block size."""
+    if mathop == MathOperation.Elwmul and num_tiles % 2 == 0:
+        return [False, True]
+    return [False]
+
+
+def sdpa_bcast_cancellation_modes(mathop):
+    """`cancellation` values to cover: the cancelling stimuli model the MUL tail's O1 * c1 + O2 * c2 merge."""
+    return [False, True] if mathop == MathOperation.Elwmul else [False]
+
+
+def _cancellation_stimuli(num_tiles, torch_format):
+    """Stimuli whose two MUL terms cancel, so the result depends on how DEST rounds each term.
+
+    Group 0 operands are a = +-8 * (1 + k / 16) and group 1 operands are -a; P1 rows are 8 + j / 8 and P2
+    rows are 8. Every value is exact in bf16 and survives LoFi masking (5 SrcA and 7 SrcB significant
+    bits), and each product is exact in fp32, so
+        out = a * (8 + j / 8) - a * 8 = a * j / 8
+    exactly with a 32-bit DEST. A 16-bit DEST rounds a * (8 + j / 8), which lies in [64, 256), to bf16
+    (0.5 or 1 apart) before the second pass subtracts a * 8, an error of up to 0.5 on a result as small
+    as 1. That is outside the bf16 tolerance, so each DEST mode fails against the other's golden.
+    k and j are odd so that product never falls exactly halfway between two bf16 values: the FPU
+    rounds such ties away from zero (measured on p100a), the golden to nearest even.
+    """
+    rows = SDPA_FACE_R_DIM
+    columns = torch.arange(32)
+    signs = torch.where(columns % 2 == 0, 1.0, -1.0)
+    groups = []
+    for sign in (1.0, -1.0):
+        for t in range(num_tiles):
+            operand = sign * signs * 8 * (1 + (2 * ((columns + t) % 8) + 1) / 16)
+            groups.append(operand.expand(rows, 32))
+    src_A = torch.cat(groups).flatten().to(torch_format)
+    # The scale fills the whole row, so it does not matter which column SRCB_BCAST_COL reads.
+    j = torch.tensor([1, 7, 13, 21, 29, 37, 45, 61], dtype=torch.float32)
+    src_B = (
+        torch.cat([(8 + j / 8).reshape(rows, 1), torch.full((rows, 1), 8.0)])
+        .expand(SDPA_TILE_PAIRS * rows, 32)
+        .flatten()
+        .to(torch_format)
+    )
+    return src_A, src_B
+
+
+def sdpa_bcast_dest_acc_modes(num_tiles, dense):
+    """dest_acc values whose output tiles fit one DEST sync half."""
+    rows = num_tiles * SDPA_TILE_DEST_ROWS[dense]
+    return [
+        dest_acc
+        for dest_acc in (DestAccumulation.No, DestAccumulation.Yes)
+        if rows <= SDPA_DEST_HALF_ROWS // (2 if dest_acc == DestAccumulation.Yes else 1)
+    ]
 
 
 def _bcast_col_untilized(tilized_tile, fmt, generator):
@@ -101,7 +162,10 @@ def run_sdpa_bcast_col_srcb_reuse(
     formats,
     mathop=MathOperation.Elwmul,
     num_tiles=1,
+    dense=False,
+    dest_acc=DestAccumulation.No,
     boot_mode=BootMode.DEFAULT,
+    cancellation=False,
     *,
     is_perf=False,
     perf_report=None,
@@ -113,7 +177,10 @@ def run_sdpa_bcast_col_srcb_reuse(
     `mathop` selects the FPU op (Elwmul / Elwadd / Elwsub) the kernel instantiates; it reaches the
     kernel as ELTWISE_BINARY_OP through the MATH_OP template parameter. `num_tiles` is the MOP's
     outer-loop count (SDPA_BCAST_NUM_TILES template parameter): `num_tiles` output tiles, each fed
-    by one operand tile per group.
+    by one operand tile per group. `dense` packs the two-face output tiles 32 DEST rows apart instead
+    of 64; `dest_acc` selects a 32-bit DEST, which keeps both MOP passes' terms and sum unrounded until
+    pack. `cancellation` (Elwmul only) swaps the random stimuli for ones whose two terms cancel, see
+    _cancellation_stimuli.
     """
     assert mathop in (
         MathOperation.Elwmul,
@@ -139,6 +206,9 @@ def run_sdpa_bcast_col_srcb_reuse(
         input_dimensions_B=dimensions_B,
         tile_dimensions=SDPA_TILE_DIMS,
     )
+    if cancellation:
+        assert mathop == MathOperation.Elwmul, "cancellation stimuli model the MUL tail"
+        src_A, src_B = _cancellation_stimuli(num_tiles, torch_format)
 
     tilized_A = tilize_block(
         src_A,
@@ -166,15 +236,27 @@ def run_sdpa_bcast_col_srcb_reuse(
     # EltwiseBinaryGolden rather than a raw torch op: for MUL the products come off the FPU at
     # LoFi, which truncates the SrcA/SrcB mantissas before multiplying, and the generator models
     # that fidelity masking (ADD/SUB are fidelity-independent). Both operands are already quantized
-    # here (stimuli in input_format, the scale straight out of BroadcastGolden), so input_format is
-    # left unset -- the same call shape test_eltwise_bcast_col_custom.py and
-    # test_experimental_reconfig_escape.py use.
+    # here (stimuli in input_format, the scale straight out of BroadcastGolden), so passing
+    # input_format re-quantizes nothing; it pins the fidelity masking to the SrcA/SrcB format.
     per_tile = SDPA_NUM_FACES * SDPA_FACE_R_DIM * 16
     broadcast_golden = get_golden_generator(BroadcastGolden)
     eltwise_golden = get_golden_generator(EltwiseBinaryGolden)
     operands = src_A.reshape(SDPA_TILE_PAIRS * num_tiles * rows, 32).to(torch_format)
 
-    golden_tensor = torch.zeros(num_tiles * rows * 32, dtype=torch_format)
+    # A 16-bit DEST rounds each pass's result to the output format; a 32-bit DEST keeps the terms and
+    # their sum in fp32 until the packer rounds it. EltwiseBinaryGolden rounds a masked MUL product to
+    # the bf16 operand dtype even with a Float32 result format, so under a 32-bit DEST the MUL terms are
+    # formed here from the masked operands in fp32 (as the srca_srcb sibling does); a LoFi product of a
+    # 5-bit and a 7-bit significand is exact in fp32. Instantiated directly because compile-producer
+    # replaces registered goldens with a dummy that does not implement fidelity masking.
+    fp32_mul_terms = mathop == MathOperation.Elwmul and dest_acc == DestAccumulation.Yes
+    fidelity_masking = EltwiseBinaryGolden()
+    acc_format = (
+        DataFormat.Float32
+        if dest_acc == DestAccumulation.Yes
+        else formats.output_format
+    )
+    golden_tensor = torch.zeros(num_tiles * rows * 32, dtype=format_dict[acc_format])
     for g in range(SDPA_TILE_PAIRS):
         scale = _bcast_col_untilized(
             tilized_B.flatten()[g * per_tile : (g + 1) * per_tile],
@@ -183,13 +265,25 @@ def run_sdpa_bcast_col_srcb_reuse(
         ).to(torch_format)
         for t in range(num_tiles):
             src_tile = g * num_tiles + t
-            golden_tensor[t * rows * 32 : (t + 1) * rows * 32] += eltwise_golden(
-                mathop,
-                operands[src_tile * rows : (src_tile + 1) * rows, :].flatten(),
-                scale.flatten(),
-                formats.output_format,
-                MathFidelity.LoFi,
+            operand = operands[src_tile * rows : (src_tile + 1) * rows, :].flatten()
+            if fp32_mul_terms:
+                masked_a, masked_b = fidelity_masking._apply_fidelity_masking(
+                    formats.input_format, operand, scale.flatten(), 0
+                )
+                term = masked_a.to(torch.float32) * masked_b.to(torch.float32)
+            else:
+                term = eltwise_golden(
+                    mathop,
+                    operand,
+                    scale.flatten(),
+                    acc_format,
+                    MathFidelity.LoFi,
+                    input_format=formats.input_format,
+                )
+            golden_tensor[t * rows * 32 : (t + 1) * rows * 32] += term.to(
+                golden_tensor.dtype
             )
+    golden_tensor = golden_tensor.to(torch_format)
 
     outcome = execute_llk(
         is_perf=is_perf,
@@ -205,6 +299,7 @@ def run_sdpa_bcast_col_srcb_reuse(
                 NUM_FACES(SDPA_NUM_FACES, SDPA_NUM_FACES, SDPA_NUM_FACES),
                 MATH_OP(mathop=mathop),
                 SDPA_BCAST_NUM_TILES(sdpa_bcast_num_tiles=num_tiles),
+                SDPA_BCAST_DENSE(sdpa_bcast_dense=dense),
             ],
             runtimes=[
                 TILE_COUNT(num_tiles),
@@ -227,7 +322,7 @@ def run_sdpa_bcast_col_srcb_reuse(
                 tile_dimensions=SDPA_TILE_DIMS,
                 use_dense_tile_dimensions=True,
             ),
-            dest_acc=DestAccumulation.No,
+            dest_acc=dest_acc,
         ),
     )
     if is_perf:
