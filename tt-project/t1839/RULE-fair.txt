@@ -1,0 +1,49 @@
+Task 1839: the rule for the fair read of Flash 4-step, first forward at two-thirds size, on text
+Written 2026-12-13 21:05 PST, before any clip of this task exists. Never rewritten once clips exist.
+Order: the owner's agent, message id 5626 (20:32 PST 12-13).
+
+Clips
+  Model Flash on H3, 10 s, 1344x768, 241 frames, text only, prompt st1 of task 1815's cases file, seeds 42-49
+  (more if they fit the job). Four sets over the same prompt:
+    arm      4 steps, first forward at two-thirds size (per-request switch, off everywhere), every forward dense
+    twin     4 steps, every forward dense, same start noise as the arm
+    6-step   6 steps, every forward dense, same seeds
+    Console  Console LightX2V clips on the same prompt (its own seeds; 8 or more clips; from records first)
+  The lever stays off in serving. No sparse arm. No ErosMax, Mystic or old Eros clip.
+
+(a) Brightness
+  Per clip: the mean luma (Y of the decoded clip, 0-255 as stored) over frames 24-240 of the raw clip, the same
+  reader (PyAV, task 1815's read script) for every set. No correction of any kind is applied before the read.
+  Per set: mean, sd, min, max over its clips.
+  Paired: arm minus twin per seed; mean and standard error (sd of the differences / sqrt(n)).
+  Words:
+    'darker than the model's own range' when all three hold:
+       the arm's set mean is below the twin's set mean by more than twice the standard error of the paired differences,
+       the arm's set mean is below the 6-step set's mean by more than twice that standard error,
+       the arm's set mean is below the 6-step set's mean by more than half the 6-step set's standard deviation.
+    'within the range' otherwise.
+  Console's set stands beside as the benchmark: arm at or above Console's set mean: yes / no (twin and 6-step too).
+  Luma is read on raw clips. Flash gets no serving-side correction today (sulphur note 7100238996ec6d15: only a
+  frame-0 pin faded over 4 frames, outside streams), so a pin cannot move a text clip (it has no start picture)
+  and cannot lift an offset that holds to frame 120. No correction is tried here.
+
+(b) Background
+  Ratio: the background-stability measure of task 1815, arm against its twin; a miss is a ratio over 1.10.
+  Every miss gets a per-clip verdict: task 1815's text seed 43, first + last seeds 42 and 43, and each new text miss.
+  For each: a real-speed 2x crop pair of one background region (twin left, arm right) with the difference video
+  under it, and beside it the same crop with the whole-frame shift taken out (best whole-crop shift within 16 px
+  against the crop's frame 24, found per frame).
+    'swim'         with the whole-frame shift taken out, a still background region changes shape or slides against
+                   its neighbours in the difference video.
+    'more motion'  the region moves rigidly with the camera, or the subject moves more, and the region itself
+                   holds its shape.
+  Number beside the look: the mean absolute difference left after the shift is taken out, arm beside twin, same
+  region and frames. Where the look and the number disagree, the stricter word (swim) is written.
+  On text the arm can be another picture than the twin: the region is picked per clip where both clips show
+  background, and the verdict says so when the two pictures differ.
+
+(c) Flicker (carried from task 1815, unchanged)
+  Still-area flicker of each new arm clip on both scales (fine and own-mask), in grey levels, beside Console
+  LightX2V's figure on the same clip and encode: at or under Console yes / no, and the ratio against the twin.
+
+Not a rule here: seconds. The job's own log gives the seconds of twin and arm; no other timing is taken.
