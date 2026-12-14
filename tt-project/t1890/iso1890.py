@@ -62,10 +62,9 @@ def to_bf16(x):
     return x.to(torch.bfloat16).float()
 
 
-def ulps(dev, host):
-    """|dev - host| in bf16 steps at the host value's size (8 bits of mantissa: step = 2**(exponent - 7))."""
-    step = torch.exp2(torch.floor(torch.log2(host.abs().clamp(min=1e-30))) - 7)
-    return (dev - host).abs() / step
+def far(dev, host, lim):
+    """Elements where the device value is further than lim from the host value."""
+    return int(((dev - host).abs() > lim).sum())
 
 
 def pct(a, b):
@@ -119,6 +118,23 @@ def isolate(hit, band, sink_us, sink_nv, force_k, full_k):
     out["tail_and_force"] = n(d["tail"] & d["force"])
     out["all_three"] = n(d["sink"] & d["tail"] & d["force"])
     out["union_of_singles"] = n(union)
+    # two policies switched together: what the pair changes beyond the two single differences, and what it takes back
+    pairs = {
+        "sink+tail": final(hit, sink=sink_nv, tail_us=False, force_us=True, **kw),
+        "sink+force": final(hit, sink=sink_nv, tail_us=True, force_us=False, **kw),
+        "tail+force": final(hit, sink=sink_us, tail_us=False, force_us=False, **kw),
+    }
+    out["pairs_switched"] = {}
+    for k, v in pairs.items():
+        a, b = k.split("+")
+        dp, du = base ^ v, d[a] | d[b]
+        out["pairs_switched"][k] = {
+            "differ": n(dp),
+            "only_ours": n(base & ~v),
+            "only_nvidia": n(v & ~base),
+            "beyond_the_two_singles": n(dp & ~du),
+            "singles_taken_back": n(du & ~dp),
+        }
     out["all_switched"] = {
         "differ": n(dall),
         "share_pct": pct(n(dall), total),
@@ -143,6 +159,44 @@ def rounding(hit_a, hit_b, free, band, sink, force_k, full_k):
         "free_hit_rate_b_pct": pct(n(hit_b & f3), n(f3)),
         "final_mask_differ_our_policies": n(final(hit_a, **kw) ^ final(hit_b, **kw)),
     }
+
+
+def composed(hit_us, hit_nv, m_us, m_nv, margin, *, band, sink, sink_nv, force_k, full_k):
+    """Every triple where ours and the transcription differ, by what makes it differ.
+
+    arithmetic = bf16 against fp32 key means (the hits); policy = sink set, tail, forced first key block.
+    margin = |score - threshold| with fp32 means.
+    """
+    x_pol = final(hit_us, band=band, sink=sink_nv, force_k=force_k, full_k=full_k, tail_us=False, force_us=False)
+    x_ar = final(hit_nv, band=band, sink=sink, force_k=force_k, full_k=full_k, tail_us=True, force_us=True)
+    dd, aa = m_us ^ m_nv, hit_us ^ hit_nv
+    pp = (m_us ^ x_pol) | (x_ar ^ m_nv)  # a policy switch alone changes the word, with our hits or with NVIDIA's
+    ar_only, pol_only, both = dd & ~pp, dd & ~aa, dd & aa & pp
+    masked = aa & ~dd
+
+    def marg(sel):
+        v = margin[sel]
+        if v.numel() == 0:
+            return None
+        return {"max": round(float(v.max()), 4), "median": round(float(v.median()), 4)}
+
+    return {
+        "differ": n(dd),
+        "arithmetic_only": n(ar_only),
+        "policy_only": n(pol_only),
+        "both": n(both),
+        "sum_of_the_three": n(ar_only) + n(pol_only) + n(both),
+        "hits_differ": n(aa),
+        "policy_masking_arithmetic": n(masked),
+        "policy_masking_arithmetic_same_policy_word_both_sides": n(masked & ~pp),
+        "policy_masking_arithmetic_by_one_side_only": n(masked & pp),
+        "margin_abs_score_minus_threshold_fp32": {
+            "arithmetic_only": marg(ar_only), "both": marg(both), "policy_masking_arithmetic": marg(masked),
+            "all_hit_differences": marg(aa),
+        },
+        "only_ours_keeps": {"arithmetic_only": n(ar_only & m_us), "policy_only": n(pol_only & m_us), "both": n(both & m_us)},
+        "only_nvidia_keeps": {"arithmetic_only": n(ar_only & m_nv), "policy_only": n(pol_only & m_nv), "both": n(both & m_nv)},
+    }  # fmt: skip
 
 
 # ----------------------------------------------------------------------------- one capture
@@ -234,13 +288,13 @@ def capture(folder, kept, route, threads):
         "q_device_vs_host_rounded_to_bf16_differ_elements": n(qb_dev != to_bf16(qb32)),
         "q_elements": qb_dev.numel(),
         "q_max_abs_diff": float((qb_dev - qb32).abs().max()),
-        "q_differ_by_more_than_1_bf16_step": n(ulps(qb_dev, qb32) > 1.0),
-        "q_max_bf16_steps": float(ulps(qb_dev, qb32).max()),
+        "q_further_than_1_128": far(qb_dev, qb32, 1 / 128),
+        "q_further_than_1_32": far(qb_dev, qb32, 1 / 32),
         "k_device_vs_host_rounded_to_bf16_differ_elements": n(kc_dev != to_bf16(kc32)),
         "k_elements": kc_dev.numel(),
         "k_max_abs_diff": float((kc_dev - kc32).abs().max()),
-        "k_differ_by_more_than_1_bf16_step": n(ulps(kc_dev, kc32) > 1.0),
-        "k_max_bf16_steps": float(ulps(kc_dev, kc32).max()),
+        "k_further_than_1_128": far(kc_dev, kc32, 1 / 128),
+        "k_further_than_1_32": far(kc_dev, kc32, 1 / 32),
         "q_abs_mean": float(qb32.abs().mean()),
         "k_abs_mean": float(kc32.abs().mean()),
         "pad_block_means_nonzero_q": n(qb_dev[pad_q] != 0),
@@ -283,7 +337,6 @@ def capture(folder, kept, route, threads):
         gm, hits, sc, thr = golden(qb, kc)
         mm = gm ^ mdev
         margin = (sc - thr.expand_as(sc)).abs()
-        rel = margin / (sc.abs() + thr.abs().expand_as(sc) + 1e-9)
         mt = mm & thr_pos
         worst = float(margin[mt].max()) if mt.any() else 0.0
         near = thr_pos & (margin <= worst)
@@ -301,8 +354,10 @@ def capture(folder, kept, route, threads):
             "cpu_only": n(mt & gm),
             "margin_abs_max": worst,
             "margin_abs_median": float(margin[mt].median()) if mt.any() else 0.0,
-            "margin_rel_max": float(rel[mt].max()) if mt.any() else 0.0,
-            "margin_rel_median": float(rel[mt].median()) if mt.any() else 0.0,
+            "mismatch_by_margin": {
+                str(lim): {"mismatch": n(mt & (margin <= lim)), "threshold_words": n(thr_pos & (margin <= lim))}
+                for lim in (0.005, 0.01, 0.02, 0.05, 0.1)
+            },
             "threshold_words_within_max_margin": n(near),
             "of_them_agree": n(near & ~mm),
             "score_abs_mean_threshold_words": float(sc[thr_pos].abs().mean()),
@@ -319,7 +374,7 @@ def capture(folder, kept, route, threads):
         }  # fmt: skip
         if label == "host_fp32_means":
             hits_pad32 = hits
-        del gm, hits, sc, thr, mm, margin, rel, mt, near
+        del gm, hits, sc, thr, mm, margin, mt, near
     out["device_mask_check"] = chk
 
     # --- acceptance reads on the device mask words
@@ -440,6 +495,10 @@ def capture(folder, kept, route, threads):
         "kept_device_pct": pct(n(m_dev), m_us.numel()),
         "kept_nvidia_transcription_pct": pct(n(m_nv), m_us.numel()),
     }
+    sc = rc.scores(qb_r, kc_r)
+    margin = (sc - rc.threshold(qb_r, *rc.stats(kc_r, ones), TAU)[:, None, :]).abs()
+    del sc
+    out["composed"] = composed(hit_us, hit_nv, m_us, m_nv, margin, sink_nv=sink_nv, **sink_free)
     return out
 
 
@@ -483,6 +542,8 @@ def fixture1880(folder, threads):
         "ours_cpu_vs_nvidia_transcription_differ": n(m_us ^ m_nv),
         "agree_pct": pct(m_us.numel() - n(m_us ^ m_nv), m_us.numel()),
     }
+    margin = (rc.scores(q_bar, kc32) - rc.threshold(q_bar, *rc.stats(kc32, w), TAU)[:, None, :]).abs()
+    out["composed"] = composed(hit_us, hit_nv, m_us, m_nv, margin, sink_nv=sink, **kw)
     return out
 
 

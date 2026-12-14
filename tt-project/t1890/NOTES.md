@@ -198,3 +198,28 @@ rerun t6, v6, fixture; write `rows1890.json` here and commit. 2 read the design 
 flash route capture:` note and the reply to ltx-rt-mac (`ttp note --reply 6efd183ceb90cfcc`). 4 Part C device patch
 if small (wrap route_factors / build_constants with the text_audio block set, sink hash in the cache identity; one
 interior capture on v6 through the broker), else the exact change to ltx-rt-mac. 5 result.json (run 7383).
+
+## State at 06:24 PST (run 7383, after the 5th compaction)
+
+- CPU reads rerun as detached job iso1890b (rc 0): `/home/smarton/fasth3/data/t1890/out/iso-{t6,v6,f1880}.json`, merged in
+  `tt-project/t1890/rows1890.json`. The earlier numbers reproduce; new rows `pairs_switched` and `composed`.
+- Composed table (ours on CPU against the transcription; differ = arithmetic only + policy only + both):
+  - t6: differ 424,276 = 22,918 + 401,275 + 83; hits differ 25,743, of them 2,742 masked by policy (2,661 by the same
+    policy word on both sides, 81 by one side only); margin of all hit differences max 0.0544, median 0.0031.
+  - v6: differ 3,694,890 = 23,336 + 3,670,810 + 744; hits differ 26,345, 2,265 masked (1,580 / 685); max 0.0473, median 0.0031.
+  - 1880 fixture: differ 32,925 = 290 + 32,623 + 12; hits differ 339, 37 masked (26 / 11); max 0.0257.
+- Pairs switched: t6 and fixture: nothing beyond the singles, nothing taken back. v6: sink+force 10,869 beyond the two
+  singles (queries of the 31 leaving blocks at forced first key blocks outside the sink); sink+tail 1,420 single
+  differences taken back (the same query blocks at the tail key block); tail+force none.
+- Part C on the device: judged small. The sink reaches the device only through `route_factors` in
+  `SolRouteConstants.set(geo, sink_tokens)` (cache identity `(geo.logical_n, sink_tokens)`). Plan, rig only, switch
+  `T1890_SINK=text_audio` in drive1890.py: wrap `spm.route_factors` and `spm.build_constants` (sink_cols, prefix_rows,
+  dense query rows, sink_row from the text_audio block set), wrap `SolRouteConstants.set` so the set's digest is in the
+  cache identity, block set from a staged file made of the v6 capture's text_indices and audio_indices, checked against
+  the live layout in `_layout`. New arm `v6s` in arm1890.sh, one broker job (about 160 s), then iso1890.py with the
+  text_audio constants.
+- Next step: the drive1890.py patch and the v6s job; then the ROWS note, the reply to ltx-rt-mac
+  (`ttp note --reply 6efd183ceb90cfcc`), the ledger entry for `/home/smarton/fasth3/data/t1890` and result.json.
+- Still open whatever happens: assertion (6) of the design (a pad-only change leaves the output unchanged) was not run
+  as a test; the captures ran on yyz2-d30u08 at AICLK 1350 with no power readback, not on TYO2 at 160 W; no answer from
+  ltx-rt-mac on the preset question (note 9d95baf870a6a358), so follow-up 21543 was not run.
