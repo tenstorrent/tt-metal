@@ -58,7 +58,6 @@ from models.demos.deepseek_v3_d_p.utils.test_utils import read_sharded_rows
 
 SENTINEL = 0xFFFFFFFF
 FIRST_GROUP = (1, 2)  # the first top-k group: L1 full (owns the set), L2 shared (reuses it, pass1_index_set)
-SECOND_GROUP = (3, 4)  # the second group (the reduced config's second_group): L3 full, L4 shared
 LOOP_LAYERS = FIRST_GROUP  # the first group: the layers of the first_full / shared roles and of the dispatch test
 CACHE_LAYERS = 5  # four loop layers' slots and one spare past them (the cache every case allocates, two groups or not)
 KV_FORMAT = "scaled_fp8"
@@ -152,11 +151,10 @@ def _device_tensors(t: ttnn.Tensor) -> list[torch.Tensor]:
 
 def two_bank_config(capacity: int, layer_ids=FIRST_GROUP):
     """The hf config of a two-bank stage over ``layer_ids`` (the loop layers, in order: a full layer then its shared ones,
-    per top-k group). Ids up to 4 are the reduced stack's (``glm54_reduced_config(second_group=True)``: L1 full, L2
-    shared, L3 full, L4 shared). Real layer ids (a pretrained layer whose weights live under its own number) take the
+    per top-k group). The reduced stack already contains the L1/L2 pair. Cases with pretrained layer ids use the
     GLM-5.4 config with the stage's layers marked full / shared and the loop spanning them."""
-    if max(layer_ids) <= 4:
-        return glm54_reduced_config(capacity, second_group=True)
+    if layer_ids == FIRST_GROUP:
+        return glm54_reduced_config(capacity)
     config = glm_5_4_hf_config(capacity)
     types = list(config.indexer_types)
     for layer, kind in zip(layer_ids, ("full", "shared", "full", "shared")):
