@@ -32,9 +32,9 @@ ttnn::device_operation::ProgramArtifacts UpsampleMultiCoreInterleavedProgramFact
     const metal2::TensorParamName INPUT{"input"};
     const metal2::TensorParamName OUTPUT{"output"};
 
-    // Existing Metal 2.0 fork of the untilize op's compute kernel (created by the data_movement/fold
-    // port). Its binding names (dfb::src / dfb::out) and named args (per_core_block_cnt,
-    // per_core_block_tile_cnt) are the shared interface this factory must match; reused as-is.
+    // The untilize op's Metal 2.0 compute kernel that reads its block count at runtime. Its binding
+    // names (dfb::src / dfb::out) and named args (per_core_block_cnt, per_core_block_tile_cnt) are the
+    // shared interface this factory must match; reused as-is.
     constexpr const char* UNTILIZE_METAL2_KERNEL =
         "ttnn/cpp/ttnn/operations/data_movement/untilize/device/kernels/compute/untilize_variable_num_blocks_metal2.cpp";
 
