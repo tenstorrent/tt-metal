@@ -609,6 +609,6 @@ class M4ChunkedLayer(M4PrefillLayer):
             a = self.attn.forward_chunk(x, src, caches, user=user, layer_slot=layer_slot, start=start, end=end, ctx=ctx)
         with zone("ffn_moe" if self.cfg.is_moe(self.layer) else "ffn_dense", COARSE):
             h = a["pre_ffn"]
-            n = ttnn.multiply(ttnn.rms_norm(h, epsilon=self.cfg.eps), self.ffn_gain)
+            n = self.ffn_input(h)
             a["out"] = ttnn.add(self.ffn(n), h)
         return a

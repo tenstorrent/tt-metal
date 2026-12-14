@@ -18,6 +18,7 @@ from types import SimpleNamespace
 import torch
 
 from models.demos.minimax_m4.reference.m4ref import M4Config, SyntheticM4Weights
+from models.demos.minimax_m4.reference.m4ref.fold import fold_rows
 
 
 def _pairs(rotary_dim: int) -> torch.Tensor:
@@ -57,14 +58,15 @@ def m3_hf_config(cfg: M4Config) -> SimpleNamespace:
 class _LazyExperts(Mapping):
     """experts.{e}.w{1,3,2}.weight in HF [out, in] layout, generated on demand (all 384 is ~84 GB bf16)."""
 
-    def __init__(self, w: SyntheticM4Weights, layer: int, n: int):
-        self.w, self.layer, self.n = w, layer, n
+    def __init__(self, w: SyntheticM4Weights, layer: int, n: int, gain: torch.Tensor):
+        self.w, self.layer, self.n, self.gain = w, layer, n, gain
         self._keys = [f"{e}.{k}.weight" for e in range(n) for k in ("w1", "w3", "w2")]
         self._cached = (None, None)  # one expert: substate() reads w1/w3/w2 of an expert back to back
 
     def _expert(self, e: int):
         if self._cached[0] != e:
             gate, up, down = self.w.ffn_expert(self.layer, "routed_", e)
+            gate, up = fold_rows(gate, self.gain), fold_rows(up, self.gain)  # decode's fold (shared m4ref.fold)
             self._cached = (e, {"w1": gate.T.contiguous(), "w3": up.T.contiguous(), "w2": down.T.contiguous()})
         return self._cached[1]
 
@@ -106,8 +108,10 @@ def ffn_norm_gain(w: SyntheticM4Weights, layer: int) -> torch.Tensor:
 
 
 def dense_state_dict(w: SyntheticM4Weights, layer: int) -> dict:
-    """M3 DenseMLP keys (gate_proj/up_proj/down_proj, HF [out, in])."""
+    """M3 DenseMLP keys (gate_proj/up_proj/down_proj, HF [out, in]); the FFN norm gain folded into gate/up."""
     gate, up, down = w.ffn_expert(layer, "")
+    g = w.ffn_gamma(layer)
+    gate, up = fold_rows(gate, g), fold_rows(up, g)
     return {
         "gate_proj.weight": gate.T.contiguous(),
         "up_proj.weight": up.T.contiguous(),
@@ -119,6 +123,10 @@ def moe_state_dict(w: SyntheticM4Weights, layer: int, cfg: M4Config) -> Mapping:
     """M3 MLP keys: gate.weight [E,H], e_score_correction_bias [E], shared_experts.*, experts.{e}.w1/w3/w2."""
     router, bias = w.router(layer)  # [H, E], [E]
     sg, su, sd = w.ffn_expert(layer, "shared_")
+    # The FFN norm gain (1 + ffn_norm) is folded into every consumer of the normed activation, exactly as decode
+    # does (shared m4ref.fold): router (stays bf16), shared + routed gate/up. Down projections and the bias: unfolded.
+    g = w.ffn_gamma(layer)
+    router, sg, su = fold_rows(router, g), fold_rows(sg, g), fold_rows(su, g)
     base = {
         "gate.weight": router.T.contiguous(),
         "e_score_correction_bias": bias,
@@ -126,4 +134,4 @@ def moe_state_dict(w: SyntheticM4Weights, layer: int, cfg: M4Config) -> Mapping:
         "shared_experts.up_proj.weight": su.T.contiguous(),
         "shared_experts.down_proj.weight": sd.T.contiguous(),
     }
-    return _Prefixed(base, "experts.", _LazyExperts(w, layer, cfg.n_experts))
+    return _Prefixed(base, "experts.", _LazyExperts(w, layer, cfg.n_experts, g))

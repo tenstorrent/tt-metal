@@ -46,7 +46,7 @@ def test_m4_dense_ffn_vs_ref(mesh_device, device_params, layer, total_tokens, m4
     th = ttnn.from_torch(
         h.reshape(sp, 1, t, -1), device=mesh_device, dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, mesh_mapper=mapper
     )
-    y = dut.ffn(ttnn.multiply(ttnn.rms_norm(th, epsilon=cfg.eps), dut.ffn_gain))
+    y = dut.ffn(dut.ffn_input(th))
     ttnn.synchronize_device(mesh_device)
     got = ttnn.to_torch(y, mesh_composer=ttnn.ConcatMesh2dToTensor(mesh_device, mesh_device.shape, dims=(0, 1)))
     got = got.reshape(-1, cfg.hidden)
