@@ -171,6 +171,13 @@ extern "C" uint32_t _start1() {
         DEVICE_PRINT_KERNEL_FINISHED();
 
         wait_subordinates();
+#if defined(NOC_API_V1)
+        // Plain reads/writes reuse whatever trid a kernel left on the cmd buf. v1 has no per-launch cmd buf restore
+        // (overlay_cmd_buff_init is a stub) and its cmd bufs are shared by all harts, so reset once every hart is
+        // done, as dm.cc does.
+        ncrisc_noc_set_transaction_id(noc_index, OVERLAY_RD_CMD_BUF, 0 /*trid*/);
+        ncrisc_noc_set_transaction_id(noc_index, OVERLAY_WR_CMD_BUF, 0 /*trid*/);
+#endif
         mailboxes->go_messages[0].slot[0].signal = RUN_MSG_DONE;
         if (launch_msg->kernel_config.mode == DISPATCH_MODE_DEV) {
             launch_msg->kernel_config.enables = 0;
