@@ -69,3 +69,7 @@ Next run, in order:
    what changed for order o937; `ttp obligation receipt o936 "<evidence>"`; `tp-commit --check`.
 6. Ledger entry #10487 (staged trees on yyz2-d30u08, expires 12-15): undo it once the rows are in, then
    `ttp machines change close 10487`.
+
+09:05 PST: s1b rows read while it ran (also in CONSOLE-PATH.md section 1): first 23.77 s; c2 warm 11.08 s =
+text encode 0.37 + forwards 9.18 (2.34, 2.27, 2.28, 2.28) + sound 0.06 + decode 1.38 + 0.09 outside; load 6.6, AICLK 1350.
+The times in the section above named 09:15 PST were written at 09:02-09:04 PST.
