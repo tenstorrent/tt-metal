@@ -214,7 +214,9 @@ void kernel_main() {
 
             dfb_reduce_first_stage_obj.wait_front(
                 static_cast<uint16_t>(num_tiles_per_partial_result * num_tiles_to_read));
-            reduce_second_stage_sem.up(noc, remote_coords_second_stage[0].x, remote_coords_second_stage[0].y, 1);
+            if constexpr (use_two_stage_reduce) {
+                reduce_second_stage_sem.up(noc, remote_coords_second_stage[0].x, remote_coords_second_stage[0].y, 1);
+            }
         }
 
         dfb_partial_obj.pop_front(static_cast<uint16_t>(num_tiles_per_partial_result * block_h));
