@@ -16,3 +16,14 @@ State at 11:03 PST 12-14 (run 7468):
 - Staging: /mnt/raid/smarton/fasth3-d30u08/t1909/ (tree by rsync -c --link-dest=tree-c1386094baad, build
   build-a29b7b89691c, venv $T/venv). Ledger entry needed.
 - Send only when no job of tasks 1908, 1891, 1895 runs or waits on yyz2-d30u08 (order 6005).
+
+## State at 11:08 PST 12-14 (4th compaction)
+- Code commit bd1364aa100a (encoder + CPU test, 46 lines, 2 files); the test has NOT run yet (blx04's CPU lock is held
+  by a live stream): run it on yyz2-d30u08's host CPUs from the staged tree, devices hidden; once on the head, once
+  with the base's encoder file (expect `['linear', 'minimal_matmul']`).
+- Driver written: /home/smarton/fasth3/tt-metal/tt-project/t1909/drive1909.py (compiles). Per case 4 encodes
+  (A/B x before/after), rows ab / own / saved / case_done in loc.jsonl; resumes after a stop.
+- Next: box/flash1909.sh + box/dry1909.sh (from t1902/box), stage tree of bd1364aa100a under
+  /mnt/raid/smarton/fasth3-d30u08/t1909 (rsync --link-dest=tree-c1386094baad), ledger entry, unit test + dry collect on
+  the box, device-lint, read the broker, ONE send (tag proj1) when no job of 1908/1891/1895 runs or waits.
+- Then: note --reply 81cd187f30873517 + ROWS note, ponytail (opus), slop, checks, tp-commit, result.json (no_push).
