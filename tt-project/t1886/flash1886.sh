@@ -3,7 +3,7 @@
 # command that templates/broker-box/job.sh runs for tt-buddy's broker (no direct device job; message id 5651).
 # HyperFlow H3 Flash with a reference voice (ref2va), 6 forwards, 243 frames, 1344x768, one pass
 # (MINIMAX_H3_LOWRES_STEPS=0), H3_SOL_ATTN=0, seeds 42-44 from the same noise on both sides, one model load.
-#   side before: tree-cfce12888e58. side after: tree-7fb3b2075fbd (the reference voice encoded at its own length).
+#   side before: tree-cfce12888e58. side after: tree-759b1ee379de (only Flash encodes the reference voice at its own length).
 #   cell ref: arm c of tt-project/t1842/job1842.sh (drive1842.py -k test_t1809, inputs fasth3-t1793/in/voice, two
 #             untimed clips of seed 41 first).
 #   cell fl:  arm v6 of tt-project/t1870/arm1870.sh without its forward dump (drive1886fl.py -k test_t1886 runs
@@ -26,7 +26,7 @@ B=$T/build-a29b7b89691c
 F=$S/flash
 case $SIDE in
   before) W=$T/tree-cfce12888e58 FULL=cfce12888e58c3c4ad3cd104fcbef91d12ac13e3 SUMS=$T/tree-cfce12888e58.changed.sha256 ;;
-  after) W=$T/tree-7fb3b2075fbd FULL=7fb3b2075fbd1daa9be129a337b365b7c0195d9b SUMS=$Q/tree-7fb3b2075fbd.changed.sha256 ;;
+  after) W=$T/tree-759b1ee379de FULL=759b1ee379de275fd32666144c8dac89e23bd5d5 SUMS=$Q/tree-759b1ee379de.changed.sha256 ;;
   *) echo "flash1886: no side $SIDE (before, after)"; exit 2 ;;
 esac
 case $CELL in
